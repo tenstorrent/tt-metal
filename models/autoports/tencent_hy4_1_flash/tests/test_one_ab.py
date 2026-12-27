@@ -2,7 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """One user: builds of the decode program against each other in one process: every logit and token, and the time of a step.
 
-  python tests/test_one_ab.py OUT.npz VARIANTS [contexts] [real]     (tools/djob.sh)
+  python tests/test_one_ab.py OUT.npz VARIANTS [contexts] [real | probe]     (tools/djob.sh)
+
+Behind the prefill and behind every variant's compile step, 24 steps on the text by the backend's own step say whether the state is sound: finite logits, different tokens, finite window rows. The first variant's 256 tokens on the
+text and its 256 free ones have to hold at least FEW different ones each, else the run fails and stops there: equal outputs of a broken state prove nothing (1227_134238). probe: ends behind the first variant at every context.
 
 VARIANTS, by commas, the first is the one the others are compared to: base; names of SWITCHES in tt/decode/program.py joined by +; xK: K steps per launch; rS: the readers' ring for resident weights S bursts, for experts 64 - S (48 + 16 as built); holdT: late DRAM writes held back T us more; idsT: the ids of the 16 experts sent T us later; log: with DEC_LOG. E.g. base,base+r48,late,late+hold200,log:
 base+r48 is base again, and if that differs the comparison is wrong. A list with one / in it: in front of it the variants for the bits, behind it those for the times. real: all 1,046,528 tokens of the text are read, the longest context is that and every block is its own.
@@ -23,6 +26,7 @@ import numpy as np
 import torch
 import ttnn
 from models.autoports.tencent_hy4_1_flash.tests.p_fresh import garbage
+from models.autoports.tencent_hy4_1_flash.tests.test_long import Reader
 from models.autoports.tencent_hy4_1_flash.ref.hy_ref import SNAP
 from models.autoports.tencent_hy4_1_flash.tools.probes.common import mesh
 from models.autoports.tencent_hy4_1_flash.tt.backend import DeviceBackend
@@ -34,6 +38,7 @@ from models.autoports.tencent_hy4_1_flash.tt.decode.program import M, SWITCHES
 EXTRA = dict(engfake=[("ENG_EARLY", "1"), ("ENG_FAKE", "1")], englate=[("ENG_EARLY", "1"), ("ENG_LATE", "1")], qx=[("Q_XCHG", "1")])
 PAGE = 0x29340  # k_a.cpp: KBLK + OFF_M
 LONG, P, SLOT, STEPS = "/home/ttuser/bringup-hy41-opus56/work/own/long1m.npz", 131072, 2, 256
+FEW = 20
 
 
 def mhz():
@@ -81,6 +86,39 @@ def main(out, bits, times, todo, how):
         ttnn.synchronize_device(m)
         rng = np.random.default_rng(3)
         run, sampler = {}, {}
+
+        def sound(what):
+            """24 steps at two places: at 32,512 the window holds ring places 257 to 767, at 130,048 places 513 to 1,023; a compile step writes place 300. Own block, the window put back"""
+            nonlocal bad
+            ttnn.synchronize_device(m)
+            b.snapshot_save(SLOT, 0, 2)
+            x = Reader(b).ring(SLOT, 1024, 1024)
+            off = np.argwhere(~np.isfinite(x).all(2))
+            print(f"RES {what}: window rows on chip 0 that are not finite: {len(off)}, first (layer, place) {off[:6].tolist()}, largest {np.abs(np.where(np.isfinite(x), x, 0)).max():.3g}", flush=True)
+            bad += len(off) > 0
+            for at in (32512, 130048):
+                table = np.resize(own, 4096)
+                table[at // 256] = P // 256 + 2 + len(todo) + 12
+                d.write_table(SLOT, 0, table)
+                b.snapshot_load(2, SLOT, at)
+                toks, x = [], []
+                for i in range(24):
+                    u.force(ids[at + i : at + i + 3], at + i, SLOT, Sampling(1.0, 1000))
+                    feed = u.step()
+                    ttnn.synchronize_device(m)
+                    toks.append(u.token(feed))
+                    x.append(d.read_logits())
+                x, g = np.stack(x), d.stuck(d.read())
+                fin = np.isfinite(x)
+                ok = bool(fin.all()) and len(set(toks)) > 5 and not g
+                bad += not ok
+                print(f"RES {what}, {at}: {'ok   ' if ok else 'WRONG'} {len(set(toks))} different tokens of 24, {toks[:8]}; steps with all logits finite {int(fin.all(1).sum())}, not finite in the first step {int((~fin[0]).sum())}; "
+                      f"first step's logits {np.where(fin[0], x[0], 0).min():.3g} to {np.where(fin[0], x[0], 0).max():.3g}, {len(np.unique(x[0].view(np.uint32)))} different ones; waits given up {g[:2]}", flush=True)
+            b.snapshot_load(2, SLOT, 0)
+            d.write_table(SLOT, 0, np.resize(own, 4096))
+            ttnn.synchronize_device(m)
+
+        sound("behind the prefill")
         for v in dict.fromkeys(bits + times):
             parts = v.split("+")
             k = int(next((p[1:] for p in parts if p[0] == "x"), 1))
@@ -99,6 +137,7 @@ def main(out, bits, times, todo, how):
             d.run(k * n)
             ttnn.end_trace_capture(m, t, cq_id=0)
             run[v] = t, k
+            sound(f"behind the compile step of {v}")
         d.defs, d.slots = plain, (48, 16)
 
         def one():
@@ -179,12 +218,19 @@ def main(out, bits, times, todo, how):
                 print(f"RES context {ctx}, {v}: words that are not 0 in the 16 K cores' 40 KB for `page`, by chip: {used}", flush=True)
                 free, more = behind(ctx, table, v)
                 if any(p.startswith("eng") for p in v.split("+")):  # both ways have to be taken in englate, the early one in eng
-                    n = ttnn.synchronize_device(m) or [ttnn.to_torch(t).numpy().reshape(110, -1).view(np.uint32)[d.ix[d.r.root], (M.HIST + 8192) // 4 :][:2].tolist() for t in ttnn.get_device_tensors(d.l1)]
-                    bad += any(b == 0 or ("englate" in v and a == 0) for a, b in n)
-                    print(f"RES context {ctx}, {v}: engram rows sent [in their item, in the item before] by chip: {n}", flush=True)
+                    sent = ttnn.synchronize_device(m) or [ttnn.to_torch(t).numpy().reshape(110, -1).view(np.uint32)[d.ix[d.r.root], (M.HIST + 8192) // 4 :][:2].tolist() for t in ttnn.get_device_tensors(d.l1)]
+                    bad += any(b == 0 or ("englate" in v and a == 0) for a, b in sent)
+                    print(f"RES context {ctx}, {v}: engram rows sent [in their item, in the item before] by chip: {sent}", flush=True)
                 if want is None:
                     want = toks, logits, more, free
                     print(f"RES context {ctx}: {len(set(int(t) for t in text_all(ctx)))} different tokens go into the {STEPS} steps on the text, {len(set(toks))} come out; {len(set(free))} different ones in {STEPS} free steps", flush=True)
+                    fin = [bool(np.isfinite(x.view(np.float32)).all()) for x in logits.values()]
+                    print(f"RES context {ctx}: first tokens on the text {toks[:12]}, free {free[:12]}; all logits finite in {sum(fin)} of {len(fin)} steps", flush=True)
+                    if min(len(set(toks)), len(set(free))) < FEW or not all(fin):
+                        bad += 1
+                        print(f"RES WRONG context {ctx}: the first variant's own output is degenerate (fewer than {FEW} different tokens, or logits not finite): nothing behind it would prove anything", flush=True)
+                    if bad or how == "probe":
+                        break
                     continue
                 same = toks == want[0], sum(bool((x == want[1][s]).all()) for s, x in logits.items())
                 after = [int((x == y).all(1).sum()) for x, y in zip(more, want[2])]
@@ -192,6 +238,10 @@ def main(out, bits, times, todo, how):
                 ok = same[0] and same[2] == STEPS and same[1] == len(logits) and after == [len(x) for x in more]
                 bad += not ok
                 print(f"RES {'ok   ' if ok else 'WRONG'} context {ctx}, {v}: tokens equal {same[0]}, all 120,832 logits equal in {same[1]} of {len(logits)} steps on the text; {same[2]} of {STEPS} free tokens equal; behind a prefill and on a snapshot taken right behind them {after} of {[len(x) for x in more]} steps", flush=True)
+            if how == "probe":
+                continue
+            if bad:
+                break  # no times of a state or build that is wrong
             ms, clock, starts = {v: [] for v in times}, {v: [] for v in times}, {}
             for _ in range(3):
                 for v in times:
