@@ -419,6 +419,8 @@ def test_matmul_custom_compressed_metadata_word_boundary(shape, formats):
 #             call's bfp4/bfp8 format change
 #   rows      in0 of two tile-rows: every call takes its k-tiles of both rows, so the rows of a call are a
 #             whole in0 row apart in L1 and not the k-tiles of the call
+#   full      the race pattern on one row of [32, 32] in0 tiles: the one-row execute the callers of the op
+#             use, with every call starting 128 words per k-tile further into in0
 MULTI_CALL_CASES = [
     # (id, M, rt_dim, K, N, per-call tiles (row-major kt_per_call x ct), rearm)
     ("race", 1, 1, 1024, 32, ["bfp8", "bfp4"], False),
@@ -430,6 +432,7 @@ MULTI_CALL_CASES = [
     ("boundary-ct2", 1, 1, 1024, 64, ["bfp4", "bfp8", "bfp4", "bfp2"], False),
     ("rows-m8", 8, 2, 512, 32, ["bfp8", "bfp4"], False),
     ("rows-full-ct2", 32, 2, 256, 64, ["bfp4", "bfp8", "bfp4", "bfp2"], False),
+    ("full", 32, 1, 1024, 32, ["bfp8", "bfp4"], False),
 ]
 # Per-call weight slots are sized for the largest compressed tile (bfp8, 32x32).
 BFP8_TILE_BYTES = 1088
