@@ -14,10 +14,8 @@ import ttnn
 from models.common.utility_functions import skip_with_llk_assert, skip_with_watcher
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import flash_stage_mesh
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import M5_REAL_DATA_LAYERS, REAL_DATA_CASES
-from models.demos.deepseek_v3_d_p.tt.mistral_5_flash import dsa_attention
-from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.indexer import SPARSE_DISPATCH_FROM
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.model_config import FlashConfig
-from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import CHUNK, DEPTH
+from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import CHUNK, DEPTH, SPARSE_DISPATCH_FROM
 from tt_py_test_utils_common.measure.trace import time_traced
 from tt_py_test_utils_common.perf.cpu_clock import hold_full_cpu_clock
 
@@ -65,7 +63,7 @@ def _compare(i, start, att, source, cache, slot, x, step):
     # keys, so compare each trace with its own host-addressed result.
     composer = ttnn.ConcatMesh2dToTensor(mesh, mesh_shape=(4, 4), dims=(2, 3))
     expected, result = {}, dict(layer=i, start=start, synthetic=source is None)
-    with patch.object(dsa_attention, "TWO_LEVEL_FROM", min(end, FlashConfig.TWO_LEVEL_FROM)):
+    with patch.object(att, "two_level_from", min(end, FlashConfig.TWO_LEVEL_FROM)):
         for flag, key in enumerate(("gather", "dispatch")):
             with selected_rows(att) as picks:
                 out = att._forward(x, cache, slot, start, end, None, compact=bool(flag))

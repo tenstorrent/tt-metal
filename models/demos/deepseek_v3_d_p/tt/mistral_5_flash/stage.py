@@ -10,6 +10,8 @@ from models.demos.common.prefill.prefill_chunk import EMPTY_CHUNK, validate_chun
 from .kv_layout import CHUNK, KvLayout
 from .model_config import FlashConfig
 
+# Dispatch uses the chunk start. Two-level selection uses the populated length.
+SPARSE_DISPATCH_FROM = FlashConfig.TWO_LEVEL_FROM - CHUNK
 DEPTH = 1048576
 LAYERS_PER_STAGE = FlashConfig.NUM_LAYERS // 2
 
@@ -36,6 +38,20 @@ class FlashStage:
 
     def token_slots(self):
         return self.layout.slots + int(self.forward_chunks == 4)
+
+    def direct_mqa(self, mesh, cfg, weights, layer, *, cache_path=None):
+        from models.demos.deepseek_v3_d_p.tt.mla.direct_mqa import TtDirectMQA
+
+        return TtDirectMQA(
+            mesh,
+            cfg,
+            weights,
+            layer,
+            layout=self.layout,
+            token_slots=self.token_slots(),
+            dispatch_from=SPARSE_DISPATCH_FROM,
+            cache_path=cache_path,
+        )
 
     def allocate_caches(self, mesh, *, attention_only=False):
         """Only token caches need a scratch slot for packed forwards."""

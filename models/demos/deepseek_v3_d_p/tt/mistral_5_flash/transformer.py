@@ -35,6 +35,7 @@ class FlashDecoderStage:
                 vocab_size=weights.cfg["vocab_size"],
                 emb_dim=weights.H,
                 torch_weight=weights.embed_weight(),
+                weight_cache_path=cache,
                 sp_axis=0,
                 tp_axis=1,
             )

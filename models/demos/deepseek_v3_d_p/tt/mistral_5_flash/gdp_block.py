@@ -12,8 +12,8 @@ from models.demos.deepseek_v3_d_p.tt.kda.kda import _HistoryExchange, tp_gather_
 from models.demos.deepseek_v3_d_p.tt.kda.recurrence import KDARecurrence
 from models.demos.deepseek_v3_d_p.tt.kda.relay_chunk_scan import RawOutput, SlabEntry
 from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import device_scalar
+from models.demos.deepseek_v3_d_p.tt.projections import hifi4_fp32_config, output_projection
 
-from .projections import compute_config, output_projection
 from .stage import CHUNK, DEPTH
 
 _Q, _K, _V = 1536, 4608, 2304  # 12 padded heads, one Q and three K/V updates.
@@ -40,7 +40,7 @@ def gate_and_norm(output, projected, gamma, *, eps, gate_column_offset=0):
         gamma,
         num_heads=gamma.shape[0],
         epsilon=eps,
-        compute_kernel_config=compute_config(output.device()),
+        compute_kernel_config=hifi4_fp32_config(output.device()),
         output_dtype=ttnn.bfloat16,
         gate_column_offset=gate_column_offset,
         silu_gate=True,
@@ -186,7 +186,7 @@ class FlashGDP:
             2,
             k_block=11,
         )
-        self.conv_cfg = compute_config(mesh)
+        self.conv_cfg = hifi4_fp32_config(mesh)
         self.exchange = _HistoryExchange.shared(mesh, _CONV_WIDTH)
         # On 12x10 Blackhole keep six terms in L1. The FP32 V and K terms take
         # 96 KiB each, the BF16 K and Q terms 48 each and intra and T_inv 24

@@ -400,12 +400,12 @@ def _fused_ffn(mesh_device, device_params, rows, config=GLM53Config):
     weights = {}
     options = {}
     if config is FlashConfig:
-        from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.projections import compute_config
+        from models.demos.deepseek_v3_d_p.tt.projections import hifi4_fp32_config
 
         options.update(
             activation=config.FFN_ACTIVATION,
             activation_tanh_clamp_scale=config.ACTIVATION_TANH_CLAMP_SCALE,
-            compute_kernel_config=compute_config(mesh_device),
+            compute_kernel_config=hifi4_fp32_config(mesh_device),
         )
     else:
         weights["gate_proj"] = torch.randn(hidden_dim, emb_dim) * emb_dim**-0.5
