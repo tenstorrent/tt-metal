@@ -182,6 +182,9 @@ void kernel_main() {
     constexpr uint32_t width = 84;
 #else
     const uint32_t base = get_read_ptr(6);
+#ifdef FOLDED_INPUT
+    stamp(1);
+#else
 #ifdef PACK_RMS
     // Four-row alignment preserves the SFPU lane of each partial.
     constexpr uint32_t rms_stride = 256 * ((BATCH_SIZE + 3) / 4);
@@ -332,6 +335,7 @@ void kernel_main() {
         cb_push_back(53, DUAL_INPUT_K);
     }
 #endif
+#endif  // FOLDED_INPUT
     stamp(2);
 #ifdef MOE
     expert_exchange(core, base);

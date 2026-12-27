@@ -101,6 +101,7 @@ def weight_tiles(m):
         history=sum(l["mode"] == "MAMBA" and l["aux"][2].dtype == ttnn.float32 for l in m.layers),
         attention=attention.projection_mode(),
         key_planes=len(attention.split_keys()),
+        folded=int(m.folded is not None),
         experts=wide,
         gate_input=len(experts) if os.getenv("CASCADE_ROUTER_LO", "0") == "1" else wide,
         gate_weights=sum(l["up"].shape[-2] == 5376 for l in experts),
@@ -164,6 +165,12 @@ class Model:
             if kind == "E":
                 ttnn.synchronize_device(self.mesh)
                 print(f"Cascade {index+1}/{len(pattern)} loaded in {time.monotonic()-start:.2f} s", flush=True)
+        self.folded = None
+        if os.getenv("CASCADE_FOLD_INPUT", "0") == "1":
+            from .fold import upload_tables
+
+            assert self.layers[0]["mode"] == "MAMBA" and self.layers[0]["aux"][2].dtype == ttnn.float32
+            self.folded = upload_tables(self.mesh, weights.path)
         print("Cascade projection tiles", json.dumps(weight_tiles(self)), flush=True)
         self.buffers = [upload(self.mesh, torch.zeros(32, 2688), dtype=self.residual_dtype) for _ in range(2)]
         self.logits = upload(self.mesh, torch.zeros(4, 32, 32768), True)
@@ -238,6 +245,7 @@ class Model:
                 handoff_last=i == len(self.layers) - 1,
                 ids=self.ids if not i else None,
                 embeddings=self.embeddings if not i else None,
+                folded=self.folded if not i else None,
                 route_union=batch > 1 and args["mode"] == "MOE",
                 omit_padding=batched_experts,
                 union_shared=int(shared),

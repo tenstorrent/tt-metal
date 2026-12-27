@@ -14,7 +14,8 @@ def decode_parts(data):
     norm = D * 2
     result = {
         "MAMBA.decode": values["embedding"]
-        + MAMBA * norm
+        + values["rms"]
+        - (ATTN + MOE + 1) * norm
         + sum(values[k] for k in ("M in", "M out", "M state", "M parameters")),
         "ATTENTION.decode": ATTN * norm + sum(values[k] for k in ("QKV", "KV", "O")),
         "MOE.decode": MOE * norm + sum(values[k] for k in ("shared", "routed", "router")),
@@ -50,7 +51,7 @@ def prompt_bytes(data, storage):
     # population is the observed union across all rows of this chunk.
     values = decode(1, data["context"], [6] * MOE, **storage)
     values["routed"] = expert_bytes(data["experts"], storage["up_tile"], storage["down_tile"])
-    compulsory = sum(values.values()) - values["embedding"]
+    compulsory = sum(values.values()) + (data["length"] - 1) * values["embedding"]
     if not data["context"]:
         compulsory -= values["M state"]
 
@@ -79,7 +80,9 @@ def writer_parts(event, point):
         times = event["writer_us"][kind]
         is_expert = kind == "MOE"
         count = {"MAMBA": MAMBA, "ATTENTION": ATTN, "MOE": MOE, "head": 1}[kind]
-        reads = count * norm + (traffic["embedding"] if kind == "MAMBA" else 0)
+        reads = count * norm
+        if kind == "MAMBA":
+            reads = traffic["rms"] - (ATTN + MOE + 1) * norm + traffic["embedding"]
         parts.append((kind + " norm and gather", sum(times[:2]), reads))
         if kind == "head":
             assert len(times) == 3

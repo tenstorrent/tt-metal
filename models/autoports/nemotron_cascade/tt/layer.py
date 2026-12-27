@@ -68,6 +68,7 @@ def run(
     ids=None,
     timing=None,
     embeddings=None,
+    folded=None,
     route_union=False,
     union_wave=None,
     trim_union=None,
@@ -694,6 +695,9 @@ def run(
     if embeddings is not None:
         assert len(args) < 30
         args += [0] * (29 - len(args)) + embeddings
+    if folded is not None:
+        assert wide_mamba and ids is not None and embeddings is not None and len(args) == 37 and len(folded) == 16
+        args.extend(folded)
     if prompt_tp is not None:
         args += [0] * (32 - len(args))
         if worker_gates:
@@ -748,6 +752,8 @@ def run(
             defines.extend([("FACE_SPLIT_BITS", str(bits)), ("FACE_SPLIT_K", str(face_k()))])
     if wide_mamba:
         defines.append(("MAMBA_WIDE", "1"))
+        if folded is not None:
+            defines.append(("FOLDED_INPUT", "1"))
         if window:
             defines.append(("WIDE_WINDOW", str(window)))
         gather = int(os.getenv(f"CASCADE_WIDE_GATHER_{batch}", "0"))

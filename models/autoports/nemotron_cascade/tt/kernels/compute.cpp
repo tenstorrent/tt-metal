@@ -438,10 +438,13 @@ void kernel_main() {
         project(5, 32);
     }
 #else
+#ifndef FOLDED_INPUT
     normalize(core);
+#endif
 #ifdef MOE
     expert_math(core);
 #else
+#ifndef FOLDED_INPUT
 #ifdef LM_HEAD
     const auto workers = get_arg_val<uint32_t>(16);
 #else
@@ -456,6 +459,7 @@ void kernel_main() {
 #endif
         project(2, 84);
     }
+#endif
 #if !defined(PROJECTION_ONLY) && !defined(LM_HEAD)
     mixer(core);
     if (core < 84) {

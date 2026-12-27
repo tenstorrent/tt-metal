@@ -19,6 +19,7 @@ from .model import host_tensor
 class Timeline:
     def __init__(self, m, mhz, *, detail=False):
         self.mesh = m.mesh
+        self.folded = m.folded is not None
         self.fused_lengths = set()
         self.mhz = mhz
         self.kinds = [layer["mode"] for layer in m.layers]
@@ -115,7 +116,7 @@ class Timeline:
                 if kind == "MOE":
                     stages = ["expert_tp"] if prompt in self.fused_lengths else ["expert", "reduce"]
                 else:
-                    stages = ["input", "mixer", "output"]
+                    stages = ["mixer", "output"] if i == 0 and self.folded else ["input", "mixer", "output"]
             for stage in stages:
                 yield i, kind + "." + stage
         yield len(self.kinds), "vocabulary"

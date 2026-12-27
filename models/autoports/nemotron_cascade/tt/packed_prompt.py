@@ -55,13 +55,13 @@ class PackedPrompt:
             mapping[0, 0] = page
             m._copy(mapping, table)
 
-    def mix(self, z, mixed, layer):
+    def mix(self, z, mixed, layer, *, folded=None):
         from . import attention_prefill, mamba_prefill
 
         for i, (meta, table) in enumerate(zip(self.meta, self.tables, strict=True)):
             args = (self.model.mesh, z, mixed, layer["aux"], meta)
             if layer["mode"] == "MAMBA":
-                mamba_prefill.run(*args, 128, packed_start=i * 128)
+                mamba_prefill.run(*args, 128, packed_start=i * 128, folded=folded)
             else:
                 attention_prefill.run(*args, table, 128, packed_start=i * 128)
 

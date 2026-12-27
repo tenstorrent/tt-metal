@@ -22,12 +22,17 @@ def check_precision(data):
     # Earlier snapshots predate the optional low K planes. Require
     # the complete known schema for each version of the record.
     fields = {"history", "attention", "experts", "gate_input", "gate_weights"}
-    if not isinstance(data, dict) or set(data) not in (fields, fields | {"key_planes"}):
+    if not isinstance(data, dict) or set(data) not in (
+        fields,
+        fields | {"key_planes"},
+        fields | {"key_planes", "folded"},
+    ):
         raise ValueError("Incomplete precision descriptor")
     if not all(type(n) is int for n in data.values()) or not (
         0 <= data["history"] <= MAMBA
         and 0 <= data["attention"] <= 4
         and 0 <= data.get("key_planes", 0) <= ATTN
+        and 0 <= data.get("folded", 0) <= min(1, data["history"])
         and 0 <= data["gate_weights"] <= data["experts"] <= data["gate_input"] <= MOE
     ):
         raise ValueError("Invalid precision descriptor")
@@ -69,18 +74,19 @@ def expert_bytes(unions, up_tile, down_tile, *, down_unions=None):
 
 
 def decode(batch, context, unions, *, head_tile=2048, up_tile=2048, down_tile=2048, precision=None):
-    history = paired = keys = 0
+    history = paired = keys = folded = 0
     if precision is not None:
         check_precision(precision)
         history = precision["history"]
         paired = precision["gate_weights"]
         keys = precision.get("key_planes", 0)
+        folded = precision.get("folded", 0)
     if len(unions) != MOE or any(not TOP <= u <= min(128, TOP * batch) for u in unions):
         raise ValueError("Expected one observed expert union per MoE layer")
     return {
-        "embedding": batch * D * 2,
-        "rms": (MAMBA + ATTN + MOE + 1) * D * 2,
-        "M in": MAMBA * 2592 * D * 2,
+        "embedding": batch * (D * 2 + folded * 2592 * 4),
+        "rms": (MAMBA + ATTN + MOE + 1 - folded) * D * 2,
+        "M in": (MAMBA - folded) * 2592 * D * 2,
         "M parameters": MAMBA * (48 * 7 * 32 * 2 + 2 * 1024 * 4),
         "M state": MAMBA * batch * (1024 * 128 * 4 + 1536 * 3 * 2) + history * batch * 1536 * 3 * 2,
         "M out": MAMBA * 1024 * D * 2,
@@ -121,7 +127,7 @@ def split_work(length, precision, start=0):
     check_precision(precision)
     rows = (length + 31) // 32
     m = precision["history"]
-    values["M"] += m * rows * 84 * (81 + 32)
+    values["M"] += m * rows * 84 * (81 + 32) - 2 * precision.get("folded", 0) * rows * 84 * 81
     values["SSD"] += 3 * m * rows * (16 * 4 + 32 * (1 + 4 + 4))
     a = precision["attention"]
     values["QKV+O"] += ATTN * rows * 84 * (40 * (a >= 1) + 32 * (a >= 2))

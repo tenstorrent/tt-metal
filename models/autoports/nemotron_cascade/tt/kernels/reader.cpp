@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 #include "api/dataflow/dataflow_api.h"
+#ifdef FOLDED_INPUT
+#include "folded_input.hpp"
+#endif
 
 template <uint32_t Bytes = 2048>
 inline void fetch(uint32_t cb, uint32_t addr, uint32_t tile, uint32_t n, uint32_t stride = 1) {
@@ -100,7 +103,7 @@ void kernel_main() {
 #elif defined(HEAD_OFFSET)
     constexpr uint32_t offset = HEAD_OFFSET;
 #else
-    constexpr uint32_t offset = 0;
+    [[maybe_unused]] constexpr uint32_t offset = 0;
 #endif
 #ifdef GROUP_PROMPT
     prompt_reader(core);
@@ -114,6 +117,14 @@ void kernel_main() {
         noc_async_read_barrier();
     }
 #endif
+#ifdef FOLDED_INPUT
+    if (core < 81) {
+        cb_reserve_back(8, 1);
+        folded_column<38>(get_write_ptr(9), core, BATCH_SIZE, get_write_ptr(8));
+        noc_async_read_barrier();
+        cb_push_back(8, 1);
+    }
+#else
 #ifndef POST_ONLY
 #if defined(READ_RESIDUAL_L1)
     // The previous program published these pinned CBs. Only the scale
@@ -275,6 +286,7 @@ void kernel_main() {
     }
 #endif
 #endif
+#endif  // FOLDED_INPUT
 #if defined(MOE)
     experts(core);
 #elif !defined(PROJECTION_ONLY) && !defined(LM_HEAD)

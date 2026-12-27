@@ -41,6 +41,7 @@ def run(
     share_decay=None,
     scan_overlap=0,
     scan_release=None,
+    folded=None,
 ):
     """Process length physical rows with [slot, start, tail, restore, save, rows] metadata.
 
@@ -169,6 +170,12 @@ def run(
         bf.update({i: 4 if i < 44 else 1 for i in range(40, 50)})
     if timing is not None:
         bf[36] = 1
+    inputs = [projected]
+    if folded is not None:
+        ids, tables = folded
+        assert wide and len(tables) == 16 and 54 not in bf and 54 not in fp
+        bf[54] = 1
+        inputs = [ids, *tables]
     cbs = []
     modes = [ttnn.UnpackToDestMode.Default] * 64
     for cb, count in (bf | fp).items():
@@ -202,6 +209,9 @@ def run(
         timing.buffer_address() if timing is not None else 0,
         *(x.buffer_address() for x in aux),
     ]
+    if folded is not None:
+        assert len(args) == 19 and (first_tile + length // 32) <= ids.shape[0]
+        args.extend(t.buffer_address() for t in inputs)
     runtime = ttnn.RuntimeArgs()
     for i in range(100):
         runtime[i % 10][i // 10] = [i, *args]
@@ -233,6 +243,7 @@ def run(
                 kernel_source=str(Path(__file__).parent / "kernels" / f"mamba_scan_{name}.cpp"),
                 core_ranges=cores,
                 defines=[("BATCH_SIZE", "1")]
+                + ([("FOLDED_INPUT", "1")] if folded is not None and name == "reader" else [])
                 + ([("MAMBA", "1")] if name == "writer" else [])
                 + ([("SCAN_ROW_OFFSET", "1")] if name == "reader" and packed_start is not None else [])
                 + ([("MAMBA_WIDE", "1")] if wide else [])
@@ -268,5 +279,5 @@ def run(
             )
         )
     desc = ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=flags)
-    ttnn.generic_op([projected, metadata, *aux] + ([timing] if timing is not None else []) + [output], desc)
+    ttnn.generic_op([*inputs, metadata, *aux] + ([timing] if timing is not None else []) + [output], desc)
     return output

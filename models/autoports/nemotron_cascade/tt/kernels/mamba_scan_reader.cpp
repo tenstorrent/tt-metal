@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 #include "api/dataflow/dataflow_api.h"
+#ifdef FOLDED_INPUT
+#include "folded_input.hpp"
+#endif
 #include "mamba_reader.hpp"
 #ifdef MAMBA_FUSED_POST
 #include "prompt_read.hpp"
@@ -56,15 +59,19 @@ void kernel_main() {
     constexpr uint32_t projected = 3;
 #else
     uint32_t blocks = get_arg_val<uint32_t>(1);
-    constexpr uint32_t projected = 2;
+    [[maybe_unused]] constexpr uint32_t projected = 2;
 #endif
 #ifdef MAMBA_WIDE
     constexpr uint32_t bytes = 4;
 #else
     constexpr uint32_t bytes = 2;
 #endif
+#ifdef FOLDED_INPUT
+    const InterleavedAddrGen<true> tokens = {.bank_base_address = get_arg_val<uint32_t>(20), .page_size = 128};
+#else
     const InterleavedAddrGen<true> in = {
         .bank_base_address = get_arg_val<uint32_t>(projected), .page_size = 1024 * bytes};
+#endif
     const InterleavedAddrGen<true> hist = {
         .bank_base_address = get_arg_val<uint32_t>(mamba_aux + 2), .page_size = 96 * bytes};
     const uint32_t buf = get_write_ptr(24);
@@ -183,15 +190,28 @@ void kernel_main() {
         const uint32_t offset = b * 81;
 #endif
         const uint32_t src = get_write_ptr(4) + xbc * (1024 * bytes);
+#ifdef FOLDED_INPUT
+        const uint32_t ids = get_write_ptr(54);
+        noc_async_read_page(offset / 81, tokens, ids);
+        noc_async_read_barrier();
+#endif
         if (need_history || core == 48) {
+#ifdef FOLDED_INPUT
+            folded_column<21>(ids, page, 32, src);
+#else
             noc_async_read_page(offset + page, in, src);
+#endif
         }
 #ifdef EARLY_GATE
         if (lane < 32) {
 #else
         if (worker < 32) {
 #endif
+#ifdef FOLDED_INPUT
+            folded_column<21>(ids, core, 32, get_write_ptr(4) + gate * (1024 * bytes));
+#else
             noc_async_read_page(offset + core, in, get_write_ptr(4) + gate * (1024 * bytes));
+#endif
         }
         noc_async_read_barrier();
         if (need_history) {

@@ -134,11 +134,13 @@ class Prompt:
                     prompt_projection.post(mesh, x, self.partials, None, y, self.collective)
             else:
                 z, mixed = self._operands(layer)
-                prompt_projection.project(mesh, x, layer, z, **embed)
+                folded = (self.ids, m.folded) if not i and m.folded is not None else None
+                if folded is None:
+                    prompt_projection.project(mesh, x, layer, z, **embed)
                 if packed is not None:
-                    packed.mix(z, mixed, layer)
+                    packed.mix(z, mixed, layer, folded=folded)
                 elif layer["mode"] == "MAMBA":
-                    mamba_prefill.run(mesh, z, mixed, layer["aux"], m.meta, self.length)
+                    mamba_prefill.run(mesh, z, mixed, layer["aux"], m.meta, self.length, folded=folded)
                 else:
                     attention_prefill.run(mesh, z, mixed, layer["aux"], m.meta, m.table, self.length)
                 prompt_projection.post(mesh, x, mixed, layer, y, self.collective, **embed)
@@ -179,9 +181,11 @@ class Prompt:
                 width = layer["width"]
                 z, mixed = self._operands(layer)
                 embed = {} if i else dict(ids=self.ids, embeddings=m.embeddings)
-                run(mesh, 32, "PROJECTION_ONLY", width, x, layer["gamma"], layer["up"], None, z, **embed)
+                folded = (self.ids, m.folded) if not i and m.folded is not None else None
+                if folded is None:
+                    run(mesh, 32, "PROJECTION_ONLY", width, x, layer["gamma"], layer["up"], None, z, **embed)
                 if mode == "MAMBA":
-                    mamba_prefill.run(mesh, z, mixed, layer["aux"], m.meta, 32)
+                    mamba_prefill.run(mesh, z, mixed, layer["aux"], m.meta, 32, folded=folded)
                 else:
                     attention_prefill.run(mesh, z, mixed, layer["aux"], m.meta, m.table, 32)
                 run(mesh, 32, "POST_ONLY", 84, x, None, mixed, layer["down"], y, **tp, **embed)
