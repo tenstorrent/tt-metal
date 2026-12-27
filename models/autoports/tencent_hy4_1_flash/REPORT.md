@@ -166,6 +166,17 @@ Repeats with 16 different texts in use at 1000-1199, 2060-2259 and 3700-3899, an
 **At 131,072, one user: the check FAILED, by one position.** own_131k behind 130,304, 513 positions with a next token the model wrote, against the full fp32 pass: top-1 94.93 +-2.07 (487 of 513; the bound of 95.0 needs 488),
 KL 0.0129 +-0.0029 (bound 0.020, held). It stays failed. Against fp32 on the device's own stored state the same steps have KL 0.0092 and top-1 96.69, so part of the distance comes from the state that prefill left.
 
+All 640 tokens the model wrote in the same text, prompt of 130,431 read by prefill as served, on the first eval round's build (d5da20123ad, 1227_000603_long16, rc 0; limits set before: KL 0.020, top-1 95.0):
+
+| | KL to fp32 | Top-1 |
+|---|---|---|
+| one user | 0.0135 +-0.0022 | 95.00 +-1.00 (608 of 640) |
+| 16 users, 14 other rows at 0 to 36,000 tokens | 0.0134 +-0.0022 | 95.00 +-1.50 (608 of 640) |
+| 16 users - one user, in pairs | -0.00019 +-0.00034 | 0.00 +-0.79 |
+
+Both pass with exactly the 608 that the bound needs, so this is on the edge and no contradiction to the failed check, whose 513 positions are mostly the same ones. The 16-user program is as accurate as the one-user program there.
+Another slot with its own read of the prompt, five steps later: 640 of 640 rows of logits bit for bit equal.
+
 A decode step on the device's stored state, against fp32 on the same state (text of 1M tokens, 640 positions each):
 
 | Behind | KL | Top-1 |
