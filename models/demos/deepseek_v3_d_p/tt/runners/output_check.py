@@ -98,18 +98,21 @@ def check_output_finite(rank: int, kv: MlaKvCache, mesh_device, **kwargs) -> Non
     """Log the verdict line and raise on any non-finite row (``count_nonfinite_rows`` arguments)."""
     t0 = time.perf_counter()
     bad, total = count_nonfinite_rows(kv, mesh_device, **kwargs)
-    elapsed = time.perf_counter() - t0
-    slots = kwargs["slot_extents"]
+    report_output_finite(rank, kwargs["layer"], kwargs["slot_extents"], bad, total, time.perf_counter() - t0)
+
+
+def report_output_finite(rank: int, layer: int, slots: dict[int, int], bad: int, total: int, elapsed: float) -> None:
+    """Emit the same CI verdict for row-major KV and model-specific output checks."""
     ok = bad == 0 and total > 0
     # print, not the logger: the CI gate reads this line from the rank log whatever LOGURU_LEVEL a leg sets.
     print(
         f"[pp rank {rank}] {VERDICT} {'ok' if ok else 'FAIL'} nonfinite_rows={bad} rows={total} "
-        f"cache_layer={kwargs['layer']} slots={dict(sorted(slots.items()))} elapsed_s={elapsed:.1f}",
+        f"cache_layer={layer} slots={dict(sorted(slots.items()))} elapsed_s={elapsed:.1f}",
         flush=True,
     )
     if not ok:
         raise RuntimeError(
-            f"output check: {bad} of {total} rows of cache layer {kwargs['layer']} are not finite"
+            f"output check: {bad} of {total} rows of cache layer {layer} are not finite"
             if total
             else "output check read no rows: no chunk was served"
         )

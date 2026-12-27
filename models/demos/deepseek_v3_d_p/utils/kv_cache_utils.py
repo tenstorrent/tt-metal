@@ -445,6 +445,8 @@ def populate_kv_chunk_address_table_block_cyclic(
     tp_axis=None,
     alias_rows=None,
     chunk_size_global=PREFILL_CHUNK_TOKENS,
+    *,
+    logical_length=None,
 ):
     """
     Populate ONE config (``config_id``) of an existing KvChunkAddressTable from a device cache tensor.
@@ -471,11 +473,18 @@ def populate_kv_chunk_address_table_block_cyclic(
         chunk_size_global: the block-cyclic period, i.e. the prefill chunk size the cache was written
             with (update_padded_kv_cache places each chunk's C/sp tokens on every SP row). 5120 by
             default; a 4x4 stage runs 2560.
+        logical_length: publish only this many positions while retaining the full padded slab stride.
         (remaining args as in create_kv_chunk_address_table_block_cyclic)
 
     Returns:
         lookup_table: the same table, with config_id populated.
     """
+
+    if logical_length is not None:
+        if stage_layout is None:
+            raise ValueError("Padded records require gathered stage layouts")
+        if not 0 < logical_length <= seq_len or logical_length % NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK:
+            raise ValueError("Invalid logical record extent")
 
     # Row a dense cache layer is published at; identity unless the cache is compacted.
     def _table_row(dense_layer):
@@ -559,13 +568,16 @@ def populate_kv_chunk_address_table_block_cyclic(
                                 for position in range(
                                     chunk_token_start, chunk_token_end, NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK
                                 ):
-                                    location = ttnn.experimental.disaggregation.KvCacheLocation()
-                                    location.noc_addr = (curr_bank_id << 32) | (dram_bank_base_addr + curr_bank_offset)
-                                    location.size_bytes = chunk_size_bytes
-                                    location.device_group_index = group_idx
-                                    lookup_table.set(table_row, position, slot, location, config_id)
-                                    for alias in aliases:
-                                        lookup_table.set(alias, position, slot, location, config_id)
+                                    if logical_length is None or position < logical_length:
+                                        location = ttnn.experimental.disaggregation.KvCacheLocation()
+                                        location.noc_addr = (curr_bank_id << 32) | (
+                                            dram_bank_base_addr + curr_bank_offset
+                                        )
+                                        location.size_bytes = chunk_size_bytes
+                                        location.device_group_index = group_idx
+                                        lookup_table.set(table_row, position, slot, location, config_id)
+                                        for alias in aliases:
+                                            lookup_table.set(alias, position, slot, location, config_id)
 
                                     curr_bank_id = (curr_bank_id + 1) % num_dram_banks
                                     if curr_bank_id == 0:
@@ -914,6 +926,9 @@ def populate_kv_chunk_address_table_dflash(
 
 def _kda_local_segments(geometry, kind: str, sp_row: int, tp_col: int):
     """One chip's segments of one layer: ``(global segment, shard index within the layer's batch)``."""
+    # Nonuniform head ownership and rectangular states can supply their own local numbering.
+    if hasattr(geometry, "local_segments"):
+        return geometry.local_segments(kind, sp_row, tp_col)
     if kind == "kda_recurrent":
         return [
             (

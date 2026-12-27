@@ -1690,6 +1690,10 @@ class TtPrefillRuntime:
             for mla in self._dispatching_full_layers()
         )
 
+    def _chunk_trace_controller(self, start: Optional[int], end: Optional[int]) -> SubDeviceTraceController:
+        """Select a single-chunk capture. A model can specialize a short, aligned last chunk."""
+        return self._dispatch_captures[0] if self._replays_dispatching(start) else self._controller
+
     def _replays_dispatching(self, start: Optional[int]) -> bool:
         """Use the deepest chunk's start. If only device metadata has it, dispatch whenever a prefix might be clipped."""
         if self._dispatch_captures is None or self._full_layers_from is None:
@@ -1794,7 +1798,7 @@ class TtPrefillRuntime:
         dispatching = SubDeviceTraceController(self.mesh_device)
         if self._on_layer_complete is not None:
             dispatching.set_layer_ack_callback(self._on_layer_complete)
-        with self._full_layers_dispatching(dispatching):
+        with self._use_trace_controller(dispatching, dispatch=True):
             region_before = dispatching.trace_bytes()  # (the whole trace region in use)
             programs_before = self.mesh_device.num_program_cache_entries()
             self._capture_into(
@@ -1818,7 +1822,7 @@ class TtPrefillRuntime:
         has room for one more (the dispatching full capture, `dispatching_bytes`, bounds each); a count without its
         capture replays the dispatching full one."""
         dispatching, partials = self._dispatch_captures
-        with self._full_layers_dispatching(dispatching):
+        with self._use_trace_controller(dispatching, dispatch=True):
             for real in self._controllers_by_real_count:
                 if self._trace_room() < dispatching_bytes:
                     break
@@ -1836,16 +1840,17 @@ class TtPrefillRuntime:
         )
 
     @contextlib.contextmanager
-    def _full_layers_dispatching(self, controller: SubDeviceTraceController):
-        """Makes `controller` the runtime's and its full layers dispatch, then restores the first capture's controller
-        and gathering full layers."""
+    def _use_trace_controller(self, controller: SubDeviceTraceController, *, dispatch: bool):
+        """Record an additional forward and restore the original controller and KV transport."""
         first = self._controller
         self._controller = controller
         try:
-            self._set_full_layers_dispatch(True)
+            if dispatch:
+                self._set_full_layers_dispatch(True)
             yield
         finally:
-            self._set_full_layers_dispatch(False)
+            if dispatch:
+                self._set_full_layers_dispatch(False)
             self._controller = first
             self.model.set_trace_controller(first)
 
@@ -2590,8 +2595,7 @@ class TtPrefillRuntime:
                 indexer_indices,
                 dflash_partial=dflash_partial,
             )
-            controller = self._dispatch_captures[0] if self._replays_dispatching(actual_start) else self._controller
-            controller.replay(variant=mtp_variant)
+            self._chunk_trace_controller(actual_start, actual_end).replay(variant=mtp_variant)
 
             # Non-last rank: return the persistent output activation (replay just refreshed it) for the
             # driver to forward downstream over D2D. Last/single rank: the populated KV cache is the output.

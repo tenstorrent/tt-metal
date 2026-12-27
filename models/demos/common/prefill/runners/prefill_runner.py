@@ -556,12 +556,19 @@ def _make_socket_metadata_buffer(mesh_device, metadata_size_bytes: int) -> ttnn.
 
 
 def _layer_ack_record_bytes(rank: int) -> int:
-    """The D2H layer-ack record: with more than one chunk per forward, each chunk's own 12 B record (whether
-    the runner runs the chunks one by one or the adapter's prefill_forward runs them), else the metadata this
-    rank received."""
+    """Tagged acks append the global layer and the service's claim index to one chunk identity."""
+    if ADAPTER.tagged_layer_acks:
+        return CHUNK_BYTES + 2 * 4
     if FORWARD_CHUNKS > 1:
         return CHUNK_BYTES
     return CHUNK_METADATA_SIZE_BYTES if rank == 0 else D2D_METADATA_SIZE_BYTES
+
+
+def _start_layer_ack_service(service, drained: int = 0) -> None:
+    if ADAPTER.tagged_layer_acks:
+        service.start(first_sequence=drained)
+    else:
+        service.start()
 
 
 def _next_power_of_two(n: int) -> int:
@@ -2070,8 +2077,7 @@ def _serve_request(
                 metadata_size_bytes=_layer_ack_record_bytes(stage),
                 metadata_ring=True,
             )
-            # The D2H record is the chunk's metadata {slot_id, actual_start, actual_end}; LayerAckService labels it
-            # and detects a dropped record from it.
+            # LayerAckService validates each chunk's record order and, when supplied, the device tags.
             layer_ack_service = ttnn.LayerAckService(
                 d2h_service,
                 ring_shm_name,
@@ -2083,7 +2089,7 @@ def _serve_request(
             if runtime.config.use_trace:
                 runtime.set_d2h_ack_service(d2h_service)
             else:
-                layer_ack_service.start()
+                _start_layer_ack_service(layer_ack_service)
             producer = _attach_media_failure_sink(
                 runtime, lambda: LayerCompletionQueue.connect(ring_shm_name, connect_timeout_ms=30000)
             )
@@ -2128,7 +2134,7 @@ def _serve_request(
         if runtime.config.use_trace:
             runtime.set_d2h_ack_service(d2h_service)
         else:
-            layer_ack_service.start()
+            _start_layer_ack_service(layer_ack_service)
 
         def _discard_mirror_records():
             while not _shutdown:
@@ -2251,7 +2257,7 @@ def _serve_request(
                 d2h_service.read_metadata()
             if n_warm:
                 logger.info(f"[migration] drained {n_warm} D2H warm-up ack records from the trace capture")
-            layer_ack_service.start()
+            _start_layer_ack_service(layer_ack_service, drained=n_warm)
 
     if rank == master_rank and os.environ.get(model_descriptor.PATH_ENV):
         _write_model_descriptor(service_id, ack_shm_name)
@@ -2293,20 +2299,6 @@ def _serve_request(
             recv_dflash_partial=dflash_separate and not is_first_rank,
             hang_detector=hang_detector,
         )
-        if output_check.enabled() and runtime.config.is_last_rank:
-            kv = kv_caches.kvpe
-            num_cache_layers = kv.storage.shape[0] // runtime.config.cache_num_users
-            output_check.check_output_finite(
-                rank,
-                kv,
-                mesh_device,
-                layer=num_cache_layers - 1,
-                num_layers=num_cache_layers,
-                slot_extents=extents,
-                chunk_size=CHUNK_SIZE,
-                sp_axis=SP_AXIS,
-                tp_axis=TP_AXIS,
-            )
     finally:
         if hang_detector is not None:
             hang_detector.stop()
@@ -2322,6 +2314,20 @@ def _serve_request(
             producer.shutdown()
         if router is not None:
             router.stop()
+
+    # Finish the completion handshake on every rank before the last rank scans its caches.
+    # A full-depth scan can outlast the router's wait for a peer to stop.
+    if output_check.enabled() and runtime.config.is_last_rank:
+        ADAPTER.check_output_finite(
+            rank,
+            kv_caches,
+            mesh_device,
+            cache_num_users=runtime.config.cache_num_users,
+            slot_extents=extents,
+            chunk_size=CHUNK_SIZE,
+            sp_axis=SP_AXIS,
+            tp_axis=TP_AXIS,
+        )
 
 
 if __name__ == "__main__":
