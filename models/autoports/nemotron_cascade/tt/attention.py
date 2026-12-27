@@ -21,6 +21,13 @@ def projection_mode():
     return mode
 
 
+def split_keys():
+    active = {int(i) for i in os.environ.get("CASCADE_SPLIT_KEYS", "").split(",") if i}
+    if not active.issubset((5, 12, 19, 26, 33, 42)) or active and projection_mode() < 3:
+        raise ValueError("Split K requires attention layer numbers and CASCADE_WIDE_ATTENTION >=3")
+    return active
+
+
 def cbs():
     # CB 10..12 carry the position, head-major query, and writer metadata.
     # 13/14 double-buffer one 128x128 K/V per worker. 15 is the tail mask.
@@ -45,12 +52,12 @@ def unpack_modes():
     return modes
 
 
-def prepare(mesh, pages, block):
+def prepare(mesh, pages, block, *, split_key=False):
     if block != 128 or pages <= 0:
         raise ValueError("Cascade requires a non-empty pool with block_size=128")
     return [
         ttnn.allocate_tensor_on_device(
             ttnn.Shape([pages, block, 128]), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
         )
-        for _ in range(2)
+        for _ in range(3 if split_key else 2)
     ]

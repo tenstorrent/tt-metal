@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include "attention_query.hpp"
 
 #ifdef SPLIT_QUERY
 #ifdef TRISC_MATH

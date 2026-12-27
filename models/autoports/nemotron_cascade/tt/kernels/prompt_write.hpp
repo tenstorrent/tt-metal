@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include "attention_query.hpp"
 #define PROJECTION_ONLY 1
 #include "fabric.hpp"
 #include "profile.hpp"
@@ -482,8 +483,8 @@ inline void write_prompt_group(uint32_t core, uint32_t group) {
 #endif
     const InterleavedAddrGen<true> out = {.bank_base_address = get_arg_val<uint32_t>(5), .page_size = bytes};
 #ifdef SPLIT_QUERY
-    constexpr uint32_t stride = 72;
-    const uint32_t count = core < 32 ? 8 : 4;
+    constexpr uint32_t stride = cascade_query::stride;
+    const uint32_t count = core < cascade_query::low_columns ? 8 : 4;
 #else
     constexpr uint32_t stride = WIDTH, count = 4;
 #endif
@@ -493,7 +494,7 @@ inline void write_prompt_group(uint32_t core, uint32_t group) {
         const uint32_t tile = (group * 4 + r) * stride + core;
         noc_async_write_page(tile, out, get_read_ptr(dst) + r * bytes);
 #ifdef SPLIT_QUERY
-        if (core < 32) {
+        if (core < cascade_query::low_columns) {
             noc_async_write_page(tile + WIDTH, out, get_read_ptr(dst) + (r + 4) * bytes);
         }
 #endif

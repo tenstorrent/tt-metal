@@ -402,8 +402,10 @@ def _run(
     if split_qkv:
         flags.append(("SPLIT_QKV", "1"))
     if split_query:
-        if output.shape[-1] != 2304:
-            raise ValueError("Split queries require a 2304-column QKV result")
+        if output.shape[-1] not in (2304, 2560):
+            raise ValueError("Expected a 2304 or 2560-column projection with split Q")
+        if output.shape[-1] == 2560:
+            flags.append(("SPLIT_KEY", "1"))
         flags.append(("SPLIT_QUERY", "1"))
         if projection_mode() == 4:
             flags.extend([("FACE_SPLIT_BITS", "3"), ("FACE_SPLIT_K", "8")])

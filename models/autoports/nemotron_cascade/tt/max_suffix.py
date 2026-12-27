@@ -60,10 +60,14 @@ class Suffix:
             self.x[i, sl].copy_(ttnn.to_torch(ttnn.get_device_tensors(y)[0]).view(-1, 2688)[:n])
             if n > 1 and i in self.attn:
                 g = self.groups[n]
-                projection = g.projections[1280]
+                projection = g._operands(self.m.layers[i])[0]
                 qkv = tiles(projection, projection.shape[-1])
-                if qkv.shape[-1] == 2304:
-                    qkv = torch.cat((qkv[..., :1024].float() + qkv[..., 1280:].float(), qkv[..., 1024:1280]), dim=-1)
+                if qkv.shape[-1] == 2560:
+                    self.attn[i].setdefault("projected_low", []).append(qkv[..., 2304:2432].clone())
+                if qkv.shape[-1] >= 2304:
+                    qkv = torch.cat(
+                        (qkv[..., :1024].float() + qkv[..., 1280:2304].float(), qkv[..., 1024:1280]), dim=-1
+                    )
                 self.attn[i]["qkv"].append(qkv)
                 mixed = g._operands(self.m.layers[i])[1]
                 value = tiles(mixed, mixed.shape[-1])
@@ -89,7 +93,8 @@ class Suffix:
         print("Saved all residuals", flush=True)
         for i, rec in self.attn.items():
             data = {k: torch.cat(v, dim=1) for k, v in rec.items()}
-            for name, t in zip(("k", "v"), self.m.layers[i]["aux"], strict=True):
+            names = ("k", "v", "k_low") if "projected_low" in rec else ("k", "v")
+            for name, t in zip(names, self.m.layers[i]["aux"], strict=True):
                 # Keep just one copy of each KV head. Drop every inactive
                 # physical page, which can hold uninitialized guard data.
                 a = tiles(t, 128, ranks=(0, 2)).view(2, -1, 128, 128)

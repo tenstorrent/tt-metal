@@ -100,6 +100,7 @@ def weight_tiles(m):
     precise = dict(
         history=sum(l["mode"] == "MAMBA" and l["aux"][2].dtype == ttnn.float32 for l in m.layers),
         attention=attention.projection_mode(),
+        key_planes=len(attention.split_keys()),
         experts=wide,
         gate_input=len(experts) if os.getenv("CASCADE_ROUTER_LO", "0") == "1" else wide,
         gate_weights=sum(l["up"].shape[-2] == 5376 for l in experts),
@@ -180,9 +181,12 @@ class Model:
     def allocate_cache(self, pages, block):
         if self.pages or block != 128 or pages < 1:
             raise ValueError("Expected first allocation of 128-token blocks")
-        for args in self.layers:
+        split_keys = attention.split_keys()
+        for index, args in enumerate(self.layers):
             if args["mode"] == "ATTENTION":
-                args["aux"] = attention.prepare(self.mesh, pages + (8 if self.bulk else 1), block)
+                args["aux"] = attention.prepare(
+                    self.mesh, pages + (8 if self.bulk else 1), block, split_key=index in split_keys
+                )
         self.pages = pages
         ttnn.synchronize_device(self.mesh)
         print(f"Cascade allocated {pages*block} KV tokens on TP4", flush=True)

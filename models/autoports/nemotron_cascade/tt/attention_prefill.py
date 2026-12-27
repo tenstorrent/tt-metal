@@ -15,12 +15,15 @@ KERNELS = Path(__file__).parent / "kernels"
 def run(mesh, projected, output, aux, metadata, page_table, length, *, wide=True, packed_start=None):
     """Use the first position of metadata and row zero of page_table.
 
-    Per-rank BF16 tile shapes are [T,1280] or [T,2304], [T,1024] or [T,2048] and two
+    Per-rank BF16 tile shapes are [T,1280], [T,2304] or [T,2560], [T,1024] or [T,2048] and two or three
     [pages,128,128] cache buffers, with T = ceil(length/32)*32.
     """
     split_mixed = output.shape[-1] == 2048
+    split_key = projected.shape[-1] == 2560
+    if len(aux) != (3 if split_key else 2):
+        raise ValueError("Split K and cache buffer count disagree")
     tiles = (length + 31) // 32
-    if length < 1 or projected.shape[-1] not in (1280, 2304) or output.shape[-1] not in (1024, 2048):
+    if length < 1 or projected.shape[-1] not in (1280, 2304, 2560) or output.shape[-1] not in (1024, 2048):
         raise ValueError("Expected nonempty prefill with 8 Q heads and one local KV head")
     # Share each 128-token KV read across as many heads as possible while
     # maintaining enough independent work to fill the grid.
@@ -50,7 +53,7 @@ def run(mesh, projected, output, aux, metadata, page_table, length, *, wide=True
         c = mesh.worker_core_from_logical_core(ttnn.CoreCoord(i, i if j is None else j))
         return c.x + c.y * 256
 
-    tensors = [projected, output, *aux, metadata, page_table]
+    tensors = [projected, output, *aux[:2], metadata, page_table]
     args = [t.buffer_address() for t in tensors]
     if packed_start is not None:
         if packed_start < 0 or packed_start % 128 or length != 128:
@@ -62,9 +65,17 @@ def run(mesh, projected, output, aux, metadata, page_table, length, *, wide=True
         args[0] += packed_start // 32 * (projected.shape[-1] // 32 // 8) * 2048
         args[1] += packed_start // 32 * (output.shape[-1] // 32 // 8) * 2048
     args[5:5] = [xy(0), xy(width - 1, 9)]
+    args.append(length)
+    if split_key:
+        tensors.append(aux[2])
+        args.append(aux[2].buffer_address())
 
     def add_group(begin, end, n, region):
         bf = {0: 1, 1: 16, 2: 8, 3: 1, 4: 8 * n, 5: 32, 6: 32, 7: 8 * n, 8: 8 * n}
+        if split_key:
+            bf[2] = 12
+            if n <= 4:
+                bf[5] = 64
         fp = {9: 4 * n, 10: n, 11: n, 12: 4 * n, 13: n, 14: n, 15: 4 * n, 16: n}
         if wide and n == 2:
             fp[20] = n
@@ -82,7 +93,7 @@ def run(mesh, projected, output, aux, metadata, page_table, length, *, wide=True
                     modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
         rt = ttnn.RuntimeArgs()
         for i in range(begin, end):
-            rt[i % width][i // width] = [i, *args, length]
+            rt[i % width][i // width] = [i, *args]
         configs = {
             "reader": ttnn.DataMovementConfigDescriptor(
                 processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0
@@ -110,10 +121,11 @@ def run(mesh, projected, output, aux, metadata, page_table, length, *, wide=True
                         ("PREFILL_WORKERS", str(width * 10)),
                         ("ATTENTION", "1"),
                     ]
-                    + ([("SPLIT_QUERY", "1")] if projected.shape[-1] == 2304 else [])
+                    + ([("SPLIT_QUERY", "1")] if projected.shape[-1] >= 2304 else [])
+                    + ([("SPLIT_KEY", "1")] if split_key else [])
                     + (
                         [("FACE_SPLIT_BITS", "3"), ("FACE_SPLIT_K", "8")]
-                        if projected.shape[-1] == 2304 and projection_mode() == 4
+                        if projected.shape[-1] >= 2304 and projection_mode() == 4
                         else []
                     )
                     + ([("SPLIT_GQA_POST", "1")] if split_mixed else [])

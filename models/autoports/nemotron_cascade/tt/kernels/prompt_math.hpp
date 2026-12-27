@@ -75,7 +75,7 @@ inline void project_columns(uint32_t core) {
         cb_pop_front(2, depth * 8);
     }
 #ifdef SPLIT_QUERY
-    if (core < 32) {
+    if (core < cascade_query::low_columns) {
         emit_query<4>();
     } else
 #endif

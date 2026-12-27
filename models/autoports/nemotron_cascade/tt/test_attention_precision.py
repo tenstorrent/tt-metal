@@ -68,9 +68,10 @@ def verify_layout(mesh, z, m, mapping, projected, width, n):
     assert n in (32, 128, 256, 512, 1024)
     baseline = download(m, width)
     sentinel = -13.25
+    offsets = (1024, 1152, 2304) if projected.shape[-1] == 2560 else (1024, 1152)
 
     def reset(count, packed):
-        cache = [upload(mesh, torch.full((4, 8, 128, 128), sentinel, dtype=torch.bfloat16), True) for _ in range(2)]
+        cache = [upload(mesh, torch.full((4, 8, 128, 128), sentinel, dtype=torch.bfloat16), True) for _ in offsets]
         result = upload(mesh, torch.full((4, n, width), sentinel, dtype=torch.bfloat16), True)
         metadata = []
         for start in range(0, n, 128) if packed else (0,):
@@ -91,9 +92,9 @@ def verify_layout(mesh, z, m, mapping, projected, width, n):
         torch.testing.assert_close(actual[:, :count], baseline[:, :count], atol=0, rtol=0)
         if n >= 128:
             assert not torch.count_nonzero(actual[:, count:]), "Nonzero padded mixed output"
-        for j in range(2):
+        for j, offset in enumerate(offsets):
             values = download(cache[j], 128)
-            expected = projected[:, :count, 1024 + j * 128 : 1152 + j * 128]
+            expected = projected[:, :count, offset : offset + 128]
             torch.testing.assert_close(values[:, :count], expected, atol=0, rtol=0)
             assert torch.all(values[:, count:] == sentinel), "Cache overrun"
 
@@ -117,25 +118,26 @@ def measure(mesh, pool, layer, x, ref, index, n, mode, seed, timed, args):
     meta = torch.full((1, 32), -1, dtype=torch.int32)
     table = torch.zeros(16, 8192, dtype=torch.int32)
     mixed_width = 2048 if mode >= 2 else 1024
+    names = ("k", "v", "k_low") if args.split_key else ("k", "v")
     if n >= 32:
-        q_width = 2304 if mode >= 3 else 1280
+        q_width = 2560 if args.split_key else 2304 if mode >= 3 else 1280
         z = upload(mesh, torch.zeros(4, r, q_width), True)
         mixed = upload(mesh, torch.zeros(4, r, mixed_width), True)
         meta[0, :2] = 0
         table[0, :8] = torch.arange(8, dtype=torch.int32)
-        cache = attention.prepare(mesh, 8, 128)
+        cache = attention.prepare(mesh, 8, 128, split_key=args.split_key)
     else:
         # User i sees the same causal prefix as query first+i in prefill.
         # Clear the appended row to independently verify decode writes.
         assert seed is not None and first + n <= len(seed["y"])
         stride = (first + n + 127) // 128
-        pages = [torch.zeros(4, n, stride * 128, 128, dtype=torch.bfloat16) for _ in range(2)]
+        pages = [torch.zeros(4, n, stride * 128, 128, dtype=torch.bfloat16) for _ in names]
         for row in range(n):
             position = first + row
             meta[0, 2 * row] = row
             meta[0, 2 * row + 1] = position
             table[row, :stride] = torch.arange(row * stride, (row + 1) * stride)
-            for p, name in zip(pages, "kv", strict=True):
+            for p, name in zip(pages, names, strict=True):
                 p[:, row, :position] = seed[name][:, :position]
         cache = [upload(mesh, v.reshape(4, n * stride, 128, 128), True) for v in pages]
     metadata = ttnn.to_device(host_tensor(mesh, meta), mesh)
@@ -190,17 +192,22 @@ def measure(mesh, pool, layer, x, ref, index, n, mode, seed, timed, args):
         if args.verify_joins:
             verify_layout(mesh, z, mixed, mapping, qkv, mixed_width, n)
     err = {name: compare(val, ref[name][first : first + n])["rel"] for name, val in result.items()}
-    for i, name in enumerate("kv"):
+    for i, name in enumerate(names):
         values = download(cache[i], 128)
         if n >= 32:
             values = values[:, :n]
-            torch.testing.assert_close(values, qkv[:, :, 1024 + i * 128 : 1152 + i * 128], atol=0, rtol=0)
+            offset = (1024, 1152, 2304)[i]
+            torch.testing.assert_close(values, qkv[:, :, offset : offset + 128], atol=0, rtol=0)
         else:
             values = values[:, first :: stride * 128 + 1]
             torch.testing.assert_close(values, seed[name][:, first : first + n], atol=0, rtol=0)
         assert torch.equal(values[::2], values[1::2])
-        err[name] = compare(values[::2].transpose(0, 1), ref[name][first : first + n])["rel"]
+        if name != "k_low":
+            err[name] = compare(values[::2].transpose(0, 1), ref[name][first : first + n])["rel"]
         result[name] = values
+    if args.split_key:
+        reconstructed = result["k"].float() + result["k_low"].float()
+        err["reconstructed_k"] = compare(reconstructed[::2].transpose(0, 1), ref["k"][first : first + n])["rel"]
     print(json.dumps(dict(index=index, n=n, mode=mode, us=us, err=err)), flush=True)
     return result
 
@@ -223,10 +230,14 @@ def max_teacher(mesh, pool, weights, args):
     qref = F.linear(F.rms_norm(x, (2688,), gamma.float(), 1e-5), params["q_proj.weight"].float()).view(n, 32, 128)
     cache = []
     kv = []
-    for name in ("k", "v"):
-        values = load(directory / f"{name}5.pt")
+    names = ("k", "v", "k_low") if args.split_key else ("k", "v")
+    for name in names:
+        values = load(directory / f"{name[0]}5.pt")
         assert values.shape == (total, 2, 128)
-        kv.append(values[-n:].clone())
+        if name == "k_low":
+            values = values - values.bfloat16().float()
+        else:
+            kv.append(values[-n:].clone())
         source = values.bfloat16().transpose(0, 1).repeat_interleave(2, dim=0).view(4, total // 128, 128, 128)
         source[:, start // 128 :].zero_()
         cache.append(upload(mesh, source, True))
@@ -244,7 +255,7 @@ def max_teacher(mesh, pool, weights, args):
     for mode in args.modes:
         print("L5 1048576 precision", mode, flush=True)
         os.environ["CASCADE_WIDE_ATTENTION"] = str(mode)
-        q_width = 2304 if mode >= 3 else 1280
+        q_width = 2560 if args.split_key else 2304 if mode >= 3 else 1280
         m_width = 2048 if mode >= 2 else 1024
         z = upload(mesh, torch.zeros(4, n, q_width), True)
         mixed = upload(mesh, torch.zeros(4, n, m_width), True)
@@ -277,6 +288,10 @@ def max_teacher(mesh, pool, weights, args):
             values = qkv[:, :, 1024 + index * 128 : 1152 + index * 128]
             assert torch.equal(values[::2], values[1::2])
             result[name] = compare(values[::2].transpose(0, 1), kv[index])
+        if args.split_key:
+            projected = qkv[..., 1024:1152].float() + qkv[..., 2304:2432].float()
+            assert torch.equal(projected[::2], projected[1::2])
+            result["reconstructed_k"] = compare(projected[::2].transpose(0, 1), kv[0])
         print("L5 errors", json.dumps(result), flush=True)
         samples = []
         for _ in range(5):
@@ -319,7 +334,7 @@ def exercise(mesh, args):
                         seed = result
                     else:
                         for key, val in result.items():
-                            want = seed[key][:, :n] if key in ("k", "v") else seed[key][:n]
+                            want = seed[key][:, :n] if key in ("k", "v", "k_low") else seed[key][:n]
                             torch.testing.assert_close(val, want, atol=0, rtol=0)
                 else:
                     if decode is None:
@@ -338,7 +353,12 @@ if __name__ == "__main__":
     parser.add_argument("--decode-prefix", type=int, default=0)
     parser.add_argument("--verify-joins", action="store_true")
     parser.add_argument("--teacher", type=Path, help="Also measure T1024 at the million-token limit using exact L5")
+    parser.add_argument(
+        "--split-key", action="store_true", help="Exercise a third K residual buffer for all test layers"
+    )
     args = parser.parse_args()
+    if args.split_key and min(args.modes) < 3:
+        parser.error("--split-key requires --modes 3 or 4")
     torch.set_num_threads(2)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
     dev = ttnn.open_mesh_device(

@@ -54,6 +54,12 @@ void kernel_main() {
     const InterleavedAddrGen<true> v = {.bank_base_address = get_arg_val<uint32_t>(4), .page_size = 2048};
     const InterleavedAddrGen<true> meta = {.bank_base_address = get_arg_val<uint32_t>(5), .page_size = 128};
     const InterleavedAddrGen<true> table = {.bank_base_address = get_arg_val<uint32_t>(8), .page_size = 32768};
+#ifdef SPLIT_KEY
+    constexpr uint32_t append_tiles = 12;
+    const InterleavedAddrGen<true> low = {.bank_base_address = get_arg_val<uint32_t>(10), .page_size = 2048};
+#else
+    constexpr uint32_t append_tiles = 8;
+#endif
     const auto info = get_write_ptr(0);
     const auto map_base = get_write_ptr(1);
     cb_reserve_back(0, 1);
@@ -72,12 +78,17 @@ void kernel_main() {
     for (uint32_t row = core * 32; row < length; row += worker_count * 32) {
         const uint32_t first = start + row;
         const uint32_t rows = minimum(length - row, 32);
-        for (uint32_t i = 0; i < 8; ++i) {
-            noc_async_read_page(row / 32 * cascade_query::stride + 32 + i, qkv, buf + i * 2048);
+        for (uint32_t i = 0; i < append_tiles; ++i) {
+            const uint32_t col = i < 8 ? 32 + i : 64 + i;
+            noc_async_read_page(row / 32 * cascade_query::stride + col, qkv, buf + i * 2048);
         }
         noc_async_read_barrier();
-        for (uint32_t i = 0; i < 8; ++i) {
+        for (uint32_t i = 0; i < append_tiles; ++i) {
+#ifdef SPLIT_KEY
+            const auto& cache = i < 4 ? k : i < 8 ? v : low;
+#else
             const auto& cache = i < 4 ? k : v;
+#endif
             const uint32_t src = buf + i * 2048;
             if (rows == 32 && first % 32 == 0) {
                 const uint32_t tile = map[first / 128] * 16 + first % 128 / 32 * 4 + i % 4;

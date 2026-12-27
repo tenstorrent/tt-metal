@@ -8,7 +8,9 @@ void kernel_main() {
     const auto core = get_arg_val<uint32_t>(0);
     const auto pages = get_arg_val<uint32_t>(1);
     const auto buf = get_write_ptr(0);
-    for (uint32_t t = 2; t < 14; t++) {
+    constexpr uint32_t buffers = get_compile_time_arg_val(0);
+    static_assert(buffers >= 12 && buffers <= 18);
+    for (uint32_t t = 2; t < 2 + buffers; t++) {
         const InterleavedAddrGen<true> data = {.bank_base_address = get_arg_val<uint32_t>(t), .page_size = 2048};
         noc_async_read_page(core % 16, data, buf);
         noc_async_read_barrier();

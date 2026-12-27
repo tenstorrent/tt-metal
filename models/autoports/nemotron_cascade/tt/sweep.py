@@ -12,13 +12,18 @@ import torch
 import ttnn
 
 from ..roofline import DRAM, SPEC, decode
+from .attention import split_keys
 from .layer import KERNELS
 from .model import Model, host_tensor, weight_tiles
 
 
 def seed(m):
-    cache = [t for layer in m.layers if layer["mode"] == "ATTENTION" for t in layer["aux"]]
-    assert len(cache) == 12
+    keys = split_keys()
+    layers = [(i, l) for i, l in enumerate(m.layers) if l["mode"] == "ATTENTION"]
+    assert len(layers) == 6 and keys.issubset(i for i, _ in layers)
+    assert all(len(l["aux"]) == 2 + (i in keys) for i, l in layers)
+    cache = [t for _, layer in layers for t in layer["aux"]]
+    assert len(cache) == 12 + len(keys)
     grid = ttnn.CoreRangeSet(
         [
             ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(9, 8)),
@@ -32,7 +37,11 @@ def seed(m):
     cb = ttnn.CBDescriptor(total_size=2048, core_ranges=grid, format_descriptors=[fmt])
     cfg = ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.RISCV_1_default)
     kernel = ttnn.KernelDescriptor(
-        kernel_source=str(KERNELS / "seed.cpp"), core_ranges=grid, runtime_args=rt, config=cfg
+        kernel_source=str(KERNELS / "seed.cpp"),
+        core_ranges=grid,
+        runtime_args=rt,
+        config=cfg,
+        compile_time_args=[len(cache)],
     )
     ttnn.generic_op(cache, ttnn.ProgramDescriptor(cbs=[cb], kernels=[kernel]))
     ttnn.synchronize_device(m.mesh)

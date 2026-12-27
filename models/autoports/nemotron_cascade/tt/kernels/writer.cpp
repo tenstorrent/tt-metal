@@ -3,6 +3,7 @@
 #include "fabric.hpp"
 #include "profile.hpp"
 #include "tp_partial.hpp"
+#include "attention_query.hpp"
 #if defined(DECODE_RING) || SIX_SLICES == 3
 #include "redistribute.hpp"
 #endif
@@ -281,16 +282,16 @@ void kernel_main() {
     mamba_collect(core, base);
 #else
 #ifdef SPLIT_QUERY
-    // Query columns publish two components at CB6 slots 0 and 1,
-    // K and V publish one. Retire normalized CB2 before aliasing it.
-    cb_reserve_back(4, 72);
-    const uint32_t local_count = core < 32 ? 2 : 1;
+    // Split columns publish two components at CB6 slots 0 and 1.
+    // Retire normalized CB2 before aliasing it.
+    cb_reserve_back(4, cascade_query::stride);
+    const uint32_t local_count = core < cascade_query::low_columns ? 2 : 1;
     if (core < WIDTH) {
         cb_wait_front(6, local_count);
     }
     barrier(core);
-    for (uint32_t i = 0; i < 72; ++i) {
-        const uint32_t column = (i + core) % 72;
+    for (uint32_t i = 0; i < cascade_query::stride; ++i) {
+        const uint32_t column = (i + core) % cascade_query::stride;
         const bool low = column >= WIDTH;
         pull(low ? column - WIDTH : column, get_read_ptr(6) + (low ? 2048 : 0), get_write_ptr(4) + column * 2048);
     }
@@ -299,7 +300,7 @@ void kernel_main() {
     if (core < WIDTH) {
         cb_pop_front(6, local_count);
     }
-    cb_push_back(4, 72);
+    cb_push_back(4, cascade_query::stride);
 #else
     collect<6, WIDTH, 4>(core);
 #endif
@@ -339,9 +340,9 @@ void kernel_main() {
         const InterleavedAddrGen<true> dst = {
             .bank_base_address = get_arg_val<uint32_t>(5), .page_size = bytes_per_tile};
 #if defined(PROJECTION_ONLY) && defined(SPLIT_QUERY)
-        const uint32_t count = col < 32 ? 2 : 1;
+        const uint32_t count = col < cascade_query::low_columns ? 2 : 1;
         cb_wait_front(result, count);
-        if (col < 32) {
+        if (col < cascade_query::low_columns) {
             noc_async_write_page(col + WIDTH, dst, get_read_ptr(result) + 2048);
         }
 #else

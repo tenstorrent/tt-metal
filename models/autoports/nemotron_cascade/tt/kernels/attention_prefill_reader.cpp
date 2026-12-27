@@ -54,6 +54,9 @@ void kernel_main() {
     const InterleavedAddrGen<true> qkv = {.bank_base_address = get_arg_val<uint32_t>(1), .page_size = 2048};
     const InterleavedAddrGen<true> keys = {.bank_base_address = get_arg_val<uint32_t>(3), .page_size = 2048};
     const InterleavedAddrGen<true> values = {.bank_base_address = get_arg_val<uint32_t>(4), .page_size = 2048};
+#ifdef SPLIT_KEY
+    const InterleavedAddrGen<true> low = {.bank_base_address = get_arg_val<uint32_t>(10), .page_size = 2048};
+#endif
     cb_wait_front(0, 1);
     const uint32_t start = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(0))[1];
     const uint32_t valid = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(0))[2];
@@ -101,7 +104,7 @@ void kernel_main() {
         }
         cb_push_back(4, local_heads * cascade_query::tiles);
         for (uint32_t page = lane; page * 128 < end; page += n) {
-            cb_reserve_back(5, 16);
+            cb_reserve_back(5, cascade_query::key_tiles);
             cb_reserve_back(6, 16);
             const uint32_t base = map[page] * 16;
             const auto kb = get_write_ptr(5);
@@ -109,6 +112,9 @@ void kernel_main() {
             for (uint32_t j = 0; j < 16; ++j) {
                 noc_async_read_page(base + j, keys, kb + (j % 4 * 4 + j / 4) * 2048);
                 noc_async_read_page(base + j, values, vb + j * 2048);
+#ifdef SPLIT_KEY
+                noc_async_read_page(base + j, low, kb + (16 + j % 4 * 4 + j / 4) * 2048);
+#endif
             }
             noc_async_read_barrier();
             // Zero uninitialized V before P @ V, even when P is exactly zero.
@@ -118,10 +124,13 @@ void kernel_main() {
                     const uint32_t valid = start + length > offset ? start + length - offset : 0;
                     zero_after(kb + (j % 4 * 4 + j / 4) * 2048, valid);
                     zero_after(vb + j * 2048, valid);
+#ifdef SPLIT_KEY
+                    zero_after(kb + (16 + j % 4 * 4 + j / 4) * 2048, valid);
+#endif
                 }
                 noc_async_read_barrier();
             }
-            cb_push_back(5, 16);
+            cb_push_back(5, cascade_query::key_tiles);
             cb_push_back(6, 16);
             if (page * 128 + 128 > first + 1) {
                 if (solo) {

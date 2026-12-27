@@ -480,6 +480,11 @@ def run(
     # component immediately after the high component of each K tile.
     attention_mode = projection_mode() if width == 40 and mode in ("ATTENTION", "PROJECTION_ONLY") else 0
     split_mixed = attention_mode >= 2 and mode == "ATTENTION"
+    split_key = (mode == "ATTENTION" and len(aux) == 3) or (
+        mode == "PROJECTION_ONLY" and width == 40 and output.shape[-1] == 2560
+    )
+    if split_key and attention_mode < 3:
+        raise ValueError("Split K requires split Q")
     spill = None
     if attention_mode:
         specs[60] = (84, ttnn.bfloat16)
@@ -489,8 +494,14 @@ def run(
         if attention_mode >= 3:
             if mode == "ATTENTION":
                 specs[11] = (8, ttnn.bfloat16)
-            elif output.shape[-1] != 2304:
-                raise ValueError("Split queries require a 2304-column QKV result")
+                if split_key:
+                    # Two 128x128 tiles per K page. Reclaim 36 BF16
+                    # tiles from the column FIFO, which advances by 12
+                    # except for the last 8 tiles of the O projection.
+                    specs[13] = (64, ttnn.bfloat16)
+                    specs[3] = (max(24, specs[3][0] - 36), ttnn.bfloat16)
+            elif output.shape[-1] not in (2304, 2560):
+                raise ValueError("Expected a 2304 or 2560-column projection with split Q")
         if split_mixed:
             # The CB60 low RMS operand retires before the grid barrier
             # publishing QKV. Reuse its storage for both O operands.
@@ -645,6 +656,8 @@ def run(
         defines.append(("SPLIT_QKV", "1"))
         if attention_mode >= 3:
             defines.append(("SPLIT_QUERY", "1"))
+            if split_key:
+                defines.append(("SPLIT_KEY", "1"))
         if attention_mode == 4:
             defines.extend([("FACE_SPLIT_BITS", "3"), ("FACE_SPLIT_K", "8")])
     if split_mixed:

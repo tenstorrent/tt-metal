@@ -117,6 +117,14 @@ def audit(path, checkpoint, layer, positions, block, exact_tail):
     for rows in (stored[::2], stored[1::2]):
         if not torch.equal(rows, added):
             raise ValueError(f"Layer {layer} projected KV disagree with appended rows: {(rows!=added).sum().item()}")
+    if "k_low" in data:
+        kl = logical(data["k_low"], table)
+        for rows in (data["projected_low"][::2], data["projected_low"][1::2]):
+            if not torch.equal(rows, kl[:, first : first + n]):
+                raise ValueError("Low projected K disagrees with appended rows")
+        # FP32 direct replay includes the second-order Q_lo @ K_lo
+        # term, which is omitted on the device.
+        k = k.float() + kl.float()
     if not positions:
         positions = [first, first + n - 1, first + n, end - 1]
     pos = torch.tensor(positions)

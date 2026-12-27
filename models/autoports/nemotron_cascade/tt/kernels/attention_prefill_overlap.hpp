@@ -11,7 +11,7 @@ namespace cascade_prefill {
 // the probabilities that feed P @ V are materialized in L1.
 template <uint32_t q, uint32_t k, uint32_t scores, uint32_t factor, uint32_t scale>
 inline void score_page(uint32_t state, uint32_t next, bool initial) {
-    cb_wait_front(k, 16);
+    cb_wait_front(k, cascade_query::key_tiles);
     if (!initial) {
         cb_wait_front(state, heads);
         cb_reserve_back(factor, heads);
@@ -92,7 +92,7 @@ inline void score_page(uint32_t state, uint32_t next, bool initial) {
             tile_regs_release();
         }
     }
-    cb_pop_front(k, 16);
+    cb_pop_front(k, cascade_query::key_tiles);
     if (!initial) {
         cb_pop_front(state, heads);
         cb_push_back(factor, heads);

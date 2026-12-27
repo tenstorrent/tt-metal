@@ -9,7 +9,7 @@ namespace cascade_attention {
 // current peak. Only complete pages reach this path. All previous
 // maxima are therefore broadcast across the eight active lanes.
 inline void complete_scores(bool first, uint32_t state, uint32_t next) {
-    cb_wait_front(k, 16);
+    cb_wait_front(k, cascade_query::key_tiles);
     if (!first) {
         cb_wait_front(state, 1);
         cb_reserve_back(f, 1);
@@ -63,7 +63,7 @@ inline void complete_scores(bool first, uint32_t state, uint32_t next) {
     PACK((llk_pack_reconfig_l1_acc(0)));
     PACK((llk_pack_relu_config(ReluConfig::none())));
     tile_regs_release();
-    cb_pop_front(k, 16);
+    cb_pop_front(k, cascade_query::key_tiles);
     if (!first) {
         cb_pop_front(state, 1);
         cb_push_back(f, 1);

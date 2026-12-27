@@ -44,6 +44,9 @@ inline void scatter_current(uint32_t row, uint32_t pos) {
             const uint32_t src = packed + (32 + tc) * 2048 + half_row(row, half);
             const uint32_t offset = half_row(pos % 32, half);
             noc_async_read(get_noc_addr(src), keys + (tc * 4 + tr) * 2048 + offset, 32);
+#ifdef SPLIT_KEY
+            noc_async_read(get_noc_addr(src + 40 * 2048), keys + (16 + tc * 4 + tr) * 2048 + offset, 32);
+#endif
             noc_async_read(get_noc_addr(src + 4 * 2048), vals + (tr * 4 + tc) * 2048 + offset, 32);
         }
     }
@@ -57,6 +60,9 @@ inline void mixer(uint32_t core) {
     const InterleavedAddrGen<true> table = {.bank_base_address = get_arg_val<uint32_t>(9), .page_size = 32768};
     const InterleavedAddrGen<true> keys = {.bank_base_address = get_arg_val<uint32_t>(16), .page_size = 2048};
     const InterleavedAddrGen<true> values = {.bank_base_address = get_arg_val<uint32_t>(17), .page_size = 2048};
+#ifdef SPLIT_KEY
+    const InterleavedAddrGen<true> low = {.bank_base_address = get_arg_val<uint32_t>(18), .page_size = 2048};
+#endif
     cb_reserve_back(10, 1);
     cb_reserve_back(12, 1);
     const auto info = get_write_ptr(10);
@@ -120,13 +126,13 @@ inline void mixer(uint32_t core) {
                 // Single-network reads can overlap the backing-store append.
                 // Dual-network reads wait for the writer to commit K and V.
                 if (!local) {
-                    cb_wait_front(11, 4);
+                    cb_wait_front(11, cascade_query::tiles);
                 }
             }
 #ifdef STAGE_TIMES
             const auto begin = reg_read(RISCV_DEBUG_REG_WALL_CLOCK_L);
 #endif
-            cb_reserve_back(13, 16);
+            cb_reserve_back(13, cascade_query::key_tiles);
             if (!split) {
                 cb_reserve_back(14, 16);
             }
@@ -141,12 +147,18 @@ inline void mixer(uint32_t core) {
                 const auto v_dst = get_write_ptr(14) + i * 2048;
                 if (cached >= (tr + 1) * 32) {
                     noc_async_read_page(base + i, keys, k_dst);
+#ifdef SPLIT_KEY
+                    noc_async_read_page(base + i, low, k_dst + 16 * 2048);
+#endif
                     if (!split) {
                         noc_async_read_page(base + i, values, v_dst);
                     }
                 } else {
                     const uint32_t rows = cached > tr * 32 ? cached - tr * 32 : 0;
                     read_tail(keys, base + i, k_dst, rows);
+#ifdef SPLIT_KEY
+                    read_tail(low, base + i, k_dst + 16 * 2048, rows);
+#endif
                     if (!split) {
                         read_tail(values, base + i, v_dst, rows);
                     }
@@ -164,10 +176,10 @@ inline void mixer(uint32_t core) {
             }
 #endif
             if (local) {
-                cb_wait_front(11, 4);
+                cb_wait_front(11, cascade_query::tiles);
                 scatter_current(row, pos);
             }
-            cb_push_back(13, 16);
+            cb_push_back(13, cascade_query::key_tiles);
             if (!split) {
                 cb_push_back(14, 16);
             }

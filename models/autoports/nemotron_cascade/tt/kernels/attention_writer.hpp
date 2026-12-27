@@ -146,6 +146,9 @@ inline void mixer(uint32_t core) {
         if (lane == ((pages - 1) % 96) / span(pages, slots)) {
             append(packed + 32 * 2048, get_arg_val<uint32_t>(16), row, pos, last_page);
             append(packed + 36 * 2048, get_arg_val<uint32_t>(17), row, pos, last_page);
+#ifdef SPLIT_KEY
+            append(packed + 72 * 2048, get_arg_val<uint32_t>(18), row, pos, last_page);
+#endif
             noc_async_write_barrier();
         }
         noc_async_read_barrier();

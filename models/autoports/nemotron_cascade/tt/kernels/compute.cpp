@@ -375,7 +375,7 @@ inline void project(uint32_t input, uint32_t kt) {
     if (input == 2) {
         cb_pop_front(60, kt);
 #ifdef SPLIT_QUERY
-        if (get_arg_val<uint32_t>(0) < 32) {
+        if (get_arg_val<uint32_t>(0) < cascade_query::low_columns) {
             emit_query<1>();
             cb_pop_front(input, kt);
             return;

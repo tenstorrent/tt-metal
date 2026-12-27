@@ -9,7 +9,7 @@ import torch
 import ttnn
 
 from . import attention_prefill, mamba_prefill, prompt_projection
-from .attention import projection_mode
+from .attention import projection_mode, split_keys
 from .collective import Collective
 from .layer import run, upload
 from .model import host_tensor
@@ -32,6 +32,8 @@ class Prompt:
         mesh = model.mesh
         self.collective = Collective(mesh, 32, model.ring_pool)
         self.ids = ttnn.to_device(host_tensor(mesh, torch.zeros(length // 32, 32, dtype=torch.int32)), mesh)
+        if split_keys():
+            self.key_projection = upload(mesh, torch.zeros(4, length, 2560), True)
         qkv = 2304 if projection_mode() >= 3 else 1280
         self.projections = {n: upload(mesh, torch.zeros(4, length, c), True) for n, c in ((2592, 2592), (1280, qkv))}
         self.mixed = upload(mesh, torch.zeros(4, length, 1024), True)
@@ -89,7 +91,8 @@ class Prompt:
         if layer["mode"] == "MAMBA" and layer["aux"][2].dtype == ttnn.float32:
             return self.precise_projection, self.precise_mixed
         if layer["mode"] == "ATTENTION" and projection_mode() >= 2:
-            return self.projections[1280], self.precise_mixed
+            z = self.key_projection if len(layer["aux"]) == 3 else self.projections[1280]
+            return z, self.precise_mixed
         return self.projections[layer["width"] * 32], self.mixed
 
     def wide_forward(self, head, observe, *, packed=None):

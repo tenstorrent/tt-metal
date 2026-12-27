@@ -12,13 +12,18 @@ ALWI void product(uint32_t q, uint32_t k, uint32_t row, uint32_t dst) {
     matmul_block_k<true>(q, k, row * 4, 0, dst, true, 4, 1, 4, 4, 4);
 #ifdef SPLIT_QUERY
     matmul_block_k<true>(q, k, (rows + row) * 4, 0, dst, true, 4, 1, 4, 4, 4);
+#ifdef SPLIT_KEY
+    // Both first-order corrections enter the same FP32 accumulator.
+    // The second-order product of the two residuals is omitted.
+    matmul_block_k<true>(q, k, row * 4, 16, dst, true, 4, 1, 4, 4, 4);
+#endif
 #endif
 }
 
 template <uint32_t rows>
 ALWI void materialize(uint32_t q, uint32_t k, uint32_t scores) {
 #ifdef SPLIT_QUERY
-    cb_wait_front(k, 16);
+    cb_wait_front(k, cascade_query::key_tiles);
     cb_reserve_back(scores, rows * 4);
     matmul_block_init<true>(q, k, true, 4, 1, 4);
     for (uint32_t h = 0; h < rows; ++h) {
@@ -31,7 +36,7 @@ ALWI void materialize(uint32_t q, uint32_t k, uint32_t scores) {
         }
         tile_regs_release();
     }
-    cb_pop_front(k, 16);
+    cb_pop_front(k, cascade_query::key_tiles);
     cb_push_back(scores, rows * 4);
 #else
     matmul_blocks(q, k, scores, rows, 4, 4, rows, 1, 4, 1, 4, true);
