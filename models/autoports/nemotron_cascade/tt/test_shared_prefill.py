@@ -34,18 +34,24 @@ def compare(adapter, data, *, page_tails=False, explore=False, isolated=False):
     pages = torch.randperm(60, generator=torch.Generator().manual_seed(771)).reshape(6, 10).int() + 1
     failures = []
 
-    def prefill(ids, start, slots, table):
+    def prefill(ids, start, slots, table, original=None):
         n = ids.shape[1]
         size = len(slots)
         logits = adapter.prefill_forward(
-            ids, [start] * size, [n] * size, table, g.cache, empty_slots=slots, original_prompt_lens=[n] * size
+            ids,
+            [start] * size,
+            [n] * size,
+            table,
+            g.cache,
+            empty_slots=slots,
+            original_prompt_lens=[n if original is None else original] * size,
         )
         assert logits.shape == (size, 1, 131072)
         return logits
 
-    def chain(ids, length, start, table, *, slots=(0, 1)):
+    def chain(ids, length, start, table, *, slots=(0, 1), original=None):
         before = time.perf_counter()
-        logits = [prefill(ids[:, :length], start, slots, table)]
+        logits = [prefill(ids[:, :length], start, slots, table, original)]
         ms = 1e3 * (time.perf_counter() - before)
         for pos in range(length, length + 2):
             logits.append(
@@ -145,6 +151,42 @@ def compare(adapter, data, *, page_tails=False, explore=False, isolated=False):
         assert cache.saves == 1 and cache.hits == 0
         check("initial chunk before any snapshot", split, cold[:, :1])
 
+    def isolated_resume():
+        # Force the same first output token, then preempt at position
+        # 128. The pinned scheduler resumes via prefill in either case.
+        # The two ways of rebuilding history must agree exactly.
+        cache = g.prefix = PromptCache(g.batch_size, g.model.prefix_slots)
+        ids = data[:256].reshape(1, -1)
+        prefill(ids[:, :128], 0, [0], pages[:1])
+        adapter.release_request(0)
+        assert not cache.saved
+        replay, _ = chain(ids, 129, 0, pages[1:2], slots=(0,), original=128)
+        assert not cache.saved
+        prefill(ids, 0, [0], pages[2:3])
+        adapter.release_request(0)
+        owner = Owner(ids[0, :129])
+        assert cache.claim(owner, 128) == 128
+        table = pages[3:4].clone()
+        table[0, 0] = pages[2, 0]
+        restored, _ = chain(ids, 129, 128, table, slots=(0,), original=128)
+        assert cache.hits == cache.saves == 1 and cache.tokens == 128
+        check("preempted 128 + one generated token", restored, replay)
+        # A real uninterrupted continuation uses the decode kernels.
+        # Quantify that separate arithmetic effect on the same IDs.
+        active, _ = chain(ids, 128, 0, pages[4:5], slots=(0,))
+        a = active[1:].double().log_softmax(-1)
+        b = replay[:2].double().log_softmax(-1)
+        print(
+            "Uninterrupted vs resumed forced decode",
+            "different logits",
+            (active[1:] != replay[:2]).flatten(1).sum(1).tolist(),
+            "same top1",
+            (a.argmax(-1) == b.argmax(-1)).flatten().tolist(),
+            "KL",
+            (a.exp() * (a - b)).sum(-1).flatten().tolist(),
+            flush=True,
+        )
+
     # Packed eligibility is independent of the restored path above.
     if g.packed:
         pair = torch.stack((data[:130], data[2048:2178]))
@@ -163,6 +205,7 @@ def compare(adapter, data, *, page_tails=False, explore=False, isolated=False):
         if isolated:
             assert prompt.isolated and prompt.wide.isolated and not page_tails and not explore
             isolated_duplicate()
+            isolated_resume()
         else:
             trial(417, 417, duplicate=True)
         for n in (385, 386, 415, 416, 641):

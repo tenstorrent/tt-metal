@@ -124,6 +124,7 @@ class PackedPrompt:
         with prefix.lock:
             for slot, row in zip(slots, tokens, strict=True):
                 prefix.live[slot] = row.numpy().tobytes()
+                prefix.original_lengths[slot] = 128
         self.calls += 1
         self.active += live
         return result

@@ -3316,3 +3316,199 @@ four/one/one/four threads after two warmups per pass with
 
 These are CPU fixture timings. The served comparison is still
 required before selecting a default.
+
+### Qualification and shared admission
+
+Dec 27 08:42–08:49 UTC, 0.12 h active for a 0.15 h
+estimate, excluding the hardware run. The scheduler and
+HTTP checks above still cover the full grid. Distinct
+1,048,448-token prompts reserve their complete KV input,
+so 16 clients proceed one after another. There are 18
+near-limit prompts in the sweep, including the single
+1,048,575-token request and a second 1,048,448-token one.
+The two cases above total context length are retained with
+their explicit capacity errors.
+
+At 900–1,120 seconds per 1M prefill, the last client in
+the wave of 16 waits roughly 14,400–17,920 seconds before
+its response. The read inactivity limit is 43,200 seconds
+for these requests. Non-1M requests use a 3,600-second read
+limit. The earlier d8af9ab2355 grid without the longest
+prompts ran in 559.16 seconds. Allowing 0.9–1.2 ks for
+that grid and 0.4 ks for startup and remaining decode on
+the revised build projects about 4.9–6.1 h within the
+30,000-second qualification watchdog. One 1M prompt takes
+1,024 chunks. The step timestamp, adapter call, elapsed
+nanosecond and token counters are 64-bit. The 32-bit step
+index and summed active context fit (at most 16 × 1,048,576
+cached positions per step). Event observation uses the
+existing two-deep bound. Streaming status and metrics are
+read only at phase boundaries for each sweep point.
+
+* af84766f04b. The pinned vLLM logger suppresses INFO after
+  two consecutive intervals with no prompt or output tokens.
+  Long prefills return their first observable token at the
+  final chunk. The launcher also observes the count in
+  `prefill_timing.bin`, advanced after submission and draining
+  the previous marker. It keeps the same hard timeout, idle
+  threshold and recovery behavior. `serving.check_watchdog`
+  verified 1,024 silent chunks, truncation, no file, repeated
+  count, lower count and ordinary output-only jobs.
+* 20d36e445d0. `serving.check_reload` verifies both head and
+  headless trace selection for independent full pages and
+  for the counted partial-page fallback at relay modes 23 and
+  31. No partial variant is captured when counted pages are off.
+* 869d0dd5bfc. `tt.test_shared_prefill --explore` checks the
+  actual adapter over 128-token packed and independent prompts,
+  then shared-prefix admission for two users. One branch uses
+  the earlier first KV page emitted by a single-page request
+  and the later recurrent state from a longer prompt. It
+  compares all logits, including two follow-up decode steps,
+  against cold requests on private pages. It also compares
+  suffixes of 1, 2, 31 and 32 tokens through both the T32 and
+  T128 traces. No extra device dispatch in the serving path.
+
+### Inactive IDs during capture
+
+Dec 27 08:50–08:55 UTC. About 0.09 h active, 0.10 h
+estimated for diagnosis and the fix. The 08:42:23 UTC
+c42cd1f8fa5 server stopped making progress after printing
+its packed capture messages. The runner triaged and reset
+it. Operation 5678 immediately followed 5623 plus a
+54-operation capture. Triage showed all 324 projection
+readers inside folded_column at folded_input.hpp line 14.
+Each ID determines an index into the 64 precomputed input
+shards before consulting the inactive mask. The old sampled
+capture cleared only the metadata. Smaller sharded samplers
+wrote all 16 ID words from scratch after initializing just
+the bucket's entries. This could pass an arbitrary index to
+a wider subsequent capture. In a CPU test injecting −1 into
+the unused entries after B1, the old method left −1 at the
+second folded index of B2 for both 1- and 24-page layouts.
+
+d3880361621 initializes the host token buffer during initial
+capture and initializes the rest of the first ID page on
+every direct sampler output. At most 15 local zero stores
+on one worker, no new NoC writes. The CPU reproducer passed
+all six bucket transitions. All six offline Blackhole SFPI
+worker builds passed. The sampler CLI with `--small-batches`
+now checks every active, padded and unused ID for all four
+replicas, with an additional fully inactive B1 case.
+
+### Isolate single-page arithmetic from shared prompts
+
+Dec 27 08:56–09:04 UTC, 0.13 active agent-hours for a
+0.27 h estimate, device tests accounted separately. On the
+scheduler, an original 128-token request has zero reusable
+recurrent tokens, yet vLLM can publish its first complete
+attention block. A later 256-token request recomputing the
+first block can leave two copies. A third request can then
+read the oldest attention block and a recurrent snapshot
+from the second request. The attention page and recurrent
+state have to agree on all activation and projection modes.
+
+* dad5497894e adds the opt-in `CASCADE_ISOLATED_PAGE=1`.
+  The engine skips publication for original prompt lengths
+  through 128, even while decoding. Live KV remains allocated
+  for that request. Longer prompts continue publishing only
+  complete prompt pages. No plugin change. Standalone prompts
+  keep the existing T32/T128 choice, page projection settings
+  and packed behavior. Packed admission already requires each
+  original prompt to contain exactly 128 tokens.
+* Prefill uses both original prompt length and absolute start.
+  An initial chunk of 128 from a longer request, a suffix
+  after restore and a recursive tail after larger kernels all
+  use the paired operands of the longer prompt. The existing
+  T128 counted kernel handles even a single valid row on
+  these aligned continuations. In the worst case one suffix
+  of 1–32 rows costs one T128 call in place of one T32,
+  with no additional calls. The potentially faster standalone
+  policy adds no new dispatch to complete 128-token requests.
+  Two additional traces have keys `(128, head, "continuation")`.
+  All kernels warm up before capture. Capture itself uses the
+  reserved prompt slot and pages. CLI profiling and sampled
+  execution use the same prefill call.
+* CPU checks with board imports blocked. In
+  `serving.check_scheduler` the real pinned allocator,
+  scheduler and prefix callback returned physical pages
+  [1,3,5,6] and [1,3,5,7] in the duplicate control. With
+  isolation, the hash map after the 128-token request was
+  empty. Its page was immediately recycled by the 256-token
+  prompt. A 417-token request reused 128 tokens, then two
+  concurrently admitted prompts reused 384 each. Both used
+  [1,2] from 256, page 4 from 417 and private suffix pages
+  5 and 6. A one-token request before and after this sequence
+  had no hits. The generated-KV regression still passed.
+  Warmup variants with and without the full-page relay passed
+  `serving.check_reload`. With host stand-ins for trace launch
+  and copies, the actual prefill methods passed 724 dispatch,
+  valid-count, position and padding cases.
+* `tt.test_shared_prefill --isolated` reproduces the legal
+  older second page and compares two users after restore with
+  cold prefill. It also splits a 417-token prompt after the
+  first 128, before any snapshot exists. The original CLI
+  keeps the older first-page control. All comparisons check
+  every logit including two forced continuations.
+
+### Page publication under memory pressure
+
+Dec 27 09:06–09:12 UTC. Estimate 0.15 h, active 0.10 h.
+The new pressure probe uses the pinned scheduler and actual
+8,224-page pool without device imports. The TT scheduler
+uses 128-token alignment, and the cache block and hash
+sizes both equal 128. The only full block insertions for
+the configured attention manager go through
+`coordinator.cache_blocks`, including the explicit cache
+path. During eviction, the allocator removes each block's
+old hashes before it returns that page to a new writer.
+
+* Leave only three free pages for two prompts of 128 tokens.
+  Both need a second page at their first decode. The runner
+  preempts one and resumes it with 129 tokens of replay.
+  There are zero published blocks through the whole test.
+  Repeat with a prior 256-token prompt and retain its two
+  KV pages and Mamba snapshot. The preempted request now
+  reuses that full-precision first page and replays just one
+  token. Its private short page never enters the hash map.
+  This checks page origins. Replaying generated tokens as
+  prefill can change logits compared with uninterrupted decode.
+* Reclaim all 8,224 pages. Every page has an empty hash and
+  the block map is empty. A one-token request generating 262
+  tokens uses three pages without publishing any. With 64
+  tokens left in a scheduler budget a 128-token input waits.
+  A 417-token input split at 128 publishes its first full page,
+  keeps its physical origin through the continuation and
+  publishes three pages in total.
+* The scheduler preserves `num_prompt_tokens=128` over
+  preemption while the model sees the first generated token
+  at position 128. Each replay branch consumes that token
+  exactly once and returns four output IDs. The resumed
+  token is prefill work, even when exactly one token was
+  scheduled. `tt.test_shared_prefill --isolated` also checks
+  that the two rebuild paths give identical logits through
+  two forced successors. The separate uninterrupted decode
+  comparison prints raw differences, top-1 and KL.
+
+Dec 27 09:10–09:17 UTC. Additional 0.06 h active for an
+estimate of 0.10 h, excluding the scheduler review above.
+A Python API input stream presents another case. vLLM's
+`_update_request_as_session` can append 129 tokens to a
+128-token request under the same ID and mutate the original
+length to 257. The pinned allocator published the formerly
+private first page and the new second page. In this checkout
+only the speech-to-text realtime endpoint constructs such
+streams. The model serves text. Streaming output on the
+OpenAI chat and completion APIs uses ordinary requests.
+
+When page isolation is enabled, the scheduler keeps KV for
+a resumable Python input stream private. The recurrent cache
+also remembers the original length for each live slot.
+An in-place extension keeps the slot active without
+publishing a new shared snapshot. This is a publication
+guard. General streaming-input support remains outside the server API. The 128+129
+input-stream test now leaves the KV map empty and the
+recurrent hit length zero. A normal prompt with the same
+boundaries still yields a 256-token snapshot. CPU checks
+also passed the existing leaf retention, eviction, slot
+recycling and saturation cases. All changes are local to
+the model and use the existing launch settings.

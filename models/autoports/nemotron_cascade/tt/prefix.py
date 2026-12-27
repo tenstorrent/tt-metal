@@ -47,6 +47,7 @@ class PromptCache:
         self.free = list(range(capacity + 2, capacity + 2 + slots))
         self.saved = OrderedDict()
         self.live = [None] * capacity
+        self.original_lengths = [None] * capacity
         self.claims = WeakKeyDictionary()
         self.lock = RLock()
         self.saves = self.hits = self.tokens = 0
@@ -110,6 +111,8 @@ class PromptCache:
         # exactly the same position. A continuation keeps its active state.
         encoded = np.asarray(history[:end], dtype=np.int32).tobytes()
         restore = save = save_at = 0
+        isolated = getattr(prompt, "isolated", False)
+        origin = original
         with self.lock:
             if pos:
                 key = encoded[: 4 * pos]
@@ -120,10 +123,15 @@ class PromptCache:
                     self.saved.move_to_end(key)
                     self.hits += 1
                     self.tokens += pos
+                elif isolated:
+                    # Continuing an existing input stream can extend a
+                    # private live state. Only a new prefill or a real
+                    # snapshot restore establishes a fresh origin.
+                    origin = self.original_lengths[slot]
             # The final input token must run to produce the first output.
             # Snapshot once per prompt and never save generated history.
             boundary = ((original - 1) // self.block) * self.block
-            if pos < boundary <= end:
+            if origin == original and pos < boundary <= end:
                 key = encoded[: 4 * boundary]
                 if key in self.saved:
                     self.saved.move_to_end(key)
@@ -133,7 +141,7 @@ class PromptCache:
                         save_at = boundary
 
         kwargs = {} if readout is None else {"project": readout[0], "readout": readout[1]}
-        if getattr(prompt, "isolated", False):
+        if isolated:
             # A first chunk of exactly 128 tokens can still be part of
             # a longer prompt, even without an immediate snapshot save.
             kwargs["original_length"] = original
@@ -142,6 +150,7 @@ class PromptCache:
         )
         with self.lock:
             self.live[slot] = encoded
+            self.original_lengths[slot] = origin
             if save:
                 self.saved[key] = save
                 self.saves += 1

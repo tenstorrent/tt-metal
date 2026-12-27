@@ -32,7 +32,11 @@ class CascadeScheduler(TTScheduler):
             # An isolated one-page request has no reusable Mamba boundary.
             # Its attention page could otherwise win an oldest-hash lookup
             # for a later long request's snapshot of those same tokens.
-            if isolated and request.num_prompt_tokens <= 128:
+            # An input stream can append tokens to an existing session
+            # and change num_prompt_tokens. Keep its private KV out of
+            # the pool across the whole stream. Streaming an HTTP response
+            # has no input updates and retains normal prefix behavior.
+            if isolated and (request.num_prompt_tokens <= 128 or request.resumable):
                 return
             return publish(request, min(num_computed_tokens, request.num_prompt_tokens))
 

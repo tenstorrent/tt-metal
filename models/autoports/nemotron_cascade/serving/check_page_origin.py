@@ -178,3 +178,157 @@ def audit_isolated(scheduler, request):
             wave([9], 1, 0)
             assert cache.hits == 3
             print("Isolated page policy", mode, "short/full/middle/shared KV", short, full, middle, pair)
+
+
+def audit_pressure(scheduler, request):
+    """Exercise publication under physical reuse, preemption and chunking."""
+    import os
+    from unittest.mock import patch
+
+    import vllm_tt_plugin
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.kv_cache_utils import init_none_hash
+    from vllm.v1.outputs import ModelRunnerOutput
+    from vllm_tt_plugin.platform import _install_prefix_hit_clip
+
+    _install_prefix_hit_clip()
+    with patch.dict(os.environ, CASCADE_ISOLATED_PAGE="1"):
+        s = scheduler(3)
+    init_none_hash(sha256)
+    cache = PromptCache(16, 128)
+    pool = s.kv_cache_manager.block_pool
+    total = pool.get_num_free_blocks()
+    assert pool.hash_block_size == 128 and not len(pool.cached_block_hash_to_block)
+
+    def step():
+        out = s.schedule()
+        rows = list(out.num_scheduled_tokens)
+        tables = {r: s.kv_cache_manager.get_blocks(r).get_block_ids()[0] for r in rows}
+        ids = [[] if s.requests[r].is_prefill_chunk else [42] for r in rows]
+        s.update_from_output(
+            out,
+            ModelRunnerOutput(
+                req_ids=rows,
+                req_id_to_index={key: i for i, key in enumerate(rows)},
+                sampled_token_ids=ids,
+                logprobs=None,
+                prompt_logprobs_dict={},
+                pooler_output=[],
+            ),
+        )
+        return out, tables
+
+    with patch.object(vllm_tt_plugin, "prefix_hit_clip", cache.claim, create=True):
+        for earlier in (False, True):
+            # Leave exactly three pages for two independent prompts. Their
+            # first decode needs a fourth, forcing preemption of the second.
+            canonical = []
+            model = Recurrence()
+            if earlier:
+                long = request(101, 256, 1, shared=True)
+                s.add_request(long)
+                _, tables = step()
+                canonical = tables["101"]
+                cache.prefill(model, long.prompt_token_ids, 256, 0, 256, 0, 0, canonical)
+                assert cache.saves == 1
+                pool.touch([pool.blocks[b] for b in canonical])
+            busy = pool.get_new_blocks(total - 3 - len(canonical))
+            first = request(0, 128, 4, shared=True)
+            second = request(1, 128, 4, shared=True)
+            s.add_request(first)
+            s.add_request(second)
+            resumed = 0
+            for _ in range(12):
+                out, tables = step()
+                assert len(pool.cached_block_hash_to_block) == len(canonical)
+                assert all(
+                    pool.blocks[b].block_hash is None for row in tables.values() for b in row if b not in canonical
+                )
+                if out.scheduled_cached_reqs.resumed_req_ids:
+                    resumed += 1
+                    start = 128 if earlier else 0
+                    assert out.num_scheduled_tokens["1"] == 129 - start
+                    if earlier:
+                        assert tables["1"][0] == canonical[0] and len(cache.claims) == 1
+                    # Both histories replay the same first output token,
+                    # whether the preceding 128 are restored or recomputed.
+                    assert second.num_prompt_tokens == 128
+                    assert second.all_token_ids[:129] == [1000] * 128 + [42]
+                    cache.prefill(model, second.all_token_ids, 128, start, 129, 0, 1, tables["1"])
+                    assert model.live[1] == 129
+                    assert cache.hits == cache.saves == int(earlier) and cache.tokens == start
+                if not s.running and not s.waiting:
+                    break
+            assert not s.running and not s.waiting and resumed == 1
+            assert first.num_preemptions == 0 and second.num_preemptions == 1
+            assert second.output_token_ids[:] == [42] * 4
+            pool.free_blocks(busy)
+            pool.free_blocks([pool.blocks[b] for b in canonical])
+            assert pool.get_num_free_blocks() == total
+
+        # Reclaim even the two canonical pages. No stale hash can survive.
+        busy = pool.get_new_blocks(total)
+        assert not len(pool.cached_block_hash_to_block)
+        assert all(b.block_hash is None for b in busy)
+        pool.free_blocks(busy)
+        s.add_request(request(2, 1, 262, shared=True))
+        for _ in range(262):
+            step()
+            assert not len(pool.cached_block_hash_to_block)
+        assert not s.running and not s.waiting
+
+        # A short request with only 64 available tokens waits. A long
+        # request fitting one page in the budget publishes that full page.
+        s.add_request(request(3, 960, 1))
+        s.add_request(request(4, 128, 1, shared=True))
+        assert step()[0].num_scheduled_tokens == {"3": 960}
+        out, tables = step()
+        assert out.num_scheduled_tokens == {"4": 128}
+        assert pool.blocks[tables["4"][0]].block_hash is None
+        s.add_request(request(5, 896, 1))
+        s.add_request(request(6, 417, 1, shared=True))
+        s.add_request(request(7, 128, 1))
+        out, tables = step()
+        assert out.num_scheduled_tokens == {"5": 896, "6": 128}
+        published = pool.blocks[tables["6"][0]].block_hash
+        assert published is not None
+        out, tables = step()
+        assert out.num_scheduled_tokens == {"6": 289, "7": 128}
+        assert pool.blocks[tables["6"][0]].block_hash == published
+        assert pool.blocks[tables["7"][0]].block_hash is None
+        assert len(pool.cached_block_hash_to_block) == 7 + 7 + 3
+        assert not s.running and not s.waiting
+        # vLLM's Python StreamingInput path mutates the original length
+        # when a new input segment arrives. Sending the HTTP response
+        # incrementally does not set this flag.
+        assert s.reset_prefix_cache()
+        first_part = request(8, 128, 1)
+        extra = request(8, 129, 1)
+        first_part.resumable = extra.resumable = True
+        s.add_request(first_part)
+        s.add_request(extra)
+        s.add_request(request(8, 1, 1))  # The input stream terminator.
+        assert step()[0].num_scheduled_tokens == {"8": 128}
+        assert first_part.num_prompt_tokens == 257
+        assert not len(pool.cached_block_hash_to_block)
+        assert step()[0].num_scheduled_tokens == {"8": 129}
+        assert not len(pool.cached_block_hash_to_block)
+        assert not s.running and not s.waiting
+
+        class Prompt(Recurrence):
+            isolated = True
+
+            def prefill(self, *args, original_length, **kwargs):
+                assert original_length in (128, 257)
+                return super().prefill(*args, **kwargs)
+
+        prompt = Prompt()
+        history = first_part.prompt_token_ids
+        cache.prefill(prompt, history, 128, 0, 128, 0, 0, None)
+        cache.prefill(prompt, history, 257, 128, 257, 128, 0, None)
+        assert cache.clip(history, 256) == 0
+        # Same boundaries in an ordinary chunked prompt must publish.
+        cache.prefill(prompt, history, 257, 0, 128, 0, 0, None)
+        cache.prefill(prompt, history, 257, 128, 257, 128, 0, None)
+        assert cache.clip(history, 256) == 256
+    print("Isolated KV passed forced eviction, preemption with and without a canonical hit, decode growth and chunking")
