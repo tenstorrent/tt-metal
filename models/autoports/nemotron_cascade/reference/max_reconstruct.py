@@ -21,7 +21,7 @@ def load(path):
     return torch.load(path, weights_only=True, mmap=True)
 
 
-def attention(layer, x, captured, length):
+def attention(layer, x, captured, length, *, replacement=None):
     """Use earlier device K,V, replacing *all* suffix queries, keys, and values in FP32."""
     rows = len(x)
     a = layer.mixer
@@ -42,6 +42,10 @@ def attention(layer, x, captured, length):
             # in the device QK and attention-value contractions.
             low = logical(captured[name + "_low"], table[: prefix // 128])
             out[:, :prefix].add_(low)
+        if replacement is not None:
+            original = replacement[name]
+            assert original.shape == (length, 2, 128) and original.dtype == torch.float32
+            out[:, :prefix].copy_(original[:prefix].transpose(0, 1))
         out[:, prefix:].copy_(proj(norm).view(rows, 2, 128).transpose(0, 1))
         return out
 
@@ -89,7 +93,20 @@ def run(args):
             )
             x = propagate(layer, x, pair["history"], pair["state"])[0]
         elif kind == "full_attention":
-            x = attention(layer, x, load(args.captures / f"attn-{i}.pt"), total)
+            replacement = None
+            if args.early_kv and i in (5, 12):
+                # These CPU diagnostics come from max_layers and max_key_drift.
+                # Keep the current suffix and every other state unchanged.
+                root = args.early_kv
+                if i == 5:
+                    replacement = {key: load(root / "exact" / f"{key}5.pt") for key in ("k", "v")}
+                else:
+                    replacement = load(root / "suf52" / "teacher-12.pt")
+                    assert replacement["weights"] == str(args.weights.resolve())
+                    assert torch.equal(replacement["x"][-rows:], load(root / "middle" / "11.pt")[-rows:])
+                print(json.dumps(dict(replaced_kv=i, count=total - rows)), flush=True)
+            x = attention(layer, x, load(args.captures / f"attn-{i}.pt"), total, replacement=replacement)
+            del replacement
         else:
             assert kind == "moe"
             streamed_block(layer, x)
@@ -131,6 +148,7 @@ if __name__ == "__main__":
     p.add_argument("boundaries", type=Path)
     p.add_argument("--threads", type=int, default=4)
     p.add_argument("--resume", type=Path)
+    p.add_argument("--early-kv", type=Path, help="Diagnostic only. Replace both earlier L5/L12 KV histories with FP32.")
     args = p.parse_args()
     if any((args.boundaries / name).exists() for name in ("reconstructed-42.pt", "reconstructed.pt")):
         raise FileExistsError("This reconstruction directory already contains results")
