@@ -1,4 +1,4 @@
-Current item — finish Diamond and check 1048576 against fp32 | 2026-12-27T03:07:59Z | Next — audit Diamond and run Pro 30 | B1 32768 DRAM 69.41%
+Current item — maximum adapter and Diamond error analysis | 2026-12-27T03:17:07Z | Next — SWE-bench Pro V1 30 | B1 32768 DRAM 69.41%
 
 ## Release gates
 
@@ -10,7 +10,7 @@ Interim results. All release gates remain missed until demonstrated on a single 
 | DRAM, B1 at 32768 | ≥50% | 69.41% real prefix, 4.5102 ms | Met in trial, full sweep pending | a92c409a7b6 |
 | Served decode, 128 in / 128 out, 1 user | ≥174 tokens/s | 231.14 tokens/s | Met in trial, full sweep pending | a92c409a7b6 |
 | Served first token, same point | ≤56 ms | 42.482 ms | Met in trial, full sweep pending | a92c409a7b6 |
-| GPQA Diamond | ≥159/198 | 152/198, 76.77% | Missed | 65950df9335 |
+| GPQA Diamond | ≥159/198 | 156/198, 78.79% | Missed | a92c409a7b6 |
 | SWE-bench Pro V1 | ≥13/30 | 16/30, 53.3% | Met in trial, final check pending | d6654d01b53 |
 | Terminal-Bench 2.1 | ≥3/10 | 5/10, 50% | Met in trial, final check pending | d6654d01b53 |
 
@@ -1733,3 +1733,27 @@ At 19:01:35, 3fcd0c531f7 started a CPU precision diagnostic on reconstructed tex
 * Use a92c409a7b6 for the long suites, the full served and physical sweeps and the remaining maximum-context test. The short trials passed with the preselected prompts and unchanged scoring. GPQA Diamond uses all 198 items in their original permutation, seven clients with a 131072 output budget, thinking on, temperature 1.0 and top-p .95. No adaptive item selection or score-based early stop. Estimated 2–2.6 h with startup. Investigate failure modes and the difference from the card before deciding whether any implementation change is justified. A speedup cannot be chosen on a score fluctuation.
 
 * CPU maximum fixture completed 03:07:41 UTC Dec 27. Pre-restart logged layer time 43620.65 s and resumed elapsed 46233.75 s, 24.960 h combined excluding lost work between the last original save and the planned restart. The checkpoint preserved through layer 19. Resumed layer 20 and completed through 51, final attention 12403.4 s. Confirmed 1048576 input IDs, finite FP32 scores for all 131072 entries on positions 1048191–1048575, 351/385 rows selected by the fixed mask. Accuracy job queued behind Diamond at 193/198 returned, same adapter and precision as short runs. Estimate .30 h device. The cold path executes all 1048192 prefill tokens and 384 teacher-forced steps. The second request must register a physical prefix hit and reproduce every logit.
+
+### Diamond gate on a92c409a7b6
+
+* **Missed, 156/198 vs 159 required.** Wilson 95% interval 72.57–83.91%, card 84.8%, difference −6.01 points. 20261227-012758-a92c409a7b6, original task manifest and grader, verified launch and loaded projection formats. The full server and evaluator used identical commits. 6375.320 s including startup, 6113.647 s eval wall vs prior 2–2.6 h estimate. 135 passed both this and the 65536 trial, 25 failed both, 21 newly passed, 17 newly missed. An uncontrolled score comparison cannot separate sampling variation, output length and precision.
+* Each prompt and ID sequence verified. 197 normal stops, 40 valid wrong answers, one capped reasoning loop (#26, period 46 from generated position 34352), and one response giving the correct letter in prose without the required separate answer line (#173). Preserve both misses. The non-English spans on #8 and #66 were confined to reasoning, also seen in the previous trial. No grader correction. 146/170 for responses up to 32768 IDs, 10/28 over that. The source card omits Diamond prompt, answer extraction, seed, attempt averaging, token budget and harness. No evidence of an extra system prompt. The [eval notes](evals/README.md) include the prompt policy and difficulty breakdown.
+* Begin exact-ID diagnosis. Estimate .6–.95 h CPU, .25 h TT for #26 around the start of the loop and ordinary ending windows on three incorrect tasks, each with a similar-length correct control. In parallel, test head fidelity and device sampling against FP32 scores and a high-precision oracle (.32 h CPU). This diagnoses the committed build. Keep the original tests unless an independently justified model improvement earns a new qualification.
+
+| Eval | Slots | Wall s | Generated | TTFT ms | Active t/s/user | Active t/s | Wall t/s/slot | Wall t/s | Host/steps |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| gpqa198 | 7 | 6113.65 | 3098641 | 102.83 | 75.798 | 508.096 | 72.406 | 506.840 | 0/483974 |
+
+Active user rate uses inter-token intervals. Active aggregate divides their count by the union of server decode intervals plus exposed gaps. Wall rates count all generated tokens including first tokens.
+
+| Eval | Prompt | Cache hits | Submitted | Excess | Replayed | Preemptions | Prefill s | Prefill share | Idle s | Gap µs/pair |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| gpqa198 | 48163 | 0 | 48163 | 0 | 0 | 0 | 11.149 | 0.183% | 5.493 | 1.924 |
+
+Prefill share uses observed prefill and decode intervals. Idle is time outside either interval. The gap counts positive delays from a decode result becoming ready to the next submission starting, averaged over adjacent decode pairs including overlaps. Excess is submitted prompt tokens minus cache misses.
+
+| Eval | Routed steps | Live rows | Avg KV/row | Experts/layer | Read floor ms | Step ms | DRAM | Live rows/s ceiling |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| gpqa198 | 483974 | 3098640 | 22971.5 | 30.19 | 8.9857 | 12.6001 | 71.314% | 712.52 |
+
+KV length is weighted by live rows. Expert count averages distinct routed experts per layer and step. The ceiling counts all dispatched live rows, including asynchronous steps whose output is discarded. Read floors use the loaded projection formats. Only fully observed periods get a DRAM percentage.
