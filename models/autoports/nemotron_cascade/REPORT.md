@@ -1,4 +1,4 @@
-Current item — HTTP teacher replay on a92c409a7b6 | 2026-12-27T01:20:14Z | Next — full Diamond then maximum adapter | B1 32768 DRAM 69.41%
+Current item — GPQA Diamond 198 on a92c409a7b6 | 2026-12-27T01:27:57Z | Next — maximum-context adapter and Pro 30 | B1 32768 DRAM 69.41%
 
 ## Release gates
 
@@ -1722,3 +1722,8 @@ At 19:01:35, 3fcd0c531f7 started a CPU precision diagnostic on reconstructed tex
 * a92c409a7b6 short evals, 954.205 s job elapsed including startup (.2651 h). [Candidate measurements](measurements/a92c409a7b6.md) cover matched point and floors, per-family attribution, adapter buckets, activity, cache reuse and eval DRAM. Independent grading matched 10/10 Diamond (Wilson 95% 72.25–100%, card 84.8%) and audited 2/2 Pro (34.24–100%, card 59.4%). All ten stops were normal. OpenLibrary 59/59 and Vuls 60/60 required tests passed. The network review found the Debian Go toolchain installation but no fetched fixes. See [evals](evals/README.md) for version, setup and audit details.
 * Diamond wall 356.669 s, TTFT 239.26 ms, 109.448 t/s/user, 397.694 active total, 397.072 wall. Pro wall 312.264 s, 212.01 ms, 218.053 user, 218.045 active total and 125.615 wall. Host steps 0/44461 and 0/39225 respectively. No preemption or excess prompt work. At measured live rows and expert assignments decode sustained 68.235% and 69.075% of DRAM peak. The independent performance check found matching elapsed intervals, formats, launches, tasks and scores.
 * 20261227-011841-a92c409a7b6. Keep the original 83-turn teacher plan for a direct check against c6f141e3fee. Compare every output column over 19449 positions and all directly aligned FP32 predictions from the selected full turn.
+
+### Full Diamond and long-context qualification
+
+* 20261227-011841-a92c409a7b6 clean, job 506.080 s, teacher forcing 230.480 s, 19366/19366 host steps by design. Every one of 2549219328 logits over 19449 fixed IDs and 83 turns was bit-identical to c6f141e3fee. On the 488 CPU-aligned rows all 63963136 logits equal cold and restored adapter output. Top-1 481/488 (98.566%), mean KL .0007795023, p95 .0038068541. This uses an isolated teacher driver. The benchmark server does its normal draws.
+* Use a92c409a7b6 for the long suites, the full served and physical sweeps and the remaining maximum-context test. The short trials passed with the preselected prompts and unchanged scoring. GPQA Diamond uses all 198 items in their original permutation, seven clients with a 131072 output budget, thinking on, temperature 1.0 and top-p .95. No adaptive item selection or score-based early stop. Estimated 2–2.6 h with startup. Investigate failure modes and the difference from the card before deciding whether any implementation change is justified. A speedup cannot be chosen on a score fluctuation.
