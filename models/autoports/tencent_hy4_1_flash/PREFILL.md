@@ -357,10 +357,18 @@ Its time on layer 5: 5,377 us traced (old 5,345 and 5,361); with load 5,504 to 5
 
 All of these cuts go through more than 511 equal scores. The last case ran twice more over other garbage: no list changed.
 
-**p_dsaends (paths 11, 12, 13), 27.12. 09:52 to 09:54Z (rc 1, 111 s): FAIL in one of five cases (path 11), open.** Layer 5, 512 tokens behind 43,008, each key again and again ("ties"): at 3 of 2,560 cuts (token 49 over the chips, tokens 331 and 426 on chip 2) the choice goes through two different keys, which the test's rule does not allow. Either two keys have the same score bit for bit there, and the rule is wrong, or a wrong group is chosen: not known yet. P5 is to show it from the scores of the boards, against the exact choice over all groups, and with the old kernels beside it (p_dsaends2). The new scoring is not merged while this is open; without proof by 11:30Z wave 1 is the edge alone.
+**p_dsaends (paths 11, 12, 13), 27.12. 09:52 to 09:54Z (rc 1, 111 s): FAIL in one of five cases (path 11); cause found 10:03Z: the test's rule, not the choice.** Layer 5, 512 tokens behind 43,008, each key again and again ("ties"): at 3 of 2,560 cuts (token 49 over the chips, tokens 331 and 426 on chip 2) the choice goes through two different keys, which the test's rule does not allow. The FAIL stands as the result of that rule.
+
+**p_dsaends2, 27.12. 10:02 to 10:03Z (rc 0, 69 s; tests at 67b99266208): the choice is right.** The same case three times: old kernels (d5da20123ad) with a portion that keeps the bits of all 5,537,536 scores, old as they are, new (30cbba83614) as they are; judged from the bits for every token:
+- At the three cuts both keys have the same score bit for bit, the last group taken and the first one left of each (42b88b1a, 42b7e8ad, 42b7f0ac). "Lower group first" then has to cut through both.
+- All 2,560 lists (four chips and the choice over them) are the exact choice by score, then lower group, in the old and in the new form; they are the same lists in both.
+- Every score of the new form that is still there (818,944 in L1, 1,046,528 in the lists) has the bits of the run with all scores. Of the 27,344 groups with the bits of a cut 21,059 were compared in the new form's own run; the other 6,285 no longer lie in L1 and come from the old kernels' run. The scoring kernel's text is the same file in both.
+- 4,903 wrong groups planted one at a time, at every cut: all found.
+- The three runs themselves still print FAIL by the old rule, the same three places each time. The rule is replaced by the exact statement: all keys cut through have one and the same score, and the set is the exact choice.
+
 The other four pass: all scores equal behind 1,047,552 tokens (11), scores nine times as wide, -87 to 85 (13), and stage 3 with lists of 4,200 groups at 512 and at 128 tokens (12).
 
-**Known miss of the check on chosen groups, open:** layer 1, 453 tokens in a chunk of 512 behind 12,032: on the host, in the device's formats, a group 0.106 from the cut differs from the exact choice; the limit is 0.1 and stays. P5 puts it down to the number formats alone, not to the order of the new kernels. The boards have not run this case. The kind is older than A: the table of known misses below has two with the kernels before it, 0.12 and 0.122 on layer 5. How often it happens, counted on the host from the number formats alone (P5; no kernel in it, so the new scoring cannot cause it), layers 0, 1 and 5:
+**Known miss of the check on chosen groups, open:** layer 1, 453 tokens in a chunk of 512 behind 12,032: on the host, in the device's formats, a group 0.106 from the cut differs from the exact choice; the limit is 0.1 and stays. P5 puts it down to the number formats alone, not to the order of the new kernels. The boards show the same 0.106 with old and new kernels. The kind is older than A: the table of known misses below has two with the kernels before it, 0.12 and 0.122 on layer 5. How often it happens, counted on the host from the number formats alone (P5; no kernel in it, so the new scoring cannot cause it), layers 0, 1 and 5:
 
 | Context | Tokens counted | With a group more than 0.1 from the cut | Largest |
 |---|---|---|---|
@@ -371,7 +379,7 @@ The other four pass: all scores equal behind 1,047,552 tokens (11), scores nine 
 
 - A thin tail: 16 of the 18,432 tokens behind longer contexts, about 1 in 1,150, one group each, on layers 1 and 5, none beyond 0.2. In the case above 2 of 453 tokens (0.106, 0.101).
 - Limits of the count: one text, long contexts with made-up keys only, layers 2 and 11 not counted.
-- Not shown: that old and new kernels choose the same groups in the very case above. Shown for the same place on layer 5, and for layer 1 behind 30,720 and 129,024.
+- On the boards (p_dsaends2): the case above misses in both forms, 0.106 and the same groups (510fafd4). The new scoring does not change it.
 
 **The rule for A, set by the coordinator at 09:41Z, before any number of p_fab; it replaces "the same rule" for the turns above:**
 - The lengths from position 0, 1,040,384 included: unchanged, none slower by more than 0.5 %, 131,072 faster by at least 2 %.
