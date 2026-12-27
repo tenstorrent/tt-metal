@@ -178,3 +178,17 @@ def ml4_layer_config_weights(layer, *, case="ml4"):
     """Config and device weights for a sparse ML4 layer. The perf gate uses the full-size default."""
     config, _ = indexer_config(case)
     return config, indexer_layer_weights(config, layer, seed=100 + layer)[1]
+
+
+CACHE_ERROR = RuntimeError
+MISSING_MARKER = "Missing or invalid ML4 cache identity"
+
+
+def claim_cache(source, directory, arch):
+    from types import SimpleNamespace
+
+    from models.demos.deepseek_v3_d_p.reference.mistral_large_4.checkpoint import ML4Checkpoint
+    from models.demos.deepseek_v3_d_p.tt.runners.mistral_large_4_weights import check_cache_identity
+
+    mesh = SimpleNamespace(shape=MESH_SHAPE, arch=lambda: arch)
+    check_cache_identity(ML4Checkpoint(source), directory, mesh, 0, initialize=True)

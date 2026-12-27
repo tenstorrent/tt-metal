@@ -153,3 +153,15 @@ def build_runtime(adapter, params, monkeypatch):
     rt = adapter.build_runtime(mesh_device=object(), hf_config=hf, params=params)
     assert rt.config.moe_impl == "block"
     return rt
+
+
+CACHE_ERROR = ValueError
+MISSING_MARKER = "without a checkpoint identity"
+
+
+def claim_cache(source, directory, arch):
+    from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.weights import Checkpoint
+    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.weight_cache import claim_routed_cache
+
+    (source / "params.json").write_bytes((CONFIG / "params.json").read_bytes())
+    assert claim_routed_cache(directory, Checkpoint(source), arch) == directory

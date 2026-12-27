@@ -32,7 +32,7 @@ def test_optional_cache(tmp_path, monkeypatch):
     assert adapter.weight_cache_path((4, 4)) == tmp_path / "mistral_5_flash" / "4x4_sp0"
 
 
-def test_claim_from_both_ranks(tmp_path, checkpoint, expect_error):
+def test_claim_from_both_ranks(tmp_path, checkpoint):
     folder = tmp_path / "cache"
 
     def claim(_):
@@ -43,15 +43,6 @@ def test_claim_from_both_ranks(tmp_path, checkpoint, expect_error):
     # A new index order with the same contents is allowed.
     checkpoint.weight_map = dict(reversed(checkpoint.weight_map.items()))
     assert claim(None) == folder
-    with expect_error(ValueError, "identity mismatch"):
-        claim_routed_cache(folder, checkpoint, "other")
-    del checkpoint.weight_map["two"]
-    with expect_error(ValueError, "identity mismatch"):
-        claim(None)
-    checkpoint.weight_map["two"] = "weights"
-    (checkpoint.path / "weights").write_bytes(b"replaced")
-    with expect_error(ValueError, "identity mismatch"):
-        claim(None)
 
 
 def test_mismatched_cache_fails_before_any_layer_load(tmp_path, checkpoint, expect_error, cfg):
@@ -62,17 +53,6 @@ def test_mismatched_cache_fails_before_any_layer_load(tmp_path, checkpoint, expe
     mesh = SimpleNamespace(arch=lambda: "different")
     with expect_error(ValueError, "identity mismatch"):
         FlashDecoderStage(mesh, weights, 0, users=4, forward_chunks=1, cache_path=folder)
-
-
-def test_reject_unclaimed_and_broken_sources(tmp_path, checkpoint, expect_error):
-    folder = tmp_path / "cache"
-    (folder / "expert_order").mkdir(parents=True)
-    (folder / "expert_order" / "source.tensorbin").touch()
-    with expect_error(ValueError, "without a checkpoint identity"):
-        claim_routed_cache(folder, checkpoint, "blackhole")
-    (folder / "identity.json").write_text("{}")
-    with expect_error(ValueError, "identity mismatch"):
-        claim_routed_cache(folder, checkpoint, "blackhole")
 
 
 class _Source:
