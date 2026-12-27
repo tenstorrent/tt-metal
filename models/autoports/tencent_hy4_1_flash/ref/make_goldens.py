@@ -129,10 +129,8 @@ def write_logits(ref, h, pos, path, step=1024):
 
 
 class KeepRows(hy_ref.HyRef):
-    """Also writes what attention holds of the rows before P, per layer to <golden>/rows_<P>/layer_LL.safetensors: latents and rotated keys
+    """Also writes what attention holds of the rows before P (`sq.rows`), per layer to <golden>/rows_<P>/layer_LL.safetensors: latents and rotated keys
     (sparse layers all rows, the others the last window) and the sparse layers' pooled group keys, fp32, HF's angles. Computed beside the pass."""
-
-    P = None
 
     def index_groups(self, l, sq, *a):
         out = super().index_groups(l, sq, *a)
@@ -141,14 +139,15 @@ class KeepRows(hy_ref.HyRef):
 
     def attention(self, l, sq, h, cap):
         out = super().attention(l, sq, h, cap)
-        if self.P:
+        P = getattr(sq, "rows", None)
+        if P:
             c, p, dsa = self.c, f"model.layers.{l}.self_attn.", self.c.dsa[l]
-            a = 0 if dsa else self.P - c.window
-            kva = torch.nn.functional.linear(h[a : self.P], self.w(p + "kv_a_proj_with_mqa.weight"))
-            cos, sin = hy_ref.rope_tables(sq.pos[a : self.P], c.rope, c.theta_dsa if dsa else c.theta_swa)
+            a = 0 if dsa else P - c.window
+            kva = torch.nn.functional.linear(h[a : P], self.w(p + "kv_a_proj_with_mqa.weight"))
+            cos, sin = hy_ref.rope_tables(sq.pos[a : P], c.rope, c.theta_dsa if dsa else c.theta_swa)
             z = {"latent": hy_ref.rms(kva[:, : c.kv_rank], self.w(p + "kv_a_layernorm.weight"), c.eps), "k_rot": hy_ref.apply_rope(kva[:, c.kv_rank :], cos, sin)}
-            os.makedirs(f"{sq.dir}/rows_{self.P}", exist_ok=True)
-            save(f"{sq.dir}/rows_{self.P}/layer_{l:02d}.safetensors", z | ({"group_keys": self.group_keys[: self.P // c.kpool]} if dsa else {}))
+            os.makedirs(f"{sq.dir}/rows_{P}", exist_ok=True)
+            save(f"{sq.dir}/rows_{P}/layer_{l:02d}.safetensors", z | ({"group_keys": self.group_keys[: P // c.kpool]} if dsa else {}))
         return out
 
 
@@ -156,10 +155,9 @@ def long(texts, every=3, rows=None, share=False):
     """Logits at each text's logit_positions.npy, resid of the last 640 positions. One state file per set of texts."""
     t0 = time.time()
     ref = KeepRows(log=log)
-    ref.P = rows
     seqs = [hy_ref.Seq(tokens(t)) for t in texts]
-    for t, s in zip(texts, seqs):
-        s.sel_last, s.dir = 16, f"{ROOT}/{t}"
+    for t, s, P in zip(texts, seqs, rows or [None] * len(texts)):
+        s.sel_last, s.dir, s.rows = 16, f"{ROOT}/{t}", P
     if share:
         ref.shared = hy_ref.share(seqs)
         log("rows", sum(s.T for s in seqs), "computed", len(ref.shared[0]))
@@ -256,13 +254,13 @@ if __name__ == "__main__":
     ap.add_argument("--texts", default=",".join(TEXTS))
     ap.add_argument("--text", default="long32k")
     ap.add_argument("--threads", type=int, default=8)
-    ap.add_argument("--rows", type=int, help="ids: also keep every layer's K/V rows before this position")
+    ap.add_argument("--rows", help="ids: also keep every layer's K/V rows before this position (one a text, comma separated); behind: that position")
     ap.add_argument("--share", action="store_true", help="ids: compute the rows of common beginnings once (many replies of one conversation)")
     a = ap.parse_args()
     assert not (a.share and a.rows), "--rows needs a text of its own"
     if a.what == "behind":  # --text NAME --rows P [name=token_file ...]
         torch.set_num_threads(a.threads)
-        behind(a.text, a.rows, [f.split("=", 1) for f in a.files])
+        behind(a.text, int(a.rows), [f.split("=", 1) for f in a.files])
         raise SystemExit
     torch.set_num_threads(a.threads)
     if a.what == "short":
@@ -276,4 +274,6 @@ if __name__ == "__main__":
         assert len({n for n, _ in named}) == len(named), "names must differ"
         for n, f in named:
             import_ids(n, f)
-        long([n for n, _ in named], rows=a.rows, share=a.share)
+        rows = [int(p) for p in a.rows.split(",")] if a.rows else None
+        assert rows is None or len(rows) == len(named), "--rows needs a position for every text"
+        long([n for n, _ in named], rows=rows, share=a.share)

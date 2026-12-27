@@ -335,7 +335,7 @@ are valid. The scored positions near 131,072 have no second run.
 `own_131k_b` (128,000 tokens of prompt, a reply of 3,072): the first 2,304 tokens computed alone agree, KL mean 7.6e-6, max 5.7e-3 (limits 1e-4 and 1e-2). The
 served tokens' nll is 0.790; 0.794 +- 0.016 is expected of tokens drawn from fp32 at T 0.9.
 
-`make_goldens.py ids NAME=FILE --rows P` also keeps what attention holds of the rows before P; `behind` continues other replies from them.
+`make_goldens.py ids NAME=FILE --rows P[,P...]` (one a text) also keeps what attention holds of the rows before P; `behind` continues other replies from them.
 Checked on `own_131k_b`, the reply continued from the rows before 128,000 (10 minutes) against the long pass: KL mean 1.2e-4 and 1.6e-4 in two runs, max 0.023,
 top-1 99.6 to 99.7 %. That misses the 1e-4 `on_state.py --check` asks for; 6 layers alone gave 7e-7. What is known of it: one layer at a time, layers 0 to 12
 add 1e-7 to 5e-7 (rounding), so the kept rows are right; from layer 13 on single rows jump and later rows read them. One of the first four jumps is a near tie
@@ -362,3 +362,39 @@ weights of the eval's build expect 5.4 +- 1.7 such endings; 4 were seen. The KL 
 largest and the sum; fp32 has at least 99.85 % of its probability there).
 
 `make_goldens.py ids ... --share` computes the rows of common beginnings once (50,048 instead of 181,784 rows; 1.8 h).
+
+### Text the model only reads: is the swing the boards' or the model's? (2026-12-27)
+long32k put behind itself: the second copy starts at 33,152 with the chat header. On positions 33,153 to 33,408 the boards' five ways to read the same tokens
+(decode, chunks of 512, 256, 128, 2048) are KL 0.8 to 1.2 apart. `long32k_again` is fp32 of 33,412 tokens (positions 32,768 to 33,411; on the 384 positions it
+shares with long32k: KL 7.5e-4, max 0.011). The runs below continue it from its rows before 32,768 (`work/jobs/edge.py`, `formats_131k.py`, `twice_cmp.py`).
+
+| 256 positions | KL mean to fp32 | median | first choice the same |
+|---|---|---|---|
+| boards, five ways | 1.35 to 1.98, mean 1.79 | 0.51 to 0.75 | 48 to 57 % |
+| fp32, noise 1e-2 on old rows and every layer's input, two seeds | 1.35, 1.49 | 0.23 | 56, 63 % |
+| fp32, noise of bf16 size (1.6e-3) on the last 644 tokens, three seeds | 0.79 to 0.95 | 0.11 | 65 to 70 % |
+| fp32, noise 7e-4 once, behind layer 1 | 0.69, 0.74 | 0.1 | 73 % |
+| shipped formats, arithmetic fp32 | 1.88 | 0.46 | 55 % |
+
+The rule (fixed before the runs: at least half of the boards' distance under noise of the boards' size) gives 0.79: the model's own. Noise 1e-2 makes 0.56 of the
+latents' error measured on the boards (own_swe32k), the nearest size tried. The shipped formats' run is KL 0.9 to 1.1 from the boards' ways with 256 positions, as they are from each other. In
+the first copy (32,768 to 33,151) the same noise gives 0.001 to 0.003.
+
+Growth: 7e-4 to 1.6e-3 a layer becomes 3e-2 to 6e-2 behind layer 25 and stays there. From layer 13 to 25 fp32 grows 10 to 13 times (bf16 size), the boards 7.6 times.
+Behind layers 5 to 21 the boards' two ways are 2 to 3 times as far apart as bf16-size noise gives; about 3e-3 a layer gives their curve.
+
+### Written tokens: what makes the boards' distance (2026-12-27)
+KL to fp32 of replies continued from fp32's rows with the device's formats, arithmetic fp32 (`formats_131k.py`; sliding and sparse rows, group keys, dense weights,
+experts as shipped). The rows before the reply are fp32's, so every line is a lower bound.
+
+| | own_131k_b, 3,071 positions | top-1 | end026, 128 | end030, 128 |
+|---|---|---|---|---|
+| boards | 0.0138 | 94.99 | 0.0214 | 0.0237 |
+| all shipped formats | 0.0110 | 95.96 | 0.0148 | 0.0100 |
+| fitted experts only | 0.0101 | 96.22 | 0.0137 | 0.0094 |
+| dense only | 0.0025 | 98.11 | 0.0038 | 0.0027 |
+| stored rows only | 0.0013 | 98.53 | 0.0013 | 0.0028 |
+| all, but plain bfp4 experts | 0.0160 | 95.80 | 0.0168 | 0.0142 |
+
+Fitted experts in layers 1-10 / 11-20 / 21-31 / 32-41 alone, first 1,600 tokens of own_131k_b's reply: 0.0018 / 0.0025 / 0.0040 / 0.0039 (all: 0.0090). No group stands out.
+Between our own ways end026 and end030 are 0.0038 and 0.0040 apart in the mean; noise of bf16 size moves fp32 by 0.0018 on both, 0.47 and 0.45 of that (rule: open).
