@@ -10,6 +10,7 @@ from pathlib import Path
 import torch
 from safetensors import safe_open
 
+from models.demos.common.prefill.runners.kv_decode import decode_bfp8_chunk, decode_scaled_fp8_kv_rows
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import kda_chunk_n_tokens
 
 from .kv_layout import BFP8_TILE_BYTES, CONFIGS, KINDS, KV_PAD_ALIGNMENT, KV_PITCH, RECORD, KvLayout
@@ -26,9 +27,6 @@ def decode_layer(layer, length, geo, read, *, start=0, check_padding=True):
         return records
 
     if layer in FlashConfig.DSA_LAYERS:
-        # Use the producer's exact scaled FP8 and tiled BFP8_B readers.
-        from models.demos.common.prefill.runners.prefill_producer import _decode_bfp8_chunk, _decode_scaled_fp8_kv_rows
-
         if start < 0 or start % RECORD or length <= 0:
             raise ValueError("Expected a record-aligned start and a positive DSA length")
         end = start + length
@@ -47,9 +45,9 @@ def decode_layer(layer, length, geo, read, *, start=0, check_padding=True):
             # Decode all validated pages in one pass, bounded by the input chunk.
             if cid == 0:
                 rows = torch.frombuffer(bytearray().join(raw), dtype=torch.uint8).reshape(-1, KV_PITCH)
-                values = _decode_scaled_fp8_kv_rows(rows, width)
+                values = decode_scaled_fp8_kv_rows(rows, width)
             else:
-                values = _decode_bfp8_chunk(b"".join(raw), width, pages=len(raw))
+                values = decode_bfp8_chunk(b"".join(raw), width, pages=len(raw))
             # A partial tiled index record goes through the BFP8_B packer.
             # Compare zero values in face order using the common wire decoder.
             if padding and cid == 1 and values[length:].count_nonzero():

@@ -4,7 +4,6 @@
 
 #pragma once
 
-#include <cstdint>
 #include <optional>
 #include <vector>
 
@@ -44,11 +43,9 @@ std::vector<Tensor> outbound_socket_service_sync(
     const ttnn::D2DStreamServiceSender& service,
     const std::vector<Tensor>& inputs,
     const std::optional<Tensor>& metadata = std::nullopt);
-// With ack_layer, append the global layer and the D2H claim index to a chunk identity in a metadata-only ring.
 Tensor outbound_socket_service_sync(
     const tt::tt_metal::D2HStreamService& service,
     const std::optional<Tensor>& input = std::nullopt,
-    const std::optional<Tensor>& metadata = std::nullopt,
-    std::optional<uint32_t> ack_layer = std::nullopt);
+    const std::optional<Tensor>& metadata = std::nullopt);
 
 }  // namespace ttnn::experimental

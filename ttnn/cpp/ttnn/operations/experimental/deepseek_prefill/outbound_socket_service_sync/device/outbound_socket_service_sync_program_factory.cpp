@@ -62,8 +62,7 @@ ProgramDescriptor build_descriptor_at(
     Buffer* metadata_buffer = has_metadata ? tensor_args.metadata->buffer() : nullptr;
 
     const size_t num_extra = tensor_args.extra_inputs.size();
-    // Tagged D2H records read 12 B, then append two words in the same scratch page.
-    uint32_t max_page_size = args.ack_layer ? std::max(page_size, args.metadata_slot_stride) : page_size;
+    uint32_t max_page_size = page_size;
     for (const uint32_t extra_page_size : args.extra_page_sizes) {
         max_page_size = std::max(max_page_size, extra_page_size);
     }
@@ -95,7 +94,6 @@ ProgramDescriptor build_descriptor_at(
         args.metadata_ring_slots,
         args.metadata_slot_stride,
         args.metadata_data_offset,
-        static_cast<uint32_t>(args.ack_layer.has_value()),
     };
     TensorAccessorArgs(input_buffer).append_to(ct_args);
     ct_args.push_back(static_cast<uint32_t>(num_extra));
@@ -150,10 +148,6 @@ ProgramDescriptor build_descriptor_at(
             rt_args.push_back(0u);
             rt_args.push_back(0u);
             rt_args.push_back(0u);
-        }
-        if (args.ack_layer) {
-            // 10: metadata-only D2H never has extra segments.
-            rt_args.push_back(*args.ack_layer);
         }
         // 10 + 6*s: extra segment s [input base, backing base, page size, aligned page size,
         // start_page, end_page].

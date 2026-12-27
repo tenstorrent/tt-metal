@@ -101,7 +101,7 @@ class FlashDecoderStage:
                 moe_kwargs["residual_chunks"] = layout.retained
         streams = self.embed(inputs) if self.embedding is not None else inputs
         if layout.compact:
-            streams = activation_prefix(streams, 640 * layout.retained)
+            streams = activation_prefix(streams, stage.layout.blk * layout.retained)
             chunks = chunks[: layout.retained]
         # The serving endpoint consumes only the last GDP state. A reference
         # comparison requesting hidden rows still observes the full final layer.
@@ -122,5 +122,5 @@ class FlashDecoderStage:
             assert streams is None
             return None, updated
         if layout.compact:
-            streams = pad_activation(streams, 640 * layout.capacity)
+            streams = pad_activation(streams, stage.layout.blk * layout.capacity)
         return streams, updated

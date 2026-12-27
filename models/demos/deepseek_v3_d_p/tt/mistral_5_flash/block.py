@@ -127,14 +127,16 @@ class FlashLayer:
         state_only=False,
     ):
         """The decoder validates all lanes before cropping. Standalone calls supply their current prefixes."""
-        if state_only and (self.dsa or self.layer != 51):
+        if state_only and (self.dsa or self.layer != FlashConfig.NUM_LAYERS - 1):
             raise ValueError("State-only Flash execution requires the terminal GDP layer")
         if prefix_lengths is not None:
             if device_chunks is not None and len(device_chunks) != len(chunks):
                 raise ValueError("Expected one device record per Flash lane")
             self.stage.for_width(len(chunks)).validate_forward(chunks, prefix_lengths=prefix_lengths)
-        if tuple(streams.shape) != (1, 3, 640 * len(chunks), 1408) or streams.dtype != ttnn.bfloat16:
-            raise ValueError("Expected three local 1408-wide BF16 stream slices")
+        rows = self.stage.layout.blk
+        shape = (1, 3, rows * len(chunks), FlashConfig.EMB_SIZE // self.stage.layout.tp)
+        if tuple(streams.shape) != shape or streams.dtype != ttnn.bfloat16:
+            raise ValueError(f"Expected BF16 stream slices of shape {shape}")
         if self.ffn == "moe":
             # Both reads are of the incoming streams. Finish both norms while
             # the two mixtures are in L1, before allocating attention scratch.
@@ -144,7 +146,7 @@ class FlashLayer:
         # Advance each user's caches in wire order. Keep the residual and FFN packed.
         pieces = []
         for i, chunk in enumerate(chunks):
-            part = x if len(chunks) == 1 else ttnn.slice(x, [0, 0, i * 640, 0], [1, 1, (i + 1) * 640, x.shape[3]])
+            part = x if len(chunks) == 1 else ttnn.slice(x, [0, 0, i * rows, 0], [1, 1, (i + 1) * rows, x.shape[3]])
             record = None if device_chunks is None else device_chunks[i]
             pieces.append(self._attention(part, state, chunk, record, state_only=state_only))
             if on_write is not None and not chunk.is_empty:

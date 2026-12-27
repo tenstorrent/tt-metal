@@ -427,6 +427,13 @@ calls the adapter's optional `read_slot_kv_and_check_pcc` before the MLA fallbac
 in the rank verdict, set `kv_check_type` to the class that collects them. The producer creates one
 instance per validation run. Standalone reads pass `checks=None` and must enforce the same limits.
 
+Set `logical_context_tokens` when physical cache alignment pads beyond the usable context.
+Set `requires_exact_prefix` for snapshot state that can resume only from the committed end of a
+slot. The producer then keeps continuation boundaries aligned to migration records and rejects a
+truncated reference. Set `verify_layer_completions` to require a complete acknowledgement drain in
+verification runs. For hybrid caches override `check_output_finite` to scan the terminal state after
+the ranks finish the shutdown handshake. The default scans the final KV layer.
+
 **Live migration** — `PREFILL_ENABLE_MIGRATION=1` hands the same table to a migration worker instead
 and blocks on its ready, so the endpoint must be up (see
 `deepseek_v3_d_p/tt/runners/kv_migration_setup.py`).

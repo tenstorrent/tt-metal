@@ -36,6 +36,11 @@ from models.demos.common.prefill.prefill_chunk import (
     sentinel_metadata,
     validate_media_refs,
 )
+from models.demos.common.prefill.runners.kv_decode import (
+    SCALED_FP8_ROW_BYTES,
+    decode_bfp8_chunk,
+    decode_scaled_fp8_kv_rows,
+)
 from models.demos.common.prefill.runners.kv_error_bars import KvErrorBars
 from models.demos.common.prefill.runners.layer_completion_ring_reader import (
     chunk_key,
@@ -471,24 +476,6 @@ def _completion_layer_bound(chunk_layers: int) -> int:
     return base + extras
 
 
-def _decode_bfp8_chunk(raw: bytes, head_dim: int, *, pages: int = 1) -> torch.Tensor:
-    TILE = 32
-    n_tiles = pages * (head_dim // TILE)
-    raw_u8 = np.frombuffer(raw, dtype=np.uint8).reshape(n_tiles, 1088)
-
-    exponents = raw_u8[:, :64].astype(np.int32).reshape(n_tiles, 4, 16)
-    mantissas = raw_u8[:, 64:].reshape(n_tiles, 4, 16, 16)
-    signs = (mantissas >> 7).astype(np.int32)
-    magnitude = (mantissas & 0x7F).astype(np.float32)
-    scale = np.exp2((exponents - 133).astype(np.float32))[..., None]
-    values = np.where(signs > 0, -(magnitude * scale), magnitude * scale)
-
-    # Each page holds one 32-row band, with tiles ordered across the head dimension.
-    by_face = values.reshape(pages, -1, 2, 2, 16, 16)
-    decoded = by_face.transpose(0, 2, 4, 1, 3, 5).reshape(pages * TILE, head_dim)
-    return torch.from_numpy(np.ascontiguousarray(decoded))
-
-
 def _decode_bfp4_chunk(raw: bytes, head_dim: int) -> torch.Tensor:
     # BFP4 index keys have the same exponent groups as BFP8. Align each sign/magnitude
     # nibble with the top four bits of a BFP8 mantissa, low nibble first.
@@ -497,7 +484,7 @@ def _decode_bfp4_chunk(raw: bytes, head_dim: int) -> torch.Tensor:
     expanded[:, :64] = packed[:, :64]
     expanded[:, 64::2] = packed[:, 64:] << 4
     expanded[:, 65::2] = packed[:, 64:] & 0xF0
-    return _decode_bfp8_chunk(expanded.tobytes(), head_dim)
+    return decode_bfp8_chunk(expanded.tobytes(), head_dim)
 
 
 def _decode_bf16_chunk(raw: bytes, head_dim: int) -> torch.Tensor:
@@ -527,49 +514,20 @@ def _decode_row_major_chunk(raw: bytes, head_dim: int, dtype: torch.dtype) -> to
 _KV_CHUNK_TOKENS = 32
 _BFP4_TILE_BYTES = 576
 _BFP8_TILE_BYTES = 1088
-_SCALED_FP8_LATENT_DIM = 512
-_SCALED_FP8_SCALE_BLOCK = 128
-_SCALED_FP8_NUM_SCALES = _SCALED_FP8_LATENT_DIM // _SCALED_FP8_SCALE_BLOCK
-_SCALED_FP8_ROPE_DIM = 64
-_SCALED_FP8_SCALE_OFFSET = _SCALED_FP8_LATENT_DIM
-_SCALED_FP8_ROPE_OFFSET = _SCALED_FP8_SCALE_OFFSET + _SCALED_FP8_NUM_SCALES * 4
-_SCALED_FP8_ROW_BYTES = _SCALED_FP8_ROPE_OFFSET + _SCALED_FP8_ROPE_DIM * 2
-
-
-def _decode_scaled_fp8_kv_rows(rows: torch.Tensor, head_dim: int) -> torch.Tensor:
-    if head_dim != _SCALED_FP8_LATENT_DIM + _SCALED_FP8_ROPE_DIM:
-        raise ValueError(f"packed scaled-FP8 KV requires head_dim 576, got {head_dim}")
-
-    latent = rows[:, :_SCALED_FP8_SCALE_OFFSET].contiguous().view(torch.float8_e4m3fn).float()
-    scales = (
-        rows[:, _SCALED_FP8_SCALE_OFFSET:_SCALED_FP8_ROPE_OFFSET]
-        .contiguous()
-        .view(torch.float32)
-        .reshape(-1, _SCALED_FP8_NUM_SCALES)
-    )
-    rope = (
-        rows[:, _SCALED_FP8_ROPE_OFFSET:_SCALED_FP8_ROW_BYTES]
-        .contiguous()
-        .view(torch.bfloat16)
-        .reshape(-1, _SCALED_FP8_ROPE_DIM)
-        .float()
-    )
-    latent = latent * scales.repeat_interleave(_SCALED_FP8_SCALE_BLOCK, dim=-1)
-    return torch.cat((latent, rope), dim=-1)
 
 
 def _decode_kv_chunk(raw: bytes, head_dim: int) -> torch.Tensor:
     if head_dim % 32 == 0 and len(raw) == (head_dim // 32) * _BFP4_TILE_BYTES:
         return _decode_bfp4_chunk(raw, head_dim)
     if head_dim % 32 == 0 and len(raw) == (head_dim // 32) * _BFP8_TILE_BYTES:
-        return _decode_bfp8_chunk(raw, head_dim)
+        return decode_bfp8_chunk(raw, head_dim)
 
     if len(raw) % _KV_CHUNK_TOKENS != 0:
         raise ValueError(f"unsupported KV chunk size {len(raw)} for head_dim {head_dim}")
     row_size_bytes = len(raw) // _KV_CHUNK_TOKENS
     rows = torch.frombuffer(bytearray(raw), dtype=torch.uint8).reshape(_KV_CHUNK_TOKENS, row_size_bytes)
-    if head_dim == 576 and _SCALED_FP8_ROW_BYTES <= row_size_bytes < 2 * head_dim:
-        return _decode_scaled_fp8_kv_rows(rows, head_dim)
+    if head_dim == 576 and SCALED_FP8_ROW_BYTES <= row_size_bytes < 2 * head_dim:
+        return decode_scaled_fp8_kv_rows(rows, head_dim)
     fp8_fits = row_size_bytes >= head_dim
     bf16_fits = row_size_bytes >= 2 * head_dim
     if fp8_fits and not bf16_fits:
@@ -1301,14 +1259,14 @@ def _read_slot_kv_and_check_pcc_gpt_oss(
         checked += 1
         dev_k = torch.stack(
             [
-                _read_kv_slice(table, device_map, h, layer, slot_id, read_len, head_dim, _decode_bfp8_chunk)
+                _read_kv_slice(table, device_map, h, layer, slot_id, read_len, head_dim, decode_bfp8_chunk)
                 for h in range(n_kv)
             ],
             dim=0,
         )[:, :real_len]
         dev_v = torch.stack(
             [
-                _read_kv_slice(table, device_map, n_kv + h, layer, slot_id, read_len, head_dim, _decode_bfp8_chunk)
+                _read_kv_slice(table, device_map, n_kv + h, layer, slot_id, read_len, head_dim, decode_bfp8_chunk)
                 for h in range(n_kv)
             ],
             dim=0,
@@ -1352,7 +1310,7 @@ def _read_llama_kv_slice(table, device_map, config_id, layer, slot_id, read_len,
         raw = ttnn.experimental.disaggregation.read_dram_umd(unique_id, location.noc_addr, location.size_bytes)
         if len(raw) != location.size_bytes:
             raise ValueError(f"incomplete KV page read: expected {location.size_bytes} bytes, got {len(raw)}")
-        rows.append(_decode_bfp8_chunk(raw, head_dim))
+        rows.append(decode_bfp8_chunk(raw, head_dim))
     return torch.cat(rows, dim=0)[:read_len]
 
 
@@ -1451,7 +1409,7 @@ def _read_slot_kv_and_check_pcc_m3(table, device_map: dict, slot_id: int, real_l
     perm = _hf_to_meta_rotary_perm(head_dim, rotary_dim)
     ik_cfg = 2 * n_kv
     ik_bf16 = table.config(ik_cfg).chunk_size_bytes == (head_dim // 32) * 2048
-    ik_decode = _decode_bf16_chunk if ik_bf16 else _decode_bfp8_chunk
+    ik_decode = _decode_bf16_chunk if ik_bf16 else decode_bfp8_chunk
 
     read_len = ((real_len + NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK - 1) // NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK) * (
         NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK
@@ -1469,14 +1427,14 @@ def _read_slot_kv_and_check_pcc_m3(table, device_map: dict, slot_id: int, real_l
         checked += 1
         dev_k = torch.stack(
             [
-                _read_kv_slice(table, device_map, h, layer, slot_id, read_len, head_dim, _decode_bfp8_chunk)
+                _read_kv_slice(table, device_map, h, layer, slot_id, read_len, head_dim, decode_bfp8_chunk)
                 for h in range(n_kv)
             ],
             dim=0,
         )[:, :real_len]
         dev_v = torch.stack(
             [
-                _read_kv_slice(table, device_map, n_kv + h, layer, slot_id, read_len, head_dim, _decode_bfp8_chunk)
+                _read_kv_slice(table, device_map, n_kv + h, layer, slot_id, read_len, head_dim, decode_bfp8_chunk)
                 for h in range(n_kv)
             ],
             dim=0,
@@ -1948,12 +1906,12 @@ def _verify_resident_slots(
 
         def read_dflash_slice(config_id, layer, slot_id, read_len, head_dim):
             return _read_kv_slice(
-                kv_table, device_map, config_id, layer, slot_id, read_len, head_dim, _decode_bfp8_chunk
+                kv_table, device_map, config_id, layer, slot_id, read_len, head_dim, decode_bfp8_chunk
             )
 
         def read_dflash_slice_masked(config_id, layer, slot_id, read_len, head_dim):
             return _read_kv_slice_masked(
-                kv_table, device_map, config_id, layer, slot_id, read_len, head_dim, _decode_bfp8_chunk
+                kv_table, device_map, config_id, layer, slot_id, read_len, head_dim, decode_bfp8_chunk
             )
 
     min_pcc_overall = 1.0

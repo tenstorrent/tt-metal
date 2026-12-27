@@ -151,7 +151,6 @@ class FlashRuntime(TtPrefillRuntime):
             send_layer_ack(
                 mesh_device=self.mesh_device,
                 global_layer_idx=layer,
-                tag_layer=True,
                 d2h_service=d2h_service,
                 metadata_msg=record,
                 on_layer_complete=None

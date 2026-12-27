@@ -9,7 +9,6 @@
 #include <exception>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -52,15 +51,14 @@ public:
     LayerAckService& operator=(LayerAckService&&) = delete;
 
     // Connect to the ring (polls up to the timeout) and start the reader. Idempotent.
-    // With first_sequence, require tagged records starting at this ring claim (after any warm-up drain).
-    void start(std::optional<uint32_t> first_sequence = std::nullopt);
+    void start();
     // Stop and join the reader, then rethrow a stored failure once. Idempotent; call before the router stops.
     void stop();
     // Rethrow a stored failure without stopping.
     void check();
 
 private:
-    void reader_loop(std::optional<uint32_t> first_sequence);
+    void reader_loop();
     void fail(std::exception_ptr error);
     void join();
 

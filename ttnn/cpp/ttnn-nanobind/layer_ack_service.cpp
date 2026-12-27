@@ -9,7 +9,6 @@
 #include <vector>
 
 #include <nanobind/nanobind.h>
-#include <nanobind/stl/optional.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/vector.h>
 
@@ -76,12 +75,9 @@ void py_module_types(nb::module_& mod) {
         .def(
             "start",
             &LayerAckService::start,
-            nb::kw_only(),
-            nb::arg("first_sequence") = nb::none(),
             R"doc(
                 Launch the reader thread. Idempotent — calling start() again
-                while already running is a no-op. Pass first_sequence to check the layer
-                and consecutive service-ring sequence numbers on tagged D2H records.
+                while already running is a no-op.
             )doc")
         .def(
             "stop",
