@@ -1,4 +1,4 @@
-**Status:** current item: error-feedback rounding of the bfp8 weights (same speed; aims at the error the storage formats cause), on the CPU first | started: 2026-12-27T16:18Z | next: if it lowers the KL on every text set, a build with it and all checks again; then hours and cost | decode DRAM utilization (batch 1, 32K): 0.985 (14.33 ms, HiFi3)
+**Status:** current item: final report on build b15 (hours and cost, a last read-through) | started: 2026-12-27T19:05Z | next: none, every gate is met on b15 | decode DRAM utilization (batch 1, 32K): 0.985 (14.33 ms, HiFi3)
 
 # Muse-Glimmer-1.5-30B on QB2 (1×4 Blackhole)
 ## Gates
@@ -495,6 +495,9 @@ fp32 itself is less certain there: their KL is about twice that of equally uncer
 | all | 2080 | 0.00126 / 0.00526, top-1 99.13 | 0.00132 / 0.00554, top-1 99.28 |
 
 So the port adds 5 % to what bfp8 costs, and the harder stretch is outside the bounds with the formats alone. Most of it comes from the context's K, V having been computed with rounded weights: with an fp32 context that is only stored in bfp8 the same 741 positions give 0.00079 / 0.00313 (reference/tail_formats.py). b15 on the texts of 32K and 131K: 0.00132 / 0.00554 / 99.28 (2080 positions) and 0.00123 / 0.00596 / 99.04 (4075).
+**Better rounding of the weights was tried and not taken** (error feedback, GPTQ; same bfp8 size and speed; reference/QUANT.md). On the boards it lowers the KL mean from 0.00238 to 0.00180 on the short texts and from 0.00120 to 0.00103 on the text up to 525K, both beyond chance, and nowhere raises it beyond chance.
+But the 32K text is not better (0.00132 to 0.00140), top-1 does not improve (99.10 to 99.25, 98.18 to 97.94, 99.28 to 99.09 and 98.99 to 99.08 on the four sets), the harder stretches stay outside the bounds and the deepest one, 524.3K, moves just outside them (0.00157 / 0.00656). The rule set before the runs was a lower error on every set, and
+every installation would first need 1 h 45 min of rounding. The three stretches therefore stay a known limit of bfp8 weights: bf16 weights would double the bytes and the time of every step.
 Beyond 525K there is no fp32 reference: the last 131K tokens took about 12 h on this CPU, and 1M would take more than the whole run. What was checked there instead:
 
 **Recall through the server up to 1M tokens** (serve/recall_long.py, b15, 2026-12-27; card sampling, thinking on): documentation and sources of this repository, nothing repeated, with 24 facts of one form (`the storage code of the indigo saddle is 1311625`) between 1 % and 99.9 % of the depth; one question per fact, four about items that are not in the text.
@@ -537,7 +540,7 @@ The plugin's AGENTS.md (section 6) asks for a person's approval of every new mod
 ## Known limits
 - The KV pool holds 1048576 tokens in all: one request at the full context, or 7 at 131072 tokens with long replies; 16 users share it at up to 65536 tokens each. Further requests wait.
 - The model itself sometimes repeats a list without end, up to the caller's `max_tokens` (one DeepSWE reply on b14; one or two question replies in most evals), or ends a reply inside a sentence. fp32 does the same on the replies compared (Long evals). Clients should set `max_tokens`.
-- Accuracy against fp32 is measured to 525K tokens; beyond that only recall was checked, to 1033K.
+- Accuracy against fp32 is measured to 525K tokens; beyond that only recall was checked, to 1033K. Over each whole long text (32K, 131K, 525K) it is within the bounds; three single stretches of 615 to 636 tokens (at 32.0K, 100.9K and 394.5K) are outside them, which bfp8 storage causes. So is `golden_long`, a stress text of pasted source code, past 2,560 tokens (Accuracy at short positions). So is `golden_long`, a stress text of pasted source code, past 2,560 tokens (Accuracy at short positions).
 - With 9 to 16 users each gets one draft per cycle, so speculation gains less than with fewer users, and least at short contexts.
 - Requests with `logit_bias`, `min_p` or a repetition, presence or frequency penalty are sampled on the host (50 to 62 tokens/s for one user). While one of them runs, nobody in its steps speculates. Seeded neighbours
   keep their seeds, but a draw made on the host may pick another token than the device's draw would. The same holds beside requests with `logprobs`, `top_k` outside 1 to 64, `min_tokens`, `bad_words`, `allowed_token_ids` or structured output.
@@ -568,6 +571,74 @@ The hours expected were written down before the work for a few attempts only; th
 | speculation on 32 rows for 5 to 16 users | 3 to 6 | about 2 | kept (b10) |
 | drafts drawn together with the target's choice (coupled drafts) | 1 | 0.7 | no gain, dropped |
 | one pass over the KV blocks per 512 tokens in prefill | 0.3 | 0.2 | slower, dropped |
+| bfp8 weights rounded with error feedback | 2 h of CPU, then 5 to 6 for a build with all checks | 2.8, of which 1.8 unattended CPU | KL lower on two of four sets, top-1 unchanged: dropped before the build (71faefb7dad, taken out in 584c27cf822) |
+
+## Hours and cost
+From the session's own log with bringup/run_cost.py, at the end of the run; dollars are what the same tokens cost at API prices. "Active" leaves out every gap of 5 minutes or more between two actions of the main session: device jobs, evals, CPU work, or subagents working alone. A subagent's cost is also inside the work item during which it ran.
+
+API-equivalent cost: $449 over 44.5 h (3360 model calls; tokens: output 5.1M, cache read 722.5M, input + cache write 36.4M)
+
+| Model | $ |
+|---|---|
+| opus | 448 |
+| sonnet | 1 |
+| haiku | 0 |
+
+| Agent | $ |
+|---|---|
+| main | 169.0 |
+| subagent: Fused prefill programs on shared layouts | 60.6 |
+| subagent: Fused DFlash-2 drafter device program | 55.0 |
+| subagent: 32-row speculation program: bound, build | 46.5 |
+| subagent: 8-row tiles in decode attention | 37.6 |
+| subagent: fp32 reference, goldens, quant sensitivity | 31.2 |
+| subagent: vLLM TT serving stack on a stand-in | 10.8 |
+| subagent: Fix parser, structured output, reply log | 8.7 |
+| subagent: Eval harness for four long evals and shorts | 7.7 |
+| subagent: Fresh review: sampler, masks, plugin, parsers | 6.2 |
+| subagent: Review of the joint attention kernels | 5.3 |
+| subagent: Fresh review of KV writes and shared state | 5.0 |
+| subagent: logit_bias and min_p with speculation on | 4.1 |
+| subagent: Check REPORT.md against raw results | 1.0 |
+| subagent: DFlash-2 facts for the drafter | 0.0 |
+
+| Work item (status line, in order) | $ | wall h | active h |
+|---|---|---|---|
+| (before the first status line) | 13.0 | 0.2 | 0.2 |
+| design and platform probe, reference, vLLM stand-in and eval harness in parallel | 5.5 | 0.1 | 0.1 |
+| fused decode program, weight streams and FFN half | 21.9 | 0.6 | 0.6 |
+| attention half of the fused decode layer, whole step | 16.6 | 1.0 | 1.0 |
+| decode fidelity and ring size, generator for the server | 2.9 | 0.1 | 0.1 |
+| first served build, then decode at 16 users | 24.6 | 1.7 | 1.6 |
+| second served build b2, helpers and lanes | 9.3 | 0.4 | 0.4 |
+| speculation verify step, ring prefill acceptance, harness fault | 12.5 | 1.1 | 0.7 |
+| serve build b3 with the ring prefill | 1.8 | 0.2 | 0.2 |
+| DFlash-2 speculation, drafter program and served path | 55.5 | 1.8 | 1.8 |
+| serve build b4 with speculation, all short checks | 7.0 | 0.3 | 0.3 |
+| wrong text in build b4 (speculation, 4 users far into their contexts) | 41.8 | 2.1 | 1.1 |
+| build b5: 8-row attention tiles, 8-row speculation lane | 21.8 | 1.1 | 0.6 |
+| serve build b5, all short checks | 3.8 | 0.2 | 0.1 |
+| the 8-row speculation lane accepts almost no drafts (served build b5) | 21.1 | 1.0 | 0.6 |
+| serve build b6 (16-row speculation lane only), all short checks; first token at 128/128 | 11.2 | 0.6 | 0.6 |
+| serve build b7 (both speculation lanes, first-token fix), all short checks | 3.2 | 0.5 | 0.1 |
+| long evals on build b7: DeepSWE (20), Terminal-Bench (10), GPQA (198), Omniscience (300) | 9.5 | 2.5 | 0.2 |
+| odd replies in the question evals against fp32; device checks of the faster prefill attent | 3.3 | 0.5 | 0.3 |
+| serve build b8 (faster prefill attention, logitbias and minp beside speculation), all shor | 2.9 | 0.9 | 0.2 |
+| KV blocks spread over the DRAM banks, speculation for up to 8 users | 39.2 | 4.7 | 2.2 |
+| long evals on build b10: DeepSWE (20), Terminal-Bench (10), Omniscience (300), GPQA (198) | 31.8 | 3.9 | 0.9 |
+| build b11 (4574b6c4316: three defects fixed, shorter 32-row cycle): soak against plain dec | 6.7 | 0.5 | 0.4 |
+| findings of the second review (server crashes, structured output, reply log) and build b12 | 18.3 | 1.9 | 0.9 |
+| short prompts share a prefill chunk (first token at 2 to 16 users), then build b13 with it | 7.0 | 0.6 | 0.4 |
+| attention of a request's rows as one tile, its K, V read once for all of them (speculation | 18.7 | 1.7 | 1.7 |
+| build b14 (a request's rows as one attention tile, the window's start), all short checks | 2.9 | 0.8 | 0.3 |
+| long evals on build b14: DeepSWE (20), Terminal-Bench (10), GPQA (198), Omniscience (300), | 6.2 | 1.8 | 0.3 |
+| GPQA (198) and Omniscience (300) on build b14; every gate is met on it | 2.7 | 1.2 | 0.2 |
+| the DeepSWE reply that ran into the cap (replay on b14) and the 131K sweep with 2 to 7 use | 2.4 | 0.8 | 0.2 |
+| the global attention's products at HiFi2 in prefill (13 % less time per chunk at 1M, 5.6 % | 5.2 | 1.4 | 0.5 |
+| build b15 (534fa47e450: global and sliding attention's products with K and V at HiFi2 in p | 6.9 | 4.3 | 0.4 |
+| final tables on build b15, the build to ship | 5.3 | 0.6 | 0.2 |
+| is the error of the harder stretches at 32K and beyond that of the storage formats (whole  | 2.2 | 0.6 | 0.1 |
+| error-feedback rounding of the bfp8 weights (same speed; aims at the error the storage for | 3.9 | 2.8 | 0.3 |
 
 ## Versions
 Claude Code 2.1.358, model claude-opus-5-6, bring-up plugin 0.2.1. Stack: tenstorrent/agentic-models@19d964d7ad62; tt-metal 57d4ca8d9112 + 36 patches (`bringup-base`, 863da32db8f); vllm-tt-plugin f6fe76b63366 + 17 patches (431a5cb621b1), then
@@ -618,3 +689,4 @@ the commits above; vLLM 0.32.0. Host: Ryzen 7 9700X, 249 GB, 2 p300c cards (4 Bl
 - current item: final tables on build b15, the build to ship | started: 2026-12-27T15:00Z
 - current item: is the error of the harder stretches at 32K and beyond that of the storage formats | started: 2026-12-27T15:41Z
 - current item: error-feedback rounding of the bfp8 weights | started: 2026-12-27T16:18Z
+- current item: final report on build b15 (hours and cost, a last read-through) | started: 2026-12-27T19:05Z
