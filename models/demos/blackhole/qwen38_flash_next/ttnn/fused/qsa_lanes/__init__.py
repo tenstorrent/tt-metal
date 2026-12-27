@@ -247,7 +247,7 @@ UNION_SHARES = 4  # cores per (lane, device list) of the union: a share is the b
 MAX_ROWS = 4  # an entry's mask has four token bits per row
 MAX_PARTS = 80  # the cores of a lane's attention at most
 MERGES = 8  # the merge cores of a lane; the next core leads
-KV_SLOTS, APART_KV_SLOTS = 3, 2  # a core's chunks of cache rows in flight; of one lane's parts, that seldom have three
+KV_SLOTS, APART_KV_SLOTS = 3, 2  # a core's chunks of cache rows in flight; of one lane's parts, that seldom have three, and beside four lanes' router
 # one lane's parts by grid row: DRAM answers the first rows' cores last, and the largest share must not need another chunk
 PART_SHARES = (32, 32, 36, 36, 40)
 # and the blocks of a chunk that the reader fetches over its NoC (the writer the others over its own)
@@ -298,7 +298,7 @@ def block_scores(queries, keys, positions, *, lanes: int, rows: int, blocks: int
     """This device's block scores ``[1, 1, lanes * rows, blocks / 4]`` bf16 ROW_MAJOR: column c of row r is block
     ``((c >> 5) * 4 + device) * 32 + (c & 31)`` of the row's lane, -inf when it is not complete at the row's position.
     ``queries`` [1, 4, 32, 128] (every device's index query rows) or with ``own`` this device's [1, 1, 32, 128], up to
-    SELECT_ROWS rows gathered over lane_ccl's exchange; ``keys`` the flat compressed cache [1, 1, lanes * lane_blocks, 128],
+    SELECT_ROWS_MAX rows gathered over lane_ccl's exchange; ``keys`` the flat compressed cache [1, 1, lanes * lane_blocks, 128],
     all bf16 TILE."""
 
     from .. import lane_ccl, started
@@ -308,8 +308,9 @@ def block_scores(queries, keys, positions, *, lanes: int, rows: int, blocks: int
     cores, rectangles = _score_rectangles(mesh) if own else (_grid_cores(mesh), [])
     core_set = _core_set(cores)
     tile = fp.TILE_BYTES[BF16]
-    short = dict(tile=(SELECT_ROWS, fp.TILE)) if own else {}
-    rows_tile = tile * SELECT_ROWS // fp.TILE if own else tile
+    height = SELECT_ROWS if lanes * rows <= SELECT_ROWS else SELECT_ROWS_MAX  # of the rows' tiles
+    short = dict(tile=(height, fp.TILE)) if own else {}
+    rows_tile = tile * height // fp.TILE if own else tile
     lands = _core_set(lane_ccl.LANDS)
     everyone = _core_set([*cores, *lane_ccl.HUBS, *lane_ccl.LANDS]) if own else core_set
     cbs = [
@@ -323,7 +324,7 @@ def block_scores(queries, keys, positions, *, lanes: int, rows: int, blocks: int
     acc = fp.accessor_args
     reader_args = [*shared, *acc(queries), *acc(keys), *acc(positions)]
     writer_args = [*shared, *acc(out), *acc(positions)]
-    defines, first = [("OWN_QUERIES", "1")] if own else [], []
+    defines, first = [("OWN_QUERIES", str(height))] if own else [], []
     if own:
         exchange = lane_ccl.state(mesh)
         noc = lambda c: (lambda p: [p.x, p.y])(mesh.worker_core_from_logical_core(c))  # noqa: E731
@@ -365,7 +366,7 @@ def block_scores(queries, keys, positions, *, lanes: int, rows: int, blocks: int
             return built
         landing = [device, exchange.landing_address, *exchange.counter_addresses]
         casts = [v for rectangle in rectangles for v in rectangle]
-        only = [*defines, ("QUERIES_ONLY", "1")]
+        only = [*defines, ("QUERIES_ONLY", "1"), *lane_ccl.slots(mesh)]
         built.append(
             fp.reader_kernel(
                 _source("queries_land.cpp"),
@@ -465,12 +466,13 @@ def block_union(lists, positions, *, lanes: int, rows: int, blocks: int):
     return fp.run_program([lists, positions, out], fp.program_descriptor(kernels, cbs=cbs))
 
 
-SELECT_SHARES = 8  # block_union's shares in select_union: one a RISC
-SELECT_ROWS = 8  # lane_ccl's landing cores: one a row
+SELECT_SHARES = 8, 4  # block_union's shares in select_union, one a RISC: up to SELECT_ROWS rows, and for more
+SELECT_ROWS = 8  # lane_ccl's landing cores: one a row up to here, then one for two
+SELECT_ROWS_MAX = 16
 SELECT_PACKERS = 4  # kernels/lists.h: the cores that pack a row's candidates
 
 
-def _select_cores(mesh, lanes: int, total: int) -> tuple[list, list]:
+def _select_cores(mesh, lanes: int, total: int, shares: int) -> tuple[list, list]:
     """(a rectangle of union cores per lane, the pack cores) beside lane_ccl's hubs and landing cores."""
 
     from .. import halfprog, lane_ccl
@@ -478,7 +480,7 @@ def _select_cores(mesh, lanes: int, total: int) -> tuple[list, list]:
     fixed = [(int(c.x), int(c.y)) for c in (*lane_ccl.HUBS, *lane_ccl.LANDS)]
     taken, unions = set(fixed), []
     for _ in range(lanes):
-        unions.append(halfprog.rectangle(mesh, DEVICES * SELECT_SHARES // 2, fixed[0], taken))
+        unions.append(halfprog.rectangle(mesh, DEVICES * shares // 2, fixed[0], taken))
         taken |= set(unions[-1])
     free = [(int(c.x), int(c.y)) for c in _grid_cores(mesh) if (int(c.x), int(c.y)) not in taken]
     return unions, free[: SELECT_PACKERS * total]
@@ -491,15 +493,16 @@ def select_union(scores, ids, positions, *, lanes: int, rows: int, blocks: int):
     from .. import halfprog, lane_ccl, started
 
     mesh, total, width = scores.device(), lanes * rows, int(scores.shape[3])
-    if total > SELECT_ROWS or not lane_ccl.serves(mesh, total):
-        raise ValueError(f"select_union takes up to {SELECT_ROWS} rows after lane_ccl.prepare, got {total}")
+    if total > SELECT_ROWS_MAX or not lane_ccl.serves(mesh, total):
+        raise ValueError(f"select_union takes up to {SELECT_ROWS_MAX} rows after lane_ccl.prepare, got {total}")
     exchange = lane_ccl.state(mesh)
-    local, shares = blocks // DEVICES, SELECT_SHARES
+    land_rows = 1 if total <= SELECT_ROWS else 2  # of a landing core
+    local, shares = blocks // DEVICES, SELECT_SHARES[land_rows - 1]
     words = LIST_HEADER + -(-(min(rows * TOPK, local // shares) + 2) // 16) * 16
     out = fp.allocate(
         (1, 1, lanes * DEVICES * shares + lanes, words), U32, ttnn.ROW_MAJOR_LAYOUT, mesh, ttnn.L1_MEMORY_CONFIG
     )
-    unions, packers = _select_cores(mesh, lanes, total)
+    unions, packers = _select_cores(mesh, lanes, total, shares)
     hubs, lands = ([(int(c.x), int(c.y)) for c in cores] for cores in (lane_ccl.HUBS, lane_ccl.LANDS))
     union_cores = [core for cores in unions for core in cores]
     sets = {name: halfprog.core_set(c) for name, c in dict(pack=packers, land=lands, union=union_cores).items()}
@@ -510,7 +513,8 @@ def select_union(scores, ids, positions, *, lanes: int, rows: int, blocks: int):
     raisers = len(packers) + len(lands) + len(union_cores) + 1
     first_hub = [*noc(hubs[0]), count]
     acc = fp.accessor_args
-    score_bytes = width * 2
+    score_bytes, link_rows = width * 2, lane_ccl.GROUPS * land_rows
+    defines = [("SELECT_LAND_ROWS", str(land_rows)), *lane_ccl.slots(mesh)]
     cbs = [
         fp.cb_descriptor(0, U32, rows * (64 + DEVICES * TOPK * 4), 1, everyone),  # one address on every core
         fp.cb_descriptor(1, U32, TOPK * 4 // SELECT_PACKERS + score_bytes, 1, sets["pack"]),
@@ -520,9 +524,9 @@ def select_union(scores, ids, positions, *, lanes: int, rows: int, blocks: int):
         *(fp.cb_descriptor(i, U32, words * 4, 1, sets["union"]) for i in (5, 6)),
     ]
     pack_args = [
-        (at(c), [scores.buffer_address(), ids.buffer_address(), g, k, g % lane_ccl.GROUPS]
-         + [*noc(hubs[g // lane_ccl.GROUPS]), *noc(lands[g]), *first_hub])
-        for i, c in enumerate(packers) for g, k in (divmod(i, SELECT_PACKERS),)
+        (at(c), [scores.buffer_address(), ids.buffer_address(), r, k, r % link_rows]
+         + [*noc(hubs[r // link_rows]), *noc(lands[r // land_rows]), *first_hub, r % land_rows])
+        for i, c in enumerate(packers) for r, k in (divmod(i, SELECT_PACKERS),)
     ]  # fmt: skip
     union_args = [
         (at(c), [positions.buffer_address(), out.buffer_address(), u, i // (shares // 2), i % (shares // 2) * 2, *first_hub])
@@ -530,7 +534,7 @@ def select_union(scores, ids, positions, *, lanes: int, rows: int, blocks: int):
     ]  # fmt: skip
     both = (fp.reader_kernel, fp.writer_kernel)
     fixed = [
-        make(_source("lists_pack.cpp"), sets["pack"], [score_bytes, *acc(scores), *acc(ids)], pack_args)
+        make(_source("lists_pack.cpp"), sets["pack"], [score_bytes, *acc(scores), *acc(ids)], pack_args, defines=defines)
         for make in both
     ] + [
         make(
@@ -538,6 +542,7 @@ def select_union(scores, ids, positions, *, lanes: int, rows: int, blocks: int):
             sets["union"],
             [lanes, rows, local, shares, *acc(positions), *acc(out)],
             union_args,
+            defines=defines,
         )
         for make in both
     ]
@@ -546,23 +551,24 @@ def select_union(scores, ids, positions, *, lanes: int, rows: int, blocks: int):
         landing = [rank, exchange.landing_address, *exchange.counter_addresses]
         land_args = []
         for g, core in enumerate(lands):
-            cores = unions[g // rows] if g < total else []
+            first = g * land_rows
+            cores = unions[first // rows] if first < total else []
             land_args.append(
-                (at(core), [*landing, *first_hub, g % rows, len(cores), *(v for c in cores for v in noc(c))])
+                (at(core), [*landing, *first_hub, first % rows, len(cores), *(v for c in cores for v in noc(c))])
             )
-        built = [fp.reader_kernel(_source("lists_land.cpp"), sets["land"], [], land_args)]
+        built = [fp.reader_kernel(_source("lists_land.cpp"), sets["land"], [], land_args, defines=defines)]
         for link, hub in enumerate(hubs):
             peers = [v for c in lands[link * lane_ccl.GROUPS : (link + 1) * lane_ccl.GROUPS] for v in noc(c)]
             released = packers if link == 0 else []
             compile_args = [
-                max(0, min(lane_ccl.GROUPS, total - link * lane_ccl.GROUPS)),
+                max(0, min(link_rows, total - link * link_rows)),
                 len(released),
                 0 if link else raisers,
             ]
             args = [*landing, *peers, count, calls, *first_hub[:2], *(v for c in released for v in noc(c))]
             built += [
                 make(_source("lists_hub.cpp"), halfprog.core_set([hub]), compile_args, [(at(hub), args + side[link])],
-                     defines=lane_ccl.route())
+                     defines=[*defines, *lane_ccl.route()])
                 for make, side in ((fp.reader_kernel, backward), (fp.writer_kernel, forward))
             ]  # fmt: skip
         return fixed + built
@@ -578,7 +584,8 @@ def select_blocks(queries, keys, positions, *, lanes: int, rows: int, blocks: in
     from .. import lane_ccl
 
     kw = dict(lanes=lanes, rows=rows, blocks=blocks)
-    if lanes * rows <= SELECT_ROWS and lane_ccl.serves(queries.device(), lanes * rows):
+    total = lanes * rows  # more than SELECT_ROWS: a landing core's two rows are of one lane
+    if (total <= SELECT_ROWS or total <= SELECT_ROWS_MAX and rows % 2 == 0) and lane_ccl.serves(queries.device(), total):
         scores = block_scores(queries, keys, positions, lane_blocks=lane_blocks, own=True, **kw)
         ids = ttnn.experimental.topk_large_indices(scores, k=TOPK)
         out = select_union(scores, ids, positions, **kw)
@@ -672,7 +679,7 @@ def attend(
     lists = int(unions.shape[2]) // lanes - 1  # and a page of their counts
     sharing = parts - MERGES if apart else parts
     shares = [PART_SHARES[min(int(c.y), len(PART_SHARES) - 1)] if apart else 1 for c in cores[parts - sharing : parts]]
-    slots = APART_KV_SLOTS if apart else KV_SLOTS
+    slots = APART_KV_SLOTS if apart or lanes > 2 else KV_SLOTS
     before = [sum(shares[:i]) for i in range(sharing)]
     defines = [*defines, ("ATTEND_SHARES", str(sum(shares))), ("ATTEND_KV_SLOTS", str(slots))]
     most = -(-(-(-(rows * TOPK + 2) * max(shares) // sum(shares))) // CHUNK_BLOCKS)  # the most chunks one core takes
@@ -693,13 +700,14 @@ def attend(
         11: (U32, 2 * 64, 1),
         12: (BF16, bf16, 1),
         16: (BF16, bf16, 8),
-        17: (BF16, bf16, 16 * most),
+        17: (BF16, bf16, 8 * most),
         18: (ttnn.float32, fp32, most),
         19: (BF16, bf16, most),
         20: (BF16, bf16, 9),
         21: (BF16, bf16, 1),
         22: (BF16, bf16, most),
         23: (BF16, bf16, 1),
+        24: (BF16, bf16, 8),
     }
     cbs = [
         fp.cb_descriptor(4, BF16, bf16, 1, core_set),

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """The PLE gate's products fold, scalar chain and gated products on the branch rows or whole tiles
-(QWEN38_PLE_GATE_ROW_SFPU): the row form's output equals the whole-tile form's bit for bit on all four dies (the
+(QWEN38_PLE_GATE_ROW_SFPU): the row form's output equals the whole-tile form's bit for bit on all four chips (the
 one-core forms and the 2 / 4 / 5 lane forms), and the gate's traced cost per call in context, the forms interleaved.
 
 Prints RESULT lines."""
@@ -17,7 +17,7 @@ import ttnn
 from models.demos.blackhole.qwen38_flash_next.tests.helpers.tp_harness import DEVICE_PARAMS, download_shards, upload
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import ple as fused_ple
 
-pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-die mesh")
+pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh")
 
 CALLS = 12
 # the model's kernel-config ring (gdn_core.worker_l1_size(): + RING_GROWTH)
@@ -89,7 +89,7 @@ def test_ple_gate_row_sfpu(mesh_device, monkeypatch):
                 ttnn.deallocate(out)
             for got in outs["1"] + outs["0"][1:]:
                 _assert_same(got, outs["0"][0], f"PLE gate {label}")
-            print(f"RESULT ple gate row SFPU: {label} bitwise equal to whole tiles on 4 dies")
+            print(f"RESULT ple gate row SFPU: {label} bitwise equal to whole tiles on 4 chips")
         products, value = owned[2], owned[3]
         times = {"1": [], "0": []}
         for knob in ("1", "0") * 3:

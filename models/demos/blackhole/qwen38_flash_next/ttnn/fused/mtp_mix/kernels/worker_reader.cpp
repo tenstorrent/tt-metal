@@ -4,7 +4,8 @@
 // mtp_mix worker j, NCRISC: the local rows of tile column j and their gamma, the weight run of output column j from
 // every bank, then the gathered groups as they land and the scales as column tiles. Compile-time args: 0 rows, 1 bytes
 // of a weight tile, accessors (embedding, hidden, gamma, constants, weights). Runtime args: 0 j, 1 embedding, 2 hidden,
-// 3 gamma, 4 constants, 5 weights, 6-7 hub NoC, 8 the hub's started count.
+// 3 gamma, 4 constants, 5 weights, 6-7 hub NoC, 8 the hub's started count, 9 the first row of
+// the tiles that counts.
 
 #include "api/dataflow/dataflow_api.h"
 #include "mtp_mix.h"
@@ -50,8 +51,9 @@ void kernel_main() {
             noc_async_read(src + FACE16, scratch + (2 * t + 1) * 64, 32);
         }
     } else {
+        const uint32_t from = get_arg_val<uint32_t>(9) * 32;
         for (uint32_t g = 0; g < GROUPS; ++g) {
-            const uint64_t src = g < BRANCHES ? hid.get_noc_addr(g * WORKERS + j) : emb.get_noc_addr(j);
+            const uint64_t src = (g < BRANCHES ? hid.get_noc_addr(g * WORKERS + j) : emb.get_noc_addr(j)) + from;
             noc_async_read(src, x_l1 + g * PIECE16, HALF16);
             noc_async_read(src + FACE16, x_l1 + g * PIECE16 + HALF16, HALF16);
         }

@@ -32,7 +32,6 @@ from ..gdn_out import WORKERS_PER_BANK
 
 NAME = "p3_outrs"
 KIND = 3
-FAMILY = "outrs"
 SEM = 13  # family outrs (unused by the phases themselves: every hand-off is release / ext / the round slot)
 ROLE_NONE, ROLE_WORKER, ROLE_SUM = 0, 1, 2
 BANKS = 8

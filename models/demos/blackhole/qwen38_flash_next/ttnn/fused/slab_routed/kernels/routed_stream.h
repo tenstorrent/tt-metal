@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// The jobs' W0 and W1 columns into cb_w, two batches in flight: from DRAM, or from the core of the chain's job before;
+// The jobs' W0 and W1 columns into cb_w, WEIGHT_SLOTS batches in flight: from DRAM, or from the core of the chain's job before;
 // and on to the core of the job after.  `step` never blocks for long.
 #pragma once
 #include "api/dataflow/dataflow_api.h"
@@ -11,7 +11,9 @@
 
 template <typename Bank, typename NocOf>  // Bank(b): the NoC address of byte 0 of DRAM bank b; NocOf(core, address)
 struct Stream {
-    static constexpr uint32_t SLOTS = 2, tile_bytes = get_tile_size(cb_w), batch_bytes = BATCH * tile_bytes;
+    static constexpr uint32_t SLOTS = WEIGHT_SLOTS, TRID = 6, STEPS = K_PARTS * INTERMEDIATE,
+                              tile_bytes = get_tile_size(cb_w), batch_bytes = STREAM * tile_bytes;
+    static_assert(TRID + SLOTS <= 16);
     enum State : uint8_t { FREE, READING, ASKED, HERE, FORWARD };
     const uint32_t* jobs;
     uint32_t count, core, sync, base, weights;
@@ -20,9 +22,9 @@ struct Stream {
     const NocOf& noc_of;
     volatile tt_l1_ptr uint32_t* landed[SLOTS];
     uint32_t taken[SLOTS];
-    State state[SLOTS] = {FREE, FREE};
+    State state[SLOTS] = {};  // FREE
     struct Place {
-        uint8_t job, part;  // part: a column's halves of K by turns
+        uint8_t job, part;  // part: a column's parts of K by turns
     } at[SLOTS], next{0, 0};
     uint32_t started = 0, pushed = 0;
 
@@ -41,7 +43,7 @@ struct Stream {
         sync(sync),
         base(base),
         weights(weights),
-        total(count * 2 * INTERMEDIATE),
+        total(count * STEPS),
         bank(bank),
         noc_of(noc_of) {
         for (uint32_t s = 0; s < SLOTS; ++s) {
@@ -50,13 +52,21 @@ struct Stream {
             taken[s] = *landed[s];
         }
     }
-    // The word job `job` is asked for `part` by, on its core: one per parity
-    uint32_t room(uint32_t job, uint32_t part) const { return sync + SYNC_ROOM + 4 * (2 * job + (part & 1)); }
-    bool done() const { return pushed == total && state[0] == FREE && state[1] == FREE; }
+    // The word job `job` is asked for `part` by, on its core: as many parts as a core has slots are open
+    uint32_t room(uint32_t job, uint32_t part) const { return sync + SYNC_ROOM + 4 * (SLOTS * job + part % SLOTS); }
+    bool done() const {
+        for (uint32_t s = 0; s < SLOTS; ++s) {
+            if (state[s] != FREE) {
+                return false;
+            }
+        }
+        return pushed == total;
+    }
 
     void read(uint32_t e, uint32_t part, uint32_t dst) const {
-        for (uint32_t r = 0; r < 4; ++r) {
-            const uint32_t q = 4 * (part / 2 + (r >> 1) * INTERMEDIATE) + 2 * (part & 1) + (r & 1);
+        constexpr uint32_t RUNS = K_PART / RUN;  // of a column
+        for (uint32_t r = 0; r < 2 * RUNS; ++r) {
+            const uint32_t q = 4 * (part / K_PARTS + r / RUNS * INTERMEDIATE) + RUNS * (part % K_PARTS) + r % RUNS;
             noc_async_read(
                 bank(q % BANKS) + weights + (e * GU_BANK_TILES + q / BANKS * RUN) * tile_bytes,
                 dst + r * RUN * tile_bytes,
@@ -66,7 +76,7 @@ struct Stream {
 
     void step() {
         if (started < total && state[started % SLOTS] == FREE &&
-            cb_pages_reservable_at_back(cb_w, (started - pushed + 1) * BATCH)) {
+            cb_pages_reservable_at_back(cb_w, (started - pushed + 1) * STREAM)) {
             const uint32_t s = started++ % SLOTS, job = jobs[next.job], dst = base + s * batch_bytes;
             at[s] = next;
             if (job & FROM_PREVIOUS) {  // ask the job before for the batch
@@ -77,17 +87,17 @@ struct Stream {
                 noc_async_write(out, noc_of(core == 0 ? CORES - 1 : core - 1, to), 4);
                 state[s] = ASKED;
             } else {
-                noc_async_read_set_trid(1 + s);
+                noc_async_read_set_trid(TRID + s);
                 read(job_expert(job), next.part, dst);
                 state[s] = READING;
             }
-            if (++next.part == 2 * INTERMEDIATE) {
+            if (++next.part == STEPS) {
                 next.part = 0;
                 ++next.job;
             }
         }
         for (uint32_t s = 0; s < SLOTS; ++s) {
-            if (state[s] == READING && ncrisc_noc_read_with_transaction_id_flushed(noc_index, 1 + s)) {
+            if (state[s] == READING && ncrisc_noc_read_with_transaction_id_flushed(noc_index, TRID + s)) {
                 state[s] = HERE;
             } else if (state[s] == ASKED && *landed[s] != taken[s]) {
                 ++taken[s];
@@ -101,7 +111,8 @@ struct Stream {
                     noc_async_write(base + s * batch_bytes, noc_of(to, dst), batch_bytes);
                     // behind the batch on the same path; the slots lie at the same addresses on every core
                     noc_semaphore_inc(
-                        noc_of(to, get_semaphore(get_named_compile_time_arg_val("sem_landed") + (dst != base))), 1);
+                        noc_of(to, get_semaphore(get_named_compile_time_arg_val("sem_landed") + (dst - base) / batch_bytes)),
+                        1);
                     noc_async_writes_flushed();  // the slot may be read into again
                     state[s] = FREE;
                 }
@@ -109,7 +120,7 @@ struct Stream {
         }
         if (pushed < started && state[pushed % SLOTS] == HERE) {
             const uint32_t s = pushed++ % SLOTS;
-            cb_push_back(cb_w, BATCH);
+            cb_push_back(cb_w, STREAM);
             state[s] = jobs[at[s].job] & TO_NEXT ? FORWARD : FREE;
         }
     }

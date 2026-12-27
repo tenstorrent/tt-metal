@@ -19,7 +19,7 @@
 
 constexpr uint32_t CB_QROWS = 0, CB_KVROWS = 1, CB_MASK = 2, CB_ONES = 3, CB_MSTAR = 4, CB_LISTS = 5, CB_FLAGC = 6;
 constexpr uint32_t CB_FLAGW = 7, CB_LAND = 8, CB_GATE = 9, CB_MLAND = 10, CB_SCRATCH = 11, CB_SCALER = 12;
-constexpr uint32_t CB_Q = 16, CB_KVT = 17, CB_S = 18, CB_P = 19, CB_O = 20, CB_OUT = 21, CB_SM = 22, CB_MAX = 23;
+constexpr uint32_t CB_Q = 16, CB_V = 17, CB_K = 24, CB_S = 18, CB_P = 19, CB_O = 20, CB_OUT = 21, CB_SM = 22, CB_MAX = 23;
 constexpr uint32_t SEM_GO = 0, SEM_MAX = 1, SEM_LAND = 3;
 constexpr uint32_t SEM_SLOT = 4, SEM_HALF = 5;  // KV chunks whose slot is free, chunks whose second half has landed
 constexpr uint32_t SEM_O = 6;                   // the partial tiles are ready: the reader sends half of them

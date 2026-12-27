@@ -7,13 +7,12 @@
 #pragma once
 #include "streams.h"
 
-// Runtime arguments from `arg`: is this the reading core, its NoC x, y, the number of rectangles, then x0, y0, x1, y1,
-// receivers. Every core of the slice reads a share of the block (barrier the reads) and `share` sends it to the other
-// cores, one by one: fifteen overlapping multicasts wait for each other's paths five times as long.  The writers do it,
-// on the NoC without the row reads. Runtime arguments from `arg`: this core's place in the slice, the slice's NoC xs,
-// then its ys.
+// Every core of the slice reads a share of the block (barrier the reads) and `share` sends it to the other
+// cores, one by one: overlapping multicasts wait for each other's paths five times as long.  The writers do it, on the NoC
+// without the row reads. Runtime arguments from `arg`: this core's place in the slice, then the slice's cores (NoC x | y <<
+// 16).
 struct WeightBlock {
-    static constexpr uint32_t XS = 3, YS = 5, CORES = XS * YS;
+    static constexpr uint32_t CORES = get_named_compile_time_arg_val("groups");
     uint32_t cb, tiles, arg, self, l1, flag_addr;
 
     uint32_t share_first(uint32_t core) const { return core * tiles / CORES; }
@@ -40,8 +39,8 @@ struct WeightBlock {
         const uint32_t bytes = get_tile_size(cb), at = l1 + share_first(self) * bytes,
                        size = (share_first(self + 1) - share_first(self)) * bytes;
         const auto to = [&](uint32_t core, uint32_t addr) {
-            return get_noc_addr(
-                get_arg_val<uint32_t>(arg + 1 + core % XS), get_arg_val<uint32_t>(arg + 1 + XS + core / XS), addr);
+            const uint32_t xy = get_arg_val<uint32_t>(arg + 1 + core);
+            return get_noc_addr(xy & 0xFFFF, xy >> 16, addr);
         };
         for (uint32_t i = 1; i < CORES; ++i) {  // each core starts at another peer
             const uint32_t core = (self + i) % CORES;

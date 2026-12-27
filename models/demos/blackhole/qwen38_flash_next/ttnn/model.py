@@ -2353,6 +2353,19 @@ class Qwen38TTNNTextModel:
         except BaseException as error:
             self._mark_poisoned("forward_decode_generic_head", processed_layers, error)
 
+    def decode_position_inputs(self, state: Qwen38TTNNTextModelGenericState) -> tuple[Any, Any]:
+        """The RoPE rows and QSA position inputs of a one-row step at the device position (the caller releases them)."""
+
+        if self._position_derive is not None:
+            return self._position_derive(self, state)
+        index_row = state.position.index_row()
+        # The RoPE rows read the table at P - S and (P & ~3) - S (S: the sequence's rotary shift, 0 for text).
+        rope_index_row = state.position.rope_index_row(index_row)
+        rope_block_start_row = state.position.rope_block_start_index_row(index_row)
+        rope = self.rope_table.rows(rope_index_row, rope_block_start_row)
+        _deallocate_unique(index_row, rope_index_row, rope_block_start_row)
+        return rope, qsa_module.derive_qsa_position_inputs(state.position.scalar, self.qsa_position_constants)
+
     def forward_decode_generic_tail(
         self,
         head: Qwen38TTNNGenericHead,
@@ -2376,16 +2389,7 @@ class Qwen38TTNNTextModel:
             raise TypeError(f"retain_mtp_inputs must be a bool, got {retain_mtp_inputs!r}")
         processed_layers = GENERIC_HEAD_LAYERS
         try:
-            if self._position_derive is None:
-                index_row = state.position.index_row()
-                # The RoPE rows read the table at P - S and (P & ~3) - S (S: the sequence's rotary shift, 0 for text).
-                rope_index_row = state.position.rope_index_row(index_row)
-                rope_block_start_row = state.position.rope_block_start_index_row(index_row)
-                rope = self.rope_table.rows(rope_index_row, rope_block_start_row)
-                _deallocate_unique(index_row, rope_index_row, rope_block_start_row)
-                qsa_position = qsa_module.derive_qsa_position_inputs(state.position.scalar, self.qsa_position_constants)
-            else:
-                rope, qsa_position = self._position_derive(self, state)
+            rope, qsa_position = self.decode_position_inputs(state)
             residual = head.residual
             for layer_index in range(GENERIC_HEAD_LAYERS, BACKBONE_LAYERS):
                 layer, layer_state = self.layers[layer_index], state.layers[layer_index]
@@ -3208,9 +3212,10 @@ class Qwen38TTNNTextModel:
         except BaseException as error:
             self._mark_poisoned("forward_prefill_chunk_generic", processed_layers, error)
 
-    def first_token(self, state: Qwen38TTNNTextModelGenericState, token_row) -> tuple[Any, Any]:
+    def first_token(self, state: Qwen38TTNNTextModelGenericState, token_row, then=None) -> tuple[Any, Any]:
         """The greedy token after a chunked prefill's last row, into the persistent ``token_row``: the decode TAIL's final
-        mixer, LM head and resolve on ``state.last_row``.  Returns the candidates and the resolve's own row."""
+        mixer, LM head and resolve on ``state.last_row``.  ``then(own row)`` runs behind it (the MTP layer's row that takes the
+        token).  Returns the candidates and the resolve's own row."""
 
         hidden = self.final_mixer(state.last_row)
         lm_head = self.model_io.lm_head
@@ -3219,15 +3224,17 @@ class Qwen38TTNNTextModel:
         candidates = lm_head.greedy_candidates(logits)
         own_row = lm_head.resolve_greedy_on_device(candidates, into=token_row)
         _deallocate_unique(logits.tensor)
+        if then is not None:
+            then(own_row)
         return candidates, own_row
 
-    def capture_first_token(self, state, token_row, *, guard, cq_id: int = 0) -> tuple[int, tuple[Any, Any]]:
+    def capture_first_token(self, state, token_row, *, guard, then=None, cq_id: int = 0) -> tuple[int, tuple[Any, Any]]:
         """:meth:`first_token` as a trace: its id and the outputs it keeps."""
 
         with corruptible_allocation_scope(self.mesh_device):
             trace_id = ttnn.begin_trace_capture(self.mesh_device, cq_id=cq_id)
             with guard("first token capture"):
-                outputs = self.first_token(state, token_row)
+                outputs = self.first_token(state, token_row, then)
             ttnn.end_trace_capture(self.mesh_device, trace_id, cq_id=cq_id)
         return trace_id, outputs
 

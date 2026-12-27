@@ -28,6 +28,9 @@ constexpr uint32_t TAPS = 4, HISTORY = 3;  // FIR taps; the window is HISTORY + 
 #define SOLVE_LANES 1
 #endif
 constexpr uint32_t LANES = SOLVE_LANES;
+// More than two users share the cores of two: a core has the same item of USERS users, CORE_LANES apart.  Its buffers hold
+// them one behind the other (the item's constants once), and its kernels take every step for all of them in turn.
+constexpr uint32_t CORE_LANES = LANES < 2 ? LANES : 2, USERS = LANES / CORE_LANES;
 
 constexpr uint32_t S16 = ROWS * 64, S32 = ROWS * 128, T16 = 2048, T32 = 4096;  // short and full tiles, bf16 and fp32
 constexpr uint32_t ROW = 32;                                                   // one bf16 row of a face
@@ -71,6 +74,7 @@ constexpr uint32_t CONST_TAPS = 0, CONST_W = 2 * TAPS * S16, CONST_WORDS = CONST
                    CONST_BYTES = CONST_WORDS + 64;
 // the record's coefficients page: for every accept count a, [D_a, c_a0 .. c_a3] at a x 64
 constexpr uint32_t COEF_ROW = 64;
+constexpr uint32_t SCRATCH_BYTES = 64 + ROWS * COEF_ROW + 4 * 256, SCRATCH_W_BYTES = ROWS * COEF_ROW;  // a user's
 
 // the projection's tiles, and the window's: q | k | v columns
 constexpr uint32_t K_TILE0 = 16, V_TILE0 = 32, Z_TILE0 = 80, A_TILE = 128, B_TILE = 129, WINDOW_TILES = 80;
@@ -97,6 +101,7 @@ constexpr uint32_t conv_tiles(uint32_t head, uint32_t block, uint32_t own, uint3
     return tiles;
 }
 
-constexpr uint32_t SEM_QK = 0, SEM_SUMS = 1;
+constexpr uint32_t sem_qk(uint32_t user) { return 2 * user; }
+constexpr uint32_t sem_sums(uint32_t user) { return 2 * user + 1; }
 
 }  // namespace gdn_solve

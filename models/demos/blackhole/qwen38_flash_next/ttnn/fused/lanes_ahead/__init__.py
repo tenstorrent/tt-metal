@@ -35,7 +35,8 @@ class Ahead:
             columns = -(-(expert_rows.EXPERTS // 32) // len(self._router_cores))
             size = columns * expert_rows.HIDDEN // fp.TILE * fp.TILE_BYTES[prediction.w_router.dtype]
         if solve is not None:
-            for _ in range(gdn_rows_solve.HELD_COLUMNS):  # on as many grid columns as there are
+            users = res.lanes // gdn_rows_solve.core_lanes(res.lanes)
+            for _ in range(gdn_rows_solve.HELD_COLUMNS * users):  # on as many grid columns as there are
                 used = [c[0] for c in item_cores]
                 item_cores.append(
                     min((c for c in left if c not in item_cores), key=lambda c: (used.count(c[0]), c[0]))

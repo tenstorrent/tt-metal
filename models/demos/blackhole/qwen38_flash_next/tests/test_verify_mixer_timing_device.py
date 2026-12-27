@@ -40,7 +40,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import gdn_rows_scan, row_ccl
 from models.demos.blackhole.qwen38_flash_next.ttnn.model import Qwen38TTNNRoPEInputs, Qwen38TTNNRoPETable
 
-pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-die mesh")
+pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh")
 
 ITERATIONS = 8
 REPLAYS = 7
@@ -785,7 +785,7 @@ _IX_HELPERS = (
 # RoPE and the one-step score slice, with the selection alone, with all three
 for _name in ("served_old", "served_sel", "served_i1", "served_cw", "served_ix", "served", "served_h1") + _IX_HELPERS:
     FORM_VARIANTS[_name] = dict(FORM_VARIANTS["sdpa_real_pad0"])
-# iteration 1's served form; + the compressed rows in one program; the index chain as one program; + the output by
+# the earlier served form; + the compressed rows in one program; the index chain as one program; + the output by
 # row_ccl's fp32 row reduce-scatter (served); served with one K helper per row
 _ITER1 = ("chain", "served_old", "served_sel", "served_i1")
 for _name, _switches in FORM_VARIANTS.items():

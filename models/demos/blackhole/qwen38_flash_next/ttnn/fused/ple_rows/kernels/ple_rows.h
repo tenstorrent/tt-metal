@@ -24,7 +24,6 @@ constexpr uint32_t VALUE_BLOCKS = K_TILES / BLOCK, BLOCKS = KEY_BLOCKS + VALUE_B
 // The statistics: per quantity a run of 64 B of every worker, element (r x BRANCHES + b): the sums over the worker's
 // 32 columns of k^2, q^2, k q gamma_k gamma_q and v^2 (the same for every branch).
 constexpr uint32_t QUANTITIES = 4, STAT_RUN = 64, STATS_BYTES = QUANTITIES * WORKERS * STAT_RUN;
-constexpr uint32_t SCALES_BYTES = 2 * STAT_RUN;  // the gate's coefficient, then the reciprocal rms of the gated value
 
 constexpr uint32_t PACKET_MAX = 4096, ROUND_SLOTS = 2, ROUNDS = 2;
 

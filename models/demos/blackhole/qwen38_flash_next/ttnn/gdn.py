@@ -3033,7 +3033,9 @@ class Qwen38TTNNGDN:
         (its prep l2-normalizes the four q / k heads and maps them to the twelve value heads), the gated per-head norm
         and the out-projection with its reduce-scatter.  Returns the output rows and the state after all rows."""
 
-        dram = ttnn.DRAM_MEMORY_CONFIG
+        # q / k / v (380 KB a core for 8192 rows) and the gated output (230 KB) stay in L1 for the one program that reads each;
+        # the recurrent output (fp32, 460 KB) does not fit beside either.
+        l1 = ttnn.L1_MEMORY_CONFIG
         constants = rows_state.constants
         rows = constants.tile_rows
         projected = self._project_rows_linear(full_hidden, rows_state)
@@ -3050,7 +3052,7 @@ class Qwen38TTNNGDN:
             program_config=ttnn.QkvCausalConv1dSiluProgramConfig(channel_chunk_size=SLAB_CONV_CHUNK),
             actual_start=constants.slab_start,
             predecessor_carry=history,
-            memory_config=dram,
+            memory_config=l1,
         )
         _deallocate(history)
         # beta and the log decay, zero on a padded pass's pad rows (identity updates), and the next FIR history in place: the
@@ -3092,7 +3094,7 @@ class Qwen38TTNNGDN:
             ttnn.reshape(self.weights.norm, (HEAD_DIM,)),  # a view
             VALUE_HEADS_PER_DEVICE,
             epsilon=RMS_NORM_EPS,
-            memory_config=dram,
+            memory_config=l1,
             output_dtype=ttnn.bfloat16,
             gate_column_offset=QKV_WIDTH_PER_DEVICE,
         )

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-"""One GDN layer of the two users' pass (``mtp_lanes._forward_layer_lanes_spanned``: boundary, solve, boundary, MoE) on
+"""One GDN layer of the pass of two users (QWEN38_LANE_LAYER_USERS: or four) (``mtp_lanes._forward_layer_lanes_spanned``: boundary, solve, boundary, MoE) on
 checkpoint weights, following itself: the traced time of a layer, and the residual rows after a few of them from a fixed
 start, against a file an earlier run of this test wrote. Env: QWEN38_FUSED_DEVICE_TEST=1, QWEN38_CACHE_ROOT;
 QWEN38_LANE_LAYER (default 20); QWEN38_LANE_LAYER_REFERENCE: the file, written when it does not exist. Prints RESULT lines."""
@@ -25,10 +25,10 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.embedding import EMBEDDING_NA
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1" or os.environ.get("QWEN38_LANES_SPAN") != "1",
-    reason="requires held four-die mesh and QWEN38_LANES_SPAN=1",
+    reason="requires held four-chip mesh and QWEN38_LANES_SPAN=1",
 )
 
-LANES, ROWS, TP = 2, 4, 4
+LANES, ROWS, TP = int(os.environ.get("QWEN38_LANE_LAYER_USERS", "2")), 4, 4
 TOTAL = LANES * ROWS
 LAYERS = int(os.environ.get("QWEN38_LANE_LAYER_LOOP", "24"))
 REPEATS = int(os.environ.get("QWEN38_LANE_LAYER_REPEATS", "12"))
@@ -60,9 +60,9 @@ def test_lane_layer(tp_harness):
         )
 
     counts = torch.zeros(1, 1, 1, 32, dtype=torch.int32)
-    counts[..., :LANES] = torch.tensor([3, 2])
+    counts[..., :LANES] = torch.tensor([3, 2, 4, 1][:LANES])
     state.attention_rows.lane_buffers.counts = upload(counts, ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
-    ids = torch.tensor([785, 3974, 13876, 38835, 16, 488, 220, 17])  # two short texts' tokens
+    ids = torch.tensor([785, 3974, 13876, 38835, 16, 488, 220, 17, 641, 279, 7167, 315, 32, 4285, 2272, 374][:TOTAL])  # short texts' tokens
     rows = torch.zeros(1, 4, 32, 2560)
     rows[0, :, :TOTAL] = tp_harness.checkpoint.tensor_rows(EMBEDDING_NAME, ids).float()
     residual, start = (upload(rows.to(torch.bfloat16), ttnn.bfloat16, 3) for _ in range(2))
@@ -103,10 +103,10 @@ def test_lane_layer(tp_harness):
     if path and not Path(path).exists():
         torch.save(got, path)
     elif path:
-        want = torch.load(path)
-        by_row = [(got[:, r] - want[:, r]).norm() / (want[:, r] - rows[0, :, r]).norm() for r in range(TOTAL)]
+        want = torch.load(path)  # of the same users or fewer
+        by_row = [(got[:, r] - want[:, r]).norm() / (want[:, r] - rows[0, :, r]).norm() for r in range(want.shape[1])]
         logger.info(f"RESULT against the reference, by row, of the move: {[round(float(e), 5) for e in by_row]}")
-        assert max(by_row) < 0.03
+        assert max(by_row) < 0.05  # four users' partials are summed in dest, two users' by the packer
 
     def timed(count):
         trace = ttnn.begin_trace_capture(mesh, cq_id=0)

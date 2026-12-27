@@ -33,7 +33,7 @@ void kernel_main() {
     line.open<devices>(get_arg_val<uint32_t>(0), connection_arg);
     noc_semaphore_wait_min(
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(SEM_PIECES)), rows * PACKERS * 2);
-    exchange::send(line, counters, get_write_ptr(CB_LAND), LIST_BYTES, SEM_READ, [](uint32_t p) {
-        return p < rows ? LIST_BYTES : 0;
+    exchange::send(line, counters, get_write_ptr(CB_LAND), LAND_ROWS * LIST_BYTES, SEM_READ, [](uint32_t p) {
+        return p * LAND_ROWS < rows ? LAND_ROWS * LIST_BYTES : 0;
     });
 }

@@ -15,7 +15,7 @@ constexpr uint32_t BRANCHES = 4;
 #ifndef GR_SPAN_ROWS
 #define GR_SPAN_ROWS 4
 #endif
-constexpr uint32_t ROWS = GR_SPAN_ROWS;  // 4 or 8: the valid rows of every tile; the rows past them are never exported
+constexpr uint32_t ROWS = GR_SPAN_ROWS;  // 4, 8 or 16: the valid rows of every tile; the rows past them are never exported
 constexpr uint32_t WORKERS = 20;         // worker j owns local hidden tile column j of all four residual branches
 constexpr uint32_t REDUCERS = 11;  // workers 0..10 also reduce partial column tile c (10 rank tiles, 1 injection tile)
 constexpr uint32_t RANK_TILES = 10;
@@ -32,7 +32,7 @@ constexpr uint32_t HALF16 = ROWS * 32, HALF32 = ROWS * 64;  // the valid rows of
 constexpr uint32_t STAT_BYTES = ROWS * BRANCHES * 4;        // one worker's row sums of x^2, [row][branch] fp32
 constexpr uint32_t INJ_BYTES = ROWS * BRANCHES * 4;         // the injection column's partial, [row][branch] fp32
 // CB_SCRATCH: the reader's injection rows and call number, the writer's half, two faces of zeros
-constexpr uint32_t CALL_AT = ROWS * 32, WRITER_AT = 512, ZEROS_AT = 1024;
+constexpr uint32_t CALL_AT = ROWS * 32, WRITER_AT = ROWS <= 8 ? 512 : 640, ZEROS_AT = 1024;
 // the workers' tiles are ROWS x 32: the valid rows of face 0, then of face 1, as they travel
 constexpr uint32_t PIECE16 = 2 * HALF16, PIECE32 = 2 * HALF32;
 
@@ -40,7 +40,8 @@ constexpr uint32_t SLICE_BYTES = WORKERS * PIECE16;  // a hidden slice's rows (r
 constexpr uint32_t STATS_BYTES = WORKERS * STAT_BYTES;
 // a worker's sums travel as runs of 64 B, one row of a stats tile's face each: run h of all workers lies together
 constexpr uint32_t STAT_RUN = 64, STAT_RUNS = STAT_BYTES / STAT_RUN;
-static_assert(STAT_RUNS * STAT_RUN == STAT_BYTES && STAT_RUNS <= 2);
+constexpr uint32_t STAT_TILES = (STAT_RUNS + 1) / 2;  // a device's stats tiles on the hub, and the recip's
+static_assert(STAT_RUNS * STAT_RUN == STAT_BYTES && STAT_RUNS <= 4);
 // a round's counter increments per device: at least its packets
 constexpr uint32_t PACKET_MAX = 4096, ROUND_SLOTS = ROWS == 4 ? 2 : 12;
 constexpr uint32_t PARTIAL_BYTES = RANK_TILES * PIECE32 + INJ_BYTES;  // the largest landing slot
@@ -49,7 +50,11 @@ constexpr uint32_t PARTIAL_BYTES = RANK_TILES * PIECE32 + INJ_BYTES;  // the lar
 // on alone: {the round's call number, its complement}.  Behind the gathered rows the stage of every core of the grid
 // has a mark per hand-over, in the hub's order: the device whose slice is there, + 1.  A consumer that follows the
 // marks clears them before it raises the hub's started count.
-constexpr uint32_t TAG_BYTES = 16;
+#ifndef GR_SPAN_LINKS
+#define GR_SPAN_LINKS 1
+#endif
+constexpr uint32_t LINKS = GR_SPAN_LINKS;  // a round's packets take the hub's fabric links in turn
+constexpr uint32_t TAG_BYTES = 16;         // one for each link, behind that link's packets
 constexpr uint32_t STAGE_MARKS = DEVICES * SLICE_BYTES, MARK_BYTES = 16;
 
 // where the hidden rows go: the consumer's stage, a tensor of the gathered rows, a tensor of this device's slice

@@ -60,6 +60,7 @@ DEFAULT_ON: frozenset[str] = frozenset(
         "router_tail",
         "row_gather",
         "row_reduce_scatter",
+        "sampled_rows",
         "sampler_tail",
         "candidate_row",
         "lm_head",

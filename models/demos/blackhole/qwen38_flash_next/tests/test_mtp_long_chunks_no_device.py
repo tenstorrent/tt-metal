@@ -407,6 +407,29 @@ def test_driver_runs_the_560_token_prompt_as_four_long_chunks_and_two_short_ones
     assert log[-2:] == [("finish", CHUNK_ROWS, count), ("mtp_finish", CHUNK_ROWS, count)]
 
 
+def test_the_first_token_hook_runs_behind_the_mtp_layer_s_hand_off_one_row_short(monkeypatch) -> None:
+    """With ``after_last_row`` the token after the last row is not known yet: the MTP layer hands off without that row, the
+    device position stands at it for the hook, and the model's hand-off then sets the prompt's end."""
+
+    driver = _driver(monkeypatch)
+    log = driver.log
+    driver.model.write_chunk_last_row = lambda chunk_state, row: log.append(("last_row", chunk_state.rows, row))
+    driver.prefill.state = SimpleNamespace(
+        position=SimpleNamespace(reset=lambda position, shift: log.append(("position", position, shift)))
+    )
+    tokens = [1000 + index for index in range(140)]
+    result = driver.prefill.run(
+        tokens, start_position=0, ple_context=None, after_last_row=lambda: log.append(("first token",))
+    )
+    assert result.position == 140
+    assert log[-4:] == [
+        ("mtp_finish", CHUNK_ROWS, 139),
+        ("position", 139, 0),
+        ("first token",),
+        ("finish", CHUNK_ROWS, 140),
+    ]
+
+
 @pytest.mark.parametrize("count", (129, 256, 513))
 def test_driver_prompts_ending_on_a_128_boundary_write_no_short_chunk_and_hand_off_closed(monkeypatch, count) -> None:
     driver = _driver(monkeypatch)

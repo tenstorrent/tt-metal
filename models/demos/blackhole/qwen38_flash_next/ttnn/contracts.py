@@ -92,14 +92,15 @@ CHUNK_ROWS = ttnn.TILE_SIZE
 LONG_CHUNK_ROWS = 4 * ttnn.TILE_SIZE
 CHUNK_ROW_COUNTS = (CHUNK_ROWS, LONG_CHUNK_ROWS)
 # Rows of one prefill slab (the opt-in layer-major form): the row contract takes a multiple of the long chunk in
-# 256 .. 8192 (the longest one measured), and the MoE takes the multiples of 512.
+# 256 .. 8192 (the longest one measured), and the MoE takes the multiples of 256.
 SLAB_ROW_STEP = LONG_CHUNK_ROWS
 MIN_SLAB_ROWS = 2 * LONG_CHUNK_ROWS
 MAX_SLAB_ROWS = 64 * LONG_CHUNK_ROWS
 DEFAULT_SLAB_ROWS = 16 * LONG_CHUNK_ROWS  # the vLLM adapter's default slab
 WIDE_SLAB_ROWS = 4 * DEFAULT_SLAB_ROWS  # the second slab form of a chain with the default slab
+NARROW_SLAB_ROWS = DEFAULT_SLAB_ROWS // 8  # the third, on a server with lanes: the few rows of a conversation's next turn
 SLAB_ROWS_RULE = (
-    f"a multiple of {SLAB_ROW_STEP} in {MIN_SLAB_ROWS}..{MAX_SLAB_ROWS} (the MoE serves the multiples of 512; "
+    f"a multiple of {SLAB_ROW_STEP} in {MIN_SLAB_ROWS}..{MAX_SLAB_ROWS} (the MoE serves the multiples of 256; "
     f"{MAX_SLAB_ROWS} rows is the largest slab measured to serve)"
 )
 # The fewest real rows of a padded 128-row chunk or slab: the PLE history is the nine normalized rows before the first pad

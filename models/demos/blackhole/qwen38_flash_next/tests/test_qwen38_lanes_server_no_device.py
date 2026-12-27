@@ -100,12 +100,12 @@ def test_parser_takes_lanes_and_dropped_the_old_lane_service_flags(expect_error)
 
 LANES_ADMISSION_PINS = {
     # (lanes, drafts, context): required bytes per bank (the modeled terms with the slope correction and the margin)
-    (4, 4, 32768): 374_109_150,
-    (4, 4, 65536): 669_065_191,
-    (4, 4, 131072): 1_258_977_272,
-    (6, 4, 65536): 960_539_773,
-    (8, 3, 32768): 681_696_777,
-    (2, 4, 32768): 219_010_790,
+    (4, 4, 32768): 366_657_873,
+    (4, 4, 65536): 639_410_317,
+    (4, 4, 131072): 1_184_915_204,
+    (6, 4, 65536): 940_305_264,
+    (8, 3, 32768): 693_086_229,
+    (2, 4, 32768): 202_139_149,
 }
 
 
@@ -121,7 +121,7 @@ def test_lanes_admission_terms_are_pinned_per_point(point) -> None:
     assert set(record["lanes_growth_estimate_bytes_per_bank"]) == {"states", "traces"}
     assert set(record["lanes_growth_remainders_bytes_per_bank"]) == {
         "lane_states",
-        "pagers",
+        "carries",
         "moe_rows_instances",
         "fold_prefix_states",
         "traces",
@@ -132,7 +132,7 @@ def test_lanes_admission_terms_are_pinned_per_point(point) -> None:
 @pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_lanes_admission_estimate_covers_the_measured_state_and_decides_on_the_live_reading(expect_error) -> None:
     record = session_module.lanes_capacity_admission(32768, lanes=4, drafts=4)
-    # the states term covers the measured 4 x 4 verify state with room for the pagers and the draft state, and stays
+    # the states term covers the measured 4 x 4 verify state with room for the carries and the draft state, and stays
     # within a third of it (the model is not loose)
     measured = session_module.LANES_MEASURED_VERIFY_STATE_BYTES_PER_BANK_4X4_32K
     assert measured < record["lanes_growth_estimate_bytes_per_bank"]["states"] < measured * 1.33
@@ -170,14 +170,12 @@ def test_lanes_admission_estimate_covers_the_measured_state_and_decides_on_the_l
 
 @pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_lanes_admission_terms_cover_the_measured_128k_readings() -> None:
-    """The modeled terms cover the measured 4 x 4 readings at 131,072: states within +5 %, pagers within +1 %."""
+    """The modeled terms cover the measured 4 x 4 readings at 131,072: the states within +5 %."""
 
     record = session_module.lanes_capacity_admission(131072, lanes=4, drafts=4)
     remainders = record["lanes_growth_remainders_bytes_per_bank"]
     verify_state = session_module.LANES_MEASURED_VERIFY_STATE_BYTES_PER_BANK_4X4_128K
     assert verify_state < remainders["lane_states"] < verify_state * 1.05
-    pagers = session_module.LANES_MEASURED_PAGERS_BYTES_PER_BANK_128K
-    assert pagers * 0.99 < remainders["pagers"] < pagers * 1.01
     assert remainders["traces"] > session_module.LANES_MEASURED_TRACES_BYTES_PER_BANK
     traces = session_module.LANES_TRACES_BYTES_PER_BANK
     assert remainders["traces"] == traces == (51_000_000 + 47_000_000) // 8 + 7_400_000 == 19_650_000, traces
@@ -225,7 +223,7 @@ def test_lanes_admission_adds_the_fold_prefix_states_when_the_fold_serves_the_la
     on = session_module.lanes_capacity_admission(32768, lanes=4, drafts=4, gdn_rows_scan=True)
     assert on["gdn_rows_scan"] and on["lanes_growth_remainders_bytes_per_bank"]["fold_prefix_states"] == 70_778_880
     assert on["required_free_bytes_per_bank"] - off["required_free_bytes_per_bank"] == -(-70_778_880 * 110 // 100)
-    assert on["required_free_bytes_per_bank"] == 451_965_918
+    assert on["required_free_bytes_per_bank"] == 444_514_641
     assert "gdn_rows_scan" in on["decided_by"]["required_side"]
 
 
@@ -240,7 +238,10 @@ def test_lanes_admission_grows_with_lanes_and_context() -> None:
         32768, 5
     )
     assert per_lane_32k == 516_045_568  # 457,503,744 + 58,541,824 per device (the capacity reader's figures)
-    assert session_module.lanes_pager_bytes_per_device(32768) == 191_214_592
+    # the conversation carry of a lane: 36 x (12 x 128 x 128 FP32 + 32 x 2560 BF16) + 9 x 4 x 640 BF16
+    assert session_module.lanes_carry_bytes_per_device(1) == 34_255_872
+    assert session_module.lanes_carry_bytes_per_device(4) == 4 * 34_255_872
+    assert session_module.lanes_carry_bytes_per_device(4, paged=True) == 0
 
 
 # --------------------------------------------------------------------------- the session's host override
@@ -411,7 +412,6 @@ def test_scheduler_and_session_modules_split_the_device_from_the_rules() -> None
         "between_chunks=None if between is None else between_chunks,",
         "event_rows=None if between is None else ADMISSION_EVENT_ROWS,",
         'between("prefilled", len(ids), len(ids))',
-        'between("evicted", len(ids), len(ids))',
         '"prefill": (prefilled - started) / 1e9 - spent,',
         # an image prompt: the tower segment first, the vision inputs through the chunk driver, the shift at import
         "vision, vision_record = self.tower(ids, ticket.vision_positions, ticket.images)",
@@ -423,7 +423,7 @@ def test_scheduler_and_session_modules_split_the_device_from_the_rules() -> None
     ):
         assert call in session_source, call
     assert lanes_module.ADMISSION_EVENT_ROWS == 128
-    assert lanes_module.ADMISSION_SEGMENTS == ("tower", "chunks", "prefilled", "evicted")
+    assert lanes_module.ADMISSION_SEGMENTS == ("tower", "chunks", "prefilled")
     # the chunk driver takes the vision inputs as the single stream passes them (the positional ``vision``)
     assert "                vision,\n                between_chunks=" in session_source
     # the scheduler's between: a pass once the admission work since the last pass reached the budget
@@ -431,8 +431,6 @@ def test_scheduler_and_session_modules_split_the_device_from_the_rules() -> None
         "if budget is None or self.active_count == 0 or now - self.lanes_progressed_at < budget:" in scheduler_source
         and "self._pass(device, boundary)" in scheduler_source
     )
-    # the import warm-up covers every residue variant for every lane before the captures
-    assert "for shift in range(IMPORT_RESIDUES):" in session_source and lanes_module.IMPORT_RESIDUES == 4
     assert lanes_module.EAGER_PASSES == 2
     # the geometry helpers agree (the scheduler's: its own test)
     assert mtp_lanes._validate_lane_geometry(4, 4) == (4, 5)

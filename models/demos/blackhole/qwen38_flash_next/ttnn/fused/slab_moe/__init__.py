@@ -90,10 +90,13 @@ def reduce(rows, indices, scores, shared, shared_gate, *, experts_per_device: in
     return out
 
 
-def routing_rows(values, ids, *, experts_per_device: int, split: bool = False):
+def routing_rows(values, ids, *, experts_per_device: int, split: bool = False, real_rows=None):
     """The top-k logits and expert ids (TILE ``[1, 1, T, 10]``, sorted) as the ROW_MAJOR routing the experts read: bf16
     scores (the softmax over all experts renormalized over the ten = the softmax of the ten), uint16 ids, and per local
-    expert the mask of its tokens (page e = ``T`` bits; ``split``: every device's local experts are all of them)."""
+    expert the mask of its tokens (page e = ``T`` bits; ``split``: every device's local experts are all of them).
+
+    ``real_rows`` (UINT32 ROW_MAJOR ``[1, 1, T, 1]``, 0 for a pad row): a pad row gets zero scores and is in no mask, so it
+    makes the experts read no weights and :func:`reduce` leaves its routed sum zero."""
 
     mesh, tokens = values.device(), int(values.shape[-2])
     grid = mesh.compute_with_storage_grid_size()
@@ -106,6 +109,7 @@ def routing_rows(values, ids, *, experts_per_device: int, split: bool = False):
     masks = fp.allocate((1, 1, experts_per_device, tokens // 32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, mesh)
     bf16, fp32 = ttnn.bfloat16, ttnn.float32
     id_bytes = fp.ELEMENT_BYTES[ids.dtype]
+    pads = [] if real_rows is None else [real_rows]
     accessors = lambda *tensors: [a for t in tensors for a in fp.accessor_args(t)]
     program = ttnn.MeshProgramDescriptor()
     for rank in range(TP_SIZE):
@@ -116,10 +120,11 @@ def routing_rows(values, ids, *, experts_per_device: int, split: bool = False):
                     [(c, [values.buffer_address(), a, b - a]) for c, a, b in work], named=dict(top_k=TOP_K),
                 ),
                 fp.writer_kernel(
-                    fp.kernel_source(NAME, "scores_writer.cpp"), core_set, accessors(ids, scores_rm, ids_rm, masks),
+                    fp.kernel_source(NAME, "scores_writer.cpp"), core_set, accessors(ids, scores_rm, ids_rm, masks, *(pads or [masks])),
                     [(c, [ids.buffer_address(), scores_rm.buffer_address(), ids_rm.buffer_address(), a, b - a,
-                          masks.buffer_address(), 0 if split else rank * experts_per_device]) for c, a, b in work],
-                    named=dict(top_k=TOP_K, id_bytes=id_bytes, local_experts=experts_per_device),
+                          masks.buffer_address(), 0 if split else rank * experts_per_device,
+                          pads[0].buffer_address() if pads else 0]) for c, a, b in work],
+                    named=dict(top_k=TOP_K, id_bytes=id_bytes, local_experts=experts_per_device, pad_rows=len(pads)),
                 ),
                 fp.compute_kernel(
                     fp.kernel_source(NAME, "scores_compute.cpp"), core_set, [], [(c, [b - a]) for c, a, b in work],
@@ -138,7 +143,7 @@ def routing_rows(values, ids, *, experts_per_device: int, split: bool = False):
         )  # fmt: skip
         coordinate = ttnn.MeshCoordinate(0, rank)
         program[ttnn.MeshCoordinateRange(coordinate, coordinate)] = descriptor
-    ttnn.generic_op([values, ids, scores_rm, ids_rm, masks], program)
+    ttnn.generic_op([values, ids, *pads, scores_rm, ids_rm, masks], program)
     return fp.stamp_topology(scores_rm, values), fp.stamp_topology(ids_rm, values), masks
 
 

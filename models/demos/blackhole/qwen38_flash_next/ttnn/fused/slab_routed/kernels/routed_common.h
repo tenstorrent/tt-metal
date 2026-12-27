@@ -4,7 +4,8 @@
 
 // Slab routed experts: shared layout.  A job is up to 32 routed rows of one expert.
 //
-// Phase 0: every core loads its share of the input rows into L1 (row t on core t % CORES): each is read ten times.
+// Phase 0: every core loads its share of the input rows into L1, untilized: each is read ten times.  The 16 rows of a
+// tile's upper or lower faces stay together (row t on core t / 16 % CORES).
 // Phase 1, per job: h = silu(x W0) * (x W1) * score, one row tile of five tiles, sent to the core that takes it through
 // phase 2: the jobs of an expert are spread over the cores, which pass its weights along; the h of an expert come
 // together again, up to PIECE row tiles on a core, which reads W2 once for all of them. Phase 2, per output pass of 16
@@ -24,11 +25,16 @@
 #include <cstdint>
 
 constexpr uint32_t HIDDEN = 80, INTERMEDIATE = 5, BATCH = 80, BANKS = 8, RUN = 20;
+// W0 and W1 travel in batches of STREAM tiles: a part of the K tiles of a W0 column, then of its W1 column
+constexpr uint32_t STREAM = get_named_compile_time_arg_val("stream_tiles"), K_PART = STREAM / 2,
+                   K_PARTS = HIDDEN / K_PART,
+                   WEIGHT_SLOTS = get_named_compile_time_arg_val("weight_tiles") / STREAM;  // in cb_w
+constexpr uint32_t W2_SLOTS = get_named_compile_time_arg_val("weight_tiles") / BATCH;
 constexpr uint32_t GU_BANK_TILES = 100, D_BANK_TILES = 50;
 constexpr uint32_t PASSES = 5, PASS_COLUMNS = 16;  // output tile columns
 constexpr uint32_t JOB_ROWS = 32;
-constexpr uint32_t PART = 20, PARTS = HIDDEN / PART,
-                   PART_BYTES = PART * 64;  // a ROW_MAJOR input row is read in four parts
+constexpr uint32_t PART = get_named_compile_time_arg_val("part_tiles"), PARTS = HIDDEN / PART,
+                   PART_BYTES = PART * 64;  // a ROW_MAJOR input row is read in parts
 constexpr uint32_t ROW_BYTES = HIDDEN * 64;
 constexpr uint32_t JOBS_MAX = get_named_compile_time_arg_val("jobs_max");  // jobs of a core
 constexpr uint32_t H_ROWS = get_named_compile_time_arg_val("h_rows");      // row tiles of h on a core
@@ -36,17 +42,26 @@ constexpr uint32_t PIECE = 8;
 constexpr uint32_t CORES = get_named_compile_time_arg_val("cores"), TOKENS = get_named_compile_time_arg_val("tokens");
 constexpr uint32_t FIRST_TOKEN = get_named_compile_time_arg_val("first_token"),
                    FIRST_BLOCK = FIRST_TOKEN / 32;  // of the tensors: a call may take a part of the slab
-constexpr uint32_t BLOCKS = TOKENS / 32;            // the output's row tiles; row tile b belongs to core b % CORES
-constexpr uint32_t BLOCKS_MAX = (BLOCKS + CORES - 1) / CORES;  // per core
-constexpr uint32_t blocks_of(uint32_t core) { return BLOCKS / CORES + (core < BLOCKS % CORES); }
+constexpr uint32_t FACE_ROWS = 16;
+constexpr uint32_t HALVES = TOKENS / FACE_ROWS;  // halves of row tiles, the unit of the input rows' and the sums' owners
+constexpr uint32_t halves_of(uint32_t core) { return HALVES / CORES + (core < HALVES % CORES); }
+// An owner's halves (half h is on core h % CORES), two by two, make its blocks: tiles whose upper faces are one half's and
+// whose lower faces the next one's, the last perhaps without
+constexpr uint32_t blocks_of(uint32_t core) { return (halves_of(core) + 1) / 2; }
+constexpr uint32_t BLOCKS_MAX = blocks_of(0);
+constexpr uint32_t half_at(uint32_t core, uint32_t i) { return i * CORES + core; }  // an owner's i-th
+// Half a bfp8 tile: its exponents, then its mantissas behind both halves' exponents
+constexpr uint32_t HALF_EXPONENTS = 32, HALF_MANTISSAS = 512, MANTISSAS = 2 * HALF_EXPONENTS;
 
 // circular buffers
 constexpr uint32_t cb_x = 0, cb_acc = 1, cb_land = 2, cb_acc_rm = 3,
                    cb_sum = 18;                       // one allocation: phase 1 (then input rows) | phase 2
 constexpr uint32_t cb_rows = 5;                       // input rows | phase 2
+constexpr uint32_t cb_last = 20;                      // phase 1: input rows
+constexpr uint32_t cb_faces = 21, cb_faces_rm = 22, cb_read = 23, cb_untilized = 24;  // phase 0
 constexpr uint32_t cb_rm = 4;                         // phase 1: input rows on their way to cb_x
 constexpr uint32_t cb_act = 7, cb_out = 16;           // one allocation: phase 1 | phase 2, finished tiles
-constexpr uint32_t OUT_PAGE = 1280, OUT_TILE = 1088;  // bfp8 tiles at a pitch that fills cb_act
+constexpr uint32_t OUT_PAGE = 1280;                   // bfp8 tiles at a pitch that fills cb_act
 constexpr uint32_t cb_w = 6, cb_score = 8, cb_h = 9, cb_ctl = 10, cb_cmd = 11;
 constexpr uint32_t cb_shared = 12, cb_table = 13;  // one allocation: phase 2 | the job table of the start
 constexpr uint32_t cb_gate = 14, cb_sync = 15, cb_scratch = 17, cb_packed = 19;
@@ -80,9 +95,8 @@ constexpr uint16_t NO_TOKEN = 0xFFFF;                     // fills up a row tile
 // that the other flips by adding or subtracting it.  `arrived`, on the owner: a bit that differs from the owner's
 // record announces a segment; it may overtake it, so the segment is there once its number is.  `credit`, on the sender:
 // the slot is free while the bit differs from the sender's record, which it flips with every segment.
-constexpr uint32_t SEGMENT = 1024, MESSAGE = SEGMENT + 64, ROW_PITCH = PART * 64;
-constexpr uint32_t ROWS_PAGES =
-    PART;  // pages of a row tile's segments: 16 tiles wide, 20 apart; the message's last word lies in the gap
+constexpr uint32_t SEGMENT = 1024, MESSAGE = SEGMENT + 64, ROWS_PAGES = 20, ROW_PITCH = ROWS_PAGES * 64;
+// (cb_rows' pages of a row tile's segments: 16 tiles wide, 20 apart; the message's last word lies in the gap)
 constexpr uint32_t ACC_BYTES = BLOCKS_MAX * 32 * 2 * SEGMENT;
 constexpr uint32_t LAND_FIRST =
     (ACC_BYTES + MESSAGE - 1) / MESSAGE;  // landing slots after the sums, in units of MESSAGE
@@ -90,13 +104,15 @@ constexpr uint32_t SUM_FIRST =
     ((LAND_FIRST + CORES) * MESSAGE + 4095) / 4096;  // then half a block's tilized sums, in fp32 tiles
 constexpr uint32_t X_PAGES = get_named_compile_time_arg_val("x_pages"), X_TILE = 1088;  // of the allocation: bfp8 tiles
 constexpr uint32_t STORE_FIRST =
-    (2 * HIDDEN * X_TILE + 63) & ~63u;  // the input rows behind two jobs' tiles; others lie in cb_rows
-constexpr uint32_t STORE_ROWS = (X_PAGES * X_TILE - STORE_FIRST) / ROW_BYTES;
+    (2 * HIDDEN * X_TILE + 63) & ~63u;  // the input rows behind two jobs' tiles; others lie in cb_rows and cb_last
+constexpr uint32_t STORE_ROWS = (X_PAGES * X_TILE - STORE_FIRST) / ROW_BYTES, MORE_ROWS = 60 * 2048 / ROW_BYTES;
+static_assert(STORE_FIRST >= 2 * HIDDEN * 1024);  // phase 0 has two halves of a tile row there
 static_assert((SUM_FIRST + PASS_COLUMNS / 2) * 4096 <= X_PAGES * X_TILE);
 // Words that take atomics share no 64-byte line with words written otherwise: such a write can undo an atomic on its
 // line.
 constexpr uint32_t SYNC_CREDIT = 0, SYNC_ARRIVED = 64, SYNC_ROOM = SYNC_ARRIVED + 64,
-                   SYNC_OUT = SYNC_ROOM + ((2 * JOBS_MAX * 4 + 63) & ~63u), SYNC_BYTES = SYNC_OUT + 64;
+                   SYNC_OUT = SYNC_ROOM + ((WEIGHT_SLOTS * JOBS_MAX * 4 + 63) & ~63u),
+                   SYNC_BYTES = SYNC_OUT + (WEIGHT_SLOTS + 3) / 4 * 64;
 static_assert(CORES <= 128 && BLOCKS_MAX * 32 <= 256);
 
 // commands to the compute kernel in phase 2: word 0 = op | a << 8 | b << 16

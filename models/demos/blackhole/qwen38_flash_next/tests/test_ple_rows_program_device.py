@@ -22,7 +22,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.fused import ple_rows
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import row_ccl
 
-pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-die mesh")
+pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh")
 
 R, B, H = 4, 4, HIDDEN_SIZE
 

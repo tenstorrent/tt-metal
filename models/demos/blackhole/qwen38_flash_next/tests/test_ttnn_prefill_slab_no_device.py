@@ -31,6 +31,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
     DEFAULT_SLAB_ROWS,
     MAX_SLAB_ROWS,
     MIN_SLAB_ROWS,
+    NARROW_SLAB_ROWS,
     WIDE_SLAB_ROWS,
     is_slab_rows,
 )
@@ -431,6 +432,61 @@ def test_cost_plan_covers_long_prompts_with_wide_slabs(count: int, passes) -> No
     narrow = driver_module.plan_cover(count, position=0, context=65536, slab_rows=SLAB, long_chunks=True)
     assert cost(cover) <= cost(narrow)
     assert [(spec.rows, spec.real) for spec in cover] == passes
+
+
+@pytest.mark.parametrize(
+    ("position", "count", "passes"),
+    (
+        (0, 18, [(256, 18)]),
+        (0, 5, [(32, 5)]),  # fewer real rows than a padded slab takes
+        (32768, 100, [(256, 100)]),
+        (0, 512, [(256, 256), (256, 256)]),
+        (0, 1165, [(2048, 1165)]),
+        (0, 32780, [(8192, 8192)] * 4 + [(256, 12)]),
+        (65536 - 128, 100, [(128, 100)]),  # no room for a narrow slab before the context's end
+    ),
+)
+def test_cost_plan_covers_short_heads_with_the_narrow_slab(position: int, count: int, passes) -> None:
+    forms = dict(slab_rows=SLAB, wide_rows=WIDE_SLAB_ROWS, narrow_rows=NARROW_SLAB_ROWS, long_chunks=True)
+    cover = driver_module.plan_cover(count, position=position, context=65536, **forms)
+    assert [(spec.rows, spec.real) for spec in cover] == passes
+
+
+@pytest.mark.parametrize(
+    ("start", "count", "boundary", "passes_after"),
+    (
+        (0, 100, None, 0),
+        (0, SLAB + 20, SLAB, 1),
+        (0, SLAB + 40, SLAB, 2),
+        (0, 2 * SLAB, SLAB, 1),
+        (0, SLAB + 128 + 32, SLAB + 128, 1),
+        (128, 40, None, 0),
+    ),
+)
+def test_the_boundary_hook_runs_once_before_the_last_pass_that_starts_at_128_rows(
+    prefill_fakes, start, count, boundary, passes_after
+) -> None:
+    """``at_boundary`` gets the position and n-gram context between two passes, with the earlier one queued; never the start."""
+
+    log, model = prefill_fakes.log, prefill_fakes.model
+    prefill = driver_module.Qwen38ChunkPrefill(
+        model, "mesh", "state", STATES[32], None, forced_step=prefill_fakes.forced_step, long_chunk_state=STATES[128],
+        slab_state=STATES[SLAB], plan="legacy",
+    )  # fmt: skip
+    prefill.run(
+        list(range(count)),
+        start_position=start,
+        ple_context=None,
+        at_boundary=lambda position, context: log.append(("boundary", position, context)),
+    )
+    hooks = [i for i, entry in enumerate(log) if entry[0] == "boundary"]
+    if boundary is None:
+        assert hooks == []
+        return
+    ((_, position, context),) = [log[i] for i in hooks]
+    assert position == boundary and context is not None
+    bodies = [i for i, entry in enumerate(log) if entry[0] == "eager"]
+    assert len(bodies) > passes_after and sum(body > hooks[0] for body in bodies) == passes_after
 
 
 def test_the_first_token_hook_follows_the_last_pass_with_its_last_real_row(prefill_fakes) -> None:

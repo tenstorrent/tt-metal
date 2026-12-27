@@ -17,7 +17,6 @@
 namespace {
 constexpr uint32_t experts = get_named_compile_time_arg_val("experts"),
                    sem_counts = get_named_compile_time_arg_val("sem_counts"),
-                   sem_loaded = get_named_compile_time_arg_val("sem_loaded"),
                    sem_jobs = get_named_compile_time_arg_val("sem_jobs"),
                    sem_list = get_named_compile_time_arg_val("sem_list"),
                    sem_read = get_named_compile_time_arg_val("sem_read"),
@@ -32,7 +31,7 @@ noc_of(uint32_t c, uint32_t addr) {  // common arguments: root x, y, end x, y, t
 
 // This core's jobs from the experts' row counts.  The chains are as short as they can be with at most HEADS_MAX of
 // them: each reads its expert's weights from DRAM, and a long chain's last jobs wait for all before them.
-constexpr uint32_t HEADS_MAX = 640;
+constexpr uint32_t HEADS_MAX = 576;
 uint32_t own_jobs(const volatile tt_l1_ptr uint32_t* counts, uint32_t core, uint32_t* jobs) {
     static_assert(experts <= 0x400 && TOKENS / JOB_ROWS <= 256);
     static_assert((TOKENS * top_k / 32 + experts + CORES - 1) / CORES <= JOBS_MAX);
@@ -183,7 +182,6 @@ void kernel_main() {
     noc_semaphore_inc(get_noc_addr(root_x, root_y, get_semaphore(sem_counts)), 1);
     if (core == 0) {
         noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_counts)), CORES);
-        noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_loaded)), CORES);
         noc_async_write_barrier();
         noc_async_write_multicast(table, to_all(table), experts * 4, CORES - 1);
         noc_async_writes_flushed();
@@ -213,8 +211,9 @@ void kernel_main() {
             return get_noc_addr_from_bank_id<true>(get_common_arg_val<uint32_t>(4 + b), 0);
         };
         Stream stream(jobs, count, core, sync, get_write_ptr(cb_w), w01_addr, bank, noc_of);
-        stream.step();
-        stream.step();
+        for (uint32_t s = 0; s < WEIGHT_SLOTS; ++s) {
+            stream.step();
+        }
         found = place(
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(table),
             core,
@@ -251,7 +250,7 @@ void kernel_main() {
     } else {
         noc_semaphore_wait_min(phase, 1);
     }
-    const uint32_t blocks = blocks_of(core), land = get_write_ptr(cb_land) + LAND_FIRST * MESSAGE;
+    const uint32_t halves = halves_of(core), blocks = blocks_of(core), land = get_write_ptr(cb_land) + LAND_FIRST * MESSAGE;
     const auto* arrived = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sync + SYNC_ARRIVED);
     const auto command = [&](uint32_t word) {
         *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_cmd)) = word;
@@ -286,7 +285,7 @@ void kernel_main() {
 
     // pieces of fetched W2 batches, and the commands for their row tiles
     volatile tt_reg_ptr uint32_t* w_received = get_cb_tiles_received_ptr(cb_w);
-    const uint16_t w_down = w_start + count * 2 * INTERMEDIATE * BATCH;
+    const uint16_t w_down = w_start + count * K_PARTS * INTERMEDIATE * STREAM;
     uint32_t h_rows = 0;
     for (uint32_t i = 0; i < found; ++i) {
         h_rows += pieces[i] >> 16;
@@ -348,7 +347,7 @@ void kernel_main() {
                     ++taken;
                 }
             }
-            const bool last = taken == blocks * 32 * top_k;
+            const bool last = taken == halves * FACE_ROWS * top_k;
             if (entries && (entries == ADD_MAX || last || wait_head == wait_tail) &&
                 wait_tail - wait_head < CMD_PAGES && cb_pages_reservable_at_back(cb_cmd, 1)) {
                 auto* page = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_cmd));
@@ -369,11 +368,13 @@ void kernel_main() {
                     if (!(final_half & 1)) {
                         push(OP_FINAL | (final_half / 2 << 8));
                     }
-                    const uint32_t dst = get_write_ptr(cb_shared),
-                                   page = (FIRST_BLOCK + final_half / 2 * CORES + core) * HIDDEN + pass * PASS_COLUMNS +
-                                          (final_half & 1) * HALF;
-                    for (uint32_t i = 0; i < HALF; ++i) {
-                        noc_async_read(partial.get_noc_addr(page + i), dst + i * 2048, 2048);
+                    const uint32_t dst = get_write_ptr(cb_shared), block = final_half / 2,
+                                   column = pass * PASS_COLUMNS + (final_half & 1) * HALF;
+                    for (uint32_t j = 0; j < 2 && 2 * block + j < halves; ++j) {
+                        const uint32_t h = half_at(core, 2 * block + j), page = (FIRST_BLOCK + h / 2) * HIDDEN + column;
+                        for (uint32_t i = 0; i < HALF; ++i) {
+                            noc_async_read(partial.get_noc_addr(page + i, h % 2 * 1024), dst + i * 2048 + j * 1024, 1024);
+                        }
                     }
                     ++final_half;
                     sharing = true;
@@ -394,10 +395,16 @@ void kernel_main() {
         // finished blocks
         if (written < to_write && cb_pages_available_at_front(cb_out, HALF)) {
             const uint32_t src = get_read_ptr(cb_out), block = written / 2 % blocks,
-                           page = (FIRST_BLOCK + block * CORES + core) * HIDDEN + written / 2 / blocks * PASS_COLUMNS +
-                                  (written & 1) * HALF;
-            for (uint32_t i = 0; i < HALF; ++i) {
-                noc_async_write(src + i * OUT_PAGE, out.get_noc_addr(page + i), OUT_TILE);
+                           column = written / 2 / blocks * PASS_COLUMNS + (written & 1) * HALF;
+            for (uint32_t j = 0; j < 2 && 2 * block + j < halves; ++j) {
+                const uint32_t h = half_at(core, 2 * block + j), page = (FIRST_BLOCK + h / 2) * HIDDEN + column,
+                               exponents = h % 2 * HALF_EXPONENTS, mantissas = MANTISSAS + h % 2 * HALF_MANTISSAS;
+                for (uint32_t i = 0; i < HALF; ++i) {
+                    const uint32_t tile = src + i * OUT_PAGE;
+                    noc_async_write(tile + j * HALF_EXPONENTS, out.get_noc_addr(page + i, exponents), HALF_EXPONENTS);
+                    noc_async_write(
+                        tile + MANTISSAS + j * HALF_MANTISSAS, out.get_noc_addr(page + i, mantissas), HALF_MANTISSAS);
+                }
             }
             noc_async_writes_flushed();
             cb_pop_front(cb_out, HALF);

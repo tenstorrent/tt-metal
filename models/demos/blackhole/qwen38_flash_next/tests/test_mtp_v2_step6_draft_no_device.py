@@ -931,7 +931,7 @@ def test_pass_loop_step_order_and_the_verify_body_are_pinned() -> None:
         < collect_source.index("self._launch_ahead(")
     )
     ahead_source = source_segment(MTP_V2_SOURCE, methods["_launch_ahead"])
-    assert ahead_source.index("write_verify_ple_rows") < ahead_source.index("self.enqueue(self.traces.verify_first)")
+    assert ahead_source.index("write_verify_ple_rows") < ahead_source.index("self.enqueue(self.traces.whole)")
     assert "read_verify_output" not in collect_source and "read_verify_output" not in finish_source
     assert "read_verify_output" not in step_source
     # write_verify_inputs delegates the PLE rows; the token row and draft lanes are assembled on device.

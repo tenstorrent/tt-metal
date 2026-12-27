@@ -89,8 +89,10 @@ MTP lane chain, each lane with its own KV, GDN and PLE state. A request that fin
 pass boundary: its prompt prefills on the single-stream chain and its state moves into the lane. The admission runs
 in segments; between two segments the driver runs a pass for the decoding lanes once the admission work since their
 last pass reaches `--lanes-stall-budget` seconds (default 0.5; `0` runs a pass at every segment, `off` runs every
-admission whole). Lanes do not reuse prompt prefixes. Responses carry `qwen38.lanes`; `/health.lanes` has the live
-counts. At start the server checks the lanes' DRAM admission, the measured growth of the lane traces and the
+admission whole). The next turn of a conversation, a prompt that starts with a free lane's whole previous prompt, token
+for token up to that prompt's last token, goes to that lane and prefills only from the last pass boundary of the
+previous prompt; every other prompt prefills from position 0. Responses carry `qwen38.lanes`; `/health.lanes` has the
+live counts. At start the server checks the lanes' DRAM admission, the measured growth of the lane traces and the
 start-up gate ([NUMERICS.md](NUMERICS.md)).
 
 With lanes, repeating a greedy prompt can give different text. The routed-expert program for the lanes pass
@@ -101,9 +103,12 @@ does not use this program. `QWEN38_EXPERT_ROWS=0 QWEN38_LANES_SPAN=0` turns it o
 ## MTP: `--mtp K`
 
 The chain also holds the MTP layer and its verify, draft and commit traces. Greedy requests draft through the fused
-verify; on an `--mtp --sampling` server sampled requests draft too, through the split verify, decided per pass by
-exact speculative sampling on the host. `QWEN38_MTP_DEVICE_ACCEPT=1` (default off; needs the split verify) adds a
-form whose acceptance runs on the device. MTP servers sample on the host, so `--device-sampler` with `--mtp` is
+verify; on an `--mtp --sampling` server sampled requests draft too. With 3 drafts a sampled pass runs like a greedy
+one, whole and launched ahead: `ttnn/fused/sampled_rows` accepts and draws on the device by the host samplers' law, on
+the request's own splitmix64 stream, so a seed repeats its text. Requests it does not cover (penalties, logprobs, other
+parameters) and other draft counts are decided per pass on the host, through the split verify.
+`QWEN38_MTP_DEVICE_ACCEPT=0` leaves every pass to the host; `1` and `host` select the split form's own device
+acceptance. MTP servers have no other device sampler, so `--device-sampler` with `--mtp` is
 refused. `--mtp-gdn-anchor layer0` re-anchors layer 0's GDN state from the 1-row recurrence. The open checks the
 chain's DRAM growth against the admission's estimate (`/health.mtp.admission`). `QWEN38_MTP_SAMPLED`,
 `QWEN38_MTP_PLE_EARLY`, `QWEN38_MTP_DRAFTS_PER_REQUEST` and `QWEN38_MTP_MOE_ROWS` are not read; setting one refuses

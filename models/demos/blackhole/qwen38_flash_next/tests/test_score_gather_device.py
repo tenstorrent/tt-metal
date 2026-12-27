@@ -37,7 +37,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import MESH_SHAPE, 
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import row_ccl
 from models.demos.blackhole.qwen38_flash_next.ttnn.model import Qwen38TTNNRoPETable
 
-pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-die mesh")
+pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh")
 
 QSA_LAYER = 3
 CONTEXT = int(os.environ.get("QWEN38_SG_CONTEXT", "131072"))

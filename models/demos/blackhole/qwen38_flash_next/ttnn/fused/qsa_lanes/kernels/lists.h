@@ -1,14 +1,14 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 // SPDX-License-Identifier: Apache-2.0
 //
-// qsa_lanes select: from every device's scores and local top 512 of up to 8 rows (B lanes x R) to the lanes' unions of
+// qsa_lanes select: from every device's scores and local top 512 of up to 16 rows (B lanes x R) to the lanes' unions of
 // selected blocks, over lane_ccl's hubs, landing cores and counters (one packet per device and landing core a call).
 // - pack cores (PACKERS a row): the row's candidates as words (score key << 16) | local block, best first, to the row's
-//   link's hub and the row's landing core. The key is the bf16 score's bits + 1 (scores are sums of relus, so their
+//   link's hub and the row's landing core (LAND_ROWS neighbouring rows of a lane have the same one). The key is the bf16 score's bits + 1 (scores are sums of relus, so their
 //   bits order them) and 0 with block 0xFFFF for the top-k's missing entries.
-// - hubs: row g's list to landing core g of the peers. All eight landing cores get a packet: their counts step
+// - hubs: the lists of landing core g's rows to it on the peers. All eight landing cores get a packet: their counts step
 // together.
-// - landing core g: how many of the row's best 512 come from each device's list; these entries go to the lane's cores.
+// - landing core g: how many of each row's best 512 come from each device's list; these entries go to the lane's cores.
 // - union cores (4 x SHARES / 2 a lane): each RISC takes one device's blocks of one residue (union.cpp has the output).
 // Every core tells the first hub that it runs this program; the pack cores write into others only after its go.
 #pragma once
@@ -17,6 +17,7 @@
 constexpr uint32_t CB_LAND = 0, CB_IN = 1, CB_WORDS = 2, CB_MARKS = 3, CB_ENTRIES = 5;  // MARKS, ENTRIES: one a RISC
 constexpr uint32_t SEM_GO = 0, SEM_PIECES = 1, SEM_READ = 2, SEM_ROW = 3;               // SEM_ROW + j: row j is here
 constexpr uint32_t TAKE = 512, LIST_BYTES = TAKE * 4, DEVICES = 4, LIST_HEADER = 16;
+constexpr uint32_t LAND_ROWS = SELECT_LAND_ROWS;  // define: 1, or 2 for more than 8 rows
 constexpr uint32_t PACKERS = 4, PIECE = TAKE / PACKERS / 2;  // the entries a pack core's RISC takes
 constexpr uint32_t ROW_BYTES = 64 + DEVICES * LIST_BYTES;    // a row in CB_LAND of a union core: the counts, the lists
 

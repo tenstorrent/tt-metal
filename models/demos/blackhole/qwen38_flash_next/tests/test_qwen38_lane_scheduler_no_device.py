@@ -148,13 +148,13 @@ class FakeLanesDevice:
             if self.clock is not None:
                 self.clock.advance(self.admit_seconds / self.segments)
             if between is not None and index + 1 < self.segments:
-                seconds = between(("chunks", "prefilled", "evicted")[min(index, 2)], index + 1, self.segments)
+                seconds = between(("chunks", "prefilled")[min(index, 1)], index + 1, self.segments)
                 self.between_calls.append((ticket.request_id, index + 1, self.segments, seconds))
                 spent += seconds
         self.sequence[lane] = list(ticket.prompt_ids)
         self.last_rows[lane] = None
         self.positions[lane] = len(ticket.prompt_ids)
-        seconds = {"prefill": self.admit_seconds, "evict": 0.0, "import": 0.0}
+        seconds = {"prefill": self.admit_seconds, "import": 0.0}
         vision = None
         if ticket.images:  # an image prompt: the tower segment before the prefill, the request's record
             seconds = {"tower": 0.05 * len(ticket.images), **seconds}

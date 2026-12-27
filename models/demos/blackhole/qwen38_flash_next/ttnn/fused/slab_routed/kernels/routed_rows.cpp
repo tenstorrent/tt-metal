@@ -24,13 +24,44 @@ void kernel_main() {
     const uint32_t scratch = get_write_ptr(cb_scratch), gate_tile = scratch + SCRATCH_GATE;
     const uint64_t zeros = get_noc_addr(MEM_ZEROS_BASE);
 
-    const uint32_t store = get_write_ptr(cb_x) + STORE_FIRST, more = get_write_ptr(cb_rows);
+    const uint32_t store = get_write_ptr(cb_x) + STORE_FIRST, more = get_write_ptr(cb_rows),
+                   last = get_write_ptr(cb_last);
     const auto row_at = [&](uint32_t i) {
-        return i < STORE_ROWS ? store + i * ROW_BYTES : more + (i - STORE_ROWS) * ROW_BYTES;
+        return i < STORE_ROWS               ? store + i * ROW_BYTES
+               : i < STORE_ROWS + MORE_ROWS ? more + (i - STORE_ROWS) * ROW_BYTES
+                                            : last + (i - STORE_ROWS - MORE_ROWS) * ROW_BYTES;
     };
-    for (uint32_t i = 0, t = core; t < TOKENS; ++i, t += CORES) {
-        noc_async_read(hidden.get_noc_addr(FIRST_TOKEN + t), row_at(i), ROW_BYTES);
+    // Half h of the tile rows (their upper or lower faces) is on core h % CORES: two in flight, each untilized by compute
+    const uint32_t halves = halves_of(core), faces = get_write_ptr(cb_faces), faces_rm = get_write_ptr(cb_faces_rm);
+    constexpr uint32_t FACES_BYTES = 1024;
+    const auto read_half = [&](uint32_t i) {
+        const uint32_t h = i * CORES + core;
+        noc_async_read_set_trid(1 + (i & 1));
+        for (uint32_t c = 0; c < HIDDEN; ++c) {
+            noc_async_read(
+                hidden.get_noc_addr((FIRST_BLOCK + h / 2) * HIDDEN + c, h % 2 * FACES_BYTES),
+                faces + ((i & 1) * HIDDEN + c) * FACES_BYTES,
+                FACES_BYTES);
+        }
+    };
+    for (uint32_t i = 0; i < 2 && i < halves; ++i) {
+        read_half(i);
     }
+    for (uint32_t i = 0; i < halves; ++i) {
+        noc_async_read_barrier_with_trid(1 + (i & 1));
+        cb_push_back(cb_read, 1);
+        cb_wait_front(cb_untilized, 1);
+        if (i + 2 < halves) {
+            read_half(i + 2);
+        }
+        noc_async_read_set_trid(3);
+        for (uint32_t r = 0; r < FACE_ROWS; ++r) {
+            noc_async_read(get_noc_addr(faces_rm + r * ROW_BYTES), row_at(i * FACE_ROWS + r), ROW_BYTES);
+        }
+        noc_async_read_barrier_with_trid(3);
+        cb_pop_front(cb_untilized, 1);
+    }
+    noc_async_read_set_trid(0);
     noc_async_read_barrier();
     uint32_t xy[CORES];
     for (uint32_t c = 0; c < CORES; ++c) {
@@ -38,7 +69,29 @@ void kernel_main() {
             DYNAMIC_NOC_X(noc_index, get_common_arg_val<uint32_t>(c % grid_x)),
             DYNAMIC_NOC_Y(noc_index, get_common_arg_val<uint32_t>(grid_x + c / grid_x)));
     }
-    noc_semaphore_inc(get_noc_addr_helper(xy[0], get_semaphore(get_named_compile_time_arg_val("sem_loaded"))), 1);
+    // every core's rows lie in L1 before one is read
+    const uint32_t rows_there = get_semaphore(get_named_compile_time_arg_val("sem_rows"));
+    if (core == 0) {
+        noc_semaphore_wait_min(
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(get_named_compile_time_arg_val("sem_loaded"))),
+            CORES - 1);
+        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rows_there) = 1;
+        settle(rows_there);
+        constexpr uint32_t CORNERS = grid_x + CORES / grid_x + BANKS;  // NoC 1: from the last core to the first
+        noc_semaphore_set_multicast(
+            rows_there,
+            get_noc_multicast_addr(
+                get_common_arg_val<uint32_t>(CORNERS),
+                get_common_arg_val<uint32_t>(CORNERS + 1),
+                get_common_arg_val<uint32_t>(CORNERS + 2),
+                get_common_arg_val<uint32_t>(CORNERS + 3),
+                rows_there),
+            CORES - 1);
+        noc_async_write_barrier();
+    } else {
+        noc_semaphore_inc(get_noc_addr_helper(xy[0], get_semaphore(get_named_compile_time_arg_val("sem_loaded"))), 1);
+        noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rows_there), 1);
+    }
 
     noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_list)), 1);
     invalidate_l1_cache();
@@ -102,8 +155,9 @@ void kernel_main() {
         const auto* token = reinterpret_cast<tt_l1_ptr uint16_t*>(scratch + SCRATCH_OUT + j % TOKEN_LISTS * PITCH);
         uint32_t from[JOB_ROWS], at[JOB_ROWS];
         for (uint32_t r = 0; r < n; ++r) {
-            from[r] = xy[token[r] % CORES];
-            at[r] = row_at(token[r] / CORES);
+            const uint32_t half = token[r] / FACE_ROWS;
+            from[r] = xy[half % CORES];
+            at[r] = row_at(half / CORES * FACE_ROWS + token[r] % FACE_ROWS);
         }
         noc_semaphore_set(tokens_taken, j + 1);
         for (uint32_t q = 0; q < PARTS; ++q) {
@@ -146,7 +200,10 @@ void kernel_main() {
     for (uint32_t b = 0; b < blocks; ++b) {
         cb_reserve_back(cb_gate, 1);
         const uint32_t dst = get_write_ptr(cb_gate);
-        noc_async_read(gate.get_noc_addr(FIRST_BLOCK + b * CORES + core), gate_tile, 2048);
+        for (uint32_t i = 0; i < 2 && 2 * b + i < halves; ++i) {
+            const uint32_t h = half_at(core, 2 * b + i);
+            noc_async_read(gate.get_noc_addr(FIRST_BLOCK + h / 2, h % 2 * 1024), gate_tile + i * 1024, 1024);
+        }
         for (uint32_t z = 0; z < 2048; z += MEM_ZEROS_SIZE) {
             noc_async_read(zeros, dst + z, 2048 - z < MEM_ZEROS_SIZE ? 2048 - z : MEM_ZEROS_SIZE);
         }
@@ -167,25 +224,26 @@ void kernel_main() {
     uint16_t sent[CORES] = {};
     uint32_t flips[CORE_WORDS] = {};  // this side's record of `credit`
     // Up to WINDOW computed row tiles are open at a time; their rows wait in a list per owner, and `waiting` has the
-    // owners with a list.  Those of the next pass stay closed until this pass's are out: an owner takes no segment of a
-    // later pass before it has all of the current one.
+    // owners with a list.  A list goes out in the order of its rows, so an owner gets a sender's segments of a pass
+    // before those of the next, and a segment of the least pass still on its way never waits behind another's.
     constexpr uint32_t WINDOW = 3;
     constexpr uint8_t NONE = 0xFF;
-    // W2: one batch per piece and pass, two in flight.  The weights kernel hands cb_w over at its base, after an even
-    // number of batches
+    // W2: one batch per piece and pass, W2_SLOTS in flight, behind phase one's in cb_w
     noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_list)), 3);
     constexpr uint32_t w_tile = get_tile_size(cb_w), D_RUN = 2 * INTERMEDIATE;
-    const uint32_t w_base = get_write_ptr(cb_w), batches = found * PASSES;
+    const uint32_t w_base = get_write_ptr(cb_w), batches = found * PASSES,
+                   w_first = count * K_PARTS * INTERMEDIATE * STREAM / BATCH;
     uint32_t asked = 0, there = 0, piece = 0, piece_pass = 0;
     const auto fetch = [&]() {
         if (asked < batches && cb_pages_reservable_at_back(cb_w, (asked - there + 1) * BATCH)) {
-            noc_async_read_set_trid(1 + (asked & 1));
+            const uint32_t s = (w_first + asked) % W2_SLOTS;
+            noc_async_read_set_trid(1 + s);
             for (uint32_t b = 0; b < BANKS; ++b) {
                 noc_async_read(
                     get_noc_addr_from_bank_id<true>(
                         get_common_arg_val<uint32_t>(grid_x + grid_y + b),
                         w2_addr + ((pieces[piece] & 0xFFFF) * D_BANK_TILES + piece_pass * D_RUN) * w_tile),
-                    w_base + ((asked & 1) * BATCH + b * D_RUN) * w_tile,
+                    w_base + (s * BATCH + b * D_RUN) * w_tile,
                     D_RUN * w_tile);
             }
             ++asked;
@@ -194,7 +252,7 @@ void kernel_main() {
                 ++piece_pass;
             }
         }
-        if (there < asked && ncrisc_noc_read_with_transaction_id_flushed(noc_index, 1 + (there & 1))) {
+        if (there < asked && ncrisc_noc_read_with_transaction_id_flushed(noc_index, 1 + (w_first + there) % W2_SLOTS)) {
             cb_push_back(cb_w, BATCH);
             ++there;
         }
@@ -205,64 +263,73 @@ void kernel_main() {
     const uint32_t rows_base = get_read_ptr(cb_rows);
     const Sender send(slot, MESSAGE);
     const Adder announce(arrived);
-    uint8_t first[CORES], next[WINDOW * 32], place[WINDOW * 32], left[WINDOW];  // rows: slot * 32 + row
+    uint8_t first[CORES], final[CORES], next[WINDOW * 32], place[WINDOW * 32];  // rows: slot * 32 + row
+    uint8_t left[WINDOW], pass_of[WINDOW];
     uint32_t waiting[CORE_WORDS] = {};
     for (uint32_t c = 0; c < CORES; ++c) {
         first[c] = NONE;
     }
     uint32_t slot_in = 0, slot_out = 0;
-    for (uint32_t pass = 0; pass < PASSES; ++pass) {
-        uint32_t opened = 0, closed = 0;  // of this pass's row tiles
-        while (closed < h_rows) {
-            invalidate_l1_cache();
-            fetch();
-            if (opened < h_rows && opened - closed < WINDOW &&
-                cb_pages_available_at_front(cb_rows, (opened - closed + 1) * ROWS_PAGES)) {
-                const auto* token = token_of + opened * 32;
-                uint32_t r = 0;
-                for (; r < 32; ++r) {
-                    const uint32_t t = token[r], block = t >> 5, owner = block % CORES, row = slot_in * 32 + r;
-                    if (t == NO_TOKEN) {
-                        break;
-                    }
-                    place[row] = ((block / CORES) << 5) | (t & 31);
-                    next[row] = first[owner];
+    const uint32_t row_tiles = PASSES * h_rows;
+    for (uint32_t opened = 0, closed = 0, pass = 0, tile = 0; closed < row_tiles;) {
+        invalidate_l1_cache();
+        fetch();
+        if (opened < row_tiles && opened - closed < WINDOW &&
+            cb_pages_available_at_front(cb_rows, (opened - closed + 1) * ROWS_PAGES)) {
+            const auto* token = token_of + tile * 32;
+            uint32_t r = 0;
+            for (; r < 32; ++r) {
+                const uint32_t t = token[r], half = t / FACE_ROWS, owner = half % CORES, row = slot_in * 32 + r;
+                if (t == NO_TOKEN) {
+                    break;
+                }
+                place[row] = half / CORES * FACE_ROWS + t % FACE_ROWS;
+                next[row] = NONE;
+                if (first[owner] == NONE) {
                     first[owner] = row;
                     waiting[owner >> 5] |= 1u << (owner & 31);
+                } else {
+                    next[final[owner]] = row;
                 }
-                left[slot_in] = r;
-                slot_in = slot_in + 1 == WINDOW ? 0 : slot_in + 1;
-                ++opened;
+                final[owner] = row;
             }
-            for (uint32_t w = 0; w < CORE_WORDS; ++w) {
-                for (uint32_t bits = waiting[w] & (credit[w] ^ flips[w]); bits; bits &= bits - 1) {
-                    const uint32_t b = __builtin_ctz(bits), owner = w * 32 + b, row = first[owner],
-                                   src = rows_base + (row >> 5) * ROWS_PAGES * 2048 + (row & 31) * ROW_PITCH;
-                    first[owner] = next[row];
-                    if (next[row] == NONE) {
-                        waiting[w] &= ~(1u << b);
-                    }
-                    *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src + SEGMENT) =
-                        head_of(place[row], pass, sent[owner] + 1);
-                    settle(src + SEGMENT);
-                    send(src, xy[owner]);
-                    announce(xy[owner], sent[owner] & 1 ? -bit : bit);
-                    ++sent[owner];
-                    flips[w] ^= 1u << b;
-                    --left[row >> 5];
+            left[slot_in] = r;
+            pass_of[slot_in] = pass;
+            slot_in = slot_in + 1 == WINDOW ? 0 : slot_in + 1;
+            ++opened;
+            if (++tile == h_rows) {
+                tile = 0;
+                ++pass;
+            }
+        }
+        for (uint32_t w = 0; w < CORE_WORDS; ++w) {
+            for (uint32_t bits = waiting[w] & (credit[w] ^ flips[w]); bits; bits &= bits - 1) {
+                const uint32_t b = __builtin_ctz(bits), owner = w * 32 + b, row = first[owner],
+                               src = rows_base + (row >> 5) * ROWS_PAGES * 2048 + (row & 31) * ROW_PITCH;
+                first[owner] = next[row];
+                if (next[row] == NONE) {
+                    waiting[w] &= ~(1u << b);
                 }
+                *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(src + SEGMENT) =
+                    head_of(place[row], pass_of[row >> 5], sent[owner] + 1);
+                settle(src + SEGMENT);
+                send(src, xy[owner]);
+                announce(xy[owner], sent[owner] & 1 ? -bit : bit);
+                ++sent[owner];
+                flips[w] ^= 1u << b;
+                --left[row >> 5];
             }
-            if (closed < opened && left[slot_out] == 0) {
-                noc_async_writes_flushed();
-                cb_pop_front(cb_rows, ROWS_PAGES);
-                slot_out = slot_out + 1 == WINDOW ? 0 : slot_out + 1;
-                ++closed;
-            }
+        }
+        if (closed < opened && left[slot_out] == 0) {
+            noc_async_writes_flushed();
+            cb_pop_front(cb_rows, ROWS_PAGES);
+            slot_out = slot_out + 1 == WINDOW ? 0 : slot_out + 1;
+            ++closed;
         }
     }
     noc_async_read_set_trid(0);
     // the owners' last credits land before the program ends
-    for (uint32_t c = 0; c < CORES && blocks_of(c); ++c) {
+    for (uint32_t c = 0; c < CORES && halves_of(c); ++c) {
         while (!(((credit[c >> 5] ^ flips[c >> 5]) >> (c & 31)) & 1)) {
             invalidate_l1_cache();
         }

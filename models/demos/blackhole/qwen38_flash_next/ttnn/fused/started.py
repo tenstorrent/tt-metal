@@ -35,9 +35,3 @@ def release(mesh) -> None:
 
     for k in [k for k in _GLOBALS if k[0] == id(mesh)]:
         del _GLOBALS[k]
-
-
-def call_targets(calls: int, raisers: int) -> list[int]:
-    """The started count each call waits for: the model the kernels implement (``Started::wait``)."""
-
-    return [n * raisers for n in range(1, calls + 1)]

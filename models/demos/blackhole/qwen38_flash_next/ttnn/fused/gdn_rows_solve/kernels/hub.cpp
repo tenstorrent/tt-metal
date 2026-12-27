@@ -39,7 +39,7 @@ void kernel_main() {
     const uint32_t reads_flag = get_arg_val<uint32_t>(9);
     const fused_started::Started reads{reads_flag, get_arg_val<uint32_t>(10)};
     const uint32_t reads_call = reads.begin();
-    reads.wait(reads_call, LANES * ITEMS);
+    reads.wait(reads_call, CORE_LANES * ITEMS);
     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch)[4] = reads_call;
     settle(scratch + 16);
     noc_async_write_barrier();

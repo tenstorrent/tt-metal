@@ -31,6 +31,30 @@ ALWI void load(uint32_t cb, uint32_t tile, uint32_t dst) {
     copy_tile(cb, tile, dst);
 }
 
+// The 32 KV rows at the front of CB_KVROWS as tiles: a row's V half to CB_V, which keeps every chunk's, its K half to CB_K.
+ALWI void tilize_chunk() {
+    cb_reserve_back(CB_V, V_TILES);
+    cb_reserve_back(CB_K, V_TILES);
+    reconfig_data_format_srca(CB_KVROWS);
+    pack_reconfig_data_format(CB_V);
+    tilize_init(CB_KVROWS, ROW_TILES, CB_V);
+    UNPACK((llk_unpack_tilize_block(CB_KVROWS, ROW_TILES, 0)));
+    for (uint32_t t = 0; t < ROW_TILES; ++t) {  // tilize_block, to two buffers of one format
+        MATH((llk_math_wait_for_dest_available()));
+        PACK((llk_packer_wait_for_math_done()));
+        MATH((tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>()));
+        MATH((tile_regs_return<DstClient::MATH, DstClient::UNPACK>()));
+        MATH((llk_math_eltwise_unary_datacopy<DataCopyType::A2D, DST_ACCUM_MODE, BroadcastType::NONE, UnpackToDestEn>(
+            0, CB_KVROWS)));
+        PACK((llk_pack<DST_ACCUM_MODE, true, PackMode::Default>(0, t < V_TILES ? CB_V : CB_K, t % V_TILES)));
+        MATH((llk_math_dest_section_done<DST_ACCUM_MODE>()));
+        PACK((llk_pack_dest_section_done<DST_ACCUM_MODE>()));
+    }
+    tilize_uninit(CB_KVROWS, CB_V);
+    cb_push_back(CB_V, V_TILES);
+    cb_push_back(CB_K, V_TILES);
+}
+
 void part(uint32_t chunks) {
     cb_wait_front(CB_QROWS, V_TILES);
     cb_reserve_back(CB_Q, V_TILES);
@@ -43,23 +67,17 @@ void part(uint32_t chunks) {
 
     for (uint32_t c = 0; c < chunks; ++c) {
         cb_wait_front(CB_KVROWS, ROW_TILES);
-        cb_reserve_back(CB_KVT, ROW_TILES);
-        reconfig_data_format_srca(CB_KVROWS);
-        pack_reconfig_data_format(CB_KVT);
-        tilize_init(CB_KVROWS, ROW_TILES, CB_KVT);
-        tilize_block(CB_KVROWS, ROW_TILES, CB_KVT);
-        tilize_uninit(CB_KVROWS, CB_KVT);
-        cb_push_back(CB_KVT, ROW_TILES);
+        tilize_chunk();
         cb_pop_front(CB_KVROWS, ROW_TILES);
-        cb_wait_front(CB_KVT, (c + 1) * ROW_TILES);
+        cb_wait_front(CB_K, V_TILES);
         cb_wait_front(CB_MASK, c + 1);
 
         // S = (Q K^T + mask) / 16, fp32 for P and bf16 for the maxima
         tile_regs_acquire();
-        reconfig_data_format(CB_KVT, CB_Q);
-        matmul_init(CB_Q, CB_KVT, 1);
+        reconfig_data_format(CB_K, CB_Q);
+        matmul_init(CB_Q, CB_K, 1);
         for (uint32_t k = 0; k < V_TILES; ++k) {
-            matmul_tiles(CB_Q, CB_KVT, k, c * ROW_TILES + V_TILES + k, 0);
+            matmul_tiles(CB_Q, CB_K, k, k, 0);
         }
         load(CB_MASK, c, 1);
         add_binary_tile_init();
@@ -77,6 +95,7 @@ void part(uint32_t chunks) {
         tile_regs_release();
         cb_push_back(CB_S, 1);
         cb_push_back(CB_SM, 1);
+        cb_pop_front(CB_K, V_TILES);
     }
 
     cb_wait_front(CB_SM, chunks);
@@ -116,11 +135,12 @@ void part(uint32_t chunks) {
     cb_push_back(CB_P, chunks);
 
     cb_wait_front(CB_P, chunks);
+    cb_wait_front(CB_V, chunks * V_TILES);
     cb_wait_front(CB_ONES, 1);
     cb_reserve_back(CB_O, O_TILES);
     pack_reconfig_data_format(CB_O);
-    reconfig_data_format(CB_KVT, CB_P);
-    matmul_init(CB_P, CB_KVT, 0);
+    reconfig_data_format(CB_V, CB_P);
+    matmul_init(CB_P, CB_V, 0);
     for (uint32_t t = 0; t < O_TILES; ++t) {
         if (t == V_TILES) {
             matmul_init(CB_ONES, CB_P, 1);  // the row sums as a row
@@ -128,7 +148,7 @@ void part(uint32_t chunks) {
         tile_regs_acquire();
         for (uint32_t c = 0; c < chunks; ++c) {
             if (t < V_TILES) {
-                matmul_tiles(CB_P, CB_KVT, c, c * ROW_TILES + t, 0);
+                matmul_tiles(CB_P, CB_V, c, c * V_TILES + t, 0);
             } else {
                 matmul_tiles(CB_ONES, CB_P, 0, c, 0);
             }

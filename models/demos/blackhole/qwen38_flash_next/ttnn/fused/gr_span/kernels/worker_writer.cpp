@@ -54,8 +54,10 @@ void kernel_main() {
         settle(zeros + 2 * FACE16 - 4);
         for (uint32_t q = 0; q < (local_out ? 1 : DEVICES); ++q) {
             const uint64_t page = out.get_noc_addr(q * WORKERS + j);
-            noc_async_write(zeros, page + HALF16, rest);
-            noc_async_write(zeros, page + FACE16 + HALF16, rest);
+            if constexpr (rest != 0) {
+                noc_async_write(zeros, page + HALF16, rest);
+                noc_async_write(zeros, page + FACE16 + HALF16, rest);
+            }
             noc_async_write(zeros, page + 2 * FACE16, 2 * FACE16);
         }
     }

@@ -33,7 +33,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.fused import lm_sample as ls
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import lm_tail as lt
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import sampler_tail as st
 
-pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-die mesh")
+pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh")
 
 DIES, K, N = 4, lh.HIDDEN, lh.LOCAL_VOCAB
 PLAIN = ds.Qwen38DeviceSamplerPolicy(temperature=1.0, top_k=20, top_p=0.95, min_p=0.0)

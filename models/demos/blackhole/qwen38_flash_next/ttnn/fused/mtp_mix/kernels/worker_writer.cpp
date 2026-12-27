@@ -4,7 +4,7 @@
 // mtp_mix worker j, BRISC: its gamma-scaled tiles and row sums to the hub, then tile column j of the output (rows past
 // the valid ones zero).
 // Compile-time args: 0 rows, accessor (output).
-// Runtime args: 0 j, 1 output, 2-3 hub NoC, 4 rank.
+// Runtime args: 0 j, 1 output, 2-3 hub NoC, 4 rank, 5 the output's first row (past 0: the other rows stay).
 
 #include "api/dataflow/dataflow_api.h"
 #include "mtp_mix.h"
@@ -55,7 +55,8 @@ void kernel_main() {
     cb_pop_front(CB_Y, GROUPS);
     cb_pop_front(CB_SUMS, 2);
 
-    for (uint32_t b = 0; b < BRANCHES; ++b) {
+    const uint32_t first = get_arg_val<uint32_t>(5);
+    for (uint32_t b = 0; first == 0 && b < BRANCHES; ++b) {
         const uint64_t page = out.get_noc_addr(b * WORKERS + j);
         noc_async_write(zeros, page + row_bytes, FACE16 - row_bytes);
         noc_async_write(zeros, page + FACE16 + row_bytes, FACE16 - row_bytes);
@@ -65,7 +66,7 @@ void kernel_main() {
     cb_wait_front(CB_OUT, tiles);
     const uint32_t rd = get_read_ptr(CB_OUT);
     for (uint32_t b = 0; b < BRANCHES; ++b) {
-        const uint64_t page = out.get_noc_addr(b * WORKERS + j);
+        const uint64_t page = out.get_noc_addr(b * WORKERS + j) + first * 32;
         const uint32_t src = rd + (rows == 1 ? b * 32 : b * PIECE16);
         noc_async_write(src, page, row_bytes);
         noc_async_write(src + HALF16, page + FACE16, row_bytes);

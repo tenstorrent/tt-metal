@@ -85,6 +85,8 @@ def _rows(seed: int) -> torch.Tensor:
 
 def test_switch_parsing(expect_error):
     assert da.device_accept_switch({}) is False
+    assert da.device_accept_stream({}, drafts=3) == da.STREAM_PASS  # the default, for the drafts its program takes
+    assert not da.device_accept_switch({}, drafts=4) and not da.device_accept_switch({da.SWITCH: "0"}, drafts=3)
     assert da.device_accept_switch({da.SWITCH: "0"}) is False
     assert da.device_accept_switch({da.SWITCH: "1"}) is True
     assert da.device_accept_switch({da.SWITCH: "host"}) is True
@@ -357,5 +359,5 @@ def test_chain_open_builds_the_acceptance_through_the_sampling_step_and_the_fing
         else inspect.getsource(session)
     )
     assert "device_accept=sampling_step.device_acceptance_for_chain(mesh, lm_head.mesh_contract, drafts=mtp)" in opened
-    assert '"-device-accept" if mtp_sampled and device_accept_switch() else ""' in inspect.getsource(server)
+    assert '"-device-accept" if mtp_device_accept else ""' in inspect.getsource(server)
     assert "request.mtp_arithmetic = ARITHMETIC_HOST" in inspect.getsource(step.accept_pass)

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-"""The row collectives (ttnn/fused/row_ccl) on the four-die line: the gather's row 0 bitwise against
+"""The row collectives (ttnn/fused/row_ccl) on the four-chip line: the gather's row 0 bitwise against
 ttnn.all_gather, the reduce-scatter's row against the fp32 rank-order sum rounded once (within one bf16 step for the
 packer's rounding), interleaved calls of both families, then trace replays (the call counters keep running)."""
 
@@ -19,7 +19,7 @@ from models.demos.blackhole.qwen38_flash_next.tests.helpers.tp_harness import (
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import row_ccl
 
-pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-die mesh")
+pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh")
 
 TP = row_ccl.TP_SIZE
 SLICE = row_ccl.SLICE_TILES * 32

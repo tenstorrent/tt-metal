@@ -20,7 +20,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.fused import slab_scatter
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1",
-    reason="a device test: set QWEN38_FUSED_DEVICE_TEST=1 on a held four-die line (the no-device sets are masked)",
+    reason="a device test: set QWEN38_FUSED_DEVICE_TEST=1 on a held four-chip line (the no-device sets are masked)",
 )
 
 

@@ -1470,6 +1470,7 @@ class Qwen38ChatHandler(http.server.BaseHTTPRequestHandler):
         decode_seconds = 0.0 if first_token_at is None or last_token_at is None else last_token_at - first_token_at
         tokens_per_second = (consumed - 1) / decode_seconds if consumed >= 2 and decode_seconds > 0 else None
         admitted = ticket.admitted_at if ticket.admitted_at is not None else started
+        reused = ticket.prefill.get("reused_tokens", 0)
         extension = {
             "finish": finish,
             "queue_wait_seconds": round(ticket.queue_wait, 4),
@@ -1483,13 +1484,14 @@ class Qwen38ChatHandler(http.server.BaseHTTPRequestHandler):
             "tool_calls": len(assembler.calls),
             "tool_parse_errors": assembler.parse_errors,
             "truncated_tool_call": assembler.truncated_tool_call,
-            "prefix_reused": 0,
-            "reset": True,
-            # The snapshot vocabulary of the single stream's ledger: a lane admission is a fresh prefill of the prompt
-            # from position 0 (the chunk driver, or the teacher-forced form of a short prompt) and leaves no snapshot.
+            "prefix_reused": reused,
+            "reset": not reused,
+            # The snapshot vocabulary of the single stream's ledger: a lane admission prefills the prompt from position 0
+            # (the chunk driver, or the teacher-forced form of a short prompt), or from the last pass boundary of the
+            # lane's own previous prompt, and leaves no snapshot.
             "snapshot_schedule": "chunked",
             "snapshot_captured": False,
-            "prefill_tokens": len(prompt_ids),
+            "prefill_tokens": len(prompt_ids) - reused,
             "prefill_seconds": round(ticket.admission_segments.get("prefill", 0.0), 4),
             "prefill_mode": ticket.prefill.get("mode"),
             "prefill_forced_tokens": ticket.prefill.get("forced_tokens"),
@@ -2413,7 +2415,7 @@ def main() -> int:
     # The MTP admission decides on the live allocator at the chain's open; the table estimate below is the no-device
     # fallback, logged for the record and never a refusal before the mesh opens.
     # The device acceptance (QWEN38_MTP_DEVICE_ACCEPT=0: off) also captures the device-decided sampled form.
-    mtp_device_accept = device_accept_switch() and mtp_sampled  # a server without the split verify ignores it
+    mtp_device_accept = device_accept_switch(drafts=args.mtp) and mtp_sampled  # a server without the split verify ignores it
     # With --mtp the mesh opens a second command queue: the fused and device-decided pass loops read the verify lanes
     # there while the draft runs, so the next pass's PLE rows 0-1 are looked up under the draft.
     mtp_ple_early = args.mtp is not None
@@ -2524,7 +2526,7 @@ def main() -> int:
         # requests the draw order is the pass's, so the switch and k are part of the identity.
         "system_fingerprint": f"{runtime['head'][:12]}-{runtime['extension_sha256'][:12]}"
         + (f"-mtp{args.mtp}-sampled" if mtp_sampled else "")
-        + ("-device-accept" if mtp_sampled and device_accept_switch() else "")
+        + ("-device-accept" if mtp_device_accept else "")
         + ("" if lanes_switch is None else f"-lanes{lanes_switch['lanes']}"),
     }
     if args.validate_only:
@@ -2693,6 +2695,7 @@ def main() -> int:
             bf4_stage_limit=args.bf4_stage_limit,
             long_chunks=bool(args.long_chunks) or args.prefill_slab is not None,
             slab_rows=args.prefill_slab,
+            narrow_slab=lanes_switch is not None,
             mtp=args.mtp,
             mtp_gdn_anchor=args.mtp_gdn_anchor,
             device_sampler=bool(args.device_sampler),

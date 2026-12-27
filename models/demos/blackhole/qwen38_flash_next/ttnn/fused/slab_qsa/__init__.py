@@ -33,7 +33,7 @@ KV_SLOTS = 2
 PART_ROWS = 4096  # query rows of one attention program: their state is resident in the attention cores
 UNITS_MAX = 7  # units (query tile, head) whose state fits an attention core's L1 beside the model's resident buffers
 HIDE_TILES, FIXED_TILES = 2, 8  # attn_common.h
-FEEDER_COLUMNS = 1  # grid columns of feeder cores, beside the attention cores' rectangle
+FEEDERS = 6  # cores of the last grid column that feed the keys and values; the rest of the grid attends
 BITS_WINDOW = 16  # chunks of selection bits an attention core reads at a time
 BF16, FP32, U32 = ttnn.bfloat16, ttnn.float32, ttnn.uint32
 SEM_CREDIT, SEM_TURN, SEM_SLOT = 0, 1, 2
@@ -112,9 +112,10 @@ def block_bits(ids, blocks: int):
     return fp.stamp_topology(out, ids, 2)
 
 
-def _rectangles(mesh, columns: int, rows: int) -> list:
-    """The logical rectangle ``columns x rows`` as NoC rectangles (x0, y0, x1, y1, cores) that hold worker cores only."""
+def _rectangles(mesh, grid) -> list:
+    """The attention cores as NoC rectangles (x0, y0, x1, y1, cores) that hold no other core."""
 
+    columns, rows = grid.x - 1, grid.y
     xs = [mesh.worker_core_from_logical_core(ttnn.CoreCoord(x, 0)).x for x in range(columns)]
     ys = [mesh.worker_core_from_logical_core(ttnn.CoreCoord(0, y)).y for y in range(rows)]
     if ys != list(range(ys[0], ys[0] + rows)):
@@ -124,13 +125,16 @@ def _rectangles(mesh, columns: int, rows: int) -> list:
         if i == columns or xs[i] != xs[i - 1] + 1:
             out.append((xs[start], ys[0], xs[i - 1], ys[-1], (i - start) * rows))
             start = i
+    if rows > FEEDERS:  # the last column's below the feeders
+        last = mesh.worker_core_from_logical_core(ttnn.CoreCoord(columns, 0)).x
+        out.append((last, ys[FEEDERS], last, ys[-1], rows - FEEDERS))
     return out
 
 
 def _part_rows(grid) -> int:
     """The query rows of one attention program: ``PART_ROWS``, or a query tile per attention core on a grid too small for them."""
 
-    cores = (grid.x - FEEDER_COLUMNS) * grid.y
+    cores = grid.x * grid.y - FEEDERS
     return PART_ROWS if PART_ROWS // 32 * HEADS <= UNITS_MAX * cores else 32 * cores
 
 
@@ -160,19 +164,24 @@ def _attend_rows(
 
     mesh = projection.device()
     grid = mesh.compute_with_storage_grid_size()
-    attention = [ttnn.CoreCoord(x, y) for y in range(grid.y) for x in range(grid.x - FEEDER_COLUMNS)]
-    feeders = [ttnn.CoreCoord(x, y) for y in range(grid.y) for x in range(grid.x - FEEDER_COLUMNS, grid.x)]
+    feeders = [ttnn.CoreCoord(grid.x - 1, y) for y in range(FEEDERS)]
+    taken = {(c.x, c.y) for c in feeders}
+    attention = [ttnn.CoreCoord(x, y) for y in range(grid.y) for x in range(grid.x) if (x, y) not in taken]
     units = rows // 32 * HEADS
+    rects = _rectangles(mesh, grid)
+    if units <= rects[0][4]:  # few units fit in the first rectangle: each chunk is then sent once
+        rects = rects[:1]
+        attention = [c for c in attention if c.x < rects[0][4] // grid.y]
     first_unit = first_row // 32 * HEADS
+    all_set = _set(attention + feeders)
+    # A slab with fewer units than cores leaves the last ones idle: they hold the buffers the chunks land in and give no credit.
     work = [(c, first_unit + f, n) for c, f, n in _split(units, attention)]
-    if len(work) != len(attention):
-        raise ValueError(f"{units} (query tile, head) units do not cover the {len(attention)} attention cores")
+    attention = attention[: len(work)]
     units_max = max(n for _c, _f, n in work)
     query_tiles_max = max((f + n - 1) // HEADS - f // HEADS + 1 for _c, f, n in work)
-    all_set, attention_set, feeder_set = _set(attention + feeders), _set(attention), _set(feeders)
+    attention_set, feeder_set = _set(attention), _set(feeders)
     noc = lambda core: (lambda v: (int(v.x), int(v.y)))(mesh.worker_core_from_logical_core(core))
     feeder_xy = [noc(c) for c in feeders]
-    rects = _rectangles(mesh, grid.x - FEEDER_COLUMNS, grid.y)
     named = dict(
         rows=first_row + rows, feeders=len(feeders), attention_cores=len(attention), projection_tiles=int(projection.shape[-1]) // 32,
         qg_first=qg_first, units_max=units_max, query_tiles_max=query_tiles_max, bits_window=BITS_WINDOW,

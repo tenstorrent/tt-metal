@@ -57,15 +57,15 @@ ALWI void copy_from(uint32_t cb, uint32_t tile, uint32_t dst) {
     copy_tile(cb, tile, dst);
 }
 
-// conv tile t (slots and taps 4 t ..) -> `out`
-ALWI void conv(uint32_t t, uint32_t out) {
-    cb_wait_front(CB_SLOT, TAPS * (t + 1));
+// conv tile t (taps 4 t ..) on the slots 4 s .. -> `out`
+ALWI void conv(uint32_t t, uint32_t s, uint32_t out) {
+    cb_wait_front(CB_SLOT, TAPS * (s + 1));
     cb_wait_front(CB_TAP, TAPS * (t + 1));
     reconfig_full_operand(CB_SLOT, CB_TAP);
     mul_bcast_rows_init(CB_SLOT, CB_TAP);
     tile_regs_acquire();
     for (uint32_t i = 0; i < TAPS; ++i) {
-        mul_tiles_bcast_rows(CB_SLOT, CB_TAP, t * TAPS + i, t * TAPS + i, 0);
+        mul_tiles_bcast_rows(CB_SLOT, CB_TAP, s * TAPS + i, t * TAPS + i, 0);
     }
     silu_tile_init();
     MATH((SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_silu, (DST_ACCUM_MODE, ITERS), 0, VectorMode::R)));
@@ -169,16 +169,16 @@ ALWI void gates() {
     pack_out(CB_GATE_COPY, 1, 1);
     tile_regs_release();
     cb_pop_front(CB_AB, 2);
-    cb_pop_front(CB_CONST, 1);
 }
 
-ALWI void gram() {
-    cb_wait_front(CB_X, HEAD_TILES);
+ALWI void gram(uint32_t user) {
+    const uint32_t x = user * HEAD_TILES;
+    cb_wait_front(CB_X, x + HEAD_TILES);
     reconfig_full_operand(CB_X, CB_X);
     matmul_init(CB_X, CB_X, 1);
     tile_regs_acquire();
     for (uint32_t i = 0; i < HEAD_TILES; ++i) {
-        matmul_tiles(CB_X, CB_X, i, i, 0);
+        matmul_tiles(CB_X, CB_X, x + i, x + i, 0);
     }
     rsqrt_tile_init();
     MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
@@ -192,25 +192,9 @@ ALWI void gram() {
     tile_regs_release();
 }
 
-void kernel_main() {
-#if defined(SOLVE_FOLD)
-    compute_kernel_hw_startup(CB_DELTA_IN, CB_COEF, CB_DELTA);
-    turn();
-    fold();
-#else
-    const uint32_t head = get_arg_val<uint32_t>(0), tiles = get_arg_val<uint32_t>(1);
-    compute_kernel_hw_startup(CB_SLOT, CB_TAP, CB_V);
-    if (tiles == 2) {
-        conv(0, CB_QK);
-    }
-    conv(tiles - 1, CB_V);
-    cb_pop_front(CB_SLOT, TAPS * tiles);
-    cb_pop_front(CB_TAP, TAPS * tiles);
-    gates();
-    turn();
-    fold();
-    gram();
-
+#if !defined(SOLVE_FOLD)
+// the recurrence on the rows
+ALWI void rows(uint32_t head, uint32_t user) {
     cb_wait_front(CB_STATE, HEAD_TILES);
     cb_wait_front(CB_V, 1);
     cb_wait_front(CB_GATE, 3);
@@ -221,7 +205,7 @@ void kernel_main() {
     reconfig_full_operand<SrcOrder::Reverse>(CB_X, CB_STATE);
     matmul_init(CB_X, CB_STATE);
     for (uint32_t i = 0; i < HEAD_TILES; ++i) {
-        matmul_tiles(CB_X, CB_STATE, i, i, 0);
+        matmul_tiles(CB_X, CB_STATE, user * HEAD_TILES + i, i, 0);
     }
     MATH((SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
         DST_SYNC_MODE, DST_ACCUM_MODE, solve_rows, 0, VectorMode::None, gate_words, gram_words, head)));
@@ -235,7 +219,10 @@ void kernel_main() {
     cb_pop_front(CB_GATE, 3);
     cb_pop_front(CB_GRAM, 2);
     cb_pop_front(CB_STATE, HEAD_TILES);
+}
 
+// the row sums of o^2
+ALWI void row_sums() {
     cb_wait_front(CB_OSQ, 1);
     cb_wait_front(CB_ONES, 1);
     reconfig_full_operand<SrcOrder::Reverse>(CB_OSQ, CB_ONES);
@@ -247,8 +234,10 @@ void kernel_main() {
     pack_out(CB_SUM, 1);
     tile_regs_release();
     cb_pop_front(CB_OSQ, 1);
-    cb_pop_front(CB_ONES, 1);
+}
 
+// o x w
+ALWI void weigh() {
     cb_wait_front(CB_O, 1);
     cb_wait_front(CB_W, 1);
     reconfig_full_operand(CB_O, CB_W);
@@ -260,8 +249,10 @@ void kernel_main() {
     pack_out(CB_U, 1);
     tile_regs_release();
     cb_pop_front(CB_O, 1);
-    cb_pop_front(CB_W, 1);
+}
 
+// the gated rows
+ALWI void gate() {
     cb_wait_front(CB_SUMS, HEAD_TILES);
     reconfig_full_operand(CB_SUMS, CB_SUMS);
     add_init(CB_SUMS, CB_SUMS, true);
@@ -297,8 +288,51 @@ void kernel_main() {
     cb_pop_front(CB_U, 1);
     cb_pop_front(CB_RS, 1);
     cb_pop_front(CB_Z, 1);
+}
+#endif
 
-    cb_pop_front(CB_X, HEAD_TILES);
+void kernel_main() {
+#if defined(SOLVE_FOLD)
+    compute_kernel_hw_startup(CB_DELTA_IN, CB_COEF, CB_DELTA);
+    turn();
+    fold();
+#else
+    const uint32_t head = get_arg_val<uint32_t>(0), tiles = get_arg_val<uint32_t>(1);
+    compute_kernel_hw_startup(CB_SLOT, CB_TAP, CB_V);
+    // the users' q / k tiles first: the other cores of the key head wait for them
+    for (uint32_t t = 0; t < tiles; ++t) {
+        for (uint32_t u = 0; u < USERS; ++u) {
+            conv(t, u * tiles + t, t + 1 == tiles ? CB_V : CB_QK);
+        }
+    }
+    cb_pop_front(CB_SLOT, TAPS * tiles * USERS);
+    cb_pop_front(CB_TAP, TAPS * tiles);
+    for (uint32_t u = 0; u < USERS; ++u) {
+        gates();
+    }
+    cb_pop_front(CB_CONST, 1);
+    for (uint32_t u = 0; u < USERS; ++u) {
+        turn();
+        fold();
+    }
+    for (uint32_t u = 0; u < USERS; ++u) {
+        gram(u);
+    }
+    for (uint32_t u = 0; u < USERS; ++u) {
+        rows(head, u);
+    }
+    for (uint32_t u = 0; u < USERS; ++u) {
+        row_sums();
+    }
+    cb_pop_front(CB_ONES, 1);
+    for (uint32_t u = 0; u < USERS; ++u) {
+        weigh();
+    }
+    cb_pop_front(CB_W, 1);
+    for (uint32_t u = 0; u < USERS; ++u) {
+        gate();
+    }
+    cb_pop_front(CB_X, HEAD_TILES * USERS);
 #if defined(SOLVE_OUT)
     if (get_arg_val<uint32_t>(2) != 0) {
         out_column::multiply();

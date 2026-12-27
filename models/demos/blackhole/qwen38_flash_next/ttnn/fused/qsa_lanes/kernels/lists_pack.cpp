@@ -4,7 +4,7 @@
 // qsa_lanes select, a pack core (lists.h), both data-movement RISCs: 2 PIECE entries of one row; NCRISC reads them.
 // Compile-time args: 0 score row bytes, then TensorAccessorArgs scores, ids.  Runtime args: 0 scores, 1 ids addresses,
 // 2 row, 3 pack core of the row, 4 row of its link, 5-6 the hub's, 7-8 the landing core's, 9-10 the first hub's NoC (x,
-// y), 11 the first hub's started count.
+// y), 11 the first hub's started count, 12 the row among the landing core's.
 #include "../../kernels/settle.h"
 #include "api/dataflow/dataflow_api.h"
 #include "lists.h"
@@ -46,7 +46,7 @@ void kernel_main() {
     const uint32_t land_x = get_arg_val<uint32_t>(7), land_y = get_arg_val<uint32_t>(8);
     const uint32_t to = get_write_ptr(CB_LAND) + (first + half) * 4;
     noc_async_write(packed, get_noc_addr(hub_x, hub_y, to + get_arg_val<uint32_t>(4) * LIST_BYTES), PIECE * 4);
-    noc_async_write(packed, get_noc_addr(land_x, land_y, to), PIECE * 4);
+    noc_async_write(packed, get_noc_addr(land_x, land_y, to + get_arg_val<uint32_t>(12) * LIST_BYTES), PIECE * 4);
     noc_async_write_barrier();
     noc_semaphore_inc(get_noc_addr(hub_x, hub_y, get_semaphore(SEM_PIECES)), 1);
     noc_semaphore_inc(get_noc_addr(land_x, land_y, get_semaphore(SEM_PIECES)), 1);

@@ -24,7 +24,7 @@ from models.demos.blackhole.qwen38_flash_next.tests.test_moe_half_stamps_device 
 from models.demos.blackhole.qwen38_flash_next.ttnn import fused
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import MESH_SHAPE
 
-pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-die mesh")
+pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh")
 
 CASES = [
     tuple(int(v) for v in c.split("x")) for c in os.environ.get("QWEN38_MRT_CASES", "1x1,4x1,4x2,4x3,4x4").split(",")

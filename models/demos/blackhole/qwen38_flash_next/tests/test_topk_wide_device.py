@@ -43,7 +43,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.model import Qwen38TTNNRoPETable
 
-pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-die mesh")
+pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh")
 
 ALLOCATED_CONTEXT = int(os.environ.get("QWEN38_TKW_ALLOC", "131072"))
 POSITIONS = [int(p) for p in os.environ.get("QWEN38_TKW_POSITIONS", "200,16000,130000").split(",") if p]

@@ -75,6 +75,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
     LONG_CHUNK_ROWS,
     MESH_SHAPE,
     TP_SIZE,
+    NARROW_SLAB_ROWS,
     WIDE_SLAB_ROWS,
     Qwen38MeshContract,
     fabric_config,
@@ -85,7 +86,11 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.embedding import ZERO_EMBEDDI
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import gdn_rows_scan as gdn_rows_scan_module
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import mtp_accept as mtp_accept_module
 from models.demos.blackhole.qwen38_flash_next.ttnn.model import GENERIC_HEAD_LAYERS, Qwen38TTNNGenericTraceKey
-from models.demos.blackhole.qwen38_flash_next.ttnn.sampling import SAMPLING_CANDIDATE_ROW_SHAPE, Qwen38CandidateRow
+from models.demos.blackhole.qwen38_flash_next.ttnn.sampling import (
+    SAMPLING_CANDIDATE_ROW_SHAPE,
+    Qwen38CandidateRow,
+    UniformStream,
+)
 
 # Device positions must stay below allocated_context (RoPE lookup, KV write). CONTEXT_LIMIT is the default build's;
 # a session derives its own from the chain's allocated context.
@@ -280,6 +285,7 @@ def mtp_capacity_admission(
     gdn_rows_scan: bool = False,
     slab_rows: int | None = None,
     wide_rows: int | None = None,
+    narrow_rows: int | None = None,
     vision_resident_bytes_per_bank: int = 0,
     vision_peak_activation_bytes_per_bank: int = 0,
 ) -> dict[str, Any]:
@@ -356,7 +362,7 @@ def mtp_capacity_admission(
     w01_per_bank = -(-(w01_bytes // BF4_TILE_BYTES) // RESIDENT_DRAM_BANKS) * BF4_TILE_BYTES
     w2_per_bank = -(-(w2_bytes // BF4_TILE_BYTES) // RESIDENT_DRAM_BANKS) * BF4_TILE_BYTES
     qsa_state = -(-Qwen38ResidentContext(allocated_context).qsa_generic_state_bytes // RESIDENT_DRAM_BANKS)
-    slab_form = sum(mtp_slab_form_bytes_per_bank(rows) for rows in (slab_rows, wide_rows) if rows is not None)
+    slab_form = sum(mtp_slab_form_bytes_per_bank(rows) for rows in (slab_rows, wide_rows, narrow_rows) if rows)
     extension = (MTP_LONG_CHUNK_EXTENSION_BYTES_PER_BANK if long_chunks else 0) + slab_form
     prefix_states = fold_prefix_states_bytes_per_bank(drafts) if gdn_rows_scan else 0
     remainders = {
@@ -446,12 +452,10 @@ LANES_TRACE_MEASURED_BYTES_PER_BANK = 7_400_000
 LANES_TRACES_BYTES_PER_BANK = (
     sum(LANES_TRACES_MEASURED_BYTES_PER_DEVICE) // RESIDENT_DRAM_BANKS + LANES_TRACE_MEASURED_BYTES_PER_BANK
 )
-LANE_KV_STAGINGS = 2  # ttnn/lanes.py KV_STAGINGS: the pagers' whole-lane KV slab pair
 # Per-bank device measurements of a 4 x 4 lane chain (k = 4) the model is checked against; the served extras are what a
 # served process carries beyond the timing tool's chain.
 LANES_MEASURED_VERIFY_STATE_BYTES_PER_BANK_4X4_32K = 297_300_000
 LANES_MEASURED_VERIFY_STATE_BYTES_PER_BANK_4X4_128K = 993_686_336
-LANES_MEASURED_PAGERS_BYTES_PER_BANK_128K = 85_000_000
 LANES_MEASURED_TRACES_BYTES_PER_BANK = 7_300_000
 LANES_MEASURED_FREE_AFTER_CAPTURES_BYTES_PER_BANK_4X4_128K = 456_988_928
 LANES_SERVED_EXTRAS_BYTES_PER_BANK = 100_444_352
@@ -489,24 +493,14 @@ def lanes_mtp_extra_bytes_per_device(allocated_context: int, rows: int, *, paged
     return mtp_layer_qsa + backbone_qsa_verify + gdn_rows + gdn_lane_constants + ple_rows + misc
 
 
-def lanes_pager_bytes_per_device(allocated_context: int, *, paged: bool = False) -> int:
-    """The two 1-lane pagers (the generic state's and the alignment layer's): their pack buffers and the whole-lane KV
-    staging pair each, from the family shapes.  ``paged``: no compressed pack and no KV staging (the pools hold them).
-    """
+def lanes_carry_bytes_per_device(lanes: int, *, paged: bool = False) -> int:
+    """What the lanes keep of their conversations beside their caches (``mtp_lanes.Qwen38TTNNLaneCarry``, one per lane): the
+    GDN layers' recurrent states and histories and the PLE history.  ``paged``: none."""
 
-    context = int(allocated_context)
-    compressed_rows = 0 if paged else context // 4 + 32
-    backbone = (
-        12 * compressed_rows * 128 * 2
-        + 36 * gdn_module.VALUE_HEADS_PER_DEVICE * gdn_module.HEAD_DIM * gdn_module.HEAD_DIM * 4
-        + 12 * 32 * 512 * 2
-        + 12 * 32 * 128 * 2
-        + 144 * gdn_module.QKV_WIDTH_PER_DEVICE * 2
-        + 9 * 4 * gdn_module.HIDDEN_SIZE_PER_DEVICE * 2
-    )
-    alignment = compressed_rows * 128 * 2 + 32 * 512 * 2 + 32 * 128 * 2
-    stagings = 0 if paged else 2 * LANE_KV_STAGINGS * context * 512 * 2
-    return backbone + alignment + stagings
+    recurrent = 36 * gdn_module.VALUE_HEADS_PER_DEVICE * gdn_module.HEAD_DIM * gdn_module.HEAD_DIM * 4
+    histories = 36 * CHUNK_ROWS * gdn_module.QKV_WIDTH_PER_DEVICE * 2
+    ple = 9 * 4 * gdn_module.HIDDEN_SIZE_PER_DEVICE * 2
+    return 0 if paged else int(lanes) * (recurrent + histories + ple)
 
 
 def lanes_fold_prefix_states_bytes_per_bank(total_rows: int, banks: int = RESIDENT_DRAM_BANKS) -> int:
@@ -531,14 +525,14 @@ def lanes_capacity_admission(
 
     The required side is MODELED: the lane states (``lanes`` x (the lane image + the MTP-lane extra) x the slope
     correction + the fixed part) over the banks, the verify MoE instances at ``B x R`` rows (the states remainder's
-    line), the two pagers, and the three lane traces (measured 2026-09-20), each with the growth margin; the free side
-    is the live allocator's reading (``free_bytes_per_bank``, ``largest_contiguous_bytes_free_per_bank``) less
+    line), the lanes' conversation carries, and the three lane traces (measured 2026-09-20), each with the growth margin;
+    the free side is the live allocator's reading (``free_bytes_per_bank``, ``largest_contiguous_bytes_free_per_bank``) less
     ``reserved_bytes_per_bank`` (what the chain still allocates after the reading: its traces), or the 2026-09-04 table
     without a device.  ``gdn_rows_scan`` (the verify-rows fold serving the lanes) adds the fold's prefix states at the
     lanes' row count (:func:`lanes_fold_prefix_states_bytes_per_bank`) to the states remainder.  The largest single
     lane tensor, the flat KV ``[1, 1, B x C + scratch, 512]`` of one QSA layer,
     must fit the largest contiguous block.  ``paged`` (the lanes run on the chain's shared pools, allocated before this
-    admission): no lane carries KV, compressed cache, import scratch or KV staging, so those terms and the flat-KV
+    admission): no lane carries KV, compressed cache, import scratch or a conversation, so those terms and the flat-KV
     contiguity requirement drop out.  The open measures the growth (states, traces) and refuses READY when it
     exceeds the required side: the estimate's margins are what the measurement is judged against."""
 
@@ -598,14 +592,14 @@ def lanes_capacity_admission(
     if paged:  # the KV import scratch (13 layers x 4,096 rows) is gone; the GDN lane rows qkv stay
         fixed_per_device -= 13 * 4096 * 512 * 2
     lane_states_per_device = lanes * per_lane_corrected + fixed_per_device
-    pagers_per_device = lanes_pager_bytes_per_device(context, paged=paged)
+    carries_per_device = lanes_carry_bytes_per_device(lanes, paged=paged)
     moe_states = (
         MTP_STATES_BEYOND_QSA_STATE_BYTES_PER_BANK_BY_MOE_ROWS[5]
         + (total_rows - 5) * LANES_MOE_ROWS_SLOPE_BYTES_PER_BANK
     )
     remainders = {
         "lane_states": -(-lane_states_per_device // RESIDENT_DRAM_BANKS),
-        "pagers": -(-pagers_per_device // RESIDENT_DRAM_BANKS),
+        "carries": -(-carries_per_device // RESIDENT_DRAM_BANKS),
         "moe_rows_instances": moe_states,
         "fold_prefix_states": lanes_fold_prefix_states_bytes_per_bank(total_rows) if gdn_rows_scan else 0,
         "traces": LANES_TRACES_BYTES_PER_BANK,
@@ -613,7 +607,7 @@ def lanes_capacity_admission(
     estimate = {
         "states": with_margin(
             remainders["lane_states"]
-            + remainders["pagers"]
+            + remainders["carries"]
             + remainders["moe_rows_instances"]
             + remainders["fold_prefix_states"]
         ),
@@ -1154,12 +1148,13 @@ class Qwen38ChatSession:
         between_chunks: Callable[[int, int], None] | None = None,
         event_rows: int | None = None,
         after_last_row: Callable[[], None] | None = None,
+        at_boundary: Callable[[int, tuple[int, int] | None], None] | None = None,
     ) -> Qwen38PrefillResult:
         """The chunk driver over ``token_ids`` from the committed position; its alignment steps are forced steps.
 
         Runs outside the loop guard: the seed and the hand-off synchronize and allocate. A stop at an event sync
         leaves the prompt committed up to the hand-off. ``following_token`` is the MTP layer's token at the last
-        prefilled position; ``between_chunks`` and ``event_rows`` are the lanes admission's hooks."""
+        prefilled position; ``between_chunks``, ``event_rows`` and ``at_boundary`` are the lanes admission's hooks."""
 
         forced = 0
         start = len(self.committed)
@@ -1183,6 +1178,8 @@ class Qwen38ChatSession:
             hooks["event_rows"] = event_rows
         if after_last_row is not None:
             hooks["after_last_row"] = after_last_row
+        if at_boundary is not None:
+            hooks["at_boundary"] = at_boundary
         result = self.chain.chunk_prefill(
             token_ids,
             start_position=start,
@@ -1305,7 +1302,7 @@ class Qwen38ChatSession:
             _refusal, before_verify_sampled = self.chain.sampling.device_acceptance_for(sampling)
             if before_verify_sampled is not None:
                 decide = None
-        record_rows = self.device_accept_dump is not None
+        record_rows = self.device_accept_dump is not None and self.mtp.pass_sampler is None
 
         def next_pending() -> int:
             # The model's next token after the last TAIL: read from the row (greedy), or sampled from the candidate row.
@@ -1448,6 +1445,7 @@ class Qwen38ChatSession:
                         self.ple_context,
                         before_verify_sampled=before_verify_sampled,
                         record_candidate_rows=record_rows,
+                        goes_on=goes_on,
                     )
                 elif decide is None:
                     record = self.chain.mtp_enter(pending, self.ple_context, goes_on=goes_on)
@@ -2372,6 +2370,7 @@ class Qwen38ChainMTP:
     # The device-decided sampled form (QWEN38_MTP_DEVICE_ACCEPT=1): head, accept program and tail in one trace, for
     # the sampled requests the device acceptance admits.
     device_accept: bool = False
+    pass_sampler: Any = None  # ``fused.sampled_rows.Constants`` where the sampled form is the whole, greedy-like body
     sampled_traces: mtp_v2.Qwen38TTNNMTPTraces | None = None  # verify_sampled, its draft; commit = traces'
     sampled_verify_output: mtp_v2.Qwen38TTNNVerifyOutput | None = None
     # Early rows read (needs the second command queue): the fused and device-decided pass loops read the verify lanes
@@ -2563,6 +2562,9 @@ class Qwen38TracedChain:
     # The slab of WIDE_SLAB_ROWS rows, run ahead of the slabs: an expert's weights are read once for four times the rows.
     wide_state: Any = None
     wide_trace_id: Any = None
+    # The slab of NARROW_SLAB_ROWS rows, on a server with lanes: a third of a slab's time for a short prompt or remainder.
+    narrow_state: Any = None
+    narrow_trace_id: Any = None
     l1_floor: Any = None  # keep_l1_gap's
     # The GDN state re-anchor the chunk trace was captured with (every chunk replay commits through it).
     chunk_gdn_step_anchor: bool = False
@@ -2590,8 +2592,9 @@ class Qwen38TracedChain:
     tail_writes_cq: int = 0
     # The prompt-end snapshot buffers, allocated before the warm pass.
     snapshot: Any = None
-    # The traced reset also seeded the chunk states: a prefill from position 0 need not (cleared by the first prefill).
-    chunk_states_reset: bool = False
+    # The position the chunk states already stand at: 0 after the traced reset, or where a lane's conversation goes on
+    # (``Qwen38LanesSession``).  A prefill from there need not seed them (cleared by the first prefill).
+    chunk_states_at: int | None = None
     # The greedy first token of a chunked prefill from its last row (``Qwen38TTNNTextModel.capture_first_token``), and the
     # tensors that trace keeps.
     first_token_trace_id: int | None = None
@@ -2699,6 +2702,9 @@ class Qwen38TracedChain:
         into the token row."""
 
         self._token_row_value = None
+        if self.mtp is not None:
+            self.write_mtp_next_token(None)
+            self.mtp.step_written = False
         ttnn._ttnn_execute_trace(self.mesh, self.first_token_trace_id, cq_id=0, blocking=False)
 
     def prove_ple_reads(self) -> None:
@@ -2927,7 +2933,7 @@ class Qwen38TracedChain:
 
         if self.request_traces is not None:
             self.built_target.model.replay_request_reset(self.state)
-            self.chunk_states_reset = True
+            self.chunk_states_at = 0
         else:
             self.built_target.model.reset_generic_state_inplace(self.state)
         if self.mtp is not None:
@@ -3009,6 +3015,8 @@ class Qwen38TracedChain:
             slab_trace_id=self.slab_trace_id,
             wide_state=self.wide_state,
             wide_trace_id=self.wide_trace_id,
+            narrow_state=self.narrow_state,
+            narrow_trace_id=self.narrow_trace_id,
             long_mtp=None if self.mtp is None else self.mtp.long_chunk_extension,
             **({} if event_rows is None else {"event_rows": event_rows}),
         )
@@ -3018,6 +3026,11 @@ class Qwen38TracedChain:
 
         if self.chunk_trace_id is not None:
             self._chunk_driver(lambda *_: None).look_up_ahead(token_ids)
+
+    def last_token_joins(self, count: int, position: int) -> bool:
+        """Whether the last of ``count`` tokens from ``position`` runs in the prefill passes of the ones before it."""
+
+        return self.chunk_trace_id is not None and self._chunk_driver(lambda *_: None).last_token_joins(count, position)
 
     def chunk_prefill(
         self,
@@ -3033,13 +3046,14 @@ class Qwen38TracedChain:
         positions=None,
         features=None,
         after_last_row: Callable[[], None] | None = None,
+        at_boundary: Callable[[int, tuple[int, int] | None], None] | None = None,
     ) -> Qwen38PrefillResult:
         """Run the chunk driver on this chain (not under the loop guard): alignment steps through ``forced_step``,
         the seed, chunk replays, the padded tail and the hand-off."""
 
         if self.chunk_trace_id is None:
             raise Qwen38ChatChainError("the chain was opened without the chunk trace")
-        chunk_states_reset, self.chunk_states_reset = self.chunk_states_reset and start_position == 0, False
+        chunk_states_reset, self.chunk_states_at = self.chunk_states_at == start_position, None
         return self._chunk_driver(forced_step, event_rows).run(
             token_ids,
             start_position=start_position,
@@ -3050,6 +3064,7 @@ class Qwen38TracedChain:
             features=features,
             chunk_states_reset=chunk_states_reset,
             after_last_row=after_last_row,
+            **({} if at_boundary is None else {"at_boundary": at_boundary}),
             **({} if between_chunks is None else {"between_chunks": between_chunks}),
         )
 
@@ -3127,9 +3142,9 @@ class Qwen38TracedChain:
         else:
             traces, verify_output = mtp.split_traces, mtp.split_verify_output
             head_output, decision = mtp.head_output, decide
-        # the device-decided form's draft pushes nothing; the split form pushes its head's row too
+        # the split device-decided form's draft pushes nothing; the split form pushes its head's row too
         pushes = (mtp.head_push if decide is not None else None, mtp.row_push)
-        if before_verify_sampled is not None:
+        if before_verify_sampled is not None and traces.whole is None:
             pushes = (None, None)
         for push in pushes:
             if push is not None:
@@ -3275,6 +3290,7 @@ class Qwen38TracedChain:
         mtp_gdn_anchor: str = "off",
         device_sampler: bool = False,
         slab_rows: int | None = None,
+        narrow_slab: bool = False,
         mtp_sampled: bool = False,
         mtp_device_accept: bool = False,
         mtp_ple_early: bool = False,
@@ -3386,6 +3402,7 @@ class Qwen38TracedChain:
         paging, pools, pools_owned = _open_pools(model, paging, pools)
         # The paged caches keep the composed slab, whose masks are sized for the default slab.
         wide = slab_rows == DEFAULT_SLAB_ROWS and paging is None and model.allocated_context >= WIDE_SLAB_ROWS
+        narrow = narrow_slab and slab_rows == DEFAULT_SLAB_ROWS and paging is None
         lm_head = model.model_io.lm_head
         mtp_components = None
         mtp_dram_bytes_per_bank: dict[str, int] = {}
@@ -3402,6 +3419,7 @@ class Qwen38TracedChain:
                 long_chunks=long_chunks,
                 slab_rows=slab_rows,
                 wide_rows=WIDE_SLAB_ROWS if wide else None,
+                narrow_rows=NARROW_SLAB_ROWS if narrow else None,
                 gdn_rows_scan=fused_module.enabled(gdn_rows_scan_module.NAME),
             )
             mtp_admission["verify_forms_captured"] = list(forms)
@@ -3444,7 +3462,11 @@ class Qwen38TracedChain:
         if wide:
             wide_state = model.allocate_chunk_state(state, rows=WIDE_SLAB_ROWS, base=chunk_state)
             model.reset_chunk_state_inplace(state, wide_state)
-        slab_forms = [form for form in (wide_state, slab_state) if form is not None]
+        narrow_state = None
+        if narrow:
+            narrow_state = model.allocate_chunk_state(state, rows=NARROW_SLAB_ROWS, base=chunk_state)
+            model.reset_chunk_state_inplace(state, narrow_state)
+        slab_forms = [form for form in (wide_state, slab_state, narrow_state) if form is not None]
         # The MTP states are allocated before any capture: every trace bakes their addresses in. With ``mtp_sampled``
         # the sampling extension is built first: the split verify's candidates epilogue uses its constants.
         chain_mtp = None
@@ -3506,6 +3528,12 @@ class Qwen38TracedChain:
                 "(QWEN38_MTP_DEVICE_ACCEPT decides both)"
             )
         accept_constants = None if device_acceptance is None else device_acceptance.constants
+        if getattr(device_acceptance, "whole", False):
+            if not mtp_v2.sampled_pass_serves(model, chain_mtp.verify):
+                raise Qwen38ChatChainError(
+                    "this chain's verify has no whole sampled pass: set QWEN38_MTP_DEVICE_ACCEPT=0 (the host decides)"
+                )
+            chain_mtp.pass_sampler = accept_constants
         # The snapshot buffers before any capture (the tracker's post-capture check sees no later allocation); with
         # MTP the alignment layer's generic state is a 49th layer of it.
         snapshot = model.allocate_generic_snapshot(
@@ -3715,6 +3743,33 @@ class Qwen38TracedChain:
             marker("before-chat-mtp-warm-pass")
             warm_fed = warm_positions  # positions the warm pass consumed so far
 
+            def warm_sampled_pass(target: Qwen38ChainMTP, tokens: list[int], residue: int):
+                """The whole sampled pass; its decision must be the host's on the candidates it read."""
+
+                sampled, pages = fused_module.sampled_rows, []
+                stream = UniformStream(residue)
+                target.pass_sampler.write_state(stream.state)
+                output = mtp_v2.forward_verify(
+                    model,
+                    target.verify,
+                    state,
+                    catch_up=False,
+                    sampler=target.pass_sampler,
+                    candidates_observer=lambda t: pages.extend(
+                        ttnn.to_torch(one)[0, 0].long() for one in ttnn.get_device_tensors(t)
+                    ),
+                )
+                synchronize()
+                draws = [stream.next_bits() for _ in tokens]
+                policy, table = target.pass_sampler.resident, sampled.weight_table(target.pass_sampler.temperature)
+                expected = sampled.decide(pages, tokens[1:], policy, table, draws).statistics()
+                actual = mtp_v2.read_accept_statistics(target.verify).row
+                if list(actual) != expected.tolist():
+                    raise Qwen38ChatChainError(
+                        f"MTP warm round {residue}: the sampled pass decided {list(actual)}, the host {expected.tolist()}"
+                    )
+                return output
+
             def warm_mtp_chain(target: Qwen38ChainMTP) -> None:
                 """Warm every captured form at every position residue, so no capture meets an uncompiled program."""
 
@@ -3745,11 +3800,16 @@ class Qwen38TracedChain:
                     mtp_v2.enter_verify_mode(model, state, target.verify, position=position, ple_context=ple_context)
                     warm_tokens_pass = [resolved] + [MTP_BOOTSTRAP_DRAFT_TOKEN] * target.drafts
                     mtp_v2.write_verify_inputs(
-                        model, target.verify, warm_tokens_pass, pulled=warm_form == "fused"
+                        model,
+                        target.verify,
+                        warm_tokens_pass,
+                        pulled=warm_form == "fused" or (warm_form == "sampled" and target.pass_sampler is not None),
                     )
                     head = None
                     if warm_form == "fused":
                         output = mtp_v2.forward_verify(model, target.verify, state, catch_up=False)
+                    elif warm_form == "sampled" and target.pass_sampler is not None:
+                        output = warm_sampled_pass(target, warm_tokens_pass, residue)
                     elif warm_form == "sampled":
                         # The device-decided form under the warm policy; its statistics row must equal the host
                         # reference bitwise.
@@ -3854,7 +3914,24 @@ class Qwen38TracedChain:
 
             warm_hand_off(hand_off)
 
-        first_token = chain_mtp is None and bool(slab_forms)
+        # With MTP only a server with lanes takes the first token there (one user's prompt end is also its snapshot).
+        first_token = (chain_mtp is None or narrow) and bool(slab_forms)
+
+        def mtp_row_of_first_token(own_row: Any) -> None:
+            rope, qsa_position = model.decode_position_inputs(state)
+            mtp_v2.forward_mtp_step_row(
+                model,
+                chain_mtp.alignment,
+                chain_mtp.step_inputs,
+                state.last_row,
+                own_row,
+                rope=rope,
+                qsa_position=qsa_position,
+            )
+            qsa_position.deallocate()
+            rope.deallocate()
+
+        after_first_token = None if chain_mtp is None else mtp_row_of_first_token
         lanes_l1 = fused_module.transient_l1.live(
             mesh
         )  # laid out, it keeps such a gap itself, over addresses that must stay free
@@ -3887,7 +3964,7 @@ class Qwen38TracedChain:
                 # are eager programs, compiled here; the next warm block resets the generic state this leaves behind.
                 warm_padded_hand_off(warm_state, warm_state.rows - 5, slab_extension)
             if first_token:
-                candidates, own_row = model.first_token(state, token_row_io)
+                candidates, own_row = model.first_token(state, token_row_io, after_first_token)
                 for tensor in (candidates.local_indices, candidates.local_values, own_row):
                     ttnn.deallocate(tensor)
                 synchronize()
@@ -4181,6 +4258,18 @@ class Qwen38TracedChain:
                 )
                 synchronize()
                 marker("after-chat-wide-slab-capture")
+            if narrow_state is not None:
+                chain.narrow_state = narrow_state
+                chain.narrow_trace_id = model.capture_prefill_chunk(
+                    narrow_state,
+                    state,
+                    guard=lambda label: resident_decode.forbid_trace_body_host_io_and_sync(phase=f"chat narrow {label}"),
+                    cq_id=0,
+                    mtp=None if chain_mtp is None else chain_mtp.long_chunk_extension,
+                    split=True,
+                )
+                synchronize()
+                marker("after-chat-narrow-slab-capture")
             marker("before-chat-request-captures")
             model.capture_request_traces(
                 state,
@@ -4195,6 +4284,7 @@ class Qwen38TracedChain:
                     state,
                     token_row_io,
                     guard=lambda label: resident_decode.forbid_trace_body_host_io_and_sync(phase=f"chat {label}"),
+                    then=after_first_token,
                 )
             synchronize()
             marker("after-chat-request-captures")
@@ -4288,17 +4378,28 @@ class Qwen38TracedChain:
             if target.device_accept:
                 # The device-decided sampled form: one trace (head, accept program, tail) and the draft on its row.
                 capture_started_ns = clock_ns()
-                verify_sampled, sampled_verify_output = mtp_v2.capture_verify_sampled(
-                    model, target.verify, state, accept_constants, catch_up=False, guard=guard, cq_id=0
-                )
+                sampled_opening, push = None, None
+                if target.pass_sampler is not None:
+                    push = target.row_push
+                    sampled_opening, verify_sampled, sampled_verify_output = mtp_v2.capture_verify_opened(
+                        model, target.verify, state, guard=guard, cq_id=0, sampler=target.pass_sampler
+                    )
+                else:
+                    verify_sampled, sampled_verify_output = mtp_v2.capture_verify_sampled(
+                        model, target.verify, state, accept_constants, catch_up=False, guard=guard, cq_id=0
+                    )
                 target.capture_ms["verify_sampled"] = (clock_ns() - capture_started_ns) / 1e6
                 capture_started_ns = clock_ns()
                 sampled_draft = mtp_v2.capture_draft(
-                    model, target.verify, target.draft, state, sampled_verify_output, guard=guard, cq_id=0
+                    model, target.verify, target.draft, state, sampled_verify_output, guard=guard, cq_id=0, push=push
                 )
                 target.capture_ms["sampled_draft"] = (clock_ns() - capture_started_ns) / 1e6
                 target.sampled_traces = mtp_v2.Qwen38TTNNMTPTraces(
-                    verify_first=None, draft=sampled_draft, commit=commit, verify_sampled=verify_sampled
+                    verify_first=None,
+                    draft=sampled_draft,
+                    commit=commit,
+                    verify_sampled=verify_sampled,
+                    verify_opening=sampled_opening,
                 )
                 target.sampled_verify_output = sampled_verify_output
                 acknowledge_corruptible(sampled_verify_output.readback)
@@ -4389,7 +4490,13 @@ class Qwen38TracedChain:
             + self.greedy_tail_trace_ids
             + [
                 trace_id
-                for form in (self.chunk_trace_id, self.long_chunk_trace_id, self.slab_trace_id, self.wide_trace_id)
+                for form in (
+                    self.chunk_trace_id,
+                    self.long_chunk_trace_id,
+                    self.slab_trace_id,
+                    self.wide_trace_id,
+                    self.narrow_trace_id,
+                )
                 for trace_id in (form if isinstance(form, tuple) else (form,))
                 if trace_id is not None
             ]
@@ -4433,7 +4540,7 @@ class Qwen38TracedChain:
         self.chunk_trace_id = None
         self.long_chunk_trace_id = None
         self.slab_trace_id = None
-        self.wide_trace_id = None
+        self.wide_trace_id = self.narrow_trace_id = None
         self.built_target.model.request_traces = None
         self.first_token_trace_id = self.first_token_outputs = None
         if self.mtp is not None:
@@ -4468,6 +4575,9 @@ class Qwen38TracedChain:
         if self.wide_state is not None:
             self.built_target.model.release_chunk_state(self.wide_state)
             self.wide_state = None
+        if self.narrow_state is not None:
+            self.built_target.model.release_chunk_state(self.narrow_state)
+            self.narrow_state = None
         if self.slab_state is not None:  # before the 32-row state whose histories it shares
             self.built_target.model.release_chunk_state(self.slab_state)
             self.slab_state = None
@@ -4521,6 +4631,7 @@ def construct_chain(
     mtp_gdn_anchor: str = "off",
     device_sampler: bool = False,
     slab_rows: int | None = None,
+    narrow_slab: bool = False,
     mtp_sampled: bool = False,
     mtp_device_accept: bool = False,
     mtp_ple_early: bool = False,
@@ -4546,6 +4657,7 @@ def construct_chain(
         mtp_gdn_anchor=mtp_gdn_anchor,
         device_sampler=device_sampler,
         slab_rows=slab_rows,
+        narrow_slab=narrow_slab,
         mtp_sampled=mtp_sampled,
         mtp_device_accept=mtp_device_accept,
         mtp_ple_early=mtp_ple_early,

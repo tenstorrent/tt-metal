@@ -829,7 +829,7 @@ def _one_user_solve(model, state, layers, alignment, rows: int) -> Any:
     ]
     if os.environ.get(ROWS_LANES_ENV, "1") == "0" or not all(solves) or not all(a.rows_lanes_serve(own, rows) for a, own in qsa):
         return None
-    if not fused_kernels.lane_ccl.prepare(mesh, fused_kernels.transient_l1.group(mesh)):
+    if not fused_kernels.lane_ccl.prepare(mesh, fused_kernels.transient_l1.group(mesh), rows=rows):
         return None
     solve = fused_kernels.gdn_rows_solve.lane_resources(mesh, 1)
     fused_kernels.expert_rows.Prediction.prepare(mesh, solve.idle)
@@ -1906,11 +1906,13 @@ def _release_rows(hidden) -> None:
         _deallocate(hidden)
 
 
-def _span_head(model, verify: Qwen38TTNNVerifyState, final_mixer, rows: int, held=None, holding=None, blocks: int = 0) -> Any:
+def _span_head(
+    model, verify: Qwen38TTNNVerifyState, final_mixer, rows: int, held=None, holding=None, blocks: int = 0, top=None
+) -> Any:
     """The LM head on ``rows`` rows beside ``final_mixer``'s read (``fused.lanes_head``), whose maxima ``greedy_rows`` takes:
     ``span -> (consumer, maxima)``, or None where it runs by itself. ``held``: the ``lanes_head.Held`` it finds in L1;
     ``holding``: the list that takes the one it leaves there, ``blocks`` in all, allocated when the program is built; what
-    is in the list it finds and extends."""
+    is in the list it finds and extends. ``top``: every row's ``top`` largest logits in place of its maximum."""
 
     if verify.solve is None or verify.alignment.first_embedding is None or final_mixer.span_read is None:
         return None
@@ -1925,7 +1927,7 @@ def _span_head(model, verify: Qwen38TTNNVerifyState, final_mixer, rows: int, hel
             holding[:] = [lanes_head.Held.allocate(span, blocks, *holding)]
         found = holding[-1] if fill else held
         depth = lanes_head.DEPTH if found is None else HELD_HEAD_DEPTH
-        return lanes_head.consumer(span, weight, rows, found, fill=fill, depth=depth)
+        return lanes_head.consumer(span, weight, rows, found, fill=fill, depth=depth, top=top)
 
     return head
 
@@ -2380,6 +2382,8 @@ def forward_verify(
     observer: Callable[[str], Any] | None = None,
     hidden_observer: Callable[[Any], Any] | None = None,
     opening: Qwen38TTNNVerifyOpening | None = None,
+    sampler: Any = None,
+    candidates_observer: Callable[[Any], Any] | None = None,
 ) -> Qwen38TTNNVerifyOutput:
     """One verify pass at the device position: fixed op sequence, fixed shapes, no host ints, no host I/O.
 
@@ -2387,6 +2391,9 @@ def forward_verify(
     :func:`seed_verify_state_inplace` uses ``catch_up=False``. ``P <- P + a + 1`` is the last op. Any failure poisons
     the model owner (the in-place state cannot be rolled back). ``observer`` / ``hidden_observer`` are eager only.
     ``opening``: this pass's :func:`forward_verify_opening`, already run; the body continues at the PLE layer.
+    ``sampler`` (``fused.sampled_rows.Constants``): a sampled request's pass; the rows' ids are the accepted drafts and the
+    token drawn behind them, and ``verify.split.statistics`` takes the decision's numbers. ``candidates_observer`` sees the
+    rows' largest logits it decides on (eager only).
     """
 
     _validate_verify_state(model, verify)
@@ -2417,7 +2424,10 @@ def forward_verify(
         head = None
         if hidden_observer is None:
             again = dict(holding=holding, blocks=ALIGNMENT_HELD_BLOCKS) if verify.alignment is not None else {}
-            head = _span_head(model, verify, model.final_mixer, verify.rows, **again)
+            top = None if sampler is None else fused_kernels.sampled_rows.TOP
+            head = _span_head(model, verify, model.final_mixer, verify.rows, top=top, **again)
+        if sampler is not None and head is None:
+            raise RuntimeError("a sampled pass takes its candidates from the head beside the final mixer (sampled_pass_serves)")
         selectors, rope, qsa_verify = opening.selectors, opening.rope, opening.qsa_verify
         residual, residual_owner, hidden = _forward_backbone_verify(
             model,
@@ -2434,7 +2444,20 @@ def forward_verify(
         )
         if hidden_observer is not None:
             hidden_observer(hidden)
-        head = _greedy_head(model, verify, hidden, rows=verify.rows, drafts=verify.draft_lanes)
+        if sampler is None:
+            head = _greedy_head(model, verify, hidden, rows=verify.rows, drafts=verify.draft_lanes)
+        else:
+            if candidates_observer is not None:
+                candidates_observer(hidden.maxima)
+            head = fused_kernels.sampled_rows.sampled_rows(
+                model.mesh_device,
+                hidden.maxima,
+                sampler,
+                drafts=verify.draft_lanes,
+                table=_decode_table(model),
+                statistics=verify.split.statistics,
+            )
+            _deallocate(hidden.maxima)
         predicted_rows = None
         if head is not None:
             argmax_lanes, predicted_rows = head.lanes, head.embedding
@@ -2507,6 +2530,21 @@ def forward_verify(
         model._mark_poisoned("forward_verify", processed_layers, error)
 
 
+def sampled_pass_serves(model: Qwen38TTNNTextModel, verify: Qwen38TTNNVerifyState) -> bool:
+    """Whether :func:`forward_verify` runs a sampled request's pass (``sampler``): its head runs beside the final mixer and
+    the program that decides serves these rows."""
+
+    return (
+        verify.split is not None
+        and verify.alignment is not None
+        and _decode_table(model) is not None
+        and _verify_spans(model, model.layers[0], verify)
+        and _span_head(model, verify, model.final_mixer, verify.rows) is not None
+        and fused_kernels.sampled_rows.serves(model.mesh_device, verify.rows)
+        and fused_kernels.draft_glue.serves()
+    )
+
+
 def _release_pass_inputs(*inputs) -> None:
     for value in inputs:
         if value is not None:
@@ -2564,9 +2602,10 @@ def capture_verify_opened(
     *,
     guard: Callable[[str], AbstractContextManager[Any]],
     cq_id: int = 0,
+    sampler: Any = None,
 ) -> tuple[int, int, Qwen38TTNNVerifyOutput]:
     """:func:`capture_verify` (``catch_up`` False) as two traces, the pass's opening and its rest; returns both ids and the
-    output.  No other trace's body may run between the two: the opening's tensors live in transient buffers."""
+    output. ``sampler``: a sampled request's pass (:func:`forward_verify`).  No other trace's body may run between the two: the opening's tensors live in transient buffers."""
 
     with corruptible_allocation_scope(model.mesh_device):
 
@@ -2578,7 +2617,7 @@ def capture_verify_opened(
 
         def _body():
             with guard("verify capture after its opening"):
-                return forward_verify(model, verify, state, catch_up=False, opening=opening)
+                return forward_verify(model, verify, state, catch_up=False, opening=opening, sampler=sampler)
 
         trace_id, output = _capture_trace(model.mesh_device, cq_id, _body)
     return opening_id, trace_id, output
@@ -3988,7 +4027,8 @@ class Qwen38TTNNMTPTraces:
     ``commit`` (``draft -> commit -> verify_first``) is set.
 
     ``draft_history`` is the history derivation captured on its own (the two-command-queue form's fence point).
-    ``verify_opening`` runs in front of ``verify_first`` when that was captured without its layers before the PLE.
+    ``verify_opening`` runs in front of ``verify_first``, or of a ``verify_sampled`` that is the same body
+    (:func:`forward_verify` with its ``sampler``), when that was captured without its layers before the PLE.
     ``verify_head`` / ``verify_tail`` or ``verify_sampled`` replace ``verify_first`` and need the commit form. One
     object holds one verify form (``form``)."""
 
@@ -4003,8 +4043,8 @@ class Qwen38TTNNMTPTraces:
     verify_opening: int | None = None
 
     def __post_init__(self) -> None:
-        if self.verify_opening is not None and (self.verify_first is None or self.commit is None):
-            raise ValueError("a verify opening belongs to the fused verify of the commit form")
+        if self.verify_opening is not None and (self.verify_head is not None or self.commit is None):
+            raise ValueError("a verify opening belongs to a whole verify body of the commit form")
         if (self.verify_catch_up is None) == (self.commit is None):
             raise ValueError("exactly one of verify_catch_up / commit must be captured")
         if (self.verify_head is None) != (self.verify_tail is None):
@@ -4033,6 +4073,12 @@ class Qwen38TTNNMTPTraces:
     @property
     def device_sampled(self) -> bool:
         return self.verify_sampled is not None
+
+    @property
+    def whole(self) -> int | None:
+        """The verify body that is launched as one, with its opening in front of it: greedy or sampled."""
+
+        return self.verify_sampled if self.verify_opening is not None and self.device_sampled else self.verify_first
 
     @property
     def form(self) -> str:
@@ -4245,10 +4291,12 @@ class Qwen38TTNNMTPChain:
             raise TypeError("decide must be a callable")
         if early_reader is not None and not isinstance(early_reader, Qwen38TTNNEarlyRowsReader):
             raise TypeError("early_reader must be a Qwen38TTNNEarlyRowsReader")
-        if (head_push is not None and not traces.split) or (row_push is not None and traces.device_sampled):
-            raise ValueError("the pushed head row belongs to the split form's traces, the pass row not to the sampled one's")
+        if (head_push is not None and not traces.split) or (
+            row_push is not None and traces.device_sampled and traces.whole is None
+        ):
+            raise ValueError("the pushed head row belongs to the split form's traces, the pass row to a whole body's or its tail's")
         self.head_push, self.row_push = head_push, row_push
-        self._pulled = traces.form == "fused"  # the body that takes its n-gram rows itself (``verify.ple_rows.host_rows``)
+        self._pulled = traces.whole is not None  # the body that takes its n-gram rows itself (``verify.ple_rows.host_rows``)
         self.early_reader = early_reader
         ahead = early_reader is not None and enqueue is not None and commit_queue is None
         self.goes_on = goes_on if ahead and traces.verify_opening is not None else None
@@ -4321,7 +4369,7 @@ class Qwen38TTNNMTPChain:
             write_verify_ple_rows, upload=self.early_reader.write_ple_rows, validate=False, pulled=self._pulled
         )
         self._timed(segments, "ple_rows_late", lambda: write(self.model, self.verify, tokens, early=early_rows))
-        self._timed(segments, "verify_enqueue", lambda: self.enqueue(self.traces.verify_first))
+        self._timed(segments, "verify_enqueue", lambda: self.enqueue(self.traces.whole))
         self.early_reader.verify_launched()
         self._launch_draft(segments)
         self._ahead = tokens
@@ -4331,6 +4379,8 @@ class Qwen38TTNNMTPChain:
         decision = None
         early_reader = self.early_reader
         if self.traces.device_sampled:
+            if self.traces.verify_opening is not None:
+                self._timed(segments, f"opening_{form}", lambda: launch(self.traces.verify_opening))
             # The device decides: the hook writes the pass's uniforms, one launch runs the head, the accept program
             # and the tail; no host stop, no decision writes (the program wrote the split's buffers).
             if self.before_verify_sampled is not None:

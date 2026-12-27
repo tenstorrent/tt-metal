@@ -25,7 +25,6 @@ constexpr auto cache_args = TensorAccessorArgs<position_args.next_compile_time_a
 constexpr uint32_t SETUP_TRID = 1, CHUNK_TRID = 2;  // chunk i: CHUNK_TRID + i
 constexpr uint32_t OWN_IDS = CHUNK_BLOCKS, ID_BYTES = OWN_IDS * 4;
 constexpr uint32_t owner_arg = 6;
-constexpr uint32_t BOTH = MASKED | (MASKED << 16);
 
 FORCE_INLINE volatile tt_l1_ptr uint32_t* words(uint32_t addr) {
     return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(addr);

@@ -820,7 +820,7 @@ class Qwen38TTNNMTPInput:
         self._validate_input(input_embedding_rows, label="embedding rows", shape=embedding_shape)
         self._validate_input(hidden_residual_rows, label="hidden residual rows", shape=residual_shape)
         if mtp_mix.admits(self.weights.fused, rows, valid_rows, lanes):
-            return self.weights.fused(input_embedding_rows, hidden_residual_rows, lanes=lanes)
+            return self.weights.fused(input_embedding_rows, hidden_residual_rows, lanes=lanes, valid_rows=valid_rows)
         dram = ttnn.DRAM_MEMORY_CONFIG
 
         normalized_embedding = self._normalize(

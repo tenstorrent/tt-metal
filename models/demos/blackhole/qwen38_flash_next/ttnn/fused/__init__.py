@@ -72,6 +72,7 @@ from . import lane_ccl  # after gr_fold: the lanes pass's collectives on its lin
 from . import vocab_argmax
 from . import row_linear
 from . import lane_history
+from . import lane_move  # the state of a request between the prefill chain and a lane (registers nothing)
 from . import lane_ids
 from . import gdn_lanes  # after gdn_step: the lanes' rows solved together
 from . import gdn_core  # after gdn_in, gdn_out and gdn_step: the S2 half program composes their phases
@@ -85,6 +86,7 @@ from . import draft_glue
 from . import host_rows  # after gr_fold, whose line of devices it goes along
 from . import greedy_rows  # after row_ccl, whose slots it uses
 from . import gr_span  # after row_ccl and gdn_in: the verify's layer-half boundaries on row_ccl's core
+from . import sampled_rows  # after greedy_rows and lanes_head: a sampled pass's rows end in it
 from . import ple_rows  # after gr_span: the verify's PLE injection on its workers
 from . import lanes_ahead  # after expert_rows and gdn_rows_solve: their inputs, read in gr_span's program
 
@@ -133,6 +135,7 @@ __all__ = [
     "resolve",
     "router_tail",
     "row_ccl",
+    "sampled_rows",
     "sampler_tail",
     "shared_expert",
     "AdmittedStep",

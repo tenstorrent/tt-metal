@@ -4,7 +4,7 @@
 """``gr_span``: from one half's local block partial to the next half's gathered input rows, as ONE program: the row
 reduce-scatter, the gated-residual write of that half, the gated-residual read of the next one, and the gather of its
 output (four programs otherwise), for the MTP verify's four rows (and the draft's one, which runs
-as four) or two users' eight.
+as four), two users' eight or four users' sixteen.
 
 The residual is split over 20 workers by local hidden tile column, not by weight column: worker j holds tile column j of
 the four branches, so the write, the statistics, the normalization, its K tiles of the down projection, its N tiles of
@@ -50,7 +50,8 @@ T16, T32, T8 = 2048, 4096, 1088
 SEMAPHORES = 4
 CB_W = 3  # kernels/gr_span.h
 SEM_FLAG, SEM_START = 0, 1  # on the consumer's cores: the rows are in the stage; the weights here have landed
-SPAN_ROWS = (ROWS, 2 * ROWS)  # one user's rows and two users'
+LINKS = {ROWS: (row_ccl.LINK,), 2 * ROWS: (row_ccl.LINK,), 4 * ROWS: (0, 1)}  # the fabric links of the hub's exchanges
+SPAN_ROWS = (ROWS, 2 * ROWS, 4 * ROWS)  # one user's rows, two users' and four users'
 
 
 def _buffers(rows: int) -> tuple[dict, dict, dict]:
@@ -58,6 +59,7 @@ def _buffers(rows: int) -> tuple[dict, dict, dict]:
     (first on workers and hub alike), the workers' and the hub's."""
 
     s16, s32, recip = rows * 64, rows * 128, rows * BRANCHES * 4
+    stat_tiles = -(-recip // 128)  # gr_span.h STAT_TILES
     land = {0: (FP32, recip, 1), 1: (BF16, s16, RANK_TILES, rows), 2: (FP32, s32, WORKERS, rows)}
     workers = {
         3: (BF8, T8, WEIGHT_TILES),
@@ -84,9 +86,9 @@ def _buffers(rows: int) -> tuple[dict, dict, dict]:
     }
     hub = {
         3: (BF16, row_ccl.slot_bytes(rows), TP_SIZE),
-        4: (FP32, T32, TP_SIZE),
+        4: (FP32, T32, TP_SIZE * stat_tiles),
         5: (BF16, T16, 2),
-        6: (FP32, T32, 1),
+        6: (FP32, T32, stat_tiles),
     }
     return land, workers, hub
 
@@ -145,7 +147,9 @@ class Resources:
             row_ccl.prepare(mesh, rows)
             self._slots, self.packed = None, row_ccl.packed_partial(mesh)
         else:  # landing slots, counters and packed partial of its own: row_ccl's hold a verify's rows
-            self._slots = row_ccl._new_family(mesh, rows, transient_l1.group(mesh))
+            grid = mesh.compute_with_storage_grid_size()
+            everywhere = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))])
+            self._slots = row_ccl._new_family(mesh, rows, transient_l1.group(mesh), everywhere)
             self.packed = fp.allocate(
                 (1, 1, TP_SIZE, row_ccl.slot_bytes(rows) // 2),
                 BF16,
@@ -207,6 +211,12 @@ class Resources:
         """:meth:`reserve_preload`'s region, reserved before."""
 
         return self._preload.tensor
+
+    @property
+    def spare(self):
+        """The lanes' landing slots as a tensor on every core of the grid: free for others on all but the hub."""
+
+        return None if self._slots is None else self.slots.slots
 
     def pack_in_l1(self) -> None:
         """One user's partials between a half and its boundary program lie in the hub's own L1 while the mesh's
@@ -407,7 +417,9 @@ def program(
     hub_ct += [a for t in (partial, res.constants, target) for a in fp.accessor_args(t)]
     hub_core = ttnn.CoreCoord(*res.hub)
     hub_sized = dict(
-        defines=sized["defines"] + [("GR_SPAN_FOLLOWED", "1")] * (consumer is not None and consumer.follows)
+        defines=sized["defines"]
+        + [("GR_SPAN_LINKS", str(len(LINKS[rows])))]
+        + [("GR_SPAN_FOLLOWED", "1")] * (consumer is not None and consumer.follows)
     )
 
     def kernels(rank, backward, forward):
@@ -439,7 +451,7 @@ def program(
                 k.defines = list(k.defines) + [("GR_SPAN_STAMPS", str(res.stamps.buffer_address()))]
             return built
 
-    return row_ccl.line_program(mesh, res.line, kernels, cbs, semaphores, hub_core)
+    return row_ccl.line_program(mesh, res.line, kernels, cbs, semaphores, hub_core, LINKS[rows])
 
 
 def gr_span(
@@ -471,8 +483,8 @@ def gr_span(
     out = None
     if out_memory_config is not None:
         out_rows = res.rows if out_rows is None else out_rows
-        if out_rows not in (1, 2, res.rows, fp.TILE):
-            raise ValueError(f"{NAME} writes {res.rows} rows into 1, 2, {res.rows} or {fp.TILE} rows, got {out_rows}")
+        if not 1 <= out_rows <= res.rows and out_rows != fp.TILE:
+            raise ValueError(f"{NAME} writes {res.rows} rows into 1..{res.rows} or {fp.TILE} rows, got {out_rows}")
         out = fp.allocate(
             (1, 1, out_rows, HIDDEN if gathered else LOCAL), BF16, ttnn.TILE_LAYOUT, mesh, out_memory_config
         )
@@ -520,7 +532,13 @@ def wanted() -> bool:
 
 
 def lanes_wanted() -> bool:
-    return os.environ.get(LANES_ENV, "") == "1"
+    return os.environ.get(LANES_ENV, "") not in ("", "0")
+
+
+def lane_rows() -> int:
+    """The rows of the lanes' largest pass: two users' eight, or four users' sixteen (LANES_ENV = 4)."""
+
+    return 16 if os.environ.get(LANES_ENV, "") == "4" else 8
 
 
 def serves(mesh, rows: int) -> bool:

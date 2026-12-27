@@ -101,17 +101,4 @@ constexpr uint32_t face_element(uint32_t row, uint32_t col) {
     return ((row >> 4) * 2 + (col >> 4)) * 256 + (row & 15) * 16 + (col & 15);
 }
 
-// Sum of squares of row `row` over `tiles` consecutive bf16 tiles at `l1`.
-inline float row_sum_squares_bf16(uint32_t l1, uint32_t tiles, uint32_t row) {
-    const volatile uint16_t* elements = reinterpret_cast<const volatile uint16_t*>(l1);
-    float sum = 0.0f;
-    for (uint32_t t = 0; t < tiles; ++t) {
-        for (uint32_t c = 0; c < 32; ++c) {
-            const float x = from_bf16(elements[t * 1024 + face_element(row, c)]);
-            sum += x * x;
-        }
-    }
-    return sum;
-}
-
 }  // namespace gdn_scalar

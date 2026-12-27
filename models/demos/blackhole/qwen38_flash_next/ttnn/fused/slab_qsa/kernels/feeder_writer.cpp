@@ -46,9 +46,11 @@ void kernel_main() {
                 return noc_index == 0 ? get_noc_multicast_addr(x0, y0, x1, y1, addr)
                                       : get_noc_multicast_addr(x1, y1, x0, y0, addr);
             };
+            // The chunk's bursts and its mark are linked: one path, reserved once.  Reserving it for every burst took
+            // twice as long as the bursts.  The rectangle before has acknowledged both (settle.h).
             noc_async_write_barrier();
-            noc_async_write_multicast(src, rect(dst), KV_TILES * tile_bytes, n);
-            noc_async_write_barrier();
+            noc_async_write_multicast(src, rect(dst), KV_TILES * tile_bytes, n, /*linked=*/true);
+            noc_async_writes_flushed();
             noc_semaphore_set_multicast(sem, rect(sem), n);
         }
         // The next feeder's multicast must not meet this one in the NoC (settle.h): acknowledged, not only sent.

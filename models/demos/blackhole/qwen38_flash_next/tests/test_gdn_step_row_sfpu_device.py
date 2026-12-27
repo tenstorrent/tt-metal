@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 """gdn_step with the row-only SFPU ops (QWEN38_GDN_STEP_ROW_SFPU, default on) against the whole-tile ops on the same
-inputs: gated output, new state and the newest ring slot bitwise equal on every die, for one lane in the slice forms
+inputs: gated output, new state and the newest ring slot bitwise equal on every chip, for one lane in the slice forms
 (one and three DST sections, the model's state) and one, two and five lanes in the tile form; then both forms' traced
 µs per call for one lane."""
 
@@ -18,7 +18,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import MESH_SHAPE
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import gdn_step as gs
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 
-pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-die mesh")
+pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh")
 
 DIES = MESH_SHAPE[1]
 CALLS, REPLAYS = 32, 5

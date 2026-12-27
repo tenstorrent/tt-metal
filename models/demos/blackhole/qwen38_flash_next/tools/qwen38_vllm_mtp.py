@@ -585,29 +585,19 @@ class Qwen38VLLMMTPLanesDriver:
         self.writes = True
 
     def _import_chain_state(self, lane: int, position: int, ple_context: Any) -> None:
-        """The lanes session's eviction and import (``Qwen38LanesSession.admit`` after its prefill) on the state the chain
-        holds now."""
+        """The lanes session's import (``Qwen38LanesSession.admit`` after its prefill) of the state the chain holds now."""
 
         import ttnn
-        from models.demos.blackhole.qwen38_flash_next.ttnn import gdn as gdn_module
         from models.demos.blackhole.qwen38_flash_next.ttnn import mtp_lanes
 
         device = self.device
-        device.backbone_pager.evict(0, device.backbone_pool.slots[0])
-        device.alignment_pager.evict(0, device.alignment_pool.slots[0])
-        gdn_layers = sum(1 for layer in device.model.layers if isinstance(layer.attention, gdn_module.Qwen38TTNNGDN))
         mtp_lanes.import_lane_state(
             device.model,
             device.verify,
             lane,
+            **device.chain_states(),
             position=position,
             ple_context=ple_context,
-            gdn_phases=[position % gdn_module.CONV_KERNEL_SIZE] * gdn_layers,
-            backbone_slot=device.backbone_pool.slots[0],
-            backbone_pager=device.backbone_pager,
-            alignment_slot=device.alignment_pool.slots[0],
-            alignment_pager=device.alignment_pager,
-            rope_shift=0,
         )
         ttnn.synchronize_device(device.mesh)
 

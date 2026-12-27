@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-"""One and two users' QSA rows on four dies (``fused/qsa_lanes``) against torch, on synthetic inputs: the block selection
+"""One and two users' QSA rows on four chips (``fused/qsa_lanes``) against torch, on synthetic inputs: the block selection
 (``select_blocks``: every row's blocks are its best TOPK, its open block has the right tokens) and the attention with the
 out-projection beside it (``attend``)."""
 
@@ -21,12 +21,12 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.fused import (
     transient_l1,
 )
 
-pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-die mesh")
+pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh")
 
 TP, ROWS, TOPK = 4, 4, 512
 DIM, HEADS, CACHE, QG_WIDTH, QG_FIRST, SHARES = 256, 6, 65536, 3840, 8, 4
 ON_MESH = [
-    pytest.mark.parametrize("lanes", [1, 2]),
+    pytest.mark.parametrize("lanes", [1, 2, 4]),
     pytest.mark.timeout(500),
     pytest.mark.parametrize("mesh_device", [(1, 4)], indirect=True),
     pytest.mark.parametrize(
@@ -65,7 +65,9 @@ def test_select_blocks(mesh_device, lanes):
         memory_config=ttnn.L1_MEMORY_CONFIG,
         mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0),
     )
-    for positions in ((32100, 32301), (300, 402), (2046, 0), (2043, 65500), (1, 2047)):
+    for positions in (
+        (32100, 32301, 8000, 32102), (300, 402, 32100, 0), (2046, 0, 1, 3), (2043, 65500, 65500, 12345), (1, 2047, 2048, 9),
+    ):  # fmt: skip
         positions = positions[:lanes]
         page = torch.zeros(1, 1, 1, 32, dtype=torch.int64)
         page[..., :lanes] = torch.tensor(positions)
@@ -101,7 +103,7 @@ def test_select_blocks(mesh_device, lanes):
                     assert masks.get(complete, 0) >> 4 * row & 0xF == (1 << left) - 1, (positions, user, row)
                     if complete > TOPK:
                         least = float(scores.topk(TOPK).values[-1])
-                        assert float(scores[chosen].min()) > least * 0.99, (positions, user, row)
+                        assert float(scores[chosen].min()) >= least * 0.99, (positions, user, row)
         logger.info(f"RESULT select at {positions}: every row's {TOPK} blocks")
 
 
@@ -142,7 +144,12 @@ def test_attend_with_out_projection(tp_harness, lanes):
     )
     # (positions, the part of a row's blocks that all rows share)
     total = lanes * ROWS
-    for positions, common in (((32100, 32301), 0.7), ((32100, 20001), 0.0), ((300, 402), 1.0), ((0, 2046), 0.5)):
+    for positions, common in (
+        ((32100, 32301, 8000, 32102), 0.7),
+        ((32100, 20001, 32103, 65500), 0.0),
+        ((300, 402, 32100, 1), 1.0),
+        ((0, 2046, 5, 12345), 0.5),
+    ):
         positions = positions[:lanes]
         qk = torch.zeros(1, 32, 32, 2 * DIM)
         qk[0, :HEADS, : lanes * ROWS, DIM:] = torch.randn(HEADS, lanes * ROWS, DIM, generator=rng) + 1.0

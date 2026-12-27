@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """``mtp_mix``: the MTP input mixer as ONE program with one kind of collective, for one token row (the draft steps), the
-verify's four alignment rows or two users' eight.
+verify's four alignment rows or two users' eight (four users' sixteen: twice, the second half into the first's tiles).
 
     out_b = (g_h x h_b) W_hidden / rms(h) + (g_e x e) W_embedding / rms(e)        per token row, rms over all branches
 
@@ -34,7 +34,7 @@ WORKERS, BRANCHES, BANKS, TILE_ROWS = 20, 4, 8, 4
 HIDDEN, LOCAL = 2560, 640
 WEIGHT_TILES = 2 * TP_SIZE * WORKERS
 ROWS = (1, 4)
-LANE_ROWS = 8  # two users' rows: 8 x 32 tiles, on gr_span's slots and counters for that many
+LANE_ROWS = 8  # two users' rows: 8 x 32 tiles, on the slots and counters of the lanes' gr_span
 BF16, FP32 = ttnn.bfloat16, ttnn.float32
 T16, T32 = 2048, 4096
 SEMAPHORES = 5
@@ -106,7 +106,7 @@ class Mixer:
         self.forms = (*(ROWS if enabled(NAME) else ()), *((LANE_ROWS,) if gr_span.serves(mesh, LANE_ROWS) else ()))
         if enabled(NAME):
             row_ccl.prepare(mesh, TILE_ROWS)
-        self.lane_span = gr_span.resources(mesh, LANE_ROWS) if LANE_ROWS in self.forms else None
+        self.lane_span = gr_span.resources(mesh, gr_span.lane_rows()) if LANE_ROWS in self.forms else None
         self.mesh, self.weights, self.epsilon = mesh, weights, float(epsilon)
         self.line = gr_fold.line(mesh)
         self.hub = (int(row_ccl.HUB.x), int(row_ccl.HUB.y))
@@ -139,10 +139,10 @@ class Mixer:
         for tensor in (*self.gamma.values(), self.constants):
             ttnn.deallocate(tensor)
 
-    def __call__(self, embedding, residual, *, lanes: bool = False, single: bool = False, beside=()):
+    def __call__(self, embedding, residual, *, lanes: bool = False, single: bool = False, beside=(), valid_rows: int = 0):
         """``embedding`` [1, 1, R, 640] and branch-major ``residual`` [1, 4, R, 640], bf16 tiles with R = 1 row or 32 of
         which the first four (``lanes``: eight, on the lanes' form) count -> [1, 4, R, 640] bf16 in DRAM (the rows past them
-        zero). ``single``: only the first row counts, whatever the tile's height, and the result is a whole tile's.
+        zero; ``valid_rows`` above eight: sixteen). ``single``: only the first row counts, whatever the tile's height, and the result is a whole tile's.
         ``beside``: ``program.Part``s that run in this program."""
 
         height = fp.TILE if single else int(residual.shape[2])
@@ -152,11 +152,13 @@ class Mixer:
         out = fp.allocate((1, BRANCHES, height, LOCAL), BF16, ttnn.TILE_LAYOUT, self.mesh)
         io = [*fp.join(beside)[3], embedding, residual, self.gamma[rows], self.constants, self.weights, out]
         fp.run_program(io, self._program(embedding, residual, out, rows, beside))
+        if lanes and valid_rows > LANE_ROWS:
+            fp.run_program(io, self._program(embedding, residual, out, rows, first=LANE_ROWS))
         fp.stamp_parts(beside)
         fp.stamp_topology(out, residual, shard_dim=3)
         return out
 
-    def _program(self, embedding, residual, out, rows: int, beside=()):
+    def _program(self, embedding, residual, out, rows: int, beside=(), first: int = 0):
         mesh, line = self.mesh, self.line
         noc = lambda c: mesh.worker_core_from_logical_core(ttnn.CoreCoord(*c))
         n, dtype, tile_rows = groups(rows), self.weights.dtype, _tile_rows(rows)
@@ -196,7 +198,7 @@ class Mixer:
         inputs = (embedding, residual, self.gamma[rows], self.constants, self.weights)
         reader_ct = [rows, weight_tile] + [a for t in inputs for a in fp.accessor_args(t)]
         reader_rt = [
-            (ttnn.CoreCoord(*c), [j, *(t.buffer_address() for t in inputs), hub_noc.x, hub_noc.y, self.started[0]])
+            (ttnn.CoreCoord(*c), [j, *(t.buffer_address() for t in inputs), hub_noc.x, hub_noc.y, self.started[0], first])
             for j, c in enumerate(self.workers)
         ]
         shared = [
@@ -212,13 +214,13 @@ class Mixer:
                 defines=sized,
             ),
         ]
-        first, last = noc(self.workers[0]), noc(self.workers[-1])
-        rect = [first.x, first.y, last.x, last.y, WORKERS]
+        corner, last = noc(self.workers[0]), noc(self.workers[-1])
+        rect = [corner.x, corner.y, last.x, last.y, WORKERS]
         hub_ct = [rows, *fp.accessor_args(self.constants)]
 
         def kernels(rank, backward, forward):
             writer_rt = [
-                (ttnn.CoreCoord(*c), [j, out.buffer_address(), hub_noc.x, hub_noc.y, rank])
+                (ttnn.CoreCoord(*c), [j, out.buffer_address(), hub_noc.x, hub_noc.y, rank, first])
                 for j, c in enumerate(self.workers)
             ]
             hub_rt = [rank, self.constants.buffer_address(), state.slots_addr, stride, *state.data_addr]
@@ -258,7 +260,7 @@ def admits(mixer, height: int, valid_rows: int | None, lanes: bool = False) -> b
     if height != fp.TILE or valid_rows is None:
         return False
     return (
-        valid_rows <= LANE_ROWS and LANE_ROWS in mixer.forms
+        LANE_ROWS in mixer.forms and valid_rows <= mixer.lane_span.rows
         if lanes
         else valid_rows == TILE_ROWS and TILE_ROWS in mixer.forms
     )

@@ -31,7 +31,7 @@ from models.demos.blackhole.qwen38_flash_next.tests.helpers.tp_harness import (
 from models.demos.blackhole.qwen38_flash_next.tests.test_gr_stamps_context_device import FORMS
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import MESH_SHAPE
 
-pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-die mesh")
+pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh")
 
 GR_PAIRS = 16
 HALVES = 8

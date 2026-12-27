@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-"""qsa_attend against the served chain (sparse_sdpa + the fused post-attention) on the four-die
+"""qsa_attend against the served chain (sparse_sdpa + the fused post-attention) on the four-chip
 mesh: full, partly masked, short and one-entry selections; tier 2, so the check is closeness (PCC and max abs
 difference of the six heads' row against the chain and against an fp32 torch reference), then trace replays of the
 fused program (bitwise to its first output) and the traced cost of both forms in context (add -> attention ->
@@ -22,7 +22,7 @@ from models.demos.blackhole.qwen38_flash_next.tests.helpers.tp_harness import (
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import qsa_attend as qa
 
-pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-die mesh")
+pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh")
 
 CACHE = 16384  # a 16K context: the full selection draws its rows from all of it
 QG_FIRST = 8

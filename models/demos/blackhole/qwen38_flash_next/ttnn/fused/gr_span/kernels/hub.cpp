@@ -43,15 +43,40 @@ FORCE_INLINE uint64_t mcast(uint32_t first, uint32_t addr) {
     return noc_index == 0 ? get_noc_multicast_addr(x0, y0, x1, y1, addr) : get_noc_multicast_addr(x1, y1, x0, y0, addr);
 }
 
-// One device's data of a round in the fewest packets, whose increments add up to ROUND_SLOTS: a peer's counter reaches
-// a round's total with its last packet only.
-template <uint32_t bytes, bool unicast>
-FORCE_INLINE void send(LineSender& line, uint32_t src, uint32_t dst, uint32_t counter, uint32_t hops) {
-    constexpr uint32_t packets = (bytes + PACKET_MAX - 1) / PACKET_MAX;
+// This RISC's direction of the line, on LINKS fabric links.
+struct Lines {
+    LineSender link[LINKS];
+    bool has_peers;
+
+    FORCE_INLINE void open(uint32_t rank, size_t connection_arg) {
+        link[0].open<DEVICES>(rank, connection_arg);
+        has_peers = link[0].has_peers;
+        for (uint32_t i = 1; i < LINKS && has_peers; ++i) {  // LineSender::open would start the header pool again
+            link[i] = link[0];
+            link[i].connection =
+                tt::tt_fabric::WorkerToFabricEdmSender::build_from_args<ProgrammableCoreType::TENSIX>(connection_arg);
+            link[i].connection.open();
+            link[i].header = PacketHeaderPool::allocate_header();
+        }
+    }
+    FORCE_INLINE void close() {
+        for (uint32_t i = 0; i < LINKS && has_peers; ++i) {
+            link[i].close();
+        }
+    }
+};
+
+// One device's data of a round in the fewest packets, the links in turn, whose increments add up to ROUND_SLOTS: a
+// peer's counter reaches a round's total with its last arrival only. With `tags` a tag of each link behind its packets.
+template <uint32_t bytes, bool unicast, bool tags = false>
+FORCE_INLINE void send(Lines& lines, uint32_t src, uint32_t dst, uint32_t counter, uint32_t hops) {
+    constexpr uint32_t full = (bytes + PACKET_MAX - 1) / PACKET_MAX, packets = full + (tags ? LINKS : 0);
     static_assert(packets <= ROUND_SLOTS && bytes % 16 == 0);
     for (uint32_t p = 0; p < packets; ++p) {
-        const bool last = p + 1 == packets;
-        const uint32_t at = p * PACKET_MAX, size = last ? bytes - at : PACKET_MAX;
+        const bool last = p + 1 == packets, tag = p >= full;
+        const uint32_t at = tag ? bytes + (p - full) * TAG_BYTES : p * PACKET_MAX;
+        const uint32_t size = tag ? TAG_BYTES : p + 1 == full ? bytes - at : PACKET_MAX;
+        LineSender& line = lines.link[tag ? p - full : p % LINKS];
         noc_async_writes_flushed();
         const tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader command{
             safe_get_noc_addr(my_x[0], my_y[0], dst + at, 0),
@@ -113,8 +138,8 @@ void kernel_main() {
         read_slice(d, stage_slices + d * SLICE_BYTES);
     }
     size_t connection_arg = fixed_args + 2 * consumers;
-    LineSender line;
-    line.open<DEVICES>(rank, connection_arg);
+    Lines line;
+    line.open(rank, connection_arg);
     GR_SPAN_MARK(1);
     noc_async_read_barrier();
     GR_SPAN_MARK(8);
@@ -129,25 +154,28 @@ void kernel_main() {
     }
 
     GR_SPAN_MARK(2);
-    const auto gather = [&]<uint32_t round, uint32_t bytes>(uint32_t posts) {
+    const auto gather = [&]<uint32_t round, uint32_t bytes, bool tags = false>(uint32_t posts) {
         noc_semaphore_wait_min(count, posts);
         GR_SPAN_MARK(2 + round);
         if (line.has_peers) {
             const uint32_t own = landing(round) + rank * stride;
-            send<bytes, false>(line, own, own, counter(round), 0);
+            send<bytes, false, tags>(line, own, own, counter(round), 0);
         }
     };
 
-    // the third round's rows, for a stage with their tag
+    // the third round's rows, for a stage with their tags
     const auto gather_rows = [&]() {
         if constexpr (output == OUTPUT_STAGE) {
             noc_semaphore_wait_min(count, 2 * WORKERS + REDUCERS + RANK_TILES);
             volatile tt_l1_ptr uint32_t* tag = words(landing(3) + rank * stride + SLICE_BYTES);
-            tag[0] = call + 3;  // both RISCs write the same
-            tag[1] = ~(call + 3);
-            settle(landing(3) + rank * stride + SLICE_BYTES + 4);
+            for (uint32_t i = 0; i < LINKS; ++i) {  // both RISCs write the same
+                tag[i * TAG_BYTES / 4] = call + 3;
+                tag[i * TAG_BYTES / 4 + 1] = ~(call + 3);
+            }
+            settle(landing(3) + rank * stride + SLICE_BYTES + (LINKS - 1) * TAG_BYTES + 4);
         }
-        gather.template operator()<3, SLICE_BYTES + (output == OUTPUT_STAGE ? TAG_BYTES : 0)>(
+        constexpr bool tagged = output == OUTPUT_STAGE, joined = tagged && LINKS == 1;  // one link: in the last packet
+        gather.template operator()<3, SLICE_BYTES + (joined ? TAG_BYTES : 0), tagged && !joined>(
             2 * WORKERS + REDUCERS + RANK_TILES);
     };
 
@@ -193,31 +221,32 @@ void kernel_main() {
     wait_round(counter(1), call + 1);
     GR_SPAN_MARK(8);
     // Row j of a tile is worker j's.  One run each: rank q's first 16 are face 0 of tile q, the last four of every rank
-    // share face 2 of tile 0.  Two: run h of rank q fills faces h and h + 2 of tile q, whose rows from WORKERS on are
-    // not live
-    cb_reserve_back(CB_STATS, DEVICES);
+    // share face 2 of tile 0.  More: runs 2 t and 2 t + 1 of rank q fill the left and the right faces of its tile t, whose
+    // rows from WORKERS on are not live
+    cb_reserve_back(CB_STATS, DEVICES * STAT_TILES);
     const uint32_t tiles = get_write_ptr(CB_STATS), stats = landing(1);
     for (uint32_t q = 0; q < DEVICES; ++q) {
         constexpr uint32_t run = WORKERS * STAT_RUN, rest = run - FACE32;
         for (uint32_t h = 0; h < STAT_RUNS; ++h) {
-            const uint32_t from = stats + q * stride + h * run, tile = tiles + q * T32 + h * FACE32;
+            const uint32_t from = stats + q * stride + h * run;
+            const uint32_t tile = tiles + (q * STAT_TILES + h / 2) * T32 + h % 2 * FACE32;
             noc_async_read(get_noc_addr(from), tile, FACE32);
             noc_async_read(
                 get_noc_addr(from + FACE32), STAT_RUNS == 1 ? tiles + 2 * FACE32 + q * rest : tile + 2 * FACE32, rest);
         }
     }
     noc_async_read_barrier();
-    cb_push_back(CB_STATS, DEVICES);
-    cb_wait_front(CB_RECIP_OUT, 1);
+    cb_push_back(CB_STATS, DEVICES * STAT_TILES);
+    cb_wait_front(CB_RECIP_OUT, STAT_TILES);
     const uint32_t land_recip = get_write_ptr(CB_LAND_RECIP);
     for (uint32_t h = 0; h < STAT_RUNS; ++h) {
         noc_async_write_barrier();
         noc_async_write_multicast(
-            get_read_ptr(CB_RECIP_OUT) + h * FACE32, mcast(12, land_recip + h * STAT_RUN), STAT_RUN, workers);
+            get_read_ptr(CB_RECIP_OUT) + h / 2 * T32 + h % 2 * FACE32, mcast(12, land_recip + h * STAT_RUN), STAT_RUN, workers);
     }
     set_flag(2);
     GR_SPAN_MARK(9);
-    cb_pop_front(CB_RECIP_OUT, 1);
+    cb_pop_front(CB_RECIP_OUT, STAT_TILES);
     Preload(23).start();
 
     gather.template operator()<2, PARTIAL_BYTES>(WORKERS + REDUCERS);
@@ -243,8 +272,10 @@ void kernel_main() {
             const uint32_t from = rows + q * stride, to = stage + q * SLICE_BYTES,
                            mark = stage + STAGE_MARKS + handed++ * MARK_BYTES;
             volatile tt_l1_ptr uint32_t* tag = words(from + SLICE_BYTES);
-            while (tag[0] != call + 3 || tag[1] != ~(call + 3)) {
-                invalidate_l1_cache();
+            for (uint32_t i = 0; i < LINKS; ++i, tag += TAG_BYTES / 4) {
+                while (tag[0] != call + 3 || tag[1] != ~(call + 3)) {
+                    invalidate_l1_cache();
+                }
             }
             words(mark)[0] = q + 1;
             settle(mark);

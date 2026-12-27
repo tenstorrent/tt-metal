@@ -32,7 +32,9 @@ LINKS = 2
 HUBS = gr_fold.TRANSPORT["partials"]
 LINK_TILES = SLICE // LINKS
 GROUPS = 4  # per link: packets of 3, 3, 2 and 2 tiles
-GROUP_TILES = 3  # the landing buffer leaves little L1 to the prefill's programs: 24 KB per core
+GROUP_TILES = 3
+# the landing buffer has eight slots, of a group's tiles or (more rows) of a packet of qsa_lanes: 24 or 32 KB per core
+SLOT_BYTES = {8: GROUP_TILES * HALF, ROWS_MAX: 4096}
 LANDS = tuple(ttnn.CoreCoord(2 + i, 1) for i in range(LINKS * GROUPS))
 PARITIES = 2
 ALIGN = 64  # DRAM reads land at the address's offset in 64 bytes
@@ -45,6 +47,7 @@ class _Mesh:
     landing: Any
     landing_address: int
     counters: tuple  # global semaphores: arrivals of even calls, of odd calls, calls made (of either collective)
+    rows: int  # the most a pass has, a key of SLOT_BYTES
 
     @property
     def counter_addresses(self) -> list[int]:
@@ -58,8 +61,9 @@ def _set(cores) -> ttnn.CoreRangeSet:
     return ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
 
 
-def prepare(mesh, transient=None) -> bool:
-    """The landing buffers and counters of ``mesh`` (once, before any trace capture); False when the mesh is not four
+def prepare(mesh, transient=None, *, rows: int = ROWS_MAX) -> bool:
+    """The landing buffers and counters of ``mesh`` for passes of up to ``rows`` rows (once, before any trace capture; a
+    later call may not ask for more: the L1 they take is the prefill's programs'); False when the mesh is not four
     devices with two links between neighbours. With ``transient`` (``transient_l1.TransientL1``) the landing buffers are that
     group's: there while it is allocated."""
 
@@ -71,9 +75,13 @@ def prepare(mesh, transient=None) -> bool:
         or gr_fold.line(mesh).links < LINKS
     ):
         return False
-    if id(mesh) not in _STATE:
+    rows = min(most for most in SLOT_BYTES if min(rows, ROWS_MAX) <= most)
+    if id(mesh) in _STATE:
+        if _STATE[id(mesh)].rows < rows:
+            raise RuntimeError(f"{NAME} is prepared for {_STATE[id(mesh)].rows} rows a pass, not {rows}")
+    else:
         cores = _set(HUBS + LANDS)
-        words = (PARITIES * TP_SIZE * GROUP_TILES * HALF + ALIGN) // 4
+        words = (PARITIES * TP_SIZE * SLOT_BYTES[rows] + ALIGN) // 4
         config = ttnn.MemoryConfig(
             ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
             ttnn.BufferType.L1,
@@ -84,7 +92,7 @@ def prepare(mesh, transient=None) -> bool:
         )
         landing = make() if transient is None else None
         counters = tuple(ttnn.create_global_semaphore(mesh, cores, 0) for _ in range(3))
-        state = _STATE[id(mesh)] = _Mesh(None, 0, counters)
+        state = _STATE[id(mesh)] = _Mesh(None, 0, counters, rows)
 
         def land(tensor):
             state.landing = tensor
@@ -111,7 +119,7 @@ def serves(mesh, rows: int) -> bool:
     """Whether ``rows`` rows on ``mesh`` run here (a mesh ``prepare`` accepted, and its landing buffers are there)."""
 
     state = _STATE.get(id(mesh))
-    return state is not None and state.landing is not None and 1 <= rows <= ROWS_MAX
+    return state is not None and state.landing is not None and 1 <= rows <= state.rows
 
 
 def state(mesh) -> _Mesh:
@@ -144,6 +152,12 @@ def route() -> list[tuple[str, str]]:
     return [("QWEN38_RING_ROUTE", "1")] if gr_fold.ring_route() else []
 
 
+def slots(mesh) -> list[tuple[str, str]]:
+    """The define of every kernel that includes kernels/lane_ccl.h."""
+
+    return [("LANE_SLOT_BYTES", str(SLOT_BYTES[_STATE[id(mesh)].rows]))]
+
+
 def _half_cb(index: int, pages: int, cores) -> ttnn.CBDescriptor:
     return fp.cb_descriptor(index, BF16, HALF, pages, cores, tile=(16, 32))
 
@@ -158,7 +172,7 @@ def _hub(make, file: str, source, rank: int, landing: int, counters, connections
         runtime.append(
             (HUBS[link], [rank, link, source.buffer_address(), landing, *counters, *targets, *connections[link]])
         )
-    return make(fp.kernel_source(NAME, file), _set(HUBS), fp.accessor_args(source), runtime, defines=route())
+    return make(fp.kernel_source(NAME, file), _set(HUBS), fp.accessor_args(source), runtime, defines=[*route(), *slots(mesh)])
 
 
 def mesh_program(mesh, kernels, cbs, semaphores) -> "ttnn.MeshProgramDescriptor":
@@ -203,7 +217,11 @@ def gather(hidden, rows: int, memory_config, *, out_rows: int | None = None):
             args = [hidden.buffer_address(), out.buffer_address(), state.landing_address, *counters]
             runtime = [(core, [rank, group, *args]) for group, core in enumerate(LANDS)]
             return make(
-                fp.kernel_source(NAME, "land.cpp"), lands, [int(out_rows > ROWS_MAX), *source, *target], runtime
+                fp.kernel_source(NAME, "land.cpp"),
+                lands,
+                [int(out_rows > ROWS_MAX), *source, *target],
+                runtime,
+                defines=slots(mesh),
             )
 
         hub = lambda make, links: _hub(  # noqa: E731
@@ -256,6 +274,7 @@ def reduce_scatter(partial, rows: int, *, out_rows: int | None = None):
                 sums,
                 source,
                 each(partial.buffer_address(), state.landing_address, *counters),
+                defines=slots(mesh),
             ),
             fp.writer_kernel(
                 fp.kernel_source(NAME, "sum_writer.cpp"), sums, target, each(out.buffer_address(), counters[2])

@@ -18,7 +18,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.fused import gdn_sfpu_rows as
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import gdn_step as gs
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 
-pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-die mesh")
+pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh")
 
 DIES = MESH_SHAPE[1]
 CALLS, REPLAYS = 32, 5

@@ -28,7 +28,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.fused import (
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import row_ccl, transient_l1
 
-pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-die mesh")
+pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh")
 
 ROWS, TP, HEADS, DIM = 4, 4, 12, 128
 PASSES = 6
@@ -73,23 +73,22 @@ class Reference:
         return gated @ self.out, states, window
 
 
-LANES = 2
-
-
 @pytest.mark.timeout(900)
 @pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
 @pytest.mark.parametrize("device_params", [_PARAMS], indirect=True)
 @pytest.mark.parametrize("ahead", (False, True), ids=("dram", "ahead"))
-def test_gdn_rows_solve_lanes(tp_harness, ahead):
-    """``run_lanes``: two users with their own states, histories and committed counts, one of them held for two passes.
+@pytest.mark.parametrize("lanes", (2, 4), ids=("two", "four"))
+def test_gdn_rows_solve_lanes(tp_harness, lanes, ahead):
+    """``run_lanes``: two or four users with their own states, histories and committed counts, one of them held for two passes.
     ``ahead``: its inputs come to L1 in a program before it (``lanes_ahead``)."""
 
+    LANES = lanes
     mesh = tp_harness.mesh_device
     gdn = tp_harness.build_builder().build_backbone_layer(0).attention
     generator = torch.Generator().manual_seed(11)
     total = LANES * ROWS
-    buffers = gdn_rows_solve.LaneBuffers(gdn, LANES, ROWS)
     packed = gr_span.resources(mesh, total).packed
+    buffers = gdn_rows_solve.LaneBuffers(gdn, LANES, ROWS)
     transient_l1.group(mesh).allocate()
 
     def upload(host, dtype, dim=None, layout=ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG):
@@ -129,7 +128,8 @@ def test_gdn_rows_solve_lanes(tp_harness, ahead):
     states = {(u, d): base[u, d * HEADS : (d + 1) * HEADS].double() for u, d in pairs}
     pasts = {(u, d): past[0, u, :3, d * 2560 : (d + 1) * 2560].double() for u, d in pairs}
     worst = 0.0
-    for index, counts in enumerate([(1, 4), (3, 0), (4, 0), (2, 3), (1, 1), (4, 2)]):
+    passes = [(1, 4, 0, 2), (3, 0, 4, 1), (4, 0, 1, 3), (2, 3, 0, 0), (1, 1, 2, 4), (4, 2, 3, 1)]
+    for index, counts in enumerate(c[:LANES] for c in passes):
         rows = torch.zeros(1, 1, 32, TP * 4160)
         rows[0, 0, :total] = torch.randn(total, TP * 4160, generator=generator)
         rows = rows.to(torch.bfloat16)
@@ -174,7 +174,7 @@ def test_gdn_rows_solve_lanes(tp_harness, ahead):
         times.append((time.perf_counter() - start) * 1e6 / 20)
     ttnn.release_trace(mesh, trace)
     logger.info(
-        f"RESULT two users{', with the program that reads ahead' if ahead else ''}: {statistics.median(times[1:]):.2f} us per program (min {min(times[1:]):.2f})"
+        f"RESULT {LANES} users{', with the program that reads ahead' if ahead else ''}: {statistics.median(times[1:]):.2f} us per program (min {min(times[1:]):.2f})"
     )
 
 

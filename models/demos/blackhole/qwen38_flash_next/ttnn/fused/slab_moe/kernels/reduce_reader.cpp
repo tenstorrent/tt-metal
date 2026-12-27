@@ -85,8 +85,8 @@ void kernel_main() {
             auto* sc = reinterpret_cast<tt_l1_ptr uint16_t*>(route + (32 + t) * route_pitch);
             const uint32_t token = first_token + t;
             for (uint32_t k = 0; k < top_k; ++k) {
-                if (uint32_t(ids[k]) - first_expert >= local_experts) {
-                    continue;
+                if (uint32_t(ids[k]) - first_expert >= local_experts || sc[k] == 0) {
+                    continue;  // another device's, or a pad row's: no expert wrote its page
                 }
                 unit_row[count] = token * top_k + k;
                 const uint32_t c = count & 31;

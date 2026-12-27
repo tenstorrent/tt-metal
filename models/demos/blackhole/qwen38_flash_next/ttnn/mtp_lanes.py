@@ -46,17 +46,10 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.embedding import TOKEN_ROW_SHAPE, ZERO_EMBEDDING_TOKEN
 from models.demos.blackhole.qwen38_flash_next.ttnn.final_mixer import Qwen38TTNNFinalMixer
+from models.demos.blackhole.qwen38_flash_next.ttnn.fused import lane_move
 from models.demos.blackhole.qwen38_flash_next.ttnn.gdn import Qwen38TTNNGDN
 from models.demos.blackhole.qwen38_flash_next.ttnn.gr import Qwen38TTNNGatedResidualState
-from models.demos.blackhole.qwen38_flash_next.ttnn.lanes import (
-    KV_STAGINGS,
-    KV_WIDTH,
-    RECURRENT_ROWS,
-    Qwen38LaneHostSlot,
-    Qwen38LaneLayout,
-    Qwen38TTNNLanePager,
-    slice_owned,
-)
+from models.demos.blackhole.qwen38_flash_next.ttnn.lanes import RECURRENT_ROWS, slice_owned
 from models.demos.blackhole.qwen38_flash_next.ttnn.layer import (
     BACKBONE_LAYERS,
     HIDDEN_SIZE,
@@ -90,20 +83,18 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.mtp_v2 import (
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.ple import CONV_STATE_LENGTH, Qwen38TTNNPLERowsPreparedInput
 
-# The KV slab import writes ``update_padded_kv_cache`` chunks of this many rows. The op needs the cache rows to be a
-# multiple of the rows one call writes (``cache_seq % written_seq == 0``), so the scratch region past the last lane is
-# exactly one chunk; an inactive lane's two block writes land in its first 64 rows.
+# The scratch region past the last lane of a KV cache, in rows; an inactive lane's two block writes land in its first 64.
 KV_IMPORT_CHUNK_ROWS = 4096
 
 
 def kv_scratch_rows(allocated_context: int) -> int:
-    """The scratch rows past the last lane of a lane KV cache at ``allocated_context`` rows per lane: one import chunk
+    """The scratch rows past the last lane of a lane KV cache at ``allocated_context`` rows per lane: one chunk
     (the context is a whole number of chunks; a context below the chunk is one chunk itself)."""
 
     chunk = min(KV_IMPORT_CHUNK_ROWS, int(allocated_context))
     if allocated_context % chunk or chunk % (2 * qsa_module.CACHE_WRITE_ROWS):
         raise ValueError(
-            f"lane KV context {allocated_context} is not a whole number of {chunk}-row import chunks of two blocks"
+            f"lane KV context {allocated_context} is not a whole number of {chunk}-row chunks of two blocks"
         )
     return chunk
 
@@ -953,7 +944,7 @@ def allocate_lane_verify_state(
             if paging is None and fused.gr_span.serves(mesh_device, total)
             else None
         )
-        if fused.lane_ccl.prepare(mesh_device, lanes_l1):
+        if fused.lane_ccl.prepare(mesh_device, lanes_l1, rows=total):
             keep("lane collectives", mesh_device, lambda: fused.lane_ccl.release(mesh_device))
         span = _lanes_span(model, lanes, rows, mtp_layer, final_mixer) if paging is None else None
         constants = Qwen38TTNNMTPLaneConstants.build(mesh_device, mesh_contract, lanes=lanes, drafts=drafts)
@@ -1357,15 +1348,6 @@ def commit_lane_verify_host(
 # --------------------------------------------------------------------------- admission: the 1-lane image into lane u
 
 
-def _slice0(tensor, index: int):
-    """Entry ``index`` of a pack stacked on dim 0, owned (a 1-layer pack's only entry is a clone, not the pack)."""
-
-    end = list(_shape(tensor))
-    start = [0, 0, 0, 0]
-    start[0], end[0] = index, index + 1
-    return slice_owned(tensor, start, end)
-
-
 def _fill_lane(target_view, part, lane: int, *, label: str) -> None:
     try:
         result = ttnn.fill_cache(target_view, part, batch_idx=lane)
@@ -1378,171 +1360,34 @@ def _fill_lane(target_view, part, lane: int, *, label: str) -> None:
         raise RuntimeError(f"{label} did not land in lane {lane}")
 
 
-def _history_tile(rows: Sequence[Any], *, width: int, label: str):
-    """Three ``[1,1,1,W]`` TILE rows into a ``[1,1,32,W]`` tile (rows 3..31 zero): the concat, then ``ttnn.pad`` inside
-    the concat's own tile, which returns a view of it on this runtime (the ``sync_*_history`` forms).  Returns the tile
-    and the owner to release after the tile was consumed (never the view)."""
+def _cache_pages(verify, generic, alignment, lane: int, first: int, end: int, context: int, *, to_lane: bool) -> list:
+    """The KV rows and compressed blocks of positions ``first`` .. ``end - 1`` of every QSA layer and the MTP layer, from the
+    single-stream caches to lane ``lane``'s (``to_lane``) or back.  Whole tiles of blocks: those past ``end`` hold nothing
+    a pass reads before it writes them."""
 
-    combined = ttnn.concat(list(rows), dim=2, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-    _deallocate(*rows)
-    if combined.layout != ttnn.TILE_LAYOUT:
-        raise RuntimeError(f"{label} rows must be TILE (tilize the pack once), got {combined.layout}")
-    padded = ttnn.pad(
-        combined, [(0, 0), (0, 0), (0, CHUNK_ROWS - len(rows)), (0, 0)], 0.0, memory_config=ttnn.DRAM_MEMORY_CONFIG
-    )
-    if _shape(padded) != (1, 1, CHUNK_ROWS, width):
-        raise RuntimeError(f"{label} tile has shape {_shape(padded)}, expected [1,1,32,{width}]")
-    return padded, combined
-
-
-def load_lane_image(pager: Qwen38TTNNLanePager, slot: Qwen38LaneHostSlot) -> None:
-    """The host slot's small families into the pager's device pack buffers (the KV slabs go per layer)."""
-
-    for name, pack in pager.packs.items():
-        ttnn.copy_host_to_device_tensor(slot.tensors[name][0], pack)
-
-
-def import_gdn_lane(
-    state, rows_state, pager: Qwen38TTNNLanePager, conv_tiles, index: int, *, phase: int, lane: int
-) -> None:
-    """Lane ``lane`` of a GDN layer from image ``index`` of the loaded packs: the recurrent state (``fill_cache`` at
-    batch u through the pager's rows view) and the FIR history rows 0..2 <- the ring's three history slots at
-    ``phase`` (``sync_rows_history_from_state`` landing in batch u).  ``conv_tiles`` is the conv pack tilized once
-    (``[1, 4 * layers, 1, W]``: layer l's ring slot s at row 4l + s)."""
-
-    part = _slice0(pager.packs["recurrent"], index)
-    filled = ttnn.experimental.view(part, (1, 1, RECURRENT_ROWS, gdn_module.HEAD_DIM))
-    lanes = state.batch_size
-    _fill_lane(
-        ttnn.experimental.view(state.recurrent, (lanes, 1, RECURRENT_ROWS, gdn_module.HEAD_DIM)),
-        filled,
-        lane,
-        label=f"GDN layer image {index} recurrent",
-    )
-    _deallocate(part)
-    width = _shape(rows_state.history)[3]
-    kernel = gdn_module.CONV_KERNEL_SIZE
-    rows = []
-    for i in range(gdn_module.CONV_HISTORY_ROWS):
-        row = kernel * index + (phase + 1 + i) % kernel
-        rows.append(
-            ttnn.slice(conv_tiles, (0, row, 0, 0), (1, row + 1, 1, width), memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        )
-    tile, owner = _history_tile(rows, width=width, label=f"GDN layer image {index} history")
-    _fill_lane(
-        ttnn.experimental.view(rows_state.history, (rows_state.lanes, 1, CHUNK_ROWS, width)),
-        tile,
-        lane,
-        label=f"GDN layer image {index} history",
-    )
-    _deallocate(owner)
-
-
-def write_kv_slab_lane(cache, staging, lane: int, allocated_context: int, *, label: str) -> None:
-    """``staging`` (a lane's ``[1, 1, C, 2*HEAD_DIM]`` KV slab on device) into lane ``lane`` of the lane cache
-    (``[1, 1, B*C + scratch, 2*HEAD_DIM]``) as ``update_padded_kv_cache`` writes of :func:`kv_scratch_rows` rows each
-    at row ``u*C + start`` (the pager's re-admission write, chunked to the cache's block-cyclic invariant)."""
-
-    chunk = kv_scratch_rows(allocated_context)
-    for start in range(0, allocated_context, chunk):
-        part = staging
-        if chunk != allocated_context:
-            part = ttnn.slice(
-                staging, (0, 0, start, 0), (1, 1, start + chunk, KV_WIDTH), memory_config=ttnn.DRAM_MEMORY_CONFIG
-            )
-        result = ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
-            cache, part, 0, 0, 1, lane * allocated_context + start, qsa_module.STAGING_AXIS
-        )
-        if result is not None and _tensor_key(result) != _tensor_key(cache):
-            raise RuntimeError(f"{label}: KV slab rows {start}..{start + chunk} did not land in lane {lane}")
-        if part is not staging:
-            _deallocate(part)
-
-
-def import_qsa_lane(
-    state,
-    verify_state,
-    pager: Qwen38TTNNLanePager,
-    slot: Qwen38LaneHostSlot,
-    index: int,
-    *,
-    position: int,
-    lane: int,
-    allocated_context: int,
-) -> None:
-    """Lane ``lane`` of a QSA layer from image ``index``: the KV slab at row ``u*C`` (the pager's re-admission write
-    through its staging), the compressed blocks (``fill_cache`` at batch u) and the raw history rows 0..2 <- ring slots
-    ``(P - 3 .. P - 1) % 4`` (``sync_verify_raw_history_from_ring`` landing in batch u).  On shared pools
-    (``state.pools_shared``) the KV and the compressed blocks are already in the pools (the chain prefilled into the
-    blocks the lane's page-table row names): only the raw history lands."""
-
-    if not getattr(state, "pools_shared", False):
-        staging = pager.kv_stagings[index % KV_STAGINGS]
-        ttnn.copy_host_to_device_tensor(slot.tensors["kv"][index], staging)
-        write_kv_slab_lane(state.packed_kv_cache, staging, lane, allocated_context, label=f"QSA layer image {index}")
-        part = _slice0(pager.packs["compressed"], index)
-        _fill_lane(state.compressed_index_cache, part, lane, label=f"QSA layer image {index} compressed blocks")
-        _deallocate(part)
-    ring = _slice0(pager.packs["ring"], index)  # [1,1,32,128]: slot s at row s
-    rows = []
-    for back in range(qsa_module.RAW_HISTORY_ROWS, 0, -1):  # positions P - 3, P - 2, P - 1
-        slot_row = (position - back) % qsa_module.COMPRESS_RATIO
-        rows.append(
-            ttnn.slice(
-                ring,
-                (0, 0, slot_row, 0),
-                (1, 1, slot_row + 1, qsa_module.INDEX_HEAD_DIM),
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            )
-        )
-    _deallocate(ring)
-    tile, owner = _history_tile(rows, width=qsa_module.INDEX_HEAD_DIM, label=f"QSA layer image {index} raw history")
-    _fill_lane(
-        ttnn.experimental.view(
-            verify_state.raw_history, (verify_state.lanes, 1, CHUNK_ROWS, qsa_module.INDEX_HEAD_DIM)
-        ),
-        tile,
-        lane,
-        label=f"QSA layer image {index} raw history",
-    )
-    _deallocate(owner)
-
-
-def import_ple_lane(lanes_state, pager: Qwen38TTNNLanePager, *, lane: int, context: tuple[int, int] | None) -> None:
-    """Lane ``lane`` of the PLE lane rows state: the nine slots of the image into its history (``load_from_state``
-    landing in batch u) and its n-gram context."""
-
-    lanes = lanes_state.lanes
-    history_view = ttnn.experimental.view(
-        lanes_state.history, (lanes * CONV_STATE_LENGTH, 1, *tuple(_shape(lanes_state.history))[2:])
-    )
-    for slot_index in range(CONV_STATE_LENGTH):
-        part = _slice0(pager.packs["ple"], slot_index)
-        _fill_lane(history_view, part, lane * CONV_STATE_LENGTH + slot_index, label=f"PLE slot {slot_index}")
-        _deallocate(part)
-    contexts = list(lanes_state.token_contexts)
-    contexts[lane] = None if context is None else tuple(int(value) for value in context)
-    lanes_state.token_contexts = tuple(contexts)
-    lanes_state.validate()
-
-
-def lane_alignment_layout(alignment_generic, allocated_context: int, *, shared: bool) -> Qwen38LaneLayout:
-    """The 1-lane layout of the alignment (MTP) layer's generic state for its pager.  ``shared`` (the lanes run on
-    shared pools): no KV and no compressed cache (the pools hold them; the pager never moves them), the staging tile
-    and the raw-key ring only, as ``model.generic_lane_layout(chain_state, exclude_kv=True, exclude_compressed=True)``
-    does for the backbone."""
-
-    return Qwen38LaneLayout(
-        lanes=1,
-        allocated_context=allocated_context,
-        kv=() if shared else (alignment_generic.packed_kv_cache,),
-        compressed=() if shared else (alignment_generic.compressed_index_cache,),
-        staging=(alignment_generic.kv_staging,),
-        ring=(alignment_generic.raw_key_ring,),
-        recurrent=(),
-        conv=(),
-        ple=(),
-    )
+    if end <= first:
+        return []
+    states = [
+        (chain.attention, state.attention_state)
+        for chain, state in zip(generic.layers, verify.layers)
+        if isinstance(state.attention_state, qsa_module.Qwen38TTNNQSALaneState)
+    ]
+    states.append((alignment, verify.alignment.layer_state.attention_state))
+    per_tile = qsa_module.COMPRESS_RATIO * CHUNK_ROWS
+    columns = qsa_module.INDEX_HEAD_DIM // ttnn.TILE_SIZE
+    block_first, block_end = first // per_tile * columns, -(-end // per_tile) * columns
+    runs = []
+    for chain, state in states:
+        lane_blocks = lane * lane_move.page_count(chain.compressed_index_cache)
+        for single, lanes, at, start, stop in (
+            (chain.packed_kv_cache, state.packed_kv_cache, lane * context, first, end),
+            (chain.compressed_index_cache, state.compressed_index_cache, lane_blocks, block_first, block_end),
+        ):
+            source, target = ((single, start), (lanes, at + start))
+            if not to_lane:
+                source, target = target, source
+            runs.append(lane_move.Pages(source[0], target[0], source[1], target[1], stop - start))
+    return runs
 
 
 def import_lane_state(
@@ -1550,95 +1395,162 @@ def import_lane_state(
     verify: Qwen38TTNNMTPLaneVerifyState,
     lane: int,
     *,
+    generic,
+    alignment,
     position: int,
     ple_context: tuple[int, int] | None,
-    gdn_phases: Sequence[int],
-    backbone_slot: Qwen38LaneHostSlot,
-    backbone_pager: Qwen38TTNNLanePager,
-    alignment_slot: Qwen38LaneHostSlot,
-    alignment_pager: Qwen38TTNNLanePager,
     rope_shift: int = 0,
-    shared: bool | None = None,
+    kept_rows: int = 0,
 ) -> None:
-    """Admit a prefilled sequence into lane ``lane`` from its 1-lane images: the pager's host slot of the generic
-    state (``model.generic_lane_layout``) and of the alignment layer's generic state, evicted after the prompt's
-    prefill at host-known ``position``; ``gdn_phases`` are the generic GDN states' ring phases at that moment (in
-    GDN-layer order).  Device -> device through the pagers' pack buffers, every family landing in lane u alone; the
-    phase-bound families are converted at P into the MTP-lane families (the B=1 seed forms of ``mtp_v2`` per lane).
-    Then the lane's position, rotary shift (``rope_shift``: the prompt's ``mrope`` shift, 0 for text) and n-gram
-    context.  Eager, never traced; the caller writes the lane's accept count (-1: the next commit keeps everything)
-    and active flag, and warms every (lane) variant before the captures.
+    """Admit the sequence the single-stream chain holds at host-known ``position`` into lane ``lane``: ``generic`` is the
+    chain's generic state, ``alignment`` its MTP layer's QSA state.  One device program copies the KV rows and compressed
+    blocks in use (from ``kept_rows`` on: the lane already holds the ones before, :func:`load_lane_carry`), the recurrent
+    states and the PLE slots, and lays the GDN ring's and the raw-key ring's last three rows out as the lane's histories.
+    Then the lane's position, rotary shift (``rope_shift``: the prompt's ``mrope`` shift, 0 for text) and n-gram context.
+    Never traced; the caller writes the lane's accept count (-1: the next commit keeps everything) and active flag.
 
-    ``shared`` (default: whether ``verify`` runs on shared pools): both pagers' layouts carry no KV and no compressed
-    cache (``model.generic_lane_layout(chain.state, exclude_kv=True, exclude_compressed=True)`` and
-    :func:`lane_alignment_layout` ``(..., shared=True)``), the slots hold none and the import lands only the raw
-    history of each QSA layer.  The caller writes the lane's row of the page table (:func:`write_lane_page_table`,
-    the blocks the chain prefilled) before the next pass."""
+    On shared pools the KV rows and compressed blocks are already in the blocks the chain prefilled; the caller writes the
+    lane's row of the page table (:func:`write_lane_page_table`) before the next pass."""
 
     _validate_lane_verify_state(model, verify)
     _require_parent(verify, "import_lane_state")
-    if shared is None:
-        shared = lane_verify_paged(verify)
-    if shared != lane_verify_paged(verify):
-        raise ValueError(f"shared={shared} does not match the lane verify state (paged: {lane_verify_paged(verify)})")
-    if shared:
-        for name, pager in (("backbone", backbone_pager), ("alignment", alignment_pager)):
-            layout = pager.layout
-            if layout.kv or layout.compressed:
-                raise ValueError(f"the {name} pager layout must drop the KV and compressed caches on shared pools")
     if isinstance(lane, bool) or type(lane) is not int or not 0 <= lane < verify.lanes:
         raise ValueError(f"lane must be an int in [0, {verify.lanes}), got {lane!r}")
     if isinstance(position, bool) or type(position) is not int or position < 0:
         raise ValueError(f"position must be a non-negative int, got {position!r}")
+    if not 0 <= kept_rows <= position:
+        raise ValueError(f"the lane keeps rows of the {position} imported ones, got {kept_rows!r}")
     require_rope_shift(rope_shift, position)
-    gdn_layers = [layer for layer in model.layers if isinstance(layer.attention, Qwen38TTNNGDN)]
-    if len(gdn_phases) != len(gdn_layers):
-        raise ValueError(f"gdn_phases needs one ring phase per GDN layer ({len(gdn_layers)}), got {len(gdn_phases)}")
-    context = model.allocated_context
-    load_lane_image(backbone_pager, backbone_slot)
-    conv_tiles = ttnn.to_layout(backbone_pager.packs["conv"], ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-    gdn_index = qsa_index = 0
-    for layer, layer_state in zip(model.layers, verify.layers):
-        if isinstance(layer.attention, Qwen38TTNNGDN):
-            import_gdn_lane(
-                layer_state.attention_state,
-                layer_state.attention_rows,
-                backbone_pager,
-                conv_tiles,
-                gdn_index,
-                phase=int(gdn_phases[gdn_index]),
-                lane=lane,
-            )
-            gdn_index += 1
-        else:
-            import_qsa_lane(
-                layer_state.attention_state,
-                layer_state.attention_rows,
-                backbone_pager,
-                backbone_slot,
-                qsa_index,
-                position=position,
-                lane=lane,
-                allocated_context=context,
-            )
-            qsa_index += 1
-        if layer_state.ple is not None:
-            import_ple_lane(layer_state.ple, backbone_pager, lane=lane, context=ple_context)
-    _deallocate(conv_tiles)
-    load_lane_image(alignment_pager, alignment_slot)
-    alignment = verify.alignment
-    import_qsa_lane(
-        alignment.layer_state.attention_state,
-        alignment.layer_state.attention_rows,
-        alignment_pager,
-        alignment_slot,
-        0,
-        position=position,
-        lane=lane,
-        allocated_context=context,
-    )
+    pages, rows = [], []
+    if not lane_verify_paged(verify):
+        pages = _cache_pages(
+            verify, generic, alignment, lane, kept_rows, position, model.allocated_context, to_lane=True
+        )
+    ring_rows = [(position - back) % qsa_module.COMPRESS_RATIO for back in range(qsa_module.RAW_HISTORY_ROWS, 0, -1)]
+
+    def raw_history(ring, rows_state) -> None:
+        tiles = lane_move.page_count(rows_state.raw_history) // verify.lanes
+        rows.append(lane_move.Rows(rows_state.raw_history, lane * tiles, tiles, tuple((ring, row) for row in ring_rows)))
+
+    for chain, state in zip(generic.layers, verify.layers):
+        if isinstance(state.attention_state, qsa_module.Qwen38TTNNQSALaneState):
+            raw_history(chain.attention.raw_key_ring, state.attention_rows)
+            continue
+        count = lane_move.page_count(chain.attention.recurrent)
+        pages.append(
+            lane_move.Pages(chain.attention.recurrent, state.attention_state.recurrent, 0, lane * count, count)
+        )
+        history = state.attention_rows.history
+        tiles = lane_move.page_count(history) // verify.lanes
+        kernel = gdn_module.CONV_KERNEL_SIZE
+        window = [chain.attention.conv[(position + 1 + i) % kernel] for i in range(gdn_module.CONV_HISTORY_ROWS)]
+        rows.append(lane_move.Rows(history, lane * tiles, tiles, tuple((slot, 0) for slot in window)))
+    raw_history(alignment.raw_key_ring, verify.alignment.layer_state.attention_rows)
+    ple = verify.layers[PLE_CHECKPOINT_LAYER].ple
+    slots = generic.layers[PLE_CHECKPOINT_LAYER].ple.conv
+    for index, slot in enumerate(slots):
+        count = lane_move.page_count(slot)
+        pages.append(lane_move.Pages(slot, ple.history, 0, (lane * len(slots) + index) * count, count))
+    lane_move.move(generic.layers[0].attention.recurrent, pages, rows)
+    context = None if ple_context is None else tuple(int(value) for value in ple_context)
+    contexts = list(ple.token_contexts)
+    contexts[lane] = context
+    ple.token_contexts = tuple(contexts)
+    ple.validate()
     verify.positions.write_lane(lane, position, rope_shift)
-    verify.pass_contexts[lane] = (ple_context,) * (verify.rows + 1)
+    verify.pass_contexts[lane] = (context,) * (verify.rows + 1)
+
+
+# --------------------------------------------------------------------------- a lane's conversation between its turns
+
+
+@dataclass(frozen=True)
+class Qwen38TTNNLaneCarry:
+    """What a prefill pass takes from the one before it, besides the caches (positional: they stay in the lane): the GDN
+    layers' recurrent states ``[G,12,128,128]`` and FIR histories ``[G,1,32,2560]``, the PLE history ``[1,9,4,640]``."""
+
+    recurrent: Any
+    history: Any
+    ple: Any
+
+    @classmethod
+    def allocate(cls, generic, chunk_state) -> "Qwen38TTNNLaneCarry":
+        """Buffers for the chain's ``generic`` state and its 32-row ``chunk_state``, before any capture."""
+
+        recurrent, histories, ple = _carry_tensors(generic, chunk_state)
+
+        def stacked(tensors):
+            shape = [int(size) for size in tensors[0].shape]
+            shape[0] *= len(tensors)
+            return ttnn.allocate_tensor_on_device(
+                ttnn.Shape(shape), tensors[0].dtype, tensors[0].layout, tensors[0].device(), ttnn.DRAM_MEMORY_CONFIG
+            )
+
+        return cls(stacked(recurrent), stacked(histories), stacked([ple]))
+
+    def tensors(self) -> tuple[Any, ...]:
+        return self.recurrent, self.history, self.ple
+
+    def _pages(self, generic, chunk_state, *, save: bool) -> list:
+        recurrent, histories, ple = _carry_tensors(generic, chunk_state)
+        runs = []
+        for tensors, kept in ((recurrent, self.recurrent), (histories, self.history), ([ple], self.ple)):
+            for index, tensor in enumerate(tensors):
+                count = lane_move.page_count(tensor)
+                at = index * count
+                runs.append(
+                    lane_move.Pages(tensor, kept, 0, at, count)
+                    if save
+                    else lane_move.Pages(kept, tensor, at, 0, count)
+                )
+        return runs
+
+    def save(self, generic, chunk_state) -> None:
+        """Queued between two passes of a prefill: the state after the first of them."""
+
+        lane_move.move(generic.layers[0].attention.recurrent, self._pages(generic, chunk_state, save=True))
+
+    def deallocate(self) -> None:
+        _deallocate(*self.tensors())
+
+
+def _carry_tensors(generic, chunk_state) -> tuple[list, list, Any]:
+    gdn = [i for i, layer in enumerate(generic.layers) if isinstance(layer.attention, gdn_module.Qwen38TTNNGDNState)]
+    return (
+        [generic.layers[i].attention.recurrent for i in gdn],
+        [chunk_state.layers[i].attention.history for i in gdn],
+        chunk_state.layers[PLE_CHECKPOINT_LAYER].ple.history,
+    )
+
+
+def load_lane_carry(
+    model: Qwen38TTNNTextModel,
+    verify: Qwen38TTNNMTPLaneVerifyState,
+    lane: int,
+    carry: Qwen38TTNNLaneCarry,
+    *,
+    generic,
+    alignment,
+    chunk_state,
+    position: int,
+    caches: bool = True,
+) -> None:
+    """The chain, freshly reset, back between the two prefill passes where ``carry`` was saved, at ``position``: the carry
+    and the caches of the rows before it from lane ``lane``, which wrote nothing below its prompt's end since.  ``caches``
+    False: the chain's own still hold those rows."""
+
+    _validate_lane_verify_state(model, verify)
+    _require_parent(verify, "load_lane_carry")
+    if lane_verify_paged(verify):
+        raise ValueError("lanes on shared pools keep no conversation: their blocks are the caller's")
+    if position <= 0 or position % CHUNK_ROWS:
+        raise ValueError(f"a pass starts at a positive multiple of {CHUNK_ROWS}, got {position!r}")
+    context = model.allocated_context
+    pages = _cache_pages(verify, generic, alignment, lane, 0, position, context, to_lane=False) if caches else []
+    lane_move.move(
+        generic.layers[0].attention.recurrent, pages + carry._pages(generic, chunk_state, save=False)
+    )
+    generic.position.reset(position, 0)
 
 
 # --------------------------------------------------------------------------- the body

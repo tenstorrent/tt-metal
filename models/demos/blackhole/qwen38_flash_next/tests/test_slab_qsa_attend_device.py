@@ -21,7 +21,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.fused import slab_qsa
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1",
-    reason="a device test: set QWEN38_FUSED_DEVICE_TEST=1 on a held four-die line (the no-device sets are masked)",
+    reason="a device test: set QWEN38_FUSED_DEVICE_TEST=1 on a held four-chip line (the no-device sets are masked)",
 )
 HEADS, DIM, BUDGET, FIRST, EPS = 6, 256, 512, 8, 1e-6
 

@@ -19,7 +19,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.decode_matmul import dram_sha
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import gdn_in, gr_span, halfprog, row_ccl, split_routed, transient_l1
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 
-pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-die mesh")
+pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh")
 
 TP, ROWS, B, H, L = 4, 4, 4, 2560, 640  # ROWS: set by the test
 EPS = 1e-6
@@ -86,6 +86,7 @@ def test_gr_span(mesh_device, rows, monkeypatch):
     if ROWS <= row_ccl.ROWS_MAX:
         row_ccl.reserve_rows(ROWS)
     res = gr_span.resources(mesh, ROWS)
+    res.reserve_preload(split_routed.ROUTER_RUN_BYTES)  # of the group: before its layout
     transient_l1.group(mesh).allocate()
     projection = gdn_in.rows_resources(mesh, ROWS)
     logger.info(f"RESULT workers {res.workers} hub {res.hub} in-proj {projection.placement.worker_cores}")
@@ -187,7 +188,6 @@ def test_gr_span(mesh_device, rows, monkeypatch):
 
     # what the program before read of the weights: all, some or no blocks; one with less room than its
     # weights streams through the region
-    res.reserve_preload(split_routed.ROUTER_RUN_BYTES)
     for width, room, cases in ((4160, 240, (0, 6, 10)), (3840, 240, (0, 6, 10)), (3840, 168, (0, 3, 7))):
         monkeypatch.setattr(gdn_in, "HELD_TILES_MAX", room)
         host = torch.randn(1, 1, H, TP * width, generator=rng) * 0.02
@@ -196,6 +196,7 @@ def test_gr_span(mesh_device, rows, monkeypatch):
         for blocks in cases:
             held = gdn_in.WeightAhead.allocate(weight, res, weights)
             assert held.whole == (room == 240)
+            blocks = min(blocks, held.blocks)
             cores = halfprog.core_set(list(held.runs))
             runtime = [(ttnn.CoreCoord(*c), [*held.args(c), blocks]) for c in held.runs]
             kernel = fp.reader_kernel(AHEAD_KERNEL, cores, [], runtime, defines=held.defines)

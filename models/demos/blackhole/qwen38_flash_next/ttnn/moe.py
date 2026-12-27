@@ -93,7 +93,7 @@ def pad_shared_intermediate(weight: torch.Tensor, dim: int) -> torch.Tensor:
 
 TOP_K = 10
 LOCAL_COMBINE_AXIS = 0
-SLAB_ROWS_MULTIPLE = 512  # of a slab's rows
+SLAB_ROWS_MULTIPLE = 256  # of a slab's rows
 EP_AXIS = 1
 TARGET_VERIFIER_ROWS = 5
 PREFILL_CHUNK_ROWS = CHUNK_ROWS
@@ -1013,11 +1013,11 @@ class Qwen38TTNNMoE:
             )
         return full_hidden
 
-    def _route(self, full_hidden, *, hidden_tiles=None, phase_observer=None) -> Qwen38TTNNRouting:
+    def _route(self, full_hidden, *, hidden_tiles=None, phase_observer=None, real_rows=None) -> Qwen38TTNNRouting:
         if phase_observer is None:
             phase_observer = _ignore_phase
         if self.slab:
-            return self._route_slab(full_hidden, phase_observer)
+            return self._route_slab(full_hidden, phase_observer, real_rows)
         # The router is a DRAM-sharded decode linear (one row tile per call). The long chunk runs it per row tile,
         # concatenates the four FP32 logit tiles and runs the softmax, top-k and normalization once on 128 rows; every
         # tail op is per row, so row j sees the 32-row form's programs on the same values.
@@ -1124,9 +1124,10 @@ class Qwen38TTNNMoE:
         phase_observer("after-router-topk")
         return Qwen38TTNNRouting(scores_rm, indices_rm, tiles)
 
-    def _route_slab(self, full_hidden, phase_observer) -> Qwen38TTNNRouting:
+    def _route_slab(self, full_hidden, phase_observer, real_rows=None) -> Qwen38TTNNRouting:
         """The slab's routing: the bf16 logits of every row in one matmul (the decode linear's K order and HiFi4), the top-k
-        on the logits (the softmax keeps their order and ties) and the scores normalized over the ten."""
+        on the logits (the softmax keeps their order and ties) and the scores normalized over the ten.  ``real_rows``: the
+        pad rows of a short slab are routed to no expert (the longer slab's routed program takes ten of every row)."""
 
         phase_observer("before-router-logits")
         logits = self.prefill_dense.linear(
@@ -1143,7 +1144,11 @@ class Qwen38TTNNMoE:
         )
         _deallocate(logits)
         scores_rm, ids_rm, masks = fused_slab_moe.routing_rows(
-            values, ids, experts_per_device=ROUTED_EXPERTS if self.split else EXPERTS_PER_DEVICE, split=self.split
+            values,
+            ids,
+            experts_per_device=ROUTED_EXPERTS if self.split else EXPERTS_PER_DEVICE,
+            split=self.split,
+            real_rows=real_rows if self.rows <= DEFAULT_SLAB_ROWS else None,
         )
         _deallocate(values, ids)
         self.mesh_contract.validate_tensor(scores_rm, placement=TensorPlacement.REPLICATED)
@@ -1364,11 +1369,11 @@ class Qwen38TTNNMoE:
 
     @property
     def stages_experts(self) -> bool:
-        """Whether :meth:`forward_lanes_staged` serves this instance's rows: two users' (the lanes pass) or one user's
+        """Whether :meth:`forward_lanes_staged` serves this instance's rows: two or four users' (the lanes pass) or one user's
         four (``QWEN38_ROWS_EXPERTS=0``: ``split_routed``), behind ``gr_span``."""
 
         rows, expert_rows = self.rows, fused.expert_rows
-        if not self.split or self.slab or rows > expert_rows.SHORT_ROWS:
+        if not self.split or self.slab or rows > expert_rows.ROWS_MAX:
             return False
         return self._expert_rows() or (
             rows == fused.gr_span.ROWS
@@ -1426,7 +1431,7 @@ class Qwen38TTNNMoE:
         if not self.stages_experts or weights.split_router.dtype != ttnn.bfloat8_b:
             return None
         run = lambda core: split_routed.router_run(core, weights.split_router_plan)
-        loading = fused.expert_rows.preload(packed_w0_w1, packed_w2, self.expert_guess, span.beside, self.rows)
+        loading = fused.expert_rows.preload(packed_w0_w1, packed_w2, self.expert_guess, span.beside, self.rows, span.spare)
         return fused.gr_span.Preload(weights.split_router, split_routed.ROUTER_RUN_BYTES, run, loading)
 
     def lanes_prediction(self, span):
@@ -1443,7 +1448,7 @@ class Qwen38TTNNMoE:
     def forward_lanes_staged(self, span, packed_w0_w1, packed_w2, loading, ahead=None, tile_output=False):
         """:meth:`forward_lanes_partial` right after a call of ``span`` (``gr_span``'s resources) that left the hidden rows in
         its stage and :meth:`lanes_preload` (``loading``: its experts, consumed) beside it; the rows of the local partial go
-        to ``span.packed`` and, with ``tile_output``, to the tensor returned. ``ahead``: the next layer's
+        to ``span.packed`` and, with ``tile_output``, to the tensor returned (else None). ``ahead``: the next layer's
         ``fused.gdn_in.WeightAhead``."""
 
         self._require_owned_buffers()
@@ -1466,9 +1471,8 @@ class Qwen38TTNNMoE:
             loaded=loading,
             ahead=ahead,
         )
-        ttnn.deallocate(loading.up)
-        ttnn.deallocate(loading.down)
-        return partial
+        loading.release()
+        return partial if tile_output else None
 
     def staged_preload(self):
         """The router weight as gr_span preloads it for :meth:`forward_rows_staged`; None where that does not serve."""
@@ -1879,10 +1883,15 @@ class Qwen38TTNNMoE:
         """
 
         phase_observer("before-routed-dispatch")
-        hidden_rows = ttnn.to_layout(full_hidden, ttnn.ROW_MAJOR_LAYOUT, memory_config=slab_l1_memory_config(self.rows))
+        wide = self.split and self.rows > DEFAULT_SLAB_ROWS  # a short slab's output rows are few enough to go through DRAM
+        hidden_rows = (
+            full_hidden
+            if wide  # untilized as they come
+            else ttnn.to_layout(full_hidden, ttnn.ROW_MAJOR_LAYOUT, memory_config=slab_l1_memory_config(self.rows))
+        )
         phase_observer("after-routed-dispatch")
         phase_observer("before-moe-compute-launch")
-        if self.split and self.rows > DEFAULT_SLAB_ROWS:  # a short slab's output rows are few enough to go through DRAM
+        if wide:
             partial = fused_slab_routed.routed_sum(
                 hidden_rows,
                 routing.indices,
@@ -1893,7 +1902,7 @@ class Qwen38TTNNMoE:
                 shared.partial,
                 shared.sigmoid,
             )
-            _deallocate(hidden_rows, routing.masks)
+            _deallocate(routing.masks)
             phase_observer("after-moe-compute-launch")
             phase_observer("before-selective-reduce")
         else:
@@ -2135,11 +2144,14 @@ class Qwen38TTNNMoE:
         phase_observer=None,
         tile_io: bool = False,
         partial_output: bool = False,
+        real_rows=None,
     ) -> Qwen38TTNNMoEResult:
         """Execute the exact MoE at this instance's row count (1-row decode, 5-row verifier, 32-row prefill chunk).
 
         ``partial_output`` (a slab): the result is this device's part of the output's sum, ``[1, 1, rows, 2560]``, for
         ``GR.write_partial``.
+
+        ``real_rows`` (a slab): UINT32 ``[1, 1, rows, 1]``, 0 for a pad row, which no expert runs for.
 
         ``tile_io`` (``self.tile_io`` instances): ``hidden_sharded`` is the 32-row tile whose first ``rows`` rows are
         this instance's, and the output is a 32-row tile with those rows (the others are not written)."""
@@ -2252,7 +2264,10 @@ class Qwen38TTNNMoE:
                 routing = None  # fused.split_routed routes in L1
             else:
                 routing = self._route(
-                    temporaries["full_hidden"], hidden_tiles=temporaries["hidden_tiles"], phase_observer=observe
+                    temporaries["full_hidden"],
+                    hidden_tiles=temporaries["hidden_tiles"],
+                    phase_observer=observe,
+                    **({} if real_rows is None else {"real_rows": real_rows}),
                 )
             if routing is not None:
                 temporaries["routing_scores"] = routing.scores

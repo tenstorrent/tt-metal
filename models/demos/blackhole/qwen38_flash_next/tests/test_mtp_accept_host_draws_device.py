@@ -21,7 +21,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.embedding import ZERO_EMBEDDI
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import mtp_accept as ma
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import sampler_tail as st
 
-pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-die mesh")
+pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh")
 
 DRAFTS = 3
 ROWS = DRAFTS + 1

@@ -21,7 +21,7 @@ from models.demos.blackhole.qwen38_flash_next.tests.helpers.tp_harness import (
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import p3_outrs as po
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import started as fused_started
 
-pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-die mesh")
+pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh")
 
 PCC_MIN = 0.9999
 ITERATIONS, CALLS, TIMED = 3, 2, 16

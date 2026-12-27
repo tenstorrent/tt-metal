@@ -56,6 +56,35 @@ FORCE_INLINE void packed() {
     flag.pop_front(1);
 }
 
+// Phase 0: the halves of tile rows that the rows kernel reads, 16 rows of 80 tiles each, to ROW_MAJOR
+void untilize_halves(uint32_t halves) {
+    constexpr uint32_t W = 4;  // DEST window
+    CircularBuffer read(cb_read), untilized(cb_untilized);
+    reconfig_full_operand_srca(cb_faces);
+    copy_init(cb_faces);
+    pack_untilize_dest_init<W, HIDDEN>(cb_faces_rm);
+    for (uint32_t i = 0; i < halves; ++i) {
+        read.wait_front(1);
+        untilized.reserve_back(1);
+        for (uint32_t g = 0; g < HIDDEN / W; ++g) {
+            tile_regs_acquire();
+            for (uint32_t c = 0; c < W; ++c) {
+                copy_tile(cb_faces, (i & 1) * HIDDEN + g * W + c, c);
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_untilize_dest<W, HIDDEN>(cb_faces_rm, 1, g);
+            tile_regs_release();
+        }
+        untilized.push_back(1);
+        read.pop_front(1);
+    }
+    pack_untilize_uninit(cb_faces_rm);
+    reconfig_full_operand_srca(cb_rm);
+    pack_reconfig_data_format(cb_x);
+    PACK((llk_pack_init(cb_x)));
+}
+
 // Part `part` of a job's input rows, tilized to its place in slot `slot` of cb_x (bfp8, two jobs: a compute kernel's
 // own buffer, used by index)
 void tilize_part(uint32_t slot, uint32_t part) {
@@ -99,13 +128,13 @@ uint32_t intermediate(uint32_t slot, bool next) {
             reconfig_data_format<SrcOrder::Reverse>(cb_x, cb_w);
             pack_reconfig_data_format(cb_act);
             matmul_block_init<true>(cb_x, cb_w, 0, 2, 1, HIDDEN);
-            column_stride(HIDDEN / 2);
+            column_stride(K_PART);
         }
         tile_regs_acquire();
-        for (uint32_t half = 0; half < 2; ++half) {
-            w.wait_front(BATCH);
-            matmul_block_k<true>(cb_x, cb_w, slot * HIDDEN + half * HIDDEN / 2, 0, 0, 0, 2, 1, HIDDEN, HIDDEN / 2, 1);
-            w.pop_front(BATCH);
+        for (uint32_t part = 0; part < K_PARTS; ++part) {
+            w.wait_front(STREAM);
+            matmul_block_k<true>(cb_x, cb_w, slot * HIDDEN + part * K_PART, 0, 0, 0, 2, 1, HIDDEN, K_PART, 1);
+            w.pop_front(STREAM);
         }
         tile_regs_commit();
         // the packer thread takes DEST for its SFPU once math has committed it
@@ -253,6 +282,7 @@ void kernel_main() {
     const uint32_t blocks = get_arg_val<uint32_t>(0);
     CircularBuffer ctl(cb_ctl), cmd(cb_cmd);
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_x, cb_w, cb_act);
+    untilize_halves(get_arg_val<uint32_t>(1));
     ctl.wait_front(1);
     const uint32_t jobs = ctl.read_tile_value(0, 0);
     PACK(SFPU_UNARY_INIT_FN(silu, sfpu::silu_init, (true)));

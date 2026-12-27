@@ -33,15 +33,11 @@ from models.demos.blackhole.qwen38_flash_next.tools.qwen38_lane_scheduler import
     Qwen38LaneTicket,
     lane_geometry,
 )
-from models.demos.blackhole.qwen38_flash_next.ttnn import gdn as gdn_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import mtp_lanes, mtp_v2
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import LONG_CHUNK_ROWS
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import transient_l1
-from models.demos.blackhole.qwen38_flash_next.ttnn.lanes import Qwen38LaneHostPool, Qwen38TTNNLanePager
 from models.demos.blackhole.qwen38_flash_next.ttnn.layer import PLE_CHECKPOINT_LAYER
 
-# The residue variants an import compiles: the GDN ring phase and the QSA raw-history slot rows are ``position % 4``.
-IMPORT_RESIDUES = gdn_module.CONV_KERNEL_SIZE
 # The eager passes before the captures: the bootstrap (host-written rows) and one split step (commit, PLE rows,
 # verify, draft); every program of the three bodies compiles here.
 EAGER_PASSES = 2
@@ -50,9 +46,8 @@ WARM_TOKEN_ID = 1  # any exact vocabulary id for the warm passes' rows
 # point) per 128-row chunk, or per four 32-row chunks, so the decoding lanes' passes can run between chunk groups.
 ADMISSION_EVENT_ROWS = LONG_CHUNK_ROWS
 # The admission's segments as ``between`` names them: an image prompt's images through the tower, the chunk groups
-# of the prefill, the forced last step and the row read, the eviction into the host slot; the import into the lane
-# ends the admission.
-ADMISSION_SEGMENTS = ("tower", "chunks", "prefilled", "evicted")
+# of the prefill, the forced last step and the row read; the import into the lane ends the admission.
+ADMISSION_SEGMENTS = ("tower", "chunks", "prefilled")
 
 
 # The narrow widths in the order the free-DRAM fallback drops them, and the floor below which it does.
@@ -76,6 +71,24 @@ def _dram_view(mesh) -> dict[str, int]:
     }
 
 
+@dataclass(frozen=True)
+class _Conversation:
+    """The last prompt of a lane: the lane's caches hold its rows, the lane's carry the state between the two prefill passes
+    that meet at ``position``, after the tokens of ``ple_context``."""
+
+    prompt: tuple[int, ...]
+    position: int
+    ple_context: tuple[int, int] | None
+    served: int  # the admission's number
+
+    def goes_on_in(self, ids: Sequence[int]) -> bool:
+        """Whether ``ids`` is a later turn: longer, and token for token the whole prompt before it.  The prompt's last token
+        may differ: a template closes the thinking block there that the prompt left open, and nothing kept has read it."""
+
+        said = self.prompt[:-1]
+        return len(ids) > len(self.prompt) and tuple(ids[: len(said)]) == said
+
+
 @dataclass
 class Qwen38LanesSession:
     """The lane chain beside the traced chain; see the module docstring."""
@@ -94,10 +107,6 @@ class Qwen38LanesSession:
     session: Any = None
     model: Any = None
     mesh: Any = None
-    backbone_pager: Any = None
-    alignment_pager: Any = None
-    backbone_pool: Any = None
-    alignment_pool: Any = None
     verify: Any = None
     draft: Any = None
     traces: Any = None
@@ -120,6 +129,12 @@ class Qwen38LanesSession:
     warmup_ms: dict[str, float] = field(default_factory=dict)
     program_cache_entries: dict[str, int] = field(default_factory=dict)
     closed: bool = False
+    # What each lane holds of its last request's prompt (None: nothing a later request may go on from) and the buffers of it.
+    conversations: list["_Conversation | None"] = field(default_factory=list)
+    carries: list[Any] = field(default_factory=list)
+    # The conversation whose prompt the chain prefilled last: its caches still hold those rows (a reset keeps them).
+    prefilled: "_Conversation | None" = None
+    admitted: int = 0
     # Paged mode (the chain runs shared pools): the host mirror of the lane page table (lane -> block ids, a lane
     # without an entry is parked: its rows are zeros) and what the device table holds (None: unknown, write next sync).
     paged: bool = False
@@ -132,9 +147,9 @@ class Qwen38LanesSession:
     # -- the warm hook: allocation and compile before any capture ------------------------------
 
     def prepare(self, chain) -> None:
-        """The traced chain's warm hook (after its warm pass, before its captures, misses allowed): the pagers and
-        host slots, the lane verify and draft states, the warm imports at every residue into every lane, the eager
-        lane passes.  Nothing of the chain's own state is changed."""
+        """The traced chain's warm hook (after its warm pass, before its captures, misses allowed): the conversation
+        carries, the lane verify and draft states, a warm import into every lane, the eager lane passes.  Nothing of the
+        chain's own state is changed."""
 
         if chain.mtp is None:
             raise Qwen38LanesSessionError("the lanes need an MTP chain (--mtp)")
@@ -154,22 +169,16 @@ class Qwen38LanesSession:
         self.paged = paged = chain.paging is not None
         self.lane_pages = {}
         self.synced_pages = None
-        if paged:
-            backbone_layout = model.generic_lane_layout(chain.state, exclude_kv=True, exclude_compressed=True)
-        else:
-            backbone_layout = model.generic_lane_layout(chain.state)
-        alignment_generic = chain.mtp.alignment.generic_state.attention
-        alignment_layout = mtp_lanes.lane_alignment_layout(alignment_generic, context, shared=paged)
-        for name, layout in (("backbone", backbone_layout), ("alignment", alignment_layout)):
-            unallocated = [i for i, t in enumerate(layout.tensors()) if not t.is_allocated()]
-            if unallocated:
-                raise Qwen38LanesSessionError(f"{name} layout tensors {unallocated} are not allocated")
-        self.backbone_pager = Qwen38TTNNLanePager(mesh, contract, backbone_layout)
-        self.alignment_pager = Qwen38TTNNLanePager(mesh, contract, alignment_layout)
-        self.backbone_pool = Qwen38LaneHostPool(mesh, backbone_layout, 1)
-        self.alignment_pool = Qwen38LaneHostPool(mesh, alignment_layout, 1)
+        # A lane's conversation between its turns: on private caches only (a pool's blocks are the caller's), and only where
+        # the traced reset seeds the chunk states a turn goes on from.
+        self.conversations = [None] * self.lanes
+        self.carries = []
+        if not paged and chain.chunk_state is not None:
+            self.carries = [
+                mtp_lanes.Qwen38TTNNLaneCarry.allocate(chain.state, chain.chunk_state) for _ in range(self.lanes)
+            ]
         ttnn.synchronize_device(mesh)
-        self.dram["after_pagers"] = _dram_view(mesh)
+        self.dram["after_carries"] = _dram_view(mesh)
         self.verify = mtp_lanes.allocate_lane_verify_state(
             model,
             lanes=self.lanes,
@@ -208,30 +217,16 @@ class Qwen38LanesSession:
         ttnn.synchronize_device(mesh)
         self.dram["after_states"] = _dram_view(mesh)
         self.warmup_ms["allocate"] = (self.clock_ns() - started) / 1e6
-        # -- the warm imports: the generic state as the warm pass left it, at four consecutive positions into every lane
+        # -- the warm imports: the generic state as the warm pass left it, into every lane.  They compile the one program
+        # that every later move runs (the lanes' conversations too).
         started = self.clock_ns()
-        self.backbone_pager.evict(0, self.backbone_pool.slots[0])
-        self.alignment_pager.evict(0, self.alignment_pool.slots[0])
         base = int(chain.state.position.read())
-        gdn_layers = sum(1 for layer in model.layers if isinstance(layer.attention, gdn_module.Qwen38TTNNGDN))
-        if paged:  # real, distinct blocks per lane: the warm imports and eager passes write their rows
+        if paged:  # real, distinct blocks per lane: the eager passes write their rows
             self._write_warm_page_table(base)
-        for shift in range(IMPORT_RESIDUES):
-            position = base + shift
-            for lane in range(self.lanes):
-                mtp_lanes.import_lane_state(
-                    model,
-                    self.verify,
-                    lane,
-                    position=position,
-                    ple_context=None,
-                    gdn_phases=[position % gdn_module.CONV_KERNEL_SIZE] * gdn_layers,
-                    backbone_slot=self.backbone_pool.slots[0],
-                    backbone_pager=self.backbone_pager,
-                    alignment_slot=self.alignment_pool.slots[0],
-                    alignment_pager=self.alignment_pager,
-                    shared=paged,
-                )
+        for lane in range(self.lanes):
+            mtp_lanes.import_lane_state(
+                model, self.verify, lane, **self.chain_states(), position=base, ple_context=None
+            )
         ttnn.synchronize_device(mesh)
         self.warmup_ms["imports"] = (self.clock_ns() - started) / 1e6
         # -- the eager passes: the bootstrap on host-written rows, then one split step.  Narrow widths first (their device
@@ -295,9 +290,6 @@ class Qwen38LanesSession:
             *extra,
         ):
             acknowledge_corruptible(tensor)
-        for pager in (self.backbone_pager, self.alignment_pager):
-            for tensor in (*pager.packs.values(), *pager.kv_stagings):
-                acknowledge_corruptible(tensor)
         if paged:  # every lane parked until an admission sets its pages
             self.lane_pages = {}
             self.synced_pages = None
@@ -329,7 +321,7 @@ class Qwen38LanesSession:
 
         paging = self.chain.paging
         sets = len(self.buckets) * (1 + len(self.contexts))
-        span = base + IMPORT_RESIDUES + sets * EAGER_PASSES * self.verify.rows + 1
+        span = base + sets * EAGER_PASSES * self.verify.rows + 1
         blocks = max(1, -(-span // paging.page_size))
         if blocks > paging.max_blocks or 1 + self.lanes * blocks > paging.num_pages:
             raise Qwen38LanesSessionError(
@@ -640,7 +632,7 @@ class Qwen38LanesSession:
         return widths
 
     def growth_bytes_per_bank(self) -> dict[str, int]:
-        """The MEASURED DRAM growth of the lanes per bank: the states (pagers + lane states, the hook's allocations)
+        """The MEASURED DRAM growth of the lanes per bank: the states (carries + lane states, the hook's allocations)
         and the three traces."""
 
         states = (
@@ -695,7 +687,26 @@ class Qwen38LanesSession:
             "admission": dict(self.admission),
         }
 
+    def chain_states(self) -> dict[str, Any]:
+        """The single-stream states a lane's caches and carries are copied from and to."""
+
+        return {"generic": self.chain.state, "alignment": self.chain.mtp.alignment.generic_state.attention}
+
     # -- the device protocol (the driver thread) ------------------------------------------------
+
+    def lane_for(self, ticket: Qwen38LaneTicket, free: Sequence[int]) -> int:
+        """The lane of ``free`` that takes the request: the one that holds its conversation, else, among those the narrowest
+        width runs, one that holds none or the one whose conversation was served longest ago."""
+
+        held = {lane: self.conversations[lane] for lane in free if self.conversations[lane] is not None}
+        if not ticket.images:
+            going_on = [lane for lane, kept in held.items() if kept.goes_on_in(ticket.prompt_ids)]
+            if going_on:
+                return max(going_on, key=lambda lane: held[lane].position)
+        width = min(width for width in self.buckets if width > free[0])
+        return min(
+            (lane for lane in free if lane < width), key=lambda lane: held[lane].served if lane in held else -1
+        )
 
     def admit(
         self,
@@ -704,9 +715,11 @@ class Qwen38LanesSession:
         between: Callable[[str, int, int], float] | None = None,
         block_ids: Sequence[int] | None = None,
     ) -> Qwen38LaneAdmitted:
-        """Prefill the request's prompt on the traced chain, evict its generic and alignment states into the host
-        slots and import them into ``lane``.  An image prompt runs its images through the resident tower first; the
-        lane takes the prompt's rotary shift at the import (0 for text).
+        """Prefill the request's prompt on the traced chain and import its state into ``lane``, device to device.  A
+        prompt that goes on from the lane's last one (:class:`_Conversation`) starts at the last pass boundary of that
+        prompt: the chain takes the rows before it back from the lane, and the lane keeps them.  An image
+        prompt runs its images through the resident tower first; the lane takes the
+        prompt's rotary shift at the import (0 for text).
 
         ``between`` is the scheduler's yield point, called between the admission's device segments
         (:data:`ADMISSION_SEGMENTS`) with the device idle; it returns the seconds it spent (the decoding lanes'
@@ -751,62 +764,108 @@ class Qwen38LanesSession:
             if between is not None:
                 between("tower", len(ids), len(ids))
         started = self.clock_ns()
+        kept, self.conversations[lane] = self.conversations[lane], None  # until this request's state is in the lane
+        held, self.prefilled = self.prefilled, None
         session.reset()
-        suffix = list(ids)
+        start = 0
+        if kept is not None and not ticket.images and kept.goes_on_in(ids) and chain.chunk_states_at == 0:
+            start = kept.position
+            mtp_lanes.load_lane_carry(
+                model,
+                self.verify,
+                lane,
+                self.carries[lane],
+                **self.chain_states(),
+                chunk_state=chain.chunk_state,
+                position=start,
+                caches=held is not kept,
+            )
+            chain.chunk_states_at = start
+            session.committed, session.ple_context = ids[:start], kept.ple_context
+        suffix = ids[start:]
+        boundary = None  # where this prompt's last passes met, and the n-gram context there
+
+        def keep_boundary(position: int, context: tuple[int, int] | None) -> None:
+            nonlocal boundary
+            self.carries[lane].save(chain.state, chain.chunk_state)
+            boundary = position, context
+
+        first: tuple[Any, Any] | None = None  # the first token's queued read and its event
+
+        def queue_first_token() -> None:
+            nonlocal first
+            chain.execute_first_token()
+            first = chain.read_token_row_nonblocking(), chain.record_event()
+
+        # A text prompt runs whole in the passes, and its first token comes from the last row of the last one; the last
+        # token of an image prompt, and one that would need a pass of its own, takes a decode step.
+        whole = (
+            vision is None and chain.first_token_trace_id is not None and chain.last_token_joins(len(suffix), start)
+        )
         chunked = None
         if vision is not None and (
             session.prefill_mode != "chunked" or session.chunk_prefill_rows(len(suffix) - 1) < CHUNK_PREFILL_MIN_ROWS
         ):
             raise Qwen38LanesSessionError("an image prompt needs the chunked prefill (its pads never take 1-row steps)")
-        if session.prefill_mode == "chunked" and session.chunk_prefill_rows(len(suffix) - 1) >= CHUNK_PREFILL_MIN_ROWS:
+        if start or (
+            session.prefill_mode == "chunked" and session.chunk_prefill_rows(len(suffix) - 1) >= CHUNK_PREFILL_MIN_ROWS
+        ):
             chunked = session._prefill_chunked(
-                suffix[:-1],
-                suffix[-1],
+                suffix if whole else suffix[:-1],
+                None if whole else suffix[-1],
                 None,
                 vision,
                 between_chunks=None if between is None else between_chunks,
                 event_rows=None if between is None else ADMISSION_EVENT_ROWS,
+                at_boundary=keep_boundary if self.carries and vision is None else None,
+                after_last_row=queue_first_token if whole else None,
             )
             if chunked.stopped is not None:
                 raise Qwen38LanesSessionError(f"the chunked prefill stopped: {chunked.stopped!r}")
-            suffix = suffix[-1:]
-        with chain.loop_guard():
-            finish = session._prefill(suffix, None, None)
-        if finish is not None:
-            raise Qwen38LanesSessionError(f"the prefill ended early: {finish!r}")
-        pending = int(chain.read_token_row())
-        position = int(chain.position())
-        if position != len(ids):
-            raise Qwen38LanesSessionError(f"device position {position} after prefilling {len(ids)} tokens")
-        ple_context = session.ple_context
+            suffix = [] if whole else suffix[-1:]
+        if suffix:
+            with chain.loop_guard():
+                finish = session._prefill(suffix, None, None)
+            if finish is not None:
+                raise Qwen38LanesSessionError(f"the prefill ended early: {finish!r}")
+        position, ple_context = len(ids), session.ple_context
+
+        def import_state() -> None:
+            # The lane's rotary shift: the prompt's (the chunk driver's hand-off set the same on the traced chain; the
+            # prompt ends in text after its last image, so the shift is within the position's block start), 0 for text.
+            rope_shift = 0 if vision is None else min(vision.positions.shift_at(position), position & ~3)
+            mtp_lanes.import_lane_state(
+                model,
+                self.verify,
+                lane,
+                **self.chain_states(),
+                position=position,
+                ple_context=ple_context,
+                rope_shift=rope_shift,
+                kept_rows=start,
+            )
+
+        if first is not None:
+            if between is None:
+                import_state()  # queued behind the last pass: its host work hides there
+            ttnn.event_synchronize(first[1])
+            pending = int(chain.pending_value(first[0]))
+            chain.mark_ple_fenced()
+        else:
+            pending = int(chain.read_token_row())
         prefilled = self.clock_ns()
         if between is not None:
             between("prefilled", len(ids), len(ids))
-        evict_started = self.clock_ns()
-        self.backbone_pager.evict(0, self.backbone_pool.slots[0])
-        self.alignment_pager.evict(0, self.alignment_pool.slots[0])
-        evicted = self.clock_ns()
-        if between is not None:
-            between("evicted", len(ids), len(ids))
         import_started = self.clock_ns()
-        gdn_layers = sum(1 for layer in model.layers if isinstance(layer.attention, gdn_module.Qwen38TTNNGDN))
-        # The lane's rotary shift: the prompt's (the chunk driver's hand-off set the same on the traced chain; the
-        # prompt ends in text after its last image, so the shift is within the position's block start), 0 for text.
-        rope_shift = 0 if vision is None else min(vision.positions.shift_at(position), position & ~3)
-        mtp_lanes.import_lane_state(
-            model,
-            self.verify,
-            lane,
-            position=position,
-            ple_context=ple_context,
-            gdn_phases=[position % gdn_module.CONV_KERNEL_SIZE] * gdn_layers,
-            backbone_slot=self.backbone_pool.slots[0],
-            backbone_pager=self.backbone_pager,
-            alignment_slot=self.alignment_pool.slots[0],
-            alignment_pager=self.alignment_pager,
-            rope_shift=rope_shift,
-            shared=self.paged,
-        )
+        if first is None or between is not None:
+            import_state()
+        if int(chain.position()) != position:
+            raise Qwen38LanesSessionError(f"device position {chain.position()} after prefilling {len(ids)} tokens")
+        self.admitted += 1
+        if boundary is None and start:
+            boundary = start, kept.ple_context  # no later boundary: the carry stands
+        if boundary is not None:
+            self.conversations[lane] = self.prefilled = _Conversation(tuple(ids), *boundary, served=self.admitted)
         if self.paged:
             self.set_lane_pages(lane, block_ids)
             self.sync_page_tables()
@@ -815,7 +874,6 @@ class Qwen38LanesSession:
         timing = None if chunked is None else chunked.timing
         seconds = {
             "prefill": (prefilled - started) / 1e9 - spent,
-            "evict": (evicted - evict_started) / 1e9,
             "import": (imported - import_started) / 1e9,
         }
         if vision is not None:
@@ -828,8 +886,9 @@ class Qwen38LanesSession:
             vision=vision_record,
             prefill={
                 "mode": "teacher_forced" if chunked is None else "chunked",
-                "tokens": len(ids),
-                "forced_tokens": len(ids) if chunked is None else timing.alignment_steps + 1,
+                "tokens": len(ids) - start,
+                "reused_tokens": start,
+                "forced_tokens": len(ids) if chunked is None else timing.alignment_steps + (not whole),
                 "chunks": 0 if timing is None else timing.chunks,
                 "long_chunks": 0 if timing is None else timing.long_chunks,
                 "slabs": 0 if timing is None else timing.slabs,
@@ -896,7 +955,7 @@ class Qwen38LanesSession:
     # -- release ---------------------------------------------------------------------------------
 
     def close(self) -> None:
-        """The lane traces, the output, the draft and verify states, the pagers; before the chain's own close.  The
+        """The lane traces, the output, the draft and verify states, the carries; before the chain's own close.  The
         shared pools (paged mode) belong to the chain and stay."""
 
         if self.closed or self.mesh is None:
@@ -923,9 +982,8 @@ class Qwen38LanesSession:
             mtp_lanes.release_lane_verify_state(self.model, self.verify)
             self.verify = None
         self._transient_l1("release")
-        for pager in (self.backbone_pager, self.alignment_pager):
-            if pager is not None:
-                pager.release()
-        self.backbone_pager = self.alignment_pager = None
+        for carry in self.carries:
+            carry.deallocate()
+        self.carries = []
         ttnn.synchronize_device(mesh)
         self.closed = True

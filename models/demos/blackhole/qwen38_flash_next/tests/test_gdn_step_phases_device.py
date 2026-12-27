@@ -28,7 +28,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1" or os.environ.get("TT_METAL_DEVICE_PROFILER") != "1",
-    reason="requires a held four-die mesh and the device profiler (the report test reads the log the first one wrote)",
+    reason="requires a held four-chip mesh and the device profiler (the report test reads the log the first one wrote)",
 )
 
 DIES = MESH_SHAPE[1]

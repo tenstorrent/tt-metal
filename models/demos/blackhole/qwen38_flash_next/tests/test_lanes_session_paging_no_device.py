@@ -24,6 +24,7 @@ def _session(lanes: int = 4):
     session.paged = True
     session.lane_pages = {}
     session.synced_pages = None
+    session.conversations, session.carries, session.admitted = [None] * lanes, [], 0
     return session
 
 
@@ -80,7 +81,10 @@ def test_paged_admit_writes_the_chain_table_before_the_prefill_and_the_lane_tabl
         write_page_table=lambda ids: order.append(("chain_table", list(ids))),
         loop_guard=lambda: SimpleNamespace(__enter__=lambda s: None, __exit__=lambda *a: None),
         read_token_row=lambda: 42,
+        first_token_trace_id=None,
         position=lambda: 3,
+        state="state",
+        mtp=SimpleNamespace(alignment=SimpleNamespace(generic_state=SimpleNamespace(attention="qsa"))),
     )
 
     class _Guard:
@@ -92,10 +96,6 @@ def test_paged_admit_writes_the_chain_table_before_the_prefill_and_the_lane_tabl
 
     chain.loop_guard = lambda: _Guard()
 
-    class _Pager:
-        def evict(self, lane, slot):
-            order.append("evict")
-
     fake_session = SimpleNamespace(
         reset=lambda: order.append("reset"),
         prefill_mode="teacher",
@@ -106,13 +106,12 @@ def test_paged_admit_writes_the_chain_table_before_the_prefill_and_the_lane_tabl
     session.session, session.chain, session.lane_chain = fake_session, chain, object()
     session.mesh = None
     session.model = SimpleNamespace(layers=[])
-    session.backbone_pager = session.alignment_pager = _Pager()
-    session.backbone_pool = session.alignment_pool = SimpleNamespace(slots=[None])
     ticket = SimpleNamespace(prompt_ids=[5, 6, 7], images=None)
     admitted = session.admit(1, ticket, block_ids=[3, 4])
     assert admitted.pending == 42 and admitted.position == 3
-    assert order == [("chain_table", [3, 4]), "reset", "prefill", "evict", "evict", "import", "lane_table"]
-    assert imports[0]["shared"] is True
+    assert order == [("chain_table", [3, 4]), "reset", "prefill", "import", "lane_table"]
+    assert imports[0]["generic"] == "state" and imports[0]["alignment"] == "qsa" and imports[0]["kept_rows"] == 0
+    assert session.conversations == [None] * 4  # the blocks are the caller's: no conversation stays in the lane
     assert session.lane_pages == {1: [3, 4]}
     with pytest.raises(lanes_module.Qwen38LanesSessionError):  # allow-pytest.raises: paged needs the blocks
         session.admit(2, ticket)
@@ -130,7 +129,6 @@ def test_close_keeps_the_chain_pools(monkeypatch) -> None:
     session.traces = session.output = None
     pools = SimpleNamespace(kv="kv", index="index")
     session.chain = SimpleNamespace(pools=pools, mtp_paged_pools=pools)
-    session.backbone_pager = session.alignment_pager = None
     session.closed = False
     session.close()
     assert released == ["draft", "verify"] and session.closed
@@ -149,7 +147,7 @@ def test_paged_capacity_admission_drops_the_flat_kv_terms() -> None:
             paged["lanes_growth_remainders_bytes_per_bank"],
         )
         assert paged_remainders["lane_states"] < remainders["lane_states"]
-        assert paged_remainders["pagers"] < remainders["pagers"]
+        assert paged_remainders["carries"] == 0 < remainders["carries"]
         assert (
             paged["required_largest_contiguous_bytes_per_bank"] == session_module.RESIDENT_MIN_CONTIGUOUS_BYTES_PER_BANK
         )

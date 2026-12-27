@@ -15,7 +15,6 @@ from loguru import logger
 import ttnn
 from models.demos.blackhole.qwen38_flash_next.tests.test_gdn_rows_solve_device import (
     _PARAMS,
-    LANES,
     MESH_SHAPE,
     ROWS,
     TP,
@@ -29,9 +28,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.fused import (
     transient_l1,
 )
 
-pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-die mesh")
-
-TOTAL = LANES * ROWS
+pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh")
 
 
 def _expected(rows, router, votes, scale, guesses):
@@ -46,15 +43,17 @@ def _expected(rows, router, votes, scale, guesses):
 
 
 @pytest.mark.timeout(900)
+@pytest.mark.parametrize("lanes", (2, 4), ids=("two", "four"))
 @pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
 @pytest.mark.parametrize("device_params", [_PARAMS], indirect=True)
-def test_expert_prediction(tp_harness):
+def test_expert_prediction(tp_harness, lanes):
+    total = lanes * ROWS
     mesh = tp_harness.mesh_device
     _, layer = tp_harness.build_layer(0)
     gdn, w = layer.attention, layer.mlp.weights
     router = _router_host(w).float()
-    buffers = gdn_rows_solve.LaneBuffers(gdn, LANES, ROWS)
-    res = gr_span.resources(mesh, TOTAL)
+    res = gr_span.resources(mesh, total)
+    buffers = gdn_rows_solve.LaneBuffers(gdn, lanes, ROWS)
     res.reserve_preload(split_routed.ROUTER_RUN_BYTES)
     transient_l1.group(mesh).allocate()
     rng = torch.Generator().manual_seed(3)
@@ -65,16 +64,16 @@ def test_expert_prediction(tp_harness):
             host, dtype=dtype, layout=layout, device=mesh, memory_config=memory_config, mesh_mapper=mapper
         )
 
-    state = upload(torch.randn(LANES, TP * 12, 128, 128, generator=rng) * 0.05, ttnn.float32, 1)
-    window = upload(torch.randn(1, LANES, 32, TP * 2560, generator=rng), ttnn.bfloat16, 3)
+    state = upload(torch.randn(lanes, TP * 12, 128, 128, generator=rng) * 0.05, ttnn.float32, 1)
+    window = upload(torch.randn(1, lanes, 32, TP * 2560, generator=rng), ttnn.bfloat16, 3)
     buffers.counts = upload(torch.zeros(1, 1, 1, 32, dtype=torch.int32), ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
     projected = upload(
         torch.randn(1, 1, 32, TP * 4160, generator=rng), ttnn.bfloat16, 3, memory_config=ttnn.L1_MEMORY_CONFIG
     )
     guess, stage = expert_rows.first_guess(mesh), res.stage.tensor
-    guesses = expert_rows.roles(frozenset(res.beside)).guesses
+    prediction = expert_rows.Prediction(w.split_router, w.split_router_plan, guess, res.beside, total)
+    guesses = prediction.plan.guesses
     votes_at = (4 * guesses + 63) // 64 * 16  # in words
-    prediction = expert_rows.Prediction(w.split_router, w.split_router_plan, guess, res.beside, TOTAL)
 
     def solve(prediction):
         gdn_rows_solve.run_lanes(projected, buffers, state, window, gdn.weights.out, res.packed, prediction)
@@ -86,8 +85,8 @@ def test_expert_prediction(tp_harness):
 
     scale, missed = (0, 0), 0
     for index in range(6):
-        rows = (torch.randn(TOTAL, 2560, generator=rng) + torch.randn(1, 2560, generator=rng)).to(torch.bfloat16)
-        tiles = rows.reshape(TOTAL, 80, 2, 16).permute(1, 2, 0, 3).reshape(1, 1, 1, -1)
+        rows = (torch.randn(total, 2560, generator=rng) + torch.randn(1, 2560, generator=rng)).to(torch.bfloat16)
+        tiles = rows.reshape(total, 80, 2, 16).permute(1, 2, 0, 3).reshape(1, 1, 1, -1)
         tiles = torch.nn.functional.pad(tiles, (0, stage.shape[3] - tiles.shape[-1]))  # the marks behind the rows
         tiles = tiles.expand(1, 1, stage.shape[2], -1).contiguous()
         source = upload(tiles, ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=stage.memory_config())

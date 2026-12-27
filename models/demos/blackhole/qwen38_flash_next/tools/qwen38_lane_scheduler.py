@@ -20,10 +20,11 @@ budget's forced ``</think>`` is a host count override between the readback and t
 Device protocol (every call from the driver thread):
 
 * ``admit(lane, ticket, between=None) -> Qwen38LaneAdmitted``: prefill the request's prompt on the single-lane
-  chain (an image prompt's images through the resident tower first: the ``"tower"`` segment), evict its state into
-  the lane's host slot, import it into ``lane``; ``between(segment, done, total) -> seconds`` is called between the
+  chain (an image prompt's images through the resident tower first: the ``"tower"`` segment), import its state
+  into ``lane``; ``between(segment, done, total) -> seconds`` is called between the
   admission's device segments and runs the decoding lanes' pass when the stall budget says so (its segment records
   exclude the seconds it returns);
+* ``lane_for(ticket, free) -> int`` (optional): the free lane that takes the request, else the first;
 * ``write_counts(counts)``: the per-lane accept counts the coming commit takes (-1 commits nothing);
 * ``override_commit(lane, record, committed_rows)``: lane ``lane`` commits ``committed_rows`` of the pass ``record``
   (fewer than the device accepted): its position and device row rewound to ``start + committed_rows``, its n-gram
@@ -105,7 +106,7 @@ class _Boundary:
 @dataclass(frozen=True)
 class Qwen38LaneAdmitted:
     """What the device reports for an admission: the model's next token after the prompt (the first pass's row 0),
-    the position (the prompt length), the n-gram context, and the segments in seconds (prefill, evict, import)."""
+    the position (the prompt length), the n-gram context, and the segments in seconds (prefill, import)."""
 
     pending: int
     position: int
@@ -506,7 +507,7 @@ class Qwen38LaneScheduler:
             self._deliver(ticket, step)
 
     def _admit(self, device, ticket: Qwen38LaneTicket, lane: int, boundary: _Boundary) -> None:
-        """One admission into ``lane``: the device's prefill / evict / import in segments, the decoding lanes' pass
+        """One admission into ``lane``: the device's prefill / import in segments, the decoding lanes' pass
         between two segments once the admission work since their last pass reached the stall budget, then the
         stream's start and the boundary's writes for the new lane."""
 
@@ -680,7 +681,8 @@ class Qwen38LaneScheduler:
                         with self.lock:
                             self.waiting.extendleft(reversed(admit_now[index:]))
                         break
-                    self._admit(device, ticket, free[0], boundary)
+                    choose = getattr(device, "lane_for", None)
+                    self._admit(device, ticket, free[0] if choose is None else choose(ticket, free), boundary)
                 if self.active_count == 0:
                     continue
                 # -- the pass and every active lane's stream

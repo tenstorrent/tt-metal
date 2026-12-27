@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-"""The fused QSA index and main tails against their op chains on the four-die line (both BITWISE: outputs, the KV
+"""The fused QSA index and main tails against their op chains on the four-chip line (both BITWISE: outputs, the KV
 staging, the KV cache, the raw-key ring and the compressed index cache equal bit for bit), at a mid-block position and
 at a block-closing one; then a trace of back-to-back tail programs (the started handshake of BRIEF "Cross-program peer
 writes": the rope / staging cores raise "started" before their writers hand tiles into their buffers), replayed and
@@ -19,7 +19,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn import qsa
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import Qwen38MeshContract
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import qsa_block as qb
 
-pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-die mesh")
+pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh")
 
 CACHE = 4096
 BLOCKS = CACHE // qsa.COMPRESS_RATIO

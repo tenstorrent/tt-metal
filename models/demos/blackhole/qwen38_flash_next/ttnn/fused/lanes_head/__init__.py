@@ -14,6 +14,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+import torch
+
 import ttnn
 
 from .. import gr_span, halfprog, lm_head
@@ -22,11 +24,23 @@ from .. import program as fp
 NAME = "lanes_head"
 BF8, BF16, U32 = ttnn.bfloat8_b, ttnn.bfloat16, ttnn.uint32
 ENTRY_WORDS, PAIR_BYTES = 16, 16
+TOP_MAX = 32
 IN_FLIGHT = 2  # reads of 32 tiles a core
 CB_LAND, CB_X, CB_W, CB_LOGITS, CB_PAGE = range(5)  # kernels/lanes_head.h
 CB_HELD = 5, 6
 DEPTH = lm_head.K_TILES // lm_head.KB  # blocks of a core's stream buffer: a column group
 BLOCK_BYTES = lm_head.KB * lm_head.NC * fp.TILE_BYTES[ttnn.bfloat8_b]
+
+
+def entries(words):
+    """``(fp32 logits, column ids)`` of the ``top`` form's page words (an integer torch tensor)."""
+
+    words = words.long() & 0xFFFFFFFF
+    rank = words >> 16
+    bits = torch.where(rank >= 0x8000, rank ^ 0x8000, 0xFFFF - rank)
+    signed = torch.where(bits >= 0x8000, bits - 0x10000, bits) << 16
+    values = signed.to(torch.int32).view(torch.float32)
+    return values, 0xFFFF - (words & 0xFFFF)
 
 
 def serves(span, weight, rows: int) -> bool:
@@ -101,13 +115,19 @@ class Held:
             ttnn.deallocate(region)
 
 
-def consumer(span, weight, rows: int, held: Held | None = None, *, fill: bool = False, depth: int = DEPTH):
+def consumer(
+    span, weight, rows: int, held: Held | None = None, *, fill: bool = False, depth: int = DEPTH, top: int | None = None
+):
     """``(consumer, best)``: the head as the ``gr_span.Consumer`` of the final mixer's read, and the ``[1, 1, rows, 16]``
     uint32 ROW_MAJOR pages it fills: per row the largest logit's fp32 bits and its position among the device's columns.
-    ``held``: these blocks come from L1; with ``fill`` this call puts the last region's there. ``depth``: blocks of the stream buffer."""
+    ``held``: these blocks come from L1; with ``fill`` this call puts the last region's there. ``depth``: blocks of the stream buffer.
+    ``top``: pages ``[1, 1, rows, top]`` instead, per row the ``top`` largest logits as words that sort like them (:func:`entries`)."""
 
     mesh, cores = span.mesh, span.beside
-    out = fp.allocate((1, 1, rows, ENTRY_WORDS), U32, ttnn.ROW_MAJOR_LAYOUT, mesh)
+    if top is not None and (top % 16 or not 16 <= top <= TOP_MAX):
+        raise ValueError(f"{NAME} keeps 16 .. {TOP_MAX} logits a row in sixteens, not {top}")
+    out = fp.allocate((1, 1, rows, ENTRY_WORDS if top is None else top), U32, ttnn.ROW_MAJOR_LAYOUT, mesh)
+    pair_bytes = PAIR_BYTES if top is None else top * 4
     runs, grid = _runs(cores, mesh), halfprog.core_set(cores)
     short, tile = span.rows * 64, fp.TILE_BYTES[BF8]
     regions = () if held is None else held.regions
@@ -140,18 +160,18 @@ def consumer(span, weight, rows: int, held: Held | None = None, *, fill: bool = 
             )
             stream.common_runtime_args = [weight.buffer_address(), hub_noc.x, hub_noc.y, started_count]
             pick_rt = [(c, [i, run.column, run.groups, run.step * lm_head.NC]) for i, c, run in own]
-            pick_ct = [rows, span.rows, len(cores), *fp.accessor_args(out)]
+            pick_ct = [rows, span.rows, len(cores), *([] if top is None else [top]), *fp.accessor_args(out)]
             pick = fp.data_kernel(
-                source("pick"), own_set, pick_ct, pick_rt, processor=0, noc=1 - way, defines=defines
+                source("pick" if top is None else "pick_top"), own_set, pick_ct, pick_rt, processor=0, noc=1 - way, defines=defines
             )
             pick.common_runtime_args = [out.buffer_address(), *(v for p in first for v in (p.x, p.y))]
             kernels += [stream, pick]
         cbs = [
-            fp.cb_descriptor(CB_LAND, U32, PAIR_BYTES * len(cores), 1, grid),  # first: one address on every core
+            fp.cb_descriptor(CB_LAND, U32, pair_bytes * len(cores), 1, grid),  # first: one address on every core
             fp.cb_on_tensor(CB_X, span.stage.tensor, BF16, short, lm_head.K_TILES, grid, tile=(span.rows, fp.TILE)),
             fp.cb_descriptor(CB_W, BF8, tile, depth * lm_head.KB * lm_head.NC, grid),
             fp.cb_descriptor(CB_LOGITS, BF16, short, 2 * lm_head.NC, grid, tile=(span.rows, fp.TILE)),
-            fp.cb_descriptor(CB_PAGE, U32, max(64, PAIR_BYTES * rows), 1, grid),
+            fp.cb_descriptor(CB_PAGE, U32, max(64, pair_bytes * rows), 1, grid),
         ]
         for cb, (region, blocks) in zip(CB_HELD, regions):
             cbs.append(fp.cb_on_tensor(cb, region, BF8, tile, blocks * lm_head.KB * lm_head.NC, grid))

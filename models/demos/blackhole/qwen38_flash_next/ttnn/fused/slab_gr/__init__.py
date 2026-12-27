@@ -3,8 +3,8 @@
 
 """The gated residual of a prefill slab: its elementwise work as five programs over all cores.
 
-``read`` (``GR.read_rows`` for a slab) is ``stats`` -> all-gather -> ``norm`` -> down projection -> all-gather ->
-``low_rank`` -> up projection -> ``gate``; ``write`` adds the block output into the residual.  Each program does in one pass
+``read`` (``GR.read_rows`` for a slab) is ``load`` -> all-gather -> ``down`` -> all-gather -> ``up`` over sliced cores, or on a grid
+too small for them ``stats`` -> all-gather -> ``norm`` -> down projection -> all-gather -> ``low_rank`` -> up projection -> ``gate``; ``write`` adds the block output into the residual.  Each program does in one pass
 over its tiles, accumulating in the 32-bit DEST, what the composed chain does as five to eight ops with a DRAM round trip
 between each two; the projections and the two all-gathers stay ttnn ops.  Work is split by tile runs over the whole grid.
 
@@ -174,55 +174,73 @@ def write(residual, block_rows, coefficients, *, memory_config=L1):
     return fp.stamp_topology(out, residual, 3)
 
 
-# ---------------------------------------------------------------- the read as two programs over sliced cores
+# ---------------------------------------------------------------- the read as three programs over sliced cores
 #
-# ``down`` (normalize and project) and ``up`` (low rank, project back, gate) keep one core layout: a slice is a branch's half (10 hidden
-# tiles), served by a rectangle of 3 x 5 cores; the core at (i, j) of every rectangle belongs to group 3 j + i, which holds a share of
-# the row tiles.  So a core needs one 10-tile-wide block of each weight, the normalized tiles stay in its L1 between the two
-# programs, and only partial sums move, inside a group of eight (four) cores.
-SLICE, SLICES, SLICE_COLUMNS, SLICE_ROWS = 10, 8, 3, 5
-GROUPS = SLICE_COLUMNS * SLICE_ROWS
-GRID = (4 * SLICE_COLUMNS, 2 * SLICE_ROWS)
+# ``load`` (the residual into L1 and its statistics), ``down`` (normalize and project) and ``up`` (low rank, project back, gate) keep one core layout: a slice is a branch's half (10 hidden
+# tiles), served by one core of each group; a group holds a share of the row tiles, and a grid has as many as it has cores for (13 of
+# 110).  So a core needs one 10-tile-wide block of each weight, its residual tiles and then the normalized ones stay in its L1 between the programs, and
+# only partial sums move, inside a group of eight (four) cores.
+SLICE, SLICES = 10, 8
+GROUPS_MIN = 13  # fewer would hold more normalized rows each than fit beside the decode programs' persistent buffers
+
+
+def _groups(mesh) -> int:
+    grid = mesh.compute_with_storage_grid_size()
+    return int(grid.x) * int(grid.y) // SLICES
 
 
 def supports_slices(mesh) -> bool:
+    return _groups(mesh) >= GROUPS_MIN
+
+
+def _member(mesh, s: int, group: int):
+    """The slices' cores follow one another in row-major order."""
+
+    y, x = divmod(s * _groups(mesh) + group, int(mesh.compute_with_storage_grid_size().x))
+    return ttnn.CoreCoord(x, y)
+
+
+def _slice_cores(mesh):
+    """Every slice's cores: whole grid rows, then the start of the next."""
+
     grid = mesh.compute_with_storage_grid_size()
-    return (int(grid.x), int(grid.y)) == GRID
-
-
-def _member(s: int, group: int):
-    b, h = divmod(s, 2)
-    return ttnn.CoreCoord(b * SLICE_COLUMNS + group % SLICE_COLUMNS, h * SLICE_ROWS + group // SLICE_COLUMNS)
+    rows, rest = divmod(SLICES * _groups(mesh), int(grid.x))
+    ranges = [ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, rows - 1))]
+    if rest:
+        ranges.append(ttnn.CoreRange(ttnn.CoreCoord(0, rows), ttnn.CoreCoord(rest - 1, rows)))
+    return ttnn.CoreRangeSet(ranges)
 
 
 def _slice_layout(mesh, tile_rows: int) -> list:
     """(core, slice, group, first row tile, row tiles) of every core."""
 
-    base, extra = divmod(tile_rows, GROUPS)
-    share = [(g * base + min(g, extra), base + (g < extra)) for g in range(GROUPS)]
-    return [(_member(s, g), s, g, *share[g]) for s in range(SLICES) for g in range(GROUPS)]
+    groups = _groups(mesh)
+    base, extra = divmod(tile_rows, groups)
+    share = [(g * base + min(g, extra), base + (g < extra)) for g in range(groups)]
+    return [(_member(mesh, s, g), s, g, *share[g]) for s in range(SLICES) for g in range(groups)]
 
 
 def _slice_shares(mesh) -> dict:
     """Per (slice, group) the runtime arguments of slices.h ``WeightBlock``."""
 
-    noc = lambda x, y: mesh.worker_core_from_logical_core(ttnn.CoreCoord(x, y))
-    out = {}
+    out, groups = {}, _groups(mesh)
     for s in range(SLICES):
-        first = _member(s, 0)
-        xs = [int(noc(first.x + i, first.y).x) for i in range(SLICE_COLUMNS)]
-        ys = [int(noc(first.x, first.y + j).y) for j in range(SLICE_ROWS)]
-        out.update({(s, g): [g, *xs, *ys] for g in range(GROUPS)})
+        cores = [mesh.worker_core_from_logical_core(_member(mesh, s, g)) for g in range(groups)]
+        places = [int(c.x) | int(c.y) << 16 for c in cores]
+        out.update({(s, g): [g, *places] for g in range(groups)})
     return out
 
 
 def _slice_xy(mesh, slices, group: int) -> list:
-    cores = [mesh.worker_core_from_logical_core(_member(s, group)) for s in slices]
+    cores = [mesh.worker_core_from_logical_core(_member(mesh, s, group)) for s in slices]
     return [v for c in cores for v in (int(c.x), int(c.y))]
 
 
-def _slice_program(mesh, kernels, reader, writer, compute, reader_tensors, writer_tensors, cbs, named, semaphores: int):
-    cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(GRID[0] - 1, GRID[1] - 1))])
+def _slice_program(mesh, kernels, reader, writer, compute, reader_tensors, writer_tensors, cbs, named, semaphores: int, *,
+                   hidden=(HIDDEN, HIDDEN, HIDDEN), fidelity=ttnn.MathFidelity.HiFi3):  # fmt: skip
+    """``hidden``: what the reader, the writer and the compute kernel take for the residual's width."""
+
+    cores, named = _slice_cores(mesh), dict(named, groups=_groups(mesh))
     source = lambda file: fp.kernel_source(NAME, file)
     accessors = lambda tensors: [a for t in tensors for a in fp.accessor_args(t)]
     descriptors = []
@@ -233,9 +251,9 @@ def _slice_program(mesh, kernels, reader, writer, compute, reader_tensors, write
             descriptors.append(fp.cb_descriptor(index, dtype, fp.TILE_BYTES[dtype], pages, cores))
     program = fp.program_descriptor(
         [
-            fp.reader_kernel(source(kernels[0]), cores, accessors(reader_tensors), reader, named=named),
-            fp.writer_kernel(source(kernels[1]), cores, accessors(writer_tensors), writer, named=named),
-            fp.compute_kernel(source(kernels[2]), cores, [], compute, named=named, fidelity=ttnn.MathFidelity.HiFi3, fp32_dest=True,
+            fp.reader_kernel(source(kernels[0]), cores, accessors(reader_tensors), reader, named=dict(named, hidden=hidden[0])),
+            fp.writer_kernel(source(kernels[1]), cores, accessors(writer_tensors), writer, named=dict(named, hidden=hidden[1])),
+            fp.compute_kernel(source(kernels[2]), cores, [], compute, named=dict(named, hidden=hidden[2]), fidelity=fidelity, fp32_dest=True,
                               bfp8_pack_precise=True),
         ],
         descriptors,
@@ -245,38 +263,55 @@ def _slice_program(mesh, kernels, reader, writer, compute, reader_tensors, write
     ttnn.generic_op([*reader_tensors, *writer_tensors[1:], *resident, writer_tensors[0]], program)
 
 
-def down(residual, gathered_stats, gamma_rows, weight, *, epsilon: float, memory_config=L1):
-    """``(partial, normalized)``: this device's part of the low rank, ``[1, 1, T, 352]`` bfp8 (ten rank tiles, the injection tile), and the
-    normalized rows the ``up`` program takes, sharded in the L1 of the cores that made them."""
+def load(residual):
+    """``(statistics, resident)``: ``[1, 1, T, 32]`` fp32 L1, column 4 s = the sum of squares of each row over slice s, and the residual
+    tiles, each in the L1 of the core that serves it, for :func:`down`."""
 
     mesh, tile_rows = residual.device(), _rows_tiles(residual)
-    columns, layout, most = RANK_TILES + 1, _slice_layout(mesh, tile_rows), -(-tile_rows // GROUPS)
-    out = fp.allocate((1, 1, tile_rows * 32, columns * 32), MOVED, ttnn.TILE_LAYOUT, mesh, memory_config)
-    cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(GRID[0] - 1, GRID[1] - 1))])
-    normalized = fp.allocate(
-        (1, 1, GRID[0] * GRID[1] * most * 32, SLICE * 32), BF16, ttnn.TILE_LAYOUT, mesh,
+    layout, most = _slice_layout(mesh, tile_rows), -(-tile_rows // _groups(mesh))
+    resident = fp.allocate(
+        (1, 1, len(layout) * most * 32, SLICE * 32), BF16, ttnn.TILE_LAYOUT, mesh,
         ttnn.MemoryConfig(
             ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1,
-            ttnn.ShardSpec(cores, (most * 32, SLICE * 32), ttnn.ShardOrientation.ROW_MAJOR),
+            ttnn.ShardSpec(_slice_cores(mesh), (most * 32, SLICE * 32), ttnn.ShardOrientation.ROW_MAJOR),
         ),
     )  # fmt: skip
-    shares, inputs, outputs = _slice_shares(mesh), [residual, gathered_stats], [out, gamma_rows, weight]
+    out = fp.allocate((1, 1, tile_rows * 32, 32), FP32, ttnn.TILE_LAYOUT, mesh, L1)
+    _slice_program(
+        mesh, ("load_reader.cpp", "load_writer.cpp", "stats_compute.cpp"),
+        [(c, [residual.buffer_address(), f, n, s // 2, s % 2 * SLICE]) for c, s, g, f, n in layout],
+        [(c, [out.buffer_address(), f, n, s]) for c, s, g, f, n in layout],
+        [(c, [n]) for c, s, g, f, n in layout],
+        [residual], [out], [(0, resident, 0), (1, BF16, 1), (2, FP32, 1), (16, FP32, 2)],
+        dict(tile_rows=tile_rows, slice=SLICE), 0, hidden=(HIDDEN, SLICE, SLICE), fidelity=FIDELITY,
+    )  # fmt: skip
+    return fp.stamp_topology(out, residual, 3), resident
+
+
+def down(resident, gathered_stats, gamma_rows, weight, reference, *, epsilon: float, memory_config=L1):
+    """``(partial, normalized)``: this device's part of the low rank, ``[1, 1, T, 352]`` bfp8 (ten rank tiles, the injection tile), and the
+    normalized rows the ``up`` program takes, in the place of :func:`load`'s ``resident``.  ``reference``: the residual."""
+
+    mesh, tile_rows, normalized = resident.device(), _rows_tiles(reference), resident
+    columns, layout, most = RANK_TILES + 1, _slice_layout(mesh, tile_rows), -(-tile_rows // _groups(mesh))
+    out = fp.allocate((1, 1, tile_rows * 32, columns * 32), MOVED, ttnn.TILE_LAYOUT, mesh, memory_config)
+    shares, inputs, outputs = _slice_shares(mesh), [gathered_stats], [out, gamma_rows, weight]
     # rows of partials between compute and writer: a long slab's normalized tiles leave room for one beside the MTP decode's buffers
     parts = 2 if most <= 5 else 1
     at = lambda tensors: [t.buffer_address() for t in tensors]
     _slice_program(
         mesh, ("down_reader.cpp", "down_writer.cpp", "down_compute.cpp"),
-        [(c, [*at(inputs), f, n, s // 2, s % 2 * SLICE]) for c, s, g, f, n in layout],
+        [(c, [*at(inputs), f, n, s // 2]) for c, s, g, f, n in layout],
         [(c, [*at(outputs), f, n, s, s * SLICE, *_slice_xy(mesh, range(SLICES), g), *shares[s, g]]) for c, s, g, f, n in layout],
         [(c, [n, s]) for c, s, g, f, n in layout],
         inputs, outputs,
         [(0, normalized, 0), (1, FP32, 2 * TP_SIZE), (2, FP32, SLICE), (3, FP32, 1), (4, BF16, 1), (5, weight.dtype, SLICE * columns),
          (6, normalized, 0), (7, FP32, parts * columns), (8, FP32, SLICES * columns), (16, MOVED, columns)],
-        dict(hidden=HIDDEN, slice=SLICE, tile_rows=tile_rows, devices=TP_SIZE, columns=columns, stride=PARTIAL_TILES, ahead=2,
+        dict(slice=SLICE, tile_rows=tile_rows, devices=TP_SIZE, columns=columns, stride=PARTIAL_TILES, ahead=2,
              members=SLICES, inv_width=_bits(1.0 / HIDDEN_WIDTH), eps=_bits(epsilon)),
         3 + SLICES,
     )  # fmt: skip
-    return fp.stamp_topology(out, residual, 3), normalized
+    return fp.stamp_topology(out, reference, 3), normalized
 
 
 def up(gathered_partials, normalized, weight, reference, *, dtype=BF16, memory_config=ttnn.DRAM_MEMORY_CONFIG):
@@ -285,7 +320,7 @@ def up(gathered_partials, normalized, weight, reference, *, dtype=BF16, memory_c
     """
 
     mesh, tile_rows = gathered_partials.device(), _rows_tiles(gathered_partials)
-    layout, most = _slice_layout(mesh, tile_rows), -(-tile_rows // GROUPS)
+    layout = _slice_layout(mesh, tile_rows)
     out = fp.allocate((1, 1, tile_rows * 32, HIDDEN * 32), dtype, ttnn.TILE_LAYOUT, mesh, memory_config)
     inject = fp.allocate(
         (1, BRANCHES, tile_rows * 32, 32), BF16, ttnn.TILE_LAYOUT, mesh
@@ -301,8 +336,8 @@ def up(gathered_partials, normalized, weight, reference, *, dtype=BF16, memory_c
         [gathered_partials], outputs,
         [(0, gathered_partials.dtype, TP_SIZE * (RANK_TILES + 1)), (1, BF16, RANK_TILES), (2, BF16, 1), (3, BF16, SLICES * RANK_TILES),
          (4, BF16, BRANCHES), (5, weight.dtype, RANK_TILES * SLICE), (6, normalized, 0), (7, FP32, 2 * SLICE), (8, FP32, BRANCHES * SLICE),
-         (16, dtype, 2 * SLICE)],
-        dict(hidden=HIDDEN, slice=SLICE, tile_rows=tile_rows, devices=TP_SIZE, rank=RANK_TILES, stride=BRANCHES * HIDDEN, members=SLICES,
+         (9, BF16, SLICE), (16, dtype, SLICE)],
+        dict(slice=SLICE, tile_rows=tile_rows, devices=TP_SIZE, rank=RANK_TILES, stride=BRANCHES * HIDDEN, members=SLICES,
              branches=BRANCHES),
         4 + BRANCHES,
     )  # fmt: skip

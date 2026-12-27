@@ -215,8 +215,8 @@ if [[ -n "$lanes" ]]; then
     single=gr_span,greedy_rows,gdn_rows_solve,mtp_mix,draft_glue,qsa_rows_attend
     export QWEN38_FUSED_OFF="${QWEN38_FUSED_OFF:+$QWEN38_FUSED_OFF,}$single"
     export QWEN38_GDN_IN_ROWS_STRIPS="${QWEN38_GDN_IN_ROWS_STRIPS:-core}"
-    # two users of four rows: their pass runs its layer boundaries on gr_span's eight-row form
-    if [[ -n "$mtp" ]] && (( lanes * (mtp + 1) == 8 )); then export QWEN38_LANES_SPAN="${QWEN38_LANES_SPAN:-1}"; fi
+    # two or four users of four rows: their pass runs its layer boundaries on gr_span's eight- or sixteen-row form
+    if [[ -n "$mtp" ]] && (( mtp == 3 && (lanes == 2 || lanes == 4) )); then export QWEN38_LANES_SPAN="${QWEN38_LANES_SPAN:-$(( lanes == 4 ? 4 : 1 ))}"; fi
 fi
 [[ -z "$lanes_stall_budget" ]] || args+=(--lanes-stall-budget "$lanes_stall_budget")
 [[ -z "$acceptance" ]] || args+=(--acceptance-prompts "$HERE/acceptance/greedy-prompts.jsonl")

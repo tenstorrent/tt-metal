@@ -87,7 +87,7 @@ def test_routed_sum(tp_harness):
         ), "ids"
         weight = ttnn.to_torch(ttnn.get_device_tensors(scores_rm)[0]).float().reshape(rows, TOP_K)
         inputs = (
-            upload(mesh, hidden[None, None], ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT),
+            upload(mesh, hidden[None, None], ttnn.bfloat16),
             ids_rm,
             scores_rm,
             masks,

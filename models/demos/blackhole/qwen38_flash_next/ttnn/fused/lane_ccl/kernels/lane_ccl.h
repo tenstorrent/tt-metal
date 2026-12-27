@@ -16,10 +16,11 @@
 
 constexpr uint32_t sem_ready = 0, sem_done = 1;
 constexpr uint32_t half_bytes = 1024;
+constexpr uint32_t slot_bytes = LANE_SLOT_BYTES;  // a group's tiles, or a packet of another program's (qsa_lanes)
 
 // Rank `rank`'s slot of call `call` on a landing core (one address on every core and device).
 FORCE_INLINE uint32_t landing_slot(uint32_t landing, uint32_t call, uint32_t rank) {
-    return landing + ((call & 1) * devices + rank) * group_tiles * half_bytes;
+    return landing + ((call & 1) * devices + rank) * slot_bytes;
 }
 
 struct Counters {

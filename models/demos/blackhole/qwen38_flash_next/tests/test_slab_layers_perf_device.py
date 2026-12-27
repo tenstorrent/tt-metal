@@ -30,7 +30,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.moe import Qwen38TTNNMoESyncP
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1",
-    reason="a device test: set QWEN38_FUSED_DEVICE_TEST=1 on a held four-die line (the no-device sets are masked)",
+    reason="a device test: set QWEN38_FUSED_DEVICE_TEST=1 on a held four-chip line (the no-device sets are masked)",
 )
 PARAMS = {**DEVICE_PARAMS, "trace_region_size": 200 << 20}
 REPEATS = int(os.environ.get("SLAB_REPEATS", "8"))

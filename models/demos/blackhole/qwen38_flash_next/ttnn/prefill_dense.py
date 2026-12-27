@@ -354,9 +354,12 @@ class Qwen38TTNNPrefillDense:
         )
 
     def partial(self, activation, weight, *, compute_kernel_config):
-        """``activation @ weight`` on each device's K shard in bf16, for ttnn/fused/slab_scatter to send and sum."""
+        """``activation @ weight`` on each device's K shard, for ttnn/fused/slab_scatter to send and sum: in bfp8, half of bf16's
+        time on the links."""
 
-        return self._matmul(activation, self._copies[weight.tensor_id], None, compute_kernel_config)
+        return self._matmul(
+            activation, self._copies[weight.tensor_id], None, compute_kernel_config, dtype=ttnn.bfloat8_b
+        )
 
     def linear_reduce_scatter(
         self, activation, weight, *, cluster_axis: int, topology, math_fidelity, memory_config=None, output_tensor=None

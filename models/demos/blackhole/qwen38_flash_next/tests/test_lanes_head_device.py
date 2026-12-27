@@ -18,9 +18,10 @@ from models.demos.blackhole.qwen38_flash_next.tests import test_gr_span_device a
 from models.demos.blackhole.qwen38_flash_next.tests.helpers.tp_harness import DEVICE_PARAMS
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import gr_span, lanes_head, lm_head, transient_l1
 
-pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-die mesh")
+pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh")
 
 TP, B, H = 4, 4, 2560
+TOP = lanes_head.TOP_MAX
 
 
 def traced_us(mesh, call, calls=20):
@@ -108,6 +109,21 @@ def test_lanes_head(mesh_device, rows_of_tile):
                 assert abs(value - own) < 0.05 * scale, (step, d, r, value, own)
         logger.info(f"RESULT step {step}: {rows} rows, {exact} of {TP * rows} ids exactly torch's")
         assert exact >= TP * rows * 3 // 4
+        residual = upload(mesh, x, ttnn.bfloat16, dim=3)
+        consumer, lists = lanes_head.consumer(res, head, rows, top=TOP)
+        call(residual, injection, consumer=consumer)
+        for d, (page, one) in enumerate(zip(ttnn.get_device_tensors(lists), ttnn.get_device_tensors(best))):
+            words, one = ttnn.to_torch(page).reshape(rows, TOP).long() & 0xFFFFFFFF, ttnn.to_torch(one).reshape(rows, -1)
+            assert bool((words[:, :-1] > words[:, 1:]).all())  # descending, every id once
+            values, ids = lanes_head.entries(words)
+            assert torch.equal(values[:, 0].view(torch.int32), one[:, 0].int()) and torch.equal(ids[:, 0], one[:, 1].long())
+            for r in range(rows):
+                own, scale = logits[r].roll(977 * d), float(logits[r].std())
+                assert float((own[ids[r]] - values[r].double()).abs().max()) < 0.05 * scale
+                left = own.clone()
+                left[ids[r]] = -torch.inf
+                assert float(left.max()) < float(values[r, -1]) + 0.05 * scale, (step, d, r)
+        ttnn.deallocate(lists)
         ttnn.deallocate(best)
 
     def mixer():
@@ -118,4 +134,10 @@ def test_lanes_head(mesh_device, rows_of_tile):
         call(residual, injection, consumer=consumer)
         ttnn.deallocate(best)
 
+    def lists():
+        consumer, best = lanes_head.consumer(res, head, ROWS, top=TOP)
+        call(residual, injection, consumer=consumer)
+        ttnn.deallocate(best)
+
+    logger.info(f"RESULT with {TOP} logits a row {traced_us(mesh, lists):.1f} us")
     logger.info(f"RESULT mixer {traced_us(mesh, mixer):.1f} us, with the head {traced_us(mesh, both):.1f} us")

@@ -854,15 +854,17 @@ class Qwen38TTNNGatedResidual:
         from models.demos.blackhole.qwen38_flash_next.ttnn.fused import slab_gr
 
         l1 = slab_working_memory_config(rows)
-        stats = slab_gr.stats(residual_rows)
+        sliced = slab_gr.supports_slices(self.mesh_device)
+        stats, resident = slab_gr.load(residual_rows) if sliced else (slab_gr.stats(residual_rows), None)
         gathered_stats = ttnn.all_gather(stats, dim=3, cluster_axis=TP_AXIS, memory_config=l1)
         _deallocate(stats)
-        if slab_gr.supports_slices(self.mesh_device):
+        if sliced:
             partial, normalized = slab_gr.down(
-                residual_rows,
+                resident,
                 gathered_stats,
                 self.weights.norm_scale_rows,
                 self.prefill_dense.copy(self.weights.down_inject),
+                residual_rows,
                 epsilon=self.weights.epsilon,
                 memory_config=l1,
             )

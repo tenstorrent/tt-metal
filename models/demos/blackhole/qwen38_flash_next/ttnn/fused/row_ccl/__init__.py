@@ -116,17 +116,19 @@ def _hub_set() -> ttnn.CoreRangeSet:
     return ttnn.CoreRangeSet([ttnn.CoreRange(HUB, HUB)])
 
 
-def _new_family(mesh, rows_max: int, transient=None) -> _Family:
+def _new_family(mesh, rows_max: int, transient=None, cores=None) -> _Family:
     """The slots and counters of one user of the line; with ``transient`` (``transient_l1.TransientL1``) the slots are that
-    group's: set while it is allocated."""
+    group's: set while it is allocated. ``cores``: the slots' tensor has a shard on each of these (the hub among them): the L1
+    under the slots of the others, which the allocator cannot give to anything else, is the caller's."""
 
     words = (2 * TP_SIZE * slot_stride(rows_max) + SLOT_ALIGN) // 4
     memory_config = ttnn.MemoryConfig(
         ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
         ttnn.BufferType.L1,
-        ttnn.ShardSpec(_hub_set(), [1, words], ttnn.ShardOrientation.ROW_MAJOR),
+        ttnn.ShardSpec(cores or _hub_set(), [1, words], ttnn.ShardOrientation.ROW_MAJOR),
     )
-    make = lambda: fp.allocate((1, 1, 1, words), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, mesh, memory_config)  # noqa: E731
+    shape = (1, 1, 1 if cores is None else cores.num_cores(), words)
+    make = lambda: fp.allocate(shape, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, mesh, memory_config)  # noqa: E731
     slots = make() if transient is None else None
     data = tuple(ttnn.create_global_semaphore(mesh, _hub_set(), 0) for _ in range(2))
     seq = ttnn.create_global_semaphore(mesh, _hub_set(), 0)
@@ -173,14 +175,16 @@ def prepare(mesh, rows: int = ROWS_MAX) -> None:
         )
 
 
-def line_program(mesh, line, kernels, cbs, semaphores, core):
+def line_program(mesh, line, kernels, cbs, semaphores, core, links=(LINK,)):
     """The mesh program of a fused program whose hub ``core`` drives the device line itself: ``kernels(rank, backward,
-    forward)`` builds a rank's kernels from the fabric connection arguments of its two directions."""
+    forward)`` builds a rank's kernels from the fabric connection arguments of its two directions (of each of ``links`` in turn)."""
 
     program = ttnn.MeshProgramDescriptor()
     for rank, (coordinate, node) in enumerate(line.ranks()):
         seed = fp.program_descriptor(kernels(rank, [], []), cbs=cbs, semaphores=semaphores)
-        connect = lambda peer: list(ttnn.setup_fabric_connection(mesh, node, line.nodes[peer], LINK, seed, core))
+        connect = lambda peer: [  # noqa: E731
+            arg for link in links for arg in ttnn.setup_fabric_connection(mesh, node, line.nodes[peer], link, seed, core)
+        ]
         backward = connect(rank - 1) if rank > 0 else []
         forward = connect(rank + 1) if rank + 1 < TP_SIZE else []
         program[ttnn.MeshCoordinateRange(coordinate, coordinate)] = ttnn.ProgramDescriptor(

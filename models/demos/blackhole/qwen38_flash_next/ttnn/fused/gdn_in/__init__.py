@@ -71,7 +71,8 @@ MARKS_BYTES = 64  # behind the stage's rows (gr_span/kernels/gr_span.h STAGE_MAR
 STAMPS_ENV = "QWEN38_GDN_IN_STAMPS"
 ROWS_NAME = "gdn_in_rows"
 MAX_ROWS = 8
-SHORT_TILE_ROWS = (4, 8)  # row counts that are a tile height whose face runs are whole 64 B words
+CONSUMER_ROWS_MAX = 16  # inside gr_span
+SHORT_TILE_ROWS = (4, 8, 16)  # row counts that are a tile height whose face runs are whole 64 B words
 PACKET_BYTES = 2560  # the largest fabric packet the row collectives send on this mesh
 QKV_TILES = 2560 // fp.TILE  # the q|k|v columns lead the projection
 NONE = 0xFF  # the kernels' "no semaphore"
@@ -110,8 +111,9 @@ class Resources:
         """``transient``: the resources of :func:`lanes_consumer`, whose rows another program gathers: no landing buffer, and
         the stage is that group's."""
 
-        if not 1 <= rows <= MAX_ROWS:
-            raise ValueError(f"gdn_in carries 1..{MAX_ROWS} rows, got {rows}")
+        most = MAX_ROWS if transient is None else CONSUMER_ROWS_MAX
+        if not 1 <= rows <= most:
+            raise ValueError(f"gdn_in carries 1..{most} rows, got {rows}")
         self.rows = rows
         self.group = halfprog.Group(mesh)
         # ``core``: gdn_core's resources, whose in-proj strips, weight CB and prefetch tags this program takes
@@ -360,7 +362,8 @@ class WeightAhead:
         runs = {c: (EVERY_BANK, first + j * bank_run) for j, c in enumerate(span.workers)}
         first = weight.buffer_address()
         runs |= {c: (b, first + columns.first(i) * tile) for c, b, i in res.placement.workers if i < columns.per_bank}
-        blocks = min(columns.chunks * K_TILES, HELD_TILES_MAX // columns.nc) // KB
+        most = HELD_TILES_MAX
+        blocks = min(columns.chunks * K_TILES, most // columns.nc) // KB
         size = max(SPAN_TILES, blocks * KB * columns.nc) * tile
         mesh = weight.device()
         region = _l1_region(mesh, list(runs), size)
@@ -771,7 +774,7 @@ def attach_rows(gdn, rows_state) -> Resources | None:
 
 def _qualifies_rows(gdn, rows_state) -> bool:
     """Shapes and layouts only: the 32-row verify tile, 2..MAX_ROWS rows, the 2-reader BF8 weight on a 1 x 4 mesh of
-    8-bank dies, a device ``qkv`` tile."""
+    8-bank chips, a device ``qkv`` tile."""
 
     constants = getattr(rows_state, "constants", None)
     qkv = getattr(rows_state, "qkv", None)

@@ -132,7 +132,6 @@ inline void lead_merge_rows(uint32_t base, uint32_t* bits, uint16_t* experts, ui
 // word each behind the lists there, which NCRISC clears before the logits can exist.
 constexpr uint32_t SPLIT_RISCS = 4, UNPACK_ROW = 2, PACK_ROW = 3;
 constexpr uint32_t SCAN_FLAGS = ROWS_MAX * LIST_WORDS;  // words of cb_scan in front of them
-constexpr uint32_t SCAN_BYTES = (SCAN_FLAGS + 16) * 4;
 
 template <bool heads_in_registers, bool unrolled>
 inline void compute_scan_row(uint32_t logits, uint32_t lists, uint32_t cand, uint32_t scan_core, uint32_t row) {

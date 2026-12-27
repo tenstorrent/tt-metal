@@ -565,6 +565,9 @@ def test_layer_and_model_lane_bodies_are_the_generic_walk_over_lanes() -> None:
     )
     # The generic 1-row model body is untouched.
     assert "derive_qsa_position_inputs(state.position.scalar" in inspect.getsource(
+        model_module.Qwen38TTNNTextModel.decode_position_inputs
+    )
+    assert "self.decode_position_inputs(state)" in inspect.getsource(
         model_module.Qwen38TTNNTextModel.forward_decode_generic_tail
     )
     assert "lanes" not in inspect.getsource(layer_module.Qwen38TTNNDecoderLayer.forward_decode_generic)

@@ -1001,30 +1001,6 @@ def test_kv_scratch_rows_are_one_import_chunk(expect_error, context, expected):
             mtp_lanes.kv_scratch_rows(bad)
 
 
-@pytest.mark.parametrize("lane,context", ((0, 8192), (2, 8192), (3, 16384), (1, 2048)))
-def test_kv_slab_lands_in_the_lane_in_chunks_the_cache_rows_divide(fake, lane, context):
-    """A 4-lane cache of ``4C + scratch`` rows takes a lane's C-row slab as scratch-sized writes (the fake refuses a
-    write whose rows do not divide the cache rows, as the device op does); the other lanes and the scratch keep."""
-
-    use_aliasing_view(fake.ttnn)
-    lanes, scratch = 4, mtp_lanes.kv_scratch_rows(context)
-    cache = FakeTensor(
-        [torch.full((1, 1, lanes * context + scratch, 512), 3.0, dtype=torch.bfloat16) for _ in range(TP)],
-        BF16,
-        ROW_MAJOR,
-        1,
-    )
-    torch.manual_seed(context + lane)
-    slab = FakeTensor([bf16_randn(1, 1, context, 512) for _ in range(TP)], BF16, ROW_MAJOR, 1)
-    mtp_lanes.write_kv_slab_lane(cache, slab, lane, context, label="test")
-    for d in range(TP):
-        rows = cache.torch_shards()[d][0, 0]
-        assert torch.equal(rows[lane * context : (lane + 1) * context], slab.torch_shards()[d][0, 0])
-        others = torch.cat([rows[: lane * context], rows[(lane + 1) * context :]])
-        assert torch.equal(others, torch.full_like(others, 3.0))
-    assert slab.alive and cache.alive
-
-
 @pytest.mark.parametrize(
     "family,axis,shape",
     (("compressed", 0, (1, 1, 96, 128)), ("staging", 1, (1, 1, 32, 512)), ("recurrent", 0, (1, 12, 128, 128))),
@@ -1055,134 +1031,212 @@ def test_pager_lane_slice_of_a_one_lane_layout_is_a_packed_copy_not_a_view_of_th
     assert all(torch.equal(s, w.narrow(axis, 2, 1)) for s, w in zip(lane2.torch_shards(), lanes4.torch_shards()))
 
 
-def test_pack_slices_of_a_one_layer_family_are_owned_not_the_pack(fake):
-    """The alignment layer's packs hold one layer each and a 1-lane layout's lane slice spans the whole tensor: the
-    import's slice must be a copy the import may release, never the pack (or the state) itself."""
+def _host_move(anchor, pages, rows=()) -> None:
+    """``fused.lane_move.move`` on the torch-backed tensors: pages and history tiles over every device's shard."""
 
-    pack = _pack([torch.full((1, 1, 32, 128), 5.0, dtype=torch.bfloat16) for _ in range(TP)], BF16, TILE)
-    assert fake.ttnn.slice(pack, (0, 0, 0, 0), (1, 1, 32, 128)) is pack  # the device op's no-op path, modelled
-    part = mtp_lanes._slice0(pack, 0)
-    assert part is not pack and part.tensor_id != pack.tensor_id
-    assert all(torch.equal(a, b) for a, b in zip(part.torch_shards(), pack.torch_shards()))
-    fake.ttnn.deallocate(part)
-    assert pack.alive and not part.alive
-    two = _pack([torch.arange(2 * 32 * 128, dtype=torch.float32).reshape(2, 1, 32, 128) for _ in range(TP)], FP32, TILE)
-    second = mtp_lanes._slice0(two, 1)
-    assert all(torch.equal(s[0], t[1]) for s, t in zip(second.torch_shards(), two.torch_shards()))
+    def cells(shard, tensor):
+        if tensor.layout == ROW_MAJOR:
+            return shard.reshape(-1, shard.shape[-1])
+        height, width = shard.shape[-2:]
+        padded = torch.nn.functional.pad(shard, (0, -width % 32, 0, -height % 32))
+        tiles = padded.reshape(-1, padded.shape[-2] // 32, 32, padded.shape[-1] // 32, 32).transpose(2, 3)
+        return tiles.reshape(-1, 32, 32)
+
+    def land(target, first, values):
+        for d, shard in enumerate(target.torch_shards()):
+            held = cells(shard, target).clone()
+            held[first : first + len(values[d])] = values[d]
+            if target.layout != ROW_MAJOR:
+                height, width = (-(-size // 32) for size in shard.shape[-2:])
+                held = held.reshape(-1, height, width, 32, 32).transpose(2, 3).reshape(-1, height * 32, width * 32)
+                held = held[:, : shard.shape[-2], : shard.shape[-1]]
+            target.locals[d].copy_(held.reshape(shard.shape))
+
+    for run in pages:
+        land(run.target, run.to, [cells(s, run.source)[run.first :][: run.count] for s in run.source.torch_shards()])
+    for item in rows:
+        values = [torch.zeros(item.tiles, 32, 32, dtype=torch.bfloat16) for _ in range(TP)]
+        for row, (source, source_row) in enumerate(item.rows):
+            for d, shard in enumerate(source.torch_shards()):
+                values[d][:, row] = cells(shard, source)[: item.tiles, source_row]
+        land(item.target, item.to, values)
 
 
-@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
-@pytest.mark.parametrize("lane,phase", ((0, 0), (2, 1), (3, 3), (1, 2)))
-def test_gdn_lane_import_lands_the_recurrent_state_and_the_ring_history_in_one_lane(fake, gdn_weights, lane, phase):
+def _host_page_count(tensor) -> int:
+    shape = tensor.torch_shards()[0].shape
+    if tensor.layout == ROW_MAJOR:
+        return math.prod(shape[:-1])
+    return math.prod(shape[:-2]) * -(-shape[-2] // 32) * -(-shape[-1] // 32)
+
+
+def _import_world(fake, monkeypatch, gdn_weights, lanes: int, position: int, context):
+    """A chain of one GDN and one QSA layer and the MTP layer's QSA at ``position``, and the lane states it moves to, every
+    lane tensor filled with a constant; the B=1 seed forms give the histories' reference."""
+
     use_aliasing_view(fake.ttnn)
-    _, weights = gdn_weights
-    module = make_gdn_module(weights)
-    generic = seed_gdn_state(module, 70 + lane)
-    generic.conv_phase = phase
-    rows_state_b1 = module.allocate_rows_state(module.allocate_rows_constants(5))
-    module.sync_rows_history_from_state(generic, rows_state_b1)  # the B=1 seed form
-    # The 1-lane image as the pager packs it: recurrent [G,12,128,128], conv rows [1,4G,1,W] (slot s at row 4g + s).
-    conv_rows = [
-        torch.cat([slot.torch_shards()[d].reshape(1, 1, 1, -1) for slot in generic.conv], dim=1) for d in range(TP)
-    ]
-    pager = SimpleNamespace(
-        packs={
-            "recurrent": _pack([x.clone() for x in generic.recurrent.torch_shards()], FP32, TILE, 1),
-            "conv": _pack(conv_rows, BF16, ROW_MAJOR, 3),
-        }
-    )
-    conv_tiles = fake.ttnn.to_layout(pager.packs["conv"], TILE)
-    lanes = 4
-    constants = module.allocate_rows_constants(5)
-    lane_state = module.allocate_lane_state(lanes)
-    lane_rows = module.allocate_lane_rows_state(constants, module.allocate_lane_rows_constants(lanes, 5))
-    for local in lane_state.recurrent.locals:
-        local.fill_(7.0)  # the other lanes' states must survive the import untouched
-    mtp_lanes.import_gdn_lane(lane_state, lane_rows, pager, conv_tiles, 0, phase=phase, lane=lane)
-    for d in range(TP):
-        assert torch.equal(lane_state.recurrent.locals[d][lane], generic.recurrent.locals[d][0])
-        others = [u for u in range(lanes) if u != lane]
-        assert torch.equal(lane_state.recurrent.locals[d][others], torch.full((lanes - 1, 12, 128, 128), 7.0))
-        assert torch.equal(lane_rows.history.locals[d][0, lane], rows_state_b1.history.locals[d][0, 0]), lane
-        assert torch.count_nonzero(lane_rows.history.locals[d][0, others].float()) == 0
-        expected_rows = torch.cat([generic.conv_window()[i].torch_shards()[d].reshape(1, -1) for i in range(3)])
-        assert torch.equal(lane_rows.history.locals[d][0, lane, :3], expected_rows)
+    monkeypatch.setattr(mtp_lanes, "_validate_lane_verify_state", lambda model, verify: None)
+    monkeypatch.setattr(mtp_lanes.lane_move, "move", _host_move)
+    monkeypatch.setattr(mtp_lanes.lane_move, "page_count", _host_page_count)
+    gdn, qsa, ple = make_gdn_module(gdn_weights[1]), make_qsa_module(), make_ple_module()
+    state = seed_gdn_state(gdn, 70 + position)
+    state.conv_phase = position % 4
+    gdn_rows = gdn.allocate_rows_state(gdn.allocate_rows_constants(5))
+    gdn.sync_rows_history_from_state(state, gdn_rows)
+    ple_state = _seeded_ple_state(ple, 80 + position, context)
+    ple_rows = ple.allocate_rows_state(5)
+    ple_rows.load_from_state(ple_state)
 
+    def index_layer(seed):
+        generic, verify = qsa.allocate_generic_state(), qsa.allocate_verify_state()
+        seed_qsa_caches(qsa, fake.ttnn, KVStream(seed=seed), generic, verify, position)
+        for target in generic.raw_key_ring.locals:
+            torch.manual_seed(seed)
+            target.copy_(bf16_randn(1, 1, 32, 128))
+        qsa.sync_verify_raw_history_from_ring(generic, verify, position=position)
+        lane_state = qsa.allocate_lane_state(lanes, kv_scratch_rows=KV_SCRATCH_ROWS)
+        return generic, verify, SimpleNamespace(
+            attention_state=lane_state, attention_rows=qsa.allocate_lane_verify_state(lanes)
+        )
 
-@pytest.mark.parametrize("lane,position", ((0, 5), (3, 31), (1, 32), (2, 100)))
-def test_qsa_lane_import_lands_the_kv_slab_the_blocks_and_the_raw_history_in_one_lane(fake, lane, position):
-    use_aliasing_view(fake.ttnn)
-    module = make_qsa_module()
-    stream = KVStream(seed=300 + lane)
-    generic, verify_b1 = module.allocate_generic_state(), module.allocate_verify_state()
-    seed_qsa_caches(module, fake.ttnn, stream, generic, verify_b1, position)
-    for target in generic.raw_key_ring.locals:
-        torch.manual_seed(400 + lane)
-        target.copy_(bf16_randn(1, 1, 32, 128))
-    module.sync_verify_raw_history_from_ring(generic, verify_b1, position=position)  # the B=1 seed form
-    slot = SimpleNamespace(tensors={"kv": (_pack(generic.packed_kv_cache.torch_shards(), BF16, ROW_MAJOR, 1),)})
-    pager = SimpleNamespace(
-        packs={
-            "compressed": _pack(generic.compressed_index_cache.torch_shards(), BF16, TILE),
-            "ring": _pack(generic.raw_key_ring.torch_shards(), BF16, TILE),
-        },
-        kv_stagings=tuple(
-            FakeTensor(
-                [torch.zeros(1, 1, VERIFY_CONTEXT, 512, dtype=torch.bfloat16) for _ in range(TP)], BF16, ROW_MAJOR, 1
-            )
-            for _ in range(2)
+    backbone, alignment = index_layer(300), index_layer(400)
+    lane_gdn = SimpleNamespace(
+        attention_state=gdn.allocate_lane_state(lanes),
+        attention_rows=gdn.allocate_lane_rows_state(
+            gdn.allocate_rows_constants(5), gdn.allocate_lane_rows_constants(lanes, 5)
         ),
     )
-    lanes = 4
-    lane_state = module.allocate_lane_state(lanes, kv_scratch_rows=KV_SCRATCH_ROWS)
-    lane_verify = module.allocate_lane_verify_state(lanes)
-    for target in lane_state.packed_kv_cache.locals:
-        target.fill_(3.0)
-    mtp_lanes.import_qsa_lane(
-        lane_state, lane_verify, pager, slot, 0, position=position, lane=lane, allocated_context=VERIFY_CONTEXT
+    lane_ple = ple.allocate_lane_rows_state(lanes, 5)
+    moved = [lane_gdn.attention_state.recurrent, lane_gdn.attention_rows.history, lane_ple.history]
+    for _, _, layer in (backbone, alignment):
+        moved += [
+            layer.attention_state.packed_kv_cache,
+            layer.attention_state.compressed_index_cache,
+            layer.attention_rows.raw_history,
+        ]
+    for tensor in moved:
+        for local in tensor.locals:
+            local.fill_(7.0)
+    written = []
+    layers = [lane_gdn, backbone[2]]
+    layers[layer_module.PLE_CHECKPOINT_LAYER].ple = lane_ple
+    verify = SimpleNamespace(
+        lanes=lanes,
+        rows=5,
+        layers=layers,
+        alignment=SimpleNamespace(layer_state=alignment[2]),
+        qsa_lane_constants=SimpleNamespace(paging=None),
+        positions=SimpleNamespace(write_lane=lambda *values: written.append(values)),
+        pass_contexts=[None] * lanes,
     )
-    for d in range(TP):
-        cache = lane_state.packed_kv_cache.torch_shards()[d][0, 0]
-        assert torch.equal(
-            cache[lane * VERIFY_CONTEXT : (lane + 1) * VERIFY_CONTEXT], generic.packed_kv_cache.torch_shards()[d][0, 0]
-        )
-        untouched = torch.cat([cache[: lane * VERIFY_CONTEXT], cache[(lane + 1) * VERIFY_CONTEXT :]])
-        assert torch.equal(untouched, torch.full_like(untouched, 3.0))
-    assert torch.equal(
-        lane_state.compressed_index_cache.torch_shards()[0][lane], generic.compressed_index_cache.torch_shards()[0][0]
+    generic = SimpleNamespace(
+        layers=[
+            SimpleNamespace(attention=state, ple=None),
+            SimpleNamespace(attention=backbone[0], ple=None),
+        ]
     )
-    others = [u for u in range(lanes) if u != lane]
-    assert torch.count_nonzero(lane_state.compressed_index_cache.torch_shards()[0][others].float()) == 0
-    history = lane_verify.raw_history.torch_shards()[0][0]
-    assert torch.equal(history[lane], verify_b1.raw_history.torch_shards()[0][0, 0])
-    assert torch.count_nonzero(history[others].float()) == 0
+    generic.layers[layer_module.PLE_CHECKPOINT_LAYER].ple = ple_state
+    return SimpleNamespace(
+        model=SimpleNamespace(allocated_context=VERIFY_CONTEXT),
+        verify=verify,
+        states={"generic": generic, "alignment": alignment[0]},
+        moved=moved,
+        written=written,
+        references=(state.recurrent, gdn_rows.history, ple_rows.history),
+        index_layers=(backbone, alignment),
+    )
 
 
 @pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
-@pytest.mark.parametrize("lane,context", ((0, None), (2, (11, 7)), (3, (95859, 2))))
-def test_ple_lane_import_lands_the_nine_slots_and_the_context_in_one_lane(fake, lane, context):
-    use_aliasing_view(fake.ttnn)
-    module = make_ple_module()
-    generic = _seeded_ple_state(module, 80 + lane, context)
-    rows_state_b1 = module.allocate_rows_state(5)
-    rows_state_b1.load_from_state(generic)  # the B=1 seed form
-    pager = SimpleNamespace(
-        packs={
-            "ple": _pack(
-                [torch.cat([slot.torch_shards()[d] for slot in generic.conv], dim=0) for d in range(TP)], BF16, TILE, 3
-            )
-        }
+@pytest.mark.parametrize("lane,position,kept", ((0, 5, 0), (3, 31, 0), (1, 160, 128), (2, 102, 0)))
+def test_lane_import_lands_the_chain_state_in_one_lane(fake, monkeypatch, gdn_weights, lane, position, kept):
+    """The recurrent states, the histories the B=1 seed forms give, the PLE slots, and the KV rows and compressed blocks from
+    ``kept`` to the position's; the other lanes, the scratch rows and the lane's own rows outside keep their values."""
+
+    lanes, context = 4, (11, 7)
+    world = _import_world(fake, monkeypatch, gdn_weights, lanes, position, context)
+    mtp_lanes.import_lane_state(
+        world.model, world.verify, lane, **world.states, position=position, ple_context=context, kept_rows=kept
     )
-    lanes_state = module.allocate_lane_rows_state(4, 5)
-    for target in lanes_state.history.locals:
-        target.fill_(5.0)
-    mtp_lanes.import_ple_lane(lanes_state, pager, lane=lane, context=context)
+    recurrent, history, ple = world.references
+    others = [u for u in range(lanes) if u != lane]
     for d in range(TP):
-        assert torch.equal(lanes_state.history.locals[d][lane], rows_state_b1.history.locals[d][0])
-        others = [u for u in range(4) if u != lane]
-        assert torch.equal(lanes_state.history.locals[d][others], torch.full((3, 9, 4, 640), 5.0, dtype=torch.bfloat16))
-    assert lanes_state.token_contexts[lane] == (None if context is None else tuple(context))
-    assert all(lanes_state.token_contexts[u] is None for u in range(4) if u != lane)
+        got = [tensor.locals[d] for tensor in world.moved[:3]]
+        assert torch.equal(got[0][lane], recurrent.torch_shards()[d][0])
+        assert torch.equal(got[1][0, lane], history.torch_shards()[d][0, 0])
+        assert torch.equal(got[2][lane], ple.torch_shards()[d][0])
+        assert bool((got[0][others] == 7).all() and (got[1][0, others] == 7).all() and (got[2][others] == 7).all())
+        for generic, verify, layer in world.index_layers:
+            kv = layer.attention_state.packed_kv_cache.torch_shards()[d][0, 0]
+            rows = slice(lane * VERIFY_CONTEXT + kept, lane * VERIFY_CONTEXT + position)
+            assert torch.equal(kv[rows], generic.packed_kv_cache.torch_shards()[d][0, 0, kept:position])
+            untouched = torch.cat([kv[: rows.start], kv[rows.stop :]])
+            assert bool((untouched == 7).all())
+            blocks = layer.attention_state.compressed_index_cache.torch_shards()[d]
+            tiles = slice(kept // 128 * 32, -(-position // 128) * 32)
+            assert torch.equal(
+                blocks[lane, :, tiles], generic.compressed_index_cache.torch_shards()[d][0, :, tiles]
+            )
+            assert bool((blocks[others] == 7).all() and (blocks[lane, :, : tiles.start] == 7).all())
+            assert bool((blocks[lane, :, tiles.stop :] == 7).all())
+            raw = layer.attention_rows.raw_history.torch_shards()[d][0]
+            assert torch.equal(raw[lane], verify.raw_history.torch_shards()[d][0, 0])
+            assert bool((raw[others] == 7).all())
+    assert world.written == [(lane, position, 0)]
+    ple_state = world.verify.layers[layer_module.PLE_CHECKPOINT_LAYER].ple
+    assert ple_state.token_contexts[lane] == context and all(ple_state.token_contexts[u] is None for u in others)
+    assert world.verify.pass_contexts[lane] == (context,) * 6
+
+
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
+def test_lane_carry_restores_the_chain_between_two_passes(fake, monkeypatch, gdn_weights):
+    """A prompt's caches in the lane and its carry give a cleared chain back its state at the boundary, bit for bit."""
+
+    lane, position, boundary = 2, 160, 128
+    world = _import_world(fake, monkeypatch, gdn_weights, 4, position, (11, 7))
+    generic, alignment = world.states["generic"], world.states["alignment"]
+    ple_tensor = lambda seed: FakeTensor(  # noqa: E731
+        [bf16_randn(1, 9, 4, 640) * seed for _ in range(TP)], BF16, TILE
+    )
+    history = FakeTensor([bf16_randn(1, 1, 32, 2560) for _ in range(TP)], BF16, TILE)
+    chunk = SimpleNamespace(
+        layers=[SimpleNamespace(attention=SimpleNamespace(history=history)), SimpleNamespace(attention=None)]
+    )
+    chunk.layers[layer_module.PLE_CHECKPOINT_LAYER].ple = SimpleNamespace(history=ple_tensor(1))
+    recurrent = generic.layers[0].attention.recurrent
+    monkeypatch.setattr(mtp_lanes, "_carry_tensors", lambda g, c: (
+        [recurrent], [history], c.layers[layer_module.PLE_CHECKPOINT_LAYER].ple.history
+    ))
+    zeros = lambda like: FakeTensor(  # noqa: E731
+        [torch.zeros_like(s) for s in like.torch_shards()], like.dtype, TILE
+    )
+    ple = chunk.layers[layer_module.PLE_CHECKPOINT_LAYER].ple.history
+    carry = mtp_lanes.Qwen38TTNNLaneCarry(zeros(recurrent), zeros(history), zeros(ple))
+    carry.save(generic, chunk)
+    mtp_lanes.import_lane_state(world.model, world.verify, lane, **world.states, position=position, ple_context=(1, 2))
+    caches = [t for state in (generic.layers[1].attention, alignment) for t in (state.packed_kv_cache, state.compressed_index_cache)]
+    state = [recurrent, history, ple, *caches]
+    want = [[shard.clone() for shard in tensor.torch_shards()] for tensor in state]
+    for tensor in state:
+        for local in tensor.locals:
+            local.fill_(0)
+    resets = []
+    generic.position = SimpleNamespace(reset=lambda *values: resets.append(values))
+    mtp_lanes.load_lane_carry(
+        world.model, world.verify, lane, carry, **world.states, chunk_state=chunk, position=boundary
+    )
+    for index, tensor in enumerate(state):
+        for d, shard in enumerate(tensor.torch_shards()):
+            kept = want[index][d]
+            if index >= 3:  # the rows and blocks before the boundary
+                rows = boundary if tensor.layout == ROW_MAJOR else boundary // 4
+                shard, kept = shard[0, 0, :rows], kept[0, 0, :rows]
+            assert torch.equal(shard, kept), index
+    assert resets == [(boundary, 0)]
+    for bad in (0, 100):
+        with pytest.raises(ValueError):  # allow-pytest.raises: a pass boundary
+            mtp_lanes.load_lane_carry(
+                world.model, world.verify, lane, carry, **world.states, chunk_state=chunk, position=bad
+            )
 
 
 def test_batched_ple_lane_lookup_is_the_per_lane_lookup_in_one_read(expect_error, monkeypatch) -> None:

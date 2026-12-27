@@ -21,7 +21,7 @@ One item (value head, 32-column block) per core, 48 cores, as ``gdn_rows_scan``.
 multicasts all of them once to the out-projection workers (gdn_in's matmul on ``ROWS x 32`` tiles in place); their
 output is row_ccl's packed partial.
 
-:func:`run_lanes` is the same body for two users of four rows, on a core per user and item.
+:func:`run_lanes` is the same body for two users of four rows, on a core per user and item, or for four on the same cores.
 """
 
 from __future__ import annotations
@@ -84,6 +84,7 @@ CBS = {
     30: (FP32, S32, 1, ROWS),
 }
 CB_STATE_IN, CB_STATE, CB_SCRATCH = 6, 11, 28
+SHARED_CBS = (1, 4, 5, 21)  # an item's constants
 FOLD_CBS = (6, 7, 8, 9, 10, 11, 12, 27, 28)
 KERNELS = {
     name: fp.kernel_source(NAME, f"{name}.cpp")
@@ -357,9 +358,13 @@ def _out_kernels(res: Resources, out_weight, packed, prediction=None):
     return [hub_kernel, *kernels], cbs + [fp.cb_descriptor(CB_SCRATCH, BF16, 64, 1, hub)]
 
 
-def _cbs(cores, indices=None):
+def _cbs(cores, indices=None, users: int = 1):
+    """``users`` of an item on each of ``cores``: SHARED_CBS once, the others' pages for each."""
+
     return [
-        fp.cb_descriptor(i, *spec[:3], cores, *spec[3:]) for i, spec in CBS.items() if indices is None or i in indices
+        fp.cb_descriptor(i, *spec[:2], spec[2] * (1 if i in SHARED_CBS else users), cores, *spec[3:])
+        for i, spec in CBS.items()
+        if indices is None or i in indices
     ]
 
 
@@ -511,16 +516,24 @@ def _idle_before(mesh, rows: int) -> list:
     return [(x, y) for y in range(int(grid.y)) for x in range(int(grid.x)) if (x, y) not in taken]
 
 
+def core_lanes(lanes: int) -> int:
+    """The users with cores of their own (kernels/solve.h CORE_LANES): user u is on those of user u % core_lanes."""
+
+    return min(lanes, 2)
+
+
 class LaneResources:
     """The cores and counters of ``lanes`` users: user u's items on rows 4 u .. 4 u + 3 of the grid, a key head's a row, the
     first OUT_COLUMNS of them with a column of the out-projection (kernels/out_column.h); the hub on the rows left. On a grid
-    narrower than a key head's items: row by row over the cores that are neither ``idle`` nor the hub."""
+    narrower than a key head's items: row by row over the cores that are neither ``idle`` nor the hub. Users 2 and 3 of four
+    are on the cores of users 0 and 1."""
 
     def __init__(self, mesh, lanes: int) -> None:
         grid = mesh.compute_with_storage_grid_size()
         width, height = int(grid.x), int(grid.y)
         group = HEADS_PER_KEY * HEAD_TILES
-        used = lanes * ITEMS // group
+        own = core_lanes(lanes) * ITEMS
+        used = own // group
         self.mesh, self.lanes = mesh, lanes
         self.grid = [(x, y) for y in range(height) for x in range(width)]
         self.stage = gdn_in.rows_resources(mesh, lanes * ROWS).stage
@@ -531,7 +544,7 @@ class LaneResources:
             self.idle = [c for c in free if c != self.hub][:LANE_IDLE]
         else:
             # one user's items leave cores over: as many as the out-projection has columns, for ``qsa_lanes.attend``
-            count = max(lanes * ITEMS, OUT_COLUMNS)
+            count = max(own, OUT_COLUMNS)
             self.idle = resources(mesh).idle if lanes == 1 else _idle_before(mesh, lanes * ROWS)[-LANE_IDLE:]
             left = [c for c in self.grid if c not in set(self.idle)]
             self.hub = min(left[count:], key=lambda c: abs(c[0] - width / 2))
@@ -560,15 +573,16 @@ def lane_resources(mesh, lanes: int) -> LaneResources:
 
 
 def serves_lanes(mesh, lanes: int, rows: int) -> bool:
-    """Whether ``lanes`` users of ``rows`` rows run :func:`run_lanes`: two of four rows (a core per user and item)."""
+    """Whether ``lanes`` users of ``rows`` rows run :func:`run_lanes`: two or four, of four rows."""
 
     if not isinstance(mesh, ttnn.MeshDevice) or TP_SIZE != 4 or int(mesh.dram_grid_size().x) != 8:
         return False
     grid = mesh.compute_with_storage_grid_size()
     group = HEADS_PER_KEY * HEAD_TILES
-    free = int(grid.x) * int(grid.y) - lanes * ITEMS
-    fits = int(grid.x) < group or int(grid.y) > lanes * ITEMS // group  # a row for the hub behind the items' own
-    return lanes == 2 and rows == ROWS and fits and free > LANE_IDLE
+    items = core_lanes(lanes) * ITEMS
+    free = int(grid.x) * int(grid.y) - items
+    fits = int(grid.x) < group or int(grid.y) > items // group  # a row for the hub behind the items' own
+    return lanes in (2, 4) and rows == ROWS and fits and free > LANE_IDLE
 
 
 @dataclass(frozen=True)
@@ -606,10 +620,13 @@ class HeldItems:
         return [kernel(KERNELS["hold_items"], cores, compile_args, runtime, defines=defines) for kernel in make]
 
     def args(self, res: LaneResources, index: int) -> list[int]:
-        """The reader's of item ``index`` of all users'."""
+        """The reader's of the item of core ``index``, for each of its users."""
 
-        slot, column = divmod(index, len(self.cores))
-        return [*res.noc(self.cores[column]), self.region.buffer_address() + slot * HELD_BYTES]
+        args = []
+        for own in range(index, self.buffers.lanes * ITEMS, core_lanes(self.buffers.lanes) * ITEMS):
+            slot, column = divmod(own, len(self.cores))
+            args += [*res.noc(self.cores[column]), self.region.buffer_address() + slot * HELD_BYTES]
+        return args
 
 
 HELD_COLUMNS = HEADS_PER_KEY * HEAD_TILES  # LaneResources.items
@@ -680,6 +697,7 @@ def run_lanes(projected, buffers: LaneBuffers, state, window, out_weight, packed
     if projected.memory_config().buffer_type != ttnn.BufferType.L1:
         raise ValueError(f"{NAME} reads single rows of the projection: it must be in L1")
     lanes = buffers.lanes
+    users = lanes // core_lanes(lanes)
     res = lane_resources(projected.device(), lanes)
     out = LaneOut(res, out_weight, packed, prediction)
     cores, hub = halfprog.core_set(res.items), res.noc(res.hub)
@@ -689,7 +707,7 @@ def run_lanes(projected, buffers: LaneBuffers, state, window, out_weight, packed
     acc = lambda tensors: [a for t in tensors for a in fp.accessor_args(t)]
     reader_rt, writer_rt, compute_rt = [], [], []
     for index, c in enumerate(res.items):
-        (lane, item), core = divmod(index, ITEMS), ttnn.CoreCoord(*c)
+        (lane, item), core = divmod(index, ITEMS), ttnn.CoreCoord(*c)  # the core's first user
         head, block = divmod(item, HEAD_TILES)
         own = gdn_step.own_qk_tile(head, block, HEAD_TILES)
         first = head // HEADS_PER_KEY * HEADS_PER_KEY * HEAD_TILES
@@ -728,8 +746,8 @@ def run_lanes(projected, buffers: LaneBuffers, state, window, out_weight, packed
     out_kernels, out_cbs = out.kernels()
     descriptor = fp.program_descriptor(
         kernels + out_kernels,
-        _cbs(cores) + out_cbs,
-        semaphores=[fp.semaphore_descriptor(i, cores) for i in range(2)],
+        _cbs(cores, users=users) + out_cbs,
+        semaphores=[fp.semaphore_descriptor(i, cores) for i in range(2 * users)],
     )
     fp.run_program([*sources, *([] if held is None else [held.region]), *out.io], descriptor)
 

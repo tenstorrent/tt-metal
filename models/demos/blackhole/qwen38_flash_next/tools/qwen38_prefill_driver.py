@@ -77,11 +77,11 @@ PLAN_ENV = "QWEN38_PREFILL_PLAN"
 MTP_PLAN_ENV = "QWEN38_MTP_PREFILL_PLAN"
 PLAN_COST, PLAN_LEGACY = "cost", "legacy"
 PLANS = (PLAN_COST, PLAN_LEGACY)
-SLAB_KINDS = ("wide", "slab")
-# Device time of one pass of each form in ms, blocking replay, 4x Blackhole (slab 2026-12-24, wide 2026-12-26, 4x p150): a pass costs
-# about the same full or nearly empty.  The slab's entry is for SLAB_COST_ROWS rows; a slab of another row count costs in
-# proportion.  The one table the cost plan reads: re-measure here when a form's body changes.
-PASS_COST_MS: Mapping[str, float] = {"wide": 545.0, "slab": 168.0, "long": 156.0, "short": 62.0}
+SLAB_KINDS = ("wide", "slab", "narrow")
+# Device time of one pass of each form in ms, blocking replay, 4x Blackhole (slab 2026-12-24, wide 2026-12-26,
+# narrow 2026-12-27, 4x p150): a pass costs about the same full or nearly empty.  The slab's entry is for
+# SLAB_COST_ROWS rows; a slab of another row count costs in proportion.  The one table the cost plan reads: re-measure here when a form's body changes.
+PASS_COST_MS: Mapping[str, float] = {"wide": 545.0, "slab": 168.0, "narrow": 55.0, "long": 156.0, "short": 62.0}
 SLAB_COST_ROWS = 2048
 
 
@@ -140,8 +140,8 @@ def mtp_prefill_plan(environ: Mapping[str, str] | None = None) -> str:
 
 @dataclass(frozen=True)
 class PassSpec:
-    """One pass of a plan: its form (``wide``, ``slab``, ``long`` or ``short``), the rows the form runs and the real ones among them
-    (fewer than ``rows``: the padded last pass)."""
+    """One pass of a plan: its form (``wide``, ``slab``, ``narrow``, ``long`` or ``short``), the rows the form
+    runs and the real ones among them (fewer than ``rows``: the padded last pass)."""
 
     kind: str
     rows: int
@@ -185,6 +185,7 @@ def plan_cover(
     context: int,
     slab_rows: int = 0,
     wide_rows: int = 0,
+    narrow_rows: int = 0,
     long_chunks: bool = False,
     costs: Mapping[str, float] | None = None,
 ) -> list[PassSpec]:
@@ -208,6 +209,7 @@ def plan_cover(
     forms = (
         [("short", CHUNK_ROWS)]
         + ([("long", LONG_CHUNK_ROWS)] if long_chunks else [])
+        + ([("narrow", narrow_rows)] if narrow_rows else [])
         + ([("slab", slab_rows)] if slab_rows else [])
         + ([("wide", wide_rows)] if wide_rows else [])
     )
@@ -308,6 +310,8 @@ class Qwen38ChunkPrefill:
         long_mtp: Any = None,
         wide_state: Any | None = None,
         wide_trace_id: Any | None = None,
+        narrow_state: Any | None = None,
+        narrow_trace_id: Any | None = None,
         plan: str | None = None,
         pass_costs: Mapping[str, float] | None = None,
     ) -> None:
@@ -340,7 +344,8 @@ class Qwen38ChunkPrefill:
             # The slab's MTP rows run through the 128-row twin's slab form (mtp_v2: forward_slab_rows), captured in
             # the slab trace; a slab with drafting but without that form is refused.
             forms = () if long_mtp is None else tuple(getattr(long_mtp, "slab_rows", ()))
-            missing = [int(s.rows) for s in (slab_state, wide_state) if s is not None and int(s.rows) not in forms]
+            states = (slab_state, wide_state, narrow_state)
+            missing = [int(s.rows) for s in states if s is not None and int(s.rows) not in forms]
             if missing:
                 raise ValueError(
                     "a slab with MTP drafting needs the 128-row MTP chunk extension allocated with its slab form: "
@@ -359,6 +364,9 @@ class Qwen38ChunkPrefill:
         self.wide_state = wide_state  # a slab of more rows, run ahead of the slabs (the cost plan only)
         self.wide_trace_id = wide_trace_id
         self.wide_rows = 0 if wide_state is None else int(wide_state.rows)
+        self.narrow_state = narrow_state  # a slab of fewer rows (the cost plan only)
+        self.narrow_trace_id = narrow_trace_id
+        self.narrow_rows = 0 if narrow_state is None else int(narrow_state.rows)
         self.forced_step = forced_step
         self.pad_token_id = pad_token_id
         self.event_interval = event_interval
@@ -378,7 +386,13 @@ class Qwen38ChunkPrefill:
         self.pass_costs = PASS_COST_MS if pass_costs is None else pass_costs
 
     def _form_rows(self, kind: str) -> int:
-        return {"wide": self.wide_rows, "slab": self.slab_rows, "long": LONG_CHUNK_ROWS, "short": CHUNK_ROWS}[kind]
+        return {
+            "wide": self.wide_rows,
+            "slab": self.slab_rows,
+            "narrow": self.narrow_rows,
+            "long": LONG_CHUNK_ROWS,
+            "short": CHUNK_ROWS,
+        }[kind]
 
     def _cover(self, count: int, position: int) -> tuple[list[PassSpec], str]:
         """The passes of a ``count``-row head from ``position`` and the name of the plan that made them."""
@@ -391,13 +405,26 @@ class Qwen38ChunkPrefill:
                     position,
                     self.model.allocated_context,
                     None if self.pass_costs is None else tuple(sorted(self.pass_costs.items())),
-                    (("slab_rows", self.slab_rows), ("wide_rows", self.wide_rows), ("long_chunks", long_chunks)),
+                    (
+                        ("slab_rows", self.slab_rows),
+                        ("wide_rows", self.wide_rows),
+                        ("narrow_rows", self.narrow_rows),
+                        ("long_chunks", long_chunks),
+                    ),
                 ),
                 PLAN_COST,
             )
         return legacy_cover(count, slab_rows=self.slab_rows, long_chunks=long_chunks), (
             PLAN_LEGACY if self.plan == PLAN_LEGACY else f"{PLAN_LEGACY} (mtp)"
         )
+
+    def last_token_joins(self, count: int, position: int) -> bool:
+        """Whether the last of ``count`` tokens from the aligned ``position`` runs in the passes of the ones before it."""
+
+        def forms(rows: int) -> list[str]:
+            return [spec.kind for spec in self._cover(rows, position)[0]]
+
+        return count > 1 and forms(count) == forms(count - 1)
 
     def look_up_ahead(self, token_ids: Sequence[int]) -> None:
         """Start the n-gram reads of the first pass of a prefill of ``token_ids`` from position 0 with no context, for a caller
@@ -417,6 +444,7 @@ class Qwen38ChunkPrefill:
         chunk_state, trace_id = {
             "wide": (self.wide_state, self.wide_trace_id),
             "slab": (self.slab_state, self.slab_trace_id),
+            "narrow": (self.narrow_state, self.narrow_trace_id),
             "long": (self.long_chunk_state, self.long_chunk_trace_id),
             "short": (self.chunk_state, self.chunk_trace_id),
         }[kind]
@@ -433,7 +461,8 @@ class Qwen38ChunkPrefill:
             ttnn.synchronize_device(self.mesh)
 
     def _split(self, kind: str) -> bool:
-        return isinstance({"wide": self.wide_trace_id, "slab": self.slab_trace_id}[kind], tuple)
+        traces = {"wide": self.wide_trace_id, "slab": self.slab_trace_id, "narrow": self.narrow_trace_id}
+        return isinstance(traces[kind], tuple)
 
     @staticmethod
     def _chunk_positions(
@@ -513,6 +542,7 @@ class Qwen38ChunkPrefill:
         features: torch.Tensor | None = None,
         chunk_states_reset: bool = False,
         after_last_row: Callable[[], None] | None = None,
+        at_boundary: Callable[[int, tuple[int, int] | None], None] | None = None,
     ) -> Qwen38PrefillResult:
         """Prefill ``token_ids`` at positions ``start_position ..``; the caller's first decode replay consumes
         ``following_token``.  Returns the position after the prefill and the committed stream's n-gram context.
@@ -522,13 +552,17 @@ class Qwen38ChunkPrefill:
         prepared but not uploaded (never after a slab's event: the slab may still replay).  An image prompt passes
         ``positions`` (the sequence's rotary positions) and ``features`` (one row per ``<|image_pad|>``); image pads
         never take the alignment steps, so such a prefill must start 32-aligned.  ``after_last_row`` runs once the last pass is
-        queued: it leaves the residual of the last token's row in the generic state (``Qwen38TTNNTextModel.first_token``).
+        queued: it leaves the residual of the last token's row in the generic state (``Qwen38TTNNTextModel.first_token``).  With
+        MTP extensions the hook makes the token that follows (no ``following_token``) and runs the MTP layer's row at the last
+        position with it: the layer hands off one row short, and the device position stands at that row.
+        ``at_boundary(position, n-gram context)`` runs before the last pass that follows another one and starts at a multiple
+        of 128 (where every form can start), with the pass before it queued: the state a longer prompt can go on from.
         """
 
         tokens = list(token_ids)
         if isinstance(start_position, bool) or type(start_position) is not int or start_position < 0:
             raise ValueError(f"start position must be a non-negative int, got {start_position!r}")
-        if self.mtp is not None and following_token is None:
+        if self.mtp is not None and following_token is None and after_last_row is None:
             raise ValueError("an MTP-drafting chain's chunked prefill needs the token following the prefilled ones")
         if start_position + len(tokens) > self.model.allocated_context:
             raise ValueError(
@@ -565,6 +599,7 @@ class Qwen38ChunkPrefill:
         states = {
             "wide": self.wide_state,
             "slab": self.slab_state,
+            "narrow": self.narrow_state,
             "long": self.long_chunk_state,
             "short": self.chunk_state,
         }
@@ -617,8 +652,9 @@ class Qwen38ChunkPrefill:
                     self.model.reset_chunk_state_inplace(self.state, self.long_chunk_state)
                 if slabs:
                     self.model.reset_chunk_state_inplace(self.state, self.slab_state)
-                    if self.wide_state is not None:
-                        self.model.reset_chunk_state_inplace(self.state, self.wide_state)
+                    for slab_state in (self.wide_state, self.narrow_state):
+                        if slab_state is not None:
+                            self.model.reset_chunk_state_inplace(self.state, slab_state)
             if self.mtp is not None:
                 self.mtp.reset_chunk()
                 if (long_chunks or slabs) and self.long_mtp is not None:
@@ -628,7 +664,7 @@ class Qwen38ChunkPrefill:
                 for trace_id in (
                     (self.chunk_trace_id,)
                     + ((self.long_chunk_trace_id,) if long_chunks or slabs else ())
-                    + ((self.slab_trace_id, self.wide_trace_id) if slabs else ())
+                    + ((self.slab_trace_id, self.wide_trace_id, self.narrow_trace_id) if slabs else ())
                 ):
                     for part_id in trace_id if isinstance(trace_id, tuple) else (trace_id,):
                         if part_id is not None:
@@ -660,6 +696,7 @@ class Qwen38ChunkPrefill:
             timings = {
                 "wide": (slab_host_ms, slab_replay_ms),
                 "slab": (slab_host_ms, slab_replay_ms),
+                "narrow": (slab_host_ms, slab_replay_ms),
                 "long": (long_host_ms, long_replay_ms),
                 "short": (host_ms, replay_ms),
             }
@@ -675,7 +712,10 @@ class Qwen38ChunkPrefill:
             pending = self._prepare(
                 plan, starts, 0, ple_context, position, positions, features, feature_cursor, ple_later=head_first
             )
+            boundary = max((i for i in range(1, len(plan)) if (position + starts[i]) % LONG_CHUNK_ROWS == 0), default=0)
             for index, (chunk_state, kind, rows, accepted) in enumerate(plan):
+                if at_boundary is not None and boundary and index == boundary:
+                    at_boundary(position + starts[index], ple_context)
                 real_rows = len(rows)
                 start = row_offset
                 row_offset += real_rows
@@ -716,7 +756,7 @@ class Qwen38ChunkPrefill:
                     timings[kind][1].append((time.perf_counter_ns() - replay_started_ns) / 1_000_000)
                 else:
                     self._run_chunk(blocking=False, kind=kind, **({"part": 1} if head_first and index == 0 else {}))
-                if after_last_row is not None and index == len(plan) - 1:
+                if after_last_row is not None and self.mtp is None and index == len(plan) - 1:
                     after_last_row()
                 # The next chunk's host half under this chunk's replay (its copies are queued behind the replay on the
                 # same command queue at the next iteration, so the device finishes reading the input buffers before
@@ -767,6 +807,16 @@ class Qwen38ChunkPrefill:
             # keeps it within the next position's block start.  A stop inside an image leaves a state no request
             # decodes from (an image prompt always resets), so its shift is clamped to a valid value.
             rope_shift = 0 if positions is None else min(positions.shift_at(position), position & ~3)
+            token_ahead = self.mtp is not None and after_last_row is not None
+            if token_ahead:  # the hook runs the MTP layer's last row
+                mtp_tail = None if last_kind == "short" else (last_state, len(last_rows) - 1)
+                self.mtp.finish_chunk(
+                    self.model,
+                    prefilled=position - 1,
+                    **({} if mtp_tail is None else {"tail": mtp_tail, "long": self.long_mtp}),
+                )
+                self.state.position.reset(position - 1, rope_shift)
+                after_last_row()
             self.model.finish_prefill(
                 self.state,
                 self.chunk_state,
@@ -774,7 +824,7 @@ class Qwen38ChunkPrefill:
                 rope_shift=rope_shift,
                 **({} if tail is None else {"tail": tail}),
             )
-            if self.mtp is not None:
+            if self.mtp is not None and not token_ahead:
                 self.mtp.finish_chunk(
                     self.model,
                     prefilled=position,

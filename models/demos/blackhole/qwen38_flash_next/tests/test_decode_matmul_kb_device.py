@@ -18,7 +18,7 @@ import ttnn
 from models.demos.blackhole.qwen38_flash_next.tests.helpers.tp_harness import DEVICE_PARAMS, download_shards, upload
 from models.demos.blackhole.qwen38_flash_next.ttnn import decode_matmul as dm
 
-pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-die mesh")
+pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh")
 
 # (K, N, activation storage cores, K block widths; the first is today's)
 SHAPES = ((2560, 3840, 8, (5, 10, 20)), (1536, 2560, 16, (3, 6, 12, 24)))

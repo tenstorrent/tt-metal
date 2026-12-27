@@ -9,9 +9,10 @@
 constexpr uint32_t CB_Q = 0, CB_K = 1, CB_COUNT = 2, CB_FILL = 3, CB_OUT = 16;
 constexpr uint32_t KEY_TILES = 4, TILE_BYTES = 2048, BLOCK_TOKENS = 4;
 #if defined(OWN_QUERIES)
-// The queries are this device's, up to 8 rows: the program gathers them itself (queries_hub.cpp, queries_land.cpp) and
-// the scoring cores read their first keys meanwhile. The rows travel and multiply as tiles of 8 rows.
-constexpr uint32_t SHORT_ROWS = 8, SHORT_BYTES = SHORT_ROWS * 64, QUERY_BYTES = KEY_TILES * SHORT_BYTES;
+// The queries are this device's, up to OWN_QUERIES (8 or 16) rows: the program gathers them itself (queries_hub.cpp,
+// queries_land.cpp) and the scoring cores read their first keys meanwhile. The rows travel and multiply as tiles of so
+// many rows.
+constexpr uint32_t SHORT_ROWS = OWN_QUERIES, SHORT_BYTES = SHORT_ROWS * 64, QUERY_BYTES = KEY_TILES * SHORT_BYTES;
 constexpr uint32_t FACE_ROWS = SHORT_ROWS;
 constexpr uint32_t SEM_QUERIES = 0, SEM_READ = 1;
 #else

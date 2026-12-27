@@ -1424,7 +1424,11 @@ class Qwen38TTNNDecoderLayer:
             if not isinstance(packed_experts, tuple) or len(packed_experts) != 2:
                 raise RuntimeError("BF4 streamer must yield exactly (packed_w0_w1, packed_w2)")
             mlp_result = chunk_state.moe.forward(
-                mlp_input, packed_experts[0], packed_experts[1], **({"partial_output": True} if partial else {})
+                mlp_input,
+                packed_experts[0],
+                packed_experts[1],
+                **({"partial_output": True} if partial else {}),
+                **({"real_rows": qsa_chunk_constants.pad_rows_col} if slab and qsa_chunk_constants is not None else {}),
             )
         _deallocate_unique(mlp_input)
         if not partial:

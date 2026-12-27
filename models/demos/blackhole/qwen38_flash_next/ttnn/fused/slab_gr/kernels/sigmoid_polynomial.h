@@ -4,7 +4,7 @@
 
 #pragma once
 #include "api/compute/compute_kernel_api.h"
-#ifdef TRISC_MATH
+#ifdef TRISC_PACK
 #include "ckernel_sfpu_tanh.h"
 #include "llk_math_eltwise_unary_sfpu_macros.h"
 namespace ckernel::sfpu {
@@ -47,6 +47,13 @@ inline void sigmoid_polynomial_init() {
     sfpi::vConstFloatPrgm0 = 5.876733921468257904052734375e-3f / 128;  // tanh_init's
     sfpi::vConstFloatPrgm1 = -6.6649019718170166015625e-2f / 64;
     sfpi::vConstFloatPrgm2 = 0.281917631626129150390625f / 32;
+}
+template <int ITERATIONS>
+inline void twice() {
+    for (int d = 0; d < ITERATIONS; d++) {
+        sfpi::dst_reg[0] = sfpi::vFloat(sfpi::dst_reg[0]) * 2.0f;
+        sfpi::dst_reg++;
+    }
 }
 }  // namespace ckernel::sfpu
 #endif

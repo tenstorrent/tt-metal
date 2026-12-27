@@ -1,10 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-"""One user's four rows on ``expert_rows``' staged form (hidden rows, router and guessed experts in L1, as ``gr_span`` leaves
-them) and ``split_routed`` against the float formula on layer 0's real weights as the device holds them: the packed partial
-for unions of 10 to 40 experts, with a guess that holds none, some and all of them, and the same bits again after
-``forget``. Prints RESULT lines."""
+"""One user's four rows and four users' sixteen on ``expert_rows``' staged form (hidden rows, router and guessed experts in
+L1, as ``gr_span`` leaves them), and the four on ``split_routed``, against the float formula on layer 0's real weights as the
+device holds them: the packed partial for unions of 10 to 160 experts, with a guess that holds none, some and all of them,
+and the same bits again after ``forget``. Prints RESULT lines."""
 
 import os
 
@@ -18,9 +18,9 @@ from models.demos.blackhole.qwen38_flash_next.tests.test_split_routed_staged_dev
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import MESH_SHAPE
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import expert_rows, gr_span, halfprog
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
-from models.demos.blackhole.qwen38_flash_next.ttnn.fused import row_ccl, split_routed
+from models.demos.blackhole.qwen38_flash_next.ttnn.fused import row_ccl, split_routed, transient_l1
 
-pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-die mesh")
+pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-chip mesh")
 
 ROWS = split_routed.SHORT_ROWS
 
@@ -74,32 +74,38 @@ def _reference(rows, weights, gate_up, down, banks):
 
 
 @pytest.mark.timeout(1200)
+@pytest.mark.parametrize("rows", (ROWS, 16))
 @pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
 @pytest.mark.parametrize(
     "device_params",
     [{**DEVICE_PARAMS, "trace_region_size": 64 << 20, "worker_l1_size": 1_460_288 - 48 * 1024}],
     indirect=True,
 )
-def test_expert_rows_staged(tp_harness):
+def test_expert_rows_staged(tp_harness, rows):
     mesh = tp_harness.mesh_device
     row_ccl.reserve_rows(ROWS)
     row_ccl.prepare(mesh)
-    packed = row_ccl.packed_partial(mesh)
+    lanes = rows > ROWS  # four users' rows: in the lanes' L1
     builder, layer = tp_harness.build_layer(0)
     weights, banks = layer.mlp.weights, layer.mlp.split_banks
-    res = gr_span.resources(mesh)
-    stage, router = res.stage.tensor, res.reserve_preload(split_routed.ROUTER_RUN_BYTES)
+    res = gr_span.resources(mesh, rows) if lanes else gr_span.resources(mesh)
+    router = res.reserve_preload(split_routed.ROUTER_RUN_BYTES)
+    if lanes:
+        transient_l1.group(mesh).allocate()
+        router = res.reserve_preload(split_routed.ROUTER_RUN_BYTES)
+    stage = res.stage.tensor
+    packed = res.packed if lanes else row_ccl.packed_partial(mesh)
     staged = split_routed.Staged(stage, router)
     run = lambda c: split_routed.router_run(c, weights.split_router_plan)
     preload = gr_span.Preload(weights.split_router, split_routed.ROUTER_RUN_BYTES, run)
     guess = expert_rows.first_guess(mesh)
-    vectors = torch.randn((ROWS, HIDDEN_SIZE), generator=torch.Generator().manual_seed(4200))
-    common = dict(banks=banks, router_plan=weights.split_router_plan, packed=packed, staged=staged, rows=ROWS)
+    vectors = torch.randn((rows, HIDDEN_SIZE), generator=torch.Generator().manual_seed(4200))
+    common = dict(banks=banks, router_plan=weights.split_router_plan, packed=packed, staged=staged, rows=rows)
     shared = weights.split_shared_gate_up, weights.split_shared_down
 
     def read():
-        got = [ttnn.to_torch(t).float().reshape(80, 2, ROWS, 16) for t in ttnn.get_device_tensors(packed)]
-        return [g.permute(2, 0, 1, 3).reshape(ROWS, HIDDEN_SIZE) for g in got]
+        got = [ttnn.to_torch(t).float().reshape(80, 2, rows, 16) for t in ttnn.get_device_tensors(packed)]
+        return [g.permute(2, 0, 1, 3).reshape(rows, HIDDEN_SIZE) for g in got]
 
     with builder.expert_streamer.layer(0) as (gate_up, down):
 
@@ -118,33 +124,33 @@ def test_expert_rows_staged(tp_harness):
             fp.run_program(io, fp.program_descriptor(kernels))
 
         def experts():
-            loading = expert_rows.preload(gate_up, down, guess, res.beside, ROWS)
+            loading = expert_rows.preload(gate_up, down, guess, res.beside, rows, res.spare)
             load(loading)
             expert_rows.expert_rows(
                 None, weights.split_router, gate_up, down, *shared, guess=guess, tile_output=False, loaded=loading, **common
             )
-            ttnn.deallocate(loading.up)
-            ttnn.deallocate(loading.down)
+            loading.release()
             return read()
 
-        for distinct in (1, 2, 4):
-            host = vectors[[r % distinct for r in range(ROWS)]]
-            tiles = host.reshape(ROWS, 80, 2, 16).permute(1, 2, 0, 3).reshape(1, 1, 1, -1)
+        for distinct in (1, 2, 4, 16)[: 4 if lanes else 3]:
+            host = vectors[[r % distinct for r in range(rows)]]
+            tiles = host.reshape(rows, 80, 2, 16).permute(1, 2, 0, 3).reshape(1, 1, 1, -1)
             tiles = torch.nn.functional.pad(tiles, (0, stage.shape[3] - tiles.shape[-1]))
             tiles = tiles.expand(1, 1, stage.shape[2], -1).contiguous()
             source = _upload(mesh, tiles, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=stage.memory_config())
             ttnn.copy(source, stage)
             ttnn.deallocate(source)
             load(None)
-            split_routed.split_routed(None, weights.split_router, gate_up, down, *shared, **common)
+            if not lanes:  # it has no form for these rows
+                split_routed.split_routed(None, weights.split_router, gate_up, down, *shared, **common)
             want = _reference(host.to(torch.bfloat16).float(), weights, gate_up, down, banks)
             off = lambda got: float((got[0] - want).norm() / want.norm())  # noqa: E731, B023
-            before = off(read())
+            before = 1e-2 if lanes else off(read())
             expert_rows.forget([guess])
             first = None
             for call in range(3):  # no expert of the guess, then those of the last call
                 got = experts()
-                logger.info(f"RESULT {distinct} distinct rows, call {call}: error {off(got):.2e}, split_routed's {before:.2e}")
+                logger.info(f"RESULT {distinct} distinct rows, call {call}: error {off(got):.2e}, the bound's {before:.2e}")
                 assert off(got) < max(1.3 * before, 5e-3)
                 first = got if first is None else first
             expert_rows.forget([guess])
