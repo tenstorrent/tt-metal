@@ -2507,3 +2507,308 @@ on the critical path per block plus four SFPU splits. Estimated
 overhead 7–12% of scan time, 0.2–0.3 ms over 23 layers at T128.
 Controls took 66.22 and 49.53 seconds. Estimated CPU analysis
 0.06 h, actual 0.04 h from 08:09 to 08:11 UTC.
+
+#### On-device evaluation of the causal grids
+
+I repeated the 4,096-row capture starting at 1,032,192 with
+the same history and state as the matched controls above.
+Both P and S use five high fraction bits. All runs keep the
+row timestep, precise softplus, high-component bounds and two
+dense weight planes. The first trial 22cb79d1d35 took 43.01 s.
+It used five high bits at the SSD output and mask 0. The
+following matched controls at a6bdf7a225e include that arm
+along with the original three-bit output split and all mask
+values. Post columns use the same local definitions as in
+the preceding matched controls. The last column measures
+the reduction of branch error versus three-bit output.
+All five variants matched history and state bit for bit.
+Layer 0 is folded in this table.
+
+| Layer | Fold | Bits | Mask | Mixed | History | State | State change | FP32 post | Local post | Branch | Residual | Reduction % |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+|0|1|3|0|0.0000970|0.0000000|0.0000063|0.0000272|0.0000523|0.0000067|0.0000527|0.0000436|0.0|
+|0|1|5|0|0.0000580|0.0000000|0.0000063|0.0000272|0.0000322|0.0000025|0.0000323|0.0000267|38.7|
+|0|1|5|1|0.0000464|0.0000000|0.0000063|0.0000272|0.0000251|0.0000025|0.0000253|0.0000209|52.0|
+|0|1|5|2|0.0000528|0.0000000|0.0000063|0.0000272|0.0000293|0.0000025|0.0000295|0.0000243|44.0|
+|0|1|5|3|0.0000397|0.0000000|0.0000063|0.0000272|0.0000215|0.0000025|0.0000216|0.0000179|59.0|
+|2|0|3|0|0.0000876|0.0000195|0.0000187|0.0000256|0.0000777|0.0000099|0.0000784|0.0000476|0.0|
+|2|0|5|0|0.0000502|0.0000195|0.0000187|0.0000256|0.0000482|0.0000036|0.0000484|0.0000294|38.3|
+|2|0|5|1|0.0000424|0.0000195|0.0000187|0.0000256|0.0000406|0.0000036|0.0000408|0.0000247|48.0|
+|2|0|5|2|0.0000471|0.0000195|0.0000187|0.0000256|0.0000452|0.0000036|0.0000454|0.0000275|42.1|
+|2|0|5|3|0.0000386|0.0000195|0.0000187|0.0000256|0.0000369|0.0000036|0.0000372|0.0000226|52.6|
+|4|0|3|0|0.0000675|0.0000227|0.0000131|0.0000301|0.0000997|0.0000181|0.0001013|0.0000795|0.0|
+|4|0|5|0|0.0000339|0.0000227|0.0000131|0.0000301|0.0000497|0.0000061|0.0000500|0.0000392|50.6|
+|4|0|5|1|0.0000331|0.0000227|0.0000131|0.0000301|0.0000468|0.0000061|0.0000471|0.0000369|53.5|
+|4|0|5|2|0.0000336|0.0000227|0.0000131|0.0000301|0.0000485|0.0000061|0.0000489|0.0000383|51.7|
+|4|0|5|3|0.0000327|0.0000227|0.0000131|0.0000301|0.0000456|0.0000061|0.0000459|0.0000360|54.7|
+
+Without the folded lookup, L0 branch error fell from 0.0000533
+to 0.0000229. None of these local changes estimates a KL score
+directly. For a check against the short CPU model, the second
+part of the same job supplied FP32 input projections and used
+five output fraction bits. Each length also ran schedule 0 with
+the original timestep weighting as a state control. Both
+schedules returned identical readouts and caches with the same
+settings. Altering padded tokens preserved every live output
+and both saved tensors at 17 and 117 rows. The entire device
+job took 181.03 s. The following times use schedule 1.
+
+| Layer | Live rows | Mask | Schedule | Mixed | History | State | FP32 post | µs |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+|0|17|0|1|0.0000436|0.0000000|0.0000085|0.0000297|47.365|
+|0|117|0|1|0.0000509|0.0000000|0.0000051|0.0000317|122.622|
+|0|128|0|1|0.0000523|0.0000000|0.0000057|0.0000326|122.404|
+|0|1024|0|1|0.0000533|0.0000000|0.0000068|0.0000302|818.245|
+|2|17|0|1|0.0000522|0.0000000|0.0000153|0.0000567|47.485|
+|2|117|0|1|0.0000578|0.0000000|0.0000160|0.0000662|121.791|
+|2|128|0|1|0.0000579|0.0000000|0.0000175|0.0000662|122.091|
+|2|1024|0|1|0.0000570|0.0000000|0.0000204|0.0000619|817.735|
+|0|17|3|1|0.0000314|0.0000000|0.0000085|0.0000215|47.913|
+|0|117|3|1|0.0000347|0.0000000|0.0000051|0.0000212|125.526|
+|0|128|3|1|0.0000346|0.0000000|0.0000057|0.0000211|125.209|
+|0|1024|3|1|0.0000371|0.0000000|0.0000068|0.0000204|846.397|
+|2|17|3|1|0.0000337|0.0000000|0.0000153|0.0000359|48.048|
+|2|117|3|1|0.0000357|0.0000000|0.0000160|0.0000400|125.671|
+|2|128|3|1|0.0000355|0.0000000|0.0000175|0.0000396|125.402|
+|2|1024|3|1|0.0000364|0.0000000|0.0000204|0.0000385|846.743|
+
+At 128 rows, the mean over L0 and L2 increased from 122.25 to
+125.31 µs. At 1,024 rows it increased from 817.99 to 846.57 µs.
+These differences project to 0.070 and 0.657 ms respectively for
+the 23 recurrent layers. All measured scan overheads stayed within
+the initial 5% estimate. At T128 the five-bit mask 3 FP32 post
+errors of 0.0000211 and 0.0000396 match the modeled 0.0000210
+and 0.0000397 within two parts per million.
+
+The CPU descriptor review of 8e63e0fbf96 covered 1,038 cases.
+It evaluated the page and width selectors and projection flag
+logic on the paired or original matrix shapes. With
+`CASCADE_PLANE_CLIP=1`, output override 0 and page selection
+0, 2, 4, 5, 12, 19, 26, 33 and 42, nine dense layers selected
+the six-bit split on input, mixer output and post weights on
+solo T128 and packed two- and eight-page traces. Ordinary
+T256, T512 and T1024 used 29 paired layers. Folding omitted
+only input projection zero. Unpaired layers retained three
+activation bits. Query and key settings remained 4 and 5
+respectively. Estimate 0.03 h, actual 0.02 h at 08:20 UTC.
+
+At 08:53 UTC I also checked the c42cd1f8fa5 hang. Every
+chip had 81 NCRISCs in `folded_input.hpp:14`, 81 BRISCs
+waiting for CB8 at `mamba_wide_writer.hpp:11` and 19 at
+the barrier. This is before the writer pipeline, consistent
+with the uninitialized-ID failure in the main report. No
+change to the pipeline would unblock that transfer. Estimate
+0.02 h, actual 0.01 h for call-stack attribution.
+
+The first dense clipping probe at 8e63e0fbf96 stopped after
+42.01 seconds. The wrapper passed the HF snapshot in place of
+the residual capture to `test_attention_precision`, so layer 5
+could not load `residual-4.pt`. It also lacked the S5 option
+in the completed Mamba control arm. This trial provided no
+comparison. The corrected probe sets S5 explicitly and reads
+the 1M residual capture from 8df9c01ca0f.
+
+#### Six-bit activation grid on clipped dense pairs
+
+The corrected 8e63e0fbf96 replay at 09:43:35 UTC used
+`CASCADE_SCAN_STATE_BITS=5`, `CASCADE_SCAN_OUTPUT_BITS=5`,
+`CASCADE_SCAN_READOUT=3`, `CASCADE_PLANE_BITS=5` and
+`CASCADE_PROMPT_PLANES=all`. Grid 1 clips at 31 signed steps
+for a BF16 weight group and 127 steps for an activation group,
+so the high product never crosses the intended exponent. Grid
+0 is the original paired path. Mamba checks compare to FP32
+using the same short hidden inputs. Decode is a single B1
+continuation with the ordinary single matrix. The 117-row case
+uses a padded T128 prefill. All TP replicas agreed exactly on
+live output rows. Reusing the 128-row snapshot on the long
+case reproduced both the suffix readout and terminal history
+and state bit for bit.
+
+| Layer | Rows | Grid | Project | Scan | History | Carry | Branch | Decode | Input µs | Scan µs | Post µs |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+|2|117|0|0.0000169|0.0000388|0.0000227|0.0000217|0.0000444|0.0000779|—|—|—|
+|2|117|1|0.0000088|0.0000317|0.0000147|0.0000187|0.0000365|0.0000784|—|—|—|
+|2|128|0|0.0000169|0.0000387|0.0000185|0.0000227|0.0000441|0.0000925|156.919|124.673|139.600|
+|2|128|1|0.0000088|0.0000314|0.0000103|0.0000195|0.0000361|0.0000932|158.628|125.038|140.287|
+|2|1024|0|0.0000169|0.0000394|0.0000188|0.0000248|0.0000428|0.0001124|864.593|847.902|556.631|
+|2|1024|1|0.0000088|0.0000321|0.0000093|0.0000223|0.0000352|0.0001111|872.072|847.725|556.983|
+|4|117|0|0.0000184|0.0000099|0.0000219|0.0000209|0.0000103|0.0000799|—|—|—|
+|4|117|1|0.0000097|0.0000091|0.0000131|0.0000197|0.0000094|0.0000800|—|—|—|
+|4|128|0|0.0000184|0.0000100|0.0000242|0.0000241|0.0000105|0.0000958|158.368|125.352|139.800|
+|4|128|1|0.0000097|0.0000092|0.0000129|0.0000200|0.0000095|0.0000953|158.069|125.071|140.334|
+|4|1024|0|0.0000184|0.0000148|0.0000197|0.0000187|0.0000148|0.0000895|869.423|846.800|555.902|
+|4|1024|1|0.0000097|0.0000079|0.0000106|0.0000173|0.0000078|0.0000887|870.637|846.794|556.824|
+
+On attention layer 5 the inputs are the final 1,024 captured
+TT residuals from 8df9c01ca0f. This is a fresh causal segment
+with an empty KV cache. The shorter arm uses the identical
+initial 128 rows. All compared activations and caches agreed
+bit for bit across prompt widths with a fixed grid. The
+local FP32 projection uses the same input residual. K here
+includes its BF16 residual component and V is single BF16.
+
+| Rows | Grid | Q | K | V | Mixed | Output | µs |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 128 | 0 | .00001875 | .00000919 | .00159575 | .00087645 | .00089610 | 310.18 |
+| 128 | 1 | .00001216 | .00000551 | .00159547 | .00087357 | .00088930 | 311.80 |
+| 1024 | 0 | .00001919 | .00000948 | .00162004 | .00057980 | .00060814 | 2369.63 |
+| 1024 | 1 | .00001253 | .00000555 | .00161972 | .00057211 | .00058440 | 2393.70 |
+
+The most sensitive Mamba branch here was layer 2. Relative
+error on T1024 dropped from 42.8 to 35.2 ppm. Layer 4 dropped
+from 14.8 to 7.8 ppm. For attention the Q and K improvements
+outweigh the small timing difference locally, although this
+control cannot predict accuracy over a million tokens. Estimate
+0.04 h on device for both probes, actual 0.042 h including
+the failed wrapper and 108.02 s for the completed comparison.
+
+#### Resident paired weights in fused decode
+
+The grouped prefill path already stores the paired BF16 weight
+matrices. Decode can use these same buffers without allocating
+another matrix, changing activation width or adding an operation.
+The cost is a second weight stream and two additional tile
+products per activation pair. At one user the per-rank DRAM
+increments for one layer are 27.216 µs for Mamba input,
+10.752 µs for Mamba output and 10.752 µs for GQA output.
+The folded first input is a table lookup. Using two Mamba
+inputs plus nine outputs adds 37,800 BF16 tiles per rank,
+77,414,400 bytes and 151.2 µs at 512 GB/s. I estimated
+0.22–0.29 ms additional step time at B1. A complete second
+stream for all the dense matrices including attention inputs
+would instead cost roughly 1 ms in reads alone.
+
+I estimated the contribution of each projection on the last
+12 rows of the full 1M teacher. The Mamba controls start
+with the recorded 5d6dc37f56d boundary state and convolution
+history at 1,032,192. The CPU model propagates both in FP32
+on the exact input residual up to row 1,048,563. Each arm
+starts with that same history and uses the same FP32 scan.
+The projection model uses K8 product alignment, three input
+bits on single weights and six with the clipped weight pair.
+Results are relative L2 in parts per million against the FP32
+branch. A faster CPU dot-product implementation matches the
+high-phase arithmetic and estimates the remaining phases.
+These numbers isolate local projection error. They do not
+predict accumulated routing or end-to-end KL.
+
+| Layer | Original | Paired output | Paired input | Both | Change in state, original | Change in state, both |
+|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 64.12 | 8.00 | folded | 8.00 | 0 | 0 |
+| 2 | 140.72 | 91.36 | 102.12 | 11.44 | 152.45 | 9.73 |
+| 4 | 145.39 | 92.92 | 119.14 | 21.32 | 160.63 | 12.84 |
+| 44 | 166.40 | 132.66 | 99.05 | 13.60 | 486.44 | 18.35 |
+
+On L5 the corresponding comparison used the complete FP32
+K and V before those 12 rows, exact input residuals and
+FP32 masked attention. Branch error was 371.38 ppm originally,
+68.11 ppm with the output pair, 367.01 ppm with only the input
+pair and 30.74 ppm with both. The output alone captures most
+of the benefit and adds 10.752 µs at the read floor.
+
+The uniform layer selection in fd43eef50f5 avoids any change
+in arithmetic when requests move between batches. Mamba input
+layers are selected by `CASCADE_DECODE_UP` and Mamba or GQA
+outputs by `CASCADE_DECODE_DOWN`. Both are comma-separated
+lists of zero-based layer numbers. Paired weights must be
+loaded with clipping. The reader still issues 12-tile groups
+and the math loop consumes four physical weight tiles at a
+time. With interleaved pairs this covers two logical K tiles.
+The auxiliary reader keeps its original 12-tile tail and
+indexes the final tiles of the selected matrix. All 192 tested
+FIFO combinations respected page boundaries and the reader
+split. Offline tests passed on 45 Mamba and 10 GQA binaries.
+Implementation estimate 0.30 h, actual 0.14 h 09:05–09:13 UTC.
+The two 1M suffix models took 136.15 and 27.46 s on two
+low-priority threads.
+
+A sensitivity check on all six GQA blocks fixed each block's
+input residual and earlier K,V from the 8df9c01ca0f capture.
+On each layer the last 12 Q,K,V rows and the masked attention
+were recomputed. Both arms use the single original matrix for
+the QKV projection. The comparator uses unrounded FP32
+projections. All metrics are local relative L2 in ppm.
+This replay took 116.43 s on two low-priority threads.
+
+| Layer | Original branch | Paired output branch | Original residual | Paired output residual |
+|---:|---:|---:|---:|---:|
+|5|376.08|71.46|185.26|35.2|
+|12|343.55|54.91|239.48|38.27|
+|19|317.94|92.51|144.26|41.97|
+|26|360.61|162.22|180.96|81.4|
+|33|244.42|164.44|48.6|32.7|
+|42|79.69|30.45|95.96|36.67|
+
+I also tested a possible source of accumulated error, the
+32-row SSD blocks versus 128-row reference blocks. Using
+exact input residuals for all 1,048,576 positions at layers
+2 and 4, I recomputed timesteps, cumulative sums and decay
+exponentials in FP32. I accumulated log products in float64,
+comparing every common suffix ending at the last prompt row.
+For layer 2 the maximum absolute retention difference was
+0.675 ppm. At layer 4 it was 3.49 ppm except for head 55,
+where it reached 99.984 ppm. Multiplying that head's entire
+state at row 1,032,192 by 0.9999 changed the next 2,048
+rows by just 1.343 ppm in the FP32 branch and 1.053 ppm after
+residual addition. I used the carry captured by the suf34max
+diagnostic and the exact input activations. This measures
+sensitivity to rounded decay factors, excluding FPU alignment,
+on-chip exp approximation and accumulation of rank updates.
+It does not warrant a new carry representation. Estimate
+0.05 h, actual 0.04 h at 09:28–09:30 UTC, including
+32.18 s and 22.81 s of CPU runs.
+
+#### Paired dense decode on QB2
+
+At fd43eef50f5, test_decode_pairs used the first eight
+teacher-forced short positions of the same layer input and
+matched that slot to the B1 replay at every other batch
+width. Other slots began at different offsets. At steps
+3 and 5 some slots were inactive. All ranks agreed on
+the output activations. The B1 outputs and terminal states,
+including history and the K and V caches in attention, held
+bit for bit at B2, B4, B6, B8 and B16. Pairing only the
+output matrix preserved the captured state with each input
+matrix choice. The following errors are relative L2 in ppm
+against FP32, identical at all six widths. Mask 1 pairs
+the input, mask 2 the output and mask 3 both. Layer 0 uses
+folded inputs and layer 5 uses paired K and V buffers with
+the ordinary QKV projection. Times are µs per step from
+a trace repeating the final two positions 12 times, median
+of seven replays. Timing omits the other model layers.
+
+| Layer | Mask | Residual ppm | Branch ppm | B1 | B2 | B4 | B6 | B8 | B16 |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+|0|0|63.2|68.7|43.938|50.012|66.880|79.615|98.276|121.216|
+|0|2|7.9|8.5|51.996|60.469|78.011|90.940|109.677|130.454|
+|2|0|30.5|142.6|75.177|89.562|104.556|116.600|134.460|154.708|
+|2|1|21.4|99.9|104.829|129.595|144.827|157.801|176.666|199.332|
+|2|2|22.6|105.8|84.953|94.064|109.430|121.009|140.718|168.784|
+|2|3|2.9|13.5|114.953|141.250|156.300|169.297|188.190|207.970|
+|4|0|32.0|33.8|74.782|89.629|104.451|116.332|134.612|154.389|
+|4|1|32.0|33.8|104.477|129.859|144.804|157.600|176.912|199.619|
+|4|2|12.6|13.3|84.710|93.944|109.472|121.228|140.411|168.846|
+|4|3|7.5|8.0|114.743|141.407|156.243|169.197|188.067|208.835|
+|5|0|15.8|302.5|87.596|102.945|99.823|101.948|103.793|123.040|
+|5|2|13.3|254.4|100.626|112.080|110.150|111.711|112.567|128.572|
+
+The final column below estimates the additional time for the
+nine-layer selection above by applying the A5 delta to all
+six attention layers. It excludes any optional input pair
+on attention. The read floor is incremental bandwidth demand.
+Observed time can grow by less than the read increment when
+reads overlap another stage or fill unused bandwidth. These
+local trace deltas do not include any host scheduling effects.
+
+| Users | M0, M2, M4 added µs | A5 added µs | 3 Mamba and 6 attention added µs |
+|---:|---:|---:|---:|
+|1|87.795|13.030|165.975|
+|2|113.923|9.135|168.736|
+|4|114.668|10.327|176.630|
+|6|116.887|9.763|175.462|
+|8|118.585|8.774|171.232|
+|16|116.945|5.532|150.134|
+
+Estimated 0.05–0.10 h on the boards. Measured 172.04 s
+(0.048 h). The retained settings depend on whole-model
+checks, recorded in the main report.
