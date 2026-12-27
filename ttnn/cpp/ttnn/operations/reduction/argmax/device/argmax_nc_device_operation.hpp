@@ -5,12 +5,12 @@
 #pragma once
 
 #include <optional>
+#include <variant>
 
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
+#include "ttnn/metal_v2_artifacts.hpp"
 #include "ttnn/types.hpp"
-
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
 
 namespace ttnn::prim {
 
@@ -30,17 +30,17 @@ struct ArgMaxNCInputs {
     std::optional<Tensor> preallocated_output;
 };
 
+struct ArgMaxNCProgramFactory {
+    static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
+        const ArgMaxNCParams& operation_attributes, const ArgMaxNCInputs& tensor_args, Tensor& tensor_return_value);
+};
+
 struct ArgMaxNCDeviceOperation {
     using operation_attributes_t = ArgMaxNCParams;
     using tensor_args_t = ArgMaxNCInputs;
     using spec_return_value_t = tt::tt_metal::TensorSpec;
     using tensor_return_value_t = Tensor;
-
-    // Addresses are Buffer bindings; every other runtime arg is fixed by the hashed specs.
-    static tt::tt_metal::ProgramDescriptor create_descriptor(
-        const operation_attributes_t& operation_attributes,
-        const tensor_args_t& tensor_args,
-        tensor_return_value_t& tensor_return_value);
+    using program_factory_t = std::variant<ArgMaxNCProgramFactory>;
 
     static void validate_on_program_cache_miss(const operation_attributes_t&, const tensor_args_t&);
     static spec_return_value_t compute_output_specs(const operation_attributes_t&, const tensor_args_t&);

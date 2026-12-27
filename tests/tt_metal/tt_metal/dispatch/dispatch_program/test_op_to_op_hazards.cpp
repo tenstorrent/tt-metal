@@ -102,7 +102,7 @@ MeshTensor alloc(distributed::MeshDevice& md, BufferType bt) {
 
 void dope(MeshTensor& t, uint32_t pattern) {
     std::vector<uint32_t> v(kWords, pattern);
-    auto& cq = t.mutable_device().mesh_command_queue();
+    auto& cq = t.mutable_device().mesh_command_queue(0);
     enqueue_write_tensor(cq, reinterpret_cast<const std::byte*>(v.data()), t);
     distributed::Finish(cq);  // the write is non-blocking and `v` goes out of scope here
 }
@@ -344,7 +344,7 @@ TEST_F(UnitMeshCQSingleCardFixture, RawHazardDram) {
     if (!has_at_least_worker_cores(*md, 2)) {
         GTEST_SKIP();
     }
-    auto& cq = md->mesh_command_queue();
+    auto& cq = md->mesh_command_queue(0);
     distributed::MeshCoordinateRange range(md->shape());
     auto x = alloc(*md, BufferType::DRAM);
     auto y = alloc(*md, BufferType::DRAM);
@@ -367,7 +367,7 @@ TEST_F(UnitMeshCQSingleCardFixture, RawHazardL1) {
     if (!has_at_least_worker_cores(*md, 2)) {
         GTEST_SKIP();
     }
-    auto& cq = md->mesh_command_queue();
+    auto& cq = md->mesh_command_queue(0);
     distributed::MeshCoordinateRange range(md->shape());
     auto x = alloc(*md, BufferType::L1);
     auto y = alloc(*md, BufferType::DRAM);
@@ -391,7 +391,7 @@ TEST_F(UnitMeshCQSingleCardFixture, RawFreeDisjointAndOverlapProbe) {
     if (!has_at_least_worker_cores(*md, 2)) {
         GTEST_SKIP();
     }
-    auto& cq = md->mesh_command_queue();
+    auto& cq = md->mesh_command_queue(0);
     distributed::MeshCoordinateRange range(md->shape());
     auto x = alloc(*md, BufferType::DRAM);
     auto z = alloc(*md, BufferType::DRAM);
@@ -418,7 +418,7 @@ TEST_F(UnitMeshCQSingleCardFixture, WarHazard) {
     if (!has_at_least_worker_cores(*md, 2)) {
         GTEST_SKIP();
     }
-    auto& cq = md->mesh_command_queue();
+    auto& cq = md->mesh_command_queue(0);
     distributed::MeshCoordinateRange range(md->shape());
     auto x = alloc(*md, BufferType::DRAM);
     auto y = alloc(*md, BufferType::DRAM);
@@ -443,7 +443,7 @@ TEST_F(UnitMeshCQSingleCardFixture, WarFreeDisjoint) {
     if (!has_at_least_worker_cores(*md, 2)) {
         GTEST_SKIP();
     }
-    auto& cq = md->mesh_command_queue();
+    auto& cq = md->mesh_command_queue(0);
     distributed::MeshCoordinateRange range(md->shape());
     auto z = alloc(*md, BufferType::DRAM);
     auto y = alloc(*md, BufferType::DRAM);
@@ -468,7 +468,7 @@ TEST_F(UnitMeshCQSingleCardFixture, WawLastWriteWins) {
     if (!has_at_least_worker_cores(*md, 2)) {
         GTEST_SKIP();
     }
-    auto& cq = md->mesh_command_queue();
+    auto& cq = md->mesh_command_queue(0);
     distributed::MeshCoordinateRange range(md->shape());
     auto x = alloc(*md, BufferType::DRAM);
     // WAW is a write-ORDERING hazard on one buffer -- no reader needed. Two writers to x on DIFFERENT
@@ -490,7 +490,7 @@ TEST_F(UnitMeshCQSingleCardFixture, TransitiveSkipDependency) {
     if (!has_at_least_worker_cores(*md, 3)) {
         GTEST_SKIP();
     }
-    auto& cq = md->mesh_command_queue();
+    auto& cq = md->mesh_command_queue(0);
     distributed::MeshCoordinateRange range(md->shape());
     auto x = alloc(*md, BufferType::DRAM);
     auto unrelated = alloc(*md, BufferType::DRAM);
@@ -519,7 +519,7 @@ TEST_F(UnitMeshCQSingleCardFixture, RawHazardFreeFunctionKernelBail) {
     if (!has_at_least_worker_cores(*md, 2)) {
         GTEST_SKIP();
     }
-    auto& cq = md->mesh_command_queue();
+    auto& cq = md->mesh_command_queue(0);
     distributed::MeshCoordinateRange range(md->shape());
     auto x = alloc(*md, BufferType::DRAM);
     auto y = alloc(*md, BufferType::DRAM);
@@ -545,7 +545,7 @@ TEST_F(UnitMeshCQSingleCardFixture, RawHazardFreeFunctionKernelBail) {
 TEST_F(UnitMeshCQSingleCardFixture, BufRwMultiTensorTracksCorrectObjects) {
     auto md = devices_.at(0);
     auto* dev = md->impl().get_devices()[0];
-    auto& cq = md->mesh_command_queue();
+    auto& cq = md->mesh_command_queue(0);
     distributed::MeshCoordinateRange range(md->shape());
     auto in0 = alloc(*md, BufferType::DRAM);
     auto in1 = alloc(*md, BufferType::DRAM);  // bound but never accessed by the kernel

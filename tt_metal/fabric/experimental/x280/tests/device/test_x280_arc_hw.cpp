@@ -42,7 +42,7 @@ TEST(X280Arc, ArcMessageRoundTrip) {
                 static_cast<uint32_t>(tt::umd::blackhole::ArcMessageType::NOP),
                 /*wait_for_done=*/true,
                 /*args=*/{},
-                tt::umd::timeout::ARC_MESSAGE_TIMEOUT,
+                tt::umd::timeout::FIRMWARE_MESSAGE_TIMEOUT,
                 &ret3,
                 &ret4);
             printf("%s: arc_msg(NOP) accepted: rc=%d ret3=0x%x ret4=0x%x\n", chip_label(chip).c_str(), rc, ret3, ret4);

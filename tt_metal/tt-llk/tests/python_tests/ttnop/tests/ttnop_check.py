@@ -28,17 +28,26 @@ import tt_umd
 from cave import Injector
 from helpers.chip_architecture import get_chip_architecture
 from helpers.format_config import DataFormat, InputOutputFormat
-from helpers.llk_params import DestAccumulation, PerfRunType, Tilize, format_dict
+from helpers.llk_params import (
+    DestAccumulation,
+    DestSync,
+    PerfRunType,
+    Tilize,
+    format_dict,
+)
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import generate_stimuli
 from helpers.test_config import TestConfig
 from helpers.test_variant_parameters import (
     DEST_INDEX,
+    DEST_SYNC,
     LOOP_FACTOR,
     NUM_BLOCKS,
     NUM_FACES,
     NUM_TILES_IN_BLOCK,
     PERF_RUN_TYPE,
+    PRESERVE_ZERO_FLAG_FIRST,
+    REINIT_PER_TILE,
     TILE_COUNT,
     TILIZE,
     generate_input_dim,
@@ -78,8 +87,12 @@ def setup():
         "sources/eltwise_unary_datacopy_test.cpp",
         FORMATS,
         templates=[
+            LOOP_FACTOR(1),
             generate_input_dim(TILE, TILE),
             TILIZE(Tilize.No),
+            DEST_SYNC(DestSync.Half),
+            REINIT_PER_TILE(False),
+            PRESERVE_ZERO_FLAG_FIRST(False),
             PERF_RUN_TYPE(PerfRunType.L1_TO_L1),
         ],
         runtimes=[
@@ -88,7 +101,6 @@ def setup():
             NUM_FACES(4),
             NUM_BLOCKS(1),
             NUM_TILES_IN_BLOCK(1),
-            LOOP_FACTOR(1),
         ],
         variant_stimuli=StimuliConfig(
             src_a,

@@ -215,10 +215,10 @@ class ProgramConfig:
         return self.prefill_sdpa_config_candidates(mesh_device, seq_len, sliding_window)[0]
 
     def prefill_sdpa_config_candidates(self, mesh_device, seq_len: int, sliding_window=None):
-        """The prefill SDPA configs to try in order: the tuned chunks first; with L1 held resident by a caller
-        (prefill_l1_end, e.g. the batched DFlash runners), then halved chunks (k first, then q, down to one tile), whose
-        circular buffers fit below less L1 (the SDPA's L1 use is not modelled here: attention/prefill.py takes the first
-        that builds)."""
+        """The prefill SDPA configs to try in order: the tuned chunks first; with L1 held resident (prefill_l1_floor: a
+        caller's prefill_l1_end, e.g. the batched DFlash runners, or buffers the batch-32 model keeps), then halved
+        chunks (k first, then q, down to one tile), whose circular buffers fit below less L1 (the SDPA's L1 use is not
+        modelled here: attention/prefill.py takes the first that builds)."""
         # The per-length chunk tables and the full compute grid were tuned on Blackhole only; other architectures
         # keep the small/large chunk rule on an 8x8 grid.
         blackhole = ttnn.device.is_blackhole(mesh_device)
@@ -238,7 +238,7 @@ class ProgramConfig:
         # cores, not 64), so long sequences get ~1.7x the cores.
         grid = mesh_device.compute_with_storage_grid_size() if blackhole else ttnn.CoreCoord(8, 8)
         chunks = [(q_chunk, k_chunk)]
-        while self.prefill_l1_end and (q_chunk > ttnn.TILE_SIZE or k_chunk > ttnn.TILE_SIZE):
+        while self.prefill_l1_floor(mesh_device) and (q_chunk > ttnn.TILE_SIZE or k_chunk > ttnn.TILE_SIZE):
             if k_chunk >= q_chunk and k_chunk > ttnn.TILE_SIZE:
                 k_chunk //= 2
             else:
@@ -258,6 +258,12 @@ class ProgramConfig:
             fidelity = self.prefill_sdpa_math_fidelity
         return self.get_compute_kernel_config(fidelity)
 
+    def prefill_l1_floor(self, mesh_device) -> int:
+        """L1 address the prefill ops' circular buffers must end below (0: the whole L1): prefill_l1_end when a caller
+        set it, else the lowest L1 buffer allocated now. The batch-32 dense model keeps buffers resident in L1 without
+        setting prefill_l1_end, and its long and batched prefills otherwise build programs that clash with them."""
+        return self.prefill_l1_end or (mesh_device.lowest_occupied_compute_l1_address() or 0)
+
     def get_prefill_proj_config(self, mesh_device, role: str, x, weight, tp, in0_dtype=None):
         """Program config of the prefill QKV (role "qkv") or o_proj ("o") linear of x [1, 1, M, K] by weight [K, N]:
         a 2D multicast config on Blackhole when prefill_proj_2d is set and prefill_proj_program_config accepts the
@@ -269,13 +275,14 @@ class ProgramConfig:
         if any(shape[i] != 1 for i in range(len(shape) - 2)):
             return None
         l1_bytes = None
-        if self.prefill_l1_end:
+        # The circular buffers must end below prefill_l1_floor (a [B * S, K] batched prefill's per_core_M is large enough
+        # to reach the batch-32 model's resident L1 buffers: S = 8192 x 4 users clashed). Only out_block_h follows the
+        # budget (in0_block_w is fixed), so the result is bit-identical; with nothing in L1 the default budget holds.
+        l1_end = self.prefill_l1_floor(mesh_device)
+        if l1_end:
             # (the 2D configs' L1 model counts its circular buffers only: keep the matmul's small extras clear)
-            l1_bytes = (
-                self.prefill_l1_end
-                - ttnn.get_allocator_base_address(mesh_device, ttnn.BufferType.L1)
-                - PREFILL_PROJ_L1_MARGIN
-            )
+            l1_base = ttnn.get_allocator_base_address(mesh_device, ttnn.BufferType.L1)
+            l1_bytes = l1_end - l1_base - PREFILL_PROJ_L1_MARGIN
         return prefill_proj_program_config(
             mesh_device.compute_with_storage_grid_size(),
             shape[-2] // ttnn.TILE_SIZE,

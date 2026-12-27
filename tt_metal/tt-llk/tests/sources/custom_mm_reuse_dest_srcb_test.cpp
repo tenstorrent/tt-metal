@@ -92,7 +92,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR        = params.LOOP_FACTOR;
     const std::uint32_t TILE_SIZE_UNPACK_A = params.TILE_SIZE_UNPACK_A;
     const std::uint32_t TILE_SIZE_UNPACK_B = params.TILE_SIZE_UNPACK_B;
     const std::uint32_t num_faces_A        = params.num_faces_A;
@@ -111,10 +110,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
             formats.unpack_A_src,
             formats.unpack_B_dst,
             formats.unpack_A_dst,
-            FACE_R_DIM,
-            IN0_TILE_R_DIM,
-            num_faces_B,
-            num_faces_A,
+            ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces_B),
+            ckernel::make_tensor_shape_from_legacy(IN0_TILE_R_DIM, num_faces_A),
             TILE_SIZE_UNPACK_B,
             TILE_SIZE_UNPACK_A);
 
@@ -197,7 +194,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
 #endif
 
     {
@@ -283,7 +279,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR    = params.LOOP_FACTOR;
     const std::uint32_t TILE_SIZE_PACK = params.TILE_SIZE_PACK;
     const auto& buffer_Res             = params.buffer_Res;
 #endif
@@ -321,7 +316,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
                 // IDST is a DEST row; the reuse layout uses 16-row tile slots, so tile_index =
                 // IDST / 16.  pack NT tiles to buffer_Res.
-                _llk_pack_block_contiguous_<DST_SYNC, is_fp32_dest_acc_en>(IDST / 16 /* tile_index */, L1_ADDRESS(buffer_Res[0]), REUSE_NT);
+                // The sweep packs Float16_b only, never BFP.
+                _llk_pack_block_contiguous_<DST_SYNC, is_fp32_dest_acc_en, false /* bfp_output */>(
+                    IDST / 16 /* tile_index */, L1_ADDRESS(buffer_Res[0]), REUSE_NT, L1_ADDRESS(buffer_Res[1]) - L1_ADDRESS(buffer_Res[0]));
 
                 if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                 {

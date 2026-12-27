@@ -155,6 +155,8 @@ ALWI void sub_unary_tile_int32(uint32_t idst, uint32_t param1) {
         param1));
 }
 
+// Quasar has no UInt32 data format and no integer multiply by a scalar.
+#ifndef ARCH_QUASAR
 // clang-format off
 /**
 * Performs element-wise add operation with uint32 scalar, wrapping modulo 2^32. The DST
@@ -206,6 +208,64 @@ ALWI void sub_unary_tile_uint32(uint32_t idst, uint32_t param1) {
         VectorMode::RC,
         param1));
 }
+
+// clang-format off
+/**
+* Performs element-wise mul operation with int32 scalar, wrapping modulo 2^32. The DST
+* register buffer must be in acquired state via *acquire_dst* call. This call is blocking and is only available on the
+* compute engine. Requires mul_unary_int32_tile_init. Not supported on Quasar.
+*
+* Return value: None
+*
+* | Argument        | Description                                                                | Type     | Valid Range                                           | Required |
+* |-----------------|----------------------------------------------------------------------------|----------|-------------------------------------------------------|----------|
+* | idst            | The index of the tile in DST register buffer to perform the computation on | uint32_t | Must be less than the size of the DST register buffer | True     |
+* | param1          | int32 value scalar encoded as uint32                                       | uint32_t |                                                       | True     |
+*/
+// clang-format on
+
+ALWI void mul_unary_tile_int32(uint32_t idst, uint32_t param1) {
+    MATH(SFPU_UNARY_CALL(
+        DST_SYNC_MODE,
+        DST_ACCUM_MODE,
+        calculate_mul_int32,
+        (APPROX, 8 /* ITERATIONS */),
+        idst,
+        VectorMode::RC,
+        param1));
+}
+
+// clang-format off
+/**
+* Performs element-wise mul operation with uint32 scalar, wrapping modulo 2^32. The DST
+* register buffer must be in acquired state via *acquire_dst* call. This call is blocking and is only available on the
+* compute engine. Requires mul_unary_int32_tile_init. Not supported on Quasar.
+*
+* Return value: None
+*
+* | Argument        | Description                                                                | Type     | Valid Range                                           | Required |
+* |-----------------|----------------------------------------------------------------------------|----------|-------------------------------------------------------|----------|
+* | idst            | The index of the tile in DST register buffer to perform the computation on | uint32_t | Must be less than the size of the DST register buffer | True     |
+* | param1          | uint32 value scalar                                                        | uint32_t |                                                       | True     |
+*/
+// clang-format on
+
+ALWI void mul_unary_tile_uint32(uint32_t idst, uint32_t param1) {
+    MATH(SFPU_UNARY_CALL(
+        DST_SYNC_MODE,
+        DST_ACCUM_MODE,
+        calculate_mul_uint32,
+        (APPROX, 8 /* ITERATIONS */),
+        idst,
+        VectorMode::RC,
+        param1));
+}
+
+/**
+ * Please refer to documentation for mul_unary_tile_int32 and mul_unary_tile_uint32.
+ */
+ALWI void mul_unary_int32_tile_init() { MATH(SFPU_UNARY_INIT_FN(unused, sfpu::mul_int32_unary_init, (APPROX))); }
+#endif  // !ARCH_QUASAR
 
 /**
  * Please refer to documentation for any_init.

@@ -28,6 +28,8 @@ void kernel_main() {
     uint32_t my_batch_id = get_arg(args::my_batch_id);
 
     constexpr uint32_t page_size = get_arg(args::page_size);
+    // Equal to page_size except on the generic path, where each input is read with its own aligned page size.
+    constexpr uint32_t input_b_page_size = get_arg(args::input_b_page_size);
 
     // Mode encoding (the `mode` compile-time arg):
     //   0 = generic fallback  (TensorAccessor page-by-page from input_a)
@@ -39,8 +41,8 @@ void kernel_main() {
     constexpr bool IS_SHARD_LOCAL = (mode >= 2);
     constexpr bool IS_B_SAME_SHARDED = (mode == 3);
 
-    // page_size rounded up to ROW_MAJOR_DFB_SLOT_ALIGNMENT by the host, so shard-local direct address
-    // arithmetic produces aligned base addresses on every core and matches the host's DFB slot size.
+    // Shards store pages packed (no per-page padding), so the host passes the page size as the stride.
+    // The host rejects ROW_MAJOR shard rows that are not a multiple of the L1 NoC alignment.
     constexpr uint32_t shard_page_stride = get_arg(args::shard_page_stride);
 
     const auto s0 = TensorAccessor(tensor::input_a);
@@ -253,7 +255,7 @@ void kernel_main() {
                         dfb_in0.reserve_back(1);
                         if (replace_batch) {
                             const uint32_t pid = outer * outer_stride_b + batch_to_replace_id * inner_count + inner;
-                            noc.async_read(s1, dfb_in0, page_size, {.page_id = pid}, {.offset_bytes = 0});
+                            noc.async_read(s1, dfb_in0, input_b_page_size, {.page_id = pid}, {.offset_bytes = 0});
                         } else {
                             const uint32_t pid = outer * outer_stride_a + my_slice * inner_count + inner;
                             noc.async_read(s0, dfb_in0, page_size, {.page_id = pid}, {.offset_bytes = 0});

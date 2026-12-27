@@ -26,6 +26,11 @@ std::vector<std::optional<Tensor>> moreh_group_norm_backward(
     const std::optional<MemoryConfig>& gamma_grad_memory_config,
     const std::optional<MemoryConfig>& beta_grad_memory_config,
     const std::optional<DeviceComputeKernelConfig>& compute_kernel_config) {
+    TT_FATAL(
+        are_required_outputs.size() == 3,
+        "moreh_group_norm_backward: are_required_outputs must have 3 entries (input_grad, gamma_grad, beta_grad), got "
+        "{}",
+        are_required_outputs.size());
     std::vector<std::optional<Tensor>> outputs;
     outputs.reserve(3);
 

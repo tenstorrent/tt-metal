@@ -25,15 +25,20 @@ constexpr uint32_t max_experts = get_named_compile_time_arg_val("max_experts");
 constexpr uint32_t rows_per_sub_block = get_named_compile_time_arg_val("rows_per_sub_block");
 // gate/up weight ring regions: how many experts' gate/up weights the ring holds at once
 constexpr uint32_t gate_up_ring_regions = get_named_compile_time_arg_val("gate_up_ring_regions");
-// pinning (expert_schedule.hpp, schedule_pin_hot_expert): the hot expert's chunk size in sub-blocks; 0: no pinning
+// column passes of this many 16-column units in a half-sync DST (gate_up_compute.cpp); 0: one pass
+constexpr uint32_t gate_up_col_pass_units = get_named_compile_time_arg_val("gate_up_col_pass_units");
+// Minimum sub-blocks per pinned chunk. Zero disables pinning (expert_schedule.hpp).
 constexpr uint32_t pin_chunk_sub_blocks = get_named_compile_time_arg_val("pin_chunk_sub_blocks");
-// pin only when the hot expert has at least this many times the other experts' mean sub-blocks; 0: always
+// Base ratio of the longest run to the others' mean. Long runs with resident down weights use half this ratio.
 constexpr uint32_t pin_min_ratio = get_named_compile_time_arg_val("pin_min_ratio");
 // with pinning, the down weights are read once per gate/up load into that load's ring region (as the gate/up weights)
 // instead of once per schedule entry
 constexpr bool down_weights_per_load = get_named_compile_time_arg_val("down_weights_per_load") != 0;
 // bytes of CB 7 scratch a RISC reads the schedule's DRAM rows into (each RISC owns two of them)
 constexpr uint32_t schedule_scratch_bytes = get_named_compile_time_arg_val("schedule_scratch_bytes");
+constexpr uint32_t is_schedule_leader = get_named_compile_time_arg_val("is_schedule_leader");
+constexpr uint32_t schedule_leader_xy = get_named_compile_time_arg_val("schedule_leader_xy");
+constexpr uint32_t schedule_ready_sem = get_named_compile_time_arg_val("schedule_ready_sem");
 // bytes of the schedule page a data-movement kernel hands its compute kernel (CB 6, schedule_meta.hpp)
 constexpr uint32_t schedule_page_bytes = get_named_compile_time_arg_val("schedule_page_bytes");
 
@@ -52,6 +57,8 @@ constexpr uint32_t h_tile_bytes = get_named_compile_time_arg_val("h_tile_bytes")
 // ---- x ----
 // K tiles of an x super-block (a row-major chunk of x is super_block_tiles x 32 columns)
 constexpr uint32_t super_block_tiles = get_named_compile_time_arg_val("super_block_tiles");
+// The combined expert reads BFP8 rows from dispatch. Standalone inputs are BF16.
+constexpr bool x_packed = get_named_compile_time_arg_val("x_packed") != 0;
 // x is read through a token index (x row token_index[r] for flat row r) instead of row by row
 constexpr bool x_indexed = get_named_compile_time_arg_val("x_indexed") != 0;
 // super-blocks of a sub-block (a sub-block's K tiles are that many super_block_tiles)
@@ -60,14 +67,23 @@ constexpr uint32_t super_blocks_per_sub_block = get_named_compile_time_arg_val("
 constexpr uint32_t x_block_k_tiles = get_named_compile_time_arg_val("x_block_k_tiles");
 // x pieces a gate/up core's x block arrives in (the x arrival semaphore counts pieces)
 constexpr uint32_t x_chain_pieces = get_named_compile_time_arg_val("x_chain_pieces");
-// unicast VC of the x writes (the primaries' into the snake heads, the snake's forwarding): their own
+// unicast VC of the x writes (the feeders' into the snake heads, the snake's forwarding): their own
 constexpr uint32_t x_vc = get_named_compile_time_arg_val("x_vc");
-// semaphore: the pieces of x that arrived in a gate/up core's x ring (on the head from the primary relay, else from the
+// semaphore: the pieces of x that arrived in a gate/up core's x ring (on the head from the feeders, else from the
 // predecessor); and the count of x blocks the core's successor freed (the forwarder's, on the predecessor)
 constexpr uint32_t x_arrived_sem = get_named_compile_time_arg_val("x_arrived_sem");
 constexpr uint32_t x_slot_free_sem = get_named_compile_time_arg_val("x_slot_free_sem");
-// x primary relays: the semaphore on the helpers that this primary returns freed landing slots on
-constexpr uint32_t x_credit_sem = get_named_compile_time_arg_val("x_credit_sem");
+// Direct feeders post arrivals separately. Each head returns credits to all feeders.
+constexpr uint32_t x_feeder0_xy = get_named_compile_time_arg_val("x_feeder0_xy");
+constexpr uint32_t x_feeder1_xy = get_named_compile_time_arg_val("x_feeder1_xy");
+constexpr uint32_t x_feeder2_xy = get_named_compile_time_arg_val("x_feeder2_xy");
+constexpr uint32_t x_feeder3_xy = get_named_compile_time_arg_val("x_feeder3_xy");
+constexpr uint32_t x_feeder0_arr_sem = get_named_compile_time_arg_val("x_feeder0_arr_sem");
+constexpr uint32_t x_feeder1_arr_sem = get_named_compile_time_arg_val("x_feeder1_arr_sem");
+constexpr uint32_t x_feeder2_arr_sem = get_named_compile_time_arg_val("x_feeder2_arr_sem");
+constexpr uint32_t x_feeder3_arr_sem = get_named_compile_time_arg_val("x_feeder3_arr_sem");
+constexpr uint32_t x_head0_freed_sem = get_named_compile_time_arg_val("x_head0_freed_sem");
+constexpr uint32_t x_head1_freed_sem = get_named_compile_time_arg_val("x_head1_freed_sem");
 // gate/up cores: the semaphores the x receiver publishes its consumed-block count and its end count in, for the x
 // forwarder on the other RISC
 constexpr uint32_t x_consumed_sem = get_named_compile_time_arg_val("x_consumed_sem");

@@ -1,10 +1,15 @@
-# TTSim merge-gate matrix (Quasar simulator coverage, sim_* SKUs only, no HW).
+# TTSim merge-gate matrix (simulator coverage, sim_* SKUs only, no HW).
 #
 # Each entry: name, cmd, skus: { <sku>: { timeout: N } }, team, owner_id.
 # For max allowed timeout refer to .github/time_budget.yaml (ttsim -> merge_gate).
 #
-# The sanity counterpart is runtime_sim_quasar_cpp_unit_tests in
-# tests/pipeline_reorg/runtime_sanity_tests.yaml (ttsim -> sanity). The entry below is
+# Every sim test opens a device, loads firmware and launches kernels, so a change that breaks
+# those paths on the simulator breaks every sim test at once. These entries are the smallest set
+# that catches that before merge, one per architecture: device open, DRAM and L1 data movement,
+# a RISC-V kernel and one compute kernel. They take seconds, so keep them small and fast.
+#
+# The Quasar sanity counterpart is runtime_sim_quasar_cpp_unit_tests in
+# tests/pipeline_reorg/runtime_sanity_tests.yaml (ttsim -> sanity). The Quasar entry below is
 # currently an exact copy of it — same fixtures, same binary — differing only in
 # timeout: 15 here against the 15-min merge-gate ceiling, 30 there. It is NOT yet a
 # reduced subset, so a run in the 15-30 min range passes sanity and times out in the
@@ -15,8 +20,6 @@
 # hardcodes the path and invokes setup-ttsim for every sim_* SKU. See
 # .github/actions/setup-ttsim/action.yml and .github/sku_config.yaml.
 #
-# Some of these may fail today due to a known libttsim_qsr.so NOC_API_V2 gap in the
-# simulator itself, not this CI wiring — see #54794.
 # QuasarMultiSemaphorePipeline and QuasarMultipleClustersMultiSemaphorePipeline are
 # excluded: both are disabled on tt-metal main.
 - name: runtime_sim_quasar_cpp_unit_tests
@@ -37,6 +40,24 @@
   skus:
     sim_quasar:
       timeout: 15
+  owner_id: U08PR765YJ1 # Matt Craighead
+  team: ttsim
+  budget_type: merge_gate
+
+- name: runtime_sim_cpp_smoke
+  cmd: >-
+    f=UnitMeshFixture.DramLoopbackSingleCore;
+    f=$f:UnitMeshFixture.InterleavedL1Buffer;
+    f=$f:UnitMeshFixture.UnalignedReadWriteCore;
+    f=$f:UnitMeshFixture.AddTwoInts;
+    f=$f:UnitMeshFixture.Datacopy;
+    f=$f:UnitMeshFixture.MatmulSingleTileBfp8b;
+    ./build/test/tt_metal/unit_tests_legacy --gtest_filter=$f
+  skus:
+    sim_wh_n150:
+      timeout: 5
+    sim_bh_p150:
+      timeout: 5
   owner_id: U08PR765YJ1 # Matt Craighead
   team: ttsim
   budget_type: merge_gate

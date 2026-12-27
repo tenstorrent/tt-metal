@@ -312,7 +312,6 @@ Tensor gather_native(
     const Tensor& input_tensor,
     int8_t dim,
     const Tensor& input_index_tensor,
-    bool sparse_grad,
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
     std::optional<Tensor> optional_output_tensor,
     const std::optional<CoreRangeSet>& sub_core_grids);
@@ -323,7 +322,6 @@ Tensor gather_dispatch(
     const Tensor& input_tensor,
     int8_t dim,
     const Tensor& input_index_tensor,
-    const bool sparse_grad,
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
     std::optional<Tensor> optional_output_tensor,
     const std::optional<CoreRangeSet>& sub_core_grids,
@@ -399,8 +397,7 @@ Tensor gather_dispatch(
         // Staying on the native helper rather than re-entering the router: the routing decision was
         // taken on the tensors the caller passed, and staging them to TILE/interleaved to make this
         // arm work must not turn a rejected call into an accepted one behind the caller's back.
-        const auto tile_out =
-            gather_native(tile_input, dim, tile_index, sparse_grad, l1_interleaved, std::nullopt, sub_core_grids);
+        const auto tile_out = gather_native(tile_input, dim, tile_index, l1_interleaved, std::nullopt, sub_core_grids);
         auto rm_out = ttnn::to_layout(tile_out, tt::tt_metal::Layout::ROW_MAJOR);
         // Like the native op, `out` takes precedence over memory_config: write straight into it.
         if (optional_output_tensor.has_value()) {
@@ -485,7 +482,7 @@ Tensor gather_dispatch(
             // its spec from the index and input tensors. The device op gets this spec rather than
             // re-deriving it from operands that may have moved.
             const auto output_spec = ttnn::prim::GatherDeviceOperation::compute_output_specs(
-                ttnn::prim::GatherParams{normalized_dim, sparse_grad, memory_config_value, sub_core_grids},
+                ttnn::prim::GatherParams{normalized_dim, memory_config_value, sub_core_grids},
                 ttnn::prim::GatherInputs{padded_input_tensor, padded_index_tensor, optional_output_tensor_value});
             uint32_t output_elem_size = padded_input_tensor.element_size();
             if (optional_output_tensor_value.has_value()) {
@@ -516,7 +513,6 @@ Tensor gather_dispatch(
                                              padded_input_tensor,
                                              normalized_dim,
                                              padded_index_tensor,
-                                             sparse_grad,
                                              memory_config_value,
                                              optional_output_tensor_value,
                                              sub_core_grids)
@@ -524,7 +520,6 @@ Tensor gather_dispatch(
                                              padded_input_tensor,
                                              normalized_dim,
                                              padded_index_tensor,
-                                             sparse_grad,
                                              native_memory_config,
                                              native_output_tensor,
                                              sub_core_grids);
@@ -548,7 +543,6 @@ Tensor gather_native(
     const Tensor& input_tensor,
     int8_t dim,
     const Tensor& input_index_tensor,
-    const bool sparse_grad,
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
     std::optional<Tensor> optional_output_tensor,
     const std::optional<CoreRangeSet>& sub_core_grids) {
@@ -556,7 +550,6 @@ Tensor gather_native(
         input_tensor,
         dim,
         input_index_tensor,
-        sparse_grad,
         memory_config,
         std::move(optional_output_tensor),
         sub_core_grids,
@@ -569,25 +562,17 @@ Tensor gather_force_native(
     const Tensor& input_tensor,
     const int8_t dim,
     const Tensor& input_index_tensor,
-    const bool sparse_grad,
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
     std::optional<Tensor> optional_output_tensor,
     const std::optional<CoreRangeSet>& sub_core_grids) {
     return gather_native(
-        input_tensor,
-        dim,
-        input_index_tensor,
-        sparse_grad,
-        memory_config,
-        std::move(optional_output_tensor),
-        sub_core_grids);
+        input_tensor, dim, input_index_tensor, memory_config, std::move(optional_output_tensor), sub_core_grids);
 }
 
 Tensor gather_force_codegen(
     const Tensor& input_tensor,
     const int8_t dim,
     const Tensor& input_index_tensor,
-    const bool sparse_grad,
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
     std::optional<Tensor> optional_output_tensor,
     const std::optional<CoreRangeSet>& sub_core_grids) {
@@ -603,7 +588,6 @@ Tensor gather_force_codegen(
         input_tensor,
         dim,
         input_index_tensor,
-        sparse_grad,
         memory_config,
         std::move(optional_output_tensor),
         sub_core_grids,
@@ -618,7 +602,6 @@ Tensor gather(
     const Tensor& input_tensor,
     const int8_t dim,
     const Tensor& input_index_tensor,
-    const bool sparse_grad,
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
     std::optional<Tensor> optional_output_tensor,
     const std::optional<CoreRangeSet>& sub_core_grids) {
@@ -634,11 +617,23 @@ Tensor gather(
         input_tensor,
         dim,
         input_index_tensor,
-        sparse_grad,
         memory_config,
         std::move(optional_output_tensor),
         sub_core_grids,
         use_codegen);
+}
+
+Tensor gather(
+    const Tensor& input_tensor,
+    const int8_t dim,
+    const Tensor& input_index_tensor,
+    const bool sparse_grad,
+    const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
+    std::optional<Tensor> optional_output_tensor,
+    const std::optional<CoreRangeSet>& sub_core_grids) {
+    TT_FATAL(!sparse_grad, "gather: sparse_grad=True is not supported.");
+    return gather(
+        input_tensor, dim, input_index_tensor, memory_config, std::move(optional_output_tensor), sub_core_grids);
 }
 
 }  // namespace ttnn

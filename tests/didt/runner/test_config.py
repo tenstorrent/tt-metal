@@ -122,9 +122,10 @@ def test_weekly_steps_and_fallbacks():
     assert (mla.runner, mla.check, mla.fallbacks, mla.timeout) == ("pytest", "mla_determinism", [], 3600)
     assert mla.ids == [
         "models/demos/deepseek_v3_d_p/tests/test_mla.py::test_mla_chunked_prefill"
-        "[blackhole-sp_only-with_determinism-scalar-k2_7-deep-200k+5k-func-torus-xy-8x4]"
+        "[blackhole-sp_only-with_determinism-scalar-k3-deep-200k+5k-func-torus-xy-8x4]"
     ]
     assert opt_value(mla.opts, "--mla-determinism-reps") == "2500"
+    assert "--mla-nd-localize" in mla.opts
 
 
 def _sweep_cfg(**fb):

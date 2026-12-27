@@ -53,7 +53,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
     {
         START_PERF_MEASURE("INIT")
-        _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(UNPACK_FMT, UNPACK_FMT, UNPACK_FMT, UNPACK_FMT, FACE_R_DIM, FACE_R_DIM, num_faces, num_faces);
+        _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
+            UNPACK_FMT,
+            UNPACK_FMT,
+            UNPACK_FMT,
+            UNPACK_FMT,
+            ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces),
+            ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces));
         _llk_unpack_A_init_<BROADCAST_TYPE, false /* acc_to_dest */, EltwiseBinaryReuseDestType::NONE, unpack_to_dest>(
             UNPACK_TRANSPOSE_FACES, UNPACK_TRANSPOSE_WITHIN_FACE, ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces), UNPACK_FMT, UNPACK_FMT);
         PROFILER_SYNC();
@@ -106,15 +112,15 @@ void run_kernel(RUNTIME_PARAMETERS)
 
     auto run_scalar_binop = [](std::uint32_t dst_index)
     {
-        // VectorMode::RC drives four faces (eight rows each), matching the
-        // production add_unary_tile / sub_unary_tile / ... APIs.
+        // VECTOR_MODE selects the faces, as the production add_unary_tile / mul_unary_tile
+        // vector_mode argument does: RC all four, R faces 0 and 1, C faces 0 and 2.
         SFPU_UNARY_CALL(
             DST_SYNC_MODE,
             is_fp32_dest_acc_en,
             calculate_binop_with_scalar,
             (APPROX_MODE, SFPU_BINOP_MODE, 8 /* ITERATIONS */, is_fp32_dest_acc_en),
             dst_index,
-            VectorMode::RC,
+            VECTOR_MODE,
             SFPU_UNARY_SCALAR);
     };
 

@@ -5,6 +5,7 @@
 #include <limits>
 #include <tt-metalium/data_formats/bfloat16.hpp>
 #include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tt_stl/assert.hpp>
 
@@ -199,6 +200,7 @@ FactoryParameters get_factory_parameters(
     return FactoryParameters{
         .multi_buffering_factor = multi_buffering_factor,
         .split_reader = split_reader,
+        .has_scratch_cb = is_quasar && !return_indices,
         .num_threads_per_cluster = num_threads_per_cluster,
         .nbytes = nbytes,
         .index_nbytes = index_nbytes,
@@ -228,6 +230,7 @@ uint32_t PoolCBSizes::local_cb_total() const {
     }
     total += mpwi_total_size;
     total += pre_tilize_cb_pagesize * pre_tilize_cb_npages;
+    total += scratch_cb_pagesize * scratch_cb_npages;
     total += config_tensor_l1_size;
     return total;
 }
@@ -304,6 +307,15 @@ PoolCBSizes calculate_pool_cb_sizes(
     } else {
         sizes.pre_tilize_cb_pagesize = 0;
         sizes.pre_tilize_cb_npages = 0;
+    }
+
+    // Scratch CB: one full-width 32-row stick per entry. Row-major output uses 2 entries per thread: compute packs
+    // stick n+1 while the reader copies stick n out. With 1, large windows over several c-blocks hang: compute needs
+    // the entry after window n+1's first c-block, but the reader frees stick n only after pushing all of window n+1.
+    // Tiled output never packs into it.
+    if (params.has_scratch_cb) {
+        sizes.scratch_cb_pagesize = params.in_ntiles_c * tt::constants::TILE_HW * params.nbytes;
+        sizes.scratch_cb_npages = (is_output_tiled ? 1 : 2) * params.num_threads_per_cluster;
     }
 
     // Output CB (globally allocated, backed by output tensor buffer)
@@ -625,11 +637,7 @@ void validate_input_params(
 
 uint32_t get_aligned_stick_size(const ttnn::Shape& shape, const Tensor& tensor) {
     const uint32_t stick_nbytes = shape[-1] * tensor.element_size();
-    const auto buffer_type = tensor.buffer()->buffer_type();  // rejects host/deallocated tensors before device()
-    const auto props = tt::tt_metal::experimental::get_device_properties(*tensor.device());
-    const uint32_t alignment =
-        buffer_type == tt::tt_metal::BufferType::DRAM ? props.dram_alignment() : props.node_local_mem_alignment();
-    return tt::round_up(stick_nbytes, alignment);
+    return tt::align(stick_nbytes, tensor.mesh_buffer().alignment());
 }
 
 pool2d_slice_l1_usage calculate_L1_usage_for_pool2d_slice(

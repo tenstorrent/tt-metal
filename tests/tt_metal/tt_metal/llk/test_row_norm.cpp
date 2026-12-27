@@ -93,7 +93,7 @@ std::vector<float> run_row_norm(
     const std::uint32_t stats_cb_tiles = 1u;
 
     Program program = CreateProgram(mesh);
-    auto& cq = mesh.mesh_command_queue();
+    auto& cq = mesh.mesh_command_queue(0);
     auto make_buffer = [&](std::uint32_t bytes) {
         return distributed::MeshBuffer::create(
             distributed::ReplicatedBufferConfig{.size = bytes},

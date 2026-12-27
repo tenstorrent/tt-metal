@@ -94,6 +94,14 @@ Tensor unpad_from_tile(const Tensor& input_tensor, const tt::tt_metal::Shape& ou
  */
 Tensor unchecked_reinterpret_layout(const Tensor& input_tensor, tt::tt_metal::Layout target_layout);
 
+/**
+ * Reads a device tensor's buffer as another dtype with the same page size (BFLOAT16 as UINT16, say), keeping its
+ * shapes, padding included. A pure metadata change: no data moves, so every bit is kept.
+ *
+ * The caller is responsible for ensuring that the reinterpretation is semantically valid.
+ */
+Tensor unchecked_reinterpret_dtype(const Tensor& input_tensor, tt::tt_metal::DataType target_dtype);
+
 Tensor to_dtype(const Tensor& input_tensor, const tt::tt_metal::DataType& dtype);
 
 }  // namespace ttnn

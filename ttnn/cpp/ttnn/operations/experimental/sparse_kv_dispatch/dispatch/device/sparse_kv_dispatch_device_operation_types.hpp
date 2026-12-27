@@ -55,11 +55,6 @@ struct SparseKvDispatchParams {
     // The plan build's generation (replay != 0; not hashed, a common runtime arg): the record holds it and a replay
     // of another generation routes instead (the caller's skip_exchange / replay flags belong to one plan build).
     uint32_t replay_generation = 0;
-    // One program for the mesh (every chip the same cores) instead of a program per chip, each with its own
-    // placement next to its Ethernet cores: one enqueue on a large mesh (less host time a call), slower
-    // ports on chips whose Ethernet cores are elsewhere. Falls back to a program per chip when the chips' cores do not
-    // fit one placement. Hashed.
-    bool single_program = false;
 };
 
 // Reserve space for the largest set of recorder streams the factory can place.
@@ -84,6 +79,8 @@ struct SparseKvDispatchInputs {
     std::optional<Tensor> batch_index_tensor;
     // The routing record (replay != 0): a tensor of sparse_kv_dispatch_replay_spec, one per plan build.
     std::optional<Tensor> replay_buffer;
+    // Optional suffix of the virtual cache, shared by all slots (batch zero).
+    std::optional<Tensor> workspace;
 };
 
 }  // namespace ttnn::operations::experimental::sparse_kv_dispatch

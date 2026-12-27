@@ -55,12 +55,15 @@ and visualization.
 
 - See the demo's [recorded smoke results](demo/README.md#recorded-smoke-results) for ten-frame
   end-to-end measurements.
-- `test_tt_vad.py` reads `TT_VAD_WARM_ITERS=N` for extra forwards after the first and
-  `TT_VAD_TIMING=1` to log each forward's wall time:
 
-```sh
-TT_VAD_TIMING=1 TT_VAD_WARM_ITERS=2 pytest models/experimental/vad/tests/pcc/test_tt_vad.py -s
-```
+### Minimum requirements
+
+| | Value |
+|---|---|
+| Chips | 1 (Blackhole P100) |
+| Tensix cores | 2 worker cores (2x1, `TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE=1,0`), dispatch cores not counted |
+| Peak DRAM | 1744.6 MiB, one VAD-Tiny frame of six 384x640 camera images, as the demo runs it |
+| Layers | full depth: the 2 cores run the whole model, `VAD_NUM_LAYERS` is not needed |
 
 ## Testing
 
@@ -100,9 +103,7 @@ partial sums are rounded. The fused multi-scale deformable attention takes the p
 a device tensor rather than its runtime arguments.
 
 Four grids are supported: the full grid, 8x8 (Wormhole N150's full grid, `7,7` on Blackhole), 2x2
-and 2x1.
-With a cold kernel cache the end-to-end test on 2x1 takes about 20 minutes on a Blackhole P100, with
-stretches of several minutes without output:
+and 2x1. Run the end-to-end test on 2x1 with:
 
 ```sh
 TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE=1,0 pytest --disable-warnings models/experimental/vad/tests/pcc/test_tt_vad.py

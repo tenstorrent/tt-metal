@@ -39,8 +39,8 @@ def _git(repo: Path, *args: str) -> None:
 
 @pytest.fixture
 def repo(tmp_path: Path) -> Path:
-    """A repository whose origin/main holds both budget tables and one unrelated file."""
-    for name in (WH_TABLE, BH_TABLE, f"{HELPERS}/other.yaml", "notes/unrelated.txt"):
+    """A repository whose origin/main holds both budget tables, setup.py and unrelated files."""
+    for name in (WH_TABLE, BH_TABLE, f"{HELPERS}/other.yaml", "notes/unrelated.txt", "setup.py"):
         path = tmp_path / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("content\n")
@@ -87,3 +87,9 @@ def test_other_deletions_stay_unrouted(repo, deleted):
     (repo / deleted).unlink()
     flags = _flags(repo)
     assert not any(flags.values()), [name for name, on in flags.items() if on]
+
+
+def test_editing_only_setup_py_routes_to_ttnn(repo):
+    (repo / "setup.py").write_text("edited\n")
+    flags = _flags(repo)
+    assert {name for name, on in flags.items() if on} == {"tt-nn-changed", "any-code-changed"}

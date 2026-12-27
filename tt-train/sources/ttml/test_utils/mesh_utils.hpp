@@ -8,6 +8,7 @@
 #include <gtest/gtest.h>
 
 #include <optional>
+#include <string>
 #include <tt-metalium/discovery/system_mesh.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
 
@@ -25,14 +26,64 @@ inline bool system_supports_mesh(const tt::tt_metal::distributed::MeshShape& sha
     return system_mesh_size() >= shape.mesh_size();
 }
 
+// The multi-device CI jobs select suites by name prefix (Mesh<rows>x<cols> on QuietBox 2, Galaxy on Galaxy) and the
+// single-device jobs skip them, so a multi-device suite named otherwise runs nowhere.
+inline ::testing::AssertionResult check_mesh_suite_name(const tt::tt_metal::distributed::MeshShape& shape) {
+    const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
+    if (shape.mesh_size() <= 1 || info == nullptr) {  // nullptr outside a test, e.g. from SetUpTestSuite
+        return ::testing::AssertionSuccess();
+    }
+    const std::string suite = info->test_suite_name();
+    if (suite.starts_with("Galaxy")) {
+        return ::testing::AssertionSuccess();
+    }
+    // Only a 2D mesh has a Mesh<rows>x<cols> name, so any other mesh can run only on Galaxy.
+    if (shape.dims() != 2) {
+        return ::testing::AssertionFailure() << fmt::format(
+                   "Suite {} opens a {} mesh, which is not 2D, so its name must start with Galaxy for a multi-device CI "
+                   "job to run it",
+                   suite,
+                   shape);
+    }
+    const std::string expected = fmt::format("Mesh{}x{}", shape[0], shape[1]);
+    if (suite.starts_with(expected)) {
+        return ::testing::AssertionSuccess();
+    }
+    return ::testing::AssertionFailure() << fmt::format(
+               "Suite {} opens a {} mesh, so its name must start with {} or Galaxy for a multi-device CI job to run it",
+               suite,
+               shape,
+               expected);
+}
+
+// A suite on SystemMeshSuiteFixture opens whatever mesh the runner has, so its name cannot carry a shape. The
+// QuietBox 2 1x2 job and the Galaxy job both select SystemMesh*, so such a suite must be named SystemMesh... (or
+// Galaxy... to run on Galaxy only). Checked on every runner, single device included, so a misnamed suite fails
+// everywhere.
+inline ::testing::AssertionResult check_system_mesh_suite_name() {
+    const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
+    if (info == nullptr) {  // nullptr outside a test, e.g. from SetUpTestSuite
+        return ::testing::AssertionSuccess();
+    }
+    const std::string suite = info->test_suite_name();
+    if (suite.starts_with("SystemMesh") || suite.starts_with("Galaxy")) {
+        return ::testing::AssertionSuccess();
+    }
+    return ::testing::AssertionFailure() << fmt::format(
+               "Suite {} opens the system mesh, so its name must start with SystemMesh or Galaxy for a multi-device "
+               "CI job to run it",
+               suite);
+}
+
 }  // namespace ttml::test_utils
 
-// GTEST_SKIP() expands into a return statement, so this also has to be a macro.
-// Simple check to skip if the system does not have enough devices for the mesh.
-// Any failures with mesh open should actually fail the test elsewhere.
+// A macro because ASSERT_TRUE() and GTEST_SKIP() expand into return statements.
+// Skips only if the system has too few devices for the mesh. The suite name is
+// asserted before the skip, so a misnamed suite fails on every runner.
 #define SKIP_UNLESS_MESH_SUPPORTED(shape)                                       \
     do {                                                                        \
         const auto& s = (shape);                                                \
+        ASSERT_TRUE(ttml::test_utils::check_mesh_suite_name(s));                \
         if (!ttml::test_utils::system_supports_mesh(s)) {                       \
             GTEST_SKIP() << fmt::format(                                        \
                 "Skipping test: a {} mesh needs {} devices, the system has {}", \
@@ -106,7 +157,8 @@ protected:
 };
 
 // The system mesh (the cluster, or the submesh TT_MESH_GRAPH_DESC_PATH describes) opened once for the whole suite.
-// Each test starts on an empty program cache and is skipped on a single device.
+// Each test starts on an empty program cache and is skipped on a single device. The suite name must start with
+// SystemMesh or Galaxy (see check_system_mesh_suite_name).
 class SystemMeshSuiteFixture : public ::testing::Test {
 protected:
     static void SetUpTestSuite() {
@@ -124,6 +176,7 @@ protected:
     }
 
     void SetUp() override {
+        ASSERT_TRUE(check_system_mesh_suite_name());
         if (system_mesh_size() <= 1U) {
             GTEST_SKIP() << "Skipping test: needs a multi-device system mesh";
         }

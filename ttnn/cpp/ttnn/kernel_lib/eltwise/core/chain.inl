@@ -1082,12 +1082,13 @@ struct detail::CopyTileImpl : InputStream<DataflowBufferType>, CopyTileTag {
         check_bound_dataflow_buffer<Cb>(in);
     }
 
-    // Quasar unpacks a 32-bit input straight to Dest, which needs a loan from MATH around the copy. The unpack
-    // dst-format table is generated for the UNPACK and MATH TRISCs only; the loan does nothing on PACK.
+    // On Quasar with UnpackToDestEn, copy_tile sends an operand straight to Dest when operand_fits_unpack_to_dest
+    // (llk_operands.h) says it fits, and that copy needs a loan from MATH, or math reads Dest before the unpack
+    // lands. The unpack dst-format table is generated for the UNPACK and MATH TRISCs only; the loan does nothing on
+    // PACK.
     static constexpr bool unpacks_to_dest =
 #if defined(ARCH_QUASAR) && (defined(TRISC_UNPACK) || defined(TRISC_MATH))
-        unpack_dst_format[Cb] == static_cast<uint8_t>(DataFormat::Float32) ||
-        unpack_dst_format[Cb] == static_cast<uint8_t>(DataFormat::Int32);
+        UnpackToDestEn && operand_fits_unpack_to_dest(Cb);
 #else
         false;
 #endif
@@ -2156,6 +2157,15 @@ constexpr bool ct_pack_dfbs_consistent(const ElemDesc* d, int n) {
     }
     return true;
 }
+// The DFB of the chain's first PackTile, or INVALID_DFB when the chain has none.
+constexpr uint32_t ct_first_pack_dfb(const ElemDesc* d, int n) {
+    for (int i = 0; i < n; ++i) {
+        if (d[i].is_pack) {
+            return d[i].pack_dfb;
+        }
+    }
+    return INVALID_DFB;
+}
 constexpr uint32_t ct_managed_l1_accumulation_lifecycles(const ElemDesc* d, int n) {
     uint32_t count = 0;
     for (int i = 0; i < n; ++i) {
@@ -2341,6 +2351,7 @@ struct ChainTraits {
     static constexpr bool all_writers_l1_accumulation = ct_all_writers_l1_accumulation(d, N);
     static constexpr bool l1_accumulation_modes_consistent = ct_l1_accumulation_modes_consistent(d, N);
     static constexpr bool pack_dfbs_consistent = ct_pack_dfbs_consistent(d, N);
+    static constexpr uint32_t first_pack_dfb = ct_first_pack_dfb(d, N);
     static constexpr uint32_t managed_l1_accumulation_lifecycles = ct_managed_l1_accumulation_lifecycles(d, N);
     static constexpr bool any_dest_accumulation = ct_any_dest_accumulation(d, N);
     static constexpr bool dest_accumulation_modes_consistent = ct_dest_accumulation_modes_consistent(d, N);
@@ -3011,15 +3022,15 @@ ALWI void elem_apply_compute(
     }
 }
 
-template <bool AnyPackRelu, uint32_t PrevPack, uint32_t LastPackCb, bool PackHetero>
+template <bool AnyPackRelu, uint32_t PrevPack, uint32_t LastPackCb, bool PackHetero, bool PackDfbsConsistent>
 struct PackFacts {};
 
 ALWI void elem_apply_pack(
     UnselectedElement, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {}
 
-template <class ElemT, bool AnyPackRelu, uint32_t PrevPack, uint32_t LastPackCb, bool PackHetero>
+template <class ElemT, bool AnyPackRelu, uint32_t PrevPack, uint32_t LastPackCb, bool PackHetero, bool PackDfbsConsistent>
 ALWI void elem_apply_pack(
-    SelectedElement<ElemT, PackFacts<AnyPackRelu, PrevPack, LastPackCb, PackHetero>> selected,
+    SelectedElement<ElemT, PackFacts<AnyPackRelu, PrevPack, LastPackCb, PackHetero, PackDfbsConsistent>> selected,
     [[maybe_unused]] uint32_t i_flat,
     [[maybe_unused]] uint32_t ht,
     [[maybe_unused]] uint32_t wt,
@@ -3033,6 +3044,14 @@ ALWI void elem_apply_pack(
     // upfront reserve is emitted once before the loop (see eltwise_chain_impl)
     if constexpr (!eltwise_chain_skip_compute_v) {
         emit_per_stage_pack_reconfig(dfb_for_side<Side::Pack, ElemT>(), PrevPack, LastPackCb, PackHetero);
+#ifdef ARCH_QUASAR
+        // Quasar's packer writes to the L1 ring of the DFB the last pack init programmed
+        // (pack_reconfig_data_format only changes the format). A chain that packs to one DFB points the
+        // packer at it once before the loop; one that packs to several re-points it per pack site.
+        if constexpr (!PackDfbsConsistent) {
+            pack_init(ElemT::pack_dfb_id());
+        }
+#endif
     }
     if constexpr (ElemT::Reserve == ReservePolicy::PerTile) {
         emit_reserve<true>(output_buffer(elem), 1);
@@ -3321,6 +3340,16 @@ ALWI void eltwise_chain_impl([[maybe_unused]] std::index_sequence<Is...> indices
     constexpr bool hoist_math = chain_hoist_math_mop_v<Chain>;
     constexpr bool hoist_sfpu = chain_hoist_sfpu_v<Chain>;
     if constexpr (Owner == InitReconfigOwner::Chain && !detail::eltwise_chain_skip_compute_v) {
+#ifdef ARCH_QUASAR
+        // See elem_apply_pack: point the packer at the chain's only output DFB. A previous helper or
+        // raw pack may have left it on another DFB. pack_init programs the DFB's own format, so it goes
+        // before the format reconfig below.
+        if constexpr (
+            detail::ChainTraits<Es...>::pack_dfbs_consistent &&
+            detail::ChainTraits<Es...>::first_pack_dfb != INVALID_DFB) {
+            pack_init(detail::ChainTraits<Es...>::first_pack_dfb);
+        }
+#endif
         (detail::elem_pack_init(detail::select_element<
                                 is_pack_tile_op_v<Es>,
                                 detail::TransitionFacts<
@@ -3446,7 +3475,8 @@ ALWI void eltwise_chain_impl([[maybe_unused]] std::index_sequence<Is...> indices
                                  detail::ChainTraits<Es...>::any_pack_relu,
                                  detail::ChainTraits<Es...>::prev.pack[Is],
                                  detail::ChainTraits<Es...>::last_pack_cb,
-                                 detail::ChainTraits<Es...>::pack_hetero>>(elts),
+                                 detail::ChainTraits<Es...>::pack_hetero,
+                                 detail::ChainTraits<Es...>::pack_dfbs_consistent>>(elts),
                          i_flat,
                          ht,
                          wt_base,
@@ -3471,7 +3501,8 @@ ALWI void eltwise_chain_impl([[maybe_unused]] std::index_sequence<Is...> indices
                          detail::ChainTraits<Es...>::any_pack_relu,
                          detail::ChainTraits<Es...>::prev.pack[Is],
                          detail::ChainTraits<Es...>::last_pack_cb,
-                         detail::ChainTraits<Es...>::pack_hetero>>(elts),
+                         detail::ChainTraits<Es...>::pack_hetero,
+                         detail::ChainTraits<Es...>::pack_dfbs_consistent>>(elts),
                  row_base,
                  ht,
                  0,
@@ -3505,7 +3536,8 @@ ALWI void eltwise_chain_impl([[maybe_unused]] std::index_sequence<Is...> indices
                      detail::ChainTraits<Es...>::any_pack_relu,
                      detail::ChainTraits<Es...>::prev.pack[Is],
                      detail::ChainTraits<Es...>::last_pack_cb,
-                     detail::ChainTraits<Es...>::pack_hetero>>(elts),
+                     detail::ChainTraits<Es...>::pack_hetero,
+                     detail::ChainTraits<Es...>::pack_dfbs_consistent>>(elts),
              0,
              0,
              0,

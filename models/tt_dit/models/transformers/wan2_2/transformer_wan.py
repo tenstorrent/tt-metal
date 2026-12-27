@@ -25,7 +25,7 @@ from ....layers.linear import Linear
 from ....layers.module import Module, ModuleList, Parameter
 from ....layers.normalization import DistributedLayerNorm
 from ....parallel.config import DiTParallelConfig
-from ....parallel.manager import CCLManager
+from ....parallel.manager import CCLManager, CCLOp
 from ....utils.mochi import get_rot_transformation_mat
 from ....utils.padding import pad_vision_seq_parallel, torch_pad
 from ....utils.substate import pop_substate, rename_substate
@@ -226,10 +226,11 @@ class WanTransformerBlock(Module):
             spatial_1BND, dynamic_weight=(1.0 + c_scale_msa_1B1D), dynamic_bias=c_shift_msa_1B1D
         )
 
-        if self.ccl_manager.topology == ttnn.Topology.Linear:
+        tp_axis = self.parallel_config.tensor_parallel.mesh_axis
+        if self.ccl_manager.get_topology(tp_axis, CCLOp.REDUCE_SCATTER) != ttnn.Topology.Ring:
             if self.parallel_config.tensor_parallel.factor > 1:
                 spatial_normed_1BND = self.ccl_manager.all_gather_persistent_buffer(
-                    spatial_normed_1BND, dim=3, mesh_axis=self.parallel_config.tensor_parallel.mesh_axis
+                    spatial_normed_1BND, dim=3, mesh_axis=tp_axis
                 )
 
             spatial_ff_1BND = self.ffn(spatial_normed_1BND, compute_kernel_config=self.ff_compute_kernel_config)

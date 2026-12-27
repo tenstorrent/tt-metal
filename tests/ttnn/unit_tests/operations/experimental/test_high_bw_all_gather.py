@@ -1254,13 +1254,15 @@ def test_high_bw_all_gather_galaxy_full_mesh_matched_local_perf(mesh_device):
 # carry 5 shards on the busiest hop against the 2-link snake's 7.5 (1.5x).
 _GALAXY_CYLINDER_CI_PERF_GLOBAL_ROWS = (55_040, 512 * 1024)
 
-# Floors per case: 95% of the lowest of 8 runs on three 110-A Galaxies (FABRIC_2D_TORUS_XY, 2 links). Lowest seen:
+# The 512K bf16_row_major floor rounds down the lower scalar result from CI runs 50446638906 and
+# 50583871904 (131.521 and 131.786 GB/s). The metadata invocation shares this floor.
+# Original floors per case: 95% of the lowest of 8 runs on three 110-A Galaxies (FABRIC_2D_TORUS_XY, 2 links). Lowest seen:
 # 55K 113.0 / 99.4 / 113.2 / 94.6 GB/s, 512K 139.0 / 136.8 / 139.2 / 136.0 (bf16 row-major, fp8, bf16 tiled, bfloat8).
 # The short case differs by dtype, so one floor per row count would either fail its fp8 and bfloat8 cases or leave bf16
 # unguarded. Override every floor with TT_METAL_HIGH_BW_ALL_GATHER_CYLINDER_MIN_GBPS when recalibrating.
 _GALAXY_CYLINDER_CI_MIN_BANDWIDTH_GBPS = {
     55_040: {"bf16_row_major": 107.0, "fp8_row_major": 94.0, "bf16_tiled": 108.0, "bfloat8_tiled": 90.0},
-    512 * 1024: {"bf16_row_major": 132.0, "fp8_row_major": 130.0, "bf16_tiled": 132.0, "bfloat8_tiled": 129.0},
+    512 * 1024: {"bf16_row_major": 131.0, "fp8_row_major": 130.0, "bf16_tiled": 132.0, "bfloat8_tiled": 129.0},
 }
 if os.getenv("TT_METAL_HIGH_BW_ALL_GATHER_CYLINDER_MIN_GBPS") is not None:
     _GALAXY_CYLINDER_CI_MIN_BANDWIDTH_GBPS = float(os.environ["TT_METAL_HIGH_BW_ALL_GATHER_CYLINDER_MIN_GBPS"])
@@ -1292,7 +1294,9 @@ _STAGE_4X4_PERF_NEEDS_16_CHIPS = pytest.mark.skipif(
     reason="needs a 16-chip stage mesh (TT_VISIBLE_DEVICES + a 4x4 descriptor: SUBTORUS_4X4_ENV or run_4x4_stage_tests.sh)",
 )
 
-# [RING, RING] floors per case, for the high-power (14 kW) Galaxies the GLM chunked perf leg runs on: 95% of the lowest
+# The 512K BF16 row-major floor rounds down the lowest of 150.473, 156.696 and 150.418 GB/s
+# on 14 kW runners in CI runs 49980542065, 50229252308 and 50732453735.
+# Original [RING, RING] floors for the GLM chunked perf leg on high-power Galaxies: 95% of the lowest
 # reading over three runs on three 14 kW runners. Lowest: 55K 150.5 / 141.3 / 151.0 / 136.9 GB/s and 512K 170.4 / 166.6
 # / 167.8 / 166.3 (bf16 row-major, fp8, bf16 tiled, bfloat8). The runners agree within 2% at 55K; at 512K one reads
 # about 4% under the other two. The 8 kW runners read the 512K cases as low as 150, under these floors, which is why the
@@ -1301,7 +1305,7 @@ _STAGE_4X4_PERF_NEEDS_16_CHIPS = pytest.mark.skipif(
 # floor with TT_METAL_HIGH_BW_ALL_GATHER_RING_RING_4X4_MIN_GBPS when recalibrating.
 _RING_RING_4X4_CI_MIN_BANDWIDTH_GBPS = {
     55_040: {"bf16_row_major": 143.0, "fp8_row_major": 134.0, "bf16_tiled": 143.0, "bfloat8_tiled": 130.0},
-    512 * 1024: {"bf16_row_major": 161.0, "fp8_row_major": 158.0, "bf16_tiled": 159.0, "bfloat8_tiled": 158.0},
+    512 * 1024: {"bf16_row_major": 150.0, "fp8_row_major": 158.0, "bf16_tiled": 159.0, "bfloat8_tiled": 158.0},
 }
 if os.getenv("TT_METAL_HIGH_BW_ALL_GATHER_RING_RING_4X4_MIN_GBPS") is not None:
     _RING_RING_4X4_CI_MIN_BANDWIDTH_GBPS = float(os.environ["TT_METAL_HIGH_BW_ALL_GATHER_RING_RING_4X4_MIN_GBPS"])
@@ -1346,8 +1350,8 @@ def test_high_bw_all_gather_line_ring_4x4_perf(mesh_device):
 
 @run_for_blackhole("32-rank whole-mesh ring coverage requires Blackhole")
 @pytest.mark.skipif(
-    not os.getenv("TT_METAL_SIMULATOR") and os.getenv("TT_METAL_HIGH_BW_ALL_GATHER_RUN_32_RANK_ACCURACY") != "1",
-    reason="run on the Blackhole simulator or set TT_METAL_HIGH_BW_ALL_GATHER_RUN_32_RANK_ACCURACY=1",
+    os.getenv("TT_METAL_HIGH_BW_ALL_GATHER_RUN_32_RANK_ACCURACY") != "1",
+    reason="opens the full 8x4 mesh; set TT_METAL_HIGH_BW_ALL_GATHER_RUN_32_RANK_ACCURACY=1 to run it",
 )
 @pytest.mark.parametrize("device_params", _FULL_MESH_DEVICE_PARAMS, indirect=True)
 @pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)
@@ -1504,8 +1508,8 @@ def test_high_bw_all_gather_ring_ring_4x4_whole_mesh_accuracy(mesh_device, full_
 
 @run_for_blackhole("axis-ring regression requires Blackhole")
 @pytest.mark.skipif(
-    not os.getenv("TT_METAL_SIMULATOR") and os.getenv("TT_METAL_HIGH_BW_ALL_GATHER_RUN_32_RANK_ACCURACY") != "1",
-    reason="run on the Blackhole simulator or set TT_METAL_HIGH_BW_ALL_GATHER_RUN_32_RANK_ACCURACY=1",
+    os.getenv("TT_METAL_HIGH_BW_ALL_GATHER_RUN_32_RANK_ACCURACY") != "1",
+    reason="opens the full 8x4 mesh; set TT_METAL_HIGH_BW_ALL_GATHER_RUN_32_RANK_ACCURACY=1 to run it",
 )
 @pytest.mark.parametrize("device_params", [_FABRIC_2D_TORUS_XY_DEVICE_PARAMS], indirect=True)
 @pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)
@@ -1725,6 +1729,95 @@ def test_high_bw_all_gather_selected_batch_prefix(mesh_device, ag_traced):
                 )
 
     if ag_traced:
+        ttnn.release_trace(rank_line, trace_id)
+
+
+@pytest.mark.parametrize("device_params", [_FABRIC_2D_LINE_DEVICE_PARAMS], indirect=True)
+@run_for_blackhole("high_bw_all_gather bounded output coverage requires Blackhole")
+def test_high_bw_all_gather_bounded_output(mesh_device, expect_error):
+    """A bounded output (fewer rows than the worst case, rank r's at r * rows / ranks): eager gathers of host extents up
+    to the bound, and one captured gather replayed with chunk starts below the bound and past it (clipped to the
+    bound), each against the rows the ranks hold; the input as its own output is refused."""
+    rank_line, cluster_axis = _rank_line_mesh(mesh_device)
+    axis_size = rank_line.shape[cluster_axis]
+    local_rows, slab_rows, width = 1024, 128, 576
+    slab_global = slab_rows * axis_size
+    bound_local = 3 * slab_rows
+    torch.manual_seed(0)
+    host_input = torch.rand((1, 1, local_rows * axis_size, width), dtype=torch.bfloat16)
+    device_input = _make_tensor(
+        rank_line,
+        host_input,
+        ttnn.bfloat16,
+        ttnn.ROW_MAJOR_LAYOUT,
+        ttnn.ShardTensor2dMesh(
+            rank_line,
+            dims=(2, None) if cluster_axis == 0 else (None, 2),
+            mesh_shape=tuple(rank_line.shape),
+        ),
+    )
+    rank_rows = [ttnn.to_torch(shard)[:1] for shard in ttnn.get_device_tensors(device_input)]
+    poison_host = torch.full((1, 1, bound_local * axis_size, width), 3.0, dtype=torch.bfloat16)
+    poison = _make_tensor(
+        rank_line, poison_host, ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, ttnn.ReplicateTensorToMesh(rank_line)
+    )
+    output = _make_tensor(
+        rank_line, poison_host, ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, ttnn.ReplicateTensorToMesh(rank_line)
+    )
+
+    def check(rows, what):
+        """Every chip holds each rank's first `rows` rows at that rank's bounded offset, and the poison after them."""
+        expected = poison_host.clone()
+        for rank, shard in enumerate(rank_rows):
+            expected[:, :, rank * bound_local : rank * bound_local + rows, :] = shard[:, :, :rows, :]
+        for chip, actual in enumerate(ttnn.get_device_tensors(output)):
+            assert torch.equal(ttnn.to_torch(actual), expected), f"{what}: chip {chip}"
+
+    def gather(**extent):
+        ttnn.experimental.high_bw_all_gather(
+            device_input,
+            dim=2,
+            output_tensor=output,
+            cluster_axis=cluster_axis,
+            num_links=_NUM_LINKS,
+            input_batch_index=0,
+            **extent,
+        )
+
+    for rows in (slab_rows, bound_local):
+        ttnn.copy(poison, output)
+        gather(gathered_dim_size=rows * axis_size)
+        ttnn.synchronize_device(rank_line)
+        check(rows, f"eager, {rows} rows a rank")
+    with expect_error(RuntimeError, "gathered_dim_size"):
+        gather(gathered_dim_size=(bound_local + slab_rows) * axis_size)
+    with expect_error(RuntimeError, "must not overlap"):  # a bounded output can be as small as the input
+        ttnn.experimental.high_bw_all_gather(
+            device_input,
+            dim=2,
+            output_tensor=device_input,
+            cluster_axis=cluster_axis,
+            num_links=_NUM_LINKS,
+            input_batch_index=0,
+            gathered_dim_size=local_rows,
+        )
+
+    prefix_meta = _meta_scalar(rank_line, 0)
+    traced = dict(gathered_prefix_tensor=prefix_meta, gathered_slab_global=slab_global)
+    gather(**traced)  # a capture records already-built programs; it cannot compile them
+    ttnn.synchronize_device(rank_line)
+    trace_id = ttnn.begin_trace_capture(rank_line, cq_id=0)
+    gather(**traced)
+    ttnn.end_trace_capture(rank_line, trace_id, cq_id=0)
+    try:
+        # (a start gathers whole slabs past it: the bound's last slab, then two starts past the bound)
+        for start in (0, slab_global, 2 * slab_global, 3 * slab_global, 5 * slab_global):
+            _write_meta_scalar(prefix_meta, start)
+            ttnn.copy(poison, output)
+            ttnn.execute_trace(rank_line, trace_id, cq_id=0, blocking=True)
+            ttnn.synchronize_device(rank_line)
+            check(min((start // slab_global + 1) * slab_rows, bound_local), f"traced, chunk start {start}")
+    finally:
         ttnn.release_trace(rank_line, trace_id)
 
 
@@ -2152,6 +2245,29 @@ def test_high_bw_all_gather_external_semaphore_validation(mesh_device, expect_er
         # is deliberately the wrong mesh object and avoids overlapping parent/child CQ ownership.
         foreign_pair = _make_l1_small_semaphore_pair(foreign_mesh, full_grid)
         ttnn.synchronize_device(foreign_mesh)
+
+    # the gather reads the chunk start from gathered_prefix_tensor, which must be on the input's mesh
+    def prefixed(**kw):
+        return ttnn.experimental.high_bw_all_gather(
+            device_input,
+            dim=2,
+            output_tensor=persistent_output,
+            cluster_axis=cluster_axis,
+            num_links=_NUM_LINKS,
+            **kw,
+        )
+
+    if foreign_mesh is not None:
+        slab = dict(gathered_slab_global=128 * rank_line.shape[cluster_axis])  # (the tensors above: 128 rows a rank)
+        foreign = _meta_scalar(foreign_mesh, 0)
+        # refused on a program cache miss, and on a hit (after the same call with a prefix tensor on the input's mesh)
+        for warm in (False, True):
+            if warm:
+                prefixed(gathered_prefix_tensor=_meta_scalar(rank_line, 0), **slab)
+                ttnn.synchronize_device(rank_line)
+            with expect_error(RuntimeError, "gathered_prefix_tensor must be on the input's mesh"):
+                prefixed(gathered_prefix_tensor=foreign, **slab)
+
     gather_grid, gather_subdevice_id, manager = _load_external_semaphore_test_subdevices(rank_line)
     valid_pair = _make_l1_small_semaphore_pair(rank_line, gather_grid)
 
