@@ -36,18 +36,20 @@ from helpers.llk_params import (
     DestAccumulation,
     DestSync,
     MathFidelity,
+    PerfRunType,
     format_dict,
     format_tile_sizes,
 )
 from helpers.param_config import max_dest_tiles, parametrize, runtime
+from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import StimuliSpec, generate_stimuli
 from helpers.target_config import TestTargetConfig
-from helpers.test_config import TestConfig
 from helpers.test_variant_parameters import (
     CRK_TILE_DIMM,
     DEST_SYNC,
     IN_FACE_DIMS,
+    LOOP_FACTOR,
     MATH_FIDELITY,
     NUM_EXECUTE_CALLS,
     NUM_FACES_C_DIM,
@@ -189,7 +191,22 @@ def run_compressed_custom_mm(
     in0_start_tile=0,
     num_calls=1,
     init_per_call=False,
+    *,
+    is_perf=False,
+    perf_report=None,
+    run_types=None,
+    loop_factor=1,
 ):
+    """Run one variant: check it against the golden, or measure it when is_perf is set.
+
+    The four keyword-only arguments are the perf controls a perf test of the op passes. The test
+    source implements the L1_TO_L1 run type only, see there.
+    """
+    if is_perf and perf_report is None:
+        raise ValueError("perf_report must be provided when is_perf=True")
+    if run_types is None:
+        run_types = [PerfRunType.L1_TO_L1]
+
     if TestTargetConfig().runs_on_ttsim():
         pytest.skip(TTSIM_SKIP_REASON)
 
@@ -230,34 +247,21 @@ def run_compressed_custom_mm(
         in1, kt_dim, ct_dim, assignment, ct_dim_per_block
     )
 
-    golden_tensor = get_golden_generator(MatmulGolden)(
-        in0,
-        in1_dequant,
-        FORMATS.output_format,
-        FIDELITY,
-        input_A_dimensions=in0_dimensions,
-        input_B_dimensions=in1_dimensions,
-        tilize=False,
-        input_A_format=FORMATS.input_format,
-        # in1_dequant holds what the MX tiles unpack to.
-        input_B_format=FORMATS.input_format,
-        # On a 16-bit Dest the golden rounds the sum to Float16_b once per K tile.
-        dest_acc=dest_acc,
-    ).reshape(in0_rows, ct_dim * TILE_DIM)
-
     # An in0 tile in L1 is two M x 16 faces, the layout the Blackhole custom_mm tests use.
     in0_faces = pack_in0_faces(in0_buffer, in0_buffer_tiles, FORMATS.input_format)
 
-    configuration = TestConfig(
-        "sources/quasar/compressed_custom_mm_quasar_test.cpp",
-        FORMATS,
+    test_config_kwargs = dict(
+        test_name="sources/quasar/compressed_custom_mm_quasar_test.cpp",
+        formats=FORMATS,
         templates=[
+            LOOP_FACTOR(loop_factor),
             MATH_FIDELITY(FIDELITY),
             DEST_SYNC(DEST_SYNC_MODE),
         ],
         runtimes=[
             CRK_TILE_DIMM(c_dimm=ct_dim, r_dimm=1, k_dimm=kt_dim),
-            # The tiles of the in0 buffer: in0 is the last kt_dim of them.
+            # The tiles of the in0 buffer: in0 is the last kt_dim of them. It is not the number of
+            # weight tiles, kt_dim * ct_dim, which is what a perf run divides its cycles by.
             TILE_COUNT(tile_cnt=in0_buffer_tiles),
             NUM_EXECUTE_CALLS(num_execute_calls=num_calls, init_per_call=init_per_call),
             IN_FACE_DIMS(
@@ -296,6 +300,30 @@ def run_compressed_custom_mm(
         unpack_to_dest=False,
         dest_acc=dest_acc,
     )
+    configuration = create_test_or_perf_config(
+        is_perf=is_perf,
+        run_types=run_types,
+        test_config_kwargs=test_config_kwargs,
+    )
+    if is_perf:
+        configuration.run(perf_report)
+        return
+
+    # The golden and the check are for a functional run only.
+    golden_tensor = get_golden_generator(MatmulGolden)(
+        in0,
+        in1_dequant,
+        FORMATS.output_format,
+        FIDELITY,
+        input_A_dimensions=in0_dimensions,
+        input_B_dimensions=in1_dimensions,
+        tilize=False,
+        input_A_format=FORMATS.input_format,
+        # in1_dequant holds what the MX tiles unpack to.
+        input_B_format=FORMATS.input_format,
+        # On a 16-bit Dest the golden rounds the sum to Float16_b once per K tile.
+        dest_acc=dest_acc,
+    ).reshape(in0_rows, ct_dim * TILE_DIM)
 
     res_from_L1 = configuration.run().result
     res_tensor = dense_result_rowmajor(

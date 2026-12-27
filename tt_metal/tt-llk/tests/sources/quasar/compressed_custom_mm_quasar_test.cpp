@@ -19,13 +19,22 @@
 // share, and all calls accumulate into the output tiles of the block. With INIT_PER_CALL every call of the unpack
 // thread has an init and an uninit of its own, so a call starts right after the uninit of the one before. Otherwise
 // all calls run between one init and one uninit.
+//
+// The source is laid out as the L1_TO_L1 run of a perf test: the profiler zones INIT, TILE_LOOP and UNINIT, and the
+// work of TILE_LOOP repeated LOOP_FACTOR times. The functional test runs it with a loop factor of 1.
 
 #include <cstdint>
 
 #include "ckernel.h"
+#include "counters.h"
 #include "llk_defs.h"
 #include "llk_memory_checks.h"
+#include "perf.h"
+#include "profiler.h"
 #include "quasar_test_common.h"
+
+// The idle SFPU thread opens the UNINIT zone of this kernel too.
+#define SFPU_STUB_UNINIT_ZONE
 #include "sfpu_stub.h"
 
 // Globals
@@ -50,7 +59,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const ckernel::TensorShape tensor_shape_A =
         ckernel::make_tensor_shape(params.in0_face_r_dim, params.in0_face_c_dim, params.num_faces_r_dim_A, params.num_faces_c_dim_A);
 
-    set_ttsync_enables<TRACK_ALL>(ckernel::TRISC_ID);
+    // Only the L1_TO_L1 run type is implemented. The source has no stand-ins for the isolate run types, so any other
+    // run type stops the build here and does not measure the wrong thing.
+    static_assert(PERF_RUN_TYPE == PerfRunType::L1_TO_L1, "compressed_custom_mm: the test source has the L1_TO_L1 run type only");
+
     // The unpacker takes the address of the weight stream in 16 B units. The metadata address is a byte address, not
     // L1_ADDRESS(): the RISC-V reads it.
     const std::uint32_t base_address_in1  = L1_ADDRESS(params.buffer_B[0]);
@@ -60,17 +72,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
     // The in1 descriptor only gives the 32x32 tile shape, each tile's address and format come from the metadata.
     constexpr std::uint8_t bfd_a = ckernel::trisc::BFD_ID_UNP1;
     constexpr std::uint8_t bfd_b = ckernel::trisc::BFD_ID_UNP0;
-    ckernel::trisc::program_bfd<bfd_a>(tensor_shape_A, L1_ADDRESS(params.buffer_A[0]), formats.unpack_A_src);
-    ckernel::trisc::program_bfd<bfd_b>(ckernel::DEFAULT_TENSOR_SHAPE, base_address_in1, formats.unpack_B_src);
-    _llk_unpack_hw_configure_<ckernel::p_unpacr::UNP_B>(static_cast<DataFormat>(formats.unpack_A_dst));
-    _llk_unpack_hw_configure_<ckernel::p_unpacr::UNP_A>(static_cast<DataFormat>(formats.unpack_B_dst));
 
     // buffer_A holds TILE_CNT in0 tiles and the op multiplies the last KT_DIM of them, so that in0 does not always
     // start at tile 0 of its buffer descriptor.
     const std::uint32_t start_l1_tile_idx_0 = params.TILE_CNT - params.KT_DIM;
 
     // Leave every counter of both unpackers at a value another op could have left there: the op must not depend on
-    // them.
+    // them. This stands in for the op that ran before, so it is in front of INIT.
     constexpr std::uint32_t STALE_COUNTER_VALUE = 3;
     for (const std::uint32_t unpacker : {ckernel::p_unpacr::UNP_A, ckernel::p_unpacr::UNP_B})
     {
@@ -79,6 +87,19 @@ void run_kernel(RUNTIME_PARAMETERS params)
             TT_SET_SRC_TILE_FACE_ROW_IDX(counter, unpacker, STALE_COUNTER_VALUE);
             TT_SET_DST_TILE_FACE_ROW_IDX(counter, unpacker, STALE_COUNTER_VALUE);
         }
+    }
+
+    {
+        START_PERF_MEASURE("INIT")
+        set_ttsync_enables<TRACK_ALL>(ckernel::TRISC_ID);
+        ckernel::trisc::program_bfd<bfd_a>(tensor_shape_A, L1_ADDRESS(params.buffer_A[0]), formats.unpack_A_src);
+        ckernel::trisc::program_bfd<bfd_b>(ckernel::DEFAULT_TENSOR_SHAPE, base_address_in1, formats.unpack_B_src);
+        _llk_unpack_hw_configure_<ckernel::p_unpacr::UNP_B>(static_cast<DataFormat>(formats.unpack_A_dst));
+        _llk_unpack_hw_configure_<ckernel::p_unpacr::UNP_A>(static_cast<DataFormat>(formats.unpack_B_dst));
+
+        // The first init of the op. With INIT_PER_CALL every later call has its own in TILE_LOOP.
+        _llk_unpack_compressed_custom_mm_init_(bfd_a, bfd_b, tensor_shape_A);
+        PROFILER_SYNC();
     }
 
     LLK_ASSERT(
@@ -94,28 +115,42 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t meta_bytes_per_call  = kt_dim_per_call * ct_dim_per_block * meta_bytes_per_tile;
     const std::uint32_t meta_bytes_per_block = params.NUM_EXECUTE_CALLS * meta_bytes_per_call;
 
-    for (std::uint32_t block = 0; block < dest_blocks; block++)
     {
-        for (std::uint32_t call = 0; call < params.NUM_EXECUTE_CALLS; call++)
+        START_PERF_MEASURE("TILE_LOOP")
+        for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
         {
-            // Every call takes its own part of the metadata, and its own part of in0, which is the same for every
-            // block. The offsets in the metadata count from the start of the weight stream, so the stream address is
-            // the same for all calls.
-            const std::uint32_t call_address_meta = base_address_meta + block * meta_bytes_per_block + call * meta_bytes_per_call;
-            const std::uint32_t call_start_tile_0 = start_l1_tile_idx_0 + call * kt_dim_per_call;
-            const bool first_call                 = block == 0 && call == 0;
-            const bool last_call                  = block + 1 == dest_blocks && call + 1 == params.NUM_EXECUTE_CALLS;
+            for (std::uint32_t block = 0; block < dest_blocks; block++)
+            {
+                for (std::uint32_t call = 0; call < params.NUM_EXECUTE_CALLS; call++)
+                {
+                    // Every call takes its own part of the metadata, and its own part of in0, which is the same for
+                    // every block. The offsets in the metadata count from the start of the weight stream, so the
+                    // stream address is the same for all calls.
+                    const std::uint32_t call_address_meta = base_address_meta + block * meta_bytes_per_block + call * meta_bytes_per_call;
+                    const std::uint32_t call_start_tile_0 = start_l1_tile_idx_0 + call * kt_dim_per_call;
+                    // The first init is in INIT and the last uninit in UNINIT.
+                    const bool first_call = loop == 0 && block == 0 && call == 0;
+                    const bool last_call  = loop + 1 == LOOP_FACTOR && block + 1 == dest_blocks && call + 1 == params.NUM_EXECUTE_CALLS;
 
-            if (params.INIT_PER_CALL || first_call)
-            {
-                _llk_unpack_compressed_custom_mm_init_(bfd_a, bfd_b, tensor_shape_A);
-            }
-            _llk_unpack_compressed_custom_mm_(base_address_in1, call_address_meta, kt_dim_per_call, ct_dim_per_block, call_start_tile_0, tensor_shape_A);
-            if (params.INIT_PER_CALL || last_call)
-            {
-                _llk_unpack_compressed_custom_mm_uninit_();
+                    if (params.INIT_PER_CALL && !first_call)
+                    {
+                        _llk_unpack_compressed_custom_mm_init_(bfd_a, bfd_b, tensor_shape_A);
+                    }
+                    _llk_unpack_compressed_custom_mm_(
+                        base_address_in1, call_address_meta, kt_dim_per_call, ct_dim_per_block, call_start_tile_0, tensor_shape_A);
+                    if (params.INIT_PER_CALL && !last_call)
+                    {
+                        _llk_unpack_compressed_custom_mm_uninit_();
+                    }
+                }
             }
         }
+        PROFILER_SYNC();
+    }
+    {
+        ZONE_SCOPED("UNINIT")
+        _llk_unpack_compressed_custom_mm_uninit_();
+        PROFILER_SYNC();
     }
 
     // The check on the uninit. With the ARG FIFO off again, an UNPACR0 instruction reads what its buffer descriptor
@@ -141,12 +176,17 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const ckernel::TensorShape tensor_shape_A =
         ckernel::make_tensor_shape(params.in0_face_r_dim, params.in0_face_c_dim, params.num_faces_r_dim_A, params.num_faces_c_dim_A);
 
-    // Takes Dest for math and puts the base of the math thread at bank 0.
+    // Takes Dest for math and puts the base of the math thread at bank 0. A kernel does this in its startup and not in
+    // the init of an op, so it is not in INIT.
     _llk_math_pack_sync_init_<dest_sync>();
-    const DataFormat math_format = static_cast<DataFormat>(formats.math);
-    _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(math_format, math_format);
+    {
+        START_PERF_MEASURE("INIT")
+        const DataFormat math_format = static_cast<DataFormat>(formats.math);
+        _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(math_format, math_format);
 
-    _llk_math_compressed_custom_mm_init_<static_cast<ckernel::MathFidelity>(MATH_FIDELITY)>(math_format, math_format, tensor_shape_A);
+        _llk_math_compressed_custom_mm_init_<static_cast<ckernel::MathFidelity>(MATH_FIDELITY)>(math_format, math_format, tensor_shape_A);
+        PROFILER_SYNC();
+    }
     // The output tiles of one Dest section, and the sections the output takes.
     const std::uint32_t ct_dim_per_block = tiles_per_dest_section<dest_sync, is_fp32_dest_acc_en, OUTPUT_DEST_TILE_SHAPE>(params.CT_DIM);
     const std::uint32_t dest_blocks      = dest_section_count(params.CT_DIM, ct_dim_per_block);
@@ -167,21 +207,33 @@ void run_kernel(RUNTIME_PARAMETERS params)
     // two threads have.
     constexpr std::uint32_t math_hold_back_cycles = 2000;
     const std::uint32_t kt_dim_per_call           = params.KT_DIM / params.NUM_EXECUTE_CALLS;
-    for (std::uint32_t block = 0; block < dest_blocks; block++)
     {
-        _llk_math_wait_for_dest_available_();
-        for (std::uint32_t call = 0; call < params.NUM_EXECUTE_CALLS; call++)
+        START_PERF_MEASURE("TILE_LOOP")
+        for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
         {
-            if (params.NUM_EXECUTE_CALLS > 1)
+            for (std::uint32_t block = 0; block < dest_blocks; block++)
             {
-                const std::uint64_t hold_back_start = ckernel::read_wall_clock();
-                while (ckernel::read_wall_clock() - hold_back_start < math_hold_back_cycles)
+                _llk_math_wait_for_dest_available_();
+                for (std::uint32_t call = 0; call < params.NUM_EXECUTE_CALLS; call++)
                 {
+                    if (params.NUM_EXECUTE_CALLS > 1)
+                    {
+                        const std::uint64_t hold_back_start = ckernel::read_wall_clock();
+                        while (ckernel::read_wall_clock() - hold_back_start < math_hold_back_cycles)
+                        {
+                        }
+                    }
+                    _llk_math_compressed_custom_mm_(dst_index, kt_dim_per_call, ct_dim_per_block);
                 }
+                _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
             }
-            _llk_math_compressed_custom_mm_(dst_index, kt_dim_per_call, ct_dim_per_block);
         }
-        _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
+        PROFILER_SYNC();
+    }
+    {
+        // The op has no uninit on this thread. The zone is opened on every thread.
+        ZONE_SCOPED("UNINIT")
+        PROFILER_SYNC();
     }
 }
 
@@ -203,23 +255,40 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const ckernel::TensorShape output_shape =
         ckernel::make_tensor_shape(params.in0_face_r_dim, params.in1_face_c_dim, params.num_faces_r_dim_A, params.num_faces_c_dim_B);
 
-    // The pack side of the semaphore scheme starts at bank 0 as well.
-    _llk_pack_dest_init_<p_pacr::PACK0, dest_sync>();
-    constexpr std::uint8_t bfd_pack = ckernel::trisc::BFD_ID_PACK0;
-    ckernel::trisc::program_bfd<bfd_pack>(output_shape, L1_ADDRESS(params.buffer_Res[0]), formats.pack_dst);
-    _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.pack_src), ckernel::ReluConfig::none());
-
     // The output tiles of one Dest section, and the sections the output takes.
     const std::uint32_t ct_dim_per_block = tiles_per_dest_section<dest_sync, is_fp32_dest_acc_en, OUTPUT_DEST_TILE_SHAPE>(params.CT_DIM);
     const std::uint32_t dest_blocks      = dest_section_count(params.CT_DIM, ct_dim_per_block);
 
-    _llk_pack_matmul_init_(bfd_pack, 1 /*subblock_r_dim*/, ct_dim_per_block, 1 /*num_subblocks_c_dim*/, output_shape);
-    // Every block is packed from the start of its Dest section to the next ct_dim_per_block output tiles in L1.
-    for (std::uint32_t block = 0; block < dest_blocks; block++)
+    // The pack side of the semaphore scheme starts at bank 0 as well. Like the math side it is startup work of a
+    // kernel and not in INIT.
+    _llk_pack_dest_init_<p_pacr::PACK0, dest_sync>();
     {
-        _llk_packer_wait_for_math_done_();
-        _llk_pack_matmul_(0 /*start_math_dest_tile_idx*/, block * ct_dim_per_block /*start_l1_tile_idx*/, output_shape);
-        _llk_pack_dest_semaphore_section_done_<p_pacr::PACK0, dest_sync, is_fp32_dest_acc_en>();
+        START_PERF_MEASURE("INIT")
+        constexpr std::uint8_t bfd_pack = ckernel::trisc::BFD_ID_PACK0;
+        ckernel::trisc::program_bfd<bfd_pack>(output_shape, L1_ADDRESS(params.buffer_Res[0]), formats.pack_dst);
+        _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.pack_src), ckernel::ReluConfig::none());
+
+        _llk_pack_matmul_init_(bfd_pack, 1 /*subblock_r_dim*/, ct_dim_per_block, 1 /*num_subblocks_c_dim*/, output_shape);
+        PROFILER_SYNC();
+    }
+    {
+        START_PERF_MEASURE("TILE_LOOP")
+        for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
+        {
+            // Every block is packed from the start of its Dest section to the next ct_dim_per_block output tiles in L1.
+            for (std::uint32_t block = 0; block < dest_blocks; block++)
+            {
+                _llk_packer_wait_for_math_done_();
+                _llk_pack_matmul_(0 /*start_math_dest_tile_idx*/, block * ct_dim_per_block /*start_l1_tile_idx*/, output_shape);
+                _llk_pack_dest_semaphore_section_done_<p_pacr::PACK0, dest_sync, is_fp32_dest_acc_en>();
+            }
+        }
+        PROFILER_SYNC();
+    }
+    {
+        // The op has no uninit on this thread. The zone is opened on every thread.
+        ZONE_SCOPED("UNINIT")
+        PROFILER_SYNC();
     }
 }
 
