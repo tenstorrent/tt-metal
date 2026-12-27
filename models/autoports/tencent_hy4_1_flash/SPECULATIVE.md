@@ -723,7 +723,20 @@ Run on the boards one by one; "bits" are those of single rows, for 2, 3 and 4 ro
     text, perhaps in threads. Over 8,256 tokens and layers 0 and 1: the same thread count twice gives the same bits; 5 threads or 1 against 6 give other bits at 6,900 positions behind layer 1 (median 4.5e-8, largest 3.2e-7), seven
     short texts beside at 4 positions (largest 7e-9). So the order of sums does change the bits; that these differences grow into the 1.2 over 42 layers is inferred, it was not followed layer by layer.
   - **Bound:** without the cause by 14:00Z on 2026-12-27, HY41_SPEC=3 does not ship in this run.
-  - If all three hold, 8197 blocks no longer, and the sign tests on model-written and on read text (`tests/spec_sure.py`) decide about HY41_SPEC=3.
+  - **Read back on 2026-12-27.** The build in which the jump was found (6262b04e5a6 on bf654be3850) gives it again, the same three values: log odds -1.90 with the usual pass, 3.08 with one user, 4.23 with the moved pass.
+    With 9c9cdc187cb and the plain formats: p 0.812 (1.46), 0.928 (2.56), 0.791 (1.33). With the fitted experts, which ship: 0.509 (0.03), 0.461 (-0.16), 0.555 (0.22). There the token is even in all three programs;
+    that unblocks nothing.
+  - Condition 1 holds on the old build: in layer 14 the usual pass takes expert 176 where the other two take 41, in layer 15 all take the same. The programs' choices differ before that too: experts in layers 1 (434, 487), 2 (340, 16)
+    and 8 (191, 145), groups from layer 1 on.
+  - **Condition 2 as worded is not met for the usual pass.** The gap at its cut is 2.02e-3 (176 to 41: 2.45e-3); its scores differ from the one-user program's by at most 1.91e-3 and from the moved pass's by at most 2.28e-3.
+    In the one-user program the gap is 1.8e-4, in the moved pass 4.4e-4.
+  - **What is asked instead, written down on 2026-12-27, about 07:42Z, before the router's inputs were read back: does any program have a fault there?** Condition 2 was meant to ask that. At 8197, for layers 1, 2, 8 and 14
+    (all up to 14 in which the experts differ), for each of the three programs: its 512 scores agree with those computed on the host from its own router's input within 4e-4 at every expert (largest error of the router in the item
+    tests against fp32: 3.9e-4, 16 users, 1227_051432), and its 16 are the best of the host's scores, except where the host's gap is below twice the largest error seen in that layer. One miss is a fault in that program.
+    The groups of layer 1 likewise, from the program's own index query, head weights and keys, with the limits of `tests/test_v_sel.py`: scores within 0.05 x max(1, 4 x largest head weight), and the 511 groups are the best of the
+    host's scores except within 2.5 x the largest error of the cut. If the query or the scores cannot be had from the boards, this part is not met, and what is missing is said here.
+  - Condition 3 stays: at least 5.0 between the usual pass and one user, with all exchanges read from the boards together.
+  - If 1, the question in place of 2, and 3 all hold, 8197 blocks no longer, and the sign tests on model-written and on read text (`tests/spec_sure.py`) decide, with the fitted experts and the build that ships, about HY41_SPEC=3. If not, it stays blocked.
 - **A fixed order would not make drafts-on and drafts-off the same tokens:** below 2048 both programs list all groups in ascending order and still differ (922 of 926 greedy tokens equal, table above).
 - An earlier run seemed to stop in the case at 2048 (1226_212811). It did not: prefill kernels were compiled until 22:57:31, and the job's limit of 500 s ended it at 22:58:02, before that case could print.
 
