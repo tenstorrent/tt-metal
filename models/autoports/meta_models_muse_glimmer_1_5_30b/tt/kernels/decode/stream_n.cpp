@@ -3,7 +3,7 @@
 // Stream core NCRISC (NoC1): moves activations. A slice goes from where the compute kernel packed it to the collector (hub
 // 1), then the sender's counter the same way (same VC and route: it lands after the data).
 #include "api/dataflow/dataflow_api.h"
-#include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/decode/common.hpp"
+#include "common.hpp"
 
 namespace {
 uint32_t sync, me, col_x, col_y, hub_noc_x, hub_noc_y, hub_slot, root_x, root_y, sum_addr, w_addr;

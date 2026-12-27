@@ -15,9 +15,9 @@
 #include "api/compute/sfpu_row_sum.h"
 #include "api/compute/silu_glu.h"
 #include "api/compute/tile_move_copy.h"
-#include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/decode/common.hpp"
-#include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/decode/ring.hpp"
-#include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/decode/sum_rows.hpp"
+#include "common.hpp"
+#include "ring.hpp"
+#include "sum_rows.hpp"
 
 namespace {
 uint32_t me, sync, n_ar;

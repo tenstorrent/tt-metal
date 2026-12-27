@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Test of decode/stream_w.hpp: the whole step's weight stream. Args: result address, vc, window, n endpoints, bank ids[4],
 // entries, then per entry: bank address of the stream's first tile, groups, group bytes.
-#include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/decode/stream_w.hpp"
+#include "../decode/stream_w.hpp"
 void kernel_main() {
     const uint32_t res = get_arg_val<uint32_t>(0), ne = get_arg_val<uint32_t>(3), n = get_arg_val<uint32_t>(8);
     ws::Stream s;

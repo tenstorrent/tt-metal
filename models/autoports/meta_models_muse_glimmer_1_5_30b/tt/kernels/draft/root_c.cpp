@@ -12,7 +12,7 @@
 #include "api/compute/sfpu_row_sum.h"
 #include "api/compute/tile_move_copy.h"
 #define TALL
-#include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/draft/compute.hpp"
+#include "compute.hpp"
 void kernel_main() {
     const uint32_t n = get_arg_val<uint32_t>(0);
     compute_kernel_hw_startup(d::SUM, d::SUM, d::INV_OUT);

@@ -3,7 +3,7 @@
 // SDPA core i of KV head x of this chip, BRISC (NoC0): the page-table entries and the K, V blocks of all layers it serves this launch.
 // Args: x, i, table address, page size, then [5] tensor addresses of head x.
 #include "api/dataflow/dataflow_api.h"
-#include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/draft/common.hpp"
+#include "common.hpp"
 void kernel_main() {
     const uint32_t i = get_arg_val<uint32_t>(1), page = get_arg_val<uint32_t>(3), n = d::launch(), tmp = d::addrp(d::S_E);
     const auto t = TensorAccessor(tensor_accessor::make_interleaved_dspec<true>(), get_arg_val<uint32_t>(2), page);

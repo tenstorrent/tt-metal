@@ -4,7 +4,7 @@
 // in DRAM), sends this core's partial sums to the user's leader in its group of 8, and, as leader, the group's sum to the
 // user's prep core. An event loop: nothing waits behind another user.
 #include "api/dataflow/dataflow_api.h"
-#include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/decode/common.hpp"
+#include "common.hpp"
 namespace {
 FORCE_INLINE volatile tt_l1_ptr uint32_t* at(uint32_t a) { return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a); }
 FORCE_INLINE bool ready(uint32_t w, uint32_t n) { return static_cast<int32_t>(*d::word(SYNC, w) - n) >= 0; }

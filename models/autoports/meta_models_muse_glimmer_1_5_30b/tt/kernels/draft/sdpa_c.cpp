@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 // SDPA core i of KV head x, compute: per q head e = exp(q @ k^T), 0 where masked, over its blocks, e @ v and the row sums of the same rounded e.
-#include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/draft/compute.hpp"
-#include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/draft/mask.hpp"
+#include "compute.hpp"
+#include "mask.hpp"
 namespace {
 // queries q .. q + 3 on blocks b0 .. b0 + nb - 1 of layer l
 void attend(uint32_t l, uint32_t q, uint32_t b0, uint32_t nb, uint32_t out) {

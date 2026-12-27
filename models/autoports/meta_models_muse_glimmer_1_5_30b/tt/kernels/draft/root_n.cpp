@@ -4,7 +4,7 @@
 // EMPTY has arrived. The compute kernel turns the tile into 1 / rms, multicast to both strips. 32 rows: the tiles are the decode program's, and
 // so is the way they are left: the words of a core's last row, which arrive last, empty, 0 in the columns of no core.
 #include "api/dataflow/dataflow_api.h"
-#include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/draft/common.hpp"
+#include "common.hpp"
 void kernel_main() {
     constexpr uint32_t EMPTY = 0xFFFFFFFF;
     const uint32_t n = get_arg_val<uint32_t>(0), sum = get_arg_val<uint32_t>(1);

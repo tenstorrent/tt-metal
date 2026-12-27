@@ -13,10 +13,10 @@
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/sfpu_row_sum.h"
 #include "api/compute/tile_move_copy.h"
-#include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/decode/attend.hpp"
-#include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/decode/common.hpp"
-#include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/decode/reduce.hpp"
-#include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/decode/ring.hpp"
+#include "attend.hpp"
+#include "common.hpp"
+#include "reduce.hpp"
+#include "ring.hpp"
 #ifndef ABL
 #define ABL 0  // tests: parts left out (tests/probe/sdpa_ablate.py)
 #endif

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Stream core NCRISC (NoC1): the launch's constants, embedding rows and every movement of activations of its 256 channels.
 #include "api/dataflow/dataflow_api.h"
-#include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/draft/common.hpp"
+#include "common.hpp"
 namespace {
 uint32_t me, col_x, col_y, hub_x, hub_y, hub_slot, root_x, root_y, sum_addr, prep_xy, sdpa_xy, owner_xy;
 uint32_t n_act, n_inv, n_ar, n_colo, n_q, n_sum = 0;

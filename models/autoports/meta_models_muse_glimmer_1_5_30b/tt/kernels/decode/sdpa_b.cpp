@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SDPA core P, BRISC (NoC0): reads the KV blocks this core will need, layer by layer, user by user, ahead of the queries.
 #include "api/dataflow/dataflow_api.h"
-#include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/decode/common.hpp"
-#include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/decode/stream_w.hpp"
+#include "common.hpp"
+#include "stream_w.hpp"
 void kernel_main() {
     const uint32_t P = get_arg_val<uint32_t>(0), table = get_arg_val<uint32_t>(1), kv = 2;  // then one KV address per layer
     const uint32_t pt = get_write_ptr(d::PT);

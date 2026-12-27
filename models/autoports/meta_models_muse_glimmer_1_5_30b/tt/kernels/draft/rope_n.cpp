@@ -3,7 +3,7 @@
 // RoPE core, NCRISC (NoC1): rows of the two 1024-entry tables for the verified positions (set 0, for the strips) and the block's (set 1,
 // for the prep cores); an idle row takes position 0.
 #include "api/dataflow/dataflow_api.h"
-#include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/draft/common.hpp"
+#include "common.hpp"
 void kernel_main() {
     const uint32_t n = d::launch(), tab_a = get_arg_val<uint32_t>(0), tab_b = get_arg_val<uint32_t>(1);
     const auto ta = TensorAccessor(tensor_accessor::make_interleaved_dspec<true>(), tab_a, 512);

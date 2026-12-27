@@ -2,10 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Stream core compute: every product with weights, the convolutions over the rows on the core's own 256 channels, norms, SwiGLU, head.
 #define TALL
-#include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/draft/compute.hpp"
+#include "compute.hpp"
 #include "api/compute/silu_glu.h"
-#include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/decode/ring.hpp"
-#include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/draft/row_max.hpp"
+#include "../decode/ring.hpp"
+#include "row_max.hpp"
 namespace {
 uint32_t me, n_ar, n_inv = 0;
 constexpr uint32_t H = d::ACT_H, F = d::ACT_F;

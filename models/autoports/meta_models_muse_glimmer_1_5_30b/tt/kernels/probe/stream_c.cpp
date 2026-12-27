@@ -9,7 +9,7 @@
 #include "api/compute/matmul.h"
 #include "api/compute/pack.h"
 #include "api/compute/reconfig_data_format.h"
-#include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/decode/ring.hpp"
+#include "../decode/ring.hpp"
 constexpr uint32_t LAYERS = get_compile_time_arg_val(0), MATH = get_compile_time_arg_val(1);
 constexpr uint32_t UA = get_compile_time_arg_val(2), UM = get_compile_time_arg_val(3);  // ring units per group
 constexpr uint32_t IN = 0, RING = 1, WA = 2, WM = 3, OUT = 4;

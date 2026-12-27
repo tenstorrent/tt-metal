@@ -4,7 +4,7 @@
 // slices at a time (tests/probe/gather.py: every multicast costs ~0.5 us of path set-up, so few large ones win). At the start
 // of a launch it sends the users' positions and tokens to every core.
 #include "api/dataflow/dataflow_api.h"
-#include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/decode/common.hpp"
+#include "common.hpp"
 namespace {
 uint32_t sync, n_act, n_out, n_att;
 uint64_t rect[2], all;

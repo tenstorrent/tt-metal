@@ -3,8 +3,8 @@
 // Stream core BRISC (NoC0): the launch's weight stream. Args: vc, window, endpoints, banks[4], segments; per segment: bank address of
 // the stream's first tile, groups, group bytes.
 #include "api/dataflow/dataflow_api.h"
-#include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/draft/common.hpp"
-#include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/decode/stream_w.hpp"
+#include "common.hpp"
+#include "../decode/stream_w.hpp"
 void kernel_main() {
     const uint32_t ne = get_arg_val<uint32_t>(2), n = get_arg_val<uint32_t>(7);
     ws::Stream s;

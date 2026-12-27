@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import glob
 import os
+from pathlib import Path
 
 import torch
 from safetensors import safe_open
@@ -17,7 +18,7 @@ from . import decode as D
 from . import layout as L
 from .placement import banks_of, place
 
-KD = "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/draft/"
+KD = str(Path(__file__).resolve().parent / "kernels/draft") + "/"  # absolute: a relative path is looked up in the working folder, then in the installed checkout
 LAYERS, KV, HD, TAPS, TOPK = 5, 8, 128, 5, 16
 NS = 24  # SDPA cores per KV head
 PREP = [(3, h) for h in range(8)]  # one per q head

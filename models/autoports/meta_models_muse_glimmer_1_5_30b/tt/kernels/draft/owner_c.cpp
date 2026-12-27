@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Owner of a row or two, compute: scores[a][b] = unary[b] + sum over r of pred[a][r] g[r] succ[b][r], a, b < 16. A tile of T holds pred in its rows
 // 0-15 and succ in its rows 16-31, so the product with T^T has the scores in its columns 16-31.
-#include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/draft/compute.hpp"
+#include "compute.hpp"
 namespace {
 void score(uint32_t at) {  // the row's buffers: from tile `at` on, of 2048 B
     const uint32_t t = at + d::OWN_T / 2048, pg = 2 * at + d::OWN_PG / 1024;

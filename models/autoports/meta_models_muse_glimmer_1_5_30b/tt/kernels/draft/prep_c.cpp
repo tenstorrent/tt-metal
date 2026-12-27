@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 // Prep core of q head h, compute: norm, gains and RoPE of q and of the block's k; attention inside the block; sum of all parts, division.
-#include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/draft/compute.hpp"
-#include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/draft/clear_rows.hpp"
-#include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/draft/mask.hpp"
+#include "compute.hpp"
+#include "clear_rows.hpp"
+#include "mask.hpp"
 void kernel_main() {
     const uint32_t h = get_arg_val<uint32_t>(0);
     compute_kernel_hw_startup<SrcOrder::Reverse>(d::A16, d::T16, d::A16);

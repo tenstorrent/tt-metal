@@ -7,6 +7,7 @@ from __future__ import annotations
 import math
 import os
 import struct
+from pathlib import Path
 
 import torch
 
@@ -15,7 +16,7 @@ import ttnn
 from . import layout as L
 from .placement import GRID, banks_of, place
 
-KD = "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/decode/"
+KD = str(Path(__file__).resolve().parent / "kernels/decode") + "/"  # absolute: a relative path is looked up in the working folder, then in the installed checkout
 CC = ttnn.CoreCoord
 HUBS = [(5, 0), (6, 0)]
 PREP = [(3 + u // 8, u % 8) for u in range(16)]  # one per user; at 32 rows one for users u and u + 16

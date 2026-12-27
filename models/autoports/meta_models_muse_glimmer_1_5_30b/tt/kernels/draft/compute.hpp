@@ -19,7 +19,7 @@
 #include "api/compute/sfpu_binary_bcast.h"
 #include "api/compute/sfpu_row_sum.h"
 #include "api/compute/tile_move_copy.h"
-#include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/draft/common.hpp"
+#include "common.hpp"
 
 // Not inlined: the stream cores' kernel must fit in the kernel buffer beside the others (70 KB for five RISCs)
 #define OUTLINE __attribute__((noinline)) static void

@@ -3,7 +3,7 @@
 // Hub 1 NCRISC (NoC1): sends the launch's inputs to every core, then gathers activations and multicasts them to both strips, from the
 // address they landed at here to the same address there (kernels/decode/collector_n.cpp says why few large multicasts).
 #include "api/dataflow/dataflow_api.h"
-#include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/draft/common.hpp"
+#include "common.hpp"
 namespace {
 uint32_t n_act, n_out, n_att, marks = 1;
 uint64_t rect[2], all;

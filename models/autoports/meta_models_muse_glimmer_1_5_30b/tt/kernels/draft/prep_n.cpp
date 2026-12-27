@@ -3,7 +3,7 @@
 // Prep core of q head H, NCRISC (NoC1): q columns in, normed and rotated queries to the collector; the block's own k, v in; the SDPA cores'
 // partial sums in; 4 tiles of attention output to the collector.
 #include "api/dataflow/dataflow_api.h"
-#include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/draft/common.hpp"
+#include "common.hpp"
 void kernel_main() {
     const uint32_t h = get_arg_val<uint32_t>(0), col_x = get_arg_val<uint32_t>(1), col_y = get_arg_val<uint32_t>(2), gains = get_arg_val<uint32_t>(3);
     const uint32_t n = d::launch(), x = h / 4;

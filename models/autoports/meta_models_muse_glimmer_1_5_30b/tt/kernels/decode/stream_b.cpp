@@ -4,8 +4,8 @@
 // tensors A, M, head: offset of the stream's first tile, groups (0: none), group bytes; then the addresses: A, M of every
 // layer, head.
 #include "api/dataflow/dataflow_api.h"
-#include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/decode/common.hpp"
-#include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/decode/stream_w.hpp"
+#include "common.hpp"
+#include "stream_w.hpp"
 void kernel_main() {
     const uint32_t sync = get_arg_val<uint32_t>(0), ne = get_arg_val<uint32_t>(3);
     ws::Stream s;

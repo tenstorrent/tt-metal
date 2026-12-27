@@ -3,7 +3,7 @@
 // Walk core, NCRISC: from every live group's anchor, row by row, the best candidate after the one chosen before; the drafts into the record
 // (its field of tokens) and all rows' tokens into the sampler's `tokens`. Args: that field, tokens.
 #include "api/dataflow/dataflow_api.h"
-#include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/draft/common.hpp"
+#include "common.hpp"
 void kernel_main() {
     const uint32_t rec = get_arg_val<uint32_t>(0), tokens = get_arg_val<uint32_t>(1), n = d::launch(), base = d::addr(0);
     d::await_inputs(n);

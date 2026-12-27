@@ -3,7 +3,7 @@
 // Prep core of user U (32 rows: users U and U + 16, one after the other), NCRISC (NoC1): brings the user's q, k, v, g row and 1 / rms in, hands Q and the new K, V row to prep
 // core 0, which multicasts all users' to the SDPA cores, collects their reduced sums and delivers the gated output row to the collector.
 #include "api/dataflow/dataflow_api.h"
-#include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/decode/common.hpp"
+#include "common.hpp"
 namespace {
 FORCE_INLINE volatile tt_l1_ptr uint32_t* at(uint32_t a) { return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(a); }
 FORCE_INLINE void token(uint32_t t) {

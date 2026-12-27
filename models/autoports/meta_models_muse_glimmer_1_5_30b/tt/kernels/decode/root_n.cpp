@@ -4,7 +4,7 @@
 // tile, row by row on one path: when the word of the last row is not EMPTY, all of them have arrived. The compute kernel turns the
 // tile into 1 / rms, multicast to both strips and the prep cores.
 #include "api/dataflow/dataflow_api.h"
-#include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/decode/common.hpp"
+#include "common.hpp"
 void kernel_main() {
     uint32_t a = 0;
     const uint32_t sync = get_arg_val<uint32_t>(a++), n = get_arg_val<uint32_t>(a++), sum = get_arg_val<uint32_t>(a++);

@@ -4,8 +4,8 @@
 // the four chips' lists), the selector's operands, and for each of the 16 candidates of the row before the best candidate of this one.
 // A leader's row gets no draft, its candidates are not looked for. Args: r, hub 0 (x, y), walk core (x, y), next owner (x, y), codebook addresses (predecessor, successor), streams (x, y, tiles).
 #include "api/dataflow/dataflow_api.h"
-#include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/draft/common.hpp"
-#include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/sampler/core.hpp"
+#include "common.hpp"
+#include "../sampler/core.hpp"
 void kernel_main() {
     using sampler::Best;
     using sampler::Cand;

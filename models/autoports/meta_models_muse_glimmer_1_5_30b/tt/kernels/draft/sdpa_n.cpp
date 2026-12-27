@@ -3,7 +3,7 @@
 // SDPA core i of KV head x, NCRISC (NoC1): puts the verified rows into the blocks it holds, in L1 and in DRAM; masks; then per layer the
 // queries in and the partial sums out. Args: x, i, [5] tensor addresses, (x, y) of the 4 prep cores.
 #include "api/dataflow/dataflow_api.h"
-#include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/draft/common.hpp"
+#include "common.hpp"
 void kernel_main() {
     const uint32_t x = get_arg_val<uint32_t>(0), i = get_arg_val<uint32_t>(1), n = d::launch();
     d::await_inputs(n);

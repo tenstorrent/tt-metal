@@ -16,8 +16,8 @@
 #include "api/compute/sfpu_binary_bcast.h"
 #include "api/compute/sfpu_row_sum.h"
 #include "api/compute/tile_move_copy.h"
-#include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/decode/common.hpp"
-#include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/decode/reduce.hpp"
+#include "common.hpp"
+#include "reduce.hpp"
 namespace {
 constexpr VectorMode TOP = VectorMode::R;
 constexpr uint32_t USERS = d::TWO ? 2 : 1;  // of this core, one after the other

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 // RoPE core compute: cos, sin of 1024 a + b by angle addition; [set][cos x 2, sin x 2]
-#include "models/autoports/meta_models_muse_glimmer_1_5_30b/tt/kernels/draft/compute.hpp"
+#include "compute.hpp"
 void kernel_main() {
     compute_kernel_hw_startup(d::F32, d::F32, d::F32);
     copy_init(d::F32);

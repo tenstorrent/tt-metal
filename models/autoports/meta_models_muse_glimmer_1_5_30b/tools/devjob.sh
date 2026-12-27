@@ -27,7 +27,8 @@ while kill -0 $P 2>/dev/null; do sleep 2; now=$(date +%s)
 done
 wait $P; rc=$?; [ -n "$why" ] && rc=124; sleep 1
 printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$N" "$C" "$S" "$(date -u +%FT%TZ)" "$rc${why:+($why)}" "$L" "$*" >> $W/jobs.tsv
-if [ $rc -ge 124 ] || { [ $rc -ne 0 ] && grep -qE 'TT_THROW|TT_FATAL|Aborted|Segmentation' "$L"; }; then
+# a test that fails says so (OUT FAIL) and has closed the mesh; every other failure, a server stopped in a hang too, counts as unclean
+if [ $rc -ge 124 ] || { [ $rc -ne 0 ] && { ! tail -n 60 "$L" | grep -q '^OUT FAIL' || grep -qE 'TT_THROW|TT_FATAL|Aborted|Segmentation' "$L"; }; }; then
   echo "devjob: unclean exit rc=$rc, resetting boards"
   for i in 1 2 3 4 5 6; do [ -z "$(lsof -t /dev/tenstorrent/* 2>/dev/null)" ] && break; sleep 5; done
   if [ -z "$(lsof -t /dev/tenstorrent/* 2>/dev/null)" ]; then timeout 300 tt-smi -r >> "$L" 2>&1 9>&-; echo "devjob: reset rc=$?"; sleep 60
