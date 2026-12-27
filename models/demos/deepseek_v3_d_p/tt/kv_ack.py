@@ -142,6 +142,7 @@ def send_layer_ack(
     on_layer_complete,
     trace_controller,
     alias_layer_ids: tuple = (),
+    tag_layer: bool = False,
 ) -> None:
     """Tell migration this layer is done for the chunk, through whichever ack transport is wired.
 
@@ -156,11 +157,13 @@ def send_layer_ack(
         # buffer binding, which trace replay does not re-patch. A traced caller must therefore
         # pass a persistent record (TtPrefillRuntime._trace_metadata_msg), never the per-chunk
         # socket tensor, whose address moves every chunk.
-        ttnn.experimental.deepseek_prefill.outbound_socket_service_sync(d2h_service, metadata=metadata_msg)
-        # A record carries no layer id: the host numbers a rank's records by arrival, so each alias
-        # needs a record of its own.
-        for _ in alias_layer_ids:
-            ttnn.experimental.deepseek_prefill.outbound_socket_service_sync(d2h_service, metadata=metadata_msg)
+        # Each alias gets its own record. Legacy readers infer the layer from arrival order.
+        send = ttnn.experimental.deepseek_prefill.outbound_socket_service_sync
+        for layer_idx in (global_layer_idx, *alias_layer_ids):
+            if tag_layer:
+                send(d2h_service, metadata=metadata_msg, ack_layer=layer_idx)
+            else:
+                send(d2h_service, metadata=metadata_msg)
     else:
         # Trace path: route the ack through the controller. At capture it splits the trace here (a host
         # shm bump cannot live inside a trace); at replay the controller fires the ack between the two
