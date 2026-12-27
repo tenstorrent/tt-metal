@@ -29,6 +29,7 @@ from models.autoports.tencent_hy4_1_flash.tt.backend_api import GREEDY, PAD_ID, 
 from models.autoports.tencent_hy4_1_flash.tt.decode.arena import Arena
 from models.autoports.tencent_hy4_1_flash.tt.decode.program import M, SWITCHES
 
+PAGE = 0x29340  # k_a.cpp: KBLK + OFF_M
 LONG, P, SLOT, STEPS = "/home/ttuser/bringup-hy41-opus56/work/own/long1m.npz", 131072, 2, 256
 
 
@@ -168,6 +169,10 @@ def main(out, bits, times, todo, how):
                 if g := d.stuck(d.read()):
                     bad += 1
                     print("RES WRONG waits gave up", v, g[:3], flush=True)
+                x = [ttnn.to_torch(t).numpy().reshape(110, -1)[[d.ix[c] for c in d.r.k], PAGE // 4 : PAGE // 4 + 10240] for t in ttnn.get_device_tensors(d.l1)]
+                used = [int((a != 0).sum()) for a in x]  # the image has zeros there: whatever is not 0 has been written by a step
+                bad += ("page" in v.split("+")) != all(used) or ("page" not in v.split("+")) != (not any(used))
+                print(f"RES context {ctx}, {v}: words that are not 0 in the 16 K cores' 40 KB for `page`, by chip: {used}", flush=True)
                 free, more = behind(ctx, table, v)
                 if want is None:
                     want = toks, logits, more, free
