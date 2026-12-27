@@ -1190,3 +1190,46 @@ combinations for K and V against explicit prefix additions.
 All 524,288 outputs per combination agreed bit for bit. The two
 changes and CPU checks used about 0.01 h each, estimated 0.02 h
 each. Final test runtime 2.36 s on one thread.
+
+#### Vocabulary precision at maximum context
+
+`reference.max_head` begins from the exact final residuals. Every
+input and output row is aligned to the 1M trajectory. The original
+385 full-vocabulary reference rows match bit for bit before any
+rounding. The model's full-precision head weights are all exactly
+representable in BF16, checked before the controls. The mixed head
+uses those original values for the first 2,048 entries in each
+rank of 32,768 vocabulary columns and applies the tested CPU
+BFP8_B converter to the rest. The RMS column indicates the storage
+of the normalized operand after FP32 normalization. For a centered
+pack the scorer receives 20 + BF16(logit − 20).
+
+```sh
+nice -n 18 python -m "$R.max_head" "$W" "$D/max.pt" "$D/all-boundaries/51.pt" --check-teacher
+```
+
+| RMS output | Matrix | Logit pack | Top choice /351 | KL mean | KL p95 |
+|---|---|---|---:|---:|---:|
+|FP32|BF16|FP32|351|0.00000000|0.00000000|
+|FP32|BF16|Centered BF16|351|0.00001663|0.00009679|
+|BF16|BF16|FP32|351|0.00000261|0.00000919|
+|BF16|BF16|BF16|342|0.00024031|0.00076481|
+|BF16|BF16|Centered BF16|350|0.00001892|0.00010651|
+|BF16|BFP8_B|Centered BF16|344|0.00016733|0.00047870|
+|BF16|Mixed|FP32|351|0.00003086|0.00020223|
+|BF16|Mixed|BF16|342|0.00026601|0.00077308|
+|BF16|Mixed|Centered BF16|350|0.00004671|0.00029539|
+
+These CPU controls use FP32 accumulation. Device dot-product
+alignment and normalizer approximations are excluded. On matched
+teacher inputs, uniform BF16 after centering saves 0.00002779
+mean KL and 0.00018888 p95 KL over mixed, with equal top-choice
+agreement. The extra per-chip read is 77,414,400 bytes, or
+151.2 µs per step at 512 GB/s. Recovering these errors alone is
+unlikely to compensate for the discrepancy already present at
+the input to the head. The result is conditional on the exact
+states and does not bound errors on other incoming states.
+
+Estimated 0.06 h implementation and 0.02 h CPU. Implementation
+took about 0.01 h, followed by 39.35 s at nice 18 on one CPU
+thread, December 27 06:10:51–06:11:31 UTC. Peak RSS 4.63 GiB.
