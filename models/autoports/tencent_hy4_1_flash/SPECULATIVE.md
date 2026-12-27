@@ -704,6 +704,9 @@ Run on the boards one by one; "bits" are those of single rows, for 2, 3 and 4 ro
   - **Condition 3 tightened on 2026-12-27, about 05:50Z, with six results known, before any read-back:** "or from above 0.5 to below" is withdrawn. What counts is a change of at least 5.0 in log odds by the exchange or exchanges
     read from the boards, together if there are several. Known then, single exchanges of layer 14's experts at 8197 on the formats' arithmetic (base log odds -0.21, p 0.45): 176 for 41 +0.14, 176 for 33 -0.66, 111 for 41 -0.93,
     111 for 33 +1.49, 111 for 188 -1.74, 497 for 41 -0.98.
+  - Beside this table: the base itself moves by 1.2 in log odds between three CPU runs of the same arithmetic (p 0.48, 0.74, 0.45), so changes below about that size say nothing. The runs differed in what was computed beside the
+    text, perhaps in threads. Over 8,256 tokens and layers 0 and 1: the same thread count twice gives the same bits; 5 threads or 1 against 6 give other bits at 6,900 positions behind layer 1 (median 4.5e-8, largest 3.2e-7), seven
+    short texts beside at 4 positions (largest 7e-9). So the order of sums does change the bits; that these differences grow into the 1.2 over 42 layers is inferred, it was not followed layer by layer.
   - **Bound:** without the cause by 14:00Z on 2026-12-27, HY41_SPEC=3 does not ship in this run.
   - If all three hold, 8197 blocks no longer, and the sign tests on model-written and on read text (`tests/spec_sure.py`) decide about HY41_SPEC=3.
 - **A fixed order would not make drafts-on and drafts-off the same tokens:** below 2048 both programs list all groups in ascending order and still differ (922 of 926 greedy tokens equal, table above).
