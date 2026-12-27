@@ -253,10 +253,10 @@ def decode_history(mesh, pool, layer, cache, mapping, args):
             print("B1 exact us", position, gather, us, flush=True)
 
 
-def prefill_history(mesh, z, mixed, baseline, cache, positions, mapping):
+def prefill_history(mesh, z, mixed, baseline, cache, positions, mapping, share):
     """Run both V schedules at the last page and compare all ranks."""
     for writer in (1, 0, 1):
-        os.environ["CASCADE_GQA_V_WRITER"] = str(writer)
+        os.environ["CASCADE_GQA_SHARE" if share else "CASCADE_GQA_V_WRITER"] = str(writer)
         for n in (1024, 128):
             scratch = upload(mesh, torch.zeros_like(baseline), True)
 
@@ -282,7 +282,14 @@ def prefill_history(mesh, z, mixed, baseline, cache, positions, mapping):
                 samples.append(1000 * (time.perf_counter() - begin))
             obs = download(scratch, mixed.shape[-1])
             torch.testing.assert_close(obs[:, -n:], baseline[:, -n:], atol=0, rtol=0)
-            print("V writer exact ms", n, writer, statistics.median(samples), samples, flush=True)
+            print(
+                "KV share exact ms" if share else "V writer exact ms",
+                n,
+                writer,
+                statistics.median(samples),
+                samples,
+                flush=True,
+            )
 
 
 def max_teacher(mesh, pool, weights, args):
@@ -383,8 +390,8 @@ def max_teacher(mesh, pool, weights, args):
                 attention_prefill.run(mesh, z, scratch, cache, meta, mapping, 128, packed_start=offset * 128)
             torch.testing.assert_close(download(scratch, m_width), baseline, atol=0, rtol=0)
             print("L5 T1024 and eight T128 exact", mode, flush=True)
-        if args.probe_v:
-            prefill_history(mesh, z, mixed, baseline, cache, positions, mapping)
+        if args.probe_v or args.probe_peers:
+            prefill_history(mesh, z, mixed, baseline, cache, positions, mapping, args.probe_peers)
         if args.gathers:
             decode_history(mesh, pool, layer, cache, mapping, args)
 
@@ -445,7 +452,10 @@ if __name__ == "__main__":
     )
     parser.add_argument("--gathers", type=int, nargs="+", choices=range(4))
     parser.add_argument("--probe-v", action="store_true")
+    parser.add_argument("--probe-peers", action="store_true")
     args = parser.parse_args()
+    if args.probe_peers and (not args.teacher or not args.split_key or args.probe_v):
+        parser.error("--probe-peers requires --teacher, --split-key and no --probe-v")
     if args.probe_v and (not args.teacher or not args.split_key):
         parser.error("--probe-v requires --teacher and --split-key")
     if args.gathers and (args.gathers[0] != 0 or len(args.modes) != 1 or args.modes[0] < 3):

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "api/dataflow/dataflow_api.h"
 #include "attention_prefill_dataflow.hpp"
+#include "attention_peers.hpp"
 
 namespace cascade_prefill {
 inline void make_mask(uint32_t base, uint32_t first, uint32_t end, uint32_t page) {
@@ -72,6 +73,9 @@ void kernel_main() {
     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(3))[1] = length;
     cb_push_back(3, 1);
     const bool solo = single_page(start, length);
+#ifdef GQA_SHARE
+    uint32_t seq = 0;
+#endif
     const uint32_t total = solo ? ((length + 31) / 32) * 8 : count(length);
     const uint32_t groups = solo ? 1 : lanes;
     const uint32_t local_heads = solo ? 1 : heads;
@@ -115,16 +119,23 @@ void kernel_main() {
 #ifndef GQA_V_WRITER
             const auto vb = get_write_ptr(6);
 #endif
-            for (uint32_t j = 0; j < 16; ++j) {
-                noc_async_read_page(base + j, keys, kb + (j % 4 * 4 + j / 4) * 2048);
+#ifdef GQA_SHARE
+            if (!solo && paired(i, total)) {
+                read_pair(core, ++seq, base, kb, vb, keys, low, values);
+            } else
+#endif
+            {
+                for (uint32_t j = 0; j < 16; ++j) {
+                    noc_async_read_page(base + j, keys, kb + (j % 4 * 4 + j / 4) * 2048);
 #ifndef GQA_V_WRITER
-                noc_async_read_page(base + j, values, vb + j * 2048);
+                    noc_async_read_page(base + j, values, vb + j * 2048);
 #endif
 #ifdef SPLIT_KEY
-                noc_async_read_page(base + j, low, kb + (16 + j % 4 * 4 + j / 4) * 2048);
+                    noc_async_read_page(base + j, low, kb + (16 + j % 4 * 4 + j / 4) * 2048);
 #endif
+                }
+                noc_async_read_barrier();
             }
-            noc_async_read_barrier();
             // Zero uninitialized V before P @ V, even when P is exactly zero.
             if (page * 128 + 128 > start + length) {
                 for (uint32_t j = 0; j < 16; ++j) {

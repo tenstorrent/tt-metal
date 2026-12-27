@@ -33,6 +33,10 @@ def run(mesh, projected, output, aux, metadata, page_table, length, *, wide=True
     # A 4096-row chunk has 1024 query tiles. Five per traversal leaves
     # 205 traversals for two waves on the full 110-core worker grid.
     aligned = length in (128, 256, 512, 1024)
+    share = int(os.getenv("CASCADE_GQA_SHARE", "0"))
+    if share not in (0, 1) or share and stream:
+        raise ValueError("GQA_SHARE is 0 or 1 and requires the reader to own V")
+    share = share and aligned and split_key
     unity = int(os.getenv("CASCADE_UNITY", "0"))
     if unity not in (0, 1, 2):
         raise ValueError("Expected CASCADE_UNITY 0, 1 (accelerated) or 2 (control)")
@@ -50,7 +54,7 @@ def run(mesh, projected, output, aux, metadata, page_table, length, *, wide=True
     cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(width - 1, 9))])
     cbs = []
     kernels = []
-    sem = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in range(2)]
+    sem = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, cores, 0) for i in range(4 if share else 2)]
 
     def xy(i, j=None):
         c = mesh.worker_core_from_logical_core(ttnn.CoreCoord(i, i if j is None else j))
@@ -96,7 +100,8 @@ def run(mesh, projected, output, aux, metadata, page_table, length, *, wide=True
                     modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
         rt = ttnn.RuntimeArgs()
         for i in range(begin, end):
-            rt[i % width][i // width] = [i, *args]
+            peer = i + (12 if i // 12 % 2 == 0 else -12) if i < 96 else i
+            rt[i % width][i // width] = [i, *args, *([xy(peer % width, peer // width)] if share else [])]
         configs = {
             "reader": ttnn.DataMovementConfigDescriptor(
                 processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0
@@ -127,6 +132,7 @@ def run(mesh, projected, output, aux, metadata, page_table, length, *, wide=True
                     + ([("SPLIT_QUERY", "1")] if projected.shape[-1] >= 2304 else [])
                     + ([("SPLIT_KEY", "1")] if split_key else [])
                     + ([("GQA_V_WRITER", "1")] if split_key and stream else [])
+                    + ([("GQA_SHARE", "1")] if share else [])
                     + (
                         [("FACE_SPLIT_BITS", "3"), ("FACE_SPLIT_K", "8")]
                         if projected.shape[-1] >= 2304 and projection_mode() == 4

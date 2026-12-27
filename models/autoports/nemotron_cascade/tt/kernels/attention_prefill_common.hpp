@@ -54,8 +54,27 @@ constexpr uint32_t task(uint32_t i, uint32_t total) {
     const uint32_t j = i % (2 * worker_count);
     return j < worker_count ? total - 1 - worker_count * p - j : p * worker_count + j - worker_count;
 }
+#ifdef GQA_SHARE
+static_assert(lanes == 12 && (heads == 4 || serial));
+// Keep the same neighboring pair through all waves. On the 110-worker
+// grid, the ninth group and any final singleton take unpaired low
+// indices. The serial workers retain the halves of group zero.
+constexpr bool paired(uint32_t i, uint32_t total) {
+    return !serial && (!extra || (i % 9 < 8 && (i / 9 * 9 + ((i % 9) ^ 1)) < total - 1));
+}
+#endif
 constexpr uint32_t work_item(uint32_t core, uint32_t i, uint32_t total) {
+#ifdef GQA_SHARE
+    if (serial) {
+        return core - wave;
+    }
+    if (!extra) {
+        return total - 1 - i;
+    }
+    return paired(i, total) ? total - 1 - (8 * (i / 9) + i % 9) : 1 + i / 9;
+#else
     return serial ? core - wave : task(i, total);
+#endif
 }
 constexpr uint32_t half_row(uint32_t row, uint32_t half) { return (row / 16) * 1024 + half * 512 + (row % 16) * 32; }
 constexpr uint32_t minimum(uint32_t x, uint32_t y) { return x < y ? x : y; }
