@@ -1,4 +1,4 @@
-Current item — tune expert weight reads in full prompt traces | 2026-12-27T00:04:06Z | Next — merged default qualification | B1 32768 DRAM 67.00%
+Current item — repair L1 allocation for the instrumented model | 2026-12-27T00:09:34Z | Next — matched profile and read-depth decision | B1 32768 DRAM 67.00%
 
 ## Release gates
 
@@ -1684,3 +1684,10 @@ At 19:01:35, 3fcd0c531f7 started a CPU precision diagnostic on reconstructed tex
 ### Expert read depth
 
 * Estimate .18 h plus .11 h device. An 84-tile up column is issued as seven batches of 12, each ending with a NoC read barrier. Both precisions already have room for the entire column. Compare 7, 14, 21, 28 and 42 against 12, leaving the paired-column split and compute untouched. T128 over 23 layers has ~700 waves and several ms of exposed expert time above the read floor. Assuming 200 unhidden cycles per barrier and three fewer per wave gives .31 ms. A less bursty 7 may beat larger windows if stragglers dominate, as in the paired reader. Test T1024 as well, where many pairs already split across two readers. Keep only with exact full-model logits, multiple input distributions and an improvement at the served point.
+
+* 5cf2b2527e6 compiled all five roles offline in three configurations. T128 and T1024 full-trace tests queued.
+* 296a33e7a88, 314.062 s. The rank-owned reduction matched 27000832 logits and 7840415744 saved state bytes for 14 regular lengths with three followups and 30 packed clients with four followups. T128 39.176→38.612 ms, T256 52.181→50.628, T512 73.155→69.935, T1024 116.537→109.864 and T2048 235.205→221.922. 804af7c03c0 additional credit and partial send gains up to .057 and .051 ms for 128 and 1024, within repeat variation. Use mode 2 at 5e05d6cf561.
+
+### Instrumented memory layout
+
+* 20261227-000359-c6f141e3fee, 180.033 s then reset and delay. During timing warmup in Timeline.with_expert_counts the grouped MoE static CB end at 1187968 overlapped the live allocation at 1187328 by 640 bytes. No valid measured prefix on this trial. The served and adapter programs already passed without the timing CB. CB36 used an entire 2048-byte tile for 32 raw uint32s. The last attention counter is at word 31 and the program copies exactly 128 bytes out of it. Allocate those 128 bytes, freeing 1920 bytes while keeping all counters. No change to uninstrumented launches. Estimate .06 h plus .10 h device through 32768. Compare new physical profile against the same inputs as c6f141e3fee, with a separate commit label.

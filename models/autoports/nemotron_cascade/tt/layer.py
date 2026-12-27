@@ -153,7 +153,9 @@ def run(
         assert mode == "MOE"
         specs.update({17: (5, ttnn.bfloat16), 18: (1, ttnn.bfloat16), 19: (1, ttnn.float32)})
     if timing is not None:
-        specs[36] = (1, ttnn.bfloat16)
+        # Raw per-worker timing record. profile.hpp flushes one 128-byte
+        # page, including the attention reader's counters at words 27–31.
+        specs[36] = (1, ttnn.uint32)
     specs.update(extra_cbs or {})
     if union_wave is None:
         union_wave = 2 if route_union else 0
@@ -413,6 +415,9 @@ def run(
         if alias_down and i == 5:
             continue
         size = 1088 if dtype == ttnn.bfloat8_b else (2048 if dtype == ttnn.bfloat16 else 4096)
+        if i == 36:
+            assert timing is not None and (n, dtype) == (1, ttnn.uint32)
+            size = 32 * 4
         fmt = ttnn.CBFormatDescriptor(buffer_index=i, data_format=dtype, page_size=size)
         formats = [fmt]
         if alias_state and i == 10:
