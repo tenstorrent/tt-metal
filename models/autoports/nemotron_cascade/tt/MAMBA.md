@@ -1696,3 +1696,153 @@ name. Compared to 23 layers at about 65 µs B1 and 250 µs T128 before
 widening, this projects about 0.28 ms more per B1 step and 2.85 ms
 more per T128 prompt. These estimates omit host overhead and changes
 outside Mamba. The settings require full integrated validation.
+
+#### Alignment of high and low operands
+
+The CPU sweep in [face_alignment.py](../reference/face_alignment.py)
+suggested a roughly twofold drop in projection error using a common
+step size for each group of 16 input channels. A later control
+on actual routing rows in e54310a25c6 inferred alignment in groups
+of eight. This changes the expected absolute error of those
+historical projections. The router experiment supersedes their
+K16 assumption. The device comparisons below include both possible
+activation grids.
+
+`CASCADE_FACE_SPLIT_BITS` activates a shared exponent for both
+normalized projection inputs and the mixed output of each selected
+wide Mamba layer. Zero keeps the original BF16 high term and BF16
+remainder. Values 1 through 6 retain that many fraction bits
+relative to the largest input exponent in each independent group.
+The residual retains BF16 precision. `CASCADE_FACE_SPLIT_K` selects
+16 or 8 adjacent channels within each user row. No scale is read
+from a later prompt row. The measured projection work, weight reads
+and TP traffic are unchanged. In the K16 case the extra SFPU work
+includes seven horizontal shifts and four maximum operations per
+pair of vectors. K8 separates two groups with masks at the same
+time, seven shifts per group. At T128 there are 64 vector pairs
+per projection column and 64 per final normalization worker. At
+30 instructions per pair this projects about 1.4 µs extra in each
+stage at 1.35 GHz if none of that work overlaps other computation.
+
+* a2ffd30a2af implements K16. Estimated 0.15 h including CPU
+  simulation and kernel validation, actual 0.14 h from 04:37
+  through 04:45 UTC, December 27. The run took 114.02 s on device.
+  It included T32 and T128 direct teacher inputs, an identity
+  projection and the first 16 decode steps with identical rows
+  across all users. All checks passed. K16 b=3 gave the smallest
+  branch error on every tested layer for both B1 and T128.
+* 7faa5f8f6d3 adds K8. Estimated 0.05 h, actual 0.03 h from
+  04:50 through 04:52 UTC with all nine offline compute variants
+  compiled before device tests. Both experiments used wide state 3,
+  relay 11, scan 2 and return 1 together with FP32 TP and all wide
+  Mamba layers.
+* a4a54f0df77 adds the SSD operand mask `CASCADE_SCAN_FACE`.
+  Bit 0 selects C and the lower triangular decay matrix. Bit 1
+  re-splits the two transposed dt X terms along time for the carry
+  product. Padded rows have dt zero before this split. Bit 2
+  also splits B and the preceding state for transposed right
+  operands. The number of products remains 52 per worker per
+  32-row chunk. Reusing the available two planes of decay scratch
+  for the transposition adds no L1 allocation. Five tiles per chunk,
+  16 vector pairs per tile and 30 additional operations per pair
+  suggest up to about 7.1 µs extra on the T128 critical worker
+  for bit 0. Estimated 0.08 h, actual 0.04 h including offline
+  tests, 05:02 to 05:04 UTC.
+
+Identity, projection, scan and branch below are relative L2 errors
+at T128, summing squared error over the entire tensor
+before the norm ratio. Identity uses only one nonzero weight per
+output. The first comparison is against FP32 and the second against
+the selected CPU split applied to the same FP32 norm. Decode B1
+and B16 match bit for bit and have one shared error column. Time
+is the sum of individual stage medians, measured in µs.
+
+| K | b | Layer | Identity FP32 | Identity split | Input | Scan | Branch | B1 and B16 branch | T128 µs |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+|—|0|0|0.0000025|0.0000007|0.0002037|0.0003200|0.0002796|0.0002709|360.905|
+|—|0|2|0.0000024|0.0000008|0.0002414|0.0004161|0.0005664|0.0004320|360.288|
+|—|0|32|0.0000025|0.0000006|0.0002345|0.0010842|0.0008620|0.0004628|360.871|
+|16|2|0|0.0002000|0.0000065|0.0001071|0.0003276|0.0002025|0.0001447|365.490|
+|16|2|2|0.0002054|0.0000041|0.0001432|0.0003781|0.0004359|0.0002393|362.142|
+|16|2|32|0.0002160|0.0000043|0.0001740|0.0010454|0.0008074|0.0003135|360.750|
+|16|3|0|0.0001082|0.0000031|0.0000772|0.0002805|0.0001764|0.0000996|366.164|
+|16|3|2|0.0001147|0.0000022|0.0001066|0.0003457|0.0004035|0.0001624|361.507|
+|16|3|32|0.0001241|0.0000036|0.0001244|0.0010126|0.0007707|0.0002673|361.466|
+|16|4|0|0.0000597|0.0000019|0.0000882|0.0002716|0.0001794|0.0001032|362.250|
+|16|4|2|0.0000610|0.0000027|0.0001224|0.0003561|0.0004201|0.0002163|362.061|
+|16|4|32|0.0000662|0.0000050|0.0001304|0.0010625|0.0008037|0.0002734|409.960|
+|8|2|0|0.0001566|0.0000064|0.0000874|0.0003022|0.0001855|0.0001200|365.419|
+|8|2|2|0.0001570|0.0000038|0.0001151|0.0003590|0.0004151|0.0002057|363.105|
+|8|2|32|0.0001633|0.0000034|0.0001357|0.0009818|0.0007616|0.0002289|363.044|
+|8|3|0|0.0000831|0.0000031|0.0000703|0.0002734|0.0001721|0.0000920|369.669|
+|8|3|2|0.0000871|0.0000023|0.0000965|0.0003377|0.0003959|0.0001546|361.783|
+|8|3|32|0.0000923|0.0000036|0.0001084|0.0009859|0.0007493|0.0002307|361.255|
+|8|4|0|0.0000454|0.0000018|0.0000877|0.0002686|0.0001784|0.0001036|362.275|
+|8|4|2|0.0000456|0.0000026|0.0001217|0.0003543|0.0004202|0.0002199|361.204|
+|8|4|32|0.0000491|0.0000049|0.0001286|0.0010526|0.0007964|0.0002565|364.060|
+
+K8 completed in 86.02 s. Tests on 7faa5f8f6d3 showed bitwise
+equality between the two decode batch sizes and all four replicas
+in every case. K8 with b=3 produced the lowest T128 projection
+error in all three layers, including a reduction from 0.0002414
+to 0.0000965 in layer 2. All three T128 branches also improved.
+Its 361.783 µs total for layer 2 costs 1.495 µs more than the
+original high plus low split. The T128 branch still diverged much
+more than the shorter decode sample in layer 32. That suggested
+testing the internal matmuls independently of the input projection.
+
+#### SSD on CPU-generated projections
+
+The 74.03 s `tt.test_scan_face` experiment at a4a54f0df77 fixes the
+input to the CPU FP32 projection, so this isolates the SSD recurrence,
+normalization and readout. The final comparison applies the original
+CPU FP32 output weights to these readouts before comparing to the
+FP32 branch. Mode -1 uses the ordinary SSD interface with those
+projected inputs cast once to BF16. All other modes use the FP32
+interface, wide scan 2, K8 b=3 for the final normalized activation,
+and either zero, one, two or all three extra internal splits selected
+by the mask above. The history columns refer to just the trailing
+three convolution inputs. All snapshots matched the live cache
+exactly. Outputs after 84 traced launches matched the original
+result. Relative L2 errors and isolated trace medians follow.
+
+| Layer | Rows | Mask | Readout | History | State | FP32 post | µs |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+|0|128|0|0.0002534|0.0000000|0.0001007|0.0001532|111.462|
+|0|128|1|0.0001545|0.0000000|0.0001007|0.0000958|97.424|
+|0|128|3|0.0001482|0.0000000|0.0000618|0.0000927|100.740|
+|0|128|7|0.0001075|0.0000000|0.0000618|0.0000648|113.354|
+|0|128|-1|0.0036530|0.0016562|0.0011492|0.0021095|54.907|
+|0|1024|0|0.0003048|0.0000000|0.0001121|0.0001649|595.250|
+|0|1024|1|0.0001947|0.0000000|0.0001121|0.0001056|653.119|
+|0|1024|3|0.0001869|0.0000000|0.0000513|0.0001019|634.060|
+|0|1024|7|0.0001164|0.0000000|0.0000513|0.0000635|727.726|
+|0|1024|-1|0.0039745|0.0016435|0.0012135|0.0020953|346.518|
+|2|128|0|0.0003185|0.0000000|0.0002766|0.0003660|89.682|
+|2|128|1|0.0001998|0.0000000|0.0002766|0.0002267|97.309|
+|2|128|3|0.0001811|0.0000000|0.0001470|0.0002055|100.708|
+|2|128|7|0.0001203|0.0000000|0.0001470|0.0001337|113.293|
+|2|128|-1|0.0037898|0.0016535|0.0026148|0.0039443|55.596|
+|2|1024|0|0.0003490|0.0000000|0.0002264|0.0003786|611.316|
+|2|1024|1|0.0002235|0.0000000|0.0002264|0.0002401|597.466|
+|2|1024|3|0.0002018|0.0000000|0.0001206|0.0002178|632.007|
+|2|1024|7|0.0001272|0.0000000|0.0001206|0.0001344|731.025|
+|2|1024|-1|0.0039665|0.0016401|0.0026629|0.0040060|416.552|
+|32|128|0|0.0009544|0.0000000|0.0001134|0.0007200|107.760|
+|32|128|1|0.0007853|0.0000000|0.0001134|0.0005629|97.133|
+|32|128|3|0.0008309|0.0000000|0.0000663|0.0005478|100.499|
+|32|128|7|0.0003196|0.0000000|0.0000663|0.0002230|112.826|
+|32|128|-1|0.0117349|0.0016845|0.0015655|0.0078819|55.623|
+|32|1024|0|0.0010754|0.0000000|0.0000877|0.0008142|601.949|
+|32|1024|1|0.0008281|0.0000000|0.0000877|0.0006470|597.965|
+|32|1024|3|0.0008216|0.0000000|0.0000503|0.0006065|666.371|
+|32|1024|7|0.0003050|0.0000000|0.0000503|0.0002258|734.456|
+|32|1024|-1|0.0096950|0.0016677|0.0019204|0.0072493|346.784|
+
+Mask 7 yields layer 32 T1024 FP32 post error 0.0002258 compared
+with 0.0008142 for mask 0 and 0.0072493 for the ordinary interface.
+A complete T128 sweep across all 23 Mamba layers would add about
+0.54 ms if every layer incurred the same cost as layer 2, and
+the T1024 cost would increase by about 3 ms at the median across
+probed layers. Each SSD probe was an isolated test. Accuracy and
+speed under the model settings as a whole determine qualification.
