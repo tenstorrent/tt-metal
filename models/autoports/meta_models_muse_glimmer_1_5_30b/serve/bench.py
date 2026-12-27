@@ -9,7 +9,7 @@ point  128 in / 128 out, 1 user, after a warm-up request: mean of --points reque
 text   the same with 128-token pieces of tt-metal's documentation as prompts, instead of random tokens.
 cold   time to first token at 2048, 8192, 32768 (and --long lengths) tokens in, 1 user, nothing cached.
 sweep  --users concurrent requests of each --context tokens of documentation in, 128 out: decode rate while all of them decode;
-       repeated until --sweep-requests are measured (4 above 32768 tokens).
+       repeated until --sweep-requests are measured (at most 4 above 32768 tokens).
 mixed  16 users: 16 - A decode without a pause while the other A places take one new cold 32768-token prompt after the
        other. Per decoding user: tokens/s over the whole time and in the worst 5 s; for the arrivals: first token.
 Prompts are random token ids unless noted, sampling is the server's default recipe, eos is ignored. The JSON also holds the share
@@ -81,7 +81,7 @@ async def sweep(http, a, rng):
     for n in a.context:
         for users in a.users:
             each, total, ttft, t0 = [], [], [], time.perf_counter()
-            for _ in range(max(1, (a.sweep_requests if n <= 32768 else 4) // users)):
+            for _ in range(max(1, (a.sweep_requests if n <= 32768 else min(a.sweep_requests, 4)) // users)):
                 # Everyone keeps decoding until the last one has its 128 tokens, so the window has all users in it.
                 rs = [Reply(0.0) for _ in range(users)]
                 tasks = [asyncio.create_task(complete(http, a.base, new(n, rng), a.sweep_max, r, **RECIPE)) for r in rs]
