@@ -12,7 +12,8 @@ a user who has left, whose rows are still in the ring:
   long    2,085 tokens by prefill, from the middle of a page on
   moved   the user of row 5, behind a snapshot taken at the last place of a page, in another slot; row 5 leaves
 Counted: users' steps at each of the 32 places and from one page to the next, for every group (on the host); window items with 0, 1-15, 16 and 17-31 rows of the current page
-(on the K cores). A zero fails. Control: the wrong build (HY41_KV_STALE=1), which also takes the page's other rows, has to differ in every group."""
+(on the K cores). A zero fails. The plain build has to be worth comparing with: its logits are numbers, every user's best tokens are at least 20 different ones
+(rule for 256 steps, here in 108 to 160; the four who leave after 10 to 27 steps: one in 3 steps), and in at least 3 of 10 steps they are the text's next token. Control: the wrong build (HY41_KV_STALE=1), which also takes the page's other rows, has to differ in every group."""
 import os, sys, time, zlib
 import numpy as np
 
@@ -21,6 +22,7 @@ LEAVE, MOVE = 40, 56  # rows 3, 6, 9 and 12 leave; row 5 moves to slot 12
 JOIN = {44: (3, "short", 37), 48: (6, "middle", 600), 52: (9, "long", 2085)}  # step: slot, group, tokens by prefill
 BUILDS = [("plain", {}), ("page", dict(HY41_STEP16="page")), ("wrong", dict(HY41_STEP16="page", HY41_KV_STALE="1"))]
 NAMES = ("HY41_STEP16", "HY41_KV_STALE", "HY41_KV_HOLD", "HY41_GUESS", "HY41_SLOTS")
+FEW = 20
 GROUPS = ("start", "short", "middle", "long", "moved")
 ok = []
 
@@ -103,6 +105,7 @@ def main():
 
         def run(six, counting):
             out, seen = np.zeros((N, 16), np.uint32), np.zeros(4, np.int64)
+            best.fill(-1)
             for u in range(16):
                 b.snapshot_load(u, u, prompts[u])
                 b.write_pages(u, 0, table[u])
@@ -118,9 +121,13 @@ def main():
                 six.force([texts[x[0]][x[1] : x[1] + 3] if x else [PAD_ID] * 3 for x in now], [x[1] if x else -1 for x in now], list(range(16)), [GREEDY] * 16)
                 six.step()
                 logits = six.read_logits()
+                best[k] = [int(logits[u].argmax()) if now[u] and np.isfinite(logits[u]).all() else -1 for u in range(16)]
                 out[k] = [zlib.crc32(np.ascontiguousarray(logits[u])) if now[u] else 0 for u in range(16)]
             return out, seen + items(six) if counting else seen
 
+        best = np.zeros((N, 16), int)  # of the last run: every user's best token, -1 without one or with logits that are not numbers
+        who = np.array([[x[0] if x else -1 for x in now] for now in todo])
+        nxt = np.array([[texts[x[0]][x[1] + 3] if x else -2 for x in now] for now in todo])
         group = np.array([[x[2] if x else -1 for x in now] for now in todo])
         for name, env in BUILDS:
             for k in NAMES:
@@ -138,6 +145,12 @@ def main():
             check(f"{name}: no wait gave up", not bad, str(bad[:4]) if bad else "")
             if name == "plain":
                 want = x
+                kinds = [len(set(best[who == i].tolist())) for i in range(19)]
+                check("plain: logits are numbers for every user in every step", (best[who >= 0] >= 0).all(), f"{int((best[who >= 0] >= 0).sum())} of {int((who >= 0).sum())}")
+                steps = [int((who == i).sum()) for i in range(19)]
+                check(f"plain: every user has at least {FEW} different best tokens, the four who leave at step {LEAVE} one in 3 steps", all(k >= (FEW if n >= 96 else n / 3) for k, n in zip(kinds, steps)), f"by text {kinds}, of steps {steps}")
+                hits = [float((best == nxt)[who == i].mean()) for i in range(19)]
+                check("plain: at least 3 of 10 best tokens are the text's next one", np.mean((best == nxt)[who >= 0]) >= 0.3, f"{100 * np.mean((best == nxt)[who >= 0]):.1f} %; by text {np.round(hits, 2).tolist()}")
                 again, _ = run(six, False)
                 check("plain: the same logits when it is run again", (again == want).all())
                 continue
