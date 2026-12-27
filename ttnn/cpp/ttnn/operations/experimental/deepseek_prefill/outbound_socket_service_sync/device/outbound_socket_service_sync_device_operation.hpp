@@ -69,6 +69,7 @@ std::vector<ttnn::Tensor> outbound_socket_service_sync(
 ttnn::Tensor outbound_socket_service_sync(
     const tt::tt_metal::D2HStreamService& service,
     const std::optional<ttnn::Tensor>& input = std::nullopt,
-    const std::optional<ttnn::Tensor>& metadata = std::nullopt);
+    const std::optional<ttnn::Tensor>& metadata = std::nullopt,
+    std::optional<uint32_t> ack_layer = std::nullopt);
 
 }  // namespace ttnn::prim
