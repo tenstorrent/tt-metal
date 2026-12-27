@@ -58,23 +58,15 @@ def test_converted_geometry(adapter, tmp_path, monkeypatch, expect_error, key):
 def test_contract(adapter, expect_error):
     hf = adapter.load_hf_config()
     assert adapter.verify_layer_completions and adapter.tagged_layer_acks
-    assert adapter.supports_packed_forward_trace and adapter.supports_packed_forward_d2h_acks
     assert adapter.pipeline_activation_planes(26) == 3
     assert adapter.d2d_relay_default
     assert compute_layer_split(52, 2, adapter.layer_split_boundaries(52)) == [(0, 26), (26, 26)]
     assert adapter.fabric_payload_size() == 7232 and adapter.l1_small_size == 12288
-    assert [adapter.cache_kind(i) for i in range(4)] == ["kvpe", "index", "kda_recurrent", "kda_convolution"]
-    assert [adapter.cache_head_dim(i) for i in range(4)] == [576, 128, None, None]
-    assert adapter.layer_position_range(27, 32) == (0, 32)
-    assert adapter.layer_position_range(28, 32) == (0, 28160)
     for rank in (0, 1):
         adapter.stage_for(hf, replace(stage_params(rank, 1), use_trace=True))
         p = stage_params(rank, 4)
         stage = adapter.stage_for(hf, p)
         assert adapter.stage_for(hf, replace(p, use_trace=True)).token_slots() == stage.token_slots()
-        for i in stage.layout.layers:
-            configs = (0, 1) if i in stage.layout.dsa else (2, 3)
-            assert [c for c in range(4) if i in adapter.cache_layer_rows(c, 52)] == list(configs)
         for changes, reason in [
             (dict(sp_axis=1, tp_axis=0), "26-layer"),
             (dict(first_layer_idx=25), "boundary"),

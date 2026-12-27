@@ -105,7 +105,7 @@ def verify_table(tmp_path, *, users, depth, width=1):
         assert [r["entries"] for r in report if r["rank"] == rank] == [
             users * count * lay.segments(cid) for cid, count in enumerate(STAGE_COUNTS)
         ]
-    return report
+    return table, report
 
 
 def live_table(mesh, stage, state, cfg):

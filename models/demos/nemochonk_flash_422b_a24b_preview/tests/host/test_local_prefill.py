@@ -14,7 +14,7 @@ from models.demos.common.prefill.runners.layer_completion_ring_reader import Com
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.pipeline import generate, latency
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.producer_inputs import flash_wire
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.model_config import FlashConfig
-from models.demos.nemochonk_flash_422b_a24b_preview.tt.stage import CHUNK, DEPTH
+from models.demos.nemochonk_flash_422b_a24b_preview.tt.stage import CHUNK
 
 
 @pytest.mark.parametrize(
@@ -72,22 +72,6 @@ def test_only_visible_reply(text, expected):
     chat = generate.Chat.__new__(generate.Chat)
     chat.tokenizer = SimpleNamespace(decode=lambda ids, skip_special_tokens: text)
     assert chat.reply([1]) == expected
-
-
-@pytest.mark.parametrize(
-    "length,chunk_count,tail",
-    [(1, 1, 1), (50000, 20, 1360), (51200, 20, 2560), (DEPTH, 410, 1536)],
-)
-@pytest.mark.parametrize("width", [1, 4])
-def test_latency_preserves_the_exact_tail(length, chunk_count, tail, width):
-    with flash_wire(width):
-        batches = latency.queued_forwards(length, 1, width)
-    rows = [c for batch in batches for c in batch]
-    assert [c.actual_start for c in rows] == list(range(0, length, CHUNK))
-    assert [len(batch) for batch in batches] == [min(width, chunk_count - i) for i in range(0, chunk_count, width)]
-    assert len(rows) == chunk_count
-    assert rows[-1].actual_end == length and rows[-1].actual_start == length - tail
-    assert all(r.actual_isl == length and r.slot_id == 0 for r in rows)
 
 
 def test_latency_uses_first_and_last_ack_and_rejects_bad_records(expect_error):

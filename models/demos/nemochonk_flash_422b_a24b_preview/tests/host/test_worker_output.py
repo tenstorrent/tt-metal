@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 import ttnn
-from models.demos.common.prefill.adapter import PrefillModelAdapter, get_adapter
+from models.demos.common.prefill.adapter import get_adapter
 from models.demos.common.prefill.runners import migration, prefill_producer
 from models.demos.deepseek_v3_d_p.tt.runners import output_check
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.kv_layout import CONFIGS, KvLayout
@@ -149,15 +149,3 @@ def test_worker_rejects_invalid_live_prefixes(worker, live, expect_error):
     state.live_prefixes = live
     with expect_error(ValueError, "live prefixes"):
         check_worker_padding(state, {15: 51_200}, None, range(26, 52))
-
-
-def test_default_output_hook_keeps_last_kv_layer(monkeypatch, expect_error):
-    kv = SimpleNamespace(storage=SimpleNamespace(shape=(6 * 16,)))
-    calls = []
-    monkeypatch.setattr(output_check, "check_output_finite", lambda *args, **kw: calls.append((args, kw)))
-    PrefillModelAdapter.check_output_finite(
-        None, 1, SimpleNamespace(kvpe=kv), "mesh", cache_num_users=16, slot_extents={}
-    )
-    assert calls == [((1, kv, "mesh"), dict(layer=5, num_layers=6, slot_extents={}))]
-    with expect_error(RuntimeError, "no chunk was served"):
-        output_check.report_output_finite(1, 51, {}, 0, 0, 0.1)

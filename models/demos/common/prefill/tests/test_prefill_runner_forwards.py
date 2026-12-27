@@ -117,6 +117,20 @@ def test_request_id_counts_forwards(loop):
     ]
 
 
+@pytest.mark.parametrize("model", ["glm_5_3", "kimi_k3_1", "mistral_large_4"])
+def test_default_output_hook_keeps_last_kv_layer(model, monkeypatch, expect_error):
+    from models.demos.common.prefill.adapter import get_adapter
+    from models.demos.deepseek_v3_d_p.tt.runners import output_check
+
+    kv = SimpleNamespace(storage=SimpleNamespace(shape=(6 * 16,)))
+    calls = []
+    monkeypatch.setattr(output_check, "check_output_finite", lambda *args, **kw: calls.append((args, kw)))
+    get_adapter(model).check_output_finite(1, SimpleNamespace(kvpe=kv), "mesh", cache_num_users=16, slot_extents={})
+    assert calls == [((1, kv, "mesh"), dict(layer=5, num_layers=6, slot_extents={}))]
+    with expect_error(RuntimeError, "no chunk was served"):
+        output_check.report_output_finite(1, 51, {}, 0, 0, 0.1)
+
+
 def test_request_loop_returns_each_slots_served_extent(loop):
     # What the last rank's output check reads (tt/runners/output_check.py): every slot a real chunk reached, up to its
     # largest end; empty chunk positions of a packed forward reach none.

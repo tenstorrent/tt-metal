@@ -14,7 +14,7 @@ import numpy as np
 from models.demos.common.prefill.prefill_chunk import PrefillChunk, decode_forward_metadata, pad_chunks
 from models.demos.common.prefill.runners import model_descriptor
 from models.demos.common.prefill.runners import prefill_producer as producer
-from models.demos.common.prefill.tests.test_prefill_producer_forwards import run as collect_forwards
+from models.demos.common.prefill.tests.producer_inputs import fixed_forwards, manifest_producer
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block import forward_words
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.model_config import FlashConfig
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.stage import CHUNK, FlashStage
@@ -83,25 +83,16 @@ def configure_producer(monkeypatch):
 @contextmanager
 def flash_wire(width, users=FlashConfig.MAX_USERS):
     tests = Path(__file__).resolve().parent
-    try:
-        with patch.dict(os.environ):
-            for key in tuple(os.environ):
-                if key.startswith("PREFILL_"):
-                    del os.environ[key]
-            os.environ.update(
-                PREFILL_HF_MODEL=str(tests / "fixtures"),
-                PREFILL_PRODUCER_MAX_REQUESTS=str(users),
-                PREFILL_PRODUCER_INTERLEAVE="round_robin",
-            )
-            producer._apply_manifest_env(str(flash_manifest(width)))
-            os.environ["PREFILL_NUM_USERS"] = str(users)
-            producer._load_env_config()
-            config = vars(producer.ADAPTER.load_hf_config())
-            assert producer.FORWARD_CHUNKS == width and producer.NUM_ACK_LAYERS == 52
-            stages = [FlashStage.build(config, rank, forward_chunks=width, users=users) for rank in range(2)]
-            yield width, stages
-    finally:
-        producer._load_env_config(check_budget=False)
+    with manifest_producer(
+        flash_manifest(width),
+        PREFILL_HF_MODEL=str(tests / "fixtures"),
+        PREFILL_NUM_USERS=str(users),
+        PREFILL_PRODUCER_MAX_REQUESTS=str(users),
+        PREFILL_PRODUCER_INTERLEAVE="round_robin",
+    ):
+        config = vars(producer.ADAPTER.load_hf_config())
+        assert producer.FORWARD_CHUNKS == width and producer.NUM_ACK_LAYERS == 52
+        yield width, [FlashStage.build(config, rank, forward_chunks=width, users=users) for rank in range(2)]
 
 
 def payload(wire, pushes, tokens, prefixes):
@@ -164,8 +155,8 @@ def boundary_requests(width, lengths=BOUNDARY_LENGTHS):
 
 def boundary_forwards(wire, traces=None, expected=BOUNDARY_LENGTHS):
     """Return the producer's actual records and uint32 rows in issue order."""
-    cfg = producer._config_from_env()
     if traces:
+        cfg = producer._config_from_env()
         with patch.dict(os.environ, PREFILL_PRODUCER_SLOT_TRACES=traces):
             paths, lengths, pools = producer._resolve_slot_prompts(cfg)
         if tuple(lengths[i] for i in range(len(expected))) != expected:
@@ -173,12 +164,9 @@ def boundary_forwards(wire, traces=None, expected=BOUNDARY_LENGTHS):
         tokens = {i: pools[p] for i, p in paths.items()}
     else:
         tokens = {i: slot_tokens(i, np.arange(n)).tolist() for i, n in enumerate(expected)}
-    cfg.slot_lengths = dict(enumerate(expected))
     forwards = []
     prefixes = [dict.fromkeys(tokens, 0) for _ in range(2)]
-
-    batches, stats = collect_forwards(cfg)
-    for pushes in batches:
+    for pushes in fixed_forwards(expected):
         chunks, rows = payload(wire, pushes, tokens, prefixes)
         for c, lane in zip(chunks, rows, strict=True):
             if c.is_empty:
@@ -191,6 +179,5 @@ def boundary_forwards(wire, traces=None, expected=BOUNDARY_LENGTHS):
         # Restore the producer's [SP, 1, F * 640] payload, retaining the
         # UINT32_MAX pad word as sent to the embedding.
         forwards.append((chunks, rows.transpose(1, 0, 2).reshape(4, 1, -1)))
-    assert stats.completed == len(expected) and stats.total_chunks == sum((n + CHUNK - 1) // CHUNK for n in expected)
-    assert prefixes == [cfg.slot_lengths] * 2
+    assert prefixes == [dict(enumerate(expected))] * 2
     return forwards

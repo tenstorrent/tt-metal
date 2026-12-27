@@ -40,6 +40,9 @@ def test_galaxy_binding(tmp_path, trace, tokens, users):
     shutil.copyfile(pkg / "scripts/galaxy.sh", launcher)
     profile = json.loads((pkg.parent / manifest).read_text())
     assert profile["env"]["PREFILL_NUM_USERS"] == str(SLOTS)
+    if variant:
+        serial = json.loads((pkg.parent / manifest.with_name("mistral_5_flash_4x4.json")).read_text())
+        assert profile["env"] == {**serial["env"], "PREFILL_FORWARD_TOKENS_BUDGET": tokens}
     profile["env"]["PREFILL_NUM_USERS"] = str(users)
     (demos / manifest).write_text(json.dumps(profile))
     binding = topology / f"pipeline_prefill_request_intragalaxy_2rank_4x4.{socket.gethostname()}.yaml"
@@ -87,16 +90,6 @@ def test_galaxy_binding(tmp_path, trace, tokens, users):
     assert env["PREFILL_PP_LAYER_COUNTS"] == "26,26"
     assert env["PREFILL_MANIFEST"] == str(demos / manifest)
     assert {key: env[key] for key in worker} == worker
-
-
-def test_packed_worker_only_changes_the_forward_budget():
-    manifests = Path(__file__).resolve().parents[3] / "deepseek_v3_d_p/tt/runners/manifests"
-    serial = json.loads((manifests / "mistral_5_flash_4x4.json").read_text())["env"]
-    packed = json.loads((manifests / "mistral_5_flash_4x4_packed.json").read_text())["env"]
-    assert packed == {**serial, "PREFILL_FORWARD_TOKENS_BUDGET": "10240"}
-    assert serial["PREFILL_CHUNK_SIZE"] == "2560"
-    assert serial["PREFILL_USE_TRACE"] == "1"
-    assert serial["TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES"] == "0"
 
 
 def test_bad_budget_fails_before_device_discovery(tmp_path):
