@@ -168,9 +168,9 @@ class Decode:
         st, hub, h0, sc, pc, sd = self.st, HUBS, [HUBS[0]], self.strip_cores, PREP, self.sd
         end, off, out = {}, {}, []
 
-        def cb(size, cores, *fmts):
+        def cb(size, cores, *fmts, at=0):  # at: the least address
             size = -(-size // 64) * 64
-            at = max(end.get(c, 0) for c in cores)
+            at = max(at, *(end.get(c, 0) for c in cores))
             end.update({c: at + size for c in cores})
             for f in fmts:
                 off[f.buffer_index] = at
@@ -231,8 +231,11 @@ class Decode:
                 for cores in ([c for c in sd if c in sc], [c for c in sd if c not in sc]):
                     if cores:
                         q32(48, 5 * (1 if self.joint else 4), cores)  # joint: single rows only
-                        if self.joint:  # QU and EACCU
-                            cb(self.joint * 2048, cores, fd(35, ttnn.bfloat16, 2048)), v32(39, 9 * self.joint // 4, cores)
+                        if self.joint:  # QU and EACCU; 16 rows: EACCU lies in ACT_H
+                            cb(self.joint * 2048, cores, fd(35, ttnn.bfloat16, 2048))
+                            if self.rows < 16:
+                                v32(39, 9 * self.joint // 4, cores)
+                                v32(39, 9 * self.joint // 4, cores)
                 off.update(keep)
 
         if self.rows <= 16:
@@ -287,7 +290,15 @@ class Decode:
             rest = [c for c in self.cores if c not in sc]
             pad = lambda size, cores: cb(size, cores, fd(63, ttnn.uint8, 64)) if size and cores else None  # noqa: E731
             hring = lambda i: cb(self.help[i] * 2 * 24 * m, self.helpers[i], fd(57, ttnn.uint8, 64), fd(58, FMT[self.dtypes[1]], m))  # noqa: E731
-            v32(54, -(-n // 8) * 8, sd), v32(50, -(-n // 8), sd), private(), act(2, 208, sc)
+            v32(54, -(-n // 8) * 8, sd), v32(50, -(-n // 8), sd), private()
+            # between the attention's activations and the feed-forward's the SDPA cores keep the sums of joint rows in ACT_H (sdpa_n.cpp)
+            shared = [fd(39, ttnn.float32, 4096)] if self.joint and self.rows == 16 else []
+            assert not shared or 9 * self.joint // 4 * 4096 <= (208 - WIDE * 8) * t16
+            def act_h(k, cores):
+                at = max(end.get(c, 0) for c in cores)
+                for cs, more in (([c for c in cores if c not in sd], []), ([c for c in cores if c in sd], shared)):
+                    cb(k * t16, cs, fd(2, ttnn.bfloat16, t16, td), *more, at=at)
+            act_h(208, sc)
             inner = [c for c in sd if c not in sc]
             if self.rows == 16:  # beside ACT_H's first slices; they need more than smaller batches leave there
                 sdpa(inner)
@@ -296,7 +307,7 @@ class Decode:
                 assert at <= tail
                 pad(tail - at, [c for c in rest if end.get(c, 0) == at])
             keep = dict(off)
-            act(2, 208 - WIDE * 8, rest)
+            act_h(208 - WIDE * 8, rest)
             assert off[2] == tail
             off.update(keep)
             q32(30, 12, pc), prep()

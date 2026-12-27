@@ -56,7 +56,7 @@ constexpr uint32_t R1_S = 50;  // leaders: [NV / 8] tiles of 8 strips of exp sum
 // a unit's rows as one tile (joint()), in buffers of the prep cores' numbers
 constexpr uint32_t QU = 35;     // [SHARE] bf16 of 32 rows, 4 for every 4 rows: q; row v of the 4: rows 8 v .. 8 v + 7
 constexpr uint32_t EU = 40;     // exp(scores), bf16, where E is
-constexpr uint32_t EACCU = 39;  // [9] for every 4 rows, fp32: V sums x 4, dims 0-15 and dims 16-31 apart, and exp sums
+constexpr uint32_t EACCU = 39;  // [9] for every 4 rows, fp32: V sums x 4, dims 0-15 and dims 16-31 apart, and exp sums; in ACT_H with 16 rows
 constexpr uint32_t T_TAIL = 56;  // the new row is in the tail block
 constexpr uint32_t PT = 55;  // this core's page-table entries: [NV][PT_W]; 32 rows: then [NV][16] of the sliding-window layers
 constexpr uint32_t TAP = 43;     // stream cores: [5][8 tiles] bf16: the residual after the drafter's target layers (TAPS)

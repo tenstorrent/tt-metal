@@ -100,6 +100,8 @@ void kernel_main() {
                         in &= ready(d::F_Q + i, n);
                     }
                     const bool joint = d::joint(global, q, e);
+                    // the attention's activations are in: until all of its output is out ACT_H's place is free for EACCU
+                    in &= !joint || ready(d::F_COL, (gathers + 3 * l + 1) * d::STREAMS);
                     if (in && cb_pages_reservable_at_back(d::T_Q, 1) && (!joint || cb_pages_reservable_at_back(d::QU, d::SHARE))) {
                         if (joint) {
                             tile_of_rows(q, e);

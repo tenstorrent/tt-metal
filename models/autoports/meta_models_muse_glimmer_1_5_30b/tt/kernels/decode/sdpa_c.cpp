@@ -170,6 +170,17 @@ void attend(uint32_t l, uint32_t u0, uint32_t u1, uint32_t C, uint32_t nb, uint3
         cb_pop_front(d::KRING, m * UNITS);
     }
 }
+// EACCU may lie in a larger buffer: the sums of the s-th 4 rows are always at its s-th place, not where the CB's pointers have got to
+FORCE_INLINE void sums_at(uint32_t s) {
+    UNPACK(({
+        LocalCBInterface& c = get_local_cb_interface(d::EACCU);
+        c.fifo_rd_ptr = c.fifo_limit - c.fifo_size + 9 * s * c.fifo_page_size;
+    }));
+    PACK(({
+        LocalCBInterface& c = get_local_cb_interface(d::EACCU);
+        c.fifo_wr_ptr = c.fifo_limit - c.fifo_size + 9 * s * c.fifo_page_size;
+    }));
+}
 // The same for the rows u0 .. u1 - 1 of a group, 4 at once (attend_unit.hpp), all of them on each chunk. Every row runs over all blocks: beyond
 // its own tokens e is 0.
 void attend_unit(uint32_t l, uint32_t u0, uint32_t u1, uint32_t C, uint32_t nb, uint32_t hi) {
@@ -180,6 +191,7 @@ void attend_unit(uint32_t l, uint32_t u0, uint32_t u1, uint32_t C, uint32_t nb, 
         for (uint32_t u = u0; u < u1; u += d::UNIT) {
             const uint32_t r = u1 - u < d::UNIT ? u1 - u : d::UNIT;
             const bool half = r <= 2;
+            sums_at((u - u0) / d::UNIT);
             cb_reserve_back(d::EU, 4 * MAXB);
             reconfig_full_operand<SrcOrder::Reverse>(d::QU, d::KV);
             pack_to(d::EU);
