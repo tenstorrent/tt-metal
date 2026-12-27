@@ -1,4 +1,4 @@
-Current item — validate overlapping router and paired KV schedules before integrated replay | 2026-12-27T06:50:40Z | Next — time all batches then choose KV precision from KL, latency and byte cost | B1 32768 DRAM 57.72%
+Current item — integrate measured decode savings and validate first-layer folding | 2026-12-27T06:57:50Z | Next — combine SSD, expert and attention precision, check speed and replay | B1 32768 DRAM 59.45%
 
 ## Release gates
 
@@ -22,9 +22,9 @@ Codex CLI 0.175.0, gpt-6.3-astra. Base stack tenstorrent/agentic-models@19d964d7
 
 <!-- cost begin -->
 
-### Accounting through 2026-12-27 05:00:15 UTC
+### Accounting through 2026-12-27 06:57:50 UTC
 
-$1,191.3212 API-equivalent · 2,289,466,062 tokens
+$1,331.5085 API-equivalent · 2,552,523,747 tokens
 
 Elapsed hours are budget time, with concurrent work charged once. The work item is the status at the time of the usage sample. Its totals include parallel agents. Input includes cache hits and writes. A device replay may finish during a later item. The work log records estimates and measurements by experiment. This table comes from `python bringup/run_cost.py` in the checkout root.
 
@@ -300,8 +300,38 @@ Elapsed hours are budget time, with concurrent work charged once. The work item 
 | share prompt expert transfers between high and low operands | 11696874 | 11596304 | 0 | 21799 | 11718673 | 6.3150 | 0.0644 |
 | measure cumulative precision through 1M, verify traffic on paired hops | 13667259 | 13595460 | 0 | 23446 | 13690705 | 6.9504 | 0.0507 |
 | trace high KL rows with independent FP32 state at each layer | 13682632 | 13525738 | 0 | 28545 | 13711177 | 7.8072 | 0.0720 |
-| reduce gate projection rounding in groups of eight | 17593006 | 17509389 | 0 | 28923 | 17621929 | 8.8296 | 0.1420 |
-| Total (elapsed) | 2285675356 | 2269236388 | 0 | 3790706 | 2289466062 | 1191.3212 | 27.3389 |
+| reduce gate projection rounding in groups of eight | 17593006 | 17509389 | 0 | 28923 | 17621929 | 8.8296 | 0.1421 |
+| test K8 and compensated attention, cross-check individual KL outliers | 20573423 | 20490553 | 0 | 25716 | 20599139 | 9.8878 | 0.1631 |
+| isolate layer 12 attention error against exact full histories | 10830988 | 10677459 | 0 | 17091 | 10848079 | 6.1829 | 0.0725 |
+| combined K8 split and paired gates with measured DRAM margin | 3312750 | 3268563 | 0 | 10351 | 3323101 | 2.0750 | 0.0227 |
+| profile the full K8 schedule against decode and prefill floors | 6097535 | 6042404 | 0 | 12472 | 6110007 | 3.3569 | 0.0362 |
+| count physical low key traffic on mixed served steps | 1690598 | 1678724 | 0 | 2585 | 1693183 | 0.8699 | 0.0170 |
+| overlap prompt expert input transfers with the preceding projection | 3064239 | 3050445 | 0 | 7428 | 3071667 | 1.6277 | 0.0280 |
+| measure paired expert staging and split cache effects | 7616627 | 7570789 | 0 | 15834 | 7632461 | 4.0284 | 0.0818 |
+| integrated scan alignment and extended K for six attention layers | 3775322 | 3758783 | 0 | 6432 | 3781754 | 1.8931 | 0.0288 |
+| improve expert routing coefficients at fixed storage | 4954722 | 4909004 | 0 | 14520 | 4969242 | 2.9101 | 0.0552 |
+| issue only active expert faces during decode | 2697005 | 2683037 | 0 | 3961 | 2700966 | 1.3434 | 0.0305 |
+| profile full correction overhead and pilot native expert tiles | 21150816 | 21027871 | 0 | 38563 | 21189379 | 10.9372 | 0.1004 |
+| overlap gate arithmetic with B1 activation reads | 2297831 | 2285456 | 0 | 2830 | 2300661 | 1.1264 | 0.0169 |
+| test full 1048576 trajectory with split Q and K and aligned SSD | 7639656 | 7432140 | 0 | 7912 | 7647568 | 4.9495 | 0.0807 |
+| compare 16-row projection descriptors along the full sampled trajectory | 18810755 | 18664255 | 0 | 25202 | 18835957 | 9.6458 | 0.0959 |
+| localize long-context outliers in full FP32 histories during the 1M comparison | 10345711 | 10277398 | 0 | 18436 | 10364147 | 5.3949 | 0.0520 |
+| fold the input-only projection into the full vocabulary embedding | 5780923 | 5702508 | 0 | 11512 | 5792435 | 3.3688 | 0.0577 |
+| direct embedding reads in the first fused decode layer and prompt SSD scan | 1428035 | 1410084 | 0 | 6358 | 1434393 | 0.9620 | 0.0269 |
+| validate direct folded input and inspect maximum-context accuracy | 9596047 | 9523803 | 0 | 14897 | 9610944 | 4.9834 | 0.0397 |
+| identify inherited and local attention errors with the full 32K fp32 history | 13602035 | 13438710 | 0 | 25536 | 13627571 | 7.7035 | 0.0644 |
+| paired weight planes in the prefill projection programs | 14666221 | 14559471 | 0 | 28309 | 14694530 | 7.8101 | 0.0580 |
+| correct the B1 router activation queue after a stalled overlap probe | 5724177 | 5699721 | 0 | 8595 | 5732772 | 2.8193 | 0.0286 |
+| account for low V and test the full attention cache | 7827345 | 7710695 | 0 | 14470 | 7841815 | 4.5963 | 0.0463 |
+| measure shared versus independent 128-row expert packing at full precision | 9702173 | 9647157 | 0 | 16939 | 9719112 | 4.9766 | 0.0663 |
+| bound the remaining expert arithmetic errors before more device changes | 10178809 | 10133610 | 0 | 10254 | 10189063 | 4.8252 | 0.0612 |
+| pilot lossless paired input weights in the earliest prefill experts | 14308959 | 14200646 | 0 | 22937 | 14331896 | 7.4642 | 0.1238 |
+| bound first-layer lookup transfers and test a full prompt history | 6748960 | 6676431 | 0 | 19652 | 6768612 | 4.0369 | 0.0748 |
+| measure paired block-floating input weights for early experts | 2162513 | 2144556 | 0 | 5304 | 2167817 | 1.2136 | 0.0225 |
+| trace sensitive attention sources against complete FP32 histories | 17566218 | 17318979 | 0 | 24914 | 17591132 | 9.9021 | 0.2280 |
+| reuse diagnostic descriptors and validate 32K history | 6936694 | 6858609 | 0 | 8869 | 6945563 | 3.7229 | 0.0602 |
+| validate overlapping router and paired KV schedules before integrated replay | 11529182 | 11473862 | 0 | 13537 | 11542719 | 5.5736 | 0.1194 |
+| Total (elapsed) | 2548291625 | 2529552111 | 0 | 4232122 | 2552523747 | 1331.5085 | 29.2985 |
 
 <!-- cost end -->
 
@@ -1928,3 +1958,6 @@ Rerun the K8 model on 16 unfiltered positions in layers 1,22,38,47. Predicted RM
 * 4052874b1ec .017 h through commit. Reuse descriptors on all observed operations by trace key. Before replay, check layer coverage, final output identity and one op per decode layer plus optional vocabulary. The full history is queued before deciding whether to repeat the 1M operation capture. The 23 initial recurrent state files of the aborted capture suffice for an isolated carry experiment.
 * e31a67d400b .024 h. At layer 5 and 1M prefix, new last-chunk attention 161.637/150.576/150.381 ms for 4-bit query by 5-bit key with all four products, a rounded high-plus-low query for the low-key product and the latter variant with three query bits. Post relative errors .00022204/.00022214/.00022348. SDPA joins and across-width checks including T128 all passed. Rounded four-bit saves 11.061 ms at last chunk, estimated ~34 s at full length. Keep for trial. Before the V pilot, four full-width K,V parts at 32K add 16.38 µs/chip/layer vs three on B1, 262.14 µs on unrestricted B16. Probe costs at 32K for both and the effect of splitting reads between RISCs (.04 h planned). At T1024 and maximum prefix the original and peer-transfer schedules issue 69.79/39.73 GB/rank with four components. The potential saving at peak is 58.7 ms before exchange, allow .04 h to measure. Verify every join bit-for-bit.
 * 83e9cb56464 .0144 h, fixed pipeline. At isolated B1 L1,3,22 all six overlap choices agree with the original and on all ranks, no changes to the top-six set vs FP32. Arithmetic error on those rows 50.0/83.1/163.4 ppm. Times in µs at 32 rows 152.32/152.11/152.66, 16 rows 145.63/145.85/146.04. At 16 with 12-tile prefetch 137.86/136.66/137.01. Average saving over no prefetch 8.66 µs per layer or .199 ms/step. Prefer pipeline 2. Verify end-to-end equivalence while also varying the height of dense operands, .15 h board budget for remaining width tests.
+* aa6c74bae36 .0358 h. All V planes at T1024 reduced L12/19 post errors from .001177/.000732 to .000647/.000529 with four QK products. L5 .00022204→.00021974. At 1048576 on L5 with low V the rounded option is slower, 195.31 vs 185.53 ms and post .00021987. Keep all four products for this trial. Value reads via second RISC 186.12/283.61/185.74 ms in the paired writer/reader/writer test. Split K,V + four products cost ~73 s over six layers for a full prompt vs split K and four products. Compare peer transfer with both variants.
+* 672814df8dc .015 h. Three bits on the activation high grid improves matched-row T1024 branch error (74.0/98.8/150.2 ppm at L1/3/22), but one additional L3 routing mismatch over 1024 rows and B1 96.3/97.3/136.6 ppm. Retain four bits. The 3-bit setting does not reduce weight traffic.
+* 5fb083873a1 .0717 h, 065239. Real prefill, no folding, two K terms on all six, four candidate schedules and control, all matched 13 traced steps plus the last logits and sampled IDs of 96 queued steps. B1 4096 persistent 5557.55→5354.11 µs, 32768 6004.87→5801.35, B16 4096 25470.85→25163.51, 32768 28099.55→27821.72. At B1 32768 the start position and instantiated storage give 1765908480 bytes/rank or 3.44904 ms, 59.452% against the 96-step time. Same calculation at the median of the individual calls (5816.13 µs) gives 59.30%. The earlier 57.72% timing had single K with a different read count. Choose mask 7 for all three families, and 16-row expert operands. Further B1/2/4/6/8 checks with the paired V cache and B1 gate prefetch in the queue.

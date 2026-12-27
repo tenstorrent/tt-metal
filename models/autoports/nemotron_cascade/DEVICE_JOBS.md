@@ -1,6 +1,6 @@
 # Device jobs
 
-426 completed wrappers, 67 nonzero exits, 7 reset notices, 26.4874 h inside the job command.
+468 completed wrappers, 74 nonzero exits, 10 reset notices, 28.3661 h inside the job command.
 
 Each UTC stamp and commit identify the archived snapshot. Times include loading, compilation, testing and subprocess teardown. Queue waits, archiving and the recovery period after an unclean exit are outside this interval. The work-item hours in [REPORT.md](REPORT.md) include concurrent CPU and device work, so these hours must not be added to them.
 
@@ -436,4 +436,46 @@ The exit code is the command status before the runner checks for forced engine t
 | 20261227-044509 | cd7170ac885 | tt.test_wide_expert | 0.00667 | 1 | — |
 | 20261227-044533 | 9a83da2e651 | tt.test_gate_scores | 0.00722 | 0 | — |
 | 20261227-044559 | bb7772f6831 | shell wrapper | 0.21395 | 1 | — |
-| 20261227-045850 | a2ffd30a2af | tt.test_face_split | — | — | — |
+| 20261227-045850 | a2ffd30a2af | tt.test_face_split | 0.03167 | 0 | — |
+| 20261227-050045 | 967256a833b | tt.test_attention_precision | 0.01917 | 0 | — |
+| 20261227-050154 | 983f03c3b35 | tt.test_wide_expert | 0.01834 | 0 | — |
+| 20261227-050300 | 281f2cbc966 | tt.test_tp_alignment | 0.00750 | 0 | — |
+| 20261227-050328 | bb7772f6831 | tt.max_suffix | 0.08587 | 0 | — |
+| 20261227-050837 | 7faa5f8f6d3 | tt.test_face_split | 0.02389 | 0 | — |
+| 20261227-051004 | 898e64a031f | tt.test_prompt_links | 0.01306 | 0 | — |
+| 20261227-051051 | 64f0b24aa2f | tt.test_gate_scores | 0.00834 | 0 | — |
+| 20261227-051121 | 844b32ebbd6 | tt.test_attention_precision | 0.04445 | 0 | — |
+| 20261227-051402 | f4ae88f323a | shell wrapper | 0.05474 | 1 | — |
+| 20261227-051719 | a4a54f0df77 | tt.test_scan_face | 0.02056 | 0 | — |
+| 20261227-051834 | bb7772f6831 | tt.max_suffix | 0.08391 | 0 | — |
+| 20261227-052336 | 64f0b24aa2f | tt.test_wide_expert | 0.01806 | 0 | — |
+| 20261227-052441 | f6275a5155d | shell wrapper | 0.05251 | 0 | — |
+| 20261227-052751 | cddc2024ed9 | tt.context_sweep | 0.06696 | 0 | — |
+| 20261227-053152 | 1c1c7332195 | tt.test_prompt_links | 0.00639 | 0 | — |
+| 20261227-053216 | e458f01a029 | tt.test_attention_precision | 0.01889 | 0 | — |
+| 20261227-053324 | 9411711cd91 | tt.test_wide_expert | 0.04223 | 0 | — |
+| 20261227-053556 | 5d6dc37f56d | shell wrapper | 0.05112 | 0 | — |
+| 20261227-053901 | 06dda5a8eee | tt.test_scan_face | 0.03334 | 0 | — |
+| 20261227-054101 | 80ed7a4eafb | tt.test_wide_expert | 0.01779 | 0 | — |
+| 20261227-054205 | 4000371cfda | tt.test_wide_expert | 0.01472 | 1 | — |
+| 20261227-054259 | d2c5f5b6238 | tt.test_attention_precision | 0.01945 | 0 | — |
+| 20261227-054409 | a47b1cb6139 | tt.test_prompt_links | 0.00695 | 0 | — |
+| 20261227-054435 | 274856acfe3 | tt.test_wide_schedule | 0.01695 | 0 | — |
+| 20261227-054536 | ce154dd3d8d | tt.test_attention_precision | 0.01473 | 0 | — |
+| 20261227-054629 | 5d6dc37f56d | shell wrapper | 0.24450 | 1 | — |
+| 20261227-060110 | 87488522d3f | tt.test_tp_alignment | 0.01306 | 0 | — |
+| 20261227-060157 | 80ed7a4eafb | tt.test_wide_expert | 0.01917 | 0 | — |
+| 20261227-060307 | 44b5207a971 | tt.test_wide_expert | 0.12634 | -9 | reset notice |
+| 20261227-061225 | 7c64c83d232 | tt.test_rows_joint | 0.06307 | 1 | — |
+| 20261227-061613 | cf89e8255c1 | tt.test_attention_precision | 0.03917 | 0 | — |
+| 20261227-061834 | ce7c05e7c2c | tt.test_wide_schedule | 0.01806 | 0 | — |
+| 20261227-061939 | e8cce12f3ea | tt.test_attention_precision | 0.03501 | 0 | — |
+| 20261227-062146 | 1f6b57a43d9 | tt.test_scan_face | 0.03223 | 0 | — |
+| 20261227-062342 | 63587776c45 | shell wrapper | 0.09223 | -9 | reset notice |
+| 20261227-063057 | 5d6dc37f56d | tt.max_suffix | 0.24309 | -6 | reset notice |
+| 20261227-064716 | e31a67d400b | tt.test_attention_precision | 0.02417 | 0 | — |
+| 20261227-064843 | 83e9cb56464 | tt.test_wide_expert | 0.01445 | 0 | — |
+| 20261227-064935 | aa6c74bae36 | tt.test_attention_precision | 0.03584 | 0 | — |
+| 20261227-065144 | 672814df8dc | tt.test_wide_expert | 0.01500 | 0 | — |
+| 20261227-065239 | 5fb083873a1 | tt.test_rows_joint | 0.07168 | 0 | — |
+| 20261227-065657 | 4ab5657b06c | tt.test_wide_expert | — | — | — |
