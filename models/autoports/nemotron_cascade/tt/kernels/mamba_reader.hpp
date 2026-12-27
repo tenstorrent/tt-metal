@@ -80,6 +80,12 @@ inline void mixer(uint32_t core, bool load_state = true, bool load_history = tru
         cb_reserve_back(12, 3);
         for (uint32_t j = 0; j < mamba_users; ++j) {
             for (uint32_t t = 0; t < 3; ++t) {
+#ifdef MAMBA_WIDE
+                const uint32_t src = buf + 128 + j * 384 + t * 128;
+                const uint32_t dst = get_write_ptr(12) + t * 4096 + j * 64;
+                noc_async_read(get_noc_addr(src), dst, 64);
+                noc_async_read(get_noc_addr(src + 64), dst + 1024, 64);
+#else
                 const uint32_t src = buf + 128 + j * 192 + t * 64;
                 const uint32_t dst = get_write_ptr(12) + t * 2048 + j * 32;
 #if (MAMBA_PROBE & 32768) && BATCH_SIZE == 16
@@ -95,6 +101,7 @@ inline void mixer(uint32_t core, bool load_state = true, bool load_history = tru
 #else
                 noc_async_read(get_noc_addr(src), dst, 32);
                 noc_async_read(get_noc_addr(src + 32), dst + 512, 32);
+#endif
 #endif
             }
         }

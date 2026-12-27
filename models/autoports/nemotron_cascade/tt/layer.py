@@ -472,6 +472,17 @@ def run(
         specs[61] = (1, ttnn.bfloat16)
         for idx, n in {4: 2, 8: 1, 11: 4, 12: 3, 14: 1, 15: 1, 18: 10, 20: 1, 21: 42, 24: 2, 28: 1}.items():
             specs[idx] = (n, ttnn.float32)
+        window = int(os.getenv("CASCADE_WIDE_WINDOW", "0")) if batch == 16 else 0
+        if window not in range(32) or (window & 1 and fast != 3):
+            raise ValueError("Wide B16 window 0..31, requiring wide state 3 for in-place updates")
+        if window & 1:
+            cutoff = int(os.getenv("CASCADE_WIDE_OWNER", "40"))
+            if cutoff not in range(8, 57, 8):
+                raise ValueError("Expected wide owner cutoff in 8..56, divisible by 8")
+            mamba_probe |= (3 << 16) | (6 << 24) | ((cutoff // 8) << 27)
+            specs[11] = (24, ttnn.float32)
+        if window & 16:
+            mamba_probe |= 32
     alias_state = mode == "MAMBA" and batch == 16 and bool(mamba_probe and mamba_probe & (7 << 24))
     if alias_state:
         # Each CB10 tile is loaded once. Packing CB11 writes the same
@@ -704,6 +715,8 @@ def run(
             defines.extend([("FACE_SPLIT_BITS", str(bits)), ("FACE_SPLIT_K", str(face_k()))])
     if wide_mamba:
         defines.append(("MAMBA_WIDE", "1"))
+        if window:
+            defines.append(("WIDE_WINDOW", str(window)))
     if precise_router:
         defines.append(("ROUTER_LO", "1"))
     if mode == "MOE" and up.shape[-2] == 5376:

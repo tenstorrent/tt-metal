@@ -33,7 +33,7 @@ def check(got, expected):
         torch.testing.assert_close(actual, ref, atol=0, rtol=0)
 
 
-def decode(mesh, pool, batch, layer, x):
+def decode(mesh, pool, batch, layer, x, windows):
     ring = Collective(mesh, batch, pool)
     steps = []
     for pos in range(8):
@@ -42,6 +42,8 @@ def decode(mesh, pool, batch, layer, x):
         labels = torch.full((16, 2), -1, dtype=torch.int32)
         labels[:batch, 0] = torch.arange(batch).roll(3)
         labels[:batch, 1] = pos
+        if windows and pos in (3, 5):
+            labels[1 : batch : 3 if pos == 3 else 5] = -1
         steps.append((upload(mesh, rows, dtype=ttnn.float32), metadata(mesh, labels)))
     y = upload(mesh, torch.zeros(32, 2688), dtype=ttnn.float32)
 
@@ -53,9 +55,14 @@ def decode(mesh, pool, batch, layer, x):
         launch(6)
         launch(7)
 
-    for speed in range(4):
-        with patch.dict(os.environ, CASCADE_WIDE_STATE=str(speed)):
-            print("decode", batch, "state", speed, flush=True)
+    for speed in windows or range(4):
+        env = (
+            dict(CASCADE_WIDE_STATE="3", CASCADE_WIDE_WINDOW=str(speed))
+            if windows
+            else dict(CASCADE_WIDE_STATE=str(speed), CASCADE_WIDE_WINDOW="0")
+        )
+        with patch.dict(os.environ, **env):
+            print("decode", batch, "window" if windows else "state", speed, flush=True)
             outputs = []
             for pos in range(8):
                 launch(pos)
@@ -126,7 +133,7 @@ def exercise(mesh, args):
     assert layer["aux"][2].dtype == ttnn.float32
     if not args.prompt_only:
         for b in args.batch:
-            decode(mesh, pool, b, layer, x)
+            decode(mesh, pool, b, layer, x, args.windows)
     if not args.decode_only:
         for n in args.length:
             prompt(mesh, pool, n, layer, x)
@@ -140,7 +147,12 @@ if __name__ == "__main__":
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--prompt-only", action="store_true")
     group.add_argument("--decode-only", action="store_true")
+    parser.add_argument("--windows", type=int, nargs="+")
     args = parser.parse_args()
+    if args.windows and (
+        args.batch != [16] or args.windows[0] != 0 or args.windows.count(0) != 1 or not args.decode_only
+    ):
+        parser.error("Window trials require --batch 16 --decode-only and one initial control 0")
     torch.set_num_threads(2)
     torch.manual_seed(1243)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
