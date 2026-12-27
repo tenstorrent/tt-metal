@@ -9,6 +9,9 @@
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "api/compute/eltwise_unary/exp.h"
+#ifdef MAMBA_WIDE
+#include "api/compute/eltwise_unary/fill.h"
+#endif
 #include "api/compute/eltwise_unary/rsqrt.h"
 #include "api/compute/eltwise_unary/softplus.h"
 #include "api/compute/pack.h"
@@ -18,6 +21,20 @@
 
 #if defined(TRISC_MATH)
 namespace ckernel::sfpu {
+#ifdef MAMBA_WIDE
+// Split a normalized mixer row for the BF16 FPU input.
+template <int iterations>
+inline void split_mamba_row() {
+#pragma GCC unroll 2
+    for (int i = 0; i < iterations; ++i) {
+        const sfpi::vFloat x = sfpi::dst_reg[0];
+        const sfpi::vFloat hi = sfpi::convert<sfpi::vFloat16b>(x, sfpi::RoundMode::Nearest);
+        sfpi::dst_reg[0] = hi;
+        sfpi::dst_reg[32] = x - hi;
+        sfpi::dst_reg++;
+    }
+}
+#endif
 // Reduce the number of SFPU dispatches in the grouped RMS accumulation.
 // Tile 0 carries the sum and tile 1 the next input.
 template <int iterations>
@@ -192,6 +209,10 @@ inline void conv(uint32_t core) {
     }
     copy_init(12);
     for (uint32_t t = 0; t < 4; ++t) {
+#ifdef MAMBA_WIDE
+        copy_from(t < 3 ? 12 : 4, t < 3 ? t : 1, 1);
+        copy_from(13, t, 2);
+#else
         if (t < 3) {
             copy_tile(12, t, 1);
         } else {
@@ -202,6 +223,7 @@ inline void conv(uint32_t core) {
 #endif
         }
         copy_tile(13, t, 2);
+#endif
         mul_weight();
         add_binary_tile_init();
         add_binary_tile<ckernel::DstRoundingMode::Default, true, bands>(0, 1, 0, vectors);
@@ -316,6 +338,22 @@ inline void step(uint32_t core, uint32_t user) {
         tile_regs_acquire();
         copy_from(10, i, 0);
 #if defined(MAMBA_PROBE) && (MAMBA_PROBE & 1)
+#ifdef MAMBA_WIDE
+        // Ordinary FPU row broadcasts can truncate FP32. Keep all
+        // operands in Dst and form the three broadcasts in SFPU.
+        fill_tile_init();
+        fill_tile(1, 0.0f);
+        fill_tile(2, 0.0f);
+        fill_tile(3, 0.0f);
+        copy_from(18, 0, 4);
+        sfpu_bcast_col_init();
+        sfpu_add_bcast_col(1, 4);
+        copy_tile(18, 2 + i, 4);
+        sfpu_bcast_row_init();
+        sfpu_add_bcast_row(2, 4);
+        copy_tile(18, 6 + i, 4);
+        sfpu_add_bcast_row(3, 4);
+#else
         reconfig_data_format_srca(18);
         unary_bcast_init<BroadcastType::COL>(18);
         unary_bcast<BroadcastType::COL>(18, 0, 1);
@@ -324,6 +362,7 @@ inline void step(uint32_t core, uint32_t user) {
         unary_bcast<BroadcastType::ROW>(18, 2 + i, 2);
         unary_bcast<BroadcastType::ROW>(18, 6 + i, 3);
         unary_bcast_uninit<BroadcastType::ROW>(18);
+#endif
         binop_with_scalar_tile_init();
         MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, true, cascade_state_terms, (8), 0, VectorMode::RC, dt, decay));
 #if !(MAMBA_PROBE & (1 << 23))
@@ -406,10 +445,25 @@ inline void group_norm(uint32_t core) {
     rsqrt_tile_init();
     rsqrt_tile(0, VectorMode::C);
     copy_tile(21, core, 1);
+#ifdef MAMBA_WIDE
+    copy_from(13, 5, 2);
+#else
     copy_tile(13, 5, 2);
+#endif
     sfpu_bcast_col_init();
     sfpu_mul_bcast_col(1, 0, vectors);
     mul_weight();
+#ifdef MAMBA_WIDE
+    MATH(SFPU_UNARY_CALL(DST_SYNC_MODE, true, split_mamba_row, (bands), 1, vectors));
+    tile_regs_commit();
+    cb_reserve_back(27, 2);
+    tile_regs_wait();
+    pack_reconfig_data_format(27);
+    pack_tile(1, 27);
+    pack_tile(2, 27);
+    tile_regs_release();
+    cb_push_back(27, 2);
+#else
     tile_regs_commit();
     cb_reserve_back(27, 1);
     tile_regs_wait();
@@ -417,6 +471,7 @@ inline void group_norm(uint32_t core) {
     pack_tile(1, 27);
     tile_regs_release();
     cb_push_back(27, 1);
+#endif
 }
 }  // namespace cascade_ssm
 

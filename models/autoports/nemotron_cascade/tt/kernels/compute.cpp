@@ -51,6 +51,9 @@ constexpr int active_iterations = 8;
 constexpr auto active_rows = VectorMode::RC;
 #endif
 
+#ifdef MAMBA_WIDE
+#define ROUTER_LO 1
+#endif
 #if defined(ROUTER_LO) && defined(TRISC_MATH)
 namespace ckernel::sfpu {
 template <int bands>
@@ -311,7 +314,16 @@ inline void normalize(uint32_t core) {
 
 template <uint32_t weight_cb = 3>
 inline void project(uint32_t input, uint32_t kt) {
+#ifdef MAMBA_WIDE
+    const uint32_t low = input == 2 ? 60 : input;
+    const uint32_t offset = input == 2 ? 0 : kt;
+    if (input == 2) {
+        cb_wait_front(60, kt);
+    }
+    cb_wait_front(input, kt + offset);
+#else
     cb_wait_front(input, kt);
+#endif
     reconfig_data_format<SrcOrder::Reverse>(input, weight_cb);
     pack_reconfig_data_format(6);
     matmul_init(input, weight_cb);
@@ -325,6 +337,9 @@ inline void project(uint32_t input, uint32_t kt) {
         cb_wait_front(weights, 4);
         for (uint32_t j = 0; j < 4; j++) {
             matmul_tiles(input, weights, k + j, j, 0);
+#ifdef MAMBA_WIDE
+            matmul_tiles(low, weights, k + j + offset, j, 0);
+#endif
         }
         cb_pop_front(weights, 4);
     }
@@ -334,6 +349,15 @@ inline void project(uint32_t input, uint32_t kt) {
     static_assert(LOGIT_CENTER == 20 || LOGIT_CENTER == 24);
     binop_with_scalar_tile_init();
     sub_unary_tile<true, active_iterations>(0, LOGIT_CENTER == 20 ? 0x41a00000u : 0x41c00000u, active_rows);
+#endif
+#ifdef MAMBA_WIDE
+    if (input == 2) {
+        cascade_ssm::output(8);
+        cb_pop_front(60, kt);
+        cb_pop_front(input, kt);
+        return;
+    }
+    cb_pop_front(input, kt);
 #endif
 #if defined(TP_FP32) && defined(TP_REDUCE)
     if (input == 5) {

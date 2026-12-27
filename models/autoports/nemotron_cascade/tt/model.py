@@ -60,7 +60,13 @@ def load_layer(mesh, weights, index, kind, capacity):
         for cb in (10, 19, 25):
             modes[cb] = ttnn.UnpackToDestMode.UnpackToDestFp32
         up = mamba.pack_in(w)
-        args.update(mode="MAMBA", width=81, aux=mamba.prepare(mesh, w, capacity), extra_cbs=mamba.cbs(), modes=modes)
+        args.update(
+            mode="MAMBA",
+            width=81,
+            aux=mamba.prepare(mesh, w, capacity, high_precision=mamba.wide(index)),
+            extra_cbs=mamba.cbs(),
+            modes=modes,
+        )
         down = w["out_proj.weight"]
     else:
         assert kind == "*"

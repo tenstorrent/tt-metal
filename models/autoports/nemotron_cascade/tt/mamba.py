@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """TP4 sharding and circular buffers for the Mamba-2 decode mixer."""
 
+import os
+
 import torch
 
 
@@ -44,7 +46,17 @@ def _constants(state_dict):
     return coeff, dt
 
 
-def prepare(mesh, state_dict, batch_capacity):
+def wide(index):
+    """Select the full-precision history and mixer for specified Mamba layers."""
+    policy = os.getenv("CASCADE_WIDE_MAMBA", "")
+    if not policy:
+        return False
+    if policy == "all":
+        return True
+    return index in {int(i) for i in policy.split(",")}
+
+
+def prepare(mesh, state_dict, batch_capacity, *, high_precision=False):
     import ttnn
 
     def upload(data, width):
@@ -58,6 +70,8 @@ def prepare(mesh, state_dict, batch_capacity):
 
     coeff, dt = _constants(state_dict)
     # Slot zero is immutable. Reset by reading from zero and writing to slot+1.
-    history = torch.zeros((4, batch_capacity + 1, 48, 3 * 32), dtype=torch.bfloat16)
+    history = torch.zeros(
+        (4, batch_capacity + 1, 48, 3 * 32), dtype=torch.float32 if high_precision else torch.bfloat16
+    )
     state = torch.zeros((4, batch_capacity + 1, 32, 4, 1024), dtype=torch.float32)
     return [upload(coeff, 32), upload(dt, 1024), upload(history, 96), upload(state, 1024)]

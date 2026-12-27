@@ -421,7 +421,21 @@ def run(
         # Drop unused projection storage and stream the four final output tiles.
         specs.pop(4)
         specs[6] = (2, ttnn.bfloat16)
-    alias_down = (prompt_groups and not lookahead) or reuse_up
+    wide_mamba = mode == "MAMBA" and aux[2].dtype == ttnn.float32
+    alias_down = (prompt_groups and not lookahead) or reuse_up or wide_mamba
+    if wide_mamba:
+        # A 24-tile stream admits two 12-tile bursts. Once the input
+        # projection retires the two 84-tile activation buffers can
+        # hold the split output operands and the FP32 mixer readout.
+        specs.pop(53, None)
+        late_k = 0
+        mamba_probe = 1
+        specs[3] = (24, ttnn.bfloat16)
+        specs[5] = (64, ttnn.bfloat16)
+        specs[27] = (2, ttnn.bfloat16)
+        specs[61] = (1, ttnn.bfloat16)
+        for idx, n in {4: 2, 8: 1, 11: 4, 12: 3, 14: 1, 15: 1, 18: 10, 20: 1, 21: 42, 24: 2, 28: 1}.items():
+            specs[idx] = (n, ttnn.float32)
     alias_state = mode == "MAMBA" and batch == 16 and bool(mamba_probe and mamba_probe & (7 << 24))
     if alias_state:
         # Each CB10 tile is loaded once. Packing CB11 writes the same
@@ -433,7 +447,7 @@ def run(
     # RMS output. Only the dedicated gate workers need the second copy.
     # CB60 reuses storage that is first produced after the gate retires.
     precise_router = mode == "MOE" and fp32_input and os.getenv("CASCADE_ROUTER_LO", "0") == "1"
-    router_alias = None
+    router_alias = 21 if wide_mamba else None
     spill = None
     if wide_expert:
         precise_router = True
@@ -557,6 +571,8 @@ def run(
         if mode == "MOE" and not (early_shared or route_union or prompt_tp is not None):
             raise ValueError("Unsupported expert schedule for FP32 partials")
         defines.append(("TP_FP32", "1"))
+    if wide_mamba:
+        defines.append(("MAMBA_WIDE", "1"))
     if precise_router:
         defines.append(("ROUTER_LO", "1"))
     if wide_expert:
@@ -844,7 +860,7 @@ def run(
         "compute": ttnn.ComputeConfigDescriptor(
             math_fidelity=ttnn.MathFidelity.HiFi4,
             fp32_dest_acc_en=True,
-            dst_full_sync_en=full_gqa or bool(mamba_probe and mamba_probe & 256),
+            dst_full_sync_en=full_gqa or wide_mamba or bool(mamba_probe and mamba_probe & 256),
             math_approx_mode=False,
         ),
     }
@@ -862,6 +878,9 @@ def run(
             modes[35] = ttnn.UnpackToDestMode.UnpackToDestFp32
     if precise_tp:
         modes[34] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    if wide_mamba:
+        for i in (4, 12, 14, 18, 20, 21):
+            modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
     configs["compute"].unpack_to_dest_mode = modes
 
     rms_multicast = 0

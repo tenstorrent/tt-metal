@@ -7,7 +7,9 @@
 #include "redistribute.hpp"
 #endif
 
-#ifdef MAMBA
+#ifdef MAMBA_WIDE
+#include "mamba_wide_writer.hpp"
+#elif defined(MAMBA)
 #include "mamba_writer.hpp"
 #elif defined(ATTENTION)
 #include "attention_writer.hpp"
@@ -229,6 +231,9 @@ void kernel_main() {
     }
 #endif
     collect<50, 84, 2>(core);
+#ifdef MAMBA_WIDE
+    collect<61, 84, 60>(core);
+#endif
 #ifdef ROUTER_LO
     // CB50 publishes both halves before the collector barrier. The
     // second source is never reused for another row in decode.

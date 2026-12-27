@@ -26,8 +26,13 @@ inline void mixer(uint32_t core, bool load_state = true, bool load_history = tru
     const InterleavedAddrGen<true> weights = {
         .bank_base_address = get_arg_val<uint32_t>(mamba_aux + 0), .page_size = 64};
     const InterleavedAddrGen<true> meta = {.bank_base_address = get_arg_val<uint32_t>(8), .page_size = 128};
+#ifdef MAMBA_WIDE
+    constexpr uint32_t history_bytes = 384;
+#else
+    constexpr uint32_t history_bytes = 192;
+#endif
     const InterleavedAddrGen<true> history = {
-        .bank_base_address = get_arg_val<uint32_t>(mamba_aux + 2), .page_size = 192};
+        .bank_base_address = get_arg_val<uint32_t>(mamba_aux + 2), .page_size = history_bytes};
     const InterleavedAddrGen<true> state = {
         .bank_base_address = get_arg_val<uint32_t>(mamba_aux + 3), .page_size = 4096};
     cb_reserve_back(24, 2);
@@ -63,7 +68,7 @@ inline void mixer(uint32_t core, bool load_state = true, bool load_history = tru
             }
         }
         if (load_history && core < 48) {
-            noc_async_read_page(active[j] * 48 + core, history, buf + 128 + j * 192);
+            noc_async_read_page(active[j] * 48 + core, history, buf + 128 + j * history_bytes);
         }
     }
     noc_async_read_barrier();
