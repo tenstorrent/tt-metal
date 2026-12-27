@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
-#include "moe_format.hpp"
 #include "models/demos/gpt_oss/tt/fused_decode/kernels/router_topk.hpp"
+#include "moe_format.hpp"
 
 // Positive sigmoid and signed bias in Q24. Bias affects selection only.
 inline int32_t q24(uint32_t bits) {
@@ -22,11 +22,13 @@ inline int32_t q24(uint32_t bits) {
 inline uint32_t encode_route_weight(uint32_t q16) {
 #ifdef WIDE_EXPERT
 #ifdef ROUTE_FINE
-    // Negative normals 8080..fe80 encode Q15 below 63/64.
-    // Positive normals retain the Q13 tail including 3f80 for
-    // shared experts. The routed multiplier is bounded by 2.5.
+    // BF16 copy into the destination can lose low bits on tiny
+    // normal numbers. Remap codes below 8800 to unused positive
+    // normals. Preserve the Q15 grid below 63/64, the Q13 tail
+    // through 2.5 and the shared multiplier 3f80.
     if (q16 < 64512u) {
-        return 0x8080u + ((q16 + 1u) >> 1);
+        const uint32_t q15 = (q16 + 1u) >> 1;
+        return (q15 < 1920u ? 0x0800u : 0x8080u) + q15;
     }
     q16 = q16 > 163840u ? 163840u : q16;
 #endif
@@ -55,10 +57,14 @@ inline uint32_t routed_multiplier(uint32_t value, uint32_t sum) {
     const int32_t d = static_cast<int32_t>(sum);
     const uint32_t z = 2 * q + (2 * r - (r < 0 ? d - 1 : 0)) / d;
     if (z < 32768u) {
-        return 128u + ((z + 2u) >> 2);
+        // Q15 low band spans codes 1792..9984.
+        return 1792u + ((z + 2u) >> 2);
     }
     if (z < 97280u) {
-        return 16512u + ((z + 1u) >> 1);
+        // Q16 uses 9985..11904 and 34816..65152. This avoids
+        // the low exponent values in the negative BF16 range.
+        const uint32_t q16 = (z + 1u) >> 1;
+        return q16 < 18304u ? q16 - 6399u : q16 + 16512u;
     }
     if (z < 192512u) {
         return ((z + 4u) >> 3) - 128u;

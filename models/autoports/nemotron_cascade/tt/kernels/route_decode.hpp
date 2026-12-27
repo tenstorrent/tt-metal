@@ -15,7 +15,9 @@ inline void unpack_route_weight() {
         const sfpi::vFloat raw = sfpi::as<sfpi::vFloat>(code | 0x4b000000u);
 #if ROUTE_FINE == 2
         const sfpi::vFloat n = raw - 8388608.f;
-        sfpi::vFloat weight = sfpi::max(n - 128.f, 0.f) * (1.f / 32768.f);
+        sfpi::vFloat weight = sfpi::max(n - 1792.f, 0.f) * (1.f / 32768.f);
+        v_if(n >= 9985.f) { weight = (n + 6399.f) * (1.f / 65536.f); }
+        v_endif;
         v_if(n >= 12032.f) { weight = (n + 128.f) * (1.f / 16384.f); }
         v_endif;
         v_if(n >= 23936.f) { weight = (n - 11904.f) * (1.f / 8192.f); }
@@ -25,6 +27,8 @@ inline void unpack_route_weight() {
 #else
         sfpi::vFloat weight = sfpi::max(raw - 8396672.f, 0.f) * (1.f / 8192.f);
 #ifdef ROUTE_FINE
+        v_if(raw < 8396672.f) { weight = sfpi::max(raw - 8390656.f, 0.f) * (1.f / 32768.f); }
+        v_endif;
         // Sign is part of the code. raw represents 2^23 + code.
         v_if(raw >= 8421376.f) { weight = (raw - 8421504.f) * (1.f / 32768.f); }
         v_endif;

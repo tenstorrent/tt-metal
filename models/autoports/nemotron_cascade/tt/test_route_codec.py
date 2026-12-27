@@ -12,19 +12,38 @@ from .layer import upload
 
 
 def check(mesh, mode):
-    n = torch.arange(65536, dtype=torch.int32)
+    # Enumerate the entire integer input domain. Check every original
+    # quantization point, including band transitions and the shared one.
+    z = torch.arange(327681, dtype=torch.int32)
     if mode == 2:
-        expected = torch.where(
-            n >= 32768,
-            n - 16512,
+        q15 = (z + 2) // 4
+        q16 = (z + 1) // 2
+        q14 = (z + 4) // 8
+        q13 = (z + 8) // 16
+        points = torch.where(z < 32768, 2 * q15, torch.where(z < 97280, q16, torch.where(z < 192512, 4 * q14, 8 * q13)))
+        code = torch.where(
+            z < 32768,
+            1792 + q15,
             torch.where(
-                n >= 23936, (n - 11904) * 8, torch.where(n >= 12032, (n + 128) * 4, (n - 128).clamp_min(0) * 2)
+                z < 97280,
+                torch.where(q16 < 18304, q16 - 6399, q16 + 16512),
+                torch.where(z < 192512, q14 - 128, q13 + 11904),
             ),
         )
-        valid = (n == 0) | ((128 <= n) & (n <= 8320)) | ((12032 <= n) & (n <= 32384)) | ((32896 <= n) & (n <= 65152))
     else:
-        expected = torch.where(n >= 32768, (n - 32896) * 2, (n - 8064).clamp_min(0) * 8)
-        valid = (n == 0) | ((16128 <= n) & (n <= 28544)) | ((32896 <= n) & (n <= 65152))
+        q = z // 2
+        q15 = (q + 1) // 2
+        q13 = (q + 4) // 8
+        points = torch.where(q < 64512, 2 * q15, 8 * q13)
+        code = torch.where(q < 64512, torch.where(q15 < 1920, q15 + 2048, q15 + 32896), q13 + 8064)
+    assert code[131072] == 0x3F80 and (code > 0).all() and (code < 65536).all()
+    assert (points[1:] >= points[:-1]).all()
+    n = torch.arange(65536, dtype=torch.int32)
+    expected = torch.full_like(n, -1)
+    expected[code.long()] = points
+    expected[0] = 0
+    assert torch.equal(expected[code.long()], points)
+    valid = expected >= 0
     raw = n.masked_fill(~valid, 0).to(torch.uint16).view(torch.bfloat16)
     inp = upload(mesh, raw[:, None].expand(-1, 32))
     out = upload(mesh, torch.zeros(len(n), 32), dtype=ttnn.float32)
@@ -69,7 +88,7 @@ def check(mesh, mode):
             int(valid.sum()),
             "bad",
             len(bad),
-            [(i, int(expected[i]), float(result[i])) for i in bad[:10].tolist()],
+            [(i, int(expected[i]), float(result[i])) for i in torch.cat([bad[:10], bad[-5:]]).tolist()],
             flush=True,
         )
         torch.testing.assert_close(result[valid], expected[valid].float(), atol=0, rtol=0)
