@@ -16,17 +16,12 @@ from models.demos.common.prefill.prefill_chunk import (
     pack_forward_metadata,
     pad_chunks,
 )
-from models.demos.nemochonk_flash_422b_a24b_preview.reference.config import load_config, normalize
+from models.demos.nemochonk_flash_422b_a24b_preview.reference.config import normalize
 from models.demos.nemochonk_flash_422b_a24b_preview.reference.model import fp8_roundtrip, stable_topk
 from models.demos.nemochonk_flash_422b_a24b_preview.reference.weights import dequantize_mxfp4
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.gdp_block import _owner_index, _projection_tiles
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.model_config import FlashConfig
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.stage import DEPTH, FlashStage
-
-
-@pytest.fixture(scope="module")
-def cfg():
-    return load_config((Path(__file__).resolve().parents[1] / "fixtures"))
 
 
 def test_gdp_projection_order(cfg, expect_error):

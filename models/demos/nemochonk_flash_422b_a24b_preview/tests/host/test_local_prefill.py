@@ -78,8 +78,13 @@ def test_only_visible_reply(text, expected):
     "length,chunk_count,tail",
     [(1, 1, 1), (50000, 20, 1360), (51200, 20, 2560), (DEPTH, 410, 1536)],
 )
-def test_latency_preserves_the_exact_tail(length, chunk_count, tail):
-    rows = latency.requests(length)
+@pytest.mark.parametrize("width", [1, 4])
+def test_latency_preserves_the_exact_tail(length, chunk_count, tail, width):
+    with flash_wire(width):
+        batches = latency.queued_forwards(length, 1, width)
+    rows = [c for batch in batches for c in batch]
+    assert [c.actual_start for c in rows] == list(range(0, length, CHUNK))
+    assert [len(batch) for batch in batches] == [min(width, chunk_count - i) for i in range(0, chunk_count, width)]
     assert len(rows) == chunk_count
     assert rows[-1].actual_end == length and rows[-1].actual_start == length - tail
     assert all(r.actual_isl == length and r.slot_id == 0 for r in rows)
@@ -104,12 +109,12 @@ def test_latency_uses_first_and_last_ack_and_rejects_bad_records(expect_error):
 
 @pytest.mark.parametrize("length,lanes", [(4 * CHUNK + 1, 1), (6 * CHUNK, 2), (8 * CHUNK - 1, 4), (8 * CHUNK, 4)])
 def test_latency_times_whole_forwards_and_omits_empty_lanes(length, lanes, expect_error):
-    requests = latency.requests(length)
+    starts = range(0, length, CHUNK)
     events = [
-        (10 + 1000 * group + 10 * layer + lane, Completion(0, c.actual_start, c.actual_end, layer, layer + 1, 0))
+        (10 + 1000 * group + 10 * layer + lane, Completion(0, start, min(start + CHUNK, length), layer, layer + 1, 0))
         for group in range(2)
         for layer in range(52)
-        for lane, c in enumerate(requests[4 * group : 4 * group + 4])
+        for lane, start in enumerate(starts[4 * group : 4 * group + 4])
     ]
     row = latency.latency(length, 0, events, width=4)
     assert row["completions"] == 52 * (4 + lanes) and row["width"] == 4

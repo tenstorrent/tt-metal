@@ -46,8 +46,8 @@ print(f"Verified {len(cases)} cases in {sys.argv[1]}")
 PY
 }
 # Keep one pytest process per device configuration. Check each constituent suite in the XML.
-run_suite host "host test_producer test_dsa_qkv test_sparse_transition test_moe_block_ffn_packing test_kv_chunk_table" python -m pytest \
-    "$pkg/tests/host" "$donor/moe_block/test_moe_block_ffn_packing.py" "$donor/test_kv_chunk_table.py"
+run_suite host "host test_producer test_dsa_qkv test_sparse_transition test_moe_block_ffn_packing test_flat_gather test_kv_chunk_table" python -m pytest \
+    "$pkg/tests/host" "$donor/moe_block/test_moe_block_ffn_packing.py" "$donor/moe_block/test_flat_gather.py::test_batch_sources" "$donor/test_kv_chunk_table.py"
 TT_VISIBLE_DEVICES=0 run_suite local "ops test_sparse_sdpa" python -m pytest \
     "$pkg/tests/ops" tests/ttnn/unit_tests/operations/sdpa/test_sparse_sdpa.py \
     -k "nemochonk_flash_422b_a24b_preview or scaled_fp8_vk or scaled_fp8_kv"

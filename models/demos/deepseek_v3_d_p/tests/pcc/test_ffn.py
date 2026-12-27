@@ -28,6 +28,7 @@ from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     torus_x_device_params,
     torus_xy_device_params,
 )
+from models.demos.deepseek_v3_d_p.tests.measure.trace import device_samples_us
 from models.demos.deepseek_v3_d_p.tests.operator_shapes import ProShape
 from models.demos.deepseek_v3_d_p.tt.moe.tt_shared_expert import (
     ACTIVATION_CLAMPED_SILU_GLU,
@@ -39,7 +40,7 @@ from models.demos.deepseek_v3_d_p.tt.tt_ffn import EMB_DIM, HIDDEN_DIM, TtFfn, t
 from models.demos.deepseek_v3_d_p.utils.chunk_config import PREFILL_CHUNK_TOKENS_PER_CHIP
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
 from models.tt_transformers.tt.ccl import get_num_links
-from tt_py_test_utils_common.realtime_profiler_utils import profile_realtime_program_merged, require_realtime_profiler
+from tt_py_test_utils_common.realtime_profiler_utils import require_realtime_profiler
 from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 
 
@@ -456,7 +457,6 @@ def test_ffn_packed_prefix_matches_full(mesh_device, device_params):
 # (all_gather_minimal_matmul_async for gate/up, matmul_reduce_scatter_prefill for down): the forward's device time, each
 # program's slowest chip summed. Ceiling in us: the slowest median over three runs on three 14 kW Galaxies (431-441 us) plus 10%.
 # Override with TT_METAL_FFN_RING_RING_4X4_MAX_US.
-FFN_PERF_SAMPLES = 7
 FFN_RING_RING_4X4_CEILING_US = 485
 
 
@@ -480,20 +480,11 @@ def test_ffn_ring_ring_4x4_perf(mesh_device, device_params):
     rows = PREFILL_CHUNK_TOKENS_PER_CHIP
     tt_model, tt_input = _glm_fused_ffn(mesh_device, device_params, rows)
 
-    def run():
-        ttnn.deallocate(tt_model(tt_input))
-
-    run()
-    run()
-    ttnn.synchronize_device(mesh_device)
-    samples = []
-    for _ in range(FFN_PERF_SAMPLES):
-        _, per_program = profile_realtime_program_merged(mesh_device, run)
-        samples.append(sum(entry["duration_ns"] for entry in per_program.values()))
-    median_us = statistics.median(samples) / 1e3
+    samples = device_samples_us(mesh_device, lambda: tt_model(tt_input))
+    median_us = statistics.median(samples)
     print(
         f"FFN_PERF mesh={tuple(mesh_device.shape)} rows={rows} median={median_us:.1f}us "
-        f"min={min(samples) / 1e3:.1f}us max={max(samples) / 1e3:.1f}us samples_us={[round(v / 1e3, 1) for v in samples]}"
+        f"min={min(samples):.1f}us max={max(samples):.1f}us samples_us={[round(v, 1) for v in samples]}"
     )
     ceiling_us = float(os.environ.get("TT_METAL_FFN_RING_RING_4X4_MAX_US", FFN_RING_RING_4X4_CEILING_US or 0))
     assert ceiling_us > 0, f"no ceiling yet; measured median {median_us:.1f} us"

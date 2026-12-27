@@ -14,6 +14,7 @@ import ttnn
 from models.demos.common.prefill.adapter import get_adapter
 from models.demos.common.prefill.prefill_chunk import EMPTY_CHUNK, PrefillChunk, forward_metadata_words
 from models.demos.common.prefill.runners.runner_utils import compute_layer_split
+from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.mesh import stage_params
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.kv_cache import StageState
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.runtime import FlashRuntime
@@ -102,17 +103,13 @@ def test_serving_terminal_state(adapter, monkeypatch, expect_error, width):
         events.append(("write", layer, slot, start, length, record, state_only))
         return None if state_only else x
 
-    class EarlierLayer:
-        def __init__(self, idx):
-            self.layer = idx
-
-        def __call__(self, x, state, *, state_only, **kwargs):
-            assert not state_only
-            return x
+    def earlier(x, state, *, state_only, **kwargs):
+        assert not state_only
+        return x
 
     def build_layer(mesh, cfg, stage, layer, weights, *, cache_path):
         if layer != 51:
-            return EarlierLayer(layer)
+            return earlier
         last = object.__new__(FlashLayer)
         last.stage, last.layer, last.dsa, last.local, last.ffn = (
             stage,
@@ -280,14 +277,33 @@ def test_warm_rotated_cache_writers_for_each_local_dsa(rank):
     assert warmed == [(i, state.dsa) for i in FlashConfig.DSA_LAYERS if i // 26 == rank]
 
 
+@pytest.fixture
+def traced_runtime(adapter, monkeypatch):
+    """Use the real Blaze runtime constructor. Only the mesh and weight-backed model are stand-ins."""
+    hf = adapter.load_hf_config()
+    monkeypatch.setattr(ttnn, "get_fabric_config", lambda _: ttnn.FabricConfig.FABRIC_2D_TORUS_X)
+
+    def build(width, rank=0, *, captured=False):
+        params = replace(stage_params(rank, width), use_trace=True)
+        stage = adapter.stage_for(hf, params)
+        monkeypatch.setattr(
+            FlashRuntime, "_build_model", lambda rt, _: setattr(rt, "model", SimpleNamespace(stage=stage))
+        )
+        rt = adapter.build_runtime(mesh_device=object(), hf_config=hf, params=params)
+        rt._trace_input, rt._trace_metadata_msg = object(), object()
+        if captured:
+            rt.compiled = rt._trace_captured = True
+            rt._state = StageState(None, None)
+        return rt
+
+    return build
+
+
 @pytest.mark.parametrize("rank", [0, 1])
 @pytest.mark.parametrize("width", [1, 4])
-def test_trace_warms_eager_head_before_capture(monkeypatch, rank, width):
-    rt = FlashRuntime.__new__(FlashRuntime)
-    rt.config = replace(stage_params(rank, width), use_trace=True)
-    rt.model = SimpleNamespace(warm_eager_transport=lambda state: events.append("transport"))
-    rt.mesh_device = object()
-    rt.compiled = False
+def test_trace_warms_eager_head_before_capture(traced_runtime, monkeypatch, rank, width):
+    rt = traced_runtime(width, rank)
+    rt.model.warm_eager_transport = lambda state: events.append("transport")
     events = []
     record = object()
 
@@ -316,15 +332,9 @@ def test_trace_warms_eager_head_before_capture(monkeypatch, rank, width):
     assert rt._state is caches and not caches.live_prefixes and rt.compiled
 
 
-def test_trace_accepts_only_its_registered_ack_service(adapter, monkeypatch, expect_error):
-    from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
-
-    params = replace(stage_params(0, 1), use_trace=True)
-    runtime = FlashRuntime.__new__(FlashRuntime)
-    runtime.model = SimpleNamespace(stage=adapter.stage_for(adapter.load_hf_config(), params))
-    runtime.config = params
-    runtime.compiled = runtime._trace_captured = True
-    runtime._state = state = StageState(None, None)
+def test_trace_accepts_only_its_registered_ack_service(traced_runtime, monkeypatch, expect_error):
+    runtime = traced_runtime(1, captured=True)
+    state = runtime._state
     ends = state.live_prefixes
     service = runtime._trace_d2h_service = object()
     with expect_error(ValueError, "different cache"):
@@ -347,17 +357,10 @@ def test_trace_accepts_only_its_registered_ack_service(adapter, monkeypatch, exp
 
 
 @pytest.mark.parametrize("with_service", [False, True])
-def test_packed_trace_replays_chunk_aligned_lanes(adapter, monkeypatch, expect_error, with_service):
-    from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
-
-    rt = FlashRuntime.__new__(FlashRuntime)
-    rt.config = replace(stage_params(0, 4), use_trace=True)
-    rt.model = SimpleNamespace(stage=adapter.stage_for(adapter.load_hf_config(), rt.config))
-    rt.compiled = rt._trace_captured = True
-    rt._state = state = StageState(None, None)
+def test_packed_trace_replays_chunk_aligned_lanes(traced_runtime, monkeypatch, expect_error, with_service):
+    rt = traced_runtime(4, captured=True)
+    state = rt._state
     service = rt._trace_d2h_service = object() if with_service else None
-    rt._trace_input, rt._trace_metadata_msg = object(), object()
-    rt._trace_output = rt._trace_indices_out = None
     events = []
     record = object()
 
@@ -405,82 +408,62 @@ def test_packed_trace_replays_chunk_aligned_lanes(adapter, monkeypatch, expect_e
     assert events == [("stage", record), ("tail", inside)]
 
 
-def test_traced_f1_acks_start_at_capture(monkeypatch):
+@pytest.mark.parametrize("width,live", [(1, 1), (4, 1), (4, 2), (4, 3), (4, 4)])
+def test_capture_uses_same_lane_for_state_and_completion(traced_runtime, monkeypatch, width, live, expect_error):
     from models.demos.nemochonk_flash_422b_a24b_preview.tt import runtime
 
-    rt = FlashRuntime.__new__(FlashRuntime)
-    rt.config = replace(stage_params(0, 1), use_trace=True)
-    rt.compiled = rt._trace_captured = False
-    rt.mesh_device = object()
-    rt._trace_input = object()
-    rt._trace_metadata = SimpleNamespace(scalars=object())
-    rt._trace_metadata_msg = object()
-    rt._controller = SimpleNamespace(has_layer_ack=lambda: False)
-    rt._on_layer_complete = None
+    rt = traced_runtime(width)
     service = object()
-    rt.set_d2h_ack_service(service)
+    if width == 1:
+        rt.set_d2h_ack_service(service)
+    else:
+        with expect_error(AssertionError, "AFTER compile"):
+            rt.set_d2h_ack_service(service)
+    rt._controller = SimpleNamespace(has_layer_ack=lambda: False)
     sent = []
     monkeypatch.setattr(runtime, "send_layer_ack", lambda **kw: sent.append((kw["d2h_service"], kw["metadata_msg"])))
     monkeypatch.setattr(runtime, "to_planes", lambda y: y)
-
-    def forward(x, kv, *, chunks, device_chunks, on_write, moe_metadata, **kwargs):
-        assert device_chunks == [(rt._trace_metadata.scalars, rt._trace_metadata_msg)]
-        assert chunks == [PrefillChunk(0, 0, 2559)]
-        assert moe_metadata is rt._trace_metadata_msg
-        if on_write is not None:
-            on_write(0, 0, chunks[0])
-        return x, {}
-
-    rt.model = SimpleNamespace(forward=forward)
-    rt._forward_traced(None)
-    assert not sent
-    rt.compiled = True
-    rt._forward_traced(None)
-    assert sent == [(service, rt._trace_metadata_msg)]
-
-
-@pytest.mark.parametrize("real", [1, 2, 3, 4])
-def test_capture_uses_same_lane_for_state_and_completion(monkeypatch, real, expect_error):
-    from models.demos.nemochonk_flash_422b_a24b_preview.tt import runtime
-
-    rt = FlashRuntime.__new__(FlashRuntime)
-    rt.config = replace(stage_params(0, 4), use_trace=True)
-    rt.mesh_device = object()
-    rt._trace_input = object()
-    rt._controller = object()
-    rt._trace_d2h_service = object()
-    rt.compiled = True
-    rt._packed_metadata = [SimpleNamespace(scalars=object()) for _ in range(4)]
-    rt._packed_padding = SimpleNamespace(forward_metadata=object())
-    rt._packed_ack_records = [object() for _ in range(4)]
-    sent = []
-    monkeypatch.setattr(runtime, "send_layer_ack", lambda **kwargs: sent.append(kwargs["metadata_msg"]))
-    monkeypatch.setattr(runtime, "to_planes", lambda y: y)
+    if width == 1:
+        rt._trace_metadata = SimpleNamespace(scalars=object())
+        metadata = [rt._trace_metadata]
+        records = [rt._trace_metadata_msg]
+        padding = rt._trace_metadata_msg
+    else:
+        rt.model.packed_trace_skips_empty_positions = runtime.FlashDecoderStage.packed_trace_skips_empty_positions
+        metadata = rt._packed_metadata = [SimpleNamespace(scalars=object()) for _ in range(width)]
+        records = rt._packed_ack_records = [object() for _ in range(width)]
+        rt._packed_padding = SimpleNamespace(forward_metadata=object())
+        padding = rt._packed_padding.forward_metadata
+        assert rt._real_counts_with_empty_tail() == [1, 2, 3]
 
     def forward(x, kv, *, chunks, prefix_lengths, device_chunks, moe_metadata, on_write):
-        assert x is rt._trace_input and moe_metadata is rt._packed_padding.forward_metadata
-        assert len(chunks) == len(device_chunks) == 4
-        for lane, record in enumerate(device_chunks):
-            assert record == (rt._packed_metadata[lane].scalars, rt._packed_ack_records[lane])
-            assert chunks[lane].is_empty == (lane >= real)
-            if lane < real:
-                on_write(2, lane, chunks[lane])
+        assert x is rt._trace_input and moe_metadata is padding
+        assert device_chunks == [(meta.scalars, msg) for meta, msg in zip(metadata, records, strict=True)]
+        assert len(chunks) == width
+        if width == 1:
+            assert chunks == [PrefillChunk(0, 0, 2559)]
+        for lane, chunk in enumerate(chunks):
+            assert chunk.is_empty == (lane >= live)
+            if lane < live and on_write:
+                on_write(2, lane, chunk)
         return x, {}
 
-    rt.model = SimpleNamespace(
-        forward=forward, packed_trace_skips_empty_positions=runtime.FlashDecoderStage.packed_trace_skips_empty_positions
-    )
-    assert rt._real_counts_with_empty_tail() == [1, 2, 3]
-    if real == 4:
-        result = rt._forward_traced(None)
-    else:
-        result = rt._forward_traced_packed(None, active_chunks=real)
-    assert result is rt._trace_input
-    assert sent == rt._packed_ack_records[:real]
-    for bad in (0, 5):
-        with expect_error(ValueError, "live chunks"):
-            rt._forward_traced_packed(None, active_chunks=bad)
-    assert sent == rt._packed_ack_records[:real]
+    rt.model.forward = forward
+
+    def run():
+        return rt._forward_traced(None) if live == width else rt._forward_traced_packed(None, active_chunks=live)
+
+    run()
+    assert not sent
+    rt.compiled = True
+    if width == 4:
+        rt.set_d2h_ack_service(service)
+    assert run() is rt._trace_input
+    if width == 4:
+        for bad in (0, 5):
+            with expect_error(ValueError, "live chunks"):
+                rt._forward_traced_packed(None, active_chunks=bad)
+    assert sent == [(service, msg) for msg in records[:live]]
 
 
 def _socket_record(width, **override):
@@ -505,7 +488,6 @@ def _socket_record(width, **override):
     ],
 )
 def test_moe_consumes_the_exact_socket_record(chunks, expect_error):
-    from models.demos.common.prefill.prefill_chunk import forward_metadata_words
     from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block import forward_words
     from models.demos.nemochonk_flash_422b_a24b_preview.tt.moe import moe_forward_kwargs
 

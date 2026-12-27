@@ -7,6 +7,7 @@ import hashlib
 import json
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -15,6 +16,7 @@ from ttnn.tools.trace_allocation_tracker import acknowledge_corruptible
 
 import ttnn
 from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
+from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import prefix_chunk_input
 from models.demos.deepseek_v3_d_p.utils.test_utils import read_sharded_rows, write_sharded_rows
 
 from ...reference.golden import token_hash
@@ -161,6 +163,25 @@ class FlashInputs:
 
     def selection(self, start):
         return load_file(selected_file(self.root, self.layer, start))["ids"]
+
+
+def prefix_steps(att, cache, slot, starts, source=None):
+    """Advance one cache with the shared MLA generator, independent of the transport under test."""
+    config = SimpleNamespace(hidden_size=FlashConfig.EMB_SIZE)
+    direction = None if source else torch.randn(config.hidden_size, generator=torch.Generator().manual_seed(999))
+    for pos in range(0, starts[-1] + CHUNK, CHUNK):
+        x = prefix_chunk_input(
+            att.mesh, config, pos, chunk=CHUNK, shard_dims=[-2, -1], real_data=source, prompt_direction=direction
+        )
+        if pos in starts:
+            yield pos, x
+        if pos != starts[-1]:
+            # Rewrite measured rows too. The next probe must not depend on the last trace replay.
+            att.indexer.write_k(
+                x, CHUNK // 4, pos, cache_user_id=slot, index_kbuf=cache.index_key, actual_end=pos + CHUNK
+            )
+            ttnn.deallocate(att.write_kv(x, cache, slot, pos, pos + CHUNK))
+        ttnn.deallocate(x)
 
 
 def distributions(root):

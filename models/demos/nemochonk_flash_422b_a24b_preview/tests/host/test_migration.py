@@ -5,16 +5,14 @@ from pathlib import Path
 
 import pytest
 
-from models.demos.nemochonk_flash_422b_a24b_preview.reference.config import load_config
 from models.demos.nemochonk_flash_422b_a24b_preview.scripts.audit_export import audit_table, exported_nodes
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.layer_state import stages, verify_table
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.kv_layout import CONFIGS, KvLayout
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.migration import STAGE_COUNTS, build_table, validate_slab_ranges
 
 
-def test_shared_cache_contract():
+def test_shared_cache_contract(cfg):
     """Two 32-token caches and the K3.1 single-window recurrent tables."""
-    cfg = load_config(Path(__file__).resolve().parents[1] / "fixtures")
     layout = KvLayout(cfg, range(52), 1048576, 16)
     assert [layout.record_bytes(i) for i in range(4)] == [32 * 704, 4 * 1088, 16384, 384]
     assert [layout.tokens(i) for i in range(4)] == [32, 32, 352, 64]
@@ -41,8 +39,7 @@ def test_export_sidecars_preserve_stage_order(tmp_path, expect_error):
         exported_nodes(path)
 
 
-def test_export_rejects_foreign_stage_or_base(expect_error):
-    cfg = load_config(Path(__file__).resolve().parents[1] / "fixtures")
+def test_export_rejects_foreign_stage_or_base(expect_error, cfg):
     metadata = stages()
     lay = KvLayout(cfg, range(52), 2560, 1)
     table = build_table(cfg, metadata, users=1, depth=2560)
@@ -57,10 +54,9 @@ def test_export_rejects_foreign_stage_or_base(expect_error):
 
 @pytest.mark.parametrize("users", [1, 3, 16, 31, 32, 63, 64])
 @pytest.mark.parametrize("width", [1, 4])
-def test_allocation_and_capacity_agree(users, width, expect_error):
+def test_allocation_and_capacity_agree(users, width, expect_error, cfg):
     from models.demos.nemochonk_flash_422b_a24b_preview.scripts.roofline import state_bytes_by_kind
 
-    cfg = load_config(Path(__file__).resolve().parents[1] / "fixtures")
     lay = KvLayout(cfg, range(52), 1048576, users)
     token_slots = users + (width == 4)
     sizes = [lay.slab_bank_bytes(i, count, token_slots=token_slots) for i, count in enumerate(STAGE_COUNTS)]
@@ -84,8 +80,7 @@ def test_allocation_and_capacity_agree(users, width, expect_error):
             validate_slab_ranges(lay, [*bases[:3], bad], token_slots=token_slots)
 
 
-def test_export_rejects_per_bank_alias_before_table_build(expect_error):
-    cfg = load_config(Path(__file__).resolve().parents[1] / "fixtures")
+def test_export_rejects_per_bank_alias_before_table_build(expect_error, cfg):
     for rank in (0, 1):
         metadata = stages()
         metadata[1][rank]["base_addr"] = metadata[0][rank]["base_addr"] + 0x10000000
@@ -93,8 +88,7 @@ def test_export_rejects_per_bank_alias_before_table_build(expect_error):
             build_table(cfg, metadata, users=16, depth=1048576)
 
 
-def test_bad_layout(expect_error):
-    cfg = load_config(Path(__file__).resolve().parents[1] / "fixtures")
+def test_bad_layout(expect_error, cfg):
     for key, value in (("count", 7), ("num_banks", 7), ("first_layer", 1), ("base_addr", 0), ("host_tag", 43)):
         metadata = stages()
         metadata[2][1][key] = value
@@ -154,7 +148,7 @@ def test_producer_scores_every_layer_and_rejects_mismatched_tokens(tmp_path, mon
 
 
 @pytest.mark.parametrize("rank", (0, 1))
-def test_flash_verdict_keeps_all_local_metrics_on_nrmse_failure(tmp_path, monkeypatch, expect_error, rank):
+def test_flash_verdict_keeps_all_local_metrics_on_nrmse_failure(tmp_path, monkeypatch, expect_error, rank, cfg):
     import json
     from types import SimpleNamespace
 
@@ -164,7 +158,6 @@ def test_flash_verdict_keeps_all_local_metrics_on_nrmse_failure(tmp_path, monkey
     from models.demos.common.prefill.runners import prefill_producer as producer
     from models.demos.nemochonk_flash_422b_a24b_preview.tt import validation
 
-    cfg = load_config(Path(__file__).resolve().parents[1] / "fixtures")
     adapter = SimpleNamespace(name="mistral_5_flash", load_hf_config=lambda: SimpleNamespace(**cfg))
     monkeypatch.setattr(producer, "ADAPTER", adapter)
     devices = {(rank, i): rank * 16 + i for i in range(16)}

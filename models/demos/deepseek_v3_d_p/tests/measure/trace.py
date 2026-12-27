@@ -9,9 +9,27 @@ from functools import partial
 import ttnn
 from models.demos.deepseek_v3_d_p.utils.sub_device_trace import SubDeviceTraceController
 from tt_py_test_utils_common.measure import trace
+from tt_py_test_utils_common.realtime_profiler_utils import profile_realtime_program_merged
 
 TracedStep = partial(trace.TracedStep, controller_factory=SubDeviceTraceController)
 measure_host = partial(trace.measure_host, controller_factory=SubDeviceTraceController)
+
+
+def device_samples_us(mesh_device, step, samples=7):
+    """Sum each program's slowest chip after two untimed calls. The step returns an owned tensor."""
+
+    def run():
+        ttnn.deallocate(step())
+
+    run()
+    run()
+    ttnn.synchronize_device(mesh_device)
+    times = []
+    for _ in range(samples):
+        _, programs = profile_realtime_program_merged(mesh_device, run)
+        assert programs, "No program durations reported"
+        times.append(sum(p["duration_ns"] for p in programs.values()) / 1e3)
+    return times
 
 
 def segmented_traced_us(mesh_device, fn, n=20):

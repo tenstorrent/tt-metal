@@ -8,7 +8,6 @@ import os
 from functools import partial
 from pathlib import Path
 from statistics import median
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -20,7 +19,7 @@ from models.demos.deepseek_v3_d_p.tests.kimi_k3.test_k3_prefill_multiuser import
 from models.demos.deepseek_v3_d_p.tests.measure.gate import MODES, gate
 from models.demos.deepseek_v3_d_p.tests.measure.report import report_timings
 from models.demos.deepseek_v3_d_p.tests.measure.trace import measure_host
-from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import REAL_DATA_CASES, REAL_GATED, prefix_chunk_input
+from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import REAL_DATA_CASES, REAL_GATED
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
 from tt_py_test_utils_common.measure.trace import time_traced
 from tt_py_test_utils_common.perf.cpu_clock import hold_full_cpu_clock
@@ -34,7 +33,7 @@ from ...tt.kv_cache import AttentionCache
 from ...tt.model_config import FlashConfig
 from ...tt.stage import CHUNK, DEPTH, FlashStage
 from ..mesh import stage_mesh
-from .dsa_data import FlashInputs, global_ids, transport_traces
+from .dsa_data import FlashInputs, global_ids, prefix_steps, transport_traces
 from .projection_plans import selected_rows
 
 # Upper median and most distinct historical rows per chip at both 256k and 512k.
@@ -85,25 +84,11 @@ def _prefixes(mesh, request, i, starts, *, synthetic=False, crossover=False):
     request.addfinalizer(lambda: setattr(att._dispatch, "full_layers_dispatch", False))
     clock = hold_full_cpu_clock()
     request.addfinalizer(clock.restore)
-    config = SimpleNamespace(hidden_size=ref.H)
-    # Match the populated synthetic prefix in sparse_mla.perf_cases beyond the capture.
-    direction = torch.randn(ref.H, generator=torch.Generator().manual_seed(999)) if synthetic else None
-    for pos in range(0, starts[-1] + CHUNK, CHUNK):
-        x = prefix_chunk_input(
-            mesh, config, pos, chunk=CHUNK, shard_dims=[-2, -1], real_data=source, prompt_direction=direction
-        )
-        if pos in starts:
-            words = (slot, pos, pos + CHUNK)
-            metadata = tuple(_metadata_msg(mesh, (w,)) for w in words), _metadata_msg(mesh, words)
-            step = partial(att, x, cache, slot=0, start=0, end=CHUNK, device_chunk=metadata)
-            yield att, source, cache, slot, x, step
-            if pos == starts[-1]:
-                break
-        # Rewrite even a measured row through the canonical prefix writers. The next
-        # probe must never depend on which transport replayed last at this position.
-        att.indexer.write_k(x, CHUNK // 4, pos, cache_user_id=slot, index_kbuf=cache.index_key, actual_end=pos + CHUNK)
-        ttnn.deallocate(att.write_kv(x, cache, slot, pos, pos + CHUNK))
-        ttnn.deallocate(x)
+    for pos, x in prefix_steps(att, cache, slot, starts, source):
+        words = (slot, pos, pos + CHUNK)
+        metadata = tuple(_metadata_msg(mesh, (w,)) for w in words), _metadata_msg(mesh, words)
+        step = partial(att, x, cache, slot=0, start=0, end=CHUNK, device_chunk=metadata)
+        yield att, source, cache, slot, x, step
 
 
 @skip_with_llk_assert("LLK assertions perturb kernel timing")

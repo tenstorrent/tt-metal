@@ -118,34 +118,52 @@ def test_reconnect_uses_flash_geometry(tmp_path, monkeypatch, expect_error, widt
             configure_producer(env)
 
 
-@pytest.mark.parametrize("width", [1, 4])
-@pytest.mark.parametrize("mode", ["shutdown", "stale", "wrong_forwards", "mock"])
+@pytest.mark.parametrize(
+    "width,mode",
+    [(width, mode) for width in (1, 4) for mode in ("shutdown", "stale", "wrong_forwards", "mock", "full", "cancel")]
+    + [(4, "delayed_cancel")],
+)
 def test_native_runtime_retirement_and_shutdown(tmp_path, monkeypatch, expect_error, width, mode):
-    from models.demos.common.prefill.runners import prefill_producer as producer
-    from models.demos.nemochonk_flash_422b_a24b_preview.tests import producer_inputs as fixtures
-    from models.demos.nemochonk_flash_422b_a24b_preview.tests.pipeline import test_handoff as worker
+    import numpy as np
 
-    monkeypatch.delenv("M5_RUNTIME_CANCEL", raising=False)
-    monkeypatch.delenv("M5_RUNTIME_FULL_DEPTH", raising=False)
-    paths = []
-    for i, n in enumerate(fixtures.BOUNDARY_LENGTHS):
-        path = tmp_path / str(i)
-        path.mkdir()
-        (path / "metadata.json").write_text(json.dumps({"token_ids": [i + 1] * n}))
-        paths.append(str(path))
-    monkeypatch.setenv("PREFILL_PRODUCER_SLOT_TRACES", ",".join(paths))
+    from models.demos.common.prefill.runners import prefill_producer as producer
+    from models.demos.nemochonk_flash_422b_a24b_preview.tests.pipeline import test_handoff as worker
+    from models.demos.nemochonk_flash_422b_a24b_preview.tests.producer_inputs import BOUNDARY_LENGTHS, slot_tokens
+
+    # Use the live producer's request builder. Only the external consumer and socket are stand-ins.
+    full, cancel = mode == "full", mode in ("cancel", "delayed_cancel")
     monkeypatch.setenv("TT_D_GEN_HOME", str(tmp_path))
-    batches = fixtures.boundary_requests(width)
+    monkeypatch.setenv("PREFILL_MODEL", "mistral_5_flash")
+    monkeypatch.setenv("M5_RUNTIME_PYTHON", "dgen-python")
+    monkeypatch.setenv("M5_RUNTIME_FULL_DEPTH", str(int(full)))
+    monkeypatch.setenv("M5_RUNTIME_CANCEL", str(int(cancel)))
+    monkeypatch.delenv("TT_METAL_MOCK_CLUSTER_DESC_PATH", raising=False)
+    monkeypatch.delenv("PREFILL_PRODUCER_SLOT_TRACES", raising=False)
+    batches, lengths = worker._prepare_boundaries(monkeypatch, tmp_path, width)
+    assert lengths == BOUNDARY_LENGTHS
     events = []
 
     def run(args, *, env, check, timeout):
         assert check and timeout > 0 and env["M5_LIVE_BOUNDARIES"] == "1"
         assert Path(args[1]).name == "dgen_boundary.py"
-        assert tuple(map(len, json.loads(Path(args[2]).read_text()))) == fixtures.BOUNDARY_LENGTHS
+        assert args[4:] == (["--cancel"] if cancel else [])
         events.append("runtime")
-        tokens = sum(fixtures.BOUNDARY_LENGTHS)
-        chunks = sum(ceil(n / CHUNK) for n in fixtures.BOUNDARY_LENGTHS)
-        forwards = ceil(chunks / width)
+        if full:
+            assert timeout > 3600
+            data = np.load(args[2], mmap_mode="r", allow_pickle=False)
+            assert data.shape == (SLOTS, DEPTH) and data.dtype == np.uint32
+            positions = np.asarray([0, CHUNK - 1, CHUNK, 409 * CHUNK, DEPTH - 1])
+            for slot in range(SLOTS):
+                np.testing.assert_array_equal(data[slot, positions], slot_tokens(slot, positions))
+            tokens, chunks = SLOTS * DEPTH, SLOTS * 410
+        else:
+            prompts = json.loads(Path(args[2]).read_text())
+            expected = (5121,) * SLOTS + (65, 33) if cancel else BOUNDARY_LENGTHS
+            assert tuple(map(len, prompts)) == expected
+            assert [p[0] for p in prompts] == [slot_tokens(i, 0) for i in range(len(expected))]
+            tokens = CHUNK + (SLOTS - 1) * 5121 + 65 if cancel else sum(expected)
+            chunks = 1 + 3 * (SLOTS - 1) + 1 if cancel else sum(ceil(n / CHUNK) for n in expected)
+        forwards = ceil(chunks / width) + int(mode == "delayed_cancel")
         rows = dict(
             live=mode != "mock",
             slots=list(range(LAST if mode == "stale" else SLOTS)),
@@ -154,89 +172,19 @@ def test_native_runtime_retirement_and_shutdown(tmp_path, monkeypatch, expect_er
             forwards=forwards + int(mode == "wrong_forwards"),
             padding=forwards * width * CHUNK - tokens,
         )
+        if cancel:
+            rows.update(aborted=2, retired=SLOTS)
         Path(args[3]).write_text(json.dumps(rows))
 
     monkeypatch.setattr(worker, "subprocess", SimpleNamespace(run=run))
     monkeypatch.setattr(worker, "_shutdown_worker", lambda _: events.append("shutdown"))
-    args = ("dgen-python", tmp_path, producer, width, batches, fixtures.BOUNDARY_LENGTHS)
-    if mode == "shutdown":
-        worker._drive_runtime(*args)
-    else:
+    args = ("dgen-python", tmp_path, producer, width, batches, lengths)
+    if mode in ("stale", "wrong_forwards", "mock"):
         with expect_error(AssertionError, "Unexpected native runtime retirement"):
             worker._drive_runtime(*args)
+    else:
+        worker._drive_runtime(*args)
     assert events == ["runtime", "shutdown"]
-
-
-@pytest.mark.parametrize("width", [1, 4])
-def test_runtime_full_slots(tmp_path, monkeypatch, width):
-    import numpy as np
-
-    from models.demos.nemochonk_flash_422b_a24b_preview.tests import producer_inputs as fixtures
-    from models.demos.nemochonk_flash_422b_a24b_preview.tests.pipeline import test_handoff as worker
-
-    monkeypatch.setenv("TT_D_GEN_HOME", str(tmp_path))
-    monkeypatch.delenv("M5_RUNTIME_CANCEL", raising=False)
-    monkeypatch.setenv("M5_RUNTIME_FULL_DEPTH", "1")
-    users = SLOTS
-    monkeypatch.delenv("PREFILL_PRODUCER_SLOT_TRACES", raising=False)
-    positions = np.asarray([0, CHUNK - 1, CHUNK, 409 * CHUNK, DEPTH - 1])
-
-    def run(args, *, env, check, timeout):
-        assert check and timeout > 3600 and env["M5_LIVE_BOUNDARIES"] == "1"
-        data = np.load(args[2], mmap_mode="r", allow_pickle=False)
-        assert data.shape == (users, DEPTH) and data.dtype == np.uint32
-        for slot in range(users):
-            np.testing.assert_array_equal(data[slot, positions], fixtures.slot_tokens(slot, positions))
-        Path(args[3]).write_text(
-            json.dumps(
-                dict(
-                    live=True,
-                    slots=list(range(users)),
-                    tokens=users * DEPTH,
-                    chunks=410 * users,
-                    forwards=410 * users // width,
-                    padding=1024 * users,
-                )
-            )
-        )
-
-    monkeypatch.setattr(worker, "subprocess", SimpleNamespace(run=run))
-    monkeypatch.setattr(worker, "_shutdown_worker", lambda _: None)
-    worker._drive_runtime("dgen-python", tmp_path, None, width, None, fixtures.BOUNDARY_LENGTHS)
-
-
-@pytest.mark.parametrize("width,extra", [(1, 0), (4, 0), (4, 1)])
-def test_runtime_cancellation_inputs(tmp_path, monkeypatch, width, extra):
-    from models.demos.nemochonk_flash_422b_a24b_preview.tests import producer_inputs as fixtures
-    from models.demos.nemochonk_flash_422b_a24b_preview.tests.pipeline import test_handoff as worker
-
-    monkeypatch.setenv("TT_D_GEN_HOME", str(tmp_path))
-    monkeypatch.setenv("M5_RUNTIME_CANCEL", "1")
-    monkeypatch.delenv("M5_RUNTIME_FULL_DEPTH", raising=False)
-
-    def run(args, **kwargs):
-        assert args[4:] == ["--cancel"]
-        prompts = json.loads(Path(args[2]).read_text())
-        assert list(map(len, prompts)) == [5121] * SLOTS + [65, 33]
-        assert [s[0] for s in prompts] == [fixtures.slot_tokens(i, 0) for i in range(SLOTS + 2)]
-        tokens = CHUNK + (SLOTS - 1) * 5121 + 65
-        chunks = 1 + 3 * (SLOTS - 1) + 1
-        forwards = ceil(chunks / width) + extra
-        data = dict(
-            live=True,
-            slots=list(range(SLOTS)),
-            tokens=tokens,
-            chunks=chunks,
-            forwards=forwards,
-            padding=forwards * width * CHUNK - tokens,
-            aborted=2,
-            retired=SLOTS,
-        )
-        Path(args[3]).write_text(json.dumps(data))
-
-    monkeypatch.setattr(worker, "subprocess", SimpleNamespace(run=run))
-    monkeypatch.setattr(worker, "_shutdown_worker", lambda _: None)
-    worker._drive_runtime("dgen-python", tmp_path, None, width, None, fixtures.BOUNDARY_LENGTHS)
 
 
 def test_native_event_fences(expect_error):
