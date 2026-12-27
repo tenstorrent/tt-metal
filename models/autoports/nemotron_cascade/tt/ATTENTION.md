@@ -1429,3 +1429,77 @@ full K,V control code and replay. The two-thread CPU calculation
 took 69 s including startup. No board jobs were added. Documentation
 overlapped computation plus about 0.012 h afterwards, against
 0.02 h estimated.
+
+### Precision of the GQA projections, Dec 27 UTC
+
+The 1M miss prompted a second set of controls. Compensating Mamba, expert
+and TP reductions upstream can lower inherited residual error. In that
+regime the errors local to an attention layer may matter more.
+
+`attention_error.py` used the 8df9c01ca0f captures ending at 33,152 and
+1,048,576. It kept the measured earlier K,V and every observed incoming
+residual fixed. It reprojected the last 1,408 and 16,384 tokens respectively,
+including their K,V. Both trajectories used FP32 matmul accumulation, online
+attention and O reduction. A split operand means BF16 rounded high plus its
+BF16 residual. These are CPU precision controls, excluding HiFi4 product
+alignment error and SFPU effects. The metric is the root sum of squares
+across layers 5, 12, 19, 26, 33 and 42 of each layer's relative post-residual
+L2 error against the same operation in FP32. This aggregate measures the
+local errors at fixed inputs. It does not predict final logit error.
+
+| Change relative to original attention, all with FP32 TP | 33,152 | 1,048,576 |
+|---|---:|---:|
+| BF16 input, Q, K, V and output operand | .011490 | .005518 |
+| Split input | .008229 | .004641 |
+| Split input and O operand | .007376 | .002463 |
+| Split input and O operand plus ideal unrounded Q | .006447 | .000151 |
+
+The short set used absolute rows 31744, 31871, 32766, 32767, 32768, 32895,
+32896, 33013, 33023, 33024 and 33151. The long set used 1032192, 1048191,
+1048192, 1048437 and 1048575. The low ideal-Q error on the long set benefits
+from identical K,V used by the teacher and all variants before 1032192.
+
+`query_sensitivity.py` measures the effect of rounding Q on top of the split
+input and O operand. All device simulations share the measured K,V, except
+the last row where they use BF16 versions of the exact teacher K,V.
+The synthetic reference draws each K,V independently and uniformly between
+the BF16 cell's nearest-rounding midpoints, with seed 8153. This estimates
+rounding uncertainty only. It cannot capture inherited upstream drift.
+
+| Reference and incoming residual for the 1M comparison | BF16 Q | Split Q | FP32 Q |
+|---|---:|---:|---:|
+| Same fixed live K,V and residuals, all layers | .002460 | .00000886 | .00000592 |
+| Synthetic higher-precision K,V, same residuals, all layers | .002942 | .001657 | .001657 |
+| Actual FP32 teacher L5 K,V, same TT residual | .001481 | .001399 | .001399 |
+| Full L5 teacher including upstream residual | .005831 | .005841 | .005841 |
+| Exact incoming L5 residual on both paths, rounded teacher K,V on test | .000648 | .000115 | .000115 |
+
+The final row used 26 teacher positions, 1032192, 1048191, every 17 rows
+from 1048192 through 1048566, and 1048575. The relative O update went
+from .001396 to .000248 and worst row after residual from .001050 to .000178.
+This motivates checking split Q after the upstream precision work.
+
+`CASCADE_WIDE_ATTENTION` starts at 0. Mode 1 retains a second BF16 term
+of the normalized residual inside the Q,K,V projection. Mode 2 additionally
+splits the normalized FP32 attention result for the O projection. During
+decode, the low RMS operand and the two O operands share CB60 storage.
+The QKV publication barrier separates their lifetimes. The extra storage
+uses worker slab bytes 131072 through 303103 when worker TP is enabled.
+T32 and larger prompts use two contiguous 1024-column planes per row for
+the O projection. These paths keep the 128-token page format and the
+KV allocation unchanged. They reuse the original FPU weights.
+
+HiFi4 additional work at 1.35 GHz is 127.43 µs per 1024-token projection
+for 40 QKV columns and 48.55 µs for 84 O columns. At B1, executing
+the full 32-row tiles adds 3.98 and 1.52 µs of FPU work per layer.
+Splitting Q adds one more QK product on each page. At 1M this adds
+86.7 ms of FPU work across six layers for the final 1024-row chunk on
+110 workers, roughly 44 s for an entire cold prompt at the compute peak.
+Wall-time effects depend on overlap with existing work.
+
+Estimated total investigation and implementation 1.5 h. The first
+six-layer bound took 04:37:09–04:39:29, .039 h. Modes 1 and 2 were
+committed at 7c3dfe0d44a and the first hardware test at 967256a833b
+by 04:45:33, .101 h for implementation and test preparation. The
+inherited-cache controls ran 04:45:15–04:47:31 and the 26-row
+teacher 04:52:17–04:53:29 (.058 h combined including CPU overlap).
