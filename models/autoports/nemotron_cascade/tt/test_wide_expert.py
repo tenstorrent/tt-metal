@@ -54,6 +54,8 @@ def check(mesh, pool, weights, cpu, folder, index, widths, relays, heights, pipe
     )
     gold = block(x[None])[0]
     gate = block.mixer.gate(block.norm(x))[2].reshape(-1, 6).sort(1).values
+    gate_scores = (block.norm(x) @ block.mixer.gate.weight.T).sigmoid().gather(1, gate)
+    coeff = gate_scores * 2.5 / gate_scores.sum(1, keepdim=True)
     del block
     assert torch.isfinite(gold).all()
     original = {}
@@ -127,6 +129,20 @@ def check(mesh, pool, weights, cpu, folder, index, widths, relays, heights, pipe
             error = (actual - gold[:n]).norm(dim=1)
             denom = (gold[:n] - x[:n]).norm(dim=1)
             assert torch.isfinite(error).all() and (denom > 0).all()
+            if precise:
+                large = torch.where(same & (error > 0.001 * denom))[0]
+                if len(large):
+                    print(
+                        "Unexpected matched-row error",
+                        index,
+                        n,
+                        len(large),
+                        [
+                            (i, float(error[i] / denom[i]), gate[i].tolist(), coeff[i].tolist())
+                            for i in large[:8].tolist()
+                        ],
+                        flush=True,
+                    )
             us = bench(mesh, step, 24 if n == 1 else 4)
             print(
                 json.dumps(
