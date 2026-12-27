@@ -3,7 +3,7 @@
 #pragma once
 #include "api/dataflow/dataflow_api.h"
 
-template <uint32_t bytes = 2048>
+template <uint32_t bytes = 2048, bool defer = false>
 inline void column(uint32_t cb, uint32_t addr, uint32_t col, uint32_t stride, uint32_t rows = 4) {
     const InterleavedAddrGen<true> tensor = {.bank_base_address = addr, .page_size = bytes};
     cb_reserve_back(cb, rows);
@@ -11,8 +11,10 @@ inline void column(uint32_t cb, uint32_t addr, uint32_t col, uint32_t stride, ui
     for (uint32_t i = 0; i < rows; ++i) {
         noc_async_read_page(i * stride + col, tensor, base + i * bytes);
     }
-    noc_async_read_barrier();
-    cb_push_back(cb, rows);
+    if constexpr (!defer) {
+        noc_async_read_barrier();
+        cb_push_back(cb, rows);
+    }
 }
 
 inline void input(uint32_t cb, uint32_t core, uint32_t group) {

@@ -28,17 +28,32 @@ void kernel_main() {
             column(49, get_arg_val<uint32_t>(3), core + group * 128, 32);
 #endif
         }
+#if !(WIDE_PREFETCH & 1)
         if (core < 84 && !group) {
             column(3, get_arg_val<uint32_t>(2), core, 84, 32);
         }
 #endif
+#endif
         if (core < 84) {
+#if WIDE_PREFETCH & 2
+            // The relay uses writes and atomics only. Finish the four
+            // residual reads after all workers have their K columns.
+            static_assert(PIPE_POST && FP32_INPUT && (WIDE_RETURN == 3 || WIDE_RETURN == 4));
+            column<4096, true>(35, get_arg_val<uint32_t>(1), core + group * 336, 84);
+#else
             input(35, core, group);
+#endif
         }
 #ifdef PIPE_POST
         // Gather group g+1 while the writer exchanges group g. All
         // workers participate in the local delivery barriers.
         gather<49, 32>(core);
+#if WIDE_PREFETCH & 2
+        if (core < 84) {
+            noc_async_read_barrier();
+            cb_push_back(35, 4);
+        }
+#endif
 #endif
 #else
         if (core < 84) {

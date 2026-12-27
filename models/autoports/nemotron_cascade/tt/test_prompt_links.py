@@ -75,6 +75,11 @@ def benchmark(mesh, ring, layer, index, x, settings, reps):
     valid(length)
     trials = []
     for label in settings:
+        if label.startswith("prefetch"):
+            if expert or not wide_input or length == 128 or os.getenv("CASCADE_WIDE_RETURN") not in ("3", "4"):
+                raise ValueError("Prefetch requires a grouped wide post with K-column relays")
+            trials.append(dict(CASCADE_WIDE_PREFETCH=label.removeprefix("prefetch"), CASCADE_TP_OWNER="2"))
+            continue
         if label.startswith("return"):
             if expert or not wide_input:
                 raise ValueError("Wide returns require a wide mixer or attention post")
@@ -195,7 +200,8 @@ if __name__ == "__main__":
         "--settings",
         nargs="+",
         required=True,
-        help="Use returnN for wide posts, prime for FP32 partials or owner1, owner2, lead,balance,store[,chunk[,rotate[,y0,y1]]]",
+        help="Use returnN or prefetchN for wide posts, prime for FP32 partials or owner1, owner2, "
+        "lead,balance,store[,chunk[,rotate[,y0,y1]]]",
     )
     parser.add_argument("--reps", type=int, default=9)
     options = parser.parse_args()

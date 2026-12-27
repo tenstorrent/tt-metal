@@ -3082,3 +3082,47 @@ and 10 µs per T128 with a local relay or earlier availability.
   running the new C++ gather for both NoCs checked 35,840
   distinct 8 KiB deliveries, each relay dependency and
   32,256 live destination blocks before publication.
+
+
+### Wide return comparison and asynchronous reads
+
+1c1c7332195, 20261227-053152. Measured 23.007 s on device,
+0.06 h active and roughly 0.27 h queued. Use
+`CASCADE_TP_FP32=1 CASCADE_WIDE_MAMBA=0 CASCADE_WIDE_ATTENTION=2 CASCADE_WIDE_RETURN=1`
+with `tt.test_prompt_links --settings return3 return4 return5 --layers 0 5 --lengths 128 1024 512 256 --reps 7`.
+The fixture tests the projection and skip with a FP32 residual,
+including on layer 0. The actual first layer loads embeddings.
+Each trial checks every output on all four ranks against mode 1,
+including every set of five replays in cyclically rotated order.
+
+| Layer | Rows | Mode 1 µs | Mode 3 µs | Mode 4 µs | Mode 5 µs |
+|---|---:|---:|---:|---:|---:|
+| 0 | 128 | 188.386 | 128.674 | 127.812 | 227.184 |
+| 0 | 256 | 308.280 | 189.600 | 187.961 | 375.647 |
+| 0 | 512 | 532.214 | 307.856 | 307.168 | 632.656 |
+| 0 | 1024 | 903.303 | 534.044 | 536.290 | 1129.633 |
+| 5 | 128 | 185.364 | 123.872 | 123.514 | 224.038 |
+| 5 | 256 | 311.479 | 190.460 | 189.255 | 366.724 |
+| 5 | 512 | 512.430 | 307.890 | 307.826 | 641.823 |
+| 5 | 1024 | 904.241 | 537.162 | 534.933 | 1123.824 |
+
+All comparisons passed. Recommend mode 3. It has one fewer set
+of global barriers than mode 4 and those modes differ by at
+most 2.25 µs on any median. Some individual trials showed host
+noise, e.g. 607.061 µs at mode 3 T128 layer 0. Extrapolating
+the medians for 23 Mamba and six attention layers with split
+activations saves 1.742/3.456/6.387/10.695 ms at
+128/256/512/1024 rows over the wide mode 1 control.
+
+Dec 27 05:33–05:35 UTC. Estimated 0.10 h for a second trial,
+0.03 h active through host checks. Projection weight reads
+cost at least 5,505,024 B / 512 GB/s = 10.75 µs.
+Residual reads require 1,376,256 B per 128 rows or 2.69 µs.
+Covering all of them with the local relay could save 32.26 µs
+of peak-bandwidth service per T1024. Expect 10–22 µs measured
+on this program, or .29–.64 ms for a prompt with 29 such posts.
+CASCADE_WIDE_PREFETCH bit 1 gives the otherwise idle writer
+the initial weight transfer. Bit 2 overlaps FP32 residual reads
+with relay writes before publishing CB35. The embedding path
+keeps its existing read barriers. Only pipelined wide posts with
+modes 3 and 4 use the probe. Sixteen offline SFPI builds passed.

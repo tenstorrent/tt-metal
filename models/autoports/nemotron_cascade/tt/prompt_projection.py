@@ -420,6 +420,15 @@ def _run(
             flags.append(("WIDE_RETURN", str(exchange)))
     if pipeline:
         flags.append(("PIPE_POST", "1"))
+        if wide and exchange in (3, 4):
+            prefetch = int(os.getenv("CASCADE_WIDE_PREFETCH", "0"))
+            if prefetch not in range(4):
+                raise ValueError("Use CASCADE_WIDE_PREFETCH=0..3 for grouped wide posts")
+            if not fp_input:
+                # The embedding reader uses a different sequence of read barriers.
+                prefetch &= 1
+            if prefetch:
+                flags.append(("WIDE_PREFETCH", str(prefetch)))
     if not post:
         if dual:
             flags.append(("PROMPT_DUAL", str(dual)))
