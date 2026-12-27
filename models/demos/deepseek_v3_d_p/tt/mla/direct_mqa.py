@@ -9,7 +9,6 @@ import torch
 
 import ttnn
 from models.demos.common.prefill.prefill_chunk import CHUNK_START_ALIGN
-from models.demos.deepseek_v3_d_p.tt.kv_ack import zero_cache_padding
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import TtIndexer
 from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import SparseKvDispatchPart, sparse_kv_dispatch_supported
 from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_transport import SparseKvTransport
@@ -84,7 +83,6 @@ class TtDirectMQA(SparseKvTransport):
             raise ValueError("Expected whole sequence stripes and TP head groups")
         self.active_seq_len = layout.chunk
         self.logical_depth = layout.max_seq
-        self.pad_alignment = layout.pad_alignment
         self.local_rows = layout.chunk // layout.sp
         self.stripe = self.local_rows // layout.tp
         # The dispatch decision uses the chunk start. The score kernel uses its populated length.
@@ -169,21 +167,6 @@ class TtDirectMQA(SparseKvTransport):
             split_memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
 
-    def _clear_tail(self, cache, slot, end, metadata):
-        if metadata is not None or end % self.pad_alignment:
-            zero_cache_padding(
-                cache,
-                self.local,
-                self.layer_num,
-                self.active_seq_len,
-                self.sp_axis,
-                self.tp_axis,
-                slot=slot,
-                end=end,
-                metadata=metadata,
-                pad_align=self.pad_alignment,
-            )
-
     def write_kv(self, x, cache, slot, start, end, metadata=None):
         # Both paths return one stripe per device in SP-major, TP-minor order.
         # A rotated prefix shifts the source window.
@@ -207,7 +190,6 @@ class TtDirectMQA(SparseKvTransport):
             tp_axis=None if direct else self.tp_axis,
             full_mesh=direct,
         )
-        self._clear_tail(cache.kvpe.storage, slot, end, metadata)
         return query
 
     def __call__(self, x, cache: MlaKvCaches, *, slot, start, end, device_chunk=None):
@@ -234,8 +216,7 @@ class TtDirectMQA(SparseKvTransport):
             dtype=ttnn.bfloat16,
             layout=ttnn.TILE_LAYOUT,
         )
-        # An unaligned end also warms both host-scalar cache clears. Use
-        # the existing first stripe for dispatch without borrowing a long slot.
+        # Use the first stripe for dispatch without borrowing a long slot.
         out = self._forward(
             x, cache, 0, CHUNK_START_ALIGN, self.active_seq_len - 1, None, compact=self._dispatch is not None
         )
@@ -259,7 +240,6 @@ class TtDirectMQA(SparseKvTransport):
             actual_end=end,
             metadata=metadata,
         )
-        self._clear_tail(cache.index, slot, end, metadata)
         query = self.write_kv(x, cache, slot, start, end, metadata)
         vk = cache.kvpe.storage
         batch = slot * self.layer_num + self.local

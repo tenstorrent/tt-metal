@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 
 import pytest
+import torch
 
 from models.demos.common.prefill.runners.migration import device_map_rank_sidecar_path
 from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.layer_state import (
@@ -229,16 +230,15 @@ def test_flash_state_verdict(tmp_path, monkeypatch, expect_error, rank, ranks, s
 
 
 @pytest.mark.parametrize("length", [1, 16, 31, 32, 33, 127, 128, 129, 159, 160, 161, 639, 640, 641, 1360, 2559, 2560])
-def test_migration_padding_window(length, expect_error):
-    """Read exactly through the next migration boundary, even across TP and SP stripes."""
+def test_migration_live_rows(length):
+    """A partial record can contain a previous request. Only the live rows belong to this slot."""
     import struct
 
     from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.kv_layout import BFP8_TILE_BYTES, KV_PITCH, RECORD
     from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.validation import decode_layer
 
     start = 19 * 2560
-    stop = start + ((length + 127) // 128) * 128
-    expected = list(range(start, stop, 32))
+    expected = list(range(start, start + length, RECORD))
     records = [[bytearray(size) for _ in expected] for size in (RECORD * KV_PITCH, 4 * BFP8_TILE_BYTES)]
 
     def read(cid, positions):
@@ -261,21 +261,10 @@ def test_migration_padding_window(length, expect_error):
     assert {t.shape[0] for t in result.values()} == {length}
     assert result["value"][-1, 0] == result["index_key"][-1, 0] == 1
 
-    if length % 128:
-        # The first and last padding rows may belong to different chips.
-        for token in {length, len(expected) * RECORD - 1}:
-            page, row = divmod(token, RECORD)
-            for field in (0, 256, 512, 528, KV_PITCH - 1):
-                offset = row * KV_PITCH + field
-                records[0][page][offset] = 1
-                with expect_error(ValueError, "Nonzero Flash KV padding"):
-                    decode_layer(3, length, None, read, start=start)
-                records[0][page][offset] = 0
-            previous = records[1][page][:]
-            mark_index(token)
-            with expect_error(ValueError, "Nonzero Flash index padding"):
-                decode_layer(3, length, None, read, start=start)
-            records[1][page] = previous
+    if length % RECORD:
+        records[0][-1][(length % RECORD) * KV_PITCH] = 0x7F
+        mark_index(length)
+        torch.testing.assert_close(decode_layer(3, length, None, read, start=start), result, atol=0, rtol=0)
 
 
 def test_incomplete_migration_window(expect_error):

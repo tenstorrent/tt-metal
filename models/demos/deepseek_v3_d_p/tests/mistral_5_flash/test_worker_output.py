@@ -12,7 +12,7 @@ import ttnn
 from models.demos.common.prefill.adapter import get_adapter
 from models.demos.common.prefill.runners import migration, prefill_producer
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.kv_layout import CONFIGS, KvLayout
-from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.validation import check_worker_padding, count_worker_output
+from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.validation import check_worker_output, count_worker_output
 from models.demos.deepseek_v3_d_p.tt.runners import output_check
 
 
@@ -73,9 +73,7 @@ def test_last_rank_checks_all_real_state(worker, field, monkeypatch, capsys, exp
     else:
         check()
     out = capsys.readouterr().out
-    assert seen[:4] == [(0, 48, 15, 0, 1), (1, 48, 15, 0, 1), (2, 51, 15, 0, 80), (3, 51, 15, 0, 440)]
-    assert seen[4:] == [(cid, layer, 15, 0, 4) for layer in (27, 32, 36, 40, 44, 48) for cid in (0, 1)]
-    assert "Flash migration padding windows=6 slots=1 live_ends={15: 1}" in out
+    assert seen == [(0, 48, 15, 0, 1), (1, 48, 15, 0, 1), (2, 51, 15, 0, 80), (3, 51, 15, 0, 440)]
     assert f"[pp rank 1] {output_check.VERDICT} {'FAIL' if field else 'ok'}" in out
     if field:
         assert f"Flash output {field} nonfinite_rows=1 " in out
@@ -107,46 +105,9 @@ def test_only_live_index_and_kv_rows_are_checked(worker, expect_error):
             count_worker_output(state, extent, read)
 
 
-@pytest.mark.parametrize("end", [49_984, 50_000, 50_047, 50_048, 51_200])
-def test_worker_checks_latest_padding_after_a_longer_request(worker, end, expect_error):
-    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.kv_layout import KV_PITCH
-
-    state, pages = worker
-    high_water = {0: 1_048_576, 15: 51_200}
-    state.live_prefixes = {0: 1_048_576, 15: end}
-    dirty, seen = None, []
-
-    def read(cid, layer, slot, positions):
-        assert slot == 15 and layer >= 26
-        seen.append((cid, layer, tuple(positions)))
-        data = [pages[cid][:] for _ in positions]
-        if dirty and dirty[:2] == (cid, layer):
-            page, row = divmod(dirty[2] - positions[0], 32)
-            if cid == 0:
-                data[page][(row + 1) * KV_PITCH - 1] = 1
-            else:
-                face, r = 2 * (row // 16), row % 16
-                data[page][16 * face + r] = 127
-                data[page][64 + 256 * face + 16 * r] = 64
-        return data
-
-    def check():
-        return check_worker_padding(state, high_water, read, range(26, 52))
-
-    if end % 128 == 0:
-        assert check() == 0 and not seen
-        return
-    assert check() == 6
-    expected = tuple(range((end - 1) // 32 * 32, 50_048, 32))
-    assert seen == [(cid, layer, expected) for layer in (27, 32, 36, 40, 44, 48) for cid in (0, 1)]
-    for dirty in ((0, 27, end), (0, 48, 50_047), (1, 27, end), (1, 48, 50_047)):
-        with expect_error(ValueError, "padding"):
-            check()
-
-
 @pytest.mark.parametrize("live", [{}, {15: 0}, {15: 51_201}, {14: 50_000}, {15: 50_000, 16: 1}])
 def test_worker_rejects_invalid_live_prefixes(worker, live, expect_error):
     state, _ = worker
     state.live_prefixes = live
     with expect_error(ValueError, "live prefixes"):
-        check_worker_padding(state, {15: 51_200}, None, range(26, 52))
+        check_worker_output(1, state, SimpleNamespace(shape=(4, 4)), {15: 51_200})

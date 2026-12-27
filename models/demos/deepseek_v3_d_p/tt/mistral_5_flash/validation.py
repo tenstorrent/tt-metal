@@ -13,12 +13,12 @@ from safetensors import safe_open
 from models.demos.common.prefill.runners.kv_decode import decode_bfp8_chunk, decode_scaled_fp8_kv_rows
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import kda_chunk_n_tokens
 
-from .kv_layout import BFP8_TILE_BYTES, CONFIGS, KINDS, KV_PAD_ALIGNMENT, KV_PITCH, RECORD, KvLayout
+from .kv_layout import BFP8_TILE_BYTES, CONFIGS, KINDS, KV_PITCH, RECORD, KvLayout
 from .model_config import FlashConfig
 
 
-def decode_layer(layer, length, geo, read, *, start=0, check_padding=True):
-    """Decode live rows at a final boundary. Skip the padding check for a slice of a longer prefix."""
+def decode_layer(layer, length, geo, read, *, start=0):
+    """Decode only the live rows from the records intersecting the requested interval."""
 
     def pages(cid, positions, size):
         records = read(cid, positions)
@@ -29,29 +29,15 @@ def decode_layer(layer, length, geo, read, *, start=0, check_padding=True):
     if layer in FlashConfig.DSA_LAYERS:
         if start < 0 or start % RECORD or length <= 0:
             raise ValueError("Expected a record-aligned start and a positive DSA length")
-        end = start + length
-        padding = -end % KV_PAD_ALIGNMENT if check_padding else 0
-        positions = range(start, end + padding, RECORD)
+        positions = range(start, start + length, RECORD)
 
         def decode(cid, width, record_bytes):
             raw = pages(cid, positions, record_bytes)
-            # A stale FP8 value multiplied by a zero scale would look clean
-            # after decoding. Check the full DRAM row, including scales and pitch.
-            if padding and cid == 0:
-                for page_idx in range(length // RECORD, len(raw)):
-                    first = max(0, length - page_idx * RECORD)
-                    if any(raw[page_idx][first * KV_PITCH :]):
-                        raise ValueError(f"Nonzero Flash KV padding in layer {layer} after token {end}")
-            # Decode all validated pages in one pass, bounded by the input chunk.
             if cid == 0:
                 rows = torch.frombuffer(bytearray().join(raw), dtype=torch.uint8).reshape(-1, KV_PITCH)
                 values = decode_scaled_fp8_kv_rows(rows, width)
             else:
                 values = decode_bfp8_chunk(b"".join(raw), width, pages=len(raw))
-            # A partial tiled index record goes through the BFP8_B packer.
-            # Compare zero values in face order using the common wire decoder.
-            if padding and cid == 1 and values[length:].count_nonzero():
-                raise ValueError(f"Nonzero Flash index padding in layer {layer} after token {end}")
             return values[:length]
 
         packed = decode(0, 576, RECORD * KV_PITCH)
@@ -206,9 +192,7 @@ def count_worker_output(state, slot_extents, read):
             def pages(cid, positions):
                 return read(cid, layer, slot, positions)
 
-            # This verdict counts nonfinite live values only. The migration
-            # checks validate the padding separately at the final boundary.
-            fields = decode_layer(layer, rows, state.kda_states.geometry, pages, start=start, check_padding=False)
+            fields = decode_layer(layer, rows, state.kda_states.geometry, pages, start=start)
             for key, value in fields.items():
                 nonfinite = ~value.abs().amax(dim=-1).isfinite()
                 bad, total = counts.get(key, (0, 0))
@@ -218,29 +202,6 @@ def count_worker_output(state, slot_extents, read):
             check(dsa_layer, start, min(CHUNK, length - start))
         check(last, 0, length)
     return counts
-
-
-def check_worker_padding(state, slot_extents, read, layers):
-    """Blaze tracks the longest served request. Only the current prefix locates its migration padding."""
-    ends = state.live_prefixes
-    if ends.keys() != slot_extents.keys() or any(not 0 < end <= slot_extents[s] for s, end in ends.items()):
-        raise ValueError("Flash live prefixes disagree with served slot extents")
-    checked = 0
-    for slot, end in sorted(ends.items()):
-        if end % KV_PAD_ALIGNMENT == 0:
-            continue
-        # A boundary on a 32-row record still has up to three following records to clear.
-        start = (end - 1) // RECORD * RECORD
-        for layer in layers:
-            if layer not in FlashConfig.DSA_LAYERS:
-                continue
-
-            def pages(cid, positions):
-                return read(cid, layer, slot, positions)
-
-            decode_layer(layer, end - start, state.kda_states.geometry, pages, start=start)
-            checked += 1
-    return checked
 
 
 def check_worker_output(rank, state, mesh_device, slot_extents):
@@ -261,15 +222,12 @@ def check_worker_output(rank, state, mesh_device, slot_extents):
     if any(table.config(i).num_slots != state.kda_states.num_slots for i in range(len(CONFIGS))):
         raise ValueError("Flash table and user slot counts differ")
     ids = {(m, c): u for m, c, u in _build_device_map(mesh_device, tuple(mesh_device.shape))}
-    layers = validation_layers(ids, rank, 2)
+    validation_layers(ids, rank, 2)
+    ends = state.live_prefixes
+    if ends.keys() != slot_extents.keys() or any(not 0 < end <= slot_extents[s] for s, end in ends.items()):
+        raise ValueError("Flash live prefixes disagree with served slot extents")
     read = partial(_read_chunks, table, ids)
     counts = count_worker_output(state, slot_extents, read)
-    checked = check_worker_padding(state, slot_extents, read, layers)
-    print(
-        f"[pp rank {rank}] Flash migration padding windows={checked} slots={len(slot_extents)} "
-        f"live_ends={dict(sorted(state.live_prefixes.items()))}",
-        flush=True,
-    )
     for name, (bad, total) in counts.items():
         print(f"[pp rank {rank}] Flash output {name} nonfinite_rows={bad} rows={total}", flush=True)
     report_output_finite(

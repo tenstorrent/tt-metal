@@ -10,7 +10,6 @@ from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat, 
 
 CHUNK = 2560
 RECORD = 32
-KV_PAD_ALIGNMENT = 128  # The migration window spans up to four KV records.
 CONV_HISTORY = 3
 BFP8_TILE_BYTES = 1088
 KV_PITCH = 704  # 656 physical bytes rounded to the Blackhole DRAM page, checked at allocation.
@@ -30,7 +29,6 @@ class KvLayout:
     banks = 8
     chunk = CHUNK
     cache_format = MlaKvCacheFormat.SCALED_FP8
-    pad_alignment = KV_PAD_ALIGNMENT
     # The scaled-FP8 writer uses the latent field for separate V and K. Leave its RoPE tail zero.
     qk_rope_head_dim = 64
     blk = chunk // sp

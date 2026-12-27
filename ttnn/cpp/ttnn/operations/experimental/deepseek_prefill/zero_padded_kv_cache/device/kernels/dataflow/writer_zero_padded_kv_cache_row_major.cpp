@@ -6,7 +6,6 @@
 #include "api/dataflow/noc.h"
 #include "api/dataflow/circular_buffer.h"
 #include "api/tensor/noc_traits.h"
-#include "ttnn/cpp/ttnn/operations/experimental/deepseek_prefill/zero_padded_kv_cache/device/kernels/dataflow/zero_padded_kv_cache_bounds.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/deepseek_prefill/zero_padded_kv_cache/device/kernels/zero_padded_kv_cache_common.hpp"
 
 // Dataflow-only ROW_MAJOR pad cleanup. A cache page is one token row (including aligned row padding),
@@ -15,14 +14,10 @@
 void kernel_main() {
     constexpr uint32_t zero_cb = get_compile_time_arg_val(0);
     constexpr uint32_t row_page_bytes = get_compile_time_arg_val(1);
-    constexpr bool has_metadata = get_compile_time_arg_val(2);
-    constexpr uint32_t meta_cb = get_compile_time_arg_val(3);
-    constexpr auto cache_args = TensorAccessorArgs<4>();
+    constexpr auto cache_args = TensorAccessorArgs<2>();
 
     const uint32_t cache_addr = get_arg_val<uint32_t>(0);
-    Noc noc;
-    const auto bounds = zero_pad_bounds<has_metadata, cache_args.next_compile_time_args_offset()>(noc, meta_cb);
-    const auto w = zero_pad_compute_row_major_chip_work(bounds.slot, bounds.valid_global);
+    const ZeroPadRowMajorChipWork w = zero_pad_compute_row_major_chip_work();
     if (w.count == 0) {
         return;
     }
@@ -31,6 +26,7 @@ void kernel_main() {
     CircularBuffer zero(zero_cb);
     zero.reserve_back(1);
 
+    Noc noc;
     noc.async_write_zeros(zero, row_page_bytes);
     noc.write_zeros_l1_barrier();
 

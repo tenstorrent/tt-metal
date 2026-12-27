@@ -1715,14 +1715,6 @@ def flash_chunks(mesh, request, rotated_lengths):
             assert ((index - previous).norm(dim=-1) / rows.clamp_min(1e-12)).max() <= 0.10
             assert torch.corrcoef(torch.stack([index.flatten(), previous.flatten()]))[0, 1] >= 0.99
         assert all(torch.equal(a, b) for a, b in zip(untouched, pages(cache, 1 - slot), strict=True))
-        # On a recycled slot clear to the next 128-token boundary without erasing later rows.
-        if end in (3232, 641):
-            cut, stop = (192, 288) if end == 3232 else (1, 128)
-            for tensor in (kv, index):
-                stripe = tensor.chunk(16)[4]
-                assert stripe[cut - 1].count_nonzero() and not stripe[cut:stop].count_nonzero()
-                assert stripe[stop].count_nonzero()
-
         return out, expected
 
     for i, (slot, lengths) in enumerate([(1, [CHUNK, CHUNK]), (1, rotated_lengths), (0, [CHUNK]), (0, [641])]):
