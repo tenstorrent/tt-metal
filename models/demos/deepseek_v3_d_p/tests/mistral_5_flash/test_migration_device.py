@@ -11,7 +11,7 @@ import torch
 import ttnn
 from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.config import load_config
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import flash_stage_mesh
-from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.layer_state import live_table
+from models.demos.deepseek_v3_d_p.tests.test_kv_chunk_table import flash_stage_reader
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.model_config import FlashConfig
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import FlashStage
 
@@ -33,7 +33,7 @@ def test_gdp_export(mesh_device, device_params):
             mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=(4, 4), dims=(0, 1)),
         )
 
-    read = live_table(mesh, stage, state, cfg)
+    read = flash_stage_reader(mesh, stage, state, cfg)
     # Compute order groups Q, K0..K2 and V0..V2 before the owner gathers each head's pages.
     order = [
         base + lane * width + j
@@ -88,7 +88,7 @@ def test_dsa_export(mesh_device, device_params, request):
     state = stage.allocate_caches(mesh)
     att = stage.direct_mqa(mesh, cfg, ref.w[layer], layer)
     request.addfinalizer(att.release_sparse_mla_overlap_manager)
-    read = live_table(mesh, stage, state, cfg)
+    read = flash_stage_reader(mesh, stage, state, cfg)
     generator = torch.Generator().manual_seed(45)
     saved = {}
     refs = [ref.new_state(5120) for _ in range(2)]

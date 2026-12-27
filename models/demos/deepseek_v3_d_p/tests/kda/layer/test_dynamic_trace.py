@@ -224,10 +224,10 @@ def test_flash_gdp_relay_trace(mesh_device, device_params, request):
 
     from models.demos.common.prefill.chunk_layout import rotate_chunk_tokens
     from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.model import NemoChonkReference
+    from models.demos.deepseek_v3_d_p.tests.kda.utils import _device_shards
     from models.demos.deepseek_v3_d_p.tests.kimi_k3.test_k3_prefill_multiuser import _metadata_msg
-    from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.layer_state import live_table
-    from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.mesh import read as read_shards
     from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import chunk_to_device
+    from models.demos.deepseek_v3_d_p.tests.test_kv_chunk_table import flash_stage_reader
     from models.demos.deepseek_v3_d_p.tt.kda.multi_update import TtMultiUpdateKDA
     from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import CHUNK, FlashStage
     from tt_py_test_utils_common.measure.accuracy import assert_accurate
@@ -270,7 +270,7 @@ def test_flash_gdp_relay_trace(mesh_device, device_params, request):
         out = ttnn.to_torch(y, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh, mesh_shape=(4, 4), dims=(2, 3)))
         return out.reshape(CHUNK, -1)[torch.tensor(order).argsort()[:length]].clone()
 
-    read = live_table(mesh, stage, state, ref.cfg)
+    read = flash_stage_reader(mesh, stage, state, ref.cfg)
     cases, users, ends = [], {}, {}
     # Compare mixed placement against all-DRAM preparation with the same state.
     chosen = block.scan.preparation_l1_mask
@@ -322,4 +322,4 @@ def test_flash_gdp_relay_trace(mesh_device, device_params, request):
     # The last two SP owners in each column each have one unused lane.
     for slot, end in ends.items():
         carry = state.kda_states.load(0, slot, end, end, chunk_size=CHUNK)[1]
-        assert not read_shards(carry).reshape(4, 4, 3, 128, 64)[2:, :, 2].count_nonzero()
+        assert not torch.stack(_device_shards(carry)).reshape(4, 4, 3, 128, 64)[2:, :, 2].count_nonzero()

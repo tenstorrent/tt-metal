@@ -10,6 +10,7 @@ import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
+import ttnn
 from models.demos.common.prefill.prefill_chunk import PrefillChunk
 from models.demos.deepseek_v3_d_p.reference.mistral_5_flash import golden
 from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.golden import token_hash
@@ -196,26 +197,20 @@ def test_replay_enters_at_tokens_or_current_seam(tmp_path, rank, monkeypatch):
         loaded.append((kwargs["mesh_mapper"], kwargs["layout"]))
         return tensor
 
-    fake = SimpleNamespace(
-        from_torch=upload,
-        ShardTensor2dMesh=lambda mesh, mesh_shape, dims: dims,
-        uint32="uint32",
-        bfloat16="bf16",
-        TILE_LAYOUT="tile",
-        ROW_MAJOR_LAYOUT="row",
-    )
-    monkeypatch.setattr(resident, "ttnn", fake)
+    mesh = SimpleNamespace(shape=(4, 4))
+    monkeypatch.setattr(ttnn, "from_torch", upload)
+    monkeypatch.setattr(ttnn, "ShardTensor2dMesh", lambda mesh, mesh_shape, dims: dims)
     stage = SimpleNamespace(layout=SimpleNamespace(layers=list(range(26 * rank, 26 * (rank + 1)))))
     state = object()
 
     def forward(x, carry, *, chunks, prefix_lengths, after_layer):
         assert state is carry and chunks == [chunk] and prefix_lengths == {11: start}
         if rank:
-            assert loaded == [((2, 3), "tile")]
+            assert loaded == [((2, 3), ttnn.TILE_LAYOUT)]
             expected = rows.reshape(2, 3, 5632).transpose(0, 1)
             assert torch.equal(x[0, :, :2], expected)
         else:
-            assert loaded == [((2, None), "row")]
+            assert loaded == [((2, None), ttnn.ROW_MAJOR_LAYOUT)]
             assert x.shape == (1, 1, resident.CHUNK)
             assert x.flatten()[:4].tolist() == [8, 5, 8, 5]
         for i in stage.layout.layers:
@@ -224,7 +219,7 @@ def test_replay_enters_at_tokens_or_current_seam(tmp_path, rank, monkeypatch):
 
     model = SimpleNamespace(stage=stage, forward=forward)
     seen = []
-    resident.run_stage_chunk(None, model, state, tmp_path, chunk, [8, 5], lambda layer, _: seen.append(layer))
+    resident.run_stage_chunk(mesh, model, state, tmp_path, chunk, [8, 5], lambda layer, _: seen.append(layer))
     assert seen == list(stage.layout.layers)
 
 

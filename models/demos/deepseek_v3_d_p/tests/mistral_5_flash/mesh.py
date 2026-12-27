@@ -14,13 +14,13 @@ import ttnn
 from models.demos.common.prefill.adapter import PrefillRunParams, get_adapter
 from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.weights import FlashWeights
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import check_worker_l1
-from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.layer_state import live_table
 from models.demos.deepseek_v3_d_p.tests.moe_block.checkpoint import routed_cache
+from models.demos.deepseek_v3_d_p.tests.test_kv_chunk_table import flash_stage_reader
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash import transformer
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.block import FlashLayer
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import LAYERS_PER_STAGE, FlashStage
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import release_blocks
-from tt_py_test_utils_common.measure.accuracy import assert_accurate, nrmse, pcc
+from tt_py_test_utils_common.measure.accuracy import nrmse, pcc
 
 
 def metrics(actual, expected):
@@ -90,12 +90,6 @@ def allocation(mesh):
     return (view.total_bytes_allocated_per_bank, view.total_bytes_free_per_bank, mesh.num_program_cache_entries())
 
 
-def check_block(name, actual, expected, *, pcc=0.99, slice_dim=None):
-    assert_accurate(
-        expected.float(), actual.float(), name=name, pcc_threshold=pcc, nrmse_threshold=0.10, slice_dim=slice_dim
-    )
-
-
 def read(t):
     return torch.stack([ttnn.to_torch(c) for c in ttnn.get_device_tensors(t)])
 
@@ -136,7 +130,7 @@ def resident_stack(mesh, monkeypatch, users, *, full_rank=None, width=1, packed_
                 single = (grid.x, grid.y) == (12, 10)
                 assert layer.attention.scan._affine_relay.heads_per_relay_core == (1 if single else 2)
         state = adapter.allocate_kv_cache(mesh_device=mesh, hf_config=cfg, params=p)
-        read_state = live_table(mesh, rt.model.stage, state, rt.weights.cfg)
+        read_state = flash_stage_reader(mesh, rt.model.stage, state, rt.weights.cfg)
         rt.compile(state)
         check_dsa_workspace(rt.model)
         assert rt._state is state and not state.live_prefixes

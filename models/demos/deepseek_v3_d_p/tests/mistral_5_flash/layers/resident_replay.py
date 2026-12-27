@@ -14,6 +14,7 @@ import ttnn
 from models.demos.common.prefill.prefill_chunk import PrefillChunk
 from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.mesh import metrics
 from models.demos.deepseek_v3_d_p.tests.moe_block.checkpoint import check_placement, checkpoint_ids, packed_route_rows
+from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import chunk_to_device
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import CHUNK
 
 
@@ -25,18 +26,12 @@ def first_chunk_streams(composed, width, live):
     return rows.permute(2, 1, 3, 0, 4).reshape(width, CHUNK, 3, 5632)[:, :live]
 
 
-def replay_input(mesh, rows, *, dtype=ttnn.bfloat16):
-    n = rows.shape[0] // 3
-    # Only the live prefix is scored. A causal layer cannot use the repeated suffix.
-    rows = rows.reshape(n, 3, 5632).repeat((CHUNK + n - 1) // n, 1, 1)[:CHUNK]
-    packed = rows.transpose(0, 1).unsqueeze(0).contiguous()
-    return ttnn.from_torch(
-        packed,
-        mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=(4, 4), dims=(2, 3)),
-        layout=ttnn.TILE_LAYOUT,
-        device=mesh,
-        dtype=dtype,
-    )
+def replay_input(mesh, rows):
+    rows = rows.reshape(-1, 3, 5632)
+    if len(rows) < CHUNK:
+        # A causal layer cannot use the suffix outside the scored prefix.
+        rows = rows.repeat((CHUNK + len(rows) - 1) // len(rows), 1, 1)[:CHUNK]
+    return chunk_to_device(mesh, rows.transpose(0, 1).unsqueeze(0).contiguous(), (2, 3))
 
 
 def run_stage_chunk(mesh, model, state, root, chunk, tokens, observe):

@@ -45,6 +45,40 @@ def test_glm_merged_table_config_names_survive_protobuf_round_trip(tmp_path, mon
     assert [table.config_name(i) for i in range(table.num_configs())] == ["00", "01"]
 
 
+def flash_stage_reader(mesh, stage, state, cfg):
+    """Read only this stage's live pages using the Blaze producer and its physical mapping."""
+    from models.demos.common.prefill.runners.migration import _build_device_map, allgather_kv_stage_layouts
+    from models.demos.common.prefill.runners.prefill_producer import _read_chunks
+    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.migration import build_table, migration_stages
+    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import LAYERS_PER_STAGE
+    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.validation import decode_layer
+
+    layouts = allgather_kv_stage_layouts(mesh, migration_stages(stage, state), tuple(mesh.shape))
+    if len(layouts[0]) == 1:
+        # Standalone 4x4 runs need disjoint peer IDs to build a complete table. Only local pages are read.
+        rank = stage.layout.layers[0] // LAYERS_PER_STAGE
+        peer = 1 - rank
+        peer_id = ttnn.MeshId(1 + int(layouts[0][0]["fnids"][0][0].mesh_id))
+        for stages in layouts:
+            (local,) = stages
+            local["rank"] = rank
+            nodes = [[ttnn.FabricNodeId(peer_id, int(fid.chip_id)) for fid in row] for row in local["fnids"]]
+            stages.insert(peer, dict(local, rank=peer, first_layer=peer * local["count"], fnids=nodes))
+    table = build_table(cfg, layouts, state=state, users=stage.layout.slots)
+    ids = {(m, c): u for m, c, u in _build_device_map(mesh, tuple(mesh.shape))}
+
+    def read(layer, slot, length, *, start=0):
+        assert layer in stage.layout.layers
+        ttnn.synchronize_device(mesh)
+
+        def pages(cid, positions):
+            return _read_chunks(table, ids, cid, layer, slot, positions)
+
+        return decode_layer(layer, length - start, stage.layout.geo, pages, start=start)
+
+    return read
+
+
 def check_hybrid_table(table, model, token_layers, state_layers, *, kv_bytes, indexed, window, users=1):
     """Compare the published rows, adapter and migration driver against the model's independent layer schedule."""
     from unittest.mock import patch
