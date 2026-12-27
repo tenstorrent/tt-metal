@@ -442,6 +442,15 @@ class MultirankPccHarnessTests(unittest.TestCase):
         return matches[0]
 
     def test_flash_4x4_prefix_and_perf(self):
+        manifests = REPO / MANIFESTS
+        serial = json.loads((manifests / "mistral_5_flash_4x4.json").read_text())["env"]
+        packed_profile = json.loads((manifests / "mistral_5_flash_4x4_packed.json").read_text())["env"]
+        self.assertEqual(packed_profile, {**serial, "PREFILL_FORWARD_TOKENS_BUDGET": "10240"})
+        self.assertEqual(serial["PREFILL_CHUNK_SIZE"], "2560")
+        self.assertEqual(serial["PREFILL_LAYER_ACK_D2H"], "1")
+        self.assertEqual(serial["TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES"], "0")
+        self.assertEqual(serial["PREFILL_FABRIC_MODE"], "2d_torus_x")
+        self.assertEqual(serial["PREFILL_PP_LAYER_COUNTS"], "26,26")
         for config in ("sc1_4x4", "sc1_4x4_perf"):
             perf = config.endswith("_perf")
             for packed in (False, True):

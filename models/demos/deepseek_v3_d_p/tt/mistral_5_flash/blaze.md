@@ -58,8 +58,8 @@ Exercise the two 4×4 stages at both widths. Each transfer checks the three resi
 planes and their metadata, including packed continuations and the last valid position.
 
 ```bash
-for budget in 2560 10240; do
-    PREFILL_FORWARD_TOKENS_BUDGET="$budget" bash "$pkg/scripts/mistral_5_flash/galaxy.sh" \
+for suffix in '' _packed; do
+    bash "$launcher" --both "$pkg/tt/runners/manifests/mistral_5_flash_4x4$suffix.json" -- \
         python -m pytest "$pkg/tests/mistral_5_flash/pipeline/test_seam.py" -sxq
 done
 ```
@@ -92,7 +92,12 @@ export PREFILL_MODEL_DESCRIPTOR_PATH="$shared/$run_id/descriptor.json"
 Start the worker in the first shell. Wait for both ranks to enter the request loop.
 
 ```bash
-bash "$pkg/scripts/mistral_5_flash/galaxy.sh" python -m models.demos.common.prefill.runners.prefill_runner
+manifest="$pkg/tt/runners/manifests/mistral_5_flash_4x4.json"
+if [[ "$PREFILL_FORWARD_TOKENS_BUDGET" == 10240 ]]; then manifest="${manifest%.json}_packed.json"; fi
+worker_env=PREFILL_HF_MODEL,PREFILL_TTNN_CACHE,PREFILL_H2D_SERVICE_ID,PREFILL_LAYER_COMPLETION_RING
+worker_env+=,PREFILL_MIGRATION_EXPORT_TO_FILE,PREFILL_MIGRATION_TABLE_PATH,PREFILL_MIGRATION_DEVICE_MAP_PATH
+worker_env+=,PREFILL_MODEL_DESCRIPTOR_PATH,PREFILL_CHECK_OUTPUT_FINITE,TT_D_GEN_HOME
+bash "$launcher" --both "$manifest" --env "$worker_env" -- python -m models.demos.common.prefill.runners.prefill_runner
 ```
 
 Use a fresh worker for each producer run that sends shutdown.

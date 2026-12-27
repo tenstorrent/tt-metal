@@ -113,11 +113,13 @@ Select one routed layer per half to check only those two layers and their eight
 recorded inputs. Omit `M5_MOE_PAIR` for all 18 layers on each half.
 
 ```bash
-M5_MOE_PAIR=5,41 PREFILL_FORWARD_TOKENS_BUDGET=2560 bash "$pkg/scripts/mistral_5_flash/galaxy.sh" \
+inputs=M5_CHECKPOINT,M5_GOLDEN,M5_BLOCK_INPUTS,M5_MOE_EXTRA_REPLAYS,M5_MOE_PAIR,PREFILL_TTNN_CACHE
+manifest="$pkg/tt/runners/manifests/mistral_5_flash_4x4.json"
+M5_MOE_PAIR=5,41 bash "$launcher" --both "$manifest" --env "$inputs" -- \
     python -m pytest "$pkg/tests/moe_block/test_moe_block_models.py::test_serving_moe" -s
 ```
 
-Use a budget of 10240 to pack the four inputs into one F4 call per layer.
+Use `mistral_5_flash_4x4_packed.json` to pack the same four inputs into one F4 call per layer.
 
 On a cold network filesystem, you can read just the selected layers into the
 OS page cache before opening the Galaxy. This optional step reuses existing
