@@ -315,7 +315,9 @@ run's rule for keeping a change is served speed and accuracy; A changes no bit a
 **What decides instead, fixed before the run:** wave 1 against today's build, whole prompts in turns on one opening, at least three rounds each at 128, 512, 2048, 4096, 32768 and 131072 tokens and one at
 1,040,384: no length slower by more than 0.5 % (mean, beyond two standard errors), 131072 faster by at least 2 %, all checksums of the 16 path cases equal. One of them missed: A goes out.
 Open before that: the job itself ended with rc 1, because no case took the path "last portion without a tile of this core's" (to be taken at least once, with the right groups), and the checksums of the
-chosen groups at these four places have to be compared with the old form's.
+chosen groups at these four places have to be compared with the old form's. Both are p_aplaces (batch54.sh, d5da20123ad against 30cbba83614): the
+four places without clocks, and two cases that take the path, with counts expected from the geometry of 64 (26,624 tokens before) and 320 (30,720 before, chunk of 128). p_apair and p_dsaties go through the path as well, but
+only runs with clocks count it. The whole prompts are p_fab (tests/test_p_ab.py, 0cb6cec9d16 against bringup's prefill, which is d5da20123ad's).
 
 **p_fedge3, 27.12. 08:07Z (rc 1): the fused edge delivers wrong next inputs at 2048 tokens.** In three runs 378,144 / 378,147 / 378,099 of 50.2 million bytes differ from the three programs; images, post
 weights and residual are equal and nothing lies outside the regions. Cause open: unread memory in the comparison, a hole in what the edge delivers, or a race; not even which side is wrong is known.
@@ -365,6 +367,9 @@ tokens), same commit. No other queued job of prefill takes a text shorter than i
 sizes, with chip 2 late and with a ring of one packet; all six paths taken, lane flags right. Saved, ms a chain of nine fused edges: 2048 0.757 +- 0.482 (84 us an edge), 512 0.116 +- 0.065 (13), 128
 -0.027 +- 0.024 (-3). So by the rule 128 keeps the three programs. The job fails because one compared area is all zero at all three sizes and so proves nothing. By the code it is the open group, written only
 if a chunk's end is no multiple of 4. p_ffuse3 (90acd12ea93: A and the edge at 512 and 2048) names such areas, runs both chains also with T - 2 tokens, and fails if an area was never written at a size.
+
+**p_ffuse3, 27.12. 09:13 to 09:15Z (90acd12ea93, rc 0): the edge passes in the chain, too.** The area that stayed zero was the open group, at 2048, 512 and 128 tokens; at 2046, 510 and 126 tokens none is zero. 0 words
+differ in all 22 comparisons, among them both forms with an open group at each size. All six paths taken, no lane flag off. The edge goes into wave 1 at 512 and 2048.
 
 **p_fmix_b, 27.12. 09:11Z (5f6700fbec0, rc 0): item 8 works: large and small tasks in turns save 121 to 139 us a layer at 2048.** Layer 2, mixed4k, three rounds in turns on one opening, slowest chip, us:
 
