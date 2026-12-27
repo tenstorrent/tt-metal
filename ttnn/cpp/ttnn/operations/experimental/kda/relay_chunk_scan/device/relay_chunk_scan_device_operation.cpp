@@ -66,11 +66,7 @@ void RelayChunkScanOperation::validate_on_program_cache_miss(
     kda_factory_detail::check_same_device(in.packed, in.initial_state, operation_name, "initial_state");
     const auto& state = in.initial_state.logical_shape();
     if (in.slab_index) {
-        TT_FATAL(
-            state.rank() == 4 && state[2] > 0 && state[3] > 0 &&
-                (state[3] == state[2] || (state[3] == attrs.raw_output_width && state[3] < state[2])),
-            "{}: slab must be [entries, H, K, K] or [entries, H, K, raw_output_width] for raw output",
-            operation_name);
+        TT_FATAL(state.rank() == 4 && state[2] == state[3], "{}: slab must be [entries, H, K, K]", operation_name);
         kda_factory_detail::check_slab_index(
             in.packed,
             in.initial_state,
@@ -112,31 +108,13 @@ void RelayChunkScanOperation::validate_on_program_cache_miss(
     const uint32_t senders = 2 * attrs.num_links;
     const uint32_t chunks = attrs.local_rows / tt::constants::TILE_HEIGHT;
     TT_FATAL(attrs.num_links > 0, "{}: needs at least one link", operation_name);
-    kda_factory_detail::check_allocated_device_tensor(in.landing, operation_name, "landing");
-    kda_factory_detail::check_layout(in.landing, tt::tt_metal::Layout::TILE, operation_name, "landing");
-    kda_factory_detail::check_dtype(in.landing, tt::tt_metal::DataType::FLOAT32, operation_name, "landing");
-    kda_factory_detail::check_same_device(in.packed, in.landing, operation_name, "landing");
-    const auto& memory = in.landing.memory_config();
-    TT_FATAL(
-        memory.buffer_type() == tt::tt_metal::BufferType::L1 &&
-            memory.memory_layout() == tt::tt_metal::TensorMemoryLayout::HEIGHT_SHARDED &&
-            memory.shard_spec().has_value(),
-        "{}: landing must be height-sharded in L1",
-        operation_name);
-    const auto& shard = *memory.shard_spec();
-    const uint32_t landing_states = shard.shape[0] / key_dim;
-    TT_FATAL(
-        landing_states == relay_landing_slots || landing_states == 2 * relay_landing_slots,
-        "{}: landing must provide entry and final states for one or two heads per relay core",
-        operation_name);
-    const RelayPlacement placement{heads, attrs.num_links, landing_states / relay_landing_slots};
-    const uint32_t relay_cores = placement.relay_cores();
+    const uint32_t relay_cores = relay_chunk_scan_relay_cores(heads, attrs.num_links);
     TT_FATAL(
         attrs.cores.size() > senders + relay_cores && (attrs.cores.size() - senders - relay_cores) % heads == 0,
         "{}: needs the same number of cores per head, then two senders per link, then {} relay cores",
         operation_name,
         relay_cores);
-    const uint32_t cores_per_head = placement.cores_per_head(attrs.cores.size());
+    const uint32_t cores_per_head = relay_chunk_scan_cores_per_head(attrs.cores.size(), heads, attrs.num_links);
     TT_FATAL(
         chunks % cores_per_head == 0,
         "{}: a head's {} cores must split its {} chunks evenly",
@@ -201,6 +179,18 @@ void RelayChunkScanOperation::validate_on_program_cache_miss(
         fabric_packet_headers_per_risc(mesh->arch()));
 
     const std::vector<CoreCoord> relay_core_list(attrs.cores.end() - relay_cores, attrs.cores.end());
+    kda_factory_detail::check_allocated_device_tensor(in.landing, operation_name, "landing");
+    kda_factory_detail::check_layout(in.landing, tt::tt_metal::Layout::TILE, operation_name, "landing");
+    kda_factory_detail::check_dtype(in.landing, tt::tt_metal::DataType::FLOAT32, operation_name, "landing");
+    kda_factory_detail::check_same_device(in.packed, in.landing, operation_name, "landing");
+    const auto& memory = in.landing.memory_config();
+    TT_FATAL(
+        memory.buffer_type() == tt::tt_metal::BufferType::L1 &&
+            memory.memory_layout() == tt::tt_metal::TensorMemoryLayout::HEIGHT_SHARDED,
+        "{}: landing must be height-sharded in L1",
+        operation_name);
+    const auto& shard = *memory.shard_spec();
+    constexpr uint32_t landing_states = relay_landing_slots * relay_chunk_scan_heads_per_relay_core;
     TT_FATAL(
         in.landing.physical_volume() == landing_states * relay_cores * key_dim * key_dim &&
             shard.shape[0] == landing_states * key_dim && shard.shape[1] == key_dim &&
@@ -449,12 +439,11 @@ RelayChunkScanOperation::create_op_performance_model(
     // Per head: one hop S_out = S_in + E S_in + B (E = A - I), then each chunk row's F0 + (FI - F0) @ seed, and the
     // head's output gate x @ W over its rows. The raw correction keeps all K terms in the
     // reduction and forms only the requested columns. The hop and FI - F0 still use all K.
-    const double state_dim = in.initial_state.logical_shape()[-1];
     const double output_dim = attrs.raw_output_width ? attrs.raw_output_width : key_dim;
     const double gate_k = in.gate_input ? in.gate_input->logical_shape()[-1] : 0;
     const KdaFpuWork work{
-        .fpu_matrix_flops = heads * 2.0 * key_dim * (key_dim * state_dim + rows * output_dim + rows * gate_k),
-        .fpu_add_ops = heads * (key_dim * state_dim + rows * key_dim),
+        .fpu_matrix_flops = heads * 2.0 * key_dim * (key_dim * key_dim + rows * output_dim + rows * gate_k),
+        .fpu_add_ops = heads * (key_dim + rows) * key_dim,
     };
     std::vector<const Tensor*> inputs = {&in.packed, &in.terms, &in.initial_state};
     if (in.gate_input) {

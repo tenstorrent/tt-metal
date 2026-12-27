@@ -44,6 +44,7 @@ def test_gdp_export(mesh_device, device_params):
     ]
     slabs = state.kda_states
     recurrent = torch.zeros(4, 4, *slabs.recurrent.shape)
+    recurrent[..., 64:] = float("nan")  # a wrong stride must never pass a migration check
     taps = torch.zeros(4, 4, *slabs.convolution.shape, dtype=torch.bfloat16)
     g = torch.Generator().manual_seed(193)
     expected = {}
@@ -57,7 +58,7 @@ def test_gdp_export(mesh_device, device_params):
         by_head = torch.cat([x.reshape(40, -1, 3) for x in conv.split((5120, 15360, 7680))], dim=1)
         for head in range(40):
             r, c, j = layout.head_owner(head)
-            heads[r, c, j] = carry[head].T
+            heads[r, c, j, :, :64] = carry[head].T
             history[r, c, j * 11 : (j + 1) * 11] = by_head[head].reshape(11, 64, 3).transpose(1, 2).reshape(11, 192)
         taps[:, :, batch, order] = history
         expected[layer, slot] = carry, conv

@@ -97,7 +97,7 @@ def _pattern(lay, cid):
             row = 0 if local < 3 else 1 if local < 6 else 2 if local < 8 else 3
             lane = local - (0, 3, 6, 8)[row]
             if cid == 2:
-                page = lane * width + part
+                page = lane * 4 + part  # only the first two bands of the square relay carry are live
             elif part < 8:  # Q and the three K updates, two pages per head
                 page = 6 * (part // 2) + 2 * lane + part % 2
             else:  # three V updates, one page per head
@@ -148,7 +148,7 @@ def audit_table(table, lay, nodes, *, forward_chunks=1, bases=None):
             if actual != (name, 52, lay.slots, kind, lay.tokens(cid), size, lay.extent(cid)):
                 raise ValueError(f"Wrong table configuration for {KINDS[cid]}")
             pattern = list(_pattern(lay, cid))
-            stride = lay.rows // 32 if cid < 2 else (6 if cid == 2 else 33)
+            stride = lay.rows // 32 if cid < 2 else (12 if cid == 2 else 33)
             hits = Counter()
             for layer in layers:
                 for slot in range(lay.slots):

@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """The KDA state migration contract: segment geometry, contract layouts, the engine-owned slabs.
 
-The square, single-update layout below is the Kimi reference. For rectangular state,
-each head has ``value_dim / 32`` bands of shape ``[head_dim, 32]``. The multi-update
+Kimi and multi-update KDA both store square carries. For a narrower value projection,
+migration exports only the first ``value_dim / 32`` bands per head. The multi-update
 layout stores one Q and ``updates_per_token`` K/V branches per head. Their 64-channel
 pages can be grouped by head. The first SP rows own any remainder heads. Each slab
 reserves ``ceil(H_local / SP)`` lanes and only ``live_heads(row)`` enter the table.
@@ -54,7 +54,7 @@ The numbering, segment bytes and table positions depend only on the model, never
 stores the state. A stored head is addressed as ``(sp_row, j)`` with ``h_local = sp_row * H_store + j``, and its
 segments live on the one device ``(sp_row, tp_col)``:
 
-    recurrent   local shard s = (batch * H_store + j) * bands + band
+    recurrent   local shard s = (batch * H_store + j) * stored_bands + band
     convolution local shard s = batch * shards_per_layer + (branch * H_store + j) * halves + half
     bank = s % num_banks ; offset = base + (s // num_banks) * segment_bytes
 
@@ -117,6 +117,8 @@ class KdaContractGeometry:
             object.__setattr__(self, "value_dim", self.head_dim)
         if self.updates_per_token < 1 or self.value_dim <= 0:
             raise ValueError("KDA value dimension and updates per token must be positive")
+        if self.value_dim > self.head_dim:
+            raise ValueError("The square KDA carry requires value_dim <= head_dim")
         if self.updates_per_token == 1 and self.local_heads % self.sequence_parallel_size != 0:
             raise ValueError(
                 f"{self.local_heads} heads per TP column cannot be sharded over SP{self.sequence_parallel_size}"
@@ -177,6 +179,11 @@ class KdaContractGeometry:
         return self.value_dim // KDA_RECURRENT_BAND_WIDTH
 
     @property
+    def stored_bands(self) -> int:
+        """The relay stores square carries. Migration exports only the live value bands."""
+        return self.head_dim // KDA_RECURRENT_BAND_WIDTH
+
+    @property
     def halves(self) -> int:
         return self.head_dim // KDA_CONVOLUTION_PAGE_CHANNELS
 
@@ -209,7 +216,7 @@ class KdaContractGeometry:
     @property
     def recurrent_shards_per_layer(self) -> int:
         """Segments one device stores per layer."""
-        return self.stored_heads * self.bands
+        return self.stored_heads * self.stored_bands
 
     @property
     def convolution_shards_per_layer(self) -> int:
@@ -229,7 +236,7 @@ class KdaContractGeometry:
     @property
     def stored_recurrent_shape(self) -> tuple[int, int, int, int]:
         """One layer of one device's recurrent store."""
-        return (1, self.stored_heads, self.head_dim, self.value_dim)
+        return (1, self.stored_heads, self.head_dim, self.head_dim)
 
     @property
     def stored_convolution_shape(self) -> tuple[int, int, int]:
@@ -299,7 +306,7 @@ class KdaContractGeometry:
         """Shard index of stored head ``j``'s ``band`` in slab batch ``batch``."""
         self._check(j, self.stored_heads, "j")
         self._check(band, self.bands, "band")
-        return (batch * self.stored_heads + j) * self.bands + band
+        return (batch * self.stored_heads + j) * self.stored_bands + band
 
     def convolution_stored_page(self, branch: int, j: int, half: int) -> int:
         """The row of one stored convolution layer holding (branch, stored head ``j``, half)."""
