@@ -115,14 +115,23 @@ class Checkpoint:
         return self.get(f"layers.{l}.{name}.weight")
 
 
-def layer_tensors(ck: Checkpoint, l: int) -> dict:
-    """{"A" / "M": [4 chips, 1, rows * 32, 256] fp32}"""
+def rounded(folder: str, file: str) -> dict:
+    """weights rounded to bfp8 by reference/gptq.py: the norm gains multiplied in, turned to [in, out] as here"""
+    with safe_open(os.path.join(folder, file + ".safetensors"), framework="pt") as f:
+        return {k: f.get_tensor(k).float().T for k in f.keys()}
+
+
+def layer_tensors(ck: Checkpoint, l: int, folder: str = "") -> dict:
+    """{"A" / "M": [4 chips, 1, rows * 32, 256] fp32}; folder: of the rounded weights, if they are used"""
     fold = lambda w, n: w.T * (1.0 + n)[:, None]  # noqa: E731
     n_in, n_ff = ck.layer(l, "input_layernorm"), ck.layer(l, "pre_feedforward_layernorm")
     q, k, v, g = (fold(ck.layer(l, f"self_attn.{p}_proj"), n_in) for p in ("q", "k", "v", "gate"))
     o = ck.layer(l, "self_attn.o_proj").T
     gate, up = (fold(ck.layer(l, f"mlp.{p}_proj"), n_ff) for p in ("gate", "up"))
     down = ck.layer(l, "mlp.down_proj").T
+    if folder:
+        r = rounded(folder, f"layer_{l:02d}")
+        q, k, v, g, o, gate, up, down = (r[n] for n in ("q", "k", "v", "attn_gate", "o", "gate", "up", "down"))
     lens = {t: [stream_len(t, s) for s in range(STREAMS)] for t in TENSORS}
     out = {"A": [], "M": []}
     q4, f4 = HEADS * HEAD_DIM // CHIPS, FFN // CHIPS
@@ -136,8 +145,8 @@ def layer_tensors(ck: Checkpoint, l: int) -> dict:
     return {t: torch.stack(x)[:, None] for t, x in out.items()}
 
 
-def head_tensor(ck: Checkpoint) -> torch.Tensor:
-    w = ck.get("lm_head.weight").T * ck.get("norm.weight")[:, None]
+def head_tensor(ck: Checkpoint, folder: str = "") -> torch.Tensor:
+    w = rounded(folder, "lm_head")["lm_head"] if folder else ck.get("lm_head.weight").T * ck.get("norm.weight")[:, None]
     w = torch.nn.functional.pad(w, (0, CHIPS * VOCAB_CHIP - VOCAB))
     lens = [head_len(s) for s in range(STREAMS)]
     out = []

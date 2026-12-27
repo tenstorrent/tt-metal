@@ -35,6 +35,9 @@ A=models.autoports.meta_models_muse_glimmer_1_5_30b.tt
 export PYTHONPATH="$CK:$M/serve" MESH_DEVICE=P300x2 TT_METAL_HOME=$CK TT_METAL_TRACE_ALLOC_TRACKING=1
 export TT_MODEL_CLASS_OVERRIDES="MuseGlimmerTextForCausalLM=$A.generator_vllm:MuseGlimmerForCausalLM"
 export MUSE_TT_CACHE=${MUSE_TT_CACHE:-$W/work/tt_cache}
+# The bfp8 weights are rounded with error feedback (reference/gptq.py), once per installation: about 1 h 45 min on 8 cores and 50 GB, which
+# can be deleted when the server has made its own copy in MUSE_TT_CACHE. MUSE_ROUNDED= (empty) serves plainly rounded weights: no wait, less exact
+export MUSE_ROUNDED=${MUSE_ROUNDED-$W/work/ref/gptq_bf8}
 export MUSE_KV_POOL_TOKENS=${MUSE_KV_POOL_TOKENS:-1048576}
 export MUSE_REPLY_LOG=${MUSE_REPLY_LOG:-$RUN/replies.jsonl} MUSE_STATS_FILE=${MUSE_STATS_FILE:-$RUN/stats.json}
 export MUSE_SPECULATE=$SPECULATE
@@ -47,6 +50,12 @@ case $MODE in
   standin-board) export MUSE_GENERATOR=$A.standin:Generator;;
 esac
 
+if [ "$MODE" = model ] && [ -n "$MUSE_ROUNDED" ] && [ ! -f "$MUSE_ROUNDED/lm_head.safetensors" ] &&
+  [ "$(find "$MUSE_TT_CACHE" -name '*.ef.bfp8.tensorbin' 2>/dev/null | wc -l)" -lt 105 ]; then # 2 per layer and the head
+  echo "launch.sh: rounding the weights, once (about 1 h 45 min; stopped, it goes on where it was); progress in $RUN/rounding.log"
+  (cd "$M/reference" && REF_THREADS=${REF_THREADS:-8} "$CK/python_env/bin/python" gptq.py --texts calib.json --out "$MUSE_ROUNDED") > "$RUN/rounding.log" 2>&1 || {
+    echo "launch.sh: the rounding failed:" >&2; tail -5 "$RUN/rounding.log" >&2; exit 1; }
+fi
 SPEC=()
 [ "$SPECULATE" = 1 ] && SPEC=(--speculative-config '{"method": "custom_class", "model": "vllm_tt_plugin.model_owned_drafter", "num_speculative_tokens": 15}')
 CMD=("$CK/python_env/bin/python" -m vllm.entrypoints.cli.main serve "$SNAP" --served-model-name "$MODEL"

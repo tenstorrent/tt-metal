@@ -41,10 +41,13 @@ def cache_dir() -> str:
 def load_weights(mesh, ck, layers=L.LAYERS) -> dict:
     """the DRAM tensors decode and prefill share"""
     c = cache_dir()
-    w = [{t: L.upload(mesh, lambda: L.layer_tensors(ck, l)[t], DTYPE, f"{c}/l{l:02d}.{t}") for t in "AM"} for l in range(layers)]
+    # MUSE_ROUNDED: the folder reference/gptq.py wrote. Its weights have cache files of their own (".ef"); the folder is read only to make them
+    r = os.environ.get("MUSE_ROUNDED", "")
+    e = ".ef" if r else ""
+    w = [{t: L.upload(mesh, lambda: L.layer_tensors(ck, l, r)[t], DTYPE, f"{c}/l{l:02d}.{t}{e}") for t in "AM"} for l in range(layers)]
     norms = ("post_attention_layernorm", "post_feedforward_layernorm")
     return dict(weights=w, post_w=torch.stack([ck.layer(l, n) for l in range(layers) for n in norms]),
-                head=L.upload(mesh, lambda: L.head_tensor(ck), DTYPE, f"{c}/head"), embed=D.embed_tensors(mesh, ck))  # fmt: skip
+                head=L.upload(mesh, lambda: L.head_tensor(ck, r), DTYPE, f"{c}/head{e}"), embed=D.embed_tensors(mesh, ck))  # fmt: skip
 
 
 def make_sampler(mesh, rows: int, share=None) -> Sampler:

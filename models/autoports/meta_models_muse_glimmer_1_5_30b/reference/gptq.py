@@ -120,10 +120,11 @@ def main():
     p.add_argument("--damp", type=float, default=0.1)
     p.add_argument("--tensors", default=",".join(INPUT_OF) + ",lm_head")
     p.add_argument("--texts", help="calibration texts: json list of token id lists, instead of calib_texts()")
+    p.add_argument("--out", help="folder to write to, instead of work/ref/gptq_bf8 or gptq_bf4")
     a = p.parse_args()
     want = a.tensors.split(",")
     torch.set_num_threads(ref.THREADS)
-    out = WORK / {7: "gptq_bf8", 3: "gptq_bf4"}[a.bits]
+    out = Path(a.out) if a.out else WORK / {7: "gptq_bf8", 3: "gptq_bf4"}[a.bits]
     out.mkdir(parents=True, exist_ok=True)
     W = ref.Weights()
     texts = json.loads(Path(a.texts).read_text()) if a.texts else calib_texts(AutoTokenizer.from_pretrained(W.path))
@@ -137,7 +138,8 @@ def main():
             nw = W.final_norm()
             X = torch.cat([ref.rms(x, ref.CFG.eps) for x in xs])
             q = gptq(W.lm_head() * nw[None], inv_chol(ref.matmul_t(X.T, X.T), a.damp), a.bits, mse=a.bits == 3)
-            save_file({"lm_head": q.bfloat16()}, str(out / "lm_head.safetensors"))
+            save_file({"lm_head": q.bfloat16()}, str(out / "lm_head.part"))
+            (out / "lm_head.part").rename(out / "lm_head.safetensors")
             break
         w = W.layer(i)
         H, f = {}, out / f"layer_{i:02d}.safetensors"
