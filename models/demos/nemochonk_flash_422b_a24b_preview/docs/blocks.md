@@ -17,8 +17,10 @@ Galaxy with the realtime profiler enabled for timing. Run each block on its assi
 
 | Path | Storage and math |
 | --- | --- |
-| DSA | BFP8_B projections and index keys. Row-major E4M3 main cache with FP32 scales. V and K each have 256 channels. Sparse SDPA uses HiFi2 and returns BF16. |
-| GDP | Three updates per token. FP32 128×64 carry and three BF16 convolution samples per channel. Preparation and scan use HiFi4, with HiFi3 relay. |
+| Dense FFN | BFP8_B weights and HiFi4 for both projections. Keep the up result and soft cap in FP32, then round the activation to BF16 for the down projection. |
+| DSA | BFP8_B Q/K/V/O weights with HiFi4. Row-major E4M3 main cache with FP32 scales. V and K each have 256 channels. Sparse SDPA uses HiFi2 and returns BF16. |
+| [Indexer](../tt/indexer.py) | BF16 direct query and projection weights. Cache keys in tiled BFP8_B. The shared [score operation](../../../../ttnn/cpp/ttnn/operations/experimental/indexer_score/device/indexer_score_device_operation.cpp) uses HiFi2 for these inputs and LoFi when both operands are block float. |
+| GDP | Three updates per token. BFP8_B input and output weights with HiFi2 and HiFi3 respectively. FP32 128×64 carry and three BF16 convolution samples per channel. Preparation and scan use HiFi4, with HiFi3 relay. |
 | MoE | FP32 router weights with HiFi3. Shared BFP8_B experts use HiFi2. Routed W1 and W2 use BFP4_B and LoFi. ReLU squared with soft cap 16 is fused into the up pass. |
 
 [Precision checks](../scripts/precision.py) read compiled descriptors from separate,
