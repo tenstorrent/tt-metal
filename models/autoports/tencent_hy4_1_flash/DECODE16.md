@@ -413,6 +413,27 @@ Test (tests/test_guess.py `late`): 16 texts, 4K and 32K, every row's logits equa
 every such write held back 0.4 ms (4K): the same bits, and the step slower by that time.
 Kept from 0.1 ms on at 32K, and not more than 0.05 ms slower at 4K, 128K and 1M. Hours: 1.0 estimated.
 
+**First board test of guesses and late writes (72b80e760d2, log 1227_100717_guess, rc 0, no wait gave up).** 16 different texts by prefill, then 400 steps of their own next tokens, forced; ms per step:
+
+| Setting | 4K | 32K | rows' logits equal to the build without |
+|---|---|---|---|
+| none | 23.773 | 23.559 | |
+| 8 guesses | 23.599 (-0.174) | 23.355 (-0.204) | 4120 of 4120, 4120 of 4120 |
+| late writes | 23.791 (+0.017) | 23.549 (-0.010) | the same |
+| both | 23.587 (-0.186) | 23.359 (-0.200) | the same |
+| 8 wrong guesses, 128 steps | 23.918 | | 1800 of 1800 |
+| 16 guesses in the ring for 8, 128 steps | 23.875 | | 1800 of 1800 |
+| late, every such write held back 540,000 cycles | 39.017 (490,000 cycles a layer) | | 4120 of 4120 |
+
+The two runs of 128 steps have no run without guesses over the same steps beside them: only their bits count. Paths, times taken: guess needed 603,091, not needed 55,861, nothing to guess 410 items, ring full for a guess 1,283,361.
+Snapshots, one-user steps and a prefill chunk right behind a step are in every row's 4120.
+
+- **Late writes: out** (limit 0.1 ms at 32K, measured 0.010; forecast 0.1). HY41_STEP16=late stays in the code, off: with it off all 32 kernel binaries are what they were (d1f450664e9 against 8d8e349f487). Hours: 1.0 estimated, 0.6 worked.
+- **8 guesses: right, but a third of the forecast** (0.60), with 7.67 of 8 needed. All guesses were in before the set was known (2,015,232 of 2,015,232 readers' items), so they do not come too late.
+  Not the matmuls, on paper: with two experts less to read, a reader still has 31.6 x 7.85 us of reads against 33.6 x 6.74 us of products. It found its ring full 3.4 times per item of about 32 experts, so for most it did not wait for the products.
+  Suspected: the same banks. The 15.5 us of guesses now fall into the attention item, whose own reads (next window, output projection) already lose 20 us to each other (table of the window read above).
+  Not shown yet: no run has item times with guesses. The speed run decides (none, 8, 16, none; fixed step, 32K first; bar 0.3 ms); if this is right, the experts' items get about 14 us shorter and the attention items about 10 us longer.
+
 ### What is left at 32K on the final setting (paper, 2026-12-26 19:10Z; nothing here is built)
 Times: the fixed step of 3d77ca4766d with SUM=1 (1226_151549), 133.5 experts per layer. The final setting adds ROT=4 (+0.05 measured) and the router's exact sums (at most 1.8 us x 41 = 0.07, estimated): about
 21.4 ms; measured since: 21.48 at 134.6 experts, 21.43 at 134 (1226_204136). The table is still that of 3d77ca4766d. Floor: tools/roofline.py's bytes at 512 GB/s with the same experts, 15.07 ms.
