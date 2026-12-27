@@ -186,7 +186,7 @@ L1 has to survive a bucket switch. Kept in L1 between steps: running counters an
 | Window read at another time | 0.3 | 0.3 | 0.4-0.6 ms per step | 0.02 ms on layers 0-9 behind the last expert, not kept (table below) |
 | Guesses: hits of 8 and 16 on more routes, causes of the two stops (no boards) | 0.5 | 0.1 | 8: 0.60 ms, 16: 1.0 ms per step | one stop shown from its dump, one not shown |
 | Guesses for the final build: old stop explained, kernels' counters, test, 8 guesses on the boards (2026-12-27) | 2.5 | about 0.7 so far, without waiting; boards 13 min, shared with the next row | 8: 0.60, 16: 1.0 ms at 32K | stop explained (host's row late, the same without guesses); 8: bits equal, 0.20 ms: dropped, 16 not timed |
-| Page: the window's current page read whole (HY41_STEP16=page) | 0.5, logits test 0.5 | - | 0.15 ms at 32K, users spread | rules written, not run |
+| Page: the window's current page read whole (HY41_STEP16=page) | 0.5, logits test 0.5 | about 0.2 so far, without waiting; no boards yet | 0.15 ms at 32K, users spread | built, off; speed run queued, logits test written |
 | Late writes (HY41_STEP16=late) | 1.0 | about 0.2, without waiting | 0.1 ms at 32K, bound 0.75 | bits equal, 0.01 ms: out |
 | HY41_SUM=1, HY41_ROT=4, ring splits: time per step of each, then of both together | - | not kept apart | SUM=1 0.37 ms, ROT=4 costs 0.05; both, router exact 0.28 at 32K | alone -0.40 and +0.05; together -0.20 at 32K (-0.15 / -0.22 / -0.32 at 4K / 128K / 1M); ring splits none |
 | HY41_SUM=2 | - | not kept apart | 0.31 ms | 0.11, removed |
@@ -447,7 +447,7 @@ With the switch it reads the current page whole (40 KB, one read from that bank)
 
 - **Place**: KPAGE = 0xE7C00 on the 16 window K cores, 40,960 B between the selection's block and KL2; a constant of u.hpp, a part in tests/test_flags16.py, an assertion in tt/decode16/program.py.
 - **Which rows**: only those before p % 32. The rest of the current page is 1,024 positions old, or from the user who had the slot before; it comes into L1, but is never copied. The wrong build (HY41_KV_STALE=1, tests only) copies all 32 rows: the logits test must report it.
-- **Off**: the 32 kernel binaries are what they are without the change.
+- **Off**: the 32 kernel binaries are what they are without the change (eb3f38477b8 against 4482a1fa669, tools/stack_build.py). On, one differs: u_k_a. L1 check (tests/test_flags16.py): nothing found; KPAGE moved into the selection's block is reported.
 
 Expected: 0.15 ms per step at 32K with the users spread over the page. Bound: what the plain build loses there against p % 32 = 0; the speed run measures it in the same job. All speed figures so far are at p % 32 = 0, so they do not show this loss, and page gains nothing there.
 
