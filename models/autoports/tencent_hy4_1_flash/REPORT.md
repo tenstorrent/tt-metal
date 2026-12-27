@@ -1,4 +1,4 @@
-Status: current: second text at 131,072 (missed by one position): split by number format, so that a format can still change | started at: 2026-12-27T13:20:00Z | next: prefill wave 2 by 18:00Z, final build by 20:00Z, then all gates and evals on it | decode DRAM utilization (b1, 32K): 0.80 (5.98 ms per step on the test's pages, floor 4.80; target 0.5)
+Status: current: prefill wave 2 (items 8, 5 and 2) and the degenerate baseline of 1227_134238 | started at: 2026-12-27T14:47:00Z | next: merges by 18:00Z (item 2 by 19:30Z), final build by 20:00Z, soak, then all gates and evals on it | decode DRAM utilization (b1, 32K): 0.80 (5.98 ms per step on the test's pages, floor 4.80; target 0.5)
 
 # Hy4.1-flash on QB2: report (in progress)
 
@@ -18,7 +18,7 @@ Started 2026-12-25T23:14:25Z, budget 60 h. Run spec: `run_spec.json` beside this
 
 | Target, not a gate | Wanted | Measured | Commit |
 |---|---|---|---|
-| Decode DRAM utilization, 1 user, 32768 | 0.5 | 0.78 | bc549f4121c (6.16 ms on real pages; 0.80 and 5.98 ms on the test's pages with 02914c3a3f8, soak passed) |
+| Decode DRAM utilization, 1 user, 32768 | 0.5 | 0.78 | bc549f4121c (6.16 ms on real pages; 0.80 and 5.98 ms on the test's pages with 02914c3a3f8, whose soak does not count for now, see Stability) |
 | Users at once | 16 | 16 | 9ce1b20a885 |
 | Context per request | 131072 at least, 1048576 where accuracy holds | served at 1,048,576: 1,040,384 tokens read in 272 s, 4 of 4 facts found; accuracy at 131,072 on the edge of the bound, see 4 | 1ad471a7b39 |
 | Shared KV pool | 1,048,576 tokens | 1,572,864 | 9ce1b20a885 |
@@ -318,7 +318,10 @@ first two choices are less than 0.4 nats apart (422 positions), 24 at 0.4 to 1.6
 | all, with plain 4-bit experts | 0.0160 | 95.80 | 129 |
 | the boards | 0.0138 | 94.99 | 154 |
 
-The remaining 0.0028 +- 0.0005 are older rows computed in these formats, or arithmetic; being separated. **Fix considered and not made in this run: 8-bit experts in some layers.** Free DRAM holds 5 layers (453 MB per chip each), worth about 0.0012 KL and 4 to 8 of
+**The remaining 0.003 are the older rows that the boards' prefill writes; decode's arithmetic adds nothing measurable** (1227_142349_spec, 57f8f17e203, 3,071 positions; rule fixed before the run: at most 0.0124 behind fp32's rows and the boards' own rows clearly worse).
+Decode behind fp32's rows: KL 0.0110, 124 misses, less the simulation +0.00004 +- 0.00044. Behind the boards' own rows: 0.0142, 142 misses, +0.0032 +- 0.0010. Whether the formats or the arithmetic of prefill make the rows differ is not measured
+(it needs the simulation over all 128,000 tokens). The 142 misses of this run (top-1 95.38 %) do not replace the failed 154.
+**Fix considered and not made in this run: 8-bit experts in some layers.** Free DRAM holds 5 layers (453 MB per chip each), worth about 0.0012 KL and 4 to 8 of
 the 154 misses if layers count alike (the text's own standard error is 12), for +0.14 ms per step with one user, +1.2 ms with 16, +1.2 to 1.7 ms per layer and chunk of 2,048; 8 h, 16 h at the 90th percentile, in three programs. The check stays failed.
 
 
@@ -434,8 +437,12 @@ Never run until now: for a sparse item alone, test_dec16 returned before "stream
 
 ## Stability
 
-**One user's faster decode (02914c3a3f8: ring 56 + 8, faster choice of groups, page read; with prefill wave 1 and the adapter's fix): 30 minutes, PASS** (2026-12-27 13:01-13:35Z, log 1227_125723_spec): 71,283 steps of 16 users, 8,566 of one, 1,663
+**One user's faster decode (02914c3a3f8: ring 56 + 8, faster choice of groups, page read; with prefill wave 1 and the adapter's fix): 30 minutes, printed PASS, does not count until it is shown that its tokens varied** (2026-12-27 13:01-13:35Z, log 1227_125723_spec): 71,283 steps of 16 users, 8,566 of one, 1,663
 prompts, 0 wrong, longest wait 29 ms, no wait gave up. The final build is soaked again.
+Why it does not count (14:52Z): the soak compares a build with itself, and neither its log nor saved data say how many different tokens the reference held. A run at 14:41Z (1227_134238_spec, test builds `eng`, `englate` and
+`qx`) had a baseline that gave one single token in 256 steps on the text and in 256 free ones, and every variant was "equal" to it: that result is withdrawn. Cause not known yet; the compile steps of the test builds are suspected, a
+probe is queued. For the default build speaks 1227_142349_spec, right after it: 2 x 3,071 steps behind 128,000 tokens, all logits finite, 674 and 677 different first choices, KL to fp32 0.011 and 0.014. It says nothing about 16 users.
+From a53e9d38ccf on the soak fails below 20 different tokens in the first 256 of a slot's reference or with logits that are not finite. All earlier soaks lack this count too.
 
 **Soak of 9c9cdc187cb with the drafter (2 users in turns) and the fitted experts, 2026-12-27 06:42-07:14Z (1227_062016_spec): PASS.** 55,360 steps of 16 users, 61,564 of one, 1,283 prompts, 126 whole streams, 51,722 rounds of the
 drafter (2.81 tokens each; 407 starts with two users in turns), 0 wrong tokens, longest wait 36 ms. 0 of 211,536 cuts of the group choice lay outside the usual window. A second soak of 10 min that forces batches in parts (`HY41_SPEC_UNITS=40`, 77,318 further parts; 07:14-07:27Z): PASS, 0 wrong in 13,584 + 16,912 steps and 322
