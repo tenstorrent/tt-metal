@@ -35,7 +35,11 @@ def worker(path, checkpoint):
         settings, _ = descriptor.merge(settings, raw, socket.gethostname())
         config.validate(settings)
         cfg, pipe = runtime_config.build(settings)
-    assert (cfg.max_slots, cfg.max_seq_len, cfg.prefill_kv_depth) == (16, 1 << 20, 1064960)
+    assert (cfg.max_slots, cfg.max_seq_len, cfg.prefill_kv_depth) == (
+        int(os.environ["PREFILL_NUM_USERS"]),
+        1 << 20,
+        1064960,
+    )
     assert cfg.chunk_size == 2560 and cfg.max_chunks_per_batch in (1, 4)
     assert cfg.max_chunks_per_batch * cfg.chunk_size == int(os.environ["PREFILL_FORWARD_TOKENS_BUDGET"])
     assert cfg.recurrent_state and cfg.kv_block_size == 64

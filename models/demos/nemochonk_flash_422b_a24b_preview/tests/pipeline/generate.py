@@ -182,7 +182,7 @@ def main():
     rank = int(ttnn.distributed_context_get_rank())
     p = validation_params(rank)
     if p.forward_chunks != 1 or runner.USE_TRACE or p.num_users != FlashConfig.MAX_USERS:
-        raise ValueError("Use the 16-slot eager F1 manifest")
+        raise ValueError("Use the full-capacity eager F1 manifest")
     cfg = adapter.load_hf_config()
     cfg.max_seq_len = p.max_seq_len
     chat = Chat(Path(adapter.hf_model_path)) if args.prompt else None

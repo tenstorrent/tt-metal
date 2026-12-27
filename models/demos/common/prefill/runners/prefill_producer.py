@@ -455,9 +455,9 @@ def _completion_layer_bound(chunk_layers: int) -> int:
     return base + extras
 
 
-def _decode_bfp8_chunk(raw: bytes, head_dim: int) -> torch.Tensor:
+def _decode_bfp8_chunk(raw: bytes, head_dim: int, *, pages: int = 1) -> torch.Tensor:
     TILE = 32
-    n_tiles = head_dim // TILE
+    n_tiles = pages * (head_dim // TILE)
     raw_u8 = np.frombuffer(raw, dtype=np.uint8).reshape(n_tiles, 1088)
 
     exponents = raw_u8[:, :64].astype(np.int32).reshape(n_tiles, 4, 16)
@@ -467,8 +467,9 @@ def _decode_bfp8_chunk(raw: bytes, head_dim: int) -> torch.Tensor:
     scale = np.exp2((exponents - 133).astype(np.float32))[..., None]
     values = np.where(signs > 0, -(magnitude * scale), magnitude * scale)
 
-    by_face = values.reshape(n_tiles, 2, 2, 16, 16).transpose(0, 1, 3, 2, 4).reshape(n_tiles, TILE, TILE)
-    decoded = by_face.transpose(1, 0, 2).reshape(TILE, n_tiles * TILE)
+    # Each page holds one 32-row band, with tiles ordered across the head dimension.
+    by_face = values.reshape(pages, -1, 2, 2, 16, 16)
+    decoded = by_face.transpose(0, 2, 4, 1, 3, 5).reshape(pages * TILE, head_dim)
     return torch.from_numpy(np.ascontiguousarray(decoded))
 
 
@@ -528,13 +529,13 @@ def _decode_scaled_fp8_kv_rows(rows: torch.Tensor, head_dim: int) -> torch.Tenso
         rows[:, _SCALED_FP8_SCALE_OFFSET:_SCALED_FP8_ROPE_OFFSET]
         .contiguous()
         .view(torch.float32)
-        .reshape(_KV_CHUNK_TOKENS, _SCALED_FP8_NUM_SCALES)
+        .reshape(-1, _SCALED_FP8_NUM_SCALES)
     )
     rope = (
         rows[:, _SCALED_FP8_ROPE_OFFSET:_SCALED_FP8_ROW_BYTES]
         .contiguous()
         .view(torch.bfloat16)
-        .reshape(_KV_CHUNK_TOKENS, _SCALED_FP8_ROPE_DIM)
+        .reshape(-1, _SCALED_FP8_ROPE_DIM)
         .float()
     )
     latent = latent * scales.repeat_interleave(_SCALED_FP8_SCALE_BLOCK, dim=-1)

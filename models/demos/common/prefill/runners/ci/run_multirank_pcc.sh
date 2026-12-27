@@ -393,7 +393,7 @@ case "${MODEL}" in
     REQUIRE_TPS="${PREFILL_REQUIRE_TPS:-1}"
     ;;
   mistral_5_flash)
-    # Both halves of one Galaxy. The runner allocates sixteen slots, the timed producer sends one prompt.
+    # Both halves of one Galaxy. The manifest sets slot capacity. The timed producer sends one prompt.
     export PIPELINE_DIR="${PREFILL_SUMMARIES/prefill_summaries/mistral_5_flash_prefill_runner_kv}"
     case "${VARIANT}" in
       "") FLASH_BUDGET=2560 ;;

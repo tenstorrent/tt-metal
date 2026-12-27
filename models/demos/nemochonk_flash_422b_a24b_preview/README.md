@@ -14,7 +14,7 @@ MoE combine token and the 4,096-byte router tile.
 The stage boundary carries three BF16 residual streams. A chunk has 2,560 positions.
 F1 processes one chunk. F4 runs attention in lane order and batches the MoE over up to
 four chunks, which can belong to the same or different users. Both widths allocate
-16 user slots of 1,048,576 logical tokens each, with storage aligned to 1,064,960 positions.
+64 user slots of 1,048,576 logical tokens each, with storage aligned to 1,064,960 positions.
 F4 uses one additional token-cache slot for scratch. It never exports that slot to users.
 
 ## Code map
@@ -73,22 +73,34 @@ The [integration guide](docs/blaze.md) covers separate two-rank runs.
    and the [d-gen boundary](docs/blaze.md). Require exact continuation before deployment.
 4. Check the block limits first. Record time per call, prior KV length, fabric and
    power class. Report end-to-end rates separately for F1 and F4 with real token counts,
-   user count, fill and drain, and per-bank memory at 16 slots.
+   user count, fill and drain, and per-bank memory at 64 slots.
 
 ## Preview results and limitations
 
-Earlier local worker measurements include fill and drain through the last prefill
-acknowledgment. They exclude handoff and decode. These results predate the latest
-block-only cleanup and DSA cutoff change.
+One Blackhole Galaxy with the two manifests above. Prompt timings use the median
+of three warm runs and include fill and drain through the last layer acknowledgment.
+Token counts exclude padding. The 1M run uses a distinct deterministic token
+pattern for each user and includes native d-gen retirement. Both timers exclude
+setup, state validation, transfer and decode.
 
-| Input | F1 | F4 |
+| Measurement | F1 | F4 |
 | --- | ---: | ---: |
-| 50,000 tokens, one user, median prefill latency | 1.159 s | 1.196 s |
-| 50,000 tokens each, 16 users | 45,009 tokens/s | 50,830 tokens/s |
-| 51,200 tokens each, 16 users | 46,058 tokens/s | 52,100 tokens/s |
+| 50,000 tokens, one user | 1.174 s | 1.107 s |
+| 51,200 tokens, one user | 1.178 s | 1.110 s |
+| 2,560 tokens each, 64 users | 45,790 tokens/s | 53,573 tokens/s |
+| 10,240 tokens each, 64 users | 46,268 tokens/s | 55,724 tokens/s |
+| 1,048,576 tokens each, 64 users | 35,373 tokens/s | 39,435 tokens/s |
+| Free MiB per bank after capture, top / bottom | 246.3 / 334.3 | 192.7 / 280.8 |
+
+After retirement all 64 slots accepted fresh prompts. Each width transferred
+84,992,000 bytes from slot 63 to a simulated KV Manager receiver. The 52-layer
+prefix matched the independent device read. All 13,312 field digests matched
+between F1 and F4 for the final 1,536 KV rows, the fresh 2,560-token prefix and
+both complete GDN states at each boundary. Every field had 64 distinct values.
+The final finite scan covers DSA layer 48 and GDP layer 51.
 
 **Checkpoint accuracy is open.** Each width missed 152 of 44,086 high-margin
-predictions. All 144 sampled isolated MoE calls passed against their stored weights,
+predictions. In an earlier sweep, 144 isolated MoE calls passed against their stored weights,
 127 passed against the original checkpoint and 84 met every component timing limit.
 Three local greedy prompt checks passed. Separate verification of decoder continuation
 is required for release.

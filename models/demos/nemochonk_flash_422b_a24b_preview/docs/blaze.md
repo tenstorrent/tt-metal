@@ -9,7 +9,7 @@ and exports on private storage.
 
 - The [F1 manifest](../../deepseek_v3_d_p/tt/runners/manifests/mistral_5_flash_4x4.json)
   uses 2,560 tokens per forward. The [F4 manifest](../../deepseek_v3_d_p/tt/runners/manifests/mistral_5_flash_4x4_packed.json)
-  uses 10,240. Both have 16 slots, SP4, TP4 and two 26-layer ranks. The launcher
+  uses 10,240. Both have 64 slots, SP4, TP4 and two 26-layer ranks. The launcher
   resolves the host-specific chip binding. Use a 7,232-byte payload on both stages.
 - The worker advertises 1,064,960 allocated positions per slot. Enforce the
   1,048,576-token logical limit, 32-token records, zero MTP tokens and all 52
@@ -19,10 +19,17 @@ and exports on private storage.
   order. Leave empty lanes inert. Keep the last 1,536 positions, single-token
   tails and rotated starts in the boundary suite. Verify zero padding and isolation
   of other slots. Drain completions before reusing a slot or ending a session.
+  A completion identifies the slot, token range and layers. It has no connection
+  generation. After an unclean disconnect with work outstanding, restart the
+  worker with a fresh service ID before admitting those ranges again.
 - [KV ownership](../tt/kv_layout.py) stripes the main and index caches across the
-  16 chips. GDP stores one recurrent carry and convolution history per live head.
+  16 chips. GDP stores one FP32 carry and three BF16 convolution samples per live head.
   F4 has one private token scratch slot. [Migration](../tt/migration.py) exports
-  only the 16 users and validates the address ranges of both stages.
+  only the 64 users and validates the address ranges of both stages.
+- At 64 users, storage per bank includes 2,145 MiB of row-major scaled FP8 KV,
+  414.375 MiB of BFP8_B index KV, 15 MiB of FP32 carry and 1.934 MiB of BF16
+  history. F4 adds 39.990 MiB of KV scratch once. These totals include padding.
+  [The roofline calculator](../scripts/roofline.py) handles other user counts.
 - Check queued and active cancellation, replacement after retirement, reconnects,
   request IDs, valid lengths, acknowledgment order and clean shutdown. No cancelled
   request may complete. Compare returned bytes and the first decoded continuation.
@@ -66,6 +73,7 @@ export PREFILL_FORWARD_TOKENS_BUDGET=2560 PREFILL_USE_TRACE=1 PREFILL_LAYER_ACK_
 export PREFILL_H2D_SERVICE_ID="$run_id" PREFILL_LAYER_COMPLETION_RING="/${run_id}_ring"
 export PREFILL_MIGRATION_EXPORT_TO_FILE=1 PREFILL_MIGRATION_TABLE_PATH="$shared/$run_id/kv.pb"
 export PREFILL_MIGRATION_DEVICE_MAP_PATH="$shared/$run_id/mesh.json"
+export PREFILL_CHECK_OUTPUT_FINITE=1
 export PREFILL_MODEL_DESCRIPTOR_PATH="$shared/$run_id/descriptor.json"
 ```
 
@@ -86,15 +94,16 @@ PREFILL_PRODUCER_DRAIN_ACKS=1 PREFILL_PRODUCER_CHECK_PCC=1 PREFILL_PRODUCER_MAX_
     python -m models.demos.common.prefill.runners.prefill_producer
 ```
 
-Use a replay containing enough real tokens. Run each width once with `--users 1 16`
+Use a replay containing enough real tokens. Run each width once with `--users 1 16 64`
 to measure a single request and a full queue on the same worker. Use `--width 4`
 on F4. The worker warms its traces once. Each queue and length has an untimed
 run, and all layer acknowledgments retire before slots are reused. Report actual
 tokens through the last prefill acknowledgment, including fill and drain. Decode
-and handoff time are separate.
+and handoff time are separate. The latency command shuts down its worker. For a
+quick check, use `--users 1` and leave out the long queues.
 
 ```bash
-python -m "$mod.tests.pipeline.latency" "$work/long" --width 1 --users 1 16 --lengths 50000 51200 --runs 7
+python -m "$mod.tests.pipeline.latency" "$work/long" --width 1 --users 1 16 64 --lengths 2560 10240 50000 51200 --runs 3 --layer-times
 ```
 
 ## Handoff checks
@@ -113,5 +122,8 @@ python -m "$mod.scripts.check_handoff" "$M5_CHECKPOINT" "$M5_GOLDEN" "$shared/$r
 Set `M5_LIVE_BOUNDARIES=1` for request boundaries, `M5_RUNTIME_PYTHON` for the d-gen
 runtime, then run `M5_RUNTIME_CANCEL=1` and `M5_RUNTIME_FULL_DEPTH=1` separately. Use
 `M5_HANDOFF_BINARY` for the KV Manager probe, `M5_HANDOFF_LIVE=1` for live device
-reads and `M5_PREFILL_PIPELINE_BINARY` for native producer readback. Record these
-results separately from actual decode-engine continuation.
+reads and `M5_PREFILL_PIPELINE_BINARY` to submit the native prefix to slot 63.
+When the two projects use separate Metal builds, point `M5_RUNTIME_PYTHON` to
+a launcher that loads the libraries linked by d-gen. Inheriting the worker's
+library path can stall retirement even on a host replay. Report transfer to a
+simulated receiver separately from actual decode-engine continuation.

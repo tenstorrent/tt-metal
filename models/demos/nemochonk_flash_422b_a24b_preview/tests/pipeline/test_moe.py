@@ -161,7 +161,7 @@ def _measure_layer(mesh, stage, root, layer, groups, results, failures):
 @torch.inference_mode()
 def test_serving_moe(monkeypatch):
     assert runner.ADAPTER.name == "mistral_5_flash"
-    assert runner.NUM_USERS == 16 and runner.FORWARD_CHUNKS in (1, 4)
+    assert runner.NUM_USERS == FlashConfig.MAX_USERS and runner.FORWARD_CHUNKS in (1, 4)
     assert runner._FABRIC_PAYLOAD_SIZE == FlashConfig.FABRIC_PAYLOAD_SIZE
     assert runner.D2D_RELAY
     assert os.getenv("MOE_PERF_BARRIER", "1") == "1"
@@ -174,7 +174,7 @@ def test_serving_moe(monkeypatch):
     rank = int(ttnn.distributed_context_get_rank())
     layers = stages[rank]
     print(f"Flash MoE rank={rank} testing {len(layers)}/18 layers {layers}", flush=True)
-    stage = FlashStage.build(cfg, rank, forward_chunks=runner.FORWARD_CHUNKS, users=16)
+    stage = FlashStage.build(cfg, rank, forward_chunks=runner.FORWARD_CHUNKS, users=runner.NUM_USERS)
     monkeypatch.setattr(runner, "_TRACE_REGION_SIZE", 256 << 20)
     results, failures = [], []
     with runner._runner_mesh(rank, 2) as mesh:

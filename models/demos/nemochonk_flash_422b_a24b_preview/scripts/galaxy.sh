@@ -37,8 +37,8 @@ env = spec["global_env"]
 profile = json.loads(Path(os.environ["PREFILL_MANIFEST"]).read_text())["env"]
 env.update(profile)
 env["PREFILL_MANIFEST"] = os.environ["PREFILL_MANIFEST"]
-if int(env["PREFILL_NUM_USERS"]) != 16:
-    raise ValueError("The Flash Galaxy manifest must allocate exactly 16 users")
+if int(env["PREFILL_NUM_USERS"]) != 64:
+    raise ValueError("The Flash Galaxy manifest must allocate exactly 64 users")
 budget = os.environ.get("PREFILL_FORWARD_TOKENS_BUDGET", "2560")
 if budget != profile.get("PREFILL_FORWARD_TOKENS_BUDGET", profile["PREFILL_CHUNK_SIZE"]):
     raise ValueError("Flash manifest and requested forward budget disagree")

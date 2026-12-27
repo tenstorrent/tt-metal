@@ -14,16 +14,27 @@ from models.demos.nemochonk_flash_422b_a24b_preview.scripts.roofline import (
     roofline,
     routed_owner_cost,
 )
+from models.demos.nemochonk_flash_422b_a24b_preview.tt.model_config import FlashConfig
 
 
-@pytest.mark.parametrize("lanes,expected", [(1, 644.0771484375), (4, 684.0673828125)])
-def test_capacity(lanes, expected):
-    size = bank_bytes(users=16, forward_chunks=lanes)
+@pytest.mark.parametrize(
+    "users,lanes,expected",
+    [
+        (16, 1, 644.0771484375),
+        (16, 4, 684.0673828125),
+        (32, 1, 1288.154296875),
+        (32, 4, 1328.14453125),
+        (64, 1, 2576.30859375),
+        (64, 4, 2616.298828125),
+    ],
+)
+def test_capacity(users, lanes, expected):
+    size = bank_bytes(users=users, forward_chunks=lanes)
     assert size == expected * MIB
-    assert capacity(size / MIB, lanes) == 16
-    assert capacity((size - 1) / MIB, lanes) == 15
+    assert capacity(size / MIB, lanes) == users
+    assert capacity((size - 1) / MIB, lanes) == users - 1
     assert capacity(0, lanes) == 0
-    assert capacity(4096, lanes) == 16
+    assert capacity(4096, lanes) == FlashConfig.MAX_USERS
 
 
 @pytest.mark.parametrize("mode", ["F1", "AAAA", "ABCD"])

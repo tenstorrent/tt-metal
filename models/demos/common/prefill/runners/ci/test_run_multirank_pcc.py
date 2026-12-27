@@ -462,7 +462,7 @@ class MultirankPccHarnessTests(unittest.TestCase):
                 for env in (runner, producer):
                     self.assertEqual(env["PREFILL_HF_MODEL"], str(self.checkpoint))
                 self.assertEqual(runner["PREFILL_MANIFEST"], producer["PREFILL_PRODUCER_MANIFEST"])
-                self.assertEqual((runner["PREFILL_MAX_SEQ_LEN"], runner["PREFILL_NUM_USERS"]), ("1064960", "16"))
+                self.assertEqual((runner["PREFILL_MAX_SEQ_LEN"], runner["PREFILL_NUM_USERS"]), ("1064960", "64"))
                 self.assertEqual(producer["PREFILL_NUM_USERS"], "1")
                 self.assertEqual(producer["PREFILL_TRACE_DIR"], f"{self.root}/golden")
                 self.assertEqual(producer["PREFILL_PRODUCER_SLOT_LENGTHS"], "7680")

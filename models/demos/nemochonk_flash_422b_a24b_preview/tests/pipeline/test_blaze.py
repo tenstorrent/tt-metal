@@ -33,6 +33,7 @@ from models.demos.nemochonk_flash_422b_a24b_preview.tests.pipeline.replay import
     run_exact_tail,
     validation_params,
 )
+from models.demos.nemochonk_flash_422b_a24b_preview.tt.model_config import FlashConfig
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.stage import CHUNK
 
 
@@ -44,13 +45,13 @@ def test_blaze(tmp_path, monkeypatch):
     rank = int(ttnn.distributed_context_get_rank())
     p = validation_params(rank, use_trace=os.getenv("M5_TIMED_TRACE") == "1")
     adapter = runner.ADAPTER
-    assert adapter.name == "mistral_5_flash" and p.num_users == 16
+    assert adapter.name == "mistral_5_flash" and p.num_users == FlashConfig.MAX_USERS
     cfg = adapter.load_hf_config()
     cfg.max_seq_len = p.max_seq_len
     root = Path(os.environ["M5_GOLDEN"])
     tokens = json.loads((root / "manifest.json").read_text())["tokens"][:CHUNK]
     width = p.forward_chunks
-    chunks = [PrefillChunk(15 - i, 0, len(tokens)) for i in range(width)]
+    chunks = [PrefillChunk(p.num_users - 1 - i, 0, len(tokens)) for i in range(width)]
 
     prompts = []
     root_real = os.getenv("M5_REAL_REPLAY")

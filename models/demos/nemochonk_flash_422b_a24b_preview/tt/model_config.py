@@ -4,7 +4,7 @@
 
 class FlashConfig:
     NUM_LAYERS = 52
-    MAX_USERS = 16  # F4 has one additional token-cache scratch slot.
+    MAX_USERS = 64  # F4 has one additional token-cache scratch slot.
     DSA_LAYERS = (3, 7, 11, 15, 19, 23, 27, 32, 36, 40, 44, 48)
     NUM_ROUTED_EXPERTS = 512
     NUM_EXPERTS_PER_TOKEN = 10

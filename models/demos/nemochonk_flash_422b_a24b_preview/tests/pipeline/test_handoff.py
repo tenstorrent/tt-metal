@@ -22,6 +22,7 @@ from models.demos.nemochonk_flash_422b_a24b_preview.scripts.check_handoff import
     verify_transfer,
     write_first_chunk,
 )
+from models.demos.nemochonk_flash_422b_a24b_preview.tt.model_config import FlashConfig
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.stage import CHUNK, DEPTH
 
 
@@ -72,8 +73,8 @@ def _drive_runtime(python, directory, producer, width, batches, lengths, *, reco
         forwards = (chunks + width - 1) // width
         extra = dict(aborted=2, retired=n)
     elif full:
-        if n != 16:
-            raise ValueError("Full-depth qualification requires all 16 user slots")
+        if n != FlashConfig.MAX_USERS:
+            raise ValueError("Full-depth qualification requires all configured user slots")
         lengths = (DEPTH,) * n
         requests = directory / "requests.npy"
         _write_full_depth(requests, n)
@@ -92,7 +93,12 @@ def _drive_runtime(python, directory, producer, width, batches, lengths, *, reco
         subprocess.run(
             [python, str(Path(__file__).with_name("dgen_boundary.py")), str(requests), str(result)]
             + (["--cancel"] if cancel else []),
-            env=dict(os.environ, PYTHONPATH=os.pathsep.join(map(str, paths)), M5_LIVE_BOUNDARIES="1"),
+            env=dict(
+                os.environ,
+                PYTHONPATH=os.pathsep.join(map(str, paths)),
+                M5_LIVE_BOUNDARIES="1",
+                PREFILL_NUM_USERS=str(n),
+            ),
             check=True,
             timeout=3720 if full else 240,
         )
@@ -326,7 +332,9 @@ def test_worker_handoff(monkeypatch):
             # Retire every slot before reconnecting and overwriting one of them.
             # A stale completion must never satisfy the new prefix.
             _drive_runtime(python, tmp, producer, width, *_prepare_boundaries(monkeypatch, tmp, width), reconnect=True)
-        producer_ok = _produce(monkeypatch, layout, tmp, read_worker if live else None)
+        # The live KV Manager fixture reads the last user slot on the worker.
+        slot = layout.slots - 1 if live else 0
+        producer_ok = _produce(monkeypatch, layout, tmp, read_worker if live else None, slot=slot)
         if not live:
             native_transfer(table.parent, binary, tmp)
         with (tmp / "source.bin").open("rb") as stream:
@@ -337,6 +345,6 @@ def test_worker_handoff(monkeypatch):
             print("Flash captured state", json.dumps(comparisons, allow_nan=False), flush=True)
         source = "Galaxy prefill via DRISC" if live else "Galaxy UMD replay"
         result = verify_transfer(checkpoint, suffix, tmp, local, layout, source=source)
-        result.update(producer_gate=producer_ok, slots=layout.slots, prefix_slot=0)
+        result.update(producer_gate=producer_ok, slots=layout.slots, prefix_slot=slot)
         print("Flash device handoff", json.dumps(result), flush=True)
         assert producer_ok, "Producer failed its independent acknowledgment or checkpoint comparison"

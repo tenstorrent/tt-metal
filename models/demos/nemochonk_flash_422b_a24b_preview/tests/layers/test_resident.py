@@ -47,7 +47,7 @@ def isolate(mesh, model, state, cfg, *, prepare_packed=True):
         raise ValueError("F4 layer controls require the packed stage")
     for layer in model.layers:
         try:
-            replay_layer(mesh, layer, state, read, slot=15, packed=packed)
+            replay_layer(mesh, layer, state, read, slot=state.kda.num_slots - 1, packed=packed)
         except AssertionError as error:
             failures.append((layer.layer, str(error)))
             print("Flash parity failure", layer.layer, str(error)[:200])

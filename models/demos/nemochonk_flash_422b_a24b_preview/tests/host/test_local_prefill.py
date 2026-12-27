@@ -13,6 +13,7 @@ import torch
 from models.demos.common.prefill.runners.layer_completion_ring_reader import Completion
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.pipeline import generate, latency
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.producer_inputs import flash_wire
+from models.demos.nemochonk_flash_422b_a24b_preview.tt.model_config import FlashConfig
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.stage import CHUNK, DEPTH
 
 
@@ -129,13 +130,24 @@ def test_latency_times_whole_forwards_and_omits_empty_lanes(length, lanes, expec
         latency.latency(length, 0, events, width=2)
 
 
-@pytest.mark.parametrize("users", [[], [0], [1, 1], [1, 17]])
+@pytest.mark.parametrize("users", [[], [0], [1, 1], [1, FlashConfig.MAX_USERS + 1]])
 def test_latency_rejects_bad_queues_before_connecting(users, expect_error):
     with expect_error(ValueError, "distinct slot counts"):
         latency.measure(None, [], [], 1, users=users)
 
 
-@pytest.mark.parametrize("users,width", [(1, 1), (1, 4), (16, 1), (16, 4), (3, 4), ([1, 16], 1), ([1, 16], 4)])
+@pytest.mark.parametrize(
+    "users,width",
+    [
+        (1, 1),
+        (1, 4),
+        (16, 1),
+        (16, 4),
+        (3, 4),
+        ([1, 16, FlashConfig.MAX_USERS], 1),
+        ([1, 16, FlashConfig.MAX_USERS], 4),
+    ],
+)
 def test_latency_submits_in_worker_widths(monkeypatch, capsys, users, width):
     count, batches, waits = 0, [], []
     p = latency.producer
@@ -217,7 +229,7 @@ def test_queue_latency_counts_only_real_tokens(expect_error):
     with expect_error(ValueError, "packing"):
         latency.queue_latency(1, 1, events, width=4, users=2, forwards=2)
     with expect_error(ValueError, "queue size"):
-        latency.queued_forwards(1, 17, 4)
+        latency.queued_forwards(1, FlashConfig.MAX_USERS + 1, 4)
 
 
 @pytest.mark.parametrize("width", (1, 4))

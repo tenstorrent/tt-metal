@@ -40,15 +40,17 @@ def test_gdp_dynamic_state(mesh_device, device_params):
             mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=(4, 4), dims=(0, 1)),
         )
 
-    carry = ttnn.reshape(put(true), (1, 3, 128, 64))
-    conv = ttnn.reshape(put(taps, ttnn.ROW_MAJOR_LAYOUT), (1, 33, 192))
+    def device_state(c, h):
+        return ttnn.reshape(put(c), (1, 3, 128, 64)), ttnn.reshape(put(h, ttnn.ROW_MAJOR_LAYOUT), (1, 33, 192))
+
+    carry, conv = device_state(true, taps)
+    guard = device_state(-true, -taps)
 
     def get(x):
         return torch.stack([ttnn.to_torch(t).contiguous() for t in ttnn.get_device_tensors(x)])
 
-    def check(data, reset):
-        h, c = data
-        for y, want in ((h, taps), (c, true)):
+    def check(data, reset=False, expected=(taps, true)):
+        for y, want in zip(data, expected, strict=True):
             actual = get(y)
             target = torch.zeros_like(want) if reset else want
             torch.testing.assert_close(actual.reshape_as(target), target, rtol=0, atol=0)
@@ -86,18 +88,16 @@ def test_gdp_dynamic_state(mesh_device, device_params):
             ):
                 assert (get(bound).long() == want).all()
             assert all(torch.equal(a, b) for a, b in zip(snapshot(19, slot), expected, strict=True))
-        # Empty F4 lanes still execute the recorded programs. A nonzero
-        # captured publish must leave every live user's zero state untouched.
-        zero_conv, zero_carry = op.read(19, 0, 0)
+        # The opposite sign detects both an accidental clear and a publish by an empty F4 lane.
         for slot in range(3):
-            op.publish_taps(19, slot, zero_carry, zero_conv)
+            op.publish_taps(19, slot, *guard)
         ttnn.copy(_metadata_msg(mesh, (INVALID_SLOT, 0, 0)), metadata)
         ttnn.execute_trace(mesh, tid, cq_id=0, blocking=True)
         check(initial[:2], True)
         for bound, want in zip(initial[2:], (0, CHUNK, 0, CHUNK * STEPS), strict=True):
             assert (get(bound).long() == want).all()
         for slot in range(3):
-            check(op.read(19, slot, CHUNK), True)
+            check(op.read(19, slot, CHUNK), expected=(-taps, -true))
         assert all(torch.equal(a, b) for a, b in zip(snapshot(0, 0), expected, strict=True))
     finally:
         ttnn.release_trace(mesh, tid)

@@ -32,7 +32,7 @@ class FlashDsa(SparseKvTransport):
     # cache needs the unused RoPE suffix for D-gen migration.
     _dispatch_vk_only = True
 
-    def __init__(self, mesh, cfg, w, *, layer_idx, first_layer_idx, layer_num, seq_len, slots=1):
+    def __init__(self, mesh, cfg, w, *, layer_idx, first_layer_idx, layer_num, seq_len, slots=1, packed=False):
         self.indexer = FlashIndexer.from_layer(
             mesh,
             cfg,
@@ -43,6 +43,7 @@ class FlashDsa(SparseKvTransport):
             seq_len=seq_len,
             slots=slots,
         )
+        self.packed = packed
         self.layer_num = self.indexer._index_cache_layers
         self.local = self.indexer._index_layer_idx
         self.mesh = self.mesh_device = mesh
@@ -123,9 +124,9 @@ class FlashDsa(SparseKvTransport):
     def _clear_tail(self, cache, slot, start, end, metadata):
         # A recycled slot can hold stale data through the migration boundary,
         # including records owned by the next chip.
-        if metadata is not None and end - start < CHUNK:
-            # A short trace needs the device bound even when the placeholder
-            # happens to end exactly on the migration alignment.
+        if metadata is not None and (self.packed or end - start < CHUNK):
+            # A packed replay can have a short lane in any position. The
+            # device end makes the clear a no-op for a full aligned lane.
             ttnn.experimental.deepseek_prefill.zero_padded_kv_cache(
                 cache,
                 metadata[0],

@@ -37,7 +37,7 @@ def decode_layer(layer, length, geo, read, *, start=0, check_padding=True):
 
     if layer in FlashConfig.DSA_LAYERS:
         # Use the producer's exact scaled FP8 and tiled BFP8_B readers.
-        from models.demos.common.prefill.runners.prefill_producer import _decode_kv_chunk
+        from models.demos.common.prefill.runners.prefill_producer import _decode_bfp8_chunk, _decode_scaled_fp8_kv_rows
 
         if start < 0 or start % RECORD or length <= 0:
             raise ValueError("Expected a record-aligned start and a positive DSA length")
@@ -54,7 +54,12 @@ def decode_layer(layer, length, geo, read, *, start=0, check_padding=True):
                     first = max(0, length - page_idx * RECORD)
                     if any(raw[page_idx][first * KV_PITCH :]):
                         raise ValueError(f"Nonzero Flash KV padding in layer {layer} after token {end}")
-            values = torch.cat([_decode_kv_chunk(page, width) for page in raw])
+            # Decode all validated pages in one pass, bounded by the input chunk.
+            if cid == 0:
+                rows = torch.frombuffer(bytearray().join(raw), dtype=torch.uint8).reshape(-1, KV_PITCH)
+                values = _decode_scaled_fp8_kv_rows(rows, width)
+            else:
+                values = _decode_bfp8_chunk(b"".join(raw), width, pages=len(raw))
             # A partial tiled index record goes through the BFP8_B packer.
             # Compare zero values in face order using the common wire decoder.
             if padding and cid == 1 and values[length:].count_nonzero():
@@ -253,9 +258,9 @@ def count_worker_output(state, slot_extents, read):
             # checks validate the padding separately at the final boundary.
             fields = decode_layer(layer, rows, state.kda.geometry, pages, start=start, check_padding=False)
             for key, value in fields.items():
-                flat = value.reshape(-1, value.shape[-1])
+                nonfinite = ~value.abs().amax(dim=-1).isfinite()
                 bad, total = counts.get(key, (0, 0))
-                counts[key] = (bad + int((~torch.isfinite(flat)).any(dim=1).sum()), total + len(flat))
+                counts[key] = (bad + int(nonfinite.sum()), total + nonfinite.numel())
 
         for start in range(0, length, CHUNK):
             check(dsa_layer, start, min(CHUNK, length - start))

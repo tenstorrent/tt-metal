@@ -15,6 +15,7 @@ from models.demos.common.prefill.prefill_chunk import decode_forward_metadata
 from models.demos.common.prefill.runners import model_descriptor
 from models.demos.common.prefill.runners import prefill_producer as producer
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block import forward_words
+from models.demos.nemochonk_flash_422b_a24b_preview.tt.model_config import FlashConfig
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.stage import CHUNK, FlashStage
 
 
@@ -53,7 +54,7 @@ def check_worker_descriptor(width, env):
 
 
 @contextmanager
-def flash_wire(width):
+def flash_wire(width, users=FlashConfig.MAX_USERS):
     tests = Path(__file__).resolve().parent
     try:
         with patch.dict(os.environ):
@@ -62,14 +63,15 @@ def flash_wire(width):
                     del os.environ[key]
             os.environ.update(
                 PREFILL_HF_MODEL=str(tests / "fixtures"),
-                PREFILL_PRODUCER_MAX_REQUESTS="16",
+                PREFILL_PRODUCER_MAX_REQUESTS=str(users),
                 PREFILL_PRODUCER_INTERLEAVE="round_robin",
             )
             producer._apply_manifest_env(str(flash_manifest(width)))
+            os.environ["PREFILL_NUM_USERS"] = str(users)
             producer._load_env_config()
             config = vars(producer.ADAPTER.load_hf_config())
             assert producer.FORWARD_CHUNKS == width and producer.NUM_ACK_LAYERS == 52
-            stages = [FlashStage.build(config, rank, forward_chunks=width, users=16) for rank in range(2)]
+            stages = [FlashStage.build(config, rank, forward_chunks=width, users=users) for rank in range(2)]
             yield width, stages
     finally:
         producer._load_env_config(check_budget=False)
@@ -95,14 +97,13 @@ def slot_tokens(slot, positions):
     return (positions + 12457 * slot) % 98303 + 2
 
 
-# This worker workload has 11 partials, then five full chunks before
-# the one-token continuation. The same prompts exercise packed scheduling.
-BOUNDARY_LENGTHS = (1, 31, 32, 33, 127, 128, 129, 639, 640, 641, 2559, 2560, 2561, 5119, 5120, 7680)
+# Each group of 16 covers partials, full chunks and continuations. Slot IDs make the prompts distinct.
+STAGE_LENGTHS = (1, 31, 32, 33, 127, 128, 129, 639, 640, 641, 2559, 2560, 2561, 5119, 5120, 7680)
+BOUNDARY_LENGTHS = STAGE_LENGTHS * (FlashConfig.MAX_USERS // len(STAGE_LENGTHS))
 
 
 def check_boundary_completions(records, *, lengths=BOUNDARY_LENGTHS):
     """Check both rank spans, slot ownership and ordering, including any packed continuations."""
-    from models.demos.nemochonk_flash_422b_a24b_preview.tt.model_config import FlashConfig
 
     # A packed forward can interleave chunks or users. Each chunk must progress
     # through both ranks in order, and each layer must extend that slot's prefix.
@@ -127,25 +128,25 @@ def check_boundary_completions(records, *, lengths=BOUNDARY_LENGTHS):
     return len(ends)
 
 
-def boundary_requests(width):
+def boundary_requests(width, lengths=BOUNDARY_LENGTHS):
     """Use explicit slot prompts if supplied, before flash_wire isolates the producer environment."""
     traces = os.environ.get("PREFILL_PRODUCER_SLOT_TRACES")
-    with flash_wire(width) as wire:
-        return boundary_forwards(wire, traces)
+    with flash_wire(width, len(lengths)) as wire:
+        return boundary_forwards(wire, traces, lengths)
 
 
-def boundary_forwards(wire, traces=None):
+def boundary_forwards(wire, traces=None, expected=BOUNDARY_LENGTHS):
     """Return the producer's actual records and uint32 rows in issue order."""
     cfg = producer._config_from_env()
     if traces:
         with patch.dict(os.environ, PREFILL_PRODUCER_SLOT_TRACES=traces):
             paths, lengths, pools = producer._resolve_slot_prompts(cfg)
-        if tuple(lengths[i] for i in range(16)) != BOUNDARY_LENGTHS:
-            raise ValueError("Expected all 16 boundary prompts in slot order")
+        if tuple(lengths[i] for i in range(len(expected))) != expected:
+            raise ValueError("Expected all boundary prompts in slot order")
         tokens = {i: pools[p] for i, p in paths.items()}
     else:
-        tokens = {i: slot_tokens(i, np.arange(n)).tolist() for i, n in enumerate(BOUNDARY_LENGTHS)}
-    cfg.slot_lengths = dict(enumerate(BOUNDARY_LENGTHS))
+        tokens = {i: slot_tokens(i, np.arange(n)).tolist() for i, n in enumerate(expected)}
+    cfg.slot_lengths = dict(enumerate(expected))
     forwards = []
     prefixes = [dict.fromkeys(tokens, 0) for _ in range(2)]
 
@@ -165,6 +166,6 @@ def boundary_forwards(wire, traces=None):
         return 0.0
 
     stats = producer.run_schedule(cfg, push_fn=push)
-    assert stats.completed == 16 and stats.total_chunks == 21
+    assert stats.completed == len(expected) and stats.total_chunks == sum((n + CHUNK - 1) // CHUNK for n in expected)
     assert prefixes == [cfg.slot_lengths] * 2
     return forwards

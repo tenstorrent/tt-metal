@@ -20,6 +20,7 @@ from models.demos.nemochonk_flash_422b_a24b_preview.reference.config import load
 from models.demos.nemochonk_flash_422b_a24b_preview.reference.model import fp8_roundtrip, stable_topk
 from models.demos.nemochonk_flash_422b_a24b_preview.reference.weights import dequantize_mxfp4
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.gdp_block import _owner_index, _projection_tiles
+from models.demos.nemochonk_flash_422b_a24b_preview.tt.model_config import FlashConfig
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.stage import DEPTH, FlashStage
 
 
@@ -56,17 +57,18 @@ def test_native_schedule(cfg, expect_error):
 
 @pytest.mark.parametrize("rank", [0, 1])
 def test_stage(cfg, rank, expect_error):
-    s = FlashStage.build(cfg, rank, forward_chunks=1, users=16)
+    count = FlashConfig.MAX_USERS
+    s = FlashStage.build(cfg, rank, forward_chunks=1, users=count)
     assert [s.completion(i)[0] for i in range(26)] == list(range(26 * rank, 26 * (rank + 1)))
     assert [s.schedule.kv_slot(i) for i in range(26) if s.schedule.local_is_mla(i)] == list(range(6))
     assert s.completion(25)[1] == (2, 3)
-    assert s.token_slots() == 16
+    assert s.token_slots() == count
     for width in (1, 4):
-        for users in (0, 17):
-            with expect_error(ValueError, "1 to 16 user slots"):
+        for users in (0, count + 1):
+            with expect_error(ValueError, f"1 to {count} user slots"):
                 FlashStage.build(cfg, rank, forward_chunks=width, users=users)
-    packed = FlashStage.build(cfg, rank, forward_chunks=4, users=16)
-    assert packed.token_slots() == 17 and packed.layout.slots == 16
+    packed = FlashStage.build(cfg, rank, forward_chunks=4, users=count)
+    assert packed.token_slots() == count + 1 and packed.layout.slots == count
     assert packed.for_width(4) is packed
     assert packed.for_width(1).layout is packed.layout
     assert packed.for_width(1).forward_chunks == 1
@@ -80,9 +82,9 @@ def test_stage(cfg, rank, expect_error):
     assert len(addresses) == DEPTH // 32
     assert addresses.isdisjoint(layout.kv_record(1, p) for p in range(0, DEPTH, 32))
     for p in range(0, DEPTH, 32):
-        row, col, bank, index = layout.kv_record(15, p)
+        row, col, bank, index = layout.kv_record(count - 1, p)
         assert (row, col) == (p // 640 % 4, p % 640 // 160)
-        assert index * 8 + bank == 15 * (layout.rows // 32) + 5 * (p // 2560) + (p % 160) // 32
+        assert index * 8 + bank == (count - 1) * (layout.rows // 32) + 5 * (p // 2560) + (p % 160) // 32
     with expect_error(ValueError, "Invalid KV record"):
         layout.kv_record(0, DEPTH)
     assert Counter(layout.head_owner(h)[0] for h in range(40)) == {0: 12, 1: 12, 2: 8, 3: 8}

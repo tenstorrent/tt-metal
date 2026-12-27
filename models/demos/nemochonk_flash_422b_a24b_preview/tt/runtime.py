@@ -136,7 +136,7 @@ class FlashRuntime(TtPrefillRuntime):
     _use_tail_trace = False
 
     def _tail_forward(self, kv_caches, capture):
-        # Keep the socket pages and 16 cache slots of the original F1 trace.
+        # Reuse the socket pages and cache slots of the full F1 trace.
         out = self._forward_flash(kv_caches, 1, tail=True)
         self._outputs_into_persistent(out, capture=capture)
 
@@ -388,7 +388,7 @@ class FlashRuntime(TtPrefillRuntime):
         if metadata_msg is None or (d2h_service is not None and d2h_service is not self._trace_d2h_service):
             raise ValueError("Traced F4 requires socket metadata and pre-registered completion transport")
         _, updated = self._validated_prefixes(chunks)
-        if all(c.is_empty or (c.actual_start % CHUNK == 0 and c.actual_end - c.actual_start == CHUNK) for c in chunks):
+        if all(c.is_empty or c.actual_start % CHUNK == 0 for c in chunks):
             # Blaze refreshes the per-lane records when a D2H service consumes them.
             # The recurrent scan also needs those records in a standalone replay.
             if self._trace_d2h_service is None:
@@ -399,7 +399,7 @@ class FlashRuntime(TtPrefillRuntime):
             self._prefixes.update(updated)
             return result
 
-        # Keep the captured socket addresses while running unaligned or short lanes eagerly.
+        # Keep the captured socket addresses for continuations inside a chunk.
         self._stage_packed(input_tensor, chunks, metadata_msg)
         out = self._run(self._trace_input, kv_caches, chunks, self._trace_d2h_service, self._trace_metadata_msg)
         if out is not None:

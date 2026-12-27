@@ -27,7 +27,7 @@ from models.demos.deepseek_v3_d_p.tt.runners.input_prep import _upload_ids
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.layer_state import live_table
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.mesh import check_worker_l1, stage_mesh, stage_params
 from models.demos.nemochonk_flash_422b_a24b_preview.tests.producer_inputs import (
-    BOUNDARY_LENGTHS,
+    STAGE_LENGTHS,
     boundary_requests,
     input_row,
 )
@@ -343,9 +343,12 @@ def test_packed_trace(mesh_device, device_params, monkeypatch):
             ([0], 3 * CHUNK, 1),
             ([2, 3, 0, 1], 0, CHUNK),
             ([3, 3, 3, 3], 0, CHUNK - 1),
+            ([1, 1, 1, 1], 0, 1360),
             ([1, 1, 1], 0, 159),
             ([0, 1], 0, 128),
             ([0], 0, 1360),
+            ([3, 3, 3, 1], 0, CHUNK),
+            ([0, 0, 2, 3], 0, CHUNK),
         ):
             chunks, ids = [], []
             for lane, slot in enumerate(slots):
@@ -388,7 +391,7 @@ def test_packed_trace(mesh_device, device_params, monkeypatch):
 
 
 def _mixed_inputs(mesh, *, check_wire, rank=0):
-    batches = boundary_requests(1)
+    batches = boundary_requests(1, STAGE_LENGTHS)
     # Allocate before capture. Use the same stable receive buffer and stage
     # metadata ahead of each prefill, as in the common request loop. The pad
     # word is UINT32_MAX on the wire, not token zero.
@@ -644,10 +647,10 @@ def test_mock_resident_packed_boundaries(mesh_device, device_params, monkeypatch
     device acknowledgments and numerical outputs need a Galaxy run.
     """
     mesh = mesh_device
-    requests = boundary_requests(4)
+    requests = boundary_requests(4, STAGE_LENGTHS)
     assert len(requests) == 6 and all(len(batch) == 4 for batch, _ in requests)
     assert sum(not c.is_empty for batch, _ in requests for c in batch) == 21
-    users = len(BOUNDARY_LENGTHS)
+    users = len(STAGE_LENGTHS)
     with resident_stack(mesh, monkeypatch, users, full_rank=rank, readback=False, width=4) as (rt, state, _):
         assert len(rt.model.layers) == 26
         observed = []
@@ -681,7 +684,7 @@ def test_mock_resident_packed_boundaries(mesh_device, device_params, monkeypatch
                     if not c.is_empty
                 )
                 assert observed == expected
-            assert state.live_prefixes == dict(enumerate(BOUNDARY_LENGTHS))
+            assert state.live_prefixes == dict(enumerate(STAGE_LENGTHS))
             snapshots.append(_allocation(mesh))
             print(
                 f"Flash mock F4 rank={rank} pass={iteration} forwards={len(queued)} callbacks={len(observed)} "
@@ -705,7 +708,7 @@ def test_mock_resident_packed_boundaries(mesh_device, device_params, monkeypatch
                 if not chunk.is_empty
             ]
             acks.clear()
-        assert rt._prefixes == dict(enumerate(BOUNDARY_LENGTHS))
+        assert rt._prefixes == dict(enumerate(STAGE_LENGTHS))
         ttnn.synchronize_device(mesh)
 
 
@@ -772,7 +775,7 @@ def test_mock_resident_packed_trace_depth(mesh_device, device_params, monkeypatc
                 (INVALID_SLOT, 0, 0) if c.is_empty else (c.slot_id, c.actual_start, c.actual_end) for c in chunks
             ]
             dispatch = max(c.actual_start for c in live) >= SPARSE_DISPATCH_FROM
-            if all(c.actual_start % CHUNK == 0 and c.actual_end - c.actual_start == CHUNK for c in live):
+            if all(c.actual_start % CHUNK == 0 for c in live):
                 assert replays == [(dispatch, len(live))] and not acks
             else:
                 assert not replays and acks == tags(len(live))
@@ -781,9 +784,9 @@ def test_mock_resident_packed_trace_depth(mesh_device, device_params, monkeypatc
             replays.clear()
             assert mesh.num_program_cache_entries() == baseline[2], chunks
 
-        for chunks, _ in boundary_requests(width):
+        for chunks, _ in boundary_requests(width, STAGE_LENGTHS):
             run(chunks)
-        assert rt._prefixes == dict(enumerate(BOUNDARY_LENGTHS))
+        assert rt._prefixes == dict(enumerate(STAGE_LENGTHS))
         assert _allocation(mesh) == baseline
         for iteration in range(2):
             for slot in range(users):

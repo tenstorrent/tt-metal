@@ -24,7 +24,7 @@ from models.demos.nemochonk_flash_422b_a24b_preview.tests.moe_reference import (
     check_routed_traffic,
     stored_routed,
 )
-from models.demos.nemochonk_flash_422b_a24b_preview.tests.producer_inputs import BOUNDARY_LENGTHS
+from models.demos.nemochonk_flash_422b_a24b_preview.tests.producer_inputs import STAGE_LENGTHS
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.moe import FlashMoE, moe_forward_kwargs
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.stage import CHUNK
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.weight_cache import claim_routed_cache
@@ -289,7 +289,7 @@ def test_shared_input_steps_match_uncached_head(mesh_device, device_params, flas
 
 @stage_mesh(trace_region_size=128 << 20)
 @pytest.mark.parametrize("flash_moe", [3], indirect=True)
-@pytest.mark.parametrize("lengths", [BOUNDARY_LENGTHS, (CHUNK,) * 16], ids=["mixed", "full"])
+@pytest.mark.parametrize("lengths", [STAGE_LENGTHS, (CHUNK,) * 16], ids=["mixed", "full"])
 def test_flash_moe_partial_after_full_trace(mesh_device, device_params, moe_prefix, flash_moe, lengths):
     """Compare the mixed worker sequence and an all-full control before returning to a partial call."""
     mesh = mesh_device

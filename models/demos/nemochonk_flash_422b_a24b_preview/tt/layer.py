@@ -61,6 +61,7 @@ class FlashLayer:
                 layer_num=len(layout.layers),
                 seq_len=layout.padded_extent,
                 slots=stage.token_slots(),
+                packed=stage.forward_chunks > 1,
             )
             if self.attention.local != layout.dsa.index(layer) or self.attention.layer_num != len(layout.dsa):
                 raise ValueError("Indexer cache stride does not match stage ownership")

@@ -106,16 +106,19 @@ def test_export_rejects_foreign_stage_or_base(expect_error):
         audit_table(table, lay, nodes[:1] * 2)
 
 
-@pytest.mark.parametrize("users", [1, 3, 15, 16])
+@pytest.mark.parametrize("users", [1, 3, 16, 31, 32, 63, 64])
 @pytest.mark.parametrize("width", [1, 4])
 def test_allocation_and_capacity_agree(users, width, expect_error):
-    from models.demos.nemochonk_flash_422b_a24b_preview.scripts.roofline import bank_bytes
+    from models.demos.nemochonk_flash_422b_a24b_preview.scripts.roofline import state_bytes_by_kind
 
     cfg = load_config(Path(__file__).resolve().parents[1] / "fixtures")
     lay = KvLayout(cfg, (4, 4), range(52), 2560, 1048576, users)
     token_slots = users + (width == 4)
     sizes = [lay.slab_bank_bytes(i, count, token_slots=token_slots) for i, count in enumerate(STAGE_COUNTS)]
-    assert sum(sizes) == bank_bytes(users=users, forward_chunks=width)
+    costs = state_bytes_by_kind(users=users, forward_chunks=width)
+    assert sizes[2:] == [costs["kda_recurrent"], costs["kda_convolution"]]
+    assert sizes[:2] == [costs[k] // users * token_slots for k in ("kvpe", "index")]
+    assert sum(sizes) == sum(costs.values())
     bases = [64 + sum(sizes[:i]) for i in range(4)]
     bounds = validate_slab_ranges(lay, bases, token_slots=token_slots)
     assert [hi - lo for lo, hi in bounds] == sizes

@@ -388,7 +388,7 @@ def test_trace_accepts_only_its_registered_ack_service(adapter, monkeypatch, exp
 
 
 @pytest.mark.parametrize("with_service", [False, True])
-def test_packed_trace_uses_blaze_replay_for_whole_lanes(adapter, monkeypatch, expect_error, with_service):
+def test_packed_trace_replays_chunk_aligned_lanes(adapter, monkeypatch, expect_error, with_service):
     from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
 
     rt = FlashRuntime.__new__(FlashRuntime)
@@ -434,11 +434,14 @@ def test_packed_trace_uses_blaze_replay_for_whole_lanes(adapter, monkeypatch, ex
     with expect_error(ValueError, "multiple of 32"):
         run([PrefillChunk(1, 5121, 7681)] + [EMPTY_CHUNK] * 3)
     assert rt._prefixes == {1: 5120, 2: 2560}
-    for lane in (PrefillChunk(1, 5120, 5152), PrefillChunk(1, 5152, 7712)):
-        events.clear()
-        chunks = [lane] + [EMPTY_CHUNK] * 3
-        run(chunks)
-        assert events == [("stage", record), ("tail", chunks)]
+    events.clear()
+    short = [PrefillChunk(1, 5120, 5152)] + [EMPTY_CHUNK] * 3
+    run(short)
+    assert events == ([] if with_service else [("state", short)]) + [("replay", short)]
+    events.clear()
+    inside = [PrefillChunk(1, 5152, 7712)] + [EMPTY_CHUNK] * 3
+    run(inside)
+    assert events == [("stage", record), ("tail", inside)]
 
 
 @pytest.mark.parametrize("tail", [False, True])

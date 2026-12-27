@@ -9,6 +9,7 @@ from collections import Counter
 from math import ceil, prod
 
 from models.demos.nemochonk_flash_422b_a24b_preview.scripts.kv_traffic import ROW_BYTES, VK_ROW_BYTES
+from models.demos.nemochonk_flash_422b_a24b_preview.tt.kv_layout import BFP8_TILE_BYTES, RECORD
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.model_config import FlashConfig
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.stage import CHUNK, DEPTH
 
@@ -77,16 +78,24 @@ def routed_owner_cost(max_active, max_load, max_tiles, *, chip_tflops=148.5, dra
     )
 
 
-def bank_bytes(*, users, forward_chunks, depth=DEPTH):
+def state_bytes_by_kind(*, users, forward_chunks, depth=DEPTH):
+    """Per DRAM bank on either stage. The F4 scratch holds token records only."""
     if users < 0 or forward_chunks not in (1, 4) or not 0 < depth <= DEPTH:
         raise ValueError("Invalid slot geometry")
-    records = ceil(depth / (CHUNK * 8)) * 5
-    # Per bank. Each SP/TP stripe has five 32-token records per chunk.
-    dsa = (users + int(forward_chunks == 4)) * 6 * records * (32 * ROW_BYTES + 4 * 1088)
-    # Slot-major KdaStates. The two padded lanes on short SP rows are never exported.
-    carry = ceil(users * 20 * 6 / 8) * 16384
-    conv = ceil(users * 20 * 33 / 8) * 384
-    return dsa + carry + conv
+    # Six DSA layers, five records per chip per chunk, eight banks.
+    records = 6 * ceil(depth / (CHUNK * 8)) * 5
+    main, index = records * RECORD * ROW_BYTES, records * 4 * BFP8_TILE_BYTES
+    return dict(
+        kvpe=users * main,
+        index=users * index,
+        kda_recurrent=ceil(users * 20 * 6 / 8) * 16384,
+        kda_convolution=ceil(users * 20 * 33 / 8) * 384,
+        scratch=main + index if forward_chunks == 4 else 0,
+    )
+
+
+def bank_bytes(*, users, forward_chunks, depth=DEPTH):
+    return sum(state_bytes_by_kind(users=users, forward_chunks=forward_chunks, depth=depth).values())
 
 
 def prefix_workspace_bytes(depth=DEPTH, *, dispatch=True):
@@ -276,7 +285,9 @@ if __name__ == "__main__":
     chunks = 1 if args["mode"] == "F1" else 4
     result = roofline(**args)
     result["assumptions"] = args
-    result["state_mib_per_bank"] = bank_bytes(users=users, forward_chunks=chunks) / MIB
+    state = state_bytes_by_kind(users=users, forward_chunks=chunks)
+    result["state_mib_per_bank"] = sum(state.values()) / MIB
+    result["state_by_kind_mib_per_bank"] = {k: v / MIB for k, v in state.items()}
     result["prefix_workspace_mib_per_bank"] = prefix_workspace_bytes() / MIB
     if free:
         result["paired_slot_limit"] = min(capacity(b, chunks) for b in free)

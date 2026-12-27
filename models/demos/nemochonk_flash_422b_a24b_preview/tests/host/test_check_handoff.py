@@ -6,6 +6,7 @@
 import io
 import json
 import os
+from math import ceil
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -18,7 +19,11 @@ from models.demos.nemochonk_flash_422b_a24b_preview.reference.golden import fing
 from models.demos.nemochonk_flash_422b_a24b_preview.reference.model import fp8_roundtrip
 from models.demos.nemochonk_flash_422b_a24b_preview.scripts import check_handoff as handoff
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.kv_layout import KvLayout
+from models.demos.nemochonk_flash_422b_a24b_preview.tt.model_config import FlashConfig
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.stage import CHUNK, DEPTH
+
+SLOTS = FlashConfig.MAX_USERS
+LAST = SLOTS - 1
 
 
 def _descriptor(width, checkpoint):
@@ -27,7 +32,7 @@ def _descriptor(width, checkpoint):
 
     return prefill_descriptor(
         model_id=str(checkpoint),
-        max_slots=16,
+        max_slots=SLOTS,
         kv_depth=1064960,
         num_layers=52,
         page_tokens=32,
@@ -48,7 +53,7 @@ def _descriptor(width, checkpoint):
         (None, "role", "decode"),
         (None, "schema_version", True),
         ("model", "id", "/wrong/snapshot"),
-        ("capacity", "max_slots", 17),
+        ("capacity", "max_slots", SLOTS + 1),
         ("capacity", "max_slots", 0),
         ("capacity", "kv_depth", DEPTH),
         ("kv", "layer_begin", 1),
@@ -70,7 +75,7 @@ def test_archived_worker_rejects_stale_or_missing_contract(tmp_path, expect_erro
     from models.demos.nemochonk_flash_422b_a24b_preview.scripts.audit_export import validate_descriptor
 
     doc = _descriptor(width, tmp_path)
-    assert validate_descriptor(doc, depth=1064960, checkpoint=tmp_path) == (16, width)
+    assert validate_descriptor(doc, depth=1064960, checkpoint=tmp_path) == (SLOTS, width)
     fields = doc if section is None else doc[section]
     fields[key] = value
     with expect_error(ValueError, "worker descriptor"):
@@ -107,11 +112,11 @@ def test_reconnect_uses_flash_geometry(tmp_path, monkeypatch, expect_error, widt
             stale.setenv("PREFILL_H2D_SERVICE_ID", "replacement")
             with expect_error(ValueError, "io.service_id"):
                 _configure_producer(stale)
-        doc["capacity"]["max_slots"] = 15
+        doc["capacity"]["max_slots"] = LAST
         path.write_text(json.dumps(doc))
         with expect_error(ValueError, "capacity.max_slots"):
             _configure_producer(env)
-        doc["capacity"]["max_slots"] = 16
+        doc["capacity"]["max_slots"] = SLOTS
         doc["prefill"]["max_chunks_per_batch"] = 5 - width
         path.write_text(json.dumps(doc))
         with expect_error(ValueError, "live worker descriptor"):
@@ -156,10 +161,10 @@ def test_native_submit_before_worker_read(tmp_path, monkeypatch, expect_error, o
             handoff.submit_prefix(binary, tmp_path, tokens)
 
 
-@pytest.mark.parametrize("actual", [None, 0, 14, 15])
+@pytest.mark.parametrize("actual", [None, 0, LAST - 1, LAST])
 def test_native_prefix_checks_last_slot(tmp_path, monkeypatch, expect_error, actual):
     def run(args, *, env, check, timeout):
-        assert env["TT_DGEN_FLASH_PREFIX_SLOT"] == "15"
+        assert env["TT_DGEN_FLASH_PREFIX_SLOT"] == str(LAST)
         prop = "" if actual is None else f'<properties><property name="prefix_slot" value="{actual}"/></properties>'
         (tmp_path / "pipeline.xml").write_text(
             '<testsuites><testcase classname="FlashPrefillWorker" name="SubmitsPrefixAndRetiresLayers" '
@@ -167,15 +172,15 @@ def test_native_prefix_checks_last_slot(tmp_path, monkeypatch, expect_error, act
         )
 
     monkeypatch.setattr(handoff.subprocess, "run", run)
-    if actual != 15:
-        with expect_error(RuntimeError, "slot 15"):
-            handoff.submit_prefix(tmp_path / "engine", tmp_path, range(CHUNK), slot=15)
+    if actual != LAST:
+        with expect_error(RuntimeError, f"slot {LAST}"):
+            handoff.submit_prefix(tmp_path / "engine", tmp_path, range(CHUNK), slot=LAST)
     else:
-        handoff.submit_prefix(tmp_path / "engine", tmp_path, range(CHUNK), slot=15)
+        handoff.submit_prefix(tmp_path / "engine", tmp_path, range(CHUNK), slot=LAST)
 
 
 @pytest.mark.parametrize("width", [1, 4])
-@pytest.mark.parametrize("expected_slot", [0, 15])
+@pytest.mark.parametrize("expected_slot", [0, LAST])
 @pytest.mark.parametrize("outcome", ["pass", "accuracy", "submit"])
 def test_engine_owns_payload_and_acks_but_producer_closes_worker(
     tmp_path, monkeypatch, expect_error, width, expected_slot, outcome, example
@@ -190,7 +195,7 @@ def test_engine_owns_payload_and_acks_but_producer_closes_worker(
     events = []
     tokens = list(range(CHUNK))
 
-    monkeypatch.setattr(example[0], "slots", 16)
+    monkeypatch.setattr(example[0], "slots", SLOTS)
 
     def submit(binary, directory, prompt, *, slot):
         assert slot == expected_slot
@@ -262,13 +267,16 @@ def test_native_runtime_fences_reconnect(tmp_path, monkeypatch, expect_error, wi
         assert Path(args[1]).name == "dgen_boundary.py"
         assert tuple(map(len, json.loads(Path(args[2]).read_text()))) == fixtures.BOUNDARY_LENGTHS
         events.append("runtime")
+        tokens = sum(fixtures.BOUNDARY_LENGTHS)
+        chunks = sum(ceil(n / CHUNK) for n in fixtures.BOUNDARY_LENGTHS)
+        forwards = ceil(chunks / width)
         rows = dict(
             live=mode != "mock",
-            slots=list(range(15 if mode == "stale" else 16)),
-            tokens=28000,
-            chunks=21,
-            forwards=(21 if width == 1 else 6) + int(mode == "wrong_forwards"),
-            padding=25760 if width == 1 else 33440,
+            slots=list(range(LAST if mode == "stale" else SLOTS)),
+            tokens=tokens,
+            chunks=chunks,
+            forwards=forwards + int(mode == "wrong_forwards"),
+            padding=forwards * width * CHUNK - tokens,
         )
         Path(args[3]).write_text(json.dumps(rows))
 
@@ -293,7 +301,7 @@ def test_runtime_full_slots(tmp_path, monkeypatch, width):
     monkeypatch.setenv("TT_D_GEN_HOME", str(tmp_path))
     monkeypatch.delenv("M5_RUNTIME_CANCEL", raising=False)
     monkeypatch.setenv("M5_RUNTIME_FULL_DEPTH", "1")
-    users = 16
+    users = SLOTS
     monkeypatch.delenv("PREFILL_PRODUCER_SLOT_TRACES", raising=False)
     positions = np.asarray([0, CHUNK - 1, CHUNK, 409 * CHUNK, DEPTH - 1])
 
@@ -321,8 +329,8 @@ def test_runtime_full_slots(tmp_path, monkeypatch, width):
     worker._drive_runtime("dgen-python", tmp_path, None, width, None, fixtures.BOUNDARY_LENGTHS, reconnect=True)
 
 
-@pytest.mark.parametrize("width,forwards", [(1, 47), (4, 12), (4, 13)])
-def test_runtime_cancellation_inputs(tmp_path, monkeypatch, width, forwards):
+@pytest.mark.parametrize("width,extra", [(1, 0), (4, 0), (4, 1)])
+def test_runtime_cancellation_inputs(tmp_path, monkeypatch, width, extra):
     from models.demos.nemochonk_flash_422b_a24b_preview.tests import producer_inputs as fixtures
     from models.demos.nemochonk_flash_422b_a24b_preview.tests.pipeline import test_handoff as worker
 
@@ -333,17 +341,20 @@ def test_runtime_cancellation_inputs(tmp_path, monkeypatch, width, forwards):
     def run(args, **kwargs):
         assert args[4:] == ["--cancel"]
         prompts = json.loads(Path(args[2]).read_text())
-        assert list(map(len, prompts)) == [5121] * 16 + [65, 33]
-        assert [s[0] for s in prompts] == [fixtures.slot_tokens(i, 0) for i in range(18)]
+        assert list(map(len, prompts)) == [5121] * SLOTS + [65, 33]
+        assert [s[0] for s in prompts] == [fixtures.slot_tokens(i, 0) for i in range(SLOTS + 2)]
+        tokens = CHUNK + (SLOTS - 1) * 5121 + 65
+        chunks = 1 + 3 * (SLOTS - 1) + 1
+        forwards = ceil(chunks / width) + extra
         data = dict(
             live=True,
-            slots=list(range(16)),
-            tokens=79440,
-            chunks=47,
+            slots=list(range(SLOTS)),
+            tokens=tokens,
+            chunks=chunks,
             forwards=forwards,
-            padding=forwards * width * CHUNK - 79440,
+            padding=forwards * width * CHUNK - tokens,
             aborted=2,
-            retired=16,
+            retired=SLOTS,
         )
         Path(args[3]).write_text(json.dumps(data))
 
@@ -569,7 +580,7 @@ def test_native_transfer_requires_fresh_peer_bytes(tmp_path, monkeypatch, expect
     def run(args, *, env, check, timeout):
         calls.append(args)
         assert env["KV_FLASH_LIVE_WORKER"] == str(int(live))
-        assert env["KV_FLASH_EXPORT_SLOTS"] == "16"
+        assert env["KV_FLASH_EXPORT_SLOTS"] == str(SLOTS)
         assert env["KV_FLASH_STATE_DIR"] == env["KV_FLASH_EXPORT_DIR"] == str(tmp_path)
         assert check and timeout > 0
         if len(calls) > 1:

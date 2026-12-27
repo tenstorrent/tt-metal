@@ -13,10 +13,20 @@ from pathlib import Path
 import pytest
 import yaml
 
+from models.demos.nemochonk_flash_422b_a24b_preview.tt.model_config import FlashConfig
+
+SLOTS = FlashConfig.MAX_USERS
+
 
 @pytest.mark.parametrize(
     ("trace", "tokens", "users"),
-    [(None, "2560", 16), (None, "10240", 16), ("0", "2560", 16), ("0", "10240", 16), ("1", "10240", 17)],
+    [
+        (None, "2560", SLOTS),
+        (None, "10240", SLOTS),
+        ("0", "2560", SLOTS),
+        ("0", "10240", SLOTS),
+        ("1", "10240", SLOTS + 1),
+    ],
 )
 def test_galaxy_binding(tmp_path, trace, tokens, users):
     pkg = Path(__file__).resolve().parents[2]
@@ -29,7 +39,7 @@ def test_galaxy_binding(tmp_path, trace, tokens, users):
         d.mkdir(parents=True)
     shutil.copyfile(pkg / "scripts/galaxy.sh", launcher)
     profile = json.loads((pkg.parent / manifest).read_text())
-    assert profile["env"]["PREFILL_NUM_USERS"] == "16"
+    assert profile["env"]["PREFILL_NUM_USERS"] == str(SLOTS)
     profile["env"]["PREFILL_NUM_USERS"] = str(users)
     (demos / manifest).write_text(json.dumps(profile))
     binding = topology / f"pipeline_prefill_request_intragalaxy_2rank_4x4.{socket.gethostname()}.yaml"
@@ -67,14 +77,14 @@ def test_galaxy_binding(tmp_path, trace, tokens, users):
         text=True,
         capture_output=True,
     )
-    if users != 16:
-        assert result.returncode and "exactly 16 users" in result.stderr
+    if users != SLOTS:
+        assert result.returncode and f"exactly {SLOTS} users" in result.stderr
         return
     result.check_returncode()
     env = yaml.safe_load(result.stdout)["global_env"]
     assert env["FROM_TOPOLOGY"]
     assert env["PREFILL_USE_TRACE"] == (trace if trace is not None else "1")
-    assert env["PREFILL_NUM_USERS"] == "16"
+    assert env["PREFILL_NUM_USERS"] == str(SLOTS)
     assert env["PREFILL_LAYER_ACK_D2H"] == "1"
     # KV Manager uses the DRISC service while both worker ranks are still live.
     assert env["TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES"] == "0"

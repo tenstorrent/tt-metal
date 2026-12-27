@@ -5,6 +5,7 @@
 
 import json
 from array import array
+from math import ceil
 
 import numpy as np
 import pytest
@@ -23,6 +24,9 @@ from models.demos.nemochonk_flash_422b_a24b_preview.tests.producer_inputs import
     slot_tokens,
 )
 from models.demos.nemochonk_flash_422b_a24b_preview.tt.stage import CHUNK, DEPTH
+
+SLOTS = len(BOUNDARY_LENGTHS)
+BOUNDARY_CHUNKS = sum(ceil(n / CHUNK) for n in BOUNDARY_LENGTHS)
 
 
 @pytest.fixture(scope="module", params=[1, 4], ids=["f1", "f4"])
@@ -44,9 +48,9 @@ def _boundary_tags():
 
 def test_completion_order_allows_interleaved_users_and_packed_continuations():
     records = _boundary_tags()
-    assert len(records) == 1092
-    assert check_boundary_completions(records) == 21
-    assert check_boundary_completions(sorted(records, key=lambda r: r.layer_start)) == 21
+    assert len(records) == BOUNDARY_CHUNKS * 52
+    assert check_boundary_completions(records) == BOUNDARY_CHUNKS
+    assert check_boundary_completions(sorted(records, key=lambda r: r.layer_start)) == BOUNDARY_CHUNKS
 
 
 @pytest.mark.parametrize("fault", ["missing", "repeat", "padded", "span", "offset", "layer_order", "prefix_order"])
@@ -57,7 +61,7 @@ def test_completion_order_rejects_bad_records(fault, expect_error):
     elif fault == "repeat":
         records[-1] = records[-2]
     elif fault == "padded":
-        records.append(records[-1]._replace(slot_id=16))
+        records.append(records[-1]._replace(slot_id=SLOTS))
     elif fault == "span":
         records[0] = records[0]._replace(layer_end=2)
     elif fault == "offset":
@@ -93,16 +97,14 @@ def test_mixed_first_continuation(wire):
     chunks = [c for forward, _ in forwards for c in forward if not c.is_empty]
     assert sum(c.actual_end - c.actual_start for c in chunks) == sum(BOUNDARY_LENGTHS)
     if width == 1:
-        first = [PrefillChunk(i, 0, min(n, CHUNK)) for i, n in enumerate(BOUNDARY_LENGTHS)]
-        assert chunks == first + [
-            PrefillChunk(12, CHUNK, CHUNK + 1),
-            PrefillChunk(13, CHUNK, 2 * CHUNK - 1),
-            PrefillChunk(14, CHUNK, 2 * CHUNK),
-            PrefillChunk(15, CHUNK, 2 * CHUNK),
-            PrefillChunk(15, 2 * CHUNK, 3 * CHUNK),
+        assert chunks == [
+            PrefillChunk(i, start, min(start + CHUNK, n))
+            for start in range(0, max(BOUNDARY_LENGTHS), CHUNK)
+            for i, n in enumerate(BOUNDARY_LENGTHS)
+            if start < n
         ]
     else:
-        assert len(forwards) == 6
+        assert len(forwards) == ceil(BOUNDARY_CHUNKS / width)
 
 
 @pytest.mark.parametrize("width", [1, 4])
@@ -123,7 +125,7 @@ def test_boundary_requests_preserve_explicit_prompts(width, tmp_path, monkeypatc
                 continue
             found.append((c.slot_id, c.actual_start))
             assert rows[0, 0, lane * 640] == 730 + c.slot_id
-    assert len(found) == 21 and (12, CHUNK) in found
+    assert len(found) == BOUNDARY_CHUNKS and (12, CHUNK) in found
 
 
 def test_boundary_prompts_from_traces(wire, tmp_path, expect_error):
@@ -161,11 +163,11 @@ def test_every_rotation(wire):
 @pytest.mark.parametrize("cut", [DEPTH, DEPTH - 64], ids=["direct", "handoff"])
 def test_all_slots_to_exact_cut(wire, monkeypatch, cut):
     width, _ = wire
-    monkeypatch.setenv("PREFILL_PRODUCER_SLOT_LENGTHS", ",".join([str(cut)] * 16))
+    monkeypatch.setenv("PREFILL_PRODUCER_SLOT_LENGTHS", ",".join([str(cut)] * SLOTS))
     cfg = producer._config_from_env()
-    assert cfg.logical_context_tokens == DEPTH and cfg.requires_exact_prefix and cfg.num_users == 16
+    assert cfg.logical_context_tokens == DEPTH and cfg.requires_exact_prefix and cfg.num_users == SLOTS
     positions = np.arange(cut, dtype=np.uint32)
-    tokens = {s: array("I", slot_tokens(s, positions).tobytes()) for s in range(16)}
+    tokens = {s: array("I", slot_tokens(s, positions).tobytes()) for s in range(cfg.num_users)}
     prefixes = [dict.fromkeys(tokens, 0) for _ in range(2)]
 
     def push(pushes):
@@ -184,7 +186,7 @@ def test_all_slots_to_exact_cut(wire, monkeypatch, cut):
         return 0.0
 
     stats = producer.run_schedule(cfg, push_fn=push)
-    assert stats.completed == 16 and stats.total_chunks == 16 * 410
+    assert stats.completed == cfg.num_users and stats.total_chunks == cfg.num_users * 410
     assert stats.total_pushes == stats.total_chunks // width
     assert prefixes == [dict.fromkeys(tokens, cut)] * 2
 
