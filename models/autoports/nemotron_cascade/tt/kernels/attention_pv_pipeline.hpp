@@ -74,6 +74,13 @@ inline void pipelined_output(uint32_t h, uint32_t out) {
             copy_init(scores);
             copy_tile(scores, (h + 1) * 4 + pair, 4);
             copy_tile(scores, (h + 1) * 4 + pair + 1, 5);
+            // An FP32 unpack into 4,5 issues CLR_16 with bank-local
+            // face indices for 0,1. It can make the retired contents
+            // visible in the lower bank. Establish the initial zero
+            // only after those copies. Pair two accumulates on pair one.
+            if (!pair) {
+                MATH(TTI_ZEROACC(p_zeroacc::CLR_HALF, 1, 0, ADDR_MOD_1, 0));
+            }
             tile_regs_commit();
             tile_regs_wait();
             // Retain the accumulator in 0..3 between the two rounds.
