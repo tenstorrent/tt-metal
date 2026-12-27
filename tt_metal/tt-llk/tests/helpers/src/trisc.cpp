@@ -13,6 +13,9 @@
 #include "ckernel_helper.h" // Only for WH/BH
 #endif
 #include "boot.h"
+#if defined(ARCH_BLACKHOLE) && defined(LLK_TRISC_UNPACK)
+#include "llk_unpack_boot.h"
+#endif
 #include "counters.h"
 #include "profiler.h"
 
@@ -109,6 +112,9 @@ int main(void)
 #ifndef ARCH_QUASAR
     ckernel::reset_cfg_state_id();
     ckernel::reset_dest_offset_id();
+#endif
+#if defined(ARCH_BLACKHOLE) && defined(LLK_TRISC_UNPACK)
+    _llk_unpack_boot_warm_up_srcb_unpacker_(); // as tt-metal's trisc.cc does at boot
 #endif
 
 #if defined(LLK_PROFILER)
