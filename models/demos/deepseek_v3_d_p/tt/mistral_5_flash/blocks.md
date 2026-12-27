@@ -137,6 +137,26 @@ keeps its slowest-chip limit. `moe_span_us` measures from head start to tail
 finish on each chip and takes the maximum per replay. It excludes the input
 gather. Adding component maxima can count the same wait twice.
 
+## Regression checks for shared blocks
+
+Use the reference model's mesh, power class and existing limits. Compare the same
+input and context on the base revision when a timing falls outside a two-sided band.
+Keep the result of the original gate, including a faster-than-expected failure.
+
+| Area | Kimi K3.1 | GLM | Mistral Large 4 |
+| --- | --- | --- | --- |
+| KDA recurrence and state | [Dynamic trace](../../tests/kda/layer/test_dynamic_trace.py), [relay](../../tests/kda/components/test_relay_chunk_scan.py) and [layer timing](../../tests/kda/perf/test_layer_perf.py) with one update per token | No recurrent block | No recurrent block |
+| Dense projections and collectives | KDA output projection, SiTU-GLU and distributed RMSNorm | GLM 5.3 [FFN PCC and ring × ring timing](../../tests/pcc/test_ffn.py) | [Distributed RMSNorm](../../tests/pcc/test_rmsnorm.py) and the shared expert path |
+| Routing, expert weights and combine | F1 and packed F4 on ring × ring | GLM 5.3 single and packed inputs, GLM 5.4 two-bank block | 4×4 stage plus the 8×4 skew case |
+| Sparse attention and transport | One NoPE indexer per DSA layer, trace replay and padding overflow | GLM 5.3 full and shared indexer and rotated chunks, GLM 5.4 [presend versus inline dispatch](../../tests/glm54/test_glm54_two_bank.py) | [Full and shared indexer at layers 16–17](../../tests/test_mistral_large_4_indexer.py) and scaled FP8 timing |
+| Cache ownership and migration | Live KDA carry and history, sparse KV and index keys | Sliding-window carry across both banks | [35/37 split and BF16 fallback capacity](../../tests/test_mistral_large_4_layout.py) plus page padding |
+
+Run the relevant [MoE accuracy and per-program gates](../../tests/moe_block/test_moe_block_models.py)
+and [sparse MLA timing cases](../../tests/sparse_mla/test_sparse_mla_perf.py). GLM 5.4 has a
+[separate two-bank block benchmark](../../tests/glm54/test_glm54_two_bank_transformer_block_perf.py).
+The three-stream residual mixer is specific to Flash. Test it directly in
+`tests/ttnn/unit_tests/operations/experimental/transformer/test_residual_mix.py`.
+
 ## Sparse MLA on InfiniteBench code_debug
 
 Use the original GLM 5.3 prompt text and the Flash tokenizer. A prepared capture has
