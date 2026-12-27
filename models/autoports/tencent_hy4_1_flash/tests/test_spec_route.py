@@ -70,8 +70,8 @@ def main(out, layers):
                 if who == 0:
                     f = lambda c, core, off, n: mem[c, d.ix[core], off // 4 :][:n].copy().view(np.float32)
                     for c in range(4):
-                        for o in range(4):  # owner 12 + o: experts 32 o.. of the chip's 128, a half tile of two faces [16 rows, 16]
-                            a = f(c, d.r.lanes[o % 2], SM.LS1 + (6 + o // 2) * SM.H32, 512).reshape(2, 16, 16)[:, 0]  # the position is row 0
+                        for o in range(4):  # owner 12 + o: experts 32 o.. of the chip's 128, a half tile of two faces [8 rows, 16]
+                            a = f(c, d.r.lanes[o % 2], SM.LS1 + (6 + o // 2) * SM.H32, SM.H32 // 4).reshape(2, SM.U, 16)[:, 0]  # the position is row 0
                             SC[0, k, i, 128 * c + 32 * o :][:32] = a.reshape(-1)
                     core, off = d.r.user[0], SM.TIDS
                 else:
