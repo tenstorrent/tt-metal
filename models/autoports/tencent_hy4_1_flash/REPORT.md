@@ -282,10 +282,14 @@ than the one-user program by more than 0.0005 KL in pairs, or loses sure tokens 
 weights: 28,697 positions, 17,828 sure tokens, 1 lost by both, 1 by the pass alone, 0 by the one-user program alone; KL +0.00015 +-0.00015 (own_quantum alone +0.00068). That is no evidence of a difference, and with so few lost
 tokens the test can hardly fail: the pass alone loses at most 2.7e-4 of the sure tokens (95 %). 6,912 positions of read text, where more are lost, are queued.
 
-**Open, blocks `HY41_SPEC=3`: position 8,197 of a source file.** fp32 is sure of its token (0.9998); the one-user program gives it 0.96, the drafter's pass 0.13 (with another order of the groups 0.99), the weights' formats alone 0.48.
-By rules committed before each run (060d9aa4819) random errors of the programs' size do not explain it: 0 of 12 continuations of fp32 tip over; on the formats' arithmetic in 0 of 120 pairs of runs does any of the 46 sure positions move
-by the 5.0 in log odds that lie between the two programs (largest 4.61). The pass gives the same bits with one row, four rows and wrong drafts behind them, so the neighbours are not it. Lead: the programs part between layers 14 and
-15 in one jump, as if another 16th expert had been chosen in layer 14, and there the pass is on fp32's side. Being checked; the choice will be read back from the devices.
+**Blocks `HY41_SPEC=3`: position 8,197 of a source file.** fp32 is sure of its token (0.9998). On the old build (6262b04e5a6, plain experts) the one-user program gives it 0.96, the drafter's pass 0.13, with another order of the
+groups 0.99; the weights' formats alone 0.45 to 0.74, depending on the number of CPU threads. Rules committed before each run (SPECULATIVE.md); state 2026-12-27 07:55Z:
+- Random errors of the programs' size do not explain it: 0 of 12 continuations of fp32 tip over; in 0 of 120 pairs of runs does any of 46 sure positions move by the 5.0 in log odds that lie between the two programs (largest 4.61).
+- Read back from the devices, the event comes back exactly (-1.90, 3.08, 4.23 in log odds). The programs choose other experts from layer 1 on, each time at the cut; every choice read is the 16 best of the program's own scores.
+- Exchanging all these choices at 8,197 in the formats' arithmetic moves the token by 3.49 of the 5.0 needed: **not met, so the drafter stays off.** A last test exchanges the choices of 8,192 to 8,196 as well, same bar, end 14:00Z.
+- On the current build (9c9cdc187cb) the token is not lost: pass 0.81, one user 0.93 with the plain experts; with the fitted ones it is even in all three (0.46 to 0.56). This does not unblock it.
+- On the model's own text the pass is as accurate as one user with the fitted experts: four own texts KL 0.0114, top-1 96.23 %; own_swe32k behind 16,384 tokens, 15,820 positions: KL +0.00026 +-0.00021, top-1 97.69 % for both, right
+  alone 67 against 67.
 
 **Second text at 131,072, fixed 2026-12-27 00:22Z, before the text existed:** 513 positions cannot tell 94.9 from 95.0. own_131k_b: another prompt of 128,000 tokens, up to 3,072 tokens the served model writes behind it at the
 card's sampling, full fp32 pass. Bar: own_131k_b alone, all its own tokens, KL mean at most 0.020 and top-1 at least 95.0, one run, no choice of positions afterwards. Both texts are reported, own_131k as failed whatever the second one
