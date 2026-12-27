@@ -644,6 +644,12 @@ class AttnIn:
         return [("attention matmul", self.f.matmul(self.m, weights), [weights, self.f.st.l1])]
 
 
+# the experts' task list with large and small tasks in turns and the smallest at the end, one for each worker (p_x_work.cpp), instead of the
+# largest first: at these chunk sizes (nothing gained at 128). P_MIX=2048 for
+# one, 0 for none. The sums' last bits depend on it
+MIX = tuple(int(v) for v in os.environ.get("P_MIX", "512,2048").split(","))
+
+
 class Mlp:
     """the MLP half of the layers with experts, for one chunk size. m1.home: matmul 1's inputs, out: the output in bf16"""
 
@@ -723,6 +729,7 @@ class Mlp:
         self.xdefs = dict(PT=T, PCAP=f.cap, PNI=NI, PW=len(self.workers), PSLOTS=f.slots, PXH=XH, PACC=PACC, PINB=PINB, PRING=PACC)
         if os.environ.get("P_BAD_SUM"):  # tests only: a worker reports a wrong sum
             self.xdefs["P_BAD_SUM"] = 1
+        self.order = {"MIX": len(self.workers) + 1} if T in MIX else {}  # only for the kernel that makes the list
         # shuffle 1 lands behind the rows: routed inputs [48 bf16], keys and scores [16 fp32 each] of tile row r on core r
         self.u = X + PACC
         ukey, usc, urow = self.u + 48 * 2048, self.u + 48 * 2048 + 65536, self.u + 48 * 2048 + 131072
@@ -828,7 +835,7 @@ class Mlp:
                f.cb(2, None, 0, B4, cores=cw), f.cb(9, None, 0, B4, tile=(32, 16), cores=cw), f.cb(10, X + q["Y"], 8192, B16, cores=cw),
                f.cb(1, None, 0, B16, tile=half, cores=cr), f.cb(2, None, 0, F32, tile=half, cores=cr), f.cb(0, X + self.rring, 16 * PAGE, ttnn.uint32, PAGE, cores=cr)]  # fmt: skip
         d, xy = self.xdefs.items(), f.xy
-        ks = [kernel("p_x_work.cpp", cw, dm(1, 0), {c: [i] for i, c in enumerate(self.workers)}, [B, *xy[GRID[0]], *xy[GRID[-1]]], d),
+        ks = [kernel("p_x_work.cpp", cw, dm(1, 0), {c: [i] for i, c in enumerate(self.workers)}, [B, *xy[GRID[0]], *xy[GRID[-1]]], [*d, *self.order.items()]),
               kernel("p_x_out.cpp", cw, dm(0, 1), {}, [B], d), kernel("p_x_c2.cpp", cw, compute("HiFi2"), {}, [B], d)]  # fmt: skip
         for no in (0, 1):
             for same in (True, False):
