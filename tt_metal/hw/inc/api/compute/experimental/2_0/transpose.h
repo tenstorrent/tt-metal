@@ -21,14 +21,17 @@
 // within each face, then an FPU A2D datacopy; 8-bit integer formats use the int-FPU reconstruct). Takes a single
 // input LLKOperand (format + tile geometry as NTTPs). Blackhole only.
 //
-// A format the unpacker transpose does not take (the arch's llk_transpose_supported is false) and that unpacks
-// straight to Dest: unpack it to Dest under one borrow, then transpose in Dest (both architectures):
+// Dest-only transpose (both architectures): transpose_dest_init / transpose_dest_tile transpose a tile that already
+// sits in Dest, in place, at the kernel's Dest width (DST_ACCUM_MODE). It is the route for a format the unpacker
+// transpose does not take (the arch's llk_transpose_supported is false): unpack to Dest under one borrow, then
+// transpose there:
 //   copy_direct_to_dest_init(src);
 //   experimental::tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
 //   copy_direct_to_dest_block<ct_dim, rt_dim>(src, start_itile, start_idst);
 //   experimental::tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
 //   transpose_dest_init();
 //   transpose_dest_tile(idst);  // per Dest tile
+// and for a tile any math op left in Dest (the legacy transpose_wh_dest), e.g. after copy_src_to_dest_block.
 // =====================================================================================================
 
 namespace ckernel {
@@ -150,11 +153,16 @@ ALWI void transpose_block(LLKOperand<Format, Shape> src, std::uint32_t start_iti
 
 // clang-format off
 /**
- * Init for transpose_dest_tile: the in-place 32x32 transpose of a tile that already sits in DST with all 32 bits
- * (copied there with copy_direct_to_dest_tile / _block), for the formats transpose_init rejects. It takes no operand:
- * for 32-bit DST data the moves do not depend on the data's format. It programs math only, so run it after the
- * copies of the section (the copy init is not disturbed on Quasar; on Blackhole re-run copy_direct_to_dest_init
- * before the next copy). The next math op's init ends it. Quasar: needs a 32-bit DST (checked at compile time).
+ * Init for transpose_dest_tile: the in-place 32x32 transpose of a tile that already sits in DST, put there by
+ * copy_direct_to_dest_tile / _block (the formats transpose_init rejects) or by any math op (the legacy
+ * transpose_wh_dest_init_short). It takes no operand: the data width is the kernel's DST width (DST_ACCUM_MODE), and
+ * at either width the moves' formats are fixed (a 16-bit DST holds Float16_b for every format the kernel start-up
+ * accepts on Quasar; Blackhole's moves take no format). Int32 / UInt32 data therefore needs a 32-bit DST. It programs
+ * math only, so run it after the copies of the section (the copy init is not disturbed on Quasar; on Blackhole
+ * re-run the copy init before the next copy). The next math op's init ends it.
+ *
+ * transpose_of_faces = false: every 16x16 face is transposed in place and the faces keep their positions. Blackhole
+ * has that form only at a 32-bit DST (checked at compile time).
  *
  * | Param Type | Name                | Description                                    | Type | Valid Range   | Required |
  * |------------|---------------------|------------------------------------------------|------|---------------|----------|
@@ -163,14 +171,19 @@ ALWI void transpose_block(LLKOperand<Format, Shape> src, std::uint32_t start_iti
 // clang-format on
 template <bool transpose_of_faces = true>
 ALWI void transpose_dest_init() {
-    MATH((llk_math_transpose_dest_init<transpose_of_faces, true /*32-bit Dest data*/>()));
+    static_assert(
+        (llk_transpose_dest_supported<transpose_of_faces, DST_ACCUM_MODE>()),
+        "transpose_dest: this architecture has no in-face-only transpose (transpose_of_faces = false) at this DST "
+        "width; see llk_transpose_dest_supported in llk_formats.h.");
+    MATH((llk_math_transpose_dest_init<transpose_of_faces, DST_ACCUM_MODE>()));
 }
 
 // clang-format off
 /**
- * Performs a 32x32 in-place transpose *B[w,h] = A[h,w]* of DST tile `idst`. Pair with transpose_dest_init (same
- * transpose_of_faces). The tile must already be in DST and MATH must own DST: call it after the
- * experimental::tile_regs_return that ends the copies' loan, not inside it. Blocking; compute engine only.
+ * Performs a 32x32 in-place transpose *B[w,h] = A[h,w]* of DST tile `idst`, at the kernel's DST width. Pair with
+ * transpose_dest_init (same transpose_of_faces). The tile must already be in DST and MATH must own DST: after a
+ * direct copy, call it after the experimental::tile_regs_return that ends the copies' loan, not inside it.
+ * Blocking; compute engine only.
  *
  * | Param Type | Name                | Description                                    | Type     | Valid Range                                    | Required |
  * |------------|---------------------|------------------------------------------------|----------|------------------------------------------------|----------|
@@ -181,7 +194,7 @@ ALWI void transpose_dest_init() {
 template <bool transpose_of_faces = true>
 ALWI void transpose_dest_tile(std::uint32_t idst) {
     UNPACK((llk_unpack_set_srcb_dummy_valid()));
-    MATH((llk_math_transpose_dest<transpose_of_faces, true /*32-bit Dest data*/>(idst)));
+    MATH((llk_math_transpose_dest<transpose_of_faces, DST_ACCUM_MODE>(idst)));
 }
 
 }  // namespace experimental

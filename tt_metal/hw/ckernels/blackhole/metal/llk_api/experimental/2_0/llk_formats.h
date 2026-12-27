@@ -94,6 +94,13 @@ constexpr bool llk_transpose_supported() {
     return llk_src_path_format<F, is_fp32_dest_acc_en>();
 }
 
+// Dest-only transpose (transpose_dest_*): the 16-bit LLK form always swaps the faces too, so the in-face-only form
+// (transpose_of_faces false) exists only at a 32-bit Dest.
+template <bool transpose_of_faces, bool is_fp32_dest_acc_en>
+constexpr bool llk_transpose_dest_supported() {
+    return transpose_of_faces || is_fp32_dest_acc_en;
+}
+
 // Tile shapes the datapath handles for format F: sub-32-row (partial-height) block-float tiles produce garbage.
 template <DataFormat F, TensorShape S>
 constexpr bool llk_tile_supported() {

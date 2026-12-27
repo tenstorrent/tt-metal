@@ -84,6 +84,12 @@ constexpr bool llk_transpose_supported() {
     return false;
 }
 
+// Dest-only transpose (transpose_dest_*): both forms at either Dest width.
+template <bool transpose_of_faces, bool is_fp32_dest_acc_en>
+constexpr bool llk_transpose_dest_supported() {
+    return true;
+}
+
 // Tile shapes: every legal tile shape (each op's LLK init checks its own limits, e.g. 32x32 only).
 template <DataFormat F, TensorShape S>
 constexpr bool llk_tile_supported() {

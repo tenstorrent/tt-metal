@@ -84,15 +84,14 @@ inline void llk_math_unpack_to_dest(const std::uint32_t dst_index) {
 }
 
 /**
- * @brief Init of the Dest-only transpose of 32-bit data: the moves' ALU setup, then the LLK init. For 32-bit Dest data
- * the moves' formats do not depend on the data's format (the LLK sets them itself), so this takes no operand. A
- * following math init sees another tracked ALU state and programs its own.
+ * @brief Init of the Dest-only transpose at the Dest width EN_32BIT_DEST: the moves' ALU setup, then the LLK init. It
+ * takes no operand, because the moves' format is fixed by the Dest width: a 16-bit Dest holds Float16_b for every
+ * format the 2.0 start-up accepts (llk_detail::src_format / pack_src_format), and for a 32-bit Dest the LLK sets the
+ * formats itself. A following math init sees another tracked ALU state and programs its own.
  */
 template <bool transpose_of_faces = true, bool EN_32BIT_DEST = false>
 inline void llk_math_transpose_dest_init() {
-    static_assert(
-        EN_32BIT_DEST && DST_ACCUM_MODE,
-        "transpose_dest (Quasar 2.0): 32-bit Dest data only; a 16-bit format takes transpose_init / transpose_tile.");
-    _configure_alu_cfg_<AluCfgType::MOV_OPS_EXPLICIT_FORMAT, EN_32BIT_DEST>(DataFormat::Float32, DataFormat::Float32);
+    constexpr DataFormat dest_format = EN_32BIT_DEST ? DataFormat::Float32 : DataFormat::Float16_b;
+    _configure_alu_cfg_<AluCfgType::MOV_OPS_EXPLICIT_FORMAT, EN_32BIT_DEST>(dest_format, dest_format);
     _llk_math_transpose_dest_init_<transpose_of_faces, EN_32BIT_DEST>();
 }

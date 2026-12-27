@@ -21,6 +21,8 @@
 // 42 = one run that transposes each tile (tiles_per_section 1): for a Float32 input at a 32-bit Dest the copy to Dest
 // followed by transpose_dest_init / transpose_dest_tile; else (Blackhole only) transpose_init / transpose_tile.
 // 44 = 42 with transpose_of_faces false: every 16x16 face transposed in place.
+// 45 / 46 = 42 / 44 with the Dest-only transpose for every input: the copy to Dest, then transpose_dest_init /
+// transpose_dest_tile at the kernel's Dest width.
 // Blackhole only: 41 = one run with reconfig_data_format_srca(in0) before every section's copy; 43 = one run with the
 // packer first set up for a 16-row output tile; pack_reconfig_data_format<DST_ACCUM_MODE, true>(out0) brings
 // it back to out0's shape.
@@ -76,15 +78,16 @@ void copy_to_dest(In in) {
         }
         return;
     }
-    if constexpr (MODE == 42 || MODE == 44) {
+    if constexpr (MODE >= 42 && MODE <= 46 && MODE != 43) {
         static_assert(N == 1);
-        if constexpr (DIRECT<In>) {
+        constexpr bool faces = MODE == 42 || MODE == 45;  // transpose_of_faces
+        if constexpr (DIRECT<In> || MODE >= 45) {
             // A 32-bit register format does not fit SrcA: unpack to Dest, then transpose there. transpose_dest_init
             // reprograms math, so the copy is re-inited per tile.
             copy_init(in);
             copy_block<1>(in, 0);
-            ex::transpose_dest_init<MODE == 42 /*transpose_of_faces*/>();
-            ex::transpose_dest_tile<MODE == 42 /*transpose_of_faces*/>(0);
+            ex::transpose_dest_init<faces>();
+            ex::transpose_dest_tile<faces>(0);
         } else {
 #ifndef ARCH_QUASAR
             ex::transpose_tile(in, 0, 0);
