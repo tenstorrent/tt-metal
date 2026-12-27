@@ -1,4 +1,4 @@
-Current item — relay paired B16 expert activations on horizontal rings | 2026-12-27T08:01:32Z | Next — multi-width exact tests, 1M accuracy with wider projection sets | B1 32768 DRAM 61.61%
+Current item — replay full paired dense projections against the 1M reference | 2026-12-27T08:04:26Z | Next — measure the integrated hardware gaps and paired down variant | B1 32768 DRAM 61.61%
 
 ## Release gates
 
@@ -588,3 +588,4 @@ Rerun the K8 model on 16 unfiltered positions in layers 1,22,38,47. Predicted RM
 * B16 ring estimate .11 h implementation and .035 h device. A 90-column union wave moves 184320 B per consumer with two terms on 16 rows. Receive floor 4.27 µs. Direct second-plane pushes to 84 receivers spend up to ~15 µs per wave on the measured projection gap (3.08 ms over roughly 225 waves). Forward both 1024-byte faces together, keeping the nine fixed neighbor hops and one notify per hop. Aim to save 2 µs/wave, .45 ms per step. Normalized activation distribution can use this same arrangement once per layer, .14 ms for 6 µs/layer. Separate the changes in the measurement.
 * Ring staging estimate through offline build .014 h. Test four B16 controls, first ring only, second ring only, both, then both with one fixed packet header per worker. The paired gate path for intermediate batches is controlled separately.
 * 53c5624d17f .0172 h. At prefix 128 all logits matched before/during/after and against B16, 99.211/86.927/98.288 µs with mode 7 on the middle run. Saving .0709 ms per step vs projected .018–.042. At 192/255/256/512/1023/1024/4096/32768 savings 11.50/11.62/11.67/7.97/11.13/8.21/10.17/4.72 µs/layer. Select 7 for next combined build.
+* 536d8ac1794 .045 h to commit including 20 successful offline builds. 3e7237b5135 memory increase 2,916,157,440 bytes/rank exactly as projected, 3,661,328,384 contiguous free after cache allocation. Latest B1 at 32768 is the persistent physical control through 0aeb4a3b377, integrated attribution pending.
