@@ -163,7 +163,24 @@ positions; behind 16,384 prefilled tokens 0.0085 / 97.40, +0.00006 (+-0.00021) o
 With 16 users in use, two rows with this text 37 steps apart beside 14 rows of other texts (0c4763cf7d0, 1226_173701_step16): KL 0.0082, p95 0.040, largest 0.98, top-1 97.35 over 17,509 positions;
 from 30K on 0.0058 / 98.4 (3,770). Both rows bit for bit equal at every position.
 Repeats with 16 different texts in use at 1000-1199, 2060-2259 and 3700-3899, and 12 pairs of rows between 24K and 41K, each after a fresh load of the program: 19,200 and 3,840 rows, all bit for bit equal (25b8830d868, same `tt` as 0c4763cf7d0, 1226_190420_step16).
-**Not known yet:** accuracy at 131,072; the fp32 reference for 640 own tokens behind 130,432 (own_131k) is running.
+**At 131,072, one user: the check FAILED, by one position.** own_131k behind 130,304, 513 positions with a next token the model wrote, against the full fp32 pass: top-1 94.93 +-2.07 (487 of 513; the bound of 95.0 needs 488),
+KL 0.0129 +-0.0029 (bound 0.020, held). It stays failed. Against fp32 on the device's own stored state the same steps have KL 0.0092 and top-1 96.69, so part of the distance comes from the state that prefill left.
+
+A decode step on the device's stored state, against fp32 on the same state (text of 1M tokens, 640 positions each):
+
+| Behind | KL | Top-1 |
+|---|---|---|
+| 32,768 | 0.0083 +-0.0041 | 96.88 +-1.71 |
+| 131,072 | 0.0066 +-0.0033 | 97.97 +-1.12 |
+| 262,144 | 0.0089 +-0.0033 | 96.09 +-1.72 |
+| 524,288 | 0.0054 +-0.0031 | 97.03 +-2.56 |
+| 1,047,808 | 0.0073 +-0.0022 | 97.66 +-1.46 |
+
+This does not contain the error of the stored state itself. That is known only where a full fp32 pass exists: KL 0.0012, 0.0030, 0.0016 behind 16K, 24K, 32K and 0.0049 +-0.0020 behind 130K. Beyond 131K it is not measured.
+
+**Second text at 131,072, fixed 2026-12-27 00:25Z, before the text existed:** 513 positions cannot tell 94.9 from 95.0. own_131k_b: another prompt of 128,000 tokens, up to 3,072 tokens the served model writes behind it at the
+card's sampling, full fp32 pass. Bar: own_131k_b alone, all its own tokens, KL mean at most 0.020 and top-1 at least 95.0, one run, no choice of positions afterwards. Both texts are reported, own_131k as failed whatever the second one
+gives. The first eval round runs at a context of 131,072 because run_spec.json asks for at least that; it does not wait for this result.
 
 ### Large single-step differences on some prompts: no fault, precision (2026-12-26 16:40-17:35Z)
 
