@@ -305,6 +305,10 @@ feed was not a reload. Fix: the two looks in the other order, the clock before b
 new order 0 of 400; as shipped 0 of 20,000. The first round's build is therefore 1ad471a7b39 = d5da20123ad + this fix, and its soak starts anew. (Its first start, 1227_003734_soak, was
 ended by the queue's watchdog after 200 s without output: compiling, after a job with other kernels; no test ran.) The results on d5da20123ad above hold for it: same kernels, programs and weights.
 
+Known limit of the first round's build, by review after that defect: if the whole server process stands still for longer than a wait's limit (10 s) in the middle of a step, the wait can end as a timeout although the devices answered,
+and the server ends. Shown on the host by stopping the process (9 s of 10 s: 1 of 3 waits), never seen in a run. The next build counts running time only. The drafter's host code (tt/spec) was held at each of its 277 places
+(tests/test_spec_gap.py, 69 s, PASS): no wrong token, no exception.
+
 Soaks up to 0c4763cf7d0 took their pages from the first 4,096 of a pool of that size; the server's pool has 6,144, so group numbers of more than 16 bits had been used only in the server. From a3e5333907b on the soak takes
 its pages from all over the server's pool.
 
