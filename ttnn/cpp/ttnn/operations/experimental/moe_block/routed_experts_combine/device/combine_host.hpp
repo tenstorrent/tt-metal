@@ -67,10 +67,13 @@ inline constexpr uint32_t kPlanNinj = moe_block_plan_words::kPlanNinj, kPlanNret
 constexpr uint32_t align64(uint64_t v) { return static_cast<uint32_t>((v + 63) / 64 * 64); }
 
 // A W-wide bf16 row's landing slot: the row (one fabric packet), its 32 B trailer at row_bytes, 64 B aligned.
+// A row narrower than a tile (W = 1024 / r) shares a sums tile with r - 1 others: token t takes slice t % r.
 struct RowSlot {
     uint32_t row_bytes = 0;
-    uint32_t row_tiles = 0;   // bf16 tiles a row (rows are handled as flat tiles)
-    uint32_t slot_bytes = 0;  // the slot's stride: the row and its trailer, 64 B aligned
+    uint32_t row_tiles = 0;      // bf16 tiles a row (rows are handled as flat tiles)
+    uint32_t rows_per_tile = 1;  // tokens a sums tile (narrow rows), else 1
+    uint32_t slot_bytes = 0;     // the slot's stride: the row and its trailer, 64 B aligned
+    uint32_t sums_tiles(uint32_t tokens) const { return (tokens + rows_per_tile - 1) / rows_per_tile * row_tiles; }
     bool operator==(const RowSlot&) const = default;
 };
 RowSlot row_slot(uint32_t W);
@@ -81,9 +84,9 @@ RowSlot row_slot(uint32_t W);
 //
 //   offset                          | at           | words
 //   --------------------------------+--------------+-----------------------------------------------------------------
-//   credits_received_offset         | source port  | per (home, accumulator): rows the home consumed (credit snapshots)
+//   credits_received_offset         | source port  | per (home, accumulator): credits in the latest snapshot
 //   rows_sent_offset                | source port  | per (home, accumulator): rows sent to it, cumulative over calls
-//   credits_to_return_offset        | home port    | per (source, accumulator): rows taken there (accumulators add)
+//   credits_to_return_offset        | home port    | per (source, accumulator): credits issued by the accumulator
 //   ring_layouts_received_offset    | source port  | per (home, accumulator): this call's ring layout word there
 //   ring_layouts_to_forward_offset  | home port    | per (source, accumulator): layout words its accumulators publish
 //   rows_sent_at_call_start_offset  | source port  | rows_sent at this call's start (shared landing: grant counts)
@@ -116,7 +119,7 @@ struct StateLayout {
 StateLayout state_layout(uint32_t N, uint32_t A, uint32_t grants_per_source = 0, uint32_t row_headers = kNumHeaders);
 
 // _acc_cbs: an accumulator's CB bytes (CB_TAB, CB_ROW, CB_META, CB_ACC, CB_OUT, CB_W; each 64 B aligned).
-uint32_t acc_cb_bytes(uint32_t S, uint32_t A, uint32_t NT, uint32_t rows = 2, uint32_t tab = kTabCbBytes);
+uint32_t acc_cb_bytes(uint32_t S, uint32_t A, const RowSlot& rs, uint32_t rows = 2, uint32_t tab = kTabCbBytes);
 // an accumulator's CB_TAB bytes: the shared landing's slot owners (1 B) and free list (2 B a slot) last
 // (accumulator_reader.cpp: plan words, grant queues, trailer probes, zeros, then them from 1600 B)
 inline uint32_t acc_tab_bytes(bool shared, uint32_t psl) {
@@ -160,7 +163,7 @@ CombineLayout combine_l1_layout(
 enum class CombineMode : uint8_t { PortsApart = 0, AccOnPorts = 1 };
 
 // The landing pool at an accumulator: Rings - carved per call into one ring per source chip (a source's rows go to its
-// ring's next slot, credits return consumed slots); Shared - one free list, the accumulator grants specific slots to
+// ring's next slot when it has credit); Shared - one free list, the accumulator grants specific slots to
 // the sources with rows pending (ids ride the credit snapshots, tag-validated), so a burst from one source uses slots
 // another source's ring would hold empty (accumulators apart from or on the ports). FlatCores - rings as Rings,
 // their slots in the flat expert cores' free L1 (each flat core's arena past the flat plan's bytes) instead of the
@@ -218,8 +221,8 @@ CombineAuto combine_auto(
     uint32_t pool_slots = 0,
     uint32_t row_headers = kNumHeaders);
 
-// The credit policy: a port returns a source's credits once it consumed return_credits_after_rows of its rows; its
-// idle credit snapshots are batched (idle_snapshot_rows rows, or idle_snapshot_age_cycles cycles old). The kernels
+// A port sends a snapshot when return_credits_after_rows credits are pending for a source. On idle turns it
+// sends after idle_snapshot_rows credits or idle_snapshot_age_cycles cycles. The kernels
 // get them as CRED_THR / CRED_IDLE / CRED_AGE. N chips, landing_slots_per_source a source chip (average); batch:
 // CombineConfig.credit_batch (rows a snapshot covers, 1 at once), else the planner's.
 struct CreditPolicy {

@@ -247,18 +247,64 @@ def test_gate_up_output_memory_config_accounts_for_quasar_bf16(monkeypatch):
 
 
 def test_saturn_mxfp4_ring_fits_3mib_l1(monkeypatch):
-    """Verify MXFP4 120B expert prefetch rings on 3 nodes fit well inside _RING_BUDGET and 3 MiB L1."""
+    """Verify MXFP4 120B expert prefetch rings on 3 nodes expand to 16 K-blocks and leave >2.5 MiB on Saturn L1."""
     if not hasattr(ttnn, "mxfp4"):
         pytest.skip("ttnn.mxfp4 is not available in this build")
+    monkeypatch.delenv("GPT_OSS_PREFETCH_RING_BLOCKS", raising=False)
     monkeypatch.setenv("GPT_OSS_PREFETCH_NODES", "3")
     dev_saturn = _fake_device(1, 3, dram_x=8)
     tp1_ring = prefetch._expert_ring_bytes(_fake_weight((1, 128, 2880, 2880), ttnn.mxfp4, dev_saturn))
     tp8_ring = prefetch._expert_ring_bytes(_fake_weight((1, 128, 2880, 384), ttnn.mxfp4, dev_saturn))
-    assert tp1_ring == 2 * 2 * (90 // 3) * 544  # 65,280 B
-    assert tp8_ring == 2 * 2 * (12 // 3) * 544  # 8,704 B
+    assert tp1_ring == 16 * 2 * (90 // 3) * 544  # 522,240 B (510 KiB)
+    assert tp8_ring == 16 * 2 * (12 // 3) * 544  # 69,632 B (68 KiB)
     assert tp1_ring < prefetch._RING_BUDGET
     assert tp8_ring < prefetch._RING_BUDGET
     assert _SATURN_L1_BYTES - tp1_ring > 2.5 * _MIB
+
+
+def test_prefetch_ring_expansion_default_cap_and_override(monkeypatch, expect_error):
+    """Ring sizing expands to 16 even K-blocks within 512 KiB by default, preserves 2-block min, and honors override."""
+    monkeypatch.delenv("GPT_OSS_PREFETCH_RING_BLOCKS", raising=False)
+
+    # 120B TP=8 MXFP4 on 2 nodes: 1 K-block = 2 * 6 * 544 = 6,528 B -> 16 blocks = 104,448 B.
+    assert prefetch._ring_bytes_for_block(6528) == 16 * 6528
+    # 120B TP=1 MXFP4 on 2 nodes: 1 K-block = 48,960 B -> capped at 10 even blocks (489,600 B <= 512 KiB).
+    assert prefetch._ring_bytes_for_block(48960) == 10 * 48960
+    assert prefetch._ring_bytes_for_block(48960) <= prefetch._DEFAULT_RING_EXPANSION_CAP
+    # Large BF16 block (300 KiB) stays at the 2-block minimum (600 KiB <= _RING_BUDGET).
+    assert prefetch._ring_bytes_for_block(300 * 1024) == 2 * 300 * 1024
+
+    # Explicit opt-back to 2 K-blocks and deep override up to _RING_BUDGET.
+    monkeypatch.setenv("GPT_OSS_PREFETCH_RING_BLOCKS", "2")
+    assert prefetch._ring_bytes_for_block(6528) == 2 * 6528
+
+    monkeypatch.setenv("GPT_OSS_PREFETCH_RING_BLOCKS", "64")
+    assert prefetch._ring_bytes_for_block(6528) == 64 * 6528  # 417,792 B
+    # Override expansion stays within _MAX_DFB_BYTES (1,048,560 B) so BF16 [1024, 512] on 2 nodes
+    # (16,384 B/block) caps at 62 blocks (1,015,808 B) instead of 64 (1,048,576 B > _MAX_DFB_BYTES).
+    assert prefetch._ring_bytes_for_block(16384) == 62 * 16384
+    assert prefetch._ring_bytes_for_block(16384) <= prefetch._MAX_DFB_BYTES
+
+    # Odd target rounds down to an even block count so pusher half_ring is exact.
+    monkeypatch.setenv("GPT_OSS_PREFETCH_RING_BLOCKS", "9")
+    assert prefetch._ring_bytes_for_block(6528) == 8 * 6528
+
+    monkeypatch.setenv("GPT_OSS_PREFETCH_RING_BLOCKS", "1")
+    with expect_error(ValueError, ">= 2"):
+        prefetch._ring_bytes_for_block(6528)
+
+    # Cap rounding can make width-1 rings larger than width-2 rings (e.g. MXFP8 N=2880 on 2 nodes:
+    # width 2 -> 4*95040 = 380,160 B vs width 1 -> 10*47520 = 475,200 B); _expert_ring_bytes must
+    # reserve at least the max across every supported K-block width.
+    if hasattr(ttnn, "mxfp8_e4m3"):
+        monkeypatch.delenv("GPT_OSS_PREFETCH_RING_BLOCKS", raising=False)
+        monkeypatch.setenv("GPT_OSS_PREFETCH_NODES", "2")
+        dev_2n = _fake_device(3, 2, dram_x=2)
+        reserved = prefetch._expert_ring_bytes(_fake_weight((1, 32, 2880, 2880), ttnn.mxfp8_e4m3, dev_2n))
+        for k_block in (1, 2):
+            need = prefetch._sparse_ring_bytes(SimpleNamespace(in0_block_w=k_block, per_core_N=45), ttnn.mxfp8_e4m3)
+            assert reserved >= need
+        assert reserved == 475200
 
 
 # ---------------------------------------------------------------------------
@@ -328,7 +374,7 @@ def test_prefetch_cache_dir_suffix_and_native_load_memory_config(monkeypatch):
     monkeypatch.setenv("PREFETCH_WITH_EXPERIMENTAL_MATMUL", "1")
     monkeypatch.setenv("GPT_OSS_PREFETCH_NODES", "3")
     assert prefetch.cache_dir_suffix(dev_1x1) == "_prefetch_sd_n3_b3"
-    assert prefetch.cache_dir_suffix(dev_multi) == ""
+    assert prefetch.cache_dir_suffix(dev_multi) == "_prefetch_sd_n3_b3"
 
     # Widths divisible by 3*32=96 receive an NdShardSpec MemoryConfig; non-divisible widths stay on DRAM.
     captured = {}
@@ -347,11 +393,9 @@ def test_prefetch_cache_dir_suffix_and_native_load_memory_config(monkeypatch):
         prefetch.weight_memory_config_for_load(dev_1x1, (1, 1, 2880, 5120), ttnn.bfloat8_b, grouped=False)
         == ttnn.DRAM_MEMORY_CONFIG
     )
-    # Multi-device meshes always stay on DRAM_MEMORY_CONFIG.
-    assert (
-        prefetch.weight_memory_config_for_load(dev_multi, (1, 128, 2880, 384), ttnn.bfloat4_b, grouped=True)
-        == ttnn.DRAM_MEMORY_CONFIG
-    )
+    # Multi-device meshes (e.g. 1x8 TP=8) also load directly into per-device NdShardSpec MemoryConfig.
+    mem_multi = prefetch.weight_memory_config_for_load(dev_multi, (1, 128, 2880, 384), ttnn.bfloat4_b, grouped=True)
+    assert mem_multi.nd_shard_spec == ("nd", (1, 128, 2880, 384), True, 3)
 
 
 def test_tp8_mx_expert_intermediate_padding_preserves_swiglu():
@@ -949,3 +993,518 @@ def test_attention_decode_microbatch_rejects_non_paged(monkeypatch, expect_error
             page_table=None,
             ccl_manager=None,
         )
+
+
+def test_zero_sync_prefetch_uses_op_signals_without_host_sync(monkeypatch):
+    """Verify zero-sync sparse_matmul orders masks with op signals + persistent slots and zero host syncs."""
+    monkeypatch.setenv("PREFETCH_WITH_SPARSE_MATMUL", "1")
+    monkeypatch.setenv("GPT_OSS_PREFETCH_ZERO_SYNC", "1")
+    monkeypatch.setenv("GPT_OSS_PREFETCH_MASK_SLOTS", "3")
+
+    events = []
+    allocated_slots = []
+
+    class _FakeSlot:
+        def __init__(self, idx, shape, dtype):
+            self.idx = idx
+            self.shape = shape
+            self.dtype = dtype
+            self._alive = True
+
+        def is_allocated(self):
+            return self._alive
+
+        def deallocate(self, force=False):
+            self._alive = False
+
+    def _forbid_sync(*args, **kwargs):
+        raise AssertionError("ttnn.synchronize_device must not be called in zero-sync prefetch mode")
+
+    def _fake_from_torch(t, *, device, dtype, layout, memory_config):
+        slot = _FakeSlot(len(allocated_slots), tuple(t.shape), dtype)
+        allocated_slots.append(slot)
+        return slot
+
+    def _fake_copy(src, dst):
+        events.append(("copy", getattr(dst, "idx", None)))
+
+    def _fake_signal(dev, sig_id):
+        events.append(("signal", sig_id))
+
+    def _fake_wait(dev, sig_id, capture_into_trace=False):
+        events.append(("wait", sig_id, capture_into_trace))
+
+    def _fake_stop(dev):
+        events.append(("stop",))
+
+    def _fake_sparse_mm(a, b, *, sparsity, **kwargs):
+        events.append(("sparse_mm", getattr(sparsity, "idx", None)))
+        return SimpleNamespace(shape=a.shape)
+
+    dev = _fake_device(2, 1, dram_x=2)
+    session = prefetch._Session(dev)
+    session.started = True
+    session.pipes = "fake_pipes"
+    session.ring_bytes = 4096
+    monkeypatch.setitem(prefetch._sessions, id(dev), session)
+
+    monkeypatch.setattr(ttnn, "synchronize_device", _forbid_sync)
+    monkeypatch.setattr(ttnn, "from_torch", _fake_from_torch)
+    monkeypatch.setattr(ttnn, "copy", _fake_copy)
+    monkeypatch.setattr(ttnn, "sparse_matmul", _fake_sparse_mm)
+    monkeypatch.setattr(ttnn.experimental, "signal_tensor_prefetcher", _fake_signal, raising=False)
+    monkeypatch.setattr(ttnn.experimental, "queue_tensor_prefetcher_wait_for_signal", _fake_wait, raising=False)
+    monkeypatch.setattr(ttnn.experimental, "stop_tensor_prefetcher", _fake_stop, raising=False)
+    monkeypatch.setattr(prefetch, "_as_grouped_weight", lambda w: w)
+    monkeypatch.setattr(prefetch, "_ensure_started", lambda d: None)
+    monkeypatch.setattr(prefetch, "_ensure_pipes", lambda d, r: "fake_pipes")
+    monkeypatch.setattr(prefetch, "_sparse_program_config", lambda c, w, per_core_m=None: c)
+    monkeypatch.setattr(prefetch, "_sparse_ring_bytes", lambda c, dt: 4096)
+    monkeypatch.setattr(prefetch, "_l1_budget", lambda d: 2 * _MIB)
+
+    assert prefetch.zero_sync_enabled() is True
+
+    act = SimpleNamespace(shape=(1, 1, 32, 64), dtype=ttnn.bfloat16, device=lambda: dev)
+    wt = SimpleNamespace(shape=(1, 32, 64, 64), padded_shape=(1, 32, 64, 64), dtype=ttnn.bfloat16, device=lambda: dev)
+    mask = SimpleNamespace(shape=(1, 1, 1, 32), dtype=ttnn.bfloat16)
+    pc = SimpleNamespace(per_core_M=1, per_core_N=1, in0_block_w=2)
+
+    # Run 4 calls across a 3-slot ring: allocates exactly 3 slots once, wraps 0 -> 1 -> 2 -> 0, 0 host syncs.
+    for _ in range(4):
+        prefetch.sparse_matmul(act, wt, sparsity=mask, nnz=None, program_config=pc, dtype=ttnn.bfloat16)
+
+    assert len(allocated_slots) == 3
+    assert events == [
+        ("copy", 0),
+        ("signal", 0),
+        ("wait", 0, True),
+        ("sparse_mm", 0),
+        ("copy", 1),
+        ("signal", 0),
+        ("wait", 0, True),
+        ("sparse_mm", 1),
+        ("copy", 2),
+        ("signal", 0),
+        ("wait", 0, True),
+        ("sparse_mm", 2),
+        ("copy", 0),
+        ("signal", 0),
+        ("wait", 0, True),
+        ("sparse_mm", 0),
+    ]
+
+    prefetch.stop(dev)
+    assert all(not s.is_allocated() for s in allocated_slots)
+
+    # Opt-out flag cleanly disables zero-sync mode.
+    monkeypatch.setenv("GPT_OSS_PREFETCH_ZERO_SYNC", "0")
+    assert prefetch.zero_sync_enabled() is False
+
+
+def test_zero_sync_prefetch_multi_group_per_group_staging(monkeypatch):
+    """Multi-group zero-sync sparse_matmul stages each group's sliced mask row into its own slot with 0 host syncs."""
+    monkeypatch.setenv("PREFETCH_WITH_SPARSE_MATMUL", "1")
+    monkeypatch.setenv("GPT_OSS_PREFETCH_ZERO_SYNC", "1")
+    monkeypatch.setenv("GPT_OSS_PREFETCH_MASK_SLOTS", "4")
+
+    events = []
+    allocated_slots = []
+    temps = []
+
+    class _FakeBuf:
+        def __init__(self, shape, dtype, label=None):
+            self.shape = shape
+            self.dtype = dtype
+            self.label = label
+            self._alive = True
+
+        def is_allocated(self):
+            return self._alive
+
+        def deallocate(self, force=False):
+            self._alive = False
+
+    def _forbid_sync(*args, **kwargs):
+        raise AssertionError("ttnn.synchronize_device must not be called in multi-group zero-sync mode")
+
+    def _fake_from_torch(tensor, **kwargs):
+        slot = _FakeBuf(tuple(tensor.shape), kwargs.get("dtype"), label=len(allocated_slots))
+        allocated_slots.append(slot)
+        return slot
+
+    def _fake_slice(tensor, starts, ends):
+        shape = tuple(e - s for s, e in zip(starts, ends))
+        buf = _FakeBuf(shape, tensor.dtype, label=("slice", starts))
+        temps.append(buf)
+        return buf
+
+    def _fake_copy(src, dst):
+        events.append(("copy", src.label, dst.label))
+
+    def _fake_signal(dev, sig_id):
+        events.append(("signal", sig_id))
+
+    def _fake_wait(dev, sig_id, capture_into_trace=False):
+        events.append(("wait", sig_id, capture_into_trace))
+
+    def _fake_sparse_mm(a, b, *, sparsity, **kwargs):
+        events.append(("sparse_mm", a.label, sparsity.label, kwargs.get("nnz")))
+        out = _FakeBuf((1, 1, 1, 32, 32, 64), a.dtype, label=("out", sparsity.label))
+        temps.append(out)
+        return out
+
+    def _fake_concat(outs, *, dim, memory_config=None):
+        events.append(("concat", dim, [o.label for o in outs]))
+        return _FakeBuf((1, len(outs), 1, 32, 32, 64), outs[0].dtype, label="concat_out")
+
+    dev = _fake_device(2, 1, dram_x=2)
+    session = prefetch._Session(dev)
+    session.started = True
+    session.pipes = "fake_pipes"
+    session.ring_bytes = 4096
+    monkeypatch.setitem(prefetch._sessions, id(dev), session)
+
+    monkeypatch.setattr(ttnn, "synchronize_device", _forbid_sync)
+    monkeypatch.setattr(ttnn, "from_torch", _fake_from_torch)
+    monkeypatch.setattr(ttnn, "slice", _fake_slice)
+    monkeypatch.setattr(ttnn, "copy", _fake_copy)
+    monkeypatch.setattr(ttnn, "sparse_matmul", _fake_sparse_mm)
+    monkeypatch.setattr(ttnn, "concat", _fake_concat)
+    monkeypatch.setattr(ttnn.experimental, "signal_tensor_prefetcher", _fake_signal, raising=False)
+    monkeypatch.setattr(ttnn.experimental, "queue_tensor_prefetcher_wait_for_signal", _fake_wait, raising=False)
+    monkeypatch.setattr(prefetch, "_as_grouped_weight", lambda w: w)
+    monkeypatch.setattr(prefetch, "_ensure_started", lambda d: None)
+    monkeypatch.setattr(prefetch, "_ensure_pipes", lambda d, r: "fake_pipes")
+    monkeypatch.setattr(prefetch, "_sparse_program_config", lambda c, w, per_core_m=None: c)
+    monkeypatch.setattr(prefetch, "_sparse_ring_bytes", lambda c, dt: 4096)
+    monkeypatch.setattr(prefetch, "_l1_budget", lambda d: 2 * _MIB)
+
+    act = SimpleNamespace(shape=(1, 2, 32, 64), dtype=ttnn.bfloat16, device=lambda: dev)
+    wt = SimpleNamespace(shape=(1, 32, 64, 64), padded_shape=(1, 32, 64, 64), dtype=ttnn.bfloat16, device=lambda: dev)
+    mask = SimpleNamespace(shape=(1, 1, 2, 32), dtype=ttnn.bfloat16)
+    pc = SimpleNamespace(per_core_M=1, per_core_N=1, in0_block_w=2)
+
+    out = prefetch.sparse_matmul(act, wt, sparsity=mask, nnz=None, program_config=pc, dtype=ttnn.bfloat16)
+    assert out.label == "concat_out"
+    assert events == [
+        ("copy", ("slice", [0, 0, 0, 0]), 0),
+        ("signal", 0),
+        ("wait", 0, True),
+        ("sparse_mm", ("slice", [0, 0, 0, 0]), 0, None),
+        ("copy", ("slice", [0, 0, 1, 0]), 1),
+        ("signal", 0),
+        ("wait", 0, True),
+        ("sparse_mm", ("slice", [0, 1, 0, 0]), 1, None),
+        ("concat", 1, [("out", 0), ("out", 1)]),
+    ]
+    assert all(not t.is_allocated() for t in temps)
+    assert all(s.is_allocated() for s in allocated_slots)
+
+
+def test_indexed_decode_topk_signal_and_single_wait_contract(monkeypatch):
+    """W4.1b contract: topk raises op signal 0 once; gate waits once; up & down reuse indices cleanly."""
+    monkeypatch.setenv("PREFETCH_WITH_SPARSE_MATMUL", "1")
+    monkeypatch.setenv("GPT_OSS_PREFETCH_ZERO_SYNC", "1")
+    monkeypatch.setenv("GPT_OSS_PREFETCH_INDEXED_DECODE", "1")
+
+    events = []
+
+    def _forbid(name):
+        def _fn(*args, **kwargs):
+            raise AssertionError(f"{name} must not be called in indexed decode path")
+
+        return _fn
+
+    def _fake_signal(dev, sig_id):
+        events.append(("signal", sig_id))
+
+    def _fake_wait(dev, sig_id, capture_into_trace=False):
+        events.append(("wait", sig_id, capture_into_trace))
+
+    def _fake_sparse_mm(a, b, *, sparsity, indices=None, **kwargs):
+        assert "nnz" not in kwargs, "nnz must not be passed together with indices"
+        events.append(("sparse_mm", b.name, indices is not None, kwargs.get("is_input_a_sparse", False)))
+        return SimpleNamespace(shape=a.shape)
+
+    dev = _fake_device(2, 1, dram_x=2)
+    session = prefetch._Session(dev)
+    session.started = True
+    session.pipes = "fake_pipes"
+    session.ring_bytes = 4096
+    monkeypatch.setitem(prefetch._sessions, id(dev), session)
+
+    monkeypatch.setattr(prefetch, "is_quasar", lambda: True)
+    monkeypatch.setattr(ttnn, "synchronize_device", _forbid("synchronize_device"))
+    monkeypatch.setattr(ttnn, "copy", _forbid("copy"))
+    monkeypatch.setattr(ttnn, "sparse_matmul", _fake_sparse_mm)
+    monkeypatch.setattr(ttnn.experimental, "signal_tensor_prefetcher", _fake_signal, raising=False)
+    monkeypatch.setattr(ttnn.experimental, "queue_tensor_prefetcher_wait_for_signal", _fake_wait, raising=False)
+    monkeypatch.setattr(prefetch, "_as_grouped_weight", lambda w: w)
+    monkeypatch.setattr(prefetch, "_ensure_started", lambda d: None)
+    monkeypatch.setattr(prefetch, "_ensure_pipes", lambda d, r: "fake_pipes")
+    monkeypatch.setattr(prefetch, "_sparse_program_config", lambda c, w, per_core_m=None: c)
+    monkeypatch.setattr(prefetch, "_sparse_ring_bytes", lambda c, dt: 4096)
+    monkeypatch.setattr(prefetch, "_l1_budget", lambda d: 2 * _MIB)
+
+    assert prefetch.indexed_decode_enabled() is True
+
+    act = SimpleNamespace(shape=(1, 1, 1, 64), dtype=ttnn.bfloat16, device=lambda: dev)
+    w_gate = SimpleNamespace(
+        name="gate", shape=(1, 32, 64, 64), padded_shape=(1, 32, 64, 64), dtype=ttnn.bfloat16, device=lambda: dev
+    )
+    w_up = SimpleNamespace(
+        name="up", shape=(1, 32, 64, 64), padded_shape=(1, 32, 64, 64), dtype=ttnn.bfloat16, device=lambda: dev
+    )
+    w_down = SimpleNamespace(
+        name="down", shape=(1, 32, 64, 64), padded_shape=(1, 32, 64, 64), dtype=ttnn.bfloat16, device=lambda: dev
+    )
+    dummy_mask = SimpleNamespace(shape=(1, 1, 1, 32), dtype=ttnn.bfloat16)
+    ids = SimpleNamespace(shape=(1, 4), dtype="uint16")
+    pc = SimpleNamespace(per_core_M=1, per_core_N=1, in0_block_w=2)
+
+    # 1. topk-signaled path: gate waits once (no extra signal_tensor_prefetcher); up and down skip wait & signal.
+    prefetch.mark_indices_signaled(dev, ids, signal_id=0)
+    prefetch.sparse_matmul(act, w_gate, sparsity=dummy_mask, indices=ids, nnz=4, program_config=pc, dtype=ttnn.bfloat16)
+    prefetch.sparse_matmul(
+        act, w_up, sparsity=dummy_mask, indices=ids, nnz=None, program_config=pc, dtype=ttnn.bfloat16
+    )
+    prefetch.sparse_matmul(
+        act,
+        w_down,
+        sparsity=dummy_mask,
+        indices=ids,
+        is_input_a_sparse=True,
+        program_config=pc,
+        dtype=ttnn.bfloat16,
+    )
+    prefetch.clear_indices_state(dev, ids)
+
+    assert events == [
+        ("wait", 0, True),
+        ("sparse_mm", "gate", True, False),
+        ("sparse_mm", "up", True, False),
+        ("sparse_mm", "down", True, True),
+    ]
+    assert not session.signaled_indices
+    assert not session.ready_indices
+
+    # 2. Standalone caller (no mark_indices_signaled): emits signal + wait on every call (safe for in-place reuse).
+    events.clear()
+    prefetch.sparse_matmul(act, w_gate, sparsity=dummy_mask, indices=ids, program_config=pc, dtype=ttnn.bfloat16)
+    prefetch.sparse_matmul(act, w_gate, sparsity=dummy_mask, indices=ids, program_config=pc, dtype=ttnn.bfloat16)
+    assert events == [
+        ("signal", 0),
+        ("wait", 0, True),
+        ("sparse_mm", "gate", True, False),
+        ("signal", 0),
+        ("wait", 0, True),
+        ("sparse_mm", "gate", True, False),
+    ]
+
+    # 3. Opt-out flag cleanly disables indexed decode.
+    monkeypatch.setenv("GPT_OSS_PREFETCH_INDEXED_DECODE", "0")
+    assert prefetch.indexed_decode_enabled() is False
+
+
+def test_multidevice_tp8_prefetch_native_load_and_relayout(monkeypatch):
+    """W5.1: multi-device TP=8 meshes load NdShardSpec weights natively, relayout per-device shards
+    via get_device_tensors + ShardTensorToMesh(dim=0), and replicate mask slots via ReplicateTensorToMesh."""
+    import torch
+
+    monkeypatch.setenv("PREFETCH_WITH_SPARSE_MATMUL", "1")
+    monkeypatch.setenv("PREFETCH_WITH_EXPERIMENTAL_MATMUL", "1")
+    monkeypatch.setenv("GPT_OSS_PREFETCH_NODES", "4")
+    monkeypatch.setenv("GPT_OSS_PREFETCH_MASK_SLOTS", "2")
+    monkeypatch.delenv("GPT_OSS_PREFETCH_DRAM_BANKS", raising=False)
+
+    dev_1x8 = SimpleNamespace(
+        compute_with_storage_grid_size=lambda: SimpleNamespace(x=4, y=2),
+        dram_grid_size=lambda: SimpleNamespace(x=8, y=1),
+        get_num_devices=lambda: 8,
+    )
+    assert prefetch._multi_device(dev_1x8) is True
+    assert prefetch.cache_dir_suffix(dev_1x8) == "_prefetch_sd_n4_b4"
+
+    # 1. Native NdShardSpec weights on 1x8: prepare_* reserves rings with 0 _relayout calls and 0 warnings.
+    warned = []
+    monkeypatch.setattr(prefetch, "_warn_once", lambda key, msg: warned.append((key, msg)))
+    monkeypatch.setattr(prefetch, "_ensure_started", lambda d: None)
+
+    def _forbid_relayout(*args, **kwargs):
+        raise AssertionError("unexpected relayout")
+
+    monkeypatch.setattr(prefetch, "_relayout", _forbid_relayout)
+
+    def _nd_weight(shape, dtype):
+        return SimpleNamespace(
+            shape=shape,
+            padded_shape=shape,
+            dtype=dtype,
+            device=lambda: dev_1x8,
+            memory_config=lambda: SimpleNamespace(nd_shard_spec=("nd", shape)),
+        )
+
+    exp_w = SimpleNamespace(
+        gate_proj=_nd_weight((1, 128, 2880, 384), ttnn.bfloat16),
+        up_proj=_nd_weight((1, 128, 2880, 384), ttnn.bfloat16),
+        down_proj=_nd_weight((1, 128, 384, 2880), ttnn.bfloat16),
+    )
+    attn_w = SimpleNamespace(
+        wqkv=_nd_weight((1, 1, 2880, 640), ttnn.bfloat16),
+        o_proj=_nd_weight((512, 3072), ttnn.bfloat16),
+    )
+    prefetch.prepare_expert_weights(exp_w)
+    prefetch.prepare_attention_weights(attn_w)
+    assert prefetch.weight_fits_sparse_prefetch(exp_w.gate_proj) is True
+    assert prefetch.ensure_started(dev_1x8) is True
+    assert warned == []
+
+    # 2. Multi-device _relayout fallback (e.g. TopKRouter DRAM weight): preserves each device's distinct shard.
+    monkeypatch.undo()
+    monkeypatch.setenv("PREFETCH_WITH_SPARSE_MATMUL", "1")
+    monkeypatch.setenv("PREFETCH_WITH_EXPERIMENTAL_MATMUL", "1")
+    monkeypatch.setenv("GPT_OSS_PREFETCH_NODES", "4")
+    monkeypatch.setenv("GPT_OSS_PREFETCH_MASK_SLOTS", "2")
+    monkeypatch.delenv("GPT_OSS_PREFETCH_DRAM_BANKS", raising=False)
+
+    shards = [torch.full((64, 128), float(rank), dtype=torch.bfloat16) for rank in range(8)]
+    captured_as_tensor = {}
+    updated_topologies = []
+
+    def _fake_as_tensor(tensor, **kwargs):
+        captured_as_tensor["tensor"] = tensor
+        captured_as_tensor["kwargs"] = kwargs
+        return SimpleNamespace(
+            shape=tensor.shape,
+            memory_config=lambda: kwargs["memory_config"],
+            update_tensor_topology=lambda topo: updated_topologies.append(topo),
+        )
+
+    from_device_calls = []
+    monkeypatch.setattr(ttnn, "from_device", lambda w: (from_device_calls.append(w), ("host", w))[-1])
+    monkeypatch.setattr(ttnn, "get_device_tensors", lambda h: shards if h[0] == "host" else [])
+    monkeypatch.setattr(ttnn, "to_torch", lambda t: t)
+    monkeypatch.setattr(ttnn, "ShardTensorToMesh", lambda dev, dim: ("shard_mesh", dev, dim))
+    monkeypatch.setattr(ttnn, "as_tensor", _fake_as_tensor)
+    monkeypatch.setattr(
+        prefetch,
+        "_weight_memory_config",
+        lambda dev, shape, *, grouped, nodes=None: SimpleNamespace(nd_shard_spec=("nd", shape, grouped)),
+    )
+
+    orig_topology = ("orig_topology", "Shard(-1)")
+    dram_router_w = SimpleNamespace(
+        shape=(64, 128),
+        padded_shape=(64, 128),
+        dtype=ttnn.bfloat16,
+        device=lambda: dev_1x8,
+        memory_config=lambda: SimpleNamespace(nd_shard_spec=None),
+        tensor_topology=lambda: orig_topology,
+    )
+    relaid = prefetch._relayout(dram_router_w, grouped=False)
+    assert relaid.memory_config().nd_shard_spec == ("nd", (64, 128), False)
+    assert captured_as_tensor["tensor"].shape == (8 * 64, 128)
+    assert captured_as_tensor["kwargs"]["mesh_mapper"] == ("shard_mesh", dev_1x8, 0)
+    assert updated_topologies == [orig_topology]
+    assert from_device_calls == [dram_router_w]
+    for rank in range(8):
+        assert torch.all(captured_as_tensor["tensor"][rank * 64 : (rank + 1) * 64] == float(rank))
+
+    # 2b. Fallback relayout preserves padded dimensions (e.g. BF16 TP=8 gate/up logical N=360, padded N=384)
+    # and restores original mesh topology.
+    padded_shards = [torch.zeros((1, 2, 64, 360), dtype=torch.bfloat16) for _ in range(8)]
+    monkeypatch.setattr(ttnn, "get_device_tensors", lambda w: padded_shards)
+    updated_topologies.clear()
+    padded_gate_w = SimpleNamespace(
+        shape=(1, 2, 64, 360),
+        padded_shape=(1, 2, 64, 384),
+        dtype=ttnn.bfloat16,
+        device=lambda: dev_1x8,
+        memory_config=lambda: SimpleNamespace(nd_shard_spec=None),
+        tensor_topology=lambda: ("gate_topology", "Shard(-1)"),
+    )
+    relaid_gate = prefetch._relayout(padded_gate_w, grouped=True)
+    assert relaid_gate.memory_config().nd_shard_spec == ("nd", (1, 2, 64, 384), True)
+    assert updated_topologies == [("gate_topology", "Shard(-1)")]
+
+    # 2c. Non-MX TP=8 down_proj (logical K=360, N=2880) tile-aligns K to 384 in _weight_memory_config.
+    monkeypatch.undo()
+    monkeypatch.setenv("PREFETCH_WITH_SPARSE_MATMUL", "1")
+    monkeypatch.setenv("GPT_OSS_PREFETCH_NODES", "2")
+    monkeypatch.delenv("GPT_OSS_PREFETCH_DRAM_BANKS", raising=False)
+    captured_shard_shapes = []
+    monkeypatch.setattr(ttnn, "Shape", lambda s: (captured_shard_shapes.append(list(s)), s)[-1])
+    monkeypatch.setattr(ttnn, "NdShardSpec", lambda shape, grid, orient, strat: ("nd_spec", shape))
+    monkeypatch.setattr(ttnn, "MemoryConfig", lambda buf, spec: SimpleNamespace(nd_shard_spec=spec))
+    monkeypatch.setattr(ttnn, "CoreCoord", lambda x, y: (x, y))
+    monkeypatch.setattr(ttnn, "CoreRange", lambda a, b: (a, b))
+    monkeypatch.setattr(ttnn, "CoreRangeSet", lambda s: s)
+    down_cfg = prefetch.weight_memory_config_for_load(dev_1x8, (1, 128, 360, 2880), ttnn.bfloat16, grouped=True)
+    assert down_cfg != ttnn.DRAM_MEMORY_CONFIG
+    assert captured_shard_shapes == [[128, 384, 1440]]
+
+    # 3. Persistent DRAM mask slots replicate across all 8 devices via ReplicateTensorToMesh.
+    monkeypatch.setenv("GPT_OSS_PREFETCH_MASK_SLOTS", "2")
+    mask_mappers = []
+    monkeypatch.setattr(ttnn, "ReplicateTensorToMesh", lambda dev: ("replicate_mesh", dev))
+    monkeypatch.setattr(
+        ttnn,
+        "from_torch",
+        lambda t, **kw: (mask_mappers.append(kw.get("mesh_mapper")), SimpleNamespace(is_allocated=lambda: False))[-1],
+    )
+    session = prefetch._Session(dev_1x8)
+    session.next_mask_slot((1, 1, 1, 128), ttnn.bfloat16)
+    assert mask_mappers == [("replicate_mesh", dev_1x8), ("replicate_mesh", dev_1x8)]
+
+
+def test_gpt_oss_120b_tp8_projection_prefetch_coverage(monkeypatch):
+    """Audit all 7 GPT-OSS-120B TP=8 per-device projections across 4-node, 2-node, and Saturn 3-node grids."""
+    mxfp4 = getattr(ttnn, "mxfp4", None)
+    mxfp8 = getattr(ttnn, "mxfp8_e4m3", None)
+    if mxfp4 is None or mxfp8 is None:
+        pytest.skip("MX dtypes not available in this build")
+
+    monkeypatch.setenv("PREFETCH_WITH_SPARSE_MATMUL", "1")
+    monkeypatch.setenv("PREFETCH_WITH_EXPERIMENTAL_MATMUL", "1")
+    monkeypatch.setenv("QSR_NATIVE_MXFP4", "1")
+    monkeypatch.setenv("BF8_AS_MXFP8P", "1")
+    monkeypatch.delenv("GPT_OSS_PREFETCH_DRAM_BANKS", raising=False)
+    monkeypatch.setattr(prefetch, "is_quasar", lambda: True)
+    monkeypatch.setattr(
+        prefetch,
+        "_weight_memory_config",
+        lambda dev, shape, *, grouped, nodes=None: SimpleNamespace(nd_shard_spec=("nd", shape, grouped, nodes)),
+    )
+
+    dev_1x8 = SimpleNamespace(
+        compute_with_storage_grid_size=lambda: SimpleNamespace(x=4, y=2),
+        dram_grid_size=lambda: SimpleNamespace(x=8, y=1),
+        get_num_devices=lambda: 8,
+    )
+
+    # All 7 per-device projections of GPT-OSS-120B TP=8 (with TP=8 360->384 intermediate & o_proj padding).
+    projections = {
+        "wqkv": ((1, 1, 2880, 640), ttnn.bfloat8_b, False),
+        "o_proj": ((512, 3072), ttnn.bfloat8_b, False),
+        "router": ((2880, 128), ttnn.bfloat16, False),
+        "gate_proj": ((1, 128, 2880, 384), ttnn.bfloat4_b, True),
+        "up_proj": ((1, 128, 2880, 384), ttnn.bfloat4_b, True),
+        "down_proj": ((1, 128, 384, 2880), ttnn.bfloat4_b, True),
+        "lm_head": ((2880, 32768), ttnn.bfloat8_b, False),
+    }
+
+    def _prefetched_set(nodes: int) -> set[str]:
+        monkeypatch.setenv("GPT_OSS_PREFETCH_NODES", str(nodes))
+        return {
+            name
+            for name, (shape, dtype, grouped) in projections.items()
+            if prefetch.weight_memory_config_for_load(dev_1x8, shape, dtype, grouped=grouped) != ttnn.DRAM_MEMORY_CONFIG
+        }
+
+    # 2-node grid (2x1): all 6 decoder-layer projections prefetch (lm_head exceeds 1 MiB ring by 32 KiB).
+    assert _prefetched_set(2) == {"wqkv", "o_proj", "router", "gate_proj", "up_proj", "down_proj"}
+    # Saturn 3-node grid (1x3): all 3 MoE expert projections + o_proj (>98% of 120B weight bytes) prefetch.
+    assert _prefetched_set(3) == {"o_proj", "gate_proj", "up_proj", "down_proj"}
+    # 4-node grid (2x2 / 4x1): all 6 power-of-two-width projections including 128E router and lm_head prefetch
+    # (down_proj has N=2880 -> 90 tiles, which is divisible by 2 and 3 but not 4).
+    assert _prefetched_set(4) == {"wqkv", "o_proj", "router", "gate_proj", "up_proj", "lm_head"}

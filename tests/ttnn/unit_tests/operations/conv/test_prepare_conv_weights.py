@@ -685,3 +685,49 @@ def test_prepare_conv_weights_docstring_prepared_weights(device, dtype, layout):
     check_readable(dtype, layout)
     weights = _docstring_prepare_conv_weights(device, weights_dtype=dtype)
     assert (weights.dtype, weights.layout) == (dtype, layout)
+
+
+# Weights prepared separately must not be folded when replicate padding keeps the input unfolded.
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 2**15}], indirect=True)
+def test_prepare_conv_weights_replicate_pad_kernel_equals_stride(device):
+    torch.manual_seed(0)
+    x = torch.randn(1, 32, 32, 32).to(torch.bfloat16)
+    x[:, :, 0, :], x[:, :, -1, :] = 10, -10
+    w = torch.randn(32, 32, 2, 2).to(torch.bfloat16)
+    ref = torch.nn.functional.conv2d(
+        torch.nn.functional.pad(x.float(), (1, 1, 1, 1), mode="replicate"), w.float(), stride=2
+    )
+    tt_x = ttnn.from_torch(
+        x.permute(0, 2, 3, 1).contiguous(),
+        ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    kwargs = dict(
+        in_channels=32,
+        out_channels=32,
+        batch_size=1,
+        input_height=32,
+        input_width=32,
+        kernel_size=(2, 2),
+        stride=(2, 2),
+        padding=(1, 1),
+        dilation=(1, 1),
+        groups=1,
+        device=device,
+        conv_config=ttnn.Conv2dConfig(weights_dtype=ttnn.bfloat16, padding_mode=ttnn.PaddingMode.Replicate),
+    )
+    tt_w = ttnn.prepare_conv_weights(
+        weight_tensor=ttnn.from_torch(w, ttnn.bfloat16),
+        input_memory_config=tt_x.memory_config(),
+        input_layout=tt_x.layout,
+        weights_format="OIHW",
+        has_bias=False,
+        input_dtype=ttnn.bfloat16,
+        **kwargs,
+    )
+    out, (out_h, out_w) = ttnn.conv2d(input_tensor=tt_x, weight_tensor=tt_w, return_output_dim=True, **kwargs)
+    out = ttnn.to_torch(out).float().reshape(1, out_h, out_w, 32).permute(0, 3, 1, 2)
+    passing, pcc_msg = check_with_pcc_without_tensor_printout(out, ref, pcc=0.99)
+    assert passing, pcc_msg

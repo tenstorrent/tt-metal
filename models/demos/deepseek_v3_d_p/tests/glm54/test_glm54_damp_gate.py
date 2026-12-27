@@ -24,10 +24,10 @@ from models.demos.deepseek_v3_d_p.reference.glm_5_4.synthetic_gates import GLM54
 from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import glm_5_4_hf_config
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_xy_device_params
 from models.demos.deepseek_v3_d_p.tests.glm54.accuracy import BARS, check
-from models.demos.deepseek_v3_d_p.tests.measure.determinism import check_determinism
-from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
 from models.demos.deepseek_v3_d_p.tt.glm54.damp_gate import TtDampGate
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
+from tt_py_test_utils_common.measure.determinism import check_determinism
+from tt_py_test_utils_common.measure.trace import TracedStep
 
 # beta lies in (0, 1); a dropped bias or a wrong gate moves it by >= 0.1 (pass-1 centre 0.2 vs sigmoid(0) = 0.5).
 BETA_MAX_ABS_ERR = 0.01

@@ -540,12 +540,15 @@ def test_gpt_oss_demo(
             enable_decode_trace = False
             enable_prefill_trace = False
 
-    # The prefetch switches wait for their sparsity masks with a host synchronize and may read a weight back to
-    # the host, neither of which a trace region allows.
-    if (prefetch.sparse_matmul_prefetch_enabled() or prefetch.experimental_matmul_prefetch_enabled()) and (
-        enable_decode_trace or enable_prefill_trace
+    # Without zero-sync op-signal ordering, prefetch waits for sparsity masks with a host synchronize,
+    # which trace capture rejects. With zero_sync_enabled() (PR #68015 signals + persistent mask slots),
+    # traced decode is supported over prefetcher pipes.
+    if (
+        (prefetch.sparse_matmul_prefetch_enabled() or prefetch.experimental_matmul_prefetch_enabled())
+        and not prefetch.zero_sync_enabled()
+        and (enable_decode_trace or enable_prefill_trace)
     ):
-        logger.info("Prefetch switches are set: running without device trace capture, which they do not support")
+        logger.info("Prefetch zero-sync disabled: running without device trace capture")
         enable_decode_trace = False
         enable_prefill_trace = False
 

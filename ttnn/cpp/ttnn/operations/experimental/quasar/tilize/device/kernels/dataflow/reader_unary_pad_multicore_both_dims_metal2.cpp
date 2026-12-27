@@ -24,6 +24,7 @@
 #include "ttnn/cpp/ttnn/kernel_lib/l1_helpers.hpp"
 #include "experimental/kernel_args.h"
 #include "internal/local_mem/address_access.h"
+#include "ttnn/cpp/ttnn/kernel_lib/l1_helpers.hpp"
 
 using tt::data_movement::common::tt_memmove;
 

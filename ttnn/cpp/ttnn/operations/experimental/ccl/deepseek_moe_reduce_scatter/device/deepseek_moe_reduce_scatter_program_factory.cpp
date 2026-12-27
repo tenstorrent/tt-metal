@@ -8,11 +8,14 @@
 #include <optional>
 #include <vector>
 
+#include <string>
+
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/experimental/fabric/pipeline_builder.hpp>
+#include <tt-metalium/experimental/metal2_host_api/fabric_connections_spec.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/utils/math.hpp>
 
 #include "ttnn/operations/experimental/ccl/deepseek_moe_reduce_scatter/device/deepseek_moe_reduce_scatter_device_operation_types.hpp"
@@ -21,24 +24,53 @@
 #include "ttnn/global_semaphore.hpp"
 #include "ttnn/operations/ccl/ccl_common.hpp"
 #include "ttnn/operations/ccl/ccl_host_datastructures.hpp"
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 #include "ttnn/operations/math.hpp"
 
 using namespace tt::constants;
 using namespace tt::tt_metal;
 
 namespace {
+// The experimental ccl library may be a unity build, so this file's helpers live in a per-source namespace.
+namespace CMAKE_UNIQUE_NAMESPACE {
 
 // One input slice and one intermediate slice per ring position; the count the op is written for.
 constexpr uint32_t kRingSize = ttnn::experimental::prim::kNumIntermediateSlices;
 constexpr uint32_t kNumDirectionsPerLink = 2;
 constexpr uint32_t kTileGranularity = 2;
-// Push order of desc.kernels. Fabric define injection indexes the writer by this handle.
-constexpr KernelHandle kReaderKernelIdx =
-    ttnn::experimental::prim::DeepseekMoEReduceScatterMeshWorkloadFactory::kReaderKernelIdx;
-constexpr KernelHandle kWriterKernelIdx =
-    ttnn::experimental::prim::DeepseekMoEReduceScatterMeshWorkloadFactory::kWriterKernelIdx;
-constexpr KernelHandle kReduceKernelIdx =
-    ttnn::experimental::prim::DeepseekMoEReduceScatterMeshWorkloadFactory::kReduceKernelIdx;
+// Writer direction 0 sends to the backward neighbour, direction 1 to the forward one.
+constexpr uint32_t kBackward = 0;
+constexpr uint32_t kForward = 1;
+// MeshWorkloadArtifacts::global_semaphores layout.
+constexpr size_t kOpSemaphoreIdx = 0;
+constexpr size_t kPreOpBarrierSemaphoreIdx = 1;
+constexpr size_t kNumSemaphores = 2;
+
+const KernelSpecName READER{"reader"};
+const KernelSpecName WRITERS[kNumDirectionsPerLink] = {KernelSpecName{"writer_bwd"}, KernelSpecName{"writer_fwd"}};
+const KernelSpecName REDUCE{"reduce"};
+const DFBSpecName COMPUTE_DFB{"compute"};
+const TensorParamName OUTPUT{"output"};
+const GlobalSemaphoreParamName OP_SEMAPHORE{"op_semaphore"};
+const GlobalSemaphoreParamName PRE_OP_BARRIER{"pre_op_barrier_semaphore"};
+const tt::tt_metal::experimental::FabricConnectionsSpecName ROUTES[kNumDirectionsPerLink] = {
+    tt::tt_metal::experimental::FabricConnectionsSpecName{"route_bwd"},
+    tt::tt_metal::experimental::FabricConnectionsSpecName{"route_fwd"}};
+
+std::string input_name(uint32_t slice) { return "input_" + std::to_string(slice); }
+std::string intermediate_name(uint32_t slice) { return "intermediate_" + std::to_string(slice); }
+
+// The fabric target of the route to `peer`, resolved as legacy append_routing_plane_connection_manager_rt_args did:
+// on a 2D fabric the peer itself, on a 1D fabric the forwarding direction towards it.
+tt::tt_metal::experimental::FabricTargets fabric_target(
+    const ttnn::MeshDevice& mesh_device, tt::tt_fabric::FabricNodeId self, tt::tt_fabric::FabricNodeId peer) {
+    if (tt::tt_fabric::is_2d_fabric_config(tt::tt_fabric::GetFabricConfig(mesh_device))) {
+        return tt::tt_metal::experimental::Fabric2DTargets{peer};
+    }
+    const auto direction = tt::tt_fabric::pipeline_get_forwarding_direction(mesh_device, self, peer);
+    TT_FATAL(direction.has_value(), "Could not find any forwarding direction from {} to {}", self, peer);
+    return tt::tt_metal::experimental::Fabric1DTargets{*direction};
+}
 
 CoreCoord choose_additional_core(
     ttnn::MeshDevice* mesh_device, const std::vector<CoreCoord>& cores_already_selected, uint32_t clamped_num_links) {
@@ -110,28 +142,7 @@ std::tuple<uint32_t, CoreRangeSet, std::vector<CoreCoord>> get_cores(
     return {clamped_num_links, worker_core_range_set, worker_cores};
 }
 
-void push_tensor_cb(
-    ProgramDescriptor& desc,
-    uint32_t cb_id,
-    uint32_t num_pages,
-    uint32_t page_size,
-    tt::DataFormat data_format,
-    const CoreRangeSet& cores,
-    Buffer* buffer) {
-    TT_FATAL(buffer != nullptr, "deepseek_moe_reduce_scatter circular buffer {} requires a device buffer", cb_id);
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = num_pages * page_size,
-        .core_ranges = cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(cb_id),
-            .data_format = data_format,
-            .page_size = page_size,
-        }}},
-        .buffer = buffer,
-    });
-}
-
-ProgramDescriptor build_program_descriptor(
+ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program_spec_at(
     const std::vector<ttnn::Tensor>& input_tensors,
     const std::vector<ttnn::Tensor>& intermediate_slice_tensors,
     const ttnn::Tensor& output_tensor,
@@ -158,154 +169,109 @@ ProgramDescriptor build_program_descriptor(
     TT_FATAL(clamped_num_links <= num_links, "{} links available, but {} requested", num_links, clamped_num_links);
 
     // NOTE: writer kernel hardcoded to always use scatter_write with 2 tiles
-    const uint32_t compute_input_cb_num_pages = num_pages_per_shard;    // entire shard
-    const uint32_t compute_output_cb_num_pages = 2 * kTileGranularity;  // double buffer
+    const uint32_t compute_input_dfb_num_entries = num_pages_per_shard;    // entire shard
+    const uint32_t compute_output_dfb_num_entries = 2 * kTileGranularity;  // double buffer
 
     tt::DataFormat data_format = datatype_to_dataformat_converter(input_tensors.at(0).dtype());
 
-    const uint32_t input_cb_ids[] = {
-        tt::CBIndex::c_0,
-        tt::CBIndex::c_1,
-        tt::CBIndex::c_2,
-        tt::CBIndex::c_3,
-        tt::CBIndex::c_4,
-        tt::CBIndex::c_5,
-        tt::CBIndex::c_6,
-        tt::CBIndex::c_7};
-    const uint32_t intermediate_cb_ids[] = {
-        tt::CBIndex::c_8,
-        tt::CBIndex::c_9,
-        tt::CBIndex::c_10,
-        tt::CBIndex::c_11,
-        tt::CBIndex::c_12,
-        tt::CBIndex::c_13,
-        tt::CBIndex::c_14,
-        tt::CBIndex::c_15};
-    const uint32_t compute_cb_id = tt::CBIndex::c_16;
-
-    ProgramDescriptor desc;
     TT_FATAL(input_tensors.size() == kRingSize, "deepseek_moe_reduce_scatter expects {} input slices", kRingSize);
     TT_FATAL(
         intermediate_slice_tensors.size() == kRingSize,
         "deepseek_moe_reduce_scatter expects {} intermediate slices",
         kRingSize);
-    for (uint32_t slice = 0; slice < kRingSize; ++slice) {
-        push_tensor_cb(
-            desc,
-            input_cb_ids[slice],
-            compute_input_cb_num_pages,
-            page_size,
-            data_format,
-            worker_core_range_set,
-            input_tensors.at(slice).buffer());
-        push_tensor_cb(
-            desc,
-            intermediate_cb_ids[slice],
-            compute_input_cb_num_pages,
-            page_size,
-            data_format,
-            worker_core_range_set,
-            intermediate_slice_tensors.at(slice).buffer());
-    }
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = compute_output_cb_num_pages * page_size,
-        .core_ranges = worker_core_range_set,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(compute_cb_id),
-            .data_format = data_format,
-            .page_size = page_size,
-        }}},
-    });
+    TT_FATAL(output_tensor.is_allocated(), "deepseek_moe_reduce_scatter output tensor must have a buffer");
 
-    std::vector<uint32_t> reader_ct_args = {
-        ring_index,
-        kRingSize,
-        kTileGranularity,
-        input_cb_ids[0],
-        input_cb_ids[1],
-        input_cb_ids[2],
-        input_cb_ids[3],
-        input_cb_ids[4],
-        input_cb_ids[5],
-        input_cb_ids[6],
-        input_cb_ids[7],
-        intermediate_cb_ids[0],
-        intermediate_cb_ids[1],
-        intermediate_cb_ids[2],
-        intermediate_cb_ids[3],
-        intermediate_cb_ids[4],
-        intermediate_cb_ids[5],
-        intermediate_cb_ids[6],
-        intermediate_cb_ids[7],
-    };
-    std::vector<uint32_t> writer_ct_args = {
-        ring_index,
-        kRingSize,
-        page_size,
-        kTileGranularity,
-        input_cb_ids[0],
-        input_cb_ids[1],
-        input_cb_ids[2],
-        input_cb_ids[3],
-        input_cb_ids[4],
-        input_cb_ids[5],
-        input_cb_ids[6],
-        input_cb_ids[7],
-        compute_cb_id,
-    };
+    ProgramSpec spec{.name = "deepseek_moe_reduce_scatter"};
+    ProgramRunArgs run_args;
+
+    // Input and intermediate slices are borrowed DFBs: the reader pushes them, the reduction consumes them. The first
+    // slice of a direction is never reduced; its writer sends it straight from the input tensor's local shard.
+    std::vector<KernelSpec::DFBBinding> reader_dfbs;
+    std::vector<KernelSpec::DFBBinding> reduce_dfbs;
     for (uint32_t slice = 0; slice < kRingSize; ++slice) {
         TT_FATAL(
             intermediate_slice_tensors.at(slice).is_allocated(),
             "deepseek_moe_reduce_scatter intermediate slice {} must have a buffer",
             slice);
-        TensorAccessorArgs(intermediate_slice_tensors.at(slice).mesh_tensor()).append_to(writer_ct_args);
+        const std::string in_dfb = "in_s" + std::to_string(slice);
+        const std::string int_dfb = "int_s" + std::to_string(slice);
+        for (const auto& [dfb_name, tensor_name, tensor] :
+             {std::tuple{in_dfb, input_name(slice), &input_tensors.at(slice)},
+              std::tuple{int_dfb, intermediate_name(slice), &intermediate_slice_tensors.at(slice)}}) {
+            spec.tensor_parameters.push_back(
+                TensorParameter{.unique_id = TensorParamName{tensor_name}, .spec = tensor->tensor_spec()});
+            run_args.tensor_args.emplace(TensorParamName{tensor_name}, tensor->mesh_tensor());
+            spec.dataflow_buffers.push_back(DataflowBufferSpec{
+                .unique_id = DFBSpecName{dfb_name},
+                .entry_size = page_size,
+                .num_entries = compute_input_dfb_num_entries,
+                .data_format_metadata = data_format,
+                .borrowed_from = TensorParamName{tensor_name},
+            });
+            reader_dfbs.push_back(ProducerOf(DFBSpecName{dfb_name}, dfb_name));
+            reduce_dfbs.push_back(ConsumerOf(DFBSpecName{dfb_name}, dfb_name));
+        }
     }
-    TT_FATAL(output_tensor.is_allocated(), "deepseek_moe_reduce_scatter output tensor must have a buffer");
-    TensorAccessorArgs(output_tensor.mesh_tensor()).append_to(writer_ct_args);
-
-    std::vector<uint32_t> reduce_ct_args = {
-        ring_index,
-        kRingSize,
-        kTileGranularity,
-        input_cb_ids[0],
-        input_cb_ids[1],
-        input_cb_ids[2],
-        input_cb_ids[3],
-        input_cb_ids[4],
-        input_cb_ids[5],
-        input_cb_ids[6],
-        input_cb_ids[7],
-        intermediate_cb_ids[0],
-        intermediate_cb_ids[1],
-        intermediate_cb_ids[2],
-        intermediate_cb_ids[3],
-        intermediate_cb_ids[4],
-        intermediate_cb_ids[5],
-        intermediate_cb_ids[6],
-        intermediate_cb_ids[7],
-        compute_cb_id,
+    spec.tensor_parameters.push_back(TensorParameter{.unique_id = OUTPUT, .spec = output_tensor.tensor_spec()});
+    run_args.tensor_args.emplace(OUTPUT, output_tensor.mesh_tensor());
+    spec.dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = COMPUTE_DFB,
+        .entry_size = page_size,
+        .num_entries = compute_output_dfb_num_entries,
+        .data_format_metadata = data_format,
+    });
+    reduce_dfbs.push_back(ProducerOf(COMPUTE_DFB, "compute"));
+    spec.global_semaphore_parameters = {
+        GlobalSemaphoreParameter{.unique_id = OP_SEMAPHORE},
+        GlobalSemaphoreParameter{.unique_id = PRE_OP_BARRIER},
     };
+    run_args.global_semaphore_args.emplace(OP_SEMAPHORE, std::cref(op_semaphore));
+    run_args.global_semaphore_args.emplace(PRE_OP_BARRIER, std::cref(pre_op_barrier_semaphore));
 
     const std::string kernel_dir =
         "ttnn/cpp/ttnn/operations/experimental/ccl/deepseek_moe_reduce_scatter/device/kernels/";
-    desc.kernels.push_back(KernelDescriptor{
-        .kernel_source = kernel_dir + "deepseek_moe_reduce_scatter_reader.cpp",
-        .core_ranges = worker_core_range_set,
-        .compile_time_args = std::move(reader_ct_args),
-        .config = ReaderConfigDescriptor{},
+    spec.kernels.push_back(KernelSpec{
+        .unique_id = READER,
+        .source = kernel_dir + "deepseek_moe_reduce_scatter_reader.cpp",
+        .dfb_bindings = std::move(reader_dfbs),
+        .global_semaphore_bindings = {GlobalSemaphoreBinding{
+            .global_semaphore_parameter_name = OP_SEMAPHORE, .accessor_name = "op_semaphore"}},
+        .compile_time_args =
+            {{"my_chip_id", ring_index}, {"ring_size", kRingSize}, {"tile_granularity", kTileGranularity}},
+        .runtime_arg_schema = {.runtime_arg_names = {"direction", "start_tiles_read", "start_tiles_to_read"}},
+        .hw_config = ttnn::create_reader_datamovement_config(),
     });
-    desc.kernels.push_back(KernelDescriptor{
-        .kernel_source = kernel_dir + "deepseek_moe_reduce_scatter_writer.cpp",
-        .core_ranges = worker_core_range_set,
-        .compile_time_args = std::move(writer_ct_args),
-        .config = WriterConfigDescriptor{},
+    spec.kernels.push_back(KernelSpec{
+        .unique_id = REDUCE,
+        .source = kernel_dir + "deepseek_moe_reduce_scatter_reduction.cpp",
+        .dfb_bindings = std::move(reduce_dfbs),
+        .compile_time_args =
+            {{"my_chip_id", ring_index}, {"ring_size", kRingSize}, {"tile_granularity", kTileGranularity}},
+        .runtime_arg_schema = {.runtime_arg_names = {"start_tiles_read", "start_tiles_to_read", "direction"}},
+        .hw_config = ComputeHardwareConfig{},
     });
-    desc.kernels.push_back(KernelDescriptor{
-        .kernel_source = kernel_dir + "deepseek_moe_reduce_scatter_reduction.cpp",
-        .core_ranges = worker_core_range_set,
-        .compile_time_args = std::move(reduce_ct_args),
-        .config = ComputeConfigDescriptor{},
-    });
+
+    // One writer per direction: each opens one connection, to its own neighbour, and sends its first slice from the
+    // input tensor that starts its walk round the ring.
+    const auto sender_fabric_node_id = mesh_device->get_fabric_node_id(sender_coord);
+    const ttnn::MeshCoordinate neighbour_coords[kNumDirectionsPerLink] = {
+        backward_coord.value(), forward_coord.value()};
+    const uint32_t first_slices[kNumDirectionsPerLink] = {
+        (ring_index + 1) % kRingSize, (ring_index + kRingSize - 1) % kRingSize};
+    std::vector<KernelSpec::TensorBinding> writer_tensors;
+    writer_tensors.reserve(kRingSize + 2);
+    for (uint32_t slice = 0; slice < kRingSize; ++slice) {
+        writer_tensors.push_back(TensorBinding{
+            .tensor_parameter_name = TensorParamName{intermediate_name(slice)},
+            .accessor_name = intermediate_name(slice)});
+    }
+    writer_tensors.push_back(TensorBinding{.tensor_parameter_name = OUTPUT, .accessor_name = "output"});
+    Table<NodeCoord, uint32_t> writer_links[kNumDirectionsPerLink];
+    CoreRangeSet writer_cores[kNumDirectionsPerLink];
+    KernelRunArgs reader_run_args{.kernel = READER};
+    KernelRunArgs reduce_run_args{.kernel = REDUCE};
+    KernelRunArgs writer_run_args[kNumDirectionsPerLink] = {
+        KernelRunArgs{.kernel = WRITERS[kBackward]}, KernelRunArgs{.kernel = WRITERS[kForward]}};
 
     for (uint32_t link = 0; link < clamped_num_links; link++) {
         for (uint32_t direction = 0; direction < kNumDirectionsPerLink; direction++) {
@@ -329,84 +295,115 @@ ProgramDescriptor build_program_descriptor(
             uint32_t start_tiles_to_read = num_pages_per_shard * (worker_id + 1);
             start_tiles_to_read = std::min(start_tiles_to_read, num_pages_per_slice);
 
-            KernelDescriptor::RTArgList reader_rt_args;
-            reader_rt_args.push_back(static_cast<uint32_t>(
-                op_semaphore
-                    .address()));  // smuggled-rta-ok: persistent GlobalSemaphore parked on the WorkloadDescriptor
-            reader_rt_args.push_back(direction);
-            reader_rt_args.push_back(start_tiles_read);
-            reader_rt_args.push_back(start_tiles_to_read);
-            desc.kernels[kReaderKernelIdx].emplace_runtime_args(core, reader_rt_args);
-
-            std::vector<uint32_t> writer_fabric_args = {
-                static_cast<uint32_t>(virtual_core.x),
-                static_cast<uint32_t>(virtual_core.y),
-                static_cast<uint32_t>(op_semaphore.address()),  // smuggled-rta-ok: persistent GlobalSemaphore parked on
-                                                                // the WorkloadDescriptor
-                static_cast<uint32_t>(opposition_direction_virtual_core.x),
-                static_cast<uint32_t>(opposition_direction_virtual_core.y),
-                static_cast<uint32_t>(
-                    pre_op_barrier_semaphore
-                        .address()),  // smuggled-rta-ok: persistent GlobalSemaphore parked on the WorkloadDescriptor
-                direction,
-                start_tiles_read,
-                start_tiles_to_read,
-            };
-
-            const auto sender_fabric_node_id = mesh_device->get_fabric_node_id(sender_coord);
-            std::vector<tt::tt_fabric::FabricNodeId> dst_nodes;
-            dst_nodes.reserve(1);
-            if (direction == 0) {
-                const auto backward_coord_fabric_node_id = mesh_device->get_fabric_node_id(backward_coord.value());
-                dst_nodes.push_back(backward_coord_fabric_node_id);
-            } else {
-                const auto forward_coord_fabric_node_id = mesh_device->get_fabric_node_id(forward_coord.value());
-                dst_nodes.push_back(forward_coord_fabric_node_id);
-            }
-            KernelHandle writer_kernel_handle = kWriterKernelIdx;
-            tt::tt_fabric::append_routing_plane_connection_manager_rt_args<ProgramDescriptor>(
-                *mesh_device,
-                sender_fabric_node_id,
-                dst_nodes,
-                {link},
-                desc,
-                writer_kernel_handle,
+            AddRuntimeArgsForNode(
+                reader_run_args.runtime_arg_values,
                 core,
-                writer_fabric_args);
-
-            KernelDescriptor::RTArgList writer_rt_args;
-            for (uint32_t slice = 0; slice < kRingSize; ++slice) {
-                writer_rt_args.push_back(intermediate_slice_tensors.at(slice).mesh_tensor());
-            }
-            writer_rt_args.push_back(output_tensor.mesh_tensor());
-            writer_rt_args.append(writer_fabric_args);
-            desc.kernels[kWriterKernelIdx].emplace_runtime_args(core, writer_rt_args);
-
-            desc.kernels[kReduceKernelIdx].emplace_runtime_args(
-                core, {start_tiles_read, start_tiles_to_read, direction});
+                {{"direction", direction},
+                 {"start_tiles_read", start_tiles_read},
+                 {"start_tiles_to_read", start_tiles_to_read}});
+            AddRuntimeArgsForNode(
+                writer_run_args[direction].runtime_arg_values,
+                core,
+                {{"op_semaphore_noc0_x", static_cast<uint32_t>(virtual_core.x)},
+                 {"op_semaphore_noc0_y", static_cast<uint32_t>(virtual_core.y)},
+                 {"pre_op_barrier_semaphore_noc0_x", static_cast<uint32_t>(opposition_direction_virtual_core.x)},
+                 {"pre_op_barrier_semaphore_noc0_y", static_cast<uint32_t>(opposition_direction_virtual_core.y)},
+                 {"start_tiles_read", start_tiles_read},
+                 {"start_tiles_to_read", start_tiles_to_read}});
+            AddRuntimeArgsForNode(
+                reduce_run_args.runtime_arg_values,
+                core,
+                {{"start_tiles_read", start_tiles_read},
+                 {"start_tiles_to_read", start_tiles_to_read},
+                 {"direction", direction}});
+            writer_links[direction].emplace(core, link);
+            writer_cores[direction] = writer_cores[direction].merge(CoreRangeSet(CoreRange(core)));
         }
     }
 
-    return desc;
+    for (uint32_t direction = 0; direction < kNumDirectionsPerLink; direction++) {
+        const uint32_t first_slice = first_slices[direction];
+        std::vector<KernelSpec::TensorBinding> tensor_bindings = writer_tensors;
+        tensor_bindings.push_back(TensorBinding{
+            .tensor_parameter_name = TensorParamName{input_name(first_slice)}, .accessor_name = "first_slice"});
+        KernelSpec writer{
+            .unique_id = WRITERS[direction],
+            .source = kernel_dir + "deepseek_moe_reduce_scatter_writer.cpp",
+            .dfb_bindings = {ConsumerOf(COMPUTE_DFB, "compute")},
+            .tensor_bindings = std::move(tensor_bindings),
+            .global_semaphore_bindings =
+                {GlobalSemaphoreBinding{
+                     .global_semaphore_parameter_name = OP_SEMAPHORE, .accessor_name = "op_semaphore"},
+                 GlobalSemaphoreBinding{
+                     .global_semaphore_parameter_name = PRE_OP_BARRIER, .accessor_name = "pre_op_barrier_semaphore"}},
+            .compile_time_args =
+                {{"my_chip_id", ring_index},
+                 {"ring_size", kRingSize},
+                 {"page_size", page_size},
+                 {"tile_granularity", kTileGranularity},
+                 {"direction", direction}},
+            .runtime_arg_schema =
+                {.runtime_arg_names =
+                     {"op_semaphore_noc0_x",
+                      "op_semaphore_noc0_y",
+                      "pre_op_barrier_semaphore_noc0_x",
+                      "pre_op_barrier_semaphore_noc0_y",
+                      "start_tiles_read",
+                      "start_tiles_to_read"}},
+            .hw_config = ttnn::create_writer_datamovement_config(),
+        };
+        writer.advanced_options.fabric_connection_bindings.push_back(
+            tt::tt_metal::experimental::FabricConnectionBinding{
+                .fabric_connections_spec_name = ROUTES[direction], .accessor_name = "route"});
+        spec.kernels.push_back(std::move(writer));
+        spec.advanced_options.fabric_connections.push_back(tt::tt_metal::experimental::FabricConnectionsSpec{
+            .unique_id = ROUTES[direction],
+            .targets = fabric_target(
+                *mesh_device, sender_fabric_node_id, mesh_device->get_fabric_node_id(neighbour_coords[direction])),
+            .links = std::move(writer_links[direction]),
+        });
+        spec.work_units.push_back(WorkUnitSpec{
+            .name = WRITERS[direction].get(),
+            .kernels = {READER, REDUCE, WRITERS[direction]},
+            .target_nodes = writer_cores[direction],
+        });
+    }
+
+    run_args.kernel_run_args = {
+        std::move(reader_run_args),
+        std::move(reduce_run_args),
+        std::move(writer_run_args[kBackward]),
+        std::move(writer_run_args[kForward])};
+
+    return {
+        .range = ttnn::MeshCoordinateRange(sender_coord),
+        .spec = std::move(spec),
+        .run_params = std::move(run_args),
+    };
 }
 
+}  // namespace CMAKE_UNIQUE_NAMESPACE
 }  // namespace
 
 namespace ttnn::experimental::prim {
 
-tt::tt_metal::WorkloadDescriptor DeepseekMoEReduceScatterMeshWorkloadFactory::create_workload_descriptor(
+ttnn::device_operation::MeshWorkloadArtifacts
+DeepseekMoEReduceScatterMeshWorkloadFactory::create_mesh_workload_artifacts(
     const DeepseekMoEReduceScatterParams& operation_attributes,
     const DeepseekMoEReduceScatterInputs& tensor_args,
     std::vector<ttnn::Tensor>& tensor_return_value,
     const ttnn::MeshCoordinateRangeSet& tensor_coords) {
-    tt::tt_metal::WorkloadDescriptor workload_descriptor;
+    using namespace CMAKE_UNIQUE_NAMESPACE;
+    ttnn::device_operation::MeshWorkloadArtifacts artifacts;
 
     auto* mesh_device = tensor_args.input_tensors.at(0).device();
     auto sd_id = mesh_device->get_sub_device_ids().at(0);
     auto available_cores = mesh_device->worker_cores(tt::tt_metal::HalProgrammableCoreType::TENSIX, sd_id);
 
-    auto& sems = workload_descriptor.semaphores;
-    sems.reserve(SemaphoreIndex::count);
+    // The program cache keeps these allocated for the cached workload. Fill the vector before taking references:
+    // growing it moves its elements.
+    auto& sems = artifacts.global_semaphores;
+    sems.reserve(kNumSemaphores);
     // 1 semaphore used for within op synchronizations
     sems.push_back(ttnn::global_semaphore::create_global_semaphore(mesh_device, available_cores, 0));
     // 1 semaphore used for pre op synchronization to ensure intermediate/output tensors are allocated
@@ -415,7 +412,9 @@ tt::tt_metal::WorkloadDescriptor DeepseekMoEReduceScatterMeshWorkloadFactory::cr
     ttsl::SmallVector<tt::tt_metal::SubDeviceId> sub_device_ids = {sd_id};
     tt::tt_metal::distributed::Synchronize(*mesh_device, std::nullopt, sub_device_ids);
 
-    TT_FATAL(tensor_return_value.size() == 9, "deepseek_moe_reduce_scatter returns 8 intermediates and 1 output");
+    TT_FATAL(
+        tensor_return_value.size() == kRingSize + 1,
+        "deepseek_moe_reduce_scatter returns 8 intermediates and 1 output");
     const std::vector<ttnn::Tensor> intermediate_slice_tensors(
         tensor_return_value.begin(), tensor_return_value.end() - 1);
     const ttnn::Tensor& output_tensor = tensor_return_value.back();
@@ -452,31 +451,28 @@ tt::tt_metal::WorkloadDescriptor DeepseekMoEReduceScatterMeshWorkloadFactory::cr
             kRingSize - 1);
         log_debug(tt::LogOp, "Device index for {} is {}", coord, device_index);
 
-        workload_descriptor.programs.push_back(
-            {ttnn::MeshCoordinateRange(coord),
-             build_program_descriptor(
-                 tensor_args.input_tensors,
-                 intermediate_slice_tensors,
-                 output_tensor,
-                 coord,
-                 forward_coordinate,
-                 backward_coordinate,
-                 device_index,
-                 sems[SemaphoreIndex::op],
-                 sems[SemaphoreIndex::pre_op_barrier],
-                 operation_attributes.num_links)});
+        artifacts.programs.push_back(build_program_spec_at(
+            tensor_args.input_tensors,
+            intermediate_slice_tensors,
+            output_tensor,
+            coord,
+            forward_coordinate,
+            backward_coordinate,
+            device_index,
+            sems[kOpSemaphoreIdx],
+            sems[kPreOpBarrierSemaphoreIdx],
+            operation_attributes.num_links));
     }
 
-    return workload_descriptor;
+    return artifacts;
 }
 
-void DeepseekMoEReduceScatterMeshWorkloadFactory::override_runtime_arguments(
-    tt::tt_metal::Program& program,
-    const DeepseekMoEReduceScatterParams&,
+tt::tt_metal::ProgramRunArgs DeepseekMoEReduceScatterMeshWorkloadFactory::override_runtime_arguments(
+    const DeepseekMoEReduceScatterParams& /*operation_attributes*/,
     const DeepseekMoEReduceScatterInputs& tensor_args,
     std::vector<ttnn::Tensor>& tensor_return_value,
-    const std::optional<ttnn::MeshCoordinate>&) {
-    // Input slices may alias. resolve_bindings then returns nothing, and this workload has no rebuild.
+    const ttnn::MeshCoordinateRange& /*range*/) {
+    using namespace CMAKE_UNIQUE_NAMESPACE;
     TT_FATAL(
         tensor_args.input_tensors.size() == kRingSize,
         "deepseek_moe_reduce_scatter expects {} input slices",
@@ -484,53 +480,16 @@ void DeepseekMoEReduceScatterMeshWorkloadFactory::override_runtime_arguments(
     TT_FATAL(
         tensor_return_value.size() == kRingSize + 1,
         "deepseek_moe_reduce_scatter returns 8 intermediates and 1 output");
-
-    uint32_t updated_global_cbs = 0;
-    for (const auto& cb : program.circular_buffers()) {
-        if (!cb->globally_allocated()) {
-            continue;
-        }
-        const auto& indices = cb->buffer_indices();
-        Buffer* buffer = nullptr;
-        for (uint32_t slice = 0; slice < kRingSize; ++slice) {
-            if (indices.contains(static_cast<uint8_t>(tt::CBIndex::c_0 + slice))) {
-                buffer = tensor_args.input_tensors.at(slice).buffer();
-                break;
-            }
-            if (indices.contains(static_cast<uint8_t>(tt::CBIndex::c_8 + slice))) {
-                buffer = tensor_return_value.at(slice).buffer();
-                break;
-            }
-        }
-        TT_FATAL(buffer != nullptr, "deepseek_moe_reduce_scatter: unexpected globally allocated circular buffer");
-        UpdateDynamicCircularBufferAddress(program, cb->id(), *buffer);
-        ++updated_global_cbs;
+    // Tensor args also move the borrowed input and intermediate DFBs.
+    tt::tt_metal::ProgramRunArgs run_args;
+    for (uint32_t slice = 0; slice < kRingSize; ++slice) {
+        run_args.tensor_args.emplace(
+            TensorParamName{input_name(slice)}, tensor_args.input_tensors.at(slice).mesh_tensor());
+        run_args.tensor_args.emplace(
+            TensorParamName{intermediate_name(slice)}, tensor_return_value.at(slice).mesh_tensor());
     }
-    TT_FATAL(
-        updated_global_cbs == kRingSize * 2,
-        "deepseek_moe_reduce_scatter: expected {} globally allocated circular buffers, updated {}",
-        kRingSize * 2,
-        updated_global_cbs);
-
-    auto& writer_runtime_args = GetRuntimeArgs(program, kWriterKernelIdx);
-    for (auto& column : writer_runtime_args) {
-        for (auto& args : column) {
-            if (args.size() <= kWriterOutputArg) {
-                continue;
-            }
-            for (uint32_t slice = 0; slice < kRingSize; ++slice) {
-                TT_FATAL(
-                    tensor_return_value.at(slice).is_allocated(),
-                    "deepseek_moe_reduce_scatter intermediate slice {} must have a buffer",
-                    slice);
-                args[kWriterIntermediateArg0 + slice] =
-                    static_cast<uint32_t>(tensor_return_value.at(slice).mesh_buffer().address());
-            }
-            TT_FATAL(
-                tensor_return_value.back().is_allocated(), "deepseek_moe_reduce_scatter output must have a buffer");
-            args[kWriterOutputArg] = static_cast<uint32_t>(tensor_return_value.back().mesh_buffer().address());
-        }
-    }
+    run_args.tensor_args.emplace(OUTPUT, tensor_return_value.back().mesh_tensor());
+    return run_args;
 }
 
 }  // namespace ttnn::experimental::prim

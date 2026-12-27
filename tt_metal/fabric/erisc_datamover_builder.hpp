@@ -458,6 +458,7 @@ public:
         const FabricEriscDatamoverConfig& config,
         eth_chan_directions direction,
         std::vector<bool>&& sender_channel_injection_flags,
+        bool deadlock_avoidance,
         bool build_in_worker_connection_mode = false,
         bool has_tensix_extension = false,
         std::optional<std::array<std::size_t, builder_config::MAX_NUM_VCS>> actual_sender_channels_per_vc =
@@ -480,6 +481,7 @@ public:
         const FabricNodeId& peer_fabric_node_id,
         const FabricEriscDatamoverConfig& config,
         std::vector<bool>&& sender_channel_injection_flags,
+        bool deadlock_avoidance,
         bool build_in_worker_connection_mode = false,
         eth_chan_directions direction = eth_chan_directions::EAST,
         bool has_tensix_extension = false,
@@ -620,6 +622,8 @@ public:
     std::optional<Vc0TrimFastPathInfo> vc0_trim_fast_path_info_ = std::nullopt;
     // This router's host_rdma sender channel (its VC0 index), as its shape names it (RouterVcShape::host_rdma_channel)
     std::optional<uint32_t> host_rdma_channel_;
+    // FabricContext::router_needs_deadlock_avoidance, as the caller asked it; trimming may still turn it off
+    bool deadlock_avoidance_ = false;
     bool inter_domain_ = false;
     bool on_domain_edge_ = false;
     std::optional<Vc2DomainInputs> vc2_domain_;
