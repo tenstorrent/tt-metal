@@ -1142,6 +1142,8 @@ def run(
 
     def descriptor(name, config, group, runtime):
         flags = defines
+        if wide_mamba and name == "compute" and os.getenv("CASCADE_MAMBA_SOFTPLUS", "0") == "1":
+            flags = [*flags, ("INP_FLOAT32", "1")]
         if name == "writer" and rms_multicast:
             flags = [*flags, ("RMS_MULTICAST", "1")]
         if name in ("writer", "compute") and pack_rms:

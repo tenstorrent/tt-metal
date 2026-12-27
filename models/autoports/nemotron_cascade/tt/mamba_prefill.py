@@ -64,6 +64,9 @@ def run(
     from .mamba import face_bits, face_k
 
     wide = aux[2].dtype == ttnn.float32
+    # FP32 Dst alone does not select the higher degree Blackhole softplus.
+    high_dt = wide and os.getenv("CASCADE_MAMBA_SOFTPLUS", "0") == "1"
+    clip = wide and os.getenv("CASCADE_SCAN_CLIP", "0") == "1"
     bits = face_bits() if wide else 0
     grids = int(os.getenv("CASCADE_SCAN_FACE", "0")) if wide else 0
     fast = int(os.getenv("CASCADE_SCAN_FAST", "0")) if grids else 0
@@ -248,6 +251,8 @@ def run(
                 + ([("SCAN_ROW_OFFSET", "1")] if name == "reader" and packed_start is not None else [])
                 + ([("MAMBA_WIDE", "1")] if wide else [])
                 + ([("SCAN_FACE", str(grids))] if grids else [])
+                + ([("SCAN_CLIP", "1")] if clip and grids and name == "compute" else [])
+                + ([("INP_FLOAT32", "1")] if high_dt and name == "compute" else [])
                 + ([("SCAN_FAST", str(fast))] if fast else [])
                 + ([("SCAN_PAIRED_BITS", str(paired))] if paired else [])
                 + ([("SCAN_STATE_BITS", str(state_bits))] if state_bits else [])

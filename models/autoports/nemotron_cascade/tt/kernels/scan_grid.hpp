@@ -48,6 +48,13 @@ __attribute__((noinline, noclone)) void scan_grid_face() {
         TTI_SFPSETCC(0, 5, 0, sfpi::SFPSETCC_MOD1_LREG_EQ0);
         TTI_SFPMOV(0, 1, 0, 0);
         TTI_SFPENCC(3, 0, 0, 10);
+#ifdef SCAN_CLIP
+        if constexpr (bits == 5) {
+            TTI_SFPLOADI(4, sfpi::SFPLOADI_MOD0_FLOATB, 0x3ffc);  // 2 - 1/32
+            TTI_SFPMOV(0, 0, 6, 0);
+            TTI_SFPSETEXP(0, 4, 6, sfpi::SFPSETEXP_MOD1_CPY);
+        }
+#endif
         TTI_SFPSETEXP(0, 7, 0, sfpi::SFPSETEXP_MOD1_CPY);
         TTI_SFPDIVP2(23 - bits, 0, 0, sfpi::SFPSDIVP2_MOD1_ADD);
         // Keep the two binary32 additions distinct to match the
@@ -57,6 +64,20 @@ __attribute__((noinline, noclone)) void scan_grid_face() {
         TTI_SFPADD(one, 0, 1, 1, 1);
         TTI_SFPADD(one, 2, 0, 4, 0);
         TTI_SFPADD(one, 0, 4, 0, 1);
+#ifdef SCAN_CLIP
+        if constexpr (bits == 5) {
+            // L6 holds the largest permitted high magnitude. Keep
+            // max(high, -limit) then min(high, limit) for both outputs.
+            constexpr auto max_op = sfpi::SFPSWAP_MOD1_VEC_MIN_MAX;
+            TTI_SFPMOV(0, 6, 4, 1);
+            TTI_SFPSWAP(0, 1, 4, max_op);
+            TTI_SFPMOV(0, 6, 4, 1);
+            TTI_SFPSWAP(0, 0, 4, max_op);
+            TTI_SFPMOV(0, 6, 4, 0);
+            TTI_SFPSWAP(0, 4, 1, max_op);
+            TTI_SFPSWAP(0, 6, 0, max_op);
+        }
+#endif
         TTI_SFPSTORE(1, format, ADDR_MOD_7, 0);
         TTI_SFPSTORE(0, format, ADDR_MOD_7, 2);
         TTI_SFPADD(one, 1, 3, 1, 1);

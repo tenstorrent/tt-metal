@@ -76,7 +76,13 @@ __attribute__((noinline, noclone)) void carry_column_grid() {
         const sfpi::vFloat x = sfpi::dst_reg[0];
         const sfpi::vFloat peak = sfpi::dst_reg[32];
         const sfpi::vFloat offset = sfpi::addexp(sfpi::copyexp(sfpi::vFloat(1.5f), peak), 23 - bits);
-        const sfpi::vFloat high = (x + offset) - offset;
+        sfpi::vFloat high = (x + offset) - offset;
+#ifdef SCAN_CLIP
+        if constexpr (bits == 5) {
+            const sfpi::vFloat limit = sfpi::copyexp(sfpi::vFloat(1.96875f), peak);
+            high = sfpi::min(limit, sfpi::max(-limit, high));
+        }
+#endif
         sfpi::dst_reg[0] = high;
         sfpi::dst_reg[32] = x - high;
         sfpi::dst_reg++;

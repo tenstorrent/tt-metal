@@ -48,8 +48,18 @@ inline void split_face_row() {
         // A binary32 add with this offset rounds to the nearest
         // 2^(peak_exponent - FACE_SPLIT_BITS) on both sides of zero.
         const sfpi::vFloat offset = sfpi::addexp(sfpi::copyexp(sfpi::vFloat(1.5f), peak), 23 - fraction);
-        const sfpi::vFloat p = (a + offset) - offset;
-        const sfpi::vFloat q = (b + offset) - offset;
+        sfpi::vFloat p = (a + offset) - offset;
+        sfpi::vFloat q = (b + offset) - offset;
+#ifdef SCAN_CLIP
+        // A pair of five-bit grids fits the ten aligned product bits
+        // provided neither term rounds up across an exponent boundary.
+        // Limit only the high part, then form the low residual as usual.
+        if constexpr (fraction == 5) {
+            const sfpi::vFloat limit = sfpi::copyexp(sfpi::vFloat(1.96875f), peak);
+            p = sfpi::min(limit, sfpi::max(-limit, p));
+            q = sfpi::min(limit, sfpi::max(-limit, q));
+        }
+#endif
         sfpi::dst_reg[0] = p;
         sfpi::dst_reg[1] = q;
         sfpi::dst_reg[32 * low_tiles] = a - p;
