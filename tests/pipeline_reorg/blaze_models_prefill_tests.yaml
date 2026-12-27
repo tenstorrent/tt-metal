@@ -1790,6 +1790,34 @@
   sp_config: sc1
 
 
+- name: "(Mistral-5-Flash-422B) FFN, residual, KDA exchange and MoE accuracy 4x4"
+  cmd: |
+    mpirun --bind-to none --pernode --tag-output bash -lc '
+      set -eo pipefail
+      export OMP_NUM_THREADS=8 MKL_NUM_THREADS=8
+      T=models/demos/deepseek_v3_d_p/tests
+      $T/run_4x4_stage_tests.sh --half top -- \
+        $T/pcc/test_ffn.py::test_ffn_packed_prefix_matches_full \
+        $T/pcc/test_rmsnorm.py::test_flash_wide_norm_staging \
+        $T/kda/components/test_qkv_convolution_exchange.py::test_qkv_convolution_exchange_matches_single_sequence \
+        $T/moe_block/test_moe_block_models.py::test_moe_block_accuracy \
+        -k "4x4 and flash and not checkpoint" --tb=short -rs -q | tee /tmp/flash_blocks.out
+      grep -qE "(^|[^0-9])7 passed" /tmp/flash_blocks.out && ! grep -qE "[0-9]+ (skipped|failed|errors?)" /tmp/flash_blocks.out
+    '
+  test_type: mistral_5_flash_blocks
+  test_tags: [mistral_5_flash, kda, moe]
+  test_group: module
+  skus:
+    bh_sc1:
+      timeout: 15
+      tier: 2
+      release_ready: false
+  owner_id: U085GDCAZTN # Pavle Josipovic
+  team: models
+  budget_type: demo
+  sp_config: sc1
+
+
 # Mistral Large 4 on one Galaxy, 35 + 37 layers. Each job can start with a cold 593 GB
 # weight cache on Weka. Only the 1M job uses the 14 kW performance baselines.
 - name: "(Mistral-Large-4) disaggregated prefill 2x[4,4] KV accuracy 7.5k@2.5k, batch 1, SC1"

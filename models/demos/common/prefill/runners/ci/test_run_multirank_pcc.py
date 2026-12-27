@@ -347,6 +347,8 @@ class MultirankPccHarnessTests(unittest.TestCase):
             "glm54_mtp_kv_share.json",
             "glm54_mtp_kv_share_media.json",
             "mistral_large_4_4x4.json",
+            "mistral_5_flash_4x4.json",
+            "mistral_5_flash_4x4_packed.json",
         ):
             shutil.copyfile(REPO / MANIFESTS / name, manifest_dir / name)
         kv_bars = metal / KV_BARS
@@ -371,6 +373,9 @@ class MultirankPccHarnessTests(unittest.TestCase):
             (cache / "glm_5_3_bh_16dev" / "4x4" / "layer_0.tensorbin").touch()
             (cache / "mistral_large_4_bh_16dev/4x4").mkdir(parents=True)
             (cache / "mistral_large_4_bh_16dev/4x4/layer_0.tensorbin").touch()
+            flash = cache / "mistral_5_flash/4x4_sp0"
+            flash.mkdir(parents=True)
+            (flash / "layer_0.tensorbin").touch()
         golden = root / "golden"
         golden.mkdir()
         harness = metal / "run_multirank_pcc.sh"
@@ -435,6 +440,33 @@ class MultirankPccHarnessTests(unittest.TestCase):
         matches = [record for record in records if record["kind"] == kind]
         self.assertEqual(len(matches), 1, (kind, records))
         return matches[0]
+
+    def test_flash_4x4_prefix_and_perf(self):
+        for config in ("sc1_4x4", "sc1_4x4_perf"):
+            perf = config.endswith("_perf")
+            for packed in (False, True):
+                with self.subTest(config=config, packed=packed):
+                    result, records = self.run_harness(
+                        "mistral_5_flash",
+                        config=config,
+                        hosts=self.SC4_HOSTS[:1],
+                        args=("--variant", "packed") if packed else (),
+                        extra_env={"TEST_TPS": "1000" if perf else "", "TEST_READY_RANKS": "2"},
+                    )
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    runner = self.one_record(records, "runner")["env"]
+                    producer = self.one_record(records, "producer")["env"]
+                    suffix = "_packed" if packed else ""
+                    self.assertTrue(runner["PREFILL_MANIFEST"].endswith(f"/mistral_5_flash_4x4{suffix}.json"))
+                    self.assertEqual(producer["PREFILL_PRODUCER_MANIFEST"], runner["PREFILL_MANIFEST"])
+                    self.assertEqual((runner["PREFILL_MAX_SEQ_LEN"], runner["PREFILL_NUM_USERS"]), ("1064960", "64"))
+                    self.assertEqual(producer["PREFILL_PRODUCER_CHUNKS"], "408" if perf else "3")
+                    self.assertEqual(producer["PREFILL_PRODUCER_CHECK_PCC"], "0" if perf else "1")
+                    if perf:
+                        self.assertEqual(runner["PREFILL_CHECK_OUTPUT_FINITE"], "1")
+                    else:
+                        self.assertNotIn("PREFILL_PCC_GOLDEN_LEN", producer)
+                        self.assertEqual(producer["PREFILL_STANDALONE_CHUNKED_PCC"], "0.99")
 
     def test_ml4_gates_every_layers_kv_error_bars_and_no_other_leg_sets_them(self):
         result, records = self.run_harness("mistral_large_4", config="sc1_4x4", hosts=self.SC4_HOSTS[:1])

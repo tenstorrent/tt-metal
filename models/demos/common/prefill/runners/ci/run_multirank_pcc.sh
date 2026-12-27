@@ -22,12 +22,12 @@ RUN_NAME="${MODEL}${VARIANT}"
 # configs keep the one-stage-per-galaxy layout for hand comparisons; K3.1's sc4_rr runs its sc4 stages on the
 # [RING,RING] carve. GLM-5.3's sc4 and sc1 are 8x4 stages; its _4x4 configs run 4x4 stages, two per galaxy, and its
 # _rr configs [RING,RING] 4x4 stages. GLM-5.4's production placement is sc4: one 8x4 stage per galaxy, four of them.
-# Its sc1 runs all 106 layer passes on one 8x4 stage, one rank; sc1_media runs it on a 10k prompt with images.
-# Mistral-Large-4 runs only as two 4x4 stages on one galaxy (its manifest: cut 35): sc1_4x4 checks its KV accuracy,
-# sc1_4x4_perf times a 1M request.
+# Its sc1 runs all 106 layer passes on one 8x4 stage, one rank. sc1_media uses a 10k prompt with images.
+# Both Mistral models use two 4x4 stages on one Galaxy, cut at layer 35 for Large 4 and 26 for 5 Flash.
+# sc1_4x4 checks state and sc1_4x4_perf times a 1M request.
 case "${MODEL}" in
   gptoss120b|minimax_m3) MODEL_CONFIGS="sc1" ;;
-  mistral_large_4)     MODEL_CONFIGS="sc1_4x4 sc1_4x4_perf" ;;
+  mistral_large_4|mistral_5_flash) MODEL_CONFIGS="sc1_4x4 sc1_4x4_perf" ;;
   kimi_k3)             MODEL_CONFIGS="sc4 sc1 sc4_8x4 sc1_8x4" ;;
   kimi_k3_1)           MODEL_CONFIGS="sc4 sc1 sc4_8x4 sc1_8x4 sc4_rr" ;;
   glm53)               MODEL_CONFIGS="sc4 sc1 sc4_4x4 sc1_4x4 sc4_rr sc1_rr" ;;
@@ -156,8 +156,8 @@ VARIANT_MAX_SEQ_LEN=""
 MTP=0
 # The manifest that holds a 4x4 run's stage layout when it is not the run's own (GLM-5.3's MTP variants).
 LAYOUT_MANIFEST=""
-# 1 when the model's golden is a tail window of a longer request, which rejects a PREFILL_PCC_GOLDEN_LEN cap.
-TAIL_GOLDEN=0
+# Tail windows and exact recurrent snapshots reject a PREFILL_PCC_GOLDEN_LEN cap.
+EXACT_GOLDEN=0
 DFLASH=0
 # sc1 runs a single galaxy, so both of these exist to shrink the sc4 model down to what one fits.
 SC1_MAX_SEQ_LEN=""
@@ -170,6 +170,25 @@ SC1_REQUEST_LEN=""
 # every rank's layer acks into CHUNK_RETIRE lines (PREFILL_PRODUCER_DRAIN_ACKS), and the PCC gate is skipped.
 PERF_ONLY=0
 READY_RANKS=0
+
+# Both Mistrals use the same single-Galaxy setup and 1M timing probes. The checkpoint, reference and
+# cache paths come from the model. The adapter restricts the layer split in its manifest.
+mistral_4x4() {
+  export PIPELINE_DIR="${PREFILL_SUMMARIES/prefill_summaries/${MODEL}_prefill_runner_kv}"
+  CHUNK_SIZE=$(manifest_env PREFILL_CHUNK_SIZE)
+  SC1_NUM_USERS=${PREFILL_NUM_USERS:-$(manifest_env PREFILL_NUM_USERS)}
+  PP_4X4_HOSTS=1
+  PP_RANKS=2
+  if [ "${CONFIG}" = sc1_4x4_perf ]; then
+    EVIDENCE_DIR="${PREFILL_SUMMARIES}/pcc/${RUN_NAME}_${CONFIG}"
+    PERF_ONLY=1
+    READY_RANKS=${PP_RANKS}
+    REQUIRE_TPS="${PREFILL_REQUIRE_TPS:-1}"
+    REQUEST_LEN=1044480
+  else
+    REQUEST_LEN=7680
+  fi
+}
 
 case "${MODEL}" in
   gptoss120b)
@@ -191,7 +210,7 @@ case "${MODEL}" in
     PCC_THRESHOLD=0.82
     PRODUCER_ENV="export PREFILL_TRACE_DIR=/mnt/weka/model-cache/scratch/zai-org/GLM-5.3-Cache/golden_traces/glm53-1020k-last5120;"
     REQUEST_LEN=1044480
-    TAIL_GOLDEN=1
+    EXACT_GOLDEN=1
     if [ "${VARIANT#_mtp}" != "${VARIANT}" ]; then
       MTP=1
       MANIFEST="${MANIFEST_DIR}/glm53${VARIANT}.json"
@@ -415,23 +434,35 @@ mrope [5120, 10240) offset -360 grids [(4864, 16, 32), (6144, 24, 25)]"
     # returns before reading the metrics, and a leg that measured nothing would pass green.
     REQUIRE_TPS="${PREFILL_REQUIRE_TPS:-1}"
     ;;
+  mistral_5_flash)
+    # One Galaxy, two 4x4 stages. Resolve native weights and captures on the host like the cache.
+    case "${VARIANT}" in ""|_packed) ;; *) echo "${MODEL} has no ${VARIANT#_} variant" >&2; exit 2 ;; esac
+    MANIFEST="${MANIFEST_DIR}/${MODEL}_4x4${VARIANT}.json"
+    mistral_4x4
+    PP_CACHE_DIR="${PREFILL_TTNN_CACHE:?set PREFILL_TTNN_CACHE to the prebuilt cache root}/${MODEL}/4x4_sp0"
+    FLASH_CHECKPOINT="${PREFILL_HF_MODEL:-${M5_CHECKPOINT:?set PREFILL_HF_MODEL or M5_CHECKPOINT}}"
+    PRODUCER_ENV="export PREFILL_HF_MODEL=$(printf %q "${FLASH_CHECKPOINT}");"
+    RUNNER_ENV="${PRODUCER_ENV} export PREFILL_TTNN_CACHE=$(printf %q "${PREFILL_TTNN_CACHE}");"
+    PRODUCER_ENV+=" export PREFILL_TRACE_DIR=$(printf %q "${PREFILL_TRACE_DIR:?set PREFILL_TRACE_DIR to the Flash recording}");"
+    EXACT_GOLDEN=1
+    if [ "${PERF_ONLY}" = 0 ]; then
+      # The GDP state is valid only at the recorded prefix. Match this length with PREFILL_REQUEST_LEN.
+      PCC_THRESHOLD=0.99
+      WARMUP_CHUNKS=0
+    fi
+    ;;
   mistral_large_4)
     # All 72 layers as two 4x4 stages, one per tray half of one galaxy (the only binding the adapter accepts), bound
     # by tt-run discovery as GLM-5.3's sc1_4x4. mistral_large_4_4x4.json holds the layout: SP=4 on mesh axis 0,
     # 2560-token chunks, five slots, and the cut, layers [0, 35) and [35, 72) (its PREFILL_PP_LAYER_COUNTS, the only split
     # the adapter accepts). The golden is the adapter's prefill_trace_default, the serving
     # capture whose 8192-token prompt the producer pushes; three whole chunks of it are pushed and PCC'd.
-    export PIPELINE_DIR="${PREFILL_SUMMARIES/prefill_summaries/mistral_large_4_prefill_runner_kv}"
     MANIFEST="${MANIFEST_DIR}/mistral_large_4_4x4.json"
+    mistral_4x4
     # Five slots were measured with scaled FP8 only. Keep the BF16 fallback at one unless explicitly overridden.
     if [ "${PREFILL_SCALED_FP8_KV_CACHE:-1}" = 0 ]; then
       SC1_NUM_USERS=${PREFILL_NUM_USERS:-1}
-    else
-      SC1_NUM_USERS=${PREFILL_NUM_USERS:-$(manifest_env PREFILL_NUM_USERS)}
     fi
-    CHUNK_SIZE=$(manifest_env PREFILL_CHUNK_SIZE)
-    PP_4X4_HOSTS=1
-    PP_RANKS=2
     ML4_CACHE="${PREFILL_TTNN_CACHE:-/mnt/weka/model-cache/scratch/mistralai/Mistral-Large-4-Cache/prefill}"
     PP_CACHE_DIR="${ML4_CACHE}/mistral_large_4_bh_16dev/4x4"
     RUNNER_ENV="export PREFILL_TTNN_CACHE='${ML4_CACHE}';"
@@ -443,12 +474,7 @@ mrope [5120, 10240) offset -360 grids [(4864, 16, 32), (6144, 24, 25)]"
       # its token ids. Its evidence goes to its own directory, so the accuracy launch's in the same job is kept.
       # The 14 kW targets use the @1020k measurements from CI run 49318010048, job 151866344558
       # (408 x 2560 tokens, 35 + 37 layers, auto overlap, full-layer dispatch from 163840).
-      EVIDENCE_DIR="${PREFILL_SUMMARIES}/pcc/${RUN_NAME}_${CONFIG}"
-      PERF_ONLY=1
-      READY_RANKS=2
-      REQUIRE_TPS="${PREFILL_REQUIRE_TPS:-1}"
       PRODUCER_ENV="export PREFILL_TRACE_DIR=/mnt/weka/model-cache/scratch/mistralai/Mistral-Large-4-Cache/golden_traces/ml4-glm53-1m-text-perf;"
-      REQUEST_LEN=1044480
     else
       # Min KVPE PCC (one 130 W Galaxy, 2026-12-10): 0.9943 on rank 0 and 0.9804 on rank 1 (layer 66's nope half; error
       # grows with depth); two runs on another 130 W Galaxy (2026-12-09, at a split whose per-layer KV is bit-identical)
@@ -458,8 +484,6 @@ mrope [5120, 10240) offset -360 grids [(4864, 16, 32), (6144, 24, 25)]"
       # PCC cannot see a scale error, and one floor for all 72 layers is set by the deepest: each layer's halves are also
       # held to their own PCC and NRMSE, measured on clean runs of this leg.
       KV_ERROR_BARS="${TT_METAL_HOME}/models/demos/common/prefill/runners/ci/kv_error_bars/mistral_large_4_sc1_4x4.json"
-      # Three whole 2560-token chunks of the golden's 8192 rows: the request and the PCC compare window.
-      REQUEST_LEN=7680
     fi
     # The bf16 row-major KV fallback, PREFILL_SCALED_FP8_KV_CACHE=0 (forwarded to every rank below): supported, not
     # validated. No CI leg runs it and no bars are committed; a host test keeps the switch working (the KV table
@@ -486,15 +510,15 @@ if [ -n "${VARIANT}" ]; then
     { echo "${MODEL} has no ${VARIANT#_} variant" >&2; exit 2; }
   [ -f "${MANIFEST}" ] || { echo "no manifest for ${RUN_NAME} at ${MANIFEST}" >&2; exit 2; }
   export PIPELINE_DIR="${PIPELINE_DIR}${VARIANT}"
-  # A windowed (tail) golden rejects a length cap, so a model whose golden is the 1M tail (GLM-5.3, every variant)
-  # takes none.
-  [ "${TAIL_GOLDEN}" = 1 ] || PRODUCER_ENV+=" export PREFILL_PCC_GOLDEN_LEN=${GOLDEN_LEN};"
+  # A tail window or a recurrent snapshot is valid only at the recorded prefix.
+  [ "${EXACT_GOLDEN}" = 1 ] || PRODUCER_ENV+=" export PREFILL_PCC_GOLDEN_LEN=${GOLDEN_LEN};"
   PRODUCER_ENV+=" export PREFILL_PRODUCER_MAX_REQUESTS=1; export PREFILL_PRODUCER_MULTI_TURN_PROB=0;"
   EXPECTED_TPS=""
-  # Every variant is gated on its own baseline (perf_baselines.json <model>/<config><variant>, e.g. sc1_packed or
-  # sc4_rr_mtp_kv_share), and must measure something even before it has one.
+  # Key packed runs separately. Require throughput on performance legs, even during calibration.
   PERF_CONFIG="${CONFIG}${VARIANT}"
-  REQUIRE_TPS=1
+  if [ "${MODEL}/${CONFIG}" != mistral_5_flash/sc1_4x4 ]; then
+    REQUIRE_TPS=1
+  fi
 fi
 # Kimi-K3's, Kimi-K3.1's, GLM-5.3's legs, GLM-5.4's sc4 leg and Mistral-Large-4's perf leg are perf legs: one with no
 # baseline fails (after reporting what it measured, so the baseline can be taken from that run) rather than pass ungated.
@@ -748,7 +772,7 @@ if [ "${PP_4X4_HOSTS}" -ne 0 ]; then
   LAYOUT_SOURCE="${LAYOUT_MANIFEST:-${MANIFEST}}"
   [ "$(MANIFEST="${LAYOUT_SOURCE}" manifest_env PREFILL_SP)" = 4 ] || { echo "${LAYOUT_SOURCE} does not set the 4x4 stage's PREFILL_SP to 4" >&2; exit 2; }
   # The CI controller mounts no Weka: each host resolves and checks the cache it will read.
-  CACHE_PROBE="d='${PP_CACHE_DIR}';"
+  CACHE_PROBE="d=$(printf %q "${PP_CACHE_DIR}");"
   if [ -n "${PP_CACHE_CHECKPOINT}" ]; then
     CACHE_PROBE="d='${PP_CACHE_DIR}'/\$(cd '${TT_METAL_HOME}' && PYTHONPATH='${TT_METAL_HOME}' python3 -m models.demos.deepseek_v3_d_p.tt.kimi_k3.cache_layout '${PP_CACHE_CHECKPOINT}' 4 4 1) || \
       { echo \"\$(hostname): no ${MODEL} checkpoint index at ${PP_CACHE_CHECKPOINT} to key its weight cache by (set PREFILL_HF_MODEL)\" >&2; exit 1; };"

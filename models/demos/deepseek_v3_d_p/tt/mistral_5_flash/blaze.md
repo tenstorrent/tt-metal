@@ -34,6 +34,24 @@ and exports on private storage.
   request IDs, valid lengths, acknowledgment order and clean shutdown. No cancelled
   request may complete. Compare returned bytes and the first decoded continuation.
 
+## Shared launcher
+
+Use [run_multirank_pcc.sh](../../../common/prefill/runners/ci/run_multirank_pcc.sh)
+on one Galaxy with the standard Blaze hostfile and summary directory. Set
+`PREFILL_HF_MODEL` or `M5_CHECKPOINT` to the native checkpoint and
+`PREFILL_TTNN_CACHE` to a populated cache root. Set `PREFILL_TRACE_DIR` on the launcher
+to a recording available on the host.
+
+| Configuration | Recording | Check |
+| --- | --- | --- |
+| `sc1_4x4` | 7,680-token Flash reference, or the exact whole-chunk prefix set by `PREFILL_REQUEST_LEN` | All four state types on both ranks. Each must reach PCC 0.99 and NRMSE at most 0.10. |
+| `sc1_4x4_perf` | Flash token IDs for 1,044,480 tokens | One request. Drain layer acknowledgements, require a throughput measurement and check finite outputs. |
+
+Pass `mistral_5_flash` and the configuration as the two arguments. Append
+`--variant packed` for F4. The performance run uses the Mistral Large 4 probes.
+It has no calibrated Flash baseline yet. The shared block suite runs without
+a checkpoint and does not establish an end-to-end rate.
+
 ## Local two-rank checks
 
 Exercise the two 4×4 stages at both widths. Each transfer checks the three residual
