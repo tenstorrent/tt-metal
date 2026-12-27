@@ -1,26 +1,14 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""flat_gather: lay the flat routed experts' weights (ttnn.experimental.moe_block.flat_routed_expert's bank layout) out
-ON THE DEVICE from expert matrices already in DRAM as bfp tiles (TtMoe's routed-expert ttnn cache): no host dequantize /
-pack / requantize (~4 min a Kimi-K3 layer of 896 experts that way).
+"""Pack routed expert weights on device from BFP tiles in DRAM.
 
-  flat_face_map(H, I, E, lay)  host, once per layout: for every page (tile) of each laid-out tensor (w_gu, w_d - the
-      width-sharded DRAM tensors of flat_routed_expert_weights.bank_sharded, page = row-major tile index t * banks + b)
-      and each of its 4 faces (16 x 16), the source face it holds: ((s * NT + tile) * 4 + face), or -1 (padding: zeros).
-      Sources s = e * 3 + m (local expert e; m 0 Wg [H, I], 1 Wu [H, I], 2 Wd [I, H]), tile = the source's row-major
-      tile index, NT its tiles. Derived by running the C++ op's own weight prep (flat_routed_expert_weights.
-      flat_weight_regions + bank_host_tensor) on index tensors of one value a face (test_flat_routed_expert_host.py
-      checks that the prep moves whole faces, in order).
-  gather(mesh, srcs, face_map, dst, pages=None)  device: one data-movement program a chip (the same everywhere) - each
-      dest page: the source tiles its faces come from read into L1, the faces copied (a bfp face: its 16 shared exponent
-      bytes and its mantissa bytes), the page written. srcs: the NS source tensors in s order, DRAM interleaved, the
-      dst's dtype. pages: the dest page of each face_map row (default: row i is page i) - a subset of the pages.
-  gather_batches(face_map, NT, E, per)  host: the face map split by local expert, `per` experts a batch: per batch
-      (e0, e1, pages, sub map with sources renumbered from 3 e0) - so a layer's sources go to DRAM a batch at a time
-      (the whole layer's sources next to its laid-out dest needed one layer's routed weights twice in DRAM).
+The host maps each destination page to four source faces using the flat expert
+weight layout. A face ID is ((source * tiles_per_matrix + tile) * 4 + face).
+A negative ID zero-fills that face. Sources are ordered per expert as up and
+down for two-matrix plans, or gate, up and down for gated plans.
 
-TODO: this becomes part of the C++ flat op's weight prep (a "from bfp DRAM sources" path of the flat expert's weight
-preparation); it is a generic_op program here only to run the real models now.
+Each gather copies the exponent and mantissa bytes together. Batching by local
+expert bounds the extra DRAM needed alongside the packed weights.
 """
 
 from __future__ import annotations
@@ -135,43 +123,48 @@ void kernel_main() {
 _BFP = {ttnn.bfloat4_b: (576, 16, 128), ttnn.bfloat8_b: (1088, 16, 256)}
 
 
-def _face_ids(s: int, NT: int, R: int, C: int) -> torch.Tensor:
-    """Source s's [R, C] as one index a 16 x 16 face, [R / 16, C / 16]: 1 + (s NT + tile) 4 + face (int32)."""
-    r = torch.arange(R // 16, dtype=torch.int32).view(-1, 1)
-    c = torch.arange(C // 16, dtype=torch.int32).view(1, -1)
-    tile = (r // 2) * (C // 32) + (c // 2)
-    return 1 + (s * NT + tile) * 4 + (r % 2) * 2 + (c % 2)
-
-
 def _pages(regions: list, banks: int) -> torch.Tensor:
-    """bank_host_tensor's host matrix of one device's regions -> [pages, tile, tile] (page t banks + b; tile: 32, or 2
-    for regions of one value a face)."""
-    host, tile = flat_weights_module().bank_host_tensor(regions, banks), regions[0].shape[-1]
-    return host.view(-1, tile, banks, tile).permute(0, 2, 1, 3).reshape(-1, tile, tile)
+    """Bank-major host matrix to pages interleaved by bank, for weights or face IDs."""
+    tile = regions[0].shape[-1]
+    host = flat_weights_module().bank_host_tensor(regions, banks)
+    return host.view(-1, tile, banks, tile).transpose(1, 2).reshape(-1, tile, tile)
 
 
 def flat_face_map(H: int, I: int, E: int, lay: dict) -> dict:
-    """{"w_gu" / "w_d": int32 [pages, 4]} - each dest page's 4 faces' sources (module docstring)."""
-    NT = (H // 32) * (I // 32)
-    assert E * 3 * NT * 4 + 1 < 2**31, "index values past int32"
-    W_l = [
-        (_face_ids(3 * e, NT, H, I), _face_ids(3 * e + 1, NT, H, I), _face_ids(3 * e + 2, NT, I, H)) for e in range(E)
+    """Map each destination tile's four faces to source faces, with -1 for zero padding."""
+    stride = 2 if lay.get("nongated") else 3
+    assert H % 32 == I % 32 == 0
+    count = (H // 32) * (I // 32) * 4
+    assert E * stride * count < 2**31, "face IDs past int32"
+
+    def source(s, rows, cols):
+        # Number faces in tile order, then arrange them in matrix order for the packer.
+        # One-based IDs leave zero available for bank and region padding.
+        ids = torch.arange(1 + s * count, 1 + (s + 1) * count, dtype=torch.int32)
+        return ids.view(rows // 32, cols // 32, 2, 2).transpose(1, 2).reshape(rows // 16, cols // 16)
+
+    weights = [
+        tuple(source(s + i, H, I) for i in range(stride - 1)) + (source(s + stride - 1, I, H),)
+        for s in range(0, E * stride, stride)
     ]
-    regions = flat_weights_module().flat_weight_regions(W_l, lay, tile=2)
-    # (a page's 2 x 2 values: its faces 0 .. 3; padding: 0 -> -1)
-    return {n: _pages(r, lay["dram_banks"]).reshape(-1, 4) - 1 for n, r in zip(("w_gu", "w_d"), regions)}
+    regions = flat_weights_module().flat_weight_regions(weights, lay, tile=2)
+    return {
+        name: _pages(regs, lay["dram_banks"]).reshape(-1, 4) - 1
+        for name, regs in zip(("w_gu", "w_d"), regions, strict=True)
+    }
 
 
-def gather_batches(face_map: dict, NT: int, E: int, per: int) -> list:
+def gather_batches(face_map: dict, NT: int, E: int, per: int, *, nongated: bool = False) -> list:
     """flat_face_map's {name: [pages, 4]} split into batches of `per` local experts: [(e0, e1, {name: (pages int32 [n],
     sub map int32 [n, 4])})], a page in the batch of the expert its faces come from (a page's faces all come from one
-    expert's gate / up / down; all-padding pages go with the first batch), its sources renumbered s - 3 e0."""
+    expert's matrices; all-padding pages go with the first batch), with sources relative to its first expert."""
+    stride = 2 if nongated else 3
     per = max(1, min(per, E))
     out = [(e0, min(E, e0 + per), {}) for e0 in range(0, E, per)]
     for name, fm in face_map.items():
         fm = fm.to(torch.int64)
         pad = fm < 0
-        expert = torch.where(pad, torch.full_like(fm, -1), (fm >> 2) // NT // 3)  # [pages, 4]
+        expert = torch.where(pad, torch.full_like(fm, -1), (fm >> 2) // NT // stride)  # [pages, 4]
         hi = expert.max(dim=1).values
         lo = torch.where(pad, torch.full_like(fm, E), expert).min(dim=1).values
         mixed = (hi >= 0) & (lo != hi)
@@ -180,7 +173,7 @@ def gather_batches(face_map: dict, NT: int, E: int, per: int) -> list:
         for b, (e0, _, sub) in enumerate(out):
             rows = torch.nonzero(page_batch == b).flatten()
             m = fm[rows]
-            m = torch.where(m < 0, m, m - 3 * e0 * NT * 4)
+            m = torch.where(m < 0, m, m - stride * e0 * NT * 4)
             sub[name] = (rows.to(torch.int32), m.to(torch.int32))
     for name, fm in face_map.items():
         assert sum(int(s[name][0].numel()) for _, _, s in out) == fm.shape[0], f"{name}: batches miss pages"

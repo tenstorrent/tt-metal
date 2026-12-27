@@ -391,6 +391,7 @@ FlatProgramHandles add_flat_routed_expert_program(
     options["gate_up_w_start"] = p.gate_up_k_blocks >= kStartCapMinBlocks ? kStartCapSlots : 0u;
     // the h exchange: the gate/up cores' slices into the down chain heads' buffers (one gather semaphore a buffer), go
     options["gate_up_core_count"] = ngu;
+    options["nongated"] = p.nongated;
     options["gate_up_tile_pairs"] = NP;
     options["h_buffers"] = p.down_h_buffers;
     options["h_gather_sem_0"] = GATH;
@@ -649,16 +650,14 @@ FlatProgramHandles add_flat_routed_expert_program(
                     {"x_forward_depth_shallow", X_FWD_SHALLOW},
                     {"x_forward_deep_row_tiles", X_FWD_DEEP_ROW_TILES}}));
         TT_FATAL(
-            !p.half_width_gate_up || cfg.activation <= 3,
+            !p.half_width_gate_up || !p.nongated,
             "flat_routed_expert: half-width gate / up tiles take SiLU / SwiGLU-OAI / SiTU / clamped SiLU GLU only");
         // (column passes run in a half-sync DST)
         const auto kc =
             cp("gate_up_compute.cpp", p.gate_up_cores, options, true, p.gate_up_full_sync && !p.gate_up_col_pass_units);
-        // (the activation: its kind and its constants - the defaults the code stands for, routed_activation_code - as
-        // named compile-time args, common/kernels/expert_activation.hpp)
         auto& activation_args = program.kernels[kc].named_compile_time_args;
-        activation_args.emplace_back(kExpertActivationArgName, cfg.activation);
-        for (const auto& arg : expert_activation_constant_args(default_expert_activation(cfg.activation))) {
+        activation_args.emplace_back(kExpertActivationArgName, expert_activation_code(cfg.activation.kind));
+        for (const auto& arg : expert_activation_constant_args(cfg.activation)) {
             activation_args.push_back(arg);
         }
         program.kernels[kr].common_runtime_args =

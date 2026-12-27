@@ -43,6 +43,7 @@ nb::list cores(const std::vector<CoreCoord>& cs) {
 nb::dict plan_dict(const FlatRoutedExpertPlan& p) {
     nb::dict d;
     d["gate_up_weight_slots"] = p.gate_up_weight_slots;
+    d["nongated"] = p.nongated;
     d["gate_up_pairs_per_core"] = p.gate_up_pairs_per_core;
     d["row_tiles_per_sub_block"] = p.row_tiles_per_sub_block;
     // (the ring's capacity in blocks of row_tiles_per_sub_block row tiles; with row passes the kernels move x in
@@ -155,18 +156,19 @@ void bind_flat_routed_expert(nb::module_& mod) {
            uint32_t max_tokens_per_expert,
            bool weights_bf8,
            uint32_t pin,
-           const FlatLayoutOptions& layout) {
-            return PlanHandle{flat_routed_expert_plan(
-                mesh_device,
-                make_flat_routed_expert_config(
-                    hidden,
-                    intermediate,
-                    experts_per_chip,
-                    num_global_experts,
-                    max_tokens_per_expert,
-                    weights_bf8,
-                    pin,
-                    layout))};
+           const FlatLayoutOptions& layout,
+           uint32_t activation) {
+            auto cfg = make_flat_routed_expert_config(
+                hidden,
+                intermediate,
+                experts_per_chip,
+                num_global_experts,
+                max_tokens_per_expert,
+                weights_bf8,
+                pin,
+                layout);
+            cfg.activation = default_expert_activation(activation);
+            return PlanHandle{flat_routed_expert_plan(mesh_device, cfg)};
         },
         nb::arg("mesh_device"),
         nb::arg("hidden"),
@@ -178,9 +180,11 @@ void bind_flat_routed_expert(nb::module_& mod) {
         nb::arg("weights_bf8") = false,
         nb::arg("pin") = 1,
         nb::arg("layout") = FlatLayoutOptions{},
+        nb::arg("activation") = 0,
         R"doc(
         The flat routed expert's plan (cached per mesh device and shape) for hidden H, intermediate I (per device),
         experts_per_chip local experts, num_global_experts (the counts' length) and the per-expert capacity.
+        Pass the same activation code as the op. Softcapped ReLU squared uses two matrices per expert.
         )doc");
 
     mod.def(
@@ -220,7 +224,7 @@ void bind_flat_routed_expert(nb::module_& mod) {
             max_tokens_per_expert (int): the dispatch capacity per expert (>= 256).
 
         Keyword Args:
-            activation (int): 0 SiLU, 1 SwiGLU-OAI, 2 SiTU, 3 clamped SiLU.
+            activation (int): 0 SiLU, 1 SwiGLU-OAI, 2 SiTU, 3 clamped SiLU, 4 softcapped ReLU squared.
             pin (int): minimum sub-blocks per chunk when interleaving a long expert with shorter ones.
                 Zero disables pinning. With the default of one and both projections' weights resident,
                 the scheduler can split two long experts in succession.

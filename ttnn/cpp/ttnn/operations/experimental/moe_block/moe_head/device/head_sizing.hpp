@@ -159,7 +159,8 @@ public:
         uint32_t packet_tiles,
         bool compact_reduce_scatter_zones,
         bool defer_relay_finishes,
-        uint32_t owner_chunk_tiles);
+        uint32_t owner_chunk_tiles,
+        bool row_invariant_reduction);
 
     uint32_t tp_size, engine_columns, engine_rows, row_tiles_per_core, hidden_tiles, links, max_pass_width,
         chunk_row_tiles, num_cores;
@@ -255,6 +256,7 @@ struct SharedExpertArgs {
     WeightDtype w_dtype = WeightDtype::Bf8;
     // gate / up holds a DEST window over a shard's K, else wide passes (head_plan.hpp HeadShape)
     bool gate_up_holds_dest = false;
+    bool nongated = false;
     // the x family sizes divide half the whole K's steps (owners rotate over the shards), else half a shard's
     bool whole_k_families = false;
     uint32_t segment_steps = 0;  // Preserve a planned K segment, or derive one from the gate/up passes.
@@ -274,7 +276,7 @@ struct SharedExpertSizing {
     uint32_t max_column_pairs, max_down_column_tiles = 0, gate_up_pass_width, max_latent_column_tiles = 0,
                                latent_tiles = 0, w_ring_slots = 0, h_slots = 1, prep_full_column_tiles = 0,
                                prep_block_column_tiles = 0;
-    int64_t latent_pages = 0, x_own_tiles = 0, w_own_tiles = 0, accumulator_pages = 0;
+    int64_t latent_pages = 0, x_own_tiles = 0, w_own_tiles = 0, w_packed_tiles = 0, accumulator_pages = 0;
     std::vector<int64_t> weight_region_tiles;  // largest assignment per (column, logical weight row) across ranks
     std::vector<uint32_t> family0_columns, family1_columns;  // the x families' owner columns
     std::vector<uint32_t> column_pairs, column_first_pair, latent_column_tiles, latent_column_first_tile;
@@ -302,9 +304,12 @@ struct SharedExpertSizing {
     Regions offsets;  // region offsets, arena order
 
     int64_t dram_w_bytes() const {
-        return int64_t(hidden_tiles * 2 * shared_expert_tiles + shared_expert_tiles * hidden_tiles) * w_tile_bytes;
+        // The gated planner is calibrated on three dense matrices. A nongated
+        // head packs up, down and optionally latent tiles, including dummy passes.
+        return (args.nongated ? w_packed_tiles : int64_t(hidden_tiles) * 3 * shared_expert_tiles) * w_tile_bytes;
     }
     int64_t at(const std::string& region_name) const;  // offsets[region_name]
+    int64_t shared_input_step_bytes(uint32_t row_blocks) const;
     bool in_family0(uint32_t column) const;
     bool in_family1(uint32_t column) const;
     // (x slots column owns a row chunk: its family 0 ones, all of them)
@@ -330,7 +335,7 @@ struct SharedExpertSizing {
 // them once all router rows are written. Earlier blocks leave the region intact because a peer
 // one block ahead can already be writing the next logits there.
 std::pair<Regions, int64_t> router_layout(
-    uint32_t tp_size, uint32_t expert_tiles, uint32_t top_k, bool arrivals_first = false);
+    uint32_t tp_size, uint32_t expert_tiles, uint32_t top_k, bool arrivals_first = false, bool remap_experts = false);
 
 // ---- the routing exchange ----
 int64_t routing_header_bytes(uint32_t experts_per_chip, uint32_t instances);

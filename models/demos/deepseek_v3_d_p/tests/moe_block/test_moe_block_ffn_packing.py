@@ -35,6 +35,7 @@ def _lay(GY=10, MT=2, KB=8, NCH=1, NIT=1, GX=11):
 
 
 FLAT = dict(
+    nongated=False,
     down_k_tiles=1,
     down_k_first=[0] * 10,
     dram_banks=8,
@@ -403,6 +404,19 @@ def test_missing_expert_file_is_an_error(ops, files, tmp_path, expect_error):
         with expect_error(AssertionError, "no layer_"):
             cache.load()
     assert sorted(p.name for p in tmp_path.iterdir()) == before and not files
+
+
+def test_latent_weights_independent_of_row_chunks(ops):
+    """The shared pack depends on the planned grid, MT and KB. Row chunks only change its traversal."""
+    ffn = _ffn(True)
+    single = ffn._weights(_block(_lay(NCH=1)))
+    mixed = ffn._weights(_block(_lay(NCH=2)))
+    more = ffn._weights(_block(_lay(NCH=4)))
+    assert single.head is mixed.head
+    assert more.head is mixed.head
+    assert single.gate_up is mixed.gate_up
+    assert single.w_up is mixed.w_up
+    assert len(ops.heads) == 1 and len(ops.routed) == 1 and ops.tails == 1
 
 
 def test_reject_oversized_pack_before_device_setup(expect_error):

@@ -259,7 +259,7 @@ void process_row_block(const RouterComputeArgs& args) {
                     // unshifted: its range is RouterScoreFunc::Softmax's, moe_block_config.hpp)
                     exp_tile_init();
                     exp_tile(0);
-#else
+#elif !defined(ROUTER_LOGIT_BIAS)
                     sigmoid_tile_init();
                     sigmoid_tile(0);
 #endif
@@ -268,8 +268,13 @@ void process_row_block(const RouterComputeArgs& args) {
                     copy_tile(cb_bias, tile, 2);
                     add_binary_tile_init();
                     add_binary_tile(0, 2, 1);
-                    // -> the top-K's keys: the expert ids into the low mantissa bits (router_topk_key: the id tile
-                    // two on, DEST 3)
+#ifdef ROUTER_LOGIT_BIAS
+                    // Flash selects on logits + bias. The weight is sigmoid of the original logit.
+                    sigmoid_tile_init();
+                    sigmoid_tile(0);
+#endif
+                    // -> the top-K's keys: the expert ids into the low mantissa bits (router_topk_key: the id tile two
+                    // on, DEST 3)
                     reconfig_data_format_srca(cb_bias, cb_expert_index);
                     copy_init(cb_expert_index);
                     copy_tile(cb_expert_index, tile, 3);

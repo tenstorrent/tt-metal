@@ -22,7 +22,7 @@ constexpr uint32_t row_tiles_per_chunk = get_named_compile_time_arg_val(moe_tail
 // (the fabric's max payload / a tile)
 constexpr uint32_t tiles_per_packet = get_named_compile_time_arg_val(moe_tail_named_args::kTilesPerPacket);
 // Staging slots are page-aligned even when the payload ends halfway through a tile.
-constexpr uint32_t staging_pages = transport::packet_pages(transport_mask, tiles_per_packet);
+constexpr uint32_t staging_pages = transport::packet_pages(transport_mask, max_share_tiles, tiles_per_packet);
 constexpr uint32_t num_pairs = get_named_compile_time_arg_val(moe_tail_named_args::kNumPairs);
 constexpr uint32_t landed_group_columns = get_named_compile_time_arg_val(moe_tail_named_args::kLandedGroupColumns);
 // landing slots and staging pages: bfloat16 tiles
@@ -49,7 +49,7 @@ static_assert(
     (pipeline_blocks && transport_mask == transport::kFolded && num_pairs == transport::kPairs &&
      engine_columns == transport::kColumns && row_tiles_per_chunk == 2 * num_pairs && landed_group_columns == 2));
 
-// Both layouts use one 24-packet staging buffer. The seven-tile layout
+// Both layouts use one 24-packet staging buffer. The eight-owner layout
 // publishes groups of three packets to start sending before a panel is complete.
 constexpr uint32_t packets_per_group = transport_mask ? 3 : 8;
 constexpr uint32_t group_pages = packets_per_group * staging_pages;
@@ -73,8 +73,9 @@ FORCE_INLINE Owner owner_at(uint32_t column_xs, uint32_t column, uint32_t y) {
 // neighbor in compute order, so start its next row before finishing this one.
 template <typename Port>
 FORCE_INLINE void regular_walk(uint32_t units, uint32_t part, uint32_t position, uint32_t share_k_ranges, Port& port) {
-    constexpr uint32_t packet_bytes =
-        transport_mask ? (transport::kShareTiles * tile_bytes / 2) : tiles_per_packet * tile_bytes;
+    constexpr uint32_t packet_bytes = transport::split_share(transport_mask, max_share_tiles)
+                                          ? (transport::kShareTiles * tile_bytes / 2)
+                                          : tiles_per_packet * tile_bytes;
     const bool both = finish_workers && part == 0;
     const bool local = transport_mask && part == 0 && share_k_ranges == units + 2;
     const bool forward = local && (moe_block_args::arg(units + 1) & 255) == 1;
@@ -107,7 +108,7 @@ FORCE_INLINE void regular_walk(uint32_t units, uint32_t part, uint32_t position,
             // Empty columns produce no packets. On the split-packet schedule each
             // four-owner panel contains a whole number of notification groups.
             const bool notify = transport_mask
-                                    ? (end_k / transport::kShareTiles) % landed_group_columns == 0
+                                    ? (end_k / max_share_tiles) % landed_group_columns == 0
                                     : ((column - first + 1) % landed_group_columns == 0 || column + 1 == end);
             for (uint32_t offset = 0; offset < share_bytes; offset += packet_bytes) {
                 const uint32_t remaining = share_bytes - offset;
