@@ -343,6 +343,10 @@ Time of the sparse attention layer, traced, 50 runs, against runs of the old ker
 **p_aedge, 27.12. 09:41 to 09:43Z (rc 0, 79 s): pass.** Two sequences, 8 chunk edges (2048, 512 and 128 tokens, ends inside a tile row, lists sent and not sent): 0 words differ, 0 counts disagree; the last chunk, 2048 to 4096, again c7e61ad0 / 3a60657e.
 Its time on layer 5: 5,377 us traced (old 5,345 and 5,361); with load 5,504 to 5,563 (old 5,454 to 5,484). Again slower, about 1 %, again not in turns.
 
+**p_auneven, 27.12. (rc 0, 138 s): pass.** Four chunks that end inside a tile row (411, 411, 475 and 1,101 tokens), 8 runs over other garbage each: 0 words differ, nothing written outside. The chosen groups equal those of d16a5624f62 (d53cfac9, 2c6a12d1, dd22bc78, 6c96e4fd). The outputs have no old counterpart, since stage 3 changed after that commit; against fp64 at most 1.1e-2 per token, within the test's limit.
+
+**Known miss of the check on chosen groups, open:** layer 1, 453 tokens in a chunk of 512 behind 12,032: on the host, in the device's formats, a group 0.106 from the cut differs from the exact choice; the limit is 0.1 and stays. P5 puts it down to the number formats alone, not to the order of the new kernels. The boards have not run this case.
+
 **The rule for A, set by the coordinator at 09:41Z, before any number of p_fab; it replaces "the same rule" for the turns above:**
 - The lengths from position 0, 1,040,384 included: unchanged, none slower by more than 0.5 %, 131,072 faster by at least 2 %.
 - Turns, each timed alone: 128 and 512 tokens behind 3,072, 32,768 and 126,976, and 2,048 behind 2,048. None slower by more than 1.0 % beyond two standard errors.
