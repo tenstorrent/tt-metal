@@ -323,6 +323,8 @@ Decode behind fp32's rows: KL 0.0110, 124 misses, less the simulation +0.00004 +
 (it needs the simulation over all 128,000 tokens). The 142 misses of this run (top-1 95.38 %) do not replace the failed 154.
 **Fix considered and not made in this run: 8-bit experts in some layers.** Free DRAM holds 5 layers (453 MB per chip each), worth about 0.0012 KL and 4 to 8 of
 the 154 misses if layers count alike (the text's own standard error is 12), for +0.14 ms per step with one user, +1.2 ms with 16, +1.2 to 1.7 ms per layer and chunk of 2,048; 8 h, 16 h at the 90th percentile, in three programs. The check stays failed.
+**The same text with 16 users (tests/test_long16.py, bounds fixed before, one run, 2026-12-27 15:33Z, 1227_143339_long16): met, by one position.** 3,072 positions, prompt behind 127,999: top-1 95.05 +-0.95 % (2,920; 2,919 needed), KL 0.0139 +-0.0018. A second user, five steps
+later in another slot with its own read of the prompt, has every logit equal; all logits are numbers. One user and 16 are equally accurate here (2,918 and 2,920 of 3,072): the text lies on the bound, and which side it falls on is chance. The failed one-user check stays failed.
 The cost has no single place: fitted experts in one group of layers only, first 1,600 of the positions, KL per layer: layers 1-10 0.00018, 11-20 0.00025, 21-31 0.00036, 32-41 0.00039 (all 41 together 0.0090; the groups do not add up, sum 0.0122).
 
 
