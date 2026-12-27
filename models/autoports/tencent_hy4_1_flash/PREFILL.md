@@ -357,6 +357,9 @@ Its time on layer 5: 5,377 us traced (old 5,345 and 5,361); with load 5,504 to 5
 
 All of these cuts go through more than 511 equal scores. The last case ran twice more over other garbage: no list changed.
 
+**p_dsaends (path 12), 27.12. 09:52 to 09:54Z (rc 1, 111 s): FAIL in one of five cases, open.** Layer 5, 512 tokens behind 43,008, each key again and again ("ties"): at 3 of 2,560 cuts (token 49 over the chips, tokens 331 and 426 on chip 2) the choice goes through two different keys, which the test's rule does not allow. Either two keys have the same score bit for bit there, and the rule is wrong, or a wrong group is chosen: not known yet. P5 is to show it from the scores of the boards, against the exact choice over all groups, and with the old kernels beside it (p_dsaends2). The new scoring is not merged while this is open; without proof by 11:30Z wave 1 is the edge alone.
+The other four pass: all scores equal behind 1,047,552 tokens, scores nine times as wide, and the attention alone twice.
+
 **Known miss of the check on chosen groups, open:** layer 1, 453 tokens in a chunk of 512 behind 12,032: on the host, in the device's formats, a group 0.106 from the cut differs from the exact choice; the limit is 0.1 and stays. P5 puts it down to the number formats alone, not to the order of the new kernels. The boards have not run this case. The kind is older than A: the table of known misses below has two with the kernels before it, 0.12 and 0.122 on layer 5. How often it happens is being counted on the host.
 
 **The rule for A, set by the coordinator at 09:41Z, before any number of p_fab; it replaces "the same rule" for the turns above:**
