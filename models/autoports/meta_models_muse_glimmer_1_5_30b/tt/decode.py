@@ -95,8 +95,9 @@ class Decode:
         self.help = PARTS if (rows > 4 if help is None else help) and self.halves == 3 else None
         self.kv_ring = kv_ring or (int(os.environ.get("MUSE_KVRING", 5)) if self.help else 10)  # 5 and not 6: room for the drafter's buffers
         self.maxb = int(os.environ.get("MUSE_MAXB", (self.kv_ring + 1) // 2))  # KV blocks per accumulation: the rest of the ring fills meanwhile
-        # so many rows of a group share their KV blocks, 4 of them are multiplied as one tile (attend_unit.hpp); 0: row by row, the same bits
-        self.joint = int(os.environ.get("MUSE_JOINT", rows)) if self.groups and rows <= 16 and self.halves & 1 else 0
+        # so many rows of a group share their KV blocks, 4 of them are multiplied as one tile (attend_unit.hpp); 0: row by row, the same bits.
+        # 8: the reads hide behind the compute, and 16 would need L1 of the KV ring
+        self.joint = min(rows, int(os.environ.get("MUSE_JOINT", 8))) if self.groups and rows <= 16 and self.halves & 1 else 0
         self.ring_kb = ring_kb
         self.layers, self.ids = len(weights), list(ids if ids is not None else range(len(weights)))
         self.norms = self.layers * (2 if self.halves == 3 else 1)  # half layers
@@ -209,9 +210,9 @@ class Decode:
 
         def sdpa(cores=sd):
             if self.joint:  # E and EU in one place (common.hpp)
-                prep_at = off[40]
+                keep = dict(off)
                 cb(4 * maxb * 2048, cores, fd(47, ttnn.bfloat16, 512, te), fd(40, ttnn.bfloat16, 2048))
-                off[40] = prep_at  # the kernels' addresses of these numbers are the prep cores'
+                off.update(keep)  # the kernels' addresses of these numbers are the prep cores'
             else:
                 e16(47, 4 * maxb, cores)
             v32(49, 2, cores), v32(53, 2, cores)

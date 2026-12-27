@@ -123,7 +123,7 @@ inline bool straddles(Range r, uint32_t u, uint32_t C) {
 // In a full-attention layer with a block or more for every SDPA core the rows of a group share the reads by SHARE rows: they have
 // their first row's core order, a block is read once and each of them attends to it before it goes. (With fewer blocks the rows' own
 // orders spread the work better.) JOINT (attend_unit.hpp): UNIT (4) of them are multiplied as one tile, the same bits; the compute is then
-// faster than the reads, so all rows of a group share them. Row by row they share by UNIT rows: the reads hide behind the compute.
+// faster than the reads of every 4 rows, so 8 share them. Row by row they share by UNIT rows: the reads hide behind the compute.
 // Idle rows, at the end of a group, stay alone. The rows u .. unit_end(global, u) - 1 are served together.
 // 32 rows: in the other layers too, by 2 rows: that halves the reads, which 32 rows of their own order would wait for. The units' blocks
 // lie end to end over the cores, so that no core has more than its share.
