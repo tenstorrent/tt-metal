@@ -700,6 +700,7 @@ def test_fsdp_fused_linear_round_trip(fsdp_mesh, tmp_path):
     path = str(tmp_path / dcp.step_dir_name(1))
 
     dcp.save(path, model=model, optimizer=opt, header={"step": 1})
+    assert model.a.weight.peek_tensor().shape()[2] == DIM // fsdp_mesh.axis_size("fsdp")
 
     model2 = Stack(DIM)
     ttml.fsdp.fully_shard(model2, fused_linear=True)

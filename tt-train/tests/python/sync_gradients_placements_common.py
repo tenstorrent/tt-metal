@@ -56,14 +56,14 @@ class Model(AbstractModuleBase):
         return self.head(self.block(x))
 
 
-def _build_fsdp_model(init: str) -> Model:
+def _build_fsdp_model(init: str, *, fused_linear: bool = False) -> Model:
     if init == "eager":
         model = Model()
-        ttml.fsdp.fully_shard(model.block)
+        ttml.fsdp.fully_shard(model.block, fused_linear=fused_linear)
         return model
     with ttml.lazy_init():
         model = Model()
-    ttml.fsdp.fully_shard(model.block)
+    ttml.fsdp.fully_shard(model.block, fused_linear=fused_linear)
     ttml.materialize_module(model)
     return model
 

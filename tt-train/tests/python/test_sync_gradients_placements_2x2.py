@@ -362,12 +362,13 @@ class TestHSDP:
         """train.py's HSDP batch mapper: a whole-mesh Shard(0), read as Shard on both data axes."""
         return ttml.core.distributed.shard_tensor_to_mesh_mapper(_device(), 0, None)
 
-    def test_managed_params_are_reduced_on_dp_only(self, hsdp_mesh):
+    @pytest.mark.parametrize("fused_linear", [False, True])
+    def test_managed_params_are_reduced_on_dp_only(self, hsdp_mesh, fused_linear):
         """One sample per device under the whole-mesh batch mapper. FSDP-managed parameters are Shard on "fsdp", so
         they are reduced on "dp" only and keep their "fsdp" Shard; the unmanaged head is averaged on both axes."""
         dp, fsdp = hsdp_mesh.axis_index("dp"), hsdp_mesh.axis_index("fsdp")
         D, F = hsdp_mesh.axis_size("dp"), hsdp_mesh.axis_size("fsdp")
-        model = _build_fsdp_model("eager")
+        model = _build_fsdp_model("eager", fused_linear=fused_linear)
         params = model.parameters()
         x = _input((D * F, 1, DIM, DIM), self._batch_mapper(hsdp_mesh))
         batch = x.get_value(NATIVE)

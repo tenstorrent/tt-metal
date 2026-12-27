@@ -785,6 +785,13 @@ def _assert_same_gradients(actual: Dict[str, np.ndarray], expected: Dict[str, np
         np.testing.assert_array_equal(actual[name], values, err_msg=name)
 
 
+def _assert_close_gradients(actual: Dict[str, np.ndarray], expected: Dict[str, np.ndarray], tolerance: float) -> None:
+    assert actual.keys() == expected.keys()
+    for name, values in expected.items():
+        assert actual[name].shape == values.shape, name
+        assert relative_l2(actual[name], values) < tolerance, name
+
+
 class _RaisesBetween(AbstractModuleBase):
     """``b(a(x))`` with a backward hook between the two that raises once ``raise_in_backward`` is set: that backward
     stops after ``b``'s closures, before ``a``'s and the wrapper's ``backward_post``."""
@@ -804,7 +811,8 @@ class _RaisesBetween(AbstractModuleBase):
             raise RuntimeError("backward interrupted")
 
 
-def test_a_backward_that_raises_leaves_nothing_for_the_next_one(fsdp_mesh, expect_error):
+@pytest.mark.parametrize("fused_linear", [False, True])
+def test_a_backward_that_raises_leaves_nothing_for_the_next_one(fsdp_mesh, expect_error, fused_linear):
     """The raising backward set the first micro-batch's shards aside and never added them back. The next forward drops
     them and clears the in-backward flag, so after ``zero_grad()`` a micro-batch gets the gradients a fresh model gets,
     bit for bit."""
@@ -813,7 +821,7 @@ def test_a_backward_that_raises_leaves_nothing_for_the_next_one(fsdp_mesh, expec
     def wrapped() -> _RaisesBetween:
         model = _seeded(_RaisesBetween(features), seed=50)
         model.train()
-        ttml.fsdp.fully_shard(model)
+        ttml.fsdp.fully_shard(model, fused_linear=fused_linear)
         return model
 
     fresh = wrapped()
@@ -914,13 +922,13 @@ class _CheckpointedModel(AbstractModuleBase):
         return self.head(x)
 
 
-def _checkpointed_model(features: int, *, memory_efficient: bool) -> _CheckpointedModel:
+def _checkpointed_model(features: int, *, memory_efficient: bool, fused_linear: bool = False) -> _CheckpointedModel:
     model = _seeded(_CheckpointedModel(features), seed=40)
     model.memory_efficient = memory_efficient
     model.train()
     for block in model.blocks:
-        ttml.fsdp.fully_shard(block)
-    ttml.fsdp.fully_shard(model)
+        ttml.fsdp.fully_shard(block, fused_linear=fused_linear)
+    ttml.fsdp.fully_shard(model, fused_linear=fused_linear)
     return model
 
 
@@ -949,7 +957,8 @@ def test_memory_efficient_runner_gathers_each_weight_twice_per_micro_batch(fsdp_
     assert not ttml.autograd.AutoContext.get_instance().is_backward_in_progress()
 
 
-def test_memory_efficient_runner_matches_the_default_runner(fsdp_mesh):
+@pytest.mark.parametrize("fused_linear", [False, True])
+def test_memory_efficient_runner_matches_the_default_runner(fsdp_mesh, fused_linear):
     """The recompute runs the same ops on the same gathered weights: over two micro-batches, the same losses and
     accumulated gradients, bit for bit."""
     features = 64
@@ -958,7 +967,7 @@ def test_memory_efficient_runner_matches_the_default_runner(fsdp_mesh):
     ]
     losses, gradients = {}, {}
     for memory_efficient in (False, True):
-        model = _checkpointed_model(features, memory_efficient=memory_efficient)
+        model = _checkpointed_model(features, memory_efficient=memory_efficient, fused_linear=fused_linear)
         losses[memory_efficient] = []
         for input_np in inputs:
             x = ttml.autograd.Tensor.from_numpy(
@@ -982,6 +991,8 @@ def test_memory_efficient_runner_matches_the_default_runner(fsdp_mesh):
 
 class _DirectWeightReader(AbstractModuleBase):
     """Reads a linear layer's weight itself instead of calling the layer, the way a fused MLP op does."""
+
+    _fsdp_direct_weight_reads = True
 
     def __init__(self, in_features: int, out_features: int) -> None:
         super().__init__()
@@ -1108,9 +1119,9 @@ class TestFSDPFusedLinear:
         fused_weight_rows = []
         real_sharded_weight_linear = ttml.ops.linear.sharded_weight_linear
 
-        def counting_sharded_weight_linear(x, weight, bias, cluster_axis, dim):
+        def counting_sharded_weight_linear(x, weight, bias, cluster_axis, dim, reduce_dtype=None):
             fused_weight_rows.append(weight.shape()[2])
-            return real_sharded_weight_linear(x, weight, bias, cluster_axis, dim)
+            return real_sharded_weight_linear(x, weight, bias, cluster_axis, dim, reduce_dtype)
 
         monkeypatch.setattr(ttml.ops.linear, "sharded_weight_linear", counting_sharded_weight_linear)
 
@@ -1120,28 +1131,6 @@ class TestFSDPFusedLinear:
         assert len(gathers) == 2
         assert fused_weight_rows == [hidden // axis_size, 64 // axis_size]
         assert block.fc1.weight.peek_tensor().shape()[2] == hidden // axis_size
-
-    def test_backward_matches_gathered_backward(self):
-        input_np = self._make_input(64, seed=1)
-
-        def grads(fused_linear: bool) -> Dict[str, np.ndarray]:
-            model = _build_block_with_known_weights(64, 128, 64, seed=42)
-            model.train()
-            ttml.fsdp.fully_shard(model, fused_linear=fused_linear)
-            ttml.ops.unary.mean(self._forward(model, input_np)).backward(False)
-            out = {}
-            for name, t in model.named_parameters():
-                assert t.is_grad_initialized(), name
-                out[name] = _read_fsdp_sharded_to_numpy(t.get_grad_tensor(), self.mesh, int(t._fsdp_shard_dim))
-            ttml.autograd.AutoContext.get_instance().reset_graph()
-            return out
-
-        expected = grads(fused_linear=False)
-        actual = grads(fused_linear=True)
-        assert set(actual) == set(expected)
-        for name in expected:
-            assert actual[name].shape == expected[name].shape, name
-            assert relative_l2(actual[name], expected[name]) < self.TOLERANCE, name
 
     @pytest.mark.parametrize("hidden", [128, 48], ids=["output_features", "input_and_output_features"])
     def test_backward_averages_the_gradients_of_the_fsdp_ranks(self, hidden):
@@ -1210,18 +1199,9 @@ class TestFSDPFusedLinear:
             for input_np in inputs:
                 ttml.ops.unary.mean(self._forward(model, input_np)).backward(False)
                 ttml.autograd.AutoContext.get_instance().reset_graph()
-            out = {}
-            for name, t in model.named_parameters():
-                assert t.is_grad_initialized(), name
-                out[name] = _read_fsdp_sharded_to_numpy(t.get_grad_tensor(), self.mesh, int(t._fsdp_shard_dim))
-            return out
+            return _gradients(model, self.mesh)
 
-        expected = grads(fused_linear=False)
-        actual = grads(fused_linear=True)
-        assert set(actual) == set(expected)
-        for name in expected:
-            assert actual[name].shape == expected[name].shape, name
-            assert relative_l2(actual[name], expected[name]) < self.TOLERANCE, name
+        _assert_close_gradients(grads(fused_linear=True), grads(fused_linear=False), self.TOLERANCE)
 
     def test_weights_are_shards_again_after_backward(self):
         axis_size = self.mesh.axis_size("fsdp")
@@ -1247,31 +1227,8 @@ class TestFSDPFusedLinear:
         assert ttml.parallel.partial_axes(weight) == frozenset({"dp"})
         assert weight.shape()[2] == 128 // self.mesh.axis_size("fsdp")
 
-    def test_a_direct_read_of_a_fused_weight_gets_the_whole_weight(self):
-        """A module that reads ``layer.weight.tensor`` itself must not see the shard."""
-        input_np = self._make_input(64, seed=0)
-        rng = np.random.default_rng(7)
-        weight_np = rng.standard_normal((1, 1, 128, 64)).astype(np.float32) * 0.1
-
-        reference = _DirectWeightReader(64, 128)
-        _set_param_replicated(reference.fc.weight.tensor, weight_np)
-        reference.eval()
-        expected = _read_replicated_to_numpy(self._forward(reference, input_np), self.mesh)
-        ttml.autograd.AutoContext.get_instance().reset_graph()
-
-        model = _DirectWeightReader(64, 128)
-        _set_param_replicated(model.fc.weight.tensor, weight_np)
-        model.eval()
-        ttml.fsdp.fully_shard(model, fused_linear=True)
-        assert ttml.fsdp.fused_linear_parameters(model) == ["fc.weight"]
-        actual = _read_replicated_to_numpy(self._forward(model, input_np), self.mesh)
-        ttml.autograd.AutoContext.get_instance().reset_graph()
-
-        np.testing.assert_array_equal(actual, expected)
-        # The forward's reshard put the shard back.
-        assert model.fc.weight.peek_tensor().shape()[2] == 128 // self.mesh.axis_size("fsdp")
-
-    def test_backward_through_a_direct_read_runs_on_the_whole_weight(self):
+    def test_direct_read_weights_stay_on_pre_forward_gather(self):
+        """Modules marked ``_fsdp_direct_weight_reads`` keep their linear weights on pre-forward gather."""
         input_np = self._make_input(64, seed=1)
         rng = np.random.default_rng(7)
         first_np = rng.standard_normal((1, 1, 64, 64)).astype(np.float32) * 0.1
@@ -1283,55 +1240,15 @@ class TestFSDPFusedLinear:
             _set_param_replicated(model.reader.fc.weight.tensor, read_np)
             model.train()
             ttml.fsdp.fully_shard(model, fused_linear=fused_linear)
+            if fused_linear:
+                assert ttml.fsdp.fused_linear_parameters(model) == ["first.weight"]
             ttml.ops.unary.mean(self._forward(model, input_np)).backward(False)
-            out = {}
-            for name, t in model.named_parameters():
-                out[name] = _read_fsdp_sharded_to_numpy(t.get_grad_tensor(), self.mesh, int(t._fsdp_shard_dim))
+            out = _gradients(model, self.mesh)
             ttml.autograd.AutoContext.get_instance().reset_graph()
             assert model.reader.fc.weight.peek_tensor().shape()[2] == 128 // self.mesh.axis_size("fsdp")
             return out
 
-        expected = grads(fused_linear=False)
-        actual = grads(fused_linear=True)
-        assert set(actual) == set(expected) and len(expected) == 2
-        for name in expected:
-            assert relative_l2(actual[name], expected[name]) < self.TOLERANCE, name
-
-    def test_repeated_calls_with_a_direct_read_run_both_backwards_on_the_whole_weight(self):
-        input_np = self._make_input(64, seed=1)
-        rng = np.random.default_rng(7)
-        weight_np = rng.standard_normal((1, 1, 64, 64)).astype(np.float32) * 0.1
-
-        def grads(fused_linear: bool) -> Dict[str, np.ndarray]:
-            model = _DirectWeightReader(64, 64)
-            _set_param_replicated(model.fc.weight.tensor, weight_np)
-            model.train()
-            ttml.fsdp.fully_shard(model, fused_linear=fused_linear)
-            ttml.ops.unary.mean(model(self._forward(model, input_np))).backward(False)
-            out = {}
-            for name, t in model.named_parameters():
-                out[name] = _read_fsdp_sharded_to_numpy(t.get_grad_tensor(), self.mesh, int(t._fsdp_shard_dim))
-            ttml.autograd.AutoContext.get_instance().reset_graph()
-            assert model.fc.weight.peek_tensor().shape()[2] == 64 // self.mesh.axis_size("fsdp")
-            return out
-
-        expected = grads(fused_linear=False)
-        actual = grads(fused_linear=True)
-        assert set(actual) == set(expected)
-        for name in expected:
-            assert relative_l2(actual[name], expected[name]) < self.TOLERANCE, name
-
-    def test_direct_read_of_a_nested_wrappers_fused_weight_is_rejected_before_gathering(self, expect_error):
-        input_np = self._make_input(64, seed=1)
-        model = _DirectWeightReader(64, 128)
-        model.train()
-        ttml.fsdp.fully_shard(model.fc, fused_linear=True)
-        ttml.fsdp.fully_shard(model, fused_linear=True)
-
-        with expect_error(RuntimeError, "outside its owning"):
-            self._forward(model, input_np)
-        ttml.autograd.AutoContext.get_instance().reset_graph()
-        assert model.fc.weight.peek_tensor().shape()[2] == 128 // self.mesh.axis_size("fsdp")
+        _assert_close_gradients(grads(fused_linear=True), grads(fused_linear=False), self.TOLERANCE)
 
     def test_fp32_gradient_reduction_reaches_the_fused_weights(self):
         input_np = self._make_input(64, seed=1)
@@ -1341,18 +1258,13 @@ class TestFSDPFusedLinear:
             model.train()
             ttml.fsdp.fully_shard(model, fused_linear=fused_linear, reduce_dtype=ttnn.DataType.FLOAT32)
             ttml.ops.unary.mean(self._forward(model, input_np)).backward(False)
-            out = {}
             for name, t in model.named_parameters():
                 assert t.get_grad().dtype == ttnn.DataType.FLOAT32, name
-                out[name] = _read_fsdp_sharded_to_numpy(t.get_grad_tensor(), self.mesh, int(t._fsdp_shard_dim))
+            out = _gradients(model, self.mesh)
             ttml.autograd.AutoContext.get_instance().reset_graph()
             return out
 
-        expected = grads(fused_linear=False)
-        actual = grads(fused_linear=True)
-        assert set(actual) == set(expected)
-        for name in expected:
-            assert relative_l2(actual[name], expected[name]) < self.TOLERANCE, name
+        _assert_close_gradients(grads(fused_linear=True), grads(fused_linear=False), self.TOLERANCE)
 
 
 if __name__ == "__main__":
