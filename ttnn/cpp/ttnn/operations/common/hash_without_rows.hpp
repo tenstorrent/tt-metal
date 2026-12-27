@@ -69,6 +69,26 @@ inline ttsl::hash::hash_t hash_spec_without_rows(const std::optional<Tensor>& te
                               : ttsl::hash::hash_objects_with_default_seed(false);
 }
 
+// Hashes a spec by its row width: the dtype, page config, memory config and
+// alignment, the rank and the last logical and padded dims. It keys the ops
+// whose kernels take every other shape entry at run time, so that of the shape
+// only the row width, which sets their page sizes and buffers, stays in.
+inline ttsl::hash::hash_t hash_spec_row_width(const tt::tt_metal::TensorSpec& spec) {
+    const auto& layout = spec.tensor_layout();
+    return ttsl::hash::hash_objects_with_default_seed(
+        layout.get_data_type(),
+        layout.get_page_config(),
+        layout.get_memory_config(),
+        layout.get_alignment(),
+        spec.logical_shape().rank(),
+        spec.logical_shape()[-1],
+        spec.padded_shape()[-1]);
+}
+
+inline ttsl::hash::hash_t hash_spec_row_width(const Tensor& tensor) {
+    return hash_spec_row_width(tensor.tensor_spec());
+}
+
 // Rows of a tensor with its upper dims folded in: the count the row-free kernels iterate. The spec's cached physical
 // height: tile-padded for a TILE layout, the logical row count for a ROW_MAJOR one.
 inline uint32_t folded_rows(const tt::tt_metal::TensorSpec& spec) {
