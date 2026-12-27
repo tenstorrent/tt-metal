@@ -117,6 +117,9 @@ def main(first, last, T, text, used_tokens=None, rounds=0):
 
         def each(l, name):
             """behind every program: what it left, against the golden's stage where there is one"""
+            if name == "edge":  # both exchanges and the boundary in one (frame.py FUSE)
+                each(l, "boundary")
+                name = "shuffle in"
             count(name)
             k = c.kind(l)
             x = lambda: st.read().view(np.uint8).reshape(4, 110, -1)

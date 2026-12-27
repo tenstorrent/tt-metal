@@ -57,7 +57,7 @@ class Chain:
             for d in ([False] if self.dense and k == "dsa" else []) + [True] * bool(self.mlp):
                 h = (self.mlp if d else self.dense).m1.home
                 loads = [(F.IMG, F.MIMG)] + ([(self.mlp.bias, F.PAGE)] if d else [])
-                self.after_att[k, d] = F.Edge(f, O.out_at, O.end, h, 10 if d else 20, loads)
+                self.after_att[k, d] = F.Edge(f, O.out_at, O.end, h, 10 if d else 20, loads, fuse=T in F.FUSE and d)
         self.eng = F.Engram(frame(), 1, W.off[1], 11) if 1 in self.layers else None
         if self.eng is None and set(self.layers) & set(L.ENGRAM):
             l = min(set(self.layers) & set(L.ENGRAM))
@@ -67,7 +67,7 @@ class Chain:
             h, loads = self.A[k].home, loads_of(k)
             for n, s in (("moe", self.mlp), ("dense", self.dense)):
                 if s:
-                    self.after_mlp[n, k] = F.Edge(frame(), s.out_at, s.end, h, 60, loads)
+                    self.after_mlp[n, k] = F.Edge(frame(), s.out_at, s.end, h, 60, loads, fuse=T in F.FUSE and n == "moe")
             if self.eng:
                 self.before["engram", k] = F.Edge(frame(), None, self.eng.end, h, 60, loads)
         for n, s in (("moe", self.mlp), ("dense", self.dense)):

@@ -9,6 +9,7 @@ import numpy as np
 COLS, ROWS = 11, 10
 PKT = int(os.environ.get("P_PKT", 4096))  # the fabric's largest payload has to be at least this
 LANES = ((5, 0), (6, 0), (4, 0), (7, 0))  # link 0 and 1 to the right, link 0 and 1 to the left
+FREE_LANES = ((10, 8), (10, 7), (10, 9), (10, 6))  # the same where a boundary runs beside the exchanges: none of groups()'s cores at any size
 PAGE = 16384
 T8, T16 = 1088, 2048  # bytes of a bfp8 and a bf16 tile
 
@@ -105,8 +106,9 @@ def to_all(R, K, src, dst, tile=2048):
 SIGNAL, MORE = 1 << 24, 1 << 25
 
 
-def packets(runs, most=PKT):
-    """runs for the links -> lists of runs that travel in one packet: together contiguous at the destination, from any source cores"""
+def packets(runs, most=PKT, rank=None):
+    """runs for the links -> lists of runs that travel in one packet: together contiguous at the destination, from any source cores.
+    rank: source core -> when it is ready to send; the packets are in that order"""
     out = []
     for r in sorted(runs, key=lambda a: (a[2], a[4], a[3])):
         a = out[-1] if out else None
@@ -115,11 +117,75 @@ def packets(runs, most=PKT):
         else:
             out.append([r])
     at = {id(r): i for i, r in enumerate(runs)}
-    return sorted(out, key=lambda a: (a[0][1] // most, a[0][0], a[0][4], at[id(a[0])]))  # mixes sources, destinations and directions
+    when = (lambda a: max(rank[r[0]] for r in a)) if rank else lambda a: 0
+    return sorted(out, key=lambda a: (when(a), a[0][1] // most, a[0][0], a[0][4], at[id(a[0])]))  # mixes sources, destinations and directions
 
 
 def tables(runs, xy, lanes=LANES, most=PKT):
-    """most: bytes in a packet. uint32 [4 chips, 110 cores, pages * PAGE / 4]: lane runs, local runs, signals this core gets, -; then 4 words per run;
+    """most: bytes in a packet. uint32 [4 chips, 110 cores, pages * PAGE / 4]: lane runs, local runs, signals this core gets, -; then 4 words per run"""
+    return pages_of([[([len(a), len(b), n, 0], a, b) for a, b, n in ch] for ch in run_lists(runs, xy, lanes, most)])
+
+
+def pages_of(lists):
+    """[chip][core] -> (header, runs, runs), as uint32 [4, 110, pages * PAGE / 4]"""
+    words = max(4 + 4 * (len(a) + len(b)) for ch in lists for _, a, b in ch)
+    t = np.zeros((4, 110, -(-words * 4 // PAGE) * PAGE // 4), np.uint32)
+    for c in range(4):
+        for i, (h, a, b) in enumerate(lists[c]):
+            v = np.array([h] + a + b, np.uint32).reshape(-1)
+            t[c, i, : v.size] = v
+    return t
+
+
+def arrivals(lists, xy, lanes, g):
+    """for the boundary's tile rows g on every chip: how far the lanes that send to it have come (part of a lane's bytes) when the last
+    one has sent its last packet to one of the row's cores -> [chip] {core: rank of its row}"""
+    index, lane = {x | y << 8: i for i, (x, y) in enumerate(xy)}, [y * COLS + x for x, y in lanes]
+    row = {i: q for q, cores in enumerate(g) for i in cores}
+    last = np.zeros((4, len(g)))
+    for c in range(4):
+        for k, core in enumerate(lane):
+            sent, runs = 0, lists[c][core][0]
+            total = sum(w[2] & 0xFFFF for w in runs)
+            for w in runs:
+                sent += w[2] & 0xFFFF
+                first, count = w[2] >> 20 & 15, w[2] >> 16 & 15
+                for h in range(first, first + count):
+                    q = (c + (h if k < 2 else -h)) % 4
+                    r = row[index[w[0] >> 16]]
+                    last[q, r] = max(last[q, r], sent / total)
+    order = np.argsort(last, 1, kind="stable").argsort(1)
+    return [{i: int(order[q, r]) for i, r in row.items()} for q in range(4)]
+
+
+def both(first, second, xy, g, lanes=FREE_LANES, most=PKT):
+    """tables of two exchanges in one program with the boundary between them (p_be_*.cpp). first: to_owner's runs, second: to_all's from
+    the boundary's outputs, g: its tile rows' cores. uint32 [4, 110, ..]: lane runs of both, the first's in front; local runs of the first
+    | of the second << 16, signals of the first, of the second; then the runs. A run of the second has its source core + 1 as last word:
+    it may go when that core has counted. The rows leave in the order in which they are complete by the first's table. Local runs of the
+    second belong to the source core, which writes them and counts once at each destination (SIGNAL). most: bytes in a packet of the first"""
+    a = run_lists(first, xy, lanes, most)
+    b = run_lists(second, xy, lanes, PKT, arrivals(a, xy, lanes, g))
+    index, out = {x | y << 8: i for i, (x, y) in enumerate(xy)}, [[None] * 110 for _ in range(4)]
+    for c in range(4):
+        push, count = [[] for _ in range(110)], [n for _, _, n in b[c]]
+        for to in range(110):
+            seen = set()
+            for w in reversed(b[c][to][1]):
+                s = index[w[0] & 0xFFFF]
+                if s not in seen:
+                    seen.add(s)
+                    w[2] |= SIGNAL
+                    count[to] += 1
+                push[s].insert(0, w)
+        for i in range(110):
+            late = [[*w[:3], index[w[0] & 0xFFFF] + 1] for w in b[c][i][0]]
+            out[c][i] = [len(a[c][i][0]) + len(late), len(a[c][i][1]) | len(push[i]) << 16, a[c][i][2], count[i]], a[c][i][0] + late, a[c][i][1] + push[i]
+    return pages_of(out)
+
+
+def run_lists(runs, xy, lanes, most=PKT, rank=None):
+    """[chip][core] -> [lane runs, local runs, signals this core gets], 4 words per run. rank: [chip] {source core: order};
     MORE: the next run goes on in the same packet.
     Only a lane's last packet to a core counts there (SIGNAL): the router behind the link then waits until all it wrote before has
     arrived, and lets nothing through meanwhile. With every packet counted that wait was most of a shuffle's time."""
@@ -133,7 +199,7 @@ def tables(runs, xy, lanes=LANES, most=PKT):
             lists[c][to][1].append(word(s, so, to, do) + [size, 0])
         # routes: (direction 0 right, 1 left; range | first hop << 4; hops travelled). To all: two hops one way, one the other
         ways = {1: [[(0, 0x11, 1)]], 3: [[(1, 0x11, 1)]], 2: [[(0, 0x21, 2)], [(1, 0x21, 2)]], ALL: [[(0, 0x12, 2), (1, 0x11, 1)], [(1, 0x12, 2), (0, 0x11, 1)]]}
-        pkts, choice = packets([r for r in runs[c] if r[4]], most), {}
+        pkts, choice = packets([r for r in runs[c] if r[4]], most, rank and rank[c]), {}
         for k in sorted(range(len(pkts)), key=lambda k: len(ways[pkts[k][0][4]])):  # the emptiest links; first what can only go one way
             size = sum(r[5] for r in pkts[k])
             after = lambda way, i: sorted((load[d][i] + size * h for d, _, h in way), reverse=True)
@@ -156,20 +222,13 @@ def tables(runs, xy, lanes=LANES, most=PKT):
                         for q, xy2 in at:
                             lists[q][index[xy2]][2] += 1
                     seen |= at
-    words = max(4 + 4 * (len(a) + len(b)) for ch in lists for a, b, _ in ch)
-    pages = -(-words * 4 // PAGE)
-    t = np.zeros((4, 110, pages * PAGE // 4), np.uint32)
-    for c in range(4):
-        for i, (a, b, n) in enumerate(lists[c]):
-            v = np.array([[len(a), len(b), n, 0]] + a + b, np.uint32).reshape(-1)
-            t[c, i, : v.size] = v
-    return t
+    return lists
 
 
 def packed(t):
     """tables() -> ([4 chips, pages, PAGE] uint8, {core index: (page, byte offset in it, bytes)}): each core's words only, small ones share pages"""
     b = t.view(np.uint32).reshape(4, 110, -1)
-    size = [int(max(-(-(4 + 4 * (b[c, i, 0] + b[c, i, 1])) * 4 // 64) * 64 for c in range(4))) for i in range(110)]
+    size = [int(max(-(-(4 + 4 * (b[c, i, 0] + (b[c, i, 1] & 0xFFFF) + (b[c, i, 1] >> 16))) * 4 // 64) * 64 for c in range(4))) for i in range(110)]
     where, page, at = {}, 0, 0
     for i in sorted(range(110), key=lambda i: -size[i]):
         if at and at + size[i] > PAGE:

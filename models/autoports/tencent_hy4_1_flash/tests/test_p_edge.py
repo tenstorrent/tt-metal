@@ -1,0 +1,181 @@
+"""Prefill, one edge between two halves of a layer: its two exchanges and the boundary as three programs and as one, on the same inputs.
+
+  python tests/test_p_edge.py [sizes] [rounds]     (tools/djob.sh)     default 2048,128,512 and 8 rounds of timing
+
+Both edges of a layer with experts, at the places they have in the chain: from o_proj to the experts, from the experts to the next
+attention. Inputs: random partial sums and residual, a real layer's norms and mix; everything else in L1 is garbage, another one in every
+run. The three programs' result is the reference. Fails if of the one program's
+  - the residual, the post weights, the next inputs on every chip or the images differ in one bit,
+  - anything else is written than its own regions,
+  - a path of its kernels was never taken (counts of p_s.hpp, S_CNT): rows that were ready when their turn came and that were waited for,
+    rows that left while the first exchange was under way, packets of the second exchange on a core whose first was not complete, a chip
+    that came late (chip 2 is held back 300 us in one run), a full ring; over all cases of this run,
+  - a core's flags at a lane are not as many as the programs the lane has seen. The control words live on from one size to the next, as
+    in the chain, and fewer cores have a boundary at 128 than at 512: the order of the sizes matters (512 behind 128).
+Times: traces of 20 edges, three programs and one in turns, on the host's clock; "moved lanes": the three programs with the lane cores of
+the one, to tell what their place costs."""
+import contextlib, sys, time
+import numpy as np, ttnn
+
+from models.autoports.tencent_hy4_1_flash.ref.hy_ref import Checkpoint
+from models.autoports.tencent_hy4_1_flash.tests.test_p_mm import tiles
+from models.autoports.tencent_hy4_1_flash.tools.probes import common
+from models.autoports.tencent_hy4_1_flash.tools.probes.common import mesh
+from models.autoports.tencent_hy4_1_flash.tt.decode.program import Hc
+from models.autoports.tencent_hy4_1_flash.tt.prefill import frame as F, shuffle as S, swa
+from models.autoports.tencent_hy4_1_flash.tt.prefill.constants import planes
+from models.autoports.tencent_hy4_1_flash.tt.prefill.device import dram, per_chip
+from models.autoports.tencent_hy4_1_flash.tt.weights import image as I
+
+LAYER, N = 5, 20
+COUNTS = ["row ready at its turn", "row waited for", "row left during the first exchange", "second exchange before the first was complete", "a chip came late", "ring full"]
+
+
+@contextlib.contextmanager
+def lanes(at):
+    was = S.LANES, S.tables.__defaults__
+    S.LANES, S.tables.__defaults__ = at, (at, *was[1][1:])
+    yield
+    S.LANES, S.tables.__defaults__ = was
+
+
+def bf16(x):
+    u = np.ascontiguousarray(x, np.float32).view(np.uint32)
+    return ((u + 0x7FFF + ((u >> 16) & 1)) >> 16).astype(np.uint16)
+
+
+WAIT = """#include "api/dataflow/dataflow_api.h"
+void kernel_main() {
+    const uint32_t n = get_arg_val<uint32_t>(0), t = get_timestamp_32b();
+    while (get_timestamp_32b() - t < n) {}
+}
+"""
+
+
+def wait_on(l1, chip, us):
+    """a program that keeps one chip busy, the others not"""
+    ttnn.generic_op([l1, l1], per_chip(lambda c: ttnn.ProgramDescriptor(kernels=[common.kernel(WAIT, [(0, 0)], rt={(0, 0): [us * 1350 if c == chip else 0]})], semaphores=[], cbs=[])))
+
+
+def main(sizes, rounds):
+    ck, taken, bad, control = Checkpoint(), np.zeros(6, np.int64), [], np.zeros((4, 110, F.IMG // 4), np.uint32)
+    lane = [F.GRID.index(c) for c in S.FREE_LANES]
+    others = [i for i in range(110) if i not in lane]
+    off = I.load(LAYER)[1]
+    with mesh("FABRIC_1D_RING", trace=60_000_000) as m:
+        two = np.stack([F.boundary_constants(*Hc(ck).after(LAYER, a)) for a in (True, False)])
+        consts = dram(m, np.repeat(two[None], 4, 0), F.PAGE)
+        for T in sizes:
+            R, rng = T // 32, np.random.default_rng(T)
+            f = F.Frame(m, T)
+            f.st.write(np.concatenate([control, np.zeros((4, 110, f.st.size // 4 - F.IMG // 4), np.uint32)], 2))
+            fr = lambda parked=False: F.Frame(m, T, l1=f.st.l1, parked=parked)
+            M = F.Mlp(fr(True), LAYER, off)
+            d, end = swa.l1_map(R, 18, F.IMG)
+            a = fr()
+            A, top = F.AttnIn(a, LAYER, off, np.zeros((110, 1024), np.uint32), 2), a.pp // 4096 * 4096
+            tables = top - F.MIMG if top - F.MIMG >= a.top else a.top - 4 * F.PAGE - 65536 - F.MIMG
+            O = F.Oproj(a, LAYER, off, 5, home=F.IMG + d["P_HOME"], tables=tables, t0=1)
+            kinds = [("attention to experts", O.out_at, O.end, M.m1.home, [(F.IMG, F.MIMG), (M.bias, F.PAGE)]),
+                     ("experts to attention", M.out_at, M.end, A.home, [(A.BASE, F.PAGE), (A.tables, F.MIMG), (O.m.base, F.MIMG)])]  # fmt: skip
+            for index, (name, out_at, end, home, loads) in enumerate(kinds):
+                images = [(dram(m, rng.integers(0, 1 << 32, (4, 110, b // 4), np.uint32), F.PAGE), b // F.PAGE, o) for o, b in loads]
+                edge = lambda fuse: F.Edge(fr(), out_at, end, home, 60, loads, fuse=fuse)
+                e3, e1 = edge(False), edge(True)
+                assert e1.fuse and not e3.fuse
+                with lanes(S.FREE_LANES):
+                    em = edge(False)
+                    pm = em.programs(consts, index, images)
+                p3, p1 = e3.programs(consts, index, images), e1.programs(consts, index, images)
+                g, n = S.groups(R)
+                src = [out_at(r, k) for r in range(R) for k in range(96)]
+                if F.OUTB == S.T8:  # 64 exponents, then 1024 signs and mantissas: values up to 0.03
+                    part = rng.integers(0, 256, (4, len(src), S.T8), np.uint8)
+                    part[:, :, :64] = 114 + part[:, :, :64] % 8
+                else:
+                    part = bf16(rng.standard_normal((4, len(src), 1024)) * 0.01)
+                keep = np.zeros((4, 110, 4 * n * 4096 + 8192), np.uint8)  # post weights and residual
+                for q in range(4):
+                    for i in [i for cores in g for i in cores]:
+                        keep[q, i, 4096:8192] = planes(rng.uniform(0.2, 1.5, (4, 32)).astype(np.float32)).view(np.uint8).reshape(-1)
+                        keep[q, i, 8192:] = np.ascontiguousarray(rng.standard_normal((4 * n, 1024)), np.float32).view(np.uint8).reshape(-1)
+
+                def run(progs, turn, late=False):
+                    """from new garbage -> L1 before and behind"""
+                    mem = np.random.default_rng(turn).integers(0, 1 << 32, (4, 110, f.st.size // 4), np.uint32)
+                    mem[:] = (mem & 0x00FF00FF) | (0x42004200 if turn % 2 else 0xC100C100)  # large finite numbers in both formats
+                    mem[:, :, : F.IMG // 4] = f.st.read()[:, :, : F.IMG // 4]
+                    by = mem.view(np.uint8).reshape(4, 110, -1)
+                    for j, (i, o) in enumerate(src):
+                        by[:, i, o : o + F.OUTB] = part[:, j].view(np.uint8)
+                    holds = sorted(i for cores in g for i in cores)
+                    by[:, holds, f.pp : f.pp + keep.shape[2]] = keep[:, holds]
+                    f.st.fill(mem)
+                    ttnn.synchronize_device(m)
+                    if late:
+                        wait_on(f.st.l1, 2, 300)
+                    for _, p, io in progs:
+                        ttnn.generic_op(io, p)
+                    ttnn.synchronize_device(m)
+                    return by, f.st.read().view(np.uint8).reshape(4, 110, -1)
+
+                look = [("next inputs", home, -(-16 // S.ROWS) * S.per(R) * 6 * 2048)] + [(f"image {i}", o, b) for i, (o, b) in enumerate(loads)]
+                holds = sorted(i for cores in g for i in cores)
+                part_of = lambda x: {**{k: x[:, :, o : o + b] for k, o, b in look}, "post weights and residual": x[:, holds, f.pp : f.pp + keep.shape[2]]}
+                mine = np.zeros(f.st.size, bool)
+                mine[: F.IMG] = True
+                for k, o, b, *_ in e1.f.regions:
+                    mine[o : o + b] = not k.startswith("source")
+                turn, count = 0, lambda: np.array(f.st.read()[:, :, 0x190 // 4 : 0x190 // 4 + 6]).astype(np.int64)
+                c0 = count()
+                for late in (False, True, False):
+                    a0, x0 = run(p3, turn)
+                    a1, x1 = run(p1, turn, late)
+                    turn += 1
+                    # places that nobody writes hold the same garbage in both
+                    diff = {k: int((v != part_of(x1)[k]).sum()) for k, v in part_of(x0).items()}
+                    stray = int((a1[:, :, ~mine] != x1[:, :, ~mine]).sum())
+                    moved = int((part_of(a1)["next inputs"] != part_of(x1)["next inputs"]).sum())
+                    print(f"RES {name} T {T}, chip 2 {'late' if late else 'in time'}: bytes that differ from three programs {diff}; written outside its regions {stray}; next inputs written {moved}", flush=True)
+                    if any(diff.values()) or stray or not moved:
+                        bad.append((T, name, late))
+                c = count() - c0
+                taken += c.sum((0, 1))
+                print(f"RES {name} T {T} paths taken in 3 runs: " + "; ".join(f"{k} {v}" for k, v in zip(COUNTS, c.sum((0, 1)))), flush=True)
+                tids = {}
+                for k, ps in (("three programs", p3), ("one program", p1), ("three, moved lanes", pm)):
+                    t = ttnn.begin_trace_capture(m, cq_id=0)
+                    for _ in range(N):
+                        for _, p, io in ps:
+                            ttnn.generic_op(io, p)
+                    ttnn.end_trace_capture(m, t, cq_id=0)
+                    tids[k] = t
+                us = {k: [] for k in tids}
+                for r in range(rounds):
+                    for k in list(tids)[:: 1 if r % 2 else -1]:
+                        ttnn.synchronize_device(m)
+                        t0 = time.perf_counter()
+                        ttnn.execute_trace(m, tids[k], cq_id=0, blocking=False)
+                        ttnn.synchronize_device(m)
+                        us[k].append((time.perf_counter() - t0) * 1e6 / N)
+                control = np.array(f.st.read()[:, :, : F.IMG // 4])
+                seq, flag = control[:, lane, 0x180 // 4], control[:, lane][:, :, 0x200 // 4 + np.array(others)]
+                wrong = int((flag != seq[..., None]).sum())
+                print(f"RES {name} T {T}: programs seen by the lanes {sorted(set(seq.reshape(-1).tolist()))}, flags that differ from it {wrong}", flush=True)
+                if wrong or not seq.all():
+                    bad.append((T, name, "flags"))
+                for t in tids.values():
+                    ttnn.release_trace(m, t)
+                v = {k: np.array(x) for k, x in us.items()}
+                gain = v["three programs"] - v["one program"]
+                print(f"RES SUMMARY {name} T {T}, us an edge: " + ", ".join(f"{k} {x.mean():.1f} ({x.min():.1f}-{x.max():.1f}, sd {x.std(ddof=1):.1f})" for k, x in v.items()) + f"; one program saves {gain.mean():.1f} +- {gain.std(ddof=1) / len(gain) ** 0.5:.1f}, round by round {[round(float(x), 1) for x in gain]}", flush=True)
+            f.st.free()
+    print("RES paths over all cases: " + "; ".join(f"{k} {v}" for k, v in zip(COUNTS, taken)))
+    bad += [f"never taken: {k}" for k, v in zip(COUNTS, taken) if not v]
+    print("RES", "FAIL" if bad else "PASS", bad)
+    sys.exit(bool(bad))
+
+
+if __name__ == "__main__":
+    a = sys.argv[1:]
+    main([int(x) for x in a[0].split(",")] if a else [2048, 128, 512], int(a[1]) if len(a) > 1 else 8)

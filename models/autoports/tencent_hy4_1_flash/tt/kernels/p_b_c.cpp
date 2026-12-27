@@ -60,6 +60,9 @@ void kernel_main() {
     B = get_common_arg_val<uint32_t>(0);
     compute_kernel_hw_startup<SrcOrder::Reverse>(C_B16, C_FW, C_O32);
     stamp(0);
+#ifdef FUSED
+    await(H_IN);
+#endif
     // 1. the block's output from the four chips' parts, and its square norm
     begin(C_PART);
     for (uint32_t h = 0; h < BN; ++h) {
@@ -176,4 +179,7 @@ void kernel_main() {
         tile_regs_release();
     }
     stamp(3);
+#ifdef FUSED
+    signal(H_FIN);
+#endif
 }

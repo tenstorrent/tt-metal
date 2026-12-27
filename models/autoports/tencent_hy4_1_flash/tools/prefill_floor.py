@@ -68,6 +68,7 @@ def parts(T, pos=0, ph=3):
         # 96 hidden tiles x (about 30 products and sums of tiles, 4 phases) per tile row of the chip's quarter; constants 16 KB per hidden tile
         "boundary": (max(fpu(96 * 30, 4), 96 * 16384 / BW * 1e6),) * 2 + ("FPU, about",),
         "shuffle in": (link(91),) * 2 + ("links",),
+        "edge": (link(121 + 91),) * 2 + ("links, both exchanges",),  # the two shuffles and the boundary in one program
         "matmul 1": (fpu(96 * 16 + 3 * 96 * 48, ph),) * 2 + ("FPU",),
         "shuffle 1": (link(106),) * 2 + ("links",),
         # 512 keys per token in fp32: read once, three SFPU cycles per 32 keys; the sort itself is not counted
