@@ -27,14 +27,17 @@ from tt_py_test_utils_common.moe_block_op_checks import assert_no_perf_failures
 
 
 @pytest.mark.parametrize("blocks", [1, 2, 4])
-def test_packed_route_rows_restore_owner_and_lane_order(blocks):
+def test_packed_route_rows_restore_owner_and_lane_order(blocks, monkeypatch):
     words = torch.arange(4 * 2560 * 20).reshape(4, 2560, 20)
     owners = []
     for sp in range(4):
         local = words[:, sp * 640 : (sp + 1) * 640].reshape(-1, 20)
         pieces = local.chunk(4 * blocks)
         owners.extend(torch.cat(pieces[tp::4]) for tp in range(4))
-    actual = packed_route_rows(torch.stack(owners).to(torch.uint32), blocks)
+    monkeypatch.setattr(ttnn, "get_device_tensors", lambda t: t.unbind())
+    monkeypatch.setattr(ttnn, "to_torch", lambda t: t)
+    head = SimpleNamespace(routing_rows=torch.stack(owners).to(torch.uint32), row_blocks=blocks)
+    actual = packed_route_rows(head)
     assert torch.equal(actual, words & 0xFFFF)
 
 
