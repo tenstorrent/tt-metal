@@ -97,6 +97,7 @@ def test_vision_model_small_image(mesh_device, config, reference, grid):
 ALTERNATING_TURNS = [index for pair in itertools.product(range(len(BUCKETS)), repeat=2) for index in pair]
 
 
+@CI
 @RING_TRACE
 @REAL
 def test_replay_alternates_buckets(mesh_device, config, reference):

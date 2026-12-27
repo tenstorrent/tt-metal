@@ -748,6 +748,7 @@
 - name: "(Kimi-K3-2.8T) MoonViT-V2 vision attention and block accuracy 64k, full model small-image and video accuracy and traced perf, real weights"
   # Attention and block: sampled rows from each ring chip vs an fp32 CPU reference.
   # Full model: a 48x48-patch image and video chunks of 2 to 4 frames, one on two chips, vs an fp32 CPU reference.
+  # Full model traces: every bucket's replayed in turn, outputs unchanged.
   # Media module: videos between images through prepare and encode.
   # Perf: traced full model on an image and a video chunk in every bucket, time only.
   # The tests carry the `ci` mark (`CI` in the folder's common.py).
