@@ -92,29 +92,33 @@ sampling: (surprise - fp32's entropy) / its deviation is between -1.0 and +1.5 p
 itself goes on with the loop of omni-227 (surprise 0.000 per token over its last 1349 tokens), gives the stray `<|message|>` 1.5 % (rank 11), and expects 37 +- 3 `???` in the last 800 positions of each reply where 31 were
 served. Not compared: the broken characters in gpqa-079, half an emoji within the same `"???"` habit, 47,000 tokens into the reply.
 
-## Served speed (build b10, `serve/bench.py`, natural text, card sampling, nothing cached)
-At least 16 requests per point; tokens/s are harmonic means over the requests, after the first token. All requests of a point arrive together, so the first token includes waiting for the others' prompts. The sweep ran last, after the API tests,
+## Served speed (build b14, `serve/bench.py`, natural text, card sampling, nothing cached)
+24 requests per point; tokens/s are harmonic means over the requests, after the first token. All requests of a point arrive together, so the first token includes waiting for the others' prompts. The sweep ran after the API tests,
 GPQA-10 and the SWE tasks on the same server. Steps sampled on the host in the sweep: 0.
 
-| tokens in | users | tokens/s per user | the same on b8 | tokens/s in total | first token, mean s | longest s |
+| tokens in | users | tokens/s per user | the same on b10 | tokens/s in total | first token, mean s | longest s |
 |---|---|---|---|---|---|---|
-| 128 | 1 | 171.3 | 181.0 | 171 | 0.03 | 0.03 |
-| 128 | 2 | 165.8 | 153.1 | 362 | 0.07 | 0.15 |
-| 128 | 4 | 151.1 | 115.1 | 633 | 0.13 | 0.20 |
-| 128 | 8 | 101.2 | 65.6 | 872 | 0.25 | 0.30 |
-| 128 | 16 | 69.5 | 59.2 | 1132 | 0.47 | 0.50 |
-| 4096 | 1 | 178.0 | 194.4 | 178 | 0.51 | 0.53 |
-| 4096 | 2 | 168.3 | 150.9 | 361 | 0.83 | 1.16 |
-| 4096 | 4 | 140.2 | 121.3 | 588 | 1.45 | 2.39 |
-| 4096 | 8 | 91.6 | 63.5 | 800 | 2.73 | 4.99 |
-| 4096 | 16 | 64.5 | 56.6 | 1040 | 5.38 | 10.34 |
-| 32768 | 1 | 196.4 | 175.0 | 196 | 4.59 | 4.64 |
-| 32768 | 2 | 155.3 | 163.0 | 355 | 7.26 | 9.94 |
-| 32768 | 4 | 125.8 | 126.2 | 533 | 12.60 | 20.58 |
-| 32768 | 8 | 87.2 | 44.4 | 743 | 23.47 | 42.70 |
-| 32768 | 16 | 49.3 | 36.5 | 794 | 45.76 | 87.81 |
+| 128 | 1 | 188.3 | 171.3 | 188 | 0.03 | 0.03 |
+| 128 | 2 | 141.5 | 165.8 | 299 | 0.07 | 0.15 |
+| 128 | 4 | 136.7 | 151.1 | 582 | 0.12 | 0.18 |
+| 128 | 8 | 104.9 | 101.2 | 909 | 0.22 | 0.25 |
+| 128 | 16 | 74.4 | 69.5 | 1206 | 0.35 | 0.37 |
+| 4096 | 1 | 201.7 | 178.0 | 202 | 0.51 | 0.52 |
+| 4096 | 2 | 190.2 | 168.3 | 417 | 0.82 | 1.15 |
+| 4096 | 4 | 145.7 | 140.2 | 597 | 1.44 | 2.38 |
+| 4096 | 8 | 112.4 | 91.6 | 961 | 2.70 | 4.96 |
+| 4096 | 16 | 73.6 | 64.5 | 1191 | 5.28 | 10.09 |
+| 32768 | 1 | 169.0 | 196.4 | 169 | 4.57 | 4.63 |
+| 32768 | 2 | 178.5 | 155.3 | 390 | 7.20 | 9.87 |
+| 32768 | 4 | 132.0 | 125.8 | 545 | 12.49 | 20.38 |
+| 32768 | 8 | 98.1 | 87.2 | 834 | 23.21 | 42.19 |
+| 32768 | 16 | 56.3 | 49.3 | 910 | 45.15 | 86.42 |
+| 131072 | 1 | 200.8 (4 requests) | not run | 201 | 23.2 | 23.3 |
+| 1047552 | 1 | 275 (1 request) | not run | 275 | 521 | 521 |
 
-At 1 and 2 users the values move by about 8 % from run to run: how predictable the replies are decides. At 16 users the first moments after the last prompt count too; in steady decoding 16 users get 64.7 tokens/s each at 4K (a cycle of 28.0 ms, 1.81
+131072 tokens with 2 to 7 users: the benchmark stopped itself (the first user's 1000 tokens were over before the second prompt was read); to be repeated with longer replies.
+
+At 1 and 2 users the values move by about 8 % from run to run: how predictable the replies are decides. At 16 users the first moments after the last prompt count too; in steady decoding 16 users got 64.7 tokens/s each on b10 at 4K (a cycle of 28.0 ms, 1.81
 tokens) and 56.5 at 32K (31.3 ms, 1.77 tokens); plain decoding would give 61 and 50. On b8, 8 and 16 users at 32K also suffered from KV blocks gathered on one bank (next section).
 
 **128 in / 128 out, 1 user, warm:** first token 26.5 to 27.5 ms (b8 to b10), floor 27 ms (one read of the weights for the prompt, 13.2 ms, and one decode step, 13.8 ms): at the floor, because the first token is drawn from the prefill
@@ -282,7 +286,7 @@ blocks passed on in chains. The table by part below is from before the last two.
 | 4096 | 0.51 | 0.193 | 38 % | not sampled |
 | 32768 | 4.28 to 4.29 | 1.68 | 39 % | 52 % |
 | 131072 | 21.5 | 8.42 | 39 % | 52 % |
-| 1048576 | 391, an estimate from 512-token chunks timed at 17 starts (440 before) | 193.7 | 49.5 % | 54 % (1233 MHz) |
+| 1048576 | 391, an estimate from bursts of eight 512-token chunks at 17 starts; the server took 521 on b14 (2026-12-27), 23 to 30 % more per chunk from 524K on, cause not found yet; a full run alone on the boards is to follow | 193.7 | 49.5 % | 54 % (1233 MHz) |
 
 **The clock:** near the start of a prompt every chip runs at its power limit (114 to 125 W measured, limit 125 W), which holds it at 963 to 1022 MHz instead of 1350. There
 only less energy per chunk helps. Board settings were not changed. Tried and closed: cores that wait by polling cost 1.6 W of the 125 (tests/probe_poll_power.py), so quieter waits gain nothing; reading the weights once per 512
