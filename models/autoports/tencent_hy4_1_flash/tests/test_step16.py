@@ -227,8 +227,95 @@ def speed(layers, ram):
         for (ctx, off), t in table.items() if turns else ():
             print(f"RES context {ctx}, {off} further, ms per step: " + "; ".join(f"{k}: {v:.3f}" for k, v in t.items()))
         if turns:
-            bad = [k for k, v in sums.items() if len(set(v)) > 1]
-            print(f"RES checksums of {len(turns)} builds at {len(sums)} places, {sum(map(len, sums.values()))} in all: " + (f"DIFFER at {bad}" if bad else "equal") + "; the first build's tokens and logits: " + (f"NO BASE at {poor}" if poor else "ok"), "FAIL" if bad or poor else "PASS", flush=True)
+            verdict(sums, poor, len(turns))
+        one.close()
+
+
+def verdict(sums, poor, builds):
+    """through check(), so that a difference or a poor base also ends the run with rc 1. Until 2026-12-27 16:30Z it was only printed"""
+    n, bad = sum(map(len, sums.values())), [k for k, v in sums.items() if len(set(v)) > 1]
+    check(f"checksums of {builds} builds at {len(sums)} places, {n} in all: equal", not bad, f"DIFFER at {bad}" if bad else "", of=n)
+    check("the first build is a base for comparing: at least 20 different tokens per user, logits that are numbers", not poor, f"NOT at {poor}" if poor else "")
+
+
+def state(layers, ram):
+    """Is the state that `speed` makes for 32K sound? Its greedy text falls into loops there. The one-user program goes on from the same state for three users, greedy; then all
+    16 with the sampler at temperature 1. Rules: DECODE16.md, "The synthetic state of the speed runs" """
+    from tokenizers import Tokenizer
+
+    from models.autoports.tencent_hy4_1_flash.ref.hy_ref import SNAP
+    from models.autoports.tencent_hy4_1_flash.tt.backend_api import Sampling
+
+    ck, tok, tab, tk = Checkpoint(), Golden("long32k").tokens, tables(ram), Tokenizer.from_file(f"{SNAP}/tokenizer.json")
+    N, blocks, ctx, steps, few = 3840, 17, 32768, 256, (6, 9, 15)
+    with mesh("FABRIC_1D_RING", trace=200_000_000) as m:  # as in speed, up to the free steps
+        one = OneUser(m, Weights(m, ck), tab, layers, slots=16, bail=300_000_000, pool_blocks=16 * blocks + 1, arena=Arena(m, M.PM_TOP + 4 * M.PM_GEN))
+        six = SixteenUsers(one, bail=300_000_000)
+        own = [1 + u * blocks + np.arange(blocks) for u in range(16)]
+        for u in range(16):
+            one.d.write_table(u, 0, own[u])
+        hist = [np.r_[120002, 120002, tok[1800 * u : 1800 * u + N + 121]] for u in range(16)]
+        slot, greedy = list(range(16)), [GREEDY] * 16
+        for p in range(N):
+            six.force([h[p : p + 3] for h in hist], [p] * 16, slot, greedy)
+            six.step()
+            if p < 2 and stuck(six.d, f"step {p}"):
+                return
+            if p == 1:
+                six.capture()
+        for u in range(16):
+            one.d.table[u, : ctx // 256] = np.resize(own[u][: N // 256], ctx // 256)
+            one.d.table[u, ctx // 256 - 1] = own[u][-1]
+        one.d._to_all(one.d.table, one.d.pool[3])
+        ttnn.synchronize_device(m)
+
+        def sixteen(sampling, look):
+            said, x = np.zeros((steps, 16), np.int64), np.zeros((steps, len(few), 120832), np.float32) if look else None
+            six.force([h[N : N + 3] for h in hist], [ctx - 256] * 16, slot, sampling)
+            for k in range(steps):
+                f = six.step()
+                if look:
+                    x[k] = six.read_logits()[list(few)]
+                said[k] = six.tokens(f)
+            return said, x
+
+        a, xa = sixteen(greedy, True)
+        crc = zlib.crc32(np.ascontiguousarray(a[100:120][::-1]).tobytes())  # as speed counts them: the last 20 of 120 steps, the newest first
+        check("the state is that of the speed runs: the free tokens' checksum is 8bf2da8a", crc == 0x8BF2DA8A, f"{crc:08x}")
+        if stuck(six.d, "16 users, greedy"):
+            return
+        print(f"RES different greedy tokens per user in {steps} steps: {[len(set(v)) for v in a.T.tolist()]}", flush=True)
+        for i, u in enumerate(few):
+            b, y = np.zeros(steps, np.int64), None
+            one.force(hist[u][N : N + 3], ctx - 256, u, GREEDY)
+            gap = np.zeros(steps)
+            for k in range(steps):
+                b[k] = one.token(one.step())
+                y = one.d.read_logits().reshape(-1)
+                t = np.sort(np.partition(y, -2)[-2:])
+                gap[k] = t[1] - t[0]
+            if one.d.stuck_report():
+                return check(f"one user, user {u}: no wait gave up", False)
+            d = np.flatnonzero(b != a[:, u])
+            t = np.sort(np.partition(xa[:, i], -2, axis=1)[:, -2:], axis=1)
+            gap16 = t[:, 1] - t[:, 0]
+            if len(d):
+                k = int(d[0])
+                note = f"first difference at step {k}: {a[k, u]} with 16 users, first two logits {gap16[k]:.4f} apart; {b[k]} with one, {gap[k]:.4f} apart"
+            else:
+                note = f"{steps} of {steps} tokens the same; smallest distance of the first two logits {gap16.min():.4f}, one user {gap.min():.4f}"
+            check(f"(a) user {u}: one user says the same, or the first difference is a near tie (below 0.1)", not len(d) or min(gap16[d[0]], gap[d[0]]) < 0.1, note)
+            print(f"RES (c) user {u} has read last: {tk.decode(hist[u][N + 2 - 39 : N + 3].tolist(), skip_special_tokens=False)!r}", flush=True)
+            print(f"RES (c) user {u} says, 16 users:  {tk.decode(a[:40, u].tolist(), skip_special_tokens=False)!r}", flush=True)
+            print(f"RES (c) user {u} says, one user:  {tk.decode(b[:40].tolist(), skip_special_tokens=False)!r}; different tokens {len(set(b.tolist()))}", flush=True)
+        again, _ = sixteen(greedy, False)
+        check("16 users again, after the one-user steps: the same tokens, so all began from one state", (again == a).all(), f"{int((again == a).sum())} of {a.size}")
+        c, _ = sixteen([Sampling(1.0, 1000 + u) for u in range(16)], False)
+        kinds = [len(set(v)) for v in c.T.tolist()]
+        check(f"(b) sampler at temperature 1: at least 20 different tokens per user in {steps} steps", min(kinds) >= 20, str(kinds))
+        for u in few:
+            print(f"RES (b) user {u} says at temperature 1: {tk.decode(c[:40, u].tolist(), skip_special_tokens=False)!r}", flush=True)
+        stuck(six.d, "16 users at the end")
         one.close()
 
 
@@ -810,6 +897,8 @@ if __name__ == "__main__":
     layers = list(range(a, b + 1))
     if sys.argv[2] == "speed":
         speed(layers, "ram" in sys.argv)
+    elif sys.argv[2] == "state":
+        state(layers, "ram" in sys.argv)
     elif sys.argv[2] == "few":
         few(layers, "ram" in sys.argv)
     elif sys.argv[2] == "repeat":

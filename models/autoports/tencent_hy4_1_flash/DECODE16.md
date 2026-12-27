@@ -499,6 +499,18 @@ One run, whatever it gives. The one-user program missed top-1 on this text by on
 Row 11, another slot, its own read of the prompt, five steps later: 3,072 of 3,072 rows of logits bit for bit those of row 2. Logits are numbers in 3,077 of 3,077 steps, no wait gave up.
 That it passes where one user fails (2,918, 1227_100104_spec, KL 0.0138) is two positions of 3,072, far inside the interval: the two programs are equally accurate here, and the text's top-1 lies at the bound for both.
 
+### The synthetic state of the speed runs (27 December, rules of 16:25Z before the run)
+`test_step16 speed` makes every context above 4K by hand: 3,840 real tokens per user again and again through the page table, positions set forward, and window rows in the ring whose rotary part belongs to their old positions. **At 32K its users fall into loops**: in 256 free greedy steps
+46, 8, 13, 15, 12, 27, 3, 14, 14, 1, 16, 25, 47, 25, 44, 5 different tokens (1227_145516_step16, a4cc1f68425); by the rule of 20 the comparisons at 32K FAILED. 4K (20 to 82), 128K (23 to 77) and 1M (36 to 103) meet it. All 16 checksums are those of 1227_130223.
+- **Times.** Such text needs fewer experts than real text. 16 real texts, read by prefill, 400 forced steps (1227_100717_guess, plain build): 23.56 ms at 32K, not 21.4 to 21.7; 23.77 at 4K. So every 16-user time above 4K in this file that comes from `speed` is a time on a synthetic state and probably too short. tests/test_real16.py gives the figures to report.
+- **Decisions that rested on it.** Page (off) was decided on this state alone: 0.088 ms at 32K against a limit of 0.1. So were HY41_SUM=1, ROT=4, the ring splits and the scorers' order. Guesses and late writes (both out) were decided on real texts by prefill (test_guess), only the forecast used this state.
+  Two builds were always compared in the same state, on the same tokens and the same experts, so their differences hold for that state. How they carry over to real text, with about 27 experts more per layer, is not measured.
+- **Return code.** The verdict line over the checksums was printed but did not end the run with rc 1, from eb3f38477b8 to a4cc1f68425, neither for a mismatch nor for a poor base. Three runs have that line, and none says DIFFER: 1227_130223, 1227_143248, 1227_145516. The last one says FAIL and ended with rc 0. Before eb3f38477b8 checksums were only printed and compared by eye. Now both go through check().
+
+Is the state itself sound, or does a kernel fault make the loops? `test_step16 state` (limits by the coordinator, before the run):
+(a) from the same state the one-user program says the same 256 greedy tokens for users 6, 9 and 15 as the 16-user program, or their first difference lies where the first two logits are less than 0.1 apart in either program;
+(b) all 16 users with the sampler at temperature 1: at least 20 different tokens each in 256 steps; (c) the text that users 6, 9 and 15 read last and say first is printed. If (a) and (b) hold, the comparisons at 32K count, and the count uses the sampler from then on. If one fails, the final build stops.
+
 ### What is left at 32K on the final setting (paper, 2026-12-26 19:10Z; nothing here is built)
 Times: the fixed step of 3d77ca4766d with SUM=1 (1226_151549), 133.5 experts per layer. The final setting adds ROT=4 (+0.05 measured) and the router's exact sums (at most 1.8 us x 41 = 0.07, estimated): about
 21.4 ms; measured since: 21.48 at 134.6 experts, 21.43 at 134 (1226_204136). The table is still that of 3d77ca4766d. Floor: tools/roofline.py's bytes at 512 GB/s with the same experts, 15.07 ms.
