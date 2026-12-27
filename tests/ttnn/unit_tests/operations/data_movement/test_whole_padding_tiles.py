@@ -62,6 +62,7 @@ _OPS = {
     "repeat_height": lambda t: ttnn.repeat(t, [2, 1]),
     "repeat_width": lambda t: ttnn.repeat(t, [1, 2]),
     "repeat_ones": lambda t: ttnn.repeat(t, [1, 1]),
+    "repeat_zero": lambda t: ttnn.repeat(t, [0, 2]),
     "repeat_new_dim": lambda t: ttnn.repeat(t, [2] + [1] * len(t.shape)),
     "pad_tiles": lambda t: ttnn.pad(t, [(0, 32), (0, 32)], 1.5),
     "pad_partial_tile": lambda t: ttnn.pad(t, [(0, 5), (0, 7)], 1.5),

@@ -11,10 +11,13 @@
 #include <utility>
 #include "ttnn/operations/core/core.hpp"
 #include "ttnn/operations/core/program_cache_l1.hpp"
+#include "ttnn/operations/data_movement/copy/copy.hpp"
 #include "ttnn/operations/data_movement/pad/pad.hpp"
 #include "ttnn/operations/data_movement/squeeze/squeeze.hpp"
 #include "ttnn/operations/data_movement/reshape_on_device/reshape.hpp"
 #include "ttnn/operations/data_movement/reshape_view/reshape.hpp"
+#include "ttnn/operations/experimental/reshape/view.hpp"
+#include "ttnn/tensor/tensor_ops.hpp"
 
 #include <bit>
 #include <numeric>
@@ -809,6 +812,45 @@ ttnn::Tensor with_default_tile_padding(
         /*pad_value=*/std::nullopt,
         TileReshapeMapMode::CACHE,
         sub_core_grids);
+}
+
+ttnn::Tensor with_whole_padding_tiles(
+    const ttnn::Tensor& tensor,
+    const ttnn::Shape& padded_shape,
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids) {
+    const auto& current = tensor.padded_shape();
+    if (current == padded_shape) {
+        return tensor;
+    }
+    TT_FATAL(
+        current.rank() == padded_shape.rank(), "Cannot pad shape {} to {}: the ranks differ", current, padded_shape);
+    ttsl::SmallVector<std::array<uint32_t, 2>> padding;
+    for (size_t i = 0; i < current.rank(); ++i) {
+        TT_FATAL(padded_shape[i] >= current[i], "Cannot pad shape {} to the smaller {}", current, padded_shape);
+        padding.push_back({0, padded_shape[i] - current[i]});
+    }
+    // Viewed with its padding as data, the tensor is tile aligned and pad only moves tiles.
+    const auto padded = ttnn::pad(
+        ttnn::experimental::view(tensor, current, current),
+        padding,
+        0.0f,
+        /*use_multicore=*/true,
+        /*memory_config_arg=*/std::nullopt,
+        sub_core_grids);
+    return ttnn::experimental::view(padded, tensor.logical_shape(), padded_shape);
+}
+
+ttnn::Tensor allocate_with_default_padding(const ttnn::Tensor& output) {
+    return ttnn::create_device_tensor(
+        tt::tt_metal::TensorSpec(
+            output.logical_shape(),
+            tt::tt_metal::TensorLayout(output.dtype(), output.tensor_spec().page_config(), output.memory_config())),
+        output.device(),
+        output.tensor_topology());
+}
+
+void copy_into_padded_output(const ttnn::Tensor& result, const ttnn::Tensor& output) {
+    ttnn::copy(with_whole_padding_tiles(result, output.padded_shape(), std::nullopt), output);
 }
 
 uint32_t pack_scalar_into_uint32(DataType dtype, float value) {

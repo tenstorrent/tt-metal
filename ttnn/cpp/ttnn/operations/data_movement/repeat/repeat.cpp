@@ -107,10 +107,11 @@ ttnn::Tensor repeat_last_dim_rm(
 
 std::tuple<ttnn::Tensor, ttsl::SmallVector<uint32_t>> match_input_rank(
     const ttnn::Tensor& tensor, const ttsl::SmallVector<uint32_t>& repetition_vector) {
-    // Repeating pages repeats whole padding tiles too, so they have to go first. All ones is only a copy, which
-    // handles them.
-    const bool repeats =
-        std::any_of(repetition_vector.cbegin(), repetition_vector.cend(), [](const uint32_t r) { return r != 1; });
+    // Repeating pages repeats whole padding tiles too, so they have to go first. All ones is only a copy, which handles
+    // them, and with a zero the output is empty and the input is not read.
+    const auto is = [](const uint32_t n) { return [n](const uint32_t r) { return r == n; }; };
+    const bool repeats = !std::all_of(repetition_vector.cbegin(), repetition_vector.cend(), is(1)) &&
+                         std::none_of(repetition_vector.cbegin(), repetition_vector.cend(), is(0));
     auto working_tensor = repeats ? with_default_tile_padding(tensor) : tensor;
     const auto& input_shape = tensor.logical_shape();
     ttsl::SmallVector<uint32_t> working_repetition_vector;
