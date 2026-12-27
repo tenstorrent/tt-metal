@@ -36,11 +36,11 @@ def attention(layer, x, captured, length):
         old = logical(captured[name], table[: prefix // 128])
         out = torch.empty(2, length, 128, dtype=torch.float32)
         out[:, :prefix].copy_(old)
-        if name == "k" and "k_low" in captured:
-            # This reconstruction uses exact FP32 suffix queries and
-            # all available prefix key terms. The TT score omits the
-            # Q-low times K-low product.
-            low = logical(captured["k_low"], table[: prefix // 128])
+        if name + "_low" in captured:
+            # Reconstruct the available device prefix planes in FP32.
+            # This models stored data, not omitted low × low products
+            # in the device QK and attention-value contractions.
+            low = logical(captured[name + "_low"], table[: prefix // 128])
             out[:, :prefix].add_(low)
         out[:, prefix:].copy_(proj(norm).view(rows, 2, 128).transpose(0, 1))
         return out
