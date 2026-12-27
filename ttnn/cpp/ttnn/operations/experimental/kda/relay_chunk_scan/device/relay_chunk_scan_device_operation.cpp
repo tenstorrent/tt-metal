@@ -32,13 +32,13 @@ void RelayChunkScanOperation::validate_on_program_cache_hit(const operation_attr
         {&in.initial_state, "initial_state"},
         {&in.actual_start, "actual_start"},
         {&in.landing, "landing"},
-        {&in.gate_workspace, "gate_workspace"},
+        {in.gate_workspace ? &*in.gate_workspace : nullptr, "gate_workspace"},
         {&in.final_e, "final_e"},
         {&in.final_b, "final_b"},
-        {&in.gate_input, "gate_input"},
+        {in.gate_input ? &*in.gate_input : nullptr, "gate_input"},
         {in.gate_local ? &*in.gate_local : nullptr, "gate_local"},
-        {&in.gate_weight, "gate_weight"},
-        {&in.norm_weight, "norm_weight"},
+        {in.gate_weight ? &*in.gate_weight : nullptr, "gate_weight"},
+        {in.norm_weight ? &*in.norm_weight : nullptr, "norm_weight"},
         {in.slab_index ? &*in.slab_index : nullptr, "slab_index"}};
     kda_factory_detail::check_allocated_on_device(in.packed, tensors, operation_name);
     kda_factory_detail::check_distinct_buffers(tensors, operation_name);
@@ -66,7 +66,11 @@ void RelayChunkScanOperation::validate_on_program_cache_miss(
     kda_factory_detail::check_same_device(in.packed, in.initial_state, operation_name, "initial_state");
     const auto& state = in.initial_state.logical_shape();
     if (in.slab_index) {
-        TT_FATAL(state.rank() == 4 && state[2] == state[3], "{}: slab must be [entries, H, K, K]", operation_name);
+        TT_FATAL(
+            state.rank() == 4 && state[2] > 0 && state[3] > 0 &&
+                (state[3] == state[2] || (state[3] == attrs.raw_output_width && state[3] < state[2])),
+            "{}: slab must be [entries, H, K, K] or [entries, H, K, raw_output_width] for raw output",
+            operation_name);
         kda_factory_detail::check_slab_index(
             in.packed,
             in.initial_state,
@@ -108,13 +112,31 @@ void RelayChunkScanOperation::validate_on_program_cache_miss(
     const uint32_t senders = 2 * attrs.num_links;
     const uint32_t chunks = attrs.local_rows / tt::constants::TILE_HEIGHT;
     TT_FATAL(attrs.num_links > 0, "{}: needs at least one link", operation_name);
-    const uint32_t relay_cores = relay_chunk_scan_relay_cores(heads, attrs.num_links);
+    kda_factory_detail::check_allocated_device_tensor(in.landing, operation_name, "landing");
+    kda_factory_detail::check_layout(in.landing, tt::tt_metal::Layout::TILE, operation_name, "landing");
+    kda_factory_detail::check_dtype(in.landing, tt::tt_metal::DataType::FLOAT32, operation_name, "landing");
+    kda_factory_detail::check_same_device(in.packed, in.landing, operation_name, "landing");
+    const auto& memory = in.landing.memory_config();
+    TT_FATAL(
+        memory.buffer_type() == tt::tt_metal::BufferType::L1 &&
+            memory.memory_layout() == tt::tt_metal::TensorMemoryLayout::HEIGHT_SHARDED &&
+            memory.shard_spec().has_value(),
+        "{}: landing must be height-sharded in L1",
+        operation_name);
+    const auto& shard = *memory.shard_spec();
+    const uint32_t landing_states = shard.shape[0] / key_dim;
+    TT_FATAL(
+        landing_states == relay_landing_slots || landing_states == 2 * relay_landing_slots,
+        "{}: landing must provide entry and final states for one or two heads per relay core",
+        operation_name);
+    const RelayPlacement placement{heads, attrs.num_links, landing_states / relay_landing_slots};
+    const uint32_t relay_cores = placement.relay_cores();
     TT_FATAL(
         attrs.cores.size() > senders + relay_cores && (attrs.cores.size() - senders - relay_cores) % heads == 0,
         "{}: needs the same number of cores per head, then two senders per link, then {} relay cores",
         operation_name,
         relay_cores);
-    const uint32_t cores_per_head = relay_chunk_scan_cores_per_head(attrs.cores.size(), heads, attrs.num_links);
+    const uint32_t cores_per_head = placement.cores_per_head(attrs.cores.size());
     TT_FATAL(
         chunks % cores_per_head == 0,
         "{}: a head's {} cores must split its {} chunks evenly",
@@ -179,18 +201,6 @@ void RelayChunkScanOperation::validate_on_program_cache_miss(
         fabric_packet_headers_per_risc(mesh->arch()));
 
     const std::vector<CoreCoord> relay_core_list(attrs.cores.end() - relay_cores, attrs.cores.end());
-    kda_factory_detail::check_allocated_device_tensor(in.landing, operation_name, "landing");
-    kda_factory_detail::check_layout(in.landing, tt::tt_metal::Layout::TILE, operation_name, "landing");
-    kda_factory_detail::check_dtype(in.landing, tt::tt_metal::DataType::FLOAT32, operation_name, "landing");
-    kda_factory_detail::check_same_device(in.packed, in.landing, operation_name, "landing");
-    const auto& memory = in.landing.memory_config();
-    TT_FATAL(
-        memory.buffer_type() == tt::tt_metal::BufferType::L1 &&
-            memory.memory_layout() == tt::tt_metal::TensorMemoryLayout::HEIGHT_SHARDED,
-        "{}: landing must be height-sharded in L1",
-        operation_name);
-    const auto& shard = *memory.shard_spec();
-    constexpr uint32_t landing_states = relay_landing_slots * relay_chunk_scan_heads_per_relay_core;
     TT_FATAL(
         in.landing.physical_volume() == landing_states * relay_cores * key_dim * key_dim &&
             shard.shape[0] == landing_states * key_dim && shard.shape[1] == key_dim &&
@@ -200,33 +210,51 @@ void RelayChunkScanOperation::validate_on_program_cache_miss(
         landing_states,
         key_dim,
         key_dim);
-    // The output gate's workspace, on the correction cores.
-    const std::vector<CoreCoord> gate_cores(attrs.cores.begin(), attrs.cores.begin() + heads * cores_per_head);
-    kda_factory_detail::check_allocated_device_tensor(in.gate_workspace, operation_name, "gate_workspace");
-    kda_factory_detail::check_same_device(in.packed, in.gate_workspace, operation_name, "gate_workspace");
-    kda_factory_detail::check_layout(in.gate_workspace, tt::tt_metal::Layout::TILE, operation_name, "gate_workspace");
-    kda_factory_detail::check_dtype(
-        in.gate_workspace, tt::tt_metal::DataType::FLOAT32, operation_name, "gate_workspace");
-    const auto& workspace = in.gate_workspace.memory_config();
-    TT_FATAL(
-        workspace.buffer_type() == tt::tt_metal::BufferType::L1 &&
-            workspace.memory_layout() == tt::tt_metal::TensorMemoryLayout::HEIGHT_SHARDED &&
-            kda_factory_detail::same_cores(workspace.shard_spec()->grid, gate_cores),
-        "{}: gate_workspace must be height-sharded in L1 over the correction cores",
-        operation_name);
+    const bool raw = attrs.raw_output_width != 0;
+    if (raw) {
+        TT_FATAL(
+            attrs.raw_output_width <= key_dim && attrs.raw_output_width % tt::constants::TILE_WIDTH == 0 &&
+                attrs.output_dtype == tt::tt_metal::DataType::FLOAT32,
+            "{}: raw output needs FLOAT32 and a tile-aligned width <= K",
+            operation_name);
+        TT_FATAL(
+            !in.gate_workspace && !in.gate_input && !in.gate_local && !in.gate_weight && !in.norm_weight,
+            "{}: raw output does not take gate or norm tensors",
+            operation_name);
+    } else {
+        TT_FATAL(
+            in.gate_workspace && in.gate_input && in.gate_weight && in.norm_weight,
+            "{}: gated output requires gate_workspace, gate_input, gate_weight and norm_weight",
+            operation_name);
+        // The output gate's workspace, on the correction cores.
+        const std::vector<CoreCoord> gate_cores(attrs.cores.begin(), attrs.cores.begin() + heads * cores_per_head);
+        kda_factory_detail::check_allocated_device_tensor(*in.gate_workspace, operation_name, "gate_workspace");
+        kda_factory_detail::check_same_device(in.packed, *in.gate_workspace, operation_name, "gate_workspace");
+        kda_factory_detail::check_layout(
+            *in.gate_workspace, tt::tt_metal::Layout::TILE, operation_name, "gate_workspace");
+        kda_factory_detail::check_dtype(
+            *in.gate_workspace, tt::tt_metal::DataType::FLOAT32, operation_name, "gate_workspace");
+        const auto& workspace = in.gate_workspace->memory_config();
+        TT_FATAL(
+            workspace.buffer_type() == tt::tt_metal::BufferType::L1 &&
+                workspace.memory_layout() == tt::tt_metal::TensorMemoryLayout::HEIGHT_SHARDED &&
+                kda_factory_detail::same_cores(workspace.shard_spec()->grid, gate_cores),
+            "{}: gate_workspace must be height-sharded in L1 over the correction cores",
+            operation_name);
+    }
     kda_factory_detail::check_distinct_buffers(
         {{&in.packed, "packed"},
          {&in.terms, "terms"},
          {&in.initial_state, "initial_state"},
          {&in.actual_start, "actual_start"},
          {&in.landing, "landing"},
-         {&in.gate_workspace, "gate_workspace"},
+         {in.gate_workspace ? &*in.gate_workspace : nullptr, "gate_workspace"},
          {&in.final_e, "final_e"},
          {&in.final_b, "final_b"},
-         {&in.gate_input, "gate_input"},
+         {in.gate_input ? &*in.gate_input : nullptr, "gate_input"},
          {in.gate_local ? &*in.gate_local : nullptr, "gate_local"},
-         {&in.gate_weight, "gate_weight"},
-         {&in.norm_weight, "norm_weight"},
+         {in.gate_weight ? &*in.gate_weight : nullptr, "gate_weight"},
+         {in.norm_weight ? &*in.norm_weight : nullptr, "norm_weight"},
          {in.slab_index ? &*in.slab_index : nullptr, "slab_index"}},
         operation_name);
     for (const auto& [tensor, name] : {std::pair{&in.final_e, "final_e"}, std::pair{&in.final_b, "final_b"}}) {
@@ -289,65 +317,67 @@ void RelayChunkScanOperation::validate_on_program_cache_miss(
         operation_name,
         heads,
         attrs.num_heads);
-    std::vector<std::pair<const Tensor*, const char*>> norm_tensors = {
-        {&in.gate_input, "gate_input"}, {&in.gate_weight, "gate_weight"}, {&in.norm_weight, "norm_weight"}};
-    if (in.gate_local) {
-        norm_tensors.emplace_back(&*in.gate_local, "gate_local");
-    }
-    for (const auto& [tensor, name] : norm_tensors) {
-        kda_factory_detail::check_allocated_device_tensor(*tensor, operation_name, name);
-        kda_factory_detail::check_layout(*tensor, tt::tt_metal::Layout::TILE, operation_name, name);
-        if (tensor != &in.gate_weight) {
-            kda_factory_detail::check_dtype(*tensor, tt::tt_metal::DataType::BFLOAT16, operation_name, name);
-        } else {
-            TT_FATAL(
-                tensor->dtype() == tt::tt_metal::DataType::BFLOAT16 ||
-                    tensor->dtype() == tt::tt_metal::DataType::BFLOAT8_B ||
-                    tensor->dtype() == tt::tt_metal::DataType::BFLOAT4_B,
-                "{}: gate_weight must be BFLOAT16, BFLOAT8_B or BFLOAT4_B, got {}",
-                operation_name,
-                tensor->dtype());
+    if (!raw) {
+        std::vector<std::pair<const Tensor*, const char*>> norm_tensors = {
+            {&*in.gate_input, "gate_input"}, {&*in.gate_weight, "gate_weight"}, {&*in.norm_weight, "norm_weight"}};
+        if (in.gate_local) {
+            norm_tensors.emplace_back(&*in.gate_local, "gate_local");
         }
-        kda_factory_detail::check_interleaved(*tensor, operation_name, name);
-        kda_factory_detail::check_same_device(in.packed, *tensor, operation_name, name);
-    }
-    const auto& input_shape = in.gate_input.logical_shape();
-    TT_FATAL(
-        input_shape.rank() == 3 && input_shape[0] == heads / attrs.num_heads && input_shape[1] == attrs.local_rows &&
-            input_shape[2] % (2 * tt::constants::TILE_WIDTH) == 0,
-        "{}: gate_input {} must be [{}, {}, X] with X a multiple of 2 tiles",
-        operation_name,
-        input_shape,
-        heads / attrs.num_heads,
-        attrs.local_rows);
-    TT_FATAL(
-        in.gate_weight.logical_shape() == Shape({input_shape[2], attrs.num_heads * key_dim}),
-        "{}: gate_weight {} must be [X, H*K] = [{}, {}]",
-        operation_name,
-        in.gate_weight.logical_shape(),
-        input_shape[2],
-        attrs.num_heads * key_dim);
-    if (in.gate_local) {
-        const uint32_t tp_size = mesh->shape().dims() == 2 ? mesh->shape()[1 - attrs.sequence_parallel_axis] : 1;
+        for (const auto& [tensor, name] : norm_tensors) {
+            kda_factory_detail::check_allocated_device_tensor(*tensor, operation_name, name);
+            kda_factory_detail::check_layout(*tensor, tt::tt_metal::Layout::TILE, operation_name, name);
+            if (tensor != &*in.gate_weight) {
+                kda_factory_detail::check_dtype(*tensor, tt::tt_metal::DataType::BFLOAT16, operation_name, name);
+            } else {
+                TT_FATAL(
+                    tensor->dtype() == tt::tt_metal::DataType::BFLOAT16 ||
+                        tensor->dtype() == tt::tt_metal::DataType::BFLOAT8_B ||
+                        tensor->dtype() == tt::tt_metal::DataType::BFLOAT4_B,
+                    "{}: gate_weight must be BFLOAT16, BFLOAT8_B or BFLOAT4_B, got {}",
+                    operation_name,
+                    tensor->dtype());
+            }
+            kda_factory_detail::check_interleaved(*tensor, operation_name, name);
+            kda_factory_detail::check_same_device(in.packed, *tensor, operation_name, name);
+        }
+        const auto& input_shape = in.gate_input->logical_shape();
         TT_FATAL(
-            tp_size > 1 && input_shape[2] % (tp_size * tt::constants::TILE_WIDTH) == 0 &&
-                in.gate_local->logical_shape() == Shape({input_shape[0], input_shape[1], input_shape[2] / tp_size}),
-            "{}: gate_local {} must be gate_input's TP slice [{}, {}, X / {}] (TP > 1)",
+            input_shape.rank() == 3 && input_shape[0] == heads / attrs.num_heads &&
+                input_shape[1] == attrs.local_rows && input_shape[2] % (2 * tt::constants::TILE_WIDTH) == 0,
+            "{}: gate_input {} must be [{}, {}, X] with X a multiple of 2 tiles",
             operation_name,
-            in.gate_local->logical_shape(),
-            input_shape[0],
-            input_shape[1],
-            tp_size);
+            input_shape,
+            heads / attrs.num_heads,
+            attrs.local_rows);
+        TT_FATAL(
+            in.gate_weight->logical_shape() == Shape({input_shape[2], attrs.num_heads * key_dim}),
+            "{}: gate_weight {} must be [X, H*K] = [{}, {}]",
+            operation_name,
+            in.gate_weight->logical_shape(),
+            input_shape[2],
+            attrs.num_heads * key_dim);
+        if (in.gate_local) {
+            const uint32_t tp_size = mesh->shape().dims() == 2 ? mesh->shape()[1 - attrs.sequence_parallel_axis] : 1;
+            TT_FATAL(
+                tp_size > 1 && input_shape[2] % (tp_size * tt::constants::TILE_WIDTH) == 0 &&
+                    in.gate_local->logical_shape() == Shape({input_shape[0], input_shape[1], input_shape[2] / tp_size}),
+                "{}: gate_local {} must be gate_input's TP slice [{}, {}, X / {}] (TP > 1)",
+                operation_name,
+                in.gate_local->logical_shape(),
+                input_shape[0],
+                input_shape[1],
+                tp_size);
+        }
+        TT_FATAL(
+            in.norm_weight->logical_shape().rank() == 1 && in.norm_weight->logical_shape()[0] == key_dim,
+            "{}: norm_weight must be [K] with K = {}",
+            operation_name,
+            key_dim);
+        TT_FATAL(
+            std::isfinite(attrs.norm_epsilon) && attrs.norm_epsilon > 0.0f,
+            "{}: norm_epsilon must be finite and positive",
+            operation_name);
     }
-    TT_FATAL(
-        in.norm_weight.logical_shape().rank() == 1 && in.norm_weight.logical_shape()[0] == key_dim,
-        "{}: norm_weight must be [K] with K = {}",
-        operation_name,
-        key_dim);
-    TT_FATAL(
-        std::isfinite(attrs.norm_epsilon) && attrs.norm_epsilon > 0.0f,
-        "{}: norm_epsilon must be finite and positive",
-        operation_name);
     TT_FATAL(
         attrs.output_dtype == tt::tt_metal::DataType::FLOAT32 || attrs.output_dtype == tt::tt_metal::DataType::BFLOAT16,
         "{}: output_dtype must be FLOAT32 or BFLOAT16",
@@ -389,7 +419,8 @@ RelayChunkScanOperation::spec_return_value_t RelayChunkScanOperation::compute_ou
     const uint32_t value_dim = in.initial_state.logical_shape()[-1];
     return {
         spec(
-            Shape({heads / attrs.num_heads, attrs.local_rows, attrs.num_heads * value_dim}),
+            attrs.raw_output_width ? Shape({heads, attrs.local_rows, attrs.raw_output_width})
+                                   : Shape({heads / attrs.num_heads, attrs.local_rows, attrs.num_heads * value_dim}),
             attrs.output_dtype,
             attrs.output_mem_config),
         in.slab_index
@@ -416,14 +447,20 @@ RelayChunkScanOperation::create_op_performance_model(
     const double key_dim = geometry.key_dim;
     const double rows = attrs.local_rows;
     // Per head: one hop S_out = S_in + E S_in + B (E = A - I), then each chunk row's F0 + (FI - F0) @ seed, and the
-    // head's output gate x @ W over its rows.
-    const double gate_k = in.gate_input.logical_shape()[-1];
+    // head's output gate x @ W over its rows. The raw correction keeps all K terms in the
+    // reduction and forms only the requested columns. The hop and FI - F0 still use all K.
+    const double state_dim = in.initial_state.logical_shape()[-1];
+    const double output_dim = attrs.raw_output_width ? attrs.raw_output_width : key_dim;
+    const double gate_k = in.gate_input ? in.gate_input->logical_shape()[-1] : 0;
     const KdaFpuWork work{
-        .fpu_matrix_flops = heads * 2.0 * ((key_dim + rows) * key_dim * key_dim + rows * gate_k * key_dim),
-        .fpu_add_ops = heads * (key_dim + rows) * key_dim,
+        .fpu_matrix_flops = heads * 2.0 * key_dim * (key_dim * state_dim + rows * output_dim + rows * gate_k),
+        .fpu_add_ops = heads * (key_dim * state_dim + rows * key_dim),
     };
-    const std::array<const Tensor*, 5> inputs = {
-        &in.packed, &in.terms, &in.initial_state, &in.gate_input, &in.gate_weight};
+    std::vector<const Tensor*> inputs = {&in.packed, &in.terms, &in.initial_state};
+    if (in.gate_input) {
+        inputs.push_back(&*in.gate_input);
+        inputs.push_back(&*in.gate_weight);
+    }
     return make_profiler_model(work, inputs, outputs, attrs.compute_kernel_config.math_fidelity);
 }
 
@@ -433,14 +470,14 @@ std::tuple<Tensor, Tensor> relay_chunk_scan(
     const Tensor& initial_state,
     const Tensor& final_e,
     const Tensor& final_b,
-    const Tensor& gate_input,
+    const std::optional<Tensor>& gate_input,
     const std::optional<Tensor>& gate_local,
-    const Tensor& gate_weight,
-    const Tensor& norm_weight,
+    const std::optional<Tensor>& gate_weight,
+    const std::optional<Tensor>& norm_weight,
     const Tensor& actual_start,
     const std::optional<Tensor>& actual_end,
     const Tensor& landing,
-    const Tensor& gate_workspace,
+    const std::optional<Tensor>& gate_workspace,
     uint32_t num_heads,
     tt::tt_metal::MathFidelity gate_math_fidelity,
     float norm_epsilon,
@@ -454,7 +491,8 @@ std::tuple<Tensor, Tensor> relay_chunk_scan(
     const std::vector<tt::tt_metal::CoreCoord>& cores,
     const std::optional<Tensor>& slab_index,
     uint32_t slab_index_scale,
-    uint32_t slab_index_offset) {
+    uint32_t slab_index_offset,
+    uint32_t raw_output_width) {
     auto outputs = ttnn::device_operation::launch<RelayChunkScanOperation>(
         RelayChunkScanParams{
             .sequence_parallel_axis = sequence_parallel_axis,
@@ -469,7 +507,8 @@ std::tuple<Tensor, Tensor> relay_chunk_scan(
             .compute_kernel_config = compute_kernel_config,
             .semaphore_addresses = semaphore_addresses,
             .slab_index_scale = slab_index_scale,
-            .slab_index_offset = slab_index_offset},
+            .slab_index_offset = slab_index_offset,
+            .raw_output_width = raw_output_width},
         RelayChunkScanInputs{
             .packed = packed,
             .terms = terms,

@@ -116,7 +116,10 @@ ttnn::device_operation::ProgramArtifacts SigmoidGatedRmsNormProgramFactory::crea
              {"Mt", Mt},
              {"epsilon_bits", eps_bits},
              {"gate_row_tiles", static_cast<uint32_t>(in.gate.padded_shape()[-1]) / TILE_WIDTH},
-             {"gate_offset_tiles", attrs.gate_column_offset / TILE_WIDTH}},
+             {"gate_offset_tiles", attrs.gate_column_offset / TILE_WIDTH},
+             {"per_head", in.weight.logical_shape().rank() == 3 ? 1u : 0u},
+             {"stride", attrs.input_row_stride},
+             {"offset", attrs.input_row_offset}},
         .runtime_arg_schema = {.runtime_arg_names = {"wi_start", "wi_count"}},
         .hw_config = ttnn::create_reader_datamovement_config(),
     };
@@ -167,7 +170,11 @@ ttnn::device_operation::ProgramArtifacts SigmoidGatedRmsNormProgramFactory::crea
                 m2::DFBBinding{SCALER_DFB, "scaler", m2::DFBEndpointType::CONSUMER},
                 m2::DFBBinding{EPS_DFB, "epsilon", m2::DFBEndpointType::CONSUMER},
             },
-        .compile_time_args = {{"Vt", Vt}, {"silu_gate", attrs.silu_gate ? 1u : 0u}},
+        .compile_time_args =
+            {{"Vt", Vt},
+             {"silu_gate", attrs.silu_gate ? 1u : 0u},
+             {"gate_before_norm", attrs.gate_before_norm ? 1u : 0u},
+             {"per_head", in.weight.logical_shape().rank() == 3 ? 1u : 0u}},
         .runtime_arg_schema = {.runtime_arg_names = {"wi_count"}},
         .hw_config = std::move(compute_hw),
     };
