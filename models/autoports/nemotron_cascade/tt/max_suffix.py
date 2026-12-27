@@ -45,12 +45,12 @@ class Suffix:
                 torch.save(entries, f"{name}-{i}.pt")
         print("Stored active state", name, self.offset, flush=True)
 
-    def programs(self, n, head):
+    def programs(self, n, head, continuation):
         # These are the persistent tensors used during trace capture.
         # Keep the observation markers interleaved with the same generic
         # operations, including multi-program prompt layers. Inputs and
         # cache addresses stay fixed. Their contents change on each step.
-        key = (n, head)
+        key = (n, head, continuation)
         if key not in self.operations:
             commands = []
             layers = []
@@ -68,7 +68,7 @@ class Suffix:
                     # Expose the layer residuals in DRAM for the observer.
                     self.m._forward(1, observe=mark, head=head)
                 else:
-                    self.groups[n].forward(head, observe=mark)
+                    self.groups[n].forward(head, observe=mark, partial=continuation, continuation=continuation)
             assert layers == list(range(52))
             if n == 1:
                 assert len(commands) == 104 + int(head)
@@ -80,7 +80,11 @@ class Suffix:
 
     def __call__(self, mesh, trace, **kwargs):
         (key,) = [k for k, v in self.m.traces.items() if v == trace]
-        n, head = key
+        n, head, *options = key
+        # The diagnostic is always page aligned. A counted 128-row
+        # continuation reads all the same weights as a larger chunk.
+        assert not options or (n == 128 and options == ["continuation"])
+        continuation = bool(options)
         start = self.offset
         self.offset += n
         if start < self.first:
@@ -112,7 +116,7 @@ class Suffix:
                     value = hi + lo
                 self.attn[i]["mixed"].append(value)
 
-        for index, value, desc in self.programs(n, head):
+        for index, value, desc in self.programs(n, head, continuation):
             if index is None:
                 ttnn.generic_op(value, desc)
             else:

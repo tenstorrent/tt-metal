@@ -132,6 +132,8 @@ def check(mesh, pool, weights, cpu, folder, index, widths, relays, heights, pipe
             if precise:
                 large = torch.where(same & (error > 0.001 * denom))[0]
                 if len(large):
+                    codes = ttnn.to_torch(ttnn.get_device_tensors(routes)[0]).view(rows, 16)[large[:8]]
+                    print("Logged expert IDs and weight codes", codes.tolist(), flush=True)
                     print(
                         "Unexpected matched-row error",
                         index,

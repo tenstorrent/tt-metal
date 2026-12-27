@@ -82,6 +82,8 @@ def measurements(log, *, complete):
             assert key == (route["length"], route["context"], 1)
             assert key == (sample["restored_width"], sample["context"], 1)
             assert key not in restored and "experts" in route
+            if config.get("counted_suffix") and key[0] == 128:
+                assert route["continuation"] is True
             restored[key] = event
             continue
         if key in traced and key != (128, 0, 1):
@@ -163,8 +165,9 @@ def measurements(log, *, complete):
             )
         )
     if complete:
+        widths = (128, 256, 512, 1024) if config.get("counted_suffix") else (256, 512, 1024)
         assert [(r[0], r[1]) for r in rows] == [
-            (min(c, 1048576 - 1024), w) for c in SPEC["decode_contexts"] for w in (256, 512, 1024)
+            (min(c, 1048576 - 1024), w) for c in SPEC["decode_contexts"] for w in widths
         ]
     if rows:
         table(["Restored", "Suffix", "FPU ms", "DRAM ms", "With repeat reads ms", "Elapsed ms", "Utilization"], rows)

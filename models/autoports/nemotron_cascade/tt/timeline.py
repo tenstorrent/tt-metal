@@ -105,6 +105,9 @@ class Timeline:
             if p.fused_tp:
                 self.fused_lengths.add(p.length)
             self.with_expert_counts(p.warmup)
+            if p.length == 128 and p.isolated and suffixes:
+                self.with_expert_counts(lambda group=p: group.forward(True, partial=True, continuation=True))
+                ttnn.synchronize_device(self.mesh)
         self.index = 0
         self.tick()
         ttnn.synchronize_device(self.mesh)
@@ -180,8 +183,10 @@ class Timeline:
     def prompt(self, m, tokens, start, restore, expected):
         size = len(tokens)
         group = next(g for g in (m.prompt.bulk, m.prompt.wide, *m.prompt.intermediate) if g.length == size)
-        group.inputs(tokens, start, 0, restore=restore)
-        ttnn.execute_trace(self.mesh, m.traces["timed", size], cq_id=0, blocking=True)
+        continuation = size == 128 and start > 0 and group.isolated
+        group.inputs(tokens, start, 0, restore=restore, continuation=continuation)
+        key = "timed_continuation" if continuation else "timed"
+        ttnn.execute_trace(self.mesh, m.traces[key, size], cq_id=0, blocking=True)
         torch.testing.assert_close(m.read(32)[-1], expected, rtol=0, atol=0)
         self.report(1, start, size)
         ids = []
@@ -207,6 +212,7 @@ class Timeline:
         cyc = torch.stack(totals).flatten(1, 2).median(1).values.sum(0)
         record = dict(
             context=start,
+            continuation=continuation,
             length=size,
             experts=ids,
             slices=slices,

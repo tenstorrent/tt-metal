@@ -21,6 +21,7 @@ import ttnn
 from ..roofline import DRAM, SPEC, decode, prefill
 from ..stages import prompt_bytes
 from .model import Model, host_tensor
+from .prefix import isolated_page
 from .sweep import counts, weight_tiles
 from .timeline import Timeline
 
@@ -82,6 +83,13 @@ def prepare(m, batches, append_guard, timeline=None, suffixes=False):
             print("capture prompt", p.length, flush=True)
             p.trace(False)
             p.trace(True)
+            if p.length == 128 and p.isolated:
+                for head in (False, True):
+                    p.trace(head, continuation=True)
+                if timeline and suffixes:
+                    m.traces["timed_continuation", 128] = timeline.capture(
+                        lambda group=p: group.forward(True, partial=True, continuation=True), 128
+                    )
             if timeline and (p.length in (128, 1024) or (suffixes and p.length in (256, 512))):
                 print("capture marked prompt", p.length, flush=True)
                 m.traces["timed", p.length] = timeline.capture(lambda group=p: group.forward(True), p.length)
@@ -194,7 +202,8 @@ def replay_point(m, timeline, path, table):
 
 def suffix_sweep(m, tokens, table, context, restore, timeline):
     storage = weight_tiles(m)
-    for width in (256, 512, 1024):
+    widths = (128, 256, 512, 1024) if m.prompt.isolated else (256, 512, 1024)
+    for width in widths:
         ids = tokens[context : context + width]
         assert len(ids) == width
         samples = []
@@ -332,7 +341,12 @@ def run(mesh, options):
         timeline = Timeline(m, options.mhz, detail=options.detail) if options.breakdown or options.detail else None
         if timeline:
             assert m.bulk and m.grouped
-        print(json.dumps(dict(mhz=options.mhz, storage=weight_tiles(m), breakdown=bool(timeline))), flush=True)
+        print(
+            json.dumps(
+                dict(mhz=options.mhz, storage=weight_tiles(m), breakdown=bool(timeline), counted_suffix=isolated_page())
+            ),
+            flush=True,
+        )
         if options.suffixes:
             assert {p.length for p in m.prompt.intermediate} == {256, 512}
         routes = prepare(m, options.batch, options.length == 1048576, timeline, options.suffixes)
@@ -428,7 +442,9 @@ if __name__ == "__main__":
     p.add_argument("--mhz", type=float, required=True)
     p.add_argument("--breakdown", action="store_true")
     p.add_argument("--point", help="Replay the five measured server prompts from this point.jsonl")
-    p.add_argument("--suffixes", action="store_true", help="Time restored 256/512/1024 suffixes with physical KV")
+    p.add_argument(
+        "--suffixes", action="store_true", help="Time restored 128 (isolated)/256/512/1024 suffixes with physical KV"
+    )
     p.add_argument("--whole", action="store_true", help="Repeat cold prompts, time every program and check every chunk")
     p.add_argument("--detail", action="store_true", help="Include writer milestones for all decode layers")
     p.add_argument("--reps", type=int, default=5)

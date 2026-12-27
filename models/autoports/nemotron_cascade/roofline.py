@@ -191,13 +191,15 @@ def prefill(length, start=0):
     }
 
 
-def prompt_precision(length, precision):
-    if length == 128 and "page" in precision:
+def prompt_precision(length, precision, *, continuation=False):
+    if continuation and length != 128:
+        raise ValueError("Only one counted page per continuation")
+    if length == 128 and "page" in precision and not continuation:
         return precision["page"]
     return precision
 
 
-def split_work(length, precision, start=0):
+def split_work(length, precision, start=0, *, continuation=False):
     """Tile count with numerical corrections, before packing and scheduling losses.
 
     The primary utilization keeps the model's useful multiplies. This
@@ -206,7 +208,7 @@ def split_work(length, precision, start=0):
     """
     values = prefill(length, start)
     check_precision(precision)
-    precision = prompt_precision(length, precision)
+    precision = prompt_precision(length, precision, continuation=continuation)
     rows = (length + 31) // 32
     m = precision["history"]
     values["M"] += m * rows * 84 * (81 + 32) - 2 * precision.get("folded", 0) * rows * 84 * 81

@@ -52,7 +52,7 @@ def prompt_bytes(data, storage):
     values = decode(1, data["context"], [6] * MOE, **storage)
     up = storage["up_tile"]
     down = storage["down_tile"]
-    p = prompt_precision(data["length"], storage.get("precision", {}))
+    p = prompt_precision(data["length"], storage.get("precision", {}), continuation=data.get("continuation", False))
     mask = p.get("expert_planes", 0) if data["length"] >= 128 else 0
     if mask:
         paired = 2 * p.get("expert_plane_tile", 2048)
