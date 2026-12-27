@@ -3,6 +3,7 @@
 """Accuracy of the 16-user program at 131,072 tokens: own_131k, 640 tokens the served model wrote behind a prompt of 130,432, against fp32 of the whole text.
 
   HY41_BAIL=300000000 python tests/test_long16.py [without]     (tools/djob.sh; tables in RAM)
+  LONG16=own_131k_b ...                  the second text instead: 3,072 tokens behind 127,999, the bounds are the same. Fixed with the text (REPORT.md): one run, all positions
   python tests/test_long16.py score      no boards: the kept logits (<work>/long16) once more, against the reference as it is now
 
 As served (tt/backend.py): the prompt read by prefill in calls of 2048, its last token and the model's own ones through decode, forced. First the one-user
@@ -16,9 +17,10 @@ import numpy as np
 from models.autoports.tencent_hy4_1_flash.ref import metrics
 from models.autoports.tencent_hy4_1_flash.ref.goldens import ROOT, Golden
 
-NAME, A, B, LATE, STEPS = "own_131k", 2, 11, 5, 640
+NAME, A, B, LATE = os.environ.get("LONG16", "own_131k"), 2, 11, 5
+STEPS = {"own_131k": 640, "own_131k_b": 3072}[NAME]
 MAX_KL, MIN_TOP1 = 0.020, 95.0
-OUT = Path(ROOT).parent / "long16"
+OUT = Path(ROOT).parent / ("long16" if NAME == "own_131k" else f"long16_{NAME}")
 
 
 def interval(d, block=64):
@@ -33,6 +35,10 @@ def others(ids):
     out = [(own("own_swe32k"), 36000), (own("long32k"), 32400), (own("own_chem"), 3500), (own("own_quantum"), 3400), (own("own_bio"), 800)]
     for i, n in enumerate((17000, 9000, 4500, 2300, 2040, 1500, 600, 100, 0)):
         out.append((ids[18000 + 11000 * i :][: n + STEPS + LATE + 8], n))
+    for i, (t, n) in enumerate(out):  # with more steps some texts end too early: they begin further in front, or are parts of the long one
+        if len(t) < n + STEPS + LATE:
+            room = len(t) - STEPS - LATE - 8
+            out[i] = (t, room) if room > 0 else (ids[5000 + 7000 * i :][: n + STEPS + LATE + 8], n)
     return out
 
 

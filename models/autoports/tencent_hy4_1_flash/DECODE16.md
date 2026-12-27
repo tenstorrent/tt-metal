@@ -477,6 +477,10 @@ Hours: 0.5 estimated for the build and rule 1, 0.5 for the logits test.
 
 **Rule for the repeat, 2026-12-27 14:32Z, before it runs:** three more loads of each build in turns, plain first, 32K only. The gain is the mean of all plain loads less the mean of all page loads at "spread", the three loads above included. Kept from 0.1 ms on, as before; below it `page` stays off, with no third run.
 
+### own_131k_b with 16 users (rule of 2026-12-27 14:40Z, before the run)
+The second text at 131,072 (REPORT.md), 3,072 of the model's own tokens behind 127,999, in rows 2 and 11 beside 14 other texts: `LONG16=own_131k_b tests/test_long16.py without`. The bounds are those of the text: KL mean at most 0.020, top-1 at least 95.0 over all 3,072 positions; row 11 bit for bit as row 2.
+One run, whatever it gives. The one-user program missed top-1 on this text by one position and stays failed; it is not run again here.
+
 ### What is left at 32K on the final setting (paper, 2026-12-26 19:10Z; nothing here is built)
 Times: the fixed step of 3d77ca4766d with SUM=1 (1226_151549), 133.5 experts per layer. The final setting adds ROT=4 (+0.05 measured) and the router's exact sums (at most 1.8 us x 41 = 0.07, estimated): about
 21.4 ms; measured since: 21.48 at 134.6 experts, 21.43 at 134 (1226_204136). The table is still that of 3d77ca4766d. Floor: tools/roofline.py's bytes at 512 GB/s with the same experts, 15.07 ms.
