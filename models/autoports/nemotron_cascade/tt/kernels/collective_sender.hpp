@@ -9,7 +9,12 @@
 #include "tt_metal/fabric/hw/inc/packet_header_pool.h"
 
 void kernel_main() {
+#ifdef TP_FP32
+    static_assert(TP_SPLIT_RX && !TP_DUAL);
+    constexpr uint32_t payload = 42 * 128 * BATCH_SIZE;
+#else
     constexpr uint32_t payload = 42 * 64 * BATCH_SIZE;
+#endif
     constexpr uint32_t chunk = get_compile_time_arg_val(0);
     constexpr uint32_t chunks = (payload + chunk - 1) / chunk;
     const uint32_t buffer = get_arg_val<uint32_t>(0);

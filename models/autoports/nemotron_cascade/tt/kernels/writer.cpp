@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "fabric.hpp"
 #include "profile.hpp"
+#include "tp_partial.hpp"
 #if defined(DECODE_RING) || SIX_SLICES == 3
 #include "redistribute.hpp"
 #endif
@@ -280,7 +281,7 @@ void kernel_main() {
 #endif
 #ifndef LM_HEAD
     if (core < width) {
-        cb_wait_front(6, 1);
+        cb_wait_front(partial_cb, 1);
         stamp(7);
     }
 #endif

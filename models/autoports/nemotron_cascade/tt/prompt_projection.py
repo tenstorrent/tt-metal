@@ -142,6 +142,25 @@ def _ring(
         helpers[8:] = [pool.helpers[i] for i in slots]
         if slots != (8, 9):
             all_cores = _workers().merge(_grid(10, min(slots), 10, max(slots)))
+    if pool.fp32_partials:
+        if not owner or step or early or groups > 8:
+            raise ValueError("FP32 partials need owner reduction without early or stepped publication")
+        sender_flags.append(("TP_FP32", "1"))
+        # In grouped programs CB6 contains only the final projected
+        # tiles. Both CB6 and CB34 can use the worker's spare shard.
+        views = []
+        for cb in cbs:
+            fmt = cb.format_descriptors[0]
+            if fmt.buffer_index in (6, 34):
+                assert fmt.page_size == 2048 and len(cb.format_descriptors) == 1
+                assert cb.total_size in (4 * 2048, 8 * 2048)
+                cb = collective.partial_buffer(fmt.buffer_index, cb.total_size // 2048)
+            views.append(cb)
+        # Senders have no worker CBs. Each one stages three unicast
+        # inputs and one output, in private storage off the worker grid.
+        fmt = ttnn.CBFormatDescriptor(buffer_index=63, data_format=ttnn.float32, page_size=4096)
+        targets = _grid(10, min(slots), 10, max(slots))
+        cbs = [*views, ttnn.CBDescriptor(total_size=168 * 4096, core_ranges=targets, format_descriptors=[fmt])]
     if cycles:
         fmt = ttnn.CBFormatDescriptor(buffer_index=60, data_format=ttnn.bfloat16, page_size=2048)
         timer_range = _grid(10, min(slots), 10, max(slots))
@@ -482,6 +501,12 @@ def _run(
     if scan is not None:
         for i in fp:
             modes[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    precise_tp = post and collective.pool.fp32_partials
+    if precise_tp:
+        if not fp_output or weight is None or scan is not None:
+            raise ValueError("FP32 partials require a fused projection with FP32 residual output")
+        flags.append(("TP_FP32", "1"))
+        modes[34] = ttnn.UnpackToDestMode.UnpackToDestFp32
     compute.unpack_to_dest_mode = modes
     cfg = {
         "reader": ttnn.DataMovementConfigDescriptor(
@@ -525,7 +550,10 @@ def _run(
         if phase & 2:
             sem.append(ttnn.SemaphoreDescriptor(6, ttnn.CoreType.WORKER, _workers(), 0))
         desc = ttnn.ProgramDescriptor(kernels=kernels, cbs=cbs, semaphores=sem)
-    ttnn.generic_op([a for a in args if isinstance(a, ttnn.Tensor) and a is not output] + [output], desc)
+    tensors = [a for a in args if isinstance(a, ttnn.Tensor) and a is not output]
+    if precise_tp:
+        tensors.append(collective.pool.buf)
+    ttnn.generic_op(tensors + [output], desc)
     return output
 
 

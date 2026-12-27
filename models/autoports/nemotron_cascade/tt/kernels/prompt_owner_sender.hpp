@@ -5,10 +5,15 @@
 #include "prompt_admission.hpp"
 #endif
 
-// Gather one BF16 row per peer, then broadcast our FP32 row.
+// Gather one row per peer, then broadcast our FP32 row.
 void kernel_main() {
     static_assert(SENDER && WORKER_PAIRS && PAIRED && !TP_DUAL);
-    constexpr uint32_t payload = 42 * 2048;
+#ifdef TP_FP32
+    constexpr uint32_t columns = 42;
+#else
+    constexpr uint32_t columns = 21;
+#endif
+    constexpr uint32_t payload = columns * 4096;
 #if !TP_OWNER_STEP
     constexpr uint32_t lead = TP_OWNER > 1 ? 16 : 42;
     constexpr uint32_t total = lead * 64 + (42 - lead);
@@ -25,6 +30,16 @@ void kernel_main() {
         noc_async_write_barrier();
     };
 
+#ifdef TP_FP32
+    const uint32_t stage = get_write_ptr(63);
+    // Instead of sharing the global helper slots, publish this launch's
+    // 168-tile allocation to all workers on a per-link semaphore.
+    const uint32_t ticket = stage;
+    announce(stage);
+#else
+    const uint32_t stage = base;
+    constexpr uint32_t ticket = 0;
+#endif
     size_t arg = 57;
     auto fabric = FabricConnectionManager::build_from_args<
         FabricConnectionManager::BuildFromArgsMode::BUILD_AND_OPEN_CONNECTION_START_ONLY>(arg);
@@ -57,14 +72,14 @@ void kernel_main() {
 #else
         noc_semaphore_wait_min(inputs, lead * 64);
 #endif
-        for (uint32_t pair = 0; pair < 21; ++pair) {
+        for (uint32_t pair = 0; pair < columns; ++pair) {
 #if TP_OWNER_STEP
             if (pair == 1 * pair_window.end) {
                 pair_window.advance();
                 noc_semaphore_wait_min(inputs, pair_window.required);
             }
 #else
-            if (pair == lead / 2) {
+            if (pair == lead * columns / 42) {
                 noc_semaphore_wait(inputs, total);
             }
 #endif
@@ -72,9 +87,13 @@ void kernel_main() {
             if (pair && off == 0) {
                 noc_async_writes_flushed();
             }
+#ifdef TP_FP32
+            const uint32_t xy = get_arg_val<uint32_t>((pair & 1 ? 36 : 11) + pair / 2);
+#else
             const uint32_t xy = get_arg_val<uint32_t>(11 + pair);
+#endif
             const auto op = packet(xy, 0, get_arg_val<uint32_t>(32));
-            const uint32_t src = base + pair * 4096;
+            const uint32_t src = stage + pair * 4096;
             for (uint32_t step = 0; step < 3; ++step) {
                 auto* h = headers[off + step];
                 h->to_chip_unicast(step == 2 ? 2 : 1);
@@ -89,7 +108,7 @@ void kernel_main() {
         }
         noc_async_writes_flushed();
         noc_semaphore_set(inputs, 0);
-        announce(2 * group + 1);
+        announce(ticket + 2 * group + 1);
 
 #if TP_OWNER_STEP
         prompt_admission::Window col_window;
@@ -114,7 +133,11 @@ void kernel_main() {
             }
             const uint32_t xy = get_arg_val<uint32_t>((col & 1 ? 36 : 11) + col / 2);
             const auto op = packet(xy, 49152, get_arg_val<uint32_t>(35));
+#ifdef TP_FP32
+            const uint32_t src = stage + 3 * payload + col * 4096;
+#else
             const uint32_t src = base + (col < 21 ? 3 * payload + col * 4096 : (col - 21) * 4096);
+#endif
             const uint8_t hops = ((col ^ link ^ group) & 1) ? 2 : 1;
             auto* a = headers[off];
             auto* b = headers[off + 1];
@@ -127,7 +150,7 @@ void kernel_main() {
         }
         noc_async_writes_flushed();
         noc_semaphore_set(outputs, 0);
-        announce(2 * group + 2);
+        announce(ticket + 2 * group + 2);
     }
     fabric.close();
 }

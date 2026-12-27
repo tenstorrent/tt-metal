@@ -6,10 +6,15 @@
 #endif
 
 // Each rank owns one result row. Slots 0/1/2 in x10 stage our
-// BF16 inputs for the next, previous and opposite rank. Slot 3
-// and then the released slot 0 stage the FP32 outputs we own.
+// inputs for the next, previous and opposite rank. Slot 3 stages
+// our FP32 output, also using released slot 0 for BF16 input.
 inline void owner_exchange(uint32_t core, uint32_t group) {
-    constexpr uint32_t payload = 42 * 2048;
+#ifdef TP_FP32
+    constexpr uint32_t tile_bytes = 4096;
+#else
+    constexpr uint32_t tile_bytes = 2048;
+#endif
+    constexpr uint32_t payload = 42 * tile_bytes;
 
     const uint32_t link = core / 42;
     const uint32_t col = core % 42;
@@ -23,6 +28,16 @@ inline void owner_exchange(uint32_t core, uint32_t group) {
     const uint32_t permit = col < lead ? 64 : 1;
 #endif
     auto* done = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(7 + link));
+#ifdef TP_FP32
+    // The sender publishes its private CB address before this group.
+    // It cannot increment the ticket until every column has deposited.
+    noc_semaphore_wait_min(done, 1);
+    const uint32_t ticket = *done - 2 * group;
+    const uint32_t stage = ticket;
+#else
+    constexpr uint32_t ticket = 0;
+    const uint32_t stage = base;
+#endif
 #if TP_OWNER_EARLY && (defined(EXPERT_TP) || POST_GRANULE == 1)
     // The producer emits one tile at a time. Keep the read pointer
     // at row zero until all three remote inputs have been staged.
@@ -44,13 +59,19 @@ inline void owner_exchange(uint32_t core, uint32_t group) {
 #endif
     for (uint32_t step = 0; step < 3; ++step) {
         const uint32_t delta = step == 0 ? 1 : step == 1 ? 3 : 2;
-        const uint32_t source = get_read_ptr(6) + ((rank + delta) % 4) * 2048;
-        noc_async_write(source, helper(sender, base + step * payload + col * 2048), 2048);
+        const uint32_t source = get_read_ptr(6) + ((rank + delta) % 4) * tile_bytes;
+        noc_async_write(source, helper(sender, stage + step * payload + col * tile_bytes), tile_bytes);
     }
 #endif
     noc_async_write_barrier();
     noc_semaphore_inc(helper(sender, get_semaphore(6)), permit);
 
+#ifdef TP_FP32
+    // Each worker receives a full tile from each peer directly.
+    auto* arrivals = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(35));
+    noc_semaphore_wait(arrivals, 3);
+    noc_semaphore_set(arrivals, 0);
+#else
     // Three incoming packets terminate at the even worker of
     // each pair. Release its neighbor after the last transfer.
     if (!(core & 1)) {
@@ -62,14 +83,19 @@ inline void owner_exchange(uint32_t core, uint32_t group) {
         auto* gate = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(6));
         noc_semaphore_wait_min(gate, group + 1);
     }
+#endif
 #ifndef EXPERT_TP
     stamp(8);
 #endif
     cb_reserve_back(34, 4);
     for (uint32_t peer = 0; peer < 4; ++peer) {
+#ifdef TP_FP32
+        const uint64_t src = get_noc_addr(peer == rank ? get_read_ptr(6) + rank * 4096 : base + peer * 4096);
+#else
         const uint64_t src = peer == rank ? get_noc_addr(get_read_ptr(6) + rank * 2048)
                                           : peer_addr(core & ~1u, base + peer * 4096 + (core & 1) * 2048);
-        noc_async_read(src, get_write_ptr(34) + peer * 2048, 2048);
+#endif
+        noc_async_read(src, get_write_ptr(34) + peer * tile_bytes, tile_bytes);
     }
     noc_async_read_barrier();
     cb_pop_front(6, 4);
@@ -77,11 +103,15 @@ inline void owner_exchange(uint32_t core, uint32_t group) {
     cb_wait_front(52, 1);
     const InterleavedAddrGen<true> out = {.bank_base_address = get_arg_val<uint32_t>(5), .page_size = 4096};
     noc_async_write_page((group * 4 + rank) * 84 + core, out, get_read_ptr(52));
+#ifdef TP_FP32
+    const uint32_t output = stage + 3 * payload + col * 4096;
+#else
     // The second half aliases slot zero after its final packet.
     if (col >= 21) {
         noc_semaphore_wait_min(done, 2 * group + 1);
     }
     const uint32_t output = base + (col < 21 ? 3 * payload + col * 4096 : (col - 21) * 4096);
+#endif
     noc_async_write(get_read_ptr(52), helper(sender, output), 4096);
     noc_async_write_barrier();
     cb_pop_front(52, 1);
@@ -89,9 +119,9 @@ inline void owner_exchange(uint32_t core, uint32_t group) {
 #ifndef EXPERT_TP
     stamp(10);
 #endif
-    // The next BF16 group can only be issued after this rank's
+    // The next group can only be issued after this rank's
     // broadcast arrived. Its FP32 reply then proves the peer has
-    // received our own next BF16 deposit. The two inboxes alternate.
+    // received our own next deposit. The two inboxes alternate.
     auto* gate = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(38));
     noc_semaphore_wait(gate, 3);
     noc_semaphore_set(gate, 0);
@@ -104,7 +134,7 @@ inline void owner_exchange(uint32_t core, uint32_t group) {
         }
     }
     noc_async_write_barrier();
-    noc_semaphore_wait_min(done, 2 * group + 2);
+    noc_semaphore_wait_min(done, ticket + 2 * group + 2);
 #if defined(STAGE_TIMES) && !defined(EXPERT_TP)
     stamp(12);
     const InterleavedAddrGen<true> timer = {.bank_base_address = get_arg_val<uint32_t>(4), .page_size = 128};

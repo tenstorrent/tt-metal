@@ -259,7 +259,7 @@ inline void expert_exchange(uint32_t core, uint32_t base) {
         stamp(5);
         if (core < 84) {
             cb_push_back(5, 120);
-            cb_wait_front(6, 1);
+            cb_wait_front(partial_cb, 1);
             stamp(6);
 #ifndef EARLY_SHARED
             const uint32_t src = get_read_ptr(6) + row * 32;

@@ -200,10 +200,10 @@ inline void expert_math(uint32_t core) {
                 tile_regs_release();
                 pack_reconfig_data_format(6);
             } else {
-                emit();
+                emit_partial();
             }
 #else
-            emit();
+            emit_partial();
 #endif
             cb_pop_front(5, union_width);
         }

@@ -292,7 +292,7 @@ inline void expert_exchange(uint32_t core, uint32_t base) {
     }
     stamp(5);
     if (core < 84) {
-        cb_wait_front(6, 1);
+        cb_wait_front(partial_cb, 1);
     }
     stamp(6);
 }

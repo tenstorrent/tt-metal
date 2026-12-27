@@ -10,6 +10,7 @@
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/reconfig_data_format.h"
 #include "fixed_row_sum.hpp"
+#include "tp_partial.hpp"
 
 #ifdef MAMBA
 #include "mamba_compute.hpp"
@@ -24,6 +25,20 @@ inline void emit() {
     pack_tile(0, 6);
     cb_push_back(6, 1);
     tile_regs_release();
+}
+
+inline void emit_partial() {
+#if defined(TP_FP32) && defined(TP_REDUCE)
+    tile_regs_commit();
+    tile_regs_wait();
+    cb_reserve_back(partial_cb, 1);
+    pack_reconfig_data_format(partial_cb);
+    pack_tile(0, partial_cb);
+    cb_push_back(partial_cb, 1);
+    tile_regs_release();
+#else
+    emit();
+#endif
 }
 
 // Restrict independent SFPU operations to the active face rows. Each
@@ -320,7 +335,15 @@ inline void project(uint32_t input, uint32_t kt) {
     binop_with_scalar_tile_init();
     sub_unary_tile<true, active_iterations>(0, LOGIT_CENTER == 20 ? 0x41a00000u : 0x41c00000u, active_rows);
 #endif
+#if defined(TP_FP32) && defined(TP_REDUCE)
+    if (input == 5) {
+        emit_partial();
+    } else {
+        emit();
+    }
+#else
     emit();
+#endif
 #ifndef LM_HEAD
     cb_pop_front(input, kt);
 #endif

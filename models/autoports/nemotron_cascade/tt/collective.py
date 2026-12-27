@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Attach TP4 multicast and reduction to the last projection of a Cascade block.
 
-Each worker publishes its active BF16 faces to one of two x=10 helpers. Each
+Each worker publishes its active faces to one of two x=10 helpers. Each
 helper sends its local slot to its three ring peers while receiving their slots
 at the same addresses. A separate global semaphore counts arriving packets on
 each helper, including packets that beat the destination program's launch.
@@ -39,7 +39,7 @@ def _cb(index, count, fp32=False):
 class CollectivePool:
     """The two alternating receive sites use disjoint x=10 helpers or offsets."""
 
-    def __init__(self, mesh, rows=32, prompt_pairs=False, *, stripe_pairs=None, worker_pairs=None):
+    def __init__(self, mesh, rows=32, prompt_pairs=False, *, stripe_pairs=None, worker_pairs=None, fp32_partials=None):
         self.mesh = mesh
         self.rows = rows
         self.prompt_pairs = prompt_pairs
@@ -52,6 +52,11 @@ class CollectivePool:
         if worker_pairs is None:
             worker_pairs = os.getenv("CASCADE_TP_WORKER_PAIRS", "0" if stripe_pairs else "1") == "1"
         worker_pairs = prompt_pairs and worker_pairs
+        if fp32_partials is None:
+            fp32_partials = os.getenv("CASCADE_TP_FP32", "0") == "1"
+        if fp32_partials and not worker_pairs:
+            raise ValueError("FP32 partials require paired workers")
+        self.fp32_partials = fp32_partials
         # A worker inbox aliases no static CBs. Extending the same L1 shard
         # to the worker grid retains the helper-only address and stride.
         grid = _grid(0 if worker_pairs else 10, 0, 10, count - 1)
@@ -92,7 +97,7 @@ class Collective:
             raise ValueError("Incompatible ring receive pool")
         self.mesh = mesh
         self.batch = batch
-        self.payload = 42 * 64 * batch
+        self.payload = 42 * (128 if self.pool.fp32_partials else 64) * batch
         self.chunk = min(self.payload, int(ttnn.get_tt_fabric_max_payload_size_bytes()) // 32 * 32)
         self.workers = _grid(0, 0, 9, 9)
 
@@ -123,10 +128,19 @@ class Collective:
             if not requested.issubset(valid_widths):
                 raise ValueError("Split TP receive requires a subset of 2,4,6,8,16")
             split_rx = batch in requested
+        if self.pool.fp32_partials:
+            if transport or rank_sum or batch not in (1, *valid_widths, 32):
+                raise ValueError("FP32 partials require normal send and sum on a compiled batch width")
+            # The slab per rank and link reaches 172032 bytes at T32.
+            # Put each rank on its own helper and only use two sites.
+            split_rx = True
+            self.readback = 2 if batch <= 8 else 1
         if split_rx:
             if self.pool.rows != 32 or len(self.pool.worker_gates) != 4:
                 raise ValueError("Split receive requires full worker-paired prompt storage")
-            if not ((batch in (2, 4, 6, 8) and readback >= 2) or (batch == 16 and readback == 1)):
+            if not self.pool.fp32_partials and not (
+                (batch in (2, 4, 6, 8) and readback >= 2) or (batch == 16 and readback == 1)
+            ):
                 raise ValueError("Split receive requires packed readback through B8 and local copies at B16")
         self.split_rx = split_rx
 
@@ -154,6 +168,7 @@ class Collective:
             core_ranges=_grid(core.x, core.y, core.x, core.y),
             compile_time_args=[self.chunk],
             defines=([("TP_SPLIT_RX", "1")] if self.split_rx else [])
+            + ([("TP_FP32", "1")] if self.pool.fp32_partials else [])
             + [
                 ("BATCH_SIZE", str(self.batch)),
                 ("TP_DUAL", str(int(direction != 0))),
@@ -185,6 +200,23 @@ class Collective:
                 )
             )
         program.kernels[len(program.kernels) - 1].runtime_args[core.x][core.y].extend(fabric)
+
+    def partial_buffer(self, index, count):
+        # Worker shards below 64 KiB hold the residual handoff or incoming
+        # owner packets. The next two 32 KiB stripes are private to the
+        # worker and can each hold eight pipelined FP32 tiles.
+        assert self.pool.fp32_partials and index in (6, 34, 62) and 1 <= count <= 8
+        view = ttnn.cb_descriptor_from_sharded_tensor(
+            index,
+            self.pool.buf,
+            address_offset=98304 if index == 34 else 65536,
+            total_size=4096 * count,
+            core_ranges=self.workers,
+        )
+        view.format_descriptors = [
+            ttnn.CBFormatDescriptor(buffer_index=index, data_format=ttnn.float32, page_size=4096)
+        ]
+        return view
 
     def bind_residual(self, cbs, defines, site, mode, load, store):
         # The worker shards are in use only on prompt TP. Decode helpers
@@ -227,13 +259,17 @@ class Collective:
             # Incoming ranks have separate y coordinates. Avoid the payloads
             # and counters of ordinary decode. Each worker owns 344064 bytes.
             all_cores = self.workers.merge(_grid(10, 0, 10, 9))
-            base += (4 + site) * (42 * 64 * 16)
+            base += site * 172032 if self.pool.fp32_partials else (4 + site) * (42 * 64 * 16)
             gate = ttnn.get_global_semaphore_address(self.pool.worker_gates[2 + site])
         mesh_program = ttnn.MeshProgramDescriptor()
         semaphores = list(desc.semaphores) + [
             ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, all_cores, 0) for i in (6, 7, 8)
         ]
-        cbs = [*desc.cbs, _cb(34, 4)]
+        if self.pool.fp32_partials:
+            # CB6 still carries BF16 intermediates in decode and T32.
+            cbs = [*desc.cbs, self.partial_buffer(62, 1), self.partial_buffer(34, 4)]
+        else:
+            cbs = [*desc.cbs, _cb(34, 4)]
         if not reuse_skip:
             cbs.append(_cb(35, 1, fp32_input))
         for rank in range(4):
@@ -286,6 +322,8 @@ class Collective:
 
 def probe(mesh, batch, pool, *, readback=None, rank_sum=None, split_rx=None, fp32=False):
     """Inject known producer tiles, check each chip and time alternating sites under trace."""
+    if pool.fp32_partials:
+        raise ValueError("The BF16 producer fixture is incompatible with FP32 partials. Run tt.test_tp_partials.")
     collective = Collective(mesh, batch, pool, readback=readback, rank_sum=rank_sum, split_rx=split_rx)
     print(
         f"B{batch} payload={collective.payload} chunk={collective.chunk}"

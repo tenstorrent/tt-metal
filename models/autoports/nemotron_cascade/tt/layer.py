@@ -498,6 +498,14 @@ def run(
     for i in range(100):
         rt[i % 10][i // 10] = [i, *addresses]
     defines = [(mode, "1"), ("WIDTH", str(width)), ("BATCH_SIZE", str(batch))]
+    tp = prompt_tp if prompt_tp is not None else collective
+    precise_tp = tp is not None and tp.pool.fp32_partials
+    if precise_tp:
+        if not fp32_output:
+            raise ValueError("FP32 partials require FP32 residual output")
+        if mode == "MOE" and not (early_shared or route_union or prompt_tp is not None):
+            raise ValueError("Unsupported expert schedule for FP32 partials")
+        defines.append(("TP_FP32", "1"))
     if precise_router:
         defines.append(("ROUTER_LO", "1"))
     if mamba_probe:
@@ -797,6 +805,8 @@ def run(
         modes[0] = modes[49] = ttnn.UnpackToDestMode.UnpackToDestFp32
         if collective is not None or prompt_tp is not None:
             modes[35] = ttnn.UnpackToDestMode.UnpackToDestFp32
+    if precise_tp:
+        modes[34] = ttnn.UnpackToDestMode.UnpackToDestFp32
     configs["compute"].unpack_to_dest_mode = modes
 
     rms_multicast = 0
@@ -883,9 +893,9 @@ def run(
             expert_writers=writers or [1] * 100,
         )
     tensors = [t for t in args if isinstance(t, ttnn.Tensor) and t is not output]
+    if precise_tp or handoff:
+        tensors.append(tp.pool.buf)
     if collective is not None:
-        if handoff:
-            tensors.append(collective.pool.buf)
         desc = collective.program(
             desc, site, fp32_input=fp32_input, writers=writers, reuse_skip=bool(handoff and fp32_input)
         )
