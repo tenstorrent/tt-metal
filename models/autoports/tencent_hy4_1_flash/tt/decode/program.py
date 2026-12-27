@@ -330,9 +330,9 @@ class Decode:
                        (S.ROPE3, np.concatenate([np.cos(t).repeat(2), np.sin(t).repeat(2)]).astype(np.float32)), (S.APE, ape)):  # fmt: skip
             self.put([r.d[n]], S.DBLK + off, x)
 
-    def fill_pool(self, layer, slot, latent, k_rot, keys, part):
+    def fill_pool(self, layer, slot, latent, k_rot, keys, part, send=True):
         """tests: a slot's tokens 0.. of a sparse layer: fp32 [n, 512], [n, 64], pooled keys [groups, 128], token keys of the
-        unfinished group [0-3, 128]. The slot's table must be written; everything else in the pool is lost"""
+        unfinished group [0-3, 128]. The slot's table must be written; everything else in the pool is lost. send: False while more layers follow"""
         n, i, P = len(latent), self.dsa.index(layer), self.pool_blocks
         rows = np.zeros((-(-n // 256) * 256, 576), np.uint16)
         rows[:n] = np.concatenate([bf16(latent), bf16(k_rot)], 1)
@@ -349,7 +349,7 @@ class Decode:
             key[c].reshape(len(self.dsa), self.key_pages, -1)[i, t] = np.ascontiguousarray(key_pages(k[:, :, c])).view(np.uint32)
         if len(part):
             tk[:, i * 16 + slot].reshape(4, 4, 64)[:, : len(part)] = np.ascontiguousarray(bf16(part)).view(np.uint32)
-        for a, d in zip(self.pool_h, self.pool):
+        for a, d in zip(self.pool_h, self.pool if send else []):
             h = ttnn.from_torch(torch.from_numpy(a.view(np.int32))[:, None], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ShardTensorToMesh(self.m, dim=0))
             ttnn.copy_host_to_device_tensor(h, d)
 
@@ -367,11 +367,13 @@ class Decode:
         self.full = full
         self.l1 = ttnn.from_torch(torch.from_numpy(self.mem.view(np.int32))[:, None], dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.m, memory_config=mc, mesh_mapper=ttnn.ShardTensorToMesh(self.m, dim=0))
 
-    def fill_ring(self, layer, slot, first, latent, k_rot):
+    def fill_ring(self, layer, slot, first, latent, k_rot, send=True):
         """rows of positions first.. (fp32 [n, 512], [n, 64]) of an SWA layer; rows not given are lost"""
         a = np.zeros((self.ring.shape[-2] // 32, 1024, 640), np.uint16) if getattr(self, "ring_h", None) is None else self.ring_h
         self.ring_h = a
         a[self.swa.index(layer) * self.rings + slot, np.arange(first, first + len(latent)) % 1024] = np.concatenate([bf16(latent), hi_lo(k_rot)], 1)
+        if not send:
+            return
         x = np.concatenate([ring_pages(r) for r in a])[None, None]
         h = ttnn.from_torch(torch.from_numpy(x.view(np.int32)), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(self.m))
         ttnn.copy_host_to_device_tensor(h, self.ring)

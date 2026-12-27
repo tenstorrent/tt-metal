@@ -311,3 +311,25 @@ at least 0.05 ms at 32,768; no context slower by more than 0.02 ms; the 16-user 
 **q_a split over the chips.** Every bit has to stay, so a chip can make whole output tiles only: 8 of q_a's 32, of 96 input tiles each. That saves 3/4 of its bytes, 4.90 us per layer, 0.206 ms per step at most. kv_a is made of 32 partial sums over the input, added up on one core; with the same bits a chip would send 8 of these, 18 KB per chip, so its 0.116 ms are not counted.
 Measured is the exchange itself inside the real step (`qx`): every chip still makes all of q_a, but the root takes three quarters of it from the other chips, 1 KB per chip over lane 0; all bits must be equal. Bound = 0.206 ms minus what the step grows by. Built only from 0.1 ms on and if it can be tested by 17:30Z; it also needs another packing of the weights of 42 layers.
 Expected from old stamps: an exchange of 1 KB per chip takes about 3.3 us (the hub's histograms, 78ad3dfeef9), 0.14 ms per step if all of it counts; then the bound would be 0.07 ms.
+
+### Not done: 8-bit routed experts in a few layers (on paper, 14:50Z; decided by the coordinator)
+Asked because own_131k_b misses its top-1 bar by one position and the 4-bit experts make most of the formats' KL. The 16-user and prefill columns come from the agents of those programs.
+
+| per layer | down projection only in bfp8 | all in bfp8 |
+|---|---|---|
+| an expert in one bank (124,416 B, 8 bursts now) | 161,280 B, 10 bursts | 235,008 B, 15 bursts |
+| one user, 32,768 | +0.009 ms | +0.028 ms (bytes at 512 GB/s) |
+| 16 users, 32,768, 134 different experts | +0.08 ms | +0.23 ms |
+| prefill, chunk of 2,048 | +0.3 to 0.6 ms, 2 slots of L1 instead of 3 | +1.2 to 1.7 ms, only 1 slot fits |
+| DRAM per chip | +151 MB: 16 layers in the 3,047 MB that are free less 500 | +453 MB: 5 layers |
+| hours (90th percentile) | images 1 (2.5), one user 3 (7), 16 users 4 (9), prefill 5 (11), joint checks 2 (3) | prefill: not to be started |
+
+Bound: with equal shares of the layers about 0.0012 of KL for either column, 4 to 8 of 154 misses, against a standard error of about 12 positions. So the bar stays missed. Down only takes 30 % of the experts' KL for 33 % of the bytes (older simulation, plain rounding), so it is not cheaper per gain.
+
+### Older rows or arithmetic: the 30 misses that the formats do not explain. Rules, 14:23Z, before the run
+On own_131k_b's reply (3,071 positions from 128,000) the simulation with all formats gives KL 0.01098 and 124 misses, the boards 0.01381 and 154. The simulation starts from fp32's rows of the first 128,000 tokens, only rounded; the boards from their own prefill. tests/test_rows.py runs the one-user program behind both: fp32's rows (rows_128000) in the boards' formats and memory, and the boards' own prefill, in one job.
+Checks first: the loaded state is read back and has to be fp32's rows in bf16 / bfp8 bit for bit; the boards' own rows have to be near them in every layer (another angle or position would show as an error near 1). Then, in pairs over the same positions with the interval over blocks of 64:
+- "older rows": KL behind fp32's rows is at most 0.0124, the middle, and the difference boards - fp32's rows is above zero by its interval.
+- "arithmetic of decode": KL behind fp32's rows is above 0.0124 and its difference to the simulation is above zero by its interval. Then stage by stage against the simulation.
+- anything else: not decided by this text, and said so. The misses are given beside it but do not decide: one run's misses move by about as many as are asked about.
+The run from 128,000 by prefill is new too (before: 127,744 by prefill, then decode), so its difference to 1227_100104 shows how much such a change alone moves the numbers. Both states are kept: the simulation can go on behind the boards' rows on the host.
