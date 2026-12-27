@@ -54,10 +54,11 @@ run_suite host "host test_producer test_dsa_qkv test_sparse_transition test_moe_
     "$common/test_prefill_runner_forwards.py::test_default_output_hook_keeps_last_kv_layer" \
     "$donor/test_glm_packed_cache_slots.py::test_packed_cache_slots_match_runtime" \
     "$donor/kimi_k3/test_kda_migration_stages.py::test_adapter_answers_match_the_published_table"
-TT_VISIBLE_DEVICES=0 run_suite local "ops test_sparse_sdpa test_prepare_chunk_recurrence" python -m pytest \
+TT_VISIBLE_DEVICES=0 run_suite local "ops test_sparse_sdpa test_prepare_chunk_recurrence test_residual_mix test_state_transfer" python -m pytest \
     "$pkg/tests/ops" tests/ttnn/unit_tests/operations/sdpa/test_sparse_sdpa.py \
     tests/ttnn/integration_tests/kda/test_prepare_chunk_recurrence.py \
-    -k "nemochonk_flash_422b_a24b_preview or scaled_fp8_kv or multi_update"
+    tests/ttnn/unit_tests/operations/experimental/transformer/test_residual_mix.py tests/ttnn/integration_tests/kda/test_state_transfer.py \
+    -k "nemochonk_flash_422b_a24b_preview or scaled_fp8_kv or multi_update or residual_mix or state_transfer"
 run_half() {
     local half=$1
     export M5_RANK=$2
@@ -65,8 +66,10 @@ run_half() {
     local traces=("$trace::test_trace" "$trace::test_f1_tail_dispatch")
     if [[ $2 == 1 ]]; then traces=("$trace::test_packed_trace" "$pkg/tests/layers/test_layer.py::test_terminal_state_matches_full_layer"); fi
     run_suite "$half-blocks" \
-        "test_qkv_convolution_exchange test_summarize_chunk_recurrence_mesh test_relay_chunk_scan test_flat_gather test_moe_block_models test_ffn test_sparse_mla blocks test_trace test_layer" \
+        "test_qkv_convolution_exchange test_summarize_chunk_recurrence_mesh test_relay_chunk_scan test_flat_gather test_moe_block_models test_ffn test_sparse_mla test_dynamic_trace test_rmsnorm blocks test_trace test_layer" \
         bash "$donor/run_4x4_stage_tests.sh" --half "$half" -- \
+        "$donor/kda/layer/test_dynamic_trace.py::test_flash_gdp_relay_trace" \
+        "$donor/pcc/test_rmsnorm.py::test_flash_wide_norm_staging" \
         "$donor/kda/components/test_qkv_convolution_exchange.py" \
         tests/ttnn/integration_tests/kda/test_summarize_chunk_recurrence_mesh.py \
         "$donor/kda/components/test_relay_chunk_scan.py" \

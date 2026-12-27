@@ -7,6 +7,7 @@ import torch
 
 import ttnn
 from models.demos.deepseek_v3_d_p.reference.kda import kda_forward_reference
+from models.demos.deepseek_v3_d_p.tests.fabric_profiles import flash_stage_mesh
 from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import make_actual_start
 from models.demos.deepseek_v3_d_p.tests.kda.utils import (
     KIMI_K3_CONVOLUTION_NRMSE,
@@ -214,3 +215,104 @@ def test_production_local_trace(mesh_device, tp_axis, device_params, local_rows)
             deallocate_state(state)
         ttnn.deallocate(hidden_tt)
         ttnn.deallocate(actual_start_tt)
+
+
+@flash_stage_mesh(trace_region_size=128 << 20)
+def test_flash_gdp_relay_trace(mesh_device, device_params, request):
+    """A single capture follows alternating slots, a split rank, new prompts and short continuations."""
+    import os
+
+    from models.demos.common.prefill.chunk_layout import rotate_chunk_tokens
+    from models.demos.deepseek_v3_d_p.tests.kimi_k3.test_k3_prefill_multiuser import _metadata_msg
+    from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import chunk_to_device
+    from models.demos.nemochonk_flash_422b_a24b_preview.reference.model import NemoChonkReference
+    from models.demos.nemochonk_flash_422b_a24b_preview.tests.layer_state import live_table
+    from models.demos.nemochonk_flash_422b_a24b_preview.tests.mesh import read as read_shards
+    from models.demos.nemochonk_flash_422b_a24b_preview.tt.gdp_block import FlashGDP
+    from models.demos.nemochonk_flash_422b_a24b_preview.tt.kv_cache import StageState
+    from models.demos.nemochonk_flash_422b_a24b_preview.tt.stage import CHUNK, FlashStage
+    from tt_py_test_utils_common.measure.accuracy import assert_accurate
+    from tt_py_test_utils_common.measure.trace import TracedStep
+
+    if not os.getenv("M5_CHECKPOINT"):
+        pytest.skip("set M5_CHECKPOINT for the Flash multi-update relay case")
+    mesh = mesh_device
+    ref = NemoChonkReference(os.environ["M5_CHECKPOINT"], layers=(0,))
+    request.addfinalizer(ref.ckpt.close)
+    stage = FlashStage.build(ref.cfg, 0, forward_chunks=1, users=2)
+    state = StageState.allocate(mesh, stage)
+    block = FlashGDP(mesh, ref.w[0], stage.layout, eps=ref.eps)
+    generator = torch.Generator().manual_seed(438)
+    chunks = (
+        (0, 0, 1600),
+        (1, 0, CHUNK),
+        (0, 1600, CHUNK),
+        (1, CHUNK, 1),
+        (0, 4160, 2),
+        (1, 0, CHUNK),
+        (0, 0, CHUNK),
+        (1, CHUNK, CHUNK),
+        (1, 2 * CHUNK, 672),
+        (1, 5792, CHUNK),
+        (1, 8352, 1),
+        (1, 0, 2),
+    )
+
+    def live(y, start, length):
+        order = rotate_chunk_tokens(list(range(CHUNK)), start, 4)
+        out = ttnn.to_torch(y, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh, mesh_shape=(4, 4), dims=(2, 3)))
+        return out.reshape(CHUNK, -1)[torch.tensor(order).argsort()[:length]].clone()
+
+    read = live_table(mesh, stage, state, ref.cfg)
+    cases, users, ends = [], {}, {}
+    # Compare mixed placement against all-DRAM preparation with the same state.
+    chosen = block.scan.preparation_l1_mask
+    block.scan.preparation_l1_mask = 0
+    for slot, start, length in chunks:
+        if start == 0:
+            users[slot] = ref.new_state(9000)
+        ctx = ref.chunk_context(0, start, length, users[slot])
+        ids = torch.randint(0, ref.cfg["vocab_size"], (CHUNK,), generator=generator)
+        hidden = ref.embed_weight()[ids].float().repeat_interleave(3, dim=0)
+        tokens = ref.component(0, "attn_norm")(ctx, hidden).bfloat16()
+        order = rotate_chunk_tokens(list(range(CHUNK)), start, 4)
+        x = chunk_to_device(mesh, tokens[order][None, None], (2, 3))
+        value = block.forward_slot(x, state, layer=0, slot=slot, start=start, length=length)
+        y = live(value, start, length)
+        expected = ref.component(0, "attention")(ctx, tokens[:length].float())
+        ends[slot] = start + length
+        snapshots = {s: (end, read(0, s, end)) for s, end in ends.items()}
+        snapshot = snapshots[slot][1]
+        for name, got, want in (
+            ("projection", y.float(), expected),
+            ("carry", snapshot["gdp_state"], ctx.state.rec),
+            ("history", snapshot["conv_state"], ctx.state.conv),
+        ):
+            assert_accurate(
+                want.float(), got.float(), name=f"GDP {name} at {start}", pcc_threshold=0.995, nrmse_threshold=0.02
+            )
+        cases.append((x, y, snapshots))
+        ttnn.deallocate(value)
+
+    block.scan.preparation_l1_mask = chosen
+    assert block.scan._affine_relay.cores_per_head == 6
+    metadata = _metadata_msg(mesh, (0, 0, CHUNK))
+    staged = ttnn.clone(cases[0][0])
+
+    def run():
+        return block.forward_slot(staged, state, layer=0, slot=0, start=0, record=metadata)
+
+    ttnn.deallocate(run())
+    with TracedStep(mesh, run) as trace:
+        trace.capture()
+        for (slot, start, length), (x, want, slots) in zip(chunks, cases, strict=True):
+            ttnn.copy(_metadata_msg(mesh, (slot, start, start + length)), metadata)
+            ttnn.copy(x, staged)
+            trace.replay()
+            torch.testing.assert_close(live(trace.output, start, length), want, atol=0, rtol=0)
+            for s, (end, prior) in slots.items():
+                torch.testing.assert_close(read(0, s, end), prior, atol=0, rtol=0)
+    # The last two SP owners in each column each have one unused lane.
+    for slot, end in ends.items():
+        carry = state.kda.load(0, slot, end, end, chunk_size=CHUNK)[1]
+        assert not read_shards(carry).reshape(4, 4, 3, 128, 64)[2:, :, 2].count_nonzero()

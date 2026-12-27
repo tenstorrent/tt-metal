@@ -323,7 +323,7 @@ def test_rmsnorm_single_chip(device, isl_per_chip, emb_dim, epsilon):
 
 @flash_stage_mesh(trace_region_size=16 << 20)
 @pytest.mark.parametrize("capacity", [1, 4])
-def test_wide_norm_staging(mesh_device, device_params, capacity):
+def test_flash_wide_norm_staging(mesh_device, device_params, capacity):
     """Compare direct L1 reads and the packed shortcut trace with two independent DRAM reads."""
     from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import chunk_to_device
     from models.demos.nemochonk_flash_422b_a24b_preview.tt.stage import CHUNK

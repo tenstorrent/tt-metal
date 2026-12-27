@@ -25,7 +25,19 @@ class GdpGeometry:
 
     nh_all, nh = 40, 10  # total and per TP column
     dk, dv = 128, 64
+    updates_per_token = 3
     records_per_head = 11  # Q, three K and three V vectors in 64-channel pages
+
+    @property
+    def history_page_order(self):
+        # Convolution groups by projection. The stored history groups by head.
+        widths = [self.dk // CONV_PAGE] * (1 + self.updates_per_token) + [self.dv // CONV_PAGE] * self.updates_per_token
+        return [
+            head * self.records_per_head + sum(widths[:branch]) + page
+            for branch, width in enumerate(widths)
+            for head in range(self.stored_recurrent_shape[1])
+            for page in range(width)
+        ]
 
     # K3.1 KdaStates and the common KDA table writer depend on this geometry.
     # A rectangular carry has two V bands per head. The uneven SP split leaves

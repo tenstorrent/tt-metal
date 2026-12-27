@@ -55,7 +55,7 @@ def test_gdp_export(mesh_device, device_params):
             history[r, c, j * 11 : (j + 1) * 11] = by_head[head].reshape(11, 64, 3).transpose(1, 2).reshape(11, 192)
         src = upload(heads.reshape(4, 4, 384, 64), ttnn.float32, ttnn.TILE_LAYOUT)
         taps = history[:, :, torch.tensor(order).argsort()].contiguous()
-        state.gdp.publish_taps(
+        state.kda.store(
             layer,
             slot,
             ttnn.reshape(src, (1, 3, 128, 64)),

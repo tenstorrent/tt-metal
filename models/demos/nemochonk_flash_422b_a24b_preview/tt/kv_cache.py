@@ -4,7 +4,6 @@
 """F1/F4 allocation on one Galaxy half. Owner and page rules live in KvLayout."""
 
 from dataclasses import dataclass, field
-from functools import cached_property
 from types import SimpleNamespace
 
 import ttnn
@@ -64,9 +63,3 @@ class StageState(KvCaches):
         dsa = AttentionCache.allocate(mesh, stage)
         kda = KdaStates.allocate(mesh, layout.geo, layer_ids=tuple(layout.gdp), num_slots=layout.slots)
         return cls(dsa, kda)
-
-    @cached_property
-    def gdp(self):
-        from .gdp_state import GdpSlabs
-
-        return GdpSlabs(self.kda)

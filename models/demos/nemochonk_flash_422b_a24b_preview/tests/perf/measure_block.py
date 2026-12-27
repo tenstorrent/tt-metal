@@ -51,7 +51,7 @@ def _exact(a, b, *, name):
 def gdp_state_hash(state, layer, end):
     # Read the compact carry and history from each owner outside every timed region.
     digest = hashlib.sha256()
-    for tensor in state.gdp.read(layer, 1, end, end)[:2]:
+    for tensor in state.kda.load(layer, 1, end, end, chunk_size=CHUNK)[:2]:
         for shard in ttnn.get_device_tensors(tensor):
             host = ttnn.to_torch(shard).contiguous()
             assert torch.isfinite(host).all()
