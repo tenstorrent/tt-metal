@@ -119,7 +119,7 @@ def speed(layers, ram):
         own = [1 + u * blocks + np.arange(blocks) for u in range(16)]
         for u in range(16):
             one.d.write_table(u, 0, own[u])
-        hist = [np.r_[120002, 120002, tok[1800 * u : 1800 * u + N + 33]] for u in range(16)]
+        hist = [np.r_[120002, 120002, tok[1800 * u : 1800 * u + N + 121]] for u in range(16)]
         slot, greedy, t0 = list(range(16)), [GREEDY] * 16, time.time()
         passes = int(os.environ.get("T16_PASSES", 1))  # more: the same positions again and again, to look for a rare stop
         for p in range(N * passes):
@@ -177,13 +177,15 @@ def speed(layers, ram):
                 if stuck(six.d, f"context {ctx}"):
                     return
                 # one step again and again: same tokens, positions, routes. For comparing builds: the text cannot move this figure
-                # further: a K core first reads the rows of its window's current page (position % 32) by small reads, none at the first place. Behind it, so that the checksums stay
-                for off in (0, 8, 24) if turns and turn == 0 and ctx == 32768 else (0,):
+                # further: a K core first reads the rows of its window's current page (position % 32) by small reads, none at the first place. Behind it, so that the checksums stay.
+                # spread: every user at another place of a page and in one of four pages, as users who came at different times. The free steps above have written all these rows
+                for off in (0, 8, 24, "spread") if turns and turn == 0 else (0,):
+                    at = [(7 * u + 3 if off == "spread" else off) for u in range(16)]
                     for rep in (24, 96):
                         ttnn.synchronize_device(m)
                         t0 = time.perf_counter()
                         for _ in range(rep):
-                            six.force([h[N + off : N + off + 3] for h in hist], [ctx - 256 + off] * 16, slot, greedy)
+                            six.force([h[N + o : N + o + 3] for h, o in zip(hist, at)], [ctx - 256 + o for o in at], slot, greedy)
                             six.step()
                         ttnn.synchronize_device(m)
                         ms = (time.perf_counter() - t0) / rep * 1e3
@@ -203,7 +205,7 @@ def speed(layers, ram):
                         print(f"RES   guessed experts that were needed, per layer: mean {np.mean(g):.2f}: {g}")
                     print(f"RES   distinct experts of this step, {len(n)} layers: mean {np.mean(n):.1f}, {min(n)} to {max(n)}: {n}")
                     x = six.read_logits()
-                    print(f"RES context {ctx}{f', {off} tokens further' if off else ''}, the same step {rep} times: {ms:.3f} ms per step, forced; checksums, equal for builds that must agree bit for bit: free tokens {zlib.crc32(run.astype(np.int64).tobytes()):08x}, this step's logits {zlib.crc32(np.ascontiguousarray(x).tobytes()):08x}", flush=True)
+                    print(f"RES context {ctx}{f', further: {off}' if off else ''}, the same step {rep} times: {ms:.3f} ms per step, forced; checksums, equal for builds that must agree bit for bit: free tokens {zlib.crc32(run.astype(np.int64).tobytes()):08x}, this step's logits {zlib.crc32(np.ascontiguousarray(x).tobytes()):08x}", flush=True)
                     if stuck(six.d, f"context {ctx}, same step, {off} further"):
                         return
         one.close()
