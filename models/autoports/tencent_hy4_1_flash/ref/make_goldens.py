@@ -5,6 +5,8 @@
   python make_goldens.py short  [--texts reason,code,agentic,mixed4k] [--threads 10]
   python make_goldens.py long   [--text long32k] [--threads 8]          # resumes from its last saved layer
   python make_goldens.py ids gpqa1=a.json swe1=b.npz [--threads 8]      # token files, several at once; resumes too
+  python make_goldens.py ids long=a.json --rows 128000                  # also keeps every layer's K/V rows before that position
+  python make_goldens.py behind --text long --rows 128000 [r2=b.json]   # other replies behind the same tokens, in minutes (no file: a proof)
 
 A token file (.json object or .npz) holds `ids` [T] and `mask` [T], true where the model under test wrote the token; a json
 `source` string is kept. Logits: the rows that predict a masked token, and the last row.
@@ -14,15 +16,19 @@ import hashlib
 import json
 import os
 import resource
+import sys
 import time
 
 import numpy as np
 import torch
+from safetensors import safe_open
 from safetensors.torch import load_file, save_file
 
 import hy_ref
 from goldens import ROOT, STAGE_LAYERS, TEXTS
 from metrics import VOCAB
+
+sys.path.append(os.path.abspath(f"{os.path.dirname(os.path.abspath(__file__))}/../../../.."))  # ref/on_state.py
 
 
 def log(*a):
@@ -122,10 +128,35 @@ def write_logits(ref, h, pos, path, step=1024):
     os.replace(path + ".tmp", path)
 
 
-def long(texts, every=3):
+class KeepRows(hy_ref.HyRef):
+    """Also writes what attention holds of the rows before P, per layer to <golden>/rows_<P>/layer_LL.safetensors: latents and rotated keys
+    (sparse layers all rows, the others the last window) and the sparse layers' pooled group keys, fp32, HF's angles. Computed beside the pass."""
+
+    P = None
+
+    def index_groups(self, l, sq, *a):
+        out = super().index_groups(l, sq, *a)
+        self.group_keys = out[1]
+        return out
+
+    def attention(self, l, sq, h, cap):
+        out = super().attention(l, sq, h, cap)
+        if self.P:
+            c, p, dsa = self.c, f"model.layers.{l}.self_attn.", self.c.dsa[l]
+            a = 0 if dsa else self.P - c.window
+            kva = torch.nn.functional.linear(h[a : self.P], self.w(p + "kv_a_proj_with_mqa.weight"))
+            cos, sin = hy_ref.rope_tables(sq.pos[a : self.P], c.rope, c.theta_dsa if dsa else c.theta_swa)
+            z = {"latent": hy_ref.rms(kva[:, : c.kv_rank], self.w(p + "kv_a_layernorm.weight"), c.eps), "k_rot": hy_ref.apply_rope(kva[:, c.kv_rank :], cos, sin)}
+            os.makedirs(f"{sq.dir}/rows_{self.P}", exist_ok=True)
+            save(f"{sq.dir}/rows_{self.P}/layer_{l:02d}.safetensors", z | ({"group_keys": self.group_keys[: self.P // c.kpool]} if dsa else {}))
+        return out
+
+
+def long(texts, every=3, rows=None):
     """Logits at each text's logit_positions.npy, resid of the last 640 positions. One state file per set of texts."""
     t0 = time.time()
-    ref = hy_ref.HyRef(log=log)
+    ref = KeepRows(log=log)
+    ref.P = rows
     seqs = [hy_ref.Seq(tokens(t)) for t in texts]
     for t, s in zip(texts, seqs):
         s.sel_last, s.dir = 16, f"{ROOT}/{t}"
@@ -161,14 +192,71 @@ def long(texts, every=3):
     report(ref, t0, {t: s.T for t, s in zip(texts, seqs)})
 
 
+class Rows:
+    """Rows written by KeepRows as ref/on_state.py's Cont reads them (turned back to exact angles; Cont turns them to HF's again)."""
+
+    def __init__(self, d, P, cfg):
+        self.d, self.P, self.c = d, P, cfg
+
+    def _get(self, l, *names):
+        with safe_open(f"{self.d}/layer_{l:02d}.safetensors", "pt") as f:
+            return torch.cat([f.get_tensor(n) for n in names], -1)
+
+    def _back(self, x, pos, l):
+        from models.autoports.tencent_hy4_1_flash.ref import on_state as o
+
+        return o.turn(x, pos, self.c.theta_dsa if self.c.dsa[l] else self.c.theta_swa, o.between, True)
+
+    def lat(self, l, groups):
+        x = self._get(l, "latent", "k_rot").view(self.P // 4, 4, -1)[groups]
+        return self._back(x, torch.as_tensor(groups)[:, None] * 4 + torch.arange(4), l)
+
+    def keys(self, l):
+        return self._back(self._get(l, "group_keys"), torch.arange(self.P // 4) * 4, l)
+
+    def ring(self, l):
+        return self._back(self._get(l, "latent", "k_rot"), torch.arange(self.P - self.c.window, self.P), l)
+
+
+def behind(text, P, files, layers=None):
+    """fp32 of other replies behind the same first P tokens, from the rows kept there, without the long pass: goldens under the files' names
+    (whole texts: the first P tokens must be the same). Without files: the golden's own tokens from P on, compared with its logits."""
+    from models.autoports.tencent_hy4_1_flash.ref import on_state as o
+
+    ref, head = o.OnState(log=log), tokens(text)[:P]
+    names = [n for n, _ in files]
+    for n, f in files:
+        import_ids(n, f)
+    seqs = []
+    for t in names or [text]:
+        ids = tokens(t)
+        assert np.array_equal(ids[:P], head) and len(ids) > P, f"{t} does not begin with the first {P} tokens of {text}"
+        seqs.append(o.Cont(np.append(ids[P - 2 :], [0] * (-(len(ids) - P) % 4)), P, Rows(f"{ROOT}/{text}/rows_{P}", P, ref.c)))
+    for t, h in zip(names or [text], ref.run(seqs, layers)):
+        pos = np.load(f"{ROOT}/{t}/logit_positions.npy")
+        at = np.flatnonzero(pos >= P)
+        if names:
+            assert len(at) == len(pos) or (pos[: len(pos) - len(at)] == P - 1).all(), "scored tokens before P"
+            np.save(f"{ROOT}/{t}/logit_positions.npy", pos[at])
+            write_logits(ref, h, pos[at] - P, f"{ROOT}/{t}/logits.npy")
+        else:
+            kl, top = o.kl_top(np.load(f"{ROOT}/{t}/logits.npy", mmap_mode="r")[at], ref.logits(h[pos[at] - P]).numpy())
+            log(f"{t}: the long pass || continued from its rows: KL mean {kl.mean():.2e} max {kl.max():.2e}, top-1 {100 * top.mean():.2f}, {len(kl)} positions")
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("what", choices=["short", "long", "ids"])
+    ap.add_argument("what", choices=["short", "long", "ids", "behind"])
     ap.add_argument("files", nargs="*", help="ids: name=token_file")
     ap.add_argument("--texts", default=",".join(TEXTS))
     ap.add_argument("--text", default="long32k")
     ap.add_argument("--threads", type=int, default=8)
+    ap.add_argument("--rows", type=int, help="ids: also keep every layer's K/V rows before this position")
     a = ap.parse_args()
+    if a.what == "behind":  # --text NAME --rows P [name=token_file ...]
+        torch.set_num_threads(a.threads)
+        behind(a.text, a.rows, [f.split("=", 1) for f in a.files])
+        raise SystemExit
     torch.set_num_threads(a.threads)
     if a.what == "short":
         short(a.texts.split(","))
@@ -181,4 +269,4 @@ if __name__ == "__main__":
         assert len({n for n, _ in named}) == len(named), "names must differ"
         for n, f in named:
             import_ids(n, f)
-        long([n for n, _ in named])
+        long([n for n, _ in named], rows=a.rows)
