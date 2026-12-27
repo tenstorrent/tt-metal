@@ -6,9 +6,11 @@ Layers 0 .. last from the token ids. Both chains share weights, attentions and L
   - the residual, the post weights or what the attentions keep (rings, sparse pool) differ in one bit, first program by program, then as
     traces: every size behind every other one, on L1 full of garbage (but the control words), and with chip 2 held back 2 ms,
   - a fused chain has no fused edge, or a core's flags at a lane are not as many as the programs the lane has seen (p_be_rd.cpp),
+  - one of the compared areas is all zero after every run of a size: then it was not compared at all. A chunk whose length is a multiple of 4
+    leaves no open group, so both chains also run with T - 2 tokens,
   - a path of the fused edge was never taken (S_CNT of p_s.hpp), over all sizes. The smallest one also runs with a ring of one packet, for the
     path of a full ring.
-Times: both traces in turns on the host's clock."""
+Times: both traces in turns on the host's clock; none with rounds 0."""
 import itertools, sys, time
 from types import SimpleNamespace
 import numpy as np, ttnn
@@ -26,6 +28,7 @@ from models.autoports.tencent_hy4_1_flash.tt.weights import layout as L
 from models.autoports.tencent_hy4_1_flash.tt.weights.device import Weights
 
 KINDS = ("three programs", "one program")
+AREAS = ("residual", "post weights", "latents", "pooled keys", "open groups", "rings")
 
 
 def main(last, text, sizes, rounds):
@@ -65,12 +68,14 @@ def main(last, text, sizes, rounds):
         clear = [(t, ttnn.from_torch(ttnn.to_torch(ttnn.get_device_tensors(t)[0]) * 0, dtype=t.dtype, layout=t.layout, mesh_mapper=ttnn.ReplicateTensorToMesh(m))) for t in kept]
         rng, mem = np.random.default_rng(1), np.zeros((4, 110, SIZE // 4), np.uint32)
 
-        def ready(T, k):
+        written = {T: np.zeros(len(AREAS), bool) for T in sizes}
+
+        def ready(T, k, n=None):
             """inputs, empty state, garbage in L1 but for the control words"""
             for t, x in clear:
                 ttnn.copy_host_to_device_tensor(x, t)
-            ids = np.asarray(g.tokens[:T]).astype(np.int32)
-            chains[T, k].inputs(np.r_[[120002, 120002], ids].astype(np.int32), 0, T, 0, host)
+            ids = np.asarray(g.tokens[: n or T]).astype(np.int32)
+            chains[T, k].inputs(np.r_[[120002, 120002], ids].astype(np.int32), 0, n or T, 0, host)
             mem[:] = np.resize(rng.integers(0, 1 << 32, 1_000_003, np.uint32), mem.shape)
             mem[:, :, : 0x1000 // 4] = st.read()[:, :, : 0x1000 // 4]
             st.fill(mem)
@@ -83,12 +88,14 @@ def main(last, text, sizes, rounds):
             x = st.read()[:, sorted(i for q in gr for i in q)]
             return [x[:, :, f.res // 4 : f.res // 4 + 4 * n * 1024], x[:, :, f.pp // 4 + 1024 : f.pp // 4 + 2048], *(np.stack([ttnn.to_torch(a).numpy() for a in ttnn.get_device_tensors(t)]) for t in kept)]
 
-        def check(what, T, k):
+        def check(what, T, k, n=None):
             got = result(T, k)
-            if T not in want:
-                want[T] = got
-                bad.extend([(T, "nothing was written")] if any(not a.any() for a in got) else [])
-            diff = [int((a != b).sum()) for a, b in zip(got, want[T])]
+            ref = want.setdefault((T, n), got)
+            zero = [not a.any() for a in got]
+            written[T] |= ~np.array(zero)
+            if ref is got:
+                print(f"RES T {T}, {n or T} tokens: all zero: {[a for a, z in zip(AREAS, zero) if z] or 'none'}", flush=True)
+            diff = [int((a != b).sum()) for a, b in zip(got, ref)]
             print(f"RES T {T}, {k}, {what}: words that differ from three programs: residual {diff[0]}, post weights {diff[1]}, pool {diff[2:5]}, rings {diff[5]}", flush=True)
             if any(diff):
                 bad.append((T, k, what))
@@ -109,7 +116,13 @@ def main(last, text, sizes, rounds):
                 wait_on(st.l1, 2, 2000)
             chains[T, KINDS[1]].go()
             check(f"trace {i}" + ", chip 2 late" * late, T, KINDS[1])
-        for T in sizes:
+        for T in sizes:  # two tokens in the last group: it stays open
+            for k in KINDS:
+                ready(T, k, T - 2)
+                chains[T, k].go()
+                check(f"{T - 2} tokens", T, k, T - 2)
+            bad += [(T, "never written: " + a) for a, w in zip(AREAS, written[T]) if not w]
+        for T in sizes if rounds else []:
             ms = {k: [] for k in KINDS}
             for r in range(rounds):
                 for k in KINDS[:: 1 if r % 2 else -1]:

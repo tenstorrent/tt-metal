@@ -307,9 +307,9 @@ def constants(hc, m):
     return dram(m, np.repeat(np.stack(b)[None], 4, 0), PAGE)
 
 
-# one program for an edge's two exchanges and its boundary, where they have room beside each other: at these chunk sizes. P_FUSE=2048,512
-# for some, 0 for none
-FUSE = tuple(int(v) for v in os.environ.get("P_FUSE", "128,512,2048").split(","))
+# one program for an edge's two exchanges and its boundary, where they have room beside each other: at these chunk sizes. P_FUSE=128,512,2048
+# for all, 0 for none. 128: gains nothing in the chain (p_ffuse2)
+FUSE = tuple(int(v) for v in os.environ.get("P_FUSE", "512,2048").split(","))
 
 
 class Edge:
