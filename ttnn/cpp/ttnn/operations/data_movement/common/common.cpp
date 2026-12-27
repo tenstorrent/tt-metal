@@ -9,6 +9,7 @@
 #include <optional>
 #include <tuple>
 #include <utility>
+#include "ttnn/operations/copy/typecast/typecast.hpp"
 #include "ttnn/operations/core/core.hpp"
 #include "ttnn/operations/core/program_cache_l1.hpp"
 #include "ttnn/operations/data_movement/copy/copy.hpp"
@@ -814,10 +815,11 @@ ttnn::Tensor with_default_tile_padding(
         sub_core_grids);
 }
 
-ttnn::Tensor with_whole_padding_tiles(
-    const ttnn::Tensor& tensor,
-    const ttnn::Shape& padded_shape,
-    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids) {
+namespace {
+
+// Appends whole zero tiles to a TILE tensor with the default padding until its padded shape is `padded_shape`. Tiles
+// are copied as they are, so every value keeps its bits.
+ttnn::Tensor with_whole_padding_tiles(const ttnn::Tensor& tensor, const ttnn::Shape& padded_shape) {
     const auto& current = tensor.padded_shape();
     if (current == padded_shape) {
         return tensor;
@@ -830,15 +832,22 @@ ttnn::Tensor with_whole_padding_tiles(
         padding.push_back({0, padded_shape[i] - current[i]});
     }
     // Viewed with its padding as data, the tensor is tile aligned and pad only moves tiles.
-    const auto padded = ttnn::pad(
-        ttnn::experimental::view(tensor, current, current),
-        padding,
-        0.0f,
-        /*use_multicore=*/true,
-        /*memory_config_arg=*/std::nullopt,
-        sub_core_grids);
+    const auto padded = ttnn::pad(ttnn::experimental::view(tensor, current, current), padding, 0.0f);
     return ttnn::experimental::view(padded, tensor.logical_shape(), padded_shape);
 }
+
+// The dtype to move tiles of `dtype` in with pad: `dtype` itself, or for one that pad does not take, a wider one that
+// holds all of its values.
+DataType pad_dtype(const DataType dtype) {
+    switch (dtype) {
+        case DataType::BFLOAT4_B: return DataType::BFLOAT8_B;
+        case DataType::UINT8: return DataType::UINT16;
+        case DataType::INT8: return DataType::INT32;
+        default: return dtype;
+    }
+}
+
+}  // namespace
 
 ttnn::Tensor allocate_with_default_padding(const ttnn::Tensor& output) {
     return ttnn::create_device_tensor(
@@ -850,7 +859,16 @@ ttnn::Tensor allocate_with_default_padding(const ttnn::Tensor& output) {
 }
 
 void copy_into_padded_output(const ttnn::Tensor& result, const ttnn::Tensor& output) {
-    ttnn::copy(with_whole_padding_tiles(result, output.padded_shape(), std::nullopt), output);
+    const DataType dtype = pad_dtype(result.dtype());
+    if (dtype == result.dtype()) {
+        ttnn::copy(with_whole_padding_tiles(result, output.padded_shape()), output);
+        return;
+    }
+    ttnn::typecast(
+        with_whole_padding_tiles(ttnn::typecast(result, dtype), output.padded_shape()),
+        output.dtype(),
+        output.memory_config(),
+        output);
 }
 
 uint32_t pack_scalar_into_uint32(DataType dtype, float value) {
