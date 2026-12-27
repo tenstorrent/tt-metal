@@ -655,20 +655,29 @@ int eng_loop_reload(void* lp, uint64_t seq, int bucket, const int32_t* mode, con
     }
     return 0;
 }
+#ifndef ENG_BETWEEN
+#define ENG_BETWEEN  // tests/test_engram_gap.py puts a pause here
+#endif
 // tokens the device published under `seq` (all 16 rows). 0 ok, 1 timeout, -1 gone (older than 256 feeds, or a reload)
 int eng_loop_tokens(void* lp, uint64_t seq, int32_t* out, double timeout_us) {
     auto* p = (Loop*)lp;
     Pub& b = p->pubs[seq % NPUB];
     const double end = now_us() + timeout_us;
+    // The caller may lose its CPU between any two lines here. So the clock and `served` are read before the feed's place: a feed is put there
+    // before it is served, and one that was served and is not there is really gone. Read the other way round, a feed that arrived in
+    // between was taken for one gone (soak of 2026-12-27, one in 17,674 feeds), and the server would have ended.
     for (int i = 0;; i++) {
+        const bool late = now_us() > end;
+        const uint64_t served = p->served.load(std::memory_order_acquire);
+        ENG_BETWEEN;
         const uint64_t s = b.seq.load(std::memory_order_acquire);
         if (s == seq) {
             memcpy(out, b.tok, sizeof(b.tok));
             std::atomic_thread_fence(std::memory_order_acquire);
             return b.seq.load() == seq ? 0 : -1;
         }
-        if (s > seq || p->served.load(std::memory_order_acquire) >= seq) return -1;
-        if (now_us() > end) return 1;
+        if (s > seq || served >= seq) return -1;
+        if (late) return 1;
         if (i < 100) _mm_pause(); else usleep(20);
     }
 }
