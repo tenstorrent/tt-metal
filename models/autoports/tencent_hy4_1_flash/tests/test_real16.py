@@ -13,6 +13,8 @@ Users stand at places of a page of 32 as they fall. From the prompts' ends on: 2
 next tokens, each timed from step 16 on. Then the forced steps once more, not timed; at every 32nd of them the same step REPS times by the host's clock, and behind it the hub's
 clocks and experts per layer of the last: so the parts, their sum, the step and the floor belong to the same step. The clocks are always written, in the served build too.
   python tests/test_real16.py parts FILE.npz   the parts again from what a run has saved (W/long/real16_*.npz)     python tests/test_real16.py log LOG   from a log of test_step16 speed
+Behind every round, before its time is printed: has a wait given up? Then the round has no result and the test ends there: the kernels stand for good after such a wait
+(1226_112107_g8, 1227_094838_cold0), at the latest in a later round. Beside each time: the host's feeds that took 0.2 ms and more, page faults from the disk or swap, pages swapped by the machine.
 FAIL: parts that do not add up to the step (REST), a wait that gave up, logits that are no numbers, fewer than 20 different tokens of a user with the sampler. Greedy counts are printed: real text may loop too."""
 import os, sys, time
 import numpy as np
@@ -136,6 +138,18 @@ def parts(s, items, clocks, experts, host, ends):
     return good
 
 
+class NoResult(Exception):
+    pass
+
+
+def pages():
+    """page faults of this process that went to the disk or swap; pages the machine has swapped in and out"""
+    import resource
+
+    v = dict(l.split() for l in open("/proc/vmstat"))
+    return np.array([resource.getrusage(resource.RUSAGE_SELF).ru_majflt, int(v["pswpin"]) + int(v["pswpout"])])
+
+
 def from_log(path):
     """parts() on a log of test_step16 speed: its printed times put into clocks again, which run over 2**32 on the way"""
     import ast, re
@@ -184,91 +198,108 @@ def main(which):
         b.warmup(False), b.warmup(True)
         print(f"RES loaded, {time.time() - t0:.0f} s", flush=True)
         six = b.sixteen
-        for s, v in sets.items():
-            rows, sh = v["rows"], v["shared"]
-            pos, slot, greedy = [p for _, p in rows], list(range(16)), [GREEDY] * 16
+        print(f"RES L1 base {six.d.l1.buffer_address()}", flush=True)  # work/hang/watch.sh waits for this line, and from here on dumps the L1 of a program that stands
+        try:
+            for s, v in sets.items():
+                rows, sh = v["rows"], v["shared"]
+                pos, slot, greedy = [p for _, p in rows], list(range(16)), [GREEDY] * 16
 
-            def read(u, a, e):
-                for at in range(a, e, 2048):
-                    b.prefill(u, rows[u][0][at : min(e, at + 2048) + 2], at, min(e, at + 2048), "none", None)
-                    if at % 131072 == 0 and at:
-                        print(f"RES {s}: position {at} read, {time.time() - t0:.0f} s", flush=True)
+                def read(u, a, e):
+                    for at in range(a, e, 2048):
+                        b.prefill(u, rows[u][0][at : min(e, at + 2048) + 2], at, min(e, at + 2048), "none", None)
+                        if at % 131072 == 0 and at:
+                            print(f"RES {s}: position {at} read, {time.time() - t0:.0f} s", flush=True)
 
-            for u in range(16):
-                b.write_pages(u, 0, table[s][u][:COLS])
-            if sh:
-                read(0, 0, sh)
-                b.snapshot_save(0, sh, 16)
-            for u in range(16):
+                for u in range(16):
+                    b.write_pages(u, 0, table[s][u][:COLS])
                 if sh:
-                    b.snapshot_load(16, u, sh)  # the window's rows at the end of the prefix
-                read(u, sh, pos[u])
-                b.snapshot_save(u, pos[u], u)
-            ttnn.synchronize_device(m)
-            print(f"RES {s}: prompts read, {time.time() - t0:.0f} s", flush=True)
+                    read(0, 0, sh)
+                    b.snapshot_save(0, sh, 16)
+                for u in range(16):
+                    if sh:
+                        b.snapshot_load(16, u, sh)  # the window's rows at the end of the prefix
+                    read(u, sh, pos[u])
+                    b.snapshot_save(u, pos[u], u)
+                    print(f"RES {s}: user {u} read, {time.time() - t0:.0f} s", flush=True)
+                ttnn.synchronize_device(m)
+                print(f"RES {s}: prompts read, {time.time() - t0:.0f} s", flush=True)
 
-            def force(k, sampling):
-                six.force([h[p + k : p + k + 3] for h, p in rows], [p + k for p in pos], slot, sampling)
+                def force(k, sampling):
+                    six.force([h[p + k : p + k + 3] for h, p in rows], [p + k for p in pos], slot, sampling)
 
-            def round_(sampling, forced):
-                """-> ms per step, the last feed"""
+                def clean(what, before):
+                    """behind a round and before its figures; `before`: pages() at its start"""
+                    slow, (own_, all_) = int(six.one.loop.host_times()[1][4000:].sum()), pages() - before
+                    bad = six.d.stuck(six.d.read())
+                    check(f"{s}, {what}: no wait gave up", not bad, str(bad[:4]) if bad else f"; host: {slow} feeds of 0.2 ms and more, {own_} faults from disk or swap, {all_} pages swapped by the machine")
+                    if bad:
+                        raise NoResult(f"{s}, {what}")
+
+                def round_(what, sampling, forced):
+                    """-> ms per step, the last feed"""
+                    six.one.loop.host_times()  # counts from here
+                    before = pages()
+                    for u in range(16):
+                        b.snapshot_load(u, u, pos[u])
+                    force(0, sampling)
+                    for k in range(N):
+                        if k == 16:
+                            ttnn.synchronize_device(m)
+                            t1 = time.perf_counter()
+                        if forced and k:
+                            force(k, sampling)
+                        f = six.step()
+                    ttnn.synchronize_device(m)
+                    ms = (time.perf_counter() - t1) / (N - 16) * 1e3
+                    clean(what, before)
+                    check(f"{s}: logits are numbers", np.isfinite(x := six.read_logits()).all() and (x.std(1) > 0.1).all())
+                    return ms, f
+
+                kinds = lambda f: [len(set(x)) for x in np.stack([six.tokens(f - i) for i in range(N)]).T.tolist()]
+                free, f = round_("greedy", greedy, False)
+                print(f"RES {s}: free, greedy: {free:.3f} ms per step, {16e3 / free:.0f} tokens/s; different tokens per user in {N} steps {kinds(f)}", flush=True)
+                drawn, f = round_("temperature 1", [Sampling(1.0, 1000 + u) for u in range(16)], False)
+                k1 = kinds(f)
+                print(f"RES {s}: free, temperature 1: {drawn:.3f} ms per step, {16e3 / drawn:.0f} tokens/s", flush=True)
+                check(f"{s}: at least {FEW} different tokens per user in {N} steps at temperature 1", min(k1) >= FEW, str(k1))
+                own, f = round_("forced", greedy, True)
+                said = np.stack([six.tokens(f - 2 * i) for i in range(100)])  # a forced step takes two feed numbers
+                true = np.stack([[h[p + N - i + 2] for h, p in rows] for i in range(100)])
+                print(f"RES {s}: the texts' own tokens, forced: {own:.3f} ms per step; the best token is the text's next one in {100 * (said == true).mean():.0f} % of the last 100 steps", flush=True)
                 for u in range(16):
                     b.snapshot_load(u, u, pos[u])
-                force(0, sampling)
+                six.one.loop.host_times()
+                before = pages()
+                items, log = [(int(k), int(l)) for k, l in six.d.items], dict(clocks=[], experts=[], host=[], ends=[], stamps=[])
                 for k in range(N):
-                    if k == 16:
+                    force(k, greedy)
+                    six.step()
+                    if k % 32 == 31:
                         ttnn.synchronize_device(m)
                         t1 = time.perf_counter()
-                    if forced and k:
-                        force(k, sampling)
-                    f = six.step()
-                ttnn.synchronize_device(m)
-                ms = (time.perf_counter() - t1) / (N - 16) * 1e3
-                check(f"{s}: logits are numbers", np.isfinite(x := six.read_logits()).all() and (x.std(1) > 0.1).all())
-                return ms, f
-
-            kinds = lambda f: [len(set(x)) for x in np.stack([six.tokens(f - i) for i in range(N)]).T.tolist()]
-            free, f = round_(greedy, False)
-            print(f"RES {s}: free, greedy: {free:.3f} ms per step, {16e3 / free:.0f} tokens/s; different tokens per user in {N} steps {kinds(f)}", flush=True)
-            drawn, f = round_([Sampling(1.0, 1000 + u) for u in range(16)], False)
-            k1 = kinds(f)
-            print(f"RES {s}: free, temperature 1: {drawn:.3f} ms per step, {16e3 / drawn:.0f} tokens/s", flush=True)
-            check(f"{s}: at least {FEW} different tokens per user in {N} steps at temperature 1", min(k1) >= FEW, str(k1))
-            own, f = round_(greedy, True)
-            said = np.stack([six.tokens(f - 2 * i) for i in range(100)])  # a forced step takes two feed numbers
-            true = np.stack([[h[p + N - i + 2] for h, p in rows] for i in range(100)])
-            print(f"RES {s}: the texts' own tokens, forced: {own:.3f} ms per step; the best token is the text's next one in {100 * (said == true).mean():.0f} % of the last 100 steps", flush=True)
-            for u in range(16):
-                b.snapshot_load(u, u, pos[u])
-            items, log = [(int(k), int(l)) for k, l in six.d.items], dict(clocks=[], experts=[], host=[], ends=[], stamps=[])
-            for k in range(N):
-                force(k, greedy)
-                six.step()
-                if k % 32 == 31:
-                    ttnn.synchronize_device(m)
-                    t1 = time.perf_counter()
-                    for _ in range(REPS):
-                        force(k, greedy)
-                        six.step()
-                    ttnn.synchronize_device(m)
-                    log["host"].append((time.perf_counter() - t1) / REPS * 1e3)
-                    mem = six.d.read()[0, six.d.ix[six.d.r.hub]]
-                    word = lambda at, n: [int(mem[at // 4 + i]) for i in range(n)]
-                    log["clocks"].append(word(M.ULOG + 512, len(items)))
-                    log["experts"].append([v if x[0] == MOE else 0 for v, x in zip(word(M.ULOG, len(items)), items)])
-                    log["stamps"].append([word(M.STAMPS + 64 * q, 1)[0] for q in range(4)])  # DM0's first clock of the last four items; the head's is the only one behind the last output
-                    late = [v for v in log["stamps"][-1] if 0 < (v - log["clocks"][-1][-2]) % 2**32 < 1350 * 1000]
-                    log["ends"].append(late[0] if len(late) == 1 else -1)
-            np.savez(f"{OUT}/real16_{s}.npz", items=np.array(items), **{k: np.array(v) for k, v in log.items()})  # first of all: `parts` can then be run again without the boards
-            n = np.array(log["experts"])[:, [i for i, x in enumerate(items) if x[0] == MOE]]
-            print(f"RES {s}: different experts per layer in 8 of the forced steps: mean {np.mean(n):.1f}, steps {np.mean(n, 1).round(1).tolist()}, layers {np.min(n)} to {np.max(n)}; these steps {np.mean(log['host']):.3f} ms, "
-                  f"all forced ones {own:.3f}", flush=True)
-            try:
-                check(f"{s}: the parts add up to the step", parts(s, items, log["clocks"], log["experts"], log["host"], log["ends"]))
-            except Exception as x:  # the longer contexts still have to run
-                check(f"{s}: the parts add up to the step", False, repr(x))
-            bad = six.d.stuck(six.d.read())
-            check(f"{s}: no wait gave up", not bad, str(bad[:4]) if bad else "")
+                        for _ in range(REPS):
+                            force(k, greedy)
+                            six.step()
+                        ttnn.synchronize_device(m)
+                        log["host"].append((time.perf_counter() - t1) / REPS * 1e3)
+                        mem = six.d.read()[0, six.d.ix[six.d.r.hub]]
+                        word = lambda at, n: [int(mem[at // 4 + i]) for i in range(n)]
+                        log["clocks"].append(word(M.ULOG + 512, len(items)))
+                        log["experts"].append([v if x[0] == MOE else 0 for v, x in zip(word(M.ULOG, len(items)), items)])
+                        log["stamps"].append([word(M.STAMPS + 64 * q, 1)[0] for q in range(4)])  # DM0's first clock of the last four items; the head's is the only one behind the last output
+                        late = [v for v in log["stamps"][-1] if 0 < (v - log["clocks"][-1][-2]) % 2**32 < 1350 * 1000]
+                        log["ends"].append(late[0] if len(late) == 1 else -1)
+                np.savez(f"{OUT}/real16_{s}.npz", items=np.array(items), **{k: np.array(v) for k, v in log.items()})  # first of all: `parts` can then be run again without the boards
+                clean("parts", before)
+                n = np.array(log["experts"])[:, [i for i, x in enumerate(items) if x[0] == MOE]]
+                print(f"RES {s}: different experts per layer in 8 of the forced steps: mean {np.mean(n):.1f}, steps {np.mean(n, 1).round(1).tolist()}, layers {np.min(n)} to {np.max(n)}; these steps {np.mean(log['host']):.3f} ms, "
+                      f"all forced ones {own:.3f}", flush=True)
+                try:
+                    check(f"{s}: the parts add up to the step", parts(s, items, log["clocks"], log["experts"], log["host"], log["ends"]))
+                except Exception as x:  # the longer contexts still have to run
+                    check(f"{s}: the parts add up to the step", False, repr(x))
+        except NoResult as x:
+            print(f"RES ended at {x}: that round has no time, and nothing behind it was run", flush=True)
         b.close()
     print("RES", "PASS" if ok and all(ok) else "FAIL", flush=True)
     sys.exit(not all(ok))
