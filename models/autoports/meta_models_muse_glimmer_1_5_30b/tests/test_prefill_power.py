@@ -1,6 +1,7 @@
 """What sets the clock during prefill: 512-token chunks back to back, traced, all layers, start $START (0); the driver's readings of every chip every
 10 ms next to their limits, and joules per chunk. Usage: SECONDS [NAME:RxN:DBG:FID:PAUSE_MS ..] (DBG as in compute.cpp; FID of all matmuls, KEY=FID for one, or -)
-$SETTLE seconds (2) run before the measurement: far into a long prompt the clock needs most of a minute to come down.
+$SETTLE seconds (2) run before the measurement. A name with "zeros" reads a KV cache of zeros before START; all others read real keys and
+values: those of the first 4096 positions, again and again (the power depends on them).
 If the board power sits at its limit while current and temperature stay below theirs, the clock follows the energy of a chunk."""
 import glob, os, sys, threading, time
 import numpy as np, ttnn
@@ -38,13 +39,20 @@ ck, mesh = L.Checkpoint(), open_mesh()
 try:
     w = [{k: L.upload(mesh, lambda: 1 / 0, "bfp8", f"{WORK}/tt_cache/l{l:02d}.{k}") for k in "AM"} for l in range(L.LAYERS)]
     kv, emb, table = [KV.allocate(mesh, blocks) for _ in range(L.LAYERS)], D.embed_tensors(mesh, ck), np.random.default_rng(0).permutation(blocks)
+    filled = np.r_[np.arange(start // 128) % 32 + 32, np.arange(64) + 64]  # position -> block: 32..63 hold real K, V; the chunk's own come behind
+    if start:
+        fill = P.Prefill(mesh, ck, w, kv, embed=emb, max_pos=8192)
+        ids = np.random.default_rng(1).integers(1000, 190000, 4096)
+        for a in range(0, 4096, 512):
+            fill.submit([(ids[a : a + 512], a, np.arange(32) + 32)], None)
+        ttnn.synchronize_device(mesh); del fill
     for v in sys.argv[2:] or VARIANTS.split():
         name, rn, dbg, fid, pause = v.split(":")
         pf = P.Prefill(mesh, ck, w, kv, embed=emb, max_pos=max(8192, start + 8192), fid={"DBG": int(dbg)} | (
             {} if fid == "-" else dict([fid.split("=")]) if "=" in fid else {k: fid for k in ("QKVG", "O", "GU", "D", "ATT")}))
         plan = P.Plan(*map(int, rn.split("x")), **({"in_slots": 2, "kv_half": 2} if rn == "4x1" else {}))
         prog = pf.build(plan)
-        pf.write(prog, [(np.arange(plan.tokens) + 1000, start, table)])
+        pf.write(prog, [(np.arange(plan.tokens) + 1000, start, table if "zeros" in name or not start else filled)])
         pf.launch(prog); ttnn.synchronize_device(mesh)
         t = ttnn.begin_trace_capture(mesh, cq_id=0); pf.launch(prog); ttnn.end_trace_capture(mesh, t, cq_id=0)
         n, busy, group = 0, 0.0, 1 if float(pause) else 16
