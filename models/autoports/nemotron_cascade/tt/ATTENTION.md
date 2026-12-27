@@ -1503,3 +1503,181 @@ committed at 7c3dfe0d44a and the first hardware test at 967256a833b
 by 04:45:33, .101 h for implementation and test preparation. The
 inherited-cache controls ran 04:45:15–04:47:31 and the 26-row
 teacher 04:52:17–04:53:29 (.058 h combined including CPU overlap).
+
+**Isolated mode 1 and 2 trial.** Commit 967256a833b ran at
+05:00:45 UTC, exit 0 in 69.01 s (.019 h, estimated .04 h).
+`test_attention_precision.py` used the last 1024 incoming rows for
+layers 19 and 33 from the 8df9c01ca0f maximum capture, restarting
+attention at zero context. These prompt trajectories differ from the
+full teacher. Each decode user i receives the captured test prefill's
+computed keys and values for rows before i, then appends row i.
+All six layer/mode cases passed bitwise checks across T1024/128/32
+and separately across B16/1 for the common active rows. K and V matched
+the corresponding prefill projections, including replication across ranks.
+The test used `CASCADE_TP_FP32=1 CASCADE_WIDE_RELAY=11 CASCADE_WIDE_RETURN=1`.
+Measured µs for layer 19 are medians of five traces in each case. The
+trace alternates the two TP sites and replays the pair 4 times per
+sample at T128+, 16 otherwise.
+
+| Mode | B1 | B16 | T32 | T128 | T1024 | T1024 L19 relative post | T1024 L33 relative post |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 70.4 | 98.3 | 209.8 | 183.7 | 1754.4 | .027527 | .002073 |
+| 1 | 82.5 | 108.2 | 291.6 | 216.6 | 1977.1 | .010707 | .001814 |
+| 2 | 93.4 | 117.8 | 299.2 | 304.2 | 2374.1 | .010531 | .001744 |
+
+Relative to mode 0 the projected layer sum for B1 increases by .073
+or .138 ms across the six attention layers. Mode 2 improves the
+T1024 post error of L19 by 1.6% vs mode 1, and L33 by 3.9%. Shared
+KV remains BF16 throughout. On T1024 layer 19, mode 2's relative
+errors against the local FP32 projections are .001664 Q, .001728 K,
+.001739 V, and .01406 after SDPA. The corresponding mode 0 figures
+are .001857, .002360, .002344, and .03975.
+
+**Query and alignment choices.** Commit 844b32ebbd6 adds two
+independent settings on top of the split input and O operands.
+Mode 3 keeps the FP32 Q projection as high BF16 and residual BF16.
+The 40 original high columns are followed by 32 low Q columns,
+so K and V keep their original offsets. The same K page serves
+two QK matmuls accumulating in the same FP32 destination. Both
+masked and unmasked products use this rule before online softmax.
+Mode 4 additionally places the high term of the normalized residual
+and O operand on a grid with step 2^(peak exponent - 3), per group
+of eight input channels. This reuses the Mamba `face_split.hpp`
+implementation. The query high term still uses nearest BF16.
+No K or V plane or softmax logic is added. Estimated .35 h, actual
+04:48:43–05:02:38, .232 h including lock, hooks and probe preparation,
+overlapping the preceding device job.
+
+`attention_alignment.py` predicted the following effect before
+the trial using the inferred HiFi4 K8 exponent alignment model
+in `reference/face_alignment.py`. For each of the six layers it
+samples 12 evenly spaced projected rows and fixed-stride checkpoint
+columns, and tests both KV heads against the first 32 and 128
+regularly spaced historical K rows. Each entry is the RMS across
+layers of relative product error in parts per million. These single
+matmul controls include activation rounding and product truncation,
+excluding accumulated upstream errors. The final two columns estimate
+an alternative grid applied to Q for QK itself. This was excluded
+from mode 4 because the benefit for QK was smaller and inconsistent.
+
+| Input grid | Q | KV | O | QK head 0 | QK head 1 |
+|---|---:|---:|---:|---:|---:|
+| Plain high BF16 | 321.5 | 424.9 | 817.4 | 500.5 | 560.6 |
+| 2 bits / 8 | 125.1 | 96.2 | 205.5 | 481.4 | 244.6 |
+| 3 bits / 8 | 94.9 | 64.5 | 273.9 | 417.3 | 288.2 |
+| 4 bits / 8 | 97.3 | 74.0 | 407.1 | 445.4 | 391.7 |
+| 3 bits / 16 | 126.7 | 71.2 | 271.6 | 418.1 | 289.2 |
+
+One thread at nice 19, estimated .017 h, actual 04:59:15–05:00:01,
+.013 h overlapping implementation. Three bits per eight channels
+was the best common grid on Q and KV. A dedicated O grid was
+deferred given O's smaller measured contribution.
+
+**Split query and K8 hardware check.** Commit 844b32ebbd6 ran
+05:11:21–05:14:01 UTC, 160.04 s (.044 h, estimate .05 h).
+Same environment and cold prompt data as the preceding test. Decode
+starts at row 641, with user i seeing the prefix of length 641+i. Every
+mode passed exact checks at both layers across T1024, 512, 256, 128,
+32 and separately across B16, 8, 6, 4, 2, 1. Extra tests replayed
+aligned T128 slices of the larger projected rows in place, exercised
+the counted tails at lengths 641, 289, 161, 33 and 15 and checked
+appended cache data and untouched sentinels byte for byte.
+
+| Mode | B1 µs | B16 µs | T128 µs | T1024 µs | L19 Q error | L19 post error | L33 Q error | L33 post error |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 2 | 106.9 | 130.8 | 346.7 | 2357.7 | .001664 | .010531 | .001708 | .001744 |
+| 3 | 97.7 | 151.7 | 375.4 | 2380.4 | .000186 | .010478 | .000365 | .001728 |
+| 4 | 113.7 | 146.3 | 320.4 | 2489.2 | .000071 | .009907 | .000114 | .001701 |
+
+Errors use T1024. Timing rows use L19. Mode 4 substantially improves Q,
+while post-residual error changes by 5.9% at L19 and 2.5% at L33.
+T32 L19 post error is slightly worse with K8 splitting (.007573 vs
+.006539 for mode 3). The full model is needed to select the policy.
+
+The same test also measured the last 1024 tokens of one million
+teacher-forced rows on L5. Inputs are the exact FP32 incoming residual
+and the exact teacher's K,V rounded to BF16 through row 1047551.
+TT projects the remaining K,V and Q, computes attention and the output
+projection and performs FP32 TP reduction. It compares all 1024 rows
+against the FP32 teacher. The T1024 mixer and eight independent T128
+calls at the same aligned offsets agreed exactly. The timing column
+is five-sample median for the isolated mixer including host submission
+and blocking synchronization.
+
+| Mode | Relative post | Worst row | 1M tail mixer ms |
+|---|---:|---:|---:|
+| 2 | .000799 | .001732 | 129.203 |
+| 3 | .000454 | .000781 | 137.015 |
+| 4 | .000284 | .000463 | 137.262 |
+
+The measured mode 4 versus 2 increment extrapolates to about 25 s
+over a cold 1M prompt's six attention mixers, less than standalone
+FPU time because work can overlap. Neither timing includes the other
+model layers. Tests ran as `tt.test_attention_precision` with
+`--teacher /tmp/cascade-reference/max-diag/exact --modes 4 3 2
+--layers 19 33 --sizes 1024 512 256 128 32 16 8 6 4 2 1
+--decode-prefix 641 --verify-joins`.
+The interval before board acquisition, 05:02:38–05:11:21,
+included documentation and waiting, .145 h in total.
+
+### Selective K precision, Dec 27 UTC
+
+`reference.trajectory_attention` found that BF16 cache rounding at
+unchanged FP32 inputs contributed a mean relative O-update error
+of .011749 on L12 and .011074 on L19 for the twelve selected
+agent positions. `cache_condition.py` separately rounds K and V
+at the same positions (784, 785, 787, 807, 808, 883, 538, 536,
+564, 561, 556, 811) on the same 1024-token teacher. It reconstructs
+the exact score product, masked softmax, mixed attention and O
+projection first. All these reference updates are within 6.75e-7
+relative error of the stored teacher updates. Subsequent figures hold
+those FP32 inputs fixed. They include operand rounding and omit
+device FPU alignment error, SFPU error and propagation through other
+layers. The selected examples are conditional diagnostic outliers.
+
+| Layer | K rounded | V rounded | Split Q | Split Q and K | Split Q, K and V | Plus second-order QK |
+|---|---:|---:|---:|---:|---:|---:|
+| 5 | .000845 | .000622 | .000990 | .000622 | .000003 | .000002 |
+| 12 | .011758 | .000731 | .011750 | .000729 | .000032 | .000019 |
+| 19 | .011057 | .000616 | .011074 | .000617 | .000031 | .000017 |
+| 26 | .003038 | .000912 | .003133 | .000913 | .000008 | .000006 |
+| 33 | .003724 | .000830 | .003860 | .000830 | .000011 | .000008 |
+| 42 | .003451 | .000829 | .003553 | .000829 | .000009 | .000007 |
+
+Columns report mean relative O-update L2 error. Each of the first
+two columns rounds just that operand. In the remaining columns,
+unsplit cache operands are BF16. First-order K correction reduces
+the mean relative post error from .006543 to .000384 on L12 and
+.006923 to .000388 on L19 in this model. The isolated V effect
+is appreciably smaller, and a second-order score product gains little.
+
+`CASCADE_SPLIT_KEYS` selects a comma-separated subset of the six
+layer indices for modes 3 and 4. The default is empty. Commit e458f01a029
+keeps a separate paged BF16 key residual at these layers and retains
+the same absolute positions and page count. Each plane adds 32768
+bytes per page per rank (269,778,944 bytes at 8233 pages). All 40
+projection columns now emit two components to fill complete DRAM
+stripes. The V residual occupies padding and is never cached. The
+projection uses 80 of 84 tiles in aliased CB4 during decode.
+Prefill and decode use the same high and low planes. Every masked
+and full-page product accumulates Q_hi K_hi, Q_lo K_hi and Q_hi K_lo
+in FP32 before softmax. The omitted second-order product costs
+another complete QK matmul. Decode keeps two 32-tile pages in CB13.
+The projection FIFO shrinks by up to 36 tiles to make room, preserving
+the 12-tile consumption pattern with an 8-tile final transfer. It
+does not reduce usable KV capacity.
+
+Per selected layer, the incremental FPU floor at the final 1M T1024
+chunk is 14.45 ms. The current traversal uses two four-head groups per
+32 rows. The helper cores split the first group into two pairs and
+therefore issue one additional page stream. This reads 17.44 GB extra
+per rank for the final chunk, 34.064 ms at peak bandwidth. All 1024
+chunks together add 17.45 s at peak bandwidth or 7.4 s of FPU work.
+Independent costs can overlap. Decode adds 16.384 µs of DRAM work at
+B1/32768, .524288 ms at B1/1M and 8.388608 ms at B16/1M.
+
+Estimated 2 h including tests and investigation. Initial implementation
+and static integration 05:11:22–05:18:54 UTC, .126 h including hooks.
+The agent decomposition used one CPU thread at nice 19, estimated
+.004 h, measured 05:19:49–05:19:53, .001 h. Additional work on the
+CPU probe and reporting to 05:21:30 took .042 h.
