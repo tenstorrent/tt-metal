@@ -4,9 +4,9 @@
 
 // Reader of a fabric link worker or a local copy core (terms: fabric_all_gather_chunk_walk.hpp). Reads its outgoing
 // shards into the chunk CB, one fabric chunk per chunk slot, a CB batch at a time: outgoing shard 0 is this chip's own
-// shard, read from the input. Forwarded shard k is read from this chip's output once the shards-arrived counter reaches
-// k. A fabric chunk is one lane run of the interleaved output. ND-sharded inputs and row prefixes
-// with a different pitch need one source read per page.
+// shard, read from the input; forwarded shard k is read from this chip's output once the shards-arrived counter reaches
+// k. A fabric chunk is one lane run of the interleaved output; in an interleaved input it is one read too, in any other
+// input (the ND-sharded KV cache) its pages are not physically consecutive and each is its own read.
 
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
@@ -23,8 +23,7 @@ void kernel_main() {
     constexpr bool kCacheSlotFromMetadata = get_compile_time_arg_val(6) != 0;
     constexpr bool kValidPrefixFromMetadata = get_compile_time_arg_val(7) != 0;
     constexpr bool kInputInterleaved = get_compile_time_arg_val(8) != 0;
-    constexpr uint32_t input_page_bytes = get_compile_time_arg_val(9);
-    constexpr auto input_args = TensorAccessorArgs<10>();
+    constexpr auto input_args = TensorAccessorArgs<9>();
     constexpr auto output_args = TensorAccessorArgs<input_args.next_compile_time_args_offset()>();
     constexpr auto cache_slot_args = TensorAccessorArgs<output_args.next_compile_time_args_offset()>();
     constexpr auto valid_prefix_args = TensorAccessorArgs<cache_slot_args.next_compile_time_args_offset()>();
@@ -41,7 +40,7 @@ void kernel_main() {
         read_chip_shard_geometry<kValidPrefixFromMetadata, kGeometryCommonArgs>(noc, landing_l1, valid_prefix_args);
     const uint32_t cache_slot_first_page =
         read_cache_slot_first_page<kCacheSlotFromMetadata>(noc, landing_l1, cache_slot_args);
-    const auto input = TensorAccessor(input_args, get_common_arg_val<uint32_t>(0), input_page_bytes);
+    const auto input = TensorAccessor(input_args, get_common_arg_val<uint32_t>(0), page_bytes);
     const auto output = TensorAccessor(output_args, get_common_arg_val<uint32_t>(1), page_bytes);
     // a global semaphore (an L1 address; the Device 2.0 Semaphore is built from a program semaphore id only)
     auto* shards_arrived = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_common_arg_val<uint32_t>(2));
@@ -109,7 +108,7 @@ void kernel_main() {
                         {.page_id = output_page_index(
                              geometry, outgoing_shard_rank(outgoing_shard), outer_slice, page_in_slice)},
                         {});
-                } else if constexpr (kInputInterleaved && input_page_bytes == page_bytes) {
+                } else if constexpr (kInputInterleaved) {
                     noc.async_read(
                         input,
                         CoreLocalMem<uint32_t>(chunk_slot),

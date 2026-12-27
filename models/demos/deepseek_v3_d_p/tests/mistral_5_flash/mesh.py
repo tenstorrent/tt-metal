@@ -80,8 +80,8 @@ def check_dsa_workspace(model):
     scratch = blocks[0]._sparse_kv_gather_buffer
     assert planner is not None and not blocks[0].tt_ccl.mla_sparse_kv_gather_outgrown
     assert all(b._dispatch is planner and b._sparse_kv_gather_buffer is scratch for b in blocks)
-    assert tuple(scratch.shape) == (1, 1, 160 * 2048, 528)
-    assert scratch.shape[2] * scratch.buffer_aligned_page_size() == 180 << 20
+    assert tuple(scratch.shape) == (1, 1, 160 * 2048, 656)
+    assert scratch.shape[2] * scratch.buffer_aligned_page_size() == 220 << 20
 
 
 def allocation(mesh):

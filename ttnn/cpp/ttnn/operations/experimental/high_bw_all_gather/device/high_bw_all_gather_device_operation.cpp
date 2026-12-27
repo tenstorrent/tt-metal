@@ -14,7 +14,6 @@
 #include "ttnn/operations/ccl/common/host/moe_utils.hpp"
 
 #include <algorithm>
-#include <tuple>
 
 namespace ttnn::operations::experimental::high_bw_all_gather {
 
@@ -103,7 +102,6 @@ ttsl::hash::hash_t HighBwAllGatherDeviceOperation::compute_program_hash(
         args.cluster_axis,
         args.linearized_mesh_ring,
         args.full_mesh_outer_axis,
-        args.gather_row_prefix,
         args.fabric_config,
         args.axis_num_devices,
         args.num_devices,
@@ -398,14 +396,6 @@ void HighBwAllGatherDeviceOperation::validate_on_program_cache_miss(
             }
             expected_output_shape[0] = 1;
         }
-        if (args.gather_row_prefix) {
-            TT_FATAL(
-                input_tensor.layout() == ttnn::ROW_MAJOR_LAYOUT && output_tensor.logical_shape()[-1] > 0 &&
-                    output_tensor.logical_shape()[-1] <= input_tensor.logical_shape()[-1] &&
-                    output_tensor.mesh_buffer().aligned_page_size() <= input_tensor.mesh_buffer().aligned_page_size(),
-                "high_bw_all_gather row prefixes require a ROW_MAJOR output no wider than the input");
-            expected_output_shape[rank - 1] = output_shape[-1];
-        }
         // A bounded output: fewer rows than the worst case along dim, the same rows for every rank (rank r's at
         // r * output_shape[dim] / num_devices). Only a partial gather can fit it: the host extent, or the on-device
         // one, which the kernels clip to each rank's rows.
@@ -553,8 +543,7 @@ std::tuple<HighBwAllGatherParams, HighBwAllGatherInputs> high_bw_all_gather_buil
     uint32_t gathered_slab_global,
     const std::optional<GlobalSemaphore>& ready_semaphore,
     const std::optional<GlobalSemaphore>& data_valid_semaphore,
-    uint32_t full_mesh_outer_axis,
-    bool gather_row_prefix) {
+    uint32_t full_mesh_outer_axis) {
     // Query the machine and Fabric setup info.
     // This info is also effectively part of CCL args and hence should be in the program-cache hash,
     // so we include it in HighBwAllGatherParams.
@@ -646,7 +635,6 @@ std::tuple<HighBwAllGatherParams, HighBwAllGatherInputs> high_bw_all_gather_buil
             .cluster_axis = cluster_axis.value_or(0),
             .linearized_mesh_ring = linearized_mesh_ring,
             .full_mesh_outer_axis = full_mesh_outer_axis,
-            .gather_row_prefix = gather_row_prefix,
             .fabric_config = fabric_config,
             .axis_num_devices = axis_num_devices,
             .num_devices = num_devices,
@@ -690,8 +678,7 @@ Tensor high_bw_all_gather(
     uint32_t gathered_slab_global,
     const std::optional<GlobalSemaphore>& ready_semaphore,
     const std::optional<GlobalSemaphore>& data_valid_semaphore,
-    uint32_t full_mesh_outer_axis,
-    bool gather_row_prefix) {
+    uint32_t full_mesh_outer_axis) {
     auto [params, inputs] = ttnn::operations::experimental::high_bw_all_gather::high_bw_all_gather_build_operation_args(
         input_tensor,
         output_tensor,
@@ -709,8 +696,7 @@ Tensor high_bw_all_gather(
         gathered_slab_global,
         ready_semaphore,
         data_valid_semaphore,
-        full_mesh_outer_axis,
-        gather_row_prefix);
+        full_mesh_outer_axis);
     return ttnn::device_operation::launch<
         ttnn::operations::experimental::high_bw_all_gather::HighBwAllGatherDeviceOperation>(params, inputs);
 }

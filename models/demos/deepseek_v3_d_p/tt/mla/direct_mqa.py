@@ -104,7 +104,7 @@ class TtDirectMQA(SparseKvTransport):
         self.topk = cfg["index_topk"]
         self._sparse_kv_gather_spec = dict(
             seq_len=seq_len,
-            row_width=self.geometry.rope_offset_bytes,
+            row_width=layout.cache_format.storage_width(self.geometry),
             dtype=layout.cache_format.storage_dtype,
             layout=ttnn.ROW_MAJOR_LAYOUT,
         )
