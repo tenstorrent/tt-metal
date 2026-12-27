@@ -384,6 +384,13 @@ At 512: 1246 against 1202 and 1202; at 128: 943 against 970 and 948 (one round e
 **It also changes item 5's comparison:** against halves in the new order the double chunk would save only about 340 us (2 x 1703 - 3063), if it does not gain from the order itself. The stage is stopped until a
 probe has measured both halves and the double chunk in both orders, in turns, six rounds, on two layers. Rule unchanged: 475 us a layer, against the form that would be served.
 
+**p_fdouble2 (fec1e98309c, `test_p_experts double 2,8 mixed4k 6`), rules set 27.12. 09:19Z before its run:** layers 2 and 8, first half, second half and 4096 tokens, each as served and with MIX=79, all with the buffers in
+the block; layer 2 also at 512; six rounds, every second one in reverse; plain experts.
+- Item 5: the double chunk saves at least 475 us a layer in the new order against both halves in the new order, mean of both layers. Else it is out for this release.
+- Item 8 at 2048: on layer 8, tokens 2048 to 4095, at least 50 us in the mean, and the slowest run with MIX=79 faster than the fastest as served. At 512 only if the rounds agree. At 128 never.
+- Changed against P4's earlier rule, which wanted another layer and another text (layer 5 of "code"): that text has 1,899 tokens and cannot fill a chunk. Layer 8 on the second half of mixed4k is another layer with other
+  tokens, but not another text.
+
 **p_clkheads2 (rc 0, 82 s): item 2 passes its rule but changes its form.** A block of latents costs the heads 2.6 us at every length (rule 2.3), but three makers need 2.7 us a block, so on long rows the makers are the
 limit. Part a) gives nothing: it speeds up set 2, which is never the slowest. Dropped. Instead: b) exponentials on the pack thread, the makers' hand-over beside the making of the next half, and faster masks.
 
