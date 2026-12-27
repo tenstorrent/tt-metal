@@ -1846,3 +1846,112 @@ A complete T128 sweep across all 23 Mamba layers would add about
 the T1024 cost would increase by about 3 ms at the median across
 probed layers. Each SSD probe was an isolated test. Accuracy and
 speed under the model settings as a whole determine qualification.
+
+#### SSD paired grids and instruction scheduling
+
+Two residual inputs to an SSD product use separate row grids only
+when both rows contract along K, as in C × Bᵀ and C × stateᵀ. At
+b=4 the rounded high terms on each side are exact multiples of the
+grid step. Each rounded component can increase its exponent by at
+most one. Their product then needs at most 4 + 4 + 2 aligned fraction
+bits relative to the largest individual operand exponents. This
+motivated an independent `CASCADE_SCAN_PAIRED_BITS` trial at 4 and
+5, keeping b=3 unchanged for all other splits. The 5-bit case can
+exceed the inferred high-phase budget. Decode uses SFPU products and
+reductions throughout the recurrence, so it has no analogous HH
+product correction inside the mixer. Decode still benefits from the
+two activation grids at the input and output projections.
+
+The SFPI assembly for K8 contains a no-op after every horizontal
+rotate even when two independent masked groups are reduced in parallel.
+`CASCADE_SCAN_FAST` bit 0 interleaves those independent rotations
+using explicit Blackhole instructions, eliminating 14 no-ops per
+pair while preserving the grid and rounding order. For active C,
+state, triangular weight and carry splits, ten tiles × 16 pairs ×
+14 avoided instruction slots × four blocks at T128 give 6.64 µs
+of potential savings at 1.35 GHz on each critical worker. Bit 1
+handles two split input tiles at a time to halve the number of
+destination handoffs on the four-tile operands. Bit 2 retains the
+same matmul configuration across the two carry destinations. Both
+target the gap between the isolated projection floor and the original
+113 µs T128 scan. No traffic or arithmetic is removed from the
+precision computation. Estimate 0.14 h for implementation and offline
+testing. Actual time 0.08 h, 05:21–05:26 UTC.
+
+06dda5a8eee ran for 120.03 s. Against schedule 0 at each paired
+precision, schedules 1, 3 and 7 passed bitwise comparisons of
+all high and low readout planes, recurrent cache tensors and
+history. Median µs across all nine layer and precision combinations
+were 113.083, 109.076, 110.493 and 108.985 at T128, and 733.176,
+702.281, 710.745 and 700.859 at T1024. The interleaved shift alone
+delivered nearly the full gain. The table uses direct CPU input
+projections as above. State errors did not change with the paired
+precision as it affects only the readout.
+
+| Rows | Bits | FP32 post L0 | FP32 post L2 | FP32 post L32 | Schedule 0 µs | Schedule 1 µs | Schedule 3 µs | Schedule 7 µs |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+|128|3|0.0000648|0.0001337|0.0002230|113.008|109.076|110.493|109.057|
+|128|4|0.0000609|0.0001214|0.0001918|113.083|108.910|110.636|108.960|
+|128|5|0.0000642|0.0001204|0.0001807|113.412|109.377|110.353|108.985|
+|1024|3|0.0000635|0.0001344|0.0002258|733.176|700.812|710.381|701.660|
+|1024|4|0.0000579|0.0001188|0.0001732|731.643|701.570|713.879|700.859|
+|1024|5|0.0000622|0.0001215|0.0001790|734.271|706.711|710.305|699.199|
+
+Four fraction bits improved every layer at T1024. Five improved
+two layers at T128 relative to four but regressed on all three at
+T1024. Any precision change requires a full trajectory validation.
+
+#### B16 in-place compensated state and row movement
+
+The joined B16 measurement at a 4,096-token decode history
+charged 2510.97 µs to the wide Mamba mixer and 391.41 µs to
+its DRAM floor. That leaves 92.15 µs per layer. The initial
+compensated schedule waits for write completion on each user
+and gathers 16 channels from 16 users as two 64-byte reads
+per user. Earlier BF16 trials showed that waiting once on a
+window of carry pages instead of once per user saved 14.63 µs.
+A target of 25–40 µs including the gather changes would save
+0.58–0.92 ms over 23 layers.
+
+`CASCADE_WIDE_WINDOW` only affects B16 compensated decode.
+Bit 0 aliases each of 24 input state pages after its final read.
+The first 40 workers write from BRISC, the others from NCRISC,
+with one final drain barrier. Both sides retain all state pages
+in L1 for the life of the program. Bit 1 pushes disjoint 128-byte
+readout rows to the first worker per channel. The 32 normalization
+workers then pull one continuous 2048-byte region per channel.
+This reduces the 16,384 norm reads to 512, replacing them with
+704 short writes. Bit 2 sends each of the two normalized BF16
+planes by grid multicast. Bit 3 sends the dt vector by multicast
+and merges adjacent projection and convolution data into single
+packets. Bit 4 lets the reader assemble the history tiles during
+the two normalized-operand exchanges. CPU estimate 0.08 h,
+implementation and offline validation 0.045 h, 05:33–05:36 UTC.
+
+At 274856acfe3 all 13 trial setups completed in 61.02 s.
+Every FP32 output and cache element agreed with the control on
+eight successive steps with rotated slot IDs. The third and fifth
+zero-based steps included holes. The timings are half the traced
+two-site pair with all active users. The final column extrapolates
+one-layer savings to all 23 Mamba layers.
+
+| Window mask | µs per layer | Saved µs per layer | Projected model savings, ms |
+|---:|---:|---:|---:|
+|0|201.023|0.000|0.0000|
+|1|195.393|5.629|0.1295|
+|2|183.885|17.138|0.3942|
+|4|256.464|-55.442|-1.2752|
+|6|235.798|-34.775|-0.7998|
+|3|188.375|12.647|0.2909|
+|7|231.625|-30.603|-0.7039|
+|11|178.571|22.452|0.5164|
+|15|231.117|-30.094|-0.6922|
+|19|180.484|20.538|0.4724|
+|23|229.464|-28.441|-0.6541|
+|27|175.708|25.315|0.5822|
+|31|227.905|-26.882|-0.6183|
+
+Window 27 eliminated enough overhead to meet the lower bound of
+the target. Multicasting the large split operands at bit 2 cost
+roughly 50 µs even with all other options enabled. Small dt
+multicasts and assembling rows at their primary owner are preferable.

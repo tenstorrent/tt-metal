@@ -1161,3 +1161,32 @@ nonzero product per output, eliminating alignment as a confounder.
 ```sh
 nice -n 18 python -u -m "$R.face_alignment" "$W" "$D/short.pt"
 ```
+
+#### Full-prefix recovery and suffix controls
+
+The eight-thread low-priority recovery began on December 27
+at 03:25:57 UTC. It preserved full-row FP32 outputs of layers
+0–4, all K and V rows of layer 5, the last 4,096 post-attention
+rows of layer 5 and the last 16,384 post-block rows of layers
+42–51. The early run took 2,146.40 s. The tail used the prior
+full layer 42 checkpoint, verified its token IDs against the
+original teacher and ran every remaining layer from position 0.
+The preceding three layer times projected completion at 06:08:30
+UTC, 2.71 h total. Layer 51 finished after 9,797.75 s. At
+06:09:23 UTC, 2.72 h after starting, the regenerated logits for
+all 385 predictor rows agreed exactly with the original 1M teacher.
+Maximum absolute difference was zero. On the 351 scored rows
+both KL values were zero and all top choices matched. This checks
+the CPU recovery path only.
+
+For higher precision caches, `max_reconstruct.py` reads any
+available `k_low` and `v_low` terms in the prefix before running
+FP32 attention. This models the stored values. Device arithmetic
+can omit products between two low terms. The new suffix K and V
+are generated in FP32 for every comparison. A permuted three-page
+test at 03a7a092576 checked the combined K representation. The
+extension at de17b5d5c32 tested all four high and high-plus-low
+combinations for K and V against explicit prefix additions.
+All 524,288 outputs per combination agreed bit for bit. The two
+changes and CPU checks used about 0.01 h each, estimated 0.02 h
+each. Final test runtime 2.36 s on one thread.
