@@ -301,11 +301,28 @@ The saving rests on 9 cycles a score that is passed over (measured) and on two g
 most 508 us at 32K on layer 5, 517 on layer 1, and 1,121 at 131K.** B's gain, which had not shown in whole prompts: about 100 us a pass on the slowest core at 32K, 4.8 ms a chunk (7 were expected).
 Scores seen on the boards: -11.1 to 1.8.
 
+**p_fedge3, 27.12. 08:07Z (rc 1): the fused edge delivers wrong next inputs at 2048 tokens.** In three runs 378,144 / 378,147 / 378,099 of 50.2 million bytes differ from the three programs; images, post
+weights and residual are equal and nothing lies outside the regions. Cause open: unread memory in the comparison, a hole in what the edge delivers, or a race; not even which side is wrong is known.
+The test then stopped by a fault of its own (a program that had not run before its trace was captured), so there is no time, and 512, 128 and the other edge have not run. p_ffuse is withdrawn. If it is
+not understood by 10:30Z the edge stays out of the first wave, which then is the scores alone (branch pf-w1).
+
+**p_clkheads2 (rc 0, 82 s): item 2 passes its rule but changes its form.** A block of latents costs the heads 2.6 us at every length (rule 2.3), but three makers need 2.7 us a block, so on long rows the makers are the
+limit. Part a) gives nothing: it speeds up set 2, which is never the slowest. Dropped. Instead: b) exponentials on the pack thread, the makers' hand-over beside the making of the next half, and faster masks.
+
+| Groups a chip and row | Pass now, us | b) alone, ms a 2048 chunk | b) + hand-over | with masks |
+|---|---|---|---|---|
+| about 200 | 699 | 2.4 | 3.8 | 4.2 |
+| 540 | 1,408 | 1.2 | 7.4 | 11.4 |
+| 1,500 | 3,449 | 1.1 | 20.6 | 34.9 |
+
+Gains from a replay fitted to this job (up to 3 % low on long rows), not measured. A prompt of 32K has about 450 groups on average: 6.5 ms, with masks 9.6, instead of the 13 promised. **Limits set before any run: at most
+1,304 us at 540 groups (5 ms a chunk), and the 200-group case not slower than today; else dropped.**
+
 **Second wave** (main, 07:40Z: merged and checked by 18:00Z, final build 20:00Z; the first wave by 12:00Z and by itself). Hours are estimates, the actual ones follow.
 
 | Item | Who | Expected, ms a 2048 chunk at 32K | Bound | 32K, s | 1M, s | Rule | Hours |
 |---|---|---|---|---|---|---|---|
-| 2, hand-over with the exponentials beside the FPU | P5 | 13 | 20 | 0.21 | 21 | p_clkheads2: dropped under 2.3 us a block and 60 us of waiting a pass, or under 5 ms a chunk | 2.5 |
+| 2, hand-over with the exponentials beside the FPU | P5 | 13; after the clocks 6.5 to 9.6 | 20 | 0.21; 0.10 to 0.15 | 21; about 10 to 15 | p_clkheads2: dropped under 2.3 us a block and 60 us of waiting a pass, or under 5 ms a chunk | 2.5 |
 | 4, two passes in one program, only if 2 falls | P5 | 5.7 | to be computed first | 0.09 | 2.9 | bound at least 5 ms | 1.5 |
 | 5, experts once for two halves | P4, chain I | 8 to 11 | 17 to 27 | 0.13 to 0.18 | 4 to 6 | p_fdouble: at least 400 us a layer; and see below | 6.5 |
 | 7, half layers' inputs as bfp8 | P4 | 3.6 | 4.1, to be computed again for the fused edge | 0.06 | 1.8 | bound at least 2.5 ms; paired KL, upper end at most +0.0008 | 1.5 |
