@@ -104,7 +104,7 @@ def run(
     if scan_overlap and not (scan_overlap in (1, 2, 3) and share_decay == 2 and pair_carry and defer_write):
         raise ValueError("Scan overlap requires shared decay matrix, paired carry and deferred writes")
     if scan_release and not (
-        scan_release in range(1, 10) and share_decay == 2 and defer_write and lookahead and push_bc == 1
+        scan_release in range(1, 14) and share_decay == 2 and defer_write and lookahead and push_bc == 1
     ):
         raise ValueError("Early convolution release requires shared scan and producer-side B/C delivery")
     pipeline = scan_release >= 8
@@ -115,6 +115,8 @@ def run(
         fp[17] *= 2
     if pipeline:
         bf[20] *= 2
+    if scan_release >= 10:
+        bf[21] *= 2
     if scan_overlap & 1 or pipeline:
         bf[26] *= 2
     if scan_overlap & 2:
@@ -197,6 +199,7 @@ def run(
                 + ([("PAIR_CARRY", "1")] if pair_carry else [])
                 + ([("EARLY_DECAY", "1")] if scan_overlap & 1 or scan_release == 9 else [])
                 + ([("PIPE_SCAN", "1")] if pipeline else [])
+                + ([("PUSH_Y", str((scan_release - 9) * 4))] if scan_release >= 10 else [])
                 + ([("EARLY_GATE", "1")] if scan_overlap & 2 else [])
                 + ([("EARLY_BC", "1")] if scan_release & 5 or pipeline else [])
                 + ([("EARLY_X", "1")] if scan_release in (2, 3) or pipeline else [])

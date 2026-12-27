@@ -1401,3 +1401,36 @@ Test nearby ownership boundaries 16, 24, 40 and 48 against
 32. The 2,502-cycle primary wait bounds the additional gain
 from relieving that wait at 0.043 ms. Estimate 0.20 h, active
 0.07 h plus device time.
+
+#### Scan barrier results
+
+ecfb169a396 ran for 199.03 s after 0.21 h queued. Repeat the
+84651e16921 commands with `--compare-release 0 10 12 13`.
+Every schedule passed FP32 and exact checks for all physical
+lengths, including counted tails, inactive output padding,
+cache snapshots and restored prefixes. Median µs.
+
+| Layer | Tokens | Control | Next B/C/dt | Single barrier | Also overlap dt vector construction |
+|---|---:|---:|---:|---:|---:|
+|2|31|24.832|24.815|24.612|24.889|
+|2|128|58.378|57.156|52.965|52.880|
+|2|1024|373.043|360.197|343.772|343.408|
+|0|128|58.328|56.919|52.921|52.827|
+|0|256|103.295|100.216|94.400|94.310|
+|0|512|193.391|186.789|177.478|177.484|
+|0|1024|373.211|359.332|343.548|343.444|
+
+At layer 0 T1024 the setup marker fell from 5,700 to 2,546
+cycles, and the following readout from 7,110 to 5,258. Those
+two savings overlap in the full block. The steady-state
+time improvement at 32 blocks per call gives 21.83 ms across
+a 32,768-token prompt. Extra overlap of vector construction
+changed time by 0.104 µs at this length.
+
+Normalization workers still pull 16 full tiles per block.
+The source and destination link floor is 1,024 cycles at
+32 bytes/cycle. The final gather and wait took about 4k
+cycles. Test delivering 4, 8, 12 or all 16 tiles from the
+readout worker before the barrier, with an extra 64 KiB
+for alternating destinations. Target 1–2k cycles per block,
+17–35 ms at 32,768. Estimate 0.15 h, active 0.04 h.

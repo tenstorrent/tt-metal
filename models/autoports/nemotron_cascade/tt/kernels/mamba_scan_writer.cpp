@@ -138,8 +138,21 @@ void kernel_main() {
         return get_write_ptr(17);
 #endif
     };
+#ifdef PUSH_Y
+    constexpr uint32_t pushed = PUSH_Y;
+#else
+    constexpr uint32_t pushed = 0;
+#endif
     stamp(0);
     for (uint32_t b = 0; b < blocks; ++b) {
+        const auto penultimate = [&](uint32_t index) {
+#ifdef STAGE_TIMES
+            if (b + 2 == blocks) {
+                stamp(index);
+            }
+#endif
+        };
+        penultimate(11);
         stamp(1);
         if (core < 32 || helper) {
             cb_reserve_back(15, 48);
@@ -229,6 +242,7 @@ void kernel_main() {
             barrier(core);
         }
         stamp(2);
+        penultimate(12);
 #ifdef EARLY_BC
         // B, C and dt are fully replicated by this barrier. Let the
         // convolution and prefix producers run their next block now.
@@ -273,6 +287,7 @@ void kernel_main() {
             cb_pop_front(37, 1);
         }
 #endif
+        penultimate(13);
         if (core < 32 || helper) {
             // The delayed pops at the next barrier keep remote producers
             // from overwriting these single-tile buffers on the next chunk.
@@ -408,9 +423,21 @@ void kernel_main() {
 #endif
             cb_wait_front(20, 1);
             stamp(4);
+#ifdef PUSH_Y
+            // At the prior readout barrier all X workers had packed
+            // X[b] after normalizing b-2. Reusing its half of CB21 is
+            // now safe. Send a rotating subset to the matching group.
+            const uint32_t dst = get_write_ptr(21) + ((b & 1) * 32 + core) * 2048;
+            for (uint32_t i = 0; i < pushed; ++i) {
+                const uint32_t channel = (core & 16) + ((core + 16 - i) & 15);
+                noc_async_write(get_read_ptr(20), peer_addr(scan_norm_offset + channel, dst), 2048);
+            }
+#endif
         }
         stamp(10);
+        penultimate(14);
         barrier(core);
+        penultimate(15);
 #ifdef SHARE_SCAN_DECAY
         if (core < 32) {
             cb_push_back(26, 4);
@@ -432,7 +459,7 @@ void kernel_main() {
         }
 #endif
         if (channel < 32) {
-            for (uint32_t lane = 0; lane < 16; ++lane) {
+            for (uint32_t lane = pushed; lane < 16; ++lane) {
 #ifdef PREFIX_BROADCAST
                 const uint32_t peer = (channel & 16) + ((channel + lane) % 16);
 #else
@@ -446,6 +473,7 @@ void kernel_main() {
             }
             noc_async_read_barrier();
             cb_push_back(21, 32);
+            penultimate(16);
             stamp(5);
 #ifdef DEFER_SCAN_WRITE
             if (b + 1 == blocks) {

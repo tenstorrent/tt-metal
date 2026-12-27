@@ -293,6 +293,10 @@ def exercise(
             if share_decay == 2:
                 for tag, lo, hi in (("state", 0, 32), ("BC", 32, 48), ("dt", 48, 49), ("X", 49, 81), ("decay", 81, 97)):
                     part = all_stamps[:, lo:hi, :]
+                    if length >= 128:
+                        offsets = (part[:, :, 11:17] - all_stamps[:, :1, 11:12] + 2**31) % 2**32 - 2**31
+                        peaks = offsets.flatten(0, 1).max(0).values
+                        print("SSD prior", tag, peaks[: 6 if tag == "X" else 5].tolist())
                     for i, j in ((1, 9), (9, 2), (2, 10)):
                         d = (part[:, :, j] - part[:, :, i]) % 2**32
                         print(f"SSD {tag} {i}..{j} median={d.median()} max={d.max()}")
@@ -329,7 +333,7 @@ def main():
     p.add_argument("--push-defer", action="store_true")
     p.add_argument("--push-lookahead", action="store_true")
     p.add_argument("--compare-pair-carry", action="store_true")
-    p.add_argument("--compare-release", type=int, choices=range(14), nargs="+", default=[])
+    p.add_argument("--compare-release", type=int, choices=range(18), nargs="+", default=[])
     p.add_argument("--compare-overlap", type=int, choices=(0, 1, 2, 3), nargs="+", default=[])
     p.add_argument("--compare-decay", type=int, choices=(0, 1, 2), nargs="+", default=[])
     p.add_argument("--compare-broadcast", action="store_true")
