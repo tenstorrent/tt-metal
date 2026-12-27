@@ -1,4 +1,4 @@
-Current item — check preemption and prefix isolation on shipping defaults | 2026-12-27T12:43:05Z | Next — measure maximum-context cold and restored accuracy | B1 32768 DRAM 63.02%
+Current item — measure maximum-context cold and restored accuracy | 2026-12-27T12:46:32Z | Next — HTTP, concurrency, cache and API tests | B1 32768 DRAM 63.02%
 
 ## Release gates
 
