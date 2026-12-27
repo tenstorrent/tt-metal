@@ -544,6 +544,8 @@ exchange. Bounds at 2048: boundary beside both shuffles 7.3 ms, the parts beside
 ## Known limits
 
 - On long text that the model reads rather than writes, above all chat headers and user text behind a long session, its predictions change with rounding of any kind (chunk size, cached or fresh prompt, batch): KL around 1 between two correct ways, also in fp32 with noise of 7e-4. Tokens the model writes agree to 0.0003-0.006. See Accuracy.
+- Prefill's sums over the experts do not depend on the order in which contributions arrive as long as partial sums stay below 8. Bound measured: 6.01, in layer 8 with one text (p_fbig1; largest sum 5.97). Other layers and texts were not measured with the bound;
+  above 8 two reads of one prompt could differ in last bits. No repeat in any test or soak so far has differed. A constant that is exact below 16 is prepared (X_BIG 12), not tested, not in.
 - **The fitted 4-bit experts are not in the repository.** They are 84 GB in `work/gptq/gptq2` on this host, the images made from them 86 GB in `work/weights`. Copy one of the two folders to serve elsewhere; without them the server stops at the start and
   names the commands. Fitting them again takes a server for the calibration text and about 8 h of CPUs (README.md, "Weights"), gives other bits, and has to pass section 4 again. `HY41_EXPERTS=plain` needs only the original weights.
 - **tests/test_image.py fails on layer 42 (the output layer), found 2026-12-27 01:57Z, in the weights served so far as in the new ones (same bytes).** It allows a mean error of 0.3 steps per tile; one of six sampled streams (the end of the
