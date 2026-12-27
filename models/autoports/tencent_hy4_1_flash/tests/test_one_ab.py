@@ -5,10 +5,11 @@
   python tests/test_one_ab.py OUT.npz VARIANTS [contexts]     (tools/djob.sh)
 
 VARIANTS, by commas, the first is the one the others are compared to: base; names of SWITCHES in tt/decode/program.py joined by +; xK: K steps per launch; rS: the readers' ring for resident weights S bursts, for experts 64 - S (48 + 16 as built); log: with DEC_LOG. E.g. base,dsa,x2,dsa+x4,log
-131,072 tokens of the 1M text are read by prefill; 1,048,576 repeats their blocks 8 times. At every context: from the same three tokens 48 free steps, all tokens and the logits of every launch's last
-step against the first variant's (every bit); then 3 rounds of 200 free steps for each variant in turn, with the
-chips' clock as the driver reports it. With log: the clock from the root's own times of the 200 steps' starts against the host's, and the last step's items. OUT: CTX_VARIANT [3] ms; log_CTX [3, 4 chips, 96, 2]
-as in tests/test_gap.py, start_CTX [3, 4, 200] ticks, idle_CTX [3, 4, 32, 9]; items [n, 2]."""
+131,072 tokens of the 1M text are read by prefill; 1,048,576 repeats their blocks 8 times. The last 256 positions before a context have a block of their own and are all written by the steps: no variant reads
+what another left (part of a group, blocks that stand for several contexts). At every context: from the same three tokens 48 free steps, all tokens and the logits of every launch's last
+step against the first variant's (every bit); then 3 rounds of 240 free steps (behind 16) for each variant in turn, with the
+chips' clock as the driver reports it. A step's time depends on the position: it goes with the DRAM bank of the token's group, position / 16 % 8. With log: the starts of the 240 steps, and in a run of its own
+the items of 16 steps, one in every 16 positions. OUT: CTX_VARIANT [3] ms; start_CTX [3, 240] ticks; log_CTX [16, 96, 2] as in tests/test_gap.py, idle_CTX [16, 32, 9], chip 0; items [n, 2]."""
 import os
 import sys
 import threading
@@ -64,6 +65,9 @@ def main(out, variants, todo):
             run[v] = t, k
         d.defs, d.slots = plain, (48, 16)
 
+        def one():
+            return ttnn.to_torch(ttnn.get_device_tensors(d.l1)[0]).numpy().reshape(110, -1).view(np.uint32)
+
         def go(v):
             t, k = run[v]
             ttnn.execute_trace(m, t, cq_id=0, blocking=False)
@@ -71,10 +75,12 @@ def main(out, variants, todo):
 
         def begin(ctx):
             b.arena.now = None  # the image again: every variant starts from the same L1
-            u.force(ids[ctx % P + 100 : ctx % P + 103] if ctx < P else [11, 12, 13], ctx - 250, SLOT)
+            u.force(ids[ctx % P + 100 : ctx % P + 103] if ctx < P else [11, 12, 13], ctx - 256, SLOT)
 
         for ctx in todo:
-            d.write_table(SLOT, 0, np.resize(own, 4096))
+            table = np.resize(own, 4096)
+            table[ctx // 256 - 1] = P // 256 + 2 + todo.index(ctx)
+            d.write_table(SLOT, 0, table)
             want = None
             for v in variants:
                 begin(ctx)
@@ -95,42 +101,52 @@ def main(out, variants, todo):
                 ok = same[0] and same[1] == len(logits)
                 bad += not ok
                 print(f"RES {'ok   ' if ok else 'WRONG'} context {ctx}, {v}: tokens equal {same[0]}, all 120,832 logits equal in {same[1]} of {len(logits)} steps", flush=True)
-            ms, clock, logs = {v: [] for v in variants}, {v: [] for v in variants}, []
+            ms, clock, starts = {v: [] for v in variants}, {v: [] for v in variants}, []
             for _ in range(3):
                 for v in variants:
                     begin(ctx)
                     k = run[v][1]
-                    for _ in range(8 // k):
+                    for _ in range(16 // k):
                         go(v)
                     ttnn.synchronize_device(m)
                     seen, on = clock[v], threading.Event()
                     look = threading.Thread(target=lambda: [seen.append(mhz()) for _ in iter(lambda: on.wait(0.1), True)])
                     look.start()
                     t = time.perf_counter()
-                    for _ in range(200 // k):
+                    for _ in range(240 // k):
                         go(v)
                     ttnn.synchronize_device(m)
-                    ms[v].append((time.perf_counter() - t) / (200 // k * k) * 1e3)
+                    ms[v].append((time.perf_counter() - t) / 240 * 1e3)
                     on.set(), look.join()
                     if "log" in v.split("+"):
-                        w = d.read()
-                        r = w[:, d.ix[d.r.root]]
-                        end = int(r[0, (M.STATE + 28) // 4])
-                        assert end % n == 0
-                        logs.append((np.stack([r[:, M.HIST // 4 + 1024 + i % 96 * 2 :][:, :2] for i in range(end - 96, end)], 1), r[:, [M.HIST // 4 + 1280 + (i & 255) for i in range(end // n - 200, end // n)]],
-                                     w[:, [d.ix[c] for c in d.r.W], M.STAMPS // 4 + 4 :][:, :, :9]))
+                        r = one()[d.ix[d.r.root]]
+                        end = int(r[(M.STATE + 28) // 4]) // n
+                        starts.append(r[[M.HIST // 4 + 1280 + (i & 255) for i in range(end - 240, end)]])
             for v in variants:
                 x = np.median(ms[v])
                 print(f"RES context {ctx}, {v:14s} {' '.join(f'{x:.3f}' for x in ms[v])} ms per step, {x - np.median(ms[variants[0]]):+.3f}; clock of the chips, MHz: {np.mean(clock[v], 0).round().tolist()}", flush=True)
                 res[f"{ctx}_{v}"] = np.array(ms[v])
-            if logs:
-                it, start, idle = (np.stack(x) for x in zip(*logs))
-                res |= {f"log_{ctx}": it, f"start_{ctx}": start, f"idle_{ctx}": idle}
-                a = it[:, 0].astype(np.int64)
-                step = ((start[:, 0, -1].astype(np.int64) - start[:, 0, 0] & 0xFFFFFFFF) / 199).mean()  # a mean step in ticks
-                last = np.mean(a[:, -1, 1] - a[:, -n - 1, 1] & 0xFFFFFFFF)  # the last one, with what lies before it: its items' sum
-                mine = np.median(ms[next(v for v in variants if "log" in v.split("+"))])
-                print(f"RES context {ctx}: a step is {step:.0f} ticks, the last one's items {last:.0f} ({100 * (last / step - 1):+.2f} %); by the host's clock {step / mine / 1e3:.1f} MHz", flush=True)
+            if starts:
+                v = next(v for v in variants if "log" in v.split("+"))
+                begin(ctx)
+                logs, idle, done = [], [], 0
+                for j in range(16):  # the last step at 3 to 6 behind a multiple of 16
+                    for _ in range(16 * j + 4 + j % 4 - done):
+                        go(v)
+                    done = 16 * j + 4 + j % 4
+                    ttnn.synchronize_device(m)
+                    w = one()
+                    r, end = w[d.ix[d.r.root]], int(w[d.ix[d.r.root], (M.STATE + 28) // 4])
+                    logs.append(np.stack([r[M.HIST // 4 + 1024 + i % 96 * 2 :][:2] for i in range(end - 96, end)]))
+                    idle.append(w[[d.ix[c] for c in d.r.W], M.STAMPS // 4 + 4 :][:, :9])
+                it, start = np.stack(logs), np.stack(starts)
+                res |= {f"log_{ctx}": it, f"start_{ctx}": start, f"idle_{ctx}": np.stack(idle)}
+                a, s = it.astype(np.int64), start.astype(np.int64)
+                each = s[:, 1:] - s[:, :-1] & 0xFFFFFFFF
+                bank = np.arange(16, 255) >> 4 & 7
+                step, items = each.mean(), np.mean(a[:, -1, 1] - a[:, -n - 1, 1] & 0xFFFFFFFF)
+                print(f"RES context {ctx}: a step is {step:.0f} ticks, the items of 16 steps {items:.0f} ({100 * (items / step - 1):+.2f} %); by the host's clock {step / np.median(ms[v]) / 1e3:.1f} MHz; "
+                      f"by the bank of the token's group, us: {[round(each[:, bank == k].mean() / 1350) for k in range(8)]}", flush=True)
             np.savez(out, items=np.array([(int(k), int(l)) for k, l in d.items]), **res)
         for t, _ in run.values():
             ttnn.release_trace(m, t)

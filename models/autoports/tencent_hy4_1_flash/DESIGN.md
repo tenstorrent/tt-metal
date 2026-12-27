@@ -112,6 +112,12 @@ Rules, written down on 2026-12-27 at 09:14Z before the first run (`tests/test_ga
   step in ticks (root's times of 200 steps' starts) has to equal the sum of the last step's items within 1 %, and the clock from ticks and host has to agree with what the driver reports; then all times here are divided by that clock. If not,
   the last step is not like the others, and that is looked for.
 - Bits, `tests/test_one_ab.py`: the builds in one process, 48 free steps from the same L1 at each context, all tokens and all 120,832 logits against the build without the change; then 3 rounds of 200 steps in turn.
+- 09:58Z, after 1227_094539_spec (f5d825f7d0f): the clock is 1,349.5 MHz by ticks against the host and 1,349-1,350 by the driver: that explanation is **refuted**. The last step of the 200 is 3 % shorter than the mean step, because a step's
+  time goes with its position: constant over 16 positions, then another value, with period 8 x 16, between 6.02 and 6.69 ms at 4,096 and with the same pattern at every context: it is the DRAM bank of the token's own group (group % 8) in the sparse
+  layers. Cause, from the code: the core that writes the new token's latents to that bank then waits for all its writes before it sends its histogram, and the hub waits for that histogram. To be shown by a build in which they are
+  written behind it (HY41_STEP1=late). So a table needs steps from all 16 stretches: now 16 steps, one per stretch, against the mean of 240.
+- In the same run every other build failed on bits at 32,768 and 1,048,576, the same code with the log included, so that comparison was wrong, not the builds: it began inside a group of 4 tokens, whose first two had been left by the build before, and
+  at 1,048,576 the steps overwrote blocks that stand for eight places. Now every place that steps write has its own block and they begin at a block's start. None of the builds counts as equal before that has run.
 - The items and what lies between steps have to add up to the measured step within 1 % at every context; if not, the table is not used and the difference is looked for first.
 - Floor: `tools/roofline.py` at 512 GB/s with 16 experts, item by item (every dense matrix once over the 4 chips).
 - Changes made from it: only with the same bits; behind a switch that is off until all of this has passed: same logits (every bit) over a text, step time at the four contexts, garbage and repeat tests, soak. Kept from 0.05 ms a step on,

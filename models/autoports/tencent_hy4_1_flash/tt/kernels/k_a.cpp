@@ -85,20 +85,27 @@ void kernel_main() {
         st[0] = get_timestamp_32b();  // window in L1
         // the new token: 40 pieces of 16 values, into the window here and into the ring in DRAM
         wait_count(base + CNT_KV, seq);
-        if (mine) {
+#ifdef KV_LATE  // the window is complete without the copy in DRAM: that one goes out behind the mark, and the barrier at the item's end is for it
+        constexpr bool LATE = true;
+#else
+        constexpr bool LATE = false;
+#endif
+        auto row = [&](bool here, bool dram) {
             for (uint32_t t = 0; t < NQ; ++t) {
                 for (uint32_t f = 0; f < 2; ++f) {
                     const uint32_t src = kv + t * 64 + f * 32, o = face_row(t, f, r);
-                    noc_async_write_one_packet(src, get_noc_addr(lp + o), 32);
-                    noc_async_write_one_packet(src, page(pg, o), 32);
+                    if (here) noc_async_write_one_packet(src, get_noc_addr(lp + o), 32);
+                    if (dram) noc_async_write_one_packet(src, page(pg, o), 32);
                 }
             }
-        }
+        };
+        if (mine) row(true, !LATE);
         if constexpr (SPREAD) {
             for (uint32_t f = 0; f < 2; ++f) noc_async_write_one_packet(kv + me * 64 + f * 32, get_noc_addr(D + ip * LT + face_row(0, f, r)), 32);
         }
         noc_async_write_barrier();
         *W(base + WIN) = seq;
+        if (LATE && mine) row(false, true);  // they have left L1 before Q_DONE below, so before o is made and the next token's row can come
         st[1] = get_timestamp_32b();  // window complete
         if constexpr (SPREAD) {
             if (me < 4) {  // rotary q tiles, gathered on cores 0-3

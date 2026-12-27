@@ -199,6 +199,26 @@ void header(uint32_t m, uint32_t own) {
 void hub_lists(uint32_t pos, uint32_t ownG, uint32_t stamp) {
     volatile tt_l1_ptr uint32_t *l = W(B + LST), *cut = W(B + CUT), *st = W(stamp);
     const uint32_t cand = cut[4], need = cut[5], gen = axs & 1;
+#ifdef DSA_LISTS  // the candidates go to the other chips first: every unit waits for the second list, and that one for them
+    constexpr bool FIRST = true;
+#else
+    constexpr bool FIRST = false;
+#endif
+    auto candidates = [&]() {  // this chip's candidates, to all chips
+        wait_for(B + C_AMB, ambs += K);
+        volatile tt_l1_ptr uint32_t* x = W(B + AXIN + (gen * 4 + chip) * AXS);
+        uint32_t k = 0;
+        for (uint32_t c = 0; c < K; ++c) {
+            volatile tt_l1_ptr uint32_t* s = W(B + AMBIN + c * AMBS);
+            for (uint32_t i = 0, e = s[0]; i < e; ++i) x[4 + k++] = s[4 + 2 * i];
+        }
+        x[0] = k;
+        (void)x[0];
+        const uint32_t l1 = arg(A_LXY + 1), LB = arg(A_L);
+        noc_async_write(B + AXIN + (gen * 4 + chip) * AXS, at(l1, LB + LX3), 16 + CAP * 4);
+        count_behind(at(l1, LB + L_OWN + 48));
+    };
+    if (FIRST && cand) candidates();
     wait_for(B + C_SEL, sels += K);
     uint32_t n = 0;
     for (uint32_t c = 0; c < K; ++c) {
@@ -214,18 +234,7 @@ void hub_lists(uint32_t pos, uint32_t ownG, uint32_t stamp) {
     st[7] = get_timestamp_32b();
     const uint32_t from = n;
     if (cand) {
-        wait_for(B + C_AMB, ambs += K);
-        volatile tt_l1_ptr uint32_t* x = W(B + AXIN + (gen * 4 + chip) * AXS);
-        uint32_t k = 0;
-        for (uint32_t c = 0; c < K; ++c) {
-            volatile tt_l1_ptr uint32_t* s = W(B + AMBIN + c * AMBS);
-            for (uint32_t i = 0, e = s[0]; i < e; ++i) x[4 + k++] = s[4 + 2 * i];
-        }
-        x[0] = k;
-        (void)x[0];
-        const uint32_t l1 = arg(A_LXY + 1), LB = arg(A_L);
-        noc_async_write(B + AXIN + (gen * 4 + chip) * AXS, at(l1, LB + LX3), 16 + CAP * 4);
-        count_behind(at(l1, LB + L_OWN + 48));
+        if (!FIRST) candidates();
         uint32_t a[CAP], t = 0;
         ++axs;
         for (uint32_t i = 0; i < 4; ++i) {
@@ -345,6 +354,15 @@ void item(const Job& J) {
         *W(B + C_L2) = seq;
     }
     st[0] = get_timestamp_32b();
+#ifdef KV_LATE  // HOME writes the new token's latents to DRAM behind its histogram: the barrier in front of that is for its multicast only, and the hub waits for it
+    constexpr bool LATE = true;
+#else
+    constexpr bool LATE = false;
+#endif
+    auto own_latents = [&]() {
+        const uint64_t a = get_noc_addr_from_bank_id<true>(ownG & 7, lat + (ownG >> 3) * GROUP + (pos & 3) * 32);
+        for (uint32_t i = 0; i < PIECES; ++i) noc_async_write_one_packet(B + ROWOUT + i * 32, a + i * 128, 32);
+    };
     // sums of the W cores' parts
     if (me < 20) {
         take(SB);
@@ -376,10 +394,7 @@ void item(const Job& J) {
         take(SB);
         wait_for(B + C_SENT, seq);
         to_k(B + ROWOUT, B + ROW, 1152, B + C_ROW, seq, B + FLAG_B, true);
-        if (mine) {
-            const uint64_t a = get_noc_addr_from_bank_id<true>(ownG & 7, lat + (ownG >> 3) * GROUP + (pos & 3) * 32);
-            for (uint32_t i = 0; i < PIECES; ++i) noc_async_write_one_packet(B + ROWOUT + i * 32, a + i * 128, 32);
-        }
+        if (mine && !(LATE && sel)) own_latents();
     }
     st[1] = get_timestamp_32b();
     if (sel) {
@@ -398,6 +413,7 @@ void item(const Job& J) {
         st[2] = get_timestamp_32b();  // scored
         if (me == HOME) noc_async_write_barrier();  // HUB multicasts the cut when it has all histograms: this core's multicast must be over
         send_hist();
+        if (LATE && mine && me == HOME) own_latents();  // complete before this core's next item: the barrier at the end
         if (me == HUB) {
             hub_cut(m, (uint32_t)st);
             ++cuts;
