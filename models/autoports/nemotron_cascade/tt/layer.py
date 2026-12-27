@@ -159,6 +159,7 @@ def run(
         # page, including the attention reader's counters at words 27–31.
         specs[36] = (1, ttnn.uint32)
     specs.update(extra_cbs or {})
+    expert_relay = 0
     if wide_expert:
         assert mode == "MOE" and x.dtype == ttnn.float32 and not ids
         assert aux[0].dtype == aux[1].dtype == ttnn.bfloat16
@@ -174,8 +175,16 @@ def run(
             assert route_pipeline and not any(
                 (sparse_exchange, lookahead, launch_tiles, pipe_gather, carry_expert, grouped_shared)
             )
-            local_relay = early_scatter = reader_gather = overlap_prefix = shared_tail = page_pack = 0
-            ring_finish = 0
+            expert_relay = int(os.environ.get("CASCADE_EXPERT_RELAY", "0"))
+            if expert_relay not in (0, 1, 3, 7):
+                raise ValueError("Unsupported paired expert relay schedule")
+            early_scatter = reader_gather = 0
+            if not (expert_relay & 4):
+                page_pack = overlap_prefix = 0
+            if not (expert_relay & 2):
+                local_relay = ring_finish = shared_tail = 0
+            if expert_relay:
+                assert relay_packet == 2 and line_exchange == 8
     if union_wave is None:
         union_wave = 2 if route_union else 0
     if trim_union is None:
@@ -617,6 +626,8 @@ def run(
         defines.append(("ROUTER_LO", "1"))
     if wide_expert:
         defines.append(("WIDE_EXPERT", "1"))
+        if expert_relay:
+            defines.append(("EXPERT_RELAY", "1"))
     if worker_offsets:
         # The generic cache key does not encode the offset in the slab.
         for cb, offset in worker_offsets.items():

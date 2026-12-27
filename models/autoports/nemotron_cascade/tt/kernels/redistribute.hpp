@@ -60,7 +60,12 @@ inline void redistribute(uint32_t core, uint32_t width, uint32_t src, uint32_t d
 // to the next worker in the vertical ring. Each hop writes a different
 // K range. Wait for data acknowledgement before notifying the receiver.
 template <bool reverse, bool horizontal = false, uint32_t payload = 2048>
-inline void relay_tiles(uint32_t core, uint32_t width, uint32_t src, uint32_t dst, uint32_t logical = 100) {
+inline void relay_tiles(
+    uint32_t core, uint32_t width, uint32_t src, uint32_t dst, uint32_t logical = 100, uint32_t low_input = 0) {
+#ifdef EXPERT_RELAY
+    static_assert(RELAY_PACKET == 2 && payload == 2048);
+    const uint32_t low = get_write_ptr(60);
+#endif
     static_assert(horizontal || payload == 2048);
     const uint32_t row = core / 10, col = core % 10;
 #ifdef RELAY_PACKET
@@ -83,6 +88,9 @@ inline void relay_tiles(uint32_t core, uint32_t width, uint32_t src, uint32_t ds
                 const uint32_t target = (row + i) % 10 * 10 + half + owner % span;
 #endif
                 noc_async_write(src, peer_addr(target, dst + 2048 * owner), payload);
+#ifdef EXPERT_RELAY
+                noc_async_write(low_input, peer_addr(target, low + 2048 * owner), payload);
+#endif
             }
         }
     }
@@ -112,6 +120,12 @@ inline void relay_tiles(uint32_t core, uint32_t width, uint32_t src, uint32_t ds
         for (uint32_t k = sender; k < width; k += span) {
             const uint32_t p = dst + 2048 * k;
             noc_async_write_one_packet_with_state(p, p);
+#ifdef EXPERT_RELAY
+            // The adjacent worker has the same CB60 layout. Reuse the
+            // packet destination and signal readiness of both planes.
+            const uint32_t q = low + 2048 * k;
+            noc_async_write_one_packet_with_state(q, q);
+#endif
         }
 #endif
         noc_async_write_barrier();

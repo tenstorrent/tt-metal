@@ -42,7 +42,7 @@ def bench(mesh, step, repeats):
 
 
 @torch.inference_mode()
-def check(mesh, pool, weights, cpu, folder, index, widths):
+def check(mesh, pool, weights, cpu, folder, index, widths, relays):
     x = torch.load(folder / f"residual-{index-1}.pt", mmap=True, weights_only=True)[-1024:]
     layer = load_layer(mesh, weights, index, "E", 16)
     block = cpu.block(index)
@@ -67,7 +67,11 @@ def check(mesh, pool, weights, cpu, folder, index, widths):
                 torch.testing.assert_close(a, shards[0], atol=0, rtol=0)
             return shards[0]
 
-        for precise in (False, True):
+        options = [(False, 0), (True, 0)]
+        if grouped:
+            options.extend((True, k) for k in relays)
+        for precise, relay in options:
+            os.environ["CASCADE_EXPERT_RELAY"] = str(relay)
             layer["wide_expert"] = precise
 
             def step(log=False):
@@ -96,7 +100,7 @@ def check(mesh, pool, weights, cpu, folder, index, widths):
                     **layer,
                 )
 
-            print("Checking", index, n, precise, flush=True)
+            print("Checking", index, n, precise, relay, flush=True)
             step(True)
             actual = read()
             chosen = [ttnn.to_torch(t).view(rows, 16)[:n, :6].sort(1).values for t in ttnn.get_device_tensors(routes)]
@@ -114,6 +118,7 @@ def check(mesh, pool, weights, cpu, folder, index, widths):
                         layer=index,
                         n=n,
                         precise=precise,
+                        relay=relay,
                         us=us,
                         errors=int((~same).sum()),
                         rel=float(error.norm() / denom.norm()),
@@ -137,6 +142,7 @@ if __name__ == "__main__":
     p.add_argument("folder", type=Path)
     p.add_argument("--layers", type=int, nargs="+", default=[1, 3, 22])
     p.add_argument("--widths", type=int, nargs="+", default=[1024, 128, 32, 16, 1])
+    p.add_argument("--relays", type=int, nargs="+", default=[])
     args = p.parse_args()
     torch.set_num_threads(3)
     os.environ["CASCADE_EXPERT_PRECISION"] = "bf16"
@@ -153,6 +159,6 @@ if __name__ == "__main__":
         shared = CollectivePool(dev, prompt_pairs=True)
         sampler = Sampler(dev)
         for i in args.layers:
-            check(dev, shared, w, checkpoint, args.folder, i, sorted(set(args.widths), reverse=True))
+            check(dev, shared, w, checkpoint, args.folder, i, sorted(set(args.widths), reverse=True), args.relays)
     finally:
         ttnn.close_mesh_device(dev)

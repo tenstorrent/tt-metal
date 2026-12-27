@@ -243,6 +243,10 @@ inline void relay_input(uint32_t core, uint32_t begin) {
             const auto from = tile;
 #endif
             noc_async_write(from, peer_addr(start + peer, tile), n * 2048);
+#ifdef EXPERT_RELAY
+            const auto low = get_write_ptr(60) + 2048 * first;
+            noc_async_write(low, peer_addr(start + peer, low), n * 2048);
+#endif
         }
     };
 #if LOCAL_RELAY == 2
@@ -658,7 +662,7 @@ inline void long_writer(uint32_t core) {
         segment(26);
 #ifdef LINE_EXCHANGE
         share_tiles(core, n * 15, get_read_ptr(21), get_write_ptr(5));
-#ifdef WIDE_EXPERT
+#if defined(WIDE_EXPERT) && !defined(EXPERT_RELAY)
         share_tiles(core, n * 15, get_read_ptr(56), get_write_ptr(60));
 #endif
 #else

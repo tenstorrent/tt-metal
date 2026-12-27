@@ -10,7 +10,8 @@
 #endif
 #ifdef LINE_EXCHANGE
 #include "redistribute.hpp"
-inline void share_tiles(uint32_t core, uint32_t width, uint32_t input, uint32_t output, uint32_t logical = 100) {
+inline void share_tiles(
+    uint32_t core, uint32_t width, uint32_t input, uint32_t output, uint32_t logical = 100, bool up = false) {
 #ifdef ABLATE_EXPERT
     if (get_arg_val<uint32_t>(19) & 2) {
         barrier(core);
@@ -18,7 +19,12 @@ inline void share_tiles(uint32_t core, uint32_t width, uint32_t input, uint32_t 
     }
 #endif
 #if LINE_EXCHANGE >= 6
+#ifdef EXPERT_RELAY
+    const uint32_t low = up ? get_write_ptr(58) : get_read_ptr(56);
+    relay_tiles<false, true>(core, width, input, output, logical, low);
+#else
     relay_tiles<LINE_EXCHANGE == 7, LINE_EXCHANGE == 8>(core, width, input, output, logical);
+#endif
 #else
     redistribute<LINE_EXCHANGE != 4, LINE_EXCHANGE != 5>(core, width, input, output);
 #endif
@@ -731,8 +737,8 @@ inline void distribute_input(uint32_t core, Words wave, bool prepared = false) {
 #endif
     }
 #ifdef LINE_EXCHANGE
-    share_tiles(core, 84, get_write_ptr(22), get_write_ptr(2));
-#ifdef WIDE_EXPERT
+    share_tiles(core, 84, get_write_ptr(22), get_write_ptr(2), 100, true);
+#if defined(WIDE_EXPERT) && !defined(EXPERT_RELAY)
     share_tiles(core, 84, get_write_ptr(58), get_write_ptr(60));
 #endif
 #endif
@@ -941,6 +947,9 @@ inline void prompt_writer(uint32_t core) {
             // current up and down products use CB2 and CB5, never CB22.
             if (g + 1 < plan[0]) {
                 rearrange(wave + stride, get_read_ptr(50), get_write_ptr(22), 2, false);
+#ifdef EXPERT_RELAY
+                rearrange(wave + stride, get_read_ptr(61), get_write_ptr(58), 2, false);
+#endif
             }
 #endif
         }
@@ -972,7 +981,7 @@ inline void prompt_writer(uint32_t core) {
         }
 #elif defined(LINE_EXCHANGE)
         share_tiles(core, width, get_read_ptr(21), get_write_ptr(5), column);
-#ifdef WIDE_EXPERT
+#if defined(WIDE_EXPERT) && !defined(EXPERT_RELAY)
         share_tiles(core, width, get_read_ptr(56), get_write_ptr(60), column);
 #endif
 #else
