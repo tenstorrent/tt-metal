@@ -79,7 +79,7 @@ void attend(uint32_t l, uint32_t u0, uint32_t u1, uint32_t C, uint32_t nb, uint3
             const uint32_t k = all - done < m ? all - done : m;
             const bool end = done + k == all;
             // tokens of the first block before the window, and of the last block after the row's own
-            const uint32_t from = done == 0 && r.lo % d::SDPA == C && r.lo > 0 ? (pos - d::WINDOW + 1) % d::BLOCK : 0;
+            const uint32_t from = done == 0 && r.lo % d::SDPA == C && !d::is_global(l) && pos >= d::WINDOW ? (pos - d::WINDOW + 1) % d::BLOCK : 0;
             const uint32_t to = end && r.hi % d::SDPA == C ? pos % d::BLOCK + 1 : d::BLOCK;
             cb_reserve_back(d::E, 4 * MAXB);
             reconfig_full_operand<SrcOrder::Reverse>(d::Q, d::KV);
