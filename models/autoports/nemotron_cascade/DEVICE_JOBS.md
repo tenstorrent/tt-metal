@@ -1,6 +1,6 @@
 # Device jobs
 
-405 completed wrappers, 58 nonzero exits, 6 reset notices, 25.3204 h inside the job command.
+426 completed wrappers, 67 nonzero exits, 7 reset notices, 26.4874 h inside the job command.
 
 Each UTC stamp and commit identify the archived snapshot. Times include loading, compilation, testing and subprocess teardown. Queue waits, archiving and the recovery period after an unclean exit are outside this interval. The work-item hours in [REPORT.md](REPORT.md) include concurrent CPU and device work, so these hours must not be added to them.
 
@@ -415,4 +415,25 @@ The exit code is the command status before the runner checks for forced engine t
 | 20261227-033859 | 6d433e08702 | tt.max_tail | 0.02334 | 0 | — |
 | 20261227-034023 | 8df9c01ca0f | tt.max_suffix | 0.08058 | 0 | — |
 | 20261227-034514 | 6d433e08702 | tt.max_tail | 0.02869 | 0 | — |
-| 20261227-034657 | 8df9c01ca0f | tt.max_suffix | — | — | — |
+| 20261227-034657 | 8df9c01ca0f | tt.max_suffix | 0.23449 | 0 | — |
+| 20261227-040102 | 108b606573e | tt.test_logit_center | 0.01806 | 0 | — |
+| 20261227-040208 | ea01e21ff7d | tt.test_router_precision | 0.02001 | 0 | — |
+| 20261227-040320 | a6ffecbc913 | reference.gpqa_cohort | 0.26451 | 0 | — |
+| 20261227-041913 | 94a88c3df0c | tt.max_tail | 0.16643 | 0 | — |
+| 20261227-042913 | ea01e21ff7d | shell wrapper | 0.01973 | 1 | reset notice |
+| 20261227-043207 | daed7b7dc59 | tt.test_tp_partials | 0.00167 | 1 | — |
+| 20261227-043214 | 9457b61ed9c | tt.test_wide_expert | 0.01752 | 0 | — |
+| 20261227-043317 | cbbb7171941 | tt.test_wide_mamba | 0.00389 | 0 | — |
+| 20261227-043331 | 351c4dc022a | tt.test_wide_prompt | 0.02250 | 0 | — |
+| 20261227-043453 | 367a0cdc3c8 | tt.test_gate_scores | 0.00222 | 1 | — |
+| 20261227-043501 | b5b0e7e7a41 | shell wrapper | 0.06140 | 1 | — |
+| 20261227-043843 | b5b0e7e7a41 | tt.test_wide_expert | 0.01889 | 0 | — |
+| 20261227-043951 | 86d2dd075e7 | tt.test_wide_schedule | 0.01945 | 0 | — |
+| 20261227-044101 | 84597e6084e | tt.test_tp_terms | 0.00250 | 1 | — |
+| 20261227-044111 | bb7772f6831 | tt.test_gate_scores | 0.00306 | 1 | — |
+| 20261227-044122 | bb7772f6831 | shell wrapper | 0.05501 | 1 | — |
+| 20261227-044440 | d9e7debd631 | tt.test_tp_alignment | 0.00778 | 0 | — |
+| 20261227-044509 | cd7170ac885 | tt.test_wide_expert | 0.00667 | 1 | — |
+| 20261227-044533 | 9a83da2e651 | tt.test_gate_scores | 0.00722 | 0 | — |
+| 20261227-044559 | bb7772f6831 | shell wrapper | 0.21395 | 1 | — |
+| 20261227-045850 | a2ffd30a2af | tt.test_face_split | — | — | — |

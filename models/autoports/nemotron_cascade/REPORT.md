@@ -1,4 +1,4 @@
-Current item — reduce gate projection rounding in groups of eight | 2026-12-27T04:51:44Z | Next — check full history, layer and branch agreement | B1 32768 DRAM 69.41%
+Current item — test K8 and compensated attention, cross-check individual KL outliers | 2026-12-27T05:00:15Z | Next — combined precision and stage timings | B1 32768 DRAM 69.41%
 
 ## Release gates
 
@@ -22,9 +22,9 @@ Codex CLI 0.175.0, gpt-6.3-astra. Base stack tenstorrent/agentic-models@19d964d7
 
 <!-- cost begin -->
 
-### Accounting through 2026-12-27 03:54:51 UTC
+### Accounting through 2026-12-27 05:00:15 UTC
 
-$1,100.4117 API-equivalent · 2,120,406,272 tokens
+$1,191.3212 API-equivalent · 2,289,466,062 tokens
 
 Elapsed hours are budget time, with concurrent work charged once. The work item is the status at the time of the usage sample. Its totals include parallel agents. Input includes cache hits and writes. A device replay may finish during a later item. The work log records estimates and measurements by experiment. This table comes from `python bringup/run_cost.py` in the checkout root.
 
@@ -286,8 +286,22 @@ Elapsed hours are budget time, with concurrent work charged once. The work item 
 | isolate 1M accuracy failure on TT and FP32 | 32095624 | 31937403 | 0 | 53149 | 32148773 | 16.1667 | 0.1600 |
 | compare residuals and inject FP32 layer 42 | 13764488 | 13666768 | 0 | 15479 | 13779967 | 6.8676 | 0.1381 |
 | isolate the first five layers at the full context | 11105434 | 10969683 | 0 | 22692 | 11128126 | 6.3816 | 0.0742 |
-| retain normalization precision in fused expert routing | 12715950 | 12590534 | 0 | 29523 | 12745473 | 7.2205 | 0.0845 |
-| Total (elapsed) | 2116920009 | 2101958628 | 0 | 3486263 | 2120406272 | 1100.4117 | 26.2489 |
+| retain normalization precision in fused expert routing | 12715950 | 12590534 | 0 | 29523 | 12745473 | 7.2205 | 0.0847 |
+| compare error growth and test the fused gate on identical inputs | 20122302 | 20005920 | 0 | 29254 | 20151556 | 10.1036 | 0.1201 |
+| attribute early expert changes to propagated error or local rounding | 11488597 | 11341819 | 0 | 19668 | 11508265 | 6.4977 | 0.0576 |
+| measure expert precision with equal routes | 16781171 | 16600306 | 0 | 40624 | 16821795 | 9.7120 | 0.1121 |
+| retain precision through both fused expert projections | 6026439 | 5941644 | 0 | 14872 | 6041311 | 3.6499 | 0.0838 |
+| recover the missing fp32 middle boundaries | 4018471 | 3992170 | 0 | 10527 | 4028998 | 2.2284 | 0.0450 |
+| inject exact first five layers and verify GPQA sampling | 8148863 | 8057175 | 0 | 15980 | 8164843 | 4.5956 | 0.0843 |
+| check all 128 gate scores against FP32 and verify precision programs | 7237082 | 7183721 | 0 | 17740 | 7254822 | 4.0100 | 0.0906 |
+| qualify routing and centered logits before testing combined precision | 2384044 | 2361599 | 0 | 4822 | 2388866 | 1.3171 | 0.0234 |
+| relocate prompt router and expert buffers around live L1 ranges | 14374107 | 14306413 | 0 | 19958 | 14394065 | 7.0624 | 0.0608 |
+| check layer and gate precision after L1 repair | 21534500 | 21260102 | 0 | 28285 | 21562785 | 11.8306 | 0.0831 |
+| share prompt expert transfers between high and low operands | 11696874 | 11596304 | 0 | 21799 | 11718673 | 6.3150 | 0.0644 |
+| measure cumulative precision through 1M, verify traffic on paired hops | 13667259 | 13595460 | 0 | 23446 | 13690705 | 6.9504 | 0.0507 |
+| trace high KL rows with independent FP32 state at each layer | 13682632 | 13525738 | 0 | 28545 | 13711177 | 7.8072 | 0.0720 |
+| reduce gate projection rounding in groups of eight | 17593006 | 17509389 | 0 | 28923 | 17621929 | 8.8296 | 0.1420 |
+| Total (elapsed) | 2285675356 | 2269236388 | 0 | 3790706 | 2289466062 | 1191.3212 | 27.3389 |
 
 <!-- cost end -->
 
@@ -1839,3 +1853,7 @@ In question 26, 29 positions before the exact repetition, the most probable toke
 Model the high product on the first 24 unfiltered positions of each of the 1024-row gate captures 1,22,38. Clear all but 6 and 4 mantissa bits in the activation and weight respectively. Round that product to a common quantum 2^(maximum sum of input exponents − 10) before completing the dot. Group sizes K2/K4/K8/K16 have approximate correlation .36/.65/>.999/.66 with the observed signed error of the original dual activation gate. The K8 prediction left RMS .00000075/.00000143/.00000215 vs .00002028/.00004818/.00007218 raw. The evidence favors a group of eight within the 16-column face. The 8-tap sparse transport case could not distinguish these sizes since its only close pair is at 0 and 1. This explains most sigmoid error without changing the nonlinear function. Estimate .08 h CPU analysis, .045 h observed total including scripting.
 
 Rerun the K8 model on 16 unfiltered positions in layers 1,22,38,47. Predicted RMS 19.72/47.13/74.23/73.27 ×10⁻⁶ with the current split. Use 5 activation and 4 weight fraction bits on a shared grid per eight lanes, then represent remainders separately. Predicted 1.22/2.40/4.79/4.04 ×10⁻⁶ under an idealized final correction. Test all four terms on the device. Keep original gate weights exactly recoverable and retain the same top-six. No offset fitted to fixtures. The additional 688128 weight bytes per chip per layer have a 1.344 µs B1 DRAM floor. Two extra products every 84 K tiles cost a further 7.96 µs of full-tile HiFi4 arithmetic per selector with ideal overlap. Re-streaming both planes in T1024 costs up to 44.04 MB on 16 workers per layer, .086 ms at peak. Estimate .25 h implementation, .10 h performance and score probes before any integration.
+
+* 64f0b24aa2f paired gate, .03 h implementation to commit. A concurrent git index lock temporarily blocked the first commit. It cleared by itself, no files removed. 25 offline SFPI builds succeeded for B1, B16, T32, T128 and T1024, including the paired relay branches. bdbe22296fb reference/gate_alignment.py independently reproducible CPU control (.03 h including script and replay) matched measured original RMS and K8 predictions above within rounding. 77.04 s to regenerate CPU L0 at 33152 while other CPU controls run. f0cba85d626, the 1024-row trajectory regenerated through all 52 layers in 298.27 s, exactly matching all 513 final logit rows including excluded positions.
+* **bb7772f6831 maximum trial**, 20261227-044559, 770.21 s (.214 h). All expert weights BF16 with high and low activation products, high precision Mamba, faster Mamba staging, FP32 TP partials and centered logit pack, attention unchanged. The original cold and resumed logits agreed. 309/351, 88.034%, KL .0682513/.3232261. Missed despite 3 more top choices agreeing than on a92c409a7b6. Buckets 112/128/110/1 selected with top-1 85.714/88.281/90.000/100%, KL p95 .266837/.324514/.293761/.002077. Keep this a diagnostic. The paired trigger and upstream gate precision tests are independent of this maximum run.
+* Queue estimates .08 h per Mamba grid split including identity and bitwise checks, .07 h for both attention operands at 19 and 33, .04 h paired transport comparison plus .05 h on next-group staging, .18 h for expert transfers with two new gate planes. The supplemental query correction work estimate is .12 h board including the 1M post-4 teacher. The CPU-only estimate for 26 rows changes layer-5 update relative error .001396→.0002482, post .000648→.0001152. Extra compute bound from the second score product is 86.7 ms over six layers for a last full 1M T1024 chunk and ~44 s for complete 1M. Actual SFPU and SDPA arithmetic is outside that estimate.
