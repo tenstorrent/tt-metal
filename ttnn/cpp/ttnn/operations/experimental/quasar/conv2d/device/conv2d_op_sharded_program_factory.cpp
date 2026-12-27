@@ -31,6 +31,7 @@
 #include "ttnn/operations/conv/conv2d/conv2d_op_program_factory_common.hpp"
 #include "ttnn/operations/conv/conv2d/conv2d_utils.hpp"
 #include "ttnn/operations/experimental/quasar/conv2d/device/conv2d_op_sharded_program_factory.hpp"
+#include "ttnn/operations/experimental/quasar/matmul/device/utilities/matmul_utilities.hpp"
 #include "ttnn/operations/conv/conv2d/device/conv2d_device_operation_types.hpp"
 #include "ttnn/operations/eltwise/unary/common/unary_op_types.hpp"
 #include "ttnn/operations/eltwise/unary/common/unary_op_utils.hpp"
@@ -1425,6 +1426,27 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
     spec.tensor_parameters.push_back(
         m2::TensorParameter{.unique_id = TP_READER_INDICES, .spec = reader_indices_mesh_tensor.tensor_spec()});
 
+    // ---- Threads per node ----
+    // Height-sharded: one ACT entry is one whole chunk (act_block_num_tiles row-major tiles), and up to four reader
+    // threads and four engines share the node's height blocks: thread t takes blocks t, t + T, ... Every engine
+    // reads the same weights and bias, one pass per round of T blocks.
+    // Kept at one thread when the reader zeroes the whole ACT buffer first or lands its indices in a scratchpad
+    // (both are single-thread steps), and when T chunks would not fit the DFB stride (under 1 MB).
+    // Also kept at one thread when the weights or bias ring is too large to share between engines
+    // (engines_for_shared_rings).
+    const bool act_chunk_entries = height_sharded && !is_conv_1d_depthwise_conv;
+    const uint32_t act_chunk_bytes = cb(Conv2dCb::ACT).page_size * act_block_num_tiles;
+    uint32_t conv_threads = 1;
+    if (arch_is_quasar && act_chunk_entries && !needs_act_block_zero_out && !config_tensors_in_dram) {
+        conv_threads = ttnn::operations::experimental::quasar::matmul::utilities::engines_for_shared_rings(
+            std::min<uint32_t>(4, num_blocks_act_h_per_core),
+            {cb(Conv2dCb::WEIGHTS).num_pages, has_bias ? cb(Conv2dCb::BIAS).num_pages : 0});
+        while (conv_threads > 1 && static_cast<uint64_t>(act_chunk_bytes) * conv_threads >= (1u << 20)) {
+            --conv_threads;
+        }
+    }
+    const uint32_t weight_rounds = (num_blocks_act_h_per_core + conv_threads - 1) / conv_threads;
+
     // ---- Semaphores ----
     // act mcast: block-sharded reader only.  weights mcast: always declared because the writer kernels
     // construct Semaphore(sem::weights_mcast_*) unconditionally (the mcast bodies are #ifndef SKIP_MCAST,
@@ -1458,7 +1480,7 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
         const CBInfo& info = cb(name);
         return m2::ScratchpadSpec{
             .unique_id = id,
-            .size_per_node = info.page_size * info.num_pages,
+            .size_per_node = info.page_size * info.num_pages * conv_threads,  // one part per engine
             .data_format_metadata = info.data_format,
         };
     };
@@ -1468,7 +1490,15 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
     // ACT 0 pages and overlaps it onto ACT_TILIZED, so the legacy factory's matmul read the tilized block
     // in place. A 0-entry DFB is rejected, so here there is no ACT DFB at all: compute matmuls ACT_TILIZED
     // directly (SKIP_ACT_MCAST define), as on the height-sharded path.
-    if (!block_sharded_skip_act_mcast) {
+    if (act_chunk_entries) {
+        const CBInfo& info = cb(Conv2dCb::ACT);
+        spec.dataflow_buffers.push_back(m2::DataflowBufferSpec{
+            .unique_id = DFB_ACT,
+            .entry_size = act_chunk_bytes,
+            .num_entries = conv_threads * std::max<uint32_t>(1, info.num_pages / act_block_num_tiles),
+            .data_format_metadata = info.data_format,
+        });
+    } else if (!block_sharded_skip_act_mcast) {
         spec.dataflow_buffers.push_back(make_dfb(DFB_ACT, Conv2dCb::ACT));
     }
     // WEIGHTS: weights reader/writer -> compute.
@@ -1679,6 +1709,7 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
         .tensor_bindings = std::move(reader_tensor_bindings),
         .hw_config = std::move(reader_hw),
     };
+    reader_kernel_spec.num_threads = conv_threads;
 
     // Reader compile-time args (per sub-layout).
     auto& r_cta = reader_kernel_spec.compile_time_args;
@@ -1858,7 +1889,8 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
                 ctas.insert({"weight_next_block_stride_h", weight_matrix_width_ntiles * weight_block_h_ntiles});
             }
             ctas.insert({"bias_ntiles", bias_ntiles_per_core});
-            ctas.insert({"out_num_blocks_h", num_blocks_act_h_per_core});
+            // One weights pass per round of conv_threads height blocks (every engine reads the same pass).
+            ctas.insert({"out_num_blocks_h", weight_rounds});
             ctas.insert({"fuse_bias", (uint32_t)has_bias});
             ctas.insert({"split_reader_enabled", (uint32_t)enable_split_reader});
             ctas.insert({"activation_reuse_enabled", (uint32_t)(enable_activation_reuse && height_sharded)});
@@ -2131,6 +2163,14 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
     // reload, untilize copy, bias add); none is unpacked straight into Dest. Metal 2.0 requires an explicit unpack mode
     // for each consumed Float32 DFB when 32-bit Dest is on, so state UnpackToSrc (the TT-1.x default) for
     // all of them. UnpackToDest would be wrong here: on Quasar it switches every unpack in the kernel to Dest.
+    if (conv_threads > 1) {
+        // Weights and bias: one copy in L1, every engine reads it with its own cursor. ACT stays STRIDED.
+        for (auto& binding : compute_dfb_bindings) {
+            if (binding.dfb_spec_name == DFB_WEIGHTS || binding.dfb_spec_name == DFB_BIAS) {
+                binding.access_pattern = m2::DFBAccessPattern::ALL;
+            }
+        }
+    }
     auto compute_hw_config = ttnn::to_compute_hardware_config(compute_kernel_config);
     for (const auto& binding : compute_dfb_bindings) {
         if (binding.endpoint_type == m2::DFBEndpointType::CONSUMER) {
@@ -2145,6 +2185,7 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
         .dfb_bindings = std::move(compute_dfb_bindings),
         .hw_config = std::move(compute_hw_config),
     };
+    compute_kernel_spec.num_threads = conv_threads;
     if (!is_conv_1d_depthwise_conv) {
         // The output shard, packed in place through LocalTensorAccessor(tensor::output).
         compute_kernel_spec.tensor_bindings = {

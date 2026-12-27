@@ -13,6 +13,7 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/dataflow_buffer.h"
+#include "api/kernel_thread_globals.h"
 #include "api/tensor/tensor_accessor.h"
 #include "experimental/kernel_args.h"
 #include "api/scratchpad.h"
@@ -127,7 +128,18 @@ void kernel_main() {
     uint32_t start_reader_idx = 0;
     uint32_t l1_write_addr_act = 0;
     const uint32_t cb_start_addr = cb_act.get_write_ptr();
+    // Reader thread t fills the height blocks t, t + T, ... for engine t (one ACT entry per chunk); it steps over
+    // the indices of the other threads' blocks.
+    const uint32_t num_lanes = get_num_threads();
+    const uint32_t lane = get_my_thread_id();
+    uint32_t block_lane = 0;  // the thread that owns block bh, counted to avoid a divide per block
     for (uint32_t bh = 0; bh < act_num_blocks_h; bh++) {
+        const bool other_lane = block_lane != lane;
+        block_lane = block_lane + 1 == num_lanes ? 0 : block_lane + 1;
+        if (other_lane) {
+            start_reader_idx += (packed_reader_indices_ptr[start_reader_idx] & 0xffff) + 1;
+            continue;
+        }
         if constexpr (activation_reuse_enabled) {
             l1_write_addr_act = cb_start_addr;
 #ifndef ARCH_QUASAR
@@ -142,7 +154,7 @@ void kernel_main() {
             reader_idx = start_reader_idx;
 
             if constexpr (!activation_reuse_enabled) {
-                cb_act.reserve_back(act_block_num_tiles);
+                cb_act.reserve_back(1);  // one entry = the chunk's act_block_num_tiles tiles
                 l1_write_addr_act = cb_act.get_write_ptr();
 
                 // read_activation_data branches on sliced_inner_dim:
@@ -176,7 +188,7 @@ void kernel_main() {
                     act_l1_read_addr,
                     stride_h_bytes);
 
-                cb_act.push_back(act_block_num_tiles);
+                cb_act.push_back(1);
             } else {
                 read_sticks_activation_reuse<
                     dilation_w,

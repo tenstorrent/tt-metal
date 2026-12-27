@@ -19,6 +19,10 @@
 //   - the partials alone, under the act mcast: PACK ups after the last partials pack, UNPACK takes it for the reload.
 // out is this node's shard of the output tensor (a LocalTensorAccessor): only this kernel writes it and nothing in
 // the program reads it, so it needs no DFB and no sync; block b packs at tile b * OUT_BLK.
+// Engines (height-sharded: up to four per node): engine e does the node's height blocks e, e + E, ... from its own
+// act lane, into its own part of the scratchpads and its own output tiles. Weights and bias are one copy that
+// every engine reads; every engine waits for and pops every weights chunk, so the one weights stream (one pass per
+// round of E blocks) stays in step.
 // skip_compute cores tilize and drain their activation only.
 // untilize_out untilizes the final subblocks from Dest straight into out, with the same packer ReLU.
 // SFPU_ACTIVATION_OP: the SFPU thread applies that op (with SFPU_ACTIVATION_INIT_ARGS / SFPU_ACTIVATION_TILE_ARGS,
@@ -41,6 +45,7 @@
 #include "api/compute/experimental/2_0/tile_move_copy.h"
 #include "api/compute/experimental/2_0/tilize.h"
 #include "api/dataflow/dataflow_buffer.h"
+#include "api/kernel_thread_globals.h"
 #include "api/llk_operand_from_tokens.h"
 #include "api/scratchpad.h"
 #include "api/semaphore.h"
@@ -78,6 +83,24 @@ inline void tilize_rows_into(DIn& in, Out out) {
         ex::tilize_block<KT>(in.template front<In>(), out, 0, r * KT);  // the unpack between wait and pop
         in.pop_front(KT);
     }
+}
+
+// Height-sharded: tilizes one act entry, a whole chunk of `rows` rows of KT row-major tiles, into the L1 region
+// `out`. The act ring is STRIDED over the engines and front() cannot name a multi-tile entry of such a ring, so the
+// entry is named by its L1 address, and the init comes after the wait so its buffer descriptor sits on this entry.
+template <std::uint32_t KT, std::uint32_t rows, class In, class Out, class DIn>
+inline void tilize_chunk_into(DIn& in, Out out) {
+    in.wait_front(1);
+#ifdef UCK_CHLKC_UNPACK
+    const In src{in.get_read_ptr()};
+#else
+    const In src{0};
+#endif
+    ex::tilize_init<KT>(src, out);
+    for (std::uint32_t r = 0; r < rows; ++r) {
+        ex::tilize_block<KT>(src, out, r * KT, r * KT);  // the unpacks between wait and pop
+    }
+    in.pop_front(1);
 }
 
 // Copies an SW x SH block of `src` from tile `start` into Dest slots 0.. (a 32-bit format goes straight to Dest).
@@ -127,6 +150,10 @@ void kernel_main() {
     static_assert(in0_subblock_num_tiles == SH * KT && SUB == SW * SH, "2.0 conv: subblock shape");
     static_assert(in0_block_num_tiles == tilize_rows_per_chunk * KT, "2.0 conv: one tilized chunk is one in0 block");
 
+    const std::uint32_t engines = get_num_threads();
+    const std::uint32_t me = get_my_thread_id();
+    const std::uint32_t rounds = (num_blocks_h + engines - 1) / engines;
+
     // Tilize source -> act_tilized; the matmul reads act_tilized (height-sharded, or block-sharded without the act
     // mcast) or the mcast act (block-sharded).
     Semaphore packed(sem::packed);
@@ -149,7 +176,8 @@ void kernel_main() {
 #else
     static_assert(height_sharded || nchunks_per_tilize == 1, "2.0 conv: one tilized block per matmul chunk");
     using In0 = LLKOperandFrom<scratch::act_tilized>;
-    const In0 tilized = Scratchpad<std::uint16_t>(scratch::act_tilized).operand<In0>();
+    const In0 tilized_base = Scratchpad<std::uint16_t>(scratch::act_tilized).operand<In0>();
+    const In0 tilized{tilized_base.l1_address, tilized_base.tile(me * in0_block_num_tiles), tilized_base.stride_tiles};
     constexpr bool SELF_TILIZE = true;
     const auto in0 = [&] { return tilized; };
 #endif
@@ -157,9 +185,9 @@ void kernel_main() {
     using Part = LLKOperandFrom<scratch::matmul_partials>;
     using Out = LLKOperandFrom<tensor::output>;
     DataflowBuffer in1(dfb::weights);
-    const Part part = Scratchpad<std::uint16_t>(scratch::matmul_partials).operand<Part>();
+    const Part part_base = Scratchpad<std::uint16_t>(scratch::matmul_partials).operand<Part>();
+    const Part part{part_base.l1_address, part_base.tile(me * OUT_BLK), part_base.stride_tiles};
     const Out out = LocalTensorAccessor<std::uint16_t>(tensor::output).operand<Out>();
-    std::uint32_t out_tile = 0;  // the current block's first output tile
 
 #ifdef FUSE_BIAS
     using Bias = LLKOperandFrom<dfb::bias>;
@@ -182,14 +210,24 @@ void kernel_main() {
 
     for (std::uint32_t bw = 0; bw < num_blocks_w; ++bw) {
         const std::uint32_t bias_col = bw * in1_block_w;  // the block's first bias tile
-        for (std::uint32_t bh = 0; bh < num_blocks_h; ++bh) {
+        for (std::uint32_t round = 0; round < rounds; ++round) {
+            const std::uint32_t bh = round * engines + me;                      // this engine's block of the round
+            const std::uint32_t out_tile = (bw * num_blocks_h + bh) * OUT_BLK;  // the block's first output tile
             for (std::uint32_t k = 0; k < NUM_K; ++k) {
+                if (bh >= num_blocks_h) {  // no block left for this engine in the last round: stay in step
+                    drop_front<In1>(in1, in1_block_num_tiles);
+                    continue;
+                }
                 if (height_sharded || k % nchunks_per_tilize == 0) {
 #if defined(HAS_ACT_ROW_MAJOR) && !defined(SKIP_ACT_MCAST)
                     tilize_rows<KT, tilize_rows_per_chunk, ActRM, Tilized>(act_rm, tilized);
 #else
                     PACK((packed.wait_not_full()));  // the matmul is done with the previous chunk
+#ifdef HAS_ACT_ROW_MAJOR
                     tilize_rows_into<KT, tilize_rows_per_chunk, ActRM>(act_rm, tilized);
+#else
+                    tilize_chunk_into<KT, tilize_rows_per_chunk, ActRM>(act_rm, tilized);
+#endif
                     PACK((packed.up(1)));
 #endif
                 }
@@ -214,7 +252,7 @@ void kernel_main() {
                 in1.wait_front(in1_block_num_tiles);
 #ifdef FUSE_BIAS
                 // Pushed once, after the first block's last weights chunk; resident for every block.
-                if (last && bw == 0 && bh == 0) {
+                if (last && bw == 0 && round == 0) {
                     bias.wait_front(bias_ntiles);
                 }
 #endif
@@ -309,7 +347,6 @@ void kernel_main() {
 #endif
                 in1.pop_front(in1_block_num_tiles);
             }
-            out_tile += OUT_BLK;
         }
     }
 #ifdef FUSE_BIAS
