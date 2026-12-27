@@ -365,6 +365,7 @@ All of these cuts go through more than 511 equal scores. The last case ran twice
 - Every score of the new form that is still there (818,944 in L1, 1,046,528 in the lists) has the bits of the run with all scores. Of the 27,344 groups with the bits of a cut 21,059 were compared in the new form's own run; the other 6,285 no longer lie in L1 and come from the old kernels' run. The scoring kernel's text is the same file in both.
 - 4,903 wrong groups planted one at a time, at every cut: all found.
 - The three runs themselves still print FAIL by the old rule, the same three places each time. The rule is replaced by the exact statement: all keys cut through have one and the same score, and the set is the exact choice.
+- The corrected test is 0c47a00b457 (tests only, in pf-w1e as 0fd607e90bd). Only "at most one key" is gone, all other checks stay. On the boards' saved files: new kernels pass; the old ones fail with "cannot be judged" where score bits are gone and pass with the run that has them all; a wrong group planted at each of the three cuts is found. Against a stand-in seven planted faults fail. The whole test has not run on a board yet: p_fties, the failed case on wave 1's branch.
 
 The other four pass: all scores equal behind 1,047,552 tokens (11), scores nine times as wide, -87 to 85 (13), and stage 3 with lists of 4,200 groups at 512 and at 128 tokens (12).
 
