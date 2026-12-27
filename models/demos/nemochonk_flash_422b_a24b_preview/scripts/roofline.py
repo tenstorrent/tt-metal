@@ -135,7 +135,7 @@ def local_projection_work():
     bf8, bf16 = 1088, 2048
     return {
         "gdp": projections((8448, bf8, 2), (768, bf8, 3)),
-        "dsa": projections(((2 * 8192 + 512) // 4, bf8, 4), ((8 * 128 + 32 + 128) // 4, bf16, 4)),
+        "dsa": projections(((2 * 8192 + 512) // 4, bf8, 4), ((8 * 128 + 32 + 128) // 4, bf16, 2)),
         "dense": projections((2 * 22528 // 4, bf8, 4)),
         "shared_latent_router": projections((2 * (7168 + 1536) // 4, bf8, 2), (512 // 4, bf16, 3)),
     }

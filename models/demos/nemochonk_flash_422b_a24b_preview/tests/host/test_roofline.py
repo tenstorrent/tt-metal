@@ -10,6 +10,7 @@ from models.demos.nemochonk_flash_422b_a24b_preview.scripts.roofline import (
     bank_bytes,
     capacity,
     combine_roofline,
+    local_projection_work,
     prefix_workspace_bytes,
     roofline,
     routed_owner_cost,
@@ -47,6 +48,15 @@ def test_component_compute_budget(mode):
     chunks = 1 if mode == "F1" else 4
     assert parts["ffn"] == pytest.approx(1.093626 * chunks)
     assert parts["moe"] == pytest.approx(12.455812 * chunks)
+
+
+def test_dsa_projection_fidelity():
+    # QKV and O use HiFi4. The three BF16 index projections use HiFi2.
+    work = local_projection_work()["dsa"]
+    main = 2 * 640 * (1408 * 8704 + 2048 * 5632)
+    index = 2 * 640 * 1408 * (128 + 1024 + 32)
+    assert work["flops"] == main + index
+    assert work["hifi4_equivalent_flops"] == main + index // 2
 
 
 def test_costs(expect_error):
