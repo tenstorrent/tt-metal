@@ -345,7 +345,19 @@ Its time on layer 5: 5,377 us traced (old 5,345 and 5,361); with load 5,504 to 5
 
 **p_auneven, 27.12. (rc 0, 138 s): pass.** Four chunks that end inside a tile row (411, 411, 475 and 1,101 tokens), 8 runs over other garbage each: 0 words differ, nothing written outside. The chosen groups equal those of d16a5624f62 (d53cfac9, 2c6a12d1, dd22bc78, 6c96e4fd). The outputs have no old counterpart, since stage 3 changed after that commit; against fp64 at most 1.1e-2 per token, within the test's limit.
 
-**Known miss of the check on chosen groups, open:** layer 1, 453 tokens in a chunk of 512 behind 12,032: on the host, in the device's formats, a group 0.106 from the cut differs from the exact choice; the limit is 0.1 and stays. P5 puts it down to the number formats alone, not to the order of the new kernels. The boards have not run this case.
+**p_dsaties (path 11), 27.12. (rc 0, 87 s): pass, all five cases; new kernels only, judged by its rules, no old run beside it.** Of equal scores the lower groups are taken; no wrong count, nothing written behind a list or outside.
+
+| Tokens before | Layer | Chunk | Kind | Chips' own cuts through equal scores | Cuts over the chips through equal scores |
+|---|---|---|---|---|---|
+| 2,048 | 5 | 512 | one key | 0 of 2,048 (too few groups for one) | 512 of 512 |
+| 43,008 | 5 | 512 | run | 2,048 of 2,048 | 512 of 512 |
+| 30,720 | 1 | 128 | one key | 512 of 512 | 128 of 128 |
+| 1,048,320 | 1 | 128 | run | 250 of 512 | 22 of 128 |
+| 43,008 | 1 | 2048 | run | 8,192 of 8,192 | 1,996 of 2,048 |
+
+All of these cuts go through more than 511 equal scores. The last case ran twice more over other garbage: no list changed.
+
+**Known miss of the check on chosen groups, open:** layer 1, 453 tokens in a chunk of 512 behind 12,032: on the host, in the device's formats, a group 0.106 from the cut differs from the exact choice; the limit is 0.1 and stays. P5 puts it down to the number formats alone, not to the order of the new kernels. The boards have not run this case. The kind is older than A: the table of known misses below has two with the kernels before it, 0.12 and 0.122 on layer 5. How often it happens is being counted on the host.
 
 **The rule for A, set by the coordinator at 09:41Z, before any number of p_fab; it replaces "the same rule" for the turns above:**
 - The lengths from position 0, 1,040,384 included: unchanged, none slower by more than 0.5 %, 131,072 faster by at least 2 %.
