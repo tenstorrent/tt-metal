@@ -56,9 +56,7 @@ constexpr auto dest_layout = static_cast<ckernel::CustomMmDestLayout>(CUSTOM_MM_
 
 // The in0 tile type is a template parameter of the LLK and a run-time parameter of this test, its face count, so one
 // build serves both tile types and each thread picks the instantiation when it runs. A [32, 32] in0 tile only exists
-// in the Default layout, so the builds of the other layouts never instantiate it. The choice is written out at the
-// init and at the execute of each thread: behind a shared helper that takes a callable, the builds main has no longer
-// came out with the code they have on main.
+// in the Default layout, so the builds of the other layouts never instantiate it.
 constexpr bool full_in0_layout = dest_layout == ckernel::CustomMmDestLayout::Default;
 
 #ifdef LLK_TRISC_UNPACK
