@@ -521,10 +521,10 @@ and it brings layer 1's failing check under its limit.
 |---|---|---|---|---|
 | old settings, 3d77ca4766d (1226_151540) | 23.565 | 21.679 | 22.519 | 33.060 |
 | new settings, 25b8830d868 (1226_204136) | 23.420 | 21.482 | 22.295 | 32.742 |
-| constants per layer and fitted experts, 9c9cdc187cb (1227_051432_step16, `speed`) | 23.340 | 21.390 | 22.228 | 32.513 |
 | difference | -0.145 | -0.197 | -0.224 | -0.318 |
 | the same at equal numbers of experts (0.080 ms per step for one more per layer) | -0.137 | -0.229 | -0.208 | -0.342 |
 | sum of the two single rows above | -0.261 | -0.354 | -0.291 | -0.298 |
+| later: constants per layer and fitted experts, 9c9cdc187cb (1227_051432_step16, `speed`) | 23.340 | 21.390 | 22.228 | 32.513 |
 
 Spread: two runs with equal checksums (rings 38,16 and 30,24) differ by 0.004 to 0.017; the four runs of the old settings at 4K with equal checksums, from three builds, lie within 0.053. The new settings ran once. So a gain is shown at all four
 lengths, at 4K about three times that spread, but smaller than the single rows promised at 4K to 128K. The router's exact sums were estimated at 0.07 of it; the rest is not explained. The state differs in last bits
@@ -718,5 +718,5 @@ constants too.
 ## Checks of the soak build with the fitted experts (9c9cdc187cb, 2026-12-27 06:05-06:12Z)
 - `copies` (1227_051432_step16, 600 steps, 15 rows): 3,135 of 3,135 rows of logits bit for bit equal in other rows and slots; no wait gave up; the unused row has no token; one-user and
   16-user programs give the same next token after changes of bucket.
-- `speed`: ms per step in the table of settings above. Distinct experts of that step 161.2 / 134.5 / 132.3 / 131.3 a layer against 161.7 / 134.6 / 133.1 / 132.3 before, worth 0.01 to 0.04 ms of the
-  0.07 to 0.23 ms difference: the build is not slower. Running free: 23.13 / 21.71 / 22.58 / 32.47 ms.
+- `speed`: ms per step in the table of settings above. Distinct experts of that step 161.2 / 134.5 / 132.3 / 131.3 a layer against 161.7 / 134.6 / 133.1 / 132.3 before. At
+  equal numbers of experts (0.080 ms each) the difference to 25b8830d868 is -0.04 / -0.08 / 0.00 / -0.15 ms, one run each: the build is not slower, and no gain was expected. Running free: 23.13 / 21.71 / 22.58 / 32.47 ms.
