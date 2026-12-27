@@ -398,3 +398,17 @@ experts as shipped). The rows before the reply are fp32's, so every line is a lo
 
 Fitted experts in layers 1-10 / 11-20 / 21-31 / 32-41 alone, first 1,600 tokens of own_131k_b's reply: 0.0018 / 0.0025 / 0.0040 / 0.0039 (all: 0.0090). No group stands out.
 Between our own ways end026 and end030 are 0.0038 and 0.0040 apart in the mean; noise of bf16 size moves fp32 by 0.0018 on both, 0.47 and 0.45 of that (rule: open).
+
+end026 from position 0, the weights' formats on prompt and reply (`formats_full.py`; not in it: stored rows' formats, device arithmetic), the same 128 positions:
+
+| | KL to fp32 | top-1 | KL to the boards' decode |
+|---|---|---|---|
+| dense only | 0.0047 +- 0.0007 | 96.09 | 0.0202 |
+| fitted experts only | 0.0199 +- 0.0035 | 94.53 | 0.0053 |
+| all weights | 0.0218 +- 0.0044 | 92.97 | 0.0028 |
+| all weights, half layers' output in bfp8 on the prompt's rows | 0.0226 +- 0.0042 | 90.62 | 0.0044 |
+| boards, decode / 512 | 0.0215 / 0.0225 | 92.97 / 92.19 | |
+
+So here the formats account for all of the boards' distance, and the older rows' part of it (0.0148 to 0.0218) comes from the weights' formats. Not run: the growth
+table behind 8,192, and noise on own_131k_b's written tokens (both stopped before a result, the host was needed).
+The scripts of this section and the one above are in `work/jobs/` (not in git), their output in `work/logs/edge_chain*.log`, `formats_layers.log`, `work/again/twice_cmp.txt`.
