@@ -1,8 +1,8 @@
-**Status:** current item: attention of a request's rows as one tile, its K, V read once for all of them (speculation at 131K and 1M) | started: 2026-12-27T03:05Z | next: build b14 with it, all short checks, the gated evals, GPQA-198 and Omniscience on b14, then accuracy at 524K and the final tables | decode DRAM utilization (batch 1, 32K): 0.985 (14.31 ms, HiFi3)
+**Status:** current item: build b14 (a request's rows as one attention tile, the window's start), all short checks | started: 2026-12-27T04:48Z | next: the gated evals, GPQA-198 and Omniscience on b14, then accuracy at 524K and the final tables | decode DRAM utilization (batch 1, 32K): 0.985 (14.31 ms, HiFi3)
 
 # Muse-Glimmer-1.5-30B on QB2 (1×4 Blackhole)
 ## Gates
-Measured on build b10 (01da36d90d3). b10 does not ship: it has a storage defect (a5e089cf685 fixes it), and b11 has requests that end the server (see Defects); every gate is measured again on b13.
+Measured on build b10 (01da36d90d3). b10 does not ship: it has a storage defect (a5e089cf685 fixes it), and b11 has requests that end the server (see Defects); every gate is measured again on b14.
 
 | gate | needed | measured | | commit |
 |---|---|---|---|---|
@@ -139,6 +139,10 @@ their logits in one head of 4 rows. Expected 59 ms for 4 prompts of 128 tokens; 
 Same bits (tests/test_prefill_pack.py): 12 random calls of 3 to 16 rows, some behind blocks that another row of the same call writes: first tokens, logits, and the K, V of every written position in all layers, the drafter's too. Estimated 1.5 to 2 h, took 0.5 h.
 
 ## Defects found and fixed in the model
+- **Up to 127 tokens too many in the sliding window at positions 2048 to 2174** (every decode build b1 to b13, with and without speculation; found 2026-12-27 04:03Z when a new kernel that cuts the window by position gave other bits there and nowhere else; fixed in 94f69271dce).
+  A sliding-window layer attends to the last 2048 tokens. The kernel cut the window's first block only if it was not block 0, so at these positions tokens that had left the window still counted. Prefill was right. HF and the fp32 reference: `kv_idx > q_idx - 2048`. Effect, 381 positions
+  of four texts against fp32 (tests/test_served_accuracy.py 0.5 mid): KL mean 0.00201 before, 0.00206 after, paired difference +0.00005 +- 0.00033, top-1 99.74 % both: not measurable. The logits of these positions and the K, V they store do change, so the texts of builds before and after differ.
+  Now all lanes give the same bits there (tests/test_verify.py 16, 41 cases; tests/test_one_token.py from 2035 and 2040, wrong before).
 - **Requests that ended the server** (found 2026-12-27 by a second review that drove the whole vLLM server over the stand-in; every one shown there on b11, fixed for b12):
   - a request that comes to the last positions of its context under speculation: a proposal could be left that no cycle had room to check, and an assertion stopped the engine. Such a step now runs plain in the one-row lane (f19de98601f, tests/test_one_token.py);
   - a greedy request with `min_tokens` after some others: its step moves to the host sampler, and the verify step got logits where it needed ids (f19de98601f);
@@ -304,6 +308,20 @@ tools/snapshot.sh for headers; servers still took the kernels themselves from th
   first token, and the adapter waited there for a whole cycle (about 22 ms); now it waits where the answer is read. This needs plugin commit 3022e08 (a model
   may mark a pending answer `host_answered`; no effect for other models). Since b6 no cycle runs on after a reply cut off by
   `max_tokens` (plugin commit 477313a: a model may ask where each request ends).
+
+## Accuracy at 2K to 4K tokens (served path, 94f69271dce)
+tests/test_served_accuracy.py 0.5 mid: half of each text prefilled, the rest decoded teacher-forced; against fp32. "Formats alone": the fp32 model on the CPU with bfp8 weights and KV and bf16 matmul activations, at the same positions (reference/QUANT.md).
+
+| text | n | KL mean | KL p95 | top-1 % | formats alone, KL mean |
+|---|---|---|---|---|---|
+| chain_a, reasoning and code | 1386 | 0.0015 | 0.0041 | 98.85 | 0.0017 |
+| chain_b, reasoning and code | 1386 | 0.0010 | 0.0034 | 98.70 | not computed |
+| chain_agent, agentic | 437 | 0.0098; 0.0020 without position 2544 | 0.0019 | 98.86 | 0.0007 |
+| golden_long, raw source code pasted by the user: a stress text, no bound (decided 2026-12-26) | 1504 | 0.076 | 0.389 | 95.15 | 0.048 |
+
+- golden_long leaves the bounds once its beginning is out of the window: past 2560 the device has KL 0.176, bfp8 weights alone 0.157, bfp8 weights and KV 0.104, and bf16 rounding of the matmul inputs with full-precision weights already 0.027. This text magnifies any rounding; the device is
+  above the formats alone but of their size. Following fp32 here would take weights finer than bfp8; bf16 would double the bytes each step reads.
+- Position 2544 of chain_agent (KL 3.4): the end-of-turn token of a tool output. What follows it is written by the harness, never sampled, and fp32 has no clear prediction there either (its best token has 11 %).
 
 ## Accuracy up to 131K tokens (served path, 5c29791abac)
 tests/test_long_accuracy.py long128k: one agent text; every stretch prefilled in chunks of 4096 tokens, then decoded teacher-forced; against fp32.
