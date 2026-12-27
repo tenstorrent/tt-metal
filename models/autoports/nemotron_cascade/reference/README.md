@@ -721,3 +721,43 @@ Estimate 0.12 h, active 0.04 h. CPU checks covered five synthetic
 windows including first ID, final stop and truncated final window,
 plus rejection of a dropped stop against the original count.
 No additional device run was made with the legacy capture.
+
+## Maximum-context checkpoint record
+
+The maximum run uses f7c125c738a with `--threads 8` and
+`--checkpoint` as above. The first shell command at 02:06:01 UTC
+on Dec 26 pointed to a missing local script and exited before
+loading the model. The corrected command started at 02:06:08.
+The tokenizer warns about the 2,658,715-token source text.
+`trajectory()` truncates this text to exactly 1,048,576 IDs
+before embedding. `generate()` explicitly checks the context
+limit. Positions 1,048,191 through 1,048,575 yield 385 logits,
+351 eligible after excluding next tokens in tool messages.
+The aligned snapshot to restore in the cached replay ends
+at token 1,048,064.
+
+A planned restart at 14:14 UTC used the last atomic checkpoint,
+after layer 19. The reference verified the complete token vector
+and original snapshot path before processing layer 20. It writes
+an atomic checkpoint after each attention block, after checking
+every row of that block for finite values. At the end of layer 33
+an independent check compared all input IDs to the frozen
+trajectory. The saved hidden state was FP32 [1048576, 2688],
+and 257 evenly spaced rows had RMS 2.83681, max absolute
+value 111.862 and no nonfinite elements.
+
+| Full attention layer | Measured seconds including checkpoint |
+|---|---:|
+|5|12,669.96|
+|12|13,027.89|
+|19|13,762.08|
+|26|12,897.80|
+|33|13,525.31|
+
+The original segment took 43,620.65 seconds through layer 19.
+The resumed segment took 31,474.13 seconds through layer 41,
+20.86 cumulative hours at that boundary versus the initial
+25-hour estimate for all 52 layers. The last full attention
+is layer 42. Use the resumed run's final elapsed time plus
+43,620.65 seconds to account for the complete trajectory.
+The final measurements belong in the run report.

@@ -1503,3 +1503,39 @@ the original schedule. The state window reuses CB10 storage,
 reducing the static footprint by 32 KiB relative to the original
 eight-tile CB11. The reader and writer both retain their views
 of the immutable published state tiles until kernel completion.
+
+#### Clock-page check and optional direct readout delivery
+
+At d0dcd297223 the ten B16 window cases all passed exact output,
+state and history checks with the 128-byte timing page. Repeat
+the window sweep above. The original isolated layer took 118.803 µs,
+the 32-writer diagnostic 103.599 µs. This check used no resident
+sampler. The separate 1028544ad45 full-model test exercised the
+sampler and TP allocations without writer timestamps. Estimate
+0.03 h for the recheck, active 0.01 h.
+
+The same job measured `tt.test_mamba_prefill --layer 2 --length
+128 1024 --compare-release 12 14 15 16 17 --benchmark` and layer
+0 with `--prefix --counted`. It ran for 218.04 s total after 0.14 h
+queued. Every variant passed FP32 and exact checks, including
+the tested counted tails and prefix snapshots. Table entries
+are median µs by number of readout tiles sent before the barrier.
+
+| Layer | Tokens | None | 4 | 8 | 12 | 16 |
+|---|---:|---:|---:|---:|---:|---:|
+|2|128|52.856|52.221|52.765|56.320|60.816|
+|2|1024|344.383|323.962|312.741|341.401|377.107|
+|0|128|52.891|52.250|52.655|56.209|60.781|
+|0|1024|343.683|323.313|313.087|341.508|376.996|
+
+At T1024 for layer 0 the latest X worker reached the
+penultimate readout barrier at 12,564 cycles with pulls and
+11,400 with eight producer sends. Latest state-worker arrival
+rose from 9,198 to 10,973 cycles. Sending more then delayed
+the state worker. The isolated eight-send gain projects to
+22.52 ms at 32,768. This is `CASCADE_SCAN_RELEASE=11` (probe
+case 15). It remains opt-in. The merged qualification uses
+release 8. Retesting a later candidate would require checking
+T256/T512, packed and regular prompts, dynamic counts, long
+cached replay and served measurements. Allow 0.15 h of active
+work plus device time for those comparisons before evaluation.
