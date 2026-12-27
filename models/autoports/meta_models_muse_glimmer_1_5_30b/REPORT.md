@@ -1,4 +1,4 @@
-**Status:** current item: short prompts share a prefill chunk (first token at 2 to 16 users), then build b13 with it | started: 2026-12-27T02:26Z | next: all short checks, the gated evals, GPQA-198 and Omniscience on b13, then accuracy at 524K and the final tables | decode DRAM utilization (batch 1, 32K): 0.985 (14.31 ms, HiFi3)
+**Status:** current item: attention of a request's rows as one tile, its K, V read once for all of them (speculation at 131K and 1M) | started: 2026-12-27T03:05Z | next: build b14 with it, all short checks, the gated evals, GPQA-198 and Omniscience on b14, then accuracy at 524K and the final tables | decode DRAM utilization (batch 1, 32K): 0.985 (14.31 ms, HiFi3)
 
 # Muse-Glimmer-1.5-30B on QB2 (1×4 Blackhole)
 ## Gates
