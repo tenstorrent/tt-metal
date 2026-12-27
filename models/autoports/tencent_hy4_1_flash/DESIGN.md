@@ -351,6 +351,21 @@ At 4,096, 131,072 and 1,048,576, one load each, spread: 0.065, 0.098 and 0.098; 
 **The short soak failed (1227_145733, d5bdf59038f, 16:19Z): slot 2 of the one-user program has 14 different tokens in its first 256.** Everything else passed: no token differed between runs in 7,114 steps of 16 users and 897 of one, logits behind 6 whole prompts are finite, and in the 16-user program the 16 slots have 28 to 114 different tokens, slot 2 (the same prompt, 300 tokens) 30. Other one-user slots did not reach 256 tokens and were not counted.
 Loop of the text or broken state: tests/test_loop.py, rule before its run. It reads the soak's prompts the same way and takes 256 tokens behind each, by both programs, greedy and at T = 1. The slot's greedy reply is then put through the fp32 reference. It is the text's own loop if all logits are finite and fp32 || boards has KL of at most 0.020 and top-1 of at least 95 % on that reply. Then the soak decodes all slots at T = 1, if every slot has at least 20 different tokens there in both programs.
 
+**Result: no defect in the soak's state; the soak samples now.** The short soak stays listed as failed, with this reason:
+
+| test_loop, slot 2, greedy | begins | different in 256, one user / 16 users |
+|---|---|---|
+| the soak's build d5bdf59038f (1227_170309) | one user 26089, 13809, ..; 16 users 2122, 565, .. | 14 / 30 |
+| with prefill's item 8, 3e0ba5e9657 (1227_165308) | both 2122, 565, .. | 30 / 30 |
+
+- A freshly read prompt on the soak's build gives the soak's reply, its first 12 tokens and the 14 different ones. By the soak's seed its first one-user stretch of slot 2 ran straight behind the fresh prompt, so nothing was left over from other stretches.
+- The two builds differ in the order in which prefill adds the experts' sums (chunks of 512 and 2,048). On the soak's build the first choice is a near tie (26089 at 14.43, 2122 at 14.39); with item 8 it is 14.02 against 14.68. 26089 leads straight into a cycle of 14 tokens.
+- fp32 on the reply of the item 8 build, slot 2: KL 0.0070, top-1 98.8 % greedy; 0.0037 and 99.2 % at T = 1. The soak's own reply: see below.
+- At T = 1 every slot has at least 36 different tokens in both programs on both builds; all logits of the one-user steps are finite.
+
+**The soak's form from f9296ff232a on:** all slots sampled at T = 1 with a seed each, the limit of 20 unchanged. Before the first stretch every slot gives 32 tokens by either program behind freshly read prompts, and every later stretch has to begin with them: until then the soak took its first stretch as the reference and could not see a state that was wrong from the start. On a stand-in backend with such a fault planted the new form fails and the old one passes.
+Greedy decoding is no longer in the soak. It is covered by tests/test_step16.py state (16 users' 4,096 greedy tokens repeated behind other steps, three users against the one-user program, 1227_162224) and on the server by serve/checks/determinism.py (half of its requests), stress.py and repeat_busy.py. None of these runs greedily for 30 minutes.
+
 ### Not done: 8-bit routed experts in a few layers (on paper, 14:21Z; decided by the coordinator)
 Asked because own_131k_b misses its top-1 bar by one position and the 4-bit experts make most of the formats' KL. The 16-user and prefill columns come from the agents of those programs.
 
