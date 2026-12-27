@@ -1062,3 +1062,43 @@ intended 409,600 nonpositive values. No edge comparison or
 production timing ran before this repair. Device 7.00 s
 (0.002 h) after 0.281 h queued. Diagnosis and host check
 00:08:49–00:09:10 UTC, about 0.006 h vs 0.02 h.
+
+### Production full-DST decision
+
+`20261227-001354-12aea6fffbf` exercised the actual candidate via
+`test_attention --fused-pair --layers 5 12 19 26 33 42 --tokens 32
+--batch 16 --every-row --positions 0 127 128 4096 12287 12288 32768
+--extra-cases 1,1048575 --profile 0 4096 32768 131072 1048576 --reps 3`.
+Times are entire attention layers including the two projections.
+The final column multiplies the per-layer saving relative to the
+midpoint of controls by six. A negative means a slowdown.
+
+| Batch | Prior KV | Original µs | Full DST µs | Repeat original µs | Six-layer saving µs |
+|---|---:|---:|---:|---:|---:|
+| 1 | 0 | 72.052 | 71.760 | 70.990 | −1.434 |
+| 1 | 4096 | 83.039 | 82.376 | 82.629 | 2.748 |
+| 1 | 32768 | 129.270 | 124.892 | 128.868 | 25.062 |
+| 1 | 131072 | 245.427 | 235.011 | 246.015 | 64.260 |
+| 1 | 1048576 | 1359.981 | 1289.134 | 1356.635 | 415.044 |
+| 16 | 0 | 120.053 | 118.308 | 119.335 | 8.316 |
+| 16 | 4096 | 224.177 | 210.232 | 225.022 | 86.205 |
+| 16 | 32768 | 793.001 | 739.158 | 788.505 | 309.570 |
+| 16 | 131072 | 2619.096 | 2507.698 | 2613.250 | 650.850 |
+| 16 | 1048576 | 19568.839 | 18726.219 | 19484.901 | 4803.906 |
+
+Measured 32K layer gains 4.177 and 51.595 µs vs forecast 3.38
+and 51.27. Both control comparisons passed bitwise. All 192 golden
+rows and the synthetic cases passed their FP32 checks. Each of the
+21 B16 packs matched solo on every row. A further
+`test_attention_batch --sdpa 127 4096 32768 --mixed --reps 4`
+matched all 60 synthetic rows and all ten groups of packed or
+sparse requests with positions at KV page and worker-count
+transitions. B6 at 4096/32768/131072 took 120.445/336.460/1024.087
+µs. The six-user Pro workloads ran in 532.837/699.782/912.100 µs.
+No additional L1 circular buffers. Use full DST by default and
+`CASCADE_FUSED_GQA=0` for the original. This changes only the
+ATTENTION layer. No exponent or tree order changed.
+
+Device time 00:13:54–00:18:03 UTC, 0.069 h after 0.085 h queued.
+Analysis and selection 00:16:52–00:18:39 UTC (0.030 h including
+waiting for the remaining sparse cases, 0.03 h estimated).

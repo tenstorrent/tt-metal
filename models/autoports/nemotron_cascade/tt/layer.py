@@ -727,7 +727,7 @@ def run(
             defines.append(("PUSH_WAVE", "1"))
         if pair_shared:
             defines.append(("PAIR_SHARED", "1"))
-    full_gqa = mode == "ATTENTION" and os.getenv("CASCADE_FUSED_GQA", "0") == "1"
+    full_gqa = mode == "ATTENTION" and os.getenv("CASCADE_FUSED_GQA", "1") == "1"
     if full_gqa:
         defines.append(("CASCADE_FUSED_GQA", "1"))
     if mode == "ATTENTION":
