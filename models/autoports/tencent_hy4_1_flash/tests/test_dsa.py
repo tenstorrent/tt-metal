@@ -8,14 +8,14 @@ garbage before. Token keys of an unfinished group exist only for the last positi
 its four tokens in the list (2047 alone is a run of its own). Checks: the scores, the chosen groups against an exact choice from the device's own scores (equal scores:
 lower id), the output per head against fp64 on that choice, attn_heads against the golden, the new rows in DRAM.
 
-  python tests/test_dsa.py <layer> choice [DEFINE,DEFINE] [sizes]
+  python tests/test_dsa.py <layer> choice [DEFINE,DEFINE/DEFINE...] [sizes]
 The last token of contexts of 4,096 to 1,048,576 tokens, each with five kinds of keys: usual; equal (5 different scores); above and below (all scores outside the first window of the search, -16 to 16); gap (exactly
-511 groups far above the rest). The defines go to d_b.cpp, with DSA_COUNT: over all cases every path of the choice must have been taken. Scores beyond 16 may be off by 0.05 / 16 of their size."""
-import faulthandler, functools, os, re, sys, threading
+511 groups far above the rest). The defines go to d_b.cpp, builds by /, an empty one is today's, all compared bit for bit with the first; with DSA_COUNT: over all cases every path of the choice must have been taken. Scores beyond 16 may be off by 0.05 / 16 of their size."""
+import faulthandler, functools, os, re, sys, threading, zlib
 import numpy as np, torch, ttnn
 from ttnn._experimental.reload import read_core_l1
 from models.autoports.tencent_hy4_1_flash.ref.goldens import Golden
-from models.autoports.tencent_hy4_1_flash.ref.hy_ref import Checkpoint, load_cfg, rope_tables
+from models.autoports.tencent_hy4_1_flash.ref.hy_ref import Checkpoint, apply_rope, load_cfg, rope_tables
 from models.autoports.tencent_hy4_1_flash.tools.probes.common import crs, mesh, noc
 from models.autoports.tencent_hy4_1_flash.tt.cores import w_cores
 
@@ -109,6 +109,8 @@ def inputs(layer, what, positions):
     kv[:, :720] = raw.numpy()
     iq = (qr @ w("compressed_indexer.query_projection.weight").T).numpy()  # [n, 2048] before the rotation
     cs = lambda q: [t.numpy() for t in rope_tables(torch.from_numpy(np.asarray(q)), c.rope, c.theta_dsa)]
+    if T > T0:  # the rows the tested tokens will write: the source's latent, and its key rotated for the place where the token stands now, not for the source's
+        lat[pos], kr[pos] = st("latent")[src].numpy(), apply_rope(raw[:, 512:576], *[torch.from_numpy(t) for t in cs(pos)]).numpy()
     q = st("q")[torch.from_numpy(src)].numpy()
     # the unfinished groups' token keys: the tokens before the tested ones (one group at a time per slot, so only for the last of them)
     part = None
@@ -161,22 +163,29 @@ def keys_of(G, kind):
 PATHS = ("second window", "equal scores", "above", "below", "whole bucket", "candidates", "batch passed over", "batch looked at", "full batch counted", "batch with places without a group", "candidates sent first")
 
 
-def choice(layer, defs, sizes):
+def choice(layer, builds, sizes):
+    """builds: lists of defines; the first one is what the others have to equal in every bit"""
     todo = [(n, inputs(layer, str(n), [n - 1])) for n in sizes]  # before the boards are opened
-    fail, seen = [], np.zeros(len(PATHS), np.int64)
+    fail, seen = [], [np.zeros(len(PATHS), np.int64) for _ in builds]
     with mesh("FABRIC_1D_RING") as m:
         for n, G in todo:
-            usual = dict(G)
             for kind in ("usual", "equal", "above", "below", "gap"):
-                print(f"RES --- {n} tokens, keys {kind}")
-                m.clear_program_cache()  # the next case may differ in buffers only
-                bad, k = case(m, layer, [n - 1], dict(G, key=keys_of(usual, kind), kind=kind), defs + ["DSA_COUNT"])
-                seen += k
-                fail += [f"{n} {kind}: {b}" for b in bad]
-                print("RES", "FAIL" if bad else "ok", "; ".join(f"{p} {v}" for p, v in zip(PATHS, k)))
-    need = [i for i, p in enumerate(PATHS) if (i < 6 or "DSA_FAST" in defs or i == 10) and (i != 10 or "DSA_LISTS" in defs)]
-    fail += [f"path never taken: {PATHS[i]}" for i in need if not seen[i]]
-    print("RES paths over all cases:", "; ".join(f"{p} {v}" for p, v in zip(PATHS, seen)))
+                g, want = dict(G, key=keys_of(G, kind), kind=kind) | {"own key": G["key"][-1]}, None
+                for defs, s in zip(builds, seen):
+                    name = f"{n} {kind} {'+'.join(defs) or 'today'}"
+                    print(f"RES --- {name}")
+                    m.clear_program_cache()  # the next case may differ in buffers only
+                    bad, k, bits = case(m, layer, [n - 1], g, defs + ["DSA_COUNT"])
+                    s += k
+                    want = want or bits
+                    bad += ["not the bits of the first build"] * (bits != want)
+                    fail += [f"{name}: {b}" for b in bad]
+                    print("RES", "FAIL" if bad else "ok", "; ".join(f"{p} {v}" for p, v in zip(PATHS, k)))
+    for defs, s in zip(builds, seen):
+        name = "+".join(defs) or "today"
+        need = [i for i, p in enumerate(PATHS) if (i < 6 or "DSA_FAST" in defs or i == 10) and (i != 10 or "DSA_LISTS" in defs)]
+        fail += [f"{name}: path never taken: {PATHS[i]}" for i in need if not s[i]]
+        print(f"RES paths over all cases, {name}:", "; ".join(f"{p} {v}" for p, v in zip(PATHS, s)))
     print("RES", f"FAIL {fail}" if fail else "PASS")
     sys.exit(bool(fail))
 
@@ -184,7 +193,7 @@ def choice(layer, defs, sizes):
 def main():
     torch.set_num_threads(8)
     if sys.argv[2:3] == ["choice"]:
-        return choice(int(sys.argv[1]), [d for d in "".join(sys.argv[3:4]).split(",") if d], [int(v) for v in sys.argv[4].split(",")] if len(sys.argv) > 4 else [4096, 32768, 131072, 1048576])
+        return choice(int(sys.argv[1]), [[d for d in b.split(",") if d] for b in (sys.argv[3] if len(sys.argv) > 3 else "").split("/")], [int(v) for v in sys.argv[4].split(",")] if len(sys.argv) > 4 else [4096, 32768, 131072, 1048576])
     layer, what = int(sys.argv[1]), sys.argv[2] if len(sys.argv) > 2 else "mixed4k"
     size = int(what) if what.isdigit() else len(Golden(what).tokens)
     positions = [int(x) for x in sys.argv[3].split(",")] if len(sys.argv) > 3 else None
@@ -193,7 +202,7 @@ def main():
         positions = sorted(set(positions))
     G = inputs(layer, what, positions)
     with mesh("FABRIC_1D_RING") as m:
-        fail, _ = case(m, layer, positions, G)
+        fail, *_ = case(m, layer, positions, G)
     sys.exit(bool(fail))
 
 
@@ -410,13 +419,12 @@ def check(G, layer, N, pos, T, pt, keyq, kg, rg, lg, after, lat_pages, good, kaf
         tok = (sel[:, None] * 4 + np.arange(4)).reshape(-1)
         tok = tok[tok <= q_]
         L, R = G["lat"][tok].astype(np.float64), G["kr"][tok].astype(np.float64)
-        if T > 4096:  # the new token's row is the source token's
-            L[tok == q_], R[tok == q_] = f32(good[i][:512]), f32(good[i][512:])
         S = (G["qv"][i] @ L.T + G["q"][i][:, 192:].astype(np.float64) @ R.T) / 16
         E = np.exp(S)
         w = E @ L / (E.sum(1) + np.exp(G["sink"]))[:, None]
         rel = np.linalg.norm(o[i] - w, axis=1) / np.linalg.norm(w, axis=1)
-        line = f"RES pos {q_:7d}: o per head, error median {np.median(rel):.1e} max {rel.max():.1e}"
+        h, parts = int(rel.argmax()), np.linalg.norm(E @ np.abs(L), axis=1) / (E.sum(1) + np.exp(G["sink"]))
+        line = f"RES pos {q_:7d}: o per head, error median {np.median(rel):.1e} max {rel.max():.1e} (head {h}: absolute {np.linalg.norm(o[i][h] - w[h]):.1e}, o {np.linalg.norm(w[h]):.2f}, of |parts| {parts[h]:.2f})"
         if G["heads"] is not None:
             v = np.einsum("hl,hvl->hv", o[i], G["kvb"][:, 192:])
             r = np.linalg.norm(v - G["heads"][i]) / np.linalg.norm(G["heads"][i])
@@ -430,8 +438,7 @@ def check(G, layer, N, pos, T, pt, keyq, kg, rg, lg, after, lat_pages, good, kaf
         page = int(pt[pos[i] // 256]) * 16 + (g // 4) % 16
         r = after[g % 4][page].copy().view(np.uint16).reshape(36, 4, 16)[:, pos[i] % 4].reshape(-1)
         d = np.abs(f32(r) - f32(good[i]))
-        if T == 4096 or T < 4096:
-            bad += int((d > 2e-2 * np.abs(f32(good[i])) + 2e-2).sum())
+        bad += int((d > 2e-2 * np.abs(f32(good[i])) + 2e-2).sum())
         lat_pages[g % 4][page].view(np.uint16).reshape(36, 4, 16)[:, pos[i] % 4] = r.reshape(36, 16)
     other = sum(int((after[c] != lat_pages[c]).sum()) for c in range(4))
     print(f"RES new rows: {bad} values off, {other} other words of the pool changed")
@@ -443,7 +450,7 @@ def check(G, layer, N, pos, T, pt, keyq, kg, rg, lg, after, lat_pages, good, kaf
         k = own // 4 % 16
         m, ex = pg[:, 32:].reshape(4, 2, 16, 16)[:, :, k], pg[:, :32].reshape(4, 2, 16)[:, :, k]
         v = (np.where(m >> 7, -1.0, 1.0) * (m & 127) * np.exp2(ex.astype(np.float64) - 133)[..., None]).reshape(-1)
-        w = G["key"][own].astype(np.float64)
+        w = G.get("own key", G["key"][own]).astype(np.float64)  # the kernel pools it from the tokens, whatever keys the case has put in DRAM
         e = np.linalg.norm(v - w) / np.linalg.norm(w)
         was = key_pages[c][pt[pos[-1] // 256]].copy().view(np.uint8).reshape(4, 544)
         was[:, 32:].reshape(4, 2, 16, 16)[:, :, k], was[:, :32].reshape(4, 2, 16)[:, :, k] = m, ex
@@ -470,7 +477,9 @@ def check(G, layer, N, pos, T, pt, keyq, kg, rg, lg, after, lat_pages, good, kaf
                     v = (v - t0[0, i]) / 1350
                     print(f"RES   {who} {n:24s} {v.min():7.2f} {np.median(v):7.2f} {v.max():7.2f}")
     print("RES", "FAIL " + str(sorted(set(fail))) if fail else "PASS")
-    return fail, kg[:, :, PATHS_AT // 4 :][:, :, : len(PATHS)].astype(np.int64).sum((0, 1))
+    bits = zlib.crc32(np.ascontiguousarray(keep[..., :1088])), zlib.crc32(np.stack(after)), zlib.crc32(np.stack(kafter)), zlib.crc32(np.array(sorted(got)))
+    print("RES checksums: sums and divisors of o %08x, latents in DRAM %08x, keys %08x, chosen groups %08x" % bits)
+    return fail, kg[:, :, PATHS_AT // 4 :][:, :, : len(PATHS)].astype(np.int64).sum((0, 1)), bits
 
 
 if __name__ == "__main__":
