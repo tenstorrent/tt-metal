@@ -8,7 +8,7 @@ import math
 import statistics
 from pathlib import Path
 
-from .roofline import DRAM, SPEC, decode, prefill
+from .roofline import DRAM, SPEC, decode, prefill, split_work
 from .stages import read, stages
 
 
@@ -88,6 +88,7 @@ def measurements(log, *, complete):
             raise ValueError(f"Unexpected duplicate timing at {key}")
         traced.setdefault(key, event)
     rows = []
+    expanded = []
     for length in SPEC["prefill_lengths"]:
         if not complete and length not in regular:
             continue
@@ -102,6 +103,12 @@ def measurements(log, *, complete):
                 assert math.isclose(prompt["fpu_seconds"], floor)
                 assert traced[length, 0, 1]["measured_chunks"] * 1024 == length
         seconds = prompt["seconds"]
+        if "precision" in config["storage"]:
+            count = sum(split_work(length, config["storage"]["precision"]).values())
+            split_seconds = count * 64 / (110 * mhz * 1e6)
+            expanded.append(
+                (length, count, f"{split_seconds:.6f}", f"{split_seconds-floor:.6f}", f"{split_seconds/seconds:.2%}")
+            )
         method = "single head" if length == 128 or length in whole else "head per chunk"
         rows.append(
             (
@@ -115,6 +122,11 @@ def measurements(log, *, complete):
             )
         )
     table(["Tokens", "Projection", "FPU s", "Elapsed s", "Gap s", "Tokens/s", "FPU utilization"], rows)
+    if expanded:
+        print(
+            "\nThe useful FPU figures above exclude correction products. Including those products gives the following costs before packing and scheduling losses.\n"
+        )
+        table(["Tokens", "Tile products", "FPU s with splits", "Extra s", "FPU incl. splits"], expanded)
     readouts = [e for e in events if "readout_length" in e]
     if readouts:
         rows = []

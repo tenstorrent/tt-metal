@@ -18,6 +18,17 @@ TOP = 6
 DRAM = 512e9
 
 
+def check_precision(data):
+    if not isinstance(data, dict) or set(data) != {"history", "attention", "experts", "gate_input", "gate_weights"}:
+        raise ValueError("Incomplete precision descriptor")
+    if not all(type(n) is int for n in data.values()) or not (
+        0 <= data["history"] <= MAMBA
+        and 0 <= data["attention"] <= 4
+        and 0 <= data["gate_weights"] <= data["experts"] <= data["gate_input"] <= MOE
+    ):
+        raise ValueError("Invalid precision descriptor")
+
+
 def observed_storage(snapshot):
     """Read the storage formats of the actual tensors loaded by the server."""
     marker = b"Cascade projection tiles "
@@ -26,6 +37,10 @@ def observed_storage(snapshot):
             if marker not in line:
                 continue
             data, _ = json.JSONDecoder().raw_decode(line.split(marker, 1)[1].decode())
+            precision = {}
+            if "precision" in data:
+                check_precision(data["precision"])
+                precision["precision"] = data.pop("precision")
             if set(data) != {"up_tile", "down_tile", "head_tile"} or data["head_tile"] not in (1088, 1148, 2048):
                 raise ValueError("Invalid projection storage record")
             for key in ("up_tile", "down_tile"):
@@ -33,7 +48,7 @@ def observed_storage(snapshot):
                 sizes = [value] * MOE if isinstance(value, int) else value
                 if len(sizes) != MOE or any(size not in (1088, 2048) for size in sizes):
                     raise ValueError(f"Invalid expert tile sizes in {key}")
-            return data
+            return {**data, **precision}
     raise ValueError(f"Missing projection tile record in {snapshot}")
 
 
@@ -49,7 +64,12 @@ def expert_bytes(unions, up_tile, down_tile, *, down_unions=None):
     return cost(up_tile, unions) + cost(down_tile, unions if down_unions is None else down_unions)
 
 
-def decode(batch, context, unions, *, head_tile=2048, up_tile=2048, down_tile=2048):
+def decode(batch, context, unions, *, head_tile=2048, up_tile=2048, down_tile=2048, precision=None):
+    history = paired = 0
+    if precision is not None:
+        check_precision(precision)
+        history = precision["history"]
+        paired = precision["gate_weights"]
     if len(unions) != MOE or any(not TOP <= u <= min(128, TOP * batch) for u in unions):
         raise ValueError("Expected one observed expert union per MoE layer")
     return {
@@ -57,12 +77,12 @@ def decode(batch, context, unions, *, head_tile=2048, up_tile=2048, down_tile=20
         "rms": (MAMBA + ATTN + MOE + 1) * D * 2,
         "M in": MAMBA * 2592 * D * 2,
         "M parameters": MAMBA * (48 * 7 * 32 * 2 + 2 * 1024 * 4),
-        "M state": MAMBA * batch * (1024 * 128 * 4 + 1536 * 3 * 2),
+        "M state": MAMBA * batch * (1024 * 128 * 4 + 1536 * 3 * 2) + history * batch * 1536 * 3 * 2,
         "M out": MAMBA * 1024 * D * 2,
         "QKV": ATTN * 1280 * D * 2,
         "KV": ATTN * batch * context * 128 * 2 * 2,
         "O": ATTN * 1024 * D * 2,
-        "router": MOE * (128 * D * 2 + 128 * 4),
+        "router": MOE * (128 * D * 2 + 128 * 4) + paired * 128 * D * 2,
         "shared": expert_bytes([SHARED] * MOE, up_tile, down_tile),
         "routed": expert_bytes(unions, up_tile, down_tile),
         "head": (V // 4 // 32) * (D // 32) * head_tile,
@@ -83,6 +103,28 @@ def prefill(length, start=0):
         "experts": MOE * rows * (TOP + SHARED) * 2 * 84 * (HIDDEN // 32),
         "head": 84 * (V // 4 // 32),
     }
+
+
+def split_work(length, precision, start=0):
+    """Tile count with numerical corrections, before packing and scheduling losses.
+
+    The primary utilization keeps the model's useful multiplies. This
+    companion cost adds the FP32 approximations explicitly so running
+    redundant products cannot improve the primary FPU utilization.
+    """
+    values = prefill(length, start)
+    check_precision(precision)
+    rows = (length + 31) // 32
+    m = precision["history"]
+    values["M"] += m * rows * 84 * (81 + 32)
+    values["SSD"] += 3 * m * rows * (16 * 4 + 32 * (1 + 4 + 4))
+    a = precision["attention"]
+    values["QKV+O"] += ATTN * rows * 84 * (40 * (a >= 1) + 32 * (a >= 2))
+    if a >= 3:
+        values["QK+PV"] += values["QK+PV"] // 2
+    values["experts"] += precision["experts"] * rows * (TOP + SHARED) * 2 * 84 * (HIDDEN // 32)
+    values["router"] += (precision["gate_input"] + 2 * precision["gate_weights"]) * rows * 84 * 4
+    return values
 
 
 def main():

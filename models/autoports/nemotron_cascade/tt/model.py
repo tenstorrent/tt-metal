@@ -92,7 +92,21 @@ def weight_tiles(m):
         sizes = [size(pair[index]) for pair in pairs]
         return sizes[0] if len(set(sizes)) == 1 else sizes
 
-    return dict(head_tile=head_bytes, up_tile=tile(0), down_tile=tile(1))
+    record = dict(head_tile=head_bytes, up_tile=tile(0), down_tile=tile(1))
+    # Record the physical history width and count each pair of gate
+    # matrices once. Activation splits change work but not weight bytes.
+    experts = [l for l in m.layers if l["mode"] == "MOE"]
+    wide = sum(bool(l.get("wide_expert")) for l in experts)
+    precise = dict(
+        history=sum(l["mode"] == "MAMBA" and l["aux"][2].dtype == ttnn.float32 for l in m.layers),
+        attention=attention.projection_mode(),
+        experts=wide,
+        gate_input=len(experts) if os.getenv("CASCADE_ROUTER_LO", "0") == "1" else wide,
+        gate_weights=sum(l["up"].shape[-2] == 5376 for l in experts),
+    )
+    if any(precise.values()):
+        record["precision"] = precise
+    return record
 
 
 class Model:
