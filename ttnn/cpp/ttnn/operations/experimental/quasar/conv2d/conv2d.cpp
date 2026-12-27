@@ -838,9 +838,9 @@ Result conv2d_L1(
     // NOTE: this is Quasar-only (experimental/quasar/conv2d tree); the shared conv2d_utils / prepare_conv2d_weights
     // decisions are left untouched, so non-Quasar convs (which set full_inner_dim=true on height-sharded layers,
     // e.g. resnet50) are unaffected.
-    // Max full-K (tiles) the no-spill/split path packs into ONE K-block. Below this force_conv_no_spill fires
-    // and sets act_block_w = full_K; ABOVE it the split does NOT engage its act_block_w=full_K override, so if
-    // full_inner_dim is still requested the split runs with act_block_w = window-row while the reader gathers
+    // Max full-K (tiles) the no-spill path packs into ONE K-block. Below this force_conv_no_spill fires
+    // and sets act_block_w = full_K; ABOVE it the act_block_w=full_K override is not applied, so if
+    // full_inner_dim is still requested the conv runs with act_block_w = window-row while the reader gathers
     // full_K -> ACT-CB overrun / tilize starvation hang (test_quasar_gap_deep_k_over_32, hangs on WH+Quasar at
     // tilize block 1). Raised 32 -> 64 to cover deeper 3x3 convs (in_channels 128, K=36 tiles). force_conv_no_spill
     // still caps act_block_h for the uint16 DFB ring; very deep convs (K > 64) remain a gap (need K-spill or more
@@ -904,7 +904,7 @@ Result conv2d_L1(
     // - Symptom: the pack thread's reserve_back on act_tilized never succeeds, the math thread stalls behind
     //   it and faults with MEM_READ_NO_RESPONSE (0x19). Only small grids such as 1x3 hit it; ttsim's larger
     //   grid gives each core few enough rows to stay under the limit.
-    // - Why not gated on the split / no-spill path: that gate left the fused (default) conv uncapped, which is
+    // - Why not gated on the no-spill path: that gate left the Quasar (K-sliced) conv uncapped, which is
     //   the case that overflows.
     if (force_conv_no_spill || (arch_is_quasar && height_sharded_conv && !mm_conv && !conv_is_1d_depthwise)) {
         // The no-spill path grows act_block_w from one filter row to the full K (filter_h*filter_w*Cin).
@@ -947,7 +947,7 @@ Result conv2d_L1(
         // -> M-tiles >= 4 come out wrong (test_quasar_gap_large_m_reader_gather: PCC by M-quarter 0.5,0,0.5,0;
         // per_core_M=16 tiles on Quasar's 2-core shard exposes it; WH shards over more cores so per_core_M stays
         // small). Cap act_block_h <= 4 tiles regardless of the override so every gather stays in the validated
-        // range (more, smaller height blocks, gathered separately). This makes the split robust for large
+        // range (more, smaller height blocks, gathered separately). This keeps the conv correct for large
         // per_core_M WITHOUT per-conv act_block_h_override (needed for the uniform model wiring). Remove once
         // the reader-indices / read_activation_data path handles > 4 M-tiles per gather.
         constexpr uint32_t kQuasarReaderMaxActBlockHTiles = 4;

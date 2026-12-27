@@ -101,7 +101,7 @@ def test_quasar_layer3_module1_downsample_hs_split(mesh_device):
     )
 
     tt_out = ttnn.to_torch(ttnn.from_device(out))
-    # The split route must keep all 1024 output channels (the N-halving bug drops half).
+    # The conv must keep all 1024 output channels (the N-halving bug drops half).
     assert tt_out.shape[-1] >= out_ch, f"downsample dropped channels: got last-dim {tt_out.shape[-1]}, want >= {out_ch}"
     tt_out = tt_out.reshape(batch, oh, ow, tt_out.shape[-1])[:, :, :, :out_ch]
     tt_out = torch.permute(tt_out, (0, 3, 1, 2))  # NHWC -> NCHW
