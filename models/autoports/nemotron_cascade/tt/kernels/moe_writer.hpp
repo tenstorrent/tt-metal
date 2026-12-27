@@ -21,6 +21,15 @@ inline int32_t q24(uint32_t bits) {
 
 inline uint32_t encode_route_weight(uint32_t q16) {
 #ifdef WIDE_EXPERT
+#ifdef ROUTE_FINE
+    // Negative normals 8080..fe80 encode Q15 below 63/64.
+    // Positive normals retain the Q13 tail including 3f80 for
+    // shared experts. The routed multiplier is bounded by 2.5.
+    if (q16 < 64512u) {
+        return 0x8080u + ((q16 + 1u) >> 1);
+    }
+    q16 = q16 > 163840u ? 163840u : q16;
+#endif
     // Encode a positive Q13 multiplier in 16 bits. The bias keeps the
     // whole range [0, 2.5] normal in BF16 storage and maps unity to
     // 0x3f80 as in the shared slices.
@@ -30,13 +39,24 @@ inline uint32_t encode_route_weight(uint32_t q16) {
 #endif
 }
 
+inline uint32_t routed_multiplier(uint32_t value, uint32_t denominator) {
+#ifdef ROUTE_FINE
+    // Use the floor of the quotient. The Q15/Q13 encoder performs
+    // the only rounding, avoiding double-rounding on half steps.
+    constexpr uint32_t bias = 0;
+#else
+    const uint32_t bias = denominator / 2;
+#endif
+    return encode_route_weight(denominator ? (value * 160u + bias) / denominator : 0);
+}
+
 #if GATE_PUBLISH & 2
 // The reader needs only the first eight words. Instead of waiting for
 // the merge worker to do all six divisions, each column scales its
 // gate while the reader is fetching the routed projection.
 inline uint32_t scale_gate(const volatile tt_l1_ptr uint32_t* route, uint32_t e) {
     const auto denominator = route[14];
-    return encode_route_weight(denominator ? (route[8 + e] * 160u + denominator / 2) / denominator : 0);
+    return routed_multiplier(route[8 + e], denominator);
 }
 #endif
 
@@ -84,7 +104,7 @@ inline void select_experts(uint32_t row, uint32_t scores, uint32_t bias, uint32_
 #if GATE_PUBLISH & 2
         routes[8 + i] = vals[i];
 #else
-        routes[8 + i] = encode_route_weight(denominator ? (vals[i] * 160u + denominator / 2) / denominator : 0);
+        routes[8 + i] = routed_multiplier(vals[i], denominator);
 #endif
     }
 #ifndef ROUTE_UNION

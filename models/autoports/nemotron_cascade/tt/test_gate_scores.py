@@ -45,7 +45,11 @@ def check(mesh, weights, source, index):
         if lo == 2:
             layer["up"] = upload(mesh, gate_planes(w.T))
             faces = norm.unflatten(-1, (-1, 8))
-            step = torch.exp2(torch.frexp(faces.abs().amax(-1, keepdim=True))[1].float() - 6)
+            step = torch.exp2(
+                torch.frexp(faces.abs().amax(-1, keepdim=True))[1].float()
+                - 1
+                - int(os.getenv("CASCADE_GATE_BITS", "5"))
+            )
             hi = ((faces / step).round() * step).flatten(-2)
         for trace in (record, selections):
             run(

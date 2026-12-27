@@ -21,7 +21,13 @@ inline void unpack_route_weight() {
         // Offset 8064 puts a shared weight of one at code 0x3f80.
         // Unassigned rows use code 0 and also decode to zero.
         const sfpi::vFloat raw = sfpi::as<sfpi::vFloat>(code | 0x4b000000u);
-        sfpi::dst_reg[0] = sfpi::max(raw - 8396672.f, 0.f) * (1.f / 8192.f);
+        sfpi::vFloat weight = sfpi::max(raw - 8396672.f, 0.f) * (1.f / 8192.f);
+#ifdef ROUTE_FINE
+        // Sign is part of the code. raw represents 2^23 + code.
+        v_if(raw >= 8421376.f) { weight = (raw - 8421504.f) * (1.f / 32768.f); }
+        v_endif;
+#endif
+        sfpi::dst_reg[0] = weight;
         sfpi::dst_reg++;
     }
 }
