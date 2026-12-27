@@ -320,8 +320,8 @@ exchange. Bounds at 2048: boundary beside both shuffles 7.3 ms, the parts beside
   control (2,304 tokens alone) agrees on all 2,048 positions, KL at most 2.7e-8. So the reference is used. No second fp32 run covers the 640 scored positions near 131,072.
 - Not a defect: `tests/test_spec_far.py ties edge rounds` ended with rc 124 at its 500 s limit (1226_212811_spec, 22:58Z) and was taken for a stop. The kernel cache shows prefill kernels compiled for the first time until
   22:57:31, so the tests had about 30 s, too few for the last case. The same order again, with that case four times (1226_231535_spec): PASS; rows on both sides of 2,048 in one batch and 400 tokens by rounds across it the
-  same as single rows, every list 512 groups also with more than 128 equal scores (a count "instead of 512" in the first log was the test's mistake), no wait gave up. No soak has crossed 2,048 by rounds yet; the next one
-  counts the crossings and fails at 0.
+  same as single rows, every list 512 groups also with more than 128 equal scores (a count "instead of 512" in the first log was the test's mistake), no wait gave up. With a page table that grows block by block, as the server
+  writes it, 700 tokens by rounds from 1,792 are those of single rows too (1226_213338_spec). No soak has crossed 2,048 by rounds yet; the next one counts the crossings and fails at 0.
 - Not a defect, drafter's pass: with the first search window of the scores moved (a test switch) the logits differ in 64 of 64 positions (1226_232021_spec). Both windows choose exactly: in the last sparse layer the 511 best of
   the device's own scores, 0 of 256 lists wrong in the pass and 0 of 32 in the one-user program (1226_233848_spec, 1226_233850_spec; judged on the host, one planted wrong group found in 288 of 288; the tests' own rc 1 is an
   overflow of 16-bit page numbers in the test). In the first sparse layer all 512 lists of the two runs hold the same groups, 380 in another order; the order changes last bits, and later layers then differ in about one
