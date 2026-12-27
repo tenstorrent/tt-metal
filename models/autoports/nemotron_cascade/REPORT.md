@@ -1,4 +1,4 @@
-Current item — compare single-weight expert alignment at fixed inputs | 2026-12-27T12:12:15Z | Next — test promoted grid on real histories and freeze | B1 32768 DRAM 63.02%
+Current item — measure three-bit single-weight expert grid at maximum context | 2026-12-27T12:14:32Z | Next — freeze and qualify serving defaults | B1 32768 DRAM 63.02%
 
 ## Release gates
 
@@ -22,9 +22,9 @@ QB2 host qb2-120-p04t04, Slurm allocation 312892, nodes 0–3, firmware 19.17.0.
 
 <!-- cost begin -->
 
-### Accounting through 2026-12-27 11:19:50 UTC
+### Accounting through 2026-12-27 12:14:32 UTC
 
-$1,524.7119 API-equivalent · 2,921,400,004 tokens
+$1,534.6875 API-equivalent · 2,940,441,275 tokens
 
 Elapsed hours are budget time, with concurrent work charged once. The work item is the status at the time of the usage sample. Its totals include parallel agents. Input includes cache hits and writes. A device replay may finish during a later item. The work log records estimates and measurements by experiment. This table comes from `python bringup/run_cost.py` in the checkout root.
 
@@ -365,8 +365,16 @@ Elapsed hours are budget time, with concurrent work charged once. The work item 
 | fix nanobind descriptor lifetime in worker warmup | 1784341 | 1775150 | 0 | 3858 | 1788199 | 0.9379 | 0.0122 |
 | separate inherited key errors from local projection and test corrected warmup | 20105255 | 19989276 | 0 | 36291 | 20141546 | 10.3752 | 0.3018 |
 | resolve near-tie gate projection errors | 8417254 | 8333849 | 0 | 14938 | 8432192 | 4.5983 | 0.0673 |
-| improve causal recurrent readout alignment while the gate test runs | 8865118 | 8829808 | 0 | 12023 | 8877141 | 4.2953 | 0.1420 |
-| Total (elapsed) | 2916603126 | 2894799330 | 0 | 4796878 | 2921400004 | 1524.7119 | 33.6651 |
+| improve causal recurrent readout alignment while the gate test runs | 8865118 | 8829808 | 0 | 12023 | 8877141 | 4.2953 | 0.1421 |
+| verify million-token gate correction | 874482 | 865681 | 0 | 1918 | 876400 | 0.4934 | 0.0815 |
+| bound attention history error with two FP32 cache replacements | 1643626 | 1632292 | 0 | 3596 | 1647222 | 0.8874 | 0.1620 |
+| measure gate correction and recurrent readout | 4461893 | 4447204 | 0 | 6430 | 4468323 | 2.1536 | 0.1309 |
+| test a third recurrent readout plane on device | 2408817 | 2348856 | 0 | 4493 | 2413310 | 1.5990 | 0.0600 |
+| count extra readout products and verify physical speed | 2342410 | 2331289 | 0 | 3933 | 2346343 | 1.1788 | 0.0831 |
+| compare million-token histories with three readout components | 4457409 | 4426660 | 0 | 6796 | 4464205 | 2.2885 | 0.1115 |
+| bound precision of unpaired expert projections and test full recurrence | 865466 | 862521 | 0 | 1417 | 866883 | 0.4252 | 0.2446 |
+| compare single-weight expert alignment at fixed inputs | 1955837 | 1948278 | 0 | 2748 | 1958585 | 0.9497 | 0.0380 |
+| Total (elapsed) | 2935613066 | 2913662111 | 0 | 4828209 | 2940441275 | 1534.6875 | 34.5769 |
 
 <!-- cost end -->
 
@@ -714,3 +722,4 @@ Rerun the K8 model on 16 unfiltered positions in layers 1,22,38,47. Predicted RM
 * [First 32768 positions, all six layers](reference/MAX_KEY_DRIFT.md) CPU intervention a7798234e7b used .35 h. KV replacement at all attention layers gave 339/351 .010129/.048782, 32 over .020 including nine new outliers. Reconstructed layer 42 relative error .04138→.03726. A more precise path for only the beginning of the prefix is unlikely to resolve the final distribution error.
 * Probe the expert layers without paired prompt weights. Estimate .02 h CPU and .055 h device. On L10/13/20/31, take every 113th row in the 1024-row capture, select the most frequent routed expert over those rows and probe every 23rd up-projection coordinate. Model K8 alignment as in reference/face_alignment.py. Errors in ppm with 4 high bits 85.8/112.0/96.3/130.9 and with 3 high bits 71.4/95.4/86.4/116.0. Same hardware work and storage. With two high bits 91.7/117.8/106.4/142.7. A third plane with 1 high bit then 3 gives 38.7/52.2/44.8/61.4, but adds 184,320 bytes to the largest 90-tile operand and requires another broadcast and 50% more expert products. The existing low activation already occupies 184,320 bytes of the shared TP slab. Start with three high bits on layers without paired weights. Check routes, layer errors and speed against identical input. About .013 h CPU including design.
 * c0183382287, 20261227-115028, 1287.29 s (.3576 h). Third X component alone across all prompt SSD blocks. Cold prompt plus teacher decode 963.79 s. All first logits exact at restore 1048064, control exact throughout. Matched-histories order, matches 339/338/340/338/337/340/340/341/341/341. Means .010316/.012178/.012080/.010007/.012474/.009962/.010274/.010190/.009788/.010042. Global p95 .065493/.082097/.077818/.045435/.077827/.053775/.073686/.044918/.044875/.043256. Folded-only worst bucket .11835 exceeded .085. Others below .085. All **missed** global p95. At the same early-paired decode choice as before, short-range numerical gains on L0/2 did not recover long history. Worse top-1 and mean, essentially unchanged global p95 (.045106→.045435). Keep two X planes and three W planes. Estimate .37 h full prefix trial if the single-weight expert probe identifies an improvement.
+* 102582005ec, 20261227-121156, 108.03 s (.0300 h). L10/13/20/31 at T1024, reducing unpaired activation grid bits 4→3 for the shared gate and expert operations improved matched-route errors in ppm 110.6→104.9, 176.7→167.5, 212.9→199.3, 188.8→160.8. At batch one, 133.6→111.6, 141.3→146.3, 161.7→196.5, 171.7→126.1. Two new expert set misses on 1024 rows at L20, none on the others, consistent across widths on the same rows. B1 layer times in µs 152.65→152.79, 153.32→152.86, 153.87→153.40, 152.99→153.07. T1024 in ms 5.702→5.698, 5.914→5.914, 5.917→5.912, 6.117→6.115. Ten decode replays at 9ee67950f63 to evaluate whether reducing projection error outweighs routing sensitivity. Reclaimed 54.13 GiB of regenerable BFP8_B and unclipped expert archives generated by earlier trials. No changes to checkpoints, goldens or measured outputs.
