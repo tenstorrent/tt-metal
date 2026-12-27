@@ -415,15 +415,19 @@ def test_matmul_custom_compressed_metadata_word_boundary(shape, formats):
 #             would otherwise mask
 #   boundary  each call ends on bfp2: only the end-of-call stall separates that unpack from the next
 #             call's bfp4/bfp8 format change
+#   rows      in0 of two tile-rows: every call takes its k-tiles of both rows, so the rows of a call are a
+#             whole in0 row apart in L1 and not the k-tiles of the call
 MULTI_CALL_CASES = [
-    # (id, M, K, N, per-call tiles (row-major kt_per_call x ct), rearm)
-    ("race", 1, 1024, 32, ["bfp8", "bfp4"], False),
-    ("race-m8", 8, 1024, 32, ["bfp8", "bfp4"], False),
-    ("rearm", 1, 1024, 32, ["bfp8", "bfp4"], True),
-    ("rearm-m8", 8, 1024, 32, ["bfp8", "bfp4"], True),
-    ("boundary-bfp4", 1, 2048, 32, ["bfp4", "bfp4", "bfp4", "bfp2"], False),
-    ("boundary-bfp8-m8", 8, 2048, 32, ["bfp8", "bfp8", "bfp8", "bfp2"], False),
-    ("boundary-ct2", 1, 1024, 64, ["bfp4", "bfp8", "bfp4", "bfp2"], False),
+    # (id, M, rt_dim, K, N, per-call tiles (row-major kt_per_call x ct), rearm)
+    ("race", 1, 1, 1024, 32, ["bfp8", "bfp4"], False),
+    ("race-m8", 8, 1, 1024, 32, ["bfp8", "bfp4"], False),
+    ("rearm", 1, 1, 1024, 32, ["bfp8", "bfp4"], True),
+    ("rearm-m8", 8, 1, 1024, 32, ["bfp8", "bfp4"], True),
+    ("boundary-bfp4", 1, 1, 2048, 32, ["bfp4", "bfp4", "bfp4", "bfp2"], False),
+    ("boundary-bfp8-m8", 8, 1, 2048, 32, ["bfp8", "bfp8", "bfp8", "bfp2"], False),
+    ("boundary-ct2", 1, 1, 1024, 64, ["bfp4", "bfp8", "bfp4", "bfp2"], False),
+    ("rows-m8", 8, 2, 512, 32, ["bfp8", "bfp4"], False),
+    ("rows-full-ct2", 32, 2, 256, 64, ["bfp4", "bfp8", "bfp4", "bfp2"], False),
 ]
 # Per-call weight slots are sized for the largest compressed tile (bfp8, 32x32).
 BFP8_TILE_BYTES = 1088
@@ -435,11 +439,12 @@ MULTI_CALL_PCC = 0.9995
 
 @blackhole_only
 @pytest.mark.parametrize(
-    "M,K,N,pattern,rearm",
+    "M,rt_dim,K,N,pattern,rearm",
     [pytest.param(*case[1:], id=case[0]) for case in MULTI_CALL_CASES],
 )
 def test_matmul_custom_compressed_multi_call(
     M,
+    rt_dim,
     K,
     N,
     pattern,
@@ -495,7 +500,14 @@ def test_matmul_custom_compressed_multi_call(
         encode_meta_per_call,
         pcc_threshold=MULTI_CALL_PCC,
         calls=CUSTOM_MM_CALLS(num_calls=num_calls, rearm=rearm),
+        # The kernel has a [32, 32] in0 tile in the Default layout only.
+        dest_layout=(
+            CustomMmDestLayout.Default
+            if M == DEFAULT_TILE_R_DIM
+            else CustomMmDestLayout.Dense
+        ),
         compression_case=compression_case,
+        rt_dim=rt_dim,
         is_perf=is_perf,
         perf_report=perf_report,
         run_types=run_types,

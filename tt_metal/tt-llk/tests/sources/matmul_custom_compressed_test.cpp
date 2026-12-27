@@ -28,9 +28,9 @@ constexpr std::uint32_t b_words_per_call = kt_per_call * CT_DIM * bfp8_tile_word
 constexpr std::uint32_t meta_bytes_per_call =
     ((kt_per_call * CT_DIM + COMPRESSED_META_SLOTS_PER_WORD - 1) / COMPRESSED_META_SLOTS_PER_WORD) * sizeof(std::uint32_t);
 static_assert(kt_per_call * num_calls == KT_DIM && kt_per_call % 2 == 0, "each call needs an even share of the K tiles");
-// in0 is RT_DIM tile-rows, each a pass over the weights inside one call. The split-K cases keep to one row: the
-// calls of a split accumulate into the same DEST tiles, which holds for one in0 tile-row at a time.
-static_assert(RT_DIM == 1 || num_calls == 1, "in0 tile-rows and split-K calls are not combined");
+
+// in0 is RT_DIM tile-rows of KT_DIM tiles in row-major order. A call takes kt_per_call tiles of every row, each row a
+// pass over the weights of the call, and all calls accumulate into the RT_DIM * CT_DIM output tiles.
 
 // Perf runs copy compile-time metadata locally before the profiler rendezvous.
 inline void initialize_perf_compressed_meta(const std::uint32_t meta_base)
@@ -87,7 +87,7 @@ inline void unpack_execute(
     const std::uint32_t base_address_b,
     const std::uint32_t base_address_meta,
     const std::uint32_t kt_dim,
-    const std::uint32_t tile_size_b)
+    const std::uint32_t row_stride_b)
 {
     if constexpr (RT_DIM == 1)
     {
@@ -95,7 +95,7 @@ inline void unpack_execute(
     }
     else
     {
-        _llk_unpack_AB_compressed_custom_mm_<full_in0>(base_address_a, base_address_b, base_address_meta, kt_dim, CT_DIM, RT_DIM, tile_size_b);
+        _llk_unpack_AB_compressed_custom_mm_<full_in0>(base_address_a, base_address_b, base_address_meta, kt_dim, CT_DIM, RT_DIM, row_stride_b);
     }
 }
 
@@ -105,17 +105,17 @@ inline void unpack_run(
     const std::uint32_t base_address_b,
     const std::uint32_t base_address_meta,
     const std::uint32_t kt_dim,
-    const std::uint32_t tile_size_b)
+    const std::uint32_t row_stride_b)
 {
     if constexpr (full_in0_layout)
     {
         if (in0_num_faces == TILE_NUM_FACES)
         {
-            unpack_execute<true /*full_in0*/>(base_address_a, base_address_b, base_address_meta, kt_dim, tile_size_b);
+            unpack_execute<true /*full_in0*/>(base_address_a, base_address_b, base_address_meta, kt_dim, row_stride_b);
             return;
         }
     }
-    unpack_execute<false /*full_in0*/>(base_address_a, base_address_b, base_address_meta, kt_dim, tile_size_b);
+    unpack_execute<false /*full_in0*/>(base_address_a, base_address_b, base_address_meta, kt_dim, row_stride_b);
 }
 
 void run_kernel(RUNTIME_PARAMETERS params)
@@ -178,6 +178,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
             // words L1_ADDRESS() counts in.
             constexpr std::uint32_t words_per_face_row = 2;
             const std::uint32_t in0_tile_words         = num_faces_A * in0_face_r_dim * words_per_face_row;
+            // The tile-rows of in0 are a whole row of KT_DIM tiles apart, for every call of a split K.
+            const std::uint32_t in0_row_words = KT_DIM * in0_tile_words;
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
             {
                 for (std::uint32_t call = 0; call < num_calls; call++)
@@ -188,7 +190,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         L1_ADDRESS(buffer_A[0]) + call * kt_per_call * in0_tile_words /*base_address_b*/,
                         buffer_C[0] + call * meta_bytes_per_call /*base_address_meta*/,
                         kt_per_call,
-                        in0_tile_words);
+                        in0_row_words);
                     if constexpr (CUSTOM_MM_REARM)
                     {
                         // Rearm cases only. Leave a -inf SrcA clear value after every call, as a max-reduce or top-k between

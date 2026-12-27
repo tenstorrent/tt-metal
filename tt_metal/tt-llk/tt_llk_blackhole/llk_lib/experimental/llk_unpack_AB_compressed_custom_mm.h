@@ -99,6 +99,8 @@ inline __attribute__((always_inline)) void compressed_custom_mm_record_format()
 // tile-row at a time: every row is a pass over the whole weight stream, so an in0 tile is unpacked once and a weight
 // tile rt_dim times. A [32, 32] in0 tile puts 32 activation rows behind one weight unpack, four times what a short
 // tile reaches, so prefer it to rows of short tiles.
+// The execute with rt_dim takes the L1 distance between the tile-rows from its caller. A caller that splits K over
+// several calls passes a part of every row per call, and the rows stay a whole row apart.
 
 // Most k-tiles one SrcB base address covers with [32, 32] in0 tiles: every tile steps the 8-bit Y and Z counters of
 // the L1 face walk by two, so tile 127 is the last that starts in range.
@@ -383,14 +385,14 @@ inline void _llk_unpack_AB_compressed_custom_mm_(
  * @brief Unpack an rt_dim x kt_dim block of activation tiles into SrcB and, once per activation tile-row, the
  *        kt_dim x ct_dim block of compressed weight tiles into SrcA: one call of the one-row overload per row.
  *
- * Every row is a pass over the whole weight stream and its metadata, and takes its SrcB base from the first tile of
+ * Every row is a pass over the whole weight block and its metadata, and takes its SrcB base from the first tile of
  * the row, so the SrcB face walk does not grow with rt_dim.
  *
  * @tparam full_in0: Must match the init.
  * @param base_address_a: L1 address of the compressed weight stream (SrcA), in the 16-byte-word encoding of
  *                        L1_ADDRESS(). Every row reads it from the start.
- * @param base_address_b: L1 address of the activations (SrcB), in the same encoding. Tiles are in row-major (r, k)
- *                        order.
+ * @param base_address_b: L1 address of the first activation tile (SrcB) of the first row, in the same encoding. The
+ *                        kt_dim tiles of a row are back to back.
  * @param base_address_meta: Byte address of the per-tile metadata of the weight block, in the layout the one-row
  *                           overload takes. Every row reads it from the start.
  * @param kt_dim: Inner dimension in tiles, an even number from 2 to 254, and to
@@ -398,7 +400,10 @@ inline void _llk_unpack_AB_compressed_custom_mm_(
  * @param ct_dim: Output width in tiles, 1 to 64; DEST capacity bounds rt_dim * ct_dim, see
  *                @ref _llk_math_compressed_custom_mm_.
  * @param rt_dim: Activation tile-rows, 1 or more.
- * @param tile_size_b: L1 stride between activation tiles, in 16-byte words. Places the tile-rows after the first.
+ * @param row_stride_b: L1 distance from one activation tile-row to the next, in 16-byte words: row r starts at
+ *                      base_address_b + r * row_stride_b. For activations stored in row-major (r, k) order it is the
+ *                      size of a whole row. That is kt_dim tiles when this call takes whole rows, and more when the
+ *                      caller splits K over several calls and this call takes kt_dim tiles of every row.
  * @note Call @ref _llk_unpack_AB_compressed_custom_mm_init_ first.
  * @note On the math thread, pair with @ref _llk_math_compressed_custom_mm_ with the same rt_dim.
  */
@@ -410,12 +415,11 @@ inline void _llk_unpack_AB_compressed_custom_mm_(
     const std::uint32_t kt_dim,
     const std::uint32_t ct_dim,
     const std::uint32_t rt_dim,
-    const std::uint32_t tile_size_b)
+    const std::uint32_t row_stride_b)
 {
     LLK_ASSERT(rt_dim >= 1, "compressed custom_mm: rt_dim must be at least 1");
     for (std::uint32_t r = 0; r < rt_dim; ++r)
     {
-        _llk_unpack_AB_compressed_custom_mm_<full_in0>(
-            base_address_a, base_address_b + r * kt_dim * tile_size_b /*base_address_b*/, base_address_meta, kt_dim, ct_dim);
+        _llk_unpack_AB_compressed_custom_mm_<full_in0>(base_address_a, base_address_b + r * row_stride_b /*base_address_b*/, base_address_meta, kt_dim, ct_dim);
     }
 }
