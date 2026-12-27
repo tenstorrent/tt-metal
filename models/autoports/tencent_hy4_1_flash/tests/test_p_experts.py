@@ -30,6 +30,17 @@ COMPUTE = os.environ.get("COMPUTE", "p_x_c2.cpp")
 IDS, WTS, COORD, C_ONE, XH = 0xC000, 0xE000, 0x7400, 0x60, 0x12000
 
 
+def which():
+    """stored results belong to one set of experts' weights: none in the name are the plain ones"""
+    return "_" + I.RECIPE if I.RECIPE else ""
+
+
+def expert(img, off, c, k, e):
+    """bytes of an expert's part in bank k of chip c; reads only its pages"""
+    o = off["expert_base"] + e * EXPERT
+    return np.array(img[c, o // 16384 : (o + EXPERT - 1) // 16384 + 1, k]).reshape(-1)[o % 16384 :][:EXPERT]
+
+
 def inputs(layer, T, text):
     """text@n: from position n on"""
     if "@" in text:
@@ -45,7 +56,7 @@ def inputs(layer, T, text):
 
 def ref(layer, T, text):
     """[chip, token, 1536]"""
-    p = f"{WORK}/p_{layer}_{T}_{text}.npy"
+    p = f"{WORK}/p_{layer}_{T}_{text}{which()}.npy"
     if os.path.exists(p):
         return np.load(p)
     if T == 4096:  # its two halves
@@ -56,11 +67,11 @@ def ref(layer, T, text):
 
     def one(cb):
         c, k = cb
-        bank, out = img[c, :, k].reshape(-1), np.zeros((T, 1536), np.float32)
+        out = np.zeros((T, 1536), np.float32)
         for e, (t, j) in enumerate(use):
             if len(t) == 0:
                 continue
-            raw = np.array(bank[off["expert_base"] + e * EXPERT :][:EXPERT])
+            raw = expert(img, off, c, k, e)
             gu = decode(raw[: 144 * 576].reshape(144, 576), "bfp4", 32)[0].reshape(48, 3, 32, 32).transpose(0, 2, 1, 3).reshape(1536, 96).astype(np.float32)
             dn = decode(raw[144 * 576 :].reshape(144, 288), "bfp4", 16)[0].reshape(12, 3, 4, 16, 32).transpose(1, 3, 0, 2, 4).reshape(48, 1536).astype(np.float32)
             h = (x[t] @ gu).reshape(-1, 3, 2, 16)
@@ -78,7 +89,7 @@ def ref(layer, T, text):
 def contributions(layer, T, text):
     """[chip, token, expert's place in the route]: largest |value| of what one expert adds to one token on one chip; and [chip, token]: the
     largest sum of these over the experts, a bound of every partial sum"""
-    p = f"{WORK}/c_{layer}_{T}_{text}.npz"
+    p = f"{WORK}/c_{layer}_{T}_{text}{which()}.npz"
     if os.path.exists(p):
         z = np.load(p)
         return z["one"], z["bound"]
@@ -91,7 +102,7 @@ def contributions(layer, T, text):
             t, j = np.nonzero(ids == e)
             y = np.zeros((len(t), 1536), np.float32)
             for k in range(8):
-                raw = np.array(img[c, :, k].reshape(-1)[off["expert_base"] + e * EXPERT :][:EXPERT])
+                raw = expert(img, off, c, k, e)
                 gu = decode(raw[: 144 * 576].reshape(144, 576), "bfp4", 32)[0].reshape(48, 3, 32, 32).transpose(0, 2, 1, 3).reshape(1536, 96).astype(np.float32)
                 dn = decode(raw[144 * 576 :].reshape(144, 288), "bfp4", 16)[0].reshape(12, 3, 4, 16, 32).transpose(1, 3, 0, 2, 4).reshape(48, 1536).astype(np.float32)
                 h = (x[t] @ gu).reshape(-1, 3, 2, 16)
@@ -271,7 +282,7 @@ def report(out, want, gold, T, home, readers, workers, PACC, cap, layer, text):
         print(f"RES   readers on NoC {no}, us: " + ", ".join(f"{a} {f(us(q[:, :, i]))}" for a, i in zip(names, (20, 21, 22, 24))) + f"; list to end {f(us(q[:, :, 16] - q[:, :, 23]))}")
     print("RES   sending per reader, us (mean of chips): " + " ".join(f"{c[0]},{c[1]}/n{n1[k]}:{us(sr[:, k, 24]).mean():.0f}" for k, c in enumerate(readers)))
     reads = sw[0, 0, 6] * 8 * EXPERT
-    print(f"RES SUMMARY layer {layer} {text} T {T} cap {cap}: {end.max():.0f} us (chips {end.round().astype(int).tolist()}), {reads / end.max() / 1e3:.0f} GB/s read; error max {e_k.max():.1e}", flush=True)
+    print(f"RES SUMMARY layer {layer} {text} T {T} cap {cap}, experts {I.RECIPE or 'plain'}: {end.max():.0f} us (chips {end.round().astype(int).tolist()}), {reads / end.max() / 1e3:.0f} GB/s read; error max {e_k.max():.1e}", flush=True)
     return fails
 
 
