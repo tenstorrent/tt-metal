@@ -1,4 +1,4 @@
-Status: current: Terminal-Bench 2.1, 10 tasks (gate), on the build that ships, a4b9b169314; three of four gates met on it | started at: 2026-12-27T21:06:03Z | next: GPQA Diamond 198, MMLU-Pro 500, 128/128 once more, then the final report | decode DRAM utilization (b1, 32K): 0.80 (5.98 ms per step on real pages, floor 4.80; target 0.5)
+Status: current: GPQA Diamond, 198 questions (report only), on the build that ships, a4b9b169314; all four gates met on it | started at: 2026-12-27T22:43:30Z | next: MMLU-Pro 500, 128/128 once more, then the final report | decode DRAM utilization (b1, 32K): 0.80 (5.98 ms per step on real pages, floor 4.80; target 0.5)
 
 # Hy4.1-flash on QB2: report (in progress)
 
@@ -7,14 +7,14 @@ Started 2026-12-25T23:14:25Z, budget 60 h. Run spec: `run_spec.json` beside this
 
 ## Gates
 
-"Measured" is the result on the build that ships, a4b9b169314, except where a row says round 1: those evals are being repeated on it now.
+"Measured" is the result on the build that ships, a4b9b169314, and all four gates are met on it.
 
 | Gate | Needed | Measured so far | Met | Commit |
 |---|---|---|---|---|
 | API parameter tests | 22 of 22, no waivers | 22 of 22 (thinking off in the test requests only; 2026-12-27 19:51Z) | **met** | a4b9b169314 |
 | Served 128/128, 1 user | FUNCTIONAL (>= 9.9 tok/s) | 157.3 tok/s, first token 71 ms (100 requests, random prompts): tier COMPLETE (>= 49.5 tok/s and <= 278 ms) | **met** | a4b9b169314 |
 | SWE-bench Pro V1, 10 tasks | >= 3 solved | **7 of 10 audited** (8 raw) | **met** | a4b9b169314 |
-| Terminal-Bench 2.1, 10 tasks | >= 3 solved | first round: 8 audited, 9 raw, of 10 | yes, on this build | 1ad471a7b39, drafter off |
+| Terminal-Bench 2.1, 10 tasks | >= 3 solved | **5 of 10 audited** (7 raw) | **met** | a4b9b169314 |
 
 | Target, not a gate | Wanted | Measured | Commit |
 |---|---|---|---|
@@ -391,12 +391,17 @@ number: if fp32's own swing under noise no larger than the boards' errors is at 
 | GPQA-10 | 10 of 10, none cut off, 112,128 tokens | 72-100 % | 446 s, 10 at once | 0 of 43,641 | **a4b9b169314** |
 | SWE-bench Pro short | 2 of 2 raw, 1 of 2 audited; 130 requests, 0 errors, 46,654 tokens; 127 of 130 requests start from a cached prefix | raw 34-100 %, audited 9-91 % | 774 s, 2 at once | 0 of 39,162 | **a4b9b169314** |
 | **SWE-bench Pro V1, 10 tasks (gate)** | 8 of 10 raw; **7 of 10 audited**; 810 requests, 0 errors, 236,713 tokens; 796 of 810 requests start from a cached prefix (35,401,984 tokens from the cache, 1,020,051 read) | raw 49-94 %, audited 40-89 % | 2,272 s, 4 at once | 0 of 145,358 | **a4b9b169314** |
+| **Terminal-Bench 2.1, 10 tasks (gate)** | 7 of 10 raw; **5 of 10 audited**; all 10 graded; 402 requests, 0 errors, 1,003,695 tokens; 383 of 402 requests start from a cached prefix (15,479,552 tokens from the cache, 851,115 read) | raw 40-89 %, audited 24-76 % | 5,847 s, 4 at once | 0 of 526,671 | **a4b9b169314** |
 | SWE-bench Pro V1, 10 tasks (gate), first round | 8 of 10 raw; **4 of 10 audited** (a pass that fetched anything from a forge or package index counts as failed); 838 requests, 0 errors, 214,724 tokens; 824 of 838 requests start from a cached prefix | raw 49-94 %, audited 17-69 % | 3,666 s, 4 at once | 0 of 156,095 | 1ad471a7b39, drafter off |
 | Terminal-Bench 2.1, 10 tasks (gate), first round | 9 of 10 raw; **8 of 10 audited**; one task was never graded (grader timed out) and counts as not solved here; 333 requests, 0 errors, 948,489 tokens; 315 of 333 requests start from a cached prefix | raw 60-98 %, audited 49-94 % | 5,538 s, 4 at once | 0 of 515,784 | 1ad471a7b39, drafter off |
 | GPQA Diamond, 198 | not run | | | | |
 | MMLU-Pro, 500 seeded | not run | | | | |
 
 SWE-bench Pro on the build that ships: the audit takes off qutebrowser, where the model looked at the upstream repository. The two failures are the same tasks as in the first round (flipt, webclients). No task was cut off, no request failed.
+
+Terminal-Bench on the build that ships, read by hand: the audit takes off caffe-cifar-10 (a `git clone` of Caffe) and torch-tensor-parallelism, where the model only asked whether pypi.org answers, so 6 would be fair and 5 is what is reported. The three failures, all solved in the first round, are misses of the
+answer, not garbled output: llm-inference-batching-scheduler passes 5 of 6 tests and is 0.4 % above the allowed cost in one bucket; overfull-hbox passes 3 of 4 and changed text it may not change; make-mips-interpreter ran into its limit of 90 minutes (first round: done after 83). 3 replies were cut off at 32,768 tokens and 3
+hold stray special tokens the scan lists, as many of each as in the first round (see "Replies that do not end cleanly"). 9 and 7 of 10 are no significant difference (Fisher p 0.58).
 
 SWE-bench Pro, first round, read by hand: in 3 of the 8 solved tasks (teleport, openlibrary, qutebrowser) the model fetched the upstream fix from GitHub, as the open network of the tasks allows; rightly taken off. In one
 (ansible-949c50) it only tried whether pypi.org answers; the audit takes that off too, so 5 of 10 would be fair, and 4 is what is reported. The two failures are the model's: the patches run and miss tests of the new behaviour
