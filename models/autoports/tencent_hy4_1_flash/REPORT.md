@@ -264,8 +264,9 @@ sure token is lost 5 times by the devices, 4 times by fp32. No sign of a systema
 | eight held-out replies, chosen by a rule before any KL was seen | 15,474 | 0.0237 -> 0.0173 | 0.0064 +-0.0006 | 94.62 -> 95.55 |
 | reason, code, agentic | 4,389 | 0.0106 -> 0.0083 | 0.0024 +-0.0006 | 97.02 -> 97.22 |
 
-All 15 texts gain. Same format and size, so no cost in speed is expected. One condition its author had set is **missed**: no token with a new large error (KL from below 0.5 to above 1): 4 new, 12 gone; in read text 13 new, 51 gone.
-It is reported as missed; whether the weights ship is decided by the bounds of this section, measured on the devices. No text of any eval was used in the fit.
+All 15 texts gain. Same format and size, so no cost in speed is expected. One condition its author had set is **missed**: no token with a new large error (KL from below 0.5 to above 1): 4 new, 11 gone (12 before, 6 after above 1); in read text 13 new, 51 gone.
+It is reported as missed; whether the weights ship is decided by the bounds of this section, measured on the devices. No text of any eval was used in the fit. 17 of
+20,992 experts saw fewer than 32 tokens in the fit; their output error falls as much as the others' (0.58 of plain rounding's energy, at most 0.64), because their own few tokens hardly count (ref/README.md).
 
 **Second text at 131,072, fixed 2026-12-27 00:22Z, before the text existed:** 513 positions cannot tell 94.9 from 95.0. own_131k_b: another prompt of 128,000 tokens, up to 3,072 tokens the served model writes behind it at the
 card's sampling, full fp32 pass. Bar: own_131k_b alone, all its own tokens, KL mean at most 0.020 and top-1 at least 95.0, one run, no choice of positions afterwards. Both texts are reported, own_131k as failed whatever the second one
