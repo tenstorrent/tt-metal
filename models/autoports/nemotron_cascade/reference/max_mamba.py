@@ -44,9 +44,12 @@ def bf(x):
     return x.bfloat16().float()
 
 
-def calculate(layer, x, pair, rounded=False):
+def calculate(layer, x, pair, rounded=False, *, boundary=None):
+    return propagate(layer, x, *unpack(pair), rounded=rounded, boundary=boundary)
+
+
+def propagate(layer, x, history, state, *, rounded=False, boundary=None):
     index = layer.mixer.layer_idx
-    history, state = unpack(pair)
     cache = DynamicCache(config=layer.config)
     cache.update_conv_state(history, index, conv_kernel_size=4)
     cache.update_recurrent_state(state, index)
@@ -62,7 +65,28 @@ def calculate(layer, x, pair, rounded=False):
             for mod in (layer.norm, layer.mixer.in_proj):
                 hooks.enter_context(mod.register_forward_hook(lambda m, args, output: bf(output)))
         hooks.enter_context(patch.object(hf, "mamba2_chunk_scan", scan))
-        y = torch.cat([layer(part[None], past_key_values=cache)[0] for part in x.split(2048)])
+        outputs = []
+        left = x
+        if boundary:
+            count, directory = boundary
+            left, right = x[:-count], x[-count:]
+            if len(left) < 2 or len(right) < 2:
+                raise ValueError("Invalid boundary")
+        outputs.extend(layer(part[None], past_key_values=cache)[0] for part in left.split(2048))
+        if boundary:
+            path = directory / f"boundary-{index}.pt"
+            if path.exists():
+                raise FileExistsError(path)
+            torch.save(
+                dict(
+                    count=count,
+                    history=cache.layers[index].conv_states[0][:, :, -3:].clone(),
+                    state=cache.layers[index].recurrent_states[0].clone(),
+                ),
+                path,
+            )
+            outputs.extend(layer(part[None], past_key_values=cache)[0] for part in right.split(2048))
+        y = torch.cat(outputs)
     return (
         y,
         cache.layers[index].conv_states[0][:, :, -3:],
@@ -71,8 +95,8 @@ def calculate(layer, x, pair, rounded=False):
     )
 
 
-def check_mamba(layer, x, actual, before, after, rounded):
-    ref, history, state, da = calculate(layer, x, before, rounded)
+def check_mamba(layer, x, actual, before, after, rounded, boundary=None):
+    ref, history, state, da = calculate(layer, x, before, rounded, boundary=boundary)
     end_hist, end_state = unpack(after)
     record = dict(
         history=rel(end_hist - history, history),
@@ -113,6 +137,12 @@ def run(args):
     def load(stem):
         return torch.load(root / f"{stem}.pt", weights_only=True, mmap=True)
 
+    boundary = None
+    if args.save_boundary:
+        if args.boundary_dir is None:
+            raise ValueError("Set --boundary-dir for saved states")
+        args.boundary_dir.mkdir(parents=True, exist_ok=False)
+        boundary = (args.save_boundary, args.boundary_dir)
     model = Checkpoint(args.weights)
     golden = torch.load(args.golden, weights_only=True, mmap=True)
     ids = golden["tokens"]
@@ -134,7 +164,7 @@ def run(args):
         if kind == "linear_attention":
             before = load(f"state-{i}")
             after = load(f"end-{i}")
-            record = check_mamba(layer, x, actual, before, after, args.rounded)
+            record = check_mamba(layer, x, actual, before, after, args.rounded, boundary=boundary)
         else:
             x = x[-384:]
             actual = actual[-384:]
@@ -153,5 +183,7 @@ if __name__ == "__main__":
     p.add_argument("--threads", type=int, default=4)
     p.add_argument("--layers", type=int, nargs="+")
     p.add_argument("--kind", choices=("moe", "linear_attention"))
+    p.add_argument("--save-boundary", type=int, choices=(1024,))
+    p.add_argument("--boundary-dir", type=Path)
     p.add_argument("--rounded", action="store_true")
     run(p.parse_args())
