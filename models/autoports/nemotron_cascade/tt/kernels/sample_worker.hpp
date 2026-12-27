@@ -706,6 +706,11 @@ void kernel_main() {
         constexpr bool local_ids = BATCH_SIZE == 1;
 #endif
         if constexpr (local_ids) {
+            // Publish a complete ID page. Scratch beyond this bucket can
+            // contain arbitrary words, including invalid embedding shards.
+            for (uint32_t row = BATCH_SIZE; row < 16; ++row) {
+                s->ids[row] = 0;
+            }
             noc_async_write_page(0, ids, addr(s->ids));
         } else {
             uint32_t helper = get_arg_val<uint32_t>(16);

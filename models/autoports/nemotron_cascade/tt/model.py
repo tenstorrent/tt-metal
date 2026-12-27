@@ -359,7 +359,9 @@ class Model:
             raise RuntimeError("KV pool is unallocated")
         if batch not in self.rings:
             self.rings[batch] = Collective(self.mesh, batch, self.ring_pool)
-        # Invalid slots are side-effect free even when the first call is a resume.
+        # The embedding fetch precedes the inactive-slot test. A wider
+        # bucket must never index its folded shards with stale token IDs.
+        self._copy(torch.zeros(self.id_pages, 16, dtype=torch.int32), self.ids)
         self._copy(torch.full((1, 32), -1, dtype=torch.int32), self.meta)
 
         sampler = self.sampler if sample else None

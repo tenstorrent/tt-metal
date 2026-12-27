@@ -436,7 +436,7 @@ def probe(
     if repeat:
         state[0, 1::2] = 37
     meta = ttnn.to_device(_host(mesh, state), mesh)
-    cases = [(1, 1), (16, 16), (16, 9), (16, 2), (16, 1), (16, 0)]
+    cases = [(1, 1), (1, 0), (16, 16), (16, 9), (16, 2), (16, 1), (16, 0)]
     if small_batches:
         cases.extend((b, n) for b in (2, 4, 6, 8) for n in (b, b - 1, 1, 0))
     initial = state.clone()
@@ -476,9 +476,12 @@ def probe(
                 )
                 print("expected", gold.tolist())
                 for r, dev in enumerate(ttnn.get_device_tensors(ids)):
-                    result = ttnn.to_torch(dev).reshape(-1)[:batch].long()
+                    page = ttnn.to_torch(dev).reshape(-1).long()
+                    result = page[:batch]
                     print(r, result.tolist())
                     torch.testing.assert_close(result, gold, rtol=0, atol=0)
+                    assert page.shape == (16,)
+                    assert not page[active:].count_nonzero(), (r, batch, active, page)
                 target = state.clone()
                 target[0, 1 : active * 2 : 2] += n
                 for dev in ttnn.get_device_tensors(meta):
