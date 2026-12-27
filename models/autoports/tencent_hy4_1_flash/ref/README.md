@@ -11,6 +11,7 @@ Code here, data in `/home/ttuser/bringup-hy41-opus56/work/goldens/<text>/` (`HY_
 | `own_texts.py` | token files for `make_goldens.py ids` from the eval proxy's log: one-turn replies, agent conversations, the 131072 text |
 | `sampler.cpp`, `sampler_check.py` | the device sampler's arithmetic on the host, its draws against softmax(logits / T) |
 | `sampled.py` | were the served tokens drawn from the fp32 distribution at the serving temperature |
+| `end_token.py`, `end_token_list.json` | the token after a finished JSON reply: boards against fp32, by a rule fixed beforehand |
 | `goldens.py` | loader: `Golden("reason").stage(1, "top_ids")` |
 | `metrics.py` | KL(ref \|\| test) mean/p95, top-1, per position bucket |
 | `quant_sim.py` | simulated bfp8/bfp4 weights, `--selftest` against tt_metal's packer rules |
@@ -332,3 +333,24 @@ rounding decides. With the other expert taken there the short run gives the long
 are valid. The scored positions near 131,072 have no second run.
 
 `make_goldens.py ids NAME=FILE --rows P` also keeps what attention holds of the rows before P; `behind` continues other replies from them.
+
+### The token after a finished JSON reply (2026-12-27)
+In Terminal-Bench some replies go on with `</arg_value>` or `</think>` after their JSON. Does the original model do that? 34 replies without such a token
+in their prompt were fixed by length and task before any computing (`end_token_list.json`). E = sum over the replies of the probability, at T 0.9, of any
+special token other than the end of turn. The rule: no defect if the boards' E is at most 1.5 times fp32's, or less than 0.5 % per reply above it.
+
+| 34 replies | E | `</arg_value>` | `</think>` | E - fp32, per reply | KL(fp32 \|\| boards), T 0.9 | mean error of p(end) |
+|---|---|---|---|---|---|---|
+| fp32 | 3.77 | 1.37 | 2.40 | | | |
+| plain bfp4 experts, one user | 3.05 | 1.63 | 1.42 | -2.1 % +- 1.7 | 0.030 | 0.046 |
+| plain, 16 users | 3.00 | 1.65 | 1.35 | -2.3 % +- 1.8 | 0.033 | 0.053 |
+| gptq2, one user | 4.67 | 2.56 | 2.11 | +2.7 % +- 2.0 | 0.034 | 0.050 |
+| gptq2, 16 users | 4.20 | 2.25 | 1.95 | +1.3 % +- 1.6 | 0.025 | 0.043 |
+
+All four keep the rule: fp32 gives these tokens as much probability, so they are the model's own. The error of p(end) does not differ between the weights
+(gptq2 - plain: +0.004 +- 0.020 with one user, -0.010 +- 0.014 with 16). List 1 (short prompts) holds nearly all of fp32's E (3.62 of 3.77), and nine
+replies hold 98 % of it, so these 34 cannot show a difference below about 4 percentage points per reply. Over the 66 texts the boards read, the plain
+weights of the eval's build expect 5.4 +- 1.7 such endings; 4 were seen. The KL is a lower bound (the boards' files keep the special tokens, the five
+largest and the sum; fp32 has at least 99.85 % of its probability there).
+
+`make_goldens.py ids ... --share` computes the rows of common beginnings once (50,048 instead of 181,784 rows; 1.8 h).

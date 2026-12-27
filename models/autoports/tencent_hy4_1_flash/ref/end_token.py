@@ -109,6 +109,7 @@ def judge(files):
             print(s)
 
     row("fp32", pick, ref)
+    off = {}
     for f in files:
         with np.load(f) as z:
             at = {str(n): i for i, n in enumerate(z["name"])}
@@ -116,8 +117,32 @@ def judge(files):
         have = [t for t in pick if t["name"] in at]
         assert len(have) == len(pick), f"{f} lacks {len(pick) - len(have)} of the fixed replies"
         row(os.path.basename(f), pick, p[[at[t["name"]] for t in pick]], ref)
+        with np.load(f) as z:
+            kl, seen = zip(*(coarse_kl(t, {k: z[k][at[t["name"]]] for k in ("logits", "all", "top", "topv")}) for t in pick))
+        off[f] = np.abs(p[[at[t["name"]] for t in pick], 0] - ref[:, 0])
+        print(f"{'':28s} KL(fp32 || boards) at T 0.9: mean {np.mean(kl):.4f}, median {np.median(kl):.5f}, largest {max(kl):.3f} ({pick[int(np.argmax(kl))]['name']}); least mass on tokens known one by one {min(seen):.4f}"
+              f"  |  mean absolute error of p(120025) {off[f].mean():.4f}")  # fmt: skip
         every = [t for t in texts if t["name"] in at]
         row(os.path.basename(f) + ", every text", every, p[[at[t["name"]] for t in every]])
+    if len(files) > 1:
+        for f in files[1:]:
+            d = off[f] - off[files[0]]
+            print(f"absolute error of p(120025), {os.path.basename(f)} - {os.path.basename(files[0])}: {d.mean():+.4f} +- {d.std(ddof=1) / np.sqrt(len(d)):.4f} per reply")
+
+
+def coarse_kl(t, z):
+    """The boards' files hold the special tokens, the five largest and the sum over all: every other token counts as one, so this is a lower bound of
+    KL, close where fp32's own mass on the tokens known one by one (second value) is near 1."""
+    from goldens import ROOT
+
+    x = np.asarray(np.load(f"{ROOT}/{t['name']}/logits.npy", mmap_mode="r")[-1], np.float64) / T
+    x -= x.max()
+    x -= np.log(np.exp(x).sum())
+    top = [int(i) for i in z["top"] if i < SPECIAL[0]]
+    q = np.r_[z["logits"].astype(np.float64), [v for i, v in zip(z["top"], z["topv"]) if i < SPECIAL[0]]] / T - z["all"]
+    p = x[np.r_[SPECIAL, top].astype(int)]
+    rest_p, rest_q = (max(1e-12, 1 - np.exp(v).sum()) for v in (p, q))
+    return (np.exp(p) * (p - q)).sum() + rest_p * np.log(rest_p / rest_q), 1 - rest_p
 
 
 if __name__ == "__main__":
