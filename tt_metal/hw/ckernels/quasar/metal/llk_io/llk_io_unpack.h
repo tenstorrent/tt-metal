@@ -49,7 +49,7 @@ inline void llk_wait_tiles(const std::int32_t dfb_id, const std::uint32_t num_ti
             ckernel::trisc::tile_counters[dfb::get_counter_id(local_dfb_interface.tc_slots[local_dfb_interface.tc_idx]
                                                                   .packed_tile_counter)]
                     .f.buf_capacity <= DFB_SHARED_RING_MAX_TILES,
-        "llk_wait_tiles: an ALL binding on a ring above the size the producer is credited for");
+        "llk_wait_tiles: an ALL binding on a ring above the largest size measured to work");
 #if defined(UCK_CHLKC_ISOLATE_SFPU)
     ckernel::tensix_sync();  // let this thread's earlier POP_TILES finish before polling any counter
 #endif
