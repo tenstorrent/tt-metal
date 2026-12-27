@@ -173,6 +173,11 @@ def weight_tiles(m, *, page=False):
         if m.pages:
             assert actual == paired
         precise["pv_planes"] = len(paired)
+    if precise["history"]:
+        from .mamba_prefill import readout_mask
+
+        if mask := readout_mask():
+            precise["scan_readout"] = mask
     if any(precise.values()):
         if not page and m.page_planes != "all":
             small = weight_tiles(m, page=True)["precision"]

@@ -68,6 +68,13 @@ def check_precision(data):
         ):
             raise ValueError("Invalid decode projection plane counts")
         return
+    if isinstance(data, dict) and "scan_readout" in data:
+        base = {k: v for k, v in data.items() if k != "scan_readout"}
+        check_precision(base)
+        mask = data["scan_readout"]
+        if type(mask) is not int or mask not in (1, 2, 3, 7) or not base["history"]:
+            raise ValueError("Invalid SSD readout configuration")
+        return
     if isinstance(data, dict) and "pv_planes" in data:
         base = {k: v for k, v in data.items() if k != "pv_planes"}
         check_precision(base)
@@ -240,6 +247,11 @@ def split_work(length, precision, start=0, *, continuation=False):
         values["M"] += 2 * rows * 84 * (81 * precision.get("prompt_m_up", 0) + 32 * precision.get("prompt_m", 0))
         values["QKV+O"] += 2 * rows * 84 * (40 + 32) * precision.get("prompt_a", 0)
     values["SSD"] += 3 * m * rows * (16 * 4 + 32 * (1 + 4 + 4))
+    # Only the local action W @ X gains third components. Each 32-row
+    # block has 32 of these products per rank, across all channels.
+    mask = precision.get("scan_readout", 0)
+    action = (2 + int(bool(mask & 2))) * (2 + int(bool(mask & 4)))
+    values["SSD"] += m * rows * 32 * (action - 4)
     a = precision["attention"]
     values["QKV+O"] += ATTN * rows * 84 * (40 * (a >= 1) + 32 * (a >= 2))
     # One Qlo @ Khi for split queries, plus Qhi @ Klo at each

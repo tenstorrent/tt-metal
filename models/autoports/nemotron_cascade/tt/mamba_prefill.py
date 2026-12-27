@@ -6,6 +6,10 @@ import os
 from pathlib import Path
 
 
+def readout_mask():
+    return int(os.getenv("CASCADE_SCAN_READOUT", "0"))
+
+
 def scan_buffers(length, compact):
     fp = {10: 4, 11: 4, 16: 2, 17: 2, 18: 3, 25: 2, 29: 4, 30: 4, 31: 1}
     bf = {4: 81, 12: 3, 13: 7, 14: 1, 15: 48, 19: 1, 20: 1, 21: 32, 22: 1, 23: 1, 24: 2, 26: 4, 27: 1, 28: 4, 33: 1}
@@ -76,7 +80,7 @@ def run(
     paired = int(os.getenv("CASCADE_SCAN_PAIRED_BITS", "0")) if grids else 0
     if fast not in range(8) or (fast & 1 and face_k() != 8) or paired not in range(7):
         raise ValueError("Expected speed mask 0..7 (bit zero requires K8) and paired grid bits in 0..6")
-    readout = int(os.getenv("CASCADE_SCAN_READOUT", "0")) if wide else 0
+    readout = readout_mask() if wide else 0
     if readout and (readout not in (1, 2, 3, 7) or not row_dt or not grids & 1 or face_k() != 8):
         raise ValueError("Readout needs mask 1..3 or 7, causal dt on W and a K8 W grid")
     output_bits = int(os.getenv("CASCADE_SCAN_OUTPUT_BITS", "0")) if wide else 0
