@@ -313,6 +313,12 @@ Measured is the exchange itself inside the real step (`qx`): every chip still ma
 Expected from old stamps: an exchange of 1 KB per chip takes about 3.3 us (the hub's histograms, 78ad3dfeef9), 0.14 ms per step if all of it counts; then the bound would be 0.07 ms.
 **First run (1227_134238, 14:41Z) does not count.** All four builds, the first variant included, gave one token 256 times, so its "all logits equal" compared a broken state with itself; tokens and logits were not printed. It also ended on a slip in the test before any time was printed. The rule from now on: fewer than 20 different tokens in 256 steps of the first variant, or logits that are not finite, fail the run (test_one_ab, test_soak).
 
+### Do the soak's own tokens vary? Rules (decided by the coordinator), 14:58Z, before the run
+The 30-minute soak of 02914c3a3f8 compared the build with itself and never counted its tokens, so it does not count until shown. A short soak on the head comes first (3 minutes, seed 7 and prompts as in the long one: by the same choices on a stand-in for the boards all 16 slots of the 16-user program hold 256 tokens after stretch 35, the first of the one-user program after stretch 62).
+- Every slot has at least 20 different tokens in its first 256: the soak stays as it is.
+- A slot has fewer: first it is shown whether the state is sound without looking at the loop: the same prompt on the CPU reference or an earlier output of the served model, else the same prompt sampled at T = 1. A loop that only greedy decoding shows, with finite logits, is the text's own. Then the input changes and not the limit: all slots with the seeded sampler at T = 1, 20 stays, and the 30 minutes run in that form; which test then covers greedy decoding is written here.
+- The run that failed stays listed as failed, with its reason.
+
 ### Not done: 8-bit routed experts in a few layers (on paper, 14:21Z; decided by the coordinator)
 Asked because own_131k_b misses its top-1 bar by one position and the 4-bit experts make most of the formats' KL. The 16-user and prefill columns come from the agents of those programs.
 
