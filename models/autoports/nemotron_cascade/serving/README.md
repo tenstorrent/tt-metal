@@ -2902,3 +2902,61 @@ and 6–9 ms at T1024.
   residual input formats, alternating signs, every rank and
   every active output are checked before and after traces.
   Each reported interval covers two projections.
+
+### Distinguishing HiFi4 products from TP rounding
+
+The exact-real projection assertion at daed7b7dc59 **failed**.
+The first 1-row launch compared 4 × 2688 values and found 3828
+differences. Its largest error was 4/1024 at column 18 and its
+largest relative error was 2/393 at column 2413. That test remains
+unchanged. The mismatch is reproducible before TP or residual
+addition.
+
+* In 84597e6084e, `tt.test_tp_terms` independently projected each
+  rank, each of its eight nonzero products and the six suffixes
+  following removal of its first terms. The skip alone, branch
+  without skip, all ranks' replicas and final skip addition
+  agreed bit for bit with the corresponding components. The
+  original exact-real check again failed with 957 differences
+  on one rank. Each isolated term matched mathematical FP32.
+  Every suffix matched too. K0 and K1 were the only two active
+  terms in a common K16 face.
+* The in-tree TT-LLK heavyweight operations README describes
+  SrcA weight with four high fraction bits, SrcB input with
+  six high fraction bits and 16-wide MVMUL. I modeled an
+  extra alignment step within the high × high phase. With
+  e the maximum sum of the operands' base-two exponents in
+  one such dot product, round each high product nearest
+  with ties away from zero at quantum 2^(e−10). The other
+  terms here are exact. Inputs have at most seven significant
+  bits and the low weights' product is an exact multiple of
+  1/1024. The smaller phase quantum fits it. Dense arbitrary
+  BF16 and later accumulation steps are outside this model.
+* This hypothesis matched the initial count, maxima and their
+  locations before examining the 84597e6084e capture. It then
+  matched all **677,376** values across the 63 separate hardware
+  probes, including the +2/1024 contributions from ranks 0
+  and 2 at column 18. Replay on CPU with
+  `python tt/tp_alignment.py /tmp/nemotron-cascade-qb2/20261227-044101-84597e6084e/tp_terms.pt`.
+  The model is specific to this stimulus and device.
+* At d9e7debd631, `tt.test_tp_alignment` replayed the same
+  seeded products through the original precision probe's
+  widths, signs, residual precisions and before/after trace
+  checks. The aligned-product prediction matched 85,542,912
+  of 85,542,912 output values. There were 33,697,648
+  differences from the mathematical product and sum, with
+  maximum absolute error .0078125. This check uses zero
+  tolerance. No production kernel or default changed in
+  response to the failed idealized projection test.
+* Per-projection median microseconds from two-site trace
+  intervals were 37.326, 38.058, 39.271, 41.784, 43.493 and
+  51.526 for B1/2/4/6/8/16, then 67.306, 96.249, 163.520,
+  277.483 and 499.743 for T32/128/256/512/1024. The first
+  interval in each pair uses FP32 skip input and the second
+  BF16. The `--bf16-control` argument selects the original
+  BF16 partial transport and predicts hardware half-away
+  packing of each aligned rank projection.
+* Dec 27 04:32–04:46 UTC, 0.23 h elapsed including queue
+  waits. Estimated 0.30 h for localization and replay,
+  including a paired BF16 control. Board probes submitted
+  by the run lead took 6.0 s, 9.0 s and 28.0 s respectively.

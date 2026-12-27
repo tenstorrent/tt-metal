@@ -52,3 +52,53 @@ def eight_tap_partials(values, coefficients):
         product, aligned = high_phase(values[:, rows, :2, None], coefficients[:, None, :2, :])
         projected[:, rows] += (aligned - product).sum(2)
     return ideal / 1024, projected / 1024
+
+
+def verify_terms(path):
+    """Independently replay every signed product and suffix in test_tp_terms."""
+    data = torch.load(path, weights_only=True)
+    values = data["a"]
+    assert values.shape == (4, 8)
+    zeros = torch.zeros_like(values)
+    records = dict(data["records"])
+    examined = 0
+
+    def compare(name, inputs, skip=0):
+        nonlocal examined
+        record = records.pop(name)
+        ideal, predicted = eight_tap_partials(inputs[:, None, :], data["w"])
+        expected = ideal.sum(0)[0] + skip
+        actual = record["y"]
+        ref = (predicted.sum(0)[0] + skip).expand(4, 2688)
+        torch.testing.assert_close(record["expected"], expected, rtol=0, atol=0)
+        torch.testing.assert_close(actual, ref, rtol=0, atol=0)
+        examined += actual.numel()
+        if (actual[0] != expected).any():
+            diff = (actual[0] - expected).abs()
+            print(name, "real-product differences on rank 0", int(diff.count_nonzero()), "maximum", diff.max().item())
+
+    compare("all", values, data["x"])
+    compare("all_zero_skip", values)
+    compare("only_skip", zeros, data["x"])
+    for rank in range(4):
+        single = zeros.clone()
+        single[rank] = values[rank]
+        compare(f"rank_{rank}", single)
+        for col in range(8):
+            term = zeros.clone()
+            term[rank, col] = values[rank, col]
+            compare(f"rank_{rank}_term_{col}", term)
+            single[rank, col] = 0
+            if col < 6:
+                compare(f"rank_{rank}_suffix_{col + 1}", single)
+    assert not records
+    print("Exact outputs vs aligned products", examined)
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("terms", help="Path to the tp_terms.pt diagnostic capture")
+    torch.set_num_threads(1)
+    verify_terms(parser.parse_args().terms)

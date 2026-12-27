@@ -6,6 +6,8 @@ test_tp_partials independently checks the same inputs against exact-real
 projection arithmetic. This diagnostic preserves both results.
 """
 
+import argparse
+
 import torch
 
 import ttnn
@@ -24,6 +26,10 @@ def probe(mesh, pool, width, taps, coefficients, down):
     values = torch.randint(-127, 128, (4, rows, 1024)).float()
     ideal, projected = eight_tap_partials(values[:, :, taps], coefficients)
     assert (projected != projected.bfloat16().float()).float().mean() > 0.85
+    if not pool.fp32_partials:
+        # A hardware BF16 pack rounds exactly halfway values away
+        # from zero. Test the projection after each rank's pack.
+        projected = ((projected.view(torch.int32) + 0x8000) & -0x10000).view(torch.float32)
     residual = torch.randint(-(2**18), 2**18, (rows, 2688)).float() / 1024
     skips = [residual, residual.bfloat16().float()]
     inputs = [upload(mesh, residual, dtype=dtype) for dtype in (ttnn.float32, ttnn.bfloat16)]
@@ -75,12 +81,13 @@ def probe(mesh, pool, width, taps, coefficients, down):
 
     step()
     check()
-    benchmark(mesh, step, "two alternating FP32 projections", width)
+    label = "FP32" if pool.fp32_partials else "BF16"
+    benchmark(mesh, step, f"two alternating {label} projections", width)
     check()
 
 
-def exercise(mesh):
-    pool = CollectivePool(mesh, prompt_pairs=True, fp32_partials=True)
+def exercise(mesh, bf16_control=False):
+    pool = CollectivePool(mesh, prompt_pairs=True, fp32_partials=not bf16_control)
     sampler = Sampler(mesh)
     print("L1", pool.buf.buffer_address(), sampler.recv.buffer_address(), flush=True)
     taps = [0, 1, 31, 125, 297, 553, 733, 1023]
@@ -93,6 +100,9 @@ def exercise(mesh):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--bf16-control", action="store_true", help="Use the original BF16 exchange and packing")
+    args = parser.parse_args()
     torch.set_num_threads(2)
     torch.manual_seed(1243)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)
@@ -103,6 +113,6 @@ if __name__ == "__main__":
         trace_region_size=16000000,
     )
     try:
-        exercise(mesh)
+        exercise(mesh, args.bf16_control)
     finally:
         ttnn.close_mesh_device(mesh)
