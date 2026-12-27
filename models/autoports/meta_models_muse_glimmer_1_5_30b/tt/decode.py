@@ -97,7 +97,8 @@ class Decode:
         self.maxb = int(os.environ.get("MUSE_MAXB", (self.kv_ring + 1) // 2))  # KV blocks per accumulation: the rest of the ring fills meanwhile
         # so many rows of a group share their KV blocks, 4 of them are multiplied as one tile (attend_unit.hpp); 0: row by row, the same bits.
         # 8: the reads hide behind the compute, and 16 would need L1 of the KV ring
-        self.joint = min(rows, int(os.environ.get("MUSE_JOINT", 8))) if self.groups and rows <= 16 and self.halves & 1 else 0
+        self.joint = min(rows, int(os.environ.get("MUSE_JOINT", 8))) if self.groups and self.help and rows <= 16 else 0
+        assert self.joint in (0, 4, 8), self.joint  # whole units; without helpers the SDPA cores do not learn when ACT_H's place is free
         self.ring_kb = ring_kb
         self.layers, self.ids = len(weights), list(ids if ids is not None else range(len(weights)))
         self.norms = self.layers * (2 if self.halves == 3 else 1)  # half layers

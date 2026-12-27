@@ -11,7 +11,7 @@ from unittest import mock
 import pytest
 
 
-@pytest.mark.parametrize("rows, joint", ((32, 0), (16, 0), (16, 4), (16, 8), (16, 16), (8, 8)))  # joint: rows of a group that share blocks (decode.py)
+@pytest.mark.parametrize("rows, joint", ((32, 0), (16, 0), (16, 4), (16, 8), (8, 8)))  # joint: rows of a group that share blocks (decode.py)
 def test_every_block_has_one_core(tmp_path, rows, joint):
     exe = tmp_path / "decode_blocks"
     src = Path(__file__).parent / "host/decode_blocks.cpp"

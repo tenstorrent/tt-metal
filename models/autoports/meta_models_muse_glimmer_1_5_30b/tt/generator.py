@@ -206,8 +206,8 @@ class Generator:
     # speculation: rows of a lane -> request groups it can hold -> ms per cycle with the longest one at a position (tests/test_lanes.py)
     at = lambda *ms: tuple(zip((4096, 32768, 131072, 1044480), ms))  # noqa: E731
     spec_lanes = {32: {8: at(23.3, 25.2, 32.2, 94.5), 16: at(23.8, 27.6, 40.2, 154.3)},
-                  16: dict.fromkeys((1, 2, 4), at(18.9, 19.7, 23.3, 54.7)) | {8: at(19.3, 20.8, 27.3, 84.2)},
-                  8: dict.fromkeys((1, 2), at(17.2, 17.3, 19.1, 34.9))}  # fmt: skip
+                  16: dict.fromkeys((1, 2), at(18.5, 19.2, 21.1, 37.7)) | {4: at(18.5, 19.6, 22.7, 51.6), 8: at(19.0, 20.8, 27.1, 83.2)},
+                  8: {1: at(16.8, 17.0, 18.1, 26.4), 2: at(16.8, 17.3, 19.0, 33.6)}}  # fmt: skip
     del at
 
     @classmethod
