@@ -67,10 +67,10 @@ def main(out, todo, stages):
                 ms.append((time.perf_counter() - t) / 200 * 1e3)
                 all_ = words()
                 w = all_[:, d.ix[d.r.root]]
-                idle.append(all_[:, [d.ix[c] for c in d.r.W], M.STAMPS // 4 + 192 :][:, :, :9])
+                idle.append(all_[:, [d.ix[c] for c in d.r.W], M.STAMPS // 4 + 4 :][:, :, :9])
                 end = int(w[0, (M.STATE + 28) // 4])
                 assert end % n == 0
-                logs.append(np.stack([w[:, M.STAMPS // 4 + 64 + i % 96 * 2 :][:, :2] for i in range(end - 96, end)], 1))
+                logs.append(np.stack([w[:, M.HIST // 4 + 1024 + i % 96 * 2 :][:, :2] for i in range(end - 96, end)], 1))
             print(f"RES context {name}: {' '.join(f'{x:.3f}' for x in ms)} ms per step", flush=True)
             force = lambda: u.force([11, 12, 13], ctx - 5, SLOT)
             x = np.stack(logs).astype(np.int64)  # runs, chips, items, 2

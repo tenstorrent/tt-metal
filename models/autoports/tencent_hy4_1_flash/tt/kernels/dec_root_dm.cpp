@@ -53,8 +53,8 @@ void kernel_main() {
     };
     // MoE items, attention items, boundaries' sums, messages to the owners, inputs, logits; ex: fabric exchanges
     uint32_t &moe = cnt[0], &att = cnt[1], &g = cnt[2], &km = cnt[3], &xg = cnt[4], &heads = cnt[5], &ex = cnt[6];
-#ifdef DEC_LOG  // tests/test_gap.py: when each of the last 96 items had all it waits for (START: began), and its end; in the places of the stamps of RISCs that this core does not have
-#define ITEM_LOG(k) L(B + STAMPS + 256)[it % 96 * 2 + (k)] = get_timestamp_32b()
+#ifdef DEC_LOG  // tests/test_gap.py: when each of the last 96 items had all it waits for (START: began), and its end; in the free 16 KB behind HIST
+#define ITEM_LOG(k) L(B + HIST + 4096)[it % 96 * 2 + (k)] = get_timestamp_32b()
 #else
 #define ITEM_LOG(k) (void)0
 #endif

@@ -46,8 +46,8 @@ void kernel_main() {
     };
     volatile tt_l1_ptr uint32_t* meta = L(B + META);
     uint32_t xbase = 0;
-#ifdef DEC_LOG  // tests/test_gap.py: cycles of this step with no read under way, by the kind of the item the chip is at; behind them the length of the loop
-    volatile tt_l1_ptr uint32_t* log = L(B + STAMPS + 3 * 256);
+#ifdef DEC_LOG  // tests/test_gap.py: cycles of this step with no read under way, by the kind of the item the chip is at; behind them the length of the loop. In words 4-12 of this RISC's first stamps, which it does not use
+    volatile tt_l1_ptr uint32_t* log = L(B + stamp_at(ROLE, 0, 4));
     for (uint32_t i = 0; i < 9; ++i) log[i] = 0;
     const uint32_t begun = get_timestamp_32b();
     uint32_t last = begun;
