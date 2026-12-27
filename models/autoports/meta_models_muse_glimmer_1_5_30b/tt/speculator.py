@@ -243,6 +243,15 @@ class Speculator:
         if go_on and not all(s.ended() for s in streams) and self.resident and streams == self.streams and self._room():
             self._cycle()
 
+    def _one_token(self, s):
+        """The stream's next token by a plain step. A block of drafts older than the last cycle can take several cycles to check, and near the
+        end of the context (or of the blocks a request has) the last of them may have no room for its rows."""
+        assert not s.over, "a token for a request whose blocks another one has"
+        self.resident = False
+        s.tokens.append(self.gen.one_token(s.tokens[-1], s.end, s.blocks, s.params))
+        s.drafts = []
+        self.stats.add(spec_single_tokens=1)
+
     # ---------------------------------------------------------------- the plugin's steps
     def begin(self, tokens, positions, tables, params, drafts) -> list | None:
         """Bring the streams in line with the live rows' last committed tokens -> their streams, or None: this step must be decoded
@@ -298,7 +307,9 @@ class Speculator:
                         t = t + [0]  # past max_tokens: the host drops it, so no cycle for it (this step was submitted before the last token was known)
                         break
                     if self.flight is None or s not in self.flight[1]:
-                        assert self._room(), "a proposal no cycle can check"
+                        if not self._room():
+                            self._one_token(s)
+                            continue
                         self._cycle()
                     self._resolve(True)
                 out[row, : same + 1] = t[: same + 1]

@@ -98,7 +98,7 @@ class Generator:
         words, self.copy_after = self._vocabulary()
         self.favourites, self.words = words[:3], words[3:]
         self.checked = dict.fromkeys(
-            "prefix_tokens reload_tokens decode_rows steady_steps unaligned_ends shared_rows spec_cycles".split(), 0
+            "prefix_tokens reload_tokens decode_rows steady_steps unaligned_ends shared_rows spec_cycles single_tokens".split(), 0
         )
         self._warm, self._said = set(), time.monotonic()
         return self
@@ -243,6 +243,13 @@ class Generator:
         cell = int(blocks[p // self.block]), p % self.block
         assert 0 < cell[0] < self.num_blocks + 2, f"a cycle writes block {cell[0]} at position {p}"
         self.tok[cell], self.pos[cell], self.hash[cell], self.state[cell] = token, p, mix(h, token), next_state(state, token)
+
+    def one_token(self, token, position, blocks, params):
+        self._read_back(blocks, position)
+        self._put(blocks, position, token)
+        self.resident = None
+        self.checked["single_tokens"] += 1
+        return self._answer(blocks, position, params[:3], params[3])
 
     def spec_cycle(self):
         assert self.resident == "spec", "a cycle on a state another program has disturbed"

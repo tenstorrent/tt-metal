@@ -117,9 +117,12 @@ def test_unknown_inputs_are_refused(model):
 
 
 def test_blocks_are_placed_one_to_one_and_evenly():
-    from models.autoports.meta_models_muse_glimmer_1_5_30b.tt.generator_vllm import place
+    from models.autoports.meta_models_muse_glimmer_1_5_30b.tt.generator_vllm import place, placed
 
     at = place(np.arange(8192))
+    assert np.array_equal(at, placed(8192))
+    for pool in range(1, 70):  # any size: one to one within the pool
+        assert np.array_equal(np.sort(placed(pool)), np.arange(pool)) and placed(pool)[0] == 0
     assert at[0] == 0 and np.array_equal(np.sort(at), np.arange(8192)) and np.array_equal(at // 8, np.arange(8192) // 8)
     # 1 to 16 users that take blocks in turns: the fullest of the 8 banks over 32 blocks of one user, 1 = even, 8 = all on one bank
     fullest = [np.mean([np.bincount(at[(a + n * np.arange(32)) % 8192] % 8, minlength=8).max() / 4 for a in range(0, 8192, 37)]) for n in range(1, 17)]

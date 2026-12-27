@@ -307,6 +307,14 @@ class Generator:
         out.live = np.flatnonzero(np.asarray(step.inputs[1]) >= 0).tolist() if step.inputs is not None else None
         return out
 
+    def one_token(self, token: int, position: int, blocks, params) -> int:
+        """one row's next token on the 1-row lane, waited for. The lanes' state is the host's to load again afterwards"""
+        lane, self.current = self.lanes[1], None
+        lane.load([token], [position])
+        lane.set_table(np.asarray(blocks, np.int32)[None])
+        lane.sampler.set_params([RowParams.make(*params)])
+        return int(self.read_finish(lane.step(True))[0])
+
     # ---------------------------------------------------------------- speculation
     def spec_start(self, size, tokens, positions, leaders, starts, table, params) -> None:
         self.current, self.spec = None, self.spec_by_rows[len(tokens)]

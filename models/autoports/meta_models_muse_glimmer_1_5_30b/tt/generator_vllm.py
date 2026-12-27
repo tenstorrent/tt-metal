@@ -83,6 +83,13 @@ def place(blocks):
     return ((b & ~7) + ((b + turn) & 7)).astype(np.int32)
 
 
+def placed(pool):
+    """place() of every id of a pool; the ids after its last whole group of 8 stay, else some would leave the pool"""
+    ids = np.arange(pool, dtype=np.int32)
+    ids[: pool // 8 * 8] = place(ids[: pool // 8 * 8])
+    return ids
+
+
 def generator_class():
     module, name = os.environ.get("MUSE_GENERATOR", GENERATOR).split(":")
     return getattr(importlib.import_module(module), name)
@@ -96,8 +103,8 @@ class Stats:
             "decode_steps host_sampled_steps decode_tokens host_sampled_tokens reloads table_ranges prefill_calls "
             "prefill_rows prefill_tokens realigned_tokens host_sampled_prefills "
             # cycles on the device, requests in them, tokens they gave; the plugin's steps they answered; starts from host state;
-            # verifies done one position at a time
-            "spec_cycles spec_users spec_tokens spec_steps spec_reloads spec_by_steps spec_switches spec_narrow".split(),
+            # verifies done one position at a time; tokens of a stream that had no room for a cycle
+            "spec_cycles spec_users spec_tokens spec_steps spec_reloads spec_by_steps spec_switches spec_narrow spec_single_tokens".split(),
             0,
         )
         self.prefill_s = 0.0
@@ -237,7 +244,7 @@ class MuseGlimmerForCausalLM:
         self.table = np.zeros((self.max_batch, width), np.int32)  # what the device's table holds (ids of place())
         self.positions = np.full(self.max_batch, -1, np.int64)  # the device's positions
         self.gen.allocate_kv(blocks, self.block, width)
-        self.placed = place(np.arange(blocks))
+        self.placed = placed(blocks)
         self.kv = (blocks, self.block)
         self.spec = None
         if os.environ.get("MUSE_SPECULATE") == "1":
@@ -374,7 +381,8 @@ class MuseGlimmerForCausalLM:
         changed = reload_inputs or reload_page_table or entering.any()
         dirty = self._table_changes(np.asarray(page_table), batch) if changed else []
         sampling = None
-        if on_device and (reload_sampling_params or reset_sampling_state):
+        # (with speculation at every reload: the speculator may have used the 1-row lane since)
+        if on_device and (reload_sampling_params or reset_sampling_state or (reload_inputs and self.spec is not None)):
             sampling = SamplingRows(
                 np.asarray(sampling_params.temperature, np.float32),
                 np.asarray(sampling_params.top_k, np.int32),
@@ -431,13 +439,14 @@ class MuseGlimmerForCausalLM:
                 self.stats.report()
                 return VerifyOutput(mode, argmax_ids=_Pending(a, started=True))
         # A request joined that no cycle can serve (host sampling, a ninth user): the block one position at a time, once.
-        steps, (batch, width) = [], tokens.shape
+        # ids without sampling parameters: every row is greedy, but the step is the host's (min_tokens, say); the ids are the argmax then.
+        drawn, steps, (batch, width) = ids and sampling_params is not None, [], tokens.shape
         for j in range(1 + int(valid[positions[:, 0] >= 0].max())):
             pos = np.where((positions[:, 0] >= 0) & (j <= valid), positions[:, j], -1)
             x = self.decode_forward(torch.from_numpy(np.where(pos >= 0, tokens[:, j], 0)), torch.from_numpy(pos), page_table, self.kv,
-                                    reload_inputs=True, reload_sampling_params=ids, reset_sampling_state=ids,
-                                    sampling_params=sampling_params if ids else None, one_by_one=True)  # fmt: skip
-            steps.append(x)
+                                    reload_inputs=True, reload_sampling_params=drawn, reset_sampling_state=drawn,
+                                    sampling_params=sampling_params if drawn else None, one_by_one=True)  # fmt: skip
+            steps.append(x.argmax(-1) if ids and not drawn else x)
         self.stats.add(spec_by_steps=1)
         out = torch.zeros((batch, width, *([] if ids else [VOCAB])), dtype=torch.int32 if ids else torch.float32)
         for j, x in enumerate(steps):

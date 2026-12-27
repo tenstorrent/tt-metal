@@ -7,7 +7,8 @@ import random
 import hostonly  # noqa: F401
 import numpy as np
 import pytest
-from plugin_sim import BLOCK, CONTEXT, Plugin, plain, schedule, words
+import torch
+from plugin_sim import BLOCK, CONTEXT, K, Plugin, plain, schedule, table, words
 from test_adapter_host import model  # noqa: F401
 
 
@@ -211,3 +212,46 @@ def test_a_dead_requests_cycle_does_not_change_what_a_new_prompt_covers(spec, mo
             p.step()
         assert c["text"] == plain(model, c)
     assert tried > 5
+
+
+@pytest.mark.parametrize("ends", ["none", "often", "always"])
+def test_no_room_for_a_cycle(spec, model, monkeypatch, ends):
+    """a request comes to the end of the context while others leave: its older drafts take more cycles than have room for their rows"""
+    from models.autoports.meta_models_muse_glimmer_1_5_30b.tt import speculator
+
+    monkeypatch.setattr(speculator, "EOS", {"none": frozenset(), "often": frozenset((1013, 1016)), "always": frozenset(range(202048))}[ends])
+    for t in range(120):
+        random.seed(t)
+        p = Plugin(model, 380)
+        users, edge, leave = random.choice([2, 2, 3, 9]), CONTEXT - random.randint(18, 60), random.randint(1, 14)
+        q = p.add(words(edge, t), 5, random.choice([0.0, 1.0]), limit=10**6)
+        others = [p.add(words(50 + i, t * 50 + i), 6 + i, limit=10**6) for i in range(users - 1)]
+        for i in range(60):
+            if i == leave:
+                for x in others:
+                    p.drop(x)
+            if q not in p.live:
+                break
+            p.step()
+        assert len(q["text"]) == CONTEXT and q["text"] == plain(model, q)
+    if ends == "always":
+        assert model.stats.c["spec_single_tokens"], "no trial came to the case"
+
+
+def test_ids_of_a_greedy_step_the_host_samples(spec, model):
+    """min_tokens moves a greedy request's step to the host; the plugin still asks a verify for ids, and gives no sampling parameters"""
+    p = Plugin(model, 350)
+    a, b = p.add(words(200, 1), 1, 0.0, limit=60), p.add(words(90, 2), 2, 0.0, limit=60)
+    for q in (a, b):
+        q["want"] = plain(model, dict(q, text=q["text"] + [0] * 5))
+    tok, pos = torch.zeros((4, 1 + K), dtype=torch.int32), torch.full((4, 1 + K), -1, dtype=torch.int32)
+    valid = torch.zeros(4, dtype=torch.int32)
+    for r, (q, n) in enumerate(((a, 3), (b, 2))):  # b's second draft is wrong
+        at = len(q["text"]) - 1
+        p.grow(q, at + K + 2)
+        tok[r, : 1 + n] = torch.tensor(q["want"][at : at + 1 + n])
+        pos[r, : 1 + n], valid[r] = at + torch.arange(1 + n), n
+    tok[1, 2] += 1
+    out = model.decode_forward(tok, pos, table(a["blocks"], b["blocks"], batch=4), model.kv, num_valid_drafts=valid, accepted_counts=torch.ones(4),
+                               spec_mode="argmax_ids", reload_inputs=True, read_from_device=False).argmax_ids  # fmt: skip
+    assert out[0, :4].tolist() == a["want"][201:205] and out[1, :2].tolist() == b["want"][91:93]
