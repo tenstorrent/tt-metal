@@ -263,8 +263,9 @@ sure token is lost 5 times by the devices, 4 times by fp32. No sign of a systema
 | own_*, all four | 11,188 | 0.0169 -> 0.0114 | 0.0055 +-0.0006 | 95.63 -> 96.30 |
 | eight held-out replies, chosen by a rule before any KL was seen | 15,474 | 0.0237 -> 0.0173 | 0.0064 +-0.0006 | 94.62 -> 95.55 |
 | reason, code, agentic | 4,389 | 0.0106 -> 0.0083 | 0.0024 +-0.0006 | 97.02 -> 97.22 |
+| own_swe32k, first 24,576 tokens of an agent run | 8,466 | 0.0083 -> 0.0066 | 0.0017 +-0.0004 | 97.09 -> 97.45 |
 
-All 15 texts gain. Same format and size, so no cost in speed is expected. One condition its author had set is **missed**: no token with a new large error (KL from below 0.5 to above 1): 4 new, 11 gone (12 before, 6 after above 1); in read text 13 new, 51 gone.
+All 16 texts gain; on own_swe32k by as much at 16K-24K as at 2K-8K. Same format and size, so no cost in speed is expected. One condition its author had set is **missed**: no token with a new large error (KL from below 0.5 to above 1): 4 new, 11 gone (12 before, 6 after above 1); in read text 13 new, 51 gone.
 It is reported as missed; whether the weights ship is decided by the bounds of this section, measured on the devices. No text of any eval was used in the fit. 17 of
 20,992 experts saw fewer than 32 tokens in the fit; their output error falls as much as the others' (0.58 of plain rounding's energy, at most 0.64), because their own few tokens hardly count (ref/README.md).
 
