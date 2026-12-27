@@ -2955,3 +2955,52 @@ the error of projected queries and smaller reductions in
 the error of most full layer outputs. Some single-token
 results were worse. This motivates a complete model
 measurement before choosing the release precision.
+
+### Exact overlapped probability split after clearing the accumulator
+
+At fcb24b950d2 the only kernel change since the last failure
+was explicitly clearing the lower half of DEST after copying
+the first two tiles of the next head to 4 and 5. The same
+`--probe-pv-overlap` test passed. This result supports the
+stale accumulator diagnosis. The command used mode 4,
+split K and V, Q4 K5, PV grid 5×0 and the same teacher
+and joins as the earlier probability grid study. The
+overlapped path uses this grid independently of Q or K
+clipping. The first, repeated and re-disabled outputs
+matched all 8,388,608 entries of the original mixed
+tensor exactly, including both planes on all four ranks.
+T1024 matched eight independent T128 dispatches with
+the same initial cache. L12 and L19 passed their original
+tests of counted and packed layouts, cache writes, prompt
+widths and decode buckets. All 23 saved FP32 comparison
+records reproduced the non-overlapped Q4 K5 records at
+09f963af848 exactly.
+
+| L5 SDPA at 1M (T1024) | Five synchronized measurements, ms | Median, ms |
+|:---|---:|---:|
+| Before | 242.982, 245.798, 246.435, 246.421, 246.417 | 246.417 |
+| Overlapped | 229.767, 231.319, 232.683, 233.197, 233.483 | 232.683 |
+| After | 243.832, 246.470, 246.475, 246.607, 246.526 | 246.475 |
+
+The mean of the two control medians exceeds the candidate
+by 13.763 ms (5.59%), slightly below the initial 15–22 ms
+forecast. With six layers and linear cost over 1024 chunks
+of increasing context, that projects to 42.28 s saved at
+1M, or 3% of a 1409 s baseline. The measured 232.68 ms is
+still 2.01× the 115.6 ms matmul floor. This projection
+excludes changes outside the attention mixer. At prefix
+zero the L12 whole layer used 2254.88 µs at T1024 versus
+2249.27 µs in the earlier control. Most work there is
+outside the full-page branch.
+
+The candidate can be selected for integrated validation
+with `CASCADE_PV_OVERLAP=1`, paired probabilities and
+values, fixed peak and the 5×0 grid. Only the T1024
+complete-page branch changes. Use REPORT.md for final
+integrated measurements and settings. Device 10:15:40–
+10:16:52 UTC on December 27, .020 h versus .025 h
+estimated. Other queued work delayed the trial about
+.33 h after the fix. Preparing and checking the records
+at 09:49:52–09:53:17, 09:55:51–09:56:24 and 10:16:39–
+10:17:19 used approximately .077 h versus .1 h estimated,
+including time observing these device runs.
