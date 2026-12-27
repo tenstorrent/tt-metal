@@ -415,6 +415,21 @@ With the first two: about 10.1 ms below 2048 tokens and 10.7 past them.
   - Layer 0's `o_proj` 1.3e-2 and streams 1.9e-2: FAIL. Bfp8 weights alone move them by 1.1e-2 and 1.7e-2; against the reference with these weights they are at 4.5e-3 and 7.8e-3.
   - Sums from the device's own query, layer 5 at 1030: 1.2e-2, FAIL. Cause: the reference took the rows that this pass writes itself from fp32; with the devices' own rows it is 2.2e-3 (layer 0: 9.7e-3 and
     5.5e-3). Added as a check of its own; the old one stays and fails. Past 2048 the choice of groups comes on top, and the FPU's sums in lanes of 8, both found on the 16-user program.
+- **The experts' item, layers 7, 8, 14, 39 with the fitted experts: FAILS in all four** (9c9cdc187cb, 27 December 06:19Z, `1227_061749_spec.log`; 8 rows of reason, positions 709-1963). The run still had the
+  limits 2e-2 for the latent and 3e-2 for the shared expert, raised in 9b1ae11c845 and taken over here when they had long been put back elsewhere, and 0.25 for the sum of the experts and `moe_up`, where
+  `test_dec.py` has had 0.2 from its first version. All four are at the first limit since bae93b009f6; the results below are judged by it. By the limits of the run only layer 7's sum failed.
+
+  | Worst of 8 rows | limit | layer 7 | layer 8 | layer 14 | layer 39 | formats alone, on the host (7, 8, 14, 39) |
+  |---|---|---|---|---|---|---|
+  | latent (moe_in) | 5e-3 | 9.8e-3 FAIL | 1.0e-2 FAIL | 8.3e-3 FAIL | 6.6e-3 FAIL | 9.9e-3, 1.0e-2, 8.4e-3, 6.6e-3 |
+  | shared expert | 1e-2 | 9.8e-3 | 7.5e-3 | 1.1e-2 FAIL | 1.3e-2 FAIL | 9.8e-3, 7.5e-3, 1.1e-2, 1.3e-2 |
+  | sum of the experts | 0.2 | 2.6e-1 FAIL | 9.9e-2 | 8.6e-2 | 1.7e-1 | 1.2e-1, 9.9e-2, 8.6e-2, 1.7e-1 |
+  | moe_up | 0.2 | 2.4e-1 FAIL | 8.8e-2 | 7.6e-2 | 1.6e-1 | 1.2e-1, 8.7e-2, 7.6e-2, 1.6e-1 |
+
+  Layer 7's sum: one row of 8 has another expert than fp32. The log does not say which row or which expert. On the host, with one row's 16th expert exchanged for its 17th and the other seven as in fp32, only
+  position 1028 (expert 131 against 451, gap 2.4e-5 at scores of 0.117) gives the devices' figures, and it gives all five: sum 2.63e-1 with median 9.2e-2, `moe_up` 2.41e-1 with median 8.6e-2, 91 distinct
+  experts. The next largest is 2.36e-1. So the failure is this one expert at a near tie, inferred and not read back. The formats' own scores do not make this exchange (gap 2.8e-5), and the devices' scores were
+  not read. With fp32's experts the row is at 0.13 with the plain and 0.08 with the fitted weights; in fp32 arithmetic the exchange alone costs 0.25. The same row alone and in row 5 of 8 has the same bits.
 
 - **First run of the drafter (1226_135945): stopped before the drafter ran.** Explanation from the code: a launch found its first entry in the item table as item number mod table length, so the second of
   two passes with no drafter between them started at the drafter's items. Since dd73cdf633f the pass starts at the table's start and the drafter behind the pass's items (`first_entry` in `s.hpp`).
