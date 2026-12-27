@@ -277,3 +277,23 @@ The bound at 32,768 is 0.030 ms per us x 2.0 us = 0.061 ms, below 0.08. The 2.0 
 At 131,072 the share at 2 us is also below the rule's 0.7. The bound takes it that sooner ids save per us what later ones cost, which this run does not show.
 
 16-user kernels, compiled on the host from d1f450664e9 (last build compared) and from 02914c3a3f8 (with `page`): 15 kernels, 32 binaries, all equal by SHA-256.
+
+### Where one user stands, 27 December: ring + dsa + `page`
+Parts of the step from run 1227_111908 (c7da6642602; the program that is the default since 02914c3a3f8), ms, mean of 16 steps, one in every 16 positions, chip 0. The text's blocks repeat at 1,048,576. On real pages the final build is measured by `work/gap/final_real.sh COMMIT`.
+
+| Part | 4,096: measured | floor | gap | 32,768: measured | floor | gap | 131,072: measured | floor | gap | 1,048,576: measured | floor | gap |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| window attention, 30 | 1.542 | 2.167 | -0.625 | 1.584 | 2.167 | -0.583 | 1.677 | 2.167 | -0.490 | 1.695 | 2.167 | -0.473 |
+| sparse attention, 12 | 0.954 | 0.473 | 0.481 | 0.952 | 0.484 | 0.468 | 1.172 | 0.521 | 0.651 | 1.669 | 0.865 | 0.804 |
+| experts, 41 | 2.985 | 1.840 | 1.144 | 2.981 | 1.840 | 1.141 | 3.011 | 1.840 | 1.171 | 3.004 | 1.840 | 1.164 |
+| dense, 1 | 0.047 | 0.066 | -0.019 | 0.047 | 0.066 | -0.020 | 0.047 | 0.066 | -0.019 | 0.047 | 0.066 | -0.019 |
+| start with the embedding, 1 | 0.011 | 0.000 | 0.011 | 0.011 | 0.000 | 0.011 | 0.011 | 0.000 | 0.011 | 0.011 | 0.000 | 0.011 |
+| engram, 4 | 0.187 | 0.049 | 0.138 | 0.193 | 0.049 | 0.144 | 0.189 | 0.049 | 0.140 | 0.190 | 0.049 | 0.141 |
+| head and sampler, 1 | 0.153 | 0.193 | -0.040 | 0.152 | 0.193 | -0.040 | 0.153 | 0.193 | -0.040 | 0.152 | 0.193 | -0.041 |
+| between steps, 1 | 0.070 | 0.000 | 0.070 | 0.070 | 0.000 | 0.070 | 0.070 | 0.000 | 0.070 | 0.069 | 0.000 | 0.069 |
+| sum | 5.948 | 4.788 | 1.159 | 5.990 | 4.799 | 1.191 | 6.329 | 4.836 | 1.493 | 6.837 | 5.180 | 1.657 |
+| the step on the host's clock | 5.952 (-0.08 %) | as built 5.109 |  | 5.990 (-0.00 %) | as built 5.120 |  | 6.326 (+0.05 %) | as built 5.157 |  | 6.842 (-0.07 %) | as built 5.501 |  |
+
+What `page` took away is what the explanation above said: the window items are 0.11 to 0.16 ms shorter than on the real pages with ring + dsa, and the step hardly goes with the position any more (32,768 tokens: 5.97 to 6.01 ms over the stretches; with ring + dsa on real pages 6.00 to 6.65). Other data in the two runs, so this is not a comparison to the last hundredth.
+Not done, largest open bound first: q_a and kv_a split over the chips (0 to 0.2 ms, needs a measured exchange first), engram projections earlier (at most 0.14), five more bursts of ring (about 0.1 by the slope of ring 56 + 8), sooner ids (at most 0.061 by the run above), four steps per launch (0.057 measured, up to three steps too many at a stop). Guessed experts: at most about 0.1, not planned.
+Tried and out: late writes, lists. The step at 32,768 tokens is 5.99 ms against 4.80 of the floor and 5.12 of the bytes as they are laid out.
