@@ -3514,11 +3514,12 @@ m2::KernelSpec make_compute_kernel(
     return compute;
 }
 
-// The partials scratchpad (one tile when K is not split: the kernel names it either way) and the compute semaphore
-// that orders its PACK writes before the UNPACK reload. No scratchpad when the partials are on the out shard.
+// The partials scratchpad (one tile when the kernel packs no partials, see utilities::packs_partials: the kernel names
+// it either way) and the compute semaphore that orders its PACK writes before the UNPACK reload. No scratchpad when
+// the partials are on the out shard.
 m2::Group<m2::ScratchpadSpec> make_partials_scratchpad(
     bool partials_on_out,
-    uint32_t num_k_blocks,
+    bool packs_partials,
     uint32_t tiles,
     uint32_t tile_size,
     tt::DataFormat format,
@@ -3528,7 +3529,7 @@ m2::Group<m2::ScratchpadSpec> make_partials_scratchpad(
     }
     return {m2::ScratchpadSpec{
         .unique_id = RO_INTERM0_SCRATCH,
-        .size_per_node = (num_k_blocks > 1 ? tiles : 1) * tile_size,
+        .size_per_node = (packs_partials ? tiles : 1) * tile_size,
         .data_format_metadata = format,
         .tile_format_metadata = tile,
     }};
@@ -4617,7 +4618,13 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifacts(
         .dataflow_buffers = std::move(dataflow_buffers),
         .semaphores = std::move(semaphores),
         .scratchpads = make_partials_scratchpad(
-            partials_on_out, num_blocks, interm0_CB_tiles, interm0_single_tile_size, interm0_data_format, output_tile),
+            partials_on_out,
+            operations::experimental::quasar::matmul::utilities::packs_partials(
+                num_blocks, bias_tensor.has_value(), fp32_dest_acc_en, bias_data_format),
+            interm0_CB_tiles,
+            interm0_single_tile_size,
+            interm0_data_format,
+            output_tile),
         .tensor_parameters = std::move(tensor_parameters),
         .work_units = std::move(work_units),
     };
@@ -5606,7 +5613,13 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifacts(
         .dataflow_buffers = std::move(dataflow_buffers),
         .semaphores = std::move(semaphores),
         .scratchpads = make_partials_scratchpad(
-            partials_on_out, num_blocks, interm0_CB_tiles, interm0_single_tile_size, interm0_data_format, output_tile),
+            partials_on_out,
+            operations::experimental::quasar::matmul::utilities::packs_partials(
+                num_blocks, bias_tensor.has_value(), fp32_dest_acc_en, bias_data_format),
+            interm0_CB_tiles,
+            interm0_single_tile_size,
+            interm0_data_format,
+            output_tile),
         .tensor_parameters = std::move(tensor_parameters),
         .work_units = std::move(work_units),
     };

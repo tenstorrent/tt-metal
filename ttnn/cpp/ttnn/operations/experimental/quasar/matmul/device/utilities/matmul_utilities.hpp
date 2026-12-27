@@ -57,6 +57,13 @@ uint32_t estimate_interm_tile_size(
 // has only been run with bf16 / fp32 partials.
 tt::DataFormat get_interm_data_format(bool packer_l1_acc_en, bool fp32_dest_acc_en, tt::DataFormat output_data_format);
 
+// Whether the fused-bias compute kernel packs partials: when K is split into chunks, and for one chunk with a Float32
+// bias at a 32-bit Dest (its bias pass). The partials then need one output block, else the scratchpad is one tile.
+inline bool packs_partials(
+    uint32_t num_k_blocks, bool has_bias, bool fp32_dest_acc_en, tt::DataFormat bias_data_format) {
+    return num_k_blocks > 1 || (has_bias && fp32_dest_acc_en && bias_data_format == tt::DataFormat::Float32);
+}
+
 /**
  * L1 stride of an interleaved operand's tiles in the reader buffers: the tile size rounded up to the NOC's DRAM
  * read alignment, so every tile's L1 offset matches its DRAM page offset modulo that alignment. 64 B on Blackhole

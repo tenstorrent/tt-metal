@@ -476,7 +476,11 @@ static ttnn::device_operation::ProgramArtifacts create_program_dram_sharded_spec
     // One tile when K is not split: the kernel names the scratchpad either way.
     scratchpads.push_back(ScratchpadSpec{
         .unique_id = INTERMED0_SCRATCH,
-        .size_per_node = (num_blocks > 1 ? out_block_tiles : 1) * interm0_single_tile_size,
+        .size_per_node = (operations::experimental::quasar::matmul::utilities::packs_partials(
+                              num_blocks, bias_tensor.has_value(), fp32_dest_acc_en, bias_data_format)
+                              ? out_block_tiles
+                              : 1) *
+                         interm0_single_tile_size,
         .data_format_metadata = interm0_data_format,
         .tile_format_metadata = output_tile,
     });

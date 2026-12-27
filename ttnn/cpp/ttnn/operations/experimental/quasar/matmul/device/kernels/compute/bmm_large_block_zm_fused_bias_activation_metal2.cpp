@@ -24,8 +24,10 @@
 //     the compute semaphore `packed` (one count per engine) orders them (no DFB): PACK ups after the last partials
 //     pack, UNPACK takes it for the reload.
 //   - The last chunk seeds Dest with partials + bias (add_tiles_bcast<ROW> or add_tiles; a plain copy without bias),
-//     adds its matmul on top and packs to out. With one chunk the seed is the bias alone. There is no separate bias
-//     pass. Packer ReLU (PACK_RELU) applies to the final pack only, so it sees the full sum.
+//     adds its matmul on top and packs to out. With one chunk the seed is the bias alone, and there is no separate
+//     bias pass, except for a 32-bit bias (Float32 at a 32-bit Dest): it cannot seed Dest through the Src registers,
+//     so the one chunk is packed as partials and a pass of its own reloads partials + bias (the legacy route). Packer
+//     ReLU (PACK_RELU) applies to the final pack only, so it sees the full sum.
 //   - Bias is used on the last chunk because the reader pushes it after the block's last in1 chunk.
 //   - untilize_out: the final subblocks are untilized from Dest straight into out.
 //   - SFPU_ACTIVATION: the SFPU thread applies the activation (activation_type, activation_param0..2) to each final
@@ -228,9 +230,13 @@ void kernel_main() {
     constexpr bool ROW_BIAS = get_arg(args::row_broadcast_bias);  // else elementwise add of a full bias tile
     DataflowBuffer bias(dfb::cb_bias);
     constexpr bool FUSE = true;
+    // One chunk and a 32-bit bias: a pass after the chunk adds the bias (see the header comment).
+    constexpr bool BIAS_PASS = NUM_K == 1 && ex::llk_direct_path_format<Bias::descriptor.format, DST_ACCUM_MODE>();
 #else
     constexpr bool FUSE = false;
+    constexpr bool BIAS_PASS = false;
 #endif
+    constexpr std::uint32_t PASSES = NUM_K + BIAS_PASS;
 
     // matmul: in0 -> SrcB, in1 -> SrcA.
     ckernel::compute_kernel_hw_startup<SrcOrder::Reverse>(in0_front(), in1.front<In1>(), part);
@@ -263,32 +269,52 @@ void kernel_main() {
                 constexpr std::uint32_t part_base = 0;
 #endif
                 bool mine = false;  // this engine has a subblock in this block (the same ones in every chunk)
-                for (std::uint32_t k = 0; k < NUM_K; ++k) {
-                    const bool last = k == NUM_K - 1;
-                    const bool reload = last && NUM_K > 1;
+                for (std::uint32_t k = 0; k < PASSES; ++k) {
+                    const bool last = k == PASSES - 1;
+                    const bool reload = last && PASSES > 1;
+                    const bool mm = !BIAS_PASS || k < NUM_K;  // false in the bias pass: no chunk, no matmul
 #ifdef IN0_TRANSPOSE_TILE_PATH
-                    // Transpose the chunk tile by tile into the matmul's in0 (the transpose is the unpack between
-                    // each wait and pop, its pack the TDMA op between each reserve and push).
-                    ex::transpose_init(in0_t.front<In0T>());
-                    ex::pack_init(in0.back<In0>());
-                    for (std::uint32_t t = 0; t < in0_block_num_tiles; ++t) {
-                        in0_t.wait_front(1);
-                        in0.reserve_back(1);
-                        ckernel::tile_regs_acquire();
-                        ex::transpose_tile(in0_t.front<In0T>(), 0, 0);
-                        ckernel::tile_regs_commit();
-                        ckernel::tile_regs_wait();
-                        ex::pack_tile(in0.back<In0>(), 0, 0);
-                        ckernel::tile_regs_release();
-                        in0.push_back(1);
-                        in0_t.pop_front(1);
+                    if (mm) {
+                        // Transpose the chunk tile by tile into the matmul's in0 (the transpose is the unpack between
+                        // each wait and pop, its pack the TDMA op between each reserve and push).
+                        // A 32-bit in0 does not fit the Src registers: it goes straight to Dest and is transposed
+                        // there.
+                        constexpr bool IN0T_DIRECT =
+                            ex::llk_direct_path_format<In0T::descriptor.format, DST_ACCUM_MODE>();
+                        if constexpr (!IN0T_DIRECT) {
+                            ex::transpose_init(in0_t.front<In0T>());
+                        }
+                        ex::pack_init(in0.back<In0>());
+                        for (std::uint32_t t = 0; t < in0_block_num_tiles; ++t) {
+                            in0_t.wait_front(1);
+                            in0.reserve_back(1);
+                            ckernel::tile_regs_acquire();
+                            if constexpr (IN0T_DIRECT) {  // each init reprograms the math thread: both per tile
+                                ex::copy_direct_to_dest_init(in0_t.front<In0T>());
+                                ex::tile_regs_borrow<ckernel::DstClient::MATH, ckernel::DstClient::UNPACK>();
+                                ex::copy_direct_to_dest_tile(in0_t.front<In0T>(), 0, 0);
+                                ex::tile_regs_return<ckernel::DstClient::MATH, ckernel::DstClient::UNPACK>();
+                                ex::transpose_dest_init();
+                                ex::transpose_dest_tile(0);
+                            } else {
+                                ex::transpose_tile(in0_t.front<In0T>(), 0, 0);
+                            }
+                            ckernel::tile_regs_commit();
+                            ckernel::tile_regs_wait();
+                            ex::pack_tile(in0.back<In0>(), 0, 0);
+                            ckernel::tile_regs_release();
+                            in0.push_back(1);
+                            in0_t.pop_front(1);
+                        }
+                        ex::matmul_block_init<SW, SH, KT>(in0_front(), in1.front<In1>(), IN1_TRANSPOSE);
                     }
-                    ex::matmul_block_init<SW, SH, KT>(in0_front(), in1.front<In1>(), IN1_TRANSPOSE);
 #endif
+                    if (mm) {
 #ifndef IN0_RESIDENT
-                    in0.wait_front(in0_block_num_tiles);
+                        in0.wait_front(in0_block_num_tiles);
 #endif
-                    in1.wait_front(in1_block_num_tiles);
+                        in1.wait_front(in1_block_num_tiles);
+                    }
 #ifdef FUSE_BIAS
                     // Pushed once when num_blocks_w_dim == 1 (resident for every block), else once per block.
                     if (last && ((b == 0 && bh == 0 && bw == 0) || num_blocks_w_dim > 1)) {
@@ -345,7 +371,7 @@ void kernel_main() {
                                         ex::add_tiles(pf, bf, part_base + s * SUB + i, bias_tile(i), i);
                                     }
                                 }
-                            } else if (last) {  // one chunk: the bias alone
+                            } else if constexpr (PASSES == 1) {  // one chunk: the bias alone
                                 const Bias bf = bias.front<Bias>();
                                 if constexpr (ROW_BIAS) {  // the op reads src tile 0: window the bias per tile
                                     ex::unary_bcast_init<BroadcastType::ROW>(bf);
@@ -365,11 +391,11 @@ void kernel_main() {
                                 copy_to_dest<SW, SH>(part, part_base + s * SUB);
                             }
 #endif
-                            if (last && (FUSE || reload)) {
+                            if (mm && last && (FUSE || reload)) {
                                 ex::matmul_block_init<SW, SH, KT>(in0_front(), in1.front<In1>(), IN1_TRANSPOSE);
                             }
 #ifndef SKIP_COMPUTE
-                            for (std::uint32_t kt = 0; kt < KT; ++kt) {
+                            for (std::uint32_t kt = 0; mm && kt < KT; ++kt) {
                                 const std::uint32_t i0 = in0_off + kt;
                                 const std::uint32_t i1 = in1_off + kt * in1_block_w;
                                 if (padded) {
@@ -420,13 +446,21 @@ void kernel_main() {
                         }
                     }
 #endif
-                    if constexpr (NUM_K > 1) {
-                        if (k == NUM_K - 2) {
+                    if constexpr (PASSES > 1) {
+                        if (k == PASSES - 2) {
                             PACK((packed.up(1)));  // the partials are complete: the last chunk reloads them
                         }
                         if (reload) {
                             UNPACK((packed.down(1)));  // after the reload's unpacks
                         }
+                    }
+                    if (!mm) {
+                        // The bias pass programmed the unpacker and the math thread for its add. The next block's
+                        // matmul needs its init again (the legacy kernel re-inits here too).
+                        if constexpr (batch > 1 || num_blocks_w_dim > 1 || num_blocks_h_dim > 1) {
+                            ex::matmul_block_init<SW, SH, KT>(in0_front(), in1.front<In1>(), IN1_TRANSPOSE);
+                        }
+                        continue;  // the bias pass took no chunk
                     }
                     if (!mine) {  // the unpack the hardware needs between each buffer's wait and pop
 #ifndef IN0_RESIDENT

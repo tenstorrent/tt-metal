@@ -1833,7 +1833,9 @@ def test_fp32_transposed_on_a_ragged_in1_mcast_grid(device, transposed, with_bia
 
 def test_fp32_fused_bias_on_a_ragged_in1_mcast_grid(device):
     # An explicit 1D in1-multicast config fuses the bias, so the noop compute on the ragged grid's padding cores
-    # also consumes the float32 bias. Nine one-tile blocks of M never fill whole rows of cores.
+    # also consumes the float32 bias. Nine one-tile blocks of M, five per core: two cores never fill a row of
+    # cores. A core deals its blocks round-robin over up to four engines, so the fifth block is the first engine's
+    # second: its matmul runs after that engine's bias pass and needs the matmul init again.
     torch.manual_seed(0)
     M, K, N = 288, 64, 32
     a, b, bias = torch.randn(M, K), torch.randn(K, N), torch.randn(1, N)
@@ -1847,7 +1849,7 @@ def test_fp32_fused_bias_on_a_ragged_in1_mcast_grid(device):
         out_subblock_w=1,
         out_block_h=1,
         out_block_w=1,
-        per_core_M=1,
+        per_core_M=5,
         per_core_N=1,
         fuse_batch=True,
         fused_activation=None,
