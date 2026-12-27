@@ -53,7 +53,7 @@ CMD=("$CK/python_env/bin/python" -m vllm.entrypoints.cli.main serve "$SNAP" --se
   --max-model-len "$CONTEXT" --max-num-seqs "$USERS" --block-size "$BLOCK"
   --enable-chunked-prefill --max-num-batched-tokens "$CHUNK"
   --async-scheduling --enable-prefix-caching --enable-prompt-tokens-details --enable-force-include-usage
-  --chat-template "$M/serve/chat_template.jinja"
+  --chat-template "$M/serve/chat_template.jinja" --chat-template-content-format openai  # vLLM's guess, "string", puts a newline between text parts
   --reasoning-parser-plugin "$M/serve/muse_parsers.py" --reasoning-parser muse_served
   --tool-parser-plugin "$M/serve/muse_parsers.py" --tool-call-parser muse_served --enable-auto-tool-choice
   --middleware reply_log.ReplyLog

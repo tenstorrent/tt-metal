@@ -135,6 +135,8 @@ and 47.6 ms to the first token; measured 3.2 x the first and 0.56 x the second: 
 - **Structured output was ignored without a word, forced tool calls were not enforced** (every build b1 to b11; same review, fixed in 2cf5a9fa499). `response_format`, `structured_outputs`, `tool_choice` "required" or a named tool now hold for the whole reply, with thinking on or off, or
   the request gets a 400. The same rewrite of serve/muse_parsers.py makes a stream add up to the complete reply however it is cut (cut tool calls leaked into the text, quoted tool tags cut an answer short). On 2442 recorded replies of the evals the old and the new parser give the same message.
   tests/test_constrained_serving.py: 92 of 92 on the stand-in, 4 of 92 before.
+- **A message sent as several text parts got a newline between them** that the model's template does not write (every build b1 to b11, fixed with `--chat-template-content-format openai`). Compared with the stock template on the stand-in, token for token: strings and single parts were
+  equal before and after, two parts and a system message of parts are equal now.
 - **The reply log stopped for good at the first write error** (fixed in 94bb2be4772): it retries, holds at most 64 MB, and says how many replies it dropped.
 - **A prompt could be computed over a shared prefix that was not written yet** (every build b1 to b10, with and without speculation; found 2026-12-26 22:16Z by a review of the code, fixed in d520eb6281f). A prefill call can hold the rest of prompt A and a
   new prompt C with the same beginning. vLLM hashes A's blocks when it schedules them, so C gets a prefix hit on blocks that A writes in this very call, and the plugin puts new requests first: C read them before they were written. C's
@@ -352,6 +354,7 @@ The plugin's AGENTS.md (section 6) asks for a person's approval of every new mod
 - With 9 to 16 users each gets one draft per cycle, so speculation gains less than with fewer users, and least at short contexts.
 - Requests with `logit_bias`, `min_p` or a repetition, presence or frequency penalty are sampled on the host (about 50 tokens/s for one user). While one of them runs, nobody in its steps speculates. Seeded neighbours
   keep their seeds, but a draw made on the host may pick another token than the device's draw would. The same holds beside requests with `logprobs`, `top_k` outside 1 to 64, `min_tokens`, `bad_words`, `allowed_token_ids` or structured output.
+- A tool result sent as several text parts gets a newline between the parts: vLLM joins them before the template sees them.
 - Structured output: a schema that xgrammar cannot enforce gets a 400. A forced tool call cannot be combined with `continue_final_message` (400). `pattern` and length limits of string tool parameters are not enforced. `parallel_tool_calls: false` holds for forced calls only, not under `tool_choice` "auto".
 - A reply that ends by itself (not by `max_tokens`) may leave one speculation cycle running, up to 20 ms, before the next prompt starts.
 - Under a stream of long prompts the running users share the device with the prefill: 5.6 tokens/s in the worst 5 s, above the target of 5 but not by much.
