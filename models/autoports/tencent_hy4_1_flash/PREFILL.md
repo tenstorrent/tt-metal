@@ -301,6 +301,22 @@ The saving rests on 9 cycles a score that is passed over (measured) and on two g
 most 508 us at 32K on layer 5, 517 on layer 1, and 1,121 at 131K.** B's gain, which had not shown in whole prompts: about 100 us a pass on the slowest core at 32K, 4.8 ms a chunk (7 were expected).
 Scores seen on the boards: -11.1 to 1.8.
 
+**p_aclock, 27.12. 09:12Z (30cbba83614, 47 s): A misses its limit at 32K by 5 and 3 us, and meets it at 131K.** Slowest core, us a pass:
+
+| Place | Before | A | Saved | Limit | |
+|---|---|---|---|---|---|
+| 32K, layer 5 | 608 | 513 | 95 | 508 | missed |
+| 32K, layer 1 | 617 | 520 | 97 | 517 | missed |
+| 131K, layer 5 | 1,571 | 1,028 | 543 | 1,121 | met |
+| 1M, layer 5 | 7,144 | 3,442 | 3,702 | none set | |
+
+Decision of the main session, 09:14Z: A is not dropped for that. The two limits stay as they were set and are missed. They were there to judge from clocks whether A is worth its hours, not whether it is right. The
+run's rule for keeping a change is served speed and accuracy; A changes no bit and is faster at every length measured. This does not apply to any check of results: those stay as they are.
+**What decides instead, fixed before the run:** wave 1 against today's build, whole prompts in turns on one opening, at least three rounds each at 128, 512, 2048, 4096, 32768 and 131072 tokens and one at
+1,040,384: no length slower by more than 0.5 % (mean, beyond two standard errors), 131072 faster by at least 2 %, all checksums of the 16 path cases equal. One of them missed: A goes out.
+Open before that: the job itself ended with rc 1, because no case took the path "last portion without a tile of this core's" (to be taken at least once, with the right groups), and the checksums of the
+chosen groups at these four places have to be compared with the old form's.
+
 **p_fedge3, 27.12. 08:07Z (rc 1): the fused edge delivers wrong next inputs at 2048 tokens.** In three runs 378,144 / 378,147 / 378,099 of 50.2 million bytes differ from the three programs; images, post
 weights and residual are equal and nothing lies outside the regions. Cause open: unread memory in the comparison, a hole in what the edge delivers, or a race; not even which side is wrong is known.
 The test then stopped by a fault of its own (a program that had not run before its trace was captured), so there is no time, and 512, 128 and the other edge have not run. p_ffuse is withdrawn. If it is
@@ -344,6 +360,24 @@ chain is not faster at 128, that size keeps the three programs.
 
 p_ffuse (27.12. 09:01Z, rc 1, 133 s) stopped before any comparison: the text "reason" has 2,027 tokens and the case needs 2,048. A fault of the arguments, mine and P4's. Again as p_ffuse2 with mixed4k (4,096
 tokens), same commit. No other queued job of prefill takes a text shorter than its case.
+
+**p_ffuse2, 27.12. 09:04 to 09:11Z (7f50d406588, mixed4k, layers 0 to 5, rc 1): 0 words differ between the two chains** in residual, post weights, sparse pool and rings, program by program, as traces in every order of
+sizes, with chip 2 late and with a ring of one packet; all six paths taken, lane flags right. Saved, ms a chain of nine fused edges: 2048 0.757 +- 0.482 (84 us an edge), 512 0.116 +- 0.065 (13), 128
+-0.027 +- 0.024 (-3). So by the rule 128 keeps the three programs. The job fails because one compared area is all zero at all three sizes and so proves nothing. By the code it is the open group, written only
+if a chunk's end is no multiple of 4. p_ffuse3 (90acd12ea93: A and the edge at 512 and 2048) names such areas, runs both chains also with T - 2 tokens, and fails if an area was never written at a size.
+
+**p_fmix_b, 27.12. 09:11Z (5f6700fbec0, rc 0): item 8 works: large and small tasks in turns save 121 to 139 us a layer at 2048.** Layer 2, mixed4k, three rounds in turns on one opening, slowest chip, us:
+
+| Order | Round 1 | Round 2 | Round 3 | Mean |
+|---|---|---|---|---|
+| as served | 1834 | 1868 | 1826 | 1843 |
+| MIX=1 | 1704 | 1735 | 1727 | 1722 |
+| MIX=40 | 1729 | 1667 | 1747 | 1714 |
+| MIX=79 | 1682 | 1716 | 1712 | 1703 |
+
+At 512: 1246 against 1202 and 1202; at 128: 943 against 970 and 948 (one round each). With 40 expert layers that is about 5 ms a chunk at 2048. Last bits change (errors max 4.7e-3 instead of 4.8e-3), so it needs the paired KL.
+**It also changes item 5's comparison:** against halves in the new order the double chunk would save only about 340 us (2 x 1703 - 3063), if it does not gain from the order itself. The stage is stopped until a
+probe has measured both halves and the double chunk in both orders, in turns, six rounds, on two layers. Rule unchanged: 475 us a layer, against the form that would be served.
 
 **p_clkheads2 (rc 0, 82 s): item 2 passes its rule but changes its form.** A block of latents costs the heads 2.6 us at every length (rule 2.3), but three makers need 2.7 us a block, so on long rows the makers are the
 limit. Part a) gives nothing: it speeds up set 2, which is never the slowest. Dropped. Instead: b) exponentials on the pack thread, the makers' hand-over beside the making of the next half, and faster masks.
