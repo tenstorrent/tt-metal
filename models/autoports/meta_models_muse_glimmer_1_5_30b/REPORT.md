@@ -1,8 +1,8 @@
-**Status:** current item: findings of the second review (server crashes, structured output, reply log) and build b12 with them | started: 2026-12-27T00:33Z | next: all short checks, the gated evals, GPQA-198 and Omniscience on b12, then accuracy at 524K and the final tables | decode DRAM utilization (batch 1, 32K): 0.985 (14.31 ms, HiFi3)
+**Status:** current item: short prompts share a prefill chunk (first token at 2 to 16 users), then build b13 with it | started: 2026-12-27T02:26Z | next: all short checks, the gated evals, GPQA-198 and Omniscience on b13, then accuracy at 524K and the final tables | decode DRAM utilization (batch 1, 32K): 0.985 (14.31 ms, HiFi3)
 
 # Muse-Glimmer-1.5-30B on QB2 (1×4 Blackhole)
 ## Gates
-Measured on build b10 (01da36d90d3). b10 does not ship: it has a storage defect (a5e089cf685 fixes it), and b11 has requests that end the server (see Defects); every gate is measured again on b12.
+Measured on build b10 (01da36d90d3). b10 does not ship: it has a storage defect (a5e089cf685 fixes it), and b11 has requests that end the server (see Defects); every gate is measured again on b13.
 
 | gate | needed | measured | | commit |
 |---|---|---|---|---|
@@ -27,6 +27,7 @@ Measured on build b10 (01da36d90d3). b10 does not ship: it has a storage defect 
 | b9 | 85c7ccb2847 | **22/22** | 9/10 [59.6, 98.2]; no request flagged | 2/2 [34.2, 100], audited; no request flagged | **140 ± 9 tok/s, first token 27.5 ms** (26.0 to 29.9), 40 requests; on natural text 156 ± 12, 27.3 ms | KV blocks spread over the DRAM banks; a request's length limit matched by row; determinism probe passed, 14 of 14; logit_bias and min_p checked live; cold first token 0.26 / 1.06 / 4.51 s at 2K / 8K / 32K; mixed load as b8 (21.7 and 8.8 tok/s, worst 5 s 5.6); **16 users at 32K on the used server 47.0 tok/s each, 36.5 before** |
 | b10 | 01da36d90d3 | **22/22** | 9/10 [59.6, 98.2]; no request flagged | 2/2 [34.2, 100], audited; no request flagged | **135 ± 8 tok/s, first token 26.8 ms** (25.3 to 28.2), 40 requests; on natural text 177 ± 16, 27.3 ms | speculation for up to 16 users; determinism probe passed, 14 of 14; logit_bias and min_p checked live; cold first token 0.26 / 1.07 / 4.55 s at 2K / 8K / 32K; mixed load: 15 users 27.3 tok/s each with one 32K arrival (first token 5.3 s), 12 users 12.6 with four at once (5.3 to 21.5 s), worst 5 s **6.8** (5.6 before) |
 | b11 | 4574b6c4316 | **22/22** | 9/10 [59.6, 98.2] | 2/2 [34.2, 100], audited | **118 ± 8 tok/s, first token 29.9 ms** (26.2 to 38.5), 40 requests; on natural text 156 ± 13, 29.1 ms | the three storage and prefix defects fixed, a shorter 32-row cycle; determinism probe passed; **soak: 315 of 315 replies equal to plain decoding** (serve/soak.py); cold first token 0.27 / 1.10 / 4.64 s at 2K / 8K / 32K; mixed load: 15 users 28.0 tok/s each with one 32K arrival (first token 5.4 s), 12 users 12.5 with four at once (5.4 to 21.6 s), worst 5 s 5.8. A review used the host's CPU from 00:12 to 00:33Z, during the speed runs. Not kept: a request can end the server |
+| b12 | 25b93d664c8 | not run | not run | not run | **138 ± 8 tok/s, first token 27.0 ms** (25.7 to 29.3), 40 requests | the second review's findings fixed; determinism probe passed; logit_bias and min_p checked live; **the soak did not finish**: the server hung up an idle connection just as the client sent its next request on it (see Setup faults); stopped there, b13 follows |
 
 The 128/128 rates of b2 to b7 are means of 5 requests. With speculation (b4 on) one request runs at 77 to 587 tok/s, depending on how predictable its reply is, so 5 requests cannot tell 113 from 135: b7 and b8 have the same decode
 code. From b8 on: 40 requests, ± the standard error. The first token does not have this problem.
@@ -188,6 +189,7 @@ and 47.6 ms to the first token; measured 3.2 x the first and 0.56 x the second: 
 - A request group whose last rows are idle did not store its new K, V in block 0 (positions below 128). Not reachable from the server; fixed in 34d0fe80ae8.
 
 ## Faults found in the setup
+- **Requests lost on idle connections** (found in b12's soak, 2026-12-27 02:31Z, fixed in 03143f4a127). vLLM closes a connection after 5 s without a request; a client that sends its next one at that moment gets a disconnect. On the stand-in 4 of 300 requests sent about 5 s after the last one were lost; with 75 s (`VLLM_HTTP_TIMEOUT_KEEP_ALIVE`, serve/launch.sh) 0 of 400. b11's soak and the evals of b7 and b10 did not meet it.
 - **Servers took their decode and drafter kernels from the main checkout, not from their snapshot** (found 2026-12-27 01:50Z, fixed in 548b62ac21c). `tt/decode.py` and `tt/draft.py` named kernels by a relative path, which tt-metal looks up in the working folder and then
   in the installed checkout. Tests start in the snapshot and got its kernels; servers start in their run folder. Found because b10, served once more after b11 was merged, ran its host code with b11's drafter kernels and hung in the warm-up (tt-triage: a row owner waiting for a flag nobody sends).
   Checked for each of the 23 server runs before it: the commit the main checkout stood at when the server started had the same decode and drafter kernels as the served commit. So the served results above stand. An edit not yet committed at that moment would not show in this check.
@@ -344,6 +346,7 @@ The plugin's AGENTS.md (section 6) asks for a person's approval of every new mod
 |---|---|---|
 | precision | weights and KV bfp8, matmuls HiFi3 in decode and prefill attention, HiFi2 in prefill's feed-forward, sums fp32 | within the accuracy bounds; HiFi2 in decode doubles the KL and saves about 1 % |
 | users / context | 16 users, up to 1048576 tokens per request, 1048576 tokens of KV shared by all | the limits in run_spec.json; accuracy is measured to 263K so far |
+| idle connections | stay open for 75 s | vLLM's 5 s lose requests of clients that reuse a connection (Faults found in the setup) |
 | speculation | on: DFlash-2 drafter, for up to 16 users; the text is the plain text token for token | 1.8 to 3 times the tokens/s of plain decoding |
 | sampling | on the device, top_k up to 64 (the card's 1.0 / 0.95 / 64) | no step of the sweep or of the evals was sampled on the host |
 | thinking | on, at the card's `xhigh`; only a request can turn it off | the default prompt is unchanged token for token |

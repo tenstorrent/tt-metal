@@ -1,5 +1,5 @@
 """Accuracy at long positions on the served path: for every scored stretch of a long reference text, a row of its own prefills the
-text up to the stretch in scheduler chunks, then all rows decode their stretch teacher-forced; KL and top-1 against fp32.
+text up to the stretch in scheduler chunks, behind the whole blocks that the row before it has prefilled (a prefix hit: same bits), then all rows decode their stretch teacher-forced; KL and top-1 against fp32.
 args: DIR of work/ref (default long32k) [chunk = 4096]"""
 import json, os, sys, time
 import numpy as np, torch
@@ -26,12 +26,13 @@ if __name__ == "__main__":
             g.warmup_prefill(tr); g.warmup_decode(tr)
         table = np.zeros((16, 8192), np.int32); free = 1 + np.random.default_rng(0).permutation(8191); lp, lx = [], []
         for i, (a, b) in enumerate(parts):
-            n = -(-(b + 2) // 128); table[i, :n], free = free[:n], free[n:]; t0 = time.time()
-            for s in range(0, a + 1, CH):
+            hit = (parts[i - 1][0] + 1) // 128 if i else 0; table[i, :hit] = table[i - 1, :hit]
+            n = -(-(b + 2) // 128) - hit; table[i, hit : hit + n], free = free[:n], free[n:]; t0 = time.time()
+            for s in range(128 * hit, a + 1, CH):
                 e = min(a + 1, s + CH)
                 out = g.prefill([PrefillRow(ids[:e], s, e, table[i, : -(-e // 128)], e == a + 1, None, 0, i)], False)
             lp.append(a); lx.append(torch.from_numpy(out[0]).half())
-            print(f"OUT prefill {a + 1} tokens {time.time() - t0:.2f} s", flush=True)
+            print(f"OUT prefill {a + 1} tokens from {128 * hit} on {time.time() - t0:.2f} s", flush=True)
         first = True
         for k in range(1, max(b - a for a, b in parts) + 1):
             tok = np.zeros(16, np.int64); at = np.full(16, -1); live = [i for i, (a, b) in enumerate(parts) if a + k <= b]
