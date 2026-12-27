@@ -32,11 +32,12 @@ class Prompt:
         mesh = model.mesh
         self.collective = Collective(mesh, 32, model.ring_pool)
         self.ids = ttnn.to_device(host_tensor(mesh, torch.zeros(length // 32, 32, dtype=torch.int32)), mesh)
-        self.projections = {n: upload(mesh, torch.zeros(4, length, n), True) for n in (2592, 1280)}
+        qkv = 2304 if projection_mode() >= 3 else 1280
+        self.projections = {n: upload(mesh, torch.zeros(4, length, c), True) for n, c in ((2592, 2592), (1280, qkv))}
         self.mixed = upload(mesh, torch.zeros(4, length, 1024), True)
         if any(l["mode"] == "MAMBA" and l["aux"][2].dtype == ttnn.float32 for l in model.layers):
             self.precise_projection = upload(mesh, torch.zeros(4, length, 2592), True, dtype=ttnn.float32)
-        if hasattr(self, "precise_projection") or projection_mode() == 2:
+        if hasattr(self, "precise_projection") or projection_mode() >= 2:
             self.precise_mixed = upload(mesh, torch.zeros(4, length, 2048), True)
 
         if length >= 128:
@@ -87,7 +88,7 @@ class Prompt:
     def _operands(self, layer):
         if layer["mode"] == "MAMBA" and layer["aux"][2].dtype == ttnn.float32:
             return self.precise_projection, self.precise_mixed
-        if layer["mode"] == "ATTENTION" and projection_mode() == 2:
+        if layer["mode"] == "ATTENTION" and projection_mode() >= 2:
             return self.projections[1280], self.precise_mixed
         return self.projections[layer["width"] * 32], self.mixed
 

@@ -12,6 +12,7 @@ from transformers import AutoConfig
 import ttnn
 
 from ..reference.compare import replay
+from .attention import projection_mode
 from .generator_vllm import PromptCascadeForCausalLM
 from .layer import Weights
 
@@ -59,7 +60,11 @@ class Suffix:
             self.x[i, sl].copy_(ttnn.to_torch(ttnn.get_device_tensors(y)[0]).view(-1, 2688)[:n])
             if n > 1 and i in self.attn:
                 g = self.groups[n]
-                self.attn[i]["qkv"].append(tiles(g.projections[1280], 1280))
+                projection = g.projections[1280]
+                qkv = tiles(projection, projection.shape[-1])
+                if qkv.shape[-1] == 2304:
+                    qkv = torch.cat((qkv[..., :1024].float() + qkv[..., 1280:].float(), qkv[..., 1024:1280]), dim=-1)
+                self.attn[i]["qkv"].append(qkv)
                 mixed = g._operands(self.m.layers[i])[1]
                 value = tiles(mixed, mixed.shape[-1])
                 if value.shape[-1] == 2048:
@@ -92,7 +97,7 @@ class Suffix:
                 keep[table.long()] = True
                 a[:, ~keep] = 0
                 data[name] = a
-            torch.save(dict(start=self.first, table=table, **data), f"attn-{i}.pt")
+            torch.save(dict(start=self.first, table=table, attention_mode=projection_mode(), **data), f"attn-{i}.pt")
             print("Saved", i, {k: tuple(v.shape) for k, v in data.items()}, flush=True)
 
 

@@ -7,18 +7,20 @@ from pathlib import Path
 
 import ttnn
 
+from .attention import projection_mode
+
 KERNELS = Path(__file__).parent / "kernels"
 
 
 def run(mesh, projected, output, aux, metadata, page_table, length, *, wide=True, packed_start=None):
     """Use the first position of metadata and row zero of page_table.
 
-    Per-rank BF16 tile shapes are [T,1280], [T,1024] or [T,2048] and two
+    Per-rank BF16 tile shapes are [T,1280] or [T,2304], [T,1024] or [T,2048] and two
     [pages,128,128] cache buffers, with T = ceil(length/32)*32.
     """
     split_mixed = output.shape[-1] == 2048
     tiles = (length + 31) // 32
-    if length < 1 or projected.shape[-1] != 1280 or output.shape[-1] not in (1024, 2048):
+    if length < 1 or projected.shape[-1] not in (1280, 2304) or output.shape[-1] not in (1024, 2048):
         raise ValueError("Expected nonempty prefill with 8 Q heads and one local KV head")
     # Share each 128-token KV read across as many heads as possible while
     # maintaining enough independent work to fill the grid.
@@ -55,9 +57,9 @@ def run(mesh, projected, output, aux, metadata, page_table, length, *, wide=True
             raise ValueError("Expected an aligned 128-token segment")
         if packed_start + length > min(projected.shape[-2], output.shape[-2]):
             raise ValueError("Packed attention outside its allocation")
-        # Per-bank base adjustment. Both 40 and 32 tile columns
+        # Per-bank base adjustment. All supported tile column counts
         # occupy complete stripes of eight Blackhole DRAM banks.
-        args[0] += packed_start // 32 * (40 // 8) * 2048
+        args[0] += packed_start // 32 * (projected.shape[-1] // 32 // 8) * 2048
         args[1] += packed_start // 32 * (output.shape[-1] // 32 // 8) * 2048
     args[5:5] = [xy(0), xy(width - 1, 9)]
 
@@ -108,6 +110,12 @@ def run(mesh, projected, output, aux, metadata, page_table, length, *, wide=True
                         ("PREFILL_WORKERS", str(width * 10)),
                         ("ATTENTION", "1"),
                     ]
+                    + ([("SPLIT_QUERY", "1")] if projected.shape[-1] == 2304 else [])
+                    + (
+                        [("FACE_SPLIT_BITS", "3"), ("FACE_SPLIT_K", "8")]
+                        if projected.shape[-1] == 2304 and projection_mode() == 4
+                        else []
+                    )
                     + ([("SPLIT_GQA_POST", "1")] if split_mixed else [])
                     + ([("CASCADE_LONG_TAILS", "1")] if long_tails else [])
                     + ([("CASCADE_FIXED_PEAK", "1")] if fixed_peak else [])

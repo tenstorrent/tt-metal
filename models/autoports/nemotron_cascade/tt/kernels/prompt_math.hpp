@@ -10,6 +10,7 @@
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/sfpu_binary_bcast.h"
 #include "api/compute/tile_move_copy.h"
+#include "attention_split.hpp"
 #ifdef POST
 #include "collective_compute.hpp"
 
@@ -73,7 +74,14 @@ inline void project_columns(uint32_t core) {
         }
         cb_pop_front(2, depth * 8);
     }
-    emit<6, 4>();
+#ifdef SPLIT_QUERY
+    if (core < 32) {
+        emit_query<4>();
+    } else
+#endif
+    {
+        emit<6, 4>();
+    }
 #elif defined(POST_GRANULE)
     static_assert(ktiles == 32 && GROUPS == 1);
     // CB2 contains every K slice of all four rows. Keep that window

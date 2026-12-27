@@ -16,6 +16,7 @@
 #include "ttnn/operations/transformer/sdpa/device/kernels/compute/compute_common.hpp"
 #include "attention_correction.hpp"
 #include "attention_output.hpp"
+#include "attention_query_compute.hpp"
 
 #include "attention_prefill_fused.hpp"
 
@@ -24,7 +25,7 @@ inline void masked_page(uint32_t state, uint32_t next, bool prior) {
     constexpr uint32_t q = 4, k = 5, v = 6, mask = 7, scores = 9;
     reconfig_data_format(k, q);
     pack_reconfig_data_format(scores);
-    matmul_blocks(q, k, scores, nheads, 4, 4, nheads, 1, 4, 1, 4, true);
+    cascade_query::materialize<nheads>(q, k, scores);
     add_mask_block_fp32(scores, mask, nheads * 4);
     cb_pop_front(mask, nheads * 4);
     reduce_max_row_fp32<scores, nheads>(next, state, 4, prior);
@@ -91,9 +92,9 @@ void kernel_main() {
     matmul_init(q, k);
     if (single_page(start, length)) {
         if (core < ((length + 31) / 32) * 8) {
-            cb_wait_front(q, 4);
+            cb_wait_front(q, cascade_query::tiles);
             masked_page<1, scale>(10, 13, false);
-            cb_pop_front(q, 4);
+            cb_pop_front(q, cascade_query::tiles);
             online_reduce_sum_fp32(14, 1);
             recip_block_inplace(14, 1);
             attention_output<1>(15, 14, out);
@@ -121,7 +122,7 @@ void kernel_main() {
         const uint32_t full = (first + 1) / 128;
         const uint32_t num = (((full + n - 1 - lane) / n) % 2) ? 15 : 12;
 #endif
-        cb_wait_front(q, heads * 4);
+        cb_wait_front(q, heads * cascade_query::tiles);
 
         for (uint32_t page = lane; page * 128 < end; page += n) {
             if (page * 128 + 128 <= first + 1) {
@@ -148,7 +149,7 @@ void kernel_main() {
             state = next;
             next = last;
         }
-        cb_pop_front(q, heads * 4);
+        cb_pop_front(q, heads * cascade_query::tiles);
         online_reduce_sum_fp32(state + 1, heads);
         if constexpr (serial) {
             // The saved state at level L represents the completed left

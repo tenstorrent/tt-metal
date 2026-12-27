@@ -21,7 +21,7 @@ inline void complete_scores(bool first, uint32_t state, uint32_t next) {
     reconfig_data_format(k, q);
     matmul_block_init<true>(q, k, true, 4, 1, 4);
     tile_regs_acquire();
-    matmul_block_k<true>(q, k, 0, 0, 0, true, 4, 1, 4, 4, 4);
+    cascade_query::product<1>(q, k, 0, 0);
     if (!first) {
         reconfig_data_format_srca(state);
         copy_init(state);

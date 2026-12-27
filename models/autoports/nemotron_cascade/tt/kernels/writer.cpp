@@ -280,7 +280,29 @@ void kernel_main() {
 #ifdef MAMBA
     mamba_collect(core, base);
 #else
+#ifdef SPLIT_QUERY
+    // Query columns publish two components at CB6 slots 0 and 1,
+    // K and V publish one. Retire normalized CB2 before aliasing it.
+    cb_reserve_back(4, 72);
+    const uint32_t local_count = core < 32 ? 2 : 1;
+    if (core < WIDTH) {
+        cb_wait_front(6, local_count);
+    }
+    barrier(core);
+    for (uint32_t i = 0; i < 72; ++i) {
+        const uint32_t column = (i + core) % 72;
+        const bool low = column >= WIDTH;
+        pull(low ? column - WIDTH : column, get_read_ptr(6) + (low ? 2048 : 0), get_write_ptr(4) + column * 2048);
+    }
+    noc_async_read_barrier();
+    barrier(core);
+    if (core < WIDTH) {
+        cb_pop_front(6, local_count);
+    }
+    cb_push_back(4, 72);
+#else
     collect<6, WIDTH, 4>(core);
+#endif
 #endif
     stamp(3);
     mixer(core);
@@ -316,7 +338,16 @@ void kernel_main() {
     for (uint32_t col = core; core < workers && col < width; col += workers) {
         const InterleavedAddrGen<true> dst = {
             .bank_base_address = get_arg_val<uint32_t>(5), .page_size = bytes_per_tile};
-        cb_wait_front(result, 1);
+#if defined(PROJECTION_ONLY) && defined(SPLIT_QUERY)
+        const uint32_t count = col < 32 ? 2 : 1;
+        cb_wait_front(result, count);
+        if (col < 32) {
+            noc_async_write_page(col + WIDTH, dst, get_read_ptr(result) + 2048);
+        }
+#else
+        constexpr uint32_t count = 1;
+        cb_wait_front(result, count);
+#endif
 #if defined(WRITE_RESIDUAL_L1)
         // Pack wrote the local residual directly. Fan out one copy to
         // this column's RMS stripe on workers 0..11 in the next program.
@@ -338,7 +369,7 @@ void kernel_main() {
         noc_async_write_page(col, dst, get_read_ptr(result));
 #endif
         noc_async_write_barrier();
-        cb_pop_front(result, 1);
+        cb_pop_front(result, count);
     }
     stamp(9);
     flush_stamps(core);

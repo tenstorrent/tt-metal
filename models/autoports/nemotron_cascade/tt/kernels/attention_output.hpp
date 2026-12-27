@@ -4,10 +4,14 @@
 // Preserve the FP32 online normalization. Only the final O projection
 // needs the low BF16 component, interleaved here with its high tile.
 #ifdef SPLIT_GQA_POST
+#include "face_split.hpp"
 #ifdef TRISC_MATH
 namespace ckernel::sfpu {
 template <int bands>
 inline void split_attention_output() {
+#ifdef FACE_SPLIT_BITS
+    split_face_row<bands>();
+#else
 #pragma GCC unroll 2
     for (int i = 0; i < bands; ++i) {
         const sfpi::vFloat x = sfpi::dst_reg[0];
@@ -16,6 +20,7 @@ inline void split_attention_output() {
         sfpi::dst_reg[32] = x - hi;
         sfpi::dst_reg++;
     }
+#endif
 }
 }  // namespace ckernel::sfpu
 #endif

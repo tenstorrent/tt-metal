@@ -12,6 +12,7 @@
 #include "fixed_row_sum.hpp"
 #include "face_split.hpp"
 #include "tp_partial.hpp"
+#include "attention_split.hpp"
 
 #ifdef MAMBA
 #include "mamba_compute.hpp"
@@ -373,6 +374,13 @@ inline void project(uint32_t input, uint32_t kt) {
 #elif defined(SPLIT_QKV)
     if (input == 2) {
         cb_pop_front(60, kt);
+#ifdef SPLIT_QUERY
+        if (get_arg_val<uint32_t>(0) < 32) {
+            emit_query<1>();
+            cb_pop_front(input, kt);
+            return;
+        }
+#endif
     } else if (split_input) {
         cb_pop_front(input, kt);
     }

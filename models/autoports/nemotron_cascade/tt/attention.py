@@ -14,8 +14,10 @@ import ttnn
 
 def projection_mode():
     mode = int(os.getenv("CASCADE_WIDE_ATTENTION", "0"))
-    if mode not in (0, 1, 2):
-        raise ValueError("Use 0 for BF16, 1 for split normalized inputs, 2 to split the mixed result as well")
+    if mode not in (0, 1, 2, 3, 4):
+        raise ValueError(
+            "Use 0 for BF16, 1 for split normalized inputs, 2 adds split mixed output, 3 adds split Q, 4 adds K8-aligned splits for RMS and O"
+        )
     return mode
 
 

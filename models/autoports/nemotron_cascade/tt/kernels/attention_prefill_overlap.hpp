@@ -23,7 +23,7 @@ inline void score_page(uint32_t state, uint32_t next, bool initial) {
     reconfig_data_format(k, q);
     matmul_block_init<true>(q, k, true, 4, 1, 4);
     tile_regs_acquire();
-    matmul_block_k<true>(q, k, 0, 0, 0, true, 4, 1, 4, 4, 4);
+    cascade_query::product<heads>(q, k, 0, 0);
     for (uint32_t h = 0; h < heads; ++h) {
         const uint32_t curr = (h & 1) * 4;
         const uint32_t peak = 4 - curr;
@@ -63,7 +63,7 @@ inline void score_page(uint32_t state, uint32_t next, bool initial) {
             tile_regs_acquire();
             reconfig_data_format(k, q);
             matmul_block_init<true>(q, k, true, 4, 1, 4);
-            matmul_block_k<true>(q, k, (h + 1) * 4, 0, peak, true, 4, 1, 4, 4, 4);
+            cascade_query::product<heads>(q, k, h + 1, peak);
             tile_regs_commit();
         }
         // PACK only uses the opposite half. Keep full-precision

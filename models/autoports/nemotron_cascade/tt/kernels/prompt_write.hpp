@@ -410,13 +410,25 @@ inline void write_prompt_group(uint32_t core, uint32_t group) {
     constexpr uint32_t dst = 6, bytes = 2048;
 #endif
     const InterleavedAddrGen<true> out = {.bank_base_address = get_arg_val<uint32_t>(5), .page_size = bytes};
-    cb_wait_front(dst, 4);
+#ifdef SPLIT_QUERY
+    constexpr uint32_t stride = 72;
+    const uint32_t count = core < 32 ? 8 : 4;
+#else
+    constexpr uint32_t stride = WIDTH, count = 4;
+#endif
+    cb_wait_front(dst, count);
     stamp(11);
     for (uint32_t r = 0; r < 4; ++r) {
-        noc_async_write_page((group * 4 + r) * WIDTH + core, out, get_read_ptr(dst) + r * bytes);
+        const uint32_t tile = (group * 4 + r) * stride + core;
+        noc_async_write_page(tile, out, get_read_ptr(dst) + r * bytes);
+#ifdef SPLIT_QUERY
+        if (core < 32) {
+            noc_async_write_page(tile + WIDTH, out, get_read_ptr(dst) + (r + 4) * bytes);
+        }
+#endif
     }
     noc_async_write_barrier();
-    cb_pop_front(dst, 4);
+    cb_pop_front(dst, count);
 #ifdef STAGE_TIMES
     stamp(12);
     const InterleavedAddrGen<true> timing = {.bank_base_address = get_arg_val<uint32_t>(4), .page_size = 128};

@@ -30,7 +30,7 @@ def benchmark(mesh, ring, layer, index, x, settings, reps):
     if not expert:
         values = torch.randn(4, length, 1024)
         wide_input = (layer["mode"] == "MAMBA" and layer["aux"][2].dtype == ttnn.float32) or (
-            layer["mode"] == "ATTENTION" and projection_mode() == 2
+            layer["mode"] == "ATTENTION" and projection_mode() >= 2
         )
         if wide_input:
             high = values.bfloat16().float()

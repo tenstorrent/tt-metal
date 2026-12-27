@@ -479,13 +479,18 @@ def run(
     # The K,V cache is unchanged. QKV workers consume the low RMS
     # component immediately after the high component of each K tile.
     attention_mode = projection_mode() if width == 40 and mode in ("ATTENTION", "PROJECTION_ONLY") else 0
-    split_mixed = attention_mode == 2 and mode == "ATTENTION"
+    split_mixed = attention_mode >= 2 and mode == "ATTENTION"
     spill = None
     if attention_mode:
         specs[60] = (84, ttnn.bfloat16)
         specs[61] = (1, ttnn.bfloat16)
         if collective is not None and collective.pool.worker_gates:
             spill = collective
+        if attention_mode >= 3:
+            if mode == "ATTENTION":
+                specs[11] = (8, ttnn.bfloat16)
+            elif output.shape[-1] != 2304:
+                raise ValueError("Split queries require a 2304-column QKV result")
         if split_mixed:
             # The CB60 low RMS operand retires before the grid barrier
             # publishing QKV. Reuse its storage for both O operands.
@@ -638,6 +643,10 @@ def run(
         defines.append(("TP_FP32", "1"))
     if attention_mode:
         defines.append(("SPLIT_QKV", "1"))
+        if attention_mode >= 3:
+            defines.append(("SPLIT_QUERY", "1"))
+        if attention_mode == 4:
+            defines.extend([("FACE_SPLIT_BITS", "3"), ("FACE_SPLIT_K", "8")])
     if split_mixed:
         defines.append(("SPLIT_GQA_POST", "1"))
     if wide_projection:

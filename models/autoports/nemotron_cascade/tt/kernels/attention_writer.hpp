@@ -122,9 +122,9 @@ inline void mixer(uint32_t core) {
         clear_tiles(get_write_ptr(28), 4 * planes);
     }
     if (lane < n) {
-        cb_reserve_back(11, 4);
+        cb_reserve_back(11, cascade_query::tiles);
         const auto q = get_write_ptr(11);
-        clear_tiles(q, 4);
+        clear_tiles(q, cascade_query::tiles);
         noc_async_read_barrier();
         const auto packed = get_read_ptr(4);
         for (uint32_t h = 0; h < 8; ++h) {
@@ -134,6 +134,12 @@ inline void mixer(uint32_t core) {
                         get_noc_addr(packed + (h * 4 + t) * 2048 + half_row(row, half)),
                         q + t * 2048 + half_row(h, half),
                         32);
+#ifdef SPLIT_QUERY
+                    noc_async_read(
+                        get_noc_addr(packed + (40 + h * 4 + t) * 2048 + half_row(row, half)),
+                        q + (4 + t) * 2048 + half_row(h, half),
+                        32);
+#endif
                 }
             }
         }
@@ -143,7 +149,7 @@ inline void mixer(uint32_t core) {
             noc_async_write_barrier();
         }
         noc_async_read_barrier();
-        cb_push_back(11, 4);
+        cb_push_back(11, cascade_query::tiles);
     }
     // CB5 is only consumed after the complete online reduction. Launch
     // the first QK tile before spending local NoC cycles clearing padding.

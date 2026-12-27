@@ -82,21 +82,24 @@ void kernel_main() {
         if (lane >= n) {
             continue;
         }
-        cb_reserve_back(4, local_heads * 4);
+        cb_reserve_back(4, local_heads * cascade_query::tiles);
         const uint32_t qbase = get_write_ptr(4);
         for (uint32_t j = 0; j < local_heads * 4; ++j) {
             const uint32_t index = minimum(item * local_heads + j / 4, (length + 31) / 32 * 8 - 1);
-            const uint32_t qtile = index / 8 * 40 + index % 8 * 4 + j % 4;
+            const uint32_t qtile = index / 8 * cascade_query::stride + index % 8 * 4 + j % 4;
             noc_async_read_page(qtile, qkv, qbase + j * 2048);
+#ifdef SPLIT_QUERY
+            noc_async_read_page(qtile + 40, qkv, qbase + (local_heads * 4 + j) * 2048);
+#endif
         }
         noc_async_read_barrier();
         if (end - first < 32) {
-            for (uint32_t j = 0; j < local_heads * 4; ++j) {
+            for (uint32_t j = 0; j < local_heads * cascade_query::tiles; ++j) {
                 zero_after(qbase + j * 2048, end - first);
             }
             noc_async_read_barrier();
         }
-        cb_push_back(4, local_heads * 4);
+        cb_push_back(4, local_heads * cascade_query::tiles);
         for (uint32_t page = lane; page * 128 < end; page += n) {
             cb_reserve_back(5, 16);
             cb_reserve_back(6, 16);

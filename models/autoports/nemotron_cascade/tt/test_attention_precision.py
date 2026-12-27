@@ -63,32 +63,81 @@ def cpu(x, w, i):
     return dict(q=q, k=k, v=v, mixed=mixed, y=x + linear(mixed, "o"))
 
 
-def measure(mesh, pool, layer, x, ref, index, n, mode, seed, timed):
+def verify_layout(mesh, z, m, mapping, projected, width, n):
+    """Replay packed offsets and traced partial lengths against the full launch."""
+    assert n in (32, 128, 256, 512, 1024)
+    baseline = download(m, width)
+    sentinel = -13.25
+
+    def reset(count, packed):
+        cache = [upload(mesh, torch.full((4, 8, 128, 128), sentinel, dtype=torch.bfloat16), True) for _ in range(2)]
+        result = upload(mesh, torch.full((4, n, width), sentinel, dtype=torch.bfloat16), True)
+        metadata = []
+        for start in range(0, n, 128) if packed else (0,):
+            info = torch.full((1, 32), -1, dtype=torch.int32)
+            info[0, 0], info[0, 1], info[0, 2], info[0, 6] = 0, start, 128 if packed else count, 1
+            metadata.append(ttnn.to_device(host_tensor(mesh, info), mesh))
+            attention_prefill.run(
+                mesh,
+                z,
+                result,
+                cache,
+                metadata[-1],
+                mapping,
+                128 if packed else n,
+                packed_start=start if packed else None,
+            )
+        actual = download(result, width)
+        torch.testing.assert_close(actual[:, :count], baseline[:, :count], atol=0, rtol=0)
+        if n >= 128:
+            assert not torch.count_nonzero(actual[:, count:]), "Nonzero padded mixed output"
+        for j in range(2):
+            values = download(cache[j], 128)
+            expected = projected[:, :count, 1024 + j * 128 : 1152 + j * 128]
+            torch.testing.assert_close(values[:, :count], expected, atol=0, rtol=0)
+            assert torch.all(values[:, count:] == sentinel), "Cache overrun"
+
+    if n > 128:
+        reset(n, True)
+    reset({32: 15, 128: 33, 256: 161, 512: 289, 1024: 641}[n], False)
+    print("packed and counted projection check", n, flush=True)
+
+
+def measure(mesh, pool, layer, x, ref, index, n, mode, seed, timed, args):
+    first = args.decode_prefix if n < 32 else 0
+    assert first >= 0 and first + n <= len(x)
     os.environ["CASCADE_WIDE_ATTENTION"] = str(mode)
     b = min(n, 32)
     r = max(n, 32)
     ring = Collective(mesh, b, pool)
-    inputs = upload(mesh, x[:r], dtype=ttnn.float32)
+    padded = torch.zeros(r, 2688, dtype=torch.float32)
+    padded[:n] = x[first : first + n]
+    inputs = upload(mesh, padded, dtype=ttnn.float32)
     output = upload(mesh, torch.zeros(r, 2688), dtype=ttnn.float32)
     meta = torch.full((1, 32), -1, dtype=torch.int32)
     table = torch.zeros(16, 8192, dtype=torch.int32)
-    mixed_width = 2048 if mode == 2 else 1024
+    mixed_width = 2048 if mode >= 2 else 1024
     if n >= 32:
-        z = upload(mesh, torch.zeros(4, r, 1280), True)
+        q_width = 2304 if mode >= 3 else 1280
+        z = upload(mesh, torch.zeros(4, r, q_width), True)
         mixed = upload(mesh, torch.zeros(4, r, mixed_width), True)
         meta[0, :2] = 0
         table[0, :8] = torch.arange(8, dtype=torch.int32)
         cache = attention.prepare(mesh, 8, 128)
     else:
-        # User i sees the same causal prefix as query i in prefill.
+        # User i sees the same causal prefix as query first+i in prefill.
         # Clear the appended row to independently verify decode writes.
-        pages = [torch.zeros(4, n, 128, 128, dtype=torch.bfloat16) for _ in range(2)]
+        assert seed is not None and first + n <= len(seed["y"])
+        stride = (first + n + 127) // 128
+        pages = [torch.zeros(4, n, stride * 128, 128, dtype=torch.bfloat16) for _ in range(2)]
         for row in range(n):
-            meta[0, 2 * row : 2 * row + 2] = row
-            table[row, 0] = row
+            position = first + row
+            meta[0, 2 * row] = row
+            meta[0, 2 * row + 1] = position
+            table[row, :stride] = torch.arange(row * stride, (row + 1) * stride)
             for p, name in zip(pages, "kv", strict=True):
-                p[:, row, :row] = seed[name][:, :row]
-        cache = [upload(mesh, v, True) for v in pages]
+                p[:, row, :position] = seed[name][:, :position]
+        cache = [upload(mesh, v.reshape(4, n * stride, 128, 128), True) for v in pages]
     metadata = ttnn.to_device(host_tensor(mesh, meta), mesh)
     mapping = ttnn.to_device(host_tensor(mesh, table), mesh)
 
@@ -127,28 +176,125 @@ def measure(mesh, pool, layer, x, ref, index, n, mode, seed, timed):
         torch.testing.assert_close(download(output, 2688)[:, :n], observed, atol=0, rtol=0)
     result = dict(y=observed[0])
     if n >= 32:
-        qkv = download(z, 1280)
-        result["q"] = query_rows(qkv)
+        qkv = download(z, q_width)
+        result["q"] = query_rows(qkv[..., :1280])
+        if mode >= 3:
+            assert torch.count_nonzero(qkv[..., 1280:]) > 0
+            result["q"] += query_rows(qkv[..., 1280:])
         m = download(mixed, mixed_width).float()
-        if mode == 2:
+        if mode >= 2:
             h, l = m.chunk(2, -1)
             assert torch.count_nonzero(l) > 0
             m = h + l
         result["mixed"] = m.transpose(0, 1).reshape(n, -1)
-    err = {name: compare(val, ref[name][:n])["rel"] for name, val in result.items()}
+        if args.verify_joins:
+            verify_layout(mesh, z, mixed, mapping, qkv, mixed_width, n)
+    err = {name: compare(val, ref[name][first : first + n])["rel"] for name, val in result.items()}
     for i, name in enumerate("kv"):
         values = download(cache[i], 128)
         if n >= 32:
             values = values[:, :n]
             torch.testing.assert_close(values, qkv[:, :, 1024 + i * 128 : 1152 + i * 128], atol=0, rtol=0)
         else:
-            values = values[:, ::129]
-            torch.testing.assert_close(values, seed[name][:, :n], atol=0, rtol=0)
+            values = values[:, first :: stride * 128 + 1]
+            torch.testing.assert_close(values, seed[name][:, first : first + n], atol=0, rtol=0)
         assert torch.equal(values[::2], values[1::2])
-        err[name] = compare(values[::2].transpose(0, 1), ref[name][:n])["rel"]
+        err[name] = compare(values[::2].transpose(0, 1), ref[name][first : first + n])["rel"]
         result[name] = values
     print(json.dumps(dict(index=index, n=n, mode=mode, us=us, err=err)), flush=True)
     return result
+
+
+def max_teacher(mesh, pool, weights, args):
+    """Compare the last 1024 prompt rows to the exact 1M FP32 trajectory."""
+    directory = args.teacher
+    n = 1024
+    total = 1048576
+    start = total - n
+    print("Loading teacher L5", start, flush=True)
+    x = load(directory / "full4.pt")[-n:]
+    truth = load(directory / "5.pt")[-n:]
+    assert x.shape == truth.shape == (n, 2688)
+    inputs = upload(mesh, x, dtype=ttnn.float32)
+    output = upload(mesh, torch.zeros_like(x), dtype=ttnn.float32)
+    layer = load_layer(mesh, weights, 5, "*", 16)
+    ring = Collective(mesh, 32, pool)
+    gamma, params = weights.layer(5)
+    qref = F.linear(F.rms_norm(x, (2688,), gamma.float(), 1e-5), params["q_proj.weight"].float()).view(n, 32, 128)
+    cache = []
+    kv = []
+    for name in ("k", "v"):
+        values = load(directory / f"{name}5.pt")
+        assert values.shape == (total, 2, 128)
+        kv.append(values[-n:].clone())
+        source = values.bfloat16().transpose(0, 1).repeat_interleave(2, dim=0).view(4, total // 128, 128, 128)
+        source[:, start // 128 :].zero_()
+        cache.append(upload(mesh, source, True))
+        del source
+    table = torch.zeros(16, 8192, dtype=torch.int32)
+    table[0] = torch.arange(8192, dtype=torch.int32)
+    mapping = ttnn.to_device(host_tensor(mesh, table), mesh)
+    positions = []
+    for pos in range(start, total, 128):
+        meta = torch.full((1, 32), -1, dtype=torch.int32)
+        meta[0, 0], meta[0, 1] = 0, pos
+        positions.append(ttnn.to_device(host_tensor(mesh, meta), mesh))
+
+    controls = {}
+    for mode in args.modes:
+        print("L5 1048576 precision", mode, flush=True)
+        os.environ["CASCADE_WIDE_ATTENTION"] = str(mode)
+        q_width = 2304 if mode >= 3 else 1280
+        m_width = 2048 if mode >= 2 else 1024
+        z = upload(mesh, torch.zeros(4, n, q_width), True)
+        mixed = upload(mesh, torch.zeros(4, n, m_width), True)
+
+        def mix():
+            attention_prefill.run(mesh, z, mixed, cache, positions[0], mapping, n)
+
+        def step():
+            prompt_projection.project(mesh, inputs, layer, z)
+            mix()
+            prompt_projection.post(mesh, inputs, mixed, layer, output, ring)
+
+        step()
+        observed = download(output, 2688)
+        assert torch.isfinite(observed).all() and torch.equal(observed, observed[:1].expand_as(observed))
+        y = observed[0]
+        qkv = download(z, q_width)
+        query = query_rows(qkv)
+        if mode >= 3:
+            query += query_rows(qkv[..., 1280:])
+        if mode:
+            key = "k8" if mode == 4 else "projected"
+            if key in controls:
+                torch.testing.assert_close(qkv[..., 1024:1280], controls[key], atol=0, rtol=0)
+            else:
+                controls[key] = qkv[..., 1024:1280].clone()
+        baseline = download(mixed, m_width)
+        result = dict(mode=mode, post=compare(y, truth), update=compare(y - x, truth - x), query=compare(query, qref))
+        for index, name in enumerate(("k", "v")):
+            values = qkv[:, :, 1024 + index * 128 : 1152 + index * 128]
+            assert torch.equal(values[::2], values[1::2])
+            result[name] = compare(values[::2].transpose(0, 1), kv[index])
+        print("L5 errors", json.dumps(result), flush=True)
+        samples = []
+        for _ in range(5):
+            ttnn.synchronize_device(mesh)
+            begin = time.perf_counter()
+            mix()
+            ttnn.synchronize_device(mesh)
+            samples.append((time.perf_counter() - begin) * 1000)
+        print("L5 SDPA ms", mode, statistics.median(samples), samples, flush=True)
+        torch.testing.assert_close(download(mixed, m_width), baseline, atol=0, rtol=0)
+        if args.verify_joins:
+            # Poison all output tiles before the independently dispatched
+            # sequence of eight 128-row appends.
+            scratch = upload(mesh, torch.full((4, n, m_width), -37.0), True)
+            for offset, meta in enumerate(positions):
+                attention_prefill.run(mesh, z, scratch, cache, meta, mapping, 128, packed_start=offset * 128)
+            torch.testing.assert_close(download(scratch, m_width), baseline, atol=0, rtol=0)
+            print("L5 T1024 and eight T128 exact", mode, flush=True)
 
 
 def exercise(mesh, args):
@@ -156,6 +302,8 @@ def exercise(mesh, args):
     sampler = Sampler(mesh)
     print("worker L1 and sampler", pool.buf.buffer_address(), sampler.recv.buffer_address(), flush=True)
     w = Weights()
+    if args.teacher:
+        max_teacher(mesh, pool, w, args)
     assert max(args.sizes) >= 32
     for i in args.layers:
         layer = load_layer(mesh, w, i, "*", 16)
@@ -165,7 +313,7 @@ def exercise(mesh, args):
             seed = None
             decode = None
             for n in sorted(set(args.sizes), reverse=True):
-                result = measure(mesh, pool, layer, x, ref, i, n, mode, seed, i == args.layers[0])
+                result = measure(mesh, pool, layer, x, ref, i, n, mode, seed, i == args.layers[0], args)
                 if n >= 32:
                     if seed is None:
                         seed = result
@@ -187,6 +335,9 @@ if __name__ == "__main__":
     parser.add_argument("--layers", type=int, nargs="+", default=[19, 33])
     parser.add_argument("--sizes", type=int, nargs="+", default=[1024, 128, 32, 16, 1])
     parser.add_argument("--modes", type=int, nargs="+", default=[0, 1, 2])
+    parser.add_argument("--decode-prefix", type=int, default=0)
+    parser.add_argument("--verify-joins", action="store_true")
+    parser.add_argument("--teacher", type=Path, help="Also measure T1024 at the million-token limit using exact L5")
     args = parser.parse_args()
     torch.set_num_threads(2)
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING)

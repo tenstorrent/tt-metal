@@ -9,6 +9,7 @@
 #include "ttnn/operations/transformer/sdpa/device/kernels/compute/compute_common.hpp"
 #include "attention_correction.hpp"
 #include "attention_output.hpp"
+#include "attention_query_compute.hpp"
 
 #include "attention_pair.hpp"
 #include "attention_state.hpp"
@@ -87,7 +88,7 @@ inline void page_step(bool first, bool masked, uint32_t m, uint32_t new_m) {
     {
         reconfig_data_format(k, q);
         pack_reconfig_data_format(scores);
-        matmul_blocks(q, k, scores, 1, 4, 4, 1, 1, 4, 1, 4, true);
+        cascade_query::materialize<1>(q, k, scores);
         if (masked) {
             add_mask_block_fp32(scores, mask, 4);
             cb_pop_front(mask, 4);
@@ -195,9 +196,9 @@ inline void mixer(uint32_t core) {
     const uint32_t slots = adaptive ? packed_lane >> 8 : group;
     const uint32_t lane = adaptive ? packed_lane & 255u : core % group;
     const uint32_t pages = pages_for(pos), n = workers(pages, slots);
-    cb_wait_front(4, 40);
+    cb_wait_front(4, cascade_query::stride);
     if (lane < n) {
-        cb_wait_front(q, 4);
+        cb_wait_front(q, cascade_query::tiles);
         matmul_init(q, k);
         uint32_t state = 20;
         const auto width = span(pages, slots);
@@ -233,7 +234,7 @@ inline void mixer(uint32_t core) {
                 }
             }
         }
-        cb_pop_front(q, 4);
+        cb_pop_front(q, cascade_query::tiles);
         for (uint32_t stride = 1; stride < n; stride *= 2) {
             if (lane & stride) {
                 break;
@@ -258,5 +259,5 @@ inline void mixer(uint32_t core) {
         reconfig_data_format(3, 5);
         pack_reconfig_data_format(6);
     }
-    cb_pop_front(4, 40);
+    cb_pop_front(4, cascade_query::stride);
 }

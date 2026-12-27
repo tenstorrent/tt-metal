@@ -398,8 +398,15 @@ def _run(
             ]
         )
     flags = [("WIDTH", str(width)), ("BATCH_SIZE", "32"), ("GROUPS", str(groups))]
+    split_query = split_qkv and projection_mode() >= 3
     if split_qkv:
         flags.append(("SPLIT_QKV", "1"))
+    if split_query:
+        if output.shape[-1] != 2304:
+            raise ValueError("Split queries require a 2304-column QKV result")
+        flags.append(("SPLIT_QUERY", "1"))
+        if projection_mode() == 4:
+            flags.extend([("FACE_SPLIT_BITS", "3"), ("FACE_SPLIT_K", "8")])
     if wide:
         flags.append(("SPLIT_PROMPT", "1"))
         if not post and width == 81:
@@ -530,7 +537,10 @@ def _run(
     for i in range(100):
         rt[i % 10][i // 10] = [i, *address]
     compute = ttnn.ComputeConfigDescriptor(
-        math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        fp32_dest_acc_en=True,
+        math_approx_mode=False,
+        dst_full_sync_en=split_query,
     )
     modes = [ttnn.UnpackToDestMode.Default] * 64
     if not post:

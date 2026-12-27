@@ -73,7 +73,7 @@ void kernel_main() {
         const uint32_t first = start + row;
         const uint32_t rows = minimum(length - row, 32);
         for (uint32_t i = 0; i < 8; ++i) {
-            noc_async_read_page(row / 32 * 40 + 32 + i, qkv, buf + i * 2048);
+            noc_async_read_page(row / 32 * cascade_query::stride + 32 + i, qkv, buf + i * 2048);
         }
         noc_async_read_barrier();
         for (uint32_t i = 0; i < 8; ++i) {

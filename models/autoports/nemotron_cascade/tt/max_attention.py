@@ -127,9 +127,24 @@ def audit(path, checkpoint, layer, positions, block, exact_tail):
     norm = F.rms_norm(prior.float(), (2688,), gamma, 1e-5)
     qref = F.linear(norm[rows], qw).reshape(-1, 32, 128)
     # Fused decode does not materialize Q or the mixer result in DRAM.
-    # Estimate its Q by rounding normalized rows and the projection to BF16.
-    approx = F.linear(norm[rows].bfloat16().float(), qw).bfloat16().float().view(-1, 32, 128)
-    result = {}
+    # Estimate its Q by rounding with the recorded precision policy.
+    # This approximation excludes matmul alignment and RMS kernel errors.
+    mode = int(data.get("attention_mode", 0))
+
+    def rounded(x, two):
+        h = x.bfloat16().float()
+        return h + (x - h).bfloat16().float() if two else h
+
+    if mode == 4:
+        source = norm[rows].reshape(len(rows), -1, 8)
+        peak = torch.frexp(source.abs().amax(-1, keepdim=True)).exponent - 1
+        step = torch.exp2((peak - 3).float())
+        high = (source / step).round() * step
+        operand = (high.bfloat16().float() + (source - high).bfloat16().float()).flatten(1)
+    else:
+        operand = rounded(norm[rows], mode >= 1)
+    approx = rounded(F.linear(operand, qw), mode >= 3).view(-1, 32, 128)
+    result = {"attention_mode": mode}
     if pref.any():
         realq = query_rows(qkv[:, rows[pref]])
         result["prefill_q_vs_fp32"] = compare(realq, qref[pref])
