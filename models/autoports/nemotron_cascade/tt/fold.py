@@ -88,11 +88,22 @@ def upload_tables(mesh, snapshot):
 
     device = []
     for data in tables(snapshot):
-        host = ttnn.from_torch(
-            data, dtype=ttnn.float32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0)
-        )
-        device.append(ttnn.to_device(host, mesh))
-        ttnn.synchronize_device(mesh)
+        # Keep individual mesh transfers below the successful expert shard
+        # size. Each table still has 81 contiguous sticks per token.
+        for part in data.chunk(4, dim=1):
+            host = ttnn.from_torch(
+                part.contiguous(),
+                dtype=ttnn.float32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0),
+            )
+            if not device:
+                print("Folded host shard", host.shape, flush=True)
+            device.append(ttnn.to_device(host, mesh))
+            ttnn.synchronize_device(mesh)
+            if len(device) == 1:
+                print("Folded mesh shard", device[0].shape, flush=True)
+    assert len(device) == 64
     return device
 
 

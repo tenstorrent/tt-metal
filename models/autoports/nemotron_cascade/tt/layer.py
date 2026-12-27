@@ -716,7 +716,7 @@ def run(
         assert len(args) < 30
         args += [0] * (29 - len(args)) + embeddings
     if folded is not None:
-        assert wide_mamba and ids is not None and embeddings is not None and len(args) == 37 and len(folded) == 16
+        assert wide_mamba and ids is not None and embeddings is not None and len(args) == 37 and len(folded) == 64
         args.extend(folded)
     if prompt_tp is not None:
         args += [0] * (32 - len(args))

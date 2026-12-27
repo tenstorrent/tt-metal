@@ -173,7 +173,7 @@ def run(
     inputs = [projected]
     if folded is not None:
         ids, tables = folded
-        assert wide and len(tables) == 16 and 54 not in bf and 54 not in fp
+        assert wide and len(tables) == 64 and 54 not in bf and 54 not in fp
         bf[54] = 1
         inputs = [ids, *tables]
     cbs = []
