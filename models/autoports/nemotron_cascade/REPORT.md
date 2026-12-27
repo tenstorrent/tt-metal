@@ -1,4 +1,4 @@
-Current item — audit Pro and archive earlier replays to preserve FP32 workspace | 2026-12-27T20:06:44Z | Next — Terminal-Bench 2.1 | B1 32768 DRAM 63.02%
+Current item — run the ten Terminal-Bench 2.1 tasks | 2026-12-27T20:16:49Z | Next — Tau3 | B1 32768 DRAM 63.02%
 
 ## Release gates
 
