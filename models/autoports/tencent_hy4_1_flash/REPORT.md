@@ -1,4 +1,4 @@
-Status: current: soaks of 9c9cdc187cb with the drafter and the fitted experts | started at: 2026-12-27T06:42:00Z | next: prefill stages (clocks from about 08:00Z), final build by 18:00Z, then all gates and evals on it | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
+Status: current: soaks of 9c9cdc187cb with the drafter and the fitted experts | started at: 2026-12-27T06:42:00Z | next: prefill in two waves (12:00Z and 18:00Z), final build by 20:00Z, then all gates and evals on it | decode DRAM utilization (b1, 32K): 0.73 (6.55 ms per step, floor 4.80; target 0.5)
 
 # Hy4.1-flash on QB2: report (in progress)
 
