@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+# Use the shared launcher's physical tray map for the two independent 4x4 stages.
+set -euo pipefail
+: "${M5_CHECKPOINT:?Set the path to the Flash checkpoint}"
+: "${TT_D_GEN_HOME:?Set the path to tt-d-gen}"
+: "${1:?Provide a new output directory}"
+mkdir -- "$1"
+results="$(realpath "$1")"
+# Donor collection instantiates every adapter. Only Flash should see this checkpoint.
+unset PREFILL_HF_MODEL
+export M5_CHECKPOINT="$(realpath "$M5_CHECKPOINT")"
+export TT_D_GEN_HOME="$(realpath "$TT_D_GEN_HOME")"
+cd "$(dirname "$0")/../../../.."
+export TT_METAL_HOME="$PWD"
+export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}" MKL_NUM_THREADS="${MKL_NUM_THREADS:-8}"
+pkg=models/demos/nemochonk_flash_422b_a24b_preview
+donor=models/demos/deepseek_v3_d_p/tests
+if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    git rev-parse HEAD > "$results/commit"
+    git status --porcelain > "$results/tree"
+else
+    # The CI worker may receive an unpacked artifact without a Git directory.
+    echo "${GITHUB_SHA:?Provide the build revision for an unpacked checkout}" > "$results/commit"
+    echo "Unpacked artifact, Git status unavailable" > "$results/tree"
+fi
+run_suite() {
+    local name=$1 required=$2
+    shift 2
+    echo "Running $name"
+    "$@" -sxq --junitxml="$results/$name.xml" 2>&1 | tee "$results/$name.log"
+    python - "$results/$name.xml" "$required" <<'PY'
+import sys
+from xml.etree import ElementTree
+
+cases = ElementTree.parse(sys.argv[1]).findall(".//testcase")
+if not cases or any(case.find(tag) is not None for case in cases for tag in ("skipped", "error", "failure")):
+    raise SystemExit("The qualification suite requires all selected tests to pass")
+for group in sys.argv[2].split():
+    if not any(group in case.get("classname", "").split(".") for case in cases):
+        raise SystemExit(f"No cases from {group} in {sys.argv[1]}")
+print(f"Verified {len(cases)} cases in {sys.argv[1]}")
+PY
+}
+# Keep one pytest process per device configuration. Check each constituent suite in the XML.
+run_suite host "host test_producer test_dsa_qkv test_sparse_transition test_moe_block_ffn_packing test_kv_chunk_table" python -m pytest \
+    "$pkg/tests/host" "$donor/moe_block/test_moe_block_ffn_packing.py" "$donor/test_kv_chunk_table.py"
+TT_VISIBLE_DEVICES=0 run_suite local "ops test_sparse_sdpa" python -m pytest \
+    "$pkg/tests/ops" tests/ttnn/unit_tests/operations/sdpa/test_sparse_sdpa.py \
+    -k "nemochonk_flash_422b_a24b_preview or scaled_fp8_vk or scaled_fp8_kv"
+run_half() {
+    local half=$1
+    export M5_RANK=$2
+    run_suite "$half-blocks" \
+        "test_qkv_convolution_exchange test_summarize_chunk_recurrence_mesh test_relay_chunk_scan blocks test_projection_plans" \
+        bash "$donor/run_4x4_stage_tests.sh" --half "$half" -- \
+        "$donor/kda/components/test_qkv_convolution_exchange.py" \
+        tests/ttnn/integration_tests/kda/test_summarize_chunk_recurrence_mesh.py \
+        "$donor/kda/components/test_relay_chunk_scan.py" \
+        "$pkg/tests/blocks"/test_*.py "$pkg/tests/perf/test_projection_plans.py::test_flash_projection_plans" \
+        -k "(4x4 and flash) or (galaxy4x4 and (spilled_decay or raw_output or mismatched_state_width))"
+}
+
+# Only overlap the two disjoint meshes. On a fresh Galaxy let the first launcher
+# discover the binding while the device is idle before opening the other half.
+topo=models/demos/common/prefill/runners/topology_configuration
+if [[ -f "$topo/pipeline_prefill_request_intragalaxy_2rank_4x4.$(hostname).yaml" ]]; then
+    run_half top 0 & top=$!
+    run_half bottom 1 & bottom=$!
+    rc=0
+    wait "$top" || rc=1
+    wait "$bottom" || rc=1
+    exit "$rc"
+fi
+run_half top 0
+run_half bottom 1
