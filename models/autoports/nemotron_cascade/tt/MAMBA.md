@@ -2209,3 +2209,208 @@ by 8%, 18% and 33% in layers 0, 2 and 32. The isolated cost
 increase of about 87 µs per layer would add about 2.0 ms over
 23 Mamba layers. That estimate excludes the separate effect of
 the higher precision softplus on decode.
+
+#### Matched long-prefix controls
+
+`tt.test_max_scan` at baf5b0229e3 reads four successive 1,024-token
+blocks starting at absolute position 1,032,192. Each of layers
+0, 2 and 4 receives original FP32 input rows and begins with
+the device's transferred history and state. The FP32 teacher
+uses the very same initial state. This separates arithmetic on
+these four new blocks from previously accumulated errors. A
+separate inherited term measures the difference of that teacher
+branch against the all-FP32 trajectory. At L0 the test records
+the converted FP32 embedding rows in the upload stream and checks
+the actual on-device lookup through its effect on the recurrent
+state, history and readout. The control without folded inputs
+checks projected rows directly. Both paths measure total branch
+error and the local output projection error against a CPU
+projection of the actual device readout.
+
+This covers one contiguous long-context segment in each of the
+earliest three Mamba blocks. It cannot predict expert routing or
+end-to-end KL from local relative L2 error. The one-thread CPU
+control using previous 8df9c01ca0f captures took 22.24 s for the
+three layers, excluding imports. At that precision using the
+recorded history in place of complete FP32 history changed the
+three new branch outputs by 0.0006293, 0.0008097 and 0.0007802
+relative to the exact branch. The TT test requires a newer capture
+with a full FP32 history. Implementation estimate 0.12 h, actual
+0.06 h including the control and hooks, 06:02–06:06 UTC.
+
+At 2eae6342a94 this matched replay ran in 126.02 s. Its history
+from 5d6dc37f56d was saved at the first observed boundary,
+before the capture later aborted. These measurements use the
+three-bit K8 activation split, P4 and S5 with mask 7 and schedule
+1. The elapsed time includes separate sweeps of five P and S
+combinations and all embedding and weight controls. This run
+precedes the softplus, high term limits and dt weighting trials.
+`planes` uses a second BF16 weight plane for each dense operation
+and `standard` uses the original matrix. For folded runs, the
+project column is measured on the actual uploaded host rows.
+The mixed tensor and later columns use the device lookup.
+All numbers are relative L2. State change uses the change over
+the four-block interval as denominator. Local post compares the
+observed branch with the CPU projection of the observed mixed
+tensor, isolating the projection and TP summation.
+
+| Layer | Weights | Fold | Project | Mixed | History | State | State change | FP32 post | Local post | Branch | Residual |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+|0|standard|0|0.0000623|0.0001348|0.0000685|0.0000175|0.0000756|0.0000726|0.0000470|0.0000863|0.0000714|
+|0|standard|1|0.0000000|0.0001065|0.0000000|0.0000068|0.0000294|0.0000575|0.0000470|0.0000742|0.0000613|
+|0|planes|0|0.0000124|0.0001075|0.0000101|0.0000084|0.0000365|0.0000580|0.0000067|0.0000584|0.0000483|
+|0|planes|1|0.0000000|0.0001065|0.0000000|0.0000068|0.0000294|0.0000575|0.0000067|0.0000578|0.0000478|
+|2|standard|0|0.0000952|0.0001470|0.0001100|0.0000769|0.0001053|0.0001390|0.0000815|0.0001612|0.0000978|
+|2|planes|0|0.0000168|0.0001021|0.0000195|0.0000328|0.0000449|0.0000927|0.0000099|0.0000932|0.0000565|
+|4|standard|0|0.0000894|0.0000994|0.0001292|0.0000651|0.0001494|0.0001456|0.0000991|0.0001781|0.0001397|
+|4|planes|0|0.0000196|0.0000774|0.0000227|0.0000232|0.0000533|0.0001107|0.0000181|0.0001123|0.0000880|
+
+On the same two-plane weights, terminal state error across
+the grid choices was as follows. Layer 0 uses the folded input.
+
+| P | S | L0 | L2 | L4 |
+|---:|---:|---:|---:|---:|
+|3|0|0.0000399|0.0001868|0.0000611|
+|4|0|0.0000399|0.0001868|0.0000611|
+|4|4|0.0000104|0.0000292|0.0000209|
+|4|5|0.0000068|0.0000328|0.0000232|
+|4|6|0.0000973|0.0002931|0.0001935|
+
+The second weight plane reduced local post error by factors of
+about 7, 8 and 5 in layers 0, 2 and 4. The complete branch changed
+less because the mixer contributes additional error. Folding
+matched the CPU input projection in all reported digits and
+eliminated history error. In this fixture the gain over a split
+matrix at the input is smaller than the gain from the second
+plane at the output.
+
+#### B16 writer pipeline and FP32 recurrence
+
+The earlier 4,096-token writer data attributed 2.511 ms over
+23 layers to the wide mixer, including 0.391 ms for the minimum
+state and weight reads. Window 27 had already recovered about
+0.58 ms at full height. Three further options target the gap.
+
+1. Issue each subsequent user's input transfers before waiting for
+   this user's SFPU output. Each of six users on the busiest stripe
+   needs sixteen 64-byte reads and two 32-element transposes, with
+   a fence before computation. Hiding five of these groups behind
+   the previous user targets 5–10 µs per layer. CB18 reuses the
+   inactive FP32 normalization buffer. Three groups of 14 pages
+   each fit its 42 pages and remove the prior 40 KiB allocation.
+   The projected input barrier retires CB60 before this reuse.
+   The readout barrier retires CB18 before the norm uses CB21.
+2. Merge two adjacent B16 reads per tile in the final exchange.
+   This removes 64 NoC requests per receiver while preserving the
+   payload. An expected 1–3 µs saving covers request setup only.
+3. Transpose two groups of four SFPU registers to repeat row zero
+   of the two input matrices without a lossy broadcast. Use eight
+   FP32 Dst tiles for four states, an accumulator, the scaled
+   channel input and both broadcasts. Each product and sum is
+   rounded in the original order. Removing repeated spills of
+   the scaled state, the rank update and the readout term targets
+   a further 5–9 µs per layer on six updates × four tiles.
+   This is bit 2 of the option mask.
+
+Total predicted saving 0.25–0.50 ms across 23 layers. Estimate
+0.14 h for implementation and offline checks, actual 0.07 h,
+December 27 07:32–07:37 UTC. All 18 offline compiles passed.
+The probe `tt.test_wide_schedule --batch 16 --decode-only
+--pipes 0 1 2 3 4 5 6 7` compares each candidate against
+the unmodified window 27 across eight steps with rotating
+slot IDs and inactive users in two steps.
+
+Device 2882b1d29ae completed the eight-arm test in 40.01 s
+on December 27, 08:00 UTC. Each row is one layer's median
+time from a two-step trace, divided by two. The last column
+multiplies the measured difference by 23 and excludes other
+layers, server scheduling and transfer overhead.
+
+| Mask | µs | Saving in µs | Projected ms per step |
+|---:|---:|---:|---:|
+|0|172.946|0.000|0.0000|
+|1|160.272|12.674|0.2915|
+|2|170.967|1.978|0.0455|
+|3|158.986|13.960|0.3211|
+|4|168.653|4.293|0.0987|
+|5|155.970|16.976|0.3904|
+|6|165.596|7.349|0.1690|
+|7|154.838|18.108|0.4165|
+
+Every comparison matched all eight outputs and both terminal
+cache tensors exactly. Mask 7 combines all three changes and
+reduced the isolated B16 time by 10.47%. The switch
+`CASCADE_WIDE_PIPE` applies only to B16 with window 27 and
+wide state mode 3. The elapsed device time was 0.011 h and
+time waiting for the board from 07:45 UTC was about 0.25 h.
+
+#### Causal readout precision
+
+The paired dense weights use a five-bit high component on a
+K8 grid. The three-bit input to the output projection was still
+chosen by the general activation switch. I estimated the effect
+of this split separately by measuring each product of the SSD
+on FP32 activations. The calculations use
+`reference.scan_readout`, the weight snapshot and the
+`short.pt` per-layer fixture. An initial OpenMP implementation
+screened candidates with two threads. The checked-in PyTorch
+version uses the same high-phase model and explicitly rounds
+every product, including the third-plane terms. Lower-phase
+shifts remain inferred. This model leaves nonlinearities in FP32.
+It models each local operand conversion and dot-product error
+relative to a 32-row scan, then adds that error to the original
+reference input of the gated RMSNorm. Its output metric is
+branch-relative L2 after the original FP32 output projection,
+before adding the residual. No change is made to the golden.
+
+In the 128-token CPU decomposition, changing only the final
+activation packing to the three-bit high plus BF16 residual
+produced errors of 0.00004762, 0.00007738 and 0.00008450 in
+layers 0, 2 and 32. The on-block W × X multiply alone contributed
+0.00002851, 0.00005993 and 0.00004878. On the same inputs,
+the complete scan arithmetic before packing produced 0.00002939,
+0.00006228 and 0.00007675. These errors interact through
+normalization. They should not be added. An exact separate
+diagonal in W × X reduced the last three errors to 0.00002567,
+0.00005283 and 0.00007259. A third term on both carry inputs
+gave 0.00002926, 0.00006204 and 0.00006841. Neither isolated
+change had the potential of the final activation split.
+
+The candidate in 22cb79d1d35 sets
+`CASCADE_SCAN_OUTPUT_BITS=5` for a five-bit K8 grid paired
+with the second weight plane. This changes neither the number
+of FPU products nor the DRAM traffic. It leaves the grid on
+the causal matrix W at three bits. The accumulator limits the
+five-bit high term at each shared exponent and preserves the
+residual. The checked readout variants in a6bdf7a225e use
+`CASCADE_SCAN_READOUT` with independent mask bits.
+
+* Bit 0 quantizes each X value into two terms, the high rounded
+  at a step of 2^(max(−3, floor(log₂ |X|)) − 5) with a signed
+  magnitude limit of 63 steps. For zero the step is 1/256.
+  Only the current X value contributes to the scale. Small
+  SiLU results thereby use a common grid without inspecting
+  any later row. The low term is the BF16 residual.
+* Bit 1 retains a third BF16 term of W. The two new matrix
+  products multiply this small residual by both X terms. The
+  third plane needs one 2 KiB tile in CB55. This adds two
+  HiFi4 tiles to a 32-row block at the readout worker and
+  no DRAM traffic. I estimated at most 5% more scan time
+  including the SFPU split and CB synchronization.
+* Neither bit is used for the state update. The same two
+  input planes to the state transpose are formed after the
+  W × X multiply retires. A different prompt history or
+  different padding must not change the result on live tokens.
+
+CPU search and implementation estimate 0.23 h, actual 0.22 h
+from 07:48–08:01 UTC including tests and the standalone probe.
+All 12 offline compilations for the output grid and 32 for
+the readout masks succeeded. The reference estimates for the
+four layers are below.
+
+| Layer | Original output | Five-bit output | Plus X | Plus W | Plus both |
+|---:|---:|---:|---:|---:|---:|
+|0|0.00005580|0.00003256|0.00002451|0.00002987|0.00002100|
+|2|0.00010028|0.00006653|0.00004970|0.00006027|0.00003968|
+|4|0.00003622|0.00001224|0.00001048|0.00001151|0.00000960|
+|32|0.00011461|0.00008089|0.00007995|0.00007108|0.00006964|
