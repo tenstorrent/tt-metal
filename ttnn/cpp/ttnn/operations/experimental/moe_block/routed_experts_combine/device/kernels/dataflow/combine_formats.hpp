@@ -115,8 +115,8 @@ constexpr uint32_t grant_word_slot(uint32_t word) { return word & 0xFFFFu; }
 //   160..191  | accumulator on a port's core   | landed[w]: rows y writer w landed in the local ring
 //   208..223  | port writer                    | scratch: the device plan's n_inj[8], n_ret[8] (64 B aligned)
 //   224..239  | port writer                    | scratch: the header cache's key block (64 B)
-//   256..287  | port writer                    | rows consumed per source chip (accumulators increment)
-//   288..319  | port writer                    | rows returned per source chip (covered by the snapshots sent)
+//   256..287  | port writer                    | credits issued per source chip (accumulators increment)
+//   288..319  | port writer                    | credits per source chip covered by sent snapshots
 //   320..351  | accumulator reader             | rows taken per ring (source chip)
 //
 // TODO: the word numbers above (101, 103, 104, 128, ...) are only the places the block's words were put; nothing here

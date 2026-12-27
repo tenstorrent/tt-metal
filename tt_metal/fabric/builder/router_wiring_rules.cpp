@@ -187,7 +187,7 @@ bool wires_into(
     // Non-express is producer-blind: every non-self cardinal wires in, and Z is a target only as
     // the boundary template's.
     if (express_axis == ExpressAxis::NONE) {
-        return !egress_is_z || chip_z_role == ZPortRole::INTERMESH_BOUNDARY;
+        return !egress_is_z || chip_z_role == ZPortRole::BOUNDARY;
     }
 
     // Z is a target only when the chip has a Z port, whichever axis it serves and whoever feeds it.
@@ -285,17 +285,22 @@ RouterVcShape router_vc_shape(
     const bool express_routing_enabled = express_axis != ExpressAxis::NONE;
     const bool requires_vc1 = vc_config && vc_config->requires_vc1;
     const bool requires_vc2 = vc_config && vc_config->requires_vc2;
-    // Evaluated once per router: is this the chip's Z-facing intermesh boundary?
-    const bool z_boundary_router = is_z_boundary_router(facing, edge_capability);
+    // Evaluated once per router: is this the chip's Z-facing inter-mesh router?
+    const bool z_intermesh_router = is_z_intermesh_router(facing, edge_capability);
+    // Or an inter-domain router on Z: every cardinal sends into it as into the boundary, but what it lands goes over
+    // the domain on VC2, so it has no from-boundary fanout on VC0 or VC1 and none of the boundary's VC preconditions.
+    const bool z_inter_domain_router = is_z_inter_domain_router(facing, edge_capability);
+    // Every cardinal of the chip is a producer of a router of either Z family.
+    const bool z_fan_in = z_intermesh_router || z_inter_domain_router;
 
     // The boundary family's two construction preconditions, up front: a 1D Z boundary is a
     // configuration error, not a silently five-wide router.
     TT_FATAL(
-        !z_boundary_router || is_2D_topology(topology), "A Z-facing intermesh boundary router requires a 2D topology");
+        !z_fan_in || is_2D_topology(topology), "A Z-facing intermesh or inter-domain router requires a 2D topology");
     // And it needs VC1 for its from-boundary fanout, unless intermesh_vc_disabled puts that fanout on VC0.
     const bool intermesh_vc_disabled = vc_config && vc_config->intermesh_vc_disabled;
     TT_FATAL(
-        !z_boundary_router || requires_vc1 || intermesh_vc_disabled,
+        !z_intermesh_router || requires_vc1 || intermesh_vc_disabled,
         "A Z-facing intermesh boundary router needs VC1, or inter-mesh traffic on VC0");
 
     RouterVcShape shape{};
@@ -324,12 +329,12 @@ RouterVcShape router_vc_shape(
         // No VC1 or VC2 channels are ever created, independent of the num_vcs answer above.
         vc0_senders = builder_config::get_num_used_sender_channel_count(topology);
     } else {
-        const auto boundary_vc = chip_z_role == ZPortRole::INTERMESH_BOUNDARY
+        const auto boundary_vc = chip_z_role == ZPortRole::BOUNDARY
                                      ? target_vc_from_z_boundary(facing, intermesh_vc_disabled)
                                      : std::nullopt;
 
         // The express width already includes the Z producer slot, used by a chord on other chips.
-        if (z_boundary_router) {
+        if (z_fan_in) {
             vc0_senders = boundary_vc0_sender_count();
         } else if (express_routing_enabled) {
             vc0_senders = express_vc0_sender_count();
@@ -346,7 +351,7 @@ RouterVcShape router_vc_shape(
 
         // VC1: wired producers, by family, when the VC exists (zero by default).
         if (requires_vc1) {
-            if (z_boundary_router) {
+            if (z_fan_in) {
                 vc1_senders = boundary_vc1_sender_count();
             } else if (boundary_vc == 1u) {
                 // A mesh router on a boundary chip gains the from-boundary slot; its width is the
@@ -366,9 +371,10 @@ RouterVcShape router_vc_shape(
             vc2_senders = 0;
         }
 
-        // Receivers: one per active carrier VC. The boundary services no VC2 receiver.
+        // Receivers: one per active carrier VC. The boundary services no VC2 receiver; an inter-domain router on Z
+        // lands its peer's traffic on one.
         vc1_receivers = requires_vc1 ? 1 : 0;
-        vc2_receivers = (requires_vc2 && !z_boundary_router) ? 1 : 0;
+        vc2_receivers = (requires_vc2 && !z_intermesh_router) ? 1 : 0;
     }
 
     if (vc_config && vc_config->requires_host_rdma) {
@@ -398,17 +404,17 @@ RouterTurnSet turn_set_for_router(
     // The VC facts are read off the same config the shape derivation consumes.
     const bool enable_vc1 = vc_config && vc_config->requires_vc1;
     const bool enable_mesh_pass_through = vc_config && vc_config->requires_vc1_mesh_pass_through;
-    // Evaluated once per router: is this the chip's Z-facing intermesh boundary?
-    const bool z_boundary_router = is_z_boundary_router(facing, edge_capability);
+    // Evaluated once per router: is this the chip's Z-facing inter-mesh router?
+    const bool z_intermesh_router = is_z_intermesh_router(facing, edge_capability);
 
     // The boundary family's two construction preconditions, up front: a 1D Z boundary is a
     // configuration error, not a silently five-wide router.
     TT_FATAL(
-        !z_boundary_router || is_2D_topology(topology), "A Z-facing intermesh boundary router requires a 2D topology");
+        !z_intermesh_router || is_2D_topology(topology), "A Z-facing intermesh boundary router requires a 2D topology");
     // And it needs VC1 for its from-boundary fanout, unless intermesh_vc_disabled puts that fanout on VC0.
     const bool intermesh_vc_disabled = vc_config && vc_config->intermesh_vc_disabled;
     TT_FATAL(
-        !z_boundary_router || enable_vc1 || intermesh_vc_disabled,
+        !z_intermesh_router || enable_vc1 || intermesh_vc_disabled,
         "A Z-facing intermesh boundary router needs VC1, or inter-mesh traffic on VC0: its entire "
         "shape is the from-boundary fanout");
 
@@ -420,12 +426,19 @@ RouterTurnSet turn_set_for_router(
         }
     };
 
-    if (z_boundary_router) {
+    if (z_intermesh_router) {
         for (const auto dir : k_cardinal_directions) {
             if (const auto vc = target_vc_from_z_boundary(dir, intermesh_vc_disabled)) {
                 turn_set[*vc].emplace_back(*vc, dir);
             }
         }
+        return turn_set;
+    }
+
+    // An inter-domain router on Z turns nothing on VC0 or VC1: those have no receiver on it (its link sends only into
+    // the peer domain's VC2), and the fabric graph wires its VC2 landings from the domain's grid.
+    if (is_z_inter_domain_router(facing, edge_capability)) {
+        TT_FATAL(is_2D_topology(topology), "A Z-facing inter-domain router requires a 2D topology");
         return turn_set;
     }
 
@@ -485,7 +498,7 @@ RouterTurnSet turn_set_for_router(
             chip_z_role,
             express_axis,
             0)) {
-        const bool boundary_target = (chip_z_role == ZPortRole::INTERMESH_BOUNDARY);
+        const bool boundary_target = (chip_z_role == ZPortRole::BOUNDARY);
         turn_set[0].push_back(ConnectionTarget(0, RoutingDirection::Z));
         if (enable_vc1 && (!boundary_target || enable_mesh_pass_through)) {
             turn_set[1].push_back(ConnectionTarget(1, RoutingDirection::Z));

@@ -234,18 +234,6 @@ class ttMLA:
         return tp_factor > 1 and has_indexer and not kv_only
 
     @staticmethod
-    def uses_q_distnorm(config, tp_factor: int, kv_only: bool, has_indexer: bool, use_fused_rmsnorm: bool) -> bool:
-        """True when each chip normalizes its q_a slice with the fused distributed RMSNorm before the TP gather."""
-        return (
-            tp_factor > 1
-            and config.q_lora_rank is not None  # direct Q has no q_a slice
-            and not kv_only
-            and not has_indexer
-            and not ttMLA.merges_qkv_a(config, tp_factor, kv_only, has_indexer)
-            and use_fused_rmsnorm
-        )
-
-    @staticmethod
     def check_cache_complete(
         cache_path: Path,
         cache_name_prefix: str,
@@ -303,7 +291,6 @@ class ttMLA:
         kv_only: bool = False,
         replicate_wkv_b1: bool = False,
         replicate_wkv_b2: bool = False,
-        tp_shard_q_a_norm: bool = False,
     ) -> dict | None:
         """
         Shared logic for converting MLA weights to ttnn with caching.
@@ -321,7 +308,6 @@ class ttMLA:
                 ``layer_{i}.mla_repl.wkv_b1``. A cache build writes it beside the TP-sharded file.
             replicate_wkv_b2: every head's wkv_b2 on every chip instead of the TP shard (see uses_all_to_all_matmul),
                 cached as ``layer_{i}.mla_repl.wkv_b2`` beside the TP-sharded file, as wkv_b1.
-            tp_shard_q_a_norm: add each chip's TP slice of q_a_layernorm, cached as ``layer_{i}.mla_tp.q_a_layernorm``.
 
         Returns:
             Dict of ttnn.Tensor if device is not None, else None
@@ -437,28 +423,6 @@ class ttMLA:
             ttnn.deallocate(shard)
             return full
 
-        def _q_a_layernorm_tp(replicated):
-            tp_name = _cache_name("q_a_layernorm", "mla_tp")
-            tp_file = tp_name and Path(f"{tp_name}_dtype_{ttnn.bfloat16.name}_layout_{ttnn.TILE_LAYOUT.name}.tensorbin")
-            cached = device is None or (tp_file and tp_file.exists())
-            if cached or has_host_weights:
-                return ttnn.as_tensor(
-                    q_a_ln.reshape(1, 1, 1, q_lora_rank),
-                    device=device,
-                    dtype=ttnn.bfloat16,
-                    layout=ttnn.TILE_LAYOUT,
-                    memory_config=mem,
-                    mesh_mapper=mapper_tp3,
-                    cache_file_name=tp_name if cached else None,
-                    cache_dump_mode=weight_cache_dump_mode(),
-                )
-            local = ttnn.mesh_partition(replicated, dim=2, cluster_axis=tp_axis)
-            row = ttnn.reshape(local, (1, 1, 1, q_lora_rank // mesh_device.shape[tp_axis]))
-            tiled = ttnn.to_layout(row, ttnn.TILE_LAYOUT)
-            ttnn.deallocate(row)
-            ttnn.deallocate(local)
-            return tiled
-
         # KV-branch weights (loaded whenever the layer owns its KV). The kv-only forward path only
         # needs these; the rest are gated below on `kv_only`.
         result = {}
@@ -560,8 +524,6 @@ class ttMLA:
                     cache_file_name=_cache_name("g_proj"),
                     cache_dump_mode=weight_cache_dump_mode(),
                 )
-            if tp_shard_q_a_norm:
-                result["q_a_layernorm_tp"] = _q_a_layernorm_tp(result["q_a_layernorm"])
             if ssmax:
                 # N-sharded over TP onto the head ranges of _q_direct's output columns. bf16, the dtype HF holds
                 # the scale and bias in when it combines them with ln(pos + 1).
@@ -594,7 +556,6 @@ class ttMLA:
         tp_axis: int = 1,
         kv_only: bool = False,
         has_indexer: bool | None = None,
-        use_fused_rmsnorm: bool = False,
     ):
         """Build TTNN cache for MLA weights using device=None (no device copy). For DSA-sparse
         variants also writes the indexer tensorbins. Fails fast if sparse mode is resolved but the
@@ -614,9 +575,6 @@ class ttMLA:
             kv_only=kv_only,
             replicate_wkv_b1="wkv_b1" in replicas,
             replicate_wkv_b2="wkv_b2" in replicas,
-            tp_shard_q_a_norm=ttMLA.uses_q_distnorm(
-                config, mesh_device.shape[tp_axis], kv_only, resolved_has_indexer, use_fused_rmsnorm
-            ),
         )
         # GLM-5.3 shared layers are sparse but own no indexer weights (they reuse a prior full layer's
         # top-k) -> build the MLA cache only, skip the indexer tensorbins.
@@ -656,7 +614,6 @@ class ttMLA:
         ssmax_terms_cache: Optional[dict] = None,
         sparse_mla_overlap_profile: Optional[str] = None,
         tp_shard_kv: Optional[bool] = None,
-        use_fused_rmsnorm: bool = False,
     ):
         # DSA indexer weights (v3.2 / GLM): extract NON-mutating, so the caller's state_dict survives
         # repeated construction / cache build+load (the old pop() emptied it on the first pass). Dense
@@ -914,6 +871,8 @@ class ttMLA:
         # kv_only (last layer) never reaches SDPA, so it needs no ring/gather buffers. Sparse (DSA) uses
         # sparse_sdpa + the transient _gather_kvpe_prefix gather — neither the ring_mla chunked scratch nor
         # the ring-joint-SDPA buffers — so it allocates none of these regardless of is_chunked.
+        if not kv_only and not self._has_indexer:
+            self._ring_semaphores = self.tt_ccl.get_ring_attention_semaphores()
         if kv_only or self._has_indexer:
             pass
         elif self.is_chunked:
@@ -947,11 +906,6 @@ class ttMLA:
             self.joint_kv = ring_buffers["joint_kv"]
             self.joint_v = ring_buffers["joint_v"]
 
-        # Normalize each chip's q_a slice with the fused distributed RMSNorm before the TP all-gather, when the block
-        # norms use it (use_fused_rmsnorm). This needs q_a split over TP: TP > 1, a Q path (not kv_only), and q_a
-        # apart from kv_a (not _merge_qkv_a).
-        self._q_distnorm = ttMLA.uses_q_distnorm(config, self.tp_factor, kv_only, self._has_indexer, use_fused_rmsnorm)
-
         # Load weights to TT device. In kv_only mode the returned dict only
         # contains kv_a_layernorm / kv_a_proj_with_mqa; the Q-side / V / wo
         # weights are skipped entirely (saves DRAM + cache reads).
@@ -969,7 +923,6 @@ class ttMLA:
             replicate_wkv_b2=ttMLA.uses_all_to_all_matmul(
                 config, self.tp_factor, self._has_indexer, self._is_blackhole
             ),
-            tp_shard_q_a_norm=self._q_distnorm,
         )
         if self._owns_kv:
             self.kv_a_layernorm_weight = weights["kv_a_layernorm"]
@@ -989,16 +942,6 @@ class ttMLA:
             if self._use_gate:
                 self.g_proj_weight = weights["g_proj"]
                 self._setup_output_gate(mesh_device)
-            if self._q_distnorm:
-                self._q_a_norm_weight_tp = weights["q_a_layernorm_tp"]
-                self._q_a_norm_resources_memo = [None, None, None]  # see TT_CCL.get_fused_rmsnorm_resources
-                self.tt_ccl.preallocate_fused_rmsnorm_resources(
-                    [1, 1, self.active_seq_len_local, self.q_lora_rank // self.tp_factor],
-                    ttnn.bfloat16,
-                    self._q_a_norm_weight_tp,
-                    self.tp_axis,
-                    self.ccl_num_links,
-                )
         logger.info(f"Loaded {len(weights)} weights in MLA layer {layer_idx} (kv_only={kv_only})")
         # Fixed per layer: the fused all_to_all_matmul sites or the TTNN chain (uses_all_to_all_matmul). The op runs
         # Ring only over a wrap link and Linear only without one, so it takes the fabric's TP-axis topology: the
@@ -1095,8 +1038,8 @@ class ttMLA:
                 distinct_rows=query_rows * topk, max_rows=self.max_seq_len, stripe_chunk=self._dispatch_stripe_chunk
             )
             # (its persistent words, made here: never inside a trace capture)
-            for single_program in (False, True):
-                self._dispatch.dispatch_semaphores(grid_key=(single_program, query_rows))
+            for is_rest in (False, True):
+                self._dispatch.dispatch_semaphores(grid_key=(is_rest, query_rows))
             # The dense buffer is idle in shared layers and holds a compact buffer (_sparse_kv_gather_rows), so it
             # serves as one parity. The compact buffer is created on the first dispatch (the warm pass, before any
             # trace capture).
@@ -1641,7 +1584,7 @@ class ttMLA:
             scale=self.scale,
             compute_kernel_config=self.default_compute_kernel_config,
             dim=2,
-            multi_device_global_semaphore=self.tt_ccl.ring_attention_ccl_semaphore_handles,
+            multi_device_global_semaphore=self._ring_semaphores,
             num_links=self.ccl_num_links,
             cluster_axis=None if self.tp_shard_kv else self.sp_axis,
             mesh_device=self.mesh_device,
@@ -1681,11 +1624,6 @@ class ttMLA:
                 topology=self.tp_ccl_topology,
                 num_links=self.ccl_num_links,
             )
-            if self._q_distnorm:
-                qr = self._q_a_latent_distnorm(qr, seq_len_local)
-                if norm_memory_config.buffer_type == ttnn.BufferType.L1:
-                    qr = ttnn.to_memory_config(qr, norm_memory_config)
-                return qr
             qr = self._tp_all_gather(qr, self._q_a_latent_gather_output, seq_len_local)
         else:
             qr = ttnn.linear(
@@ -1784,29 +1722,6 @@ class ttMLA:
             num_links=self.ccl_num_links,
             **self._tp_gather_semaphores,
         )
-
-    def _q_a_latent_distnorm(self, x: ttnn.Tensor, seq_len_local: int) -> ttnn.Tensor:
-        """Distributed RMSNorm of this chip's q_a slice, then TP all-gather; returns the persistent gather buffer."""
-        semaphores, stats = self.tt_ccl.get_fused_rmsnorm_resources(
-            x, self._q_a_norm_weight_tp, self.tp_axis, self.ccl_num_links, memo=self._q_a_norm_resources_memo
-        )
-        normed = ttnn.experimental.dit_fused_distributed_rmsnorm(
-            x,
-            self.tp_axis,
-            self.mesh_device,
-            semaphores,
-            topology=self.tp_ccl_topology,
-            epsilon=self.config.rms_norm_eps,
-            weight=self._q_a_norm_weight_tp,
-            persistent_output_buffer=stats,
-            num_preferred_links=self.ccl_num_links,
-            dtype=ttnn.bfloat16,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        )
-        ttnn.deallocate(x)
-        out = self._tp_all_gather(normed, self._q_a_latent_gather_output, seq_len_local)
-        ttnn.deallocate(normed)
-        return out
 
     # Up to this many bytes of q_a rows per chip, the reduce-scatter writes them to L1 for the norm.
     _Q_A_NORM_L1_MAX_BYTES = 4 << 20
@@ -2989,7 +2904,7 @@ class ttMLA:
             program_config=self._get_sdpa_program_config(seq_len_local),
             compute_kernel_config=self.default_compute_kernel_config,
             dim=2,
-            multi_device_global_semaphore=self.tt_ccl.ring_attention_ccl_semaphore_handles,
+            multi_device_global_semaphore=self._ring_semaphores,
             num_links=self.ccl_num_links,
             cluster_axis=self.sp_axis,
             mesh_device=self.mesh_device,
@@ -3399,8 +3314,7 @@ class ttMLA:
         )
 
     def _kv_send(self, storage, output, plan, part, slot):
-        """Moves the rows of `plan`'s `part` into `output` (compact layout) on the planner's dispatch grid: REST (after
-        a pre-send) as one program for the mesh, the pre-send and ALL a program per chip."""
+        """Moves the rows of `plan`'s `part` into `output` (compact layout) on the planner's dispatch grid."""
         return self._dispatch.dispatch(
             storage,
             output,
@@ -3408,7 +3322,6 @@ class ttMLA:
             part,
             query_rows=self.indexer_indices_shape()[2],
             sp_axis=self.sp_axis,
-            single_program=part == SparseKvDispatchPart.REST,
             **slot,
         )
 
@@ -3465,7 +3378,7 @@ class ttMLA:
             self._close_beside_manager()
             return out
         with self._sub_device_manager(self._dispatch_prefetch_manager):
-            # The dispatch after attention: its pre-send's enqueue (per-chip programs) would delay attention, and it
+            # The dispatch after attention: its pre-send's enqueue would delay attention, and it
             # contends less with SDPA's start.
             out = attention()
             prefetch()

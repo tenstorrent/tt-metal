@@ -175,10 +175,6 @@ public:
     std::vector<std::string> defines(const Params& params) const override {
         auto defines = HalJitBuildQueryBase::defines(params);
         defines.push_back("ARCH_BLACKHOLE");
-        // ttsim does not model every config register (PACK_GLOBAL_CFG_CTL).
-        if (params.rtoptions.is_ttsim_simulator()) {
-            defines.push_back("TT_METAL_TTSIM");
-        }
         // Push back the physical erisc id
         if (params.core_type == HalProgrammableCoreType::ACTIVE_ETH) {
             if (enable_2_erisc_mode_) {

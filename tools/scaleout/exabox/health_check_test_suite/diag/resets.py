@@ -11,6 +11,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Callable, Sequence
 
+from . import telemetry_record
 from .common import emit_result, emit_running, log, print_phase_summary, run, run_with_timeout, write_command_log
 from .eth_status import read_pcie_functions
 from .galaxy import EXPECTED_BDFS, EXPECTED_CHIP_COUNT, format_bdf, parse_bdf_physical
@@ -149,6 +150,7 @@ def reset_loop(
         if dry_run or snapshot_out is None or post_reset_phases is None:
             return
         sp = Phase(name=f"snapshot_after_{label}")
+        telemetry_record.mark("snapshot", sp.name, edge="start")
         t0 = time.time()
         try:
             snap = take_snapshot(tt_smi, snapshot_out)
@@ -158,6 +160,7 @@ def reset_loop(
             sp.add(Check(name="snapshot_capture", status=FAIL, details=repr(e), ip="other"))
         sp.duration_s = time.time() - t0
         sp.rollup()
+        telemetry_record.mark("snapshot", sp.name, edge="end", status=sp.status)
         post_reset_phases.append((sp.name, sp))
         print_phase_summary(sp.name, asdict(sp))
 
@@ -173,6 +176,7 @@ def reset_loop(
             return None
         capture("reset", check_name, "-")  # the HSC latches and AER before it; masks the reset's own VR falls
         emit_running(check_name)
+        telemetry_record.mark("reset", check_name, edge="start", flag=flag)
         t0 = time.time()
         cp = run(
             root_cmd([tt_smi, flag])[0] or [tt_smi, flag],
@@ -182,6 +186,7 @@ def reset_loop(
             timeout=RESET_TIMEOUT_S,  # a hung reset raises: the stage's crash, a FAIL
         )
         dt = time.time() - t0
+        telemetry_record.mark("reset", check_name, edge="end", flag=flag, rc=cp.returncode)
 
         if logs_dir is not None and not dry_run:
             log_path = logs_dir / f"{check_name}.log"

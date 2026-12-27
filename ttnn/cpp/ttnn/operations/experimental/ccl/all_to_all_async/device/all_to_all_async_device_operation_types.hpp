@@ -11,6 +11,7 @@
 #include <tt-metalium/mesh/sub_device.hpp>
 #include <cstddef>
 #include <optional>
+#include <vector>
 
 namespace ttnn::experimental::prim {
 
@@ -21,7 +22,8 @@ struct AllToAllAsyncParams {
     const uint32_t ring_size;
     const ttnn::MemoryConfig output_mem_config;
     const ttnn::ccl::Topology topology;
-    const ttnn::GlobalSemaphore semaphore;
+    // The caller's semaphore, bound by position and rebound on every cache hit (not hashed).
+    const std::vector<ttnn::GlobalSemaphore> global_semaphores;
     const std::optional<tt::tt_metal::SubDeviceId> sub_device_id;
 
     AllToAllAsyncParams(
@@ -39,7 +41,7 @@ struct AllToAllAsyncParams {
         ring_size(ring_size),
         output_mem_config(std::move(output_mem_config)),
         topology(topology),
-        semaphore(std::move(semaphore)),
+        global_semaphores({std::move(semaphore)}),
         sub_device_id(sub_device_id) {}
 
     auto attributes() const {
@@ -54,7 +56,7 @@ struct AllToAllAsyncParams {
         attrs.emplace_back("ring_size", ring_size);
         attrs.emplace_back("output_mem_config", output_mem_config);
         attrs.emplace_back("topology", topology);
-        attrs.emplace_back("semaphore", semaphore);
+        attrs.emplace_back("semaphore", global_semaphores.front());
         if (sub_device_id.has_value()) {
             attrs.emplace_back("sub_device_id", sub_device_id.value());
         }
