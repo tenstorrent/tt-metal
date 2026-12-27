@@ -95,8 +95,8 @@ class Decode:
         self.help = PARTS if (rows > 4 if help is None else help) and self.halves == 3 else None
         self.kv_ring = kv_ring or (int(os.environ.get("MUSE_KVRING", 5)) if self.help else 10)  # 5 and not 6: room for the drafter's buffers
         self.maxb = int(os.environ.get("MUSE_MAXB", (self.kv_ring + 1) // 2))  # KV blocks per accumulation: the rest of the ring fills meanwhile
-        # groups of rows that share their KV blocks are multiplied as one tile (attend_unit.hpp); 0: row by row, the same bits
-        self.joint = bool(self.groups and rows <= 16 and self.halves & 1 and int(os.environ.get("MUSE_JOINT", 1)))
+        # so many rows of a group share their KV blocks, 4 of them are multiplied as one tile (attend_unit.hpp); 0: row by row, the same bits
+        self.joint = int(os.environ.get("MUSE_JOINT", rows)) if self.groups and rows <= 16 and self.halves & 1 else 0
         self.ring_kb = ring_kb
         self.layers, self.ids = len(weights), list(ids if ids is not None else range(len(weights)))
         self.norms = self.layers * (2 if self.halves == 3 else 1)  # half layers
@@ -210,7 +210,7 @@ class Decode:
         def sdpa(cores=sd):
             if self.joint:  # E and EU in one place, then QU and EACCU (common.hpp)
                 cb(4 * maxb * 2048, cores, fd(47, ttnn.bfloat16, 512, te), fd(40, ttnn.bfloat16, 2048))
-                cb(4 * 2048, cores, fd(35, ttnn.bfloat16, 2048)), v32(39, 9, cores)
+                cb(self.joint * 2048, cores, fd(35, ttnn.bfloat16, 2048)), v32(39, 9 * self.joint // 4, cores)
             else:
                 e16(47, 4 * maxb, cores)
             v32(49, 2, cores), v32(53, 2, cores)
@@ -227,7 +227,7 @@ class Decode:
             if self.groups:
                 for cores in ([c for c in sd if c in sc], [c for c in sd if c not in sc]):
                     if cores:
-                        q32(48, 5 * 4, cores)
+                        q32(48, 5 * (1 if self.joint else 4), cores)  # joint: single rows only
 
         if self.rows <= 16:
             act(0, 64, self.cores), f32(1, 2, self.cores)  # the same address on every core

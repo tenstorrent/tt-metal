@@ -12,13 +12,13 @@ FORCE_INLINE void token(uint32_t t) {
     cb_reserve_back(t, 1);
     cb_push_back(t, 1);
 }
-// the queries of rows q .. e - 1, tiles of 8 rows, as tiles of 32 rows in QU
+// the queries of rows q .. e - 1, tiles of 8 rows, as tiles of 32 rows in QU, 4 tiles for every 4 rows
 void tile_of_rows(uint32_t q, uint32_t e) {
     const uint32_t to = get_write_ptr(d::QU), x = my_x[noc_index], y = my_y[noc_index];
     for (uint32_t v = 0; v < e - q; ++v) {
         uint32_t from = A_Q + (q + v) * 5 * d::H16;
         for (uint32_t f = 0; f < 8; ++f, from += 256) {  // tile f / 2, its left or right face
-            noc_async_write(from, get_noc_addr(x, y, to + f / 2 * 2048 + v / 2 * 1024 + f % 2 * 512 + v % 2 * 256), 256);
+            noc_async_write(from, get_noc_addr(x, y, to + (v / 4 * 4 + f / 2) * 2048 + v % 4 / 2 * 1024 + f % 2 * 512 + v % 2 * 256), 256);
         }
     }
     // a word behind them on the same path: when it is here, they are
@@ -28,8 +28,8 @@ void tile_of_rows(uint32_t q, uint32_t e) {
     *out = n;
     noc_async_write(reinterpret_cast<uint32_t>(out), get_noc_addr(x, y, reinterpret_cast<uint32_t>(back)), 4);
     d::wait_ge(back, n);
-    cb_reserve_back(d::QU, 4);
-    cb_push_back(d::QU, 4);
+    cb_reserve_back(d::QU, d::SHARE);
+    cb_push_back(d::QU, d::SHARE);
 }
 FORCE_INLINE uint32_t st0() { return *(d::word(SYNC, d::STATE) + 16); }  // gathers of the collector before this launch
 }  // namespace
@@ -100,7 +100,7 @@ void kernel_main() {
                         in &= ready(d::F_Q + i, n);
                     }
                     const bool joint = d::joint(global, q, e);
-                    if (in && cb_pages_reservable_at_back(d::T_Q, 1) && (!joint || cb_pages_reservable_at_back(d::QU, 4))) {
+                    if (in && cb_pages_reservable_at_back(d::T_Q, 1) && (!joint || cb_pages_reservable_at_back(d::QU, d::SHARE))) {
                         if (joint) {
                             tile_of_rows(q, e);
                         }

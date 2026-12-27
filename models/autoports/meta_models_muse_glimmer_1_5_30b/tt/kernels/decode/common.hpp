@@ -54,9 +54,9 @@ constexpr uint32_t EACC = 48, R_OUT = 49, T_Q = 51, T_R1 = 52, R1_OUT = 53;
 constexpr uint32_t R1 = 54;  // leaders: [NV / 8][8 members] V sums in strips (reduce.hpp), fp32 tiles of 32 x 32; R_OUT and R1_OUT: V sums, exp sums
 constexpr uint32_t R1_S = 50;  // leaders: [NV / 8] tiles of 8 strips of exp sums
 // a unit's rows as one tile (joint()), in buffers of the prep cores' numbers
-constexpr uint32_t QU = 35;     // 4 x bf16 of 32 rows: q; row v of the unit: rows 8 v .. 8 v + 7
+constexpr uint32_t QU = 35;     // [SHARE] bf16 of 32 rows, 4 for every 4 rows: q; row v of the 4: rows 8 v .. 8 v + 7
 constexpr uint32_t EU = 40;     // exp(scores), bf16, where E is
-constexpr uint32_t EACCU = 39;  // [9] fp32: V sums x 4, dims 0-15 and dims 16-31 apart, and exp sums
+constexpr uint32_t EACCU = 39;  // [9] for every 4 rows, fp32: V sums x 4, dims 0-15 and dims 16-31 apart, and exp sums
 constexpr uint32_t T_TAIL = 56;  // the new row is in the tail block
 constexpr uint32_t PT = 55;  // this core's page-table entries: [NV][PT_W]; 32 rows: then [NV][16] of the sliding-window layers
 constexpr uint32_t TAP = 43;     // stream cores: [5][8 tiles] bf16: the residual after the drafter's target layers (TAPS)
@@ -120,29 +120,34 @@ inline uint32_t leader(uint32_t u) { return GROUPS ? reinterpret_cast<volatile u
 inline bool straddles(Range r, uint32_t u, uint32_t C) {
     return GROUPS && r.hi && (r.hi - 1) % SDPA == C && position(leader(u)) / BLOCK < r.hi;
 }
-// In a full-attention layer with a block or more for every SDPA core the rows of a group share the reads by UNIT (4) rows: they have
-// their first row's core order, a block is read once and each of them attends to it before it goes. (More rows would need more L1
-// for their sums, and the reads already hide behind the compute; with fewer blocks the rows' own orders spread the work better.)
+// In a full-attention layer with a block or more for every SDPA core the rows of a group share the reads by SHARE rows: they have
+// their first row's core order, a block is read once and each of them attends to it before it goes. (With fewer blocks the rows' own
+// orders spread the work better.) JOINT (attend_unit.hpp): UNIT (4) of them are multiplied as one tile, the same bits; the compute is then
+// faster than the reads, so all rows of a group share them. Row by row they share by UNIT rows: the reads hide behind the compute.
 // Idle rows, at the end of a group, stay alone. The rows u .. unit_end(global, u) - 1 are served together.
 // 32 rows: in the other layers too, by 2 rows: that halves the reads, which 32 rows of their own order would wait for. The units' blocks
 // lie end to end over the cores, so that no core has more than its share.
+#ifndef JOINT
+#define JOINT 0
+#endif
 constexpr uint32_t UNIT = 4;
+#if JOINT
+constexpr uint32_t SHARE = JOINT;
+#else
+constexpr uint32_t SHARE = UNIT;
+#endif
 inline bool deep(bool global, uint32_t u) { return global && position(leader(u)) / BLOCK >= SDPA; }
 inline bool shares(bool global, uint32_t u) { return GROUPS && !idle(u) && (TWO || deep(global, u)); }
 inline uint32_t unit_end(bool global, uint32_t u) {
     uint32_t e = u + 1;
     if (shares(global, u)) {
-        const uint32_t unit = TWO && !deep(global, u) ? 2 : UNIT;
+        const uint32_t unit = TWO && !deep(global, u) ? 2 : SHARE;
         while (e < NV && leader(e) == leader(u) && (e - leader(u)) % unit && !idle(e)) {
             ++e;
         }
     }
     return e;
 }
-// The rows of such a unit are multiplied as one tile (attend_unit.hpp). JOINT 0: one after another, the same bits.
-#ifndef JOINT
-#define JOINT 0
-#endif
 inline bool joint(bool global, uint32_t u, uint32_t e) { return JOINT && e - u > 1 && deep(global, u); }
 // the blocks of the rows u .. e - 1 of a unit (the window of the first may begin a block earlier)
 inline Range span(bool global, uint32_t u, uint32_t e) {
@@ -163,7 +168,7 @@ inline void place() {  // after await_inputs, before logical
     }
 }
 inline uint32_t logical(uint32_t P, bool global, uint32_t u) {
-    return (P - (TWO ? turn[global][u] : 4 * (shares(global, u) ? u - (u - leader(u)) % UNIT : u))) & (SDPA - 1);
+    return (P - (TWO ? turn[global][u] : 4 * (shares(global, u) ? u - (u - leader(u)) % SHARE : u))) & (SDPA - 1);
 }
 #if defined(PT_W)
 // where in PT the entry of row u's block j is
