@@ -108,6 +108,10 @@ Rules, written down on 2026-12-27 at 09:14Z before the first run (`tests/test_ga
 - Correction, 09:35Z, after the first complete run (78ad3dfeef9, 1227_092042_spec): the items from steps cut behind every layer add up to 6.5 % (4,096) and 7.5 % (32,768) less than the measured step, so that table is not used. A cut step
   has nothing to read ahead at its end, and its last layer runs faster than in a whole step. Besides, START was ended at its input sent, though it goes through the owners like any other item. Now: the root logs the end of every item of
   whole free steps (DEC_LOG, only in this test), and the item times are the median of three such steps. Cut steps serve only for the stages, and only by their items before the last layer. The limit of 1 % stays.
+- 09:45Z, after 1227_093758_spec (14496330f11): items of whole steps, still 2.5 to 3.6 % short, more at short contexts. Both logs turn ticks into us with 1,350 MHz. To be tested: the chips' clock is lower under this load. If it is, the mean
+  step in ticks (root's times of 200 steps' starts) has to equal the sum of the last step's items within 1 %, and the clock from ticks and host has to agree with what the driver reports; then all times here are divided by that clock. If not,
+  the last step is not like the others, and that is looked for.
+- Bits, `tests/test_one_ab.py`: the builds in one process, 48 free steps from the same L1 at each context, all tokens and all 120,832 logits against the build without the change; then 3 rounds of 200 steps in turn.
 - The items and what lies between steps have to add up to the measured step within 1 % at every context; if not, the table is not used and the difference is looked for first.
 - Floor: `tools/roofline.py` at 512 GB/s with 16 experts, item by item (every dense matrix once over the 4 chips).
 - Changes made from it: only with the same bits; behind a switch that is off until all of this has passed: same logits (every bit) over a text, step time at the four contexts, garbage and repeat tests, soak. Kept from 0.05 ms a step on,

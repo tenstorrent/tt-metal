@@ -17,14 +17,53 @@ struct Mine {
 };
 inline volatile tt_l1_ptr uint32_t* batch(uint32_t i) { return W(B + SCORES + i * 256); }
 
+#ifdef DSA_FAST  // counts in this RISC's own memory; and every batch's highest score, so that the later passes look only into batches that can hold a chosen group
+constexpr bool FAST = true;
+alignas(4) static uint16_t cnt_[256];  // at most 64 x (2^20 / 4 / 4 / K / 64 + 1) = 2752 scores
+static uint32_t top[64];
+static_assert((1u << 20) / 16 / K / 64 + 2 < 64);
+#else
+constexpr bool FAST = false;
+#endif
+// no score of the batch reaches the window: in tie mode the value is >= lo only for scores >= v, else only for scores >= lo
+inline bool below(uint32_t i, const Win& c) {
+#ifdef DSA_FAST
+    return top[i] < (c.tie ? c.v : c.lo);
+#else
+    return false;
+#endif
+}
 inline void hist_first(uint32_t i, const Mine& m) {
+#ifdef DSA_FAST
+    if (i + 1 != m.batches) {
+        volatile tt_l1_ptr uint32_t* p = batch(i);
+        uint32_t t = 0;
+        auto count = [&](uint32_t y) {
+            int32_t b = (int32_t)(y - Y_LO) >> Y_SH;
+            if ((uint32_t)b > 255) b = b < 0 ? 0 : 255;
+            ++cnt_[b];
+            if (y > t) t = y;
+        };
+        for (volatile tt_l1_ptr uint32_t* e = p + 64; p != e; p += 8) {  // eight loads first: they overlap
+            const uint32_t a0 = p[0], a1 = p[1], a2 = p[2], a3 = p[3], a4 = p[4], a5 = p[5], a6 = p[6], a7 = p[7];
+            count(a0); count(a1); count(a2); count(a3); count(a4); count(a5); count(a6); count(a7);
+        }
+        top[i] = t;
+        return;
+    }
+    top[i] = 0xFFFFFFFF;  // the last batch has places without a group: always looked at
+#endif
     volatile tt_l1_ptr uint32_t *p = batch(i), *h = W(B + HOWN);
     const bool last = i + 1 == m.batches;
     for (uint32_t w = 0; w < 64; ++w) {
         if (last && m.local(i, w) >= m.n) continue;
         int32_t b = (int32_t)(p[w] - Y_LO) >> Y_SH;
         if ((uint32_t)b > 255) b = b < 0 ? 0 : 255;
+#ifdef DSA_FAST
+        ++cnt_[b];
+#else
         ++h[b];
+#endif
     }
 }
 // the value a score is compared by: itself, or among equal scores (tie mode) the group id, lower first
@@ -40,8 +79,10 @@ D_ONCE inline void hist_again(const Win& c, const Mine& m) {
     volatile tt_l1_ptr uint32_t* h = W(B + HOWN);
     for (uint32_t i = 0; i < 256; ++i) h[i] = 0;
     for (uint32_t i = 0; i < m.batches; ++i) {
+        if (below(i, c)) continue;
         volatile tt_l1_ptr uint32_t* p = batch(i);
         for (uint32_t w = 0; w < 64; ++w) {
+            if (FAST && p[w] < (c.tie ? c.v : c.lo)) continue;
             const uint32_t g = m.local(i, w);
             uint32_t x;
             if (g < m.n && value(c, p[w], g * 4 + chip, x) && x < c.hi) ++h[(x - c.lo) >> c.sh];
@@ -288,7 +329,11 @@ void item(const Job& J) {
     const uint32_t nb = (m.n + 15) >> 4;
     if (sel) {
         m.batches = ((nb > me ? (nb - me + K - 1) / K : 0) + 3) >> 2;
+#ifdef DSA_FAST
+        for (uint32_t i = 0; i < 256; i += 4) cnt_[i] = cnt_[i + 1] = cnt_[i + 2] = cnt_[i + 3] = 0;
+#else
         for (uint32_t i = 0; i < 256; ++i) h[i] = 0;
+#endif
     } else {  // everything is attended to
         volatile tt_l1_ptr uint32_t* l = W(B + LST);
         uint32_t k = 0;
@@ -343,6 +388,13 @@ void item(const Job& J) {
             invalidate_l1_cache();
             hist_first(i, m);
         }
+#ifdef DSA_FAST
+        for (uint32_t i = 0; i < 256; i += 4) {
+            const uint32_t a = cnt_[i], b = cnt_[i + 1], c = cnt_[i + 2], d = cnt_[i + 3];
+            h[i] = a; h[i + 1] = b; h[i + 2] = c; h[i + 3] = d;
+        }
+        (void)h[255];
+#endif
         st[2] = get_timestamp_32b();  // scored
         if (me == HOME) noc_async_write_barrier();  // HUB multicasts the cut when it has all histograms: this core's multicast must be over
         send_hist();
@@ -365,10 +417,11 @@ void item(const Job& J) {
         volatile tt_l1_ptr uint32_t *so = W(B + SELOUT), *ao = W(B + AMBOUT);
         uint32_t ns = 0, na = 0;
         for (uint32_t i = 0; i < m.batches; ++i) {
+            if (below(i, c)) continue;
             volatile tt_l1_ptr uint32_t* p = batch(i);
             for (uint32_t w = 0; w < 64; ++w) {
                 const uint32_t y = p[w];
-                if (y < c.lo && !c.tie) continue;
+                if (FAST ? y < (c.tie ? c.v : c.lo) : y < c.lo && !c.tie) continue;
                 const uint32_t g = m.local(i, w);
                 uint32_t x;
                 if (g >= m.n || !value(c, y, g * 4 + chip, x)) continue;

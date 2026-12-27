@@ -13,6 +13,7 @@ from models.autoports.tencent_hy4_1_flash.tt.weights.device import Weights
 KD = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "kernels/")
 GRID = [(x, y) for y in range(10) for x in range(11)]
 SWA, DSA, MOE, DENSE, START, ENG, HEAD = range(7)
+SWITCHES = dict(dsa=[("DSA_FAST", "1")])  # HY41_ONE=name,name: changes of the one-user program that are off until they have passed (DESIGN.md, "The gap to the floor, one user")
 BURST, APRON = 16384, 8192
 
 
@@ -162,6 +163,7 @@ class Decode:
         self.arena = arena
         self.m, self.items, self.r, self.slots, self.fly = m, items, Roles(), slots, fly
         self.defs = [("DEC_BAIL", str(bail))] if bail else []
+        self.defs += [x for s in os.environ.get("HY41_ONE", "").split(",") if s for x in SWITCHES[s]]
         assert M.RINGS + (slots[0] + slots[1]) * BURST + APRON <= M.EVR
         self.size = M.PM_TOP + 4 * M.PM_GEN
         self.mem = np.zeros((4, 110, self.size // 4), np.uint32)

@@ -66,6 +66,9 @@ void kernel_main() {
         if (kind == START) {  // the token's row of the embedding table, to all owners
             stamp(B, DM0, it, 8);
             ITEM_LOG(0);
+#ifdef DEC_LOG
+            L(B + HIST + 5120)[it / ntab & 255] = get_timestamp_32b();  // and when each of the last 256 steps began
+#endif
             invalidate_l1_cache();
             volatile tt_l1_ptr uint32_t *h = L(B + HDR), *mb = L(get_common_arg_val<uint32_t>(A_MBOX));
             if (mb[MB_RELOAD] != h[H_RELOAD]) {

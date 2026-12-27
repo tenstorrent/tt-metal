@@ -1,0 +1,141 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+"""One user: builds of the decode program against each other in one process: every logit and token, and the time of a step.
+
+  python tests/test_one_ab.py OUT.npz VARIANTS [contexts]     (tools/djob.sh)
+
+VARIANTS, by commas, the first is the one the others are compared to: base; names of SWITCHES in tt/decode/program.py joined by +; xK: K steps per launch; log: with DEC_LOG. E.g. base,dsa,x2,dsa+x4,log
+131,072 tokens of the 1M text are read by prefill; 1,048,576 repeats their blocks 8 times. At every context: from the same three tokens 48 free steps, all tokens and the logits of every launch's last
+step against the first variant's (every bit); then 3 rounds of 200 free steps for each variant in turn, with the
+chips' clock as the driver reports it. With log: the clock from the root's own times of the 200 steps' starts against the host's, and the last step's items. OUT: CTX_VARIANT [3] ms; log_CTX [3, 4 chips, 96, 2]
+as in tests/test_gap.py, start_CTX [3, 4, 200] ticks, idle_CTX [3, 4, 32, 9]; items [n, 2]."""
+import os
+import sys
+import threading
+import time
+
+import numpy as np
+import ttnn
+from models.autoports.tencent_hy4_1_flash.ref.hy_ref import SNAP
+from models.autoports.tencent_hy4_1_flash.tools.probes.common import mesh
+from models.autoports.tencent_hy4_1_flash.tt.backend import DeviceBackend
+from models.autoports.tencent_hy4_1_flash.tt.backend_api import PAD_ID
+from models.autoports.tencent_hy4_1_flash.tt.decode.program import M, SWITCHES
+
+LONG, P, SLOT, STEPS = "/home/ttuser/bringup-hy41-opus56/work/own/long1m.npz", 131072, 2, 48
+
+
+def mhz():
+    return [int(open(f"/sys/class/tenstorrent/tenstorrent!{i}/tt_aiclk").read()) for i in range(4)]
+
+
+def main(out, variants, todo):
+    os.environ.setdefault("HY41_SIXTEEN", "0")
+    os.environ.setdefault("HY41_PREFILL", "2048")
+    os.environ["HY41_POOL_TOKENS"], os.environ["HY41_SPEC"] = str(P + 2048), "0"
+    assert not os.environ.get("HY41_ONE")
+    ids, bad, res = np.r_[[PAD_ID, PAD_ID], np.load(LONG)["body"][: P + 8]].astype(np.int32), 0, {}
+    with mesh("FABRIC_1D_RING", trace=600_000_000) as m:
+        plan = DeviceBackend.plan(None, 4, 1 << 20, 16)
+        b = DeviceBackend(m, SNAP, None, plan)
+        b.allocate(plan.pool_tokens // plan.kv_block)
+        b.warmup(False), b.warmup(True)
+        u, d = b.u, b.u.d
+        own, n, plain = np.arange(1, 1 + P // 256), len(d.items), list(d.defs)
+        b.write_pages(SLOT, 0, np.r_[own, P // 256 + 1])
+        for at in range(0, P, 2048):
+            b.prefill(SLOT, ids[at : at + 2050], at, at + 2048, "none", None)
+        ttnn.synchronize_device(m)
+        run = {}
+        for v in variants:
+            parts = v.split("+")
+            k = int(next((p[1:] for p in parts if p[0] == "x"), 1))
+            d.defs = plain + [x for p in parts if p in SWITCHES for x in SWITCHES[p]] + [("DEC_LOG", "1")] * ("log" in parts)
+            assert STEPS % k == 0 and all(p in SWITCHES or p in ("base", "log", f"x{k}") for p in parts), v
+            u.force([PAD_ID] * 3, 300, SLOT)
+            d.run(k * n)
+            u.feed += k
+            ttnn.synchronize_device(m)
+            t = ttnn.begin_trace_capture(m, cq_id=0)
+            d.run(k * n)
+            ttnn.end_trace_capture(m, t, cq_id=0)
+            run[v] = t, k
+        d.defs = plain
+
+        def go(v):
+            t, k = run[v]
+            ttnn.execute_trace(m, t, cq_id=0, blocking=False)
+            u.feed += k
+
+        def begin(ctx):
+            b.arena.now = None  # the image again: every variant starts from the same L1
+            u.force(ids[ctx % P + 100 : ctx % P + 103] if ctx < P else [11, 12, 13], ctx - 250, SLOT)
+
+        for ctx in todo:
+            d.write_table(SLOT, 0, np.resize(own, 4096))
+            want = None
+            for v in variants:
+                begin(ctx)
+                first, k, toks, logits = u.feed, run[v][1], [], {}
+                for s in range(0, STEPS, k):
+                    go(v)
+                    ttnn.synchronize_device(m)
+                    toks += [u.token(first + s + i + 1) for i in range(k)]
+                    logits[s + k] = d.read_logits().view(np.uint32).copy()
+                if g := d.stuck(d.read()):
+                    bad += 1
+                    print("RES WRONG waits gave up", v, g[:3], flush=True)
+                if want is None:
+                    want = toks, logits
+                    print(f"RES context {ctx}: {len(set(toks))} different tokens in {STEPS} steps", flush=True)
+                    continue
+                same = toks == want[0], sum(bool((x == want[1][s]).all()) for s, x in logits.items())
+                ok = same[0] and same[1] == len(logits)
+                bad += not ok
+                print(f"RES {'ok   ' if ok else 'WRONG'} context {ctx}, {v}: tokens equal {same[0]}, all 120,832 logits equal in {same[1]} of {len(logits)} steps", flush=True)
+            ms, clock, logs = {v: [] for v in variants}, {v: [] for v in variants}, []
+            for _ in range(3):
+                for v in variants:
+                    begin(ctx)
+                    k = run[v][1]
+                    for _ in range(8 // k):
+                        go(v)
+                    ttnn.synchronize_device(m)
+                    seen, on = clock[v], threading.Event()
+                    look = threading.Thread(target=lambda: [seen.append(mhz()) for _ in iter(lambda: on.wait(0.1), True)])
+                    look.start()
+                    t = time.perf_counter()
+                    for _ in range(200 // k):
+                        go(v)
+                    ttnn.synchronize_device(m)
+                    ms[v].append((time.perf_counter() - t) / (200 // k * k) * 1e3)
+                    on.set(), look.join()
+                    if "log" in v.split("+"):
+                        w = d.read()
+                        r = w[:, d.ix[d.r.root]]
+                        end = int(r[0, (M.STATE + 28) // 4])
+                        assert end % n == 0
+                        logs.append((np.stack([r[:, M.HIST // 4 + 1024 + i % 96 * 2 :][:, :2] for i in range(end - 96, end)], 1), r[:, [M.HIST // 4 + 1280 + (i & 255) for i in range(end // n - 200, end // n)]],
+                                     w[:, [d.ix[c] for c in d.r.W], M.STAMPS // 4 + 4 :][:, :, :9]))
+            for v in variants:
+                x = np.median(ms[v])
+                print(f"RES context {ctx}, {v:14s} {' '.join(f'{x:.3f}' for x in ms[v])} ms per step, {x - np.median(ms[variants[0]]):+.3f}; clock of the chips, MHz: {np.mean(clock[v], 0).round().tolist()}", flush=True)
+                res[f"{ctx}_{v}"] = np.array(ms[v])
+            if logs:
+                it, start, idle = (np.stack(x) for x in zip(*logs))
+                res |= {f"log_{ctx}": it, f"start_{ctx}": start, f"idle_{ctx}": idle}
+                a = it[:, 0].astype(np.int64)
+                step = ((start[:, 0, -1].astype(np.int64) - start[:, 0, 0] & 0xFFFFFFFF) / 199).mean()  # a mean step in ticks
+                last = np.mean(a[:, -1, 1] - a[:, -n - 1, 1] & 0xFFFFFFFF)  # the last one, with what lies before it: its items' sum
+                mine = np.median(ms[next(v for v in variants if "log" in v.split("+"))])
+                print(f"RES context {ctx}: a step is {step:.0f} ticks, the last one's items {last:.0f} ({100 * (last / step - 1):+.2f} %); by the host's clock {step / mine / 1e3:.1f} MHz", flush=True)
+            np.savez(out, items=np.array([(int(k), int(l)) for k, l in d.items]), **res)
+        for t, _ in run.values():
+            ttnn.release_trace(m, t)
+        b.close()
+    print("RES", "FAIL" if bad else "PASS", flush=True)
+    sys.exit(bool(bad))
+
+
+if __name__ == "__main__":
+    main(sys.argv[1], sys.argv[2].split(","), [int(x) for x in (sys.argv[3] if len(sys.argv) > 3 else "4096,32768,131072,1048576").split(",")])
