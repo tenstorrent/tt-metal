@@ -291,23 +291,28 @@ inline void _llk_packer_set_math_semaphore_()
  * @tparam PACK_SEL: Packer to configure, values = <p_pacr::PACK0/PACK1>
  * @tparam DST: Destination register buffering mode, values = <DstSync::SyncHalf/DstSync::SyncFull>
  * @tparam EN_32BIT_DEST: True if the math destination register is set to 32-bit mode, values = <true/false>
+ * @tparam CLEAR_DEST: Zero the section after packing (default true). Pass false only when the next producer fully
+ *         overwrites every Dest row it later packs (e.g. datacopy MOVA2D/MOVB2D/ELWADD without accumulate); skips the ZEROACC.
  * @note Call @ref _llk_tile_regs_return_ first if this section is on loan.
  * @note Kept noinline to save TRISC2 .text space.
  */
-template <std::uint32_t PACK_SEL, DstSync DST, bool EN_32BIT_DEST>
+template <std::uint32_t PACK_SEL, DstSync DST, bool EN_32BIT_DEST, bool CLEAR_DEST = true>
 NOINLINE void _llk_pack_dest_semaphore_section_done_()
 {
     TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::NOTHING, p_stall::NOTHING, p_stall::PACK); // wait for pack to finish
 
-    // ZEROACC with CLR_ALL or CLR_HALF ignores addr_mod so ADDR_MOD_0 is just a placeholder
-    if constexpr (DST == DstSync::SyncFull)
+    if constexpr (CLEAR_DEST)
     {
-        TTI_ZEROACC(p_zeroacc::CLR_ALL, EN_32BIT_DEST, 0, ADDR_MOD_0, 0);
-    }
-    else
-    {
-        static_assert(DST == DstSync::SyncHalf);
-        TT_ZEROACC(p_zeroacc::CLR_HALF, EN_32BIT_DEST, 0, ADDR_MOD_0, dest_register_offset != 0);
+        // ZEROACC with CLR_ALL or CLR_HALF ignores addr_mod so ADDR_MOD_0 is just a placeholder
+        if constexpr (DST == DstSync::SyncFull)
+        {
+            TTI_ZEROACC(p_zeroacc::CLR_ALL, EN_32BIT_DEST, 0, ADDR_MOD_0, 0);
+        }
+        else
+        {
+            static_assert(DST == DstSync::SyncHalf);
+            TT_ZEROACC(p_zeroacc::CLR_HALF, EN_32BIT_DEST, 0, ADDR_MOD_0, dest_register_offset != 0);
+        }
     }
 
     // Tell math that it can write again
