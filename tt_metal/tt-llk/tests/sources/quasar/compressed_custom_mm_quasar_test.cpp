@@ -7,6 +7,11 @@
 //   buffer_B: the compressed in1 stream
 //   buffer_C: the metadata, one word per in1 tile
 //   buffer_Res: ct_dim output tiles of two M x 16 faces
+//
+// The K tiles are split over NUM_EXECUTE_CALLS calls of the op, back to back and every call on the same share, and
+// all calls accumulate into the same output tiles. With INIT_PER_CALL every call of the unpack thread has an init and
+// an uninit of its own, so a call starts right after the uninit of the one before. Otherwise all calls run between one
+// init and one uninit.
 
 #include <cstdint>
 
@@ -66,9 +71,37 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
     }
 
-    _llk_unpack_compressed_custom_mm_init_(bfd_a, bfd_b, tensor_shape_A);
-    _llk_unpack_compressed_custom_mm_(base_address_in1, base_address_meta, params.KT_DIM, params.CT_DIM, start_l1_tile_idx_0, tensor_shape_A);
-    _llk_unpack_compressed_custom_mm_uninit_();
+    LLK_ASSERT(
+        params.NUM_EXECUTE_CALLS >= 1 && params.KT_DIM % params.NUM_EXECUTE_CALLS == 0, "compressed_custom_mm: every call takes the same share of the K tiles");
+    // One metadata word per weight tile.
+    constexpr std::uint32_t meta_bytes_per_tile = sizeof(std::uint32_t);
+
+    const std::uint32_t kt_dim_per_call     = params.KT_DIM / params.NUM_EXECUTE_CALLS;
+    const std::uint32_t meta_bytes_per_call = kt_dim_per_call * params.CT_DIM * meta_bytes_per_tile;
+
+    for (std::uint32_t call = 0; call < params.NUM_EXECUTE_CALLS; call++)
+    {
+        // Every call takes its own part of the metadata and of in0. The offsets in the metadata count from the start
+        // of the weight stream, so the stream address is the same for all calls.
+        const std::uint32_t call_address_meta = base_address_meta + call * meta_bytes_per_call;
+        const std::uint32_t call_start_tile_0 = start_l1_tile_idx_0 + call * kt_dim_per_call;
+
+        if (params.INIT_PER_CALL || call == 0)
+        {
+            _llk_unpack_compressed_custom_mm_init_(bfd_a, bfd_b, tensor_shape_A);
+        }
+        _llk_unpack_compressed_custom_mm_(base_address_in1, call_address_meta, kt_dim_per_call, params.CT_DIM, call_start_tile_0, tensor_shape_A);
+        if (params.INIT_PER_CALL || call + 1 == params.NUM_EXECUTE_CALLS)
+        {
+            _llk_unpack_compressed_custom_mm_uninit_();
+        }
+    }
+
+    // The check on the uninit. With the ARG FIFO off again, an UNPACR0 instruction reads what its buffer descriptor
+    // points at: this one unpacks the first face of the in0 buffer, without Dvalid, so math never sees it. Had the
+    // uninit left the ARG FIFO on, the instruction would wait for an entry that nobody pushes, and this thread would
+    // never finish. What it unpacks is not checked.
+    TTI_UNPACR0_TILE(0 /*Dst_Tile_Idx*/, 0 /*Src_Tile_Idx*/, bfd_a, 0 /*SetDatValid*/);
 }
 
 #endif
@@ -97,7 +130,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
     LLK_ASSERT(
         (dst_index + params.CT_DIM <= ckernel::trisc::get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en>()),
         "compressed_custom_mm: CT_DIM output tiles overrun the Dest section");
-    _llk_math_compressed_custom_mm_(dst_index, params.KT_DIM, params.CT_DIM);
+    // One execute per execute call of the unpack thread, all of them into the same Dest tiles.
+    const std::uint32_t kt_dim_per_call = params.KT_DIM / params.NUM_EXECUTE_CALLS;
+    for (std::uint32_t call = 0; call < params.NUM_EXECUTE_CALLS; call++)
+    {
+        _llk_math_compressed_custom_mm_(dst_index, kt_dim_per_call, params.CT_DIM);
+    }
     _llk_math_set_dvalid_<p_cleardvalid::FPU, dest_sync>();
 }
 

@@ -2522,6 +2522,30 @@ class TILE_COUNT(RuntimeParameter):
 
 
 @dataclass
+class NUM_EXECUTE_CALLS(RuntimeParameter):
+    """Split the work of a test kernel's op over back to back execute calls.
+
+    ``NUM_EXECUTE_CALLS``  number of execute calls; 1 is the single-call kernel.
+    ``INIT_PER_CALL``      every call gets the init and the uninit of the op too. Otherwise all
+                           calls run between one init and one uninit.
+    """
+
+    num_execute_calls: int = 1
+    init_per_call: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return "\n".join(
+            [
+                f"constexpr std::uint32_t NUM_EXECUTE_CALLS = {self.num_execute_calls};",
+                f"constexpr bool INIT_PER_CALL = {str(self.init_per_call).lower()};",
+            ]
+        )
+
+    def convert_to_struct_fields(self) -> tuple[str, str]:
+        return "std::uint32_t NUM_EXECUTE_CALLS;\nbool INIT_PER_CALL;", "I?"
+
+
+@dataclass
 class NUM_GUARD_TILES(RuntimeParameter):
     num_guard_tiles: int = 0
 

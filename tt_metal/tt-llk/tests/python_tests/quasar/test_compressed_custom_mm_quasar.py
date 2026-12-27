@@ -12,7 +12,8 @@ As in the Blackhole test, all three inputs are written to L1 already packed, and
 multiplies in1 after MX quantization, so the quantization error does not count against the result.
 
 The output of the op has to fit one Dest section, so no shape here switches Dest banks. Both tests
-run on a 16-bit and on a 32-bit Dest.
+run on a 16-bit and on a 32-bit Dest. Where kt_dim is even they also split the K tiles over two
+execute calls of the op, see CALL_MODES: the result is that of one call.
 """
 
 import pytest
@@ -45,6 +46,7 @@ from helpers.test_variant_parameters import (
     DEST_SYNC,
     IN_FACE_DIMS,
     MATH_FIDELITY,
+    NUM_EXECUTE_CALLS,
     NUM_FACES_C_DIM,
     NUM_FACES_R_DIM,
     TILE_COUNT,
@@ -103,6 +105,26 @@ def sweep_shapes(dest_acc):
     ]
 
 
+# How the K tiles of a variant are split over back to back execute calls of the op, which all
+# accumulate into the same output:
+#   one_call          the whole matrix in one call
+#   two_calls         two calls between one init and one uninit
+#   two_calls_reinit  two calls with an init and an uninit each, so the second call starts right
+#                     after the uninit of the first
+CALL_MODES = {
+    "one_call": dict(num_calls=1),
+    "two_calls": dict(num_calls=2),
+    "two_calls_reinit": dict(num_calls=2, init_per_call=True),
+}
+
+
+def call_modes(kt_dim):
+    """The CALL_MODES that give every call the same share of kt_dim K tiles."""
+    return [
+        name for name, mode in CALL_MODES.items() if kt_dim % mode["num_calls"] == 0
+    ]
+
+
 # Where in0 starts in its L1 buffer, in tiles, for the shapes above. The kernel takes that index as an
 # argument, and the DeepSeek test covers index 0.
 IN0_START_TILE = 3
@@ -152,6 +174,8 @@ def run_compressed_custom_mm(
     dest_acc,
     spec=StimuliSpec.uniform(low=0.0, high=1.0),
     in0_start_tile=0,
+    num_calls=1,
+    init_per_call=False,
 ):
     if TestTargetConfig().runs_on_ttsim():
         pytest.skip(TTSIM_SKIP_REASON)
@@ -159,6 +183,7 @@ def run_compressed_custom_mm(
     assert ct_dim <= max_output_tiles(
         dest_acc
     ), "The output of the op has to fit one Dest section"
+    assert kt_dim % num_calls == 0, "Every call takes the same share of the K tiles"
 
     torch_format = format_dict[FORMATS.output_format]
 
@@ -219,6 +244,7 @@ def run_compressed_custom_mm(
             CRK_TILE_DIMM(c_dimm=ct_dim, r_dimm=1, k_dimm=kt_dim),
             # The tiles of the in0 buffer: in0 is the last kt_dim of them.
             TILE_COUNT(tile_cnt=in0_buffer_tiles),
+            NUM_EXECUTE_CALLS(num_execute_calls=num_calls, init_per_call=init_per_call),
             IN_FACE_DIMS(
                 in0_face_r_dim=in0_tile_shape.face_r_dim,
                 in0_face_c_dim=in0_tile_shape.face_c_dim,
@@ -287,12 +313,19 @@ def run_compressed_custom_mm(
     dest_acc=DEST_ACC_MODES,
     weight_assignment=runtime(list(WEIGHT_ASSIGNMENTS)),
     ct_kt_rows=runtime(sweep_shapes),
+    calls=runtime(lambda ct_kt_rows: call_modes(ct_kt_rows[1])),
 )
-def test_compressed_custom_mm_quasar(dest_acc, weight_assignment, ct_kt_rows):
+def test_compressed_custom_mm_quasar(dest_acc, weight_assignment, ct_kt_rows, calls):
     ct_dim, kt_dim, in0_rows = ct_kt_rows
     assignment = WEIGHT_ASSIGNMENTS[weight_assignment](kt_dim, ct_dim)
     run_compressed_custom_mm(
-        ct_dim, kt_dim, in0_rows, assignment, dest_acc, in0_start_tile=IN0_START_TILE
+        ct_dim,
+        kt_dim,
+        in0_rows,
+        assignment,
+        dest_acc,
+        in0_start_tile=IN0_START_TILE,
+        **CALL_MODES[calls],
     )
 
 
@@ -300,8 +333,9 @@ def test_compressed_custom_mm_quasar(dest_acc, weight_assignment, ct_kt_rows):
 @parametrize(
     dest_acc=DEST_ACC_MODES,
     shape=runtime(DEEPSEEK_SHAPES),
+    calls=runtime(lambda shape: call_modes(shape[1] // TILE_DIM)),
 )
-def test_compressed_custom_mm_quasar_deepseek(dest_acc, shape):
+def test_compressed_custom_mm_quasar_deepseek(dest_acc, shape, calls):
     M, K, N = shape
     codes = generate_exact_assignment(K, N, DEEPSEEK_T420)
     run_compressed_custom_mm(
@@ -312,4 +346,5 @@ def test_compressed_custom_mm_quasar_deepseek(dest_acc, shape):
         dest_acc,
         # Zero-mean inputs: with [0, 1] every output of a long K lands near K / 4 and PCC says little.
         spec=StimuliSpec.uniform(low=-1.0, high=1.0),
+        **CALL_MODES[calls],
     )
