@@ -302,6 +302,10 @@ groups 0.99; the weights' formats alone 0.45 to 0.74, depending on the number of
 - On the model's own text the pass is as accurate as one user with the fitted experts: four own texts KL 0.0114, top-1 96.23 %; own_swe32k behind 16,384 tokens, 15,820 positions: KL +0.00026 +-0.00021, top-1 97.69 % for both, right
   alone 67 against 67.
 
+**Second text at 131,072, result (2026-12-27 11:54Z, f5d825f7d0f, fitted experts, one user, log 1227_100104_spec): the check FAILED, by one position.** own_131k_b behind 127,744, 3,072 positions, all
+its own tokens: top-1 94.987 +-0.97 % (2,918 of 3,072; the bound of 95.0 needs 2,919), KL mean 0.0138 +-0.0018 (bound 0.020: met), max 0.86. Not repeated, no positions chosen. Of the 154 misses 130 lie where fp32's
+first two choices are less than 0.4 nats apart (422 positions), 24 at 0.4 to 1.6 (824), none beyond (1,826). How much of it the weight formats alone cause is being computed. The rule it was judged by:
+
 **Second text at 131,072, fixed 2026-12-27 00:22Z, before the text existed:** 513 positions cannot tell 94.9 from 95.0. own_131k_b: another prompt of 128,000 tokens, up to 3,072 tokens the served model writes behind it at the
 card's sampling, full fp32 pass. Bar: own_131k_b alone, all its own tokens, KL mean at most 0.020 and top-1 at least 95.0, one run, no choice of positions afterwards. Both texts are reported, own_131k as failed whatever the second one
 gives. The first eval round runs at a context of 131,072 because run_spec.json asks for at least that; it does not wait for this result.
