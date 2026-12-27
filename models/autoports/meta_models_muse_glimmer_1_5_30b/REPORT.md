@@ -459,6 +459,28 @@ The plugin's AGENTS.md (section 6) asks for a person's approval of every new mod
 - Under a stream of long prompts the running users share the device with the prefill: 5.6 tokens/s in the worst 5 s, above the target of 5 but not by much.
 - Prefill runs at the chips' 125 W power limit, at about 1000 to 1050 of 1350 MHz; cooler or higher-limited boards would be faster, none were tried.
 
+## What was not done, with estimates
+| idea | expected gain | hours | why not |
+|---|---|---|---|
+| decode: the exp of the attention with SFPLOADMACRO, as in prefill | at most 0.3 ms per step at 131K, 2.5 at 1M, with 1 or 2 users only | 1.5 | small bound; no gate or usual load depends on it (DESIGN.md) |
+| speculation: one tile for a request's rows in the 32-row lane too | at most 1.7 ms of 32 at 131K with 8 users | not estimated | its L1 is full and the KV reads bind there |
+| decode: 0.95 ms outside the layers at 16 and 32 rows | at most 0.25 ms (0.7 of it is the head's own DRAM time) | not estimated | small bound |
+| prefill: quieter waits of the cores | about 1 % (1.6 of 125 W) | not estimated | below 3 %, the least gain worth a change to prefill |
+| prefill: weights read once per 512 tokens | a loss: 31.9 against 30.4 J per chunk near the start, 220 against 206 J at 1M | 0.2 for the measurement | measured with the plan starved for L1; no room for a fair one |
+| prefill: more than 125 W per chip, or cooler boards | the floor at 1350 MHz is about 1.35 times the clock reached | - | board settings are not this run's to change |
+| vision encoder | - | - | out of scope by the run's spec |
+
+## Hours of the attempts
+The hours expected were written down before the work for a few attempts only; the others have the hours taken, from the commits and the job log, in DESIGN.md, DRAFT.md and PREFILL.md. No estimate was added afterwards.
+
+| attempt | hours expected | hours taken | outcome |
+|---|---|---|---|
+| a request's rows as one attention tile, its K and V read once | 2 to 3 | 1.3 | kept (b14) |
+| speculation for 5 to 8 users on 16 rows | 1 | 0.4 | off the same hour (too many KV blocks on a core), back in b10 with room for 8 groups |
+| speculation on 32 rows for 5 to 16 users | 3 to 6 | about 2 | kept (b10) |
+| drafts drawn together with the target's choice (coupled drafts) | 1 | 0.7 | no gain, dropped |
+| one pass over the KV blocks per 512 tokens in prefill | 0.3 | 0.2 | slower, dropped |
+
 ## Versions
 Claude Code 2.1.358, model claude-opus-5-6, bring-up plugin 0.2.1. Stack: tenstorrent/agentic-models@19d964d7ad62; tt-metal 57d4ca8d9112 + 36 patches (`bringup-base`, 863da32db8f); vllm-tt-plugin f6fe76b63366 + 17 patches (431a5cb621b1), then
 the commits above; vLLM 0.32.0. Host: Ryzen 7 9700X, 249 GB, 2 p300c cards (4 Blackhole chips), firmware 19.8.1.0, KMD 2.10.0. The run's spec: run_spec.json beside this file.
