@@ -119,13 +119,14 @@ def main():
     p.add_argument("--bits", type=int, default=7, help="7: bfp8, 3: bfp4")
     p.add_argument("--damp", type=float, default=0.1)
     p.add_argument("--tensors", default=",".join(INPUT_OF) + ",lm_head")
+    p.add_argument("--texts", help="calibration texts: json list of token id lists, instead of calib_texts()")
     a = p.parse_args()
     want = a.tensors.split(",")
     torch.set_num_threads(ref.THREADS)
     out = WORK / {7: "gptq_bf8", 3: "gptq_bf4"}[a.bits]
     out.mkdir(parents=True, exist_ok=True)
     W = ref.Weights()
-    texts = calib_texts(AutoTokenizer.from_pretrained(W.path))
+    texts = json.loads(Path(a.texts).read_text()) if a.texts else calib_texts(AutoTokenizer.from_pretrained(W.path))
     print(len(texts), "texts,", sum(map(len, texts)), "tokens", flush=True)
     xs = [W.embed(torch.tensor(t)) for t in texts]
     for i in range(ref.CFG.n_layers + 1):
@@ -139,7 +140,10 @@ def main():
             save_file({"lm_head": q.bfloat16()}, str(out / "lm_head.safetensors"))
             break
         w = W.layer(i)
-        H = {}
+        H, f = {}, out / f"layer_{i:02d}.safetensors"
+        if f.exists():  # resumed
+            xs = [ref.decoder_layer(x, w, i)[0] for x in xs]
+            continue
         for j, x in enumerate(xs):
             tap = {}
             xs[j], _ = ref.decoder_layer(x, w, i, tap=tap)
@@ -156,7 +160,8 @@ def main():
             if key not in U:
                 U = {key: inv_chol(H.pop(key), a.damp)}
             res[s] = gptq(w[s], U[key], a.bits, mse=a.bits == 3).bfloat16()
-        save_file(res, str(out / f"layer_{i:02d}.safetensors"))
+        save_file(res, str(f) + ".part")
+        Path(str(f) + ".part").rename(f)
         print(f"layer {i}: forward {t1 - t0:.0f} s, gptq {time.time() - t1:.0f} s", flush=True)
 
 

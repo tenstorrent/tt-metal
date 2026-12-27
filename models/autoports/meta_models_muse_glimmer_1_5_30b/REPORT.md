@@ -1,4 +1,4 @@
-**Status:** current item: is the error of the harder stretches at 32K and beyond that of the storage formats (whole 32K prompt in the served formats on the CPU, reference/quant.py) | started: 2026-12-27T15:41Z | next: hours and cost, last reading of this report | decode DRAM utilization (batch 1, 32K): 0.985 (14.33 ms, HiFi3)
+**Status:** current item: error-feedback rounding of the bfp8 weights (same speed; aims at the error the storage formats cause), on the CPU first | started: 2026-12-27T16:18Z | next: if it lowers the KL on every text set, a build with it and all checks again; then hours and cost | decode DRAM utilization (batch 1, 32K): 0.985 (14.33 ms, HiFi3)
 
 # Muse-Glimmer-1.5-30B on QB2 (1×4 Blackhole)
 ## Gates
@@ -484,8 +484,17 @@ tokens each, that points to the text rather than to the depth; the next stretch,
 | all | 5634 | 0.00121 | 0.00562 | 98.99 |
 
 All stretches together and the deepest one by itself are within the bounds (0.00154 / 0.00615 / 98.94), so the error does not grow with depth. **Three stretches of 615 to 636 tokens are outside them by themselves**, at 32.0K, 100.9K and 394.5K. The same three were outside in p95 and top-1
-with HiFi3 products too (b5 and b9, tables above; 98.90 % at 100.9K), and token by token b15 and b14 do not differ significantly at any of the first seven stretches (PREFILL.md). The bounds were set on 2080 positions, three stretches together; a stretch of 600 tokens has 7 to 13 misses in it, so its own text weighs heavily. They are reported here, not explained away: what makes these three harder was not
-looked into beyond that. b15 on the texts of 32K and 131K: 0.00132 / 0.00554 / 99.28 (2080 positions) and 0.00123 / 0.00596 / 99.04 (4075).
+with HiFi3 products too (b5 and b9, tables above; 98.90 % at 100.9K), and token by token b15 and b14 do not differ significantly at any of the first seven stretches (PREFILL.md). The bounds were set on 2080 positions, three stretches together; a stretch of 600 tokens has 7 to 13 misses in it, so its own text weighs heavily. It is not that
+fp32 itself is less certain there: their KL is about twice that of equally uncertain positions elsewhere. **The storage formats cause it.** The 32K text (33,510 tokens) run whole on the CPU with weights, K and V rounded to bfp8 and nothing of the device (reference/quant.py, `--set long32k`), KL mean / p95:
+
+| positions | n | formats alone, CPU | the device, b15 |
+|---|---|---|---|
+| 8.9K-9.6K | 703 | 0.00044 / 0.00251 | 0.00071 / 0.00388 |
+| 17.1K-17.7K | 636 | 0.00145 / 0.00524 | 0.00104 / 0.00433 |
+| 32.8K-33.5K, the harder one | 741 | 0.00187 / 0.00812 | 0.00215 / 0.01017 |
+| all | 2080 | 0.00126 / 0.00526, top-1 99.13 | 0.00132 / 0.00554, top-1 99.28 |
+
+So the port adds 5 % to what bfp8 costs, and the harder stretch is outside the bounds with the formats alone. Most of it comes from the context's K, V having been computed with rounded weights: with an fp32 context that is only stored in bfp8 the same 741 positions give 0.00079 / 0.00313 (reference/tail_formats.py). b15 on the texts of 32K and 131K: 0.00132 / 0.00554 / 99.28 (2080 positions) and 0.00123 / 0.00596 / 99.04 (4075).
 Beyond 525K there is no fp32 reference: the last 131K tokens took about 12 h on this CPU, and 1M would take more than the whole run. What was checked there instead:
 
 **Recall through the server up to 1M tokens** (serve/recall_long.py, b15, 2026-12-27; card sampling, thinking on): documentation and sources of this repository, nothing repeated, with 24 facts of one form (`the storage code of the indigo saddle is 1311625`) between 1 % and 99.9 % of the depth; one question per fact, four about items that are not in the text.
@@ -607,3 +616,5 @@ the commits above; vLLM 0.32.0. Host: Ryzen 7 9700X, 249 GB, 2 p300c cards (4 Bl
 - current item: the global attention's products at HiFi2 in prefill (13 % less time per chunk at 1M, 5.6 % at 131K, 1.3 % at 32K): paired accuracy | started: 2026-12-27T09:24Z
 - current item: build b15 (534fa47e450: global and sliding attention's products with K and V at HiFi2 in prefill; 1M prompt 453 and 458 s for 513 and 518): short checks, sweeps, then the gated evals again | started: 2026-12-27T10:43Z
 - current item: final tables on build b15, the build to ship | started: 2026-12-27T15:00Z
+- current item: is the error of the harder stretches at 32K and beyond that of the storage formats | started: 2026-12-27T15:41Z
+- current item: error-feedback rounding of the bfp8 weights | started: 2026-12-27T16:18Z
