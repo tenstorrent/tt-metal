@@ -9,6 +9,8 @@
 #include <vector>
 
 #include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/data_formats/tile.hpp>
 
@@ -101,6 +103,41 @@ permute_plan::BlockPlan permute_block_plan(
     });
 }
 
+uint32_t permute_target_blocks(const Tensor& input, uint32_t num_threads) {
+    const auto grid = input.device()->compute_with_storage_grid_size();
+    return static_cast<uint32_t>(grid.x * grid.y) * num_threads * 2;
+}
+
+uint64_t permute_l1_budget_bytes(const Tensor& input) {
+    constexpr uint64_t l1_margin_bytes = 64 * 1024;
+    auto* device = input.device();
+    const uint64_t l1_ceiling = device->lowest_occupied_compute_l1_address().value_or(device->l1_size_per_core());
+    const uint64_t l1_base = device->allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1);
+    return l1_ceiling > l1_base + l1_margin_bytes ? l1_ceiling - l1_base - l1_margin_bytes : 0;
+}
+
+uint64_t permute_scratchpad_bytes(const permute_plan::BlockPlan& plan, uint32_t num_threads) {
+    return static_cast<uint64_t>(num_threads) * (plan.in_window_bytes + plan.out_window_bytes);
+}
+
+uint32_t permute_fit_window_bytes(const PermuteParams& params, const Tensor& input, uint64_t l1_budget_bytes) {
+    const uint32_t target_blocks = permute_target_blocks(input, params.num_threads);
+    uint32_t max_window_bytes = kPermuteMaxWindowBytes;
+    uint64_t scratchpad_bytes = permute_scratchpad_bytes(
+        permute_block_plan(params, input, target_blocks, max_window_bytes), params.num_threads);
+    while (scratchpad_bytes > l1_budget_bytes && max_window_bytes > 1) {
+        const uint32_t smaller_cap = max_window_bytes / 2;
+        const uint64_t smaller_bytes =
+            permute_scratchpad_bytes(permute_block_plan(params, input, target_blocks, smaller_cap), params.num_threads);
+        if (smaller_bytes >= scratchpad_bytes) {
+            break;  // the smallest block of this permutation: a lower cap changes nothing
+        }
+        max_window_bytes = smaller_cap;
+        scratchpad_bytes = smaller_bytes;
+    }
+    return max_window_bytes;
+}
+
 PermuteDeviceOperation::program_factory_t PermuteDeviceOperation::select_program_factory(
     const operation_attributes_t& /*operation_attributes*/, const tensor_args_t& /*tensor_args*/) {
     return PermuteProgramFactory{};
@@ -148,6 +185,11 @@ void PermuteDeviceOperation::validate_on_program_cache_miss(
         "Quasar permute: {} DM threads requested, a cluster offers 1 to {}",
         operation_attributes.num_threads,
         kPermuteMaxThreads);
+    TT_FATAL(
+        operation_attributes.max_window_bytes >= 1 && operation_attributes.max_window_bytes <= kPermuteMaxWindowBytes,
+        "Quasar permute: a window cap of {} bytes was requested, the range is 1 to {}",
+        operation_attributes.max_window_bytes,
+        kPermuteMaxWindowBytes);
 
     const bool tile = input.layout() == Layout::TILE;
     if (tile) {
@@ -207,14 +249,35 @@ Tensor permute(
     const MemoryConfig& output_mem_config,
     float pad_value,
     uint32_t num_threads) {
-    return ttnn::device_operation::launch<PermuteDeviceOperation>(
-        PermuteParams{
-            .dims = dims,
-            .output_mem_config = output_mem_config,
-            .pad_value = pad_value,
-            .num_threads = num_threads,
-        },
-        PermuteInputs{.input = input_tensor});
+    PermuteParams params{
+        .dims = dims,
+        .output_mem_config = output_mem_config,
+        .pad_value = pad_value,
+        .num_threads = num_threads,
+    };
+    const PermuteInputs inputs{.input = input_tensor};
+    // The block plan is sized here, from the L1 that is free now, and not in the factory: the window cap it yields
+    // is an attribute, so a program built with small windows under L1 pressure and one built with large windows
+    // have different cache keys, and a cached program is only reused by a call that picks the same windows. The
+    // plan cannot be built for arguments that do not validate, so validate first.
+    PermuteDeviceOperation::validate_on_program_cache_miss(params, inputs);
+    uint64_t l1_budget_bytes = permute_l1_budget_bytes(input_tensor);
+    if (output_mem_config.buffer_type() == BufferType::L1) {
+        // The output is allocated after this and before the program runs: leave room for its share of a bank
+        // (interleaved pages, dealt round-robin over the banks), rounded up by a page.
+        const auto output_spec = PermuteDeviceOperation::compute_output_specs(params, inputs);
+        const auto* allocator = input_tensor.device()->allocator().get();
+        const uint64_t page_bytes =
+            tt::round_up(output_spec.compute_page_size_bytes(), allocator->get_alignment(BufferType::L1));
+        const uint64_t num_pages = tt::div_up(
+            output_spec.compute_packed_buffer_size_bytes(),
+            static_cast<uint64_t>(output_spec.compute_page_size_bytes()));
+        const uint64_t output_bytes_per_bank =
+            (tt::div_up(num_pages, static_cast<uint64_t>(allocator->get_num_banks(BufferType::L1))) + 1) * page_bytes;
+        l1_budget_bytes = l1_budget_bytes > output_bytes_per_bank ? l1_budget_bytes - output_bytes_per_bank : 0;
+    }
+    params.max_window_bytes = permute_fit_window_bytes(params, input_tensor, l1_budget_bytes);
+    return ttnn::device_operation::launch<PermuteDeviceOperation>(params, inputs);
 }
 
 }  // namespace ttnn::prim::qsr

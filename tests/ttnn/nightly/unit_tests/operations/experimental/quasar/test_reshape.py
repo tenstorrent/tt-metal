@@ -254,7 +254,7 @@ def _padding_of(out, logical_shape):
     mask = torch.ones(padded.shape, dtype=torch.bool)
     mask[tuple(slice(0, n) for n in logical_shape)] = False
     assert mask.any()
-    return padded[mask].to(torch.float64)
+    return padded.to(torch.float64)[mask]  # convert first: torch does not index unsigned 16 / 32 bit tensors
 
 
 # The kernel fills the tile padding of the output itself: pad_value when given, zero otherwise. The first

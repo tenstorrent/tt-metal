@@ -23,6 +23,7 @@ _TORCH_DTYPE = {
     ttnn.uint32: torch.int64,  # torch has no uint32; values stay below 2**31
     ttnn.uint16: torch.int32,
     ttnn.uint8: torch.uint8,
+    ttnn.int8: torch.int8,
 }
 
 
@@ -35,8 +36,15 @@ def _random(shape, dtype):
     torch.manual_seed(next(_seed))
     if dtype in (ttnn.bfloat16, ttnn.float32):
         return torch.randn(shape, dtype=_TORCH_DTYPE[dtype])
-    high = {ttnn.int32: 2**31 - 1, ttnn.uint32: 2**31 - 1, ttnn.uint16: 2**16 - 1, ttnn.uint8: 255}[dtype]
-    low = -(2**31) if dtype == ttnn.int32 else 0
+    # randint's upper bound is exclusive. INT8 covers its whole range, -128 included.
+    high = {
+        ttnn.int32: 2**31 - 1,
+        ttnn.uint32: 2**31 - 1,
+        ttnn.uint16: 2**16 - 1,
+        ttnn.uint8: 255,
+        ttnn.int8: 128,
+    }[dtype]
+    low = {ttnn.int32: -(2**31), ttnn.int8: -128}.get(dtype, 0)
     return torch.randint(low, high, shape, dtype=_TORCH_DTYPE[dtype])
 
 
@@ -102,8 +110,8 @@ def test_quasar_permute(device, shape, dims, layout):
 @pytest.mark.parametrize("layout", _LAYOUTS, ids=_LAYOUT_IDS)
 @pytest.mark.parametrize(
     "dtype",
-    [ttnn.float32, ttnn.int32, ttnn.uint32, ttnn.uint16, ttnn.uint8],
-    ids=["float32", "int32", "uint32", "uint16", "uint8"],
+    [ttnn.float32, ttnn.int32, ttnn.uint32, ttnn.uint16, ttnn.uint8, ttnn.int8],
+    ids=["float32", "int32", "uint32", "uint16", "uint8", "int8"],
 )
 @pytest.mark.parametrize(
     "shape, dims",
@@ -201,6 +209,57 @@ def test_quasar_permute_little_free_l1(device):
             ttnn.deallocate(t)
 
 
+# One permute, called with plenty of free L1, then with little, then with plenty again. The window size is part
+# of the program cache key, so the call under pressure builds its own small-window program instead of reusing the
+# large-window one (whose scratchpad would not fit), and the last call reuses the first program.
+def test_quasar_permute_cache_across_free_l1(device):
+    if device.arch() != ttnn.device.Arch.QUASAR:
+        pytest.skip(QUASAR_ONLY)
+    # fp32 TILE, a tile axis leaves the tile: the largest windows. A shape no other test of the module permutes
+    # this way, so the programs counted below are this test's.
+    shape, dims = (1, 96, 64, 64), (0, 2, 3, 1)
+
+    def run():
+        x = _random(shape, ttnn.float32)
+        tx = ttnn.from_torch(x, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        out = ttnn.experimental.quasar.permute(tx, dims, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        assert torch.equal(ttnn.to_torch(out), torch.permute(x, dims))
+
+    run()
+    entries_roomy = device.num_program_cache_entries()
+
+    grid = device.compute_with_storage_grid_size()
+    filler_shape = (1, 1, grid.x * grid.y * 64, 2048)  # bf16 row-major: about 256 KB per L1 bank
+    fillers = []
+    try:
+        while True:
+            try:
+                fillers.append(
+                    ttnn.from_torch(
+                        torch.zeros(filler_shape, dtype=torch.bfloat16),
+                        layout=ttnn.ROW_MAJOR_LAYOUT,
+                        device=device,
+                        memory_config=ttnn.L1_MEMORY_CONFIG,
+                    )
+                )
+            except RuntimeError:
+                break
+        assert len(fillers) > 4, "could not fill L1"
+        for _ in range(4):
+            ttnn.deallocate(fillers.pop())
+        run()  # about 1.1 MB free per cluster: the 1.5 MB of full-size windows do not fit
+        entries_tight = device.num_program_cache_entries()
+        run()
+        assert device.num_program_cache_entries() == entries_tight, "same free L1, same windows: a cache hit"
+    finally:
+        for t in fillers:
+            ttnn.deallocate(t)
+    assert entries_tight > entries_roomy, "the call under L1 pressure reused the large-window program"
+
+    run()
+    assert device.num_program_cache_entries() == entries_tight, "free L1 again: the first program is reused"
+
+
 # A TILE output whose tiles are rebuilt element by element carries pad_value in its tile padding.
 @pytest.mark.parametrize(
     "dims", [(0, 1, 3, 2), (0, 2, 3, 1), (2, 3, 0, 1)], ids=["last_two_swapped", "one_leaves", "both_leave"]
@@ -216,7 +275,7 @@ def test_quasar_permute_tile_padding(device, dims, pad_value):
     mask = torch.ones(padded.shape, dtype=torch.bool)
     mask[tuple(slice(0, n) for n in ref.shape)] = False
     assert mask.any()
-    assert torch.all(padded[mask].float() == pad_value)
+    assert torch.all(padded.float()[mask] == pad_value)
 
 
 # The pad value is converted the way the data type stores it: BFLOAT16 rounds to nearest, UINT32 keeps
@@ -230,8 +289,23 @@ def test_quasar_permute_tile_padding(device, dims, pad_value):
         (ttnn.int32, -7.0, -7.0),
         (ttnn.uint16, 70000.0, 65535.0),
         (ttnn.uint8, 300.0, 255.0),
+        (ttnn.int8, -5.0, -5.0),
+        (ttnn.int8, -128.0, -128.0),
+        (ttnn.int8, -300.0, -128.0),
+        (ttnn.int8, 300.0, 127.0),
     ],
-    ids=["bf16_rounds", "f32", "u32_above_int32", "i32_negative", "u16_saturates", "u8_saturates"],
+    ids=[
+        "bf16_rounds",
+        "f32",
+        "u32_above_int32",
+        "i32_negative",
+        "u16_saturates",
+        "u8_saturates",
+        "i8_negative",
+        "i8_min",
+        "i8_saturates_low",
+        "i8_saturates_high",
+    ],
 )
 def test_quasar_permute_tile_padding_dtypes(device, dtype, pad_value, stored):
     if device.arch() != ttnn.device.Arch.QUASAR:
@@ -241,7 +315,8 @@ def test_quasar_permute_tile_padding_dtypes(device, dtype, pad_value, stored):
     padded = out.cpu().to_torch_with_padded_shape()
     mask = torch.ones(padded.shape, dtype=torch.bool)
     mask[tuple(slice(0, n) for n in torch.permute(torch.zeros(shape), dims).shape)] = False
-    assert torch.all(padded[mask].to(torch.float64) == stored)
+    # Convert before masking: torch does not index its unsigned 16 / 32 bit tensors.
+    assert torch.all(padded.to(torch.float64)[mask] == stored)
 
 
 def test_quasar_permute_negative_dims_and_cache(device):
