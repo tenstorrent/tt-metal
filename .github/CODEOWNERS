@@ -123,8 +123,8 @@ tt_stl/**/*move_only_function* @ayerofieiev-tt @akerteszTT @riverwuTT @ezaiakinT
 tools/bringup/ @ctr-martemovTT
 
 # Diagnostics tools: the NOC integrity screens
-tools/diagnostics/ @avelickovTT @pavlepopovic @mbezuljTT @nmilicevicTT
-tools/diagnostics/**/CMakeLists.txt @avelickovTT @pavlepopovic @mbezuljTT @nmilicevicTT @tenstorrent/metalium-developers-infra
+tools/diagnostics/ @avelickovTT @pavlepopovic @mbezuljTT @nmilicevicTT @ianastasijevicTT
+tools/diagnostics/**/CMakeLists.txt @avelickovTT @pavlepopovic @mbezuljTT @nmilicevicTT @ianastasijevicTT
 
 # Scaleout Tools
 tools/**/scaleout/ @tt-aho @tt-asaigal @aliuTT @Riddy21 @agupta-tt @cfjchu @jpanasiukTT
