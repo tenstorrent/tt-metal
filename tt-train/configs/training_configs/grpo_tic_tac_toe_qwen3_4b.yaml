@@ -1,0 +1,58 @@
+# LoRA training of Qwen3-4B with GRPO on tic-tac-toe games from a game server. Uses 1 Blackhole chip.
+#
+# Run:
+#   python3 tt-train/sources/examples/grpo/game_server_training_example.py --sync-to user@host:/loras
+
+training_config:
+  model_source: "Qwen/Qwen3-4B-Instruct-2507"
+  seed: 42
+
+  optimizer:
+    type: AdamW
+    lr: 2.0e-5
+    beta1: 0.9
+    beta2: 0.999
+    epsilon: 1.0e-8
+    weight_decay: 0.0
+
+  # Only the LoRA weights are trained, so only they are stored as float32.
+  precision:
+    master_dtype: "float32"
+
+  grpo_config:
+    rollout_backend: "external"
+    prompts_to_train: 320             # 40 optimizer steps x 8 games
+    per_device_train_batch_size: 1
+    gradient_accumulation_steps: 8    # 8 games per optimizer step
+    num_iterations: 1
+    num_generations: 1                # the server groups the games and computes the advantages
+    max_completion_length: 8192       # tokens of a whole game; longer games are skipped
+    max_staleness: 2                  # skip games played with a LoRA more than 2 steps old
+    temperature: 1.0                  # must be the same as on the game server
+    # Loss: clip the probability ratio to 0.8-1.2, ignore tokens where it is outside 0.5-2.0,
+    # and keep the model close to the base model.
+    epsilon: 0.2
+    ratio_mask_min: 0.5
+    ratio_mask_max: 2.0
+    kl_coef: 0.02
+    lr_scheduler_type: "constant"
+    warmup_steps: 0
+    use_clip_grad_norm: true
+    clip_grad_norm_max_norm: 1.0
+    logging_steps: 1
+    checkpointing: false              # every LoRA is already saved in <output_dir>/adapters
+    checkpoint_interval: 1
+    report_to: "none"
+
+lora_config:
+  rank: 32
+  alpha: 64.0
+  target_modules: ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+
+game_server_config:
+  # "host:port", or the path of a Unix socket. With an SSH tunnel, this is the local end of the tunnel.
+  address: "/tmp/ttt-rl-bridge.sock"
+  connect_timeout_s: 60.0
+
+device_config:
+  mesh_shape: [1, 1]
