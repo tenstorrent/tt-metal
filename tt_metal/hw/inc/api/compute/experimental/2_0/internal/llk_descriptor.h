@@ -144,6 +144,11 @@ constexpr bool is_legal_tile_shape(TensorShape s) {
            (s.num_faces_r_dim == 1 || s.face_r_dim == 16);
 }
 
+// Full 32x32 tile (tilize / untilize: tiny tiles need the strided buffer descriptor, not wired up yet).
+constexpr bool is_32x32(TensorShape s) {
+    return is_legal_tile_shape(s) && s.total_num_faces() == 4 && s.face_r_dim == 16;
+}
+
 #ifndef ARCH_QUASAR  // BH register-format derivation (data_format_derive.h / IS_BFP_FORMAT).
 /**
  * (internal) True iff `f` is a 32-bit register format (Float32/UInt32/Int32). These must take the

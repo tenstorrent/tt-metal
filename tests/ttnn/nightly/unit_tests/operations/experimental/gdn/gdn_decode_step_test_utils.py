@@ -10,7 +10,7 @@ import torch
 from loguru import logger
 
 import ttnn
-from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, nrmse
+from tt_py_test_utils_common.measure.accuracy import assert_accurate, nrmse
 
 NV, NK, DK, DV = 6, 2, 128, 128
 KD, VD = NK * DK, NV * DV

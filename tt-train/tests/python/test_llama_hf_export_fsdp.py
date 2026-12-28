@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""An FSDP-sharded Llama exports the files it was loaded from, live and from its dcp checkpoint.
+"""FSDP-sharded Llama and Qwen3 models load and export the files they were loaded from, live and from DCP checkpoints.
 
 Its own module, since ``fsdp_mesh`` and ``tp_mesh`` are both module-scoped fixtures with different axis names.
 """
@@ -16,6 +16,15 @@ import pytest
 import ttml
 import ttml.distributed_checkpointing as dcp
 import ttnn
+from bf16_ulp import assert_within_bf16_ulp
+from hf_io_test_helpers import (
+    LOGITS_MAX_ULP,
+    LOGITS_P99_ULP,
+    QWEN3_SEQ,
+    QWEN3_VOCAB,
+    hf_qwen3,
+    ttml_qwen3_config,
+)
 from llama_safetensors_helpers import (
     SEQ_LEN,
     VOCAB,
@@ -32,6 +41,7 @@ from ttml.formats import hf
 from ttml.fsdp import _ShardedState
 from ttml.models import WeightTyingType
 from ttml.models.llama import Llama, load_from_safetensors
+from ttml.models.qwen3 import Qwen3, load_from_safetensors as load_qwen3_from_safetensors
 
 pytestmark = pytest.mark.requires_device
 
@@ -144,3 +154,48 @@ def test_fsdp_load_reshards_gathered_model_clears_cache_and_preserves_state_on_e
     for mod in sharded_modules:
         mod.reshard()
     assert_same_tensors(read_safetensors_dir(hf.export(model, tmp_path / "export")), hf_b)
+
+
+def test_qwen3_fsdp_load_export_and_logits_parity(fsdp_mesh, tmp_path):
+    """Loading through ``hf.load`` into an FSDP-sharded Qwen3 reproduces the checkpoint on export and matches HF logits."""
+    source = tmp_path / "source"
+    ids, expected = hf_qwen3(source, tied=False)
+    model = Qwen3(ttml_qwen3_config(tied=False))
+    for block in model.blocks:
+        ttml.fsdp.fully_shard(block, reshard_after_forward=False)
+
+    prompt = ttml.autograd.Tensor.from_numpy(
+        ids.reshape(1, 1, 1, -1).astype(np.uint32), ttnn.Layout.ROW_MAJOR, ttnn.DataType.UINT32
+    )
+    mask = build_causal_mask(QWEN3_SEQ, device=True)
+    model(prompt, mask)
+    ttml.autograd.AutoContext.get_instance().reset_graph()
+
+    result = load_qwen3_from_safetensors(model, source, model.config)
+    assert result.left_at_init == () and result.unused == ()
+
+    export = hf.export(model, tmp_path / "export", hf_source_dir=source)
+    assert_same_tensors(read_safetensors_dir(export), read_safetensors_dir(source))
+
+    dcp.save(str(tmp_path / "ckpt"), model=model)
+    offline = hf.export_from_checkpoint(
+        tmp_path / "ckpt", (Qwen3, model.config), tmp_path / "offline", hf_source_dir=source
+    )
+    assert_same_tensors(read_safetensors_dir(offline), read_safetensors_dir(source))
+
+    model.eval()
+    logits = model(prompt, mask)
+    device = ttml.autograd.AutoContext.get_instance().get_device()
+    composer = ttnn.create_mesh_composer(device, ttnn.MeshComposerConfig([0, 1]))
+    per_device = logits.to_numpy(ttnn.DataType.FLOAT32, composer=composer)
+    ttml.autograd.AutoContext.get_instance().reset_graph()
+    np.testing.assert_array_equal(per_device[0, 0], per_device[0, 1])
+    got = per_device[0, 0].reshape(QWEN3_SEQ, -1)[:, :QWEN3_VOCAB]
+    assert_within_bf16_ulp(
+        got,
+        expected,
+        "logits vs HF (FSDP)",
+        LOGITS_MAX_ULP,
+        LOGITS_P99_ULP,
+        p99_floor_binades=0,
+    )

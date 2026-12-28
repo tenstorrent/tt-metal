@@ -16,13 +16,13 @@ from models.demos.deepseek_v3_d_p.tests.kda.utils import (
     make_small_kda_test_config,
     random_weights,
 )
-from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal
 from models.demos.deepseek_v3_d_p.tt.kda.config import (
     KDAProgramConfig,
     convolution_tail_shape,
     validate_convolution_page_channels,
 )
 from models.demos.deepseek_v3_d_p.tt.kda.kda import KdaState, ttKDA
+from tt_py_test_utils_common.measure.accuracy import assert_accurate, assert_equal
 
 pytestmark = [run_for_blackhole(), pytest.mark.use_module_device]
 

@@ -21,10 +21,10 @@ from models.demos.deepseek_v3_d_p.tests.kda.utils import (
     reconstruct_sp_tp_tensor,
     reconstruct_state_at_sp_rank,
 )
-from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal, nrmse
 from models.demos.deepseek_v3_d_p.tt.kda.config import KDAProgramConfig, KDARecurrenceProgramConfig
 from models.demos.deepseek_v3_d_p.tt.kda.kda import ttKDA
 from models.tt_transformers.tt.ccl import TT_CCL
+from tt_py_test_utils_common.measure.accuracy import assert_accurate, assert_equal, nrmse
 
 # How much more NRMSE against the fp32 reference the SP-segmented output may have than the one-shot output.
 _CHUNKED_ERROR_MARGIN = 1e-4

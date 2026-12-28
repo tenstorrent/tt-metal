@@ -12,6 +12,7 @@
 #include "autograd/auto_context.hpp"
 #include "core/tt_tensor_utils.hpp"
 #include "ops/chunk_gated_delta_rule_composite.hpp"
+#include "test_utils/gated_delta_rule_reference.hpp"
 #include "test_utils/program_cache.hpp"
 #include "test_utils/relative_l2.hpp"
 
@@ -77,52 +78,30 @@ struct Reference {
     std::vector<double> final_state;  // [B, HV, K, V]
 };
 
-// The token-by-token rule in double: S = exp(g) S; S += k (beta (v - S^T k))^T; o = scale S^T q.
 Reference recurrent_reference(const Case& c, const Inputs& in) {
-    const double scale = 1.0 / std::sqrt(static_cast<double>(c.K));
-    Reference ref{
-        std::vector<double>(size_t{c.B} * c.HV * c.T * c.V), std::vector<double>(size_t{c.B} * c.HV * c.K * c.V)};
-    std::vector<double> read(c.V);
+    const ttml::test_utils::GatedDeltaRuleProblem problem{
+        c.B,
+        c.T,
+        c.HK,
+        c.HV,
+        c.K,
+        c.V,
+        in.q,
+        in.k,
+        in.v,
+        in.g,
+        in.beta,
+        in.h0,
+        1.0 / std::sqrt(static_cast<double>(c.K))};
+    Reference ref;
     for (uint32_t b = 0; b < c.B; ++b) {
         for (uint32_t h = 0; h < c.HV; ++h) {
-            const uint32_t hk = h / (c.HV / c.HK);
-            double* s = &ref.final_state[(size_t{b} * c.HV + h) * c.K * c.V];
-            for (size_t i = 0; i < size_t{c.K} * c.V; ++i) {
-                s[i] = c.with_h0 ? in.h0[(size_t{b} * c.HV + h) * c.K * c.V + i] : 0.0;
-            }
-            for (uint32_t t = 0; t < c.T; ++t) {
-                const size_t gate_at = (size_t{b} * c.T + t) * c.HV + h;
-                const float* q = &in.q[((size_t{b} * c.T + t) * c.HK + hk) * c.K];
-                const float* k = &in.k[((size_t{b} * c.T + t) * c.HK + hk) * c.K];
-                const float* v = &in.v[((size_t{b} * c.T + t) * c.HV + h) * c.V];
-                const double decay = std::exp(static_cast<double>(in.g[gate_at]));
-                std::fill(read.begin(), read.end(), 0.0);
-                for (uint32_t i = 0; i < c.K; ++i) {
-                    for (uint32_t j = 0; j < c.V; ++j) {
-                        s[i * c.V + j] *= decay;
-                        read[j] += s[i * c.V + j] * k[i];
-                    }
-                }
-                for (uint32_t j = 0; j < c.V; ++j) {
-                    read[j] = (v[j] - read[j]) * in.beta[gate_at];
-                }
-                double* o = &ref.o[((size_t{b} * c.HV + h) * c.T + t) * c.V];
-                for (uint32_t i = 0; i < c.K; ++i) {
-                    for (uint32_t j = 0; j < c.V; ++j) {
-                        s[i * c.V + j] += k[i] * read[j];
-                        o[j] += scale * s[i * c.V + j] * q[i];
-                    }
-                }
-            }
+            const auto head = ttml::test_utils::gated_delta_rule_head_forward(problem, b, h, /*keep_states=*/false);
+            ref.o.insert(ref.o.end(), head.o.begin(), head.o.end());
+            ref.final_state.insert(ref.final_state.end(), head.states.begin(), head.states.end());
         }
     }
     return ref;
-}
-
-xt::xarray<float> to_float(const std::vector<double>& values, const xt::xarray<float>::shape_type& shape) {
-    xt::xarray<float> out = xt::xarray<float>::from_shape(shape);
-    std::copy(values.begin(), values.end(), out.begin());
-    return out;
 }
 
 // The bound of the Python tests on o and final_state, 2-3x the error measured on Blackhole.
@@ -154,9 +133,8 @@ TEST_P(ChunkGatedDeltaRuleFwCompositeTest, MatchesRecurrentReference) {
     const auto ref = recurrent_reference(c, in);
     const auto o = core::to_xtensor(result.output);
     const auto final_state = core::to_xtensor(result.final_state);
-    EXPECT_LE(test_utils::relative_l2(o, to_float(ref.o, o.shape())), kRelativeL2Max) << "o";
-    EXPECT_LE(test_utils::relative_l2(final_state, to_float(ref.final_state, final_state.shape())), kRelativeL2Max)
-        << "final_state";
+    EXPECT_LE(test_utils::relative_l2(o, ref.o), kRelativeL2Max) << "o";
+    EXPECT_LE(test_utils::relative_l2(final_state, ref.final_state), kRelativeL2Max) << "final_state";
 }
 
 INSTANTIATE_TEST_SUITE_P(

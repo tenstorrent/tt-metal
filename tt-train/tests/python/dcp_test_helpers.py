@@ -15,7 +15,36 @@ import numpy as np
 
 import ttml.distributed_checkpointing as dcp
 
-__all__ = ["StubModelHarness", "per_shard_fused", "stub_canonical_model"]
+__all__ = [
+    "StubModelHarness",
+    "make_fake_tensor_info",
+    "per_shard_fused",
+    "stub_canonical_model",
+]
+
+
+def make_fake_tensor_info(
+    key: str,
+    shape: tuple[int, ...],
+    *,
+    dtype: str = "F32",
+    role: str = "param",
+    live_keys: tuple[str, ...] | None = None,
+) -> dcp.TensorInfo:
+    """Build a replicated host-side ``dcp.TensorInfo`` for device-free format tests."""
+    label = dcp.Label.normalized([dcp.Placement.replicate()], [1], [(0,)], rank=len(shape))
+    prefixed = key if key.startswith("model/") else f"model/{key}"
+    return dcp.TensorInfo(
+        key=prefixed,
+        role=role,
+        dtype=dtype,
+        layout="TILE",
+        label=label,
+        local_shape=shape,
+        transform=dcp.Identity(),
+        live_keys=(prefixed,) if live_keys is None else live_keys,
+        tp_split=(1,) * len(shape),
+    )
 
 
 def per_shard_fused(canonical: np.ndarray, sizes, shards: int, dim: int) -> np.ndarray:
