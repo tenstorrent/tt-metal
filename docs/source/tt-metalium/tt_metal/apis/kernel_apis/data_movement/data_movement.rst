@@ -16,6 +16,7 @@ Data Movement APIs
   noc_async_read_one_packet_with_state_with_trid
   noc_async_read_page
   noc_async_read_shard
+  noc_async_read_inc_num_issued
 
   noc_async_write
   noc_async_write_set_state
