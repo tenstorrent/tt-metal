@@ -1,4 +1,4 @@
-Current item — compare the FP32 cuts within layers 28–32 | 2026-12-28T13:33:16Z | Next — reconcile all ledgers and close the report | B1 32768 DRAM 63.67% (repeat), 63.42% (gate sweep)
+Current item — complete | 2026-12-28T13:38:58Z | Next — none | B1 32768 DRAM 63.67% (repeat), 63.42% (gate sweep)
 
 ## Release gates
 
@@ -13,6 +13,8 @@ Current item — compare the FP32 cuts within layers 28–32 | 2026-12-28T13:33:
 | Terminal-Bench 2.1 | ≥3/10 | 5/10 | Met | 6b99aafd2d2 |
 
 **All seven gates in [run_spec.json](run_spec.json) met on 6b99aafd2d2.** The separate million-token accuracy test failed on p95 KL. The three report-only Tau3 trials had one, one and two missing rewards respectively. The server keeps the full 1,048,576-token limit enabled. The additional 655360, 786432 and 917504 windows also missed the maximum-length accuracy bounds. The gate checker used the committed model and settings with the original four-chip mesh, API suite, full speed sweeps and independently reviewed task results. The work is local. No release action was taken.
+
+**Run accounting** through 2026-12-28 13:38:58 UTC · 59.9839 elapsed hours · $1,631.9472 API-equivalent · 3,110,456,049 tokens. The [device ledger](DEVICE_JOBS.md) and per-item accounting below include failed experiments.
 
 ### Final measurements
 
@@ -133,11 +135,11 @@ QB2 host qb2-120-p04t04, Slurm allocation 312892, nodes 0–3, firmware 19.17.0.
 
 <!-- cost begin -->
 
-### Accounting through 2026-12-28 11:26:56 UTC
+### Accounting through 2026-12-28 13:38:58 UTC
 
-$1,623.3040 API-equivalent · 3,093,974,584 tokens
+$1,631.9472 API-equivalent · 3,110,456,049 tokens
 
-57.7836 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
+59.9839 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 Elapsed hours are budget time, with concurrent work charged once. The work item is the status at the time of the usage sample. Its totals include parallel agents. Input includes cache hits and writes. A device replay may finish during a later item. The work log records estimates and measurements by experiment. This table comes from `python bringup/run_cost.py` in the checkout root.
 
@@ -540,8 +542,22 @@ Elapsed hours are budget time, with concurrent work charged once. The work item 
 | predeclare final Tau3 replication during precision measurements | 1035180 | 1020160 | 0 | 5371 | 1040551 | 0.7431 | 0.2931 |
 | test one correction after the first half of the prompt | 404312 | 395756 | 0 | 1365 | 405677 | 0.2814 | 0.0148 |
 | bound the required reduction in accumulated context error | 798432 | 790926 | 0 | 3051 | 801483 | 0.4985 | 0.3340 |
-| measure drift between periodic cache replacements | 983046 | 971525 | 0 | 3397 | 986443 | 0.6167 | 0.0238 |
-| Total (elapsed) | 3088886395 | 3064710704 | 0 | 5088189 | 3093974584 | 1623.3040 | 57.7836 |
+| measure drift between periodic cache replacements | 1298580 | 1284231 | 0 | 3967 | 1302547 | 0.7872 | 0.3748 |
+| measure the shifted projection pair on all ten windows | 322333 | 320283 | 0 | 980 | 323313 | 0.1837 | 0.3711 |
+| run all 20 Tau3 tasks with the final seed block | 1616570 | 1602656 | 0 | 3700 | 1620270 | 0.9004 | 0.4589 |
+| audit the terminal stops from both roles in the final Tau3 trial | 617271 | 613838 | 0 | 1586 | 618857 | 0.3364 | 0.0422 |
+| isolate the effect of the earliest layer 12 keys and values | 1165903 | 1157269 | 0 | 3100 | 1169003 | 0.6560 | 0.1346 |
+| check the two Tau3 stops against full FP32 distributions | 541095 | 537994 | 0 | 1121 | 542216 | 0.2848 | 0.1914 |
+| verify all seven gates during the complementary precision control | 552397 | 549504 | 0 | 932 | 553329 | 0.2802 | 0.0092 |
+| finish the five-layer comparison and the Tau3 stop checks | 564367 | 561167 | 0 | 1107 | 565474 | 0.2943 | 0.3179 |
+| verify both ungraded Tau3 turns and repeat the served point | 1028827 | 1020247 | 0 | 2128 | 1030955 | 0.5619 | 0.0393 |
+| check cumulative history corrections in the device suffix | 3676550 | 3656980 | 0 | 7362 | 3683912 | 1.9138 | 0.0872 |
+| reconcile the measurements and archive earlier diagnostic tensors | 1207133 | 1201758 | 0 | 1798 | 1208931 | 0.5956 | 0.0167 |
+| match the independent HTTP trial with its own physical profile | 1977451 | 1969714 | 0 | 3923 | 1981374 | 1.0067 | 0.0860 |
+| compare the FP32 cuts within layers 28–32 | 1695143 | 1686770 | 0 | 3046 | 1698189 | 0.8635 | 0.0574 |
+| check the three recurrent histories at a common layer 26 boundary | 970888 | 966526 | 0 | 2116 | 973004 | 0.5061 | 0.0361 |
+| final ledger and report checks | 196392 | 195757 | 0 | 142 | 196534 | 0.0891 | 0.0014 |
+| Total (elapsed) | 3105334249 | 3081063873 | 0 | 5121800 | 3110456049 | 1631.9472 | 59.9839 |
 
 <!-- cost end -->
 
@@ -1211,3 +1227,8 @@ Replacing this group without correcting its associated KV histories increased p9
 * Additional CPU cut comparisons estimate .070 h, based on 82 s after 26 for a replay that includes two attention blocks. Compute the exact post-28, post-30 and post-32 cuts with all subsequent histories from the measured model to check the sensitivity within that recurrent group. The independent device controls through 26 and 32 already measured a p95 shift from .02899 to .01725.
 
 * [The independent physical replay](measurements/6b99aafd2d2-physical.md#independent-profile-through-32768) recovered the same route-based floor with the unchanged identity check. At B1 32768, each term in the 1,879,724,928-byte per-chip count and the 3.67134 ms floor remained the same. B16 32768 repeated at 29.6209 ms and 70.23%. The 571 wrapper durations in the device ledger cover 57.1812 hours. The 90 nonzero exits include the failed maximum accuracy comparison and the three incomplete Tau3 trials. The two additional folders without job logs are marked separately.
+
+* 1e6f647e020, .0514 h. Starting after layers 28/30/32 yielded 346/351 at each cut with p95 .0079207/.0096522/.0063048. Final CPU pair estimate .034 h. To avoid changing where the computation starts, use post-26 for both comparisons. Keep only the prior device states at 28, 30, 32 with all later histories exact, then keep only the later device histories with those three states exact.
+
+* The final two [CPU history controls](measurements/6b99aafd2d2-depth.md#recurrent-histories-at-layers-28-30-and-32), 0.0344 h, used the same exact post-26 residual. With only the earlier states of 28, 30 and 32 from the device, p95 was 0.0059077. With only the histories after 32 from the device, p95 was 0.0063047. With both groups from the device the earlier CPU control gave .0132898. All are conditional on exact input and FP32 computation of the current rows. The measured model's original p95 remains .0406445.
+* End-of-run audit took about .03 h across the last measurements. Verified the spec, gate table, original logit comparisons, task digest, all local document links, clean scope and the final device ledger. All runtime choices are fixed at 6b99aafd2d2. All work stayed local.

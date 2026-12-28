@@ -78,3 +78,25 @@ do
     done
 done
 ```
+
+## Recurrent histories at layers 28, 30 and 32
+
+Additional CPU runs with the same captures, weights and masks. The first three start with all later histories from the device, varying the exact starting residual. The final two hold that starting point at post-26. One retains only the device recurrent and convolution states for those three layers. The other retains only device histories after 32. In both cases all remaining earlier history comes from the teacher. With both groups of histories taken from the device, the original post-26 control had 345 matches and p95 .0132898.
+
+| Earlier device history | Start after | Seconds | Matches | Mean KL | p95 KL | Worst bucket p95 | High | Shared |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| All later | 28 | 59.30 | 346 | 0.0024066653 | 0.0079206535 | 0.0087976975 | 10 | 7 |
+| All later | 30 | 57.21 | 346 | 0.0029192808 | 0.0096522011 | 0.01099897 | 10 | 6 |
+| All later | 32 | 57.93 | 346 | 0.002138417 | 0.006304788 | 0.010710866 | 7 | 4 |
+| Only 28, 30, 32 | 26 | 59.40 | 347 | 0.0017412757 | 0.0059077056 | 0.012028122 | 8 | 6 |
+| Only after 32 | 26 | 59.29 | 346 | 0.0021383999 | 0.0063047168 | 0.010710936 | 7 | 4 |
+
+Use the function above with the following arguments.
+
+```bash
+cascade_suffix_history --after 28
+cascade_suffix_history --after 30
+cascade_suffix_history --after 32
+cascade_suffix_history --after 26 --exact-kv 33 42 --exact-state 35 37 39 41 44 46 48 50
+cascade_suffix_history --after 26 --exact-state 28 30 32
+```
