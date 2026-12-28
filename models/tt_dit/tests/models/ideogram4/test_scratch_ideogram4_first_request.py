@@ -33,6 +33,9 @@ PROMPT = os.environ.get(
     "IDEOGRAM_SCRATCH_PROMPT", "A red apple on a wooden table, with the word 'FRESH' painted on a small sign."
 )
 CASES = [(1024, 1024), (1152, 864), (720, 1280), (1344, 768), (896, 1152)]
+# IDEOGRAM_SCRATCH_MAX_TOKENS=16384 also runs the served 2K sizes, past the 1024² warm-up.
+if os.environ.get("IDEOGRAM_SCRATCH_MAX_TOKENS", "") not in ("", "1"):
+    CASES += [(2048, 2048), (2720, 1536), (1536, 2720)]
 STEPS_PRESET = os.environ.get("IDEOGRAM_SCRATCH_PRESET", "V4_TURBO_12")
 
 
@@ -136,8 +139,9 @@ def test_ideogram4_first_request(*, mesh_device: ttnn.MeshDevice, monkeypatch: p
     t0 = time.perf_counter()
     links = {"num_links": int(os.environ["IDEOGRAM_SCRATCH_LINKS"])} if os.environ.get("IDEOGRAM_SCRATCH_LINKS") else {}
     if os.environ.get("IDEOGRAM_SCRATCH_MAX_TOKENS"):
-        # The most image tokens of the cases, 4096 at 1024x1024.
-        links["max_tokens"] = max((w // 16) * (h // 16) for w, h in CASES)
+        # The most image tokens of the cases, 4096 at 1024x1024, or the value given.
+        value = os.environ["IDEOGRAM_SCRATCH_MAX_TOKENS"]
+        links["max_tokens"] = int(value) if value != "1" else max((w // 16) * (h // 16) for w, h in CASES)
     pipe = Ideogram4Pipeline.create_pipeline(
         mesh_device=mesh_device,
         height=1024,
