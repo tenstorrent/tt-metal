@@ -1104,8 +1104,9 @@ void kernel_main() {
     // Init once — shared across all experts.
 #ifdef FUSED_BINARY_ACT
     // The binary activations init their own SFPU tables (recip for SwiGLU-OAI and clamped
-    // SiLU-GLU, tanh for SiTU-GLU) instead of silu's. The recip table sets
-    // vConstFloatPrgm0 = 2.0f, which nothing between here and the tile calls reprograms.
+    // SiLU-GLU, tanh for SiTU-GLU) instead of silu's. The recip table sets vConstFloatPrgm0 = 2.0f.
+    // Clamped SiLU-GLU also reads vConstFloatPrgm1 = 1/ln2, which the same init sets.
+    // Nothing between here and the tile calls reprograms either one.
     BINARY_ACT_INIT();
 #else
     silu_tile_init();

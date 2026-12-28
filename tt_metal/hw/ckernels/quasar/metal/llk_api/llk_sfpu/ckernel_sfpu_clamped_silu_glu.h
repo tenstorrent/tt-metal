@@ -38,6 +38,11 @@ constexpr float SILU_FP32_UNSCALE = __builtin_ldexpf(1.0f, -SILU_FP32_SHIFT);  /
 constexpr float SILU_FP32_CLAMP = -122.0f;
 constexpr float SILU_ONE_LN2 = 1.442695f;
 
+static_assert(
+    SILU_FP32_CLAMP * SILU_ONE_LN2 + SILU_FP32_SHIFT + 127 > -0.5f &&
+        SILU_FP32_CLAMP * SILU_ONE_LN2 + SILU_FP32_SHIFT + 127 < 0.5f,
+    "P must be 0 at the clamp");
+
 // The 2^f polynomial of the bf16 arm: p(f) = 1 + c1 f + c2 f^2 + c3 f^3 for f in [0, 1). It is the minimax fit
 // with p(0) = 1 and p(f) < 2, so setexp is valid. Its relative error is 8.6e-5. A tiny gate gives f = 0 and p = 1.
 // The arm evaluates it at the mantissa integer m = f * 2^23, so ck is the coefficient of f^k times 2^(-23 k).
