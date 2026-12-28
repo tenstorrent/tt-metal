@@ -67,4 +67,43 @@ Tensor layer_norm(
         threads);
 }
 
+Tensor rms_norm(
+    const Tensor& input_tensor,
+    float epsilon,
+    const std::optional<const Tensor>& weight,
+    const std::optional<const Tensor>& bias,
+    const std::optional<const Tensor>& residual_input_tensor,
+    const std::optional<MemoryConfig>& memory_config,
+    const std::optional<const ttnn::prim::LayerNormProgramConfig>& program_config,
+    const std::optional<const DeviceComputeKernelConfig> compute_kernel_config) {
+    const auto output_memory_config = memory_config.value_or(input_tensor.memory_config());
+    const auto rank = input_tensor.logical_shape().rank();
+    TT_FATAL(rank > 0, "RMSNorm operation not supported for 0D tensors. (rank={})", rank);
+
+    const auto arch = input_tensor.storage_type() == StorageType::DEVICE ? input_tensor.device()->arch()
+                                                                         : ttnn::GetDefaultDevice()->arch();
+    // ttnn::rms_norm's default compute config is layer_norm's (its bf16-accumulation cases are for ROW_MAJOR
+    // weight / bias and sharded configs, which this op does not take).
+    const auto kernel_config_val = compute_kernel_config.value_or(default_compute_config(arch));
+    const ttnn::prim::LayerNormProgramConfig program_config_val =
+        program_config.value_or(ttnn::prim::LayerNormDefaultProgramConfig{});
+
+    // The thread plan (an experiment knob) travels as an op attribute, so it is part of the program-cache key.
+    const auto threads = ttnn::prim::qsr::thread_plan_from_env("TTNN_QSR_RMSNORM_THREADS", "rms_norm");
+
+    return ttnn::prim::qsr::layer_norm(
+        input_tensor,
+        epsilon,
+        weight,
+        bias,
+        residual_input_tensor,
+        output_memory_config,
+        program_config_val,
+        kernel_config_val,
+        std::nullopt,
+        std::nullopt,
+        threads,
+        ttnn::prim::LayerNormType::RMSNORM);
+}
+
 }  // namespace ttnn::operations::experimental::quasar

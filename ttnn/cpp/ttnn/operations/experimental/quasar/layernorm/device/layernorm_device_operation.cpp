@@ -55,47 +55,53 @@ void LayerNormDeviceOperation::validate_on_program_cache_miss(
     const auto& b = tensor_args.residual_input_tensor;
     const auto& gamma = tensor_args.weight;
     const auto& beta = tensor_args.bias;
+    // layer_norm and rms_norm share this validator: the messages name the op that was called.
+    const bool rms = operation_attributes.norm_type == ttnn::prim::LayerNormType::RMSNORM;
+    const char* const op = rms ? "rms_norm" : "layer_norm";
 
     // Scope of this port: interleaved TILE input, standard Welford.
     TT_FATAL(
         std::holds_alternative<ttnn::prim::LayerNormDefaultProgramConfig>(operation_attributes.program_config),
-        "Quasar layer_norm only supports LayerNormDefaultProgramConfig (interleaved, non-sharded).");
+        "Quasar {} only supports LayerNormDefaultProgramConfig (interleaved, non-sharded).",
+        op);
+    // rms_norm has no Welford / non-Welford choice: its statistics are a sum of squares either way.
     TT_FATAL(
-        std::get<ttnn::prim::LayerNormDefaultProgramConfig>(operation_attributes.program_config).use_welford,
-        "Quasar layer_norm only implements the Welford path; set use_welford=True.");
-    TT_FATAL(!a.is_sharded(), "Quasar layer_norm does not support sharded input.");
-    TT_FATAL(
-        !operation_attributes.output_mem_config.is_sharded(), "Quasar layer_norm does not support sharded output.");
+        rms || std::get<ttnn::prim::LayerNormDefaultProgramConfig>(operation_attributes.program_config).use_welford,
+        "Quasar {} only implements the Welford path; set use_welford=True.",
+        op);
+    TT_FATAL(!a.is_sharded(), "Quasar {} does not support sharded input.", op);
+    TT_FATAL(!operation_attributes.output_mem_config.is_sharded(), "Quasar {} does not support sharded output.", op);
     TT_FATAL(a.layout() == Layout::TILE, "Input tensor must have TILE layout, got: {}", a.layout());
     // The factory derives the tile-row count from the padded width, so an empty input has no valid geometry.
     TT_FATAL(
-        a.logical_volume() > 0,
-        "Quasar layer_norm does not support empty tensors (logical shape {})",
-        a.logical_shape());
+        a.logical_volume() > 0, "Quasar {} does not support empty tensors (logical shape {})", op, a.logical_shape());
     // BFLOAT16 only: Quasar has no BFLOAT8_B, and the pass-1 transpose_tile cannot unpack fp32 to DEST
     // (tt-llk#1559), so FLOAT32 input is not supported yet.
-    TT_FATAL(a.dtype() == DataType::BFLOAT16, "Quasar layer_norm: input must be BFLOAT16, got: {}", a.dtype());
+    TT_FATAL(a.dtype() == DataType::BFLOAT16, "Quasar {}: input must be BFLOAT16, got: {}", op, a.dtype());
     TT_FATAL(a.storage_type() == StorageType::DEVICE, "Operands to layernorm need to be on device!");
     TT_FATAL(a.buffer() != nullptr, "Operands to layernorm need to be allocated in buffers on device!");
     TT_FATAL(
         a.tensor_spec().tile() == Tile{},
-        "Quasar layer_norm requires standard 32x32 tiles, got {}x{}",
+        "Quasar {} requires standard 32x32 tiles, got {}x{}",
+        op,
         a.tensor_spec().tile().get_height(),
         a.tensor_spec().tile().get_width());
     // The kernel masks only the last tile of a row (W % 32) and the factory schedules every physical tile, so
     // the padded shape must be the logical shape rounded up to whole tiles and nothing more.
     TT_FATAL(
         layernorm_is_minimally_tile_padded(a),
-        "Quasar layer_norm does not support padding beyond the last logical tile (logical {}, padded {})",
+        "Quasar {} does not support padding beyond the last logical tile (logical {}, padded {})",
+        op,
         a.logical_shape(),
         a.padded_shape());
 
     // Scope of the current kernels: no residual add yet, and no reciprocal LUT (the Welford LLK calculates
     // in-line), so a recip_tensor would be silently ignored.
-    TT_FATAL(!b.has_value(), "Quasar layer_norm does not support residual_input_tensor yet.");
+    TT_FATAL(!b.has_value(), "Quasar {} does not support residual_input_tensor yet.", op);
     TT_FATAL(
         !tensor_args.recip_tensor.has_value(),
-        "Quasar layer_norm does not support recip_tensor (the kernel computes the Welford reciprocals in-line).");
+        "Quasar {} does not support recip_tensor (the kernels use no reciprocal table).",
+        op);
 
     // TILE-layout, standard-tile gamma/beta that cover the input row.
     for (const auto* affine : {&gamma, &beta}) {
@@ -103,15 +109,16 @@ void LayerNormDeviceOperation::validate_on_program_cache_miss(
             continue;
         }
         const auto& t = affine->value();
-        TT_FATAL(t.layout() == Layout::TILE, "Quasar layer_norm requires TILE-layout gamma/beta, got: {}", t.layout());
+        TT_FATAL(t.layout() == Layout::TILE, "Quasar {} requires TILE-layout gamma/beta, got: {}", op, t.layout());
         // Only bf16 affine tiles are validated (fp32 would take the untested UnpackToSrc path; integer formats
         // reach the FPU as garbage).
-        TT_FATAL(t.dtype() == DataType::BFLOAT16, "Quasar layer_norm: gamma/beta must be BFLOAT16, got: {}", t.dtype());
+        TT_FATAL(t.dtype() == DataType::BFLOAT16, "Quasar {}: gamma/beta must be BFLOAT16, got: {}", op, t.dtype());
         TT_FATAL(t.buffer() != nullptr, "Operands to layernorm need to be allocated in buffers on device!");
         TT_FATAL(a.device() == t.device(), "Input and gamma/beta tensors must be on same device");
         TT_FATAL(
             t.tensor_spec().tile() == Tile{},
-            "Quasar layer_norm requires standard 32x32 gamma/beta tiles, got {}x{}",
+            "Quasar {} requires standard 32x32 gamma/beta tiles, got {}x{}",
+            op,
             t.tensor_spec().tile().get_height(),
             t.tensor_spec().tile().get_width());
         TT_FATAL(
@@ -158,7 +165,8 @@ Tensor layer_norm(
     const DeviceComputeKernelConfig& compute_kernel_config,
     const std::optional<const Tensor>& recip_tensor,
     const std::optional<DataType>& dtype,
-    const ThreadPlan& threads) {
+    const ThreadPlan& threads,
+    ttnn::prim::LayerNormType norm_type) {
     return ttnn::device_operation::launch<LayerNormDeviceOperation>(
         LayerNormParams{
             .eps = epsilon,
@@ -167,6 +175,7 @@ Tensor layer_norm(
             .compute_kernel_config = compute_kernel_config,
             .dtype = dtype,
             .threads = threads,
+            .norm_type = norm_type,
         },
         LayerNormInputs{
             .input = input_tensor,

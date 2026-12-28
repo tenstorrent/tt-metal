@@ -23,6 +23,7 @@ from helpers.test_variant_parameters import (
     DEST_INDEX,
     DEST_SYNC,
     NUM_FACES,
+    SUM_OF_SQUARES,
     TEST_FACE_DIMS,
     TILE_COUNT,
     UNPACKER_ENGINE_SEL,
@@ -483,3 +484,133 @@ def test_sfpu_welfords_exchange_quasar(units, accurate_rsqrt):
     assert (
         not failed
     ), f"Welford exchange, {units} units: {failed} mismatch against golden"
+
+
+# ---- Sum of squares (ckernel_sfpu_sum_of_squares.h) ----
+
+SUM_OF_SQUARES_SOURCE = "sources/quasar/sfpu_sum_of_squares_quasar_test.cpp"
+
+
+def run_sum_of_squares(block, tile_count, formats, parameters):
+    """Run the sum of squares test on `block` (row-major [32, 32 * tile_count]); returns the Dest tiles."""
+    dims = [TILE_DIM, tile_count * TILE_DIM]
+    src_A = tilize_block(
+        block.flatten(), dims, stimuli_format=formats.input_format
+    ).flatten()
+    src_B = torch.zeros_like(src_A)
+
+    configuration = TestConfig(
+        SUM_OF_SQUARES_SOURCE,
+        formats,
+        templates=[
+            UNPACKER_ENGINE_SEL(UnpackerEngine.UnpDest),
+            DEST_SYNC(),
+            parameters,
+        ],
+        runtimes=[
+            TILE_COUNT(tile_count),
+            NUM_FACES(4),
+            TEST_FACE_DIMS(),
+            DEST_INDEX(0),
+        ],
+        variant_stimuli=StimuliConfig(
+            src_A,
+            formats.input_format,
+            src_B,
+            formats.input_format,
+            formats.output_format,
+            tile_count_A=tile_count,
+            tile_count_B=tile_count,
+            tile_count_res=tile_count,
+            num_faces=4,
+        ),
+        unpack_to_dest=True,
+        dest_acc=dest_acc_for(formats.input_format),
+    )
+
+    res_from_L1 = configuration.run().result
+    return untilize_block(
+        result_tensor(res_from_L1, formats.output_format),
+        formats.output_format,
+        dims,
+    ).to(torch.float64)
+
+
+@pytest.mark.quasar
+@pytest.mark.parametrize("formats", WELFORDS_FORMATS, ids=lambda f: f.input_format.name)
+@pytest.mark.parametrize(
+    "tile_count, last_rows",
+    [(1, 32), (3, 32), (2, 9), (2, 4), (4, 30)],
+    ids=lambda v: str(v),
+)
+def test_sfpu_sum_of_squares_quasar(formats, tile_count, last_rows):
+    """Per-column mean of squares over a stream of Dest tiles, the last one over its first rows."""
+    block = make_stimuli(tile_count, format_dict[formats.input_format])
+    samples = (tile_count - 1) * TILE_DIM + last_rows
+
+    rows = [tile_view(block, t) for t in range(tile_count)]
+    rows[-1] = rows[-1][:last_rows]
+    golden = torch.cat(rows).to(torch.float64).pow(2).sum(dim=0) / samples
+
+    res = run_sum_of_squares(
+        block,
+        tile_count,
+        formats,
+        SUM_OF_SQUARES(
+            sum_of_squares_last_rows=last_rows, sum_of_squares_samples=samples
+        ),
+    )
+
+    golden_lanes, device_lanes = row_slot(tile_view(res, 0), golden)
+    rtol = WELFORDS_RTOL[formats.output_format]
+    assert passed_test(
+        golden_lanes.to(torch.float32),
+        device_lanes.to(torch.float32),
+        DataFormat.Float32,
+        custom_atol=floor_atol(golden_lanes, rtol),
+        custom_rtol=rtol,
+    ), f"Sum of squares, {tile_count} tiles, last rows {last_rows}: mismatch against golden"
+
+
+@pytest.mark.quasar
+@pytest.mark.parametrize("accurate_rsqrt", [True, False], ids=["accurate", "approx"])
+@pytest.mark.parametrize("units", [2, 3, 4])
+def test_sfpu_sum_of_squares_exchange_quasar(units, accurate_rsqrt):
+    """rsqrt(mean of squares + eps) of a row from one tile of squares per unit."""
+    formats = InputOutputFormat(DataFormat.Float32, DataFormat.Float32)
+    # Each unit's tile stands for two tiles of squares added up: the row has units * 2 * 32 samples.
+    samples = units * 2 * TILE_DIM
+
+    squares = make_stimuli(EXCHANGE_TILES, torch.float32).pow(2)
+    for unit in range(units, EXCHANGE_TILES):
+        tile_view(squares, unit).fill_(
+            1.0e6
+        )  # no unit: the combine must not read these tiles
+
+    unit_sums = torch.stack(
+        [tile_view(squares, unit).to(torch.float64).sum(dim=0) for unit in range(units)]
+    )
+    rstd = torch.rsqrt(unit_sums.sum(dim=0) / samples + EXCHANGE_EPS)
+
+    res = run_sum_of_squares(
+        squares,
+        EXCHANGE_TILES,
+        formats,
+        SUM_OF_SQUARES(
+            sum_of_squares_exchange=True,
+            sum_of_squares_units=units,
+            sum_of_squares_samples=samples,
+            sum_of_squares_accurate_rsqrt=accurate_rsqrt,
+            sum_of_squares_eps=EXCHANGE_EPS,
+        ),
+    )
+
+    golden_lanes, device_lanes = row_slot(tile_view(res, 0), rstd)
+    rtol = EXCHANGE_RTOL[accurate_rsqrt]
+    assert passed_test(
+        golden_lanes.to(torch.float32),
+        device_lanes.to(torch.float32),
+        DataFormat.Float32,
+        custom_atol=floor_atol(golden_lanes, rtol),
+        custom_rtol=rtol,
+    ), f"Sum of squares exchange, {units} units: mismatch against golden"

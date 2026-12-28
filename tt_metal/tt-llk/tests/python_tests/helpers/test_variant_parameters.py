@@ -2886,6 +2886,37 @@ class WELFORDS_EXCHANGE(TemplateParameter):
 
 
 @dataclass
+class SUM_OF_SQUARES(TemplateParameter):
+    """Compile-time settings of sfpu_sum_of_squares_quasar_test.cpp.
+
+    One stream over all tiles stored as a row, or (sum_of_squares_exchange) one tile per unit combined into
+    the reciprocal square root of their mean.
+    """
+
+    sum_of_squares_exchange: bool = False
+    sum_of_squares_units: int = 2
+    sum_of_squares_last_rows: int = 32
+    sum_of_squares_samples: int = 32
+    sum_of_squares_accurate_rsqrt: bool = True
+    sum_of_squares_eps: float = 1e-5
+
+    def convert_to_cpp(self) -> str:
+        def b(value: bool) -> str:
+            return str(value).lower()
+
+        eps_bits = struct.unpack("<I", struct.pack("<f", self.sum_of_squares_eps))[0]
+        lines: list[str] = [
+            f"constexpr bool SUM_OF_SQUARES_EXCHANGE = {b(self.sum_of_squares_exchange)};",
+            f"constexpr std::uint32_t SUM_OF_SQUARES_UNITS = {self.sum_of_squares_units};",
+            f"constexpr std::uint32_t SUM_OF_SQUARES_LAST_ROWS = {self.sum_of_squares_last_rows};",
+            f"constexpr std::uint32_t SUM_OF_SQUARES_SAMPLES = {self.sum_of_squares_samples};",
+            f"constexpr bool SUM_OF_SQUARES_ACCURATE_RSQRT = {b(self.sum_of_squares_accurate_rsqrt)};",
+            f"constexpr std::uint32_t SUM_OF_SQUARES_EPS_BITS = {eps_bits:#010x};",
+        ]
+        return "\n".join(lines)
+
+
+@dataclass
 class TWO_PASS_STATS(TemplateParameter):
     """Compile-time schedule of sfpu_welfords_two_pass_quasar_test.cpp.
 
