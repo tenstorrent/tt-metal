@@ -12,9 +12,15 @@ from .loss import importance_weight
 from .trajectory import GROUP, TEMPERATURE, VOCAB
 
 
-def upload(array, ids=False):
+def upload(array, ids=False, precise=False):
+    """Put one host array on the mesh, one data-parallel row per trajectory.
+
+    *precise* keeps a tensor in FP32, which the eltwise ops take and return. The behaviour scores are narrow
+    and decide the cutoff: in BF16 a behaviour score of -10.03 rounds to -10 and turns a ratio of 1.03 into 1,
+    and a probability gap of 0.300172 into 0.299156, across the cutoff.
+    """
     mapper = ttml.mesh().axis_mapper("dp", tdim=0)
-    dtype = ttnn.DataType.UINT32 if ids else ttnn.DataType.BFLOAT16
+    dtype = ttnn.DataType.UINT32 if ids else ttnn.DataType.FLOAT32 if precise else ttnn.DataType.BFLOAT16
     layout = ttnn.Layout.ROW_MAJOR if ids else ttnn.Layout.TILE
     x = ttml.autograd.Tensor.from_numpy(
         np.ascontiguousarray(array, np.uint32 if ids else np.float32), layout, dtype, mapper
@@ -52,7 +58,7 @@ def first_logits(raw, batch, positions):
 
 def head(model, hidden, batch, positions, temperature, denominator):
     targets = upload(batch.targets[:, positions], True)
-    old = upload(batch.old[:, None, None, positions])
+    old = upload(batch.old[:, None, None, positions], precise=True)
     weights = upload(batch.weights[:, None, None, positions])
     raw = model.fc(hidden)
     magnitude = first_logits(raw, batch, positions)
@@ -60,49 +66,63 @@ def head(model, hidden, batch, positions, temperature, denominator):
     nll = ttml.parallel.cross_entropy_loss(logits, targets, ttml.ops.ReduceType.NONE)
     width = positions.stop - positions.start
     nll = ttml.ops.reshape.reshape(nll, [1, 1, 1, width])
-    n, behavior = nll.get_value(), old.get_value()
-    lp = ttnn.multiply(n, -1.0)
-    factor = ttml.autograd.create_tensor(importance_weight(lp, behavior, ttnn), requires_grad=False)
+    n = nll.get_value()
+    # cross_entropy_loss narrows its unreduced output to BF16 (ttml ops/distributed/losses.cpp), so the
+    # cutoff and the ratio are taken in FP32 against the FP32 behaviour scores. The weight the device applied
+    # then comes back exactly, instead of the host recomputing a mask the device never used.
+    lp = ttnn.multiply(ttnn.typecast(n, ttnn.DataType.FLOAT32), -1.0)
+    applied = importance_weight(lp, old.get_value(), ttnn)
+    factor = ttml.autograd.create_tensor(ttnn.typecast(applied, ttnn.DataType.BFLOAT16), requires_grad=False)
     # The importance ratio is a constant weight here; its score derivative comes from (fixed - nll).
     fixed = ttml.autograd.create_tensor(n, requires_grad=False)
     one = upload(np.ones_like(batch.mask[:, None, None, positions]))
     gain = factor * weights * (one + (fixed - nll))
     objective = ttml.ops.unary.mean(gain) * (-width / denominator)
-    return objective, nll, magnitude
+    return objective, nll, applied, magnitude
 
 
 def backward(model, batch, *, chunk=128, temperature=TEMPERATURE, denominator=1):
-    """Sum this group's policy gradient into the model, and read its loss and new log probabilities back."""
+    """Sum this group's policy gradient into the model.
+
+    Returns the loss, the new log probabilities, and the importance weight the device applied to every token,
+    which is where an update's rejected and capped token counts come from.
+    """
     ctx = ttml.autograd.AutoContext.get_instance()
     try:
         hidden = body(model, batch)
         _, _, width, dim = hidden.shape()
         if width % chunk:
             raise ValueError("Head chunks must divide the padded length")
-        scores, losses, grads, magnitude = [], [], [], None
+        scores, used, losses, grads, magnitude = [], [], [], [], None
         for i in range(0, width, chunk):
             part = ttnn.slice(hidden.get_value(), [0, 0, i, 0], [1, 1, i + chunk, dim])
             h = ttml.autograd.create_tensor(part, requires_grad=True)
-            loss, nll, first = head(model, h, batch, slice(i, i + chunk), temperature, denominator)
+            loss, nll, applied, first = head(model, h, batch, slice(i, i + chunk), temperature, denominator)
             loss.backward(retain_graph=False)
             grads.append(h.get_grad())
             scores.append(nll.get_value())
+            used.append(applied)
             losses.append(loss.get_value())
             magnitude = first if first is not None else magnitude
             del loss, nll, h
         hidden.set_grad(ttnn.concat(grads, dim=2) if len(grads) > 1 else grads[0])
         hidden.backward(retain_graph=False)
-        values = ttnn.concat(scores, dim=3) if len(scores) > 1 else scores[0]
-        nll = ttml.autograd.create_tensor(values, requires_grad=False)
         composer = ttml.core.distributed.concat_mesh_to_tensor_composer(ctx.get_device(), 0)
-        local = nll.to_numpy(ttnn.DataType.FLOAT32, composer=composer).reshape(GROUP, -1, width)
-        if not np.isfinite(local).all() or not np.array_equal(local, np.broadcast_to(local[:, :1], local.shape)):
-            raise ValueError("Nonfinite NLL or TP replica disagreement")
+
+        def gather(parts, name):
+            value = ttnn.concat(parts, dim=3) if len(parts) > 1 else parts[0]
+            tensor = ttml.autograd.create_tensor(value, requires_grad=False)
+            rows = tensor.to_numpy(ttnn.DataType.FLOAT32, composer=composer).reshape(GROUP, -1, width)
+            if not np.isfinite(rows).all() or not np.array_equal(rows, np.broadcast_to(rows[:, :1], rows.shape)):
+                raise ValueError(f"Nonfinite {name} or TP replica disagreement")
+            return rows[:, 0, :]
+
+        local, applied = gather(scores, "NLL"), gather(used, "importance weight")
         total = losses[0]
         for value in losses[1:]:
             total = ttnn.add(total, value)
         scalar = ttml.autograd.create_tensor(total, requires_grad=False)
         loss = scalar.to_numpy(ttnn.DataType.FLOAT32, composer=composer).mean()
-        return float(loss), -local[:, 0, :].astype(np.float64), magnitude
+        return float(loss), -local.astype(np.float64), applied.astype(np.float64), magnitude
     finally:
         ctx.reset_graph()

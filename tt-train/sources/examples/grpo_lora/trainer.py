@@ -28,7 +28,7 @@ from ttml.models.llama import Llama, LlamaConfig, load_from_safetensors
 from ttml.parallel import TPStrategy
 
 from . import adapters, checkpoint
-from .loss import EPS, SCALE
+from .loss import MAX_RATIO, SCALE
 from .objective import backward
 from .trajectory import GROUP, MAX_NEW, MAX_PROMPT, VOCAB
 
@@ -63,7 +63,7 @@ class Update:
         self.max_groups = max_groups
         self.keys = set()
         self.committed = False
-        self.stats = dict(loss=0.0, targets=0, seconds=0.0, norm=None)
+        self.stats = dict(loss=0.0, targets=0, rejected=0, seconds=0.0, norm=None)
         trainer.synchronize()
         trainer.optimizer.zero_grad()
         trainer.log("backward_start", step=self.step)
@@ -76,19 +76,27 @@ class Update:
             raise ValueError(f"Group sampled by policy {version}, {self.step - version} steps behind")
         self.keys.add(key)
         started = time.monotonic()
-        loss, current, logit_abs = backward(self.trainer.model, group, denominator=SCALE)
+        loss, current, applied, logit_abs = backward(self.trainer.model, group, denominator=SCALE)
         self.trainer.synchronize()
         if not np.isfinite(loss):
             raise ArithmeticError("Nonfinite policy loss")
         mask = group.mask.astype(bool)
         delta = (current - group.old)[mask]
-        clipped = np.abs(np.exp(current[mask]) - np.exp(group.old[mask])) > EPS
+        # The weights the device applied, not a host recomputation of them: a rejected token weighs nothing.
+        weight = applied[mask]
+        rejected = weight == 0.0
+        capped = weight >= MAX_RATIO * (1.0 - 1e-5)  # the cap is reached through a float exponential
+        square = float(np.square(weight).sum())
         seconds = time.monotonic() - started
         metrics = dict(
             length=group.ids.shape[1],
             loss=loss,
             generated=delta.size,
-            clipped=int(clipped.sum()),
+            clipped=int(rejected.sum()),
+            capped=int(capped.sum()),
+            cap_fraction=float(capped.mean()),
+            # Kish's effective sample size of the importance weights, over this group's trained tokens.
+            effective=float(weight.sum() ** 2 / square) if square else 0.0,
             lag=self.step - version,
             trainer_logit_abs=logit_abs,
             mismatch_kl=float((np.expm1(delta.astype(np.float64)) - delta).mean()),
@@ -101,6 +109,7 @@ class Update:
         )
         self.stats["loss"] += loss
         self.stats["targets"] += delta.size
+        self.stats["rejected"] += int(rejected.sum())
         self.stats["seconds"] += seconds
         self.trainer.log("group", step=self.step, key=key, **metrics)
         return dict(metrics, current=current)
@@ -118,6 +127,7 @@ class Update:
             groups=len(self.keys),
             loss=self.stats["loss"],
             targets=self.stats["targets"],
+            rejected=self.stats["rejected"],
             seconds=self.stats["seconds"],
         )
         started = time.monotonic()
