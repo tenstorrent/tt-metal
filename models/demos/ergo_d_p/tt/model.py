@@ -97,7 +97,6 @@ class ErgoModel:
         self.mesh_device = mesh_device
         self.config = config
         self.ccl = ccl_manager
-        self.ring = ccl_manager.topology == ttnn.Topology.Ring
         self.mesh_config = MeshConfig(mesh_device.shape, tp=mesh_device.shape[1])
         self.seq_len_per_chip = chunk_size // self.mesh_config.sp
         # Before any forward: trace capture must not allocate.
@@ -211,6 +210,8 @@ class ErgoModel:
             ready, done = (ttnn.create_global_semaphore(mesh_device, cores, 0) for _ in range(2))
             slot = self._slot(self.moes[0], 0)
             links = {"ready_semaphore": ready, "done_semaphore": done, "num_links": MOVE_LINKS}
+            topology = ttnn.get_usable_topology(slot[0], ccl_manager.topology, self.mesh_config.sp_axis)
+            self.ring = topology == ttnn.Topology.Ring
             if self.spare_slots:
                 self.copy_list = ttnn.from_torch(
                     self._copy_list([]),
@@ -224,7 +225,7 @@ class ErgoModel:
                     ttnn.experimental.deepseek_prefill.copy_expert_slots,
                     self.copy_list,
                     slot,
-                    topology=ccl_manager.topology,
+                    topology=topology,
                     **links,
                 )
             else:
