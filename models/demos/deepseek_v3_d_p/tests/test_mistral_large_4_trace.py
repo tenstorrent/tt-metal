@@ -363,11 +363,7 @@ def _run_layer(mesh_device, device_params, layer: int, chunks: int, cache) -> Me
             ttnn.deallocate(injected)
         if is_moe:
             experts[chunk_rows] = moe_routing(
-                block.ffn,
-                block.ffn._block(CHUNK),
-                CHUNK,
-                top_k=CONFIG.num_experts_per_tok,
-                num_experts=CONFIG.n_routed_experts,
+                block.ffn, block.ffn._block(CHUNK), CHUNK, top_k=CONFIG.num_experts_per_tok
             )
         output[chunk_rows] = sp_tp_rows(mesh_device, out, SP_AXIS, CHUNK).float()
         ttnn.deallocate(out)

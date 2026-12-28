@@ -29,6 +29,7 @@ from pathlib import Path
 from loguru import logger
 
 from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import GLM54Config, glm_5_4_hf_config
+from models.demos.deepseek_v3_d_p.tt.moe_block.expert_placement import balanced_expert_chips
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_3 import GLM53Adapter
 from models.demos.deepseek_v3_d_p.tt.runners.kv_caches import MlaKvCaches
 
@@ -104,6 +105,13 @@ class GLM54Adapter(GLM53Adapter):
         if self._release_path:
             return self._checkpoint.nonrouted_weights(layer_idx)
         return super().moe_block_nonrouted_weights(layer_idx, hf_config)
+
+    def moe_block_expert_chips(self, layer_idx: int, sp: int, tp: int):
+        """The balanced placement (opt-in) was fitted for the released weights on an 8x4 stage; anything else keeps the
+        cache's placement, and so does the MTP layer."""
+        if not self._release_path or (sp, tp) != (8, 4):
+            return None
+        return balanced_expert_chips(Path(__file__).with_name("glm_5_4_expert_chips.txt"), layer_idx)
 
     def load_hf_config(self):
         max_seq = int(os.environ.get("PREFILL_MAX_SEQ_LEN", 8192))

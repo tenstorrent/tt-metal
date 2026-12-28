@@ -209,6 +209,11 @@ class PrefillModelAdapter(ABC):
         cache_path; None: the caller must give it."""
         return None
 
+    def moe_block_expert_chips(self, layer_idx: int, sp: int, tp: int) -> Optional[list[int]]:
+        """The MoE block chip (SP row * tp + TP column) of each checkpoint expert of a layer, the same number on every
+        chip; None: the TtMoe cache's own placement."""
+        return None
+
     def fabric_payload_size(self) -> int:
         """The fabric packet payload the mesh is opened with. It is fixed at mesh open, before the model is
         built, so a model whose ops need more room than ``model_config.FABRIC_PAYLOAD_SIZE`` returns it here."""

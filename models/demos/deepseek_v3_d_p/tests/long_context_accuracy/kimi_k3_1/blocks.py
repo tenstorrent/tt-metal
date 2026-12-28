@@ -64,7 +64,6 @@ def sp_tp_rows(mesh, tensor, sp_axis: int, rows: int) -> torch.Tensor:
 
 
 MOE_TOP_K = KimiK31Config.NUM_EXPERTS_PER_TOKEN  # 16
-MOE_NUM_EXPERTS = KimiK31Config.NUM_ROUTED_EXPERTS  # 896
 
 
 def owner_positions(
@@ -82,16 +81,14 @@ def owner_positions(
     return owned[keep], sp_row * rows_per_sp_row + pos[keep]
 
 
-def moe_routing(ffn, block, rows: int, *, top_k: int = MOE_TOP_K, num_experts: int = MOE_NUM_EXPERTS) -> torch.Tensor:
+def moe_routing(ffn, block, rows: int, *, top_k: int = MOE_TOP_K) -> torch.Tensor:
     """The routing of the MoE block's last call as checkpoint expert ids ``[rows, top_k]`` int64 in the chunk's token
-    order (``top_k`` and ``num_experts`` default to K3.1's 16 of 896).
+    order (``top_k`` defaults to K3.1's 16).
 
     ``block.last_head.routing_rows`` holds, on each chip, its owner rows: per token top_k expert ids (block order) then
     top_k bf16 weights as uint16 words (``router_common.hpp routing_rows``). The chip at SP row r, TP column p
     (``shard_grid``) is the block's chip (r, p); ``owner_positions`` places its owner rows in the chunk. Block expert b
-    is checkpoint expert ``block_order_perm[b]``."""
-    from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import block_order_perm
-
+    is checkpoint expert ``ffn.expert_order[b]``."""
     mesh = ffn.mesh
     R, C = tuple(mesh.shape)
     sp_axis = ffn.options.sp_axis
@@ -106,8 +103,7 @@ def moe_routing(ffn, block, rows: int, *, top_k: int = MOE_TOP_K, num_experts: i
             )
             words[pos] = (shard.to(torch.int64).reshape(-1, 2 * top_k) & 0xFFFF)[owned]
     assert (words[:rows] >= 0).all(), "a chunk row no chip's routing rows hold"
-    perm = block_order_perm(mesh, num_experts // (R * C), sp_axis)
-    return perm[words[:rows, :top_k]]
+    return ffn.expert_order[words[:rows, :top_k]]
 
 
 class KimiK31MoeBlock:

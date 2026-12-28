@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Callable
 
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_1_config import KimiK31Config
+from models.demos.deepseek_v3_d_p.tt.moe_block.expert_placement import balanced_expert_chips
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.kimi_k3 import KimiK3Adapter
 
 
@@ -82,6 +83,12 @@ class KimiK31Adapter(KimiK3Adapter):
     def moe_block_routed_cache(self, mesh_shape: tuple, sp_axis: int = 0):
         """None: K3.1's callers give its TtMoe cache as cache_path."""
         return None
+
+    def moe_block_expert_chips(self, layer_idx: int, sp: int, tp: int):
+        """The balanced placement (opt-in) was fitted for a 4x4 stage; any other keeps the cache's placement."""
+        if (sp, tp) != (4, 4):
+            return None
+        return balanced_expert_chips(Path(__file__).with_name("kimi_k3_1_expert_chips.txt"), layer_idx)
 
     dflash_model_default = ""
     # Latent golden [5, 8192, 576] fp32 built from the CI trace's real attn_res taps (vllm-d06690a4-10240tok,
