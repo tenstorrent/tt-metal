@@ -1,4 +1,4 @@
-Current item — measure HTTP speed across all requested prompt lengths | 2026-12-27T23:10:29Z | Next — physical context sweep | B1 32768 DRAM 63.02%
+Current item — measure 16 near-limit requests and prepare Tau3 FP32 replay | 2026-12-28T00:09:07Z | Next — physical context sweep | B1 32768 DRAM 63.02%
 
 ## Release gates
 
@@ -8,8 +8,8 @@ Qualification in progress on 6b99aafd2d2. Results from earlier commits are devel
 |---|---|---|---|---|
 | API parameter suite | 22/22 | 22/22, 388.93 s | Met | 6b99aafd2d2 |
 | DRAM, B1 at 32768 | ≥50% | 69.41% real prefix, 4.5102 ms | Met in trial, full sweep pending | a92c409a7b6 |
-| Served decode, 128 in / 128 out, 1 user | ≥174 tokens/s | 188.805 tokens/s | Met in validation, full sweep pending | 6b99aafd2d2 |
-| Served first token, same point | ≤56 ms | 56.00305 ms | Missed in validation, full sweep pending | 6b99aafd2d2 |
+| Served decode, 128 in / 128 out, 1 user | ≥174 tokens/s | 190.015 tokens/s | Met in sweep | 6b99aafd2d2 |
+| Served first token, same point | ≤56 ms | 48.92882 ms | Met in sweep | 6b99aafd2d2 |
 | GPQA Diamond | ≥159/198 | 161/198, 81.31% | Met | 6b99aafd2d2 |
 | SWE-bench Pro V1 | ≥13/30 | 14/30, 46.67% audited | Met | 6b99aafd2d2 |
 | Terminal-Bench 2.1 | ≥3/10 | 5/10, 50% | Met | 6b99aafd2d2 |
@@ -797,3 +797,12 @@ These estimates include reserve for slower trajectories. See [evaluation plannin
 
 * 6b99aafd2d2 20261227-201650, 8674.75 s (2.410 h). **5/10 met**, 50% (Wilson 95% 23.66–76.34%). Card 85.3%, 35.3 points above this estimate and outside the interval. Single worker to maximize time to complete each task, mini-swe-agent 2.4.6, no Claude Code 2.1.332. Fixed subset, trial count, agent, time limits, harness details, local resources and verifier conditions limit comparability. Medium 5/8, hard 0/2. Five agents reached the deadline including one solved task. The previous four-worker trials reached seven deadlines and the same score. Both the execution environment and sampling affect these outcomes. [Per-task findings and grading](evals/README.md). Largest-eigenval missed two speedup tests by less than one percent. Other misses comprised incorrect predictions, two missing artifacts and mismatches in the backward pass.
 * [Serving details](measurements/6b99aafd2d2-terminal.md). Wall 8314.22 s, TTFT 951.12 ms, 146.093 tokens/s active user, 146.092 active total, host sampling 0/847850. Client 839379 tokens or 100.957 tokens/s wall. Server 847847 or 101.976 tokens/s wall. The 8468 difference came from calls disconnected on tasks 4, 6, 8. DRAM 66.087% on 847850 dispatched rows including asynchronous tails. No preemptions. Single-threaded harness and verification left 2104.187 s outside prefill and decode.
+
+#### Tau3 and fixed-history controls
+
+* Report-only 6b99aafd2d2, 20261227-224132. 1726.36 s (.480 h), 1368.37 s measured suite. Server shut down successfully, but job exit 1 and the 20-task score is **incomplete**. Both speakers use this same Cascade checkpoint with default thinking. 11 positive and eight negative rewards, one missing. Conditional on returned rewards 57.89% (11/19, Wilson 95% 36.28–76.86%). Binary range 55–60% over 20 tasks. Treating the incomplete task conservatively as zero gives 55% (Wilson 34.21–74.18%). Neither is a complete 20-reward run. Card 72.9%, simulator unspecified. [Audit](evals/README.md) eb1dce6b718. Generated 392636, TTFT 279.675 ms, 59.411 active tokens/s per user, 321.846 active total, 286.937 wall total, 0/87757 host steps. All 976 same-speaker continuations hit the eligible aligned prefix.
+* Retail 11 (index 6) received only EOS on the agent call at JSONL record 131. All three stock retries replayed identical input and output IDs under the same seed. The simulator requires nonempty content or a tool call. Two other tasks reached conversation step limits, repeating closing remarks across successive turns. Two malformed simulated-user calls used undeclared tools. Estimate .10 h for fixture extraction, script and checks, 2.4 h CPU, .15 h device. Replay every generated ID at 115 and 131 (nonempty control and empty agent), 521, 551, 572 (tool anomalies with control), 700, 707, 759, 872 and 899 (repeated replies by both speakers). Verify the original prompt IDs and output IDs. Recreate the observed prefix length in a second adapter replay and compare all logits. Run these diagnostics after the held-out speed measurements, preserve all original outcomes.
+
+#### Full HTTP sweep
+
+* 20261227-231030. Paused only this run's background CPU trajectory at 23:10:28 UTC. Five new 128/128 requests after warmup, first-token times 49.805, 48.550, 49.400, 48.480 and 48.410 ms. Pooled 190.015 tokens/s and mean 48.92882 ms. Both meet the explicit limits. Keep the earlier concurrent validation point above for comparison. The 16-request near-limit wave is still in progress.
