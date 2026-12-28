@@ -53,14 +53,16 @@ For a quick checkpoint-free check, run `mistral_5_flash/layers/test_layer.py::te
 It compares serial users on two dense GDP layers with interleaved users across a three-plane boundary.
 For exact replay, run `test_prefill_chunk_traced_vs_eager.py::test_traced_matches_eager -k mistral_5_flash`.
 F1 covers slot reuse. F4 mixes a new user with three lanes that span the dispatch switch.
-In `mistral_5_flash/layers/test_trace.py`, `test_f1_tail_dispatch` reuses a 1M-token history for
-both transports, the rotated boundary, short tails and slot recycling.
+Select `F1-interleaved` for the first one-token continuation after five full traces.
+Select `F1-dispatch` to reuse a 1M-token history for both transports, the rotated
+boundary, short tails and slot recycling. The plain `F1` and `F4` cases use four layers.
 For the rank-zero packed tail, point `M5_REAL_REPLAY` at a recording of four or
-more full chunks and select `test_packed_tail`. Both the full fallback and the shorter replay
+more full chunks and select `F4-tail`. Both the full fallback and the shorter replay
 must match all 59 output and state digests of a full-loop control with the same MoE grouping.
 At one or three live chunks the shorter replay cannot group pairs, so BF16 accumulation
 order differs. The shared MoE prefix test compares those groupings with PCC ≥ 0.999
-and NRMSE ≤ 0.01. Timings use the unmodified production traces.
+and NRMSE ≤ 0.01. The correctness test also verifies stable allocation across repeated
+replays. Use the performance suite to time production traces.
 Use the same selector for a failed case and reuse its input records. Reserve
 the full [local checks](README.md#local-checks) for qualification.
 

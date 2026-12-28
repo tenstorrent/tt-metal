@@ -6,15 +6,12 @@
 import hashlib
 import json
 import os
-import statistics
-import time
 from collections import Counter
 from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import pytest
 import torch
 
 import ttnn
@@ -29,7 +26,7 @@ from models.demos.deepseek_v3_d_p.tests.prefill_cases.execution import (
     metadata_msg,
     traced_norm_resources,
 )
-from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_5_flash import NAME, flash_stage_mesh
+from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_5_flash import NAME
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import CHUNK, DEPTH, SPARSE_DISPATCH_FROM
 from models.demos.deepseek_v3_d_p.tt.runners.input_prep import _upload_ids
 
@@ -139,11 +136,8 @@ def _check_endpoints(rt):
     assert last.isfinite().all() and last.argmax().item() == logits[-1].argmax().item()
 
 
-@flash_stage_mesh(trace_region_size=256 << 20)
-@pytest.mark.timeout(3600)
-def test_f1_tail_dispatch(mesh_device, device_params, monkeypatch, expect_error):
-    """Compare the short dispatch replay with eager on the same prefix, including a recycled slot."""
-    mesh = mesh_device
+def _dispatch_tail(mesh, monkeypatch, check, expect_error):
+    """Compare eager and dispatch replay on the same prefix, including a recycled slot."""
     generator = torch.Generator().manual_seed(9821)
     with resident_stack(mesh, monkeypatch, users=2) as (rt, state, read_state):
         meta = metadata_msg(mesh, (0, 0, CHUNK))
@@ -182,12 +176,11 @@ def test_f1_tail_dispatch(mesh_device, device_params, monkeypatch, expect_error)
                 assert replay.call_count == int(start >= SPARSE_DISPATCH_FROM)
                 assert state.live_prefixes == {0: end, 1: end}
                 assert mesh.num_program_cache_entries() == programs
-                torch.testing.assert_close(read(result), expected, rtol=0, atol=0)
+                check(f"F1 at {start}:{end}", expected, read(result))
                 for layer in rt.model.layers:
                     a, b = (read_state(layer.layer, slot, end, start=start) for slot in (0, 1))
-                    torch.testing.assert_close(a, b, rtol=0, atol=0)
+                    check(f"F1 at {start}:{end} L{layer.layer}", a, b)
                 del result
-                print(f"Flash F1 start={start} end={end} dispatch={replay.called}", flush=True)
         # The forced, fixed-ID transport control can compile a program the
         # serving path never needs. Finish every replay before calling it.
         rt.release_captures()
@@ -247,9 +240,16 @@ def _trace_schedule(width, before):
         yield slots, start, tail, 4
 
 
-def trace_replay(mesh, request, width, check):
-    """Trace full and partial forwards against disjoint eager slots, including a shorter prompt after reuse."""
+def trace_replay(mesh, request, scenario, check):
+    """Execute a shared exact-replay case using the Flash stage and its native three-plane boundary."""
     monkeypatch = request.getfixturevalue("monkeypatch")
+    if scenario == "F1-dispatch":
+        return _dispatch_tail(mesh, monkeypatch, check, request.getfixturevalue("expect_error"))
+    if scenario == "F1-interleaved":
+        return _mixed(mesh, monkeypatch, check)
+    if scenario == "F4-tail":
+        return _packed_tail(mesh, monkeypatch, check)
+    width = scenario
     rng = torch.Generator().manual_seed(37880 + width)
     before = SPARSE_DISPATCH_FROM - CHUNK
     lengths = {}
@@ -349,40 +349,28 @@ def _mixed_inputs(mesh):
     return queued
 
 
-def _mixed_prefills(rt, state, queued):
-    claimed = rt.claim_persistent_input()
-    assert claimed is not None
-    rt.capture_trace(state)
-    for i, (c, ids, meta) in enumerate(queued):
-        ttnn.copy(ids, claimed)
-        rt.stage_metadata(meta)
-        print(f"Flash mixed forward {i} {c}", flush=True)
-        out = rt.prefill_chunk(
-            claimed,
-            state,
-            slot_id=c.slot_id,
-            actual_start=c.actual_start,
-            actual_end=c.actual_end,
-            metadata_msg=meta,
-        )
-        yield i, c, out
-
-
-@flash_stage_mesh(trace_region_size=256 << 20)
-@pytest.mark.timeout(1800)
-def test_mixed_first_continuation(mesh_device, device_params, monkeypatch):
-    """Isolate the first one-token return after five full traces without sockets or acknowledgments."""
-    mesh = mesh_device
+def _mixed(mesh, monkeypatch, check):
+    """Queue the first one-token return after five full traces without a readback between them."""
     queued = _mixed_inputs(mesh)
     with resident_stack(mesh, monkeypatch, users=16) as (rt, state, read_state):
-        pending = {}
-        lengths = {}
-        for i, c, out in _mixed_prefills(rt, state, queued):
+        claimed = rt.claim_persistent_input()
+        assert claimed is not None
+        rt.capture_trace(state)
+        lengths, pending = {}, {}
+        for i, (c, ids, meta) in enumerate(queued):
+            ttnn.copy(ids, claimed)
+            rt.stage_metadata(meta)
+            out = rt.prefill_chunk(
+                claimed,
+                state,
+                slot_id=c.slot_id,
+                actual_start=c.actual_start,
+                actual_end=c.actual_end,
+                metadata_msg=meta,
+            )
             lengths[c.slot_id] = c.actual_end
-            # No intervening readback on the full -> one-token transition.
             if i in (16, len(queued) - 1):
                 pending[i] = read(out)
-                print(f"Flash mixed retired through {i} {c}", flush=True)
         assert len(lengths) == 16
 
         def snapshot():
@@ -398,22 +386,17 @@ def test_mixed_first_continuation(mesh_device, device_params, monkeypatch):
         for i, (c, ids, _) in enumerate(queued):
             expected = rt._run(ids, state, [c], None, None)
             if i in pending:
-                torch.testing.assert_close(pending[i], read(expected), rtol=0, atol=0)
-        torch.testing.assert_close(actual, snapshot(), rtol=0, atol=0)
+                check(f"F1 interleaved forward {i}", read(expected), pending[i])
+        check("F1 interleaved state", snapshot(), actual)
 
 
 def _digest(tensor):
-    return hashlib.sha256(tensor.contiguous().view(torch.uint8).numpy()).hexdigest()
+    # Keep a small byte tensor per field for the shared exact comparison.
+    return torch.tensor(list(hashlib.sha256(tensor.contiguous().view(torch.uint8).numpy()).digest()), dtype=torch.uint8)
 
 
-@flash_stage_mesh(trace_region_size=256 << 20)
-@pytest.mark.timeout(2700)
-@pytest.mark.skipif(
-    not (os.getenv("M5_CHECKPOINT") and os.getenv("M5_REAL_REPLAY")), reason="requires M5_CHECKPOINT and M5_REAL_REPLAY"
-)
-def test_packed_tail(mesh_device, device_params, monkeypatch):
-    """Check every live state field before timing. Each pass resets the same slot at position zero."""
-    mesh = mesh_device
+def _packed_tail(mesh, monkeypatch, check):
+    """Match live residuals and all layer states against the corresponding full-loop control."""
     slot = 3
     manifest = json.loads((Path(os.environ["M5_REAL_REPLAY"]) / "manifest.json").read_text())
     check_checkpoint(Path(os.environ["M5_CHECKPOINT"]), manifest["inputs"])
@@ -466,29 +449,18 @@ def test_packed_tail(mesh_device, device_params, monkeypatch):
 
         def replay(live, bounded):
             chunks, x, msg = requests[live]
-            # The normal runtime falls back to the full capture if a prefix cannot fit.
-            # Force this choice without changing the program, input, slot or memory placement.
-            with monkeypatch.context() as trial:
-                trial.setattr(rt, "_controllers_by_real_count", choices if bounded else {})
-                ttnn.synchronize_device(mesh)
-                start = time.perf_counter()
+            with patch.object(rt, "_controllers_by_real_count", choices if bounded else {}):
                 ttnn.copy(x, received)
-                out = rt.prefill_forward(received, state, chunks, metadata_msg=msg)
-                ttnn.synchronize_device(mesh)
-                return out, (time.perf_counter() - start) * 1000
+                return rt.prefill_forward(received, state, chunks, metadata_msg=msg)
 
         for live in requests:
-            assert snapshot(live, replay(live, False)[0]) == full[live]
-            assert snapshot(live, replay(live, True)[0]) == prefix[live]
+            check(f"F4 full {live}", full[live], snapshot(live, replay(live, False)))
+            check(f"F4 prefix {live}", prefix[live], snapshot(live, replay(live, True)))
 
+        # Retain the steady-state allocation check. Queue replays without host timing or per-call barriers.
         before = allocation(mesh)
-        samples = {n: {"full": [], "prefix": []} for n in requests}
         for i in range(9):
             for live in requests if i % 2 == 0 else reversed(requests):
-                for bounded in (bool(i % 2), not bool(i % 2)):
-                    _, elapsed = replay(live, bounded)
-                    samples[live]["prefix" if bounded else "full"].append(elapsed)
+                replay(live, bool(i % 2))
+                replay(live, not bool(i % 2))
         assert before == allocation(mesh)
-        for live, times in samples.items():
-            saved = statistics.median(times["full"]) - statistics.median(times["prefix"])
-            print("Flash packed tail " + json.dumps(dict(live=live, matches=59, saved_ms=saved, samples_ms=times)))
