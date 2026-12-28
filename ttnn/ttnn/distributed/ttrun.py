@@ -530,6 +530,7 @@ def resolve_rank_cpu_binding(
     rank_cpu_exclude: Optional[str],
     mpi_args: Optional[List[str]],
     new_mode: bool,
+    open_mpi_version: Optional[tuple[int, int]] = None,
 ) -> Optional[RankCpuBinding]:
     """The binding mode for this run, checked before Phase 1 so a run that cannot be bound is caught early.
 
@@ -539,13 +540,23 @@ def resolve_rank_cpu_binding(
     its device's own block of CPUs. With ``auto`` or ``cores``, a setting that would undo the binding is a warning
     (the run goes on as ``none``) or an error. ``--rank-binding`` runs have no Phase 1 to write each rank's cores,
     so only an explicit ``none`` applies there; unset, they keep the binding their ``--mpi-args`` give.
+
+    Open MPI 4.x ignores ``--bind-to none`` when given a rankfile and pins each rank to its slot's one core, so on
+    4.x the default is ``auto``, which gives each rank a share of cores instead.
     """
     if not new_mode:
         if rank_cpu_binding == "cores" or rank_cpu_exclude:
             option = "--rank-cpu-binding cores" if rank_cpu_binding == "cores" else "--rank-cpu-exclude"
             raise click.UsageError(f"{option} needs --mesh-graph-descriptor: Phase 1 writes each rank's cores")
         return "none" if rank_cpu_binding == "none" else None
-    binding = rank_cpu_binding or "none"
+    binding = rank_cpu_binding
+    if binding is None:
+        binding = "auto" if open_mpi_version is not None and open_mpi_version < (5, 0) else "none"
+        if binding == "auto":
+            logger.info(
+                f"{TT_RUN_PREFIX} Open MPI {open_mpi_version[0]}.{open_mpi_version[1]} cannot run ranks unbound with "
+                "a rankfile; binding each rank to its own cores (--rank-cpu-binding auto)"
+            )
     if binding == "none":
         if rank_cpu_exclude:
             raise click.UsageError("--rank-cpu-exclude needs --rank-cpu-binding auto or cores")
@@ -3598,7 +3609,8 @@ def new_mode_flow(
     "threads already keep to their own device's CPUs, and binding slows each rank's host-side startup work, which "
     "spreads out when ranks reach the fabric handshake. Binding cannot apply when a host has too few cores per rank, "
     "--mpi-args overrides it (--bind-to, --oversubscribe, --map-by, ...), or TT_METAL_NUMA_BASED_AFFINITY=1. "
-    "none (default): leave ranks unbound. auto: bind when it can, else warn and leave ranks unbound. cores: bind, "
+    "none (default): leave ranks unbound; on Open MPI 4.x, which ignores --bind-to none with a rankfile, the "
+    "default is auto. auto: bind when it can, else warn and leave ranks unbound. cores: bind, "
     "else fail. --rank-binding runs keep whatever binding their --mpi-args give unless none is passed.",
 )
 @click.option(
@@ -3717,7 +3729,16 @@ def main(
                 "or --mock-cluster-rank-binding."
             )
     rank_cpu_binding = resolve_rank_cpu_binding(
-        rank_cpu_binding, rank_cpu_exclude, mpi_args, new_mode=uses_mesh_graph_inputs
+        rank_cpu_binding,
+        rank_cpu_exclude,
+        mpi_args,
+        new_mode=uses_mesh_graph_inputs,
+        # A dry run starts no process, the version probe included, so it shows the Open MPI 5 default.
+        open_mpi_version=(
+            _get_openmpi_runtime_version(get_mpi_launcher())
+            if uses_mesh_graph_inputs and rank_cpu_binding is None and not dry_run
+            else None
+        ),
     )
 
     # Legacy mode: use --rank-binding or --rank-bindings-mapping

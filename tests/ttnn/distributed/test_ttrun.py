@@ -722,6 +722,21 @@ class TestRankCpuBinding:
         assert fake_logger.warning.called is warns
 
     @pytest.mark.parametrize(
+        "binding, version, expected",
+        [
+            (None, (4, 1), "auto"),
+            (None, (5, 0), "none"),
+            (None, None, "none"),
+            ("none", (4, 1), "none"),
+        ],
+        ids=["ompi4_binds_by_default", "ompi5_unbound", "unknown_unbound", "ompi4_opted_out"],
+    )
+    def test_resolve_binding_open_mpi_version(self, monkeypatch, binding, version, expected):
+        """Open MPI 4.x ignores --bind-to none with a rankfile and pins each rank to one core: it defaults to auto."""
+        monkeypatch.setenv("TT_METAL_NUMA_BASED_AFFINITY", "")
+        assert ttrun_module.resolve_rank_cpu_binding(binding, None, [], True, open_mpi_version=version) == expected
+
+    @pytest.mark.parametrize(
         "binding, exclude, new_mode, mpi_args, numa, message",
         [
             ("cores", None, False, [], "", "needs --mesh-graph-descriptor"),
