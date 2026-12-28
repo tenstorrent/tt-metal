@@ -10,6 +10,8 @@ from safetensors.torch import save_file
 
 from models.demos.common.prefill.runners import prefill_producer as producer
 from models.demos.common.prefill.runners.prefill_producer import _decode_kv_chunk
+from models.demos.deepseek_v3_d_p.tests.sparse_mla.synthetic_folds import save_synthetic_folds
+from models.demos.deepseek_v3_d_p.utils.kv_folds import INDEX_KEY_DIM, IndexerKeyFold
 
 
 @pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.bfloat16], ids=["fp8_e4m3", "bfloat16"])
@@ -211,3 +213,82 @@ def test_pcc_window_rejects_golden_len_cap_on_windowed_golden(tmp_path, pcc_wind
     pcc_window_env.setenv("PREFILL_PCC_GOLDEN_LEN", "56320")
     with expect_error(ValueError, "PREFILL_PCC_GOLDEN_LEN caps the compare"):
         producer._resolve_pcc_window(trace, 256000, 32)
+
+
+def _bfp4_page(values):
+    """The BFP4 tiles of ``values`` [32, 128], already on their group's grid: a face row shares its largest exponent,
+    two codes a byte, the first in the low nibble."""
+    faces = values.reshape(2, 16, 4, 2, 16).permute(2, 0, 3, 1, 4).reshape(4, 64, 16)
+    exponent = torch.frexp(faces.abs().amax(-1)).exponent - 1
+    codes = (faces.abs() / torch.exp2(exponent - 2.0)[..., None]).to(torch.uint8) | ((faces < 0).to(torch.uint8) << 3)
+    pairs = codes.reshape(4, 512, 2)
+    packed = pairs[..., 0] | (pairs[..., 1] << 4)
+    return torch.cat(((exponent + 127).to(torch.uint8), packed), dim=1).numpy().tobytes()
+
+
+@pytest.fixture
+def folded_index_slot(tmp_path, monkeypatch):
+    """A one-layer MLA slot with BFP4 index pages of folded keys, some past the clamp. ``check(stored)`` scores a cache
+    that holds ``stored`` [64, 128]; ``check.stored`` is the right one."""
+    rows, kv_lora, rope = 64, 8, 4
+    generator = torch.Generator().manual_seed(13)
+    kvpe = torch.randn(rows, kv_lora + rope, generator=generator).to(torch.bfloat16)
+    keys = torch.randn(rows, INDEX_KEY_DIM, generator=generator)
+    keys[::5] *= 8
+    (tmp_path / "metadata.json").write_text(json.dumps({"n_prompt_tokens": rows}))
+    for folder, name, tensor in (
+        ("kv_cache/layer_0", "kv_post_transform_layer_0", kvpe),
+        ("indexer/indexer_k_layer_0", "indexer_k_layer_0", keys),
+    ):
+        path = tmp_path / f"{folder}.safetensors"
+        path.parent.mkdir()
+        save_file({name: tensor}, path)
+    folds = tmp_path / "folds.safetensors"
+    save_synthetic_folds(folds, torch.zeros(INDEX_KEY_DIM), layer=0)
+
+    adapter = SimpleNamespace(
+        name="sparse_mla",
+        model_config=SimpleNamespace(KV_LORA_RANK=kv_lora, QK_ROPE_HEAD_DIM=rope, INDEX_HEAD_DIM=INDEX_KEY_DIM),
+        kv_pe_interleave=False,
+        cache_kind=lambda config: "index",
+        load_hf_config=SimpleNamespace,
+    )
+    table = SimpleNamespace(
+        num_configs=lambda: 2,
+        config_name=str,
+        config=lambda index: SimpleNamespace(num_layers=1, chunk_size_bytes=len(_bfp4_page(torch.zeros(32, 128)))),
+        lookup=lambda layer, position, slot, config_id=0: SimpleNamespace(device_group_index=0),
+        get_device_group=lambda index: SimpleNamespace(fabric_node_ids=[SimpleNamespace(mesh_id=0, chip_id=0)]),
+    )
+    monkeypatch.setattr(producer, "ADAPTER", adapter)
+    monkeypatch.setattr(producer, "NUM_LAYERS", 1)
+    monkeypatch.setattr(producer, "MTP_LEVELS", 0)
+    monkeypatch.setenv("PREFILL_KV_FOLDS", str(folds))
+    for name in ("PREFILL_PCC_GOLDEN_LEN", "PREFILL_DUMP_KV_DIR"):
+        monkeypatch.delenv(name, raising=False)
+
+    def check(stored):
+        def read_chunks(table, device_map, config_id, layer, slot_id, positions, local_host=None):
+            if config_id == 0:
+                return [kvpe[p : p + 32].contiguous().view(torch.uint8).numpy().tobytes() for p in positions]
+            return [_bfp4_page(stored[p : p + 32]) for p in positions]
+
+        monkeypatch.setattr(producer, "_read_chunks", read_chunks)
+        return producer._read_slot_kv_and_check_pcc_mla(table, {(0, 0): 0}, 0, rows, tmp_path)
+
+    check.stored = IndexerKeyFold.load(folds, 0).stored_keys(keys)
+    return check
+
+
+def test_folded_index_keys_are_scored_in_the_caches_basis(folded_index_slot, monkeypatch):
+    assert folded_index_slot.stored.abs().max() == 7
+    assert folded_index_slot(folded_index_slot.stored)["index"] == pytest.approx(1.0, abs=1e-6)
+    monkeypatch.delenv("PREFILL_KV_FOLDS")
+    assert folded_index_slot(folded_index_slot.stored)["index"] < 0.9
+
+
+def test_a_folded_index_key_must_end_in_exactly_one(folded_index_slot, expect_error):
+    # Beside an 8 the 1 is lost.
+    folded_index_slot.stored[40, -16:] = torch.tensor([8.0] + [0.0] * 15)
+    with expect_error(AssertionError, "1 folded index keys do not end in exactly 1"):
+        folded_index_slot(folded_index_slot.stored)
