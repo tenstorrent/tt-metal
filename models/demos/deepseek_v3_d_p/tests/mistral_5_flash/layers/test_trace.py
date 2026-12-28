@@ -18,19 +18,14 @@ import pytest
 import torch
 
 import ttnn
-from models.demos.common.prefill.prefill_chunk import EMPTY_CHUNK, PrefillChunk, forward_metadata_words
+from models.demos.common.prefill.prefill_chunk import EMPTY_CHUNK, PrefillChunk, forward_metadata_words, pad_chunks
+from models.demos.common.prefill.tests.producer_inputs import STAGE_LENGTHS, boundary_forwards, input_row, stage_wire
 from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.golden import check_checkpoint
 from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.model import NemoChonkReference
 from models.demos.deepseek_v3_d_p.tests.kimi_k3.test_k3_prefill_multiuser import _metadata_msg
 from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.dsa_data import check_dispatch_boundaries
 from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.mesh import allocation, read, resident_stack
-from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.producer_inputs import (
-    STAGE_LENGTHS,
-    boundary_requests,
-    input_row,
-    prompt_forwards,
-)
-from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_5_flash import flash_stage_mesh
+from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_5_flash import NAME, flash_stage_mesh
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import CHUNK, DEPTH, SPARSE_DISPATCH_FROM
 from models.demos.deepseek_v3_d_p.tt.runners.input_prep import _upload_ids
 
@@ -369,7 +364,8 @@ def test_packed_trace(mesh_device, device_params, monkeypatch):
 
 
 def _mixed_inputs(mesh):
-    batches = boundary_requests(1, STAGE_LENGTHS)
+    with stage_wire(NAME, 1, len(STAGE_LENGTHS)) as wire:
+        batches = boundary_forwards(wire, STAGE_LENGTHS, os.getenv("PREFILL_PRODUCER_SLOT_TRACES"))
     # Allocate before capture. Use the same stable receive buffer and stage
     # metadata ahead of each prefill, as in the common request loop. The pad
     # word is UINT32_MAX on the wire, not token zero.
@@ -462,7 +458,10 @@ def test_packed_tail(mesh_device, device_params, monkeypatch):
         # Allocate every source before capture. The socket, trace output and cache addresses are shared.
         requests = {}
         for live in range(1, 5):
-            ((chunks, rows),) = prompt_forwards(manifest["tokens"][: live * CHUNK], slot, 4)
+            chunks = pad_chunks([PrefillChunk(slot, i * CHUNK, (i + 1) * CHUNK) for i in range(live)], 4)
+            rows = [
+                manifest["tokens"][c.actual_start : c.actual_end] if not c.is_empty else input_row([]) for c in chunks
+            ]
             x = rt.make_forward_input(rows, [c.actual_start for c in chunks])
             msg = _metadata_msg(mesh, forward_metadata_words(chunks, 4))
             requests[live] = (chunks, x, msg)

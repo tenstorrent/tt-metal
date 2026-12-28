@@ -10,6 +10,8 @@ from types import SimpleNamespace
 import pytest
 
 from models.demos.common.prefill.runners import model_descriptor
+from models.demos.common.prefill.tests.producer_inputs import check_worker_descriptor, configure_producer
+from models.demos.deepseek_v3_d_p.tests.prefill_cases import TWO_STAGE_MODELS, get_case
 
 ARGS = dict(
     model_id="moonshotai/Kimi-K2.7-Code",
@@ -104,3 +106,106 @@ def test_minimax_names_an_hf_model_checkpoint(monkeypatch):
     assert MiniMaxM3PrefillAdapter.hf_model_path.fget(adapter) == "/ckpt/variant"
     monkeypatch.setenv("HF_MODEL", "/ckpt/m3")
     assert MiniMaxM3PrefillAdapter.hf_model_path.fget(adapter) == "/ckpt/m3"
+
+
+def _descriptor(stage, width, checkpoint):
+    from models.demos.common.prefill.runners.layer_completion_ring_reader import scheduler_shm_name
+
+    return model_descriptor.prefill_descriptor(
+        model_id=str(checkpoint),
+        max_slots=stage.slots,
+        kv_depth=1064960,
+        num_layers=sum(stage.layers),
+        page_tokens=32,
+        chunk_size=2560,
+        sp_factor=4,
+        max_chunks_per_batch=width,
+        num_mtp_tokens=0,
+        service_id="dedicated",
+        ack_shm_name=scheduler_shm_name("dedicated"),
+    )
+
+
+@pytest.fixture(params=TWO_STAGE_MODELS)
+def stage(request):
+    return get_case(request.param).STAGE
+
+
+def test_worker_descriptor(tmp_path, expect_error, monkeypatch, stage):
+    path = tmp_path / "worker.json"
+    monkeypatch.setenv(model_descriptor.PATH_ENV, str(path))
+    monkeypatch.setenv("PREFILL_HF_MODEL", str(tmp_path))
+    monkeypatch.setenv("PREFILL_H2D_SERVICE_ID", "dedicated")
+    for width in stage.widths:
+        doc = _descriptor(stage, width, tmp_path)
+        env = stage.env(width)
+        for section, key, bad in (
+            (None, "role", "decode"),
+            (None, "schema_version", True),
+            ("model", "id", "/wrong/snapshot"),
+            ("capacity", "max_slots", stage.slots + 1),
+            ("capacity", "max_slots", 0),
+            ("capacity", "kv_depth", 1048576),
+            ("kv", "layer_begin", 1),
+            ("kv", "layer_end", sum(stage.layers) - 1),
+            ("kv", "num_layers", sum(stage.layers) + 1),
+            ("kv", "page_tokens", 128),
+            ("prefill", "max_chunks_per_batch", 2),
+            ("prefill", "max_chunks_per_batch", True),
+            ("prefill", "chunk_size", 5120),
+            ("prefill", "sp_factor", 8),
+            ("prefill", "num_mtp_tokens", 1),
+            ("io", "service_id", ""),
+            ("io", "ack_shm_name", "/previous_worker"),
+        ):
+            fields = doc[section] if section else doc
+            original, fields[key] = fields[key], bad
+            for _ in range(2):
+                path.write_text(json.dumps(doc))
+                with expect_error(ValueError, "worker descriptor"):
+                    check_worker_descriptor(stage, width, env, tmp_path)
+                fields.pop(key, None)
+            fields[key] = original
+
+
+def test_worker_reconnect(tmp_path, monkeypatch, expect_error, stage):
+    from models.demos.common.prefill.runners import prefill_producer as producer
+
+    path = tmp_path / "worker.json"
+    for width in stage.widths:
+        doc = _descriptor(stage, width, tmp_path)
+        path.write_text(json.dumps(doc))
+        # The worker manifest is applied in another process. The producer cannot
+        # assume its parent shell inherited SP4 or 2,560-token chunks.
+        with monkeypatch.context() as env:
+            for key in ("CHUNK_SIZE", "SP", "TP", "MAX_SEQ_LEN", "LAYER_ACK_D2H"):
+                env.delenv(f"PREFILL_{key}", raising=False)
+            env.setenv("PREFILL_MODEL", stage.name)
+            env.setenv("PREFILL_FORWARD_TOKENS_BUDGET", str(width * 2560))
+            env.setenv("PREFILL_H2D_SERVICE_ID", "dedicated")
+            env.setenv("PREFILL_MODEL_DESCRIPTOR_PATH", str(path))
+            env.setenv("PREFILL_HF_MODEL", str(tmp_path))
+            assert configure_producer(env, stage) == width
+            assert producer.prefill_chunk_tokens() == 2560
+            assert os.environ["PREFILL_SP"] == os.environ["PREFILL_TP"] == "4"
+            assert os.environ["PREFILL_MAX_SEQ_LEN"] == "1064960"
+            assert os.environ["PREFILL_LAYER_ACK_D2H"] == "1"
+            with monkeypatch.context() as stale:
+                stale.setenv("PREFILL_H2D_SERVICE_ID", "replacement")
+                with expect_error(ValueError, "io.service_id"):
+                    configure_producer(stale, stage)
+            doc["capacity"]["max_slots"] = stage.slots - 1
+            path.write_text(json.dumps(doc))
+            with expect_error(ValueError, "capacity.max_slots"):
+                configure_producer(env, stage)
+            doc["capacity"]["max_slots"] = stage.slots
+            doc["prefill"]["max_chunks_per_batch"] = 5 - width
+            path.write_text(json.dumps(doc))
+            with expect_error(ValueError, "live worker descriptor"):
+                configure_producer(env, stage)
+            env.setenv("PREFILL_CHUNK_SIZE", "5120")
+            with expect_error(ValueError, "PREFILL_CHUNK_SIZE"):
+                configure_producer(env, stage)
+            env.setenv("PREFILL_FORWARD_TOKENS_BUDGET", str(2560 * 2))
+            with expect_error(ValueError, "forward token budget"):
+                configure_producer(env, stage)

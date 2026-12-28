@@ -113,17 +113,26 @@
       set -eo pipefail
       export OMP_NUM_THREADS=8 MKL_NUM_THREADS=8
       unset PREFILL_HF_MODEL
-      F=models/demos/deepseek_v3_d_p/tests/mistral_5_flash
+      T=models/demos/deepseek_v3_d_p/tests
+      F=$T/mistral_5_flash
       unset M5_CHECKPOINT M5_BLOCK_INPUTS M5_DSA_TRACE M5_FULL_TABLE
       C=models/demos/common/prefill/tests
       python3 -m pytest "$F" --ignore="$F/layers" --ignore="$F/pipeline" \
         --ignore="$F/test_migration_device.py" --ignore="$F/test_dsa_reference.py" \
-        "$F/../cache/test_routed_expert_cache.py::test_checkpoint_cache_identity" \
+        "$T/cache/test_routed_expert_cache.py::test_checkpoint_cache_identity" \
+        "$C/test_model_descriptor.py::test_worker_descriptor" "$C/test_model_descriptor.py::test_worker_reconnect" \
         "$C/test_prefill_registry.py::test_two_stage_profile" \
+        "$C/test_prefill_producer_forwards.py::test_mixed_first_continuation" \
+        "$C/test_prefill_producer_forwards.py::test_boundary_prompts_from_traces" \
+        "$C/test_prefill_producer_forwards.py::test_every_rotation" \
+        "$C/test_prefill_producer_forwards.py::test_all_slots_to_exact_cut" \
+        "$C/test_prefill_producer_forwards.py::test_reject_overlong_direct_input" \
+        "$C/test_prefill_producer_drain_acks.py::test_stage_completion_order" \
         "$C/test_prefill_producer_forwards.py::test_4x4_producer" \
         "$C/test_prefill_producer_forwards.py::test_recurrent_turns_preserve_every_committed_token" \
         "$C/test_prefill_producer_forwards.py::test_recurrent_validator_rejects_capped_prefix" \
         "$C/test_prefill_chunk.py::test_packed_pipeline" \
+        "$C/test_prefill_runner_forwards.py::test_worker_output" \
         "$C/test_prefill_runner_forwards.py::test_request_loop_returns_each_slots_served_extent" \
         "$C/test_prefill_producer_kv_error_bars.py::test_a_model_off_the_mla_path_rejects_bars" \
         -q --tb=short -rs | tee /tmp/flash_contracts.out

@@ -192,3 +192,26 @@ def claim_cache(source, directory, arch):
 
     mesh = SimpleNamespace(shape=MESH_SHAPE, arch=lambda: arch)
     check_cache_identity(ML4Checkpoint(source), directory, mesh, 0, initialize=True)
+
+
+OUTPUT_FIELDS = ("kv",)
+
+
+def worker_probe(monkeypatch, field):
+    """Keep the last-layer selection and CI verdict real, simulating only device readback."""
+    from types import SimpleNamespace
+
+    from models.demos.deepseek_v3_d_p.tt.runners import output_check
+
+    kv = SimpleNamespace(storage=SimpleNamespace(shape=(6 * STAGE.slots,)))
+
+    def count(cache, mesh, *, layer, num_layers, **kwargs):
+        assert cache is kv and (layer, num_layers) == (5, 6)
+        return int(field is not None), 1
+
+    monkeypatch.setattr(output_check, "count_nonfinite_rows", count)
+
+    def verify(out):
+        assert "cache_layer=5" in out
+
+    return SimpleNamespace(kvpe=kv), STAGE.slots, {STAGE.slots - 1: 1}, verify

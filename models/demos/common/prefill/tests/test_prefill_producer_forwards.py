@@ -4,6 +4,7 @@
 """Host-only: the reference producer's forward schedule and H2D payloads, at one chunk per forward (unchanged
 pushes and bytes) and packed (every forward meets the order contract)."""
 
+import json
 import math
 import random
 import struct
@@ -14,6 +15,7 @@ import numpy as np
 import pytest
 import torch
 
+from models.demos.common.prefill.chunk_layout import pack_forward_tokens, rotated_chunk_real_counts
 from models.demos.common.prefill.media.stub_keys import stub_media_key
 from models.demos.common.prefill.prefill_chunk import (
     EMPTY_CHUNK,
@@ -25,7 +27,21 @@ from models.demos.common.prefill.prefill_chunk import (
     validate_chunks,
 )
 from models.demos.common.prefill.runners import prefill_producer as producer
-from models.demos.common.prefill.tests.producer_inputs import checked_payload, fixed_forwards, manifest_producer, run
+from models.demos.common.prefill.tests.producer_inputs import (
+    CHUNK,
+    advance_prefixes,
+    boundary_forwards,
+    boundary_lengths,
+    checked_payload,
+    fixed_forwards,
+    input_row,
+    manifest_producer,
+    payload,
+    run,
+    slot_tokens,
+    stage_wire,
+)
+from models.demos.deepseek_v3_d_p.tests.prefill_cases import stage_widths
 
 C = 1024
 MAX_SEQ_LEN = 8 * C
@@ -665,3 +681,123 @@ def test_recurrent_validator_rejects_capped_prefix(monkeypatch, expect_error):
     monkeypatch.setenv("PREFILL_PCC_GOLDEN_LEN", "2560")
     with expect_error(ValueError, "cannot rewind"):
         producer._read_slot_kv_and_check_pcc(None, {}, 12, 2561, None)
+
+
+@pytest.fixture(scope="module", params=stage_widths(), ids=lambda p: f"{p[0]}-F{p[1]}")
+def wire(request):
+    with stage_wire(*request.param) as profile:
+        yield profile
+
+
+def _check_direct_input(chunks, rows):
+    natural = [
+        input_row([] if c.is_empty else slot_tokens(c.slot_id, np.arange(c.actual_start, c.actual_end)).tolist())
+        for c in chunks
+    ]
+    packed = pack_forward_tokens(natural, [c.actual_start for c in chunks], 4)
+    np.testing.assert_array_equal(np.asarray(packed, dtype=np.int32).view(np.uint32), rows.reshape(-1))
+
+
+def test_mixed_first_continuation(wire):
+    width, _ = wire
+    lengths = boundary_lengths(producer._config_from_env().num_users)
+    forwards = boundary_forwards(wire, lengths)
+    assert all(rows.shape == (4, 1, width * 640) and rows.dtype == np.uint32 for _, rows in forwards)
+    for batch, rows in forwards:
+        _check_direct_input(batch, rows)
+    chunks = [c for forward, _ in forwards for c in forward if not c.is_empty]
+    assert sum(c.actual_end - c.actual_start for c in chunks) == sum(lengths)
+    if width == 1:
+        assert chunks == [
+            PrefillChunk(i, start, min(start + CHUNK, n))
+            for start in range(0, max(lengths), CHUNK)
+            for i, n in enumerate(lengths)
+            if start < n
+        ]
+    else:
+        assert len(forwards) == math.ceil(sum(math.ceil(n / CHUNK) for n in lengths) / width)
+
+
+@pytest.mark.parametrize("custom", [False, True], ids=["generated", "explicit"])
+def test_boundary_prompts_from_traces(wire, tmp_path, expect_error, custom):
+    lengths = boundary_lengths(producer._config_from_env().num_users)
+    paths = []
+    for slot, length in enumerate(lengths):
+        path = tmp_path / str(slot)
+        path.mkdir()
+        tokens = [730 + slot] * length if custom else slot_tokens(slot, np.arange(length)).tolist()
+        (path / "metadata.json").write_text(json.dumps({"token_ids": tokens}))
+        paths.append(str(path))
+    actual = boundary_forwards(wire, lengths, ",".join(paths))
+    for (chunks, rows), (expected, generated) in zip(actual, boundary_forwards(wire, lengths), strict=True):
+        assert chunks == expected
+        if not custom:
+            np.testing.assert_array_equal(rows, generated)
+        for lane, c in enumerate(chunks):
+            if custom and not c.is_empty:
+                assert rows[0, 0, lane * 640] == 730 + c.slot_id
+    with expect_error(ValueError, "boundary prompts"):
+        boundary_forwards(wire, lengths, ",".join(reversed(paths)))
+
+
+def test_every_rotation(wire):
+    """Compare stage validation, socket bytes and direct inputs with independent SP owners."""
+    width, _ = wire
+    tokens = {i: slot_tokens(i, np.arange(4 * CHUNK)).tolist() for i in range(width)}
+    for offset in range(0, CHUNK, 32):
+        starts = {i: CHUNK + offset + 32 * i for i in range(width)}
+        for live in range(1, width + 1):
+            lengths = [641] * live if live < width else [i + 1 if i % 2 else CHUNK for i in range(width)]
+            pushes = [producer.ChunkPush(i, 0, starts[i], starts[i] + n, starts[i] + n) for i, n in enumerate(lengths)]
+            prefixes = starts.copy()
+            chunks, rows = payload(wire, pushes, tokens, prefixes)
+            assert prefixes == {**starts, **{p.slot_id: p.actual_end for p in pushes}}
+            _check_direct_input(chunks, rows.transpose(1, 0, 2))
+            for c, lane in zip(chunks[:live], rows[:live], strict=True):
+                positions = np.arange(c.actual_start, c.actual_start + CHUNK)
+                owners = positions // 640 % 4
+                counts = rotated_chunk_real_counts(c.actual_start, c.actual_end - c.actual_start, 4, 640)
+                for chip in range(4):
+                    pos = positions[owners == chip]
+                    assert counts[chip] == int((pos < c.actual_end).sum())
+                    expected = np.where(pos < c.actual_end, slot_tokens(c.slot_id, pos), producer.MTP_PAD_TOKEN_ID)
+                    np.testing.assert_array_equal(lane[chip], expected)
+
+
+@pytest.mark.parametrize("cut", [1048576, 1048576 - 64], ids=["direct", "handoff"])
+def test_all_slots_to_exact_cut(wire, monkeypatch, cut):
+    width, validators = wire
+    slots = producer._config_from_env().num_users
+    monkeypatch.setenv("PREFILL_PRODUCER_SLOT_LENGTHS", ",".join([str(cut)] * slots))
+    cfg = producer._config_from_env()
+    assert cfg.num_users == slots
+    if validators:
+        assert cfg.logical_context_tokens == 1048576 and cfg.requires_exact_prefix
+    # Distinct views cover every owner without materializing one copy per slot of a million tokens.
+    pool = slot_tokens(0, np.arange(cut + slots, dtype=np.uint32))
+    tokens = {s: pool[s : s + cut] for s in range(slots)}
+    prefixes = dict.fromkeys(tokens, 0)
+
+    batches = fixed_forwards([cut] * slots)
+    assert len(batches) == slots * 410 // width
+    for pushes in batches:
+        # Validate all 410 scheduled chunks per slot. Pack the first and last forwards, where
+        # owner selection and the two different partial lengths affect the wire payload.
+        if all(0 < p.actual_start and p.actual_end < cut for p in pushes):
+            chunks = [PrefillChunk(p.slot_id, p.actual_start, p.actual_end) for p in pushes]
+            advance_prefixes(validators, chunks, prefixes)
+            continue
+        chunks, rows = payload(wire, pushes, tokens, prefixes)
+        for c, lane in zip(chunks, rows, strict=True):
+            n = c.actual_end - c.actual_start
+            assert c.actual_start % CHUNK == 0
+            assert np.array_equal(lane.reshape(-1)[:n], tokens[c.slot_id][c.actual_start : c.actual_end])
+            if n < CHUNK:
+                assert c.actual_start == 1047040 and c.actual_end == cut
+                assert np.all(lane.reshape(-1)[n:] == producer.MTP_PAD_TOKEN_ID)
+    assert prefixes == dict.fromkeys(tokens, cut)
+
+
+def test_reject_overlong_direct_input(expect_error):
+    with expect_error(ValueError, "chunk size"):
+        input_row([1] * (CHUNK + 1))

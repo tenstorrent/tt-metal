@@ -3,6 +3,7 @@
 
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -14,10 +15,12 @@ from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.layer_state import (
     stages,
     verify_table,
 )
+from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_5_flash import worker_state
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.kv_layout import CONFIGS, KvLayout
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.migration import stage_counts, validate_slab_ranges
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.model_config import FlashConfig
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import DEPTH
+from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.validation import check_worker_output, count_worker_output
 
 
 @pytest.mark.parametrize(
@@ -275,3 +278,37 @@ def test_incomplete_migration_window(expect_error):
             decode_layer(3, length, None, None, start=offset)
     with expect_error(ValueError, "missing or malformed page"):
         decode_layer(3, 32, None, lambda cid, positions: [bytes(32 * 704)])
+
+
+def test_only_live_index_and_kv_rows_are_checked(monkeypatch, expect_error):
+    state, pages = worker_state(monkeypatch)
+    tail = bytearray(pages[0])
+    tail[704] = 0x7F  # Padding in the last transfer record must have no effect.
+    reads = []
+
+    def read(cid, layer, slot, positions):
+        reads.append((slot, cid, positions[0]))
+        if cid == 0 and len(positions) == 1:
+            return [tail]
+        return [pages[cid] for _ in positions]
+
+    counts = count_worker_output(state, {0: 2561, 15: 1}, read)
+    assert counts == {
+        "key": (0, 2562),
+        "value": (0, 2562),
+        "index_key": (0, 2562),
+        "gdp_state": (0, 2 * 40 * 64),
+        "conv_state": (0, 2 * 28160),
+    }
+    assert (0, 0, 2560) in reads and (0, 1, 2560) in reads
+    for extent in ({16: 1}, {0: 0}, {0: 1048577}):
+        with expect_error(ValueError, "Invalid Flash output extent"):
+            count_worker_output(state, extent, read)
+
+
+@pytest.mark.parametrize("live", [{}, {15: 0}, {15: 51_201}, {14: 50_000}, {15: 50_000, 16: 1}])
+def test_worker_rejects_invalid_live_prefixes(monkeypatch, live, expect_error):
+    state, _ = worker_state(monkeypatch)
+    state.live_prefixes = live
+    with expect_error(ValueError, "live prefixes"):
+        check_worker_output(1, state, SimpleNamespace(shape=(4, 4)), {15: 51_200})

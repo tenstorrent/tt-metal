@@ -165,3 +165,64 @@ def claim_cache(source, directory, arch):
 
     (source / "params.json").write_bytes((CONFIG / "params.json").read_bytes())
     assert claim_routed_cache(directory, Checkpoint(source), arch) == directory
+
+
+def forward_validators(adapter, width, users):
+    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import FlashStage
+
+    cfg = vars(adapter.load_hf_config())
+    return [FlashStage.build(cfg, rank, forward_chunks=width, users=users) for rank in range(2)]
+
+
+def worker_state(monkeypatch):
+    from models.demos.common.prefill.runners import migration
+    from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.config import load_config
+    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.kv_layout import CONFIGS, KvLayout
+
+    cfg = load_config(CONFIG)
+    layout = KvLayout(cfg, range(26, 52), 1048576, 16)
+    state = SimpleNamespace(
+        kda_states=SimpleNamespace(geometry=layout.geo, num_slots=16, layer_ids=tuple(layout.gdp)),
+        live_prefixes={15: 1},
+    )
+    table = SimpleNamespace(
+        num_configs=lambda: 4,
+        config_name=CONFIGS.__getitem__,
+        config=lambda _: SimpleNamespace(num_slots=16),
+    )
+    monkeypatch.setattr(ttnn.experimental.disaggregation, "import_from_protobuf_file", lambda _: table)
+    monkeypatch.setattr(ttnn, "synchronize_device", lambda _: None)
+    monkeypatch.setattr(migration, "_build_device_map", lambda *_: [(1, i, 900 + i) for i in range(16)])
+    return state, [bytearray(layout.record_bytes(i)) for i in range(4)]
+
+
+OUTPUT_FIELDS = ("key", "value", "index_key", "gdp_state", "conv_state")
+
+
+def worker_probe(monkeypatch, field):
+    from models.demos.common.prefill.runners import prefill_producer
+
+    state, pages = worker_state(monkeypatch)
+    if field in ("value", "key"):
+        pages[0][0 if field == "value" else 256] = 0x7F  # E4M3 NaN
+    if field == "index_key":
+        pages[1][0], pages[1][64] = 255, 127  # BFP8_B nonfinite
+    if field == "gdp_state":
+        pages[2][:4] = bytes.fromhex("0000c07f")
+    if field == "conv_state":
+        pages[3][:2] = bytes.fromhex("c07f")
+    seen = []
+
+    def read(table, ids, cid, layer, slot, positions):
+        assert len(ids) == 16
+        seen.append((cid, layer, slot, positions[0], len(positions)))
+        return [pages[cid]] + [bytes(len(pages[cid]))] * (len(positions) - 1)
+
+    monkeypatch.setattr(prefill_producer, "_read_chunks", read)
+
+    def verify(out):
+        assert seen == [(0, 48, 15, 0, 1), (1, 48, 15, 0, 1), (2, 51, 15, 0, 80), (3, 51, 15, 0, 440)]
+        if field:
+            assert f"Flash output {field} nonfinite_rows=1 " in out
+
+    return state, 17, {15: 1}, verify

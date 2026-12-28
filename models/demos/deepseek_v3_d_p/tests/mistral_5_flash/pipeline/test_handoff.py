@@ -28,7 +28,7 @@ def _shutdown_worker(producer):
 def _write_full_depth(path, slots):
     import numpy as np
 
-    from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.producer_inputs import slot_tokens
+    from models.demos.common.prefill.tests.producer_inputs import slot_tokens
 
     prompts = np.lib.format.open_memmap(path, mode="w+", dtype=np.uint32, shape=(slots, DEPTH))
     positions = np.arange(DEPTH, dtype=np.uint32)
@@ -51,7 +51,7 @@ def _drive_runtime(python, directory, producer, width, batches, lengths):
     if cancel:
         import numpy as np
 
-        from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.producer_inputs import slot_tokens
+        from models.demos.common.prefill.tests.producer_inputs import slot_tokens
 
         # Submit two excess requests. Only the first one should ever own a slot.
         prompts = [slot_tokens(i, np.arange(size)).tolist() for i, size in enumerate((2 * CHUNK + 1,) * n + (65, 33))]
@@ -111,21 +111,24 @@ def _drive_runtime(python, directory, producer, width, batches, lengths):
 def _prepare_boundaries(monkeypatch, tmp_path, width):
     import numpy as np
 
-    from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.producer_inputs import (
-        BOUNDARY_LENGTHS,
-        boundary_requests,
+    from models.demos.common.prefill.tests.producer_inputs import (
+        boundary_forwards,
+        boundary_lengths,
         slot_tokens,
+        stage_wire,
     )
+    from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_5_flash import STAGE
 
+    lengths = boundary_lengths(STAGE.slots)
     if os.getenv("TT_METAL_MOCK_CLUSTER_DESC_PATH") or os.getenv("PREFILL_MODEL") != "mistral_5_flash":
         pytest.fail("Run the boundary producer on a real Galaxy with the Flash worker")
     if os.getenv("M5_RUNTIME_FULL_DEPTH") == "1" or os.getenv("M5_RUNTIME_CANCEL") == "1":
         if not os.getenv("M5_RUNTIME_PYTHON"):
             pytest.fail("The native d-gen workload requires M5_RUNTIME_PYTHON")
-        return None, BOUNDARY_LENGTHS
+        return None, lengths
     if not os.getenv("PREFILL_PRODUCER_SLOT_TRACES"):
         paths = []
-        for slot, n in enumerate(BOUNDARY_LENGTHS):
+        for slot, n in enumerate(lengths):
             directory = tmp_path / str(slot)
             directory.mkdir()
             tokens = slot_tokens(slot, np.arange(n)).tolist()
@@ -133,8 +136,10 @@ def _prepare_boundaries(monkeypatch, tmp_path, width):
             paths.append(str(directory))
         monkeypatch.setenv("PREFILL_PRODUCER_SLOT_TRACES", ",".join(paths))
 
-    batches = boundary_requests(width)
-    return batches, BOUNDARY_LENGTHS
+    traces = os.environ["PREFILL_PRODUCER_SLOT_TRACES"]
+    with stage_wire(STAGE.name, width) as wire:
+        batches = boundary_forwards(wire, lengths, traces)
+    return batches, lengths
 
 
 @pytest.mark.skipif(os.getenv("M5_LIVE_BOUNDARIES") != "1", reason="Requires a dedicated live Flash worker")
@@ -142,14 +147,12 @@ def _prepare_boundaries(monkeypatch, tmp_path, width):
 def test_worker_boundaries(monkeypatch, tmp_path):
     """Use the production producer/drain for the first continuation after a full trace."""
     from models.demos.common.prefill.runners import prefill_producer as producer
-    from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.producer_inputs import (
-        check_boundary_completions,
-        configure_producer,
-    )
+    from models.demos.common.prefill.tests.producer_inputs import check_boundary_completions, configure_producer
+    from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_5_flash import STAGE
 
     if os.getenv("M5_RUNTIME_PYTHON") and not Path(os.getenv("M5_DGEN_BOUNDARY", "")).is_file():
         pytest.fail("Set M5_DGEN_BOUNDARY to the standalone d-gen client for the native workload")
-    width = configure_producer(monkeypatch)
+    width = configure_producer(monkeypatch, STAGE, os.getenv("M5_CHECKPOINT"))
     batches, lengths = _prepare_boundaries(monkeypatch, tmp_path, width)
     if python := os.getenv("M5_RUNTIME_PYTHON"):
         _drive_runtime(python, tmp_path, producer, width, batches, lengths)
@@ -175,6 +178,6 @@ def test_worker_boundaries(monkeypatch, tmp_path):
     }.items():
         monkeypatch.setenv("PREFILL_" + name, str(value))
     producer.main()
-    chunks = check_boundary_completions(observed)
+    chunks = check_boundary_completions(observed, lengths, sum(STAGE.layers))
     assert chunks == sum(not c.is_empty for forward, _ in batches for c in forward)
     print(f"Flash F{width} boundaries: {chunks} chunks, {len(observed)} ordered completions", flush=True)
