@@ -3,7 +3,7 @@ Status: current: MMLU-Pro, 500 questions (report only), on the build that ships,
 # Hy4.1-flash on QB2: report (in progress)
 
 Started 2026-12-25T23:14:25Z, budget 60 h. Run spec: `run_spec.json` beside this file. How each result came about, with the defects found on the way, is in
-`HISTORY.md`; design and per-stage numbers in `DESIGN.md`, `DECODE16.md`, `PREFILL.md`, `SPECULATIVE.md`; accuracy in `ACCURACY.md`, hours per attempt in `HOURS.md`.
+`HISTORY.md`; design and per-stage numbers in `DESIGN.md`, `DECODE16.md`, `PREFILL.md`, `SPECULATIVE.md`; accuracy in `ACCURACY.md`, checks of single stages in `CHECKS.md`, hours per attempt in `HOURS.md`.
 
 ## Gates
 
@@ -242,44 +242,15 @@ Task lists fixed before the first run: `evals/tasklists.json` (seed 20261225). T
 
 ## API parameter tests
 
-22 of 22 passed on 0c4763cf7d0 with the drafter (438 s), 9ce1b20a885 (377 s), 6ccbcdf5d03 and 41ae96b7858; no failure to classify. Thinking is turned off with `--chat-template-kwargs` in the test requests
-only (`reasoning_effort: no_think`, a switch the model's own template has); the server's default keeps it on.
+**22 of 22 passed on the build that ships** (a4b9b169314, 2026-12-27 19:47-19:51Z, 243 s, suite commit b823d3c0b83 unchanged), so there is no failure to classify; the same on every build served before. Thinking is turned off with `--chat-template-kwargs` in the test requests only
+(`reasoning_effort: no_think`, a switch the model's own template has, so nothing was added to it); the server's default keeps thinking on, and the evals use that default.
 
-**Item checks that FAIL at their first limit.** During the bring-up some limits of single-stage checks were raised, and one check replaced, after they had failed
-(found in an audit of the tests' history, 2026-12-26 13:12Z). All are back at the first limit except the kv_a check of the first sparse version; the narrower checks added beside them stay. The values are from item tests before 06:25Z, not from the served build. Last measured values
-(relative error against fp32, worst user):
-
-| Check | Limit | Measured | Raised or dropped in | Cause |
-|---|---|---|---|---|
-| decode, latent (moe_in) | 5e-3 | 8.2e-3 one user, 9.5e-3 16 users, 1.0e-2 in layer 5 on 9c9cdc187cb (12-27 06:06Z; the soaks of that build start all the same): FAILS | 9b1ae11c845 (to 2e-2) | bfp8 weights: alone they give 9.2e-3 to 9.6e-3 on the host where the device has 9.5e-3 to 1.0e-2 (layers 2 and 5; layer 11 8.4e-3 and 9.4e-3 against 8.9e-3 and 9.8e-3); on the same weights the check at 4e-3 is separate |
-| 16 users, sum of the experts, and moe_up, layer 5 of mixed4k (plain experts, 1226_164829, three runs alike) | 0.2 | 0.25, 0.24: FAILS; layer 5 of the usual text with the fitted experts 0.11 passes | 8670e53ed6d (written with 0.25; 0.2 since 12-27 06:24Z, 6225123f438) | the same runs fail "experts chosen as the reference": 14 of 16 users, the two others at gaps of 1.05e-4 and 1.6e-5 between fp32's 16th and 17th; not computed on the host for this case |
-| verify pass, latent (moe_in), layers 7 / 8 / 14 / 39 (9c9cdc187cb, fitted experts, 12-27 06:19Z) | 5e-3 | 9.8e-3 / 1.0e-2 / 8.3e-3 / 6.6e-3: FAILS in all | 618508e143c (written with the raised 2e-2) | the formats alone, on the host: 9.9e-3 / 1.0e-2 / 8.4e-3 / 6.6e-3 |
-| verify pass, shared expert, same layers | 1e-2 | 9.8e-3 / 7.5e-3 / 1.1e-2 / 1.3e-2: FAILS in 14 and 39 | the same (3e-2) | the formats alone give the same four figures |
-| verify pass, sum of the experts, and moe_up, same layers | 0.2 | 0.26, 0.24 in layer 7: FAILS; the others 0.076 to 0.17 | the same (0.25; failed there too) | inferred: one other expert at position 1,028, where fp32's 16th and 17th are 2.4e-5 apart; that exchange alone, on the host, gives all five figures of the devices, also in fp32 arithmetic (0.25) |
-| decode, shared expert | 1e-2 | 8.9e-3, 9.0e-3: passes | 9b1ae11c845 (to 3e-2) | |
-| 16 users, divisors of the sparse attention | 1e-2 | 1.2e-2 to 1.9e-2: FAILS | dcc138826f9 (only shown) | shown in part: rounding the inputs to bf16 gives up to 1.1e-2, the device's query is 7e-3 off as well; from the device's own query 2.2e-3; the quotient o is within its 1e-2 (7.6e-3) |
-| 16 users, sums over all chips per head (the served version) | 1e-2 | 2.5e-2, 2.6e-2; layer 1 of mixed4k 6.6e-2 (median 7.4e-3; the same in every build measured, added to this table 16:50Z): FAILS | a086dfa15b8 (written with 3e-2 when its sibling had failed at 1e-2) | the formats alone give 2.7e-2 and 3.9e-2 at these positions (host); see the next row |
-| 16 users, the same sums from the device's own query, per head | 1e-2 | reason 5.9e-3 passes, mixed4k layer 5 1.8e-2 FAILS (median 1.2e-3; logs 1226_132749, 1226_132754), layer 1 2.6e-2 FAILS (median 1.6e-3; 1226_144106) | new in dfbbf310fb3 | shown for this text: the check's reference takes fp32's groups and fp32's row of the new token, the device chose 2 of 511 groups differently, each within 0.03 of the cut; with the device's own inputs the kernels are 4.3e-3 off (logs 1226_135510, 1226_135514) |
-| the same with the device's own groups and row, layer 1 of mixed4k | 1e-2 | 1.2e-2 in 2 of 1024 heads: FAILS; o, the quotient, 3.9e-3 | new, 14:05Z | shown: the FPU aligns the 8 products of a lane to the largest and rounds each to 10 fractional bits before adding (tt-isa-documentation, MatrixUnitArithmetic); a host model of it gives the same worst head, 1.2e-2, and the same count over the limit, 2; all of it from the rotary part. Computing that part in 4 passes (HY41_ROT=4, off by default) brings the worst head to 7.7e-3, none over the limit (1226_144101); against fp32 nothing changes (o 7.8e-3 to 8.2e-3), time per step and texts queued |
-| streams after one attention, engram or dense item | 5e-3 | one user 1.0e-3 to 3.0e-3, 16 users up to 4.2e-3: passes | 0f1b31f0331 (to 1e-2) | |
-| 16 users, streams after chained layers | 0.1 | 4.6e-2: passes | was 0.15, one user has 0.1 | |
-| 16 users, first sparse version (never served), kv_a's rope part | 1e-2 | 3.9 to 9.9: FAILS | 44f7ec7247d (dropped, no cause written down) | unknown; that version was deleted in a2d7cad1571 (the default's 32 kernel binaries are unchanged by it) |
-| 16 users, last job's sums per head | 1e-2 | 1.6e-2: FAILS | a086dfa15b8 (to 3e-2) | not split up for this program |
-| 16 users, layer 1 on reason: sums per head; divisors; from the device's query: divisors, sums, sums per head | 1e-2 | 5.9e-2; 1.4e-2; 1.2e-2, 1.8e-2, 1.8e-2: FAILS (with HY41_SUM=1 5.9e-2; 1.4e-2; 1.5e-2, 2.3e-2, 2.3e-2) | first run of this case 17:58Z | the token's own row in the device's formats: with the device's own groups and row it is 6.6e-3 with both settings and passes |
-| 16 users, layer 5 on reason: sums per head; divisors | 1e-2 | 2.6e-2; 1.9e-2: FAILS with both settings; from the device's query 5.0e-3 passes | first run of this case 17:58Z | as for mixed4k above |
-| 16 users, layer 5 on mixed4k, experts chosen as the reference | 15 of 16 users | 14: FAILS (1226_164154, _164829) | first run of this case 16:42Z; the same with every setting | the two users: gap of 16th and 17th expert 1.05e-4 with scores off by -1.8e-4 / +9.1e-5, and gap 1.6e-5: ties within the scores' error |
-| the same run, sum of the experts and streams behind it | 2e-1, 5e-2 | 2.5e-1 (median 1.1e-1), 5.4e-2 (median 1.8e-2): FAILS | as above | shown on the host for the sum: the user at 3800, whose expert 202 became 313 at that tie; with fp32's 16 experts it is 9.8e-2, with the device's 2.3e-1 in fp32 and 2.5e-1 with bfp4. The streams' line is probably the same user, not split up |
-| 16 users, layer 11, shared expert | 1e-2 | reason 1.3e-2, mixed4k 1.4e-2 (median 1.2e-2): FAILS (1226_164159, _164203) | first run of these cases 16:42Z; the same with every setting | shown: bfp8 weights and bf16 input alone, everything else fp32, give the device's figures (1.3e-2, 1.4e-2, median 1.2e-2); nearly all from the weights |
-| verify pass (not served), query and sums by head | 1e-2 | sums 1.4e-2 to 2.2e-2: FAILS | 0fe3c802b2e (to 1.3e-2 / 7.3e-2; back in 4b7b9495a55) | formats alone give 1.6e-2 to 2.7e-2 there |
-| verify pass (not served), mixed4k 2040-2149, KL | 0.02 | 0.283, top-1 92.7: FAILS | b82f47fe6f0 (not judged; back in e7ba3874d17) | output of a tool, where fp32 itself is wrong by 7.3 nats a token |
-| verify pass (not served), mixed4k 0-79, KL against the one-user program | 0.02 | 0.044: FAILS | not judged before | open; against fp32 the pass is 0.021 worse with a standard error of 0.022 |
-| drafter against fp32, anchors in the prompt at 96-211, drafts 1 / 3 / 4, KL | 0.021 to 0.049 | 0.031 / 0.067 / 0.041: FAILS | new | open; can only cost acceptance, the pass decides every token; anchors in the model's own text pass (0.001-0.004) |
-| verify pass (not served), reason 0-79, KL | 0.02 | 0.0212: FAILS | not judged in log 1226_103137, whose PASS is therefore wrong | open |
-
-Never run until now: for a sparse item alone, test_dec16 returned before "streams after" (5e-3), "next input" (1e-2) and "next input identical on all cores"
-(since a086dfa15b8). They run again from a2d7cad1571 on and pass on both texts (4.4e-3, 5.5e-3, identical).
+**Checks of single stages: 21 of the 24 listed in `CHECKS.md` fail at their first limit, 12 of them in programs that ship.** They compare one stage with fp32 (relative error of the worst user). For most the cause is shown on the host: the number formats of the weights alone give the same figure, or two experts lie closer together than the scores' error and the
+other one is taken. An audit on 2026-12-26 found that some of these limits had been raised after a failure; all are back at the first value and stay failed there. None shows in the results over whole texts (section 4), which decide.
 
 ## Stability
+
+The soak (`tests/test_soak.py`) runs one and 16 users in turns with new prompts in between and long prompts read again beside running steps; every token is compared with the first pass, and that with freshly read prompts. No build is served before it has passed.
 
 **The build that ships, a4b9b169314: PASS, 30 minutes** (1227_185835_soak, 2026-12-27 19:00-19:34Z, seed 6, same test): 74,357 steps of 16 users, 6,145 of one, 798 stretches, 1,669 prompts, 80 of them whole ones with 1,118 steps between their calls, 0 wrong tokens, longest wait 25 ms;
 at least 35 different tokens in 256 in all 16 slots of the 16-user program and at least 32 in the 7 slots counted for one user. It differs from the next one only in the host's prefix cache, which this test does not use (its own test: section 3).
@@ -294,64 +265,7 @@ build's prefill the reply is another one (30 different tokens; against fp32 KL 0
 reference ran beside it and the host swapped 12,000 pages a second in and out; in tests a wait for the host's lookup rows gives up after 0.22 s, and after that the program can stand for good (DECODE16.md). The server's waits have no such limit. The same measurement on a quiet host, with a dump prepared, ran
 through all 16 rounds with 0 late rows and no wait given up. Rule from this: nothing heavy runs beside the boards.
 
-**One user's faster decode (02914c3a3f8: ring 56 + 8, faster choice of groups, page read; with prefill wave 1 and the adapter's fix): 30 minutes, printed PASS, does not count until it is shown that its tokens varied** (2026-12-27 13:01-13:35Z, log 1227_125723_spec): 71,283 steps of 16 users, 8,566 of one, 1,663
-prompts, 0 wrong, longest wait 29 ms, no wait gave up. The final build is soaked again.
-Why it does not count (14:52Z): the soak compares a build with itself, and neither its log nor saved data say how many different tokens the reference held. A run at 14:41Z (1227_134238_spec, test builds `eng`, `englate` and
-`qx`) had a baseline that gave one single token in 256 steps on the text and in 256 free ones, and every variant was "equal" to it: that result is withdrawn. **Cause, shown at 16:41Z (1227_161552_spec):**
-the test ran one step of each build without loading the L1 image in between. `qx` counts signals between cores differently from all other builds (to the root, and in the lanes' exchanges; the waits listed first are the latter, which one fails first was not looked at); the default build right behind it in the same L1 gave up 832 waits, wrote wrong rows in 29 of 30 window
-layers and logits that are not finite. `qx` itself and the default build on a new image are right, every logit equal. The server runs one build per process and loads the image whenever the program changes, so it cannot get there. The test loads the image before every build now. For the default build speaks 1227_142349_spec, right after it: 2 x 3,071 steps behind 128,000 tokens, all logits finite, 674 and 677 different first choices, KL to fp32 0.011 and 0.014. It says nothing about 16 users.
-From a53e9d38ccf on the soak fails below 20 different tokens in the first 256 of a slot's reference or with logits that are not finite. All earlier soaks lack this count too.
-
-**Soak of 9c9cdc187cb with the drafter (2 users in turns) and the fitted experts, 2026-12-27 06:42-07:14Z (1227_062016_spec): PASS.** 55,360 steps of 16 users, 61,564 of one, 1,283 prompts, 126 whole streams, 51,722 rounds of the
-drafter (2.81 tokens each; 407 starts with two users in turns), 0 wrong tokens, longest wait 36 ms. 0 of 211,536 cuts of the group choice lay outside the usual window. A second soak of 10 min that forces batches in parts (`HY41_SPEC_UNITS=40`, 77,318 further parts; 07:14-07:27Z): PASS, 0 wrong in 13,584 + 16,912 steps and 322
-prompts; one round of the drafter took 1,268 ms (mean 13.5). Very likely the soak's own memory read: in a third soak (dd11913cc82, 6 min, seed 3, PASS, 0 wrong) the two longest rounds (2,468 and 1,674 ms) stand
-right behind such reads of 2,441 and 1,645 ms and contain 0.1 ms of waiting for the boards; three of 121 to 148 ms within one second are not explained, the longest wait for a line was 19.5 ms. Started although two item checks are failed at their first limits
-(formats and a near tie, see the table of failed item checks); both are about accuracy, not stability.
-
-Soak (`tests/test_soak.py`): one and 16 users in turns, new prompts in between, whole prompts read again in calls of 2048 with steps of 16 users between the calls; every token, and the logits behind whole
-prompts, compared with the first pass. One wrong token or a wait that gives up fails it. It was written after the server on 6ccbcdf5d03 stopped in a 16-user step after 18 minutes, and reproduced that stop. Every build is served only after it has passed.
-
-| Build | Drafter | Time | 16-user steps | One-user tokens | Prompts | Wrong | Longest step, ms |
-|---|---|---|---|---|---|---|---|
-| 9ce1b20a885 | none in the build | 30 min | 76,339 | 5,883 | 1,602 | 0 | 31 |
-| 6fa4716d2b4 | on | 30 min | 63,787 | 75,581 | 1,809 | 0 | 37 |
-| 0c4763cf7d0 | on, 2.77 tokens a round of 13.2 ms | 30 min | 50,476 | 54,480 | 1,399, 116 of them whole with 1,515 steps between their calls | 0 | 37 |
-
-Prefill's paths that no test had judged one by one (125cdc9e685, 1226_215557_p_paths; the kernels read for them, list in PREFILL.md): prompts of 6 to 135 tokens, last chunks with 6 to 64 real tokens, chunks of 128
-and 512 behind 32,768, starts at 256, 6,400, 7,168 and 7,936 as behind a cached prefix. Prefilled against forced decode KL 0.0000 to 0.0035, against fp32 as close as decode (0.0006 to 0.031 on
-code, 0.0031 to 0.0070 on own_swe32k), repeats bit for bit equal where a prompt ran more than once (the five own_swe32k prompts ran once). The job ended with rc 1, not complete: its last case, own_131k at 130,304 (later portions of scores, wrap of the score ring, against
-fp32), found no reference logits on disk, so that path is not judged yet; it was repeated on the merged build, see below. Paired over the 3,508 positions of the own_swe32k cases, prefilled minus forced decode is -0.00007 (95% -0.00040 to +0.00027). Also open until then: a chunk
-of 512 that needs a second portion of scores (from 39,936). One token repeated 120 and 2,100 times ran without a stop and with equal repeats, but its next token is certain whatever is attended to, so equal scores at the cut
-are not judged by it. No kernel counts its paths yet: that a case takes its path is concluded from its lengths. Still without a test on the boards: chunks of 128 and 512 in the last 1,792 tokens of a 1M context, a few extreme inputs (PREFILL.md, 9 and 12 to 15).
-
-On the first eval round's build (d5da20123ad, 1226_224148_p_paths_in, rc 0) all 16 cases ran, every own_* prompt twice with the same bits. Short prompts and short last chunks: prefilled against forced decode KL 0.0000 to
-0.0041; own_swe32k against fp32 0.0031 to 0.0066. The two at 131,072 (later portions of scores, second portion of a 512 chunk), judged on the host against own_131k: 130,500 tokens, 501 positions: KL 0.0140, top-1 95.4;
-130,660 tokens, 401 positions: KL 0.0142, top-1 94.3 (limit KL 0.020; the 95.0 of top-1 is set for the four own_* texts together). Time: 32,868 tokens 4.92 s, 130,500 tokens 22.89 s.
-
-Prefill's sparse attention with memory filled with garbage first (d16a5624f62, 1226_203751_p_dsafresh3, one layer, chunk of 2048): 8 runs, alone and behind another chunk, all the same bits, 0 words written outside the
-chunks' blocks, no value that is not finite; per token against fp64 on the device's choice median 0.0071, max 0.011. This was the first pass of this test on the present kernels.
-
-Prefill branch pf-rel (empty lists skipped, change B, shuffled outputs in bf8), against today's build: without bf8 bit equal in all 19 prompts, 0.7 to 2.2 ms a 2048 chunk (3 asked for). With bf8: KL to fp32 paired over
-11,619 positions +0.00006 (95% -0.00019 to +0.00033; allowed +0.001), top-1 -0.06 points; the whole branch 6.9 ms a chunk faster at 32K, bf8 alone 4.7 to 6.1 ms by prompt, one run each, where 5 ms measured in the chain were
-asked for. The branch's garbage-first test passed (1226_*_p_dsabfr_b, chunks of 2048 and 512, 16 runs, 0 words differ; same prefill code as the prepared merge ccccd422a21). bf8 alone in the chain of layers 0 to 5, both forms alternating 150 times in one opening
-(1226_223109_p_rel_ab; conversion and bar committed before the run, d8e990d87e0): 6.71 ms a chunk (95% 5.82 to 8.51), 5.00 asked for. So the branch goes into the first round's build
-(d5da20123ad); the prefill paths are run again on it. Whole prompts showed less for bf8 alone, 4.7 to 6.1 ms; why the chain shows more is not known, so read it as 5 to 7. Whole branch, without the server: 32,768 tokens
-5.01 -> 4.90 s, 131,072 tokens 24.46 -> 23.96 s. Uneven edges (1226_*_p_dsaedge3, 8 sequences of chunks of 2048, 512 and 128, one of them with a single token behind 2048, up to position 4,096): 0 words differ; it passed two
-minutes after the merge, which should have waited for it.
-
-**The first soak of the first eval round's build (d5da20123ad) FAILED after 11 minutes (1226_234850_soak, rc 1; 14,481 steps of 16 users, 378 prompts, 0 wrong tokens before): the host reported the tokens of feed 17,675 as gone.**
-A fault in served code, in every build before 1ad471a7b39: the reader (tt/engram/engram.cpp, eng_loop_tokens) looked first at the feed's place and then whether the feed had been served. If it lost its CPU between the two and the
-feed arrived meanwhile, it took it for one that is gone, raised, and the server would have ended for all users. That it was this and not another fault follows by elimination: the caller was two feeds ahead at most, not 256, and the
-feed was not a reload. Fix: the two looks in the other order, the clock before both; nothing on the devices changes. tests/test_engram_gap.py (host only) puts a pause of 2 ms between the looks: old order 369 of 400 feeds reported gone,
-new order 0 of 400; as shipped 0 of 20,000. The first round's build is therefore 1ad471a7b39 = d5da20123ad + this fix, and its soak starts anew. (Its first start, 1227_003734_soak, was
-ended by the queue's watchdog after 200 s without output: compiling, after a job with other kernels; no test ran.) The soak of 1ad471a7b39 PASSED (1227_004957_soak, 30 minutes, drafter off, pages from the whole pool): 72039 steps of 16 users, 6795 of one, 747 stretches, 1593 prompts, 98 whole ones with 1316 steps between their calls, 0 wrong, longest wait 59 ms. The results on d5da20123ad above hold for it: same kernels, programs and weights.
-
-Known limit of the first round's build, by review after that defect: if the whole server process stands still for longer than a wait's limit (10 s) in the middle of a step, the wait can end as a timeout although the devices answered,
-and the server ends. Shown on the host by stopping the process (9 s of 10 s: 1 of 3 waits), never seen in a run. The next build counts running time only. The drafter's host code (tt/spec) was held at each of its 277 places
-(tests/test_spec_gap.py, 69 s, PASS): no wrong token, no exception.
-
-Soaks up to 0c4763cf7d0 took their pages from the first 4,096 of a pool of that size; the server's pool has 6,144, so group numbers of more than 16 bits had been used only in the server. From a3e5333907b on the soak takes
-its pages from all over the server's pool.
+Soaks and prefill path tests of earlier builds, with the faults they found: HISTORY.md. Before the fix in 1ad471a7b39 a soak had stopped after 11 minutes because the host took an answer that arrived late for one that was gone; the server would have ended for all users.
 
 ## Changes outside the model folder
 
