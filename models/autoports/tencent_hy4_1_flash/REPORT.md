@@ -238,6 +238,17 @@ or both fail, the fitted ones stay unless their error of the end token's probabi
 Both sets hold the rule, so it is no defect and the fitted experts stay the default. Limits of this: nine replies carry 98 % of fp32's count, so differences below about 4 points per reply cannot be seen; only prompts without such a token in
 the history were compared; "not worse" is shown, "better" is not. The sampler fits: 5.4 +-1.7 expected over the 66 replies read on the devices, 4 seen. A client that parses such replies should cut at the first special token.
 
+**Words in another script inside English replies: the model's own, and drawn as often as they should be (2026-12-28).** 33 of the 198 GPQA replies and 57 of the 500 MMLU-Pro replies hold single Chinese, Russian or other words in their thinking ("complex颜色?" for colour; a few fit nothing), one reply of each eval
+also in its answer. `evals/scan.py` lists only replies with three such characters or more (15 and 18). About 6 times as many as fp32's probabilities on own_* suggest, so three things were tested, each with a rule committed before its first number:
+
+| Question | Result | Limit |
+|---|---|---|
+| Do our number formats make such tokens likelier? fp32 against the boards (plain experts) on own_*, against fp32 with all shipped formats on own_131k_b, 14,259 positions (`ref/foreign_script.py`) | expected count 0.198 against 0.183: 1.08 times (shipped formats alone 0.90) | 1.5 times: met |
+| Does the sampler's arithmetic draw rare tokens too often? 3.4 million draws on the host (`ref/foreign_draws.py`) | foreign 51, expected 45.7; tokens with p below 1e-8 16, expected 17.0 | 3 standard errors: met |
+| Did the boards draw as their own probabilities say? All 198 GPQA replies, 2,008,683 tokens, once more through the 16-user program (`tests/test_foreign.py`, 1228_003444_foreign) | begun 92 times, expected 83.7 +-16.7; never where all foreign tokens together had less than 1e-6; tokens with p below 1e-5 22, expected 21.6 | met |
+
+Up to the first such word of a reply there are 32, expected 31.0 (1.6e-5 per token; fp32 on own_* 1.3e-5); the others follow it, because the model copies what it wrote. Not measured: fp32 on the GPQA replies themselves. The card's top_p of 1.0 leaves the tail open; a client that minds can send a lower one (it is then sampled on the host).
+
 Task lists fixed before the first run: `evals/tasklists.json` (seed 20261225). The card gives no scores for this instruct model that these could be compared with.
 
 ## API parameter tests
