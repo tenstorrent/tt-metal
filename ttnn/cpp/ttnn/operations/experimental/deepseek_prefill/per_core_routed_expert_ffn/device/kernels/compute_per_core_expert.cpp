@@ -23,48 +23,7 @@
 #include "api/compute/pack_untilize.h"
 #include "api/dataflow/circular_buffer.h"
 
-#if defined(TRISC_PACK) || defined(TRISC_MATH)
-#include "ckernel_sfpu_exp.h"
-#include "ckernel_sfpu_recip.h"
-#include "llk_math_eltwise_binary_sfpu_macros.h"
-
-namespace ckernel::sfpu {
-
-// out = act(gate, up) in fp32 dest. SWIGLU_OAI: (clamp(up, +-7) + 1) * g * sigmoid(1.702 g), g = min(gate, 7);
-// otherwise SiLU-GLU: up * gate * sigmoid(gate). The sigmoid's argument is clamped to [-50, 80] (to [-50, 7] for
-// SwiGLU-OAI), so exp never overflows and needs no guards (below -50 the output is ~1e-20 instead of ~0).
-// exp: the fp32 Juffa exp with log2(e) and -ln2_hi in programmable registers; reciprocal: two Newton steps.
-template <int ITERATIONS, bool SWIGLU_OAI>
-inline void calculate_routed_expert_glu(const uint gate_tile_idx, const uint up_tile_idx, const uint out_tile_idx) {
-    constexpr uint dst_tile_size = 32;
-    for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat gate = sfpi::dst_reg[gate_tile_idx * dst_tile_size];
-        sfpi::vFloat up = sfpi::dst_reg[up_tile_idx * dst_tile_size];
-        sfpi::vFloat neg_x;
-        if constexpr (SWIGLU_OAI) {
-            gate = sfpi::clamp(gate, -50.0f, 7.0f);
-            up = sfpi::clamp(up, -7.0f, 7.0f);
-            up = up + 1.0f;
-            neg_x = gate * -1.702f;
-        } else {
-            neg_x = sfpi::clamp(gate, -50.0f, 80.0f) * -1.0f;
-        }
-        const sfpi::vFloat e = _sfpu_exp_fp32_accurate_<true /*unsafe*/>(
-            neg_x, sfpi::vConstFloatPrgm1, sfpi::vConstFloatPrgm2, EXP_FP32_P0, EXP_FP32_P1);
-        const sfpi::vFloat sig = sfpu_reciprocal_iter<2>(1.0f + e);
-        sfpi::dst_reg[out_tile_idx * dst_tile_size] = up * (gate * sig);
-        sfpi::dst_reg++;
-    }
-}
-
-inline void routed_expert_glu_init() {
-    recip_init<false, false>();
-    sfpi::vConstFloatPrgm1 = EXP_FP32_LOG2E;
-    sfpi::vConstFloatPrgm2 = EXP_FP32_NEG_LN2_HI;
-}
-
-}  // namespace ckernel::sfpu
-#endif
+#include "routed_expert_glu.hpp"
 
 namespace {
 
@@ -92,15 +51,7 @@ constexpr uint32_t P_MAX = MT * DT;
 
 #if defined(TRISC_PACK) || defined(TRISC_MATH)
 FORCE_INLINE void glu(uint32_t gate, uint32_t up, uint32_t out) {
-    SFPU_BINARY_CALL(
-        DST_SYNC_MODE,
-        DST_ACCUM_MODE,
-        calculate_routed_expert_glu,
-        (8, SWIGLU_OAI),
-        gate,
-        up,
-        out,
-        ckernel::VectorMode::RC);
+    ckernel::routed_expert_glu_tile<SWIGLU_OAI>(gate, up, out);  // the header's default degree / Newton steps
 }
 #endif
 
@@ -133,7 +84,7 @@ FORCE_INLINE uint32_t share(uint32_t v) {
 void kernel_main() {
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_x, cb_gate_up, cb_hidden);
     clear_dest();
-    PACK((llk_math_eltwise_binary_sfpu_init<SfpuType::unused>(ckernel::sfpu::routed_expert_glu_init)));
+    PACK((ckernel::routed_expert_glu_init<SWIGLU_OAI>()));
 
     CircularBuffer cbxrm(cb_x_rm), cbgu(cb_gate_up), cbdn(cb_down), cbx(cb_x), cbh(cb_hidden), cbpart(cb_partial),
         cbout(cb_out), cbplan(cb_plan);
