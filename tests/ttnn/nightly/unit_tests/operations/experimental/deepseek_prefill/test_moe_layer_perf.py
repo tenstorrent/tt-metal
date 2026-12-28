@@ -320,10 +320,12 @@ def pcc_rmse(got, want):
         "base,pack_x,overlap,pack_routing,all,fuse_back",
         "base,fuse_back",
         "fuse_back,rs_workers3,rs_workers4,rs_workers5,rs_workers6,rs_workers4_sync4",
+        "fuse_back,rs_workers3",
+        "base,all",
     ],
-    ids=["baseline_stages", "variants", "opt", "rs_sweep"],
+    ids=["baseline_stages", "variants", "opt", "rs_sweep", "prod", "sep"],
 )
-@pytest.mark.parametrize("rows", [7264], ids=["rows7264"])
+@pytest.mark.parametrize("rows", [7264, 14528], ids=["rows7264", "rows14528"])
 @pytest.mark.parametrize(
     "mesh_device, device_params",
     [pytest.param((4, 8), {**ring_params_8k_req_exact_devices, "trace_region_size": 200_000_000}, id="4x8")],
@@ -341,7 +343,7 @@ def test_moe_layer_perf(mesh_device, device_params, rows, variants):
         except RuntimeError as e:  # a setting the mesh does not support (e.g. more links than it has)
             logger.warning(f"MOE LAYER {name}: not run ({str(e).splitlines()[0]})")
             continue
-        if os.environ.get("MOE_LAYER_DUMP") and name == names[-1] == "fuse_back":  # compared across builds
+        if os.environ.get("MOE_LAYER_DUMP") and name == names[-1] and name in ("fuse_back", "all"):  # compared across builds
             torch.save(out.bfloat16(), os.environ["MOE_LAYER_DUMP"])
         if ref is None:
             ref = out
