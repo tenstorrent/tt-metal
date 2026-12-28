@@ -4017,8 +4017,13 @@ class ttMLA:
         )
         # k_chunk_size must be a multiple of 32 that divides TOPK. Each chunk ends in a flash rescale, so scaled-FP8
         # KV (staged in L1, see kv_stage in sparse_sdpa_common.hpp) takes 256-key chunks: 3-7% faster than 128 on
-        # GLM-5.3.
-        chunks = (256, 128, 64, 32) if kvpe.format == MlaKvCacheFormat.SCALED_FP8 else (128, 64, 32)
+        # GLM-5.3. So does BF16 KV on Wormhole, also staged (5-10%), unless q is in L1: both do not fit.
+        large_chunks = kvpe.format == MlaKvCacheFormat.SCALED_FP8 or (
+            kvpe.format == MlaKvCacheFormat.BF16_RM
+            and not self._is_blackhole
+            and q_rm.memory_config().buffer_type == ttnn.BufferType.DRAM
+        )
+        chunks = (256, 128, 64, 32) if large_chunks else (128, 64, 32)
         k_chunk = next((c for c in chunks if idx.shape[-1] % c == 0), 32)
         # A compact buffer is addressed by slot directly, with no block-cyclic remap.
         block_cyclic = (

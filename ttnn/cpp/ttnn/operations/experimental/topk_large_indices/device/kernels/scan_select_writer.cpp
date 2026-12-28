@@ -2,10 +2,10 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Writes the index rows the workers finish (see scan_select_common.hpp).
+// Writes the index rows the workers finish, and is itself the last worker (see scan_select_common.hpp).
 
 #include "api/dataflow/dataflow_api.h"
-#include "ttnn/operations/experimental/topk_large_indices/device/kernels/scan_select_common.hpp"
+#include "ttnn/operations/experimental/topk_large_indices/device/kernels/scan_select_rank.hpp"
 
 void kernel_main() {
     using namespace scan_select;
@@ -25,14 +25,23 @@ void kernel_main() {
     const uint32_t base = get_read_ptr(cb_block);
     volatile tt_l1_ptr uint32_t* hdr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
 
-    for (uint32_t row = 0; row < num_rows; ++row) {
-        const uint32_t w = row % num_workers;
-        const uint32_t nth = row / num_workers;
-        while (hdr[hdr_out_ready + w] <= nth) {
+    uint32_t sent[num_workers] = {};
+    uint32_t left = num_rows;
+    const auto send_finished = [&] {
+        for (uint32_t w = 0; w < num_workers; ++w) {
+            if (hdr[hdr_out_ready + w] == sent[w]) {
+                continue;
+            }
+            const uint32_t row = start_row + sent[w] * num_workers + w;
+            noc_async_write(worker_base(base, w) + out_offset, output.get_noc_addr(row), row_bytes);
+            noc_async_writes_flushed();
+            hdr[hdr_out_taken + w] = ++sent[w];
+            --left;
         }
-        noc_async_write(worker_base(base, w) + out_offset, output.get_noc_addr(start_row + row), row_bytes);
-        noc_async_writes_flushed();
-        hdr[hdr_out_taken + w] = nth + 1;
+    };
+    run_worker<k>(base, num_workers - 1, num_rows, send_finished);
+    while (left != 0) {
+        send_finished();
     }
     noc_async_write_barrier();
     cb_pop_front(cb_writer_go, 1);

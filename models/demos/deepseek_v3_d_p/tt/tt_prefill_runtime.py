@@ -2439,6 +2439,7 @@ class TtPrefillRuntime:
         indexer_indices: Optional[ttnn.Tensor] = None,
         mtp_id_segments: tuple = (),
         dflash_partial: Optional[ttnn.Tensor] = None,
+        sync: bool = True,
     ) -> Union[None, ttnn.Tensor, list]:
         """Prefill ONE chunk into user `slot_id`'s slice of the engine-owned `kv_caches`.
 
@@ -2495,6 +2496,8 @@ class TtPrefillRuntime:
                 When forwards_indexer_indices, read outbound_indexer_indices after this call.
             mtp_id_segments: a non-first rank's ``(chunk ids, lookahead ids)``, received as D2D segments
                 with the activation. Deallocated here. Non-first ranks only, when MTP is on.
+            sync: traced only: wait for the device to finish the chunk. False returns once the replay is enqueued,
+                for a caller that feeds several runtimes from one thread.
 
         Returns:
             None on the last rank. Otherwise the activation to send downstream, or with MTP on the list
@@ -2557,10 +2560,19 @@ class TtPrefillRuntime:
                 "use_trace: on_mtp_complete is a host callback and cannot fire from a replay; the MTP "
                 "outputs stay on device"
             )
-            assert metadata_msg is not None, (
-                "use_trace: prefill_chunk needs the packed metadata_msg to populate the per-chunk metadata "
-                "on-device (the traced serving loop always carries it; the eager warm-up passes host ints)"
-            )
+            if metadata_msg is None and not self._metadata_staged:
+                assert None not in (slot_id, actual_start, actual_end) and self._trace_d2h_service is None, (
+                    "use_trace: without metadata_msg, prefill_chunk needs slot_id, actual_start and actual_end on "
+                    "host, and no D2H ack service (its record is the packed message)"
+                )
+                write_chunk_metadata(
+                    self._trace_metadata,
+                    (slot_id, actual_start, actual_end),
+                    mesh_device=self.mesh_device,
+                    chunk_size_global=self.config.chunk_size,
+                    sp_axis=self.config.sp_axis,
+                )
+                self._metadata_staged = True
             self._trace_slot_id = slot_id
             self._trace_pos_start = actual_start
             self._trace_pos_end = actual_end
@@ -2591,7 +2603,7 @@ class TtPrefillRuntime:
                 dflash_partial=dflash_partial,
             )
             controller = self._dispatch_captures[0] if self._replays_dispatching(actual_start) else self._controller
-            controller.replay(variant=mtp_variant)
+            controller.replay(variant=mtp_variant, sync=sync)
 
             # Non-last rank: return the persistent output activation (replay just refreshed it) for the
             # driver to forward downstream over D2D. Last/single rank: the populated KV cache is the output.

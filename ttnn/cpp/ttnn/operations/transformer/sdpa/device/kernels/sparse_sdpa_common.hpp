@@ -128,10 +128,10 @@ namespace split_rt_arg {
 enum : uint32_t { TOK_START = 0, TOK_COUNT, HEAD_C0, TAIL_C1, PREV_NOC_X, PREV_NOC_Y, STAGE_CORE_INDEX, END };
 }
 
-// KV staging (scaled FP8 KV). Most picks of a call repeat: a GLM-5.3 layer reads 160 x 2048 picks per chip from
-// 10K-110K distinct rows. Before attention the op copies the hottest blocks of the picks' logical rows into
-// the free L1 of its cores and gathers the picks inside them from there; the rest still come from DRAM, so the output
-// does not depend on the staging. Knobs: sparse_sdpa_tuning.hpp.
+// KV staging (scaled FP8 KV, and BF16 KV on Wormhole). Most picks of a call repeat: a GLM-5.3 layer reads 160 x 2048
+// picks per chip from 10K-110K distinct rows. Before attention the op copies the hottest blocks of the picks' logical
+// rows into the free L1 of its cores and gathers the picks inside them from there; the rest still come from DRAM, so
+// the output does not depend on the staging. Knobs: sparse_sdpa_tuning.hpp.
 //   1. Every SAMPLER_STRIDE-th reader posts the blocks of SAMPLES picks of its first token to core 0 (COUNT_SEM).
 //   2. Core 0 picks the blocks (BlockPlan) and multicasts the staged block list with its length + 1 on the stage_mcast
 //      flag (kernel_lib mcast). Each RISC maps logical block -> staged block in its own memory (KvStage::table).
@@ -154,16 +154,25 @@ struct Alignment {
     uint32_t l1;
     uint32_t dram;
 };
-constexpr uint32_t MAX_BLOCKS = 1024;  // KvStage::table entries (a power of two)
-constexpr uint8_t NOT_STAGED = 0xff;   // table entry of a block in DRAM (block NOT_STAGED is past any staging)
+// KvStage::table entries (a power of two): a Wormhole RISC has 4 KB of local memory.
+constexpr uint32_t max_blocks(bool wormhole) { return wormhole ? 256 : 1024; }
+#if defined(ARCH_WORMHOLE)
+constexpr uint32_t MAX_BLOCKS = max_blocks(true);  // kernels only: the host passes the arch to max_blocks
+#else
+constexpr uint32_t MAX_BLOCKS = max_blocks(false);
+#endif
+constexpr uint8_t NOT_STAGED = 0xff;  // table entry of a block in DRAM (block NOT_STAGED is past any staging)
 constexpr uint32_t MAX_STAGED_BLOCKS = NOT_STAGED - 1;
 using BlockId = uint16_t;                // a block in sample slots and the staged block list
 constexpr BlockId PAST_BLOCKS = 0xffff;  // a sampled row past every block: plan() drops ids >= the cache's blocks
 static_assert(MAX_BLOCKS <= PAST_BLOCKS);
-// The staging can run: whole run groups per block, and a block-cyclic chunk holds whole run groups.
+// The staging can run: whole run groups per block, and a block-cyclic chunk holds whole run groups (single-row runs
+// need no consecutive pages, so they take any chunk).
 constexpr bool supported(bool block_cyclic, uint32_t chunk_local, uint32_t num_banks) {
     const uint32_t group = num_banks * run_rows(block_cyclic, chunk_local, num_banks);
-    return group > 0 && (1u << tuning::BLOCK_SHIFT) % group == 0 && (!block_cyclic || chunk_local % group == 0);
+    // (block_rows holds whole groups of the longest run, so of every run)
+    return group > 0 &&
+           (!block_cyclic || run_rows(block_cyclic, chunk_local, num_banks) == 1 || chunk_local % group == 0);
 }
 // Front of the staging CB: a sample slot per sampler and a scratch one (a uint32_t count, then that many BlockIds;
 // written by sample_picks, read by BlockPlan::plan), then the staged block list; the staged rows follow.
@@ -193,18 +202,21 @@ constexpr uint32_t core_rows(uint32_t pages, uint32_t slot_bytes, uint32_t num_c
     const uint32_t meta_pages = div_up(meta_bytes(num_cores, a), slot_bytes);
     return pages > meta_pages ? (pages - meta_pages) / run * run : 0;
 }
-// log2 of the staged block of a cache of kv_rows rows: tuning::BLOCK_SHIFT, or larger when that many blocks overflow
-// the table (the partial last block and the sentinel entry MAX_BLOCKS - 1 must stay in it).
-constexpr uint32_t block_shift(uint32_t kv_rows) {
-    uint32_t s = tuning::BLOCK_SHIFT;
-    while ((kv_rows >> s) + 2 > MAX_BLOCKS) {
-        ++s;
+// Logical rows of a staged block of a cache of kv_rows rows: 2^shift (tuning::BLOCK_SHIFT), less what does not fill
+// whole run groups (12 banks: 960 of 1024, 2016 of 2048), or a larger power when that many blocks overflow the table
+// (the partial last block and the sentinel entry MAX_BLOCKS - 1 must stay in it).
+constexpr uint32_t block_rows(uint32_t kv_rows, uint32_t num_banks, uint32_t shift, uint32_t table_blocks) {
+    const uint32_t group = num_banks * tuning::MAX_RUN_ROWS;
+    uint32_t rows = (1u << shift) / group * group;
+    while (rows == 0 || kv_rows / rows + 2 > table_blocks) {
+        ++shift;
+        rows = (1u << shift) / group * group;
     }
-    return s;
+    return rows;
 }
 constexpr uint32_t cap_blocks(
-    uint32_t pages, uint32_t slot_bytes, uint32_t num_cores, uint32_t run, Alignment a, uint32_t shift) {
-    const uint32_t b = (core_rows(pages, slot_bytes, num_cores, run, a) * num_cores) >> shift;
+    uint32_t pages, uint32_t slot_bytes, uint32_t num_cores, uint32_t run, Alignment a, uint32_t block) {
+    const uint32_t b = core_rows(pages, slot_bytes, num_cores, run, a) * num_cores / block;
     return b < MAX_STAGED_BLOCKS ? b : MAX_STAGED_BLOCKS;
 }
 // The staging cores' NoC coordinates in the reader's and the writer's common runtime args: one Xy (x | y << COORD_BITS)
@@ -269,8 +281,8 @@ enum : uint32_t {
     STAGE_NUM_BANKS,     // kv's DRAM banks (its pages are dealt round-robin over them)
     STAGE_L1_ALIGNMENT,  // kv_stage::Alignment
     STAGE_DRAM_ALIGNMENT,
-    STAGE_BLOCK_SHIFT,  // kv_stage::block_shift of the cache
-    GATHER_SLABS,       // scaled KV: 32-row slabs per gather request (compute's DQ_SLAB_GROUP; divides the chunk)
+    STAGE_BLOCK_ROWS,  // kv_stage::block_rows of the cache (1 without staging)
+    GATHER_SLABS,      // scaled KV: 32-row slabs per gather request (compute's DQ_SLAB_GROUP; divides the chunk)
     END,
 };
 }  // namespace reader_ct_arg
@@ -318,7 +330,7 @@ enum : uint32_t {
     STAGE_NUM_BANKS,
     STAGE_L1_ALIGNMENT,
     STAGE_DRAM_ALIGNMENT,
-    STAGE_BLOCK_SHIFT,
+    STAGE_BLOCK_ROWS,
     END,
 };
 }  // namespace writer_ct_arg

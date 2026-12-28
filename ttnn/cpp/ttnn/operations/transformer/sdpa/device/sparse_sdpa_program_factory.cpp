@@ -91,6 +91,8 @@ struct OpDims {
     uint32_t Skt;                // tiles per chunk along keys
     uint32_t Sqt;                // query tile-rows (32 heads each)
     uint32_t packed_page_bytes;  // scaled FP8 packed row stride (0 otherwise)
+    uint32_t stage_slot_bytes;   // a staged KV row (kv_stage)
+    bool block_cyclic;           // kv pages are not in logical order (a cache on one device is)
     tt::DataFormat q_df;         // native (row-major) Q format
     tt::DataFormat kv_df;        // native (row-major) KV format
 };
@@ -117,6 +119,8 @@ OpDims op_dims(const SparseSDPAParams& attrs, const SparseSDPAInputs& t) {
         .Skt = attrs.k_chunk_size / TILE_WIDTH,
         .Sqt = H / TILE_HEIGHT,
         .packed_page_bytes = scaled_kv ? static_cast<uint32_t>(t.kv.mesh_buffer().aligned_page_size()) : 0u,
+        .stage_slot_bytes = static_cast<uint32_t>(t.kv.mesh_buffer().aligned_page_size()),
+        .block_cyclic = attrs.has_block_cyclic() && attrs.block_cyclic->sp > 1,
         .q_df = tt::tt_metal::datatype_to_dataformat_converter(t.q.dtype()),
         .kv_df = tt::tt_metal::datatype_to_dataformat_converter(t.kv.dtype()),
     };
@@ -233,7 +237,7 @@ tt::tt_metal::ProgramDescriptor::CBDescriptors make_cbs(
         }
     }
     if (stage_pages > 0) {
-        cb(cb_stage, d.packed_page_bytes, stage_pages, d.kv_df);  // staging metadata, then the rows
+        cb(cb_stage, d.stage_slot_bytes, stage_pages, d.kv_df);  // staging metadata, then the rows
     }
     return cbs;
 }
@@ -275,10 +279,13 @@ SparseSDPAOperation::SparseSDPAProgramFactory::Plan SparseSDPAOperation::SparseS
     const uint32_t Sqt = t.q.logical_shape()[1] / tt::constants::TILE_HEIGHT;
     const uint32_t n_chunks = t.indices.logical_shape()[3] / attrs.k_chunk_size;
     const uint32_t num_cores = attrs.worker_core_grid.num_cores();
-    // BF16 and plain FP8 KV: split-K only when every token gets two cores (2S <= cores); with more rows it was
+    // BF16 kv on Wormhole, where DRAM paces the op: with the rows staged in L1 (below), split-K
+    // pays too. Not measured on Blackhole.
+    const bool wormhole_bf16 = t.kv.dtype() == DataType::BFLOAT16 && t.kv.device()->arch() == tt::ARCH::WORMHOLE_B0;
+    // Other BF16 and plain FP8 KV: split-K only when every token gets two cores (2S <= cores); with more rows it was
     // slower in most measured shapes.
-    const bool split_k_ok =
-        !t.attention_sink.has_value() && Sqt <= 4 && n_chunks > 1 && (attrs.has_scaled_kv() || 2 * S <= num_cores);
+    const bool split_k_ok = !t.attention_sink.has_value() && Sqt <= 4 && n_chunks > 1 &&
+                            (attrs.has_scaled_kv() || wormhole_bf16 || 2 * S <= num_cores);
     Plan plan{.split_k = split_k_ok && S > num_cores && (S % num_cores) != 0, .num_used = num_cores};
     // Small S (fewer query rows than cores, e.g. GLM chunk 1024/2048: 32/64 rows per chip on 96 cores): the
     // whole-token split leaves most cores idle at one token-time (~330 us, compute-bound). Deal the (token, chunk)
@@ -317,29 +324,34 @@ SparseSDPAOperation::SparseSDPAProgramFactory::Plan SparseSDPAOperation::SparseS
         plan = Plan{.split_k = false, .num_used = num_cores};
     }
     plan.k_slabs = min_slabs;
-    if (!attrs.has_scaled_kv()) {
+    if (!attrs.has_scaled_kv() && !wormhole_bf16) {
         return plan;
     }
-    // KV staging (kv_stage in sparse_sdpa_common.hpp) takes the L1 left after the op's other CBs (scaled FP8 kv, in
+    // KV staging (kv_stage in sparse_sdpa_common.hpp) takes the L1 left after the op's other CBs (in
     // the picks' logical rows, so block-cyclic caches stage too). The copy reads runs of one DRAM bank's consecutive
     // pages, so kv must be interleaved; staging is skipped when the cache or the L1 holds no whole block, or when the
     // grid is more worker rectangles than one hardware multicast covers (the staging plan is multicast to every core).
     namespace ks = ::sparse_sdpa::kv_stage;
-    const bool bc = attrs.has_block_cyclic();
+    const OpDims dims = op_dims(attrs, t);
+    const bool bc = dims.block_cyclic;
     const uint32_t chunk_local = bc ? attrs.block_cyclic->chunk_local : 0;
     const uint32_t banks = t.kv.device()->allocator()->get_num_banks(tt::tt_metal::BufferType::DRAM);
     // kv's rows: the cache, or a dispatch buffer's capacity (at least the rows the picks span).
     const uint32_t kv_rows = t.kv.logical_shape()[2];
-    const uint32_t shift = ks::block_shift(kv_rows);
+    const uint32_t block = ks::block_rows(
+        kv_rows,
+        banks,
+        wormhole_bf16 ? ::sparse_sdpa::tuning::BF16_BLOCK_SHIFT : ::sparse_sdpa::tuning::BLOCK_SHIFT,
+        ks::max_blocks(t.kv.device()->arch() == tt::ARCH::WORMHOLE_B0));
     const bool can_stage =
         !t.kv.memory_config().is_sharded() &&
         attrs.worker_core_grid.merge_ranges().ranges().size() <= dataflow_kernel_lib::MAX_MCAST_RECTANGLES &&
-        ks::supported(bc, chunk_local, banks) && (kv_rows >> shift) > 0;
-    const uint32_t slot_bytes = op_dims(attrs, t).packed_page_bytes;
+        ks::supported(bc, chunk_local, banks) && kv_rows / block > 0;
+    const uint32_t slot_bytes = dims.stage_slot_bytes;
     const uint32_t run = ks::run_rows(bc, chunk_local, banks);
     const auto stage_align = stage_alignment(*t.q.device());
     const auto blocks_for = [&](uint32_t stage_pages) {
-        return ks::cap_blocks(stage_pages, slot_bytes, num_cores, run, stage_align, shift);
+        return ks::cap_blocks(stage_pages, slot_bytes, num_cores, run, stage_align, block);
     };
     // Staging pages beside a K FIFO whose plan has this L1 footprint (0: no staging).
     const auto stage_pages_for = [&](uint64_t used) {
@@ -350,7 +362,7 @@ SparseSDPAOperation::SparseSDPAProgramFactory::Plan SparseSDPAOperation::SparseS
     };
     // Staged blocks worth a shallower K FIFO: STAGE_MIN_ROWS (at least one block), or every block of a smaller cache
     // (none when the cache cannot be staged).
-    const uint32_t want = can_stage ? std::min(std::max(STAGE_MIN_ROWS >> shift, 1u), kv_rows >> shift) : 0u;
+    const uint32_t want = can_stage ? std::min(std::max(STAGE_MIN_ROWS / block, 1u), kv_rows / block) : 0u;
     // The K FIFO depths that fit beside Q and output, deepest first, with the staging beside each: the halvings of the
     // chunk that divide it, then min_slabs (also the fallback when no deeper FIFO fits). The dequant group divides both
     // chunk and FIFO depth.
@@ -365,7 +377,8 @@ SparseSDPAOperation::SparseSDPAProgramFactory::Plan SparseSDPAOperation::SparseS
             depths.push_back({slabs, stage_pages, blocks_for(stage_pages)});
         }
     };
-    const uint32_t chunk_slabs = attrs.k_chunk_size / tt::constants::TILE_HEIGHT;
+    // (BF16 kv has one K buffer size, a whole chunk)
+    const uint32_t chunk_slabs = attrs.has_scaled_kv() ? attrs.k_chunk_size / tt::constants::TILE_HEIGHT : 0u;
     for (uint32_t slabs = chunk_slabs; slabs > min_slabs; slabs /= 2) {
         if (chunk_slabs % slabs == 0) {
             add_depth(slabs, false);
@@ -378,12 +391,12 @@ SparseSDPAOperation::SparseSDPAProgramFactory::Plan SparseSDPAOperation::SparseS
     const auto met = std::find_if(depths.begin(), depths.end(), [&](const Depth& d) { return d.blocks >= want; });
     auto chosen = met != depths.end() ? met : depths.begin();
     if (met != depths.end() && std::next(met) != depths.end() && met->blocks > 0 &&
-        std::next(met)->blocks >= 2 * met->blocks && kv_rows > LONG_CACHE_FACTOR * (met->blocks << shift)) {
+        std::next(met)->blocks >= 2 * met->blocks && kv_rows > LONG_CACHE_FACTOR * met->blocks * block) {
         chosen = std::next(met);
     }
     plan.k_slabs = chosen->slabs;
     plan.stage_pages = chosen->stage_pages;
-    plan.block_shift = plan.stage_pages > 0 ? shift : 0u;
+    plan.block_rows = plan.stage_pages > 0 ? block : 1u;
     return plan;
 }
 
@@ -435,14 +448,14 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
         static_cast<uint32_t>(device->allocator()->get_num_banks(tt::tt_metal::BufferType::DRAM)),
         stage_align.l1,
         stage_align.dram,
-        plan.block_shift};
+        plan.block_rows};
 
     // ---- compile-time args ----
     // CB ids are passed to each kernel as compile-time args (the SparseCB enum is the single source). Each block's
     // order is the kernel's *_ct_arg enum in sparse_sdpa_common.hpp; the TensorAccessorArgs chain last.
     // The cache layout is compile-time so the remap is fully optimized out for natural-order KV.
     std::array<uint32_t, 5> block_cyclic_ct{0, 1, 1, 0, 0};
-    if (attrs.has_block_cyclic()) {
+    if (d.block_cyclic) {
         const auto& bc = attrs.block_cyclic.value();
         const uint32_t seq_len_local = t.kv.logical_shape()[2] / bc.sp;
         block_cyclic_ct = {1, bc.chunk_local, bc.sp, seq_len_local - bc.chunk_local, bc.chunk_local * (bc.sp - 1)};

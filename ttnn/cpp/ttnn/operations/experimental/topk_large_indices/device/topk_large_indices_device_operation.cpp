@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include "kernels/scan_select_common.hpp"
 #include "topk_large_indices_device_operation.hpp"
 
 #include <tt-metalium/utils/math.hpp>
@@ -104,6 +105,12 @@ void validate_runtime_args(const operation_attributes_t& attrs, const tensor_arg
         n <= max_row_elements,
         "topk_large_indices initial implementation supports at most {} elements in the last dimension; got {}",
         max_row_elements,
+        n);
+    constexpr uint32_t max_scan_select_elements = scan_select::index_block * scan_select::max_index_blocks;
+    TT_FATAL(
+        input.device()->arch() == tt::ARCH::BLACKHOLE || n <= max_scan_select_elements,
+        "topk_large_indices supports at most {} elements in the last dimension on Wormhole; got {}",
+        max_scan_select_elements,
         n);
     const uint64_t input_row_bytes = static_cast<uint64_t>(n) * input.element_size();
     TT_FATAL(

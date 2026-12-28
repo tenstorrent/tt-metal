@@ -13,7 +13,12 @@ import pytest
 import torch
 
 import ttnn
-from tt_py_test_utils_common.utility_functions import run_for_blackhole, run_for_wormhole_b0_or_blackhole
+from tt_py_test_utils_common.utility_functions import (
+    is_wormhole_b0,
+    run_for_blackhole,
+    run_for_wormhole_b0,
+    run_for_wormhole_b0_or_blackhole,
+)
 from tests.ttnn.unit_tests.operations.sdpa.sparse_sdpa_test_utils import (
     skip_fp8_off_blackhole,
     ATTENTION_SINK_SHAPES,
@@ -917,7 +922,8 @@ def test_sparse_sdpa_scaled_fp8_split_k_small_s(device, H, S, T, TOPK, kc, nv_id
     ],
 )
 def test_sparse_sdpa_split_k_kv_formats(device, kv_dtype, H, S, T, TOPK, k_dim, v_dim, kc, nv_id, split):
-    """BF16 and plain FP8 KV must use split-K only when 2S <= cores and match the torch golden (PCC)."""
+    """BF16 and plain FP8 KV must use split-K only when 2S <= cores (on Wormhole, where BF16 KV is staged in L1: when S
+    does not divide over the cores) and match the torch golden (PCC)."""
     skip_fp8_off_blackhole(kv_dtype)
     grid = device.compute_with_storage_grid_size()
     cores = grid.x * grid.y
@@ -929,6 +935,8 @@ def test_sparse_sdpa_split_k_kv_formats(device, kv_dtype, H, S, T, TOPK, k_dim, 
     tt_q = bf16_dev(q, device)
     tt_kv = to_dev(kv if fp8 else kv.to(torch.bfloat16), device, kv_dtype)
     tt_idx = idx_dev(indices, device)
+    if is_wormhole_b0():
+        split = S % cores != 0
     assert split_k_ran(device, tt_q, tt_kv, tt_idx, kv_format, kc, v_dim) == split, f"expected split-K {split}"
     out = ttnn.transformer.sparse_sdpa(
         tt_q, tt_kv, tt_idx, v_dim, kv_format=kv_format, scale=k_dim**-0.5, k_chunk_size=kc
@@ -1191,3 +1199,43 @@ def test_sparse_sdpa_staged_kv_reuse_across_lengths(device):
             assert torch.equal(staged, unstaged), f"T={T}"
         if i > 0:
             assert device.num_program_cache_entries() == n, f"T={T} recompiled the staged program"
+
+
+# ---- BF16 kv: staged on Wormhole (12 DRAM banks: blocks of 2016 rows) ----
+@run_for_wormhole_b0()
+@pytest.mark.parametrize("nv_id", ["all", "causal"])
+@pytest.mark.parametrize("kc", [128, 256])
+def test_sparse_sdpa_staged_bf16_kv_exact(device, nv_id, kc):
+    """Staged and unstaged BF16 runs are bit-identical: picks in staged blocks, in the partial last block and sentinel
+    tails, with kv lengths on both sides of a block boundary sharing one staged program, and a cache batch slot."""
+    H, S, TOPK = 64, 160, 2048
+    nv_fn = {"all": lambda s: TOPK, "causal": lambda s: min(TOPK, 1 + s * 13)}[nv_id]
+    device.clear_program_cache()
+    for i, T in enumerate((3 * 2016 + 700, 2 * 2016 + 300, 4 * 2016)):
+        q, kv, indices = make_inputs(H, S, T, TOPK, K_DIM, nv_fn, seed=121 + i)
+        tt_q, tt_idx = bf16_dev(q, device), idx_dev(indices, device)
+        cache = bf16_dev(torch.cat([torch.zeros_like(kv), kv]), device)  # the picks read slot 1
+
+        def run(tt_kv):
+            out = ttnn.transformer.sparse_sdpa(
+                tt_q,
+                tt_kv,
+                tt_idx,
+                v_dim=V_DIM,
+                kv_format=ttnn.transformer.SparseKVFormat.BF16,
+                scale=SCALE,
+                k_chunk_size=kc,
+                cache_batch_idx=1,
+            )
+            return ttnn.to_torch(out)
+
+        unstaged, unstaged_cbs = run_counting_cbs(lambda: run(unstaged_kv(device, cache)))
+        n = device.num_program_cache_entries()
+        for repeat in range(2):
+            staged, staged_cbs = run_counting_cbs(lambda: run(cache))
+            assert torch.equal(staged, unstaged), f"T={T}"
+            if i == 0 and repeat == 0:
+                assert staged_cbs == unstaged_cbs + 1, "staging must take the free L1"
+        if i > 0:
+            assert device.num_program_cache_entries() == n, f"T={T} recompiled the staged program"
+        assert_pcc_per_token(unstaged, golden(q, kv, indices, SCALE, V_DIM))

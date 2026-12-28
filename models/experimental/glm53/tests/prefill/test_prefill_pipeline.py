@@ -22,6 +22,9 @@ Then GLM53_PIPELINE_PROMPTS prompts of the longest length run back to back, and 
 stage's device time (ACTIVITY lines) into the model's programs, waiting in the send or receive for another stage, and
 gaps with no program running.
 
+With 8 stages, every stage's chunk is recorded once, its receive and send included, and replayed for each chunk, so the
+host does not dispatch the ops one by one. GLM53_PREFILL_TRACE=0 turns that off (1 turns it on for 2 stages, untested).
+
 In one process, without tt-run, only the first Galaxy's stages run: a check that needs no second host.
 """
 
@@ -38,6 +41,8 @@ from models.common.utility_functions import is_wormhole_b0
 from models.demos.common.prefill.adapter import PrefillRunParams, get_adapter
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_y_device_params
+from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import mesh_shard_dims
+from models.demos.deepseek_v3_d_p.utils.sub_device_trace import CapturedCall
 from models.demos.deepseek_v3_d_p.utils.test_utils import WH_WORKER_L1_SIZE
 from models.experimental.glm53.tests.prefill.test_prefill_lengths import (
     CACHE_LEN,
@@ -55,6 +60,8 @@ STARTS = os.environ.get("GLM53_PREFILL_STARTS")  # every stage's first layer, "0
 PROMPTS = int(os.environ.get("GLM53_PIPELINE_PROMPTS", 3))  # back to back, for the activity of the stages
 SAVE = os.environ.get("GLM53_LENGTHS_DIR")  # the last rank writes each prompt's last hidden states here, on its host
 TEXT_ROWS = 5120  # tokens an accuracy line covers, whatever the chunk (GLM53_PREFILL_CHUNK)
+TRACE = os.environ.get("GLM53_PREFILL_TRACE", "1" if STAGES == 8 else "0") == "1"
+TRACE_REGION = int(os.environ.get("GLM53_PREFILL_TRACE_MB", 32)) << 20 if TRACE else 0
 SOCKET_BYTES = 2048  # send_direct_async writes the pages straight to the output; the FIFO carries only its handshake
 assert STAGES in (2, 8)
 # fabric links a direction: with 8 stages no token moves between chips to an expert, and dispatch has cores for 2 of the 4
@@ -144,8 +151,8 @@ class Stage:
             ttnn.ROW_MAJOR_LAYOUT,
         )
 
-    def receive(self, spec):
-        x = ttnn.empty(*spec, self.mesh, ttnn.DRAM_MEMORY_CONFIG)
+    def receive(self, spec, x=None):
+        x = ttnn.empty(*spec, self.mesh, ttnn.DRAM_MEMORY_CONFIG) if x is None else x
         ttnn.experimental.recv_direct_async(x, self.rx)
         return x
 
@@ -179,6 +186,7 @@ class Stage:
             weight_cache_path=adapter.weight_cache_path(STAGE_MESH, SP_AXIS),
             tp_shard_kv=True,
             overlap_shared_expert_with_dispatch=False,
+            use_trace=TRACE,
         )
         self.caches = adapter.allocate_kv_cache(mesh_device=self.mesh, hf_config=hf_config, params=params)
         self.runtime = adapter.build_runtime(mesh_device=self.mesh, hf_config=hf_config, params=params)
@@ -188,21 +196,93 @@ class Stage:
         if self.takes_indices:
             assert tuple(self.runtime.indexer_indices_shape()) == tuple(self.indices[0])
 
-    def chunk(self, ids, start, end):
-        """Enqueues one chunk: receive, this stage's layers, send."""
-        if self.first:
-            x = self.runtime.make_chunk_input(ids[start:end] + [0] * (start + CHUNK - end))
-        else:
-            x = self.receive(self.activation)
+    def compile_trace(self):
+        """Allocates what the trace reads and writes at fixed addresses, and compiles the stage's programs."""
+        if self.last:  # the forward returns nothing here: keep the last layer's output for the accuracy
+            self.hidden = ttnn.empty(*self.activation, self.mesh, ttnn.DRAM_MEMORY_CONFIG)
+            last_layer = self.first_layer + self.layers - 1
+            self.runtime._on_layer_hidden = lambda i, h: ttnn.copy(h, self.hidden) if i == last_layer else None
+        self.runtime.compile(self.caches)
+        self.input, self.input_indices = self.runtime.claim_persistent_input(), None
+        if self.takes_indices:
+            like = ttnn.empty(*self.indices, self.mesh, ttnn.DRAM_MEMORY_CONFIG)
+            (self.input_indices,) = self.runtime.claim_persistent_extras([like])
+            ttnn.deallocate(like)
+
+    def receive_inputs(self):
+        self.receive(self.activation, self.input)
+        if self.takes_indices:
+            self.receive(self.indices, self.input_indices)
+
+    def send_outputs(self, out):
+        self.send(out)
+        if self.gives_indices:  # they stay in a buffer of the model's
+            self.send(self.runtime.outbound_indexer_indices)
+
+    def warm_links(self):
+        """The transfers on the trace's own buffers, once: a capture cannot compile a program."""
+        if self.tx is not None:
+            out, metadata = self.runtime.send_warmup_inputs((0, 0, CHUNK))
+            self.send_outputs(out)
+            ttnn.deallocate(out)
+            ttnn.deallocate(metadata)
+        if self.rx is not None:
+            self.receive_inputs()
+
+    def capture(self):
+        self.runtime.capture_trace(self.caches)
+        self.receive_trace, self.send_trace = CapturedCall(self.mesh), CapturedCall(self.mesh)
+        if self.rx is not None:
+            self.receive_trace.capture(self.receive_inputs)
+        if not self.last:
+            self.hidden = self.runtime.trace_output
+        if self.tx is not None:
+            self.send_trace.capture(lambda: self.send_outputs(self.hidden))
+
+    def release(self):
+        self.receive_trace.release()
+        self.send_trace.release()
+        self.runtime.release_trace()
+
+    def to_host(self, hidden):
+        return ttnn.to_torch(hidden, mesh_composer=self.composer)[0, 0].to(torch.bfloat16)
+
+    def chunk(self, ids, start, end, capture=None):
+        """Enqueues one chunk: receive, this stage's layers, send. Its hidden states are appended to capture."""
+        tokens = ids[start:end] + [0] * (start + CHUNK - end) if self.first else None
+        if TRACE:
+            if self.first:
+                rows = torch.tensor(tokens).reshape(STAGE_MESH[SP_AXIS], 1, -1)
+                mapper = ttnn.ShardTensor2dMesh(self.mesh, mesh_shape=STAGE_MESH, dims=mesh_shard_dims(0, SP_AXIS))
+                ttnn.copy_host_to_device_tensor(
+                    ttnn.from_torch(rows, dtype=ttnn.uint32, mesh_mapper=mapper), self.input
+                )
+            else:
+                self.receive_trace.replay()
+            self.runtime.prefill_chunk(
+                self.input,
+                self.caches,
+                slot_id=0,
+                actual_start=start,
+                actual_end=end,
+                indexer_indices=self.input_indices,
+                sync=False,
+            )
+            if self.tx is not None:
+                self.send_trace.replay()
+            if capture is not None:
+                capture.append(self.to_host(self.hidden))
+            return
+        x = self.runtime.make_chunk_input(tokens) if self.first else self.receive(self.activation)
         indices = self.receive(self.indices) if self.takes_indices else None
         out = self.runtime.prefill_chunk(
             x, self.caches, slot_id=0, actual_start=start, actual_end=end, indexer_indices=indices
         )
         if self.tx is not None:
-            self.send(out)
-            if self.gives_indices:  # they stay in a buffer of the model's
-                self.send(self.runtime.outbound_indexer_indices)
+            self.send_outputs(out)
         if out is not None:
+            if capture is not None:
+                capture.append(self.to_host(out))
             ttnn.deallocate(out)
         if indices is not None and indices.is_allocated():
             ttnn.deallocate(indices)
@@ -270,6 +350,7 @@ def check_links(stages):
             fabric_payload_size=GLM53Config.FABRIC_PAYLOAD_SIZE,
             worker_l1_size=WH_WORKER_L1_SIZE,
             l1_small_size=GLM53Config.L1_SMALL_SIZE,
+            trace_region_size=TRACE_REGION,
         )
     ],
     indirect=True,
@@ -281,7 +362,6 @@ def test_prefill_pipeline(mesh_device):
     )
     assert not distributed or ranks == 2
     stages = build_stages(mesh_device, rank, ranks)
-    last = stages[-1].last
     check_links(stages)
 
     ids = prompt(max(LENGTHS))
@@ -293,6 +373,21 @@ def test_prefill_pipeline(mesh_device):
     for s in stages:
         s.build(adapter, hf_config)
         logger.info(f"READY rank {rank} stage {s.index}: layers {s.first_layer}-{s.first_layer + s.layers - 1}")
+    if TRACE:
+        for step in (Stage.compile_trace, Stage.warm_links, Stage.capture):
+            for s in stages:
+                step(s)
+    try:
+        measure(stages, rank, distributed, ids)
+    finally:
+        if TRACE:
+            for s in stages:
+                s.release()
+
+
+def measure(stages, rank, distributed, ids):
+    last = stages[-1].last
+    last_layer = stages[-1].first_layer + stages[-1].layers - 1
 
     def synchronize():
         for s in stages:
@@ -303,10 +398,11 @@ def test_prefill_pipeline(mesh_device):
         last program being enqueued."""
 
         def tap(layer, h):
-            if layer == LAYERS - 1:
-                capture.append(ttnn.to_torch(h, mesh_composer=stages[-1].composer)[0, 0].to(torch.bfloat16))
+            if layer == last_layer:
+                capture.append(stages[-1].to_host(h))
 
-        stages[-1].runtime._on_layer_hidden = tap if capture is not None else None
+        if last and not TRACE:  # the last stage's forward returns nothing
+            stages[-1].runtime._on_layer_hidden = tap if capture is not None else None
         chunks = [(start, min(start + CHUNK, length)) for start in range(0, length, CHUNK)] * prompts
         synchronize()
         if distributed:
@@ -317,7 +413,7 @@ def test_prefill_pipeline(mesh_device):
         for step in range(len(chunks) + len(stages) - 1):
             for i, s in enumerate(stages):
                 if 0 <= step - i < len(chunks):
-                    s.chunk(ids, *chunks[step - i])
+                    s.chunk(ids, *chunks[step - i], capture=capture if s is stages[-1] else None)
         enqueued = (time.perf_counter() - t0) * 1000
         synchronize()
         return (time.perf_counter() - t0) * 1000, enqueued
@@ -329,12 +425,12 @@ def test_prefill_pipeline(mesh_device):
     for length in sorted(LENGTHS, reverse=True):
         captured = []
         run(length, captured)  # also compiles
-        if last:
+        if last or not distributed:
             final[length] = torch.cat(captured)[:length]
             assert torch.isfinite(final[length].float()).all(), f"{length} tokens: non-finite output"
             if SAVE:
                 os.makedirs(SAVE, exist_ok=True)
-                torch.save(final[length].clone(), f"{SAVE}/pipeline_{LAYERS - 1}_{length}.pt")
+                torch.save(final[length].clone(), f"{SAVE}/pipeline_{last_layer}_{length}.pt")
         compiled = programs()
         times, enqueued = zip(*(run(length) for _ in range(REPEATS)))
         assert programs() == compiled, "a timed pass compiled programs"

@@ -8,19 +8,21 @@
 
 // Top-k of bf16 rows on the RISC-V cores alone, for architectures without the topk_xl low-level kernels.
 //
-// Each of a core's three compute RISC-Vs ranks whole rows by itself: the core's row r goes to worker r % 3. The
-// reader streams a row to its worker in chunks through a two-slot ring, and the writer sends out the finished index
-// rows. All of them share one L1 block, laid out below, and synchronize through single-writer counters in its header.
+// A core has four workers, its three compute RISC-Vs and the writer, and each ranks whole rows by itself: the core's
+// row r goes to worker r % 4. The reader streams a row to its worker in chunks through a small ring, and the writer
+// sends out the finished index rows. All of them share one L1 block, laid out below, and synchronize through
+// single-writer counters in its header.
 namespace scan_select {
 
-inline constexpr uint32_t num_workers = 3;
-inline constexpr uint32_t ring_slots = 2;
+inline constexpr uint32_t num_workers = 4;
 inline constexpr uint32_t chunk_keys = 2048;
 inline constexpr uint32_t chunk_bytes = chunk_keys * sizeof(uint16_t);
 // Candidates a worker holds before it trims them to the best k. More room means fewer trims.
 inline constexpr uint32_t cand_capacity = 8192;
 inline constexpr uint32_t max_k = 2048;
-inline constexpr uint32_t hist_bins = 256;
+// A candidate is one word, its key above the low 16 bits of its index; the rest of the index is its block of the row.
+inline constexpr uint32_t index_block = 65536;
+inline constexpr uint32_t max_index_blocks = 64;
 inline constexpr uint32_t sentinel = 0xFFFFFFFFu;
 
 // A long row's last chunks are scanned once before the row itself. The k-th best of any part of a row bounds the k-th
@@ -28,7 +30,10 @@ inline constexpr uint32_t sentinel = 0xFFFFFFFFu;
 // with position (recent keys), which would otherwise make almost every key a candidate. Four chunks reach past the
 // keys a causal 5120-token chunk masks out.
 inline constexpr uint32_t sample_chunks = 4;
-inline constexpr uint32_t sample_min_chunks = 12;
+inline constexpr uint32_t sample_min_chunks = 6;
+
+// The whole sample is in the ring at once: finding its k-th key takes two passes over it.
+inline constexpr uint32_t ring_slots = sample_chunks;
 
 constexpr uint32_t num_sampled(uint32_t num_chunks) { return num_chunks >= sample_min_chunks ? sample_chunks : 0; }
 // The row chunk streamed at position step: the sample, then the row from its start.
@@ -47,13 +52,12 @@ inline constexpr uint32_t hdr_bytes = hdr_words * sizeof(uint32_t);
 
 // Per-worker block, every part 64 B aligned.
 inline constexpr uint32_t ring_offset = 0;
-inline constexpr uint32_t cand_idx_offset = ring_offset + ring_slots * chunk_bytes;
-inline constexpr uint32_t cand_key_offset = cand_idx_offset + cand_capacity * sizeof(uint32_t);
-inline constexpr uint32_t tmp_idx_offset = cand_key_offset + cand_capacity * sizeof(uint16_t);
-inline constexpr uint32_t tmp_key_offset = tmp_idx_offset + max_k * sizeof(uint32_t);
-inline constexpr uint32_t out_offset = tmp_key_offset + max_k * sizeof(uint16_t);
-inline constexpr uint32_t hist_offset = out_offset + max_k * sizeof(uint32_t);
-inline constexpr uint32_t worker_bytes = hist_offset + 2 * hist_bins * sizeof(uint32_t);
+inline constexpr uint32_t cand_offset = ring_offset + ring_slots * chunk_bytes;
+inline constexpr uint32_t sorted_offset = cand_offset + cand_capacity * sizeof(uint32_t);
+inline constexpr uint32_t out_offset = sorted_offset + cand_capacity * sizeof(uint32_t);
+inline constexpr uint32_t bucket_end_offset = out_offset + max_k * sizeof(uint32_t);
+inline constexpr uint32_t block_end_offset = bucket_end_offset + 256 * sizeof(uint32_t);
+inline constexpr uint32_t worker_bytes = block_end_offset + max_index_blocks * sizeof(uint32_t);
 
 inline constexpr uint32_t block_bytes = hdr_bytes + num_workers * worker_bytes;
 

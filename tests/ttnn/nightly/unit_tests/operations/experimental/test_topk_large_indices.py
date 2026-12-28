@@ -2258,3 +2258,36 @@ def test_oracle_rejects_a_wrong_answer(expect_error, indices, message):
     row = torch.tensor([1.0, 3.0, 3.0, float("-inf"), 2.0, 3.0], dtype=torch.bfloat16)
     with expect_error(AssertionError, message):
         assert_topk_exact(row, indices, 6, k=len(indices))
+
+
+@pytest.mark.parametrize("k", [16, 2048])
+@pytest.mark.parametrize("n,valid_length", [(12288, 12288), (20480, 16385), (69632, 69001), (147456, 140001)])
+@pytest.mark.parametrize("order", ["rising", "falling", "hidden_tail", "random"])
+def test_topk_large_indices_scan_order(device, k, n, valid_length, order):
+    """Scores that keep raising the best k, cross zero while they do, or make the row's end a poor sample of it."""
+    torch.manual_seed(n + k)
+    noise = torch.randn(5, n)
+    ramp = torch.linspace(-20, 20, valid_length)
+    ramp = torch.nn.functional.pad(ramp, (0, n - valid_length), value=100.0)  # the stale tail would win every place
+    values = {
+        "rising": ramp + noise,
+        "falling": torch.where(ramp < 100, -ramp, ramp) + noise,
+        "hidden_tail": noise,
+        "random": torch.exp(3 * torch.randn(5, n)) * noise,
+    }[order]
+    if order == "hidden_tail":
+        values[:, valid_length - 8000 :] = float("-inf")
+        values[1, valid_length - 8000 : valid_length - 5900] = -1e-3
+    values[2] = values[2].round()  # few distinct values
+    values[3] = -values[3].abs() - 1  # nothing positive, not even past the valid length
+    values = values.to(torch.bfloat16)
+    values[values == 0] = 0.0  # torch ranks -0.0 and 0.0 as equal
+
+    got = ttnn.experimental.topk_large_indices(_to_device(values, device), k=k, valid_length=valid_length)
+
+    best, want = torch.sort(values[:, :valid_length].float(), stable=True, dim=-1, descending=True)
+    want = torch.where(best == float("-inf"), 0xFFFFFFFF, want)[:, :k]
+    if ttnn.device.is_wormhole_b0():  # ties in index order
+        _assert_indices(got, want, [5, k])
+    else:
+        _assert_topk_values_match_torch(values[:, :valid_length], got, k)

@@ -66,7 +66,7 @@ constexpr uint32_t stage_num_banks = get_compile_time_arg_val(sparse_sdpa::write
 constexpr sparse_sdpa::kv_stage::Alignment stage_align{
     get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::STAGE_L1_ALIGNMENT),
     get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::STAGE_DRAM_ALIGNMENT)};
-constexpr uint32_t stage_block_shift = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::STAGE_BLOCK_SHIFT);
+constexpr uint32_t stage_block_rows = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::STAGE_BLOCK_ROWS);
 static_assert(
     stage_align.l1 % NOC_L1_WRITE_ALIGNMENT_BYTES == 0 && stage_align.dram % NOC_DRAM_READ_ALIGNMENT_BYTES == 0);
 constexpr auto out_args = TensorAccessorArgs<sparse_sdpa::writer_ct_arg::END, sparse_sdpa::writer_common_arg::END>();
@@ -80,7 +80,8 @@ constexpr auto q_args =
 constexpr uint32_t stage_xy_arg = q_args.next_common_runtime_args_offset();  // staging cores' NoC coordinates
 
 constexpr uint32_t stage_run = sparse_sdpa::kv_stage::run_rows(block_cyclic, bc_chunk_local, stage_num_banks);
-using Stage = sparse_sdpa::KvStage<stage_num_cores, packed_row_bytes, stage_num_banks, stage_run, stage_block_shift>;
+constexpr uint32_t slot_row_bytes = scaled_kv ? packed_row_bytes : k_dim * kv_elem_bytes;  // a staged KV row
+using Stage = sparse_sdpa::KvStage<stage_num_cores, slot_row_bytes, stage_num_banks, stage_run, stage_block_rows>;
 
 // KV staging (kv_stage): copy the odd runs of core 0's staged blocks (see the reader). The reader waits for LIVE before
 // it hands this writer any gather. Once per op, so built for size (cold): the kernel config buffer holds every kernel's
@@ -103,11 +104,11 @@ __attribute__((cold, noinline)) void stage_kv(Stage& stage, const Kv& kv, uint32
         // The staged gathers (after LIVE) read other cores' copies; this setup overlaps the copy reads.
         Stage::init_coords(reinterpret_cast<const ks::Xy*>(get_common_arg_addr(stage_xy_arg)));
         Stage::build_table(
-            list, staged, get_common_arg_val<uint32_t>(sparse_sdpa::writer_common_arg::KV_ROWS) >> stage_block_shift);
+            list, staged, get_common_arg_val<uint32_t>(sparse_sdpa::writer_common_arg::KV_ROWS) / stage_block_rows);
         noc_async_read_barrier();
         noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(ks::WRITER_SEMAPHORE_ID)), 1);
     }
-    stage.rows = staged << stage_block_shift;
+    stage.rows = staged * Stage::BLOCK;
 }
 
 void kernel_main() {
@@ -277,14 +278,14 @@ void kernel_main() {
                     latent_row_bytes>(
                     noc, kv, stage, dst_l1, idx_ptr, base, 0, split, kv_batch_page_offset, scale_dst_l1);
             } else {
-                sparse_sdpa::trid_ring_gather<
+                sparse_sdpa::gather_rows<
+                    staging,
                     block_cyclic,
                     bc_chunk_local,
                     bc_sp,
                     bc_shard_stride_gap,
                     bc_slab_stride_gap,
-                    sparse_sdpa::tuning::K_TRID_RING>(
-                    noc, kv, dst_l1, idx_ptr, base, 0, split, k_row_bytes, kv_batch_page_offset);
+                    k_row_bytes>(noc, kv, stage, dst_l1, idx_ptr, base, 0, split, kv_batch_page_offset);
             }
             kack_cb.reserve_back(1);
             kack_cb.push_back(1);

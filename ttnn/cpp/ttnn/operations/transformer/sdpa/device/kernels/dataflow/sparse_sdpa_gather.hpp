@@ -190,15 +190,14 @@ FORCE_INLINE void trid_ring_gather(
     experimental::set_read_trid(noc, 0);  // restore untagged
 }
 
-// The staged KV rows (kv_stage in sparse_sdpa_common.hpp): whole blocks of 2^S logical rows, S = BlockShift. Logical
-// row n of the k-th staged block is staged row i = k * 2^S + n % 2^S. Staged rows go to cores in runs of RUN rows
+// The staged KV rows (kv_stage in sparse_sdpa_common.hpp): whole blocks of Block logical rows. Logical
+// row n of the k-th staged block is staged row i = k * Block + n % Block. Staged rows go to cores in runs of RUN rows
 // of one DRAM bank (kv pages are dealt round-robin over NumBanks banks, so rows i, i + NumBanks, ... are one contiguous
 // read): run u = (i / GROUP) * NumBanks + i % NumBanks lives on core u % NumCores at slots (u / NumCores) * RUN +
 // (i / NumBanks) % RUN, the same L1 address on every core.
-template <uint32_t NumCores, uint32_t SlotBytes, uint32_t NumBanks, uint32_t Run, uint32_t BlockShift>
+template <uint32_t NumCores, uint32_t SlotBytes, uint32_t NumBanks, uint32_t Run, uint32_t Block>
 struct KvStage {
-    static constexpr uint32_t BLOCK_SHIFT = BlockShift;  // logical rows per staged block: 1 << BLOCK_SHIFT
-    static constexpr uint32_t BLOCK_MASK = (1u << BlockShift) - 1;
+    static constexpr uint32_t BLOCK = Block;  // logical rows per staged block (kv_stage::block_rows)
     static constexpr uint32_t NUM_CORES = NumCores;
     static constexpr uint32_t NUM_BANKS = NumBanks;
     static constexpr uint32_t RUN = Run;
@@ -207,7 +206,7 @@ struct KvStage {
     uint32_t slots = 0;
     uint32_t rows = 0;  // staged rows (0: nothing staged)
     // Logical block -> staged block, NOT_STAGED for blocks in DRAM, in the RISC's local memory (zeroed at launch; built
-    // per call by build_table). Lookups wrap at MAX_BLOCKS: the last entry, past every cache block, catches sentinels.
+    // per call by build_table). Lookups clamp to the last entry, past every cache block, which catches sentinels.
     static inline uint8_t table[kv_stage::MAX_BLOCKS];
     static inline uint32_t coord[NumCores];  // NOC_TARG_ADDR_COORDINATE value of each core
 
@@ -220,8 +219,14 @@ struct KvStage {
 
     // Staged row of logical row n, or >= rows when n is in DRAM.
     FORCE_INLINE uint32_t staged_row(uint32_t n) const {
-        const uint32_t k = table[(n >> BlockShift) & (kv_stage::MAX_BLOCKS - 1)];
-        return (k << BlockShift) | (n & BLOCK_MASK);
+        const uint32_t b = n / BLOCK;
+        if constexpr ((BLOCK & (BLOCK - 1)) == 0) {
+            // A sentinel is all ones, so its block wraps to the last entry.
+            return table[b & (kv_stage::MAX_BLOCKS - 1)] * BLOCK + n % BLOCK;
+        } else {
+            const uint32_t k = table[b < kv_stage::MAX_BLOCKS ? b : kv_stage::MAX_BLOCKS - 1];
+            return k * BLOCK + (n - b * BLOCK);
+        }
     }
 
     // Picks lie in blocks [0, nblocks] (the last one partial) or are sentinels.
@@ -275,8 +280,9 @@ FORCE_INLINE void compiler_barrier() { asm volatile("" ::: "memory"); }
 // trid_ring_gather, except picks inside staged blocks are read from the staged copy and the
 // rest from `kv` in DRAM, issued with noc_async_read_one_packet_with_trid: the same destinations and ring (RingDepth
 // reads in flight). The landed rows' scales are expanded into the scale broadcast tiles at scale_tiles_l1 in order,
-// LANDED_BATCH rows per fence, so that work overlaps the reads still in flight.
+// LANDED_BATCH rows per fence, so that work overlaps the reads still in flight. Unscaled rows (Scaled false) have none.
 template <
+    bool Scaled,
     bool BlockCyclic,
     uint32_t ChunkLocal,
     uint32_t Sp,
@@ -299,7 +305,7 @@ FORCE_INLINE void trid_ring_gather_staged(
     uint32_t page_offset,
     uint32_t scale_tiles_l1) {
     constexpr uint32_t k_row_bytes = PackedRowBytes;
-    constexpr uint32_t ScaleBlocks = scale_block_count(LatentRowBytes);
+    [[maybe_unused]] constexpr uint32_t ScaleBlocks = scale_block_count(LatentRowBytes);
     static_assert(noc_mode == DM_DEDICATED_NOC, "reads are counted in noc_reads_num_issued (dedicated NoC mode)");
     constexpr uint32_t D = RingDepth;
     static_assert(
@@ -328,11 +334,13 @@ FORCE_INLINE void trid_ring_gather_staged(
             src = static_cast<uint32_t>(a);
         }
         noc_async_read_one_packet_with_trid(coord, src, dst, k_row_bytes, trid);
-        if (i >= D && i - D + 1 - handed >= tuning::LANDED_BATCH) {
-            compiler_barrier();
-            scatter_landed_scales<ScaleBlocks, FusedDequant, PackedRowBytes, LatentRowBytes>(
-                dst_l1, scale_tiles_l1, lo + handed, lo + i - D + 1);
-            handed = i - D + 1;
+        if constexpr (Scaled) {
+            if (i >= D && i - D + 1 - handed >= tuning::LANDED_BATCH) {
+                compiler_barrier();
+                scatter_landed_scales<ScaleBlocks, FusedDequant, PackedRowBytes, LatentRowBytes>(
+                    dst_l1, scale_tiles_l1, lo + handed, lo + i - D + 1);
+                handed = i - D + 1;
+            }
         }
         dst += k_row_bytes;
         trid = trid == D ? 1 : trid + 1;
@@ -341,10 +349,12 @@ FORCE_INLINE void trid_ring_gather_staged(
     for (uint32_t d = 0; d < to_drain; ++d) {
         noc_async_read_barrier_with_trid(((cnt - to_drain + d) % D) + 1);
     }
-    if (handed < cnt) {
-        compiler_barrier();
-        scatter_landed_scales<ScaleBlocks, FusedDequant, PackedRowBytes, LatentRowBytes>(
-            dst_l1, scale_tiles_l1, lo + handed, lo + cnt);
+    if constexpr (Scaled) {
+        if (handed < cnt) {
+            compiler_barrier();
+            scatter_landed_scales<ScaleBlocks, FusedDequant, PackedRowBytes, LatentRowBytes>(
+                dst_l1, scale_tiles_l1, lo + handed, lo + cnt);
+        }
     }
     noc_async_read_set_trid(0);
     noc_reads_num_issued[noc_index] += cnt;  // for the standard barriers
@@ -378,6 +388,7 @@ FORCE_INLINE void gather_scaled_rows(
     uint32_t scale_tiles_l1) {
     if constexpr (Staging) {
         trid_ring_gather_staged<
+            true,
             BlockCyclic,
             ChunkLocal,
             Sp,
@@ -395,6 +406,45 @@ FORCE_INLINE void gather_scaled_rows(
     }
 }
 
+// Unscaled KV: rows [lo, hi) of the picks from `base` into dst_l1, from the staged copy where there is one.
+template <
+    bool Staging,
+    bool BlockCyclic,
+    uint32_t ChunkLocal,
+    uint32_t Sp,
+    uint32_t ShardStrideGap,
+    uint32_t SlabStrideGap,
+    uint32_t RowBytes,
+    typename Stage,
+    typename Accessor>
+FORCE_INLINE void gather_rows(
+    Noc& noc,
+    const Accessor& kv,
+    const Stage& stage,
+    uint32_t dst_l1,
+    volatile tt_l1_ptr uint32_t* idx_ptr,
+    uint32_t base,
+    uint32_t lo,
+    uint32_t hi,
+    uint32_t page_offset) {
+    if constexpr (Staging) {
+        trid_ring_gather_staged<
+            false,
+            BlockCyclic,
+            ChunkLocal,
+            Sp,
+            ShardStrideGap,
+            SlabStrideGap,
+            tuning::STAGED_K_TRID_RING,
+            false,
+            RowBytes,
+            0>(kv, stage, dst_l1, idx_ptr, base, lo, hi, page_offset, 0);
+    } else {
+        trid_ring_gather<BlockCyclic, ChunkLocal, Sp, ShardStrideGap, SlabStrideGap, tuning::K_TRID_RING>(
+            noc, kv, dst_l1, idx_ptr, base, lo, hi, RowBytes, page_offset);
+    }
+}
+
 inline __attribute__((noinline)) void wait_sem_at_least(uint32_t sem_l1, uint32_t target) {
     noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_l1), target);
 }
@@ -405,14 +455,14 @@ inline __attribute__((noinline)) void inc_remote_sem(uint64_t core, uint32_t id)
 }
 
 // The kv_stage block of pick v, clamped to kv_stage::PAST_BLOCKS.
-template <uint32_t BlockShift>
+template <uint32_t Block>
 FORCE_INLINE uint32_t clamped_block(uint32_t v) {
-    return v >> BlockShift < kv_stage::PAST_BLOCKS ? v >> BlockShift : kv_stage::PAST_BLOCKS;
+    return v / Block < kv_stage::PAST_BLOCKS ? v / Block : kv_stage::PAST_BLOCKS;
 }
 
 // The blocks of the first token's picks a sampler sends core 0 (a kv_stage::sample_slot_bytes slot): [0] the count,
 // then the kv_stage::BlockId blocks of up to SAMPLES evenly spaced valid picks.
-template <uint32_t TopK, uint32_t BlockShift>
+template <uint32_t TopK, uint32_t Block>
 FORCE_INLINE void sample_picks(const volatile tt_l1_ptr uint32_t* picks_v, volatile tt_l1_ptr uint32_t* slot) {
     constexpr uint32_t STEP = TopK / tuning::SAMPLES > 0 ? TopK / tuning::SAMPLES : 1;
     compiler_barrier();
@@ -424,24 +474,27 @@ FORCE_INLINE void sample_picks(const volatile tt_l1_ptr uint32_t* picks_v, volat
         if (v == INDEX_SENTINEL) {
             break;
         }
-        blocks[n] = clamped_block<BlockShift>(v);
+        blocks[n] = clamped_block<Block>(v);
     }
     slot[0] = n;
 }
 
 // Core 0's plan: stage the hottest blocks, as many as minimize COPY_COST_PER_1K * rows / 1024 + MISS_COST * max(0,
-// KNEE_PCT - sampled coverage %) (sparse_sdpa_tuning.hpp), at most CapBlocks. Pass 1 counts each block's samples and
-// notes the distinct blocks, then how many blocks have each count; whole count levels are taken from the top. Pass 2
-// lists the blocks above the cut level, then fills up from the cut level. Returns the staged block count. The counts
-// live in the RISC's local memory (zeroed at launch).
-template <uint32_t Samplers, uint32_t SlotBytes, uint32_t CapBlocks, uint32_t BlockShift>
+// KNEE_PCT - sampled coverage %) (sparse_sdpa_tuning.hpp; the BF16_ ones for unscaled KV), at most CapBlocks. Pass 1
+// counts each block's samples and notes the distinct blocks, then how many blocks have each count; whole count levels
+// are taken from the top. Pass 2 lists the blocks above the cut level, then fills up from the cut level. Returns the
+// staged block count. The counts live in the RISC's local memory (zeroed at launch).
+template <uint32_t Samplers, uint32_t SlotBytes, uint32_t CapBlocks, uint32_t Block, bool Scaled>
 struct BlockPlan {
+    static constexpr uint32_t COPY_COST = Scaled ? tuning::COPY_COST_PER_1K : tuning::BF16_COPY_COST_PER_1K;
+    static constexpr uint32_t MISS_COST = Scaled ? tuning::MISS_COST : tuning::BF16_MISS_COST;
+    static constexpr uint32_t KNEE_PCT = Scaled ? tuning::KNEE_PCT : tuning::BF16_KNEE_PCT;
     static_assert(CapBlocks <= kv_stage::MAX_STAGED_BLOCKS, "the table holds staged blocks below NOT_STAGED");
     static constexpr uint32_t LEVELS = tuning::PLAN_LEVELS;
     static_assert(LEVELS <= 256, "counts are 8-bit");
     // Saturating at 255; [MAX_BLOCKS]: the partial last block and ids past the cache.
     static inline uint8_t counts[kv_stage::MAX_BLOCKS + 1];
-    static inline uint16_t level[LEVELS];                    // blocks per count (counts clamped to LEVELS - 1)
+    static inline uint16_t level[LEVELS];  // blocks per count (counts clamped to LEVELS - 1)
     // Pass 1's distinct blocks, the MAX_BLOCKS sink included (an L1 load costs ~40 cycles here).
     static inline kv_stage::BlockId seen[Samplers * tuning::SAMPLES];
 
@@ -488,8 +541,8 @@ struct BlockPlan {
         }
         // Costs are scaled by `total`, so coverage % = covered * 100 / total needs no division. The cut is costed only
         // at whole count levels (taking all of a level's blocks); within a level every block is equally hot.
-        const uint32_t knee = tuning::KNEE_PCT * total;
-        uint32_t best_cost = tuning::MISS_COST * knee, best_level = LEVELS, best_blocks = 0;
+        const uint32_t knee = KNEE_PCT * total;
+        uint32_t best_cost = MISS_COST * knee, best_level = LEVELS, best_blocks = 0;
         uint32_t taken = 0, covered = 0;
         for (uint32_t v = LEVELS - 1; v >= 1 && taken < CapBlocks; --v) {
             const uint32_t take = level[v] < CapBlocks - taken ? level[v] : CapBlocks - taken;
@@ -500,8 +553,7 @@ struct BlockPlan {
             covered += take * v;  // the top level undercounts its hotter blocks: coverage errs low
             const uint32_t cov = covered * 100;
             const uint32_t miss = cov < knee ? knee - cov : 0;
-            const uint32_t cost =
-                tuning::COPY_COST_PER_1K * (taken << BlockShift) / 1024 * total + tuning::MISS_COST * miss;
+            const uint32_t cost = COPY_COST * (taken * Block) / 1024 * total + MISS_COST * miss;
             if (cost < best_cost) {
                 best_cost = cost, best_level = v, best_blocks = taken;
             }
@@ -540,12 +592,12 @@ FORCE_INLINE void stage_copy_runs(
     uint32_t parity) {
     constexpr uint32_t RUN = Stage::RUN, GROUP = Stage::GROUP, RUN_BYTES = RUN * Stage::SLOT_BYTES;
     constexpr uint32_t NumCores = Stage::NUM_CORES, NumBanks = Stage::NUM_BANKS;
-    const uint32_t runs = (staged << Stage::BLOCK_SHIFT) / RUN;
+    constexpr uint32_t BLOCK = Stage::BLOCK;
+    const uint32_t runs = staged * BLOCK / RUN;
     for (uint32_t lu = parity; lu * NumCores + core < runs; lu += kv_stage::COPY_RISCS) {
         const uint32_t u = lu * NumCores + core;
         const uint32_t w = (u / NumBanks) * GROUP + u % NumBanks;  // first staged row of the run
-        const uint32_t n =
-            (static_cast<uint32_t>(list[w >> Stage::BLOCK_SHIFT]) << Stage::BLOCK_SHIFT) | (w & Stage::BLOCK_MASK);
+        const uint32_t n = static_cast<uint32_t>(list[w / BLOCK]) * BLOCK + w % BLOCK;
         const uint32_t page =
             tt::block_cyclic::logical_to_physical_page<BlockCyclic, ChunkLocal, Sp, ShardStrideGap, SlabStrideGap>(n);
         noc_async_read(kv.get_noc_addr(page_offset + page), stage.slots + lu * RUN_BYTES, RUN_BYTES);

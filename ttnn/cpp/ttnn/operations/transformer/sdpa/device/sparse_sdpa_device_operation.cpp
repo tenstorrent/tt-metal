@@ -307,7 +307,7 @@ ttsl::hash::hash_t SparseSDPAOperation::compute_program_hash(const SparseSDPAPar
         plan.num_used,
         plan.k_slabs,
         plan.stage_pages,
-        plan.block_shift);
+        plan.block_rows);
 }
 
 Tensor sparse_sdpa(
