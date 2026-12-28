@@ -4,7 +4,6 @@
 import contextlib
 import copy
 import math
-import os
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -1051,15 +1050,12 @@ class ttMLA:
         # ReuseIndexer (never computes). Absent indexer_types (v3.1 / v3.2) every layer is
         # "full" -> current behavior, unchanged.
         self._indexer_reuse = indexer_layer_is_reused(config, layer_idx)
+        # The model config decides whether the overlap runs; there is no switch to turn it off.
+        # A model-config "auto" runs serial on SP=1; an explicit argument there still raises.
         requested_overlap_profile = sparse_mla_overlap_profile
-        if requested_overlap_profile is None:
-            requested_overlap_profile = os.getenv("TT_SPARSE_MLA_OVERLAP_PROFILE")
-        # A model-config "auto" runs serial on SP=1; an explicit argument / env request there still raises.
         overlap_from_model_default = requested_overlap_profile is None
         if requested_overlap_profile is None:
             requested_overlap_profile = getattr(config, "sparse_mla_overlap_profile", None)
-        if requested_overlap_profile is not None and requested_overlap_profile.lower() in ("", "0", "off", "none"):
-            requested_overlap_profile = None
 
         self._sparse_mla_overlap = None
         # A layer whose successor reuses its top-k sends the successor's prefix rows on a sub-device beside its own

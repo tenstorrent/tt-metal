@@ -490,6 +490,13 @@ def test_sparse_mla_overlap_profiles_fail_closed(profile, grid, expect_error):
         ccl.get_sparse_mla_overlap_resources(profile)
 
 
+@pytest.mark.parametrize("profile", ["off", "none", "0", ""])
+def test_sparse_mla_overlap_cannot_be_turned_off(profile, expect_error):
+    ccl = _bare_tt_ccl(_FakeOverlapMesh(12, 10))
+    with expect_error(ValueError, "unknown sparse MLA overlap profile"):
+        ccl.get_sparse_mla_overlap_resources(profile)
+
+
 @pytest.mark.parametrize(
     "profile,grid,gather_rows",
     [
