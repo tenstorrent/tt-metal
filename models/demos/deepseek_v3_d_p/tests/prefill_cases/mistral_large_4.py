@@ -5,6 +5,7 @@
 
 import math
 from dataclasses import replace
+from functools import partial
 
 import torch
 
@@ -256,20 +257,24 @@ def ml4_replay(*args):
     layer_vs_trace(*args)
 
 
-def trace_cases(replay):
+def trace_cases():
     import pytest
 
-    from models.demos.deepseek_v3_d_p.tests.ml4_trace import MOCK, needs_trace
+    from models.demos.deepseek_v3_d_p.tests.ml4_trace import MOCK, needs_trace, trace_stage
+    from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat
 
     marks = (needs_trace, pytest.mark.timeout(1200), pytest.mark.skipif(MOCK, reason="device test"))
+    # Cover embedding, NoPE, full and shared indexers, and the L35 -> L39 KV handoff.
     for first, n in ((0, 4), (35, 5)):
+        formats = [MlaKvCacheFormat.SCALED_FP8]
+        if first == 0:
+            formats.append(MlaKvCacheFormat.BF16_RM)
         yield STAGE.device_case(
-            replay,
-            (first, n),
+            [partial(trace_stage, first=first, count=n, cache_format=fmt) for fmt in formats],
             id=f"F1-L{first}-{first+n-1}",
             trace_region_size=256 << 20,
             marks=marks,
         )
     yield STAGE.device_case(
-        replay, None, id="F4", marks=(pytest.mark.skip(reason="The Mistral Large 4 manifest serves F1 only"),)
+        [], id="F4", marks=(pytest.mark.skip(reason="The Mistral Large 4 manifest serves F1 only"),)
     )

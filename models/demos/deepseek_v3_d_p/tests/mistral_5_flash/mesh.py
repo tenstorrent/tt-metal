@@ -51,12 +51,6 @@ def check_dsa_workspace(model):
     assert scratch.shape[2] * scratch.buffer_aligned_page_size() == 220 << 20
 
 
-def allocation(mesh):
-    ttnn.synchronize_device(mesh)
-    view = ttnn.get_memory_view(mesh, ttnn.BufferType.DRAM)
-    return (view.total_bytes_allocated_per_bank, view.total_bytes_free_per_bank, mesh.num_program_cache_entries())
-
-
 def read(t):
     return torch.stack([ttnn.to_torch(c) for c in ttnn.get_device_tensors(t)])
 

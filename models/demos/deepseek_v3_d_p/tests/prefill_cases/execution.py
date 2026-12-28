@@ -3,7 +3,9 @@
 
 """Run equivalent prefill schedules against independent user slots on the same mesh."""
 
+from collections.abc import Iterable
 from contextlib import contextmanager
+from dataclasses import dataclass
 
 import torch
 from loguru import logger
@@ -13,6 +15,46 @@ from models.demos.common.prefill.chunk_layout import pack_forward_tokens, rotate
 from models.demos.common.prefill.prefill_chunk import PrefillChunk, pad_chunks
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import mesh_shard_dims
 from tt_py_test_utils_common.utils_for_testing import comp_pcc
+
+
+@dataclass(frozen=True)
+class TraceSequence:
+    """Run the same logical batches at each (mode, slot offset), in order.
+
+    Sample all outputs by default. An empty sample set advances histories without a host read.
+    Windows map logical slots to the live state ranges to compare after the sequence.
+    """
+
+    batches: list[list[PrefillChunk]]
+    passes: tuple[tuple[str, int], ...]
+    samples: tuple[int, ...] | None = None
+    windows: dict[int, tuple[int, int]] | None = None
+
+
+@dataclass(frozen=True)
+class TraceSchedule:
+    """Compare independent slots, or match every packed prefix against the full MoE loop."""
+
+    sequences: Iterable[TraceSequence] = ()
+    completion_layers: tuple[int, ...] = ()
+    dispatch_from: int | None = None
+    stage_inputs: bool = False
+    full_loop_batches: list[list[PrefillChunk]] | None = None
+
+
+def paired_forwards(rows, chunk, width, *, state_from=0):
+    """Expand repeated lanes, rotated starts, padded tails and the offset to the control slots."""
+    ends = {}
+    for slots, start, tail, offset, probe in rows:
+        batch = []
+        for lane, slot in enumerate(slots):
+            base = start[slot] if isinstance(start, dict) else start
+            pos = base + slots[:lane].count(slot) * chunk
+            ends[slot] = pos + (tail if lane == len(slots) - 1 else chunk)
+            batch.append(PrefillChunk(slot, pos, ends[slot]))
+        windows = {s: (state_from if ends[s] > state_from else 0, ends[s]) for s in (ends if width > 1 else slots)}
+        passes = (("eager" if probe else "trace", offset), ("trace", 0))
+        yield TraceSequence([pad_chunks(batch, width)], passes, None if probe else (), windows)
 
 
 def metadata_msg(mesh_device, words):
