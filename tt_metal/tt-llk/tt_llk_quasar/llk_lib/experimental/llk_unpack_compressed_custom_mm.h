@@ -129,11 +129,13 @@ inline void _llk_unpack_compressed_custom_mm_(
     const ckernel::TensorShape src_b_shape)
 {
     LLK_ASSERT(kt_dim >= 1 && ct_dim >= 1, "compressed_custom_mm: kt_dim and ct_dim must be at least 1");
-    // The stream address is added to the metadata word of every stored tile, and an address past the end of L1, like a
-    // byte address passed by mistake, can carry into the format field of the entry. Only the upper bound of
-    // is_valid_L1_address() is checked: its lower bound is the end of the L1 the firmware reserves, and the LLK tests
-    // run without that firmware and place their buffers below it.
+    // The stream address is added to the metadata word of every stored tile, so a stream that starts past the end of L1
+    // can carry into the format field of the entry. Only the upper bound of is_valid_L1_address() is checked: its lower
+    // bound is the end of the L1 the firmware reserves, and a kernel that runs without that firmware, as the LLK tests
+    // do, has its buffers below it.
     LLK_ASSERT(base_address_in1 < ckernel::L1_REGION_END, "compressed_custom_mm: base_address_in1 must be an L1 address in 16 B units");
+    // The RISC-V loads the metadata as 32-bit words.
+    LLK_ASSERT(base_address_meta % sizeof(std::uint32_t) == 0, "compressed_custom_mm: base_address_meta must be a word-aligned byte address");
     // The start tile index below is scaled by the faces of this shape, so a shape the init does not take would start
     // Input0 at the wrong face.
     LLK_ASSERT(_llk_compressed_custom_mm_is_valid_src_b_shape_(src_b_shape), "compressed_custom_mm supports in0 tile shapes [{1, 2, 4, 8}, 32] only");
@@ -184,7 +186,8 @@ inline void _llk_unpack_compressed_custom_mm_(
                 0 /*set_mutex*/,
                 0 /*execute_while_loading*/,
                 0 /*load_mode*/);
-            // An L1 address in 16 B units fits in 18 bits, so the sum cannot carry into the format field.
+            // The tile lies in L1, so the sum is an L1 address in 16 B units: it fits in 18 bits and cannot carry into
+            // the format field.
             *arg_fifo_push = entry + base_address_in1;
         }
     };
