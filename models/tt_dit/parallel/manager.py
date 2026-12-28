@@ -1031,9 +1031,15 @@ class CCLManager:
         dim: int,
         mesh_axis: int | None,
         use_persistent_buffer: bool = False,
+        topology: ttnn.Topology | None = None,
     ) -> ttnn.Tensor:
+        """`topology` overrides `get_topology(mesh_axis, CCLOp.REDUCE_SCATTER)` for this call; the persistent pairs
+        follow the latter."""
         if mesh_axis is None or self.mesh_device.shape[mesh_axis] == 1:
             return tensor
+        default_topology = self.get_topology(mesh_axis, CCLOp.REDUCE_SCATTER)
+        topology = topology or default_topology
+        assert not use_persistent_buffer or topology == default_topology
 
         rank = len(tensor.shape)
         if dim < 0:
@@ -1054,7 +1060,7 @@ class CCLManager:
             multi_device_global_semaphore=self.get_rs_ping_pong_semaphore(mesh_axis),
             num_links=self.num_links,
             memory_config=ttnn.MemoryConfig(buffer_type=ttnn.BufferType.DRAM),
-            topology=self.get_topology(mesh_axis, CCLOp.REDUCE_SCATTER),
+            topology=topology,
             cluster_axis=mesh_axis,
             **self.get_rs_hyperparams(tensor.shape),
         )
