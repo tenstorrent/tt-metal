@@ -566,7 +566,9 @@ class Attention1D(LightweightModule):
         else:
             # Batched: q/k/v are [B, n_heads, per_user_seq_len, head_dim]; is_causal masks each row to
             # its own sequence (device-verified: kernel probe C, pcc 0.9998, row0 independent). The
-            # program config keys on the per-user seq len, not the folded length.
+            # program config keys on the per-user seq len, not the folded length. Only the built-in selector
+            # takes the batch; Attention1DConfig overrides keep f(seq_len, chunk_start_idx).
+            batch_arg = (batch_size,) if getattr(cfg.prefill_sdpa_prg_config, "takes_batch", False) is True else ()
             attn_output = ttnn.experimental.quasar.transformer.scaled_dot_product_attention(
                 q_heads_sdpa,
                 k_heads_cache_dtype,
@@ -575,7 +577,7 @@ class Attention1D(LightweightModule):
                 sliding_window_size=cfg.sliding_window,
                 scale=cfg.scale,
                 compute_kernel_config=cfg.sdpa_prefill_compute_kernel_cfg,
-                program_config=cfg.prefill_sdpa_prg_config(per_user_seq_len, None),
+                program_config=cfg.prefill_sdpa_prg_config(per_user_seq_len, None, *batch_arg),
             )
 
         ttnn.deallocate(q_heads_sdpa)
@@ -1531,6 +1533,29 @@ class Attention1D(LightweightModule):
 # =============================================================================
 
 
+# Slowest-core Quasar ttsim-perf cycles of the Llama 3.2 1B prefill SDPA: (per causal (q, k) chunk block, fixed)
+_QUASAR_SDPA_CYCLES = {128: (33972, 6734), 256: (78733, 8444)}
+
+
+def _quasar_sdpa_q_load(seq_len: int, chunk: int, start_chunks: int, heads: int, cores: int) -> int:
+    """Most causal K chunks one core runs under the Quasar SDPA global Q split.
+
+    Mirrors the Q split of experimental/quasar/transformer/sdpa/device/sdpa_program_factory.cpp (padded Q chunk
+    count :280-300, light/heavy pairs when that count is even :389-406, contiguous per-core ranges :1775-1778) and
+    the causal zigzag remap of transformer/sdpa/device/kernels/q_chunk_remapping.hpp.
+    """
+    n = -(-seq_len // chunk)
+    step = 2 if n % 2 == 0 else 1
+    units = heads * n // step
+    base, extra = units // cores * step, units % cores
+    load = 0
+    for core in range(cores):
+        first = core * base + min(core, extra) * step
+        positions = (i % n for i in range(first, first + base + (step if core < extra else 0)))
+        load = max(load, sum(start_chunks + 1 + (p // 2 if p % 2 == 0 else n - 1 - p // 2) for p in positions))
+    return load
+
+
 def _resolve_attention1d_config(config: Attention1DConfig) -> Attention1DConfig:
     """Materialize the config with sensible defaults."""
     to_set = {}
@@ -1785,21 +1810,35 @@ def _resolve_attention1d_config(config: Attention1DConfig) -> Attention1DConfig:
     if config.prefill_sdpa_prg_config is None:
 
         @lru_cache
-        def sdpa_prg_config(seq_len: int, chunk_start_idx: int | None):
-            q_chunk = 256 if seq_len >= 2048 else 128 if quasar else 64
-            k_chunk = 256 if seq_len >= 2048 else 128 if quasar else 64
+        def sdpa_prg_config(seq_len: int, chunk_start_idx: int | None, batch: int = 1):
+            grid = (8, 8)
+            if seq_len >= 2048:
+                q_chunk = 256
+            elif quasar:
+                # Quasar: the chunk size whose slowest core finishes first under the factory's Q split
+                start = chunk_start_idx or 0
+                q_chunk = min(
+                    (128, 256),
+                    key=lambda c: _QUASAR_SDPA_CYCLES[c][0]
+                    * _quasar_sdpa_q_load(seq_len, c, start // c, batch * n_local_heads, grid[0] * grid[1])
+                    + _QUASAR_SDPA_CYCLES[c][1],
+                )
+            else:
+                q_chunk = 64
+            k_chunk = q_chunk
 
             if chunk_start_idx is not None and chunk_start_idx != 0:
                 q_chunk = min(q_chunk, chunk_start_idx & -chunk_start_idx)
                 k_chunk = min(k_chunk, chunk_start_idx & -chunk_start_idx)
 
             return ttnn.SDPAProgramConfig(
-                compute_with_storage_grid_size=(8, 8),
+                compute_with_storage_grid_size=grid,
                 exp_approx_mode=False,
                 q_chunk_size=q_chunk,
                 k_chunk_size=k_chunk,
             )
 
+        sdpa_prg_config.takes_batch = True
         to_set["prefill_sdpa_prg_config"] = sdpa_prg_config
 
     if config.prefill_wo_prg_config is None and not quasar:
