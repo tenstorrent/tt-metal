@@ -1029,7 +1029,9 @@
 # bound covers a cold JIT; it is the shield team's first bh_sc1 leg (120 min budget, none used before).
 # On one Blackhole Galaxy, six transfer cases and the traced writer took ~26 s on 8x4 and ~24 s on 4x4
 # including mesh setup. The previous five cases took ~110 s per mesh. JIT and mesh reuse affect the total.
-- name: "(GLM-5.4-744B) damp gate, two-bank attention, loop, stage placement and loop handoff accuracy 5k"
+# The MTP section after them is GLM-5.3's (glm_components_suite) on GLM-5.4's released weights and the MTP cache its
+# runner serves.
+- name: "(GLM-5.4-744B) damp gate, two-bank attention, loop, stage placement, loop handoff and MTP accuracy 5k"
   fabric_profile: torus_xy
   cmd: |
     export MESH_DEVICE=TG
@@ -1063,56 +1065,25 @@
       models/demos/deepseek_v3_d_p/tests/run_subtorus_4x4_tests.sh --timeout-s 360 --expect 7 \
           models/demos/deepseek_v3_d_p/tests/op_unit_tests/test_transfer_sliding_window_kv_cache.py \
           models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_sliding_window_cache.py
+    ' || exit $?
+    echo "===== (GLM-5.4-744B) MTP module + predictor accuracy 5k ====="
+    export GLM54_HF_MODEL=/mnt/weka/model-weights/llm/zai-org/GLM-5.4-BF16
+    export DS_PREFILL_REUSE_MODEL=1  # one mesh open for all MTP cases
+    timeout -k 2m 25m mpirun --bind-to none --pernode --tag-output bash -lc '
+      test -f "$GLM54_HF_MODEL/config.json" || { echo "MTP section: GLM54_HF_MODEL=$GLM54_HF_MODEL has no config.json on this worker; the pretrained parametrization would skip and leave the leg green on random weights alone"; exit 1; }
+      export OMP_NUM_THREADS=$(nproc)
+      python3 -m pytest models/demos/deepseek_v3_d_p/tests/mtp_prefill/test_mtp.py -k "glm54 and torus-xy-8x4 and not multiturn and not trunk_tail and (fused or pretrained)" -vvv --tb=short
     '
   test_type: glm54_components_suite
-  test_tags: [glm_5_4, mla, block, transformer, determinism]
+  test_tags: [glm_5_4, mla, block, transformer, determinism, mtp, glm_mtp]
   test_group: module
   skus:
+    # The two sections' timeouts (40 + 25) plus 2 min of kill grace each and 3 min of slack.
     bh_sc1:
-      timeout: 45
+      timeout: 72
       tier: 2
       release_ready: false
   owner_id: U0AC4LTJH1P # Jaksa Jovicic
-  team: shield
-  budget_type: demo
-  sp_config: sc1
-
-# GLM-5.4 MTP accuracy on one Galaxy, the GLM-5.3 MTP tests on GLM-5.4's released weights and the MTP cache its runner
-# serves: [1/2] the fused projection, one MTP module and the predictor at 1 and 4 levels, [2/2] the MTP1 predictor over
-# 8 multi-turn schedules. Each section fails unless its cases all run and pass (pytest exits 0 when every case skips).
-- name: "(GLM-5.4-744B) MTP module and predictor accuracy 5k + MTP1 predictor multi-turn accuracy"
-  fabric_profile: torus_xy
-  cmd: |
-    set -euo pipefail
-    export MESH_DEVICE=TG
-    export GLM54_HF_MODEL=/mnt/weka/model-weights/llm/zai-org/GLM-5.4-BF16
-    export TT_GLM54_MTP_REF_CACHE=/mnt/weka/model-cache/scratch/zai-org/GLM-5.4-BF16-Cache/glm54_mtp_multiturn_ref
-    T=models/demos/deepseek_v3_d_p/tests/mtp_prefill/test_mtp.py
-    run_section() (
-      export SELECT="$1" EXPECT="$2" T
-      timeout -k 2m "$3" mpirun --bind-to none --pernode --tag-output bash -lc '
-        export OMP_NUM_THREADS=$(nproc)
-        # The turn schedules share one mesh open, one weight load and one predictor build.
-        export DS_PREFILL_REUSE_MODEL=1
-        python3 -m pytest "$T" -k "$SELECT" -vvv --tb=short
-      ' 2>&1 | tee /tmp/glm54_mtp.out
-      grep -qE "(^|[^0-9])$EXPECT passed" /tmp/glm54_mtp.out && ! grep -qE "[0-9]+ (skipped|failed|errors?)" /tmp/glm54_mtp.out || { echo "::error::GLM-5.4 MTP: expected $EXPECT passed and nothing skipped for: $SELECT"; exit 1; }
-    )
-    echo "===== [1/2] (GLM-5.4-744B) MTP module and predictor accuracy ====="
-    run_section "glm54 and torus-xy-8x4 and pretrained and not multiturn" 4 20m
-    echo "===== [2/2] (GLM-5.4-744B) MTP1 predictor multi-turn accuracy, 8 turn schedules ====="
-    run_section "glm54 and torus-xy-8x4 and pretrained and multiturn and levels1" 8 20m
-    echo "===== both sections passed ====="
-  test_type: glm54_mtp_accuracy
-  test_tags: [glm_5_4, mtp, accuracy]
-  test_group: module
-  skus:
-    bh_sc1:
-      # The sum of the two sections' timeouts (20 + 20) plus 2 min of kill grace each.
-      timeout: 44
-      tier: 1
-      release_ready: false
-  owner_id: U04S2UV6L8N # Sofija Jovic
   team: shield
   budget_type: demo
   sp_config: sc1
@@ -1634,6 +1605,47 @@
       # watchdog, 10.25 min of stacks and tt-triage, then the exit trap's Inspector collection (<=2 min) and summary
       # and Gantt (<=5 min): ~55 min. 62 min leaves 7 min over it.
       timeout: 62
+      tier: 1
+      release_ready: false
+  owner_id: U04S2UV6L8N # Sofija Jovic
+  team: shield
+  budget_type: demo
+  sp_config: sc1
+
+# GLM-5.4 MTP accuracy on one Galaxy (8x4, torus XY), no perf: the MTP1 predictor over 8 multi-turn schedules, as
+# GLM-5.3's glm_mtp_accuracy (released weights; the schedules share one mesh open, weight load and predictor build).
+# GLM-5.3's packed section has no GLM-5.4 counterpart: GLM-5.4 runs no packed forward. The job fails unless its cases
+# all run and pass (pytest exits 0 when every case skips).
+- name: "(GLM-5.4-744B) MTP1 predictor multi-turn accuracy"
+  fabric_profile: torus_xy
+  cmd: |
+    set -euo pipefail
+    export TT_METAL_HOME="${TT_METAL_HOME:-/home/user/tt-metal}"
+    if [ ! -f "${TT_METAL_HOME}/ttnn/ttnn/distributed/ttrun.py" ]; then
+      cp -rn /ci/tt-metal/. "${TT_METAL_HOME}/"
+    fi
+    cd "${TT_METAL_HOME}"
+    (
+      export GLM54_HF_MODEL=/mnt/weka/model-weights/llm/zai-org/GLM-5.4-BF16
+      export TT_GLM54_MTP_REF_CACHE=/mnt/weka/model-cache/scratch/zai-org/GLM-5.4-BF16-Cache/glm54_mtp_multiturn_ref
+      timeout -k 2m 20m mpirun --bind-to none --pernode --tag-output bash -lc '
+        test -f "$GLM54_HF_MODEL/config.json" || { echo "MTP multi-turn: GLM54_HF_MODEL=$GLM54_HF_MODEL has no config.json on this worker; every selected case is pretrained, so all would skip and leave the job green"; exit 1; }
+        export OMP_NUM_THREADS=$(nproc)
+        # The 8 turn schedules share one mesh open, one weight load and one predictor build.
+        export DS_PREFILL_REUSE_MODEL=1
+        python3 -m pytest models/demos/deepseek_v3_d_p/tests/mtp_prefill/test_mtp.py::test_mtp_multiturn_pcc -k "glm54 and torus-xy-8x4 and pretrained and levels1" -vvv --tb=short
+      '
+    ) 2>&1 | tee /tmp/glm54_mtp_multiturn.out
+    status=${PIPESTATUS[0]}
+    [ "$status" -eq 0 ] || exit "$status"
+    grep -qE "[0-9]+ passed" /tmp/glm54_mtp_multiturn.out && ! grep -qE "[0-9]+ skipped" /tmp/glm54_mtp_multiturn.out || { echo "::error::GLM-5.4 MTP multi-turn: no case passed, or a case skipped"; exit 1; }
+  test_type: glm_mtp_accuracy
+  test_tags: [glm_5_4, mtp, glm_mtp_kv_share, accuracy]
+  test_group: disagg_prefill
+  skus:
+    # The section's timeout plus 2 min of kill grace.
+    bh_sc1:
+      timeout: 22
       tier: 1
       release_ready: false
   owner_id: U04S2UV6L8N # Sofija Jovic
