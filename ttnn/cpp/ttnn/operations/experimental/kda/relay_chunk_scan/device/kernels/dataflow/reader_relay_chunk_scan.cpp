@@ -16,7 +16,7 @@
 using Chronology = kda_relay::Chronology<0, 0>;
 constexpr uint32_t correction_ct = Chronology::next_ct;
 constexpr uint32_t kt = get_compile_time_arg_val(correction_ct);  // key tiles
-constexpr uint32_t vt = KDA_STATE_VALUE_TILES;
+constexpr uint32_t vt = get_named_compile_time_arg_val("state_value_tiles");
 using State = kda_relay::StateLayout<kt, vt>;
 // The entry correction: the seeds its chunks start from (the entry state, and P for a separated tail), and the chunk
 // terms F(0) and F(I), interleaved and streamed a chunk row at a time, or in place in the core's shard.
@@ -31,23 +31,43 @@ constexpr uint32_t cores_per_head = get_compile_time_arg_val(correction_ct + 7);
 constexpr uint32_t heads_per_column = get_compile_time_arg_val(correction_ct + 8);
 constexpr uint32_t first_row = get_compile_time_arg_val(correction_ct + 9);
 constexpr auto terms_args = TensorAccessorArgs<correction_ct + 10>();
-#ifndef KDA_RAW_OUTPUT_TILES
-// The gated output norm: the mean's scaler, each chunk's gate rows (g of the head's chunks, formed by the matmul on
-// the core) and the weight.
-constexpr uint32_t norm_ct = terms_args.next_compile_time_args_offset();
-constexpr uint32_t cb_scaler = get_compile_time_arg_val(norm_ct);
-constexpr uint32_t cb_gate = get_compile_time_arg_val(norm_ct + 1);
-constexpr uint32_t cb_weight = get_compile_time_arg_val(norm_ct + 2);
-constexpr uint32_t heads = get_compile_time_arg_val(norm_ct + 3);
-constexpr auto weight_args = TensorAccessorArgs<norm_ct + 4>();
-// The output gate's operands (gate_matmul_dataflow.hpp): this kernel moves the head's W, on NoC 0.
-using Gate = kda_gate::Operands<weight_args.next_compile_time_args_offset()>;
-#endif
+constexpr bool raw = get_named_compile_time_arg_val("raw_output_tiles") != 0;
 constexpr uint32_t state_tiles = State::tiles;
 constexpr uint32_t num_chunks = Chronology::local_rows / tt::constants::TILE_HEIGHT;
 // The common args after the chronology's: the terms, then the norm weight.
 constexpr uint32_t terms_arg = Chronology::next_common;
 constexpr uint32_t weight_arg = terms_arg + 1;
+
+// The raw path has no gate or norm accessor in its argument list.
+template <uint32_t norm_ct>
+inline void load_gate(uint32_t head, uint32_t chunks) {
+    // The gated output norm: the mean's scaler, each chunk's gate rows (g of the head's chunks, formed by the matmul on
+    // the core) and the weight.
+    constexpr uint32_t cb_scaler = get_compile_time_arg_val(norm_ct);
+    constexpr uint32_t cb_weight = get_compile_time_arg_val(norm_ct + 2);
+    constexpr auto weight_args = TensorAccessorArgs<norm_ct + 4>();
+    // The output gate's operands (gate_matmul_dataflow.hpp): this kernel moves the head's W, on NoC 0.
+    using Gate = kda_gate::Operands<weight_args.next_compile_time_args_offset()>;
+    // The head's W for the core's matmul.
+    Gate::move_w(head);
+
+    // The norm's scaler and weight.
+    if (chunks != 0) {
+        dataflow_kernel_lib::calculate_and_prepare_reduce_scaler<
+            cb_scaler,
+            ckernel::PoolType::AVG,
+            ckernel::ReduceDim::REDUCE_ROW,
+            kt * tt::constants::TILE_WIDTH>();
+        const auto weight = TensorAccessor(weight_args, get_common_arg_val<uint32_t>(weight_arg));
+        const uint32_t tile = get_tile_size(cb_weight);
+        cb_reserve_back(cb_weight, kt);
+        for (uint32_t j = 0; j < kt; ++j) {
+            noc_async_read_page(j, weight, get_write_ptr(cb_weight) + j * tile);
+        }
+        noc_async_read_barrier();
+        cb_push_back(cb_weight, kt);
+    }
+}
 
 // Every correction core of a head corrects its share of the head's chunks from the seeds its relay core writes into
 // it, and moves the head's W for its own matmul and the head's other cores (the writer moves x).
@@ -77,27 +97,9 @@ void kernel_main() {
     ctl[1] = group_chunks;
     cb_push_back(Chronology::cb_ctl, 1);
 
-#ifndef KDA_RAW_OUTPUT_TILES
-    // The head's W for the core's matmul.
-    Gate::move_w(head);
-
-    // The norm's scaler and weight.
-    if (chunks != 0) {
-        dataflow_kernel_lib::calculate_and_prepare_reduce_scaler<
-            cb_scaler,
-            ckernel::PoolType::AVG,
-            ckernel::ReduceDim::REDUCE_ROW,
-            kt * tt::constants::TILE_WIDTH>();
-        const auto weight = TensorAccessor(weight_args, get_common_arg_val<uint32_t>(weight_arg));
-        const uint32_t tile = get_tile_size(cb_weight);
-        cb_reserve_back(cb_weight, kt);
-        for (uint32_t j = 0; j < kt; ++j) {
-            noc_async_read_page(j, weight, get_write_ptr(cb_weight) + j * tile);
-        }
-        noc_async_read_barrier();
-        cb_push_back(cb_weight, kt);
+    if constexpr (!raw) {
+        load_gate<terms_args.next_compile_time_args_offset()>(head, chunks);
     }
-#endif
 
     // The chunks that start from the entry state. Their terms are in place, or streamed a chunk row at a time: head h's
     // F(0) rows are tile rows h * 2 * num_chunks + chunk of the terms, its F(I) rows num_chunks further.

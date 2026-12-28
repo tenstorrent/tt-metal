@@ -15,23 +15,21 @@ void kernel_main() {
     DataflowBuffer dst(dfb::dst);
     const uint32_t bytes = dst.get_tile_size();
     Noc noc;
-#ifdef WRITER
-    constexpr uint32_t planes = 3;
-#else
-    constexpr uint32_t planes = 1;
-#endif
-#if defined(SHORTCUT) || defined(READ_UPDATED)
-    const auto shortcut = TensorAccessor(tensor::shortcut);
-#endif
-    for (uint32_t i = start; i < start + count * TILE_STRIDE; i += TILE_STRIDE) {
-        dst.wait_front(MIX_OUTPUT_TILES);
+    constexpr auto stride = get_arg(args::tile_stride);
+    constexpr auto plane_tiles = get_arg(args::plane_tiles);
+    constexpr uint32_t planes = get_arg(args::write_update) ? 3 : 1;
+    constexpr bool extra_read = get_arg(args::extra_read);
+    constexpr uint32_t outputs = planes + extra_read;
+    for (uint32_t i = start; i < start + count * stride; i += stride) {
+        dst.wait_front(outputs);
         for (uint32_t s = 0; s < planes; ++s) {
-            noc.async_write(dst, out, bytes, {.offset_bytes = s * bytes}, {.page_id = i + s * PLANE_TILES});
+            noc.async_write(dst, out, bytes, {.offset_bytes = s * bytes}, {.page_id = i + s * plane_tiles});
         }
-#if defined(SHORTCUT) || defined(READ_UPDATED)
-        noc.async_write(dst, shortcut, bytes, {.offset_bytes = planes * bytes}, {.page_id = i});
-#endif
+        if constexpr (extra_read) {
+            const auto shortcut = TensorAccessor(tensor::shortcut);
+            noc.async_write(dst, shortcut, bytes, {.offset_bytes = planes * bytes}, {.page_id = i});
+        }
         noc.async_write_barrier();
-        dst.pop_front(MIX_OUTPUT_TILES);
+        dst.pop_front(outputs);
     }
 }

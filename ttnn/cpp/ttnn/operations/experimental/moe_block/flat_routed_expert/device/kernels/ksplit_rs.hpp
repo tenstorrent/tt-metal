@@ -11,6 +11,7 @@
 #pragma once
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
+#include "ttnn/cpp/ttnn/kernel_lib/l1_helpers.hpp"
 #include "flat_options.hpp"
 
 template <uint32_t ks, uint32_t rows>
@@ -27,7 +28,7 @@ struct TeamReduceScatter {
     bool pending = false;
 
     static volatile tt_l1_ptr uint32_t* sem_ptr(uint32_t id) {
-        return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(id));
+        return dataflow_kernel_lib::addr_to_l1_ptr(get_semaphore(id));
     }
     uint64_t mate(uint32_t t, uint32_t addr) const { return get_noc_addr(mates[t] >> 16, mates[t] & 0xFFFF, addr); }
     void init(uint32_t arg0, uint32_t n) {

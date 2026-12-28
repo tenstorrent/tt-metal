@@ -62,7 +62,9 @@ ResidualMixDeviceOperation::spec_return_value_t ResidualMixDeviceOperation::comp
 ResidualMixOutputs ResidualMixDeviceOperation::create_output_tensors(
     const operation_attributes_t& a, const tensor_args_t& in) {
     ResidualMixOutputs outputs;
-    for (const auto& spec : compute_output_specs(a, in)) {
+    const auto specs = compute_output_specs(a, in);
+    outputs.reserve(specs.size());
+    for (const auto& spec : specs) {
         outputs.push_back(create_device_tensor(spec, in.streams.device(), in.streams.tensor_topology()));
     }
     return outputs;

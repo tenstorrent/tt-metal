@@ -22,7 +22,7 @@
 //
 // Ungated experts use one DEST tile per output. The gate_tile argument addresses that tile.
 // The activations:
-//   Relu2Softcap relu(16 tanh(up / 16)) squared
+//   Relu2Softcap relu(limit tanh(up / limit)) squared
 //   Silu         silu(gate) x up
 //   SwigluOai    (clamp(up, +-limit) + 1) x g sigmoid(alpha g), g = min(gate, limit) (GPT-OSS, MiniMax M3)
 //   Situ         beta tanh(gate / beta) sigmoid(gate) x linear_beta tanh(up / linear_beta) (Kimi K3)
@@ -109,7 +109,7 @@ constexpr bool supported() {
 // The activation's SFPU init (on the PACK thread)
 template <Kind kind>
 ALWI void init() {
-    static_assert(supported<kind>(), "SiTU-GLU and the clamped SiLU-GLU are Blackhole only");
+    static_assert(supported<kind>(), "Soft-capped and clamped expert activations require Blackhole");
 #ifdef ARCH_BLACKHOLE
     if constexpr (kind == Kind::Situ || kind == Kind::Relu2Softcap) {
         PACK((SFPU_BINARY_INIT_FN_NO_ARGS(situ_glu, sfpu::situ_glu_init)));
@@ -131,6 +131,7 @@ ALWI void init() {
 // The activation of one (gate, up) DEST tile pair, in place: DEST gate_tile <- act(gate, up), up at gate_tile + 1
 template <Kind kind>
 ALWI void tile_pair(uint32_t gate_tile) {
+    static_assert(supported<kind>(), "Soft-capped and clamped expert activations require Blackhole");
 #ifdef ARCH_BLACKHOLE
     if constexpr (kind == Kind::Relu2Softcap) {
         PACK((SFPU_BINARY_CALL(
@@ -144,9 +145,6 @@ ALWI void tile_pair(uint32_t gate_tile) {
             VectorMode::RC)));
         return;
     }
-#endif
-    static_assert(supported<kind>(), "SiTU-GLU and the clamped SiLU-GLU are Blackhole only");
-#ifdef ARCH_BLACKHOLE
     if constexpr (kind == Kind::Situ) {
         PACK((SFPU_BINARY_CALL(
             DST_SYNC_MODE,

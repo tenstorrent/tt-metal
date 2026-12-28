@@ -15,20 +15,19 @@ void kernel_main() {
     DataflowBuffer src(dfb::src);
     const uint32_t bytes = src.get_tile_size();
     Noc noc;
-#ifdef WRITER
-    const auto update = TensorAccessor(tensor::update);
-    constexpr uint32_t inputs = 4;
-#else
-    constexpr uint32_t inputs = 3;
-#endif
-    for (uint32_t i = start; i < start + count * TILE_STRIDE; i += TILE_STRIDE) {
+    constexpr auto stride = get_arg(args::tile_stride);
+    constexpr auto plane_tiles = get_arg(args::plane_tiles);
+    constexpr bool write_update = get_arg(args::write_update);
+    constexpr uint32_t inputs = 3 + write_update;
+    for (uint32_t i = start; i < start + count * stride; i += stride) {
         src.reserve_back(inputs);
         for (uint32_t s = 0; s < 3; ++s) {
-            noc.async_read(streams, src, bytes, {.page_id = i + s * PLANE_TILES}, {.offset_bytes = s * bytes});
+            noc.async_read(streams, src, bytes, {.page_id = i + s * plane_tiles}, {.offset_bytes = s * bytes});
         }
-#ifdef WRITER
-        noc.async_read(update, src, bytes, {.page_id = i}, {.offset_bytes = 3 * bytes});
-#endif
+        if constexpr (write_update) {
+            const auto update = TensorAccessor(tensor::update);
+            noc.async_read(update, src, bytes, {.page_id = i}, {.offset_bytes = 3 * bytes});
+        }
         noc.async_read_barrier();
         src.push_back(inputs);
     }

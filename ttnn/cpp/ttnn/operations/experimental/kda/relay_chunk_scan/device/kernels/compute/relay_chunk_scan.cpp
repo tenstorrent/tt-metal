@@ -29,17 +29,12 @@ namespace ckl = compute_kernel_lib;
 
 constexpr uint32_t cb_ctl = get_compile_time_arg_val(0);  // the reader's chunk counts
 constexpr uint32_t kt = get_compile_time_arg_val(1);
-constexpr uint32_t vt = KDA_STATE_VALUE_TILES;
+constexpr uint32_t vt = get_named_compile_time_arg_val("state_value_tiles");
 using State = kda_relay::StateLayout<kt, vt>;
-#ifdef KDA_RAW_OUTPUT_TILES
-// Each output column depends on all K differences but only its own seed column.
-// A rectangular slab must supply all requested columns.
-constexpr uint32_t output_tiles = KDA_RAW_OUTPUT_TILES;
-static_assert(output_tiles > 0 && output_tiles <= vt);
-#else
-constexpr uint32_t output_tiles = kt;
-static_assert(vt == kt);
-#endif
+// The correction uses every K difference but only the requested V columns.
+constexpr uint32_t raw_tiles = get_named_compile_time_arg_val("raw_output_tiles");
+constexpr uint32_t output_tiles = raw_tiles ? raw_tiles : kt;
+static_assert(output_tiles <= vt && (raw_tiles || vt == kt));
 // The entry correction: the seeds, the chunk terms, their differences and the chunk outputs (FP32).
 constexpr uint32_t cb_seed = get_compile_time_arg_val(2);
 constexpr uint32_t cb_tail = get_compile_time_arg_val(3);
@@ -93,7 +88,6 @@ void subtract(uint32_t first, uint32_t tiles) {
         ckl::PackTile<ckl::output(cb_diff, ckl::ReservePolicy::None, ckl::PushPolicy::None)>{diff});
 }
 
-#ifndef KDA_RAW_OUTPUT_TILES
 // The norm weight's row 0 broadcast down every row, for the elementwise product with each output row.
 void broadcast_weight() {
     DataflowBuffer weight(cb_weight);
@@ -184,7 +178,6 @@ void normalize() {
         ckl::MulBinary<ckl::Dst::D0, ckl::Dst::D1, ckl::Dst::D0>{},
         ckl::PackTile<ckl::output(cb_norm, ckl::ReservePolicy::Upfront, ckl::PushPolicy::AtEnd)>{norm});
 }
-#endif
 
 // Chunk outputs x = F0_c + (FI_c - F0_c) @ seed for this core's chunks [begin, end), a row at a time once the whole
 // seed has landed: F0's row is copied into the FP32 DST (through srcA, so at TF32: cb_terms also feeds the FPU's
@@ -202,9 +195,9 @@ void correct(uint32_t begin, uint32_t end, uint32_t seed) {
             subtract(0, kt);
             cb_push_back(cb_diff, kt);
             cb_wait_front(cb_diff, kt);
-#ifndef KDA_RAW_OUTPUT_TILES
-            gate_factors(1);
-#endif
+            if constexpr (!raw_tiles) {
+                gate_factors(1);
+            }
         }
         const uint32_t row = streamed ? 0 : c * kt;
         cb_reserve_back(cb_out, output_tiles);
@@ -229,11 +222,11 @@ void correct(uint32_t begin, uint32_t end, uint32_t seed) {
         }
         tile_regs_release();
         cb_push_back(cb_out, output_tiles);
-#ifndef KDA_RAW_OUTPUT_TILES
-        cb_wait_front(cb_out, kt);
-        normalize();
-        cb_pop_front(cb_out, kt);
-#endif
+        if constexpr (!raw_tiles) {
+            cb_wait_front(cb_out, kt);
+            normalize();
+            cb_pop_front(cb_out, kt);
+        }
         if constexpr (streamed) {
             cb_pop_front(cb_terms, terms_tiles);
             cb_pop_front(cb_diff, kt);
@@ -249,19 +242,19 @@ void kernel_main() {
     const uint32_t group_chunks = read_tile_value(cb_ctl, 0, 1);
     cb_pop_front(cb_ctl, 1);
 
-#ifndef KDA_RAW_OUTPUT_TILES
-    kda_gate::matmul<gate_fidelity>(cb_gin0, cb_gin1, cb_gate, core_chunks, kt, gate_kb, gate_blocks);
-    // The norm's weight rows.
-    if (chunks != 0) {
-        cb_wait_front(cb_scaler, 1);
-        broadcast_weight();
+    if constexpr (!raw_tiles) {
+        kda_gate::matmul<gate_fidelity>(cb_gin0, cb_gin1, cb_gate, core_chunks, kt, gate_kb, gate_blocks);
+        // The norm's weight rows.
+        if (chunks != 0) {
+            cb_wait_front(cb_scaler, 1);
+            broadcast_weight();
+        }
     }
-#endif
     // In place, every chunk's g and difference while the seeds are on their way.
     if constexpr (!streamed) {
-#ifndef KDA_RAW_OUTPUT_TILES
-        gate_factors(chunks);
-#endif
+        if constexpr (!raw_tiles) {
+            gate_factors(chunks);
+        }
         if (chunks != 0) {
             cb_wait_front(cb_terms, terms_tiles);
             cb_reserve_back(cb_diff, chunks * kt);
@@ -282,10 +275,8 @@ void kernel_main() {
         cb_pop_front(cb_terms, terms_tiles);
         cb_pop_front(cb_diff, chunks * kt);
     }
-#ifndef KDA_RAW_OUTPUT_TILES
-    if (chunks != 0) {
+    if (!raw_tiles && chunks != 0) {
         cb_pop_front(cb_weight_rows, kt);
         cb_pop_front(cb_scaler, 1);
     }
-#endif
 }

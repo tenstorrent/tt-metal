@@ -10,6 +10,7 @@
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "experimental/kernel_args.h"
+#include "ttnn/cpp/ttnn/kernel_lib/dest_helpers.hpp"
 
 #ifdef TRISC_MATH
 namespace ckernel::sfpu {
@@ -58,36 +59,19 @@ inline void residual_write(uint32_t keep, uint32_t add) {
 
 void kernel_main() {
     const uint32_t count = get_arg(args::count);
-    const uint32_t a = get_arg(args::a);
-    const uint32_t b = get_arg(args::b);
-    const uint32_t c = get_arg(args::c);
+    constexpr bool write_update = get_arg(args::write_update);
+    constexpr bool extra_read = get_arg(args::extra_read);
+    constexpr uint32_t inputs = 3 + write_update;
+    constexpr uint32_t outputs = (write_update ? 3 : 1) + extra_read;
+    static_assert(compute_kernel_lib::DEST_AUTO_LIMIT >= 4);
+    [[maybe_unused]] const auto coeff = get_arg(args::coefficients);
     DataflowBuffer src(dfb::src);
     DataflowBuffer dst(dfb::dst);
-#ifdef WRITER
-    constexpr uint32_t inputs = 4;
-#else
-    constexpr uint32_t inputs = 3;
-#endif
-#ifdef READ_UPDATED
-    const uint32_t x = get_arg(args::x);
-    const uint32_t y = get_arg(args::y);
-    const uint32_t z = get_arg(args::z);
-#endif
-#if defined(WRITER) || defined(SHORTCUT)
-    const uint32_t u = get_arg(args::u);
-    const uint32_t v = get_arg(args::v);
-    const uint32_t w = get_arg(args::w);
-#endif
     compute_kernel_hw_startup(dfb::src, dfb::dst);
     copy_init(dfb::src);
     binop_with_scalar_tile_init();
-#ifdef SHORTCUT
-    // Preserve all three source tiles until both mixtures have read them.
-    // Use the fourth tile for the first output and overwrite tile 1 with the second.
-    constexpr uint32_t first_output = 3;
-#else
-    constexpr uint32_t first_output = 0;
-#endif
+    // A dual read needs all three sources intact until the second sum.
+    constexpr uint32_t first_output = !write_update && extra_read ? 3 : 0;
     constexpr uint32_t f32 = static_cast<uint32_t>(DataFormat::Float32);
     constexpr uint32_t bf16 = static_cast<uint32_t>(DataFormat::Float16_b);
     typecast_tile_init<f32, bf16>();
@@ -97,37 +81,57 @@ void kernel_main() {
         copy_tile(dfb::src, 0, 0);
         copy_tile(dfb::src, 1, 1);
         copy_tile(dfb::src, 2, 2);
-#ifdef WRITER
-        // The update stays in tile 3 while each stream receives a different scale.
-        copy_tile(dfb::src, 3, 3);
-        MATH((SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, residual_write, (0), 0, VectorMode::RC, a, u)));
-        MATH((SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, residual_write, (1), 0, VectorMode::RC, b, v)));
-        MATH((SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, residual_write, (2), 0, VectorMode::RC, c, w)));
-#elif defined(SHORTCUT)
-        MATH((
-            SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, residual_read, (first_output), 0, VectorMode::RC, a, b, c)));
-        MATH((SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, residual_read, (1), 0, VectorMode::RC, u, v, w)));
-#else
-        MATH((SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, residual_read, (0), 0, VectorMode::RC, a, b, c)));
-#endif
+        if constexpr (write_update) {
+            // The update stays in tile 3 while each stream receives a different scale.
+            copy_tile(dfb::src, 3, 3);
+            MATH((SFPU_UNARY_CALL(
+                DST_SYNC_MODE, DST_ACCUM_MODE, residual_write, (0), 0, VectorMode::RC, coeff[0], coeff[3])));
+            MATH((SFPU_UNARY_CALL(
+                DST_SYNC_MODE, DST_ACCUM_MODE, residual_write, (1), 0, VectorMode::RC, coeff[1], coeff[4])));
+            MATH((SFPU_UNARY_CALL(
+                DST_SYNC_MODE, DST_ACCUM_MODE, residual_write, (2), 0, VectorMode::RC, coeff[2], coeff[5])));
+        } else if constexpr (extra_read) {
+            MATH((SFPU_UNARY_CALL(
+                DST_SYNC_MODE,
+                DST_ACCUM_MODE,
+                residual_read,
+                (first_output),
+                0,
+                VectorMode::RC,
+                coeff[0],
+                coeff[1],
+                coeff[2])));
+            MATH((SFPU_UNARY_CALL(
+                DST_SYNC_MODE, DST_ACCUM_MODE, residual_read, (1), 0, VectorMode::RC, coeff[3], coeff[4], coeff[5])));
+        } else {
+            MATH((SFPU_UNARY_CALL(
+                DST_SYNC_MODE, DST_ACCUM_MODE, residual_read, (0), 0, VectorMode::RC, coeff[0], coeff[1], coeff[2])));
+        }
         // Match the explicit BF16 cast's round-to-nearest-even, including exact ties.
-        for (uint32_t s = 0; s < MIX_OUTPUT_TILES; ++s) {
-#ifdef READ_UPDATED
+        for (uint32_t s = 0; s < outputs; ++s) {
             // Reuse the update tile for the read after rounding all three streams.
-            if (s == 3) {
-                MATH((SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, residual_read, (3), 0, VectorMode::RC, x, y, z)));
+            if (write_update && extra_read && s == 3) {
+                MATH((SFPU_UNARY_CALL(
+                    DST_SYNC_MODE,
+                    DST_ACCUM_MODE,
+                    residual_read,
+                    (3),
+                    0,
+                    VectorMode::RC,
+                    coeff[6],
+                    coeff[7],
+                    coeff[8])));
             }
-#endif
             typecast_tile<f32, bf16>(s == 0 ? first_output : s);
         }
         tile_regs_commit();
         src.pop_front(inputs);
-        dst.reserve_back(MIX_OUTPUT_TILES);
+        dst.reserve_back(outputs);
         tile_regs_wait();
-        for (uint32_t s = 0; s < MIX_OUTPUT_TILES; ++s) {
+        for (uint32_t s = 0; s < outputs; ++s) {
             pack_tile(s == 0 ? first_output : s, dfb::dst, s);
         }
         tile_regs_release();
-        dst.push_back(MIX_OUTPUT_TILES);
+        dst.push_back(outputs);
     }
 }

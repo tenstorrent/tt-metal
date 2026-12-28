@@ -23,7 +23,7 @@ constexpr uint32_t local_rows = get_compile_time_arg_val(3);
 constexpr uint32_t unit_bytes = get_compile_time_arg_val(4);   // one tile column of a head's state
 constexpr uint32_t chunk_bytes = get_compile_time_arg_val(5);  // one fabric packet
 constexpr uint32_t kt = get_compile_time_arg_val(6);           // tile rows per state
-constexpr uint32_t vt = KDA_STATE_VALUE_TILES;
+constexpr uint32_t vt = get_named_compile_time_arg_val("state_value_tiles");
 using State = kda_relay::StateLayout<kt, vt>;
 constexpr uint32_t slots = get_compile_time_arg_val(7);        // unit buffers
 // On the relay cores, per head slot: the releases of the head.
