@@ -1350,3 +1350,9 @@ the complete 269cf256a5a cache and the first 32,768 hidden
 rows. It includes conditional effects of earlier K and V,
 the layer 1 near-tie screen, clipping bounds, commands and
 timings. The selected rows are diagnostic only.
+
+[The full context study](MAX_CONTEXT.md) covers all 351 scored
+rows, all six attention layers and all 23 recurrent histories.
+It includes the thread-count discrepancy during state recovery,
+the unchanged check and corrected replay, individual K, V and
+state substitutions, downstream amplification and full commands.
