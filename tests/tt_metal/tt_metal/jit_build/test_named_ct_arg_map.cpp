@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include <spawn.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -33,6 +34,9 @@ namespace {
 
 // Linux caps a single argv element at 32 pages, independent of the total ARG_MAX budget.
 std::size_t max_arg_strlen() { return 32 * static_cast<std::size_t>(sysconf(_SC_PAGESIZE)); }
+
+// The smallest such cap on any host, 32 pages of 4 KiB: 64 KiB-page kernels (common on aarch64) allow 2 MiB.
+constexpr std::size_t smallest_max_arg_strlen = 32 * 4096;
 
 // Parse a formatted map body ({"a",1},{"b",2}) back into a map, so a round-trip can assert that
 // formatting is lossless. Deliberately strict: anything unexpected fails the test rather than
@@ -167,8 +171,8 @@ TEST(NamedCtArgMap, WholeModelMapExceedsArgvLimitWhileRecipeFootprintStaysTiny) 
     const std::string body = format_named_ct_arg_map(make_whole_model_sized_map());
     const std::string as_define = "-DKERNEL_COMPILE_TIME_ARG_MAP=" + body;
 
-    EXPECT_GT(as_define.size(), max_arg_strlen())
-        << "test map is no longer representative of a whole-model kernel; it must exceed " << max_arg_strlen()
+    EXPECT_GT(as_define.size(), smallest_max_arg_strlen)
+        << "test map is no longer representative of a whole-model kernel; it must exceed " << smallest_max_arg_strlen
         << " bytes to exercise the limit";
 
     // What actually goes on the command line now, regardless of how big the map is.
@@ -184,9 +188,24 @@ TEST(NamedCtArgMap, WholeModelMapExceedsArgvLimitWhileRecipeFootprintStaysTiny) 
 TEST(NamedCtArgMap, KernelRejectsAnArgvElementAtOrAboveMaxArgStrlen) {
     const std::size_t limit = max_arg_strlen();
 
+    // execve also caps argv plus envp at a quarter of RLIMIT_STACK. With 64 KiB pages the per-element cap is 2 MiB,
+    // the whole budget under the default 8 MiB stack, so raise the soft stack limit while spawning.
+    rlimit saved{};
+    ASSERT_EQ(getrlimit(RLIMIT_STACK, &saved), 0);
+    rlimit raised = saved;
+    const rlim_t wanted = 4 * (limit + (1 << 20));
+    if (raised.rlim_cur != RLIM_INFINITY && raised.rlim_cur < wanted) {
+        if (raised.rlim_max != RLIM_INFINITY && raised.rlim_max < wanted) {
+            GTEST_SKIP() << "the RLIMIT_STACK hard limit leaves no room for one " << limit << "-byte argv element";
+        }
+        raised.rlim_cur = wanted;
+        ASSERT_EQ(setrlimit(RLIMIT_STACK, &raised), 0);
+    }
+
     EXPECT_EQ(spawn_with_argv_element_of_length(limit - 1), 0) << "just under the limit should exec";
     EXPECT_EQ(spawn_with_argv_element_of_length(limit), E2BIG);
     EXPECT_EQ(spawn_with_argv_element_of_length(limit + 4096), E2BIG);
+    setrlimit(RLIMIT_STACK, &saved);
 }
 
 // A bare filename (rather than a path) is what lets one recipe compile on both the local host and
