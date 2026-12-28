@@ -13,7 +13,7 @@ from pathlib import Path
 
 from tests.didt.runner.checks import Status
 
-HEADER_KEYS = ("tool", "host", "run", "mode", "commit", "run_dir", "config", "chips", "load")
+HEADER_KEYS = ("tool", "host", "run", "mode", "commit", "run_dir", "config", "chips", "load", "fabric")
 
 
 @dataclass
@@ -53,7 +53,7 @@ def _step(s: StepState) -> dict:
 
 def write(path: Path, header: dict, steps: list[StepState], current: str | None) -> None:
     """Temp file + rename: a runner killed mid-write still leaves the previous, valid status.json."""
-    doc = {k: header[k] for k in HEADER_KEYS} | {"current": current, "steps": [_step(s) for s in steps]}
+    doc = {k: header[k] for k in HEADER_KEYS if k in header} | {"current": current, "steps": [_step(s) for s in steps]}
     path = Path(path)
     # Not mkstemp: its file is owner-only, and status.json is read by others on the shared filesystem.
     tmp = path.parent / f".status.{os.getpid()}.{uuid.uuid4().hex}.tmp"

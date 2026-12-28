@@ -182,8 +182,8 @@ UBB index by mesh block, `u = (row // 4) + (R // 4) * (col // 2)`, R = mesh rows
 
 | stage | flags | chips | chunk | mesh |
 |---|---|---|---|---|
-| 8x4 (default) | `--stage 8x4` | 32 | 5120 | full galaxy, `sp_axis` 0 |
-| 4x4 | `--stage 4x4 [--half top\|bottom]` (default `top`) | 16 | 2560 | one tray half, [LINE, RING], `sp_axis` 1 |
+| 8x4 (default) | `--stage 8x4` | 32 | 5120 | full galaxy, `sp_axis` 0, fabric from the probe |
+| 4x4 | `--stage 4x4 [--half top\|bottom]` (default `top`) | 16 | 2560 | one tray half, [LINE, RING], `sp_axis` 0 |
 | 4x4 sub-torus | `--stage 4x4-subtorus` | 16 | 2560 | [RING, RING], `sp_axis` 0 |
 
 ```bash
@@ -204,7 +204,11 @@ python $FDC/fdc_model_runner.py --mode smoke --stage 4x4-subtorus 2>&1 | tee $LO
 - top = rank 0 = 8x4 mesh rows 0-3; bottom = rank 1 = rows 4-7; mesh row order inside a half comes from the topology mapper, read it from the chip map
   (`models/demos/deepseek_v3_d_p/utils/gen_pipeline_binding.py:20-22`). Which physical chips that is comes from the
   file; the run logs it.
-- The test sets `sp_axis` 1 for 4x4, 0 for sub-torus, explicitly, and logs it.
+- Every stage runs `sp_axis` 0; the test logs it.
+- Fabric probe, before the first device step: main's `test_fabric_availability.py` opens 8x4 on the whole galaxy with
+  TorusXY, TorusX, TorusY and FABRIC_2D. 8x4 steps run on the first that opens, in that order (`FDC_FABRIC`); none
+  opens -> every 8x4 step FAILs with the probe result. `status.json` `fabric` holds `opens` and `chosen`.
+  `--fabric xy|x|y|2d` skips the probe. 4x4 keeps TorusX, the sub-torus TorusXY.
 - 4x4 spreads experts over half the chips: per-expert load on a hot chip is lower than on 8x4.
 
 ## 06 Under SLURM

@@ -19,11 +19,14 @@ from tests.fdc.model_tier import fdc_model_runner as runner_mod
 from tests.fdc.model_tier.config import load
 from tests.fdc.model_tier.fdc_model_runner import (
     BINDING_CMD,
+    FABRIC_ORDER,
+    FABRIC_TEST,
     SUBTORUS_DEVICES,
     SUBTORUS_MGD,
     Load,
     UsageError,
     binding_devices,
+    fabric_results,
     main,
     process_chips,
     resolve_load,
@@ -371,7 +374,14 @@ class FakeShell:
     """Stands in for steps.sh: collect, reset and pytest commands write what a real run would leave."""
 
     def __init__(
-        self, missing=(), reset_rc=0, step_log="smoke_pass.txt", raise_on=None, load_doc=HOT_OK_IDX, binding=BINDING
+        self,
+        missing=(),
+        reset_rc=0,
+        step_log="smoke_pass.txt",
+        raise_on=None,
+        load_doc=HOT_OK_IDX,
+        binding=BINDING,
+        opens=("xy", "x", "y", "2d"),
     ):
         self.missing, self.reset_rc, self.step_log, self.raise_on, self.load_doc = (
             missing,
@@ -380,7 +390,7 @@ class FakeShell:
             raise_on,
             load_doc,
         )
-        self.binding = binding
+        self.binding, self.opens = binding, opens
         self.calls = []
 
     def __call__(self, cmd, log, env, cwd, timeout):
@@ -403,6 +413,11 @@ class FakeShell:
                 return 1
             Path(shlex.split(cmd)[-1]).write_text(self.binding)
             return 0
+        if FABRIC_TEST in cmd:
+            log.write_text(
+                "".join(f"{'PASSED' if k in self.opens else 'FAILED'} {FABRIC_TEST}[{n}]\n" for k, n in FABRIC_ORDER)
+            )
+            return 0 if len(self.opens) == len(FABRIC_ORDER) else 1
         if self.raise_on and self.raise_on in cmd:
             raise KeyboardInterrupt("SIGTERM")
         log.write_text(_log(self.step_log))
@@ -426,7 +441,7 @@ def test_4x4_step_runs_on_the_generated_half(tmp_path):
     shell = FakeShell(load_doc=_load_doc(_rows({(0, 0): 40960}, rows=4)))
     rc, st = _run(tmp_path, shell, only={"kimi-k3.1-l1:smoke"}, ld=_4x4_load())
     step = {s["key"]: s for s in st["steps"]}["kimi-k3.1-l1:smoke"]
-    env = [c["env"] for c in shell.calls if c["cmd"].startswith("pytest ") and "collect-only" not in c["cmd"]][0]
+    (env,) = [c["env"] for c in shell.calls if c["cmd"].startswith("pytest '")]
     assert env["TT_VISIBLE_DEVICES"] == "19,18,17,16,23,22,21,20,27,26,25,24,31,30,29,28"
     assert env["TT_MESH_GRAPH_DESC_PATH"].endswith("single_4x4_sp1_mgd.textproto") and env["FDC_STAGE"] == "4x4"
     assert st["load"]["half"] == "bottom" and (tmp_path / "binding_4x4.yaml").is_file()
@@ -449,11 +464,59 @@ def _status(run_dir: Path) -> dict:
     return json.loads((run_dir / "status.json").read_text())
 
 
-def _run(tmp_path, shell, mode="smoke", only=(), ld=None, co=False):
+def _run(tmp_path, shell, mode="smoke", only=(), ld=None, co=False, fabric="probe"):
     keys, m = select(CFG, mode, set(only), set(), co)
     ld = ld or Load("hot-chip", "8x4", 2.0, 1234, hot_chip=(0, 0), hot_from="mesh", hot_mesh=[(0, 0)])
-    rc = run(CFG, tmp_path, CHIPS, ld, keys, m, shell=shell, snap=lambda: CHIPS)
+    rc = run(CFG, tmp_path, CHIPS, ld, keys, m, shell=shell, snap=lambda: CHIPS, fabric=fabric)
     return rc, _status(tmp_path)
+
+
+def _step_env(shell) -> dict:
+    (env,) = [c["env"] for c in shell.calls if c["cmd"].startswith("pytest '")]
+    return env
+
+
+def test_fabric_results_reads_the_summary():
+    log = f"PASSED {FABRIC_TEST}[FABRIC_2D]\nFAILED {FABRIC_TEST}[FABRIC_2D_TORUS_XY] - E\nnoise\n"
+    assert fabric_results(log) == {"FABRIC_2D": True, "FABRIC_2D_TORUS_XY": False}
+
+
+@pytest.mark.parametrize(
+    "opens, chosen", [(("xy", "x", "y", "2d"), "xy"), (("x", "y", "2d"), "x"), (("y", "2d"), "y"), (("2d",), "2d")]
+)
+def test_probe_runs_8x4_on_the_most_wrapped_fabric_that_opens(tmp_path, opens, chosen):
+    shell = FakeShell(opens=opens)
+    rc, st = _run(tmp_path, shell, only={"kimi-k3.1-l1:smoke"})
+    probe = [c for c in shell.calls if FABRIC_TEST in c["cmd"]]
+    assert len(probe) == 1 and "TT_MESH_GRAPH_DESC_PATH" not in probe[0]["env"]
+    assert st["fabric"]["chosen"] == chosen and _step_env(shell)["FDC_FABRIC"] == chosen and rc == 0
+
+
+def test_no_fabric_opens_fails_8x4_steps_without_running_them(tmp_path):
+    shell = FakeShell(opens=())
+    rc, st = _run(tmp_path, shell, only={"kimi-k3.1-l1:smoke"})
+    step = {s["key"]: s for s in st["steps"]}["kimi-k3.1-l1:smoke"]
+    assert rc == 1 and step["reason"].startswith("no fabric opens at 8x4")
+    assert not [c for c in shell.calls if c["cmd"].startswith("pytest '")]
+
+
+def test_named_fabric_skips_the_probe(tmp_path):
+    shell = FakeShell()
+    rc, st = _run(tmp_path, shell, only={"kimi-k3.1-l1:smoke"}, fabric="y")
+    assert not [c for c in shell.calls if FABRIC_TEST in c["cmd"]]
+    assert st["fabric"] == {"probe": "not run", "chosen": "y"} and _step_env(shell)["FDC_FABRIC"] == "y" and rc == 0
+
+
+def test_4x4_keeps_its_own_fabric_after_the_probe(tmp_path):
+    shell = FakeShell(opens=("y", "2d"), load_doc=_load_doc(_rows({(0, 0): 40960}, rows=4)))
+    rc, st = _run(tmp_path, shell, only={"kimi-k3.1-l1:smoke"}, ld=_4x4_load())
+    assert st["fabric"]["chosen"] == "y" and "FDC_FABRIC" not in _step_env(shell) and rc == 0
+
+
+def test_collect_only_opens_no_fabric(tmp_path):
+    shell = FakeShell()
+    _run(tmp_path, shell, mode="collect", co=True)
+    assert not [c for c in shell.calls if FABRIC_TEST in c["cmd"]]
 
 
 def test_smoke_run_all_pass(tmp_path):

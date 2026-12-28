@@ -59,6 +59,15 @@ SUBTORUS_MGD = (
 # binding the generator writes on an idle galaxy; top = rank 0, bottom = rank 1.
 BINDING_CMD = "python3 models/demos/deepseek_v3_d_p/utils/gen_pipeline_binding.py --layout 4x4 --out"
 BINDING_TIMEOUT_S = 600
+FABRIC_TEST = "models/demos/deepseek_v3_d_p/tests/utils/test_fabric_availability.py::test_fabric_opens"
+# Most to least wrapped: the first fabric the galaxy opens at 8x4 is the one its 8x4 steps run on.
+FABRIC_ORDER = (
+    ("xy", "FABRIC_2D_TORUS_XY"),
+    ("x", "FABRIC_2D_TORUS_X"),
+    ("y", "FABRIC_2D_TORUS_Y"),
+    ("2d", "FABRIC_2D"),
+)
+FABRIC_TIMEOUT_S = 900
 TRAY_HALF_MGD = "models/demos/common/prefill/runners/topology_configuration/single_4x4_sp1_mgd.textproto"
 
 
@@ -214,6 +223,14 @@ def run_dir_for(out: Path) -> Path:
     return run_dir
 
 
+def fabric_results(log_text: str) -> dict[str, bool]:
+    """Fabric name -> opened, from the probe's pytest -rA summary."""
+    return {
+        name: outcome == "PASSED"
+        for outcome, name in re.findall(r"^(PASSED|FAILED|ERROR|SKIPPED) \S*test_fabric_opens\[(\w+)\]", log_text, re.M)
+    }
+
+
 def _read_json(path: Path):
     try:
         return json.loads(path.read_text())
@@ -276,6 +293,7 @@ class Runner:
         self.states: dict[str, StepState] = {}
         self.current: str | None = None
         self.half_devices: tuple[int, ...] | None = None
+        self.fabric: str | None = None
 
     def save(self) -> None:
         write(self.run_dir / "status.json", self.header, list(self.states.values()), self.current)
@@ -343,6 +361,24 @@ class Runner:
                 return None
         return str(log)
 
+    def probe_fabric(self) -> None:
+        """Every fabric at 8x4 on the whole galaxy, before any step narrows it; the first that opens runs 8x4."""
+        d = self.run_dir / "fabric_probe"
+        d.mkdir(exist_ok=True)
+        if failed_log := self.reset(d):
+            self.header["fabric"] = {"probe": "reset failed", "log": failed_log}
+            self.note(f"fabric probe skipped: reset failed ({failed_log})")
+            return
+        ids = [f"{FABRIC_TEST}[{name}]" for _, name in FABRIC_ORDER]
+        log = d / "pytest.log"
+        env = {k: v for k, v in base_env().items() if k != "TT_MESH_GRAPH_DESC_PATH"}
+        self.shell(f"pytest -rA --color=no {shlex.join(ids)}", log, env, REPO, FABRIC_TIMEOUT_S)
+        found = fabric_results(read_tail(log) if log.is_file() else "")
+        opens = {key: found.get(name) for key, name in FABRIC_ORDER}
+        self.fabric = next((key for key, ok in opens.items() if ok), None)
+        self.header["fabric"] = {"probe": "ran", "opens": opens, "chosen": self.fabric, "log": str(log)}
+        self.note(f"fabric probe: {opens}; 8x4 runs on {self.fabric or 'nothing'}")
+
     def bind_half(self, d: Path) -> str | None:
         """The tray half's devices from a binding generated now (after a reset: the generator opens the galaxy);
         None when they are known, else why not."""
@@ -384,6 +420,8 @@ class Runner:
         env |= {"FDC_INDEXER": t["indexer"], "FDC_KV_CACHE_ROWS": str(self.cfg.data["kv_cache_rows"])}
         if "prefix_tokens" in t:
             env["FDC_PREFIX_TOKENS"] = str(t["prefix_tokens"])
+        if self.fabric and self.load.stage == "8x4":
+            env["FDC_FABRIC"] = self.fabric
         return env | self.load.env()
 
     def device_step(self, key: str) -> None:
@@ -418,6 +456,10 @@ class Runner:
             if {c.bdf for c in now} != {c.bdf for c in chips}:
                 a.details.append(f"chip set changed after reset: {len(now)} chips, {len(chips)} at run start")
             chips = now
+        probe = self.header.get("fabric", {})
+        if self.load.stage == "8x4" and probe.get("probe") == "ran" and not self.fabric:
+            a.status, a.reason, a.log = Status.FAIL, f"no fabric opens at 8x4: {probe['opens']}", probe["log"]
+            return
         if self.load.stage == "4x4" and (why := self.bind_half(d)):
             a.status, a.reason, a.log = Status.FAIL, why, str(d / "binding.log")
             return
@@ -452,7 +494,15 @@ class Runner:
 
 
 def run(
-    cfg: Config, run_dir: Path, chips: list[Chip], load_sel: Load, keys: list[str], mode: str, shell=run_sh, snap=None
+    cfg: Config,
+    run_dir: Path,
+    chips: list[Chip],
+    load_sel: Load,
+    keys: list[str],
+    mode: str,
+    shell=run_sh,
+    snap=None,
+    fabric: str = "probe",
 ) -> int:
     """Selected steps in order; a FAIL or HANG never stops the next step. 1 when any selected step FAILed or HUNG."""
     r = Runner(cfg, run_dir, chips, load_sel, mode, shell, snap)
@@ -460,6 +510,11 @@ def run(
         r.states[k] = StepState(k, Attempt(Status.PENDING) if k in keys else Attempt(Status.SKIP, "by user"))
     r.save()
     failed = r.collect([k.split(":")[0] for k in keys if k.endswith(":collect")])
+    if fabric != "probe":
+        r.fabric, r.header["fabric"] = fabric, {"probe": "not run", "chosen": fabric}
+    elif any(not k.endswith(":collect") and k.split(":")[0] not in failed for k in keys):
+        r.probe_fabric()
+    r.save()
     try:
         for k in keys:
             if k.endswith(":collect"):
@@ -494,6 +549,12 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--hot-tray", type=int, metavar="TRAY", help="hot physical tray")
     ap.add_argument("--stage", choices=tuple(STAGES), help="default: config stage")
     ap.add_argument("--half", choices=HALVES, help="tray half of --stage 4x4, default: config half")
+    ap.add_argument(
+        "--fabric",
+        choices=("probe", *(key for key, _ in FABRIC_ORDER)),
+        default="probe",
+        help="8x4 fabric; probe: the first of xy, x, y, 2d the galaxy opens. default: %(default)s",
+    )
     ap.add_argument("--out", type=Path, default=DEFAULT_OUT, help="run dir parent, default: %(default)s")
     return ap
 
@@ -533,7 +594,7 @@ def main(argv: list[str], snap=snapshot) -> int:
     # SIGTERM / SIGHUP (closed ssh or tmux, scancel) take the Ctrl-C path: kill the workload, mark the step.
     for sig in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, _interrupt)
-    return run(cfg, run_dir, chips, load_sel, keys, mode, snap=snap)
+    return run(cfg, run_dir, chips, load_sel, keys, mode, snap=snap, fabric=a.fabric)
 
 
 def _interrupt(signum, frame):
