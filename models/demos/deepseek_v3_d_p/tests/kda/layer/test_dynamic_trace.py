@@ -225,8 +225,8 @@ def test_flash_gdp_relay_trace(mesh_device, device_params, request):
     from models.demos.common.prefill.chunk_layout import rotate_chunk_tokens
     from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.model import NemoChonkReference
     from models.demos.deepseek_v3_d_p.tests.kda.utils import _device_shards
+    from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_5_flash import flash_stage_reader
     from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import chunk_to_device
-    from models.demos.deepseek_v3_d_p.tests.test_kv_chunk_table import flash_stage_reader
     from models.demos.deepseek_v3_d_p.tt.kda.multi_update import TtMultiUpdateKDA, multi_update_bounds
     from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import device_scalar
     from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import CHUNK, FlashStage

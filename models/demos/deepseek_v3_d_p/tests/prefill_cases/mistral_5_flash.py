@@ -12,7 +12,11 @@ from types import SimpleNamespace
 import pytest
 
 import ttnn
-from models.demos.deepseek_v3_d_p.tests.fabric_profiles import model_fabric_payload, stage_mesh_4x4
+from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
+    model_fabric_payload,
+    stage_mesh_4x4,
+    torus_x_device_params,
+)
 from models.demos.deepseek_v3_d_p.tests.prefill_cases import StageProfile
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.model_config import FlashConfig
 
@@ -226,3 +230,128 @@ def worker_probe(monkeypatch, field):
             assert f"Flash output {field} nonfinite_rows=1 " in out
 
     return state, 17, {15: 1}, verify
+
+
+def _stage_table(mesh, stage, state, cfg, path=None):
+    from models.demos.common.prefill.runners.migration import allgather_kv_stage_layouts
+    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.migration import build_table, migration_stages
+    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import LAYERS_PER_STAGE
+
+    layouts = allgather_kv_stage_layouts(mesh, migration_stages(stage, state), tuple(mesh.shape))
+    if len(layouts[0]) == 1:
+        # Standalone 4x4 runs need disjoint peer IDs to build a complete table. Only local pages are read.
+        rank = stage.layout.layers[0] // LAYERS_PER_STAGE
+        peer = 1 - rank
+        peer_id = ttnn.MeshId(1 + int(layouts[0][0]["fnids"][0][0].mesh_id))
+        for stages in layouts:
+            (local,) = stages
+            local["rank"] = rank
+            nodes = [[ttnn.FabricNodeId(peer_id, int(fid.chip_id)) for fid in row] for row in local["fnids"]]
+            stages.insert(peer, dict(local, rank=peer, first_layer=peer * local["count"], fnids=nodes))
+    return build_table(cfg, layouts, state=state, users=stage.layout.slots, depth=stage.layout.max_seq, path=path)
+
+
+def flash_stage_reader(mesh, stage, state, cfg, *, table=None):
+    """Decode local live pages through the actual producer UMD path."""
+    from models.demos.common.prefill.runners.migration import _build_device_map
+    from models.demos.common.prefill.runners.prefill_producer import _read_chunks
+    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.validation import decode_layer
+
+    if table is None:
+        table = _stage_table(mesh, stage, state, cfg)
+    ids = {(m, c): u for m, c, u in _build_device_map(mesh, tuple(mesh.shape))}
+
+    def read(layer, slot, length, *, start=0):
+        assert layer in stage.layout.layers
+        ttnn.synchronize_device(mesh)
+
+        def pages(cid, positions):
+            return _read_chunks(table, ids, cid, layer, slot, positions)
+
+        return decode_layer(layer, length - start, stage.layout.geo, pages, start=start)
+
+    return read
+
+
+INDEXED = True
+TABLE_LAYERS = STAGE.layers[0]
+CACHE_PARAMS = pytest.param(
+    (4, 4),
+    torus_x_device_params(fabric_payload_size=STAGE.payload, l1_small_size=STAGE.small_l1),
+    0,
+    2560,
+    NAME,
+    id="torus-x-4x4-" + NAME,
+    marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
+)
+
+
+def hybrid_cache(mesh, adapter, params):
+    import torch
+
+    from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.config import load_config
+    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.kv_layout import KvLayout
+    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import FlashStage
+
+    cfg = load_config(CONFIG)
+    rank = int(os.getenv("M5_RANK", "0"))
+    start = sum(STAGE.layers[:rank])
+    layout = KvLayout(cfg, range(start, start + STAGE.layers[rank]), params.max_seq_len, params.num_users)
+    stage = FlashStage(layout, 1)
+    state = stage.allocate_caches(mesh)
+
+    def upload(x, slab):
+        # Shard the fixture by chip before uploading the native slab.
+        host = ttnn.from_torch(
+            x.transpose(1, 2).flatten(0, 1).flatten(1, 2).contiguous(),
+            layout=slab.layout,
+            dtype=slab.dtype,
+            mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=(4, 4), dims=(0, 1)),
+        )
+        ttnn.copy_host_to_device_tensor(host, slab)
+
+    def write_state(patterns):
+        # Native convolution order groups Q, K0..K2 and V0..V2 across stored heads.
+        order = [
+            base + lane * width + j
+            for lane in range(3)
+            for base, width in ((0, 2), (6, 2), (12, 2), (18, 2), (24, 1), (27, 1), (30, 1))
+            for j in range(width)
+        ]
+        slabs = state.kda_states
+        recurrent = torch.zeros(4, 4, *slabs.recurrent.shape)
+        recurrent[..., 64:] = float("nan")  # a wrong stride must never pass a migration check
+        taps = torch.zeros(4, 4, *slabs.convolution.shape, dtype=torch.bfloat16)
+        for (slot, layer), (carry, conv) in patterns.items():
+            batch = slabs.batch_index(slot, layer)
+            heads = recurrent[:, :, batch]
+            history = torch.zeros(4, 4, 33, 192, dtype=torch.bfloat16)
+            # Start with the checkpoint's Q, three K and three V projections.
+            by_head = torch.cat([x.reshape(40, -1, 3) for x in conv.T.split((5120, 15360, 7680))], dim=1)
+            for head in range(40):
+                r, c, j = layout.head_owner(head)
+                heads[r, c, j, :, :64] = carry[head]
+                history[r, c, j * 11 : (j + 1) * 11] = by_head[head].reshape(11, 64, 3).transpose(1, 2).reshape(11, 192)
+            taps[:, :, batch, order] = history
+        upload(recurrent, slabs.recurrent)
+        upload(taps, slabs.convolution)
+
+    def publish(table_path):
+        path = _stage_table(mesh, stage, state, cfg, str(table_path))
+        return ttnn.experimental.disaggregation.import_from_protobuf_file(str(path))
+
+    def verify_migration(table, patterns):
+        read = flash_stage_reader(mesh, stage, state, cfg, table=table)
+        for (slot, layer), (carry, conv) in patterns.items():
+            live = read(layer, slot, params.chunk_size)
+            torch.testing.assert_close(live["gdp_state"], carry.transpose(-1, -2), atol=0, rtol=0)
+            torch.testing.assert_close(live["conv_state"], conv.T, atol=0, rtol=0)
+
+    return SimpleNamespace(
+        caches=state,
+        layers=layout.layers,
+        token_layers=[i for i in FlashConfig.DSA_LAYERS if i in layout.layers],
+        write_state=write_state,
+        publish=publish,
+        verify_migration=verify_migration,
+    )
