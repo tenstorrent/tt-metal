@@ -224,6 +224,7 @@ if [[ "$SIM_MODE" == false ]]; then
     echo "TT_PROBE: Waiting for device lock..."
     flock "$TT_DEVICE_LOCK_MODE" 9
     tt_device_lock_chips || { echo "TT_PROBE_ERROR: could not lock chips ${TT_DEVICE_CHIPS[*]}"; exit 3; }
+    DIRTY_FLAG="$TT_DEVICE_DIRTY_FLAG"  # another name if another user took this one during the wait
     TT_TIMING_LOCK_ACQUIRED_MS=$(date +%s%3N)
     echo "TT_PROBE: Device lock acquired"
 

@@ -10,7 +10,8 @@
 # A dirty flag names the chips it covers: /tmp/tt-device.dirty.0-1 (ids sorted, so 1,0 and 0,1 are the same set), or
 # /tmp/tt-device.dirty for the whole host. A run looks at every flag that covers one of its chips, whichever run left
 # it. A reset leaves a stamp, /tmp/tt-device.reset.<uid>[.0-1], and flags older than it no longer count for the chips
-# it names (a flag of another user can't be deleted in a sticky /tmp).
+# it names (a flag of another user can't be deleted in a sticky /tmp). Nor can it be touched, so a run whose flag name
+# is taken by another user adds .u<uid> to its own: /tmp/tt-device.dirty.0-1.u1000.
 #
 # tt_device_lock_setup   sets TT_DEVICE_LOCK_FILE, TT_DEVICE_LOCK_MODE (-x | -s), DIRTY flag TT_DEVICE_DIRTY_FLAG,
 #                        TT_SMI_RESET_TARGETS (empty = every board) and TT_DEVICE_CHIPS
@@ -19,7 +20,8 @@
 #                        after the caller holds fd 9 on TT_DEVICE_LOCK_FILE: takes the per-chip locks (fds 20+);
 #                        none without TT_VISIBLE_DEVICES. Waits at most timeout_s seconds in all (default: no limit).
 #                        Prints what it waits for; returns non-zero on failure or timeout. Then sets this run's
-#                        dirty flag if any run left one of its chips dirty, so the caller resets before it starts.
+#                        dirty flag if any run left one of its chips dirty, so the caller resets before it starts, and
+#                        removes it if not. TT_DEVICE_DIRTY_FLAG can get another name here (see .u<uid> above).
 #
 # Several users can share a node, and /tmp is sticky with fs.protected_regular set, so opening another user's file
 # there with O_CREAT (exec 9>file) fails even when the file is world-writable. Every lock file is created
@@ -30,11 +32,12 @@
 #                        so it resets no chip another run is using: it marks its chips dirty, unlocks them, waits for
 #                        every other run on the host to end, resets, then takes its chips and its shared lock back. It
 #                        holds no chip while it waits, so two runs that reset cannot deadlock; a run that gets one of
-#                        these chips first sees that it is dirty and resets too. New runs can keep taking the lock
-#                        shared, so the wait ends after TT_DEVICE_RESET_TIMEOUT seconds (default 1800): nothing is
-#                        reset, the chips stay marked dirty and it returns non-zero. The run then holds no lock and
-#                        must not use the device. The links come from UMD topology discovery (tt_umd of this
-#                        checkout's python_env, else of python3); if they cannot be read, every board is reset.
+#                        these chips first sees that it is dirty and resets too. If another run reset all its chips
+#                        while it waited, it does not reset them again. New runs can keep taking the lock shared, so
+#                        the wait ends after TT_DEVICE_RESET_TIMEOUT seconds (default 1800): nothing is reset, the
+#                        chips stay marked dirty and it returns non-zero. The run then holds no lock and must not use
+#                        the device. The links come from UMD topology discovery (tt_umd of this checkout's python_env,
+#                        else of python3); if they cannot be read, every board is reset.
 
 _TT_DEVICE_LOCK_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 
@@ -52,6 +55,7 @@ tt_device_lock_setup() {
         TT_DEVICE_LOCK_MODE="-s"
         TT_SMI_RESET_TARGETS=("${TT_DEVICE_CHIPS[@]}")
     fi
+    _tt_device_own_flag
 }
 
 # Opens lock file $2 read-only on fd $1, creating it world-writable when missing (see the note at the top).
@@ -66,10 +70,23 @@ tt_device_lock_open() {
 
 tt_device_lock_chips() {
     _tt_device_take_chips "$@" || return 1
+    _tt_device_own_flag  # another user can have made it while this run waited
     if _tt_device_chips_dirty; then
         touch "$TT_DEVICE_DIRTY_FLAG" 2> /dev/null
+    else
+        rm -f "$TT_DEVICE_DIRTY_FLAG"  # older than a reset of its chips
     fi
     return 0
+}
+
+_tt_device_is_mine() { [[ -O "$1" ]]; }
+
+# Another user's flag can be neither touched nor deleted: this run could not mark its chips dirty, and would find the
+# flag after every reset. So it uses a flag of its own.
+_tt_device_own_flag() {
+    if [[ -e "$TT_DEVICE_DIRTY_FLAG" ]] && ! _tt_device_is_mine "$TT_DEVICE_DIRTY_FLAG"; then
+        TT_DEVICE_DIRTY_FLAG+=".u$(id -u)"
+    fi
 }
 
 _tt_device_take_chips() {
@@ -112,6 +129,7 @@ _tt_device_chips_dirty() {
     for flag in /tmp/tt-device.dirty*; do
         [[ -e "$flag" ]] || continue
         key="${flag#/tmp/tt-device.dirty}"
+        key="${key%.u*}"
         IFS=- read -r -a chips <<< "${key#.}"
         (( ${#chips[@]} )) || chips=("${TT_DEVICE_CHIPS[@]:-any}")
         for chip in "${chips[@]}"; do
@@ -160,11 +178,11 @@ _tt_device_wait_for_host() {
 }
 
 tt_device_reset() {
-    local fd rc host_chips stamp
+    local fd rc host_chips stamp marked=true
     stamp="/tmp/tt-device.reset.$(id -u)"
     host_chips=$(ls -d /dev/tenstorrent/[0-9]* 2> /dev/null | wc -l)
     # Before the chips are unlocked: a run that gets one of them before the reset must see that it is dirty.
-    touch "$TT_DEVICE_DIRTY_FLAG" 2> /dev/null
+    touch "$TT_DEVICE_DIRTY_FLAG" 2> /dev/null || marked=false
     if (( ${#TT_DEVICE_CHIPS[@]} == 0 || ${#TT_DEVICE_CHIPS[@]} >= host_chips )); then
         env -u TT_VISIBLE_DEVICES tt-smi -r "${TT_SMI_RESET_TARGETS[@]}" || return
         touch "$stamp"
@@ -172,6 +190,12 @@ tt_device_reset() {
     fi
     for (( fd = 20; fd < 20 + ${#TT_DEVICE_CHIPS[@]}; fd++ )); do flock -u "$fd"; done
     _tt_device_wait_for_host || return 1
+    # The flag was set before the wait, so if it no longer counts, its chips were reset meanwhile.
+    if [[ "$marked" == true ]] && ! _tt_device_chips_dirty; then
+        echo "tt-device-lock: another run reset chips ${TT_DEVICE_CHIPS[*]} meanwhile; not resetting them again" >&2
+        _tt_device_retake
+        return
+    fi
     _tt_device_chips_linked
     case $? in
         0) stamp="${stamp}.$(IFS=-; echo "${TT_DEVICE_CHIPS[*]}")" ;;
@@ -184,9 +208,14 @@ tt_device_reset() {
     rc=$?
     TT_SMI_RESET_TARGETS=("${TT_DEVICE_CHIPS[@]}")
     (( rc == 0 )) && touch "$stamp"
+    _tt_device_retake "$rc"
+}
+
+# Back from the exclusive host lock to this run's chips and the shared one. Then returns $1 if a reset failed with it.
+_tt_device_retake() {
     # The chips first, while no other run is on the host: once the lock is shared again, another run could take them.
     _tt_device_take_chips && flock -s 9 || return 1
-    (( rc == 0 )) || return "$rc"
+    (( ${1:-0} == 0 )) || return "$1"
     # flock drops the exclusive lock before it takes the shared one, so a whole-host run can come in between.
     if _tt_device_chips_dirty; then
         tt_device_reset

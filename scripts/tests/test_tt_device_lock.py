@@ -205,7 +205,8 @@ class TtDeviceResetTests(unittest.TestCase):
         runs = [self.run_lock(v, hold_s=0.5) for v in ("0,1,2,3", "4,5,6,7")]
         outs = [run.communicate(timeout=30)[0] for run in runs]
         self.assertEqual(outs, ["rc=0\n", "rc=0\n"])
-        self.assertEqual(len(self.resets()), 2)
+        self.assertEqual(len(self.resets()), 1)  # of every board: the second run finds its chips reset
+        self.assertIn("not resetting them again", (self.base / "stderr").read_text())
 
     def test_run_waiting_for_its_chips_does_not_deadlock_a_reset(self):
         # The waiter holds the host lock shared while it waits for chips 2,3, which the resetting run holds.
@@ -305,6 +306,85 @@ class TtDeviceResetTests(unittest.TestCase):
         self.leave_dirty("0-1-2-3")
         self.assertIn("rc=1", self.reset("0,1,2,3"))
         self.assertEqual(self.starts("2,3"), "dirty")
+
+    def test_overlapping_runs_share_one_reset(self):
+        self.host(LADDER, LADDER_PCI)
+        first = self.run_lock("0,1,2,3", hold_s=0.8)
+        time.sleep(0.3)
+        chip2 = f"{self.base}/locks/tt-device.lock.chip2"
+        held = f"flock -n {chip2} true && echo free || echo held"
+        second = self.run_lock("2,3,4,5", then=held)
+        self.assertEqual(first.communicate(timeout=30)[0], "rc=0\n")
+        self.assertEqual(second.communicate(timeout=30)[0], "rc=0\nheld\n")
+        self.assertEqual(len(self.resets()), 1)
+
+    def test_a_reset_of_other_boards_does_not_replace_this_one(self):
+        self.host(TWO_SQUARES, OTHER_PCI)
+        runs = [self.run_lock(v, hold_s=0.5) for v in ("0,1,2,3", "4,5,6,7")]
+        for run in runs:
+            self.assertEqual(run.communicate(timeout=30)[0], "rc=0\n")
+        self.assertEqual(
+            sorted(self.resets()),
+            ["tt-smi -r 0 1 2 3 TT_VISIBLE_DEVICES=unset", "tt-smi -r 4 5 6 7 TT_VISIBLE_DEVICES=unset"],
+        )
+
+    def test_a_run_that_cannot_mark_its_chips_resets_anyway(self):
+        self.host(LADDER, LADDER_PCI)
+        self.assertIn("rc=0", self.reset("4,5,6,7", then='rm -f "$TT_DEVICE_DIRTY_FLAG"'))  # leaves a reset stamp
+        no_flag = f"TT_DEVICE_DIRTY_FLAG={self.base}/missing/flag"
+        self.assertIn("rc=0", self.reset("0,1,2,3", before=no_flag))
+        self.assertEqual(len(self.resets()), 2)
+
+    def theirs(self, *keys):
+        """Makes the flags of `keys` another user's, for the script: it asks _tt_device_is_mine."""
+        self.leave_dirty(*keys)
+        names = "|".join(str(flag) for flag in self.left)
+        with self.lock_sh.open("a") as f:
+            f.write(f'\n_tt_device_is_mine() {{ case "$1" in {names}) return 1 ;; esac; }}\n')
+
+    def test_another_users_flag_causes_one_reset(self):
+        self.host(LADDER, LADDER_PCI)
+        self.theirs("0-1-2-3", "")
+        for visible in ("0,1,2,3", None):
+            self.assertEqual(self.starts(visible), "dirty", visible)
+        # The reset leaves their flags in place, as a sticky /tmp does.
+        self.assertIn("rc=0", self.reset("0,1,2,3", then='rm -f "$TT_DEVICE_DIRTY_FLAG"'))
+        self.assertTrue(self.flag("0-1-2-3").exists())
+        for visible in ("0,1,2,3", "2,3", None):
+            self.assertEqual(self.starts(visible), "clean", visible)
+
+    def test_a_killed_run_is_seen_next_to_another_users_flag(self):
+        self.host(LADDER, LADDER_PCI)
+        self.theirs("0-1-2-3", "")
+        mine = {"0,1,2,3": self.flag(f"0-1-2-3.u{os.getuid()}"), None: self.flag(f"u{os.getuid()}")}
+        for visible, flag in mine.items():
+            self.assertIn("rc=0", self.reset(None, then='rm -f "$TT_DEVICE_DIRTY_FLAG"'))
+            # As run_safe_pytest.sh: marked for the run, not cleared when it is killed.
+            self.run_lock(visible, then='touch "$TT_DEVICE_DIRTY_FLAG"', reset=False).communicate(timeout=30)
+            self.assertTrue(flag.exists(), flag)
+            self.left.append(flag)
+            for other in ("0,1,2,3", "3,4", None):
+                self.assertEqual(self.starts(other), "dirty", (visible, other))
+            self.assertEqual(self.starts("4,5"), "clean" if visible else "dirty")
+
+    def test_flag_another_user_makes_during_the_wait_is_not_used(self):
+        self.host(LADDER, LADDER_PCI)
+        self.theirs("0-1-2-3")
+        self.flag("0-1-2-3").unlink()  # not there yet
+        holder = self.run_lock("0,1,2,3", hold_s=1, reset=False)
+        time.sleep(0.3)
+        waiter = self.run_lock("0,1,2,3", then='echo "$TT_DEVICE_DIRTY_FLAG"', reset=False)
+        time.sleep(0.3)
+        self.flag("0-1-2-3").touch()
+        holder.communicate(timeout=30)
+        self.assertEqual(waiter.communicate(timeout=30)[0], f"{self.flag('0-1-2-3')}.u{os.getuid()}\n")
+
+    def test_own_flag_older_than_a_reset_is_removed(self):
+        self.host(LADDER, LADDER_PCI)
+        self.leave_dirty("4-5")
+        self.assertIn("rc=0", self.reset("0,1,2,3", then='rm -f "$TT_DEVICE_DIRTY_FLAG"'))
+        self.assertEqual(self.starts("4,5"), "clean")
+        self.assertFalse(self.flag("4-5").exists())
 
     # --- the python that reads the links ---
 
