@@ -13,7 +13,7 @@ from ttnn.model_preprocessing import ParameterDict, ParameterList, preprocess_mo
 
 import ttnn
 from models.demos.utils.common_demo_utils import get_mesh_mappers
-from models.demos.vision.segmentation.segformer.common import load_config, load_torch_model
+from models.demos.vision.segmentation.segformer.common import load_config, load_torch_model, num_layers_from_env
 from models.demos.vision.segmentation.segformer.reference.segformer_for_semantic_segmentation import (
     SegformerForSemanticSegmentationReference,
 )
@@ -135,4 +135,5 @@ def test_segformer_for_semantic_segmentation(device, model_location_generator):
     h = w = int(math.sqrt(ttnn_output.shape[-1]))
     ttnn_final_output = torch.reshape(ttnn_output, (ttnn_output.shape[0], ttnn_output.shape[1], h, w))
 
-    assert_with_pcc(torch_output.logits, ttnn_final_output, pcc=0.979)
+    # With fewer blocks per stage the decoder takes features it was not trained on, and its logits match less closely.
+    assert_with_pcc(torch_output.logits, ttnn_final_output, pcc=0.979 if num_layers_from_env() is None else 0.97)

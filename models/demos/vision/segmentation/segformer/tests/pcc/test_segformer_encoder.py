@@ -32,7 +32,7 @@ def create_custom_mesh_preprocessor(mesh_mapper=None):
         parameters = {}
         if isinstance(model, SegformerEncoder):
             parameters["patch_embeddings"] = {}
-            for i in range(4):
+            for i in range(len(model.patch_embeddings)):
                 parameters["patch_embeddings"][i] = {}
                 overlap_path_embedding_preprocess = create_customer_preprocessor_overlap_path(mesh_mapper)
                 parameters["patch_embeddings"][i] = overlap_path_embedding_preprocess(
@@ -41,15 +41,15 @@ def create_custom_mesh_preprocessor(mesh_mapper=None):
 
             # block starts
             parameters["block"] = {}
-            for i in range(4):
+            for i in range(len(model.block)):
                 parameters["block"][i] = {}
-                for j in range(2):
+                for j in range(len(model.block[i])):
                     parameters["block"][i][j] = {}
                     layer_preprocess = create_customer_preprocessor_layer(mesh_mapper)
                     parameters["block"][i][j] = layer_preprocess(model.block[i][j], None, None, None)
 
             parameters["layer_norm"] = {}
-            for i in range(4):
+            for i in range(len(model.layer_norm)):
                 parameters["layer_norm"][i] = {}
                 parameters["layer_norm"][i]["weight"] = preprocess_layernorm_parameter(
                     model.layer_norm[i].weight, dtype=ttnn.bfloat8_b, mesh_mapper=mesh_mapper

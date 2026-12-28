@@ -8,16 +8,40 @@ import zipfile
 from pathlib import Path
 
 import torch
+from loguru import logger
 from transformers import AutoConfig, SegformerForImageClassification, SegformerForSemanticSegmentation
+
+NUM_LAYERS_ENV = "SEGFORMER_NUM_LAYERS"
+
+
+def num_layers_from_env():
+    """The number of blocks per stage SEGFORMER_NUM_LAYERS asks for, or None when it is unset."""
+    value = os.environ.get(NUM_LAYERS_ENV)
+    if value is None or value == "":
+        return None
+    num_layers = int(value)
+    if num_layers < 1:
+        raise ValueError(f"{NUM_LAYERS_ENV} must be at least 1, got {num_layers}")
+    return num_layers
 
 
 def load_config(config_name="configs/segformer_semantic_config.json"):
+    """The model config, with at most SEGFORMER_NUM_LAYERS blocks in each encoder stage when it is set.
+
+    Every stage is kept, as the decoder takes all of their outputs. The blocks of a stage are identical, so a
+    reduced model still runs every kernel of the full one, but it is not the trained model. The reference and the
+    TTNN model are both built from this config, so they are reduced the same way.
+    """
     script_dir = Path(__file__).parent.resolve()
     config_path = script_dir / config_name
     if not config_path.exists():
         raise FileNotFoundError(f"Config file not found at: {config_path}")
 
     config = AutoConfig.from_pretrained(config_path)
+    num_layers = num_layers_from_env()
+    if num_layers is not None:
+        config.depths = [min(depth, num_layers) for depth in config.depths]
+        logger.info(f"SegFormer blocks per stage: {config.depths} ({NUM_LAYERS_ENV}={num_layers})")
     return config
 
 
