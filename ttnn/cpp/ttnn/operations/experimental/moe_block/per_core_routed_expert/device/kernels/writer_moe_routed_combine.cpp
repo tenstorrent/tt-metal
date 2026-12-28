@@ -3,8 +3,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // moe_routed_combine, writer: per token tile u and column block b the block_tiles output tiles, pages
-// u * d_tiles + b * block_tiles + i of the [N, d] TILE output. The token tiles go batch after batch (num_batches equal
-// batches of rows; one unless fused with a consumer).
+// u * d_tiles + b * block_tiles + i of the [N, d] TILE output. The token tiles are the ones the reader took (unit ids in
+// cb_units, increasing, then END_UNIT): batch after batch (num_batches equal batches of rows; one unless fused with a
+// consumer).
 //
 // signal: after each batch every core tells the master core (core 0, NoC x | y << 16 in common arg 1) that its writes
 // have landed (write barrier, then an increment of sem_done on the master); the master, once all num_cores have,
@@ -34,6 +35,8 @@ void kernel_main() {
     constexpr uint32_t rs_sem = get_named_compile_time_arg_val("rs_sem");
     constexpr uint32_t num_rs_cores = get_named_compile_time_arg_val("num_rs_cores");
     constexpr uint32_t sem_release = get_named_compile_time_arg_val("sem_release");
+    constexpr uint32_t cb_units = get_named_compile_time_arg_val("cb_units");
+    constexpr uint32_t END_UNIT = 0xFFFFFFFF;
     constexpr auto out_args = TensorAccessorArgs<0>();
 
     Noc noc;
@@ -43,24 +46,12 @@ void kernel_main() {
 
     const uint32_t me = get_absolute_logical_x() * grid_y + get_absolute_logical_y();
     constexpr uint32_t UB = num_units / num_batches;  // token tiles per batch
-    constexpr uint32_t BASE = UB / num_cores, REM = UB % num_cores;
-    const uint32_t count = BASE + (me < REM ? 1 : 0);
-    const uint32_t start = me * BASE + (me < REM ? me : REM);
 
-    for (uint32_t batch = 0; batch < num_batches; ++batch) {
-        for (uint32_t u = batch * UB + start; u < batch * UB + start + count; ++u) {
-            for (uint32_t b = 0; b < DT / DB; ++b) {
-                cbo.wait_front(DB);
-                for (uint32_t i = 0; i < DB; ++i) {
-                    noc.async_write(cbo, out_acc, page, {.offset_bytes = i * page}, {.page_id = u * DT + b * DB + i});
-                }
-                noc.async_write_barrier();
-                cbo.pop_front(DB);
-            }
-        }
+    // batch `batch` is done on this core: its tiles of it (all taken before any tile of the next batch) written
+    const auto batch_done = [&](uint32_t batch) {
         if constexpr (signal) {
-            // the batch's writes have landed (write barrier above): count this core on the master, once the master
-            // has every core's count of the batch before
+            // the batch's writes have landed (write barrier after each block): count this core on the master, once
+            // the master has every core's count of the batch before
             noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_release)), batch);
             const uint32_t master = get_common_arg_val<uint32_t>(1);
             noc_semaphore_inc(get_noc_addr(master & 0xFFFF, master >> 16, get_semaphore(sem_done)), 1);
@@ -79,6 +70,33 @@ void kernel_main() {
                 }
             }
         }
+    };
+
+    // the reader's token tiles (taken from one counter: increasing, batch after batch) until END_UNIT
+    CircularBuffer cbunit(cb_units);
+    uint32_t batch = 0;
+    while (true) {
+        cbunit.wait_front(1);
+        invalidate_l1_cache();  // the page was written by the reader (another RISC)
+        const uint32_t u = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbunit.get_read_ptr());
+        cbunit.pop_front(1);
+        if (u == END_UNIT) {
+            break;
+        }
+        for (; batch < u / UB; ++batch) {
+            batch_done(batch);
+        }
+        for (uint32_t b = 0; b < DT / DB; ++b) {
+            cbo.wait_front(DB);
+            for (uint32_t i = 0; i < DB; ++i) {
+                noc.async_write(cbo, out_acc, page, {.offset_bytes = i * page}, {.page_id = u * DT + b * DB + i});
+            }
+            noc.async_write_barrier();
+            cbo.pop_front(DB);
+        }
+    }
+    for (; batch < num_batches; ++batch) {
+        batch_done(batch);
     }
     if constexpr (signal) {
         noc_async_atomic_barrier();

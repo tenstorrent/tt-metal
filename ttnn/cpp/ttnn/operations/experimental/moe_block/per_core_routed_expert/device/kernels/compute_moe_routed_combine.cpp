@@ -6,7 +6,8 @@
 // rows packed densely into K tiles of 32 rows (zero rows after the last), and per pair tile q the weight matrix
 // W_q [32 tokens, 32] (each routed row's fp32 weight at (its token, its row); 19 bits in the source register).
 // Per output column block the rows are tilized (per expert output s, the kq pair tiles: K tile s kq + q), then
-// out = sum over the K tiles of W_q @ Y, HiFi4, fp32 dest; packed to the output format.
+// out = sum over the K tiles of W_q @ Y, HiFi4, fp32 dest; packed to the output format. Token tiles until the reader
+// hands on kq 0.
 
 #include <cstdint>
 
@@ -29,10 +30,6 @@ constexpr uint32_t DB = get_named_compile_time_arg_val("block_tiles");     // ou
 constexpr uint32_t Q_MAX = get_named_compile_time_arg_val("max_choices");  // K tiles at most (top_k x slices)
 constexpr uint32_t K = get_named_compile_time_arg_val("top_k");
 constexpr uint32_t S = get_named_compile_time_arg_val("num_slices");
-constexpr uint32_t num_units = get_named_compile_time_arg_val("num_units");
-constexpr uint32_t num_batches = get_named_compile_time_arg_val("num_batches");
-constexpr uint32_t num_cores = get_named_compile_time_arg_val("num_cores");
-constexpr uint32_t grid_y = get_named_compile_time_arg_val("grid_y");
 constexpr uint32_t Y_PAGES = Q_MAX * DB;
 constexpr uint32_t W_PAGES = K;  // per pair tile its W
 
@@ -40,12 +37,9 @@ constexpr uint32_t W_PAGES = K;  // per pair tile its W
 
 void kernel_main() {
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_weights, cb_y, cb_out);  // matmul: in0 (W) -> srcB, in1 -> srcA
-    const uint32_t me = get_absolute_logical_x() * grid_y + get_absolute_logical_y();
-    constexpr uint32_t UB = num_units / num_batches;  // token tiles per batch
-    const uint32_t count = num_batches * (UB / num_cores + (me < UB % num_cores ? 1 : 0));
-
     CircularBuffer cbrows(cb_rows), cbw(cb_weights), cbmeta(cb_meta), cby(cb_y), cbo(cb_out);
-    for (uint32_t u = 0; u < count; ++u) {
+    // token tiles until the reader's kq 0 (the tiles go to the cores on demand)
+    while (true) {
         cbmeta.wait_front(1);
         uint32_t kq = 0;
         UNPACK(({
@@ -57,6 +51,9 @@ void kernel_main() {
         MATH(kq = ckernel::mailbox_read(ckernel::ThreadId::UnpackThreadId);)
         PACK(kq = ckernel::mailbox_read(ckernel::ThreadId::UnpackThreadId);)
         cbmeta.pop_front(1);
+        if (kq == 0) {
+            break;
+        }
         const uint32_t kt = S * kq;
 
         cbw.wait_front(W_PAGES);

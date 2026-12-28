@@ -768,10 +768,15 @@ ProgramDescriptor routed_combine_descriptor(
         return at;
     };
     const uint32_t routing_column_tiles = tt::div_up(3 * top_k, TILE_DIM);
-    const uint32_t o_index = region(TILE_DIM * ROW_STRIDE);
-    const uint32_t o_weight = region(packed_weights ? 2 * routing_column_tiles * BF16_TILE : TILE_DIM * 2 * ROW_STRIDE);
+    // two slots each: the reader reads the next token tile's routing under the current tile's rows
+    const uint32_t index_slot_bytes = tt::round_up(TILE_DIM * ROW_STRIDE, 64);
+    const uint32_t weight_slot_bytes =
+        tt::round_up(packed_weights ? 2 * routing_column_tiles * BF16_TILE : TILE_DIM * 2 * ROW_STRIDE, 64);
+    const uint32_t o_index = region(2 * index_slot_bytes);
+    const uint32_t o_weight = region(2 * weight_slot_bytes);
     const uint32_t o_pairs = region(3 * TILE_DIM * top_k * 4);
     const uint32_t o_zero = region(ZERO_BYTES);
+    const uint32_t o_ret = region(4);  // the tile counter's old value (the reader's NoC atomic)
     const uint32_t scratch_bytes = bytes;
 
     // Output tiles per column block: up to 8, fewer if the K tiles' rows do not fit. The weight matrices: per pair
@@ -791,10 +796,11 @@ ProgramDescriptor routed_combine_descriptor(
         top_k,
         slices);
 
-    enum : uint32_t { CB_ROWS, CB_WEIGHTS, CB_META, CB_SCRATCH, CB_Y, CB_OUT = 16 };
+    enum : uint32_t { CB_ROWS, CB_WEIGHTS, CB_META, CB_SCRATCH, CB_Y, CB_UNITS, CB_OUT = 16 };
     add_cb(desc, grid.cores, CB_ROWS, 2 * row_chunks * block_tiles, tt::DataFormat::Float16_b, BF16_TILE);
     add_cb(desc, grid.cores, CB_WEIGHTS, 2 * top_k, tt::DataFormat::Float32, FP32_TILE);
     add_cb(desc, grid.cores, CB_META, 2, tt::DataFormat::UInt32, 64);
+    add_cb(desc, grid.cores, CB_UNITS, 4, tt::DataFormat::UInt32, 64);  // reader -> writer: each tile's unit
     add_cb(desc, grid.cores, CB_SCRATCH, 1, tt::DataFormat::UInt32, scratch_bytes);
     add_cb(desc, grid.cores, CB_Y, max_choices * block_tiles, tt::DataFormat::Float16_b, BF16_TILE);
     add_cb(desc, grid.cores, CB_OUT, 2 * block_tiles, out_format, out_tile_bytes);
@@ -810,6 +816,8 @@ ProgramDescriptor routed_combine_descriptor(
         signal.has_value() ? ttnn::experimental::ccl::add_semaphore_descriptor(desc, grid.cores) : 0;
     const uint32_t sem_release =
         signal.has_value() ? ttnn::experimental::ccl::add_semaphore_descriptor(desc, grid.cores) : 0;
+    // the token tiles go to the cores on demand: the next tile is the old value of a counter on core (0, 0)
+    const uint32_t sem_units = ttnn::experimental::ccl::add_semaphore_descriptor(desc, grid.cores);
     const KernelDescriptor::NamedCompileTimeArgs named = {
         {"num_batches", num_batches},
         {"signal", signal.has_value() ? 1u : 0u},
@@ -821,6 +829,8 @@ ProgramDescriptor routed_combine_descriptor(
         {"cb_weights", CB_WEIGHTS},
         {"cb_meta", CB_META},
         {"cb_scratch", CB_SCRATCH},
+        {"cb_units", CB_UNITS},
+        {"sem_units", sem_units},
         {"cb_y", CB_Y},
         {"cb_out", CB_OUT},
         {"top_k", top_k},
@@ -841,9 +851,12 @@ ProgramDescriptor routed_combine_descriptor(
         {"weights_rows", static_cast<uint32_t>(t.weights.logical_shape()[-2])},
         {"row_stride", ROW_STRIDE},
         {"o_index", o_index},
+        {"index_slot_bytes", index_slot_bytes},
+        {"weight_slot_bytes", weight_slot_bytes},
         {"o_weight", o_weight},
         {"o_pairs", o_pairs},
         {"o_zero", o_zero},
+        {"o_ret", o_ret},
         {"zero_bytes", ZERO_BYTES},
     };
 
@@ -857,6 +870,9 @@ ProgramDescriptor routed_combine_descriptor(
     for (const auto& y : t.expert_outputs) {
         reader_args.push_back(y.buffer());
     }
+    const auto noc_xy = [](CoreCoord c) { return static_cast<uint32_t>(c.x | (c.y << 16)); };
+    const uint32_t master_xy = noc_xy(t.combine_row_index.device()->worker_core_from_logical_core(CoreCoord(0, 0)));
+    reader_args.push_back(master_xy);  // the tile counter's core
     reader.emplace_common_runtime_args(reader_args);
 
     auto writer = kernel("writer_moe_routed_combine.cpp", grid, named, WriterConfigDescriptor{});
@@ -864,8 +880,7 @@ ProgramDescriptor routed_combine_descriptor(
     KernelDescriptor::RTArgList writer_args;
     writer_args.push_back(out.buffer());
     if (signal.has_value()) {
-        const auto noc_xy = [](CoreCoord c) { return static_cast<uint32_t>(c.x | (c.y << 16)); };
-        writer_args.push_back(noc_xy(t.combine_row_index.device()->worker_core_from_logical_core(CoreCoord(0, 0))));
+        writer_args.push_back(master_xy);
         for (const auto& core : signal->cores) {
             writer_args.push_back(noc_xy(core));
         }
