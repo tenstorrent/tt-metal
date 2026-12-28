@@ -32,12 +32,13 @@ constexpr float SILU_C1F = EXP_21F_C1 * 8388608.0f;
 constexpr float SILU_C2F = EXP_21F_C2 * 70368744177664.0f;
 
 // Returns 2^(xlog2 - 127) for xlog2 in [0, 255). i = trunc(xlog2) is the biased exponent.
-// f = xlog2 - i is the fractional part in [0, 1). The exp_21f polynomial of f gives the significand.
-template <typename C0, typename C1, typename C2>
-sfpi_inline sfpi::vFloat _silu_exp2_(sfpi::vFloat xlog2, C0 c0, C1 c1f, C2 c2f) {
+// f = xlog2 - i is the fractional part in [0, 1). A polynomial of f gives the significand. It takes the
+// coefficients c0, c1f, c2f and any further ones in ascending order. p must stay in [1, 2) for setexp.
+template <typename C0, typename C1, typename C2, typename... Cn>
+sfpi_inline sfpi::vFloat _silu_exp2_(sfpi::vFloat xlog2, C0 c0, C1 c1f, C2 c2f, Cn... cn) {
     sfpi::vSMag16 i = sfpi::convert<sfpi::vSMag16>(xlog2, sfpi::RoundMode::Zero);
     sfpi::vFloat f = xlog2 - sfpi::convert<sfpi::vFloat>(i, sfpi::RoundMode::Nearest);
-    sfpi::vFloat p = PolynomialEvaluator::eval(f, c0, c1f, c2f);
+    sfpi::vFloat p = PolynomialEvaluator::eval(f, c0, c1f, c2f, cn...);
     return sfpi::setexp(p, sfpi::as<sfpi::vInt>(i));
 }
 
@@ -47,13 +48,13 @@ sfpi_inline sfpi::vFloat _silu_exp2_(sfpi::vFloat xlog2, C0 c0, C1 c1f, C2 c2f) 
 //   silu(x) is x / (1 + t) for x >= 0 and (x * t) / (1 + t) for x < 0.
 // tk = t * 2^32 is a normal float until |x| = 109.5. So x * t = (x * tk) * 2^-32 is a normal float
 // wherever silu(x) is one and 0 elsewhere.
-template <typename C0, typename C1, typename C2>
-sfpi_inline sfpi::vFloat _sfpu_silu_bf16_(sfpi::vFloat x, C0 c0, C1 c1f, C2 c2f) {
+template <typename C0, typename C1, typename C2, typename... Cn>
+sfpi_inline sfpi::vFloat _sfpu_silu_bf16_(sfpi::vFloat x, C0 c0, C1 c1f, C2 c2f, Cn... cn) {
     sfpi::vFloat na = sfpi::setsgn(x, 1 /*sgn*/);  // -|x|
     sfpi::vFloat xlog2 = na * sfpi::vConstFloatPrgm1 + (127.0f + SILU_BF16_SHIFT);
     sfpi::vFloat inv = SILU_BF16_SCALE;
     xlog2 = sfpi::max(xlog2, 0.0f);
-    sfpi::vFloat tk = _silu_exp2_(xlog2, c0, c1f, c2f);
+    sfpi::vFloat tk = _silu_exp2_(xlog2, c0, c1f, c2f, cn...);
     sfpi::vFloat d = tk * inv + 1.0f;  // 1 + t, in [1, 2]
     sfpi::vFloat y = sfpi::approx_recip(d);
     sfpi::vFloat nr = sfpi::vConstFloatPrgm0 - d * y;  // 2 - d * y: one Newton step

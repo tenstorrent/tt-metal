@@ -36,6 +36,7 @@ OUT_PAGE_BYTES = TILE_ELEMS * 2  # the output CB is bf16
 # catches an init that leaves vConstFloatPrgm0 unrepaired: 2.54 ULP in bf16 dst, 1.82 in fp32 dst.
 # bfp8_b quantizes the inputs before the op runs, so that arm is gated by PCC only.
 BF16_ULP = 2
+OFF_BY_ONE_RATE = 0.02  # share of lanes that may differ from the correctly rounded bf16 value (bf16 Dest arm)
 BF16_PCC = 0.999
 BFP8_PCC = 0.99
 
@@ -155,6 +156,37 @@ def test_clamped_silu_glu_below_sigmoid_underflow(device, fp32_dest, up_value):
     reference = (g64 / (1.0 + torch.exp(-g64)) * up_value).to(torch.bfloat16)
     assert (actual != 0).all(), "clamped_silu_glu flushed a normal result to 0 for gate in [-91.5, -87.5]"
     assert_with_ulp(expected_result=reference, actual_result=actual, ulp_threshold=BF16_ULP)
+
+
+def _bf16_values(low, high):
+    """Every bf16 value with low <= |x| < high."""
+    patterns = torch.arange(2**16, dtype=torch.int32)
+    patterns = torch.where(patterns >= 2**15, patterns - 2**16, patterns).to(torch.int16)
+    values = patterns.view(torch.bfloat16)
+    magnitude = values.to(torch.float32).abs()
+    return values[(magnitude >= low) & (magnitude < high)]
+
+
+@pytest.mark.skipif(not is_blackhole(), reason="clamped_silu_glu SFPU op is implemented for BH only")
+@pytest.mark.parametrize("up_value", [1.0, LIMIT], ids=["up_1", "up_limit"])
+def test_clamped_silu_glu_bf16_dst_rounding(device, up_value):
+    """For every bf16 gate with 2^-12 <= |gate| < 16, the result must be the correctly rounded value or its
+    neighbour, and at most OFF_BY_ONE_RATE of the lanes may be the neighbour."""
+    gate_t = _bf16_values(2.0**-12, 16.0)
+    assert gate_t.numel() == 4 * TILE_ELEMS
+    up_t = torch.full_like(gate_t, up_value)
+
+    actual = _run(device, gate_t, up_t, ttnn.bfloat16, IN_DTYPES["bf16"][1], fp32_dest=False)
+
+    gate_c = gate_t.to(torch.float64).clamp(max=LIMIT)
+    reference = (gate_c / (1.0 + torch.exp(-gate_c)) * up_value).to(torch.bfloat16)
+    assert_with_ulp(expected_result=reference, actual_result=actual, ulp_threshold=1)
+    off_by_one = int((actual != reference).sum())
+    logger.debug(f"up={up_value}: {off_by_one} of {gate_t.numel()} lanes are one ULP off")
+    assert off_by_one <= OFF_BY_ONE_RATE * gate_t.numel(), (
+        f"{off_by_one} of {gate_t.numel()} lanes are one ULP off the correctly rounded bf16 value, "
+        f"the bound is {OFF_BY_ONE_RATE:.0%}"
+    )
 
 
 @pytest.mark.skipif(not is_blackhole(), reason="clamped_silu_glu SFPU op is implemented for Blackhole only")

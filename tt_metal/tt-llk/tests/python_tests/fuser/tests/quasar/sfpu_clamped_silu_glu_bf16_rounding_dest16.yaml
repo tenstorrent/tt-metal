@@ -1,0 +1,64 @@
+# clamped_silu_glu on 27 bf16 gates, both signs, 0.0032 to 14.06, with up = 1 or 10. The bf16 arm must round each
+# silu(gate) * up to the same bf16 value as fp64 does. rtol is below one bf16 step, so a result one step off fails.
+# Bf16 in and out, 16-bit Dest.
+
+dest_acc: false
+
+operands:
+  - name: "gate"
+    dims: [32, 32]
+    format: [Float16_b]
+    stimuli:
+      include:
+        - -14.0625
+        - -7.03125
+        - -6.09375
+        - -2.9375
+        - -1.9296875
+        - -1.640625
+        - -0.69921875
+        - -0.58203125
+        - -0.482421875
+        - -0.2197265625
+        - -0.119140625
+        - -0.005401611328125
+        - -0.0048828125
+        - -0.0038299560546875
+        - -0.0037078857421875
+        - -0.0035858154296875
+        - -0.003387451171875
+        - -0.003265380859375
+        - 0.003204345703125
+        - 0.003326416015625
+        - 0.003448486328125
+        - 0.0036163330078125
+        - 0.0037384033203125
+        - 0.0038604736328125
+        - 0.0048828125
+        - 0.005462646484375
+        - 0.013427734375
+  - name: "up"
+    dims: [32, 32]
+    format: [Float16_b]
+    stimuli:
+      include:
+        - 1.0
+        - 10.0
+  - name: "sfpu_out"
+    dims: [32, 32]
+    format: Float16_b
+    atol: 1.2e-38
+    rtol: 0.001
+
+operations:
+  - math:
+      - {type: "Fpu", in0: "gate", operation: "Datacopy", unpacker: "UnpackerA", math_fidelity: "LoFi", unpack_to_dest: false, block_size: [32, 32], indexes: {in0: 0, dest: 0}}
+      - {type: "Fpu", in0: "up", operation: "Datacopy", unpacker: "UnpackerA", math_fidelity: "LoFi", unpack_to_dest: false, block_size: [32, 32], indexes: {in0: 0, dest: 1}}
+      - type: "BinarySfpu"
+        operation: [SfpuClampedSiluGlu]
+        approximation_mode: false
+        iterations: 32
+        block_size: [32, 32]
+        indexes: {src0: 0, src1: 1, dest: 2}
+    pack:
+      - {output: "sfpu_out", packer: "Packer", block_size: [32, 32], indexes: {dest: 2, out: 0}}

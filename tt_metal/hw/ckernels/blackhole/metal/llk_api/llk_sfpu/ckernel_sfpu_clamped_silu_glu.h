@@ -22,6 +22,12 @@
 
 namespace ckernel::sfpu {
 
+// The 2^f polynomial of the bf16 arm: p(f) = 1 + c1 * f + c2 * f^2 + c3 * f^3 for f in [0, 1). It is the minimax fit
+// with p(0) = 1 and p(f) < 2, so setexp is valid. A tiny gate gives f = 0 and p = 1.
+constexpr float SILU_CUBIC_C1 = 0.695117065f;
+constexpr float SILU_CUBIC_C2 = 0.227644173f;
+constexpr float SILU_CUBIC_C3 = 0.0770675986f;
+
 // Distinct from ckernel::sfpu::calculate_swiglu (moe_gpt/device/kernels/swiglu_sfpu.h), the
 // gpt-oss / MiniMax-M3 activation reached as RoutedExpertActivation::SwiGluOai: that one shifts
 // the up half by +1 and scales the sigmoid argument by alpha=1.702. Here the gate half is a plain
@@ -43,7 +49,7 @@ inline void calculate_clamped_silu_glu(const uint gate_tile_idx, const uint up_t
     constexpr float limit = Config::limit;
     constexpr uint dst_tile_size = 32;  // 32 rows per tile in SFPU addressing
 
-    HoistedIf<!is_fp32_dest_acc_en> c0 = EXP_21F_C0, c1 = SILU_C1F, c2 = SILU_C2F;
+    HoistedIf<!is_fp32_dest_acc_en> c1 = SILU_CUBIC_C1, c2 = SILU_CUBIC_C2, c3 = SILU_CUBIC_C3;
     HoistedIf<is_fp32_dest_acc_en> neg_ln2_hi = EXP_FP32_NEG_LN2_HI, neg_ln2_lo = EXP_FP32_NEG_LN2_LO, p1 = EXP_FP32_P1;
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
@@ -59,7 +65,7 @@ inline void calculate_clamped_silu_glu(const uint gate_tile_idx, const uint up_t
         if constexpr (is_fp32_dest_acc_en) {
             silu = _sfpu_silu_fp32_</*accurate_recip=*/true>(gate, neg_ln2_hi, neg_ln2_lo, p1);
         } else {
-            silu = _sfpu_silu_bf16_(gate, c0, c1, c2);
+            silu = _sfpu_silu_bf16_(gate, 1.0f, c1, c2, c3);
         }
 
         sfpi::vFloat up = sfpi::dst_reg[up_tile_idx * dst_tile_size];

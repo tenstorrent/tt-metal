@@ -38,12 +38,20 @@ constexpr float SILU_FP32_UNSCALE = __builtin_ldexpf(1.0f, -SILU_FP32_SHIFT);  /
 constexpr float SILU_FP32_CLAMP = -122.0f;
 constexpr float SILU_ONE_LN2 = 1.442695f;
 
+// The 2^f polynomial of the bf16 arm: p(f) = 1 + c1 f + c2 f^2 + c3 f^3 for f in [0, 1). It is the minimax fit
+// with p(0) = 1 and p(f) < 2, so setexp is valid. Its relative error is 8.6e-5. A tiny gate gives f = 0 and p = 1.
+// The arm evaluates it at the mantissa integer m = f * 2^23, so ck is the coefficient of f^k times 2^(-23 k).
+constexpr float SILU_CUBIC_C1 = __builtin_ldexpf(0.695117065f, -23);
+constexpr float SILU_CUBIC_C2 = __builtin_ldexpf(0.227644173f, -46);
+constexpr float SILU_CUBIC_C3 = __builtin_ldexpf(0.0770675986f, -69);
+
 // t = e^-|x| is in (0, 1] and does not overflow.
 //   silu(x) = x / (1 + t)         for x >= 0
 //   silu(x) = (x * t) / (1 + t)   for x < 0
 // tk = t * 2^32 is a normal float until |x| = 109.5. So x * t = (x * tk) * 2^-32 is a normal float
 // wherever silu(x) is one and 0 elsewhere.
-// The exp_21f construction of _sfpu_exp_21f_bf16_ gives tk. Its bias is 127 + 32 and its xlog2 clamps at 0.
+// The exp_21f construction of _sfpu_exp_21f_bf16_ gives tk. Its bias is 127 + 32 and its
+// xlog2 clamps at 0.
 sfpi_inline sfpi::vFloat _sfpu_silu_bf16_(sfpi::vFloat x) {
     sfpi::vFloat na = sfpi::setsgn(x, 1 /*sgn*/);  // -|x|
     sfpi::vFloat xlog2 = sfpi::max(na * SILU_ONE_LN2 + (127.0f + SILU_BF16_SHIFT), 0.0f);
@@ -51,7 +59,7 @@ sfpi_inline sfpi::vFloat _sfpu_silu_bf16_(sfpi::vFloat x) {
     sfpi::vInt e = sfpi::exexp(z, sfpi::ExponentMode::Biased);
     sfpi::vMag m = sfpi::exman(z);
     sfpi::vFloat frac = sfpi::convert<sfpi::vFloat>(m, sfpi::RoundMode::Nearest);
-    frac = PolynomialEvaluator::eval(frac, EXP_21F_BF16_C0, EXP_21F_BF16_C1, EXP_21F_BF16_C2);
+    frac = PolynomialEvaluator::eval(frac, 1.0f, SILU_CUBIC_C1, SILU_CUBIC_C2, SILU_CUBIC_C3);
     sfpi::vFloat tk = sfpi::setexp(frac, e);
     sfpi::vFloat d = tk * SILU_BF16_UNSCALE + 1.0f;  // 1 + t, in [1, 2]
     sfpi::vFloat y = _sfpu_reciprocal_<1>(d);
