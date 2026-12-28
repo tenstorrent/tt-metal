@@ -68,3 +68,37 @@ Use the same two replay commands as the primary study in REPORT.md with the 2026
 | 126 | 5723 | 5504 | 141 | .0000740 | .0000682 | 140/141 | .0000657 | .0003981 |
 
 Both implementations ranked the end token ID 11 first on 131 and ID 13 first on 126. These results point to an empty response permitted by the distribution and rejected by the stock harness. Neither trial receives an imputed reward.
+
+## Final replication
+
+The predeclared final trial used server 6b99aafd2d2 and harness 62aef4e82ef. The 20 worker seeds were 20261266 through 20261285 inclusive. I checked the task order against the prior trial, each worker seed against the manifest, the hashes of repeated conversations, the model IDs and the roles. Both the simulated user and the agent used the same served Cascade. The judge ran on this model too. No settings, prompts, grading or task choices were adjusted based on the first two trials.
+
+The server exited 0, and the evaluator exited 1 because the stock simulator provided no reward on tasks 6 and 14. The results are **14 positive, four negative, two missing**. The full score is unknown, bounded by 70–80% for binary outcomes. Conditional on grading, 14/18 is 77.78% with a 54.79–91.00% Wilson 95% interval. The card reports 72.9%. Conditional results by domain were 3/4 for airline, 5/7 for retail and 6/7 for telecom. Task 19 reached the step limit for zero reward. The other graded tasks ended with a user stop. There is no complete 20-task score in any of the three trials.
+
+There were 1,547 recorded calls with exact token IDs, 800 agent, 745 simulated user and two judge calls. The audit found one undeclared tool call. The stock evaluator classified each of these two ungraded tasks as an infrastructure error when a stop yielded no visible response. Each retry reproduced the same conversation at the same simulation seed, even where prefix reuse differed.
+
+| Task | Role | Simulation seed | Calls per attempt | Generated per attempt | Stop records | Final reply IDs including EOS |
+|---|---|---:|---:|---:|---|---:|
+| 6 retail/11 | Agent | 92024 | 110 | 18349 | 282, 598, 990, 1331 | 98 |
+| 14 telecom | Simulated user | 510631 | 108 | 17832 | 836, 1155, 1439, 1547 | 50 |
+
+Use the same replication command above with `CASCADE_TAU_REPLICATE=2` and `--harness 62aef4e82ef`. This trial has snapshot 20261228-121002-6b99aafd2d2. The complete-run checker still requires a clean exit. I reconciled all raw steps in the recorded period with the engine counters and the audit's 418,139 generated IDs. The times include the failed conversations and retries.
+
+
+| Eval | Slots | Wall s | Generated | TTFT ms | Active t/s/user | Active t/s | Wall t/s/slot | Wall t/s | Host/steps |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Tau3 third (incomplete) | 6 | 1496.85 | 418139 | 208.58 | 61.612 | 317.798 | 46.558 | 279.346 | 0/103685 |
+
+Active user rate uses inter-token intervals. Active aggregate divides their count by the union of server decode intervals plus exposed gaps. Wall rates count all generated tokens including first tokens.
+
+| Eval | Prompt | Cache hits | Submitted | Excess | Replayed | Preemptions | Prefill s | Prefill share | Idle s | Gap µs/pair |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Tau3 third (incomplete) | 19097286 | 18224384 | 872902 | 0 | 0 | 0 | 234.351 | 15.191% | 19.493 | 24.989 |
+
+Prefill share uses observed prefill and decode intervals. Idle is time outside either interval. The gap counts positive delays from a decode result becoming ready to the next submission starting, averaged over adjacent decode pairs including overlaps. Excess is submitted prompt tokens minus cache misses.
+
+| Eval | Routed steps | Live rows | Avg KV/row | Experts/layer | Read floor ms | Step ms | DRAM | Live rows/s ceiling |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Tau3 third (incomplete) | 103685 | 418117 | 11688.1 | 19.93 | 7.1473 | 12.6428 | 56.533% | 564.21 |
+
+KV length is weighted by live rows. Expert count averages distinct routed experts per layer and step. The ceiling counts all dispatched live rows, including asynchronous steps whose output is discarded. Read floors use the loaded projection formats. Only fully observed periods get a DRAM percentage.
