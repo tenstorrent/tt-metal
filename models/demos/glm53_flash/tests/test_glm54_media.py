@@ -19,8 +19,8 @@ from PIL import Image
 from transformers.models.glm5_next.image_processing_glm5_next import Glm5NextImageProcessor
 
 from models.demos.glm53_flash.multimodal import format as media_format
-from models.demos.glm53_flash.multimodal.media import MAX_PATCHES, GLM54Media, _stub_rows
-from models.demos.glm53_flash.tt.mm_inputs import IMAGE_TOKEN_ID, MERGE_TOKENS
+from models.demos.glm53_flash.multimodal.media import CALL_PATCHES, GLM54Media, _pad_to, _stub_rows
+from models.demos.glm53_flash.tt.mm_inputs import IMAGE_TOKEN_ID
 
 HF_CONFIG = {"hidden_size": 6144}
 GLM54_ENV = "GLM54_HF_MODEL"  # GLM-5.4's checkpoint directory
@@ -33,23 +33,30 @@ def _image(height, width, mode="RGB"):
 
 @pytest.mark.parametrize(
     "size, mode",
-    [((448, 448), "RGB"), ((333, 517), "RGBA"), ((60, 100), "L"), ((20, 20), "RGB"), ((1080, 1920), "RGB")],
+    [((448, 448), "RGB"), ((333, 517), "RGBA"), ((60, 100), "L"), ((20, 20), "RGB"), ((2520, 2800), "RGB")],
 )
 def test_prepare_matches_hf(size, mode):
-    """pixel_values, the grid and the token count are the processor's with its token budget bound to the tower's cap:
-    padding, upscaling, non-RGB modes and an image scaled down to the cap included."""
+    """pixel_values, the grid and the token count are the processor's: padding, upscaling, non-RGB modes and an image
+    scaled down to the processor's 8000 tokens included."""
     media, image = GLM54Media(HF_CONFIG), _image(*size, mode)
-    want = Glm5NextImageProcessor(max_image_tokens=MAX_PATCHES // MERGE_TOKENS)(images=[image], return_tensors="pt")
+    want = Glm5NextImageProcessor()(images=[image], return_tensors="pt")
     item = media.prepare_image(image)
     pixel_values, grid = media.pixel_values(item)
     assert torch.equal(pixel_values, want["pixel_values"]) and torch.equal(grid, want["image_grid_thw"])
-    assert item.n_patches <= MAX_PATCHES
+    assert item.n_patches <= CALL_PATCHES[-1]
     assert media.expansion(item) == [(IMAGE_TOKEN_ID, int(grid.prod()) // 4)]
+    assert media.position_grid(item) == [(1, int(grid[0, 1]) // 2, int(grid[0, 2]) // 2)]
 
 
 def test_refuses_another_hidden_size(expect_error):
     with expect_error(ValueError, "hidden_size is 4096"):
         GLM54Media({"hidden_size": 4096})
+
+
+def test_pad_to_picks_the_smallest_call_that_holds_the_patches(expect_error):
+    assert [_pad_to(n) for n in (1, 1024, 1025, 8193, 32768)] == [1056, 1056, 2080, 10272, 32800]  # call + a pad tile
+    with expect_error(ValueError, "largest tower call"):
+        _pad_to(32769)
 
 
 def test_prepare_imports_no_ttnn():
@@ -123,11 +130,11 @@ def test_load_builds_the_tower_from_the_checkpoint(monkeypatch, tmp_path, expect
 
 
 @pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
-@pytest.mark.parametrize("weights", ["synthetic", "glm54"])
-def test_encode_matches_the_tower(mesh_device, weights):
+@pytest.mark.parametrize("weights", ["synthetic", pytest.param("glm54", marks=pytest.mark.timeout(1800))])
+def test_encode_matches_the_tower(mesh_device, weights, monkeypatch):
     """encode's stored rows are the 6144 tower's output on the item's pixel_values, bit for bit, and encode compiles
     no program that load did not."""
-    from models.demos.glm53_flash.tt.multimodal import _tower_call, release_vision_tower, vision_pad_patches
+    from models.demos.glm53_flash.tt.multimodal import _tower_call, release_vision_tower
     from models.demos.glm53_flash.tt.vision import (
         GLM53VisionConfig,
         TtVisionTower,
@@ -138,10 +145,15 @@ def test_encode_matches_the_tower(mesh_device, weights):
     snapshot = os.environ.get(GLM54_ENV) if weights == "glm54" else None
     if weights == "glm54" and not snapshot:
         pytest.skip(f"GLM-5.4's checkpoint: set ${GLM54_ENV}")
+    if not snapshot:  # as in CI: all call sizes take about 10 min to compile on a cold cache
+        monkeypatch.setattr(
+            "models.demos.glm53_flash.multimodal.media.CALL_PATCHES", (CALL_PATCHES[0], CALL_PATCHES[-1])
+        )
     media = GLM54Media(HF_CONFIG)
     media.load(mesh_device, snapshot, "image", {"synthetic_weights": not snapshot})
     programs = mesh_device.num_program_cache_entries()
-    item = media.prepare_image(_image(1080, 1920))  # scaled to the cap
+    item = media.prepare_image(_image(2520, 2800))  # scaled to the processor's budget
+    assert _pad_to(item.n_patches) == _pad_to(CALL_PATCHES[-1])
     buf = memoryview(bytearray(media.stored_nbytes(item)))
     media.encode([item], [buf])
     encoded = mesh_device.num_program_cache_entries()
@@ -154,7 +166,7 @@ def test_encode_matches_the_tower(mesh_device, weights):
     else:
         cfg = GLM53VisionConfig(out_hidden_size=6144, swiglu_limit=None)
         tower = TtVisionTower(mesh_device, cfg, synthetic_vision_weights(cfg, seed=0))
-    (want,) = _tower_call(tower, *media.pixel_values(item), pad_to=vision_pad_patches(item.n_patches))
+    (want,) = _tower_call(tower, *media.pixel_values(item), pad_to=_pad_to(item.n_patches))
     release_vision_tower(tower)
     want = want.to(torch.bfloat16).view(torch.int16).numpy().view(np.uint16)
     assert np.array_equal(media_format.embeddings(buf, 6144), want)
