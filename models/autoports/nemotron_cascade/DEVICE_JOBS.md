@@ -1,6 +1,6 @@
 # Device jobs
 
-538 completed wrappers, 87 nonzero exits, 11 reset notices, 35.2629 h inside the job command.
+571 completed wrappers, 90 nonzero exits, 11 reset notices, 57.1812 h inside the job command.
 
 Each UTC stamp and commit identify the archived snapshot. Times include loading, compilation, testing and subprocess teardown. Queue waits, archiving and the recovery period after an unclean exit are outside this interval. The work-item hours in [REPORT.md](REPORT.md) include concurrent CPU and device work, so these hours must not be added to them.
 
@@ -548,4 +548,36 @@ The exit code is the command status before the runner checks for forced engine t
 | 20261227-130516 | 6b99aafd2d2 | serving.validate | 0.37760 | 0 | — |
 | 20261227-132756 | 6b99aafd2d2 | evals.serve_eval | 0.29645 | 0 | — |
 | 20261227-134545 | 6b99aafd2d2 | serving.validate | 0.17198 | 0 | — |
-| 20261227-135605 | 6b99aafd2d2 | evals.serve_eval | — | — | — |
+| 20261227-135605 | 6b99aafd2d2 | evals.serve_eval | 2.79782 | 0 | — |
+| 20261227-164357 | 6b99aafd2d2 | reference.gpqa_stream, reference.gpqa_cohort | 0.12586 | 0 | — |
+| 20261227-165131 | 6b99aafd2d2 | evals.serve_eval | 3.42179 | 0 | — |
+| 20261227-201650 | 6b99aafd2d2 | evals.serve_eval | 2.40965 | 0 | — |
+| 20261227-224132 | 6b99aafd2d2 | evals.serve_eval | 0.47954 | 1 | — |
+| 20261227-231030 | 6b99aafd2d2 | serving.validate | 5.19472 | 0 | — |
+| 20261228-042212 | 6b99aafd2d2 | tt.context_sweep | 0.93769 | 0 | — |
+| 20261228-051939 | 6b99aafd2d2 | tt.max_suffix | 0.34954 | 0 | — |
+| 20261228-054041 | 67292d76fec | reference.max_device_history | 0.10949 | 0 | — |
+| 20261228-054733 | b0678d09342 | reference.tau_turns | 0.09114 | 0 | — |
+| 20261228-071339 | 9789ee87519 | reference.max_device_history | 0.17396 | 0 | — |
+| 20261228-074311 | 6b99aafd2d2 | evals.serve_eval | 0.55104 | 1 | — |
+| 20261228-081616 | 8862ef3a92d | reference.max_intrinsic | 0.04946 | 0 | — |
+| 20261228-081914 | 6b99aafd2d2 | reference.compare | 0.76211 | 0 | — |
+| 20261228-090458 | d8628b8bd25 | reference.tau_turns | 0.06392 | 0 | — |
+| 20261228-090849 | 96374c524e8 | reference.max_paths | 0.44428 | 0 | — |
+| 20261228-093528 | c930581f81d | reference.max_device_history | 0.12837 | 0 | — |
+| 20261228-094311 | b286d6e5698 | reference.max_progressive | 0.33035 | 0 | — |
+| 20261228-100301 | ea0027febaa | reference.max_pair_budget | 0.08308 | 0 | — |
+| 20261228-100800 | 971beb7fbe6 | reference.max_device_history | 0.17754 | 0 | — |
+| 20261228-101840 | 855a5caa1a9 | reference.max_progressive | 0.33868 | 0 | — |
+| 20261228-103859 | 65e46942c08 | reference.max_pair_budget | 0.07390 | 0 | — |
+| 20261228-104326 | adedce72dbc | reference.max_pair_budget | 0.34785 | 0 | — |
+| 20261228-110418 | a70e40a46cf | reference.max_progressive | 0.34869 | 0 | — |
+| 20261228-112514 | 8382fb99926 | reference.max_progressive | 0.37202 | 0 | — |
+| 20261228-114734 | cc84f52fd53 | reference.max_pair_budget | 0.37425 | 0 | — |
+| 20261228-121002 | 6b99aafd2d2 | evals.serve_eval | 0.49230 | 1 | — |
+| 20261228-123935 | 816408b6f71 | reference.max_progressive | 0.33395 | 0 | — |
+| 20261228-125937 | f569507d9c1 | reference.max_progressive | 0.32283 | 0 | — |
+| 20261228-131900 | deb718cadf9 | reference.tau_turns | 0.03639 | 0 | — |
+| 20261228-132111 | 6b99aafd2d2 | serving.validate | 0.05918 | 0 | — |
+| 20261228-132444 | 56e18aebb6a | reference.max_device_history | 0.08974 | 0 | — |
+| 20261228-133007 | 6b99aafd2d2 | tt.context_sweep | 0.04723 | 0 | — |

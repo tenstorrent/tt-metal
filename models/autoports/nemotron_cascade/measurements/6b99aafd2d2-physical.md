@@ -1087,3 +1087,69 @@ Mean marker interval 0.901 µs.
 | Total | 900526254.87 | 99219419.20 | 801306835.66 |
 
 Mean marker interval 0.901 µs.
+
+## Independent profile through 32768
+
+Snapshot 20261228-133007 on 6b99aafd2d2 uses the same benchmark token IDs as the full sweep, with the [independent 128/128 trial](6b99aafd2d2-http.md#repeating-the-single-user-point) for the served prompt profile. Times in this section are supplementary repeatability measurements. Prefill at 4096 and 32768 projects each full chunk. The primary grid above also timed full prompts with a single head.
+
+From the checkout root use the following commands, where D is the 132111 serving directory and R is the physical run directory printed by the device runner.
+
+```bash
+M=models/autoports/nemotron_cascade
+mod=models.autoports.nemotron_cascade
+TT_METAL_TRACE_ALLOC_TRACKING=1 PYTHONFAULTHANDLER=1 python "$M/job.py" --rev 6b99aafd2d2 --timeout 420 --idle 315 -- python -u -m "$mod.tt.context_sweep" --tokens /tmp/cascade-reference/bench-context.pt --length 32768 --mhz 1350 --detail --breakdown --reps 5 --point "$D/point.jsonl"
+python -m "$mod.serving.summary" "$D/point.jsonl" --point-log "$R/job.log"
+python -m "$mod.results" speed "$R/job.log" --trial
+```
+
+| Prefix | Batch | Routed experts summed over layers | Bytes per chip | DRAM ms | Step ms | Gap ms | DRAM utilization |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 4096 | 1 | 138 | 1703564160 | 3.3273 | 5.2160 | 1.8887 | 63.79% |
+| 4096 | 16 | 1294 | 8234595840 | 16.0832 | 23.5584 | 7.4752 | 68.27% |
+| 32768 | 1 | 138 | 1879724928 | 3.6713 | 5.7664 | 2.0951 | 63.67% |
+| 32768 | 16 | 1216 | 10650613248 | 20.8020 | 29.6209 | 8.8189 | 70.23% |
+
+| Tokens | Projection | FPU s | Elapsed s | Gap s | Tokens/s | FPU utilization |
+|---|---:|---:|---:|---:|---:|---:|
+| 128 | single head | 0.001304 | 0.052477 | 0.051172 | 2439.18 | 2.49% |
+| 4096 | head per chunk | 0.041900 | 0.769436 | 0.727535 | 5323.38 | 5.45% |
+| 32768 | head per chunk | 0.410865 | 6.748435 | 6.337570 | 4855.64 | 6.09% |
+
+The useful FPU figures above exclude correction products. Including those products gives the following costs before packing and scheduling losses.
+
+
+| Tokens | Tile products | FPU s with splits | Extra s | FPU incl. splits |
+|---|---:|---:|---:|---:|
+| 128 | 6515968 | 0.002808 | 0.001504 | 5.35% |
+| 4096 | 287277056 | 0.123810 | 0.081909 | 16.09% |
+| 32768 | 3002257408 | 1.293902 | 0.883037 | 19.17% |
+
+| Decode | Stage | Measured µs | Floor µs | Gap µs |
+|---|---:|---:|---:|---:|
+| B1 at 4096 | MAMBA.decode | 1684.75 | 958.71 | 726.04 |
+| B1 at 4096 | ATTENTION.decode | 695.16 | 258.88 | 436.28 |
+| B1 at 4096 | MOE.decode | 2603.98 | 1916.81 | 687.17 |
+| B1 at 4096 | vocabulary | 210.78 | 192.87 | 17.91 |
+| B16 at 4096 | MAMBA.decode | 3600.86 | 1324.87 | 2275.99 |
+| B16 at 4096 | ATTENTION.decode | 1940.24 | 996.16 | 944.08 |
+| B16 at 4096 | MOE.decode | 17761.32 | 13569.29 | 4192.03 |
+| B16 at 4096 | vocabulary | 224.11 | 192.87 | 31.23 |
+| B1 at 32768 | MAMBA.decode | 1691.88 | 958.71 | 733.17 |
+| B1 at 32768 | ATTENTION.decode | 1238.55 | 602.94 | 635.61 |
+| B1 at 32768 | MOE.decode | 2607.93 | 1916.81 | 691.12 |
+| B1 at 32768 | vocabulary | 212.62 | 192.87 | 19.74 |
+| B16 at 32768 | MAMBA.decode | 3591.56 | 1324.87 | 2266.68 |
+| B16 at 32768 | ATTENTION.decode | 8884.96 | 6501.18 | 2383.77 |
+| B16 at 32768 | MOE.decode | 16809.74 | 12783.05 | 4026.69 |
+| B16 at 32768 | vocabulary | 221.52 | 192.87 | 28.65 |
+
+| Prompt | Stage | Measured µs | Floor µs | Gap µs |
+|---|---:|---:|---:|---:|
+| 128 | MAMBA.input | 2166.85 | 269.78 | 1897.07 |
+| 128 | MAMBA.mixer | 2897.98 | 13.96 | 2884.02 |
+| 128 | MAMBA.output | 2641.77 | 106.58 | 2535.19 |
+| 128 | ATTENTION.input | 803.88 | 34.75 | 769.12 |
+| 128 | ATTENTION.mixer | 296.88 | 1.65 | 295.22 |
+| 128 | ATTENTION.output | 826.02 | 27.80 | 798.21 |
+| 128 | vocabulary | 247.00 | 37.07 | 209.93 |
+| 128 | MOE.expert_tp | 39466.91 | 812.66 | 38654.25 |
