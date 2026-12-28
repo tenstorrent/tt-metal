@@ -92,7 +92,7 @@ public:
     }
 
     // Builds a manager from a Metal 2.0 fabric connection binding with two targets, {forward, backward}: one
-    // connection for each target.
+    // connection for each target that is connected on this device (see fabric_connection_binding::is_connected).
     // precondition: the binding has exactly two targets.
     template <BuildFromArgsMode build_mode = BuildFromArgsMode::BUILD_ONLY>
     static FabricConnectionManager build_from_binding(FabricConnectionBindingToken token) {
@@ -106,7 +106,8 @@ public:
     }
 
     // Builds a manager from two optional Metal 2.0 fabric connection bindings: a forward connection if `forward` is
-    // not nullptr, and a backward connection if `backward` is not nullptr.
+    // not nullptr, and a backward connection if `backward` is not nullptr, each if its target is connected on this
+    // device (see fabric_connection_binding::is_connected).
     // A kernel source that runs on every device of a line passes fabric::get_token_if_present for each side, and each
     // device binds only the sides that it has.
     // precondition: each token that is not nullptr has exactly one target.
@@ -153,19 +154,25 @@ private:
         return tt::tt_fabric::WorkerToFabricEdmSender::build_from_args<ProgrammableCoreType::TENSIX>(arg_idx);
     }
 
-    // Makes target `target_index` of `token` the forward connection, and sends its open request if `build_mode` opens
-    // connections.
+    // Makes target `target_index` of `token` the forward connection if it is connected on this device, and sends its
+    // open request if `build_mode` opens connections.
     template <BuildFromArgsMode build_mode>
     void add_forward_connection(FabricConnectionBindingToken token, uint32_t target_index) {
+        if (!tt::tt_fabric::fabric_connection_binding::is_connected(token, target_index)) {
+            return;
+        }
         connection_flags |= FORWARD_CONNECTION_FLAG_MASK;
         forward_fabric_sender = build_sender_of_target(token, target_index);
         start_open<build_mode>(forward_fabric_sender);
     }
 
-    // Makes target `target_index` of `token` the backward connection, and sends its open request if `build_mode`
-    // opens connections.
+    // Makes target `target_index` of `token` the backward connection if it is connected on this device, and sends its
+    // open request if `build_mode` opens connections.
     template <BuildFromArgsMode build_mode>
     void add_backward_connection(FabricConnectionBindingToken token, uint32_t target_index) {
+        if (!tt::tt_fabric::fabric_connection_binding::is_connected(token, target_index)) {
+            return;
+        }
         connection_flags |= BACKWARD_CONNECTION_FLAG_MASK;
         backward_fabric_sender = build_sender_of_target(token, target_index);
         start_open<build_mode>(backward_fabric_sender);

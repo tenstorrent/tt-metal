@@ -47,6 +47,15 @@ void ValidateFabricConnectionsSpec(
         !has_repeated_target || uses_flat_addressing,
         "FabricConnectionsSpec '{}' has a target more than once",
         connection.unique_id);
+    if (const auto* neighbours = std::get_if<experimental::FabricNeighbourTargets>(&connection.targets)) {
+        for (const auto& neighbour : *neighbours) {
+            TT_FATAL(
+                neighbour.offset != 0,
+                "FabricConnectionsSpec '{}' has a mesh neighbour target with offset 0; a mesh neighbour is another "
+                "device",
+                connection.unique_id);
+        }
+    }
     if (const auto* directions = std::get_if<experimental::Fabric1DTargets>(&connection.targets)) {
         for (const auto direction : *directions) {
             TT_FATAL(

@@ -98,6 +98,7 @@ public:
         ASSERT(token.num_targets() <= MaxConnections);
         RoutingPlaneConnectionManager mgr;
         for (uint32_t i = 0; i < token.num_targets(); ++i) {
+            ASSERT(fabric_connection_binding::is_connected(token, i));  // no unconnected mesh neighbour targets here
             const uint32_t target_word = fabric_connection_binding::target_rta_word(token, i);
             auto& conn = mgr.slots_[mgr.num_active_++];
 #if defined(ARCH_QUASAR) && defined(IP_VARIANT_HORIZON)

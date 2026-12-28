@@ -48,17 +48,43 @@ std::string ConnectionOwner(const experimental::FabricConnectionsSpec& connectio
     return fmt::format("FabricConnectionsSpec '{}'", connection.unique_id);
 }
 
-// Each target of `connection` resolved on the device of `src`, in target order.
-std::vector<ResolvedFabricTarget> ResolveTargets(
+// Each target of `connection` resolved on the device at `coord` of `mesh_device` (fabric node `src`), in target order;
+// nullopt for a mesh neighbour target that the device has no neighbour for.
+std::vector<std::optional<ResolvedFabricTarget>> ResolveTargets(
     const tt::tt_fabric::ControlPlane& control_plane,
     bool is_2d_fabric,
     bool is_all_to_all,
     bool is_flat_addr,
+    const distributed::MeshDevice& mesh_device,
+    const distributed::MeshCoordinate& coord,
     const FabricNodeId& src,
     const experimental::FabricConnectionsSpec& connection) {
     const std::string owner = ConnectionOwner(connection);
-    std::vector<ResolvedFabricTarget> resolved;
-    if (const auto* directions = std::get_if<experimental::Fabric1DTargets>(&connection.targets)) {
+    std::vector<std::optional<ResolvedFabricTarget>> resolved;
+    if (const auto* neighbours = std::get_if<experimental::FabricNeighbourTargets>(&connection.targets)) {
+        const distributed::MeshShape& shape = mesh_device.shape();
+        for (const auto& target : *neighbours) {
+            TT_FATAL(
+                target.axis < shape.dims(),
+                "FabricConnectionsSpec '{}' has a mesh neighbour target on axis {}, but the MeshDevice {} has {} axes",
+                connection.unique_id,
+                target.axis,
+                shape,
+                shape.dims());
+            const auto neighbour = coord.get_neighbor(
+                shape,
+                target.offset,
+                target.axis,
+                target.wrap ? distributed::MeshCoordinate::BoundaryMode::WRAP
+                            : distributed::MeshCoordinate::BoundaryMode::NONE);
+            if (!neighbour.has_value()) {
+                resolved.emplace_back(std::nullopt);
+                continue;
+            }
+            resolved.emplace_back(
+                ResolvePeerTarget(control_plane, src, mesh_device.get_fabric_node_id(*neighbour), owner));
+        }
+    } else if (const auto* directions = std::get_if<experimental::Fabric1DTargets>(&connection.targets)) {
         TT_FATAL(
             !is_2d_fabric && !is_all_to_all,
             "FabricConnectionsSpec '{}' has 1D targets, but the fabric is not in a 1D or all-to-all mode",
@@ -80,11 +106,14 @@ std::vector<ResolvedFabricTarget> ResolveTargets(
     if (!is_flat_addr) {
         std::set<RoutingDirection> directions;
         for (const auto& target : resolved) {
+            if (!target.has_value()) {
+                continue;
+            }
             TT_FATAL(
-                directions.insert(target.direction).second,
+                directions.insert(target->direction).second,
                 "FabricConnectionsSpec '{}': two targets resolve to direction {} on fabric node {}",
                 connection.unique_id,
-                target.direction,
+                target->direction,
                 src);
         }
     }
@@ -233,10 +262,19 @@ FabricConnectionsBySpec RegisterFabricConnections(
     const bool is_flat_addr = control_plane.fabric_uses_flat_addressing();
     for (const auto& connection : spec.advanced_options.fabric_connections) {
         const std::string owner = ConnectionOwner(connection);
-        std::vector<std::vector<ResolvedFabricTarget>> targets_by_device;
-        std::ranges::transform(srcs, std::back_inserter(targets_by_device), [&](const FabricNodeId& src) {
-            return ResolveTargets(control_plane, is_2d_fabric, is_all_to_all, is_flat_addr, src, connection);
-        });
+        std::vector<std::vector<std::optional<ResolvedFabricTarget>>> targets_by_device;
+        targets_by_device.reserve(srcs.size());
+        for (size_t device_index = 0; device_index < srcs.size(); ++device_index) {
+            targets_by_device.push_back(ResolveTargets(
+                control_plane,
+                is_2d_fabric,
+                is_all_to_all,
+                is_flat_addr,
+                mesh_device,
+                coords[device_index],
+                srcs[device_index],
+                connection));
+        }
         ResolvedFabricConnection& resolved = connections[connection.unique_id];
         resolved.num_targets = static_cast<uint32_t>(targets_by_device.front().size());
         uint32_t words_per_target = FabricConnectionBindingHandle::kWordsPerTarget1D;
@@ -256,8 +294,15 @@ FabricConnectionsBySpec RegisterFabricConnections(
                                  : CreateConnectionSemaphores(program_impl, connection, node, target_index);
                 for (size_t device_index = 0; device_index < srcs.size(); ++device_index) {
                     const FabricNodeId& src = srcs[device_index];
-                    const ResolvedFabricTarget& target = targets_by_device[device_index][target_index];
+                    const std::optional<ResolvedFabricTarget>& optional_target =
+                        targets_by_device[device_index][target_index];
                     std::vector<uint32_t>& words = resolved.words_by_device[device_index].second[node];
+                    if (!optional_target.has_value()) {
+                        // A mesh neighbour past the end of a line: unconnected on this device.
+                        words.insert(words.end(), words_per_target, FabricConnectionBindingHandle::kNotConnectedWord);
+                        continue;
+                    }
+                    const ResolvedFabricTarget& target = *optional_target;
                     if (is_flat_addr) {
                         words.insert(words.end(), {static_cast<uint32_t>(target.dst.chip_id), *target.dst.mesh_id});
                     } else {

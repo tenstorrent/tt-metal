@@ -100,6 +100,31 @@ TEST_F(ProgramSpecFabric2DTest, CPU_FabricConnectionWith1DTargetsOn2DFabricFails
         ThrowsMessage<std::runtime_error>(HasSubstr("has 1D targets, but the fabric is not in a 1D")));
 }
 
+TEST_F(ProgramSpecFabric1DTest, CPU_MeshNeighbourWithZeroOffsetFails) {
+    // A mesh neighbour target names another device.
+    ProgramSpec spec = MakeSpecWithFabricConnectionForTest(
+        MakeFabricConnectionForTest(experimental::FabricNeighbourTargets{{.axis = 0, .offset = 0}}));
+    EXPECT_THAT(
+        [&] { distributed::MeshWorkload(fixture_device(), spec); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("has a mesh neighbour target with offset 0")));
+}
+
+TEST_F(ProgramSpecFabric1DTest, CPU_MeshNeighbourPastTheEdgeIsAccepted) {
+    // Without wrap, a mesh neighbour target past the edge of the MeshDevice is unconnected, not an error.
+    ProgramSpec spec = MakeSpecWithFabricConnectionForTest(
+        MakeFabricConnectionForTest(experimental::FabricNeighbourTargets{{.axis = 1, .offset = 1}}));
+    EXPECT_NO_THROW(distributed::MeshWorkload(fixture_device(), spec));
+}
+
+TEST_F(ProgramSpecFabric1DTest, CPU_MeshNeighbourOnAxisOutsideTheMeshFails) {
+    // A mesh neighbour target's axis is an axis of the MeshDevice.
+    ProgramSpec spec = MakeSpecWithFabricConnectionForTest(
+        MakeFabricConnectionForTest(experimental::FabricNeighbourTargets{{.axis = 7, .offset = 1}}));
+    EXPECT_THAT(
+        [&] { distributed::MeshWorkload(fixture_device(), spec); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("has a mesh neighbour target on axis 7")));
+}
+
 TEST_F(ProgramSpecTestQuasar, CPU_FabricConnectionOnGen2WithoutFlatAddressingFails) {
     // Fabric connections are not supported on 2nd-gen architectures without flat addressing.
     ProgramSpec spec = MakeSpecWithFabricConnectionForTest(
