@@ -30,8 +30,8 @@ using namespace ckernel::math;
 // rt_dim: any integer of 1 or more, as long as the rt_dim * ct_dim output tiles fit in the DEST sync region
 // ct_dim: any integer from 1 to 64, with the same DEST bound (custom_mm_tile_rows of the CustomMmDestLayout per
 //         output tile); nothing else bounds it
-// kt_dim: even number from 2 to 256 (inclusive); with full_in0 the unpack thread bounds it lower, see
-//         COMPRESSED_CUSTOM_MM_FULL_IN0_MAX_KT_DIM
+// kt_dim: even number from 2 to 254 (inclusive), and to COMPRESSED_CUSTOM_MM_FULL_IN0_MAX_KT_DIM with full_in0; the
+//         unpack thread asserts both bounds
 // fidelity: LoFi only
 // throttle: not supported
 //
@@ -69,7 +69,7 @@ inline void compressed_custom_mm_configure_full_in0_addrmod()
 {
     constexpr std::uint32_t mvmul_rows = FACE_R_DIM / 2;              // SrcB rows one MVMUL reads and DEST rows it writes
     constexpr std::uint32_t src_rows   = TILE_NUM_FACES * FACE_R_DIM; // the SrcA and SrcB row counters wrap here
-    constexpr std::uint32_t dest_rows  = 1024;                        // the DEST row counter wraps here
+    constexpr std::uint32_t dest_rows  = DEST_REGISTER_FULL_SIZE;     // the DEST row counter wraps here
     // From the bottom half of an in0 face to the top half of the in0 face one face row down
     constexpr std::uint32_t srcb_face_row_step = 2 * FACE_R_DIM - mvmul_rows;
     // From the top of an output tile to its last 8 rows
