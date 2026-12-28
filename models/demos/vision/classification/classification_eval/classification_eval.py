@@ -13,7 +13,7 @@ import ttnn
 from models.demos.utils.common_demo_utils import get_data_loader, load_imagenet_dataset
 from models.demos.vision.classification.mobilenetv2.common import MOBILENETV2_BATCH_SIZE, MOBILENETV2_L1_SMALL_SIZE
 from models.experimental.efficientnetb0.common import EFFICIENTNETB0_L1_SMALL_SIZE
-from models.experimental.swin_s.common import SWIN_S_L1_SMALL_SIZE
+from models.experimental.swin_v1.common import SWIN_L1_SMALL_SIZE
 from models.experimental.swin_v2.common import SWIN_V2_L1_SMALL_SIZE
 from models.experimental.vovnet.common import VOVNET_L1_SMALL_SIZE
 
@@ -47,7 +47,7 @@ def evaluation(
     for i in range(iterations // batch_size):
         if model_name == "vit":
             inputs, labels = get_batch(data_loader, image_processor)
-        elif model_name in ["mobilenetv2", "swin_s", "resnet50", "efficientnet_b0", "swin_v2", "vovnet"]:
+        elif model_name in ["mobilenetv2", "swin_v1", "resnet50", "efficientnet_b0", "swin_v2", "vovnet"]:
             inputs, labels = get_batch(data_loader, res)
 
         # preprocess
@@ -68,7 +68,7 @@ def evaluation(
                 if model_name == "resnet50":
                     input_tensors_all.append(inputs)
                 input_labels_all.append(labels)
-        elif model_name in ["swin_s", "vovnet", "efficientnet_b0", "swin_v2"]:
+        elif model_name in ["swin_v1", "vovnet", "efficientnet_b0", "swin_v2"]:
             torch_input_tensor = inputs
         else:
             torch_input_tensor = inputs
@@ -90,7 +90,7 @@ def evaluation(
         if model_type == "tt_model":
             if model_name == "vit":
                 output = model.execute_vit_trace_2cqs_inference(tt_inputs_host)
-            elif model_name in ["swin_v2", "vovnet", "swin_s", "efficientnet_b0"]:
+            elif model_name in ["swin_v2", "vovnet", "swin_v1", "efficientnet_b0"]:
                 output = model.run(torch_input_tensor)
         elif model_type == "torch_model":
             output = model(torch_input_tensor)
@@ -119,12 +119,12 @@ def evaluation(
                 final_output = output
             prediction = final_output.argmax(dim=-1)
 
-        elif model_name == "swin_s":
+        elif model_name == "swin_v1":
             if model_type == "tt_model":
                 final_output = ttnn.to_torch(output, mesh_composer=model.runner_infra.mesh_composer).to(torch.float)
                 predicted_id = final_output.argmax(dim=-1)
             else:
-                predicted_id = output.argmax(dim=-1)
+                predicted_id = output.logits.argmax(dim=-1)
 
         elif model_name == "vit":
             if model_type == "tt_model":
@@ -145,7 +145,7 @@ def evaluation(
                 pred_id.append(prediction[i].item())
                 gt_id.append(labels[i])
             del output, final_output
-        elif model_name in ["vit", "efficientnet_b0", "swin_s"]:
+        elif model_name in ["vit", "efficientnet_b0", "swin_v1"]:
             for i in range(batch_size):
                 pred_id.append(predicted_id[i].item())
                 gt_id.append(labels[i])
@@ -181,7 +181,7 @@ def evaluation(
     if model_type == "tt_model":
         if model_name in ["mobilenetv2", "resnet50"]:
             model.cleanup()
-        elif model_name in ["vovnet", "swin_v2", "efficientnet_b0", "swin_s"]:
+        elif model_name in ["vovnet", "swin_v2", "efficientnet_b0", "swin_v1"]:
             model.release()
         elif model_name == "vit":
             model.release_vit_trace_2cqs_inference()
@@ -691,22 +691,17 @@ def test_efficientnetb0_image_classification_eval_dp(
     )
 
 
-def run_swin_s_image_classification_eval(
+def run_swin_v1_image_classification_eval(
     device, model_type, device_batch_size, res, model_location_generator, reset_seeds
 ):
-    from models.demos.utils.common_demo_utils import get_batch
-    from models.experimental.swin_s.common import load_torch_model
-    from models.experimental.swin_s.reference.swin_transformer import SwinTransformer
-    from models.experimental.swin_s.runner.performant_runner import SwinSPerformantRunner
+    from models.experimental.swin_v1.common import get_batch, load_torch_model
+    from models.experimental.swin_v1.runner.performant_runner import SwinPerformantRunner
 
     batch_size = device_batch_size * device.get_num_devices()
     if model_type == "torch_model":
-        torch_model = SwinTransformer(
-            patch_size=[4, 4], embed_dim=96, depths=[2, 2, 18, 2], num_heads=[3, 6, 12, 24], window_size=[7, 7]
-        )
-        torch_model = load_torch_model(torch_model=torch_model, model_location_generator=model_location_generator)
+        torch_model = load_torch_model(model_location_generator=model_location_generator)
     else:
-        swin_s_trace_2cq = SwinSPerformantRunner(
+        swin_v1_trace_2cq = SwinPerformantRunner(
             device,
             device_batch_size,
             ttnn.bfloat16,
@@ -717,10 +712,10 @@ def run_swin_s_image_classification_eval(
 
     evaluation(
         device=device,
-        model=swin_s_trace_2cq if model_type == "tt_model" else torch_model,
+        model=swin_v1_trace_2cq if model_type == "tt_model" else torch_model,
         model_location_generator=model_location_generator,
         model_type=model_type,
-        model_name="swin_s",
+        model_name="swin_v1",
         get_batch=get_batch,
         batch_size=batch_size,
         res=res,
@@ -729,7 +724,7 @@ def run_swin_s_image_classification_eval(
 
 @pytest.mark.parametrize(
     "device_params",
-    [{"l1_small_size": SWIN_S_L1_SMALL_SIZE, "trace_region_size": 16998400, "num_command_queues": 2}],
+    [{"l1_small_size": SWIN_L1_SMALL_SIZE, "trace_region_size": 16998400, "num_command_queues": 2}],
     indirect=True,
 )
 @pytest.mark.parametrize(
@@ -739,16 +734,16 @@ def run_swin_s_image_classification_eval(
         ("torch_model"),
     ],
 )
-@pytest.mark.parametrize("batch_size, res", [[1, 512]])
-def test_swin_s_image_classification_eval(device, model_type, batch_size, res, model_location_generator, reset_seeds):
-    return run_swin_s_image_classification_eval(
+@pytest.mark.parametrize("batch_size, res", [[1, 224]])
+def test_swin_v1_image_classification_eval(device, model_type, batch_size, res, model_location_generator, reset_seeds):
+    return run_swin_v1_image_classification_eval(
         device, model_type, batch_size, res, model_location_generator, reset_seeds
     )
 
 
 @pytest.mark.parametrize(
     "device_params",
-    [{"l1_small_size": SWIN_S_L1_SMALL_SIZE, "trace_region_size": 16998400, "num_command_queues": 2}],
+    [{"l1_small_size": SWIN_L1_SMALL_SIZE, "trace_region_size": 16998400, "num_command_queues": 2}],
     indirect=True,
 )
 @pytest.mark.parametrize(
@@ -758,10 +753,10 @@ def test_swin_s_image_classification_eval(device, model_type, batch_size, res, m
         ("torch_model"),
     ],
 )
-@pytest.mark.parametrize("device_batch_size, res", [[1, 512]])
-def test_swin_s_image_classification_eval_dp(
+@pytest.mark.parametrize("device_batch_size, res", [[1, 224]])
+def test_swin_v1_image_classification_eval_dp(
     mesh_device, model_type, device_batch_size, res, model_location_generator, reset_seeds
 ):
-    return run_swin_s_image_classification_eval(
+    return run_swin_v1_image_classification_eval(
         mesh_device, model_type, device_batch_size, res, model_location_generator, reset_seeds
     )
