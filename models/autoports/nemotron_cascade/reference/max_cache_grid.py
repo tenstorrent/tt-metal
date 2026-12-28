@@ -42,7 +42,7 @@ def windows(d, i, k, v, dk, dv):
     root = d.tree / ("exact" if i == 5 else "middle")
     x = load(root / f"full{i-1}.pt")
     assert torch.equal(x[-ROWS:], d.hidden(i - 1))
-    check = load(root / f"full{i}.pt") if i != 19 else None
+    check = load(d.tree / "middle" / f"full{i}.pt") if i != 19 else None
     for p in STARTS:
         anchor = (p - 1) // ROWS * ROWS
         gold = d.gold if p == STARTS[-1] else load(d.a.windows / f"p{p}.pt")

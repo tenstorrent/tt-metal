@@ -1,4 +1,4 @@
-Current item — test an added layer 10 projection pair on all ten scored windows | 2026-12-28T10:08:29Z | Next — check complete earlier-KV interventions | B1 32768 DRAM 63.42%
+Current item — finish CPU key and value intervals and reconcile the 23-state study | 2026-12-28T10:18:53Z | Next — evaluate the corrected early-history trajectory | B1 32768 DRAM 63.42%
 
 ## Release gates
 
@@ -1084,3 +1084,5 @@ Replacing this group without correcting its associated KV histories increased p9
 * ea0027febaa 20261228-100301, 299.08 s (.083 h). Added layer 10 up pair. Relative L2, median and p95 row errors at layer 11 from the same FP32 post-5 activation, 1665.43/99.48/519.96→1648.65/100.85/509.16 ppm. Rows over 1% fell 2867→2782, only 3.0%, below either projected layer 11 reduction. At layer 12 the median fell from 358 to 221 ppm and at layer 18 the count over 1% dropped 22374→17712 (20.8%). Layer 14/16/18 local carry effects improved 361/278/144→248/180/106 ppm. The downstream difference warrants a real input run even with the small layer 11 change. Compare shifting the extra down projection from layer 8 to 10 as planned.
 
 * The full add10 diagnostic requires the input IDs alone to advance the state. Measure all ten position windows. At each window, compare a restore from the last complete bulk block to the closest 128-token aligned restore for every logit. Use the same 351 positions at 1M and the same window-specific masks as the shipping control everywhere else. The full run includes 20 logit replays. Relative to b286d6e5698 this adds ~120 s plus setup for the two new BF16 matrices. The test loads and measures the normal 16-slot adapter with full context, and cannot replace the qualified build on the strength of this comparison.
+
+* The windowed CPU study completed layers 12 and 19, then failed with FileNotFoundError at layer 5. The full layer 4 input lives under exact, the saved full layer 5 output under middle. Correct the path and resume with layers 5, 26, 33 and 42. Both earlier layers used middle for inputs and the correct comparison tensors. The check and the teacher data are unchanged.
