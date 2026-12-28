@@ -1,0 +1,153 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Run equivalent prefill schedules against independent user slots on the same mesh."""
+
+from contextlib import contextmanager
+
+import torch
+from loguru import logger
+
+import ttnn
+from models.demos.common.prefill.chunk_layout import pack_forward_tokens, rotated_chunk_positions
+from models.demos.common.prefill.prefill_chunk import PrefillChunk, pad_chunks
+from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import mesh_shard_dims
+from tt_py_test_utils_common.utils_for_testing import comp_pcc
+
+
+def metadata_msg(mesh_device, words):
+    """Upload a socket page as replicated uint32 words before trace capture or replay."""
+    return ttnn.from_torch(
+        torch.tensor(list(words), dtype=torch.int64).reshape(1, 1, 1, len(words)),
+        device=mesh_device,
+        dtype=ttnn.uint32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+    )
+
+
+def packed_schedule(chunk, width, lengths, groups):
+    """Turn the case's ordered user IDs into device forwards with explicit empty tails."""
+    starts = [0] * len(lengths)
+    forwards = []
+    for group in groups:
+        chunks = []
+        for user in group:
+            start = starts[user]
+            end = min(start + chunk, lengths[user])
+            assert end > start
+            chunks.append(PrefillChunk(user, start, end))
+            starts[user] = end
+        forwards.append(pad_chunks(chunks, width))
+    assert starts == lengths
+    return lengths, forwards
+
+
+def token_ids(config, num_users, length):
+    """Distinct deterministic in-vocab ids per user, [length] each."""
+    return [
+        torch.randint(0, config.vocab_size, (length,), generator=torch.Generator().manual_seed(1000 + u))
+        for u in range(num_users)
+    ]
+
+
+def chunk_tokens(chunks, streams, user_of, chunk_len, pad_ids=None):
+    """Natural-order token IDs per lane, including an optional stream of adversarial padding."""
+    pads = iter(pad_ids.tolist()) if pad_ids is not None else None
+    tokens = []
+    for c in chunks:
+        real = [] if c.is_empty else streams[user_of(c.slot_id)][c.actual_start : c.actual_end].tolist()
+        missing = chunk_len - len(real)
+        tokens.append(real + ([0] * missing if pads is None else [next(pads) for _ in range(missing)]))
+    return tokens
+
+
+def forward_input(runtime, chunks, streams, chunk):
+    """Group disjoint reference and replay slots by user for one or two pipeline ranks."""
+    tokens = chunk_tokens(chunks, streams, lambda slot: slot % len(streams), chunk)
+    return runtime.make_forward_input(tokens, [c.actual_start for c in chunks])
+
+
+def upload_tokens(mesh_device, chunks, ids_by_slot, chunk, sp_axis, pad_ids):
+    """Shard packed token rows on the model's SP axis."""
+    sp = mesh_device.shape[sp_axis]
+    tokens = chunk_tokens(chunks, ids_by_slot, lambda slot: slot, chunk, pad_ids)
+    packed = pack_forward_tokens(tokens, [c.actual_start for c in chunks], sp)
+    return ttnn.from_torch(
+        torch.tensor(packed, dtype=torch.int64).reshape(sp, 1, len(chunks) * chunk // sp),
+        device=mesh_device,
+        dtype=ttnn.uint32,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        mesh_mapper=ttnn.ShardTensor2dMesh(
+            mesh_device, mesh_shape=tuple(mesh_device.shape), dims=mesh_shard_dims(0, sp_axis)
+        ),
+    )
+
+
+def chunk_real_rows(hidden, k, n, chunk, sp, local):
+    """Read lane k in chip order, skipping rotated padding. Each chip holds n lanes back to back."""
+    positions = torch.tensor(rotated_chunk_positions(chunk.actual_start, sp, local))
+    return hidden.reshape(sp, n, local, -1)[:, k][positions < chunk.actual_end]
+
+
+def pcc(a, b):
+    return float(comp_pcc(a, b)[1])
+
+
+def interleaved_errors(run, users, chunks, threshold, distinct):
+    """Compare isolated sessions with round robin in disjoint slots. Reject identical controls."""
+    sequential = {(u, c): run(u, c) for u in range(users) for c in range(chunks)}
+    cross = pcc(sequential[0, chunks - 1], sequential[1, chunks - 1])
+    assert cross < distinct, f"users 0 and 1 produced the same output (PCC {cross:.6f})"
+    failures = []
+    for c in range(chunks):
+        for u in range(users):
+            score = pcc(sequential[u, c], run(users + u, c))
+            label = f"user {u} chunk {c} output PCC {score:.6f}"
+            logger.info("[interleaved] {}", label)
+            if not (score >= threshold):
+                failures.append(f"{label} < {threshold}")
+    return failures
+
+
+@contextmanager
+def traced_norm_resources(rt, ccl, rows, monkeypatch):
+    """Each packed width reuses the same two RMSNorm resources on this model's CCL."""
+    get_resources = ccl.get_fused_rmsnorm_resources
+    resources_by_rows = {}
+
+    def track_resources(x, *args, **kwargs):
+        pair = get_resources(x, *args, **kwargs)
+        resources_by_rows.setdefault(x.shape[2], set()).add(id(pair))
+        return pair
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ccl, "get_fused_rmsnorm_resources", track_resources)
+        yield
+
+    live_counts = range(1, rt.config.forward_chunks + 1)
+    assert rt.capture_new_programs == dict.fromkeys(live_counts, 0)
+    assert set(resources_by_rows) == {live * rows for live in live_counts}
+    pair_ids = resources_by_rows[rows]
+    assert len(pair_ids) == 2
+    assert all(ids == pair_ids for ids in resources_by_rows.values())
+
+
+@contextmanager
+def full_moe_loop(monkeypatch, capacity, active):
+    """Isolate loop truncation from the BF16 reduction order of a grouped MoE head."""
+    from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block import MoEBlock
+
+    call = MoEBlock.__call__
+
+    def run_all_blocks(self, x, weights, **kwargs):
+        # Keep the shorter launch's grouping so only the loop limit changes.
+        kwargs["live_chunks"] = capacity
+        kwargs["allow_grouping"] = capacity == 4 and active == 2
+        return call(self, x, weights, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(MoEBlock, "__call__", run_all_blocks)
+        yield

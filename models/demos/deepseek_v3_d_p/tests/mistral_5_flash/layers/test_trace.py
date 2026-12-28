@@ -18,40 +18,20 @@ import pytest
 import torch
 
 import ttnn
-from models.demos.common.prefill.prefill_chunk import EMPTY_CHUNK, PrefillChunk, forward_metadata_words, pad_chunks
+from models.demos.common.prefill.prefill_chunk import PrefillChunk, forward_metadata_words, pad_chunks
 from models.demos.common.prefill.tests.producer_inputs import STAGE_LENGTHS, boundary_forwards, input_row, stage_wire
 from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.golden import check_checkpoint
 from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.model import NemoChonkReference
-from models.demos.deepseek_v3_d_p.tests.kimi_k3.test_k3_prefill_multiuser import _metadata_msg
 from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.dsa_data import check_dispatch_boundaries
 from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.mesh import allocation, read, resident_stack
+from models.demos.deepseek_v3_d_p.tests.prefill_cases.execution import (
+    full_moe_loop,
+    metadata_msg,
+    traced_norm_resources,
+)
 from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_5_flash import NAME, flash_stage_mesh
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import CHUNK, DEPTH, SPARSE_DISPATCH_FROM
 from models.demos.deepseek_v3_d_p.tt.runners.input_prep import _upload_ids
-
-
-def _capture_packed(rt, state, monkeypatch):
-    """Kimi's compact RMSNorm check, scoped to the current model on a shared mesh."""
-    ccl = rt.model.layers[0].before.distributed.tt_ccl
-    get_resources = ccl.get_fused_rmsnorm_resources
-    resources_by_rows = {}
-
-    def track_resources(x, *args, **kwargs):
-        pair = get_resources(x, *args, **kwargs)
-        resources_by_rows.setdefault(x.shape[2], set()).add(id(pair))
-        return pair
-
-    with monkeypatch.context() as patch:
-        patch.setattr(ccl, "get_fused_rmsnorm_resources", track_resources)
-        rt.capture_trace(state)
-
-    live_counts = range(1, rt.config.forward_chunks + 1)
-    assert rt.capture_new_programs == dict.fromkeys(live_counts, 0)
-    rows = CHUNK // rt.mesh_device.shape[0]
-    assert set(resources_by_rows) == {live * rows for live in live_counts}
-    pair_ids = resources_by_rows[rows]
-    assert len(pair_ids) == 2
-    assert all(ids == pair_ids for ids in resources_by_rows.values())
 
 
 @contextmanager
@@ -157,82 +137,20 @@ def _check_endpoints(rt):
 
 
 @flash_stage_mesh(trace_region_size=256 << 20)
-@pytest.mark.timeout(1800)
-def test_trace(mesh_device, device_params, monkeypatch):
-    mesh = mesh_device
-    events = []
-    generator = torch.Generator().manual_seed(37881)
-    with resident_stack(mesh, monkeypatch, users=5) as (rt, state, read_state):
-        _check_endpoints(rt)
-        vocab_size = rt.weights.cfg["vocab_size"]
-        meta = _metadata_msg(mesh, (0, 0, CHUNK))
-        eager_meta = _metadata_msg(mesh, (2, 0, CHUNK))
-        rt.set_layer_completion_sink(SimpleNamespace(layers_completed=lambda *args: events.append(args)))
-        rt.capture_trace(state)
-        assert not events
-        for slot, control_slot, start, length in [
-            (1, 3, 0, CHUNK),
-            (0, 2, 0, CHUNK),
-            (1, 3, CHUNK, CHUNK),
-            (0, 2, CHUNK, 32),
-            (0, 2, CHUNK + 32, CHUNK),
-            (0, 2, 2 * CHUNK + 32, 17),
-            (1, 3, 2 * CHUNK, CHUNK - 1),
-            # Recycle a longer history and compare the new prompt plus one decode token with a fresh slot.
-            (0, 4, 0, CHUNK),
-            (0, 4, CHUNK, 1),
-            (0, 2, 0, 1),
-            (0, 2, 0, 159),
-            (0, 2, 0, 128),
-            (0, 2, 0, 193),
-            (0, 2, 0, 1360),
-            (1, 3, 0, CHUNK),
-            (0, 2, 0, CHUNK),
-        ]:
-            end = start + length
-            ids = input_row(torch.randint(2, vocab_size, (length,), generator=generator).tolist())
-
-            def x():
-                return rt.make_forward_input([ids], [start])
-
-            events.clear()
-            # Supply the eager worker's socket page so partial MoEs do not
-            # allocate a separate persistent metadata table after capture.
-            ttnn.copy(_metadata_msg(mesh, (control_slot, start, end)), eager_meta)
-            control = _eager_control(rt, state, x(), [PrefillChunk(control_slot, start, end)], eager_meta)
-            expected = read(control)
-            del control
-            assert events == [(i, i + 1, control_slot, start, end) for i in range(4)]
-            events.clear()
-            ttnn.copy(_metadata_msg(mesh, (slot, start, end)), meta)
-            got = rt.prefill_chunk(x(), state, slot_id=slot, actual_start=start, actual_end=end, metadata_msg=meta)
-            assert events == [(i, i + 1, slot, start, end) for i in range(4)]
-            values = read(got)
-            print(f"Flash trace slot={slot} start={start} length={length} exact={torch.equal(expected,values)}")
-            torch.testing.assert_close(values, expected, rtol=0, atol=0)
-            for layer in rt.model.layers:
-
-                def parts(user):
-                    return read_state(layer.layer, user, end)
-
-                torch.testing.assert_close(parts(slot), parts(control_slot), rtol=0, atol=0)
-
-
-@flash_stage_mesh(trace_region_size=256 << 20)
 @pytest.mark.timeout(3600)
 def test_f1_tail_dispatch(mesh_device, device_params, monkeypatch, expect_error):
     """Compare the short dispatch replay with eager on the same prefix, including a recycled slot."""
     mesh = mesh_device
     generator = torch.Generator().manual_seed(9821)
     with resident_stack(mesh, monkeypatch, users=2) as (rt, state, read_state):
-        meta = _metadata_msg(mesh, (0, 0, CHUNK))
+        meta = metadata_msg(mesh, (0, 0, CHUNK))
         rt.capture_trace(state)
         assert rt._full_layers_from == SPARSE_DISPATCH_FROM
         dispatch = rt._dispatch_captures[0]
         programs = mesh.num_program_cache_entries()
 
         def submit(slot, start, end, ids, *, eager=False):
-            ttnn.copy(_metadata_msg(mesh, (slot, start, end)), meta)
+            ttnn.copy(metadata_msg(mesh, (slot, start, end)), meta)
             x = rt.make_forward_input([ids], [start])
             if eager:
                 return _eager_control(rt, state, x, [PrefillChunk(slot, start, end)], meta)
@@ -274,93 +192,135 @@ def test_f1_tail_dispatch(mesh_device, device_params, monkeypatch, expect_error)
         check_dispatch_boundaries(att, state, expect_error)
 
 
-@flash_stage_mesh(trace_region_size=256 << 20)
-@pytest.mark.timeout(1800)
-def test_packed_trace(mesh_device, device_params, monkeypatch):
-    """Replay four full lanes, inactive lanes and short tails against eager disjoint slots."""
-    mesh = mesh_device
-    with resident_stack(mesh, monkeypatch, users=8, width=4, packed_trace=True) as (
+def _trace_schedule(width, before):
+    """Slot IDs, initial offsets, final chunk length and distance to the eager controls."""
+    if width == 1:
+        for slot, control_slot, start, length in [
+            (1, 3, 0, CHUNK),
+            (0, 2, 0, CHUNK),
+            (1, 3, CHUNK, CHUNK),
+            (0, 2, CHUNK, 32),
+            (0, 2, CHUNK + 32, CHUNK),
+            (0, 2, 2 * CHUNK + 32, 17),
+            (1, 3, 2 * CHUNK, CHUNK - 1),
+            # Recycle a longer history and compare the new prompt plus one decode token with a fresh slot.
+            (0, 4, 0, CHUNK),
+            (0, 4, CHUNK, 1),
+            (0, 2, 0, 1),
+            (0, 2, 0, 159),
+            (0, 2, 0, 128),
+            (0, 2, 0, 193),
+            (0, 2, 0, 1360),
+            (1, 3, 0, CHUNK),
+            (0, 2, 0, CHUNK),
+        ]:
+            yield [slot], start, length, control_slot - slot
+        return
+    for slots, start, tail in (
+        ([0, 1, 2, 3], 0, CHUNK),
+        ([0, 0, 1], CHUNK, CHUNK),
+        ([3], CHUNK, CHUNK),
+        ([1, 1, 1, 1], 0, CHUNK),
+        ([0, 0, 2, 2], 0, CHUNK),
+        ([0, 2], 2 * CHUNK, 32),
+        ([2], 2 * CHUNK + 32, CHUNK),
+        ([0], 3 * CHUNK, 1),
+        ([2, 3, 0, 1], 0, CHUNK),
+        ([3, 3, 3, 3], 0, CHUNK - 1),
+        ([1, 1, 1, 1], 0, 1360),
+        ([1, 1, 1], 0, 159),
+        ([0, 1], 0, 128),
+        ([0], 0, 1360),
+        ([3, 3, 3, 1], 0, CHUNK),
+        ([0, 0, 2, 3], 0, CHUNK),
+        # Fill one slot to the chunk before the cutoff. A cold first lane then
+        # shares a dispatch replay with three lanes spanning the switch.
+        *(([1] * min(4, (before - p) // CHUNK), p, CHUNK) for p in range(0, before, 4 * CHUNK)),
+        ([0, 1, 1, 1], {0: 0, 1: before}, CHUNK),
+    ):
+        yield slots, start, tail, 4
+
+
+def trace_replay(mesh, request, width, check):
+    """Trace full and partial forwards against disjoint eager slots, including a shorter prompt after reuse."""
+    monkeypatch = request.getfixturevalue("monkeypatch")
+    rng = torch.Generator().manual_seed(37880 + width)
+    before = SPARSE_DISPATCH_FROM - CHUNK
+    lengths = {}
+    events = []
+    with resident_stack(mesh, monkeypatch, users=5 if width == 1 else 8, width=width, packed_trace=True) as (
         rt,
         state,
         read_state,
     ):
-        # Like the socket, allocate the receive page before capture. A fresh
-        # device page at replay time could occupy the trace's scratch space.
-        record = _metadata_msg(mesh, forward_metadata_words([PrefillChunk(0, 0, CHUNK)], 4))
-        eager_record = _metadata_msg(mesh, forward_metadata_words([PrefillChunk(4, 0, CHUNK)], 4))
-        _capture_packed(rt, state, monkeypatch)
-        assert set(rt._controllers_by_real_count) == {1, 2, 3}
-        if rt._dispatch_captures is not None:
-            assert set(rt._dispatch_captures[1]) == {1, 2, 3}
-        assert len({r.buffer_address() for r in rt._packed_ack_records}) == 4
-        generator = torch.Generator().manual_seed(37882)
-        # The inactive lane must leave the previous fourth user's history intact.
-        lengths = {}
-        before = SPARSE_DISPATCH_FROM - CHUNK
-        for slots, start, tail in (
-            ([0, 1, 2, 3], 0, CHUNK),
-            ([0, 0, 1], CHUNK, CHUNK),
-            ([3], CHUNK, CHUNK),
-            ([1, 1, 1, 1], 0, CHUNK),
-            ([0, 0, 2, 2], 0, CHUNK),
-            ([0, 2], 2 * CHUNK, 32),
-            ([2], 2 * CHUNK + 32, CHUNK),
-            ([0], 3 * CHUNK, 1),
-            ([2, 3, 0, 1], 0, CHUNK),
-            ([3, 3, 3, 3], 0, CHUNK - 1),
-            ([1, 1, 1, 1], 0, 1360),
-            ([1, 1, 1], 0, 159),
-            ([0, 1], 0, 128),
-            ([0], 0, 1360),
-            ([3, 3, 3, 1], 0, CHUNK),
-            ([0, 0, 2, 3], 0, CHUNK),
-            # Fill one slot to the chunk before the cutoff. A cold first lane then
-            # shares a dispatch replay with three lanes spanning the switch.
-            *(([1] * min(4, (before - p) // CHUNK), p, CHUNK) for p in range(0, before, 4 * CHUNK)),
-            ([0, 1, 1, 1], {0: 0, 1: before}, CHUNK),
-        ):
-            chunks, ids = [], []
+
+        def message(batch):
+            return metadata_msg(mesh, forward_metadata_words(batch, width))
+
+        # Reserve both socket pages before capture. Subsequent eager calls must reuse them.
+        if width == 1:
+            _check_endpoints(rt)
+        record = message([PrefillChunk(0, 0, CHUNK)])
+        eager_record = message([PrefillChunk(2 if width == 1 else 4, 0, CHUNK)])
+        if width == 1:
+            rt.set_layer_completion_sink(SimpleNamespace(layers_completed=lambda *args: events.append(args)))
+            rt.capture_trace(state)
+            assert not events
+        else:
+            ccl = rt.model.layers[0].before.distributed.tt_ccl
+            with traced_norm_resources(rt, ccl, CHUNK // mesh.shape[0], monkeypatch):
+                rt.capture_trace(state)
+            assert set(rt._controllers_by_real_count) == {1, 2, 3}
+            if rt._dispatch_captures is not None:
+                assert set(rt._dispatch_captures[1]) == {1, 2, 3}
+            assert len({r.buffer_address() for r in rt._packed_ack_records}) == 4
+
+        for slots, start, tail, delta in _trace_schedule(width, before):
+            ids, chunks = [], []
             for lane, slot in enumerate(slots):
                 length = tail if lane == len(slots) - 1 else CHUNK
                 offset = (start[slot] if isinstance(start, dict) else start) + CHUNK * slots[:lane].count(slot)
                 lengths[slot] = offset + length
                 chunks.append(PrefillChunk(slot, offset, offset + length))
-                tokens = torch.randint(2, rt.weights.cfg["vocab_size"], (length,), generator=generator)
+                tokens = torch.randint(2, rt.weights.cfg["vocab_size"], (length,), generator=rng)
                 ids.append(input_row(tokens.tolist()))
-            while len(chunks) < 4:
-                chunks.append(EMPTY_CHUNK)
-                ids.append(input_row([]))
+            chunks = pad_chunks(chunks, width)
+            eager = [c if c.is_empty else PrefillChunk(c.slot_id + delta, c.actual_start, c.actual_end) for c in chunks]
+            ids += [input_row([]) for c in chunks if c.is_empty]
 
             def tokens_in():
                 return rt.make_forward_input(ids, [c.actual_start for c in chunks])
 
-            def message(batch):
-                return _metadata_msg(mesh, forward_metadata_words(batch, 4))
-
-            eager = [
-                EMPTY_CHUNK if c.is_empty else PrefillChunk(c.slot_id + 4, c.actual_start, c.actual_end) for c in chunks
-            ]
             ttnn.copy(message(eager), eager_record)
             ttnn.copy(message(chunks), record)
             if isinstance(start, int) and start >= 4 * CHUNK:
-                # Fill both histories by replay. The mixed-depth forward below
-                # is the comparison, so no eager execution or host read here.
+                # Replay both histories to the dispatch boundary. Compare the mixed-depth forward below.
                 rt.prefill_forward(tokens_in(), state, eager, metadata_msg=eager_record)
                 rt.prefill_forward(tokens_in(), state, chunks, metadata_msg=record)
                 continue
-            control = _eager_control(rt, state, tokens_in(), eager, eager_record)
-            expected = read(control)
-            del control
-            result = rt.prefill_forward(tokens_in(), state, chunks, metadata_msg=record)
+            events.clear()
+            expected = read(_eager_control(rt, state, tokens_in(), eager, eager_record))
+            if width == 1:
+                slot = slots[0]
+                end = lengths[slot]
+                assert events == [(i, i + 1, slot + delta, start, end) for i in range(4)]
+                events.clear()
+                result = rt.prefill_chunk(
+                    tokens_in(), state, slot_id=slot, actual_start=start, actual_end=end, metadata_msg=record
+                )
+                assert events == [(i, i + 1, slot, start, end) for i in range(4)]
+            else:
+                result = rt.prefill_forward(tokens_in(), state, chunks, metadata_msg=record)
             assert all(state.live_prefixes[s] == end for s, end in lengths.items())
-            live = len(slots) * CHUNK // 4
-            torch.testing.assert_close(read(result)[..., :live, :], expected[..., :live, :], rtol=0, atol=0)
+            live = len(slots) * CHUNK // mesh.shape[0]
+            label = f"F{width} slots={slots} start={start} tail={tail}"
+            check(label, expected[..., :live, :], read(result)[..., :live, :])
             for layer in rt.model.layers:
-                for slot, end in lengths.items():
+                for slot in slots if width == 1 else lengths:
+                    end = lengths[slot]
                     offset = before if end > before else 0
-                    a, b = (read_state(layer.layer, i, end, start=offset) for i in (slot, slot + 4))
-                    torch.testing.assert_close(a, b, rtol=0, atol=0)
-            print(f"Flash packed trace slots={slots} start={start} tail={tail}", flush=True)
+                    a, b = (read_state(layer.layer, i, end, start=offset) for i in (slot, slot + delta))
+                    check(f"{label} L{layer.layer} slot {slot}", b, a)
 
 
 def _mixed_inputs(mesh):
@@ -377,7 +337,7 @@ def _mixed_inputs(mesh):
             # Both the full input and its continuation must retain every
             # wire bit on all TP columns, including the sentinel.
             torch.testing.assert_close(read(ids).int().reshape(4, 4, 640), words.expand(4, 4, 640), rtol=0, atol=0)
-        meta = _metadata_msg(mesh, (chunk.slot_id, chunk.actual_start, chunk.actual_end))
+        meta = metadata_msg(mesh, (chunk.slot_id, chunk.actual_start, chunk.actual_end))
         queued.append((chunk, ids, meta))
     assert queued[16][0] == PrefillChunk(12, CHUNK, CHUNK + 1)
     return queued
@@ -442,7 +402,9 @@ def _digest(tensor):
 
 @flash_stage_mesh(trace_region_size=256 << 20)
 @pytest.mark.timeout(2700)
-@pytest.mark.uncollect_if(pred=lambda **_: not os.getenv("M5_REAL_REPLAY"))
+@pytest.mark.skipif(
+    not (os.getenv("M5_CHECKPOINT") and os.getenv("M5_REAL_REPLAY")), reason="requires M5_CHECKPOINT and M5_REAL_REPLAY"
+)
 def test_packed_tail(mesh_device, device_params, monkeypatch):
     """Check every live state field before timing. Each pass resets the same slot at position zero."""
     mesh = mesh_device
@@ -463,8 +425,30 @@ def test_packed_tail(mesh_device, device_params, monkeypatch):
                 manifest["tokens"][c.actual_start : c.actual_end] if not c.is_empty else input_row([]) for c in chunks
             ]
             x = rt.make_forward_input(rows, [c.actual_start for c in chunks])
-            msg = _metadata_msg(mesh, forward_metadata_words(chunks, 4))
+            msg = metadata_msg(mesh, forward_metadata_words(chunks, 4))
             requests[live] = (chunks, x, msg)
+
+        def snapshot(live, out):
+            result = {"residual": _digest(read(out)[..., : live * (CHUNK // 4), :])}
+            for layer in rt.model.layers:
+                values = read_state(layer.layer, slot, live * CHUNK)
+                for name, tensor in values.items():
+                    result[f"{layer.layer}.{name}"] = _digest(tensor)
+            assert len(result) == 59
+            return result
+
+        # The stock F4 fallback groups pairs of chunks. An odd live prefix cannot use
+        # that head. Compare both traces exactly against their own full-loop controls.
+        full, prefix = {}, {}
+        for live, (chunks, x, msg) in requests.items():
+            rt._stage_packed(ttnn.clone(x), chunks, msg)
+            rt._write_packed_ack_records(chunks)
+            full[live] = snapshot(live, rt._forward_traced(state))
+            if live % 2:
+                with full_moe_loop(monkeypatch, len(chunks), live):
+                    prefix[live] = snapshot(live, rt._forward_traced(state))
+            else:
+                prefix[live] = full[live]
 
         rt.capture_trace(state)
         received = rt.claim_persistent_input()
@@ -487,18 +471,9 @@ def test_packed_tail(mesh_device, device_params, monkeypatch):
                 ttnn.synchronize_device(mesh)
                 return out, (time.perf_counter() - start) * 1000
 
-        def snapshot(live, bounded):
-            out, _ = replay(live, bounded)
-            result = {"residual": _digest(read(out)[..., : live * (CHUNK // 4), :])}
-            for layer in rt.model.layers:
-                values = read_state(layer.layer, slot, live * CHUNK)
-                for name, tensor in values.items():
-                    result[f"{layer.layer}.{name}"] = _digest(tensor)
-            assert len(result) == 59
-            return result
-
         for live in requests:
-            assert snapshot(live, False) == snapshot(live, True)
+            assert snapshot(live, replay(live, False)[0]) == full[live]
+            assert snapshot(live, replay(live, True)[0]) == prefix[live]
 
         before = allocation(mesh)
         samples = {n: {"full": [], "prefix": []} for n in requests}

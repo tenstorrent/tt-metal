@@ -56,13 +56,21 @@ from loguru import logger
 
 import ttnn
 from models.common.utility_functions import is_blackhole
-from models.demos.common.prefill.chunk_layout import pack_forward_tokens, rotated_chunk_positions
 from models.demos.common.prefill.prefill_chunk import INVALID_SLOT, PrefillChunk, validate_chunks
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_x_device_params, torus_xy_device_params
 from models.demos.deepseek_v3_d_p.tests.kda.utils import read_slab_layer
 from models.demos.deepseek_v3_d_p.tests.kimi_k3.golden import resolve_checkpoint
 from models.demos.deepseek_v3_d_p.tests.kimi_k3.kda_slabs import attach_kda_states
+from models.demos.deepseek_v3_d_p.tests.prefill_cases.execution import (
+    chunk_real_rows,
+    forward_input,
+    interleaved_errors,
+    metadata_msg,
+)
+from models.demos.deepseek_v3_d_p.tests.prefill_cases.execution import pcc as _pcc
+from models.demos.deepseek_v3_d_p.tests.prefill_cases.execution import token_ids, traced_norm_resources, upload_tokens
+from models.demos.deepseek_v3_d_p.tests.prefill_cases.kimi_k3 import packed_forward
 from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import KdaStates, deallocate_state
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.kda_geometry import kimi_k3_kda_geometry
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.residual import PlainResidualStream
@@ -78,7 +86,6 @@ from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntimeConfig
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import allocate_mla_kvpe_cache
 from models.demos.deepseek_v3_d_p.utils.test_utils import gather_cache_natural, unrotate_cache_layer
-from tt_py_test_utils_common.utils_for_testing import comp_pcc
 
 NUM_LAYERS = 4
 SP_AXIS, TP_AXIS = 0, 1
@@ -235,43 +242,11 @@ def _build(
     return model, kvpe
 
 
-def _token_ids(config, num_users, length):
-    """Distinct deterministic in-vocab ids per user, [length] each."""
-    return [
-        torch.randint(0, config.vocab_size, (length,), generator=torch.Generator().manual_seed(1000 + u))
-        for u in range(num_users)
-    ]
-
-
-def _forward_input(mesh_device, chunks, ids_by_slot, pad_ids=None):
-    """A forward's tokens in the packed per-chip layout (pack_forward_tokens), SP-sharded on device. A partial
-    chunk's tail and an empty chunk are padded with token 0, or with ``pad_ids`` (one id per pad row, in order)."""
-    sp_axis, _, chunk = _placement(mesh_device)
-    sp = mesh_device.shape[sp_axis]
-    chunk_tokens = []
-    pads = iter(pad_ids.tolist()) if pad_ids is not None else None
-    for c in chunks:
-        real = [] if c.is_empty else ids_by_slot[c.slot_id][c.actual_start : c.actual_end].tolist()
-        pad = [0] * (chunk - len(real)) if pads is None else [next(pads) for _ in range(chunk - len(real))]
-        chunk_tokens.append(real + pad)
-    packed = pack_forward_tokens(chunk_tokens, [c.actual_start for c in chunks], sp)
-    return ttnn.from_torch(
-        torch.tensor(packed, dtype=torch.int64).reshape(sp, 1, len(chunks) * chunk // sp),
-        device=mesh_device,
-        dtype=ttnn.uint32,
-        memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        layout=ttnn.ROW_MAJOR_LAYOUT,
-        mesh_mapper=ttnn.ShardTensor2dMesh(
-            mesh_device, mesh_shape=tuple(mesh_device.shape), dims=(0, None) if sp_axis == 0 else (None, 0)
-        ),
-    )
-
-
 def _run_forward(model, kvpe, mesh_device, chunks, ids_by_slot, pad_ids=None):
     """One forward of ``chunks``; the residual stream's final read on host, [n * CHUNK, emb], in the packed
     per-chip row order. A one-chunk forward on a one-chunk model takes the regular (non-packed) path."""
     sp_axis, _, chunk = _placement(mesh_device)
-    tokens = _forward_input(mesh_device, chunks, ids_by_slot, pad_ids)
+    tokens = upload_tokens(mesh_device, chunks, ids_by_slot, chunk, sp_axis, pad_ids)
     if len(chunks) == 1 and model.forward_chunks == 1:
         c = chunks[0]
         out = model.forward(
@@ -295,20 +270,6 @@ def _run_forward(model, kvpe, mesh_device, chunks, ids_by_slot, pad_ids=None):
     ).to(torch.float32)
     ttnn.deallocate(out)
     return host[0, 0]
-
-
-def _chunk_real_rows(hidden, k, num_chunks, chunk_obj, sp, chunk=CHUNK):
-    """Chunk k's real rows out of a forward's host output (chip-major: chip c holds every chunk's rows back to
-    back), as [n_real, emb]."""
-    chunk_local = chunk // sp
-    positions = rotated_chunk_positions(chunk_obj.actual_start, sp, chunk_local)
-    rows = []
-    for c in range(sp):
-        base = (c * num_chunks + k) * chunk_local
-        for r in range(chunk_local):
-            if positions[c][r] < chunk_obj.actual_end:
-                rows.append(hidden[base + r])
-    return torch.stack(rows)
 
 
 def _shards(tensor):
@@ -347,11 +308,6 @@ def _real_kv_rows(kvpe, mesh_device, num_mla_layers, chunk, lengths):
     ]
 
 
-def _pcc(a, b):
-    _, pcc = comp_pcc(a, b)
-    return float(pcc)
-
-
 def _compare_state(label, mesh_device, model, kvpe, pairs, *, exact_layers, threshold):
     """Every (reference slot, slot under test) pair: each KDA layer's two carries and each MLA layer's KV. Layers in
     ``exact_layers`` must be bit-exact, the rest at least ``threshold`` PCC. Returns the failures."""
@@ -383,24 +339,6 @@ def _compare_state(label, mesh_device, model, kvpe, pairs, *, exact_layers, thre
     return failures
 
 
-def _packed_schedule(chunk=CHUNK):
-    """(user lengths, forwards) for four users. Every forward holds FORWARD_CHUNKS (2) chunks; user u lives in slot
-    u. Covers an empty tail chunk, one user's consecutive chunks in the same forward (the second continues the first's
-    KDA carry and reads its KV), a partial chunk followed by a real one at a different depth, and a partial chunk
-    alone. Starts are 32-aligned (KDA); ends are not."""
-    C = chunk
-    lengths = [3 * C, C + 704, 896, 2 * C]  # A: 3 full, B: full + partial, C: one partial, D: 2 full
-    E = PrefillChunk(0, 0, 0)
-    forwards = [
-        [PrefillChunk(0, 0, C), PrefillChunk(1, 0, C)],
-        [PrefillChunk(0, C, 2 * C), E],
-        [PrefillChunk(3, 0, C), PrefillChunk(3, C, 2 * C)],
-        [PrefillChunk(2, 0, 896), PrefillChunk(0, 2 * C, 3 * C)],
-        [PrefillChunk(1, C, C + 704), E],
-    ]
-    return lengths, forwards
-
-
 def _config(config_only, chunk=CHUNK):
     config = copy.deepcopy(config_only)  # config_only is shared process-wide
     config.max_seq_len = N_CHUNKS * chunk
@@ -418,24 +356,13 @@ def test_k3_multiuser_interleaved_matches_sequential(
     config = _config(config_only)
     model, kvpe = _build(mesh_device, config, device_params, num_links, weight_cache_path, num_slots)
     try:
-        ids = _token_ids(config, NUM_USERS, N_CHUNKS * CHUNK)
+        ids = token_ids(config, NUM_USERS, N_CHUNKS * CHUNK)
         ids_by_slot = {s: ids[s % NUM_USERS] for s in range(num_slots)}
 
         def run(slot, c):
             return _run_forward(model, kvpe, mesh_device, [PrefillChunk(slot, c * CHUNK, (c + 1) * CHUNK)], ids_by_slot)
 
-        sequential = {(u, c): run(u, c) for u in range(NUM_USERS) for c in range(N_CHUNKS)}
-        interleaved = {}
-        for c in range(N_CHUNKS):
-            for u in range(NUM_USERS):
-                interleaved[(u, c)] = run(NUM_USERS + u, c)
-
-        failures = []
-        for key, ref in sequential.items():
-            pcc = _pcc(ref, interleaved[key])
-            logger.info(f"[interleaved] user {key[0]} chunk {key[1]} output PCC {pcc:.6f}")
-            if pcc < INTERLEAVED_PCC:
-                failures.append(f"user {key[0]} chunk {key[1]} output PCC {pcc:.6f} < {INTERLEAVED_PCC}")
+        failures = interleaved_errors(run, NUM_USERS, N_CHUNKS, INTERLEAVED_PCC, DISTINCT_USERS_MAX_PCC)
         failures += _compare_state(
             "interleaved",
             mesh_device,
@@ -445,8 +372,6 @@ def test_k3_multiuser_interleaved_matches_sequential(
             exact_layers=(),
             threshold=INTERLEAVED_PCC,
         )
-        cross = _pcc(sequential[(0, N_CHUNKS - 1)], sequential[(1, N_CHUNKS - 1)])
-        assert cross < DISTINCT_USERS_MAX_PCC, f"users 0 and 1 produced the same output (PCC {cross:.6f})"
         assert not failures, f"[interleaved] {len(failures)} mismatch(es):\n" + "\n".join(failures)
     finally:
         model.release_sub_device_managers()
@@ -470,7 +395,7 @@ def test_k3_packed_forward_matches_one_chunk_forwards(
     assert_gate_mode_matches_adapter(variant, GATE_MODE)
     sp_axis, _, chunk = _placement(mesh_device)
     sp = mesh_device.shape[sp_axis]
-    lengths, forwards = _packed_schedule(chunk)
+    lengths, forwards = packed_forward(chunk)
     num_users = len(lengths)
     num_slots = 2 * num_users
     mesh_device.enable_program_cache()
@@ -495,7 +420,7 @@ def test_k3_packed_forward_matches_one_chunk_forwards(
                 num_users=num_slots,
                 max_seq_len=N_CHUNKS * chunk,
             )
-        ids = _token_ids(config, num_users, max(lengths))
+        ids = token_ids(config, num_users, max(lengths))
         ids_by_slot = {s: ids[s % num_users] for s in range(num_slots)}
         empty = PrefillChunk(0, 0, 0)
 
@@ -505,7 +430,7 @@ def test_k3_packed_forward_matches_one_chunk_forwards(
             hidden = _run_forward(model, kvpe, mesh_device, chunks, ids_by_slot)
             for k, c in enumerate(chunks):
                 if not c.is_empty:
-                    packed[(c.slot_id, c.actual_start)] = _chunk_real_rows(hidden, k, FORWARD_CHUNKS, c, sp, chunk)
+                    packed[(c.slot_id, c.actual_start)] = chunk_real_rows(hidden, k, FORWARD_CHUNKS, c, sp, chunk // sp)
 
         failures = []
         alone = {}  # (slot, actual_start) -> real rows of the chunk alone in a packed forward
@@ -517,7 +442,7 @@ def test_k3_packed_forward_matches_one_chunk_forwards(
                 hidden = _run_forward(
                     model, kvpe, mesh_device, [ref_chunk] + [empty] * (FORWARD_CHUNKS - 1), ids_by_slot
                 )
-                ref = _chunk_real_rows(hidden, 0, FORWARD_CHUNKS, ref_chunk, sp, chunk)
+                ref = chunk_real_rows(hidden, 0, FORWARD_CHUNKS, ref_chunk, sp, chunk // sp)
                 alone[(c.slot_id, c.actual_start)] = ref
                 got = packed[(c.slot_id, c.actual_start)]
                 pcc = _pcc(ref, got)
@@ -560,7 +485,7 @@ def test_k3_packed_forward_matches_one_chunk_forwards(
                 if c.is_empty:
                     continue
                 hidden = _run_forward(single, single_kvpe, mesh_device, [c], ids_by_slot)
-                ref = _chunk_real_rows(hidden, 0, 1, c, sp, chunk)
+                ref = chunk_real_rows(hidden, 0, 1, c, sp, chunk // sp)
                 got = alone[(c.slot_id, c.actual_start)]
                 pcc = _pcc(ref, got)
                 diff = (ref - got).abs().max().item()
@@ -639,7 +564,7 @@ def test_k3_packed_pad_rows_skip_the_moe(
                 num_users=num_slots,
                 max_seq_len=N_CHUNKS * chunk,
             )
-        ids = _token_ids(config, num_users, 2 * chunk)
+        ids = token_ids(config, num_users, 2 * chunk)
         ids_by_slot = {s: ids[s % num_users] for s in range(num_slots)}
         k = KimiK3Config.NUM_EXPERTS_PER_TOKEN
 
@@ -648,7 +573,9 @@ def test_k3_packed_pad_rows_skip_the_moe(
         for f, chunks in enumerate(forwards):
             calls.clear()
             hidden = _run_forward(model, kvpe, mesh_device, chunks, ids_by_slot)
-            outputs.append([_chunk_real_rows(hidden, j, FORWARD_CHUNKS, c, sp, chunk) for j, c in enumerate(chunks)])
+            outputs.append(
+                [chunk_real_rows(hidden, j, FORWARD_CHUNKS, c, sp, chunk // sp) for j, c in enumerate(chunks)]
+            )
             real = sum(c.actual_end - c.actual_start for c in chunks)
             assert calls, "no MoE layer ran"
             for layer, total in enumerate(calls):
@@ -668,7 +595,7 @@ def test_k3_packed_pad_rows_skip_the_moe(
             pad_ids = torch.randint(1, config.vocab_size, (FORWARD_CHUNKS * chunk,), generator=gen)
             hidden = _run_forward(model, kvpe, mesh_device, moved, ids_by_slot, pad_ids)
             for k, c in enumerate(moved):
-                got = _chunk_real_rows(hidden, k, FORWARD_CHUNKS, c, sp, chunk)
+                got = chunk_real_rows(hidden, k, FORWARD_CHUNKS, c, sp, chunk // sp)
                 diff = (outputs[f][k] - got).abs().max().item()
                 logger.info(f"[pad rows] forward {f} {c} output vs zero pads max|diff| {diff:.3e}")
                 if diff != 0:
@@ -705,7 +632,7 @@ def test_k3_packed_traced_matches_eager(
     same chunks on the same model (slots 4..7)."""
     assert_gate_mode_matches_adapter(variant, GATE_MODE)
     sp_axis, tp_axis, chunk = _placement(mesh_device)
-    lengths, forwards = _packed_schedule(chunk)
+    lengths, forwards = packed_forward(chunk)
     num_users = len(lengths)
     num_slots = 2 * num_users
     seq_cache = N_CHUNKS * chunk
@@ -759,33 +686,15 @@ def test_k3_packed_traced_matches_eager(
     )
     # Check only this model's calls. A reused mesh can also hold single-chunk RMSNorm resources.
     ccl = model.layers[0].attn_norm.tt_ccl
-    get_resources = ccl.get_fused_rmsnorm_resources
-    resources_by_rows = {}
-
-    def track_resources(x, *args, **kwargs):
-        pair = get_resources(x, *args, **kwargs)
-        resources_by_rows.setdefault(x.shape[2], set()).add(id(pair))
-        return pair
-
-    monkeypatch.setattr(ccl, "get_fused_rmsnorm_resources", track_resources)
     try:
-        runtime.compile(caches)
-        runtime.capture_trace(caches)
-        assert runtime.capture_new_programs == {1: 0, 2: 0}
-        partial = resources_by_rows[CHUNK_TOKENS_PER_CHIP]
-        assert len(partial) == 2 and partial == resources_by_rows[2 * CHUNK_TOKENS_PER_CHIP]
-        ids = _token_ids(config, num_users, max(lengths))
-
-        def forward_input(chunks, user_of):
-            tokens = []
-            for c in chunks:
-                real = [] if c.is_empty else ids[user_of(c.slot_id)][c.actual_start : c.actual_end].tolist()
-                tokens.append(real + [0] * (chunk - len(real)))
-            return runtime.make_forward_input(tokens, [c.actual_start for c in chunks])
+        with traced_norm_resources(runtime, ccl, CHUNK_TOKENS_PER_CHIP, monkeypatch):
+            runtime.compile(caches)
+            runtime.capture_trace(caches)
+        ids = token_ids(config, num_users, max(lengths))
 
         for f, chunks in enumerate(forwards):
             logger.info(f"[traced] forward {f}: {chunks}")
-            runtime.prefill_forward(forward_input(chunks, lambda s: s), caches, chunks)
+            runtime.prefill_forward(forward_input(runtime, chunks, ids, chunk), caches, chunks)
         ttnn.synchronize_device(mesh_device)
 
         # Eager reference on the same model: an untraced packed forward runs the host-scalar programs.
@@ -793,7 +702,7 @@ def test_k3_packed_traced_matches_eager(
             ref = [
                 c if c.is_empty else PrefillChunk(c.slot_id + num_users, c.actual_start, c.actual_end) for c in chunks
             ]
-            inp = forward_input(ref, lambda s: s - num_users)
+            inp = forward_input(runtime, ref, ids, chunk)
             model.forward(inp, caches.kvpe, actual_isl=chunk, chunks=ref)
             ttnn.deallocate(inp)
         ttnn.synchronize_device(mesh_device)
@@ -816,18 +725,6 @@ def test_k3_packed_traced_matches_eager(
 
 
 PERF_REPLAYS = int(os.environ.get("K3_PACKED_PERF_REPLAYS", "5"))
-
-
-def _metadata_msg(mesh_device, words):
-    """A one-chunk forward's socket record, ``(slot, start, end)`` uint32 words replicated to every chip."""
-    return ttnn.from_torch(
-        torch.tensor(list(words), dtype=torch.int64).reshape(1, 1, 1, len(words)),
-        device=mesh_device,
-        dtype=ttnn.uint32,
-        layout=ttnn.ROW_MAJOR_LAYOUT,
-        memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
-    )
 
 
 @pytest.mark.skipif(
@@ -888,7 +785,7 @@ def test_k3_packed_forward_perf(
     try:
         runtime.compile(caches)
         runtime.capture_trace(caches)
-        ids = _token_ids(config, forward_chunks, CHUNK)
+        ids = token_ids(config, forward_chunks, CHUNK)
         chunks = [PrefillChunk(slot, 0, CHUNK) for slot in range(forward_chunks)]
         tokens = [ids[slot][:CHUNK].tolist() for slot in range(forward_chunks)]
         times = []
@@ -901,7 +798,7 @@ def test_k3_packed_forward_perf(
                 else runtime.make_chunk_input(tokens[0])
             )
             # A traced one-chunk forward reads its (slot, start, end) from the socket record on device.
-            msg = None if packed else _metadata_msg(mesh_device, (0, 0, CHUNK))
+            msg = None if packed else metadata_msg(mesh_device, (0, 0, CHUNK))
             ttnn.synchronize_device(mesh_device)
             t0 = time.perf_counter()
             if packed:
@@ -1084,20 +981,16 @@ def test_k3_packed_pipeline_matches_one_rank(
     first and is released before the ranks are built, so the mesh never holds both. Traced: the ranks replay their
     captures into slots 0..3 against the same two ranks' models run eagerly into slots 4..7, at TRACED_PCC."""
     assert_gate_mode_matches_adapter(variant, GATE_MODE)
-    lengths, forwards = _packed_schedule()
+    lengths, forwards = packed_forward(CHUNK)
     num_users = len(lengths)
     num_slots = num_users * (2 if traced else 1)
     config = _config(config_only)
     cache_path = _cache_path(mesh_device, weight_cache_path, PIPELINE_LAYERS)
     mesh_device.enable_program_cache()
-    ids = _token_ids(config, num_users, max(lengths))
+    ids = token_ids(config, num_users, max(lengths))
 
     def tokens(runtime, chunks):
-        toks = []
-        for c in chunks:
-            real = [] if c.is_empty else ids[c.slot_id % num_users][c.actual_start : c.actual_end].tolist()
-            toks.append(real + [0] * (CHUNK - len(real)))
-        return runtime.make_forward_input(toks, [c.actual_start for c in chunks])
+        return forward_input(runtime, chunks, ids, CHUNK)
 
     runtime_cls = _PlainK3Runtime if residual == "plain" else TtKimiK3Runtime
 

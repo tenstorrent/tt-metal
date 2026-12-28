@@ -498,7 +498,7 @@ def _checkpoint_forward(mesh, moe, layer, inputs, *, measure, serving):
     check_routed_traffic(layout)
     meta, kwargs, order = None, {}, slice(None)
     if width == 4:
-        from models.demos.deepseek_v3_d_p.tests.kimi_k3.test_k3_prefill_multiuser import _metadata_msg
+        from models.demos.deepseek_v3_d_p.tests.prefill_cases.execution import metadata_msg
 
         starts = [start for start, *_ in inputs]
         assert starts == [0, chunk, 2 * chunk, 53760]
@@ -506,7 +506,7 @@ def _checkpoint_forward(mesh, moe, layer, inputs, *, measure, serving):
         order = torch.tensor(
             pack_forward_tokens([list(range(i * chunk, (i + 1) * chunk)) for i in range(4)], starts, 4)
         )
-        meta = _metadata_msg(mesh, forward_metadata_words(chunks, 4))
+        meta = metadata_msg(mesh, forward_metadata_words(chunks, 4))
         kwargs = moe_forward_kwargs(chunks, meta)
 
     def upload(key):

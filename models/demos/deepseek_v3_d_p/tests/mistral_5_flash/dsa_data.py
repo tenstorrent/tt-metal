@@ -102,7 +102,7 @@ class FlashInputs:
 def prefixes(mesh, request, i, starts, *, source=None, crossover=False):
     """Advance one cache per layer and input source. Only prefix writes run between probes."""
     from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.model import NemoChonkReference
-    from models.demos.deepseek_v3_d_p.tests.kimi_k3.test_k3_prefill_multiuser import _metadata_msg
+    from models.demos.deepseek_v3_d_p.tests.prefill_cases.execution import metadata_msg
     from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import LAYERS_PER_STAGE, FlashStage
     from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
 
@@ -122,7 +122,7 @@ def prefixes(mesh, request, i, starts, *, source=None, crossover=False):
     request.addfinalizer(lambda: setattr(att._dispatch, "full_layers_dispatch", False))
     for pos, x in prefix_steps(att, cache, slot, starts, source):
         words = (slot, pos, pos + layout.chunk)
-        metadata = tuple(_metadata_msg(mesh, (w,)) for w in words), _metadata_msg(mesh, words)
+        metadata = tuple(metadata_msg(mesh, (w,)) for w in words), metadata_msg(mesh, words)
         step = partial(att, x, cache, slot=0, start=0, end=layout.chunk, device_chunk=metadata)
         yield att, source, cache, slot, x, step
 

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 
-"""Compare traced and eager KV bytes across Mistral Large 4 pipeline stages with real weights."""
+"""Compare traced and eager activations and cache state on the two-stage Mistral profiles."""
 
 import gc
 import time
@@ -13,23 +13,8 @@ from loguru import logger
 import ttnn
 from models.common.utility_functions import is_blackhole
 from models.demos.common.prefill.adapter import PrefillRunParams, get_adapter
-
-
-def _packed_metadata_msg(mesh_device, slot_id: int, actual_start: int, actual_end: int) -> ttnn.Tensor:
-    """The packed [1,1,1,3] uint32 record the traced path reads on-device.
-
-    In serving this comes off the H2D socket; prefill_chunk only copies it into its own persistent
-    buffer, so any tensor of this shape works and the test needs no socket. Words are
-    (slot_id, actual_start, actual_end).
-    """
-    return ttnn.from_torch(
-        torch.tensor([slot_id, actual_start, actual_end], dtype=torch.int64).reshape(1, 1, 1, 3),
-        device=mesh_device,
-        dtype=ttnn.uint32,
-        layout=ttnn.ROW_MAJOR_LAYOUT,
-        memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
-    )
+from models.demos.deepseek_v3_d_p.tests.prefill_cases import mistral_5_flash, mistral_large_4
+from models.demos.deepseek_v3_d_p.tests.prefill_cases.execution import metadata_msg
 
 
 def _build(mesh_device, hf_config, weight_cache_path, num_layers, num_links, use_trace, model, **stage):
@@ -91,7 +76,6 @@ ML4_TRACED_SLOTS = (1, 2)
 ML4_EAGER_SLOTS = (3, 4)
 ML4_NUM_USERS = 5
 ML4_TRACE_REGION_SIZE = 256 * 1024 * 1024  # the runner's PREFILL_TRACE_REGION_SIZE default
-ML4_STAGES = {"L0-3": (0, 4), "L35-39": (35, 5)}
 
 
 def _ml4_device_params():
@@ -166,7 +150,7 @@ def _ml4_run_stage(mesh_device, hf_config, cache_path, first: int, n: int, chunk
             outputs[slot] = []
             for c, make_input in enumerate(chunk_inputs):
                 start, end, _ = ML4_CHUNKS[c]
-                msg = _packed_metadata_msg(mesh_device, slot, start, end)
+                msg = metadata_msg(mesh_device, (slot, start, end))
                 out = runtime.prefill_chunk(
                     make_input(runtime),
                     caches,
@@ -228,42 +212,30 @@ def _ml4_run_stage(mesh_device, hf_config, cache_path, first: int, n: int, chunk
     return {"outputs": outputs, "kvpe": kvpe, "index": index}
 
 
-def _ml4_check_stage(first: int, n: int, result: dict, mesh_device) -> list[str]:
+def _ml4_check_stage(first, n, result, mesh_device, check):
     """Bitwise: every compared slot against the first traced one (the other replay, both eager passes), per layer of
     each cache and per chunk of each output."""
     ref = ML4_TRACED_SLOTS[0]
-    failures = []
     for name in ("kvpe", "index"):
         slots = result[name]
         if slots is None:
             continue
         for layer in range(slots[ref].shape[0]):
             want = _ml4_layer_slot(slots[ref], layer)
-            if not want.any():
-                failures.append(f"L{first}+{layer} {name}: traced slot {ref} is empty")
+            assert want.any(), f"L{first}+{layer} {name}: traced slot {ref} is empty"
             for slot in (*ML4_TRACED_SLOTS[1:], *ML4_EAGER_SLOTS):
                 got = _ml4_layer_slot(slots[slot], layer)
-                if not torch.equal(got, want):
-                    failures.append(
-                        f"L{first}+{layer} {name}: slot {slot} differs from traced slot {ref} in "
-                        f"{(got != want).sum().item()} of {want.numel()} bytes"
-                    )
+                check(f"L{first}+{layer} {name} slots {ref}/{slot}", want, got)
     outputs = result["outputs"]
     for c, want_chunk in enumerate(outputs[ref]):
         for key, want_t in want_chunk.items():
             want = _ml4_bytes(want_t, mesh_device)
             if key == "activation":
                 host = ttnn.to_torch(want_t, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=0)).float()
-                if not torch.isfinite(host).all() or not host.any():
-                    failures.append(f"L{first}-{first + n - 1} chunk {c}: traced activation is not finite or is zero")
+                assert torch.isfinite(host).all() and host.any(), f"Invalid traced activation in chunk {c}"
             for slot in (*ML4_TRACED_SLOTS[1:], *ML4_EAGER_SLOTS):
                 got = _ml4_bytes(outputs[slot][c][key], mesh_device)
-                if not torch.equal(got, want):
-                    failures.append(
-                        f"L{first}-{first + n - 1} chunk {c} {key}: slot {slot} differs from traced slot {ref} in "
-                        f"{(got != want).sum().item()} of {want.numel()} bytes"
-                    )
-    return failures
+                check(f"L{first}-{first+n-1} chunk {c} {key} slots {ref}/{slot}", want, got)
 
 
 ML4_MESH = pytest.mark.parametrize(
@@ -329,7 +301,7 @@ def test_ml4_ssmax_traced_positions(mesh_device, device_params, monkeypatch):
             (MAX_SEQ_LEN - 32, MAX_SEQ_LEN),
             (0, 1),
         ]:
-            msg = _packed_metadata_msg(mesh_device, 1, start, end)
+            msg = metadata_msg(mesh_device, (1, start, end))
             out = runtime.prefill_chunk(
                 runtime.make_chunk_input([0] * ML4_CHUNK), caches, 1, start, end, metadata_msg=msg
             )
@@ -341,31 +313,25 @@ def test_ml4_ssmax_traced_positions(mesh_device, device_params, monkeypatch):
         runtime.release_trace()
 
 
-@ML4_MESH
-@pytest.mark.parametrize("stages", list(ML4_STAGES), ids=list(ML4_STAGES))
-@pytest.mark.skipif(not is_blackhole(), reason="Mistral Large 4 targets Blackhole 4x4 stages")
-@pytest.mark.timeout(1200)
-def test_ml4_prefill_chunk_traced_matches_eager(monkeypatch, mesh_device, device_params, stages, ml4_prepared_cache):
-    """Mistral Large 4 stages with real weights: traced prefill_chunk replays == eager, and each twice == itself, byte
-    for byte, across a fresh request and a partial continuation using the vLLM trace's tokens."""
+def _ml4_replay(mesh_device, request, stage, check):
+    """Repeat the five trace chunks twice in both modes, including a rotated partial continuation."""
     import json
 
     from models.demos.common.prefill.chunk_layout import rotated_chunk_positions
     from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import mistral_large_4_hf_config
-    from models.demos.deepseek_v3_d_p.tests.ml4_trace import MOCK, TRACE_DIR, rows_to_mesh, trace_reader
+    from models.demos.deepseek_v3_d_p.tests.ml4_trace import TRACE_DIR, rows_to_mesh, trace_reader
     from models.demos.deepseek_v3_d_p.tt.runners import mistral_large_4_weights as W
     from models.demos.deepseek_v3_d_p.tt.runners.adapters import mistral_large_4
     from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat
 
-    if MOCK:
-        pytest.skip("device test")
+    monkeypatch = request.getfixturevalue("monkeypatch")
     # Short stages of the model's layers: check_binding admits only the model's two stages.
     monkeypatch.setattr(mistral_large_4, "is_galaxy_stage", lambda first, count, model_layers: True)
     if not (TRACE_DIR / "metadata.json").is_file():
         pytest.skip(f"no golden trace at {TRACE_DIR}")
     hf_config = mistral_large_4_hf_config(max_seq=ML4_MAX_SEQ_LEN)
-    cache = ml4_prepared_cache
-    first, n = ML4_STAGES[stages]
+    cache = request.getfixturevalue("ml4_prepared_cache")
+    first, n = stage
     for layer in range(first, first + n):
         if not W.layer_cache_complete(cache, layer, mesh_device, hf_config):
             pytest.skip(f"layer {layer} is not in the weight cache {cache}")
@@ -396,5 +362,29 @@ def test_ml4_prefill_chunk_traced_matches_eager(monkeypatch, mesh_device, device
         formats.append(MlaKvCacheFormat.BF16_RM)  # prefix reuse in the serving report
     for cache_format in formats:
         result = _ml4_run_stage(mesh_device, hf_config, cache, first, n, chunk_inputs, cache_format)
-        failures = _ml4_check_stage(first, n, result, mesh_device)
-        assert not failures, f"{cache_format}: {len(failures)} mismatch(es):\n" + "\n".join(failures)
+        _ml4_check_stage(first, n, result, mesh_device, check)
+
+
+@pytest.mark.parametrize(
+    "mesh_device,device_params,replay,scenario",
+    [*mistral_large_4.trace_cases(_ml4_replay), *mistral_5_flash.trace_cases()],
+    indirect=["mesh_device", "device_params"],
+)
+@pytest.mark.skipif(not is_blackhole(), reason="Blackhole 4x4 stage traces")
+def test_traced_matches_eager(mesh_device, device_params, request, replay, scenario):
+    """Require exact equality on each live output and every corresponding state tensor."""
+    count = 0
+    failures = []
+
+    def check(label, expected, actual):
+        nonlocal count
+        count += 1
+        try:
+            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        except AssertionError as error:
+            failures.append(f"{label} {error}")
+
+    replay(mesh_device, request, scenario, check)
+    assert count, "No controls were compared"
+    logger.info("{} compared {} activations and state records", request.node.name, count)
+    assert not failures, "\n".join(failures)

@@ -251,6 +251,12 @@ class _Run:
     F: int = 1
     shared_tt: Optional[object] = None
 
+    def prefix_inputs(self, rows):
+        def prefix(x):
+            return ttnn.slice(x, (0, 0, 0, 0), (1, 1, rows, x.shape[-1]))
+
+        return prefix(self.x_tt), prefix(self.shared_tt) if self.shared_tt is not None else None
+
     def __call__(self, eager: bool = False):
         """One call through the model adapter (TtMoEBlockFfn) on the case's input, its padding as the model passes it:
         main's one-chunk contract - eager, actual_isl / actual_start (host-written words); else the metadata tuple of
@@ -1271,7 +1277,7 @@ def _check_compact_replay(run, block, mesh_device, chunk, capacity, n, width):
 
     sp = mesh_device.shape[0]
     rows = chunk // sp
-    x = ttnn.slice(run.x_tt, (0, 0, 0, 0), (1, 1, n * rows, run.x_tt.shape[-1]))
+    x, shared = run.prefix_inputs(n * rows)
     first = [(i, 0, chunk) for i in range(n)]
     second = [(n - i, 0, chunk) for i in range(n)]
     first[0] = (0, 0, 705)
@@ -1279,13 +1285,17 @@ def _check_compact_replay(run, block, mesh_device, chunk, capacity, n, width):
     meta = block._meta_tensor(forward_words(first, capacity))
 
     def compact():
-        return run.ffn(x, forward_metadata=meta, forward_chunks=capacity, active_chunks=n, residual_chunks=n)
+        return run.ffn(
+            x, shared_input=shared, forward_metadata=meta, forward_chunks=capacity, active_chunks=n, residual_chunks=n
+        )
 
     def full():
-        return run.ffn(run.x_tt, forward_metadata=meta, forward_chunks=capacity)
+        return run.ffn(run.x_tt, shared_input=run.shared_tt, forward_metadata=meta, forward_chunks=capacity)
 
     def bounded():
-        return run.ffn(run.x_tt, forward_metadata=meta, forward_chunks=capacity, active_chunks=n)
+        return run.ffn(
+            run.x_tt, shared_input=run.shared_tt, forward_metadata=meta, forward_chunks=capacity, active_chunks=n
+        )
 
     def read(out, slots):
         return _to_host(out, mesh_device, slots * chunk, width).reshape(sp, slots, rows, width)
@@ -1324,7 +1334,9 @@ def _check_compact_replay(run, block, mesh_device, chunk, capacity, n, width):
             )
             assert result.ok, "\n".join(result.failures)
             # An independent host record catches two traces both using the original metadata.
-            eager = run.ffn(x, chunks=chunks, forward_chunks=capacity, active_chunks=n, residual_chunks=n)
+            eager = run.ffn(
+                x, shared_input=shared, chunks=chunks, forward_chunks=capacity, active_chunks=n, residual_chunks=n
+            )
             assert torch.equal(got, read(eager, n))
             ttnn.deallocate(eager)
         assert x.is_allocated()
@@ -1335,31 +1347,41 @@ def _check_compact_replay(run, block, mesh_device, chunk, capacity, n, width):
             ttnn.deallocate(out)
         ttnn.deallocate(meta)
         ttnn.deallocate(x)
+        if shared is not None:
+            ttnn.deallocate(shared)
+
+
+@dataclass(frozen=True)
+class _PrefixCase(BlockCase):
+    capacity: int = 4
+    # Expected (active, total) head blocks for two live chunks.
+    pair_head: tuple[int, int] | None = None
 
 
 @_parametrize(
     [
-        BlockCase("kimi_k3_1", "xy4", 8 * 2560),
-        BlockCase("kimi_k3", "4x4", 4 * 2560),
-        BlockCase("glm53", "4x4", 4 * 2560),
-        BlockCase("glm53", "4x4", 3 * 2560),
-        BlockCase("minimax_m3", "2x4", 4 * 1024),
+        _PrefixCase("kimi_k3_1", "xy4", 8 * 2560, capacity=8),
+        _PrefixCase("kimi_k3", "4x4", 4 * 2560, pair_head=(1, 2)),
+        _PrefixCase("mistral_5_flash", "4x4", 4 * 2560, pair_head=(1, 2)),
+        _PrefixCase("glm53", "4x4", 4 * 2560),
+        _PrefixCase("glm53", "4x4", 3 * 2560, capacity=3),
+        _PrefixCase("minimax_m3", "2x4", 4 * 1024),
     ]
 )
 @pytest.mark.skipif(not is_blackhole(), reason="Blackhole only")
 @pytest.mark.timeout(1200)
 def test_moe_block_packed_prefix(case, mesh_device, device_params, monkeypatch):
     """Skip empty blocks for both tails, including whole idle splits at the metadata limit."""
-    chunk = 1024 if case.model == "minimax_m3" else 2560
-    capacity = case.chunk // chunk
+    capacity = case.capacity
+    chunk = case.chunk // capacity
     sp = mesh_device.shape[0]
     run = _setup(case, mesh_device)
     block = run.ffn._block(case.chunk, capacity)
     calls = []
     forward = block._forward
 
-    def count(x, weights, span, split=0):
-        out = forward(x, weights, span, split=split)
+    def count(x, weights, span, split=0, **kwargs):
+        out = forward(x, weights, span, split=split, **kwargs)
         calls.append((split, span["live_chunks"], block.last_head.row_blocks, block.last_head.active_blocks))
         return out
 
@@ -1379,7 +1401,7 @@ def test_moe_block_packed_prefix(case, mesh_device, device_params, monkeypatch):
                 chunks[0] = (0, 0, 705)
             calls.clear()
             # Eager infers the live count from host chunks. Only a trace supplies it explicitly.
-            y = host(run.ffn(run.x_tt, chunks=chunks, forward_chunks=capacity))
+            y = host(run.ffn(run.x_tt, shared_input=run.shared_tt, chunks=chunks, forward_chunks=capacity))
             assert [(split, live) for split, live, _, _ in calls] == [
                 (i // per_split, min(n - i, per_split)) for i in range(0, n, per_split)
             ]
@@ -1388,8 +1410,8 @@ def test_moe_block_packed_prefix(case, mesh_device, device_params, monkeypatch):
             if capacity == 8:
                 assert block.splits == 2
                 assert grouped == (n >= per_split or n == 2)
-            if n == 2 and capacity == 4 and case.model == "kimi_k3":
-                assert (block.last_head.active_blocks, block.last_head.row_blocks) == (1, 2)
+            if n == 2 and case.pair_head is not None:
+                assert (block.last_head.active_blocks, block.last_head.row_blocks) == case.pair_head
             if n == capacity == 4:
                 # The four-chunk production shapes can all reuse grouped full packs.
                 assert block.splits == 1 and block.last_head.row_blocks < capacity
@@ -1401,7 +1423,14 @@ def test_moe_block_packed_prefix(case, mesh_device, device_params, monkeypatch):
                     assert not torch.count_nonzero(routes[active:].to(torch.int64))
             # Force the one-chunk layout for the reference, even for a full pack.
             ref = host(
-                block(run.x_tt, run.ffn._weights(block), chunks=chunks, live_chunks=capacity, allow_grouping=False)
+                block(
+                    run.x_tt,
+                    run.ffn._weights(block),
+                    shared_input=run.shared_tt,
+                    chunks=chunks,
+                    live_chunks=capacity,
+                    allow_grouping=False,
+                )
             )
             assert torch.isfinite(y).all()
             if grouped:
@@ -1416,11 +1445,15 @@ def test_moe_block_packed_prefix(case, mesh_device, device_params, monkeypatch):
 
             if n < capacity:
                 # A compact caller can omit whole splits as well as the unused rows of the final split.
-                x = ttnn.slice(run.x_tt, (0, 0, 0, 0), (1, 1, n * chunk // sp, run.x_tt.shape[-1]))
-                compact = run.ffn(x, chunks=chunks, forward_chunks=capacity, active_chunks=n, residual_chunks=n)
+                x, shared = run.prefix_inputs(n * chunk // sp)
+                compact = run.ffn(
+                    x, shared_input=shared, chunks=chunks, forward_chunks=capacity, active_chunks=n, residual_chunks=n
+                )
                 assert torch.equal(host(compact, n), y[:, :n])
                 assert x.is_allocated()
                 ttnn.deallocate(x)
+                if shared is not None:
+                    ttnn.deallocate(shared)
 
         for n in (max(1, capacity // 2 - 1), capacity // 2 + 1):
             _check_compact_replay(run, block, mesh_device, chunk, capacity, n, MODELS[case.model].cfg.EMB_SIZE)

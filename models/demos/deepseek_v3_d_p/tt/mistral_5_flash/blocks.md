@@ -26,6 +26,7 @@ Select the affected shared case with the same launcher.
 | Three-stream residual read and shortcut | `mistral_5_flash/layers/test_layer.py::test_flash_wide_norm_staging` | `4x4` |
 | Dense FFN rounding and packed prefixes | `pcc/test_ffn.py::test_ffn_packed_prefix_matches_full` | `flash and 4x4` |
 | F1 and F4 MoE layouts | `moe_block/test_moe_block_models.py::test_head_plan_weight_traffic` | `mistral_5_flash and 4x4` |
+| Grouped and chunk-aligned MoE heads, including compact replay | `moe_block/test_moe_block_models.py::test_moe_block_packed_prefix` | `mistral_5_flash and 4x4` |
 | F1/F4 switching and shared expert lanes | `moe_block/test_moe_block_models.py::test_moe_block_chunk_switch` | `mistral_5_flash and 4x4` |
 
 For recorded layers, run `test_prefill_block_chunked.py::test_layer_vs_trace` with
@@ -39,13 +40,18 @@ the projection and exported state with the serial reference before replaying
 the same inputs on the production L1 placement. For the isolated scan run
 `tests/ttnn/integration_tests/kda/test_prepare_chunk_recurrence.py -k multi_update`.
 
-For dispatch and trace ownership use `$pkg/tests/mistral_5_flash/layers/test_trace.py`.
-On top, `test_f1_tail_dispatch` reuses its 1M-token history for both transports,
-the rotated boundary, short tails and slot recycling. On bottom, `test_packed_trace`
-mixes a new user with three lanes that span the switch.
+For a quick checkpoint-free check, run `mistral_5_flash/layers/test_layer.py::test_interleaved_split_stage`.
+It compares serial users on two dense GDP layers with interleaved users across a three-plane boundary.
+For exact replay, run `test_prefill_chunk_traced_vs_eager.py::test_traced_matches_eager -k mistral_5_flash`.
+F1 covers slot reuse. F4 mixes a new user with three lanes that span the dispatch switch.
+In `mistral_5_flash/layers/test_trace.py`, `test_f1_tail_dispatch` reuses a 1M-token history for
+both transports, the rotated boundary, short tails and slot recycling.
 For the rank-zero packed tail, point `M5_REAL_REPLAY` at a recording of four or
-more full chunks and select `test_packed_tail`. It compares all 59 output and state
-digests at every live width before timing the prefix.
+more full chunks and select `test_packed_tail`. Both the full fallback and the shorter replay
+must match all 59 output and state digests of a full-loop control with the same MoE grouping.
+At one or three live chunks the shorter replay cannot group pairs, so BF16 accumulation
+order differs. The shared MoE prefix test compares those groupings with PCC ≥ 0.999
+and NRMSE ≤ 0.01. Timings use the unmodified production traces.
 Use the same selector for a failed case and reuse its input records. Reserve
 the full [local checks](README.md#local-checks) for qualification.
 

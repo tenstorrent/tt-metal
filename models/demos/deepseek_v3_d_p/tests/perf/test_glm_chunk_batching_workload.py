@@ -38,6 +38,7 @@ from models.demos.common.prefill.prefill_chunk import PrefillChunk
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_xy_device_params
 from models.demos.deepseek_v3_d_p.tests.glm_synthetic_weights import glm_random_transformer_state_dict
+from models.demos.deepseek_v3_d_p.tests.prefill_cases.execution import metadata_msg
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import full_indexer_rank
 from models.demos.deepseek_v3_d_p.tt.mla.utils import blockcyclic_positions
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeMode
@@ -88,17 +89,6 @@ _MESHES = {
 
 def _kv_path(mesh_shape, chunk, forward_chunks):
     return os.path.join(KV_DIR, f"{mesh_shape[0]}x{mesh_shape[1]}-c{chunk}-f{forward_chunks}.pt")
-
-
-def _metadata_msg(mesh_device, words):
-    return ttnn.from_torch(
-        torch.tensor(list(words), dtype=torch.int64).reshape(1, 1, 1, len(words)),
-        device=mesh_device,
-        dtype=ttnn.uint32,
-        layout=ttnn.ROW_MAJOR_LAYOUT,
-        memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
-    )
 
 
 def _chunks(start, length, chunk, slot):
@@ -220,7 +210,7 @@ def test_glm_chunk_batching_workload(
             tokens.append(real + [0] * (chunk - len(real)))
         if forward_chunks == 1:
             c = chunks[0]
-            msg = _metadata_msg(mesh_device, (c.slot_id, c.actual_start, c.actual_end))
+            msg = metadata_msg(mesh_device, (c.slot_id, c.actual_start, c.actual_end))
             runtime.prefill_chunk(
                 runtime.make_chunk_input(tokens[0]),
                 caches,

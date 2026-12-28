@@ -5,6 +5,8 @@
 
 from types import SimpleNamespace
 
+from models.demos.deepseek_v3_d_p.tests.prefill_cases.execution import packed_schedule
+
 INDEXED = False
 TABLE_LAYERS = 8
 
@@ -45,3 +47,9 @@ def hybrid_cache(mesh_device, adapter, params):
     return SimpleNamespace(
         caches=caches, layers=range(params.num_layers), token_layers=[3, 7], write_state=write_state, publish=publish
     )
+
+
+def packed_forward(chunk):
+    """F2 alternates independent users, same-slot continuations and an empty tail."""
+    lengths = [3 * chunk, chunk + 704, 896, 2 * chunk]
+    return packed_schedule(chunk, 2, lengths, ((0, 1), (0,), (3, 3), (2, 0), (1,)))
