@@ -4,12 +4,12 @@
 
 import pytest
 import torch
+from transformers.models.segformer.modeling_segformer import SegformerDepthWiseConv
 from ttnn.model_preprocessing import preprocess_model_parameters
 
 import ttnn
 from models.demos.utils.common_demo_utils import get_mesh_mappers
 from models.demos.vision.segmentation.segformer.common import load_torch_model
-from models.demos.vision.segmentation.segformer.reference.segformer_dwconv import SegformerDWConv
 from models.demos.vision.segmentation.segformer.tt.common import activation_memory_config
 from models.demos.vision.segmentation.segformer.tt.ttnn_segformer_dwconv import TtSegformerDWConv
 from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
@@ -21,7 +21,7 @@ def create_custom_mesh_preprocessor(mesh_mapper=None):
 
     def custom_preprocessor(model, name, mesh_mapper=None):
         parameters = {}
-        if isinstance(model, SegformerDWConv):
+        if isinstance(model, SegformerDepthWiseConv):
             parameters["dwconv"] = {}
             parameters["dwconv"]["weight"] = ttnn.from_torch(
                 model.dwconv.weight, dtype=ttnn.bfloat16, mesh_mapper=mesh_mapper
@@ -61,11 +61,10 @@ def test_segformer_dw_conv(
         layout=ttnn.TILE_LAYOUT,
     )
 
-    reference_model = SegformerDWConv(dim=dim)
-    target_prefix = f"encoder.block.{block_i}.{dwconv_i}.mlp.dwconv."
-    reference_model = load_torch_model(
-        reference_model, target_prefix, module="semantic_sub", model_location_generator=model_location_generator
+    torch_model = load_torch_model(
+        module="semantic_sub", model_location_generator=model_location_generator, full_depth=True
     )
+    reference_model = torch_model.segformer.stages[block_i].blocks[dwconv_i].mlp.dwconv
 
     torch_output = reference_model(torch_input_tensor, height, width)
     _, weights_mesh_mapper, _ = get_mesh_mappers(device)

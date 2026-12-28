@@ -378,19 +378,10 @@ def test_vgg_unet(device, model_type, use_pretrained_weight, res, model_location
 
 
 def run_segformer_eval(device, model_location_generator, model_type, res, device_batch_size):
-    from models.demos.vision.segmentation.segformer.common import load_config, load_torch_model
-    from models.demos.vision.segmentation.segformer.reference.segformer_for_semantic_segmentation import (
-        SegformerForSemanticSegmentationReference,
-    )
+    from models.demos.vision.segmentation.segformer.common import load_torch_model
     from models.demos.vision.segmentation.segformer.runner.performant_runner import SegformerTrace2CQ
 
-    config = load_config("configs/segformer_semantic_config.json")
-    reference_model = SegformerForSemanticSegmentationReference(config)
-    target_prefix = f""
-    reference_model = load_torch_model(
-        reference_model, target_prefix, module="semantic_sub", model_location_generator=model_location_generator
-    )
-    reference_model.eval()
+    reference_model = load_torch_model(module="semantic_sub", model_location_generator=model_location_generator)
     batch_size = device_batch_size * device.get_num_devices()
     segformer_trace_2cq = SegformerTrace2CQ()
     segformer_trace_2cq.initialize_segformer_trace_2cqs_inference(

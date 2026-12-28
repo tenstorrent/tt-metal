@@ -4,14 +4,12 @@
 
 import pytest
 import torch
+from transformers.models.segformer.modeling_segformer import SegformerOverlapPatchEmbeddings
 from ttnn.model_preprocessing import preprocess_model_parameters
 
 import ttnn
 from models.demos.utils.common_demo_utils import get_mesh_mappers
 from models.demos.vision.segmentation.segformer.common import load_torch_model
-from models.demos.vision.segmentation.segformer.reference.segformer_overlap_patch_embeddings import (
-    SegformerOverlapPatchEmbeddings,
-)
 from models.demos.vision.segmentation.segformer.tt.common import (
     activation_memory_config,
     preprocess_layernorm_parameter,
@@ -74,13 +72,8 @@ def test_segformer_overlap_patch_embeddings(
 ):
     torch_input_tensor = torch.randn(batch_size, num_channels, height, width)
 
-    reference_model = SegformerOverlapPatchEmbeddings(
-        patch_size=patch_size, stride=stride, num_channels=num_channels, hidden_size=hidden_size
-    )
-    target_prefix = f"encoder.patch_embeddings.{patch_emb_i}"
-    reference_model = load_torch_model(
-        reference_model, target_prefix, module="semantic_sub", model_location_generator=model_location_generator
-    )
+    torch_model = load_torch_model(module="semantic_sub", model_location_generator=model_location_generator)
+    reference_model = torch_model.segformer.stages[patch_emb_i].patch_embeddings
 
     torch_output = reference_model(torch_input_tensor)
     _, weights_mesh_mapper, _ = get_mesh_mappers(device)

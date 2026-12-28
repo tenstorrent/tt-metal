@@ -10,10 +10,7 @@ from ttnn.model_preprocessing import preprocess_model_parameters
 
 import ttnn
 from models.demos.utils.common_demo_utils import get_batch, get_data_loader, get_mesh_mappers, load_imagenet_dataset
-from models.demos.vision.segmentation.segformer.common import load_config, load_torch_model
-from models.demos.vision.segmentation.segformer.reference.segformer_for_image_classification import (
-    SegformerForImageClassificationReference,
-)
+from models.demos.vision.segmentation.segformer.common import load_torch_model
 from models.demos.vision.segmentation.segformer.tests.pcc.test_segformer_for_image_classification import (
     create_custom_mesh_preprocessor,
 )
@@ -38,11 +35,8 @@ def run_segformer_classification_demo(
     data_loader = get_data_loader(input_loc, batch_size, iterations)
     inputs_mapper, wts_mapper, output_composer = get_mesh_mappers(device)
 
-    config = load_config("configs/segformer_img_classification_config.json")
-    reference_model = SegformerForImageClassificationReference(config)
-    reference_model = load_torch_model(
-        reference_model, f"", module="image_classification", model_location_generator=model_location_generator
-    )
+    reference_model = load_torch_model(module="image_classification", model_location_generator=model_location_generator)
+    config = reference_model.config
     parameters = preprocess_model_parameters(
         initialize_model=lambda: reference_model,
         custom_preprocessor=create_custom_mesh_preprocessor(wts_mapper),

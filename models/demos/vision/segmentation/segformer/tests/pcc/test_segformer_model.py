@@ -4,12 +4,12 @@
 
 import pytest
 import torch
+from transformers.models.segformer.modeling_segformer import SegformerModel
 from ttnn.model_preprocessing import ParameterDict, ParameterList, preprocess_model_parameters
 
 import ttnn
 from models.demos.utils.common_demo_utils import get_mesh_mappers
-from models.demos.vision.segmentation.segformer.common import load_config, load_torch_model
-from models.demos.vision.segmentation.segformer.reference.segformer_model import SegformerModelReference
+from models.demos.vision.segmentation.segformer.common import load_torch_model
 from models.demos.vision.segmentation.segformer.tests.pcc.test_segformer_encoder import (
     create_custom_mesh_preprocessor as create_customer_preprocessor_encoder,
 )
@@ -25,9 +25,9 @@ def create_custom_mesh_preprocessor(mesh_mapper=None):
     def custom_preprocessor(model, name, mesh_mapper=None):
         parameters = {}
         parameters["encoder"] = {}
-        if isinstance(model, SegformerModelReference):
+        if isinstance(model, SegformerModel):
             encoder_prepocessor = create_customer_preprocessor_encoder(mesh_mapper)
-            parameters["encoder"] = encoder_prepocessor(model.encoder, None, None, None)
+            parameters["encoder"] = encoder_prepocessor(model, None, None, None)
 
         return parameters
 
@@ -61,12 +61,9 @@ def move_to_device(object, device):
 def test_segformer_model(batch_size, num_channels, height, width, device, model_location_generator):
     torch_input_tensor = torch.randn(batch_size, num_channels, height, width)
 
-    config = load_config("configs/segformer_semantic_config.json")
-    reference_model = SegformerModelReference(config)
-    target_prefix = f""
-    reference_model = load_torch_model(
-        reference_model, target_prefix, module="semantic_sub", model_location_generator=model_location_generator
-    )
+    torch_model = load_torch_model(module="semantic_sub", model_location_generator=model_location_generator)
+    reference_model = torch_model.segformer
+    config = reference_model.config
 
     torch_output = reference_model(torch_input_tensor)
     _, weights_mesh_mapper, _ = get_mesh_mappers(device)

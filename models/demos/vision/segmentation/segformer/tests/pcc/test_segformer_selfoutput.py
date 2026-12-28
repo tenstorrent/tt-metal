@@ -4,12 +4,12 @@
 
 import pytest
 import torch
+from torch import nn
 from ttnn.model_preprocessing import preprocess_model_parameters
 
 import ttnn
 from models.demos.utils.common_demo_utils import get_mesh_mappers
-from models.demos.vision.segmentation.segformer.common import load_config, load_torch_model
-from models.demos.vision.segmentation.segformer.reference.segformer_selfoutput import SegformerSelfOutput
+from models.demos.vision.segmentation.segformer.common import load_torch_model
 from models.demos.vision.segmentation.segformer.tt.common import (
     activation_memory_config,
     preprocess_linear_bias,
@@ -25,13 +25,14 @@ def create_custom_mesh_preprocessor(mesh_mapper=None):
 
     def custom_preprocessor(model, name, mesh_mapper=None):
         parameters = {}
-        if isinstance(model, SegformerSelfOutput):
+        # The output projection of an attention, its o_proj.
+        if isinstance(model, nn.Linear):
             parameters["dense"] = {}
             parameters["dense"]["weight"] = preprocess_linear_weight(
-                model.dense.weight, dtype=ttnn.bfloat8_b, mesh_mapper=mesh_mapper
+                model.weight, dtype=ttnn.bfloat8_b, mesh_mapper=mesh_mapper
             )
             parameters["dense"]["bias"] = preprocess_linear_bias(
-                model.dense.bias, dtype=ttnn.bfloat8_b, mesh_mapper=mesh_mapper
+                model.bias, dtype=ttnn.bfloat8_b, mesh_mapper=mesh_mapper
             )
 
         return parameters
@@ -65,14 +66,12 @@ def test_segformer_selfoutput(
         layout=ttnn.TILE_LAYOUT,
     )
 
-    config = load_config("configs/segformer_semantic_config.json")
-    reference_model = SegformerSelfOutput(config=config, hidden_size=hidden_size)
-    target_prefix = f"encoder.block.{block_i}.{self_output_i}.attention.output"
-    reference_model = load_torch_model(
-        reference_model, target_prefix, module="semantic_sub", model_location_generator=model_location_generator
+    torch_model = load_torch_model(
+        module="semantic_sub", model_location_generator=model_location_generator, full_depth=True
     )
+    reference_model = torch_model.segformer.stages[block_i].blocks[self_output_i].attention.o_proj
 
-    torch_output = reference_model(torch_input_tensor, None)
+    torch_output = reference_model(torch_input_tensor)
     _, weights_mesh_mapper, _ = get_mesh_mappers(device)
     parameters = preprocess_model_parameters(
         initialize_model=lambda: reference_model,

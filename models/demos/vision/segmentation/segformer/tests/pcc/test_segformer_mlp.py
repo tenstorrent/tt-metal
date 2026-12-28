@@ -4,12 +4,12 @@
 
 import pytest
 import torch
+from transformers.models.segformer.modeling_segformer import SegformerMLP
 from ttnn.model_preprocessing import preprocess_model_parameters
 
 import ttnn
 from models.demos.utils.common_demo_utils import get_mesh_mappers
-from models.demos.vision.segmentation.segformer.common import load_config, load_torch_model
-from models.demos.vision.segmentation.segformer.reference.segformer_mlp import SegformerMLP
+from models.demos.vision.segmentation.segformer.common import load_torch_model
 from models.demos.vision.segmentation.segformer.tt.common import (
     activation_memory_config,
     preprocess_linear_bias,
@@ -71,12 +71,8 @@ def test_segformer_mlp(
         layout=ttnn.TILE_LAYOUT,
     )
 
-    config = load_config("configs/segformer_semantic_config.json")
-    reference_model = SegformerMLP(config, input_dim)
-    target_prefix = f"decode_head.linear_c.{mlp_id}"
-    reference_model = load_torch_model(
-        reference_model, target_prefix, module="semantic_sub", model_location_generator=model_location_generator
-    )
+    torch_model = load_torch_model(module="semantic_sub", model_location_generator=model_location_generator)
+    reference_model = torch_model.decode_head.linear_projections[mlp_id]
 
     torch_output = reference_model(torch_input_tensor)
     _, weights_mesh_mapper, _ = get_mesh_mappers(device)

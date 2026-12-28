@@ -15,10 +15,7 @@ from torch.utils.data import DataLoader, Dataset
 from transformers import AutoImageProcessor
 
 import ttnn
-from models.demos.vision.segmentation.segformer.common import download_and_unzip_dataset, load_config, load_torch_model
-from models.demos.vision.segmentation.segformer.reference.segformer_for_semantic_segmentation import (
-    SegformerForSemanticSegmentationReference,
-)
+from models.demos.vision.segmentation.segformer.common import download_and_unzip_dataset, load_torch_model
 from models.demos.vision.segmentation.segformer.runner.performant_runner import SegformerTrace2CQ
 
 
@@ -56,13 +53,7 @@ def custom_collate_fn(batch):
 
 def run_demo_semantic_segmentation(device, model_location_generator, device_batch_size):
     batch_size = device_batch_size * device.get_num_devices()
-    config = load_config("configs/segformer_semantic_config.json")
-    reference_model = SegformerForSemanticSegmentationReference(config)
-    target_prefix = f""
-    reference_model = load_torch_model(
-        reference_model, target_prefix, module="semantic_sub", model_location_generator=model_location_generator
-    )
-    reference_model.eval()
+    reference_model = load_torch_model(module="semantic_sub", model_location_generator=model_location_generator)
     image_processor = AutoImageProcessor.from_pretrained("nvidia/segformer-b0-finetuned-ade-512-512")
     dataset_path = "segformer-segmentation"
     dataset_name = "validation_data_ade20k"

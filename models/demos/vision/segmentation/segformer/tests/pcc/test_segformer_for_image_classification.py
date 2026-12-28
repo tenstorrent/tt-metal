@@ -4,15 +4,12 @@
 
 import pytest
 from datasets import load_dataset
-from transformers import AutoImageProcessor
+from transformers import AutoImageProcessor, SegformerForImageClassification
 from ttnn.model_preprocessing import preprocess_model_parameters
 
 import ttnn
 from models.demos.utils.common_demo_utils import get_mesh_mappers
-from models.demos.vision.segmentation.segformer.common import load_config, load_torch_model
-from models.demos.vision.segmentation.segformer.reference.segformer_for_image_classification import (
-    SegformerForImageClassificationReference,
-)
+from models.demos.vision.segmentation.segformer.common import load_torch_model
 from models.demos.vision.segmentation.segformer.tests.pcc.test_segformer_model import (
     create_custom_mesh_preprocessor as custom_preprocessor_main_model,
 )
@@ -30,7 +27,7 @@ def create_custom_mesh_preprocessor(mesh_mapper=None, device=None):
 
     def custom_preprocessor(model, name, mesh_mapper=None, device=None):
         parameters = {}
-        if isinstance(model, SegformerForImageClassificationReference):
+        if isinstance(model, SegformerForImageClassification):
             parameters["segformer"] = {}
             custom_preprocessor_main_model_obj = custom_preprocessor_main_model(mesh_mapper)
             parameters["segformer"] = custom_preprocessor_main_model_obj(
@@ -89,11 +86,8 @@ def test_segformer_image_classificaton(device, model_location_generator):
         ttnn_input_tensor = ttnn.pad(ttnn_input_tensor, padded_shape, [0, 0, 0, 0], 0)
     ttnn_input_tensor = ttnn.to_device(ttnn_input_tensor, device=device, memory_config=activation_memory_config(device))
 
-    config = load_config("configs/segformer_img_classification_config.json")
-    reference_model = SegformerForImageClassificationReference(config)
-    reference_model = load_torch_model(
-        reference_model, f"", module="image_classification", model_location_generator=model_location_generator
-    )
+    reference_model = load_torch_model(module="image_classification", model_location_generator=model_location_generator)
+    config = reference_model.config
 
     parameters = preprocess_model_parameters(
         initialize_model=lambda: reference_model,

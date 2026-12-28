@@ -6,12 +6,12 @@ import math
 
 import pytest
 import torch
+from transformers.models.segformer.modeling_segformer import SegformerDecodeHead
 from ttnn.model_preprocessing import preprocess_model_parameters
 
 import ttnn
 from models.demos.utils.common_demo_utils import get_mesh_mappers
-from models.demos.vision.segmentation.segformer.common import load_config, load_torch_model
-from models.demos.vision.segmentation.segformer.reference.segformer_decode_head import SegformerDecodeHead
+from models.demos.vision.segmentation.segformer.common import load_torch_model
 from models.demos.vision.segmentation.segformer.tests.pcc.test_segformer_mlp import (
     create_custom_mesh_preprocessor as create_custom_preprocessor_mlp,
 )
@@ -28,10 +28,10 @@ def create_custom_mesh_preprocessor(mesh_mapper=None):
         parameters = {}
         if isinstance(model, SegformerDecodeHead):
             parameters["linear_c"] = {}
-            for i in range(4):
+            for i in range(len(model.linear_projections)):
                 parameters["linear_c"][i] = {}
                 mlp_preprocess = create_custom_preprocessor_mlp(mesh_mapper=mesh_mapper)
-                parameters["linear_c"][i] = mlp_preprocess(model.linear_c[i], None, None, None)
+                parameters["linear_c"][i] = mlp_preprocess(model.linear_projections[i], None, None, None)
 
             conv_weight, conv_bias = fold_batch_norm2d_into_conv2d(model.linear_fuse, model.batch_norm)
 
@@ -106,12 +106,9 @@ def test_segformer_decode_head(device, model_location_generator):
     torch_input_tensor = (torch_input_tensor_0, torch_input_tensor_1, torch_input_tensor_2, torch_input_tensor_3)
     ttnn_input_tensor = (ttnn_input_tensor_0, ttnn_input_tensor_1, ttnn_input_tensor_2, ttnn_input_tensor_3)
 
-    config = load_config("configs/segformer_semantic_config.json")
-    reference_model = SegformerDecodeHead(config)
-    target_prefix = f"decode_head."
-    reference_model = load_torch_model(
-        reference_model, target_prefix, module="semantic_sub", model_location_generator=model_location_generator
-    )
+    torch_model = load_torch_model(module="semantic_sub", model_location_generator=model_location_generator)
+    reference_model = torch_model.decode_head
+    config = torch_model.config
 
     torch_output = reference_model(torch_input_tensor)
     _, weights_mesh_mapper, _ = get_mesh_mappers(device)

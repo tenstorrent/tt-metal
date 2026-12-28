@@ -4,12 +4,12 @@
 
 import pytest
 import torch
+from transformers.models.segformer.modeling_segformer import SegformerLayer
 from ttnn.model_preprocessing import ParameterDict, ParameterList, preprocess_model_parameters
 
 import ttnn
 from models.demos.utils.common_demo_utils import get_mesh_mappers
-from models.demos.vision.segmentation.segformer.common import load_config, load_torch_model
-from models.demos.vision.segmentation.segformer.reference.segformer_layer import SegformerLayer
+from models.demos.vision.segmentation.segformer.common import load_torch_model
 from models.demos.vision.segmentation.segformer.tests.pcc.test_segformer_attention import (
     create_custom_mesh_preprocessor as create_custom_preprocessor_attention,
 )
@@ -33,10 +33,10 @@ def create_custom_mesh_preprocessor(mesh_mapper=None):
         if isinstance(model, SegformerLayer):
             parameters["layer_norm_1"] = {}
             parameters["layer_norm_1"]["weight"] = preprocess_layernorm_parameter(
-                model.layer_norm_1.weight, dtype=ttnn.bfloat8_b, mesh_mapper=mesh_mapper
+                model.layernorm_before.weight, dtype=ttnn.bfloat8_b, mesh_mapper=mesh_mapper
             )
             parameters["layer_norm_1"]["bias"] = preprocess_layernorm_parameter(
-                model.layer_norm_1.bias, dtype=ttnn.bfloat8_b, mesh_mapper=mesh_mapper
+                model.layernorm_before.bias, dtype=ttnn.bfloat8_b, mesh_mapper=mesh_mapper
             )
 
             attention_preprocess = create_custom_preprocessor_attention(mesh_mapper)
@@ -49,10 +49,10 @@ def create_custom_mesh_preprocessor(mesh_mapper=None):
 
             parameters["layer_norm_2"] = {}
             parameters["layer_norm_2"]["weight"] = preprocess_layernorm_parameter(
-                model.layer_norm_2.weight, dtype=ttnn.bfloat8_b, mesh_mapper=mesh_mapper
+                model.layernorm_after.weight, dtype=ttnn.bfloat8_b, mesh_mapper=mesh_mapper
             )
             parameters["layer_norm_2"]["bias"] = preprocess_layernorm_parameter(
-                model.layer_norm_2.bias, dtype=ttnn.bfloat8_b, mesh_mapper=mesh_mapper
+                model.layernorm_after.bias, dtype=ttnn.bfloat8_b, mesh_mapper=mesh_mapper
             )
         return parameters
 
@@ -114,18 +114,10 @@ def test_segformer_layer(
         layout=ttnn.TILE_LAYOUT,
     )
 
-    config = load_config("configs/segformer_semantic_config.json")
-    reference_model = SegformerLayer(
-        config=config,
-        hidden_size=hidden_size,
-        num_attention_heads=num_attention_heads,
-        sequence_reduction_ratio=sequence_reduction_ratio,
-        mlp_ratio=mlp_ratio,
+    torch_model = load_torch_model(
+        module="semantic_sub", model_location_generator=model_location_generator, full_depth=True
     )
-    target_prefix = f"encoder.block.{block_i}.{segformer_i}."
-    reference_model = load_torch_model(
-        reference_model, target_prefix, module="semantic_sub", model_location_generator=model_location_generator
-    )
+    reference_model = torch_model.segformer.stages[block_i].blocks[segformer_i]
 
     torch_input_tensor = torch.reshape(torch_input_tensor, (batch_size, seq_len, hidden_size))
     torch_output = reference_model(torch_input_tensor, height=height, width=width)
@@ -151,4 +143,4 @@ def test_segformer_layer(
     if len(ttnn_final_output.shape) == 4:
         ttnn_final_output = ttnn_final_output[0]
 
-    assert_with_pcc(torch_output[0], ttnn_final_output, pcc=0.99)
+    assert_with_pcc(torch_output, ttnn_final_output, pcc=0.99)

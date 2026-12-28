@@ -4,12 +4,12 @@
 
 import pytest
 import torch
+from transformers.models.segformer.modeling_segformer import SegformerAttention
 from ttnn.model_preprocessing import preprocess_model_parameters
 
 import ttnn
 from models.demos.utils.common_demo_utils import get_mesh_mappers
-from models.demos.vision.segmentation.segformer.common import load_config, load_torch_model
-from models.demos.vision.segmentation.segformer.reference.segformer_attention import SegformerAttention
+from models.demos.vision.segmentation.segformer.common import load_torch_model
 from models.demos.vision.segmentation.segformer.tests.pcc.test_segformer_efficient_selfattention import (
     create_custom_mesh_preprocessor as create_customer_preprocessor_selfattention,
 )
@@ -30,11 +30,11 @@ def create_custom_mesh_preprocessor(mesh_mapper=None):
         if isinstance(model, SegformerAttention):
             parameters["self"] = {}
             self_attention_prepocessor = create_customer_preprocessor_selfattention(mesh_mapper)
-            parameters["self"] = self_attention_prepocessor(model.self, None, None, None)
+            parameters["self"] = self_attention_prepocessor(model, None, None, None)
 
             parameters["output"] = {}
             self_output_prepocessor = create_customer_preprocessor_selfoutput(mesh_mapper)
-            parameters["output"] = self_output_prepocessor(model.output, None, None, None)
+            parameters["output"] = self_output_prepocessor(model.o_proj, None, None, None)
 
         return parameters
 
@@ -77,19 +77,10 @@ def test_segformer_attention(
         layout=ttnn.TILE_LAYOUT,
     )
 
-    target_prefix = f"segformer.encoder.block.{block_i}.{attention_i}.attention."
-
-    config = load_config("configs/segformer_semantic_config.json")
-    reference_model = SegformerAttention(
-        config,
-        hidden_size=hidden_size,
-        num_attention_heads=num_attention_heads,
-        sequence_reduction_ratio=sequence_reduction_ratio,
+    torch_model = load_torch_model(
+        module="semantic_sub", model_location_generator=model_location_generator, full_depth=True
     )
-
-    reference_model = load_torch_model(
-        reference_model, target_prefix, module="semantic_sub", model_location_generator=model_location_generator
-    )
+    reference_model = torch_model.segformer.stages[block_i].blocks[attention_i].attention
 
     torch_input_tensor = torch.reshape(torch_input_tensor, (batch_size, seq_len, hidden_size))
     output = reference_model(torch_input_tensor, height, width)

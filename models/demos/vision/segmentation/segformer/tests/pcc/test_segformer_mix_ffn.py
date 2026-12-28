@@ -4,12 +4,12 @@
 
 import pytest
 import torch
+from transformers.models.segformer.modeling_segformer import SegformerMixMLP
 from ttnn.model_preprocessing import preprocess_model_parameters
 
 import ttnn
 from models.demos.utils.common_demo_utils import get_mesh_mappers
-from models.demos.vision.segmentation.segformer.common import load_config, load_torch_model
-from models.demos.vision.segmentation.segformer.reference.segformer_mixffn import SegformerMixFFN
+from models.demos.vision.segmentation.segformer.common import load_torch_model
 from models.demos.vision.segmentation.segformer.tests.pcc.test_segformer_dwconv import (
     create_custom_mesh_preprocessor as create_custom_preprocessor_dwconv,
 )
@@ -28,13 +28,13 @@ def create_custom_mesh_preprocessor(mesh_mapper=None):
 
     def custom_preprocessor(model, name, mesh_mapper=None):
         parameters = {}
-        if isinstance(model, SegformerMixFFN):
+        if isinstance(model, SegformerMixMLP):
             parameters["dense1"] = {}
             parameters["dense1"]["weight"] = preprocess_linear_weight(
-                model.dense1.weight, dtype=ttnn.bfloat8_b, mesh_mapper=mesh_mapper
+                model.fc1.weight, dtype=ttnn.bfloat8_b, mesh_mapper=mesh_mapper
             )
             parameters["dense1"]["bias"] = preprocess_linear_bias(
-                model.dense1.bias, dtype=ttnn.bfloat8_b, mesh_mapper=mesh_mapper
+                model.fc1.bias, dtype=ttnn.bfloat8_b, mesh_mapper=mesh_mapper
             )
 
             parameters["dwconv"] = {}
@@ -43,10 +43,10 @@ def create_custom_mesh_preprocessor(mesh_mapper=None):
 
             parameters["dense2"] = {}
             parameters["dense2"]["weight"] = preprocess_linear_weight(
-                model.dense2.weight, dtype=ttnn.bfloat8_b, mesh_mapper=mesh_mapper
+                model.fc2.weight, dtype=ttnn.bfloat8_b, mesh_mapper=mesh_mapper
             )
             parameters["dense2"]["bias"] = preprocess_linear_bias(
-                model.dense2.bias, dtype=ttnn.bfloat8_b, mesh_mapper=mesh_mapper
+                model.fc2.bias, dtype=ttnn.bfloat8_b, mesh_mapper=mesh_mapper
             )
 
         return parameters
@@ -90,14 +90,10 @@ def test_segformer_mix_ffn(
         layout=ttnn.TILE_LAYOUT,
     )
 
-    config = load_config("configs/segformer_semantic_config.json")
-    reference_model = SegformerMixFFN(
-        config=config, in_features=in_features, hidden_features=hidden_features, out_features=out_features
+    torch_model = load_torch_model(
+        module="semantic_sub", model_location_generator=model_location_generator, full_depth=True
     )
-    target_prefix = f"encoder.block.{block_i}.{mixffn_i}.mlp"
-    reference_model = load_torch_model(
-        reference_model, target_prefix, module="semantic_sub", model_location_generator=model_location_generator
-    )
+    reference_model = torch_model.segformer.stages[block_i].blocks[mixffn_i].mlp
 
     torch_output = reference_model(torch_input_tensor, height, width)
     _, weights_mesh_mapper, _ = get_mesh_mappers(device)
