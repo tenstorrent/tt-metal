@@ -1,4 +1,4 @@
-Current item — isolate the layer 10 up projection on the complete prefix | 2026-12-28T09:43:29Z | Next — all 23 verified recurrent states | B1 32768 DRAM 63.42%
+Current item — replace all 23 recurrent states then restore one device state at a time | 2026-12-28T09:50:31Z | Next — layer 10 and progressive cache controls | B1 32768 DRAM 63.42%
 
 ## Release gates
 
@@ -1074,3 +1074,5 @@ c930581f81d, 20261228-093528, 462.13 s (.128 h). Substitute only the named earli
 | 14, 16 and 18 | 336 | .010817 | .053746 | .063346 | 338 | .004845 | .022759 | .038624 |
 
 Replacing this group without correcting its associated KV histories increased p95. Replacing the group and all earlier KV together came closest in this sweep but still missed .020. A single history's apparent effect depends on the other histories present. Check all 23 with no unverified states.
+
+* All 23 FP32 recurrent histories available as of 09:45:19 UTC. Final eight-thread regeneration took 3,106.6 s (.863 h) for layers 13–18 and 6–11 together. Each layer matched every retained FP32 row. Independent early layers 0, 2, 4 also matched. Use the verified directory throughout the leave-one-state-out experiment, including all controls and the final return to the original serving history.
