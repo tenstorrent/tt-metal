@@ -1,4 +1,4 @@
-Current item — measure 16 near-limit requests and prepare Tau3 FP32 replay | 2026-12-28T00:09:07Z | Next — physical context sweep | B1 32768 DRAM 63.02%
+Current item — measure physical speed and floors on the full grid | 2026-12-28T04:22:11Z | Next — reconcile gate evidence | B1 32768 DRAM 63.02%
 
 ## Release gates
 
