@@ -72,54 +72,33 @@ inline constexpr MathFidelity get_effective_math_fidelity() {
  **/
 template <std::uint8_t SET_DEST_DVALID, DstSync DST>
 inline void llk_math_set_dvalid() {
-    static_assert(
-        llk_math_detail::always_false_v<SET_DEST_DVALID, DST>,
-        "llk_math_set_dvalid belongs to the dest-dvalid sync scheme, should not be mixed with semaphores which are "
-        "currently used in tt-metal.");
     _llk_math_set_dvalid_<SET_DEST_DVALID, DST>();
 }
 
 /**
- * All the following functions are added to enable Math <-> Pack synchronization
- * on destination register using semaphores.
+ * @brief Dest availability wait for math (no-op under hardware dest-dvalid).
  *
- * The following functions should be phased out once the dest dvalid scheme is introduced
+ * FPU, SFPU, and UNPACK_TO_DEST instructions hardware-stall on dest_dvalid bit 0 == 0
+ * until the packer releases the target bank.
  */
-// TODO: AM; move from semaphores to a per op programmable dest dvalid scheme, issue #37468
-
-/**
- * @brief Waits until destination register space is available.
- * Blocks on the MATH_PACK semaphore until the packer gets the semaphore.
- *
- * @warning SYNC SCHEME: semaphores. There are two mutually exclusive Dest register synchronization schemes: the
- * dest-dvalid scheme and the semaphore scheme. Never mix them. Currently the semaphore scheme is used in llk and
- * compute APIs.
- */
-inline void llk_math_wait_for_dest_available() { _llk_math_wait_for_dest_available_(); }
-
-/**
- * @brief Signals that the current Dest section is done.
- * Posts MATH_PACK so the packer can proceed. In SyncHalf mode, it also switches this thread to the other section.
- * @tparam EN_32BIT_DEST: Set to true for Dest values with 32 bits in Float32 or Int32 format.
- *
- * @warning SYNC SCHEME: semaphores. There are two mutually exclusive Dest register synchronization schemes: the
- * dest-dvalid scheme and the semaphore scheme. Never mix them. Currently the semaphore scheme is used in llk and
- * compute APIs.
- */
-template <bool EN_32BIT_DEST>
-inline void llk_math_dest_section_done() {
-    _llk_math_dest_section_done_<DST_SYNC_MODE, EN_32BIT_DEST>();
+inline __attribute__((noinline)) void llk_math_wait_for_dest_available() {
+    // Compiler barrier matching the former semaphore wait so GCC does not carry SFPU LREG state across tile_regs_acquire().
+    asm volatile("" ::: "memory");
 }
 
 /**
- * @brief Initializes synchronization between math and pack for Dest.
- * Waits for previous packs to finish, resets the destination base, and initializes MATH_PACK and the loan semaphores.
- *
- * @warning SYNC SCHEME: semaphores. There are two mutually exclusive Dest register synchronization schemes: the
- * dest-dvalid scheme and the semaphore scheme. Never mix them. Currently the semaphore scheme is used in llk and
- * compute APIs.
+ * @brief Signals that the current Dest section is done via hardware dest-dvalid.
+ * @tparam EN_32BIT_DEST: Set to true for Dest values with 32 bits in Float32 or Int32 format.
  */
-inline void llk_math_pack_sync_init() { _llk_math_pack_sync_init_<DST_SYNC_MODE>(); }
+template <bool EN_32BIT_DEST>
+inline void llk_math_dest_section_done() {
+    _llk_math_dest_dvalid_section_done_<DST_SYNC_MODE, EN_32BIT_DEST>();
+}
+
+/**
+ * @brief Initializes hardware dest-dvalid synchronization between math, SFPU, unpack-to-dest, and pack.
+ */
+inline void llk_math_pack_sync_init() { _llk_math_dest_dvalid_sync_init_<DST_SYNC_MODE>(); }
 
 // Math has no per-tile data-format state on Quasar; format reconfig is unpack-only.
 // The wrappers below are intentionally empty no-ops, kept so reconfig_data_format.h

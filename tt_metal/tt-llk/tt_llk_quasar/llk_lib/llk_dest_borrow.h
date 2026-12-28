@@ -79,7 +79,9 @@ inline void _llk_tile_regs_borrow_()
     constexpr auto sem = dest_borrow::semaphore_id<From, To>();
     if constexpr (TRISC_ID == static_cast<std::uint8_t>(From))
     {
-        const auto base = trisc::_get_dest_buffer_base_();
+        const auto base = (To == DstClient::UNPACK)
+                              ? (trisc::_get_dest_buffer_base_() | trisc::_get_dest_borrow_bank_base_())
+                              : trisc::_get_dest_buffer_base_();
         LLK_ASSERT(base == 0 || base == 256 || base == 512, "Invalid lender DST section base");
         mailbox_write(static_cast<ThreadId>(To), base);
         dest_borrow::drain<From>();

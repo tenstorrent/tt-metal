@@ -114,6 +114,8 @@ thread_local std::uint32_t op_info_offset __attribute__((used)) = 0;
 namespace trisc {
 // Dest register offset (0, 256 or 512), kept between kernel calls to keep the dest pointer
 thread_local std::uint16_t dest_register_offset __attribute__((used)) = 0;
+// Software Dest bank base (0, 256, or 512) passed to UNPACK on tile_regs_borrow in dest-dvalid mode.
+thread_local std::uint16_t dest_borrow_bank_offset __attribute__((used)) = 0;
 // Tile-shape index (log2 Dest rows per tile) of the last math init; read on the per-tile Dest addressing path
 // instead of the TILE_SHAPE_IDX GPR. thread_local per TRISC (tt-llk#1678). Declared extern thread_local in
 // ckernel_trisc_common.h.
@@ -126,6 +128,7 @@ namespace pack {
 // Dest bank cleared by the dvalid pack section-done; thread_local per pack TRISC (tt-llk#1678).
 // Declared extern thread_local in cpack_common.h.
 thread_local std::uint32_t clear_dest_bank_id __attribute__((used)) = 0;
+thread_local std::uint32_t pack_dest_dvalid_ctrl_shadow __attribute__((used)) = 0;
 }  // namespace pack
 
 tt_l1_ptr mailboxes_t* const mailboxes = (tt_l1_ptr mailboxes_t*)(MEM_MAILBOX_BASE + MEM_L1_UNCACHED_BASE);

@@ -333,3 +333,56 @@ inline void _llk_pack_dest_init_()
     _reset_dest_register_offset_();
     _set_packer_dest_registers_<PACK_SEL, DST>();
 }
+
+/**
+ * @brief Initialize hardware dest-dvalid synchronization on the pack thread (TRISC2).
+ *
+ * Resets packer Dest offset to bank 0, resets clear_dest_bank_id and PACK client bank bit,
+ * and programs PACK_DEST_DVALID_CTRL (wait bit0==1, toggle bit0).
+ */
+template <std::uint32_t PACK_SEL, DstSync DST>
+inline void _llk_pack_dest_dvalid_init_()
+{
+    _reset_dest_register_offset_();
+    ckernel::pack::_reset_clear_dest_bank_id_();
+    _set_packer_dest_registers_<PACK_SEL, DST>();
+    TTI_CLEARDVALID(0, 0, 0, p_cleardvalid::PACK, 0, 0);
+    constexpr std::uint32_t pack_dvalid_ctrl = mk_dest_dvalid_reg<0b0001, 0b0001, 0b0001>::val;
+    ckernel::pack::pack_dest_dvalid_ctrl_shadow = pack_dvalid_ctrl;
+    auto cfg                                 = reinterpret_cast<std::uint32_t volatile*>(TENSIX_CFG_BASE);
+    cfg[PACK_DEST_DVALID_CTRL_wait_mask_ADDR32] = pack_dvalid_ctrl;
+}
+
+/**
+ * @brief Release the current Dest section on TRISC2 using hardware dest-dvalid.
+ *
+ * Waits for PACK0 completion (and MATH_PACK > 0 to guard pack-less release callers),
+ * clears the bank with ZEROACC, pulses PACK dest-dvalid, and flips clear_dest_bank_id
+ * without any per-section CFG bank-offset write.
+ */
+template <DstSync DST, bool EN_32BIT_DEST>
+inline void _llk_pack_dest_dvalid_metal_section_done_()
+{
+    TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::NOTHING, p_stall::WAIT_SFPU, p_stall::PACK);
+    TTI_SEMWAIT(p_stall::STALL_MATH | p_stall::STALL_SYNC, p_stall::STALL_ON_ZERO, 0, semaphore::t6_sem(semaphore::MATH_PACK));
+    t6_semaphore_get<p_stall::PACK0>(semaphore::MATH_PACK);
+
+    constexpr std::uint32_t ZEROACC_CLR_MODE = (DST == DstSync::SyncHalf) ? p_zeroacc::CLR_HALF : p_zeroacc::CLR_ALL;
+    if constexpr (DST == DstSync::SyncFull)
+    {
+        TTI_ZEROACC(ZEROACC_CLR_MODE, EN_32BIT_DEST, 0, ADDR_MOD_0, 0);
+    }
+    else
+    {
+        TT_ZEROACC(ZEROACC_CLR_MODE, EN_32BIT_DEST, 0, ADDR_MOD_0, ckernel::pack::clear_dest_bank_id);
+    }
+    TTI_CLEARDVALID(0, 0, 0, 0, p_cleardvalid::PACK, 0);
+    if constexpr (DST == DstSync::SyncFull)
+    {
+        TTI_CLEARDVALID(0, 0, 0, p_cleardvalid::PACK, p_cleardvalid::PACK, 0);
+    }
+    else
+    {
+        ckernel::pack::_update_clear_dest_bank_id_();
+    }
+}

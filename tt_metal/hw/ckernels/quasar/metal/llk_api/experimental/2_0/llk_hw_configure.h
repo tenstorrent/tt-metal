@@ -149,7 +149,7 @@ inline void llk_unpack_hw_configure() {
     _llk_unpack_configure_binary_<p_unpacr::UNP_A, p_unpacr::UNP_B>(
         ckernel::experimental::llk_detail::src_format(DESC_A.format, is_fp32_dest_acc_en),
         ckernel::experimental::llk_detail::src_format(DESC_B.format, is_fp32_dest_acc_en));
-    _llk_unpack_dest_init_();
+    _llk_unpack_dest_dvalid_init_();
 }
 #endif
 
@@ -157,7 +157,7 @@ inline void llk_unpack_hw_configure() {
 /** @brief Kernel-wide MATH/PACK Dest semaphores (as the legacy llk_math_pack_sync_init). */
 template <bool is_fp32_dest_acc_en>
 inline void llk_math_pack_sync_init() {
-    _llk_math_pack_sync_init_<DST_SYNC_MODE>();
+    _llk_math_dest_dvalid_sync_init_<DST_SYNC_MODE>();
 }
 
 /**
@@ -189,7 +189,7 @@ inline void llk_pack_hw_configure() {
     _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(
         ckernel::experimental::llk_detail::pack_src_format<OUT_DESC, is_fp32_dest_acc_en>(),
         ckernel::ReluConfig::none());
-    _llk_pack_dest_init_<p_pacr::PACK0, DST_SYNC_MODE>();
+    _llk_pack_dest_dvalid_init_<p_pacr::PACK0, DST_SYNC_MODE>();
     _llk_pack_reduce_mask_clear_();
 }
 #endif

@@ -98,64 +98,30 @@ inline void llk_pack_reconfig_data_format(const std::uint32_t old_output, const 
  **/
 template <DstSync DST, bool EN_32BIT_DEST>
 inline void llk_pack_dest_dvalid_section_done() {
-    static_assert(
-        llk_pack_detail::always_false_v<DST, EN_32BIT_DEST>,
-        "llk_pack_dest_dvalid_section_done belongs to the dest-dvalid sync scheme, should not be mixed with "
-        "semaphores which are currently used in tt-metal.");
     _llk_pack_dest_dvalid_section_done_<DST, EN_32BIT_DEST>();
 }
 
 /**
- * All the following functions are added to enable Math <-> Pack synchronization
- * on the destination register using semaphores.
+ * @brief Wait for math Dest section completion (no-op under hardware dest-dvalid).
  *
- * The following functions should be phased out once the dest dvalid scheme is introduced
+ * PACR hardware-stalls on dest_dvalid bit 0 == 1 until math commits the bank.
  */
-// TODO: AM; move from semaphores to a per op programmable dest dvalid scheme, issue #37468
+inline void llk_packer_wait_for_math_done() {}
 
 /**
- * @brief Waits until math has finished producing data for the current Destination Register section.
- * Blocks on the math–pack semaphore so the packer does not read dest before math has written it.
- *
- * @warning SYNC SCHEME: semaphores. There are two mutually exclusive Dest register synchronization schemes: the
- * dest-dvalid scheme and the semaphore scheme. Never mix them. Currently the semaphore scheme is used in llk and
- * compute APIs.
- */
-inline void llk_packer_wait_for_math_done() { _llk_packer_wait_for_math_done_(); }
-
-/**
- * @brief Releases the current Dest section after the packer has finished reading it.
- * Clears the used Dest banks, then decrements MATH_PACK so math can use the section again. Unpack-to-dest takes the
- * same path: UNPACK writes Dest only under a loan from a section owner, which comes after this release.
- *
+ * @brief Releases the current Dest section via hardware dest-dvalid and zeroes the bank.
  * @tparam EN_32BIT_DEST True if the math destination uses 32 bits per value, false if it uses 16 bits.
- *
- * @warning SYNC SCHEME: semaphores. There are two mutually exclusive Dest register synchronization schemes: the
- * dest-dvalid scheme and the semaphore scheme. Never mix them. Currently the semaphore scheme is used in llk and
- * compute APIs.
  */
 template <bool EN_32BIT_DEST>
 inline void llk_pack_dest_section_done() {
-    _llk_pack_dest_semaphore_section_done_<p_pacr::PACK0, DST_SYNC_MODE, EN_32BIT_DEST>();
+    _llk_pack_dest_dvalid_metal_section_done_<DST_SYNC_MODE, EN_32BIT_DEST>();
 }
 
 /**
- * @brief Reset packer dest-bank parity to bank 0 at program start (pack-side mirror of llk_math_pack_sync_init and of
- * the unpack-side reset in llk_unpack_hw_configure).
- *
- * In both paths PACR addresses DEST via THCON_PACKER0_REG0_SRC_ADDR_OFFSET plus its tile counter, and
- * llk_pack_dest_section_done moves that offset per section in SyncHalf. The bank-0 offset is established here, once per
- * program, and not in the per-op llk_pack_init: op inits may run inside a tile loop, and a reset there would desync
- * pack from unpack.
- *
- * @warning SYNC SCHEME: semaphores. There are two mutually exclusive Dest register synchronization schemes: the
- * dest-dvalid scheme and the semaphore scheme. Never mix them. Currently the semaphore scheme is used in llk and
- * compute APIs.
+ * @brief Reset packer Dest bank parity to bank 0 and enable hardware dest-dvalid at program start.
  */
 inline void llk_pack_dest_init() {
-    // Zeroes the bank offset and writes it to the packer in both sync modes, so a SyncFull program never inherits a
-    // SyncHalf predecessor's bank.
-    _llk_pack_dest_init_<p_pacr::PACK0, DST_SYNC_MODE>();
+    _llk_pack_dest_dvalid_init_<p_pacr::PACK0, DST_SYNC_MODE>();
 }
 
 /**

@@ -42,9 +42,16 @@ union pack_untilize_stride_cfg_u
 // ENV_LLK_INFRA uses a plain static; the metal build defines it in tt_metal/hw/firmware/src/tt-2xx/trisc.cc.
 #ifdef ENV_LLK_INFRA
 static std::uint32_t clear_dest_bank_id = 0;
+static std::uint32_t pack_dest_dvalid_ctrl_shadow = 0;
 #else
 extern thread_local std::uint32_t clear_dest_bank_id;
+extern thread_local std::uint32_t pack_dest_dvalid_ctrl_shadow;
 #endif
+
+inline void _reset_clear_dest_bank_id_()
+{
+    clear_dest_bank_id = 0;
+}
 
 inline void _update_clear_dest_bank_id_()
 {

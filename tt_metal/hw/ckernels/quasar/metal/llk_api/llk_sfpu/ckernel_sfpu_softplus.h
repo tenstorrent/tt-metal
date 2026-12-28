@@ -306,7 +306,7 @@ inline void softplus_init() {
  *       Call that init first, and again after another SFPU init overwrites them.
  */
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = SFPU_ITERATIONS>
-sfpi_inline void calculate_softplus(std::uint32_t beta, std::uint32_t beta_reciprocal, std::uint32_t threshold) {
+inline __attribute__((noinline)) void calculate_softplus(std::uint32_t beta, std::uint32_t beta_reciprocal, std::uint32_t threshold) {
     const float beta_f = Converter::as_float(beta);
     const float beta_reciprocal_f = Converter::as_float(beta_reciprocal);
     const float threshold_f = Converter::as_float(threshold);

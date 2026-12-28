@@ -131,11 +131,21 @@ inline void llk_pack_dummy(const std::uint32_t pack_output) {
     TTI_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_FACE_ROW_SEL, p_pacr::PACK0, 0);
     TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_FACE_ROW_SEL, p_pacr::PACK0, 0);
 
+    // A dummy pack can run with no math section committed (e.g. ordering a status DFB push_back),
+    // so temporarily bypass PACK_DEST_DVALID_CTRL around the no-write PACR_STRIDE and restore it once drained.
+    ckernel::tensix_sync();
+    auto cfg = reinterpret_cast<volatile std::uint32_t*>(TENSIX_CFG_BASE);
+    // PACK_DEST_DVALID_CTRL is write-only on Quasar; restore from the shadow maintained by _llk_pack_dest_dvalid_init_.
+    cfg[PACK_DEST_DVALID_CTRL_wait_mask_ADDR32] = 0;
+
     // Absolute src/dst index 0, no increment, Packer0, ClrDatValid=0 (must not clear DEST valids). Arg 6 is
     // a 5-bit index into the 32-entry bd_table. NO_WRITE suppresses the store but NOT the descriptor
     // fetch: the entry is still read and its tile size validated, so it must be programmed. Use this
     // thread's own pack-partition entry (llk_pack_init, via compute_kernel_hw_startup).
     TT_PACR_STRIDE(0, 0, 0, 0, 0, ckernel::trisc::BFD_ID_PACK0, 0 /*Packer0*/, 0 /*ClrDatValid*/);
+
+    ckernel::tensix_sync();
+    cfg[PACK_DEST_DVALID_CTRL_wait_mask_ADDR32] = ckernel::pack::pack_dest_dvalid_ctrl_shadow;
 
     // Restore pass-through so a later real pack-untilize (PACR_STRIDE) is unaffected.
     cfg_rmw(THCON_PACKER0_REG3_PACK_STRIDE_NO_WRITE_RMW, 0);

@@ -116,6 +116,19 @@ inline void _llk_unpack_dest_init_()
 }
 
 /**
+ * @brief Program UNPACK_TO_DEST dest-dvalid gating for the Metal dest-dvalid sync scheme.
+ *
+ * Waits for dest_dvalid bit 0 == 0 on the addressed bank without toggling dvalid bits or
+ * hardware bank state (bank addressing comes from the borrower's section base).
+ */
+inline void _llk_unpack_dest_dvalid_init_()
+{
+    _reset_dest_register_offset_();
+    auto cfg = reinterpret_cast<std::uint32_t volatile*>(TENSIX_CFG_BASE);
+    cfg[UNPACK_TO_DEST_DVALID_CTRL_wait_mask_ADDR32] = mk_dest_dvalid_reg<0b0001, 0b0000, 0b0000>::val;
+}
+
+/**
  * @brief Move the unpack thread to the other DEST bank after a SyncHalf section.
  *
  * Only this thread's dest_register_offset changes; the placers fold it into the next DEST tile index. No config write

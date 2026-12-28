@@ -287,3 +287,59 @@ inline void _llk_math_dest_section_done_()
         _set_dest_section_base_<TRISC_ID>(base_addr);
     }
 }
+
+/**
+ * @brief Initialize hardware dest-dvalid synchronization on the math thread (TRISC1).
+ *
+ * Programs FPU (wait bit0==0, toggle bit0) and SFPU (wait bit0==0, toggle unused bit1 so
+ * hardware dest_client_bank[SFPU] tracks dest_client_bank[FPU] in lockstep on both TRISC1
+ * and TRISC3), resets dest_dvalid and FPU/SFPU client banks, and keeps SEC1 offset at 0.
+ * MATH_PACK semaphore is also seeded so pack-less tile_regs_release() callers cannot clear
+ * a bank before math commits.
+ */
+template <DstSync DST>
+inline void _llk_math_dest_dvalid_sync_init_()
+{
+    static_assert(DST == DstSync::SyncFull || DST == DstSync::SyncHalf, "Only Dest Sync Half and Full are supported");
+
+    while (semaphore_read(semaphore::MATH_PACK) > 0)
+    {
+    }
+
+    TTI_STALLWAIT(p_stall::STALL_CFG, 0, p_stall::MATH, p_stall::WAIT_SFPU);
+    TTI_CLEARDVALID(0, 0, 0xF, p_cleardvalid::FPU | p_cleardvalid::SFPU, 0, 0);
+
+    auto cfg                                 = reinterpret_cast<std::uint32_t volatile*>(TENSIX_CFG_BASE);
+    cfg[MATH_DEST_DVALID_CTRL_wait_mask_ADDR32] = mk_dest_dvalid_reg<0b0001, 0b0000, 0b0001>::val;
+    cfg[SFPU_DEST_DVALID_CTRL_wait_mask_ADDR32] = mk_dest_dvalid_reg<0b0001, 0b0000, 0b0010>::val;
+
+    _reset_dest_register_offset_();
+    _reset_dest_borrow_bank_offset_();
+    _set_dest_section_base_<TRISC_ID>(0);
+
+    constexpr std::uint32_t num_sem = (DST == DstSync::SyncFull) ? 1 : 2;
+    TTI_SEMINIT(num_sem, 0, 0, p_stall::SEMAPHORE_1);
+}
+
+/**
+ * @brief Commit the current Dest section via hardware dest-dvalid on TRISC1.
+ *
+ * Pulses FPU dest-dvalid (unblocking PACR immediately) and keeps SFPU hardware bank plus
+ * software UNPACK borrow bank parity in lockstep in SyncHalf mode, with zero CFG stalls.
+ */
+template <DstSync DST, bool EN_32BIT_DEST>
+NOINLINE void _llk_math_dest_dvalid_section_done_()
+{
+    TTI_STALLWAIT(p_stall::STALL_MATH, 0, 0, p_stall::WAIT_SFPU);
+    TTI_CLEARDVALID(0, 0, 0, 0, p_cleardvalid::FPU, 0);
+    if constexpr (DST == DstSync::SyncFull)
+    {
+        TTI_CLEARDVALID(0, 0, 0, p_cleardvalid::FPU, p_cleardvalid::FPU, 0);
+    }
+    else
+    {
+        TTI_CLEARDVALID(0, 0, 0, 0, p_cleardvalid::SFPU, 0);
+        _update_dest_borrow_bank_offset_<EN_32BIT_DEST>();
+    }
+    t6_semaphore_post<p_stall::MATH, p_stall::WAIT_SFPU>(semaphore::MATH_PACK);
+}
