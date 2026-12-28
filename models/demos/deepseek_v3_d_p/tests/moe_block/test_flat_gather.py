@@ -67,6 +67,18 @@ def _weights(seed=0):
     return [(r(H, I), r(H, I), r(I, H)) for _ in range(E)]
 
 
+def test_large_face_map(mesh):
+    """48 local M4 experts exceed the int32 element index range. Each source face must occur exactly once."""
+    h, i, experts = 7168, 5120, 48
+    lay = moe_block_utils.flat_routed_expert_plan(mesh, h, i, experts, 384, CHUNK).as_dict()
+    fm = flat_face_map(h, i, experts, lay)
+    ids = torch.cat([fm["w_gu"], fm["w_d"]]).flatten()
+    assert ids.dtype == torch.int32 and ids.min() >= -1
+    counts = torch.bincount(ids[ids >= 0])
+    assert counts.numel() == 3 * experts * (h // 16) * (i // 16)
+    assert (counts == 1).all()
+
+
 def test_flat_gather_layout(mesh):
     lay = _lay(mesh)
     fm = flat_face_map(H, I, E, lay)
