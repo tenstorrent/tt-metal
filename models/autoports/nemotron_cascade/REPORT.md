@@ -1,18 +1,16 @@
-Current item — reconcile per-build release gate evidence | 2026-12-28T05:18:32Z | Next — resolve remaining deficits | B1 32768 DRAM 63.42%
+Current item — diagnose maximum-context p95 and replay anomalous Tau3 responses | 2026-12-28T05:19:38Z | Next — isolate long-context state errors | B1 32768 DRAM 63.42%
 
 ## Release gates
 
-Qualification in progress on 6b99aafd2d2. Results from earlier commits are development evidence only. No release actions taken.
-
 | Gate | Needed | Measured | Status | Commit |
-|---|---|---|---|---|
-| API parameter suite | 22/22 | 22/22, 388.93 s | Met | 6b99aafd2d2 |
-| DRAM, B1 at 32768 | ≥50% | 63.42% real prefix, 5.7890 ms | Met in sweep | 6b99aafd2d2 |
-| Served decode, 128 in / 128 out, 1 user | ≥174 tokens/s | 190.015 tokens/s | Met in sweep | 6b99aafd2d2 |
-| Served first token, same point | ≤56 ms | 48.92882 ms | Met in sweep | 6b99aafd2d2 |
-| GPQA Diamond | ≥159/198 | 161/198, 81.31% | Met | 6b99aafd2d2 |
-| SWE-bench Pro V1 | ≥13/30 | 14/30, 46.67% audited | Met | 6b99aafd2d2 |
-| Terminal-Bench 2.1 | ≥3/10 | 5/10, 50% | Met | 6b99aafd2d2 |
+|---|---:|---:|---:|---:|
+| API parameter tests | 22/22 | 22/22 | Met | 6b99aafd2d2 |
+| DRAM B1 at 32768 | ≥50% | 63.419% | Met | 6b99aafd2d2 |
+| 128/128 single-user decode | ≥174 tokens/s | 190.015 tokens/s | Met | 6b99aafd2d2 |
+| 128/128 first token | ≤56 ms | 48.929 ms | Met | 6b99aafd2d2 |
+| GPQA Diamond | ≥159/198 | 161/198 | Met | 6b99aafd2d2 |
+| SWE-bench Pro V1 | ≥13/30 | 14/30 | Met | 6b99aafd2d2 |
+| Terminal-Bench 2.1 | ≥3/10 | 5/10 | Met | 6b99aafd2d2 |
 
 Tau3 is report-only, 20 tasks. The pinned lists and sampling setup are in [evals](evals/README.md). Model card references and the 60-hour budget are in [run_spec.json](run_spec.json). The shipping limits call for 16 users, at least 131072 positions per request, shared cache of at least 1048576 positions, and service up to 1048576 where accuracy holds. At 6b99aafd2d2 the 32768 comparison passed and the minimum surviving user during prompt admission was 10.752 tokens/s. At maximum context, top-1 343/351 (97.72%) and mean KL .007661 meet bounds. Global p95 .0406445 misses the .020 ceiling. The 1,048,576 context remains enabled with this known accuracy defect.
 
@@ -813,3 +811,8 @@ These estimates include reserve for slower trajectories. See [evaluation plannin
 * 95b50727850, .034 h through fixture extraction and checks. All ten Tau3 input and response ID sequences validated against the original records, including the same-speaker history and default template. No teacher or device models were run on these during the HTTP sweep. The large CPU teacher remained suspended 23:10:28–04:22:11 UTC. [Tau3 served measurements](measurements/6b99aafd2d2-tau.md) from the raw step files. The normal clean-run reader rejected this job on exit 1. The traffic reconciliation instead requires that exact failure, the error on index 6, both matching revisions, equality of all active row and host counts, and all ready events. Resolved the short revision to the full hash for this check. DRAM 56.570% over all 87,757 steps, 7.8437 ms read floor and 13.8654 ms actual, including the incomplete rollout. No gate or evaluator changed.
 * HTTP sweep exit 0 at 04:22:11 UTC. Total 18,700.98 s (5.195 h). No host sampling in 7,933 measured steps. B16 at 1,048,448+128 took 15,789.04 s wall. Each active stream averaged 34.311 tokens/s while decoding. Mean client first token 8,388.385 s, of which engine queue 7,403.68 s and engine prefill 982.58 s. Each request consumes nearly the entire cache. Client throughput including prefill 0.130 tokens/s across the wave. The adapter admitted the next full context only after release. Idle clients waiting for capacity are included in wall and first token figures.
 * Plan .35 h for the shipping suffix capture and ~.55 h CPU for fixed-history intervention on the actual 6b99aafd2d2 logits. The prior capture matched the earlier BF16 precision settings. Use a second capture so controls include the final activation grid and decode outputs. Save the last 1024 positions, six full K,V histories, convolution and recurrent states and all layer outputs over the suffix. Require exact cold-logit equality to 20261227-124633. Compare whole-trajectory teacher reconstruction of the suffix with and without each source of inherited state. No changes to the scored path.
+
+#### Final physical speed and reconciliation
+
+* 20261228-042212 on 6b99aafd2d2, 3375.67 s (.938 h). [All physical results and breakdown](measurements/6b99aafd2d2-physical.md) and [all HTTP waves and their matched prompts](measurements/6b99aafd2d2-http.md). B1 at 32768 used 1,879,724,928 bytes per chip, 3.67134 ms read floor vs 5.78898 ms step, 63.419%. The predicted +.078 ms for paired output weights over 269cf256a5a corresponds to +.0659 ms observed. The gate check took .008 h and returned success for all seven required items. The separate 1M p95 accuracy comparison exited 1 and Tau3 had one ungraded task. Neither changed any threshold. No release actions.
+* Estimate .05 h more archive work before saving the new full cache. Limit packing to this run's earlier diagnostic logits outside the qualified build, with a full comparison after decompression. Leave all original inputs, CPU goldens, final measurements, logs and setup files unchanged.
