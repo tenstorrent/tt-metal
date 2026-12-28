@@ -641,6 +641,21 @@ void kernel_main() {
                 }
             }
         }  // end chunk loop
+#ifdef EXPERT_DONE_COMMON_RT
+        // Combine reads this expert's rows next, so they must have landed.
+        noc.async_write_barrier();
+        constexpr uint32_t expert_done_cores = get_named_compile_time_arg_val("expert_done_cores");
+        const uint32_t expert_done_core_rt = EXPERT_DONE_COMMON_RT + experts_per_chip;
+        Semaphore<> expert_done_sem(get_common_arg_val<uint32_t>(EXPERT_DONE_COMMON_RT + local_expert_id));
+        for (uint32_t i = 0; i < expert_done_cores; ++i) {
+            expert_done_sem.up(
+                noc,
+                get_common_arg_val<uint32_t>(expert_done_core_rt + 2 * i),
+                get_common_arg_val<uint32_t>(expert_done_core_rt + 2 * i + 1),
+                1);
+        }
+        noc.async_atomic_barrier();
+#endif
     }  // end per-local-expert loop
     // Ensure all outstanding writes complete at the destination before the
     // kernel returns (the next dispatched op may read this output).

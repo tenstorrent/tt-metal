@@ -78,6 +78,29 @@ void CombineDeviceOperation::validate_on_program_cache_miss(
             tensor_args.dispatched_buffer.layout());
     }
 
+    if (operation_attributes.norm_epsilon.has_value()) {
+        TT_FATAL(
+            tensor_args.dispatched_buffer.layout() == tt::tt_metal::Layout::TILE &&
+                !operation_attributes.use_fp8_combine,
+            "The norm needs a TILE dispatched buffer and a BFLOAT16 output");
+        TT_FATAL(
+            tensor_args.norm_scales.size() == operation_attributes.experts_per_chip,
+            "The norm needs one scale per local expert ({}), got {}",
+            operation_attributes.experts_per_chip,
+            tensor_args.norm_scales.size());
+        const uint32_t hidden_dim = tensor_args.dispatched_buffer.logical_shape()[-1];
+        for (const auto& scale : tensor_args.norm_scales) {
+            TT_FATAL(
+                scale.layout() == tt::tt_metal::Layout::TILE && scale.dtype() == DataType::BFLOAT16 &&
+                    scale.logical_shape()[-1] == hidden_dim && scale.logical_shape().volume() == hidden_dim,
+                "A norm scale must be one BFLOAT16 TILE row of hidden size {}, got {} {} {}",
+                hidden_dim,
+                scale.logical_shape(),
+                scale.dtype(),
+                scale.layout());
+        }
+    }
+
     // Validate tensor shapes are compatible
     // Dispatch outputs are 4D: (per_device_batch, 1, max_dispatch_buffer_token_size, hidden_dim/metadata_len)
     // Counter is 3D: (num_dispatch_groups, per_device_batch, num_routed_experts)

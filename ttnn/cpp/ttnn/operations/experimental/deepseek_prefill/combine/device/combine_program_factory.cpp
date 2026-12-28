@@ -5,8 +5,10 @@
 #include "combine_device_operation.hpp"
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <bitset>
 #include <map>
+#include <numeric>
 #include <unordered_set>
 #include <utility>
 #include <limits>
@@ -134,7 +136,8 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
     ttnn::Tensor& tensor_return_value,
     const ttnn::MeshCoordinate& mesh_coordinate,
     const GlobalSemaphore& init_semaphore,
-    const GlobalSemaphore& exit_semaphore) {
+    const GlobalSemaphore& exit_semaphore,
+    ExpertDoneTargets* expert_done_targets) {
     tt::tt_metal::ProgramDescriptor desc;
 
     const auto& dispatched_buffer = tensor_args.dispatched_buffer;
@@ -748,14 +751,46 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
             }
         }
     }
+    // One count per expert: writers skew, so a shared one could fill up early.
+    std::vector<uint32_t> expert_done_semaphore_ids;
+    if (operation_attributes.num_expert_writers > 0) {
+        for (uint32_t e = 0; e < operation_attributes.experts_per_chip; e++) {
+            expert_done_semaphore_ids.push_back(add_sema(untilizer_core_grid));
+        }
+        TT_FATAL(expert_done_targets != nullptr, "The expert writers need combine's cores and semaphores");
+        *expert_done_targets = {.cores = all_untilizer_cores, .semaphore_ids = expert_done_semaphore_ids};
+    }
 
-    // Largest divisor of (hidden_size / 32) that is <= 8.  Reader_untilize pushes tiles into
+    const bool norm = operation_attributes.norm_epsilon.has_value();
+    // The norm runs with fp32 DEST, which holds half the tiles.
+    const uint32_t max_block_ct_dim = norm ? 4 : 8;
+    // Largest divisor of (hidden_size / 32) that is <= max_block_ct_dim.  Reader_untilize pushes tiles into
     // cb_dispatched_buffer (c_0) in chunks of this size, and the untilize compute kernel consumes
     // the same chunk size — so c_0 only needs to hold 2 * block_ct_dim pages for double-buffering.
     const uint32_t full_ct_dim = static_cast<uint32_t>(hidden_size) / 32u;
-    uint32_t block_ct_dim = 8;
+    uint32_t block_ct_dim = max_block_ct_dim;
     while (full_ct_dim % block_ct_dim != 0) {
         --block_ct_dim;
+    }
+    // Tiles per DRAM barrier of the norm's inputs, whole pack blocks.
+    constexpr uint32_t MAX_BLOCKS_PER_NORM_READ = 8;
+    constexpr uint32_t MAX_BLOCKS_PER_SCALE_READ = 4;
+    const uint32_t norm_read_tiles = std::gcd(full_ct_dim, MAX_BLOCKS_PER_NORM_READ * block_ct_dim);
+    const uint32_t scale_read_tiles = std::gcd(full_ct_dim, MAX_BLOCKS_PER_SCALE_READ * block_ct_dim);
+    constexpr auto cb_norm_scale = tt::CBIndex::c_10;
+    constexpr auto cb_reduce_scaler = tt::CBIndex::c_11;
+    constexpr auto cb_square_sum = tt::CBIndex::c_12;
+    constexpr auto cb_inverse_rms = tt::CBIndex::c_13;
+    tt::tt_metal::KernelDescriptor::NamedCompileTimeArgs norm_args;
+    if (norm) {
+        norm_args = {
+            {"cb_norm_scale", cb_norm_scale},
+            {"cb_reduce_scaler", cb_reduce_scaler},
+            {"cb_square_sum", cb_square_sum},
+            {"cb_inverse_rms", cb_inverse_rms},
+            {"norm_read_tiles", norm_read_tiles},
+            {"scale_read_tiles", scale_read_tiles},
+            {"epsilon", std::bit_cast<uint32_t>(*operation_attributes.norm_epsilon)}};
     }
 
     {
@@ -788,9 +823,31 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
                 desc,
                 untilizer_core_grid,
                 dispatched_buffer,
-                /*buffering_factor=*/2 * block_ct_dim,
+                // The norm reads a tile row twice.
+                /*buffering_factor=*/norm ? full_ct_dim : 2 * block_ct_dim,
                 /*cb_id=*/tt::CBIndex::c_0,
                 "dispatched_buffer_untilizer");
+        }
+        if (norm) {
+            auto add_norm_cb = [&](tt::CBIndex cb_id, uint32_t num_tiles, tt::DataFormat data_format) {
+                const uint32_t tile_size = tt::tile_size(data_format);
+                desc.cbs.push_back(tt::tt_metal::CBDescriptor{
+                    .total_size = num_tiles * tile_size,
+                    .core_ranges = untilizer_core_grid,
+                    .format_descriptors = {{tt::tt_metal::CBFormatDescriptor{
+                        .buffer_index = static_cast<uint8_t>(cb_id),
+                        .data_format = data_format,
+                        .page_size = tile_size,
+                    }}},
+                });
+            };
+            add_norm_cb(
+                cb_norm_scale,
+                2 * scale_read_tiles,
+                tt::tt_metal::datatype_to_dataformat_converter(tensor_args.norm_scales.front().dtype()));
+            add_norm_cb(cb_reduce_scaler, 1, tt::DataFormat::Float16_b);
+            add_norm_cb(cb_square_sum, 1, tt::DataFormat::Float32);
+            add_norm_cb(cb_inverse_rms, 1, tt::DataFormat::Float32);
         }
         // c_2 on untilizer cores: untilized (TILE) or row-copied (ROW_MAJOR) output rows,
         // double-buffered (2 × read_batch_size).  Lets the producer fill batch N+1 into the
@@ -888,7 +945,7 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
                 per_core_args.push_back(detail::get_aligned_page_size(expert_token_counts));  // 13
                 per_core_args.push_back(static_cast<uint32_t>(tt::CBIndex::c_9));  // 14: cb_metadata_batch_id
                 per_core_args.push_back(detail::get_aligned_page_size(dispatched_metadata));  // 15
-                per_core_args.push_back(block_ct_dim);                                        // 16: block_ct_dim
+                per_core_args.push_back(norm ? norm_read_tiles : block_ct_dim);               // 16: tiles per read
                 // 17: cb_counter_total_pages = full page capacity of c_1 on the untilizer
                 // (counter pages + trailer page). Passed so reader_untilize can reserve / push /
                 // wait the entire CB, not just the counter slice.
@@ -896,6 +953,10 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
                 // 18+: TensorAccessorArgs for dispatched_buffer + dispatched_metadata
                 tt::tt_metal::TensorAccessorArgs(dispatched_buffer.buffer()).append_to(per_core_args);
                 tt::tt_metal::TensorAccessorArgs(dispatched_metadata.buffer()).append_to(per_core_args);
+                if (norm) {
+                    // Every scale shares the first one's layout.
+                    tt::tt_metal::TensorAccessorArgs(tensor_args.norm_scales.front().buffer()).append_to(per_core_args);
+                }
 
                 CoreRangeSet single_untilizer_core({CoreRange(untilizer_row_cores[global_untilizer_idx])});
                 tt::tt_metal::KernelDescriptor reader_untilize_kd;
@@ -905,7 +966,11 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
                 reader_untilize_kd.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
                 reader_untilize_kd.core_ranges = single_untilizer_core;
                 reader_untilize_kd.compile_time_args = std::move(per_core_args);
-                reader_untilize_kd.defines = {{"IS_TILE_LAYOUT", is_tile_layout ? "1" : "0"}};
+                reader_untilize_kd.named_compile_time_args = norm_args;
+                reader_untilize_kd.named_compile_time_args.emplace_back(
+                    "num_expert_writers", operation_attributes.num_expert_writers);
+                reader_untilize_kd.defines = {
+                    {"IS_TILE_LAYOUT", is_tile_layout ? "1" : "0"}, {"NORM", norm ? "1" : "0"}};
                 reader_untilize_kd.config = tt::tt_metal::DataMovementConfigDescriptor{
                     .processor = tt::tt_metal::DataMovementProcessor::RISCV_1,
                     .noc = tt::tt_metal::detail::preferred_noc_for_dram_read(mesh_device->arch()),
@@ -1087,8 +1152,11 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
     if (is_tile_layout) {
         tt::tt_metal::KernelDescriptor compute_kd;
         compute_kd.kernel_source =
-            "ttnn/cpp/ttnn/operations/experimental/deepseek_prefill/combine/device/kernels/compute/"
-            "untilize_combine.cpp";
+            norm ? "ttnn/cpp/ttnn/operations/experimental/deepseek_prefill/combine/device/kernels/compute/"
+                   "norm_untilize_combine.cpp"
+                 : "ttnn/cpp/ttnn/operations/experimental/deepseek_prefill/combine/device/kernels/compute/"
+                   "untilize_combine.cpp";
+        compute_kd.named_compile_time_args = norm_args;
         compute_kd.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
         compute_kd.core_ranges = untilizer_core_grid;
         compute_kd.compile_time_args = {
@@ -1110,7 +1178,7 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
             // Blackhole requires the DEST register in 32-bit mode whenever any CB on the core uses
             // an 8-bit float format (Fp8_e4m3). The FP8 combine path produces an Fp8_e4m3 output
             // CB (c_2), so fp32_dest_acc_en must be enabled there.
-            .fp32_dest_acc_en = operation_attributes.use_fp8_combine,
+            .fp32_dest_acc_en = norm || operation_attributes.use_fp8_combine,
             // 32-bit DEST halves pack_untilize block capacity: half-sync 32-bit allows only 4
             // tiles, but pack_untilize_block uses block_ct_dim (up to 8). Full-sync 32-bit restores
             // the 8-tile budget so the block still fits. Only needed on the FP8 (32-bit) path.
@@ -1428,6 +1496,12 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
             untilizer_rt_args.push_back(dispatched_metadata.buffer());
             untilizer_rt_args.push_back(untilizer_global_pos[j]);  // global batch start
             untilizer_rt_args.push_back(num_untilizer_cores);      // global batch stride (G)
+            for (const uint32_t semaphore_id : expert_done_semaphore_ids) {
+                untilizer_rt_args.push_back(semaphore_id);
+            }
+            for (const auto& scale : tensor_args.norm_scales) {
+                untilizer_rt_args.push_back(scale.buffer());
+            }
             desc.kernels[reader_untilize_kernel_ids[j]].emplace_runtime_args(untilizer_row_cores[j], untilizer_rt_args);
 
             // Compute kernel walks the same expert/batch iteration as reader_untilize and
@@ -1457,7 +1531,8 @@ tt::tt_metal::WorkloadDescriptor CombineProgramFactory::create_workload_descript
     const CombineParams& operation_attributes,
     const CombineInputs& tensor_args,
     ttnn::Tensor& tensor_return_value,
-    const ttnn::MeshCoordinateRangeSet& tensor_coords) {
+    const ttnn::MeshCoordinateRangeSet& tensor_coords,
+    ExpertDoneTargets* expert_done_targets) {
     auto* mesh_device = tensor_args.dispatched_buffer.device();
 
     // Allocate the two cross-device GlobalSemaphores once per workload (cache miss).
@@ -1488,7 +1563,8 @@ tt::tt_metal::WorkloadDescriptor CombineProgramFactory::create_workload_descript
             tensor_return_value,
             coord,
             init_barrier_semaphore,
-            exit_barrier_semaphore);
+            exit_barrier_semaphore,
+            expert_done_targets);
         workload_descriptor.programs.push_back({ttnn::MeshCoordinateRange(coord), std::move(desc)});
     }
     return workload_descriptor;

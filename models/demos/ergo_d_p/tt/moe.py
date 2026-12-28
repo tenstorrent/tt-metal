@@ -9,16 +9,16 @@ selection only, top-8, the selected scores normalized and scaled by ``sqrt(8)``;
 all of it with ``n_groups=1`` and sentinel-marks the pad rows of a chunk. The per-chip real-token counts it
 and the dispatch read are derived on device from the chunk metadata (``moe_padding_config``) into one persistent
 tensor, so a captured trace stays right for every chunk. Dispatch, combine and the weighted reduce are the
-DeepSeek expert-parallel modules GPT-OSS prefill composes (EP=32, 8 experts per chip, one dispatch group per
-mesh column). All local experts run in one ``unified_routed_expert_moe`` launch, bounded by each expert's real
-token count on device: its ungated ReLU^2 activation reads only the up and down weights and computes
-``relu(x @ up)^2``, with no gate projection. Its weights sit DRAM ND-sharded (DeepSeek's placement), so each core reads
-its N slice in one request per K-row. Each expert's output RMSNorm then runs in place on its real rows, all local
-experts in one ``routed_expert_rms_norm`` launch; it has to sit between the expert and the weighted sum, so it cannot
-fold into the down projection. The weighted sum and the TP reduce-scatter run as one program
-(``post_combine_reduce_scatter``): the sum writes its rows in batches and the ring sends each batch as soon as it is
-written, bit-identical to the two ops run one after the other. It needs the ring fabric. The output stays
-reduce-scattered over TP, the residual stream's layout.
+DeepSeek expert-parallel ops GPT-OSS prefill composes (EP=32, 8 experts per chip, one dispatch group per
+mesh column). All local experts, their norms and combine run in one ``routed_expert_combine`` launch, bounded by
+each expert's real token count on device: the experts' ungated ReLU^2 activation reads only the up and down weights
+and computes ``relu(x @ up)^2``, with no gate projection. Their weights sit DRAM ND-sharded (DeepSeek's placement), so
+each core reads its N slice in one request per K-row. Each expert's output RMSNorm has to sit between the expert and
+the weighted sum, so it cannot fold into the down projection: combine applies it while it untilizes the expert's rows,
+which it takes as soon as that expert is written, beside the experts still running. The weighted sum and the TP
+reduce-scatter run as one program (``post_combine_reduce_scatter``): the sum writes its rows in batches and the ring
+sends each batch as soon as it is written, bit-identical to the two ops run one after the other. It needs the ring
+fabric. The output stays reduce-scattered over TP, the residual stream's layout.
 
 The shared expert runs beside dispatch, as in DeepSeek prefill's TtMoe: a sub-device manager splits the Tensix grid
 into the dispatch row and the rest, loaded around the two. Dispatch is enqueued first, so no buffer the shared expert
@@ -51,7 +51,6 @@ from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import (
     extract_mesh_config,
     get_ep_mesh_mapper,
 )
-from models.demos.deepseek_v3_d_p.tt.moe.tt_combine import TtCombineModule
 from models.demos.deepseek_v3_d_p.tt.moe.tt_dispatch import TtDispatchModule
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import padding_config_tensor
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_routing_setup import TtMoERoutingSetup
@@ -255,18 +254,6 @@ class ErgoMoE:
             topology=ccl_manager.topology,
             subdevice_id=dispatch_sub_device,
         )
-        self.combine = TtCombineModule(
-            mesh_device=mesh_device,
-            dispatch_group_size=mc.dispatch_group_size,
-            num_dispatch_groups=mc.num_dispatch_groups,
-            experts_per_chip=self.experts_per_chip,
-            num_experts_per_tok=top_k,
-            seq_len_per_chip=seq_len_per_chip,
-            cluster_axis=0,
-            num_links=ccl_manager.num_links,
-            topology=ccl_manager.topology,
-            init_zeros=False,
-        )
         global_idx = ttnn.from_torch(
             ExpertMapping.create_global_expert_idx_table(
                 experts_per_chip=self.experts_per_chip,
@@ -313,28 +300,26 @@ class ErgoMoE:
         )
         self.padding_config = padding_config_tensor(mesh_device, [[0, 0]] * mesh_config.sp, sp_axis=mesh_config.sp_axis)
 
-    def _experts(self, dispatched, counts, offsets):
-        """All local experts in one launch, then all their output RMSNorms in place in another."""
-        out = ttnn.experimental.deepseek_prefill.unified_routed_expert_moe(
+    def _experts_and_combine(self, dispatched, dispatch_metadata, counts, offsets, seq_local):
+        """All local experts and their output RMSNorms, sent back to their tokens' chips as each expert finishes."""
+        return ttnn.experimental.deepseek_prefill.routed_expert_combine(
             dispatched,
+            dispatch_metadata,
             offsets,
             counts,
             self.global_expert_idx,
-            [],
             self.up,
             self.down,
-            max_dispatched_tokens_per_expert=self.max_tokens,
-            compute_kernel_config=self.expert_compute,
-            activation=ttnn.RoutedExpertActivation.ReluSquared,
-        )
-        return ttnn.experimental.deepseek_prefill.routed_expert_rms_norm(
-            out,
-            offsets,
-            counts,
-            self.global_expert_idx,
             self.expert_norm,
             epsilon=self.config.rms_norm_eps,
-            compute_kernel_config=self.norm_compute,
+            max_dispatched_tokens_per_expert=self.max_tokens,
+            dispatch_group_size=self.mesh_config.sp,
+            num_experts_per_tok=self.config.num_experts_per_tok,
+            seq_len_per_chip=seq_local,
+            compute_kernel_config=self.expert_compute,
+            cluster_axis=self.mesh_config.sp_axis,
+            num_links=self.ccl.num_links,
+            topology=self.ccl.topology,
         )
 
     def route(self, x, metadata: ChunkMetadata) -> tuple[ttnn.Tensor, ttnn.Tensor]:
@@ -405,16 +390,8 @@ class ErgoMoE:
         self.trace_controller.sub_device_clear()
         weights = ttnn.to_memory_config(weights, ttnn.DRAM_MEMORY_CONFIG)
         indices = ttnn.to_memory_config(indices, ttnn.DRAM_MEMORY_CONFIG)
-        expert_out = self._experts(ttnn.squeeze(ttnn.squeeze(dispatched, dim=0), dim=0), counts, region_offsets)
+        combined = self._experts_and_combine(dispatched, dispatch_metadata, counts, region_offsets, seq_local)
         ttnn.deallocate(dispatched)
-        combined = self.combine(
-            ttnn.unsqueeze(ttnn.unsqueeze(expert_out, dim=0), dim=0),
-            dispatch_metadata,
-            counts,
-            region_offsets,
-            seq_len_per_chip=seq_local,
-        )
-        ttnn.deallocate(expert_out)
         routed = ttnn.experimental.deepseek_prefill.post_combine_reduce_scatter(
             combined,
             ttnn.unsqueeze(weights, dim=0),

@@ -121,6 +121,7 @@
 #include "ttnn/operations/experimental/deepseek_prefill/attn_res_block_stats/attn_res_block_stats_nanobind.hpp"
 #include "ttnn/operations/experimental/deepseek_prefill/attn_res_gather_softmax/attn_res_gather_softmax_nanobind.hpp"
 #include "ttnn/operations/experimental/deepseek_prefill/attn_res_weighted_reduce_nc/attn_res_weighted_reduce_nc_nanobind.hpp"
+#include "ttnn/operations/experimental/deepseek_prefill/routed_expert_combine/routed_expert_combine_nanobind.hpp"
 #include "ttnn/operations/experimental/deepseek_prefill/routed_expert_rms_norm/routed_expert_rms_norm_nanobind.hpp"
 
 namespace ttnn::operations::experimental {
@@ -261,6 +262,7 @@ void py_module(nb::module_& mod) {
     deepseek_prefill::detail::bind_combine(mod);
     deepseek_prefill::detail::bind_routed_expert_ffn(mod);
     deepseek_prefill::detail::bind_unified_routed_expert_ffn(mod);
+    deepseek_prefill::routed_expert_combine::detail::bind_routed_expert_combine(mod);
     deepseek_prefill::detail::bind_moe_fused_swiglu(mod);
     deepseek_prefill::detail::bind_hybrid_routed_expert_ffn(mod);
     deepseek_prefill::detail::bind_extract(mod);
