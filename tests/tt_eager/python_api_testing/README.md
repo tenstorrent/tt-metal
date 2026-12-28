@@ -1,4 +1,5 @@
 # Running the python tests
+If you have not set up the Python environment yet, run `./create_venv.sh` from the repository root first; building the project does not create it (see [INSTALLING.md](../../../INSTALLING.md)).
 After you have compiled the project in project root, run the following to be able
 to run the python tests
 ```
