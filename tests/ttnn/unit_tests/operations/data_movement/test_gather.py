@@ -612,6 +612,44 @@ def test_gather_codegen_invalid_index_public_reproduction(device):
     assert torch.equal(actual[valid], expected[valid]), "Invalid index corrupted valid BF16 gather positions"
 
 
+# A narrow index (one index tile per row, its entries touching at most half of the row) makes the writer read
+# only the input tiles the index uses (gather_needed_mask_bytes). The decode log-prob gather in
+# models/common/sampling/tt_log_probs.py is [1, 1, 32, 1] against the vocab. The 16032-wide rows take the
+# interleaved factory and the 128256-wide rows the streaming one.
+_NARROW_INDEX_CASES = [
+    # (input_shape, index_shape, index values)
+    ([1, 1, 32, 16032], [1, 1, 32, 1], "random"),
+    ([1, 1, 7, 16032], [1, 1, 7, 1], "random"),
+    ([4, 1, 32, 16032], [4, 1, 32, 1], "random"),
+    ([2, 1, 40, 16032], [2, 1, 40, 1], "random"),
+    ([1, 16032], [1, 32], "random"),
+    ([1, 1, 32, 16032], [1, 1, 32, 1], "repeated"),
+    ([1, 1, 64, 128256], [1, 1, 64, 1], "random"),
+    ([1, 1, 32, 128256], [1, 1, 32, 1], "last_tiles"),
+    ([1, 1, 7, 128256], [1, 1, 7, 1], "random"),
+]
+
+
+@pytest.mark.parametrize("input_shape, index_shape, values", _NARROW_INDEX_CASES)
+def test_gather_codegen_narrow_index(device, input_shape, index_shape, values):
+    torch.manual_seed(42)
+    width = input_shape[-1]
+    x = torch.rand(input_shape, dtype=torch.bfloat16)
+    if values == "repeated":
+        index = torch.full(index_shape, width // 2, dtype=torch.int32)
+    elif values == "last_tiles":
+        index = torch.randint(width - 40, width, index_shape, dtype=torch.int32)
+    else:
+        index = torch.randint(0, width, index_shape, dtype=torch.int32)
+    xt = ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    index_dtype = ttnn.uint16 if width <= 65535 else ttnn.uint32
+    it = ttnn.from_torch(index, dtype=index_dtype, layout=ttnn.TILE_LAYOUT, device=device)
+
+    output = _force_codegen(xt, -1, it)
+
+    assert_equal(torch.gather(x, -1, index.to(torch.int64)), ttnn.to_torch(output))
+
+
 # --- Rank > 4 ---
 # The leading rank - 3 dims are merged to reach 4D. Covers dim < rank - 3 (#60398) and an index smaller
 # than the input on a merged dim (#56880). `tile` routes to codegen, `tile_native` pins native.

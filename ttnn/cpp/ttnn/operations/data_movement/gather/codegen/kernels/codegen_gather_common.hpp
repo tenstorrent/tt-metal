@@ -60,3 +60,40 @@ FORCE_INLINE void write_value_to_tile(
     }
     write_data_from_type<uint8_t>(l1_read_addr, count, value);
 }
+
+// Fills the "needed" DFB entry: bit t is set for each input tile t that the index tile's valid region references,
+// clamped as the interleaved reader clamps it. A partial index tile also sets tile 0, because its padding entries
+// read index 0. The writer then reads only these tiles of the row.
+template <uint32_t Wt_input>
+FORCE_INLINE void mark_needed_input_tiles(
+    const uint32_t mask_l1,
+    const uint32_t index_l1,
+    const uint32_t index_df_size,
+    const uint32_t valid_h,
+    const uint32_t valid_w,
+    const uint32_t tile_height,
+    const uint32_t tile_width) {
+    constexpr uint32_t face_size = 16;
+    constexpr uint32_t mask_words = (Wt_input + 31) / 32;
+    tt_l1_ptr uint32_t* mask = reinterpret_cast<tt_l1_ptr uint32_t*>(mask_l1);
+    for (uint32_t m = 0; m < mask_words; ++m) {
+        mask[m] = 0;
+    }
+    if (valid_h < tile_height || valid_w < tile_width) {
+        mask[0] = 1;
+    }
+    for (uint32_t row = 0; row < valid_h; ++row) {
+        for (uint32_t col = 0; col < valid_w; ++col) {
+            const uint32_t pos = (row / face_size) * (2 * face_size * face_size) +
+                                 (col / face_size) * (face_size * face_size) + (row % face_size) * face_size +
+                                 (col % face_size);
+            uint32_t tile_idx = get_value_from_tile(index_l1, pos, index_df_size) >> __builtin_ctz(tile_width);
+            if constexpr ((Wt_input & (Wt_input - 1)) == 0) {
+                tile_idx &= (Wt_input - 1);
+            } else if (tile_idx >= Wt_input) {
+                tile_idx = Wt_input - 1;
+            }
+            mask[tile_idx >> 5] |= 1u << (tile_idx & 31u);
+        }
+    }
+}

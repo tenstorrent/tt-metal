@@ -20,6 +20,7 @@
 #include "api/dataflow/noc.h"
 #include "experimental/kernel_args.h"
 #include <cstdint>
+#include <optional>
 
 void kernel_main() {
     // Runtime args
@@ -57,6 +58,15 @@ void kernel_main() {
     constexpr uint32_t FACE_SIZE_MASK = face_size - 1;
     constexpr uint32_t tile_faces = 2;
 
+    // Set by the host, with the "needed" DFB bound, only for a narrow index (see gather_needed_mask_bytes): the
+    // reader marks the input tiles each index tile uses and the writer reads only those.
+    constexpr bool read_needed_only = get_arg(args::read_needed_only) != 0;
+    std::optional<DataflowBufferAnyPattern> needed_buffer;
+    if constexpr (read_needed_only) {
+        needed_buffer.emplace(*dfb::get_token_if_present<"needed">());
+    }
+    static_assert(!read_needed_only || Wt_index == 1, "the needed mask covers one index tile per row");
+
     for (uint32_t core_loop = 0; core_loop < core_loop_count; core_loop++) {
         const uint32_t h = core_loop * num_cores + core_id;
         const uint32_t h_in_batch = h % index_ht_per_batch;
@@ -74,6 +84,20 @@ void kernel_main() {
                 {.offset_bytes = 0});
             noc.async_read_barrier();
             index_buffer.push_back(one_tile);
+
+            if constexpr (read_needed_only) {
+                index_buffer.wait_front(one_tile);
+                needed_buffer->reserve_back(one_tile);
+                mark_needed_input_tiles<Wt_input>(
+                    needed_buffer->get_write_ptr(),
+                    index_buffer.get_read_ptr(),
+                    index_df_size,
+                    valid_h,
+                    valid_w,
+                    tile_height,
+                    tile_width);
+                needed_buffer->push_back(one_tile);
+            }
 
             // Wait for input data row (loaded by writer) and index tile
             input_buffer.wait_front(Wt_input);

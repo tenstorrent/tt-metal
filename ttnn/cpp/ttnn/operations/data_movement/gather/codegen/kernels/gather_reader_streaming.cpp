@@ -12,7 +12,8 @@
 // For each assigned index tile:
 //   1. Read the index tile from DRAM
 //   2. For each chunk_tiles-deep block of the input row (streamed by the writer):
-//      - Scan all 1024 index elements
+//      - Scan all 1024 index elements (with read_needed_only, blocks after the
+//        first scan only the valid region)
 //      - If the index lands in this block, copy the value to output
 //      - Otherwise skip
 //   3. Push completed output tile
@@ -27,6 +28,7 @@
 #include "api/dataflow/noc.h"
 #include "experimental/kernel_args.h"
 #include <cstdint>
+#include <optional>
 
 void kernel_main() {
     // Runtime args
@@ -67,6 +69,14 @@ void kernel_main() {
     constexpr uint32_t FACE_SIZE_MASK = face_size - 1;
     constexpr uint32_t tile_faces = 2;
 
+    // Set by the host, with the "needed" DFB bound, only for a narrow index (see gather_needed_mask_bytes): the
+    // reader marks the input tiles each index tile uses and the writer reads only those into each block.
+    constexpr bool read_needed_only = get_arg(args::read_needed_only) != 0;
+    std::optional<DataflowBufferAnyPattern> needed_buffer;
+    if constexpr (read_needed_only) {
+        needed_buffer.emplace(*dfb::get_token_if_present<"needed">());
+    }
+
     // Column-tile id must restart at core_id for EACH tile-row h: this core owns
     // the strided columns {core_id, core_id+num_cores, ...} within every row, and
     // the DRAM tile id is h*Wt_* + column. A single running counter (not reset per
@@ -90,6 +100,19 @@ void kernel_main() {
             index_buffer.push_back(one_tile);
             index_buffer.wait_front(one_tile);
 
+            if constexpr (read_needed_only) {
+                needed_buffer->reserve_back(one_tile);
+                mark_needed_input_tiles<Wt_input>(
+                    needed_buffer->get_write_ptr(),
+                    index_buffer.get_read_ptr(),
+                    index_df_size,
+                    valid_h,
+                    valid_w,
+                    tile_height,
+                    tile_width);
+                needed_buffer->push_back(one_tile);
+            }
+
             output_buffer.reserve_back(one_tile);
 
             // Walk the input row one resident block at a time, gathering the elements that
@@ -105,6 +128,37 @@ void kernel_main() {
                 const uint32_t input_l1 = input_buffer.get_read_ptr();
                 const uint32_t index_l1 = index_buffer.get_read_ptr();
                 const uint32_t output_l1 = output_buffer.get_write_ptr();
+
+                // Padding entries read index 0, which lies in block 0, so later blocks scan only the valid region.
+                if constexpr (read_needed_only) {
+                    if (chunk > 0) {
+                        for (uint32_t row = 0; row < valid_h; ++row) {
+                            const uint32_t i = row >> 4;
+                            const uint32_t k = row & FACE_SIZE_MASK;
+                            for (uint32_t col = 0; col < valid_w; ++col) {
+                                const uint32_t count = i * (2 * face_size * face_size) +
+                                                       (col >> 4) * (face_size * face_size) + k * face_size +
+                                                       (col & FACE_SIZE_MASK);
+                                const uint32_t global_index = get_value_from_tile(index_l1, count, index_df_size);
+                                const uint32_t tile_in_chunk =
+                                    (global_index >> __builtin_ctz(tile_width)) - chunk_first_tile;
+                                if (tile_in_chunk >= chunk_tiles) {
+                                    continue;
+                                }
+                                const uint32_t index_in_local_tile = global_index & tile_width_mask;
+                                const uint32_t which_row = index_in_local_tile >> __builtin_ctz(face_size);
+                                const uint32_t which_col = index_in_local_tile & FACE_SIZE_MASK;
+                                const uint32_t local_index = tile_in_chunk * (tile_width * tile_height) +
+                                                             which_row * (face_size * face_size) + k * face_size +
+                                                             which_col + i * (tile_width * face_size);
+                                const uint32_t value = get_value_from_tile(input_l1, local_index, input_df_size);
+                                write_value_to_tile(output_l1, count, output_df_size, value);
+                            }
+                        }
+                        input_buffer.pop_front(chunk_tiles);
+                        continue;
+                    }
+                }
 
                 // Scan all elements in the index tile, copy those pointing into this block
                 uint32_t count = 0;
