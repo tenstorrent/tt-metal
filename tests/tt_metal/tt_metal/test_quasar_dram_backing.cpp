@@ -65,7 +65,7 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, DramStaysInsideTheEmulatorBacking) {
     distributed::ReplicatedBufferConfig too_big_global{.size = too_big};
 
     const uint64_t declared =
-        MetalContext::instance().get_cluster().get_soc_desc(mesh_device->build_id()).dram_bank_size;
+        MetalContext::instance().get_cluster().get_soc_desc(mesh_device->build_id()).get_dram_bank_size();
     if (quasar_emu::backs_declared_dram(declared)) {
         EXPECT_EQ(mesh_device->dram_size_per_channel(), declared);
         distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue(0);
