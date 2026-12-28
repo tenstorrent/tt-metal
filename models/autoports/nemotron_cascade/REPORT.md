@@ -1,4 +1,4 @@
-Current item — diagnose maximum-context p95 and replay anomalous Tau3 responses | 2026-12-28T05:19:38Z | Next — isolate long-context state errors | B1 32768 DRAM 63.42%
+Current item — test inherited cache error in a controlled device suffix | 2026-12-28T05:23:09Z | Next — Tau3 and ceiling comparisons | B1 32768 DRAM 63.42%
 
 ## Release gates
 
@@ -908,3 +908,7 @@ These estimates include reserve for slower trajectories. See [evaluation plannin
 
 * 20261228-042212 on 6b99aafd2d2, 3375.67 s (.938 h). [All physical results and breakdown](measurements/6b99aafd2d2-physical.md) and [all HTTP waves and their matched prompts](measurements/6b99aafd2d2-http.md). B1 at 32768 used 1,879,724,928 bytes per chip, 3.67134 ms read floor vs 5.78898 ms step, 63.419%. The predicted +.078 ms for paired output weights over 269cf256a5a corresponds to +.0659 ms observed. The gate check took .008 h and returned success for all seven required items. The separate 1M p95 accuracy comparison exited 1 and Tau3 had one ungraded task. Neither changed any threshold. No release actions.
 * Estimate .05 h more archive work before saving the new full cache. Limit packing to this run's earlier diagnostic logits outside the qualified build, with a full comparison after decompression. Leave all original inputs, CPU goldens, final measurements, logs and setup files unchanged.
+
+#### Conditional device controls at maximum context
+
+The earlier 269cf256a5a reconstruction saw a .007175 relative change in post-attention residual at L26 when supplying device K,V through position 1047551 instead of teacher K,V, starting the block on the FP32 residual. The largest value through L19 was .002842. Test whether earlier attention history alone can explain the p95 miss in the deployed arithmetic. Estimate .15 h implementation, .16 h for an early control and .35 h for a full sweep, depending on upload times. Rehydrate the same physical pages and Mamba state from the new observation. First require an exact match with all 50,462,720 original logits. Then substitute subsets of the first 1,047,552 K,V rows, projecting FP32 teacher tensors onto the actual two-plane cache grids. Compute every suffix row using the ordinary device programs in all conditions. Restore device history and check exact equality again. A lower KL with these hypothetical inputs measures a source of error. It cannot qualify the port or change an evaluation.
