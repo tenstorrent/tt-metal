@@ -1,4 +1,4 @@
-Current item — measure the shifted projection pair on all ten windows | 2026-12-28T11:48:00Z | Next — run Tau3 and isolate earlier layer 12 KV in a causal replay | B1 32768 DRAM 63.42%
+Current item — run all 20 Tau3 tasks with the final seed block | 2026-12-28T12:10:15Z | Next — measure the effect of the first layer 12 cache entries | B1 32768 DRAM 63.42%
 
 ## Release gates
 
@@ -1170,3 +1170,6 @@ Replacing this group without correcting its associated KV histories increased p9
 
 * 8382fb99926 20261228-112514, 1339.28 s (.372 h). Rewriting all prior K,V from the teacher eight times, with subsequent prefill on the actual runtime, left p95 .0555235, .0400719, .0360449 and .0215493 on the last four windows. At 786432, 340/354, mean .0167847, worst bucket p95 .1142227. Persistent states and new rows still have enough error to miss the bounds. In the conditional CPU study, scaling the entire prior discrepancy down to one quarter left p95 .02322. One eighth gave .01506. This does not translate directly to a number of bits or a serving fix.
 * Isolate only layer 12 on the initial 32768 rows in the same experiment as 855a5caa1a9. The cached-key CPU results predict a large downstream effect in isolation. Estimate .34 h. The paired control replaces those earlier keys and values in all the other attention layers instead, estimate .34 h. The original and all-six results are the other two combinations. No arm modifies serving. The CPU table preview encountered one newly opened log before its first event. Wait for all 14 complete records before publication.
+
+* cc84f52fd53 20261228-114734, 1347.30 s (.374 h). Shift 8 moved the paired down operand from 8 to 10 and added the up pair at 10. Both restores agreed over all 504,627,200 logits. On true tokens, 655360 p95 fell from .0871122 to .0754978 but at 786432 rose from .1183527 to .1442696. At the endpoint 340/351, mean .0087166 and p95 .0467636, all worse than the selected build. Drop this allocation too. A lower layer 18 error on exact layer 5 inputs did not imply more accurate final predictions from token IDs. Neither allocation entered a candidate server.
+* The final Tau3 sample started at 12:10:02 UTC with the fixed worker seeds on 6b99aafd2d2. Through the end of server startup the last CPU history experiment used eight low-priority threads. All new device controls are serialized behind this run.
