@@ -2364,7 +2364,7 @@ def _serve_request(
             kv_caches,
             mesh_device,
             cache_num_users=runtime.config.cache_num_users,
-            slot_extents=extents,
+            slot_extents=output_check.validated_extents(runtime, extents),
             chunk_size=CHUNK_SIZE,
             sp_axis=SP_AXIS,
             tp_axis=TP_AXIS,

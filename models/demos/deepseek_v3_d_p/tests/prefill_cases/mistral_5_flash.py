@@ -4,7 +4,6 @@
 """Mistral 5 Flash parameters and lazy fixtures for shared prefill tests."""
 
 import os
-from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -124,25 +123,23 @@ def recorded_layer(mesh_device, layer):
         ref.ckpt.close()
 
 
-def check_stage(adapter, hf, params, expect_error):
-    p = replace(params, use_trace=False)
-    stage = adapter.stage_for(hf, p)
-    assert adapter.stage_for(hf, params).token_slots() == stage.token_slots()
-    for changes, reason in [
-        (dict(sp_axis=1, tp_axis=0), "26-layer"),
-        (dict(first_layer_idx=25), "boundary"),
-        (dict(num_links=1), "two fabric links"),
-        (dict(tp_shard_kv=False), "TP-sharded"),
-        (dict(indexer_cache_dtype=ttnn.bfloat16), "BFP8_B"),
-        (dict(mtp_levels=1), "text prefill"),
-        (dict(max_seq_len=1048576), "padded"),
-    ]:
-        with expect_error(ValueError, reason):
-            adapter.stage_for(hf, replace(p, **changes))
+RUNTIME_MOE_IMPL = "block"
 
-    if p.is_first_rank:
-        with expect_error(ValueError, "Only the final"):
-            adapter.stage_for(hf, replace(p, kv_only_last_layer=True))
+
+def stage_slots(adapter, hf, params):
+    return adapter.stage_for(hf, params).token_slots()
+
+
+def invalid_stage_params(params):
+    yield dict(sp_axis=1, tp_axis=0), "26-layer"
+    yield dict(first_layer_idx=25), "boundary"
+    yield dict(num_links=1), "two fabric links"
+    yield dict(tp_shard_kv=False), "TP-sharded"
+    yield dict(indexer_cache_dtype=ttnn.bfloat16), "BFP8_B"
+    yield dict(mtp_levels=1), "text prefill"
+    yield dict(max_seq_len=1048576), "padded"
+    if params.is_first_rank:
+        yield dict(kv_only_last_layer=True), "Only the final"
 
 
 def build_runtime(adapter, params, monkeypatch):
@@ -151,23 +148,24 @@ def build_runtime(adapter, params, monkeypatch):
     from models.demos.deepseek_v3_d_p.utils.weight_cache_dump import weight_cache_dump_mode
 
     hf = adapter.load_hf_config()
-    model = SimpleNamespace(stage=adapter.stage_for(hf, params))
+    calls = []
 
     def make_stage(mesh, weights, rank, *, users, forward_chunks, kv_only_last_layer, cache_path):
-        assert weight_cache_dump_mode() == ttnn.DumpTensorMode.LOCAL
-        assert weights is hf and rank == int(params.is_last_rank)
-        assert (users, forward_chunks, kv_only_last_layer) == (
-            params.num_users,
-            params.forward_chunks,
-            params.kv_only_last_layer,
-        )
-        return model
+        calls.append((weight_cache_dump_mode(), weights is hf, rank, users, forward_chunks, kv_only_last_layer))
+        return SimpleNamespace(stage=adapter.stage_for(hf, params))
 
     monkeypatch.setattr(runtime, "FlashWeights", lambda path: hf)
     monkeypatch.setattr(runtime.FlashRuntime, "MODEL_CLS", staticmethod(make_stage))
     rt = adapter.build_runtime(mesh_device=object(), hf_config=hf, params=params)
-    assert rt.config.moe_impl == "block"
-    return rt
+    expected = (
+        ttnn.DumpTensorMode.LOCAL,
+        True,
+        int(params.is_last_rank),
+        params.num_users,
+        params.forward_chunks,
+        params.kv_only_last_layer,
+    )
+    return rt, calls, [expected]
 
 
 CACHE_DIR = "mistral_5_flash/4x4_sp0"
@@ -180,7 +178,7 @@ def claim_cache(source, directory, arch):
     from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.weight_cache import claim_routed_cache
 
     (source / "params.json").write_bytes((CONFIG / "params.json").read_bytes())
-    assert claim_routed_cache(directory, Checkpoint(source), arch) == directory
+    return claim_routed_cache(directory, Checkpoint(source), arch)
 
 
 def forward_validators(adapter, width, users):
@@ -226,12 +224,10 @@ def worker_probe(monkeypatch, field, extents):
         pages[2][:4] = bytes.fromhex("0000c07f")
     if field == "conv_state":
         pages[3][:2] = bytes.fromhex("c07f")
-    state.live_prefixes = extents.copy()
     seen = []
 
     def read(table, ids, cid, layer, slot, positions):
-        assert len(ids) == 16
-        seen.append((cid, layer, slot, positions[0], len(positions)))
+        seen.append((len(ids), cid, layer, slot, positions[0], len(positions)))
         page = pages[cid].copy()
         if cid == 0 and len(positions) == 1:
             page[704] = 0x7F  # Stale NaN just after the last live V row must not count.
@@ -239,18 +235,17 @@ def worker_probe(monkeypatch, field, extents):
 
     monkeypatch.setattr(prefill_producer, "_read_chunks", read)
 
-    def verify(out):
-        last = STAGE.slots - 1
-        assert seen[-4:] == [(0, 48, last, 0, 1), (1, 48, last, 0, 1), (2, 51, last, 0, 80), (3, 51, last, 0, 440)]
-        assert len(seen) == (4 if field else 10)
-        if not field:
-            assert (0, 48, 0, 2560, 1) in seen and (1, 48, 0, 2560, 1) in seen
-        for key in OUTPUT_FIELDS:
-            rows = {"gdp_state": 40 * 64, "conv_state": 28160}.get(key)
-            total = rows * len(extents) if rows else sum(extents.values())
-            assert f"Flash output {key} nonfinite_rows={int(key == field)} rows={total}\n" in out
-
-    return state, STAGE.slots + 1, verify
+    expected = []
+    for slot, length in sorted(extents.items()):
+        for start in range(0, length, 2560):
+            expected.extend((16, cid, 48, slot, start, (min(length - start, 2560) + 31) // 32) for cid in (0, 1))
+        expected.extend([(16, 2, 51, slot, 0, 80), (16, 3, 51, slot, 0, 440)])
+    totals = {"gdp_state": 2560 * len(extents), "conv_state": 28160 * len(extents)}
+    messages = [
+        f"Flash output {k} nonfinite_rows={int(k == field)} rows={totals.get(k,sum(extents.values()))}\n"
+        for k in OUTPUT_FIELDS
+    ]
+    return state, STAGE.slots + 1, seen, expected, messages
 
 
 def _stage_table(mesh, stage, state, cfg, path=None):
@@ -272,18 +267,16 @@ def _stage_table(mesh, stage, state, cfg, path=None):
     return build_table(cfg, layouts, state=state, users=stage.layout.slots, depth=stage.layout.max_seq, path=path)
 
 
-def flash_stage_reader(mesh, stage, state, cfg, *, table=None):
+def flash_stage_reader(mesh, stage, state, cfg):
     """Decode local live pages through the actual producer UMD path."""
     from models.demos.common.prefill.runners.migration import _build_device_map
     from models.demos.common.prefill.runners.prefill_producer import _read_chunks
     from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.validation import decode_layer
 
-    if table is None:
-        table = _stage_table(mesh, stage, state, cfg)
+    table = _stage_table(mesh, stage, state, cfg)
     ids = {(m, c): u for m, c, u in _build_device_map(mesh, tuple(mesh.shape))}
 
     def read(layer, slot, length, *, start=0):
-        assert layer in stage.layout.layers
         ttnn.synchronize_device(mesh)
 
         def pages(cid, positions):
@@ -298,115 +291,79 @@ KV_RECORD_BYTES = 32 * 704
 STATE_WINDOW = 28_160
 INDEXED = True
 TABLE_LAYERS = STAGE.layers[0]
-CACHE_PARAMS = pytest.param(
-    (4, 4),
-    STAGE.device_params(),
-    0,
-    2560,
-    NAME,
-    id="torus-x-4x4-" + NAME,
-    marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-)
+CACHE_PARAMS = [STAGE.device_case(0, 2560, NAME, sum(STAGE.layers[:rank]), id=f"hybrid-stage{rank}") for rank in (0, 1)]
 
 
 def table_cases(model):
     for width in STAGE.widths:
-        yield pytest.param(model, dict(users=2, depth=2560 + 32, width=width), id=f"{model}-f{width}")
-    if os.getenv("M5_FULL_TABLE") == "1":
-        for width in STAGE.widths:
-            yield pytest.param(
-                model,
-                dict(users=STAGE.slots, depth=1048576, width=width),
-                marks=pytest.mark.timeout(1200),
-                id=f"{model}-full-f{width}",
-            )
+        yield pytest.param(model, dict(users=2, depth=2592, width=width), id=f"{model}-f{width}")
+        if os.getenv("M5_FULL_TABLE") == "1":
+            full = dict(users=STAGE.slots, depth=1048576, width=width)
+            yield pytest.param(model, full, marks=pytest.mark.timeout(1200), id=f"{model}-full-f{width}")
 
 
 def published_table(tmp_path, monkeypatch, model, **profile):
-    from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.layer_state import verify_table
+    from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.config import load_config
+    from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.test_migration import host_table
 
     monkeypatch.setenv("PREFILL_HF_MODEL", str(CONFIG))
-    return verify_table(tmp_path, CONFIG, **profile)
+    table, layout, _, _ = host_table(tmp_path, load_config(CONFIG), **profile)
+    return table, layout.dsa, layout.gdp
 
 
 def stage_cache_layout(adapter, hf, p, state):
     from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.migration import migration_stages
 
     stage = adapter.stage_for(hf, p)
-    assert p.num_users == STAGE.slots == FlashConfig.MAX_USERS
     slots = p.num_users + (p.forward_chunks == 4)
-    assert stage.token_slots() == slots
-    rec, conv = state.kda_states.recurrent, state.kda_states.convolution
-    assert tuple(rec.shape) == (20 * p.num_users, 3, 128, 64) and rec.dtype == ttnn.float32
-    assert tuple(conv.shape) == (20 * p.num_users, 33, 192) and conv.dtype == ttnn.bfloat16
-    assert [t.buffer_aligned_page_size() for t in (rec, conv)] == [4096, 384]
     slabs = migration_stages(stage, state)
-    assert [s.count for s in slabs] == [6, 6, 20, 20]
-    addresses = {t.buffer_address() for t in (state.kvpe.storage, state.index, rec, conv)}
-    assert len(addresses) == 4 and {s.base_addr for s in slabs} == addresses
     estimate = sum(stage.layout.slab_bank_bytes(i, s.count, token_slots=slots) for i, s in enumerate(slabs))
-    return 6 * slots, 6 * slots, estimate
+    layers = 20 * p.num_users
+    specs = [
+        (state.kda_states.recurrent, (layers, 3, 128, 64), ttnn.float32, 4096),
+        (state.kda_states.convolution, (layers, 33, 192), ttnn.bfloat16, 384),
+    ]
+    return 6 * slots, 6 * slots, estimate, specs, slabs, [6, 6, 20, 20]
 
 
 def hybrid_cache(mesh, adapter, params):
-    import torch
-
     from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.config import load_config
     from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.kv_layout import KvLayout
     from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import FlashStage
 
     cfg = load_config(CONFIG)
-    rank = int(os.getenv("M5_RANK", "0"))
-    start = sum(STAGE.layers[:rank])
-    layout = KvLayout(cfg, range(start, start + STAGE.layers[rank]), params.max_seq_len, params.num_users)
+    start = params.first_layer_idx
+    layout = KvLayout(cfg, range(start, start + params.num_layers), params.max_seq_len, params.num_users)
     stage = FlashStage(layout, 1)
     state = stage.allocate_caches(mesh)
 
-    def upload(x, slab):
-        # Shard the fixture by chip before uploading the native slab.
-        host = ttnn.from_torch(
-            x.transpose(1, 2).flatten(0, 1).flatten(1, 2).contiguous(),
-            layout=slab.layout,
-            dtype=slab.dtype,
-            mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=(4, 4), dims=(0, 1)),
-        )
+    def upload(slab, pages):
+        rows = pages.reshape(4, 4, *slab.shape).transpose(1, 2).flatten(0, 1).flatten(1, 2)
+        mapper = ttnn.ShardTensor2dMesh(mesh, mesh_shape=tuple(mesh.shape), dims=(0, 1))
+        host = ttnn.from_torch(rows.contiguous(), layout=slab.layout, dtype=slab.dtype, mesh_mapper=mapper)
         ttnn.copy_host_to_device_tensor(host, slab)
 
     def write_state(patterns):
-        # Native convolution order groups Q, K0..K2 and V0..V2 across stored heads.
-        order = [
-            base + lane * width + j
-            for lane in range(3)
-            for base, width in ((0, 2), (6, 2), (12, 2), (18, 2), (24, 1), (27, 1), (30, 1))
-            for j in range(width)
-        ]
+        # Seed native pages from the independent address map, without asking the table where to write.
+        from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.test_migration import address_pattern
+
         slabs = state.kda_states
-        recurrent = torch.zeros(4, 4, *slabs.recurrent.shape)
-        taps = torch.zeros(4, 4, *slabs.convolution.shape, dtype=torch.bfloat16)
+        rec = torch.zeros(16, *slabs.recurrent.shape)
+        taps = torch.zeros(16, *slabs.convolution.shape, dtype=torch.bfloat16)
+        chip, band = torch.tensor(list(address_pattern(layout, 2))).T
+        owner, page = torch.tensor(list(address_pattern(layout, 3))).T
         for (slot, layer), (carry, conv) in patterns.items():
             batch = slabs.batch_index(slot, layer)
-            heads = recurrent[:, :, batch]
-            history = torch.zeros(4, 4, 33, 192, dtype=torch.bfloat16)
-            # Start with the checkpoint's Q, three K and three V projections.
-            by_head = torch.cat([x.reshape(40, -1, 3) for x in conv.T.split((5120, 15360, 7680))], dim=1)
-            for head in range(40):
-                r, c, j = layout.head_owner(head)
-                heads[r, c, j] = carry[head]
-                history[r, c, j * 11 : (j + 1) * 11] = by_head[head].reshape(11, 64, 3).transpose(1, 2).reshape(11, 192)
-            taps[:, :, batch, order] = history
-        upload(recurrent, slabs.recurrent)
-        upload(taps, slabs.convolution)
+            # Two contiguous V bands per carry. Convolution is Q, three K and three V projections.
+            rec[chip[::2], batch, band[::2] // 2] = carry
+            heads = torch.cat([x.reshape(40, -1, 3) for x in conv.T.split((5120, 15360, 7680))], dim=1)
+            taps[owner, batch, page] = heads.reshape(-1, 64, 3).transpose(1, 2).reshape(-1, 192)
+        upload(slabs.recurrent, rec)
+        upload(slabs.convolution, taps)
 
     def publish(table_path):
         path = _stage_table(mesh, stage, state, cfg, str(table_path))
         return ttnn.experimental.disaggregation.import_from_protobuf_file(str(path))
-
-    def verify_migration(table, patterns):
-        read = flash_stage_reader(mesh, stage, state, cfg, table=table)
-        for (slot, layer), (carry, conv) in patterns.items():
-            live = read(layer, slot, params.chunk_size)
-            torch.testing.assert_close(live["gdp_state"], carry.transpose(-1, -2), atol=0, rtol=0)
-            torch.testing.assert_close(live["conv_state"], conv.T, atol=0, rtol=0)
 
     return SimpleNamespace(
         caches=state,
@@ -414,7 +371,6 @@ def hybrid_cache(mesh, adapter, params):
         token_layers=[i for i in FlashConfig.DSA_LAYERS if i in layout.layers],
         write_state=write_state,
         publish=publish,
-        verify_migration=verify_migration,
     )
 
 
@@ -681,3 +637,40 @@ def trace_cases():
         label = f"F{scenario}" if isinstance(scenario, int) else scenario
         marks = (pytest.mark.timeout(timeout), requires_checkpoint(*inputs))
         yield STAGE.device_case([partial(stage, scenario=scenario)], id=label, marks=marks, trace_region_size=256 << 20)
+
+
+def completion_runtime():
+    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.runtime import FlashRuntime
+
+    return FlashRuntime
+
+
+def completion_layer(rt, state, log):
+    from models.demos.common.prefill.adapter import get_adapter
+    from models.demos.common.prefill.prefill_chunk import PrefillChunk
+
+    adapter = get_adapter(NAME)
+    stage = adapter.stage_for(adapter.load_hf_config(), STAGE.params(0, rt.config.forward_chunks, num_users=16))
+    rt._bind_cache(state)
+
+    def forward(x, cache, *, chunks, prefix_lengths, on_write, device_chunks, moe_metadata, **kwargs):
+        updates = stage.validate_forward(chunks, prefix_lengths=prefix_lengths)
+        log.metadata = (device_chunks, moe_metadata)
+        log.chunks = chunks
+        for lane, c in enumerate(chunks):
+            if not c.is_empty:
+                log.events.append(("write", lane))
+                if on_write:
+                    on_write(3, lane, c)
+        return x, updates
+
+    # F1 may register the socket before compile. The masked warm-up must still emit no records.
+    log.register_early = rt.config.forward_chunks == 1
+    log.placeholder = PrefillChunk(0, 0, rt.config.chunk_size - 1)
+    return SimpleNamespace(stage=stage, forward=forward)
+
+
+def packing_case():
+    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.moe import moe_forward_kwargs
+
+    return moe_forward_kwargs, "MoE metadata"

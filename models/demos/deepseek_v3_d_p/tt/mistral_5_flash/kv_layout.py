@@ -100,15 +100,5 @@ class KvLayout:
     def config_layers(self, cid):
         return self.gdp if KINDS[cid] in SNAPSHOT else self.dsa
 
-    def kv_record(self, slot: int, pos: int) -> tuple[int, int, int, int]:
-        """SP row, TP column, bank and record within the bank."""
-        if not 0 <= slot < self.slots or not 0 <= pos < self.max_seq or pos % RECORD:
-            raise ValueError("Invalid KV record")
-        chunk, offset = divmod(pos, self.chunk)
-        row, offset = divmod(offset, self.blk)
-        col, offset = divmod(offset, self.per_chip)
-        record = (slot * self.rows + chunk * self.per_chip + offset) // RECORD
-        return row, col, record % self.banks, record // self.banks
-
     def head_owner(self, head):
         return self.geo.head_owner(head)

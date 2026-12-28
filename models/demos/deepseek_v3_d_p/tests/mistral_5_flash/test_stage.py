@@ -47,15 +47,6 @@ def test_stage(cfg, rank, expect_error):
         packed.for_width(2)
     layout = s.layout
     assert layout.rows == 66560 and layout.padded_extent == 1064960
-    addresses = {layout.kv_record(0, p) for p in range(0, DEPTH, 32)}
-    assert len(addresses) == DEPTH // 32
-    assert addresses.isdisjoint(layout.kv_record(1, p) for p in range(0, DEPTH, 32))
-    for p in range(0, DEPTH, 32):
-        row, col, bank, index = layout.kv_record(count - 1, p)
-        assert (row, col) == (p // 640 % 4, p % 640 // 160)
-        assert index * 8 + bank == (count - 1) * (layout.rows // 32) + 5 * (p // 2560) + (p % 160) // 32
-    with expect_error(ValueError, "Invalid KV record"):
-        layout.kv_record(0, DEPTH)
 
 
 def test_forward_guards(cfg, expect_error):

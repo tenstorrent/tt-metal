@@ -18,12 +18,15 @@ from models.demos.deepseek_v3_d_p.tt.runners.adapters.mla import MLAPrefillAdapt
 
 class FlashAdapter(MLAPrefillAdapter):
     builds_missing_weight_cache = False
-    env_var = "M5_CHECKPOINT"
     name = "mistral_5_flash"
     model_config = FlashConfig
-    hf_model_default = ""
-    ttnn_cache_default = ""
-    prefill_trace_default = ""
+    hf_model_default = (
+        "/mnt/models/huggingface/hub/models--mistralai--NemoChonk-Flash-422B-A24B-Preview"
+        "/snapshots/9f04c09b0444936bcae65aff4709310582a5650a"
+    )
+    _root = "/mnt/weka/model-cache/scratch/mistralai/Mistral-5-Flash-Cache"
+    ttnn_cache_default = f"{_root}/prefill"
+    prefill_trace_default = f"{_root}/golden_traces/code_debug_7680"
     moe_impl = FlashConfig.MOE_IMPL
     l1_small_size = FlashConfig.L1_SMALL_SIZE
     supports_tp_shard_kv = True
@@ -39,13 +42,6 @@ class FlashAdapter(MLAPrefillAdapter):
     kv_check_type = FlashStateChecks
     read_slot_kv_and_check_pcc = staticmethod(check_slot)
 
-    @property
-    def hf_model_path(self):
-        path = super().hf_model_path
-        if not path:
-            raise ValueError("Set PREFILL_HF_MODEL or M5_CHECKPOINT for Flash")
-        return path
-
     def load_hf_config(self):
         return SimpleNamespace(**load_config(Path(self.hf_model_path)))
 
@@ -58,7 +54,7 @@ class FlashAdapter(MLAPrefillAdapter):
         return 3
 
     def weight_cache_path(self, mesh_shape, sp_axis=0):
-        root = os.environ.get("PREFILL_TTNN_CACHE")
+        root = os.environ.get("PREFILL_TTNN_CACHE", self.ttnn_cache_default)
         if not root:
             return None
         rows, cols = mesh_shape

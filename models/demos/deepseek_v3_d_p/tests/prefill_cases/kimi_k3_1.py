@@ -28,3 +28,19 @@ def packed_four(chunk):
 def single_forward(chunk):
     """Interleave two users with a partial final chunk."""
     return packed_schedule(chunk, 1, [2 * chunk, chunk + 704], ((0,), (1,), (0,), (1,)))
+
+
+def completion_runtime():
+    from models.demos.deepseek_v3_d_p.tt.kimi_k3.runtime import TtKimiK3Runtime
+
+    return TtKimiK3Runtime
+
+
+def packing_case():
+    from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import MoEBlockPacking
+
+    def fields(chunks, record=None):
+        packing = MoEBlockPacking(forward_metadata=record) if record is not None else MoEBlockPacking(chunks=chunks)
+        return dict(forward_chunks=len(chunks), **packing.ffn_kwargs())
+
+    return fields, None
