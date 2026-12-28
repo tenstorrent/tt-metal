@@ -29,6 +29,12 @@ CoreRangeSet get_worker_grid(
         return sub_core_grids.value();
     }
 
+    // Runs before the device op validates; device() below is null for host/unallocated input.
+    TT_FATAL(
+        input_tensor_a.storage_type() == StorageType::DEVICE,
+        "Ternary: input tensor must be on device, got storage type: {}",
+        input_tensor_a.storage_type());
+    TT_FATAL(input_tensor_a.is_allocated(), "Ternary: input tensor is not allocated");
     auto* device = input_tensor_a.device();
     // An ND_SHARDED config is_sharded() with an empty shard_spec(); its grid is in nd_shard_spec().
     auto get_sub_device_workers = [device](const MemoryConfig& config) -> std::optional<CoreRangeSet> {

@@ -2,26 +2,17 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Shared by the latent engine's engine-core data-movement kernels (engine_dram_reader, engine_row_exchange_writer):
-// their common named compile-time args (moe_tail_named_args, tail_named_args.hpp; moe_tail_program_factory
-// engine_workload gives them from TailEngineGeometry; each kernel's tensor accessors are its positional compile-time
-// args from offset 0), the CB and semaphore ids, and the per-step words' layout.
-//
-// The engine: engine_columns x (2 num_pairs) cores; core (column, row) is in pair row % num_pairs and K half
-// row / num_pairs. The call's row tiles are steps, dealt round-robin over the pairs (step s of pair p is the call's row
-// tile s num_pairs + p). Row blocks (the kernels' own loop): a step's global index g = block x steps + s (steps: my
-// pair's steps a block, the same on every core of a row and of its partner). The slots other cores address absolutely
-// (the ring CB_RING and the squares slots CB_ROW_SQUARES by g % ring_slots, the exchange CB_EXCHANGE_RECEIVE by
-// g % max_steps) follow the CBs' pointers, which advance a slot a step across blocks; the landing slots CB_LANDING are
-// a block's (step s at slot s): the compute pushes a whole CB a block (its own steps' tiles, then filler) and the
-// writer pops it whole, so the pointer is back at the base every block.
+// Common NoC state for the projection reader, writer and dedicated output workers.
+// Each pair covers one row tile per step. Both halves advance their ring and
+// exchange slots across blocks, while landing windows follow resident_blocks.
 
 #pragma once
 
 #include <cstdint>
+#include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/moe_block_args.hpp"
 #include "api/dataflow/dataflow_api.h"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/tile_bytes.hpp"
-#include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_tail/device/kernels/tail_named_args.hpp"
+#include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_tail/device/kernels/latent_engine/resident_blocks.hpp"
 
 // the latent's K tiles a K half (latent_dim / 32 / 2): every core's matmul runs over one half
 constexpr uint32_t k_half_tiles = get_named_compile_time_arg_val(moe_tail_named_args::kKHalfTiles);
@@ -29,7 +20,6 @@ constexpr uint32_t k_half_tiles = get_named_compile_time_arg_val(moe_tail_named_
 constexpr uint32_t row_tiles_per_chunk = get_named_compile_time_arg_val(moe_tail_named_args::kRowTilesPerChunk);
 // (= the TP group's chips)
 constexpr uint32_t num_chunks = get_named_compile_time_arg_val(moe_tail_named_args::kNumChunks);
-constexpr uint32_t engine_columns = get_named_compile_time_arg_val(moe_tail_named_args::kEngineColumns);
 // (W' is bfloat8_b or bfloat16)
 constexpr uint32_t w_tile_bytes = get_named_compile_time_arg_val(moe_tail_named_args::kWTileBytes);
 // (chosen to fit the free L1)
@@ -40,52 +30,111 @@ constexpr uint32_t latent_tiles = get_named_compile_time_arg_val(moe_tail_named_
 // sum of squares, fp32 tiles
 constexpr uint32_t exchange_tiles = get_named_compile_time_arg_val(moe_tail_named_args::kExchangeTiles);
 constexpr uint32_t num_pairs = get_named_compile_time_arg_val(moe_tail_named_args::kNumPairs);
-// (the most steps a pair has a block)
-constexpr uint32_t max_steps = get_named_compile_time_arg_val(moe_tail_named_args::kMaxSteps);
 
-// Semaphore ids (moe_tail_program_factory: engine cores 0 .. 6, port cores 0 .. 1 - see gather_port_common.hpp):
-//  PARTNER_EXCHANGE_SEM: the partner's exchanges landed here (cumulative over the blocks: wait g + 1);
-//  SLOTS_FREE_SEM: the row's cores' steps done, their ring / squares slots free (cumulative:
-//    engine_columns (g - ring_slots + 1));
-//  W_LOADED_SEM: the W' K ranges landed, a bit a range (once a call);
-//  W_GATE_COUNT_SEM / W_GATE_GO_SEM: the W' loads' gate (every core's first own rows read before any W' load);
-//  BLOCK_GATE_COUNT_SEM / BLOCK_GATE_GO_SEM: the gate a row block (the lead's count-ins, the writers' go). Loop 0 opens
-//    once every engine core zeroed its step words; block b > 0 once every engine writer and every port reader is done
-//    with block b - 1 - nothing reads block b - 1's landing slots any more: the writers pop them, the port writers send
-//    their ready (the previous chip lands block b's shares only after it). The lead also releases the gather ports
-//    (gather_port_common.hpp PORT_READER_GO_SEM / PORT_WRITER_GO_SEM).
-constexpr uint32_t PARTNER_EXCHANGE_SEM = 0, SLOTS_FREE_SEM = 1, W_LOADED_SEM = 2, W_GATE_COUNT_SEM = 3,
-                   W_GATE_GO_SEM = 4, BLOCK_GATE_COUNT_SEM = 5, BLOCK_GATE_GO_SEM = 6;
-constexpr uint32_t PORT_READER_GO_SEM = 0, PORT_WRITER_GO_SEM = 1;
-
-// CB ids (moe_tail_program_factory's engine_cb, the same names)
-constexpr uint32_t CB_UP_WEIGHTS = 0, CB_RING = 1, CB_ROW_SQUARES = 2, CB_MY_SQUARES = 3, CB_ONES = 4,
-                   CB_EXCHANGE_SEND = 6, CB_EXCHANGE_RECEIVE = 8, CB_SHARED_EXPERT = 9, CB_OUTPUT = 10, CB_LANDING = 11,
-                   CB_OWN_ROWS = 12, CB_STEP_WORDS = 16;
-
-// The per-step words: this call's (CB_STEP_WORDS, right after the landing CB on the engine and the port cores: one
-// address everywhere), zeroed once a call (block 0) by every engine core's reader before the zero gate, then counted
-// per block - block b's thresholds are l + 1 (landed, a column's share) and (l + 1) engine_columns (the row's squares).
-// A word is 16 B apart from the next: the L1 alignment of a NoC write / atomic, so one word's update never touches
-// another's. In words of 16 B, in order:
-//   kind 0, [0, max_steps): step s landed here (my share, own or gathered);
-//   kind 1, [max_steps, 2 max_steps): only kind 1 step 0 is used - the source word of the share-count multicast;
-//   kind 2, [2 max_steps, 3 max_steps): step s's squares tiles of the row in (engine_columns of them a block);
-//   kind 3 step 0, at 3 max_steps: the block gate go's source word (the lead's multicast reads it);
-//   then [3 max_steps + 1, + max_steps x engine_columns): step s's share of column c in (word s engine_columns + c).
-constexpr uint32_t STEP_WORD_BYTES = 16;
-constexpr uint32_t STEP_WORDS_BYTES = STEP_WORD_BYTES * (3 * max_steps + 1 + max_steps * engine_columns);
-// the word of `kind` for `step` (kind 3: step 0 only); the share-arrival words come after them
+// A landing window starts with one counter per step for landed shares,
+// then one per step for square arrivals. Four local control words precede
+// the per-step, per-column arrival flags. NoC words are 16-byte aligned.
+constexpr uint32_t STEP_WORD_BYTES = transport::kStepWordBytes;
+constexpr uint32_t STEP_WORDS_BYTES = transport::step_words_bytes(max_steps, engine_columns);
 FORCE_INLINE uint32_t step_word_offset(uint32_t kind, uint32_t step) {
     return STEP_WORD_BYTES * (kind * max_steps + step);
 }
 FORCE_INLINE uint32_t share_word_offset(uint32_t step, uint32_t column) {
-    return STEP_WORD_BYTES * (3 * max_steps + 1 + step * engine_columns + column);
+    return STEP_WORD_BYTES * (transport::share_word_base(max_steps) + step * engine_columns + column);
 }
-constexpr uint32_t STEP_LANDED = 0, STEP_SHARES = 1, STEP_SQUARES = 2, STEP_BLOCK_GO = 3;
+constexpr uint32_t STEP_LANDED = 0, STEP_SQUARES = 1, STEP_SHARES = 2;
+constexpr uint32_t SUM_READY_SLOT = 1, INPUT_READY_SLOT = 2, BLOCK_GO_SLOT = 3;
+
+#if defined(ARCH_BLACKHOLE)
+constexpr bool dual_noc_input = num_chunks == 4 && num_pairs == transport::kPairs &&
+                                engine_columns == transport::kColumns && k_half_tiles == transport::kHalfTiles &&
+                                exchange_tiles == 4 && ring_slots >= 3 && (max_steps == 4 || max_steps == 8) &&
+                                row_tiles_per_chunk * num_chunks == max_steps * num_pairs &&
+                                block_capacity == resident_blocks;
+#else
+constexpr bool dual_noc_input = false;
+#endif
+
+// First-block reads use the two NoCs on disjoint row ranges. On the
+// four-step layout, reverse the 6/26 split between K panels to balance traffic.
+constexpr bool split_input =
+    dual_noc_input && transport::is_short_projection(transport_mask, block_capacity, max_steps);
+constexpr uint32_t tile_height = tt::constants::TILE_HEIGHT;
+FORCE_INLINE uint32_t reader_rows(uint32_t first, uint32_t pair) {
+    if constexpr (split_input) {
+        constexpr uint32_t light_rows = 6;  // Tuned on the Blackhole TP4 ring.
+        return first < k_half_tiles / 2 ? light_rows : tile_height - light_rows;
+    }
+    return dual_noc_input && (first >= k_half_tiles / 2 || (pipeline_blocks && pair == 0)) ? 0 : tile_height;
+}
+
+// A local input share occupies a fixed slot until compute tilizes it.
+// Rotate requests across DRAM banks without changing the row layout.
+template <typename Accessor>
+FORCE_INLINE void read_input_share(
+    const Accessor& rows,
+    uint32_t destination,
+    uint32_t row_tile,
+    uint32_t k_first,
+    uint32_t tiles,
+    uint32_t rotation,
+    uint32_t first,
+    uint32_t end) {
+    constexpr uint32_t row_bytes = moe_block_tiles::kBf16TileBytes / tile_height;
+    for (uint32_t j = first; tiles && j < end; ++j) {
+        const uint32_t i = (j + rotation) % tile_height;
+        noc_async_read(
+            rows.get_noc_addr(row_tile * tile_height + i, k_first * row_bytes),
+            destination + i * tiles * row_bytes,
+            tiles * row_bytes);
+    }
+}
 
 FORCE_INLINE volatile tt_l1_ptr uint32_t* semaphore(uint32_t id) {
     return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(id));
 }
+
+// The K3.1 transport skips columns 0 and 5 in the rectangle, 2 and 7 in the folded layout.
+// Use their first three steps for five independent, aligned weight flags. The
+// reader clears the words before the start gate. No flag is reused within a call.
+constexpr bool linked_weights = dual_noc_input && transport_mask != 0;
+static_assert(!linked_weights || 2 * max_steps >= num_pairs);
+FORCE_INLINE volatile tt_l1_ptr uint32_t* weight_flag(uint32_t words, uint32_t part) {
+    return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
+        words + share_word_offset(part / 2, transport::weight_flag_column(transport_mask, part)));
+}
+FORCE_INLINE bool weight_ready(uint32_t words, uint32_t part) {
+    if constexpr (linked_weights) {
+        return *weight_flag(words, part) != 0;
+    }
+    return (*semaphore(W_LOADED_SEM) >> part) & 1;
+}
+
 // `step` of `pair`: the call's row tile
 FORCE_INLINE uint32_t step_row_tile(uint32_t step, uint32_t pair) { return step * num_pairs + pair; }
+
+// Only landing data, its ready counter and the corresponding tensor rows
+// use this index. Ring credits and the exchange advance in compute order.
+constexpr uint32_t landing_step(uint32_t step, bool split_packets, uint32_t pair) {
+    if (!split_packets || num_pairs != transport::kPairs || num_chunks != 4) {
+        return step;
+    }
+    if (max_steps == 4 && row_tiles_per_chunk == num_pairs && pair + 1 == num_pairs) {
+        // The backward port sends pair four second. Take that neighbor first.
+        return step == 1 ? 2 : (step == 2 ? 1 : step);
+    }
+    if (max_steps == 8 && row_tiles_per_chunk == 2 * num_pairs) {
+        // Take the first row from both neighbors before either second row.
+        return step == 3 ? 4 : (step == 4 ? 3 : step);
+    }
+    return step;
+}
+
+FORCE_INLINE uint64_t peer_addr(uint32_t xy, uint32_t address) { return get_noc_addr(xy & 65535, xy >> 16, address); }
+
+// Restore the original TP chunk order for both the projection and finish workers.
+FORCE_INLINE uint32_t output_row(uint32_t step, uint32_t pair, uint32_t chunk_order) {
+    const uint32_t row = step_row_tile(landing_step(step, transport_mask != 0, pair), pair);
+    return moe_block_args::arg(chunk_order + row / row_tiles_per_chunk) * row_tiles_per_chunk +
+           row % row_tiles_per_chunk;
+}

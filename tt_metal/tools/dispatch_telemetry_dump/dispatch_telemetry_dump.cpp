@@ -16,8 +16,8 @@
 #include <fmt/core.h>
 
 #include <tt-metalium/experimental/dispatch_telemetry.hpp>
-#include <tt-umd/pcie/pci_device.hpp>
 #include <tt-umd/tt_device/tt_device.hpp>
+#include <tt-umd/tt_device/tt_device_factory.hpp>
 
 namespace {
 
@@ -82,7 +82,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    const std::vector<int> pci_device_ids = tt::umd::PCIDevice::enumerate_devices();
+    const std::vector<int> pci_device_ids = tt::umd::enumerate_tt_devices();
     if (pci_device_ids.empty()) {
         fmt::print(stderr, "No PCIe devices found.\n");
         return 1;
@@ -106,7 +106,7 @@ int main(int argc, char** argv) {
     }
 
     const int pci_device_id = pci_device_ids.at(device_index);
-    std::unique_ptr<tt::umd::TTDevice> tt_device = tt::umd::TTDevice::create(pci_device_id);
+    std::unique_ptr<tt::umd::TTDevice> tt_device = tt::umd::create_tt_device(pci_device_id);
     tt_device->init_device();
 
     tt::tt_metal::DispatchTelemetry telemetry(*tt_device);

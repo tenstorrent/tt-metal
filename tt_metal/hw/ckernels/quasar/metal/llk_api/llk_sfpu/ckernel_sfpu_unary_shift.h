@@ -63,7 +63,7 @@ inline void calculate_right_shift(const uint shift_amt) {
             sfpi::vUInt res = sfpi::as<sfpi::vUInt>(v) >> eff;
             if constexpr (DATA_FORMAT == DataFormat::Int32) {
                 v_if(v < 0) { res = res | sign_mask; }
-                v_endif;
+                v_endif
             }
             sfpi::dst_reg[0].mode<sfpi::DataLayout::I32>() = sfpi::as<sfpi::vInt>(res);
         }

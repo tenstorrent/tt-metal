@@ -10,28 +10,25 @@
 //      cores signalled) is line-multicast in this sender's direction(s) into the same core's output shard on every
 //      peer, the last packet again fused with the semaphore increment.
 
-#include "ttnn/operations/ccl/shared_with_host/ccl_runtime_args.hpp"
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "api/dataflow/global_semaphore.h"
 #include "api/tensor/tensor_accessor.h"
+#include "experimental/kernel_args.h"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_manager.hpp"
 #include "tt_metal/fabric/hw/inc/noc_addr.h"
+#include "tt_metal/fabric/hw/inc/packet_header_pool.h"
 #include "cpp/ttnn/operations/ccl/common/kernels/minimal_ccl_common.hpp"
 #include <algorithm>
 #include <cstdint>
 
-constexpr uint32_t my_chip_id = get_compile_time_arg_val(0);
-constexpr uint32_t reserved_packet_header_cb_id = get_compile_time_arg_val(1);
-constexpr uint32_t cb_rs_id = get_compile_time_arg_val(2);
-constexpr uint32_t cb_ag_id = get_compile_time_arg_val(3);
-constexpr uint32_t in_page_size = get_compile_time_arg_val(4);
-constexpr uint32_t out_page_size = get_compile_time_arg_val(5);
-constexpr uint32_t chunk_tiles = get_compile_time_arg_val(6);
-constexpr uint32_t in_pages_per_packet = get_compile_time_arg_val(7);
-constexpr uint32_t out_pages_per_packet = get_compile_time_arg_val(8);
-constexpr auto out_args = TensorAccessorArgs<9>();
-constexpr auto buffer_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
+constexpr uint32_t my_chip_id = get_arg(args::my_chip_id);
+constexpr uint32_t in_page_size = get_arg(args::in_page_size);
+constexpr uint32_t out_page_size = get_arg(args::out_page_size);
+constexpr uint32_t chunk_tiles = get_arg(args::chunk_tiles);
+constexpr uint32_t in_pages_per_packet = get_arg(args::in_pages_per_packet);
+constexpr uint32_t out_pages_per_packet = get_arg(args::out_pages_per_packet);
 
 FORCE_INLINE void send_chunk_packet(
     tt::tt_fabric::WorkerToFabricEdmSender& connection,
@@ -55,41 +52,31 @@ FORCE_INLINE void send_chunk_packet(
 }
 
 void kernel_main() {
-    size_t arg_idx = 0;
-    const uint32_t num_rs_chunks = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t num_ag_chunks = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t fwd_range = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t bwd_range = get_arg_val<uint32_t>(arg_idx++);
-    const size_t rs_arg_base = arg_idx;  // per chunk: (noc x << 16 | y), (direction << 8 | hops), buffer shard id
-    arg_idx += 3 * num_rs_chunks;
-    const size_t ag_arg_base = arg_idx;  // per chunk: (noc x << 16 | y), output shard id
-    arg_idx += 2 * num_ag_chunks;
+    const uint32_t num_rs_chunks = get_arg(args::num_rs_chunks);
+    const uint32_t num_ag_chunks = get_arg(args::num_ag_chunks);
+    const uint32_t fwd_range = get_arg(args::fwd_range);
+    const uint32_t bwd_range = get_arg(args::bwd_range);
+    const uint32_t rs_arg_base = 0;  // varargs, per chunk: (noc x << 16 | y), (direction << 8 | hops), buffer shard id
+    const uint32_t ag_arg_base = 3 * num_rs_chunks;  // then per chunk: (noc x << 16 | y), output shard id
 
     // Only start the open here; open_finish (a barrier) runs after the header setup below.
-    auto fabric_connection =
-        FabricConnectionManager::build_from_args<FabricConnectionManager::BUILD_AND_OPEN_CONNECTION_START_ONLY>(
-            arg_idx);
+    auto fabric_connection = FabricConnectionManager::build_from_optional_bindings<
+        FabricConnectionManager::BUILD_AND_OPEN_CONNECTION_START_ONLY>(
+        fabric::get_token_if_present<"forward">(), fabric::get_token_if_present<"backward">());
 
-    const uint32_t sem_addr = get_common_arg_val<uint32_t>(ttnn::ccl::AllReduceSemaphoreCommonArgs::semaphore);
-    const uint32_t out_addr = get_common_arg_val<uint32_t>(1);
-    const uint32_t buffer_addr = get_common_arg_val<uint32_t>(2);
+    const uint32_t sem_addr = GlobalSemaphore(global_sem::semaphore).address();
 
     Noc noc;
-    const auto out_tensor = TensorAccessor(out_args, out_addr);
-    const auto reduction_buffer = TensorAccessor(buffer_args, buffer_addr);
+    const auto out_tensor = TensorAccessor(tensor::output);
+    const auto reduction_buffer = TensorAccessor(tensor::buffer);
     // Our slot in the reduction buffer shard of every owner core. The buffer has the same address on every device.
     const uint32_t slot_offset = my_chip_id * chunk_tiles * in_page_size;
 
-    CircularBuffer cb_packet_header(reserved_packet_header_cb_id);
-    CircularBuffer cb_rs(cb_rs_id);
-    CircularBuffer cb_ag(cb_ag_id);
+    DataflowBuffer cb_rs(dfb::rs);
+    DataflowBuffer cb_ag(dfb::ag);
 
-    cb_packet_header.reserve_back(1);
-    auto* pkt_hdr_forward = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(cb_packet_header.get_write_ptr());
-    cb_packet_header.push_back(1);
-    cb_packet_header.reserve_back(1);
-    auto* pkt_hdr_backward = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(cb_packet_header.get_write_ptr());
-    cb_packet_header.push_back(1);
+    auto* pkt_hdr_forward = PacketHeaderPool::allocate_header();
+    auto* pkt_hdr_backward = PacketHeaderPool::allocate_header();
 
     if (fabric_connection.is_logically_connected()) {
         fabric_connection.open_finish();
@@ -97,9 +84,9 @@ void kernel_main() {
 
     // 1. Reduce-scatter: unicast each remote-owned chunk into its owner's slot my_chip_id.
     for (uint32_t i = 0; i < num_rs_chunks; i++) {
-        const uint32_t xy = get_arg_val<uint32_t>(rs_arg_base + 3 * i);
-        const uint32_t route = get_arg_val<uint32_t>(rs_arg_base + 3 * i + 1);
-        const uint32_t buffer_shard_id = get_arg_val<uint32_t>(rs_arg_base + 3 * i + 2);
+        const uint32_t xy = get_vararg(rs_arg_base + 3 * i);
+        const uint32_t route = get_vararg(rs_arg_base + 3 * i + 1);
+        const uint32_t buffer_shard_id = get_vararg(rs_arg_base + 3 * i + 2);
         const uint8_t noc_x = xy >> 16;
         const uint8_t noc_y = xy & 0xFFFF;
         const bool forward = (route >> 8) == 0;
@@ -141,8 +128,8 @@ void kernel_main() {
         cb_ag.wait_front(num_ag_chunks * chunk_tiles);
         uint32_t l1_read_addr = cb_ag.get_read_ptr();
         for (uint32_t j = 0; j < num_ag_chunks; j++) {
-            const uint32_t xy = get_arg_val<uint32_t>(ag_arg_base + 2 * j);
-            const uint32_t out_shard_id = get_arg_val<uint32_t>(ag_arg_base + 2 * j + 1);
+            const uint32_t xy = get_vararg(ag_arg_base + 2 * j);
+            const uint32_t out_shard_id = get_vararg(ag_arg_base + 2 * j + 1);
             const uint8_t noc_x = xy >> 16;
             const uint8_t noc_y = xy & 0xFFFF;
             const uint64_t sem_noc_addr = safe_get_noc_addr(noc_x, noc_y, sem_addr, 0);

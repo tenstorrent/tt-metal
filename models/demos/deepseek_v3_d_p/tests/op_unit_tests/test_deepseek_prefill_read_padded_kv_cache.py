@@ -18,8 +18,8 @@ the read layers. This is how a pipeline stage forwards a chunk's stored KV rows 
 - Determinism: repeated eager reads and trace replays return identical rows (check_determinism).
 - Rejections: each validated precondition, as one mutation of a call that passes, fails with its message.
 
-The op's fabric path (one whole-mesh program with a chip table) is not reached here: these meshes open no fabric. Its
-device time at GLM-5.4's handoff read is gated in test_deepseek_prefill_read_padded_kv_cache_perf.py.
+The per-device rank is supplied through common runtime arguments even without fabric.
+Device time at GLM-5.4's handoff read is gated in test_deepseek_prefill_read_padded_kv_cache_perf.py.
 
 All tests share one mesh per shape (the module-scoped mesh_device below); each frees the device memory it allocates,
 which the autouse fixture below checks.
@@ -35,10 +35,10 @@ import ttnn
 from models.common.utility_functions import is_blackhole
 from models.demos.deepseek_v3_d_p.tests import _reuse
 from models.demos.deepseek_v3_d_p.tests.attn_res.assertions import assert_bit_identical
-from models.demos.deepseek_v3_d_p.tests.measure.determinism import check_determinism
-from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat, init_mla_kv_cache
 from tt_py_test_utils_common.device_params import get_updated_device_params
+from tt_py_test_utils_common.measure.determinism import check_determinism
+from tt_py_test_utils_common.measure.trace import TracedStep
 
 NUM_USERS = 2
 NUM_LAYERS = 3

@@ -20,6 +20,7 @@
 #include <gtest/gtest.h>
 #include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include "tests/tt_metal/tt_metal/api/allocator/hybrid_allocator_fixture.hpp"
 #include <tt-metalium/experimental/per_core_allocation/allocator_state.hpp>
@@ -150,6 +151,30 @@ TEST_F(PerCoreAllocationTest, PerCoreAndLockstepCoexist) {
         auto pc_addr = per_core::get_per_core_address(*per_core_buf, cores[i]);
         EXPECT_NE(lockstep_addr, pc_addr) << "Lockstep address overlaps per-core address at core " << i;
     }
+}
+
+// Guards against over-reserving L1 for small pages. Rounding every page up to the allocator's minimum allocation
+// size (the DRAM alignment) would reserve several times the L1 the buffer uses.
+TEST_F(PerCoreAllocationTest, LockstepSmallPagesReserveL1AlignedSize) {
+    auto* device = this->devices_[0]->impl().get_devices()[0];
+    const auto& allocator = device->allocator_impl();
+    // The smallest page, laid out at the L1 alignment.
+    const DeviceAddr page_size = allocator->get_alignment(BufferType::L1);
+    const DeviceAddr min_allocation_size = allocator->get_alignment(BufferType::DRAM);
+    if (page_size >= min_allocation_size) {
+        GTEST_SKIP() << "L1 alignment is not finer than DRAM alignment";
+    }
+    constexpr DeviceAddr PAGES_PER_BANK = 4;
+    const uint32_t num_banks = allocator->get_num_banks(BufferType::L1);
+    const DeviceAddr size = num_banks * PAGES_PER_BANK * page_size;
+
+    // Two top-down buffers sit back to back, so their distance is what one of them reserves per bank.
+    auto upper = BufferImpl::create(device, size, page_size, BufferType::L1, std::nullopt, /*bottom_up=*/false);
+    auto lower = BufferImpl::create(device, size, page_size, BufferType::L1, std::nullopt, /*bottom_up=*/false);
+
+    // The pages take PAGES_PER_BANK * page_size per bank, rounded up once to the minimum allocation size. Rounding
+    // every page instead would reserve the larger PAGES_PER_BANK * min_allocation_size.
+    EXPECT_EQ(upper->address() - lower->address(), tt::round_up(PAGES_PER_BANK * page_size, min_allocation_size));
 }
 
 TEST_F(PerCoreAllocationTest, PerCoreSkipsPersistentL1OnSameCore) {

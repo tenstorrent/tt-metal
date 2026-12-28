@@ -41,15 +41,13 @@ def _memcfg(mesh, spec):
 
 
 def _upload(x, mesh, spec, dt):
-    tt = U.to_tt(x, mesh, dtype=U.DTYPES[dt])
+    tt = U.to_tt(x, mesh, dtype=U.bf8_dtype(dt))
     return tt if spec == "dram" else U.op("to_memory_config")(tt, _memcfg(mesh, spec))
 
 
 def _run(mesh, shape, a_dt, b_dt, a_mem, b_mem, out_mem):
-    if "bfp8" in (a_dt, b_dt):
-        # The Quasar binary_ng gate refuses mixed a/b dtypes (math/pack reconfig is a no-op, so the operand
-        # switch is unvalidated) and block-float formats (Quasar's format set is MX; the validator rejects bf8_b).
-        U.xfail_on_quasar("Quasar binary add: mixed bf16 + bfloat8_b operands unsupported (QUASAR_PARITY_GAPS.md §1)")
+    # bfloat8_b runs as the ``TTNN_GRAPH_OPS_BF8_AS_*`` stand-in when one is set (see ``op_utils.bf8_dtype``).
+    U.xfail_bf8_on_quasar(a_dt, b_dt)
     a = U.torch_rand(shape)
     b = U.torch_rand(shape)
     tt_a = _upload(a, mesh, a_mem, a_dt)
