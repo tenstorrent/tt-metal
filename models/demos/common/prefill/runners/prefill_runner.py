@@ -2293,20 +2293,6 @@ def _serve_request(
             recv_dflash_partial=dflash_separate and not is_first_rank,
             hang_detector=hang_detector,
         )
-        if output_check.enabled() and runtime.config.is_last_rank:
-            kv = kv_caches.kvpe
-            num_cache_layers = kv.storage.shape[0] // runtime.config.cache_num_users
-            output_check.check_output_finite(
-                rank,
-                kv,
-                mesh_device,
-                layer=num_cache_layers - 1,
-                num_layers=num_cache_layers,
-                slot_extents=extents,
-                chunk_size=CHUNK_SIZE,
-                sp_axis=SP_AXIS,
-                tp_axis=TP_AXIS,
-            )
     finally:
         if hang_detector is not None:
             hang_detector.stop()
@@ -2322,6 +2308,23 @@ def _serve_request(
             producer.shutdown()
         if router is not None:
             router.stop()
+
+    # Finish the completion handshake on every rank before the last rank scans its caches.
+    # A full-depth scan can outlast the router's wait for a peer to stop.
+    if output_check.enabled() and runtime.config.is_last_rank:
+        kv = kv_caches.kvpe
+        num_cache_layers = kv.storage.shape[0] // runtime.config.cache_num_users
+        output_check.check_output_finite(
+            rank,
+            kv,
+            mesh_device,
+            layer=num_cache_layers - 1,
+            num_layers=num_cache_layers,
+            slot_extents=extents,
+            chunk_size=CHUNK_SIZE,
+            sp_axis=SP_AXIS,
+            tp_axis=TP_AXIS,
+        )
 
 
 if __name__ == "__main__":
