@@ -35,9 +35,9 @@ inline tt::tt_metal::ComputeHardwareConfig make_bcast_compute_hw_config(
     const tt::tt_metal::DFBSpecName& in1,
     const std::optional<tt::tt_metal::DFBSpecName>& out_self_loop = std::nullopt) {
     tt::tt_metal::ComputeHardwareConfig config;  // legacy ComputeConfigDescriptor{} defaults
-    const bool a_fp32 = a.dtype() == DataType::FLOAT32;
-    const bool b_fp32 = b.dtype() == DataType::FLOAT32;
-    const bool out_fp32 = output.dtype() == DataType::FLOAT32;
+    const bool a_fp32 = a.dtype() == tt::tt_metal::DataType::FLOAT32;
+    const bool b_fp32 = b.dtype() == tt::tt_metal::DataType::FLOAT32;
+    const bool out_fp32 = output.dtype() == tt::tt_metal::DataType::FLOAT32;
     if (a_fp32 || b_fp32 || out_fp32) {
         config.enable_32_bit_dest = true;
         if (a_fp32) {
