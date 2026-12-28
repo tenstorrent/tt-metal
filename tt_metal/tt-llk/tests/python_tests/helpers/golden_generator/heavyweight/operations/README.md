@@ -376,7 +376,7 @@ output lattice**, which a golden that only casts dtypes is not.
 ## `MatmulGolden` — `pipelines/matmul.py`
 
 ```python
-MatmulGolden(math_fidelity=MathFidelity.HiFi4, arch=None, blocks=None)
+MatmulGolden(math_fidelity=MathFidelity.HiFi4, transpose_srcA=Transpose.No, arch=None, blocks=None)
 ```
 
 A matmul decomposes into fidelity phases exactly as an element-wise multiply
