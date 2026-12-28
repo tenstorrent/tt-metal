@@ -15,7 +15,8 @@ slot and start, so that cache runs eager.
 
 The input arrives TP-sharded on hidden. Its TP all-gather runs inside the QKV matmul
 (``all_gather_minimal_matmul_async``, as DeepSeek V3's dense FFN gathers into gate|up), so the matmul starts on the
-local shard while the peers' shards arrive. Its gather buffer and semaphores are shared per mesh and built at
+local shard while the peers' shards arrive. Its output, the heads and the attention output live in L1 until the next op
+reads them. Its gather buffer and semaphores are shared per mesh and built at
 construction, before any trace capture.
 """
 
@@ -154,7 +155,7 @@ class ErgoAttention:
                 compute_with_storage_grid_size=qkv_grid,
             ),
             compute_kernel_config=self.qkv_compute,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            memory_config=ttnn.L1_MEMORY_CONFIG,
             dtype=ttnn.bfloat16,
             topology=ccl_manager.topology,
             cluster_axis=mesh_config.tp_axis,
@@ -182,10 +183,15 @@ class ErgoAttention:
         xqkv = ttnn.experimental.all_gather_minimal_matmul_async(
             input_tensor=x, weight_tensor=self.wqkv, **self.qkv_gather
         )[0]
-        q, k, v = split_qkv_heads_prefill(xqkv, self.local_heads, 1)
+        q, k, v = split_qkv_heads_prefill(xqkv, self.local_heads, 1, memory_config=ttnn.L1_MEMORY_CONFIG)
         xqkv.deallocate(True)
+        # The ring SDPA takes its query from DRAM.
         q_normed = ttnn.rms_norm(
-            q, weight=self.q_norm, epsilon=self.config.rms_norm_eps, compute_kernel_config=self.norm_compute
+            q,
+            weight=self.q_norm,
+            epsilon=self.config.rms_norm_eps,
+            compute_kernel_config=self.norm_compute,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG if self.is_global else ttnn.L1_MEMORY_CONFIG,
         )
         k_normed = ttnn.rms_norm(
             k, weight=self.k_norm, epsilon=self.config.rms_norm_eps, compute_kernel_config=self.norm_compute
@@ -195,7 +201,14 @@ class ErgoAttention:
         q, k = q_normed, k_normed
         if not self.is_global:
             start = metadata.actual_start
-            q_rot = apply_rope(q, rope_mats, transformation_mat, kv_actual_global=start, cluster_axis=axis)
+            q_rot = apply_rope(
+                q,
+                rope_mats,
+                transformation_mat,
+                kv_actual_global=start,
+                cluster_axis=axis,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
             k_rot = apply_rope(k, rope_mats, transformation_mat, kv_actual_global=start, cluster_axis=axis)
             q.deallocate(True)
             k.deallocate(True)
@@ -259,7 +272,7 @@ class ErgoAttention:
             **read,
         )
         q.deallocate(True)
-        heads = concat_heads(out)
+        heads = concat_heads(out, memory_config=ttnn.L1_MEMORY_CONFIG)
         out.deallocate(True)
         out = ttnn.experimental.matmul_reduce_scatter_prefill(
             heads,
@@ -269,6 +282,7 @@ class ErgoAttention:
             topology=self.ccl.topology,
             num_links=self.ccl.num_links,
             compute_kernel_config=self.wo_compute,
+            memory_config=ttnn.L1_MEMORY_CONFIG,
             use_column_major_ccl=True,
         )
         heads.deallocate(True)
