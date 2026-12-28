@@ -6,6 +6,8 @@
 The fold drops one NoPE key dimension, whose share of the scores is lost.
 """
 
+from pathlib import Path
+
 import torch
 from safetensors.torch import save_file
 
@@ -14,7 +16,7 @@ from models.demos.deepseek_v3_d_p.utils.kv_folds import INDEX_KEY_DIM, INDEX_ROP
 DROPPED_KEY_DIM = 100
 
 
-def save_synthetic_folds(path, key_bias: torch.Tensor, layer: int, seed: int = 0) -> None:
+def save_synthetic_folds(path: Path, key_bias: torch.Tensor, layer: int, seed: int = 0) -> None:
     """Write ``layer``'s IndexerKeyFold for keys whose norm has the bias ``key_bias`` [128]."""
     generator = torch.Generator().manual_seed(seed)
     order = torch.arange(INDEX_KEY_DIM)

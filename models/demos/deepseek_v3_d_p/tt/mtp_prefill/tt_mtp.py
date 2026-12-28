@@ -16,6 +16,7 @@ from typing import Optional
 
 import torch
 from loguru import logger
+from transformers.configuration_utils import PretrainedConfig
 
 import ttnn
 from models.common.lightweightmodule import LightweightModule
@@ -362,7 +363,7 @@ class TtMTPModule(LightweightModule):
         model_cfg: type | None = None,
         kv_only: bool = False,
         owns_indexer: bool = True,
-        hf_config=None,
+        hf_config: PretrainedConfig | None = None,
     ) -> bool:
         """Whether the module's cache is present: fused MTP + block + shared_head.norm, or with ``kv_only`` what a
         KV-only build loads (fused MTP, attn_norm, the MLA KV branch). When the layer ``owns_indexer``, also its

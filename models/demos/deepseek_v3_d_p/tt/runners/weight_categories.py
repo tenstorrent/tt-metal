@@ -36,6 +36,7 @@ from pathlib import Path
 
 import torch
 from loguru import logger
+from transformers.configuration_utils import PretrainedConfig
 
 EMBEDDING = "embedding"
 NORMS = "norms"
@@ -56,7 +57,9 @@ _PROJ = ("gate_proj", "up_proj", "down_proj")
 # ---------------------------------------------------------------------------------------------------------------
 
 
-def _indexer_cache_complete(cache_path: Path, prefix: str, layer_idx: int, hf_config) -> bool:
+def _indexer_cache_complete(
+    cache_path: Path, prefix: str, layer_idx: int, hf_config: PretrainedConfig | None
+) -> bool:
     """Whether the cache holds the indexer files of one layer; a dense or a ``shared``-indexer layer owns none."""
     from models.demos.deepseek_v3_d_p.tt.mla.indexer import TtIndexer, indexer_layer_is_reused, resolve_has_indexer
     from models.demos.deepseek_v3_d_p.utils.kv_folds import IndexerKeyFold
