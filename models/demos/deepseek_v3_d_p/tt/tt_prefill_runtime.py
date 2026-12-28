@@ -349,6 +349,7 @@ class TtPrefillRuntime:
                 mtp_levels=self.config.mtp_levels,
                 # What follows from the config's per-layer schedules (KV and indexer ownership).
                 hf_config=self.hf_config,
+                moe_impl=self.config.moe_impl,
             ):
                 logger.info(f"TTNN weight cache complete at {self.config.weight_cache_path}; loading from disk")
             elif not state_dict:
@@ -457,6 +458,7 @@ class TtPrefillRuntime:
             kv_only_last_layer=cfg.kv_only_last_layer,
             hf_config=self.hf_config,
             tp_factor=cfg.mesh_shape[cfg.tp_axis],
+            moe_impl=cfg.moe_impl,
         )
         if not missing:
             logger.info(f"TTNN weight cache complete at {cfg.weight_cache_path}; loading from disk")
@@ -519,6 +521,8 @@ class TtPrefillRuntime:
                 kv_only=k == 1 and self.config.kv_only_last_mtp_level,
                 owns_indexer=resolve_has_indexer(self.hf_config)
                 and not indexer_layer_is_reused(self.hf_config, mtp_cfg.mtp_layer_idx),
+                moe_impl=self.config.moe_impl,
+                routed_expert_weights_dtype=self.config.routed_expert_weights_dtype,
             )
             init_checker(eff)
         mtp_state_dict = {"mtp": {}, "layer": {}}
