@@ -146,8 +146,7 @@ def test_visits_close_warmup_rewind_and_short_final_group(run_main, monkeypatch,
 def test_a_stream_closes_only_before_a_wait(run_main, monkeypatch):
     import struct
 
-    monkeypatch.setenv("PREFILL_VISIT_PLAN", "glm54_pp2")
-    monkeypatch.setenv("PREFILL_VISIT_INTERVAL", "2")
+    monkeypatch.setenv("PREFILL_VISIT_PLAN", "glm54_pp8")
     monkeypatch.setattr(producer, "NUM_LAYERS", 106)
     monkeypatch.setattr(producer, "NUM_ACK_LAYERS", 106)
     monkeypatch.setattr(producer, "MTP_LEVELS", 1)

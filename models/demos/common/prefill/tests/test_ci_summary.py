@@ -151,7 +151,9 @@ def test_setup_counts_both_visits_and_timing_excludes_warmup(tmp_path):
         f"layers=[0, 40) acks=[0, 40)+[54, 68) {suffix}"
         "[pp rank 1/2] stage=1/2 host_rank=0 mesh=(4, 4) passes=[40, 54)+[68, 106) loop_passes=(1, 2) "
         f"layers=[40, 78) acks=[40, 54)+[68, 106) {suffix}"
-        + "".join(f"[pp rank 1] VISIT_TIMING visit=3 lane=0 compute_ms={t}\n" for t in (99, 1, 3))
+        + "".join(f"[pp rank 1] VISIT_TIMING visit=3 lane=0 status=0 compute_ms={t}\n" for t in (99, 1, 3))
+        # A stream's end and shutdown records carry no chunk.
+        + "".join(f"[pp rank 1] VISIT_TIMING visit=3 lane=0 status={s} compute_ms=0.1\n" for s in (1, 3))
     )
     assert "106 layers as 54+52" in _setup_from_logs(tmp_path)
     stages = _stage_ranges(tmp_path)

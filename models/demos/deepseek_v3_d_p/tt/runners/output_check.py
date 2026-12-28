@@ -60,13 +60,11 @@ def count_nonfinite_rows(
     sp_axis: int,
     tp_axis: int,
     host_rows: tuple[int, int] | None = None,
-    valid_tokens_only: bool = False,
 ) -> tuple[int, int]:
     """(non-finite rows, rows read) of cache ``layer`` (of ``num_layers`` per slot) over positions
     [0, extent) of each slot in ``slot_extents``, read chunk by chunk. A row is non-finite if any of its logical
     values is NaN or Inf. The cache must be row-major (scaled FP8 or BF16), SP-striped on ``sp_axis`` and TP-deduped
-    on ``tp_axis``, as the GLM caches are. By default check every stored row including padding.
-    A partial accuracy request checks only its valid token rows on this host."""
+    on ``tp_axis``, as the GLM caches are. ``host_rows``: the mesh rows whose chips this host reads (None: all)."""
     if kv.format == MlaKvCacheFormat.BFP8_TILE:
         raise ValueError("the output check reads row-major caches (scaled FP8 or BF16), not the BFP8 tile cache")
     if not 0 <= layer < num_layers:
@@ -92,13 +90,8 @@ def count_nonfinite_rows(
             if host_rows is not None:
                 cols = int(mesh_device.shape[1])
                 first, stop = host_rows[0] * cols, host_rows[1] * cols
-            for chip in range(first, stop):
-                device_rows = chips[chip]
+            for device_rows in chips[first:stop]:
                 values = _decode(kv, ttnn.to_torch(device_rows)).reshape(-1, kv.geometry.logical_width)
-                if valid_tokens_only:
-                    if (sp_axis, tp_axis) != (0, 1) or len(chips) * len(values) != chunk_size:
-                        raise ValueError("valid row check needs the SP-major, TP-deduplicated mesh")
-                    values = values[: max(0, extent - start - chip * len(values))]
                 bad += int((~torch.isfinite(values.float())).any(dim=-1).sum())
                 total += values.shape[0]
             ttnn.deallocate(rows)
@@ -113,14 +106,7 @@ def check_output_finite(rank: int, kv: MlaKvCache, mesh_device, **kwargs) -> Non
     bad, total = count_nonfinite_rows(kv, mesh_device, **kwargs)
     elapsed = time.perf_counter() - t0
     slots = kwargs["slot_extents"]
-    # A short prompt can end before the second host's first SP row.
-    empty_shard = (
-        kwargs.get("valid_tokens_only")
-        and kwargs.get("host_rows")
-        and kwargs["host_rows"][0] > 0
-        and any(slots.values())
-    )
-    ok = bad == 0 and (total > 0 or empty_shard)
+    ok = bad == 0 and total > 0
     # print, not the logger: the CI gate reads this line from the rank log whatever LOGURU_LEVEL a leg sets.
     print(
         f"[pp rank {rank}] {VERDICT} {'ok' if ok else 'FAIL'} nonfinite_rows={bad} rows={total} "
@@ -133,71 +119,3 @@ def check_output_finite(rank: int, kv: MlaKvCache, mesh_device, **kwargs) -> Non
             if total
             else "output check read no rows: no chunk was served"
         )
-
-
-def save_glm54_snapshot(
-    path: str,
-    kv: MlaKvCache,
-    mesh_device,
-    *,
-    slot_lengths: dict[int, int],
-    chunk_size: int,
-    num_layers: int,
-    trunk_layers: int,
-    host_rows: tuple[int, int] | None = None,
-) -> None:
-    """The final trunk layer and each physical MTP level of every slot, at sampled valid positions: the first and
-    last 64, and every 64th between.
-
-    Read whole aligned chunks. The TP-deduplicated row-major cache linearizes its mesh as SP * tp + TP,
-    so concatenating chip shards in mesh order yields token order with the runner's SP=0, TP=1 axes. A host of a
-    split stage keeps the positions of its own ``host_rows``. Together the hosts' files cover the sample.
-    """
-    if not slot_lengths or min(slot_lengths.values()) <= 0 or not 0 < trunk_layers <= num_layers:
-        raise ValueError("snapshot requires a nonempty prompt and trunk")
-    slots = {}
-    for slot_id, length in sorted(slot_lengths.items()):
-        ends = {*range(min(64, length)), *range(max(0, length - 64), length)}
-        positions, samples = [], []
-        slot = _scalar(mesh_device, slot_id)
-        for start in range(0, length, chunk_size):
-            offset = _scalar(mesh_device, start)
-            rows = ttnn.experimental.deepseek_prefill.read_padded_kv_cache(
-                kv.storage,
-                slot,
-                offset,
-                first_layer=trunk_layers - 1,
-                num_read_layers=1 + num_layers - trunk_layers,
-                num_layers=num_layers,
-                chunk_size_global=chunk_size,
-                cluster_axis=0,
-                tp_axis=1,
-            )
-            try:
-                chips = ttnn.get_device_tensors(rows)
-                first, stop = 0, len(chips)
-                if host_rows is not None:
-                    first, stop = (row * int(mesh_device.shape[1]) for row in host_rows)
-                values = torch.cat(
-                    [
-                        _decode(kv, ttnn.to_torch(t)).reshape(
-                            1 + num_layers - trunk_layers, -1, kv.geometry.logical_width
-                        )
-                        for t in chips[first:stop]
-                    ],
-                    dim=1,
-                )
-                if values.shape[1] * len(chips) != chunk_size * (stop - first):
-                    raise ValueError("snapshot needs the TP-deduplicated cache")
-                base = start + first * (chunk_size // len(chips))
-                here = [p for p in range(base, min(base + values.shape[1], length)) if p in ends or p % 64 == 0]
-                positions += here
-                samples.append(values[:, [p - base for p in here]])
-            finally:
-                ttnn.deallocate(rows)
-        snapshot = torch.cat(samples, dim=1).float()
-        if not torch.isfinite(snapshot).all():
-            raise ValueError("non-finite trunk or MTP KV in GLM-5.4 snapshot")
-        slots[slot_id] = {"length": length, "positions": positions, "trunk": snapshot[0], "mtp": snapshot[1:]}
-    with open(path, "xb") as file:
-        torch.save(slots, file)

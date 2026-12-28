@@ -629,7 +629,6 @@ class _BalancedVisitConfig(_VisitConfig):
     "cfg, cuts, shared_edges",
     [
         pytest.param(_VisitConfig, (4,), (0, 0), id="pp2"),
-        pytest.param(_VisitConfig, tuple(range(1, 8)), (0, 0), id="pp8"),
         pytest.param(_BalancedVisitConfig, (2, 4, 7), (1, 2), id="pp4_balanced"),
     ],
 )
@@ -665,7 +664,6 @@ def test_glm54_visits_on_device(mesh_device, device_params, num_links, cfg, cuts
         for base in range(0, len(chunks), 2)
         for tick in plan.rounds(min(2, len(chunks) - base))
         for i, lane in tick
-        if not plan.visits[i].transit
     ]
     args = (mesh_device, device_params, num_links, config, weights)
     opts = dict(plan=plan, slots=2, model_cfg=cfg)
@@ -674,8 +672,7 @@ def test_glm54_visits_on_device(mesh_device, device_params, num_links, cfg, cuts
     def inputs(rt, i, c):
         if not i:
             return [rt.make_chunk_input(tokens[c])]
-        prev = max(j for j in range(i) if not plan.visits[j].transit)
-        return [ttnn.to_device(x, mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG) for x in feeds[prev, c]]
+        return [ttnn.to_device(x, mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG) for x in feeds[i - 1, c]]
 
     # U runs its normal pre-sends. Every cut must preserve its attention grid.
     rig = _Rig(*args, use_trace=False, names=["U", *range(stages)], **opts)

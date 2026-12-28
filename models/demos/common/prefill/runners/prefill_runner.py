@@ -683,7 +683,6 @@ def build_d2d_pipeline_endpoints(
     inbound_tail: tuple = (),
     outbound_tail: tuple = (),
     link: tuple[int, int] | None = None,
-    reuse_forward_routers: bool = False,
     sender_lanes: int = 2,
 ):
     # extra_specs: global specs of further segments sent with the activation, sharded like the H2D ids.
@@ -746,7 +745,7 @@ def build_d2d_pipeline_endpoints(
             receiver_mesh=mesh_device,
             sender_rank=sender_rank,
             receiver_rank=rank,
-            fabric_link_group=D2D_OUTBOUND_LINK_GROUP if reuse_forward_routers else D2D_INBOUND_LINK_GROUP,
+            fabric_link_group=D2D_INBOUND_LINK_GROUP,
             # A middle stage builds its outbound sender on this mesh next; the last stage builds none.
             reserve_links_for_later_service=receiver_rank is not None or link is not None,
             **_common(inbound_planes, inbound_tail),
@@ -758,7 +757,7 @@ def build_d2d_pipeline_endpoints(
             sender_mesh=mesh_device,
             sender_rank=rank,
             receiver_rank=receiver_rank,
-            fabric_link_group=D2D_INBOUND_LINK_GROUP if reuse_forward_routers else D2D_OUTBOUND_LINK_GROUP,
+            fabric_link_group=D2D_OUTBOUND_LINK_GROUP,
             max_sender_lanes=sender_lanes,
             **_common(outbound_planes, outbound_tail),
         )
@@ -1286,7 +1285,8 @@ class _VisitIO:
             self.host = SocketBuffers(
                 _make_socket_metadata_buffer(self.mesh, H2D_METADATA_SIZE_BYTES), tokens=ids[0], overhang=ids[1]
             )
-            self._reserve(0, [x for x in ids if x is not None])
+            if not plan.interval:  # A stream runs its first visit on the drained record itself.
+                self._reserve(0, [x for x in ids if x is not None])
         for link in plan.links:
             if self.stage not in link:
                 continue
@@ -1302,11 +1302,6 @@ class _VisitIO:
                 tail.append((kv_spec, INDEX_MAPPER_CONFIG))
             if gate:
                 tail.append((activation_global_spec(rows, width, 1), D2D_MAPPER_CONFIG))
-            reuse = layout.is_single_host and plan.uses_forward_routers(link)
-            if reuse and plan.interval:
-                raise ValueError(
-                    f"streamed visits need their own routers on return link {link}, use stages of two hosts"
-                )
             inbound, outbound = build_d2d_pipeline_endpoints(
                 self.mesh,
                 layout,
@@ -1314,8 +1309,7 @@ class _VisitIO:
                 rows,
                 width,
                 link=link,
-                reuse_forward_routers=reuse,
-                # A relayed loop return needs a router of its own beside each forward link.
+                # A loop return over the fabric needs a router of its own beside each forward link.
                 sender_lanes=1 if any(b < a for a, b in plan.links) else 2,
                 extra_specs=mtp_id_segment_specs(GLOBAL_MESH_SHAPE, FORWARD_TOKENS_BUDGET, MTP_LEVELS, SP_AXIS),
                 inbound_tail=tuple(tail),
@@ -1365,7 +1359,7 @@ class _VisitIO:
             if v.stage != self.stage:
                 continue
             link = (v.stage, visits[i + 1].stage) if i + 1 < len(visits) else None
-            if link in self.tx and not v.transit:
+            if link in self.tx:
                 service, sock = self.tx[link]
                 payload = _send_payload(self._payload(sock, runtime.visit_outputs(i)))
                 self.sends[i] = CapturedCall(self.mesh)
@@ -1503,19 +1497,16 @@ class _VisitIO:
                 slot, start, end = meta["slot_id"], meta["actual_start"], meta["actual_end"]
                 stamp = time.perf_counter()
                 inputs = self.inbox[i, lane]
-                if v.transit:
-                    out = inputs
-                else:
-                    out = runtime.run_visit(
-                        i,
-                        lane,
-                        inputs,
-                        caches,
-                        slot,
-                        start,
-                        end,
-                        provided_levels=meta.get("provided_levels", 0),
-                    )
+                out = runtime.run_visit(
+                    i,
+                    lane,
+                    inputs,
+                    caches,
+                    slot,
+                    start,
+                    end,
+                    provided_levels=meta.get("provided_levels", 0),
+                )
                 if following:
                     send = self._prepare_send(i, out, dict(meta, visit=i + 1, lane=lane))
                 else:
@@ -1617,6 +1608,8 @@ class _VisitIO:
                         clock.start()
                     try:
                         if i == self.plan.host_visit:
+                            if clock:
+                                clock.settle()
                             status = self.returns.take(chunk, inputs)
                             if status & _STREAM_FAULT and fault is None:
                                 fault = f"visit {i} of chunk {chunk} returned marked failed"
@@ -1682,7 +1675,7 @@ class _VisitIO:
     def _stream_visit(self, i, chunk, meta, inputs, runtime, caches, extents, fault):
         lane = chunk % self.plan.depth
         out = inputs
-        if not (meta["status"] & _STREAM_END or fault or self.plan.visits[i].transit):
+        if not (meta["status"] & _STREAM_END or fault):
             slot, start, stop = meta["slot_id"], meta["actual_start"], meta["actual_end"]
             out = runtime.run_visit(
                 i,
@@ -2379,9 +2372,6 @@ def _assert_ranks_agree_on_config(rank: int, num_ranks: int) -> None:
     fields = {
         "PREFILL_VISIT_PLAN": os.environ.get("PREFILL_VISIT_PLAN"),
         "PREFILL_INFLIGHT_DEPTH": os.environ.get("PREFILL_INFLIGHT_DEPTH"),
-        "PREFILL_VISIT_INTERVAL": os.environ.get("PREFILL_VISIT_INTERVAL"),
-        "PREFILL_VISIT_STARTS": os.environ.get("PREFILL_VISIT_STARTS"),
-        "PREFILL_LOOP_RETURN": os.environ.get("PREFILL_LOOP_RETURN", "relay"),
         "PREFILL_MODEL": os.environ.get("PREFILL_MODEL"),
         "adapter": ADAPTER.name,
         "num_layers": NUM_LAYERS,
@@ -2758,7 +2748,9 @@ def _serve_request(
     # The layer-ack channel goes up before the migration table is published: the source-side dgen
     # worker attaches to it during its pipeline bring-up and only then issues the KV-manager connect
     # that the migration layer needs before it can report WORKER_READY to wait_ready() below.
-    use_d2h = not REVISITS and os.environ.get("PREFILL_LAYER_ACK_D2H", "0") == "1"
+    use_d2h = os.environ.get("PREFILL_LAYER_ACK_D2H", "0") == "1"
+    if use_d2h and REVISITS:
+        raise RuntimeError("PREFILL_LAYER_ACK_D2H=1 does not support a visit plan: its records interleave chunks")
     if use_d2h and getattr(runtime, "set_d2h_ack_service", None) is None:
         raise RuntimeError(
             f"PREFILL_LAYER_ACK_D2H=1 but runtime {type(runtime).__name__} does not implement "
@@ -3041,28 +3033,6 @@ def _serve_request(
         if output_check.enabled() and runtime.config.is_last_rank:
             kv = kv_caches.kvpe
             num_cache_layers = kv.storage.shape[0] // runtime.config.cache_num_users
-            snapshot = os.environ.get("PREFILL_GLM54_KV_SNAPSHOT")
-            measured = ADAPTER.name == "glm_5_4" and "PREFILL_REQUEST_LEN" in os.environ
-            if measured:
-                # A one-chunk warm-up can be longer than a short accuracy request.
-                length = int(os.environ["PREFILL_REQUEST_LEN"])
-                if not 0 < length <= extents.get(0, 0):
-                    raise ValueError("missing measured positions on slot zero")
-                extents[0] = length
-            if snapshot and ADAPTER.name == "glm_5_4":
-                if not measured:
-                    raise ValueError("snapshot needs PREFILL_REQUEST_LEN")
-                split = layout.hosts_per_stage[stage] > 1
-                output_check.save_glm54_snapshot(
-                    f"{snapshot}.h{layout.host_rank_of(rank)}" if split else snapshot,
-                    kv,
-                    mesh_device,
-                    slot_lengths=extents,
-                    host_rows=layout.host_rows(rank, GLOBAL_MESH_SHAPE[0]) if split else None,
-                    chunk_size=CHUNK_SIZE,
-                    num_layers=num_cache_layers,
-                    trunk_layers=runtime.config.num_layers,
-                )
             output_check.check_output_finite(
                 rank,
                 kv,
@@ -3070,7 +3040,6 @@ def _serve_request(
                 layer=num_cache_layers - 1,
                 num_layers=num_cache_layers,
                 host_rows=layout.host_rows(rank, GLOBAL_MESH_SHAPE[0]),
-                valid_tokens_only=measured,
                 slot_extents=extents,
                 chunk_size=CHUNK_SIZE,
                 sp_axis=SP_AXIS,

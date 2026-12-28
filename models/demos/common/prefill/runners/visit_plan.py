@@ -25,15 +25,10 @@ from models.demos.common.prefill.runners.pass_schedule import PassSchedule, Rank
 class Visit:
     stage: int
     start: int
-    stop: int  # exclusive pass position, equal to start on a transit hop
+    stop: int  # exclusive pass position
     seed: int | None = None  # global layer that produced inherited top-k
     gate_input: bool = False  # original pass input comes alongside hidden state
-    handoff: bool = False  # unrolled placement only
     kv_layers: tuple[int, ...] = ()  # loop layers whose pass-1 KV rows arrive, run in pass 1 by the sending stage
-
-    @property
-    def transit(self) -> bool:
-        return self.start == self.stop
 
 
 @dataclass(frozen=True)
@@ -43,7 +38,7 @@ class VisitPlan:
     depth: int  # retention lanes per owner, and the group size of a grouped plan
     interval: int = 0  # rounds between admissions, 0 for a grouped plan
     starts: tuple[int, ...] = ()  # round of each visit relative to its chunk's admission
-    host_return: bool = False  # a loop return goes through host memory instead of the fabric
+    host_return: bool = False  # the loop return goes through host memory instead of the fabric
 
     @property
     def num_stages(self) -> int:
@@ -68,7 +63,7 @@ class VisitPlan:
         return next(i for i, (a, b) in enumerate(zip(self.visits, self.visits[1:]), 1) if b.stage < a.stage)
 
     def local(self, stage: int) -> tuple[Visit, ...]:
-        return tuple(v for v in self.visits if v.stage == stage and not v.transit)
+        return tuple(v for v in self.visits if v.stage == stage)
 
     def rank_slice(self, stage: int) -> RankSlice:
         calls = [p for v in self.local(stage) for p in self.schedule.passes[v.start : v.stop]]
@@ -93,11 +88,6 @@ class VisitPlan:
         if len(kv) > 1:
             raise ValueError(f"the visits over link {link} disagree on their KV layers: {kv}")
         return any(v.seed is not None for v in arrivals), any(v.gate_input for v in arrivals), kv.pop()
-
-    def uses_forward_routers(self, link: tuple[int, int]) -> bool:
-        # On SC4 the return between two transit stages crosses the same single-router
-        # boundary as the forward pass. Both endpoints must reuse their forward leases.
-        return any(a.transit and b.transit and (a.stage, b.stage) == link for a, b in zip(self.visits, self.visits[1:]))
 
     def stream(self, stage: int) -> Iterator[tuple[tuple[int, int] | None, tuple[int, int] | None]]:
         """Endless (visit to run and send, visit to receive) steps of one stage, as (visit index, chunk) pairs.
@@ -124,14 +114,13 @@ class VisitPlan:
         """(visit index, group slot) per operation. One sender and one receiver per stage per round.
 
         An input arrives at the end of a round. Prefer earlier visits, and maintain chunk order
-        at every visit, including transit. This permits opposing transfers without two grants in
-        one lease group. Closing a partial group never depends on the next group's inputs.
+        at every visit. This permits opposing transfers without two grants in one lease group.
+        Closing a partial group never depends on the next group's inputs.
         """
         if not 1 <= count <= self.depth:
             raise ValueError(f"group of {count} outside depth {self.depth}")
         done = [0] * len(self.visits)
         result = []
-        shared = {link for link in self.links if self.uses_forward_routers(link)}
         while done[-1] != count:
             busy, receiving, operations = set(), set(), []
             for i, v in enumerate(self.visits):
@@ -141,13 +130,6 @@ class VisitPlan:
                     dst = self.visits[i + 1].stage
                     if dst in receiving:
                         continue
-                    # A shared return uses the receive lease to send and the send lease to receive.
-                    # Keep both endpoints idle for other traffic until this round drains.
-                    if (v.stage, dst) in shared:
-                        if v.stage in receiving or dst in busy:
-                            continue
-                        receiving.add(v.stage)
-                        busy.add(dst)
                     receiving.add(dst)
                 busy.add(v.stage)
                 operations.append((i, done[i]))
@@ -178,7 +160,7 @@ def streamed(plan: VisitPlan, interval: int, starts: tuple[int, ...]) -> VisitPl
     # A staged input is freed before the same round's receive. Saved loop state must be restored in an earlier round.
     lanes = max(-(-(b - a) // interval) for a, b in zip(starts, starts[1:]))
     for stage in range(plan.num_stages):
-        own = [t for v, t in zip(plan.visits, starts) if v.stage == stage and not v.transit]
+        own = [t for v, t in zip(plan.visits, starts) if v.stage == stage]
         lanes = max(lanes, (own[-1] - own[0]) // interval + 1)
     return replace(plan, depth=lanes, interval=interval, starts=starts)
 
@@ -190,7 +172,7 @@ def owner_visits(
     depth: int,
     shared_edges: tuple[int, int] = (0, 0),
 ) -> VisitPlan:
-    """Cut after the specified exclusive physical layer boundaries. Return by adjacent hops.
+    """Cut before each of the physical layers ``cuts``. A loop layer's owner runs it in both passes.
 
     ``shared_edges=(a, b)``: the stage before the loop's owners also runs pass 1 of the first ``a`` loop layers, and
     the stage after them pass 2 of the last ``b``. Those layers have weights and KV on two stages. This moves work off
@@ -217,9 +199,6 @@ def owner_visits(
     for stage, positions in groupby(range(len(schedule)), owners.__getitem__):
         span = list(positions)
         start, stop = span[0], span[-1] + 1
-        if visits:
-            for hop in range(visits[-1].stage - 1, stage, -1):
-                visits.append(Visit(hop, start, start))
         layer, loop_pass = schedule.passes[start]
         seed = None
         # Pass 2 takes the top-k its layers selected in pass 1, which another stage ran.
@@ -228,7 +207,7 @@ def owner_visits(
             seed = max(i for i in range(layer + 1) if indexer_types[i] == "full")
         inside = (loop_pass == 1 or borrows) and start > 0 and schedule.passes[start - 1][1] == loop_pass
         kv_layers = ()
-        if visits and not any(v.stage == stage and not v.transit for v in visits):
+        if visits and not any(v.stage == stage for v in visits):
             kv_layers = tuple(
                 layer
                 for (layer, k), owner in zip(schedule.passes, owners)
@@ -249,73 +228,48 @@ def owner_visits(
     return plan
 
 
-# Rounds per visit by (stages, interval). Long visits of the four PP8 loop owners fall in shared rounds, and
-# their two return hops in the short rounds between, so a stage rarely waits for a neighbour to finish computing.
-STREAM_STARTS = {
-    (2, 2): (0, 1, 3, 4),
-    (8, 4): (0, 1, 2, 3, 6, 8, 9, 10, 12, 13, 16, 17, 18, 19),
-    (8, 5): (0, 1, 2, 4, 6, 8, 10, 12, 14, 16, 18, 19, 20, 21),
-    (8, 6): (0, 1, 3, 5, 7, 9, 11, 12, 13, 14, 15, 16, 17, 18),
+# GLM-5.4's plans by PREFILL_VISIT_PLAN. ``cuts`` and ``shared_edges`` are owner_visits' arguments.
+# glm54_pp8 streams with the loop return through host memory. The twelve visits' starts leave the return three rounds,
+# and give S2, S3, S4 and S5 their two passes in alternate rounds.
+_PLANS = {
+    "glm54_pp2": dict(stages=2, cuts=(40,)),
+    "glm54_pp8": dict(
+        stages=8,
+        cuts=(14, 26, 33, 39, 46, 54, 65),
+        shared_edges=(1, 3),
+        interval=2,
+        starts=(0, 1, 2, 3, 4, 6, 9, 10, 11, 13, 14, 15),
+    ),
 }
 
 
 def configured_plan(env: Mapping[str, str], model: str, stages: int | None = None) -> VisitPlan | None:
-    """Resolve the same visit and depth contract in the launcher, runner and producer."""
+    """Resolve the same visit plan in the launcher, runner and producer."""
     name = env.get("PREFILL_VISIT_PLAN", "")
     if not name:
         if "PREFILL_INFLIGHT_DEPTH" in env:
             raise ValueError("PREFILL_INFLIGHT_DEPTH requires PREFILL_VISIT_PLAN")
         return None
-    sizes = {"glm54_pp2": 2, "glm54_pp8": 8, "glm54_pp8_balanced": 8, "glm54_u4": 4}
-    if name not in sizes or model != "glm_5_4" or (stages is not None and sizes[name] != stages):
+    placement = _PLANS.get(name)
+    if placement is None or model != "glm_5_4" or (stages is not None and placement["stages"] != stages):
         raise ValueError(f"invalid PREFILL_VISIT_PLAN={name!r} for {model} on {stages} stages")
-    stages = sizes[name]
     for key in ("PREFILL_PP_LAYER_COUNTS", "PREFILL_PP_LAYER_OFFSET"):
         if env.get(key):
             raise ValueError(f"{key} conflicts with PREFILL_VISIT_PLAN")
+    interval = placement.get("interval")
+    if interval and "PREFILL_INFLIGHT_DEPTH" in env:
+        raise ValueError(f"PREFILL_INFLIGHT_DEPTH sizes groups, and {name} streams its chunks")
     from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import pass_schedule
     from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import glm_5_4_hf_config
 
     config = glm_5_4_hf_config()
     schedule = pass_schedule(config)
     if int(env.get("PREFILL_NUM_LAYERS", len(schedule))) != len(schedule):
-        raise ValueError("a visit plan requires the complete pass schedule")
-    if name == "glm54_u4":
-        if int(env.get("PREFILL_INFLIGHT_DEPTH", 1)) != 1:
-            raise ValueError("glm54_u4 uses the existing unrolled runner at depth 1")
-        edges = (
-            0,
-            config.loop_first_layer,
-            config.loop_last_layer + 1,
-            len(schedule) - config.num_hidden_layers + config.loop_last_layer + 1,
-            len(schedule),
-        )
-        return VisitPlan(
-            schedule, tuple(Visit(i, a, b, handoff=i == 2) for i, (a, b) in enumerate(zip(edges, edges[1:]))), 1
-        )
-    cuts, edges = ((40,) if stages == 2 else (13, 26, 33, 40, 47, 54, 66)), (0, 0)
-    if name == "glm54_pp8_balanced":
-        cuts, edges = (14, 26, 33, 39, 46, 54, 65), (1, 3)
-    plan = owner_visits(schedule, config.indexer_types, cuts, int(env.get("PREFILL_INFLIGHT_DEPTH", 2)), edges)
-    interval = int(env.get("PREFILL_VISIT_INTERVAL", 0))
-    route = env.get("PREFILL_LOOP_RETURN", "relay")
-    if route not in ("relay", "host") or (route == "host" and not (interval and stages == 8)):
-        raise ValueError(f"PREFILL_LOOP_RETURN={route!r} must be relay, or host for streamed glm54_pp8 visits")
+        raise ValueError("PREFILL_NUM_LAYERS: a visit plan requires the complete pass schedule")
+    depth = int(env.get("PREFILL_INFLIGHT_DEPTH", 2))
+    plan = owner_visits(
+        schedule, config.indexer_types, placement["cuts"], depth, placement.get("shared_edges", (0, 0))
+    )
     if not interval:
-        if env.get("PREFILL_VISIT_STARTS"):
-            raise ValueError("PREFILL_VISIT_STARTS requires PREFILL_VISIT_INTERVAL")
         return plan
-    if "PREFILL_INFLIGHT_DEPTH" in env:
-        raise ValueError("PREFILL_INFLIGHT_DEPTH sizes groups. PREFILL_VISIT_INTERVAL streams chunks")
-    starts = env.get("PREFILL_VISIT_STARTS", "")
-    starts = tuple(map(int, starts.split(","))) if starts else None
-    default = STREAM_STARTS.get((stages, interval))
-    if route == "host":
-        # Without transit hops. The computing visits keep their rounds.
-        if default:
-            default = tuple(t for v, t in zip(plan.visits, default) if not v.transit)
-        plan = replace(plan, visits=tuple(v for v in plan.visits if not v.transit), host_return=True)
-    starts = starts or default
-    if starts is None:
-        raise ValueError(f"no default rounds for {name} at interval {interval}, set PREFILL_VISIT_STARTS")
-    return streamed(plan, interval, starts)
+    return streamed(replace(plan, host_return=True), interval, placement["starts"])

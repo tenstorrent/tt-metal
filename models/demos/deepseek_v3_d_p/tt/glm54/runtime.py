@@ -241,7 +241,7 @@ class TtGlm54Runtime(TtPrefillRuntime):
         self._live = [None] * plan.depth
 
         for i, visit in enumerate(plan.visits):
-            if visit.stage != stage or visit.transit:
+            if visit.stage != stage:
                 continue
             # Fork before compile creates any controller, persistent input, metadata or output.
             # The underlying layer objects are shared, so re-bind their controller before capture.
