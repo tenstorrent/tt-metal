@@ -1,4 +1,4 @@
-Current item — test the second expert allocation across the 1M trajectory | 2026-12-28T10:43:38Z | Next — isolate attention layer 12 and compare exact history controls | B1 32768 DRAM 63.42%
+Current item — measure CPU suffix sensitivity to the selected QB2 histories | 2026-12-28T10:45:47Z | Next — isolate layer 12 in a full device trajectory | B1 32768 DRAM 63.42%
 
 ## Release gates
 
@@ -1101,3 +1101,5 @@ Replacing this group without correcting its associated KV histories increased p9
 
 * 65e46942c08 20261228-103859, 266.05 s (.074 h). Moved the layer 8 down pair to 10 while pairing the layer 10 up projection. From the same FP32 layer 5 input across all 1,047,552 rows, layer 11 median dropped 99.48→82.52 ppm (17.0%). Count above 1% increased 2867→2874. Layer 12 median and p95 358/1147→136/537 ppm. Layer 18 median and p95 739/3364→316/2382, and count over 1% fell 22374→14057. Layer 14/16/18 isolated carry effects 44.07/92.33/61.51 ppm. Test over the full ten-position grid, again without teacher inputs. Estimate .40 h.
 * 21da0bf439d includes the [independent CPU study](reference/MAX_CONTEXT.md) on 269cf256a5a, including the verified recovery, commands, 21.58 h timeline and cut controls. Layer 12 K alone with a teacher trajectory through 11 and other histories FP32 gave p95 .043059, V alone .001946. With all histories restored in FP32, 351/351 top choices and p95 1.50e−8. The earlier build differs in expert arithmetic. Check the causal importance of the same layer with the 6b99aafd2d2 weights and programs.
+
+* CPU comparison estimate .9 h at eight threads overlapping the queued device controls. Use the actual 6b99aafd2d2 histories from the original suffix capture. Repeat the isolated 12 K, 12 V, 12 KV, 19 KV and 26 KV arms with teacher states, then the depth controls at 18, 19, 25 and 26 with subsequent histories unchanged. Include a fully restored continuation from the same post-11 data to check the new inputs. These are independent teacher-forced comparisons on the existing final 351 positions.
