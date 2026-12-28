@@ -24,7 +24,7 @@ struct RelayChunkScanParams {
     uint32_t num_links;
     // The same number of correction cores per head, head by head (core j of a head forms the output gate of and
     // corrects its j-th share of the chunks), then two sender cores per link: the relay's, and the final carry's
-    // second, then the relay cores (relay_chunk_scan_relay_slot: each runs the hop of up to two heads of one link).
+    // second, then the relay cores (RelayPlacement::slot: each runs the hop of up to two heads of one link).
     std::vector<tt::tt_metal::CoreCoord> cores;
     // The gated output norm: heads per batch (the output is [B, T, H*V]), the output gate's math fidelity, epsilon,
     // and the output's dtype and memory.
@@ -43,8 +43,7 @@ struct RelayChunkScanParams {
     uint32_t raw_output_width = 0;
 };
 
-// The landing buffer's K x K states per head: entry state, final state (relay_chunk_scan_heads_per_relay_core of each
-// per relay core).
+// Each landing shard holds one or two heads, with an entry state and a final state per head.
 inline constexpr uint32_t relay_landing_slots = 2;
 
 struct RelayChunkScanInputs {

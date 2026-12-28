@@ -84,8 +84,8 @@ class RawOutput:
 # A sender core's count semaphores, one per head it serves (relay_chunk_scan_max_heads_per_link).
 _MAX_HEADS_PER_LINK = 14
 
-# Heads per relay core (relay_chunk_scan_heads_per_relay_core).
-_HEADS_PER_RELAY_CORE = 2
+# The landing shard holds an entry and final state for each of one or two heads.
+_DEFAULT_HEADS_PER_RELAY_CORE = 2
 
 # The output gate's working L1 per correction core (its K blocks of x and W in flight). Allocated right before the
 # relay, it takes L1 the layer has freed by then (its q, k, v and projection); with the terms in L1 and more than 5
@@ -155,7 +155,10 @@ class RelayChunkScan:
         local_rows,
         max_cores,
         math_fidelity=ttnn.MathFidelity.HiFi3,
+        heads_per_relay_core: int = _DEFAULT_HEADS_PER_RELAY_CORE,
     ):
+        if type(heads_per_relay_core) is not int or heads_per_relay_core not in (1, 2):
+            raise ValueError("Expected one or two heads per relay core")
         if key_dim != value_dim:
             raise ValueError("relay prefix requires K == V")
         # The gated norm's FPU products lose too much below HiFi3; the op also refuses it at its first call.
@@ -180,7 +183,7 @@ class RelayChunkScan:
         cores = [ttnn.CoreCoord(x, y) for y in range(grid.y) for x in range(grid.x)]
         senders = 2 * num_links
         relay_count = sum(
-            -(-len(range(link, batch_heads, num_links)) // _HEADS_PER_RELAY_CORE) for link in range(num_links)
+            -(-len(range(link, batch_heads, num_links)) // heads_per_relay_core) for link in range(num_links)
         )
         first_row = math.ceil((senders + relay_count) / grid.x)
         # Cores per head: the most that divide the head's chunks evenly (so each core's chunk rows are one shard), fit
@@ -223,7 +226,7 @@ class RelayChunkScan:
             return ttnn.CoreRangeSet([ttnn.CoreRange(lo, hi) for lo, hi in runs])
 
         # Per relay core, a K x K entry state per head slot, then a final state per slot, while reserved.
-        landing_rows = 2 * _HEADS_PER_RELAY_CORE * key_dim
+        landing_rows = 2 * heads_per_relay_core * key_dim
         self._landing_memory_config = ttnn.MemoryConfig(
             ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
             ttnn.BufferType.L1,

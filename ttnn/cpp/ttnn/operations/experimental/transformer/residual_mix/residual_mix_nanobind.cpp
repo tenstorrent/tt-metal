@@ -24,12 +24,12 @@ void bind_residual_mix(nb::module_& mod) {
             Stream i becomes coefficients[i] * streams[:, i] + second_coefficients[i] * update.
 
             Args:
-                streams (ttnn.Tensor): Unpadded tiled BF16 [1, 3, T, D] in interleaved DRAM.
+                streams (ttnn.Tensor): Unpadded tiled BF16 [1, 3, T, D] in interleaved DRAM or L1.
                 coefficients (sequence of float): Three weights, one per stream.
 
             Keyword Args:
                 second_coefficients (sequence of float, optional): Second sum or update weights.
-                update (ttnn.Tensor, optional): Tiled BF16 [1, 1, T, D] in interleaved DRAM.
+                update (ttnn.Tensor, optional): Tiled BF16 [1, 1, T, D] in interleaved DRAM or L1.
                 memory_config (ttnn.MemoryConfig, optional): Interleaved output, DRAM by default.
         )doc",
         &ttnn::experimental::residual_mix,

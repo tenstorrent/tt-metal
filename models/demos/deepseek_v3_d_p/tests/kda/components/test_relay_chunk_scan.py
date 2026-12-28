@@ -313,7 +313,9 @@ def _pack(mesh_device, a: torch.Tensor, b: torch.Tensor) -> ttnn.Tensor:
     )
 
 
-def _relay(mesh_device, math_fidelity=_MATH_FIDELITY, max_cores=_PROGRAM_CONFIG.relay_max_cores) -> RelayChunkScan:
+def _relay(
+    mesh_device, math_fidelity=_MATH_FIDELITY, max_cores=_PROGRAM_CONFIG.relay_max_cores, *, heads_per_relay_core=2
+) -> RelayChunkScan:
     axis = _sp_axis(mesh_device)
     return RelayChunkScan(
         mesh_device,
@@ -325,6 +327,7 @@ def _relay(mesh_device, math_fidelity=_MATH_FIDELITY, max_cores=_PROGRAM_CONFIG.
         local_rows=_ROWS,
         max_cores=max_cores,
         math_fidelity=math_fidelity,
+        heads_per_relay_core=heads_per_relay_core,
     )
 
 
@@ -382,12 +385,14 @@ _LAYOUTS = {
 
 @_MESH
 @pytest.mark.parametrize("layout", list(_LAYOUTS))
-@pytest.mark.parametrize("width", [32, 64, 96])
+@pytest.mark.parametrize("width,heads_per_core", [(32, 2), (64, 2), (96, 2), (64, 1)])
 @pytest.mark.parametrize("compact", [False, True], ids=["square", "compact"])
-def test_relay_raw_output(mesh_device, layout, width, compact):
+def test_relay_raw_output(mesh_device, layout, width, compact, heads_per_core):
     """Compare a narrowed correction and an owner-sharded slab with the original square FP32 relay."""
     start, end, actual_start, actual_end = _bounds(mesh_device, "split-bounded")
-    relay = _relay(mesh_device, max_cores=_LAYOUTS[layout][0])
+    # Keep the correction grid constant while varying the number of relay workers.
+    extra = _HEADS // 2 if heads_per_core == 1 else 0
+    relay = _relay(mesh_device, max_cores=_LAYOUTS[layout][0] + extra, heads_per_relay_core=heads_per_core)
     assert relay.terms_memory_config.buffer_type == _LAYOUTS[layout][1]
     transforms = _Transforms(mesh_device, relay, seed=140, batch=2)
     transforms.norm = RawOutput(_HEADS // 2, width)
