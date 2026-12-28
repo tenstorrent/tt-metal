@@ -1,4 +1,4 @@
-Current item — verify all seven gates during the complementary precision control | 2026-12-28T12:59:53Z | Next — compare both terminal distributions and repeat the measured 128-token point | B1 32768 DRAM 63.42%
+Current item — finish the five-layer comparison and the Tau3 stop checks | 2026-12-28T13:00:26Z | Next — check 128/128 reproducibility on an otherwise idle test process | B1 32768 DRAM 63.42%
 
 ## Release gates
 
@@ -1187,3 +1187,5 @@ Replacing this group without correcting its associated KV histories increased p9
 
 * 816408b6f71 20261228-123935, 1202.23 s (.334 h). Supplying only the first 32768 K and V at layer 12 from the teacher gave 344/351 at the endpoint with mean .0044877, p95 .0154998 and worst bucket .0219712. P95 at 655360, 786432 and 917504 was .0886671, .0472045 and .0736825 respectively. This narrowly scoped change was enough to help the endpoint but left three substantial misses.
 * Estimate .01 h to independently repeat the committed gate calculations, .03 h for a final scope, link and provenance check. The original qualification set remains fixed for all seven comparisons.
+
+* The gate rerun took .004 h at 12:59:54 UTC. All seven rows reproduced the opening table from the same archived builds. The committed run spec matches the original byte for byte, SHA256 61b346f9aa2b777f84570145329bd614d0e5a69604421f3cb11a57b9ae489424. The task list SHA256 is f0c805b1c9580a2e0d18d44ed382c5b551a0df2beff7bcfdfc5ce68a47ebf79c. The runtime, adapter, kernels, job wrapper, gate definitions and qualification driver are unchanged since 6b99aafd2d2. The later evaluator's only code change is the explicit option for the two extra complete-list Tau3 runs. There were no tt-metal commits affecting other paths in the tree and the plugin is still at its base commit.
