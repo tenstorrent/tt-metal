@@ -8,7 +8,7 @@ Four tests, most-local first: the fused projection alone, one whole MTP module, 
 that module with per-slot KV comparison, and those K levels across a multi-turn conversation on one
 cache. Every test carries both weight options.
 
-GLM-5.4's MTP layer is GLM-5.3's with its own weights, so both run the same tests and thresholds. The two cache
+GLM-5.4's MTP layer is GLM-5.3's with its own weights, so both run the same tests. The two cache
 builders are GLM-5.3's only: ``scripts/prepare_glm_5_4_cache.py`` writes GLM-5.4's caches.
 """
 
@@ -80,6 +80,8 @@ from tt_py_test_utils_common.utils_for_testing import assert_with_pcc, comp_pcc
 FUSED_MTP_PCC = 0.999
 # Keyed by use_pretrained.
 MTP_MODULE_OUTPUT_PCC = {False: 0.98, True: 0.95}
+# Level 1's layer and shared_head.norm outputs. The deeper levels' limits derive from MTP_MODULE_OUTPUT_PCC.
+LEVEL1_OUTPUT_PCC = {"glm_5_3": MTP_MODULE_OUTPUT_PCC, "glm_5_4": {False: 0.98, True: 0.98}}
 KVPE_PCC = 0.999
 INDEX_K_PCC = 0.999
 
@@ -441,7 +443,7 @@ def test_mtp_module_pcc(
     mla_weights, attn_norm_w, ffn_norm_w, moe_weights, layer_state_dict = _glm_layer_weights(
         variant, config, mtp_layer_state_dict
     )
-    module_pcc = MTP_MODULE_OUTPUT_PCC[use_pretrained]
+    module_pcc = LEVEL1_OUTPUT_PCC[variant.name][use_pretrained]
 
     logger.info(
         f"[mtp module] use_pretrained={use_pretrained} module_pcc={module_pcc} "
@@ -780,6 +782,9 @@ def test_mtp_predictor_pcc(
 
     for k in range(num_levels):
         lvl = k + 1
+        output_pcc = (
+            _accumulated_pcc(module_pcc, k, module_pcc) if k else LEVEL1_OUTPUT_PCC[variant.name][use_pretrained]
+        )
         _, msg = assert_with_pcc(
             ref_xs[k].unsqueeze(0),
             _from_device(res.x[k], mesh_device, sp_axis),
@@ -789,13 +794,13 @@ def test_mtp_predictor_pcc(
         _, msg = assert_with_pcc(
             ref_outs[k].unsqueeze(0),
             _from_device(res.out[k], mesh_device, sp_axis),
-            _accumulated_pcc(module_pcc, k, module_pcc),
+            output_pcc,
         )
         logger.info(f"[mtp predictor] L{lvl} layer output PCC: {msg}")
         _, msg = assert_with_pcc(
             ref_normeds[k].unsqueeze(0),
             _from_device(res.out_head_normed[k], mesh_device, sp_axis),
-            _accumulated_pcc(module_pcc, k, module_pcc),
+            output_pcc,
         )
         logger.info(f"[mtp predictor] L{lvl} shared_head.norm output PCC: {msg}")
 
@@ -937,7 +942,6 @@ def test_mtp_multiturn_pcc(
     assert total <= REFERENCE_LEN and num_levels <= MAX_LEVELS, f"turns {turns} at K={num_levels} outgrow the reference"
 
     *_, layer_state_dict = _glm_layer_weights(variant, config, mtp_layer_state_dict)
-    module_pcc = MTP_MODULE_OUTPUT_PCC[use_pretrained]
     logger.info(f"[mtp multiturn] use_pretrained={use_pretrained} K={num_levels} turns={turns} chunks={chunks}")
     device_weights, weight_cache_path = _mtp_device_weights(
         variant, mesh_device, layer_idx, use_pretrained, mtp_state_dict, layer_state_dict, sp_axis
@@ -1074,7 +1078,10 @@ def test_mtp_multiturn_pcc(
     )
     logger.info(f"[mtp multiturn] CPU reference took {time.monotonic() - t0:.1f}s")
 
-    limits = [(FUSED_MTP_PCC, module_pcc, KVPE_PCC, KVPE_PCC), *MULTITURN_LEVEL_PCC[use_pretrained]]
+    limits = [
+        (FUSED_MTP_PCC, LEVEL1_OUTPUT_PCC[variant.name][use_pretrained], KVPE_PCC, KVPE_PCC),
+        *MULTITURN_LEVEL_PCC[use_pretrained],
+    ]
     for i, (start, end, xs, outs, normeds) in enumerate(dev_chunks):
         for k in range(num_levels):
             x_pcc, out_pcc, _, _ = limits[k]
