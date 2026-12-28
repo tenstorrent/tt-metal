@@ -16,7 +16,6 @@ from models.demos.deepseek_v3_d_p.reference.mistral_5_flash import golden
 from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.golden import token_hash
 from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.graph import Step
 from models.demos.deepseek_v3_d_p.scripts.mistral_5_flash.retokenize_prompt import convert_prompt
-from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.layer_state import value_projections
 from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.layers import resident_replay as resident
 from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.mesh import metrics
 
@@ -221,34 +220,6 @@ def test_replay_enters_at_tokens_or_current_seam(tmp_path, rank, monkeypatch):
     seen = []
     resident.run_stage_chunk(mesh, model, state, tmp_path, chunk, [8, 5], lambda layer, _: seen.append(layer))
     assert seen == list(stage.layout.layers)
-
-
-def test_value_controls_use_transposed_weights_and_independent_fp8_groups(expect_error):
-    import ttnn
-    from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.model import fp8_roundtrip
-
-    g = torch.Generator().manual_seed(19)
-    weight = torch.randn(256, 64, generator=g).bfloat16()
-    weight[128:] *= 32
-    streams = torch.randn(12, 64, generator=g).bfloat16()
-    ref = SimpleNamespace(
-        H=64,
-        S=3,
-        w={23: {"attention.wv.weight": weight}},
-        component=lambda layer, name: lambda ctx, x: x[::3] - x[1::3] * 0.2,
-    )
-    values = value_projections(ref, 23, streams)
-    norm = streams[::3].float() - streams[1::3].float() * 0.2
-    incoming = norm @ weight.float().T
-    packed = ttnn.from_torch(weight.T.contiguous().float(), dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT)
-    projection = (norm.bfloat16().float() @ ttnn.to_torch(packed).float()).bfloat16().float()
-    assert not torch.equal(projection, incoming)
-    torch.testing.assert_close(values["incoming"], incoming)
-    torch.testing.assert_close(values["projection"], projection)
-    for actual, target in [("cache_only", incoming), ("packed", projection)]:
-        torch.testing.assert_close(values[actual], torch.cat([fp8_roundtrip(t) for t in target.chunk(2, dim=1)], dim=1))
-    with expect_error(ValueError, "complete residual streams"):
-        value_projections(ref, 23, streams[:-1])
 
 
 class Tokenizer:

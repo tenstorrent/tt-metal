@@ -9,34 +9,12 @@ from time import perf_counter
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import torch
-
 import ttnn
 from models.demos.common.prefill.runners.migration import serialize_prebuilt_kv_chunk_table
 from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.config import load_config
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.kv_layout import CONFIGS, KINDS, KvLayout
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.migration import build_table as build_cache_table
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.migration import stage_counts, validate_slab_ranges
-
-
-@torch.inference_mode()
-def value_projections(ref, layer, streams):
-    """Replay just the V path on the actual incoming residual, before and after storage."""
-    from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.model import fp8_roundtrip, lin
-
-    if streams.ndim != 2 or streams.size(1) != ref.H or streams.size(0) % ref.S or not streams.numel():
-        raise ValueError("Expected complete residual streams for DSA values")
-    norm = ref.component(layer, "attn_norm")(None, streams.float())
-    weight = ref.w[layer]["attention.wv.weight"]
-    incoming = lin(norm, weight)
-    # Each TP slice has a multiple of 16 columns. Match the column groups of
-    # the transposed Q/V/K weight, and keep the reference products in FP32.
-    tiles = ttnn.from_torch(weight.T.float().contiguous(), dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT)
-    packed = ttnn.to_torch(tiles).float().T.contiguous()
-    projected = lin(norm.bfloat16().float(), packed).bfloat16().float()
-    return dict(
-        incoming=incoming, cache_only=fp8_roundtrip(incoming), projection=projected, packed=fp8_roundtrip(projected)
-    )
 
 
 def stages():

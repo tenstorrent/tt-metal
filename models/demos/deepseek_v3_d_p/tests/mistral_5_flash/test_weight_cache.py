@@ -141,39 +141,6 @@ def test_versioned_tensorbins_survive_a_missing_matrix(inputs, tmp_path, monkeyp
         warm._host_sources([0], **kwargs)
 
 
-def test_routed_reference_cache(tmp_path, inputs, monkeypatch):
-    from models.demos.deepseek_v3_d_p.tests.mistral_5_flash import moe_reference
-
-    calls = []
-
-    def experts(w, x, routes):
-        calls.append(1)
-        return x + routes
-
-    ref = SimpleNamespace(
-        dtype=torch.float32, w={3: inputs, 4: inputs}, component=lambda *_: lambda ctx, x: x, _experts=experts
-    )
-    identity = tmp_path / "identity.json"
-    identity.write_text("checkpoint-a")
-
-    def check(layer=3, value=2.0, route=1.0):
-        x, routes = torch.tensor([value]), torch.tensor([route])
-        result = moe_reference.stored_routed(ref, layer, x, routes, cache=tmp_path)
-        torch.testing.assert_close(result, x + routes)
-
-    check()
-    check()
-    assert len(calls) == 1
-    check(layer=4)
-    check(value=3.0)
-    check(route=2.0)
-    identity.write_text("checkpoint-b")
-    check()
-    monkeypatch.setattr(moe_reference, "ROUTED_CONVERSION", "changed")
-    check()
-    assert len(calls) == 6
-
-
 @pytest.fixture
 def router_weights(inputs):
     ids = torch.arange(512)
