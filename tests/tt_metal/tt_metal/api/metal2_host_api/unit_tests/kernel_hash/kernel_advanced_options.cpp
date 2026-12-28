@@ -59,6 +59,24 @@ TEST_F(ProgramSpecTestGen1, CPU_TensorBindingSequenceMemberPartitionAffectsKerne
         << "Tensor binding sequences with different member partitions must not share a JIT cache slot.";
 }
 
+TEST_F(ProgramSpecTestGen1, CPU_SocketTypeOfABindingAffectsKernelHash) {
+    // A MeshSocket binding and a host-device socket binding with the same names give the kernel different tokens, so
+    // the two kernels must not share a JIT cache slot.
+    ProgramSpec mesh_spec = MakeMinimalGen1ValidProgramSpec();
+    mesh_spec.advanced_options.mesh_socket_parameters = {{.unique_id = MeshSocketParamName{"socket"}}};
+    mesh_spec.kernels[0].advanced_options.mesh_socket_bindings = {
+        {.mesh_socket_parameter_name = MeshSocketParamName{"socket"}, .accessor_name = "socket"}};
+    ProgramSpec host_spec = MakeMinimalGen1ValidProgramSpec();
+    host_spec.advanced_options.host_device_socket_parameters = {{.unique_id = HostDeviceSocketParamName{"socket"}}};
+    host_spec.kernels[0].advanced_options.host_device_socket_bindings = {
+        {.host_device_socket_parameter_name = HostDeviceSocketParamName{"socket"}, .accessor_name = "socket"}};
+    Program with_mesh_socket(*mesh_device_, mesh_spec);
+    Program with_host_device_socket(*mesh_device_, host_spec);
+    EXPECT_NE(
+        with_mesh_socket.impl().get_kernel_by_spec_name("dm_kernel")->compute_hash(),
+        with_host_device_socket.impl().get_kernel_by_spec_name("dm_kernel")->compute_hash());
+}
+
 TEST_F(ProgramSpecTestGen1, CPU_DifferentCompileTimeVarargsProducesDifferentKernelHash) {
     auto make_program = [this](std::vector<uint32_t> varargs) {
         NodeCoord node{0, 0};
