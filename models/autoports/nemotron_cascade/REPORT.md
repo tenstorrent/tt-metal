@@ -1,4 +1,4 @@
-Current item — replay first 19 layers and regenerate FP32 carries at the original thread count | 2026-12-28T08:36:34Z | Next — verified history interventions | B1 32768 DRAM 63.42%
+Current item — track the failure across 10 positions and test early KV corrections | 2026-12-28T09:07:08Z | Next — verified history controls | B1 32768 DRAM 63.42%
 
 ## Release gates
 
@@ -12,7 +12,7 @@ Current item — replay first 19 layers and regenerate FP32 carries at the origi
 | SWE-bench Pro V1 | ≥13/30 | 14/30 | Met | 6b99aafd2d2 |
 | Terminal-Bench 2.1 | ≥3/10 | 5/10 | Met | 6b99aafd2d2 |
 
-**All seven gates in [run_spec.json](run_spec.json) met on 6b99aafd2d2.** The separate million-token accuracy test failed on p95 KL. Both 20-task Tau3 runs ended with a missing reward on different tasks. The server keeps the full 1,048,576-token limit enabled. Accuracy at that limit remains a known defect. The gate checker used the committed model and settings with the original four-chip mesh, API suite, full speed sweeps and independently reviewed task results. The work is local. No release action was taken.
+**All seven gates in [run_spec.json](run_spec.json) met on 6b99aafd2d2.** The separate million-token accuracy test failed on p95 KL. Both 20-task Tau3 runs ended with a missing reward on different tasks. The server keeps the full 1,048,576-token limit enabled. The additional 655360, 786432 and 917504 windows also missed the maximum-length accuracy bounds. The gate checker used the committed model and settings with the original four-chip mesh, API suite, full speed sweeps and independently reviewed task results. The work is local. No release action was taken.
 
 ### Final measurements
 
@@ -84,6 +84,8 @@ Client decode rates use observed inter-token intervals. Total includes idle time
 | swe-full | 485/488 | 99.385% | 0.0000773 | 0.0003984 | Diagnostic |
 
 The CPU teacher uses the original model weights and FP32 operations. The normal adapter and restored cache agreed. The fixed masks exclude tool output and retain every eligible position, including disagreements. At **1,048,576**, 343/351 top choices (97.721%) and mean KL .007661 meet the .96 and .016 limits, respectively. **p95 .0406445 misses .020**. Worst position bucket p95 .043202 vs .085. Cold and restored results were identical. [All position buckets and 260 per-layer comparisons](measurements/6b99aafd2d2-accuracy.md). The served recorded-turn check over 488 positions agreed with the adapter at all 63,963,136 logits. Over both recorded HTTP trajectories, the diagnostic forced 19366/19366 decode steps from the host.
+
+[Intermediate position checks](measurements/6b99aafd2d2-windows.md) at 65,536, 131,072 and 262,144 met both original sets of bounds. At 393,216 and 524,288 only the maximum-context bounds held. At 655,360, 786,432 and 917,504 both were missed. The worst measured window had **332/354 (93.79%) top-1, mean .02243, p95 .11835** at 786,432. Each cold and restored pair agreed exactly. The text changes between windows, so the measurements do not establish an exact failure threshold.
 
 #### Evaluation outcomes and serving measurements
 
@@ -1040,3 +1042,8 @@ The natural arm reproduced the original suffix study. Its first scored set chang
 * Storage estimate .01 h, actual .006 h including planning and verification. To keep the 38 GiB reference reserve, compressed 18 prequalification `attn-*.pt` diagnostics under 20261227-051834-bb7772f6831, 20261227-034023-8df9c01ca0f and 20261227-050328-bb7772f6831. The .zst files round-tripped through a bytewise comparison against the originals, then reclaimed 17.844 GiB. Restore with `zstd -dk` if needed. No change to the qualification or active studies.
 
 * The four-thread FP32 regeneration stopped at layer 18 after 3,988 s (1.108 h). The last 16,384 outputs differed from the original eight-thread FP32 run by 3.95e−6 relative vs a 1e−6 limit. The split at the last 1,024 had only 5.86e−9 error. Preserve the failed attempt and repeat at eight threads. Use a fresh boundary directory for all causal interventions. No changes to the threshold. The preliminary layer 14 and 16 comparison columns above used the four-thread estimates, which passed their separate checks. The measured device-to-original-teacher residuals do not depend on this auxiliary run. Recheck all state norms after recovery. The full-history device replay at c267e42a393 can start independently using the saved complete FP32 trajectories and original tokens.
+
+#### Intermediate context sweep and causal replay plan
+
+* 6b99aafd2d2, 20261228-081914, 2743.60 s (.762 h). The [ten windows](measurements/6b99aafd2d2-windows.md) have identical cold and restored scores. Top-1 and both KL metrics missed even the maximum-length bounds at three intermediate windows. The final endpoint is materially less affected than those three.
+* Test whether replacing earlier KV at all layers, then letting the corrected values affect later prompt processing, differs from the previous final-suffix substitutions. Estimate .07 h implementation. Use fixed fully aligned snapshots to avoid repeating each prefix. Expect ~980 s for a single prefill plus ~120 s to score the ten windows and 220 s setup. Validate this estimate and every logit against the independent runs before interpreting interventions. Allow .41 h per trajectory plus ~.02 h per 24-plane rewrite. Use the original teacher histories for this numerical control only.
