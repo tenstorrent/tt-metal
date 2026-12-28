@@ -109,7 +109,11 @@ class TTTRolloutSampler(RolloutSampler):
         self._multi_turn = multi_turn
         self._tools: Dict[str, Callable[..., str]] = {tool.__name__: tool for tool in tools}
         self._tool_call_parser = (
-            Qwen3ToolCallParser(AutoTokenizer.from_pretrained(model_source)) if multi_turn is not None else None
+            Qwen3ToolCallParser(
+                AutoTokenizer.from_pretrained(model_source, revision=PINNED_REVISIONS.get(model_source))
+            )
+            if multi_turn is not None
+            else None
         )
 
         # one [1,1] submesh per device of the parent mesh
