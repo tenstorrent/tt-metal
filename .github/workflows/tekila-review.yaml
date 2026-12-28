@@ -55,6 +55,8 @@ jobs:
           done
           curl -sS -o /dev/null -w 'yyz-gitlab package registry: HTTP %{http_code}\n' --max-time 20 \
               "$TEKILA_GITLAB/api/v4/projects/1999/packages?package_name=tekila&per_page=1" || echo "yyz-gitlab: unreachable"
+          curl -sS -o /dev/null -w 'yyz-gitlab without proxy: HTTP %{http_code}\n' --max-time 20 --noproxy '*' \
+              "$TEKILA_GITLAB/api/v4/projects/1999/packages?package_name=tekila&per_page=1" || echo "yyz-gitlab without proxy: unreachable"
           curl -sS -o /dev/null -w 'litellm: HTTP %{http_code}\n' --max-time 20 \
               "$LITELLM_BASE/health/liveliness" || echo "litellm: unreachable"
 
