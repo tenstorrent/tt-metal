@@ -1069,8 +1069,8 @@ class ttMLA:
         self._beside_manager: Optional[contextlib.ExitStack] = None
         self._beside_loaded: Optional[contextlib.ExitStack] = None
         self._beside_frees: list[ttnn.Tensor] = []  # see _free_after_join
-        # A layer that computes its own top-k runs it beside the KV gather. Shared, kv-only and dense layers compute
-        # none, and SP=1 has no gather to overlap.
+        # A layer that computes its own top-k runs it beside the KV gather; SP=1 runs the two in turn. Shared, kv-only
+        # and dense layers compute no top-k.
         computes_topk = self._has_indexer and not self.kv_only and not self._indexer_reuse
         self._sparse_mla_overlap = (
             self.tt_ccl.get_sparse_mla_overlap_resources() if computes_topk and self.sp_factor > 1 else None

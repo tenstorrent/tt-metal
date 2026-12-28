@@ -145,12 +145,6 @@ def test_index_key_basis_follows_the_model_config():
     torch.testing.assert_close(rotate_index_keys(glm_5_3_hf_config(), rotated), keys)  # its own inverse
 
 
-# NOTE: test_sp1_kvpe_slice_materializes_only_multi_slot_cache used to live here. It asserted that
-# _gather_kvpe_prefix's sp==1 branch kept a single-slot slice as an alias and only materialised DRAM
-# for a real slot selection. That branch is gone: the sparse path now has one gather (the full-mesh
-# snake), so there is no host ttnn.slice to characterise.
-
-
 # --------------------------------------------------------------------------------------------------
 # Host-only: the config-detection path, isolated from the host/cache fallbacks. A regression where a
 # variant's runtime config stops carrying the DSA fields would be masked by the PCC test below (it can

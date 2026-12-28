@@ -324,11 +324,12 @@ class TT_CCL:
             semaphore_buffer_type = (
                 ttnn.BufferType.L1_SMALL if l1_small_view.total_bytes_per_bank > 0 else ttnn.BufferType.L1
             )
-            self.sparse_mla_overlap_semaphores = tuple(
+            semaphores = tuple(
                 ttnn.create_global_semaphore(self.mesh_device, gather_core_grid, 0, semaphore_buffer_type)
                 for _ in range(2)
             )
             ttnn.synchronize_device(self.mesh_device)
+            self.sparse_mla_overlap_semaphores = semaphores
         # A reused pair is at zero: release resets it after draining.
         ready_semaphore, data_valid_semaphore = self.sparse_mla_overlap_semaphores
 
