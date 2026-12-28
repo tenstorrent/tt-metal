@@ -34,6 +34,7 @@ from helpers.test_variant_parameters import (
     LOOP_FACTOR,
     TILE_COUNT,
     TOPK_XL,
+    TOPK_XL_CHECK_COPY_HANDOFF,
     TOPK_XL_COPY,
 )
 from helpers.utils import passed_test
@@ -1175,12 +1176,15 @@ def _copy_golden(rows, K, num_chunks, tail_elements, output_format):
     The copy result in packed order: each chunk's region holds its active elements,
     and every lane past them is -inf, which the copy writes instead of reading L1.
     A UInt32 pack reads the 32-bit Dest word, i.e. the bf16 bits in the high half.
+    A Float32 copy keeps every bit.
     """
     region = _tiles_per_sequence(K) * ELEMENTS_PER_TILE
     golden = torch.full((rows.shape[0], num_chunks, region), float("-inf"))
     for c in range(num_chunks):
         active = K if c < num_chunks - 1 else tail_elements
         golden[:, c, :active] = rows[:, c * K : c * K + active]
+    if output_format == DataFormat.Float32:
+        return golden.flatten()
     golden = golden.flatten().to(torch.bfloat16)
     if output_format == DataFormat.UInt32:
         return (golden.view(torch.int16).to(torch.int64) & 0xFFFF) << 16
@@ -1192,18 +1196,21 @@ def _run_test_topk_copy(
     tail_elements,
     dest_acc,
     *,
+    formats=None,
+    extra_templates=(),
     is_perf=False,
     perf_report=None,
     run_types=None,
     loop_factor=1,
 ):
-    formats = _copy_formats(dest_acc)
+    formats = formats or _copy_formats(dest_acc)
     result, rows = _run(
         K,
         num_chunks=TOPK_XL_COPY_NUM_CHUNKS,
         tail_elements=tail_elements,
         mode="signed",
         copy_only=True,
+        extra_templates=extra_templates,
         dest_acc=dest_acc,
         formats=formats,
         is_perf=is_perf,
@@ -1230,3 +1237,22 @@ def _run_test_topk_copy(
 @parametrize(**TOPK_XL_COPY_SWEEP)
 def test_topk_xl_copy(K, tail_elements, dest_acc):
     _run_test_topk_copy(K, tail_elements, dest_acc)
+
+
+@parametrize(
+    K=[512, 1024, 2048],
+    tail_elements=lambda K: [K // 2 + 7] + ([K // 4 + 7] if K == 2048 else []),
+)
+def test_topk_xl_copy_float32_handoff(K, tail_elements):
+    """
+    A 32-bit tile unpacks straight to Dest. For a partial one, math first writes -inf
+    padding to the same Dest tile, so it must send the tile's address only after that.
+    The kernel asserts this order; the result alone does not show it.
+    """
+    _run_test_topk_copy(
+        K,
+        tail_elements,
+        DestAccumulation.Yes,
+        formats=InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
+        extra_templates=[TOPK_XL_CHECK_COPY_HANDOFF()],
+    )

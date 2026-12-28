@@ -62,7 +62,18 @@ inline void _llk_math_topk_xl_copy_init_([[maybe_unused]] const std::uint32_t ds
     hal_lib::reset_counters_abd_f();
 }
 
-// Minimal slice of _llk_math_eltwise_unary_datacopy_: A2D, no SrcB broadcast, TopK-XL MOP already programmed in init.
+/**
+ * @brief Copy one tile to Dest for TopK-XL, with -inf in every lane past the active elements.
+ *
+ * Minimal slice of _llk_math_eltwise_unary_datacopy_: A2D, no SrcB broadcast.
+ *
+ * @param dst_index: Dest tile index to write
+ * @param dst_format: Data format of the unpacked tile
+ * @param elements_this_tile: Active elements in the tile, 0 to 1024
+ * @note Call @ref _llk_math_topk_xl_copy_init_ first: it programs the MOP.
+ * @note Pair with @ref _llk_unpack_topk_xl_copy_ on T0. For a partial 32-bit tile the unpacker must supply the padding
+ *       sources before it waits for the Dest address: math sends the address only after the padding has used them.
+ */
 inline void _llk_math_topk_xl_copy_(const std::uint32_t dst_index, const std::uint32_t dst_format, const std::uint32_t elements_this_tile)
 {
     namespace tr = hal::tensix_registers;

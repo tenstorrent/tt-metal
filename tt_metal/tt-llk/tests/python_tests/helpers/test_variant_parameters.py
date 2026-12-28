@@ -1948,6 +1948,15 @@ class TOPK_XL_COPY(TemplateParameter):
 
 
 @dataclass
+class TOPK_XL_CHECK_COPY_HANDOFF(TemplateParameter):
+    """Makes a copy-only ``topk_xl_test.cpp`` hold back a partial 32-bit tile's padding sources
+    and assert that math has not sent its Dest address yet."""
+
+    def convert_to_cpp(self) -> str:
+        return "#define TOPK_XL_CHECK_COPY_HANDOFF 1"
+
+
+@dataclass
 class TOPK_XL_QUASAR(TemplateParameter):
     """Quasar-only knobs for ``quasar/topk_xl_quasar_test.cpp``.
 
