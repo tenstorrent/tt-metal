@@ -118,6 +118,9 @@ class LoraConfig:
     target_blocks: dict[str, LoraBlocks] = field(default_factory=dict, kw_only=True)
 
     def __post_init__(self) -> None:
+        self._validate()
+
+    def _validate(self) -> None:
         self.rank = validate_positive_int(self.rank, what="LoraConfig.rank")
         if not is_positive_finite(self.alpha):
             raise ValueError(f"LoraConfig.alpha must be a finite positive number, got {self.alpha!r}")
@@ -141,13 +144,18 @@ class LoraConfig:
         )
         if not isinstance(self.target_blocks, Mapping):
             raise TypeError(f"LoraConfig.target_blocks must be a mapping, got {type(self.target_blocks).__name__}")
+        validated_blocks: dict[str, LoraBlocks] = {}
         for pattern, layer_blocks in self.target_blocks.items():
-            if not isinstance(pattern, str) or not pattern:
-                raise TypeError(f"LoraConfig.target_blocks keys must be non-empty str, got {pattern!r}")
+            if not isinstance(pattern, str):
+                raise TypeError(f"LoraConfig.target_blocks keys must be str, got {type(pattern).__name__}")
+            if not pattern:
+                raise ValueError("LoraConfig.target_blocks keys must be non-empty strings")
             if not isinstance(layer_blocks, LoraBlocks):
                 raise TypeError(
                     f"LoraConfig.target_blocks[{pattern!r}] must be a LoraBlocks, got {type(layer_blocks).__name__}"
                 )
+            validated_blocks[pattern] = layer_blocks
+        self.target_blocks = validated_blocks
 
 
 def _create_lora_A(in_features: int, rank: int, mapper=None):
@@ -504,7 +512,10 @@ class LoraModel(AbstractModuleBase):
                 f"use_rslora={config.use_rslora}, is_bias_trainable={config.is_bias_trainable}"
             )
 
-        # Compile config patterns before freezing any base parameter.
+        # Re-validate config (it is mutable) and compile patterns before freezing any base parameter.
+        if not isinstance(config, LoraConfig):
+            raise TypeError(f"config must be a LoraConfig, got {type(config).__name__}")
+        config._validate()
         patterns = [re.compile(p) for p in config.target_modules]
         blocks = [(re.compile(p), layer_blocks) for p, layer_blocks in config.target_blocks.items()]
 

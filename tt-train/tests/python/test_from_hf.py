@@ -190,6 +190,12 @@ def test_check_hf_reads_a_llama_and_its_lora_targets(tmp_path, expect_error):
             max_sequence_length=64,
             lora=LoraConfig(rank=4, target_modules=["q_proj"], trainable_modules=["norm"]),
         )
+    with expect_error(ValueError, "is_bias_trainable"):
+        check_hf(
+            tmp_path,
+            max_sequence_length=64,
+            lora=LoraConfig(rank=4, target_modules=["q_proj"], is_bias_trainable=True),
+        )
     with expect_error(ValueError, "non-empty"):
         check_hf(tmp_path, max_sequence_length=64, lora=LoraConfig(rank=4, target_modules=[]))
 

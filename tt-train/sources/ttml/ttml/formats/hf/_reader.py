@@ -468,7 +468,8 @@ def _resolve_load_plan(
 
 def check(directory: PathLike | HfCheckpoint, spec: HfSpec) -> None:
     """Validate on the host (with no device) that *directory* holds every float tensor *spec* requires with matching
-    shapes, aliases, ``prepare_load`` plans, and tied-embedding equality."""
+    shapes, aliases, ``prepare_load`` plans, and tied-embedding equality (checking spec-mapped parameters without a
+    live model's unmapped parameters)."""
     if not isinstance(spec, HfSpec):
         raise TypeError(f"spec must be an HfSpec, got {type(spec).__name__}")
     with ExitStack() as stack:

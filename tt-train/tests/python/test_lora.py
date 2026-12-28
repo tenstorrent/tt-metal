@@ -866,7 +866,10 @@ def test_lora_blocks_and_model_config_validation(expect_error):
     with expect_error(ValueError, "no block is adapted"):
         LoraBlocks((32, 16), (False, False))
 
-    # LoraModel validates config before freezing model parameters.
+    # LoraConfig copies target_blocks defensively; LoraModel re-validates mutated configs and compiles regexes before
+    # freezing any base parameter.
+    import re
+
     frozen = []
 
     class _FakeParam:
@@ -880,10 +883,28 @@ def test_lora_blocks_and_model_config_validation(expect_error):
         def named_modules(self):
             return []
 
+    caller_blocks = {"q_proj": LoraBlocks((32,), (True,))}
+    cfg = LoraConfig(rank=4, target_modules=["q_proj"], target_blocks=caller_blocks)
+    caller_blocks["q_proj"] = "mutated"  # type: ignore[assignment]
+    assert isinstance(cfg.target_blocks["q_proj"], LoraBlocks)
+
+    mutated_targets = LoraConfig(rank=4, target_modules=["q_proj"])
+    mutated_targets.target_modules = "q_proj"  # type: ignore[assignment]
     with expect_error(TypeError, "target_modules"):
-        LoraModel(_FakeBase(), LoraConfig(rank=4, target_modules="q_proj"))  # type: ignore[arg-type]
-    with expect_error(TypeError, "target_blocks"):
-        LoraModel(_FakeBase(), LoraConfig(rank=4, target_modules=["q_proj"], target_blocks={"q_proj": "bad"}))  # type: ignore[dict-item]
+        LoraModel(_FakeBase(), mutated_targets)
+
+    mutated_blocks = LoraConfig(rank=4, target_modules=["q_proj"])
+    mutated_blocks.target_blocks["q_proj"] = "bad"  # type: ignore[assignment]
+    with expect_error(TypeError, "LoraBlocks"):
+        LoraModel(_FakeBase(), mutated_blocks)
+
+    with expect_error(re.error, "unterminated character set"):
+        LoraModel(_FakeBase(), LoraConfig(rank=4, target_modules=["[unclosed"]))
+    with expect_error(re.error, "unterminated character set"):
+        LoraModel(
+            _FakeBase(),
+            LoraConfig(rank=4, target_modules=["q_proj"], target_blocks={"[unclosed": LoraBlocks((32,), (True,))}),
+        )
     assert not frozen, "invalid LoraConfig must fail before freezing base parameters"
 
 
@@ -910,10 +931,13 @@ def test_lora_blocks_and_model_config_validation(expect_error):
         ({"trainable_modules": "norm"}, TypeError, "trainable_modules"),
         ({"trainable_modules": [""]}, ValueError, "non-empty strings"),
         ({"target_blocks": ["bad"]}, TypeError, "target_blocks"),
+        ({"target_blocks": {123: LoraBlocks((32,), (True,))}}, TypeError, "keys must be str"),
+        ({"target_blocks": {"": LoraBlocks((32,), (True,))}}, ValueError, "keys must be non-empty strings"),
         ({"target_blocks": {"q_proj": "bad"}}, TypeError, "LoraBlocks"),
+        ({"target_blocks": {"q_proj": None}}, TypeError, "LoraBlocks"),
     ],
 )
-def test_lora_config_validates_scalar_fields(expect_error, kwargs, error, message):
+def test_lora_config_validates_fields(expect_error, kwargs, error, message):
     with expect_error(error, message):
         LoraConfig(**kwargs)
 
@@ -1184,11 +1208,6 @@ def test_overlapping_target_blocks_patterns_are_refused(expect_error):
     )
     with expect_error(ValueError, "multiple target_blocks"):
         LoraModel(_TwoLinears(), cfg)
-    with expect_error(TypeError, "LoraBlocks"):
-        LoraModel(
-            _TwoLinears(),
-            LoraConfig(rank=4, alpha=8.0, target_modules=[r"qkv_linear"], target_blocks={r"qkv_linear": None}),  # type: ignore[dict-item]
-        )
     with expect_error(ValueError, "matched no layer"):
         LoraModel(
             _TwoLinears(),

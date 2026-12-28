@@ -52,7 +52,7 @@ class HfModelSpec:
     model_cls: type
     config: Any  # LlamaConfig or Qwen3Config
     hf_spec: HfSpec
-    lora_config: Any = None  # resolved ttml.modules.LoraConfig, or None for full fine-tuning
+    lora_config: LoraConfig | None = None  # resolved ttml.modules.LoraConfig, or None for full fine-tuning
 
 
 @dataclass
@@ -78,6 +78,10 @@ def _build_lora_config(hf_spec: HfSpec, lora: LoraConfig) -> LoraConfig:
     if lora.trainable_modules:
         raise ValueError(
             "from_hf / check_hf do not support lora.trainable_modules (PEFT adapters cover LoRA projections only)"
+        )
+    if lora.is_bias_trainable:
+        raise ValueError(
+            "from_hf / check_hf do not support lora.is_bias_trainable=True (PEFT adapters write bias='none')"
         )
     targets, blocks = lora_targets(hf_spec, lora.target_modules)
     return replace(lora, target_modules=targets, target_blocks=blocks)
@@ -142,10 +146,10 @@ def _resolve_spec(
         check_tp(config, tp_size)
 
     hf_spec = model_cls.hf_spec(config)
+    lora_config = _build_lora_config(hf_spec, lora) if lora is not None else None
     if check_checkpoint:
         hf_format.check(hf_path, hf_spec)
 
-    lora_config = _build_lora_config(hf_spec, lora) if lora is not None else None
     return HfModelSpec(hf_path, resolved_type, model_cls, config, hf_spec, lora_config)
 
 
@@ -188,7 +192,7 @@ def from_hf(
 
     Pass either an :class:`HfModelSpec` returned by :func:`check_hf` (reusing its parsed config and LoRA setup with no
     extra option kwargs) or a checkpoint directory with *max_sequence_length* and optional settings. In multi-rank
-    ``tt-run`` jobs, the checkpoint directory must be identically readable on every participating rank."""
+    ``tt-run`` jobs, the checkpoint directory must be identically readable on every rank."""
     from ttml.formats import hf as hf_format
     from ttml.modules import LoraModel
 
