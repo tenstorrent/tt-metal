@@ -212,11 +212,12 @@ inline void topk_xl_perf_unpack_mock(std::uint32_t elements)
             _perf_unpack_stream_set_valid<true, true, PERF_RUN_TYPE>(1);
             return;
         }
-        _perf_unpack_to_dest_handshakes();
+        // Padding sources first: math sends the tile address only after the padding has used them.
         if (elements < ELEMENTS_PER_TILE)
         {
             _perf_unpack_stream_set_valid<true, true, PERF_RUN_TYPE>(1);
         }
+        _perf_unpack_to_dest_handshakes();
     }
     else
     {
@@ -596,11 +597,11 @@ inline void topk_xl_perf_math_drain_copy(std::uint32_t elements, std::uint32_t d
             return;
         }
 
-        math_unpack_to_dest_math_ready();
         if (elements < ELEMENTS_PER_TILE)
         {
             _perf_math_stream_clear_valid<true, true, PERF_RUN_TYPE>(1);
         }
+        math_unpack_to_dest_math_ready();
         math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::DestReg>(dst_tile);
         math::math_unpack_to_dest_tile_ready();
     }
