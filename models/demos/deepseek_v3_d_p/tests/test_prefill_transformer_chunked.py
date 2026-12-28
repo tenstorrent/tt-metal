@@ -32,16 +32,10 @@ from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config
 from models.demos.deepseek_v3_d_p.tests._reuse import acquire_transformer, finish_transformer
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     fabric2d_device_params,
-    moe_fabric_payload,
     torus_x_device_params,
     torus_xy_device_params,
 )
 from models.demos.deepseek_v3_d_p.tests.kimi_k3.kda_slabs import attach_kda_states
-from models.demos.deepseek_v3_d_p.tests.measure.determinism import (
-    marker_chips,
-    merge_device_mismatch_markers,
-    mismatch_report,
-)
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.indexer_accuracy import measure_index_keys
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.transformer import TtKimiK3Transformer
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import (
@@ -83,6 +77,7 @@ from models.demos.deepseek_v3_d_p.utils.test_utils import (
     unrotate_cache_layer,
     write_sharded_rows,
 )
+from tt_py_test_utils_common.measure.determinism import marker_chips, merge_device_mismatch_markers, mismatch_report
 from tt_py_test_utils_common.utils_for_testing import comp_pcc
 
 CHUNK = PREFILL_CHUNK_TOKENS  # 5120 tokens per chunk
@@ -101,7 +96,7 @@ GLM_L1_SMALL_SIZE = GLM53Config.L1_SMALL_SIZE
 def _glm_payload():
     """GLM's fabric payload, the runner's: TtMoe's through moe_block_fabric_payload_size (GLM's MoE is the MoE block,
     tt/moe_impl.py: its split row's payload, 6208 B)."""
-    return moe_block_fabric_payload_size(GLM53Config, moe_fabric_payload(GLM53Config))
+    return moe_block_fabric_payload_size(GLM53Config, GLM53Config.FABRIC_PAYLOAD_SIZE)
 
 
 def _k3_device_params():
@@ -110,7 +105,7 @@ def _k3_device_params():
     return moe_block_device_params(
         KimiK3Config,
         fabric2d_device_params(
-            fabric_payload_size=moe_fabric_payload(KimiK3Config),
+            fabric_payload_size=KimiK3Config.FABRIC_PAYLOAD_SIZE,
             l1_small_size=KimiK3Config.L1_SMALL_SIZE,
             trace_region_size=256 * 1024 * 1024,
             fabric_config=ttnn.FabricConfig.FABRIC_2D_TORUS_XY,
@@ -1619,7 +1614,7 @@ def run_chunked_transformer_updated(
             # Compare the whole cache the iteration just wrote, exactly. PCC rounds away a single flipped element
             # in num_layers x seq x kvpe; an exact compare does not. The cache is the right surface because it is
             # what every later chunk attends to, so a write landing out of order inside the replay shows up here
-            # even when the final hidden state looks fine. On device (tests/measure/determinism.py): each iteration's
+            # even when the final hidden state looks fine. On device (tt_py_test_utils_common/measure/determinism.py): each iteration's
             # cache is copied into its own buffer, and every copy is compared with iteration 0's after the last one.
             ttnn.copy(det_storage, det_copies[it])
         # Drop iter 0's per-layer MLA/FFN samples (the compile iteration), same as the chunk-time table.
@@ -2158,16 +2153,8 @@ def run_chunked_transformer_padded_trace(
     Each mode runs a single pass and asserts its per-layer KV-cache PCC (vs the golden) meets
     LAYER_PCC_THRESHOLD for the asserted layer depth.
 
-    All three modes DO exercise padding-aware MoE (they did not while the trace layer force-disabled it
-    by clearing actual_isl), and they cover both producers of the padding config:
-      * "scalar" builds it on HOST (build_padding_config, rotated branch: metadata=None with a real
-        partial actual_isl and actual_start). `splits` repeats ISLs at different starts (e.g. 5120 at
-        10240/20480/35168), so this also covers the build_padding_config memo being keyed on
-        actual_start -- keying on actual_isl alone silently reused the first chunk's rotated config.
-      * "eager"/"traced" build it ON DEVICE (moe_padding_config) from the actual_start/actual_end
-        metadata tensors. They pass actual_isl=CHUNK, which now only flags padding awareness as ON --
-        the real per-chunk bound comes from those tensors, which is what makes ONE capture replay
-        correctly across chunks."""
+    The MoE block reads the bounds from host scalars in scalar mode and from the device metadata
+    in eager and traced modes. Replay must follow the new bounds for each split."""
     # The routing family this row drives must match the one the adapter declares; crossing
     # families applies a different affinity function with no error (see the assert).
     assert_gate_mode_matches_adapter(variant, gate_fallback_mode)

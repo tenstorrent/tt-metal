@@ -2,6 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+// The helpers in hal_lib::reduce_block_max_math are shared with
+// llk_math_reduce_runtime_custom.h.
+
 #pragma once
 
 #include <cstdint>
@@ -9,13 +12,273 @@
 #include "ckernel_globals.h"
 #include "ckernel_include.h"
 #include "ckernel_ops.h"
-#include "ckernel_template.h"
 #include "cmath_common.h"
+#include "hal/counters/rwc.h"
+#include "hal/fpu.h"
+#include "hal/mop.h"
+#include "hal/nop.h"
+#include "hal/replay.h"
+#include "hal/tensix_registers.h"
 #include "llk_assert.h"
 #include "llk_math_common.h"
+#include "llk_math_reduce.h"
 #include "tensor_shape.h"
 
 using namespace ckernel;
+
+namespace hal_lib
+{
+namespace reduce_block_max_math
+{
+namespace move     = hal::move;
+namespace addr_mod = hal_lib::addr_mod;
+
+// ADDR_MOD_6: no auto-increment, fidelity cleared. ADDR_MOD_1: SrcA += 16 (CR), SrcB cleared.
+// ADDR_MOD_2: Dest += 4 (CR). ADDR_MOD_3: Dest += 20 (CR), jumping to F2.
+inline void set_addr_mod_6()
+{
+    constexpr addr_mod::Math reset_fidelity {.fidelity = {.clr = 1}};
+    addr_mod::set<hal::AddressModifier::AddrMod6, reset_fidelity>();
+}
+
+inline void set_addr_mod_1()
+{
+    constexpr addr_mod::Math next_srca_face_clear_srcb {.srca = {.incr = 16, .cr = 1}, .srcb = {.clr = 1}};
+    addr_mod::set<hal::AddressModifier::AddrMod1, next_srca_face_clear_srcb>();
+}
+
+inline void set_addr_mod_2()
+{
+    constexpr addr_mod::Math next_4_dest_rows {.dest = {.incr = 4, .cr = 1}};
+    addr_mod::set<hal::AddressModifier::AddrMod2, next_4_dest_rows>();
+}
+
+inline void set_addr_mod_3()
+{
+    constexpr addr_mod::Math jump_dest_to_face2 {.dest = {.incr = 20, .cr = 1}};
+    addr_mod::set<hal::AddressModifier::AddrMod3, jump_dest_to_face2>();
+}
+
+inline constexpr hal::Operation gmpool = reduce_pool(PoolType::MAX, p_setrwc::CLR_NONE, hal::AddressModifier::AddrMod1, 0);
+
+// The reduced row at the Dest counter into SrcB face 1 row 0, then transpose SrcB: the row becomes column 0 of SrcB
+// face 1. Lo32 picks the low 16 bits of a 32-bit Dest row instead of the high 16.
+template <bool Lo32>
+inline __attribute__((always_inline)) void transpose_reduced_row_in_srcb()
+{
+    constexpr move::Transfer<move::Dst, move::SrcB> reduced_row_to_srcb {
+        .from_row         = 0,
+        .to_row           = move::face(1).row(0),
+        .number_of_rows   = move::rows::One,
+        .address_modifier = hal::AddressModifier::AddrMod6,
+        .source_32bit_low = Lo32};
+    hal::fpu::MatrixUnit.transfer<reduced_row_to_srcb>();
+    hal::tensix_registers::SrcB.transpose();
+}
+
+// The transposed column (SrcB face 1) into the 16 Dest rows at the Dest counter, which stays put.
+template <bool Lo32>
+inline __attribute__((always_inline)) void transposed_column_to_dest()
+{
+    constexpr move::Span<move::SrcB, move::Dst> column_to_dest_rows {
+        .from_row              = move::face(1).row(0),
+        .to_row                = 0,
+        .rows                  = move::rows::Face,
+        .address_modifier      = hal::AddressModifier::AddrMod6,
+        .destination_32bit_low = Lo32};
+    hal_lib::move<column_to_dest_rows>();
+}
+
+// The transposed column into Dest four rows at a time, each block at the Dest counter, which ADDR_MOD_2 advances by
+// 4; the last block uses LastAddrMod instead (ADDR_MOD_3 jumps on to F2).
+template <bool Lo32, hal::AddressModifier LastAddrMod>
+inline __attribute__((always_inline)) void transposed_column_to_dest_stepping()
+{
+    constexpr hal_lib::Strided<move::SrcB, move::Dst> column_to_dest_counter {
+        .first =
+            {.from_row              = move::face(1).row(0),
+             .to_row                = 0,
+             .number_of_rows        = move::rows::Four,
+             .address_modifier      = hal::AddressModifier::AddrMod2,
+             .destination_32bit_low = Lo32},
+        .count                  = 4,
+        .to_stride              = 0,
+        .final_address_modifier = LastAddrMod};
+    hal_lib::move<column_to_dest_counter>();
+}
+
+// Clear B valid bits and all address counters
+inline __attribute__((always_inline)) void clear_b_reset_abd()
+{
+    rwc::set<rwc::MathCounter {.src_a = rwc::Set(0), .src_b = rwc::Set(0), .dest = rwc::Set(0), .flip = rwc::Src::B}>();
+}
+
+// Two GMPOOLs to pool F0 and F1 (or F2 and F3) together
+inline __attribute__((always_inline)) void two_gmpools()
+{
+    hal::run(gmpool);
+    hal::run(gmpool);
+}
+
+// Records the replay buffer at slots 0.. (15 instructions, or 9 for a non-FP32 single face-row).
+template <bool is_fp32_dest_acc_en>
+inline void record_replay(const ckernel::TensorShape &tensor_shape)
+{
+    namespace replay = hal::replay;
+    if (tensor_shape.num_faces_r_dim == 1)
+    {
+        // Single face-row (16x32 tiny tile): only F0&F1 exist. Reduce them, transpose once, no F2 jump.
+        if constexpr (is_fp32_dest_acc_en)
+        {
+            // FP32 path records the same 15-instruction layout as num_faces=4 (2 GMPOOLs + hi/lo
+            // transpose + CLR_B). Only the execute-side replay differs (single face-row, done below).
+            replay::record<replay::BufferRange {0, 15}>(
+                []
+                {
+                    two_gmpools();
+
+                    // High 16 bits: transpose and write back in place
+                    transpose_reduced_row_in_srcb<false>();
+                    transposed_column_to_dest<false>();
+                    // Low 16 bits: no F2 for a single face-row, so the last block keeps ADDR_MOD_2; CLR_B resets
+                    // the counters afterwards.
+                    transpose_reduced_row_in_srcb<true>();
+                    transposed_column_to_dest_stepping<true, hal::AddressModifier::AddrMod2>();
+                    clear_b_reset_abd();
+                });
+        }
+        else
+        {
+            // Non-FP32 single face-row: 2 GMPOOLs + one transpose block (6 instrs) + CLR_B = 9 instructions.
+            replay::record<replay::BufferRange {0, 9}>(
+                []
+                {
+                    two_gmpools();
+
+                    // No F2 jump: the last block keeps ADDR_MOD_2 and CLR_B resets the counters afterwards.
+                    transpose_reduced_row_in_srcb<false>();
+                    transposed_column_to_dest_stepping<false, hal::AddressModifier::AddrMod2>();
+                    clear_b_reset_abd();
+                });
+        }
+        return;
+    }
+
+    // See _llk_math_reduce_max_row_ for a full algorithm explanation
+    // Put the following 15 instructions in a REPLAY buffer
+    replay::record<replay::BufferRange {0, 15}>(
+        []
+        {
+            two_gmpools();
+
+            // Transpose the reduced F0/F1 row; ADDR_MOD_3 on the last block moves the Dest counter on to F2.
+            transpose_reduced_row_in_srcb<false>();
+            transposed_column_to_dest_stepping<false, hal::AddressModifier::AddrMod3>();
+
+            // Transpose the reduced F2/F3 row (Dest row 32) in place.
+            transpose_reduced_row_in_srcb<false>();
+            transposed_column_to_dest<false>();
+
+            clear_b_reset_abd();
+        });
+}
+
+// Reduce F0 and F1 column-wise, doesn't change DEST counter
+inline constexpr std::uint32_t replay_gmpools = hal::replay::get_operation<hal::replay::BufferRange {0, 2}>();
+// Clear A valid bit to get another operand tile (scaler face stays the same)
+inline constexpr std::uint32_t clear_a_reset_abd =
+    rwc::MathCounter {.src_a = rwc::Set(0), .src_b = rwc::Set(0), .dest = rwc::Set(0), .flip = rwc::Src::A}.operation();
+// Increment DEST counter by 8 (CR) to step towards F2 (DEST row 32)
+inline constexpr std::uint32_t dest_cr_plus_8 = rwc::MathCounter {.dest = rwc::AdvanceAndReset(8)}.operation();
+
+// The per-tile MOP: start REPLAY(0, 2); for two face-rows, inner 4x Dest += 8 then REPLAY(0, 2) and CLR_A;
+// for one face-row, inner NOP then CLR_A.
+inline void program_mop(const std::uint32_t outer_loop, const ckernel::TensorShape &tensor_shape)
+{
+    if (tensor_shape.num_faces_r_dim == 1)
+    {
+        // No F2 jump for a single face-row
+        hal::mop::program(hal::mop::loop(outer_loop, replay_gmpools, hal::mop::loop(1, hal::nop::thread_operation()), clear_a_reset_abd));
+        return;
+    }
+    // Reduce F2 and F3 column-wise as end op 0, then clear A valid bits
+    hal::mop::program(hal::mop::loop(outer_loop, replay_gmpools, hal::mop::loop(4, dest_cr_plus_8), replay_gmpools, clear_a_reset_abd));
+}
+
+// Per tile: the MOP issues the GMPOOLs, the transpose is replayed here.
+template <bool is_fp32_dest_acc_en>
+inline __attribute__((always_inline)) void run_tile(const std::uint32_t dst_index, const ckernel::TensorShape &tensor_shape)
+{
+    namespace replay = hal::replay;
+    // Packer indexes at the 32x32 slot stride regardless of the operand's face count.
+    set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index);
+
+    // The pool and transpose instructions run through ADDR_MOD_6: no counter advance, fidelity phase cleared.
+    set_addr_mod_6();
+
+    // Run the MOP. For num_faces=4 this reduces both face-rows (F0&F1 then F2&F3); for num_faces=2
+    // it reduces the single face-row (F0&F1). The MOP only emits the GMPOOLs; the transpose is
+    // replayed below.
+    hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
+
+    if (tensor_shape.num_faces_r_dim == 1)
+    {
+        // Single face-row: transpose only the one recorded face-row. The 2-face record has no
+        // ADDR_MOD_3 F2 jump, so no spurious DEST advance occurs.
+        if constexpr (is_fp32_dest_acc_en)
+        {
+            // MOVB2D/D2B depends on the SrcA ALU format; Hi/Lo16 transpose does not work with the
+            // Tf32 that the pool wrote, so override SrcA to Tf32 (and disable the zero-flag source)
+            // for the replayed transpose, exactly as the num_faces=4 path does below.
+            set_disable_implied_srca_fmt<1>();
+            _configure_src_zero_flag_(true);
+            set_srca_format<DataFormat::Tf32>();
+
+            // Replay the 13 instructions (recorded slots 2-14): hi/lo transpose of the single reduced
+            // face-row + CLR_B.
+            replay::run<replay::BufferRange {2, 13}>();
+
+            set_disable_implied_srca_fmt<0>();
+            _configure_src_zero_flag_(false);
+        }
+        else
+        {
+            // Replay the 7 instructions (recorded slots 2-8) to transpose the single reduced
+            // face-row. 7th instruction (CLR_B) releases SrcB bank and clears all address counters.
+            replay::run<replay::BufferRange {2, 7}>();
+        }
+        addr_mod::restore_addr_mod6();
+        return;
+    }
+
+    if constexpr (is_fp32_dest_acc_en)
+    {
+        set_disable_implied_srca_fmt<1>();
+        _configure_src_zero_flag_(true);
+        set_srca_format<DataFormat::Tf32>();
+    }
+
+    // Replay the 13 instructions to transpose the reduced results
+    replay::run<replay::BufferRange {2, 13}>();
+
+    if constexpr (is_fp32_dest_acc_en)
+    {
+        set_disable_implied_srca_fmt<0>();
+        _configure_src_zero_flag_(false);
+    }
+
+    // Restore the ADDR_MOD_6 invariant (dest += 2) for the next op.
+    addr_mod::restore_addr_mod6();
+}
+
+inline void enable_clear_dvalid_and_reset_counters()
+{
+    hal_lib::enable_src_dvalid_clear();
+    reset_counters_abd_f();
+}
+
+} // namespace reduce_block_max_math
+} // namespace hal_lib
 
 /**
  * Configures address modifiers for specialized reduce_max_row operations.
@@ -28,7 +291,7 @@ using namespace ckernel;
  * - Can work on both 16-bit or 32-bit DEST register modes based on is_fp32_dest_acc_en flag
  * - Does only MAX pool on ROW dimension
  *
- * @note ADDR_MOD_3 (the +20 DEST jump into F2) is only consumed by the two-face-row
+ * @note hal::AddressModifier::AddrMod3 (the +20 DEST jump into F2) is only consumed by the two-face-row
  *       (num_faces=4) code path. For num_faces=2 there is no F2/F3, so it is unused, but it
  *       is still programmed here so that both code paths share one addrmod configuration.
  *
@@ -37,38 +300,10 @@ using namespace ckernel;
  */
 inline void reduce_max_row_configure_addrmod()
 {
-    // ADDR_MOD_1: Face-to-face advancement mode used with GMPOOL operations
-    // Increments SrcA by 16 rows to advance to the next face (F0->F1, F2->F3)
-    // Clears SrcB counter to prepare for subsequent MOVD2B operations that write transposed results
-    // This allows processing pairs of faces (F0+F1, then F2+F3) efficiently
-    addr_mod_t {
-        .srca = {.incr = 16, .clr = 0, .cr = 1},
-        .srcb = {.incr = 0, .clr = 1, .cr = 0},
-        .dest = {.incr = 0, .clr = 0, .cr = 0},
-    }
-        .set(ADDR_MOD_1);
-
-    // ADDR_MOD_2: Sequential 4-row write mode used with MOVB2D operations
-    // Increments DEST by 4 rows after each operation (writes to rows 0, 4, 8, 12 within a face)
-    // This distributes the transposed 1x16 reduction result across the first face (rows 0-15)
-    // by writing 4 rows to every 4th row, matching the tile face layout
-    addr_mod_t {
-        .srca = {.incr = 0, .clr = 0, .cr = 0},
-        .srcb = {.incr = 0, .clr = 0, .cr = 0},
-        .dest = {.incr = 4, .clr = 0, .cr = 1},
-    }
-        .set(ADDR_MOD_2);
-
-    // ADDR_MOD_3: Face-boundary jump mode used with final MOVB2D in each face
-    // Increments DEST by 20 rows, jumping from row 12 to row 32 (= 12 + 4 + 16)
-    // This transitions from the last row of the current face to the first row of the next face
-    // Example: After writing rows 0,4,8,12 in F0, this jumps to row 32 to start F2
-    addr_mod_t {
-        .srca = {.incr = 0, .clr = 0, .cr = 0},
-        .srcb = {.incr = 0, .clr = 0, .cr = 0},
-        .dest = {.incr = 20, .clr = 0, .cr = 1},
-    }
-        .set(ADDR_MOD_3);
+    namespace reduce_block_max_math = hal_lib::reduce_block_max_math;
+    reduce_block_max_math::set_addr_mod_1(); // ADDR_MOD_1: face-to-face advancement used with GMPOOL (SrcA += 16, SrcB cleared)
+    reduce_block_max_math::set_addr_mod_2(); // ADDR_MOD_2: sequential 4-row write mode used with MOVB2D (Dest += 4)
+    reduce_block_max_math::set_addr_mod_3(); // ADDR_MOD_3: face-boundary jump used with the final MOVB2D in each face (Dest += 20)
 }
 
 // Minimal reinit: ADDR_MOD_1 + ADDR_MOD_2 (clobbered by matmul). Skips ADDR_MOD_3 which is preserved from the
@@ -76,19 +311,9 @@ inline void reduce_max_row_configure_addrmod()
 // copy_tile_custom_v2 doesn't touch 3).
 inline void reduce_max_row_configure_addrmod_reinit_minimal()
 {
-    addr_mod_t {
-        .srca = {.incr = 16, .clr = 0, .cr = 1},
-        .srcb = {.incr = 0, .clr = 1, .cr = 0},
-        .dest = {.incr = 0, .clr = 0, .cr = 0},
-    }
-        .set(ADDR_MOD_1);
-
-    addr_mod_t {
-        .srca = {.incr = 0, .clr = 0, .cr = 0},
-        .srcb = {.incr = 0, .clr = 0, .cr = 0},
-        .dest = {.incr = 4, .clr = 0, .cr = 1},
-    }
-        .set(ADDR_MOD_2);
+    namespace reduce_block_max_math = hal_lib::reduce_block_max_math;
+    reduce_block_max_math::set_addr_mod_1();
+    reduce_block_max_math::set_addr_mod_2();
 }
 
 /**
@@ -120,140 +345,8 @@ inline void _llk_math_reduce_block_max_row_mop_config_(const ckernel::TensorShap
     LLK_ASSERT(validate_tensor_shape_tile_dependent_ops_(tensor_shape), "Invalid tensor shape for tile-dependent op");
     LLK_ASSERT(!(tensor_shape.num_faces_r_dim == 1 && is_fp32_dest_acc_en), "16x32 reduce_block_max_row not supported in FP32 dest mode yet");
 
-    if (tensor_shape.num_faces_r_dim == 1)
-    {
-        // Single face-row (16x32 tiny tile): only F0&F1 exist. Reduce them, transpose once, no F2 jump.
-        if constexpr (is_fp32_dest_acc_en)
-        {
-            // FP32 path records the same 15-instruction layout as num_faces=4 (2 GMPOOLs + hi/lo
-            // transpose + CLR_B). Only the execute-side replay differs (single face-row, done below).
-            ckernel::load_replay_buf(
-                0,
-                15,
-                []
-                {
-                    TTI_GMPOOL(p_setrwc::CLR_NONE, p_gpool::DIM_16X16, ADDR_MOD_1, p_gpool::INDEX_DIS, 0);
-                    TTI_GMPOOL(p_setrwc::CLR_NONE, p_gpool::DIM_16X16, ADDR_MOD_1, p_gpool::INDEX_DIS, 0);
-
-                    // Move high 16 bits from DEST row 0 to SrcB rows 16 - 31 and transpose
-                    TTI_MOVD2B(p_mov::DEST_NORM, p_movd2b::SRC_ROW16_OFFSET, ADDR_MOD_6, p_movd2b::MOV_1_ROW, 0);
-                    TTI_TRNSPSRCB;
-                    // Move high 16 bits back to Dest
-                    TTI_MOVB2D(p_mov::DEST_NORM, p_movb2d::SRC_ROW16_OFFSET, ADDR_MOD_6, p_movb2d::MOV_4_ROWS, 0);
-                    TTI_MOVB2D(p_mov::DEST_NORM, p_movb2d::SRC_ROW16_OFFSET + 4, ADDR_MOD_6, p_movb2d::MOV_4_ROWS, 4);
-                    TTI_MOVB2D(p_mov::DEST_NORM, p_movb2d::SRC_ROW16_OFFSET + 8, ADDR_MOD_6, p_movb2d::MOV_4_ROWS, 8);
-                    TTI_MOVB2D(p_mov::DEST_NORM, p_movb2d::SRC_ROW16_OFFSET + 12, ADDR_MOD_6, p_movb2d::MOV_4_ROWS, 12);
-                    // Move low 16 bits to SrcB rows 16 - 31 and transpose
-                    TTI_MOVD2B(p_mov::DEST_32B_LOW, p_movd2b::SRC_ROW16_OFFSET, ADDR_MOD_6, p_movd2b::MOV_1_ROW, 0);
-                    TTI_TRNSPSRCB;
-                    // Move low 16 bits from SrcB rows 16 - 31 to DEST rows 0, 4, 8, 12.
-                    // ADDR_MOD_2 increments CR_D and Dest counter val by 4. No F2 for a single face-row, so
-                    // the last write uses ADDR_MOD_2 (no +20 jump); CLR_B resets the counters afterwards.
-                    TTI_MOVB2D(p_mov::DEST_32B_LOW, p_movb2d::SRC_ROW16_OFFSET, ADDR_MOD_2, p_movb2d::MOV_4_ROWS, 0);
-                    TTI_MOVB2D(p_mov::DEST_32B_LOW, p_movb2d::SRC_ROW16_OFFSET + 4, ADDR_MOD_2, p_movb2d::MOV_4_ROWS, 0);
-                    TTI_MOVB2D(p_mov::DEST_32B_LOW, p_movb2d::SRC_ROW16_OFFSET + 8, ADDR_MOD_2, p_movb2d::MOV_4_ROWS, 0);
-                    TTI_MOVB2D(p_mov::DEST_32B_LOW, p_movb2d::SRC_ROW16_OFFSET + 12, ADDR_MOD_2, p_movb2d::MOV_4_ROWS, 0);
-                    // Clear B valid bits at the end and all address counters
-                    TTI_SETRWC(p_setrwc::CLR_B, 0, 0, 0, 0, p_setrwc::SET_ABD);
-                });
-        }
-        else
-        {
-            // Non-FP32 single face-row: 2 GMPOOLs + one transpose block (6 instrs) + CLR_B = 9 instructions.
-            ckernel::load_replay_buf(
-                0,
-                9,
-                []
-                {
-                    TTI_GMPOOL(p_setrwc::CLR_NONE, p_gpool::DIM_16X16, ADDR_MOD_1, p_gpool::INDEX_DIS, 0);
-                    TTI_GMPOOL(p_setrwc::CLR_NONE, p_gpool::DIM_16X16, ADDR_MOD_1, p_gpool::INDEX_DIS, 0);
-
-                    // Move row 0 from DEST to SrcB with offset of 16 rows and transpose
-                    TTI_MOVD2B(0, p_movd2b::SRC_ROW16_OFFSET, ADDR_MOD_6, p_movd2b::MOV_1_ROW, 0);
-                    TTI_TRNSPSRCB;
-                    // Move the reduced row from SrcB to DEST in 4-row chunks (rows 0, 4, 8, 12).
-                    // ADDR_MOD_2 increments CR_D and Dest counter val by 4. No F2 jump (no ADDR_MOD_3): the
-                    // last write uses ADDR_MOD_2 and CLR_B resets the counters afterwards.
-                    TTI_MOVB2D(0, p_movb2d::SRC_ROW16_OFFSET, ADDR_MOD_2, p_movb2d::MOV_4_ROWS, 0);
-                    TTI_MOVB2D(0, p_movb2d::SRC_ROW16_OFFSET + 4, ADDR_MOD_2, p_movb2d::MOV_4_ROWS, 0);
-                    TTI_MOVB2D(0, p_movb2d::SRC_ROW16_OFFSET + 8, ADDR_MOD_2, p_movb2d::MOV_4_ROWS, 0);
-                    TTI_MOVB2D(0, p_movb2d::SRC_ROW16_OFFSET + 12, ADDR_MOD_2, p_movb2d::MOV_4_ROWS, 0);
-                    // Clear B valid bits at the end and all address counters
-                    TTI_SETRWC(p_setrwc::CLR_B, 0, 0, 0, 0, p_setrwc::SET_ABD);
-                });
-        }
-
-        static constexpr std::uint32_t outer_loop = block_ct_dim;
-        static constexpr std::uint32_t inner_loop = 1;
-
-        // Reduce F0 and F1 column-wise, doesn't change DEST counter
-        static constexpr std::uint32_t start_op = TT_OP_REPLAY(0, 2, 0, 0);
-        // No F2 jump for a single face-row
-        static constexpr std::uint32_t inner_loop_op = TT_OP_NOP;
-        // Clear A valid bit to get another operand tile (scaler face stays the same)
-        static constexpr std::uint32_t end_op_1 = TT_OP_SETRWC(p_setrwc::CLR_A, 0, 0, 0, 0, p_setrwc::SET_ABD);
-        static constexpr std::uint32_t end_op_2 = TT_OP_NOP;
-
-        ckernel::ckernel_template mop_template(outer_loop, inner_loop, inner_loop_op);
-        mop_template.set_start_op(start_op);
-        mop_template.set_end_ops(end_op_1, end_op_2);
-        mop_template.program();
-        return;
-    }
-
-    // See _llk_math_reduce_max_row_ for a full algorithm explanation
-    // Put the following 15 instructions in a REPLAY buffer
-    ckernel::load_replay_buf(
-        0,
-        15,
-        []
-        {
-            // Two GMPOOLs to pool F0 and F1 (or F2 and F3) together
-            TTI_GMPOOL(p_setrwc::CLR_NONE, p_gpool::DIM_16X16, ADDR_MOD_1, p_gpool::INDEX_DIS, 0);
-            TTI_GMPOOL(p_setrwc::CLR_NONE, p_gpool::DIM_16X16, ADDR_MOD_1, p_gpool::INDEX_DIS, 0);
-
-            // The following instructions are going to transpose the whole tile.
-
-            // Move row 0 from DEST to SrcB with offset of 16 rows and transpose
-            TTI_MOVD2B(0, p_movd2b::SRC_ROW16_OFFSET, ADDR_MOD_6, p_movd2b::MOV_1_ROW, 0);
-            TTI_TRNSPSRCB;
-            // Move row 0 from SrcB to DEST in 4-row chunks
-            // ADDR_MOD_2 increments CR_D and Dest counter val by 4, so that's why DEST location is '0', not '0, 4, 8, 12'.
-            TTI_MOVB2D(0, p_movb2d::SRC_ROW16_OFFSET, ADDR_MOD_2, p_movb2d::MOV_4_ROWS, 0);
-            TTI_MOVB2D(0, p_movb2d::SRC_ROW16_OFFSET + 4, ADDR_MOD_2, p_movb2d::MOV_4_ROWS, 0);
-            TTI_MOVB2D(0, p_movb2d::SRC_ROW16_OFFSET + 8, ADDR_MOD_2, p_movb2d::MOV_4_ROWS, 0);
-            // ADDR_MOD_3 increments CR_D and Dest counter val by 20, to point to F2.
-            TTI_MOVB2D(0, p_movb2d::SRC_ROW16_OFFSET + 12, ADDR_MOD_3, p_movb2d::MOV_4_ROWS, 0);
-
-            // Move row 32 (F2R0) from DEST to SrcB with offset of 16 rows and transpose
-            TTI_MOVD2B(0, p_movd2b::SRC_ROW16_OFFSET, ADDR_MOD_6, p_movd2b::MOV_1_ROW, 0);
-            TTI_TRNSPSRCB;
-            // Move row 32 from SrcB to DEST in 4-row chunks
-            TTI_MOVB2D(0, p_movb2d::SRC_ROW16_OFFSET, ADDR_MOD_6, p_movb2d::MOV_4_ROWS, 0);
-            TTI_MOVB2D(0, p_movb2d::SRC_ROW16_OFFSET + 4, ADDR_MOD_6, p_movb2d::MOV_4_ROWS, 4);
-            TTI_MOVB2D(0, p_movb2d::SRC_ROW16_OFFSET + 8, ADDR_MOD_6, p_movb2d::MOV_4_ROWS, 8);
-            TTI_MOVB2D(0, p_movb2d::SRC_ROW16_OFFSET + 12, ADDR_MOD_6, p_movb2d::MOV_4_ROWS, 12);
-
-            // Clear B valid bits at the end and all address counters
-            TTI_SETRWC(p_setrwc::CLR_B, 0, 0, 0, 0, p_setrwc::SET_ABD);
-        });
-
-    static constexpr std::uint32_t outer_loop = block_ct_dim;
-    static constexpr std::uint32_t inner_loop = 4;
-
-    // Reduce F0 and F1 column-wise, doesn't change DEST counter
-    static constexpr std::uint32_t start_op = TT_OP_REPLAY(0, 2, 0, 0);
-    // Increment DEST counter by 32 to point to F2 (DEST row 32)
-    static constexpr std::uint32_t inner_loop_op = TT_OP_SETRWC(p_setrwc::CLR_NONE, p_setrwc::CR_D, 8, 0, 0, p_setrwc::SET_D);
-    // Reduce F2 and F3 column-wise, doesn't change DEST counter, but clears A valid bits at the end
-    static constexpr std::uint32_t end_op_1 = TT_OP_REPLAY(0, 2, 0, 0);
-    // Clear A valid bit to get another operand tile (scaler face stays the same)
-    static constexpr std::uint32_t end_op_2 = TT_OP_SETRWC(p_setrwc::CLR_A, 0, 0, 0, 0, p_setrwc::SET_ABD);
-
-    ckernel::ckernel_template mop_template(outer_loop, inner_loop, inner_loop_op);
-    mop_template.set_start_op(start_op);
-    mop_template.set_end_ops(end_op_1, end_op_2);
-    mop_template.program();
+    hal_lib::reduce_block_max_math::record_replay<is_fp32_dest_acc_en>(tensor_shape);
+    hal_lib::reduce_block_max_math::program_mop(block_ct_dim, tensor_shape);
 }
 
 /**
@@ -268,35 +361,7 @@ inline void _llk_math_reduce_block_max_row_mop_reprogram_only_(const ckernel::Te
     static_assert(block_ct_dim < 128, "block_ct_dim must be less than 128");
     LLK_ASSERT(validate_tensor_shape_tile_dependent_ops_(tensor_shape), "Invalid tensor shape for tile-dependent op");
 
-    if (tensor_shape.num_faces_r_dim == 1)
-    {
-        // Single face-row: reduce F0&F1 only, no F2 jump, no second reduce.
-        constexpr std::uint32_t outer_loop    = block_ct_dim;
-        constexpr std::uint32_t inner_loop    = 1;
-        constexpr std::uint32_t start_op      = TT_OP_REPLAY(0, 2, 0, 0);
-        constexpr std::uint32_t inner_loop_op = TT_OP_NOP;
-        constexpr std::uint32_t end_op_1      = TT_OP_SETRWC(p_setrwc::CLR_A, 0, 0, 0, 0, p_setrwc::SET_ABD);
-        constexpr std::uint32_t end_op_2      = TT_OP_NOP;
-
-        ckernel::ckernel_template mop_template(outer_loop, inner_loop, inner_loop_op);
-        mop_template.set_start_op(start_op);
-        mop_template.set_end_ops(end_op_1, end_op_2);
-        mop_template.program();
-        return;
-    }
-
-    constexpr std::uint32_t outer_loop = block_ct_dim;
-    constexpr std::uint32_t inner_loop = 4;
-
-    constexpr std::uint32_t start_op      = TT_OP_REPLAY(0, 2, 0, 0);
-    constexpr std::uint32_t inner_loop_op = TT_OP_SETRWC(p_setrwc::CLR_NONE, p_setrwc::CR_D, 8, 0, 0, p_setrwc::SET_D);
-    constexpr std::uint32_t end_op_1      = TT_OP_REPLAY(0, 2, 0, 0);
-    constexpr std::uint32_t end_op_2      = TT_OP_SETRWC(p_setrwc::CLR_A, 0, 0, 0, 0, p_setrwc::SET_ABD);
-
-    ckernel::ckernel_template mop_template(outer_loop, inner_loop, inner_loop_op);
-    mop_template.set_start_op(start_op);
-    mop_template.set_end_ops(end_op_1, end_op_2);
-    mop_template.program();
+    hal_lib::reduce_block_max_math::program_mop(block_ct_dim, tensor_shape);
 }
 
 /**
@@ -315,20 +380,18 @@ inline void _llk_math_reduce_block_max_row_mop_reprogram_only_(const ckernel::Te
  * _llk_math_reduce_() calls in a loop for general-purpose block reduction.
  */
 template <std::uint32_t block_ct_dim, bool is_fp32_dest_acc_en = false>
-inline void _llk_math_reduce_block_max_row_init_(const ckernel::TensorShape& tensor_shape)
+inline void _llk_math_reduce_block_max_row_init_(const ckernel::TensorShape &tensor_shape)
 {
     reduce_max_row_configure_addrmod();
 
-    TTI_SETC16(CLR_DVALID_SrcA_Disable_ADDR32, 0);
-
-    math::reset_counters(p_setrwc::SET_ABD_F);
+    hal_lib::reduce_block_max_math::enable_clear_dvalid_and_reset_counters();
 
     _llk_math_reduce_block_max_row_mop_config_<block_ct_dim, is_fp32_dest_acc_en>(tensor_shape);
 
     // The reduce runs on the FPU pool (GMPOOL). Restore the operand-driven zero-flag baseline so a
     // preceding datacopy/copy_init that left PRESERVE (keep denormals) does not leak into it, mirroring
     // the standard _llk_math_reduce_init_.
-    math::_configure_default_zero_flag_state_();
+    ckernel::math::_configure_default_zero_flag_state_();
 }
 
 template <bool is_fp32_dest_acc_en = false>
@@ -357,68 +420,5 @@ inline void _llk_math_reduce_block_max_row_(const std::uint32_t dst_index, const
     LLK_ASSERT(validate_tensor_shape_tile_dependent_ops_(tensor_shape), "Invalid tensor shape for tile-dependent op");
     LLK_ASSERT(!(tensor_shape.num_faces_r_dim == 1 && is_fp32_dest_acc_en), "16x32 reduce_block_max_row not supported in FP32 dest mode yet");
 
-    // Packer indexes at the 32x32 slot stride regardless of the operand's face count.
-    math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index);
-
-    // The pool and transpose instructions run through ADDR_MOD_6: no counter advance, fidelity phase cleared.
-    addr_mod_t {
-        .srca     = {.incr = 0, .clr = 0, .cr = 0},
-        .srcb     = {.incr = 0, .clr = 0, .cr = 0},
-        .dest     = {.incr = 0, .clr = 0, .cr = 0},
-        .fidelity = {.incr = 0, .clr = 1}}
-        .set(ADDR_MOD_6);
-
-    // Run the MOP. For num_faces=4 this reduces both face-rows (F0&F1 then F2&F3); for num_faces=2
-    // it reduces the single face-row (F0&F1). The MOP only emits the GMPOOLs; the transpose is
-    // replayed below.
-    ckernel::ckernel_template::run();
-
-    if (tensor_shape.num_faces_r_dim == 1)
-    {
-        // Single face-row: transpose only the one recorded face-row. The 2-face record has no
-        // ADDR_MOD_3 F2 jump, so no spurious DEST advance occurs.
-        if constexpr (is_fp32_dest_acc_en)
-        {
-            // MOVB2D/D2B depends on the SrcA ALU format; Hi/Lo16 transpose does not work with the
-            // Tf32 that the pool wrote, so override SrcA to Tf32 (and disable the zero-flag source)
-            // for the replayed transpose, exactly as the num_faces=4 path does below.
-            TTI_SETC16(DISABLE_IMPLIED_SRCA_FMT_Base_ADDR32, 1);
-            math::_configure_src_zero_flag_(true);
-            cfg_reg_rmw_tensix<ALU_FORMAT_SPEC_REG0_SrcA_RMW>(to_underlying(DataFormat::Tf32));
-
-            // Replay the 13 instructions (recorded slots 2-14): hi/lo transpose of the single reduced
-            // face-row + CLR_B.
-            TTI_REPLAY(2, 13, 0, 0);
-
-            TTI_SETC16(DISABLE_IMPLIED_SRCA_FMT_Base_ADDR32, 0);
-            math::_configure_src_zero_flag_(false);
-        }
-        else
-        {
-            // Replay the 7 instructions (recorded slots 2-8) to transpose the single reduced
-            // face-row. 7th instruction (CLR_B) releases SrcB bank and clears all address counters.
-            TTI_REPLAY(2, 7, 0, 0);
-        }
-        addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
-        return;
-    }
-
-    if constexpr (is_fp32_dest_acc_en)
-    {
-        TTI_SETC16(DISABLE_IMPLIED_SRCA_FMT_Base_ADDR32, 1);
-        math::_configure_src_zero_flag_(true);
-        cfg_reg_rmw_tensix<ALU_FORMAT_SPEC_REG0_SrcA_RMW>(to_underlying(DataFormat::Tf32));
-    }
-
-    // Replay the 13 instructions to transpose the reduced results
-    TTI_REPLAY(2, 13, 0, 0);
-
-    if constexpr (is_fp32_dest_acc_en)
-    {
-        TTI_SETC16(DISABLE_IMPLIED_SRCA_FMT_Base_ADDR32, 0);
-        math::_configure_src_zero_flag_(false);
-    }
-
-    // Restore the ADDR_MOD_6 invariant (dest += 2) for the next op.
-    addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
+    hal_lib::reduce_block_max_math::run_tile<is_fp32_dest_acc_en>(dst_index, tensor_shape);
 }

@@ -24,10 +24,13 @@
  * has one fixed BFD id (see ckernel_buf_desc.h), so re-init before re-execute whenever the operand
  * changes.
  *
+ * Tile shapes: any tile shape, except that MX operands with BType NONE must be 32x32 or 16x16.
+ *
  * @tparam BType: Broadcast type for SrcB; one of {NONE, ROW, COL, SCALAR}.
  * @param operandA: The input operand dataflow buffer for source A
  * @param operandB: The input operand dataflow buffer for source B
  * @param transpose: Unused param; only for API compatibility.
+ * @note Both operands must have the same tile shape; the unpack MOP is built from operandA's shape.
  */
 template <BroadcastType BType = BroadcastType::NONE>
 inline void llk_unpack_AB_init(
@@ -36,14 +39,15 @@ inline void llk_unpack_AB_init(
     const std::uint32_t operandA_id = get_operand_id(operandA);
     const std::uint32_t operandB_id = get_operand_id(operandB);
 
-    // Keep the Metal binary pipeline full-tile until its tiny-tile paths have integration coverage
-    // (tt-metal #47597). The broadcast LLK still indexes L1 in whole tiles.
+    // The binary unpack LLKs take one shape for both operands.
+    const ckernel::TensorShape tensor_shape_a = get_operand_tensor_shape(operandA_id);
+    const ckernel::TensorShape tensor_shape_b = get_operand_tensor_shape(operandB_id);
     LLK_ASSERT(
-        get_operand_tensor_shape(operandA_id).total_num_faces() == ckernel::MAX_NUM_FACES,
-        "this path indexes L1 in whole tiles, so it supports full 32x32 tiles only");
-    LLK_ASSERT(
-        get_operand_tensor_shape(operandB_id).total_num_faces() == ckernel::MAX_NUM_FACES,
-        "this path indexes L1 in whole tiles, so it supports full 32x32 tiles only");
+        tensor_shape_a.face_r_dim == tensor_shape_b.face_r_dim &&
+            tensor_shape_a.face_c_dim == tensor_shape_b.face_c_dim &&
+            tensor_shape_a.num_faces_r_dim == tensor_shape_b.num_faces_r_dim &&
+            tensor_shape_a.num_faces_c_dim == tensor_shape_b.num_faces_c_dim,
+        "operandA and operandB must have the same tile shape");
 
     llk_unpack_program_bfd<ckernel::trisc::BFD_ID_UNP0>(operandA_id);
     constexpr std::uint8_t bfd_a = ckernel::trisc::BFD_ID_UNP0;
@@ -52,9 +56,17 @@ inline void llk_unpack_AB_init(
     llk_unpack_set_unp1_format(operandB_id);
 
     if constexpr (BType == BroadcastType::NONE) {
-        _llk_unpack_binary_operands_init_(bfd_a, bfd_b, get_operand_tensor_shape(operandA_id), 1);
+        // An MX tile stores all its scales before all its data, but a 2-face tile is unpacked one face at a time,
+        // so the second face would read its scales from the data. Only 1- and 4-face MX tiles are supported.
+        const std::uint32_t num_faces = tensor_shape_a.total_num_faces();
+        LLK_ASSERT(
+            !(is_mx_format(static_cast<DataFormat>(unpack_src_format[operandA_id])) ||
+              is_mx_format(static_cast<DataFormat>(unpack_src_format[operandB_id]))) ||
+                num_faces == 1 || num_faces == ckernel::MAX_NUM_FACES,
+            "unpack_AB: MX operands support 32x32 and 16x16 tiles only");
+        _llk_unpack_binary_operands_init_(bfd_a, bfd_b, tensor_shape_a, 1);
     } else {
-        _llk_unpack_binary_broadcast_operands_init_<BType>(bfd_a, bfd_b, 1);
+        _llk_unpack_binary_broadcast_operands_init_<BType>(bfd_a, bfd_b, tensor_shape_a, 1);
     }
 }
 
@@ -101,16 +113,20 @@ inline void llk_unpack_AB(
     LLK_DFB_ASSERT_MY_CONSUMER(local_dfb_interface_b, "unpack_AB operandB");
 
     // Consecutive tiles of a batch are stride_size_tiles entries apart, as in llk_unpack_A and on the pack side.
-    const std::uint32_t l1_tile_idx_a = local_dfb_interface_a.tc_slots[local_dfb_interface_a.tc_idx].rd_entry_idx +
-                                        tile_index_a * local_dfb_interface_a.stride_size_tiles;
-    const std::uint32_t l1_tile_idx_b = local_dfb_interface_b.tc_slots[local_dfb_interface_b.tc_idx].rd_entry_idx +
-                                        tile_index_b * local_dfb_interface_b.stride_size_tiles;
+    const std::uint32_t l1_tile_idx_a = dfb_ring_entry(
+        local_dfb_interface_a,
+        local_dfb_interface_a.tc_slots[local_dfb_interface_a.tc_idx].rd_entry_idx +
+            tile_index_a * local_dfb_interface_a.stride_size_tiles);
+    const std::uint32_t l1_tile_idx_b = dfb_ring_entry(
+        local_dfb_interface_b,
+        local_dfb_interface_b.tc_slots[local_dfb_interface_b.tc_idx].rd_entry_idx +
+            tile_index_b * local_dfb_interface_b.stride_size_tiles);
 
     WAYPOINT("UABW");
     if constexpr (BType == BroadcastType::NONE) {
         _llk_unpack_binary_operands_(l1_tile_idx_a, l1_tile_idx_b, get_operand_tensor_shape(operandA_id));
     } else {
-        _llk_unpack_binary_broadcast_operands_(l1_tile_idx_a, l1_tile_idx_b);
+        _llk_unpack_binary_broadcast_operands_(l1_tile_idx_a, l1_tile_idx_b, get_operand_tensor_shape(operandA_id));
     }
     WAYPOINT("UABD");
 }

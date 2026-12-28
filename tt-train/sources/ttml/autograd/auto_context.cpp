@@ -62,6 +62,19 @@ GradMode AutoContext::get_gradient_mode() const {
     return m_grads_mode;
 }
 
+void AutoContext::enter_backward() {
+    ++m_backward_depth;
+}
+
+void AutoContext::exit_backward() {
+    TT_FATAL(m_backward_depth > 0U, "AutoContext::exit_backward called without a matching enter_backward");
+    --m_backward_depth;
+}
+
+bool AutoContext::is_backward_in_progress() const {
+    return m_backward_depth > 0U;
+}
+
 void AutoContext::reset_graph() {
     m_graph.reset();
 }

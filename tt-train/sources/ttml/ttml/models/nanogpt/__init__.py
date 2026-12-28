@@ -10,10 +10,11 @@ using ttml's C++ operations for computation.
 
 from __future__ import annotations
 
+import os
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
-from typing import Optional, Literal
+from typing import TYPE_CHECKING, Literal, Optional
 
-import ttnn
 import ttml
 from ttml.modules import (
     AbstractModuleBase,
@@ -26,7 +27,9 @@ from ttml.modules import (
 from .. import RunnerType, WeightTyingType, memory_efficient_runner
 from .pos_embedding import PositionalEmbedding, TrainablePositionalEmbedding
 from .gpt_block import GPTBlock
-from .safetensors_loader import load_gpt2_from_safetensors
+
+if TYPE_CHECKING:
+    from ttml.formats.hf import HfSpec, LoadResult
 
 
 @dataclass
@@ -77,6 +80,9 @@ class NanoGPT(AbstractModuleBase):
 
         if config.weight_tying == ttml.models.WeightTyingType.Enabled:
             self.tok_emb.weight = self.fc.weight
+        else:
+            # Rows past the vocab round it up to a tile; checkpoints and exports leave them out.
+            self.tok_emb.weight.checkpoint_layout = {"logical_extent": (2, config.vocab_size)}
 
         if config.positional_embedding_type == "trainable":
             self.pos_emb = TrainablePositionalEmbedding(
@@ -153,13 +159,32 @@ class NanoGPT(AbstractModuleBase):
 
         return logits
 
-    def load_from_safetensors(self, safetensors_path: str) -> None:
+    def load_from_safetensors(
+        self,
+        safetensors_path: str | os.PathLike[str],
+        *,
+        ranks: Optional[Sequence[int]] = None,
+    ) -> LoadResult:
         """Load HuggingFace GPT-2 weights from a directory of .safetensors files.
+
+        Collective under ``tt-run``, over every rank of the current context or the ranks listed in *ranks* (e.g.
+        ``ranks=[0]`` when only rank 0 owns the model).
 
         Args:
             safetensors_path: Directory holding the .safetensors file(s)
+            ranks: Optional rank subset under ``tt-run``
         """
-        load_gpt2_from_safetensors(self, safetensors_path, self.config)
+        return load_from_safetensors(self, safetensors_path, ranks=ranks)
+
+    @classmethod
+    def hf_spec(
+        cls,
+        config: NanoGPTConfig,
+        parameter_names: Optional[Iterable[str]] = None,
+        root: Optional[str] = None,
+    ) -> HfSpec:
+        """The HuggingFace conversion spec for a NanoGPT built from *config*."""
+        return _build_hf_spec(config, parameter_names, root=root)
 
 
 def create_nanogpt(config: NanoGPTConfig) -> NanoGPT:
@@ -168,6 +193,9 @@ def create_nanogpt(config: NanoGPTConfig) -> NanoGPT:
 
 
 from .flops import calculate_flops_per_token
+from .hf_format import _build_hf_spec, load_from_safetensors, patch_hf_config
+
+load_gpt2_from_safetensors = load_from_safetensors
 
 __all__ = [
     "PositionalEmbedding",
@@ -178,5 +206,7 @@ __all__ = [
     "NanoGPTConfig",
     "calculate_flops_per_token",
     "create_nanogpt",
+    "load_from_safetensors",
     "load_gpt2_from_safetensors",
+    "patch_hf_config",
 ]

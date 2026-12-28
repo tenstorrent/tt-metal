@@ -16,6 +16,10 @@
 #include "counters.h"
 #include "profiler.h"
 
+#if defined(ARCH_QUASAR) && defined(LLK_TRISC_MATH)
+#include "ckernel_gpr_map.h"
+#endif
+
 #ifdef LLK_PROFILER
 
 namespace llk_profiler
@@ -60,15 +64,16 @@ void copy_runtimes_from_L1(struct RuntimeParams* temp_args)
 
 int main(void)
 {
-#if defined(ARCH_QUASAR) && !defined(TT_METAL_TTSIM)
+#if defined(ARCH_QUASAR)
+    // Enable TTSync (as tt-metal's trisck.cc does)
+    ckernel::set_ttsync_enables<ckernel::TRACK_ALL>(ckernel::TRISC_ID);
     // Raise the memory-access timeout from the 65536-cycle reset value: a long wait (big MOP, long unpack) would otherwise
     // fire it, the queued stores and Tensix pushes are dropped and the kernel computes with missing instructions. Match
-    // trisck.cc's intent with the full range (#63869). ttsim rejects values other than 0x100000 today and does not model
-    // the timeout at all, so skip it there.
+    // trisck.cc's intent with the full range (#63869).
     constexpr std::uint16_t CSR_TIMEOUT_COUNT = 0xBD0;
     ckernel::csr_write<CSR_TIMEOUT_COUNT, false /*fence*/>(0xFFFFFFFFu);
 #endif
-    mailbox_t mailbox = reinterpret_cast<volatile std::uint32_t*>(mailboxes_start + mailbox_offset);
+    [[maybe_unused]] mailbox_t mailbox = reinterpret_cast<volatile std::uint32_t*>(mailboxes_start + mailbox_offset);
 #if defined(LLK_TRISC_UNPACK) && defined(LLK_BOOT_MODE_TRISC)
     mailbox_t mailbox_base = reinterpret_cast<volatile std::uint32_t*>(mailboxes_start);
     *(mailbox_base)        = ckernel::RESET_VAL;
@@ -93,7 +98,13 @@ int main(void)
     struct RuntimeParams temp_args;
     copy_runtimes_from_L1(&temp_args);
 
+#if defined(ARCH_QUASAR) && defined(LLK_TRISC_MATH)
+    // rand keeps its seed and launch counter in these two GPRs across kernel launches.
+    std::fill(ckernel::regfile, ckernel::regfile + ckernel::p_gpr_math::RNG_SEED, 0);
+    std::fill(ckernel::regfile + ckernel::p_gpr_math::RNG_LAUNCH_COUNTER + 1, ckernel::regfile + 64, 0);
+#else
     std::fill(ckernel::regfile, ckernel::regfile + 64, 0);
+#endif
 
 #ifndef ARCH_QUASAR
     ckernel::reset_cfg_state_id();

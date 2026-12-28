@@ -14,7 +14,7 @@ namespace ttml::metal::ops::swiglu_elemwise_bw::device {
 
 // Descriptor factory: the framework builds the Program from the returned descriptor on a cache miss, and on a cache
 // hit runs only override_runtime_arguments(), which re-applies the five buffer addresses on every core. Binding
-// patching is not used because production calls the op in place (preallocated_dL_dlinear1 == linear1): a buffer that
+// patching is not used because production calls the op in place (preallocated_dgate == gate): a buffer that
 // appears twice among the inputs would make every hit re-run create_descriptor(). The other runtime args (rows per
 // core, start row) follow from the hashed input shape.
 struct SwigluElemwiseBwProgramFactory {

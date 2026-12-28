@@ -78,6 +78,10 @@ void py_module(nb::module_& m) {
         py_tensor.def("set_value", &Tensor::set_value, nb::arg("value"), "Set underlying tensor");
         py_tensor.def("set_grad", &Tensor::set_grad, nb::arg("grad"), "Set gradient");
         py_tensor.def(
+            "reset_grad",
+            [](Tensor& self) { self.set_grad(ttnn::Tensor{}); },
+            "Drop the gradient: is_grad_initialized() is False until the next add_grad stores one");
+        py_tensor.def(
             "set_grad_from_tensor",
             [](Tensor& self, const TensorPtr& grad_tensor) { self.set_grad(grad_tensor->get_value()); },
             nb::arg("grad_tensor"),
@@ -263,6 +267,11 @@ void py_module(nb::module_& m) {
         py_auto_context.def("reset_graph", &AutoContext::reset_graph, "Reset graph");
         py_auto_context.def("set_gradient_mode", &AutoContext::set_gradient_mode, nb::arg("mode"), "Set gradient mode");
         py_auto_context.def("get_gradient_mode", &AutoContext::get_gradient_mode, "Get gradient mode");
+        py_auto_context.def(
+            "is_backward_in_progress",
+            &AutoContext::is_backward_in_progress,
+            "True while Tensor.backward() runs its graph, including a backward a grad function starts, such as the "
+            "memory-efficient runner's recompute");
         py_auto_context.def(
             "open_device",
             [](AutoContext& self,
