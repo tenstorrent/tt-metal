@@ -29,6 +29,7 @@ from models.demos.deepseek_v3_d_p.reference.cpu_deepseek_v32 import random_mla_w
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config, glm_5_3_hf_config
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_1_config import KimiK31Config
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
+    fabric2d_device_params,
     torus_x_device_params,
     torus_xy_device_params,
     torus_y_device_params,
@@ -56,10 +57,19 @@ CASES = {  # test key -> (model family, layer index)
 }
 
 
+FABRICS = {
+    "xy": torus_xy_device_params,
+    "x": torus_x_device_params,
+    "y": torus_y_device_params,
+    "2d": fabric2d_device_params,
+}
+# The tray half keeps only its 4-wide X ring; 8x4 and the sub-torus are wrapped both ways where the galaxy is cabled.
+STAGE_FABRIC = {"8x4": "xy", "4x4": "x", "4x4-subtorus": "xy"}
+
+
 def _fabric_maker():
-    """Galaxies without X wrap cabling realize TorusY only (a TorusXY config there hangs or fails the CCLs); a tray
-    half keeps only its 4-wide X ring; the sub-torus is wrapped both ways."""
-    return {"8x4": torus_y_device_params, "4x4": torus_x_device_params}.get(STAGE.name, torus_xy_device_params)
+    """FDC_FABRIC names the fabric a galaxy's probe found it can open; unset, the stage's production fabric."""
+    return FABRICS[os.environ.get("FDC_FABRIC") or STAGE_FABRIC[STAGE.name]]
 
 
 def _glm_device_params() -> dict:
@@ -784,7 +794,8 @@ def test_fdc_layer(key, mesh_device, device_params, monkeypatch):
     family, layer_idx = CASES[key]
     env = FdcEnv.read(key)
     env.out.mkdir(parents=True, exist_ok=True)
-    logger.info(f"{key}: stage {STAGE.name} sp_axis {STAGE.sp_axis} chunk {STAGE.chunk}, {env}")
+    fabric = os.environ.get("FDC_FABRIC") or STAGE_FABRIC[STAGE.name]
+    logger.info(f"{key}: stage {STAGE.name} fabric {fabric} sp_axis {STAGE.sp_axis} chunk {STAGE.chunk}, {env}")
     cmap = chip_map(mesh_device)
     write_json(env.out / "chip_map.json", cmap)
     requested = plan(
