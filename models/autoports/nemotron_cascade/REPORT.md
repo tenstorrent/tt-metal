@@ -1,4 +1,4 @@
-Current item — track the failure across 10 positions and test early KV corrections | 2026-12-28T09:07:08Z | Next — verified history controls | B1 32768 DRAM 63.42%
+Current item — test exact carries of layers 14, 16 and 18 on the serving kernels | 2026-12-28T09:22:53Z | Next — compare all 23 histories and the rolling-prefix control | B1 32768 DRAM 63.42%
 
 ## Release gates
 
@@ -1049,3 +1049,6 @@ The natural arm reproduced the original suffix study. Its first scored set chang
 * Test whether replacing earlier KV at all layers, then letting the corrected values affect later prompt processing, differs from the previous final-suffix substitutions. Estimate .07 h implementation. Use fixed fully aligned snapshots to avoid repeating each prefix. Expect ~980 s for a single prefill plus ~120 s to score the ten windows and 220 s setup. Validate this estimate and every logit against the independent runs before interpreting interventions. Allow .41 h per trajectory plus ~.02 h per 24-plane rewrite. Use the original teacher histories for this numerical control only.
 
 * d8628b8bd25, 20261228-090458. Second Tau3 diagnostic 230.11 s (.064 h). Both implementations ranked EOS first at retail/29's empty response. Probability .780982 on QB2 vs .785340 in FP32, KL .000149. All 18,612,224 cold logits agreed with restored calls across both records. [Comparison with the preceding agent response](measurements/6b99aafd2d2-tau.md#replication-stop-control).
+
+* Eight-thread recovery of layers 13–18 completed in 1,602 s (.445 h). Every final 16,384-row residual matched the archived FP32 trajectory bit for bit. Only these verified states enter the cluster test. Repeated the intrinsic comparison on CPU in .0043 h. Layer 14 state errors unchanged to .01 ppm. Layer 16 normal, from-12 and paired-13 errors in ppm were 4293.68, 70.25 and 43.34. Layer 18 errors were 371.86, 24.39 and 26.04. FP32 continuation errors for 14/16/18 were .0012/.0021/.0012 ppm respectively. All observed device residual errors were unchanged.
+* The 96374c524e8 full-history experiment reproduced all nine recurrent state and convolution history pairs up to and including layer 18 at position 1,047,552. The control ran in 435.5 s of the cumulative job. After layer 4, only 806 of 1,047,552 rows had over 1% relative L2 error, yet they accounted for 94.36% of squared residual error. After layer 18 this grew to 61,473 rows and 94.84% of the error. Correcting the layer 0 input to the remaining layers alone increased this count to 70,679.
