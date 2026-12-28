@@ -215,3 +215,31 @@ def worker_probe(monkeypatch, field):
         assert "cache_layer=5" in out
 
     return SimpleNamespace(kvpe=kv), STAGE.slots, {STAGE.slots - 1: 1}, verify
+
+
+def reference_cases():
+    import os
+
+    import pytest
+
+    from models.demos.deepseek_v3_d_p.tests.ml4_trace import MOCK, needs_checkpoint, needs_trace
+
+    # Dense, RoPE MoE with own/shared indexer, NoPE KV source and full consumer.
+    quick = (0, 1, 17, 35, 39)
+    layers = range(MistralLarge4Config.NUM_LAYERS) if os.getenv("ML4_TRACE_ALL_LAYERS") == "1" else quick
+    for i in layers:
+        marks = [
+            needs_checkpoint,
+            needs_trace,
+            pytest.mark.timeout(900),
+            pytest.mark.skipif(MOCK, reason="device test"),
+        ]
+        if i not in quick:
+            marks.append(pytest.mark.slow)
+        yield STAGE.device_case(ml4_replay, i, id=f"L{i}-chunks3", marks=marks, payload=ML4_FABRIC_PAYLOAD)
+
+
+def ml4_replay(*args):
+    from models.demos.deepseek_v3_d_p.tests.ml4_layer import layer_vs_trace
+
+    layer_vs_trace(*args)

@@ -18,17 +18,6 @@ from models.demos.deepseek_v3_d_p.tt.mistral_5_flash import transformer
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.block import FlashLayer
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import LAYERS_PER_STAGE, FlashStage
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import release_blocks
-from tt_py_test_utils_common.measure.accuracy import nrmse, pcc
-
-
-def metrics(actual, expected):
-    """Use the same FP64 reductions as the block gates, including for large packed residuals."""
-    if actual.shape != expected.shape:
-        raise ValueError("Invalid comparison")
-    try:
-        return dict(pcc=float(pcc(expected, actual)), nrmse=float(nrmse(expected, actual, floor=1e-12)))
-    except ValueError as error:
-        raise ValueError("Invalid comparison") from error
 
 
 @contextmanager

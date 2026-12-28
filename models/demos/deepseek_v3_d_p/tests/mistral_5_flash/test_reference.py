@@ -17,26 +17,6 @@ from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.golden import token_
 from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.graph import Step
 from models.demos.deepseek_v3_d_p.scripts.mistral_5_flash.retokenize_prompt import convert_prompt
 from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.layers import resident_replay as resident
-from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.mesh import metrics
-
-
-@pytest.mark.parametrize("bad", [torch.ones((2, 2)), torch.tensor([1.0, float("nan"), 3.0, 4.0])])
-def test_reject_bad_record(bad, expect_error):
-    good = torch.arange(4)
-    with expect_error(ValueError, "Invalid comparison"):
-        metrics(good, bad)
-    with expect_error(ValueError, "Invalid comparison"):
-        metrics(bad, good)
-
-
-def test_scoring_retains_double_precision():
-    # A one-unit change near 2**24 disappears if the scorer first casts to float32.
-    expected = torch.tensor([2**24, 2**24 + 2, 2**24 + 4], dtype=torch.float64)
-    actual = expected.clone()
-    actual[0] += 1
-    result = metrics(actual, expected)
-    assert result["nrmse"] == pytest.approx(1 / expected.norm().item(), rel=1e-12, abs=0)
-    assert result["pcc"] == pytest.approx(torch.corrcoef(torch.stack([actual, expected]))[0, 1].item(), rel=1e-12)
 
 
 class TinyReference(golden.NemoChonkReference):

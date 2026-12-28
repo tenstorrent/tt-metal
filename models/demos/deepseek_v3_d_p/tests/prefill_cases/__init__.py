@@ -32,6 +32,17 @@ class StageProfile:
     gate: str
     widths: tuple[int, ...] = (1,)
 
+    def device_case(self, *values, id, marks=(), payload=None, **overrides):
+        import pytest
+
+        from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_x_device_params
+
+        device = torus_x_device_params(
+            fabric_payload_size=payload or self.payload, l1_small_size=self.small_l1, **overrides
+        )
+        topology = pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4")
+        return pytest.param((4, 4), device, *values, id=f"{self.name}-4x4-{id}", marks=(*marks, topology))
+
     def manifest(self, width=1):
         if width not in self.widths:
             raise ValueError(f"{self.name} has no F{width} manifest")
