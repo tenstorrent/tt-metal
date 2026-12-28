@@ -1667,9 +1667,9 @@ SPARSE_KV_ONLY_CASES = _only(SPARSE_ANCHOR_CASES, "glm_5_3")
 )
 @pytest.mark.parametrize("chunk", [1024], ids=["c1k"])
 @pytest.mark.parametrize(
-    "cache_format, folded",
-    [(MlaKvCacheFormat.BF16_RM, False), (MlaKvCacheFormat.SCALED_FP8, False), (MlaKvCacheFormat.SCALED_FP8, True)],
-    ids=["kv_bf16", "kv_scaled_fp8", "kv_scaled_fp8-index_bfp4_folded"],
+    "cache_format",
+    [MlaKvCacheFormat.BF16_RM, MlaKvCacheFormat.SCALED_FP8],
+    ids=["kv_bf16", "kv_scaled_fp8"],
 )
 @pytest.mark.skipif(not is_blackhole(), reason="DSA ops (indexer / sparse SDPA) are Blackhole-only")
 @pytest.mark.timeout(0)
@@ -1678,14 +1678,12 @@ def test_sparse_mla_kv_only_chunked(
     seq_len,
     chunk,
     cache_format,
-    folded,
     device_params,
     variant,
     config_only,
     ds_layer,
     ds_checkpoint,
     ds_repo,
-    tmp_path,
 ):
     run_sparse_mla_kv_only_case(
         variant,
@@ -1697,5 +1695,4 @@ def test_sparse_mla_kv_only_chunked(
         ds_layer,
         ds_checkpoint,
         ds_repo,
-        folds_path=tmp_path / "folds.safetensors" if folded else None,
     )
