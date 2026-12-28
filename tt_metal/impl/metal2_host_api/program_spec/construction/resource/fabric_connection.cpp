@@ -48,17 +48,18 @@ std::string ConnectionOwner(const experimental::FabricConnectionsSpec& connectio
     return fmt::format("FabricConnectionsSpec '{}'", connection.unique_id);
 }
 
-// Each target of `connection` resolved on the device of `src`, in target order.
+// Each of `targets`, the targets of `connection` on the device of `src`, resolved there, in target order.
 std::vector<ResolvedFabricTarget> ResolveTargets(
     const tt::tt_fabric::ControlPlane& control_plane,
     bool is_2d_fabric,
     bool is_all_to_all,
     bool is_flat_addr,
     const FabricNodeId& src,
-    const experimental::FabricConnectionsSpec& connection) {
+    const experimental::FabricConnectionsSpec& connection,
+    const experimental::FabricTargets& targets) {
     const std::string owner = ConnectionOwner(connection);
     std::vector<ResolvedFabricTarget> resolved;
-    if (const auto* directions = std::get_if<experimental::Fabric1DTargets>(&connection.targets)) {
+    if (const auto* directions = std::get_if<experimental::Fabric1DTargets>(&targets)) {
         TT_FATAL(
             !is_2d_fabric && !is_all_to_all,
             "FabricConnectionsSpec '{}' has 1D targets, but the fabric is not in a 1D or all-to-all mode",
@@ -72,7 +73,7 @@ std::vector<ResolvedFabricTarget> ResolveTargets(
             "FabricConnectionsSpec '{}' has 2D targets, but the fabric is not in a 2D or all-to-all mode",
             connection.unique_id);
         std::ranges::transform(
-            std::get<experimental::Fabric2DTargets>(connection.targets),
+            std::get<experimental::Fabric2DTargets>(targets),
             std::back_inserter(resolved),
             [&](const FabricNodeId& peer) { return ResolvePeerTarget(control_plane, src, peer, owner); });
     }
@@ -234,9 +235,17 @@ FabricConnectionsBySpec RegisterFabricConnections(
     for (const auto& connection : spec.advanced_options.fabric_connections) {
         const std::string owner = ConnectionOwner(connection);
         std::vector<std::vector<ResolvedFabricTarget>> targets_by_device;
-        std::ranges::transform(srcs, std::back_inserter(targets_by_device), [&](const FabricNodeId& src) {
-            return ResolveTargets(control_plane, is_2d_fabric, is_all_to_all, is_flat_addr, src, connection);
-        });
+        for (size_t device_index = 0; device_index < srcs.size(); ++device_index) {
+            const auto own_targets = connection.device_targets.find(coords[device_index]);
+            targets_by_device.push_back(ResolveTargets(
+                control_plane,
+                is_2d_fabric,
+                is_all_to_all,
+                is_flat_addr,
+                srcs[device_index],
+                connection,
+                own_targets != connection.device_targets.end() ? own_targets->second : connection.targets));
+        }
         ResolvedFabricConnection& resolved = connections[connection.unique_id];
         resolved.num_targets = static_cast<uint32_t>(targets_by_device.front().size());
         uint32_t words_per_target = FabricConnectionBindingHandle::kWordsPerTarget1D;
