@@ -142,7 +142,7 @@ def _run_media_loop(monkeypatch, forward_chunks, sources, *, supports_packed_for
     monkeypatch.setattr(runner, "FORWARD_CHUNKS", forward_chunks)
     monkeypatch.setattr(runner, "MEDIA_MAX_REFS", 2)
     monkeypatch.setattr(runner, "CHUNK_METADATA_SIZE_BYTES", metadata_size_bytes(forward_chunks))
-    monkeypatch.setattr(runner.ttnn, "get_device_tensors", lambda raw: [raw])
+    monkeypatch.setattr(runner.ttnn, "get_device_tensors", lambda raw: [SimpleNamespace(cpu=lambda: raw)])
     monkeypatch.setattr(runner.ttnn, "to_torch", lambda raw: torch.frombuffer(bytearray(raw), dtype=torch.uint8))
     forwards = [pad_chunks(f, forward_chunks) for f in sources]
     raws = [pack_forward_metadata(chunks, forward_chunks, r, 2) for chunks, r in zip(forwards, MEDIA_REFS)]
@@ -211,7 +211,7 @@ def test_first_rank_decodes_media_refs_from_the_metadata_bytes(monkeypatch, expe
     monkeypatch.setattr(runner, "FORWARD_CHUNKS", forward_chunks)
     monkeypatch.setattr(runner, "CHUNK_METADATA_SIZE_BYTES", metadata_size_bytes(forward_chunks))
     monkeypatch.setattr(runner, "MEDIA_MAX_REFS", 2)
-    monkeypatch.setattr(runner.ttnn, "get_device_tensors", lambda raw: [raw])
+    monkeypatch.setattr(runner.ttnn, "get_device_tensors", lambda raw: [SimpleNamespace(cpu=lambda: raw)])
     monkeypatch.setattr(runner.ttnn, "to_torch", lambda raw: torch.frombuffer(bytearray(raw), dtype=torch.uint8))
     chunks = pad_chunks([PrefillChunk(3, 0, C)], forward_chunks)
 

@@ -17,19 +17,28 @@ class LayerCompletionLayout:
 
 
 def layer_completion_layout(
-    layer_split: list, rank: int, *, kv_slot_layer_ids=None, extra_layers: int = 0, pass_schedule=None
+    layer_split: list, rank: int, *, kv_slot_layer_ids=None, extra_layers: int = 0, pass_schedule=None, visit_plan=None
 ) -> LayerCompletionLayout:
     """`layer_split` is compute_layer_split's [(first_layer, count)] per rank; `kv_slot_layer_ids`
     the global layers that write KV (None: every layer); `extra_layers` the rows the last rank
     reports past the trunk (MTP levels plus drafter layers).
 
     With a looped model's `pass_schedule` (pass_schedule.PassSchedule) the split is in pass positions: every
-    position acks once under its own ID. Extra rows follow the complete schedule."""
+    position acks once under its own ID. Extra rows follow the complete schedule. With a `visit_plan` a rank
+    reports the positions of each of its visits, so its IDs have a gap between passes."""
     first_layer_idx, num_my_layers = layer_split[rank]
     trunk_layers = sum(count for _, count in layer_split)
     last_rank = rank == len(layer_split) - 1
     if pass_schedule is not None:
         assert kv_slot_layer_ids is None, "a looped model acks every pass position"
+    if visit_plan is not None:
+        extra_ids = list(range(len(pass_schedule), len(pass_schedule) + extra_layers)) if last_rank else []
+        return LayerCompletionLayout(
+            completions_per_chunk=trunk_layers + extra_layers,
+            rank_first_record=sum(count for _, count in layer_split[:rank]),
+            rank_record_count=num_my_layers + len(extra_ids),
+            rank_layer_ids=visit_plan.ack_ids(rank) + extra_ids,
+        )
     extra_layer_ids = list(range(trunk_layers, trunk_layers + extra_layers))
 
     if kv_slot_layer_ids is None:

@@ -462,7 +462,8 @@ void py_module_types(nb::module_& mod) {
                const std::string& fabric_link_group,
                const nb::list& extra_tensors,
                bool relay,
-               uint32_t packed_chunks) {
+               uint32_t packed_chunks,
+               uint32_t max_sender_lanes) {
                 auto cfg = make_config(
                     global_spec,
                     std::move(mapper),
@@ -477,6 +478,10 @@ void py_module_types(nb::module_& mod) {
                     make_extra_tensors(*sender_mesh, extra_tensors),
                     relay,
                     packed_chunks);
+                if (max_sender_lanes < 1 || max_sender_lanes > 2) {
+                    throw nb::value_error("max_sender_lanes must be 1 or 2");
+                }
+                cfg.max_sender_lanes = max_sender_lanes;
                 // distributed_context left null -> the service uses get_current_world().
                 D2DEndpointConfig endpoints{
                     .sender_rank = Rank{sender_rank},
@@ -499,11 +504,14 @@ void py_module_types(nb::module_& mod) {
             nb::arg("extra_tensors") = nb::list(),
             nb::arg("relay") = false,
             nb::arg("packed_chunks") = 1u,
+            nb::arg("max_sender_lanes") = 2u,
             R"doc(
                 Build the SENDER endpoint in this (sender-rank) process. Must be called on
                 the rank equal to `sender_rank`; the matching `create_receiver` runs in the
                 `receiver_rank` process. Uses the current distributed world for the
                 cross-process socket rendezvous.
+
+                Set `max_sender_lanes=1` to leave a link for a receiver built later in the same direction.
 
                 `extra_tensors` is a list of (global_spec, mapper) pairs carried on the same
                 socket after the primary tensor, one DRAM-interleaved backing tensor each, any dtype/layout.

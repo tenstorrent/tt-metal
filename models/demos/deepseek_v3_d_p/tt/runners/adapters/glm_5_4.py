@@ -162,7 +162,10 @@ class GLM54Adapter(GLM53Adapter):
         from models.demos.deepseek_v3_d_p.tt.glm54.runtime import TtGlm54Runtime, TtGlm54RuntimeConfig
 
         config = TtGlm54RuntimeConfig.extend(
-            runtime_config, loop_passes=params.loop_passes, loop_gates=self.loop_gate_weights(hf_config)
+            runtime_config,
+            loop_passes=params.loop_passes,
+            loop_gates=self.loop_gate_weights(hf_config),
+            visit_plan=params.visit_plan,
         )
         reader = _open_media_reader(hf_config, params)
         try:

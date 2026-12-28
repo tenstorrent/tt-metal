@@ -25,6 +25,11 @@ from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import (
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCache
 
 
+def handoff_split():
+    """A pre-send of no rows: attention keeps the split grid it has when the next layer runs on the same mesh, so
+    split-K reductions stay bit-identical where a stage or visit ends. The next one sends its own bank A."""
+
+
 @dataclass(frozen=True)
 class _HistoryPrefetch:
     save_and_restore: Callable
@@ -67,6 +72,8 @@ class Pass2Attention:
     mla: TtGlm54LoopMLA
     index_set: int
     window_prepared: bool = False
+    visit_start: bool = False
+    visit_end: bool = False
     prepare_next: bool = False
     bank_a: BankA | None = None
 
@@ -74,6 +81,8 @@ class Pass2Attention:
         return self.mla.pass2_attention(
             index_set=self.index_set,
             window_prepared=self.window_prepared,
+            visit_start=self.visit_start,
+            visit_end=self.visit_end,
             prepare_next=self.prepare_next,
             bank_a=self.bank_a,
             **kwargs,
@@ -84,7 +93,9 @@ class Pass2Attention:
             return None
         # Window restore and index/plan construction need the unsplit mesh. The plan addresses
         # KV rows but does not read them, so the workspace write can run later on dispatch cores.
-        chunk = self.mla._prepare_window(indices, metadata, self.window_prepared, self.bank_a)
+        chunk = self.mla._prepare_window(
+            indices, metadata, self.window_prepared, self.bank_a, visit_start=self.visit_start
+        )
         plan = self.mla._joint_dispatch_plan(self.index_set, indices, self.bank_a)
         # Both parities are used on a pre-send. Allocate them on first use before loading
         # the split grid, without consuming the previous layer's pre-send record here.
@@ -177,6 +188,10 @@ class TtGlm54LoopMLA(ttMLA):
                 return out
         return super()._beside_prefetch(prefetch, attention)
 
+    @property
+    def _splits_beside_attention(self) -> bool:
+        return self._dispatch_own_layer or self._dispatch_next_layer or self._remote_shared_successor
+
     def _plan_window(self, rows):
         # Bank A keeps its original compact addresses. Place the window after its maximum extent.
         offset = min(self.max_seq_len, self._dispatch_geometry["distinct_rows"])
@@ -188,14 +203,15 @@ class TtGlm54LoopMLA(ttMLA):
             "glm54_window", rows, self._dispatch_stripe_chunk, 2 * self.active_seq_len, compact_offset=offset
         )
 
-    def _prepare_window(self, indices, metadata, window_prepared, bank_a=None, *, host_bounds=None):
+    def _prepare_window(self, indices, metadata, window_prepared, bank_a=None, *, visit_start=False, host_bounds=None):
         expected_shape = self.indexer_indices_shape()
         if tuple(indices.shape) != expected_shape:
             raise ValueError(f"pass-2 attention needs this chip's top-k {expected_shape}, got {tuple(indices.shape)}")
         local_layer = self.layer_idx - self.config.loop_first_layer
+        # Each visit of a split loop starts a chunk: the stage may have run another chunk since its last visit.
         chunk = self._two_bank.chunk_for(
             metadata,
-            first=local_layer == 0,
+            first=visit_start or local_layer == 0,
             host_bounds=host_bounds,
             plan_window=self._plan_window if bank_a is not None else None,
         )
@@ -237,6 +253,8 @@ class TtGlm54LoopMLA(ttMLA):
         next_step=None,
         dispatch=None,
         window_prepared: bool = False,
+        visit_start: bool = False,
+        visit_end: bool = False,
         prepare_next: bool = False,
         bank_a: BankA | None = None,
         **_,
@@ -253,7 +271,9 @@ class TtGlm54LoopMLA(ttMLA):
                 if not 0 <= start < end <= start + self._two_bank.chunk_global:
                     raise ValueError(f"invalid pass-2 chunk [{start}, {end})")
                 host_bounds = (cache_user_id, start, end)
-            chunk = self._prepare_window(indices, metadata, window_prepared, bank_a, host_bounds=host_bounds)
+            chunk = self._prepare_window(
+                indices, metadata, window_prepared, bank_a, visit_start=visit_start, host_bounds=host_bounds
+            )
             self._write_pass2(tt_kvpe, chunk)
             plan, compact_indices = self._joint_dispatch_plan(index_set, indices, bank_a)
         else:
@@ -289,12 +309,16 @@ class TtGlm54LoopMLA(ttMLA):
             cache_layer_idx=cache_layer_idx,
             metadata=metadata,
         )
-        # Only a scheduled successor can consume a prepared workspace. The
-        # first restore, last save and standalone calls stay serial.
-        overlap = prepare_next and self._sliding_window_cache.overlap
+        # The visit that continues this pass-2 run is on another stage, or later on this one. Keep the unsplit loop's
+        # attention grid at the cut (split-K reduction order depends on it) without sending that visit any rows.
+        if visit_end and self._dispatch.presend and self._splits_beside_attention:
+            prefetch = handoff_split
+        # Only a scheduled successor can consume a prepared workspace. The first restore, the loop's last save and
+        # standalone calls stay serial. A visit saves its last layer and leaves the restore to the next visit.
+        overlap = (prepare_next or visit_end) and self._sliding_window_cache.overlap
         if overlap:
             prefetch = _HistoryPrefetch(
-                lambda: self._sliding_window_cache.save(metadata, local_layer, prepare_next=True), prefetch
+                lambda: self._sliding_window_cache.save(metadata, local_layer, prepare_next=prepare_next), prefetch
             )
         out = self._finish_sparse_chunked_attn(
             tt_q=tt_q,

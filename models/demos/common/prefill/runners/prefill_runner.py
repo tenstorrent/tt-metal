@@ -4,11 +4,15 @@
 
 
 import contextlib
+import hashlib
 import json
+import math
 import os
+import secrets
 import signal
 import threading
 import time
+import traceback
 from dataclasses import dataclass, fields, replace
 from typing import Optional
 
@@ -41,8 +45,13 @@ from models.demos.common.prefill.prefill_chunk import (
     validate_chunks,
     validate_media_refs,
 )
-from models.demos.common.prefill.runners import model_descriptor
-from models.demos.common.prefill.runners.hang_detector import arm_hang_detector
+from models.demos.common.prefill.runners import host_return, model_descriptor
+from models.demos.common.prefill.runners.hang_detector import (
+    DEFAULT_TIMEOUT_S,
+    TIMEOUT_ENV,
+    arm_hang_detector,
+    watch_visit,
+)
 from models.demos.common.prefill.runners.layer_completion_layout import layer_completion_layout
 from models.demos.common.prefill.runners.layer_completion_ring_reader import scheduler_shm_name
 from models.demos.common.prefill.runners.layer_completion_ring_writer import (
@@ -77,6 +86,7 @@ from models.demos.common.prefill.runners.runner_utils import (
     stage_mesh_shape,
 )
 from models.demos.common.prefill.runners.stage_layout import StageLayout, has_multi_host_stage, single_peer
+from models.demos.common.prefill.runners.visit_plan import VisitPlan, configured_plan
 from models.demos.deepseek_v3_d_p.tt.mla.utils import mtp_lookahead_positions
 from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_fabric_payload_size
 from models.demos.deepseek_v3_d_p.tt.runners import output_check
@@ -292,7 +302,13 @@ H2D_METADATA_SIZE_BYTES = metadata_size_bytes(FORWARD_CHUNKS, MEDIA_MAX_REFS)
 
 # With MTP the D2D record carries one provided-levels word per chunk after the chunk metadata.
 MTP_LEVEL_WORDS = FORWARD_CHUNKS if MTP_LEVELS else 0
-D2D_METADATA_SIZE_BYTES = CHUNK_METADATA_SIZE_BYTES + 4 * MTP_LEVEL_WORDS
+VISIT_PLAN = configured_plan(os.environ, ADAPTER.name) if ADAPTER else None
+REVISITS = VISIT_PLAN is not None and VISIT_PLAN.revisits
+# A visit record also carries its visit, retention lane and status flags.
+VISIT_WORDS = 3
+_STREAM_END, _STREAM_SHUTDOWN, _STREAM_FAULT = 1, 2, 4
+_RETURN_TAG = 0x5254  # MPI tag of the host return's address exchange
+D2D_METADATA_SIZE_BYTES = CHUNK_METADATA_SIZE_BYTES + 4 * MTP_LEVEL_WORDS + 4 * VISIT_WORDS * REVISITS
 # The D2D FIFO must hold the L1-aligned metadata: 256 B, grown in 256 B steps for a wide packed forward.
 _D2D_FIFO_MIN_BYTES = -(-D2D_METADATA_SIZE_BYTES // 256) * 256
 D2D_FIFO_SIZE_BYTES = int(os.environ.get("PREFILL_PP_D2D_FIFO_BYTES", _D2D_FIFO_MIN_BYTES))
@@ -419,11 +435,14 @@ def _handle_sigterm(signum, frame):
 
 def _first_local_shard(t: ttnn.Tensor) -> torch.Tensor:
     """Host copy of a replicated tensor's first shard on a chip this process drives. On a mesh two hosts share (a
-    [RING,RING] seam stage) the first coordinates may be the other host's, whose shards cannot be read here."""
+    [RING,RING] seam stage) the first coordinates may be the other host's, whose shards cannot be read here.
+
+    The read can wait on a peer for as long as the peer likes. Tensor.cpu lets other Python threads run meanwhile, which
+    ttnn.from_device (and so ttnn.to_torch of a device tensor) does not: a host return's threads would stall."""
     if not _MULTI_HOST_STAGE:
-        return ttnn.to_torch(ttnn.get_device_tensors(t)[0])
+        return ttnn.to_torch(ttnn.get_device_tensors(t)[0].cpu())
     for shard in ttnn.get_device_tensors(t)[_local_first_shard() :]:
-        return ttnn.to_torch(shard)
+        return ttnn.to_torch(shard.cpu())
     raise RuntimeError("no local shard to read")
 
 
@@ -622,9 +641,9 @@ D2D_OUTBOUND_LINK_GROUP = "d2d-outbound"
 # TT_METAL_FABRIC_DISABLE_INTERMESH_VC=1 puts inter-mesh traffic on VC0 and turns on the D2D relay. The adapter sets the
 # default; TT_METAL_FABRIC_DISABLE_INTERMESH_VC=0 turns it off. It must be set before the runtime starts.
 if ADAPTER and ADAPTER.d2d_relay_default:
-    os.environ.setdefault("TT_METAL_FABRIC_DISABLE_INTERMESH_VC", "1")
+    os.environ.setdefault("TT_METAL_FABRIC_DISABLE_INTERMESH_VC", "0" if REVISITS else "1")
 D2D_RELAY = os.environ.get("TT_METAL_FABRIC_DISABLE_INTERMESH_VC", "0") == "1"
-if ADAPTER and ADAPTER.d2d_relay_default and not D2D_RELAY:
+if ADAPTER and ADAPTER.d2d_relay_default and not D2D_RELAY and not REVISITS:
     logger.warning(
         f"[prefill] TT_METAL_FABRIC_DISABLE_INTERMESH_VC=0: {ADAPTER.name} runs without the relay, slower than deployed"
     )
@@ -663,6 +682,9 @@ def build_d2d_pipeline_endpoints(
     extra_specs: tuple = (),
     inbound_tail: tuple = (),
     outbound_tail: tuple = (),
+    link: tuple[int, int] | None = None,
+    reuse_forward_routers: bool = False,
+    sender_lanes: int = 2,
 ):
     # extra_specs: global specs of further segments sent with the activation, sharded like the H2D ids.
     # inbound_tail / outbound_tail: (spec, mapper config) segments after those, in one direction only;
@@ -673,8 +695,13 @@ def build_d2d_pipeline_endpoints(
     # outbound_planes must equal the next rank's inbound_planes or the rendezvous rejects the pair.
     # layout names the peer ranks: the stage before and after this rank's stage.
     mesh_rows = GLOBAL_MESH_SHAPE[0]
-    in_pairs = layout.inbound_pairs(rank, mesh_rows)
-    out_pairs = layout.outbound_pairs(rank, mesh_rows)
+    if link is None:
+        in_pairs = layout.inbound_pairs(rank, mesh_rows)
+        out_pairs = layout.outbound_pairs(rank, mesh_rows)
+    else:
+        pairs = layout.boundary_pairs(link[0], mesh_rows, receiver_stage=link[1])
+        in_pairs = [p for p in pairs if p.receiver_rank == rank]
+        out_pairs = [p for p in pairs if p.sender_rank == rank]
     workers = d2d_worker_cores(mesh_device)
     whole = lambda pairs: len(pairs) == 1 and tuple(pairs[0].rows) == (0, mesh_rows)  # noqa: E731
     if (in_pairs and not whole(in_pairs)) or (out_pairs and not whole(out_pairs)):
@@ -691,6 +718,8 @@ def build_d2d_pipeline_endpoints(
             extra_specs,
             inbound_tail,
             outbound_tail,
+            revisits=link is not None,
+            sender_lanes=sender_lanes,
         )
     sender_rank = single_peer(in_pairs, mesh_rows, "inbound", rank)
     receiver_rank = single_peer(out_pairs, mesh_rows, "outbound", rank)
@@ -717,9 +746,9 @@ def build_d2d_pipeline_endpoints(
             receiver_mesh=mesh_device,
             sender_rank=sender_rank,
             receiver_rank=rank,
-            fabric_link_group=D2D_INBOUND_LINK_GROUP,
+            fabric_link_group=D2D_OUTBOUND_LINK_GROUP if reuse_forward_routers else D2D_INBOUND_LINK_GROUP,
             # A middle stage builds its outbound sender on this mesh next; the last stage builds none.
-            reserve_links_for_later_service=receiver_rank is not None,
+            reserve_links_for_later_service=receiver_rank is not None or link is not None,
             **_common(inbound_planes, inbound_tail),
         )
     outbound = None
@@ -729,7 +758,8 @@ def build_d2d_pipeline_endpoints(
             sender_mesh=mesh_device,
             sender_rank=rank,
             receiver_rank=receiver_rank,
-            fabric_link_group=D2D_OUTBOUND_LINK_GROUP,
+            fabric_link_group=D2D_INBOUND_LINK_GROUP if reuse_forward_routers else D2D_OUTBOUND_LINK_GROUP,
+            max_sender_lanes=sender_lanes,
             **_common(outbound_planes, outbound_tail),
         )
     logger.info(
@@ -753,6 +783,8 @@ def _build_row_block_endpoints(
     extra_specs,
     inbound_tail,
     outbound_tail,
+    revisits=False,
+    sender_lanes=2,
 ):
     """A boundary between stages with different host counts: one D2D service per peer, each over the mesh rows this
     rank shares with that peer (StageLayout.boundary_pairs), all on the whole stage mesh (row_block_segment)."""
@@ -783,7 +815,7 @@ def _build_row_block_endpoints(
                 sender_rank=pair.sender_rank,
                 receiver_rank=rank,
                 fabric_link_group=D2D_INBOUND_LINK_GROUP,
-                reserve_links_for_later_service=bool(out_pairs),
+                reserve_links_for_later_service=bool(out_pairs) or revisits,
                 **_kwargs(inbound_planes, inbound_tail, tuple(pair.rows)),
             )
         )
@@ -796,6 +828,7 @@ def _build_row_block_endpoints(
                 sender_rank=rank,
                 receiver_rank=pair.receiver_rank,
                 fabric_link_group=D2D_OUTBOUND_LINK_GROUP,
+                max_sender_lanes=sender_lanes,
                 **_kwargs(outbound_planes, outbound_tail, tuple(pair.rows)),
             )
         )
@@ -853,6 +886,10 @@ def _d2d_recv(inbound, sockets, stage_metadata=None, before_read=None) -> tuple:
     if before_read is not None:
         before_read()
     meta = _decode_metadata(sockets.metadata, with_provided_levels=bool(MTP_LEVELS))
+    if REVISITS:
+        words = _first_local_shard(sockets.metadata).view(torch.int32).flatten()[-VISIT_WORDS:].tolist()
+        meta["visit"], meta["lane"], meta["status"] = words
+        meta.setdefault("provided_levels", 0)  # The record has no word for it with MTP off.
     where = f"[{meta['actual_start']},{meta['actual_end']}) slot={meta['slot_id']}{_chunks_str(meta)}"
     logger.info(f"[pp] RECV-d2d {where} [xfer] sync={(time.perf_counter() - t0) * 1000.0:.2f}ms")
     return act, extras, meta
@@ -862,6 +899,8 @@ def _metadata_record_words(meta: dict) -> torch.Tensor:
     words = forward_metadata_words(meta["chunks"], FORWARD_CHUNKS)
     if MTP_LEVELS:
         words += provided_levels_words(meta["provided_levels"])
+    if REVISITS:
+        words += [meta["visit"], meta["lane"], meta.get("status", 0)]
     return torch.tensor(words, dtype=torch.int32).reshape(1, 1, 1, -1)
 
 
@@ -1047,6 +1086,679 @@ class SocketBuffers:
             if trace is not None:
                 trace.release()
         self.drain_trace = self.send_trace = None
+
+
+class _VisitClock:
+    """PREFILL_D2D_TIMING's stamps for streamed visits, taken where the host blocks anyway.
+
+    A visit counts from its dispatch, or from the end of the visit before it if that is later, to a device event after
+    it. So it includes any wait for the link of the send before it. The event is read back before the next blocking
+    read: a stamp can be late by the host's own work between the two but never holds back a dispatch.
+    """
+
+    def __init__(self, mesh, rank, rows):
+        self._mesh, self._rank = mesh, rank
+        # An event can only be waited on for chips of this host.
+        self._local = ttnn.MeshCoordinateRange(
+            ttnn.MeshCoordinate(rows[0], 0), ttnn.MeshCoordinate(rows[1] - 1, int(mesh.shape[1]) - 1)
+        )
+        self._pending = []
+        self._start = None
+        self._ready = time.perf_counter()
+
+    def start(self) -> None:
+        self._start = time.perf_counter()
+
+    def computed(self, visit, lane, meta) -> None:
+        done = ttnn.record_event(self._mesh, device_range=self._local)
+        self._pending.append((self._start, done, visit, lane, meta))
+
+    def settle(self) -> None:
+        for start, done, visit, lane, meta in self._pending:
+            t0 = max(start, self._ready)
+            ttnn.event_synchronize(done)
+            self._ready = time.perf_counter()
+            self._log(visit, lane, meta, f"compute_ms={(self._ready - t0) * 1000:.3f} begin={t0:.6f}")
+        self._pending.clear()
+
+    def received(self, visit, lane, meta) -> None:
+        # From this rank being ready to receive until the record is on the host: the peer's delay plus the transfer.
+        now = time.perf_counter()
+        self._log(visit, lane, meta, f"receive_ms={(now - self._ready) * 1000:.3f} begin={self._ready:.6f}")
+
+    def _log(self, visit, lane, meta, what) -> None:
+        logger.info(
+            f"[pp rank {self._rank}] VISIT_TIMING visit={visit} lane={lane} slot={meta['slot_id']} "
+            f"start={meta['actual_start']} status={meta['status']} {what}"
+        )
+
+
+class _HostReturn:
+    """The loop return of a streamed plan: this rank's device copies around host_return's connections.
+
+    A host lane holds every local chip's pages as they lie on the device, so nothing is tiled or converted. Both copies
+    are queued in order with the visit's other work, and the event wait of a read is on the sending thread.
+    """
+
+    def __init__(self, plan: VisitPlan, layout, rank, mesh, segments):
+        self.visit, self.mesh, self.rank = plan.host_visit, mesh, rank
+        rows, cols = GLOBAL_MESH_SHAPE
+        source, target = (plan.visits[i].stage for i in (self.visit - 1, self.visit))
+        pairs = layout.boundary_pairs(source, rows, receiver_stage=target)
+        receivers = {p.receiver_rank for p in pairs}
+        if len(receivers) != 1:
+            raise ValueError(f"a host return needs one host on stage {target}, not ranks {sorted(receivers)}")
+        (receiver,) = receivers
+        self.sender = self.receiver = None
+        # The visit watchdog ends the process. Give up before it, so the epoch can still drain.
+        self.timeout = 0.8 * float(os.environ.get(TIMEOUT_ENV, DEFAULT_TIMEOUT_S))
+        contract = [plan.visits, plan.starts, plan.interval, plan.depth, GLOBAL_MESH_SHAPE, CHUNK_SIZE, MTP_LEVELS]
+        contract += [(tuple(t.shape), tuple(t.padded_shape), str(t.dtype), str(t.layout)) for t in segments]
+        digest = hashlib.sha256(repr(contract).encode()).digest()
+        if rank == receiver:
+            blocks = [tuple(p.rows) for p in pairs]
+            raw, self.hosts = self._allocate(plan.depth, (0, rows), segments)
+            lanes = [
+                {b: [buf for seg in lane for (r, _), buf in seg.items() if b[0] <= r < b[1]] for b in blocks}
+                for lane in raw
+            ]
+            token = secrets.token_bytes(host_return.TOKEN_BYTES)
+            server = host_return.listen(host_return.interface_address(os.environ["PREFILL_LOOP_RETURN_INTERFACE"]))
+            with contextlib.closing(server):
+                for p in pairs:
+                    address = host_return.pack_address(server.getsockname(), token)
+                    ttnn.distributed_context_send_bytes(address, p.sender_rank, _RETURN_TAG)
+                links = host_return.accept_all(server, token, digest, blocks, 60)
+            self.receiver = host_return.ReturnReceiver(links, token, lanes)
+        elif rank in {p.sender_rank for p in pairs}:
+            block = next(tuple(p.rows) for p in pairs if p.sender_rank == rank)
+            raw, self.hosts = self._allocate(plan.depth, block, segments)
+            self._local = ttnn.MeshCoordinateRange(
+                ttnn.MeshCoordinate(block[0], 0), ttnn.MeshCoordinate(block[1] - 1, cols - 1)
+            )
+            address, token = host_return.unpack_address(
+                ttnn.distributed_context_recv_bytes(host_return.ADDRESS_BYTES, receiver, _RETURN_TAG)
+            )
+            link = host_return.connect(address, token, digest, block, 60)
+            link.settimeout(self.timeout)
+            log = (lambda text: logger.info(f"[pp rank {rank}] HOST_RETURN sent {text}")) if D2D_TIMING else None
+            lanes = [[buf for seg in lane for buf in seg.values()] for lane in raw]
+            self.sender = host_return.ReturnSender(link, token, block, lanes, log)
+
+    def _allocate(self, depth, rows, segments):
+        """Per lane and segment: the bytes of each local shard, and one host tensor over them. Writing every byte here
+        maps the pages before the first chunk needs them."""
+        raw, hosts = [], []
+        for _ in range(depth):
+            raw.append([])
+            hosts.append([])
+            for t in segments:
+                size = math.prod(t.padded_shape) * {ttnn.bfloat16: 2, ttnn.uint32: 4}[t.dtype]
+                shards = {
+                    (r, c): torch.ones(size, dtype=torch.uint8).numpy()
+                    for r in range(*rows)
+                    for c in range(GLOBAL_MESH_SHAPE[1])
+                }
+                raw[-1].append(shards)
+                hosts[-1].append(
+                    ttnn.from_local_host_shards(
+                        {ttnn.MeshCoordinate(*at): ttnn.host_tensor_from_bytes(b, t.spec) for at, b in shards.items()},
+                        self.mesh,
+                        t.tensor_topology(),
+                    )
+                )
+        return raw, hosts
+
+    def record(self, epoch, chunk, meta, status) -> host_return.Record:
+        return host_return.Record(
+            epoch,
+            chunk,
+            self.visit,
+            meta["slot_id"],
+            meta["actual_start"],
+            meta["actual_end"],
+            meta["provided_levels"],
+            status,
+        )
+
+    def send(self, record, segments) -> None:
+        """Queue the read of a finished visit's outputs. Later device work may overwrite them."""
+        if record.status:
+            return self.sender.post(record)
+        lane = self.sender.acquire(record, self.timeout)
+        for src, dst in zip(segments, self.hosts[lane], strict=True):
+            if src.spec != dst.spec:
+                raise ValueError(f"returning segment {src.spec} where the plan has {dst.spec}")
+            ttnn.copy_device_to_host_tensor(src, dst, blocking=False)
+        done = ttnn.record_event(self.mesh, device_range=self._local)
+        self.sender.post(record, lambda: ttnn.event_synchronize(done))
+
+    def take(self, chunk, inbox) -> int:
+        """Wait for all rows of ``chunk``, queue their write to the visit's inbox and free the lane. Returns its status."""
+        begin = time.perf_counter()
+        arrival = self.receiver.wait(chunk, self.timeout)
+        ready = time.perf_counter()
+        if not arrival.status:
+            for src, dst in zip(self.hosts[chunk % len(self.hosts)], inbox, strict=True):
+                ttnn.copy_host_to_device_tensor(src, dst)
+        self.receiver.release(chunk)
+        if D2D_TIMING:
+            now = time.perf_counter()
+            ends = [end for _, end in arrival.stamps.values()]
+            logger.info(
+                f"[pp rank {self.rank}] HOST_RETURN took {arrival.record} wait_ms={(ready-begin)*1e3:.3f} "
+                f"write_ms={(now-ready)*1e3:.3f} early_ms={(begin-max(ends))*1e3:.3f} "
+                f"skew_ms={(max(ends)-min(ends))*1e3:.3f} loop_ms={(max(ends)-arrival.reserved)*1e3:.3f} "
+                + " ".join(f"recv{r[0]}_ms={(b-a)*1e3:.3f}" for r, (a, b) in sorted(arrival.stamps.items()))
+            )
+        return arrival.status
+
+    def drain(self) -> None:
+        if self.sender:
+            self.sender.drain(self.timeout)
+        if self.receiver:
+            self.receiver.drain()
+
+    def close(self) -> None:
+        for end in (self.sender, self.receiver):
+            if end:
+                end.close()
+
+
+class _VisitIO:
+    """Single-credit directed sockets. Every destination exists before either compute trace.
+
+    The wire layout is the union for that link. Pass two can ignore the trailing seed and gate
+    planes. Keep a received chunk outside trace scratch until its visit actually executes.
+    """
+
+    def __init__(self, plan: VisitPlan, layout, rank, runtime, h2d, rows, width):
+        self.plan, self.stage, self.rank = plan, layout.stage_of(rank), rank
+        self.mesh, self.h2d = runtime.mesh_device, h2d
+        self.host_rows = layout.host_rows(rank, GLOBAL_MESH_SHAPE[0])
+        self.rx, self.tx, self.inbox = {}, {}, {}
+        # Traced transfers on a visit's own buffers: sends by visit, drains by (visit, lane).
+        self.sends, self.drains = {}, {}
+        self.host = self.returns = None
+        self.epoch = 0
+        if h2d is not None:
+            ids = runtime._mtp_zero_ids() if MTP_LEVELS else (runtime.make_chunk_input([0] * CHUNK_SIZE), None)
+            self.host = SocketBuffers(
+                _make_socket_metadata_buffer(self.mesh, H2D_METADATA_SIZE_BYTES), tokens=ids[0], overhang=ids[1]
+            )
+            self._reserve(0, [x for x in ids if x is not None])
+        for link in plan.links:
+            if self.stage not in link:
+                continue
+            seed, gate, kv_layers = plan.link_extras(link)
+            tail = []
+            if seed:
+                tail.append(
+                    (indexer_indices_global_spec(runtime.indexer_indices_shape(), (_sp, _tp)), INDEX_MAPPER_CONFIG)
+                )
+            if kv_layers:
+                arrival = next(i for i, v in enumerate(plan.visits) if v.kv_layers and v.stage == link[1])
+                kv_spec, kv_rows = runtime.visit_kv_segment(arrival)
+                tail.append((kv_spec, INDEX_MAPPER_CONFIG))
+            if gate:
+                tail.append((activation_global_spec(rows, width, 1), D2D_MAPPER_CONFIG))
+            reuse = layout.is_single_host and plan.uses_forward_routers(link)
+            if reuse and plan.interval:
+                raise ValueError(
+                    f"streamed visits need their own routers on return link {link}, use stages of two hosts"
+                )
+            inbound, outbound = build_d2d_pipeline_endpoints(
+                self.mesh,
+                layout,
+                rank,
+                rows,
+                width,
+                link=link,
+                reuse_forward_routers=reuse,
+                # A relayed loop return needs a router of its own beside each forward link.
+                sender_lanes=1 if any(b < a for a, b in plan.links) else 2,
+                extra_specs=mtp_id_segment_specs(GLOBAL_MESH_SHAPE, FORWARD_TOKENS_BUDGET, MTP_LEVELS, SP_AXIS),
+                inbound_tail=tuple(tail),
+                outbound_tail=tuple(tail),
+            )
+            extras = list(runtime._mtp_zero_ids()) if MTP_LEVELS else []
+            if seed:
+                extras.append(runtime.make_placeholder_indices())
+            if kv_layers:
+                extras.append(kv_rows)
+            if gate:
+                extras.append(runtime.make_placeholder_activation())
+            sock = SocketBuffers(
+                _make_socket_metadata_buffer(self.mesh, D2D_METADATA_SIZE_BYTES),
+                tokens=runtime.make_placeholder_activation(),
+                extras=extras,
+            )
+            if inbound is not None:
+                self.rx[link] = inbound, sock
+                for i, v in enumerate(plan.visits):
+                    if i and (plan.visits[i - 1].stage, v.stage) == link:
+                        n = 2 * bool(MTP_LEVELS) + int(v.seed is not None) + bool(v.kv_layers) + int(v.gate_input)
+                        self._reserve(i, [sock.tokens, *extras[:n]])
+            else:
+                self.tx[link] = outbound, sock
+        if plan.host_return and self.stage in {plan.visits[i].stage for i in (plan.host_visit - 1, plan.host_visit)}:
+            segments = [runtime.make_placeholder_activation(), *(runtime._mtp_zero_ids() if MTP_LEVELS else ())]
+            self.returns = _HostReturn(plan, layout, rank, self.mesh, segments)
+            if self.returns.receiver:
+                self._reserve(plan.host_visit, segments)
+
+    def _reserve(self, index, segments):
+        for lane in range(self.plan.depth):
+            self.inbox[index, lane] = [ttnn.zeros_like(t) for t in segments]
+
+    def _payload(self, sock, segments):
+        """A visit's segments in the link's layout. The planes its receiver ignores come from the link's buffers."""
+        buffers = [sock.tokens, *sock.extras]
+        for t, b in zip(segments, buffers):
+            if t.spec != b.spec:
+                raise ValueError(f"a visit segment does not match its link's buffer: {t.spec} vs {b.spec}")
+        return [*segments, *buffers[len(segments) :]]
+
+    def _capture_visit_transfers(self, runtime):
+        visits = self.plan.visits
+        for i, v in enumerate(visits):
+            if v.stage != self.stage:
+                continue
+            link = (v.stage, visits[i + 1].stage) if i + 1 < len(visits) else None
+            if link in self.tx and not v.transit:
+                service, sock = self.tx[link]
+                payload = _send_payload(self._payload(sock, runtime.visit_outputs(i)))
+                self.sends[i] = CapturedCall(self.mesh)
+                self.sends[i].capture(lambda: _send_op(service, payload, sock.metadata))
+            link = (visits[i - 1].stage, v.stage) if i else None
+            if link in self.rx:
+                service, sock = self.rx[link]
+                for lane in range(self.plan.depth):
+                    tokens, *extras = self._payload(sock, self.inbox[i, lane])
+                    into = SocketBuffers(sock.metadata, tokens=tokens, extras=extras)
+                    into.drain_trace = CapturedCall(self.mesh)
+                    into.drain_trace.capture(lambda: _d2d_drain_op(service, into))
+                    self.drains[i, lane] = into
+
+    def _receive(self, index, lane, before_read=None):
+        """Drain one transfer into the visit's inbox and return its record."""
+        inbound, sock = self.rx[self.plan.visits[index - 1].stage, self.stage]
+        into = self.drains.get((index, lane))
+        h, extras, meta = _d2d_recv(inbound, into or sock, before_read=before_read)
+        if into is None:
+            self._store(index, lane, [h, *extras])
+        return meta
+
+    def _send(self, service, sock, msg, trace):
+        _d2d_send(
+            service,
+            [sock.tokens, *sock.extras],
+            self.rank,
+            msg,
+            deallocate=False,
+            metadata_msg=sock.metadata,
+            trace=trace,
+        )
+        service.release_fabric_links()
+
+    def _prepare_send(self, i, out, msg):
+        """The next send of visit i: traced on the visit's own output, else staged in the link's buffers.
+        ``out`` is None when the payload does not matter."""
+        service, sock = self.tx[self.stage, self.plan.visits[i + 1].stage]
+        trace = self.sends.get(i) if out is not None else None
+        if trace is None:
+            trace = sock.send_trace
+            for src, dst in zip(out or [], [sock.tokens, *sock.extras]):
+                ttnn.copy(src, dst)
+        _fill_send_record(sock.metadata, msg)
+        return service, sock, msg, trace
+
+    def _store(self, index, lane, parts):
+        for src, dst in zip(parts, self.inbox[index, lane]):
+            ttnn.copy(src, dst)
+
+    def _capture(self, runtime, caches):
+        # A real H2D drain compiled its programs. Warm each D2D pair in the global link order.
+        for link in self.plan.links:
+            if link in self.tx:
+                service, sock = self.tx[link]
+                _send_op(service, _send_payload([sock.tokens, *sock.extras]), sock.metadata)
+                service.release_fabric_links()
+                service.wait_for_fabric_links()
+            elif link in self.rx:
+                service, sock = self.rx[link]
+                service.release_fabric_links()
+                _d2d_recv(service, sock)
+                service.wait_for_fabric_links()
+        ttnn.synchronize_device(self.mesh)
+        ttnn.distributed_context_barrier()
+        if not runtime.config.use_trace:
+            return
+        with _with_warmup_timeout(self.mesh):
+            runtime.capture_trace(caches)
+            if self.host is not None:
+                self.host.drain_trace = CapturedCall(self.mesh)
+                self.host.drain_trace.capture(lambda: _h2d_drain_op(self.h2d, self.host, NUM_MTP_TOKENS))
+            for service, sock in self.tx.values():
+                sock.send_trace = CapturedCall(self.mesh)
+                sock.send_trace.capture(
+                    lambda service=service, sock=sock: _send_op(
+                        service, _send_payload([sock.tokens, *sock.extras]), sock.metadata
+                    )
+                )
+            self._capture_visit_transfers(runtime)
+        dram = ttnn.get_memory_view(self.mesh, ttnn.BufferType.DRAM)
+        print(
+            f"[pp rank {self.rank}] DRAM after trace capture, num_users={NUM_USERS}: "
+            f"free {dram.total_bytes_free_per_bank/2**20:.1f} MiB/bank, "
+            f"largest free block {dram.largest_contiguous_bytes_free_per_bank/2**20:.1f} MiB/bank",
+            flush=True,
+        )
+
+    def _read_host_group(self, ready):
+        count = 0
+        if self.host is not None:
+            while count < self.plan.depth:
+                ids, mtp, meta = _socket_next(self.h2d, self.host, NUM_MTP_TOKENS)
+                if _is_shutdown_sentinel(meta):
+                    if count:
+                        raise ValueError("shutdown before the producer closed its partial group")
+                    break
+                if meta["chunks"][0].is_empty:
+                    if not count:
+                        raise ValueError("empty visit group")
+                    break
+                meta["provided_levels"] = mtp_provided_levels(mtp, meta) if MTP_LEVELS else 0
+                ready[0, count] = meta
+                self._store(0, count, [ids, mtp] if MTP_LEVELS else [ids])
+                count += 1
+        return count
+
+    def _receive_group(self, ready):
+        # Shutdown follows the final drained group. A malformed marker must reach every
+        # participant too, before anyone enters the first visit's collectives.
+        error = None
+        try:
+            count = self._read_host_group(ready)
+        except Exception as exc:
+            error = exc
+            count = self.plan.depth + 1
+        counts = ttnn.distributed_context_allgather_int(count)
+        if max(counts) > self.plan.depth:
+            raise RuntimeError("invalid visit group from producer") from error
+        return counts[0]
+
+    def _step(self, operations, runtime, caches, ready, extents):
+        send = receive = None
+        error = None
+        try:
+            for i, lane in operations:
+                v = self.plan.visits[i]
+                following = self.plan.visits[i + 1] if i + 1 < len(self.plan.visits) else None
+                if following and following.stage == self.stage:
+                    receive = ((v.stage, self.stage), i + 1, lane)
+                if v.stage != self.stage:
+                    continue
+                meta = ready.pop((i, lane))
+                slot, start, end = meta["slot_id"], meta["actual_start"], meta["actual_end"]
+                stamp = time.perf_counter()
+                inputs = self.inbox[i, lane]
+                if v.transit:
+                    out = inputs
+                else:
+                    out = runtime.run_visit(
+                        i,
+                        lane,
+                        inputs,
+                        caches,
+                        slot,
+                        start,
+                        end,
+                        provided_levels=meta.get("provided_levels", 0),
+                    )
+                if following:
+                    send = self._prepare_send(i, out, dict(meta, visit=i + 1, lane=lane))
+                else:
+                    # The terminal visit runs in input order. A rewind replaces the warm-up extent.
+                    extents[slot] = end
+                if D2D_TIMING:
+                    ttnn.synchronize_device(self.mesh)
+                    logger.info(
+                        f"[pp rank {self.rank}] VISIT_TIMING visit={i} lane={lane} slot={slot} start={start} "
+                        f"compute_ms={(time.perf_counter()-stamp)*1000:.3f}"
+                    )
+        except Exception as exc:
+            error = exc
+        # Nobody grants a receive when a peer has failed to prepare its send.
+        if any(ttnn.distributed_context_allgather_int(int(error is not None))):
+            raise RuntimeError(f"failed to prepare visits {operations} on rank {self.rank}") from error
+        transfer_start = time.perf_counter()
+        if receive:
+            link, i, lane = receive
+            inbound, _ = self.rx[link]
+            inbound.release_fabric_links()
+        if send:
+            outbound = send[0]
+            self._send(*send)
+        try:
+            if receive:
+                meta = self._receive(i, lane)
+                if (meta["visit"], meta["lane"]) != (i, lane):
+                    raise RuntimeError(f"expected visit {i} lane {lane}, got {meta}")
+                ready[i, lane] = meta
+        except Exception as exc:
+            error = exc
+        finally:
+            if receive:
+                inbound.wait_for_fabric_links()
+            if send:
+                outbound.wait_for_fabric_links()
+        if D2D_TIMING and receive:
+            ttnn.synchronize_device(self.mesh)
+            logger.info(
+                f"[pp rank {self.rank}] VISIT_TIMING visit={i} lane={lane} "
+                f"transfer_ms={(time.perf_counter()-transfer_start)*1000:.3f}"
+            )
+        if any(ttnn.distributed_context_allgather_int(int(error is not None))):
+            raise RuntimeError(f"failed to drain visits {operations} on rank {self.rank}") from error
+
+    def _read_stream(self, before_read=None):
+        """S0's next chunk. The producer's empty record ends an epoch, its shutdown record ends the service."""
+        ids, mtp, meta = _socket_next(self.h2d, self.host, NUM_MTP_TOKENS, before_read=before_read)
+        meta["status"], meta["provided_levels"] = 0, 0
+        if _is_shutdown_sentinel(meta):
+            meta["status"] = _STREAM_END | _STREAM_SHUTDOWN
+        elif meta["chunks"][0].is_empty:
+            meta["status"] = _STREAM_END
+        elif MTP_LEVELS:
+            meta["provided_levels"] = mtp_provided_levels(mtp, meta)
+        return meta, [ids, mtp] if MTP_LEVELS else [ids]
+
+    def _stream_epoch(self, runtime, caches, extents, first=None) -> bool:
+        """Run chunks in the plan's fixed order until the end record has crossed every visit. Returns whether to serve on.
+
+        Each step waits for its own links only. A chunk is admitted once S0's previous send is off the link, so
+        backpressure bounds the chunks in flight. The end record uses a chunk's place in the order: a stage receives
+        it before any step of a later chunk, which it then skips.
+
+        A failed visit does not stop the links. This rank marks everything it forwards and computes no more, and each
+        rank after it does the same, so every granted transfer completes. The ranks compare notes once the epoch is
+        drained and all of them raise.
+
+        A return through host memory takes no link. Its receiving stage already holds the chunk's record from the first
+        visit and waits for the bytes when the second visit is due.
+        """
+        visits, lanes = self.plan.visits, self.plan.depth
+        own = [i for i, v in enumerate(visits) if v.stage == self.stage]
+        ready, end, stop, fault = {}, None, False, None
+        clock = _VisitClock(self.mesh, self.rank, self.host_rows) if D2D_TIMING else None
+        for run, take in self.plan.stream(self.stage):
+            if end is not None:
+                run = run if run and run[1] <= end else None
+                take = take if take and take[1] <= end else None
+            if take and take[0] == self.plan.host_visit:
+                take = None
+            send = None
+            if run:
+                i, chunk = run
+                lane = chunk % lanes
+                if i == 0:
+                    # Outside the watchdog: the producer sets the pace.
+                    meta, inputs = first or self._read_stream(clock.settle if clock else None)
+                    if clock and not first:
+                        clock.received(i, lane, meta)
+                    first = None
+                    if meta["status"] & _STREAM_END:
+                        end, stop = chunk, bool(meta["status"] & _STREAM_SHUTDOWN)
+                else:
+                    meta, inputs = ready.pop(run), self.inbox[i, lane]
+                with watch_visit(self.rank, run), _with_hang_timeout(self.mesh):
+                    if clock:
+                        clock.start()
+                    try:
+                        if i == self.plan.host_visit:
+                            status = self.returns.take(chunk, inputs)
+                            if status & _STREAM_FAULT and fault is None:
+                                fault = f"visit {i} of chunk {chunk} returned marked failed"
+                            if clock:
+                                clock.start()
+                        send = self._stream_visit(i, chunk, meta, inputs, runtime, caches, extents, fault)
+                    except Exception as exc:
+                        # Keep and log text only. The exception's frames would keep this rank's D2D services alive
+                        # past the point where its stage peer frees them, and that shutdown is collective.
+                        logger.error(
+                            f"[pp rank {self.rank}] visit {i} of chunk {chunk} failed, draining the epoch\n"
+                            + traceback.format_exc()
+                        )
+                        fault = f"visit {i} of chunk {chunk}: {type(exc).__name__}: {exc}"
+                        send = self._stream_forward(i, chunk, meta, None, fault)
+                    if self.returns and self.returns.receiver and i == own[0]:
+                        ready[self.returns.visit, chunk] = meta
+                    if clock:
+                        clock.computed(i, lane, meta)
+            # The first contact with a chunk can wait on the producer. Later visits only wait on peers.
+            waits_on_producer = take is not None and take[0] == own[0]
+            with contextlib.nullcontext() if waits_on_producer else watch_visit(self.rank, (run, take)):
+                if take:
+                    j, chunk = take
+                    inbound, _ = self.rx[visits[j - 1].stage, self.stage]
+                    inbound.release_fabric_links()
+                if send:
+                    outbound = send[0]
+                    self._send(*send)
+                if take:
+                    meta = self._receive(j, chunk % lanes, before_read=clock.settle if clock else None)
+                    if clock:
+                        clock.received(j, chunk % lanes, meta)
+                    if (meta["visit"], meta["lane"]) != (j, chunk % lanes):
+                        # The order itself is broken, so no later record can be trusted.
+                        raise RuntimeError(f"expected visit {j} lane {chunk % lanes}, got {meta}")
+                    if meta["status"] & _STREAM_FAULT and fault is None:
+                        fault = f"visit {j} of chunk {chunk} arrived marked failed"
+                    ready[take] = meta
+                    if meta["status"] & _STREAM_END:
+                        end, stop = chunk, bool(meta["status"] & _STREAM_SHUTDOWN)
+                    inbound.wait_for_fabric_links()
+                if send:
+                    outbound.wait_for_fabric_links()
+            if run == (own[-1], end):
+                break
+        assert not ready
+        with watch_visit(self.rank, "end of epoch"):
+            ttnn.synchronize_device(self.mesh)
+            if clock:
+                clock.settle()
+            if self.returns:
+                try:
+                    self.returns.drain()
+                except host_return.HostReturnError as exc:
+                    fault = fault or str(exc)
+            self.epoch += 1
+            faults = ttnn.distributed_context_allgather_int(int(fault is not None))
+        if any(faults):
+            raise RuntimeError(f"a visit failed, rank {self.rank} stopped after a drained epoch ({fault})")
+        return not stop
+
+    def _stream_visit(self, i, chunk, meta, inputs, runtime, caches, extents, fault):
+        lane = chunk % self.plan.depth
+        out = inputs
+        if not (meta["status"] & _STREAM_END or fault or self.plan.visits[i].transit):
+            slot, start, stop = meta["slot_id"], meta["actual_start"], meta["actual_end"]
+            out = runtime.run_visit(
+                i,
+                lane,
+                inputs,
+                caches,
+                slot,
+                start,
+                stop,
+                provided_levels=meta["provided_levels"],
+            )
+            if i + 1 == len(self.plan.visits):
+                extents[slot] = stop
+        return self._stream_forward(i, chunk, meta, out, fault)
+
+    def _stream_forward(self, i, chunk, meta, out, fault):
+        """Stage one send. The payload of an end or failed record is whatever the buffers hold."""
+        if i + 1 == len(self.plan.visits):
+            return None
+        status = meta["status"] | (_STREAM_FAULT if fault else 0)
+        if self.returns and i + 1 == self.returns.visit:
+            return self.returns.send(self.returns.record(self.epoch, chunk, meta, status), out)
+        if self.returns and self.returns.receiver and i < self.returns.visit:
+            self.returns.receiver.reserve(self.returns.record(self.epoch, chunk, meta, status))
+        msg = dict(meta, visit=i + 1, lane=chunk % self.plan.depth, status=status)
+        return self._prepare_send(i, None if status else out, msg)
+
+    def _run_stream(self, runtime, caches):
+        extents = {}
+        first = self._read_stream() if self.host is not None else None
+        # A service stopped before its first chunk has nothing to capture.
+        idle = first is not None and first[0]["status"] & _STREAM_SHUTDOWN
+        if any(ttnn.distributed_context_allgather_int(int(bool(idle)))):
+            return extents
+        with watch_visit(self.rank, "socket warm-up and capture", warmup=True):
+            self._capture(runtime, caches)
+            # Shorter stages must not start their deadlines while peers still capture.
+            ttnn.distributed_context_barrier()
+        while not _shutdown and self._stream_epoch(runtime, caches, extents, first):
+            first = None
+        return extents
+
+    def run(self, runtime, caches):
+        if self.plan.interval:
+            return self._run_stream(runtime, caches)
+        prepared = False
+        extents = {}
+        while not _shutdown:
+            ready = {}
+            count = self._receive_group(ready)
+            if not count:
+                break
+            if not prepared:
+                with watch_visit(self.rank, "socket warm-up and capture", warmup=True):
+                    self._capture(runtime, caches)
+                    # Shorter stages must not start their per-round deadline while peers still capture.
+                    ttnn.distributed_context_barrier()
+                prepared = True
+            for operations in self.plan.rounds(count):
+                with watch_visit(self.rank, operations), _with_hang_timeout(self.mesh):
+                    self._step(operations, runtime, caches, ready, extents)
+            assert not ready
+        ttnn.synchronize_device(self.mesh)
+        return extents
+
+    def close(self):
+        if self.host is not None:
+            self.host.release_traces()
+        for _, sock in [*self.tx.values(), *self.rx.values()]:
+            sock.release_traces()
+        for sock in self.drains.values():
+            sock.release_traces()
+        for trace in self.sends.values():
+            trace.release()
+        if self.returns:
+            self.returns.close()
 
 
 def _capture_socket_ops(
@@ -1665,6 +2377,11 @@ def _assert_ranks_agree_on_config(rank: int, num_ranks: int) -> None:
     import zlib
 
     fields = {
+        "PREFILL_VISIT_PLAN": os.environ.get("PREFILL_VISIT_PLAN"),
+        "PREFILL_INFLIGHT_DEPTH": os.environ.get("PREFILL_INFLIGHT_DEPTH"),
+        "PREFILL_VISIT_INTERVAL": os.environ.get("PREFILL_VISIT_INTERVAL"),
+        "PREFILL_VISIT_STARTS": os.environ.get("PREFILL_VISIT_STARTS"),
+        "PREFILL_LOOP_RETURN": os.environ.get("PREFILL_LOOP_RETURN", "relay"),
         "PREFILL_MODEL": os.environ.get("PREFILL_MODEL"),
         "adapter": ADAPTER.name,
         "num_layers": NUM_LAYERS,
@@ -1744,15 +2461,29 @@ def _runner_mesh(rank: int, num_ranks: int):
     ttnn.close_mesh_device(mesh_device)
 
 
-def _rank_layer_fields(first_pos: int, num_pos: int, rank_slice: RankSlice | None) -> str:
+def _rank_layer_fields(first_pos: int, num_pos: int, rank_slice: RankSlice | None, visits: tuple = ()) -> str:
     """Rank log fields used by the CI summary to associate completions with stages."""
-    positions = f"[{first_pos}, {first_pos + num_pos})"
+    ranges = [(v.start, v.stop) for v in visits] or [(first_pos, first_pos + num_pos)]
+    positions = "+".join(f"[{lo}, {hi})" for lo, hi in ranges)
     if rank_slice is None:
         return f"layers={positions}"
     first = rank_slice.first_layer
     return (
         f"passes={positions} loop_passes={rank_slice.loop_passes} "
         f"layers=[{first}, {first + rank_slice.num_layers}) acks={positions}"
+    )
+
+
+def _pipeline_split(num_stages: int) -> list:
+    if VISIT_PLAN is not None:
+        if VISIT_PLAN.num_stages != num_stages:
+            raise ValueError(f"visit plan needs {VISIT_PLAN.num_stages} stages, got {num_stages}")
+        if REVISITS and (FORWARD_CHUNKS != 1 or MEDIA_MAX_REFS or DFLASH_ENABLED or HYBRID_PAGE_POOL_V2 or D2D_RELAY):
+            raise ValueError("loop visits require single chunks, direct D2D, no media, DFlash or page pool")
+        # Counts are executed passes. The first position alone cannot describe a revisiting owner.
+        return [(VISIT_PLAN.local(s)[0].start, len(VISIT_PLAN.ack_ids(s))) for s in range(num_stages)]
+    return compute_layer_split(
+        NUM_LAYERS, num_stages, ADAPTER.layer_split_boundaries(NUM_LAYERS), MTP_LEVELS + int(DFLASH_ENABLED)
     )
 
 
@@ -1783,9 +2514,7 @@ def main() -> None:
         **packed_forward_capabilities(ADAPTER),
     )
 
-    layer_split = compute_layer_split(
-        NUM_LAYERS, num_stages, ADAPTER.layer_split_boundaries(NUM_LAYERS), MTP_LEVELS + int(DFLASH_ENABLED)
-    )
+    layer_split = _pipeline_split(num_stages)
     first_layer_idx, num_my_layers = layer_split[stage]
     is_first_rank = stage == 0
     is_last_rank = stage == num_stages - 1
@@ -1798,7 +2527,10 @@ def main() -> None:
         kv_only_last_layer = kv_only_last_layer and first_layer_idx + num_my_layers == MODEL_POSITIONS
     loop_passes = None
     first_pos, num_pos = first_layer_idx, num_my_layers
-    rank_slice = PASS_SCHEDULE.rank_slice(first_pos, num_pos) if PASS_SCHEDULE is not None else None
+    rank_visits = VISIT_PLAN.local(stage) if REVISITS else ()
+    rank_slice = None
+    if PASS_SCHEDULE is not None:
+        rank_slice = VISIT_PLAN.rank_slice(stage) if REVISITS else PASS_SCHEDULE.rank_slice(first_pos, num_pos)
     if rank_slice is not None:
         first_layer_idx, num_my_layers, loop_passes = (
             rank_slice.first_layer,
@@ -1807,7 +2539,7 @@ def main() -> None:
         )
     print(
         f"[pp rank {rank}/{num_ranks}] stage={stage}/{num_stages} host_rank={layout.host_rank_of(rank)} "
-        f"mesh={GLOBAL_MESH_SHAPE} {_rank_layer_fields(first_pos, num_pos, rank_slice)} "
+        f"mesh={GLOBAL_MESH_SHAPE} {_rank_layer_fields(first_pos, num_pos, rank_slice, rank_visits)} "
         f"is_first={is_first_rank} is_last={is_last_rank} "
         f"chunk_size={CHUNK_SIZE} forward_chunks={FORWARD_CHUNKS} max_seq_len={MAX_SEQ_LEN} num_users={NUM_USERS} "
         f"sp={_sp} tp={_tp} sp_axis={SP_AXIS} traced={int(USE_TRACE)}",
@@ -1847,6 +2579,7 @@ def main() -> None:
             use_trace=USE_TRACE,
             overlap_shared_expert_with_dispatch=os.environ.get("PREFILL_OVERLAP_SHARED_EXPERT", "1") == "1",
             loop_passes=loop_passes,
+            visit_plan=VISIT_PLAN if REVISITS else None,
         )
 
         # Model build and compile/warm-up run under the warm-up timeout: see WARMUP_TIMEOUT_SECONDS.
@@ -1951,7 +2684,12 @@ def _serve_request(
     inbound, outbound = D2DBoundary(), D2DBoundary()
     socket_receivers_file = None
     recv_indices = send_indices = recv_handoff = False
-    if num_stages > 1:
+    visit_io = None
+    if REVISITS:
+        mesh_device.clear_loaded_sub_device_manager()
+        visit_io = _VisitIO(VISIT_PLAN, layout, rank, runtime, h2d_service, d2d_activation_rows, d2d_activation_width)
+        ttnn.distributed_context_barrier()
+    elif num_stages > 1:
         recv_indices = getattr(runtime, "receives_indexer_indices", False)
         send_indices = getattr(runtime, "forwards_indexer_indices", False)
         check_packed_forward_support(
@@ -2020,7 +2758,7 @@ def _serve_request(
     # The layer-ack channel goes up before the migration table is published: the source-side dgen
     # worker attaches to it during its pipeline bring-up and only then issues the KV-manager connect
     # that the migration layer needs before it can report WORKER_READY to wait_ready() below.
-    use_d2h = os.environ.get("PREFILL_LAYER_ACK_D2H", "0") == "1"
+    use_d2h = not REVISITS and os.environ.get("PREFILL_LAYER_ACK_D2H", "0") == "1"
     if use_d2h and getattr(runtime, "set_d2h_ack_service", None) is None:
         raise RuntimeError(
             f"PREFILL_LAYER_ACK_D2H=1 but runtime {type(runtime).__name__} does not implement "
@@ -2033,9 +2771,7 @@ def _serve_request(
     ring_base = os.environ.get("PREFILL_LAYER_COMPLETION_RING", "/tt_prefill_layer_completion_ring")
     ring_shm_name = f"{ring_base}_{stage}"
     # Record layout (layer_completion_layout.py); the migration block below uses layer space.
-    layer_split = compute_layer_split(
-        NUM_LAYERS, num_stages, ADAPTER.layer_split_boundaries(NUM_LAYERS), MTP_LEVELS + int(DFLASH_ENABLED)
-    )
+    layer_split = _pipeline_split(num_stages)
     first_layer_idx, num_my_layers = layer_split[stage]
     extra_layers = runtime.layer_ack_layers(0, 0)[0] if getattr(runtime, "layer_ack_layers", None) else 0
     ack_layout = layer_completion_layout(
@@ -2043,6 +2779,7 @@ def _serve_request(
         stage,
         extra_layers=extra_layers,
         pass_schedule=PASS_SCHEDULE,
+        visit_plan=VISIT_PLAN,
     )
     # A packed forward acks every one of its chunks on a layer before the next layer.
     open_chunks = FORWARD_CHUNKS if ADAPTER.supports_packed_forward else 1
@@ -2171,7 +2908,7 @@ def _serve_request(
             num_my_layers=num_my_layers,
         )
 
-    traced = bool(getattr(runtime, "capture_trace", None)) and runtime.config.use_trace
+    traced = not REVISITS and bool(getattr(runtime, "capture_trace", None)) and runtime.config.use_trace
 
     _claim_input = getattr(runtime, "claim_persistent_input", None) if traced else None
     _claim_overhang = getattr(runtime, "claim_persistent_overhang", None) if traced and NUM_MTP_TOKENS else None
@@ -2258,50 +2995,82 @@ def _serve_request(
 
     logger.info(f"[pp rank {rank}] setup complete, entering request loop")
 
-    hang_detector = arm_hang_detector(
-        mesh_device,
-        rank,
-        h2d=h2d_service,
-        d2d_in=inbound.activation,
-        d2d_out=outbound.activation,
-        d2h=d2h_service,
-        acks_per_chunk=ack_layout.rank_record_count,
-        # What _capture_trace will do before the first real chunk.
-        sends_warmup=traced and hasattr(runtime, "send_warmup_inputs"),
-        warmup_acks=getattr(runtime, "warmup_ack_count", lambda: 0)(),
-        layers=f"{first_layer_idx}-{first_layer_idx + num_my_layers - 1}",
+    hang_detector = (
+        None
+        if REVISITS
+        else arm_hang_detector(
+            mesh_device,
+            rank,
+            h2d=h2d_service,
+            d2d_in=inbound.activation,
+            d2d_out=outbound.activation,
+            d2h=d2h_service,
+            acks_per_chunk=ack_layout.rank_record_count,
+            # What _capture_trace will do before the first real chunk.
+            sends_warmup=traced and hasattr(runtime, "send_warmup_inputs"),
+            warmup_acks=getattr(runtime, "warmup_ack_count", lambda: 0)(),
+            layers=f"{first_layer_idx}-{first_layer_idx + num_my_layers - 1}",
+        )
     )
     try:
-        extents = run_request_loop(
-            runtime,
-            kv_caches,
-            stage,
-            num_stages,
-            d2d_rows=d2d_activation_rows,
-            d2d_width=d2d_activation_width,
-            outbound_planes=d2d_out_planes,
-            h2d_service=h2d_service,
-            inbound=inbound,
-            outbound=outbound,
-            d2h_service=d2h_service,
-            layer_ack_service=layer_ack_service,
-            before_first_chunk=_capture_trace if traced else None,
-            sockets=sockets,
-            recv_indices=recv_indices,
-            send_indices=send_indices,
-            recv_handoff=recv_handoff,
-            recv_dflash_partial=dflash_separate and not is_first_rank,
-            hang_detector=hang_detector,
+        extents = (
+            visit_io.run(runtime, kv_caches)
+            if visit_io is not None
+            else run_request_loop(
+                runtime,
+                kv_caches,
+                stage,
+                num_stages,
+                d2d_rows=d2d_activation_rows,
+                d2d_width=d2d_activation_width,
+                outbound_planes=d2d_out_planes,
+                h2d_service=h2d_service,
+                inbound=inbound,
+                outbound=outbound,
+                d2h_service=d2h_service,
+                layer_ack_service=layer_ack_service,
+                before_first_chunk=_capture_trace if traced else None,
+                sockets=sockets,
+                recv_indices=recv_indices,
+                send_indices=send_indices,
+                recv_handoff=recv_handoff,
+                recv_dflash_partial=dflash_separate and not is_first_rank,
+                hang_detector=hang_detector,
+            )
         )
         if output_check.enabled() and runtime.config.is_last_rank:
             kv = kv_caches.kvpe
             num_cache_layers = kv.storage.shape[0] // runtime.config.cache_num_users
+            snapshot = os.environ.get("PREFILL_GLM54_KV_SNAPSHOT")
+            measured = ADAPTER.name == "glm_5_4" and "PREFILL_REQUEST_LEN" in os.environ
+            if measured:
+                # A one-chunk warm-up can be longer than a short accuracy request.
+                length = int(os.environ["PREFILL_REQUEST_LEN"])
+                if not 0 < length <= extents.get(0, 0):
+                    raise ValueError("missing measured positions on slot zero")
+                extents[0] = length
+            if snapshot and ADAPTER.name == "glm_5_4":
+                if not measured:
+                    raise ValueError("snapshot needs PREFILL_REQUEST_LEN")
+                split = layout.hosts_per_stage[stage] > 1
+                output_check.save_glm54_snapshot(
+                    f"{snapshot}.h{layout.host_rank_of(rank)}" if split else snapshot,
+                    kv,
+                    mesh_device,
+                    slot_lengths=extents,
+                    host_rows=layout.host_rows(rank, GLOBAL_MESH_SHAPE[0]) if split else None,
+                    chunk_size=CHUNK_SIZE,
+                    num_layers=num_cache_layers,
+                    trunk_layers=runtime.config.num_layers,
+                )
             output_check.check_output_finite(
                 rank,
                 kv,
                 mesh_device,
                 layer=num_cache_layers - 1,
                 num_layers=num_cache_layers,
+                host_rows=layout.host_rows(rank, GLOBAL_MESH_SHAPE[0]),
+                valid_tokens_only=measured,
                 slot_extents=extents,
                 chunk_size=CHUNK_SIZE,
                 sp_axis=SP_AXIS,
@@ -2313,6 +3082,9 @@ def _serve_request(
         import gc
 
         sockets.release_traces()
+        if visit_io is not None:
+            visit_io.close()
+            visit_io = None
         if layer_ack_service is not None:
             layer_ack_service.stop()
             layer_ack_service = None

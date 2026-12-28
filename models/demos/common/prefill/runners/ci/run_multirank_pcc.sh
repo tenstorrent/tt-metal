@@ -30,7 +30,7 @@ case "${MODEL}" in
   kimi_k3)             MODEL_CONFIGS="sc4 sc1 sc4_8x4 sc1_8x4" ;;
   kimi_k3_1)           MODEL_CONFIGS="sc4 sc1 sc4_8x4 sc1_8x4 sc4_rr" ;;
   glm53)               MODEL_CONFIGS="sc4 sc1 sc4_4x4 sc1_4x4 sc4_rr sc1_rr" ;;
-  glm54)               MODEL_CONFIGS="sc4 sc1" ;;
+  glm54)               MODEL_CONFIGS="sc4 sc1 sc1_4x4 sc4_4x4 sc4_rr sc1_rr" ;;
   *)                   MODEL_CONFIGS="sc4 sc1" ;;
 esac
 CONFIG="${2:-${MODEL_CONFIGS%% *}}"
@@ -262,10 +262,16 @@ case "${MODEL}" in
     MANIFEST="${MANIFEST_DIR}/glm54.json"
     PERF_ONLY=1
     READY_RANKS=4
-    MTP_ENV=""
-    for k in PREFILL_MTP_LEVELS PREFILL_MTP_DECODE_LEVELS; do
-      MTP_ENV+=" export ${k}=$(MANIFEST="${MANIFEST_DIR}/glm53_mtp_kv_share.json" manifest_env "${k}");"
-    done
+    if [ "${CONFIG}" = sc1_rr ] || [ "${PREFILL_VISIT_PROBE:-0}:${PREFILL_MTP_LEVELS:-}" = 1:0 ]; then
+      # The prelude has no coda. Its compact index cache has no row for the global MTP layer.
+      # The transport probe has no layers and also checks the links without the MTP segments.
+      MTP_ENV="export PREFILL_MTP_LEVELS=0; export PREFILL_MTP_DECODE_LEVELS=0;"
+    else
+      MTP_ENV=""
+      for k in PREFILL_MTP_LEVELS PREFILL_MTP_DECODE_LEVELS; do
+        MTP_ENV+=" export ${k}=$(MANIFEST="${MANIFEST_DIR}/glm53_mtp_kv_share.json" manifest_env "${k}");"
+      done
+    fi
     # PREFILL_D2D_TIMING: per-chunk stage and D2D boundary stamps (the G1->G2 loop handoff), which the summary reports.
     # PREFILL_D2D_TIMING=0 in the leg's cmd turns it off, e.g. to rule it out of a failure.
     RUNNER_ENV="${MTP_ENV} export PREFILL_D2D_TIMING=${PREFILL_D2D_TIMING:-1};"
@@ -295,6 +301,87 @@ case "${MODEL}" in
       READY_RANKS=1
       SC1_NUM_USERS="${PREFILL_NUM_USERS:-6}"
     fi
+    case "${CONFIG}" in
+      sc1_4x4|sc4_4x4|sc4_rr|sc1_rr)
+        PP_4X4_HOSTS=1
+        [ "${SCALE}" = sc4 ] && PP_4X4_HOSTS=4
+        PP_RANKS=$((2 * PP_4X4_HOSTS))
+        PLAN="glm54_pp${PP_RANKS}"
+        [ "${PREFILL_VISIT_PLAN:-}" != "${PLAN}_balanced" ] || PLAN+=_balanced
+        [ "${CONFIG}" = sc4_rr ] && sc4_rr_layout
+        LAYOUT_MANIFEST="${MANIFEST_DIR}/glm53_4x4.json"
+        CHUNK_SIZE=$(MANIFEST="${LAYOUT_MANIFEST}" manifest_env PREFILL_CHUNK_SIZE)
+        GLM_CACHE="${PREFILL_TTNN_CACHE:-/mnt/weka/model-cache/scratch/zai-org/GLM-5.3-Cache/GLM-5.3-Cache-prefill}"
+        PP_CACHE_DIR="${GLM_CACHE}/glm_5_3_bh_16dev/4x4"
+        PREFILL_NUM_USERS=${PREFILL_NUM_USERS:-1}
+        SC1_NUM_USERS=${PREFILL_NUM_USERS}
+        if [ "${CONFIG}" = sc1_rr ]; then
+          # One in-Galaxy ring x ring mesh. Stop at the first loop boundary, like the unrolled prelude.
+          [ -z "${PREFILL_VISIT_PLAN:-}${PREFILL_INFLIGHT_DEPTH:-}" ] ||
+            { echo "glm54 sc1_rr runs the prelude only" >&2; exit 2; }
+          PP_RR=1
+          PP_RANKS=1
+          SC1_NUM_LAYERS=26
+          RUNNER_ENV+=" export PREFILL_FABRIC_MODE=2d_torus_xy;"
+          VISITS=""
+        else
+          DEPTH=${PREFILL_INFLIGHT_DEPTH:-2}
+          [[ "${DEPTH}" =~ ^[1-4]$ && "${PREFILL_VISIT_PLAN:-${PLAN}}" = "${PLAN}" &&
+             -z "${PREFILL_PP_LAYER_COUNTS:-}" && -z "${PREFILL_PP_LAYER_OFFSET:-}" ]] ||
+            { echo "expected ${PLAN}, depth 1..4 and no PREFILL_PP_LAYER_COUNTS or offset" >&2; exit 2; }
+          VISITS=" export PREFILL_VISIT_PLAN=${PLAN}; export PREFILL_INFLIGHT_DEPTH=${DEPTH};"
+          if [ -n "${PREFILL_VISIT_INTERVAL:-}" ]; then
+            [[ "${PREFILL_VISIT_INTERVAL}" =~ ^[1-9][0-9]*$ && -z "${PREFILL_INFLIGHT_DEPTH:-}" &&
+               "${PREFILL_VISIT_STARTS:-0}" =~ ^[0-9]+(,[0-9]+)*$ ]] ||
+              { echo "PREFILL_VISIT_INTERVAL needs a positive count, no PREFILL_INFLIGHT_DEPTH and comma-separated PREFILL_VISIT_STARTS" >&2; exit 2; }
+            VISITS=" export PREFILL_VISIT_PLAN=${PLAN}; export PREFILL_VISIT_INTERVAL=${PREFILL_VISIT_INTERVAL};"
+            [ -z "${PREFILL_VISIT_STARTS:-}" ] || VISITS+=" export PREFILL_VISIT_STARTS=${PREFILL_VISIT_STARTS};"
+          fi
+          case "${PREFILL_LOOP_RETURN:-relay}" in
+            relay) ;;
+            host)
+              [ -n "${PREFILL_VISIT_INTERVAL:-}" ] && [[ "${PLAN}" = glm54_pp8* ]] ||
+                { echo "PREFILL_LOOP_RETURN=host needs glm54_pp8 and PREFILL_VISIT_INTERVAL" >&2; exit 2; }
+              VISITS+=" export PREFILL_LOOP_RETURN=host;"
+              RUNNER_ENV+=" export PREFILL_LOOP_RETURN_INTERFACE=${TCP_INTERFACE};"
+              ;;
+            *) echo "PREFILL_LOOP_RETURN must be relay or host" >&2; exit 2 ;;
+          esac
+          RUNNER_ENV+=" export PREFILL_LAYER_ACK_D2H=0;"
+          # Include host rendezvous and link reclaim in the timeout. tt-run only propagates explicit exports.
+          [[ "${TT_PREFILL_STAGE_HANG_DETECTION_ENABLED:-1}" =~ ^[01]$ ]] || { echo "invalid TT_PREFILL_STAGE_HANG_DETECTION_ENABLED" >&2; exit 2; }
+          for k in TT_PREFILL_STAGE_HANG_TIMEOUT_SECONDS TT_PREFILL_STAGE_HANG_FIRST_CHUNK_TIMEOUT_SECONDS; do
+            if [ -n "${!k:-}" ]; then
+              [[ "${!k}" =~ ^[0-9]+([.][0-9]+)?$ ]] || { echo "invalid ${k}" >&2; exit 2; }
+              RUNNER_ENV+=" export ${k}=${!k};"
+            fi
+          done
+          RUNNER_ENV+=" export TT_PREFILL_STAGE_HANG_DETECTION_ENABLED=${TT_PREFILL_STAGE_HANG_DETECTION_ENABLED:-1};"
+        fi
+        READY_RANKS=${PP_RANKS}
+        for k in PREFILL_SP PREFILL_TP PREFILL_TP_SHARD_KV; do
+          VISITS+=" export ${k}=$(MANIFEST="${LAYOUT_MANIFEST}" manifest_env "${k}");"
+        done
+        RUNNER_ENV+="${VISITS} export PREFILL_TTNN_CACHE='${GLM_CACHE}';"
+        PRODUCER_ENV+="${VISITS} export PREFILL_PRODUCER_MAX_REQUESTS=${PREFILL_PRODUCER_MAX_REQUESTS:-${PRODUCER_USERS}};"
+        for k in PREFILL_PRODUCER_SLOT_TRACES PREFILL_PRODUCER_INTERLEAVE; do
+          [ -z "${!k:-}" ] || PRODUCER_ENV+=" export ${k}=$(printf %q "${!k}");"
+        done
+        ;;
+      sc1)
+        [ -z "${PREFILL_VISIT_PLAN:-}${PREFILL_INFLIGHT_DEPTH:-}" ] ||
+          { echo "glm54 sc1 is a single stage without visits" >&2; exit 2; }
+        ;;
+      sc4)
+        if [ -n "${PREFILL_VISIT_PLAN:-}${PREFILL_INFLIGHT_DEPTH:-}" ]; then
+          [ "${PREFILL_VISIT_PLAN:-}" = glm54_u4 ] && [ "${PREFILL_INFLIGHT_DEPTH:-1}" = 1 ] &&
+            [ -z "${PREFILL_PP_LAYER_COUNTS:-}${PREFILL_PP_LAYER_OFFSET:-}" ] ||
+            { echo "glm54 sc4 requires glm54_u4 at depth 1 without a layer split" >&2; exit 2; }
+          RUNNER_ENV+=" export PREFILL_VISIT_PLAN=glm54_u4;"
+          PRODUCER_ENV+=" export PREFILL_VISIT_PLAN=glm54_u4;"
+        fi
+        ;;
+    esac
     ;;
   kimi_k3)
     export PIPELINE_DIR="${PREFILL_SUMMARIES/prefill_summaries/kimi_k3_prefill_runner_kv}"
@@ -566,14 +653,37 @@ SC1_REQUEST_LEN=${PREFILL_REQUEST_LEN:-${SC1_REQUEST_LEN:-${REQUEST_LEN:-${SC1_M
 SC4_REQUEST_LEN=${PREFILL_REQUEST_LEN:-${REQUEST_LEN:-${SC4_MAX_SEQ_LEN}}}
 REQUEST_LEN=${SC4_REQUEST_LEN}
 [ "${SCALE}" = sc1 ] && REQUEST_LEN=${SC1_REQUEST_LEN}
+ACCURACY_ONLY=0
 if [ -n "${PREFILL_REQUEST_LEN:-}" ]; then
-  [ "${REQUEST_LEN}" -gt 0 ] && [ $((REQUEST_LEN % CHUNK_SIZE)) -eq 0 ] && [ "${REQUEST_LEN}" -le "${MAX_SEQ_LEN}" ] || {
-    echo "PREFILL_REQUEST_LEN=${PREFILL_REQUEST_LEN} must be whole ${CHUNK_SIZE}-token chunks within max_seq_len=${MAX_SEQ_LEN}" >&2; exit 2;
-  }
+  if [ "${MODEL}" = glm54 ] && [[ "${REQUEST_LEN}" =~ ^[1-9][0-9]*$ ]] && [ "${REQUEST_LEN}" -le "${MAX_SEQ_LEN}" ]; then
+    # Slot traces bring their own lengths. PREFILL_REQUEST_LEN then states slot 0's.
+    if [ -z "${PREFILL_PRODUCER_SLOT_TRACES:-}" ]; then
+      SLOT_LENGTHS=$(printf ",${REQUEST_LEN}%.0s" $(seq "${PRODUCER_USERS}"))
+      PRODUCER_ENV+=" export PREFILL_PRODUCER_SLOT_LENGTHS=${SLOT_LENGTHS#,};"
+    fi
+    if [ "$((REQUEST_LEN % CHUNK_SIZE))" -ne 0 ] || [ "${REQUEST_LEN}" -le "${CHUNK_SIZE}" ]; then
+      ACCURACY_ONLY=1
+      WARMUP_CHUNKS=1
+    fi
+  else
+    [ "${REQUEST_LEN}" -gt 0 ] && [ $((REQUEST_LEN % CHUNK_SIZE)) -eq 0 ] && [ "${REQUEST_LEN}" -le "${MAX_SEQ_LEN}" ] || {
+      echo "PREFILL_REQUEST_LEN=${PREFILL_REQUEST_LEN} must be whole ${CHUNK_SIZE}-token chunks within max_seq_len=${MAX_SEQ_LEN}" >&2; exit 2;
+    }
+  fi
 fi
 echo "resolved shape for ${RUN_NAME}/${CONFIG}: max_seq_len=${MAX_SEQ_LEN} request_len=${REQUEST_LEN} num_users=${NUM_USERS}"
 
-REAL_CHUNKS=$((REQUEST_LEN / CHUNK_SIZE))
+if [ -n "${PREFILL_GLM54_KV_SNAPSHOT:-}" ]; then
+  [ "${MODEL}" = glm54 ] || { echo "KV snapshots require GLM-5.4" >&2; exit 2; }
+  ACCURACY_ONLY=1
+  WARMUP_CHUNKS=1
+  printf -v KV_FILE '%q' "${PREFILL_GLM54_KV_SNAPSHOT}"
+  RUNNER_ENV+=" export PREFILL_GLM54_KV_SNAPSHOT=${KV_FILE};"
+fi
+if [ "${ACCURACY_ONLY}" = 1 ]; then
+  RUNNER_ENV+=" export PREFILL_REQUEST_LEN=${REQUEST_LEN};"
+fi
+REAL_CHUNKS=$(((REQUEST_LEN + CHUNK_SIZE - 1) / CHUNK_SIZE))
 
 SC1_CHUNKS=$((SC1_REQUEST_LEN / CHUNK_SIZE))
 SC4_CHUNKS=$((SC4_REQUEST_LEN / CHUNK_SIZE))
@@ -606,6 +716,7 @@ STALL_FLAG="${MR_DIR}/stalled"
 
 SUMMARY_DONE=0
 emit_summary() {
+  [ "${ACCURACY_ONLY}" = 1 ] && return 0
   [ "${SUMMARY_DONE}" = 1 ] && return 0
   SUMMARY_DONE=1
   python3 "${TT_METAL_HOME}/models/demos/common/prefill/runners/ci/summarize_ci_run.py" \
@@ -745,6 +856,12 @@ fi
 # TTRUN_CWD outlives runs, so only a rankfile newer than this mark is this launch's (readiness, below).
 LAUNCH_MARK="${MR_DIR}/runner_launched"
 touch "${LAUNCH_MARK}"
+RUNNER_MODULE=models.demos.common.prefill.runners.prefill_runner
+if [ "${PREFILL_VISIT_PROBE:-0}" = 1 ]; then
+  # Check the directed links alone, under the runner's own binding and exports. No weights, no producer.
+  [[ "${VISITS:-}" == *PREFILL_VISIT_PLAN=* ]] || { echo "PREFILL_VISIT_PROBE needs a glm54 visit configuration" >&2; exit 2; }
+  RUNNER_MODULE=models.demos.deepseek_v3_d_p.tests.glm54.visit_transport
+fi
 cd "${TTRUN_CWD}"
 setsid python3 "${TTRUN_PY}" \
   --skip-executable-check \
@@ -764,9 +881,16 @@ setsid python3 "${TTRUN_PY}" \
     export LOGURU_LEVEL=INFO; \
     ${RUNNER_ENV} \
     ${MEASURE_OVERRIDES} \
-    exec python3 -m models.demos.common.prefill.runners.prefill_runner" &
+    exec python3 -m ${RUNNER_MODULE}" &
 RUNNER_PID=$!
 cd "${TT_METAL_HOME}"
+
+if [ "${PREFILL_VISIT_PROBE:-0}" = 1 ]; then
+  RUNNER_RC=0
+  wait "${RUNNER_PID}" || RUNNER_RC=$?
+  SUMMARY_DONE=1 PROD_RC=${RUNNER_RC}
+  exit "${RUNNER_RC}"
+fi
 
 # A rank that dies leaves its peers blocked on it: mpirun waits for every rank, and a rank whose
 # device timed out can hang in teardown and never exit (run 40947298596 sat two hours after rank 1's
@@ -895,18 +1019,20 @@ PRODUCER_CHECK_ENV="export PREFILL_PRODUCER_CHECK_PCC=1;"
 # A perf-only leg runs no validators: its one producer process lands on HOSTS' first host, runner rank 0's. It checks
 # no PCC but drains every rank's layer acks, which time its chunks, and fails unless all of them arrived.
 if [ "${PERF_ONLY}" = 1 ]; then
+  # Name that host alone: mpirun fills its own host first, and an RR launch can start on another one.
+  HOSTS=${HOSTS%%,*}
   PRODUCER_PLACEMENT=(-np 1 --map-by slot)
   PRODUCER_CHECK_ENV="export PREFILL_PRODUCER_CHECK_PCC=0; export PREFILL_PRODUCER_DRAIN_ACKS=1;"
 fi
 # Producer rank r must share a host with runner rank r, which --map-by slot over HOSTS gives only
 # when each host's ranks are contiguous -- as tt-run binds a host's two 4x4 meshes.
-if [ "${PP_RR}" = 1 ]; then
+if [ "${PP_RR}" = 1 ] && [ "${PERF_ONLY}" != 1 ]; then
   # A seam stage's second rank sits on the next host, so a host's ranks are not contiguous: place each producer
   # rank with its runner rank from tt-run's rankfile.
   mkdir -p "${TT_METAL_HOME}/generated/ttrun"
   cp "${RANKFILE}" "${TT_METAL_HOME}/generated/ttrun/producer_rankfile"
   PRODUCER_PLACEMENT=(--map-by rankfile:file=generated/ttrun/producer_rankfile --wdir "${TT_METAL_HOME}")
-elif [ "${PP_4X4_HOSTS}" -ne 0 ] && [ "$(printf '%s\n' "${RANK_HOSTS}" | uniq | wc -l)" -ne "${PP_4X4_HOSTS}" ]; then
+elif [ "${PP_RR}" != 1 ] && [ "${PP_4X4_HOSTS}" -ne 0 ] && [ "$(printf '%s\n' "${RANK_HOSTS}" | uniq | wc -l)" -ne "${PP_4X4_HOSTS}" ]; then
   echo "tt-run discovery interleaved hosts across ranks: ${RANK_HOSTS//$'\n'/ }"; exit 1
 fi
 if [ "${DFLASH}" = 1 ]; then
@@ -1056,7 +1182,9 @@ if [ -n "${EXPECTED_MEDIA_REFS}" ] && [ "${PROD_RC}" -eq 0 ]; then
 fi
 
 PERF_GATE_RC=0
-if [ "${REQUIRE_TPS}" = 1 ] || [ "${REQUIRE_BASELINE}" = 1 ] || [ -n "${EXPECTED_TPS}" ] || [ -f "${PERF_BASELINES}" ]; then
+if [ "${ACCURACY_ONLY}" = 1 ]; then
+  echo "GLM-5.4 accuracy probe, no throughput measurement"
+elif [ "${REQUIRE_TPS}" = 1 ] || [ "${REQUIRE_BASELINE}" = 1 ] || [ -n "${EXPECTED_TPS}" ] || [ -f "${PERF_BASELINES}" ]; then
   # The summary normally runs in the EXIT trap, after this point; force it early so the gate has
   # a file to read. The trap's own call is a no-op once this one has run.
   emit_summary
@@ -1085,9 +1213,12 @@ fi
 PCC_GATE_RC=0
 if [ "${PERF_ONLY}" = 1 ]; then
   echo "PCC GATE SKIPPED: ${RUN_NAME} is a perf-only leg (no golden, no KV table)" | tee -a "${GATE_LOG}"
-  # Instead, the last rank's output must be finite: its verdict line, from the rank logs by content.
-  python3 "${TT_METAL_HOME}/models/demos/common/prefill/runners/ci/summarize_ci_run.py" \
-    --ranklogs "${RANKLOGS}" --output-check "$((EXPECTED_RANKS - 1))" 2>&1 | tee -a "${GATE_LOG}" || PCC_GATE_RC=$?
+  # Every host of the terminal stage checks its own local cache rows.
+  TERMINAL_HOSTS=${GATE_STAGE_HOSTS##*,}
+  for ((r=EXPECTED_RANKS-${TERMINAL_HOSTS:-1}; r<EXPECTED_RANKS; ++r)); do
+    python3 "${TT_METAL_HOME}/models/demos/common/prefill/runners/ci/summarize_ci_run.py" \
+      --ranklogs "${RANKLOGS}" --output-check "${r}" 2>&1 | tee -a "${GATE_LOG}" || PCC_GATE_RC=$?
+  done
 else
 python3 - "${PCC_DIR}" "${EXPECTED_RANKS}" "${PCC_THRESHOLD}" "${PRODUCER_USERS}" "${MTP_PCC_THRESHOLD}" "${GATE_STAGE_HOSTS}" "${KV_ERROR_BARS}" <<'PY' 2>&1 | tee -a "${GATE_LOG}" || PCC_GATE_RC=$?
 import glob, json, math, os, sys

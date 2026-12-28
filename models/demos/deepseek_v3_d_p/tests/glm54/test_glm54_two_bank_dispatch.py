@@ -69,8 +69,14 @@ def _attention_outputs(case, presend: bool):
                 wrong_prefix = _original(tt_q=ttnn.clone(q_copy, memory_config=ttnn.DRAM_MEMORY_CONFIG), **kw)
             return out
 
-        with patch.object(mla, "_finish_sparse_chunked_attn", wrapper):
+        with patch.object(mla, "_finish_sparse_chunked_attn", wrapper), patch.object(
+            mla, "_kv_send", wraps=mla._kv_send
+        ) as send:
             free(case.forward(layer, presend=presend))
+            expected = (
+                [Part.ALL] if not presend else ([Part.ALL, Part.PREFIX] if layer == LOOP_LAYERS[0] else [Part.REST])
+            )
+            assert [call.args[3] for call in send.call_args_list] == expected
             case.snapshot_active_kv(layer)
     ttnn.synchronize_device(case.mesh)
     return recorded, wrong_prefix
