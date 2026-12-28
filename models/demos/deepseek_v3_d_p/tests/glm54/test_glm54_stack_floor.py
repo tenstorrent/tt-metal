@@ -293,7 +293,6 @@ NOT_REFERENCE_SOURCES = (
     f"{_DSP}/utils/weight_cache_dump.py",
     f"{_DSP}/tests/glm54/accuracy.py",
     f"{_DSP}/tests/measure/__init__.py",
-    f"{_DSP}/tests/measure/accuracy.py",
 )
 
 

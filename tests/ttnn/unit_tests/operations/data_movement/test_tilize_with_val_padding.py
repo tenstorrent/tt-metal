@@ -843,6 +843,97 @@ def test_tilize_with_val_padding_fp8_unaligned_row_width(device):
     ), f"Expected pad_value={pad_value} in padding column, got unique values: {torch_output[..., 63:].unique()}"
 
 
+FILL_L1_RANGE_KERNEL = """
+#include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/noc.h"
+#include "api/dataflow/endpoints.h"
+#include "api/core_local_mem.h"
+#include "ttnn/cpp/ttnn/kernel_lib/l1_helpers.hpp"
+
+void kernel_main() {
+    constexpr uint32_t val_size = get_compile_time_arg_val(0);
+    constexpr uint32_t page_bytes = 2048, slot_bytes = 32;
+    const auto output = TensorAccessor(TensorAccessorArgs<1>(), get_arg_val<uint32_t>(0));
+    const uint32_t fill_value = get_arg_val<uint32_t>(1);
+    const uint32_t num_cases = get_arg_val<uint32_t>(2);
+    Noc noc;
+    CircularBuffer scratch(0);
+    scratch.reserve_back(1);
+    const uint32_t address = scratch.get_write_ptr();
+    auto* words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(address);
+    for (uint32_t i = 0; i < page_bytes / 4; ++i) {
+        words[i] = 0xA5A5A5A5;
+    }
+    for (uint32_t c = 0; c < num_cases; ++c) {
+        const uint32_t offset = get_arg_val<uint32_t>(3 + 2 * c);
+        const uint32_t n_bytes = get_arg_val<uint32_t>(4 + 2 * c);
+        dataflow_kernel_lib::fill_l1_range<val_size>(address + c * slot_bytes + offset, n_bytes, fill_value);
+    }
+    noc.async_write(CoreLocalMem<uint32_t>(address), output, page_bytes, {}, {.page_id = 0});
+    noc.async_write_barrier();
+}
+"""
+
+
+# Regression test for issue #70486: fill_l1_range must write exactly [start, start + n_bytes) for
+# every alignment. Short ranges with no complete 4-byte aligned word inside them used to write
+# outside the range. Each (offset, n_bytes) case runs in its own 32-byte slot of a page filled
+# with 0xA5, and every byte of the page is compared. Offsets start at 4 so the bytes just before
+# each range are inside the slot.
+@pytest.mark.parametrize(
+    "val_size, cases, fill_value",
+    [
+        (1, [(4 + start, n) for start in range(4) for n in range(10)], 0x3C),
+        (2, [(4 + start, n) for start in (0, 2) for n in range(0, 12, 2)], 0xBEEF),
+        (4, [(4, n) for n in range(0, 16, 4)], 0x12345678),
+    ],
+    ids=["1B", "2B", "4B"],
+)
+def test_fill_l1_range_writes_only_the_range(device, val_size, cases, fill_value):
+    if is_quasar():
+        pytest.skip("This test requires a Quasar-compatible launcher and scratch-memory synchronization")
+    page_bytes, slot_bytes = 2048, 32
+    core = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))])
+    output = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([1, 1, 1, page_bytes // 2]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG
+    )
+    rt = ttnn.RuntimeArgs()
+    rt[0][0] = [output.buffer_address(), fill_value, len(cases)] + [v for case in cases for v in case]
+    kernel = ttnn.KernelDescriptor(
+        kernel_source=FILL_L1_RANGE_KERNEL,
+        source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+        core_ranges=core,
+        compile_time_args=[val_size] + list(ttnn.TensorAccessorArgs(output).get_compile_time_args()),
+        runtime_args=rt,
+        config=ttnn.ReaderConfigDescriptor(),
+    )
+    cb = ttnn.CBDescriptor(
+        total_size=page_bytes,
+        core_ranges=core,
+        format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.bfloat16, page_size=page_bytes)],
+    )
+    actual = ttnn.generic_op([output, output], ttnn.ProgramDescriptor(kernels=[kernel], cbs=[cb]))
+    got = ttnn.to_torch(actual).contiguous().view(torch.uint8).flatten()
+
+    expected = torch.full((page_bytes,), 0xA5, dtype=torch.uint8)
+    pattern = list(fill_value.to_bytes(val_size, "little"))
+    for slot, (offset, n_bytes) in enumerate(cases):
+        start = slot * slot_bytes + offset
+        for i in range(n_bytes):
+            expected[start + i] = pattern[i % val_size]
+    mismatches = (got != expected).nonzero().flatten().tolist()
+    assert not mismatches, [
+        (
+            cases[i // slot_bytes] if i // slot_bytes < len(cases) else "unused slot",
+            i % slot_bytes,
+            hex(got[i].item()),
+            hex(expected[i].item()),
+        )
+        for i in mismatches[:8]
+    ]
+
+
 def _assert_program_cache_reuse_across_new_allocations(
     device, tensor_shape, output_padded_shape, in_mem_cfg, out_mem_cfg, use_multicore
 ):

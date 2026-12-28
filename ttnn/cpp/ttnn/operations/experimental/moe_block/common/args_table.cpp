@@ -278,16 +278,13 @@ void set_args_table_common_in_block(tt::tt_metal::KernelDescriptor& kernel, uint
     set_named_compile_time_arg(kernel, moe_block_args_names::kCommonAt, at);
 }
 
-void set_args_table_peer_page_sender(tt::tt_metal::KernelDescriptor& kernel, uint32_t cb, uint32_t at, uint32_t words) {
-    set_named_compile_time_arg(kernel, moe_block_args_names::kPeerPageSender, 1);
-    set_named_compile_time_arg(kernel, moe_block_args_names::kPeerAt, at);
+void set_args_table_peer_page_sender(tt::tt_metal::KernelDescriptor& kernel, uint32_t words) {
     set_named_compile_time_arg(kernel, moe_block_args_names::kPeerWords, words);
-    set_named_compile_time_arg(kernel, moe_block_args_names::kPeerCb, cb);
 }
 
 void set_args_table_compute_reads_page(tt::tt_metal::KernelDescriptor& kernel, uint32_t cb, uint32_t common_at) {
     set_named_compile_time_arg(kernel, moe_block_args_names::kComputeReadsPage, 1);
-    set_named_compile_time_arg(kernel, moe_block_args_names::kPeerCb, cb);
+    set_named_compile_time_arg(kernel, moe_block_args_names::kBlockCb, cb);
     set_named_compile_time_arg(kernel, moe_block_args_names::kCommonAt, common_at);
 }
 

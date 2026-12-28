@@ -58,9 +58,9 @@ ALWI void dropout_kernel_init(uint32_t seed = 0) {
  * its value is below probability / 2^31 for the same elements except those whose draw rounds across
  * probability. Call
  * dropout_keyed_tile_init() once before the first call. Every 32-bit tile_index gives a distinct
- * mask. On Quasar this waits for the thread's earlier Tensix work, reseeds the SFPU PRNG per tile and
- * calls dropout_tile, so masks are deterministic per tile but differ from Wormhole and Blackhole;
- * each tile there pays that drain and the reseed's settle time. On Wormhole, this operation records
+ * mask. On Quasar this restarts the hash stream with a key mixed from (seed, tile_index) and
+ * calls dropout_tile, so masks are deterministic per tile but differ from Wormhole and Blackhole.
+ * On Wormhole, this operation records
  * replay slots 0-15 and programs LREG12-LREG14; callers sharing that state with other SFPU operations
  * must re-run their inits after it. On Wormhole and Blackhole it relies on the ADDR_MOD_6 (dest incr 2)
  * invariant and on the SFPU control register state that dropout_keyed_tile_init leaves: after an
@@ -84,8 +84,6 @@ ALWI void dropout_kernel_init(uint32_t seed = 0) {
 ALWI void dropout_keyed_tile(
     uint32_t idst, uint32_t seed, uint32_t tile_index, uint32_t probability, uint32_t scale_factor) {
 #ifdef ARCH_QUASAR
-    // The seed is a RISC write to config: wait for the previous tile's SFPU work so it can't draw from it.
-    MATH(tensix_sync());
     dropout_kernel_init(detail::keyed_fallback_tile_seed(seed, tile_index));
     dropout_tile(idst, probability < 0x7FFFFFFFu ? probability : 0x7FFFFFFFu, scale_factor);
 #else

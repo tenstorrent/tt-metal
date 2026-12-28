@@ -7,22 +7,32 @@
 
 * the block order (``_build_schedule``): prelude, then per loop pass the loop's blocks (the same blocks every pass,
   shared weights) and that pass's damp gate, then coda, restricted to the stage's layers and loop passes;
-* loop pass 2 (A2-A6): the loop layers' MLA is ``TtGlm54LoopMLA`` on a stage that runs pass 2, whose cache slots
-  hold the window ring past the pass-1 positions (``stage_kv_cache_seq_len``), and pass 2 runs the pass-1 blocks
-  with two-bank attention at pass 1's top-k sets (``loop_index_sets``), with completion IDs in pass order;
+* loop pass 2 reuses the pass-1 blocks with two-bank attention. Each layer keeps its own history
+  and shares one workspace for attention. Completion IDs follow pass order.
 * stage placement (``loop_passes``): a stage running only passes >= 2 (G2) builds its loop layers as shared layers
-  and receives the loop handoff (pass 1's KVPE rows and top-k sets); a stage ending on an earlier pass (G1) sends it.
+  and receives the loop handoff (pass 1's KVPE rows and top-k sets); a stage ending on an earlier pass (G1) sends it;
+* media (first rank, eager): image rows read from the media embedding store replace the token embeddings at the
+  chunk's media refs before the first layer, with the 1D (``by_position``) splice of ``common/prefill/media``, since it
+  embeds with DeepSeek's ``TtParallelEmbedding``. The rows are the GLM-5.3-Flash tower's at 6144
+  (``glm53_flash/multimodal``).
 """
 
 from __future__ import annotations
 
 import functools
+from collections import Counter
 from typing import Optional
 
+import numpy as np
+import torch
 from loguru import logger
 from tracy import signpost
 
 import ttnn
+from models.demos.common.prefill.media.fetch import fetch_media, image_rows, report_failed
+from models.demos.common.prefill.media.plan import plan_media_splice
+from models.demos.common.prefill.media.splice import MediaSpliceBuffers, splice_media
+from models.demos.common.prefill.prefill_chunk import PrefillChunk
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import (
     LoopStep,
     loop_count,
@@ -34,9 +44,12 @@ from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import (
 )
 from models.demos.deepseek_v3_d_p.tt.glm54.damp_gate import TtDampGate
 from models.demos.deepseek_v3_d_p.tt.glm54.mla import TtGlm54LoopMLA
+from models.demos.deepseek_v3_d_p.tt.glm54.sliding_window_cache import SlidingWindowCache
+from models.demos.deepseek_v3_d_p.tt.glm54.two_bank_index import loop_pass2_layers, pass1_index_set
 from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import PresendStep
-from models.demos.deepseek_v3_d_p.tt.mla.two_bank import loop_pass2_layers, pass1_index_set, pass2_kv_cache_seq_len
+from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import mesh_shard_dims
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_transformer import TtPrefillTransformer
+from models.demos.glm53_flash.multimodal import format as media_format
 
 
 def stage_pass2_layers(config, first_layer_idx: int, num_layers: int, loop_passes: Optional[tuple]) -> list:
@@ -46,19 +59,6 @@ def stage_pass2_layers(config, first_layer_idx: int, num_layers: int, loop_passe
     if not runs_later_loop_pass(loop_passes):
         return []
     return [i for i in loop_pass2_layers(config) if first_layer_idx <= i < first_layer_idx + num_layers]
-
-
-def stage_kv_cache_seq_len(
-    config, first_layer_idx: int, num_layers: int, loop_passes: Optional[tuple], max_seq_len, chunk_size: int
-):
-    """KVPE positions per cache slot of a stage: ``max_seq_len``, plus pass 2's window ring past every slot's pass-1
-    positions when the stage runs a loop layer in pass 2 (``pass2_kv_cache_seq_len``). The cache allocator sizes the
-    slots with it (``GLM54Adapter.kv_cache_slot_rows``), and every block that addresses the stage's KVPE cache is built
-    with it, the MTP block included: its slot past the trunk's has the same length."""
-    if stage_pass2_layers(config, first_layer_idx, num_layers, loop_passes):
-        assert max_seq_len is not None, "loop pass 2 runs chunked over a max_seq_len cache"
-        return pass2_kv_cache_seq_len(max_seq_len, chunk_size)
-    return max_seq_len
 
 
 class TtGlm54Transformer(TtPrefillTransformer):
@@ -83,11 +83,10 @@ class TtGlm54Transformer(TtPrefillTransformer):
         # pass 1's top-k sets instead (A5), so its blocks see the stage's full/shared map. Pass 1's top-k sets are
         # numbered by the model's own map (pass1_index_set), so keep it too.
         self._loop_passes = None if loop_passes is None else tuple(loop_passes)
+        self.sliding_window_cache: SlidingWindowCache | None = None
         self._model_config = config
         config = stage_config(config, self._loop_passes)
-        # The loop layers this instance runs in pass 2 (all passes, or G2; not G1) use the two-bank MLA; their window
-        # lives in a ring past each cache slot's pass-1 positions, so the KVPE cache holds kv_cache_seq_len positions
-        # per slot (the allocator sizes it with stage_kv_cache_seq_len too).
+        # A stage running pass 2 uses the same physical stride for all layers.
         self._pass2_layers = stage_pass2_layers(config, first_layer_idx, num_layers, self._loop_passes)
         assert not self._pass2_layers or is_chunked, "loop pass 2 runs chunked over a max_seq_len cache"
         super().__init__(
@@ -98,9 +97,6 @@ class TtGlm54Transformer(TtPrefillTransformer):
             max_seq_len=max_seq_len,
             is_chunked=is_chunked,
             first_layer_idx=first_layer_idx,
-            kv_cache_seq_len=stage_kv_cache_seq_len(
-                config, first_layer_idx, num_layers, self._loop_passes, max_seq_len, seq_len
-            ),
             **kwargs,
         )
 
@@ -131,12 +127,29 @@ class TtGlm54Transformer(TtPrefillTransformer):
             )
             self.loop_index_sets = [ttnn.allocate_tensor_on_device(spec, self.mesh_device) for _ in range(num_sets)]
 
+        # Media (first rank): the runtime arms media_refs_hook for one forward, whose image rows are read from
+        # media_embedding_reader; a chunk whose rows cannot be served is reported to chunk_failure_sink (None raises).
+        self.media_embedding_reader = None
+        self.media_refs_hook = None
+        self.chunk_failure_sink = None
+        self.media_failures = Counter()
+        self._media_buffers: Optional[MediaSpliceBuffers] = None
+        self._media_rows = 0  # rows per chip the splice's buffers were built for
+
     def _mtp_ack_base(self) -> int:
         # MTP follows all logical passes even though its local cache follows the physical layers.
         return len(self._ack_positions)
 
-    def _layer_mla_cls(self, layer_idx: int) -> type:
-        return TtGlm54LoopMLA if layer_idx in self._pass2_layers else super()._layer_mla_cls(layer_idx)
+    def _get_sliding_window_cache(self, mla: TtGlm54LoopMLA) -> SlidingWindowCache:
+        """Use the first loop MLA's resolved geometry. History belongs to this transformer alone."""
+        if self.sliding_window_cache is None:
+            self.sliding_window_cache = SlidingWindowCache(mla)
+        return self.sliding_window_cache
+
+    def _layer_mla_cls(self, layer_idx: int):
+        if layer_idx not in self._pass2_layers:
+            return super()._layer_mla_cls(layer_idx)
+        return functools.partial(TtGlm54LoopMLA, get_sliding_window_cache=self._get_sliding_window_cache)
 
     def _build_schedule(self, config, state_dict: dict, num_links: int, tp_topology, tp_axis: int):
         """(steps, gates): the blocks' execution order as ``LoopStep``s and the damp gates, ``{loop pass: gate}``.
@@ -229,19 +242,17 @@ class TtGlm54Transformer(TtPrefillTransformer):
         # A stage sending the loop handoff sends its top-k sets there.
         return super().forwards_indexer_indices and not self.sends_loop_handoff
 
+    def _consecutive_pass2(self, k: int) -> bool:
+        """One stage forward supplies one slot and chunk to every block."""
+        if not 0 <= k < len(self.steps) - 1:
+            return False
+        step, nxt = self.steps[k : k + 2]
+        return step.kind == nxt.kind == "layer" and step.loop_pass == nxt.loop_pass == 2 and nxt.layer == step.layer + 1
+
     def _pass2_presends_next(self, k: int) -> bool:
-        """Whether loop pass-2 step ``k`` pre-sends for the next step: that step is this instance's pass-2 run of the
-        next layer and reuses the same pass-1 top-k set (A5), so it receives the same rows
-        (TtGlm54LoopMLA.pass2_attention)."""
-        step = self.steps[k]
-        nxt = self.steps[k + 1] if k + 1 < len(self.steps) else None
-        return (
-            nxt is not None
-            and nxt.kind == "layer"
-            and nxt.loop_pass == step.loop_pass
-            and nxt.layer == step.layer + 1
-            and pass1_index_set(self._model_config, nxt.layer) == pass1_index_set(self._model_config, step.layer)
-        )
+        return self._consecutive_pass2(k) and pass1_index_set(
+            self._model_config, self.steps[k + 1].layer
+        ) == pass1_index_set(self._model_config, self.steps[k].layer)
 
     def _run_layers(self, h, rope_tensors, kvpe_cache, *, seed_indexer_indices, intermediates, read_profiler, **kw):
         """The blocks in schedule order (``self.steps``): each loop pass's blocks then its gate, which reads the pass
@@ -260,6 +271,10 @@ class TtGlm54Transformer(TtPrefillTransformer):
         indexer_indices = seed_indexer_indices if reuse else None
         # The input of the loop pass in flight (x_{k-1}), held for that pass's gate.
         pass_input = None
+        # Local to this forward (and thus to one trace body). Never keep a
+        # prepared bit on the model across chunks, slots, or aborted calls.
+        prepared = False
+        writer_metadata = None
         for k, step in enumerate(self.steps):
             if step.kind == "gate":
                 name = f"gate{step.loop_pass}"
@@ -281,17 +296,30 @@ class TtGlm54Transformer(TtPrefillTransformer):
             if step.loop_pass >= 2:
                 # Loop pass 2 (A2-A6): two-bank attention at the pass-1 group's top-k; no indexer, no pass-1 writes.
                 index_set = pass1_index_set(self._model_config, step.layer)
+                # All fused boundaries use the same batch-zero write extent.
+                # Derive it on device once inside this forward, so each replay
+                # reads the current chunk. Host-only eager calls derive it in MLA.
+                if writer_metadata is None and kw.get("metadata") is not None:
+                    writer_metadata = layer.mla._two_bank.active_kv_metadata(kw["metadata"])
+                prepare_next = self._consecutive_pass2(k)
                 h, _ = layer(
                     h,
                     rope_tensors,
                     kvpe_cache,
                     cache_layer_idx=i,
                     indexer_indices=self.loop_index_sets[index_set],
-                    attention=functools.partial(layer.mla.pass2_attention, index_set=index_set),
+                    attention=functools.partial(
+                        layer.mla.pass2_attention,
+                        index_set=index_set,
+                        writer_metadata=writer_metadata,
+                        window_prepared=prepared,
+                        prepare_next=prepare_next,
+                    ),
                     ack_layer_idx=self._ack_positions[step.layer, step.loop_pass],
                     next_step=PresendStep(layer_offset=1) if self._pass2_presends_next(k) else None,
                     **{key: value for key, value in kw.items() if key != "index_kv_cache"},
                 )
+                prepared = prepare_next
             else:
                 mode = self.indexer_types[step.layer] if reuse else "full"
                 ret = layer(
@@ -324,6 +352,96 @@ class TtGlm54Transformer(TtPrefillTransformer):
             if read_profiler:
                 ttnn.ReadDeviceProfiler(self.mesh_device)
         return h, indexer_indices
+
+    def forward(self, token_ids, *args, **kwargs):
+        """``TtPrefillTransformer.forward``. With ``media_refs_hook`` armed (first rank, eager), the chunk's token
+        embeddings at the refs' positions are replaced with image rows, then the layers run on that embedding. With
+        ``input_is_embedded`` (MTP's union trunk) it splices that embedding, which the splice never writes."""
+        media_refs, self.media_refs_hook = self.media_refs_hook, None
+        if media_refs:
+            self._check_media()
+            chunk = PrefillChunk(kwargs.get("cache_user_id", 0), kwargs["actual_start"], kwargs["actual_end"])
+            if not kwargs.get("input_is_embedded"):
+                token_ids = ttnn.unsqueeze_to_4D(self.embed(token_ids))
+            token_ids = self._splice_media(token_ids, [chunk], media_refs)
+            kwargs["input_is_embedded"] = True
+        return super().forward(token_ids, *args, **kwargs)
+
+    def _check_media(self) -> None:
+        if not self.is_first_rank:
+            raise ValueError("media is spliced on the first rank only")
+        if self.is_balanced:
+            # plan_media_splice places rows by the block-cyclic chunk layout; a balanced layout reorders positions.
+            raise ValueError("a media splice needs the block-cyclic layout; is_balanced=True does not take media")
+
+    def _splice_media(self, hidden, chunks, media_refs, rows_of=None):
+        """``hidden`` (the embedding, ``[1, 1, rows, emb/tp]``) with the image rows of ``media_refs`` at their
+        positions. ``rows_of(ref)`` gives a ref's rows; by default they are read from ``media_embedding_reader``, and a
+        chunk whose rows cannot be served keeps its token embeddings and fails alone (fetch_media, report_failed)."""
+        rows = hidden.shape[2]
+        if self._media_buffers is not None and rows != self._media_rows:
+            raise ValueError(f"the media splice buffers were built for {self._media_rows} rows per chip, not {rows}")
+        failed = {}
+        if rows_of is None:
+            if self.media_embedding_reader is None:
+                raise ValueError("media refs need a media_embedding_reader")
+            media_refs, rows_of, failed = fetch_media(
+                self.media_embedding_reader,
+                media_refs,
+                image_rows(media_format, self.embed.emb_dim),
+                self.chunk_failure_sink,
+                self.media_failures,
+            )
+        if media_refs:
+            sp = tuple(self.mesh_device.shape)[self.sp_axis]
+            plan = plan_media_splice(list(media_refs), list(chunks), rows_of, sp, rows // len(chunks), by_position=True)
+            if self._media_buffers is None:
+                self._media_buffers = MediaSpliceBuffers(
+                    self.mesh_device,
+                    sp=sp,
+                    hidden=self.embed.emb_dim,
+                    s_total=plan.is_img.numel(),
+                    mesh_shape=tuple(self.mesh_device.shape),
+                    sp_axis=self.sp_axis,
+                    tp_axis=self.tp_axis,
+                    by_position=True,
+                )
+                self._media_rows = rows
+            self._media_buffers.refill(plan)
+            hidden = splice_media(hidden, self._media_buffers)
+        report_failed(chunks, failed, self.chunk_failure_sink, self.media_failures)
+        return hidden
+
+    def warm_media(self, refs, chunk_size: int) -> None:
+        """Compile the splice for one chunk (its shapes are fixed by the chunk, not by ``refs``): embed zeros, splice
+        zero rows, free the result. Reads no store and runs no layer. The splice's buffers stay allocated."""
+        shape = tuple(self.mesh_device.shape)
+        sp = shape[self.sp_axis]
+        ids = ttnn.from_torch(
+            torch.zeros(sp, 1, chunk_size // sp, dtype=torch.int32),
+            device=self.mesh_device,
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ShardTensor2dMesh(
+                self.mesh_device, mesh_shape=shape, dims=mesh_shard_dims(0, self.sp_axis)
+            ),
+        )
+        zeros = np.zeros((max((ref.num_tokens for ref in refs), default=0), self.embed.emb_dim), np.uint16)
+        hidden = self._splice_media(
+            ttnn.unsqueeze_to_4D(self.embed(ids)),
+            [PrefillChunk(0, 0, chunk_size)],
+            refs,
+            rows_of=lambda ref: zeros[: ref.num_tokens],
+        )
+        ttnn.deallocate(hidden)
+        ttnn.deallocate(ids)
+
+    def release_media(self) -> None:
+        """Free the splice's device buffers. Idempotent."""
+        buffers, self._media_buffers = self._media_buffers, None
+        if buffers is not None:
+            buffers.release()
 
     def forward_packed(self, *args, **kwargs):
         raise NotImplementedError("a packed forward does not run the GLM-5.4 loop; use forward() per chunk")

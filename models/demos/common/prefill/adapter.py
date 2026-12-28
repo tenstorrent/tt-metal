@@ -407,7 +407,7 @@ ADAPTER_PATHS = {
     "llama_3p1_8b": "models.demos.llama_3p1_8b_d_p.tt.runners.adapters.llama_3p1_8b:Llama31PrefillAdapter",
     "glm_5_3": "models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_3:GLM53Adapter",
     # GLM-5.4 runs layers 27-54 twice (damp gates, two-bank attention on pass 2).
-    # It uses GLM-5.3 weights and cache only when no GLM-5.4 checkpoint is configured.
+    # It defaults to GLM-5.4 BF16. An explicit GLM-5.3 checkpoint selects the legacy benchmark.
     "glm_5_4": "models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_4:GLM54Adapter",
     # GPT-OSS-120B: GQA (not MLA) + attention sinks + sliding/full alternation + EP MoE.
     "gpt_oss_d_p": "models.demos.gpt_oss_d_p.tt.runners.adapters.gpt_oss:GptOssPrefillAdapter",
