@@ -1547,6 +1547,21 @@ class MultirankPccHarnessTests(unittest.TestCase):
                 self.assertEqual(runner["PREFILL_LAYER_ACK_D2H"], "0")
                 self.assertEqual(runner["PREFILL_NUM_USERS"], "1")
 
+    def test_glm54_4x4_stages_probe_the_cache_of_their_weights(self):
+        """The released checkpoint unless only PREFILL_HF_MODEL is set, which selects GLM-5.3 weights. The harness has
+        a GLM-5.3 cache and no GLM-5.4 one, so a launch with the released weights must stop at the probe."""
+        for weights in ({"PREFILL_HF_MODEL": None}, {"GLM54_HF_MODEL": "/weights/GLM-5.4"}):
+            with self.subTest(weights=weights):
+                result, records = self.run_harness(
+                    "glm54",
+                    config="sc1_4x4",
+                    hosts=self.SC4_HOSTS[:1],
+                    extra_env={"TEST_READY_RANKS": "2"} | weights,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("glm_5_4_bh_16dev/4x4", result.stdout + result.stderr)
+                self.assertFalse([record for record in records if record["kind"] == "runner"])
+
     def test_glm54_streamed_visits(self):
         ready = {"TEST_READY_RANKS": "12", "PREFILL_VISIT_INTERVAL": "4"}
         starts = "0,1,2,3,6,8,9,10,12,13,16,17,18,19"

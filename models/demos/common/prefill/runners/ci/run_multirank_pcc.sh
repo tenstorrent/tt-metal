@@ -311,8 +311,14 @@ case "${MODEL}" in
         [ "${CONFIG}" = sc4_rr ] && sc4_rr_layout
         LAYOUT_MANIFEST="${MANIFEST_DIR}/glm53_4x4.json"
         CHUNK_SIZE=$(MANIFEST="${LAYOUT_MANIFEST}" manifest_env PREFILL_CHUNK_SIZE)
-        GLM_CACHE="${PREFILL_TTNN_CACHE:-/mnt/weka/model-cache/scratch/zai-org/GLM-5.3-Cache/GLM-5.3-Cache-prefill}"
-        PP_CACHE_DIR="${GLM_CACHE}/glm_5_3_bh_16dev/4x4"
+        if [ -n "${PREFILL_HF_MODEL:-}" ] && [ -z "${GLM54_HF_MODEL:-}" ]; then
+          # The legacy benchmark: GLM-5.3 weights with synthetic loop gates.
+          GLM_CACHE="${PREFILL_TTNN_CACHE:-/mnt/weka/model-cache/scratch/zai-org/GLM-5.3-Cache/GLM-5.3-Cache-prefill}"
+          PP_CACHE_DIR="${GLM_CACHE}/glm_5_3_bh_16dev/4x4"
+        else
+          GLM_CACHE="${PREFILL_TTNN_CACHE:-/mnt/weka/model-cache/scratch/zai-org/GLM-5.4-BF16-Cache/GLM-5.4-BF16-Cache-prefill}"
+          PP_CACHE_DIR="${GLM_CACHE}/glm_5_4_bh_16dev/4x4"
+        fi
         PREFILL_NUM_USERS=${PREFILL_NUM_USERS:-1}
         SC1_NUM_USERS=${PREFILL_NUM_USERS}
         if [ "${CONFIG}" = sc1_rr ]; then
