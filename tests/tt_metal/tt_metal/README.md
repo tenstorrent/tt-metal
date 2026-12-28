@@ -11,7 +11,7 @@ Table of Contents
   - [Fixture Naming](#fixture-naming)
   - [Fixture Organization](#fixture-organization)
   - [File Naming](#file-naming)
-  - [File Organization](#fixture-organization)
+  - [File Organization](#file-organization)
     - [api/](#api)
     - [debug_tools/](#debug_tools)
     - [device/](#device)
@@ -22,6 +22,20 @@ Table of Contents
     - [stl/](#stl)
     - [test_kernels/](#test_kernels)
     - [common/](#common)
+    - [context/](#context)
+    - [data_movement/](#data_movement)
+    - [deployment/](#deployment)
+    - [drisc_service/](#drisc_service)
+    - [hal_codegen/](#hal_codegen)
+    - [jit_build/](#jit_build)
+    - [lightmetal/](#lightmetal)
+    - [misc/](#misc)
+    - [noc/](#noc)
+    - [noc_debugging/](#noc_debugging)
+    - [profiler_options/](#profiler_options)
+    - [sfpi/](#sfpi)
+    - [perf_microbenchmark/](#perf_microbenchmark)
+    - [scripts/](#scripts)
 
 <!-- Created by https://luciopaiva.com/markdown-toc/ -->
 
@@ -103,7 +117,7 @@ __Important note: only tests that use Google Test should be placed in the follow
  - Contains tests for JIT kernel/firmware builds (compiler version probing, build caching, dependency tracking) and a compile-stress benchmark
 
 ### `lightmetal/`
- - Contains tests for Light Metal capture/replay and its FlatBuffer serialization
+ - Contains FlatBuffer round-trip tests for program types
 
 ### `llk/`
  - Contains tests for compute Low-Level Kernel (LLK) API
