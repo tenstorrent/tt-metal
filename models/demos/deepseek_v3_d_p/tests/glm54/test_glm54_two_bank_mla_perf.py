@@ -4,9 +4,10 @@
 """Time one GLM-5.4 pass-2 MLA Block on a 5,120-token chunk (8x4 Galaxy, scaled FP8).
 
 Each full MLA Block builds a joint list. Only the first starts the chunk.
-Both shared roles reuse the list and incoming prefix. Only shared_presend
+All shared roles reuse the list and incoming prefix. Only shared_presend
 overlaps attention with sending the next shared MLA Block its prefix.
-The shared_presend timings are informational until calibrated.
+The boundary role prepares the next window without sending a prefix. The last role only saves.
+The shared_presend and boundary timings are informational until calibrated.
 
 Host timing uses the fastest of 10 calls after 10 warm-ups and one traced replay.
 Traced and eager outputs must agree at PCC >= 0.9999 per device. Timing targets cover
@@ -33,11 +34,9 @@ from models.demos.deepseek_v3_d_p.tests.glm54.two_bank_sparse_sdpa_perf_case imp
     two_bank_mesh_params,
 )
 from models.demos.deepseek_v3_d_p.tests.measure.gate import MODES
-from models.demos.deepseek_v3_d_p.tests.measure.timing import free
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.kv_dispatch_test_data import GLM_1M_START
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import (
     BOX,
-    CHUNK_TOKENS,
     CI_RUN,
     REAL_DATA_CASES,
     REAL_DATA_LAYERS,
@@ -45,27 +44,28 @@ from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import (
     SCENARIO_CACHE_TOKENS,
     real_data_for,
 )
-from models.demos.deepseek_v3_d_p.tt.mla.two_bank import ring_rows
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
+from tt_py_test_utils_common.measure.timing import free
 from tt_py_test_utils_common.perf.cpu_clock import hold_full_cpu_clock
 from tt_py_test_utils_common.realtime_profiler_utils import profile_realtime_program_merged, require_realtime_profiler
 
 CASE = {role: f"glm_5_4-two_bank_mla_{role}" for role in (*ROLES, "full")}
-# Midpoints between the two-run local baseline and CI run 49600765254 on a 14 kW Galaxy.
-# Traced full L42-max 512k averages CI runs 49773298944 and 49980542065.
-# Traced shared_last uses CI run 50085819330 for warm and 49773298944 for L42-max 512k.
-# Each row lists (untraced, traced) ms for warm/long or 64k/512k.
+# Scheduled roles on a 14 kW Blackhole Galaxy (8x4), with saved KV reset outside timing.
+# Each row lists (untraced, traced) in ms for 64k and 512k.
+# Synthetic rows use warm and long instead, taking the median of three runs.
 _TARGETS_MS = {
     "Galaxy": {
-        CASE["first_full"]: (5.606, 1.858, 5.673, 1.942),
-        CASE["shared_last"]: (2.172, 1.125, 2.183, 1.103),
+        CASE["first_full"]: (5.817, 1.888, 5.808, 1.995),
+        CASE["shared_last"]: (1.441, 1.086, 1.453, 1.048),
     },
 }
-# Skip the untraced L42 shared_last target at 512k because earlier runs differed by 10.7%.
+# Capture targets average two local runs or use the midpoint of the local median and Blaze 51029154018.
+# At 512k, traced shared_last for both layers and traced L42 first_full use Blaze 51620258669 directly.
+# L42 at 512k has historically varied by 10.7% for untraced shared_last.
 _REAL_TARGETS_MS = {
-    CASE["first_full"]: {"L58-median": (5.654, 1.913, 6.031, 2.291), "L42-max": (5.87, 2.051, 7.341, 3.601)},
-    CASE["shared_last"]: {"L58-median": (2.15, 1.072, 2.164, 1.066), "L42-max": (2.165, 1.082, None, 1.139)},
-    CASE["full"]: {"L58-median": (3.104, 1.551, 3.486, 1.932), "L42-max": (3.248, 1.696, 4.777, 3.151)},
+    CASE["first_full"]: {"L58-median": (5.867, 1.952, 6.341, 2.328), "L42-max": (5.961, 2.075, 7.516, 3.544)},
+    CASE["shared_last"]: {"L58-median": (1.413, 1.061, 1.439, 1.005), "L42-max": (1.433, 1.071, None, 1.082)},
+    CASE["full"]: {"L58-median": (2.334, 1.479, 2.729, 1.880), "L42-max": (2.494, 1.614, 4.034, 3.142)},
 }
 PERF_TARGETS_MS = {
     (case, box, scenario, mode): ms
@@ -82,13 +82,15 @@ PERF_TARGETS_MS = {
 MARGIN_OVERRIDES: dict = {}
 
 
-def _ring_write_us(mesh_device, case: TwoBankSparseSdpaPerfCase, iters: int = 5):
-    """Return the median device time in microseconds for each of the first MLA Block's two ring writes."""
-    first, second = [], []
+def _window_program_us(mesh_device, case: TwoBankSparseSdpaPerfCase, iters: int = 5):
+    """Median device times in microseconds for restore, active KV write and paired save/restore."""
+
+    prepare, step = case.role_steps("first_full")
 
     def run():
         for _ in range(iters):
-            free(case.forward(case.ids[0]))
+            prepare()
+            free(step())
 
     _, per_program = profile_realtime_program_merged(mesh_device, run)
     writes = [
@@ -96,10 +98,17 @@ def _ring_write_us(mesh_device, case: TwoBankSparseSdpaPerfCase, iters: int = 5)
         for e in per_program.values()
         if any("update_padded_kv_cache" in s.replace("\\", "/") for s in e["kernel_sources"])
     ]
-    if len(writes) != 2 * iters:
-        return None
-    first, second = writes[0::2], writes[1::2]
-    return statistics.median(first) / 1e3, statistics.median(second) / 1e3
+    transfers = [
+        e["duration_ns"]
+        for e in per_program.values()
+        if any("transfer_sliding_window_kv_cache" in s for s in e["kernel_sources"])
+    ]
+    # At nonzero starts the untimed saved KV reset is also a padded write.
+    if case.prior:
+        assert len(writes) == 2 * iters
+        writes = writes[1::2]
+    assert len(writes) == iters and len(transfers) == 2 * iters
+    return tuple(statistics.median(x) / 1e3 for x in (transfers[::2], writes, transfers[1::2]))
 
 
 @skip_with_llk_assert("LLK assertions perturb kernel timing")
@@ -110,7 +119,7 @@ def _ring_write_us(mesh_device, case: TwoBankSparseSdpaPerfCase, iters: int = 5)
 @pytest.mark.parametrize("prior", PRIOR_KV, ids=[f"prior{p}" for p in PRIOR_KV])
 def test_glm54_two_bank_mla_perf(request, mesh_device, device_params, make_two_bank_case, prior):
     require_high_power(f"GLM-5.4 two-bank perf at prior KV {prior}")
-    require_realtime_profiler("the ring-write device times")
+    require_realtime_profiler("the window update device times")
     clock = hold_full_cpu_clock()
     request.addfinalizer(clock.restore)
     print(f"two-bank perf host: {clock.status}")
@@ -137,20 +146,18 @@ def _measure_and_report(
     weights,
     roles=ROLES,
 ):
-    """Measure each attention role and report ring write times."""
+    """Measure each attention role and report window update times."""
     storage = case.cache.storage
     groups = {role: case.timed_group if role == "full" else 0 for role in roles}
     distinct = {group: case.distinct_rows_chip0(group) for group in set(groups.values())}
     print(
-        f"{scenario}: cache slot {case.capacity} positions ({case.capacity - ring_rows(CHUNK_TOKENS)} + ring "
-        f"{ring_rows(CHUNK_TOKENS)}), {case.cache_layers} layers, storage per chip "
+        f"{scenario}: cache slot {case.capacity} positions, {case.cache_layers} layers, storage per chip "
         f"{int(np.prod(ttnn.get_device_tensors(storage)[0].shape)) / 2**20:.1f} MiB per chip (fp8 bytes, all layers), "
         f"top-k {case.topk_rows}, profile {case.profile}, distinct rows on chip 0 by group: {distinct}"
     )
     measured = measure_roles(case, roles)
-    ring = _ring_write_us(mesh_device, case)
-    if ring is not None:
-        print(f"ring writes, {scenario}, device us: first {ring[0]:.1f}, second {ring[1]:.1f}")
+    restore, writer, save = _window_program_us(mesh_device, case)
+    print(f"Window device us, {scenario}, restore {restore:.1f}, writer {writer:.1f}, save_restore {save:.1f}")
     report_roles(
         measured,
         names=CASE,
@@ -172,12 +179,12 @@ def _measure_and_report(
 @pytest.mark.parametrize("data", list(REAL_DATA_CASES))
 @pytest.mark.parametrize("layer", list(REAL_DATA_LAYERS))
 def test_glm54_two_bank_mla_real_data_perf(request, mesh_device, device_params, make_two_bank_case, layer, data):
-    """Time the first full and both shared roles on captured inputs."""
+    """Time the first full and all shared roles on captured inputs."""
     real_data = real_data_for(CAPTURE_MODEL, layer)
     if reason := real_data.missing():
         pytest.fail(reason) if CI_RUN else pytest.skip(reason)
     require_high_power(f"GLM-5.4 two-bank real-data perf, {layer} {data}")
-    require_realtime_profiler("the ring-write device times")
+    require_realtime_profiler("the window update device times")
     clock = hold_full_cpu_clock()
     request.addfinalizer(clock.restore)
     print(f"two-bank real-data perf host: {clock.status}")
@@ -209,7 +216,7 @@ def test_glm54_two_bank_mla_full_perf(request, mesh_device, device_params, make_
     if reason := real_data.missing():
         pytest.fail(reason) if CI_RUN else pytest.skip(reason)
     require_high_power(f"GLM-5.4 two-bank full MLA perf, {layer} {data}")
-    require_realtime_profiler("the ring-write device times")
+    require_realtime_profiler("the window update device times")
     clock = hold_full_cpu_clock()
     request.addfinalizer(clock.restore)
     print(f"two-bank full MLA perf host: {clock.status}")
@@ -243,7 +250,7 @@ def test_glm54_two_bank_mla_real_topk_1m_perf(request, mesh_device, device_param
     The prompt capture ends at 517k, so inputs, weights and cache contents are synthetic.
     """
     require_high_power(f"GLM-5.4 two-bank 1M real top-k perf, L{layer}")
-    require_realtime_profiler("the ring-write device times")
+    require_realtime_profiler("the window update device times")
     clock = hold_full_cpu_clock()
     request.addfinalizer(clock.restore)
     print(f"two-bank 1M real top-k perf host: {clock.status}")

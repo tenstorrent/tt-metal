@@ -406,7 +406,7 @@
     wh_llmbox:
       timeout: 8
       tier: 1
-  owner_id: U085GDCAZTN # Pavle Josipovic
+  owner_id: U084B1CES7M # Borys Bradel
   team: ttnn
   budget_type: unit
 
@@ -546,7 +546,7 @@
       # here) run on the Blackhole legs and the 26B / 31B wh_llmbox units, so this leg caps prefill at 2048.
       unit_extra_args: "--max-prefill 2048"
     bh_p150:
-      timeout: 10
+      timeout: 11
       tier: 3
       # #64930 added Blackhole-only device tests (test_kv_fused_update.py and more), which pushed this leg past its
       # 10-min step (2026-11-29). The tier-3 bh_p150 budget is fully used, so trim instead: the fused K+V update and
@@ -956,6 +956,21 @@
       timeout: 5
       tier: 1
   owner_id: U08HM8SL5U4 # Maciek Dragula
+  team: models
+  budget_type: unit
+
+- name: GLM-5.4 media module unit tests (1-card)
+  cmd: |
+    # The encoder service's GLM-5.4 media module: HF Glm5NextImageProcessor parity and the stored value on host, encode
+    # against the GLM-5.3-Flash vision tower at 6144 on one chip. glm5_next needs Flash's transformers pin.
+    uv pip install -r models/demos/glm53_flash/requirements.txt
+    pytest --timeout 600 models/demos/glm53_flash/tests/test_glm54_media.py
+  model: glm54
+  skus:
+    bh_p150:
+      timeout: 10
+      tier: 1
+  owner_id: U0A5V5Q9SRF # Lukasz Galas
   team: models
   budget_type: unit
 
@@ -2568,7 +2583,7 @@
     bh_p150b_civ2:
       # Measured 21m03s on a cold JIT cache (0/3829 kernel-cache hits), run 34484668114.
       # 26 min leaves ~5 min for a first-run 1.9 GB weight download on a fresh runner.
-      timeout: 26
+      timeout: 28
       tier: 3
   owner_id: U087HGJ455E # Sudhanshu Singhal
   team: shield

@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
+import pytest
 from helpers.constraints import get_valid_math_fidelities
 from helpers.format_config import DataFormat
 from helpers.llk_params import (
@@ -18,9 +19,11 @@ from test_eltwise_binary import (
     get_bfp4_formats,
     get_eltwise_binary_acc_to_dest,
     get_eltwise_binary_input_dimensions,
+    get_eltwise_binary_math_fidelities,
     get_eltwise_binary_math_ops,
     get_eltwise_binary_tile_dimensions,
     get_eltwise_binary_transpose,
+    get_fp32_input_formats,
 )
 
 ELTWISE_BINARY_BROADCAST_TYPES = [
@@ -37,7 +40,9 @@ ELTWISE_BINARY_BROADCAST_TYPES = [
     formats=lambda dest_acc: _get_valid_formats(dest_acc),
     broadcast_type=ELTWISE_BINARY_BROADCAST_TYPES,
     mathop=lambda formats: get_eltwise_binary_math_ops(formats),
-    math_fidelity=lambda formats, mathop: get_valid_math_fidelities(formats, mathop),
+    math_fidelity=lambda formats, mathop: get_eltwise_binary_math_fidelities(
+        formats, mathop
+    ),
     transpose_srca=get_eltwise_binary_transpose,
     tile_dimensions=lambda transpose_srca, broadcast_type: get_eltwise_binary_tile_dimensions(
         transpose_srca, broadcast_type
@@ -52,6 +57,59 @@ ELTWISE_BINARY_BROADCAST_TYPES = [
     acc_to_dest=get_eltwise_binary_acc_to_dest,
 )
 def test_eltwise_binary_broadcast(
+    dest_acc,
+    dest_sync,
+    unpack_to_dest,
+    formats,
+    broadcast_type,
+    mathop,
+    math_fidelity,
+    transpose_srca,
+    input_dimensions,
+    tile_dimensions,
+    acc_to_dest,
+):
+    _run_eltwise_binary_test(
+        dest_acc,
+        dest_sync,
+        unpack_to_dest,
+        formats,
+        broadcast_type,
+        mathop,
+        math_fidelity,
+        transpose_srca,
+        input_dimensions,
+        tile_dimensions,
+        acc_to_dest,
+    )
+
+
+# Float32 multiply at LoFi/HiFi2 runs nightly; see FP32_MUL_NIGHTLY_FIDELITIES.
+@pytest.mark.nightly
+@parametrize(
+    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
+    dest_sync=[DestSync.Half],
+    unpack_to_dest=[False],
+    formats=get_fp32_input_formats,
+    broadcast_type=ELTWISE_BINARY_BROADCAST_TYPES,
+    mathop=[MathOperation.Elwmul],
+    math_fidelity=lambda formats, mathop: get_eltwise_binary_math_fidelities(
+        formats, mathop, nightly=True
+    ),
+    transpose_srca=get_eltwise_binary_transpose,
+    tile_dimensions=lambda transpose_srca, broadcast_type: get_eltwise_binary_tile_dimensions(
+        transpose_srca, broadcast_type
+    ),
+    input_dimensions=lambda dest_acc, dest_sync, formats, tile_dimensions: get_eltwise_binary_input_dimensions(
+        dest_acc,
+        dest_sync,
+        formats,
+        tile_dimensions,
+        existing_dimensions=[[256, 32]],
+    ),
+    acc_to_dest=get_eltwise_binary_acc_to_dest,
+)
+def test_eltwise_binary_broadcast_fp32_mul_low_fidelity(
     dest_acc,
     dest_sync,
     unpack_to_dest,

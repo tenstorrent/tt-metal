@@ -63,11 +63,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
             formats.unpack_B_src,
             formats.unpack_A_dst,
             formats.unpack_B_dst,
-            test_face_r_dim,
-            test_face_r_dim,
-            test_num_faces,
-            test_num_faces);
+            ckernel::make_tensor_shape_from_legacy(test_face_r_dim, test_num_faces),
+            ckernel::make_tensor_shape_from_legacy(test_face_r_dim, test_num_faces));
         _llk_unpack_AB_sub_bcast_col_init_custom_(tensor_shape);
+        LLK_ASSERT(!IS_BFP_FORMAT(formats.unpack_A_src), "The unpack below steps SrcA tiles as a non block float format");
         PROFILER_SYNC();
     }
     {
@@ -106,7 +105,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     }
                     for (std::uint32_t row = 0; row < BLOCK_RT_DIM; ++row)
                     {
-                        _llk_unpack_AB_sub_bcast_col_custom_(
+                        _llk_unpack_AB_sub_bcast_col_custom_<false /* is_block_float_a */>(
                             L1_ADDRESS(buffer_A[block * num_tiles_in_block + row * ct_dim]), L1_ADDRESS(buffer_B[row]), ct_dim);
                     }
                 }

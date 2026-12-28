@@ -7,6 +7,7 @@
 # Run manually ./tools/tt-triage.py --help to see if it works and install requirements
 
 from collections import Counter, deque
+import contextlib
 from dataclasses import fields
 from datetime import timedelta
 import os
@@ -38,6 +39,7 @@ from ttexalens.context import Context
 from ttexalens.tt_exalens_init import init_ttexalens
 from ttexalens.coordinate import OnChipCoordinate
 from ttexalens.tt_exalens_lib import parse_elf
+import tt_umd
 
 
 triage.progress_disabled = True  # Disable progress bars for tests
@@ -60,7 +62,44 @@ MESH_SOCKET_FIFO_SIZE = 1024
 
 SIMULATOR_HANG_DEADLINE_SECONDS = int(os.environ.get("TT_TRIAGE_SIMULATOR_HANG_DEADLINE_SECONDS", "900"))
 SIMULATOR_POLL_INTERVAL_SECONDS = 2
+# Printed by print_launch_marker() in hang_apps/launch_marker.hpp, which says why; change the two together.
+SIMULATOR_LAUNCH_MARKER = "[hang-app] launching the workload that hangs."
+# Printed by report_teardown_finished() in hang_apps/stop_simulation_on_termination.hpp once the teardown that a signal
+# started has run to the end, which releases the simulator only if the app had brought it up (see
+# simulator_release_problem); change the two together. The app writes its "[hang-app] " prefix separately, and the
+# message in one write, which another writer to its stderr cannot split.
+SIMULATOR_TEARDOWN_FINISHED = "teardown finished; the simulator has been released."
+# Printed by handle_termination_signal(), in the same header, when it takes a signal and before it makes a second one
+# of that kind fatal; change the two together. The handler writes this text in one write too.
+SIMULATOR_SIGNAL_TAKEN = "received signal "
+# The handler's line up to the signal number, prefix included, which nothing else prints. The cleanup sends no SIGINT to
+# an app that has printed it. The app writes its prefix separately, so another writer to its stderr can split the line;
+# the cleanup then sends its SIGINT as if the line had not come.
+SIMULATOR_SIGNAL_LINE = "[hang-app] " + SIMULATOR_SIGNAL_TAKEN
 APP_SHUTDOWN_TIMEOUT_SECONDS = 20
+# How long an app's last lines may take to come through its pipes after it has exited.
+APP_OUTPUT_GRACE_SECONDS = 5
+# How long the cleanup lets a simulator app's output show SIMULATOR_SIGNAL_LINE before it sends its own SIGINT. The
+# handler prints the line as soon as it takes a signal, so this only has to cover the line's way through the pipe. Keep
+# it short: it also gives an app interrupted as it starts that much longer to start its simulator job.
+APP_SIGNAL_CHECK_SECONDS = 0.1
+# The signals the fixture takes while a simulator app runs, each with the handler Python starts with.
+INTERRUPT_SIGNALS = (
+    (signal.SIGINT, signal.default_int_handler),
+    (signal.SIGTERM, signal.SIG_DFL),
+    (signal.SIGHUP, signal.SIG_DFL),
+)
+# The fixture raises a KeyboardInterrupt for one of those signals only this long after the last one it raised.
+INTERRUPT_REPEAT_SECONDS = 3
+
+# A mark, not a skip inside the fixture: on silicon the fixture starts by resetting the board when
+# TT_METAL_RESET_DEVICE_AFTER_HANG=1, and a mark skips before the fixture runs.
+SIMULATOR_ONLY = pytest.mark.skipif(
+    not os.environ.get("TT_METAL_SIMULATOR"),
+    reason="Simulator-only configuration; on silicon the auto_timeout configurations run these apps",
+)
+# The ids simulator_configuration() has declared, which TT_TRIAGE_TEST_ATTACH_TO_RUNNING_APP may name.
+SIMULATOR_CONFIGURATION_IDS: list[str] = []
 
 HANG_APP_EXPECTED_RESULTS = {
     HANG_APP_ADD_2_INTEGERS: {
@@ -150,11 +189,14 @@ HANG_APP_EXPECTED_RESULTS = {
 class AppOutput:
     RETAINED_LINES = 20000
 
-    def __init__(self, proc: subprocess.Popen, ready_line: str | None = None):
-        self._lock = threading.Lock()
+    def __init__(self, proc: subprocess.Popen, ready_line: str | None = None, noted_lines: tuple[str, ...] = ()):
+        self._lock = threading.Condition()
         self._chunks: deque[str] = deque(maxlen=self.RETAINED_LINES)
         self._ready_line = ready_line
         self.ready_line_seen = False
+        self._noted_lines = noted_lines
+        # Noted as they arrive: output that follows, from a simulator the app started, can push them out of the deque.
+        self._lines_seen: set[str] = set()
         # Set when ready_line arrives or both streams close (the app exited), so the fixture can sleep on it.
         self.stop_waiting = threading.Event()
         streams = (proc.stdout, proc.stderr)
@@ -168,6 +210,10 @@ class AppOutput:
                 text = line.decode("utf-8", errors="replace")
                 with self._lock:
                     self._chunks.append(text)
+                    for noted_line in self._noted_lines:
+                        if noted_line in text:
+                            self._lines_seen.add(noted_line)
+                            self._lock.notify_all()
                 if self._ready_line is not None and self._ready_line in text:
                     self.ready_line_seen = True
                     self.stop_waiting.set()
@@ -178,10 +224,18 @@ class AppOutput:
                 self._open_streams -= 1
                 if self._open_streams == 0:
                     self.stop_waiting.set()
+                    self._lock.notify_all()
 
     def text(self) -> str:
         with self._lock:
             return "".join(self._chunks)
+
+    def wait_for_line(self, line: str, timeout: float) -> bool:
+        """Whether line, one of noted_lines, has arrived, waiting up to timeout seconds for it while the app's pipes are
+        open: an app's last lines can still be in them after it has exited."""
+        with self._lock:
+            self._lock.wait_for(lambda: line in self._lines_seen or self._open_streams == 0, timeout)
+            return line in self._lines_seen
 
     def print(self) -> None:
         # Pytest will only display this if the test fails.
@@ -218,35 +272,158 @@ def hang_is_in_place(context: Context, expected_results: dict) -> bool:
     return False
 
 
-def wait_for_simulated_hang(proc: subprocess.Popen, output: AppOutput, app: str, expected_results: dict) -> Context:
+def fail_if_cards_are_visible() -> None:
+    """Fail on a host with Tenstorrent cards. Unless told which simulation server to attach to, which tt-triage cannot
+    be, tt-exalens and tt-triage look for cards before they look for one, and on a card whose cores read as halted, a
+    test that writes to L1 would write to the card's."""
+    cards = tt_umd.PCIDevice.enumerate_devices()
+    if cards:
+        pytest.fail(
+            f"TT_METAL_SIMULATOR is set, but this host has Tenstorrent cards (PCI devices {cards}), and tt-exalens and "
+            "tt-triage look for cards before they look for a simulation server. Run the simulator configurations on a "
+            "host without cards.",
+            pytrace=False,
+        )
+
+
+def simulation_server_problem(directory: str) -> str | None:
+    """Why no simulation server is serving in directory, or None if one is. tt-exalens would start a simulator from any
+    other directory."""
+    if not os.path.isdir(directory):
+        return "no such directory"
+    try:
+        role = tt_umd.SimulationConnector.role_for(directory)
+    except Exception as error:  # UMD raises for a directory whose server is gone
+        return str(error).splitlines()[0]
+    return None if role == tt_umd.SimulationConnector.Role.CLIENT else "no server is serving there"
+
+
+def fail_unless_only_simulation_server(directory: str | None) -> None:
+    """Fail unless directory holds the only simulation server under TMPDIR, or, when directory is None, unless there is
+    none there yet. Told no server, tt-exalens and tt-triage attach to the only one there, and fail if there are
+    several; tt-triage, which the command-line tests run, has no option to name one."""
+    found = [os.path.realpath(server.directory) for server in tt_umd.SimulationConnector.list_servers()]
+    if directory is None and found:
+        pytest.fail(
+            f"Simulation server directories are already present: {', '.join(found)}. tt-exalens and tt-triage "
+            "count each as a running server, including one left behind by a server that is gone, so they would not "
+            "know which is the hang app's. Stop those servers or remove your own leftovers, or run pytest with a "
+            "TMPDIR of its own.",
+            pytrace=False,
+        )
+    if directory is not None and found != [os.path.realpath(directory)]:
+        pytest.fail(
+            f"tt-triage, which the command-line tests run, attaches to the only simulation server under TMPDIR, and "
+            f"finds {', '.join(found) if found else 'none'} there rather than just {directory}. Run pytest with the "
+            "TMPDIR the app ran with, and with no other simulation server, or leftover of one, under it.",
+            pytrace=False,
+        )
+
+
+@contextlib.contextmanager
+def past_capture(request):
+    """Print straight to the terminal while pytest is capturing output: when an interrupt ends a fixture's setup or
+    teardown, pytest drops what that phase printed."""
+    capture = request.config.pluginmanager.getplugin("capturemanager")
+    if capture is None:
+        yield
+        return
+    with capture.global_and_fixture_disabled():
+        yield
+
+
+def simulator_release_problem(
+    app: str, proc: subprocess.Popen, output: AppOutput | None, killed: bool, sent_sigint: bool
+) -> str | None:
+    """Why a simulator job the app started may still be running after the app has exited, or None if the app reported
+    that its teardown ran to the end after it launched its workload, or if it started nothing."""
+    launched = output is not None and output.ready_line_seen
+    if (
+        proc.returncode == -signal.SIGINT
+        and not launched
+        and not (output is not None and output.wait_for_line(SIMULATOR_SIGNAL_TAKEN, APP_OUTPUT_GRACE_SECONDS))
+    ):
+        # The first thing the app's main() does, stop_simulation_on_termination(), installs a SIGINT handler that prints
+        # SIMULATOR_SIGNAL_TAKEN before it makes a second SIGINT fatal. Without that message, the app died of a SIGINT
+        # before that handler was in place, so it had started nothing.
+        return None
+    if output is not None and output.wait_for_line(SIMULATOR_TEARDOWN_FINISHED, APP_OUTPUT_GRACE_SECONDS):
+        if launched:
+            return None
+        return f"{app} was stopped before it launched its workload, so a simulator job it started may still be running."
+    if killed:
+        stop = "its SIGINT" if sent_sigint else "the signal it had taken"
+        ended = f"did not exit within {APP_SHUTDOWN_TIMEOUT_SECONDS}s of {stop} and was killed"
+    elif proc.returncode < 0:
+        ended = f"was killed by signal {-proc.returncode}"
+    else:
+        ended = f"exited with status {proc.returncode}"
+    return (
+        f"{app} {ended} without reporting that its teardown ran to the end, so its simulator job may still be running: "
+        f"its output lacks {SIMULATOR_TEARDOWN_FINISHED!r}."
+    )
+
+
+def wait_for_simulated_hang(
+    app: str,
+    expected_results: dict,
+    proc: subprocess.Popen | None = None,
+    output: AppOutput | None = None,
+    context: Context | None = None,
+) -> Context:
+    """Wait until the app's cores read halted twice in a row, and return the tt-exalens context.
+
+    For an app the fixture started, pass its process and its output, whose ready line must be SIMULATOR_LAUNCH_MARKER:
+    the wait then fails if the app exits, and attaches and reads the device only after the launch line. In attach mode,
+    pass the context already attached to the app instead; whoever started the app has waited for that line.
+    """
     deadline = time.monotonic() + SIMULATOR_HANG_DEADLINE_SECONDS
-    context: Context | None = None
     consecutive_ready = 0
+    last_error: Exception | None = None
     while True:
-        if proc.poll() is not None:
-            raise RuntimeError(f"{app} exited with {proc.returncode} before its device hung.\n{output.text()}")
-        try:
-            if context is None:
-                context = init_ttexalens()
-            consecutive_ready = consecutive_ready + 1 if hang_is_in_place(context, expected_results) else 0
-            if consecutive_ready >= 2:
-                return context
-        except Exception:
-            consecutive_ready = 0
+        if proc is not None and proc.poll() is not None:
+            app_output = output.text() if output is not None else ""
+            raise RuntimeError(f"{app} exited with {proc.returncode} before its device hung.\n{app_output}")
+        # Read the device only after the launch line; print_launch_marker() in hang_apps/launch_marker.hpp says why.
+        launched = output is None or output.ready_line_seen
+        if launched:
+            try:
+                if context is None:
+                    context = init_ttexalens()
+                    last_error = None
+                consecutive_ready = consecutive_ready + 1 if hang_is_in_place(context, expected_results) else 0
+                if consecutive_ready >= 2:
+                    return context
+            except Exception as error:
+                last_error = error
+                consecutive_ready = 0
 
         if time.monotonic() > deadline:
-            stage = "start its simulator" if context is None else "reach its hang"
+            within = f"within {SIMULATOR_HANG_DEADLINE_SECONDS}s"
+            if not launched:
+                reason = (
+                    f"did not print {SIMULATOR_LAUNCH_MARKER!r} {within}: the simulator may not have started (see the "
+                    "app's output below), or the hang app was built before that line was added and needs a rebuild"
+                )
+            elif context is None:
+                reason = f"could not be attached to {within}"
+            else:
+                reason = f"did not reach its hang {within}"
+            if last_error is not None:
+                reason += f" (last error: {last_error!r})"
+            app_output = f"\n{output.text()}" if output is not None else ""
             raise RuntimeError(
-                f"{app} did not {stage} within {SIMULATOR_HANG_DEADLINE_SECONDS}s. Raise "
-                f"TT_TRIAGE_SIMULATOR_HANG_DEADLINE_SECONDS if the simulator is simply slow.\n{output.text()}"
+                f"{app} {reason}. Raise TT_TRIAGE_SIMULATOR_HANG_DEADLINE_SECONDS if the simulator is simply slow."
+                f"{app_output}"
             )
         time.sleep(SIMULATOR_POLL_INTERVAL_SECONDS)
 
 
 @pytest.fixture(scope="class")
 def cause_hang_with_app(request):
-    # Reset the device state after the hang if set in environment
-    if os.environ.get("TT_METAL_RESET_DEVICE_AFTER_HANG", "0") == "1":
+    on_simulator = bool(os.environ.get("TT_METAL_SIMULATOR"))
+    # Reset the device state after the hang if set in environment. A simulator run hangs no card.
+    if not on_simulator and os.environ.get("TT_METAL_RESET_DEVICE_AFTER_HANG", "0") == "1":
         subprocess.run(["tt-smi", "-r"], check=True)
 
     global metal_home
@@ -255,12 +432,53 @@ def cause_hang_with_app(request):
     os.environ.pop("TT_METAL_LOGS_PATH", None)
     min_devices = app_configuration.get("min_devices", 1)
 
-    on_simulator = bool(os.environ.get("TT_METAL_SIMULATOR"))
     if on_simulator and app_configuration.get("auto_timeout", False):
         pytest.skip("Automatic hang detection cannot be exercised on a simulator")
 
     if on_simulator and min_devices > 1:
         pytest.skip(f"{app} needs {min_devices} chips, and a simulator hosts one config")
+
+    if on_simulator:
+        fail_if_cards_are_visible()
+
+    attached_configuration = os.environ.get("TT_TRIAGE_TEST_ATTACH_TO_RUNNING_APP")
+    if on_simulator and attached_configuration:
+        # Attach to a hang app started by hand instead of starting one, which saves an app start and a simulator boot
+        # on every pytest run. The variable names the configuration the app was started for; the others skip.
+        if attached_configuration not in SIMULATOR_CONFIGURATION_IDS:
+            pytest.fail(
+                f"TT_TRIAGE_TEST_ATTACH_TO_RUNNING_APP={attached_configuration!r} names no simulator configuration; "
+                f"use one of {', '.join(SIMULATOR_CONFIGURATION_IDS)}",
+                pytrace=False,
+            )
+        if app_configuration.get("id") != attached_configuration:
+            pytest.skip(f"The running hang app was started for {attached_configuration}")
+        # Left to find a server itself, tt-exalens attaches to any one it finds alone, which need not be this app's.
+        server_directory = os.environ.get("TT_TRIAGE_TEST_SIMULATION_SERVER", "")
+        problem = simulation_server_problem(server_directory)
+        if problem is not None:
+            pytest.fail(
+                f"No simulation server is serving in TT_TRIAGE_TEST_SIMULATION_SERVER={server_directory!r} "
+                f"({problem}). Set it to the directory in the running app's 'Simulation host serving sockets in "
+                "<directory>' log line.",
+                pytrace=False,
+            )
+        fail_unless_only_simulation_server(server_directory)
+        expected_results = app_configuration.get("expected_results", {})
+        # Attach once, so that a missing app fails here: retrying would attach as soon as an app's server comes up,
+        # while its Tensix tile is still held in reset. Then wait for the hang as for an app the fixture starts.
+        try:
+            context = init_ttexalens(simulation_directory=server_directory)
+        except Exception as error:
+            raise RuntimeError(
+                f"Could not attach to the simulation server in {server_directory}; check that it is the {app} started "
+                "for this configuration, and that the app has printed its launch line"
+            ) from error
+        request.cls.exalens_context = wait_for_simulated_hang(app, expected_results, context=context)
+        request.cls.app_configuration = app_configuration
+        request.cls.expected_results = expected_results
+        yield
+        return
 
     if not on_simulator:
         request.cls.exalens_context = init_ttexalens()
@@ -274,18 +492,68 @@ def cause_hang_with_app(request):
         cmd = [os.path.join(metal_home, "build", app)]
     # Pull TT_METAL_LIGHTWEIGHT_KERNEL_ASSERTS out of the outside env, so only configurations that set it get it.
     env = {key: value for key, value in os.environ.items() if key != "TT_METAL_LIGHTWEIGHT_KERNEL_ASSERTS"}
-    proc = subprocess.Popen(
-        cmd + args,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        env={**env, **app_configuration.get("env", {})},
-    )
+    if on_simulator:
+        # Serving the simulated chip over sockets has been opt-in since #60565, and wait_for_simulated_hang attaches
+        # to that server. It also turns on -g for the kernels on a simulator, which the callstack tests need.
+        env["TT_METAL_SIMULATOR_SERVE_OVER_SOCKETS"] = "1"
+        fail_unless_only_simulation_server(None)
 
-    output = AppOutput(proc, "Device timeout detected as expected.")
+    # While a simulator app runs, take SIGINT, SIGTERM and SIGHUP, unless someone else handles them, and raise a
+    # KeyboardInterrupt for them, so that the cleanup below stops the app. In its own session the app gets none of the
+    # signals sent to pytest's process group, and SIGTERM and SIGHUP would kill pytest without stopping it, leaving it,
+    # or the simulator job it started, running. Hold the signals while the app starts and during the cleanup, which an
+    # interrupt would cut short, and raise one that came meanwhile afterwards. Otherwise raise one per
+    # INTERRUPT_REPEAT_SECONDS: `timeout` sends each signal to pytest and to its group, and passes a terminal's Ctrl-C
+    # on to both again, and a second KeyboardInterrupt on its way to the cleanup could cut it short. A signal that comes
+    # later raises another, in case triage swallowed the first; shouldstop ends the session after the current test even
+    # if every one is swallowed.
+    taken_signals = {
+        signum: default for signum, default in INTERRUPT_SIGNALS if on_simulator and signal.getsignal(signum) is default
+    }
+    interrupted = False
+    interrupt_raised_at = None
+    holding_interrupts = True
+
+    def take_interrupt(signum, frame):
+        nonlocal interrupted, interrupt_raised_at
+        interrupted = True
+        request.session.shouldstop = f"received {signal.Signals(signum).name}"
+        if holding_interrupts:
+            return
+        now = time.monotonic()
+        if interrupt_raised_at is None or now - interrupt_raised_at >= INTERRUPT_REPEAT_SECONDS:
+            interrupt_raised_at = now
+            raise KeyboardInterrupt
+
+    proc = None
+    output = None
+    tests_finished = False
     try:
+        for signum in taken_signals:
+            signal.signal(signum, take_interrupt)
+        proc = subprocess.Popen(
+            cmd + args,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env={**env, **app_configuration.get("env", {})},
+            # On a simulator the app needs exactly one SIGINT, which the finally below sends unless the app has taken a
+            # signal already, to tear down and release the simulator: a second one kills it before it does. In a
+            # session of its own, a Ctrl-C reaches only pytest.
+            start_new_session=on_simulator,
+        )
+        output = AppOutput(
+            proc,
+            SIMULATOR_LAUNCH_MARKER if on_simulator else "Device timeout detected as expected.",
+            (SIMULATOR_SIGNAL_TAKEN, SIMULATOR_SIGNAL_LINE, SIMULATOR_TEARDOWN_FINISHED) if on_simulator else (),
+        )
+        holding_interrupts = False
+        if interrupted:
+            interrupt_raised_at = time.monotonic()
+            raise KeyboardInterrupt
+
         expected_results = app_configuration.get("expected_results", {})
         if on_simulator:
-            request.cls.exalens_context = wait_for_simulated_hang(proc, output, app, expected_results)
+            request.cls.exalens_context = wait_for_simulated_hang(app, expected_results, proc, output)
         else:
             auto_timeout = app_configuration.get("auto_timeout", False)
             # auto_timeout apps print a line once they detect their own hang and then stay alive; expect_running ones
@@ -319,15 +587,69 @@ def cause_hang_with_app(request):
         request.cls.expected_results = expected_results
 
         yield
+        tests_finished = True
     finally:
-        # Clean up the hung application
-        proc.send_signal(signal.SIGINT)
+        holding_interrupts = True
+        app_label = f"{app} ({app_configuration.get('id')})"
+        problem = None
         try:
-            proc.wait(timeout=APP_SHUTDOWN_TIMEOUT_SECONDS)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
-        output.print()
+            if proc is not None:
+                # Clean up the hung application. On a simulator, an app whose output shows that it has taken a signal,
+                # for example from a `pkill -INT -f triage` that matched pytest too, is tearing down already and needs
+                # no SIGINT: after a SIGINT, a second one would kill it before it releases the simulator. Send the
+                # SIGINT even if the check is cut short, as a pytest-timeout alarm would.
+                killed = False
+                sent_sigint = True
+                try:
+                    if on_simulator and output is not None:
+                        sent_sigint = not output.wait_for_line(SIMULATOR_SIGNAL_LINE, APP_SIGNAL_CHECK_SECONDS)
+                finally:
+                    if sent_sigint:
+                        proc.send_signal(signal.SIGINT)
+                try:
+                    proc.wait(timeout=APP_SHUTDOWN_TIMEOUT_SECONDS)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                    killed = True
+                if on_simulator:
+                    problem = simulator_release_problem(app_label, proc, output, killed, sent_sigint)
+        finally:
+            # SIGINT last, so that no KeyboardInterrupt cuts this short; the app is gone, so SIGTERM and SIGHUP can now
+            # kill pytest without leaving it behind.
+            for signum, default in reversed(taken_signals.items()):
+                signal.signal(signum, default)
+        # pytest drops what a setup or teardown printed when an interrupt ends it, so then show past its capture what
+        # may need doing about the simulator.
+        with past_capture(request) if interrupted and problem is not None else contextlib.nullcontext():
+            if problem is not None:
+                print(f"\n{problem}")
+            if output is not None:
+                output.print()
+        if interrupted and interrupt_raised_at is None:
+            raise KeyboardInterrupt
+        if problem is not None and not interrupted:
+            # Stop the session after the current test: another app would wait for a simulator this one's job may still
+            # hold.
+            request.session.shouldfail = f"{app_label} may have left its simulator job running"
+            if tests_finished:
+                # pytest finalizes the fixture as the configuration's last test tears down or, when another
+                # configuration follows, as that configuration's first test sets up, which this then fails. A failed
+                # setup keeps its own error, with the problem in its output.
+                pytest.fail(problem, pytrace=False)
+
+
+def simulator_configuration(config_id: str, app: str, env: dict[str, str], expected_results: dict):
+    """A hang configuration only a simulator runs. In slow dispatch a simulator waits for the cores with no operation
+    timeout, so the app blocks for good on its hang. When the fixture starts the app, it reads the device only after the
+    app's launch line, and hands it to the tests once the cores halt. It does not use the timeout field on a simulator.
+    """
+    SIMULATOR_CONFIGURATION_IDS.append(config_id)
+    return pytest.param(
+        (app, [], {"id": config_id, "env": env, "expected_results": expected_results}, None),
+        id=config_id,
+        marks=SIMULATOR_ONLY,
+    )
 
 
 @pytest.mark.parametrize(
@@ -393,6 +715,33 @@ def cause_hang_with_app(request):
                 "expected_results": HANG_APP_EXPECTED_RESULTS[HANG_APP_TTNN_ADD_INTEGERS],
             },
             60,
+        ),
+        # The auto_timeout configurations above skip on a simulator. These three run there instead, in slow dispatch,
+        # the one mode the Quasar 1x3 emulator can run, since it has no dispatch cores.
+        # add_2_integers_hang, which blocks in Finish.
+        simulator_configuration(
+            "sim_add2_slow",
+            HANG_APP_ADD_2_INTEGERS,
+            {"TT_METAL_SLOW_DISPATCH_MODE": "1"},
+            HANG_APP_EXPECTED_RESULTS[HANG_APP_ADD_2_INTEGERS],
+        ),
+        # add_2_integers_hang with lightweight asserts on, which silicon runs in fast dispatch.
+        simulator_configuration(
+            "sim_add2_slow_lwassert",
+            HANG_APP_ADD_2_INTEGERS,
+            {
+                "TT_METAL_SLOW_DISPATCH_MODE": "1",
+                "TT_METAL_LIGHTWEIGHT_KERNEL_ASSERTS": "1",
+                "TT_METAL_WATCHER_DISABLE_ASSERT": "1",
+            },
+            HANG_APP_EXPECTED_RESULTS[HANG_APP_ADD_2_INTEGERS_LIGHTWEIGHT_ASSERT],
+        ),
+        # ttnn_add_integers_hang, which blocks in its read-back of the result.
+        simulator_configuration(
+            "sim_ttnn_slow",
+            HANG_APP_TTNN_ADD_INTEGERS,
+            {"TT_METAL_SLOW_DISPATCH_MODE": "1"},
+            HANG_APP_EXPECTED_RESULTS[HANG_APP_TTNN_ADD_INTEGERS],
         ),
     ],
     indirect=True,
@@ -580,6 +929,24 @@ class TestTriage:
         assert (
             len(non_state_failures) == 0
         ), f"Check NOC status check failed with {len(non_state_failures)} failures: {non_state_failures}"
+
+    def test_check_noc_responses(self):
+        result = self.run_triage_script("check_noc_responses.py")
+        # A tile has a row only if its requests and responses differ while its NoC is idle.
+        assert not result, f"Unbalanced NoC requests: {[(str(row.location), row.result) for row in result]}"
+
+    def test_check_pcie_health(self):
+        result = self.run_triage_script("check_pcie_health.py")
+        if result is None and os.environ.get("TT_METAL_SIMULATOR"):
+            pytest.skip("A simulated device has no PCI address")
+        assert result, "Expected a row for every device on PCIe"
+        for row in result:
+            pcie = row.result
+            assert re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-9a-f]", pcie.pci_bdf), pcie.pci_bdf
+            assert pcie.link_speed and pcie.max_speed, f"No link speed for {pcie.pci_bdf}"
+            assert (
+                pcie.link_width and pcie.max_width and pcie.link_width <= pcie.max_width
+            ), f"Bad link width for {pcie.pci_bdf}: {pcie.link_width} of {pcie.max_width}"
 
     def test_dump_circular_buffers(self):
         result = self.run_triage_script("dump_circular_buffers.py")
