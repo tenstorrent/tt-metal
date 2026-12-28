@@ -1293,7 +1293,7 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
         q_units_cap,
         num_q_passes,
         resident_slots);
-    log_debug(
+    log_info(
         tt::LogOp,
         "SparseRingSDPA: {} Q blocks per core at most, {} pass(es) of at most {}, {} K/V pages, pair steps {} "
         "({} of {} B of L1 for CBs)",
