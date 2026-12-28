@@ -1,6 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
+"""The standard ``models.common.sampling`` stack (``SamplingGenerator`` over ``TTSampling``) on the vocab-sharded
+LM-head logits, built to run inside the caller's own trace capture.
+
+``sample`` records the top-k, all-gather, top-p and draw ops without the generator's internal trace, into a
+preallocated token tensor.  Per-slot parameters and request seeds are host writes into persistent device tensors,
+so they take effect on the next replay.
+"""
+
+from __future__ import annotations
 
 from types import SimpleNamespace
 

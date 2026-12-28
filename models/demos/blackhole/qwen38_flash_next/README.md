@@ -5,9 +5,10 @@ devices as one 1x4 mesh. Routed experts run in BF4, dense weights in BF8, and th
 checkpoint and is read by the host. The port is by Samuel Jett ([sjettTT](https://github.com/sjettTT)); see
 [PROVENANCE.md](PROVENANCE.md). It runs on tt-metal main and calls only public operations.
 
-Validated configuration: one request at a time with a 32,768-token allocation (32,704 usable tokens), served with
-`--mtp 4` MTP drafting. The standalone server also has image input and concurrent lanes; their coverage is separate.
-vLLM serving comes in a follow-up PR.
+Validated configurations: the standalone server on four devices, one request at a time with a 32,768-token
+allocation (32,704 usable tokens), served with `--mtp 4` MTP drafting; and the TP=8 model on one 8-chip Blackhole
+group (`MESH_DEVICE=P150x8`) through `demo/text_demo.py` (batch 1 and 8 lanes, with and without MTP) and the vLLM
+adapter. The standalone server also has image input and concurrent lanes; their coverage is separate.
 
 ## Hardware
 
@@ -98,6 +99,31 @@ QWEN38_CHECKPOINT="$CHECKPOINT" python_env/bin/python -m pytest models/demos/bla
 and the device tests (`*_device.py`, `*_tp.py`). `tests/test_gdn_public_device.py` checks the public GDN dispatch
 against an independent recurrence; set `QWEN38_FUSED_DEVICE_TEST=1` on the held mesh.
 [docs/TESTING.md](docs/TESTING.md) covers the acceptance gate and the reference corpus.
+
+### TP=8 demo and vLLM serving
+
+The model runs at TP=4 (default) or TP=8 (`MESH_DEVICE=P150x8`; the tensor-parallel size comes from `tp.py`). Fused
+kernels not yet proven at TP=8 fall back to the composed ops automatically; `QWEN38_FUSED_OFF=<names>` switches any
+fused kernel off at either size. Long prefill is 20-35% faster with the optional upstream `moe_compute` packed
+routing (PR #60469); without it each layer routes in 128-row blocks.
+
+```bash
+export MESH_DEVICE=P150x8 TT_METAL_TRACE_ALLOC_TRACKING=1 HF_MODEL="$CHECKPOINT" TT_CACHE_PATH="$CACHE_ROOT" \
+  QWEN38_VLLM_ALLOW_BF4_CONVERSION=1
+DEMO=models/demos/blackhole/qwen38_flash_next/demo/text_demo.py
+python_env/bin/python -m pytest $DEMO -v -s -k "traced_128 and not traced_128k"   # batch 1, 128 tokens
+python_env/bin/python -m pytest $DEMO -v -s -k "traced_32k"                       # 32k prompt
+python_env/bin/python -m pytest $DEMO -v -s -k "batched_128_b8 and not mtp"       # 8 lanes
+python_env/bin/python -m pytest $DEMO -v -s -k "batched_128_b8_mtp3"              # 8 lanes, MTP 3 drafts
+```
+
+Other cases: `determinism_128` (two identical runs must match), `batched_1k_b8` (8 lanes, 1k prompt) and `chat_mtp3`
+(chat prompts with MTP 3 drafts).
+
+`tests/test_vllm_batch_contract_device.py` drives the vLLM adapter (`tools/qwen38_vllm.py`) the way vllm-tt-plugin does
+(run `-k ref_b1` first). Plain serving works with vLLM 0.34 and vllm-tt-plugin main; MTP serving
+(`tools/qwen38_vllm_mtp.py`) needs the vllm-tt-plugin branch `atupe/qwen38-glx-mtp` (vLLM 0.30), because it uses
+`spec_decode.FusedReadout`.
 
 `tools/benchmark.py` scores and times GSM8K through a live OpenAI endpoint (the official 1,319-item test file at
 revision `3101c7d5072418e28b9008a6636bde82a006892c`, hash-checked; `--limit 64` takes its first 64 items).

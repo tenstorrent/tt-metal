@@ -259,8 +259,69 @@ def test_driver_runs_the_long_chunks_ahead_of_the_32_row_chunks_and_the_tail(dri
     )
 
 
+@pytest.mark.parametrize(
+    ("count", "passes"),
+    (
+        (127, [(128, 127)]),  # one padded 128-row chunk, not three 32-row chunks and a padded one
+        (129, [(128, 128), (32, 1)]),
+        (255, [(128, 128), (128, 127)]),  # the legacy plan runs one 128-row chunk and then 32-row chunks
+        (300, [(128, 128), (128, 128), (32, 32), (32, 12)]),
+        (600, [(128, 128)] * 4 + [(128, 88)]),
+    ),
+)
+def test_cost_plan_covers_the_rows_by_the_cheapest_passes_and_pads_the_last_one(driver, count, passes) -> None:
+    """The cost-based plan (the driver's default): the passes ``plan_cover`` chooses, a 128-row chunk padded where that is
+    cheaper than 32-row chunks; the pad inputs are written once for each padded pass."""
+
+    pads, tails = driver.model.pads, driver.model.tails = [], []
+    driver.model.write_chunk_pad = lambda chunk_state, real_rows: pads.append((chunk_state.rows, real_rows))
+
+    def finish_prefill(state, chunk_state, prefilled, *, rope_shift=0, tail=None):
+        driver.log.append(("finish", chunk_state.rows, prefilled))
+        tails.append(tail)
+
+    driver.model.finish_prefill = finish_prefill
+    prefill = driver_module.Qwen38ChunkPrefill(
+        driver.model,
+        "mesh",
+        "state",
+        SHORT,
+        TRACE_ID,
+        forced_step=lambda token, context: prefill_next_context(context, token),
+        long_chunk_state=LONG,
+        long_chunk_trace_id=LONG_TRACE_ID,
+        plan="cost",
+    )
+    driver.log.clear()
+    tokens = [1000 + index for index in range(count)]
+    result = prefill.run(tokens, start_position=0, ple_context=None)
+    assert result.position == count and result.timing.plan == "cost"
+    chosen = [
+        (spec.rows, spec.real) for spec in driver_module.plan_cover(count, position=0, context=4096, long_chunks=True)
+    ]
+    assert chosen == passes
+    prepared = [entry for entry in driver.log if entry[0] == "prepare"]
+    assert [
+        (entry[1], len([t for t in entry[2] if t != driver_module.CHUNK_PAD_TOKEN_ID])) for entry in prepared
+    ] == passes
+    replays = [entry[1] for entry in driver.log if entry[0] == "replay"]
+    assert replays == [LONG_TRACE_ID if rows == 128 else TRACE_ID for rows, _ in passes]
+    written = [token for entry in prepared for token in entry[2]]
+    assert written[:count] == tokens and all(token == driver_module.CHUNK_PAD_TOKEN_ID for token in written[count:])
+    # a padded 128-row pass writes its pad inputs; a padded 32-row one its accept scalar
+    expected_pads = [(rows, real) for rows, real in passes if rows == 128 and real < 128]
+    assert pads == expected_pads
+    # the hand-off reads the carries of a padded 128-row last pass through ``tail`` = (its chunk state, its real rows)
+    last_rows, last_real = passes[-1]
+    assert tails == [(LONG, last_real) if last_rows == 128 and last_real < 128 else None]
+    expected_accepts = [("accepted", rows, real - 1) for rows, real in passes if rows == 32 and real < 32]
+    assert [entry for entry in driver.log if entry[0] == "accepted"] == expected_accepts
+
+
 def test_driver_without_the_long_trace_runs_32_row_chunks_only_and_rejects_bad_pairs(expect_error, driver) -> None:
-    short = driver_module.Qwen38ChunkPrefill(driver.model, "mesh", "state", SHORT, TRACE_ID, forced_step=lambda t, c: c)
+    short = driver_module.Qwen38ChunkPrefill(
+        driver.model, "mesh", "state", SHORT, TRACE_ID, forced_step=lambda t, c: c, plan="legacy"
+    )
     result = short.run(list(range(300)), start_position=0, ple_context=None)
     assert result.timing.long_chunks == 0 and result.timing.chunks == 10 and result.timing.tail_rows == 12
     assert [e[1] for e in driver.log if e[0] == "replay"] == [TRACE_ID] * 10

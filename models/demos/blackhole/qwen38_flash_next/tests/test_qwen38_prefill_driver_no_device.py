@@ -28,6 +28,8 @@ SHORT = SimpleNamespace(rows=CHUNK_ROWS)  # the 32-row chunk state
 @pytest.fixture
 def harness(prefill_fakes):
     prefill_fakes.model.allocated_context = ALLOCATED_CONTEXT
+    prefill_fakes.model.pads = pads = []  # ``write_chunk_pad`` (the driver's pad inputs): recorded apart from the calls
+    prefill_fakes.model.write_chunk_pad = lambda chunk_state, real_rows: pads.append((chunk_state.rows, real_rows))
     prefill_fakes.prefill = Qwen38ChunkPrefill(
         prefill_fakes.model, "mesh", "state", SHORT, TRACE_ID, forced_step=prefill_fakes.forced_step
     )
