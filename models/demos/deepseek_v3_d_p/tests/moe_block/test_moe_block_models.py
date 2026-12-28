@@ -1014,6 +1014,7 @@ def _landing_params(stages=None):
 def test_program_cache_separates_models_but_shares_layers(monkeypatch):
     from types import SimpleNamespace
 
+    from models.demos.deepseek_v3_d_p.tests.fabric_profiles import model_fabric_payload
     from models.demos.deepseek_v3_d_p.tt.moe_block import moe_block_ffn as ffn
 
     mesh = SimpleNamespace(shape=(4, 4))
@@ -1034,7 +1035,11 @@ def test_program_cache_separates_models_but_shares_layers(monkeypatch):
     def layers(name):
         return [ffn.TtMoEBlockFfn(mesh, MODELS[name].cfg, i) for i in (0, 1)]
 
-    pairs = [layers(name) for name in ("kimi_k3_1", flash.NAME)]
+    # Both use the same fabric packet size. Their expert layouts still need distinct programs.
+    names = ("kimi_k3_1", flash.NAME)
+    monkeypatch.delenv("MOE_BLOCK_SPLIT_ROWS", raising=False)
+    assert {model_fabric_payload(name) for name in names} == {7232}
+    pairs = [layers(name) for name in names]
     try:
         for width in (1, 4):
             args = (width * 2560, width)
