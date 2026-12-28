@@ -23,7 +23,8 @@
 // until a check reads them, and the last pass of each sweep point and of the run is a check too. When chips do not
 // finish a launch, every one of them is named, then the process exits with code 3 without closing the mesh.
 //
-//   TT_METAL_SLOW_DISPATCH_MODE=1 ./build/tools/diagnostics/noc_integrity/noc_integrity \
+// For example (one command):
+//   TT_METAL_SLOW_DISPATCH_MODE=1 ./build/tools/diagnostics/noc_integrity/noc_integrity
 //     --gtest_filter=NocIntegrity.FromTensixUnicast --didt-workload-iterations=20 --determinism-check-interval=5
 
 #include <gtest/gtest.h>
