@@ -4,6 +4,7 @@
 import hashlib
 import json
 import os
+from pathlib import Path
 
 import pytest
 
@@ -78,6 +79,9 @@ def test_checkpoint_cache_identity(tmp_path, name, monkeypatch, expect_error):
     case = get_case(name)
     adapter = get_adapter(name)
     monkeypatch.delenv("PREFILL_TTNN_CACHE", raising=False)
+    default = Path(adapter.ttnn_cache_default) / case.CACHE_DIR if adapter.ttnn_cache_default else None
+    assert adapter.weight_cache_path((4, 4)) == default
+    monkeypatch.setenv("PREFILL_TTNN_CACHE", "")
     assert adapter.weight_cache_path((4, 4)) is None
     monkeypatch.setenv("PREFILL_TTNN_CACHE", str(tmp_path))
     monkeypatch.setattr("models.common.utility_functions.is_blackhole", lambda: True)
@@ -98,10 +102,10 @@ def test_checkpoint_cache_identity(tmp_path, name, monkeypatch, expect_error):
         case.claim_cache(a, cache, "blackhole")
     tensor.unlink()
     tensor.parent.rmdir()
-    case.claim_cache(a, cache, "blackhole")
+    assert case.claim_cache(a, cache, "blackhole") == cache
     tensor.parent.mkdir()
     tensor.touch()
-    case.claim_cache(a, cache, "blackhole")
+    assert case.claim_cache(a, cache, "blackhole") == cache
     marker = cache / "identity.json"
     identity = marker.read_bytes()
 

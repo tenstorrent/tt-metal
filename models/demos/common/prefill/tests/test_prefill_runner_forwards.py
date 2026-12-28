@@ -1006,7 +1006,7 @@ def test_worker_output(model, field, monkeypatch, capsys, expect_error):
     extents = {case.STAGE.slots - 1: 1}
     if field is None:
         extents[0] = 2561  # A full chunk and a one-token continuation beside the last user slot.
-    state, slots, verify = case.worker_probe(monkeypatch, field, extents)
+    state, slots, seen, expected, messages = case.worker_probe(monkeypatch, field, extents)
     error = expect_error(RuntimeError, "are not finite") if field else nullcontext()
     with np.errstate(over="ignore"), error:
         get_adapter(model).check_output_finite(
@@ -1022,4 +1022,18 @@ def test_worker_output(model, field, monkeypatch, capsys, expect_error):
     out = capsys.readouterr().out
     assert f"[pp rank 1] {output_check.VERDICT} {'FAIL' if field else 'ok'}" in out
     assert f"slots={dict(sorted(extents.items()))} " in out
-    verify(out)
+    assert seen == expected
+    for message in messages:
+        assert message in out
+
+
+def test_output_extents(expect_error):
+    from models.demos.deepseek_v3_d_p.tt.runners.output_check import validated_extents
+
+    extents = {15: 51_200}
+    # Models without resident-prefix tracking and a shorter replacement of the same slot.
+    assert validated_extents(object(), extents) == extents
+    assert validated_extents(SimpleNamespace(live_prefixes={15: 1}), extents) == extents
+    for live in ({}, {15: 0}, {15: 51_201}, {14: 50_000}, {15: 50_000, 16: 1}):
+        with expect_error(ValueError, "live prefixes"):
+            validated_extents(SimpleNamespace(live_prefixes=live), extents)

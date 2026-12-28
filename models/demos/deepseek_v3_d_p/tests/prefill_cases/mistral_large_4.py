@@ -4,7 +4,6 @@
 """Shared Mistral Large 4 stage geometry and synthetic weights."""
 
 import math
-from dataclasses import replace
 from functools import partial
 
 import torch
@@ -39,10 +38,16 @@ def stage_params(first: int = 0, count: int = 35, **overrides) -> PrefillRunPara
     return STAGE.params(0, **(fields | overrides))
 
 
-def check_stage(adapter, hf, params, expect_error):
+RUNTIME_MOE_IMPL = None
+
+
+def stage_slots(adapter, hf, params):
     adapter.check_binding(params, hf)
-    with expect_error(ValueError, "runs on 4x4 tray-half stages"):
-        adapter.check_binding(replace(params, sp_axis=1, tp_axis=0), hf)
+    return params.num_users
+
+
+def invalid_stage_params(params):
+    yield dict(sp_axis=1, tp_axis=0), "runs on 4x4 tray-half stages"
 
 
 def stage_cache_layout(adapter, hf, p, state):
@@ -51,7 +56,7 @@ def stage_cache_layout(adapter, hf, p, state):
     start, end = p.first_layer_idx, p.first_layer_idx + p.num_layers
     kv = p.num_users * p.num_layers
     index = p.num_users * (full_indexer_rank(hf, end) - full_indexer_rank(hf, start))
-    return kv, index, (kv * 704 + index * 4 * 1088 // 32) * (p.max_seq_len // 16 // 8)
+    return kv, index, (kv * 704 + index * 4 * 1088 // 32) * (p.max_seq_len // 16 // 8), (), (), []
 
 
 def build_runtime(adapter, params, monkeypatch):
@@ -59,10 +64,12 @@ def build_runtime(adapter, params, monkeypatch):
     from models.demos.deepseek_v3_d_p.tt.runners.adapters.mla import MLAPrefillAdapter
     from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
 
-    monkeypatch.setattr(TtPrefillRuntime, "_build_model", lambda self, state: None)
-    return MLAPrefillAdapter.build_runtime(
+    calls = []
+    monkeypatch.setattr(TtPrefillRuntime, "_build_model", lambda self, state: calls.append(self.config.first_layer_idx))
+    rt = MLAPrefillAdapter.build_runtime(
         adapter, mesh_device=object(), hf_config=adapter.load_hf_config(), params=params
     )
+    return rt, calls, [params.first_layer_idx]
 
 
 ML4_FABRIC_PAYLOAD = moe_block_fabric_payload_size(
@@ -203,6 +210,7 @@ def claim_cache(source, directory, arch):
 
     mesh = SimpleNamespace(shape=MESH_SHAPE, arch=lambda: arch)
     check_cache_identity(ML4Checkpoint(source), directory, mesh, 0, initialize=True)
+    return directory
 
 
 OUTPUT_FIELDS = ("kv",)
@@ -216,17 +224,15 @@ def worker_probe(monkeypatch, field, extents):
 
     kv = SimpleNamespace(storage=SimpleNamespace(shape=(6 * STAGE.slots,)))
 
+    seen = []
+
     def count(cache, mesh, *, layer, num_layers, **kwargs):
-        assert cache is kv and (layer, num_layers) == (5, 6)
-        assert kwargs["slot_extents"] == extents
+        seen.append((cache is kv, layer, num_layers, kwargs["slot_extents"]))
         return int(field is not None), sum(extents.values())
 
     monkeypatch.setattr(output_check, "count_nonfinite_rows", count)
 
-    def verify(out):
-        assert "cache_layer=5" in out
-
-    return SimpleNamespace(kvpe=kv), STAGE.slots, verify
+    return SimpleNamespace(kvpe=kv), STAGE.slots, seen, [(True, 5, 6, extents)], ["cache_layer=5"]
 
 
 def reference_cases():
@@ -278,3 +284,9 @@ def trace_cases():
     yield STAGE.device_case(
         [], id="F4", marks=(pytest.mark.skip(reason="The Mistral Large 4 manifest serves F1 only"),)
     )
+
+
+def completion_runtime():
+    from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
+
+    return TtPrefillRuntime

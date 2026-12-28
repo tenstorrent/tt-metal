@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -68,8 +69,14 @@ def test_two_stage_profile(model, monkeypatch, expect_error):
             params = spec.params(rank, width)
             assert params.mesh_shape == (4, 4) and params.num_users == spec.slots
             assert params.use_trace and params.chunk_size == 2560 and params.max_seq_len == 1_064_960
-            case.check_stage(adapter, adapter.load_hf_config(), params, expect_error)
-            rt = case.build_runtime(adapter, params, monkeypatch)
+            hf = adapter.load_hf_config()
+            eager = replace(params, use_trace=False)
+            assert case.stage_slots(adapter, hf, params) == case.stage_slots(adapter, hf, eager)
+            for changes, reason in case.invalid_stage_params(params):
+                with expect_error(ValueError, reason):
+                    case.stage_slots(adapter, hf, replace(eager, **changes))
+            rt, calls, expected = case.build_runtime(adapter, params, monkeypatch)
+            assert calls == expected
             c = rt.config
             assert c.topology == (ttnn.Topology.Linear, ttnn.Topology.Ring) and c.forward_chunks == width
             assert c.tp_shard_kv and not c.build_missing_cache
@@ -77,7 +84,7 @@ def test_two_stage_profile(model, monkeypatch, expect_error):
             assert c.routed_expert_activations_dtype == c.shared_expert_weights_dtype == ttnn.bfloat8_b
             assert c.sparse_kv_cache_format == adapter.default_sparse_kv_cache_format
             assert c.gate_fallback_mode.name == spec.gate
-            assert adapter.moe_impl == "block"
+            assert adapter.moe_impl == "block" and c.moe_impl == case.RUNTIME_MOE_IMPL
 
 
 def test_serving_inventory(monkeypatch, expect_error):

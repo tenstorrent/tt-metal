@@ -11,6 +11,7 @@ import torch
 from safetensors import safe_open
 
 from models.demos.common.prefill.runners.kv_decode import decode_bfp8_chunk, decode_scaled_fp8_kv_rows
+from models.demos.common.prefill.runners.kv_error_bars import HalfBar, HalfErrors
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import kda_chunk_n_tokens
 
 from .kv_layout import BFP8_TILE_BYTES, CONFIGS, KINDS, KV_PITCH, RECORD, KvLayout
@@ -92,8 +93,9 @@ class FlashStateChecks:
     """Collect the full prefix and its terminal recurrent snapshots for the producer verdict."""
 
     path = "Flash state limits"
-    pcc_min = 0.99
-    nrmse_max = 0.10
+    # These fields use the same inclusive PCC and NRMSE gates as MLA. The values
+    # are FP32 on the full live prefix. Preserve an exact match for identical constant state.
+    bar = HalfBar(pcc_min=0.99, nrmse_max=0.10)
 
     def __init__(self):
         self.failures = []
@@ -107,7 +109,7 @@ class FlashStateChecks:
         if key in fields:
             raise ValueError(f"Duplicate Flash measurement for slot {slot} L{layer} {key}")
         fields[key] = {"pcc": pcc, "nrmse": error}
-        if not pcc >= self.pcc_min or not error <= self.nrmse_max:
+        if self.bar.breaches(HalfErrors(pcc, error)):
             self.failures.append(f"slot {slot} L{layer} {key} PCC={pcc:.7f} NRMSE={error:.7f}")
 
     @property
@@ -123,7 +125,7 @@ class FlashStateChecks:
             "window": list(self.window),
             "layers": self.layers_checked,
             "lengths": self.lengths,
-            "limits": {"pcc_min": self.pcc_min, "nrmse_max": self.nrmse_max},
+            "limits": vars(self.bar),
             "failures": list(self.failures),
             "measured": self.measured,
         }
@@ -223,9 +225,6 @@ def check_worker_output(rank, state, mesh_device, slot_extents):
         raise ValueError("Flash table and user slot counts differ")
     ids = {(m, c): u for m, c, u in _build_device_map(mesh_device, tuple(mesh_device.shape))}
     validation_layers(ids, rank, 2)
-    ends = state.live_prefixes
-    if ends.keys() != slot_extents.keys() or any(not 0 < end <= slot_extents[s] for s, end in ends.items()):
-        raise ValueError("Flash live prefixes disagree with served slot extents")
     read = partial(_read_chunks, table, ids)
     counts = count_worker_output(state, slot_extents, read)
     for name, (bad, total) in counts.items():

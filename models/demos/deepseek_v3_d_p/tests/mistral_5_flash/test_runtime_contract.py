@@ -10,10 +10,13 @@ import pytest
 
 import ttnn
 from models.demos.common.prefill.adapter import get_adapter
-from models.demos.common.prefill.prefill_chunk import EMPTY_CHUNK, PrefillChunk, forward_metadata_words
-from models.demos.common.prefill.tests.producer_inputs import mixed_continuation
-from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_5_flash import CONFIG, STAGE, build_runtime
-from models.demos.deepseek_v3_d_p.tt.mistral_5_flash import runtime
+from models.demos.common.prefill.prefill_chunk import EMPTY_CHUNK, PrefillChunk
+from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_5_flash import (
+    CONFIG,
+    STAGE,
+    build_runtime,
+    completion_layer,
+)
 from models.demos.deepseek_v3_d_p.tt.runners.kv_caches import HybridKvCaches
 
 
@@ -57,7 +60,7 @@ def build(adapter, monkeypatch):
     monkeypatch.setattr(ttnn, "get_fabric_config", lambda _: ttnn.FabricConfig.FABRIC_2D_TORUS_X)
 
     def make(width, *, trace=False):
-        return build_runtime(adapter, STAGE.params(0, width, num_users=16, use_trace=trace), monkeypatch)
+        return build_runtime(adapter, STAGE.params(0, width, num_users=16, use_trace=trace), monkeypatch)[0]
 
     return make
 
@@ -72,7 +75,10 @@ def test_rejects_unwrapped_fabric(build, width, monkeypatch, expect_error):
 @pytest.mark.parametrize("width", [1, 4])
 def test_rejects_unbound_replay(build, expect_error, width):
     rt = build(width, trace=True)
-    rt._state = state = HybridKvCaches(None, None)
+    rt._bind_cache(HybridKvCaches(None, None))
+    assert rt._compiled_cache() is None
+    state = HybridKvCaches(None, None)
+    rt._bind_cache(state)
     rt.compiled = rt._trace_captured = True
     rt._trace_d2h_service = object()
     chunks = [PrefillChunk(1, 0, 31)] + [EMPTY_CHUNK] * (width - 1)
@@ -84,150 +90,23 @@ def test_rejects_unbound_replay(build, expect_error, width):
         rt.prefill_forward(None, state, chunks)
     with expect_error(ValueError, "Forward width"):
         rt.prefill_forward(None, state, chunks[:-1], metadata_msg=object())
-    assert not state.live_prefixes
+    assert not rt.live_prefixes and not hasattr(state, "live_prefixes")
 
 
 @pytest.mark.parametrize("width", [1, 4])
-def test_eager_ack_records(build, width, monkeypatch, expect_error):
+def test_rejects_unowned_slots_and_ambiguous_completion(build, width, expect_error):
     rt = build(width)
-    rt._state = state = HybridKvCaches(None, None)
+    state = HybridKvCaches(None, None)
+    log = SimpleNamespace(events=[])
+    rt.model = completion_layer(rt, state, log)
     rt.compiled = True
-    chunks = (mixed_continuation(2560) + [EMPTY_CHUNK])[:width]
-    events = []
-
-    def forward(x, state, *, chunks, prefix_lengths, on_write, **kwargs):
-        next_lengths = rt.model.stage.validate_forward(chunks, prefix_lengths=prefix_lengths)
-        for lane, chunk in enumerate(chunks):
-            if not chunk.is_empty:
-                events.append(("write", lane))
-                on_write(3, lane, chunk)
-        return x, next_lengths
-
-    rt.model.forward = forward
-    service = object()
-    monkeypatch.setattr(ttnn, "synchronize_device", lambda _: events.append("sync"))
-    rt.set_layer_completion_sink(SimpleNamespace(layers_completed=lambda *args: events.append(args)))
+    rt.set_layer_completion_sink(object())
     with expect_error(ValueError, "completion transport"):
-        rt.prefill_forward(None, state, chunks, d2h_service=service)
+        rt.prefill_forward(None, state, [PrefillChunk(1, 0, 31)] + [EMPTY_CHUNK] * (width - 1), d2h_service=object())
     with expect_error(ValueError, "Unowned slot"):
         rt.prefill_forward(None, state, [PrefillChunk(1, 32, 64)] + [EMPTY_CHUNK] * (width - 1))
-    assert not events and not state.live_prefixes
-    rt.prefill_forward(None, state, chunks)
-    live = [c for c in chunks if not c.is_empty]
-    assert events == [
-        event
-        for i, c in enumerate(live)
-        for event in (("write", i), "sync", (3, 4, c.slot_id, c.actual_start, c.actual_end))
-    ]
-    assert state.live_prefixes == {c.slot_id: c.actual_end for c in live}
-
-    events.clear()
-    rt.set_layer_completion_sink(None)
-    monkeypatch.setattr(rt, "_ensure_packed_ack_records", lambda: None)
-    monkeypatch.setattr(rt, "_write_packed_ack_records", lambda batch: setattr(rt, "_packed_ack_records", batch))
-    monkeypatch.setattr(
-        ttnn.experimental.deepseek_prefill,
-        "outbound_socket_service_sync",
-        lambda dst, metadata: events.append((dst, metadata)),
-    )
-    rt.prefill_forward(None, state, chunks, d2h_service=service, metadata_msg=chunks[0])
-    assert events == [event for i, c in enumerate(live) for event in (("write", i), (service, c))]
-
-
-@pytest.mark.parametrize("width,live", [(1, 1), (4, 1), (4, 2), (4, 3), (4, 4)])
-def test_capture_uses_same_lane_for_state_and_completion(build, monkeypatch, width, live, expect_error):
-    rt = build(width, trace=True)
-    rt._trace_input, rt._trace_metadata_msg = object(), object()
-    service = object()
-    if width == 1:
-        rt.set_d2h_ack_service(service)
-    else:
-        with expect_error(AssertionError, "AFTER compile"):
-            rt.set_d2h_ack_service(service)
-    rt._controller = SimpleNamespace(has_layer_ack=lambda: False)
-    sent = []
-    monkeypatch.setattr(runtime, "send_layer_ack", lambda **kw: sent.append((kw["d2h_service"], kw["metadata_msg"])))
-    if width == 1:
-        rt._trace_metadata = SimpleNamespace(scalars=object())
-        metadata = [rt._trace_metadata]
-        records = [rt._trace_metadata_msg]
-        padding = rt._trace_metadata_msg
-    else:
-        rt.model.packed_trace_skips_empty_positions = runtime.FlashDecoderStage.packed_trace_skips_empty_positions
-        metadata = rt._packed_metadata = [SimpleNamespace(scalars=object()) for _ in range(width)]
-        records = rt._packed_ack_records = [object() for _ in range(width)]
-        rt._packed_padding = SimpleNamespace(forward_metadata=object())
-        padding = rt._packed_padding.forward_metadata
-        assert rt._real_counts_with_empty_tail() == [1, 2, 3]
-
-    def forward(x, kv, *, chunks, prefix_lengths, device_chunks, moe_metadata, on_write, **kwargs):
-        assert x is rt._trace_input and moe_metadata is padding
-        assert device_chunks == [(meta.scalars, msg) for meta, msg in zip(metadata, records, strict=True)]
-        assert len(chunks) == width
-        if width == 1:
-            assert chunks == [PrefillChunk(0, 0, 2559)]
-        for lane, chunk in enumerate(chunks):
-            assert chunk.is_empty == (lane >= live)
-            if lane < live and on_write:
-                on_write(2, lane, chunk)
-        return x, {}
-
-    rt.model.forward = forward
-
-    def run():
-        return rt._forward_traced(None) if live == width else rt._forward_traced_packed(None, active_chunks=live)
-
-    run()
-    assert not sent
-    rt.compiled = True
-    if width == 4:
-        rt.set_d2h_ack_service(service)
-    assert run() is rt._trace_input
-    if width == 4:
-        for bad in (0, 5):
+    assert not log.events and not rt.live_prefixes
+    if width > 1:
+        for n in (0, width + 1):
             with expect_error(ValueError, "live chunks"):
-                rt._forward_traced_packed(None, active_chunks=bad)
-    assert sent == [(service, msg) for msg in records[:live]]
-
-
-def _socket_record(width, **override):
-    record = dict(
-        storage_type=lambda: ttnn.DEVICE_STORAGE_TYPE,
-        dtype=ttnn.uint32,
-        layout=ttnn.ROW_MAJOR_LAYOUT,
-        shape=(1, 1, 1, 3 if width == 1 else 14),
-        memory_config=lambda: ttnn.DRAM_MEMORY_CONFIG,
-    )
-    return SimpleNamespace(**dict(record, **override))
-
-
-@pytest.mark.parametrize(
-    "chunks",
-    [
-        [PrefillChunk(12, 2560, 2561)],
-        [PrefillChunk(15, 1047040, 1048512)],
-        [PrefillChunk(1, 0, 2560), PrefillChunk(1, 2560, 2561), EMPTY_CHUNK, EMPTY_CHUNK],
-        [PrefillChunk(0, 0, 31), PrefillChunk(1, 0, 2560), PrefillChunk(2, 0, 33), PrefillChunk(3, 0, 639)],
-        [PrefillChunk(0, 2560 * n, 2560 * (n + 1)) for n in range(4)],
-    ],
-)
-def test_moe_consumes_the_exact_socket_record(chunks, expect_error):
-    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.moe import moe_forward_kwargs
-    from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block import forward_words
-
-    width = len(chunks)
-    words = [word & 0xFFFFFFFF for word in forward_metadata_words(chunks, width)]
-    assert words == forward_words(chunks, width)
-    record = _socket_record(width)
-    assert len(words) == record.shape[-1]
-    assert moe_forward_kwargs(chunks, record) == dict(forward_chunks=width, forward_metadata=record)
-    assert moe_forward_kwargs(chunks) == dict(forward_chunks=width, chunks=chunks)
-    for incompatible in (
-        _socket_record(width, storage_type=lambda: None),
-        _socket_record(width, shape=(1, 1, 1, 1)),
-        _socket_record(width, dtype=ttnn.bfloat16),
-        _socket_record(width, layout=ttnn.TILE_LAYOUT),
-        _socket_record(width, memory_config=lambda: ttnn.L1_MEMORY_CONFIG),
-    ):
-        with expect_error(ValueError, "MoE metadata"):
-            moe_forward_kwargs(chunks, incompatible)
+                rt._forward_traced_packed(state, active_chunks=n)

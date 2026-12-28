@@ -16,7 +16,7 @@ import pytest
 import torch
 
 import ttnn
-from models.demos.common.prefill.prefill_chunk import PrefillChunk
+from models.demos.common.prefill.prefill_chunk import EMPTY_CHUNK, PrefillChunk
 from models.demos.deepseek_v3_d_p.tt.moe_block import moe_block_ffn as mbf
 
 H, IS, E, LAT = 64, 32, 32, 48  # (small dims: the fakes only read them)
@@ -445,3 +445,50 @@ def test_reject_conflicting_packed_metadata(expect_error):
     ffn = _ffn(False)
     with expect_error(ValueError, "either chunks or forward_metadata"):
         ffn(None, chunks=[(0, 0, 2560)], forward_metadata=object())
+
+
+def _socket_record(width, **override):
+    record = dict(
+        storage_type=lambda: ttnn.DEVICE_STORAGE_TYPE,
+        dtype=ttnn.uint32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        shape=(1, 1, 1, 3 if width == 1 else 14),
+        memory_config=lambda: ttnn.DRAM_MEMORY_CONFIG,
+    )
+    return SimpleNamespace(**dict(record, **override))
+
+
+@pytest.mark.parametrize("build", ["kimi_k3_1", "mistral_5_flash"])
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        [PrefillChunk(12, 2560, 2561)],
+        [PrefillChunk(15, 1047040, 1048512)],
+        [PrefillChunk(1, 0, 2560), PrefillChunk(1, 2560, 2561), EMPTY_CHUNK, EMPTY_CHUNK],
+        [PrefillChunk(0, 0, 31), PrefillChunk(1, 0, 2560), PrefillChunk(2, 0, 33), PrefillChunk(3, 0, 639)],
+        [PrefillChunk(0, 2560 * n, 2560 * (n + 1)) for n in range(4)],
+    ],
+)
+def test_moe_consumes_the_exact_socket_record(build, chunks, expect_error):
+    from models.demos.common.prefill.prefill_chunk import forward_metadata_words
+    from models.demos.deepseek_v3_d_p.tests.prefill_cases import get_case
+    from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block import forward_words
+
+    width = len(chunks)
+    words = [word & 0xFFFFFFFF for word in forward_metadata_words(chunks, width)]
+    assert words == forward_words(chunks, width)
+    record = _socket_record(width)
+    assert len(words) == record.shape[-1]
+    pack, error = get_case(build).packing_case()
+    assert pack(chunks, record) == dict(forward_chunks=width, forward_metadata=record)
+    assert pack(chunks) == dict(forward_chunks=width, chunks=chunks)
+    if error:
+        for incompatible in (
+            _socket_record(width, storage_type=lambda: None),
+            _socket_record(width, shape=(1, 1, 1, 1)),
+            _socket_record(width, dtype=ttnn.bfloat16),
+            _socket_record(width, layout=ttnn.TILE_LAYOUT),
+            _socket_record(width, memory_config=lambda: ttnn.L1_MEMORY_CONFIG),
+        ):
+            with expect_error(ValueError, error):
+                pack(chunks, incompatible)

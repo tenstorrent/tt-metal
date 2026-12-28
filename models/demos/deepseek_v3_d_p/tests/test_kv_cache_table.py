@@ -283,11 +283,18 @@ def test_two_stage_cache_footprint(mesh_device, device_params, model, width, ran
     before = usage()
     state = adapter.allocate_kv_cache(mesh_device=mesh_device, hf_config=hf, params=p)
     allocated = usage() - before
-    kv_batch, idx_batch, estimate = case.stage_cache_layout(adapter, hf, p, state)
+    kv_batch, idx_batch, estimate, snapshots, slabs, counts = case.stage_cache_layout(adapter, hf, p, state)
     kv, index = state.kvpe.storage, state.index
     assert (kv.dtype, kv.layout, kv.buffer_aligned_page_size()) == (ttnn.fp8_e4m3, ttnn.ROW_MAJOR_LAYOUT, 704)
     assert (index.dtype, index.layout, index.buffer_aligned_page_size()) == (ttnn.bfloat8_b, ttnn.TILE_LAYOUT, 1088)
-    assert kv.buffer_address() != index.buffer_address()
+    assert p.num_users == case.STAGE.slots
+    for tensor, shape, dtype, page in snapshots:
+        assert (tuple(tensor.shape), tensor.dtype, tensor.buffer_aligned_page_size()) == (shape, dtype, page)
+    addresses = {t.buffer_address() for t in [kv, index, *(row[0] for row in snapshots)]}
+    assert len(addresses) == 2 + len(snapshots)
+    assert [s.count for s in slabs] == counts
+    if slabs:
+        assert {s.base_addr for s in slabs} == addresses
     assert tuple(kv.shape) == (kv_batch, 1, 66560, 656)
     assert tuple(index.shape) == (idx_batch, 1, 66560, 128)
     logger.info(f"{model} rank={rank} F{width} slots={p.num_users} bank_bytes={allocated} estimated={estimate}")
@@ -301,10 +308,10 @@ _TABLE_SEQ_LEN = 40_960
 
 
 @pytest.mark.parametrize(
-    "mesh_device, device_params, sp_axis, chunk, model",
+    "mesh_device, device_params, sp_axis, chunk, model, first_layer",
     [
         *(
-            pytest.param((8, 4), torus_xy_device_params(), 0, 5120, model, id=f"torus-xy-8x4-{model}")
+            pytest.param((8, 4), torus_xy_device_params(), 0, 5120, model, 0, id=f"torus-xy-8x4-{model}")
             for model in ("kimi_k3", "kimi_k3_1")
         ),
         # K3.1's manifest layout: one 4x4 stage (a Galaxy tray half, run_4x4_stage_tests.sh), SP on the axis-0
@@ -315,16 +322,17 @@ _TABLE_SEQ_LEN = 40_960
             0,
             2560,
             "kimi_k3_1",
+            0,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
             id="torus-x-4x4-kimi_k3_1",
         ),
-        get_case("mistral_5_flash").CACHE_PARAMS,
+        *get_case("mistral_5_flash").CACHE_PARAMS,
     ],
     indirect=["mesh_device", "device_params"],
 )
 @pytest.mark.skipif(not is_blackhole(), reason="Published hybrid caches require Blackhole")
 @pytest.mark.timeout(0)
-def test_hybrid_kv_cache_table(mesh_device, device_params, sp_axis, chunk, model, tmp_path, monkeypatch):
+def test_hybrid_kv_cache_table(mesh_device, device_params, sp_axis, chunk, model, first_layer, tmp_path, monkeypatch):
     """Every chunk of every config of the published table holds the bytes of the cache it names.
 
     Exercise both the indexed and unindexed layouts using the same synthetic tokens, carry and history.
@@ -351,7 +359,7 @@ def test_hybrid_kv_cache_table(mesh_device, device_params, sp_axis, chunk, model
     adapter = get_adapter(model)
     case = get_case(model)
     params = SimpleNamespace(
-        first_layer_idx=0,
+        first_layer_idx=first_layer,
         num_layers=case.TABLE_LAYERS,
         num_users=_TABLE_USERS,
         max_seq_len=_TABLE_SEQ_LEN,
@@ -477,8 +485,6 @@ def test_hybrid_kv_cache_table(mesh_device, device_params, sp_axis, chunk, model
                 pattern[part], assemble(segments, geometry), name=f"{kind} slot{slot} L{layer}", bitwise=True
             )
         logger.info(f"[{model}] config {config_id:02d} ({kind}) readback verified over layers {list(kda.layer_ids)}")
-    if verify := getattr(fixture, "verify_migration", None):
-        verify(table, patterns)
 
 
 # sp x tp

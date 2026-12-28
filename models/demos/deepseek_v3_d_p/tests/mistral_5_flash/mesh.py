@@ -93,7 +93,7 @@ def resident_stack(mesh, monkeypatch, users, *, full_rank=None, width=1, packed_
         read_state = flash_stage_reader(mesh, rt.model.stage, state, rt.weights.cfg)
         rt.compile(state)
         check_dsa_workspace(rt.model)
-        assert rt._state is state and not state.live_prefixes
+        assert rt._compiled_cache() is state and not rt.live_prefixes
         yield rt, state, read_state
     finally:
         rt.release_trace()

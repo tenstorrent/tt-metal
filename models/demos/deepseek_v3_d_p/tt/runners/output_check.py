@@ -31,6 +31,16 @@ def enabled() -> bool:
     return os.environ.get(ENV, "0") == "1"
 
 
+def validated_extents(runtime, extents):
+    """Check ownership before reading all served rows, including the high-water mark of a reused slot."""
+    ends = getattr(runtime, "live_prefixes", None)
+    if ends is not None and (
+        ends.keys() != extents.keys() or any(not 0 < end <= extents[s] for s, end in ends.items())
+    ):
+        raise ValueError("Runtime live prefixes disagree with served slot extents")
+    return extents
+
+
 def _scalar(mesh_device, value: int) -> ttnn.Tensor:
     return ttnn.from_torch(
         torch.tensor([value], dtype=torch.int64).reshape(1, 1, 1, 1),

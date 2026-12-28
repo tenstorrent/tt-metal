@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
 import ttnn
@@ -70,9 +70,6 @@ class HybridKvCaches(MlaKvCaches):
     """
 
     kda_states: Optional[KdaStates] = None
-
-    # Track only real users' logical extents for post-drain validation.
-    live_prefixes: dict[int, int] = field(default_factory=dict, init=False, repr=False, compare=False)
 
 
 # Existing Kimi callers construct the same object directly.

@@ -4,6 +4,8 @@
 """Flash stages on Blaze's chunk, packed forward, D2D and completion interfaces."""
 
 
+from weakref import ref
+
 from ttnn.tools.trace_allocation_tracker import acknowledge_corruptible
 
 import ttnn
@@ -47,7 +49,7 @@ class FlashRuntime(TtPrefillRuntime):
         if self.compiled:
             self._check_state(kv_caches)
             return
-        self._state = kv_caches
+        self._bind_cache(kv_caches)
         width = self.config.forward_chunks
         # A rotated F1 restart can still need the unmasked eager MoE head.
         # Trace preparation warms the masked head and device-addressed cache writes.
@@ -65,7 +67,7 @@ class FlashRuntime(TtPrefillRuntime):
             prepare = self._prepare_trace if width == 1 else self._prepare_trace_packed
             prepare(kv_caches)
         # Drop warm-up offsets. Only this map tracks the current request on each slot.
-        kv_caches.live_prefixes.clear()
+        self.live_prefixes.clear()
         self.compiled = True
 
     def capture_trace(self, kv_caches):
@@ -108,14 +110,19 @@ class FlashRuntime(TtPrefillRuntime):
             records=records,
         )
 
+    def _bind_cache(self, state):
+        # Traces are bound to the engine's allocations. A weak reference guards
+        # against substituting another cache without extending its lifetime.
+        self._compiled_cache = ref(state)
+        self.live_prefixes = {}
+
     def _check_state(self, state):
-        # Traces capture this allocation and its live prefix lengths together.
-        if state is not self._state:
+        if state is None or state is not self._compiled_cache():
             raise ValueError("Flash was compiled with a different cache")
 
     def _prefixes(self, chunks):
         # A fresh request may replace an older, longer prefix on this slot.
-        prefixes = self._state.live_prefixes.copy()
+        prefixes = self.live_prefixes.copy()
         for c in chunks:
             if not c.is_empty and c.actual_start == 0:
                 prefixes[c.slot_id] = 0
@@ -170,7 +177,7 @@ class FlashRuntime(TtPrefillRuntime):
             after_layer=None if capturing else self._on_layer_hidden,
         )
         if not capturing:
-            state.live_prefixes.update(updated)
+            self.live_prefixes.update(updated)
         return None if self.config.is_last_rank else out
 
     def prefill_chunk(self, input_tensor, kv_caches, *, slot_id, actual_start, actual_end, **kwargs):
@@ -221,7 +228,7 @@ class FlashRuntime(TtPrefillRuntime):
             result = super().prefill_forward(
                 input_tensor, kv_caches, chunks, request_id, d2h_service, metadata_msg=metadata_msg
             )
-        kv_caches.live_prefixes.update(updated)
+        self.live_prefixes.update(updated)
         return result
 
     def kv_migration_stages(self, kv_caches, first_layer_idx=None, num_my_layers=None):
