@@ -117,9 +117,11 @@ back to the weaker "is this a src storage format" check. That fallback is not a
 claim that every pair is legal.
 
 `transpose=Transpose.Yes` is `UNPACK_TRANS_FACES` with
-`UNPACK_TRANS_WITHIN_FACE`, the pair every kernel sets together. The faces
-unpack in the order 0, 2, 1, 3 and each 16x16 face is transposed, which
-transposes every 32x32 tile in place. `Unpack.l1_to_src` applies it right after
+`UNPACK_TRANS_WITHIN_FACE`, both set, as Quasar's matmul unpack sets them
+under its one `TRANSPOSE_EN` switch. The faces unpack in the order 0, 2, 1, 3
+and each 16x16 face is transposed, which transposes every 32x32 tile in place.
+An unpack that sets only one of the two, faces only or within each face only,
+is not modelled. Some Wormhole and Blackhole tests run those. `Unpack.l1_to_src` applies it right after
 the L1 read. It moves values and never rounds. Only full 32x32 tiles are
 modelled, and anything smaller is refused, as the kernel's own `LLK_ASSERT`
 refuses it for matmul.
