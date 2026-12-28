@@ -1,4 +1,4 @@
-Current item — verify the second Tau3 stop and run the fixed-window and routing checks | 2026-12-28T08:02:12Z | Next — recurrent-state controls | B1 32768 DRAM 63.42%
+Current item — reconcile the second Tau3 run and compare its cold and restored logits | 2026-12-28T08:17:29Z | Next — history sensitivity and intermediate-window analysis | B1 32768 DRAM 63.42%
 
 ## Release gates
 
@@ -12,7 +12,7 @@ Current item — verify the second Tau3 stop and run the fixed-window and routin
 | SWE-bench Pro V1 | ≥13/30 | 14/30 | Met | 6b99aafd2d2 |
 | Terminal-Bench 2.1 | ≥3/10 | 5/10 | Met | 6b99aafd2d2 |
 
-**All seven gates in [run_spec.json](run_spec.json) met on 6b99aafd2d2.** The separate million-token accuracy test failed on p95 KL. Tau3 ended with a missing reward. The server keeps the full 1,048,576-token limit enabled. Accuracy at that limit remains a known defect. The gate checker used the committed model and settings with the original four-chip mesh, API suite, full speed sweeps and independently reviewed task results. The work is local. No release action was taken.
+**All seven gates in [run_spec.json](run_spec.json) met on 6b99aafd2d2.** The separate million-token accuracy test failed on p95 KL. Both 20-task Tau3 runs ended with a missing reward on different tasks. The server keeps the full 1,048,576-token limit enabled. Accuracy at that limit remains a known defect. The gate checker used the committed model and settings with the original four-chip mesh, API suite, full speed sweeps and independently reviewed task results. The work is local. No release action was taken.
 
 ### Final measurements
 
@@ -95,8 +95,9 @@ The CPU teacher uses the original model weights and FP32 operations. The normal 
 | [Pro V1](measurements/6b99aafd2d2-pro.md) | 14/30 | 46.67 (30.23–63.86) | 59.4 | 11932.69 | 863.81 | 42.224 | 213.848 | 196.000 | 0/529217 |
 | [Terminal 2.1](measurements/6b99aafd2d2-terminal.md) | 5/10 | 50.00 (23.66–76.34) | 85.3 | 8314.22 | 951.12 | 146.093 | 146.092 | 100.957 | 0/847850 |
 | [Tau3, incomplete](measurements/6b99aafd2d2-tau.md) | 11/19 graded | 57.89 (36.28–76.86) conditional | 72.9 | 1368.37 | 279.67 | 59.411 | 321.846 | 286.937 | 0/87757 |
+| [Tau3 replication, incomplete](measurements/6b99aafd2d2-tau.md#predeclared-replication) | 12/19 graded | 63.16 (41.04–80.85) conditional | 72.9 | 1468.25 | 275.92 | 62.349 | 303.349 | 267.052 | 0/110158 |
 
-[Task lists, sampling, source comparisons, tool audits and remaining differences](evals/README.md). The [card](https://huggingface.co/nvidia/Nemotron-Labs-Cascade-3-30B-A3B/blob/382ac0c782af4bf77e1648df08cbfd219b99dcf1/README.md) figures refer to the full evaluations. All local lists were fixed before running. One trial per task with default thinking and card temperature 1, top-p .95. SWE used mini-swe-agent 2.1.0. Terminal used mini-swe-agent 2.4.6 alone. The card also names Claude Code 2.1.332. Terminal fell outside the local interval. Five agents hit their deadlines and one of those passed. The single-worker run avoids competing agents but cannot reproduce the card's full harness and resources. Judge calls on Tau3 use temperature zero. Cascade on the same endpoint simulated the user. One task received only EOS on an assistant turn in all four attempts and had no reward. Thus 11 positive, 8 negative, 1 missing. The 20-task binary range is 55–60%. This evaluation is report-only. No retry or alternate scoring was used to clear any gate.
+[Task lists, sampling, source comparisons, tool audits and remaining differences](evals/README.md). The [card](https://huggingface.co/nvidia/Nemotron-Labs-Cascade-3-30B-A3B/blob/382ac0c782af4bf77e1648df08cbfd219b99dcf1/README.md) figures refer to the full evaluations. All local lists were fixed before running. One trial per task with default thinking and card temperature 1, top-p .95. SWE used mini-swe-agent 2.1.0. Terminal used mini-swe-agent 2.4.6 alone. The card also names Claude Code 2.1.332. Terminal fell outside the local interval. Five agents hit their deadlines and one of those passed. The single-worker run avoids competing agents but cannot reproduce the card's full harness and resources. Judge calls on Tau3 use temperature zero. Cascade on the same endpoint simulated the user. One task received only EOS on an assistant turn in all four attempts and had no reward. Thus 11 positive, 8 negative, 1 missing. The 20-task binary range is 55–60%. The predeclared second execution with independent sampling seeds had 12 positive, 7 negative and 1 missing on a different task, giving a 60–65% range. Neither result is a complete score. This evaluation is report-only. No retry or alternate scoring was used to clear any gate.
 
 #### Fusion and precision choices
 
@@ -999,3 +1000,5 @@ python -m "$R.tau_turns" "$S/tau" "$D/exact.jsonl" "$D/fp" --compare "$Y/adapter
 * 405471e8a88, 3323 s (.923 h) for layers 43–51, comparison and export. The 1M teacher reconstruction matched the independent saved final 50,462,720 FP32 logits exactly. At 32K the same prefix of this full teacher vs the independently generated shorter FP32 fixture gave 358/358, mean .00023683, p95 .00000441. Different sequence lengths can change CPU reductions. Preserve the original independent check and show the new same-trajectory controls separately. Frozen 6b99aafd2d2 adapter sweep queued after the intrinsic replay.
 
 * The second Tau3 execution graded retail/11 and reproduced an immediate EOS four times on a different task, retail/29. The first occurrence is again record 131 in this independent log. Select it and the preceding agent reply, 126, using the existing same-speaker and native prompt checks. Estimate .18 h on four CPU threads, .07 h on device. No change to either trial.
+
+* 91c965f6431 evaluation harness and 6b99aafd2d2 runtime, .017 h setup, .551 h on QB2 including startup and audit. [Replication details and accounting](measurements/6b99aafd2d2-tau.md#predeclared-replication). All 20 tasks attempted, 12/19 graded positive, retail/29 missing, exit 1. The selected FP32 reference computations took 233.51 and 236.85 s (.131 h together). At record 131, ID 11 was the highest probability token on the original weights. P(EOS) .7853403 vs .0000740 on record 126.

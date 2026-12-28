@@ -21,3 +21,39 @@ Prefill share uses observed prefill and decode intervals. Idle is time outside e
 | tau (incomplete) | 87757 | 392619 | 14784.5 | 21.90 | 7.8437 | 13.8654 | 56.570% | 570.38 |
 
 KV length is weighted by live rows. Expert count averages distinct routed experts per layer and step. The ceiling counts all dispatched live rows, including asynchronous steps whose output is discarded. Read floors use the loaded projection formats. Only fully observed periods get a DRAM percentage.
+
+## Predeclared replication
+
+The second execution used the same server, 6b99aafd2d2, and harness 91c965f6431. It sampled independently for all 20 tasks. The task IDs, order, sampling settings, number of workers, model, judges and scoring are unchanged. Worker seeds 20261246 through 20261265 are the next block of 20, with each internal simulator seed derived by the stock code. The original run stays visible. The two executions are on the same tasks and are not 40 independent questions.
+
+Snapshot 20261228-074311-6b99aafd2d2. The server exited normally, the evaluator returned 1 on a missing reward. Reconciliation used the same incomplete-run checks as the table above. All 1,131 logged calls have exact IDs, with 563 user calls, 567 agent calls and one judge call. The audit marked three undeclared calls. The simulator produced 12 positive rewards, seven zeros, one missing. Of graded tasks, airline was 3/4, retail 5/7, telecom 4/8. Conditional on being graded, 12/19 is 63.16% with a 41.04–80.85% Wilson 95% interval. The full set of binary outcomes is bounded at 60–65%, 7.9 to 12.9 points below the card's 72.9%. The simulated user and assertion judge both ran the same Cascade model as the agent.
+
+The first missing task retail/11 was graded positive in this replication. Here retail/29, task 8, yielded a single end-of-sequence token on agent call 131 of the reply log. The worker requires content or tool calls and kept its failure after three automatic retries. The seven calls in each of four attempts at seed 350575 matched, 1,658 generated IDs per attempt. The other empty records are 154, 188, 225. The FP32 model ranked that end token first at the same prompt, probability .7853403. No task was replaced.
+
+Run from the model folder with the same activated environment. The clean check still rejects the replication. The review program reads the saved trial and reply files even on this exit.
+
+```bash
+export TT_METAL_TRACE_ALLOC_TRACKING=1 PYTHONFAULTHANDLER=1
+export CASCADE_PROFILE_DECODE=1 CASCADE_PROFILE_PREFILL=1 CASCADE_PROFILE_PREFILL_EVENTS=1
+CASCADE_TAU_REPLICATE=1 python evals/launch.py --rev 6b99aafd2d2 --harness 91c965f6431 tau
+python evals/review_tau.py "$snapshot/tau"
+```
+
+
+| Eval | Slots | Wall s | Generated | TTFT ms | Active t/s/user | Active t/s | Wall t/s/slot | Wall t/s | Host/steps |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| tau replication (incomplete) | 6 | 1468.25 | 392098 | 275.92 | 62.349 | 303.349 | 44.509 | 267.052 | 0/110158 |
+
+Active user rate uses inter-token intervals. Active aggregate divides their count by the union of server decode intervals plus exposed gaps. Wall rates count all generated tokens including first tokens.
+
+| Eval | Prompt | Cache hits | Submitted | Excess | Replayed | Preemptions | Prefill s | Prefill share | Idle s | Gap µs/pair |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| tau replication (incomplete) | 19019254 | 18282240 | 737014 | 0 | 0 | 0 | 197.210 | 13.326% | 41.143 | 56.280 |
+
+Prefill share uses observed prefill and decode intervals. Idle is time outside either interval. The gap counts positive delays from a decode result becoming ready to the next submission starting, averaged over adjacent decode pairs including overlaps. Excess is submitted prompt tokens minus cache misses.
+
+| Eval | Routed steps | Live rows | Avg KV/row | Experts/layer | Read floor ms | Step ms | DRAM | Live rows/s ceiling |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| tau replication (incomplete) | 110158 | 392075 | 15817.2 | 17.68 | 6.7251 | 11.6999 | 57.480% | 529.24 |
+
+KV length is weighted by live rows. Expert count averages distinct routed experts per layer and step. The ceiling counts all dispatched live rows, including asynchronous steps whose output is discarded. Read floors use the loaded projection formats. Only fully observed periods get a DRAM percentage.
