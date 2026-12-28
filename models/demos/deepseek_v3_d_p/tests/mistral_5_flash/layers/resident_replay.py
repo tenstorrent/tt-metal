@@ -22,11 +22,11 @@ from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.golden import (
 from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.weights import FlashWeights
 from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.mesh import check_dsa_workspace, isolated_layers, resident_stack
 from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.moe_reference import (
-    check_placement,
     checkpoint_ids,
     packed_route_rows,
     routing_ids,
 )
+from models.demos.deepseek_v3_d_p.tests.moe_block.checkpoint import check_placement
 from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_5_flash import flash_stage_reader
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import chunk_to_device
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import CHUNK, LAYERS_PER_STAGE
@@ -168,7 +168,8 @@ def replay_layer(mesh, model, state, read, compare, *, slot=0, packed=False):
         for key, value in read(layer, slot, n).items():
             score(f"state={key}", value, record["post." + key])
         if model.ffn == "moe":
-            serial_routes = check_placement(model.feed_forward._block(CHUNK).last_head, return_weights=True)
+            ffn = model.feed_forward
+            serial_routes = check_placement(ffn._block(CHUNK).last_head, ffn.dims, CHUNK)
             picks, _ = serial_routes
             matched = int((record["router"].gather(1, checkpoint_ids(model.feed_forward)[picks]) > 0).sum())
             print(f"Flash placement layer={layer} matched={matched} picks={picks.numel()}")

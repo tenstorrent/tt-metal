@@ -41,7 +41,7 @@ from models.common.utility_functions import is_blackhole
 from models.demos.deepseek_v3_d_p.tests.measure.gate import band_failure
 from models.demos.deepseek_v3_d_p.tests.measure.trace import measure_replays
 from models.demos.deepseek_v3_d_p.tests.moe_block.block_cases import MESHES, MODELS
-from models.demos.deepseek_v3_d_p.tests.moe_block.checkpoint import routing_counts
+from models.demos.deepseek_v3_d_p.tests.moe_block.checkpoint import check_placement, routing_counts
 from models.demos.deepseek_v3_d_p.tests.prefill_cases import get_case
 from models.demos.deepseek_v3_d_p.tests.prefill_cases import mistral_5_flash as flash
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
@@ -83,6 +83,7 @@ class BlockCase:
     # a packed forward through the model adapter: each chunk's (slot, actual_start, actual_end), the forward's metadata
     # words read on device (common/prefill/prefill_chunk.py; each SP row holds every chunk's rows back to back)
     chunks: Optional[tuple] = None
+    verify_table: bool = False  # exact dispatch table on a single unrotated row block
 
     @property
     def id(self) -> str:
@@ -141,7 +142,7 @@ CASES = [
     BlockCase("glm53", "8x4", 5120, chunks=((0, 0, 2560), (1, 300, 2000))),
     # the 4x4 tray-half stage (#61481): SP on the axis-0 line, TP on the axis-1 ring
     # (Kimi-K3 runs its 4x4 stage on the carve below)
-    BlockCase("glm53", "4x4", 2560),
+    BlockCase("glm53", "4x4", 2560, verify_table=True),
     BlockCase("glm53", "4x4", 5120),
     BlockCase("glm53", "4x4", 5120, pad=(1000, 3100)),
     BlockCase("glm53", "4x4", 5120, chunks=((0, 0, 2560), (1, 700, 1900))),
@@ -169,10 +170,10 @@ CASES = [
     # Mistral Large 4 on its 4x4 tray-half stage (SP on the axis-0 line, TP on the axis-1 ring; 8 routed experts a
     # chip): the softmax router and I 6144 at H 6144 - one 2,560-token chunk a forward (its manifest's chunk; it has no
     # packed forward), full and a partial chunk resumed mid-slab
-    BlockCase("mistral_large_4_stage", "4x4", 2560),
+    BlockCase("mistral_large_4_stage", "4x4", 2560, verify_table=True),
     BlockCase("mistral_large_4_stage", "4x4", 2560, pad=(2560, 2560 + 1600)),
     # Flash uses two different activations for its router and its shared expert.
-    BlockCase("mistral_5_flash", "4x4", 2560),
+    BlockCase("mistral_5_flash", "4x4", 2560, verify_table=True),
     BlockCase("mistral_5_flash", "4x4", 2560, pad=(1600, 1600 + 1025)),
     BlockCase(
         "mistral_5_flash",
@@ -422,6 +423,8 @@ def test_moe_block_accuracy(case, mesh_device, device_params, request):
         f"{int(real.sum())} real rows (PCC floor {run.pcc}, NRMSE bar {m.nrmse})"
     )
     assert result.ok, "\n".join(result.failures)
+    if case.verify_table:
+        check_placement(run.ffn._block(case.chunk).last_head, run.ffn.dims, case.chunk)
     if case.weights == "checkpoint":
         check(y[real], lambda out: _to_host(out, mesh_device, -1, H, case))
 
