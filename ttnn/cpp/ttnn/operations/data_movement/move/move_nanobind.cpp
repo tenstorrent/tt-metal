@@ -22,6 +22,8 @@ void bind_move(nb::module_& mod) {
             `input_tensor` is deallocated before the output is allocated, so the output can take its place, or memory
             that tensors deallocated earlier left free. This can compact device memory. `input_tensor` stays
             deallocated if the move raises.
+            An interleaved ROW_MAJOR `input_tensor` moved into shards narrower than its rows is resharded, so it is
+            deallocated only after the output is written.
 
             Args:
                 input_tensor (ttnn.Tensor): the tensor to move, on device. It is deallocated by the call and must not be used afterwards, unless another tensor, such as a view from ``ttnn.view``, shares its device buffer: an interleaved `input_tensor` is then returned unmoved, and a sharded one raises.
