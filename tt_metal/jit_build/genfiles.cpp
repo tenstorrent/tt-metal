@@ -342,6 +342,13 @@ void write_kernel_bindings_generated_header(const string& out_dir, const JitBuil
         mesh_socket_entries.push_back({name, addr_crta_word});
     });
 
+    // Host-device socket bindings: in user-specified order (matches Kernel::compute_hash).
+    vector<CrtaWordBindingEntry> host_device_socket_entries;
+    settings.process_host_device_socket_binding_handles(
+        [&host_device_socket_entries](const string& name, uint32_t addr_crta_word) {
+            host_device_socket_entries.push_back({name, addr_crta_word});
+        });
+
     // Fabric connection bindings: in user-specified order (matches Kernel::compute_hash).
     struct FabricConnectionEntry {
         string name;
@@ -448,6 +455,11 @@ void write_kernel_bindings_generated_header(const string& out_dir, const JitBuil
     if (!mesh_socket_entries.empty()) {
         // The kernel includes api/socket_api.h itself.
         content << "#include \"api/dataflow/mesh_socket_binding_token.h\"\n";
+    }
+
+    if (!host_device_socket_entries.empty()) {
+        // The kernel includes api/socket_api.h itself.
+        content << "#include \"api/dataflow/host_device_socket_binding_token.h\"\n";
     }
 
     // Included unconditionally for the `get_token_if_present()` helper of the fabric namespace. The kernel includes the
@@ -596,6 +608,8 @@ void write_kernel_bindings_generated_header(const string& out_dir, const JitBuil
 
     emit_crta_word_binding_tokens(content, "global_sem", "GlobalSemaphoreBindingToken", global_sem_entries);
     emit_crta_word_binding_tokens(content, "mesh_socket", "MeshSocketBindingToken", mesh_socket_entries);
+    emit_crta_word_binding_tokens(
+        content, "host_device_socket", "HostDeviceSocketBindingToken", host_device_socket_entries);
 
     content << "namespace fabric {\n";
     for (const auto& entry : fabric_connection_entries) {

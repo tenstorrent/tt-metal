@@ -11,6 +11,7 @@
 #include "internal/risc_attribs.h"
 #include "hostdev/socket.h"
 #include "api/alignment.h"
+#include "api/dataflow/host_device_socket_binding_token.h"
 #include "api/dataflow/mesh_socket_binding_token.h"
 
 #ifndef COMPILE_FOR_TRISC
@@ -263,6 +264,18 @@ SocketSenderInterface create_sender_socket_interface(const MeshSocketBindingToke
 // Builds the receiver interface of the MeshSocket bound as `token` (Metal 2.0 kernels).
 // precondition: the MeshSocket supplied for the binding is a receiver socket.
 SocketReceiverInterface create_receiver_socket_interface(const MeshSocketBindingToken& token) {
+    return create_receiver_socket_interface(get_common_arg_val<uint32_t>(token.crta_word_));
+}
+
+// Builds the sender interface of the host-device socket bound as `token` (Metal 2.0 kernels).
+// precondition: the socket supplied for the binding is a D2HSocket.
+SocketSenderInterface create_sender_socket_interface(const HostDeviceSocketBindingToken& token) {
+    return create_sender_socket_interface(get_common_arg_val<uint32_t>(token.crta_word_));
+}
+
+// Builds the receiver interface of the host-device socket bound as `token` (Metal 2.0 kernels).
+// precondition: the socket supplied for the binding is an H2DSocket.
+SocketReceiverInterface create_receiver_socket_interface(const HostDeviceSocketBindingToken& token) {
     return create_receiver_socket_interface(get_common_arg_val<uint32_t>(token.crta_word_));
 }
 #endif
