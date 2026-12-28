@@ -23,6 +23,7 @@ struct ResidualMix {
         Weights first;
         std::optional<Weights> second;
         MemoryConfig memory;
+        std::optional<Weights> read;
     };
     struct tensor_args_t {
         Tensor streams;
@@ -31,9 +32,10 @@ struct ResidualMix {
     using spec_return_value_t = std::vector<TensorSpec>;
     using tensor_return_value_t = Outputs;
 
-    // The coefficients vary by layer. Rebind both triples even on a program cache hit.
+    // The coefficients vary by layer. Rebind every active triple on a program cache hit.
     static ttsl::hash::hash_t compute_program_hash(const operation_attributes_t& a, const tensor_args_t& in) {
-        return tt::tt_metal::operation::hash_operation<ResidualMix>(a.second.has_value(), a.memory, in);
+        return tt::tt_metal::operation::hash_operation<ResidualMix>(
+            a.second.has_value(), a.read.has_value(), a.memory, in);
     }
     static void validate_on_program_cache_miss(const operation_attributes_t& a, const tensor_args_t& in) {
         const auto check = [&](const Tensor& tensor, uint32_t planes) {
@@ -54,6 +56,7 @@ struct ResidualMix {
         };
         check(in.streams, 3);
         TT_FATAL(in.streams.device()->arch() == tt::ARCH::BLACKHOLE, "residual_mix requires Blackhole");
+        TT_FATAL(!a.read || in.update, "residual_mix: read_coefficients requires an update");
         if (in.update) {
             TT_FATAL(a.second.has_value(), "residual_mix: second_coefficients required for an update");
             check(*in.update, 1);
@@ -66,9 +69,15 @@ struct ResidualMix {
     static spec_return_value_t compute_output_specs(const operation_attributes_t& a, const tensor_args_t& in) {
         auto shape = in.streams.logical_shape();
         shape[1] = in.update ? 3 : 1;
-        return spec_return_value_t(
+        spec_return_value_t specs(
             a.second && !in.update ? 2 : 1,
             TensorSpec(shape, TensorLayout(DataType::BFLOAT16, PageConfig(Layout::TILE), a.memory)));
+        if (a.read) {
+            shape[1] = 1;
+            specs.emplace_back(
+                shape, TensorLayout(DataType::BFLOAT16, PageConfig(Layout::TILE), ttnn::L1_MEMORY_CONFIG));
+        }
+        return specs;
     }
     static Outputs create_output_tensors(const operation_attributes_t& a, const tensor_args_t& in) {
         Outputs outputs;
@@ -110,6 +119,10 @@ struct ResidualMix {
                     compute.common_runtime_arg_values.insert(
                         {std::string(1, "uvw"[i]), std::bit_cast<uint32_t>((*a.second)[i])});
                 }
+                if (a.read) {
+                    compute.common_runtime_arg_values.insert(
+                        {std::string(1, "xyz"[i]), std::bit_cast<uint32_t>((*a.read)[i])});
+                }
             }
             run.kernel_run_args = {
                 KernelRunArgs{.kernel = READER}, std::move(compute), KernelRunArgs{.kernel = WRITER}};
@@ -123,9 +136,9 @@ struct ResidualMix {
             auto [count, cores, group1, group2, n1, n2] =
                 split_work_to_cores(h.device()->compute_with_storage_grid_size(), tiles, true);
             const bool write = in.update.has_value();
-            const bool shortcut = out.size() == 2;
+            const bool shortcut = out.size() == 2 && !write;
             const uint32_t reads = write ? 4 : 3;
-            const uint32_t writes = write ? 3 : shortcut ? 2 : 1;
+            const uint32_t writes = (write ? 3 : 1) + (out.size() == 2);
             ProgramSpec spec;
             spec.name = "residual_mix";
             spec.work_units = {{.name = "mix", .kernels = {READER, COMPUTE, WRITER}, .target_nodes = cores}};
@@ -141,11 +154,15 @@ struct ResidualMix {
                  .data_format_metadata = tt::DataFormat::Float16_b}};
             KernelSpec::CompilerOptions options;
             options.defines = {{"PLANE_TILES", std::to_string(tiles)}, {"TILE_STRIDE", std::to_string(count)}};
+            options.defines.insert({"MIX_OUTPUT_TILES", std::to_string(writes)});
             if (write) {
                 options.defines.insert({"WRITER", "1"});
             }
             if (shortcut) {
                 options.defines.insert({"SHORTCUT", "1"});
+            }
+            if (a.read) {
+                options.defines.insert({"READ_UPDATED", "1"});
             }
             const std::filesystem::path dir =
                 "ttnn/cpp/ttnn/operations/experimental/transformer/residual_mix/device/kernels";
@@ -168,7 +185,7 @@ struct ResidualMix {
             if (write) {
                 reader.tensor_bindings.push_back({UPDATE, "update"});
             }
-            if (shortcut) {
+            if (out.size() == 2) {
                 writer.tensor_bindings.push_back({SHORTCUT, "shortcut"});
             }
             KernelSpec compute{
@@ -181,8 +198,12 @@ struct ResidualMix {
                     .fpu_math_fidelity = MathFidelity::HiFi4,
                     .sfpu_precision_mode = Precision::Precise,
                     .enable_32_bit_dest = true}};
+            auto& coefficients = compute.runtime_arg_schema.common_runtime_arg_names;
             if (a.second) {
-                compute.runtime_arg_schema.common_runtime_arg_names = {"a", "b", "c", "u", "v", "w"};
+                coefficients.insert(coefficients.end(), {"u", "v", "w"});
+            }
+            if (a.read) {
+                coefficients.insert(coefficients.end(), {"x", "y", "z"});
             }
             spec.kernels = {std::move(reader), std::move(compute), std::move(writer)};
             auto run = override_runtime_arguments(a, in, out);
@@ -212,9 +233,11 @@ std::vector<Tensor> residual_mix(
     const std::array<float, 3>& coefficients,
     const std::optional<std::array<float, 3>>& second_coefficients,
     const std::optional<Tensor>& update,
-    const std::optional<MemoryConfig>& memory_config) {
+    const std::optional<MemoryConfig>& memory_config,
+    const std::optional<std::array<float, 3>>& read_coefficients) {
     return ttnn::device_operation::launch<ResidualMix>(
-        {coefficients, second_coefficients, memory_config.value_or(ttnn::DRAM_MEMORY_CONFIG)}, {streams, update});
+        {coefficients, second_coefficients, memory_config.value_or(ttnn::DRAM_MEMORY_CONFIG), read_coefficients},
+        {streams, update});
 }
 
 }  // namespace ttnn::experimental

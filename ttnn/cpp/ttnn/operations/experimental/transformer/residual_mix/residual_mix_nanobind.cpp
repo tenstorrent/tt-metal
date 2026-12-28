@@ -31,6 +31,8 @@ void bind_residual_mix(nb::module_& mod) {
                 second_coefficients (sequence of float, optional): Second sum or update weights.
                 update (ttnn.Tensor, optional): Tiled BF16 [1, 1, T, D] in interleaved DRAM or L1.
                 memory_config (ttnn.MemoryConfig, optional): Interleaved output, DRAM by default.
+                read_coefficients (sequence of float, optional): With an update, also return the weighted
+                    sum of the updated BF16 streams in interleaved L1.
         )doc",
         &ttnn::experimental::residual_mix,
         nb::arg("streams"),
@@ -38,7 +40,8 @@ void bind_residual_mix(nb::module_& mod) {
         nb::kw_only(),
         nb::arg("second_coefficients") = nb::none(),
         nb::arg("update") = nb::none(),
-        nb::arg("memory_config") = nb::none());
+        nb::arg("memory_config") = nb::none(),
+        nb::arg("read_coefficients") = nb::none());
 }
 
 }  // namespace ttnn::operations::experimental::transformer

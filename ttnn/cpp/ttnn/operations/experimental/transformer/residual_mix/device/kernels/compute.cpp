@@ -66,13 +66,13 @@ void kernel_main() {
     DataflowBuffer dst(dfb::dst);
 #ifdef WRITER
     constexpr uint32_t inputs = 4;
-    constexpr uint32_t outputs = 3;
-#elif defined(SHORTCUT)
-    constexpr uint32_t inputs = 3;
-    constexpr uint32_t outputs = 2;
 #else
     constexpr uint32_t inputs = 3;
-    constexpr uint32_t outputs = 1;
+#endif
+#ifdef READ_UPDATED
+    const uint32_t x = get_arg(args::x);
+    const uint32_t y = get_arg(args::y);
+    const uint32_t z = get_arg(args::z);
 #endif
 #if defined(WRITER) || defined(SHORTCUT)
     const uint32_t u = get_arg(args::u);
@@ -112,17 +112,23 @@ void kernel_main() {
         MATH((SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, residual_read, (0), 0, VectorMode::RC, a, b, c)));
 #endif
         // Match the explicit BF16 cast's round-to-nearest-even, including exact ties.
-        for (uint32_t s = 0; s < outputs; ++s) {
+        for (uint32_t s = 0; s < MIX_OUTPUT_TILES; ++s) {
+#ifdef READ_UPDATED
+            // Reuse the update tile for the read after rounding all three streams.
+            if (s == 3) {
+                MATH((SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, residual_read, (3), 0, VectorMode::RC, x, y, z)));
+            }
+#endif
             typecast_tile<f32, bf16>(s == 0 ? first_output : s);
         }
         tile_regs_commit();
         src.pop_front(inputs);
-        dst.reserve_back(outputs);
+        dst.reserve_back(MIX_OUTPUT_TILES);
         tile_regs_wait();
-        for (uint32_t s = 0; s < outputs; ++s) {
+        for (uint32_t s = 0; s < MIX_OUTPUT_TILES; ++s) {
             pack_tile(s == 0 ? first_output : s, dfb::dst, s);
         }
         tile_regs_release();
-        dst.push_back(outputs);
+        dst.push_back(MIX_OUTPUT_TILES);
     }
 }
