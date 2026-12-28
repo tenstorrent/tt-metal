@@ -50,7 +50,7 @@ class FlashRuntime(TtPrefillRuntime):
         self._state = kv_caches
         width = self.config.forward_chunks
         # A rotated F1 restart can still need the unmasked eager MoE head.
-        # Trace preparation warms the masked head and both dynamic cache clears.
+        # Trace preparation warms the masked head and device-addressed cache writes.
         chunks = [PrefillChunk(0, i * CHUNK, (i + 1) * CHUNK) for i in range(width)]
         record = None
         if self.config.use_trace and width > 1:

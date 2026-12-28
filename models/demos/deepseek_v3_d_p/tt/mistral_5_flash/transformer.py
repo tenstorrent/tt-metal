@@ -9,6 +9,7 @@ from models.demos.deepseek_v3_d_p.tt.kda.multi_update import multi_update_bounds
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.block import FlashLayer
 from models.demos.deepseek_v3_d_p.tt.tt_parallel_embedding import TtParallelEmbedding
 
+from .model_config import FlashConfig
 from .moe import moe_forward_kwargs
 from .stage import FlashStage
 from .weight_cache import claim_routed_cache
@@ -54,11 +55,21 @@ class FlashDecoderStage:
 
     def warm_eager_transport(self, state):
         """Warm both rotated cache writes at every local DSA layer before trace capture."""
+        # Sparse dispatch hashes available L1 in 64 KiB steps. Keep the same
+        # residual and shortcut live as in a rotated restart after capture.
+        layout = self.stage.layout
+        streams = ttnn.zeros(
+            (1, 3, layout.blk, FlashConfig.EMB_SIZE // layout.tp),
+            device=self.mesh,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            memory_config=ttnn.L1_MEMORY_CONFIG if self.stage.forward_chunks == 1 else ttnn.DRAM_MEMORY_CONFIG,
+        )
         for layer in self.layers:
             if layer.dsa:
-                # The index and main KV writers both hash the compact layer
-                # index. A rotated prefix uses a different TP input window.
-                layer.attention.warm_eager_transport(state)
+                x, shortcut = layer.before.read_with_shortcut(streams, layer.shortcut)
+                layer.attention.warm_eager_transport(x, state)
+                del x, shortcut
 
     def set_trace_controller(self, controller):
         for layer in self.layers:
@@ -129,7 +140,7 @@ class FlashDecoderStage:
             next_local = (
                 after_layer is None
                 and index + 1 < len(self.layers)
-                and (len(chunks) == 1 or not self.layers[index + 1].dsa)
+                and (stage.forward_chunks == 1 or not self.layers[index + 1].dsa)
             )
             streams = layer(
                 streams,
