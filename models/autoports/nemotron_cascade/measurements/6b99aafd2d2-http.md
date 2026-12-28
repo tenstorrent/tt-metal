@@ -80,3 +80,25 @@ vLLM times are request means from the server histograms. Its per-user rate divid
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | mixed | 47.467 | 744.280 | 47.444 | 15 | 11.498 | 21.051 | 6.780 | 27.831 | 175.432 | 0/1156 |
 | mixed-stagger | 37.094 | 563.759 | 36.520 | 15 | 10.752 | 10.178 | 8.742 | 18.920 | 42.655 | 0/1029 |
+
+## Repeating the single-user point
+
+I ran the same prompt generator and seed on three fresh servers at 6b99aafd2d2. Each issued one warmup and five different requests with 128 input and 128 sampled output tokens, with no prefix hits and zero host sampling in the 635 timed decode steps. Throughput uses all 635 inter-token intervals, 127 per request. The output tokens can vary across runs. The dedicated full sweep above is the gate observation.
+
+| UTC snapshot | Purpose | Client TTFT ms | t/s per user | ≤56 ms | ≥174 t/s |
+|---|---|---:|---:|---|---|
+| 20261227-130516 | Validation during CPU reconstruction | 56.00305 | 188.805 | Missed | Met |
+| 20261227-231030 | Dedicated full sweep | 48.929 | 190.015 | Met | Met |
+| 20261228-132111 | Independent repetition | 49.012 | 189.968 | Met | Met |
+
+The dedicated run and the final repetition were within 0.084 ms TTFT and 0.048 tokens/s of one another. The simultaneous CPU work in the first measurement could explain some of the latency difference. These observations cannot isolate the effect of CPU load from other timing variation. The final warmup was 59.643 ms. The five timed first-token latencies were 49.483, 48.759, 49.387, 48.644 and 48.790 ms. The adapter mean was 46.172 ms, vLLM 47.901 ms and client 49.012 ms. The same point was COMPLETE at 54.75% of the tier throughput ceiling and 57.53% inverse latency ratio. The earlier 20261228-042212 physical timing has an exact check on the source sweep TTFT. That check rejected its use with this later observation. The repeat has no independent physical prompt profile.
+
+To reproduce the repeat in the activated environment, run from the checkout root on the free allocation. Read the summary for this job alone. Use the output directory printed by the runner for D.
+
+```bash
+M=models/autoports/nemotron_cascade
+export TT_METAL_TRACE_ALLOC_TRACKING=1 PYTHONFAULTHANDLER=1
+export CASCADE_PROFILE_DECODE=1 CASCADE_PROFILE_PREFILL=1 CASCADE_PROFILE_PREFILL_EVENTS=1
+CASCADE_POINT_SEED=1798290881678920142 CASCADE_COMPARE_GENERATOR=1 python "$M/job.py" --rev 6b99aafd2d2 --timeout 720 --idle 400 -- bash @/serving/validate.sh point
+python -m models.autoports.nemotron_cascade.serving.summary "$D/point.jsonl"
+```

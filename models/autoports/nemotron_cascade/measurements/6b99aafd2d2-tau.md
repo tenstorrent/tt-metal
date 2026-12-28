@@ -102,3 +102,14 @@ Prefill share uses observed prefill and decode intervals. Idle is time outside e
 | Tau3 third (incomplete) | 103685 | 418117 | 11688.1 | 19.93 | 7.1473 | 12.6428 | 56.533% | 564.21 |
 
 KV length is weighted by live rows. Expert count averages distinct routed experts per layer and step. The ceiling counts all dispatched live rows, including asynchronous steps whose output is discarded. Read floors use the loaded projection formats. Only fully observed periods get a DRAM percentage.
+
+### Final stop replay
+
+Run the original replay with the 20261228-121002 snapshot, records 282 and 836, eight CPU threads, and diagnostic revision deb718cadf9. The original token IDs, same-speaker reasoning history, native rendered prompts and stop IDs were all checked. I used the first of the four instances of each response. The later attempts of record 836 reported 14,080 cached tokens, compared to the first attempt's 13,952. The generated sequence was unchanged. The 20261228-131900 device snapshot recovered the 19,398,656 logits bit for bit between cold and prefix-restored calls.
+
+| Record | Role | Prompt | Restored | Output | FP32 final stop p | QB2 final stop p | Top-1 agreement | KL mean | KL p95 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 282 | Agent | 21135 | 20992 | 98 | .7250501 | .7245531 | 98/98 | .000004197 | .000012467 |
+| 836 | User | 14165 | 13952 | 50 | .0558704 | .0503267 | 50/50 | .000021897 | .000049590 |
+
+Every sampled ID was in both top-p sets. On 282, stop ID 11 ranked first on both paths. On 836, both ranked ID 13 ahead of 11. The simulated user sampled the second-ranked token inside the nucleus. Neither returned visible content or a tool call. The official evaluator retained the failures. This analysis assigns neither trial a reward.
