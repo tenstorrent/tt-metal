@@ -376,6 +376,24 @@ def test_tiled(
     assert_equal(torch_output_tensor, output_tensor)
 
 
+@pytest.mark.parametrize("batch_size, sentence_size", [(70, 35), (129, 35), (129, 100)])
+def test_embedding_tiled_indices_past_first_face(device, batch_size, sentence_size):
+    torch.manual_seed(1234)
+    vocabulary_size, hidden_embedding_dim = 200, 64
+
+    torch_input_tensor = torch.randint(0, vocabulary_size, (batch_size, sentence_size), dtype=torch.int32)
+    torch_weights = torch_random((vocabulary_size, hidden_embedding_dim), -0.1, 0.1, dtype=torch.bfloat16)
+    torch_output_tensor = torch.nn.functional.embedding(torch_input_tensor, torch_weights)
+
+    input_tensor = ttnn.from_torch(torch_input_tensor, dtype=ttnn.uint32, layout=ttnn.TILE_LAYOUT, device=device)
+    weights = ttnn.from_torch(torch_weights, dtype=ttnn.bfloat16, device=device)
+
+    output_tensor = ttnn.embedding(input_tensor, weights, layout=ttnn.ROW_MAJOR_LAYOUT)
+    output_tensor = ttnn.to_torch(output_tensor)
+
+    assert_equal(torch_output_tensor, output_tensor)
+
+
 @pytest.mark.parametrize(
     "batch_size, sentence_size, hidden_embedding_dim, vocabulary_size, output_memory_layout, num_cores_x, num_cores_y",
     [
