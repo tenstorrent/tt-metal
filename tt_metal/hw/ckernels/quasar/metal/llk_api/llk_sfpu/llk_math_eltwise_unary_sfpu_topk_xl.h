@@ -64,13 +64,15 @@ inline __attribute__((always_inline)) void topk_xl_run(
  * @note When not built with -DDISABLE_SFPLOADMACRO, this unconditionally programs the SFPLOADMACRO templates,
  *       sequences, and control for the selected layout (fused or unfused, any K), records the fused len32 macro body
  *       into Replay Bank 0 when fused (and invalidates it when unfused), and clobbers LREG0. Call this full init after
- *       any other SFPLOADMACRO or Replay Bank 0 user; the reinit entries cache TopK's last mode and Replay Bank 0
- *       state and only reprogram on TopK fused/unfused switches.
+ *       any other SFPLOADMACRO or Replay Bank 0 user, and re-run another SFPLOADMACRO op's init after this init or
+ *       after @ref llk_math_eltwise_unary_sfpu_topk_xl_add_lsb_indices /
+ *       @ref llk_math_eltwise_unary_sfpu_topk_xl_add_lsb_indices_rt; the reinit entries cache TopK's last mode and
+ *       Replay Bank 0 state and only reprogram on TopK fused/unfused switches.
  */
 template <std::uint32_t K, bool fused>
 inline void llk_math_eltwise_unary_sfpu_topk_xl_init() {
     static_assert(K == 512 || K == 1024 || K == 2048, "K must be 512, 1024 or 2048");
-    llk_math_eltwise_unary_sfpu_init<SfpuType::unused>(sfpu::_topk_xl_init_<K, fused>);
+    llk_math_eltwise_unary_sfpu_init<SfpuType::unused>(sfpu::_topk_xl_init_<fused>);
     topk_xl_configure_alu_for_transposes();
 }
 
@@ -164,7 +166,8 @@ inline void llk_math_eltwise_unary_sfpu_topk_xl_rebuild_columns(
 
 /**
  * @brief Common SFPU init before @ref llk_math_eltwise_unary_sfpu_topk_xl_add_lsb_indices: SFPU config register,
- *        ADDR_MOD_7 and the Dest counters. The stamp programs its own ADDR_MOD_6.
+ *        ADDR_MOD_7 and the Dest counters. The stamp programs its own ADDR_MOD_6 and (unless built with
+ *        -DDISABLE_SFPLOADMACRO) temporarily reprograms SFPLOADMACRO SEQ0, template 4 (INSTR4), and MACRO_CTRL.
  */
 inline void llk_math_eltwise_unary_sfpu_topk_xl_add_lsb_indices_init() { SFPU_UNARY_INIT(unused); }
 
@@ -174,6 +177,9 @@ inline void llk_math_eltwise_unary_sfpu_topk_xl_add_lsb_indices_init() { SFPU_UN
  * @tparam core_id: Id in bits [15:11], values = <0..31>
  * @tparam row_major: Number elements by their offset in the chunk instead of col * 64 + tile * 32 + row
  * @note The low 16 bits of every input word must be zero.
+ * @note When not built with -DDISABLE_SFPLOADMACRO, temporarily reprograms SFPLOADMACRO SEQ0, template 4 (INSTR4),
+ *       and MACRO_CTRL (restoring only TopK's own SEQ0/INSTR4 if a TopK macro mode is active, not an unrelated op's).
+ *       Re-run another SFPLOADMACRO op's init after calling this.
  */
 template <std::uint32_t K, std::uint32_t core_id, bool row_major = false>
 inline void llk_math_eltwise_unary_sfpu_topk_xl_add_lsb_indices(std::uint32_t dst_index) {
@@ -213,6 +219,9 @@ inline void llk_math_eltwise_unary_sfpu_topk_xl_reinit_unfused_rebuild_after_cop
  * @brief Column-major stamp with a runtime chunk id in bits [15:11].
  *
  * @param chunk_id: Values = <0..31>
+ * @note When not built with -DDISABLE_SFPLOADMACRO, temporarily reprograms SFPLOADMACRO SEQ0, template 4 (INSTR4),
+ *       and MACRO_CTRL (restoring only TopK's own SEQ0/INSTR4 if a TopK macro mode is active, not an unrelated op's).
+ *       Re-run another SFPLOADMACRO op's init after calling this.
  */
 template <std::uint32_t K>
 inline void llk_math_eltwise_unary_sfpu_topk_xl_add_lsb_indices_rt(std::uint32_t dst_index, std::uint32_t chunk_id) {

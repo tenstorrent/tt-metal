@@ -121,9 +121,11 @@ constexpr std::uint32_t ROWMAJOR_FACE_STEP = 16 * FACE_INC;         // 256
 constexpr std::uint32_t ROWMAJOR_ROW_STEP = 16 * QUARTER_FACE_INC;  // 64
 constexpr std::uint32_t ROWMAJOR_FACE_PAIR_STEP = 16 * FACE_INC;    // 256: skips the face the odd group covered
 
-// Right shifts of the row-major decode, as 12-bit two's-complement SFPSHFT immediates.
+// Shifts of the row-major decode (right shifts as 12-bit two's-complement SFPSHFT immediates).
 constexpr std::uint32_t DECODE_SHIFT_R6 = (-6) & 0xFFF;
 constexpr std::uint32_t DECODE_SHIFT_R2 = (-2) & 0xFFF;
+constexpr std::uint32_t DECODE_SHIFT_L4 = 4;
+constexpr std::uint32_t DECODE_SHIFT_L5 = 5;
 
 constexpr std::uint32_t MOVE_SEGMENT_TILES = 4;
 
@@ -586,6 +588,13 @@ inline void store16_rows_x2_adv_two_faces() {
 constexpr std::uint32_t LEN32_LOAD_SWAP_LEN = 9;
 constexpr std::uint32_t LEN32_W32_HALF_SLOT = LEN32_LOAD_SWAP_LEN;
 constexpr std::uint32_t LEN32_W32_HALF_LEN = window_sort_len<WindowSize::THIRTY_TWO, Stride::EIGHT, Stride::FOUR>() + 1;
+constexpr std::uint32_t LEN32_W32_STRIDE8_LEN = window_sort_len<WindowSize::THIRTY_TWO, Stride::EIGHT, Stride::EIGHT>();
+constexpr std::uint32_t LEN32_W32_STRIDE4_SLOT = LEN32_W32_HALF_SLOT + LEN32_W32_STRIDE8_LEN;
+constexpr std::uint32_t LEN32_W32_STRIDE4_LEN =
+    window_sort_len<WindowSize::THIRTY_TWO, Stride::FOUR, Stride::FOUR>() + 1;
+static_assert(
+    LEN32_W32_STRIDE8_LEN + LEN32_W32_STRIDE4_LEN == LEN32_W32_HALF_LEN,
+    "W32 half must split cleanly into Stride::EIGHT swaps + (Stride::FOUR swaps + SFPTRANSP)");
 constexpr std::uint32_t LEN32_STORE_SLOT = LEN32_W32_HALF_SLOT + LEN32_W32_HALF_LEN;
 constexpr std::uint32_t LEN32_STORE_LEN = 8;
 constexpr std::uint32_t LEN32_REPLAY_TOTAL = LEN32_STORE_SLOT + LEN32_STORE_LEN;
@@ -613,16 +622,16 @@ inline TOPK_XL_NOINLINE void sort_32_rows_inline(const bool ascending, const boo
     }
     TTI_SFPTRANSP;
     window_sort<WindowSize::THIRTY_TWO, Stride::SIXTEEN, Stride::SIXTEEN, Order::DESCENDING>();
-#ifdef DISABLE_SFPLOADMACRO
+    if constexpr (STEP_GROUP_MACROS) {
+        replay<LEN32_W32_HALF_SLOT, LEN32_W32_HALF_LEN>();
+        replay<LEN32_W32_HALF_SLOT, LEN32_W32_HALF_LEN>();
+    } else {
 #pragma GCC unroll 1
-    for (std::uint32_t half = 0; half < 2; half++) {
-        window_sort<WindowSize::THIRTY_TWO, Stride::EIGHT, Stride::FOUR, Order::DESCENDING>();
-        TTI_SFPTRANSP;
+        for (std::uint32_t half = 0; half < 2; half++) {
+            window_sort<WindowSize::THIRTY_TWO, Stride::EIGHT, Stride::FOUR, Order::DESCENDING>();
+            TTI_SFPTRANSP;
+        }
     }
-#else
-    replay<LEN32_W32_HALF_SLOT, LEN32_W32_HALF_LEN>();
-    replay<LEN32_W32_HALF_SLOT, LEN32_W32_HALF_LEN>();
-#endif
     if (dir) {
         set_sfpu_ctrl<0>();
     }
@@ -894,8 +903,8 @@ constexpr std::uint32_t unit_byte(
     return flags | (delay << 3) | select;
 }
 
-// Fused step groups: sequences 0-2 swap at delay 0 and store at delay 2; sequence 3 only stores, at delay 4.
-constexpr std::uint32_t SWAP_SEQUENCE_STORE_DELAY[3] = {2, 2, 2};
+// Minimum swap-to-store delay shared by fused step groups, fused merge SEQ3, and unfused step groups.
+constexpr std::uint32_t SWAP_STORE_DELAY = 2;
 constexpr std::uint32_t STORE_ONLY = 3;
 constexpr std::uint32_t STORE_ONLY_DELAY = 4;
 
@@ -903,7 +912,7 @@ constexpr std::uint32_t sequence_word(const std::uint32_t seq) {
     if (seq == STORE_ONLY) {
         return unit_byte(SELECT_STORE, STORE_ONLY_DELAY) << 24;
     }
-    return (unit_byte(SELECT_STORE, SWAP_SEQUENCE_STORE_DELAY[seq]) << 24) |
+    return (unit_byte(SELECT_STORE, SWAP_STORE_DELAY) << 24) |
            unit_byte(SELECT_TEMPLATE0 + seq, 0 /*delay*/, LOADED_LREG_AS_VB);
 }
 
@@ -922,7 +931,7 @@ constexpr std::uint32_t sequence_word(const std::uint32_t seq) {
 //   7     SEQ3          LREG7 <- near+12
 //   8-10  next group (0-2), or 3-NOP drain   (3, 7) @8    LREG6 @8, LREG7 @10
 constexpr std::uint32_t MERGE_SEQ3_WORD =
-    (unit_byte(SELECT_STORE, 2 /*delay*/) << 24) | unit_byte(SELECT_TEMPLATE0 + 3, 0 /*delay*/, LOADED_LREG_AS_VB);
+    (unit_byte(SELECT_STORE, SWAP_STORE_DELAY) << 24) | unit_byte(SELECT_TEMPLATE0 + 3, 0 /*delay*/, LOADED_LREG_AS_VB);
 constexpr std::uint32_t MERGE_DRAIN_SLOTS = 3;
 
 // Unfused step groups (FP32 values in LREG0-3, INT32 indices in LREG4-7, INDEX_TRACKING enabled):
@@ -949,7 +958,7 @@ constexpr std::uint32_t unfused_sequence_word(const std::uint32_t seq) {
     if (seq == UNFUSED_STORE_ONLY) {
         return unit_byte(SELECT_STORE, UNFUSED_STORE_ONLY_DELAY) << 24;
     }
-    return (unit_byte(SELECT_STORE, 2 /*delay*/) << 24) |
+    return (unit_byte(SELECT_STORE, SWAP_STORE_DELAY) << 24) |
            unit_byte(SELECT_TEMPLATE0 + seq, 0 /*delay*/, LOADED_LREG_AS_VB);
 }
 
@@ -1271,8 +1280,9 @@ inline TOPK_XL_NOINLINE void len16_column_pair_macro_rows(const std::uint32_t fa
         TTI_SFPSWAP(swap_imm12<Fused::Yes>(), p_sfpu::LREG5, p_sfpu::LREG7, p_sfpswap::ALL_ROWS_MAX);
 
         // W32 Stride::FOUR -> ONE (4 swaps + SFPTRANSP + 8 swaps + SFPTRANSP) is identical to Bank-0 slots
-        // [LEN32_W32_HALF_SLOT+4 .. +8] followed by [LEN32_W32_HALF_SLOT .. +8] recorded by record_len32_macro_replay.
-        replay<LEN32_W32_HALF_SLOT + 4, 5>();
+        // [LEN32_W32_STRIDE4_SLOT .. +LEN32_W32_STRIDE4_LEN) followed by [LEN32_W32_HALF_SLOT .. +LEN32_W32_HALF_LEN)
+        // recorded by record_len32_macro_replay.
+        replay<LEN32_W32_STRIDE4_SLOT, LEN32_W32_STRIDE4_LEN>();
         replay<LEN32_W32_HALF_SLOT, LEN32_W32_HALF_LEN>();
         store16_rows_x2<EIGHTH_FACE_INC, FACE_INC>();
     }
@@ -1771,7 +1781,7 @@ inline void stamp(LoadId load_id) {
         set_sfpu_ctrl<0>();
         TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_LOWER, macro::STAMP_SEQ0_WORD & 0xFFFF);
         TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, macro::STAMP_SEQ0_WORD >> 16);
-        TTI_SFPCAST(0, p_sfpu::MACRO_CAPTURE_INSTR4, p_sfpu::sfp_sfpcast_mod::SM32_TO_2SC);
+        TTI_SFPCAST(0 /*lreg_c*/, p_sfpu::MACRO_CAPTURE_INSTR4, p_sfpu::sfp_sfpcast_mod::SM32_TO_2SC);
         TTI_SFPCONFIG(0 /*imm16_math*/, p_sfpconfig::MACRO_SEQ0, SFPCFG_FROM_LREG0);
         TTI_SFPCONFIG(macro::CTRL_WORD, p_sfpconfig::MACRO_CTRL, SFPCFG_IMM16);
     }
@@ -1855,13 +1865,13 @@ inline void decode_row_major() {
     TTI_SFPOR(p_sfpu::LREG3, p_sfpu::LREG2);
 
     // row_low4 ([3:0] << 4) -> [7:4]
-    TTI_SFPSHFT(4 /*imm12_math*/, p_sfpu::LREG0, p_sfpu::LREG3, SFPSHFT_MOD1_IMM_FROM_C_LOGICAL);
+    TTI_SFPSHFT(DECODE_SHIFT_L4, p_sfpu::LREG0, p_sfpu::LREG3, SFPSHFT_MOD1_IMM_FROM_C_LOGICAL);
     TTI_SFPAND(p_sfpu::LREG6, p_sfpu::LREG3);
     TTI_SFPOR(p_sfpu::LREG3, p_sfpu::LREG2);
 
     // [tile (bit 5) | row_hi (bit 4)] << 5 -> [10:9] (at K = 512, row is 0..15 and tile is 0).
     if constexpr (K >= 1024) {
-        TTI_SFPSHFT(5 /*imm12_math*/, p_sfpu::LREG0, p_sfpu::LREG3, SFPSHFT_MOD1_IMM_FROM_C_LOGICAL);
+        TTI_SFPSHFT(DECODE_SHIFT_L5, p_sfpu::LREG0, p_sfpu::LREG3, SFPSHFT_MOD1_IMM_FROM_C_LOGICAL);
         TTI_SFPAND(p_sfpu::LREG4, p_sfpu::LREG3);
         TTI_SFPOR(p_sfpu::LREG3, p_sfpu::LREG2);
     }
@@ -1894,7 +1904,7 @@ inline void separate_indices_global() {
             TTI_SFPSHFT(DECODE_SHIFT_R6, p_sfpu::LREG0, p_sfpu::LREG2, SFPSHFT_MOD1_IMM_FROM_C_LOGICAL);
             TTI_SFPAND(PROG_LREG13, p_sfpu::LREG2);
             // row_low4 << 4 -> [7:4]
-            TTI_SFPSHFT(4 /*imm12_math*/, p_sfpu::LREG0, p_sfpu::LREG3, SFPSHFT_MOD1_IMM_FROM_C_LOGICAL);
+            TTI_SFPSHFT(DECODE_SHIFT_L4, p_sfpu::LREG0, p_sfpu::LREG3, SFPSHFT_MOD1_IMM_FROM_C_LOGICAL);
             TTI_SFPAND(p_sfpu::LREG6, p_sfpu::LREG3);
             TTI_SFPOR(p_sfpu::LREG3, p_sfpu::LREG2);
             // [chunk_id (bits 15:11) | col_hi (bit 10)] >> 2 -> [13:8]
@@ -1973,7 +1983,7 @@ inline void _topk_xl_reinit_macros_() {
     }
 }
 
-template <std::uint32_t K, bool fused>
+template <bool fused>
 inline void _topk_xl_init_() {
     using namespace topk_xl;
     len32_replay_ready = false;
@@ -1998,11 +2008,7 @@ inline void local_sort_generic_impl(const bool ascending) {
     static_assert(!early_exit_K64 || K >= 1024, "the early exit needs K >= 1024");
     constexpr EarlyExit EARLY_EXIT = early_exit_K64 ? EarlyExit::Yes : EarlyExit::No;
     constexpr std::uint32_t rsf = Geometry<K>::rsf;
-    if constexpr (STEP_GROUP_MACROS) {
-        if (!len32_replay_ready) {
-            record_len32_macro_replay();
-        }
-    }
+    _topk_xl_reinit_macros_<true>();
     set_addr_mod6<SORT_ADDR_MOD6_INC>();
     set_sfpu_ctrl<sort_sfpu_ctrl<Fused::Yes>()>();
     set_dest_rwc<0>();
@@ -2067,9 +2073,10 @@ inline void merge_impl() {
     constexpr std::uint32_t n_iters = (fused ? 2 : 4) * geometry::rsf;
     constexpr std::uint32_t fold = fused ? FACE_INC : HALF_FACE_INC;
 
+    _topk_xl_reinit_macros_<fused>();
     set_addr_mod6<fold>();
     if constexpr (fused && STEP_GROUP_MACROS) {
-        // Reprogram only SEQ3 for the 4th swap (templates 0-3 and SEQ0-2 are already programmed by _topk_xl_init_);
+        // Reprogram only SEQ3 for the 4th swap (templates 0-3 and SEQ0-2 are guaranteed in fused mode above);
         // SWAP_INVERT puts max(far, near) into LREG4-7 (near) so only the winning half is stored.
         // SEQ3 is not read until slot 7 of the first group (and swap 0 is at slot 2), so no SFPNOPs are needed.
         load_config32<p_sfpconfig::MACRO_SEQ3, (macro::MERGE_SEQ3_WORD >> 16), (macro::MERGE_SEQ3_WORD & 0xFFFF)>();
@@ -2179,11 +2186,7 @@ inline void rebuild_impl(const bool ascending) {
     using geometry = Geometry<K>;
     constexpr std::uint32_t rsf = geometry::rsf;
     constexpr std::uint32_t n_iters_column_pairs = 2 * rsf;
-    if constexpr (fused && STEP_GROUP_MACROS) {
-        if (!len32_replay_ready) {
-            record_len32_macro_replay();
-        }
-    }
+    _topk_xl_reinit_macros_<fused>();
     set_addr_mod6<SORT_ADDR_MOD6_INC>();
     set_sfpu_ctrl<sort_sfpu_ctrl<FUSED>()>();
     set_dest_rwc<0>();
@@ -2311,11 +2314,7 @@ template <std::uint32_t K>
 inline void _topk_xl_rebuild_columns_(const bool ascending) {
     using namespace topk_xl;
     static_assert(K == 1024, "the column rebuild sorts the 64-row columns of one K = 1024 tile");
-    if constexpr (STEP_GROUP_MACROS) {
-        if (!len32_replay_ready) {
-            record_len32_macro_replay();
-        }
-    }
+    _topk_xl_reinit_macros_<true>();
     set_addr_mod6<SORT_ADDR_MOD6_INC>();
     set_swap_invert(ascending);
     canonical_big_block_columns<Geometry<K>::rsf>();

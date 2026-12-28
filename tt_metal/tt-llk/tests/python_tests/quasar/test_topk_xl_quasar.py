@@ -701,6 +701,19 @@ def _positional_rank(values, descending):
     return rank
 
 
+# Distinct positive bf16 values in the stimulus band run out above 16384 elements; larger rows plant K
+# strictly larger winners so the top-K set remains unique.
+_MAX_DISTINCT_POSITIVE_ELEMENTS = 16384
+
+
+def _distinct_stimulus_mode(K: int, num_chunks: int) -> str:
+    return (
+        f"planted:{K}"
+        if num_chunks * K > _MAX_DISTINCT_POSITIVE_ELEMENTS
+        else "positive"
+    )
+
+
 @pytest.mark.quasar
 @parametrize(
     K=K_VALUES,
@@ -713,7 +726,7 @@ def test_topk_xl_rebuild_ascending(K, fused, presorted, num_chunks):
     rebuild(ascending=true) against the descending run: the same top-K, each lane holding the same rank counted from
     the opposite end. fused=False is the unfused (classic) rebuild, fused=True the fused rebuild (fused_e2e).
     """
-    mode = f"planted:{K}" if num_chunks * K > 16384 else "positive"
+    mode = _distinct_stimulus_mode(K, num_chunks)
     kwargs = dict(
         num_chunks=num_chunks, fused_e2e=fused, presorted=presorted, mode=mode
     )
@@ -813,7 +826,7 @@ def test_topk_xl_fused_e2e(
     Fused end to end: runtime chunk-id stamp (ids 0 .. num_chunks-1 into bits [15:11]), fused merge/rebuild, one
     row-major global split. num_chunks=32 covers the full 5-bit id range.
     """
-    mode = f"planted:{K}" if num_chunks * K > 16384 else "positive"
+    mode = _distinct_stimulus_mode(K, num_chunks)
     variant = dict(
         num_chunks=num_chunks, fused_e2e=True, mode=mode, presorted=presorted
     )

@@ -218,8 +218,11 @@ ALWI void topk_xl_rebuild_columns(std::uint32_t idst, bool ascending) {
  * for the selected layout (fused or unfused, any K), records the fused len32
  * macro body into Replay Bank 0 when fused (and invalidates it when unfused),
  * and clobbers LREG0. The sort, merge, and rebuild phases rely on that setup
- * instead of reprogramming macros per call. Call this full init after any other
- * SFPLOADMACRO or Replay Bank 0 user (and re-run that op's init after TopK XL);
+ * instead of reprogramming macros per call (whereas topk_xl_add_lsb_indices /
+ * topk_xl_add_lsb_indices_rt temporarily reprogram MACRO_SEQ0, template 4, and
+ * MACRO_CTRL and restore only TopK's own SEQ0/INSTR4). Call this full init
+ * after any other SFPLOADMACRO or Replay Bank 0 user, and re-run that op's init
+ * after topk_xl_init or topk_xl_add_lsb_indices / topk_xl_add_lsb_indices_rt;
  * the topk_xl_reinit_* / topk_large_indices_reinit_fused_after_stamp helpers
  * cache TopK's last macro mode and Replay Bank 0 state and only reprogram on
  * TopK fused/unfused switches, so they do not restore macros or Bank-0 replay
@@ -353,11 +356,19 @@ ALWI void topk_xl_unpack_set_srcb_dummy_valid() { UNPACK((llk_unpack_set_srcb_du
 
 /**
  * Initializes the state for adding LSB indices to the topk_xl_copy_tile output.
+ *
+ * On Quasar (when not built with -DDISABLE_SFPLOADMACRO), topk_xl_add_lsb_indices and
+ * topk_xl_add_lsb_indices_rt temporarily reprogram SFPLOADMACRO SEQ0, template 4 (INSTR4),
+ * and MACRO_CTRL; re-run another SFPLOADMACRO op's init after calling them.
  */
 ALWI void topk_xl_add_lsb_indices_init() { MATH((llk_math_eltwise_unary_sfpu_topk_xl_add_lsb_indices_init())); }
 
 /**
  * Adds LSB indices to the topk_xl_copy_tile output.
+ *
+ * On Quasar (when not built with -DDISABLE_SFPLOADMACRO), temporarily reprograms SFPLOADMACRO
+ * SEQ0, template 4 (INSTR4), and MACRO_CTRL (restoring only TopK's own SEQ0/INSTR4 if active,
+ * not an unrelated op's). Re-run another SFPLOADMACRO op's init after calling this.
 
  * | Argument   | Description                                                                | Type     | Valid Range |
  Required |
@@ -481,6 +492,11 @@ ALWI void topk_xl_reinit_unfused_rebuild_after_copy() {
  * Runtime-chunk-id variant of topk_xl_add_lsb_indices: the 5-bit id in index
  * bits [15:11] is a runtime argument, so one instantiation stamps every chunk
  * of a fused end-to-end row (chunk_id in 0..31). Same init.
+ *
+ * On Quasar (when not built with -DDISABLE_SFPLOADMACRO), temporarily reprograms
+ * SFPLOADMACRO SEQ0, template 4 (INSTR4), and MACRO_CTRL (restoring only TopK's
+ * own SEQ0/INSTR4 if active, not an unrelated op's). Re-run another SFPLOADMACRO
+ * op's init after calling this.
  */
 template <std::uint32_t K>
 ALWI void topk_xl_add_lsb_indices_rt(std::uint32_t idst, std::uint32_t chunk_id) {
