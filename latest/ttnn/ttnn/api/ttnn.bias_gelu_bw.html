@@ -468,7 +468,7 @@
 - <cite>Accurate</cite>: piecewise-CDF (BF16) or FP32-erf derivative.
 - <cite>Tanh</cite>: derivative of the FP32 Hendrycks tanh approximation.
 - <cite>FastLut</cite>: not supported because no matching backward kernel is available.</span></p></li>
-<li><p><span class="tt-api-param-name"><strong>approximate</strong> (<em>string</em>)</span><span class="tt-api-param-desc">Legacy approximation mode (<cite>“none”</cite> or <cite>“tanh”</cite>).</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>approximate</strong> (<em>string</em>)</span><span class="tt-api-param-desc">Legacy approximation mode (<cite>“none”</cite> or <cite>“tanh”</cite>). A separate overload: pass either <cite>variant</cite> or <cite>approximate</cite>, not both; it has no default when used.</span></p></li>
 <li><p><span class="tt-api-param-name"><strong>memory_config</strong> (<em>ttnn.MemoryConfig</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">Memory configuration for the output tensor. Defaults to <cite>None</cite>.</span></p></li>
 </ul>
 </dd>
