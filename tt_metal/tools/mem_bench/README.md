@@ -39,10 +39,12 @@ benchmark [--benchmark_list_tests={true|false}]
           [--v=<verbosity>]
           [--help] Shows this help message
           [--full] Run all tests
+          [--device-id=<id>] Use specific device ID instead of auto-selection
 
 Counters
           bytes_per_second: Aggregate Host copy to hugepage bandwidth. 0 if not measured.
-          dev_bw: Average device core PCIe pull bandwidth. 0 if not measured.
+          dev_bw: Average single device core PCIe r/w bandwidth. 0 if not measured.
+          kernel_0: Single core PCIe r/w bandwidth. 0 if not measured.
           min_dev_bw, min_dev_id: Slowest device in the multi device tests.
 ```
 
