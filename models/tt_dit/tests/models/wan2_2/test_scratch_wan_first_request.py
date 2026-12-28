@@ -235,7 +235,7 @@ def run_case(pipe, image, w, h, frames, steps, kernel_root, entries, traced=Fals
         print(f"WAN_STEP begin {w}x{h}x{frames} {run} at {time.time():.3f}", file=sys.stderr, flush=True)
         e0, k0, d0 = entries(), _kernels(kernel_root), _dram_mb(mesh_device)
         t = time.perf_counter()
-        pipe(
+        video = pipe(
             prompts=[DEMO_PROMPT],
             image_prompt=[ImagePrompt(image=image.resize((w, h)), frame_pos=0)],
             num_inference_steps=steps,
@@ -257,6 +257,15 @@ def run_case(pipe, image, w, h, frames, steps, kernel_root, entries, traced=Fals
             f"{_kernels(kernel_root) - k0} kernels, DRAM/chip {d0:.0f} -> {_dram_mb(mesh_device):.0f} MB",
             flush=True,
         )
+        if run == "first" and os.environ.get("WAN_SCRATCH_OUT"):
+            # The first, middle and last frames side by side, to check the video.
+            import numpy as np
+            from PIL import Image
+
+            v = np.asarray(video)
+            v = v.reshape(-1, *v.shape[-3:])
+            strip = np.concatenate([v[0], v[len(v) // 2], v[-1]], axis=1).astype(np.uint8)
+            Image.fromarray(strip).save(Path(os.environ["WAN_SCRATCH_OUT"]) / f"wan_{w}x{h}x{frames}_{len(v)}f.png")
         if run == "first" and os.environ.get("WAN_SCRATCH_ACCOUNT"):
             held: dict[str, float] = {}
             _account(vars(pipe), "", held, set())
