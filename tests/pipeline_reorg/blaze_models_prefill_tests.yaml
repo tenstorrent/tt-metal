@@ -1149,7 +1149,7 @@
       set -eo pipefail
       export OMP_NUM_THREADS=$(nproc)
       export HF_HUB_CACHE=/mnt/models/huggingface/hub
-      export GLM54_HF_MODEL=/mnt/weka/model-cache/scratch/zai-org/GLM-5.4-Cache/checkpoint-cd20088d
+      export GLM54_HF_MODEL=/mnt/weka/model-weights/llm/zai-org/GLM-5.4-BF16
       uv pip install -r models/demos/glm53_flash/requirements.txt
       python3 -m pytest models/demos/glm53_flash/tests/test_vision.py -vvv --tb=short | tee /tmp/glm_vision.out
       ! grep -qE "[0-9]+ skipped" /tmp/glm_vision.out || { echo "::error::test_vision.py: tests were skipped"; exit 1; }
