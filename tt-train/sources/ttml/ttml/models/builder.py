@@ -240,11 +240,8 @@ def from_hf(
         spec = hf_dir_or_spec
         cfg_tp = getattr(spec.config, "tp_strategy", None)
         _check_fsdp_compat(
-            has_lora=spec.lora is not None or spec.lora_config is not None,
-            has_tp=bool(
-                (spec.tp_strategy is not None and spec.tp_strategy.tensor_parallel)
-                or (isinstance(cfg_tp, TPStrategy) and cfg_tp.tensor_parallel)
-            ),
+            has_lora=spec.lora_config is not None,
+            has_tp=bool(isinstance(cfg_tp, TPStrategy) and cfg_tp.tensor_parallel),
         )
     else:
         if tp_strategy is not None and not isinstance(tp_strategy, TPStrategy):
