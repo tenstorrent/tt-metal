@@ -222,6 +222,7 @@ def test_production_local_trace(mesh_device, tp_axis, device_params, local_rows)
 def test_multi_update_relay_trace(mesh_device, device_params, request, case):
     """A single capture follows alternating slots, a split rank, new prompts and short continuations."""
     from models.demos.common.prefill.chunk_layout import rotate_chunk_tokens
+    from models.demos.deepseek_v3_d_p.tests.measure.trace import assert_l1_invariant
     from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import chunk_to_device
     from models.demos.deepseek_v3_d_p.tt.kda.multi_update import multi_update_bounds
     from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import device_scalar
@@ -281,7 +282,14 @@ def test_multi_update_relay_trace(mesh_device, device_params, request, case):
         bounds = multi_update_bounds(mesh, 0, 0, chunk, block.updates, metadata)
         return block.forward_slot(staged, state.kda_states, layer=0, slot=0, start=0, bounds=bounds)
 
-    ttnn.deallocate(run())
+    def fresh_forward():
+        # A start at zero discards any previous carry and convolution history.
+        output = run()
+        result = live(output, 0, chunk)
+        ttnn.deallocate(output)
+        return result, read(0, 0, chunk)
+
+    assert_l1_invariant(mesh, fresh_forward, fresh_forward())
     with TracedStep(mesh, run) as trace:
         trace.capture()
         for (slot, start, length), (x, want, slots) in zip(chunks, cases, strict=True):

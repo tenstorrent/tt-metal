@@ -18,6 +18,25 @@ TracedStep = partial(trace.TracedStep, controller_factory=SubDeviceTraceControll
 measure_host = partial(trace.measure_host, controller_factory=SubDeviceTraceController)
 
 
+def assert_l1_invariant(mesh, run, expected):
+    """Repeat a warmed step with 64 KiB less free L1 per core. Check program reuse and every returned field."""
+    grid = mesh.compute_with_storage_grid_size()
+    programs = mesh.num_program_cache_entries()
+    extra = ttnn.empty(
+        (1, 1, grid.x * grid.y * 32, 1024),
+        device=mesh,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        memory_config=ttnn.L1_MEMORY_CONFIG,
+    )
+    try:
+        actual = run()
+        assert mesh.num_program_cache_entries() == programs
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    finally:
+        ttnn.deallocate(extra)
+
+
 def device_samples_us(mesh_device, step, samples=7):
     """Sum each program's slowest chip after two untimed calls. The step returns an owned tensor."""
 
