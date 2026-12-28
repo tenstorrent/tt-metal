@@ -121,8 +121,8 @@ void PrepareChunkRecurrenceOperation::validate_on_program_cache_miss(
             "per head group of 32 and per update respectively, with matching tokens and zero beta offset");
     } else {
         TT_FATAL(
-            k_shape == q_shape && (g_shape == q_shape || (g_shape[1] == q_shape[1] && g_shape[2] == attrs.num_heads)),
-            "prepare_chunk_recurrence: q and k must match and g needs one log gate per key channel or head");
+            k_shape == q_shape && g_shape == q_shape,
+            "prepare_chunk_recurrence: q, k, and g must have matching shapes");
         TT_FATAL(
             v_shape[1] == q_shape[1], "prepare_chunk_recurrence: q, k, v, and g must have matching sequence lengths");
         TT_FATAL(

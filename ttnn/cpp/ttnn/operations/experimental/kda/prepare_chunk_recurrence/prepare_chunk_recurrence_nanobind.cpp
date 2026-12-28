@@ -34,9 +34,8 @@ void bind_prepare_chunk_recurrence(nb::module_& mod) {
             q (ttnn.Tensor): Flat queries ``[1, T, H*K]`` in BFLOAT16.
             k (ttnn.Tensor): Flat keys ``[1, T, H*K]`` in BFLOAT16.
             v (ttnn.Tensor): Flat values ``[1, T, H*V]`` in BFLOAT16.
-            g (ttnn.Tensor): BFLOAT16 log decays. Use ``[1, T, H*K]`` for per-key gates
-                or ``[1, T, H]`` for one scalar per head. For scalar gates the kernel
-                computes each interval's decay directly from nonpositive log gates.
+            g (ttnn.Tensor): BFLOAT16 log decays, one per key channel ``[1, T, H*K]``
+                or one per head in a single tile ``[1, T, 32]`` for multi-update input.
             beta (ttnn.Tensor): Pre-sigmoid per-token update strengths: a token-major BFLOAT16 tensor
                 ``[1, T, columns]`` whose ``H`` columns from ``beta_logits_column_offset`` hold the logits,
                 such as the fused input projection. Preparation reads them in place and applies the

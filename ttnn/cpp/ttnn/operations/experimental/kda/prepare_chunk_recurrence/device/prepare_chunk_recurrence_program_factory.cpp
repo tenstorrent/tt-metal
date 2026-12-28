@@ -73,7 +73,7 @@ ttnn::device_operation::MeshWorkloadArtifacts PrepareChunkRecurrenceProgramFacto
     const auto& device = q.device();
 
     const uint32_t num_heads = attrs.num_heads;
-    const bool scalar_gate = (attrs.updates_per_token > 1) || in.g.logical_shape()[2] == num_heads;
+    const bool scalar_gate = attrs.updates_per_token > 1;
     const uint32_t num_chunks = attrs.num_chunks;
     constexpr uint32_t Ct = 1;
     const uint32_t Kt = attrs.key_dim / TILE_WIDTH;
@@ -218,7 +218,6 @@ ttnn::device_operation::MeshWorkloadArtifacts PrepareChunkRecurrenceProgramFacto
             {{"Ct", Ct},
              {"Kt", Kt},
              {"Vt", Vt},
-             {"gate_width_tiles", scalar_gate ? static_cast<uint32_t>(in.g.padded_shape()[-1]) / TILE_WIDTH : 0U},
              {"beta_width_tiles", static_cast<uint32_t>(in.beta.padded_shape()[-1]) / tt::constants::TILE_WIDTH},
              {"beta_offset_tiles", attrs.beta_logits_column_offset / tt::constants::TILE_WIDTH},
              {"batch_items", batch}},

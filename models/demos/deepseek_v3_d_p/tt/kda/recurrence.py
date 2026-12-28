@@ -385,7 +385,6 @@ class KDARecurrence:
         value_dim: int,
         batch: int = 1,
         gate_scale: float = 1.0,
-        sequence_sharded: bool = True,
         preparation_l1_mask: int = 0,
         heads_per_relay_core: int = 2,
         updates_per_token: int = 1,
@@ -395,7 +394,6 @@ class KDARecurrence:
         if not 0 <= preparation_l1_mask < 1 << 7:
             raise ValueError("The preparation L1 mask has seven output bits")
         self.preparation_l1_mask = preparation_l1_mask
-        # Opt in only for the 128-channel emitting summary with eight workers per head.
         # Preparation multiplies the gate by gate_scale before its cumulative sum.
         self._gate_scale = gate_scale
         preparation = ttnn.init_device_compute_kernel_config(
@@ -458,8 +456,7 @@ class KDARecurrence:
             batch, local_rows, heads, key_dim, value_dim, KDA_CHUNK_SIZE, local_rows // KDA_CHUNK_SIZE
         )
         self._sequence_parallel_axis = sequence_parallel_axis
-        # Head-sharded callers can hold complete, chronologically ordered sequences on each chip.
-        self._sequence_parallel = sequence_sharded and (
+        self._sequence_parallel = (
             isinstance(device, ttnn.MeshDevice) and tuple(device.shape)[sequence_parallel_axis] > 1
         )
         grouped = not self._sequence_parallel and program_config.local_scan_strategy == "grouped"
@@ -551,13 +548,6 @@ class KDARecurrence:
         ):
             raise ValueError("recurrence beta shape does not match constructed geometry")
         for name, tensor in (("q", q), ("k", k), ("v", v), ("gate", gate)):
-            # Head-wise gates share a single log decay across all key channels.
-            if (
-                self.updates_per_token == 1
-                and name == "gate"
-                and tensor.shape == ttnn.Shape([1, geometry.local_rows, geometry.heads])
-            ):
-                continue
             if tensor.shape != self._input_shapes[name]:
                 raise ValueError(f"recurrence {name} shape does not match constructed geometry")
 
