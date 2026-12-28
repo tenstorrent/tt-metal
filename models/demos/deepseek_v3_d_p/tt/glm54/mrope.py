@@ -8,6 +8,7 @@ share a time index and advance across the merged patch grid. The following
 text resumes after the larger grid dimension.
 """
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import torch
@@ -26,11 +27,7 @@ class ImageGrid:
     width: int
 
     def __post_init__(self) -> None:
-        if (
-            not all(type(x) is int for x in (self.start, self.height, self.width))
-            or self.start < 0
-            or min(self.height, self.width) <= 0
-        ):
+        if self.start < 0 or min(self.height, self.width) <= 0:
             raise ValueError(f"Invalid image grid {self}")
 
     @property
@@ -51,7 +48,7 @@ class ImagePositions:
 
     def validate(self, start: int, end: int) -> None:
         first = self.grids[0].start if self.grids else start
-        if type(self.offset) is not int or not -min(first, start) <= self.offset <= 0:
+        if not -min(first, start) <= self.offset <= 0:
             raise ValueError(f"Invalid incoming image offset {self.offset} for [{start}, {end})")
         prev = 0
         for grid in self.grids:
@@ -72,9 +69,9 @@ class ImagePositions:
         return ids
 
 
-def _axes() -> torch.Tensor:
-    # GLM cycles T/H/W per pair and advances past exhausted axes.
-    remaining = [8, 12, 12]
+def pair_axes(mrope_section: Sequence[int]) -> torch.Tensor:
+    """Position axis of each rotary pair. GLM cycles T/H/W per pair and advances past exhausted axes."""
+    remaining = list(mrope_section)
     axes = []
     for lane in range(sum(remaining)):
         axis = lane % 3
@@ -85,15 +82,17 @@ def _axes() -> torch.Tensor:
     return torch.tensor(axes)
 
 
-_AXES = _axes()
-
-
 def chunk_tables(
-    start: int, chunk_size: int, sp: int, positions: ImagePositions, inv_freq: torch.Tensor
+    start: int,
+    chunk_size: int,
+    sp: int,
+    positions: ImagePositions,
+    inv_freq: torch.Tensor,
+    axes: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """BF16 cos/sin for a validated chunk, in the block-cyclic token input's chip order."""
     physical = torch.tensor(rotated_chunk_positions(start, sp, chunk_size // sp)).flatten()
-    angles = positions.coordinates(physical).index_select(1, _AXES).float() * inv_freq
+    angles = positions.coordinates(physical).index_select(1, axes).float() * inv_freq
     cos, sin = cos_sin_from_angles(angles)
     return cos.bfloat16(), sin.bfloat16()
 
@@ -116,6 +115,9 @@ class ChunkRotaryTables:
         self.inv_freq = setup.inv_freq
         if self.inv_freq.shape != (32,) or self.inv_freq.dtype != torch.float32:
             raise ValueError("GLM-5.4 requires 32 FP32 inverse frequencies")
+        self.axes = pair_axes(setup.hf_config.mrope_section)
+        if self.axes.shape != self.inv_freq.shape:
+            raise ValueError(f"mrope_section {setup.hf_config.mrope_section} must cover every rotary pair")
         self.coords = [
             (ttnn.MeshCoordinate(y, x), (y, x)[sp_axis]) for y in range(mesh.shape[0]) for x in range(mesh.shape[1])
         ]
@@ -144,7 +146,7 @@ class ChunkRotaryTables:
 
     def _write(self, start: int, positions: ImagePositions) -> None:
         offsets = [row * 64 * 2 for row in chunk_start_rows(start, self.sp, self.local)]
-        rows_by_table = chunk_tables(start, self.chunk_size, self.sp, positions, self.inv_freq)
+        rows_by_table = chunk_tables(start, self.chunk_size, self.sp, positions, self.inv_freq, self.axes)
         for name, rows in zip(("cos_matrix", "sin_matrix"), rows_by_table):
             # TT BF16 tile order: tile row, tile column, then four 16x16 faces.
             # Region offsets and lengths are whole tile pages, replicated across TP.

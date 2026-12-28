@@ -15,7 +15,13 @@ from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import glm_5_4_hf_con
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_xy_device_params
 from models.demos.deepseek_v3_d_p.tests.glm54.two_bank_sparse_sdpa_perf_case import replicated_uint32_scalar
 from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
-from models.demos.deepseek_v3_d_p.tt.glm54.mrope import ChunkRotaryTables, ImageGrid, ImagePositions, chunk_tables
+from models.demos.deepseek_v3_d_p.tt.glm54.mrope import (
+    ChunkRotaryTables,
+    ImageGrid,
+    ImagePositions,
+    chunk_tables,
+    pair_axes,
+)
 from models.demos.deepseek_v3_d_p.tt.glm54.runtime import TtGlm54Runtime
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import TtIndexer
 from models.demos.deepseek_v3_d_p.tt.mla.mla import ttMLA
@@ -48,9 +54,9 @@ def test_host_rotated_tables(start):
     # The first image crosses a tile boundary, the second a chunk boundary. The third lies inside one chunk.
     images = [ImageGrid(3 * TILE - 1, 2, 6), ImageGrid(CHUNK - 1, 3, 4), ImageGrid(6250, 10, 9)]
     current, phases = _case(start, images)
-    for table, want in zip(
-        chunk_tables(start, CHUNK, SP, current, rope_inv_freq(glm_5_4_hf_config())), (phases.real, phases.imag)
-    ):
+    cfg = glm_5_4_hf_config()
+    tables = chunk_tables(start, CHUNK, SP, current, rope_inv_freq(cfg), pair_axes(cfg.mrope_section))
+    for table, want in zip(tables, (phases.real, phases.imag)):
         torch.testing.assert_close(
             table.view(CHUNK, ROPE_DIM).float(), want.repeat_interleave(2, dim=1), rtol=0, atol=0.004
         )
@@ -60,9 +66,8 @@ def test_host_rotated_tables(start):
 def test_fresh_text_matches_original_indexed_tables(start):
     cfg = glm_5_4_hf_config(start + CHUNK)
     physical = torch.tensor(rotated_chunk_positions(start, SP, CHUNK // SP)).flatten()
-    for table, original in zip(
-        chunk_tables(start, CHUNK, SP, ImagePositions(), rope_inv_freq(cfg)), get_cos_sin_matrix(cfg)
-    ):
+    tables = chunk_tables(start, CHUNK, SP, ImagePositions(), rope_inv_freq(cfg), pair_axes(cfg.mrope_section))
+    for table, original in zip(tables, get_cos_sin_matrix(cfg)):
         assert torch.equal(table, original[:, :, physical].bfloat16())
 
 

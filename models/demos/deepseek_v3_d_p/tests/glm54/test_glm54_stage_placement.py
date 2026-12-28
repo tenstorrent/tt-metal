@@ -144,6 +144,7 @@ def test_release_checkpoint_loads_its_gates_and_cache(tmp_path, monkeypatch, exp
         "loop_layers": 28,
         "loop_cycles": 2,
         "loop_swa_window": 128,
+        "rope_parameters": {"mrope_section": [10, 11, 11]},
     }
     release = {"model_type": "glm_loop", "text_config": text}
     if model == "GLM-5.4":
@@ -161,6 +162,7 @@ def test_release_checkpoint_loads_its_gates_and_cache(tmp_path, monkeypatch, exp
     adapter = GLM54Adapter()
     config = adapter.load_hf_config()
     assert adapter.hf_model_path == str(tmp_path)
+    assert config.mrope_section == (10, 11, 11)
     assert adapter.hf_repo_id == f"zai-org/{model}"
     assert adapter.ttnn_cache_default == f"/mnt/weka/model-cache/scratch/zai-org/{model}-Cache/{model}-Cache-prefill"
     assert config.quantization_config == release.get("quantization_config")

@@ -53,11 +53,12 @@ def test_check_assumptions_reports_a_mismatch():
     assert any(m.startswith("A1b: loop_count = '<missing>'") for m in mismatches)
 
 
-def test_config_is_glm53_plus_loop_fields():
+def test_config_is_glm53_plus_loop_and_mrope_fields():
     glm53, glm54 = vars(glm_5_3_hf_config()), vars(glm_5_4_hf_config())
     assert {k: glm54[k] for k in glm53} == glm53
     assert set(glm54) - set(glm53) == {
         "loop_first_layer", "loop_last_layer", "loop_count", "loop_window_size", "loop_window_format",
+        "mrope_section",
     }  # fmt: skip
     assert list(GLM54Config.loop_layers()) == list(range(26, 54))
 

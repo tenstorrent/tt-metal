@@ -234,7 +234,7 @@ class TtGlm54Runtime(TtPrefillRuntime):
 
     def _stage_image(self, slot_id, actual_start, actual_end, positions: ImagePositions) -> None:
         """Reject invalid image metadata before changing any rotary row, then write the chunk's rotations."""
-        if not all(type(v) is int for v in (slot_id, actual_start, actual_end)):
+        if None in (slot_id, actual_start, actual_end):
             raise ValueError("Image positions require host slot and chunk bounds")
         self._check_chunk_bounds(slot_id, actual_start, actual_end)
         if actual_start < 0 or actual_start % CHUNK_START_ALIGN:
