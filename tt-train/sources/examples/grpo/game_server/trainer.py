@@ -38,6 +38,12 @@ class ConnectionServerGRPOTrainer(GRPOTrainer):
     ) -> None:
         if hf_model.spec.lora_config is None:
             raise ValueError("ConnectionServerGRPOTrainer: the model has no LoRA. Pass 'lora' to ttml.models.from_hf.")
+        model_limit = hf_model.spec.config.max_position_embeddings
+        if config.max_completion_length > model_limit:
+            raise ValueError(
+                f"max_completion_length is {config.max_completion_length}, but the model was loaded for at most "
+                f"{model_limit} tokens."
+            )
         self._client = GameServerClient(server)
         self._lora_sync = LoraSync(lora_sync, self._client, hf_model.hf_spec)
         self._client.connect()

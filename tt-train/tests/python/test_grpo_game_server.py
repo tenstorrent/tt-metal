@@ -259,7 +259,7 @@ def test_source_sends_the_lora_after_each_step_but_not_before_training(server, c
     assert server.control.lora == (1, f"{tmp_path}/v1")
 
 
-def _trainer(server, monkeypatch, tmp_path, optimize):
+def _trainer(server, monkeypatch, tmp_path, optimize=None, model_limit=8):
     """A trainer for 2 batches of 2 games. The device and the training math are faked."""
     for module in (grpo_trainer, trainer_module):
         monkeypatch.setattr(module, "resolve_batch_layout", lambda: SimpleNamespace(num_shards=1))
@@ -288,8 +288,9 @@ def _trainer(server, monkeypatch, tmp_path, optimize):
     )
     for _ in range(4):
         server.games.put(_wire_game(model_version=0))
+    model_spec = SimpleNamespace(lora_config="lora", config=SimpleNamespace(max_position_embeddings=model_limit))
     return ConnectionServerGRPOTrainer(
-        SimpleNamespace(model=SimpleNamespace(), hf_spec=None, spec=SimpleNamespace(lora_config="lora")),
+        SimpleNamespace(model=SimpleNamespace(), hf_spec=None, spec=model_spec),
         SimpleNamespace(pad_token_id=0, eos_token_id=2),
         config,
         server=GameServerSpec(address=server.address, stop_server_on_close=True),
@@ -320,3 +321,8 @@ def test_trainer_disconnects_when_training_fails(server, commands, monkeypatch, 
         trainer.train()
     assert server.control.lora is None
     assert server.control.stopped
+
+
+def test_trainer_rejects_games_longer_than_the_model_allows(server, monkeypatch, tmp_path, expect_error):
+    with expect_error(ValueError, "max_completion_length is 8, but the model was loaded for at most 4 tokens"):
+        _trainer(server, monkeypatch, tmp_path, model_limit=4)
