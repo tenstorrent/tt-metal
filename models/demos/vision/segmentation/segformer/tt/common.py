@@ -142,3 +142,27 @@ def fold_batch_norm2d_into_conv2d(conv, bn):
     bias = shift - running_mean * (scale / torch.sqrt(running_var + eps))
     bias = torch.reshape(bias, (1, 1, 1, -1))
     return weight, bias
+
+
+def largest_divisor_at_most(n, limit):
+    """Largest divisor of n that is at most limit."""
+    for d in range(min(n, limit), 0, -1):
+        if n % d == 0:
+            return d
+    return 1
+
+
+def height_sharded_input_memory_config(device, shape):
+    """L1 memory config of an NCHW row-major input: its N * C * H rows height-sharded over the largest number of
+    the device's cores that divides them, W values per row."""
+    n, c, h, w = shape
+    grid = device.compute_with_storage_grid_size()
+    rows = n * c * h
+    num_cores = largest_divisor_at_most(rows, grid.x * grid.y)
+    return ttnn.create_sharded_memory_config(
+        (rows // num_cores, w),
+        core_grid=ttnn.num_cores_to_corerangeset(num_cores, grid, row_wise=True),
+        strategy=ttnn.ShardStrategy.HEIGHT,
+        orientation=ttnn.ShardOrientation.ROW_MAJOR,
+        use_height_and_width_as_shard_shape=True,
+    )

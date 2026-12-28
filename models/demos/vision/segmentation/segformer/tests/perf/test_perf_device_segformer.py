@@ -5,13 +5,14 @@
 import pytest
 
 import models.perf.device_perf_utils as perf_utils
+from models.common.utility_functions import is_blackhole
 
 
 @pytest.mark.models_device_performance_bare_metal
 @pytest.mark.parametrize(
     "batch_size, expected_perf",
     [
-        [1, 211],
+        [1, 407.34 if is_blackhole() else 211],
     ],
 )
 def test_perf_device_segformer_segmentation(batch_size, expected_perf, model_location_generator):

@@ -9,7 +9,6 @@ import torch
 from loguru import logger
 
 import ttnn
-from models.common.utility_functions import run_for_wormhole_b0
 from models.demos.vision.segmentation.segformer.runner.performant_runner import SegformerTrace2CQ
 
 
@@ -35,7 +34,6 @@ def run_segformer_trace_2cqs_inference(
     )
 
 
-@run_for_wormhole_b0()
 @pytest.mark.parametrize(
     "device_params", [{"l1_small_size": 79104, "trace_region_size": 6434816, "num_command_queues": 2}], indirect=True
 )
@@ -47,7 +45,6 @@ def test_segformer_e2e(device, batch_size, model_location_generator):
     run_segformer_trace_2cqs_inference(device, batch_size, model_location_generator)
 
 
-@run_for_wormhole_b0()
 @pytest.mark.parametrize(
     "device_params", [{"l1_small_size": 79104, "trace_region_size": 6434816, "num_command_queues": 2}], indirect=True
 )

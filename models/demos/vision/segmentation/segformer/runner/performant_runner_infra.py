@@ -8,7 +8,7 @@ from loguru import logger
 from ttnn.model_preprocessing import ParameterDict, ParameterList, preprocess_model_parameters
 
 import ttnn
-from models.common.utility_functions import divup, is_wormhole_b0
+from models.common.utility_functions import divup
 from models.demos.utils.common_demo_utils import get_mesh_mappers
 from models.demos.vision.segmentation.segformer.common import load_config, load_torch_model
 from models.demos.vision.segmentation.segformer.reference.segformer_for_semantic_segmentation import (
@@ -20,6 +20,7 @@ from models.demos.vision.segmentation.segformer.tests.pcc.test_segformer_decode_
 from models.demos.vision.segmentation.segformer.tests.pcc.test_segformer_model import (
     create_custom_mesh_preprocessor as create_custom_preprocessor_model,
 )
+from models.demos.vision.segmentation.segformer.tt.common import height_sharded_input_memory_config
 from models.demos.vision.segmentation.segformer.tt.ttnn_segformer_for_semantic_segmentation import (
     TtSegformerForSemanticSegmentation,
 )
@@ -119,11 +120,6 @@ class SegformerTestInfra:
         )
 
     def setup_l1_sharded_input(self, device, torch_input_tensor=None, min_channels=8):
-        if is_wormhole_b0():
-            core_grid = ttnn.CoreGrid(y=8, x=8)
-        else:
-            exit("Unsupported device")
-        num_devices = device.get_num_devices()
         # torch tensor
         torch_input_tensor = self.torch_input if torch_input_tensor is None else torch_input_tensor
         n, c, h, w = torch_input_tensor.shape
@@ -134,11 +130,7 @@ class SegformerTestInfra:
 
         assert n % self.num_devices == 0, f"n isn't evenly divided by the available number of devices"
         n = n // self.num_devices if n // self.num_devices != 0 else n
-        input_mem_config = ttnn.create_sharded_memory_config(
-            [n, c, h, w],
-            ttnn.CoreGrid(x=8, y=8),
-            ttnn.ShardStrategy.HEIGHT,
-        )
+        input_mem_config = height_sharded_input_memory_config(device, [n, c, h, w])
         # torch_input_tensor = torch_input_tensor.permute(0, 2, 3, 1)
         # torch_input_tensor = F.pad(torch_input_tensor, (0, 13))
         input_tensor = [torch_input_tensor[i].unsqueeze(0) for i in range(torch_input_tensor.shape[0])]
