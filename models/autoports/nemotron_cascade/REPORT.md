@@ -1,4 +1,4 @@
-Current item — Tau3 replay and intermediate context controls | 2026-12-28T05:49:38Z | Next — measure inherited state in the later layers | B1 32768 DRAM 63.42%
+Current item — bound expert correction at the later layers | 2026-12-28T05:54:30Z | Next — late attention and recurrence controls | B1 32768 DRAM 63.42%
 
 ## Release gates
 
@@ -919,3 +919,9 @@ The earlier 269cf256a5a reconstruction saw a .007175 relative change in post-att
 #### Additional context controls
 
 * Estimate .06 h implementation and mask checks, 1.25 h CPU, 1.05 h device. Observe the same trajectory at 32768, 65536, then multiples of 131072 through 917504, plus the original final comparison. The first number is the prompt length before 384 teacher inputs. Every 385-logit window retains the original mask rule. The tokenizer produced 2,658,715 tokens before cropping as in the original generator. The selected 1,048,576 IDs and both endpoint masks match the frozen input. Eligible counts in order are 358, 349, 367, 368, 351, 351, 356, 354, 349, 351. Regenerate the last nine CPU layers after the saved full-sequence post-42 checkpoint, with a required exact comparison to max.pt. Then replay each prefix cold and restored on 6b99aafd2d2. These extra windows test position dependence. Show both existing sets of bounds unchanged. No interpolation of results into an unobserved or reduced context limit.
+
+* Tau3 conditional device study b0678d09342 20261228-054733, 328.11 s (.0911 h). No serving or kernel changes from 6b99aafd2d2. On ten independently reconstructed prompts, cold and restored logits matched exactly at all 224,788,480 entries. Each restore used an actual recurrent cache hit and the original aligned attention reuse count, seeded from the shared input prefix in a preceding request. At 131 QB2 P(EOS)=.253590 and FP32 .253016. Both rank ID 13 first, EOS second. KL .00002108. At control 115 all 356 top choices agreed, p95 .0001462. First EOS probability 3.03e−8 TT and 2.90e−8 FP32. This does not indicate damage from cache reuse or an implausible sampled stop.
+
+#### Late expert arithmetic bounds
+
+* Test whether clipping the unpaired high activation at the largest representable in-band coefficient could reduce error in later expert projections. Use the inferred K8 error model on 6b99aafd2d2 suffix rows at all 19 unpaired expert layers. Compare K8 and K16 grid sharing at 3 and 4 fraction bits with and without clipping. The two BF16 activation components stay resident, so no additional reads or matmuls. Clipping costs one exponent copy and four SFPU min/max per group. Estimate .04 h CPU. A consistent projected decrease of 20% would be similar to the earlier three-bit change and justify a layer probe. Also check a third component as a saturation control. The extra 90 tiles for it in the current implementation exceed the activation scratch budget.
