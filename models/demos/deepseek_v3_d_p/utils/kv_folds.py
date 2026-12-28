@@ -32,6 +32,8 @@ import torch
 from safetensors import safe_open
 
 INDEX_KEY_DIM = 128
+# Leading dimensions RoPE rotates.
+INDEX_ROPE_DIM = 64
 # Values under one shared exponent, and the magnitude bits of each.
 BFP4_GROUP = 16
 BFP4_MAGNITUDE_BITS = 3
@@ -39,6 +41,8 @@ BFP4_MAGNITUDE_BITS = 3
 FOLDED_KEY_LIMIT = 7.0
 # The weights the fold changes, by weight-cache stem.
 INDEXER_KEY_FOLDED = ("wq_b_repl", "wk", "k_norm", "k_norm_bias")
+# Float32 rounding of the two maps' product.
+_INVERSE_TOLERANCE = 1e-3
 
 
 @dataclasses.dataclass(frozen=True)
@@ -51,6 +55,34 @@ class IndexerKeyFold:
     offset: torch.Tensor
     key_matrix: torch.Tensor
     query_map: torch.Tensor
+
+    def __post_init__(self) -> None:
+        """Refuses a fold of another width, with values that are not finite, or that the rotation or the 1 would break."""
+        square = (INDEX_KEY_DIM, INDEX_KEY_DIM)
+        shapes = {"order": (INDEX_KEY_DIM,), "offset": (INDEX_KEY_DIM,), "key_matrix": square, "query_map": square}
+        for name, shape in shapes.items():
+            values = getattr(self, name)
+            if tuple(values.shape) != shape or not values.isfinite().all():
+                raise ValueError(f"index key fold: {name} must be finite {shape}, got {tuple(values.shape)}")
+        if self.order.sort().values.tolist() != list(range(INDEX_KEY_DIM)):
+            raise ValueError("index key fold: order must be a permutation")
+        if self.order[:INDEX_ROPE_DIM].tolist() != list(range(INDEX_ROPE_DIM)) or self.offset[:INDEX_ROPE_DIM].any():
+            raise ValueError("index key fold: the rotated dimensions stay in place and keep their mean")
+        one = torch.eye(INDEX_KEY_DIM, dtype=self.key_matrix.dtype)[-1]
+        if not all(torch.allclose(line, one, atol=1e-6) for line in (self.key_matrix[-1], self.key_matrix[:, -1])):
+            raise ValueError("index key fold: the key matrix must leave the last value alone")
+        if not torch.equal(self.query_map[-1], self.offset):
+            raise ValueError("index key fold: the query map's last row is the keys' offset")
+        scales = self.query_map.diagonal()[:INDEX_ROPE_DIM]
+        if not (
+            torch.equal(self.query_map[:INDEX_ROPE_DIM, :INDEX_ROPE_DIM], scales.diag())
+            and torch.equal(scales[::2], scales[1::2])
+        ):
+            raise ValueError("index key fold: the query map may only scale a rotated pair")
+        stored = (spreading_matrix().T @ self.key_matrix.double())[:-1, :-1]
+        kept = self.query_map[:-1, self.order[:-1]].double().T @ stored
+        if not torch.allclose(kept, torch.eye(INDEX_KEY_DIM - 1, dtype=torch.float64), atol=_INVERSE_TOLERANCE):
+            raise ValueError("index key fold: the query map must undo the key matrix")
 
     @classmethod
     def load(cls, path: str | Path, layer: int) -> "IndexerKeyFold":

@@ -9,9 +9,8 @@ The fold drops one NoPE key dimension, whose share of the scores is lost.
 import torch
 from safetensors.torch import save_file
 
-from models.demos.deepseek_v3_d_p.utils.kv_folds import INDEX_KEY_DIM, spreading_matrix
+from models.demos.deepseek_v3_d_p.utils.kv_folds import INDEX_KEY_DIM, INDEX_ROPE_DIM, spreading_matrix
 
-ROPE_VALUES = 64
 DROPPED_KEY_DIM = 100
 
 
@@ -22,10 +21,10 @@ def save_synthetic_folds(path, key_bias: torch.Tensor, layer: int, seed: int = 0
     order[[DROPPED_KEY_DIM, -1]] = order[[-1, DROPPED_KEY_DIM]]
     # RoPE's dimensions have no mean.
     offset = key_bias.float().clone()
-    offset[:ROPE_VALUES] = 0
+    offset[:INDEX_ROPE_DIM] = 0
     whitening = torch.eye(INDEX_KEY_DIM, dtype=torch.float64)
-    nope = slice(ROPE_VALUES, INDEX_KEY_DIM - 1)
-    size = INDEX_KEY_DIM - 1 - ROPE_VALUES
+    nope = slice(INDEX_ROPE_DIM, INDEX_KEY_DIM - 1)
+    size = INDEX_KEY_DIM - 1 - INDEX_ROPE_DIM
     whitening[nope, nope] = torch.linalg.qr(torch.randn(size, size, generator=generator, dtype=torch.float64))[0]
     query_map = torch.linalg.inv(whitening).T @ torch.eye(INDEX_KEY_DIM, dtype=torch.float64)[order]
     query_map[-1] = offset

@@ -16,16 +16,13 @@ import torch
 from safetensors.torch import save_file
 
 import ttnn
-from models.demos.deepseek_v3_d_p.tests.sparse_mla.synthetic_folds import (
-    DROPPED_KEY_DIM,
-    ROPE_VALUES,
-    save_synthetic_folds,
-)
+from models.demos.deepseek_v3_d_p.tests.sparse_mla.synthetic_folds import DROPPED_KEY_DIM, save_synthetic_folds
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import TtIndexer
 from models.demos.deepseek_v3_d_p.utils.kv_folds import (
     BFP4_GROUP,
     FOLDED_KEY_LIMIT,
     INDEX_KEY_DIM,
+    INDEX_ROPE_DIM,
     IndexerKeyFold,
     encoded_keys,
     spreading_matrix,
@@ -34,8 +31,8 @@ from models.demos.deepseek_v3_d_p.utils.kv_folds import (
 KEY_FOLD_SHA256 = {
     "indexer.wk": "297c7483f58e3125088bf417b4d7f06c183dd98a504b6814dadb5d81167b253c",
     "indexer.k_norm": "55535cf8872c6c671243ac97c48facb37a50982260b1a34773613b469827b53a",
-    "indexer.k_norm_bias": "56718bd2bea26de54981d537578e9b9e02b67b8cea07270c8cb68f60bd0d0f02",
-    "indexer.wq_b": "8ed4d195bfa08c695e1f588b16f3f6730243419c78d3ba9e34e656238fae13bd",
+    "indexer.k_norm_bias": "d755d9257200e4c71cd3288a38119f21165e1c48c537742362d1c2dfb7592633",
+    "indexer.wq_b": "b89b3799d9c7a1c718bb07ca81278c6d5a14f63f00b1e5f32603656ac6e9b75f",
 }
 SPREADING_SHA256 = "74566318ad157ea8cbb6e25d0c2980cc28c35bde9b5cb15990c7f1137e231fbc"
 
@@ -52,13 +49,22 @@ def _pattern(*shape: int, multiplier: int, bound: int) -> torch.Tensor:
     return ((index * index % 8191 * multiplier + index) % (2 * bound + 1) - bound).reshape(shape).float()
 
 
-def _key_fold() -> IndexerKeyFold:
+def _key_fold(offset_step: float = 1 / 8) -> IndexerKeyFold:
+    """A valid fold whose query map is exact: powers of two on RoPE's pairs, and a triangle of ones on the rest, whose
+    inverse is one of integers. The offset is in multiples of ``offset_step``."""
     order = torch.cat((torch.arange(100), torch.arange(101, INDEX_KEY_DIM), torch.tensor([100])))
-    offset = torch.cat((torch.zeros(64), _pattern(64, multiplier=5, bound=16) / 8))
-    key_matrix, query_map = (
-        _pattern(INDEX_KEY_DIM, INDEX_KEY_DIM, multiplier=multiplier, bound=8) / 8 for multiplier in (3, 11)
-    )
-    return IndexerKeyFold(order, offset, key_matrix, query_map)
+    offset = _pattern(INDEX_KEY_DIM, multiplier=5, bound=16) * offset_step
+    offset[:INDEX_ROPE_DIM] = 0
+    free = INDEX_KEY_DIM - INDEX_ROPE_DIM - 1
+    pairs = torch.exp2(torch.arange(INDEX_ROPE_DIM // 2) % 3 - 1.0).repeat_interleave(2)
+    ones = torch.ones(free, free)
+    stored = torch.block_diag(pairs.diag(), ones.triu(), torch.ones(1, 1)).double()
+    # The triangle's inverse is the identity less its superdiagonal.
+    undone = torch.block_diag((1 / pairs).diag(), torch.eye(free) - ones.triu(1).tril(1), torch.ones(1, 1))
+    query_map = torch.empty(INDEX_KEY_DIM, INDEX_KEY_DIM)
+    query_map[:, order] = undone.T
+    query_map[-1] = offset
+    return IndexerKeyFold(order, offset, (spreading_matrix() @ stored).float(), query_map)
 
 
 def _indexer_weights() -> dict:
@@ -78,6 +84,34 @@ def test_folded_weights_are_decodes():
     folded = _key_fold().fold_weights(_indexer_weights())
     assert {name: _sha256(folded[name]) for name in KEY_FOLD_SHA256} == KEY_FOLD_SHA256
     assert _sha256((spreading_matrix() * 2**20).round().to(torch.int64)) == SPREADING_SHA256
+
+
+def _with(values: torch.Tensor, index, value) -> torch.Tensor:
+    changed = values.clone()
+    changed[index] = value
+    return changed
+
+
+@pytest.mark.parametrize(
+    "field, change, message",
+    [
+        ("offset", lambda offset: offset[:-1], "offset must be finite"),
+        ("key_matrix", lambda matrix: _with(matrix, (3, 5), float("nan")), "key_matrix must be finite"),
+        ("order", lambda order: _with(order, 70, 71), "order must be a permutation"),
+        ("order", lambda order: _with(order, [0, 1], torch.tensor([1, 0])), "rotated dimensions stay in place"),
+        ("offset", lambda offset: _with(offset, 0, 1), "keep their mean"),
+        ("key_matrix", lambda matrix: _with(matrix, (-1, 0), 0.5), "leave the last value alone"),
+        ("key_matrix", lambda matrix: _with(matrix, (0, -1), 0.5), "leave the last value alone"),
+        ("offset", lambda offset: offset * 2, "last row is the keys' offset"),
+        ("query_map", lambda queries: _with(queries, (0, 0), 3), "only scale a rotated pair"),
+        ("query_map", lambda queries: _with(queries, (0, 1), 1), "only scale a rotated pair"),
+        ("query_map", lambda queries: _with(queries, (80, 80), 3), "must undo the key matrix"),
+    ],
+)
+def test_a_broken_fold_is_refused(expect_error, field, change, message):
+    fold = _key_fold()
+    with expect_error(ValueError, message):
+        dataclasses.replace(fold, **{field: change(getattr(fold, field))})
 
 
 def test_a_key_only_layer_folds_without_queries():
@@ -131,7 +165,7 @@ def test_synthetic_folds_keep_the_scores(tmp_path):
     save_synthetic_folds(path, bias, layer=2)
     fold = IndexerKeyFold.load(path, 2)
     keys = torch.randn(256, INDEX_KEY_DIM, generator=generator)
-    keys[:, ROPE_VALUES:] += bias[ROPE_VALUES:]
+    keys[:, INDEX_ROPE_DIM:] += bias[INDEX_ROPE_DIM:]
     keys[:, DROPPED_KEY_DIM] = bias[DROPPED_KEY_DIM]
     queries = torch.randn(16, INDEX_KEY_DIM, generator=generator)
     folded_queries = queries @ fold.query_map.T @ spreading_matrix().float().T
@@ -164,7 +198,7 @@ def test_folded_weights_have_their_own_cache_files(tmp_path):
     assert complete(None) and not complete(fold)
     write(fold)
     assert complete(fold)
-    assert not complete(dataclasses.replace(fold, offset=fold.offset * 2))
+    assert not complete(_key_fold(offset_step=1 / 4))
 
 
 def test_spreading_matrix_keeps_the_last_value():
@@ -175,7 +209,7 @@ def test_spreading_matrix_keeps_the_last_value():
 
 
 def test_folds_load_by_layer(tmp_path):
-    first, second = _key_fold(), dataclasses.replace(_key_fold(), offset=_key_fold().offset * 2)
+    first, second = _key_fold(), _key_fold(offset_step=1 / 4)
     path = tmp_path / "folds.safetensors"
     entries = {f"layers.0.key_{name}": value for name, value in vars(first).items()}
     entries |= {f"layers.3.key_{name}": value for name, value in vars(second).items()}
