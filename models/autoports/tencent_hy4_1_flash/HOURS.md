@@ -118,3 +118,5 @@
 | Prefix cache: which window snapshots go first (a4b9b169314) (lead) | 0.3 | 0.1 for code and test (18:52-18:57Z), then 0.6 of boards for the soak and 1.0 for the repeated checks | 8 users with 118,784 tokens: first token from the cache instead of read again | 99.5 -> 0.87 s |
 | Round 2 on b65827b9127 (stopped for the fix) and round 3 on a4b9b169314: checks, speed, API tests (lead) | 1.2 each | 0.5 and 0.5 | - | 22 of 22 twice; 128/128 162.6 and 157.3 tok/s |
 | Evals of round 3 (lead; mostly waiting) | 5 | short 0.35, SWE-bench Pro 0.63, Terminal-Bench 1.62, GPQA and MMLU-Pro see REPORT.md | - | gates 7 and 5 of 10, audited |
+| Foreign words in English replies: formats, sampler, served draws (lead) | 1.2 | 0.3 without waiting (00:25-01:25Z on the clock), boards 0.85, host 0.05 | - (a suspected defect of the sampler) | none: 92 begun, 83.7 +-16.7 expected; formats 1.08 times fp32 |
+| 128/128 on a fresh server (lead) | 0.15 | 0.1 | - (157 or 163 tok/s) | 163.4 and 162.6: the 157.3 was one run's scatter |

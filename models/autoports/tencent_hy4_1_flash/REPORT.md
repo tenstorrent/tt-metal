@@ -1,6 +1,6 @@
-Status: current: words in foreign scripts in the evals' English replies: does the sampler draw them more often than their probability says (test_foreign, the 198 GPQA replies once more) | started at: 2026-12-28T00:26:00Z | next: final report | decode DRAM utilization (b1, 32K): 0.80 (5.98 ms per step on real pages, floor 4.80; target 0.5)
+Status: current: finished, all four gates met on the build that ships, a4b9b169314 | started at: 2026-12-28T01:25:00Z | next: nothing | decode DRAM utilization (b1, 32K): 0.80 (5.98 ms per step on real pages, floor 4.80; target 0.5)
 
-# Hy4.1-flash on QB2: report (in progress)
+# Hy4.1-flash on QB2: report
 
 Started 2026-12-25T23:14:25Z, budget 60 h. Run spec: `run_spec.json` beside this file. How each result came about, with the defects found on the way, is in
 `HISTORY.md`; design and per-stage numbers in `DESIGN.md`, `DECODE16.md`, `PREFILL.md`, `SPECULATIVE.md`; accuracy in `ACCURACY.md`, checks of single stages in `CHECKS.md`, hours per attempt in `HOURS.md`.
@@ -249,7 +249,9 @@ also in its answer. `evals/scan.py` lists only replies with three such character
 
 Up to the first such word of a reply there are 32, expected 31.0 (1.6e-5 per token; fp32 on own_* 1.3e-5); the others follow it, because the model copies what it wrote. Not measured: fp32 on the GPQA replies themselves. The card's top_p of 1.0 leaves the tail open; a client that minds can send a lower one (it is then sampled on the host).
 
-Task lists fixed before the first run: `evals/tasklists.json` (seed 20261225). The card gives no scores for this instruct model that these could be compared with.
+Task lists fixed before the first run: `evals/tasklists.json` (seed 20261225). **Against the card:** it gives no score of this instruct model for any of the four evals, so there is nothing to match but the sampling (temperature 0.9, top_p 1.0, reasoning effort high: used in all). Its MMLU-Pro figure, 71.1, is the base model's with 5 examples and a macro average, and not comparable.
+What differs from the benchmarks' usual setup: samples of 10 tasks (SWE-bench Pro, Terminal-Bench) and 500 questions (MMLU-Pro), one attempt each; time limits 3 times the tasks' own; output capped at 65,536 tokens (GPQA, MMLU-Pro) and 32,768 per call (agents); questions without examples, GPQA's choices shuffled by seed;
+harnesses mini-swe-agent 3.1.0 with the official grader and Terminus 2, both in Harbor 0.31.0; network open in the tasks, with an audit that takes off passes that fetched something. Details: `evals/README.md`.
 
 ## API parameter tests
 
@@ -354,7 +356,7 @@ Nothing here is waiting for a decision: each item is off or absent in the build 
 | One user: 4 steps per launch | 0.057 ms (measured) | not estimated | up to 3 steps too many at a stop |
 | One user: engram projections earlier (`eng`, built, bits equal) | 0.010-0.020 ms (measured) | done | below its limit of 0.05 |
 | 16 users: rows of the keys written late, page read whole (`HY41_STEP16`, built) | page 0.088 ms (measured) | done | below its limit of 0.1 |
-| 16 users: experts guessed and read early (`HY41_GUESS`, built) | 0.56-1.04 ms (expected) | 1 more | never measured in a run that counts |
+| 16 users: experts guessed and read early (`HY41_GUESS=8`, built, bits equal) | 0.20 of 23.6 ms at 32K (measured; forecast 0.60); 16 guesses not timed, about 0.2 expected | done | below its limit of 0.3 (DECODE16.md) |
 | Drafter (`HY41_SPEC=3`, built, soaked) | about 207 instead of 160 tok/s for one user (boards, one text) | done | off, final: see Speculative decoding in section 1 and SPECULATIVE.md |
 | Prefill: two chunks as a pair (item 5, built, correct) | 141 ms of 4.7 s at 32K, 554 ms of 23 s at 131K | done | a cold prompt's last bits would depend on its neighbours |
 | Prefill: sparse attention's hand-over (item 2, built) | about 0.04 s at 32K | done | three of its limits missed |
@@ -383,4 +385,84 @@ Nothing here is waiting for a decision: each item is off or absent in the build 
 
 ## Hours and cost
 
-To be filled at the end from `bringup/run_cost.py`; hours per attempt in HOURS.md.
+API-equivalent cost: $1544 over 50.2 h (11033 model calls; tokens: output 14.0M, cache read 2414.2M, input + cache write 153.1M)
+
+From `bringup/run_cost.py`, 2026-12-28 01:30Z; 60 h were budgeted. Boards in use: 46.8 h. Estimated and actual hours of every attempt: HOURS.md.
+
+| Model | $ |
+|---|---|
+| opus | 1536 |
+| sonnet | 7 |
+| haiku | 0 |
+
+| Agent | $ |
+|---|---|
+| subagent: DFly speculative decoding: bound and design | 273.0 |
+| subagent: 16-user fused decode program | 267.6 |
+| subagent: Prefill: design and build fused | 236.7 |
+| main | 228.2 |
+| subagent: Routed experts block kernels | 180.0 |
+| subagent: SWA attention block kernels | 165.9 |
+| subagent: fp32 CPU reference and goldens | 133.7 |
+| subagent: 16-user sparse selection block | 30.0 |
+| subagent: vLLM serving stack on a stand-in | 10.9 |
+| subagent: Engram host service and platform probes | 10.4 |
+| subagent: Eval harness setup | 7.1 |
+| subagent: Read NoC multicast rule in docs | 0.0 |
+| subagent: Check the NoC atomics erratum text | 0.0 |
+
+| Work item (status line, in order) | $ | wall h | active h |
+|---|---|---|---|
+| (before the first status line) | 56.4 | 1.1 | 1.1 |
+| one-user decode step, all item kinds in one resident program (MoE, dense, engram, embeddin | 44.4 | 0.6 | 0.6 |
+| whole sliding-window layers chained (attention item 82 us, MoE 68 us, embedding, head, sam | 73.8 | 1.5 | 1.5 |
+| first server on the device backend (prompts read by decode steps until prefill is in) | 23.5 | 0.3 | 0.2 |
+| API parameter tests and determinism on the first server build | 34.3 | 0.9 | 0.9 |
+| 16-user program, prefill at 512 and 2048 tokens, repeat of the 32K run | 43.8 | 1.0 | 0.8 |
+| server with 16 users and prefill at 128 tokens (determinism with 16 requests, 100 prompts  | 33.4 | 0.7 | 0.6 |
+| probabilities of the 16-user program against the one-user program on the server; proof of  | 19.1 | 0.4 | 0.4 |
+| soak of the fixed prefill (128 and 512 tokens) | 9.9 | 0.1 | 0.1 |
+| prefill at 128 and 512 tokens, two faults fixed, proof on one build | 40.6 | 0.6 | 0.6 |
+| qualification of build ee330d86fab (prefill 128 + 512), then its server session | 20.4 | 0.6 | 0.6 |
+| server session with prefill at 128 + 512 (build ee330d86fab) | 26.7 | 0.5 | 0.5 |
+| defect: prompts past 2048 tokens do not repeat bit for bit with prefill | 58.1 | 1.0 | 0.8 |
+| qualification of build 8c3ef958bc6 (decode fixed past 2048; prefill 128, 512, 2048) | 67.2 | 1.3 | 1.0 |
+| next build (multicast rule kept in all kernels, faster prefill, 16 users version 2): merge | 36.6 | 1.1 | 0.7 |
+| server session on 6ccbcdf5d03 (speed, 22 API tests, SWE short, GPQA-10, calibration text) | 16.3 | 0.3 | 0.2 |
+| the server on 6ccbcdf5d03 stopped in a 16-user step after 18 min: cause (soak test with na | 76.3 | 1.7 | 1.6 |
+| server session on 9ce1b20a885, the build with the fix (speed, 22 API tests, SWE short, GPQ | 20.8 | 0.8 | 0.5 |
+| board checks of the sparse attention's sums by head and of the drafter's programs | 38.0 | 1.4 | 1.2 |
+| soak of the build with the drafter (6fa4716d2b4), then the 16-user options, then one quali | 50.1 | 1.5 | 1.2 |
+| large single-step differences between the one-user program, the 16-user program and the ve | 11.5 | 0.6 | 0.4 |
+| accuracy at 32K behind prefilled prompts, with 16 users and through the verify pass; where | 14.4 | 0.8 | 0.7 |
+| which 16-user settings stay (pairs of old and new on the same texts), then repeat past pos | 13.8 | 1.0 | 0.4 |
+| soak of 0c4763cf7d0 with the drafter on (30 min) | 8.9 | 0.6 | 0.2 |
+| server session 5 on 0c4763cf7d0: drafter on (checks, 22 API tests, speed, SWE short, GPQA- | 26.0 | 0.8 | 0.7 |
+| two users in turns with the drafter (bits, speed), accuracy past 131072, end of the 1M tab | 11.0 | 0.5 | 0.4 |
+| up to which position rounds of the drafter equal single rows (testspecfar) | 14.8 | 0.4 | 0.4 |
+| checks of the prefill branch (bit equality, KL of bf8 outputs, times) | 41.3 | 0.9 | 0.7 |
+| which prefill goes into the first eval round's build (garbage-first test, time of bf8 outp | 15.0 | 0.2 | 0.2 |
+| build of the first eval round (prefill branch merged; its paths, the drafter's remaining p | 10.6 | 0.3 | 0.2 |
+| wrong number of chosen groups in the drafter's pass when more than 128 scores are equal; t | 21.4 | 0.4 | 0.4 |
+| accuracy at 131072 with one and 16 users, prefill paths and soak of the first eval round's | 39.2 | 1.2 | 0.9 |
+| soak of the first eval round's build with the fixed token reader (1ad471a7b39, drafter off | 25.5 | 0.9 | 0.6 |
+| first eval round (session 6, build 1ad471a7b39, drafter off): speed, API tests, then the g | 53.1 | 3.6 | 0.9 |
+| fitted 4-bit experts on the devices, then checks and soaks of 9c9cdc187cb with the drafter | 47.0 | 1.5 | 1.3 |
+| soaks of 9c9cdc187cb with the drafter and the fitted experts | 10.8 | 1.0 | 0.2 |
+| prefill, wave 1 (scoring of the sparse attention, one program per edge) and the stage that | 145.9 | 3.3 | 3.0 |
+| one-user and 16-user decode (latents written behind the send, ring 56+8, faster choice of  | 38.8 | 0.9 | 0.6 |
+| accuracy on text that repeats a long document: the logits change with prefill's chunk size | 54.4 | 1.5 | 1.1 |
+| second text at 131,072 (missed by one position): split by number format, so that a format  | 59.9 | 1.5 | 1.1 |
+| prefill wave 2 (items 8, 5 and 2) and the degenerate baseline of 1227134238 | 58.4 | 2.2 | 1.2 |
+| final build b65827b9127 (prefill wave 1 and item 8, one user ring + dsa + page, fitted exp | 16.9 | 1.2 | 0.4 |
+| one user's decode times on real pages and prefill of a million tokens on the final build b | 2.7 | 0.1 | 0.0 |
+| prefill of a million tokens on the final build b65827b9127, then round 2 on the server: ch | 0.2 | 0.1 | 0.0 |
+| round 2 on the server with the final build b65827b9127: checks, speed, API tests, then all | 2.5 | 0.6 | 0.4 |
+| 30-minute soak of the build that ships, a4b9b169314 (b65827b9127 with a fixed prefix cache | 0.9 | 0.6 | 0.1 |
+| round 3 on the server with the build that ships, a4b9b169314 (soak passed): checks, speed, | 2.2 | 1.5 | 0.6 |
+| Terminal-Bench 2.1, 10 tasks (gate), on the build that ships, a4b9b169314; three of four g | 0.9 | 1.6 | 0.0 |
+| GPQA Diamond, 198 questions (report only), on the build that ships, a4b9b169314; all four  | 1.4 | 0.9 | 0.1 |
+| MMLU-Pro, 500 questions (report only), on the build that ships, a4b9b169314; all four gate | 0.8 | 0.8 | 0.0 |
+| 128 in / 128 out once more on a fresh server, then the final report; all four gates met on | 1.0 | 0.0 | 0.0 |
+| words in foreign scripts in the evals' English replies: does the sampler draw them more of | 1.6 | 1.0 | 0.3 |
+| finished, all four gates met on the build that ships, a4b9b169314 | 0.3 | 0.0 | 0.0 |
