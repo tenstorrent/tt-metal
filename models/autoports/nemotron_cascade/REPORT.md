@@ -1,4 +1,4 @@
-Current item — measure physical speed and floors on the full grid | 2026-12-28T04:22:11Z | Next — reconcile gate evidence | B1 32768 DRAM 63.02%
+Current item — measure physical speed and floors on the full grid | 2026-12-28T04:22:11Z | Next — reconcile gate evidence | B1 32768 DRAM 63.42%
 
 ## Release gates
 
@@ -7,7 +7,7 @@ Qualification in progress on 6b99aafd2d2. Results from earlier commits are devel
 | Gate | Needed | Measured | Status | Commit |
 |---|---|---|---|---|
 | API parameter suite | 22/22 | 22/22, 388.93 s | Met | 6b99aafd2d2 |
-| DRAM, B1 at 32768 | ≥50% | 69.41% real prefix, 4.5102 ms | Met in trial, full sweep pending | a92c409a7b6 |
+| DRAM, B1 at 32768 | ≥50% | 63.42% real prefix, 5.7890 ms | Met in sweep | 6b99aafd2d2 |
 | Served decode, 128 in / 128 out, 1 user | ≥174 tokens/s | 190.015 tokens/s | Met in sweep | 6b99aafd2d2 |
 | Served first token, same point | ≤56 ms | 48.92882 ms | Met in sweep | 6b99aafd2d2 |
 | GPQA Diamond | ≥159/198 | 161/198, 81.31% | Met | 6b99aafd2d2 |
