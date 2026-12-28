@@ -178,6 +178,7 @@ TEST(NocSchedule, LaunchCounts) {
 // column and the Ethernet and PCIe rows) carry one hop each
 TEST(NocSchedule, RoutesBetweenNeighboursShareNoRouterInALaunch) {
     std::vector<std::vector<int>> harvests;
+    harvests.reserve(TENSIX_COLUMNS.size());
     for (const int c : TENSIX_COLUMNS) {
         harvests.push_back({c});
     }
@@ -321,6 +322,7 @@ TEST(NocSchedule, CoverSendersOfAGalaxyChipAreTwoDiagonals) {
 // that every Tensix core writing to every endpoint would
 TEST(NocSchedule, TheUnicastSendersCoverEveryPathEveryTensixCoreWould) {
     std::vector<Cell> ethernet;
+    ethernet.reserve(TENSIX_COLUMNS.size());
     for (const int x : TENSIX_COLUMNS) {
         ethernet.emplace_back(x, 1);
     }

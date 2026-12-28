@@ -423,7 +423,8 @@ void NocRun::run_host_pass() {
                             Record& rec = records[k];
                             uint32_t bad = 0;
                             for (uint32_t j = 0; j <= words; j++) {
-                                const uint32_t want = leak ? NOC_MCAST_POISON : (j < words ? data[j] : flag_seq_);
+                                const uint32_t sent = j < words ? data[j] : flag_seq_;
+                                const uint32_t want = leak ? NOC_MCAST_POISON : sent;
                                 if (got.at(j) == want) {
                                     continue;
                                 }
@@ -916,6 +917,7 @@ void NocRun::wait_chip(ChipWait& w, uint32_t noc, uint32_t wave, uint32_t batch)
                 halts = l1_ecc_halts(chip, stuck, read);
             }
             std::vector<std::string> halted;
+            halted.reserve(halts.size());
             for (const auto& [i, text] : halts) {
                 halted.push_back(chip.sources[i].name);
             }

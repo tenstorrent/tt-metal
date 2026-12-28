@@ -44,7 +44,7 @@ std::vector<int64_t> to_list(std::string_view opt, std::string_view value, bool 
     for (;;) {
         const size_t comma = s.find(',', start);
         const std::string_view item =
-            std::string_view(s).substr(start, comma == std::string::npos ? s.npos : comma - start);
+            std::string_view(s).substr(start, comma == std::string::npos ? std::string::npos : comma - start);
         if (!all_digits(item) || (positive && to_int(opt, item) <= 0)) {
             throw std::invalid_argument(fmt::format("{}: expected comma-separated {}, got '{}'", opt, example, value));
         }

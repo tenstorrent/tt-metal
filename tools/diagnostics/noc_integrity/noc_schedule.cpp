@@ -277,6 +277,7 @@ std::vector<McastWindow> mcast_windows(
     const std::vector<std::vector<Cell>> launches =
         hops > 0 ? hop_launches(gx, rows, noc) : std::vector<std::vector<Cell>>{};
     std::vector<McastWindow> windows;
+    windows.reserve(launches.size());
     for (size_t i = 0; i < launches.size(); i++) {
         windows.push_back(
             {0,

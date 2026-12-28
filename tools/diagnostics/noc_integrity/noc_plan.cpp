@@ -333,6 +333,7 @@ std::vector<std::shared_ptr<const Dest>> host_mcast_entries(int gx, int rows, co
             static_cast<uint32_t>(hi.x),
             static_cast<uint32_t>(hi.y)};
         std::vector<std::tuple<schedule::Cell, std::string, uint32_t>> members;
+        members.reserve(cores.size() + 1);  // + the leak, if any
         for (const auto& c : cores) {
             members.emplace_back(c, g.name, 0);
         }
