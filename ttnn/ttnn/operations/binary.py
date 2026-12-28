@@ -54,6 +54,12 @@ def _preprocess_binary_golden_function_inputs(function_args, function_kwargs):
     return golden_args, golden_kwargs
 
 
+def _tensorize_scalar_rhs(input_tensor_a, input_tensor_b):
+    if isinstance(input_tensor_b, (int, float)):
+        return input_tensor_a.new_tensor(input_tensor_b)
+    return input_tensor_b
+
+
 def _is_scalar_like(value):
     """Whether an operand contributes no per-element variation, so PCC against it can degenerate.
     A Python number and a 0-d tensor behave the same way here."""
@@ -674,6 +680,7 @@ ttnn.attach_golden_function(
 def _golden_function(input_tensor_a, input_tensor_b, *args, **kwargs):
     import torch
 
+    input_tensor_b = _tensorize_scalar_rhs(input_tensor_a, input_tensor_b)
     if integer_golden.is_unsigned_dtype(input_tensor_a.dtype):
         # Preserve in-place golden state while evaluating unsupported unsigned logic.
         input_tensor_a.copy_(integer_golden.logical(input_tensor_a, input_tensor_b, torch.logical_and))
@@ -687,6 +694,7 @@ ttnn.attach_golden_function(ttnn.logical_and_, golden_function=_golden_function)
 def _golden_function(input_tensor_a, input_tensor_b, *args, **kwargs):
     import torch
 
+    input_tensor_b = _tensorize_scalar_rhs(input_tensor_a, input_tensor_b)
     if integer_golden.is_unsigned_dtype(input_tensor_a.dtype):
         # Preserve in-place golden state while evaluating unsupported unsigned logic.
         input_tensor_a.copy_(integer_golden.logical(input_tensor_a, input_tensor_b, torch.logical_or))
@@ -700,6 +708,7 @@ ttnn.attach_golden_function(ttnn.logical_or_, golden_function=_golden_function)
 def _golden_function(input_tensor_a, input_tensor_b, *args, **kwargs):
     import torch
 
+    input_tensor_b = _tensorize_scalar_rhs(input_tensor_a, input_tensor_b)
     if integer_golden.is_unsigned_dtype(input_tensor_a.dtype):
         # Preserve in-place golden state while evaluating unsupported unsigned logic.
         input_tensor_a.copy_(integer_golden.logical(input_tensor_a, input_tensor_b, torch.logical_xor))
@@ -713,6 +722,7 @@ ttnn.attach_golden_function(ttnn.logical_xor_, golden_function=_golden_function)
 def _golden_function(input_tensor_a, input_tensor_b, *args, **kwargs):
     import torch
 
+    input_tensor_b = _tensorize_scalar_rhs(input_tensor_a, input_tensor_b)
     return torch.ldexp(input_tensor_a, input_tensor_b)
 
 
@@ -1045,6 +1055,7 @@ ttnn.attach_golden_function(
 def _golden_function_logical_xor(input_tensor_a, input_tensor_b, *args, **kwargs):
     import torch
 
+    input_tensor_b = _tensorize_scalar_rhs(input_tensor_a, input_tensor_b)
     if integer_golden.is_unsigned_dtype(input_tensor_a.dtype):
         # Convert unsigned operands to truth values before applying host logical kernels.
         return integer_golden.logical(input_tensor_a, input_tensor_b, torch.logical_xor)
@@ -1061,6 +1072,7 @@ ttnn.attach_golden_function(
 def _golden_function_logical_and(input_tensor_a, input_tensor_b, *args, **kwargs):
     import torch
 
+    input_tensor_b = _tensorize_scalar_rhs(input_tensor_a, input_tensor_b)
     if integer_golden.is_unsigned_dtype(input_tensor_a.dtype):
         # Convert unsigned operands to truth values before applying host logical kernels.
         return integer_golden.logical(input_tensor_a, input_tensor_b, torch.logical_and)
@@ -1077,6 +1089,7 @@ ttnn.attach_golden_function(
 def _golden_function_logical_or(input_tensor_a, input_tensor_b, *args, **kwargs):
     import torch
 
+    input_tensor_b = _tensorize_scalar_rhs(input_tensor_a, input_tensor_b)
     if integer_golden.is_unsigned_dtype(input_tensor_a.dtype):
         # Convert unsigned operands to truth values before applying host logical kernels.
         return integer_golden.logical(input_tensor_a, input_tensor_b, torch.logical_or)
