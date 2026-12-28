@@ -411,6 +411,13 @@ def test_pipeline_full_size_config(mesh_device, mode, ref_image_type, precision,
             "mp4": os.path.join(out_dir, "magi2_t2v_av.mp4"),
         }  # fmt: skip
         logger.info(f"MAGI2 RESULT {json.dumps(line)}")
+        if os.environ.get("MAGI2_SAVE_LATENT"):  # for comparing two code versions' latents (tagged by the model file)
+            from models.tt_dit.models.transformers.magi2 import transformer_magi2
+
+            with open(transformer_magi2.__file__, "rb") as f:
+                code = hashlib.sha1(f.read()).hexdigest()[:8]
+            name = f"latent_{tag}_{clip}_{code}.pt"
+            torch.save(result["video_latent"], os.path.join(os.environ["MAGI2_OUTPUT"], name))
         with open(results_path, "a") as f:
             f.write(json.dumps(line) + "\n")
         if refine:
