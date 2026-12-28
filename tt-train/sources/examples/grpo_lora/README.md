@@ -1,8 +1,72 @@
 # LoRA GRPO on a Blackhole Galaxy
 
-- `native.py`: GRPO loss and backward pass on a DP4 x TP4 mesh.
-- `adapters.py`: LoRA adapters, optimizer, export and restore.
-- `trajectory.py`: packs scored answers into training batches.
-- `sampler/`: LM head and token sampler for a 1x2 mesh, with its kernels.
+The device side of a GRPO reinforcement learning run on Llama 3.2 1B Instruct with a rank-16 LoRA
+adapter: a trainer that turns scored rollouts into an optimizer step, and the policy head an
+inference worker samples those rollouts with. The loop around them — rollout queue, grading,
+inference workers, checkpoint publication, launch — lives outside this repository and drives these
+modules as a library.
 
-The training loop and inference workers that drive these modules live in tt-d-gen.
+## Trainer
+
+`trainer.py` holds `GRPOLoraTrainer`. It opens a 4x4 `('dp', 'tp')` mesh, builds the policy,
+installs the adapter from a checkpoint, restores AdamW, and then takes groups of scored
+trajectories:
+
+```python
+from grpo_lora.trainer import GRPOLoraTrainer
+from grpo_lora.trajectory import pack
+
+with GRPOLoraTrainer(torch.load(start_state, weights_only=True)) as trainer:
+    update = trainer.update(max_groups=16)
+    for key, group, version in requests:            # group = pack(prompt, answers, logprobs, rewards)
+        update.accumulate(key, group, version)
+    step = update.commit()
+    snapshot = trainer.export()                     # the adapter, as a checkpoint
+    trainer.save(path)                              # + the AdamW moments, to restart from
+```
+
+One group is one prompt with four sampled answers. `trainer.update` sums their policy gradients;
+`commit` averages over the four data-parallel rows, rescales to a mean over the window's trained
+tokens, clips the gradient norm to 1.0 and steps AdamW.
+
+* `trajectory.py` packs a prompt's answers into a padded batch and computes the length-shaped
+  group advantage.
+* `objective.py` is the loss: a decoupled (IPO) importance ratio, capped at 1e4 and dropped where
+  the token's probability moved by more than 0.3, taken chunk by chunk over the sequence so the
+  vocabulary head never holds the whole batch of logits.
+* `adapters.py` installs one independent rank-16 A and B factor per adapted projection, fused
+  projections included, and reads the factors and the AdamW moments back as checkpoint tensors.
+
+The adapter the trainer exports keeps the keys, order and shapes it was given, so a sampler loads a
+snapshot exactly as it loads the run's start state.
+
+## Policy head
+
+`sampler/` is a decode-time head for a 1x2 mesh, free of any `ttml` dependency so that an inference
+worker can import it on its own:
+
+```python
+from grpo_lora.sampler.policy_head import PolicyHead, TRAIN, HELDOUT
+
+head = PolicyHead(mesh, model_path)
+head.manual_seed(9257)
+actions, logp = head(hidden)        # hidden: bfloat16 [rows, 2048], at most 32 rows
+```
+
+It norms the hidden states, projects them through the tied vocabulary matrix held in L1
+(`projection.py`, `proj_*.cpp`), and draws one token per row from the full vocabulary in fixed
+point (`draw.py`, `tables.py`, `blocks_one.cpp`, `finish_rng.cpp`). The random words are generated
+on device, one MT19937 stream per shard, so a draw needs no host transfer. `head(hidden,
+check=True)` also returns the full logits and checks the drawn log probability against a float64
+`log_softmax` of them.
+
+## Tests
+
+`test_trajectory.py` and `test_sampler_tables.py` run on the host, with no device:
+
+```bash
+pytest tt-train/sources/examples/grpo_lora
+```
+
+Everything else needs hardware: a Galaxy for the trainer (16 chips) and two chips for the policy
+head.
