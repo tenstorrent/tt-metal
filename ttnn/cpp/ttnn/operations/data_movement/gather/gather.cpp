@@ -469,12 +469,15 @@ Tensor gather_dispatch(
             "Output tensor dtype must match the input tensor dtype. Got output dtype: {} and input dtype: {}",
             output.dtype(),
             input_tensor.dtype());
+        // L1_SMALL holds sharded buffers only.
+        const auto output_buffer_type = output.memory_config().buffer_type();
+        const auto buffer_type = output_buffer_type == tt::tt_metal::BufferType::L1_SMALL ? tt::tt_metal::BufferType::L1
+                                                                                          : output_buffer_type;
         const Tensor result = gather_dispatch(
             input_tensor,
             dim,
             input_index_tensor,
-            tt::tt_metal::MemoryConfig(
-                tt::tt_metal::TensorMemoryLayout::INTERLEAVED, output.memory_config().buffer_type()),
+            tt::tt_metal::MemoryConfig(tt::tt_metal::TensorMemoryLayout::INTERLEAVED, buffer_type),
             std::nullopt,
             sub_core_grids,
             use_codegen);

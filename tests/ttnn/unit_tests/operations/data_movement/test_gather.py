@@ -153,6 +153,22 @@ def test_gather_preallocated_output_dim_not_last(input_shape, index_shape, dim, 
     assert result.memory_config() == ttnn_output.memory_config()
 
 
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 32768}], indirect=True)
+def test_gather_dim_not_last_into_l1_small_output(device):
+    torch.manual_seed(0)
+    input = torch.randn([64, 96], dtype=torch.bfloat16)
+    index = torch.randint(0, 64, [64, 96], dtype=torch.int64)
+    sharded = ttnn.create_sharded_memory_config([64, 96], ttnn.CoreGrid(y=1, x=2), ttnn.ShardStrategy.HEIGHT)
+    l1_small = ttnn.MemoryConfig(sharded.memory_layout, ttnn.BufferType.L1_SMALL, sharded.shard_spec)
+    ttnn_input = ttnn.from_torch(input, ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    ttnn_index = ttnn.from_torch(index, ttnn.uint16, layout=ttnn.TILE_LAYOUT, device=device)
+    ttnn_output = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([64, 96]), ttnn.bfloat16, ttnn.TILE_LAYOUT, device, l1_small
+    )
+    ttnn.gather(ttnn_input, 0, index=ttnn_index, out=ttnn_output)
+    assert_equal(torch.gather(input, 0, index), ttnn.to_torch(ttnn_output))
+
+
 @pytest.mark.parametrize(
     "output_shape, dtype, layout, message",
     [
