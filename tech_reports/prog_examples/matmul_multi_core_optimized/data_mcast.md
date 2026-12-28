@@ -6,18 +6,6 @@ Let\'s level up our code and show how you can leverage and fully customize METAL
 This example builds off of the data_reuse one, so we employ the same intermediate (partial) results handling scheme on-core. However, rather than map tile-work statically to your coregrid, we map in0\'s rows and in1\'s columns to the coregrid\'s edges, and cascade work core-to-core dynamically.
 A fun tidbit: \"torrent\" in Tenstorrent pays homage to this concept of tensor computation flowing like an ultra fast stream of water.
 
-## Additional Compile-Time Argument
-
-We introduced an out_block_num_tiles parameter in our reuse example, yet in our mcast example, we leverage it at compile time to navigate the complexity of multicasting partial results alongside fused operations \-- namely the bias and activation functions \-- which we will demonstrate further below. Let\'s pass it as follows:
-
-``` cpp
-vector<uint32_tcompute_kernel_args = {
-...
-out_block_tiles // out_block_num_tiles
-};
-log_info(tt::LogVerif, " -- out_block_tiles= {} --", out_block_tiles);
-```
-
 ## Configuring Core Ranges for Tile Distribution
 
 We can define our coregrid from any upper-left corner and define its range with any height and width that our problem calls for. The cores that make up the grid can be relegated specific broadcast roles (sender or receiver cores) and compute workloads (only certain tiles of in0 and in1).
@@ -227,7 +215,7 @@ auto in1_mcast_receiver_semaphore = tt_metal::CreateSemaphore(program, all_cores
 Recall that we just designated NCRISCs to handle our DRAM-\>CoreGrid L1 data movement. METALIUM lets us pass in a buffer of tensors and dereference them with a stride by multiples of core coordinates.
 
 ``` cpp
-std::vector<uint32_tmm_reader_args = {
+std::vector<uint32_t> mm_reader_args = {
     (std::uint32_t)  src0_dram_buffer->address(), // in0_buffer_addr
     (std::uint32_t)  Kt * per_core_M * core_idx_y, // in0_buffer_start_tile_id
     (std::uint32_t)  1, // in0_buffer_stride_w
