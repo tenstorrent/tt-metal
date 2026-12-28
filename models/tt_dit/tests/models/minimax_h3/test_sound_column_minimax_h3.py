@@ -31,16 +31,16 @@ def _layout(frames=8, height=24, width=42, audio=60):
 
 
 @pytest.mark.parametrize(
-    ("shape", "longer", "request_fits"),
+    ("shape", "longer", "given_fits"),
     [
         ({}, 0, False),
         ({"frames": 2, "audio": 300}, 0, False),
         ({"frames": 72}, 0, True),
-        ({"height": 48, "width": 84}, 0, False),
+        ({"height": 48, "width": 84}, 0, True),
         ({}, 8192, True),
     ],
 )
-def test_the_picture_is_on_the_first_columns_and_every_sound_row_on_the_last(shape, longer, request_fits):
+def test_prompt_and_picture_are_on_the_first_columns_and_every_sound_row_on_the_last(shape, longer, given_fits):
     layout = _layout(**shape)
     shortest = sound_column_length(layout, SP)
     assert padded_sequence_length(shortest, SP) == shortest
@@ -50,17 +50,18 @@ def test_the_picture_is_on_the_first_columns_and_every_sound_row_on_the_last(sha
     target = layout.video_indices[layout.num_condition_video_rows :]
     assert len(geometry.row_source) == geometry.padded_len and geometry.seq_len == layout.sequence_length
     assert (layout.token_tags[first] != 2).all() and not torch.isin(last, target).any()
+    assert torch.isin(layout.text_indices, first).all()
     # each packed row is where the outputs read it
     rows = torch.arange(layout.sequence_length)
     assert torch.equal(geometry.permute_metadata(rows)[geometry.untile_index], rows)
     assert geometry.untile_index.max() + 1 == geometry.logical_n
-    # the request fills the last column, the prompt first; what does not fit stays with the picture
-    left = first[~torch.isin(first, target)]
-    assert (len(left) == 0) == request_fits
-    request = rows[~torch.isin(rows, target) & (layout.token_tags != 2)]
-    assert request_fits or (geometry.logical_n == geometry.padded_len and torch.equal(left, request[-len(left) :]))
+    # the given pictures fill the last column; what does not fit stays with the clip's picture
+    given = layout.video_indices[: layout.num_condition_video_rows]
+    left = first[torch.isin(first, given)]
+    assert (len(left) == 0) == given_fits
+    assert given_fits or (geometry.logical_n == geometry.padded_len and torch.equal(left, given[-len(left) :]))
     # the rows left over before the last column repeat the clip's own picture, from its first row to its last
-    spare = first[len(left) + len(target) :]
+    spare = first[len(layout.text_indices) + len(left) + len(target) :]
     assert torch.isin(spare, target).all() and (len(spare) < 2 or (spare[0], spare[-1]) == (target[0], target[-1]))
 
 

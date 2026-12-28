@@ -66,8 +66,8 @@ def _reference(state, x, size):
 
 def _folded(state, x, size, chips=4, cols=1):
     """The mesh module's steps in torch: the folded state, the resize as each of `chips` rows of chips does it, and the
-    frames padded to fill `cols` columns of chips, with the pad's features zeroed before each conv over frames. Target rows
-    that do not fill the chips end in zero rows, which the norms neither count nor fill."""
+    frames padded to fill `cols` columns of chips, with the pad's features zeroed before each conv over frames. Target
+    rows that do not fill the chips end in zero rows, which the norms neither count nor fill."""
     frames = x.shape[2]
     x, keep = pad_frames(x, cols)
     keep = 1.0 if keep is None else keep.float()[:, None, None, None]
@@ -102,7 +102,8 @@ def _folded(state, x, size, chips=4, cols=1):
     return conv(gn(h, "norm_out"), "conv_out")[:frames, :24, : size[0]].transpose(0, 1)[None]
 
 
-# (8, ...): a height that splits over the four chips; 30 and 26: one that does not, the rows whole on every chip; (.., (42, ..)): a target that does not
+# (8, ...): a height that splits over the four chips; 30 and 26: one that does not, the rows whole on every chip;
+# (.., (42, ..)): a target that does not
 @pytest.mark.parametrize(
     "rows, size",
     [(8, (12, 18)), (8, (16, 20)), (8, (8, 12)), (30, (48, 16)), (26, (48, 22)), (28, (42, 18)), (8, (13, 18))],
@@ -123,7 +124,8 @@ def test_frames_that_do_not_fill_the_mesh_columns_come_out_as_the_files_net_give
 
 
 def test_a_height_that_does_not_split_stays_whole_on_every_chip():
-    """640x480 before 1024x768, 736x416 before 1344x768 and 1024x448 before 1536x672; a height that splits is shared out as before."""
+    """640x480 before 1024x768, 736x416 before 1344x768 and 1024x448 before 1536x672; a height that splits is
+    shared out as before."""
     assert chip_shapes(72, 30, 40, (48, 64), (4, 8)) == ((9, 30, 40), (9, 12, 64), True)
     assert chip_shapes(72, 26, 46, (48, 84), (4, 8)) == ((9, 26, 46), (9, 12, 84), True)
     assert chip_shapes(72, 32, 56, (48, 84), (4, 8)) == ((9, 8, 56), (9, 12, 84), False)

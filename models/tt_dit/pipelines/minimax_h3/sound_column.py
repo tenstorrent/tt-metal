@@ -5,10 +5,11 @@
 """One denoise by two sets of transformer weights: a picture model's and a sound model's.
 
 The transformer holds the picture model's weights on every SP column but the last, and the sound model's on the last.
-The packed rows are laid out to match: the clip's picture on the first columns, every sound row (a voice sample's and
-the clip's) on the last, and the request's rows (prompt, then given pictures) fill the last up to an even share, as
-either model reads them well. All rows meet in the attention, and the model, its programs and its memory stay those of
-one set of weights.
+The packed rows are laid out to match: the prompt and the clip's picture on the first columns, every sound row (a voice
+sample's and the clip's) on the last, and the given pictures fill the last up to an even share. The prompt stays with
+the picture model: read by the sound model, it made a clip with only a start picture change its room half way (4 of 24
+seeds, 1 without). All rows meet in the attention, and the model, its programs and its memory stay those of one set of
+weights.
 """
 
 from __future__ import annotations
@@ -42,22 +43,23 @@ class SoundColumnGeometry:
         return x[self.row_source]
 
 
-def _row_kinds(layout: MiniMaxH3PackedSequence) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """The packed rows of the clip's picture, of the request (prompt and given pictures) and of all sound."""
-    picture = layout.video_indices[layout.num_condition_video_rows :]
+def _row_kinds(layout: MiniMaxH3PackedSequence) -> tuple[torch.Tensor, ...]:
+    """The packed rows of the prompt, of the given pictures, of the clip's picture and of all sound."""
+    given, picture = layout.video_indices.tensor_split([layout.num_condition_video_rows])
     is_sound = layout.token_tags == MINIMAX_H3_AUDIO_TAG
-    is_request = ~is_sound
-    is_request[picture] = False
-    return picture, torch.nonzero(is_request)[:, 0], torch.nonzero(is_sound)[:, 0]
+    is_prompt = ~is_sound
+    is_prompt[layout.video_indices] = False
+    return torch.nonzero(is_prompt)[:, 0], given, picture, torch.nonzero(is_sound)[:, 0]
 
 
 def sound_column_length(layout: MiniMaxH3PackedSequence, sp_factor: int) -> int:
-    """A padded length whose first `sp_factor - 1` columns hold the clip's picture and whose last holds the sound, with
-    the request's rows where there is room. In steps of 4 tiles a column, 8 from 4096 rows on, not the ladder's:
-    requests share their programs, and under a tenth of the picture is repeated (`build_sound_column_geometry`) in a
-    clip of 4 s or more."""
-    picture, _, sound = _row_kinds(layout)
-    rows = max(-(-layout.sequence_length // sp_factor), -(-len(picture) // (sp_factor - 1)), len(sound))
+    """A padded length whose first `sp_factor - 1` columns hold the prompt and the clip's picture and whose last holds
+    the sound, with the given pictures where there is room. In steps of 4 tiles a column, 8 from 4096 rows on, not the
+    ladder's: requests share their programs, and under a tenth of the picture is repeated
+    (`build_sound_column_geometry`) in a clip of 4 s or more."""
+    prompt, _, picture, sound = _row_kinds(layout)
+    own = len(prompt) + len(picture)
+    rows = max(-(-layout.sequence_length // sp_factor), -(-own // (sp_factor - 1)), len(sound))
     step = MINIMAX_H3_TILE * (4 if rows <= 4096 else 8)
     return sp_factor * step * -(-rows // step)
 
@@ -65,18 +67,18 @@ def sound_column_length(layout: MiniMaxH3PackedSequence, sp_factor: int) -> int:
 def build_sound_column_geometry(
     layout: MiniMaxH3PackedSequence, *, sp_factor: int, padded_len: int
 ) -> SoundColumnGeometry:
-    """The packed order with its sound rows, and as many of the request's as fit, moved to the last column. The rows
-    left over before that column are inside `logical_n`, so the attention reads them: they repeat rows of the clip's
-    picture, spread over the whole clip."""
+    """The packed order with its sound rows, and as many of the given pictures' as fit, moved to the last column. The
+    rows left over before that column are inside `logical_n`, so the attention reads them: they repeat rows of the
+    clip's picture, spread over the whole clip."""
     seq_len = layout.sequence_length
-    picture, request, sound = _row_kinds(layout)
+    prompt, given, picture, sound = _row_kinds(layout)
     column = padded_len // sp_factor
     start = padded_len - column
     room = max(column - len(sound), 0)
-    first, last = torch.cat([request[room:], picture]), torch.cat([request[:room], sound])
+    first, last = torch.cat([prompt, given[room:], picture]), torch.cat([given[:room], sound])
     spare, tail = start - len(first), column - len(last)
     if spare < 0 or tail < 0 or not len(sound):
-        raise ValueError(f"{len(first)} picture and request rows and {len(last)} sound rows do not fit {padded_len}")
+        raise ValueError(f"{len(first)} prompt and picture rows and {len(last)} sound rows do not fit {padded_len}")
     repeats = picture[torch.linspace(0, len(picture) - 1, spare).long()]
     untile_index = torch.empty(seq_len, dtype=torch.long)
     untile_index[first] = torch.arange(len(first))

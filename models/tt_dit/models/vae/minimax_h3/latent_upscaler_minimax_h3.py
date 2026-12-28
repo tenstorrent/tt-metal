@@ -19,9 +19,9 @@ column up to the resize: its convs pad the rows themselves, its norms count one 
 chip its own share of the target's rows. So does a target height that does not split (42 rows, 1536x672), with zero rows
 below its last one: the norms neither count nor fill them, so each conv sees the zeros it pads the frame with.
 
-Every buffer that outlives a call is allocated when the net is built, which the pipeline does before it captures a
-trace: a trace's replay may overwrite a buffer allocated after its capture. Nothing in those buffers depends on the
-sizes, so one net serves every request; a new scale rewrites the second norms in place.
+Every buffer read after the call that made it is allocated when the net is built, which the pipeline does before it
+captures a trace: a trace's replay may overwrite a buffer allocated after its capture. Nothing in those buffers depends
+on the sizes, so one net serves every request; a new scale rewrites the second norms in place.
 """
 
 from __future__ import annotations

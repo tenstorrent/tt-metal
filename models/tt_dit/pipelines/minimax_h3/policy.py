@@ -231,8 +231,7 @@ PROMPT_KEYFRAMES_ENV = "MINIMAX_H3_PROMPT_KEYFRAMES"
 LOWRES_SCALE_ENV = "MINIMAX_H3_LOWRES_SCALE"
 #: `MINIMAX_H3_LOWRES_UPSCALE`: how the low-res stage's latent is upscaled, `bicubic` or `trilinear`. Unset, a stage
 #: that ran every forward of the schedule (a refine pass follows it) hands off bicubic, any other trilinear.
-#: `learned` is the two-pass workflow's latent upscaler on the mesh, in a process that loaded its weights, for a
-#: latent whose full-size rows split over the mesh's rows.
+#: `learned` is the two-pass workflow's latent upscaler on the mesh, in a process that loaded its weights.
 LOWRES_UPSCALE_ENV = "MINIMAX_H3_LOWRES_UPSCALE"
 
 #: The frame jobs whose prompt is text alone when the env is unset: per transformer file (header digest), each

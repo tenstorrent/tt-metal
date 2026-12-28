@@ -4967,10 +4967,9 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         latent height, latent width), or None: `MINIMAX_H3_LOWRES_STEPS` forwards at `MINIMAX_H3_LOWRES_SCALE`
         (default 1/2) of the height and width. With `MINIMAX_H3_LOWRES_STEPS` unset, `LOWRES_DEFAULTS` gives both
         for this request, or none; 0 turns the stage off. A stage that is asked for and cannot run is the reason
-        instead, as `_no_lowres` takes it: a latent the scale does not put on the patch grid, one the learned upscaler
-        cannot share out over the mesh, or no full-resolution forward left: the stage runs all `total` only when a
-        refine pass (`MINIMAX_H3_REFINE_STEPS`) follows, the card's two-pass recipe, which warm-up, running no refine,
-        never does.
+        instead, as `_no_lowres` takes it: a latent the scale does not put on the patch grid, or no full-resolution
+        forward left: the stage runs all `total` only when a refine pass (`MINIMAX_H3_REFINE_STEPS`) follows, the card's
+        two-pass recipe, which warm-up, running no refine, never does.
         """
         steps = os.environ.get(LOWRES_STEPS_ENV)
         if steps is None:
