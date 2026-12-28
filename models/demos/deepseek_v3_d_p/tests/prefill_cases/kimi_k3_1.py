@@ -6,6 +6,10 @@
 from models.demos.deepseek_v3_d_p.tests.prefill_cases import kimi_k3
 from models.demos.deepseek_v3_d_p.tests.prefill_cases.execution import packed_schedule
 
+KV_RECORD_BYTES = 32 * 704
+STATE_WINDOW = kimi_k3.STATE_WINDOW
+table_cases = kimi_k3.table_cases
+published_table = kimi_k3.published_table
 INDEXED = True
 TABLE_LAYERS = kimi_k3.TABLE_LAYERS
 hybrid_cache = kimi_k3.hybrid_cache
