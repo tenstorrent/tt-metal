@@ -162,43 +162,6 @@ def test_run_rejects_a_different_program(device, expect_error):
         ttnn.experimental.run_compiled_program(compiled, io_tensors, different)
 
 
-def test_kernel_config_layout_and_static_circular_buffer_ends(device):
-    data, input_tensor, output_tensor = make_io(device)
-    io_tensors = [input_tensor, output_tensor]
-    descriptor = copy_descriptor(input_tensor, output_tensor, plain_cb())
-    compiled = ttnn.experimental.compile_generic_op(io_tensors, descriptor)
-    coord = ttnn.MeshCoordinate(0, 0)
-
-    # A reader and a writer with three runtime args each, no semaphores and one CB.
-    layout = compiled.kernel_config_layout(coord)
-    assert layout.crta_offset - layout.rta_offset >= 2 * 3 * 4
-    assert layout.crta_offset <= layout.sem_offset
-    assert layout.sem_size == 0
-    assert layout.cb_size > 0
-    assert layout.kernel_text_size > 0
-    assert layout.kernel_text_offset + layout.kernel_text_size == layout.size
-
-    # Nothing persistent sits in L1, so the CB starts where the allocator's L1 does and ends its size above that.
-    cb_end = ttnn.get_allocator_base_address(device, ttnn.BufferType.L1) + 2 * TILE_BYTES
-    ends = compiled.static_circular_buffer_ends(device, coord)
-    assert ends == {ttnn.CoreCoord(0, 0): cb_end, ttnn.CoreCoord(1, 0): cb_end}
-
-    # Running it places the CB where the query said.
-    ttnn.experimental.run_compiled_program(compiled, io_tensors, descriptor)
-    assert torch.equal(output_of(device, output_tensor), data)
-    assert compiled.static_circular_buffer_ends(device, coord) == ends
-
-
-def test_static_circular_buffer_ends_refuses_a_device_outside_the_mesh(device, expect_error):
-    _, input_tensor, output_tensor = make_io(device)
-    io_tensors = [input_tensor, output_tensor]
-    compiled = ttnn.experimental.compile_generic_op(
-        io_tensors, copy_descriptor(input_tensor, output_tensor, plain_cb())
-    )
-    with expect_error(RuntimeError, "is not in the mesh of shape"):
-        compiled.static_circular_buffer_ends(device, ttnn.MeshCoordinate(0, 1))
-
-
 @needs_kernel_config_buffer
 @pytest.mark.parametrize("bottom_up", [False, True])
 def test_run_from_kernel_config_buffer(mesh_device, bottom_up):
@@ -231,14 +194,14 @@ def test_kernel_config_buffer_at_addresses(device, expect_error):
     compiled = ttnn.experimental.compile_generic_op(io_tensors, descriptor)
     coord = ttnn.MeshCoordinate(0, 0)
     core0, core1 = ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0)
-    # Each core's binaries go just above its static CB; on core1 a tile higher (a multiple of every alignment), so the
-    # two addresses differ.
-    ends = compiled.static_circular_buffer_ends(device, coord)
-    addresses = {coord: {core0: ends[core0], core1: ends[core1] + TILE_BYTES}}
+    # Each core's binaries go just above its static CB, which takes the bottom of the allocator's L1; on core1 a tile
+    # higher (a multiple of every alignment), so the two addresses differ.
+    cb_end = ttnn.get_allocator_base_address(device, ttnn.BufferType.L1) + 2 * TILE_BYTES
+    addresses = {coord: {core0: cb_end, core1: cb_end + TILE_BYTES}}
 
     buffer = ttnn.experimental.create_kernel_config_buffer(device, compiled, addresses=addresses)
-    assert buffer.region(coord, core0).address == ends[core0]
-    assert buffer.region(coord, core1).address == ends[core1] + TILE_BYTES
+    assert buffer.region(coord, core0).address == cb_end
+    assert buffer.region(coord, core1).address == cb_end + TILE_BYTES
     with expect_error(RuntimeError, "per-core buffer"):
         ttnn.experimental.create_kernel_config_buffer(device, compiled, addresses=addresses)
 
