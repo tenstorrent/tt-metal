@@ -410,6 +410,7 @@ ProgramDescriptor SdpaDecodeDeviceOperation::create_descriptor(
     // Output cores (one per batch)
     std::vector<uint32_t> output_core_physical_xs(num_output_cores);
     std::vector<uint32_t> output_core_physical_ys(num_output_cores);
+    std::vector<CoreCoord> output_cores(num_output_cores);
     uint32_t output_count = 0;
     for (uint32_t i = 0; i < num_active_cores; ++i) {
         if (i % num_cores_per_batch != 0) {
@@ -420,7 +421,47 @@ ProgramDescriptor SdpaDecodeDeviceOperation::create_descriptor(
         TT_FATAL(idx < num_output_cores, "Output spatial index {} out of bounds (max {})", idx, num_output_cores);
         output_core_physical_xs[idx] = physical.x;
         output_core_physical_ys[idx] = physical.y;
+        output_cores[idx] = core_group[i];
         output_count++;
+    }
+
+    // Each core copies its batch's Q from the start of the shard that holds it, wherever the shard grid puts it.
+    std::vector<CoreCoord> q_src_cores = output_cores;
+    if (is_q_sharded && !q_locally_available) {
+        const auto& spec = input_tensor_q.memory_config().shard_spec().value();
+        const uint32_t num_q_shards =
+            tt::div_up(input_tensor_q.physical_volume() / input_tensor_q.padded_shape()[-1], spec.shape[0]);
+        TT_FATAL(
+            num_q_shards == B,
+            "Sharded Q must hold one batch per shard, but its {} shards of {} rows hold {} batches",
+            num_q_shards,
+            spec.shape[0],
+            B);
+        q_src_cores = corerange_to_cores(spec.grid, B, spec.orientation == tt::tt_metal::ShardOrientation::ROW_MAJOR);
+    }
+    std::vector<uint32_t> q_src_physical_xs(num_output_cores);
+    std::vector<uint32_t> q_src_physical_ys(num_output_cores);
+    for (uint32_t b = 0; b < num_output_cores; ++b) {
+        const auto physical = device->worker_core_from_logical_core(q_src_cores[b]);
+        q_src_physical_xs[b] = physical.x;
+        q_src_physical_ys[b] = physical.y;
+    }
+
+    // The output core writes its batch's result into its own output shard, so a sharded output must hold batch b
+    // in the shard on output core b.
+    if (is_output_sharded && !q_locally_available) {
+        const auto& spec = output_tensor.memory_config().shard_spec().value();
+        const auto shard_cores =
+            corerange_to_cores(spec.grid, B, spec.orientation == tt::tt_metal::ShardOrientation::ROW_MAJOR);
+        for (uint32_t b = 0; b < B; ++b) {
+            TT_FATAL(
+                b < shard_cores.size() && shard_cores[b] == output_cores[b],
+                "Output shard {} must be on core {}, which this op uses for batch {}, but it is on core {}",
+                b,
+                output_cores[b].str(),
+                b,
+                b < shard_cores.size() ? shard_cores[b].str() : std::string("none"));
+        }
     }
 
     // All active cores (for tree reduction lookups)
@@ -1070,7 +1111,8 @@ ProgramDescriptor SdpaDecodeDeviceOperation::create_descriptor(
         reader_rt_args.push_back(attn_mask_buffer);
         reader_rt_args.push_back(attention_sink_buffer);
         reader_rt_args.push_back(page_table_stick_size);
-        reader_rt_args.push_back(static_cast<uint32_t>(do_output));
+        // The reader uses this flag only to read Q from its own L1, so it marks the core holding its batch's Q.
+        reader_rt_args.push_back(static_cast<uint32_t>(core == q_src_cores[cur_batch]));
         reader_rt_args.push_back(cur_head);
         reader_rt_args.push_back(cur_batch);
         reader_rt_args.push_back(core_num_in_reduce);
@@ -1080,8 +1122,8 @@ ProgramDescriptor SdpaDecodeDeviceOperation::create_descriptor(
         reader_rt_args.push_back(mcast_y0);
         reader_rt_args.push_back(mcast_y1);
         reader_rt_args.push_back(num_dests);
-        reader_rt_args.append(output_core_physical_xs);
-        reader_rt_args.append(output_core_physical_ys);
+        reader_rt_args.append(q_src_physical_xs);
+        reader_rt_args.append(q_src_physical_ys);
 
         // writer runtime args (do_reduce is NOT included — writer doesn't use it)
         // The output address is passed as Buffer* (BufferBinding) so it is re-patched on the fast
