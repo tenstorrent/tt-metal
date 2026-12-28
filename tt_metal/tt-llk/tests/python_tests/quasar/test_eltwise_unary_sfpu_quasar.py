@@ -552,6 +552,22 @@ SOFTPLUS_FP32_MAX_ULP = 16
 SOFTPLUS_FP32_FTZ_INPUTS = (-87.5, -100.0, -1000.0)
 
 
+# Softsign inputs at and above 2^126, where SFPARECIP of 1 + |x| returns 0 (#71424). Float16
+# can't hold them, so it gets its largest values instead.
+def _softsign_large_inputs(torch_format) -> tuple:
+    big = torch.finfo(torch_format).max
+    if big < 2.0**126:
+        return (big, -big)
+    return (2.0**126, -(2.0**126), 2.0**127, -(2.0**127), 1.0e38, -1.0e38, big, -big)
+
+
+def _plant_softsign_large_inputs(src_A: torch.Tensor) -> torch.Tensor:
+    values = _softsign_large_inputs(src_A.dtype)
+    flat = src_A.flatten().clone()
+    flat[: len(values)] = torch.tensor(values, dtype=torch.float32).to(flat.dtype)
+    return flat.view(src_A.shape)
+
+
 def _plant_tanhshrink_special_values(src_A: torch.Tensor) -> torch.Tensor:
     flat = src_A.flatten().clone()
     n = len(TANHSHRINK_SPECIAL_VALUES)
@@ -755,6 +771,8 @@ def prepare_inputs_for_operation(
             src_A = _plant_erf_special_values(src_A, mathop)
         if mathop == MathOperation.Tanhshrink:
             src_A = _plant_tanhshrink_special_values(src_A)
+        if mathop == MathOperation.Softsign:
+            src_A = _plant_softsign_large_inputs(src_A)
         if mathop == MathOperation.Softplus and output_format == DataFormat.Float32:
             flat = src_A.flatten().clone()
             flat[: len(SOFTPLUS_FP32_FTZ_INPUTS)] = torch.tensor(
