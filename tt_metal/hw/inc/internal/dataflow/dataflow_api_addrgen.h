@@ -33,12 +33,22 @@ FORCE_INLINE uint32_t get_bank_offset_index(uint32_t id) {
     }
 }
 
+// bank_offset_index is get_bank_offset_index<DRAM>(id). With a power-of-2 bank count the bank is the low bits of id,
+// which is one instruction instead of a multiply-subtract the compiler doesn't reduce.
 template <bool DRAM>
 FORCE_INLINE uint32_t get_bank_index(uint32_t id, uint32_t bank_offset_index) {
     if constexpr (DRAM) {  // DRAM
+#ifdef IS_NOT_POW2_NUM_DRAM_BANKS
         return id - bank_offset_index * NUM_DRAM_BANKS;
+#else
+        return id & (NUM_DRAM_BANKS - 1);
+#endif
     } else {  // L1
+#ifdef IS_NOT_POW2_NUM_L1_BANKS
         return id - bank_offset_index * NUM_L1_BANKS;
+#else
+        return id & (NUM_L1_BANKS - 1);
+#endif
     }
 }
 
@@ -177,7 +187,7 @@ inline constexpr bool has_required_addrgen_traits_v =
  * | noc_x_end   | Physical x coordinate of the end core                  | uint32_t  | WH: 0-9, BH: 0-16  | True     |
  * | noc_y_end   | Physical y coordinate of the end core                  | uint32_t  | WH: 0-11, BH: 0-11 | True     |
  * | addr        | L1 memory write address local to the destination core. | uint32_t  | 0..1MB             | True     |
- * | noc         | Which NOC to use for the transaction                   | uint8_t   | 0 or 1             | False    |
+ * | noc         | Which NOC to use for the transaction                   | uint8_t   | 0 to NUM_NOCS - 1  | False    |
  */
 // clang-format on
 FORCE_INLINE
@@ -202,7 +212,7 @@ uint64_t get_noc_multicast_addr(
  * | noc_x    | Physical x coordinate of core        | uint32_t  | WH: 0-9, BH: 0-16  | True     |
  * | noc_y    | Physical y coordinate of core        | uint32_t  | WH: 0-11, BH: 0-11 | True     |
  * | addr     | Address in local L1 memory           | uint32_t  | 0..1MB             | True     |
- * | noc      | Which NOC to use for the transaction | uint8_t   | 0 or 1             | False    |
+ * | noc      | Which NOC to use for the transaction | uint8_t   | 0 to NUM_NOCS - 1  | False    |
  */
 // clang-format on
 FORCE_INLINE
@@ -291,8 +301,17 @@ struct InterleavedAddrGen {
         const uint32_t bank_offset_index,
         const uint32_t bank_index,
         const uint32_t offset = 0) const {
-        return (bank_offset_index * this->aligned_page_size) + this->bank_base_address + offset +
-               interleaved_addr_gen::get_bank_offset<DRAM>(bank_index);
+        // The bank's base (tensor base + bank offset + byte offset) is summed first, and the page product added to it
+        // last. The empty asm only pins that order: the compiler otherwise reassociates the loop-invariant tensor base
+        // to the end, which puts the multiply's consumer right after the multiply and stalls the in-order DM core for
+        // its latency. No instruction is emitted for it. With a page size known at compile time (TensorAccessor's
+        // PageSizeCT) the product is a shift or two, with no latency to hide, and the compiler's own order lets
+        // accessors of one page size share the bank offset + page offset sum, so the order is left free then.
+        uint32_t bank_base = interleaved_addr_gen::get_bank_offset<DRAM>(bank_index) + this->bank_base_address + offset;
+        if (!__builtin_constant_p(this->aligned_page_size)) {
+            asm("" : "+r"(bank_base));
+        }
+        return bank_base + (bank_offset_index * this->aligned_page_size);
     }
 
     FORCE_INLINE
@@ -406,7 +425,7 @@ struct InterleavedPow2AddrGenFast {
  * | id                           | Unique id for the bank unit to be read | uint32_t  | Any uint32_t number            | True     |
  * | addrgen                      | Address generator object               | AddrGen   | N/A                            | True     |
  * | offset                       | Custom address offset                  | uint32_t  | 0..1MB                         | False    |
- * | noc                          | Which NOC to use for the transaction   | uint8_t   | 0 or 1                         | False    |
+ * | noc                          | Which NOC to use for the transaction   | uint8_t   | 0 to NUM_NOCS - 1              | False    |
  * | AddrGen (template parameter) | Address generator class                | typename  | Any AddrGen class in this file | True     |
  */
 // clang-format on
@@ -507,7 +526,7 @@ FORCE_INLINE uint64_t get_noc_addr(
  * |--------------------------|-----------------------------------------|-----------|--------------------------------------------------------|----------|
  * | bank_id                  | DRAM/L1 bank id                         | uint32_t  | Refer to relevant yaml in "tt_metal/soc_descriptors"   | True     |
  * | bank_address_offset      | DRAM/L1 bank address offset             | uint32_t  | 0..1MB                                                 | True     |
- * | noc                      | Which NOC to use for the transaction    | uint8_t   | 0 or 1                                                 | False    |
+ * | noc                      | Which NOC to use for the transaction    | uint8_t   | 0 to NUM_NOCS - 1                                      | False    |
  * | DRAM (template argument) | Signifies if address is from DRAM or L1 | bool      | True or False                                          | True     |
  */
 // clang-format on

@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from sft_test_helpers import FakeTensor, MockOptimizer, NoParamsModel
 
 import ttml
 import ttnn
@@ -23,33 +24,10 @@ from tp_block import device_slices, fresh_tp
 # ---------------------------------------------------------------------------
 
 
-class _FakeTensor:
-    """Minimal stand-in for ttml.autograd.Tensor used in dataloader and trainer tests."""
-
-    def __init__(self, arr):
-        self._arr = np.asarray(arr, dtype=np.float32)
-
-    @staticmethod
-    def from_numpy(arr, layout, dtype):
-        return _FakeTensor(arr)
-
-    def to_numpy(self, dtype=None, composer=None):
-        return self._arr
-
-    def __mul__(self, other):
-        v = other._arr if isinstance(other, _FakeTensor) else other
-        return _FakeTensor(self._arr * v)
-
-    __rmul__ = __mul__
-
-    def backward(self, retain_graph):
-        pass
-
-
 @pytest.fixture(autouse=True)
 def patch_tensor(monkeypatch):
     """Replace Tensor.from_numpy with a device-free stub for every test."""
-    monkeypatch.setattr(ttml.autograd.Tensor, "from_numpy", staticmethod(_FakeTensor.from_numpy))
+    monkeypatch.setattr(ttml.autograd.Tensor, "from_numpy", staticmethod(FakeTensor.from_numpy))
 
 
 # ---------------------------------------------------------------------------
@@ -219,6 +197,33 @@ def test_dataloader_state_dict_roundtrip():
     assert restored.get_state_dict() == state
 
 
+def test_in_memory_dataloader_epoch_property():
+    """``epoch`` starts at 0, stays at 0 on the last yielded batch, advances only on exhaustion, and restores via
+    ``set_state_dict``."""
+    loader = InMemoryDataloader(_sft_examples(4), lambda x: x, batch_size=2, shuffle=False)
+    assert loader.epoch == 0
+    it = iter(loader)
+    next(it)
+    assert loader.epoch == 0
+    next(it)
+    assert loader.epoch == 0  # still epoch 0 on the last batch before exhaustion
+    assert next(it, None) is None
+    assert loader.epoch == 1
+
+    restored = InMemoryDataloader(_sft_examples(4), lambda x: x, batch_size=2, shuffle=False)
+    restored.set_state_dict({"seed": 0, "epoch": 3, "position": 1})
+    assert restored.epoch == 3
+
+    # Resuming from the last batch of an epoch leaves epoch at 0 until exhaustion advances it to 1.
+    at_boundary = InMemoryDataloader(_sft_examples(4), lambda x: x, batch_size=2, shuffle=False)
+    at_boundary.set_state_dict({"seed": 0, "epoch": 0, "position": 2})
+    assert at_boundary.epoch == 0
+    assert next(iter(at_boundary), None) is None
+    assert at_boundary.epoch == 1
+    assert next(iter(at_boundary)) is not None
+    assert at_boundary.epoch == 1
+
+
 # ---------------------------------------------------------------------------
 # LoraConfig re-export
 # ---------------------------------------------------------------------------
@@ -267,6 +272,9 @@ def test_sft_config_defaults():
     assert cfg.max_steps == 1000
     assert cfg.learning_rate == 2e-5
     assert cfg.warmup_steps == 0
+    assert cfg.eval_on_start is False
+    assert cfg.eval_on_end is False
+    assert cfg.save_on_end is False
 
 
 def test_sft_config_custom_values():
@@ -283,48 +291,31 @@ def test_sft_config_custom_values():
 # ---------------------------------------------------------------------------
 
 
-def _stepped_lrs(monkeypatch, start_step=0, lr=1.0, **lr_kwargs):
-    """LRs a 4-step SFTTrainer run steps its optimizer with, from start_step on (as after load_checkpoint)."""
-    from ttml.modules import AbstractModuleBase
+def _run_fake_trainer(monkeypatch, *, start_step=0, lr=1.0, config=None, **trainer_kwargs):
+    """Run ``SFTTrainer`` on a zero-parameter stub model and mock optimizer; returns ``(trainer, optimizer)``."""
     from ttml.trainers import SFTConfig, SFTTrainer
 
-    class NoParamsModel(AbstractModuleBase):
-        def forward(self, input_ids, attention_mask):
-            return None
-
-    class MockOptimizer(ttml.optimizers.OptimizerBase):
-        """One param group; records the LR of every step()."""
-
-        def __init__(self):
-            super().__init__(ttml.NamedParameters())
-            self.lr, self.stepped_lrs = lr, []
-
-        def zero_grad(self):
-            pass
-
-        def step(self):
-            self.stepped_lrs.append(self.lr)
-
-        def get_group_lrs(self):
-            return [self.lr]
-
-        def set_group_lrs(self, lrs):
-            (self.lr,) = lrs
-
     monkeypatch.setattr("ttml.trainers.sft_trainer.profiler_marker", lambda *args, **kwargs: None)
-    optimizer = MockOptimizer()
+    optimizer = MockOptimizer(lr=lr)
+    cfg = config or SFTConfig(max_steps=4, eval_interval=0, save_interval=0, disable_progress_bar=True)
     trainer = SFTTrainer(
         NoParamsModel(),
         [Batch(input_ids=None, labels=None, loss_mask=None)],
         None,
-        SFTConfig(max_steps=4, eval_interval=0, save_interval=0, disable_progress_bar=True),
+        cfg,
         optimizer=optimizer,
-        compute_loss_func=lambda logits, batch: _FakeTensor(1.0),
+        compute_loss_func=lambda logits, batch: FakeTensor(1.0),
         loss_composer=object(),
-        **lr_kwargs,
+        **trainer_kwargs,
     )
     trainer.step = start_step
     trainer.train()
+    return trainer, optimizer
+
+
+def _stepped_lrs(monkeypatch, start_step=0, lr=1.0, **lr_kwargs):
+    """LRs a 4-step SFTTrainer run steps its optimizer with, from start_step on (as after load_checkpoint)."""
+    _, optimizer = _run_fake_trainer(monkeypatch, start_step=start_step, lr=lr, **lr_kwargs)
     return optimizer.stepped_lrs
 
 
@@ -347,6 +338,46 @@ def test_sft_trainer_deprecated_lr_schedule(monkeypatch, expect_error):
         _stepped_lrs(monkeypatch, lr_lambda=lambda step: 1.0, lr_schedule=lambda step: 1.0)
 
 
+def test_sft_save_checkpoint_custom_return(tmp_path, monkeypatch, expect_error):
+    """Custom ``checkpoint_saver`` return values (``str``/``Path``/``None``) are forwarded to ``on_save``, and
+    non-str paths are rejected."""
+    from ttml.trainers import SFTConfig, SFTTrainer, TrainerCallback
+
+    def _make_stub(saver):
+        stub = object.__new__(SFTTrainer)
+        stub.config = SFTConfig(checkpoint_dir=str(tmp_path), checkpoint_prefix="run")
+        stub.step = 3
+        stub._checkpoint_saver = saver
+        return stub
+
+    default_path = str(tmp_path / "run_step_3.pkl")
+    assert _make_stub(lambda _t, _p: str(tmp_path / "custom"))._save_checkpoint() == str(tmp_path / "custom")
+    assert _make_stub(lambda _t, _p: tmp_path / "path_obj")._save_checkpoint() == str(tmp_path / "path_obj")
+    assert _make_stub(lambda _t, _p: None)._save_checkpoint() == default_path
+    with expect_error(TypeError, "expected str, bytes or os.PathLike"):
+        _make_stub(lambda _t, _p: SimpleNamespace(path="not_a_path"))._save_checkpoint()
+    with expect_error(TypeError, r"checkpoint_saver return value must be str or os.PathLike\[str\]"):
+        _make_stub(lambda _t, _p: b"/tmp/bytes_path")._save_checkpoint()
+
+    # SFTTrainer.train() forwards the custom saver's returned Path (or default path on None) to on_save.
+    saves: list[str] = []
+
+    class _RecordSaves(TrainerCallback):
+        def on_save(self, trainer, step, path):
+            saves.append(path)
+
+    returns = [tmp_path / "elsewhere-2", None]
+    _run_fake_trainer(
+        monkeypatch,
+        config=SFTConfig(
+            max_steps=4, eval_interval=0, save_interval=2, checkpoint_dir=str(tmp_path), disable_progress_bar=True
+        ),
+        checkpoint_saver=lambda trainer, _path: returns[trainer.step // 2 - 1],
+        callbacks=[_RecordSaves()],
+    )
+    assert saves == [str(tmp_path / "elsewhere-2"), str(tmp_path / "step_4.pkl")]
+
+
 @pytest.mark.requires_device
 def test_checkpoint_round_trip_on_one_device(monkeypatch, tmp_path):
     """The default saver and loader restore a real parameter's values (needs a device)."""
@@ -367,10 +398,13 @@ def test_checkpoint_round_trip_on_one_device(monkeypatch, tmp_path):
     trainer.step = 2
     saved = read()
 
-    trainer._save_checkpoint()
+    path = str(tmp_path / "step_2.pkl")
+    assert trainer._save_checkpoint() == path
     for name, param in params.items():
         ttml.autograd.assign_numpy(param, np.zeros_like(saved[name]))
-    assert trainer.load_checkpoint(str(tmp_path / "step_2.pkl")) == 2
+    trainer.step = 0
+    assert trainer.load_checkpoint(path) == 2
+    assert trainer.step == 2
 
     for name, array in read().items():
         np.testing.assert_array_equal(array, saved[name])

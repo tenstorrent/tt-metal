@@ -73,9 +73,9 @@ from models.demos.common.prefill.long_context_accuracy.fp64_golden import (
     trace_token_source,
     write_manifest,
 )
-from models.demos.common.prefill.long_context_accuracy.windowed_errors import nrmse_floor
 from models.demos.deepseek_v3_d_p.reference.kda.config import KDAConfig
 from models.demos.deepseek_v3_d_p.reference.kda.layer import KDAReferenceState, kda_forward_reference
+from tt_py_test_utils_common.measure.accuracy import nrmse_floor
 
 PRODUCER = "models.demos.deepseek_v3_d_p.tests.kda.long_context_golden"
 PRODUCER_VERSION = 2  # 1: products stored FP64; 2: computed FP64, products stored STORAGE_DTYPE

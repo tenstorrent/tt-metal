@@ -44,6 +44,7 @@ ERISC_ELF_DIR_GIVEN=false
 SKIP_QSFP=false
 SKIP_SYS_TRIAGE=false
 NEED_LSPCI=true
+TELEMETRY_RECORD=true
 
 FORWARD=()
 EXTRA_DOCKER=()
@@ -147,6 +148,13 @@ Forwarded to run_diag.sh (see its --help, and diag_runner.py --help, for detail)
       --tt-smi-path PATH     In-container tt-smi binary or repo path
       --snapshot-out PATH    In-container path for the raw tt-smi snapshot
                              (default: <output-dir>/diag_snapshot.json)
+      --no-telemetry-record  Do not record tt-telemetry into
+                             <output-dir>/telemetry/
+      --telemetry-source NAME=HOST:PORT
+                             A collector to record in place of the deployed one;
+                             repeatable
+      --telemetry-lease MS   Collection interval leased for the run (default:
+                             100; 0 records at the collector's own interval)
 
   Anything after \`--\` is passed to run_diag.sh untouched: the galaxy load's
   stage config, for one (\`weekly -- --stage-config FILE\`, FILE and its
@@ -158,9 +166,10 @@ Forwarded to run_diag.sh (see its --help, and diag_runner.py --help, for detail)
 
 Host requirements checked before starting:
   /dev/tenstorrent (required), /dev/ipmi0, /dev/hugepages, /dev/hugepages-1G,
-  /etc/udev/rules.d, /lib/modules, /sys/kernel/debug, and on full, pre_bmc_reboot
-  and post_bmc_reboot /var/log/journal, /run/log/journal, /etc/machine-id. A
-  missing optional path is reported with what it costs rather than failing the
+  /etc/udev/rules.d, /lib/modules, /sys/kernel/debug, on full, pre_bmc_reboot
+  and post_bmc_reboot /var/log/journal, /run/log/journal, /etc/machine-id, and
+  while recording telemetry /dev/shm. A missing
+  optional path is reported with what it costs rather than failing the
   container outright.
 
 Examples:
@@ -236,13 +245,15 @@ while (( $# )); do
             SKIP_SYS_TRIAGE=true; FORWARD+=("$1"); shift ;;
         --skip-tests|--skip-triage|--triage-gating|--skip-eth-status|--qsfp-gating|--skip-erisc-debug)
             FORWARD+=("$1"); shift ;;
+        --no-telemetry-record)
+            TELEMETRY_RECORD=false; FORWARD+=("$1"); shift ;;
 
         # Forwarded, in-container value.
         --tt-smi-path|--qsfp-tool-path|--sys-triage-path|--snapshot-out)
             require_value "$1" "${2:-}"; FORWARD+=("$1" "$2"); shift 2 ;;
 
         # Forwarded, plain value.
-        --gddr-mbytes)
+        --gddr-mbytes|--telemetry-source|--telemetry-lease)
             require_value "$1" "${2:-}"; FORWARD+=("$1" "$2"); shift 2 ;;
 
         # Forwarded, host value that needs mounting.
@@ -355,6 +366,12 @@ add_volume /lib/modules ro \
     "tt-kmd module metadata is not visible; triage cannot report the driver version"
 add_volume /sys/kernel/debug ro \
     "debugfs is unavailable; the triage device mappings section will be empty"
+# UMD's chip locks live in /dev/shm: with a private copy, the host's collector
+# cannot see the suite holding a chip.
+if ${TELEMETRY_RECORD}; then
+    add_volume /dev/shm "" \
+        "the collector on this host cannot see the suite holding a chip"
+fi
 # sys-triage records the kernel log twice: dmesg, which reaches the host ring
 # buffer through --cap-add SYSLOG, and journalctl -k, which reads the host
 # journal files and needs the host machine-id to find them. A host keeps them
@@ -488,6 +505,7 @@ DOCKER_ARGS+=(
     -e "HC_NEED_LSPCI=${NEED_LSPCI}"
     -e "HC_SKIP_QSFP=$(${WANT_QSFP} && echo false || echo true)"
     -e "HC_WANT_SYS_TRIAGE=${WANT_SYS_TRIAGE}"
+    -e "HC_TELEMETRY_RECORD=${TELEMETRY_RECORD}"
     -e "HC_VIRT_STUB=$([[ -n ${VIRT_STUB} ]] && echo true || echo false)"
     -e "HC_HOST_UID=$(id -u)"
     -e "HC_HOST_GID=$(id -g)"
@@ -633,6 +651,20 @@ if ! grep -q -e "--skip-sys-triage" "$(dirname "${HC_RUN_DIAG}")/diag_runner.py"
     [ "${HC_WANT_SYS_TRIAGE}" != "true" ] \
         || _warn "the suite in this image predates the sys-triage phase; it will not run"
 fi
+# The same for telemetry recording.
+if ! grep -q -e "--no-telemetry-record" "$(dirname "${HC_RUN_DIAG}")/diag_runner.py" 2>/dev/null; then
+    _kept=()
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --no-telemetry-record) shift ;;
+            --telemetry-source|--telemetry-lease) shift; [ $# -eq 0 ] || shift ;;
+            *) _kept+=("$1"); shift ;;
+        esac
+    done
+    set -- "${_kept[@]}"
+    [ "${HC_TELEMETRY_RECORD}" != "true" ] \
+        || _warn "the suite in this image predates telemetry recording; nothing will be recorded"
+fi
 
 # Everything the suite writes is owned by the image user (uid 1001) or, for the
 # steps that run under sudo, by root. Hand the output back to whoever launched
@@ -679,6 +711,9 @@ if [[ -n ${BMC_API_URL_VALUE} && -n ${BMC_API_TOKEN_VALUE} ]]; then
 elif ${WANT_QSFP}; then
     say "bmc api:    (incomplete — the QSFP collector will not read the cages; see --bmc-api-*)"
 fi
+if ${TELEMETRY_RECORD}; then
+    say "telemetry:  recording into ${OUTPUT_DIR}/telemetry/ (--no-telemetry-record to skip)"
+fi
 say "forwarded:  ${FORWARD[*]:-(none)}"
 say ""
 
@@ -701,5 +736,6 @@ else
 fi
 say "  step logs   ${OUTPUT_DIR}/logs/"
 say "  console     ${OUTPUT_DIR}/console.log"
+[[ ! -d ${OUTPUT_DIR}/telemetry ]] || say "  telemetry   ${OUTPUT_DIR}/telemetry/"
 
 exit "${rc}"

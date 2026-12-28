@@ -211,6 +211,22 @@ layer sink, so on the first rank with `PREFILL_MEDIA_MAX_REFS > 0` the runner pa
 
 ### 2.1 Packed forwards (optional)
 
+Empty chunks must trail the live chunks. Each live chunk occupies a complete slot, even when the last
+token only fills part of it. With tile-aligned chunk rows per SP shard, the runner automatically transfers
+only the live rows of each activation plane. The backing tensor keeps its full shape and plane stride.
+Treat the remaining rows as stale, including during a full trace replay with fewer live chunks. Auxiliary
+segments such as indexer indices and MTP lookahead IDs still travel in full.
+
+Use `packed_activations.py` to keep only the live rows across layers. Keep the full chunk list for routing
+and acknowledgements. Warm up each supported live count before capture and restore the packed shape for
+fixed-size consumers and pipeline outputs.
+
+Adapters using the shared MoE block accept **one to eight chunks** per forward. The block skips
+trailing empty chunks when each chunk maps to whole row blocks on the chosen mesh and split layout.
+Otherwise it runs the ordinary schedule with padding metadata. Fully occupied splits may group chunks
+when their weights and scratch buffers are compatible. The runtime warms only reachable live counts
+and keeps a full-capacity trace for fallback.
+
 With `PREFILL_FORWARD_TOKENS_BUDGET` (default `chunk_size`, a multiple of it) one forward carries
 F = `forward_tokens_budget // chunk_size` chunks (`PrefillRunParams.forward_chunks`): `forward_tokens_budget`
 rows. F = 1 is the `prefill_chunk` path above, unchanged. At F > 1 the runner calls `prefill_chunk` once per
@@ -298,27 +314,10 @@ forward then carries every chunk's MTP lookahead, chunk by chunk:
 
 ### 2.2 Media embeddings (optional)
 
-A multimodal prompt holds one placeholder token per media token (an image's patches); an encoder service stores
-each item's embedding rows in the media embedding store (`models/common/multimedia_store/`) under a 32-byte media
-key. With `PREFILL_MEDIA_MAX_REFS > 0` (every rank and the engine must use the same value; adapters get it as
-`PrefillRunParams.media_max_refs`) the first rank's H2D metadata continues
-after the chunk records with up to that many `prefill_chunk.MediaRef(chunk_index, start_pos, end_pos, media_key)`
-records (layout in `prefill_chunk.py`). The runner decodes and validates them (`validate_media_refs`: chunk order,
-then position order, no overlaps) and passes them to the first rank's runtime as `media_refs=`: the forward's refs
-to `prefill_forward`, or each chunk's own refs, renumbered to `chunk_index=0`, to `prefill_chunk`. It passes the
-keyword only when there are refs, and the D2D, D2H and indices records keep their sizes.
-
-Positions are absolute positions in the chunk's slot, and a ref names the whole item even when only part of it falls
-in the chunk. The runtime replaces the token embeddings at the ref's positions inside the chunk with the item's
-rows; then set `supports_media = True`. The runner refuses `PREFILL_MEDIA_MAX_REFS > 0` without it, together with
-`PREFILL_MTP_LEVELS > 0`, and above what one H2D socket page holds. With `PREFILL_USE_TRACE=1` it also needs an
-adapter that sets `supports_traced_media` and `PREFILL_LAYER_ACK_D2H=1` (Kimi-K3.1, packed or one chunk per forward).
-For traced single-chunk Kimi calls with refs, pass the host `slot_id`, `actual_start` and `actual_end` from the
-same record as `metadata_msg`: the bounds place the media rows, and a failed fetch is reported against that slot.
-Text-only replays can read all three from device metadata. The model-independent parts are
-`media/plan.py` (which chip supplies each row, in the forward's chip-major order) and
-`media/splice.py` (the per-chip image table and the `embedding` + `where` splice); MiniMax-M3's
-`tt/tt_prefill_runtime.py` wires them in.
+For a model whose first rank splices media embeddings into its token embeddings, the adapter sets
+`supports_media = True` (the runner checks the adapter's flag at startup) and the runtime takes `media_refs=` in
+`prefill_forward` / `prefill_chunk`. What the runner passes, what it refuses, the shared splice code and how to add
+a model's media module are in [`../media/README.md`](../media/README.md).
 
 ---
 

@@ -824,20 +824,18 @@ inline __attribute__((always_inline)) void noc_fast_write_dw_inline(
                              NOC_CMD_WR_INLINE | (mcast ? (NOC_CMD_PATH_RESERVE | NOC_CMD_BRCST_PACKET) : 0x0) |
                              (posted ? 0x0 : NOC_CMD_RESP_MARKED);
 
-    uint32_t be32 = be;
-    // If we're given a misaligned address, don't write to the bytes in the word below the address
-    uint32_t be_shift = (dest_addr & (NOC_WORD_BYTES - 1));
-    be32 = (be32 << be_shift);
+    // Quasar's inline write takes its data from INLINE_DATA and AT_LEN as a byte count; there's no byte enable.
+    ASSERT(be == 0xF);
 
     while (!noc_cmd_buf_ready(noc, cmd_buf)) {
     }
-    NOC_CMD_BUF_WRITE_REG(noc, cmd_buf, NOC_AT_DATA, val);
+    NOC_CMD_BUF_WRITE_REG(noc, cmd_buf, NOC_INLINE_DATA_LO, val);
     NOC_CMD_BUF_WRITE_REG(noc, cmd_buf, NOC_CTRL_LO, noc_cmd_field);
     NOC_CMD_BUF_WRITE_REG(noc, cmd_buf, NOC_TARG_ADDR_LO, (uint32_t)(dest_addr));
     NOC_CMD_BUF_WRITE_REG(noc, cmd_buf, NOC_TARG_ADDR_MID, (uint32_t)(dest_addr >> 32) & NOC_PCIE_MASK);
     NOC_CMD_BUF_WRITE_REG(
         noc, cmd_buf, NOC_TARG_ADDR_COORDINATE, (uint32_t)(dest_addr >> NOC_ADDR_COORD_SHIFT) & NOC_COORDINATE_MASK);
-    NOC_CMD_BUF_WRITE_REG(noc, cmd_buf, NOC_AT_LEN, be32);
+    NOC_CMD_BUF_WRITE_REG(noc, cmd_buf, NOC_AT_LEN, sizeof(uint32_t));
     if constexpr (noc_mode == DM_DEDICATED_NOC) {
         if (posted) {
             __atomic_fetch_add(&noc_posted_writes_num_issued[noc], 1, __ATOMIC_RELAXED);
@@ -879,19 +877,17 @@ inline __attribute__((always_inline)) void noc_fast_write_dw_inline_multicast(
                              NOC_CMD_WR_INLINE | (mcast ? (NOC_CMD_PATH_RESERVE | NOC_CMD_BRCST_PACKET) : 0x0) |
                              (posted ? 0x0 : NOC_CMD_RESP_MARKED);
 
-    uint32_t be32 = be;
-    uint32_t be_shift = (dest_addr & (NOC_WORD_BYTES - 1));
-    be32 = (be32 << be_shift);
+    ASSERT(be == 0xF);  // see noc_fast_write_dw_inline
 
     while (!noc_cmd_buf_ready(noc, cmd_buf)) {
     }
-    NOC_CMD_BUF_WRITE_REG(noc, cmd_buf, NOC_AT_DATA, val);
+    NOC_CMD_BUF_WRITE_REG(noc, cmd_buf, NOC_INLINE_DATA_LO, val);
     NOC_CMD_BUF_WRITE_REG(noc, cmd_buf, NOC_CTRL_LO, noc_cmd_field);
     NOC_CMD_BUF_WRITE_REG(noc, cmd_buf, NOC_TARG_ADDR_LO, (uint32_t)(dest_addr));
     NOC_CMD_BUF_WRITE_REG(noc, cmd_buf, NOC_TARG_ADDR_MID, (uint32_t)(dest_addr >> 32) & NOC_PCIE_MASK);
     NOC_CMD_BUF_WRITE_REG(
         noc, cmd_buf, NOC_TARG_ADDR_COORDINATE, (uint32_t)(dest_addr >> NOC_ADDR_COORD_SHIFT) & NOC_COORDINATE_MASK);
-    NOC_CMD_BUF_WRITE_REG(noc, cmd_buf, NOC_AT_LEN, be32);
+    NOC_CMD_BUF_WRITE_REG(noc, cmd_buf, NOC_AT_LEN, sizeof(uint32_t));
     if constexpr (noc_mode == DM_DEDICATED_NOC) {
         if (posted) {
             __atomic_fetch_add(&noc_posted_writes_num_issued[noc], 1, __ATOMIC_RELAXED);
@@ -1372,11 +1368,12 @@ inline __attribute__((always_inline)) void ncrisc_noc_write_any_len_with_state(
 template <bool posted = false, bool set_val = false>
 inline __attribute__((always_inline)) void noc_fast_write_dw_inline_set_state(
     uint32_t noc, uint32_t cmd_buf, uint64_t dest_addr, uint32_t be, uint32_t static_vc, uint32_t val = 0) {
+    ASSERT(be == 0xF);  // see noc_fast_write_dw_inline
     while (!noc_cmd_buf_ready(noc, cmd_buf)) {
     }
 
     if constexpr (set_val) {
-        NOC_CMD_BUF_WRITE_REG(noc, cmd_buf, NOC_AT_DATA, val);
+        NOC_CMD_BUF_WRITE_REG(noc, cmd_buf, NOC_INLINE_DATA_LO, val);
     }
 
     uint32_t noc_cmd_field = NOC_CMD_VC_STATIC | NOC_CMD_STATIC_VC(static_vc) |
@@ -1387,10 +1384,7 @@ inline __attribute__((always_inline)) void noc_fast_write_dw_inline_set_state(
     NOC_CMD_BUF_WRITE_REG(noc, cmd_buf, NOC_TARG_ADDR_MID, (uint32_t)(dest_addr >> 32) & NOC_PCIE_MASK);
     NOC_CMD_BUF_WRITE_REG(
         noc, cmd_buf, NOC_TARG_ADDR_COORDINATE, (uint32_t)(dest_addr >> NOC_ADDR_COORD_SHIFT) & NOC_COORDINATE_MASK);
-
-    // If we're given a misaligned address, don't write to the bytes in the word below the address
-    uint32_t be32 = be << (dest_addr & (NOC_WORD_BYTES - 1));
-    NOC_CMD_BUF_WRITE_REG(noc, cmd_buf, NOC_AT_LEN, be32);
+    NOC_CMD_BUF_WRITE_REG(noc, cmd_buf, NOC_AT_LEN, sizeof(uint32_t));
 }
 
 // clang-format off
@@ -1450,9 +1444,9 @@ inline __attribute__((always_inline)) void noc_fast_write_dw_inline_with_state(
         NOC_CMD_BUF_WRITE_REG(noc, cmd_buf, NOC_TARG_ADDR_COORDINATE, dest_addr);
     }
     if constexpr (update_val) {
-        NOC_CMD_BUF_WRITE_REG(noc, cmd_buf, NOC_AT_DATA, val);
+        NOC_CMD_BUF_WRITE_REG(noc, cmd_buf, NOC_INLINE_DATA_LO, val);
     }
-    NOC_CMD_BUF_WRITE_REG(noc, cmd_buf, NOC_CTRL_LO, NOC_CTRL_SEND_REQ);
+    NOC_CMD_BUF_WRITE_REG(noc, cmd_buf, NOC_CMD_CTRL, NOC_CTRL_SEND_REQ);
 
     if constexpr (update_counter && noc_mode == DM_DEDICATED_NOC) {
         if constexpr (posted) {

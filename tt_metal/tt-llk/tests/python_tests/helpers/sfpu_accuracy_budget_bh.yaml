@@ -1250,6 +1250,13 @@ SfpuBinaryRemainder:
 - {input: Float16_b, output: Float32, dest: 'Yes', measured: 0, note: 'bh: max 0 ULP, 5 variants / 131k lanes'}
 - {input: Float32, output: Float16_b, dest: 'Yes', measured: 1, note: 'bh: max 1 ULP, 5 variants / 82k lanes'}
 - {input: Float32, output: Float32, dest: 'Yes', measured: 16, note: 'bh: max 16 ULP, 5 variants / 66k lanes'}
+SfpuClampedSiluGlu:
+- {input: Float16_b, output: Float16_b, dest: 'No', measured: 1, near_zero_atol: 8.745677970117819e-36, note: 'bh: max 1 ULP, 1 variants / 33k lanes; 0 where the logistic factor underflows (floor: the largest such golden)'}
+- {input: Float16_b, output: Float16_b, dest: 'Yes', measured: 0, near_zero_atol: 8.745677970117819e-36, note: 'bh: max 0 ULP, 1 variants / 33k lanes; 0 where the logistic factor underflows (floor: the largest such golden)'}
+- {input: Float16_b, output: Float32, dest: 'No', measured: 65536, near_zero_atol: 8.745677970117819e-36, note: 'bh: max 65536 ULP, 1 variants / 33k lanes; a 16-bit Dest holds the bf16 result; 0 where the logistic factor underflows (floor: the largest such golden)'}
+- {input: Float16_b, output: Float32, dest: 'Yes', measured: 4, near_zero_atol: 8.734557265504937e-36, note: 'bh: max 4 ULP, 1 variants / 33k lanes; 0 where the logistic factor underflows (floor: the largest such golden)'}
+- {input: Float32, output: Float16_b, dest: 'Yes', measured: 1, near_zero_atol: 1.0203290965137456e-35, note: 'bh: max 1 ULP, 1 variants / 16k lanes; 0 where the logistic factor underflows (floor: the largest such golden)'}
+- {input: Float32, output: Float32, dest: 'Yes', measured: 3, near_zero_atol: 1.022244512326972e-35, note: 'bh: max 3 ULP, 1 variants / 16k lanes; 0 where the logistic factor underflows (floor: the largest such golden)'}
 SfpuElwEq:
 - {output: Float16, metric: TOLERANCE, measured: 0, note: 'wh figure, no bh driver reaches this row'}
 - {output: Float16_b, metric: TOLERANCE, measured: 0, note: 'wh figure, no bh driver reaches this row'}
@@ -1490,6 +1497,18 @@ SfpuMask:
 - {input: Float32, dest: 'No', metric: TOLERANCE, note: 'not measured: every binary driver skips a 32-bit input at dest_acc=No (skip_reason_32bit_input_without_dest_acc), so no run backs this row''s output wildcard'}
 - {input: Float32, output: Float16_b, dest: 'Yes', measured: 0, note: 'bh: max 0 ULP, 1 variants / 2k lanes'}
 - {input: Float32, output: Float32, dest: 'Yes', measured: 0, note: 'bh: max 0 ULP, 1 variants / 2k lanes'}
+SfpuMoeGateSqrtSoftplusAddBias:
+- {input: Float16_b, output: Float16_b, dest: 'Yes', measured: 1, note: 'bh: max 1 ULP, 1 variants / 33k lanes; score and key tiles'}
+- {input: Float16_b, output: Float32, dest: 'Yes', measured: 71217, note: 'bh: max 71217 ULP, 1 variants / 33k lanes; score and key tiles; the worst is the key score + bias cancelling near 0'}
+- {input: Float32, output: Float16_b, dest: 'Yes', measured: 0, note: 'bh: max 0 ULP, 1 variants / 16k lanes; score and key tiles'}
+- {input: Float32, output: Float32, dest: 'Yes', measured: 2509, note: 'bh: max 2509 ULP, 1 variants / 16k lanes; score and key tiles; the worst is the key score + bias cancelling near 0'}
+SfpuSituGlu:
+- {input: Float16_b, output: Float16_b, dest: 'No', measured: 1, near_zero_atol: 9.756603111824986e-37, note: 'bh: max 1 ULP, 1 variants / 33k lanes; 0 where the logistic factor underflows (floor: the largest such golden)'}
+- {input: Float16_b, output: Float16_b, dest: 'Yes', measured: 1, near_zero_atol: 9.756603111824986e-37, note: 'bh: max 1 ULP, 1 variants / 33k lanes; 0 where the logistic factor underflows (floor: the largest such golden)'}
+- {input: Float16_b, output: Float32, dest: 'No', measured: 65536, near_zero_atol: 9.756603111824986e-37, note: 'bh: max 65536 ULP, 1 variants / 33k lanes; a 16-bit Dest holds the bf16 result; 0 where the logistic factor underflows (floor: the largest such golden)'}
+- {input: Float16_b, output: Float32, dest: 'Yes', measured: 53268, near_zero_atol: 9.783666781430062e-37, note: 'bh: max 53268 ULP, 1 variants / 33k lanes; the softcap tanh approximation; 0 where the logistic factor underflows (floor: the largest such golden)'}
+- {input: Float32, output: Float16_b, dest: 'Yes', measured: 1, near_zero_atol: 1.0990872180188388e-36, note: 'bh: max 1 ULP, 1 variants / 16k lanes; 0 where the logistic factor underflows (floor: the largest such golden)'}
+- {input: Float32, output: Float32, dest: 'Yes', measured: 45583, near_zero_atol: 1.0975955189879835e-36, note: 'bh: max 45583 ULP, 1 variants / 16k lanes; the softcap tanh approximation; 0 where the logistic factor underflows (floor: the largest such golden)'}
 SfpuSnakeBeta:
 - {output: Float16_b, metric: TOLERANCE, measured: 1, note: 'wh figure, no bh driver reaches this row; max 1 ULP, 4 variants / 16384 lanes'}
 - {output: Float32, metric: TOLERANCE, measured: 4, note: 'wh figure, no bh driver reaches this row; max 4 ULP, 2 variants / 8192 lanes'}

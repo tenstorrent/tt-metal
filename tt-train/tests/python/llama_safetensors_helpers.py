@@ -56,10 +56,11 @@ def hf_tensors(
     hidden: int = MODEL_HIDDEN,
     heads: int = N_HEADS,
     kv_heads: int = N_KV_HEADS,
+    seed: int = 99,
 ) -> dict[str, np.ndarray]:
     """A synthetic HF Llama checkpoint; real ones are bf16, so *dtype* covers that read path. *hidden*, *heads* and
     *kv_heads* size the attention (the defaults are the coverage config's)."""
-    rng = np.random.default_rng(99)
+    rng = np.random.default_rng(seed)
     head_dim = hidden // heads
 
     def w(rows, cols):
@@ -100,6 +101,40 @@ def write_hf_checkpoint(directory, tensors: dict[str, np.ndarray]) -> dict[str, 
     return tensors
 
 
+def hf_llama(directory, tied: bool, rope: dict | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """Save a small random ``LlamaForCausalLM`` into *directory* in bf16, as real checkpoints ship.
+    Return a prompt and HF's float32 logits for it, computed from those same bf16 weights.
+    *rope* adds a RoPE scaling, e.g. ``LLAMA3_ROPE``."""
+    torch = pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+    config = transformers.LlamaConfig(
+        hidden_size=MODEL_HIDDEN,
+        intermediate_size=INTERMEDIATE,
+        num_hidden_layers=N_LAYERS,
+        num_attention_heads=N_HEADS,
+        num_key_value_heads=N_KV_HEADS,
+        vocab_size=VOCAB,
+        max_position_embeddings=SEQ_LEN,
+        rope_parameters={"rope_type": "default", "rope_theta": 500000.0, **(rope or {})},
+        tie_word_embeddings=tied,
+    )
+    torch.manual_seed(0)
+    model = transformers.LlamaForCausalLM(config).eval()
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if name.endswith("norm.weight"):
+                param.copy_(torch.rand_like(param) + 0.5)  # distinct gains, so swapping two norms shows
+            else:
+                # HF's 0.02 init leaves attention near uniform, where skipping the RoPE unpermute passes.
+                param.copy_(torch.randn_like(param) * MODEL_HIDDEN**-0.5)
+    model.to(torch.bfloat16).save_pretrained(directory)
+    model.float()  # exact: every bf16 value is a float32
+
+    ids = np.random.default_rng(7).integers(0, VOCAB, (1, SEQ_LEN))
+    with torch.no_grad():
+        return ids, model(torch.from_numpy(ids)).logits[0].numpy()
+
+
 def store_as(model, dtype) -> None:
     """Store every parameter as *dtype*, as a run that trains in that precision does. New parameters are bf16."""
     precision = (
@@ -129,3 +164,30 @@ def assert_same_tensors(got: dict[str, np.ndarray], expected: dict[str, np.ndarr
     for name, value in expected.items():
         assert (got[name].dtype, got[name].shape) == (value.dtype, value.shape), name
         assert got[name].tobytes() == value.tobytes(), f"{name}: other values than the checkpoint's"
+
+
+def assert_live_and_offline_export(
+    model,
+    expected: dict[str, np.ndarray],
+    tmp_path,
+    *,
+    export_dir: str = "export",
+    ckpt_dir: str = "ckpt",
+    offline_dir: str = "offline",
+    max_shard_size: int | str = "5GB",
+):
+    """Export *model* live and offline via a DCP checkpoint, asserting both match *expected* bit for bit."""
+    import ttml.distributed_checkpointing as dcp
+    from ttml.formats import hf
+    from ttml.models.llama import Llama
+
+    live = hf.export(model, tmp_path / export_dir, max_shard_size=max_shard_size)
+    assert_same_tensors(read_safetensors_dir(live), expected)
+
+    ckpt = tmp_path / ckpt_dir
+    dcp.save(str(ckpt), model=model)
+    offline = hf.export_from_checkpoint(
+        ckpt, (Llama, model.config), tmp_path / offline_dir, max_shard_size=max_shard_size
+    )
+    assert_same_tensors(read_safetensors_dir(offline), expected)
+    return live, offline
