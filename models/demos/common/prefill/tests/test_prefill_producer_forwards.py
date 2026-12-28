@@ -1,11 +1,12 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Host-only: the reference producer's forward schedule and H2D payloads, at one chunk per forward (unchanged
+"""The reference producer's forward schedule and H2D payloads, at one chunk per forward (unchanged
 pushes and bytes) and packed (every forward meets the order contract)."""
 
 import json
 import math
+import os
 import random
 import struct
 from pathlib import Path
@@ -32,7 +33,9 @@ from models.demos.common.prefill.tests.producer_inputs import (
     advance_prefixes,
     boundary_forwards,
     boundary_lengths,
+    check_boundary_completions,
     checked_payload,
+    configure_producer,
     fixed_forwards,
     input_row,
     manifest_producer,
@@ -41,7 +44,7 @@ from models.demos.common.prefill.tests.producer_inputs import (
     slot_tokens,
     stage_wire,
 )
-from models.demos.deepseek_v3_d_p.tests.prefill_cases import stage_widths
+from models.demos.deepseek_v3_d_p.tests.prefill_cases import TWO_STAGE_MODELS, get_case, stage_widths
 
 C = 1024
 MAX_SEQ_LEN = 8 * C
@@ -718,9 +721,7 @@ def test_mixed_first_continuation(wire):
         assert len(forwards) == math.ceil(sum(math.ceil(n / CHUNK) for n in lengths) / width)
 
 
-@pytest.mark.parametrize("custom", [False, True], ids=["generated", "explicit"])
-def test_boundary_prompts_from_traces(wire, tmp_path, expect_error, custom):
-    lengths = boundary_lengths(producer._config_from_env().num_users)
+def _boundary_prompts(tmp_path, lengths, custom=False):
     paths = []
     for slot, length in enumerate(lengths):
         path = tmp_path / str(slot)
@@ -728,6 +729,13 @@ def test_boundary_prompts_from_traces(wire, tmp_path, expect_error, custom):
         tokens = [730 + slot] * length if custom else slot_tokens(slot, np.arange(length)).tolist()
         (path / "metadata.json").write_text(json.dumps({"token_ids": tokens}))
         paths.append(str(path))
+    return paths
+
+
+@pytest.mark.parametrize("custom", [False, True], ids=["generated", "explicit"])
+def test_boundary_prompts_from_traces(wire, tmp_path, expect_error, custom):
+    lengths = boundary_lengths(producer._config_from_env().num_users)
+    paths = _boundary_prompts(tmp_path, lengths, custom)
     actual = boundary_forwards(wire, lengths, ",".join(paths))
     for (chunks, rows), (expected, generated) in zip(actual, boundary_forwards(wire, lengths), strict=True):
         assert chunks == expected
@@ -801,3 +809,54 @@ def test_all_slots_to_exact_cut(wire, monkeypatch, cut):
 def test_reject_overlong_direct_input(expect_error):
     with expect_error(ValueError, "chunk size"):
         input_row([1] * (CHUNK + 1))
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        pytest.param(
+            name,
+            marks=pytest.mark.skipif(
+                os.getenv("PREFILL_MODEL") in TWO_STAGE_MODELS and os.getenv("PREFILL_MODEL") != name,
+                reason="a different worker is running",
+            ),
+        )
+        for name in TWO_STAGE_MODELS
+    ],
+)
+@pytest.mark.skipif(os.getenv("PREFILL_LIVE_BOUNDARIES") != "1", reason="requires a dedicated live worker")
+@pytest.mark.timeout(3900)
+def test_live_worker_boundaries(name, monkeypatch, tmp_path):
+    """Check each layer completion on the production H2D and D2H channels."""
+    if os.getenv("TT_METAL_MOCK_CLUSTER_DESC_PATH") or os.getenv("PREFILL_MODEL") not in TWO_STAGE_MODELS:
+        pytest.fail("Select a real two-stage worker with PREFILL_MODEL")
+    stage = get_case(name).STAGE
+    width = configure_producer(monkeypatch, stage)
+    lengths = boundary_lengths(stage.slots)
+    traces = os.getenv("PREFILL_PRODUCER_SLOT_TRACES") or ",".join(_boundary_prompts(tmp_path, lengths))
+    with stage_wire(name, width) as wire:
+        batches = boundary_forwards(wire, lengths, traces)
+    observed = []
+    on_ack = producer._ChunkRetireClock.on_ack
+
+    def record(self, completion):
+        on_ack(self, completion)
+        observed.append(completion)
+
+    monkeypatch.setattr(producer._ChunkRetireClock, "on_ack", record)
+    monkeypatch.setattr("sys.argv", ["prefill_producer"])
+    for key, value in dict(
+        NUM_USERS=stage.slots,
+        PRODUCER_MAX_REQUESTS=stage.slots,
+        PRODUCER_WARMUP_CHUNKS=0,
+        PRODUCER_SLOT_TRACES=traces,
+        PRODUCER_INTERLEAVE="round_robin",
+        PRODUCER_CHUNKS="1,3",
+        PRODUCER_CHECK_PCC=0,
+        PRODUCER_DRAIN_ACKS=1,
+        SEND_SHUTDOWN=1,
+    ).items():
+        monkeypatch.setenv("PREFILL_" + key, str(value))
+    producer.main()
+    chunks = check_boundary_completions(observed, lengths, sum(stage.layers))
+    assert chunks == sum(not c.is_empty for forward, _ in batches for c in forward)

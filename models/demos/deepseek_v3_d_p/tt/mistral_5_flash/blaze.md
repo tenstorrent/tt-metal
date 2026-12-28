@@ -47,6 +47,10 @@ to a recording available on the host.
 | `sc1_4x4` | 7,680-token Flash reference, or the exact whole-chunk prefix set by `PREFILL_REQUEST_LEN` | All four state types on both ranks. Each must reach PCC 0.99 and NRMSE at most 0.10. |
 | `sc1_4x4_perf` | Flash token IDs for 1,044,480 tokens | One request. Drain layer acknowledgements, require a throughput measurement and check finite outputs. |
 
+For a new performance recording, use the [original prompt converter](https://github.com/tenstorrent/tt-metal/blob/f6b18ad7988/models/demos/deepseek_v3_d_p/scripts/mistral_5_flash/retokenize_prompt.py)
+with the GLM 5.3 source trace, its tokenizer, the Flash checkpoint and an empty destination.
+Keep the resulting token IDs and source hashes together.
+
 Pass `mistral_5_flash` and the configuration as the two arguments. Append
 `--variant packed` for F4. The performance run uses the Mistral Large 4 probes.
 The final @1020k probe requires a [14 kW baseline](../../../common/prefill/runners/ci/perf_baselines.json)
@@ -122,18 +126,27 @@ last prefill acknowledgment, including fill and drain. Record setup separately.
 
 ## Verify the d-gen boundary
 
-Run [the boundary test](../../tests/mistral_5_flash/pipeline/test_handoff.py) against a dedicated
-Flash worker. Set `M5_LIVE_BOUNDARIES=1` to exercise the production Blaze producer.
-For the optional d-gen run set `M5_RUNTIME_PYTHON` to the interpreter with d-gen's
-bindings and `M5_DGEN_BOUNDARY` to the standalone client. Extract it without
-changing the checkout.
+Use the [shared producer test](../../../common/prefill/tests/test_prefill_producer_forwards.py)
+with a fresh worker for each width. It sends shutdown after the last completion.
 
 ```bash
-export M5_DGEN_BOUNDARY="$work/dgen_boundary.py"
-git show aa380f63b74:models/demos/deepseek_v3_d_p/tests/mistral_5_flash/pipeline/dgen_boundary.py > "$M5_DGEN_BOUNDARY"
+PREFILL_LIVE_BOUNDARIES=1 python -m pytest \
+    models/demos/common/prefill/tests/test_prefill_producer_forwards.py::test_live_worker_boundaries \
+    -k "$PREFILL_MODEL" -rs
 ```
 
-Use a fresh worker for each workload. Run `M5_RUNTIME_CANCEL=1` to check cancellation
-and slot reuse. Run `M5_RUNTIME_FULL_DEPTH=1` separately to retire all 64 slots at
-1,048,576 tokens. These checks cover prefill through the last acknowledgment.
-Decode continuation requires a separate consumer.
+Native d-gen cancellation and full-depth qualification are optional external-client
+checks. To repeat them, use the matching archived drivers with the worker and
+producer environments above. Set `M5_RUNTIME_PYTHON` to the interpreter containing
+the d-gen bindings. Start a new worker between the two runs.
+
+```bash
+export M5_LIVE_BOUNDARIES=1 M5_DGEN_BOUNDARY="$work/dgen_boundary.py"
+git show aa380f63b74:models/demos/deepseek_v3_d_p/tests/mistral_5_flash/pipeline/dgen_boundary.py > "$M5_DGEN_BOUNDARY"
+git show f6b18ad7988:models/demos/deepseek_v3_d_p/tests/mistral_5_flash/pipeline/test_handoff.py > "$work/test_handoff.py"
+M5_RUNTIME_CANCEL=1 python -m pytest "$work/test_handoff.py"
+# Restart the worker.
+M5_RUNTIME_FULL_DEPTH=1 python -m pytest "$work/test_handoff.py"
+```
+
+These checks cover prefill through retirement. Decode continuation requires a separate consumer.

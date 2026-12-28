@@ -66,46 +66,6 @@ def fingerprint(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def _digest(tensor):
-    return hashlib.sha256(tensor.contiguous().view(torch.uint8).numpy()).hexdigest()
-
-
-def _save_progress(dest, done, hidden, manifest):
-    # Only hidden activations cross a layer boundary. All per-user KV and GDP
-    # state for the next layer begins empty and is rebuilt in chunk order.
-    tensors = {str(s): t.contiguous() for s, t in hidden.items()}
-    progress = dict(completed=done, manifest=manifest, hashes={k: _digest(v) for k, v in tensors.items()})
-    tmp = dest / ".progress.tmp"
-    save_file(tensors, str(tmp), metadata={"progress": json.dumps(progress)})
-    tmp.replace(dest / ".progress.safetensors")
-
-
-def _load_progress(dest, manifest, starts, layer_ids, layer_start):
-    if (dest / "manifest.json").exists():
-        raise ValueError("Cannot resume a finished replay")
-    with safe_open(dest / ".progress.safetensors", framework="pt", device="cpu") as f:
-        progress = json.loads(f.metadata()["progress"])
-        done = progress["completed"]
-        previous = progress["manifest"]
-        records = previous.pop("records")
-        if dict(previous, records={}) != manifest or not 0 < done <= len(layer_ids):
-            raise ValueError("Resume requires identical prompt, model, sources, CPU math and replay settings")
-        expected = {f"{s}-embed" for s in starts}
-        expected.update(f"{s}-L{i}" for i in layer_ids[:done] for s in starts if s >= layer_start)
-        if set(records) != expected or set(f.keys()) != {str(s) for s in starts}:
-            raise ValueError("Incomplete replay progress")
-        for name, digest in records.items():
-            if fingerprint(dest / f"{name}.safetensors") != digest:
-                raise ValueError(f"Changed replay record {name}")
-        hidden = {s: f.get_tensor(str(s)) for s in starts}
-        for s, t in hidden.items():
-            if _digest(t) != progress["hashes"][str(s)]:
-                raise ValueError(f"Changed hidden chunk at {s}")
-    manifest["records"] = records
-    print(f"Resumed after {done} layers across {len(starts)} chunks", flush=True)
-    return done, hidden
-
-
 def write_replay_metadata(dest: Path, manifest: dict):
     """Make the replay directly consumable as a Blaze producer trace."""
     (dest / "metadata.json").write_text(json.dumps({"token_ids": manifest["tokens"]}) + "\n")
@@ -122,8 +82,6 @@ def record(
     fp8_diagnostic=False,
     layer_records_only=False,
     layer_tail_chunks=None,
-    checkpoint_layers=0,
-    resume=False,
 ):
     if chunk_size <= 0 or not tokens:
         raise ValueError("Expected a nonempty prompt and positive chunk size")
@@ -131,10 +89,7 @@ def record(
     if layer_tail_chunks is not None and not 1 <= layer_tail_chunks <= chunks:
         raise ValueError("Layer tail must contain at least one chunk and fit the prompt")
     layer_start = (chunks - (layer_tail_chunks or chunks)) * chunk_size
-    if checkpoint_layers < 0 or (checkpoint_layers and layer_tail_chunks is None) or (resume and not checkpoint_layers):
-        raise ValueError("Layer checkpoints require --layer-tail-chunks and a positive --checkpoint-layers interval")
-    if not resume:
-        dest.mkdir(parents=True, exist_ok=False)
+    dest.mkdir(parents=True, exist_ok=False)
     ref = NemoChonkReference(path, fp8_diagnostic=fp8_diagnostic)
     if len(tokens) > ref.cfg["max_position_embeddings"] or min(tokens) < 0 or max(tokens) >= ref.cfg["vocab_size"]:
         raise ValueError("Invalid token ID or prompt length")
@@ -228,12 +183,8 @@ def record(
     else:
         # Stream one layer across the prompt in chronological chunk order. Only
         # this layer's expert bank is expanded, once, for both reference paths.
-        if resume:
-            done, hidden = _load_progress(dest, manifest, starts, ref.layer_ids, layer_start)
-        else:
-            done = 0
-            hidden = {s: ref.embed_chunk(tokens[s : s + chunk_size], recorder(s)) for s in starts}
-        for count, i in enumerate(ref.layer_ids[done:], done + 1):
+        hidden = {s: ref.embed_chunk(tokens[s : s + chunk_size], recorder(s)) for s in starts}
+        for i in ref.layer_ids:
             w = ref.w[i]
             ex = w.get("experts")
             if ex is not None:
@@ -244,14 +195,10 @@ def record(
             finally:
                 if ex is not None:
                     w["experts"] = ex
-            if checkpoint_layers and (count % checkpoint_layers == 0 or count == len(ref.layer_ids)):
-                _save_progress(dest, count, hidden, manifest)
         for s in starts:
             ref.readout_chunk(hidden.pop(s), recorder(s), logits_last_n=1)
     ref.ckpt.close()
     write_replay_metadata(dest, manifest)
-    if checkpoint_layers:
-        (dest / ".progress.safetensors").unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
@@ -265,8 +212,6 @@ if __name__ == "__main__":
     parser.add_argument("--fp8-diagnostic", action="store_true")
     parser.add_argument("--layer-records-only", action="store_true")
     parser.add_argument("--layer-tail-chunks", type=int, help="Retain layer snapshots only for the final N chunks")
-    parser.add_argument("--checkpoint-layers", type=int, default=0, help="Save restartable progress every N layers")
-    parser.add_argument("--resume", action="store_true", help="Validate and resume a saved layer boundary")
     args = parser.parse_args()
     tokens = args.tokens if args.token_file is None else json.loads(args.token_file.read_text())
     if not isinstance(tokens, list) or any(type(t) is not int for t in tokens):
@@ -279,6 +224,4 @@ if __name__ == "__main__":
         fp8_diagnostic=args.fp8_diagnostic,
         layer_records_only=args.layer_records_only,
         layer_tail_chunks=args.layer_tail_chunks,
-        checkpoint_layers=args.checkpoint_layers,
-        resume=args.resume,
     )
