@@ -5,12 +5,12 @@
 """HuggingFace safetensors format built on ``ttml.formats`` and ``ttml.distributed_checkpointing``'s public API.
 
 Models declare their HuggingFace conversion spec as a ``@classmethod`` ``Model.hf_spec(config, parameter_names=None)``
-returning an :class:`HfSpec`; this package owns reading HuggingFace checkpoints into live models (:func:`load`) and
-writing HuggingFace model directories from live models (:func:`export`) or offline from DCP checkpoints
-(:func:`export_from_checkpoint`).
+returning an :class:`HfSpec`; this package owns validating (:func:`check`) and reading HuggingFace checkpoints into
+live models (:func:`load`) and writing HuggingFace model directories from live models (:func:`export`) or offline from
+DCP checkpoints (:func:`export_from_checkpoint`).
 """
 
-from ._reader import HfCheckpoint, LoadResult, load
+from ._reader import HfCheckpoint, LoadResult, check, load
 from ._spec import (
     HF_DTYPE_NAMES,
     HF_FLOAT_DTYPES,
@@ -52,6 +52,7 @@ __all__ = [
     "LoadResult",
     "WEIGHTS_INDEX_NAME",
     "WEIGHTS_NAME",
+    "check",
     "check_fused_layout",
     "check_hf_config",
     "check_parameter_coverage",

@@ -388,6 +388,16 @@ def validate_finite_float(value: Any, *, name: str) -> float:
     return result
 
 
+def validate_lora_dropout_and_rslora(lora_dropout: Any, use_rslora: Any, *, prefix: str = "") -> float:
+    """Validate LoRA ``lora_dropout`` (finite float in ``[0, 1)``) and ``use_rslora`` (``bool``)."""
+    if not isinstance(use_rslora, bool):
+        raise TypeError(f"{prefix}use_rslora must be bool, got {type(use_rslora).__name__}")
+    dropout = validate_finite_float(lora_dropout, name=f"{prefix}lora_dropout")
+    if not 0.0 <= dropout < 1.0:
+        raise ValueError(f"{prefix}lora_dropout must be in [0, 1), got {dropout!r}")
+    return dropout
+
+
 def validate_non_empty_str(value: Any, *, name: str) -> str:
     """Validate that *value* is a non-empty, non-whitespace ``str``."""
     if not isinstance(value, str):

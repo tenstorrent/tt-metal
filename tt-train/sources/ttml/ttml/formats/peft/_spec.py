@@ -18,6 +18,7 @@ import ttml.distributed_checkpointing as dcp
 from ttml.common.utils import (
     classify_canonical_shape,
     validate_finite_float,
+    validate_lora_dropout_and_rslora,
     validate_non_empty_str,
     validate_positive_int,
 )
@@ -338,11 +339,7 @@ def _validate_adapter_config_args(
 ) -> float:
     validate_non_empty_str(base_model_name_or_path, name="base_model_name_or_path")
     validate_non_empty_str(task_type, name="task_type")
-    if not isinstance(use_rslora, bool):
-        raise TypeError(f"use_rslora must be bool, got {type(use_rslora).__name__}")
-    dropout = validate_finite_float(lora_dropout, name="lora_dropout")
-    if not (0.0 <= dropout < 1.0):
-        raise ValueError(f"lora_dropout must be in [0.0, 1.0), got {dropout}")
+    dropout = validate_lora_dropout_and_rslora(lora_dropout, use_rslora)
     if revision is not None and not isinstance(revision, str):
         raise TypeError(f"revision must be str or None, got {type(revision).__name__}")
     return dropout

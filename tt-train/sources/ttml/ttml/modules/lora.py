@@ -4,7 +4,7 @@
 
 import math
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -13,7 +13,13 @@ import numpy as np
 import ttnn
 import ttml
 
-from ttml.common.utils import NON_SEQ_ITERABLES, validate_positive_int
+from ttml.common.utils import (
+    NON_SEQ_ITERABLES,
+    is_positive_finite,
+    validate_lora_dropout_and_rslora,
+    validate_names,
+    validate_positive_int,
+)
 from ttml.parallel import mark_partial, partial_axes
 
 from .linear import (
@@ -110,6 +116,46 @@ class LoraConfig:
     lora_dropout: float = 0.0
     verbose: bool = False
     target_blocks: dict[str, LoraBlocks] = field(default_factory=dict, kw_only=True)
+
+    def __post_init__(self) -> None:
+        self._validate()
+
+    def _validate(self) -> None:
+        self.rank = validate_positive_int(self.rank, what="LoraConfig.rank")
+        if not is_positive_finite(self.alpha):
+            raise ValueError(f"LoraConfig.alpha must be a finite positive number, got {self.alpha!r}")
+        self.alpha = float(self.alpha)
+        self.lora_dropout = validate_lora_dropout_and_rslora(self.lora_dropout, self.use_rslora, prefix="LoraConfig.")
+        for flag_name in ("is_bias_trainable", "verbose"):
+            if not isinstance(getattr(self, flag_name), bool):
+                raise TypeError(f"LoraConfig.{flag_name} must be bool, got {type(getattr(self, flag_name)).__name__}")
+        self.target_modules = list(
+            validate_names(
+                self.target_modules, source="LoraConfig.target_modules", item_desc="regex strings", reject_non_seq=True
+            )
+        )
+        self.trainable_modules = list(
+            validate_names(
+                self.trainable_modules,
+                source="LoraConfig.trainable_modules",
+                item_desc="module name substrings",
+                reject_non_seq=True,
+            )
+        )
+        if not isinstance(self.target_blocks, Mapping):
+            raise TypeError(f"LoraConfig.target_blocks must be a mapping, got {type(self.target_blocks).__name__}")
+        validated_blocks: dict[str, LoraBlocks] = {}
+        for pattern, layer_blocks in self.target_blocks.items():
+            if not isinstance(pattern, str):
+                raise TypeError(f"LoraConfig.target_blocks keys must be str, got {type(pattern).__name__}")
+            if not pattern:
+                raise ValueError("LoraConfig.target_blocks keys must be non-empty strings")
+            if not isinstance(layer_blocks, LoraBlocks):
+                raise TypeError(
+                    f"LoraConfig.target_blocks[{pattern!r}] must be a LoraBlocks, got {type(layer_blocks).__name__}"
+                )
+            validated_blocks[pattern] = layer_blocks
+        self.target_blocks = validated_blocks
 
 
 def _create_lora_A(in_features: int, rank: int, mapper=None):
@@ -466,19 +512,12 @@ class LoraModel(AbstractModuleBase):
                 f"use_rslora={config.use_rslora}, is_bias_trainable={config.is_bias_trainable}"
             )
 
-        # Validate config patterns and target_blocks before freezing any base parameter.
-        if isinstance(config.target_modules, NON_SEQ_ITERABLES) or not isinstance(config.target_modules, Iterable):
-            raise TypeError(
-                f"target_modules must be an iterable of regex strings, got {type(config.target_modules).__name__}"
-            )
-        if not isinstance(config.target_blocks, Mapping):
-            raise TypeError(f"target_blocks must be a mapping, got {type(config.target_blocks).__name__}")
+        # Re-validate config (it is mutable) and compile patterns before freezing any base parameter.
+        if not isinstance(config, LoraConfig):
+            raise TypeError(f"config must be a LoraConfig, got {type(config).__name__}")
+        config._validate()
         patterns = [re.compile(p) for p in config.target_modules]
-        blocks = []
-        for p, layer_blocks in config.target_blocks.items():
-            if not isinstance(layer_blocks, LoraBlocks):
-                raise TypeError(f"target_blocks[{p!r}] must be a LoraBlocks, got {type(layer_blocks).__name__}")
-            blocks.append((re.compile(p), layer_blocks))
+        blocks = [(re.compile(p), layer_blocks) for p, layer_blocks in config.target_blocks.items()]
 
         if verbose:
             print("[LoRA] Freezing weights")
