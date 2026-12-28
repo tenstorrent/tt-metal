@@ -22,6 +22,18 @@
 #include "ttnn/distributed/types.hpp"
 #include "ttnn/metal_v2_artifacts.hpp"
 
+namespace ttnn::device_operation {
+
+// Merges `programs` (one per coordinate, as a factory builds them) into one program per range of `ranges`, with
+// per-device run args, where the range's programs differ only in values of named kernel run args, lengths of array args
+// (shorter ones are padded with zeros: the kernel must read only what each device's args describe) and targets of
+// fabric connections and muxes. The programs of a range that differ in anything else stay as they are. The spec
+// counterpart of ttnn::merge_per_device_program_descriptors, for a factory with `uses_per_device_run_args`.
+std::vector<MeshWorkloadArtifacts::PerCoordProgram> merge_per_device_programs(
+    std::vector<MeshWorkloadArtifacts::PerCoordProgram> programs, const ttnn::MeshCoordinateRangeSet& ranges);
+
+}  // namespace ttnn::device_operation
+
 namespace ttnn::device_operation::per_device_run_args {
 
 // A named kernel run arg on one node (nullopt: a common run arg).
@@ -79,6 +91,11 @@ void check_base_covers(
 // `base` with the named kernel run args of `values` in place of base's: node by node for per-node args, whole arrays.
 tt::tt_metal::ProgramRunArgs overlay(
     const tt::tt_metal::ProgramRunArgs& base, const tt::tt_metal::ProgramRunArgs& values);
+
+// Fails if `base`, a hit's run args with `fixed_per_device_run_args`, lists one of `fixed`, the args that the cache
+// miss set per device: listing it would drop those values.
+void check_base_leaves(
+    const tt::tt_metal::ProgramRunArgs& base, const KeySet& fixed, const ttnn::MeshCoordinateRange& range);
 
 // The values of `device` among `per_device`, or null.
 const tt::tt_metal::ProgramRunArgs* values_of(
