@@ -7,6 +7,7 @@ Layer replay against a recorded prefix and teacher-forced GLM-5.3 index selectio
 """
 
 import os
+from collections import defaultdict
 from pathlib import Path
 
 import pytest
@@ -15,9 +16,11 @@ from loguru import logger
 
 import ttnn
 from models.common.utility_functions import is_blackhole
+from models.demos.common.prefill.prefill_chunk import PrefillChunk, pad_chunks
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_xy_device_params
 from models.demos.deepseek_v3_d_p.tests.prefill_cases import TWO_STAGE_MODELS, get_case
+from models.demos.deepseek_v3_d_p.tests.prefill_cases.execution import StreamBar
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import full_indexer_rank, num_full_indexer_layers, resolve_has_indexer
 from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup
 from models.demos.deepseek_v3_d_p.tt.mla.utils import blockcyclic_positions, rotated_chip_positions
@@ -33,7 +36,7 @@ from models.demos.deepseek_v3_d_p.utils.test_utils import (
     read_sharded_rows,
     unrotate_cache_layer,
 )
-from tt_py_test_utils_common.measure.accuracy import measure_accuracy
+from tt_py_test_utils_common.measure.accuracy import assert_equal, measure_accuracy
 from tt_py_test_utils_common.utils_for_testing import comp_pcc
 
 CHUNK = PREFILL_CHUNK_TOKENS  # 5120 tokens per chunk
@@ -253,24 +256,60 @@ def test_glm_prefill_block_indexer_teacher_forced(
 
 
 @pytest.mark.parametrize(
-    "mesh_device,device_params,replay,layer",
+    "mesh_device,device_params,build,layer,width",
     [param for name in TWO_STAGE_MODELS for param in get_case(name).reference_cases()],
     indirect=["mesh_device", "device_params"],
 )
 @pytest.mark.skipif(not is_blackhole(), reason="Blackhole 4x4 layer replay")
-def test_layer_vs_trace(mesh_device, device_params, request, replay, layer):
-    """Feed each layer its recorded input. Check every stream before reporting the failed bars together."""
-    failures, results = [], []
+def test_layer_vs_trace(mesh_device, device_params, request, build, layer, width):
+    """Teacher-force three chunks. The block retains its own cache across all forwards."""
+    chunk = 2560
+    tokens = 3 * chunk
+    writes, streams = [], defaultdict(list)
+    with build(mesh_device, device_params, request, layer, width, tokens) as case:
+        sequence = [PrefillChunk(case.slot, start, start + chunk) for start in range(0, tokens, chunk)]
 
-    def compare(name, expected, actual, pcc, nrmse):
-        result = measure_accuracy(expected, actual, name=name, pcc_threshold=pcc, nrmse_threshold=nrmse)
-        if result.failures:
-            logger.error("{} {}", name, ", ".join(result.failures))
-            failures.extend(result.failures)
-        results.append(f"{name} PCC {result.pcc:.7f} NRMSE {result.nrmse:.7f}")
-        return result.ok
+        def on_write(index, lane, item):
+            # The next packed lane can overwrite this same user's recurrent state.
+            assert index == layer and item == sequence[len(writes)] and item == batch[lane]
+            writes.append(item)
+            for key, value in case.read_write(item).items():
+                streams[f"{item.actual_start}/{key}"].append(value)
 
-    replay(mesh_device, device_params, request, layer, compare)
-    assert results, "The selected replay compared no layer outputs"
-    logger.info("{} {}", request.node.name, ", ".join(results))
+        for first in range(0, len(sequence), width):
+            batch = pad_chunks(sequence[first : first + width], width)
+            args, kwargs = case.inputs(batch, on_write if case.read_write else None)
+            result = case.forward(*args, **kwargs)
+            for key, value in case.read_output(result, batch).items():
+                streams[key].append(value)
+            del result, args, kwargs
+        ttnn.synchronize_device(mesh_device)
+        if case.read_write:
+            assert writes == sequence
+        if case.read_cache:
+            for key, value in case.read_cache().items():
+                streams[key].append(value)
+
+    assert streams and streams.keys() == case.reference.keys() == case.limits.keys()
+    failures = []
+    for name, bar in case.limits.items():
+        want = case.reference[name]
+        parts = streams[name]
+        got = parts[0] if len(parts) == 1 else torch.cat(parts)
+        assert want.shape == got.shape, (name, want.shape, got.shape)
+        if isinstance(bar, StreamBar):
+            measured = measure_accuracy(want, got, name=name, pcc_threshold=bar.pcc, nrmse_threshold=bar.nrmse)
+            logger.info("L{} F{} {} PCC {:.7f} NRMSE {:.7f}", layer, width, name, measured.pcc, measured.nrmse)
+            failures.extend(measured.failures)
+        elif bar is None:
+            try:
+                assert_equal(want, got, name=name)
+            except AssertionError as error:
+                failures.append(str(error))
+        else:
+            metric, minimum = bar
+            score = metric(got, want)
+            logger.info("L{} F{} {} {:.7f}", layer, width, name, score)
+            if not score >= minimum:
+                failures.append(f"{name} {score:.7f} < {minimum}")
     assert not failures, "\n".join(failures)

@@ -254,13 +254,13 @@ def reference_cases():
         ]
         if i not in quick:
             marks.append(pytest.mark.slow)
-        yield STAGE.device_case(ml4_replay, i, id=f"L{i}-chunks3", marks=marks)
+        yield STAGE.device_case(ml4_replay, i, 1, id=f"L{i}-chunks3", marks=marks)
 
 
 def ml4_replay(*args):
-    from models.demos.deepseek_v3_d_p.tests.ml4_layer import layer_vs_trace
+    from models.demos.deepseek_v3_d_p.tests.ml4_layer import recorded_layer
 
-    layer_vs_trace(*args)
+    return recorded_layer(*args)
 
 
 def trace_cases():
