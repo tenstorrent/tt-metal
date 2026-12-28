@@ -201,12 +201,15 @@ def _params(cases):
     out = []
     for c in cases:
         shape, make_params, topology = MESHES[c.mesh]
+        marks = [pytest.mark.requires_mesh_topology(mesh_shape=shape, topology=topology)]
+        if c.weights == "checkpoint":
+            marks.append(get_case(c.model).requires_checkpoint())
         out.append(
             pytest.param(
                 c,
                 shape,
                 make_params(**MODELS[c.model].mesh_params()),
-                marks=pytest.mark.requires_mesh_topology(mesh_shape=shape, topology=topology),
+                marks=marks,
                 id=c.id,
             )
         )
@@ -385,9 +388,7 @@ def _to_host(y_tt, mesh_device, chunk, H, case: Optional[BlockCase] = None):
 
 
 # ---------------------------------------------------------------------------------------------------------- the tests
-ACCURACY_CASES = CASES.copy()
-if flash.has_checkpoint():
-    ACCURACY_CASES.append(BlockCase("mistral_5_flash", "4x4", 2560, weights="checkpoint", layer=5, pad=(0, 8)))
+ACCURACY_CASES = [*CASES, BlockCase(flash.NAME, "4x4", 2560, weights="checkpoint", layer=5, pad=(0, 8))]
 
 
 @_parametrize(ACCURACY_CASES)
@@ -1552,7 +1553,7 @@ def test_moe_block_checkpoint_perf(mesh_device, device_params, layer, block_case
     assert not misses, misses
 
 
-@pytest.mark.uncollect_if(pred=lambda **_: not flash.serving_inputs_available())
+@flash.serving_moe()
 @pytest.mark.timeout(7200)
 @torch.inference_mode()
 def test_serving_moe(monkeypatch):

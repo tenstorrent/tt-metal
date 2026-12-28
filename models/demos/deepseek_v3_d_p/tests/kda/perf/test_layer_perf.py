@@ -313,9 +313,6 @@ def test_synthetic_kimi_k3_perf(
 
 
 # Start at zero and resume a nonempty slot 320 rows into the third SP shard.
-checkpoint_layer = pytest.fixture(flash.recorded_layer)
-
-
 @flash.checkpoint("gdp", 2)
 def test_checkpoint_layer_perf(mesh_device, device_params, layer, checkpoint_layer, block_case):
     import hashlib

@@ -130,17 +130,17 @@ def test_batch_sources(nongated, units):
         assert set((faces["w_d"][faces["w_d"] >= 0] // 64).tolist()) == {1, 3, 5, 7}
 
 
-DEVICE_CASES = [pytest.param((R, C), None, None, id="whole"), pytest.param((R, C), 3, None, id="batches-of-3")]
-if flash.has_checkpoint():
-    DEVICE_CASES.append(
-        pytest.param(
-            (4, 4),
-            1,
-            flash.gather_case,
-            id="mistral_5_flash-4x4",
-            marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-        )
-    )
+DEVICE_CASES = [
+    pytest.param((R, C), None, None, id="whole"),
+    pytest.param((R, C), 3, None, id="batches-of-3"),
+    pytest.param(
+        (4, 4),
+        1,
+        flash.gather_case,
+        id=f"{flash.NAME}-4x4",
+        marks=(pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"), flash.requires_checkpoint()),
+    ),
+]
 
 
 @pytest.mark.parametrize("mesh,per,checkpoint", DEVICE_CASES, indirect=["mesh"])

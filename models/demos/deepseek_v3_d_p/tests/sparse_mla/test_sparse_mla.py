@@ -1056,8 +1056,7 @@ def run_sparse_mla_rotated_case(
 def _rotated_cases():
     for case in _only(SPARSE_ANCHOR_CASES, "glm_5_3"):
         yield pytest.param(*case.values, [2560, 1600, 5120], None, marks=case.marks, id=f"maxedge-{case.id}")
-    if flash.has_checkpoint():
-        yield flash.rotated_case()
+    yield flash.rotated_case()
 
 
 @pytest.mark.parametrize(

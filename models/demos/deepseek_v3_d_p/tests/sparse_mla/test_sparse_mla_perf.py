@@ -492,9 +492,6 @@ def test_mla_chunked_perf(
 
 # Full aligned queries. A partial final chunk has a separate trace check.
 # Probe starts count prior tokens, including the last full-chunk replay of a 1M prompt.
-checkpoint_layer = pytest.fixture(flash.recorded_layer)
-
-
 @flash.checkpoint("dsa", 3)
 def test_sparse_mla_checkpoint_perf(mesh_device, device_params, layer, checkpoint_layer, block_case):
     from itertools import chain

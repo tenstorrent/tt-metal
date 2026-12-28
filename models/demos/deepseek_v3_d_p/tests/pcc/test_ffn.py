@@ -555,9 +555,6 @@ def test_ffn_ring_ring_4x4_perf(mesh_device, device_params):
 
 
 # Two HiFi4 matrices on line × ring. Keep the seven-sample device clock used above.
-checkpoint_layer = pytest.fixture(flash.recorded_layer)
-
-
 @flash.checkpoint("ffn", 0)
 def test_ffn_checkpoint_perf(mesh_device, device_params, layer, checkpoint_layer, block_case):
     from models.demos.deepseek_v3_d_p.tests.measure.gate import median_ceiling
