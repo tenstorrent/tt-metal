@@ -38,7 +38,7 @@ and exports on private storage.
 
 Use [run_multirank_pcc.sh](../../../common/prefill/runners/ci/run_multirank_pcc.sh)
 on one Galaxy with the standard Blaze hostfile and summary directory. Set
-`PREFILL_HF_MODEL` or `M5_CHECKPOINT` to the native checkpoint and
+`PREFILL_HF_MODEL` to the native checkpoint and
 `PREFILL_TTNN_CACHE` to a populated cache root. Set `PREFILL_TRACE_DIR` on the launcher
 to a recording available on the host.
 
@@ -77,10 +77,10 @@ for suffix in '' _packed; do
 done
 ```
 
-The local trace check compares the embedding, sampled vocabulary logits and last tile.
+The local `test_embedding_and_readout` case compares the embedding, sampled vocabulary logits and last tile.
 The standalone prompt, latency and export tools are archived at
 [aa380f63b74](https://github.com/tenstorrent/tt-metal/tree/aa380f63b74/models/demos/deepseek_v3_d_p/tests/mistral_5_flash).
-For worker state comparisons, set `M5_GOLDEN` to a [recording](../../reference/mistral_5_flash/golden.py)
+For worker state comparisons, set `PREFILL_TRACE_DIR` to a [recording](../../reference/mistral_5_flash/golden.py)
 with matching checkpoint, token IDs, layer records and exact length.
 
 ## Worker, producer and latency
@@ -92,7 +92,7 @@ below, changing the budget to 10,240 for F4.
 ```bash
 umask 077
 mkdir -p "$shared/$run_id"
-export PREFILL_MODEL=mistral_5_flash PREFILL_HF_MODEL="$M5_CHECKPOINT"
+export PREFILL_MODEL=mistral_5_flash PREFILL_HF_MODEL
 export PREFILL_SP=4 PREFILL_TP=4 PREFILL_CHUNK_SIZE=2560 PREFILL_MAX_SEQ_LEN=1064960
 export PREFILL_FORWARD_TOKENS_BUDGET=2560 PREFILL_USE_TRACE=1 PREFILL_LAYER_ACK_D2H=1
 export PREFILL_H2D_SERVICE_ID="$run_id" PREFILL_LAYER_COMPLETION_RING="/${run_id}_ring"
@@ -116,7 +116,7 @@ bash "$launcher" --both "$manifest" --env "$worker_env" -- python -m models.demo
 Use a fresh worker for each producer run that sends shutdown.
 
 ```bash
-PREFILL_NUM_USERS=1 PREFILL_PRODUCER_SLOT_TRACES="$M5_GOLDEN" PREFILL_SEND_SHUTDOWN=1 \
+PREFILL_NUM_USERS=1 PREFILL_PRODUCER_SLOT_TRACES="$PREFILL_TRACE_DIR" PREFILL_SEND_SHUTDOWN=1 \
 PREFILL_PRODUCER_DRAIN_ACKS=1 PREFILL_PRODUCER_CHECK_PCC=1 PREFILL_PRODUCER_MAX_REQUESTS=1 \
     python -m models.demos.common.prefill.runners.prefill_producer
 ```

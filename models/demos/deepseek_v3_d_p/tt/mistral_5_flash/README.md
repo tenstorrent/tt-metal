@@ -30,7 +30,7 @@ F4 uses one additional token-cache slot for scratch. It never exports that slot 
 
 ## Local checks
 
-Use a built tt-metal checkout with its Python environment active. Set `M5_CHECKPOINT` to the
+Use a built tt-metal checkout with its Python environment active. Set `PREFILL_HF_MODEL` to the
 local checkpoint and `TT_D_GEN_HOME` to a compatible tt-d-gen checkout. Use private storage for
 intermediate tensors and prompt data. Run commands from the repository root.
 
@@ -39,13 +39,12 @@ pkg=models/demos/deepseek_v3_d_p
 mod=models.demos.deepseek_v3_d_p
 launcher=models/demos/deepseek_v3_d_p/tests/run_4x4_stage_tests.sh
 export TT_METAL_HOME="$PWD" PYTHONPATH="$PWD:$PWD/ttnn${PYTHONPATH:+:$PYTHONPATH}"
-export M5_CHECKPOINT TT_D_GEN_HOME
-unset PREFILL_HF_MODEL
+export PREFILL_HF_MODEL TT_D_GEN_HOME
 work=$(mktemp -d)
 flash="$pkg/tests/mistral_5_flash"
-python -m pytest -q "$flash" --ignore="$flash/layers" \
+env -u PREFILL_HF_MODEL -u PREFILL_TRACE_DIR python -m pytest -q "$flash" --ignore="$flash/test_layer.py" \
     --ignore="$flash/test_dsa_reference.py" "$pkg/tests/test_kv_chunk_table.py::test_adapter_answers_match_the_published_table"
-python -m pytest -q "$flash/test_dsa_reference.py"  # Requires M5_CHECKPOINT
+python -m pytest -q "$flash/test_dsa_reference.py"  # Requires PREFILL_HF_MODEL
 ```
 
 For repeat runs, point `PREFILL_TTNN_CACHE` at the same private, writable
@@ -53,7 +52,8 @@ directory for both stages and widths. Keep it separate from the temporary result
 and kernel caches. The embedding, dense FFN, multi-update KDA, direct attention
 and indexer reuse TTNN caches. Routed weights use about 5.91 GiB of BFP4_B per
 MoE layer (213 GiB for all 36). Later runs reuse matching shards by checkpoint,
-mesh, expert order and conversion version. Keep the original checkpoint available
+mesh, expert order and conversion version. The cache key uses the contents
+of the checkpoint shards. A change in mount path or modification time alone keeps a cache valid. Keep the original checkpoint available
 for the remaining parameters. Use a separate directory for a new checkpoint.
 
 For iteration, [select one affected test](blocks.md#local-iteration).
@@ -125,11 +125,15 @@ The final finite scan covers DSA layer 48 and GDP layer 51.
 
 ### Open checks
 
-- Each width missed 152 of 44,086 high-margin predictions. A separate 7,680-token
+- On 27 December each width missed 152 of 44,086 high-margin predictions. A separate 7,680-token
   check missed 9 of 116 state fields per width.
 - Of 144 earlier isolated MoE calls, 144 passed against stored weights, 127 against
   the original checkpoint and 84 met all timing limits. L41 missed three of four
   checkpoint cases in the two-stage replay, with a peak NRMSE of 0.11185.
+- The L48 sparse attention check missed the 0.10 NRMSE limit on a synthetic
+  641-token continuation after 2,560. The effect of the top-k selection alone
+  measured 0.08249. With matching IDs the device measured 0.06420. The combined
+  error was 0.1035. The three-chunk test on recorded layer inputs passed in F1 and F4.
 - The recorded L23 and L32 DSA replays and the synthetic MoE tail exceeded
   isolated timing limits. The [block guide](blocks.md) describes the inputs and limits.
 - Three local greedy prompts passed. A live decoder still needs to verify continuation.
