@@ -32,6 +32,10 @@ KDA_PREPARATION_L1_BYTES_PER_CORE = 320 * 1024
 # to the chunk terms, which then fit Kimi-K3's per-chip workload on a 12x10 grid (256 KiB per core). On 11x10 its
 # 279 KiB per core would push the emitted terms into the summary's circular buffers: its chunk terms stay in DRAM.
 KDA_RELAY_PREPARATION_L1_BYTES_PER_CORE = 256 * 1024
+# Three updates per token give 12 heads x 60 chunks per chip, versus K3's 24 x 20.
+# With final_decay in DRAM the other terms need 336 KiB per core. The one-head
+# relay frees the space for them on this grid. Unprofiled grids keep the DRAM path.
+KDA_MULTI_UPDATE_PREPARATION_L1_BYTES_PER_CORE = {(12, 10): 336 * 1024}
 # The decay gate stays in interleaved L1 from its projection until chunk preparation has read it when its share of
 # each worker core fits this budget (32 KiB for Kimi-K3 on Galaxy SP8xTP4); larger geometries keep it in DRAM.
 KDA_DECAY_L1_BYTES_PER_CORE = 48 * 1024
