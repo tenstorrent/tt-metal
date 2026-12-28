@@ -21,7 +21,6 @@ from models.demos.ergo_d_p.tt.expert_placement import (
     SWAPS_PER_CHIP,
     OnlineExpertSwaps,
     copy_route,
-    even_slices,
     expert_counts,
     label_rows,
     layer_us,
@@ -137,7 +136,7 @@ def test_labels_level_the_columns():
     home_slot = torch.arange(epc * CHIPS) % epc < HOMES_PER_CHIP
     assert torch.equal(owner[:, home_slot].sort(1).values, torch.arange(EXPERTS).repeat(LAYERS, 1)), "homes"
     assert bool((owner[:, ~home_slot] >= 0).any()), "no replica placed"
-    even = even_slices(owner, EXPERTS, epc, SLICES)
+    even = level_slices(owner, torch.zeros_like(counts), MESH_SHAPE[1], epc, SLICES)
     level = level_slices(owner, counts, MESH_SHAPE[1], epc, SLICES)
     assert torch.equal(label_rows(owner, level, EXPERTS), labels), "table is not its own placement's rows"
     assert not torch.equal(level, even), "skewed counts kept the even split"
