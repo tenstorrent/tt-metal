@@ -13,16 +13,21 @@ A step's whole state is one int32 packet ``[token, pos, 0 ...]`` (``PACKET``). I
   builds the next packet ``[argmax, pos + 1]``, which it streams to the host over a D2H socket and -- while
   generating -- back to stage 0 over a D2D socket.
 
-So generation needs no host input at all: the token loop closes on device, and the host posts the stage traces ahead
+So ``generate`` needs no host input at all: the token loop closes on device, and the host posts the stage traces ahead
 of time (``generate``: a bounded window of ``execute_trace`` calls, each parked on its in-trace receive) and only
 reads tokens off the D2H socket. This replaces deepseek_v41_flash's H2D packet socket, which does not work on Wormhole
 (``recv_async_h2d`` supports only HOST_PUSH, and a HOST_PUSH H2D round trip hangs on the first packet here).
+
+The server closes the loop on the host instead (``submit`` / ``poll``, the ``host`` forms): each step's packet names its
+conversation's cache slot (``attention.CacheSlots``) and may carry a request's sampling parameters
+(:class:`~.sampler.CandidateSampler`), and nothing is left in flight when a reply stops.
 
 Trace forms (each stage keeps one per role):
   stage 0 ``host``: the packet is copied in by the host before the replay (prompt tokens);
   stage 0 ``loop``: the packet is received from the last stage (generation);
   last    ``host``: the next packet goes to the host only (prompt tokens before the last);
-  last    ``loop``: the next packet goes to the host and back to stage 0 (the last prompt token, and generation).
+  last    ``loop``: the next packet goes to the host and back to stage 0 (the last prompt token, and generation);
+  the stage with the LM head, built with ``sampling``: ``host`` again, its tokens sampled rather than the argmax.
 Every form runs once eagerly first (compiling its programs) at the scratch positions ``max_seq - 2`` and
 ``max_seq - 1``, whose cache rows no real step ever selects; then each is captured.
 
@@ -37,6 +42,8 @@ the two ranks build, and the traces send and receive on it exactly as on a local
 from __future__ import annotations
 
 import os
+from collections import deque
+from dataclasses import dataclass
 from typing import Callable, Optional
 
 import torch
@@ -54,12 +61,21 @@ from models.experimental.glm53.tt.common import (
     to_row,
     verify_mem,
 )
-from models.experimental.glm53.tt.decode.attention import VERIFY_TOKENS, DecodeStep, IndexerState, VerifyStep
+from models.experimental.glm53.tt.decode.attention import (
+    VERIFY_TOKENS,
+    CacheSlots,
+    DecodeStep,
+    IndexerState,
+    VerifyStep,
+)
 from models.experimental.glm53.tt.decode.decoder_layer import GLM53DecoderLayer, flush
+from models.experimental.glm53.tt.decode.sampler import CandidateSampler
+from models.experimental.glm53.tt.sampling import SamplingParams
 
 L1 = ttnn.L1_MEMORY_CONFIG
 TILE = 32
-PACKET = 32  # int32 slots: [token, pos, 0 ...] -- one 128 B socket page (the block verify step's in / out, B_*)
+PACKET = 32  # int32 slots: [token, pos, 0 ...] -- one 128 B socket page (the block verify step's in / out, B_*); the
+# last one of an in-packet names the conversation's cache slot (attention.CacheSlots.PACKET_SLOT)
 D2D_CORES = (ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 1))  # sender / receiver core of each stage link
 D2D_L1_BYTES = 16384
 D2H_CORE = ttnn.CoreCoord(0, 3)
@@ -236,15 +252,20 @@ class GLM53DecodeStage:
         taps=None,
         drafter_next: bool = False,
         moe_service=None,
+        slots: int = 1,
+        sampling: bool = False,
     ):
-        """``moe_service`` (a :class:`~.persistent_moe.MoEService`): the MoE layers it serves run on it (requested
-        over D2D sockets from this stage's mesh), the rest in the stage. ``block``: the block verify step (``B_*``) with that many tokens a step instead of the MTP one;
+        """``slots``: the conversations the caches hold, ``max_seq`` rows each. ``sampling``: the stage with the LM head
+        can also sample its tokens. ``moe_service`` (a :class:`~.persistent_moe.MoEService`): the MoE layers it serves
+        run on it (requested over D2D sockets from this stage's mesh), the rest in the stage.
+        ``block``: the block verify step (``B_*``) with that many tokens a step instead of the MTP one;
         ``drafter`` (the last model stage, block steps with ``taps``): the DFlash 2 drafter on this stage
         (:func:`build_drafter`) makes the next step's drafts (:meth:`next_packet_block`), else
         they are 0 (only a prompt's forced drafts are accepted then). ``taps`` (a
         :class:`~.dflash2.DFlash2Taps`, block steps with a drafter): this stage adds its target layers' terms
         to the drafter's running ``acc``, which every model stage passes on; ``drafter_next``: the last model stage,
         the drafter on the next (:class:`GLM53DFlashStage`, the pipeline's tail)."""
+        assert slots == 1 or taps is None, "the DFlash 2 drafter's cache holds one conversation"
         assert not mtp_next or (last and mtp_src is None), "mtp_next: the last model stage, its MTP head on the next"
         assert not block or (2 <= block <= BLOCK_MAX and not mtp_next and mtp_src is None), "block: no MTP head"
         assert not drafter or (block and last and taps is not None and not drafter_next), "drafter: the last stage's"
@@ -264,7 +285,7 @@ class GLM53DecodeStage:
         # previous stage (which then forwards IndexerState.flat with the hidden row)
         self.mirror: Optional[IndexerState] = None
         if not cfg.owns_indexer(layer_ids[0]):
-            self.mirror = IndexerState(ctx, cfg, max_seq)
+            self.mirror = IndexerState(ctx, cfg, max_seq, slots)
             built[cfg.indexer_source(layer_ids[0])] = self.mirror
         for i in layer_ids:
             src_layer = None if cfg.owns_indexer(i) else built.get(cfg.indexer_source(i))
@@ -281,6 +302,7 @@ class GLM53DecodeStage:
                 indexer_source=src_layer,
                 verify=self.verify_tokens or False,
                 moe_service=moe_service,
+                slots=slots,
             )
             built[i] = layer
             self.layers.append(layer)
@@ -293,6 +315,9 @@ class GLM53DecodeStage:
             self.export.export_row = True
         load = WeightLoader(ctx, cache_dir, "model")
         self.tables = DecodeStep.rope_tables(ctx, cfg, max_seq)
+        self.cache_slots = CacheSlots(ctx, max_seq, slots) if slots > 1 else None
+        self.sampler: Optional[CandidateSampler] = None
+        self.sample = False  # the form graph() is building draws its tokens with the sampler
         if first:
             self.embed = load("embed", model_src.embedding, layout=RM)  # [V, D] bf16 RM, replicated
         if last:
@@ -302,13 +327,23 @@ class GLM53DecodeStage:
             self.lm_head = load("lm_head", lambda: model_src.lm_head().t(), dtype=LM_HEAD_DTYPE, shard_dim=-1)
             self.vocab_local = self.lm_head.shape[-1]
             self.vocab_offset, _ = argmax_constants(ctx, self.vocab_local)
+            if sampling:
+                self.sampler = CandidateSampler(ctx, self.vocab_local, self.vocab_offset, self.verify_tokens or 1)
         # the MTP head (layer 78) on the last stage: drafts the token after the one the LM head picks
         self.mtp = None
         if last and mtp_src is not None:
             from models.experimental.glm53.tt.decode.mtp import GLM53MTP
 
             self.mtp = GLM53MTP(
-                ctx, cfg, mtp_src, model_src, cache_dir, max_seq=max_seq, verify=verify, moe_service=moe_service
+                ctx,
+                cfg,
+                mtp_src,
+                model_src,
+                cache_dir,
+                max_seq=max_seq,
+                verify=verify,
+                moe_service=moe_service,
+                slots=slots,
             )
         assert block or not verify or not self.tail or self.mtp is not None, "the verify step drafts with the MTP head"
         if moe_service is not None and verify:
@@ -331,6 +366,18 @@ class GLM53DecodeStage:
         if drafter:
             embed = self.embed if first else load("embed", model_src.embedding, layout=RM)
             self.drafter = build_drafter(ctx, embed, self.lm_head, cache_dir, max_seq=max_seq, block=block)
+
+    def pick_tokens(self, lg: ttnn.Tensor, rows: int) -> list[ttnn.Tensor]:
+        """The token each of the logits' ``rows`` rows gives ([1, 1, 1, 1] int32 RM): the argmax, or in the ``sample``
+        form a draw."""
+        if self.sample:
+            return self.sampler(ttnn.slice(lg, (0, 0, 0, 0), (1, 1, rows, self.vocab_local)))
+        return [
+            vocab_sharded_argmax(
+                self.ctx, ttnn.slice(lg, (0, 0, r, 0), (1, 1, r + 1, self.vocab_local)), self.vocab_offset
+            )
+            for r in range(rows)
+        ]
 
     def embed_token(self, pkt: ttnn.Tensor) -> ttnn.Tensor:
         """The packet's token -> its embedding as the residual row (:func:`~..common.row_mem`)."""
@@ -424,10 +471,7 @@ class GLM53DecodeStage:
         k = t - 1
         h_rm = row_norm(x, self.final_norm, self.cfg.rms_norm_eps, residual=pending)  # [1, 1, T, D] RM DRAM
         lg = ttnn.matmul(ttnn.to_layout(h_rm, TL), self.lm_head, compute_kernel_config=ctx.hifi2, memory_config=DRAM)
-        y = [
-            vocab_sharded_argmax(ctx, ttnn.slice(lg, (0, 0, r, 0), (1, 1, r + 1, self.vocab_local)), self.vocab_offset)
-            for r in range(t)
-        ]
+        y = self.pick_tokens(lg, t)
         y_rm = ttnn.concat(y, dim=3)  # [1, 1, 1, T] int32 RM
         n, nxt, nxt_pos = block_accept(y_rm, pkt, self.iota_k, self.iota_t)
         if self.drafter is not None:
@@ -460,10 +504,7 @@ class GLM53DecodeStage:
         )
         h_rm = row_norm(x, self.final_norm, self.cfg.rms_norm_eps)  # [1, 1, T, D] RM DRAM, the LM head's input
         lg = ttnn.matmul(ttnn.to_layout(h_rm, TL), self.lm_head, compute_kernel_config=ctx.hifi2, memory_config=DRAM)
-        y = [
-            vocab_sharded_argmax(ctx, ttnn.slice(lg, (0, 0, r, 0), (1, 1, r + 1, self.vocab_local)), self.vocab_offset)
-            for r in range(t)
-        ]
+        y = self.pick_tokens(lg, t)
         f = lambda i: _slot_f32(pkt, i)
         y0, y1 = _f32(y[0]), _f32(y[1])
         draft_in = f(V_DRAFT)
@@ -528,8 +569,7 @@ class GLM53DecodeStage:
         ctx = self.ctx
         h = row_norm(x, self.final_norm, self.cfg.rms_norm_eps, residual=pending, layout=TL)  # [1, 1, 1(32), D]
         lg = ttnn.matmul(h, self.lm_head, compute_kernel_config=ctx.hifi2, memory_config=DRAM)  # [1, 1, 32, V / tp]
-        lg = ttnn.slice(lg, (0, 0, 0, 0), (1, 1, 1, self.vocab_local))  # row 0
-        tok = vocab_sharded_argmax(ctx, lg, self.vocab_offset)
+        (tok,) = self.pick_tokens(lg, 1)  # row 0
         nxt = _i32(ttnn.add(_slot_f32(pkt, 1), 1.0))
         return h, tok, nxt
 
@@ -587,7 +627,7 @@ class GLM53MTPStage:
 
     is_mtp_stage = True
     first, last, tail, mtp_next = False, True, True, False
-    mirror = export = None
+    mirror = export = sampler = None
 
     def __init__(
         self,
@@ -600,6 +640,7 @@ class GLM53MTPStage:
         max_seq: int,
         verify: bool = False,
         moe_service=None,
+        slots: int = 1,
     ):
         from models.experimental.glm53.tt.decode.mtp import GLM53MTP
 
@@ -610,11 +651,20 @@ class GLM53MTPStage:
         self.layers: list[GLM53DecoderLayer] = []
         load = WeightLoader(ctx, cache_dir, "model")
         self.tables = DecodeStep.rope_tables(ctx, cfg, max_seq)
+        self.cache_slots = CacheSlots(ctx, max_seq, slots) if slots > 1 else None
         self.lm_head = load("lm_head", lambda: model_src.lm_head().t(), dtype=LM_HEAD_DTYPE, shard_dim=-1)
         self.vocab_local = self.lm_head.shape[-1]
         self.vocab_offset, _ = argmax_constants(ctx, self.vocab_local)
         self.mtp = GLM53MTP(
-            ctx, cfg, mtp_src, model_src, cache_dir, max_seq=max_seq, verify=verify, moe_service=moe_service
+            ctx,
+            cfg,
+            mtp_src,
+            model_src,
+            cache_dir,
+            max_seq=max_seq,
+            verify=verify,
+            moe_service=moe_service,
+            slots=slots,
         )
         self.layers.append(self.mtp.layer)
 
@@ -623,7 +673,7 @@ class GLM53MTPStage:
     ) -> ttnn.Tensor:
         """The one-token step: ``mid`` ``[argmax, pos + 1, 0 ...]`` from the model's last stage -> ``[argmax, pos + 1,
         draft, 0 ...]`` (see :meth:`GLM53DecodeStage.next_packet`), the MTP layer run at the step's position."""
-        step = DecodeStep.from_packet(self.cfg, pkt, self.tables)
+        step = DecodeStep.from_packet(self.cfg, pkt, self.tables, self.cache_slots)
         mtp_tok = _slot(pkt, 2) if mtp_from_packet else _slot(mid, 0)
         draft = self.mtp.forward(h_row, mtp_tok, step, self.lm_head, self.vocab_offset)
         return ttnn.concat(
@@ -633,7 +683,7 @@ class GLM53MTPStage:
     def next_packet_verify(self, h: ttnn.Tensor, pkt: ttnn.Tensor, mid: ttnn.Tensor, zeros: ttnn.Tensor) -> ttnn.Tensor:
         """The verify step: ``mid`` from :meth:`GLM53DecodeStage.head_for_mtp_verify` -> the verify packet (``V_*``),
         as :meth:`GLM53DecodeStage.next_packet_verify` builds it."""
-        step = VerifyStep.from_packet(self.cfg, pkt, self.tables)
+        step = VerifyStep.from_packet(self.cfg, pkt, self.tables, slots=self.cache_slots)
         dr = self.mtp.forward_verify(h, [_slot_f32(mid, 3), _slot_f32(mid, 4)], step, self.lm_head, self.vocab_offset)
         draft = ttnn.where(_slot_f32(mid, V_ACC), _f32(dr[1]), _f32(dr[0]))
         return ttnn.concat(
@@ -666,7 +716,7 @@ class GLM53DFlashStage:
 
     is_mtp_stage, is_draft_stage = False, True
     first, last, tail, mtp_next, drafter_next = False, True, True, False, False
-    mirror = export = taps = None
+    mirror = export = taps = sampler = None
     verify = True
 
     def __init__(
@@ -743,14 +793,16 @@ class _StageTrace:
             self.d2h.set_page_size(PACKET * 4)
         self.send = self.recv = None  # to / from the next / previous stage
         self.loop_send = self.loop_recv = None  # last -> first (the token loop)
-        self.trace: dict[tuple[bool, bool], int] = {}
+        self.trace: dict[tuple[bool, bool, bool], int] = {}
 
-    def graph(self, form: tuple[bool, bool]) -> None:
-        """One step: receive, run the layers, send. ``form = (recv_loop, send_loop)``: whether stage 0 takes its packet
-        from the last stage (else the host wrote it) and whether the last stage sends the next packet back to stage 0
-        (see the module docstring). A single-stage pipeline uses both halves."""
-        recv_loop, send_loop = form
+    def graph(self, form: tuple[bool, bool, bool]) -> None:
+        """One step: receive, run the layers, send. ``form = (recv_loop, send_loop, sample)``: whether stage 0 takes
+        its packet from the last stage (else the host wrote it), whether the last stage sends the next packet back to
+        stage 0 (see the module docstring), and whether the LM head's tokens are sampled. A single-stage pipeline uses
+        both halves."""
+        recv_loop, send_loop, sample = form
         st = self.stage
+        st.sample = sample
         if self.is_draft:
             return self._graph_draft(send_loop)
         if st.is_mtp_stage:
@@ -767,7 +819,7 @@ class _StageTrace:
             if self.idx_in is not None:
                 ttnn.experimental.recv_direct_async(self.idx_in, self.recv)
             x = ttnn.to_memory_config(self.row_in, row_mem(st.ctx, st.hidden))  # a copy: the layers update it
-        step = DecodeStep.from_packet(st.cfg, self.pkt, st.tables)
+        step = DecodeStep.from_packet(st.cfg, self.pkt, st.tables, st.cache_slots)
         x, pending = st.run_layers(x, step, self.idx_in)
         if st.mtp_next:  # the MTP stage finishes the packet: hand it the hidden state, the packet and the head's half
             h_row, mid = st.head_for_mtp(x, pending, self.pkt, self.zeros)
@@ -801,7 +853,7 @@ class _StageTrace:
                 ttnn.experimental.recv_direct_async(self.acc_in, self.recv)
                 acc = ttnn.to_layout(self.acc_in, TL, memory_config=DRAM)  # a copy: acc_in is the next receive's
             x = self.row_in
-        step = VerifyStep.from_packet(st.cfg, self.pkt, st.tables, tokens=st.verify_tokens)
+        step = VerifyStep.from_packet(st.cfg, self.pkt, st.tables, tokens=st.verify_tokens, slots=st.cache_slots)
         if st.taps is not None:
             x, pending, acc = st.run_layers_block(x, step, acc)
             assert acc is not None, "the drafter's acc starts on a stage holding a target layer"
@@ -868,20 +920,21 @@ class _StageTrace:
             else:
                 ttnn.experimental.send_direct_async(nxt, self.loop_send)
 
-    def forms(self) -> list[tuple[bool, bool]]:
+    def forms(self) -> list[tuple[bool, bool, bool]]:
         """The forms this stage is ever run in."""
         recv = [False, True] if self.stage.first else [False]
         send = [False, True] if self.stage.tail else [False]
-        return [(r, s) for r in recv for s in send]
+        forms = [(r, s, False) for r in recv for s in send]
+        return forms + ([(False, False, True)] if self.stage.sampler is not None else [])
 
-    def capture(self, form: tuple[bool, bool]) -> None:
+    def capture(self, form: tuple[bool, bool, bool]) -> None:
         device = self.stage.ctx.device
         tid = ttnn.begin_trace_capture(device, cq_id=0)
         self.graph(form)  # recorded, not executed
         ttnn.end_trace_capture(device, tid, cq_id=0)
         self.trace[form] = tid
 
-    def replay(self, form: tuple[bool, bool]) -> None:
+    def replay(self, form: tuple[bool, bool, bool]) -> None:
         ttnn.execute_trace(self.stage.ctx.device, self.trace[form], cq_id=0, blocking=False)
 
     def write_packet(self, p: torch.Tensor) -> None:
@@ -899,6 +952,14 @@ class _StageTrace:
         self.trace = {}
 
 
+@dataclass
+class StepResult:
+    """What a :meth:`GLM53TracedDecoder.submit` step gave."""
+
+    tokens: list[int]  # the ones it committed past its forced ones, in order; the last is not in the cache yet
+    drafts: list[int]  # guesses at the tokens after them, for the next step
+
+
 class GLM53TracedDecoder:
     """``prefill(ids) -> next token`` (one traced step per prompt token) and ``generate(n) -> tokens`` (the token
     loop on device, traces posted ahead) over ``stages`` (:class:`GLM53DecodeStage`, in pipeline order).
@@ -911,7 +972,15 @@ class GLM53TracedDecoder:
     stage 0 writes the prompt packets; only the rank driving the last stage reads tokens (the others' ``prefill``
     returns ``None`` and ``generate`` ``[]``, once their steps are posted)."""
 
-    def __init__(self, stages: list[GLM53DecodeStage], max_seq: int, stage_ranks: Optional[list[int]] = None):
+    def __init__(
+        self,
+        stages: list[GLM53DecodeStage],
+        max_seq: int,
+        stage_ranks: Optional[list[int]] = None,
+        slots: int = 1,
+        sampling: bool = False,
+    ):
+        """``slots`` and ``sampling`` as the stages were built (the same on every rank)."""
         if stage_ranks is None:
             stage_ranks, rank = [0] * len(stages), 0
         else:
@@ -933,8 +1002,10 @@ class GLM53TracedDecoder:
         self.verify = stages[0].verify  # speculative decode: the MTP's two tokens a step (V_*) or a block (B_*)
         self.block = stages[0].block  # block verify: tokens a step (0: not)
         assert all(s.verify == self.verify and s.block == self.block for s in stages), "every stage runs the same step"
-        self.max_seq = max_seq
-        # the warm-up's scratch rows: max_seq - 2 / - 1 (a verify step of T tokens: max_seq - 2T .. - 1)
+        self.max_seq, self.slots, self.sampling = max_seq, slots, sampling
+        self.per_step = self.block or (2 if self.verify else 1)  # tokens a step feeds, and may commit
+        self.inflight: deque[tuple[int, int]] = deque()  # submitted steps not polled yet: (position, forced tokens)
+        # the warm-up's scratch rows (slot 0's): max_seq - 2 / - 1 (a verify step of T tokens: max_seq - 2T .. - 1)
         self.max_pos = max_seq - 2 * (self.block or (2 if self.verify else 1))
         # every socket and persistent buffer exists before the first trace on any stage; the links are visited in the
         # same order on every rank, which builds its rank-scoped ends in that order
@@ -977,9 +1048,18 @@ class GLM53TracedDecoder:
         """The last stage's trace, if this rank drives it."""
         return self.stages.get(self.n_stages - 1)
 
-    def _run(self, first_form: str, last_form: str, eager: bool) -> None:
+    @property
+    def head(self) -> Optional[_StageTrace]:
+        """The trace of the stage that samples (the LM head's), if this rank drives it."""
+        return next((st for st in self.stages.values() if st.stage.sampler is not None), None)
+
+    def _run(self, first_form: str, last_form: str, eager: bool, sample: bool = False) -> None:
         for i, st in self.stages.items():
-            form = (i == 0 and first_form == "loop", i == self.n_stages - 1 and last_form == "loop")
+            form = (
+                i == 0 and first_form == "loop",
+                i == self.n_stages - 1 and last_form == "loop",
+                sample and st.stage.sampler is not None,
+            )
             st.graph(form) if eager else st.replay(form)
 
     def _write(self, p: torch.Tensor) -> None:
@@ -989,36 +1069,26 @@ class GLM53TracedDecoder:
     def _read(self) -> Optional[torch.Tensor]:
         return self.last.read_packet() if self.last is not None else None
 
-    def _warm_up_and_capture(self) -> None:
-        """Compile every form eagerly at the scratch rows (host -> loop at max_seq - 2, then loop -> host at
-        max_seq - 1, which consumes the looped packet), then capture each. The verify step: a forced pair at
-        max_seq - 4, whose looped packet is the pair at max_seq - 2 (a block of T: forced at max_seq - 2T, looped at
-        max_seq - T)."""
+    def _scratch_packet(self) -> torch.Tensor:
+        """A step at the scratch rows, every draft forced: what it computes nothing reads."""
         if self.block:
-            self._write(block_packet([0] * self.block, self.max_pos, n_force=self.block - 1, block=self.block))
-            self._run("host", "loop", eager=True)
-            self._read()
-            self._run("loop", "host", eager=True)
-            self._read()
-            for st in self.stages.values():
-                for f in st.forms():
-                    st.capture(f)
-            return
-        if self.verify:
-            self._write(verify_packet(0, self.max_seq - 4, 0, force=True))
-            self._run("host", "loop", eager=True)
-            self._read()
-            self._run("loop", "host", eager=True)
-            self._read()
-            for st in self.stages.values():
-                for f in st.forms():
-                    st.capture(f)
-            return
-        self._write(packet(0, self.max_seq - 2))
+            return block_packet([0] * self.block, self.max_pos, n_force=self.block - 1, block=self.block)
+        return verify_packet(0, self.max_pos, 0, force=True) if self.verify else packet(0, self.max_pos)
+
+    def _warm_up_and_capture(self) -> None:
+        """Compile every form eagerly at the scratch rows (host -> loop at ``max_pos``, then loop -> host right after
+        it, which consumes the looped packet; then the sampled form), then capture each."""
+        self._write(self._scratch_packet())
         self._run("host", "loop", eager=True)
         self._read()
         self._run("loop", "host", eager=True)
         self._read()
+        if self.sampling:
+            self._write(self._scratch_packet())
+            if self.head is not None:
+                self.head.stage.sampler.write(SamplingParams(temperature=1.0, seed=0), 0)
+            self._run("host", "host", eager=True, sample=True)
+            self._read()
         for st in self.stages.values():
             for f in st.forms():
                 st.capture(f)
@@ -1189,20 +1259,77 @@ class GLM53TracedDecoder:
                 on_token(len(out), t)
         return out
 
-    # The step API (``demo/server.py``'s token loop): ``post_steps`` and ``read_step`` are ``generate`` taken apart, so
-    # the caller decides after every step whether to post more (a stop token, a cancelled request); ``restart`` puts
-    # the next prompt at any position, reusing the cache below it.
+    # The step API (``demo/server.py``): the caller closes the token loop, so it decides everything about each step --
+    # which conversation, which tokens, how to sample -- and none is posted before its tokens are known. Only the rank
+    # driving the first and the last stage submits and polls; the others ``post`` as many steps, ahead of time if they
+    # like: a posted step waits on its receive and is the same whatever the step turns out to be.
 
-    def post_steps(self, k: int) -> None:
-        """Posts ``k`` more looped steps on this rank's stages (every rank posts the same steps). Each continues from
-        the previous step's (or the prefill's) looped packet."""
-        assert self.loop_pending, "steps continue from prefill's (or the previous step's) looped packet"
-        for _ in range(k):
-            self._run("loop", "loop", eager=False)
+    def submit(
+        self,
+        tokens: list[int],
+        pos: int,
+        *,
+        forced: int = 0,
+        following: Optional[int] = None,
+        slot: int = 0,
+        sampling: Optional[SamplingParams] = None,
+    ) -> None:
+        """Posts one step: ``tokens[0]`` at position ``pos`` of slot ``slot``'s conversation, whose cache holds
+        everything below ``pos``, and the rest (at most ``per_step`` in all) after it: the first ``forced`` of them
+        known (a prompt's), the others drafts to check. ``following``: the prompt token after them, for the MTP
+        head. ``sampling`` (with a seed): draw the tokens; without it, or when greedy, they are the argmax. Steps may be
+        submitted before earlier ones are polled as long as their tokens do not depend on them."""
+        assert not self.loop_pending, "a looped packet is outstanding (prefill / generate)"
+        assert self.first is not None and self.last is not None, "submit on the rank of the first and last stages"
+        assert 0 <= slot < self.slots and 0 <= forced < len(tokens) <= self.per_step, (slot, forced, len(tokens))
+        assert 0 <= pos <= self.max_pos and len(self.inflight) < MAX_AHEAD, (pos, len(self.inflight))
+        if self.block:
+            p = block_packet(tokens, pos, n_force=forced, block=self.block)
+        elif self.verify:
+            p = verify_packet(tokens[0], pos, tokens[1] if len(tokens) > 1 else 0, force=forced > 0, e=following)
+        else:
+            p = packet(tokens[0], pos, following or 0)
+        p[0, 0, 0, CacheSlots.PACKET_SLOT] = slot
+        sample = sampling is not None and not sampling.is_greedy
+        # each write waits, on its stage's command queue, for the steps already posted there
+        if sample:
+            assert self.head is not None, "built without sampling, or another rank drives the LM head"
+            self.head.stage.sampler.write(sampling, pos + 1)
+        self._write(p)
+        self._run("host", "host", eager=False, sample=sample)
+        self.inflight.append((pos, forced))
+
+    def post(self, n: int) -> None:
+        """This rank's part of the next ``n`` steps the first stage's rank submits."""
+        for _ in range(n):
+            self._run("host", "host", eager=False)
+
+    def poll(self) -> StepResult:
+        """Waits for the oldest submitted step."""
+        pos, forced = self.inflight.popleft()
+        p = self._read().tolist()
+        if self.block:
+            got, drafts = p[B_Y : B_Y + p[B_NACC] + 1], p[B_DRAFT : B_DRAFT + self.block - 1]
+        elif self.verify:
+            got, drafts = [p[V_Y0], p[V_Y1]][: 1 + p[V_ACC]], [p[V_DRAFT]]
+        else:
+            got, drafts = p[:1], []
+        assert p[1] == pos + len(got), f"a step at {pos} committed {len(got)} tokens, but its next is at {p[1]}"
+        return StepResult(got[forced:], drafts)
+
+    def flush(self, posted: int) -> None:
+        """Before the ranks stop: polls what is in flight, then runs ``posted`` steps the other ranks have posted and
+        none has used, at the scratch rows, so no stage is left waiting for a packet."""
+        while self.inflight:
+            self.poll()
+        for _ in range(posted):
+            self._write(self._scratch_packet())
+            self._run("host", "host", eager=False)
+            self._read()
 
     def read_step(self) -> list[int]:
-        """The tokens the next posted step committed (the rank driving the last stage only): one, or with the verify
-        step one or two. ``pos`` becomes the last committed token's position, the next step's."""
+        """The tokens ``generate``'s next posted step committed (the rank driving the last stage only): one, or with the
+        verify step one or two. ``pos`` becomes the last committed token's position, the next step's."""
         p = self.last.read_packet()
         if self.block:
             n = int(p[B_NACC])
@@ -1227,17 +1354,6 @@ class GLM53TracedDecoder:
         got = self._commit_verify(p)
         self.pos = int(p[V_POS])
         return got
-
-    def restart(self, pos: int) -> None:
-        """The next ``prefill`` starts at ``pos``: the cache rows below it are kept (the prompt so far), the ones from
-        it on are rewritten as the new tokens arrive (attention reads only rows up to the step's own position). Drains
-        the outstanding looped packet first; tokens a previous ``prefill`` / ``generate`` committed past its return
-        (``ready``) are dropped."""
-        assert 0 <= pos <= self.max_pos, f"restart at {pos}: past the last usable row {self.max_pos}"
-        if self.loop_pending:
-            self.drain()
-        self.pos = pos
-        self.ready = []
 
     def _record(self, p: torch.Tensor) -> None:
         """A step's output packet ``[t, pos, draft]``: ``t`` is the token at ``pos``, ``draft`` the MTP's guess at

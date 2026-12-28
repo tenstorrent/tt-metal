@@ -147,11 +147,39 @@ def idx_rope_row_angles(cfg, tp: int, angles: torch.Tensor) -> Optional[tuple[to
     return cos, sin
 
 
+class CacheSlots:
+    """Several conversations in a stage's caches: ``slots`` equal runs of ``max_seq`` rows, conversation ``s``'s
+    position ``p`` at cache row ``s * max_seq + p``. A step names its slot in its packet (``PACKET_SLOT``); positions (RoPE, key
+    counts, picks) stay the conversation's own, and only the cache writes' row and the reads' page table move."""
+
+    PACKET_SLOT = 31  # the packet's last int32
+
+    def __init__(self, ctx: TPContext, max_seq: int, slots: int):
+        assert slots >= 1 and max_seq % KV_BLOCK == 0 and slots * max_seq < 1 << 24, (slots, max_seq)
+        self.max_seq, self.blocks = max_seq, slots * max_seq // KV_BLOCK
+        # fp32 (exact below 2^24; bf16 is not past 256 blocks)
+        self.iota = ctx.upload(torch.arange(self.blocks, dtype=torch.float32).reshape(1, -1), ttnn.float32, TL)
+
+    def of_packet(self, pkt: ttnn.Tensor, pos_f: ttnn.Tensor) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+        """On device (trace-safe): the packet's slot and the step's position (fp32 TILE [1, 1, 1, 1]) -> ``(row,
+        page_table)``: the position's cache row, [1] int32 RM, and the slot's page table, [1, blocks] int32 RM. The
+        table is as long as the whole cache's (``qkv_decode`` takes the block size from the two lengths); its entries
+        past the slot's own blocks are never read."""
+        s = self.PACKET_SLOT
+        slot = ttnn.slice(pkt, (0, 0, 0, s), (1, 1, 1, s + 1), memory_config=DRAM)
+        slot_f = ttnn.typecast(ttnn.to_layout(slot, TL), ttnn.float32)
+        i32 = lambda v: ttnn.to_layout(ttnn.typecast(v, ttnn.int32), RM, memory_config=DRAM)
+        row = i32(ttnn.add(ttnn.multiply(slot_f, float(self.max_seq)), pos_f))
+        first = ttnn.reshape(ttnn.multiply(slot_f, float(self.max_seq // KV_BLOCK)), (1, 1))
+        table = i32(ttnn.clamp(ttnn.add(self.iota, first), max=float(self.blocks - 1)))
+        return ttnn.reshape(row, (1,)), table
+
+
 @dataclass
 class DecodeStep:
     """One decode step's position inputs, uploaded once and shared by every layer of the stage."""
 
-    pos: ttnn.Tensor  # [1] int32: the token's cache row
+    pos: ttnn.Tensor  # [1] int32: the token's position
     num_keys: ttnn.Tensor  # [1] int32: pos + 1 (selectable tokens)
     valid: ttnn.Tensor  # [1] uint32: pos + 1
     attend_last: ttnn.Tensor  # [1] int32: min(pos, index_topk - 1), the last selected row
@@ -164,6 +192,14 @@ class DecodeStep:
     # head's first rope columns the angles, the rest cos 1 / sin 0. None where the stage does not split the indexer.
     idx_cos_row: Optional[ttnn.Tensor] = None
     idx_sin_row: Optional[ttnn.Tensor] = None
+    # Several conversations in the caches (CacheSlots): the token's cache row, [1] int32, and its conversation's page
+    # table, [1, blocks] int32. None: the row is pos and the layers' own (identity) tables hold.
+    row: Optional[ttnn.Tensor] = None
+    page_table: Optional[ttnn.Tensor] = None
+
+    @property
+    def cache_row(self) -> ttnn.Tensor:
+        return self.pos if self.row is None else self.row
 
     @classmethod
     def make(cls, ctx: TPContext, cfg, pos: int) -> "DecodeStep":
@@ -204,9 +240,12 @@ class DecodeStep:
         return tables
 
     @classmethod
-    def from_packet(cls, cfg, pkt: ttnn.Tensor, tables: tuple[ttnn.Tensor, ttnn.Tensor]) -> "DecodeStep":
+    def from_packet(
+        cls, cfg, pkt: ttnn.Tensor, tables: tuple[ttnn.Tensor, ttnn.Tensor], slots: Optional[CacheSlots] = None
+    ) -> "DecodeStep":
         """The step's inputs generated on device (trace-safe) from its packet, an int32 ROW_MAJOR [1, 1, 1, W] tensor
-        holding the position in slot 1 (see ``model.PACKET``), and the RoPE ``tables``."""
+        holding the position in slot 1 (see ``model.PACKET``), and the RoPE ``tables``; with ``slots``, in the
+        conversation slot the packet names."""
         pos_rm = ttnn.slice(pkt, (0, 0, 0, 1), (1, 1, 1, 2), memory_config=DRAM)  # int32 RM [1, 1, 1, 1]
         pos_f = ttnn.typecast(ttnn.to_layout(pos_rm, TL), ttnn.float32)  # exact below 2^24
 
@@ -228,6 +267,7 @@ class DecodeStep:
         for table in tables[2:]:  # the head-split indexer's row-form cos / sin: [1, 1, 1, hl * di] TILE
             e = ttnn.reshape(ttnn.embedding(pos_u, table, layout=RM, dtype=ttnn.bfloat16), (1, 1, 1, table.shape[-1]))
             idx_rows.append(ttnn.to_layout(e, TL, memory_config=DRAM))
+        row, page_table = (None, None) if slots is None else slots.of_packet(pkt, pos_f)
         return cls(
             pos=ttnn.reshape(pos_rm, (1,)),
             num_keys=index(nk, ttnn.int32),
@@ -240,6 +280,8 @@ class DecodeStep:
             lengths=lengths,
             idx_cos_row=idx_rows[0] if idx_rows else None,
             idx_sin_row=idx_rows[1] if idx_rows else None,
+            row=row,
+            page_table=page_table,
         )
 
 
@@ -251,7 +293,7 @@ class VerifyStep:
     """A speculative verify step's position inputs: ``VERIFY_TOKENS`` consecutive tokens at ``pos .. pos + T - 1``
     (the bonus token and the MTP draft), each attending its own causal prefix (``GLM53MLADecode.forward_verify``)."""
 
-    pos: ttnn.Tensor  # [1] int32: the first token's cache row (token t's latent / index key go to pos + t)
+    pos: ttnn.Tensor  # [1] int32: the first token's position
     cur_pos: ttnn.Tensor  # [T] int32: pos + t, each row's last selectable key
     num_keys: ttnn.Tensor  # [T] int32: pos + t + 1
     valid: ttnn.Tensor  # [1] uint32: pos + T, the last row's selectable keys
@@ -259,6 +301,12 @@ class VerifyStep:
     sin_rows: ttnn.Tensor
     lengths: ttnn.Tensor  # [1, 1, 1, 2T] int32 RM: [pos + t + 1, 0] per token (flash_mqa token rows, clamped there)
     tokens: int = VERIFY_TOKENS
+    row: Optional[ttnn.Tensor] = None  # as DecodeStep's: the first token's cache row (token t's at row + t)
+    page_table: Optional[ttnn.Tensor] = None
+
+    @property
+    def cache_row(self) -> ttnn.Tensor:
+        return self.pos if self.row is None else self.row
 
     @classmethod
     def make(cls, ctx: TPContext, cfg, pos: int, tokens: int = VERIFY_TOKENS) -> "VerifyStep":
@@ -281,9 +329,17 @@ class VerifyStep:
         )
 
     @classmethod
-    def from_packet(cls, cfg, pkt: ttnn.Tensor, tables: tuple, tokens: int = VERIFY_TOKENS) -> "VerifyStep":
+    def from_packet(
+        cls,
+        cfg,
+        pkt: ttnn.Tensor,
+        tables: tuple,
+        tokens: int = VERIFY_TOKENS,
+        slots: Optional[CacheSlots] = None,
+    ) -> "VerifyStep":
         """``make``'s inputs generated on device (trace-safe) from the step's packet (the first token's position in
-        slot 1, as ``DecodeStep.from_packet``) and ``DecodeStep.rope_tables``."""
+        slot 1, as ``DecodeStep.from_packet``) and ``DecodeStep.rope_tables``; with ``slots``, in the conversation slot
+        the packet names."""
         pos_rm = ttnn.slice(pkt, (0, 0, 0, 1), (1, 1, 1, 2), memory_config=DRAM)  # int32 RM [1, 1, 1, 1]
         pos_f = ttnn.typecast(ttnn.to_layout(pos_rm, TL), ttnn.float32)  # exact below 2^24
 
@@ -310,6 +366,7 @@ class VerifyStep:
         lengths = ttnn.concat(
             [ttnn.pad(n, [(0, 0), (0, 0), (0, 0), (0, 1)], 0) for n in nk], dim=3, memory_config=DRAM
         )  # [pos + t + 1, 0] per token
+        row, page_table = (None, None) if slots is None else slots.of_packet(pkt, pos_f)
         return cls(
             pos=ttnn.reshape(pos_rm, (1,)),
             cur_pos=cur_pos,
@@ -319,6 +376,8 @@ class VerifyStep:
             sin_rows=rows[1],
             lengths=lengths,
             tokens=tokens,
+            row=row,
+            page_table=page_table,
         )
 
 
@@ -337,14 +396,15 @@ class IndexerState:
     key cache and replicas equal the source's bit for bit. ``export_row`` makes ``update`` build ``flat``.
     """
 
-    def __init__(self, ctx: TPContext, cfg, max_seq: int):
+    def __init__(self, ctx: TPContext, cfg, max_seq: int, slots: int = 1):
+        """``slots`` conversations of ``max_seq`` rows each (:class:`CacheSlots`)."""
         self.ctx = ctx
+        blocks = slots * max_seq // KV_BLOCK
         hi, di = self.heads, self.dim = cfg.index_n_heads, cfg.index_head_dim
         self.width = di + hi + hi * di
-        self.key_cache = ctx.upload(torch.zeros(max_seq // KV_BLOCK, 1, KV_BLOCK, di))  # TILE
-        self.page_table = ctx.upload(
-            torch.arange(max_seq // KV_BLOCK, dtype=torch.int32).reshape(1, -1), ttnn.int32, RM
-        )
+        self.key_cache = ctx.upload(torch.zeros(blocks, 1, KV_BLOCK, di))  # TILE
+        # the key write's: the identity, as the step gives it the cache row (the select reads through the slot's table)
+        self.page_table = ctx.upload(torch.arange(blocks, dtype=torch.int32).reshape(1, -1), ttnn.int32, RM)
         grid = ctx.device.compute_with_storage_grid_size()
         self.n_cores = grid.x * grid.y
         all_cores = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))})
@@ -448,7 +508,7 @@ class IndexerState:
         ttnn.experimental.paged_update_cache(
             self.key_cache,
             ttnn.to_memory_config(k_row, self.key_write_mem),
-            update_idxs_tensor=step.pos,
+            update_idxs_tensor=step.cache_row,
             page_table=self.page_table,
         )
         self.w_replica = ttnn.to_memory_config(ttnn.repeat(w, (self.n_cores, 1, 1, 1)), self.w_replica_mem)
@@ -499,7 +559,9 @@ class GLM53MLADecode:
         max_seq: int,
         indexer_source: Optional["GLM53MLADecode | IndexerState"] = None,
         verify: "bool | int" = False,
+        slots: int = 1,
     ):
+        """``slots``: the conversations the caches hold, ``max_seq`` rows each (:class:`CacheSlots`)."""
         self.ctx, self.cfg = ctx, cfg
         tp = ctx.tp
         H = cfg.num_attention_heads
@@ -610,11 +672,10 @@ class GLM53MLADecode:
             self.o_mm = DecodeLinear(ctx, self.w_o, ckc=getattr(ctx, o_fid), free_src=True)
 
         # ---- caches (replicated: every chip attends the same latent rows) ----
-        self.kv_cache = ctx.upload(torch.zeros(1, 1, max_seq, kvl + rope), ttnn.bfloat16, RM)
-        self.kv_pool = ttnn.reshape(self.kv_cache, (max_seq // KV_BLOCK, 1, KV_BLOCK, kvl + rope))  # the same pages
-        self.page_table = ctx.upload(
-            torch.arange(max_seq // KV_BLOCK, dtype=torch.int32).reshape(1, -1), ttnn.int32, RM
-        )
+        rows = slots * max_seq
+        self.kv_cache = ctx.upload(torch.zeros(1, 1, rows, kvl + rope), ttnn.bfloat16, RM)
+        self.kv_pool = ttnn.reshape(self.kv_cache, (rows // KV_BLOCK, 1, KV_BLOCK, kvl + rope))  # the same pages
+        self.page_table = ctx.upload(torch.arange(rows // KV_BLOCK, dtype=torch.int32).reshape(1, -1), ttnn.int32, RM)
         self.selected = ctx.upload(torch.zeros(1, 1, self.topk, kvl + rope), ttnn.bfloat16, RM)
 
         # ---- DSA indexer ----
@@ -654,7 +715,7 @@ class GLM53MLADecode:
                     return torch.block_diag(*[head] * hl)
 
                 self.idx_rot_rows = load(f"idx.rot_rows{hl}", rot_rows)  # [hl * di, hl * di]
-            self.idx_state = IndexerState(ctx, cfg, max_seq)  # key cache + this step's query / weight replicas
+            self.idx_state = IndexerState(ctx, cfg, max_seq, slots)  # key cache + this step's query / weight replicas
             if fuse_idx or self.idx_select_fused:
                 self.k_norm_wb = load(
                     "idx.k_norm_wb32",
@@ -809,6 +870,10 @@ class GLM53MLADecode:
         q_idx = ttnn.reshape(q_idx, (1, hi, 1, di))
         self.idx_state.update(k_row, w, q_idx, step)
 
+    def _read_table(self, step) -> ttnn.Tensor:
+        """The page table a step's cache reads go through: its conversation's, or the identity."""
+        return self.page_table if step.page_table is None else step.page_table
+
     def _select(self, step: DecodeStep, fused_indexer: bool = False) -> ttnn.Tensor:
         """The top-``index_topk`` latent rows of this layer's cache under its indexer source's selection, TILE.
         ``fused_indexer``: the op first runs this layer's indexer itself from the gathered projection row (the query
@@ -836,7 +901,7 @@ class GLM53MLADecode:
             s.key_cache,
             s.w_replica,
             self.kv_pool,
-            self.page_table,
+            self._read_table(step),
             step.pos,
             self.topk,
             valid_length_tensor=step.valid,
@@ -917,7 +982,7 @@ class GLM53MLADecode:
             step.sin_row,
             self.trans,
             self.kv_cache,
-            step.pos,
+            step.cache_row,
             q_lora_rank=self.ql,
             kv_lora_rank=self.kvl,
             rope_dim=self.rope,
@@ -1027,7 +1092,9 @@ class GLM53MLADecode:
         kv_rows = self._mqa_rows(s, t, s_blocks) if from_cache and MQA_AHEAD else None
         if kv_rows is not None:
             s.check_verify()
-            extra.update(mqa_picks=s.picks_v, mqa_page_table=self.page_table, mqa_rows=kv_rows, mqa_s_blocks=s_blocks)
+            extra.update(
+                mqa_picks=s.picks_v, mqa_page_table=self._read_table(step), mqa_rows=kv_rows, mqa_s_blocks=s_blocks
+            )
         ttnn.experimental.deepseek.mla.qkv_decode(
             x,
             self.l1_qkv_a if self.prefetched else self.w_qkv_a_split,
@@ -1037,7 +1104,7 @@ class GLM53MLADecode:
             step.sin_rows,
             self.trans,
             self.kv_cache,
-            step.pos,
+            step.cache_row,
             q_lora_rank=self.ql,
             kv_lora_rank=self.kvl,
             rope_dim=self.rope,
@@ -1058,7 +1125,7 @@ class GLM53MLADecode:
             pass  # flash_mqa_decode reads the picked rows itself
         elif s.picks_v is not None and not self.own_indexer:
             ttnn.experimental.deepseek.gather_picked_kv_rows(
-                s.picks_v, self.kv_pool, self.page_table, self.selected_v, output_row_stride=self.topk
+                s.picks_v, self.kv_pool, self._read_table(step), self.selected_v, output_row_stride=self.topk
             )
         else:
             ttnn.experimental.deepseek.fused_lightning_select_kv(
@@ -1066,7 +1133,7 @@ class GLM53MLADecode:
                 s.key_cache,
                 s.w_buf_v,
                 self.kv_pool,
-                self.page_table,
+                self._read_table(step),
                 step.cur_pos,
                 self.topk,
                 valid_length_tensor=step.valid,
@@ -1100,7 +1167,7 @@ class GLM53MLADecode:
             num_s_blocks=s_blocks,
             head_dim_v=self.kvl,
             num_rows=t,
-            **(dict(picks=s.picks_v, page_table=self.page_table, kv_rows=kv_rows) if from_cache else {}),
+            **(dict(picks=s.picks_v, page_table=self._read_table(step), kv_rows=kv_rows) if from_cache else {}),
             compute_kernel_config=self.flash_mqa_ckc,
             **out_kw,
         )  # [1, h, T, kv_lora] in [T, 32] tiles, written as W_uv's A: [h * T, kv_lora] WIDTH_SHARDED in L1

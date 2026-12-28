@@ -23,12 +23,16 @@ from models.experimental.glm53.tt.sampling import (
     SamplingParams,
     candidate_sample_reference,
     greedy,
+    gumbel_noise,
     mask_padded_vocab,
+    noise_sample_reference,
     nucleus_size,
     probabilities,
+    step_noise,
     tp_padded_vocab,
     vocab_splits_single_device,
     warp,
+    warp_values,
 )
 
 generation = pytest.importorskip("transformers.generation.logits_process")
@@ -271,3 +275,62 @@ def test_candidate_padded_vocab_never_samples_padding(expect_error):
     assert tok.item() < VOCAB_SIZE
     with expect_error(ValueError, ""):
         candidate_sample_reference(logits[:-1], GREEDY, n_shards=8)
+
+
+# ------------------------------------------------------------------------------- the decode trace's sampler
+def test_gumbel_noise_is_the_tokens_own():
+    a = gumbel_noise(7, 100, 256)
+    assert torch.equal(a, gumbel_noise(7, 100, 256)) and torch.isfinite(a).all()
+    assert not torch.equal(a, gumbel_noise(8, 100, 256)) and not torch.equal(a, gumbel_noise(7, 101, 256))
+    # whichever row of whichever step draws it
+    assert torch.equal(step_noise(7, 99, 2, 256)[1], a) and torch.equal(step_noise(7, 100, 2, 256)[0], a)
+    many = gumbel_noise(0, 0, 1_000_000)
+    assert abs(many.mean().item() - 0.5772) < 0.01 and abs(many.var().item() - 1.6449) < 0.02
+
+
+@pytest.mark.parametrize(
+    "temperature, top_k, top_p", [(1.0, None, 0.95), (0.7, 5, 1.0), (1.5, 20, 0.6), (1.0, None, 1.0)]
+)
+def test_noise_sampler_distribution(temperature, top_k, top_p):
+    """The draws follow the warped distribution (over a vocabulary the candidates cover whole)."""
+    n, shards, vocab = 20_000, 4, 4 * MAX_TOP_K
+    logits = (torch.randn(vocab, generator=torch.Generator().manual_seed(3)) * 2).to(torch.bfloat16).float()
+    p = SamplingParams(temperature, top_k, top_p, seed=11)
+    want = probabilities(logits[None], p)[0]
+    drawn = torch.tensor(
+        [noise_sample_reference(logits, p, gumbel_noise(11, i, vocab), n_shards=shards) for i in range(n)]
+    )
+    got = torch.bincount(drawn, minlength=vocab) / n
+    assert (got[want == 0] == 0).all()
+    assert (got - want).abs().sum() / 2 < 0.04  # total variation; its expectation here is below 0.03
+
+
+def pairwise_sample(logits: torch.Tensor, params: SamplingParams, noise: torch.Tensor, n_shards: int) -> int:
+    """``CandidateSampler.__call__`` op by op: ranks and masses from the matrix of pairs instead of a sort."""
+    shards = logits.float().reshape(n_shards, -1)
+    val, ids = torch.topk(shards, MAX_TOP_K, dim=1)
+    ids = (ids + torch.arange(n_shards)[:, None] * shards.shape[1]).reshape(-1)
+    row, n = val.reshape(1, -1), val.numel()
+    col = row.T
+    inv_t, top_k, top_p = warp_values(params).tolist()
+    above = (row > col).float() + (row == col).float() * torch.ones(n, n).tril(-1)
+    x = (col - row.max()) * inv_t
+    in_k = (above.sum(1, keepdim=True) < top_k).float()
+    p = x.exp() * in_k
+    keep = (in_k > 0) & (above @ p < p.sum() * top_p)
+    return int(ids[torch.where(keep, x + noise[:, None], -1e30).argmax()])
+
+
+@pytest.mark.parametrize("temperature, top_k, top_p", [(1.0, None, 0.95), (0.7, 5, 1.0), (1.5, 20, 0.6)])
+def test_pairwise_algorithm_matches_the_reference(temperature, top_k, top_p):
+    params = SamplingParams(temperature, top_k, top_p, seed=5)
+    for i, lg in enumerate(peaked_logits(64, 8 * 1024, seed=2)):
+        noise = gumbel_noise(5, i, 8 * MAX_TOP_K)
+        assert pairwise_sample(lg, params, noise, 8) == noise_sample_reference(lg, params, noise, n_shards=8)
+
+
+def test_noise_sampler_near_greedy_limits():
+    for i, lg in enumerate(peaked_logits(16, 8 * 1024, seed=4)):
+        lg[lg.argmax()] += 1.0  # one best token
+        for p in (SamplingParams(0.01, None, 1.0, 1), SamplingParams(1.0, None, 1e-6, 1)):
+            assert noise_sample_reference(lg, p, gumbel_noise(1, i, 8 * MAX_TOP_K), n_shards=8) == int(lg.argmax())

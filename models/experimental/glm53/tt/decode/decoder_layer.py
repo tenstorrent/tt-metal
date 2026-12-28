@@ -50,6 +50,7 @@ class GLM53DecoderLayer:
         indexer_source: Optional["GLM53DecoderLayer | IndexerState"] = None,
         verify: "bool | int" = False,  # True: VERIFY_TOKENS rows a verify step; an int: that many
         moe_service=None,  # a persistent_moe.MoEService: this layer's MoE runs on it if it serves the layer
+        slots: int = 1,  # conversations the caches hold, max_seq rows each (attention.CacheSlots)
     ):
         self.ctx, self.cfg, self.layer_idx = ctx, cfg, layer_idx
         assert (indexer_source is None) == cfg.owns_indexer(layer_idx), (
@@ -72,6 +73,7 @@ class GLM53DecoderLayer:
             max_seq=max_seq,
             indexer_source=getattr(indexer_source, "attn", indexer_source),  # a layer's attention, or a mirror
             verify=verify,
+            slots=slots,
         )
         self.is_moe = cfg.is_moe(layer_idx)
         if self.is_moe and moe_service is not None and moe_service.serves(layer_idx):

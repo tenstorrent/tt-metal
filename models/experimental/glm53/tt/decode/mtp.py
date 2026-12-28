@@ -43,7 +43,17 @@ class GLM53MTP:
     :class:`~.persistent_moe.MoEService`): the layer's MoE runs on it if it serves the layer."""
 
     def __init__(
-        self, ctx: TPContext, cfg, src, model_src, cache_dir, *, max_seq: int, verify: bool = False, moe_service=None
+        self,
+        ctx: TPContext,
+        cfg,
+        src,
+        model_src,
+        cache_dir,
+        *,
+        max_seq: int,
+        verify: bool = False,
+        moe_service=None,
+        slots: int = 1,
     ):
         self.ctx, self.cfg = ctx, cfg
         self.hidden, self.eps = cfg.hidden_size, cfg.rms_norm_eps
@@ -67,7 +77,7 @@ class GLM53MTP:
 
         self.embed = WeightLoader(ctx, cache_dir, "model")("embed_vshard", sharded_embed, layout=RM, shard_dim=0)
         self.layer = GLM53DecoderLayer(
-            ctx, cfg, idx, src, load, max_seq=max_seq, verify=verify, moe_service=moe_service
+            ctx, cfg, idx, src, load, max_seq=max_seq, verify=verify, moe_service=moe_service, slots=slots
         )
 
     def embed_row(self, tok: ttnn.Tensor, vocab_offset: ttnn.Tensor) -> ttnn.Tensor:

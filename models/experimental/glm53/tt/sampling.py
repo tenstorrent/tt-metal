@@ -12,6 +12,8 @@ Host reference (used by the generator's explicit host-sampling compatibility mod
   * `candidate_sample_reference`: the split top-k candidate algorithm of the chosen device path (per-shard local
     top-`max_top_k`, gather of the candidates, k/p/temperature inside the candidate set), used to prove on host that
     it is exactly greedy for k = 1 and to quantify where it differs from full-vocab sampling.
+  * `gumbel_noise` / `noise_sample_reference`: the sampler the decode trace runs (`tt/decode/sampler.py`): the same
+    candidates, drawn by an argmax over host-made Gumbel noise, so a seed fixes the reply.
 
 TTNN plan (decision record; see `SAMPLER_PLAN` and $GLM53_WS/doc/ttnn/06a-full-model-prep/contract.md section 7):
   Chosen: `models/common/sampling/` (`SamplingGenerator` wrapping `TTSampling`).
@@ -27,6 +29,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Sequence
 
+import numpy as np
 import torch
 
 VOCAB_SIZE = 154880
@@ -230,6 +233,48 @@ def nucleus_size(logits: torch.Tensor, top_p: float, temperature: float = 1.0) -
     """Tokens kept by top-p (after temperature) per row - how many candidates full-vocab nucleus sampling needs."""
     w = warp(logits, SamplingParams(temperature=temperature, top_k=None, top_p=top_p))
     return torch.isfinite(w).sum(dim=-1)
+
+
+# --------------------------------------------------------------------------- the decode trace's sampler (host side)
+def gumbel_noise(seed: int, position: int, n: int) -> torch.Tensor:
+    """``n`` standard Gumbel numbers for the token at ``position``, a function of the two alone (a counter-based
+    generator), so a token's draw is the same whichever step, row or slot makes it."""
+    key = (int(position) << 64) | (int(seed) & 0xFFFFFFFFFFFFFFFF)
+    u = np.random.Generator(np.random.Philox(key=key)).random(n)
+    return torch.from_numpy(-np.log(-np.log(np.maximum(u, 1e-300)))).float()
+
+
+def step_noise(seed: int, position: int, rows: int, n: int) -> torch.Tensor:
+    """``[rows, n]``: row r's noise for the token at ``position + r``."""
+    return torch.stack([gumbel_noise(seed, position + r, n) for r in range(rows)])
+
+
+def warp_values(params: SamplingParams) -> torch.Tensor:
+    """``[1 / temperature, top_k, top_p]`` as the device sampler compares them: no top-k is more than any rank, no
+    top-p more than the whole mass (so rounding drops nothing)."""
+    assert not params.is_greedy, "greedy steps take the argmax trace"
+    top_p = params.top_p if params.top_p < 1.0 else 2.0
+    return torch.tensor([1.0 / params.temperature, float(params.top_k or 1 << 20), top_p])
+
+
+def noise_sample_reference(
+    logits: torch.Tensor, params: SamplingParams, noise: torch.Tensor, *, n_shards: int, max_top_k: int = MAX_TOP_K
+) -> int:
+    """``tt/decode/sampler.py`` on the host for one row ``[V]``: each shard's top ``max_top_k``, top-k and top-p among
+    those candidates (as `warp`; equal logits rank in candidate order), then the argmax of ``logit / temperature +
+    noise`` (``noise``: one number a candidate). top_k past ``max_top_k``, or none, sees the candidates only."""
+    shards = logits.float().reshape(n_shards, -1)
+    vals, ids = torch.topk(shards, max_top_k, dim=1)
+    ids = (ids + torch.arange(n_shards)[:, None] * shards.shape[1]).reshape(-1)
+    inv_t, top_k, top_p = warp_values(params).tolist()
+    vals = vals.reshape(-1)
+    x = (vals - vals.max()) * inv_t
+    order = torch.argsort(vals, descending=True, stable=True)
+    p = x[order].exp() * (torch.arange(len(order)) < top_k)
+    above = p.cumsum(0) - p
+    keep = (torch.arange(len(order)) < top_k) & (above < top_p * p.sum())
+    kept = order[keep]
+    return int(ids[kept[torch.argmax((x + noise)[kept])]])
 
 
 # ------------------------------------------------------------------------------------------- decision record

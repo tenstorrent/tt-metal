@@ -185,6 +185,74 @@ def test_full_model_decode_demo(request) -> None:
             ttnn.distributed_context_barrier()  # no rank closes its mesh while a peer's last socket send is in flight
 
 
+@pytest.mark.timeout(int(os.environ.get("GLM53_DEMO_TIMEOUT", 3 * 3600)))
+def test_step_api(request) -> None:
+    """The server's host-closed loop (``submit`` / ``poll``) on the same pipeline, one rank: greedy, it gives the tokens
+    ``generate`` gives, in the first cache slot and in the last, with another conversation run in between; sampled, a
+    seed fixes the reply, whichever slot it runs in. Logs the rate of each."""
+    from models.experimental.glm53.tt.sampling import SamplingParams
+    from models.experimental.glm53.tt.tokenizer_chat import load_tokenizer
+
+    if DRAFTER:
+        pytest.skip("the DFlash 2 drafter's cache holds one conversation")
+    stages = request.getfixturevalue("stages" if TP == 4 else "column_stages")
+    moe_service = None
+    if PMOE_LAYERS and _rank() in PMOE_RANKS:
+        moe_service, stages = make_moe_service(request.getfixturevalue("galaxy"), stages)
+    tok = load_tokenizer(SNAPSHOT)
+    ids = tok.encode_chat([{"role": "user", "content": PROMPT}])
+    other = tok.encode_chat([{"role": "user", "content": "Name three rivers in France, and a town on each."}])
+    slots = 3
+    built = build_decoder(stages, MAX_SEQ, moe_service, slots=slots, sampling=True)
+    dec = built.dec
+    try:
+        if len(set(built.stage_ranks)) > 1:
+            pytest.skip("one rank: the others would have to post as many steps")
+
+        def reply(prompt, slot, sampling=None) -> list[int]:
+            for at in range(0, len(prompt), dec.per_step):
+                chunk = prompt[at : at + dec.per_step]
+                end = at + len(chunk)
+                last = end == len(prompt)
+                following = None if last else prompt[end]
+                draw = sampling if last else None
+                dec.submit(chunk, at, forced=len(chunk) - 1, following=following, slot=slot, sampling=draw)
+                got = dec.poll()
+            out, pos = list(got.tokens), len(prompt) + len(got.tokens) - 1
+            t0, n0 = time.perf_counter(), len(out)
+            while len(out) < MAX_NEW + 1:
+                dec.submit([out[-1], *got.drafts], pos, slot=slot, sampling=sampling)
+                got = dec.poll()
+                out += got.tokens
+                pos += len(got.tokens)
+            rate = (len(out) - n0) / (time.perf_counter() - t0)
+            logger.info(f"slot {slot}, {'sampled' if sampling else 'greedy'}, host loop: {rate:.2f} tok/s")
+            return out[: MAX_NEW + 1]
+
+        first = dec.prefill(ids)
+        t0 = time.perf_counter()
+        want = [first] + dec.generate(MAX_NEW, ahead=AHEAD)
+        logger.info(f"device loop, {AHEAD} steps ahead: {MAX_NEW / (time.perf_counter() - t0):.2f} tok/s")
+        dec.drain()
+        assert reply(ids, 0) == want
+        elsewhere = reply(other, 1)
+        assert reply(ids, slots - 1) == want
+        assert reply(other, 1) == elsewhere
+
+        warm = lambda seed: SamplingParams(temperature=1.0, top_p=0.95, seed=seed)
+        drawn = reply(ids, 0, warm(1))
+        logger.info(f"SAMPLED: {tok.decode(drawn)!r}")
+        assert reply(ids, 2, warm(1)) == drawn
+        assert reply(ids, 0, warm(2)) != drawn
+        assert reply(ids, 0) == want
+    finally:
+        dec.release()
+        if moe_service is not None:
+            moe_service.stop()
+        if len(set(built.stage_ranks)) > 1:
+            ttnn.distributed_context_barrier()
+
+
 def _rank() -> int:
     return int(ttnn.distributed_context_get_rank()) if ttnn.distributed_context_is_initialized() else 0
 
@@ -208,9 +276,12 @@ def make_moe_service(galaxy, column_stages):
     return pm.MoEService(moe_mesh, slots, _layer_set(PMOE_LAYERS), rows=BLOCK or (2 if VERIFY else 1)), slots
 
 
-def build_decoder(stages, max_seq: int = MAX_SEQ, moe_service=None) -> SimpleNamespace:
+def build_decoder(
+    stages, max_seq: int = MAX_SEQ, moe_service=None, slots: int = 1, sampling: bool = False
+) -> SimpleNamespace:
     """Builds this rank's pipeline stages on ``stages`` (its mesh's TP stage submeshes) and the traced decoder over
-    them, as the ``GLM53_*`` settings above say (the demo's model; ``demo/server.py`` serves the same one). Returns
+    them, as the ``GLM53_*`` settings above say (the demo's model; ``demo/server.py`` serves the same one, with
+    ``slots`` conversations of ``max_seq`` rows in its caches and ``sampling`` on the stage with the LM head). Returns
     ``dec`` (:class:`GLM53TracedDecoder`), ``cfg``, ``split`` (the model stages' layers), ``n_stages``,
     ``stage_ranks`` and ``is_last`` (whether this rank drives the last stage)."""
     from models.experimental.glm53.reference.checkpoint import shard_headers
@@ -251,6 +322,7 @@ def build_decoder(stages, max_seq: int = MAX_SEQ, moe_service=None) -> SimpleNam
                     max_seq=max_seq,
                     verify=VERIFY,
                     moe_service=moe_service,
+                    slots=slots,
                 )
             )
         else:
@@ -275,6 +347,8 @@ def build_decoder(stages, max_seq: int = MAX_SEQ, moe_service=None) -> SimpleNam
                     drafter=last and bool(DRAFTER) and not DRAFTER_STAGE,
                     drafter_next=last and DRAFTER_STAGE,
                     moe_service=moe_service,
+                    slots=slots,
+                    sampling=sampling,
                 )
             )
         used = ttnn.get_memory_view(stages[k], ttnn.BufferType.DRAM).total_bytes_allocated_per_bank * 12 / 1e9
@@ -291,7 +365,8 @@ def build_decoder(stages, max_seq: int = MAX_SEQ, moe_service=None) -> SimpleNam
         moe_service.launch(cfg, lambda i: LayerSource(i, SNAPSHOT, headers), PP_CACHE)
 
     t0 = time.perf_counter()
-    dec = GLM53TracedDecoder(pipe, max_seq, stage_ranks if len(set(stage_ranks)) > 1 else None)
+    ranks = stage_ranks if len(set(stage_ranks)) > 1 else None
+    dec = GLM53TracedDecoder(pipe, max_seq, ranks, slots=slots, sampling=sampling)
     logger.info(f"warm-up + trace capture: {time.perf_counter() - t0:.1f} s")
     return SimpleNamespace(dec=dec, cfg=cfg, split=split, n_stages=n_stages, stage_ranks=stage_ranks, is_last=is_last)
 

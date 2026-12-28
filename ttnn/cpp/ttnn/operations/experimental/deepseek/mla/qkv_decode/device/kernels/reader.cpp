@@ -94,6 +94,10 @@ struct MqaRows {
     uint32_t r = 0;
     uint32_t issued = 0, pushed = 0;  // chunks
 
+    // the cache row holding key (a position of the conversation)
+    FORCE_INLINE uint32_t cache_row(uint32_t key) const {
+        return table[key / kBlockRows] * kBlockRows + key % kBlockRows;
+    }
     FORCE_INLINE uint32_t num_chunks() const {
         constexpr uint32_t stride = kSBlocks * kChunkRows;
         return more() ? (picks[0] - first + stride - 1) / stride : 0;  // before the first next()
@@ -113,7 +117,7 @@ struct MqaRows {
         const uint32_t i = first + r;
         const uint32_t key = picks[kHeaderWords + i];
         noc_async_read_set_trid(issued % kIds + 1);
-        noc_async_read(cache.get_noc_addr(table[key / kBlockRows] * kBlockRows + key % kBlockRows), dst, kRowBytes);
+        noc_async_read(cache.get_noc_addr(cache_row(key)), dst, kRowBytes);
         noc_async_read_set_trid(kOwnId);
         dst += kRowBytes;
         if (++r < kChunkRows && i + 1 == picks[0]) {
@@ -676,19 +680,22 @@ void kernel_main() {
                 waited = true;
             }
             const uint32_t pos = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(fresh + kv_t * kRowTileBytes);
+            // the picks are positions and pos a cache row: compared as cache rows
             const uint32_t key = mqa_picks[MqaRows<decltype(cache)>::kHeaderWords + r];
-            if (key < pos || key >= pos + tokens) {
+            const uint32_t cache_row = mqa.cache_row(key);
+            if (cache_row < pos || cache_row >= pos + tokens) {
                 continue;
             }
             constexpr uint32_t kHalf = 32, kFaceBytes = 16 * kHalf;
             const uint32_t tile_bytes = get_tile_size(CB_MQA_TILES);
             // the consecutive ones in the same face at once
-            while (r + n < count && (r + n) % 16 > 0 && key + n < pos + tokens &&
+            while (r + n < count && (r + n) % 16 > 0 && cache_row + n < pos + tokens &&
+                   (key + n) % MqaRows<decltype(cache)>::kBlockRows > 0 &&
                    mqa_picks[MqaRows<decltype(cache)>::kHeaderWords + r + n] == key + n) {
                 ++n;
             }
             const uint32_t row = r / kChunkRows / kSBlocks * kChunkRows + r % kChunkRows;  // among this core's
-            uint32_t from = fresh + (key - pos) * kHalf;
+            uint32_t from = fresh + (cache_row - pos) * kHalf;
             uint32_t to = get_write_ptr(CB_MQA_TILES) + row / 32 * kv_t * tile_bytes + row % 32 / 16 * 2 * kFaceBytes +
                           row % 16 * kHalf;
             noc_async_read_one_packet_set_state(get_noc_addr(from), n * kHalf);
