@@ -150,3 +150,34 @@ class TestCompPccLowPrecisionConstantTensor:
         assert not passing
         passing, _ = comp_pcc(torch.tensor([0.123456]), torch.tensor([0.1234565]), pcc=0.999)
         assert passing
+
+
+class TestCompPccTinyValues:
+    """The products of tiny values must not underflow and turn the PCC into inf (#70818)."""
+
+    # 9e-39 is subnormal in float32; the square of 1e-21 is.
+    @pytest.mark.parametrize("scale", [9e-39, 1e-21])
+    @pytest.mark.parametrize("tiny_golden", [False, True])
+    def test_unrelated_tiny_tensor_fails(self, scale, tiny_golden):
+        big = torch.rand(32, 32, generator=torch.Generator().manual_seed(0)) * 20 + 0.6
+        tiny = torch.rand(32, 32, generator=torch.Generator().manual_seed(1)) * scale
+        golden, calculated = (tiny, big) if tiny_golden else (big, tiny)
+        expected = torch.corrcoef(torch.stack([golden.flatten(), calculated.flatten()]).double())[0, 1].item()
+
+        passing, pcc_val = comp_pcc(golden, calculated, pcc=0.99)
+        assert not passing, f"Expected failure but got passing=True, pcc={pcc_val}"
+        assert pcc_val == pytest.approx(expected, abs=1e-6)
+
+    @pytest.mark.parametrize("scale", [9e-39, 1e-21])
+    def test_same_tiny_data_passes(self, scale):
+        golden = torch.rand(32, 32, generator=torch.Generator().manual_seed(0))
+        passing, pcc_val = comp_pcc(golden, golden * scale, pcc=0.99)
+        assert passing, f"Expected pass but got passing=False, pcc={pcc_val}"
+        assert pcc_val == pytest.approx(1.0, abs=1e-6)
+
+    def test_proportional_smallest_subnormals_pass(self):
+        """The mean of these values isn't representable in float32, so centering must be done in float64."""
+        golden = torch.tensor([1.0, 1.0, 1.0, 2.0])
+        passing, pcc_val = comp_pcc(golden, golden * 2**-149, pcc=0.99)
+        assert passing, f"Expected pass but got passing=False, pcc={pcc_val}"
+        assert pcc_val == pytest.approx(1.0, abs=1e-6)
