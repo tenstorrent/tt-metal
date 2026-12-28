@@ -67,6 +67,9 @@ def test_whole_padding_tiles(device, op, logical_shape, padded_shape):
     assert_equal(expected, result)
 
 
+@pytest.mark.skipif(
+    is_quasar(), reason="Quasar gather takes only the last dim, and no unsigned index with partial tiles"
+)
 @pytest.mark.parametrize("dim", [-1, -2, -3])
 @pytest.mark.parametrize("dtype, index_dtype", [(ttnn.bfloat16, ttnn.uint16), (ttnn.float32, ttnn.uint32)], ids=str)
 @pytest.mark.parametrize("padded", ["input", "index", "both", "output", "all"])
@@ -93,6 +96,46 @@ def test_gather(device, padded, dtype, index_dtype, dim):
         if output is not None:
             assert_equal(expected, ttnn.to_torch(output))
             assert list(output.padded_shape) == padded_shape
+
+
+@pytest.mark.skipif(
+    is_quasar(), reason="Quasar gather takes only the last dim, and no unsigned index with partial tiles"
+)
+def test_gather_rank_one_padded_output(device):
+    torch.manual_seed(0)
+    x = torch.randint(0, 1000, [96], dtype=torch.int32)
+    index = torch.randint(0, 96, [96], dtype=torch.int32)
+    tt_x = ttnn.from_torch(x, dtype=ttnn.uint16, layout=ttnn.TILE_LAYOUT, device=device)
+    tt_index = ttnn.from_torch(index, dtype=ttnn.uint16, layout=ttnn.TILE_LAYOUT, device=device)
+    zeros = ttnn.from_torch(torch.zeros_like(x), dtype=ttnn.uint16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    output = ttnn.tilize_with_val_padding(zeros, ttnn.Shape([32, 128]), 7)
+    assert list(output.shape) == [96] and list(output.padded_shape) == [32, 128]
+    ttnn.gather(tt_x, 0, index=tt_index, out=output)
+    assert_equal(torch.gather(x, 0, index.long()), ttnn.to_torch(output).int())
+    # The padding tile is written as well.
+    assert (ttnn.from_device(output).to_torch_with_padded_shape()[..., 96:] == 0).all()
+
+
+@pytest.mark.skipif(
+    is_quasar(), reason="Quasar gather takes only the last dim, and no unsigned index with partial tiles"
+)
+def test_gather_sub_core_grids(device, expect_error):
+    """Padded operands are rebuilt on the given cores; a padded output needs a copy on the whole grid, so it is
+    rejected."""
+    cores = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(1, 1), ttnn.CoreCoord(2, 2))})
+    torch.manual_seed(0)
+    x = torch.randn([1, 1, 64, 96]).bfloat16()
+    index = torch.randint(0, 96, [1, 1, 64, 96], dtype=torch.int32)
+
+    def padded(t, dtype):
+        row_major = ttnn.from_torch(t, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+        return ttnn.tilize_with_val_padding(row_major, ttnn.Shape([1, 1, 64, 128]), _PAD_VALUE)
+
+    tt_x, tt_index = padded(x, ttnn.bfloat16), padded(index, ttnn.uint16)
+    result = ttnn.gather(tt_x, -1, index=tt_index, sub_core_grids=cores)
+    assert_equal(torch.gather(x, -1, index.long()), ttnn.to_torch(result))
+    with expect_error(RuntimeError, "sub_core_grids is not supported with an output that has whole padding tiles"):
+        ttnn.gather(tt_x, -1, index=tt_index, out=padded(torch.zeros_like(x), ttnn.bfloat16), sub_core_grids=cores)
 
 
 # Padding tiles that all come after the data tiles in page order: extra tile rows of a single batch, extra entries in
