@@ -5,6 +5,7 @@
 import torch
 import pytest
 import ttnn
+from tests.ttnn.utils_for_testing import assert_with_ulp
 from tests.ttnn.nightly.unit_tests.operations.eltwise.backward.utility_funcs import (
     data_gen_with_range,
     compare_pcc,
@@ -247,6 +248,25 @@ def test_bw_unary_pow_edge_case_exponents(device, input_shapes, exponent, high1,
 
     status = compare_pcc(output_tensor, golden_tensor, pcc=0.99)
     assert status
+
+
+@pytest.mark.parametrize("input_shapes", ((torch.Size([1, 1, 32, 32])),))
+@pytest.mark.parametrize("torch_dtype, ttnn_dtype", [(torch.bfloat16, ttnn.bfloat16), (torch.float32, ttnn.float32)])
+@pytest.mark.parametrize("exponent", [1e-7, 1e-6, 2e-6])
+def test_bw_pow_small_exp(input_shapes, torch_dtype, ttnn_dtype, exponent, device):
+    torch.manual_seed(0)
+    in_data = torch.rand(input_shapes, dtype=torch_dtype, requires_grad=True) * 9.9 + 0.1
+    grad_data = torch.rand(input_shapes, dtype=torch_dtype) + 0.5
+    input_tensor = ttnn.from_torch(in_data, dtype=ttnn_dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    grad_tensor = ttnn.from_torch(grad_data, dtype=ttnn_dtype, layout=ttnn.TILE_LAYOUT, device=device)
+
+    golden_fn = ttnn.get_golden_function(ttnn.pow_bw)
+    golden_tensor = golden_fn(grad_data, in_data, exponent)
+
+    actual = ttnn.to_torch(ttnn.pow_bw(grad_tensor, input_tensor, exponent)[0])
+
+    assert torch.all(actual != 0.0), "a nonzero exponent must not give a zero gradient"
+    assert_with_ulp(expected_result=golden_tensor[0], actual_result=actual, ulp_threshold=3)
 
 
 @pytest.mark.parametrize("input_shapes", ((torch.Size([1, 1, 32, 32])),))
