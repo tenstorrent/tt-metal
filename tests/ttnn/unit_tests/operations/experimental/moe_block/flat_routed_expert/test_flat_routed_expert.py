@@ -150,7 +150,7 @@ def test_relu2_softcap_activation(device, bf16):
     up = torch.zeros((hidden, intermediate), dtype=torch.bfloat16)
     up[:, :hidden].fill_diagonal_(1)
     pair = up, up.T.contiguous()
-    layout = dict(relu2_softcap=True, split_down_k=not bf16, x_bf16=bf16, h_bf16=bf16)
+    layout = dict(split_down_k=not bf16, x_bf16=bf16, h_bf16=bf16)
     op = weights_py.FlatRoutedExpert(
         device,
         [[pair] * 32],

@@ -69,7 +69,8 @@ inline void calculate_relu2_softcap(const uint src_tile, const uint /*unused*/, 
     constexpr uint tile_rows = 32;
     for (int row = 0; row < ITERATIONS; ++row) {
         const sfpi::vFloat up = sfpi::dst_reg[src_tile * tile_rows];
-        const sfpi::vFloat capped = _sfpu_softcap_(sfpi::max(up, 0.0f), 16.0f, 1.0f / 16.0f);
+        constexpr float limit = ExpertActivationConstants::limit;
+        const sfpi::vFloat capped = _sfpu_softcap_(sfpi::max(up, 0.0f), limit, 1.0f / limit);
         sfpi::vFloat result = capped * capped;
         if constexpr (!is_fp32_dest_acc_en) {
             result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);

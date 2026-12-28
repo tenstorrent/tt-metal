@@ -56,10 +56,10 @@ def mesh(request):
     ttnn.close_mesh_device(m)
 
 
-def _lay(mesh, h=H, i=I, experts=E, total=NG, chunk=CHUNK, **options):
+def _lay(mesh, h=H, i=I, experts=E, total=NG, chunk=CHUNK, activation=0, **options):
     layout = moe_block_utils.FlatLayoutOptions(**options)
     return moe_block_utils.flat_routed_expert_plan(
-        mesh, h, i, experts, total, chunk, weights_bf8=False, pin=1, layout=layout
+        mesh, h, i, experts, total, chunk, weights_bf8=False, pin=1, layout=layout, activation=activation
     ).as_dict()
 
 

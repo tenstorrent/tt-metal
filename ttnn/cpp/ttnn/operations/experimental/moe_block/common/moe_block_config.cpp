@@ -18,7 +18,9 @@ constexpr uint32_t TILE = 32;
 
 void ExpertActivation::check() const {
     if (kind == ExpertActivationKind::Relu2Softcap) {
-        TT_FATAL(limit == 16.0f, "moe_block: softcapped ReLU squared requires limit 16");
+        TT_FATAL(
+            limit && std::isfinite(*limit) && *limit > 0,
+            "moe_block: softcapped ReLU squared needs a finite positive limit");
     }
     if (kind == ExpertActivationKind::ClampedSilu || kind == ExpertActivationKind::SwigluOai) {
         TT_FATAL(limit.has_value() && *limit > 0, "moe_block: this expert activation needs a positive limit");
@@ -124,7 +126,7 @@ std::vector<std::pair<std::string, uint32_t>> expert_activation_constant_args(co
         {moe_block_expert_activation_names::kAlphaBits, bits(activation.alpha, defaults.alpha, 1.702f)}};
 }
 
-uint32_t routed_activation_code(const ExpertActivation& act) {
+ExpertActivation checked_routed_activation(const ExpertActivation& act) {
     act.check();
     auto is = [](const std::optional<float>& v, float want) {
         return v.has_value() && std::fabs(*v - want) <= 1e-6f * want;
@@ -153,7 +155,7 @@ uint32_t routed_activation_code(const ExpertActivation& act) {
                 act.limit.value_or(0.0f));
             break;
     }
-    return expert_activation_code(act.kind);
+    return act;
 }
 
 uint32_t MoEBlockConfig::snap_step_bits() const { return moe_block::snap_step_bits(combine_snap); }
