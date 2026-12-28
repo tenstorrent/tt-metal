@@ -7,6 +7,7 @@
 #include "fill_pad_device_operation_types.hpp"
 #include "ttnn/device_operation.hpp"
 #include "ttnn/metal_v2_artifacts.hpp"
+#include <tt-metalium/data_formats/bfloat16.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <array>
 #include <bit>
@@ -39,9 +40,8 @@ inline std::uint32_t pack_fill_value(T fill_value) {
 
 // Dtype-directed wrapper used by both program factories. Chooses the native
 // fill type per dtype and packs it.
-// Float DataTypes (FLOAT32, BFLOAT16) keep the full float32 bit pattern — the
-// compute kernel reconstructs it via fill_tile_bitcast and the downstream
-// packer handles the bf16 narrowing.
+// Float DataTypes are passed as a float32 bit pattern for fill_tile_bitcast. A 16-bit Dest keeps
+// only its top 16 bits, so a BFLOAT16 value is rounded to bfloat16 first.
 inline std::uint32_t pack_fill_value_for_dtype(ttnn::DataType dtype, const ttnn::PadValue& pad_value) {
     // PadValue's uint32_t arm carries an integer value / raw 32-bit pattern (e.g. reduce's int32 pad
     // sentinels, which are not float-representable); the float arm carries a numeric float value (the
@@ -53,15 +53,15 @@ inline std::uint32_t pack_fill_value_for_dtype(ttnn::DataType dtype, const ttnn:
             case ttnn::DataType::INT32:
             case ttnn::DataType::UINT32: return fill_value;
             case ttnn::DataType::UINT16: return pack_fill_value(static_cast<std::uint16_t>(fill_value));
-            case ttnn::DataType::BFLOAT16:
+            case ttnn::DataType::BFLOAT16: return pack_fill_value(static_cast<float>(bfloat16(fill_value)));
             case ttnn::DataType::FLOAT32: return pack_fill_value(static_cast<float>(fill_value));
             default: TT_THROW("fill_pad: unsupported dtype"); return 0u;
         }
     }
     const float fill_value = std::get<float>(pad_value);
     switch (dtype) {
-        case ttnn::DataType::FLOAT32:
-        case ttnn::DataType::BFLOAT16: return pack_fill_value(fill_value);
+        case ttnn::DataType::FLOAT32: return pack_fill_value(fill_value);
+        case ttnn::DataType::BFLOAT16: return pack_fill_value(static_cast<float>(bfloat16(fill_value)));
         case ttnn::DataType::UINT16: return pack_fill_value(static_cast<std::uint16_t>(fill_value));
         case ttnn::DataType::UINT32: return pack_fill_value(static_cast<std::uint32_t>(fill_value));
         case ttnn::DataType::INT32: return pack_fill_value(static_cast<std::int32_t>(fill_value));
