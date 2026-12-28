@@ -20,7 +20,7 @@ Take note of the example\'s use of \"subblocks\" above. Recall that until now, w
 A key optimization here in [matmul_multicore_reuse] is the introduction of an intermediate subdivision of blocks, called subblocks. Below are some optimal subblock layouts already provided for you in the header, which run efficiently on our hardware.
 
 ``` cpp
-constexpr std::array<std::tuple<uint32_t, uint32_t, 20SUBBLOCK_HW_CHOICES = {{
+constexpr std::array<std::tuple<uint32_t, uint32_t>, 20> SUBBLOCK_HW_CHOICES = {{
     {4, 2}, {2, 4}, {8, 1}, {1, 8},
     {7, 1}, {1, 7},
     {3, 2}, {2, 3}, {6, 1}, {1, 6},
@@ -40,7 +40,7 @@ This buffer acts as a temporary storage for the intermediate results of matrix m
 ``` cpp
 uint32_t output_cb_index = CBIndex::c_16;
 uint32_t interm0_cb_index = 24; // Index for the intermediate circular buffer
-std::map<uint8_t, tt::DataFormatoutput_cb_data_format_spec {
+std::map<uint8_t, tt::DataFormat> output_cb_data_format_spec {
     {output_cb_index, cb_data_format}, // Output buffer configuration
     {interm0_cb_index, cb_data_format} // Intermediate buffer configuration
 };
