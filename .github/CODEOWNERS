@@ -11,6 +11,7 @@ setup.py @tenstorrent/metalium-developers-infra @FConstantinos @aliaksei-sala
 .github/actions/sweep-run-analysis/ @stevendae @tenstorrent/metalium-developers-infra
 .github/bug_checker/ @stevendae @cmaryanTT
 .github/copilot-instructions.md @tenstorrent/metalium-developers-infra
+# Intentionally ownerless: overrides the .github/ rule so deprecation entries need no code-owner review (#52848).
 .github/deprecations.json
 .github/instructions/build-system.instructions.md @tenstorrent/metalium-developers-infra
 .github/instructions/ci-cd.instructions.md @tenstorrent/metalium-developers-infra
