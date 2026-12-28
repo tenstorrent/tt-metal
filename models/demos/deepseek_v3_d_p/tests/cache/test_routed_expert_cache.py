@@ -6,7 +6,7 @@ import json
 import pytest
 
 import ttnn
-from models.demos.deepseek_v3_d_p.tests.prefill_cases import get_case
+from models.demos.deepseek_v3_d_p.tests.prefill_cases import TWO_STAGE_MODELS, get_case
 from models.demos.deepseek_v3_d_p.tt.moe.tt_routed_expert import TtRoutedExpert
 from models.demos.deepseek_v3_d_p.utils.fast_cache_checker import report_and_clear
 
@@ -68,7 +68,7 @@ def test_routed_expert_check_cache_complete_is_dtype_aware(tmp_path):
     ), "a missing projection at the requested dtype must read as incomplete"
 
 
-@pytest.mark.parametrize("name", ["mistral_large_4", "mistral_5_flash"])
+@pytest.mark.parametrize("name", TWO_STAGE_MODELS)
 def test_checkpoint_cache_identity(tmp_path, name, expect_error):
     """A partial build may be resumed only by the checkpoint and device that started it."""
     case = get_case(name)

@@ -9,6 +9,9 @@ from importlib import import_module
 from pathlib import Path
 
 
+TWO_STAGE_MODELS = ("mistral_large_4", "mistral_5_flash")
+
+
 def get_case(name):
     return import_module(f"{__name__}.{name}")
 
@@ -29,12 +32,14 @@ class StageProfile:
     gate: str
     widths: tuple[int, ...] = (1,)
 
-    def env(self, width=1):
+    def manifest(self, width=1):
         if width not in self.widths:
             raise ValueError(f"{self.name} has no F{width} manifest")
         suffix = "_packed" if width > 1 else ""
-        path = Path(__file__).resolve().parents[2] / "tt/runners/manifests" / f"{self.name}_4x4{suffix}.json"
-        return json.loads(path.read_text(encoding="utf-8"))["env"]
+        return Path(__file__).resolve().parents[2] / "tt/runners/manifests" / f"{self.name}_4x4{suffix}.json"
+
+    def env(self, width=1):
+        return json.loads(self.manifest(width).read_text(encoding="utf-8"))["env"]
 
     def params(self, rank, width=1, **overrides):
         from models.demos.common.prefill.adapter import PrefillRunParams
@@ -64,3 +69,7 @@ class StageProfile:
             ),
             **overrides,
         )
+
+
+def stage_widths():
+    return [(name, width) for name in TWO_STAGE_MODELS for width in get_case(name).STAGE.widths]

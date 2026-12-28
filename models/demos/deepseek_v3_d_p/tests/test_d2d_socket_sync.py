@@ -16,13 +16,19 @@ uint32 is a V0 wire-format stand-in for the real bf16 activation.
 """
 
 import gc
+import os
 
 import pytest
 import torch
 
 import ttnn
 from models.common.utility_functions import is_blackhole
-from models.demos.deepseek_v3_d_p.tests.fabric_profiles import fabric2d_device_params, torus_xy_device_params
+from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
+    fabric2d_device_params,
+    model_fabric_payload,
+    torus_xy_device_params,
+)
+from models.demos.deepseek_v3_d_p.tests.prefill_cases import TWO_STAGE_MODELS, get_case
 
 _TOKENS_PER_ROW = 640  # tokens of the chunk carried per mesh row (the realistic knob)
 _HIDDEN = 7168  # DeepSeek-V3 / Kimi-K2 hidden size, sharded across the mesh columns
@@ -669,3 +675,89 @@ def test_d2d_packed_metadata(mesh_device, device_params, expect_error):
         del receiver
         del sender
         gc.collect()
+
+
+@pytest.mark.skipif(
+    os.getenv("PREFILL_MODEL") not in TWO_STAGE_MODELS or not os.getenv("PREFILL_MANIFEST"),
+    reason="Launch both 4x4 ranks with run_4x4_stage_tests.sh --both and a registered stage manifest",
+)
+def test_d2d_stage_handoff():
+    """Check the actual rank binding, pipeline endpoints and transfer credits under the selected manifest."""
+    from models.demos.common.prefill.packed_activations import live_chunks
+    from models.demos.common.prefill.prefill_chunk import EMPTY_CHUNK, PrefillChunk, forward_metadata_words
+    from models.demos.common.prefill.runners import prefill_runner as runner
+    from models.demos.common.prefill.runners.runner_utils import open_mesh_device
+    from models.demos.common.prefill.runners.stage_layout import StageLayout
+
+    spec = get_case(runner.ADAPTER.name).STAGE
+    assert runner.FORWARD_CHUNKS in spec.widths
+    assert runner.NUM_LAYERS == sum(spec.layers)
+    hidden = runner.MODEL_CFG.EMB_SIZE
+    if not ttnn.distributed_context_is_initialized():
+        ttnn.init_distributed_context()
+    assert int(ttnn.distributed_context_get_size()) == 2
+    rank = int(ttnn.distributed_context_get_rank())
+    width = runner.FORWARD_CHUNKS
+    rows = 2560 * width
+    assert runner.MAX_SEQ_LEN == 1064960
+    assert runner.ADAPTER.fabric_payload_size() == spec.payload and runner._L1_SMALL_SIZE == spec.small_l1
+    assert runner._FABRIC_PAYLOAD_SIZE == model_fabric_payload(spec.name)
+    mesh = open_mesh_device((4, 4), runner._FABRIC_PAYLOAD_SIZE, runner._L1_SMALL_SIZE)
+    try:
+        planes = runner.ADAPTER.pipeline_activation_planes(spec.layers[0])
+        assert planes == spec.planes
+        incoming, outgoing = runner.build_d2d_pipeline_endpoints(
+            mesh, StageLayout.single_host(2), rank, rows, hidden, planes, planes
+        )
+        inbound = runner.D2DBoundary(incoming)
+        outbound = runner.D2DBoundary(outgoing)
+        # Reuse credits and staging buffers with different metadata and bytes on every transfer.
+        slot = min(spec.slots - 1, 15)
+        batches = (
+            [PrefillChunk(slot, 0, 2560) for slot in (1, 2, 3, 4)],
+            [PrefillChunk(slot, 672, 3232), PrefillChunk(slot, 3232, 3297), PrefillChunk(0, 0, 123), EMPTY_CHUNK],
+            [PrefillChunk(0, 1048575, 1048576), EMPTY_CHUNK, EMPTY_CHUNK, EMPTY_CHUNK],
+        )
+        gen = torch.Generator().manual_seed(317)
+        for index, batch in enumerate(batches):
+            meta = runner._meta_from_words(forward_metadata_words(batch[:width], width))
+            sent = torch.randint(-127, 128, (1, planes, rows, hidden), dtype=torch.int8, generator=gen).bfloat16()
+            ttnn.distributed_context_barrier()
+            runner._lease_grant_receive(inbound)
+            if rank == 0:
+                x = ttnn.from_torch(
+                    sent,
+                    mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=(4, 4), dims=(2, 3)),
+                    layout=ttnn.TILE_LAYOUT,
+                    device=mesh,
+                    dtype=ttnn.bfloat16,
+                )
+                runner._d2d_send(outgoing, x, rank, meta)
+                outgoing.release_fabric_links()
+            else:
+                activation, extras, received = runner._d2d_recv(incoming, runner.SocketBuffers(None))
+            runner._lease_reclaim(inbound, outbound)
+            ttnn.synchronize_device(mesh)
+            valid = True
+            if rank == 1:
+                result = ttnn.to_torch(
+                    activation, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh, mesh_shape=(4, 4), dims=(2, 3))
+                )
+                # As in test_d2d_packed_plane_prefix, a shorter pack leaves
+                # the previous tail of each SP shard and plane untouched.
+                live = live_chunks(meta["chunks"])
+                if live == width:
+                    expected = sent
+                else:
+                    expected.view(planes, 4, width, -1)[:, :, :live] = sent.view(planes, 4, width, -1)[:, :, :live]
+                valid = not extras and received == meta and torch.equal(result, expected)
+            # Both ranks must leave the loop on a failed comparison before another receive is granted.
+            assert all(ttnn.distributed_context_allgather_int(int(valid))), f"Transfer {index} mismatch"
+            if rank == 1:
+                print(f"{spec.name} D2D {live} live of {width} chunks exact transfer={index}")
+    finally:
+        ttnn.distributed_context_barrier()
+        # Each D2D service enqueues its shutdown while the mesh queues are live.
+        inbound = outbound = incoming = outgoing = None
+        ttnn.close_mesh_device(mesh)
+        ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)

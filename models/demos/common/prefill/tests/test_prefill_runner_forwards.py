@@ -9,6 +9,7 @@ from contextlib import nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
@@ -28,6 +29,7 @@ from models.demos.common.prefill.runners import prefill_runner as runner
 from models.demos.common.prefill.runners.layer_completion_ring_reader import LayerCompletionRingReader
 from models.demos.common.prefill.runners.stage_layout import StageLayout
 from models.demos.common.prefill.tests.producer_inputs import mixed_continuation
+from models.demos.deepseek_v3_d_p.tests.prefill_cases import TWO_STAGE_MODELS, get_case
 
 C, SP, F = 1024, 8, 4
 
@@ -990,3 +992,29 @@ def test_media_needs_the_first_stage_on_one_host(monkeypatch, expect_error):
         runner._check_media_first_stage_hosts(StageLayout((2, 1)))
     monkeypatch.setattr(runner, "MEDIA_MAX_REFS", 0)
     runner._check_media_first_stage_hosts(StageLayout((2, 1)))
+
+
+@pytest.mark.parametrize(
+    "model,field", [(name, field) for name in TWO_STAGE_MODELS for field in (None, *get_case(name).OUTPUT_FIELDS)]
+)
+def test_worker_output(model, field, monkeypatch, capsys, expect_error):
+    """The adapter must fail the worker and report the same CI verdict on each bad output."""
+    from models.demos.common.prefill.adapter import get_adapter
+    from models.demos.deepseek_v3_d_p.tt.runners import output_check
+
+    state, slots, extents, verify = get_case(model).worker_probe(monkeypatch, field)
+    error = expect_error(RuntimeError, "are not finite") if field else nullcontext()
+    with np.errstate(over="ignore"), error:
+        get_adapter(model).check_output_finite(
+            1,
+            state,
+            SimpleNamespace(shape=(4, 4)),
+            cache_num_users=slots,
+            slot_extents=extents,
+            chunk_size=2560,
+            sp_axis=0,
+            tp_axis=1,
+        )
+    out = capsys.readouterr().out
+    assert f"[pp rank 1] {output_check.VERDICT} {'FAIL' if field else 'ok'}" in out
+    verify(out)

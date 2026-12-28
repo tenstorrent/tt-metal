@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from models.demos.common.prefill.adapter import ADAPTER_PATHS, get_adapter, selected_adapter, validate_manifest_model
+from models.demos.deepseek_v3_d_p.tests.prefill_cases import TWO_STAGE_MODELS
 
 SUPPORTED = {
     "glm_5_3",
@@ -27,7 +28,7 @@ SUPPORTED = {
 DEMOS = Path(__file__).resolve().parents[3]
 
 
-@pytest.mark.parametrize("model", ["mistral_large_4", "mistral_5_flash"])
+@pytest.mark.parametrize("model", TWO_STAGE_MODELS)
 def test_two_stage_profile(model, monkeypatch, expect_error):
     """Drive both ranks through the real manifest, binding and runtime configuration without weights."""
     import ttnn

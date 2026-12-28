@@ -69,7 +69,7 @@ planes and their metadata, including packed continuations and the last valid pos
 ```bash
 for suffix in '' _packed; do
     bash "$launcher" --both "$pkg/tt/runners/manifests/mistral_5_flash_4x4$suffix.json" -- \
-        python -m pytest "$pkg/tests/mistral_5_flash/pipeline/test_seam.py" -sxq
+        python -m pytest "$pkg/tests/test_d2d_socket_sync.py::test_d2d_stage_handoff" -sxq
 done
 ```
 

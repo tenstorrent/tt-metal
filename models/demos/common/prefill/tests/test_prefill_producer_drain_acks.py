@@ -6,12 +6,15 @@ producer drains the layer-completion channel and fails unless one ack per layer 
 still sending the SHUTDOWN sentinel; without it and without PCC it is a pure token feeder that never touches the
 channel."""
 
+import math
 import types
 from unittest import mock
 
 import pytest
 
 from models.demos.common.prefill.runners import prefill_producer as producer
+from models.demos.common.prefill.tests.producer_inputs import CHUNK, boundary_lengths, check_boundary_completions
+from models.demos.deepseek_v3_d_p.tests.prefill_cases import TWO_STAGE_MODELS, get_case
 
 CHUNKS = 4
 LAYERS = 3
@@ -117,3 +120,33 @@ def test_feeder_without_drain_acks_never_touches_the_channel(run_main):
     rc, connected, pushes = run_main(drain_acks=False, received=0)
     assert (rc, connected) == (0, False)
     assert len(pushes) == 1
+
+
+@pytest.mark.parametrize("name", TWO_STAGE_MODELS)
+def test_stage_completion_order(name, expect_error):
+    from models.demos.common.prefill.runners.layer_completion_ring_reader import Completion
+
+    spec = get_case(name).STAGE
+    lengths = boundary_lengths(spec.slots)
+    layers = sum(spec.layers)
+    chunks = sum(math.ceil(n / CHUNK) for n in lengths)
+    records = [
+        Completion(slot, start, min(n, start + CHUNK), layer, layer + 1, 0)
+        for slot, n in enumerate(lengths)
+        for start in range(0, n, CHUNK)
+        for layer in range(layers)
+    ]
+    assert len(records) == chunks * layers
+    assert check_boundary_completions(records, lengths, layers) == chunks
+    assert check_boundary_completions(sorted(records, key=lambda r: r.layer_start), lengths, layers) == chunks
+    for bad in (
+        records[:-1],
+        records[:-1] + [records[-2]],
+        records + [records[-1]._replace(slot_id=spec.slots)],
+        [records[0]._replace(layer_end=2)] + records[1:],
+        [records[0]._replace(pos_end=2)] + records[1:],
+        [records[1], records[0]] + records[2:],
+        records[: -2 * layers] + records[-layers:] + records[-2 * layers : -layers],
+    ):
+        with expect_error(ValueError, "boundary completion"):
+            check_boundary_completions(bad, lengths, layers)
