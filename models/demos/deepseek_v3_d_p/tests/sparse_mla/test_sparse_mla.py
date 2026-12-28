@@ -549,6 +549,7 @@ def run_sparse_mla_chunked_case(
         layer_num=1,
         sparse_kv_cache_format=cache_format,
     )
+    assert (mla_tt._sparse_mla_overlap is not None) == (mesh_shape[sp_axis] > 1), "top-k must overlap the KV gather"
     rope = RotarySetup(config, mesh_device, sp_axis=sp_axis, is_balanced=False)
     rope_tensors = rope.get_rope_tensors_indexed(seq_len, chunk)
 

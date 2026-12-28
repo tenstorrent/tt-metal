@@ -153,6 +153,12 @@
           models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_cache.py::test_index_key_basis_follows_the_model_config \
           models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_cache.py::test_chunked_reference_cache \
           models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_cache.py::test_indexer_precision_rejects_bf16_compute_with_bfp_keys \
+          models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_cache.py::test_sparse_mla_overlap_resources_and_teardown \
+          models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_cache.py::test_sparse_mla_overlap_refuses_an_unknown_grid \
+          models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_cache.py::test_sparse_mla_overlap_row_split \
+          models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_cache.py::test_sparse_mla_overlap_region_orders_join_before_distribution \
+          models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_cache.py::test_sparse_mla_overlap_region_recovers_after_exception \
+          models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_cache.py::test_sparse_mla_overlap_full_mesh_tp_gather_threads_external_resources \
           models/demos/deepseek_v3_d_p/tests/test_chunked_trace_helpers.py::test_single_file_read_past_the_end_raises \
           models/demos/deepseek_v3_d_p/tests/kimi_k3/test_kda_golden.py \
           models/demos/common/prefill/long_context_accuracy/tests \
@@ -798,6 +804,7 @@
         export OMP_NUM_THREADS=$(nproc)
         export DS_PREFILL_REUSE_MODEL=1  # one mesh open for all cases
         python3 -m pytest models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla.py -k "glm_5_3 and shape-8x4 and not kv_only" -vvv --tb=short &&
+        python3 -m pytest models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_cache.py -k "test_glm53_sparse_mla_overlap and galaxy" -vvv --tb=short &&  # top-k beside the KV gather against serial
         python3 -m pytest models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_determinism.py -k glm_5_3 -vvv --tb=short &&
         models/demos/deepseek_v3_d_p/tests/run_4x4_stage_tests.sh --half top -- models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_determinism.py -k glm_5_3 -vvv --tb=short  # one 4x4 stage, 2.5k chunks
       '

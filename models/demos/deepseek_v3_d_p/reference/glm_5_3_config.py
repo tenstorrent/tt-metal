@@ -131,10 +131,6 @@ def glm_5_3_hf_config(max_seq: int = 8192):
         index_head_dim=GLM53Config.INDEX_HEAD_DIM,
         index_topk=GLM53Config.INDEX_TOPK,
         index_rope_interleave=True,
-        # Full indexer layers overlap their local TopK with the sparse-KV SP gather, which runs on the
-        # worker row below the Ethernet row (11 cores on QB2, 12 on LoudBox/Galaxy); TopK gets the other
-        # nine rows. Shared layers reuse those indices.
-        sparse_mla_overlap_profile="auto",
         # Full layers dispatch their rows (two-level top-k, then sparse_kv_dispatch) instead of top-k || gather for
         # chunks starting at 165K on: on a 4x4 [RING,RING] stage (2560-token chunks), real-prompt L58 (median) gains
         # from below 128K and L42 (most rows) from ~165K (8x4: ~128K, ~155K).

@@ -611,7 +611,6 @@ class ttMLA:
         active_seq_len: Optional[int] = None,
         first_layer_idx: Optional[int] = None,
         ssmax_terms_cache: Optional[dict] = None,
-        sparse_mla_overlap_profile: Optional[str] = None,
         tp_shard_kv: Optional[bool] = None,
     ):
         # DSA indexer weights (v3.2 / GLM): extract NON-mutating, so the caller's state_dict survives
@@ -1050,14 +1049,6 @@ class ttMLA:
         # ReuseIndexer (never computes). Absent indexer_types (v3.1 / v3.2) every layer is
         # "full" -> current behavior, unchanged.
         self._indexer_reuse = indexer_layer_is_reused(config, layer_idx)
-        # The model config decides whether the overlap runs; there is no switch to turn it off.
-        # A model-config "auto" runs serial on SP=1; an explicit argument there still raises.
-        requested_overlap_profile = sparse_mla_overlap_profile
-        overlap_from_model_default = requested_overlap_profile is None
-        if requested_overlap_profile is None:
-            requested_overlap_profile = getattr(config, "sparse_mla_overlap_profile", None)
-
-        self._sparse_mla_overlap = None
         # A layer whose successor reuses its top-k sends the successor's prefix rows on a sub-device beside its own
         # sparse_sdpa, leaving the successor only its own chunk's rows. Prefetch when the next layer runs in this
         # pipeline stage (layer_num counts the stage's layers) and reuses this layer's top-k, so its rows are known now.
@@ -1078,17 +1069,12 @@ class ttMLA:
         self._beside_manager: Optional[contextlib.ExitStack] = None
         self._beside_loaded: Optional[contextlib.ExitStack] = None
         self._beside_frees: list[ttnn.Tensor] = []  # see _free_after_join
-        if requested_overlap_profile is not None:
-            if not self._has_indexer or self.kv_only or self._indexer_reuse:
-                # Only a non-kv-only full indexer layer can launch the two independent branches. Shared
-                # layers receive already-finalized indices; dense and kv-only layers never select locally.
-                pass
-            else:
-                if self.sp_factor == 1:
-                    if not (overlap_from_model_default and requested_overlap_profile.lower() == "auto"):
-                        raise ValueError("sparse MLA overlap requires SP > 1; SP=1 uses an unconstrained slice path")
-                else:
-                    self._sparse_mla_overlap = self.tt_ccl.get_sparse_mla_overlap_resources(requested_overlap_profile)
+        # A layer that computes its own top-k runs it beside the KV gather. Shared, kv-only and dense layers compute
+        # none, and SP=1 has no gather to overlap.
+        computes_topk = self._has_indexer and not self.kv_only and not self._indexer_reuse
+        self._sparse_mla_overlap = (
+            self.tt_ccl.get_sparse_mla_overlap_resources() if computes_topk and self.sp_factor > 1 else None
+        )
         if self._has_indexer:
             # The indexer assumes natural-order SP sharding (contiguous per-chip query blocks: its
             # device RoPE and the indexer_score per-device causal offset both index positions as
