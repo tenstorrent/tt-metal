@@ -38,7 +38,6 @@ set(TT_METAL_PUBLIC_API
     api/tt-metalium/experimental/allocator.hpp
     api/tt-metalium/experimental/command_list.hpp
     api/tt-metalium/experimental/dispatch_telemetry.hpp
-    api/tt-metalium/experimental/dry_run.hpp
     api/tt-metalium/experimental/mesh_device_ownership.hpp
     api/tt-metalium/experimental/mesh_device_properties.hpp
     api/tt-metalium/experimental/mesh_workload_runtime_args.hpp

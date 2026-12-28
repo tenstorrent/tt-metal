@@ -915,7 +915,7 @@ typename device_operation_t::tensor_return_value_t launch(
  * kernel-configuration buffer. A successfully prepared workload is inserted into the program cache, so the next launch
  * of the same operation is a cache hit. An operation that skips launch is not compiled.
  *
- * While work for the device is not sent (a dry run: tt-metalium/experimental/dry_run.hpp) nothing is compiled and
+ * While work for the device is not sent (a dry run: internal/dry_run.hpp) nothing is compiled and
  * nothing is checked against the buffer: the builds of the operation's kernels are queued, and an operation made from
  * ProgramSpecs leaves no program cache entry.
  */

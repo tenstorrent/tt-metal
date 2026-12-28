@@ -8,9 +8,9 @@
 
 namespace tt::tt_metal::detail {
 
-// The build stage of the kernel builds that dry runs listed (jit_build/kernel_build_job.hpp), with the local compiler
-// (build_queued_kernels), also when TT_METAL_JIT_SERVER_ENABLE is set. It never throws; failures are counted and named
-// in the result.
-QueuedBuildsResult finish_queued_kernel_builds(bool drop_listed);
+// The build stage of the kernel builds listed in `queue`: on the remote compile server when TT_METAL_JIT_SERVER_ENABLE is
+// set, as programs compile then, else with the local compiler (KernelBuildQueue::build). It never throws; failures are
+// counted and named in the result.
+QueuedBuildsResult finish_queued_kernel_builds(KernelBuildQueue& queue, bool drop_listed);
 
 }  // namespace tt::tt_metal::detail

@@ -292,8 +292,8 @@ public:
     /// objects on disk are reused unless the content hash of a source or header dependency changed (or
     /// TT_METAL_FORCE_JIT_COMPILE is set). A program is compiled once per build key; later calls return early.
     void compile(IDevice* device, bool force_slow_dispatch = false);
-    // In place of compile(), for a program that will not be launched (experimental/dry_run.hpp): one build job per
-    // kernel is listed in the queue of jit_build/kernel_build_job.hpp. Nothing is built or loaded, and neither the
+    // In place of compile(), for a program that will not be launched (internal/dry_run.hpp): one build job per
+    // kernel is listed in the KernelBuildQueue of the device's MetalEnv. Nothing is built or loaded, and neither the
     // program nor its kernels are changed. Does nothing for a program that is compiled for the device's build key.
     // Only on a mock device.
     void queue_builds(IDevice* device, bool force_slow_dispatch = false);

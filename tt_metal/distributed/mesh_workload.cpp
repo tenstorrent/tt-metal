@@ -4,7 +4,7 @@
 
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/experimental/allocation_context.hpp>
-#include <tt-metalium/experimental/dry_run.hpp>
+#include <internal/dry_run.hpp>
 #include <tt-metalium/experimental/mesh_workload_runtime_args.hpp>
 #include <tt-metalium/experimental/program_preparation.hpp>
 #include <fmt/ranges.h>
@@ -17,7 +17,6 @@
 #include "distributed/mesh_command_queue_base.hpp"
 #include "distributed/mesh_device_impl.hpp"
 #include "impl/context/metal_context.hpp"
-#include "impl/dispatch/dry_run_device.hpp"
 #include "impl/context/metal_env_impl.hpp"
 #include "tt_metal/impl/dataflow_buffer/dataflow_buffer_impl.hpp"
 #include <algorithm>
@@ -1299,8 +1298,8 @@ void prepare(distributed::MeshDevice& mesh_device, distributed::MeshWorkload& wo
     // Checked before compile(), which finalizes the workload; a finalized workload rejects add_program(), so a later
     // check would leave the caller unable to fix the workload and retry.
     TT_FATAL(!workload.get_programs().empty(), "Cannot prepare a MeshWorkload that has no programs");
-    // A dry run queues the workload's kernel builds and prepares nothing (experimental/dry_run.hpp).
-    if (internal::dry_run::active(&mesh_device)) {
+    // A dry run queues the workload's kernel builds and prepares nothing (internal/dry_run.hpp).
+    if (internal::dry_run::active(mesh_device)) {
         workload.impl().queue_builds(&mesh_device);
         return;
     }

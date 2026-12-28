@@ -48,7 +48,7 @@ namespace ttnn::device_operation::detail {
 
 /**
  * Whether the spec adapters queue the builds of an operation's kernels in place of creating its mesh workload: a dry
- * run is on (tt-metalium/experimental/dry_run.hpp) and the device is a mock. Defined out of line so that the ttnn
+ * run is on (internal/dry_run.hpp) and the device is a mock. Defined out of line so that the ttnn
  * headers do not include Metal's internal dry-run header.
  */
 bool dry_run_active(const tt::tt_metal::distributed::MeshDevice& mesh_device);

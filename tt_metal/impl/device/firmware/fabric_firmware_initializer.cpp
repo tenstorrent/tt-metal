@@ -22,7 +22,7 @@
 #include "impl/context/metal_context.hpp"
 #include "impl/context/metal_env_impl.hpp"
 #include "impl/dispatch/dispatch_core_manager.hpp"
-#include "impl/dispatch/dry_run_device.hpp"
+#include "impl/dispatch/dry_run_impl.hpp"
 #include "llrt.hpp"
 #include "llrt/mock_board_snapshot.hpp"
 #include "program/program_impl.hpp"
@@ -579,9 +579,9 @@ std::unique_ptr<Program> FabricFirmwareInitializer::compile_fabric(
         log_trace(tt::LogMetal, "Did not build fabric on Device {}", dev->id());
         return nullptr;
     }
-    if (internal::dry_run::active(dev)) {
+    if (internal::dry_run::active(descriptor_->env_impl())) {
         // A mock in a dry run, which only compiles fabric to warm the cache: the routers' builds are queued with the
-        // other programs' (tt-metalium/experimental/dry_run.hpp), and there is no program to configure.
+        // other programs' (internal/dry_run.hpp), and there is no program to configure.
         build->builder->create_kernels();
         build->program->impl().queue_builds(
             dev, descriptor_->env_impl().get_control_plane().get_fabric_context().get_rtoptions().get_fast_dispatch());

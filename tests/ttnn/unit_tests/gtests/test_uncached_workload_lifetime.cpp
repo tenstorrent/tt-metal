@@ -23,7 +23,6 @@
 #include <tt-metalium/execution/mesh_event.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include <tt-metalium/experimental/dispatch_context.hpp>
-#include <tt-metalium/experimental/dry_run.hpp>
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/memory/cross_program/global_semaphore.hpp>
 #include <tt-metalium/mesh/allocator.hpp>
@@ -922,7 +921,7 @@ TEST_F(UncachedWorkloadLifetimeTest, DryRunWithProgramCacheDisabledDoesNotHoldWo
     const size_t baseline_l1 = l1_allocated();
 
     {
-        const metal::experimental::dry_run::Scope dry_run;
+        const metal::internal::dry_run::Scope dry_run(metal::internal::dry_run::process_default_env());
         if (!metal::internal::dry_run::active(*mesh_device_)) {
             GTEST_SKIP() << "A dry run applies to mock devices only";
         }
@@ -932,7 +931,8 @@ TEST_F(UncachedWorkloadLifetimeTest, DryRunWithProgramCacheDisabledDoesNotHoldWo
     }
     EXPECT_EQ(num_pending(), 0u) << "A dry run must not hold a never-dispatched workload";
     EXPECT_EQ(l1_allocated(), baseline_l1) << "The factory's allocations should be freed when launch returns";
-    metal::experimental::dry_run::finish_queued_builds(/*drop_queued=*/true);
+    metal::internal::dry_run::finish_queued_builds(
+        metal::internal::dry_run::process_default_env(), /*drop_queued=*/true);
 }
 
 // Command-list recording retains factory-allocated resources on the builder and built CommandList rather than

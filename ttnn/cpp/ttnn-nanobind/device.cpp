@@ -4,7 +4,6 @@
 
 #include "ttnn-nanobind/device.hpp"
 
-#include <tt-metalium/experimental/dry_run.hpp>
 #include <internal/dry_run.hpp>
 #include <tt-metalium/vocabulary/device_types.hpp>
 #include <array>
@@ -453,33 +452,38 @@ void device_module(nb::module_& m_device) {
 
         )doc");
 
-    m_device.def("BeginDryRun", &tt::tt_metal::experimental::dry_run::begin, R"doc(
+    // Dry runs of the devices ttnn opens: all of them belong to the process-default MetalEnv.
+    namespace dry_run = tt::tt_metal::internal::dry_run;
+    m_device.def("BeginDryRun", [] { dry_run::begin(dry_run::process_default_env()); }, R"doc(
         Start a dry run: until EndDryRun, a program enqueued or prepared on a mock device has its kernel builds queued
         instead of compiled (built by FinishQueuedBuilds). On a real device it does nothing. Used by the mock warm
         (tests/plugins/mock_warm.py).
         )doc");
-    m_device.def("EndDryRun", &tt::tt_metal::experimental::dry_run::end, "End the dry run started by BeginDryRun.");
-    m_device.def("DryRunActive", &tt::tt_metal::experimental::dry_run::active, "Whether a dry run is on.");
+    m_device.def(
+        "EndDryRun",
+        [] { dry_run::end(dry_run::process_default_env()); },
+        "End the dry run started by BeginDryRun.");
     m_device.def(
         "FinishQueuedBuilds",
         [](bool drop_queued) {
             nb::gil_scoped_release release;
-            return tt::tt_metal::experimental::dry_run::finish_queued_builds(drop_queued);
+            return dry_run::finish_queued_builds(dry_run::process_default_env(), drop_queued).built;
         },
         nb::arg("drop_queued") = false,
         "End the kernel builds dry runs queued: built now with drop_queued=False, dropped with drop_queued=True. "
-        "Returns how many kernels the queued builds have built in this process.");
+        "Returns how many of them this call built.");
     m_device.def(
         "QueuedBuildsReport",
         []() {
-            const auto counts = tt::tt_metal::internal::dry_run::queued_builds();
+            auto& env = dry_run::process_default_env();
+            const auto counts = dry_run::finished_builds(env);
             nb::dict report;
             report["built"] = counts.built;
             report["present"] = counts.present;
             report["failed"] = counts.failed;
             report["dropped"] = counts.dropped;
             report["failures"] = counts.failures;
-            report["listed"] = tt::tt_metal::internal::dry_run::queued_builds_listed();
+            report["listed"] = dry_run::num_queued_builds(env);
             return report;
         },
         "What became of the kernel builds dry runs queued in this process: counts 'built', 'present' (built "

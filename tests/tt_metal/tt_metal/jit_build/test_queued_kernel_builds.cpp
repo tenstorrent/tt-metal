@@ -34,6 +34,7 @@
 #include "api/metal2_host_api/test_helpers/test_helpers.hpp"
 #include "distributed/mesh_device_impl.hpp"
 #include "impl/context/metal_context.hpp"
+#include "impl/context/metal_env_accessor.hpp"
 #include "impl/kernels/kernel.hpp"
 #include "impl/program/program_impl.hpp"
 #include "impl/program/queued_builds.hpp"
@@ -51,8 +52,7 @@ namespace fs = std::filesystem;
 class QueuedKernelBuilds : public ::testing::Test {
 protected:
     void SetUp() override {
-        // What an earlier test of the process listed or built is not this test's.
-        detail::finish_queued_kernel_builds(/*drop_listed=*/true);
+        // What an earlier test of the process built is not this test's. The queue is the environment's own.
         jit_build_cache_clear();
         open_device();
         auto& telemetry = BuildCacheTelemetry::inst();
@@ -61,20 +61,27 @@ protected:
         }
     }
     void TearDown() override {
+        if (env_ != nullptr) {
+            queue().build(/*drop_listed=*/true);
+        }
         close_device();
-        detail::finish_queued_kernel_builds(/*drop_listed=*/true);
+        env_.reset();
     }
 
-    void open_device() {
-        env_ = std::make_unique<MetalEnv>(MetalEnvDescriptor{
+    static std::unique_ptr<MetalEnv> make_env() {
+        return std::make_unique<MetalEnv>(MetalEnvDescriptor{
             .mock_cluster_desc_path = experimental::get_mock_cluster_desc_name(tt::ARCH::BLACKHOLE, 1)});
+    }
+    void open_device() {
+        if (env_ == nullptr) {
+            env_ = make_env();
+        }
         mesh_device_ = distributed::MeshDevice::open_mesh_device(
             *env_, distributed::MeshDeviceConfig(distributed::MeshShape{1, 1}));
     }
-    void close_device() {
-        mesh_device_.reset();
-        env_.reset();
-    }
+    // The mesh device's Metal context, made for it from env_, is destroyed with it.
+    void close_device() { mesh_device_.reset(); }
+    KernelBuildQueue& queue() { return MetalEnvAccessor(*env_).impl().get_kernel_build_queue(); }
 
     IDevice* device() { return mesh_device_.get(); }
     const DeviceBuildEnv& build_env() {
@@ -155,7 +162,7 @@ protected:
 
 // ---- what a job holds ----
 
-TEST_F(QueuedKernelBuilds, CPU_JobsAreBuiltAfterTheProgramTheDeviceAndTheEnvironmentAreGone) {
+TEST_F(QueuedKernelBuilds, CPU_JobsAreBuiltAfterTheProgramTheDeviceAndItsContextAreGone) {
     const std::string dm_source = trivial_source(marker("gone_dm"));
     const std::string compute_define = marker("gone_compute");
     const auto make_program = [&] {
@@ -171,13 +178,15 @@ TEST_F(QueuedKernelBuilds, CPU_JobsAreBuiltAfterTheProgramTheDeviceAndTheEnviron
     {
         Program program = make_program();
         program.impl().queue_builds(device());
-        EXPECT_EQ(queued_builds_listed(), 2u);
+        EXPECT_EQ(queue().num_listed(), 2u);
     }
-    // The program and its kernels are destroyed, the device is closed, and its Metal environment, context and build
-    // environment manager are destroyed. The jobs read none of them.
+    // The program and its kernels are destroyed, the device is closed, and its Metal context and build environment
+    // manager are destroyed. The jobs read none of them.
+    const ContextId context_id = mesh_device_->impl().get_context_id();
     close_device();
+    ASSERT_FALSE(MetalContext::instance_exists(context_id));
 
-    const auto stage = build_queued_kernels();
+    const auto stage = queue().build();
     EXPECT_EQ(stage.built, 2u);
     EXPECT_EQ(stage.failed, 0u) << (stage.failures.empty() ? "" : stage.failures.front());
     EXPECT_EQ(stage.dropped, 0u);
@@ -200,10 +209,37 @@ TEST_F(QueuedKernelBuilds, CPU_SameKernelIsListedOnceWhilePending) {
     second.impl().queue_builds(device());
     first.impl().queue_builds(device());
 
-    EXPECT_EQ(queued_builds_listed(), 1u);
-    const auto stage = build_queued_kernels();
+    EXPECT_EQ(queue().num_listed(), 1u);
+    const auto stage = queue().build();
     EXPECT_EQ(stage.built, 1u);
-    EXPECT_EQ(queued_builds_listed(), 0u);
+    EXPECT_EQ(queue().num_listed(), 0u);
+}
+
+// ---- whose dry run it is ----
+
+TEST_F(QueuedKernelBuilds, CPU_DryRunAndQueueBelongToOneEnvironment) {
+    const std::unique_ptr<MetalEnv> other_env = make_env();
+    const auto other_device = distributed::MeshDevice::open_mesh_device(
+        *other_env, distributed::MeshDeviceConfig(distributed::MeshShape{1, 1}));
+
+    EXPECT_FALSE(internal::dry_run::active(*mesh_device_));
+    {
+        const internal::dry_run::Scope dry_run(*env_);
+        EXPECT_TRUE(internal::dry_run::active(*mesh_device_));
+        EXPECT_FALSE(internal::dry_run::active(*other_device));
+
+        inline_dm_program(trivial_source(marker("owner"))).impl().queue_builds(device());
+        EXPECT_EQ(internal::dry_run::num_queued_builds(*env_), 1u);
+        EXPECT_EQ(internal::dry_run::num_queued_builds(*other_env), 0u);
+        // Finishing another environment's builds leaves this one's queued.
+        EXPECT_EQ(internal::dry_run::finish_queued_builds(*other_env, /*drop_queued=*/false).built, 0u);
+        EXPECT_EQ(internal::dry_run::num_queued_builds(*env_), 1u);
+    }
+    EXPECT_FALSE(internal::dry_run::active(*mesh_device_));
+    // The queue is kept when the dry run ends.
+    EXPECT_EQ(internal::dry_run::finish_queued_builds(*env_, /*drop_queued=*/false).built, 1u);
+    EXPECT_EQ(internal::dry_run::finished_builds(*env_).built, 1u);
+    EXPECT_EQ(internal::dry_run::finished_builds(*other_env).built, 0u);
 }
 
 // ---- the stage builds what the constructor path builds ----
@@ -239,7 +275,7 @@ void QueuedKernelBuilds::expect_stage_builds_what_the_normal_path_builds(const E
     remove_kernels(names);
     entry.queue();
     EXPECT_TRUE(kernel_files(names).empty()) << "listing a build wrote a binary or a bookkeeping file";
-    const auto stage = build_queued_kernels();
+    const auto stage = queue().build();
     EXPECT_EQ(stage.failed, 0u) << (stage.failures.empty() ? "" : stage.failures.front());
     EXPECT_EQ(stage.dropped, 0u);
     EXPECT_EQ(stage.built, names.size());
@@ -324,20 +360,20 @@ TEST_F(QueuedKernelBuilds, CPU_KernelThatDoesNotCompileIsReportedCanBeListedAgai
         "void kernel_main() {\n    this_is_not_declared_" + marker("syntax") + "();\n}\n" + trivial_source("x");
     Program program = inline_dm_program(source);
     program.impl().queue_builds(device());
-    ASSERT_EQ(queued_builds_listed(), 1u);
+    ASSERT_EQ(queue().num_listed(), 1u);
 
-    const auto stage = build_queued_kernels();
+    const auto stage = queue().build();
     EXPECT_EQ(stage.built, 0u);
     ASSERT_EQ(stage.failed, 1u);
     ASSERT_EQ(stage.failures.size(), 1u);
     EXPECT_THAT(stage.failures.front(), ::testing::StartsWith("Kernel_Source_Code/"));
     EXPECT_THAT(stage.failures.front(), ::testing::HasSubstr("this_is_not_declared_"));
-    EXPECT_EQ(queued_builds_result().failures.back(), stage.failures.front());
+    EXPECT_EQ(queue().total().failures.back(), stage.failures.front());
 
     // Failed is not final: the same kernel is listed again.
     program.impl().queue_builds(device());
-    EXPECT_EQ(queued_builds_listed(), 1u);
-    build_queued_kernels(/*drop_listed=*/true);
+    EXPECT_EQ(queue().num_listed(), 1u);
+    queue().build(/*drop_listed=*/true);
 
     // The program that needs the kernel builds it itself and reports the compiler's error.
     EXPECT_THAT(

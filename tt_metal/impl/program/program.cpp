@@ -673,7 +673,7 @@ void submit_queued_kernel_build(RemoteCompileCoordinator& coordinator, const Que
 // The kernels of a stage, prepared for the server on all CPUs: each one's generated files are written and its
 // descriptor is made, which preprocesses every source when TT_METAL_JIT_PREPROCESS is set (~0.1 s a source). Made one
 // at a time, this is most of a stage: the server receives nothing until every kernel is prepared. Each entry holds the
-// kernel's descriptor or the error that stopped it. Runners take the kernels in order, as build_queued_kernels does.
+// kernel's descriptor or the error that stopped it. Runners take the kernels in order, as KernelBuildQueue::build does.
 std::vector<std::variant<KernelCompileDescriptor, std::string>> prepare_queued_kernel_builds(
     const std::vector<QueuedRemoteBuild>& builds) {
     std::vector<std::variant<KernelCompileDescriptor, std::string>> prepared(builds.size(), std::string{});
@@ -744,13 +744,13 @@ QueuedRemoteBuild queued_remote_build_of(const KernelBuildJob& job) {
 // coordinator, split as the coordinator splits (kernel hash modulo the endpoints): finish() stops at the first endpoint
 // that fails, and kernels left pending on another endpoint of the same coordinator would stay claimed in its dedup
 // table, so a retry of one of them would wait for ever.
-void build_queued_kernels_remotely(const std::vector<std::string>& endpoints) {
+void build_queued_kernels_remotely(KernelBuildQueue& queue, const std::vector<std::string>& endpoints) {
     static const bool preprocess_and_ship = std::getenv("TT_METAL_JIT_PREPROCESS") != nullptr;
-    const std::vector<KernelBuildJob> jobs = take_listed_kernel_builds();
+    const std::vector<KernelBuildJob> jobs = queue.take();
     std::unordered_set<size_t> ended;
     const auto end_job = [&](const KernelBuildJob& job, QueuedBuildEnd end, const std::string& error = {}) {
         ended.insert(job.kernel_hash);
-        end_kernel_build(job, end, error);
+        queue.end(job, end, error);
     };
     std::map<std::pair<uint64_t, size_t>, std::vector<const KernelBuildJob*>> by_build_key_and_endpoint;
     for (const auto& job : jobs) {
@@ -844,25 +844,25 @@ void build_queued_kernels_remotely(const std::vector<std::string>& endpoints) {
 }
 }  // namespace
 
-QueuedBuildsResult detail::finish_queued_kernel_builds(bool drop_listed) {
+QueuedBuildsResult detail::finish_queued_kernel_builds(KernelBuildQueue& queue, bool drop_listed) {
     if (drop_listed || !jit_server::JitCompileRpcClient::enabled()) {
-        return build_queued_kernels(drop_listed);
+        return queue.build(drop_listed);
     }
     // With the remote compile server on, programs compile there, and so does the queue.
-    const QueuedBuildsResult before = queued_builds_result();
+    const QueuedBuildsResult before = queue.total();
     try {
         const auto endpoints = jit_server::JitCompileRpcClient::endpoints_from_env();
         if (endpoints.empty()) {
             // The first program that compiles reports the missing endpoints.
-            return build_queued_kernels(/*drop_listed=*/true);
+            return queue.build(/*drop_listed=*/true);
         }
-        build_queued_kernels_remotely(endpoints);
+        build_queued_kernels_remotely(queue, endpoints);
     } catch (const std::exception& e) {
         log_warning(tt::LogBuildKernels, "The remote stage of queued kernel builds ended early: {}", e.what());
     } catch (...) {
         log_warning(tt::LogBuildKernels, "The remote stage of queued kernel builds ended early");
     }
-    QueuedBuildsResult stage = queued_builds_result();
+    QueuedBuildsResult stage = queue.total();
     stage.built -= before.built;
     stage.present -= before.present;
     stage.failed -= before.failed;
@@ -3972,6 +3972,7 @@ void detail::ProgramImpl::list_kernel_builds(IDevice* device, bool force_slow_di
         device_context.get_cluster().get_target_device_type() == tt::TargetDevice::Mock,
         "The kernel builds of program {} can be queued only on a mock device",
         this->get_id());
+    KernelBuildQueue& queue = MetalEnvAccessor(device_context.get_env()).impl().get_kernel_build_queue();
     // A job is built after the device has closed, from a frozen copy of its build environment that it co-owns.
     const std::shared_ptr<const DeviceBuildEnv> build_env =
         device_context.build_env_manager().get_frozen_build_env(device->build_id());
@@ -4003,7 +4004,7 @@ void detail::ProgramImpl::list_kernel_builds(IDevice* device, bool force_slow_di
             if (precompiled_kernel_binaries(snapshot, device, kernel_hash)) {
                 continue;
             }
-            if (kernel_build_listed(kernel_hash)) {
+            if (queue.contains(kernel_hash)) {
                 continue;
             }
             // A job owns what it holds: the options carry no pointer to caller memory.
@@ -4014,7 +4015,7 @@ void detail::ProgramImpl::list_kernel_builds(IDevice* device, bool force_slow_di
             if (!plan.has_value()) {
                 continue;
             }
-            list_kernel_build(KernelBuildJob{
+            queue.list(KernelBuildJob{
                 .kernel_hash = kernel_hash,
                 .kernel_name = snapshot->get_full_kernel_name(),
                 .env = build_env,

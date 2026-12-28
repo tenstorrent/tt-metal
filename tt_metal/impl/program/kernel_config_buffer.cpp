@@ -31,7 +31,7 @@
 #include "impl/allocator/allocator.hpp"
 #include "impl/buffers/buffer_impl.hpp"
 #include "impl/context/metal_context.hpp"
-#include "impl/dispatch/dry_run_device.hpp"
+#include <internal/dry_run.hpp>
 #include "program_impl.hpp"
 #include "slow_dispatch.hpp"
 
@@ -220,8 +220,8 @@ void EnqueueMeshWorkload(
         mesh_cq.enqueue_mesh_workload(workload, blocking);
         return;
     }
-    // A dry run launches nothing, as there: the workload's kernel builds are queued (experimental/dry_run.hpp).
-    if (internal::dry_run::active(&device)) {
+    // A dry run launches nothing, as there: the workload's kernel builds are queued (internal/dry_run.hpp).
+    if (internal::dry_run::active(device)) {
         workload.impl().queue_builds(&device);
         return;
     }
