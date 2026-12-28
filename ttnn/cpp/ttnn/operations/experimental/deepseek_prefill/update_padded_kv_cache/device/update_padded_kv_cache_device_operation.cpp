@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <cstdint>
 #include <iterator>
 #include <tuple>
@@ -74,6 +75,9 @@ constexpr auto kWriterKernelPath =
 constexpr auto kQuantizeComputeKernelPath =
     "ttnn/cpp/ttnn/operations/experimental/deepseek_prefill/update_padded_kv_cache/device/kernels/compute/"
     "quantize_kv_cache_block.cpp";
+constexpr auto kLimitKeysComputeKernelPath =
+    "ttnn/cpp/ttnn/operations/experimental/deepseek_prefill/update_padded_kv_cache/device/kernels/compute/"
+    "limit_bfp4_keys.cpp";
 
 constexpr uint32_t kSrcCbIndex = 0;
 constexpr uint32_t kUntilizedCbIndex = 16;
@@ -240,6 +244,20 @@ void validate_runtime_args(
     const bool quantize = quantizes_latent(tensor_args);
     require_standard_tile(tensor_args.input, "input", tensor_args.rope.has_value() && !quantize);
 
+    if (args.key_limit.has_value()) {
+        TT_FATAL(
+            std::isfinite(*args.key_limit) && *args.key_limit > 0.0f,
+            "key_limit must be positive and finite, got {}",
+            *args.key_limit);
+        TT_FATAL(
+            cache.dtype() == DataType::BFLOAT4_B && tensor_args.input.dtype() == DataType::BFLOAT16 &&
+                tensor_args.input.layout() == Layout::TILE && !tensor_args.rope.has_value(),
+            "key_limit takes a TILE BFLOAT16 input and a BFLOAT4_B cache without rope (got {} {} and {})",
+            tensor_args.input.layout(),
+            tensor_args.input.dtype(),
+            cache.dtype());
+    }
+
     // The copy path requires matching dtype/layout; the split-input and quantizing paths validate their
     // tiled BF16 inputs below. Check these on hits too.
     // A plain copy into an FP8 cache also takes UINT8 rows: the same bytes, in the form FP8 rows travel in where
@@ -247,7 +265,7 @@ void validate_runtime_args(
     const bool fp8_rows_as_bytes = cache.dtype() == DataType::FP8_E4M3 &&
                                    tensor_args.input.dtype() == DataType::UINT8 && !tensor_args.rope.has_value();
     TT_FATAL(
-        quantize || cache.dtype() == tensor_args.input.dtype() || fp8_rows_as_bytes,
+        quantize || args.key_limit.has_value() || cache.dtype() == tensor_args.input.dtype() || fp8_rows_as_bytes,
         "cache and input dtype must match (got {} and {})",
         cache.dtype(),
         tensor_args.input.dtype());
@@ -448,7 +466,7 @@ void UpdatePaddedKvCacheDeviceOperation::validate_on_program_cache_miss(
             grid.y);
     }
 
-    // Layout / dtype gating. The op is a pure page copy, so it supports both TILE and ROW_MAJOR;
+    // Layout / dtype gating. Without rope or key_limit the op is a pure page copy, for TILE and ROW_MAJOR;
     // the page-unit math in create_descriptor branches on layout. The two formats are mutually
     // exclusive per dtype family:
     //   - block-float (bfloat8_b/bfloat4_b) carries a per-face shared exponent and is tile-only.
@@ -464,7 +482,7 @@ void UpdatePaddedKvCacheDeviceOperation::validate_on_program_cache_miss(
     if (has_input_window(args, input.padded_shape()[-2])) {
         TT_FATAL(
             !tensor_args.rope.has_value() && !args.tp_axis.has_value() && !input.is_sharded(),
-            "an input row window supports only the plain page copy of an interleaved input (no rope/tp_axis)");
+            "an input row window supports only the page-by-page write of an interleaved input (no rope/tp_axis)");
     }
     // The per-element-tensor (metadata) path works in both layouts: the writer's page-row unit is the
     // `writer_tile_height` compile arg (TILE_HEIGHT for TILE, 1 for ROW_MAJOR), so no layout guard is
@@ -566,6 +584,7 @@ ttsl::hash::hash_t UpdatePaddedKvCacheDeviceOperation::compute_program_hash(
         args.num_layers,
         args.cluster_axis,
         args.sub_core_grids,
+        args.key_limit,
         args.tp_axis.has_value(),
         args.tp_axis.value_or(0),
         tensor_args.rope.has_value(),
@@ -701,6 +720,20 @@ tt::tt_metal::ProgramDescriptor UpdatePaddedKvCacheDeviceOperation::ProgramFacto
         });
     }
 
+    if (args.key_limit.has_value()) {
+        const tt::DataFormat cache_format = datatype_to_dataformat_converter(cache.dtype());
+        const uint32_t cache_page_size = tt::tile_size(cache_format);
+        desc.cbs.push_back(CBDescriptor{
+            .total_size = kNumInputPagesDoubleBuffered * cache_page_size,
+            .core_ranges = all_cores,
+            .format_descriptors = {{CBFormatDescriptor{
+                .buffer_index = kUntilizedCbIndex,
+                .data_format = cache_format,
+                .page_size = cache_page_size,
+            }}},
+        });
+    }
+
     if (quantize) {
         const auto add_cb = [&](uint32_t index, tt::DataFormat format, uint32_t pages, uint32_t page_size) {
             desc.cbs.push_back(CBDescriptor{
@@ -771,15 +804,15 @@ tt::tt_metal::ProgramDescriptor UpdatePaddedKvCacheDeviceOperation::ProgramFacto
     reader_kernel.config = ReaderConfigDescriptor{};
 
     // Writer kernel descriptor. Compile args (uniform leading layout so the kernel offsets are fixed):
-    // [0]=kSrcCbIndex, [1]=has_metadata, [2]=kMetaCbIndex (placeholder 0 on scalar path),
-    // [3]=writer_tile_height, [4]=has_valid, [5]=BF16 untilize, [6]=block_pages, [7..]=cache accessor, then (metadata
-    // path only) ONE metadata accessor (the slot_idx and kv_actual_global tensors share an identical 1-element uint32
-    // replicated-DRAM layout, so the same TensorAccessorArgs serves both reads). writer_tile_height divides kv tokens
-    // into the page-row unit (TILE_HEIGHT for TILE, 1 for ROW_MAJOR). On the metadata path the writer
-    // reads slot_idx then kv_actual_global (each element [0]) via this accessor against the two raw
-    // addresses in common args 8/9; on the scalar path it reads them directly from common args 8/9.
+    // [0]=kUntilizedCbIndex behind a compute kernel, else kSrcCbIndex, [1]=has_metadata, [2]=kMetaCbIndex (placeholder
+    // 0 on scalar path), [3]=writer_tile_height, [4]=has_valid, [5]=BF16 untilize, [6]=block_pages, [7..]=cache
+    // accessor, then (metadata path only) ONE metadata accessor (the slot_idx and kv_actual_global tensors share an
+    // identical 1-element uint32 replicated-DRAM layout, so the same TensorAccessorArgs serves both reads).
+    // writer_tile_height divides kv tokens into the page-row unit (TILE_HEIGHT for TILE, 1 for ROW_MAJOR). On the
+    // metadata path the writer reads slot_idx then kv_actual_global (each element [0]) via this accessor against the
+    // two raw addresses in common args 8/9; on the scalar path it reads them directly from common args 8/9.
     KernelDescriptor::CompileTimeArgs writer_compile_args = {
-        (has_rope || quantize) ? kUntilizedCbIndex : kSrcCbIndex,
+        (has_rope || quantize || args.key_limit.has_value()) ? kUntilizedCbIndex : kSrcCbIndex,
         static_cast<uint32_t>(has_metadata),
         has_metadata ? kMetaCbIndex : 0u,
         writer_tile_height,
@@ -917,6 +950,11 @@ tt::tt_metal::ProgramDescriptor UpdatePaddedKvCacheDeviceOperation::ProgramFacto
         compute_kernel.core_ranges = all_cores;
         compute_kernel.compile_time_args = {block_tiles, kSrcCbIndex, kUntilizedCbIndex};
         compute_kernel.config = ComputeConfigDescriptor{};
+    } else if (args.key_limit.has_value()) {
+        compute_kernel.kernel_source = kLimitKeysComputeKernelPath;
+        compute_kernel.core_ranges = all_cores;
+        compute_kernel.compile_time_args = {kSrcCbIndex, kUntilizedCbIndex, std::bit_cast<uint32_t>(*args.key_limit)};
+        compute_kernel.config = ComputeConfigDescriptor{};
     }
     uint32_t num_blocks_written = 0;
     for (uint32_t i = 0; i < num_cores; ++i) {
@@ -935,13 +973,15 @@ tt::tt_metal::ProgramDescriptor UpdatePaddedKvCacheDeviceOperation::ProgramFacto
             compute_kernel.emplace_runtime_args(core, {num_blocks_per_core, num_blocks_written});
         } else if (has_rope) {
             compute_kernel.emplace_runtime_args(core, {num_blocks_per_core});
+        } else if (args.key_limit.has_value()) {
+            compute_kernel.emplace_runtime_args(core, {num_blocks_per_core * Wt});
         }
         num_blocks_written += num_blocks_per_core;
     }
 
     desc.kernels.push_back(std::move(reader_kernel));
     desc.kernels.push_back(std::move(writer_kernel));
-    if (quantize || has_rope) {
+    if (quantize || has_rope || args.key_limit.has_value()) {
         desc.kernels.push_back(std::move(compute_kernel));
     }
     return desc;
@@ -1305,7 +1345,8 @@ ttnn::Tensor update_padded_kv_cache(
     const std::optional<ttnn::Tensor>& rope,
     uint32_t input_row_offset,
     std::optional<uint32_t> input_rows,
-    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids) {
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids,
+    std::optional<float> key_limit) {
     using OperationType =
         ttnn::operations::experimental::deepseek_prefill::update_padded_kv_cache::UpdatePaddedKvCacheDeviceOperation;
     auto attrs = OperationType::operation_attributes_t{
@@ -1319,6 +1360,7 @@ ttnn::Tensor update_padded_kv_cache(
         .input_row_offset = input_row_offset,
         .input_rows = input_rows,
         .sub_core_grids = sub_core_grids,
+        .key_limit = key_limit,
     };
     auto tensor_args = OperationType::tensor_args_t{
         .cache = cache,

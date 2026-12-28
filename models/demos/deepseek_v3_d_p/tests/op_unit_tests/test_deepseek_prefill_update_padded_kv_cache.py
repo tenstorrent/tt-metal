@@ -36,6 +36,7 @@ from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
     is_tp_deduped_kv_cache,
     striped_cache_to_host,
 )
+from models.demos.deepseek_v3_d_p.utils.kv_folds import BFP4_GROUP, FOLDED_KEY_LIMIT, INDEX_KEY_DIM
 
 # MLA KVPE head dim (kv_lora_rank=512 + qk_rope_head_dim=64). The op is a pure page copy, so a
 # gathered cache slot must byte-match the input we sent (read back through the same dtype
@@ -2021,16 +2022,7 @@ def _packed_scaled_fp8(latent, rope):
     return packed
 
 
-def _cache_bytes(cache, mesh_device, sp_axis, tp_axis):
-    """Raw cache bytes in stripe order (a TP-deduped cache) or concatenated over SP (TP-replicated)."""
-    if tp_axis is not None:
-        host = striped_cache_to_host(cache, mesh_device, sp_axis)
-    else:
-        host = ttnn.to_torch(cache, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=2))
-    return host.contiguous().view(torch.uint8)
-
-
-@pytest.mark.parametrize(
+ENCODING_WRITE_MESHES = pytest.mark.parametrize(
     "mesh_device, sp_axis, tp_axis",
     [
         pytest.param(
@@ -2050,6 +2042,16 @@ def _cache_bytes(cache, mesh_device, sp_axis, tp_axis):
     ],
     indirect=["mesh_device"],
 )
+
+
+def _cache_rows(cache, mesh_device, sp_axis, tp_axis):
+    """The cache's rows in stripe order (a TP-deduped cache) or concatenated over SP (TP-replicated)."""
+    if tp_axis is not None:
+        return striped_cache_to_host(cache, mesh_device, sp_axis)
+    return ttnn.to_torch(cache, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=2))
+
+
+@ENCODING_WRITE_MESHES
 # c10240 puts several units on a core, some starting a tile row (RoPE) mid-core; its inputs live in DRAM.
 @pytest.mark.parametrize("chunk_local", [128, 640, 10240], ids=["c128", "c640", "c10240"])
 @pytest.mark.parametrize("path", ["scalar", "metadata"])
@@ -2145,8 +2147,8 @@ def test_update_padded_kv_cache_quantizing_write_matches_cast(
                     ttnn.deallocate(t)
     ttnn.synchronize_device(mesh_device)
 
-    expected = _cache_bytes(reference_cache, mesh_device, sp_axis, tp_axis)
-    got = _cache_bytes(fused_cache, mesh_device, sp_axis, tp_axis)
+    expected = _cache_rows(reference_cache, mesh_device, sp_axis, tp_axis).contiguous().view(torch.uint8)
+    got = _cache_rows(fused_cache, mesh_device, sp_axis, tp_axis).contiguous().view(torch.uint8)
     assert torch.count_nonzero(expected) > 0
     mismatched_rows = (got != expected).any(dim=-1).nonzero()
     assert mismatched_rows.numel() == 0, (
@@ -2154,3 +2156,120 @@ def test_update_padded_kv_cache_quantizing_write_matches_cast(
         f"(slot, row) {mismatched_rows[0].tolist()}, byte columns "
         f"{(got != expected)[tuple(mismatched_rows[0].tolist())].nonzero().flatten()[:16].tolist()}"
     )
+
+
+def _limit_probe_keys(tokens, generator):
+    """BF16 index keys [1, 1, tokens, 128] with a last value of 1. The largest value of a group lies in any binade
+    from 2^-6 to 2^2; every value is a multiple of a quarter BFP4 step, ties included; an eighth of the groups goes
+    100 times past the limit, and some are zero."""
+    groups = (1, 1, tokens, INDEX_KEY_DIM // BFP4_GROUP, 1)
+    quarter_step = torch.exp2(torch.randint(-10, -1, groups, generator=generator).float())
+    keys = torch.randint(-31, 32, (*groups[:-1], BFP4_GROUP), generator=generator) * quarter_step
+    keys = torch.where(torch.rand(groups, generator=generator) < 1 / 8, keys * 100, keys)
+    keys = torch.where(torch.rand(groups, generator=generator) < 1 / 16, 0, keys).flatten(-2)
+    keys[..., -1] = 1
+    return keys.to(torch.bfloat16)
+
+
+@ENCODING_WRITE_MESHES
+# c10240: more tiles than the output CB.
+@pytest.mark.parametrize("chunk_local", [128, 10240], ids=["c128", "c10240"])
+@pytest.mark.parametrize("path", ["scalar", "metadata"])
+@pytest.mark.timeout(0)
+def test_update_padded_kv_cache_key_limit_matches_host_encoding(mesh_device, sp_axis, tp_axis, chunk_local, path):
+    """BF16 keys written with key_limit equal, value for value, a plain copy of the clamped keys the host encoded to
+    BFP4 (nearest, ties to even), over chunks at aligned and unaligned starts whose last ends early (valid_global).
+    The 1 in every key's last value is stored exactly."""
+    sp = mesh_device.shape[sp_axis]
+    tp = 1 if tp_axis is None else mesh_device.shape[tp_axis]
+    chunk_global = sp * chunk_local
+    last_start = chunk_global + 3 * ttnn.TILE_SIZE
+    chunks = [(0, chunk_global), (last_start, last_start + chunk_global * 3 // 4 - 3)]
+    layer, num_layers = 1, 2
+
+    def make_cache():
+        return init_kvpe_cache(
+            kvpe_cache_head_dim=INDEX_KEY_DIM,
+            mesh_device=mesh_device,
+            seq_len=3 * chunk_global,
+            mesh_shape=list(mesh_device.shape),
+            sp_axis=sp_axis,
+            num_kvpe_cache_layers=num_layers,
+            dtype=ttnn.bfloat4_b,
+            tp_axis=tp_axis,
+        )
+
+    shard_dims = [None, None]
+    shard_dims[sp_axis] = 2
+    mapper = ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=shard_dims)
+
+    def to_device(keys, dtype):
+        return ttnn.from_torch(
+            keys,
+            device=mesh_device,
+            dtype=dtype,
+            layout=ttnn.TILE_LAYOUT,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=mapper,
+        )
+
+    reference_cache, limited_cache = make_cache(), make_cache()
+    generator = torch.Generator().manual_seed(29)
+    for start, valid in chunks:
+        keys = _limit_probe_keys(chunk_global, generator)
+        if path == "metadata":
+            meta = _make_meta_tensors(mesh_device, kv_actual_global=start, slot_idx=0)
+            position = dict(valid_global=_make_scalar_tensor(mesh_device, valid))
+        else:
+            meta = ()
+            position = dict(slot_idx=0, kv_actual_global=start, valid_global=valid)
+        common = dict(layer_idx=layer, num_layers=num_layers, cluster_axis=sp_axis, tp_axis=tp_axis, **position)
+        encoded = to_device(keys.float().clamp(-FOLDED_KEY_LIMIT, FOLDED_KEY_LIMIT), ttnn.bfloat4_b)
+        ttnn.experimental.deepseek_prefill.update_padded_kv_cache(reference_cache, encoded, *meta, **common)
+        ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
+            limited_cache, to_device(keys, ttnn.bfloat16), *meta, **common, key_limit=FOLDED_KEY_LIMIT
+        )
+
+    expected = _cache_rows(reference_cache, mesh_device, sp_axis, tp_axis)
+    got = _cache_rows(limited_cache, mesh_device, sp_axis, tp_axis)
+    written = expected[..., -1] != 0
+    assert int(written.sum()) == sum(-(-end // ttnn.TILE_SIZE) * ttnn.TILE_SIZE - start for start, end in chunks)
+    assert (got[..., -1][written] == 1).all()
+    differing = (got != expected).nonzero()
+    assert differing.numel() == 0, f"{len(differing)} key values differ, first at {differing[0].tolist()}"
+
+
+@pytest.mark.parametrize("mesh_device", [pytest.param((1, 1), id="1x1")], indirect=True)
+@pytest.mark.parametrize(
+    "key_limit, input_dtype, cache_dtype, message",
+    [
+        (0.0, ttnn.bfloat16, ttnn.bfloat4_b, "positive and finite"),
+        (float("inf"), ttnn.bfloat16, ttnn.bfloat4_b, "positive and finite"),
+        (FOLDED_KEY_LIMIT, ttnn.bfloat16, ttnn.bfloat8_b, "key_limit takes a TILE BFLOAT16 input"),
+        (FOLDED_KEY_LIMIT, ttnn.bfloat4_b, ttnn.bfloat4_b, "key_limit takes a TILE BFLOAT16 input"),
+        (None, ttnn.bfloat16, ttnn.bfloat4_b, "cache and input dtype must match"),
+    ],
+    ids=["zero", "infinite", "bfp8_cache", "bfp4_input", "no_limit"],
+)
+def test_update_padded_kv_cache_key_limit_rejects(
+    mesh_device, key_limit, input_dtype, cache_dtype, message, expect_error
+):
+    cache = init_kvpe_cache(
+        kvpe_cache_head_dim=INDEX_KEY_DIM,
+        mesh_device=mesh_device,
+        seq_len=ttnn.TILE_SIZE,
+        mesh_shape=[1, 1],
+        sp_axis=0,
+        num_kvpe_cache_layers=1,
+        dtype=cache_dtype,
+    )
+    keys = ttnn.from_torch(
+        torch.ones(1, 1, ttnn.TILE_SIZE, INDEX_KEY_DIM),
+        device=mesh_device,
+        dtype=input_dtype,
+        layout=ttnn.TILE_LAYOUT,
+    )
+    with expect_error(RuntimeError, message):
+        ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
+            cache, keys, slot_idx=0, kv_actual_global=0, layer_idx=0, num_layers=1, cluster_axis=0, key_limit=key_limit
+        )
