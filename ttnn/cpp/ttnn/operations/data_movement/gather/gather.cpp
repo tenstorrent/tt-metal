@@ -427,10 +427,32 @@ Tensor gather_dispatch(
         dim,
         input_tensor_rank);
 
+    // Input and index are read by one tile grid, that of the index's padded shape, so whole padding tiles go first.
+    if (has_non_default_tile_padding(input_tensor) || has_non_default_tile_padding(input_index_tensor)) {
+        return gather_dispatch(
+            with_default_tile_padding(input_tensor, sub_core_grids),
+            dim,
+            with_default_tile_padding(input_index_tensor, sub_core_grids),
+            memory_config.value_or(input_tensor.memory_config()),
+            std::move(optional_output_tensor),
+            sub_core_grids,
+            use_codegen);
+    }
+
     // For any other dim than the last, the device op works on transposed tensors and its result is transposed back, so
-    // it cannot write the caller's output: gather into a new tensor and copy that into the output.
-    if (optional_output_tensor.has_value() && normalized_dim != static_cast<int8_t>(input_tensor_rank - 1)) {
+    // it cannot write the caller's output: gather into a new tensor and copy that into the output. An output with whole
+    // padding tiles takes the copy too, since the device op writes its pages by the default tile grid.
+    const bool output_is_padded =
+        optional_output_tensor.has_value() && has_non_default_tile_padding(*optional_output_tensor);
+    if (optional_output_tensor.has_value() &&
+        (output_is_padded || normalized_dim != static_cast<int8_t>(input_tensor_rank - 1))) {
         const Tensor& output = *optional_output_tensor;
+        TT_FATAL(
+            !output_is_padded || !sub_core_grids.has_value(),
+            "gather: sub_core_grids is not supported with an output that has whole padding tiles (shape {}, padded "
+            "shape {}): the copy into it uses the whole grid",
+            output.logical_shape(),
+            output.padded_shape());
         TT_FATAL(
             output.logical_shape() == original_index_tensor_lshape,
             "Output tensor shape must be the same as index tensor shape. Got output tensor shape: {} and index tensor "
@@ -459,7 +481,11 @@ Tensor gather_dispatch(
             std::nullopt,
             sub_core_grids,
             use_codegen);
-        ttnn::to_memory_config(result, output.memory_config(), std::nullopt, output);
+        if (output_is_padded) {
+            copy_into_padded_output(result, output);
+        } else {
+            ttnn::to_memory_config(result, output.memory_config(), std::nullopt, output);
+        }
         return output;
     }
 
