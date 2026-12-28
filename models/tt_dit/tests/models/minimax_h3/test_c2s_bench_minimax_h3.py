@@ -11,9 +11,14 @@ file named by `C2S_JOBS` and every job writes its own folder under `C2S_OUT`:
     C2S_OUT/rows.jsonl          one line per job, appended
 
 The jobs file is `{"defaults": {...}, "jobs": [{...}, ...]}` (or a bare list). A job holds the request's keys
-(`c2s_minimax_h3.C2SRequest` documents them: mode, grid, stages, spatial, delta, grids, noise, eta, temporal,
-window, apply_windows, max_masks, handover, stage_forwards, retime, the attn_* keys, decode, audio_noise, start,
-dump_states; `dump_states` writes the kept states into <job>/states/) and the harness's own keys:
+(`c2s_minimax_h3.C2SRequest` documents them: mode, grid, stages, preset, spatial, delta, grids, noise, eta,
+temporal, window, apply_windows, max_masks, handover, stage_forwards, retime, the attn_* keys, decode, audio_noise,
+start, dump_states; `dump_states` writes the kept states into <job>/states/) and the harness's own keys. A mode
+`c2s` job names a `preset` or gives `spatial` and the rest by hand (a key the job gives wins over the preset's; a
+plan by hand, `stage_forwards`, needs neither):
+`"h3"` is the measured H3 setting and the one to use (the laws fitted on the served latents, delta 0.002, eta 0.7,
+window floor 17x12x21, dense above 0.75 / 0.6 of the blocks); `"paper-wan"` is the C2S paper's WAN 2.2 setting for
+comparison (its constants, delta 0.005, eta 0.1, no floor).
 
     name          folder name, unique in the file
     prompt        text, or "CALIBRATED_FOX_PROMPT" for the calibrated fox prompt (the default)
@@ -130,6 +135,7 @@ _JOB_KEYS = {
     "delete_y4m",
     "clip",
     "note",
+    "preset",
     "spatial",
     "delta",
     "grids",
@@ -189,6 +195,7 @@ _PIPELINE_CLASSES = {
 }
 assert tuple(_PIPELINE_CLASSES) == c2s_bench_jobs.PIPELINE_CLASSES, "c2s_bench_jobs.PIPELINE_CLASSES is out of date"
 _C2S_KEYS = (
+    "preset",
     "spatial",
     "delta",
     "grids",

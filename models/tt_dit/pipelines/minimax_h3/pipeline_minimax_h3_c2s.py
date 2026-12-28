@@ -33,6 +33,12 @@ on `c2s_minimax_h3.C2SRequest`). How the modes run here:
   `c2s` takes its stages from `c2s_schedule.build_plan` and grows the grid by SPEED's spectral noise expansion
   (`c2s_spectral.spectral_expand`), after which the stage's first forward runs at the aligned (higher) sigma.
   `delta=None` gives one full-grid stage and is bit-identical to mode `off`.
+- mode `c2s` settings come from a `preset` or by hand (a key the request gives wins; `c2s_minimax_h3.C2S_PRESETS`):
+  `"h3"`, the measured H3 setting and the one to use: the spatial and temporal laws fitted on the served latents
+  (A 40.814, beta 1.969; A 2.685, beta 1.018), delta 0.002, eta 0.7, window floor 17x12x21, dense above 0.75 / 0.6.
+  `"paper-wan"`, the C2S paper's WAN 2.2 setting for comparison: its constants (A 1392.95, beta 2.4977; A 9.9623,
+  beta 1.1262), delta 0.005, eta 0.1, no window floor. Without a preset a request must give `spatial` (only a plan
+  by hand, `stage_forwards`, needs neither).
 
 Window attention (every mode but `off`): a window is a host-made block mask (`c2s_mask`) read by
 `ttnn.transformer.sparse_ring_sdpa`; it is uploaded once per (layout, window), kept in a cache on the pipeline,

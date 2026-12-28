@@ -43,6 +43,9 @@ JOB_KEYS = frozenset(
         "delete_y4m",
         "clip",
         "note",
+        # Mode c2s: a named setting (`C2SRequest.preset`: "h3", the measured H3 setting, or "paper-wan"); the keys
+        # after it fill in or override it.
+        "preset",
         "spatial",
         "delta",
         "grids",

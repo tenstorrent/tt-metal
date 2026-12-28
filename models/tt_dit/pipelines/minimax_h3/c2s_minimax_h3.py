@@ -31,7 +31,18 @@ from pathlib import Path
 import torch
 
 from .c2s_channel_handover import ChannelHandoverSpec, RegridFn
-from .c2s_schedule import C2SConfig, C2SForward, C2SPlan, C2SStage, PowerLaw, aligned_sigma, build_plan, growth_ratio
+from .c2s_schedule import (
+    C2S_DEFAULT_PRESET,
+    C2S_PRESETS as _PRESET_LAWS,
+    C2SConfig,
+    C2SForward,
+    C2SPlan,
+    C2SStage,
+    PowerLaw,
+    aligned_sigma,
+    build_plan,
+    growth_ratio,
+)
 from .c2s_spectral import (
     HANDOVER_GAINS,
     band_catchup,
@@ -79,6 +90,52 @@ C2S_GAIN_SEED_STRIDE = 20000
 # How a ref2va request's reference blocks ride through the coarse stages (`ref_pool`): pooled to the stage grid with
 # the keyframe DCT-crop operator (stage), or kept at their own grid (none).
 C2S_REF_POOLS = ("stage", "none")
+
+
+def _preset_request_keys(laws: Mapping) -> dict:
+    """The request keys of one `c2s_schedule.C2S_PRESETS` entry: its two laws, delta, eta and the window floor."""
+    keys = {
+        "spatial": {"A": laws["spatial"][0], "beta": laws["spatial"][1]},
+        "temporal": {"A": laws["temporal"][0], "beta": laws["temporal"][1]},
+        "delta": laws["delta"],
+        "eta": laws["eta"],
+    }
+    if laws["window_floor"] is not None:
+        keys["window"] = {"floor": list(laws["window_floor"])}
+    return keys
+
+
+# Mode `c2s` presets (the request key `preset`): the keys each one fills in before the request's own keys are read. A
+# key the request gives wins, null included; `window` as a dict merges key by key. `h3` (`C2S_DEFAULT_PRESET`) is the
+# measured H3 setting and the one to use: the spatial and temporal laws fitted on the served latents, delta 0.002,
+# eta 0.7, window floor 17x12x21, a forward whose window would keep more than 0.75 of the blocks on 24x42 tokens (0.6
+# on 20x35) runs dense, coupled noise, re-timing on. `paper-wan` is the C2S paper's WAN 2.2 setting (its constants,
+# delta 0.005, eta 0.1; no floor, no dense-above limit), for comparison: those constants are another model's.
+C2S_PRESETS = {
+    "h3": {
+        **_preset_request_keys(_PRESET_LAWS["h3"]),
+        "attn_dense_above": {"24x42": 0.75, "20x35": 0.6},
+        "noise": "coupled",
+        "retime": True,
+    },
+    "paper-wan": {**_preset_request_keys(_PRESET_LAWS["paper-wan"]), "noise": "coupled", "retime": True},
+}
+
+
+def apply_c2s_preset(value: Mapping) -> dict:
+    """The request dict with its `preset` filled in: every key of `C2S_PRESETS[value["preset"]]` the request does not
+    give (a key given as null stays null; `window` given as a dict merges key by key). The `preset` key stays, so the
+    request records it; the given dict is not changed."""
+    name = value.get("preset")
+    if name not in C2S_PRESETS:
+        raise ValueError(f"c2s preset must be one of {sorted(C2S_PRESETS)}, got {name!r}")
+    filled = dict(value)
+    for key, item in C2S_PRESETS[name].items():
+        if key not in value:
+            filled[key] = item
+        elif key == "window" and isinstance(value[key], Mapping):
+            filled[key] = {**item, **value[key]}
+    return filled
 
 
 # ---------------------------------------------------------------------------------------------- DCT re-grid
@@ -891,7 +948,8 @@ _REQUEST_KEYS = {
     "audio_noise",
     "return_latents",
     "dump_dir",
-    # mode c2s
+    # mode c2s ("preset" fills the keys of `C2S_PRESETS[preset]` the request leaves out)
+    "preset",
     "spatial",
     "delta",
     "grids",
@@ -925,6 +983,7 @@ _REQUEST_KEYS = {
     "vsa_coarse",
 }
 _C2S_ONLY_KEYS = (
+    "preset",
     "spatial",
     "delta",
     "grids",
@@ -1062,7 +1121,11 @@ class C2SRequest:
     mode `off`: the base pipeline. `fixed_grid`: the whole request at `grid`. `stages`: the `stages` list.
     mode `c2s`: the progressive-resolution plan of `c2s_schedule.build_plan`:
 
-    - `spatial` = `{"A": .., "beta": ..}`: power law of the latents' spatial spectrum (needed with `delta` or `eta`);
+    - `preset`: `"h3"` (the measured H3 setting, the one to use) or `"paper-wan"` (the paper's WAN 2.2 setting, for
+      comparison), see `C2S_PRESETS`: it fills every key it holds that the request leaves out (a given key wins,
+      null included; `window` merges key by key). Without a preset the request must give `spatial` (only a plan by
+      hand, `stage_forwards`, needs neither);
+    - `spatial` = `{"A": .., "beta": ..}`: power law of the latents' spatial spectrum;
     - `delta`: the coarse schedule's tolerance; None = one full-grid stage (the base request);
     - `grids`: allowed TOKEN grids `[h_tok, w_tok]` (latent grid = 2x), the full grid is always allowed; the default
       is the 16:9 ladder `C2S_DEFAULT_TOKEN_GRIDS`, so a request on another canvas gives its own list;
@@ -1122,6 +1185,8 @@ class C2SRequest:
     audio_noise: str = "baseline"
     return_latents: bool = False
     dump_dir: str | None = None
+    # The preset the request named (its keys are filled in below; None = every setting given by hand).
+    preset: str | None = None
     spatial: tuple[float, float] | None = None
     delta: float | None = None
     grids: tuple[tuple[int, int], ...] = C2S_DEFAULT_TOKEN_GRIDS
@@ -1169,6 +1234,9 @@ class C2SRequest:
         mode = value.get("mode", "off")
         if mode not in C2S_MODES:
             raise ValueError(f"c2s mode must be one of {C2S_MODES}, got {mode!r}")
+        preset = value.get("preset")
+        if preset is not None and mode == "c2s":  # another mode refuses the key below
+            value = apply_c2s_preset(value)
         decode = value.get("decode", "auto")
         if decode is True:
             decode = "auto"
@@ -1291,10 +1359,14 @@ class C2SRequest:
             if noise not in C2S_NOISE:
                 raise ValueError(f"c2s noise must be one of {C2S_NOISE}, got {noise!r}")
             spatial = _power_law(value.get("spatial"), "spatial")
+            if spatial is None and value.get("stage_forwards") is None:  # a plan by hand evaluates no law
+                raise ValueError(
+                    "c2s mode 'c2s' needs a 'preset' ('h3': the measured H3 setting, the one to use; 'paper-wan': "
+                    "the paper's WAN 2.2 setting, for comparison) or 'spatial' (A, beta); only a plan by hand "
+                    "('stage_forwards') needs neither"
+                )
             delta = _unit_interval(value.get("delta"), "delta")
             eta = _unit_interval(value.get("eta"), "eta")
-            if spatial is None and (delta is not None or eta is not None):
-                raise ValueError("c2s mode 'c2s' needs 'spatial' (A, beta) when 'delta' or 'eta' is set")
             window = window_settings or {}
             if not isinstance(window, Mapping) or set(window) - _WINDOW_KEYS:
                 raise ValueError(f"'window' must be a dict with keys from {sorted(_WINDOW_KEYS)}, got {window!r}")
@@ -1393,6 +1465,7 @@ class C2SRequest:
                     "(they put the model at the sigma the expansion leaves the latents at)"
                 )
             extra = {
+                "preset": None if preset is None else str(preset),
                 "retime": retime,
                 "stage_forwards": stage_forwards,
                 "handover_restart_sigma": handover_restart,
@@ -1439,6 +1512,8 @@ class C2SRequest:
     def c2s_settings(self) -> dict:
         """The mode `c2s` settings as plain JSON types (for reports)."""
         return {
+            # only when the request named one, so a request given by hand reports what it reported before
+            **({} if self.preset is None else {"preset": self.preset}),
             "spatial": None if self.spatial is None else {"A": self.spatial[0], "beta": self.spatial[1]},
             "delta": self.delta,
             "grids": [list(g) for g in self.grids],
@@ -1965,12 +2040,14 @@ __all__ = [
     "C2S_CLEAN_GAINS",
     "C2S_CONTINUOUS_TOKEN_GRIDS",
     "C2S_DECODES",
+    "C2S_DEFAULT_PRESET",
     "C2S_DEFAULT_TOKEN_GRIDS",
     "C2S_GAIN_SEED_STRIDE",
     "C2S_HANDOVER_GAINS",
     "C2S_HANDOVER_MODES",
     "C2S_MODES",
     "C2S_NOISE",
+    "C2S_PRESETS",
     "C2S_REF_POOLS",
     "C2SKeyframeAnchors",
     "C2SPlannedStage",
@@ -1981,6 +2058,7 @@ __all__ = [
     "HandoverGains",
     "REGRID_FUNCTIONS",
     "RegridFn",
+    "apply_c2s_preset",
     "audio_rows_from_latents",
     "build_c2s_plan",
     "condition_block_rows",

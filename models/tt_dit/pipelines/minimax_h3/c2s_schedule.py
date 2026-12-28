@@ -804,6 +804,30 @@ H3_PREFIX_ROWS = 1245  # 39 text tokens + 2 x 603 audio latents of the baseline 
 H3_SIGMA_POINTS = 50
 H3_VIDEO_SHIFT = 12.0
 
+# Named settings (``--preset`` here; the request key ``preset`` of the H3 pipeline's mode c2s, which fills its request
+# keys from these: ``c2s_minimax_h3.C2S_PRESETS``). ``h3`` is the measured H3 setting and the one to use: the spatial
+# and temporal power laws fitted on the served latents, the delta / eta and the window floor of the device runs.
+# ``paper-wan`` is the C2S paper's WAN 2.2 setting (its Tables S1 / S2: constants, delta, eta; no window floor),
+# for comparison only: those constants are another model's.
+C2S_PRESETS = {
+    "h3": {
+        "spatial": (40.81406110037094, 1.9691963311140177),
+        "temporal": (2.684677, 1.017587),
+        "delta": 0.002,
+        "eta": 0.7,
+        "window_floor": (17, 12, 21),
+    },
+    "paper-wan": {
+        "spatial": (1392.95, 2.4977),
+        "temporal": (9.9623, 1.1262),
+        "delta": 0.005,
+        "eta": 0.1,
+        "window_floor": None,
+    },
+}
+C2S_DEFAULT_PRESET = "h3"
+_UNSET = object()  # a command-line option not given (so a preset's value may fill it; "none" given is a value)
+
 
 def _optional_float(text: str) -> Optional[float]:
     return None if text.lower() in ("none", "off", "") else float(text)
@@ -821,10 +845,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         prog="python -m models.tt_dit.pipelines.minimax_h3.c2s_schedule",
         description="Print the C2S plan for the MiniMax-H3 video schedule and the predicted denoise time.",
     )
-    parser.add_argument("--A", type=float, required=True, help="spatial power law A (cycles per short side)")
-    parser.add_argument("--beta", type=float, required=True, help="spatial power law exponent")
-    parser.add_argument("--delta", type=_optional_float, default=None, help="coarse tolerance, or 'none'")
-    parser.add_argument("--eta", type=_optional_float, default=None, help="sparse threshold, or 'none'")
+    parser.add_argument(
+        "--preset",
+        choices=sorted(C2S_PRESETS),
+        default=None,
+        help="a named setting: 'h3' (the measured H3 setting, the one to use) or 'paper-wan' (the paper's WAN 2.2 "
+        "constants, delta 0.005, eta 0.1, no floor); the options below override its values",
+    )
+    parser.add_argument("--A", type=float, default=None, help="spatial power law A (cycles per short side)")
+    parser.add_argument("--beta", type=float, default=None, help="spatial power law exponent")
+    parser.add_argument("--delta", type=_optional_float, default=_UNSET, help="coarse tolerance, or 'none'")
+    parser.add_argument("--eta", type=_optional_float, default=_UNSET, help="sparse threshold, or 'none'")
     parser.add_argument("--tA", type=float, default=None, help="temporal power law A (cycles per clip)")
     parser.add_argument("--tbeta", type=float, default=None, help="temporal power law exponent")
     parser.add_argument(
@@ -852,14 +883,36 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         action="store_true",
         help="run the first forward after an expansion at its scheduled sigma instead of the aligned one",
     )
-    parser.add_argument("--floor", default=None, help="smallest window, wt x wh x ww tokens")
+    parser.add_argument("--floor", default=_UNSET, help="smallest window, wt x wh x ww tokens, or 'none'")
     parser.add_argument("--prefix-rows", type=int, default=H3_PREFIX_ROWS, help="text + audio rows in the sequence")
     parser.add_argument("--json", action="store_true", help="print the plan as JSON instead of the table")
     args = parser.parse_args(argv)
 
+    preset = None if args.preset is None else C2S_PRESETS[args.preset]
+    if (args.A is None) != (args.beta is None):
+        parser.error("--A and --beta go together")
+    if args.A is not None:
+        spatial = PowerLaw(args.A, args.beta)
+    elif preset is not None:
+        spatial = PowerLaw(*preset["spatial"])
+    else:
+        parser.error("give --A and --beta, or --preset %s" % " | ".join(sorted(C2S_PRESETS)))
     if (args.tA is None) != (args.tbeta is None):
         parser.error("--tA and --tbeta go together")
-    temporal = None if args.tA is None else PowerLaw(args.tA, args.tbeta)
+    if args.tA is not None:
+        temporal = PowerLaw(args.tA, args.tbeta)
+    elif preset is not None and preset["temporal"] is not None:
+        temporal = PowerLaw(*preset["temporal"])
+    else:
+        temporal = None
+    delta = args.delta if args.delta is not _UNSET else (None if preset is None else preset["delta"])
+    eta = args.eta if args.eta is not _UNSET else (None if preset is None else preset["eta"])
+    if args.floor is not _UNSET:
+        floor_text = None if args.floor.lower() in ("none", "off", "") else args.floor
+    elif preset is not None and preset["window_floor"] is not None:
+        floor_text = "x".join(str(v) for v in preset["window_floor"])
+    else:
+        floor_text = None
     full = _parse_dims(args.full, 3)
     if args.grids is not None and args.min_short is not None:
         parser.error("give --grids or --min-short, not both")
@@ -870,14 +923,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     else:
         grids = H3_GRIDS
     config = C2SConfig(
-        spatial=PowerLaw(args.A, args.beta),
-        delta=args.delta,
-        eta=args.eta,
+        spatial=spatial,
+        delta=delta,
+        eta=eta,
         temporal=temporal,
         grids=grids,
         min_short=args.min_short,
         min_frames=args.min_frames,
-        window_floor=None if args.floor is None else _parse_dims(args.floor, 3),
+        window_floor=None if floor_text is None else _parse_dims(floor_text, 3),
         retime=not args.no_retime,
     )
     if args.raw_sigmas is not None:
@@ -899,8 +952,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         f"shift {args.shift:g}, {len(plan.forwards)} forwards, {len(plan.stages)} stage(s)"
     )
     print(  # noqa: T201
-        f"spatial A={args.A:g} beta={args.beta:g}; temporal {temporal_text}; delta={args.delta}; eta={args.eta}; "
-        f"grids {grid_text}; window floor {args.floor}; prefix rows {args.prefix_rows}; "
+        f"preset {args.preset or 'none'}; spatial A={spatial.A:g} beta={spatial.beta:g}; temporal {temporal_text}; "
+        f"delta={delta}; eta={eta}; grids {grid_text}; window floor {floor_text}; prefix rows {args.prefix_rows}; "
         f"retime {'off' if args.no_retime else 'on'}"
     )
     print(  # noqa: T201

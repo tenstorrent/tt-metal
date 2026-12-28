@@ -123,6 +123,7 @@ def test_job_keys_hold_the_old_set_and_the_conditioning_keys():
         "vsa_coarse",
         "step_cache",
         "windows_fixed",
+        "preset",
     }
     assert J.PIPELINE_CLASSES == ("base", "turbo", "hyperflow", "fast", "flash", "pdd")
     assert set(J.C2S_REFERENCE_CLASSES) == {"base", "hyperflow", "flash", "pdd"}
@@ -160,6 +161,19 @@ def test_t2va_only_files_load_unchanged(tmp_path):
     # A bare list of jobs is a file without defaults.
     defaults, jobs = J.load_jobs(_write(tmp_path, "bare.json", [{"name": "a", "mode": "off"}]))
     assert defaults == {} and len(jobs) == 1
+
+
+def test_preset_jobs_load(tmp_path):
+    """A mode c2s job may name a preset instead of spelling the setting out (`C2SRequest.preset`); the loader passes
+    the key through, with or without keys that override the preset's values."""
+    spec = {"defaults": {**COMMON, "steps": 50, "pipeline": {"class": "base"}}, "jobs": [
+        {"name": "fox_15s_h3", "mode": "c2s", "preset": "h3"},
+        {"name": "fox_5s_wan_d01", "mode": "c2s", "preset": "paper-wan", "delta": 0.01, "duration_s": 5},
+    ]}  # fmt: skip
+    defaults, jobs = J.load_jobs(_write(tmp_path, "presets.json", spec))
+    assert [(job["preset"], job.get("delta")) for job in jobs] == [("h3", None), ("paper-wan", 0.01)]
+    assert all(J.job_task(job) == "t2va" for job in jobs)
+    assert J.pipeline_spec(defaults, jobs).class_name == "base"
 
 
 def test_existing_job_files_still_load():

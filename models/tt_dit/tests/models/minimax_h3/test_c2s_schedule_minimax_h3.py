@@ -11,10 +11,12 @@ No device. What is pinned:
   (WAN 2.2 720p, 40 steps);
 * the formulas against numbers worked out earlier from the papers;
 * the plan invariants on H3's own schedule and grids;
-* the default cost model against the table it was taken from.
+* the default cost model against the table it was taken from;
+* the two named settings of the command line (``C2S_PRESETS``): ``h3``, the measured H3 setting and the one to
+  use, and ``paper-wan``, the paper's WAN 2.2 setting for comparison.
 
 The constants named ``IMAGE_*``, ``VIDEO_*`` and the two rule functions are inputs of this test that belong
-to those two models. They are not defaults of the library.
+to those two models. They are not defaults of the library (its named settings are the two presets).
 """
 
 import json
@@ -480,7 +482,9 @@ def test_build_plan_argument_checks(expect_error):
 
 # ---------------- 4. Plan invariants on H3's own schedule (50 sigma points, shift 12, 107 x 24 x 42 tokens, four grids)
 
-# Constants of other models (paper Table S1), used only to exercise the rules. H3's own are not measured yet.
+# Constants of other models (paper Table S1), used only to exercise the rules. H3's own fitted law (the `h3`
+# preset) is used in sections 6 and 7.
+H3_SPATIAL = PowerLaw(40.81406110037094, 1.9691963311140177)
 H3_CASES = {
     "wan-delta0.005": dict(spatial=WAN_SPATIAL, delta=0.005, grids=H3_GRIDS),
     "wan-delta0.1": dict(spatial=WAN_SPATIAL, delta=0.1, grids=H3_GRIDS),
@@ -770,29 +774,62 @@ def test_predict_with_windows_a_custom_model_and_overrides(expect_error):
 # --------------------------------------------------------------------------------------------- 6. Command line and JSON
 
 
+def _preset_config(name, **overrides):
+    """A preset of the command line (`c2s.C2S_PRESETS`) as a config on H3's four grids."""
+    laws = c2s.C2S_PRESETS[name]
+    settings = dict(
+        spatial=PowerLaw(*laws["spatial"]),
+        temporal=PowerLaw(*laws["temporal"]),
+        delta=laws["delta"],
+        eta=laws["eta"],
+        grids=H3_GRIDS,
+        window_floor=laws["window_floor"],
+    )
+    settings.update(overrides)
+    return C2SConfig(**settings)
+
+
+def test_presets_are_the_measured_h3_setting_and_the_paper_wan_setting():
+    """`h3` (the default to use) holds H3's fitted laws with the clean delta, eta and window floor; `paper-wan` holds
+    the page's WAN 2.2 constants, delta and eta with no floor."""
+    assert sorted(c2s.C2S_PRESETS) == ["h3", "paper-wan"] and c2s.C2S_DEFAULT_PRESET == "h3"
+    h3, wan = c2s.C2S_PRESETS["h3"], c2s.C2S_PRESETS["paper-wan"]
+    assert set(h3) == set(wan) == {"spatial", "temporal", "delta", "eta", "window_floor"}
+    assert PowerLaw(*h3["spatial"]) == H3_SPATIAL and h3["temporal"] == (2.684677, 1.017587)
+    assert (h3["delta"], h3["eta"], h3["window_floor"]) == (0.002, 0.7, (17, 12, 21))
+    assert PowerLaw(*wan["spatial"]) == WAN_SPATIAL and PowerLaw(*wan["temporal"]) == WAN_TEMPORAL
+    assert (wan["delta"], wan["eta"], wan["window_floor"]) == (PAGE["video"]["delta"], PAGE["video"]["eta"], None)
+
+
 def test_command_line_prints_the_plan(capsys):
-    assert c2s.main(["--A", "1392.95", "--beta", "2.4977", "--delta", "0.005"]) == 0
+    assert c2s.main(["--preset", "h3"]) == 0
     out = capsys.readouterr().out
     assert "49 forwards, 4 stage(s)" in out
-    assert "delta=0.005; eta=None" in out
+    assert "preset h3; spatial A=40.8141 beta=1.9692; temporal A=2.68468 beta=1.01759; delta=0.002; eta=0.7" in out
+    assert "window floor 17x12x21" in out and "retime on" in out
     lines = out.splitlines()
     rows = [line.split() for line in lines if line[:3].strip().isdigit()]
     assert [int(row[0]) for row in rows] == list(range(49))
     assert rows[0][1:4] == ["1.00000", "1.00000", "107x12x21"]
-    assert rows[21][1:6] == ["0.94118", "0.95050", "107x24x42", "1.2000", "dense"]
-    assert rows[48][3] == "107x24x42"
+    assert rows[23][1:6] == ["0.93134", "0.94761", "107x16x28", "1.3333", "dense"]
+    assert rows[30][1:6] == ["0.88372", "0.90119", "107x24x42", "1.2000", "107x22x39"]
+    assert rows[48][3] == "107x24x42" and rows[48][5] == "17x12x21"  # the floor
     assert sum("stage " in line and "forwards" in line for line in lines) == 4
     assert lines[-1].startswith("predicted denoise: ")
-    prediction = build_plan(
-        c2s.shifted_sigmas(50, 12.0), H3_FULL, C2SConfig(spatial=WAN_SPATIAL, delta=0.005, grids=H3_GRIDS)
-    ).predict(prefix_rows=c2s.H3_PREFIX_ROWS)
+    prediction = build_plan(c2s.shifted_sigmas(50, 12.0), H3_FULL, _preset_config("h3")).predict(
+        prefix_rows=c2s.H3_PREFIX_ROWS
+    )
     assert f"{prediction.total_s[0]:.1f} s (form1), {prediction.total_s[1]:.1f} s (form2)" in lines[-1]
+    # the same setting given by hand prints the same table (the preset is a name for these values)
+    by_hand = ["--A", str(H3_SPATIAL.A), "--beta", str(H3_SPATIAL.beta), "--delta", "0.002", "--eta", "0.7"]
+    by_hand += ["--tA", "2.684677", "--tbeta", "1.017587", "--floor", "17x12x21"]
+    assert c2s.main(by_hand) == 0
+    assert capsys.readouterr().out.replace("preset none;", "preset h3;") == out
 
 
 def test_command_line_json_and_options(capsys, expect_error):
-    args = ["--A", "1392.95", "--beta", "2.4977", "--delta", "0.1", "--eta", "0.1"]
-    args += ["--tA", "9.9623", "--tbeta", "1.1262"]
-    assert c2s.main(args + ["--floor", "10x12x21", "--json"]) == 0
+    # the paper's WAN setting with its delta and the window floor overridden
+    assert c2s.main(["--preset", "paper-wan", "--delta", "0.1", "--floor", "10x12x21", "--json"]) == 0
     data = json.loads(capsys.readouterr().out)
     config = C2SConfig(
         spatial=WAN_SPATIAL, temporal=WAN_TEMPORAL, delta=0.1, eta=0.1, grids=H3_GRIDS, window_floor=(10, 12, 21)
@@ -803,21 +840,57 @@ def test_command_line_json_and_options(capsys, expect_error):
     assert data["stages"][-1]["sigmas"][-1] == 0.0
     assert data["config"]["window_floor"] == [10, 12, 21]
 
-    assert c2s.main(["--A", "1392.95", "--beta", "2.4977", "--delta", "none", "--eta", "none"]) == 0
+    assert c2s.main(["--preset", "h3", "--delta", "none", "--eta", "none"]) == 0
     assert "49 forwards, 1 stage(s)" in capsys.readouterr().out
-    assert c2s.main(["--A", "1392.95", "--beta", "2.4977", "--delta", "0.005", "--min-short", "12"]) == 0
+    assert c2s.main(["--preset", "h3", "--min-short", "12"]) == 0
     assert "range from short side 12" in capsys.readouterr().out
     with expect_error(SystemExit, None):
-        c2s.main(["--A", "1392.95", "--beta", "2.4977", "--grids", "12x21", "--min-short", "12"])
+        c2s.main(["--preset", "h3", "--grids", "12x21", "--min-short", "12"])
     with expect_error(SystemExit, None):
-        c2s.main(["--A", "1392.95", "--beta", "2.4977", "--tA", "9.9"])
+        c2s.main(["--preset", "h3", "--tA", "9.9"])
+    capsys.readouterr()
+
+
+def test_command_line_presets_give_their_plans(capsys, expect_error):
+    """`--preset h3` is the measured setting (23 / 4 / 3 / 19 forwards on the four grids); `--preset paper-wan` is
+    the paper's WAN 2.2 setting (11 / 5 / 5 / 28: what a user of those constants gets), the same as the constants
+    given by hand; an explicit option overrides the preset's value; without a preset the law is required."""
+
+    def plan_of(args):
+        assert c2s.main(args + ["--json"]) == 0
+        data = json.loads(capsys.readouterr().out)
+        return data, [stage["count"] for stage in data["stages"]]
+
+    sigmas = c2s.shifted_sigmas(50, 12.0)
+    h3, h3_counts = plan_of(["--preset", "h3"])
+    assert h3_counts == [23, 4, 3, 19]
+    assert h3 == json.loads(json.dumps(build_plan(sigmas, H3_FULL, _preset_config("h3")).to_dict()))
+    assert h3["config"]["window_floor"] == [17, 12, 21]
+    wan, wan_counts = plan_of(["--preset", "paper-wan"])
+    assert wan_counts == [11, 5, 5, 28]
+    assert wan == json.loads(json.dumps(build_plan(sigmas, H3_FULL, _preset_config("paper-wan")).to_dict()))
+    assert wan["config"]["window_floor"] is None
+    by_hand = ["--A", "1392.95", "--beta", "2.4977", "--delta", "0.005", "--eta", "0.1", "--tA", "9.9623"]
+    assert plan_of(by_hand + ["--tbeta", "1.1262"])[0] == wan
+    # the paper's delta on H3's laws, the floor dropped; H3's law on the paper's setting
+    mixed, mixed_counts = plan_of(["--preset", "h3", "--delta", "0.005", "--floor", "none"])
+    assert mixed_counts == [29, 4, 2, 14] and mixed["config"]["window_floor"] is None
+    expected = build_plan(sigmas, H3_FULL, _preset_config("h3", delta=0.005, window_floor=None))
+    assert mixed == json.loads(json.dumps(expected.to_dict()))
+    swapped, _ = plan_of(["--preset", "paper-wan", "--A", str(H3_SPATIAL.A), "--beta", str(H3_SPATIAL.beta)])
+    expected = build_plan(sigmas, H3_FULL, _preset_config("paper-wan", spatial=H3_SPATIAL))
+    assert swapped == json.loads(json.dumps(expected.to_dict()))
+    with expect_error(SystemExit, None):  # neither a preset nor a law
+        c2s.main(["--delta", "0.005"])
+    with expect_error(SystemExit, None):  # not a preset
+        c2s.main(["--preset", "wan"])
+    with expect_error(SystemExit, None):  # half a law
+        c2s.main(["--A", "1392.95"])
     capsys.readouterr()
 
 
 # ------------------------------------------- 7. Fixed grids of the distilled students, and plans without re-timing
 
-# H3's fitted spatial law and the clean setting's delta.
-H3_SPATIAL = PowerLaw(40.81406110037094, 1.9691963311140177)
 # The HyperFlow 8-step adapter's header grid and the FastH3 4-step ladder (raw, before the video shift of 12).
 HYPERFLOW_RAW_GRID = (1.0, 0.931506, 0.839236, 0.703462, 0.5, 0.296538, 0.160764, 0.068494, 0.0)
 FASTH3_RAW_LADDER = (0.999, 0.749, 0.5, 0.25, 0.0)
@@ -909,7 +982,7 @@ def test_plan_without_retime_runs_every_forward_at_its_scheduled_sigma(source):
 
 def test_command_line_raw_sigmas_and_no_retime(capsys):
     raw = ",".join(str(v) for v in HYPERFLOW_RAW_GRID)
-    args = ["--A", str(H3_SPATIAL.A), "--beta", str(H3_SPATIAL.beta), "--delta", "0.002", "--raw-sigmas", raw]
+    args = ["--preset", "h3", "--raw-sigmas", raw]
     assert c2s.main(args) == 0
     out = capsys.readouterr().out
     assert "9 sigma points from the raw grid" in out and "8 forwards, 3 stage(s)" in out and "retime on" in out
@@ -919,8 +992,6 @@ def test_command_line_raw_sigmas_and_no_retime(capsys):
     assert "retime off" in out and "not re-timed" in out and "(aligned from" not in out
     assert c2s.main(args + ["--no-retime", "--json"]) == 0
     data = json.loads(capsys.readouterr().out)
-    plan = build_plan(
-        _shifted(HYPERFLOW_RAW_GRID), H3_FULL, C2SConfig(spatial=H3_SPATIAL, delta=0.002, grids=H3_GRIDS, retime=False)
-    )
+    plan = build_plan(_shifted(HYPERFLOW_RAW_GRID), H3_FULL, _preset_config("h3", retime=False))
     assert data == json.loads(json.dumps(plan.to_dict()))
     assert [s["count"] for s in data["stages"]] == [4, 1, 3] and data["config"]["retime"] is False
