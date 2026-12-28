@@ -118,7 +118,8 @@ def test_versioned_tensorbins_survive_a_missing_matrix(inputs, tmp_path, monkeyp
     cold = block()
     saved = cold._host_sources([0], **kwargs)
     assert len(saved) == len(cache) == 2
-    assert all(p.parent == tmp_path / "projected-v1" for p in cache)
+    assert all(p.parent == cold.host_source_cache for p in cache)
+    assert cold.host_source_cache.name == "projected-v1" and cold.host_source_cache.parent.parent == tmp_path
     assert len(set(inputs["experts"].read)) == len(inputs["experts"].read) == 32
 
     warm = block()
@@ -168,7 +169,7 @@ def test_program_cache_separates_models_but_shares_layers(monkeypatch, router_we
 
     first, other = (build_moe(mesh, i, weights) for i in (0, 2))
     second = build_moe(mesh, 1, {**weights, "gate.weight": weights["gate.weight"].flip(0)})
-    assert torch.equal(checkpoint_ids(first), checkpoint_ids(second))
+    assert not torch.equal(checkpoint_ids(first), checkpoint_ids(second))
     # A different adapter can share mesh and options but need another layout.
     other.model_config = type("OtherConfig", (first.model_config,), {})
     try:
@@ -183,14 +184,17 @@ def test_program_cache_separates_models_but_shares_layers(monkeypatch, router_we
     assert len(released) == 4
 
 
-def test_checkpoint_router_and_flat_sources_share_the_blaze_chip_order(router_weights):
+def test_checkpoint_router_and_flat_sources_share_one_order(router_weights, tmp_path):
     mesh = SimpleNamespace(shape=(4, 4))
     original = torch.arange(512)
     w = router_weights
-    op = build_moe(mesh, 5, w)
-    # Checkpoint groups run down SP before moving to the next TP column.
-    checkpoint = original.view(4, 4, 32).transpose(0, 1).flatten()
-    assert torch.equal(checkpoint_ids(op), checkpoint)
+    op = build_moe(mesh, 5, w, cache_path=tmp_path)
+    checkpoint = checkpoint_ids(op)
+    assert torch.equal(checkpoint.sort().values, original)
+    assert torch.equal(checkpoint_ids(build_moe(mesh, 5, w)), checkpoint)
+    other = build_moe(mesh, 5, {**w, "gate.weight": w["gate.weight"].flip(0)}, cache_path=tmp_path)
+    assert not torch.equal(checkpoint, checkpoint_ids(other))
+    assert other.host_source_cache != op.host_source_cache
     gate = op.host_sd["gate_weights"]
     assert torch.equal(gate["weight"], w["gate.weight"][checkpoint])
     assert torch.equal(gate["e_score_correction_bias"], w["router_biases"][checkpoint])

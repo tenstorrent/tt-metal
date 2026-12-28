@@ -3,15 +3,18 @@
 
 """Flash checkpoint and shortcut inputs for Blaze's shared MoE block."""
 
+import hashlib
 from dataclasses import dataclass
+
+import numpy as np
+import torch
 
 import ttnn
 from models.demos.common.prefill.prefill_chunk import metadata_size_bytes
-from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import MoEBlockPacking, TtMoEBlockFfn, block_order_perm
+from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import MoEBlockPacking, TtMoEBlockFfn
 from models.demos.deepseek_v3_d_p.tt.moe_block.routed_weights import ROUTED_CONVERSION, CheckpointExperts
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_5_flash import FlashAdapter
 
-from .model_config import FlashConfig
 from .stage import CHUNK
 
 
@@ -48,10 +51,35 @@ class _Expert:
         return self.source.weight(self.expert, {"up_proj": "w1", "down_proj": "w2"}[projection])
 
 
+def _expert_order(gate, chips):
+    """Keep co-activated experts on different chips using only the checkpoint router.
+
+    Assign the closest pairs first. The eighth power of positive cosine similarity
+    gives strong pairs priority over many weak matches. Ties use checkpoint order.
+    """
+    if gate.ndim != 2 or not gate.numel() or len(gate) % chips:
+        raise ValueError("Expected a gate matrix with equal expert counts per chip")
+    rows = torch.nn.functional.normalize(gate.detach().float(), dim=1)
+    costs = np.maximum((rows @ rows.T).fill_diagonal_(0).numpy(), 0) ** 8
+    if not np.isfinite(costs).all():
+        raise ValueError("Nonfinite expert similarity")
+    capacity = len(gate) // chips
+    order = np.empty((chips, capacity), dtype=np.int64)
+    used = np.zeros(chips, dtype=np.int32)
+    load = np.zeros((chips, len(gate)))
+    for expert in np.argsort(-costs.max(axis=1), kind="stable"):
+        chip = np.argmin(np.where(used < capacity, load[:, expert], np.inf))
+        order[chip, used[chip]] = expert
+        used[chip] += 1
+        load[chip] += costs[expert]
+    return torch.from_numpy(order.ravel())
+
+
 def build_moe(mesh, layer, w, *, cache_path=None):
     """Translate the checkpoint into the shared MoE block's state dictionary."""
     chips = mesh.shape[0] * mesh.shape[1]
-    router_ids = block_order_perm(mesh, FlashConfig.NUM_ROUTED_EXPERTS // chips)
+    # One physical order for the router, correction bias and weights. No device ID remap.
+    router_ids = _expert_order(w["gate.weight"], chips)
     experts = CheckpointExperts(w["experts"], w["routed_expert_down_proj.weight"])
     state = {
         "gate_weights": {
@@ -70,5 +98,7 @@ def build_moe(mesh, layer, w, *, cache_path=None):
         "routed_expert_weights": [_Expert(experts, e) for e in router_ids.tolist()],
     }
     if cache_path is not None:
-        cache_path = cache_path / ROUTED_CONVERSION
+        # A warm tensorbin is valid only for these owners, including tie breaks.
+        order = hashlib.sha256(str(router_ids.tolist()).encode()).hexdigest()
+        cache_path = cache_path / order / ROUTED_CONVERSION
     return TtMoEBlockFfn(mesh, FlashAdapter(), layer, state_dict=state, host_source_cache=cache_path)
