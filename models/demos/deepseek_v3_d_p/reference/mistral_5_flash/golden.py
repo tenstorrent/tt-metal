@@ -52,6 +52,22 @@ def load_inputs(path, checkpoint, i, start=0):
         return {k: file.get_tensor(k) for k in file.keys()}, source
 
 
+def _write_block_inputs(directory, manifest, records, layer, start):
+    """Take compact block fixtures from the same independently replayed intermediates as the layer trace."""
+    fields = ("attn_norm", "attn_out", "ffn_norm", "mlp_out", "shortcut", "router", "shared_out", "routed_out")
+    key = f"{start}-L{layer}"
+    save_file(
+        {k: records[k].contiguous() for k in fields if k in records},
+        directory / f"{key}.safetensors",
+        metadata=dict(
+            source=manifest["records"][key],
+            start=str(start),
+            layer=str(layer),
+            checkpoint_inputs=json.dumps(manifest["inputs"], sort_keys=True),
+        ),
+    )
+
+
 def cpu_math():
     """Record the CPU reduction settings that can change the last bits of reference tensors."""
     return {
@@ -82,6 +98,8 @@ def record(
     fp8_diagnostic=False,
     layer_records_only=False,
     layer_tail_chunks=None,
+    block_inputs=None,
+    block_layers=None,
 ):
     if chunk_size <= 0 or not tokens:
         raise ValueError("Expected a nonempty prompt and positive chunk size")
@@ -89,10 +107,24 @@ def record(
     if layer_tail_chunks is not None and not 1 <= layer_tail_chunks <= chunks:
         raise ValueError("Layer tail must contain at least one chunk and fit the prompt")
     layer_start = (chunks - (layer_tail_chunks or chunks)) * chunk_size
+    if block_layers is not None and block_inputs is None:
+        raise ValueError("--block-layers requires --block-inputs")
+    if block_inputs is not None:
+        if fp8_diagnostic or chunk_size != 2560 or len(tokens) - layer_start < chunk_size:
+            raise ValueError("Block fixtures need a retained full 2560-token FP32 reference chunk")
+        if block_inputs.resolve() == dest.resolve():
+            raise ValueError("Keep the block fixtures separate from their source traces")
+        if block_inputs.exists():
+            raise FileExistsError(block_inputs)
     dest.mkdir(parents=True, exist_ok=False)
+    if block_inputs is not None:
+        block_inputs.mkdir(parents=True, exist_ok=False)
     ref = NemoChonkReference(path, fp8_diagnostic=fp8_diagnostic)
     if len(tokens) > ref.cfg["max_position_embeddings"] or min(tokens) < 0 or max(tokens) >= ref.cfg["vocab_size"]:
         raise ValueError("Invalid token ID or prompt length")
+    if block_layers is not None and not set(block_layers).issubset(ref.layer_ids):
+        ref.ckpt.close()
+        raise ValueError("Unknown block layer")
     primary = ref.new_state(len(tokens))
     manifest = {
         "profile": "torch-fp32-bf16-weights-fp8-storage" if fp8_diagnostic else ORIGINAL_PROFILE,
@@ -167,6 +199,12 @@ def record(
                     }
                 if start >= layer_start:
                     write(f"{start}-L{i}", selected)
+                    if (
+                        block_inputs is not None
+                        and end - start == chunk_size
+                        and (block_layers is None or i in block_layers)
+                    ):
+                        _write_block_inputs(block_inputs, manifest, records, i, start)
                 elif not all(
                     torch.isfinite(v).all() for k, v in records.items() if k == "out" or k.startswith("post.")
                 ):
@@ -212,6 +250,10 @@ if __name__ == "__main__":
     parser.add_argument("--fp8-diagnostic", action="store_true")
     parser.add_argument("--layer-records-only", action="store_true")
     parser.add_argument("--layer-tail-chunks", type=int, help="Retain layer snapshots only for the final N chunks")
+    parser.add_argument("--block-inputs", type=Path, help="Also save verified full chunks for the shared block suites")
+    parser.add_argument(
+        "--block-layers", type=int, nargs="+", help="Restrict block fixtures to these layers (default all)"
+    )
     args = parser.parse_args()
     tokens = args.tokens if args.token_file is None else json.loads(args.token_file.read_text())
     if not isinstance(tokens, list) or any(type(t) is not int for t in tokens):
@@ -224,4 +266,6 @@ if __name__ == "__main__":
         fp8_diagnostic=args.fp8_diagnostic,
         layer_records_only=args.layer_records_only,
         layer_tail_chunks=args.layer_tail_chunks,
+        block_inputs=args.block_inputs,
+        block_layers=args.block_layers,
     )

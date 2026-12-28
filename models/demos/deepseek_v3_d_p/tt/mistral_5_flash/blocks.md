@@ -75,7 +75,10 @@ the full [local checks](README.md#local-checks) for qualification.
 ## Feed-forward and attention timings
 
 Use a JSON array of at least 2,560 input token IDs in `$token_file`. Reuse matching
-existing records when available. The first two commands prepare reference data offline.
+existing records when available. The offline recorder can save block inputs during the same
+verified pass as the golden trace. Keep the output directories separate. It writes full retained
+chunks only. Omit `--block-layers` for every layer or combine it with `--layer-tail-chunks`
+to bound disk usage on long prompts.
 If a fixture lacks the projected BFP4_B reference, the tests reuse it in the
 checkpoint's TTNN cache after the first evaluation. The key includes the layer,
 input tensors, routing, conversion code and CPU math settings. Device outputs
@@ -84,8 +87,8 @@ and timings are always measured again.
 ```bash
 export M5_GOLDEN="$work/golden" M5_BLOCK_INPUTS="$work/blocks-in"
 python -m "$mod.reference.mistral_5_flash.golden" "$M5_CHECKPOINT" "$M5_GOLDEN" \
-    --token-file "$token_file" --chunk-size 2560 --layer-records-only
-python -m "$mod.tests.mistral_5_flash.block_inputs" "$M5_CHECKPOINT" "$M5_GOLDEN" "$M5_BLOCK_INPUTS" --routed-bfp4
+    --token-file "$token_file" --chunk-size 2560 --layer-records-only \
+    --block-inputs "$M5_BLOCK_INPUTS" --block-layers 0 2 3 5 41
 moe="$pkg/tests/moe_block/test_moe_block_models.py"
 M5_RANK=0 bash "$launcher" --half top -- \
     "$pkg/tests/pcc/test_ffn.py::test_ffn_checkpoint_perf" \
@@ -94,6 +97,10 @@ M5_RANK=0 bash "$launcher" --half top -- \
     "$moe::test_moe_block_checkpoint_perf" -k "not moe41" -s
 M5_RANK=1 bash "$launcher" --half bottom -- "$moe::test_moe_block_checkpoint_perf" -k moe41 -s
 ```
+
+For an existing compact trace missing inputs, recover the standalone extractor with
+`git show f6b18ad7988:models/demos/deepseek_v3_d_p/tests/mistral_5_flash/block_inputs.py > "$work/block_inputs.py"`.
+Run `python "$work/block_inputs.py" --help` to choose the layer, chunk and optional offline BFP4_B report.
 
 For the full block sweep, select all four test nodes on each half, set `M5_SWEEP_BLOCKS=1`
 and omit the layer filter. Each rank collects 46 blocks and checks 84 start positions.
