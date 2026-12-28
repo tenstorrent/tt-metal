@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import ttnn
+from models.demos.vision.segmentation.segformer.tt.common import activation_memory_config
 from models.demos.vision.segmentation.segformer.tt.ttnn_segformer_attention import TtSegformerAttention
 from models.demos.vision.segmentation.segformer.tt.ttnn_segformer_mix_ffn import TtSegformerMixFFN
 
@@ -28,7 +29,7 @@ class TtSegformerLayer:
                 hidden_states,
                 weight=parameters.layer_norm_1.weight,
                 bias=parameters.layer_norm_1.bias,
-                memory_config=ttnn.L1_MEMORY_CONFIG,
+                memory_config=activation_memory_config(device),
                 compute_kernel_config=ttnn.WormholeComputeKernelConfig(
                     math_fidelity=ttnn.MathFidelity.LoFi,
                 ),
@@ -52,7 +53,7 @@ class TtSegformerLayer:
                 hidden_states,
                 weight=parameters.layer_norm_2.weight,
                 bias=parameters.layer_norm_2.bias,
-                memory_config=ttnn.L1_MEMORY_CONFIG,
+                memory_config=activation_memory_config(device),
                 compute_kernel_config=ttnn.WormholeComputeKernelConfig(
                     math_fidelity=ttnn.MathFidelity.LoFi,
                 ),

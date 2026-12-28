@@ -20,7 +20,7 @@ from models.demos.vision.segmentation.segformer.tests.pcc.test_segformer_decode_
 from models.demos.vision.segmentation.segformer.tests.pcc.test_segformer_model import (
     create_custom_mesh_preprocessor as create_custom_preprocessor_model,
 )
-from models.demos.vision.segmentation.segformer.tt.common import height_sharded_input_memory_config
+from models.demos.vision.segmentation.segformer.tt.common import input_memory_config
 from models.demos.vision.segmentation.segformer.tt.ttnn_segformer_for_semantic_segmentation import (
     TtSegformerForSemanticSegmentation,
 )
@@ -130,7 +130,7 @@ class SegformerTestInfra:
 
         assert n % self.num_devices == 0, f"n isn't evenly divided by the available number of devices"
         n = n // self.num_devices if n // self.num_devices != 0 else n
-        input_mem_config = height_sharded_input_memory_config(device, [n, c, h, w])
+        input_mem_config = input_memory_config(device, [n, c, h, w])
         # torch_input_tensor = torch_input_tensor.permute(0, 2, 3, 1)
         # torch_input_tensor = F.pad(torch_input_tensor, (0, 13))
         input_tensor = [torch_input_tensor[i].unsqueeze(0) for i in range(torch_input_tensor.shape[0])]
@@ -141,6 +141,9 @@ class SegformerTestInfra:
 
     def setup_dram_sharded_input(self, device, torch_input_tensor=None):
         tt_inputs_host, input_mem_config = self.setup_l1_sharded_input(device)
+        if not input_mem_config.is_sharded():
+            # An input the model reads from DRAM waits there interleaved.
+            return tt_inputs_host, ttnn.DRAM_MEMORY_CONFIG, input_mem_config
         dram_grid_size = device.dram_grid_size()
         dram_shard_spec = ttnn.ShardSpec(
             ttnn.CoreRangeSet(

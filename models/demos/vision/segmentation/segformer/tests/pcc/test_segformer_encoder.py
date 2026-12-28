@@ -16,7 +16,10 @@ from models.demos.vision.segmentation.segformer.tests.pcc.test_segformer_layer i
 from models.demos.vision.segmentation.segformer.tests.pcc.test_segformer_overlap_path_embeddings import (
     create_custom_mesh_preprocessor as create_customer_preprocessor_overlap_path,
 )
-from models.demos.vision.segmentation.segformer.tt.common import preprocess_layernorm_parameter
+from models.demos.vision.segmentation.segformer.tt.common import (
+    activation_memory_config,
+    preprocess_layernorm_parameter,
+)
 from models.demos.vision.segmentation.segformer.tt.ttnn_segformer_encoder import TtSegformerEncoder
 from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 
@@ -112,7 +115,7 @@ def test_segformer_encoder(batch_size, num_channels, height, width, device, mode
         ttnn_input_tensor = ttnn.from_torch(
             torch_input_tensor_permuted,
             dtype=ttnn.bfloat16,
-            memory_config=ttnn.L1_MEMORY_CONFIG,
+            memory_config=activation_memory_config(device),
             device=device,
             layout=ttnn.ROW_MAJOR_LAYOUT,
         )

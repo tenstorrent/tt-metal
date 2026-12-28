@@ -5,9 +5,20 @@
 import math
 
 import ttnn
-from models.demos.vision.segmentation.segformer.tt.common import Conv
+from models.demos.vision.segmentation.segformer.tt.common import (
+    FULL_PLAN_MIN_CORES,
+    TILE_SIZE,
+    Conv,
+    activation_memory_config,
+    fits_in_l1,
+    largest_divisor_at_most,
+    reduced_grid,
+)
 from models.demos.vision.segmentation.segformer.tt.ttnn_segformer_mlp import TtSegformerMLP
 from tt_py_test_utils_common.ttnn_utility_functions import get_shard_grid_from_num_cores
+
+# Bilinear upsample takes its channels in multiples of a tile's width.
+CHANNEL_ALIGNMENT = 32
 
 
 def torch_to_ttnn(input, device, layout=ttnn.TILE_LAYOUT):
@@ -48,55 +59,84 @@ class TtSegformerDecodeHead:
 
         self.config = config
 
+    @staticmethod
+    def _upsample_from_dram(device, encoder_hidden_state, scale, out_size):
+        """The row-major map in DRAM upsampled by scale, as DRAM pieces of its channels.
+
+        Bilinear upsample writes its output sharded in L1, so each piece holds as many channels as fit there.
+        """
+        if scale == 1:
+            return [encoder_hidden_state]
+        grid = device.compute_with_storage_grid_size()
+        batch_size, height, width, channels = encoder_hidden_state.shape
+        piece = CHANNEL_ALIGNMENT
+        for candidate in range(channels, CHANNEL_ALIGNMENT - 1, -CHANNEL_ALIGNMENT):
+            if channels % candidate == 0 and fits_in_l1(
+                device, batch_size * out_size * out_size * candidate * 2 // (grid.x * grid.y)
+            ):
+                piece = candidate
+                break
+        pieces = []
+        for start in range(0, channels, piece):
+            channel_slice = ttnn.slice(
+                encoder_hidden_state, [0, 0, 0, start], [batch_size, height, width, start + piece]
+            )
+            pieces.append(
+                ttnn.upsample(
+                    channel_slice,
+                    scale_factor=(scale, scale),
+                    mode="bilinear",
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
+            )
+            ttnn.deallocate(channel_slice)
+        ttnn.deallocate(encoder_hidden_state)
+        return pieces
+
     def __call__(self, device, encoder_hidden_states: ttnn.bfloat8_b, parameters) -> ttnn.Tensor:
         batch_size = encoder_hidden_states[-1].shape[0]
+        # Every stage's map is upsampled to the first stage's size.
+        out_size = int(math.sqrt(encoder_hidden_states[0].shape[-2]))
+        memory_config = activation_memory_config(device)
 
-        all_hidden_states = ()
-        concated_tensor = 0
-        index = 0
-        for encoder_hidden_state, mlp in zip(encoder_hidden_states, self.linear_c):
+        stage_maps = []
+        for index, (encoder_hidden_state, mlp) in enumerate(zip(encoder_hidden_states, self.linear_c)):
             height = width = int(math.sqrt(encoder_hidden_state.shape[-2]))
             encoder_hidden_state = mlp(device, encoder_hidden_state, parameters=parameters["linear_c"][index])
-            if encoder_hidden_state.shape[-2] == 256:
+            # A tiled tensor reshapes to rows of width tokens only when they fill whole tiles.
+            if width % TILE_SIZE:
                 encoder_hidden_state = ttnn.to_layout(encoder_hidden_state, layout=ttnn.ROW_MAJOR_LAYOUT)
             encoder_hidden_state = ttnn.reshape(encoder_hidden_state, (batch_size, height, width, -1))
+            encoder_hidden_state = ttnn.to_layout(encoder_hidden_state, layout=ttnn.ROW_MAJOR_LAYOUT)
+            scale = out_size // width
+            if reduced_grid(device):
+                stage_maps.append(self._upsample_from_dram(device, encoder_hidden_state, scale, out_size))
+                continue
 
-            ncores = 64
-
-            shard_grid = get_shard_grid_from_num_cores(ncores, device)
-            shard_orientation = ttnn.ShardOrientation.ROW_MAJOR
-            shard_height = math.ceil(
-                encoder_hidden_state.shape[0] * encoder_hidden_state.shape[1] * encoder_hidden_state.shape[2] / ncores
+            rows = batch_size * height * width
+            ncores = largest_divisor_at_most(rows, FULL_PLAN_MIN_CORES)
+            shard_spec = ttnn.ShardSpec(
+                get_shard_grid_from_num_cores(ncores, device),
+                (rows // ncores, encoder_hidden_state.shape[3]),
+                ttnn.ShardOrientation.ROW_MAJOR,
             )
-            shard_width = encoder_hidden_state.shape[3]
-            shard_spec = ttnn.ShardSpec(shard_grid, (shard_height, shard_width), shard_orientation)
             input_memory_config = ttnn.MemoryConfig(
                 ttnn.types.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.types.BufferType.L1, shard_spec
             )
-
-            encoder_hidden_state = ttnn.to_layout(encoder_hidden_state, layout=ttnn.ROW_MAJOR_LAYOUT)
             encoder_hidden_state = ttnn.to_memory_config(encoder_hidden_state, memory_config=input_memory_config)
 
-            encoder_hidden_state = ttnn.upsample(
-                encoder_hidden_state,
-                scale_factor=(128 // encoder_hidden_state.shape[2], 128 // encoder_hidden_state.shape[2]),
-                mode="bilinear",
-            )
+            encoder_hidden_state = ttnn.upsample(encoder_hidden_state, scale_factor=(scale, scale), mode="bilinear")
 
             encoder_hidden_state_to_concat = ttnn.to_memory_config(
-                encoder_hidden_state, ttnn.L1_MEMORY_CONFIG, dtype=ttnn.bfloat16
+                encoder_hidden_state, memory_config, dtype=ttnn.bfloat16
             )
-
             ttnn.deallocate(encoder_hidden_state)
-            all_hidden_states += (encoder_hidden_state_to_concat,)
+            stage_maps.append([encoder_hidden_state_to_concat])
 
-            index += 1
-
-        concated_tensor = ttnn.concat(all_hidden_states[::-1], dim=3, memory_config=ttnn.L1_MEMORY_CONFIG)
-        ttnn.deallocate(all_hidden_states[0])
-        ttnn.deallocate(all_hidden_states[1])
-        ttnn.deallocate(all_hidden_states[2])
-        ttnn.deallocate(all_hidden_states[3])
+        maps = [stage_map for stage in stage_maps[::-1] for stage_map in stage]
+        concated_tensor = ttnn.concat(maps, dim=3, memory_config=memory_config)
+        for stage_map in maps:
+            ttnn.deallocate(stage_map)
 
         concated_tensor_tile = ttnn.to_layout(
             concated_tensor, ttnn.TILE_LAYOUT, dtype=ttnn.bfloat8_b, memory_config=ttnn.DRAM_MEMORY_CONFIG

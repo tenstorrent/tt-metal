@@ -13,6 +13,7 @@ from models.demos.vision.segmentation.segformer.reference.segformer_efficient_se
     SegformerEfficientSelfAttention,
 )
 from models.demos.vision.segmentation.segformer.tt.common import (
+    activation_memory_config,
     preprocess_layernorm_parameter,
     preprocess_linear_bias,
     preprocess_linear_weight,
@@ -109,7 +110,7 @@ def test_segformer_efficient_selfattention(
         torch_input_tensor,
         dtype=ttnn.bfloat8_b,
         device=device,
-        memory_config=ttnn.L1_MEMORY_CONFIG,
+        memory_config=activation_memory_config(device),
         layout=ttnn.TILE_LAYOUT,
     )
 

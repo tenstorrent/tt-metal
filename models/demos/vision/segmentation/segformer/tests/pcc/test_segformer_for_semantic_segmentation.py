@@ -23,6 +23,7 @@ from models.demos.vision.segmentation.segformer.tests.pcc.test_segformer_decode_
 from models.demos.vision.segmentation.segformer.tests.pcc.test_segformer_model import (
     create_custom_mesh_preprocessor as create_custom_preprocessor_model,
 )
+from models.demos.vision.segmentation.segformer.tt.common import activation_memory_config, input_memory_config
 from models.demos.vision.segmentation.segformer.tt.ttnn_segformer_for_semantic_segmentation import (
     TtSegformerForSemanticSegmentation,
 )
@@ -103,7 +104,7 @@ def test_segformer_for_semantic_segmentation(device, model_location_generator):
 
     if not sharded_input_enabled:
         ttnn_input_tensor = ttnn.from_torch(
-            inputs.pixel_values, dtype=ttnn.bfloat16, memory_config=ttnn.L1_MEMORY_CONFIG, device=device
+            inputs.pixel_values, dtype=ttnn.bfloat16, memory_config=activation_memory_config(device), device=device
         )
     else:
         n, c, h, w = inputs.pixel_values.shape
@@ -111,11 +112,7 @@ def test_segformer_for_semantic_segmentation(device, model_location_generator):
             c = min_channels
         elif c % min_channels != 0:
             c = ((c // min_channels) + 1) * min_channels
-        input_mem_config = ttnn.create_sharded_memory_config(
-            [n, c, h, w],
-            ttnn.CoreGrid(x=8, y=8),
-            ttnn.ShardStrategy.HEIGHT,
-        )
+        input_mem_config = input_memory_config(device, [n, c, h, w])
         ttnn_input_tensor = ttnn.from_torch(
             inputs.pixel_values,
             dtype=ttnn.bfloat16,

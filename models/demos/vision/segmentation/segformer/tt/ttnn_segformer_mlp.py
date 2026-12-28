@@ -3,51 +3,52 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import ttnn
+from models.demos.vision.segmentation.segformer.tt.common import (
+    ATTENTION_BLOCK_SHARD_MIN_CHANNELS,
+    TILE_SIZE,
+    activation_core_grid,
+    activation_memory_config,
+    largest_divisor_at_most,
+    plan_core_grid,
+    reduced_grid,
+    row_and_column_tiles,
+    sharded_output_memory_config,
+    to_sharded,
+)
 
-program_configs = {
-    "linear_config_4096": ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
-        compute_with_storage_grid_size=(4, 8),
-        in0_block_w=2,
+# The decoder's sharded linears run on up to this many columns of cores.
+MLP_GRID_COLUMNS = 4
+# Output tiles a matmul subblock may hold: the destination registers' bfloat16 capacity without fp32 accumulation.
+MAX_SUBBLOCK_TILES = 8
+
+
+def program_config(core_grid, shape, out_features, block):
+    """Program config of a linear of shape's activation, sharded over core_grid, to out_features."""
+    row_tiles, k_tiles = row_and_column_tiles(shape)
+    n_tiles = out_features // TILE_SIZE
+    if block:
+        per_core_n = n_tiles // core_grid.x
+        return ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
+            compute_with_storage_grid_size=(core_grid.x, core_grid.y),
+            in0_block_w=k_tiles // core_grid.x,
+            out_subblock_h=1,
+            out_subblock_w=largest_divisor_at_most(per_core_n, MAX_SUBBLOCK_TILES),
+            per_core_M=row_tiles // core_grid.y,
+            per_core_N=per_core_n,
+            transpose_mcast=False,
+            fused_activation=None,
+        )
+    return ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+        compute_with_storage_grid_size=(core_grid.x, core_grid.y),
+        in0_block_w=k_tiles,
         out_subblock_h=1,
-        out_subblock_w=2,
-        per_core_M=4,
-        per_core_N=8,
+        out_subblock_w=largest_divisor_at_most(n_tiles, MAX_SUBBLOCK_TILES),
+        per_core_M=row_tiles // core_grid.num_cores,
+        per_core_N=n_tiles,
         fuse_batch=True,
         fused_activation=None,
         mcast_in0=False,
-    ),
-    "linear_config_16384": ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
-        compute_with_storage_grid_size=(4, 8),
-        in0_block_w=1,
-        out_subblock_h=1,
-        out_subblock_w=8,
-        per_core_M=16,
-        per_core_N=8,
-        fuse_batch=True,
-        fused_activation=None,
-        mcast_in0=False,
-    ),
-    "linear_config_1024": ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
-        compute_with_storage_grid_size=(5, 8),
-        in0_block_w=1,
-        out_subblock_h=1,
-        out_subblock_w=1,
-        per_core_M=4,
-        per_core_N=8,
-        transpose_mcast=False,
-        fused_activation=None,
-    ),
-    "linear_config_256": ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
-        compute_with_storage_grid_size=(4, 8),
-        in0_block_w=1,
-        out_subblock_h=1,
-        out_subblock_w=1,
-        per_core_M=1,
-        per_core_N=2,
-        transpose_mcast=False,
-        fused_activation=None,
-    ),
-}
+    )
 
 
 class TtSegformerMLP:
@@ -55,58 +56,35 @@ class TtSegformerMLP:
         super().__init__()
 
     def __call__(self, device, hidden_states: ttnn.Tensor, parameters):
-        mm_f_x_strategy = ttnn.ShardStrategy.HEIGHT
-        mm_f_x_memory_config = ttnn.L1_HEIGHT_SHARDED_MEMORY_CONFIG
-        mm_f_y = 8
-        if (hidden_states.shape[-2] == 256) and (hidden_states.shape[-1] == 256):
-            mm_f_x = 4
-            mm_f_x_strategy = ttnn.ShardStrategy.BLOCK
-            mm_f_x_memory_config = ttnn.L1_BLOCK_SHARDED_MEMORY_CONFIG
-            mm_prog_config = program_configs["linear_config_256"]
-        elif (hidden_states.shape[-2] == 1024) and (hidden_states.shape[-1] == 160):
-            mm_f_x = 5
-            mm_f_x_strategy = ttnn.ShardStrategy.BLOCK
-            mm_f_x_memory_config = ttnn.L1_BLOCK_SHARDED_MEMORY_CONFIG
-            mm_prog_config = program_configs["linear_config_1024"]
-        elif (hidden_states.shape[-2] == 4096) and (hidden_states.shape[-1] == 64):
-            mm_f_x = 4
-            mm_prog_config = program_configs["linear_config_4096"]
-        elif (hidden_states.shape[-2] == 16384) and (hidden_states.shape[-1] == 32):
-            mm_f_x = 4
-            mm_prog_config = program_configs["linear_config_16384"]
+        channels = hidden_states.shape[-1]
+        out_features = parameters.proj.weight.shape[-1]
+        block = channels >= ATTENTION_BLOCK_SHARD_MIN_CHANNELS
 
         hidden_states = ttnn.to_layout(hidden_states, ttnn.TILE_LAYOUT)
 
-        if (hidden_states.shape[-2] == 1024) and (hidden_states.shape[-1] == 160):
-            # TODO: convert it to sharding
-            hidden_states = ttnn.linear(
+        # A block-sharded linear needs its input and output tiles to split evenly over the core columns.
+        if reduced_grid(device) or (
+            block and ((channels // TILE_SIZE) % MLP_GRID_COLUMNS or (out_features // TILE_SIZE) % MLP_GRID_COLUMNS)
+        ):
+            return ttnn.linear(
                 hidden_states,
                 parameters.proj.weight,
                 bias=parameters.proj.bias,
-                memory_config=ttnn.L1_MEMORY_CONFIG,
-                core_grid=ttnn.CoreGrid(y=8, x=8),
+                memory_config=activation_memory_config(device),
+                core_grid=plan_core_grid(device),
                 compute_kernel_config=ttnn.WormholeComputeKernelConfig(
                     math_fidelity=ttnn.MathFidelity.LoFi,
                 ),
             )
-        else:
-            hidden_states = ttnn.to_memory_config(
-                hidden_states,
-                memory_config=ttnn.create_sharded_memory_config(
-                    hidden_states.shape,
-                    core_grid=ttnn.CoreGrid(y=mm_f_y, x=mm_f_x),
-                    strategy=mm_f_x_strategy,
-                    orientation=ttnn.ShardOrientation.ROW_MAJOR,
-                ),
-                dtype=ttnn.bfloat8_b,
-            )
-            hidden_states = ttnn.linear(
-                hidden_states,
-                parameters.proj.weight,
-                bias=parameters.proj.bias,
-                memory_config=mm_f_x_memory_config,
-                program_config=mm_prog_config,
-                dtype=ttnn.bfloat8_b,
-            )
 
-        return hidden_states
+        core_grid = activation_core_grid(device, hidden_states.shape, block, max_x=MLP_GRID_COLUMNS)
+        mm_prog_config = program_config(core_grid, hidden_states.shape, out_features, block)
+        hidden_states = to_sharded(device, hidden_states, core_grid, block, dtype=ttnn.bfloat8_b)
+        return ttnn.linear(
+            hidden_states,
+            parameters.proj.weight,
+            bias=parameters.proj.bias,
+            memory_config=sharded_output_memory_config(device, block),
+            program_config=mm_prog_config,
+            dtype=ttnn.bfloat8_b,
+        )

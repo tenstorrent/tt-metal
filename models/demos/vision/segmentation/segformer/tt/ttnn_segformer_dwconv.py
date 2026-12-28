@@ -3,42 +3,63 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import ttnn
-from models.demos.vision.segmentation.segformer.tt.common import Conv
+from models.demos.vision.segmentation.segformer.tt.common import TILE_SIZE, Conv, reduced_grid, replica_to_torch
+
+# Depthwise convs with at least this many channels are block-sharded; narrower ones are height-sharded.
+BLOCK_SHARD_MIN_CHANNELS = 512
+# Block-sharded depthwise convs with at least this many channels take 32-row activation blocks, to fit in L1.
+SMALL_ACT_BLOCK_MIN_CHANNELS = 1024
+# On a reduced grid a depthwise conv runs on pieces of at most this many channels: its weights for all of its
+# channels would not fit on the few cores.
+REDUCED_GRID_MAX_CHANNELS = 256
 
 
 class TtSegformerDWConv:
     def __init__(self, parameters, dim, activation=ttnn.UnaryWithParam(ttnn.UnaryOpType.GELU)):
         super().__init__()
-        if dim == 1024:
-            self.dwconv = Conv(
-                [1, 1, 1, 1],
-                parameters=parameters["dwconv"],
-                groups=dim,
-                height_sharding=False,
-                act_block_h=32,
-                dtype=ttnn.bfloat8_b,
-                activation=activation,
-                reshard=True,
+        self.parameters = parameters["dwconv"]
+        self.activation = activation
+        self.dwconv = Conv(
+            [1, 1, 1, 1],
+            parameters=self.parameters,
+            groups=dim,
+            height_sharding=dim < BLOCK_SHARD_MIN_CHANNELS,
+            act_block_h=32 if dim >= SMALL_ACT_BLOCK_MIN_CHANNELS else None,
+            dtype=ttnn.bfloat8_b,
+            activation=activation,
+            reshard=True,
+        )
+        self.dim = dim
+        self.piece_convs = None
+
+    def _make_piece_convs(self):
+        """Height-sharded depthwise convs on the widest equal pieces of the channels, of whole tiles, that are at
+        most REDUCED_GRID_MAX_CHANNELS wide. Each channel of a depthwise conv depends on its own input channel only."""
+        piece = next(
+            width
+            for width in range(min(self.dim, REDUCED_GRID_MAX_CHANNELS), TILE_SIZE - 1, -TILE_SIZE)
+            if self.dim % width == 0
+        )
+        weight = replica_to_torch(self.parameters["weight"])
+        bias = replica_to_torch(self.parameters["bias"])
+        return [
+            (
+                start,
+                start + piece,
+                Conv(
+                    [1, 1, 1, 1],
+                    parameters={
+                        "weight": ttnn.from_torch(weight[start : start + piece], dtype=ttnn.bfloat16),
+                        "bias": ttnn.from_torch(bias[..., start : start + piece], dtype=ttnn.bfloat16),
+                    },
+                    groups=piece,
+                    dtype=ttnn.bfloat8_b,
+                    activation=self.activation,
+                    reshard=True,
+                ),
             )
-        elif dim == 640:
-            self.dwconv = Conv(
-                [1, 1, 1, 1],
-                parameters=parameters["dwconv"],
-                groups=dim,
-                height_sharding=False,
-                dtype=ttnn.bfloat8_b,
-                activation=activation,
-                reshard=True,
-            )
-        else:
-            self.dwconv = Conv(
-                [1, 1, 1, 1],
-                parameters=parameters["dwconv"],
-                groups=dim,
-                dtype=ttnn.bfloat8_b,
-                activation=activation,
-                reshard=True,
-            )
+            for start in range(0, self.dim, piece)
+        ]
 
     def __call__(
         self,
@@ -47,14 +68,24 @@ class TtSegformerDWConv:
         height: int,
         width: int,
     ):
-        if len(hidden_states.shape) == 3:
-            batch_size, seq_len, num_channels = hidden_states.shape
-        elif len(hidden_states.shape) == 4:
-            batch_size, __, seq_len, num_channels = hidden_states.shape
-        if seq_len == 256:
+        batch_size, num_channels = hidden_states.shape[0], hidden_states.shape[-1]
+        # A tiled tensor reshapes to rows of width tokens only when they fill whole tiles.
+        if width % TILE_SIZE:
             hidden_states = ttnn.to_layout(hidden_states, ttnn.ROW_MAJOR_LAYOUT)
         hidden_states = ttnn.reshape(hidden_states, (batch_size, height, width, num_channels))
 
-        hidden_states = self.dwconv(device, hidden_states)
+        if not reduced_grid(device) or num_channels <= REDUCED_GRID_MAX_CHANNELS:
+            return self.dwconv(device, hidden_states)
 
-        return hidden_states
+        if self.piece_convs is None:
+            self.piece_convs = self._make_piece_convs()
+        outputs = []
+        for start, end, conv in self.piece_convs:
+            piece = ttnn.slice(hidden_states, [0, 0, 0, start], [batch_size, height, width, end])
+            output, out_height, out_width = conv(device, piece)
+            outputs.append(output)
+        ttnn.deallocate(hidden_states)
+        hidden_states = ttnn.concat(outputs, dim=-1, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        for output in outputs:
+            ttnn.deallocate(output)
+        return hidden_states, out_height, out_width

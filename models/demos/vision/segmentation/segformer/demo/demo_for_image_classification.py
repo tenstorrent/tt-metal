@@ -18,6 +18,7 @@ from models.demos.vision.segmentation.segformer.tests.pcc.test_segformer_for_ima
     create_custom_mesh_preprocessor,
 )
 from models.demos.vision.segmentation.segformer.tests.pcc.test_segformer_model import move_to_device
+from models.demos.vision.segmentation.segformer.tt.common import activation_memory_config
 from models.demos.vision.segmentation.segformer.tt.ttnn_segformer_for_image_classification import (
     TtSegformerForImageClassification,
 )
@@ -55,7 +56,7 @@ def run_segformer_classification_demo(
         ttnn_input_tensor = ttnn.from_torch(
             torch_input_tensor,
             dtype=ttnn.bfloat16,
-            memory_config=ttnn.L1_MEMORY_CONFIG,
+            memory_config=activation_memory_config(device),
             device=device,
             layout=ttnn.ROW_MAJOR_LAYOUT,
             mesh_mapper=inputs_mapper,

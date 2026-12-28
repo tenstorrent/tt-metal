@@ -7,6 +7,115 @@ import torch
 import ttnn
 
 
+def largest_divisor_at_most(n, limit):
+    """Largest divisor of n that is at most limit."""
+    for d in range(min(n, limit), 0, -1):
+        if n % d == 0:
+            return d
+    return 1
+
+
+TILE_SIZE = 32
+# The sharded plan (each activation's L1 shards, the decoder's one-shot L1 upsample and unsliced convs) is sized for
+# a full Wormhole or Blackhole grid. On a grid with fewer cores the model keeps its activations interleaved in DRAM.
+FULL_PLAN_MIN_CORES = 64
+# The sharded plan spreads an activation over at most 8 rows and 8 columns of cores, the grid it was tuned on: a
+# larger grid keeps its shard shapes, a smaller one takes fewer cores.
+PLAN_GRID_SIDE = 8
+# Attention inputs with at least this many channels are block-sharded; narrower ones are height-sharded.
+ATTENTION_BLOCK_SHARD_MIN_CHANNELS = 128
+
+
+def replica_to_torch(tensor):
+    """tensor as a torch tensor; a tensor replicated over a mesh gives its first copy."""
+    return ttnn.to_torch(ttnn.get_device_tensors(tensor)[0])
+
+
+def reduced_grid(device):
+    """Whether device's grid has fewer cores than the sharded plan is sized for."""
+    grid = device.compute_with_storage_grid_size()
+    return grid.x * grid.y < FULL_PLAN_MIN_CORES
+
+
+def fits_in_l1(device, shard_bytes):
+    """Whether a core's shard takes at most a quarter of its L1, leaving room for the op's other buffers."""
+    return shard_bytes <= ttnn.get_memory_view(device, ttnn.BufferType.L1).total_bytes_per_bank // 4
+
+
+def activation_memory_config(device):
+    """Where interleaved activations live: L1 on the full grid, DRAM on a reduced one."""
+    return ttnn.DRAM_MEMORY_CONFIG if reduced_grid(device) else ttnn.L1_MEMORY_CONFIG
+
+
+def row_and_column_tiles(shape):
+    """Tile rows (all dimensions but the last) and tile columns (the last) of a tensor of shape."""
+    rows = 1
+    for dim in list(shape)[:-1]:
+        rows *= dim
+    return rows // TILE_SIZE, shape[-1] // TILE_SIZE
+
+
+def activation_core_grid(device, shape, block, max_x=PLAN_GRID_SIDE):
+    """CoreGrid of an activation of shape sharded HEIGHT or, with block, BLOCK.
+
+    Up to 8 rows of cores take an equal number of its tile rows. With block, up to max_x columns of cores take an
+    equal number of its tile columns; without, up to max_x columns split each core row's tile rows again. On a
+    reduced grid it is the grid an interleaved matmul runs on.
+    """
+    grid = device.compute_with_storage_grid_size()
+    row_tiles, column_tiles = row_and_column_tiles(shape)
+    y = largest_divisor_at_most(row_tiles, min(PLAN_GRID_SIDE, grid.y))
+    x = largest_divisor_at_most(column_tiles if block else row_tiles // y, min(max_x, grid.x))
+    return ttnn.CoreGrid(y=y, x=x)
+
+
+def rectangle_core_grid(device, tiles, max_cores):
+    """CoreGrid of the most cores, at most max_cores, that take an equal number of tiles each, with as many rows of
+    the device's grid as divide them."""
+    grid = device.compute_with_storage_grid_size()
+    for cores in range(min(tiles, max_cores, grid.x * grid.y), 0, -1):
+        if tiles % cores:
+            continue
+        for y in range(min(cores, grid.y), 0, -1):
+            if cores % y == 0 and cores // y <= grid.x:
+                return ttnn.CoreGrid(y=y, x=cores // y)
+    return ttnn.CoreGrid(y=1, x=1)
+
+
+def shard_strategy(block):
+    return ttnn.ShardStrategy.BLOCK if block else ttnn.ShardStrategy.HEIGHT
+
+
+def to_sharded(device, tensor, core_grid, block, dtype=None):
+    """tensor sharded over core_grid, BLOCK or HEIGHT; on a reduced grid, interleaved in DRAM instead."""
+    if reduced_grid(device):
+        return ttnn.to_memory_config(tensor, ttnn.DRAM_MEMORY_CONFIG, dtype=dtype)
+    memory_config = ttnn.create_sharded_memory_config(
+        tensor.shape, core_grid=core_grid, strategy=shard_strategy(block), orientation=ttnn.ShardOrientation.ROW_MAJOR
+    )
+    return ttnn.to_memory_config(tensor, memory_config=memory_config, dtype=dtype)
+
+
+def sharded_output_memory_config(device, block):
+    """Memory config of a matmul's output on to_sharded's input: sharded like it, or in DRAM on a reduced grid."""
+    if reduced_grid(device):
+        return ttnn.DRAM_MEMORY_CONFIG
+    return ttnn.L1_BLOCK_SHARDED_MEMORY_CONFIG if block else ttnn.L1_HEIGHT_SHARDED_MEMORY_CONFIG
+
+
+def plan_core_grid(device):
+    """The device's grid, at most 8 by 8 cores: the grid of the plan's interleaved matmuls."""
+    grid = device.compute_with_storage_grid_size()
+    return ttnn.CoreGrid(y=min(PLAN_GRID_SIDE, grid.y), x=min(PLAN_GRID_SIDE, grid.x))
+
+
+def conv_slice_config(device):
+    """Unsliced in L1 on the full grid; on a reduced grid, from DRAM in the height slices conv2d chooses."""
+    if reduced_grid(device):
+        return ttnn.Conv2dSliceConfig(slice_type=ttnn.Conv2dDRAMSliceHeight, num_slices=0)
+    return ttnn.Conv2dL1FullSliceConfig
+
+
 class Conv:
     def __init__(
         self,
@@ -38,12 +147,65 @@ class Conv:
             ttnn.TensorMemoryLayout.HEIGHT_SHARDED if height_sharding else ttnn.TensorMemoryLayout.BLOCK_SHARDED
         )
         self.output_layout = output_layout
+        # The 1x1 conv's weights as a linear's, made on a reduced grid's first call.
+        self.linear_weight = None
+        self.linear_bias = None
+
+    def _shard_layout(self, device):
+        """The configured sharding; on a reduced grid a block-sharded conv shards its DRAM slices by width, as each
+        of the few cores could not hold all of their channels."""
+        if reduced_grid(device) and self.shard_layout == ttnn.TensorMemoryLayout.BLOCK_SHARDED:
+            return ttnn.TensorMemoryLayout.WIDTH_SHARDED
+        return self.shard_layout
+
+    def _is_pointwise(self):
+        return self.kernel_size == (1, 1) and self.conv_params == [1, 1, 0, 0] and self.groups == 1
+
+    def _pointwise_from_dram(self, device, input_tensor):
+        """The 1x1 conv as a linear on the DRAM input. conv2d runs a 1x1 conv as a matmul on its whole input in L1,
+        which does not fit on a reduced grid."""
+        if self.linear_weight is None:
+            weight = replica_to_torch(self.weights).reshape(self.out_channels, -1)
+            self.linear_weight = ttnn.from_torch(
+                weight.T.contiguous(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
+            )
+            self.linear_bias = ttnn.from_torch(
+                replica_to_torch(self.bias).reshape(1, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
+            )
+        batch_size, height, width = input_tensor.shape[0], input_tensor.shape[1], input_tensor.shape[2]
+        tiled_input = ttnn.to_layout(input_tensor, ttnn.TILE_LAYOUT)
+        output_tensor = ttnn.linear(
+            tiled_input,
+            self.linear_weight,
+            bias=self.linear_bias,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            core_grid=plan_core_grid(device),
+            dtype=self.dtype,
+            activation=self.activation,
+            compute_kernel_config=ttnn.init_device_compute_kernel_config(
+                device.arch(), math_fidelity=ttnn.MathFidelity.LoFi, math_approx_mode=True
+            ),
+        )
+        if self.deallocate:
+            ttnn.deallocate(tiled_input)
+            if input_tensor.layout != ttnn.TILE_LAYOUT:
+                ttnn.deallocate(input_tensor)
+        output_tensor = ttnn.reshape(output_tensor, (1, 1, batch_size * height * width, self.out_channels))
+        return output_tensor, height, width
 
     def __call__(self, device, input_tensor):
+        if reduced_grid(device) and self._is_pointwise():
+            return self._pointwise_from_dram(device, input_tensor)
+        # DRAM slicing reads its input from DRAM.
+        if reduced_grid(device) and input_tensor.memory_config().buffer_type != ttnn.BufferType.DRAM:
+            dram_input = ttnn.to_memory_config(input_tensor, ttnn.DRAM_MEMORY_CONFIG)
+            if self.deallocate:
+                ttnn.deallocate(input_tensor)
+            input_tensor = dram_input
         conv_config = ttnn.Conv2dConfig(
             weights_dtype=ttnn.bfloat16,
             activation=self.activation,
-            shard_layout=self.shard_layout,
+            shard_layout=self._shard_layout(device),
             reshard_if_not_optimal=self.reshard,
             deallocate_activation=self.deallocate,
             reallocate_halo_output=True,
@@ -74,7 +236,7 @@ class Conv:
             "groups": self.groups,
             "device": device,
             "conv_config": conv_config,
-            "slice_config": ttnn.Conv2dL1FullSliceConfig,
+            "slice_config": conv_slice_config(device),
         }
 
         if not ttnn.is_tensor_storage_on_device(self.weights):
@@ -144,21 +306,15 @@ def fold_batch_norm2d_into_conv2d(conv, bn):
     return weight, bias
 
 
-def largest_divisor_at_most(n, limit):
-    """Largest divisor of n that is at most limit."""
-    for d in range(min(n, limit), 0, -1):
-        if n % d == 0:
-            return d
-    return 1
-
-
-def height_sharded_input_memory_config(device, shape):
-    """L1 memory config of an NCHW row-major input: its N * C * H rows height-sharded over the largest number of
-    the device's cores that divides them, W values per row."""
+def input_memory_config(device, shape):
+    """Memory config of an NCHW row-major input: its N * C * H rows height-sharded in L1 over the largest number of
+    the device's cores that divides them, W values per row; or DRAM when a core's shard does not fit in L1."""
     n, c, h, w = shape
     grid = device.compute_with_storage_grid_size()
     rows = n * c * h
     num_cores = largest_divisor_at_most(rows, grid.x * grid.y)
+    if not fits_in_l1(device, rows // num_cores * w * 2):
+        return ttnn.DRAM_MEMORY_CONFIG
     return ttnn.create_sharded_memory_config(
         (rows // num_cores, w),
         core_grid=ttnn.num_cores_to_corerangeset(num_cores, grid, row_wise=True),

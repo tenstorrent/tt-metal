@@ -10,6 +10,7 @@ import ttnn
 from models.demos.utils.common_demo_utils import get_mesh_mappers
 from models.demos.vision.segmentation.segformer.common import load_torch_model
 from models.demos.vision.segmentation.segformer.reference.segformer_dwconv import SegformerDWConv
+from models.demos.vision.segmentation.segformer.tt.common import activation_memory_config
 from models.demos.vision.segmentation.segformer.tt.ttnn_segformer_dwconv import TtSegformerDWConv
 from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 
@@ -55,7 +56,7 @@ def test_segformer_dw_conv(
     ttnn_input_tensor = ttnn.from_torch(
         torch_input_tensor,
         dtype=ttnn.bfloat8_b,
-        memory_config=ttnn.L1_MEMORY_CONFIG,
+        memory_config=activation_memory_config(device),
         device=device,
         layout=ttnn.TILE_LAYOUT,
     )

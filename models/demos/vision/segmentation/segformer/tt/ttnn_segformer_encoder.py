@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Optional, Tuple, Union
 
 import ttnn
+from models.demos.vision.segmentation.segformer.tt.common import activation_memory_config
 from models.demos.vision.segmentation.segformer.tt.ttnn_segformer_layer import TtSegformerLayer
 from models.demos.vision.segmentation.segformer.tt.ttnn_segformer_overlap_patch_embeddings import (
     TtSegformerOverlapPatchEmbeddings,
@@ -115,7 +116,7 @@ class TtSegformerEncoder:
                 hidden_states,
                 weight=parameters["layer_norm"][idx]["weight"],
                 bias=parameters["layer_norm"][idx]["bias"],
-                memory_config=ttnn.L1_MEMORY_CONFIG,
+                memory_config=activation_memory_config(device),
                 compute_kernel_config=ttnn.WormholeComputeKernelConfig(
                     math_fidelity=ttnn.MathFidelity.LoFi,
                 ),

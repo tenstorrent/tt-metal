@@ -29,7 +29,7 @@ class SegformerTrace2CQ:
         ttnn.copy_host_to_device_tensor(self.tt_inputs_host, self.tt_image_res, 1)
         self.write_event = ttnn.record_event(device, 1)
         ttnn.wait_for_event(0, self.write_event)
-        self.test_infra.input_tensor = ttnn.to_memory_config(self.tt_image_res, self.input_mem_config)
+        self.test_infra.input_tensor = self._model_input()
         spec = self.test_infra.input_tensor.spec
         self.op_event = ttnn.record_event(device, 0)
         self.test_infra.run()
@@ -41,7 +41,7 @@ class SegformerTrace2CQ:
         ttnn.copy_host_to_device_tensor(self.tt_inputs_host, self.tt_image_res, 1)
         self.write_event = ttnn.record_event(device, 1)
         ttnn.wait_for_event(0, self.write_event)
-        self.test_infra.input_tensor = ttnn.to_memory_config(self.tt_image_res, self.input_mem_config)
+        self.test_infra.input_tensor = self._model_input()
         self.op_event = ttnn.record_event(device, 0)
         self.test_infra.run()
         self.test_infra.validate()
@@ -51,7 +51,7 @@ class SegformerTrace2CQ:
         ttnn.copy_host_to_device_tensor(self.tt_inputs_host, self.tt_image_res, 1)
         self.write_event = ttnn.record_event(device, 1)
         ttnn.wait_for_event(0, self.write_event)
-        self.test_infra.input_tensor = ttnn.to_memory_config(self.tt_image_res, self.input_mem_config)
+        self.test_infra.input_tensor = self._model_input()
         self.op_event = ttnn.record_event(device, 0)
         self.test_infra.output_tensor.logits.deallocate(force=True)
         trace_input_addr = self.test_infra.input_tensor.buffer_address()
@@ -61,12 +61,23 @@ class SegformerTrace2CQ:
         ttnn.end_trace_capture(device, self.tid, cq_id=0)
         assert trace_input_addr == self.input_tensor.buffer_address()
 
+    def _model_input(self, input_tensor=None):
+        """The staged image in the model's input memory config, written into input_tensor when given: resharded into
+        L1, or copied when the model reads it from DRAM, as the model deallocates its input."""
+        if self.input_mem_config.is_sharded():
+            if input_tensor is None:
+                return ttnn.to_memory_config(self.tt_image_res, self.input_mem_config)
+            return ttnn.reshard(self.tt_image_res, self.input_mem_config, input_tensor)
+        if input_tensor is None:
+            return ttnn.clone(self.tt_image_res, memory_config=self.input_mem_config)
+        return ttnn.copy(self.tt_image_res, input_tensor)
+
     def execute_segformer_trace_2cqs_inference(self, tt_inputs_host=None):
         ttnn.wait_for_event(1, self.op_event)
         ttnn.copy_host_to_device_tensor(tt_inputs_host, self.tt_image_res, 1)
         self.write_event = ttnn.record_event(self.device, 1)
         ttnn.wait_for_event(0, self.write_event)
-        self.input_tensor = ttnn.reshard(self.tt_image_res, self.input_mem_config, self.input_tensor)
+        self.input_tensor = self._model_input(self.input_tensor)
         self.op_event = ttnn.record_event(self.device, 0)
         ttnn.execute_trace(self.device, self.tid, cq_id=0, blocking=False)
         return self.test_infra.output_tensor.logits

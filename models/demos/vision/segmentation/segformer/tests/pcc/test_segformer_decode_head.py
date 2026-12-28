@@ -15,7 +15,7 @@ from models.demos.vision.segmentation.segformer.reference.segformer_decode_head 
 from models.demos.vision.segmentation.segformer.tests.pcc.test_segformer_mlp import (
     create_custom_mesh_preprocessor as create_custom_preprocessor_mlp,
 )
-from models.demos.vision.segmentation.segformer.tt.common import fold_batch_norm2d_into_conv2d
+from models.demos.vision.segmentation.segformer.tt.common import activation_memory_config, fold_batch_norm2d_into_conv2d
 from models.demos.vision.segmentation.segformer.tt.ttnn_segformer_decode_head import TtSegformerDecodeHead
 from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 
@@ -77,28 +77,28 @@ def test_segformer_decode_head(device, model_location_generator):
     ttnn_input_tensor_0 = ttnn.from_torch(
         torch_input_tensor_0_folded,
         dtype=ttnn.bfloat8_b,
-        memory_config=ttnn.L1_MEMORY_CONFIG,
+        memory_config=activation_memory_config(device),
         device=device,
         layout=ttnn.TILE_LAYOUT,
     )
     ttnn_input_tensor_1 = ttnn.from_torch(
         torch_input_tensor_1_folded,
         dtype=ttnn.bfloat8_b,
-        memory_config=ttnn.L1_MEMORY_CONFIG,
+        memory_config=activation_memory_config(device),
         device=device,
         layout=ttnn.TILE_LAYOUT,
     )
     ttnn_input_tensor_2 = ttnn.from_torch(
         torch_input_tensor_2_folded,
         dtype=ttnn.bfloat8_b,
-        memory_config=ttnn.L1_MEMORY_CONFIG,
+        memory_config=activation_memory_config(device),
         device=device,
         layout=ttnn.TILE_LAYOUT,
     )
     ttnn_input_tensor_3 = ttnn.from_torch(
         torch_input_tensor_3_folded,
         dtype=ttnn.bfloat8_b,
-        memory_config=ttnn.L1_MEMORY_CONFIG,
+        memory_config=activation_memory_config(device),
         device=device,
         layout=ttnn.TILE_LAYOUT,
     )

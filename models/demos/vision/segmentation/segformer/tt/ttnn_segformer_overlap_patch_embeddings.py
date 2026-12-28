@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import ttnn
-from models.demos.vision.segmentation.segformer.tt.common import Conv
+from models.demos.vision.segmentation.segformer.tt.common import Conv, activation_memory_config
 
 
 class TtSegformerOverlapPatchEmbeddings:
@@ -20,7 +20,7 @@ class TtSegformerOverlapPatchEmbeddings:
         parameters,
     ):
         embeddings, input_height, input_width = self.proj(device, pixel_values)
-        embeddings = ttnn.to_memory_config(embeddings, memory_config=ttnn.L1_MEMORY_CONFIG)
+        embeddings = ttnn.to_memory_config(embeddings, memory_config=activation_memory_config(device))
 
         ttnn.deallocate(pixel_values)
         embeddings = ttnn.reallocate(embeddings)
@@ -29,7 +29,7 @@ class TtSegformerOverlapPatchEmbeddings:
             embeddings,
             weight=parameters.layer_norm.weight,
             bias=parameters.layer_norm.bias,
-            memory_config=ttnn.L1_MEMORY_CONFIG,
+            memory_config=activation_memory_config(device),
             compute_kernel_config=ttnn.WormholeComputeKernelConfig(
                 math_fidelity=ttnn.MathFidelity.LoFi,
             ),

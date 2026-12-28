@@ -16,7 +16,10 @@ from models.demos.vision.segmentation.segformer.tests.pcc.test_segformer_attenti
 from models.demos.vision.segmentation.segformer.tests.pcc.test_segformer_mix_ffn import (
     create_custom_mesh_preprocessor as create_custom_preprocessor_mix_ffn,
 )
-from models.demos.vision.segmentation.segformer.tt.common import preprocess_layernorm_parameter
+from models.demos.vision.segmentation.segformer.tt.common import (
+    activation_memory_config,
+    preprocess_layernorm_parameter,
+)
 from models.demos.vision.segmentation.segformer.tt.ttnn_segformer_layer import TtSegformerLayer
 from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 
@@ -107,7 +110,7 @@ def test_segformer_layer(
         torch_input_tensor,
         dtype=ttnn.bfloat16,
         device=device,
-        memory_config=ttnn.L1_MEMORY_CONFIG,
+        memory_config=activation_memory_config(device),
         layout=ttnn.TILE_LAYOUT,
     )
 

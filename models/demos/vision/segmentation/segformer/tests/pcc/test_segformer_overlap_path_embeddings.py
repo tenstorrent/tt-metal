@@ -12,7 +12,10 @@ from models.demos.vision.segmentation.segformer.common import load_torch_model
 from models.demos.vision.segmentation.segformer.reference.segformer_overlap_patch_embeddings import (
     SegformerOverlapPatchEmbeddings,
 )
-from models.demos.vision.segmentation.segformer.tt.common import preprocess_layernorm_parameter
+from models.demos.vision.segmentation.segformer.tt.common import (
+    activation_memory_config,
+    preprocess_layernorm_parameter,
+)
 from models.demos.vision.segmentation.segformer.tt.ttnn_segformer_overlap_patch_embeddings import (
     TtSegformerOverlapPatchEmbeddings,
 )
@@ -114,7 +117,7 @@ def test_segformer_overlap_patch_embeddings(
             ttnn_input_tensor, [batch_size, height, width, (num_channels + 31) // 32 * 32], [0, 0, 0, 0], 0
         )
 
-    ttnn_input_tensor = ttnn.to_device(ttnn_input_tensor, device=device, memory_config=ttnn.L1_MEMORY_CONFIG)
+    ttnn_input_tensor = ttnn.to_device(ttnn_input_tensor, device=device, memory_config=activation_memory_config(device))
 
     ttnn_output, height, width = ttnn_model(
         device,

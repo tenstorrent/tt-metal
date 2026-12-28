@@ -17,6 +17,7 @@ from models.demos.vision.segmentation.segformer.tests.pcc.test_segformer_model i
     create_custom_mesh_preprocessor as custom_preprocessor_main_model,
 )
 from models.demos.vision.segmentation.segformer.tests.pcc.test_segformer_model import move_to_device
+from models.demos.vision.segmentation.segformer.tt.common import activation_memory_config
 from models.demos.vision.segmentation.segformer.tt.ttnn_segformer_for_image_classification import (
     TtSegformerForImageClassification,
 )
@@ -86,7 +87,7 @@ def test_segformer_image_classificaton(device, model_location_generator):
             (ttnn_input_tensor.shape[3] + 31) // 32 * 32,
         ]
         ttnn_input_tensor = ttnn.pad(ttnn_input_tensor, padded_shape, [0, 0, 0, 0], 0)
-    ttnn_input_tensor = ttnn.to_device(ttnn_input_tensor, device=device, memory_config=ttnn.L1_MEMORY_CONFIG)
+    ttnn_input_tensor = ttnn.to_device(ttnn_input_tensor, device=device, memory_config=activation_memory_config(device))
 
     config = load_config("configs/segformer_img_classification_config.json")
     reference_model = SegformerForImageClassificationReference(config)

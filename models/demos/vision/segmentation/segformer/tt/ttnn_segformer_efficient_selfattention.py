@@ -3,7 +3,19 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import ttnn
-from models.demos.vision.segmentation.segformer.tt.common import Conv
+from models.demos.vision.segmentation.segformer.tt.common import (
+    ATTENTION_BLOCK_SHARD_MIN_CHANNELS,
+    Conv,
+    activation_core_grid,
+    activation_memory_config,
+    rectangle_core_grid,
+    row_and_column_tiles,
+    sharded_output_memory_config,
+    to_sharded,
+)
+
+# Each core of the scores matmul takes this many tile rows of the queries, against every key.
+SCORES_ROW_TILES_PER_CORE = 8
 
 
 class TtSegformerEfficientSelfAttention:
@@ -33,62 +45,18 @@ class TtSegformerEfficientSelfAttention:
         parameters,
         output_attentions=False,
     ):
-        if len(hidden_states.shape) == 4:
-            batch_size, __, seq_len, hidden_size = hidden_states.shape
-        elif len(hidden_states.shape) == 3:
-            batch_size, seq_len, hidden_size = hidden_states.shape
-
-        mm_a_x_strategy = ttnn.ShardStrategy.HEIGHT
-        mm_a_x_memory_config = ttnn.L1_HEIGHT_SHARDED_MEMORY_CONFIG
-        mm_d_x_strategy = mm_a_x_strategy
-        mm_d_x_memory_config = mm_a_x_memory_config
-        mm_a_y = 8
-        if (seq_len == 256) and (hidden_size == 256):
-            mm_a_x = 8
-            mm_b_x = 8
-            mm_d_x = 2
-            mm_d_y = 4
-            mm_e_x = 8
-            mm_a_x_strategy = ttnn.ShardStrategy.BLOCK
-            mm_a_x_memory_config = ttnn.L1_BLOCK_SHARDED_MEMORY_CONFIG
-        elif (seq_len == 1024) and (hidden_size == 160):
-            mm_a_x = 5
-            mm_b_x = 5
-            mm_d_x = 5
-            mm_d_y = 4
-            mm_e_x = 8
-            mm_a_x_strategy = ttnn.ShardStrategy.BLOCK
-            mm_a_x_memory_config = ttnn.L1_BLOCK_SHARDED_MEMORY_CONFIG
-        elif (seq_len == 4096) and (hidden_size == 64):
-            mm_a_x = 8  # 8
-            mm_b_x = 1  # 1
-            mm_d_x = 4
-            mm_d_y = 8
-            mm_e_x = 8
-        elif (seq_len == 16384) and (hidden_size == 32):
-            mm_a_x = 8  # 8
-            mm_b_x = 1  # 1
-            mm_d_x = 8
-            mm_d_y = 8
-            mm_e_x = 8
+        block = hidden_states.shape[-1] >= ATTENTION_BLOCK_SHARD_MIN_CHANNELS
+        query_grid = activation_core_grid(device, hidden_states.shape, block)
+        memory_config = activation_memory_config(device)
 
         hidden_states = ttnn.to_layout(hidden_states, ttnn.TILE_LAYOUT)
-        hidden_states = ttnn.to_memory_config(
-            hidden_states,
-            memory_config=ttnn.create_sharded_memory_config(
-                hidden_states.shape,
-                core_grid=ttnn.CoreGrid(y=mm_a_y, x=mm_a_x),
-                strategy=mm_a_x_strategy,
-                orientation=ttnn.ShardOrientation.ROW_MAJOR,
-            ),
-            dtype=ttnn.bfloat16,
-        )
+        hidden_states = to_sharded(device, hidden_states, query_grid, block, dtype=ttnn.bfloat16)
         query = ttnn.linear(
             hidden_states,
             parameters.query.weight,
             bias=parameters.query.bias,
-            memory_config=mm_a_x_memory_config,
-            core_grid=ttnn.CoreGrid(y=mm_a_y, x=mm_a_x),
+            memory_config=sharded_output_memory_config(device, block),
+            core_grid=query_grid,
             dtype=ttnn.bfloat16,
         )
 
@@ -96,93 +64,65 @@ class TtSegformerEfficientSelfAttention:
         if self.num_attention_heads == 1:
             query_layer = query
         else:
-            query_layer = ttnn.experimental.nlp_create_qkv_heads_segformer(query, memory_config=ttnn.L1_MEMORY_CONFIG)[
-                0
-            ]
+            query_layer = ttnn.experimental.nlp_create_qkv_heads_segformer(query, memory_config=memory_config)[0]
 
         if self.sr_ratio > 1:
-            if len(hidden_states.shape) == 3:
-                batch_size, seq_len, num_channels = hidden_states.shape
-            elif len(hidden_states.shape) == 4:
-                batch_size, __, seq_len, num_channels = hidden_states.shape
-
+            batch_size, num_channels = hidden_states.shape[0], hidden_states.shape[-1]
             hidden_states = ttnn.reshape(hidden_states, (batch_size, height, width, num_channels))
-            if hidden_states.shape[3] == 160:
-                # conv config update
-                self.sr.output_layout = ttnn.TILE_LAYOUT
+            if block:
                 hidden_states = ttnn.to_layout(hidden_states, ttnn.TILE_LAYOUT)
 
             hidden_states, __, __ = self.sr(device, hidden_states)
-            hidden_states = ttnn.to_memory_config(hidden_states, memory_config=ttnn.L1_MEMORY_CONFIG)
+            hidden_states = ttnn.to_memory_config(hidden_states, memory_config=memory_config)
 
             hidden_states = ttnn.layer_norm(
                 hidden_states,
                 weight=parameters.layer_norm.weight,
                 bias=parameters.layer_norm.bias,
-                memory_config=ttnn.L1_MEMORY_CONFIG,
+                memory_config=memory_config,
                 compute_kernel_config=ttnn.WormholeComputeKernelConfig(math_fidelity=ttnn.MathFidelity.HiFi4),
             )
 
-        hidden_states = ttnn.to_memory_config(
-            hidden_states,
-            memory_config=ttnn.create_sharded_memory_config(
-                hidden_states.shape,
-                core_grid=ttnn.CoreGrid(y=mm_a_y, x=mm_b_x),
-                strategy=mm_a_x_strategy,
-                orientation=ttnn.ShardOrientation.ROW_MAJOR,
-            ),
-            dtype=ttnn.bfloat8_b,
-        )
+        key_value_grid = activation_core_grid(device, hidden_states.shape, block)
+        hidden_states = to_sharded(device, hidden_states, key_value_grid, block, dtype=ttnn.bfloat8_b)
         key = ttnn.linear(
             hidden_states,
             parameters.key.weight,
             bias=parameters.key.bias,
-            memory_config=mm_a_x_memory_config,
-            core_grid=ttnn.CoreGrid(y=mm_a_y, x=mm_b_x),
+            memory_config=sharded_output_memory_config(device, block),
+            core_grid=key_value_grid,
             dtype=ttnn.bfloat8_b,
         )
-        if seq_len == 16384:
-            key = ttnn.to_memory_config(key, ttnn.L1_MEMORY_CONFIG, dtype=ttnn.bfloat8_b)
+        # The scores matmul takes the keys and values interleaved: splitting the heads interleaves them.
         if self.num_attention_heads == 1:
-            key_layer = key
+            key_layer = ttnn.to_memory_config(key, memory_config, dtype=ttnn.bfloat8_b)
         else:
-            key_layer = ttnn.experimental.nlp_create_qkv_heads_segformer(key, memory_config=ttnn.L1_MEMORY_CONFIG)[0]
+            key_layer = ttnn.experimental.nlp_create_qkv_heads_segformer(key, memory_config=memory_config)[0]
         key_layer = ttnn.permute(key_layer, (0, 1, 3, 2))
 
         value = ttnn.linear(
             hidden_states,
             parameters.value.weight,
             bias=parameters.value.bias,
-            memory_config=mm_a_x_memory_config,
-            core_grid=ttnn.CoreGrid(y=mm_a_y, x=mm_b_x),
+            memory_config=sharded_output_memory_config(device, block),
+            core_grid=key_value_grid,
             dtype=ttnn.bfloat8_b,
         )
         ttnn.deallocate(hidden_states)
-        if seq_len == 16384:
-            value = ttnn.to_memory_config(value, ttnn.L1_MEMORY_CONFIG, dtype=ttnn.bfloat8_b)
         if self.num_attention_heads == 1:
-            value_layer = value
+            value_layer = ttnn.to_memory_config(value, memory_config, dtype=ttnn.bfloat8_b)
         else:
-            value_layer = ttnn.experimental.nlp_create_qkv_heads_segformer(value, memory_config=ttnn.L1_MEMORY_CONFIG)[
-                0
-            ]
+            value_layer = ttnn.experimental.nlp_create_qkv_heads_segformer(value, memory_config=memory_config)[0]
 
         query_layer = ttnn.to_layout(query_layer, ttnn.TILE_LAYOUT)
 
-        query_layer = ttnn.to_memory_config(
-            query_layer,
-            memory_config=ttnn.create_sharded_memory_config(
-                query_layer.shape,
-                core_grid=ttnn.CoreGrid(y=mm_d_y, x=mm_d_x),
-                strategy=mm_d_x_strategy,
-                orientation=ttnn.ShardOrientation.ROW_MAJOR,
-            ),
-            dtype=ttnn.bfloat8_b,
-        )
+        query_row_tiles, __ = row_and_column_tiles(query_layer.shape)
+        scores_grid = rectangle_core_grid(device, query_row_tiles, query_row_tiles // SCORES_ROW_TILES_PER_CORE)
+        query_layer = to_sharded(device, query_layer, scores_grid, block=False, dtype=ttnn.bfloat8_b)
         attention_scores = ttnn.matmul(
             query_layer,
             key_layer,
-            memory_config=mm_d_x_memory_config,
+            memory_config=sharded_output_memory_config(device, block=False),
             dtype=ttnn.bfloat8_b,
         )
 
@@ -197,20 +137,11 @@ class TtSegformerEfficientSelfAttention:
         ttnn.deallocate(attention_scores)
         attention_probs = ttnn.to_layout(attention_probs, ttnn.TILE_LAYOUT)
 
-        attention_probs = ttnn.to_memory_config(
-            attention_probs,
-            memory_config=ttnn.create_sharded_memory_config(
-                attention_probs.shape,
-                core_grid=ttnn.CoreGrid(y=mm_d_y, x=mm_d_x),
-                strategy=mm_d_x_strategy,
-                orientation=ttnn.ShardOrientation.ROW_MAJOR,
-            ),
-            dtype=ttnn.bfloat8_b,
-        )
+        attention_probs = to_sharded(device, attention_probs, scores_grid, block=False, dtype=ttnn.bfloat8_b)
         context_layer = ttnn.matmul(
             attention_probs,
             value_layer,
-            memory_config=mm_d_x_memory_config,
+            memory_config=sharded_output_memory_config(device, block=False),
             dtype=ttnn.bfloat8_b,
         )
         ttnn.deallocate(value)
@@ -219,13 +150,11 @@ class TtSegformerEfficientSelfAttention:
         if not output_attentions:
             ttnn.deallocate(attention_probs)
         else:
-            attention_probs = ttnn.to_memory_config(attention_probs, ttnn.L1_MEMORY_CONFIG, dtype=ttnn.bfloat8_b)
+            attention_probs = ttnn.to_memory_config(attention_probs, memory_config, dtype=ttnn.bfloat8_b)
 
         if self.num_attention_heads > 1:
-            context_layer = ttnn.to_memory_config(context_layer, ttnn.L1_MEMORY_CONFIG, dtype=ttnn.bfloat8_b)
-            context_layer = ttnn.experimental.nlp_concat_heads(
-                context_layer, memory_config=ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.BufferType.L1)
-            )
+            context_layer = ttnn.to_memory_config(context_layer, memory_config, dtype=ttnn.bfloat8_b)
+            context_layer = ttnn.experimental.nlp_concat_heads(context_layer, memory_config=memory_config)
 
         outputs = (context_layer, attention_probs) if output_attentions else (context_layer,)
 
