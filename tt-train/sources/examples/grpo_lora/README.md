@@ -62,7 +62,7 @@ check=True)` also returns the full logits and checks the drawn log probability a
 
 ## Tests
 
-`test_trajectory.py` and `test_sampler_tables.py` run on the host, with no device:
+`test_trajectory.py`, `test_loss.py` and `sampler/test_tables.py` run on the host, with no device:
 
 ```bash
 pytest tt-train/sources/examples/grpo_lora
