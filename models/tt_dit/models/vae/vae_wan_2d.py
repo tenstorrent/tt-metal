@@ -533,9 +533,13 @@ class WanVaeDecoder2DAdapter:
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
 
-        if (h, w) not in self._tracers:
-            self._tracers[h, w] = Tracer(self._rescale_and_decode, device=self._device, clone_prep_inputs=False)
-        tt_out = self._tracers[h, w](tt_latents, traced=traced)
+        if traced or (h, w) in self._tracers:
+            if (h, w) not in self._tracers:
+                self._tracers[h, w] = Tracer(self._rescale_and_decode, device=self._device, clone_prep_inputs=False)
+            tt_out = self._tracers[h, w](tt_latents, traced=traced)
+        else:
+            # Untraced at a new size: no tracer, which would keep buffers for the size.
+            tt_out = self._rescale_and_decode(tt_latents)
 
         concat_dims: list[int | None] = [None, None]
         for dim, parallel in ((1, self._parallel_config.height_parallel), (2, self._parallel_config.width_parallel)):
@@ -643,9 +647,13 @@ class WanVaeEncoder2DAdapter:
             mesh_axes=mesh_axes,
         )
 
-        if (h, w) not in self._tracers:
-            self._tracers[h, w] = Tracer(self._encode_and_rescale, device=self._device, clone_prep_inputs=False)
-        tt_out = self._tracers[h, w](tt_images, traced=traced)
+        if traced or (h, w) in self._tracers:
+            if (h, w) not in self._tracers:
+                self._tracers[h, w] = Tracer(self._encode_and_rescale, device=self._device, clone_prep_inputs=False)
+            tt_out = self._tracers[h, w](tt_images, traced=traced)
+        else:
+            # Untraced at a new size: no tracer, which would keep buffers for the size.
+            tt_out = self._encode_and_rescale(tt_images)
 
         return tensor.to_torch(tt_out, mesh_axes=mesh_axes)
 
