@@ -222,6 +222,12 @@ Settings of the 20 runs: the calc-gsm8k configs with epsilon 0.4 (the committed 
 `training_config.seed` = `remote_rollout_config.seed` = 1..5; async: `weight_sync_every: 1`, `max_staleness: 1`,
 `rollout_queue_capacity: 2`.
 
+### Games from a game server (Qwen3-4B, LoRA)
+
+[`game_server_training_example.py`](game_server_training_example.py) trains a LoRA on games that a server on another
+machine plays with the current model. The example config is for tic-tac-toe. See
+[`game_server/README.md`](game_server/README.md) for the setup.
+
 ---
 
 ## Device Config
