@@ -41,7 +41,6 @@ LAYERS = int(os.environ.get("GLM53_PREFILL_LAYERS", 7))
 FIRST = int(os.environ.get("GLM53_PREFILL_FIRST_LAYER", 0))
 INPUT = os.environ.get("GLM53_PREFILL_INPUT")
 OUTPUT = os.environ.get("GLM53_PREFILL_OUTPUT")
-LINKS = int(os.environ.get("GLM53_PREFILL_LINKS", 2))
 DUMP = os.environ.get("GLM53_PREFILL_DUMP")  # a directory for every layer's device tensors
 RECORD = os.environ.get("GLM53_PREFILL_RECORD") == "1"  # log the PCCs, do not assert them
 CHUNK = 5120
@@ -49,6 +48,7 @@ CACHE_LEN = 61440  # whole chunks, and every slot starts on DRAM bank 0 (a multi
 GALAXY = (8, 4)
 TP8 = os.environ.get("GLM53_PREFILL_TP8") == "1"
 MESH, SP_AXIS = ((8, 1), 1) if TP8 else (GALAXY, 0)
+LINKS = int(os.environ.get("GLM53_PREFILL_LINKS", 4 if TP8 else 2))  # dispatch between chips has cores for 2
 DIMS = (3, 2) if TP8 else (2, 3)  # the tensor dimension each mesh axis splits
 CACHE_PCC = 0.99
 OUTPUT_PCC = 0.97

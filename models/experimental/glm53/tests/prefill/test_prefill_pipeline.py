@@ -43,7 +43,6 @@ from models.experimental.glm53.tests.prefill.test_prefill_lengths import (
     CACHE_LEN,
     CHUNK,
     LENGTHS,
-    LINKS,
     MESH,
     REPEATS,
     prompt,
@@ -58,6 +57,8 @@ SAVE = os.environ.get("GLM53_LENGTHS_DIR")  # the last rank writes each prompt's
 TEXT_ROWS = 5120  # tokens an accuracy line covers, whatever the chunk (GLM53_PREFILL_CHUNK)
 SOCKET_BYTES = 2048  # send_direct_async writes the pages straight to the output; the FIFO carries only its handshake
 assert STAGES in (2, 8)
+# fabric links a direction: with 8 stages no token moves between chips to an expert, and dispatch has cores for 2 of the 4
+LINKS = int(os.environ.get("GLM53_PREFILL_LINKS", 4 if STAGES == 8 else 2))
 STAGE_MESH, SP_AXIS, DIMS = ((8, 1), 1, (3, 2)) if STAGES == 8 else (MESH, 0, (2, 3))
 # ms a layer at TP8, halfway through a 64k-token prompt (profile_prefill_layers.py): with its own indexer, whose top-k
 # grows with the context, or reusing one

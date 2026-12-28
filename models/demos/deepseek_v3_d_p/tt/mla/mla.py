@@ -1756,6 +1756,8 @@ class ttMLA:
     _SDPA_OUT_L1_MAX_BYTES = 16 << 20
     # Largest sequence-sharded q (per chip) RoPE writes to L1 for sparse_sdpa (K3.1's 160-row case: 16.9 MiB).
     _Q_L1_MAX_BYTES = 18 << 20
+    # On Wormhole: GLM-5.3's 160 rows (11.3 MiB) fit, its 256 (18 MiB) run into sparse_sdpa's buffers.
+    _Q_L1_MAX_BYTES_WORMHOLE = 12 << 20
 
     def _q_a_norm_rows(self, qr: ttnn.Tensor) -> ttnn.Tensor:
         """_q_a_norm of this TP rank's q_a rows, into DRAM (the TP gather streams from DRAM). The interleaved program
@@ -1972,13 +1974,14 @@ class ttMLA:
     def _attention_l1_shapes(self, seq_len_local: int):
         """Per-chip shapes of the sequence-sharded q and of sparse_sdpa's output, each None when it goes to DRAM.
         q in L1: sparse_sdpa reads it one (head, token) row at a time, and from DRAM those reads stall its start (up
-        to K3.1's 160-row case, measured; above _Q_L1_MAX_BYTES it stays in DRAM). The output goes to L1 when it fits
+        to K3.1's 160-row case, measured; above _Q_L1_MAX_BYTES (_WORMHOLE) it stays in DRAM). The output goes to L1 when it fits
         (_SDPA_OUT_L1_MAX_BYTES)."""
+        q_limit = self._Q_L1_MAX_BYTES if self._is_blackhole else self._Q_L1_MAX_BYTES_WORMHOLE
         rows = seq_len_local // self.tp_factor
         q_shape = [1, self.num_heads, rows, self.kv_lora_rank + self.qk_rope_head_dim]
         out_shape = [1, self.num_heads, rows, self.kv_lora_rank]
         return (
-            q_shape if math.prod(q_shape) * 2 <= self._Q_L1_MAX_BYTES else None,
+            q_shape if math.prod(q_shape) * 2 <= q_limit else None,
             out_shape if math.prod(out_shape) * 2 <= self._SDPA_OUT_L1_MAX_BYTES else None,
         )
 

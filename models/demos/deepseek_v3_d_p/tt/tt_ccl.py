@@ -727,6 +727,33 @@ class TT_CCL:
 # =============================================================================
 
 
+# Tiles of output a Wormhole core computes at once in matmul_reduce_scatter's matmul. The automatic program's L1 estimate
+# falls short above it (GLM-5.3 at TP=8, 2048 rows: 8 x 24 tiles a core).
+_MM_RS_MAX_OUT_BLOCK_TILES = 128
+
+
+def _mm_rs_program_config(x: ttnn.Tensor, weight: ttnn.Tensor, grid: ttnn.CoreCoord):
+    """The automatic 2D program with fewer rows a block, or None where the automatic one fits."""
+    m, k, n = (d // ttnn.TILE_SIZE for d in (x.padded_shape[-2], x.padded_shape[-1], weight.padded_shape[-1]))
+    per_core_m, per_core_n = -(-m // grid.y), -(-n // grid.x)
+    if per_core_m * per_core_n <= _MM_RS_MAX_OUT_BLOCK_TILES:
+        return None
+    rows = [h for h in range(1, per_core_m + 1) if per_core_m % h == 0]
+    out_block_h = max([h for h in rows if h * per_core_n <= _MM_RS_MAX_OUT_BLOCK_TILES], default=1)
+    return ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
+        compute_with_storage_grid_size=grid,
+        in0_block_w=max(w for w in range(1, 5) if k % w == 0),
+        out_subblock_h=1,
+        out_subblock_w=max(w for w in range(1, 5) if per_core_n % w == 0),  # fp32 dest: 4 tiles
+        out_block_h=out_block_h,
+        out_block_w=per_core_n,
+        per_core_M=per_core_m,
+        per_core_N=per_core_n,
+        transpose_mcast=False,
+        fused_activation=None,
+    )
+
+
 def matmul_reduce_scatter(
     tt_ccl: "TT_CCL",
     x: ttnn.Tensor,
@@ -761,13 +788,15 @@ def matmul_reduce_scatter(
         fp32_dest_acc_en=True,
         packer_l1_acc=True,
     )
+    program_config = _mm_rs_program_config(x, weight, grid)
     partial = ttnn.linear(
         x,
         weight,
         dtype=ttnn.bfloat16,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
         compute_kernel_config=compute_kernel_config,
-        core_grid=ttnn.CoreGrid(y=grid.y, x=grid.x),
+        program_config=program_config,
+        core_grid=ttnn.CoreGrid(y=grid.y, x=grid.x) if program_config is None else None,
     )
     out = ttnn.experimental.reduce_scatter_minimal_async(
         partial,

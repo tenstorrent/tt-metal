@@ -29,13 +29,13 @@ from models.experimental.glm53.tests.prefill.test_prefill_lengths import (
     CHUNK,
     FIRST,
     LAYERS,
-    LINKS,
     prompt,
 )
 
 GALAXY = (8, 4)
 TP8 = os.environ.get("GLM53_PREFILL_TP8") == "1"  # one 8-chip column, a stage of the pipeline-parallel prefill
 MESH, SP_AXIS, DIMS = ((8, 1), 1, (3, 2)) if TP8 else (GALAXY, 0, (2, 3))
+LINKS = int(os.environ.get("GLM53_PREFILL_LINKS", 4 if TP8 else 2))  # dispatch between chips has cores for 2
 OUT = Path(os.environ["GLM53_PROFILE_OUT"])
 LENGTH = int(os.environ.get("GLM53_PROFILE_LENGTH", 65536))
 
