@@ -162,12 +162,21 @@
     mpirun --bind-to none --pernode --tag-output bash -lc '
       set -eo pipefail
       export OMP_NUM_THREADS=8 MKL_NUM_THREADS=8
-      F=models/demos/deepseek_v3_d_p/tests/mistral_5_flash
+      T=models/demos/deepseek_v3_d_p/tests
+      F=$T/mistral_5_flash
       export PREFILL_HF_MODEL="${PREFILL_HF_MODEL:-/mnt/models/huggingface/hub/models--mistralai--NemoChonk-Flash-422B-A24B-Preview/snapshots/9f04c09b0444936bcae65aff4709310582a5650a}"
       test -r "$PREFILL_HF_MODEL/params.json"
       python3 -m pytest "$F/test_dsa_reference.py" \
         -q --tb=short -rs | tee /tmp/flash_checkpoint.out
-      grep -qE "[0-9]+ passed" /tmp/flash_checkpoint.out && ! grep -qE "[0-9]+ (skipped|failed|errors?)" /tmp/flash_checkpoint.out
+      grep -qE "(^|[^0-9])2 passed" /tmp/flash_checkpoint.out
+      if grep -qE "[0-9]+ (skipped|failed|errors?)" /tmp/flash_checkpoint.out; then exit 1; fi
+      S=$T/sparse_mla/test_sparse_mla.py
+      $T/run_4x4_stage_tests.sh --half top -- \
+        "$S::test_sparse_mla_accuracy_chunked" \
+        "$S::test_sparse_mla_rotated_chunked" \
+        "$S::test_sparse_mla_dispatch_layers_chunked" \
+        -k mistral_5_flash -q --tb=short -rs | tee /tmp/flash_dsa.out
+      grep -qE "(^|[^0-9])16 passed" /tmp/flash_dsa.out && ! grep -qE "[0-9]+ (skipped|failed|errors?)" /tmp/flash_dsa.out
     '
   test_type: mistral_5_flash_checkpoint
   test_tags: [mistral_5_flash, kv_cache]
