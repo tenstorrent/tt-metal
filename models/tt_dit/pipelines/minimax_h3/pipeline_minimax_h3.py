@@ -87,6 +87,15 @@ from ...models.transformers.minimax_h3.agmm_config import AgmmMode, resolve_agmm
 from ...models.transformers.minimax_h3.attention_minimax_h3 import prepare_rope_tables
 from ...models.transformers.minimax_h3.length_classes import uncovered_class_lengths
 from ...models.transformers.minimax_h3.sol_attn import MiniMaxH3SolConfig
+from ...models.transformers.minimax_h3.step_cache_minimax_h3 import (
+    STEP_CACHE_ENV,
+    H3StepCache,
+    StepCacheSetting,
+    measured_rows,
+    step_cache_setting,
+    step_cache_setting_from_env,
+    valid_rows_mask,
+)
 from ...models.transformers.minimax_h3.transformer_minimax_h3 import MiniMaxH3Transformer3DModel
 from ...models.transformers.minimax_h3.vsa_prepass import MiniMaxH3VSAConfig, VSAPrepass
 from ...models.vae.minimax_h3.vae_minimax_h3 import MiniMaxH3Vae, MiniMaxH3VaeConfig
@@ -870,6 +879,11 @@ def ref2va_layout_from_inputs(
 class MiniMaxH3Pipeline(PipelineAPIMixin):
     """`t2va` and `fl2va` on a Blackhole mesh. Build with `create_pipeline`."""
 
+    # The step cache of the request being served (`__call__`'s `step_cache`) and what the last `_denoise` call's cache
+    # did (None when it ran without one). Class defaults, so an object made without the constructor has them too.
+    _step_cache_setting: StepCacheSetting | None = None
+    last_step_cache_report: dict | None = None
+
     def __init__(
         self,
         *,
@@ -1008,6 +1022,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         self._tt_logical_n = StateTensor()
         # True during `warmup`, whose output is discarded.
         self._warming = False
+        self._step_cache_setting = None
+        self.last_step_cache_report = None
         # One repository holds both partitions -- `transformer/` for t2va/fl2va and
         # `transformer_ref/` for ref2va -- with byte-identical `config.json`, so only the
         # weights differ. Fixed at construction because each is 62 GB and switching would
@@ -2306,10 +2322,52 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         num_inference_steps: int = 50,
         seed: int = 0,
         on_event: PipelineEventCallback | None = None,
+        step_cache: Mapping | StepCacheSetting | None = None,
     ) -> MiniMaxH3Output:
         """`image` and/or `last_image` select `fl2va`; `references` selects `ref2va`; neither `t2va`.
 
         `reference_resize_mode` applies to ref2va image references; only `match` is served.
+
+        `step_cache` turns the step cache on for this request (`step_cache_minimax_h3`: a dict of `threshold`,
+        `warmup`, `max_consecutive`, `taylorseer`, or a `StepCacheSetting`; a threshold of 0 is off). Left out,
+        MINIMAX_H3_STEP_CACHE decides, as a threshold alone; unset, every step computes and nothing is hooked in.
+        """
+        self._step_cache_setting = step_cache_setting(step_cache)
+        try:
+            return self._generate(
+                prompt,
+                image=image,
+                last_image=last_image,
+                references=references,
+                num_frames=num_frames,
+                aspect_ratio=aspect_ratio,
+                height=height,
+                width=width,
+                reference_resize_mode=reference_resize_mode,
+                num_inference_steps=num_inference_steps,
+                seed=seed,
+                on_event=on_event,
+            )
+        finally:
+            self._step_cache_setting = None
+
+    def _generate(
+        self,
+        prompt: str,
+        *,
+        image: Image.Image | None,
+        last_image: Image.Image | None,
+        references: Sequence[MiniMaxH3Reference] | None,
+        num_frames: int | None,
+        aspect_ratio: tuple[int, int] | None,
+        height: int | None,
+        width: int | None,
+        reference_resize_mode: str,
+        num_inference_steps: int,
+        seed: int,
+        on_event: PipelineEventCallback | None,
+    ) -> MiniMaxH3Output:
+        """`__call__`'s body: the request's setup, its encodes, then `_denoise_and_decode` (`_call_ref2va` for ref2va).
 
         Note that `fl2va` at a given seed does **not** reproduce `t2va` at that seed, even with a
         keyframe that contributes nothing: the conditioning noise is the first draw off the request
@@ -3281,6 +3339,46 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         tracers = run_blocks._tracers_keyed.get(transformer, {})
         return any(key[0] == rung and tracer.trace_captured for key, tracer in tracers.items())
 
+    def _open_step_cache(
+        self,
+        transformer: MiniMaxH3Transformer3DModel,
+        rung: int,
+        sequence_length: int,
+        vsa_geometry: MiniMaxH3VSAGeometry | None,
+        steps: int,
+    ) -> H3StepCache | None:
+        """This denoise's step cache (`step_cache_minimax_h3`) when the request's `step_cache` argument, else
+        MINIMAX_H3_STEP_CACHE, turns it on; None otherwise, and in the warm-up (its forced lengths are nobody's
+        request). The change is measured under a mask of the rung's packed rows on the bucketed path and on the rows
+        every shard holds on the dynamic-length path; a traced, multi-host or VSA denoise is refused."""
+        setting = self._step_cache_setting
+        if setting is None:
+            setting = step_cache_setting_from_env()
+        if setting is None or self._warming:
+            return None
+        if self.trace_denoise or ttnn.using_distributed_env():
+            raise RuntimeError(
+                "the step cache serves the untraced single-host denoise only (it decides each step from a host "
+                "readback): build the pipeline with trace_denoise off, or leave step_cache and "
+                f"{STEP_CACHE_ENV} unset"
+            )
+        if vsa_geometry is not None:
+            raise RuntimeError(
+                "the step cache does not serve a VSA forward: its rows are permuted, so the rows it would measure "
+                "are not the packed sequence's; run the request dense or without the cache"
+            )
+        if self.dynamic_length:
+            rows = measured_rows(sequence_length, rung, self.sp_factor)
+            return H3StepCache(
+                transformer, setting, mesh_device=self.mesh_device, steps=steps, path="dynamic", diff_rows=rows
+            )
+        mask = from_torch(
+            valid_rows_mask(sequence_length, rung), device=self.mesh_device, mesh_axes=[None, None, self.sp_axis, None]
+        )
+        return H3StepCache(
+            transformer, setting, mesh_device=self.mesh_device, steps=steps, path="bucketed", diff_mask=mask
+        )
+
     def _denoise(
         self,
         transformer: MiniMaxH3Transformer3DModel,
@@ -3304,6 +3402,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         region), None otherwise. Left out, it is derived as one `"video"` block covering the layout's video
         condition rows -- exactly `t2va` and `fl2va`.
         """
+        self.last_step_cache_report = None
         num_cond = layout.num_condition_video_rows
         num_cond_audio = layout.num_condition_audio_rows
         if condition_spec is None:
@@ -3575,6 +3674,9 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             if not (self.use_persistent_ccl_buffers or self.trace_denoise)
             else nullcontext()
         )
+        # Without a step cache the loop calls the transformer itself: nothing else is hooked into the forward.
+        step_cache = self._open_step_cache(transformer, rung, layout.sequence_length, vsa_geometry, len(timesteps))
+        run = transformer if step_cache is None else step_cache.forward
         with transient:
             try:
                 if precompute_adaln_modulation:
@@ -3598,7 +3700,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                     t_step = time.time()
                     self._before_step(transformer, i)
                     try:
-                        video_velocity, audio_velocity = transformer(
+                        video_velocity, audio_velocity = run(
                             video_1BVC=self._tt_video.value,
                             audio_1BAC=self._tt_audio.value,
                             assembly_indices=state.assembly_idx.value,
@@ -3642,7 +3744,12 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             finally:
                 if precompute_adaln_modulation:
                     transformer.release_modulation()
+                if step_cache is not None:
+                    step_cache.release()
             state.warm = True
+            if step_cache is not None:
+                self.last_step_cache_report = step_cache.report()
+                self._log(step_cache.summary_line())
             steady_steps = max(len(timesteps) - 1, 1)
             self._log(
                 f"denoise breakdown: preamble {t_preamble:.1f}s (rope {t_rope:.1f}s) | "
