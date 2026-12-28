@@ -288,7 +288,7 @@ InterDomainDrainMarker get_inter_domain_drain_marker(const InterDomainPort& port
 
 namespace {
 
-enum class DrainPhase : uint32_t { Begin, Resume, ReuseDescriptors, Confirm };
+enum class DrainPhase : uint32_t { Begin, Resume, ReuseDescriptors, Confirm, DropSource, EndSourceDrop };
 
 // Match the peer and host operation on every healthy rank before branching into further collectives.
 void agree_drain_phase(
@@ -601,6 +601,79 @@ std::vector<InterDomainPort> InterDomainPeerDrain::confirm(std::chrono::millisec
     });
     state_ = State::Confirmed;
     return local_ports_;
+}
+
+namespace {
+
+// Collective across the healthy fabric domain. Has every router finish `command` for `source_domain_id`, each with a
+// request number of its own, so an answer to an earlier call never counts.
+void request_source_drop(
+    const tt::tt_metal::distributed::MeshDevice& mesh_device,
+    uint32_t source_domain_id,
+    InterDomainCommand command,
+    std::chrono::milliseconds timeout) {
+    using Field = ControlBlock::Field;
+    const auto& context = mesh_device.impl().metal_env().full_world_distributed_context();
+    const bool drop = command == InterDomainCommand::DROP_SOURCE;
+    agree_drain_phase(context, source_domain_id, drop ? DrainPhase::DropSource : DrainPhase::EndSourceDrop, {});
+    const auto chips = agree_drain_membership(context, mesh_device, source_domain_id);
+
+    std::vector<InterDomainPort> routers;
+    std::vector<uint32_t> requests;
+    drain_collective(context, "preflight", [&] {
+        check_drain_timeout(source_domain_id, timeout);
+        routers = source_drop_routers(mesh_device.impl().get_context_id().get(), chips);
+        for (const auto& router : routers) {
+            const auto control = get_inter_domain_control(router);
+            // a router reads the domain only on a request it has not seen, so it changes only with none outstanding
+            TT_FATAL(
+                control.source_drop_domain == source_domain_id ||
+                    !inter_domain_source_drop_open(control.source_drop_request, control.source_drop_ack),
+                "inter-domain: {} eth channel {} still drops packets from domain {}, not {}: end that drop first",
+                router.node,
+                router.eth_chan,
+                control.source_drop_domain,
+                source_domain_id);
+            requests.push_back(control.source_drop_request);
+        }
+    });
+    drain_collective(context, "source drop", [&] {
+        for (size_t i = 0; i < routers.size(); ++i) {
+            write_word(routers[i], control_offset(routers[i], Field::source_drop_domain), source_domain_id);
+            requests[i] = send_command(routers[i], command, requests[i], Field::source_drop_request);
+        }
+        const auto deadline = Clock::now() + timeout;
+        std::string missing;
+        for (size_t i = 0; i < routers.size(); ++i) {
+            const auto answered = [&](const auto& control) { return control.source_drop_ack == requests[i]; };
+            if (!wait_for(routers[i], deadline, answered)) {
+                missing += fmt::format(" {} eth channel {};", routers[i].node, routers[i].eth_chan);
+            }
+        }
+        TT_FATAL(
+            missing.empty(),
+            "inter-domain: {} domain {}'s packets not finished within {} ms by routers:{}",
+            drop ? "dropping" : "no longer dropping",
+            source_domain_id,
+            timeout.count(),
+            missing);
+    });
+}
+
+}  // namespace
+
+void drop_inter_domain_source(
+    const tt::tt_metal::distributed::MeshDevice& mesh_device,
+    uint32_t source_domain_id,
+    std::chrono::milliseconds timeout) {
+    request_source_drop(mesh_device, source_domain_id, InterDomainCommand::DROP_SOURCE, timeout);
+}
+
+void end_inter_domain_source_drop(
+    const tt::tt_metal::distributed::MeshDevice& mesh_device,
+    uint32_t source_domain_id,
+    std::chrono::milliseconds timeout) {
+    request_source_drop(mesh_device, source_domain_id, InterDomainCommand::NONE, timeout);
 }
 
 }  // namespace tt::tt_fabric::internal

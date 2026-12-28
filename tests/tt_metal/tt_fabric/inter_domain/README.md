@@ -199,8 +199,12 @@ count on the same NoC and static VC as earlier forwards to that port. Only after
 it deliver the marker, with the sampled count in the first payload word. The read orders both posted data
 and stream doorbells before the increment. The exit router can still be consuming the committed slots.
 
-Drain confirmation covers outbound traffic. Incoming writes already forwarded by the receiver can still land.
-Wait for separate evidence of completion before reusing those buffers or completion counters.
+Drain confirmation covers outbound traffic. `drop_inter_domain_source` covers the packets the failed domain sent: once
+it has returned on every rank, none is moving between two routers. Writes and increments a router had already issued to
+its own chip can still land. Wait for separate evidence of completion before reusing those buffers or completion
+counters. For a failed domain, force its ports, drop and drain its packets, end the drop on every rank, then reconnect.
+A rank that still drops the ID loses the new peer's packets with no error, and a connect sees only its own rank's
+routers.
 
 A router in `DRAIN` that takes an auxiliary router's packets still lands and forwards them. They do not wait for its
 next connection.
