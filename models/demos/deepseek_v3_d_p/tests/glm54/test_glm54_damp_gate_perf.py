@@ -31,8 +31,8 @@ INPUT_SEED = 7
 _WARMUP = 3  # Warm the program cache before profiling.
 CASES = {"scalar": "glm_5_4-damp_gate_scalar", "per_channel": "glm_5_4-damp_gate_per_channel"}
 SCENARIO = f"chunk{CHUNK_TOKENS}"
-# Fastest (untraced, traced) ms per mode across two local 14 kW Galaxy runs. Earlier untraced runs varied by 6.7%.
-_TARGETS_MS = {"Galaxy": {CASES["scalar"]: (0.795, 0.497)}}
+# Galaxy 14 kW (untraced, traced) in ms. Untraced uses the mean of two SC1 CI and four local run minima.
+_TARGETS_MS = {"Galaxy": {CASES["scalar"]: (0.863, 0.497)}}
 PERF_TARGETS_MS = {
     (case, box, SCENARIO, mode): ms
     for box, rows in _TARGETS_MS.items()

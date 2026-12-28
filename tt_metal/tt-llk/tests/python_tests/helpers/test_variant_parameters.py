@@ -676,12 +676,20 @@ class RAND_RANGE(TemplateParameter):
 
 @dataclass
 class RAND_SEED(TemplateParameter):
-    """rand PRNG seed; emitted as a macro over the dispatcher default."""
+    """rand seed; emitted as a macro over the dispatcher default."""
 
     rand_seed: int = 0x12345678
 
     def convert_to_cpp(self) -> str:
         return f"#define RAND_SEED {self.rand_seed:#010x}u"
+
+
+@dataclass
+class RAND_NO_INIT(TemplateParameter):
+    """Skip init_rand: rand continues the persistent (GPR) stream, as after ttnn.manual_seed."""
+
+    def convert_to_cpp(self) -> str:
+        return "#define RAND_NO_INIT"
 
 
 @dataclass
@@ -1435,8 +1443,7 @@ class REINIT_MODE(TemplateParameter):
 class CLOBBER_OP(TemplateParameter):
     """Op run between reduce init and reinit to overwrite the reduce MOP/addrmods
     (reconfig-escape guard for the reinit paths):
-    0=none, 1=eltwise binary (all addrmods + MOP), 2=minimal_safe (ADDR_MOD_1/2/6 only),
-    3=addrmod_all (ADDR_MOD_1/2/3/6).
+    0=none, 1=eltwise binary (all addrmods + MOP), 2=addrmod_3 (ADDR_MOD_3 only), 3=addrmod_all (ADDR_MOD_1/2/3).
     """
 
     clobber_op: int = 0

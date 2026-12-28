@@ -96,6 +96,8 @@ ALWI void tilize_block(
     static_assert(is_legal_tile_shape(OutShape), "tilize_block: illegal output tile shape.");
     LLK_ASSERT(detail::contiguous(in) && detail::contiguous(out), "tilize_block: contiguous operands only");
     LLK_ASSERT(input_tile_index % block == 0, "tilize_block: input_tile_index must be a multiple of block");
+    LLK_CHECK_INIT_BASE(UNPACK, UNP0, in);
+    LLK_CHECK_INIT_BASE(PACK, PACK0, out);
     // Unpack the whole block into srcA first (mirrors llk_unpack_tilize_block), then drain via math+pack.
     UNPACK((llk_unpack_tilize_block<LLKOperand<InFormat, InShape>::descriptor, DST_ACCUM_MODE>(
         detail::tile_address(in, 0), input_tile_index, block)));

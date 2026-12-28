@@ -76,19 +76,18 @@ CASES = [
     *(MoEPerfCase("glm53", "xy4", 2560 * f, forward_chunks=f) for f in (1, 2, 4)),
 ]
 # Host ms per MoE layer on a 14 kW Galaxy (fastest untraced, one traced replay).
-# Blaze runs 51779685758 and 51782756275 measured 4.590 and 4.252 ms traced at K3 10k.
-# Routed experts varied by 292 us while the head varied by 1 us. Use 5% for this replay
-# (4.199–4.641 ms) and keep the separate device gates on each op.
+# K3 10k keeps a 5% traced band. Routed experts varied by 292 us across Blaze
+# runs 51779685758 and 51782756275 while the head varied by 1 us.
 # Cases without targets only report measurements.
 TARGETS_MS = {
-    "kimi_k3-8x4-5120": (1.90, 1.82),
-    "kimi_k3_1-xy4-2560": (2.89, 2.85),
-    "kimi_k3-xy4-5120-packed-2560@0-2560@2560": (3.32, 3.21),
-    K3_PACKED_10K.id: (4.75, 4.42),
+    "kimi_k3-8x4-5120": (1.84, 1.76),
+    "kimi_k3_1-xy4-2560": (2.85, 2.80),
+    "kimi_k3-xy4-5120-packed-2560@0-2560@2560": (3.24, 3.14),
+    K3_PACKED_10K.id: (4.53, 4.22),
     "glm53-8x4-5120": (1.02, 0.95),
-    "glm53-xy4-2560": (1.25, 1.20),
+    "glm53-xy4-2560": (1.25, 1.19),
     "glm53-xy4-5120-packed-2560@0-2560@2560": (1.57, 1.50),
-    "glm53-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (2.35, 2.28),
+    "glm53-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (2.32, 2.21),
     "mistral_large_4-8x4-5120": (1.44, 1.35),
     "minimax_m4-8x4-5120": (2.45, 2.38),
 }

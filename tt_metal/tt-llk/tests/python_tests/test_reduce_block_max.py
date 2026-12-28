@@ -76,7 +76,7 @@ FORMATS = [
 ]
 
 # REINIT_MODE C++ selector: 0 = plain init, 1 = reinit_short, 2 = reinit_minimal,
-# 3 = reinit (addrmod-only, all four; runtime only).
+# 3 = reinit (addrmod-only; runtime only).
 _REINIT_DEFINE = {"none": 0, "short": 1, "minimal": 2, "full": 3}
 
 # CLOBBER_OP C++ selector: op run between init and reinit to overwrite the reduce config,
@@ -84,17 +84,16 @@ _REINIT_DEFINE = {"none": 0, "short": 1, "minimal": 2, "full": 3}
 #   0 = none.
 #   1 = eltwise binary (ELWADD) init — clobbers ALL addrmods (incl. ADDR_MOD_3) + the MOP;
 #       paired with reinit_short (which reprograms the MOP and all addrmods).
-#   2 = scramble ADDR_MOD_1/2/6 only, preserving ADDR_MOD_3 + MOP; paired with reinit_minimal
-#       (which restores only 1/2/6 and relies on 3/MOP being intact, as matmul/sub_exp do).
-#   3 = scramble ADDR_MOD_1/2/3/6 (every addrmod the reduce consumes), preserving the MOP +
-#       replay buffer; paired with the addrmod-only reinit ("full"), which reprograms exactly
-#       those four and nothing else.
-_CLOBBER_DEFINE = {"none": 0, "eltwise": 1, "minimal_safe": 2, "addrmod_all": 3}
+#   2 = scramble ADDR_MOD_3 only; for the negative control.
+#   3 = scramble ADDR_MOD_1/2/3 (every addrmod the reduce consumes), preserving the MOP +
+#       replay buffer, as the no-MOP matmul does; paired with the addrmod-only reinits
+#       ("minimal" and "full"), which reprogram exactly those.
+_CLOBBER_DEFINE = {"none": 0, "eltwise": 1, "addrmod_3": 2, "addrmod_all": 3}
 
 # The clobber must match the reinit's restore contract, or the reduce hangs.
 _CLOBBER_FOR_REINIT = {
     "short": "eltwise",
-    "minimal": "minimal_safe",
+    "minimal": "addrmod_all",
     "full": "addrmod_all",
 }
 
@@ -445,8 +444,8 @@ def test_reduce_block_max_reinit(formats, block_ct_dim, reinit):
     reinit's restore contract (``_CLOBBER_FOR_REINIT``):
       * reinit_short pairs with an eltwise binary op (reprograms all addrmods + MOP,
         as matmul / sub_exp do in the SDPA inner loop);
-      * reinit_minimal pairs with ``minimal_safe`` (an ADDR_MOD_1/2/6-only scramble
-        leaving ADDR_MOD_3 + MOP intact — the narrow escape it expects).
+      * reinit_minimal pairs with ``addrmod_all`` (an ADDR_MOD_1/2/3 scramble leaving
+        the MOP + replay buffer intact, as the no-MOP matmul does).
 
     Compile-time short/minimal reinit lib fns are Blackhole-only; skip on WH.
     """
@@ -465,8 +464,8 @@ def test_reduce_block_max_reinit_runtime(formats, block_ct_dim, reinit):
     reinit_minimal_runtime is a Blackhole-only lib fn.
 
     full is _llk_math_reduce_block_max_row_reinit_runtime_, the addrmod-only
-    re-arm that reprograms all four addrmods the reduce consumes (ADDR_MOD_1/2/3/6) and
-    nothing else. Its clobber (addrmod_all) scrambles exactly those four and leaves
+    re-arm that reprograms the addrmods the reduce consumes (ADDR_MOD_1/2/3) and
+    nothing else. Its clobber (addrmod_all) scrambles exactly those and leaves
     the MOP intact, so dropping any one of them from the lib fn breaks this test.
     """
     if reinit == "minimal" and get_chip_architecture() != ChipArchitecture.BLACKHOLE:
@@ -484,31 +483,22 @@ def test_reduce_block_max_reinit_runtime(formats, block_ct_dim, reinit):
 
 @parametrize(
     block_ct_dim=[2, 4],
-    reinit=["none", "minimal"],
+    clobber=["addrmod_all", "addrmod_3"],
 )
-def test_reduce_block_max_reinit_negative_control(block_ct_dim, reinit):
+def test_reduce_block_max_reinit_negative_control(block_ct_dim, clobber):
     """Negative control for the `addrmod_all` clobber, so the reinit cases above
     cannot silently go vacuous.
 
-    The clobber zeroes ADDR_MOD_1/2/3/6, which only reinit_runtime ("full")
-    reprograms in full. This test pins that the escape is real:
-      * `none`: clobber with no re-arm at all must diverge from golden;
-      * `minimal`: reinit_minimal_runtime restores 1/2/6 but deliberately not
-        ADDR_MOD_3, so it must also diverge. If it ever passed, the "full" case would
-        no longer prove that reinit_runtime restores ADDR_MOD_3.
+    A clobber with no re-arm at all must diverge from golden: with ADDR_MOD_1/2/3 zeroed, and
+    with ADDR_MOD_3 alone, the slot only the matmul overwrites and the reinits must restore.
 
     bf16 only: the escape is a DEST addressing failure, independent of DEST precision.
     """
-    if reinit == "minimal" and get_chip_architecture() != ChipArchitecture.BLACKHOLE:
-        pytest.skip(
-            "runtime reduce_block_max_row reinit_minimal is a Blackhole-only lib path"
-        )
     _run_reduce_block_max(
         FORMATS[0],
         block_ct_dim,
         use_runtime=True,
-        reinit=reinit,
-        clobber="addrmod_all",
+        clobber=clobber,
         expect_mismatch=True,
         expected_nondeterministic=True,
     )
