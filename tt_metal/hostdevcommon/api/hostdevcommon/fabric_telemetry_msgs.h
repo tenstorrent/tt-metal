@@ -93,6 +93,7 @@ struct FabricTelemetry {
 // An inter-domain router's control block (INTER_DOMAIN_CTRL_ADDR on its active ethernet core): the host commands the
 // router and reads its state here. The device names these tt::tt_fabric::InterDomain* (fabric_common.h); the host
 // reads the block as this struct and takes its size and field offsets from the HAL's fabric_telemetry factory.
+// The domain's other routers have the block too, for its source_drop words and refused_packets.
 
 enum class InterDomainCommand : uint32_t {
     NONE = 0,
@@ -100,6 +101,8 @@ enum class InterDomainCommand : uint32_t {
     DISCONNECT = 2,
     FORCE_DISCONNECT = 3,
     ABORT = 4,
+    // in source_drop_request only: drop VC2 packets from source_drop_domain. NONE there ends it
+    DROP_SOURCE = 5,
 };
 
 enum class InterDomainState : uint32_t {
@@ -159,9 +162,17 @@ struct InterDomainRouterControl {
     uint32_t wave_drops_recorded;
     // Host-only. Monotonic for this router's lifetime, including across successful connects.
     uint32_t wave_generation;
-    uint32_t refused_packets;  // VC2 slots rejected by this receiver since router initialization.
+    // VC2 slots rejected by this receiver since router initialization, those from source_drop_domain included.
+    uint32_t refused_packets;
     // packets too large for the peer's slots that the router can't split (not a unicast write, fused or not): dropped
     uint32_t oversized_drops;
     uint32_t invalid_source_fault;  // Receiver-owned. Zero or the first invalid source channel from the peer.
     uint32_t connection_id;         // Host-owned. Nonzero ID of the current CONNECT attempt.
+    // On every router of the domain, with or without an inter-domain link. Host-owned: a numbered DROP_SOURCE or NONE.
+    uint32_t source_drop_request;
+    uint32_t source_drop_domain;  // Host-owned. Changes only while a finished NONE is the latest request.
+    // Receiver-owned: the last request finished. NONE finishes once nothing is dropped. DROP_SOURCE finishes once the
+    // router drops and every slot it filled downstream before that has been credited back.
+    uint32_t source_drop_ack;
+    uint32_t padding3;  // Fills the line.
 };

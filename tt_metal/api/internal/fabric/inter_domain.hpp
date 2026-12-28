@@ -114,6 +114,9 @@ void connect_inter_domain(
 // Link reset preserves worker connections and returns outstanding credits. In DRAIN, the router discards
 // packets from workers and forwarding channels, returns their credits and counts them in sender_drained_packets.
 // Stop producers before a graceful disconnect.
+//
+// A router in DRAIN, after this call or a forced disconnect, still lands and forwards what an auxiliary router relays
+// to it, as in service: that router's own connection can be up. Disconnect the auxiliary port too to stop its packets.
 void disconnect_inter_domain(const InterDomainPort& port, std::chrono::milliseconds timeout = std::chrono::seconds(30));
 
 // Use a root mesh device whose local chips cover the entire fabric domain. A submesh or incomplete membership

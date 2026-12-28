@@ -457,6 +457,30 @@ struct Downstreams {
 
     std::array<DownstreamSenderChannelProgress, Traits::count> progress;  // by entry
     std::array<DownstreamLink, Traits::count> links;                      // by entry, set at init
+    // The downstreams here take a domain's VC2 packets, which the host can have dropped by source.
+    static constexpr bool counts_filled = VC == 2 && vc2_domain;
+    // by entry; a tag for each VC, apart from DownstreamConnections' own: two of one type would take up space
+    [[no_unique_address]] Present<counts_filled, std::array<uint32_t, Traits::count>, 8 + VC> filled;
+
+    FORCE_INLINE void restart_filled() { filled = {}; }
+
+    // Whether every slot forwarded into before restart_filled has been credited back. A slot is once the router across
+    // the downstream's link has retired the packet. The caller orders this ERISC's own takes from the credit registers
+    // before the call (receiver::earlier_forwards_freed).
+    bool earlier_slots_freed() const {
+        const auto& credit_streams = local_downstream_credit_streams[CREDIT_VC];
+        for (size_t entry = 0; entry < Traits::count; entry++) {
+            const uint32_t free_slots =
+                NOC_STREAM_READ_REG(credit_streams[entry], STREAM_REMOTE_DEST_BUF_SPACE_AVAILABLE_REG_INDEX) &
+                stream_count_mask;
+            // no first slot: no downstream there
+            if (links[entry].first_slot_addr != 0 &&
+                !tt::tt_fabric::inter_domain_earlier_slots_freed(free_slots, filled[entry], Traits::num_slots)) {
+                return false;
+            }
+        }
+        return true;
+    }
 
     // Every downstream in `forward_to` (live names, one bit each) has a free slot. The known counts are tested first;
     // only when one the packet needs is used up are the live local credit registers re-read, as one group (measured
@@ -482,6 +506,9 @@ struct Downstreams {
         ForwardCommands<VC>::template forward<entry>(links[entry], dst, src_addr, size_bytes, trid);
         downstream.next_slot_addr = slot_after(dst, links[entry].first_slot_addr, Traits::last_slot_offset);
         downstream.free_slots--;
+        if constexpr (counts_filled) {
+            filled[entry]++;
+        }
         increment_local_update_ptr_val<Traits::template local_credit_stream<entry>>(-1);
     }
 
@@ -578,6 +605,7 @@ __attribute__((noinline)) void scatter_forward_all(
         forward_stateless<Traits::noc, Traits::data_cmd_buf>(link, dst, src_addr, size_bytes, trid);
         progress.next_slot_addr = slot_after(dst, link.first_slot_addr, Traits::last_slot_offset);
         progress.free_slots--;
+        bank.filled[entry]++;
         increment_local_update_ptr_val(static_cast<uint8_t>(local_downstream_credit_streams[0][entry]), -1);
     }
     if constexpr (CommandBuffers::forward_presets) {

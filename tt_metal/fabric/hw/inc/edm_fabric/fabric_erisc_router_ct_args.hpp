@@ -826,7 +826,11 @@ static_assert(
 //-------------------------------- Inter-domain --------------------------------//
 constexpr bool is_inter_domain_router =
     has_named_ct_arg("INTER_DOMAIN_ROUTER") && NAMED_CT_ARG("INTER_DOMAIN_ROUTER") != 0;
-constexpr uint32_t inter_domain_ctrl_addr = is_inter_domain_router ? NAMED_CT_ARG("INTER_DOMAIN_CTRL_ADDR") : 0;
+// Every router of a domain has the control block: the host has all of them drop a failed source domain's packets.
+constexpr uint32_t inter_domain_ctrl_addr = NAMED_CT_ARG_OR("INTER_DOMAIN_CTRL_ADDR", 0);
+static_assert(
+    (!is_inter_domain_router && !vc2_domain) || inter_domain_ctrl_addr != 0,
+    "every router of an inter-domain fabric needs INTER_DOMAIN_CTRL_ADDR");
 constexpr uint32_t drain_marker_count_addr = NAMED_CT_ARG_OR("DRAIN_MARKER_COUNT_ADDR", 0);
 constexpr uint32_t drain_marker_router_count = NAMED_CT_ARG_OR("DRAIN_MARKER_ROUTER_COUNT", 0);
 constexpr bool can_deliver_drain_marker = drain_marker_router_count != 0;

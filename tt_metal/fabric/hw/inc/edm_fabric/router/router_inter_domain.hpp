@@ -48,9 +48,19 @@ constexpr bool is_receive_relay_channel() {
 }
 
 // DRAINED marks the handoff between discarding arrivals and preparing the receiver for the next session.
-FORCE_INLINE void drain() {
+// A source drop is served here too, and an owner's receive relay: packets left in it would hold off the aux router's
+// answer.
+template <typename Connections>
+FORCE_INLINE void drain(Connections& downstreams) {
+    if constexpr (runs_receive_relay) {
+        local_write_init();
+    }
     bool requested;
     do {
+        poll_source_drop(downstreams);
+        if constexpr (runs_receive_relay) {
+            step_receive_relay(downstreams);
+        }
         requested = sync_requested(EriscSyncPhase::DRAINED);
         for_each_index<NUM_RECEIVER_CHANNELS>([](auto rx) {
             if constexpr (!is_receive_relay_channel<decltype(rx)::value>()) {
@@ -446,8 +456,8 @@ __attribute__((noinline, cold)) void reset_link() {
 
 namespace fabric_router {
 
-template <typename Loop>
-FORCE_INLINE void run_inter_domain(Loop&& loop) {
+template <typename Connections, typename Loop>
+FORCE_INLINE void run_inter_domain(Connections& downstreams, Loop&& loop) {
     for (;;) {
         bool on = false;
         uint32_t request = 0;
@@ -462,7 +472,7 @@ FORCE_INLINE void run_inter_domain(Loop&& loop) {
                 }
             }
         } else {
-            receiver::drain();
+            receiver::drain(downstreams);
         }
         if (!finish_step<EriscSyncPhase::DRAINED>(on, InterDomainState::CONNECT)) {
             break;

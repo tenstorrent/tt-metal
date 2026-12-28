@@ -21,6 +21,7 @@
 //   - exit (a router at its mesh's edge): a packet to deliver here whose destination mesh is another leaves here toward
 //     that mesh (the routing table's intermesh directions, out of line), with no local delivery.
 
+#include "ckernel.h"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_edm_packet_transmission.hpp"
 #if defined(FABRIC_2D)
 #include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
@@ -164,6 +165,17 @@ struct Routing2D {
             .mesh_id = static_cast<uint16_t>(word),
             .chip_id = static_cast<uint8_t>(word >> 16),
             .action = static_cast<uint8_t>(word >> 24)};
+    }
+    // A forward of the packet can be issued on return: the NoC reads the slot, and a store to L1 and one to the NoC's
+    // registers can be processed out of order, so the store is fenced and read back first.
+    static FORCE_INLINE void set_source_domain(tt_l1_ptr PACKET_HEADER_TYPE* header, uint32_t domain) {
+        auto* const word = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(&header->routing_fields);
+        *word = domain;
+        invalidate_l1_cache();
+        ckernel::load_blocking(word);
+    }
+    static FORCE_INLINE uint32_t source_domain(const tt_l1_ptr PACKET_HEADER_TYPE* header) {
+        return static_cast<const volatile tt_l1_ptr PACKET_HEADER_TYPE*>(header)->source_domain_id;
     }
     // The action byte, by the codec's decode for this build (Fabric2DRoutingConfig over Routing2DCodec; Y first after a
     // landing). The link's DMA writes the header, so its bytes are read through the codec's volatile API.

@@ -31,7 +31,8 @@ A missed peer deadline stops the job. MPI can still own a send or receive buffer
 retry or unwind safely. The job timeout also bounds local collectives.
 
 The host tests run without opening devices. With one rank, the payload, idle-count and link protocol checks run
-and the seven MPI exchange tests skip. The link tests cover stale IDs and delayed write completion.
+and the seven MPI exchange tests skip. The link tests cover stale IDs and delayed write completion. The source drop
+tests cover its request numbering and check the ring test the routers answer by against a list of slots.
 
 Both hosts pass the same nonzero 32-bit `connection_id` to `connect_inter_domain` for a link. The fixture
 uses the sequence shared by the participating ranks. Allocate a fresh ID on every attempt, including retries
@@ -200,6 +201,9 @@ and stream doorbells before the increment. The exit router can still be consumin
 
 Drain confirmation covers outbound traffic. Incoming writes already forwarded by the receiver can still land.
 Wait for separate evidence of completion before reusing those buffers or completion counters.
+
+A router in `DRAIN` that takes an auxiliary router's packets still lands and forwards them. They do not wait for its
+next connection.
 
 ### Environment
 
