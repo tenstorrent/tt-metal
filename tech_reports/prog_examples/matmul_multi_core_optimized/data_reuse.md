@@ -83,7 +83,7 @@ auto mm_kernel_id = tt_metal::CreateKernel(
 Recall our compile-time kernel compute args:
 
 ``` cpp
-vector<uint32_tcompute_kernel_args = {
+std::vector<uint32_t> compute_kernel_args = {
     in0_block_w, // in0_block_w
     in0_num_subblocks, // in0_num_subblocks
     in0_block_num_tiles, // in0_block_num_tiles
@@ -109,8 +109,8 @@ Recall each tile is a member of a certain subblock, and subblocks are distribute
 Reader:
 
 ``` cpp
-    std::vector<uint32_t> mm_reader_args = {
-    (std::uint32_t)  src0_dram_buffer-address(), // in0_tensor_addr
+std::vector<uint32_t> mm_reader_args = {
+    (std::uint32_t)  src0_dram_buffer->address(), // in0_tensor_addr
     (std::uint32_t)  Kt * per_core_M * output_idx_y, // in0_tensor_start_tile_id
     (std::uint32_t)  1, // in0_tensor_stride_w
     (std::uint32_t)  Kt, // in0_tensor_stride_h
@@ -120,7 +120,7 @@ Reader:
     (std::uint32_t)  per_core_M, // in0_block_h
     (std::uint32_t)  in0_block_w * per_core_M, //in0_block_num_tiles
 
-    (std::uint32_t)  src1_dram_buffer-address(), // in1_tensor_addr
+    (std::uint32_t)  src1_dram_buffer->address(), // in1_tensor_addr
     (std::uint32_t)  per_core_N * output_idx_x, //in1_tensor_start_tile_id
     (std::uint32_t)  1, // in1_tensor_stride_w
     (std::uint32_t)  Nt, // in1_tensor_stride_h
@@ -143,7 +143,7 @@ Writer:
 
 ``` cpp
 std::vector<uint32_t> writer_args = {
-    (std::uint32_t) dst_dram_buffer-address(), // out_buffer_addr
+    (std::uint32_t) dst_dram_buffer->address(), // out_buffer_addr
     (std::uint32_t) output_idx_x * per_core_N + output_idx_y * per_core_M * Nt, // out_tensor_start_tile_id
     (std::uint32_t) 1, // out_tensor_stride_w
     (std::uint32_t) Nt,  // out_tensor_stride_h
