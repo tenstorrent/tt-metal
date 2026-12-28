@@ -27,6 +27,8 @@ namespace ckernel {
  *
  * Available on Wormhole, Blackhole and Quasar. On Quasar, call again when the output
  * DataFlow Buffer (DFB) changes: the MOP uses its buffer descriptor.
+ * On Wormhole, when tile dimensions change, call `pack_init` for the new output CB first: it sets
+ * the face size and the per-packer L1 offsets that this MOP uses.
  *
  * Return value: None
  *
