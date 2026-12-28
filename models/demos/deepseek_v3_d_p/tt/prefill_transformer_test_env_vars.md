@@ -119,7 +119,7 @@ trace skips the check.
 Requesting an `isl_total` **larger** than every available trace still yields no trace
 (the test then falls back to reference cache / live HF compute).
 
-**Step 4 — reading the trace** (`load_debug_trace`, line 941+). Once a directory passes,
+**Step 4 — reading the trace** (`load_debug_trace` in `utils/transformer_helpers.py`). Once a directory passes,
 the loader reads by **fixed filenames/keys**, not by searching:
 
 - `metadata.json` → `token_ids` and `n_layers`.
