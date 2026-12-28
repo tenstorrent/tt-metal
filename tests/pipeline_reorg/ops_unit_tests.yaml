@@ -684,7 +684,7 @@
     authoritative_job_status: true
   skus:
     bh_loudbox:
-      timeout: 45
+      timeout: 50
   owner_id: U094PKWHNJ0 # Petar Milojevic
   team: models
   budget_type: e2e
