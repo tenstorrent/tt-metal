@@ -1,9 +1,8 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Flash inputs for shared sparse MLA checks and InfiniteBench code_debug layer selection."""
+"""Flash inputs and saved code_debug selections for the shared sparse MLA checks."""
 
-import hashlib
 import json
 import os
 from functools import partial
@@ -25,29 +24,6 @@ from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import REAL_DATA_C
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.model_config import FlashConfig
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import CHUNK, DEPTH, SPARSE_DISPATCH_FROM
 from models.demos.deepseek_v3_d_p.utils.test_utils import read_sharded_rows
-
-DEPTHS = (
-    61440,
-    102400,
-    128000,
-    140800,
-    153600,
-    158720,
-    161280,
-    163840,
-    168960,
-    179200,
-    192000,
-    204800,
-    225280,
-    256000,
-    320000,
-    384000,
-    460800,
-    512000,
-    514560,
-)
-
 
 # Retokenized GLM 5.3 prompt, including two chunks after the 512k benchmark prefix.
 M5_CAPTURE_ROWS = 517120
@@ -270,14 +246,6 @@ def rotated_chunks(mesh, request, rotated_lengths, *, migration):
         yield dict(hidden=hidden, lengths=lengths, forward=run, pad=1)
 
 
-def representatives(counts):
-    """Rank by mean distinct historical rows per destination. Break ties by layer ID."""
-    if set(counts) != set(FlashConfig.DSA_LAYERS) or any(len(rows) != 16 for rows in counts.values()):
-        raise ValueError("Expected all 12 DSA layers and 16 chip counts per layer")
-    order = sorted(counts, key=lambda i: (sum(counts[i]), i))
-    return {"median": order[len(order) // 2], "max": order[-1]}
-
-
 def check_dispatch_boundaries(att, cache, expect_error):
     """Reuse the trace test's live 1M prefix to probe a rotated gather and the final partial page."""
     from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import chunk_to_device
@@ -323,22 +291,3 @@ def check_dispatch_boundaries(att, cache, expect_error):
             expected, expected_ids = actual, ids
         torch.testing.assert_close(ids, expected_ids[:count], atol=0, rtol=0)
         torch.testing.assert_close(actual, expected[:count], atol=0, rtol=0)
-
-
-def distributions(root):
-    """Dump original absolute IDs as per-chip counts, before KV dispatch renumbers the indices."""
-    inputs = {i: FlashInputs(root, i) for i in FlashConfig.DSA_LAYERS}
-    for start in DEPTHS:
-        counts = {}
-        for i, source in inputs.items():
-            ids = source.selection(start).numpy()
-            row = dsa_row_counts(ids, start)
-            counts[i] = row["historical"]
-            print(json.dumps(dict(layer=i, start=start, ids=hashlib.sha256(ids).hexdigest(), **row)))
-        print(json.dumps(dict(start=start, **representatives(counts))))
-
-
-if __name__ == "__main__":
-    import sys
-
-    distributions(Path(sys.argv[1]))

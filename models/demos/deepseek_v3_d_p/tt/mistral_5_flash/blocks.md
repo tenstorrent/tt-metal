@@ -194,11 +194,11 @@ against a separate read with the same coefficients. Run it directly in
 
 Use the original GLM 5.3 prompt text and the Flash tokenizer. A prepared capture has
 202 full chunks, BF16 input shards for each of 12 DSA layers and absolute top-k
-IDs at 19 depths. Set `M5_DSA_TRACE` to that private directory. The following
-commands profile saved data and run isolated DSA calls.
+IDs at 19 depths. Set `M5_DSA_TRACE` to that private directory. The shared
+benchmark checks the saved IDs and counts distinct historical rows per chip
+before timing the two representative layers.
 
 ```bash
-python -m "$mod.tests.mistral_5_flash.dsa_data" "$M5_DSA_TRACE" > "$work/distribution.jsonl"
 mla=models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_perf.py::test_sparse_mla_real_data_perf
 bash "$launcher" --half top -- "$mla" -k "flash and L23" -s
 bash "$launcher" --half bottom -- "$mla" -k "flash and L32" -s
