@@ -118,6 +118,9 @@ After completing one full 4×4 tile, **base advances by face_size** (0x1000) to 
 ## Running
 
 ```bash
-TT_METAL_SIMULATOR=1 TT_METAL_DPRINT_CORES=0,0 \
+TT_METAL_SIMULATOR="${TT_METAL_SIMULATOR:?Set TT_METAL_SIMULATOR to your Quasar simulator path}" \
+  TT_METAL_SLOW_DISPATCH_MODE=1 TT_METAL_DPRINT_CORES=0,0 \
   ./build/test/tt_metal/unit_tests_data_movement --gtest_filter="*QuasarAddrgenOps*"
 ```
+
+The suite uses `MeshDeviceSingleCardFixture`, which requires slow dispatch.
