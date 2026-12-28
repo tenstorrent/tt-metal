@@ -42,6 +42,8 @@ from models.demos.deepseek_v3_d_p.utils.prefill_summary_utils import emit_perf_m
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
 from tt_py_test_utils_common.perf.cpu_clock import hold_full_cpu_clock
 
+pytestmark = pytest.mark.usefixtures("moe_block_mesh_reset")
+
 MODES = ("untraced", "traced")
 
 

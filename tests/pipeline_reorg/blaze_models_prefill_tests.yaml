@@ -364,6 +364,7 @@
     mpirun --bind-to none --pernode --tag-output bash -lc '
       set -eo pipefail
       export OMP_NUM_THREADS=$(nproc)
+      export DS_PREFILL_REUSE_MODEL=1  # one mesh open for consecutive cases with the same device params
       T=models/demos/deepseek_v3_d_p/tests
       # (the block perf gate, test_moe_block_perf, runs in the MoE perf leg below, on the 14 kW pool its baselines are cut on)
       python3 -m pytest $T/moe_block/test_moe_block_models.py -k "kimi_k3-8x4-5120 and not weka and not eager and not test_moe_block_perf" -vvv --tb=short
@@ -396,15 +397,12 @@
 
     mpirun --bind-to none --pernode --tag-output bash -lc '
       export OMP_NUM_THREADS=$(nproc)
+      export DS_PREFILL_REUSE_MODEL=1  # one mesh open for consecutive cases with the same device params
       T=models/demos/deepseek_v3_d_p/tests
-      gated() {
-        "$@" 2>&1 | tee /tmp/k3_moe_perf.out
-        local status=${PIPESTATUS[0]}
-        [ "$status" -eq 0 ] || exit "$status"
-        grep -qE "[0-9]+ passed" /tmp/k3_moe_perf.out || { echo "::error::k3_moe_perf: no test passed (skipped?): $*"; exit 1; }
-      }
-      gated python3 -m pytest $T/perf/test_moe_block_host_perf.py -k "kimi_k3-8x4-5120" -vvv --tb=short
-      gated python3 -m pytest $T/moe_block/test_moe_block_models.py::test_moe_block_perf -k "kimi_k3-8x4-5120 and not weka and not real" -vvv --tb=short
+      python3 -m pytest $T/perf/test_moe_block_host_perf.py $T/moe_block/test_moe_block_models.py::test_moe_block_perf -k "kimi_k3-8x4-5120 and not weka and not real" -vvv --tb=short 2>&1 | tee /tmp/k3_moe_perf.out
+      status=${PIPESTATUS[0]}
+      [ "$status" -eq 0 ] || exit "$status"
+      grep -qE "(^|[^0-9])2 passed" /tmp/k3_moe_perf.out || { echo "::error::k3_moe_perf: the two 8x4 tests did not both pass (skipped?)"; exit 1; }
       $T/run_subtorus_4x4_tests.sh --timeout-s 900 --expect 6 $T/perf/test_moe_block_host_perf.py $T/moe_block/test_moe_block_models.py::test_moe_block_perf -k "kimi_k3_1-xy4-2560 or (kimi_k3-xy4-5120-packed and not 1800) or (kimi_k3-xy4-10240-packed and not 1600)" || exit $?
       echo K3_MOE_PERF_OK
     ' 2>&1 | tee /tmp/k3_moe_job.out
@@ -858,6 +856,7 @@
       # GLM-5.3's MoE, the MoE block (its C++ ops), vs the CPU MoE reference; random weights.
       timeout -k 2m 40m mpirun --bind-to none --pernode --tag-output bash -lc '
         export OMP_NUM_THREADS=$(nproc)
+        export DS_PREFILL_REUSE_MODEL=1  # one mesh open for consecutive cases with the same device params
         python3 -m pytest models/demos/deepseek_v3_d_p/tests/moe_block/test_moe_block_models.py -k "glm53-8x4-5120 and not eager" -vvv --tb=short
       '
     )
@@ -992,7 +991,7 @@
       status=${PIPESTATUS[0]}
       [ "$status" -eq 0 ] || exit "$status"
       grep -qE "[0-9]+ passed" /tmp/glm_moe_host_perf.out && ! grep -qE "[0-9]+ skipped" /tmp/glm_moe_host_perf.out || { echo "::error::glm_moe_host_perf: glm53-8x4-5120 did not pass (skipped?)"; exit 1; }
-      models/demos/deepseek_v3_d_p/tests/run_subtorus_4x4_tests.sh --timeout-s 900 --expect 6 models/demos/deepseek_v3_d_p/tests/perf/test_moe_block_host_perf.py models/demos/deepseek_v3_d_p/tests/moe_block/test_moe_block_models.py::test_moe_block_perf -k "glm53" || exit $?
+      DS_PREFILL_REUSE_MODEL=1 models/demos/deepseek_v3_d_p/tests/run_subtorus_4x4_tests.sh --timeout-s 900 --expect 6 models/demos/deepseek_v3_d_p/tests/perf/test_moe_block_host_perf.py models/demos/deepseek_v3_d_p/tests/moe_block/test_moe_block_models.py::test_moe_block_perf -k "glm53" || exit $?
     '
   test_type: glm_chunked_perf_suite
   test_tags: [glm_5_3, glm_chunked, sparse_mla, glm_sparse_mla_perf, moe, glm_moe]
