@@ -8,8 +8,8 @@
 // Math uses standard datacopy (Tile32x32 DEST addressing — sparse).
 // Pack uses the new block-contiguous MOP that reads from sparse DEST
 // slots via W counter and writes dense L1 via auto-increment.
-// PackBlockMethod::PerTile packs the same block with one _llk_pack_ per tile
-// (the WH path), as the baseline the block-contiguous MOP replaces.
+// PackBlockMethod::PerTile packs the same block with one _llk_pack_ per tile,
+// as the baseline the block-contiguous MOP replaces.
 // A 32-bit input with 32-bit DEST unpacks straight to DEST (unpack_to_dest),
 // so a Float32 block reaches the packer without passing through Tf32 SrcA.
 
@@ -225,7 +225,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #include "llk_lib_pack_wrappers.h"
 #include "llk_pack.h"
 #include "llk_pack_common.h"
-#ifdef ARCH_BLACKHOLE
+#if defined(ARCH_BLACKHOLE) || defined(ARCH_WORMHOLE)
 #include "experimental/llk_pack_block.h"
 #endif
 #include "params.h"
@@ -234,7 +234,7 @@ template <bool bfp_output>
 inline void pack_block(
     const Operand& buffer_Res, std::uint32_t block, std::uint32_t num_tiles_in_block, [[maybe_unused]] std::uint32_t tile_size, std::uint32_t dst_index)
 {
-#ifdef ARCH_BLACKHOLE
+#if defined(ARCH_BLACKHOLE) || defined(ARCH_WORMHOLE)
     if constexpr (PACK_BLOCK_METHOD == PackBlockMethod::BlockContiguous)
     {
         _llk_pack_block_contiguous_<DstSync::SyncHalf, is_fp32_dest_acc_en, bfp_output>(
@@ -327,7 +327,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             formats.pack_src, formats.pack_dst, face_r_dim, tile_c_dim, num_faces, false /* partial_face */, false /* narrow_tile */, 1 /* num_tiles */);
 
         _llk_pack_dest_init_wrapper_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
-#ifdef ARCH_BLACKHOLE
+#if defined(ARCH_BLACKHOLE) || defined(ARCH_WORMHOLE)
         reconfigure_packer_l1_acc(l1_acc);
 
         if constexpr (PACK_BLOCK_METHOD != PackBlockMethod::PerTile)

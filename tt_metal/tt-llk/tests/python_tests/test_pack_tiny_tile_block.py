@@ -22,7 +22,6 @@ non-zero DEST tile, be packed as two calls of different tile counts without
 re-init (BlockContiguousSplit), and convert between input and output formats.
 """
 
-from conftest import skip_for_wormhole
 from helpers.constraints import get_valid_dest_accumulation_modes
 from helpers.data_format_inference import unpacks_to_dest
 from helpers.format_config import DataFormat
@@ -82,7 +81,6 @@ PACK_TINY_TILE_BLOCK_CONVERT_SWEEP = dict(
 )
 
 
-@skip_for_wormhole
 @parametrize(**PACK_TINY_TILE_BLOCK_SWEEP)
 def test_pack_tiny_tile_block(
     formats,
@@ -125,7 +123,6 @@ def test_pack_tiny_tile_block(
     assert passed_test(golden_tensor, res_tensor, formats.output_format)
 
 
-@skip_for_wormhole
 @parametrize(**PACK_TINY_TILE_BLOCK_DEST_INDEX_SWEEP)
 def test_pack_tiny_tile_block_dest_index(
     formats, dest_acc, tile_dims, num_tiles, dest_index, pack_block_method
@@ -140,7 +137,6 @@ def test_pack_tiny_tile_block_dest_index(
     )
 
 
-@skip_for_wormhole
 @parametrize(**PACK_TINY_TILE_BLOCK_CONVERT_SWEEP)
 def test_pack_tiny_tile_block_convert(formats, dest_acc, tile_dims, num_tiles):
     test_pack_tiny_tile_block(
