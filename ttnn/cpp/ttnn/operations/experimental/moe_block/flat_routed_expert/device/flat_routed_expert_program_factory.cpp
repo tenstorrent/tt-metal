@@ -45,6 +45,8 @@ constexpr uint32_t kFlatSemaphoreCount = 16;
 constexpr uint32_t MAILBOX = 0, GRANT = 1, XCONS = 2, XEND = 3;
 constexpr uint32_t DATA = 4, HARR = 5, GO = 6, DONE = 7, GATH = 8, XARR = 9, SFREE = 10, SCHED_READY = 11, HSFREE = 12,
                    GATH1 = 14, GATH2 = 15;
+// Down cores can reuse X and gate/up IDs for the second K-split landing buffer.
+constexpr uint32_t RS_ARRIVED_1 = 13, RS_RELAY = XEND, RS_FREE_1 = GO;
 constexpr std::array<uint32_t, 4> kFeederArrivalSem = {HARR, DONE, HSFREE, GATH1};
 constexpr uint32_t X_HEAD0_FREED = HARR, X_HEAD1_FREED = GO;
 
@@ -73,7 +75,8 @@ static_assert(valid_role_semaphores(
      kFeederArrivalSem[1],
      kFeederArrivalSem[2],
      kFeederArrivalSem[3]}));
-static_assert(valid_role_semaphores({SCHED_READY, HARR, HSFREE, DONE, GATH, GATH1, GATH2}));
+static_assert(valid_role_semaphores(
+    {SCHED_READY, HARR, HSFREE, DONE, GATH, GATH1, GATH2, XARR, SFREE, RS_ARRIVED_1, RS_RELAY, RS_FREE_1}));
 
 constexpr const char* KDIR = "ttnn/cpp/ttnn/operations/experimental/moe_block/flat_routed_expert/device/kernels/";
 
@@ -392,9 +395,9 @@ FlatProgramHandles add_flat_routed_expert_program(
     // credits separately for each of the two slots of the reduction.
     options["reduce_arrived_sem"] = XARR;
     options["reduce_free_sem"] = SFREE;
-    options["reduce_arrived_sem1"] = 13;  // (free on the down cores)
-    options["reduce_relay_sem"] = 3;
-    options["reduce_free_sem1"] = 6;  // (per landing buffer: free on the down cores)
+    options["reduce_arrived_sem1"] = RS_ARRIVED_1;
+    options["reduce_relay_sem"] = RS_RELAY;
+    options["reduce_free_sem1"] = RS_FREE_1;
     options["reduce_depth"] = p.down_rs_depth;
     options["down_rs_owner"] = 1;  // (K-split: the kernel group's)
     options["down_rs_owners"] = 1;
@@ -630,16 +633,14 @@ FlatProgramHandles add_flat_routed_expert_program(
                     {"x_forward_depth_shallow", X_FWD_SHALLOW},
                     {"x_forward_deep_row_tiles", X_FWD_DEEP_ROW_TILES}}));
         TT_FATAL(
-            !p.half_width_gate_up || cfg.activation <= 3,
+            !p.half_width_gate_up || !p.nongated,
             "flat_routed_expert: half-width gate / up tiles take SiLU / SwiGLU-OAI / SiTU / clamped SiLU GLU only");
         // (column passes run in a half-sync DST)
         const auto kc =
             cp("gate_up_compute.cpp", p.gate_up_cores, options, true, p.gate_up_full_sync && !p.gate_up_col_pass_units);
-        // (the activation: its kind and its constants - the defaults the code stands for, routed_activation_code - as
-        // named compile-time args, common/kernels/expert_activation.hpp)
         auto& activation_args = program.kernels[kc].named_compile_time_args;
-        activation_args.emplace_back(kExpertActivationArgName, cfg.activation);
-        for (const auto& arg : expert_activation_constant_args(default_expert_activation(cfg.activation))) {
+        activation_args.emplace_back(kExpertActivationArgName, expert_activation_code(cfg.activation.kind));
+        for (const auto& arg : expert_activation_constant_args(cfg.activation)) {
             activation_args.push_back(arg);
         }
         program.kernels[kr].common_runtime_args =

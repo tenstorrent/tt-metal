@@ -435,7 +435,6 @@ class TtMoEBlockFfn:
                 # (the flat plan's own choices: the gate/up read pieces from its weight block's bytes, the sub-blocks
                 # fitted into the combine's arena)
                 layout=moe_block_utils.FlatLayoutOptions(
-                    relu2_softcap=self.act == "relu2_softcap",
                     split_down_k=getattr(self.model_config, "ROUTED_EXPERT_SPLIT_DOWN_K", False)
                 ),
                 combine=_combine_config(opts),

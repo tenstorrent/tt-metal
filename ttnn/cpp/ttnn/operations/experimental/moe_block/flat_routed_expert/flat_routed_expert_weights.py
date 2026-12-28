@@ -27,11 +27,11 @@ ACTS = {"silu": 0, "swigluoai": 1, "situ": 2, "clamped_silu": 3, "relu2_softcap"
 KBLK = 8  # K tiles per gate/up weight block (the plan's kblk)
 
 
-def act_ref(g, u, act="silu"):
+def act_ref(g, u, act="silu", *, limit=16.0):
     """Reference gate/up activation (the compute kernel's variants)."""
     F = torch.nn.functional
     if act == "relu2_softcap":
-        return F.relu(16 * torch.tanh(u.float() / 16)).square()
+        return F.relu(limit * torch.tanh(u.float() / limit)).square()
     if act == "silu":
         return F.silu(g) * u
     if act == "swigluoai":  # GPT-OSS / MiniMax-M3: alpha 1.702, limit 7
@@ -238,7 +238,6 @@ FLAT_LAYOUT_FIELDS = (
     "arena_bytes",
     "x_bf16",
     "h_bf16",
-    "relu2_softcap",
     "split_down_k",
 )
 
@@ -312,11 +311,18 @@ class FlatRoutedExpert:
         E, n_dev = len(gids[0]), len(gids)
         self.mesh_device, self.H, self.I, self.m, self.pin = mesh_device, H, I, m, pin
         self.layout = flat_layout(layout)
-        if (act == "relu2_softcap") != self.layout.relu2_softcap:
-            raise ValueError("Flat activation and two-matrix weight layout must agree")
         self.act = ACTS[act]
         self.plan = moe_block_utils.flat_routed_expert_plan(
-            mesh_device, H, I, E, n_global, m, weights_bf8=wdtype == "bf8", pin=pin, layout=self.layout
+            mesh_device,
+            H,
+            I,
+            E,
+            n_global,
+            m,
+            weights_bf8=wdtype == "bf8",
+            pin=pin,
+            layout=self.layout,
+            activation=self.act,
         )
         lay = self.plan.as_dict()
         self.lay = lay

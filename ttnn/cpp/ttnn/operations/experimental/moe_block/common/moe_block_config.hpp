@@ -32,7 +32,7 @@ enum class RouterScoreFunc : uint8_t { Sigmoid, SqrtSoftplus, Softmax, SigmoidLo
 
 struct ExpertActivation {
     ExpertActivationKind kind = ExpertActivationKind::Silu;
-    std::optional<float> limit;        // clamp to +-limit (clamped_silu, swiglu_oai)
+    std::optional<float> limit;        // clamp (clamped_silu, swiglu_oai) or tanh scale (relu2_softcap)
     std::optional<float> alpha;        // swiglu_oai
     std::optional<float> beta;         // situ
     std::optional<float> linear_beta;  // situ
@@ -168,8 +168,7 @@ std::vector<std::pair<std::string, uint32_t>> expert_activation_constant_args(co
 // SiLU limit 10).
 ExpertActivation default_expert_activation(uint32_t code);
 
-// The routed experts' activation code (expert_activation_code). The flat expert takes only the code and builds with
-// the default constants: TT_FATAL on a model whose constants differ, instead of computing another activation.
-uint32_t routed_activation_code(const ExpertActivation& act);
+// Validate the constants supported by the routed expert kernels before planning.
+ExpertActivation checked_routed_activation(const ExpertActivation& act);
 
 }  // namespace ttnn::operations::experimental::moe_block

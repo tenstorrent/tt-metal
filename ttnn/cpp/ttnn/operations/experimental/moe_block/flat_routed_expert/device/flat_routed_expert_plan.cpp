@@ -432,7 +432,7 @@ FlatRoutedExpertPlan make_plan(
     bool found = false;
     // In a nongated expert the same workers own whole up tiles. No duplicated gate
     // weights or 16-column gate/up interleave. All h and down scheduling is unchanged.
-    p.nongated = cfg.layout.relu2_softcap;
+    p.nongated = cfg.activation.kind == ExpertActivationKind::Relu2Softcap;
     const uint32_t projections = p.nongated ? 1 : 2;
     const uint32_t tiles = projections * p.intermediate_tiles, slots = p.dram_banks;
     TT_FATAL(slots >= 1, "flat_routed_expert: no DRAM banks");
@@ -1231,6 +1231,7 @@ std::shared_ptr<const FlatRoutedExpertPlan> flat_routed_expert_plan(
         c.x_packed,
         c.y_l1,
         c.pin,
+        c.activation.kind == ExpertActivationKind::Relu2Softcap,
         c.layout.key()};
     static std::mutex mu;
     static std::map<decltype(key), std::shared_ptr<const FlatRoutedExpertPlan>> cache;

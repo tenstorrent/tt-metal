@@ -108,34 +108,22 @@ void bind_flat_routed_expert(nb::module_& mod) {
                 h buffers, then 2, then fewer sub-block rows).
             x_bf16 (bool): x in bf16 after the tilize (else bfp8, the default).
             h_bf16 (bool): h in bf16 after gate/up (else bfp8, the default).
-            relu2_softcap (bool): use two weights and squared ReLU with a tanh cap of 16.
             split_down_k (bool): split a 1,536 x 7,168 two-matrix down projection eight ways. Requires row-major Y.
     )doc")
         .def(
             "__init__",
-            [](FlatLayoutOptions* self,
-               int32_t arena_bytes,
-               bool x_bf16,
-               bool h_bf16,
-               bool relu2_softcap,
-               bool split_down_k) {
+            [](FlatLayoutOptions* self, int32_t arena_bytes, bool x_bf16, bool h_bf16, bool split_down_k) {
                 new (self) FlatLayoutOptions{
-                    .arena_bytes = arena_bytes,
-                    .x_bf16 = x_bf16,
-                    .h_bf16 = h_bf16,
-                    .relu2_softcap = relu2_softcap,
-                    .split_down_k = split_down_k};
+                    .arena_bytes = arena_bytes, .x_bf16 = x_bf16, .h_bf16 = h_bf16, .split_down_k = split_down_k};
             },
             nb::kw_only(),
             nb::arg("arena_bytes") = -1,
             nb::arg("x_bf16") = false,
             nb::arg("h_bf16") = false,
-            nb::arg("relu2_softcap") = false,
             nb::arg("split_down_k") = false)
         .def_rw("arena_bytes", &FlatLayoutOptions::arena_bytes)
         .def_rw("x_bf16", &FlatLayoutOptions::x_bf16)
         .def_rw("h_bf16", &FlatLayoutOptions::h_bf16)
-        .def_rw("relu2_softcap", &FlatLayoutOptions::relu2_softcap)
         .def_rw("split_down_k", &FlatLayoutOptions::split_down_k)
         .def("key", &FlatLayoutOptions::key)
         .def("__repr__", [](const FlatLayoutOptions& o) { return "FlatLayoutOptions(" + o.str() + ")"; })
@@ -157,18 +145,19 @@ void bind_flat_routed_expert(nb::module_& mod) {
            uint32_t max_tokens_per_expert,
            bool weights_bf8,
            uint32_t pin,
-           const FlatLayoutOptions& layout) {
-            return PlanHandle{flat_routed_expert_plan(
-                mesh_device,
-                make_flat_routed_expert_config(
-                    hidden,
-                    intermediate,
-                    experts_per_chip,
-                    num_global_experts,
-                    max_tokens_per_expert,
-                    weights_bf8,
-                    pin,
-                    layout))};
+           const FlatLayoutOptions& layout,
+           uint32_t activation) {
+            auto cfg = make_flat_routed_expert_config(
+                hidden,
+                intermediate,
+                experts_per_chip,
+                num_global_experts,
+                max_tokens_per_expert,
+                weights_bf8,
+                pin,
+                layout);
+            cfg.activation = default_expert_activation(activation);
+            return PlanHandle{flat_routed_expert_plan(mesh_device, cfg)};
         },
         nb::arg("mesh_device"),
         nb::arg("hidden"),
@@ -180,9 +169,11 @@ void bind_flat_routed_expert(nb::module_& mod) {
         nb::arg("weights_bf8") = false,
         nb::arg("pin") = 1,
         nb::arg("layout") = FlatLayoutOptions{},
+        nb::arg("activation") = 0,
         R"doc(
         The flat routed expert's plan (cached per mesh device and shape) for hidden H, intermediate I (per device),
         experts_per_chip local experts, num_global_experts (the counts' length) and the per-expert capacity.
+        Pass the same activation code as the op. Softcapped ReLU squared uses two matrices per expert.
         )doc");
 
     mod.def(

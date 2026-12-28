@@ -12,6 +12,7 @@
 
 #include <tt-metalium/data_formats/data_format.hpp>
 
+#include "ttnn/operations/experimental/moe_block/common/moe_block_config.hpp"
 #include "ttnn/tensor/tensor.hpp"
 
 namespace ttnn::operations::experimental::moe_block::flat_routed_expert {
@@ -28,8 +29,6 @@ struct FlatLayoutOptions {
     // h's data format after gate/up (h_local on the gate/up cores, the down cores' h CB, the h chain between them):
     // bf16 (else bfp8, the default). Doubles h's L1 a buffer.
     bool h_bf16 = false;
-    // Two projections per expert. The up projection uses relu(16*tanh(up/16)) squared.
-    bool relu2_softcap = false;
     // The 1,536 x 7,168 two-matrix layout can split down K across eight cores.
     // This changes the packed weights, and requires a row-major output.
     bool split_down_k = false;
@@ -54,7 +53,7 @@ struct FlatRoutedExpertParams {
     uint32_t max_tokens = 0;          // m: tokens per expert the program is built for (dispatch capacity)
     bool x_packed = false;            // indexed BFP8 rows from dispatch, independent of the compute tile format
     bool weights_bf8 = false;         // weight tiles bfp8 (else bfp4)
-    uint32_t activation = 0;          // expert_activation::Kind: 0 SiLU, 1 SwiGLU-OAI, 2 SiTU, 3 clamped SiLU
+    ExpertActivation activation;
     uint32_t pin = 1;          // pinning: the hot expert's chunk in sub-blocks (expert_schedule.hpp; 0: no pinning)
     bool y_row_major = false;  // y as row-major bf16 [rows, H] (else bfp8 tiles); no effect on the plan
     // down projection accumulated in fp32 DEST in a full-sync DST (else bf16 DEST, whose ties-away rounding over

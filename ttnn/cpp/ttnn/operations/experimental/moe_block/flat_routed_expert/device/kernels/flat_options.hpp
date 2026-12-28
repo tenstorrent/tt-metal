@@ -160,7 +160,6 @@ constexpr uint32_t down_done_sem = get_named_compile_time_arg_val("down_done_sem
 constexpr uint32_t down_columns = get_named_compile_time_arg_val("down_columns");
 constexpr uint32_t down_k_block_tiles = get_named_compile_time_arg_val("down_k_block_tiles");
 constexpr uint32_t down_block_tiles = get_named_compile_time_arg_val("down_block_tiles");
-// Includes the optional second term. The H buffer still holds the original K slice.
 constexpr uint32_t down_blocks_per_expert = get_named_compile_time_arg_val("down_blocks_per_expert");
 // y is written row major (bf16 rows), not as bfp8 tiles: the down compute pack-untilizes, and down_weight_reader
 // (NCRISC, NoC 0) writes the rows (y_row_major.hpp) - not down_core_writer (BRISC), whose NoC 1 carries the h chain

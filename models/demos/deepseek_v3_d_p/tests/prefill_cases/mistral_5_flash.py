@@ -432,7 +432,7 @@ def moe_replay():
 
 def gather_case(mesh, tmp_path, monkeypatch):
     return moe_replay().gather_weights(mesh, tmp_path, monkeypatch), dict(
-        total=512, chunk=2560, relu2_softcap=True, split_down_k=True
+        total=512, chunk=2560, activation=4, split_down_k=True
     )
 
 

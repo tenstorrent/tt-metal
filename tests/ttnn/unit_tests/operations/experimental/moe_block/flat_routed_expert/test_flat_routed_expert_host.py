@@ -227,7 +227,7 @@ def test_flat_layout_options():
     b = moe_block_utils.FlatLayoutOptions(arena_bytes=40960, x_bf16=True, h_bf16=True)
     assert (b.x_bf16, b.h_bf16) == (True, True) and list(b.key()) == [40960, 1, 1]
     assert b != a and b == weights_py.flat_layout(a, x_bf16=True, h_bf16=True)
-    nongated = weights_py.flat_layout(relu2_softcap=True)
-    split = weights_py.flat_layout(nongated, split_down_k=True)
-    assert len({tuple(lay.key()) for lay in (a, nongated, split)}) == 3
-    assert weights_py.flat_layout(split, arena_bytes=1300000).split_down_k and not nongated.split_down_k
+    base = weights_py.flat_layout()
+    split = weights_py.flat_layout(base, split_down_k=True)
+    assert len({tuple(lay.key()) for lay in (a, base, split)}) == 3
+    assert weights_py.flat_layout(split, arena_bytes=1300000).split_down_k and not base.split_down_k

@@ -61,7 +61,7 @@ def check_flat_experts(device, request, chunk, wsets, calls, *, act, split_down_
     """Compare the chip's routed output against the stored weights across changing dispatches."""
     _skip_unless_supported(device)
     nongated = act == "relu2_softcap"
-    layout = dict(relu2_softcap=True, split_down_k=split_down_k) if nongated else None
+    layout = dict(split_down_k=split_down_k) if nongated else None
     kwargs = dict(y_row_major=True, down_fp32=True, math_fidelity=0) if nongated else {}
     _, counts, _, gids, _ = calls[0]
     H, I = wsets[0][0].shape
@@ -133,7 +133,7 @@ def test_relu2_softcap_activation(device, bf16):
     up = torch.zeros((hidden, intermediate), dtype=torch.bfloat16)
     up[:, :hidden].fill_diagonal_(1)
     pair = up, up.T.contiguous()
-    layout = dict(relu2_softcap=True, split_down_k=not bf16, x_bf16=bf16, h_bf16=bf16)
+    layout = dict(split_down_k=not bf16, x_bf16=bf16, h_bf16=bf16)
     op = weights_py.FlatRoutedExpert(
         device,
         [[pair] * 32],
