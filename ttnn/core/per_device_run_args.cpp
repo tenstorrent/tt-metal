@@ -210,6 +210,18 @@ void check_base_covers(
     }
 }
 
+void check_base_avoids(const ProgramRunArgs& base, const KeySet& fixed, const ttnn::MeshCoordinateRange& range) {
+    for (const auto& key : fixed) {
+        const auto* kernel_args = kernel_args_of(base, key.kernel);
+        TT_FATAL(
+            kernel_args == nullptr || !lists(*kernel_args, key),
+            "Per-device run args of range {}: the override lists {}, which is set per device at the cache miss "
+            "(fixed_per_device_run_args); leave it out of the override",
+            range,
+            describe(key));
+    }
+}
+
 ProgramRunArgs overlay(const ProgramRunArgs& base, const ProgramRunArgs& values) {
     ProgramRunArgs out = base;
     for (const auto& kernel_values : values.kernel_run_args) {

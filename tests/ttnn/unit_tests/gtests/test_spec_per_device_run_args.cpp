@@ -8,6 +8,7 @@
 // where the test reads them on every device; a second, tensor-backed op writes them into its output tensor, to check
 // that a cache hit rebinds the tensor on every device.
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -101,6 +102,7 @@ struct PerDeviceRunArgsOp {
         std::optional<uint32_t> duplicate_kernel_device;  // this device lists the main kernel twice
         bool misspelled_arg = false;  // the base and every device also set an arg the kernel does not declare
         bool bad_base_row = false;    // on a hit, row 1's base sets an undeclared arg (metal rejects it as it applies)
+        bool override_lists_salt = false;  // FixedOverrideFactory's override also sets the per-device salt
         // Hashed: the program's shape.
         bool with_extra = false;  // a second kernel, on the first core
         // 0: one factory range per tensor range; 1: one per mesh row; 2: device (0, 0) alone (split), the rest of
@@ -296,6 +298,41 @@ struct PerDeviceRunArgsOp {
             return Factory::create_mesh_workload_artifacts(attrs, tensor_args, output, tensor_coords);
         }
     };
+    // Fixed per-device values plus an override for the other args: a hit applies the override and keeps the miss's
+    // per-device values.
+    struct FixedOverrideFactory {
+        static constexpr bool uses_per_device_run_args = true;
+        static constexpr bool fixed_per_device_run_args = true;
+        static inline uint32_t override_calls = 0;
+
+        static MeshWorkloadArtifacts create_mesh_workload_artifacts(
+            const operation_attributes_t& attrs,
+            const tensor_args_t& tensor_args,
+            tensor_return_value_t& output,
+            const ttnn::MeshCoordinateRangeSet& tensor_coords) {
+            return Factory::create_mesh_workload_artifacts(attrs, tensor_args, output, tensor_coords);
+        }
+
+        // The args that are not set per device when bias_cores = {1}: every core's address and core 0's bias.
+        static m2::ProgramRunArgs override_runtime_arguments(
+            const operation_attributes_t& attrs,
+            const tensor_args_t& /*tensor_args*/,
+            tensor_return_value_t& /*output*/,
+            const ttnn::MeshCoordinateRange& /*range*/) {
+            ++override_calls;
+            m2::ProgramRunArgs::KernelRunArgs main{.kernel = m2::KernelSpecName{kMain}};
+            for (size_t c = 0; c < kCores.size(); ++c) {
+                main.runtime_arg_values["address"][kCores[c]] = main_address(c);
+            }
+            main.runtime_arg_values["bias"][kCores[0]] = kBaseBias;
+            if (attrs.override_lists_salt) {
+                main.common_runtime_arg_values = {{"salt", kBaseSalt}};
+            }
+            m2::ProgramRunArgs args;
+            args.kernel_run_args.push_back(std::move(main));
+            return args;
+        }
+    };
     using program_factory_t = std::variant<Factory>;
 
     static void validate_on_program_cache_miss(const operation_attributes_t&, const tensor_args_t&) {}
@@ -315,11 +352,20 @@ struct FixedPerDeviceRunArgsOp : PerDeviceRunArgsOp {
     using program_factory_t = std::variant<PerDeviceRunArgsOp::FixedFactory>;
 };
 
+struct FixedOverridePerDeviceRunArgsOp : PerDeviceRunArgsOp {
+    using program_factory_t = std::variant<PerDeviceRunArgsOp::FixedOverrideFactory>;
+};
+
 using MeshOp = ttnn::device_operation::MeshDeviceOperationAdapter<PerDeviceRunArgsOp>;
 using Adapter = MeshOp::MeshWorkloadSpecFactoryAdapter<PerDeviceRunArgsOp::Factory>;
 using FixedMeshOp = ttnn::device_operation::MeshDeviceOperationAdapter<FixedPerDeviceRunArgsOp>;
 using FixedAdapter = FixedMeshOp::MeshWorkloadSpecFactoryAdapter<PerDeviceRunArgsOp::FixedFactory>;
 static_assert(!Adapter::fixed_per_device_run_args() && FixedAdapter::fixed_per_device_run_args());
+using FixedOverrideMeshOp = ttnn::device_operation::MeshDeviceOperationAdapter<FixedOverridePerDeviceRunArgsOp>;
+using FixedOverrideAdapter =
+    FixedOverrideMeshOp::MeshWorkloadSpecFactoryAdapter<PerDeviceRunArgsOp::FixedOverrideFactory>;
+static_assert(
+    FixedOverrideAdapter::fixed_per_device_run_args() && FixedOverrideAdapter::has_override_runtime_arguments());
 
 // A tensor-backed op: its kernel writes [salt, bias] into page 0 of the output tensor, which every call allocates
 // anew. A cache hit must rebind that tensor on every device and keep (fixed) or refresh (override) the per-device
@@ -727,6 +773,38 @@ TEST_F(SpecPerDeviceRunArgsTest, WithoutOverrideHitKeepsMissValues) {
 TEST_F(SpecPerDeviceRunArgsTest, WithoutOverrideSplitKeepsMissValues) {
     ttnn::device_operation::per_device_run_args::ScopedForceSplit split(*mesh_device_);
     run_fixed(/*ranges=*/0, /*expected_programs=*/mesh_device_->shape().mesh_size());
+}
+
+// With `fixed_per_device_run_args` and an override, a hit applies the override and keeps the miss's per-device values.
+TEST_F(SpecPerDeviceRunArgsTest, FixedWithOverrideHitKeepsMissValues) {
+    using Attrs = PerDeviceRunArgsOp::operation_attributes_t;
+    const Attrs miss{.call = 0, .bias_cores = {1}, .array_per_device = true, .ranges = 2};
+    clear_l1();
+    (void)ttnn::device_operation::launch<FixedOverridePerDeviceRunArgsOp>(miss, input());
+    tt::tt_metal::distributed::Finish(mesh_device_->mesh_command_queue(0));
+    expect_values(miss);
+    const uint32_t calls = PerDeviceRunArgsOp::FixedOverrideFactory::override_calls;
+    Attrs hit = miss;
+    hit.call = 1;
+    clear_l1();
+    (void)ttnn::device_operation::launch<FixedOverridePerDeviceRunArgsOp>(hit, input());
+    tt::tt_metal::distributed::Finish(mesh_device_->mesh_command_queue(0));
+    expect_values(miss);
+    EXPECT_GT(PerDeviceRunArgsOp::FixedOverrideFactory::override_calls, calls);
+    EXPECT_EQ(mesh_device_->get_program_cache().num_entries(), 1u);
+}
+
+// The override of a factory with fixed per-device values must leave those args out: listing one would drop them.
+TEST_F(SpecPerDeviceRunArgsTest, FixedOverrideListingAPerDeviceArgFails) {
+    using Attrs = PerDeviceRunArgsOp::operation_attributes_t;
+    const Attrs miss{.call = 0, .bias_cores = {1}, .ranges = 2};
+    (void)ttnn::device_operation::launch<FixedOverridePerDeviceRunArgsOp>(miss, input());
+    tt::tt_metal::distributed::Finish(mesh_device_->mesh_command_queue(0));
+    Attrs hit = miss;
+    hit.override_lists_salt = true;
+    EXPECT_THAT(
+        [&] { (void)ttnn::device_operation::launch<FixedOverridePerDeviceRunArgsOp>(hit, input()); },
+        ::testing::ThrowsMessage<std::runtime_error>(::testing::HasSubstr("set per device at the cache miss")));
 }
 
 // A hit with a new output tensor on every device of a 2x4 mesh: the tensor is rebound, merged or split, and the

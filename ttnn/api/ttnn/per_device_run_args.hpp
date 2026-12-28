@@ -76,6 +76,11 @@ void check_base_covers(
     const KeySet& current,
     const ttnn::MeshCoordinateRange& range);
 
+// Fails if `base` lists a key of `fixed`: the override of a factory with fixed per-device run args must leave the args
+// set per device out, or its update would drop their per-device values.
+void check_base_avoids(
+    const tt::tt_metal::ProgramRunArgs& base, const KeySet& fixed, const ttnn::MeshCoordinateRange& range);
+
 // `base` with the named kernel run args of `values` in place of base's: node by node for per-node args, whole arrays.
 tt::tt_metal::ProgramRunArgs overlay(
     const tt::tt_metal::ProgramRunArgs& base, const tt::tt_metal::ProgramRunArgs& values);
