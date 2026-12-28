@@ -1,4 +1,4 @@
-Status: current: finished, all four gates met on the build that ships, a4b9b169314 | started at: 2026-12-28T01:25:00Z | next: nothing | decode DRAM utilization (b1, 32K): 0.80 (5.98 ms per step on real pages, floor 4.80; target 0.5)
+Status: current: finished, budget reached 2026-12-28T11:14Z, nothing running, boards free; all four gates met on the build that ships, a4b9b169314, and every eval score in section 5 belongs to the build named in its row | started at: 2026-12-28T11:17:00Z | next: nothing | decode DRAM utilization (b1, 32K): 0.80 (5.98 ms per step on real pages, floor 4.80, measured on b65827b9127, same kernels; target 0.5)
 
 # Hy4.1-flash on QB2: report
 
@@ -28,7 +28,7 @@ Started 2026-12-25T23:14:25Z, budget 60 h. Run spec: `run_spec.json` beside this
 
 DRAM utilization = (bytes a chip must read per step / 512 GB/s) / measured step. All tables are measured on real pages of the pool.
 
-**One user, real pages, final build b65827b9127** (`tests/test_one_ab.py ... real`, 1227_172339_spec, 2026-12-27 18:09-18:17Z, PASS; free sampled steps, three turns that differ by at most 0.002 ms, every block of the longest context its own; 1M is 1,046,528):
+**One user, real pages, build b65827b9127 (kernels and programs of the build that ships, a4b9b169314, which differs only in the host code of the prefix cache)** (`tests/test_one_ab.py ... real`, 1227_172339_spec, 2026-12-27 18:09-18:17Z, PASS; free sampled steps, three turns that differ by at most 0.002 ms, every block of the longest context its own; 1M is 1,046,528):
 
 | Context | ms per step | Floor, ms | DRAM utilization | tok/s |
 |---|---|---|---|---|
@@ -53,7 +53,7 @@ A negative gap is not a wrong floor: these parts' weights are read early, while 
 About 0.32 ms of it are bytes read beyond the floor because of how the weights lie in the banks (floor as built 5.11 / 5.12 / 5.16 / 5.50 ms).
 Way here at 32K: 6.33 ms, then 6.16 with ring 56 + 8 and the faster choice of groups (bc549f4121c), now 5.98 with the window's page read whole; at 1M 8.54, 6.95, 6.77. Every one of these steps left all logits equal bit for bit.
 
-**16 users on 16 different real texts, read by prefill at their true positions, final build b65827b9127** (tests/test_real16.py of 61f94aba6e0, 1227_172337_real16, 2026-12-27 17:24-17:35Z, one run, 256 steps for each figure,
+**16 users on 16 different real texts, read by prefill at their true positions, build b65827b9127 (same kernels and programs as a4b9b169314)** (tests/test_real16.py of 61f94aba6e0, 1227_172337_real16, 2026-12-27 17:24-17:35Z, one run, 256 steps for each figure,
 no wait given up in any round, no late rows from the host). At 128K and 1M the users share the first 126,976 / 1,044,480 tokens; the pool holds 1.5M tokens, so 16 separate texts of 1M do not fit (not required):
 
 | Context | Temperature 1, ms | tok/s, all / per user | Greedy, ms | The texts' own tokens forced, ms | Counted steps, ms | Experts read per layer | Floor, ms | DRAM utilization |
@@ -84,7 +84,7 @@ for one user at temperature 0.9, against about 160 without (measured on the boar
 
 FPU utilization = FPU floor / measured. With routed experts a chunk also has to read its experts, so the floor of all limits (stage by stage the largest of FPU, DRAM and the links between the chips) is given too.
 
-**Final build b65827b9127** (tests/test_p_table.py, 1227_165824_p_table_try and p_table1m, 2026-12-27; one user, real text, chunks of 128, 512 and 2048 as the server cuts them, with its page writes and snapshots, without HTTP, vLLM and tokenizer; 20, 5, 2, 1 and 1 rounds):
+**Build b65827b9127 (same kernels and programs as a4b9b169314)** (tests/test_p_table.py, 1227_165824_p_table_try and p_table1m, 2026-12-27; one user, real text, chunks of 128, 512 and 2048 as the server cuts them, with its page writes and snapshots, without HTTP, vLLM and tokenizer; 20, 5, 2, 1 and 1 rounds):
 
 | Tokens | Prefill, s | First token, s | Tokens/s | FPU floor, s | FPU utilization |
 |---|---|---|---|---|---|
