@@ -45,6 +45,10 @@ cb-balance:
   true_positive: true
   note: cb_push_back/cb_pop_front exceeds the reserve/wait credit; add the missing cb_reserve_back/cb_wait_front or reduce the pushed/popped tile count
 
+dst-balance:
+  true_positive: true
+  note: an unbalanced DST acquire/commit or wait/release window (for example a commented-out tile_regs_wait before tile_regs_release)
+
 # The former groupnorm_sharded_v2.cpp wrong-init findings are not retriaged
 # here because they no longer occur: ExprEval now folds the helper-local
 # is_sfpu_reduce_path<...>() constexpr and selects the FPU reduce branch.

@@ -5,7 +5,7 @@ holes**, **100%** of the discovered kernels analysed.  The full report is
 `compute_api_order_corpus.md`; the exact verdict map is
 `compute_api_order_corpus_triage.yaml`.
 
-Error findings: **127 reviewed, 127 true positives, 0 false positives (0.0%)**.
+Error findings: **128 reviewed, 128 true positives, 0 false positives (0.0%)**.
 The 3,171 `loop-invariant-init` warnings are advisory, are reported in a
 separate table, and are excluded from the error total and false-positive rate.
 No per-site false-positive overrides remain in the triage file; every reported
@@ -55,6 +55,13 @@ is its first operand (SrcB).  Reconfigure in the matmul's SrcA/SrcB order (or us
   (2 findings: PACK × Wormhole/Blackhole): `pack_tile` and
   `cb_push_back(cb_out0, 1)` are called without a preceding
   `cb_reserve_back(cb_out0, 1)`.  Add the reserve before packing/pushing.
+
+### DST window imbalance — 1 finding at 1 source site
+
+- `models/demos/deepseek_v3_b1/micro_ops/sdpa/kernels/sdpa_compute.cpp:111`
+  (1 finding: PACK × Wormhole): `tile_regs_release()` executes while
+  `tile_regs_wait()` is commented out on line 110, closing a PACK DST window
+  with no preceding wait.  Restore the wait (and pair it with the commit).
 
 ### Missing required uninit — 72 findings across 21 source sites
 
@@ -199,8 +206,8 @@ missing-init findings remain.
   generic `op-init` allowed-owner set was empty.  Their requirements now name
   `snake_beta_tile_init` / `logsigmoid_tile_init` explicitly.
 
-`dst-balance`, `sfpu-clobber`, and `llk-assert-failed` otherwise have no corpus
-findings after these fixes.
+`sfpu-clobber` and `llk-assert-failed` have no corpus findings after these
+fixes; `dst-balance` has only the reviewed true positive above.
 
 ### `loop-invariant-init` — 3,171 warnings, all advisory
 
