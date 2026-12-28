@@ -399,7 +399,8 @@ private:
 // UBB_BLACKHOLE board class
 class UBB_BLACKHOLE : public Board {
 public:
-    UBB_BLACKHOLE() : Board(create_ubb_blackhole_ports_and_connections(), BoardType::UBB_BLACKHOLE) {}
+    explicit UBB_BLACKHOLE(BoardType board_type = BoardType::UBB_BLACKHOLE) :
+        Board(create_ubb_blackhole_ports_and_connections(), board_type) {}
 
 private:
     static std::pair<
@@ -487,7 +488,7 @@ Board create_board(BoardType board_type) {
                 case BoardType::P300: return P300();
                 case BoardType::UBB_BLACKHOLE: return UBB_BLACKHOLE();
                 // Same ports and trays as UBB_BLACKHOLE; it differs only in one harvested GDDR channel.
-                case BoardType::UBB_BLACKHOLE_CF: return UBB_BLACKHOLE();
+                case BoardType::UBB_BLACKHOLE_CF: return UBB_BLACKHOLE(BoardType::UBB_BLACKHOLE_CF);
                 default:
                     throw std::runtime_error("Unknown board type: " + std::string(enchantum::to_string(board_type)));
             }
