@@ -442,7 +442,7 @@ mrope [5120, 10240) offset -360 grids [(4864, 16, 32), (6144, 24, 25)]"
     mistral_4x4
     FLASH_ROOT=/mnt/weka/model-cache/scratch/mistralai/Mistral-5-Flash-Cache
     FLASH_CACHE="${PREFILL_TTNN_CACHE:-$FLASH_ROOT/prefill}"
-    FLASH_CHECKPOINT="${PREFILL_HF_MODEL:-${M5_CHECKPOINT:-/mnt/models/huggingface/hub/models--mistralai--NemoChonk-Flash-422B-A24B-Preview/snapshots/9f04c09b0444936bcae65aff4709310582a5650a}}"
+    FLASH_CHECKPOINT="${PREFILL_HF_MODEL:-/mnt/models/huggingface/hub/models--mistralai--NemoChonk-Flash-422B-A24B-Preview/snapshots/9f04c09b0444936bcae65aff4709310582a5650a}"
     FLASH_TRACE="${PREFILL_TRACE_DIR:-$FLASH_ROOT/golden_traces/code_debug_$REQUEST_LEN}"
     PP_CACHE_DIR="$FLASH_CACHE/$MODEL/4x4_sp0"
     PP_REQUIRED_INPUTS=("$FLASH_CHECKPOINT/params.json" "$PP_CACHE_DIR/identity.json" "$FLASH_TRACE/metadata.json")

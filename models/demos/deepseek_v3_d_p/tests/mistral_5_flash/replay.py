@@ -74,7 +74,7 @@ def load_only(monkeypatch, ids):
 def checkpoint_block(mesh, layer, width=1):
     """Share the stage, checkpoint lifetime and program teardown across block and layer cases."""
     with ExitStack() as stack:
-        weights = FlashWeights(os.environ["M5_CHECKPOINT"])
+        weights = FlashWeights(os.environ["PREFILL_HF_MODEL"])
         stack.callback(weights.ckpt.close)
         stage = FlashStage.build(weights.cfg, layer // LAYERS_PER_STAGE, forward_chunks=width, users=16)
         stack.callback(release_blocks, mesh)
@@ -89,9 +89,9 @@ def checkpoint_block(mesh, layer, width=1):
 @contextmanager
 def recorded_layer(mesh, device, request, layer, width, tokens):
     """Supply all three residual streams and the post-write state from the unrounded reference."""
-    root = Path(os.environ["M5_GOLDEN"])
+    root = Path(os.environ["PREFILL_TRACE_DIR"])
     manifest = json.loads((root / "manifest.json").read_text())
-    check_checkpoint(Path(os.environ["M5_CHECKPOINT"]), manifest["inputs"])
+    check_checkpoint(Path(os.environ["PREFILL_HF_MODEL"]), manifest["inputs"])
     if (manifest["profile"], manifest["chunk_size"], len(manifest["tokens"])) != (ORIGINAL_PROFILE, CHUNK, tokens):
         raise ValueError(f"Expected a {tokens}-token {ORIGINAL_PROFILE} trace with {CHUNK}-token chunks")
     records = {s: load_file(checked_record(root, manifest, f"{s}-L{layer}")) for s in range(0, tokens, CHUNK)}
@@ -226,7 +226,7 @@ def _interleaved(mesh):
 
 def _tail_inputs(rt):
     manifest = json.loads((Path(os.environ["M5_REAL_REPLAY"]) / "manifest.json").read_text())
-    check_checkpoint(Path(os.environ["M5_CHECKPOINT"]), manifest["inputs"])
+    check_checkpoint(Path(os.environ["PREFILL_HF_MODEL"]), manifest["inputs"])
     if len(manifest["tokens"]) < 4 * CHUNK:
         raise ValueError("Packed replay requires at least four full chunks")
 

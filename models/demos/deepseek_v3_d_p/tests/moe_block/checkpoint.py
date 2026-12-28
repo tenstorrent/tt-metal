@@ -4,10 +4,24 @@
 """Model-independent scoring and load accounting for recorded MoE calls."""
 
 
+from dataclasses import dataclass
+
 import torch
 
 import ttnn
-from tt_py_test_utils_common.measure.accuracy import nrmse, pcc
+
+
+@dataclass(frozen=True)
+class Recording:
+    """Host tensors in natural token order. Router columns are physical expert IDs."""
+
+    x: torch.Tensor
+    shared_input: torch.Tensor
+    output: torch.Tensor
+    stored: torch.Tensor | None = None
+    components: tuple[torch.Tensor, torch.Tensor] | None = None
+    router: torch.Tensor | None = None
+    route_tolerance: tuple[float, float] | None = None
 
 
 def owner_rows(tensor, mesh_shape, row_blocks, chunk, width=None, pad_rows=0):
@@ -94,17 +108,3 @@ def owner_loads(counts):
         assignments_per_chip=assignments.tolist(),
         tiles_per_chip=tiles.tolist(),
     )
-
-
-def block_accuracy(actual, expected, packed_expected=None):
-    """Score one device result against checkpoint and stored weights outside the timed region."""
-    actual, expected = actual.flatten(), expected.flatten()
-    result = dict(accuracy_precision="fp64", pcc=float(pcc(expected, actual)), nrmse=float(nrmse(expected, actual)))
-    if packed_expected is not None:
-        packed = packed_expected.flatten()
-        result.update(
-            packed_pcc=float(pcc(packed, actual)),
-            packed_nrmse=float(nrmse(packed, actual)),
-            conversion_nrmse=float(nrmse(expected, packed)),
-        )
-    return result

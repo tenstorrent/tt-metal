@@ -106,12 +106,12 @@ class MistralLarge4BlockConfig:
 _WINDOW_STEP = 10_007  # (_window_experts: values between two matrices' starts)
 
 
-def _bf16_experts(n, hidden, inter, g):
+def _bf16_experts(n, hidden, inter, g, *, gated=True):
     """n experts, bf16, 1/sqrt(fan-in) (test_prefill_block's random MoE weights)."""
     hs, ds = hidden**-0.5, inter**-0.5
     return [
         {
-            "gate_proj": (torch.randn(inter, hidden, generator=g) * hs).to(torch.bfloat16),
+            **({"gate_proj": (torch.randn(inter, hidden, generator=g) * hs).bfloat16()} if gated else {}),
             "up_proj": (torch.randn(inter, hidden, generator=g) * hs).to(torch.bfloat16),
             "down_proj": (torch.randn(hidden, inter, generator=g) * ds).to(torch.bfloat16),
         }
@@ -219,30 +219,36 @@ def _k3_reference(x, sd):
     """Kimi-K3's MoE in fp32: noaux_tc router (sigmoid + bias for the pick, one group), top-16 renormalized x
     ROUTE_SCALE; the routed experts at the latent width (down_proj in, SiTU-GLU, sum, latent RMSNorm, up_proj out); the
     SiTU-GLU shared expert at emb_dim."""
-    K = KimiK3Config
-    gate, routed, shared, latent = (
-        sd["gate_weights"],
-        sd["routed_expert_weights"],
-        sd["shared_expert_weights"],
-        sd["latent_weights"],
-    )
-    b, lb = K.ACTIVATION_SITU_BETA, K.ACTIVATION_SITU_LINEAR_BETA
-    situ = lambda g, u: b * torch.tanh(g / b) * torch.sigmoid(g) * lb * torch.tanh(u / lb)  # noqa: E731
+    k = KimiK3Config
+    b, lb = k.ACTIVATION_SITU_BETA, k.ACTIVATION_SITU_LINEAR_BETA
+
+    def situ(p, x):
+        gate = x @ p["gate_proj"].float().T
+        up = x @ p["up_proj"].float().T
+        return b * torch.tanh(gate / b) * torch.sigmoid(gate) * lb * torch.tanh(up / lb)
+
+    return latent_reference(x, sd, k, situ, eps=k.RMS_NORM_EPS)
+
+
+def latent_reference(x, sd, cfg, activate, *, eps, shared_input=None, bias_on_logits=False):
+    """Reference for sigmoid-routed latent MoE. Bias controls selection only."""
+
+    def expert(p, rows):
+        return activate(p, rows) @ p["down_proj"].float().T
+
+    gate, latent = sd["gate_weights"], sd["latent_weights"]
     x = x.float()
-    scores = torch.sigmoid(x @ gate["weight"].float().T)
-    ids = (scores + gate["e_score_correction_bias"].float()).topk(K.NUM_EXPERTS_PER_TOKEN, dim=-1).indices
+    logits = x @ gate["weight"].float().T
+    scores = logits.sigmoid()
+    keys = logits if bias_on_logits else scores
+    ids = (keys + gate["e_score_correction_bias"].float()).topk(cfg.NUM_EXPERTS_PER_TOKEN, dim=-1).indices
     w = scores.gather(-1, ids)
-    w = w / w.sum(-1, keepdim=True) * K.ROUTE_SCALE
+    w = w / w.sum(-1, keepdim=True) * cfg.ROUTE_SCALE
     h = x @ latent["down_proj"].float().T
-
-    def expert(r, tok):
-        a = situ(h[tok] @ r["gate_proj"].float().T, h[tok] @ r["up_proj"].float().T)
-        return a @ r["down_proj"].float().T
-
-    acc = _sum_experts(ids, w, routed, h.shape[1], expert)
-    acc = acc * torch.rsqrt(acc.pow(2).mean(-1, keepdim=True) + K.RMS_NORM_EPS) * latent["norm"].float()
-    y = acc @ latent["up_proj"].float().T
-    return y + situ(x @ shared["gate_proj"].float().T, x @ shared["up_proj"].float().T) @ shared["down_proj"].float().T
+    acc = _sum_experts(ids, w, sd["routed_expert_weights"], h.shape[1], lambda r, tok: expert(r, h[tok]))
+    acc = acc * torch.rsqrt(acc.pow(2).mean(-1, keepdim=True) + eps) * latent["norm"].float()
+    shared = expert(sd["shared_expert_weights"], x if shared_input is None else shared_input.float())
+    return acc @ latent["up_proj"].float().T + shared
 
 
 def _dsv41_weights(chips):
@@ -438,7 +444,7 @@ class BlockModel:
     weka: bool = False  # real layers + golden activations on Weka
     shared_input: Callable[[torch.Tensor], torch.Tensor] | None = None
     payload_floor: int = 0
-    check_plan: Callable | None = None
+    routed_layout: dict | None = None
     packed_switch: tuple[int, int] | None = None
 
     def state_dict(self, chips: int) -> dict:
@@ -476,7 +482,17 @@ MODELS = {
         layer=5,
         shared_input=flash.moe_shared_input,
         payload_floor=flash.STAGE.payload,
-        check_plan=flash.check_moe_plan,
+        routed_layout=dict(
+            nongated=True,
+            dram_banks=8,
+            gate_up_weight_slots=8,
+            pin_chunk_sub_blocks=1,
+            down_weights_per_load=True,
+            down_weight_ring_experts=2,
+            down_ksplit=8,
+            down_k_tiles=28,
+            down_columns_per_core=[8] * 48,
+        ),
         packed_switch=(2560, 10240),
     ),
     "glm53": BlockModel("glm53", GLM53Config, _glm_weights, _glm_reference, pcc=0.982, layer=6, x_scale=0.5),

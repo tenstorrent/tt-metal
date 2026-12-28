@@ -229,7 +229,7 @@ def test_embedding_and_readout(mesh_device, device_params, request, monkeypatch)
     from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.model import NemoChonkReference
     from models.demos.deepseek_v3_d_p.tt.runners.input_prep import _upload_ids
 
-    mesh, ref = mesh_device, NemoChonkReference(os.environ["M5_CHECKPOINT"], layers=[])
+    mesh, ref = mesh_device, NemoChonkReference(os.environ["PREFILL_HF_MODEL"], layers=[])
     request.addfinalizer(ref.ckpt.close)
     load_only(monkeypatch, ())
     model = FlashDecoderStage(mesh, ref, 0, users=1, forward_chunks=1)

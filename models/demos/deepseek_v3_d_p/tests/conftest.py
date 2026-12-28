@@ -905,6 +905,12 @@ def tokenizer(request, variant):
 @pytest.fixture
 def checkpoint_layer(mesh_device, block_case, layer):
     """Let the model case load and release the requested layer outside the timed block."""
+    from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
+    from tt_py_test_utils_common.realtime_profiler_utils import require_realtime_profiler
+
+    label = f"{block_case.NAME} F1 block perf"
+    require_high_power(label)
+    require_realtime_profiler(label)
     yield from block_case.recorded_layer(mesh_device, layer)
 
 
