@@ -9,7 +9,7 @@ import ttml
 import ttnn
 
 from .loss import importance_weight
-from .trajectory import GROUP, TEMPERATURE, VOCAB
+from .trajectory import GROUP, TEMPERATURE, VOCAB, trained_windows
 
 
 def upload(array, ids=False, precise=False):
@@ -71,7 +71,7 @@ def head(model, hidden, batch, positions, temperature, denominator):
     # cutoff and the ratio are taken in FP32 against the FP32 behaviour scores. The weight the device applied
     # then comes back exactly, instead of the host recomputing a mask the device never used.
     lp = ttnn.multiply(ttnn.typecast(n, ttnn.DataType.FLOAT32), -1.0)
-    applied = importance_weight(lp, old.get_value(), ttnn)
+    applied = ttnn.typecast(importance_weight(lp, old.get_value(), ttnn), ttnn.DataType.FLOAT32)
     factor = ttml.autograd.create_tensor(ttnn.typecast(applied, ttnn.DataType.BFLOAT16), requires_grad=False)
     # The importance ratio is a constant weight here; its score derivative comes from (fixed - nll).
     fixed = ttml.autograd.create_tensor(n, requires_grad=False)
@@ -91,11 +91,21 @@ def backward(model, batch, *, chunk=128, temperature=TEMPERATURE, denominator=1)
     try:
         hidden = body(model, batch)
         _, _, width, dim = hidden.shape()
-        if width % chunk:
-            raise ValueError("Head chunks must divide the padded length")
+        if width != batch.mask.shape[1]:
+            raise ValueError("The hidden states and the batch disagree on the padded length")
+        windows = trained_windows(batch.mask, chunk)
+        if not windows.any():
+            raise ValueError("The group trains on no token")
+        blank = np.zeros((GROUP, 1, 1, chunk), np.float32)
         scores, used, losses, grads, magnitude = [], [], [], [], None
         for i in range(0, width, chunk):
             part = ttnn.slice(hidden.get_value(), [0, 0, i, 0], [1, 1, i + chunk, dim])
+            if not windows[i // chunk]:
+                # Nothing trains here, so the whole window weighs zero: keep its place and skip the head.
+                grads.append(ttnn.multiply(part, 0.0))
+                scores.append(upload(blank).get_value())
+                used.append(upload(blank, precise=True).get_value())
+                continue
             h = ttml.autograd.create_tensor(part, requires_grad=True)
             loss, nll, applied, first = head(model, h, batch, slice(i, i + chunk), temperature, denominator)
             loss.backward(retain_graph=False)

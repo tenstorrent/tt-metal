@@ -52,6 +52,19 @@ def shaped_advantage(rewards, lengths):
     return shaped - shaped.mean()
 
 
+def trained_windows(mask, chunk):
+    """Which windows of *chunk* positions hold a trained token in any of the four trajectories.
+
+    A window none of them trains in weighs every token it holds by zero, so the head's projection and its
+    backward over that window produce nothing. The decision reads the whole group, so it is the same on every
+    data-parallel row and the collectives of the ones that are run stay in step. A prompt longer than a chunk
+    and a padded bucket both leave such windows.
+    """
+    if mask.shape[1] % chunk:
+        raise ValueError("Head chunks must divide the padded length")
+    return mask.reshape(mask.shape[0], -1, chunk).any(axis=(0, 2))
+
+
 def pack(prompt, completions, old, rewards, *, chunk=128, buckets=None):
     """Lay one prompt's group out for the trainer, with the length-shaped advantage it trains on."""
     if not (1 <= len(prompt) <= MAX_PROMPT and chunk > 0 and chunk % 32 == 0):

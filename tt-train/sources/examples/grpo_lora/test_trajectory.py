@@ -16,6 +16,7 @@ from grpo_lora.trajectory import (
     centered_advantage,
     pack,
     shaped_advantage,
+    trained_windows,
 )
 
 
@@ -128,3 +129,31 @@ def test_weights_are_zero_off_the_answer():
     )
     assert np.array_equal(batch.weights[:, 2:], np.zeros((GROUP, 6)))
     assert np.array_equal(batch.weights[:, 0], batch.advantage)
+
+
+def test_a_window_no_trajectory_trains_in_is_skipped():
+    """The head's work per window is the same whether one token trains in it or every one does."""
+    batch = group([5, 9, 1, 3], [1, 0, 1, 0], prompt=tuple(range(1, 300)), chunk=128)
+    assert batch.ids.shape == (GROUP, 384)
+    # The prompt is shared, so the two windows that end before its last token train nothing.
+    assert list(trained_windows(batch.mask, 128)) == [False, False, True]
+    assert list(trained_windows(batch.mask, 64)) == [False] * 4 + [True, False]
+
+
+def test_the_windows_that_are_kept_hold_every_trained_token():
+    rng = np.random.default_rng(5)
+    for _ in range(50):
+        lengths = rng.integers(1, 400, GROUP).tolist()
+        prompt = list(range(1, int(rng.integers(1, 600))))
+        batch = pack(prompt, answers(lengths), logprobs(lengths, rng), [1, 0, 1, 0], buckets=(1024, 2048))
+        for chunk in (32, 128, 512):
+            kept = trained_windows(batch.mask, chunk)
+            assert kept.any()
+            dropped = batch.mask.reshape(GROUP, -1, chunk)[:, ~kept]
+            assert not dropped.any() and kept.sum() * chunk >= batch.mask.sum() / GROUP
+
+
+def test_a_window_count_that_does_not_divide_the_width_is_refused():
+    batch = group([5, 9, 1, 3], [1, 0, 1, 0])
+    with pytest.raises(ValueError):
+        trained_windows(batch.mask, 48)
