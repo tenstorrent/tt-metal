@@ -339,8 +339,8 @@ class TestFSDPxTP:
             model = make()
             if use_fsdp:
                 if wrap_inner:
-                    ttml.fsdp.fully_shard(getattr(model, inner))
-                ttml.fsdp.fully_shard(model)
+                    ttml.fsdp.fully_shard(getattr(model, inner), fused_linear=False)
+                ttml.fsdp.fully_shard(model, fused_linear=False)
                 trainable = {name: t for name, t in model.parameters().items() if t.get_requires_grad()}
                 whole = [name for name, t in trainable.items() if ttml.Sharding.from_tensor(t).shard_dim(fsdp) is None]
                 assert whole == [name for name in trainable if name.endswith(left_whole)], "FSDP left these whole"
@@ -362,7 +362,11 @@ class TestFSDPxTP:
         for fuse_sp in (False, True):
             ttml.common.utils.set_seed(0)
             model = make()
-            ttml.fsdp.fully_shard(model)
+            if not fuse_sp:
+                for _, layer in model.named_modules():
+                    if getattr(layer, "fused_sequence_parallel", False):
+                        layer.fused_sequence_parallel = False
+            ttml.fsdp.fully_shard(model, fused_linear=False)
             if fuse_sp:
                 assert ttml.parallel.fuse_sequence_parallel(model)
             runs.append(_train(model, x, weighting))

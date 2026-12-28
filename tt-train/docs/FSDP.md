@@ -137,7 +137,9 @@ for block in model.blocks:
 ttml.fsdp.fully_shard(model, fused_linear=True)
 ```
 
-or, for the training example and the GRPO trainer:
+or, for the training example and the GRPO trainer (`fsdp_fused_linear` defaults
+to `true` whenever `enable_fsdp: true`; set `fsdp_fused_linear: false` to opt
+out):
 
 ```yaml
 device_config:

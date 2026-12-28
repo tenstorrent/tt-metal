@@ -486,7 +486,7 @@ class TestFSDPEquivalence:
         # ---- FSDP: same initial weights, fully_shard, same input.
         fsdp_model = _build_block_with_known_weights(in_features, hidden, out_features, seed=42)
         fsdp_model.eval()
-        ttml.fsdp.fully_shard(fsdp_model, replicate=replicate)
+        ttml.fsdp.fully_shard(fsdp_model, replicate=replicate, fused_linear=False)
         x_fsdp = ttml.autograd.Tensor.from_numpy(input_np, ttnn.Layout.TILE, ttnn.DataType.BFLOAT16, mapper)
         out_fsdp = fsdp_model(x_fsdp)
         out_fsdp_np = _read_replicated_to_numpy(out_fsdp, self.mesh)
@@ -525,7 +525,7 @@ class TestFSDPEquivalence:
         # ---- FSDP backward
         fsdp_model = _build_block_with_known_weights(in_features, hidden, out_features, seed=42)
         fsdp_model.train()
-        ttml.fsdp.fully_shard(fsdp_model, replicate=replicate)
+        ttml.fsdp.fully_shard(fsdp_model, replicate=replicate, fused_linear=False)
         x_fsdp = ttml.autograd.Tensor.from_numpy(input_np, ttnn.Layout.TILE, ttnn.DataType.BFLOAT16, mapper)
         out_fsdp = fsdp_model(x_fsdp)
         loss_fsdp = ttml.ops.unary.mean(out_fsdp)
@@ -730,8 +730,8 @@ def test_accumulated_gradients_stay_sharded(fsdp_mesh, count_collectives):
     model = _seeded(_TinyModel(features, 128, features, num_blocks=2), seed=20)
     model.train()
     for block in model.blocks:
-        ttml.fsdp.fully_shard(block)
-    ttml.fsdp.fully_shard(model)
+        ttml.fsdp.fully_shard(block, fused_linear=False)
+    ttml.fsdp.fully_shard(model, fused_linear=False)
     managed = _managed_count(model)
     assert managed == 9  # four per block and the root's head
 
@@ -879,8 +879,8 @@ def test_a_module_with_two_outputs_matches_the_model_without_fsdp(fsdp_mesh, mic
         model = _seeded(_SumOfTwoOutputs(features), seed=60)
         model.train()
         if use_fsdp:
-            ttml.fsdp.fully_shard(model.pair)
-            ttml.fsdp.fully_shard(model)
+            ttml.fsdp.fully_shard(model.pair, fused_linear=False)
+            ttml.fsdp.fully_shard(model, fused_linear=False)
         for micro_batch in range(micro_batches):
             _mean_backward(model, features, seed=61 + micro_batch)
         gradients[use_fsdp] = _gradients(model, fsdp_mesh)
@@ -1045,10 +1045,13 @@ class TestFSDPFusedLinear:
         x = ttml.autograd.Tensor.from_numpy(input_np, ttnn.Layout.TILE, ttnn.DataType.BFLOAT16, mapper)
         return model(x)
 
-    def test_off_by_default(self):
+    def test_on_by_default_and_can_opt_out(self):
         block = _build_block_with_known_weights(64, 128, 64)
         ttml.fsdp.fully_shard(block)
-        assert ttml.fsdp.fused_linear_parameters(block) == []
+        assert ttml.fsdp.fused_linear_parameters(block) == ["fc1.weight", "fc2.weight"]
+        unfused = _build_block_with_known_weights(64, 128, 64)
+        ttml.fsdp.fully_shard(unfused, fused_linear=False)
+        assert ttml.fsdp.fused_linear_parameters(unfused) == []
 
     def test_marks_the_linear_weights(self):
         block = _build_block_with_known_weights(64, 128, 64)
@@ -1090,7 +1093,7 @@ class TestFSDPFusedLinear:
 
         gathered_model = _build_block_with_known_weights(64, hidden, 64, seed=42)
         gathered_model.eval()
-        ttml.fsdp.fully_shard(gathered_model)
+        ttml.fsdp.fully_shard(gathered_model, fused_linear=False)
         expected = _read_replicated_to_numpy(self._forward(gathered_model, input_np), self.mesh)
         ttml.autograd.AutoContext.get_instance().reset_graph()
 

@@ -36,11 +36,13 @@ def test_device_config_fsdp_replicate_params_defaults_to_empty():
     assert DeviceConfig({"device_config": {"enable_fsdp": True}}).fsdp_replicate_params == []
 
 
-def test_device_config_fsdp_fused_linear_defaults_to_off():
-    assert DeviceConfig({"device_config": {"enable_fsdp": True}}).fsdp_fused_linear is False
+def test_device_config_fsdp_fused_linear_defaults_to_enable_fsdp():
+    assert DeviceConfig({"device_config": {"enable_fsdp": True}}).fsdp_fused_linear is True
+    assert DeviceConfig({"device_config": {"enable_fsdp": False}}).fsdp_fused_linear is False
 
 
 def test_device_config_fsdp_fused_linear_parsed():
+    assert DeviceConfig({"device_config": {"enable_fsdp": True, "fsdp_fused_linear": False}}).fsdp_fused_linear is False
     assert DeviceConfig({"device_config": {"enable_fsdp": True, "fsdp_fused_linear": True}}).fsdp_fused_linear is True
 
 
@@ -49,11 +51,13 @@ def test_device_config_fsdp_fused_linear_needs_fsdp(expect_error):
         DeviceConfig({"device_config": {"fsdp_fused_linear": True}})
 
 
-def test_device_config_sp_fused_linear_defaults_to_off():
-    assert DeviceConfig({"device_config": {"enable_sp": True}}).sp_fused_linear is False
+def test_device_config_sp_fused_linear_defaults_to_enable_sp():
+    assert DeviceConfig({"device_config": {"enable_sp": True}}).sp_fused_linear is True
+    assert DeviceConfig({"device_config": {"enable_sp": False}}).sp_fused_linear is False
 
 
 def test_device_config_sp_fused_linear_parsed():
+    assert DeviceConfig({"device_config": {"enable_sp": True, "sp_fused_linear": False}}).sp_fused_linear is False
     assert DeviceConfig({"device_config": {"enable_sp": True, "sp_fused_linear": True}}).sp_fused_linear is True
 
 

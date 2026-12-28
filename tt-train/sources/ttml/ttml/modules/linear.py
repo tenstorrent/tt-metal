@@ -211,9 +211,14 @@ class ColumnParallelLinear(AbstractModuleBase):
         self.gather_output = gather_output
         self.sequence_parallel = sequence_parallel
         self.replicate_input = replicate_input
-        self.fused_sequence_parallel = False  # set by ttml.parallel.fuse_sequence_parallel
         self.axis_name = axis_name
         self.cluster_axis = ttml.mesh().axis_index(axis_name)
+        self.fused_sequence_parallel = (
+            type(self) is ColumnParallelLinear
+            and sequence_parallel
+            and replicate_input
+            and ttml.mesh().shape[self.cluster_axis] > 1
+        )
         # The declaration is only recorded here; ttml.distributed_checkpointing checks it when a checkpoint is planned.
         fused_segments = tuple(int(s) for s in fused_segments) if fused_segments is not None else None
 
@@ -290,9 +295,11 @@ class RowParallelLinear(AbstractModuleBase):
         self.in_features = in_features
         self.out_features = out_features
         self.sequence_parallel = sequence_parallel
-        self.fused_sequence_parallel = False  # set by ttml.parallel.fuse_sequence_parallel
         self.axis_name = axis_name
         self.cluster_axis = ttml.mesh().axis_index(axis_name)
+        self.fused_sequence_parallel = (
+            type(self) is RowParallelLinear and sequence_parallel and ttml.mesh().shape[self.cluster_axis] > 1
+        )
 
         if weight_init is None:
             k = math.sqrt(1.0 / in_features)
