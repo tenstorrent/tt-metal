@@ -82,6 +82,7 @@ def discover(attrs, cluster_axis):
 CSV_FIELDS = [
     "run",
     "arch",
+    "machine",
     "mesh",
     "axis",
     "dtype",
@@ -195,6 +196,7 @@ def main():
                 {
                     "run": run_dir.name,
                     "arch": cfg["arch"],
+                    "machine": cfg.get("machine", ""),
                     "mesh": "x".join(str(d) for d in cfg["mesh"]),
                     "axis": cfg["cluster_axis"],
                     "dtype": cfg["dtype"],

@@ -3,23 +3,28 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import math
-import os
 import pytest
 import torch
 import ttnn
 
 from tests.ttnn.utils_for_testing import assert_equal, assert_with_pcc
-from tests.ttnn.unit_tests.operations.data_movement.docstring_support import (
+from tests.ttnn.utils.docstring_support import (
     check_readable,
+    docstring_dtype_conversion_params,
     docstring_dtype_layout_params,
     docstring_interleaved_buffer_type_params,
+    docstring_quasar_dtypes,
     interleaved_memory_config,
 )
-from tests.ttnn.unit_tests.operations.data_movement.data_movement_test_utils import assert_exact, full_range_input
+from tests.ttnn.unit_tests.operations.data_movement.data_movement_test_utils import (
+    assert_exact,
+    convertible_input,
+    full_range_input,
+)
 from tests.ttnn.python_api_testing.sweep_tests.ttnn_pytorch_ops import (
     tilize_with_val_padding as pytorch_tilize_with_val_padding,
 )
-from tt_py_test_utils_common.utility_functions import is_blackhole
+from tt_py_test_utils_common.utility_functions import is_blackhole, is_quasar
 
 torch.manual_seed(0)
 
@@ -804,13 +809,7 @@ def test_tilize_with_val_padding_unaligned_row_width(device, input_shape, output
 # path corrupts odd rows when the block is a single column tile (ct_dim == 1), so that
 # case is rejected by the op guard (tt-llk narrow 8-bit tilize bug).
 # Uses the multicore reader (production path); the single-core reader is broken legacy.
-# Runs on Blackhole hardware only: it is a Blackhole-specific path, and the simulator does
-# not implement the 8-bit tensix elementwise/unpack ops it exercises
-# (UnimplementedFunctionality: tensix_elw_op src_fmt=10).
-@pytest.mark.skipif(
-    not is_blackhole() or bool(os.environ.get("TT_METAL_SIMULATOR")),
-    reason="FP8_E4M3 tilize runs only on Blackhole hardware (not implemented in the simulator)",
-)
+@pytest.mark.skipif(not is_blackhole(), reason="FP8_E4M3 tilize runs only on Blackhole")
 def test_tilize_with_val_padding_fp8_unaligned_row_width(device):
     """FP8_E4M3 tilize_with_val_padding where the row byte size (width × 1) is not a
     multiple of 4: verifies that padding is written exactly and real data is preserved."""
@@ -842,6 +841,97 @@ def test_tilize_with_val_padding_fp8_unaligned_row_width(device):
     assert torch.all(
         torch_output[..., 63:] == pad_value
     ), f"Expected pad_value={pad_value} in padding column, got unique values: {torch_output[..., 63:].unique()}"
+
+
+FILL_L1_RANGE_KERNEL = """
+#include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/noc.h"
+#include "api/dataflow/endpoints.h"
+#include "api/core_local_mem.h"
+#include "ttnn/cpp/ttnn/kernel_lib/l1_helpers.hpp"
+
+void kernel_main() {
+    constexpr uint32_t val_size = get_compile_time_arg_val(0);
+    constexpr uint32_t page_bytes = 2048, slot_bytes = 32;
+    const auto output = TensorAccessor(TensorAccessorArgs<1>(), get_arg_val<uint32_t>(0));
+    const uint32_t fill_value = get_arg_val<uint32_t>(1);
+    const uint32_t num_cases = get_arg_val<uint32_t>(2);
+    Noc noc;
+    CircularBuffer scratch(0);
+    scratch.reserve_back(1);
+    const uint32_t address = scratch.get_write_ptr();
+    auto* words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(address);
+    for (uint32_t i = 0; i < page_bytes / 4; ++i) {
+        words[i] = 0xA5A5A5A5;
+    }
+    for (uint32_t c = 0; c < num_cases; ++c) {
+        const uint32_t offset = get_arg_val<uint32_t>(3 + 2 * c);
+        const uint32_t n_bytes = get_arg_val<uint32_t>(4 + 2 * c);
+        dataflow_kernel_lib::fill_l1_range<val_size>(address + c * slot_bytes + offset, n_bytes, fill_value);
+    }
+    noc.async_write(CoreLocalMem<uint32_t>(address), output, page_bytes, {}, {.page_id = 0});
+    noc.async_write_barrier();
+}
+"""
+
+
+# Regression test for issue #70486: fill_l1_range must write exactly [start, start + n_bytes) for
+# every alignment. Short ranges with no complete 4-byte aligned word inside them used to write
+# outside the range. Each (offset, n_bytes) case runs in its own 32-byte slot of a page filled
+# with 0xA5, and every byte of the page is compared. Offsets start at 4 so the bytes just before
+# each range are inside the slot.
+@pytest.mark.parametrize(
+    "val_size, cases, fill_value",
+    [
+        (1, [(4 + start, n) for start in range(4) for n in range(10)], 0x3C),
+        (2, [(4 + start, n) for start in (0, 2) for n in range(0, 12, 2)], 0xBEEF),
+        (4, [(4, n) for n in range(0, 16, 4)], 0x12345678),
+    ],
+    ids=["1B", "2B", "4B"],
+)
+def test_fill_l1_range_writes_only_the_range(device, val_size, cases, fill_value):
+    if is_quasar():
+        pytest.skip("This test requires a Quasar-compatible launcher and scratch-memory synchronization")
+    page_bytes, slot_bytes = 2048, 32
+    core = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))])
+    output = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([1, 1, 1, page_bytes // 2]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG
+    )
+    rt = ttnn.RuntimeArgs()
+    rt[0][0] = [output.buffer_address(), fill_value, len(cases)] + [v for case in cases for v in case]
+    kernel = ttnn.KernelDescriptor(
+        kernel_source=FILL_L1_RANGE_KERNEL,
+        source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+        core_ranges=core,
+        compile_time_args=[val_size] + list(ttnn.TensorAccessorArgs(output).get_compile_time_args()),
+        runtime_args=rt,
+        config=ttnn.ReaderConfigDescriptor(),
+    )
+    cb = ttnn.CBDescriptor(
+        total_size=page_bytes,
+        core_ranges=core,
+        format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.bfloat16, page_size=page_bytes)],
+    )
+    actual = ttnn.generic_op([output, output], ttnn.ProgramDescriptor(kernels=[kernel], cbs=[cb]))
+    got = ttnn.to_torch(actual).contiguous().view(torch.uint8).flatten()
+
+    expected = torch.full((page_bytes,), 0xA5, dtype=torch.uint8)
+    pattern = list(fill_value.to_bytes(val_size, "little"))
+    for slot, (offset, n_bytes) in enumerate(cases):
+        start = slot * slot_bytes + offset
+        for i in range(n_bytes):
+            expected[start + i] = pattern[i % val_size]
+    mismatches = (got != expected).nonzero().flatten().tolist()
+    assert not mismatches, [
+        (
+            cases[i // slot_bytes] if i // slot_bytes < len(cases) else "unused slot",
+            i % slot_bytes,
+            hex(got[i].item()),
+            hex(expected[i].item()),
+        )
+        for i in mismatches[:8]
+    ]
 
 
 def _assert_program_cache_reuse_across_new_allocations(
@@ -1261,23 +1351,28 @@ _DOCSTRING_PAD_VALUES = {
     ids=["height", "width", "wide", "rank5"],
 )
 def test_tilize_with_val_padding_docstring_supported_inputs(
-    input_shape, output_tensor_shape, dtype, layout, buffer_type, device
+    input_shape, output_tensor_shape, dtype, layout, buffer_type, device, expect_error
 ):
     """Runs every dtype, layout and interleaved buffer type the ttnn.tilize_with_val_padding docstring lists.
 
     The output shapes follow the docstring's output_tensor_shape rules. The data must come back unchanged and the
-    padding must hold pad_value. BFLOAT16 inputs leave out NaN, as the docstring requires, and compare zeros by value.
+    padding must hold pad_value. BFLOAT16 inputs leave out NaN, as the docstring requires, and -0.0 as well.
+    On Quasar, an input that the docstring's Quasar rule leaves out must raise.
     """
     check_readable(dtype, layout, buffer_type)
     memory_config = interleaved_memory_config(buffer_type)
     pad_value = _DOCSTRING_PAD_VALUES[dtype]
     input_tensor = ttnn.from_torch(
-        full_range_input(input_shape, dtype, nan=dtype != ttnn.bfloat16),
+        full_range_input(input_shape, dtype, nan=dtype != ttnn.bfloat16, negative_zero=dtype != ttnn.bfloat16),
         dtype=dtype,
         layout=layout,
         device=device,
         memory_config=memory_config,
     )
+    if is_quasar() and dtype not in docstring_quasar_dtypes(ttnn.tilize_with_val_padding, "input"):
+        with expect_error(RuntimeError, "not supported on architecture quasar"):
+            ttnn.tilize_with_val_padding(input_tensor, list(output_tensor_shape), pad_value)
+        return
     output = ttnn.tilize_with_val_padding(input_tensor, list(output_tensor_shape), pad_value)
 
     assert output.layout == ttnn.TILE_LAYOUT
@@ -1288,7 +1383,7 @@ def test_tilize_with_val_padding_docstring_supported_inputs(
     expected = torch.full(output_tensor_shape, pad_value, dtype=torch.float64)
     expected[tuple(slice(0, size) for size in input_shape)] = ttnn.to_torch(input_tensor).to(torch.float64)
     actual = ttnn.from_device(output).to_torch_with_padded_shape()
-    assert_exact(expected, actual, signed_zeros=dtype != ttnn.bfloat16)
+    assert_exact(expected, actual)
 
 
 _TILIZE_VAL_MODULES = {"ttnn": ttnn, "quasar": ttnn.experimental.quasar}
@@ -1335,3 +1430,140 @@ def test_tilize_with_val_padding_returns_host_tile_input(module_name, entry):
     assert output.storage_type() == ttnn.StorageType.HOST
     assert output.layout == ttnn.TILE_LAYOUT
     assert torch.equal(ttnn.to_torch(output), torch_input)
+
+
+def _empty_tilize_padded(shape, requested=None):
+    """Padded shape of an empty tilized tensor; a zero H or W stays zero, other H/W take the request or round up."""
+    padded = list(shape)
+    for dim in (-2, -1):
+        if shape[dim] != 0:
+            padded[dim] = requested[dim] if requested else (shape[dim] + 31) // 32 * 32
+    return padded
+
+
+@pytest.mark.parametrize("pad_shape_type", [list, ttnn.Shape], ids=["list", "ttnn_shape"])
+@pytest.mark.parametrize(
+    "shape, requested",
+    [
+        ((2, 0, 3), (2, 32, 32)),
+        ((0, 5), (32, 32)),
+        ((0, 32, 32), (0, 32, 32)),
+        ((1, 2, 0, 33), (1, 2, 32, 64)),
+        ((2, 3, 0), (2, 32, 32)),
+        ((2, 3, 0), (2, 64, 64)),
+    ],
+)
+def test_tilize_empty_keeps_logical_shape(device, shape, requested, pad_shape_type):
+    """Tilizing an empty ROW_MAJOR tensor preserves its logical shape on every entry point."""
+    tensor = ttnn.from_torch(torch.zeros(shape), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    expected_padded = _empty_tilize_padded(shape)
+
+    tiled = ttnn.to_layout(tensor, ttnn.TILE_LAYOUT)
+    assert tuple(tiled.shape) == shape
+    assert list(tiled.padded_shape) == expected_padded
+    assert tuple(ttnn.to_layout(tiled, ttnn.ROW_MAJOR_LAYOUT).shape) == shape
+
+    zero_padded = ttnn.tilize_with_zero_padding(tensor)
+    assert tuple(zero_padded.shape) == shape
+    assert list(zero_padded.padded_shape) == expected_padded
+
+    val_padded = ttnn.tilize_with_val_padding(tensor, pad_shape_type(list(requested)), 0.0)
+    assert tuple(val_padded.shape) == shape
+    assert list(val_padded.padded_shape) == _empty_tilize_padded(shape, requested)
+
+
+@pytest.mark.skipif(not is_blackhole(), reason="FP8_E4M3 tilize runs only on Blackhole")
+def test_tilize_empty_fp8_defaults_to_float32(device):
+    """An empty FP8_E4M3 input tilizes to FLOAT32 on every entry point, as the non-empty path does."""
+    shape = (2, 0, 3)
+    tensor = ttnn.from_torch(torch.zeros(shape), dtype=ttnn.fp8_e4m3, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+
+    for tiled in (
+        ttnn.to_layout(tensor, ttnn.TILE_LAYOUT),
+        ttnn.tilize_with_zero_padding(tensor),
+        ttnn.tilize_with_val_padding(tensor, [2, 32, 32], 0.0),
+        ttnn.tilize_with_val_padding(tensor, ttnn.Shape([2, 32, 32]), 0.0),
+    ):
+        assert tiled.dtype == ttnn.float32
+        assert tuple(tiled.shape) == shape
+
+
+@pytest.mark.parametrize("pad_shape_type", [list, ttnn.Shape], ids=["list", "ttnn_shape"])
+def test_tilize_empty_rejects_padded_shape_smaller_than_logical(device, pad_shape_type, expect_error):
+    """An empty tensor's requested padded shape must cover its logical shape, as for non-empty inputs."""
+    tensor = ttnn.from_torch(torch.zeros((2, 0, 3)), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    with expect_error(RuntimeError, "must be greater than or equal to input shape"):
+        ttnn.tilize_with_val_padding(tensor, pad_shape_type([2, 32, 2]), 0.0)
+
+
+@pytest.mark.parametrize(
+    "input_dtype, output_dtype", docstring_dtype_conversion_params(ttnn.tilize_with_val_padding, "input", "output")
+)
+def test_tilize_with_val_padding_docstring_dtype_conversions(input_dtype, output_dtype, device, expect_error):
+    """Runs each output dtype the ttnn.tilize_with_val_padding docstring lists for an input of another dtype, with values that both
+    dtypes hold exactly and no NaN or -0.0. On Quasar, an output that the docstring's Quasar rule leaves out must
+    raise."""
+    check_readable(input_dtype, output_dtype)
+    shape = (2, 3, 50, 70)
+    input_tensor = ttnn.from_torch(
+        convertible_input(shape, input_dtype, output_dtype),
+        dtype=input_dtype,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+    )
+    if is_quasar() and output_dtype not in docstring_quasar_dtypes(ttnn.tilize_with_val_padding, "output"):
+        with expect_error(RuntimeError, "not supported on architecture quasar"):
+            ttnn.tilize_with_val_padding(input_tensor, (2, 3, 64, 96), 0.0, dtype=output_dtype)
+        return
+    output = ttnn.tilize_with_val_padding(input_tensor, (2, 3, 64, 96), 0.0, dtype=output_dtype)
+
+    assert output.dtype == output_dtype
+    assert output.layout == ttnn.TILE_LAYOUT
+    assert_exact(ttnn.to_torch(input_tensor), ttnn.to_torch(output))
+
+
+# One case per tilize_with_val_padding program factory: (input shape, output padded shape, use_multicore, WIDTH_SHARDED
+# input). The block case pads to one row of 768 tiles, whose BFLOAT16 and FLOAT32 tiles (4.5 MiB) don't fit in L1 on
+# any arch, so the op splits the row into blocks. The sharded case has (50, 64) shards in L1 on cores (0, 0) and (1, 0)
+# and pads only the second-to-last dimension.
+_BFLOAT16_TO_FLOAT32_FACTORY_CASES = {
+    "default": ((2, 3, 50, 70), (2, 3, 64, 96), True, False),
+    "single_core": ((2, 3, 50, 70), (2, 3, 64, 96), False, False),
+    "block": ((1, 1, 30, 24576), (1, 1, 32, 24576), True, False),
+    "sharded": ((1, 1, 50, 128), (1, 1, 64, 128), True, True),
+}
+
+
+@pytest.mark.parametrize("case", list(_BFLOAT16_TO_FLOAT32_FACTORY_CASES))
+def test_tilize_with_val_padding_bfloat16_to_float32_each_factory(case, device):
+    """A BFLOAT16 input tilized to FLOAT32 through each program factory, with pad_value in the padding. On Quasar the
+    packer can't write a 16-bit Dest into a Float32 tile, so a FLOAT32 output needs a 32-bit Dest (#68925)."""
+    input_shape, padded_shape, use_multicore, sharded = _BFLOAT16_TO_FLOAT32_FACTORY_CASES[case]
+    memory_config = ttnn.DRAM_MEMORY_CONFIG
+    if sharded:
+        memory_config = ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+            ttnn.BufferType.L1,
+            ttnn.ShardSpec(
+                ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0))}),
+                (50, 64),
+                ttnn.ShardOrientation.ROW_MAJOR,
+            ),
+        )
+    input_tensor = ttnn.from_torch(
+        convertible_input(input_shape, ttnn.bfloat16, ttnn.float32),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=memory_config,
+    )
+    pad_value = 0.5
+    output = ttnn.tilize_with_val_padding(
+        input_tensor, padded_shape, pad_value, dtype=ttnn.float32, use_multicore=use_multicore
+    )
+
+    assert output.dtype == ttnn.float32
+    assert output.layout == ttnn.TILE_LAYOUT
+    expected = torch.full(padded_shape, pad_value, dtype=torch.float32)
+    expected[tuple(slice(0, size) for size in input_shape)] = ttnn.to_torch(input_tensor).float()
+    assert_exact(expected, ttnn.from_device(output).to_torch_with_padded_shape())

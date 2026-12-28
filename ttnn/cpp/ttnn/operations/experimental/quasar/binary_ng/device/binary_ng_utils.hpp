@@ -158,6 +158,12 @@ inline constexpr uint32_t kNativeWhereDstSlots = 3;
 // the SFPU kernel at 2 in a 16-bit DST, as 4 fails on Blackhole for a reason not yet known.
 uint32_t native_max_tiles_per_cycle(uint32_t dst_slots_per_tile, bool dst_32bit);
 
+namespace utils {
+// One float32 and one bfloat16 operand, either way round. The native gate admits the pair, and the SFPU routing
+// sends it to the SFPU kernel, from this one predicate.
+bool is_fp32_bf16_pair(DataType a, DataType b);
+}  // namespace utils
+
 // What a program moves over the NoC, and how many DST slots a tile of its compute kernel takes in which DST mode. A
 // borrowed operand moves nothing.
 struct NativeMoves {

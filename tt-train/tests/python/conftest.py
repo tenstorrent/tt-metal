@@ -32,12 +32,26 @@ def pytest_configure(config):
     )
     config.addinivalue_line(
         "markers",
-        "galaxy: mark test as requiring a full 32-device galaxy; the galaxy CI job selects these with -m galaxy",
+        "galaxy: mark test as run by the galaxy CI job (-m galaxy): it needs more devices than a QuietBox has",
+    )
+    config.addinivalue_line(
+        "markers",
+        "multi_device: mark test as requiring more than one device; the distributed CI job selects these with "
+        "-m multi_device. Applied automatically to tests that use a fixture in _MULTI_DEVICE_FIXTURES",
     )
 
 
+# Tests that use any of these fixtures are marked multi_device. `fresh_device_mesh` opens whatever shape
+# it is given, and nearly every test that uses it opens more than one. The other fixtures have a fixed shape.
+_MULTI_DEVICE_FIXTURES = frozenset({"tp_mesh", "fsdp_mesh", "dp_tp_mesh", "fresh_device_mesh"})
+
+
 def pytest_collection_modifyitems(config, items):
-    """Skip device-requiring tests if no device is available."""
+    """Mark tests that use a multi-device fixture, and skip device-requiring tests if no device is available."""
+    for item in items:
+        if _MULTI_DEVICE_FIXTURES.intersection(getattr(item, "fixturenames", ())):
+            item.add_marker(pytest.mark.multi_device)
+
     device_available = (
         any(pathlib.Path("/dev/tenstorrent/").iterdir()) if pathlib.Path("/dev/tenstorrent/").exists() else False
     )
@@ -54,7 +68,9 @@ def pytest_collection_modifyitems(config, items):
 # ---------------------------------------------------------------------------
 #
 # A system that is too small for the mesh a test wants should skip it. A system
-# that has the devices but still fails to open the mesh must fail.
+# that has the devices but still fails to open the mesh must fail. A test that
+# opens its own mesh calls the ``skip_if_host_too_small`` fixture, which also
+# checks the test's ``multi_device`` marker.
 
 
 def _num_available_devices() -> Optional[int]:
@@ -132,9 +148,10 @@ def _restore_mgd_path(previous: Optional[str]) -> None:
 
 def _release_metal_env() -> None:
     """Close the device mesh and release ownership of the process-global ``MetalEnv``."""
-    # Device tensors caught in reference cycles (e.g. a test frame held by a caught exception's
-    # traceback) must be freed while the MetalEnv is alive. This may be due to a use-after-free
-    # bug in ReleaseOwnership() https://github.com/tenstorrent/tt-metal/issues/57798.
+    # Clear any host autograd graph nodes and collect reference cycles (e.g. a test frame held by a caught
+    # exception's traceback) while the MetalEnv is alive. This avoids releasing device tensors after
+    # ReleaseOwnership() (https://github.com/tenstorrent/tt-metal/issues/57798).
+    ttml.autograd.AutoContext.get_instance().reset_graph()
     gc.collect()
     ttml.close_device_mesh()
     ttml.core.distributed.release_metal_env()
@@ -193,10 +210,27 @@ def _fresh_device_mesh(
         _restore_mgd_path(previous_mgd)
 
 
-@pytest.fixture(scope="session")
-def skip_if_host_too_small():
-    """``skip_if_host_too_small(shape, what)`` -- see ``_skip_if_host_too_small``."""
-    return _skip_if_host_too_small
+@pytest.fixture
+def skip_if_host_too_small(request):
+    """``skip_if_host_too_small(shape, what)`` -- see ``_skip_if_host_too_small``. A test that opens its mesh itself,
+    rather than through a fixture in ``_MULTI_DEVICE_FIXTURES``, calls this before opening it.
+
+    It also fails a test that needs more than one device but is not marked ``multi_device``: the single-device job
+    would skip it and the distributed job, which selects with ``-m multi_device``, would not collect it, so it would run
+    nowhere. The check comes before the skip, so the test fails on every runner, the single-device ones included.
+    Function-scoped because the check reads the requesting test's markers.
+    """
+
+    def check(shape: Sequence[int], what: str) -> None:
+        if math.prod(shape) > 1 and request.node.get_closest_marker("multi_device") is None:
+            pytest.fail(
+                f"{request.node.nodeid} needs a {tuple(shape)} mesh ({what}), so it must be marked "
+                "@pytest.mark.multi_device for the distributed CI job to run it",
+                pytrace=False,
+            )
+        _skip_if_host_too_small(shape, what)
+
+    return check
 
 
 @pytest.fixture(scope="session")
@@ -328,3 +362,13 @@ def gradient_reduce_default():
     context = ttml.autograd.AutoContext.get_instance()
     yield context.set_gradient_reduce_dtype
     context.set_gradient_reduce_dtype(None)
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_call(item):
+    """Clear host autograd graph state right after every ``requires_device`` test, before module teardown fixtures."""
+    try:
+        yield
+    finally:
+        if item.get_closest_marker("requires_device") is not None:
+            ttml.autograd.AutoContext.get_instance().reset_graph()

@@ -10,7 +10,7 @@ Shaped after the device model ``ttMLA``: construct with ``(config, weights)`` pl
 dict (HF/checkpoint naming — the same one ``ttMLA`` consumes) initializes both backends; this module
 remaps it to the upstream CPU parameter names on load.
 
-See ``API_SPEC.md`` in this directory for the full design.
+See ``README.md`` for the supported indexer precisions.
 """
 
 from __future__ import annotations
@@ -20,7 +20,12 @@ from typing import Protocol, runtime_checkable
 
 import torch
 
-from models.demos.deepseek_v3_d_p.reference.cpu_deepseek_v32.model import MLACPU, ModelArgs
+from models.demos.deepseek_v3_d_p.reference.cpu_deepseek_v32.model import (
+    MLACPU,
+    IndexerCacheDtype,
+    IndexerPrecision,
+    ModelArgs,
+)
 from models.demos.deepseek_v3_d_p.reference.cpu_deepseek_v32.utils import precompute_freqs_cis
 from models.demos.deepseek_v3_d_p.reference.cpu_deepseek_v32.weights import (
     CANONICAL_TO_CPU,
@@ -184,12 +189,15 @@ class SparseMLAReference:
         *,
         seq_len: int,
         simulate_fp8: bool = False,
+        indexer_precision: IndexerPrecision = IndexerPrecision(),
     ) -> None:
+        """By default the indexer uses BF16 projections and keys. BFP keys require FP32
+        projections and a Hadamard indexer. The MLA computation itself is unchanged."""
+        if indexer_precision.cache_dtype is not IndexerCacheDtype.BF16 and not getattr(config, "index_hadamard", True):
+            raise ValueError("BFP keys require a Hadamard indexer")
         self._seq_len = int(seq_len)
         self._args = _model_args_from_hf(config, seq_len)
-        # simulate_fp8=False (default) is the bf16 functional-parity path the ttnn port matches.
-        self._mla = MLACPU(self._args, simulate_fp8=simulate_fp8).eval()
-        self._mla.indexer.use_fp8_path = simulate_fp8
+        self._mla = MLACPU(self._args, simulate_fp8=simulate_fp8, indexer_precision=indexer_precision).eval()
 
         # The required key set follows the config: a gated (Kimi-K3) layer additionally needs g_proj.
         name_map = canonical_to_cpu(gated=_is_gated(config))
@@ -206,6 +214,11 @@ class SparseMLAReference:
         self._inject_topk: torch.Tensor | None = None
         # Capture the indexer's (topk, logits) from inside the single forward pass — no second run.
         self._mla.indexer.register_forward_hook(self._capture_indexer)
+
+    @staticmethod
+    def config_signature(config: SparseMLAConfig, seq_len: int) -> str:
+        """Cache identity of the model settings used by this CPU reference."""
+        return repr((_model_args_from_hf(config, seq_len), getattr(config, "index_hadamard", True)))
 
     def _capture_indexer(self, module, inputs, output):  # noqa: ANN001 (torch hook signature)
         topk, logits = output
@@ -251,6 +264,45 @@ class SparseMLAReference:
             self._inject_topk = None
         self._filled = max(self._filled, end)
         return out
+
+    @property
+    def softmax_scale(self) -> float:
+        """The MLA softmax scale (qk_head_dim**-0.5, with the YaRN mscale correction when YaRN is active)."""
+        return self._mla.softmax_scale
+
+    def absorbed_query_and_kvpe(
+        self, hidden_states: torch.Tensor, *, actual_start: int = 0
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """This layer's absorbed queries and latent KVPE rows for ``hidden_states``, without touching any cache.
+
+        Runs the same projection front-end as ``forward`` (one code path), at absolute positions
+        ``actual_start .. actual_start + S - 1``. Lets a caller attend over its own key set with this
+        layer's weights (GLM-5.4 loop pass 2 shares the pass-1 layer's weights).
+
+        Returns:
+            q    [1, H, S, kv_lora_rank + qk_rope_head_dim]: absorbed nope query ++ rotated rope query
+                 (the ``sparse_mla`` query layout).
+            kvpe [S, kv_lora_rank + qk_rope_head_dim]: normed latent ++ rotated k_pe (the KVPE cache row layout).
+        """
+        x = hidden_states.to(torch.bfloat16)
+        seqlen = x.shape[-2]
+        end = actual_start + seqlen
+        assert end <= self._seq_len, f"end {end} exceeds seq_len {self._seq_len}"
+        with torch.no_grad():
+            _, q_nope, q_pe, kv, k_pe = self._mla.latent_projections(x, self._freqs[actual_start:end])
+            q = torch.cat([self._mla.absorb_query(q_nope), q_pe], dim=-1)  # [1, S, H, 576]
+        kvpe = torch.cat([kv, k_pe.squeeze(2)], dim=-1)  # [1, S, 576]
+        return q.transpose(1, 2).contiguous(), kvpe[0]
+
+    def latent_attention_output(self, latent_out: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Map a latent-space attention output [1, H, S, kv_lora_rank] to the layer output [1, S, dim].
+
+        The tail of ``forward``'s absorbed path: value absorb (wkv_b), output gate if any, then o_proj.
+        ``hidden_states`` is the attention input, read only by a gated (Kimi-K3) layer.
+        """
+        with torch.no_grad():
+            x_latent = latent_out.transpose(1, 2).to(torch.bfloat16)  # [1, S, H, c]
+            return self._mla.output_projection(self._mla.absorb_value(x_latent), hidden_states.to(torch.bfloat16))
 
     @property
     def indexer_logits(self) -> torch.Tensor:

@@ -22,7 +22,7 @@ from models.demos.deepseek_v3_d_p.tests.kda.utils import (
 )
 from models.demos.deepseek_v3_d_p.tests.kda.utils import reference_case as _reference_case
 from models.demos.deepseek_v3_d_p.tests.kda.utils import to_sp_input as _to_sp_input
-from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_equal
+from tt_py_test_utils_common.measure.accuracy import assert_equal
 
 pytestmark = run_for_blackhole()
 
@@ -32,20 +32,20 @@ pytestmark = run_for_blackhole()
     [
         pytest.param((1, 8), 0, 1, kda_device_params((1, 8)), id="SP1xTP8"),
         pytest.param((2, 4), 0, 1, kda_device_params((2, 4)), id="SP2xTP4"),
-        pytest.param((2, 4), 1, 0, kda_device_params((2, 4)), id="SP4xTP2"),
-        # One 4x4 prefill stage (a Galaxy tray half): SP=4 on the axis-1 ring, TP=4 on the axis-0 line.
+        pytest.param((4, 2), 0, 1, kda_device_params((4, 2)), id="SP4xTP2"),
+        # One 4x4 prefill stage (a Galaxy tray half): SP=4 on the axis-0 line, TP=4 on the axis-1 ring.
         pytest.param(
             (4, 4),
-            1,
             0,
+            1,
             kda_device_params((4, 4)),
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
             id="SP4xTP4-torus-x-4x4",
         ),
         pytest.param(
             (4, 4),
-            1,
             0,
+            1,
             kda_device_params((4, 4), wrap_both_axes=True),
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
             id="SP4xTP4-torus-xy-4x4",

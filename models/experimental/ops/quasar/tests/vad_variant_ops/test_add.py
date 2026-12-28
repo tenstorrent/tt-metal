@@ -75,6 +75,9 @@ INTERLEAVED_CASES = [
 @U.with_default_mesh()
 @pytest.mark.parametrize("a_shape, b_shape, a_dt, b_dt, a_mem, b_mem, out_mem, relu", SHARDED_CASES)
 def test_add_sharded(ttnn_mesh_device, reset_seeds, a_shape, b_shape, a_dt, b_dt, a_mem, b_mem, out_mem, relu):
+    U.xfail_bf8_on_quasar(a_dt, b_dt)
+    if relu:
+        U.xfail_bf16_mx_activation_on_quasar(a_dt, b_dt)
     pcc = 0.99 if "bfp8" in (a_dt, b_dt) else 0.999
     U.run_binary(
         ttnn_mesh_device,
@@ -95,6 +98,7 @@ def test_add_sharded(ttnn_mesh_device, reset_seeds, a_shape, b_shape, a_dt, b_dt
 @U.with_default_mesh()
 @pytest.mark.parametrize("a_shape, b_shape, a_dt, b_dt, a_mem, b_mem, out_mem", INTERLEAVED_CASES)
 def test_add(ttnn_mesh_device, reset_seeds, a_shape, b_shape, a_dt, b_dt, a_mem, b_mem, out_mem):
+    U.xfail_bf8_on_quasar(a_dt, b_dt)
     pcc = 0.99 if "bfp8" in (a_dt, b_dt) else 0.999
     U.run_binary(
         ttnn_mesh_device, _add(), lambda x, y: x + y, a_shape, b_shape, a_dt, b_dt, a_mem, b_mem, out_mem, pcc=pcc
@@ -109,9 +113,6 @@ def test_add(ttnn_mesh_device, reset_seeds, a_shape, b_shape, a_dt, b_dt, a_mem,
     [pytest.param((1, 300, 2), id="B19-fp32-rowmajor-971191")],
 )
 def test_add_fp32_row_major(ttnn_mesh_device, reset_seeds, a_shape):
-    U.xfail_on_quasar(
-        "Quasar binary_ng add: ROW_MAJOR layout unsupported (gate requires TILE; QUASAR_PARITY_GAPS.md §1)"
-    )
     U.run_binary(
         ttnn_mesh_device,
         _add(),

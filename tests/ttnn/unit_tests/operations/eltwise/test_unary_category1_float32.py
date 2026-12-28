@@ -444,8 +444,9 @@ def test_angle_conversion_ops(device, ttnn_op, low, high):
 
 
 def test_erfinv(device):
-    # Includes ±1 (signed inf). largest err finite x=±0.99609375 (2.037 vs 2.040):
-    # max |err|=3.37e-3, max |err|/|device|=1.65e-3.
+    # Includes ±1 (signed inf).
+    # Blackhole: max |err|=3.37e-3 at x=±0.99609375 (2.037 vs 2.040), max |err|/|device|=1.65e-3.
+    # Wormhole: max |err|=1.02e-5, max relative err 5.7e-6, max |err| 4.5e-9 for |x| < 1e-3.
     input_tensor = generate_float32_bits_in_range(-1.0, 1.0)
 
     tt_in = to_float32_tt_tensor(input_tensor, device)
@@ -454,63 +455,74 @@ def test_erfinv(device):
     golden = golden_function(input_tensor, device=device)
 
     result = ttnn.to_torch(ttnn.erfinv(tt_in))
-    assert_allclose(expected_result=golden, actual_result=result, atol=3.4e-3, rtol=1.7e-3)
+    if is_blackhole():
+        assert_allclose(expected_result=golden, actual_result=result, atol=3.4e-3, rtol=1.7e-3)
+    else:
+        assert_allclose(expected_result=golden, actual_result=result, atol=1e-7, rtol=1e-5)
+
+
+@pytest.mark.skipif(is_blackhole(), reason="tail accuracy measured on wormhole only")
+def test_erfinv_fp32_tail(device):
+    # fp32 inputs 1 - k * 2^-24 (k = 1..8192), both signs: |x| in [0.99951, 1), where no bf16 value
+    # lies. Max relative err 1.47e-5 against the float64 reference.
+    k = torch.arange(1, 2**13 + 1, dtype=torch.float64)
+    x = (1.0 - k * 2.0**-24).to(torch.float32)
+    input_tensor = torch.cat([x, -x]).reshape(-1, 32)
+
+    result = ttnn.to_torch(ttnn.erfinv(to_float32_tt_tensor(input_tensor, device)))
+    golden = torch.erfinv(input_tensor.to(torch.float64)).to(torch.float32)
+    assert_allclose(expected_result=golden, actual_result=result, atol=0, rtol=2e-5)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # erfc: x >= 5 is clamped (#51137), so the body test covers x < 5 and x >= 5 is
 #       checked against torch.erfc in test_erfc_tail, which is xfailed until the clamp is removed.
-#       Blackhole is held to 4 float32 ULP; Wormhole keeps its allclose bands.
+#       Wormhole and Blackhole are both held to 4 float32 ULP.
+#       Quasar keeps the allclose bands: atol=1e-4, rtol=1e-4 for x <= 2 and atol=0, rtol=0.32 for 2 < x < 5.
 # ─────────────────────────────────────────────────────────────────────────────
 
-# erfc(2) ≈ 4.68e-3. Wormhole's body atol (1e-4) sits well under that, so a zero result fails there;
-# on Blackhole the ULP check catches it directly.
 ERFC_BODY_END = 2.0
 ERFC_CLAMP = 5.0
 ERFC_ULP_THRESHOLD = 4
 
 
-def _erfc_golden(x, device):
-    """Blackhole: float64 erfc rounded once to float32. Wormhole: the ttnn golden function."""
-    if is_blackhole():
-        return torch.erfc(x.to(torch.float64)).to(torch.float32)
-    return ttnn.get_golden_function(ttnn.erfc)(x, device=device)
-
-
-def _assert_erfc(x, golden, result):
-    if is_blackhole():
-        assert_with_ulp(expected_result=golden, actual_result=result, ulp_threshold=ERFC_ULP_THRESHOLD)
-        return
-
-    body = x <= ERFC_BODY_END
-    mid = (x > ERFC_BODY_END) & (x < ERFC_CLAMP)
-    assert body.any() and mid.any()
-
-    assert_allclose(expected_result=golden[body], actual_result=result[body], atol=1e-4, rtol=1e-4)
-    assert_allclose(expected_result=golden[mid], actual_result=result[mid], atol=0, rtol=3.2e-1)
+def _erfc_golden(x):
+    """float64 erfc rounded once to float32."""
+    return torch.erfc(x.to(torch.float64)).to(torch.float32)
 
 
 def test_erfc(device):
     """Float32 sweep on [-10, 10], for x < 5; the tail is test_erfc_tail.
 
-    Blackhole: <= 4 float32 ULP over the whole range (the kernel measures 4 over all 2^32 inputs below 5).
-    Wormhole:  atol=1e-4, rtol=1e-4 for x <= 2 (max abs 9.70e-5 at x=-2.5);
-               atol=0, rtol=0.32 for 2 < x < 5 (max rel 0.311).
+    Wormhole and Blackhole: within 4 float32 ULP on all inputs below 5.
+    Quasar: atol=1e-4, rtol=1e-4 for x <= 2; atol=0, rtol=0.32 for 2 < x < 5.
     """
     input_tensor = generate_float32_bits_in_range(-10.0, 10.0)
     input_tensor = input_tensor[input_tensor < ERFC_CLAMP]
 
     tt_in = to_float32_tt_tensor(input_tensor, device)
 
-    golden = _erfc_golden(input_tensor, device)
-
     result = ttnn.to_torch(ttnn.erfc(tt_in))
-    _assert_erfc(input_tensor, golden, result)
+
+    if device.arch() == ttnn.device.Arch.QUASAR:
+        golden = ttnn.get_golden_function(ttnn.erfc)(input_tensor, device=device)
+        body = input_tensor <= ERFC_BODY_END
+        mid = (input_tensor > ERFC_BODY_END) & (input_tensor < ERFC_CLAMP)
+        assert body.any() and mid.any()
+
+        assert_allclose(expected_result=golden[body], actual_result=result[body], atol=1e-4, rtol=1e-4)
+        assert_allclose(expected_result=golden[mid], actual_result=result[mid], atol=0, rtol=3.2e-1)
+        return
+
+    golden = _erfc_golden(input_tensor)
+    assert_with_ulp(expected_result=golden, actual_result=result, ulp_threshold=ERFC_ULP_THRESHOLD)
 
 
-@pytest.mark.skipif(not is_blackhole(), reason="4 ULP erfc is a Blackhole kernel property")
 def test_erfc_full_mantissa(device):
     """Float32 inputs with nonzero low mantissa bits, within 4 ULP of float64 erfc rounded once to float32."""
+    if device.arch() == ttnn.device.Arch.QUASAR:
+        pytest.skip("Only WH and BH erfc is 4 ULP.")
+
     magnitudes = torch.arange(0, 0x41200000, 4099, dtype=torch.int32).view(torch.float32)  # [0, 10)
     positive = magnitudes[magnitudes < ERFC_CLAMP]
     input_tensor = torch.cat([positive, -magnitudes])
@@ -519,7 +531,7 @@ def test_erfc_full_mantissa(device):
 
     tt_in = to_float32_tt_tensor(input_tensor, device)
 
-    golden = _erfc_golden(input_tensor, device)
+    golden = _erfc_golden(input_tensor)
     result = ttnn.to_torch(ttnn.erfc(tt_in))
     assert_with_ulp(expected_result=golden, actual_result=result, ulp_threshold=ERFC_ULP_THRESHOLD)
 
@@ -528,18 +540,15 @@ def test_erfc_full_mantissa(device):
     reason="#51137: |x| >= 5 is clamped instead of decaying.",
 )
 def test_erfc_tail(device):
-    """x >= 5 against torch.erfc: 4 ULP on Blackhole, rtol=0.32 on Wormhole. Expected to fail while the input is clamped at 5."""
+    """x >= 5 against torch.erfc within 4 ULP. Expected to fail while the input is clamped at 5."""
     input_tensor = generate_float32_bits_in_range(ERFC_CLAMP, 10.0)
 
     tt_in = to_float32_tt_tensor(input_tensor, device)
 
-    golden = _erfc_golden(input_tensor, device)
+    golden = _erfc_golden(input_tensor)
 
     result = ttnn.to_torch(ttnn.erfc(tt_in))
-    if is_blackhole():
-        assert_with_ulp(expected_result=golden, actual_result=result, ulp_threshold=ERFC_ULP_THRESHOLD)
-    else:
-        assert_allclose(expected_result=golden, actual_result=result, atol=0, rtol=3.2e-1)
+    assert_with_ulp(expected_result=golden, actual_result=result, ulp_threshold=ERFC_ULP_THRESHOLD)
 
 
 # ─────────────────────────────────────────────────────────────────────────────

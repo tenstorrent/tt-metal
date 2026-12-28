@@ -3,7 +3,7 @@
 """Tensor-parallel full-attention for Qwen3.5 (validated 64k+ on 27B).
 
 Q/K-norm: HF-correct (1+weight) uniformly at prefill and decode.
-Keep Q bf16 into SDPA unless bf8 mode (QWEN_SDPA_BF8=1).
+Q stays bf16 into SDPA; the paged KV cache is bf8 unless QWEN_SDPA_BF8=0.
 Weights interleaved per device; x replicated in, output reduce-scattered on dim=3.
 """
 import os
@@ -155,8 +155,9 @@ class TPAttention:
         self.scale = self.HD**-0.5
         self.rope_dim = args.rope_head_dim
         self.compute_cfg = tpc.COMPUTE_HIFI2
-        # bf8 SDPA (QWEN_SDPA_BF8=1): bf8 Q + bf8 KV; keeps HiFi2 (HiFi4 was slower)
-        self._sdpa_bf8 = os.environ.get("QWEN_SDPA_BF8", "0") == "1"
+        # prefill q / k RMSNorm compute config (args.prefill_options.exact_norms); empty = the ttnn default
+        _ncfg = tpc.norm_compute_cfg(args)
+        self._norm_kw = {} if _ncfg is None else {"compute_kernel_config": _ncfg}
         # Must match load_attention_weights_tp gates
         self._dram_sharded = getattr(args, "attn_qg_weight_memcfg", None) is not None
         self._wo_sharded = getattr(args, "attn_wo_weight_memcfg", None) is not None
@@ -525,12 +526,12 @@ class TPAttention:
 
         _qk_mc = tpc.prefill_act_mem(S, ttnn.L1_MEMORY_CONFIG)  # DRAM above S=2048
         q = ttnn.multiply(
-            ttnn.rms_norm(q, epsilon=1e-6, memory_config=_qk_mc),
+            ttnn.rms_norm(q, epsilon=1e-6, memory_config=_qk_mc, **self._norm_kw),
             tw["q_norm"],
             memory_config=_qk_mc,
         )
         k = ttnn.multiply(
-            ttnn.rms_norm(k, epsilon=1e-6, memory_config=_qk_mc),
+            ttnn.rms_norm(k, epsilon=1e-6, memory_config=_qk_mc, **self._norm_kw),
             tw["k_norm"],
             memory_config=_qk_mc,
         )
@@ -1351,12 +1352,12 @@ class TPAttention:
             ttnn.deallocate(gate_flat)
         else:
             q = ttnn.multiply(
-                ttnn.rms_norm(q, epsilon=1e-6, memory_config=_qk_mc),
+                ttnn.rms_norm(q, epsilon=1e-6, memory_config=_qk_mc, **self._norm_kw),
                 tw["q_norm"],
                 memory_config=_qk_mc,
             )
         k = ttnn.multiply(
-            ttnn.rms_norm(k, epsilon=1e-6, memory_config=_qk_mc),
+            ttnn.rms_norm(k, epsilon=1e-6, memory_config=_qk_mc, **self._norm_kw),
             tw["k_norm"],
             memory_config=_qk_mc,
         )
@@ -1373,10 +1374,9 @@ class TPAttention:
             # falls back to the per-S prefill_sdpa_config_fn path (paged).
             sp_fn = getattr(self.args, "prefill_sdpa_sp_config_fn", None)
             sp_cfg = sp_fn(sp.rows * S, sp.rows) if sp_fn else None
-            # Windowed: plain windowed-causal SDPA over the gathered K/V, no paged fill. bf8 SDPA stays paged.
-            sp_windowed = (
-                isinstance(sp_cfg, dict) and sp_cfg.get("variant", "paged") == "windowed" and not self._sdpa_bf8
-            )
+            # Windowed: plain windowed-causal SDPA over the gathered K/V, no paged fill. Q and the gathered K/V are
+            # bf16, so the windowed SDPA does not depend on the KV cache dtype.
+            sp_windowed = isinstance(sp_cfg, dict) and sp_cfg.get("variant", "paged") == "windowed"
             if not sp_windowed:
                 assert chunk_page_table is not None, "sp: the cache fill needs chunk_page_table"
                 assert (
@@ -1389,12 +1389,13 @@ class TPAttention:
         k_paged, v_paged = self.paged_k, self.paged_v
         block_size = k_paged.shape[2]
         if not sp_windowed:  # windowed: k/v stay as gathered, the SDPA reads them directly (no cache fill)
-            # bf8 SDPA: paged_fill_cache doesn't cast — cast K/V to cache dtype before fill
-            if self._sdpa_bf8:
-                _k8 = ttnn.typecast(k, ttnn.bfloat8_b)
+            # paged_fill_cache doesn't cast: cast K/V to the bound cache's dtype (bf8 by default, or a
+            # caller-allocated bf8 cache)
+            if k.dtype != k_paged.dtype:
+                _k8 = ttnn.typecast(k, k_paged.dtype)
                 ttnn.deallocate(k)
                 k = _k8
-                _v8 = ttnn.typecast(v, ttnn.bfloat8_b)
+                _v8 = ttnn.typecast(v, v_paged.dtype)
                 ttnn.deallocate(v)
                 v = _v8
 
@@ -1416,13 +1417,8 @@ class TPAttention:
         if kv_only:
             return None
 
-        # Chunked SDPA over paged cache; keep Q bf16 unless bf8 mode (QWEN_SDPA_BF8=1), which also
-        # makes the KV cache bf8 -> full bf8 matmul
-        if self._sdpa_bf8:
-            q8 = ttnn.typecast(q, dtype=ttnn.bfloat8_b)
-            ttnn.deallocate(q)
-        else:
-            q8 = q
+        # Chunked SDPA over paged cache; Q stays bf16 (the KV cache may be bf8)
+        q8 = q
 
         # chunk_start_idx % q_chunk_size == 0; FLEXIBLE path uses one program per trace.
         # q/k_chunk=128 is valid (chunk_start always divisible by 2048) and faster than 64/256.

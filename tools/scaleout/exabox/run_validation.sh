@@ -278,10 +278,10 @@ run_cross_host_port_down() {
         bin_cmd=$(printf '%q ' ./build/tools/scaleout/run_cluster_validation \
             "${descriptor_args[@]}" \
             --cross-host-port-down)
-        mpirun --host "$HOSTS" \
+        mpirun --host "$HOSTS" --mca mpi_ft_enable 1 \
             --mca btl_tcp_if_include "$MPI_IF" \
             "${MPI_EXTRA_ARGS[@]}" \
-            bash -c "set -o pipefail; h=\$(hostname); $bin_cmd 2>&1 | while IFS= read -r l; do printf '[%s] %s\n' \"\$h\" \"\$l\"; done"
+            ./build/tools/scaleout/tt-run-rank -- bash -c "h=\$(hostname); exec $bin_cmd > >(while IFS= read -r l; do printf '[%s] %s\n' \"\$h\" \"\$l\"; done) 2>&1"
     else
         ./tools/scaleout/exabox/mpi-docker --image "$DOCKER_IMAGE" \
             --empty-entrypoint \
@@ -290,7 +290,8 @@ run_cross_host_port_down() {
             "${volume_args[@]}" \
             "${MPI_EXTRA_ARGS[@]}" \
             --host "$HOSTS" \
-            ./build/tools/scaleout/run_cluster_validation \
+            --mca mpi_ft_enable 1 \
+            ./build/tools/scaleout/tt-run-rank -- ./build/tools/scaleout/run_cluster_validation \
             "${descriptor_args[@]}" \
             --cross-host-port-down
     fi
@@ -312,7 +313,7 @@ run_cluster_validation() {
 
     if [[ $DOCKER_IMAGE == "none" ]]; then
         # Bare [host] tag on the rank (only the rank knows its hostname); tag_stream
-        # adds the time. pipefail keeps run_cluster_validation's real exit code.
+        # adds the time. exec keeps the binary's exit code; tt-run-rank stops every rank when one fails.
         local bin_cmd
         bin_cmd=$(printf '%q ' ./build/tools/scaleout/run_cluster_validation \
             "${descriptor_args[@]}" \
@@ -320,10 +321,10 @@ run_cluster_validation() {
             --send-traffic \
             --num-iterations 10 \
             --output-path "$validation_output_path")
-        mpirun --host "$HOSTS" \
+        mpirun --host "$HOSTS" --mca mpi_ft_enable 1 \
             --mca btl_tcp_if_include "$MPI_IF" \
             "${MPI_EXTRA_ARGS[@]}" \
-            bash -c "set -o pipefail; h=\$(hostname); $bin_cmd 2>&1 | while IFS= read -r l; do printf '[%s] %s\n' \"\$h\" \"\$l\"; done"
+            ./build/tools/scaleout/tt-run-rank -- bash -c "h=\$(hostname); exec $bin_cmd > >(while IFS= read -r l; do printf '[%s] %s\n' \"\$h\" \"\$l\"; done) 2>&1"
     else
         # --tag-host makes mpi-docker prefix each rank with [hostname]; tag_stream adds the time.
         ./tools/scaleout/exabox/mpi-docker --image "$DOCKER_IMAGE" \
@@ -333,7 +334,8 @@ run_cluster_validation() {
             "${volume_args[@]}" \
             "${MPI_EXTRA_ARGS[@]}" \
             --host "$HOSTS" \
-            ./build/tools/scaleout/run_cluster_validation \
+            --mca mpi_ft_enable 1 \
+            ./build/tools/scaleout/tt-run-rank -- ./build/tools/scaleout/run_cluster_validation \
             "${descriptor_args[@]}" \
             "${VALIDATION_EXTRA_ARGS[@]}" \
             --send-traffic \

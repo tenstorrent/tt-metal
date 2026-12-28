@@ -13,7 +13,12 @@ import pandas as pd
 import pytest
 from filelock import FileLock
 from helpers.chip_architecture import ChipArchitecture
-from helpers.llk_params import PERF_RUN_TYPES_QUASAR, DestAccumulation, PerfRunType
+from helpers.llk_params import (
+    PERF_RUN_TYPES_QUASAR,
+    PERF_RUN_TYPES_QUASAR_4_TRISC,
+    DestAccumulation,
+    PerfRunType,
+)
 from helpers.logger import logger
 from helpers.perf.core import PerfReport
 from helpers.perf.schema import LOOP_FACTOR_COLUMN, MARKER, TEST_NAME_COLUMN
@@ -27,12 +32,9 @@ from helpers.test_config import (
 )
 from ttexalens.tt_exalens_lib import read_words_from_device
 
-from .fpu_node import FpuNode
 from .l1_operation import L1Operation
 from .operand import OperandRegistry
-from .pipeline_plan import plan_pipeline
-from .sentinel import FuserSentinel
-from .sfpu_node import SfpuNode
+from .pipeline_plan import PlannedBlock
 
 
 @dataclass
@@ -47,13 +49,13 @@ class GlobalConfig:
     quasar_use_dvalid: bool = False
     quasar_unpack_to_dest: bool = field(default=False, init=False)
     skip_for_perf: bool = False
-    sentinel: FuserSentinel = field(default_factory=FuserSentinel)
 
     @property
     def skip_unpack_init(self) -> bool:
         return self.perf_run_type in (
             PerfRunType.PACK_ISOLATE,
             PerfRunType.MATH_ISOLATE,
+            PerfRunType.SFPU_ISOLATE,
         )
 
     @property
@@ -65,11 +67,22 @@ class GlobalConfig:
         return self.uses_unpack_to_dest_sync and not self.skip_sync
 
     @property
+    def sfpu_on_trisc3(self) -> bool:
+        return self.architecture == ChipArchitecture.QUASAR
+
+    @property
     def skip_math_init(self) -> bool:
         return self.perf_run_type in (
             PerfRunType.UNPACK_ISOLATE,
             PerfRunType.PACK_ISOLATE,
+            PerfRunType.SFPU_ISOLATE,
         )
+
+    @property
+    def skip_sfpu(self) -> bool:
+        if self.sfpu_on_trisc3:
+            return self.skip_sync and self.perf_run_type != PerfRunType.SFPU_ISOLATE
+        return self.skip_math_init
 
     @property
     def skip_sync(self) -> bool:
@@ -77,11 +90,15 @@ class GlobalConfig:
             PerfRunType.MATH_ISOLATE,
             PerfRunType.UNPACK_ISOLATE,
             PerfRunType.PACK_ISOLATE,
+            PerfRunType.SFPU_ISOLATE,
         )
 
 
 class FuserConfig(TestConfig):
+    """Runtime configuration built from a validated, planned pipeline."""
+
     pipeline: List[L1Operation]
+    pipeline_plans: List[List[PlannedBlock]]
     global_config: GlobalConfig
     operand_registry: OperandRegistry
 
@@ -90,70 +107,15 @@ class FuserConfig(TestConfig):
         pipeline: List[L1Operation],
         global_config: GlobalConfig,
         operand_registry: OperandRegistry,
+        pipeline_plans: List[List[PlannedBlock]],
     ):
         super().__init__(test_name="", skip_build_header=True)
 
         self.pipeline = pipeline
+        self.pipeline_plans = pipeline_plans
         self.global_config = global_config
         self.operand_registry = operand_registry
         self._kernel_sources = None
-
-        if self.global_config.architecture is None:
-            self.global_config.architecture = self.CHIP_ARCH
-        self._configure_unpack_to_dest_sync()
-        self.pipeline_plans = [
-            plan_pipeline(
-                operation,
-                self.global_config.dest_acc.value,
-                unpack_to_dest_sync=self.global_config.quasar_unpack_to_dest,
-            )
-            for operation in self.pipeline
-        ]
-        self._validate_pack_sfpu_formats()
-
-    def _configure_unpack_to_dest_sync(self) -> None:
-        config = self.global_config
-        config.quasar_unpack_to_dest = (
-            config.architecture == ChipArchitecture.QUASAR
-            and any(
-                isinstance(node, FpuNode) and node.unpack_to_dest.value
-                for operation in self.pipeline
-                for node in operation.math_nodes
-            )
-        )
-        if not config.quasar_unpack_to_dest:
-            return
-        if config.quasar_use_dvalid:
-            raise ValueError("Quasar unpack_to_dest requires quasar_use_dvalid: false")
-        if len({operation.dest_sync for operation in self.pipeline}) != 1:
-            raise ValueError(
-                "Quasar unpack_to_dest requires a consistent dest_sync across the pipeline"
-            )
-
-    def _validate_pack_sfpu_formats(self):
-        config = self.global_config
-        if config.dest_acc.value or not any(
-            isinstance(node, SfpuNode) for op in self.pipeline for node in op.pack_nodes
-        ):
-            return
-        formats = set()
-        for op, blocks in zip(self.pipeline, self.pipeline_plans):
-            config.sentinel.prepare_operation(config, op, blocks)
-            output_format = op._get_pack_nodes()[0].output.data_format
-            for node in op.math_nodes:
-                if isinstance(node, FpuNode) and node.src_a is not None:
-                    formats.add(
-                        config.sentinel._infer_node_formats(
-                            config, node, output_format, op
-                        )[4]
-                    )
-            for node in op.pack_nodes:
-                if isinstance(node, SfpuNode):
-                    formats.add(config.sentinel._dest_source_format(config, op, node))
-        if len(formats) > 1:
-            raise ValueError(
-                "pack-thread SFPU requires a stable math format throughout a 16-bit Dst pipeline"
-            )
 
     # The test hash keys code shift, asserts, counters and search dirs; these fields are keyed below or not compiled.
     VARIANT_HASH_SKIP = (
@@ -166,8 +128,13 @@ class FuserConfig(TestConfig):
     )
 
     def _variant_hash_inputs(self):
+        from .kernel_generator import format_state
+
         # The perf kernel compiles the loop count in.
-        return [f"loop_factor={self.global_config.loop_factor}"]
+        inputs = [f"loop_factor={self.global_config.loop_factor}"]
+        # The generated sources depend on the formatter, so a warm artifacts dir must not reuse the other state's variant.
+        inputs.append(format_state())
+        return inputs
 
     def generate_and_build_test(self):
         from .kernel_generator import FusedKernelGenerator
@@ -204,6 +171,12 @@ class FuserConfig(TestConfig):
             repr((self._path_free(options), expanded_source)).encode()
         ).hexdigest()
         cache_dir = self.ARTEFACTS_DIR / "fused-kernels" / key
+        # __FILE__ (profiler zone ids) and DWARF must not carry the build root or the key, which hashes host paths.
+        file_maps = [
+            f"-ffile-prefix-map={root}/=fused-kernels/"
+            for root in sorted({str(cache_dir), str(cache_dir.resolve())})
+        ]
+        source_at = options.index("-x")
         cache_dir.mkdir(parents=True, exist_ok=True)
         cached_elf = cache_dir / "kernel.elf"
         done = cache_dir / ".build_complete"
@@ -217,7 +190,8 @@ class FuserConfig(TestConfig):
                 )
                 super()._compile_kernel_part(
                     name,
-                    [*options, "-o", str(cached_elf)],
+                    [*options[:source_at], *file_maps, *options[source_at:]]
+                    + ["-o", str(cached_elf)],
                     cached_source,
                 )
                 done.touch()
@@ -238,7 +212,6 @@ class FuserConfig(TestConfig):
         self.profiler_build = ProfilerBuild.Yes
 
         self.global_config.perf_run_type = run_type
-        self.global_config.sentinel = FuserSentinel()
         self.test_name = (
             FUSED_TESTS_DIR / f"{self.global_config.test_name}_{run_type.name}.cpp"
         )
@@ -249,6 +222,10 @@ class FuserConfig(TestConfig):
             self.generate_and_build_test()
         if self.BUILD_MODE == BuildMode.PRODUCE:
             return
+
+        # Once per case: the isolated runs that follow keep what L1_TO_L1 wrote and packed.
+        if run_type == PerfRunType.L1_TO_L1:
+            self.operand_registry.write_inputs_to_l1(self.TENSIX_LOCATION)
 
         logger.info("Running perf test for run type: {}", run_type.name)
         runs = []
@@ -274,7 +251,12 @@ class FuserConfig(TestConfig):
         case_key = sha256(test_name.encode()).hexdigest()
         parts_dir = self.PERF_DATA_DIR / "fuser" / session_id / case_key
         parts_dir.mkdir(parents=True, exist_ok=True)
-        parts = [parts_dir / f"{mode.name}.csv" for mode in PERF_RUN_TYPES_QUASAR[0]]
+        run_types = (
+            PERF_RUN_TYPES_QUASAR_4_TRISC
+            if self.global_config.sfpu_on_trisc3
+            else PERF_RUN_TYPES_QUASAR
+        )
+        parts = [parts_dir / f"{mode.name}.csv" for mode in run_types[0]]
         report_lock = FileLock(parts_dir / "report.lock")
 
         with report_lock:

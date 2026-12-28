@@ -69,7 +69,7 @@ runs:
         soc=""
         case "$asset" in
           libttsim_wh*|libttsim_bh*) ;;
-          libttsim_qsr*) soc=quasar_32_arch_ttsim.yaml ;;
+          libttsim_qsr*) soc=quasar_32_arch.yaml ;;
           *) echo "::error::Cannot derive an arch from ttsim_lib '$asset' for SKU '${{ inputs.sku }}'."; exit 1 ;;
         esac
 

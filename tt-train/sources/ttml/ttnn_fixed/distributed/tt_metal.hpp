@@ -10,13 +10,13 @@
 
 namespace ttml::ttnn_fixed::distributed {
 
-// Get the MGD (Mesh Graph Descriptor) path based on num_devices.
-// Returns the path from TT_MESH_GRAPH_DESC_PATH env var if set,
-// otherwise returns a default path based on num_devices (8 or 32).
-// Also sets the TT_MESH_GRAPH_DESC_PATH env var if not already set.
-// Returns std::nullopt if num_devices is not 8 or 32 and env var is not set.
-std::optional<std::string> get_mgd_path(uint32_t num_devices);
+// Returns the MGD (Mesh Graph Descriptor) path from the TT_MESH_GRAPH_DESC_PATH env var, or std::nullopt if it is not
+// set. Without it, tt-metal finds the topology itself: it discovers the devices on one host, and across hosts it uses
+// its default MGD for the detected machine.
+std::optional<std::string> get_mgd_path();
 
+// Sets the fabric config: inferred from the MGD's dim_types when TT_MESH_GRAPH_DESC_PATH is set, FABRIC_2D otherwise.
+// num_devices is unused; it stays so that callers don't change.
 void enable_fabric(uint32_t num_devices);
 
 // Tear down any previously installed fabric config by transitioning to

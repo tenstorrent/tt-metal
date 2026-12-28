@@ -21,13 +21,13 @@ std::vector<uint8_t> serialize_intermesh_connections_to_bytes(const AnnotatedInt
 
         // Set first endpoint
         auto* first_endpoint = connection_pair->mutable_first();
-        first_endpoint->set_id(first_pair.first);
+        first_endpoint->set_id(*first_pair.first);
         first_endpoint->set_port_direction(static_cast<uint32_t>(first_pair.second.first));  // RoutingDirection
         first_endpoint->set_port_channel(first_pair.second.second);                          // Channel
 
         // Set second endpoint
         auto* second_endpoint = connection_pair->mutable_second();
-        second_endpoint->set_id(second_pair.first);
+        second_endpoint->set_id(*second_pair.first);
         second_endpoint->set_port_direction(static_cast<uint32_t>(second_pair.second.first));  // RoutingDirection
         second_endpoint->set_port_channel(second_pair.second.second);                          // Channel
 
@@ -58,12 +58,12 @@ AnnotatedIntermeshConnections deserialize_intermesh_connections_from_bytes(const
 
     // Extract connection pairs
     for (const auto& connection_pair : proto_table.connections()) {
-        std::pair<uint32_t, port_id_t> first_endpoint;
-        std::pair<uint32_t, port_id_t> second_endpoint;
+        std::pair<MeshId, port_id_t> first_endpoint;
+        std::pair<MeshId, port_id_t> second_endpoint;
 
         // Extract first endpoint
         if (connection_pair.has_first()) {
-            first_endpoint.first = connection_pair.first().id();
+            first_endpoint.first = MeshId{connection_pair.first().id()};
             first_endpoint.second = {
                 static_cast<RoutingDirection>(connection_pair.first().port_direction()),
                 connection_pair.first().port_channel()};
@@ -71,7 +71,7 @@ AnnotatedIntermeshConnections deserialize_intermesh_connections_from_bytes(const
 
         // Extract second endpoint
         if (connection_pair.has_second()) {
-            second_endpoint.first = connection_pair.second().id();
+            second_endpoint.first = MeshId{connection_pair.second().id()};
             second_endpoint.second = {
                 static_cast<RoutingDirection>(connection_pair.second().port_direction()),
                 connection_pair.second().port_channel()};

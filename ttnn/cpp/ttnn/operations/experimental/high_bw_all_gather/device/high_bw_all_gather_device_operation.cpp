@@ -203,6 +203,9 @@ void validate_gathered_prefix_metadata(const HighBwAllGatherParams& args, const 
         meta.storage_type() == StorageType::DEVICE,
         "high_bw_all_gather gathered_prefix_tensor must be on device (the reader NoC-reads it)");
     TT_FATAL(
+        meta.device() == tensor_args.input_tensor.device(),
+        "high_bw_all_gather gathered_prefix_tensor must be on the input's mesh (every chip reads its own copy)");
+    TT_FATAL(
         meta.dtype() == DataType::UINT32,
         "high_bw_all_gather gathered_prefix_tensor must be UINT32, got {}",
         meta.dtype());
@@ -236,6 +239,22 @@ void validate_slot_extent_control_mix(const HighBwAllGatherParams& args, const H
         "gathered_prefix_tensor -- the reader derives its page range from the extent metadata and ignores the "
         "scalar slot, so this would silently gather slot 0. Pass input_batch_index_tensor instead.",
         args.input_batch_index.value_or(0));
+}
+
+// Ranks read their input while others write into the output, so the two must not share memory. Interleaved buffers
+// take the same address range in every bank.
+void validate_output_disjoint_from_input(const HighBwAllGatherInputs& tensor_args) {
+    const auto* input = tensor_args.input_tensor.buffer();
+    const auto* output = tensor_args.output_tensor.buffer();
+    if (input->buffer_type() != output->buffer_type()) {
+        return;
+    }
+    const tt::tt_metal::DeviceAddr input_begin = input->address();
+    const tt::tt_metal::DeviceAddr output_begin = output->address();
+    TT_FATAL(
+        input_begin + input->aligned_size_per_bank() <= output_begin ||
+            output_begin + output->aligned_size_per_bank() <= input_begin,
+        "high_bw_all_gather output_tensor must not overlap input_tensor");
 }
 
 }  // namespace
@@ -306,6 +325,7 @@ void HighBwAllGatherDeviceOperation::validate_on_program_cache_miss(
 
         TT_FATAL(output_tensor.storage_type() == StorageType::DEVICE, "Output tensor must be on device!");
         TT_FATAL(output_tensor.is_allocated(), "Output tensor must be allocated in buffers on device!");
+        validate_output_disjoint_from_input(tensor_args);
         TT_FATAL(
             output_tensor.layout() == input_tensor.layout(),
             "Output tensor layout {} should be same as input tensor layout {}",
@@ -376,19 +396,42 @@ void HighBwAllGatherDeviceOperation::validate_on_program_cache_miss(
             }
             expected_output_shape[0] = 1;
         }
+        // A bounded output: fewer rows than the worst case along dim, the same rows for every rank (rank r's at
+        // r * output_shape[dim] / num_devices). Only a partial gather can fit it: the host extent, or the on-device
+        // one, which the kernels clip to each rank's rows.
+        const uint32_t output_dim_size = output_shape[args.dim];
+        auto bounded_output_shape = expected_output_shape;
+        bounded_output_shape[args.dim] = output_dim_size;
         TT_FATAL(
-            output_shape == expected_output_shape,
-            "Output tensor shape must be the worst-case gathered shape {}, got {}",
+            output_shape == bounded_output_shape && output_dim_size > 0 &&
+                output_dim_size <= expected_output_shape[args.dim] && output_dim_size % args.num_devices == 0,
+            "Output tensor shape must be the worst-case gathered shape {}, or that with fewer rows along dim {} split "
+            "evenly over {} devices; got {}",
             expected_output_shape,
+            args.dim,
+            args.num_devices,
             output_shape);
+        if (output_dim_size < expected_output_shape[args.dim]) {
+            TT_FATAL(
+                args.gathered_dim_size.has_value() || tensor_args.has_gathered_prefix_metadata(),
+                "high_bw_all_gather: an output of {} of the {} gathered rows needs a partial gather "
+                "(gathered_dim_size or gathered_prefix_tensor)",
+                output_dim_size,
+                expected_output_shape[args.dim]);
+            TT_FATAL(
+                !tensor_args.has_gathered_prefix_metadata() || output_dim_size % args.gathered_slab_global == 0,
+                "high_bw_all_gather: a bounded output of {} rows must hold whole KV slabs of {}",
+                output_dim_size,
+                args.gathered_slab_global);
+        }
 
         if (args.gathered_dim_size.has_value()) {
             const uint32_t gathered_dim_size = *args.gathered_dim_size;
             TT_FATAL(
-                gathered_dim_size > 0 && gathered_dim_size <= expected_output_shape[args.dim],
+                gathered_dim_size > 0 && gathered_dim_size <= output_dim_size,
                 "high_bw_all_gather gathered_dim_size {} must be in (0, {}]",
                 gathered_dim_size,
-                expected_output_shape[args.dim]);
+                output_dim_size);
             TT_FATAL(
                 gathered_dim_size % args.num_devices == 0,
                 "high_bw_all_gather gathered_dim_size {} must divide evenly across {} devices",
@@ -418,6 +461,12 @@ void HighBwAllGatherDeviceOperation::validate_on_program_cache_hit(
     const auto& output_tensor = tensor_args.output_tensor;
     TT_FATAL(output_tensor.is_allocated(), "Output tensor must be allocated in buffers on device!");
     validate_slot_extent_control_mix(args, tensor_args);
+    validate_output_disjoint_from_input(tensor_args);
+    // (the program key holds the prefix tensor's shape, not its mesh: a sibling mesh's tensor would hit)
+    TT_FATAL(
+        !tensor_args.has_gathered_prefix_metadata() ||
+            tensor_args.gathered_prefix_tensor->device() == tensor_args.input_tensor.device(),
+        "high_bw_all_gather gathered_prefix_tensor must be on the input's mesh (every chip reads its own copy)");
     if (args.input_batch_index.has_value()) {
         TT_FATAL(args.dim != 0, "high_bw_all_gather input_batch_index cannot be used when gathering dim 0");
         TT_FATAL(
@@ -440,7 +489,7 @@ void HighBwAllGatherDeviceOperation::validate_on_program_cache_hit(
             input_shape[0]);
     }
     if (args.gathered_dim_size.has_value()) {
-        const uint32_t max_gathered = input_shape[args.dim] * args.num_devices;
+        const uint32_t max_gathered = output_tensor.padded_shape()[args.dim];
         TT_FATAL(
             *args.gathered_dim_size > 0 && *args.gathered_dim_size <= max_gathered &&
                 *args.gathered_dim_size % args.num_devices == 0,

@@ -19,6 +19,7 @@ from models.experimental.ops.quasar.gpt_oss.utils.substate import substate
 from models.tt_transformers.tt.common import copy_host_to_device, rope_scaling_model_factory
 from models.tt_transformers.tt.rope import RotarySetup
 
+from . import prefetch
 from .layer import DecoderLayer
 from .rms_norm import RMSNorm
 
@@ -218,15 +219,22 @@ class Model:
                 )
         else:
             lm_head_weight = None
+        lm_head_mem_cfg = prefetch.weight_memory_config_for_load(
+            mesh_device, (hf_config.hidden_size, per_device_padded), ttnn.bfloat8_b, grouped=False
+        )
         self.lm_head_weight = ttnn.as_tensor(
             lm_head_weight,
             device=mesh_device,
             layout=ttnn.TILE_LAYOUT,
             dtype=ttnn.bfloat8_b,
             cache_file_name=get_cache_file_name(tensor_cache_path, "lm_head_padded_pow2.weight"),
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            memory_config=lm_head_mem_cfg,
             mesh_mapper=self.mesh_config.column_parallel(mesh_device),
         )
+        prepared_lm_head = prefetch.prepare_dense_weight(self.lm_head_weight)
+        if prepared_lm_head is not self.lm_head_weight:
+            self.lm_head_weight.deallocate(True)
+            self.lm_head_weight = prepared_lm_head
 
         # Initialize on-device sampling (supported when padded per-device vocab fits in 64K)
         self._supports_on_device_sampling = per_device_padded <= 64 * 1024
@@ -345,6 +353,8 @@ class Model:
         batch_size=1,
         skip_lm_head=False,
         page_tables_per_layer=None,
+        chunk_page_table=None,
+        chunk_start_idx=None,
     ):
         """
         Shared forward pass through decoder layers and final projection.
@@ -392,6 +402,8 @@ class Model:
                 is_decode=is_decode,
                 user_id=user_id,
                 batch_size=batch_size,
+                chunk_page_table=chunk_page_table,
+                chunk_start_idx=chunk_start_idx,
             )
         logits = hidden_states
 
@@ -424,7 +436,7 @@ class Model:
         # Final norm and lm_head
         hidden_states = self.norm(hidden_states)
         pcc_log.log_op("norm", hidden_states, self.mesh_device)
-        logits = ttnn.matmul(hidden_states, self.lm_head_weight, dtype=ttnn.bfloat8_b)
+        logits = prefetch.experimental_matmul(hidden_states, self.lm_head_weight, dtype=ttnn.bfloat8_b)
         pcc_log.log_op("lm_head", logits, self.mesh_device)
         hidden_states.deallocate(True)
         self._prefill_sampling_active = False
@@ -589,10 +601,11 @@ class Model:
         if rot_mats_global is not None:
             rope_mats = rot_mats_global
         else:
-            # Slice cos/sin matrices for prefill sequence length (matches tt-transformers model.py lines 156-159)
+            # Slice cos/sin matrices for prefill sequence length starting at chunk_start_idx if chunked
+            rope_start = int(chunk_start_idx) if isinstance(chunk_start_idx, int) else 0
             rope_mats = [
-                self.rope_setup.cos_matrix_prefill[:, :, :seq_len, :],
-                self.rope_setup.sin_matrix_prefill[:, :, :seq_len, :],
+                self.rope_setup.cos_matrix_prefill[:, :, rope_start : rope_start + seq_len, :],
+                self.rope_setup.sin_matrix_prefill[:, :, rope_start : rope_start + seq_len, :],
             ]
 
         # Forward through layers and head (shared with decode)
@@ -608,6 +621,8 @@ class Model:
             batch_size=batch_size,
             skip_lm_head=skip_lm_head,
             page_tables_per_layer=page_tables_per_layer,
+            chunk_page_table=chunk_page_table,
+            chunk_start_idx=chunk_start_idx,
         )
 
         return logits
@@ -1121,23 +1136,32 @@ class Model:
         # prefill that allocation happens with the trace live -- and is then discarded, since the replay
         # uses the matrices that were bound when the trace was captured.
         seq_len = self.args.max_seq_len if trace_enabled else tokens_embd.shape[-2]
-        rot_mats_global = self._prefill_rope_slices.get(seq_len)
+        rope_start = int(chunk_start_idx) if isinstance(chunk_start_idx, int) else int(start_pos)
+        rope_key = (rope_start, seq_len)
+        rot_mats_global = self._prefill_rope_slices.get(rope_key)
         if rot_mats_global is None:
             rot_mats_global = [
-                self.rope_setup.cos_matrix_prefill[:, :, :seq_len, :],
-                self.rope_setup.sin_matrix_prefill[:, :, :seq_len, :],
+                self.rope_setup.cos_matrix_prefill[:, :, rope_start : rope_start + seq_len, :],
+                self.rope_setup.sin_matrix_prefill[:, :, rope_start : rope_start + seq_len, :],
             ]
-            self._prefill_rope_slices[seq_len] = rot_mats_global
+            self._prefill_rope_slices[rope_key] = rot_mats_global
         rot_mats_local = None
 
-        # Prepare page tables if provided
-        tt_page_table = None
-        tt_chunk_page_table = None
-        if page_table is not None:
-            if self.users_row_sharded and page_table.shape[0] > 1:
+        # Prepare page tables if provided:
+        # - Write tables (tt_chunk_page_table for chunked prefill, or tt_page_table for unchunked prefill)
+        #   preserve -1 sentinels on padded prompt tails and inactive users_row_sharded mesh rows so
+        #   paged_fill_cache suppresses those writes.
+        # - SDPA read tables (tt_page_table when chunked prefill is active) clamp negative sentinels to 0
+        #   because Quasar chunked SDPA casts page_table entries directly to unsigned physical block IDs;
+        #   padded tails and inactive rows are ignored by causal masking / row selection.
+        def _to_device_page_table(table, *, sanitize_for_sdpa_read: bool = False):
+            if table is None:
+                return None
+            clean_table = torch.clamp(table, min=0) if sanitize_for_sdpa_read else table
+            if self.users_row_sharded and clean_table.shape[0] > 1:
                 # Multi-user prefill: shard page table across rows
-                tt_page_table = ttnn.from_torch(
-                    page_table,
+                return ttnn.from_torch(
+                    clean_table,
                     device=device,
                     mesh_mapper=ttnn.ShardTensor2dMesh(
                         self.mesh_device, dims=(0, None), mesh_shape=self.mesh_device.shape
@@ -1145,9 +1169,10 @@ class Model:
                     dtype=ttnn.int32,
                     layout=ttnn.ROW_MAJOR_LAYOUT,
                 )
-            elif self.users_row_sharded and page_table.shape[0] == 1:
-                # Single-user prefill with row-sharding: create page table with valid entries
-                # only on the target row to prevent KV cache corruption on other rows
+            if self.users_row_sharded and clean_table.shape[0] == 1:
+                # Single-user prefill with row-sharding: write tables mask inactive rows to -1 to prevent
+                # KV cache corruption; SDPA read tables fill inactive rows with 0 (valid physical block ID)
+                # so unsigned block-ID lookups never read out of bounds.
                 assert (
                     global_user_id is not None
                 ), "global_user_id is required for single-user row-sharded prefill to target the correct mesh row"
@@ -1155,12 +1180,12 @@ class Model:
                 users_per_row = getattr(self.args, "max_local_batch_size", self.args.max_batch_size // num_rows)
                 target_row = global_user_id // users_per_row
 
-                # Create page table with -1 (invalid) for all rows except target
-                full_page_table = torch.full((num_rows, page_table.shape[1]), -1, dtype=page_table.dtype)
-                full_page_table[target_row] = page_table[0]
+                fill_val = 0 if sanitize_for_sdpa_read else -1
+                full_table = torch.full((num_rows, clean_table.shape[1]), fill_val, dtype=clean_table.dtype)
+                full_table[target_row] = clean_table[0]
 
-                tt_page_table = ttnn.from_torch(
-                    full_page_table,
+                return ttnn.from_torch(
+                    full_table,
                     device=device,
                     mesh_mapper=ttnn.ShardTensor2dMesh(
                         self.mesh_device, dims=(0, None), mesh_shape=self.mesh_device.shape
@@ -1168,20 +1193,19 @@ class Model:
                     dtype=ttnn.int32,
                     layout=ttnn.ROW_MAJOR_LAYOUT,
                 )
-            else:
-                # Single-user prefill or non-row-sharded: replicate page table
-                tt_page_table = ttnn.from_torch(
-                    page_table,
-                    device=device,
-                    mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh_device),
-                    dtype=ttnn.int32,
-                    layout=ttnn.ROW_MAJOR_LAYOUT,
-                )
-
-        if chunk_page_table is not None:
-            tt_chunk_page_table = ttnn.from_torch(
-                chunk_page_table, device=device, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT
+            # Single-user prefill or non-row-sharded: replicate page table
+            return ttnn.from_torch(
+                clean_table,
+                device=device,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh_device),
+                dtype=ttnn.int32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
             )
+
+        is_chunked = chunk_page_table is not None or chunk_start_idx is not None
+        tt_page_table = _to_device_page_table(page_table, sanitize_for_sdpa_read=is_chunked)
+        write_chunk_table = chunk_page_table if chunk_page_table is not None else (page_table if is_chunked else None)
+        tt_chunk_page_table = _to_device_page_table(write_chunk_table, sanitize_for_sdpa_read=False)
 
         if chunk_start_idx is not None:
             tt_chunk_start_idx = ttnn.from_torch(

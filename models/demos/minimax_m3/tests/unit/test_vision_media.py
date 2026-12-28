@@ -13,9 +13,9 @@ import torch
 
 from models.common.multimedia_store.reader import FetchRequest, Missing, StoreUnavailable
 from models.demos.common.prefill.media.stub_keys import stub_media_key
+from models.demos.common.prefill.media.stub_reader import StubEmbeddingReader
 from models.demos.minimax_m3.multimodal import format as media_format
 from models.demos.minimax_m3.multimodal.media import IMAGE_END, IMAGE_START, M3Image, MiniMaxM3Media
-from models.demos.minimax_m3.multimodal.stub_reader import StubEmbeddingReader
 
 CONFIG = {
     "image_token_index": 200025,
@@ -397,7 +397,7 @@ def test_load_rejects_bad_warmup_sizes(tmp_path, expect_error, warmup_sizes, mes
 
 
 def test_stub_reader_serves_stub_keys(expect_error):
-    reader = StubEmbeddingReader(64, max_bytes=3 * media_format.stored_nbytes(6, 64))
+    reader = StubEmbeddingReader(media_format, 64, max_bytes=3 * media_format.stored_nbytes(6, 64))
     key = stub_media_key(6, 0)
     value = reader.fetch(key)
     assert media_format.embeddings(value, 64).shape == (6, 64)
@@ -412,6 +412,10 @@ def test_stub_reader_serves_stub_keys(expect_error):
     for key in (bytes(32), b"\0"):
         with expect_error(Missing, key.hex()):
             reader.fetch(key)
+    got = reader.fetch_batch([FetchRequest(key) for key in (stub_media_key(6, 0), stub_media_key(0, 1), bytes(32))])
+    assert [type(g) for g in got] == [memoryview, ValueError, Missing] and "no tokens" in str(got[1])
+    with expect_error(ValueError, "no tokens"):
+        reader.size(stub_media_key(0, 1))
     reader.close()
     with expect_error(StoreUnavailable, "closed"):
         reader.size(stub_media_key(6, 0))

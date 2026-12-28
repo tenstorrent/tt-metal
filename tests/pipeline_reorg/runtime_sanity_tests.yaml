@@ -135,6 +135,38 @@
   team: ttsim
   budget_type: sanity
 
+# unit_tests_debug_tools on the Quasar simulator. Its fixtures open the device for every test and the simulator takes
+# one device open per process, so each test runs in its own process: four streams, each with its own logs and kernel
+# cache (the watcher and print tests read their logs back). Left out:
+# - DevicePrintDestTests/*_NoRemapNoSwizzle: the TRISC build fails on Quasar (dprint_tensix.h names
+#   semaphore::UNPACK_MATH, which tt_llk_quasar doesn't define).
+# - MeshWatcherFixture.DeviceMcast*Wrap*: they create DataMovementKernels or use logical core (5, 5), and Quasar has
+#   neither.
+# - MeshWatcherTileCounterFixture.TestWatcherTileCounterLogRemapper: #66330.
+# - MeshWatcherFixture.TensixTestWatcherSanitizeMulticastWithinSemaphoreIncrement: multicast semaphore increments
+#   need a ttsim newer than v1.17.1.
+- name: runtime_sim_quasar_debug_tools
+  cmd: >-
+    b=$PWD/build/test/tt_metal/unit_tests_debug_tools;
+    x=DevicePrintDestTests/*_NoRemapNoSwizzle:MeshWatcherFixture.DeviceMcast*Wrap*;
+    x=$x:MeshWatcherTileCounterFixture.TestWatcherTileCounterLogRemapper;
+    x=$x:MeshWatcherFixture.TensixTestWatcherSanitizeMulticastWithinSemaphoreIncrement;
+    mkdir -p generated;
+    $b --gtest_list_tests --gtest_filter="-$x" | awk '/^[^ ]/ {s = $1; next} {print s $1}' > generated/debug_tools_tests.txt;
+    for k in 0 1 2 3; do
+    awk -v k=$k 'NR % 4 == k' generated/debug_tools_tests.txt | while read -r t; do
+    TT_METAL_LOGS_PATH=$PWD/generated/debug_tools_$k TT_METAL_CACHE=$PWD/generated/debug_tools_cache_$k
+    GTEST_OUTPUT=xml:$PWD/generated/test_reports/debug_tools_$k/
+    timeout 600 $b --gtest_filter="$t" > generated/debug_tools_$k.log 2>&1 || { cat generated/debug_tools_$k.log; echo "FAILED: $t" | tee -a generated/debug_tools_failed.txt; };
+    done & done; wait;
+    test ! -s generated/debug_tools_failed.txt
+  skus:
+    sim_quasar:
+      timeout: 15
+  owner_id: U08PR765YJ1 # Matt Craighead
+  team: ttsim
+  budget_type: sanity
+
 - name: runtime_sim_galaxy_cpp_unit_tests (wormhole_b0)
   cmd: >-
     ./build/test/tt_metal/unit_tests_api --gtest_filter='*StreamRegWrite*' &&

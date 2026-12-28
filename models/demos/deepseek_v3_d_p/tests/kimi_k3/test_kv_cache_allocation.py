@@ -6,7 +6,7 @@
 K3 keeps its bf8 TILE kvpe cache and gets no index cache. K3.1 gets a scaled-FP8 kvpe cache and a
 bf8 TILE indexer key cache with the kvpe cache's slabs and SP/TP split, on its full-attention layers
 only. Both get the same KDA state slabs. The device test allocates every stage at K3's ``max_seq_len``, on
-the PP4 8x4 stages (SP on axis 0) and on the eight 4x4 stages of the manifest's layout (SP on axis 1, TP-deduped
+the PP4 8x4 stages (SP on axis 0) and on the eight 4x4 stages of the manifest's layout (SP on axis 0, TP-deduped
 over 16 chips), and asserts each model's cache layouts, that K3's caches are unchanged, and that one more K3.1
 user costs exactly its kvpe and index rows more per chip than one more K3 user.
 """
@@ -25,10 +25,8 @@ from models.demos.deepseek_v3_d_p.tests.kimi_k3.k31_stage import (
     MAX_SEQ_LEN,
     MESH,
     MESH_4X4,
-    SP_AXIS_4X4,
     STAGES,
     STAGES_4X4,
-    TP_AXIS_4X4,
 )
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.layer_schedule import KimiK3LayerSchedule
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat, allocate_mla_kvpe_cache
@@ -123,11 +121,11 @@ _PLACEMENTS = [
     ),
     pytest.param(
         MESH_4X4,
-        (MESH_4X4, SP_AXIS_4X4, TP_AXIS_4X4, CHUNK_4X4),
+        (MESH_4X4, SP_AXIS, TP_AXIS, CHUNK_4X4),
         STAGES_4X4,
         [3] * 8,  # MLA layers 3, 7, 11 of each block; 87, 91 and the last layer, 92, on the 9-layer tail
         marks=pytest.mark.requires_mesh_topology(mesh_shape=MESH_4X4, topology="mesh-4x4"),
-        id=f"4x4-sp{SP_AXIS_4X4}",
+        id="4x4",
     ),
 ]
 

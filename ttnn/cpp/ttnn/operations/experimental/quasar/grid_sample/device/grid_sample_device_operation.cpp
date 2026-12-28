@@ -100,6 +100,13 @@ void GridSampleOperation::validate_on_program_cache_miss(
             grid_tensor.dtype() == DataType::BFLOAT16 || grid_tensor.dtype() == DataType::FLOAT32,
             "Grid tensor must be BFLOAT16 or FLOAT32");
     }
+    // Quasar's packer converts a 16-bit Dest only to 16-bit, FP8 or MX formats, so a FLOAT32 output needs a
+    // 32-bit Dest.
+    TT_FATAL(
+        !(operation_attributes.mode == "bilinear" && input_tensor.device()->arch() == tt::ARCH::QUASAR &&
+          input_tensor.dtype() == DataType::FLOAT32 &&
+          !ttnn::get_fp32_dest_acc_en(operation_attributes.compute_kernel_config)),
+        "Bilinear grid_sample with a FLOAT32 input on Quasar needs fp32_dest_acc_en=True in compute_kernel_config");
 
     // Layout validation
     TT_FATAL(input_tensor.layout() == Layout::ROW_MAJOR, "Input tensor must be ROW_MAJOR layout");
@@ -314,12 +321,13 @@ ttnn::Tensor grid_sample(
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config) {
     using OperationType = GridSampleOperation;
+    const tt::ARCH arch = input_tensor.device()->arch();
     const auto resolved_compute_kernel_config = ttnn::init_device_compute_kernel_config(
-        input_tensor.device()->arch(),
+        arch,
         compute_kernel_config,
         /*default_fidelity=*/tt::tt_metal::MathFidelity::HiFi4,
         /*default_approx_mode=*/false,
-        /*default_fp32_acc=*/false,
+        /*default_fp32_acc=*/arch == tt::ARCH::QUASAR && input_tensor.dtype() == DataType::FLOAT32,
         /*default_l1_acc=*/false);
     return ttnn::device_operation::launch<OperationType>(
         OperationType::operation_attributes_t{

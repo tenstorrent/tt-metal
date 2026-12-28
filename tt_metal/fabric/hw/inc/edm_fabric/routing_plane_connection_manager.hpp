@@ -40,7 +40,7 @@ public:
         BUILD_AND_OPEN_CONNECTION_START_ONLY,
     };
 
-#if defined(FABRIC_2D)
+#if defined(FABRIC_2D) || defined(FABRIC_ALL_TO_ALL)
     uint16_t my_mesh_id;
     uint16_t my_chip_id;
 #endif
@@ -48,7 +48,7 @@ public:
     struct ConnectionSlot {
         Sender sender;
         uint8_t tag;
-#ifdef FABRIC_2D
+#if defined(FABRIC_2D) || defined(FABRIC_ALL_TO_ALL)
         uint16_t dst_dev_id;
         uint16_t dst_mesh_id;
 #endif
@@ -74,7 +74,7 @@ public:
         mgr.num_active_ = num_connections_to_build;
         mgr.finish_open<build_mode, WORKER_HANDSHAKE_NOC>();
 
-#if defined(FABRIC_2D)
+#if defined(FABRIC_2D) || defined(FABRIC_ALL_TO_ALL)
         mgr.my_chip_id = get_arg_val<uint32_t>(arg_idx++);
         mgr.my_mesh_id = get_arg_val<uint32_t>(arg_idx++);
         for (uint32_t i = 0; i < num_connections_to_build; i++) {
@@ -100,20 +100,31 @@ public:
         for (uint32_t i = 0; i < token.num_targets(); ++i) {
             const uint32_t target_word = fabric_connection_binding::target_rta_word(token, i);
             auto& conn = mgr.slots_[mgr.num_active_++];
+#if defined(ARCH_QUASAR) && defined(IP_VARIANT_HORIZON)
+            conn.tag = static_cast<uint8_t>(i);
+            conn.dst_dev_id = static_cast<uint16_t>(get_arg_val<uint32_t>(target_word));
+            conn.dst_mesh_id = static_cast<uint16_t>(get_arg_val<uint32_t>(target_word + 1));
+#else
             conn.tag = get_router_direction(get_arg_val<uint32_t>(target_word));
             std::size_t arg_idx = target_word;
             conn.sender =
                 tt::tt_fabric::WorkerToFabricEdmSender::build_from_args<ProgrammableCoreType::TENSIX>(arg_idx);
             start_open<build_mode, WORKER_HANDSHAKE_NOC>(conn.sender);
-#if defined(FABRIC_2D)
+#if defined(FABRIC_2D) || defined(FABRIC_ALL_TO_ALL)
             conn.dst_dev_id = static_cast<uint16_t>(get_arg_val<uint32_t>(target_word + 3));
             conn.dst_mesh_id = static_cast<uint16_t>(get_arg_val<uint32_t>(target_word + 4));
+#endif
 #endif
         }
         mgr.finish_open<build_mode, WORKER_HANDSHAKE_NOC>();
 
-#if defined(FABRIC_2D)
+#if defined(FABRIC_2D) || defined(FABRIC_ALL_TO_ALL)
+#if defined(ARCH_QUASAR) && defined(IP_VARIANT_HORIZON)
+        const auto* routing_table =
+            reinterpret_cast<tt_l1_ptr fabric_flat_address_routing_l1_info_t*>(ROUTING_TABLE_BASE);
+#else
         const auto* routing_table = reinterpret_cast<tt_l1_ptr routing_l1_info_t*>(ROUTING_TABLE_BASE);
+#endif
         mgr.my_chip_id = routing_table->my_device_id;
         mgr.my_mesh_id = routing_table->my_mesh_id;
 #endif

@@ -23,9 +23,6 @@ from models.demos.deepseek_v3_d_p.tests.kda.utils import (
     median_device_us,
     pack_complement,
 )
-from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal
-from models.demos.deepseek_v3_d_p.tests.measure.determinism import check_determinism
-from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
 from models.demos.deepseek_v3_d_p.tt.kda.config import kimi_k3_program_config
 from models.demos.deepseek_v3_d_p.tt.kda.recurrence import _sp_links
 from models.demos.deepseek_v3_d_p.tt.kda.relay_chunk_scan import (
@@ -34,6 +31,9 @@ from models.demos.deepseek_v3_d_p.tt.kda.relay_chunk_scan import (
     SlabEntry,
     reset_persistent_semaphores,
 )
+from tt_py_test_utils_common.measure.accuracy import assert_accurate, assert_equal
+from tt_py_test_utils_common.measure.determinism import check_determinism
+from tt_py_test_utils_common.measure.trace import TracedStep
 from tt_py_test_utils_common.realtime_profiler_utils import require_realtime_profiler
 
 pytestmark = run_for_blackhole()
@@ -47,7 +47,7 @@ _PROGRAM_CONFIG = kimi_k3_program_config(active_seq_len_local=_ROWS, tp_ccl_topo
 _MATH_FIDELITY = _PROGRAM_CONFIG.affine_prefix_math_fidelity
 
 
-# SP takes mesh axis 0, except on a 4x4 stage, whose SP ring is its X-wrapped axis 1 (run_4x4_stage_tests.sh).
+# SP takes mesh axis 0.
 _MESH = pytest.mark.parametrize(
     "mesh_device,device_params",
     [
@@ -69,7 +69,7 @@ _MESH = pytest.mark.parametrize(
 
 
 def _sp_axis(mesh_device) -> int:
-    return 1 if tuple(mesh_device.shape) == (4, 4) else 0
+    return 0
 
 
 def _sp_tp(mesh_device) -> tuple[int, int]:
@@ -613,11 +613,11 @@ def _perf_case(shape: tuple[int, int], topology: str, case_id: str, reference_us
 
 
 # Device-time references in us, with K3's payload and its output gate, two-sided (faster fails too: re-centre it):
-# Galaxy on TorusXY and a 4x4 stage on its X ring. LoudBox and QuietBox (TorusY) report until a CI run gives their
+# Galaxy on TorusXY and a 4x4 stage (SP on its axis-0 line; the X ring is TP's). LoudBox and QuietBox (TorusY) report until a CI run gives their
 # references.
 _PERF_CASES = [
     _perf_case((8, 4), "mesh-8x4", "SP8xTP4", 203.0, 0.05),
-    _perf_case((4, 4), "mesh-4x4", "galaxy4x4-SP4xTP4", 193.0, 0.05),
+    _perf_case((4, 4), "mesh-4x4", "galaxy4x4-SP4xTP4", 201.8, 0.05),
     _perf_case((8, 1), "ring", "loudbox-SP8xTP1-ring", None, 0.05),
     _perf_case((4, 1), "ring", "quietbox-SP4xTP1-ring", None, 0.05),
 ]

@@ -30,6 +30,9 @@ from models.demos.gemma4.tt.sdpa_pair_split import (
     group_mask,
     group_split_enabled,
     group_split_parts,
+    k_from_v_enabled,
+    k_from_v_q_scale,
+    k_from_v_tiles,
     log_once,
     pair_heads,
     pair_o_proj_weight,
@@ -77,6 +80,10 @@ class AttentionWeights:
     # ``pair_selector``.
     group: "AttentionWeights" = None
     group_mask: ttnn.Tensor = None
+    # GEMMA4_SDPA_K_FROM_V (pair / group view of a K=V-tied global layer): the K tiles the decode attention reads from
+    # the K cache, and the [1, 1, 1, D] q scale folding w_k into the others (tt/sdpa_pair_split.k_from_v_q_scale).
+    k_tiles: tuple = None
+    k_from_v_q_scale: ttnn.Tensor = None
     split_parts: int = 2
     split_axis: int = 1
 
@@ -388,6 +395,21 @@ def load_attention_weights(
     return weights
 
 
+def k_from_v_q_scale_tensor(k_norm_tile, k_tiles, head_dim, mesh_device):
+    """The pair / group view's q scale for K from V (``pair_split_sdpa`` multiplies q by it): ``w_k`` read back
+    from the layer's k_norm tile (``[1, 1, 1, D]``, replicated: device 0's copy), 1 on ``k_tiles``
+    (``sdpa_pair_split.k_from_v_q_scale``), as a ``[1, 1, 1, D]`` bf16 TILE tensor replicated over the mesh."""
+    w_k = ttnn.to_torch(ttnn.get_device_tensors(k_norm_tile)[0]).float().reshape(-1)[:head_dim]
+    return ttnn.from_torch(
+        k_from_v_q_scale(w_k, k_tiles).reshape(1, 1, 1, head_dim),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=mesh_device,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+
+
 def _load_pair_weights(
     weights,
     mesh_device,
@@ -525,6 +547,19 @@ def _load_pair_weights(
 
     selector = _per_chip_row(pair_selector(tp)) if parts == 2 else None
     mask = _per_chip_row(group_mask(tp, parts)) if 2 < parts < tp else None
+    k_tiles, q_scale = None, None
+    # K from V on the pair view (the 31B Galaxy line) and the group view (the 12B / 26B-A4B Galaxy engines)
+    if weights.is_global and k_from_v_enabled():
+        k_tiles = k_from_v_tiles(head_dim, float(config.partial_rotary_factor))
+        if k_tiles is None:
+            log_once(
+                f"K from V: the rotated dims of partial_rotary_factor {config.partial_rotary_factor} "
+                "are not whole tiles",
+                env,
+            )
+        else:
+            q_scale = k_from_v_q_scale_tensor(weights.k_norm_tile, k_tiles, head_dim, mesh_device)
+            log_once(f"K from V in the global layers' split attention: K tiles {k_tiles} of {head_dim // 32}", env)
     if env == PAIR_SPLIT_ENV:
         log_once(f"pair-split decode attention on the global layers: {group} q heads + 1 KV head per chip")
     else:
@@ -541,4 +576,6 @@ def _load_pair_weights(
         group_mask=mask,
         split_parts=parts,
         split_axis=int(axis),
+        k_tiles=k_tiles,
+        k_from_v_q_scale=q_scale,
     )

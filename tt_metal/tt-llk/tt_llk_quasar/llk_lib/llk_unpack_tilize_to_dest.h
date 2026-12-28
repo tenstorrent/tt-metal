@@ -68,6 +68,9 @@ inline void _llk_unpack_tilize_to_dest_mop_config_(const std::uint32_t buf_desc_
 inline void _llk_unpack_tilize_to_dest_init_(
     const std::uint32_t buf_desc_id, const std::uint32_t full_ct_dim, const std::uint32_t block_ct_dim, const TensorShape& tensor_shape)
 {
+    // The tiny tile strided reduce init leaves these set, clear them so this unpack writes every row.
+    cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_NO_WRITE_RMW, 0);
+    cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_ROW_MASK1_RMW, 0);
     LLK_ASSERT(tensor_shape.total_num_faces() == NUM_FACES && tensor_shape.face_r_dim == FACE_R_DIM, "unpack-tilize to DEST supports 32x32 tiles only");
     LLK_ASSERT(block_ct_dim >= 1 && full_ct_dim % block_ct_dim == 0, "block_ct_dim must divide full_ct_dim");
 
@@ -88,15 +91,12 @@ inline void _llk_unpack_tilize_to_dest_init_(
 /**
  * @brief Sets the L1 offset of the current row of tiles: the Z counter walks tiles across a row, not between rows.
  *
- * Drains UNPACK0 first, since the previous row's UNPACR_TILIZE may still be reading this CFG word.
- *
  * @param tensor_shape: Tile shape
  * @param l1_base_idx: Offset of the current row of tiles, in tile-width rows of the L1 buffer
  * @note Call once per row of tiles, before the @ref _llk_unpack_tilize_to_dest_ calls that tilize that row.
  */
 inline void _llk_unpack_tilize_to_dest_set_src_offset_(const TensorShape& tensor_shape, const std::uint32_t l1_base_idx)
 {
-    _llk_stall_cfg_on_<p_stall::UNPACK0>();
     cfg_rmw(THCON_UNPACKER0_REG0_TILIZE_SRC_ADDR_OFFSET_RMW, l1_base_idx * tensor_shape.num_faces_c_dim);
 }
 

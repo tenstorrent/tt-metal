@@ -41,7 +41,7 @@ from models.demos.deepseek_v3_d_p.tests.long_context_accuracy.kimi_k3_1.golden i
     layer_weights,
 )
 
-K31_PLACEMENT = next(p for p in k31_stage.PLACEMENT if p.id == "4x4-sp1")
+K31_PLACEMENT = next(p for p in k31_stage.PLACEMENT if p.id == "4x4")
 K31_CHUNK = k31_stage.CHUNK_4X4
 
 
@@ -136,7 +136,8 @@ DSA_GOLDEN_NAMES = GoldenNames(
 
 # Per-window maxima of the gated metrics (metric tier 1), per context length (rows; each a multiple of the 2560-row
 # chunk, so none ends in a zero-padded chunk). Approved by the owner 2026-11-27 (epic m06n): 1.25x the worst
-# window measured on main's production DSA (4x4-sp1), rounded up at two significant figures. Measured worst windows:
+# window measured on main's production DSA (4x4, then with SP on mesh axis 1), rounded up at two significant
+# figures. Measured worst windows:
 #   5k:   sel_nrmse_median 0.00518, attn_nrmse 0.0280, attn_rms_err 5.68e-4 (one window, 49 scored rows)
 #   128k: sel_nrmse_median 0.0299,  attn_nrmse 0.0476, attn_rms_err 9.69e-4 (rows [98304, 114688) / [114688, 128000))
 #   1M:   sel_nrmse_median 0.0299,  attn_nrmse 0.0461, attn_rms_err 1.20e-3 (rows [98304, ...), [114688, ...),

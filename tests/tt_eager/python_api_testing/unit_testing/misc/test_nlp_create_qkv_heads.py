@@ -198,8 +198,6 @@ def run_nlp_create_qkv_heads_test(
 
     if dtype == ttnn.bfloat8_b:
         pcc = 0.99
-    elif dtype == ttnn.float32:  # conversion from fp32 to tf32 will decrease pcc
-        pcc = 0.9999999
     else:
         pcc = 1.0
 
@@ -278,6 +276,35 @@ def test_nlp_create_qkv_heads_test(
             out_mem_config,
             device,
         )
+
+
+@pytest.mark.parametrize(
+    "batch, seq_len, num_q_heads, num_kv_heads, head_dim",
+    (
+        (1, 32, 8, 2, 64),
+        (2, 64, 4, 4, 32),
+        (1, 96, 16, 1, 64),
+    ),
+)
+def test_nlp_create_qkv_heads_fp32_transpose_k_exact(batch, seq_len, num_q_heads, num_kv_heads, head_dim, device):
+    """Splitting heads and transposing K only move values, so float32 must come back bit-exact."""
+    torch.manual_seed(1234)
+    x = torch.randn(batch, 1, seq_len, (num_q_heads + 2 * num_kv_heads) * head_dim)
+    tx = ttnn.from_torch(x, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+    q, k, v = ttnn.experimental.nlp_create_qkv_heads(
+        tx, num_heads=num_q_heads, num_kv_heads=num_kv_heads, transpose_k_heads=True
+    )
+
+    ref_q, ref_k, ref_v = torch.split(
+        x, [num_q_heads * head_dim, num_kv_heads * head_dim, num_kv_heads * head_dim], dim=-1
+    )
+    ref_q = ref_q.reshape(batch, seq_len, num_q_heads, head_dim).permute(0, 2, 1, 3)
+    ref_k = ref_k.reshape(batch, seq_len, num_kv_heads, head_dim).permute(0, 2, 3, 1)
+    ref_v = ref_v.reshape(batch, seq_len, num_kv_heads, head_dim).permute(0, 2, 1, 3)
+
+    assert torch.equal(ttnn.to_torch(q), ref_q)
+    assert torch.equal(ttnn.to_torch(k), ref_k)
+    assert torch.equal(ttnn.to_torch(v), ref_v)
 
 
 @pytest.mark.parametrize(
@@ -370,11 +397,33 @@ def run_sharded_nlp_create_qkv_heads_test(
     read_from_input_tensor_kv,
     dtype,
     device,
+    core_x=0,
+    core_y=0,
+    in_grid_cols=None,
 ):
     torch.manual_seed(1234)
     compute_grid_size = device.compute_with_storage_grid_size()
     num_cores = num_kv_heads
-    shard_grid = ttnn.num_cores_to_corerangeset(num_cores, compute_grid_size, True)
+    if core_x == 0 and core_y == 0 and in_grid_cols is None:
+        shard_grid = ttnn.num_cores_to_corerangeset(num_cores, compute_grid_size, True)
+    else:
+        # A rectangle at (core_x, core_y), one row unless in_grid_cols narrows it. The remote-read
+        # tables must follow this grid, not the output grid.
+        cols = num_cores if in_grid_cols is None else in_grid_cols
+        assert num_cores % cols == 0
+        rows = num_cores // cols
+        if core_y + rows > compute_grid_size.y or core_x + cols > compute_grid_size.x:
+            pytest.skip(
+                f"Grid {compute_grid_size.x}x{compute_grid_size.y} cannot hold {cols}x{rows} cores at ({core_x}, {core_y})"
+            )
+        shard_grid = ttnn.CoreRangeSet(
+            {
+                ttnn.CoreRange(
+                    ttnn.CoreCoord(core_x, core_y),
+                    ttnn.CoreCoord(core_x + cols - 1, core_y + rows - 1),
+                ),
+            }
+        )
     q_shape = [seq_len, 1, batch, num_cores, num_q_heads // num_cores * head_dim]
     kv_shape = [seq_len, 1, batch, num_cores, num_kv_heads // num_cores * head_dim]
     Q = torch.randn(q_shape)
@@ -523,6 +572,49 @@ def test_sharded_nlp_create_qkv_heads_with_program_cache(device):
         tt_dummy_tensor = ttnn.Tensor(py_dummy_tensor, dtype).to(ttnn.TILE_LAYOUT).to(device, mem_config)
 
     assert device.num_program_cache_entries() == 2
+
+
+@pytest.mark.parametrize("read_from_input_tensor_kv", (False, True))
+@pytest.mark.parametrize("core_x, core_y", ((1, 0), (0, 1)))
+def test_sharded_nlp_create_qkv_heads_offset_grid(device, read_from_input_tensor_kv, core_x, core_y):
+    """Width-sharded input whose grid does not start at (0, 0)."""
+    run_sharded_nlp_create_qkv_heads_test(
+        32,
+        1,
+        64,
+        16,
+        1,
+        read_from_input_tensor_kv,
+        ttnn.bfloat16,
+        device,
+        core_x=core_x,
+        core_y=core_y,
+    )
+
+
+@pytest.mark.parametrize("read_from_input_tensor_kv", (False, True))
+@pytest.mark.parametrize("core_x, core_y", ((0, 0), (1, 1)))
+def test_sharded_nlp_create_qkv_heads_narrow_multirow_grid(device, read_from_input_tensor_kv, core_x, core_y):
+    """2x2 input grid feeding a 16-core output that is wider than the input.
+
+    The remote-read tables must wrap at the input width (2), not the output width: with the
+    output's width, source shard 2 maps to (2, 0) instead of (0, 1).
+    """
+    if device.compute_with_storage_grid_size().x <= 2:
+        pytest.skip("Output grid is no wider than the input; nothing to distinguish")
+    run_sharded_nlp_create_qkv_heads_test(
+        32,
+        1,
+        64,
+        16,
+        4,
+        read_from_input_tensor_kv,
+        ttnn.bfloat16,
+        device,
+        core_x=core_x,
+        core_y=core_y,
+        in_grid_cols=2,
+    )
 
 
 """

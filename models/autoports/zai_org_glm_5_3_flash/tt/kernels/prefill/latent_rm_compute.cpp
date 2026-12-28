@@ -2,8 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Stage 16 GLM53_PF_LAT_BOUND: untilize the visible local blocks' tile rows (TPR tiles wide) into ROW_MAJOR rows. The
-// block count comes from the reader through CB_META (read_tile_value: one value on all three compute threads).
+// Stage 16 latents_rm_bounded: untilize this core's blocks' tile rows (TPR tiles wide) into ROW_MAJOR rows. The block
+// count comes from the reader through CB_META (read_tile_value: one value on all three compute threads).
 // Compile-time: TPR, TROWS.
 #include <cstdint>
 

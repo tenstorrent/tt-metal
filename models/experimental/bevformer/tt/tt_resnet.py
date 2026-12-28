@@ -998,7 +998,7 @@ class TTResNet:
         """The stem conv ``conv`` with its weights ``conv_pth`` on one camera, ReLU fused: it reads
         convert_to_hwc's output as ``stem_hwc_memory_config`` lays it out, its channels padded."""
         stem_conv = _for_cameras(conv, 1)
-        stem_conv["in_channels"] = cls.stem_hwc_channels(stem_conv.in_channels)
+        stem_conv["in_channels"] = cls.stem_hwc_channels(device, stem_conv.in_channels)
         return TTConv2D(
             stem_conv,
             conv_pth,
@@ -1020,7 +1020,7 @@ class TTResNet:
         """The per_camera stem conv: ``stem_conv``'s, ReLU fused, on one camera's padded HWC pixels
         in DRAM, TILE, in the height slices conv2d chooses."""
         stem_conv = _for_cameras(conv, 1)
-        stem_conv["in_channels"] = cls.stem_hwc_channels(stem_conv.in_channels)
+        stem_conv["in_channels"] = cls.stem_hwc_channels(device, stem_conv.in_channels)
         return TTConv2D(
             stem_conv,
             conv_pth,
@@ -1071,10 +1071,10 @@ class TTResNet:
         return TTBottleneck.dram_convs(layer["dram_activation"], layer["dram_input"] and j == 0)
 
     @staticmethod
-    def stem_hwc_channels(channels):
+    def stem_hwc_channels(device, channels):
         """The images' ``channels`` as convert_to_hwc pads each bfloat16 pixel's: to the L1
         alignment. The stem conv's weights are zero-padded to as many (``create_resnet_parameters``)."""
-        per_row = ttnn.get_l1_alignment() // 2
+        per_row = ttnn.get_l1_alignment(device) // 2
         return math.ceil(channels / per_row) * per_row
 
     @staticmethod
@@ -1109,7 +1109,7 @@ class TTResNet:
             ttnn.BufferType.L1,
             ttnn.ShardSpec(
                 ttnn.num_cores_to_corerangeset(cores, grid, True),
-                (rows // cores, cls.stem_hwc_channels(conv.in_channels)),
+                (rows // cores, cls.stem_hwc_channels(device, conv.in_channels)),
                 ttnn.ShardOrientation.ROW_MAJOR,
             ),
         )
@@ -1153,7 +1153,11 @@ class TTResNet:
         ttnn.deallocate(interleaved)
         transposed = ttnn.transpose(x, 2, 3)
         ttnn.deallocate(x)
-        hwc = ttnn.pad(transposed, [(0, 0), (0, 0), (0, 0), (0, self.stem_hwc_channels(channels) - channels)], 0.0)
+        hwc = ttnn.pad(
+            transposed,
+            [(0, 0), (0, 0), (0, 0), (0, self.stem_hwc_channels(transposed.device(), channels) - channels)],
+            0.0,
+        )
         ttnn.deallocate(transposed)
         y, height, width = self.conv1(hwc)
         ttnn.deallocate(hwc)

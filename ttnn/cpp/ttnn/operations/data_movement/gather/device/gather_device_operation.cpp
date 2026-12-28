@@ -152,8 +152,6 @@ void GatherDeviceOperation::validate_on_program_cache_miss(
         "Operation requires input to be on Device. Input storage type: {}",
         tensor_args.input_index_tensor.storage_type());
 
-    TT_FATAL(attributes.sparse_grad == false, "Sparse gradient is not supported yet.");
-
     if (tensor_args.input_tensor.layout() == Layout::ROW_MAJOR) {
         const auto& device = *tensor_args.input_tensor.device();
         auto check_shard_row = [&device](const TensorSpec& spec, uint32_t element_size, const char* role) {
@@ -198,6 +196,7 @@ GatherDeviceOperation::spec_return_value_t GatherDeviceOperation::compute_output
         std::optional<ShardSpec> derived;
         if (index.is_sharded() && index.memory_config().shard_spec().has_value() &&
             index.memory_config().memory_layout() == output_mem_config.memory_layout() &&
+            index.memory_config().buffer_type() == output_mem_config.buffer_type() &&
             index.logical_shape().rank() == output_shape.rank()) {
             auto adjusted = ttnn::operations::data_movement::transpose::adjust_shard_spec_to_shape(
                 *index.memory_config().shard_spec(), index.logical_shape(), output_shape);
@@ -218,7 +217,11 @@ GatherDeviceOperation::spec_return_value_t GatherDeviceOperation::compute_output
                 orientation_hint = index.shard_spec()->orientation;
             }
             derived = ttnn::operations::data_movement::transpose::generate_transpose_shard_spec(
-                tensor_args.input_tensor, output_shape, output_mem_config.memory_layout(), orientation_hint);
+                tensor_args.input_tensor,
+                output_shape,
+                output_mem_config.memory_layout(),
+                output_mem_config.buffer_type(),
+                orientation_hint);
         }
         output_mem_config = MemoryConfig(output_mem_config.memory_layout(), output_mem_config.buffer_type(), derived);
     }
@@ -253,12 +256,11 @@ Tensor gather(
     const Tensor& input_tensor,
     const int8_t dim,
     const Tensor& input_index_tensor,
-    const bool sparse_grad,
     const MemoryConfig& output_memory_config,
     const std::optional<Tensor>& output_tensors,
     const std::optional<CoreRangeSet>& sub_core_grids) {
     return ttnn::device_operation::launch<GatherDeviceOperation>(
-        GatherParams{dim, sparse_grad, output_memory_config, sub_core_grids},
+        GatherParams{dim, output_memory_config, sub_core_grids},
         GatherInputs{input_tensor, input_index_tensor, output_tensors});
 }
 

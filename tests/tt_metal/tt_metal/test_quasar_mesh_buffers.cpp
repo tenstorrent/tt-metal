@@ -64,7 +64,7 @@ std::shared_ptr<distributed::MeshBuffer> make_sharded_l1_mesh_buffer(
 }  // namespace
 
 TEST_F(QuasarMeshDeviceSingleCardFixture, MeshBufferWriteReadDRAM) {
-    distributed::MeshCommandQueue& cq = devices_[0]->mesh_command_queue();
+    distributed::MeshCommandQueue& cq = devices_[0]->mesh_command_queue(0);
     std::shared_ptr<distributed::MeshBuffer> buf = make_interleaved_mesh_buffer(BufferType::DRAM, devices_[0].get());
 
     std::vector<uint32_t> src(num_elems);
@@ -80,7 +80,7 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, MeshBufferWriteReadDRAM) {
 }
 
 TEST_F(QuasarMeshDeviceSingleCardFixture, MeshBufferMultipleWriteReadRoundsDRAM) {
-    distributed::MeshCommandQueue& cq = devices_[0]->mesh_command_queue();
+    distributed::MeshCommandQueue& cq = devices_[0]->mesh_command_queue(0);
     std::shared_ptr<distributed::MeshBuffer> buf = make_interleaved_mesh_buffer(BufferType::DRAM, devices_[0].get());
 
     for (uint32_t round = 0; round < 10; round++) {
@@ -97,7 +97,7 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, MeshBufferMultipleWriteReadRoundsDRAM)
 }
 
 TEST_F(QuasarMeshDeviceSingleCardFixture, MeshBufferWriteReadL1) {
-    distributed::MeshCommandQueue& cq = devices_[0]->mesh_command_queue();
+    distributed::MeshCommandQueue& cq = devices_[0]->mesh_command_queue(0);
     std::shared_ptr<distributed::MeshBuffer> buf = make_interleaved_mesh_buffer(BufferType::L1, devices_[0].get());
 
     std::vector<uint32_t> src(num_elems);
@@ -113,7 +113,7 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, MeshBufferWriteReadL1) {
 }
 
 TEST_F(QuasarMeshDeviceSingleCardFixture, MeshBufferMultipleWriteReadRoundsL1) {
-    distributed::MeshCommandQueue& cq = devices_[0]->mesh_command_queue();
+    distributed::MeshCommandQueue& cq = devices_[0]->mesh_command_queue(0);
     std::shared_ptr<distributed::MeshBuffer> buf = make_interleaved_mesh_buffer(BufferType::L1, devices_[0].get());
 
     for (uint32_t round = 0; round < 10; round++) {
@@ -161,7 +161,7 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, MeshBufferHeightShardedL1) {
     std::vector<uint32_t> src(num_nodes * 32 * 32);
     std::iota(src.begin(), src.end(), 0x5a5a0000u);
 
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
     distributed::EnqueueWriteMeshBuffer(cq, buffer, src);
     std::vector<uint32_t> dst;
     distributed::EnqueueReadMeshBuffer(cq, dst, buffer, /*blocking=*/true);
@@ -181,7 +181,7 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, MeshBufferWidthShardedL1) {
     std::vector<uint32_t> src(num_nodes * 32 * 32);
     std::iota(src.begin(), src.end(), 0x5a5a0000u);
 
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
     distributed::EnqueueWriteMeshBuffer(cq, buffer, src);
     std::vector<uint32_t> dst;
     distributed::EnqueueReadMeshBuffer(cq, dst, buffer, /*blocking=*/true);

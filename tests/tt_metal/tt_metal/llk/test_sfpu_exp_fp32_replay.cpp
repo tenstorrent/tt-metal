@@ -38,14 +38,15 @@
 // A/B test of the fp32-accurate exp_tile on Blackhole: the recorded replay form (default build) against the sfpi
 // form (DISABLE_SFPLOADMACRO), bit for bit, over fp32 inputs that cover every exponent with both signs (zeros,
 // subnormals, infinities and NaNs included), the Juffa breakpoints with their ulp neighbours and the rounding ties
-// of round(a / ln2), unscaled and with a runtime input scale (scale_en). The sfpi form is also held against the host:
-// within 2e-6 relative on [-87, 88], +Inf above the overflow threshold, +0 below the underflow threshold and for
+// of round(a / ln2), unscaled and with a runtime input scale (scale_en): an fp16b one (ScaleDType::Bf16) and an
+// fp32 one, not exact in fp16b (ScaleDType::Fp32). The sfpi form is also held against the host:
+// within kFp32ExpRelTol on [-87, 88], +Inf above the overflow threshold, +0 below the underflow threshold and for
 // -Inf, NaN for NaN.
 //
 // One core runs reader_unary -> eltwise_sfpu (exp_tile_init(); exp_tile(0);) -> writer_unary with Float32 CBs; the
 // input takes the unpack-to-dest path so every input bit pattern reaches DST unchanged.
 //
-// TensixSfpuExpFp32MatmulAfterExp runs matmul -> exp -> matmul under one matmul_init: the replayed exp must leave
+// TensixSfpuExp*MatmulAfterExp run matmul -> exp -> matmul under one matmul_init: the replayed exp must leave
 // the FPU's replay slots, where matmul keeps its recorded MVMUL sequence, intact.
 
 namespace tt::tt_metal {
@@ -60,9 +61,34 @@ constexpr uint32_t kCbTiles = 2;
 constexpr uint32_t kDramBankId = 0;  // single-bank DRAM buffers, as reader_unary and writer_unary address them
 constexpr size_t kMaxReportedMismatches = 8;
 constexpr uint32_t kPerCoreBlockDim = 1;  // eltwise_sfpu compile arg 1: tiles per block
-// Runtime input scales of the scale_en cases, as fp16b: 1.5 and -0.5.
-constexpr uint16_t kScalePos = 0x3FC0;
-constexpr uint16_t kScaleNeg = 0xBF00;
+
+// A runtime input scale (scale_en): an fp16b one (ScaleDType::Bf16) or an fp32 one (ScaleDType::Fp32).
+struct ExpScale {
+    uint32_t bits;  // fp16b for ScaleDType::Bf16, fp32 for ScaleDType::Fp32
+    bool fp32;
+
+    float value() const { return std::bit_cast<float>(fp32 ? bits : bits << 16); }
+    std::string name() const { return fp32 ? fmt::format("fp32 0x{:08x}", bits) : fmt::format("fp16b 0x{:04x}", bits); }
+    // The init and the call, as an SFPU_OP_CHAIN_0 define.
+    std::string chain() const {
+        return fp32 ? fmt::format(
+                          "exp_tile_init(); exp_tile<false, true, InputClamping::ClampToNegative, 8, DST_ACCUM_MODE, "
+                          "ScaleDType::Fp32>(0, VectorMode::RC, 0x{:08x}u);",
+                          bits)
+                    : fmt::format("exp_tile_init(); exp_tile<false, true>(0, VectorMode::RC, 0x{:04x});", bits);
+    }
+};
+
+// fp16b scales (ScaleDType::Bf16): 1.5 and -0.5.
+constexpr ExpScale kScalePos{0x3FC0, false};
+constexpr ExpScale kScaleNeg{0xBF00, false};
+// fp32 scales (ScaleDType::Fp32), neither exact in fp16b: 1/sqrt(128) (an attention scale) and -log2(e).
+constexpr ExpScale kScaleFp32Pos{0x3DB504F3, true};
+constexpr ExpScale kScaleFp32Neg{0xBFB8AA3B, true};
+// Relative bounds on exp against the host. The fp32 body is the accurate exp, within 2e-6 on [-87, 88]. The bf16
+// body's exp_21f polynomial plus the rounding to bf16 is within 1 %, the bound test_sfpu_compute.cpp holds it to.
+constexpr double kFp32ExpRelTol = 2e-6;
+constexpr double kBf16ExpRelTol = 1e-2;
 
 constexpr float kLn2 = std::numbers::ln2_v<float>;
 constexpr float kExpOverflow = 88.72283905f;     // ln(FLT_MAX)
@@ -145,14 +171,14 @@ std::vector<uint32_t> make_stimulus(uint32_t seed) {
     return v;
 }
 
-// exp_tile over the input on one core, unscaled or with scale_en and the given fp16b scale; plain_path builds the
+// exp_tile over the input on one core, unscaled or with scale_en and the given scale; plain_path builds the
 // kernel with DISABLE_SFPLOADMACRO.
 std::vector<uint32_t> run_exp(
     const std::shared_ptr<distributed::MeshDevice>& mesh_device,
     const std::vector<uint32_t>& input,
     bool plain_path,
-    std::optional<uint16_t> scale = std::nullopt) {
-    auto& cq = mesh_device->mesh_command_queue();
+    std::optional<ExpScale> scale = std::nullopt) {
+    auto& cq = mesh_device->mesh_command_queue(0);
     const auto zero_coord = distributed::MeshCoordinate(0, 0);
     const auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
     distributed::MeshWorkload workload;
@@ -193,9 +219,7 @@ std::vector<uint32_t> run_exp(
         core,
         DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
 
-    const std::string chain =
-        scale ? fmt::format("exp_tile_init(); exp_tile<false, true>(0, VectorMode::RC, 0x{:04x});", *scale)
-              : std::string("exp_tile_init(); exp_tile(0);");
+    const std::string chain = scale ? scale->chain() : std::string("exp_tile_init(); exp_tile(0);");
     std::map<std::string, std::string> defines = {{"SFPU_OP_EXP_INCLUDE", "1"}, {"SFPU_OP_CHAIN_0", chain}};
     if (plain_path) {
         defines["DISABLE_SFPLOADMACRO"] = "1";
@@ -228,12 +252,12 @@ std::vector<uint32_t> run_exp(
 }
 
 // The sfpi form against the host, per the kernel's documented contract; with a scale the kernel's input is the
-// fp32 product of the value and the fp16b scale.
+// fp32 product of the value and the scale.
 size_t count_host_mismatches(
     const std::vector<uint32_t>& input,
     const std::vector<uint32_t>& output,
-    std::optional<uint16_t> scale = std::nullopt) {
-    const float s = scale ? std::bit_cast<float>(static_cast<uint32_t>(*scale) << 16) : 1.0f;
+    std::optional<ExpScale> scale = std::nullopt) {
+    const float s = scale ? scale->value() : 1.0f;
     size_t mismatches = 0;
     for (size_t i = 0; i < input.size(); ++i) {
         const float x = std::bit_cast<float>(input[i]) * s;
@@ -247,7 +271,7 @@ size_t count_host_mismatches(
             ok = output[i] == 0u;
         } else if (x >= -87.0f && x <= 88.0f) {
             const double ref = std::exp(static_cast<double>(x));
-            ok = std::fabs(static_cast<double>(y) - ref) <= 2e-6 * ref;
+            ok = std::fabs(static_cast<double>(y) - ref) <= kFp32ExpRelTol * ref;
         }
         if (!ok) {
             if (mismatches < kMaxReportedMismatches) {
@@ -265,7 +289,7 @@ namespace unit_tests::compute::sfpu::exp_fp32_replay {
 
 // Replay against sfpi, bit for bit, and sfpi against the host.
 void check_replay_against_sfpi(
-    const std::shared_ptr<distributed::MeshDevice>& mesh_device, std::optional<uint16_t> scale) {
+    const std::shared_ptr<distributed::MeshDevice>& mesh_device, std::optional<ExpScale> scale) {
     const auto input = make_stimulus(/*seed=*/20261001);
     const auto plain = run_exp(mesh_device, input, /*plain_path=*/true, scale);
     const auto replay = run_exp(mesh_device, input, /*plain_path=*/false, scale);
@@ -292,19 +316,23 @@ void check_replay_against_sfpi(
         tt::LogTest,
         "exp fp32 A/B over {} values, scale {}: {} mismatches",
         input.size(),
-        scale ? fmt::format("0x{:04x}", *scale) : std::string("none"),
+        scale ? scale->name() : std::string("none"),
         ab_mismatches);
     EXPECT_EQ(ab_mismatches, 0u);
     EXPECT_EQ(count_host_mismatches(input, plain, scale), 0u);
 }
 
-// matmul_exp_matmul.cpp on one core; returns its two output tiles.
+// matmul_exp_matmul.cpp on one core; returns its two output tiles. With a scale, the exp between the products is
+// exp_tile<false, true> with an fp16b (ScaleDType::Bf16) or an fp32 (ScaleDType::Fp32) scale. The CBs stay
+// Float32 in either DEST mode; the inputs are exact in bf16.
 std::vector<uint32_t> run_matmul_exp_matmul(
     const std::shared_ptr<distributed::MeshDevice>& mesh_device,
     const std::vector<uint32_t>& a,
     const std::vector<uint32_t>& b,
-    bool exp_between) {
-    auto& cq = mesh_device->mesh_command_queue();
+    bool exp_between,
+    bool fp32_dest_acc_en,
+    std::optional<ExpScale> scale) {
+    auto& cq = mesh_device->mesh_command_queue(0);
     const auto zero_coord = distributed::MeshCoordinate(0, 0);
     const auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
     distributed::MeshWorkload workload;
@@ -343,6 +371,13 @@ std::vector<uint32_t> run_matmul_exp_matmul(
     std::map<std::string, std::string> defines;
     if (exp_between) {
         defines["EXP_BETWEEN"] = "1";
+        if (scale) {
+            defines["EXP_SCALE"] =
+                scale->fp32 ? fmt::format("0x{:08x}u", scale->bits) : fmt::format("0x{:04x}", scale->bits);
+            if (scale->fp32) {
+                defines["EXP_SCALE_FP32"] = "1";
+            }
+        }
     }
     CreateKernel(
         program_,
@@ -350,7 +385,7 @@ std::vector<uint32_t> run_matmul_exp_matmul(
         core,
         ComputeConfig{
             .math_fidelity = MathFidelity::HiFi4,
-            .fp32_dest_acc_en = true,
+            .fp32_dest_acc_en = fp32_dest_acc_en,
             .math_approx_mode = false,
             .defines = defines});
 
@@ -383,7 +418,7 @@ TEST_F(LLKBlackholeSingleCardFixture, TensixSfpuExpFp32ReplayBitExact) {
     if (MetalContext::instance().rtoptions().get_disable_sfploadmacro()) {
         GTEST_SKIP() << "TT_METAL_DISABLE_SFPLOADMACRO builds both forms as sfpi; the A/B comparison would be vacuous";
     }
-    check_replay_against_sfpi(this->devices_.at(0), std::nullopt);
+    check_replay_against_sfpi(this->devices_.at(0), /*scale=*/std::nullopt);
 }
 
 TEST_F(LLKBlackholeSingleCardFixture, TensixSfpuExpFp32ReplayBitExactScaled) {
@@ -395,9 +430,25 @@ TEST_F(LLKBlackholeSingleCardFixture, TensixSfpuExpFp32ReplayBitExactScaled) {
     check_replay_against_sfpi(this->devices_.at(0), kScaleNeg);
 }
 
-TEST_F(LLKBlackholeSingleCardFixture, TensixSfpuExpFp32MatmulAfterExp) {
+// ScaleDType::Fp32: the scale is an fp32 register operand, reloaded before every replay, not an fp16b immediate.
+TEST_F(LLKBlackholeSingleCardFixture, TensixSfpuExpFp32ReplayBitExactScaledFp32) {
     using namespace unit_tests::compute::sfpu::exp_fp32_replay;
-    // Entries k / 8 with k in [-2, 2]: every product and every 32-term sum is exact in fp32, at any fidelity.
+    if (MetalContext::instance().rtoptions().get_disable_sfploadmacro()) {
+        GTEST_SKIP() << "TT_METAL_DISABLE_SFPLOADMACRO builds both forms as sfpi; the A/B comparison would be vacuous";
+    }
+    check_replay_against_sfpi(this->devices_.at(0), kScaleFp32Pos);
+    check_replay_against_sfpi(this->devices_.at(0), kScaleFp32Neg);
+}
+
+namespace unit_tests::compute::sfpu::exp_fp32_replay {
+
+// matmul -> exp -> matmul under one matmul_init, against the same run without the exp. The second product must be
+// bit-identical to the first; the exp'd first tile is held against the host within exp_rel_tol of exp(scale * p).
+void check_matmul_after_exp(
+    const std::shared_ptr<distributed::MeshDevice>& mesh_device,
+    bool fp32_dest_acc_en,
+    std::optional<ExpScale> scale,
+    double exp_rel_tol) {
     std::mt19937 rng(20261021);
     std::uniform_int_distribution<int> k(-2, 2);
     std::vector<uint32_t> a(kTileHW);
@@ -407,11 +458,12 @@ TEST_F(LLKBlackholeSingleCardFixture, TensixSfpuExpFp32MatmulAfterExp) {
             w = std::bit_cast<uint32_t>(static_cast<float>(k(rng)) / 8.0f);
         }
     }
-    const auto reference = run_matmul_exp_matmul(this->devices_.at(0), a, b, /*exp_between=*/false);
-    const auto with_exp = run_matmul_exp_matmul(this->devices_.at(0), a, b, /*exp_between=*/true);
+    const auto reference = run_matmul_exp_matmul(mesh_device, a, b, /*exp_between=*/false, fp32_dest_acc_en, scale);
+    const auto with_exp = run_matmul_exp_matmul(mesh_device, a, b, /*exp_between=*/true, fp32_dest_acc_en, scale);
     ASSERT_EQ(reference.size(), 2 * kTileHW);
     ASSERT_EQ(with_exp.size(), 2 * kTileHW);
 
+    const double s = scale ? static_cast<double>(scale->value()) : 1.0;
     size_t nonzero = 0;
     size_t product_mismatches = 0;
     size_t exp_mismatches = 0;
@@ -430,20 +482,58 @@ TEST_F(LLKBlackholeSingleCardFixture, TensixSfpuExpFp32MatmulAfterExp) {
             }
             ++product_mismatches;
         }
-        const double e = std::exp(static_cast<double>(p));
-        if (std::fabs(static_cast<double>(std::bit_cast<float>(with_exp[i])) - e) > 2e-6 * e) {
+        const double e = std::exp(s * static_cast<double>(p));
+        if (std::fabs(static_cast<double>(std::bit_cast<float>(with_exp[i])) - e) > exp_rel_tol * e) {
             ++exp_mismatches;
         }
     }
     log_info(
         tt::LogTest,
-        "matmul -> exp -> matmul: {} product mismatches, {} exp mismatches ({} nonzero products)",
+        "matmul -> exp -> matmul ({} DEST, scale {}): {} product mismatches, {} exp mismatches ({} nonzero products)",
+        fp32_dest_acc_en ? "fp32" : "bf16",
+        scale ? scale->name() : std::string("none"),
         product_mismatches,
         exp_mismatches,
         nonzero);
     EXPECT_GT(nonzero, kTileHW / 2);
     EXPECT_EQ(product_mismatches, 0u);
     EXPECT_EQ(exp_mismatches, 0u);
+}
+
+}  // namespace unit_tests::compute::sfpu::exp_fp32_replay
+
+TEST_F(LLKBlackholeSingleCardFixture, TensixSfpuExpFp32MatmulAfterExp) {
+    using namespace unit_tests::compute::sfpu::exp_fp32_replay;
+    check_matmul_after_exp(
+        this->devices_.at(0), /*fp32_dest_acc_en=*/true, /*scale=*/std::nullopt, /*exp_rel_tol=*/kFp32ExpRelTol);
+}
+
+// bf16 DEST: the unscaled bf16 body is 16 words and fills the SFPU's replay slots exactly.
+TEST_F(LLKBlackholeSingleCardFixture, TensixSfpuExpBf16MatmulAfterExp) {
+    using namespace unit_tests::compute::sfpu::exp_fp32_replay;
+    check_matmul_after_exp(
+        this->devices_.at(0), /*fp32_dest_acc_en=*/false, /*scale=*/std::nullopt, /*exp_rel_tol=*/kBf16ExpRelTol);
+}
+
+// bf16 DEST with an input scale: the body is 17 words, one more than the SFPU's replay slots.
+TEST_F(LLKBlackholeSingleCardFixture, TensixSfpuExpBf16ScaledMatmulAfterExp) {
+    using namespace unit_tests::compute::sfpu::exp_fp32_replay;
+    check_matmul_after_exp(
+        this->devices_.at(0), /*fp32_dest_acc_en=*/false, /*scale=*/kScalePos, /*exp_rel_tol=*/kBf16ExpRelTol);
+}
+
+// ScaleDType::Fp32: the fp32 DEST head is 16 words, all of the SFPU's replay slots, and the bf16 DEST body
+// is 17 words, as for exp_tile with a scale.
+TEST_F(LLKBlackholeSingleCardFixture, TensixSfpuExpFp32ScaledFp32MatmulAfterExp) {
+    using namespace unit_tests::compute::sfpu::exp_fp32_replay;
+    check_matmul_after_exp(
+        this->devices_.at(0), /*fp32_dest_acc_en=*/true, /*scale=*/kScaleFp32Pos, /*exp_rel_tol=*/kFp32ExpRelTol);
+}
+
+TEST_F(LLKBlackholeSingleCardFixture, TensixSfpuExpBf16ScaledFp32MatmulAfterExp) {
+    using namespace unit_tests::compute::sfpu::exp_fp32_replay;
+    check_matmul_after_exp(
+        this->devices_.at(0), /*fp32_dest_acc_en=*/false, /*scale=*/kScaleFp32Pos, /*exp_rel_tol=*/kBf16ExpRelTol);
 }
 
 }  // namespace tt::tt_metal

@@ -36,8 +36,20 @@ using vector_cache_aligned = std::vector<T, ttsl::aligned_allocator<T, CACHE_LIN
 class JitBuildSettings;
 
 // Root of the tt-metal cache: TT_METAL_CACHE as captured by `rtoptions` if set, else
-// ~/.cache/tt-metal-cache/, else /tmp/tt-metal-cache/.
+// get_default_root_path().
 std::string get_cache_root(const llrt::RunTimeOptions& rtoptions);
+
+// $XDG_CACHE_HOME/tt-metal-cache/, else $HOME/.cache/tt-metal-cache/, else the same under
+// the passwd entry's home directory if it is ours and not shared, else get_per_user_tmp_cache_root().
+std::string get_default_root_path();
+
+// True if `dir` can hold the cache as a passwd home: a directory we own, can write and
+// traverse, and that isn't group/world-writable (service accounts often have homes like / or /tmp).
+bool is_private_home_dir(const std::string& dir);
+
+// ${TMPDIR:-/tmp}/tt-metal-cache-<uid>/, created 0700 (TMPDIR only if it is an absolute,
+// existing directory). Throws if it isn't a directory owned by the user with mode 0700.
+std::string get_per_user_tmp_cache_root();
 
 struct JitBuiltStateConfig {
     HalProgrammableCoreType core_type{};
@@ -77,6 +89,8 @@ public:
         return out_firmware_root_;
     }  // Path to the firmware directory for this device
     uint64_t get_build_key() const { return build_key_; }
+    // The "-DNAME[=VALUE] " flags every kernel build gets (debug tools, profiler, device defines).
+    const std::string& get_defines() const { return defines_; }
 
     // Where firmware binaries are loaded/linked from. Defaults to out_firmware_root_.
     // May differ when binaries are provided from an external source.
@@ -116,6 +130,7 @@ protected:
     const JitBuildEnv& env_;
 
     bool is_fw_;
+    bool is_xip_{};
     bool process_defines_at_compile_{};
     bool firmware_is_kernel_object_{};
 
@@ -169,6 +184,7 @@ protected:
     bool need_link(const std::string& out_dir) const;
     void link(const std::string& out_dir, const JitBuildSettings* settings, const std::string& link_objs) const;
     void weaken(const std::string& out_dir) const;
+    void xipify(const std::string& out_dir) const;
     void extract_zone_src_locations(const std::string& out_dir) const;
 
 public:
@@ -208,6 +224,11 @@ public:
     void write_reuse_cache(std::string_view kernel_name) const;
     const std::string& get_weakened_firmware_name() const { return weakened_firmware_name_; }
     bool get_firmware_is_kernel_object() const { return firmware_is_kernel_object_; }
+    bool is_xip() const { return is_xip_; }
+
+    // Produce <elf_path>.xip.elf from <elf_path> via temp file + atomic rename.
+    // Used at build time (local and remote JIT) so loads never write to the cache.
+    static void write_xip_elf(const std::string& elf_path);
 };
 
 // Extracts a slice of builds from JitBuildStates

@@ -2,11 +2,11 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Stage 16 GLM53_PF_LAT_BOUND writer: the untilized tile rows (32 rows x ROW_BYTES each) -> the ROW_MAJOR key store
-// [1, 1, T_local, 512] (page = row), local row lb * BLOCK_ROWS + tr * 32 + k; rows past the visible count are not
-// written (sparse_sdpa_stats reads only selected ids, all < the visible local rows). The same device word as the
-// reader. Compile-time: ROW_BYTES, TROWS, BPU, BLOCK_ROWS, TPR. Runtime: out, bound, core i, NB, NC (the reader's
-// strided blocks).
+// Stage 16 latents_rm_bounded writer: the untilized tile rows (32 rows x ROW_BYTES each) -> the ROW_MAJOR key store
+// [1, 1, NB x BLOCK_ROWS, 512] (page = row), row lb * BLOCK_ROWS + tr * 32 + k; rows past the word's blocks are not
+// written (GLM53_PF_LAT_BOUND: the attention reads only selected ids, all below the visible rows; GLM53_PF_LAT_FUSED:
+// the word covers every block). The same device word as the reader. Compile-time: ROW_BYTES, TROWS, BPU, BLOCK_ROWS,
+// TPR. Runtime: out, bound, core i, NB, NC (the reader's strided blocks).
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"

@@ -33,7 +33,7 @@ tests pin that down device against device, so they need the TTNN weight cache bu
 Depth: 4 layers hold every Kimi-K3 layer kind: 0 KDA + dense FFN, 1-2 KDA + MoE, 3 MLA + MoE.
 
 Meshes: galaxy 8x4 at 5,120-token chunks; the packed and traced tests also run on a 4x4 stage (Kimi-K3's serving
-stage: SP on mesh axis 1) at 2,560, 640 rows per chip either way.
+stage: SP on mesh axis 0) at 2,560, 640 rows per chip either way.
 
 What packing may change: only rounding in AttnRes. With the plain residual stream (PlainResidualStream, the
 bisection arm) a packed forward is bit-exact against one chunk per forward at every layer, KDA carry and KV slab,
@@ -58,13 +58,8 @@ import ttnn
 from models.common.utility_functions import is_blackhole
 from models.demos.common.prefill.chunk_layout import pack_forward_tokens, rotated_chunk_positions
 from models.demos.common.prefill.prefill_chunk import INVALID_SLOT, PrefillChunk, validate_chunks
-from models.demos.common.prefill.runners.runner_utils import stage_sp_axis
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config
-from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
-    SKIP_8X4_SP_AXIS_1,
-    torus_x_device_params,
-    torus_xy_device_params,
-)
+from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_x_device_params, torus_xy_device_params
 from models.demos.deepseek_v3_d_p.tests.kda.utils import read_slab_layer
 from models.demos.deepseek_v3_d_p.tests.kimi_k3.golden import resolve_checkpoint
 from models.demos.deepseek_v3_d_p.tests.kimi_k3.kda_slabs import attach_kda_states
@@ -124,12 +119,11 @@ MESH_PARAMS = [
             torus_xy_device_params(l1_small_size=TEST_L1_SMALL_SIZE, trace_region_size=K3_TRACE_REGION_SIZE),
         ),
         2,
-        marks=[pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"), SKIP_8X4_SP_AXIS_1],
+        marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
         id="torus-xy-8x4",
     ),
 ]
-# Kimi-K3's serving stage, one 4x4 tray half: SP=4 on the axis-1 ring, TP=4 on axis 0 (unless the SP-axis knob swaps
-# them), at its 2,560-token chunk (640
+# Kimi-K3's serving stage, one 4x4 tray half: SP=4 on axis 0, TP=4 on the axis-1 ring, at its 2,560-token chunk (640
 # rows per chip, as 5,120 is on 8x4). Needs the Galaxy narrowed to one tray half (TT_VISIBLE_DEVICES and the 4x4
 # descriptor); unnarrowed, requires_mesh_topology skips it.
 MESH_PARAMS_4X4 = [
@@ -141,19 +135,15 @@ MESH_PARAMS_4X4 = [
         ),
         1,
         marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-        id=f"torus-x-4x4-sp{stage_sp_axis((4, 4))}",
+        id="torus-x-4x4",
     ),
 ]
 CHUNK_TOKENS_PER_CHIP = 640
 
 
 def _placement(mesh_device):
-    """``(sp_axis, tp_axis, chunk)`` of this mesh: SP on axis 0 at 5,120 tokens on 8x4, on axis 1 at 2,560 on a 4x4
-    stage; the SP-axis knob (runner_utils.stage_sp_axis) can move a 4x4 stage's SP to axis 0."""
-    shape = tuple(mesh_device.shape)
-    sp_axis = stage_sp_axis(shape)
-    assert shape == (4, 4) or sp_axis == SP_AXIS, "SP on axis 1 of the 8x4 stage is not supported yet"
-    return sp_axis, 1 - sp_axis, CHUNK_TOKENS_PER_CHIP * shape[sp_axis]
+    """``(sp_axis, tp_axis, chunk)`` of this mesh: SP on axis 0, at 5,120 tokens on 8x4 and 2,560 on a 4x4 stage."""
+    return SP_AXIS, TP_AXIS, CHUNK_TOKENS_PER_CHIP * tuple(mesh_device.shape)[SP_AXIS]
 
 
 def _common(fn=None, *, meshes=MESH_PARAMS):
@@ -177,7 +167,7 @@ def _common(fn=None, *, meshes=MESH_PARAMS):
 def _cache_path(mesh_device, weight_cache_path, num_layers=NUM_LAYERS):
     sp, tp = tuple(mesh_device.shape)
     path = weight_cache_path / f"{sp}x{tp}"
-    if (sp, tp) == (4, 4):  # the 4x4 stage's tensorbins, TP on axis 0, where its chunked-prefill tests keep them
+    if (sp, tp) == (4, 4):  # the 4x4 stage's tensorbins, TP on axis 1, where its chunked-prefill tests keep them
         path = cache_root(Path(resolve_checkpoint()), (sp, tp), _placement(mesh_device)[1])
     assert TtKimiK3Transformer.check_cache_complete(
         path,
@@ -708,7 +698,9 @@ def test_k3_packed_pad_rows_skip_the_moe(
 
 
 @_common(meshes=MESH_PARAMS + MESH_PARAMS_4X4)
-def test_k3_packed_traced_matches_eager(variant, config_only, mesh_device, device_params, num_links, weight_cache_path):
+def test_k3_packed_traced_matches_eager(
+    variant, config_only, mesh_device, device_params, num_links, weight_cache_path, monkeypatch
+):
     """Traced packed forwards (slots 0..3) must leave the same KDA carries and KV as the eager packed forward of the
     same chunks on the same model (slots 4..7)."""
     assert_gate_mode_matches_adapter(variant, GATE_MODE)
@@ -765,9 +757,23 @@ def test_k3_packed_traced_matches_eager(variant, config_only, mesh_device, devic
             num_slots=num_slots,
         ),
     )
+    # Check only this model's calls. A reused mesh can also hold single-chunk RMSNorm resources.
+    ccl = model.layers[0].attn_norm.tt_ccl
+    get_resources = ccl.get_fused_rmsnorm_resources
+    resources_by_rows = {}
+
+    def track_resources(x, *args, **kwargs):
+        pair = get_resources(x, *args, **kwargs)
+        resources_by_rows.setdefault(x.shape[2], set()).add(id(pair))
+        return pair
+
+    monkeypatch.setattr(ccl, "get_fused_rmsnorm_resources", track_resources)
     try:
         runtime.compile(caches)
         runtime.capture_trace(caches)
+        assert runtime.capture_new_programs == {1: 0, 2: 0}
+        partial = resources_by_rows[CHUNK_TOKENS_PER_CHIP]
+        assert len(partial) == 2 and partial == resources_by_rows[2 * CHUNK_TOKENS_PER_CHIP]
         ids = _token_ids(config, num_users, max(lengths))
 
         def forward_input(chunks, user_of):

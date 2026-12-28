@@ -17,6 +17,7 @@
 // every header the included phase kernels use, at global scope first (an API header first seen inside a phase
 // namespace would put its definitions into that namespace)
 #include "api/compute/common.h"
+#include "api/debug/kernel_profiler.hpp"
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/cb_api.h"

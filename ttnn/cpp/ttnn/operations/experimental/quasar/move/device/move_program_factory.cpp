@@ -6,7 +6,7 @@
 
 #include <algorithm>
 #include <tt-metalium/utils/work_split.hpp>
-#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/utils/math.hpp>
 
@@ -38,10 +38,10 @@ const m2::TensorParamName OUTPUT{"output"};
 }  // namespace
 
 uint32_t MoveProgramFactory::staging_entry_size(
-    uint32_t page_size, uint32_t input_alignment, uint32_t output_alignment) {
+    uint32_t page_size, uint32_t l1_alignment, uint32_t input_alignment, uint32_t output_alignment) {
     // Each staging entry is the target of a src read and the source of a dst write, so keep the stricter of the
     // src/dst alignments (64 B for DRAM on Blackhole), not just the L1 alignment.
-    return tt::align(page_size, std::max({tt::tt_metal::hal::get_l1_alignment(), input_alignment, output_alignment}));
+    return tt::align(page_size, std::max({l1_alignment, input_alignment, output_alignment}));
 }
 
 std::optional<std::pair<uint64_t, uint64_t>> MoveProgramFactory::staging_range_over_input(const Tensor& input) {
@@ -57,6 +57,7 @@ std::optional<std::pair<uint64_t, uint64_t>> MoveProgramFactory::staging_range_o
     const uint32_t dram_alignment = allocator.get_alignment(tt::tt_metal::BufferType::DRAM);
     const uint32_t entry_size = staging_entry_size(
         input.mesh_buffer().page_size(),
+        tt::tt_metal::experimental::get_device_properties(*input.device()).node_local_mem_alignment(),
         input.buffer()->alignment(),
         std::max(allocator.get_alignment(tt::tt_metal::BufferType::L1), dram_alignment));
     const uint64_t staging_start =
@@ -107,8 +108,11 @@ ttnn::device_operation::ProgramArtifacts MoveProgramFactory::create_program_arti
         [num_cores, all_cores, core_group_1, core_group_2, num_pages_per_core_group_1, num_pages_per_core_group_2] =
             tt::tt_metal::split_work_to_cores(grid, num_pages);
 
-    const uint32_t aligned_page_size =
-        staging_entry_size(page_size, input.buffer()->alignment(), output.buffer()->alignment());
+    const uint32_t aligned_page_size = staging_entry_size(
+        page_size,
+        tt::tt_metal::experimental::get_device_properties(*device).node_local_mem_alignment(),
+        input.buffer()->alignment(),
+        output.buffer()->alignment());
 
     //
     // -------- Build the ProgramSpec --------

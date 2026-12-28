@@ -39,7 +39,10 @@ def reference_and_parameters(device, reference_model, parameters_by_grid):
     if on_reduced_grid not in parameters_by_grid:
         cameras = 1 if on_reduced_grid else NUM_CAMS
         parameters_by_grid[on_reduced_grid] = create_resnet_parameters(
-            reference_model, torch.zeros(cameras, 3, IMAGE_HEIGHT, IMAGE_WIDTH), tt_resnet_kwargs(on_reduced_grid)
+            reference_model,
+            torch.zeros(cameras, 3, IMAGE_HEIGHT, IMAGE_WIDTH),
+            device,
+            tt_resnet_kwargs(on_reduced_grid),
         )
     return reference_model, parameters_by_grid[on_reduced_grid]
 
@@ -179,7 +182,7 @@ def test_stem_conv_ignores_hwc_padding(device, reset_seeds, reference_and_parame
     stem = TTResNet.stem_conv(
         conv, parameters["res_model"].conv1, device, stem_kwargs["weights_dtype"], stem_kwargs["stem_act_block_h"]
     )
-    channels = TTResNet.stem_hwc_channels(conv.in_channels)
+    channels = TTResNet.stem_hwc_channels(device, conv.in_channels)
     pixels = torch.randn(1, 1, IMAGE_HEIGHT * IMAGE_WIDTH, conv.in_channels)
 
     def run(padding):

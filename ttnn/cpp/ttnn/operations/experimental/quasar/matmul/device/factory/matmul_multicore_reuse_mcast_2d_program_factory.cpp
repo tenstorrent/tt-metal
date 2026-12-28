@@ -1423,7 +1423,7 @@ namespace reuse_mcast_optimized_helpers {
                     if (fused_op_signaler->is_all_gather()) {
                         fused_op_signaler->push_matmul_fused_op_rt_args(mm_in1_sender_writer_args, true);
                     } else if (fused_op_signaler->is_reduce_scatter()) {
-                        fused_op_signaler->push_matmul_fused_op_rt_args(mm_in1_sender_writer_args, in0_idx, in1_idx);
+                        fused_op_signaler->push_matmul_fused_op_rt_args(mm_in1_sender_writer_args, core);
                     } else {
                         TT_FATAL(false, "Fused operation must be either all_gather or reduce_scatter.");
                     }
@@ -1516,7 +1516,7 @@ namespace reuse_mcast_optimized_helpers {
                 }
 
                 if (fuse_op && fused_op_signaler->is_reduce_scatter()) {
-                    fused_op_signaler->push_matmul_fused_op_rt_args(mm_in1_receiver_writer_args, in0_idx, in1_idx);
+                    fused_op_signaler->push_matmul_fused_op_rt_args(mm_in1_receiver_writer_args, core);
                 }
 
                 {
@@ -2833,7 +2833,7 @@ create_program_mcast_in0_in1(
                     if (fused_op_signaler->is_all_gather()) {
                         fused_op_signaler->push_matmul_fused_op_rt_args(mm_in1_sender_writer_args, true);
                     } else if (fused_op_signaler->is_reduce_scatter()) {
-                        fused_op_signaler->push_matmul_fused_op_rt_args(mm_in1_sender_writer_args, in0_idx, in1_idx);
+                        fused_op_signaler->push_matmul_fused_op_rt_args(mm_in1_sender_writer_args, core);
                     } else {
                         TT_FATAL(false, "Fused operation must be either all_gather or reduce_scatter.");
                     }
@@ -2985,7 +2985,7 @@ create_program_mcast_in0_in1(
                 }
 
                 if (fuse_op && fused_op_signaler->is_reduce_scatter()) {
-                    fused_op_signaler->push_matmul_fused_op_rt_args(mm_in1_receiver_writer_args, in0_idx, in1_idx);
+                    fused_op_signaler->push_matmul_fused_op_rt_args(mm_in1_receiver_writer_args, core);
                 }
 
                 // left half
@@ -3733,10 +3733,10 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_in1_artifacts(
     }
     // Sparsity scratch DFBs are a single-kernel DMA-landing self-loop (PRODUCER+CONSUMER on one DM
     // kernel), which the Metal 2.0 DM-kernel self-loop validator rejects. These non-sparse mcast
-    // factories never enable sparsity (batchB is hardcoded 0; the sparse path is a separate factory),
+    // factories never enable sparsity (batchB is hardcoded 0; sparse matmul runs through ttnn.sparse_matmul),
     // so the sparsity DFBs/bindings, the sparsity TensorParameter — and the kernels' SPARSITY-gated
-    // cb_sparsity / tensor::sparsity usage — are simply absent here. When the sparse matmul is ported
-    // to Metal 2.0, flip sparsity_enabled, define SPARSITY on the sender kernels, declare a sparsity
+    // cb_sparsity / tensor::sparsity usage — are simply absent here. To enable sparsity here, flip
+    // sparsity_enabled, define SPARSITY on the sender kernels, declare a sparsity
     // TensorParameter bound to the real sparsity tensor (never an alias of an io tensor: the mesh
     // adapter resolves each binding to its own tensor slot), and replace the self-loop with a
     // scratchpad/LocalTensorAccessor.

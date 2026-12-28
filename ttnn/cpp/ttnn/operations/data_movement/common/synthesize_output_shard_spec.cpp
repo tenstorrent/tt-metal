@@ -9,6 +9,7 @@
 
 #include <tt_stl/assert.hpp>
 #include <tt-metalium/memory/buffer/buffer_distribution_spec.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/utils/work_split.hpp>
@@ -35,6 +36,11 @@ ShardOrientation resolve_orientation(const SynthesizeOutputShardSpecOpts& opts) 
 }
 
 }  // namespace
+
+CoreCoord shard_synthesis_grid(const tt::tt_metal::IDevice* device, tt::tt_metal::BufferType buffer_type) {
+    return buffer_type == tt::tt_metal::BufferType::DRAM ? device->dram_grid_size()
+                                                         : device->compute_with_storage_grid_size();
+}
 
 ShardSpec synthesize_output_shard_spec(
     const CoreCoord& compute_grid_size,

@@ -58,6 +58,9 @@ void IndexFillOperation::validate_on_program_cache_miss(
     TT_FATAL(index.is_allocated(), "Index fill: Index tensor must be allocated in buffer on device");
     TT_FATAL(index.logical_shape().rank() == 1, "Index fill: Index tensor must be 1D");
     TT_FATAL(
+        index.layout() == Layout::ROW_MAJOR,
+        "Index fill: Index tensor must be ROW_MAJOR (ttnn.index_fill untilizes a TILE index)");
+    TT_FATAL(
         index.dtype() == DataType::UINT32,
         "Index fill: Index tensor must have UINT32 dtype; got {}",
         index.dtype());

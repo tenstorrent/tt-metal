@@ -56,6 +56,30 @@ class TeamValidationTests(unittest.TestCase):
             self.assertFalse(problems)
             self.assertEqual(dict(buckets), {("infra", "pr_gate", "wh_n150"): {"sample.yaml": 1}})
 
+    def test_deprecated_leg_is_not_charged(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            (Path(temp_dir) / "sample.yaml").write_text(
+                yaml.safe_dump(
+                    [
+                        {
+                            "name": "sample test",
+                            "team": "models",
+                            "budget_type": "unit",
+                            "skus": {
+                                "wh_n150": {"timeout": 5, "tier": "deprecated"},
+                                "bh_p150": {"timeout": 7, "tier": 3},
+                            },
+                        }
+                    ]
+                )
+            )
+            problems = []
+
+            buckets = verify_time_budget.collect(temp_dir, {}, problems)
+
+            self.assertFalse(problems)
+            self.assertEqual(dict(buckets), {("models", "unit", "bh_p150"): {"sample.yaml": 7}})
+
 
 if __name__ == "__main__":
     unittest.main()

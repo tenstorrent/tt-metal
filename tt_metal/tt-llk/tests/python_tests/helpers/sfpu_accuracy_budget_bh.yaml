@@ -287,19 +287,19 @@ Erf:
 - {input: Float32, output: Float32, approx: 'Yes', dest: 'No', domains: [{low: -.inf, high: .inf, ulp: 65536}]}
 - {input: Float32, output: Float32, approx: 'Yes', dest: 'Yes', domains: [{low: -.inf, high: .inf, ulp: 118679}]}
 Erfc:
-- {input: Float16, output: Float16, dest: 'Yes', near_zero_atol: 9.846687316894531e-05, domains: [{low: -.inf, high: .inf, ulp: 11}]}
-- {input: Float16, output: Float16_b, dest: 'Yes', near_zero_atol: 0.0001010894775390625, domains: [{low: -.inf, high: .inf, ulp: 2}]}
-- {input: Float16, output: Float32, dest: 'Yes', near_zero_atol: 9.858267731033266e-05, domains: [{low: -.inf, high: .inf, ulp: 91132}]}
-- {input: Float16_b, output: Float16, dest: 'Yes', near_zero_atol: 9.846687316894531e-05, domains: [{low: -.inf, high: .inf, ulp: 10}]}
+- {input: Float16, output: Float16, dest: 'Yes', domains: [{low: -.inf, high: .inf, ulp: 1}]}
+- {input: Float16, output: Float16_b, dest: 'Yes', near_zero_atol: 1.5347723092418164e-12, domains: [{low: -.inf, high: .inf, ulp: 1}]}
+- {input: Float16, output: Float32, dest: 'Yes', near_zero_atol: 1.5374598295869735e-12, domains: [{low: -.inf, high: .inf, ulp: 3}]}
+- {input: Float16_b, output: Float16, dest: 'Yes', domains: [{low: -.inf, high: .inf, ulp: 0}]}
 - {input: Float16_b, output: Float16_b, dest: 'No', domains: [{low: -.inf, high: .inf, ulp: 1}]}
-- {input: Float16_b, output: Float16_b, dest: 'Yes', near_zero_atol: 0.0001010894775390625, domains: [{low: -.inf, high: .inf, ulp: 1}]}
+- {input: Float16_b, output: Float16_b, dest: 'Yes', near_zero_atol: 1.5347723092418164e-12, domains: [{low: -.inf, high: .inf, ulp: 0}]}
 - {input: Float16_b, output: Float32, dest: 'No', domains: [{low: -.inf, high: .inf, ulp: 65536}]}
-- {input: Float16_b, output: Float32, dest: 'Yes', near_zero_atol: 9.858267731033266e-05, domains: [{low: -.inf, high: .inf, ulp: 77191}]}
-- {input: Float32, output: Float16, dest: 'Yes', near_zero_atol: 5.2928924560546875e-05, domains: [{low: -.inf, high: .inf, ulp: 9}]}
+- {input: Float16_b, output: Float32, dest: 'Yes', near_zero_atol: 1.5374598295869735e-12, domains: [{low: -.inf, high: .inf, ulp: 3}]}
+- {input: Float32, output: Float16, dest: 'Yes', domains: [{low: -.inf, high: .inf, ulp: 0}]}
 - {input: Float32, output: Float16_b, dest: 'No', domains: [{low: -.inf, high: .inf, ulp: 1}]}
-- {input: Float32, output: Float16_b, dest: 'Yes', near_zero_atol: 5.340576171875e-05, domains: [{low: -.inf, high: .inf, ulp: 1}]}
+- {input: Float32, output: Float16_b, dest: 'Yes', near_zero_atol: 1.5347723092418164e-12, domains: [{low: -.inf, high: .inf, ulp: 0}]}
 - {input: Float32, output: Float32, dest: 'No', domains: [{low: -.inf, high: .inf, ulp: 65536}]}
-- {input: Float32, output: Float32, dest: 'Yes', near_zero_atol: 5.29503304278478e-05, domains: [{low: -.inf, high: .inf, ulp: 74633}]}
+- {input: Float32, output: Float32, dest: 'Yes', near_zero_atol: 1.5374598295869735e-12, domains: [{low: -.inf, high: .inf, ulp: 3}]}
 Erfinv:
 - {input: Float16, output: Float16, dest: 'Yes', near_zero_atol: 0.0004589557647705078, domains: [{low: -.inf, high: -1.0}, {low: -1.0, high: 1.0, ulp: 3}, {low: 1.0, high: .inf}]}
 - {input: Float16, output: Float16_b, dest: 'Yes', near_zero_atol: 0.0004596710205078125, domains: [{low: -.inf, high: -1.0}, {low: -1.0, high: 1.0, ulp: 1}, {low: 1.0, high: .inf}]}
@@ -1250,6 +1250,13 @@ SfpuBinaryRemainder:
 - {input: Float16_b, output: Float32, dest: 'Yes', measured: 0, note: 'bh: max 0 ULP, 5 variants / 131k lanes'}
 - {input: Float32, output: Float16_b, dest: 'Yes', measured: 1, note: 'bh: max 1 ULP, 5 variants / 82k lanes'}
 - {input: Float32, output: Float32, dest: 'Yes', measured: 16, note: 'bh: max 16 ULP, 5 variants / 66k lanes'}
+SfpuClampedSiluGlu:
+- {input: Float16_b, output: Float16_b, dest: 'No', measured: 1, near_zero_atol: 8.745677970117819e-36, note: 'bh: max 1 ULP, 1 variants / 33k lanes; 0 where the logistic factor underflows (floor: the largest such golden)'}
+- {input: Float16_b, output: Float16_b, dest: 'Yes', measured: 0, near_zero_atol: 8.745677970117819e-36, note: 'bh: max 0 ULP, 1 variants / 33k lanes; 0 where the logistic factor underflows (floor: the largest such golden)'}
+- {input: Float16_b, output: Float32, dest: 'No', measured: 65536, near_zero_atol: 8.745677970117819e-36, note: 'bh: max 65536 ULP, 1 variants / 33k lanes; a 16-bit Dest holds the bf16 result; 0 where the logistic factor underflows (floor: the largest such golden)'}
+- {input: Float16_b, output: Float32, dest: 'Yes', measured: 4, near_zero_atol: 8.734557265504937e-36, note: 'bh: max 4 ULP, 1 variants / 33k lanes; 0 where the logistic factor underflows (floor: the largest such golden)'}
+- {input: Float32, output: Float16_b, dest: 'Yes', measured: 1, near_zero_atol: 1.0203290965137456e-35, note: 'bh: max 1 ULP, 1 variants / 16k lanes; 0 where the logistic factor underflows (floor: the largest such golden)'}
+- {input: Float32, output: Float32, dest: 'Yes', measured: 3, near_zero_atol: 1.022244512326972e-35, note: 'bh: max 3 ULP, 1 variants / 16k lanes; 0 where the logistic factor underflows (floor: the largest such golden)'}
 SfpuElwEq:
 - {output: Float16, metric: TOLERANCE, measured: 0, note: 'wh figure, no bh driver reaches this row'}
 - {output: Float16_b, metric: TOLERANCE, measured: 0, note: 'wh figure, no bh driver reaches this row'}
@@ -1412,8 +1419,12 @@ SfpuElwmul:
 - {input: Float32, output: Float32, dest: 'Yes', measured: 0, note: 'bh: max 0 ULP, 7 variants / 75k lanes'}
 SfpuElwpow:
 - {output: Float16, metric: TOLERANCE, rtol: 0.15}
-- {output: Float16_b, metric: TOLERANCE, rtol: 0.15}
-- {output: Float32, metric: TOLERANCE, rtol: 0.15}
+- {output: Float16_b, metric: TOLERANCE, rtol: 0.02, note: fallback for a variant without a dest key; the looser of the two dest rows}
+- {output: Float16_b, dest: 'No', metric: TOLERANCE, rtol: 0.02, note: 'bh: 0.0167 measured, 8 variants, ~20% margin; _sfpu_binary_power_21f_'}
+- {output: Float16_b, dest: 'Yes', metric: TOLERANCE, rtol: 0.01, note: 'bh: 0.0042 measured, 9 variants; the bf16 pack of _sfpu_binary_power_f32_'}
+- {output: Float32, metric: TOLERANCE, rtol: 0.02, note: fallback for a variant without a dest key; the looser of the two dest rows}
+- {output: Float32, dest: 'No', metric: TOLERANCE, rtol: 0.02, note: 'bh: 0.0167 measured, 8 variants, ~20% margin; _sfpu_binary_power_21f_'}
+- {output: Float32, dest: 'Yes', metric: TOLERANCE, rtol: 0.001, note: 'bh: 1.2e-07 measured, 9 variants; _sfpu_binary_power_f32_'}
 SfpuElwrsub:
 - {output: Float16, metric: TOLERANCE, measured: 1, note: 'wh figure, no bh driver reaches this row; max 1 ULP fp16-subnormals flushed (140 unflushed), 22 variants'}
 - {output: Float16_b, metric: TOLERANCE, measured: 1, note: 'wh figure, no bh driver reaches this row; max 1 ULP, 28 variants / 836k lanes'}
@@ -1486,6 +1497,18 @@ SfpuMask:
 - {input: Float32, dest: 'No', metric: TOLERANCE, note: 'not measured: every binary driver skips a 32-bit input at dest_acc=No (skip_reason_32bit_input_without_dest_acc), so no run backs this row''s output wildcard'}
 - {input: Float32, output: Float16_b, dest: 'Yes', measured: 0, note: 'bh: max 0 ULP, 1 variants / 2k lanes'}
 - {input: Float32, output: Float32, dest: 'Yes', measured: 0, note: 'bh: max 0 ULP, 1 variants / 2k lanes'}
+SfpuMoeGateSqrtSoftplusAddBias:
+- {input: Float16_b, output: Float16_b, dest: 'Yes', measured: 1, note: 'bh: max 1 ULP, 1 variants / 33k lanes; score and key tiles'}
+- {input: Float16_b, output: Float32, dest: 'Yes', measured: 71217, note: 'bh: max 71217 ULP, 1 variants / 33k lanes; score and key tiles; the worst is the key score + bias cancelling near 0'}
+- {input: Float32, output: Float16_b, dest: 'Yes', measured: 0, note: 'bh: max 0 ULP, 1 variants / 16k lanes; score and key tiles'}
+- {input: Float32, output: Float32, dest: 'Yes', measured: 2509, note: 'bh: max 2509 ULP, 1 variants / 16k lanes; score and key tiles; the worst is the key score + bias cancelling near 0'}
+SfpuSituGlu:
+- {input: Float16_b, output: Float16_b, dest: 'No', measured: 1, near_zero_atol: 9.756603111824986e-37, note: 'bh: max 1 ULP, 1 variants / 33k lanes; 0 where the logistic factor underflows (floor: the largest such golden)'}
+- {input: Float16_b, output: Float16_b, dest: 'Yes', measured: 1, near_zero_atol: 9.756603111824986e-37, note: 'bh: max 1 ULP, 1 variants / 33k lanes; 0 where the logistic factor underflows (floor: the largest such golden)'}
+- {input: Float16_b, output: Float32, dest: 'No', measured: 65536, near_zero_atol: 9.756603111824986e-37, note: 'bh: max 65536 ULP, 1 variants / 33k lanes; a 16-bit Dest holds the bf16 result; 0 where the logistic factor underflows (floor: the largest such golden)'}
+- {input: Float16_b, output: Float32, dest: 'Yes', measured: 53268, near_zero_atol: 9.783666781430062e-37, note: 'bh: max 53268 ULP, 1 variants / 33k lanes; the softcap tanh approximation; 0 where the logistic factor underflows (floor: the largest such golden)'}
+- {input: Float32, output: Float16_b, dest: 'Yes', measured: 1, near_zero_atol: 1.0990872180188388e-36, note: 'bh: max 1 ULP, 1 variants / 16k lanes; 0 where the logistic factor underflows (floor: the largest such golden)'}
+- {input: Float32, output: Float32, dest: 'Yes', measured: 45583, near_zero_atol: 1.0975955189879835e-36, note: 'bh: max 45583 ULP, 1 variants / 16k lanes; the softcap tanh approximation; 0 where the logistic factor underflows (floor: the largest such golden)'}
 SfpuSnakeBeta:
 - {output: Float16_b, metric: TOLERANCE, measured: 1, note: 'wh figure, no bh driver reaches this row; max 1 ULP, 4 variants / 16384 lanes'}
 - {output: Float32, metric: TOLERANCE, measured: 4, note: 'wh figure, no bh driver reaches this row; max 4 ULP, 2 variants / 8192 lanes'}

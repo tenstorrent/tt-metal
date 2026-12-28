@@ -133,10 +133,12 @@ PermuteDeviceOperation::spec_return_value_t PermuteDeviceOperation::compute_outp
         }
         auto output_padded_shape = Shape(std::move(output_padded_vec));
 
-        // Adapt input shard spec only when input/output share the same shard layout.
+        // Adapt input shard spec only when input/output share the same shard layout and buffer type;
+        // a buffer-type change (e.g. L1 → DRAM) falls through to fresh synthesis on the output grid.
         bool derived = false;
         if (input_tensor.is_sharded() && input_tensor.shard_spec().has_value() &&
-            input_tensor.memory_config().memory_layout() == output_mem_config.memory_layout()) {
+            input_tensor.memory_config().memory_layout() == output_mem_config.memory_layout() &&
+            input_tensor.memory_config().buffer_type() == output_mem_config.buffer_type()) {
             const auto& from_shape = input_tensor.padded_shape();
             auto vol_except_last = [](const auto& shape) {
                 return std::accumulate(shape.cbegin(), shape.cend() - 1, uint64_t{1}, std::multiplies<uint64_t>());
@@ -165,7 +167,7 @@ PermuteDeviceOperation::spec_return_value_t PermuteDeviceOperation::compute_outp
         if (!derived) {
             // Generate a fresh shard spec for the permuted shape.
             auto shard_spec = transpose::generate_transpose_shard_spec(
-                input_tensor, output_padded_shape, output_mem_config.memory_layout());
+                input_tensor, output_padded_shape, output_mem_config.memory_layout(), output_mem_config.buffer_type());
             output_mem_config =
                 MemoryConfig(output_mem_config.memory_layout(), output_mem_config.buffer_type(), shard_spec);
         }

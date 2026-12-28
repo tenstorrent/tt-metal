@@ -15,6 +15,8 @@
 
 namespace ttnn::prim::qsr {
 
+using operations::pool::get_aligned_stick_size;
+
 using namespace tt::tt_metal;
 
 ttnn::device_operation::ProgramArtifacts GridSampleNearestProgramFactory::create_program_artifacts(

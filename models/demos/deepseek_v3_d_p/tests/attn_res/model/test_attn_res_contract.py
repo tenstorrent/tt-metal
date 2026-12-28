@@ -52,18 +52,15 @@ from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     torus_x_device_params,
     torus_xy_device_params,
 )
-from models.demos.deepseek_v3_d_p.tests.measure.determinism import (
-    device_mismatch_marker_is_set,
-    fold_mismatches,
-    mismatch_report,
-)
-from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
 from models.demos.deepseek_v3_d_p.tt.attn_res.attn_res import TtAttnRes
+from tt_py_test_utils_common.measure.determinism import device_mismatch_marker_is_set, fold_mismatches, mismatch_report
+from tt_py_test_utils_common.measure.trace import TracedStep
 
-# `attn_res_block_stats` counts its peers' arrivals on a semaphore of the op's own: it is
-# consumed by subtraction, so it is not one to share. It is the only global semaphore the
-# constructor makes.
-BLOCK_STATS_SEMAPHORES = 1
+# The constructor makes two global semaphores: `attn_res_block_stats` counts its peers'
+# arrivals on one of the op's own (consumed by subtraction, so not one to share), and the
+# read's exchange counts its peers' statistics on the other. Peers increment both by
+# address, so neither may be made (and reset) on first use.
+CONSTRUCTOR_SEMAPHORES = 2
 
 # One full 12-layer block of read sites against the widest sealed set the walk reaches, so
 # the batch axis, the site-major permute and every candidate-axis kernel are all live.
@@ -145,7 +142,7 @@ def test_read_repeats_exactly_without_disturbing_its_inputs(mesh_device, device_
     peer writing a buffer this chip is still reading, or a freed memo entry all show up as
     a run that disagrees with the first. The first run's reads stay on device as the
     reference and each later run's mismatch folds into one device marker, read back once at
-    the end, so the chips are free to drift apart (`tests/measure/determinism.py`).
+    the end, so the chips are free to drift apart (`tt_py_test_utils_common/measure/determinism.py`).
 
     Inputs are borrowed by both `inter_block` and `merge`, so they are also compared, on
     device, against copies made up front. The op reaches its operands through slices that
@@ -269,8 +266,8 @@ def test_the_statistics_semaphores_predate_the_first_read(mesh_device, device_pa
     finally:
         monkeypatch.undo()
 
-    assert len(created) == BLOCK_STATS_SEMAPHORES, (
-        "construction has to make the block statistics' arrival semaphore up front, and it is "
-        f"the only one the constructor owns: got {len(created)}"
+    assert len(created) == CONSTRUCTOR_SEMAPHORES, (
+        "construction has to make the block statistics' and the read exchange's arrival "
+        f"semaphores up front, and they are the only ones the constructor owns: got {len(created)}"
     )
     logger.info(f"semaphores at construction: {len(created)}")

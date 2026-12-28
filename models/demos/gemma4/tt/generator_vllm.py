@@ -740,6 +740,7 @@ class Gemma4ForCausalLM(ChunkedPrefillPageTableGuardMixin, HybridAttentionForCau
         # align_num_cached_tokens_to_sdpa applies locally.
         "resumed_prefill_token_alignment": SDPA_CHUNK_ALIGN,
         "supports_sample_on_device": True,
+        "supports_device_grammar": True,
         # prefill_forward_text routes a nonzero start_pos to the chunked SDPA and
         # floors the offset to resumed_prefill_token_alignment, so a prompt split
         # across engine steps needs no new prefill code.
@@ -860,6 +861,7 @@ class Gemma4ForCausalLM(ChunkedPrefillPageTableGuardMixin, HybridAttentionForCau
             self.model_capabilities = {
                 **self.model_capabilities,
                 "supports_sample_on_device": False,
+                "supports_device_grammar": False,
             }
             _tp = getattr(getattr(model0, "mesh_config", None), "tp", "?")
             logger.info(
@@ -5734,6 +5736,8 @@ class Gemma4DFlashContractForCausalLM(Gemma4SpecContractBase, Gemma4DFlashBase):
         # A step this class does not speculate on runs the plain decode; the
         # device sampler keeps that step from pulling [B, vocab] logits to host.
         "supports_sample_on_device": True,
+        # The spec rails do not implement deferred grammar sampling.
+        "supports_device_grammar": False,
         # The TT sampler represents at most 32 candidates. Use host sampling
         # for sampled contract requests that ask for a wider top_k.
         "max_device_top_k": 32,
@@ -7049,6 +7053,8 @@ class Gemma4MTPContractForCausalLM(Gemma4SpecContractBase):
         # A step this class does not speculate on runs the plain decode; the
         # device sampler keeps that step from pulling [B, vocab] logits to host.
         "supports_sample_on_device": True,
+        # The spec rails do not implement deferred grammar sampling.
+        "supports_device_grammar": False,
         # Sampling routes exactly as on the plain class: no ``max_device_top_k``
         # and no ``supports_device_penalties`` pin, so the runner device-samples
         # a penalised or wide-top_k request here as the plain entry does (the

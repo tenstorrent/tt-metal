@@ -69,8 +69,7 @@ def placements():
     """The meshes this suite runs, one `pytest.param` per box: `(mesh_shape, device_params, sp_axis)`.
 
     `sp_axis` is the axis the tokens are split over; the hidden dim goes on the other one,
-    `1 - sp_axis`, which is the only axis the op sends on. Every arm but the 4x4 SP-axis-1
-    one puts SP on axis 0.
+    `1 - sp_axis`, which is the only axis the op sends on. Every arm puts SP on axis 0.
 
     Every test sizes its input as `PER_CHIP_TOKENS * op.sp_factor`, so the SP axis is what
     picks the chunk: 2x4 holds 1280 tokens and 8x4 holds 5120, both at 640 rows per device,
@@ -130,24 +129,24 @@ def placements():
 
 
 def stage_4x4_placements(**extra_device_params):
-    """One 4x4 prefill stage, a single Galaxy tray half: SP=4 on the axis-1 ring, TP=4 on the
-    axis-0 line, so the op's TP collective runs on a line. The `torusxy` row is the single-Galaxy
-    [RING, RING] carve (`SUBTORUS_4X4_ENV`), whose TP axis rings too. Both run only on a Galaxy
+    """One 4x4 prefill stage, a single Galaxy tray half: SP=4 on the axis-0 line, TP=4 on the
+    axis-1 ring, so the op's TP collective runs on a ring. The `torusxy` row is the single-Galaxy
+    [RING, RING] carve (`SUBTORUS_4X4_ENV`), whose SP axis rings too. Both run only on a Galaxy
     narrowed to 16 chips and skip on the unnarrowed 8x4 mesh."""
     return [
         pytest.param(
             (4, 4),
             torus_x_device_params(l1_small_size=L1_SMALL_SIZE, **EXACT_BOX, **extra_device_params),
-            1,
+            0,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torusx-mesh-4x4-sp1",
+            id="torusx-mesh-4x4",
         ),
         pytest.param(
             (4, 4),
             torus_xy_device_params(l1_small_size=L1_SMALL_SIZE, **EXACT_BOX, **extra_device_params),
-            1,
+            0,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torusxy-mesh-4x4-sp1",
+            id="torusxy-mesh-4x4",
         ),
     ]
 

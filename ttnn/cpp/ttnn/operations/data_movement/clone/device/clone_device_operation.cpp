@@ -15,6 +15,11 @@ void CloneOperation::validate_inputs(
     const auto& input = tensor_args.input;
     if (operation_attributes.dtype != input.dtype()) {
         TT_FATAL(input.layout() == Layout::TILE, "Clone: data type conversion is only supported with tile layout");
+        TT_FATAL(
+            is_datacopy_safe_dtype_conversion(input.dtype(), operation_attributes.dtype),
+            "Clone: datacopy cannot convert {} -> {} (reinterprets bits); use ttnn.typecast.",
+            input.dtype(),
+            operation_attributes.dtype);
     }
     TT_FATAL(input.storage_type() == StorageType::DEVICE, "Clone: input must be on device");
     TT_FATAL(input.is_allocated(), "Clone: input must be allocated in buffer on device");
@@ -105,6 +110,12 @@ ttnn::Tensor clone(
     const std::optional<DeviceComputeKernelConfig>& compute_kernel_config,
     const std::optional<CoreRangeSet>& sub_core_grids) {
     using OperationType = ttnn::operations::data_movement::clone::CloneOperation;
+    // device() below runs before the op validates; it is null for host/unallocated storage.
+    TT_FATAL(
+        input.storage_type() == StorageType::DEVICE,
+        "Clone: input must be on device, got storage type: {}",
+        input.storage_type());
+    TT_FATAL(input.is_allocated(), "Clone: input is not allocated");
     return ttnn::device_operation::launch<OperationType>(
         OperationType::operation_attributes_t{
             dtype.value_or(input.dtype()),

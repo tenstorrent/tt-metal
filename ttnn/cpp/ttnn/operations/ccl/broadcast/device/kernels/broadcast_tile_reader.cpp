@@ -4,9 +4,10 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 #include <cstdint>
 #include <utility>
 
@@ -16,10 +17,9 @@ using address_t = uint32_t;
 // COMPILE TIME ARGS
 ///////////////////////////////////////////////////
 
-constexpr uint32_t cb0_id = get_compile_time_arg_val(0);
-constexpr uint32_t packet_size_in_pages = get_compile_time_arg_val(1);
-constexpr uint32_t tensor0_page_size = get_compile_time_arg_val(2);
-constexpr bool is_sender = get_compile_time_arg_val(3);
+constexpr uint32_t packet_size_in_pages = get_arg(args::packet_size_in_pages);
+constexpr uint32_t tensor0_page_size = get_arg(args::tensor0_page_size);
+constexpr bool is_sender = get_arg(args::is_sender);
 
 /*
  * CCL Send will present various operating modes. Although there is only a single send kernel, it may (compile time)
@@ -30,23 +30,20 @@ void kernel_main() {
     // ARGS
     ///////////////////////////////////////////////////
     if (is_sender) {
-        size_t arg_idx = 0;
         // Load the input tensor spec
-        address_t tensor_address0 = get_arg_val<address_t>(arg_idx++);
-        uint32_t tile_id_start = get_arg_val<uint32_t>(arg_idx++);
-        uint32_t tile_id_end = get_arg_val<uint32_t>(arg_idx++);
+        uint32_t tile_id_start = get_arg(args::tile_id_start);
+        uint32_t tile_id_end = get_arg(args::tile_id_end);
 
         // Interleaved and sharded tensors both go through the TensorAccessor.
-        constexpr auto tensor0_args = TensorAccessorArgs<4>();
-        auto tensor0_addrgen = TensorAccessor(tensor0_args, tensor_address0);
+        auto tensor0_addrgen = TensorAccessor(tensor::src);
 
         Noc noc;
-        CircularBuffer cb0(cb0_id);
+        DataflowBuffer dfb0(dfb::in0);
 
         uint32_t tile_id = tile_id_start;
         while (tile_id < tile_id_end) {
-            cb0.reserve_back(packet_size_in_pages);
-            const uint32_t l1_write_addr_base = cb0.get_write_ptr();
+            dfb0.reserve_back(packet_size_in_pages);
+            const uint32_t l1_write_addr_base = dfb0.get_write_ptr();
             uint32_t l1_write_addr = l1_write_addr_base;
 
             uint32_t num_pages_to_read = std::min(tile_id_end - tile_id, packet_size_in_pages);
@@ -58,7 +55,7 @@ void kernel_main() {
             }
 
             noc.async_read_barrier();
-            cb0.push_back(packet_size_in_pages);
+            dfb0.push_back(packet_size_in_pages);
         }
     }
 }

@@ -19,7 +19,7 @@ holds the devices and a second, bare UMD cluster pins 1 GiB of host memory per c
       'models/demos/deepseek_v3_d_p/tests/kimi_k3/test_kda_migration_readback.py::test_published_kda_state_reads_back[blackhole-kimi_k3-torus-xy-8x4-L4]' -vv -s
 
 ``test_published_kda_state_reads_back_4x4`` runs the same check on one 4x4 stage (a Galaxy tray half,
-run_4x4_stage_tests.sh: SP=4 on the axis-1 ring, TP=4 on axis 0, 2560-token chunks) for Kimi-K3 (22 chunks, the
+run_4x4_stage_tests.sh: SP=4 on the axis-0 line, TP=4 on the axis-1 ring, 2560-token chunks) for Kimi-K3 (22 chunks, the
 same 56320 tokens and golden row) and Kimi-K3.1 (3 chunks of its 8192-token prompt; K3.1 has no KDA state golden,
 so only the exact read-back runs). Each reads its weight cache from the adapter's default path.
 """
@@ -39,11 +39,7 @@ from models.common.utility_functions import is_blackhole
 from models.demos.common.prefill.adapter import PrefillRunParams, get_adapter
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_1_config import KimiK31Config
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config
-from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
-    moe_fabric_payload,
-    torus_x_device_params,
-    torus_xy_device_params,
-)
+from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_x_device_params, torus_xy_device_params
 from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import decode_tail
 from models.demos.deepseek_v3_d_p.tests.kda.utils import read_slab_layer
 from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import deallocate_state
@@ -110,7 +106,7 @@ def _carry_as_global(mesh_device, geometry, carry, sp_axis: int = SP_AXIS):
         pytest.param(
             (8, 4),
             torus_xy_device_params(
-                fabric_payload_size=moe_fabric_payload(KimiK3Config),
+                fabric_payload_size=KimiK3Config.FABRIC_PAYLOAD_SIZE,
                 l1_small_size=KimiK3Config.L1_SMALL_SIZE,
                 trace_region_size=256 * 1024 * 1024,
             ),
@@ -255,7 +251,7 @@ def _prefill_publish_and_read_back(
     assert not failed, f"layer states below {PCC_BAR}: {failed}"
 
 
-# One 4x4 stage: SP on the tray half's axis-1 ring, 2560-token chunks (640 tokens per chip, as on 8x4). The KV cache
+# One 4x4 stage: SP on the tray half's axis-0 line, 2560-token chunks (640 tokens per chip, as on 8x4). The KV cache
 # length is a multiple of the chunk, of 8192 and of the 16 TP-deduped stripes' 20480 (synthetic.py).
 CHUNK_4X4 = 2560
 MAX_SEQ_LEN_4X4 = 81920
@@ -274,13 +270,13 @@ _MODELS_4X4 = {
             (4, 4),
             # Each model's own fabric payload and L1_SMALL pool, as its runner opens the mesh.
             torus_x_device_params(
-                fabric_payload_size=moe_fabric_payload(config),
+                fabric_payload_size=config.FABRIC_PAYLOAD_SIZE,
                 l1_small_size=get_adapter(model).l1_small_size,
                 trace_region_size=256 * 1024 * 1024,
             ),
             model,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id=f"4x4-sp1-{model}",
+            id=f"4x4-{model}",
         )
         for model, (config, _) in _MODELS_4X4.items()
     ],
@@ -289,7 +285,7 @@ _MODELS_4X4 = {
 @pytest.mark.skipif(not is_blackhole(), reason="Kimi-K3 requires Blackhole")
 @pytest.mark.timeout(0)
 def test_published_kda_state_reads_back_4x4(mesh_device, device_params, model, num_layers, tmp_path):
-    sp_axis, mesh_shape = 1, (4, 4)
+    sp_axis, mesh_shape = SP_AXIS, (4, 4)
     adapter = get_adapter(model)
     model_cfg, num_chunks = _MODELS_4X4[model]
     weight_cache_path = adapter.weight_cache_path(mesh_shape, sp_axis)

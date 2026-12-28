@@ -5,62 +5,87 @@
 #include "indexer_score_program_factory.hpp"
 
 #include <algorithm>
-#include <array>
-#include <string>
 #include <utility>
 #include <vector>
 
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
-#include <tt-metalium/utils/work_split.hpp>
-#include <tt-logger/tt-logger.hpp>  // log_info: per-program schedule/mcast summary
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
-#include "hostdevcommon/kernel_structs.h"  // tt::CBIndex
+#include <tt-logger/tt-logger.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 #include "ttnn/operations/transformer/sdpa/device/sdpa_subblock_utils.hpp"
-#include "ttnn/operations/ccl/ccl_common.hpp"  // get_linearized_index_from_physical_coord
-#include "kernels/indexer_score_runtime_args.hpp"
+#include "ttnn/operations/ccl/ccl_common.hpp"    // get_linearized_index_from_physical_coord
 #include "indexer_score_host_common.hpp"         // shared causal geometry / device index / persistent-cache args
-#include "kernels/indexer_score_cb.hpp"          // shared host/device CB-index argument layout (CbArg)
 #include "kernels/indexer_score_work_split.hpp"  // shared host/device causal work-split formula
 
 namespace ttnn::operations::experimental::quasar::indexer_score::program {
 
-using tt::tt_metal::CBDescriptor;
-using tt::tt_metal::CBFormatDescriptor;
-using tt::tt_metal::ComputeConfigDescriptor;
-using tt::tt_metal::KernelDescriptor;
-using tt::tt_metal::ProgramDescriptor;
-using tt::tt_metal::ReaderConfigDescriptor;
-using tt::tt_metal::SemaphoreDescriptor;
-using tt::tt_metal::WriterConfigDescriptor;
-
 namespace {
 namespace CMAKE_UNIQUE_NAMESPACE {
 
-// Kernel indices in desc.kernels, pinned to create_descriptor's push_back order (reader, writer, compute).
-// override_runtime_arguments addresses the cached program's common runtime args by these indices.
-constexpr uint32_t kReaderKernelIndex = 0;
-constexpr uint32_t kWriterKernelIndex = 1;
-constexpr uint32_t kComputeKernelIndex = 2;
+using namespace tt::tt_metal;
+
+constexpr const char* kReaderSource =
+    "ttnn/cpp/ttnn/operations/experimental/quasar/indexer_score/device/kernels/reader_indexer_score_metal2.cpp";
+constexpr const char* kWriterSource =
+    "ttnn/cpp/ttnn/operations/experimental/quasar/indexer_score/device/kernels/writer_indexer_score_metal2.cpp";
+constexpr const char* kComputeSource =
+    "ttnn/cpp/ttnn/operations/experimental/quasar/indexer_score/device/kernels/compute_indexer_score_metal2.cpp";
+
+const KernelSpecName READER{"reader"};
+const KernelSpecName WRITER{"writer"};
+const KernelSpecName COMPUTE{"compute"};
+const TensorParamName Q{"q"};
+const TensorParamName K{"k"};
+const TensorParamName W{"w"};  // q placeholder when synthesize_gate
+const TensorParamName OUT{"out"};
 
 // This device's SP-ring index and TP-rank (along seq_shard_axes[1], the 2D SP×TP query sub-shard; 0 when not
-// sub-sharded or single-device), from its mesh coordinate. Single-sourced so create_descriptor and the cache-hit
+// sub-sharded or single-device), from its mesh coordinate. Single-sourced so the cache miss and the cache-hit
 // override derive the same causal geometry.
 struct CoordRanks {
     uint32_t device_index;
     uint32_t tp_index;
 };
-CoordRanks coord_ranks(
-    const operation_attributes_t& args, const std::optional<ttnn::MeshCoordinate>& mesh_coordinate, const Tensor& q) {
-    TT_FATAL(mesh_coordinate.has_value(), "indexer_score: per-coordinate program requires a mesh coordinate");
-    const auto& coord = *mesh_coordinate;
+CoordRanks coord_ranks(const operation_attributes_t& args, const ttnn::MeshCoordinate& coord, const Tensor& q) {
     const uint32_t device_index = device_index_for(args, coord, q);
     const uint32_t tp_index = (args.tp_axis().has_value() && q.device_storage().get_coords().size() > 1)
                                   ? ttnn::ccl::get_linearized_index_from_physical_coord(q, coord, args.tp_axis())
                                   : 0u;
     return {device_index, tp_index};
+}
+
+// The run args a dispatch re-derives: every tensor binding, and the hash-excluded cache_batch_idx / kv_len /
+// chunk_start (per coordinate). Everything else (multicast axes, per-core identities) derives from hashed
+// inputs and is set once at the cache miss.
+ProgramRunArgs dispatch_run_args(
+    const operation_attributes_t& args,
+    const tensor_args_t& tensors,
+    const tensor_return_value_t& out,
+    const ttnn::MeshCoordinate& coord) {
+    const uint32_t Sq = tensors.q.logical_shape()[2];
+    const auto [k_batch_page_offset, kv_len_tiles] = persistent_cache_args(args, tensors.k);
+    const auto [device_index, tp_index] = coord_ranks(args, coord, tensors.q);
+    const auto geom = device_causal_geometry(args, device_index, tp_index, Sq);
+    const KernelRunArgs::CommonRuntimeArgValues causal_args{
+        {"kv_len", kv_len_tiles},
+        {"chunk_start", geom.chunk_start_tiles},
+        {"straddle_q", geom.straddle_q_tile},
+        {"straddle_jump", geom.straddle_jump_tiles}};
+
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args = {
+        KernelRunArgs{
+            .kernel = READER,
+            .common_runtime_arg_values = {{"batch_offset", k_batch_page_offset}, {"kv_len", kv_len_tiles}}},
+        KernelRunArgs{.kernel = COMPUTE, .common_runtime_arg_values = causal_args},
+        KernelRunArgs{.kernel = WRITER, .common_runtime_arg_values = causal_args}};
+    run_args.tensor_args = {
+        {Q, tensors.q.mesh_tensor()},
+        {K, tensors.k.mesh_tensor()},
+        {W, tensors.weights.mesh_tensor()},
+        {OUT, out.mesh_tensor()}};
+    return run_args;
 }
 
 }  // namespace CMAKE_UNIQUE_NAMESPACE
@@ -69,13 +94,12 @@ CoordRanks coord_ranks(
 // Banded-product schedule: the work space (group_count q-row-groups x band_count k-bands) tiles onto a
 // rows_used x cols_used core rectangle -- groups -> rows (q/w mcast along a row), bands -> columns (k
 // mcast down a column). One cell = one QC x up-to-KC work unit. See indexer_score_work_split.hpp.
-ProgramDescriptor IndexerScoreProgramFactory::create_descriptor(
+ttnn::device_operation::MeshWorkloadArtifacts IndexerScoreProgramFactory::create_mesh_workload_artifacts(
     const operation_attributes_t& args,
     const tensor_args_t& tensors,
     tensor_return_value_t& out,
-    const std::optional<ttnn::MeshCoordinate>& mesh_coordinate) {
+    const ttnn::MeshCoordinateRangeSet& tensor_coords) {
     using namespace CMAKE_UNIQUE_NAMESPACE;
-    ProgramDescriptor desc;
 
     const auto& q = tensors.q;
     const auto& k = tensors.k;
@@ -87,13 +111,6 @@ ProgramDescriptor IndexerScoreProgramFactory::create_descriptor(
     const uint32_t Sq = q.logical_shape()[2];
     const uint32_t D = q.logical_shape()[3];
     const uint32_t T = k.logical_shape()[2];
-
-    // This device's SP-ring index and chunk_start (tiles), from the coordinate. chunk_t is a compute RUNTIME
-    // arg, so the binary is identical across coords and steps. tp_index = its rank along the TP axis
-    // (seq_shard_axes[1], the 2D SP×TP query sub-shard); 0 when not sub-sharded or single-device.
-    const auto [device_index, tp_index] = coord_ranks(args, mesh_coordinate, q);
-    const auto geom = device_causal_geometry(args, device_index, tp_index, Sq);
-    const uint32_t chunk_t = geom.chunk_start_tiles;
 
     const uint32_t Sqt = Sq / tt::constants::TILE_HEIGHT;
     const uint32_t Tt = T / tt::constants::TILE_WIDTH;
@@ -116,7 +133,6 @@ ProgramDescriptor IndexerScoreProgramFactory::create_descriptor(
     const uint32_t block_tiles = args.block_size ? args.block_size / tt::constants::TILE_WIDTH : 0;
     const bool block_pool = block_tiles != 0;
     const uint32_t blocks_per_unit = block_pool ? (KC / block_tiles) : KC;
-    const uint32_t nblocks = block_pool ? (Tt / block_tiles) : 0;  // total block columns per output row (pool only)
 
     // Compute knobs from the resolved config (validate guarantees fp32_dest_acc_en / dst_full_sync_en false).
     const auto [math_fidelity, math_approx_mode, fp32_dest_acc_en, packer_l1_acc, dst_full_sync_en] =
@@ -179,20 +195,16 @@ ProgramDescriptor IndexerScoreProgramFactory::create_descriptor(
     const uint32_t k_mcast_on = (group_rows > 1) ? 1u : 0u;
     const uint32_t q_mcast_on = (cols_used > 1) ? 1u : 0u;
 
-    // 3 semaphores per active direction: send (receivers ready), recv (sender relays valid in), valid
-    // (constant 1). Mirrors SDPA chain_link's handshake. Explicit ids in creation order (0, 1, ...).
-    auto push_sem = [&](uint32_t init) -> uint32_t {
-        const uint32_t id = static_cast<uint32_t>(desc.semaphores.size());
-        // core_type defaults to CoreType::WORKER in SemaphoreDescriptor.
-        desc.semaphores.push_back(SemaphoreDescriptor{.id = id, .core_ranges = core_ranges, .initial_value = init});
-        return id;
-    };
-    const uint32_t k_send_sem = k_mcast_on ? push_sem(0) : 0;
-    const uint32_t k_recv_sem = k_mcast_on ? push_sem(0) : 0;
-    const uint32_t k_valid_sem = k_mcast_on ? push_sem(1) : 0;
-    const uint32_t q_send_sem = q_mcast_on ? push_sem(0) : 0;
-    const uint32_t q_recv_sem = q_mcast_on ? push_sem(0) : 0;
-    const uint32_t q_valid_sem = q_mcast_on ? push_sem(1) : 0;
+    // 3 semaphores per multicast direction: send (receivers ready), recv (sender relays valid in), valid (the
+    // reader sets it to 1). Mirrors SDPA chain_link's handshake. Declared whether or not the direction is on, so
+    // the reader names them unconditionally.
+    Group<SemaphoreSpec> semaphores;
+    Group<SemaphoreBinding> semaphore_bindings;
+    for (const char* name : {"k_send", "k_recv", "k_valid", "q_send", "q_recv", "q_valid"}) {
+        semaphores.push_back(SemaphoreSpec{.unique_id = SemaphoreSpecName{name}, .target_nodes = core_ranges});
+        semaphore_bindings.push_back(
+            SemaphoreBinding{.semaphore_spec_name = SemaphoreSpecName{name}, .accessor_name = name});
+    }
 
     const uint32_t bf16_tile = tt::tile_size(tt::DataFormat::Float16_b);
     const uint32_t fp32_tile = tt::tile_size(tt::DataFormat::Float32);
@@ -212,20 +224,6 @@ ProgramDescriptor IndexerScoreProgramFactory::create_descriptor(
     const tt::DataFormat k_fmt = k_is_bfp8 ? tt::DataFormat::Bfp8_b : tt::DataFormat::Float16_b;
     const uint32_t q_tile = tt::tile_size(q_fmt);
     const uint32_t k_tile = tt::tile_size(k_fmt);
-
-    // Continuous CB indices: each make_cb claims the next free index and records it under its CbArg slot.
-    // The whole array is forwarded to the kernels (CbArg = shared slot order), so indices can't drift.
-    std::array<uint32_t, num_cb_args> cb_id{};
-    uint32_t next_cb_index = tt::CBIndex::c_0;
-    auto make_cb = [&](uint32_t slot, uint32_t ntiles, tt::DataFormat fmt, uint32_t tile_bytes) {
-        const uint32_t idx = next_cb_index++;
-        cb_id[slot] = idx;
-        desc.cbs.push_back(CBDescriptor{
-            .total_size = ntiles * tile_bytes,
-            .core_ranges = core_ranges,
-            .format_descriptors = {{CBFormatDescriptor{
-                .buffer_index = static_cast<uint8_t>(idx), .data_format = fmt, .page_size = tile_bytes}}}});
-    };
 
     const bool stream_heads = HB < Hi;
 
@@ -248,11 +246,6 @@ ProgramDescriptor IndexerScoreProgramFactory::create_descriptor(
         k_mcast_on,
         q_mcast_on);
 
-    // Allocate each CB by its CbArg slot; make_cb assigns the next continuous index.
-    make_cb(cb_q_arg, (stream_heads ? 2 : 1) * HB * QC * Dt, q_fmt, q_tile);
-    make_cb(cb_k_arg, 2 * KC * Dt, k_fmt, k_tile);
-    make_cb(cb_w_arg, Hi * QC, tt::DataFormat::Float16_b, bf16_tile);
-    make_cb(cb_mask_arg, args.key_compression_ratio + 1, tt::DataFormat::Float16_b, bf16_tile);
     const tt::DataFormat acc_fmt = fp32_dest_acc_en ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
     const uint32_t acc_tile = fp32_dest_acc_en ? fp32_tile : bf16_tile;
     // cb_qk buffers a batch of relu(q.kT) tiles so compute runs the batch's matmuls then mul+accumulates,
@@ -265,265 +258,213 @@ ProgramDescriptor IndexerScoreProgramFactory::create_descriptor(
         "num_groups {}>1 requires the full-strip path (got qk_col_batch=1; plane_heads {} likely > batch cap)",
         G,
         plane_heads);
-    // cb_qk stages the matmul output for the gate-mul phase; the fused path writes straight to the
-    // accumulator, so cb_qk is unused there (1 tile, L1 spent on a deeper cb_out_strip).
-    make_cb(cb_qk_arg, fuse_single ? 1u : (qk_col_batch * qk_batch_heads), acc_fmt, acc_tile);
     // cb_out_strip holds the pooled/untilized output, normally double-buffered. The fused block-pool path
     // deepens it to the whole unit's blocks so the pool and writer decouple (no 2-row-ring mutual stall).
     const uint32_t out_strip_tiles =
         (fuse_single && block_pool) ? (QC * blocks_per_unit) : 2 * (block_pool ? blocks_per_unit : KC);
-    make_cb(cb_out_strip_arg, out_strip_tiles, tt::DataFormat::Float16_b, bf16_tile);
-    // Block-max-pool scratch CBs (only when pooling): cb_scaler = one 1.0 reduce-MAX tile; cb_pool_scratch
-    // = the writer's one-tile row-assembly buffer.
-    if (block_pool) {
-        make_cb(cb_scaler_arg, 1, tt::DataFormat::Float16_b, bf16_tile);
-        make_cb(cb_pool_scratch_arg, 1, tt::DataFormat::Float16_b, bf16_tile);
-    }
-    // cb_acc_strip accumulates a whole unit's QC*KC strip, then untilizes under ONE pack_untilize bracket.
-    // max(2*KC, .) keeps the QC<=2 double buffer and a whole multiple of QC*KC so a push never wraps mid-unit.
-    make_cb(cb_acc_strip_arg, std::max(2u * KC, QC * KC), acc_fmt, acc_tile);
 
-    // Common dimensions (including compressed-key ratio), then CB indices. chunk_t stays a runtime arg.
-    std::vector<uint32_t> common_ct = {Hi, Sqt, Tt, Dt, QC, KC, HB, G, block_tiles, args.key_compression_ratio};
-    common_ct.insert(common_ct.end(), cb_id.begin(), cb_id.end());
+    // One tile per entry. cb_qk stages the matmul output for the gate-mul phase; the fused path writes straight
+    // to the accumulator, so cb_qk is unused there (1 tile, L1 spent on a deeper cb_out_strip). cb_acc_strip
+    // accumulates a whole unit's QC*KC strip, then untilizes under ONE pack_untilize bracket: max(2*KC, .) keeps
+    // the QC<=2 double buffer and a whole multiple of QC*KC so a push never wraps mid-unit. Block-max-pool only:
+    // cb_scaler = one 1.0 reduce-MAX tile.
+    const auto dfb = [](const char* name, uint32_t entries, tt::DataFormat fmt, uint32_t tile_bytes) {
+        return DataflowBufferSpec{
+            .unique_id = DFBSpecName{name},
+            .entry_size = tile_bytes,
+            .num_entries = entries,
+            .data_format_metadata = fmt};
+    };
+    Group<DataflowBufferSpec> dataflow_buffers = {
+        dfb("q", (stream_heads ? 2 : 1) * HB * QC * Dt, q_fmt, q_tile),
+        dfb("k", 2 * KC * Dt, k_fmt, k_tile),
+        dfb("w", Hi * QC, tt::DataFormat::Float16_b, bf16_tile),
+        dfb("mask", args.key_compression_ratio + 1, tt::DataFormat::Float16_b, bf16_tile),
+        dfb("qk", fuse_single ? 1u : (qk_col_batch * qk_batch_heads), acc_fmt, acc_tile),
+        dfb("out_strip", out_strip_tiles, tt::DataFormat::Float16_b, bf16_tile),
+        dfb("acc_strip", std::max(2u * KC, QC * KC), acc_fmt, acc_tile)};
+    Group<DFBBinding> reader_dfbs = {
+        ProducerOf(DFBSpecName{"q"}, "q"),
+        ProducerOf(DFBSpecName{"k"}, "k"),
+        ProducerOf(DFBSpecName{"w"}, "w"),
+        ProducerOf(DFBSpecName{"mask"}, "mask")};
+    Group<DFBBinding> compute_dfbs = {
+        ConsumerOf(DFBSpecName{"q"}, "q"),
+        ConsumerOf(DFBSpecName{"k"}, "k"),
+        ConsumerOf(DFBSpecName{"w"}, "w"),
+        ConsumerOf(DFBSpecName{"mask"}, "mask"),
+        ProducerOf(DFBSpecName{"qk"}, "qk"),
+        ConsumerOf(DFBSpecName{"qk"}, "qk"),
+        ProducerOf(DFBSpecName{"acc_strip"}, "acc_strip"),
+        ConsumerOf(DFBSpecName{"acc_strip"}, "acc_strip"),
+        ProducerOf(DFBSpecName{"out_strip"}, "out_strip")};
+    Group<DFBBinding> writer_dfbs = {ConsumerOf(DFBSpecName{"out_strip"}, "out_strip")};
+    // The writer's one-tile row-assembly buffer for the pooled output.
+    Group<ScratchpadSpec> scratchpads;
+    Group<ScratchpadBinding> writer_scratchpads;
+    if (block_pool) {
+        dataflow_buffers.push_back(dfb("scaler", 1, tt::DataFormat::Float16_b, bf16_tile));
+        reader_dfbs.push_back(ProducerOf(DFBSpecName{"scaler"}, "scaler"));
+        compute_dfbs.push_back(ConsumerOf(DFBSpecName{"scaler"}, "scaler"));
+        scratchpads.push_back(
+            ScratchpadSpec{.unique_id = ScratchpadSpecName{"pool_scratch"}, .size_per_node = bf16_tile});
+        writer_scratchpads.push_back(ScratchpadBinding{
+            .scratchpad_spec_name = ScratchpadSpecName{"pool_scratch"}, .accessor_name = "pool_scratch"});
+    }
 
     // MSA synthesizes the constant gate in-kernel (no weights tensor / no fill op): the reader fills cb_w
-    // with `gate_scale` instead of reading DRAM, and the weights accessor below is the unused q placeholder.
+    // with `gate_scale` instead of reading DRAM, and the weights binding is the unused q placeholder.
     // Pack the scale into a bf16 pair (two values per word) for the reader's word-wise fill.
     const uint16_t gate_scale_bf16 = static_cast<uint16_t>(__builtin_bit_cast(uint32_t, args.gate_scale) >> 16);
     const uint32_t gate_scale_bits = (static_cast<uint32_t>(gate_scale_bf16) << 16) | gate_scale_bf16;
 
-    std::vector<uint32_t> reader_ct = common_ct;
-    reader_ct.push_back(0u);  // fused_ring off
-    tt::tt_metal::TensorAccessorArgs(*q.buffer()).append_to(reader_ct);
-    tt::tt_metal::TensorAccessorArgs(*k.buffer()).append_to(reader_ct);
-    tt::tt_metal::TensorAccessorArgs(*w.buffer()).append_to(reader_ct);  // q placeholder when synthesize_gate
-    // Keep the reader CT layout identical to the fused factory. This accessor is unused when fused_ring is off.
-    tt::tt_metal::TensorAccessorArgs(*k.buffer()).append_to(reader_ct);
-    // multicast: on/off per direction (q_mcast_on covers q and w) then the 6 semaphore ids.
-    reader_ct.push_back(k_mcast_on);
-    reader_ct.push_back(q_mcast_on);
-    reader_ct.push_back(k_send_sem);
-    reader_ct.push_back(k_recv_sem);
-    reader_ct.push_back(k_valid_sem);
-    reader_ct.push_back(q_send_sem);
-    reader_ct.push_back(q_recv_sem);
-    reader_ct.push_back(q_valid_sem);
-    // Fused single-head: reader reads q+w FIRST (the matmul gate needs them), then streams k (when no mcast).
-    reader_ct.push_back(fuse_single ? 1u : 0u);
-    reader_ct.push_back(fused_stream_k ? 1u : 0u);        // fused: stream k (no mcast) vs whole mcast block
-    reader_ct.push_back(args.synthesize_gate ? 1u : 0u);  // fill cb_w with gate_scale in L1 vs read DRAM
-    reader_ct.push_back(gate_scale_bits);                 // bf16 pair, the in-kernel gate fill value
     // invP KEY remap: keyed on key_stripes()/key_stripe_chunk(), NOT block_cyclic->{sp, chunk_local} -- under KV
-    // dedup the keys are striped finer than the queries, and the causal geometry above stays on the query pair.
-    const auto block_cyclic_ct = [&args, Tt]() {
-        std::array<uint32_t, 5> ct{0, 1, 1, 0, 0};
-        if (!args.has_block_cyclic()) {
-            return ct;
-        }
-        const uint32_t sp = args.key_stripes();
-        const uint32_t chunk_local = args.key_stripe_chunk() / tt::constants::TILE_WIDTH;
-        ct = {
-            1,
-            chunk_local,
-            sp,
-            (Tt / sp) - chunk_local,
-            chunk_local * (sp - 1),
-        };
-        return ct;
-    }();
-    reader_ct.insert(reader_ct.end(), block_cyclic_ct.begin(), block_cyclic_ct.end());
-    // Keep the shared reader's full-mesh rank-mapping CT tail canonical for the classic path.
-    reader_ct.insert(reader_ct.end(), {0u, 0u, 0u, 0u});
-    reader_ct.push_back(0u);  // partial all-gather readiness off (non-fused path)
-    reader_ct.push_back(1u);  // unused physical SP size
-    // Chunk-start metadata is fused-ring only (validate rejects it here), but the SAME reader binary
-    // serves both factories, so the block must exist on this path too -- an absent compile arg is a hard
-    // build error in the kernel, not a default. Fixed width: flag, rt base, two CBs, Sq, rotation-exact
-    // flag, then a placeholder accessor. Pushed AFTER partial readiness AND after #55617's physical SP
-    // size, matching the reader's meta_ct_base.
-    reader_ct.push_back(0u);
-    // 6 zeros: rt base, two CBs, Sq, rotation-exact flag, key-stripe split. The split is only read on the
-    // metadata path (rejected here), so 0 is inert -- but the WIDTH must match the reader.
-    reader_ct.insert(reader_ct.end(), 6, 0u);
-    tt::tt_metal::TensorAccessorArgs(*q.buffer()).append_to(reader_ct);
-    // Cache-slot metadata, same discipline minus the presence flag: rt base, pages-per-slot, mailbox CB,
-    // cache extent, then a placeholder accessor.
-    reader_ct.insert(reader_ct.end(), 4, 0u);
-    tt::tt_metal::TensorAccessorArgs(*q.buffer()).append_to(reader_ct);
-    // Real-token end: rt base + placeholder accessor, no presence flag (metadata mode is one flag).
-    // This path rejects metadata mode, so 0 is inert -- but the WIDTH must match the reader.
-    reader_ct.push_back(0u);
-    tt::tt_metal::TensorAccessorArgs(*q.buffer()).append_to(reader_ct);
+    // dedup the keys are striped finer than the queries, and the causal geometry stays on the query pair.
+    uint32_t bc_chunk_local = 1;
+    uint32_t bc_sp = 1;
+    uint32_t bc_shard_stride_gap = 0;
+    uint32_t bc_slab_stride_gap = 0;
+    if (args.has_block_cyclic()) {
+        bc_sp = args.key_stripes();
+        bc_chunk_local = args.key_stripe_chunk() / tt::constants::TILE_WIDTH;
+        bc_shard_stride_gap = (Tt / bc_sp) - bc_chunk_local;
+        bc_slab_stride_gap = bc_chunk_local * (bc_sp - 1);
+    }
 
-    std::vector<uint32_t> writer_ct = common_ct;
-    writer_ct.push_back(0u);                             // fused_ring off
-    const uint32_t out_elem_bytes = out.element_size();  // bf16 today
-    // row-major page = one output row: T scores, or nblocks block-scores when pooling.
-    const uint32_t out_row_elems = block_pool ? nblocks : T;
-    writer_ct.push_back(out_row_elems * out_elem_bytes);
-    writer_ct.push_back(0u);  // shard-major mapping off
-    writer_ct.push_back(1u);  // unused block-cyclic run width
-    writer_ct.push_back(1u);  // unused logical key stripe count
-    writer_ct.push_back(1u);  // unused physical SP size
-    tt::tt_metal::TensorAccessorArgs(*out.buffer()).append_to(writer_ct);
-    writer_ct.push_back(0u);
-    writer_ct.push_back(0u);
-
-    std::vector<uint32_t> compute_ct = common_ct;
-    compute_ct.push_back(qk_subblock_h);
-    compute_ct.push_back(qk_batch_heads);             // head tiles per matmul/mul phase chunk
-    compute_ct.push_back(qk_col_batch);               // k-columns batched per mode switch in the full-strip path
-    compute_ct.push_back(args.apply_relu ? 1u : 0u);  // 1 = relu(q.kT) (DSA/GLM), 0 = raw q.kT (M3)
-    // Fused single-head fast path: plane_heads==1, no ReLU, bf16 q (the gate is applied to q in place, so
-    // bfp8 q falls back). GLM/DSv32 and bfp8-q MSA fall back, byte-identical.
-    compute_ct.push_back(fuse_single ? 1u : 0u);
-    compute_ct.push_back(fused_stream_k ? 1u : 0u);  // fused: incremental k wait (stream) vs whole-chunk
-    compute_ct.push_back(0u);                        // fused_ring off
-    compute_ct.push_back(0u);                        // shard-major block-cyclic mapping off
-    compute_ct.push_back(1u);                        // unused block-cyclic run width
-    compute_ct.push_back(1u);                        // unused logical key stripe count
-    compute_ct.push_back(1u);                        // unused physical SP size
-    compute_ct.push_back(0u);                        // trace-safe metadata off
-    compute_ct.push_back(0u);                        // metadata CB unused
-
-    const std::string kdir = "ttnn/cpp/ttnn/operations/experimental/quasar/indexer_score/device/kernels/";
-    KernelDescriptor reader_kernel{};
-    reader_kernel.kernel_source = kdir + "reader_indexer_score.cpp";
-    reader_kernel.core_ranges = core_ranges;
-    reader_kernel.compile_time_args = reader_ct;
-    reader_kernel.config = ReaderConfigDescriptor{};
-
-    KernelDescriptor writer_kernel{};
-    writer_kernel.kernel_source = kdir + "writer_indexer_score.cpp";
-    writer_kernel.core_ranges = core_ranges;
-    writer_kernel.compile_time_args = writer_ct;
-    writer_kernel.config = WriterConfigDescriptor{};
-
-    KernelDescriptor compute_kernel{};
-    compute_kernel.kernel_source = kdir + "compute_indexer_score.cpp";
-    compute_kernel.core_ranges = core_ranges;
-    compute_kernel.compile_time_args = compute_ct;
-    compute_kernel.config = ComputeConfigDescriptor{
-        .math_fidelity = math_fidelity,
-        .fp32_dest_acc_en = fp32_dest_acc_en,
-        .dst_full_sync_en = dst_full_sync_en,
-        .math_approx_mode = math_approx_mode};
-
-    const KernelDescriptor::NamedCompileTimeArgs schedule_args{
+    // Dims and schedule, the same in every kernel.
+    const KernelSpec::CompileTimeArgs common_ct = {
+        {"num_heads", Hi},
+        {"q_len_tiles", Sqt},
+        {"k_len_tiles", Tt},
+        {"head_dim_tiles", Dt},
+        {"q_tiles_per_unit", QC},
+        {"k_tiles_per_unit", KC},
+        {"heads_per_group", HB},
+        {"num_out_groups", G},
+        {"block_tiles", block_tiles},
+        {"key_compression_ratio", args.key_compression_ratio},
         {"schedule_blocks", num_blocks},
         {"schedule_group_rows", group_rows},
         {"schedule_groups", num_groups},
         {"schedule_max_bands", max_bands},
-        {"schedule_ring_size", 1u},
         {"schedule_units", band_count},
-        {"schedule_cols", cols_used},
-        {"schedule_rotate", 0u}};
-    reader_kernel.named_compile_time_args = schedule_args;
-    writer_kernel.named_compile_time_args = schedule_args;
-    compute_kernel.named_compile_time_args = schedule_args;
+        {"schedule_cols", cols_used}};
+    KernelSpec::CompileTimeArgs reader_ct = common_ct;
+    reader_ct["k_mcast_on"] = k_mcast_on;
+    reader_ct["q_mcast_on"] = q_mcast_on;
+    reader_ct["fuse_single"] = fuse_single;
+    reader_ct["fused_stream_k"] = fused_stream_k;
+    reader_ct["synthesize_gate"] = args.synthesize_gate;  // fill cb_w with gate_scale in L1 vs read DRAM
+    reader_ct["gate_scale_bits"] = gate_scale_bits;
+    reader_ct["block_cyclic"] = args.has_block_cyclic();
+    reader_ct["bc_chunk_local"] = bc_chunk_local;
+    reader_ct["bc_sp"] = bc_sp;
+    reader_ct["bc_shard_stride_gap"] = bc_shard_stride_gap;
+    reader_ct["bc_slab_stride_gap"] = bc_slab_stride_gap;
+    KernelSpec::CompileTimeArgs compute_ct = common_ct;
+    compute_ct["heads_per_dest_pass"] = qk_subblock_h;
+    compute_ct["qk_batch_heads"] = qk_batch_heads;  // head tiles per matmul/mul phase chunk
+    compute_ct["qk_col_batch"] = qk_col_batch;      // k-columns batched per mode switch in the full-strip path
+    compute_ct["apply_relu"] = args.apply_relu;     // 1 = relu(q.kT) (DSA/GLM), 0 = raw q.kT (M3)
+    compute_ct["fuse_single"] = fuse_single;
+    compute_ct["fused_stream_k"] = fused_stream_k;  // fused: incremental k wait (stream) vs whole-chunk
 
-    // One core identity per kernel; geometry and multicast axes are shared.
-    // Indexed-cache k page offset + valid kv_len, baked at miss and re-applied each dispatch (both hash-excluded).
-    const auto [k_batch_page_offset, kv_len_tiles] = persistent_cache_args(args, k);
-    // Reader common block: indexer_common::reader slot order, then the multicast axes. Fused-only slots stay
-    // zero on the single-chip/unfused path; the fused-only tensor slots (k_local, chunk/slot/valid-end metadata,
-    // all rejected by validate here) are absent, so they take a null Buffer* (emits 0, no binding).
-    static_assert(
-        indexer_common::reader::Q == 0 && indexer_common::reader::K == 1 && indexer_common::reader::W == 2 &&
-            indexer_common::reader::KLocal == 3 && indexer_common::reader::BatchOffset == 4 &&
-            indexer_common::reader::KvLength == 5 && indexer_common::reader::LocalBatchOffset == 6 &&
-            indexer_common::reader::ChunkMetadata == 7 && indexer_common::reader::DeviceIndex == 8 &&
-            indexer_common::reader::TpIndex == 9 && indexer_common::reader::SlotMetadata == 10 &&
-            indexer_common::reader::NumLayers == 11 && indexer_common::reader::LayerIndex == 12 &&
-            indexer_common::reader::ValidEnd == 13 && indexer_common::reader::Count == 14,
-        "indexer_score reader common-arg layout drifted");
-    tt::tt_metal::Buffer* const absent = nullptr;
-    KernelDescriptor::RTArgList reader_common;
-    reader_common.push_back(q.buffer());
-    reader_common.push_back(k.buffer());
-    reader_common.push_back(w.buffer());  // q placeholder when synthesize_gate
-    reader_common.push_back(absent);      // KLocal
-    reader_common.push_back(k_batch_page_offset);
-    reader_common.push_back(kv_len_tiles);
-    reader_common.push_back(0u);      // LocalBatchOffset
-    reader_common.push_back(absent);  // ChunkMetadata
-    reader_common.push_back(0u);      // DeviceIndex
-    reader_common.push_back(0u);      // TpIndex
-    reader_common.push_back(absent);  // SlotMetadata
-    reader_common.push_back(0u);      // NumLayers
-    reader_common.push_back(0u);      // LayerIndex
-    reader_common.push_back(absent);  // ValidEnd
-    append_multicast_axes(reader_common, phys);
-    reader_kernel.emplace_common_runtime_args(reader_common);
-    static_assert(
-        indexer_common::compute::KvLength == 0 && indexer_common::compute::ChunkStart == 1 &&
-        indexer_common::compute::StraddleQ == 2 && indexer_common::compute::StraddleJump == 3);
-    compute_kernel.emplace_common_runtime_args({kv_len_tiles, chunk_t, geom.straddle_q_tile, geom.straddle_jump_tiles});
-    static_assert(
-        indexer_common::writer::Output == 0 && indexer_common::writer::KvLength == 1 &&
-        indexer_common::writer::ChunkStart == 2 && indexer_common::writer::StraddleQ == 3 &&
-        indexer_common::writer::StraddleJump == 4);
-    KernelDescriptor::RTArgList writer_common;
-    writer_common.push_back(out.buffer());
-    writer_common.push_back(kv_len_tiles);
-    writer_common.push_back(chunk_t);
-    writer_common.push_back(geom.straddle_q_tile);
-    writer_common.push_back(geom.straddle_jump_tiles);
-    writer_kernel.emplace_common_runtime_args(writer_common);
+    const KernelSpec reader{
+        .unique_id = READER,
+        .source = kReaderSource,
+        .dfb_bindings = std::move(reader_dfbs),
+        .semaphore_bindings = std::move(semaphore_bindings),
+        .tensor_bindings =
+            {TensorBinding{.tensor_parameter_name = Q, .accessor_name = "q"},
+             TensorBinding{.tensor_parameter_name = K, .accessor_name = "k"},
+             TensorBinding{.tensor_parameter_name = W, .accessor_name = "w"}},
+        .compile_time_args = std::move(reader_ct),
+        .runtime_arg_schema =
+            {.runtime_arg_names = {"core_id"},
+             .common_runtime_arg_names = {"batch_offset", "kv_len"},
+             .common_runtime_array_args =
+                 {ArrayArgDecl{.name = "mcast_x", .size = cols_used},
+                  ArrayArgDecl{.name = "mcast_y", .size = rows_used}}},
+        .hw_config = ttnn::create_reader_datamovement_config(),
+    };
+    const KernelSpec writer{
+        .unique_id = WRITER,
+        .source = kWriterSource,
+        .dfb_bindings = std::move(writer_dfbs),
+        .scratchpad_bindings = std::move(writer_scratchpads),
+        .tensor_bindings = {TensorBinding{.tensor_parameter_name = OUT, .accessor_name = "out"}},
+        .compile_time_args = common_ct,
+        .runtime_arg_schema =
+            {.runtime_arg_names = {"core_id"},
+             .common_runtime_arg_names = {"kv_len", "chunk_start", "straddle_q", "straddle_jump"}},
+        .hw_config = ttnn::create_writer_datamovement_config(),
+    };
+    const KernelSpec compute{
+        .unique_id = COMPUTE,
+        .source = kComputeSource,
+        .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
+        .dfb_bindings = std::move(compute_dfbs),
+        .compile_time_args = std::move(compute_ct),
+        .runtime_arg_schema =
+            {.runtime_arg_names = {"core_id"},
+             .common_runtime_arg_names = {"kv_len", "chunk_start", "straddle_q", "straddle_jump"}},
+        .hw_config =
+            ComputeHardwareConfig{
+                .fpu_math_fidelity = math_fidelity,
+                .sfpu_precision_mode = math_approx_mode ? Precision::Approximate : Precision::Precise,
+                .enable_32_bit_dest = fp32_dest_acc_en,
+                .double_buffer_dest = !dst_full_sync_en},
+    };
+
+    // Physical X per used column and Y per used row, for the multicast rectangles; one core identity per core.
+    std::vector<uint32_t> axes;
+    append_multicast_axes(axes, phys);
+    const std::vector<uint32_t> mcast_x(axes.begin(), axes.begin() + cols_used);
+    const std::vector<uint32_t> mcast_y(axes.begin() + cols_used, axes.end());
+    KernelRunArgs::RuntimeArgValues core_ids;
     for (uint32_t row = 0; row < rows_used; ++row) {
         for (uint32_t col = 0; col < cols_used; ++col) {
-            const CoreCoord core{col, row};
-            KernelDescriptor::RTArgList runtime;
-            runtime.push_back(row * cols_used + col);
-            reader_kernel.emplace_runtime_args(core, runtime);
-            compute_kernel.emplace_runtime_args(core, runtime);
-            writer_kernel.emplace_runtime_args(core, runtime);
+            AddRuntimeArgsForNode(core_ids, CoreCoord{col, row}, {{"core_id", row * cols_used + col}});
         }
     }
 
-    // Push order pins kReaderKernelIndex / kWriterKernelIndex / kComputeKernelIndex (reader, writer, compute).
-    desc.kernels.push_back(std::move(reader_kernel));
-    desc.kernels.push_back(std::move(writer_kernel));
-    desc.kernels.push_back(std::move(compute_kernel));
-    return desc;
+    const ProgramSpec spec{
+        .name = "indexer_score",
+        .kernels = {reader, writer, compute},
+        .dataflow_buffers = std::move(dataflow_buffers),
+        .semaphores = std::move(semaphores),
+        .scratchpads = std::move(scratchpads),
+        .tensor_parameters =
+            {TensorParameter{.unique_id = Q, .spec = q.tensor_spec()},
+             TensorParameter{.unique_id = K, .spec = k.tensor_spec()},
+             TensorParameter{.unique_id = W, .spec = w.tensor_spec()},
+             TensorParameter{.unique_id = OUT, .spec = out.tensor_spec()}},
+        .work_units = {WorkUnitSpec{
+            .name = "indexer_score", .kernels = {READER, WRITER, COMPUTE}, .target_nodes = core_ranges}},
+    };
+
+    ttnn::device_operation::MeshWorkloadArtifacts artifacts;
+    for (const auto& coord : tensor_coords.coords()) {
+        ProgramRunArgs run_args = dispatch_run_args(args, tensors, out, coord);
+        for (auto& kernel_args : run_args.kernel_run_args) {
+            kernel_args.runtime_arg_values = core_ids;
+            if (kernel_args.kernel == READER) {
+                kernel_args.common_runtime_array_arg_values = {{"mcast_x", mcast_x}, {"mcast_y", mcast_y}};
+            }
+        }
+        artifacts.programs.push_back(
+            {.range = ttnn::MeshCoordinateRange(coord), .spec = spec, .run_params = std::move(run_args)});
+    }
+    return artifacts;
 }
 
-void IndexerScoreProgramFactory::override_runtime_arguments(
-    tt::tt_metal::Program& program,
+tt::tt_metal::ProgramRunArgs IndexerScoreProgramFactory::override_runtime_arguments(
     const operation_attributes_t& args,
     const tensor_args_t& tensors,
     tensor_return_value_t& out,
-    const std::optional<ttnn::MeshCoordinate>& mesh_coordinate) {
+    const ttnn::MeshCoordinateRange& range) {
     using namespace CMAKE_UNIQUE_NAMESPACE;
-    // Re-apply all hash-excluded runtime values on a hit: buffer addresses, cache_batch_idx / kv_len, and
-    // chunk_start (per-coordinate, from this program's coordinate). Everything else (multicast axes, fused-only
-    // zero slots, per-core identities, CBs, semaphores) derives from hashed inputs, so a hit guarantees it.
-    const uint32_t Sq = tensors.q.logical_shape()[2];
-    const auto [k_batch_page_offset, kv_len_tiles] = persistent_cache_args(args, tensors.k);
-    const auto [device_index, tp_index] = coord_ranks(args, mesh_coordinate, tensors.q);
-    const auto geom = device_causal_geometry(args, device_index, tp_index, Sq);
-
-    auto& reader_args = tt::tt_metal::GetCommonRuntimeArgs(program, kReaderKernelIndex);
-    auto& writer_args = tt::tt_metal::GetCommonRuntimeArgs(program, kWriterKernelIndex);
-    auto& compute_args = tt::tt_metal::GetCommonRuntimeArgs(program, kComputeKernelIndex);
-
-    reader_args[indexer_common::reader::Q] = tensors.q.mesh_buffer().address();
-    reader_args[indexer_common::reader::K] = tensors.k.mesh_buffer().address();
-    reader_args[indexer_common::reader::W] = tensors.weights.mesh_buffer().address();
-    reader_args[indexer_common::reader::BatchOffset] = k_batch_page_offset;
-    reader_args[indexer_common::reader::KvLength] = kv_len_tiles;
-
-    compute_args[indexer_common::compute::KvLength] = kv_len_tiles;
-    compute_args[indexer_common::compute::ChunkStart] = geom.chunk_start_tiles;
-    compute_args[indexer_common::compute::StraddleQ] = geom.straddle_q_tile;
-    compute_args[indexer_common::compute::StraddleJump] = geom.straddle_jump_tiles;
-
-    writer_args[indexer_common::writer::Output] = out.mesh_buffer().address();
-    writer_args[indexer_common::writer::KvLength] = kv_len_tiles;
-    writer_args[indexer_common::writer::ChunkStart] = geom.chunk_start_tiles;
-    writer_args[indexer_common::writer::StraddleQ] = geom.straddle_q_tile;
-    writer_args[indexer_common::writer::StraddleJump] = geom.straddle_jump_tiles;
+    return dispatch_run_args(args, tensors, out, range.start_coord());
 }
 
 }  // namespace ttnn::operations::experimental::quasar::indexer_score::program

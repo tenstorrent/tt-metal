@@ -37,6 +37,26 @@ def vbench_prompt_list(video_path: str, prompt: str | None) -> list[str] | dict[
     return [prompt]
 
 
+def fetch_dino_hub_repo() -> None:
+    """Put VBench's DINO torch.hub repo in the hub cache without asking the GitHub API.
+
+    subject_consistency loads DINO with ``torch.hub.load("facebookresearch/dino:main", source="github")``.
+    On a cache miss (every CI job: its cache starts empty) torch.hub first validates the repo through the
+    unauthenticated GitHub API, whose limit is 60 requests an hour per IP; CI runners share their IPs, so
+    that fails with "HTTP Error 403: rate limit exceeded". Fetching the repo once with ``skip_validation``
+    (the archive download is not rate limited this way) lets every later load, VBench's own included,
+    use the cache. Builds the model without its weights, so it is cheap.
+    """
+    import torch
+    from vbench.utils import init_submodules
+
+    sub = init_submodules(["subject_consistency"])["subject_consistency"]
+    if sub.get("source") == "github":
+        torch.hub.load(
+            sub["repo_or_dir"], sub["model"], source="github", pretrained=False, skip_validation=True, trust_repo=True
+        )
+
+
 def score_vbench(
     video_path: str,
     *,
@@ -60,6 +80,8 @@ def score_vbench(
     from .torch_threads import cap_torch_threads_to_half_the_cpus
 
     torch.serialization.add_safe_globals([typing.OrderedDict])
+    if "subject_consistency" in dimensions:
+        fetch_dino_hub_repo()
 
     dimension_list = dimensions
 

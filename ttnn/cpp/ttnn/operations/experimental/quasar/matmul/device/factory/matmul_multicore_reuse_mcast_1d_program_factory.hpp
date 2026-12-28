@@ -27,7 +27,7 @@ struct matmul_mcast_1d_common_override_variables_t {
 // mcast paths (mcast_in0 / mcast_in1, interleaved + sharded). The legacy ProgramDescriptor
 // create_descriptor entry point and its pybind-only core_range_set parameter have been removed; the
 // shared mcast/compute kernels are served from _metal2-suffixed forks so the not-yet-ported sibling
-// factories (dram_sharded / batched_hs / sparse / gather_in0 MeshWorkload) keep using the originals.
+// factories (dram_sharded / batched_hs / gather_in0 MeshWorkload) keep using the originals.
 struct MatmulMultiCoreReuseMcast1DProgramFactory {
     using shared_variables_t = matmul_mcast_1d_common_override_variables_t;
 
