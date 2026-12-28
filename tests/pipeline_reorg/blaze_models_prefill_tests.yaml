@@ -119,7 +119,7 @@
       F=$T/mistral_5_flash
       unset M5_CHECKPOINT M5_BLOCK_INPUTS M5_DSA_TRACE M5_FULL_TABLE
       C=models/demos/common/prefill/tests
-      python3 -m pytest "$F" --ignore="$F/layers" --ignore="$F/pipeline" \
+      python3 -m pytest "$F" --ignore="$F/layers" \
         --ignore="$F/test_migration_device.py" --ignore="$F/test_dsa_reference.py" \
         "$T/cache/test_routed_expert_cache.py::test_checkpoint_cache_identity" \
         "$C/test_model_descriptor.py::test_worker_descriptor" "$C/test_model_descriptor.py::test_worker_reconnect" \

@@ -43,7 +43,7 @@ export M5_CHECKPOINT TT_D_GEN_HOME
 unset PREFILL_HF_MODEL
 work=$(mktemp -d)
 flash="$pkg/tests/mistral_5_flash"
-python -m pytest -q "$flash" --ignore="$flash/layers" --ignore="$flash/pipeline" \
+python -m pytest -q "$flash" --ignore="$flash/layers" \
     --ignore="$flash/test_migration_device.py" --ignore="$flash/test_dsa_reference.py"
 python -m pytest -q "$flash/test_dsa_reference.py"  # Requires M5_CHECKPOINT
 ```
