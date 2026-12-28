@@ -16,6 +16,7 @@ import pytest
 import torch
 
 import ttnn
+from models.demos.deepseek_v3_d_p.tests.prefill_cases import mistral_5_flash as flash
 from models.demos.deepseek_v3_d_p.tt.moe_block.flat_gather import (
     _pages,
     flat_face_map,
@@ -129,13 +130,13 @@ def test_batch_sources(nongated, units):
         assert set((faces["w_d"][faces["w_d"] >= 0] // 64).tolist()) == {1, 3, 5, 7}
 
 
-DEVICE_CASES = [pytest.param((R, C), None, False, id="whole"), pytest.param((R, C), 3, False, id="batches-of-3")]
-if os.getenv("M5_CHECKPOINT"):
+DEVICE_CASES = [pytest.param((R, C), None, None, id="whole"), pytest.param((R, C), 3, None, id="batches-of-3")]
+if flash.has_checkpoint():
     DEVICE_CASES.append(
         pytest.param(
             (4, 4),
             1,
-            True,
+            flash.gather_case,
             id="mistral_5_flash-4x4",
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
         )
@@ -146,9 +147,9 @@ if os.getenv("M5_CHECKPOINT"):
 def test_flat_gather_device(mesh, per, checkpoint, tmp_path, monkeypatch):
     """Gather whole or batched matrices. Retain round one to exercise fresh addresses on program-cache hits."""
     if checkpoint:
-        real = gather_weights(mesh, tmp_path, monkeypatch)
+        real, layout = checkpoint(mesh, tmp_path, monkeypatch)
         geometry = (*real[0][0].shape, len(real))
-        lay = _lay(mesh, *geometry, 512, 2560, relu2_softcap=True, split_down_k=True)
+        lay = _lay(mesh, *geometry, **layout)
         rounds = [real]
     else:
         geometry = H, I, E
@@ -157,7 +158,7 @@ def test_flat_gather_device(mesh, per, checkpoint, tmp_path, monkeypatch):
     fm = flat_face_map(*geometry, lay)
     kept = []
     for weights in rounds:
-        kept += check_device_gather(mesh, lay, fm, weights, per, all_chips=checkpoint)
+        kept += check_device_gather(mesh, lay, fm, weights, per, all_chips=checkpoint is not None)
     for t in kept:
         ttnn.deallocate(t)
 
@@ -193,37 +194,3 @@ def check_device_gather(mesh, lay, fm, weights, per=None, *, all_chips=False):
         ttnn.deallocate(dst)
         ttnn.deallocate(want)
     return srcs
-
-
-def gather_weights(mesh, tmp_path, monkeypatch):
-    """Check cold, warm and uncached owner shards, then return both end experts for the device gather."""
-    from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.model import NemoChonkReference
-    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.moe import build_moe
-    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.weight_cache import claim_routed_cache
-
-    ref = NemoChonkReference(os.environ["M5_CHECKPOINT"], layers=[5])
-    try:
-        w = ref.w[5]
-        root = claim_routed_cache(tmp_path, ref.ckpt, mesh.arch())
-        op = build_moe(mesh, 5, w, cache_path=root)
-
-        def sources():
-            return [
-                ttnn.to_torch(t).clone()
-                for s in op._host_sources([0], nongated=True)
-                for t in ttnn.get_device_tensors(s)
-            ]
-
-        cold = sources()
-
-        def reject(*args):
-            raise AssertionError("warm routed cache dequantized a checkpoint matrix")
-
-        with monkeypatch.context() as patch:
-            patch.setattr(w["experts"], "weight", reject)
-            assert all(torch.equal(a, b) for a, b in zip(cold, sources(), strict=True))
-        op.host_source_cache = None
-        assert all(torch.equal(a, b) for a, b in zip(cold, sources(), strict=True))
-        return [tuple(w["experts"].weight(i, k).T.contiguous() for k in ("w1", "w2")) for i in (0, 511)]
-    finally:
-        ref.ckpt.close()

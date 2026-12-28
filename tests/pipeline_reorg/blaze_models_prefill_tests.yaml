@@ -1871,7 +1871,7 @@
       T=models/demos/deepseek_v3_d_p/tests
       $T/run_4x4_stage_tests.sh --half top -- \
         $T/pcc/test_ffn.py::test_ffn_packed_prefix_matches_full \
-        $T/pcc/test_rmsnorm.py::test_flash_wide_norm_staging \
+        $T/mistral_5_flash/layers/test_layer.py::test_flash_wide_norm_staging \
         $T/kda/components/test_qkv_convolution_exchange.py::test_qkv_convolution_exchange_matches_single_sequence \
         $T/moe_block/test_moe_block_models.py::test_moe_block_accuracy \
         -k "4x4 and flash and not checkpoint" --tb=short -rs -q | tee /tmp/flash_blocks.out

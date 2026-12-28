@@ -10,6 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 import ttnn
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
@@ -56,7 +57,7 @@ def flash_block_cases(cfg, rank):
             yield {"dense": "ffn", "moe": "moe"}[kind], i
 
 
-def flash_checkpoint(kind, *layers):
+def checkpoint(kind, *layers):
     """One isolated block or all its instances, using the same line × ring fixture as the layer tests."""
     if os.getenv("M5_SWEEP_BLOCKS") == "1":
         from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.config import load_config
@@ -65,9 +66,13 @@ def flash_checkpoint(kind, *layers):
         layers = [i for op, i in flash_block_cases(cfg, int(os.environ["M5_RANK"])) if op == kind]
 
     def decorate(fn):
-        fn = pytest.mark.parametrize("layer", [pytest.param(i, id=f"{kind}{i}") for i in layers])(fn)
-        fn = pytest.mark.uncollect_if(
-            pred=lambda **_: not (os.getenv("M5_CHECKPOINT") and os.getenv("M5_BLOCK_INPUTS"))
+        from models.demos.deepseek_v3_d_p.tests.prefill_cases import get_case
+
+        fn = pytest.mark.parametrize(
+            "block_case,layer", [pytest.param(get_case(NAME), i, id=f"{kind}{i}") for i in layers]
+        )(fn)
+        fn = pytest.mark.skipif(
+            not (has_checkpoint() and os.getenv("M5_BLOCK_INPUTS")), reason="requires M5_CHECKPOINT and M5_BLOCK_INPUTS"
         )(fn)
         return flash_stage_mesh(trace_region_size=128 << 20)(pytest.mark.timeout(1800)(fn))
 
@@ -355,3 +360,227 @@ def hybrid_cache(mesh, adapter, params):
         publish=publish,
         verify_migration=verify_migration,
     )
+
+
+def has_checkpoint():
+    return bool(os.getenv("M5_CHECKPOINT"))
+
+
+def serving_inputs_available():
+    return (
+        os.getenv("PREFILL_MODEL") == NAME
+        and os.getenv("TT_RUN_RANK") in {"0", "1"}
+        and all(
+            os.getenv(k)
+            for k in ("M5_CHECKPOINT", "M5_BLOCK_INPUTS", "M5_GOLDEN", "M5_MOE_EXTRA_REPLAYS", "PREFILL_TTNN_CACHE")
+        )
+    )
+
+
+def moe_replay():
+    from models.demos.deepseek_v3_d_p.tests.mistral_5_flash import moe_reference
+
+    return moe_reference
+
+
+def gather_case(mesh, tmp_path, monkeypatch):
+    return moe_replay().gather_weights(mesh, tmp_path, monkeypatch), dict(
+        total=512, chunk=2560, relu2_softcap=True, split_down_k=True
+    )
+
+
+def check_moe_plan(ffn, block, width):
+    assert block.resources.config.forward_chunks == width
+    assert block.splits == 1 and block.head_fit.planned[0].layout.row_chunks >= 1
+    layout = ffn._routed_layout(block)
+    moe_replay().check_routed_traffic(layout)
+    assert layout["down_k_tiles"] == 28 and layout["down_columns_per_core"] == [8] * 48
+    assert sorted(zip(layout["down_k_first"], layout["down_first_columns"], strict=True)) == [
+        (k, c) for k in range(0, 224, 28) for c in range(0, 48, 8)
+    ]
+    writers = [c for k, c in zip(layout["down_k_first"], layout["down_out_first"], strict=True) if k < 112]
+    assert sorted(writers) == list(range(0, 48, 2))
+
+
+def moe_weights(chips):
+    """Use the stage's BFP4_B storage reference and one chip's pool of two-matrix experts."""
+    from models.demos.deepseek_v3_d_p.tests.moe_block.block_cases import _bf16_gate, _bfp4_round_trip
+    from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import create_latent_weights
+
+    cfg = FlashConfig
+    h, latent, intermediate = cfg.EMB_SIZE, cfg.ROUTED_EXPERT_HIDDEN_SIZE, cfg.MOE_INTERMEDIATE_SIZE
+    g = torch.Generator().manual_seed(27)
+
+    def expert(width):
+        return {
+            "up_proj": (torch.randn(intermediate, width, generator=g) * width**-0.5).bfloat16(),
+            "down_proj": (torch.randn(width, intermediate, generator=g) * intermediate**-0.5).bfloat16(),
+        }
+
+    count = cfg.NUM_ROUTED_EXPERTS
+    pool = [{name: _bfp4_round_trip(w) for name, w in expert(latent).items()} for _ in range(count // chips)]
+    return {
+        "gate_weights": _bf16_gate(count, h, g),
+        "routed_expert_weights": [pool[e % len(pool)] for e in range(count)],
+        "shared_expert_weights": expert(h),
+        "latent_weights": create_latent_weights(h, latent, seed=3456),
+    }
+
+
+def moe_shared_input(x):
+    """Different from the shortcut on every row, independent of the padding mask."""
+    return x.flip(-1)
+
+
+def moe_reference(x, sd):
+    """Flash FP32 MoE with biased selection, unbiased combine and a separate shared input."""
+    from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.model import clamped_relu2, rms_norm
+
+    cfg = FlashConfig
+    gate, latent = sd["gate_weights"], sd["latent_weights"]
+    x = x.float()
+    logits = x @ gate["weight"].float().T
+    ids = (logits + gate["e_score_correction_bias"]).topk(cfg.NUM_EXPERTS_PER_TOKEN).indices
+    weights = logits.gather(1, ids).sigmoid()
+    weights = weights / weights.sum(-1, keepdim=True) * cfg.ROUTE_SCALE
+
+    def expert(p, rows):
+        up = rows @ p["up_proj"].float().T
+        return clamped_relu2(up, cfg.ACTIVATION_TANH_CLAMP_SCALE) @ p["down_proj"].float().T
+
+    z = x @ latent["down_proj"].float().T
+    acc = torch.zeros_like(z)
+    for e in torch.unique(ids).tolist():
+        tok, k = (ids == e).nonzero(as_tuple=True)
+        values = expert(sd["routed_expert_weights"][e], z[tok])
+        acc.index_add_(0, tok, values * weights[tok, k, None])
+    routed = rms_norm(acc, latent["norm"], 1e-5, torch.float32) @ latent["up_proj"].float().T
+    return routed + expert(sd["shared_expert_weights"], moe_shared_input(x))
+
+
+FFN_US = 800
+KDA_US = {0: 1320, 1600: 1360}
+RELAY_CORES = 6
+
+
+def ffn_activation(x, clamp):
+    from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.model import clamped_relu2
+
+    return clamped_relu2(x, clamp)
+
+
+def relay_case(mesh, request):
+    from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.model import NemoChonkReference
+    from models.demos.deepseek_v3_d_p.tt.kda.multi_update import TtMultiUpdateKDA
+    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import CHUNK, FlashStage
+
+    if not has_checkpoint():
+        pytest.skip("set M5_CHECKPOINT for the Flash multi-update relay case")
+    ref = NemoChonkReference(os.environ["M5_CHECKPOINT"], layers=(0,))
+    request.addfinalizer(ref.ckpt.close)
+    stage = FlashStage.build(ref.cfg, 0, forward_chunks=1, users=2)
+    state = stage.allocate_caches(mesh)
+    block = TtMultiUpdateKDA(
+        mesh,
+        ref.w[0],
+        stage.layout.geo,
+        chunk_size=stage.layout.chunk,
+        max_seq_len=stage.layout.max_seq,
+        eps=ref.eps,
+        decay_lower_bound=ref.cfg["linear_decay_lower_bound"],
+    )
+    chunks = (
+        (0, 0, 1600),
+        (1, 0, CHUNK),
+        (0, 1600, CHUNK),
+        (1, CHUNK, 1),
+        (0, 4160, 2),
+        (1, 0, CHUNK),
+        (0, 0, CHUNK),
+        (1, CHUNK, CHUNK),
+        (1, 2 * CHUNK, 672),
+        (1, 5792, CHUNK),
+        (1, 8352, 1),
+        (1, 0, 2),
+    )
+    return ref, block, state, flash_stage_reader(mesh, stage, state, ref.cfg), CHUNK, chunks
+
+
+def check_idle_heads(slabs, ends):
+    from models.demos.deepseek_v3_d_p.tests.kda.utils import _device_shards
+
+    # The last two SP owners in each column each have one unused lane.
+    carry = torch.stack(_device_shards(slabs.recurrent))
+    for slot in ends:
+        entry = carry[:, slabs.batch_index(slot, 0)]
+        assert not entry.reshape(4, 4, 3, 128, 128)[2:, :, 2].count_nonzero()
+
+
+DSA_BOX = "Galaxy 4x4"
+REAL_DATA_LAYERS = {"L23-median": 23, "L32-max": 32}
+DSA_US = {0: 1300, 51200: 1950, 512000: 4950, 1_044_480: 7200}
+
+
+def dsa_module():
+    from models.demos.deepseek_v3_d_p.tests.mistral_5_flash import dsa_data
+
+    return dsa_data
+
+
+def dsa_input(layer):
+    return dsa_module().FlashInputs(os.environ["M5_DSA_TRACE"], layer)
+
+
+def rotated_case():
+    def inputs(*args):
+        return dsa_module().rotated_chunks(*args)
+
+    return pytest.param(
+        NAME,
+        (4, 4),
+        2560,
+        torus_x_device_params(fabric_payload_size=STAGE.payload, l1_small_size=STAGE.small_l1),
+        [672, 2560, 641],
+        inputs,
+        marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
+        id=f"{NAME}-4x4",
+    )
+
+
+def _capture_marks(synthetic=False):
+    if not has_checkpoint():
+        return pytest.mark.skip(reason="requires M5_CHECKPOINT")
+    if not synthetic and not os.getenv("M5_DSA_TRACE"):
+        return pytest.mark.skip(reason="requires the 517,120-token M5_DSA_TRACE capture")
+    return ()
+
+
+def real_data_params(box, depths):
+    params = box.device_params(
+        fabric_payload_size=STAGE.payload, l1_small_size=STAGE.small_l1, trace_region_size=32 << 20
+    )
+    return [
+        pytest.param(box.mesh, params, NAME, NAME, layer, depths, id=f"{box.id}-{NAME}-{layer}", marks=_capture_marks())
+        for layer in REAL_DATA_LAYERS
+    ]
+
+
+def crossover_cases():
+    from models.demos.deepseek_v3_d_p.tests.prefill_cases import get_case
+
+    def probe(i, depths, kind, synthetic=False):
+        return pytest.param(
+            get_case(NAME),
+            i,
+            depths,
+            synthetic,
+            id=f"stage{i // STAGE.layers[0]}-layer{i}-{kind}",
+            marks=_capture_marks(synthetic),
+        )
+
+    seam = [FlashConfig.TWO_LEVEL_FROM + j * 2560 for j in (-2, -1, 0)]
+    for i in FlashConfig.DSA_LAYERS:
+        yield probe(i, seam, "switch")
+    for i in REAL_DATA_LAYERS.values():
+        yield probe(i, [512000], "long-code-debug-512k")
+        yield probe(i, [512000, max(DSA_US)], "long-synthetic-512k-1m")

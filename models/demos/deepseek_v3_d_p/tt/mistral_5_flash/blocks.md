@@ -23,11 +23,12 @@ Select the affected shared case with the same launcher.
 | GDP gated normalization and the KDA relay | `kda/components/test_relay_chunk_scan.py` | `galaxy4x4 and raw_output` |
 | MoE real checkpoint and mask replay | `moe_block/test_moe_block_models.py::test_moe_block_accuracy` | `mistral_5_flash and checkpoint` |
 | Routed weight sources and gather | `moe_block/test_flat_gather.py::test_flat_gather_device` | `mistral_5_flash and 4x4` |
+| Three-stream residual read and shortcut | `mistral_5_flash/layers/test_layer.py::test_flash_wide_norm_staging` | `4x4` |
 | Dense FFN rounding and packed prefixes | `pcc/test_ffn.py::test_ffn_packed_prefix_matches_full` | `flash and 4x4` |
 | F1 and F4 MoE layouts | `moe_block/test_moe_block_models.py::test_head_plan_weight_traffic` | `mistral_5_flash and 4x4` |
 | F1/F4 switching and shared expert lanes | `moe_block/test_moe_block_models.py::test_moe_block_chunk_switch` | `mistral_5_flash and 4x4` |
 
-For GDP state changes use `test_kv_cache_table.py::test_hybrid_kv_cache_table -k mistral_5_flash` and the shared KDA `test_dynamic_trace.py`. The Flash relay case compares
+For GDP state changes use `test_kv_cache_table.py::test_hybrid_kv_cache_table -k mistral_5_flash` and the shared KDA `kda/layer/test_dynamic_trace.py::test_multi_update_relay_trace`. The Flash relay case compares
 the projection and exported state with the serial reference before replaying
 the same inputs on the production L1 placement. For the isolated scan run
 `tests/ttnn/integration_tests/kda/test_prepare_chunk_recurrence.py -k multi_update`.

@@ -25,12 +25,10 @@ test_moe_block_perf: traced replays on the real-time program profiler, each op's
 test_k3_moe_block's 4x4 runs. Kimi-K3 Weka cases need $KIMI_K3_CKPT and the golden trace ($KIMI_K3_GOLDEN_TRACE or the
 default) - they skip without them, and fail in CI."""
 
-import json
 import os
 import re
 import time
 from dataclasses import dataclass, replace
-from pathlib import Path
 from typing import Optional
 
 import pytest
@@ -44,7 +42,8 @@ from models.demos.deepseek_v3_d_p.tests.measure.gate import band_failure
 from models.demos.deepseek_v3_d_p.tests.measure.trace import measure_replays
 from models.demos.deepseek_v3_d_p.tests.moe_block.block_cases import MESHES, MODELS
 from models.demos.deepseek_v3_d_p.tests.moe_block.checkpoint import routing_counts
-from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_5_flash import check_worker_l1, flash_checkpoint
+from models.demos.deepseek_v3_d_p.tests.prefill_cases import get_case
+from models.demos.deepseek_v3_d_p.tests.prefill_cases import mistral_5_flash as flash
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
 from tt_py_test_utils_common.measure.accuracy import measure_accuracy
 from tt_py_test_utils_common.moe_block_op_checks import (
@@ -381,7 +380,7 @@ def _to_host(y_tt, mesh_device, chunk, H, case: Optional[BlockCase] = None):
 
 # ---------------------------------------------------------------------------------------------------------- the tests
 ACCURACY_CASES = CASES.copy()
-if os.getenv("M5_CHECKPOINT"):
+if flash.has_checkpoint():
     ACCURACY_CASES.append(BlockCase("mistral_5_flash", "4x4", 2560, weights="checkpoint", layer=5, pad=(0, 8)))
 
 
@@ -391,9 +390,8 @@ if os.getenv("M5_CHECKPOINT"):
 def test_moe_block_accuracy(case, mesh_device, device_params, request):
     m = MODELS[case.model]
     if case.weights == "checkpoint":
-        from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.moe_reference import checkpoint_case
-
-        ffn, x, shared, want, check = checkpoint_case(mesh_device, case, request)
+        fixture = get_case(case.model).moe_replay()
+        ffn, x, shared, want, check = fixture.checkpoint_case(mesh_device, case, request)
         run = _Run(ffn, x, want, m.pcc, pad=case.pad, shared_tt=shared)
     else:
         run = _setup(case, mesh_device)
@@ -1005,34 +1003,20 @@ def _landing_params(stages=None):
 
 @_parametrize(
     [BlockCase(m, "4x4", 2560) for m in ("glm53", "kimi_k3_1", "mistral_large_4_stage")]
-    + [c for c in CASES if c.model == "mistral_5_flash" and c.pad is None]
+    + [c for c in CASES if MODELS[c.model].check_plan and c.pad is None]
 )
 @pytest.mark.skipif(not is_blackhole(), reason="Blackhole only")
 def test_head_plan_weight_traffic(case, mesh_device, device_params):
     """Check the 4x4 weight formats and routed layout without running any kernels."""
     from models.demos.deepseek_v3_d_p.tt.moe_block import moe_block_ffn as mbf
 
-    model = case.model
-    m = MODELS[model]
-    flash = model == "mistral_5_flash"
+    m = MODELS[case.model]
     width = len(case.chunks) if case.chunks else 1
     try:
         ffn = mbf.TtMoEBlockFfn(mesh_device, m.cfg, layer_idx=m.layer)
         block = ffn._block(case.chunk, width)
-        plan = block.head_fit.planned[0]
-        if flash:
-            assert block.resources.config.forward_chunks == width
-            assert block.splits == 1 and plan.layout.row_chunks >= 1
-            from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.moe_reference import check_routed_traffic
-
-            layout = ffn._routed_layout(block)
-            check_routed_traffic(layout)
-            assert layout["down_k_tiles"] == 28 and layout["down_columns_per_core"] == [8] * 48
-            assert sorted(zip(layout["down_k_first"], layout["down_first_columns"], strict=True)) == [
-                (k, c) for k in range(0, 224, 28) for c in range(0, 48, 8)
-            ]
-            writers = [c for k, c in zip(layout["down_k_first"], layout["down_out_first"], strict=True) if k < 112]
-            assert sorted(writers) == list(range(0, 48, 2))
+        if m.check_plan:
+            m.check_plan(ffn, block, width)
         assert block.dtypes.shared_weights == ttnn.bfloat8_b
         assert block.dtypes.shared_fidelity == ttnn.MathFidelity.HiFi2
         assert block.dtypes.routed_weights == ttnn.bfloat4_b
@@ -1211,11 +1195,9 @@ def test_moe_block_chunk_switch(model, mesh, mesh_device, device_params):
     H = m.cfg.EMB_SIZE
     sd = m.state_dict(R * C)
     try:
-        if model == "mistral_5_flash":
-            a, b = 2560, 10240
-        elif mesh == "xy4":
-            # Exercise a single head pack across different row chunk counts.
-            a, b = 2560, 5120
+        switch = m.packed_switch or ((2560, 5120) if mesh == "xy4" else None)
+        if switch:
+            a, b = switch
         else:
             keys = {}
             for chunk in LANDING_CHUNKS[model]:
@@ -1233,7 +1215,7 @@ def test_moe_block_chunk_switch(model, mesh, mesh_device, device_params):
             a, b = pick
 
         cases = {c: BlockCase(model, mesh, c) for c in (a, b)}
-        if mesh == "xy4" or model == "mistral_5_flash":
+        if switch:
             cases[b] = replace(cases[b], chunks=tuple((i, i * a, (i + 1) * a) for i in range(b // a)))
         runs = {c: _setup(case, mesh_device, COMBINE_SNAP, landing=None, sd=sd) for c, case in cases.items()}
         outputs = {}
@@ -1255,11 +1237,11 @@ def test_moe_block_chunk_switch(model, mesh, mesh_device, device_params):
             if first == b and runs[b].shared_tt is not None:
                 # F4 reads each shared input independently. F1 updates the address at each K step.
                 # Compare before the tail, using all four distinct lanes on every SP rank.
-                def shared(c):
+                def shared(ffn, c):
                     t = ffn._block(c, runs[c].F).last_head.shared_expert_output
                     return _to_host(t, mesh_device, c, H).reshape(R, -1, a // R, H)
 
-                packed = shared(b)
+                packed = shared(ffn, b)
                 assert packed.abs().amax() > 0
                 xs, ys = (ttnn.split(t, a // R, dim=2) for t in (runs[b].x_tt, runs[b].shared_tt))
                 for i, (x, y) in enumerate(zip(xs, ys, strict=True)):
@@ -1267,7 +1249,7 @@ def test_moe_block_chunk_switch(model, mesh, mesh_device, device_params):
                     # A different TP reduction order is legal across widths. Bound the
                     # relative RMS error by BF16 unit roundoff before the tail.
                     result = measure_accuracy(
-                        shared(a)[:, 0],
+                        shared(ffn, a)[:, 0],
                         packed[:, i],
                         name=f"shared expert F1 vs packed lane {i}",
                         pcc_threshold=0.9999,
@@ -1524,67 +1506,44 @@ def _measure_checkpoint(mesh, run):
     return actual, row
 
 
-@flash_checkpoint("moe", 5, 41)
+@flash.checkpoint("moe", 5, 41)
 @torch.inference_mode()
-def test_moe_block_checkpoint_perf(mesh_device, device_params, layer):
-    from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.moe_reference import (
-        checkpoint_replays,
-        moe_fixture_starts,
-        moe_replay_groups,
-    )
-
-    root = Path(os.environ["M5_CHECKPOINT"])
-    inputs = Path(os.environ["M5_BLOCK_INPUTS"])
-    starts = moe_fixture_starts(int(os.getenv("M5_MOE_START", "0")), int(os.getenv("M5_MOE_CHUNKS", "1")))
-    extra = os.getenv("M5_MOE_EXTRA_REPLAYS")
-    groups = (
-        moe_replay_groups(inputs, starts, os.environ["M5_GOLDEN"], json.loads(extra))
-        if extra
-        else [(inputs, starts, None)]
-    )
+def test_moe_block_checkpoint_perf(mesh_device, device_params, layer, block_case):
+    replay = block_case.moe_replay()
+    root, groups = replay.checkpoint_groups()
     try:
-        failures, misses = checkpoint_replays(mesh_device, root, [layer], groups, 1, measure=_measure_checkpoint)
+        failures, misses = replay.checkpoint_replays(mesh_device, root, [layer], groups, 1, measure=_measure_checkpoint)
     finally:
         _release_blocks(mesh_device)
     assert_no_perf_failures(failures)
     assert not misses, misses
 
 
-@pytest.mark.uncollect_if(
-    pred=lambda **_: os.getenv("PREFILL_MODEL") != "mistral_5_flash"
-    or os.getenv("TT_RUN_RANK") not in {"0", "1"}
-    or not all(
-        os.getenv(k)
-        for k in ("M5_CHECKPOINT", "M5_BLOCK_INPUTS", "M5_GOLDEN", "M5_MOE_EXTRA_REPLAYS", "PREFILL_TTNN_CACHE")
-    )
-)
+@pytest.mark.uncollect_if(pred=lambda **_: not flash.serving_inputs_available())
 @pytest.mark.timeout(7200)
 @torch.inference_mode()
 def test_serving_moe(monkeypatch):
     from models.demos.common.prefill.runners import prefill_runner as runner
-    from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.config import load_config
-    from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.moe_reference import checkpoint_replays, serving_moe_inputs
-    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.model_config import FlashConfig
 
-    assert runner.ADAPTER.name == "mistral_5_flash"
-    assert runner.NUM_USERS == FlashConfig.MAX_USERS and runner.FORWARD_CHUNKS in (1, 4)
-    assert runner._FABRIC_PAYLOAD_SIZE == FlashConfig.FABRIC_PAYLOAD_SIZE
-    assert runner.D2D_RELAY
+    case = get_case(runner.ADAPTER.name)
+    profile = case.STAGE
+    assert runner.NUM_USERS == profile.slots and runner.FORWARD_CHUNKS in profile.widths
+    assert runner._FABRIC_PAYLOAD_SIZE == profile.payload
+    assert runner.D2D_RELAY == profile.relay
     assert os.getenv("MOE_PERF_BARRIER", "1") == "1"
-    root = Path(os.environ["M5_CHECKPOINT"])
-    cfg = load_config(root)
-    stages, groups = serving_moe_inputs(cfg, root, os.environ)
+    replay = case.moe_replay()
+    root, stages, groups = replay.serving_groups()
     if not ttnn.distributed_context_is_initialized():
         ttnn.init_distributed_context()
     assert int(ttnn.distributed_context_get_size()) == 2
     rank = int(ttnn.distributed_context_get_rank())
     layers = stages[rank]
-    print(f"Flash MoE rank={rank} testing {len(layers)}/18 layers {layers}", flush=True)
+    print(f"{profile.name} MoE rank={rank} testing {len(layers)} layers {layers}", flush=True)
     monkeypatch.setattr(runner, "_TRACE_REGION_SIZE", 256 << 20)
     with runner._runner_mesh(rank, 2) as mesh:
-        check_worker_l1(mesh)
+        case.check_worker_l1(mesh)
         try:
-            failures, misses = checkpoint_replays(
+            failures, misses = replay.checkpoint_replays(
                 mesh, root, layers, groups, runner.FORWARD_CHUNKS, measure=_measure_checkpoint, serving=True
             )
             ttnn.distributed_context_barrier()

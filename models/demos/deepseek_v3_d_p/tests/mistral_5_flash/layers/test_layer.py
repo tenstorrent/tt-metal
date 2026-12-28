@@ -164,3 +164,60 @@ def test_packed_layer(mesh_device, device_params, layer):
             error = ((a - b).norm() / b.norm()).item()
             print(f"Flash packed layer={layer} lane={i} error={error:.6f}")
             assert error <= 0.01
+
+
+@flash_stage_mesh(trace_region_size=16 << 20)
+@pytest.mark.parametrize("capacity", [1, 4])
+def test_flash_wide_norm_staging(mesh_device, device_params, capacity):
+    """Compare direct L1 reads and the packed shortcut trace with two independent DRAM reads."""
+    from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import chunk_to_device
+    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.wide import TtWideRead
+    from tt_py_test_utils_common.measure.trace import TracedStep
+
+    mesh = mesh_device
+    gen = torch.Generator().manual_seed(23)
+    logits, gamma = torch.randn(3, generator=gen), torch.randn(5632, generator=gen)
+    rows = CHUNK // mesh.shape[0]
+    limit = rows * capacity if capacity > 1 else None
+    reader = TtWideRead(mesh, logits, gamma, 1e-5, row_capacity=limit)
+    fixed = TtWideRead(mesh, logits, gamma, 1e-5) if limit else reader
+    shortcut = TtWideRead(
+        mesh, torch.randn(3, generator=gen), torch.randn(5632, generator=gen), 1e-5, row_capacity=limit
+    )
+    heights = (4, 1, 3, 2) if limit else (1,)
+    # F4 varies the live height on each chip. F1 also checks a distinct input on each SP row.
+    length, dims = (rows, (None, 3)) if limit else (CHUNK, (2, 3))
+    inputs = [
+        chunk_to_device(mesh, torch.randn(1, 3, n * length, 5632, generator=gen).bfloat16(), dims) for n in heights
+    ]
+
+    def dram_read(r, x):
+        mixture = r.mix(x)
+        assert mixture.memory_config() == ttnn.L1_MEMORY_CONFIG
+        return r._normalize_shard(ttnn.to_memory_config(mixture, ttnn.DRAM_MEMORY_CONFIG))
+
+    def reads():
+        return [out for x in inputs for out in (reader(x), *reader.read_with_shortcut(x, shortcut))]
+
+    expected = []
+    for x in inputs:
+        target = dram_read(fixed, x)
+        expected.extend((target, target, dram_read(shortcut, x)))
+
+    def compare(outputs):
+        for actual, reference in zip(outputs, expected, strict=True):
+            assert actual.memory_config() == ttnn.DRAM_MEMORY_CONFIG
+            assert actual.shape == reference.shape and actual.dtype == reference.dtype == ttnn.bfloat16
+            if not os.getenv("TT_METAL_MOCK_CLUSTER_DESC_PATH"):
+                for a, b in zip(ttnn.get_device_tensors(actual), ttnn.get_device_tensors(reference), strict=True):
+                    torch.testing.assert_close(ttnn.to_torch(a), ttnn.to_torch(b), rtol=0, atol=0)
+
+    compare(reads())
+    programs = mesh.num_program_cache_entries()
+    with TracedStep(mesh, reads, compile_runs=0) as trace:
+        trace.capture()
+        assert mesh.num_program_cache_entries() == programs
+        for _ in range(10):
+            trace.replay(sync=False)
+        ttnn.synchronize_device(mesh)
+        compare(trace.output)

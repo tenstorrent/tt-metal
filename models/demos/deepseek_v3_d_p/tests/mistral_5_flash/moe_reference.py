@@ -610,3 +610,54 @@ def checkpoint_replays(mesh, root, layers, groups, width, *, measure, serving=Fa
             del ref
     assert total == len(layers) * sum(len(starts) for _, starts, _ in groups)
     return failures, misses
+
+
+def gather_weights(mesh, tmp_path, monkeypatch):
+    """Check cold, warm and uncached owner shards, then return both end experts for the device gather."""
+
+    ref = NemoChonkReference(os.environ["M5_CHECKPOINT"], layers=[5])
+    try:
+        w = ref.w[5]
+        root = claim_routed_cache(tmp_path, ref.ckpt, mesh.arch())
+        op = build_moe(mesh, 5, w, cache_path=root)
+
+        def sources():
+            return [
+                ttnn.to_torch(t).clone()
+                for s in op._host_sources([0], nongated=True)
+                for t in ttnn.get_device_tensors(s)
+            ]
+
+        cold = sources()
+
+        def reject(*args):
+            raise AssertionError("warm routed cache dequantized a checkpoint matrix")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(w["experts"], "weight", reject)
+            assert all(torch.equal(a, b) for a, b in zip(cold, sources(), strict=True))
+        op.host_source_cache = None
+        assert all(torch.equal(a, b) for a, b in zip(cold, sources(), strict=True))
+        return [tuple(w["experts"].weight(i, k).T.contiguous() for k in ("w1", "w2")) for i in (0, 511)]
+    finally:
+        ref.ckpt.close()
+
+
+def serving_groups():
+    from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.config import load_config
+
+    root = Path(os.environ["M5_CHECKPOINT"])
+    return root, *serving_moe_inputs(load_config(root), root, os.environ)
+
+
+def checkpoint_groups():
+    root = Path(os.environ["M5_CHECKPOINT"])
+    inputs = Path(os.environ["M5_BLOCK_INPUTS"])
+    starts = moe_fixture_starts(int(os.getenv("M5_MOE_START", "0")), int(os.getenv("M5_MOE_CHUNKS", "1")))
+    extra = os.getenv("M5_MOE_EXTRA_REPLAYS")
+    groups = (
+        moe_replay_groups(inputs, starts, os.environ["M5_GOLDEN"], json.loads(extra))
+        if extra
+        else [(inputs, starts, None)]
+    )
+    return root, groups

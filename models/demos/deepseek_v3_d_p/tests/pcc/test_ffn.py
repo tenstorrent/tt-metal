@@ -30,7 +30,7 @@ from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
 )
 from models.demos.deepseek_v3_d_p.tests.measure.trace import device_samples_us, measure_replays
 from models.demos.deepseek_v3_d_p.tests.operator_shapes import ProShape
-from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_5_flash import flash_checkpoint, recorded_layer
+from models.demos.deepseek_v3_d_p.tests.prefill_cases import mistral_5_flash as flash
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.model_config import FlashConfig
 from models.demos.deepseek_v3_d_p.tt.moe.tt_shared_expert import (
     ACTIVATION_CLAMPED_SILU_GLU,
@@ -394,13 +394,13 @@ def test_ffn_fused_rows_position_invariant(mesh_device, device_params, num_links
             )
 
 
-def _fused_ffn(mesh_device, device_params, rows, config=GLM53Config):
+def _fused_ffn(mesh_device, device_params, rows, config=GLM53Config, activation=None):
     tp_axis = 1
     emb_dim, hidden_dim = config.EMB_SIZE, config.INTERMEDIATE_SIZE
     torch.manual_seed(0)
     weights = {}
     options = {}
-    if config is FlashConfig:
+    if activation:
         from models.demos.deepseek_v3_d_p.tt.projections import hifi4_fp32_config
 
         options.update(
@@ -435,22 +435,22 @@ def _fused_ffn(mesh_device, device_params, rows, config=GLM53Config):
         dtype=ttnn.bfloat16,
     )
     expected = None
-    if not tt_model.gated:
-        from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.model import clamped_relu2
-
-        z = clamped_relu2((x @ weights["up_proj"].T).bfloat16(), config.ACTIVATION_TANH_CLAMP_SCALE)
+    if activation:
+        assert not tt_model.gated
+        z = activation((x @ weights["up_proj"].T).bfloat16(), config.ACTIVATION_TANH_CLAMP_SCALE)
         expected = z.float() @ weights["down_proj"].T
     return tt_model, tt_input, expected
 
 
 @pytest.mark.skipif(not is_blackhole(), reason="Blackhole only")
 @pytest.mark.parametrize(
-    "mesh_device, device_params, config",
+    "mesh_device, device_params, config, activation",
     [
         pytest.param(
             (8, 4),
             torus_xy_device_params(fabric_payload_size=GLM53Config.FABRIC_PAYLOAD_SIZE),
             GLM53Config,
+            None,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
             id="torus-xy-8x4",
         ),
@@ -460,16 +460,17 @@ def _fused_ffn(mesh_device, device_params, rows, config=GLM53Config):
                 fabric_payload_size=FlashConfig.FABRIC_PAYLOAD_SIZE, l1_small_size=FlashConfig.L1_SMALL_SIZE
             ),
             FlashConfig,
+            flash.ffn_activation,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
             id="flash-torus-x-4x4",
         ),
     ],
     indirect=["mesh_device", "device_params"],
 )
-def test_ffn_packed_prefix_matches_full(mesh_device, device_params, config):
+def test_ffn_packed_prefix_matches_full(mesh_device, device_params, config, activation):
     """A change of pack height must not perturb the inputs to the next MoE router."""
     chunk = PREFILL_CHUNK_TOKENS_PER_CHIP
-    model, x, expected = _fused_ffn(mesh_device, device_params, 4 * chunk, config)
+    model, x, expected = _fused_ffn(mesh_device, device_params, 4 * chunk, config, activation)
     model.prepare_fused(4 * chunk if model.gated else chunk)
     full = model(x, packed=True)
     if expected is not None:
@@ -554,14 +555,11 @@ def test_ffn_ring_ring_4x4_perf(mesh_device, device_params):
 
 
 # Two HiFi4 matrices on line × ring. Keep the seven-sample device clock used above.
-FLASH_FFN_US = 800
+checkpoint_layer = pytest.fixture(flash.recorded_layer)
 
 
-checkpoint_layer = pytest.fixture(recorded_layer)
-
-
-@flash_checkpoint("ffn", 0)
-def test_ffn_checkpoint_perf(mesh_device, device_params, layer, checkpoint_layer):
+@flash.checkpoint("ffn", 0)
+def test_ffn_checkpoint_perf(mesh_device, device_params, layer, checkpoint_layer, block_case):
     from models.demos.deepseek_v3_d_p.tests.measure.gate import median_ceiling
     from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import chunk_to_device
     from tt_py_test_utils_common.measure.accuracy import assert_accurate
@@ -570,7 +568,7 @@ def test_ffn_checkpoint_perf(mesh_device, device_params, layer, checkpoint_layer
     block, values = checkpoint_layer
     x = chunk_to_device(mesh_device, values["ffn_norm"].bfloat16()[None, None], [2, 3])
     actual, times = measure_replays(mesh_device, lambda: block.feed_forward(x))
-    label = f"Flash F1 L{layer} FFN"
+    label = f"{block_case.NAME} F1 L{layer} FFN"
     assert_accurate(values["mlp_out"], actual, name=label, pcc_threshold=0.99, nrmse_threshold=0.10)
     print(label, times)
-    assert_no_perf_failures([median_ceiling(label + " device", times["device_us"], FLASH_FFN_US, count=7)])
+    assert_no_perf_failures([median_ceiling(label + " device", times["device_us"], block_case.FFN_US, count=7)])
