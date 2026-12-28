@@ -426,9 +426,12 @@ The fabric config tells the runtime which routing strategy to use.
 | `FABRIC_1D_RING` | Ring routing (1D Torus, endpoints connected) |
 | `FABRIC_1D_NEIGHBOR_EXCHANGE` | Direct neighbor-only routing, no forwarding |
 | `FABRIC_2D` | Full mesh routing with row/column turns (recommended for generic workloads) |
+| `FABRIC_2D_TORUS_X` | 2D routing with deadlock avoidance (torus wraparound) along the X axis |
+| `FABRIC_2D_TORUS_Y` | 2D routing with deadlock avoidance (torus wraparound) along the Y axis |
+| `FABRIC_2D_TORUS_XY` | 2D routing with deadlock avoidance (torus wraparound) along both X and Y axes |
 | `CUSTOM` | Custom configuration |
 
-**Choosing the right config:** Use `FABRIC_2D` for most workloads. It allows routing between any set of chips on a cluster and is the easiest to use. This is also the only config that allows intermesh traffic. Use `FABRIC_1D` variants for high-performance, highly customized workloads that send traffic along a single axis and don't require intermesh communication. `DISABLED` is for single-mesh workloads that don't need fabric at all. If you're unsure, start with `FABRIC_2D`.
+**Choosing the right config:** Use `FABRIC_2D` for most workloads. It allows routing between any set of chips on a cluster and is the easiest to use. This is also the only config that allows intermesh traffic. Use `FABRIC_1D` variants for high-performance, highly customized workloads that send traffic along a single axis and don't require intermesh communication. Use the `FABRIC_2D_TORUS_X`, `FABRIC_2D_TORUS_Y`, or `FABRIC_2D_TORUS_XY` variants of 2D routing when the mesh has torus wraparound links along that axis (or both axes). `DISABLED` is for single-mesh workloads that don't need fabric at all. If you're unsure, start with `FABRIC_2D`.
 
 ### 6.3 Setting Fabric Configuration
 
