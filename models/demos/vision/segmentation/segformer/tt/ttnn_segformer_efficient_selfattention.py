@@ -18,6 +18,24 @@ from models.demos.vision.segmentation.segformer.tt.common import (
 SCORES_ROW_TILES_PER_CORE = 8
 
 
+def split_heads(tensor, num_heads, memory_config, transpose=False):
+    """[batch, 1, tokens, heads * head_size] as [batch, heads, tokens, head_size], or with transpose as
+    [batch, heads, head_size, tokens], interleaved in memory_config. tensor is deallocated.
+
+    The channels are moved to the rows first, so that the reshape splits whole rows of tiles: every head
+    stays tile aligned whatever the number of heads.
+    """
+    batch, _, tokens, channels = tensor.shape
+    channels_first = ttnn.transpose(tensor, -2, -1, memory_config=memory_config)
+    ttnn.deallocate(tensor)
+    heads = ttnn.reshape(channels_first, (batch, num_heads, channels // num_heads, tokens))
+    if transpose:
+        return heads
+    tokens_first = ttnn.transpose(heads, -2, -1, memory_config=memory_config)
+    ttnn.deallocate(heads)
+    return tokens_first
+
+
 class TtSegformerEfficientSelfAttention:
     def __init__(self, hidden_size, num_attention_heads, parameters, sequence_reduction_ratio):
         self.hidden_size = hidden_size
@@ -64,7 +82,7 @@ class TtSegformerEfficientSelfAttention:
         if self.num_attention_heads == 1:
             query_layer = query
         else:
-            query_layer = ttnn.experimental.nlp_create_qkv_heads_segformer(query, memory_config=memory_config)[0]
+            query_layer = split_heads(query, self.num_attention_heads, memory_config)
 
         if self.sr_ratio > 1:
             batch_size, num_channels = hidden_states.shape[0], hidden_states.shape[-1]
@@ -93,12 +111,12 @@ class TtSegformerEfficientSelfAttention:
             core_grid=key_value_grid,
             dtype=ttnn.bfloat8_b,
         )
-        # The scores matmul takes the keys and values interleaved: splitting the heads interleaves them.
+        # The scores matmul takes the keys transposed and the values interleaved: splitting the heads does both.
         if self.num_attention_heads == 1:
             key_layer = ttnn.to_memory_config(key, memory_config, dtype=ttnn.bfloat8_b)
+            key_layer = ttnn.permute(key_layer, (0, 1, 3, 2))
         else:
-            key_layer = ttnn.experimental.nlp_create_qkv_heads_segformer(key, memory_config=memory_config)[0]
-        key_layer = ttnn.permute(key_layer, (0, 1, 3, 2))
+            key_layer = split_heads(key, self.num_attention_heads, memory_config, transpose=True)
 
         value = ttnn.linear(
             hidden_states,
@@ -112,7 +130,7 @@ class TtSegformerEfficientSelfAttention:
         if self.num_attention_heads == 1:
             value_layer = ttnn.to_memory_config(value, memory_config, dtype=ttnn.bfloat8_b)
         else:
-            value_layer = ttnn.experimental.nlp_create_qkv_heads_segformer(value, memory_config=memory_config)[0]
+            value_layer = split_heads(value, self.num_attention_heads, memory_config)
 
         query_layer = ttnn.to_layout(query_layer, ttnn.TILE_LAYOUT)
 
@@ -144,7 +162,8 @@ class TtSegformerEfficientSelfAttention:
             memory_config=sharded_output_memory_config(device, block=False),
             dtype=ttnn.bfloat8_b,
         )
-        ttnn.deallocate(value)
+        if self.num_attention_heads == 1:
+            ttnn.deallocate(value)
         ttnn.deallocate(value_layer)
 
         if not output_attentions:
