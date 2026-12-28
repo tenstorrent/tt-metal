@@ -116,6 +116,13 @@ class Generator(WarmupForwardMixin):
             raise ValueError(f"slot_remap entries must be in [0, {batch_size})")
         rope_setup.rope_deltas = rope_setup.rope_deltas.index_select(0, indices).clone()
 
+    def warmup_model_decode(self, kv_cache, *args, **kwargs):
+        # The shared generator stages both decode variants before it captures either.
+        return self._ttt_generator.warmup_model_decode([kv_cache], *args, **kwargs)
+
+    def release_persistent_capture(self):
+        self._ttt_generator.release_persistent_capture()
+
     def decode_forward(
         self,
         tokens,
@@ -131,6 +138,8 @@ class Generator(WarmupForwardMixin):
         reload_page_table: bool,
         reload_sampling_params: bool,
         reset_sampling_state: bool,
+        prompt_tokens=None,
+        output_tokens=None,
     ):
         return self._ttt_generator.decode_forward(
             tokens=tokens,
@@ -145,6 +154,8 @@ class Generator(WarmupForwardMixin):
             reload_page_table=reload_page_table,
             reload_sampling_params=reload_sampling_params,
             reset_sampling_state=reset_sampling_state,
+            prompt_tokens=prompt_tokens,
+            output_tokens=output_tokens,
         )
 
     def prefill_forward_single_user_text(

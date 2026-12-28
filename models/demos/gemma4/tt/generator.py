@@ -756,6 +756,24 @@ class ChunkedPrefillPageTableGuardMixin:
                 return True
         return False
 
+    def _prefill_forward_text_impl(self, *args, sampling_params=None, **kwargs):
+        # Single-user eager and deferred traced lm_head normally gather for the
+        # host consumer. The device sampler needs the same TP shards as decode.
+        # Scope this to each call: nested warmup can request host logits, and
+        # later host-sampling calls must retain their full-vocabulary output.
+        previous = [getattr(model, "_prefill_keep_logits_sharded", False) for model in self.model]
+        for model in self.model:
+            model._prefill_keep_logits_sharded = (
+                sampling_params is not None
+                and getattr(model, "_supports_on_device_sampling", False)
+                and model.sampling is not None
+            )
+        try:
+            return super()._prefill_forward_text_impl(*args, sampling_params=sampling_params, **kwargs)
+        finally:
+            for model, value in zip(self.model, previous):
+                model._prefill_keep_logits_sharded = value
+
     def _prepare_decode_trace_once(self, kv_cache, page_table, on_device_sampling):
         """Opt out of the hoisted decode-trace preparation (upstream #53551).
 
@@ -3151,7 +3169,7 @@ class ChunkedPrefillPageTableGuardMixin:
 
     def _g4_sampling_trace_replay_ok(self, sampling_module, grammar_bitmask) -> bool:
         """Whether this sample may go through the sampler's trace: the plain keys only (no penalties, log probs or
-        grammar mask: those programs allocate per step and stay eager, as the explicit-seed path does inside
+        grammar mask: those programs allocate per step and stay eager, as explicit seeds on the bounded sampler do inside
         ``SamplingGenerator.sample``), and outside the warmup only a key whose trace is already captured (a lazy
         capture under a live request would allocate under the decode trace's allocation guard)."""
         if grammar_bitmask is not None or sampling_module._penalties_active:
@@ -3166,12 +3184,13 @@ class ChunkedPrefillPageTableGuardMixin:
         return slot["id"] is not None
 
     def _g4_capture_sampling_traces(self, prepared, recorded) -> None:
-        """After a decode-trace capture outside the warmup (a guard re-capture, a bucket first used late): capture
-        the plain greedy (force-argmax) key this bucket replays, bound to the key's logits and token-feedback
-        buffers, so it does not fall back to eager sampling for the rest of the process (a drawing key samples eagerly:
-        its seeds change every step, ``_Gemma4HostSeedManager``). Only keys whose programs ran before are captured
-        (``skip_precompile``: a pre-compile pass would overwrite the feedback token of a live request)."""
-        if not prepared.get("on_device_sampling") or self._g4_decode_warmup_open():
+        """Bind sampling traces to the logits and feedback buffers of the new decode bucket.
+
+        The shared sampler precompiles both full-vocabulary programs. Capture both while the decode
+        buffers are available because the allocation guard prevents lazy capture during serving.
+        The bounded sampler reuses its warmed greedy trace and runs random draws eagerly.
+        """
+        if not prepared.get("on_device_sampling"):
             return
         _trace_ids, tt_out_trace, *device_inputs = recorded
         warm = self.__dict__.get("_g4_sampling_warm_keys", set())
@@ -3179,10 +3198,14 @@ class ChunkedPrefillPageTableGuardMixin:
             sampling = getattr(model, "sampling", None)
             if sampling is None or not self._g4_sampling_trace_on(i):
                 continue
+            tt_sampling = sampling.tt_sampling
+            wide = getattr(tt_sampling, "ttnn_sampler", None)
+            if wide is None and self._g4_decode_warmup_open():
+                continue
             logits = tt_out_trace[i]
             logits = logits[0] if isinstance(logits, tuple) else logits
             tt_out_tok = self._decode_token_feedback_buffer(model, device_inputs[i])
-            tt_sampling = sampling.tt_sampling
+            active_state = wide.state if wide is not None else None
             log_probs = tt_sampling.log_probs_calculator
             saved = (
                 sampling._penalties_active,
@@ -3195,6 +3218,14 @@ class ChunkedPrefillPageTableGuardMixin:
                 sampling._penalties_active = False
                 sampling._log_probs_active = False
                 log_probs.set_log_probs_mode(False, num_logprobs=0)
+                if wide is not None:
+                    tt_sampling._force_argmax_sampling = False
+                    for state in wide.states.values():
+                        wide.state = state
+                        _, slot = sampling._trace_slot(False, False, False, False)
+                        if slot["id"] is None:
+                            sampling.capture_trace(logits, tt_out_tok=tt_out_tok, skip_precompile=True)
+                    continue
                 if (False, False, True) in warm and tt_sampling._allow_force_argmax_sampling:
                     tt_sampling._force_argmax_sampling = True
                     _, slot = sampling._trace_slot(False, False, True, False)
@@ -3205,6 +3236,8 @@ class ChunkedPrefillPageTableGuardMixin:
                             sampling._active_trace_bucket,
                         )
             finally:
+                if wide is not None:
+                    wide.state = active_state
                 sampling._penalties_active = saved[0]
                 sampling._log_probs_active = saved[1]
                 tt_sampling._force_argmax_sampling = saved[2]
@@ -3449,6 +3482,11 @@ class ChunkedPrefillPageTableGuardMixin:
         if sampling_params is None:
             self._apply_sampling_slot_remap(slot_remap)
         return tt_decode_output
+
+    def _any_trace_captured(self):
+        # Release does not clear request history. A new bucket must not run the
+        # first-use warmup sweep, which zeros live penalty counters.
+        return bool(getattr(self, "_g4_released_decode_keys", None)) or super()._any_trace_captured()
 
     def _decode_trace_key(self, on_device_sampling, tokens):
         return on_device_sampling, int(tokens[0].shape[0]) if tokens else 1
@@ -3880,6 +3918,8 @@ class ChunkedPrefillPageTableGuardMixin:
         # The bound input/output tensors are only dropped, not freed: the sampler and the serving loop
         # may still hold the token/log-prob outputs of the last step. The old buffers stay allocated,
         # which also keeps the re-capture from landing on them.
+        self._g4_released_decode_keys = getattr(self, "_g4_released_decode_keys", set())
+        self._g4_released_decode_keys.update(key for key, tids in self.trace_ids_decode.items() if tids)
         self.trace_ids_decode = defaultdict(lambda: None)
         self.trace_inputs_decode = defaultdict(lambda: None)
         self.trace_output_decode = defaultdict(lambda: None)
@@ -3888,7 +3928,6 @@ class ChunkedPrefillPageTableGuardMixin:
         # it cleared the token would go to the warmup dummy and the next step would replay the old token.
         self.prev_page_table = None
         self._g4_trace_alloc_baseline = {}
-        self._g4_recapture_without_precompile = True
         (logger.info if in_warmup else logger.warning)("Gemma4: released {} decode trace(s): {}", released, reason)
         return released
 
@@ -3919,11 +3958,9 @@ class ChunkedPrefillPageTableGuardMixin:
         if self.trace_ids_decode[decode_trace_key] and self._g4_trace_guard_should_recapture(decode_trace_key):
             self._g4_release_decode_traces("device allocations grew after the decode-trace capture")
         if not self.trace_ids_decode[decode_trace_key]:
-            # A re-capture after a guard release happens inside a live request: the programs are warm,
-            # and the compile pass would run the sampler's warmup-only precompile (all configs, token
-            # count update) against that request's device state, so only the graph is recorded.
-            skip_precompile = skip_precompile or bool(getattr(self, "_g4_recapture_without_precompile", False))
-            self._g4_recapture_without_precompile = False
+            # A released host trace cannot certify device programs, or a different batch size.
+            released = getattr(self, "_g4_released_decode_keys", set())
+            skip_precompile = skip_precompile or decode_trace_key in released
             self._g4_sampling_trace_bucket = batch  # the sampling traces of this capture (GEMMA4_SAMPLING_TRACE)
             trace_ids, tt_out_trace, *device_inputs = self._capture_decode_trace_text(
                 tokens,
@@ -3936,6 +3973,7 @@ class ChunkedPrefillPageTableGuardMixin:
             self.trace_ids_decode[decode_trace_key] = trace_ids
             self.trace_inputs_decode[decode_trace_key] = device_inputs
             self.trace_output_decode[decode_trace_key] = tt_out_trace
+            released.discard(decode_trace_key)
             self._g4_note_decode_trace_captured(decode_trace_key)
             self._g4_alloc_dump(f"cap_b{batch}_")
 
@@ -4082,24 +4120,6 @@ class Gemma4Generator(ChunkedPrefillPageTableGuardMixin, Generator):
         # The batch key of the last decode step (batch-keyed decode traces / async-ahead feedback, mixin); None
         # until the first step. Was unreachable after ``_mock_tokens``'s return.
         self._prev_decode_batch = None
-
-    def _prefill_forward_text_impl(self, *args, sampling_params=None, **kwargs):
-        # Single-user eager and deferred traced lm_head normally gather for the
-        # host consumer. The device sampler needs the same TP shards as decode.
-        # Scope this to each call: nested warmup can request host logits, and
-        # later host-sampling calls must retain their full-vocabulary output.
-        previous = [getattr(model, "_prefill_keep_logits_sharded", False) for model in self.model]
-        for model in self.model:
-            model._prefill_keep_logits_sharded = (
-                sampling_params is not None
-                and getattr(model, "_supports_on_device_sampling", False)
-                and model.sampling is not None
-            )
-        try:
-            return super()._prefill_forward_text_impl(*args, sampling_params=sampling_params, **kwargs)
-        finally:
-            for model, value in zip(self.model, previous):
-                model._prefill_keep_logits_sharded = value
 
     def _mock_tokens(self, batch_size, seq_len, kv_cache, model_id):
         """Warmup tokens with *unique* per-user page-table rows.

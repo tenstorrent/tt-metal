@@ -263,7 +263,7 @@ small errors listed below.
   draw fresh noise with no host write. `SamplingGenerator` keys its trace slots on `full_vocab`.
 - Optional args: `full_vocab_sampling_cores` (noise cores per device, default 32, disjoint from the top-k
   path's lane cores) and `full_vocab_sampling_seed` (default: fresh entropy).
-- Models that enable it advertise `supports_device_full_vocab_sampling` (see `models/common/model_capabilities.py`).
+- A standalone caller can explicitly select Gumbel sampling. The vLLM plugin does not use this option to bypass a model’s top-k limit.
 - Limits: `max_batch_size` 32 per sampling group; no logprobs; request seeds are not followed (seeded batches
   stay on the top-k path).
 - Validated on Blackhole meshes of 1x1, 1x2 and 1x4 (P150, P300, QuietBox 2). Elsewhere (Wormhole, 1x3, 2D
@@ -279,6 +279,18 @@ small errors listed below.
   (total variation). The noise has 31 random bits per token, so a token more than about 25 T below the row maximum
   is never drawn; this moves at most about 5.5e-11 per token, 1.1e-5 for a 201,088-token vocabulary in the worst
   case (host model).
+
+## Sampling with top-k and top-p over the full vocabulary
+
+On eligible model instances SamplingGenerator.enable_full_vocab_sampling installs a FullVocabSampler before trace capture. The loader keeps the bounded path when the instance already has a GumbelSampler. The Python formatter preserves k until the selected sampler consumes it. The plugin checks max_device_top_k on the loaded instance. An adapter with a bound of 32 keeps a larger stochastic request on the CPU, even when the request uses no top-p filter.
+
+The TTNN operation uses two programs. A decode with only greedy or bounded draws through k=64 selects the short program. Other draws use the general program. Shared prefill uses the general program to keep the outer trace stable. The operation reads the active slots and random draw counters from device memory. It does not need a third trace for unfiltered requests.
+
+The TTNN programs need at least 96 compute cores per Blackhole chip or 64 per Wormhole chip. A smaller compute grid, such as 8x7, cannot run these programs. The plugin routes positive `min_p` to the host. The standalone TTNN operation accepts `min_p`, but `FullVocabSampler.prepare` always passes zero. When an API request's positive `top_p` rounds to zero in FP32, `FullVocabSampler.set_params` selects the first maximum.
+
+Each stochastic draw consumes one 32-bit uniform value. The kernel mixes `seed + counter * 0x9e3779b9` modulo 2^32, so adding `0x9e3779b9` to a seed shifts its stream forward by one draw. The counter wraps after 2^32 draws. The kernel uses fixed-point weights and drops weights at or below 2^-46 of the largest weight.
+
+An active row with NaN, positive infinity or no finite score yields token 0 and sets `controls[row, 13]`. Normal serving does not synchronize to check this word. Enable TTNN comparison mode to raise with the affected row indices on eager execution and shared decode trace replay. Callers that capture their own trace can call `SamplingState.check_errors()` after replay, before any update or reuse of the controls. Inactive rows also yield 0 but do not report an error.
 
 ## Pitfalls
 

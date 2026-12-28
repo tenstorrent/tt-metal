@@ -6,7 +6,7 @@ import inspect
 import math
 import os
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 from loguru import logger
@@ -31,6 +31,7 @@ from models.common.sampling import (
     scatter_sampling_params_to_slots,
 )
 from models.common.sampling.tt_log_probs import LogProbsResult, reformat_logprobs
+from models.common.sampling.vocab_sampler import clamp_top_k
 from models.common.warmup import WarmupForwardMixin
 from models.ttt_compat.tt.common import (
     Mode,
@@ -386,6 +387,17 @@ class Generator(ModelCapabilitiesMixin, WarmupForwardMixin):
             -1,
             dtype=torch.int32,
         )
+
+    def _create_decode_sampling_params(self, can_sample_on_device, batch_size, greedy_only=False):
+        params = self._create_sampling_params(can_sample_on_device, batch_size, greedy_only=greedy_only)
+        if can_sample_on_device and not greedy_only:
+            sampling = getattr(self.model[0], "sampling", None)
+            if getattr(getattr(sampling, "tt_sampling", None), "ttnn_sampler", None) is not None:
+                # Decode traces bind either the short top-k or general full-vocabulary program.
+                # Preserve the adapter's choices of penalties, logprobs and greedy warmup.
+                general = [replace(p, top_k=[0] * batch_size) for p in params if p is not None and any(p.temperature)]
+                return general + params
+        return params
 
     def warmup_model_prefill(self, kv_cache, enable_trace, can_sample_on_device, greedy_only: bool = False):
         self.warmup_vision_encoder()
@@ -1673,17 +1685,18 @@ class Generator(ModelCapabilitiesMixin, WarmupForwardMixin):
             if sampling_enabled and not use_batched_prefill:
                 sampling_executed = True
                 sampling_dp = getattr(self.model[model_id], "sampling_dp", 1)
-                total_batch = self.model[model_id].sampling.tt_sampling.max_batch_size * sampling_dp
+                sampling_module = self.model[model_id].sampling
+                total_batch = sampling_module.tt_sampling.max_batch_size * sampling_dp
                 per_request_params = format_sampling_params(
                     broadcast_sampling_params(sampling_params, idx, slot_len=total_batch),
                     total_batch,
-                    clamp_top_k=not getattr(self.model[model_id].sampling.tt_sampling, "full_vocab_enabled", False),
+                    clamp_top_k=clamp_top_k(sampling_module.tt_sampling),
                 )
                 assert per_request_params is not None, "Sampling was executed but missing per-request sampling params"
                 # empty_slots uses max_batch_size_per_model (not total_batch) because
                 # the seed manager operates on per-row slots (0..31).  When sampling_dp > 1
                 # the params are already broadcast across all rows by broadcast_sampling_params.
-                self.model[model_id].sampling.apply_prefill_state(
+                sampling_module.apply_prefill_state(
                     sampling_params=per_request_params,
                     prompt_tokens=prefill_ids[:, :seq_len].repeat(total_batch, 1),
                     empty_slots=[user_id % max_batch_size_per_model],
@@ -1769,7 +1782,7 @@ class Generator(ModelCapabilitiesMixin, WarmupForwardMixin):
                         format_sampling_params(
                             sampling_params,
                             sampling_batch,
-                            clamp_top_k=not getattr(sampling_module.tt_sampling, "full_vocab_enabled", False),
+                            clamp_top_k=clamp_top_k(sampling_module.tt_sampling),
                         ),
                         empty_slots,
                         sampling_batch,
@@ -2690,6 +2703,10 @@ class Generator(ModelCapabilitiesMixin, WarmupForwardMixin):
         tokens = torch.chunk(tokens, self.data_parallel, 0)
         start_pos = torch.chunk(start_pos, self.data_parallel, 0)
         page_table = torch.chunk(page_table, self.data_parallel, 0)
+        return self._record_decode_variants(variants, tokens, start_pos, page_table, kv_cache)
+
+    def _record_decode_variants(self, variants, tokens, start_pos, page_table, kv_cache):
+        """Prepare all missing inputs before recording any trace, using inputs split by data-parallel lane."""
         variants = [(v, self._decode_trace_key(v, tokens)) for v in variants]
         variants = [(v, key) for v, key in variants if not self.trace_ids_decode[key]]
         if not variants:
@@ -2765,7 +2782,12 @@ class Generator(ModelCapabilitiesMixin, WarmupForwardMixin):
         ``reload_page_table`` refreshes only the page table while preserving
         device-produced token and position state.
         """
-        # The trace is different depending on whether we are doing device sampling or not
+        # With warmup disabled the first request can use either route. Prepare both
+        # input sets before recording the first trace, as the normal warmup does.
+        if not self.trace_ids_decode[on_device_sampling] and not skip_precompile:
+            sampling = getattr(self.model[0], "sampling", None)
+            if getattr(getattr(sampling, "tt_sampling", None), "ttnn_sampler", None) is not None:
+                self._record_decode_variants((True, False), tokens, current_pos, page_table, kv_cache)
         if not self.trace_ids_decode[on_device_sampling]:
             trace_ids, tt_out_trace, *device_inputs = self._capture_decode_trace_text(
                 tokens,
@@ -3107,7 +3129,10 @@ class Generator(ModelCapabilitiesMixin, WarmupForwardMixin):
             reset_sampling_state=reset_sampling_state,
         )
         for model, active_seed_slots in zip(self.model, active_seed_slots_per_model):
-            model.sampling.seed_manager.get_new_values(active_seed_slots)
+            seeds = model.sampling.seed_manager.get_new_values(active_seed_slots)
+            full_vocab = getattr(model.sampling.tt_sampling, "ttnn_sampler", None)
+            if full_vocab is not None:
+                full_vocab.prepare(seeds, active_seed_slots)
 
         sampled_outputs = []
         for i in range(self.data_parallel):
