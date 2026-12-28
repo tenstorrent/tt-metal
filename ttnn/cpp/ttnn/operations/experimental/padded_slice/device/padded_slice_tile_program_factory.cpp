@@ -519,9 +519,13 @@ ttnn::device_operation::ProgramArtifacts PaddedSliceTileProgramFactory::create_p
     // names (dfb::src, dfb::out0, tiles_per_row, block_size, total_blocks) are the fork's interface,
     // inherited here. The kernel packs alternate blocks into dfb::out0 / dfb::out1; without the fork's
     // SEPARATE_OUT1 define both names are the one untilized DFB, as this factory always configured it.
-    // The legacy descriptor set only fp32_dest_acc_en = false and dst_full_sync_en = false (both their
-    // defaults), so the compute hardware config keeps every knob at its default: HiFi4, precise SFPU,
-    // 16-bit double-buffered Dest.
+    // A Float32 input is unpacked straight to a 32-bit Dest (as ttnn.untilize does): through SrcA and a
+    // 16-bit Dest the values would come out at bfloat16 precision.
+    ComputeHardwareConfig compute_hw{.double_buffer_dest = true};
+    if (input_dfb_data_format == tt::DataFormat::Float32) {
+        compute_hw.enable_32_bit_dest = true;
+        compute_hw.unpack_modes.emplace(IN, UnpackMode::UnpackToDest);
+    }
     KernelSpec untilize_compute_kernel{
         .unique_id = COMPUTE,
         .source = "ttnn/cpp/ttnn/operations/sliding_window/halo/device/kernels/compute/pack_untilize_metal2.cpp",
@@ -545,7 +549,7 @@ ttnn::device_operation::ProgramArtifacts PaddedSliceTileProgramFactory::create_p
                 {"block_size", 1u},                        // block_size_height_ntiles
             },
         .runtime_arg_schema = {.runtime_arg_names = {"total_blocks"}},
-        .hw_config = ComputeHardwareConfig{.enable_32_bit_dest = false, .double_buffer_dest = true},
+        .hw_config = compute_hw,
     };
 
     KernelSpec reader_kernel{

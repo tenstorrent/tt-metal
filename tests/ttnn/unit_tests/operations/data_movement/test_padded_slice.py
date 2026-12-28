@@ -78,6 +78,37 @@ def test_padded_slice_cache_hit(layout, shape, slice_ends, device):
     assert_equal(reference(src_b), ttnn.to_torch(tt_out_b))
 
 
+@pytest.mark.parametrize(
+    "shape, slice_begins, slice_ends",
+    [
+        ((1, 1, 64, 32), (0, 0, 0, 0), (1, 1, 64, 32)),
+        ((1, 4, 64, 64), (0, 1, 0, 0), (1, 3, 64, 64)),
+    ],
+    ids=["full", "rows"],
+)
+def test_padded_slice_tile_float32_is_exact(shape, slice_begins, slice_ends, device):
+    """A padded_slice only moves values, so a float32 TILE input must come back bit-exact."""
+    torch.manual_seed(0)
+    num_cores = 2
+    begins = list(slice_begins)
+    ends = list(slice_ends)
+    step = [1, 1, 1, 1]
+    sliced_shape = [end - begin for begin, end in zip(begins, ends)]
+    output_height = sliced_shape[0] * sliced_shape[1] * sliced_shape[2]
+    output_width = sliced_shape[3]
+    output_mem_config = _height_sharded_memory_config(device, output_height // num_cores, output_width, num_cores)
+
+    src = torch.randn(shape, dtype=torch.float32)
+    tt_in = ttnn.from_torch(
+        src, device=device, layout=ttnn.TILE_LAYOUT, dtype=ttnn.float32, memory_config=ttnn.DRAM_MEMORY_CONFIG
+    )
+    tt_out = ttnn.experimental.padded_slice(tt_in, begins, ends, step, memory_config=output_mem_config)
+
+    expected = src[begins[0] : ends[0], begins[1] : ends[1], begins[2] : ends[2], begins[3] : ends[3]]
+    assert list(tt_out.shape) == [1, 1, output_height, output_width]
+    assert torch.equal(ttnn.to_torch(tt_out), expected.reshape(1, 1, output_height, output_width))
+
+
 def _last_dim_padded_slice_setup(device, begins, ends, shard_shape, core_grid):
     requested_num_cores = core_grid.num_cores()
     device_num_cores = device.compute_with_storage_grid_size().x * device.compute_with_storage_grid_size().y
