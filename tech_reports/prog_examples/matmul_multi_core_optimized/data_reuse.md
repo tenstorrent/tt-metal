@@ -10,10 +10,10 @@ In our reuse example, we can employ the `get_large_matmul_params(...)` function 
 
 ``` cpp
 auto matmul_params = bmm_op_utils::get_large_matmul_params(Mt, Nt, num_cores_y, num_cores_x, in0_block_w);
-uint32_t per_core_M = std::get<0(matmul_params);
-uint32_t per_core_N = std::get<1(matmul_params);
-uint32_t out_subblock_h = std::get<2(matmul_params);
-uint32_t out_subblock_w = std::get<3(matmul_params);
+uint32_t per_core_M = std::get<0>(matmul_params);
+uint32_t per_core_N = std::get<1>(matmul_params);
+uint32_t out_subblock_h = std::get<2>(matmul_params);
+uint32_t out_subblock_w = std::get<3>(matmul_params);
 ```
 
 Take note of the example\'s use of \"subblocks\" above. Recall that until now, we have optimized matmul by dividing matrices into blocks and subdivided those into tiles, which are laid out neatly on our compute cores.
@@ -109,7 +109,7 @@ Recall each tile is a member of a certain subblock, and subblocks are distribute
 Reader:
 
 ``` cpp
-    std::vector<uint32_tmm_reader_args = {
+    std::vector<uint32_t> mm_reader_args = {
     (std::uint32_t)  src0_dram_buffer-address(), // in0_tensor_addr
     (std::uint32_t)  Kt * per_core_M * output_idx_y, // in0_tensor_start_tile_id
     (std::uint32_t)  1, // in0_tensor_stride_w
@@ -142,7 +142,7 @@ Reader:
 Writer:
 
 ``` cpp
-std::vector<uint32_twriter_args = {
+std::vector<uint32_t> writer_args = {
     (std::uint32_t) dst_dram_buffer-address(), // out_buffer_addr
     (std::uint32_t) output_idx_x * per_core_N + output_idx_y * per_core_M * Nt, // out_tensor_start_tile_id
     (std::uint32_t) 1, // out_tensor_stride_w
