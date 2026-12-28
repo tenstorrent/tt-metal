@@ -41,6 +41,7 @@ def gate_and_norm(output, projected, gamma, *, eps, updates, gate_column_offset=
         epsilon=eps,
         compute_kernel_config=hifi4_fp32_config(output.device()),
         output_dtype=ttnn.bfloat16,
+        memory_config=ttnn.L1_MEMORY_CONFIG,
         gate_column_offset=gate_column_offset,
         silu_gate=True,
         gate_before_norm=True,
@@ -281,7 +282,7 @@ class TtMultiUpdateKDA:
             by_group,
             [0, groups.start, 0, width - self.key_dim],
             [rows, groups.stop, _TILE, width],
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            memory_config=ttnn.L1_MEMORY_CONFIG,
         )
         return ttnn.experimental.view(tiles, [1, self.local_rows, self.gate_width])
 

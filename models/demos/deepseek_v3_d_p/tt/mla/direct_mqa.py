@@ -288,6 +288,6 @@ class TtDirectMQA(SparseKvTransport):
             block_cyclic_chunk_local=self.local_rows,
             compact=compact,
         )
-        head_sharded = self._restore_head_shards(att[..., : self.head_dim], ttnn.DRAM_MEMORY_CONFIG)
+        head_sharded = self._restore_head_shards(att[..., : self.head_dim], ttnn.L1_MEMORY_CONFIG)
         rows = ttnn.experimental.nlp_concat_heads(head_sharded)
         return output_projection(rows, self.o, ttnn.MathFidelity.HiFi4, num_links=self.ccl_num_links)
