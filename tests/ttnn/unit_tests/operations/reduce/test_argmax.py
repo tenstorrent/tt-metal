@@ -379,6 +379,9 @@ def _run_argmax_in_worker(fn, timeout_s=60.0):
         ([1, 144], [((0, 0), (7, 0))]),  # 8 cores, 9 blocks -> 2 blocks each = 256 units for 144
         # Two ranges exercise the second core group (cores1 / red_dim_units1).
         ([4, 80], [((0, 0), (1, 0)), ((0, 1), (1, 1))]),
+        # A first range of one core: the reduce core is alone in its multicast group.
+        ([4, 320], [((0, 0), (0, 0)), ((0, 2), (3, 2))]),
+        ([2, 4, 320], [((0, 0), (0, 0)), ((0, 2), (3, 2))]),  # two outer rows: the per-row start signal runs
         # Widths that already split cleanly
         ([1, 128], [((0, 0), (7, 0))]),
         ([8, 1024], [((0, 0), (7, 0))]),
