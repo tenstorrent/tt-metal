@@ -72,6 +72,23 @@ def _group_heads(t, heads, indices):
     return torch.cat([t, torch.zeros_like(t[:1])])[indices]
 
 
+def _gate_groups(geo, columns):
+    """Use vacant Q and K head lanes for the scalar and output gates when they fit.
+
+    SP owners with fewer live heads come last. The last lane in each of their K
+    groups has zero convolution taps and no exported history. The final Q lane
+    can hold the decay and beta tiles. Otherwise append all auxiliary columns as usual.
+    """
+    group = geo.stored_heads * geo.head_dim
+    heads = geo.stored_heads * geo.sequence_parallel_size
+    steps = geo.updates_per_token
+    groups, extra = divmod(heads * geo.value_dim, geo.head_dim)
+    if extra or columns % group or (steps + 1) * _TILE > geo.head_dim or groups > (heads - geo.local_heads) * steps:
+        return None
+    end = (1 + steps) * geo.sequence_parallel_size
+    return slice(end - groups, end)
+
+
 def multi_update_bounds(mesh, slot, start, end, updates, metadata=None):
     """Share one set of device scalars across all recurrent layers of a chunk."""
     if metadata is None:
@@ -104,15 +121,19 @@ class TtMultiUpdateKDA:
         key, value = geo.head_dim, geo.value_dim
         widths = (key, updates * key, updates * value)
         self.conv_widths = tuple(n * heads for n in widths)
-        self.gate_offset = sum(self.conv_widths)
         self.gate_width = heads * value
-        self.decay_offset = self.gate_offset + self.gate_width
-        self.beta_offset = self.decay_offset + _TILE
-        width = self.beta_offset + updates * _TILE
-        # Align the padded projection to the KDA matmul subblocks.
         grid = mesh.compute_with_storage_grid_size()
         compute_grid = ttnn.CoreCoord(min(11, grid.x), grid.y)
         multiple = compute_grid.x * 3 * _TILE
+        width = sum(self.conv_widths)
+        self.gate_groups = _gate_groups(geo, math.ceil(width / multiple) * multiple)
+        self.group_width, self.key_dim = geo.stored_heads * key, key
+        if self.gate_groups is None:
+            self.decay_offset = width + self.gate_width
+            width = self.decay_offset + (1 + updates) * _TILE
+        else:
+            self.decay_offset = self.conv_widths[0] - key
+        self.beta_offset = self.decay_offset + _TILE
         projected = math.ceil(width / multiple) * multiple
         indices = _owner_index(geo)
         self.conv_program = ttnn.QkvCausalConv1dSiluProgramConfig(channel_chunk_size=KDA_CONVOLUTION_PAGE_CHANNELS)
@@ -151,13 +172,20 @@ class TtMultiUpdateKDA:
         def project(q):
             activations = qkv(group(q), per_head("wk.weight"), per_head("wv.weight"))
             gate = _channels(per_head("wo_gate.weight"), 1, value).flatten(1, 2)
-            packed = torch.cat(
-                [activations, gate, scalars(per_head("w_decay.weight")), scalars(per_head("w_beta.weight"))], 1
-            )
+            decay, beta = scalars(per_head("w_decay.weight")), scalars(per_head("w_beta.weight"))
+            if self.gate_groups is None:
+                packed = torch.cat([activations, gate, decay, beta], 1)
+            else:
+                packed = activations
+                packed[:, self.decay_offset : self.beta_offset] = decay
+                packed[:, self.beta_offset : self.beta_offset + updates * _TILE] = beta
+                qk = packed[:, : sum(self.conv_widths[:2])].view(tp, -1, geo.stored_heads, key, hidden)
+                qk[:, self.gate_groups, -1] = gate.reshape(tp, -1, key, hidden)
             padded = torch.nn.functional.pad(packed, (0, 0, 0, projected - width))
             return padded.reshape(-1, hidden).T.contiguous()
 
-        self.main = put("input_padded", w["attention.wq.weight"], 1, ttnn.bfloat8_b, project)
+        name = "input_padded" if self.gate_groups is None else "input_inactive_heads"
+        self.main = put(name, w["attention.wq.weight"], 1, ttnn.bfloat8_b, project)
         self.out = put(
             "out",
             w["attention.wo.weight"],
@@ -234,6 +262,27 @@ class TtMultiUpdateKDA:
         )
         self.raw = RawOutput(heads, value, ttnn.L1_MEMORY_CONFIG)
 
+    def _extract_gate(self, main):
+        if self.gate_groups is None:
+            return ttnn.slice(
+                main,
+                [0, 0, sum(self.conv_widths)],
+                [1, self.local_rows, self.decay_offset],
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+        # View each tile row as groups of heads without moving its tiles.
+        # Slicing the last lane across consecutive groups restores gate order.
+        rows = self.local_rows // _TILE
+        groups, width = self.gate_groups, self.group_width
+        by_group = ttnn.experimental.view(main, [rows, main.shape[-1] // width, _TILE, width])
+        tiles = ttnn.slice(
+            by_group,
+            [0, groups.start, 0, width - self.key_dim],
+            [rows, groups.stop, _TILE, width],
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        return ttnn.experimental.view(tiles, [1, self.local_rows, self.gate_width])
+
     def prepare(self, q, k, v, projected):
         dt = ttnn.add(ttnn.typecast(_columns(projected, self.decay_offset, _TILE), ttnn.float32), self.bias)
         decay = ttnn.clamp(ttnn.multiply(self.scale, ttnn.softplus(dt)), min=self.decay_lower_bound)
@@ -284,18 +333,13 @@ class TtMultiUpdateKDA:
             program_config=self.conv_program,
         )
         inputs = self.prepare(q, k, v, main)
-        if reservation is not None:
-            if not state_only:
-                gate = ttnn.slice(
-                    main,
-                    [0, 0, self.gate_offset],
-                    [1, self.local_rows, self.decay_offset],
-                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                )
+        extract = reservation is not None or self.gate_groups is not None
+        if not state_only:
+            gate = self._extract_gate(main) if extract else main
+        if extract:
             ttnn.deallocate(main)
+        if reservation is not None:
             ttnn.deallocate(reservation)
-        else:
-            gate = main
         result = self.scan(
             **inputs,
             actual_start=scan_start,
@@ -316,6 +360,6 @@ class TtMultiUpdateKDA:
             self.gamma,
             eps=self.eps,
             updates=self.updates,
-            gate_column_offset=0 if reservation is not None else self.gate_offset,
+            gate_column_offset=0 if extract else sum(self.conv_widths),
         )
         return output_projection(ttnn.reshape(y, (1, 1, self.local_rows, self.gate_width)), self.out, self.out_fidelity)

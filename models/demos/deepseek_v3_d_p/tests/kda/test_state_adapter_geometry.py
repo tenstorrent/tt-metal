@@ -345,14 +345,25 @@ def test_multi_update_heads_have_one_owner():
         assert len(set(owned.values())) == len(owned)
 
 
-@pytest.mark.parametrize("heads,sp,tp,key,value,steps", [(40, 4, 4, 128, 64, 3), (18, 2, 2, 64, 64, 2)])
-def test_multi_update_projection_order(heads, sp, tp, key, value, steps):
-    from models.demos.deepseek_v3_d_p.tt.kda.multi_update import _channels, _group_heads, _owner_index
+@pytest.mark.parametrize(
+    "heads,sp,tp,key,value,steps,gates",
+    [(40, 4, 4, 128, 64, 3, slice(10, 16)), (18, 2, 2, 64, 64, 2, None), (48, 4, 4, 128, 64, 3, None)],
+)
+def test_multi_update_projection_order(heads, sp, tp, key, value, steps, gates):
+    from models.demos.deepseek_v3_d_p.tt.kda.multi_update import _channels, _gate_groups, _group_heads, _owner_index
 
     geo = KdaContractGeometry(
         heads, key, 3, sp, tp, 0, value_dim=value, updates_per_token=steps, head_major_history=True
     )
     indices = _owner_index(geo)
+    cols = sp * geo.stored_heads * ((1 + steps) * key + steps * value)
+    assert _gate_groups(geo, cols) == gates
+    if gates is not None:
+        # The last Q lane and each K lane used by a gate must be outside live state.
+        owners = indices[:, :, -1]
+        assert (owners[-1] == heads).all()
+        assert (owners.repeat_interleave(steps, dim=0)[gates.start - sp : gates.stop - sp] == heads).all()
+        assert _gate_groups(geo, cols + 32) is None
     for updates, width in ((1, key), (steps, key), (steps, value)):
         weights = torch.arange(1, heads * updates * width + 1).view(heads, updates, width)
         projected = _channels(_group_heads(weights.flatten(0, 2), heads, indices), updates, width)
