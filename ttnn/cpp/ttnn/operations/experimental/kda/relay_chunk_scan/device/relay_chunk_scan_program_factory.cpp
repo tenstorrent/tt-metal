@@ -186,7 +186,9 @@ tt::tt_metal::ProgramDescriptor build_program(
     const uint32_t summary_tile = tt::constants::TILE_HW * sizeof(uint16_t);
     const uint32_t heads_per_link = (batch_heads + attrs.num_links - 1) / attrs.num_links;
     const uint32_t num_chunks = attrs.local_rows / tt::constants::TILE_HEIGHT;
-    const uint32_t cores_per_head = relay_chunk_scan_cores_per_head(attrs.cores.size(), batch_heads, attrs.num_links);
+    const uint32_t relay_heads = in.landing.memory_config().shard_spec()->shape[0] / (relay_landing_slots * key_dim);
+    const RelayPlacement placement{batch_heads, attrs.num_links, relay_heads};
+    const uint32_t cores_per_head = placement.cores_per_head(attrs.cores.size());
     const uint32_t core_chunks = num_chunks / cores_per_head;
     const uint32_t grid_y = mesh->compute_with_storage_grid_size().y;
     // The correction cores' layout (kernels/correction_core.hpp): head h's are a column from row first_row.
@@ -318,8 +320,7 @@ tt::tt_metal::ProgramDescriptor build_program(
             const uint32_t step = (h / stored_heads + sp_size - sp_rank) % sp_size;
             return step == 0 ? 0u : reaching(step);
         }
-        const uint32_t link_cores =
-            relay_chunk_scan_link_relay_cores(batch_heads, attrs.num_links, h % attrs.num_links);
+        const uint32_t link_cores = placement.link_cores(h % attrs.num_links);
         return alternate ? 1u << (h / attrs.num_links % link_cores % 2)
                          : uint32_t(relay_range != 0) | uint32_t(back_range != 0) << 1;
     };
@@ -331,13 +332,10 @@ tt::tt_metal::ProgramDescriptor build_program(
     const std::vector<CoreCoord> sender_cores(
         attrs.cores.begin() + correction_cores.size(),
         attrs.cores.begin() + correction_cores.size() + 2 * attrs.num_links);
-    // The relay cores run the hop, each for up to relay_chunk_scan_heads_per_relay_core heads of one link.
-    constexpr uint32_t relay_heads = relay_chunk_scan_heads_per_relay_core;
-    const std::vector<CoreCoord> relay_cores(
-        attrs.cores.end() - relay_chunk_scan_relay_cores(batch_heads, attrs.num_links), attrs.cores.end());
+    const std::vector<CoreCoord> relay_cores(attrs.cores.end() - placement.relay_cores(), attrs.cores.end());
     std::vector<std::vector<uint32_t>> relay_core_heads(relay_cores.size());
     for (uint32_t h = 0; h < batch_heads; ++h) {
-        relay_core_heads[relay_chunk_scan_relay_slot(h, batch_heads, attrs.num_links).core].push_back(h);
+        relay_core_heads[placement.slot(h).core].push_back(h);
     }
     // The output gate x @ W: every core of a head forms its chunks' rows of it. The cores at a place of a batch's heads
     // need the same rows of x: each run of them along a row or column reads x and multicasts it along the run, on the
@@ -882,7 +880,7 @@ tt::tt_metal::ProgramDescriptor build_program(
     for (uint32_t link = 0; link < attrs.num_links; ++link) {
         std::vector<uint32_t> heads, notify, head_slots, masks, head_indices;
         for (uint32_t h = link; h < batch_heads; h += attrs.num_links) {
-            const auto [relay_core, slot] = relay_chunk_scan_relay_slot(h, batch_heads, attrs.num_links);
+            const auto [relay_core, slot] = placement.slot(h);
             heads.push_back(xy(mesh->worker_core_from_logical_core(relay_cores[relay_core])));
             notify.push_back(first_notify_semaphore_id + h / attrs.num_links);
             head_slots.push_back(slot);

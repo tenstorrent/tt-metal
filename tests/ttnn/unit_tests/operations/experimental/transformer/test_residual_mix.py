@@ -44,10 +44,14 @@ def test_residual_mix(device, device_params, expect_error):
             want_write = torch.cat([a * s + b * update.float() for a, b, s in zip(r, w, streams)], dim=1).bfloat16()
 
             def step():
-                return (
-                    mix(h, f, memory_config=ttnn.L1_MEMORY_CONFIG)[0],
-                    mix(h, r, second_coefficients=w, update=u)[0],
-                )
+                read = mix(h, f, memory_config=ttnn.L1_MEMORY_CONFIG)[0]
+                written = mix(h, r, second_coefficients=w, update=u)[0]
+                # The last writer feeds the next read from L1. A packed update also arrives in L1.
+                local = mix(h, r, second_coefficients=w, update=read, memory_config=ttnn.L1_MEMORY_CONFIG)[0]
+                return read, written, mix(local, f)[0]
+
+            local = [a * s + b * want_read.float() for a, b, s in zip(r, w, streams)]
+            want_next = sum(a * s.bfloat16().float() for a, s in zip(f, local)).bfloat16()
 
             if not variant and rows == 32:
                 with expect_error(RuntimeError, "second_coefficients required"):
@@ -55,7 +59,9 @@ def test_residual_mix(device, device_params, expect_error):
                 with expect_error(RuntimeError, "expected unpadded"):
                     mix(u, f)
 
-            result, updated = step()
+            result, updated, next_read = step()
+            check(next_read, want_next)
+            ttnn.deallocate(next_read)
             check(result, want_read)
             check(updated, want_write)
             ttnn.deallocate(result)
@@ -82,3 +88,4 @@ def test_residual_mix(device, device_params, expect_error):
                     ttnn.synchronize_device(device)
                     check(trace.output[0], want_read)
                     check(trace.output[1], want_write)
+                    check(trace.output[2], want_next)

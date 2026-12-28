@@ -58,9 +58,8 @@ void bind_relay_chunk_scan(nb::module_& mod) {
             actual_start (ttnn.Tensor): Replicated UINT32 row-major scalar with the absolute position of the
                 chunk's first token. Keep its address stable and update its contents before replay of a
                 captured trace.
-            landing (ttnn.Tensor): FLOAT32 TILE-layout ``[4*R*K, K]`` height-sharded in L1 over the ``R`` relay cores,
-                four ``K x K`` states per core: per head slot, the entry state the predecessor's sender writes, then
-                per slot the final state the last rank writes on the first rank.
+            landing (ttnn.Tensor): FLOAT32 TILE-layout ``[2*H*R*K, K]`` height-sharded in L1 across R relay cores.
+                Each core serves H = 1 or 2 heads with an entry and a final K x K state per head.
             gate_workspace (ttnn.Tensor): L1 tensor height-sharded over the correction cores, the same bytes on each:
                 the output gate's working buffers, for the call only. The relay takes K blocks as large as it holds.
             semaphores (list[ttnn.GlobalSemaphore]): The zeroed entry-state and final-state (or final-carry) arrival

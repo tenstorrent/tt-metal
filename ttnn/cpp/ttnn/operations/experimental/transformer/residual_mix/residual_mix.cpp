@@ -41,8 +41,10 @@ struct ResidualMix {
             TT_FATAL(
                 tensor.storage_type() == StorageType::DEVICE && tensor.device() == in.streams.device() &&
                     tensor.dtype() == DataType::BFLOAT16 && tensor.layout() == Layout::TILE &&
-                    tensor.tensor_spec().tile() == Tile() && tensor.memory_config() == ttnn::DRAM_MEMORY_CONFIG,
-                "residual_mix: expected tiled BF16 in interleaved DRAM on the same device");
+                    tensor.tensor_spec().tile() == Tile() &&
+                    (tensor.memory_config() == ttnn::DRAM_MEMORY_CONFIG ||
+                     tensor.memory_config() == ttnn::L1_MEMORY_CONFIG),
+                "residual_mix: expected tiled BF16 in interleaved DRAM or L1 on the same device");
             TT_FATAL(
                 shape.rank() == 4 && shape[0] == 1 && shape[1] == planes && shape[2] > 0 && shape[3] > 0 &&
                     shape == tensor.padded_shape() && shape[2] == in.streams.logical_shape()[2] &&

@@ -125,7 +125,7 @@ void kernel_main() {
         const auto remote = [&](uint32_t s) {
             return Chronology::slab && !chronology.zero_entry && owner(s) != chronology.sp_rank;
         };
-        // A relay core's heads lie about H/2 apart (relay_chunk_scan_relay_slot), so no two have one owner: a single
+        // With two slots a relay core's heads lie about H/2 apart (RelayPlacement::slot). A single
         // remote head's columns arrive in order, but two remote heads' columns may interleave in the one counter, so
         // then every remote column is waited for first.
         uint32_t remote_heads = 0;

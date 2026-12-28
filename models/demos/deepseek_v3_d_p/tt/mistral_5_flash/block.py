@@ -124,6 +124,8 @@ class FlashLayer:
         device_chunks=None,
         moe_kwargs=None,
         state_only=False,
+        release_input=False,
+        keep_output_in_l1=False,
     ):
         """The decoder validates all lanes before cropping. Standalone calls supply their current prefixes."""
         if state_only and (self.dsa or self.layer != FlashConfig.NUM_LAYERS - 1):
@@ -152,8 +154,13 @@ class FlashLayer:
                 on_write(self.layer, i, chunk)
         if state_only:
             return None
-        attn = pieces[0] if len(pieces) == 1 else ttnn.concat(pieces, dim=2)
-        mid = self.after(streams, attn)
+        attn = pieces[0] if len(pieces) == 1 else ttnn.concat(pieces, dim=2, memory_config=ttnn.L1_MEMORY_CONFIG)
+        mid = self.after(streams, attn, keep_in_l1=keep_output_in_l1 and self.ffn == "none")
+        # Finish the read before releasing the stage's private residual. MoE
+        # needs the entire contiguous L1 arena, including the packed join.
+        if release_input:
+            ttnn.deallocate(streams)
+        del attn
         if self.ffn == "none":
             return mid
         shared = self.ffn_read(mid)
@@ -164,4 +171,4 @@ class FlashLayer:
             update = self.feed_forward(shortcut, shared_input=shared, **moe_kwargs)
         else:
             update = self.feed_forward(shared)
-        return self.ffn_write(mid, update)
+        return self.ffn_write(mid, update, keep_in_l1=keep_output_in_l1)

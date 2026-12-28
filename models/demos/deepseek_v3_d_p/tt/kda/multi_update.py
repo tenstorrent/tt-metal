@@ -259,6 +259,8 @@ class TtMultiUpdateKDA:
             preparation_l1_mask=PREPARATION_L1_MASK if keep_terms else 0,
             updates_per_token=updates,
             heads_per_group=geo.stored_heads,
+            # One entry and final state per core leaves room for a packed residual during preparation.
+            heads_per_relay_core=1 if keep_terms else 2,
         )
         self.raw = RawOutput(heads, value, ttnn.L1_MEMORY_CONFIG)
 
