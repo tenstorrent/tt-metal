@@ -1,4 +1,4 @@
-Current item — measure drift between periodic cache replacements | 2026-12-28T11:25:31Z | Next — finish the other precision test and run the last Tau3 trial | B1 32768 DRAM 63.42%
+Current item — measure the shifted projection pair on all ten windows | 2026-12-28T11:48:00Z | Next — run Tau3 and isolate earlier layer 12 KV in a causal replay | B1 32768 DRAM 63.42%
 
 ## Release gates
 
@@ -1167,3 +1167,6 @@ Replacing this group without correcting its associated KV histories increased p9
 
 * a70e40a46cf 20261228-110418, 1255.30 s (.349 h). The half-prefix KV control matched the uncorrected outputs through the first six windows, then endpoint p95 fell from .0406445 to .0174648. After changing history, every earlier window still missed .020, with .0602821 at 655360, .0408984 at 786432, .0522586 at 917504. No intervention is in the server. The CPU perturbation experiment at eight threads with unmodified prior histories gave .0099279 mean and .0517575 p95 vs .0100506 and .0517571 at four threads in the independent earlier diagnostic. Both have 341 top-1 matches. Retain both results, use one thread count throughout the new series and compare it to its own controls.
 * The final Tau3 trial follows the alternate expert experiment in the serial device queue, with evaluator 62aef4e82ef and server 6b99aafd2d2. The immutable task manifest is unchanged.
+
+* 8382fb99926 20261228-112514, 1339.28 s (.372 h). Rewriting all prior K,V from the teacher eight times, with subsequent prefill on the actual runtime, left p95 .0555235, .0400719, .0360449 and .0215493 on the last four windows. At 786432, 340/354, mean .0167847, worst bucket p95 .1142227. Persistent states and new rows still have enough error to miss the bounds. In the conditional CPU study, scaling the entire prior discrepancy down to one quarter left p95 .02322. One eighth gave .01506. This does not translate directly to a number of bits or a serving fix.
+* Isolate only layer 12 on the initial 32768 rows in the same experiment as 855a5caa1a9. The cached-key CPU results predict a large downstream effect in isolation. Estimate .34 h. The paired control replaces those earlier keys and values in all the other attention layers instead, estimate .34 h. The original and all-six results are the other two combinations. No arm modifies serving. The CPU table preview encountered one newly opened log before its first event. Wait for all 14 complete records before publication.
