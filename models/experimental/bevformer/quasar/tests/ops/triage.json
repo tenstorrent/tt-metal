@@ -1,0 +1,188 @@
+[
+  {
+    "platform": "ttsim",
+    "op": "sum",
+    "error": "whole numbers differ",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "A float32 sum on Quasar takes the FPU path, which truncates float32 to TF32 (10 mantissa bits) in SrcA: reduce_op.cpp:210-214 excludes Quasar from the accurate SFPU path, as it has no SFPU reduce LLKs. Odd whole numbers above 2048 lose their last bit, larger ones more, so a row index computed this way reads a neighbouring row.",
+    "fix": "Add the SFPU reduce LLKs for Quasar and drop the arch check. Until then keep index arithmetic out of float32 sums, or run the call on the host (BEVFORMER_HOST_OPS=sum@<site>).",
+    "evidence": "BEVFormer tiny e2e on ttsim e21a50a6 against Blackhole, equal inputs: 281 of 2500 row indexes differ, every one odd, above 2048 and off by 1 toward zero; base e2e lowest PCC 0.9196 with the sum on the device, 0.9999 with it on the host"
+  },
+  {
+    "error": "binary op (DIV_FLOOR|REMAINDER) is not supported for a DataType::INT32",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "The gate of the native Quasar binary factory (experimental/quasar/binary_ng/device/binary_ng_device_operation.cpp, matches_quasar_native_slice) refuses DIV_FLOOR in every dtype, and REMAINDER in all but the float formats: it admits no int32 operand.",
+    "fix": "Add int32 DIV_FLOOR and REMAINDER with a scalar to the native factory (SFPU int32 divide) and its gate.",
+    "evidence": "the gate's message, on Blackhole and ttsim e21a50a6"
+  },
+  {
+    "op": "where",
+    "error": "WHERE_TTS is not supported for a DataType::FLOAT32",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "where with a scalar runs natively only when its condition and value are bfloat16 (experimental/quasar/binary_ng/device/binary_ng_device_operation.cpp, where_with_a_scalar_ok); the model's are float32.",
+    "fix": "Admit float32 where with a scalar in the native factory.",
+    "evidence": "the gate's message, on Blackhole and ttsim e21a50a6"
+  },
+  {
+    "platform": "ttsim",
+    "error": "binary op (EQ|GT) is not supported .* broadcast ROW_A_COL_B",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "The native factory has the ROW_A_COL_B broadcast, but its gate refuses a float32 op other than add, sub, mul, div, max and min when a is broadcast: the compares are not validated on an a that the reader fills (experimental/quasar/binary_ng/device/binary_ng_device_operation.cpp:845-850).",
+    "fix": "Validate the float32 compares on a broadcast a and admit them in the gate.",
+    "evidence": "the check and its comment; binary_ng_quasar_native_factory.cpp:143 maps ROW_A_COL_B; the gate's message on ttsim e21a50a6"
+  },
+  {
+    "platform": "blackhole",
+    "error": "ttnn.experimental.quasar binary op",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "On Blackhole the binary fork has only its Metal 2.0 factory, which refuses a float32 subtile broadcast (experimental/quasar/binary_ng/device/binary_ng_device_operation.cpp select_program_factory). Not a Quasar gap except where the ttsim table lists the case too.",
+    "fix": "None needed for Quasar. On Blackhole the model runs these calls on the host (BEVFORMER_HOST_FALLBACK=1).",
+    "evidence": "the ROW_B, COL_B and SCALAR_B cases pass on ttsim e21a50a6; EQ and GT with ROW_A_COL_B fail there too"
+  },
+  {
+    "platform": "blackhole",
+    "op": "softmax",
+    "error": "DM threads, but the target architecture does not support multi-threaded kernels",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "The Quasar softmax runs its reader and writer on several DM threads, which only Quasar has; Blackhole rejects the kernels (metal2_host_api/program_spec/validation/kernel_spec.cpp:133). Not a Quasar gap.",
+    "fix": "None needed for Quasar. On Blackhole the model runs softmax on the host (BEVFORMER_HOST_FALLBACK=1).",
+    "evidence": "the same cases pass on ttsim e21a50a6"
+  },
+  {
+    "op": "embedding",
+    "error": "Input must be UINT32 or BFLOAT16",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "ttnn.embedding refuses int32 indices (embedding_device_operation.cpp:55). The model's indices are int32, as Quasar has no uint32.",
+    "fix": "Accept INT32 indices in embedding: its readers take any index that is not bfloat16 as a 32-bit integer.",
+    "evidence": "the validation line the error names; fails the same on Blackhole and ttsim"
+  },
+  {
+    "platform": "blackhole",
+    "op": "fused_msda_from_offsets",
+    "error": "num_valid_queries tensor must be UINT32, got DataType::INT32",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "fused_msda takes its per-batch valid query counts only as uint32 (fused_msda_device_operation.cpp:378). The model's counts are int32, as Quasar has no uint32.",
+    "fix": "Accept INT32 counts in fused_msda, as part of its Quasar port.",
+    "evidence": "the validation line the error names"
+  },
+  {
+    "platform": "ttsim",
+    "op": "fused_msda_from_offsets",
+    "error": "not supported on Quasar",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "fused_msda refuses Quasar in its validation (fused_msda_device_operation.cpp:80): the op has no Quasar port.",
+    "fix": "Port the op's program factory and kernels to Quasar, and accept INT32 num_valid_queries (fused_msda_device_operation.cpp:378), which Blackhole refuses.",
+    "evidence": "the validation line the error names"
+  },
+  {
+    "platform": "ttsim",
+    "op": "untilize_and_split_heads",
+    "error": "not supported on Quasar",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "untilize_and_split_heads refuses Quasar in its validation (untilize_and_split_heads_device_operation.cpp:20): the op has no Quasar port.",
+    "fix": "Port the op's program factory and kernels to Quasar.",
+    "evidence": "the validation line the error names"
+  },
+  {
+    "platform": "ttsim",
+    "op": "modulated_deform_conv2d",
+    "error": "not supported on Quasar",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "modulated_deform_conv2d refuses Quasar in its validation (modulated_deform_conv2d_device_operation.cpp:58): the op has no Quasar port.",
+    "fix": "Port the op's program factory and kernels to Quasar.",
+    "evidence": "the validation line the error names"
+  },
+  {
+    "platform": "ttsim",
+    "op": "linear",
+    "error": "(max|rms) diff",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "With a 2D multicast program config the Quasar linear adds the bias after the matmul (experimental/quasar/matmul/matmul.cpp:101 get_post_process_bias) but leaves the config's fused activation in the matmul kernel; only a MatmulUnifiedProgramConfig's activation moves after the bias (matmul.cpp:317-324). The output is relu(x @ w) + b, not relu(x @ w + b).",
+    "fix": "Move a 2D multicast config's fused activation after the post-processed bias add, as the unified config's.",
+    "evidence": "the failing cases are exactly those with a 2D multicast config and a fused relu; probe on ttsim 5d9074a6: bias + relu differs by 0.39 from relu(xw + b) and by 0.006 from relu(xw) + b; the code is the same on 667cabaaaa6. The relu cases with a 1D config pass, as that one fuses the bias",
+    "cases": [
+      "tt_common_608_12",
+      "tt_common_608_13",
+      "tt_common_222",
+      "tt_common_222_2",
+      "tt_common_222_10",
+      "tt_common_144_3",
+      "tt_common_144_5"
+    ]
+  },
+  {
+    "platform": "ttsim",
+    "op": "where",
+    "error": "sfpu_dest_mode: fmt=255",
+    "area": "LLK",
+    "verified": false,
+    "cause": "The SFPU reads Dest while its format is unset (255; ttsim tensix.cpp sfpu_dest_mode). Both cases are a float32 where whose condition is broadcast by row, which the kernel loads with unary_bcast<ROW> (ternary_sfpu_row_bcast_ttt.cpp).",
+    "fix": "Find which step of the float32 row unary_bcast on Quasar (bcast.h, llk_math_eltwise_unary_datacopy) leaves Dest's format unset, and program it.",
+    "evidence": "ttsim e21a50a6; the inputs are float32, so not the integer path; the kernel was not bisected. RT-DETR's float32 broadcast addcmul fails the same"
+  },
+  {
+    "platform": "ttsim",
+    "op": "sigmoid",
+    "error": "PCC",
+    "area": "LLK",
+    "verified": false,
+    "cause": "The Quasar sigmoid computes exp and recip with the SFPNONLINEAR instruction (ckernel_sfpu_sigmoid.h), an approximation: up to 0.0039 off here. PCC drops below 0.999 because the case's outputs span only 0.68 to 0.78.",
+    "fix": "Decide whether float32 sigmoid needs the accurate SFPI body (_sfpu_sigmoid_, same file) on Quasar.",
+    "evidence": "max diff 0.0039 on ttsim e21a50a6; the case with inputs from -4.9 to 5.2 passes; Blackhole passes. The two bodies were not compared",
+    "cases": [
+      "tt_nms_free_coder_288"
+    ]
+  },
+  {
+    "platform": "ttsim",
+    "op": "scaled_dot_product_attention",
+    "error": "R_RISCV_HI20 relocation .* has no matching R_RISCV_LO12",
+    "area": "tt-metal runtime",
+    "verified": true,
+    "cause": "The ELF loader refuses the sdpa math kernel (trisc1.elf, tt_elffile.cpp:1000): a HI20 relocation has no LO12 partner. tenstorrent/tt-metal#71501.",
+    "fix": "Fix #71501: pair the relocations in tt_elffile.cpp, or stop the linker leaving the lone one.",
+    "evidence": "the loader's message; the open issue describes the same failure"
+  },
+  {
+    "platform": "ttsim",
+    "op": "typecast",
+    "error": "data format 'UInt16' which is not supported on architecture quasar",
+    "area": "tt-metal runtime",
+    "verified": true,
+    "cause": "topk over a row of at most 65535 returns uint16 indices, and is_supported_quasar (tt_backend_api_types.cpp:97) leaves UInt16 out, so the dataflow buffer that reads them fails validation (dfb.cpp:164).",
+    "fix": "Return INT32 indices from topk on Quasar, or allow UInt16 for dataflow buffers the FPU never reads.",
+    "evidence": "the validation line the error names; the topk case itself passes"
+  },
+  {
+    "platform": "blackhole",
+    "op": "to_layout",
+    "error": "Statically allocated dataflow buffers .* beyond max L1 size",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "to_layout of one row-major row wider than L1 on one core sizes its dataflow buffers for whole rows: 190 MB (1484800 bfloat16 columns) and 2.7 MB against 1.5 MB of L1.",
+    "fix": "Tilize a wide row in width blocks that fit L1.",
+    "evidence": "the error gives the size and the limit"
+  },
+  {
+    "platform": "ttsim",
+    "op": "to_layout",
+    "error": "ring size .* exceeds Tensix unreserved L1 size",
+    "area": "ttnn op",
+    "verified": true,
+    "cause": "to_layout of the (1, 1, 3, 1484800) bfloat16 image sizes one dataflow buffer for a whole row of 32 sticks: 32 x 2969600 B = 95 MB against 3.86 MB of free L1 (dataflow_buffer.cpp:1943).",
+    "fix": "Tilize a wide row in width blocks that fit L1.",
+    "evidence": "the arithmetic matches the error's size; the 2.7 MB case that fails on Blackhole fits ttsim's larger L1 and passes"
+  }
+]
