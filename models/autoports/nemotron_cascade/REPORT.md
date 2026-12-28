@@ -1,4 +1,4 @@
-Current item — reconcile the second Tau3 run and compare its cold and restored logits | 2026-12-28T08:17:29Z | Next — history sensitivity and intermediate-window analysis | B1 32768 DRAM 63.42%
+Current item — isolate the upstream sources of carry drift across the first 19 layers | 2026-12-28T08:20:39Z | Next — complete state and position comparisons | B1 32768 DRAM 63.42%
 
 ## Release gates
 
@@ -1002,3 +1002,24 @@ python -m "$R.tau_turns" "$S/tau" "$D/exact.jsonl" "$D/fp" --compare "$Y/adapter
 * The second Tau3 execution graded retail/11 and reproduced an immediate EOS four times on a different task, retail/29. The first occurrence is again record 131 in this independent log. Select it and the preceding agent reply, 126, using the existing same-speaker and native prompt checks. Estimate .18 h on four CPU threads, .07 h on device. No change to either trial.
 
 * 91c965f6431 evaluation harness and 6b99aafd2d2 runtime, .017 h setup, .551 h on QB2 including startup and audit. [Replication details and accounting](measurements/6b99aafd2d2-tau.md#predeclared-replication). All 20 tasks attempted, 12/19 graded positive, retail/29 missing, exit 1. The selected FP32 reference computations took 233.51 and 236.85 s (.131 h together). At record 131, ID 11 was the highest probability token on the original weights. P(EOS) .7853403 vs .0000740 on record 126.
+
+#### Layer 14 input and carry isolation
+
+* Device 8862ef3a92d, 20261228-081616, 178.04 s (.0495 h). The repeated layer-14-only computation gave identical convolution and recurrent states. All arms started at position zero and processed the first 1,047,552 tokens in 1023 groups of 1024. For measurement, use these states and each layer's exact FP32 incoming residual on the final 1024 rows with the original CPU mixer. Compare outputs to the original teacher on the same 351 positions. Relative L2 errors in parts per million.
+
+| Source of earlier state | L14 state | L14 residual | L16 state | L16 residual | L18 residual |
+|---|---:|---:|---:|---:|---:|
+| Normal QB2 | 6453.32 | 1436.27 | 4293.68 | 859.23 | 495.29 |
+| Exact input to 14 | 10.12 | 1.84 | — | — | — |
+| Exact input to 13 | 66.07 | 12.45 | 70.24 | 61.04 | 20.68 |
+| As above, extra BF16 pairs on 13 | 23.08 | 4.88 | 43.32 | 70.56 | 21.91 |
+| FP32 continuation check | 0 | .021 | 0 | .187 | — |
+
+* The isolated scan accounts for very little of the measured error. Using exact residuals through layer 12 cut the layer 14 discrepancy by 99.1%. Extra precision at layer 13 then reduced its downstream discrepancy by another 7.57 ppm, but layers 16 and 18 both got slightly worse. Drop this isolated intervention. The original 1,436 ppm effect is mostly inherited by layer 13. The last column uses the original post-18 residuals. Recovery of the separate layer 18 state was in progress. Commands from the repository root with a temporary file F in a private directory, P the recovered boundaries and Y the 6b99aafd2d2 suffix snapshot. The regenerable 10.5 GiB F was removed after verification. The resulting seven sets of states and logs remain in the device snapshot.
+
+```bash
+python -m "$R.max_intrinsic" "$W" "$D" "$P" "$Y" "$F" prepare
+python "$M/job.py" --rev 8862ef3a92d --timeout 1600 --idle 390 -- python -u -m "$R.max_intrinsic" "$W" "$D" "$P" "$Y" "$F" study --threads 3
+```
+
+* Full-history attribution estimate .08 h design and .58 h QB2. Run up to layer 18 from the original tokens with a required exact check at every recurrent layer. Substitute the full CPU outputs of 0, 4, 5 and 11 as independent inputs and recompute all subsequent state up to 18. The one-million-token attention pair took ~211 s on the physical sweep. Eight such single layers, 5 passes of up to 17 non-attention layers and five sets of host transfers at the prior experiment's pace suggest 1,300–2,100 s for the control and four cuts. Quantify whether most of the error enters the path by layer 5 or between 5 and 12.
