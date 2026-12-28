@@ -177,10 +177,12 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
     Buffer* sin_buf = optional_buffer(tensors.sin_matrix);
     Buffer* trans_buf = optional_buffer(tensors.trans_matrix);
     Buffer* rot_buf = optional_buffer(tensors.rotation);
+    Buffer* query_rot_buf = tensors.query_rotation ? tensors.query_rotation->buffer() : rot_buf;
     Buffer* cos_ta = rope ? cos_buf : gamma.buffer();
     Buffer* sin_ta = rope ? sin_buf : gamma.buffer();
     Buffer* trans_ta = rope ? trans_buf : gamma.buffer();
     Buffer* rot_ta = rot_buf ? rot_buf : gamma.buffer();
+    Buffer* query_rot_ta = query_rot_buf ? query_rot_buf : gamma.buffer();
     // The K senders and receivers must agree on the rounds between the first two weight blocks.
     const uint32_t kw_const_rounds = (rot_buf ? 1u : 0u) + rope_flag;
 
@@ -269,7 +271,7 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
         TensorAccessorArgs(*pos_ta).append_to(c);
         TensorAccessorArgs(*cos_ta).append_to(c);
         TensorAccessorArgs(*sin_ta).append_to(c);
-        TensorAccessorArgs(*rot_ta).append_to(c);
+        TensorAccessorArgs(*query_rot_ta).append_to(c);
         TensorAccessorArgs(*trans_ta).append_to(c);
         qr_inj.compile_time_args = std::move(c);
         ArgVec common(cm::COUNT, 0u);
@@ -277,7 +279,7 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
         common[cm::KV_ADDR] = kv_arg;
         common[cm::COS_ADDR] = cos_buf;
         common[cm::SIN_ADDR] = sin_buf;
-        common[cm::ROT_ADDR] = rot_buf;
+        common[cm::ROT_ADDR] = query_rot_buf;
         common[cm::TRANS_ADDR] = trans_buf;
         common[cm::P] = t;
         common[cm::S] = s;
@@ -789,6 +791,7 @@ void IndexerFusedProgramFactory::override_runtime_arguments(
     const uint32_t cos = opt_addr_of(tensors.cos_matrix);
     const uint32_t sin = opt_addr_of(tensors.sin_matrix);
     const uint32_t rot = opt_addr_of(tensors.rotation);
+    const uint32_t query_rot = tensors.query_rotation ? addr_of(*tensors.query_rotation) : rot;
     const uint32_t trans = opt_addr_of(tensors.trans_matrix);
     const uint32_t wqb = addr_of(tensors.wq_b);
     const uint32_t q_addr = addr_of(outputs.at(0));
@@ -808,7 +811,7 @@ void IndexerFusedProgramFactory::override_runtime_arguments(
                  {cm::KV_ADDR, kv},
                  {cm::COS_ADDR, cos},
                  {cm::SIN_ADDR, sin},
-                 {cm::ROT_ADDR, rot},
+                 {cm::ROT_ADDR, query_rot},
                  {cm::TRANS_ADDR, trans}});
         }
         for (uint32_t g = 0; g < n; ++g) {

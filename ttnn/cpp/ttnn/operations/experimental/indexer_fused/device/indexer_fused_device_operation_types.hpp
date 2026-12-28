@@ -74,6 +74,7 @@ struct IndexerFusedInputs {
     const std::optional<Tensor>& sin_matrix;
     const std::optional<Tensor>& trans_matrix;
     const std::optional<Tensor>& rotation;
+    const std::optional<Tensor>& query_rotation;  // the queries' (rotation when absent)
     const std::optional<Tensor>& projected_q;
     // Preallocated outputs in return order: q (1, H, S/G, 128) bf8, weights (1, 1, S/G, H) bf16.
     const std::optional<Tensor>& q_output;

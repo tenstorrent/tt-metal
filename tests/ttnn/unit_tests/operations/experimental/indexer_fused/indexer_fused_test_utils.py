@@ -274,6 +274,7 @@ def pytorch_indexer_fused(
     epsilon,
     rope=None,
     rotation=None,
+    query_rotation=None,
     projected_q=None,
 ):
     """Reference of one chunk.
@@ -301,6 +302,7 @@ def pytorch_indexer_fused(
     gamma, beta = k_norm_weight.float(), k_norm_bias.float()
     wq = wq_b.float()
     rot = None if rotation is None else rotation.float()
+    query_rot = rot if query_rotation is None else query_rotation.float()
     q_out = torch.empty((R, C, 1, H, r, D), dtype=torch.float32)
     w_out = torch.empty((R, C, 1, 1, r, H), dtype=torch.float32)
     keys = {}
@@ -324,7 +326,7 @@ def pytorch_indexer_fused(
             if rope is not None:
                 q = apply_rope(q, positions[s][rows], *rope)
             if rot is not None and (rope is not None or projected_q is None):
-                q = q @ rot
+                q = q @ query_rot
             q_out[d][0] = q
     return q_out, w_out, keys
 
@@ -745,11 +747,14 @@ class IndexerCase:
 
         self.rope = None
         self.rotation = None
+        self.query_rotation = None
         if variant == "rope_hadamard":
             self.rope = rope_tables(ROPE_CHUNKS * self.chunk_global)
             self.rotation = (
                 random_orthogonal(seed=self.seed + 600) if self.extras.get("rotation") == "orthogonal" else hadamard()
             )
+            if self.extras.get("query_rotation") == "orthogonal":
+                self.query_rotation = random_orthogonal(seed=self.seed + 601)
         elif variant == "nope_hadamard":
             self.rotation = hadamard()
         elif variant != "nope":
@@ -775,11 +780,16 @@ class IndexerCase:
             self.tt_k_norm_bias = create_ttnn_replicated(self.k_norm_bias, mesh_device, dtype=ttnn.bfloat16)
             self.tt_rope = None
             self.tt_rotation = None
+            self.tt_query_rotation = None
             if self.rope is not None:
                 self.tt_rope = create_rope_tables(*self.rope, mesh_device, sp_axis=sp_axis, chunk_local=S)
             if self.rotation is not None:
                 self.tt_rotation = create_ttnn_replicated(
                     self.rotation.reshape(1, 1, D, D), mesh_device, dtype=ttnn.bfloat16
+                )
+            if self.query_rotation is not None:
+                self.tt_query_rotation = create_ttnn_replicated(
+                    self.query_rotation.reshape(1, 1, D, D), mesh_device, dtype=ttnn.bfloat16
                 )
             self.tt_cache = create_index_cache(cache_init, mesh_device)
             kv, valid = self.schedule[0]
@@ -866,6 +876,7 @@ class IndexerCase:
             epsilon=self.epsilon,
             rope_tensors=self.tt_rope,
             rotation=self.tt_rotation,
+            query_rotation=self.tt_query_rotation,
             num_links=self.num_links,
             compute_kernel_config=self.compute_kernel_config,
         )
@@ -902,6 +913,7 @@ class IndexerCase:
             epsilon=self.epsilon,
             rope=self.rope,
             rotation=self.rotation,
+            query_rotation=self.query_rotation,
             projected_q=projected_q,
         )
         writes = cache_writes(keys, sp_axis=self.sp_axis, mesh_shape=self.mesh_shape, kv_actual=kv, valid_global=valid)

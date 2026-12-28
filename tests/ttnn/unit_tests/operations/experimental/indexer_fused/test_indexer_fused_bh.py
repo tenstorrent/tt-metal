@@ -535,6 +535,14 @@ def test_rotation_orthogonal(sp_axis, mesh_device):
 
 
 @pytest.mark.parametrize("sp_axis", REGRESSION_SP_AXES[:1])
+def test_query_rotation(sp_axis, mesh_device):
+    """Keys and queries rotated by different matrices."""
+    axes = {**_REGRESSION_AXES, "variant": "rope_hadamard", "sp_axis": sp_axis}
+    extras = {"rotation": "orthogonal", "query_rotation": "orthogonal"}
+    run_indexer_fused(REGRESSION_INPUTS, mesh_device=mesh_device, extras=extras, **axes)
+
+
+@pytest.mark.parametrize("sp_axis", REGRESSION_SP_AXES[:1])
 def test_epsilon_reaches_layernorm(sp_axis, mesh_device):
     """Every 4th key row with a variance near a non-default epsilon (1e-4): an epsilon the kernel dropped or replaced
     would normalize those rows differently."""

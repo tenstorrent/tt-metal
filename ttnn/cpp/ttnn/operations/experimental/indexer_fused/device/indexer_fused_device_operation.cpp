@@ -106,6 +106,7 @@ void refuse_in_place(const IndexerFusedInputs& t, const std::optional<Tensor>& g
           &t.sin_matrix,
           &t.trans_matrix,
           &t.rotation,
+          &t.query_rotation,
           &t.projected_q}) {
         require(
             !opt->has_value() || !shares_memory(**opt, *given),
@@ -146,6 +147,7 @@ void check_on_full_mesh(const IndexerFusedInputs& t) {
              {"sin_matrix", &t.sin_matrix},
              {"trans_matrix", &t.trans_matrix},
              {"rotation", &t.rotation},
+             {"query_rotation", &t.query_rotation},
              {"projected_q", &t.projected_q},
              {"output_tensor (q)", &t.q_output},
              {"output_tensor (weights)", &t.weights_output}}) {
@@ -284,6 +286,7 @@ ttsl::hash::hash_t IndexerFusedDeviceOperation::compute_program_hash(
           &t.sin_matrix,
           &t.trans_matrix,
           &t.rotation,
+          &t.query_rotation,
           &t.projected_q}) {
         hash = ttsl::hash::hash_objects(hash, opt->has_value());
         if (opt->has_value()) {
