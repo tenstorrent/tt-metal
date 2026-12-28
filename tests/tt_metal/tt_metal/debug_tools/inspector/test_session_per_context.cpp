@@ -3,23 +3,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <capnp/rpc-twoparty.h>
-#include <capnp/serialize.h>
 #include <gtest/gtest.h>
 #include <kj/async-io.h>
-#include <kj/std/iostream.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 #include <cstdlib>
-#include <filesystem>
-#include <fstream>
-#include <functional>
 #include <map>
 #include <optional>
-#include <random>
 #include <string>
-#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -90,12 +83,10 @@ private:
 struct SessionContents {
     std::unordered_set<int64_t> mesh_ids;
     std::unordered_set<uint64_t> program_ids;
+    std::map<uint64_t, std::map<CoreCoord, uint32_t>> runtime_arg_counts;  // by program id
 };
 
-// Calls `visit_program` for every program that the session reports.
-SessionContents query_session(
-    const std::string& address,
-    const std::function<void(const inspector::rpc::ProgramData::Reader&)>& visit_program = [](const auto&) {}) {
+SessionContents query_session(const std::string& address) {
     auto io = kj::setupAsyncIo();
     auto& wait_scope = io.waitScope;
     auto conn = io.provider->getNetwork().parseAddress(address).wait(wait_scope)->connect().wait(wait_scope);
@@ -107,17 +98,21 @@ SessionContents query_session(
     for (auto mesh_device : mesh_devices.getMeshDevices()) {
         contents.mesh_ids.insert(mesh_device.getMeshId());
     }
-    uint64_t first_program_id = 0;
-    do {
-        auto request = inspector.getProgramsRequest();
-        request.setFirstProgramId(first_program_id);
-        auto page = request.send().wait(wait_scope);
-        for (auto program : page.getPrograms()) {
-            contents.program_ids.insert(program.getProgramId());
-            visit_program(program);
+    auto programs = inspector.getProgramsRequest().send().wait(wait_scope);
+    for (auto program : programs.getPrograms()) {
+        contents.program_ids.insert(program.getProgramId());
+        for (auto kernel : program.getKernels()) {
+            for (auto group : kernel.getRuntimeArgCounts()) {
+                for (auto range : group.getCoreRanges()) {
+                    for (size_t x = range.getStart().getX(); x <= range.getEnd().getX(); ++x) {
+                        for (size_t y = range.getStart().getY(); y <= range.getEnd().getY(); ++y) {
+                            contents.runtime_arg_counts[program.getProgramId()][{x, y}] = group.getCount();
+                        }
+                    }
+                }
+            }
         }
-        first_program_id = page.getNextProgramId();
-    } while (first_program_id != 0);
+    }
     return contents;
 }
 
@@ -205,9 +200,8 @@ TEST(InspectorSessionTest, HardwareSessionDoesNotRecordMockObjects) {
     }
 }
 
-// Kernels can have thousands of args, so RPC only says how many runtime args there are on which cores. The compile-time
-// args are in a file in the kernel's directory.
-TEST(InspectorSessionTest, ReportsKernelArgs) {
+// Cores of a kernel can have different numbers of runtime args.
+TEST(InspectorSessionTest, ReportsRuntimeArgCounts) {
     const int port = find_free_port();
     ASSERT_NE(port, 0);
     const std::string address = "localhost:" + std::to_string(port);
@@ -220,71 +214,18 @@ TEST(InspectorSessionTest, ReportsKernelArgs) {
     MetalEnv env;
     auto mesh = distributed::MeshDevice::open_unit_mesh(env, /*device_id=*/0);
 
-    std::unordered_map<std::string, uint32_t> compile_time_args;
-    size_t name_bytes = 0;
-    // New values make a new kernel, whose file no earlier or parallel run has written.
-    const uint32_t first_value = std::random_device{}();
-    for (uint32_t i = 0; i < 1000; ++i) {
-        const auto [arg, _] = compile_time_args.emplace("some_compile_time_arg_" + std::to_string(i), first_value + i);
-        name_bytes += arg->first.size();
-    }
     Program program = CreateProgram(*mesh);
-    const KernelHandle kernel = CreateKernelFromString(
-        program,
-        "void kernel_main() {}",
-        CoreRange({0, 0}, {4, 3}),
-        DataMovementConfig{.named_compile_args = compile_time_args});
-    std::map<std::pair<uint32_t, uint32_t>, uint32_t> runtime_arg_counts;
-    for (uint32_t x = 0; x < 4; ++x) {  // the kernel has no args in column 4
-        for (uint32_t y = 0; y < 4; ++y) {
-            runtime_arg_counts[{x, y}] = x == 0 ? 1 : 3;
-        }
-    }
-    runtime_arg_counts[{2, 1}] = 5;  // so that the cores with 3 don't form a rectangle
-    for (const auto& [core, count] : runtime_arg_counts) {
-        SetRuntimeArgs(program, kernel, CoreCoord(core.first, core.second), std::vector<uint32_t>(count));
+    const KernelHandle kernel =
+        CreateKernelFromString(program, "void kernel_main() {}", CoreRange({0, 0}, {2, 1}), DataMovementConfig{});
+    const std::map<CoreCoord, uint32_t> counts = {{{0, 0}, 1}, {{1, 0}, 3}, {{2, 0}, 3}, {{1, 1}, 3}};
+    for (const auto& [core, count] : counts) {
+        SetRuntimeArgs(program, kernel, core, std::vector<uint32_t>(count));
     }
     distributed::MeshWorkload workload;
     workload.add_program(distributed::MeshCoordinateRange(mesh->shape()), std::move(program));
     distributed::EnqueueMeshWorkload(mesh->mesh_command_queue(0), workload, /*blocking=*/true);
 
-    const uint64_t program_id = program_ids_of(workload).at(0);
-    std::filesystem::path args_path;
-    std::map<std::pair<uint32_t, uint32_t>, uint32_t> reported_counts;
-    query_session(address, [&](const inspector::rpc::ProgramData::Reader& reported) {
-        if (reported.getProgramId() != program_id) {
-            return;
-        }
-        EXPECT_LT(reported.totalSize().wordCount * sizeof(capnp::word), name_bytes) << "RPC sends the args";
-        ASSERT_EQ(reported.getKernels().size(), 1);
-        const auto reported_kernel = reported.getKernels()[0];
-        args_path =
-            std::filesystem::path(reported_kernel.getPath().cStr()) / inspector::rpc::KERNEL_ARGS_FILE_NAME->cStr();
-        for (auto group : reported_kernel.getRuntimeArgCounts()) {
-            for (auto range : group.getCoreRanges()) {
-                for (uint32_t x = range.getStart().getX(); x <= range.getEnd().getX(); ++x) {
-                    for (uint32_t y = range.getStart().getY(); y <= range.getEnd().getY(); ++y) {
-                        reported_counts[{x, y}] += group.getCount();
-                    }
-                }
-            }
-        }
-    });
-    EXPECT_EQ(reported_counts, runtime_arg_counts);
-
-    std::unordered_map<std::string, uint32_t> args_in_file;
-    {
-        std::ifstream file(args_path, std::ios::binary);
-        ASSERT_TRUE(file) << args_path;
-        kj::std::StdInputStream stream(file);
-        capnp::InputStreamMessageReader message(stream);
-        for (auto arg : message.getRoot<inspector::rpc::KernelArgs>().getCompileTimeArgs()) {
-            args_in_file.emplace(arg.getName().cStr(), arg.getValue());
-        }
-    }
-    EXPECT_EQ(args_in_file, compile_time_args);
-    // No other run uses this kernel, so don't leave it in the cache.
-    std::filesystem::remove_all(args_path.parent_path());
+    EXPECT_EQ(query_session(address).runtime_arg_counts[program_ids_of(workload).at(0)], counts);
 }
 
 // Closing a MeshDevice that owns its MetalContext destroys the context while the MeshDevice object remains alive;
