@@ -113,6 +113,13 @@ void PagedUpdateCacheDeviceOperation::validate_on_program_cache_miss(
             "effective block_size ({}) must be a multiple of TILE_HEIGHT ({})",
             effective_block_size,
             tt::constants::TILE_HEIGHT);
+        // A partial-tile block is padded per block, so chunked SDPA would read it at another stride.
+        TT_FATAL(
+            operation_attributes.block_size_override.has_value() ||
+                cache_tensor.logical_shape()[2] % tt::constants::TILE_HEIGHT == 0,
+            "paged_update_cache needs cache blocks of whole tiles (block_size a multiple of {}), got {}",
+            tt::constants::TILE_HEIGHT,
+            cache_tensor.logical_shape()[2]);
         if (operation_attributes.cache_position_modulo.has_value()) {
             const uint32_t cache_position_modulo = operation_attributes.cache_position_modulo.value();
             TT_FATAL(

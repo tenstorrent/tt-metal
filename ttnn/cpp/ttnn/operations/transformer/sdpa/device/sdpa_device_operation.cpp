@@ -314,6 +314,12 @@ void SDPAOperation::validate_on_program_cache_miss(const SDPAParams& attrs, cons
             "Page table batch size must match input batch size. Got Page table: {}, Input: {}",
             page_table_shape[0],
             B);
+        // The reader steps through a block as block_size / TILE_HEIGHT whole tile rows.
+        TT_FATAL(
+            k_page_size % tt::constants::TILE_HEIGHT == 0,
+            "chunked SDPA needs paged cache blocks of whole tiles: block_size ({}) must be a multiple of {}",
+            k_page_size,
+            tt::constants::TILE_HEIGHT);
         // Calculate K length based on number of pages per user (effective block_size).
         const uint32_t kv_length = num_pages_per_user * k_page_size;
 

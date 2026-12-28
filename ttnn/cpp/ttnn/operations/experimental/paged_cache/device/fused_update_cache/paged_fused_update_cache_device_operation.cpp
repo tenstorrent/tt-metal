@@ -125,6 +125,12 @@ void PagedFusedUpdateCacheDeviceOperation::validate_on_program_cache_miss(
                 "max_num_blocks={}",
                 page_table.value().padded_shape()[1],
                 cache_tensor.padded_shape()[0]);
+            // A partial-tile block is padded per block, so chunked SDPA would read it at another stride.
+            TT_FATAL(
+                cache_tensor.logical_shape()[2] % tt::constants::TILE_HEIGHT == 0,
+                "paged_fused_update_cache needs cache blocks of whole tiles (block_size a multiple of {}), got {}",
+                tt::constants::TILE_HEIGHT,
+                cache_tensor.logical_shape()[2]);
         }
 
         // Update indices validation

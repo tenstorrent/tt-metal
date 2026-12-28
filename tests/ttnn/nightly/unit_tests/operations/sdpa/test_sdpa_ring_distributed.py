@@ -356,5 +356,27 @@ def test_ring_distributed_sdpa_zero_grid(device, expect_error, grid):
         )
 
 
+@pytest.mark.parametrize("block_size", [16, 48])
+def test_ring_distributed_sdpa_rejects_partial_tile_blocks(device, expect_error, block_size):
+    # The paged reader walks a block as block_size / 32 tile rows.
+    program_config = ttnn.SDPAProgramConfig(
+        compute_with_storage_grid_size=device.compute_with_storage_grid_size(), q_chunk_size=32, k_chunk_size=32
+    )
+    seq_len = 384
+    num_blocks = seq_len // block_size
+    q = ttnn.from_torch(fa_rand(1, 8, seq_len, 64), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    k, v = (
+        ttnn.from_torch(
+            fa_rand(num_blocks, 1, block_size, 64), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
+        )
+        for _ in range(2)
+    )
+    page_table = ttnn.Tensor(torch.arange(num_blocks, dtype=torch.int32).reshape(1, num_blocks), ttnn.int32).to(device)
+    with expect_error(RuntimeError, "blocks of whole tiles"):
+        ttnn.transformer.ring_distributed_scaled_dot_product_attention(
+            q, k, v, ring_size=2, ring_id=0, program_config=program_config, page_table=page_table, chunk_start_idx=0
+        )
+
+
 if __name__ == "__main__":
     print("Minimal ring-distributed SDPA test file ready!")
