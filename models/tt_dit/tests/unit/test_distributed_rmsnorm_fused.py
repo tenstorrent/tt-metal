@@ -2513,3 +2513,27 @@ def test_h3_batched_rope_hit_rejects_unaligned(mesh_device, expect_error):
     with expect_error(RuntimeError, "Batched fused RoPE requires input N"):
         run(*unaligned)
     assert mesh_device.num_program_cache_entries() == 1, "the refused call must not add a program"
+
+
+@pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
+def test_row_width_key_hit_rejects_dim0(mesh_device, expect_error):
+    """The local norm keys on the row width, so [2, 32, 64, C] has the key of a warmed [1, 64, 64, C]. The
+    output drops dim0, so the cache hit must refuse it as the miss does, instead of writing past the output."""
+    width, capacity = 256, 64 * 64
+
+    def run(shape):
+        torch.manual_seed(sum(shape))
+        x = from_torch(torch.randn(shape, dtype=torch.bfloat16), device=mesh_device)
+        return ttnn.experimental.dit_fused_distributed_rmsnorm(
+            x, None, mesh_device, [], topology=ttnn.Topology.Linear, epsilon=NORM_EPS, row_capacity=capacity
+        )
+
+    mesh_device.disable_and_clear_program_cache()
+    mesh_device.enable_program_cache()
+    warm = (1, 64, 64, width)
+    run(warm)
+    ttnn.synchronize_device(mesh_device)
+    entries = mesh_device.num_program_cache_entries()
+    with expect_error(RuntimeError, "Input dim0 must be 1"):
+        run((2, 32, 64, width))
+    assert mesh_device.num_program_cache_entries() == entries, "the refused call must not add a program"
