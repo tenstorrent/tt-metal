@@ -131,6 +131,15 @@ class IndexerKeyFold:
         return encoded_keys(folded @ self.key_matrix.T)
 
 
+def folded_layers(path: str | Path) -> set[int]:
+    """The layers a folds file holds a whole index key fold for."""
+    with safe_open(str(path), "pt") as folds:
+        names = set(folds.keys())
+    layers = {int(name.split(".")[1]) for name in names}
+    fields = [field.name for field in dataclasses.fields(IndexerKeyFold)]
+    return {layer for layer in layers if all(f"layers.{layer}.key_{field}" in names for field in fields)}
+
+
 def encoded_keys(keys: torch.Tensor) -> torch.Tensor:
     """The BFP4 values the cache write stores for folded ``keys`` [..., 128]: clamped, then rounded to nearest even at
     three magnitude bits under the largest exponent of each 16 values."""
