@@ -37,6 +37,9 @@
 #define SFPU_STUB_UNINIT_ZONE
 #include "sfpu_stub.h"
 
+// dest_sync, is_fp32_dest_acc_en and RUNTIME_PARAMETERS for the helpers below.
+#include "params.h"
+
 // Globals
 std::uint32_t unp_cfg_context          = 0;
 std::uint32_t pack_sync_tile_dst_ptr   = 0;
@@ -44,6 +47,31 @@ std::uint32_t math_sync_tile_dst_index = 0;
 
 // An output tile is [M, 32] with M <= 8. In Dest that is the smallest footprint there is, 16 rows.
 constexpr ckernel::trisc::DstTileShape OUTPUT_DEST_TILE_SHAPE = ckernel::trisc::DstTileShape::Tile32x8;
+
+// How the test splits a run: the output into blocks of one Dest section, and the K tiles of a block over the execute
+// calls. Every thread takes the split from the helpers below, because the threads hang when they disagree on it.
+// Each helper returns one number: with the three in one struct the compiler computes kt_dim_per_call *
+// ct_dim_per_block again in every call of the unpack thread, inside TILE_LOOP.
+
+// Output tiles of one Dest section, which is one block.
+inline std::uint32_t compressed_mm_ct_dim_per_block(RUNTIME_PARAMETERS params)
+{
+    return tiles_per_dest_section<dest_sync, is_fp32_dest_acc_en, OUTPUT_DEST_TILE_SHAPE>(params.CT_DIM);
+}
+
+// Dest sections the output takes.
+inline std::uint32_t compressed_mm_dest_blocks(RUNTIME_PARAMETERS params)
+{
+    return dest_section_count(params.CT_DIM, compressed_mm_ct_dim_per_block(params));
+}
+
+// K tiles of one execute call.
+inline std::uint32_t compressed_mm_kt_dim_per_call(RUNTIME_PARAMETERS params)
+{
+    LLK_ASSERT(
+        params.NUM_EXECUTE_CALLS >= 1 && params.KT_DIM % params.NUM_EXECUTE_CALLS == 0, "compressed_custom_mm: every call takes the same share of the K tiles");
+    return params.KT_DIM / params.NUM_EXECUTE_CALLS;
+}
 
 #ifdef LLK_TRISC_UNPACK
 
@@ -97,16 +125,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
         PROFILER_SYNC();
     }
 
-    LLK_ASSERT(
-        params.NUM_EXECUTE_CALLS >= 1 && params.KT_DIM % params.NUM_EXECUTE_CALLS == 0, "compressed_custom_mm: every call takes the same share of the K tiles");
+    const std::uint32_t kt_dim_per_call  = compressed_mm_kt_dim_per_call(params);
+    const std::uint32_t ct_dim_per_block = compressed_mm_ct_dim_per_block(params);
+    const std::uint32_t dest_blocks      = compressed_mm_dest_blocks(params);
+
     // One metadata word per weight tile.
     constexpr std::uint32_t meta_bytes_per_tile = sizeof(std::uint32_t);
 
-    // The output tiles of one Dest section, and the sections the output takes.
-    const std::uint32_t ct_dim_per_block = tiles_per_dest_section<dest_sync, is_fp32_dest_acc_en, OUTPUT_DEST_TILE_SHAPE>(params.CT_DIM);
-    const std::uint32_t dest_blocks      = dest_section_count(params.CT_DIM, ct_dim_per_block);
-
-    const std::uint32_t kt_dim_per_call      = params.KT_DIM / params.NUM_EXECUTE_CALLS;
     const std::uint32_t meta_bytes_per_call  = kt_dim_per_call * ct_dim_per_block * meta_bytes_per_tile;
     const std::uint32_t meta_bytes_per_block = params.NUM_EXECUTE_CALLS * meta_bytes_per_call;
 
@@ -183,20 +208,17 @@ void run_kernel(RUNTIME_PARAMETERS params)
         _llk_math_compressed_custom_mm_init_<static_cast<ckernel::MathFidelity>(MATH_FIDELITY)>(math_format, math_format, tensor_shape_A);
         PROFILER_SYNC();
     }
-    // The output tiles of one Dest section, and the sections the output takes.
-    const std::uint32_t ct_dim_per_block = tiles_per_dest_section<dest_sync, is_fp32_dest_acc_en, OUTPUT_DEST_TILE_SHAPE>(params.CT_DIM);
-    const std::uint32_t dest_blocks      = dest_section_count(params.CT_DIM, ct_dim_per_block);
+    const std::uint32_t ct_dim_per_block = compressed_mm_ct_dim_per_block(params);
+    const std::uint32_t dest_blocks      = compressed_mm_dest_blocks(params);
     // The caller of the op asserts the Dest capacity, as the math execute does not know the Dest sync mode. Here
-    // get_dest_max_tiles counts in the Dest rows the init has recorded for an output tile, and the block size above in
-    // those of OUTPUT_DEST_TILE_SHAPE, so the assert also fires when a block that fits by the one does not fit by the
-    // other.
+    // get_dest_max_tiles counts in the Dest rows the init has recorded for an output tile, and
+    // compressed_mm_ct_dim_per_block in those of OUTPUT_DEST_TILE_SHAPE, so the assert also fires when a block that fits
+    // by the one does not fit by the other.
     constexpr std::uint32_t dst_index = 0;
     LLK_ASSERT(
         (dst_index + ct_dim_per_block <= ckernel::trisc::get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en>()),
         "compressed_custom_mm: the output tiles of a block overrun the Dest section");
-    LLK_ASSERT(
-        params.NUM_EXECUTE_CALLS >= 1 && params.KT_DIM % params.NUM_EXECUTE_CALLS == 0, "compressed_custom_mm: every call takes the same share of the K tiles");
-    const std::uint32_t kt_dim_per_call = params.KT_DIM / params.NUM_EXECUTE_CALLS;
+    const std::uint32_t kt_dim_per_call = compressed_mm_kt_dim_per_call(params);
     // One execute per execute call of the unpack thread, all those of a block into the same Dest tiles. The section
     // goes to pack at the end of every block. In SyncHalf mode that moves the base of the math thread to the other Dest
     // bank, so the executes of the next block write there.
@@ -258,9 +280,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const ckernel::TensorShape output_shape =
         ckernel::make_tensor_shape(params.in0_face_r_dim, params.in1_face_c_dim, params.num_faces_r_dim_A, params.num_faces_c_dim_B);
 
-    // The output tiles of one Dest section, and the sections the output takes.
-    const std::uint32_t ct_dim_per_block = tiles_per_dest_section<dest_sync, is_fp32_dest_acc_en, OUTPUT_DEST_TILE_SHAPE>(params.CT_DIM);
-    const std::uint32_t dest_blocks      = dest_section_count(params.CT_DIM, ct_dim_per_block);
+    const std::uint32_t ct_dim_per_block = compressed_mm_ct_dim_per_block(params);
+    const std::uint32_t dest_blocks      = compressed_mm_dest_blocks(params);
 
     // The pack side of the semaphore scheme starts at bank 0 as well. Like the math side it is startup work of a
     // kernel and not in INIT.
