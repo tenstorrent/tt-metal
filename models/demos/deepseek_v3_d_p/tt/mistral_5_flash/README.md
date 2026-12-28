@@ -82,12 +82,30 @@ The [integration guide](blaze.md) covers separate two-rank runs.
 
 ## Preview results and limitations
 
-These measurements precede the return to full-width KV transport.
-They used one Blackhole Galaxy with the two manifests above. Prompt timings use the median
-of three warm runs and include fill and drain through the last layer acknowledgment.
-Token counts exclude padding. The 1M run uses a distinct deterministic token
-pattern for each user and includes native d-gen retirement. Both timers exclude
-setup, state validation, transfer and decode.
+### One user, 64 slots allocated
+
+On one 14 kW Galaxy, revision `450ba119a7f` processed the same 1,044,480-token
+`code_debug` request once per width after ten warm-up chunks. F1 ran 408 forwards.
+F4 packed the same user's chunks into 102 forwards. Time to first token (TTFT)
+measures prefill through the last acknowledgment, excluding setup and decode.
+The final window spans four F1 chunks or eight F4 forwards. Both widths passed
+all three [performance gates](blaze.md#shared-launcher).
+
+| Measurement | F1 | F4 |
+| --- | ---: | ---: |
+| Whole request | 36,610 tokens/s | 41,642 tokens/s |
+| TTFT at 1,044,480 tokens | 28.530 s | 25.083 s |
+| Elapsed at 51,200 tokens | 1.175 s | 1.104 s |
+| Final window | 31,989 tokens/s | 36,452 tokens/s |
+| Sum of stage times per chunk in the final window | 157.456 ms | 140.348 ms |
+| Free MiB per bank after capture, top / bottom | 239.6 / 327.6 | 182.1 / 270.2 |
+
+### Earlier capacity and slot reuse checks
+
+These runs preceded the return to full-width KV transport. Short prompt times are
+medians of three warm runs. The 1M run used distinct deterministic tokens per user
+and included native d-gen retirement. Both timers exclude setup, state validation,
+transfer and decode.
 
 | Measurement | F1 | F4 |
 | --- | ---: | ---: |
@@ -105,8 +123,13 @@ between F1 and F4 for the final 1,536 KV rows, the fresh 2,560-token prefix and
 both complete GDN states at each boundary. Every field had 64 distinct values.
 The final finite scan covers DSA layer 48 and GDP layer 51.
 
-**Checkpoint accuracy is open.** Each width missed 152 of 44,086 high-margin
-predictions. In an earlier sweep, 144 isolated MoE calls passed against their stored weights,
-127 passed against the original checkpoint and 84 met every component timing limit.
-Three local greedy prompt checks passed. Separate verification of decoder continuation
-is required for release.
+### Open checks
+
+- Each width missed 152 of 44,086 high-margin predictions. A separate 7,680-token
+  check missed 9 of 116 state fields per width.
+- Of 144 earlier isolated MoE calls, 144 passed against stored weights, 127 against
+  the original checkpoint and 84 met all timing limits. L41 missed three of four
+  checkpoint cases in the two-stage replay, with a peak NRMSE of 0.11185.
+- The recorded L23 and L32 DSA replays and the synthetic MoE tail exceeded
+  isolated timing limits. The [block guide](blocks.md) describes the inputs and limits.
+- Three local greedy prompts passed. A live decoder still needs to verify continuation.

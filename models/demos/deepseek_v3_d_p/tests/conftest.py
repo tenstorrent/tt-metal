@@ -903,6 +903,12 @@ def tokenizer(request, variant):
 
 
 @pytest.fixture
+def checkpoint_layer(mesh_device, block_case, layer):
+    """Let the model case load and release the requested layer outside the timed block."""
+    yield from block_case.recorded_layer(mesh_device, layer)
+
+
+@pytest.fixture
 def state_dict(model_path):
     """
     Load state dict for testing.

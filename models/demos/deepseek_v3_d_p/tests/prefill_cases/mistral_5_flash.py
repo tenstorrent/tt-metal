@@ -57,12 +57,24 @@ def flash_block_cases(cfg, rank):
             yield {"dense": "ffn", "moe": "moe"}[kind], i
 
 
+def requires_checkpoint(*inputs):
+    """Keep the same test IDs when local checkpoint or replay data is unavailable."""
+    missing = [name for name in ("M5_CHECKPOINT", *inputs) if not os.getenv(name)]
+    return pytest.mark.skipif(bool(missing), reason="requires " + ", ".join(missing))
+
+
 def checkpoint(kind, *layers):
     """One isolated block or all its instances, using the same line × ring fixture as the layer tests."""
-    if os.getenv("M5_SWEEP_BLOCKS") == "1":
+    inputs = ["M5_BLOCK_INPUTS"]
+    if kind == "moe" and os.getenv("M5_MOE_EXTRA_REPLAYS"):
+        inputs.append("M5_GOLDEN")
+    sweep = os.getenv("M5_SWEEP_BLOCKS") == "1"
+    if sweep:
+        inputs.append("M5_RANK")
+    if sweep and os.getenv("M5_RANK"):
         from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.config import load_config
 
-        cfg = load_config(Path(os.environ["M5_CHECKPOINT"]))
+        cfg = load_config(Path(os.getenv("M5_CHECKPOINT") or CONFIG))
         layers = [i for op, i in flash_block_cases(cfg, int(os.environ["M5_RANK"])) if op == kind]
 
     def decorate(fn):
@@ -71,9 +83,7 @@ def checkpoint(kind, *layers):
         fn = pytest.mark.parametrize(
             "block_case,layer", [pytest.param(get_case(NAME), i, id=f"{kind}{i}") for i in layers]
         )(fn)
-        fn = pytest.mark.skipif(
-            not (has_checkpoint() and os.getenv("M5_BLOCK_INPUTS")), reason="requires M5_CHECKPOINT and M5_BLOCK_INPUTS"
-        )(fn)
+        fn = requires_checkpoint(*inputs)(fn)
         return flash_stage_mesh(trace_region_size=128 << 20)(pytest.mark.timeout(1800)(fn))
 
     return decorate
@@ -361,19 +371,10 @@ def hybrid_cache(mesh, adapter, params):
     )
 
 
-def has_checkpoint():
-    return bool(os.getenv("M5_CHECKPOINT"))
-
-
-def serving_inputs_available():
-    return (
-        os.getenv("PREFILL_MODEL") == NAME
-        and os.getenv("TT_RUN_RANK") in {"0", "1"}
-        and all(
-            os.getenv(k)
-            for k in ("M5_CHECKPOINT", "M5_BLOCK_INPUTS", "M5_GOLDEN", "M5_MOE_EXTRA_REPLAYS", "PREFILL_TTNN_CACHE")
-        )
-    )
+def serving_moe():
+    if os.getenv("PREFILL_MODEL") != NAME or os.getenv("TT_RUN_RANK") not in {"0", "1"}:
+        return pytest.mark.skip(reason=f"requires the two-rank {NAME} launcher")
+    return requires_checkpoint("M5_BLOCK_INPUTS", "M5_GOLDEN", "M5_MOE_EXTRA_REPLAYS", "PREFILL_TTNN_CACHE")
 
 
 def moe_replay():
@@ -473,8 +474,6 @@ def relay_case(mesh, request):
     from models.demos.deepseek_v3_d_p.tt.kda.multi_update import TtMultiUpdateKDA
     from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import CHUNK, FlashStage
 
-    if not has_checkpoint():
-        pytest.skip("set M5_CHECKPOINT for the Flash multi-update relay case")
     ref = NemoChonkReference(os.environ["M5_CHECKPOINT"], layers=(0,))
     request.addfinalizer(ref.ckpt.close)
     stage = FlashStage.build(ref.cfg, 0, forward_chunks=1, users=2)
@@ -541,25 +540,18 @@ def rotated_case():
         torus_x_device_params(fabric_payload_size=STAGE.payload, l1_small_size=STAGE.small_l1),
         [672, 2560, 641],
         inputs,
-        marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
+        marks=(pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"), requires_checkpoint()),
         id=f"{NAME}-4x4",
     )
-
-
-def _capture_marks(synthetic=False):
-    if not has_checkpoint():
-        return pytest.mark.skip(reason="requires M5_CHECKPOINT")
-    if not synthetic and not os.getenv("M5_DSA_TRACE"):
-        return pytest.mark.skip(reason="requires the 517,120-token M5_DSA_TRACE capture")
-    return ()
 
 
 def real_data_params(box, depths):
     params = box.device_params(
         fabric_payload_size=STAGE.payload, l1_small_size=STAGE.small_l1, trace_region_size=32 << 20
     )
+    marks = requires_checkpoint("M5_DSA_TRACE")
     return [
-        pytest.param(box.mesh, params, NAME, NAME, layer, depths, id=f"{box.id}-{NAME}-{layer}", marks=_capture_marks())
+        pytest.param(box.mesh, params, NAME, NAME, layer, depths, id=f"{box.id}-{NAME}-{layer}", marks=marks)
         for layer in REAL_DATA_LAYERS
     ]
 
@@ -574,7 +566,7 @@ def crossover_cases():
             depths,
             synthetic,
             id=f"stage{i // STAGE.layers[0]}-layer{i}-{kind}",
-            marks=_capture_marks(synthetic),
+            marks=requires_checkpoint() if synthetic else requires_checkpoint("M5_DSA_TRACE"),
         )
 
     seam = [FlashConfig.TWO_LEVEL_FROM + j * 2560 for j in (-2, -1, 0)]
@@ -591,11 +583,7 @@ def layer_sample():
 
 
 def reference_cases():
-    marks = (
-        pytest.mark.skipif(
-            not (has_checkpoint() and os.getenv("M5_GOLDEN")), reason="requires M5_CHECKPOINT and M5_GOLDEN"
-        ),
-    )
+    marks = (requires_checkpoint("M5_GOLDEN"),)
     rank = int(os.getenv("M5_RANK", "0"))
     start = sum(STAGE.layers[:rank])
     for i in range(start, start + STAGE.layers[rank]):
@@ -631,5 +619,5 @@ def trace_cases():
         trace_replay(mesh, request, width, check)
 
     for width in STAGE.widths:
-        marks = (pytest.mark.timeout(1800), pytest.mark.skipif(not has_checkpoint(), reason="requires M5_CHECKPOINT"))
+        marks = (pytest.mark.timeout(1800), requires_checkpoint())
         yield STAGE.device_case(replay, width, id=f"F{width}", marks=marks, trace_region_size=256 << 20)

@@ -98,8 +98,8 @@ TT_VISIBLE_DEVICES=0 python -m pytest -q \
     tests/ttnn/unit_tests/operations/experimental/moe_block/flat_routed_expert/test_flat_routed_expert.py
 ```
 
-The shared `moe_block/test_moe_block_models.py::test_moe_block_accuracy` includes a
-`mistral_5_flash` checkpoint case when `M5_CHECKPOINT` is set. Select it with
+Use `-rs` to see why a checkpoint or replay case skipped. Set `M5_CHECKPOINT` and select
+the shared `moe_block/test_moe_block_models.py::test_moe_block_accuracy` case with
 `-k "mistral_5_flash and checkpoint"`. The branch checks and handoff replay reuse
 the same layer 5 weights and the first eight rows from `M5_BLOCK_INPUTS`.
 Without them, the fixture uses saved replay inputs or runs the small reference prompt.

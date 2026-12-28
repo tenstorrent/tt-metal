@@ -218,7 +218,7 @@ def test_production_local_trace(mesh_device, tp_axis, device_params, local_rows)
 
 
 @flash.flash_stage_mesh(trace_region_size=128 << 20)
-@pytest.mark.parametrize("case", [pytest.param(flash, id=flash.NAME)])
+@pytest.mark.parametrize("case", [pytest.param(flash, id=flash.NAME, marks=flash.requires_checkpoint())])
 def test_multi_update_relay_trace(mesh_device, device_params, request, case):
     """A single capture follows alternating slots, a split rank, new prompts and short continuations."""
     from models.demos.common.prefill.chunk_layout import rotate_chunk_tokens
