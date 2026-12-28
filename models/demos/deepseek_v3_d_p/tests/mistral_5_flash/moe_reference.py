@@ -30,6 +30,7 @@ from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
 from models.demos.deepseek_v3_d_p.tests.moe_block.block_cases import _bfp4_round_trip
 from models.demos.deepseek_v3_d_p.tests.moe_block.checkpoint import (
     block_accuracy,
+    check_placement,
     owner_loads,
     owner_rows,
     routing_counts,
@@ -116,29 +117,6 @@ def stored_routed(ref, layer, shortcut, routes, *, cache=None):
     return cached_reference(cache / "reference", base, (shortcut, routes), ("routed",), project)[0]
 
 
-def _expected_placement(rows, chip):
-    """Flash F1. Reconstruct active rows in the shared head's (expert, token, source, k) order."""
-    assert rows.shape[1] == 20 and 0 < rows.shape[0] <= 2560
-    ids, weights = (rows.long() & 0xFFFF).chunk(2, dim=1)
-    owner, k = torch.where(ids // 32 == chip)
-    local = ids[owner, k] % 32
-    # Owners are contiguous groups of 160 tokens in the SP x TP mesh.
-    token, source = owner % 160, owner // 160
-    counts = torch.bincount(local, minlength=32)
-    span = ((counts + 31) // 32) * 32
-    starts = span.cumsum(0) - span
-    order = torch.argsort((local * 160 + token) * 16 + source, stable=True)
-    offsets = starts - (counts.cumsum(0) - counts)
-    pos = offsets[local[order]] + torch.arange(order.numel())
-    total = int(span.sum())
-    indices = torch.zeros(total, dtype=torch.long)
-    indices[pos] = owner[order]
-    table = torch.zeros((total, 2), dtype=torch.long)
-    table[pos, 0] = (weights[owner, k][order] & 0x7FFF) << 16
-    table[pos, 1] = ((local << 24) | (token << 8) | source)[order]
-    return counts, starts, indices, table
-
-
 def expert_counts(ids):
     """Group physical picks across all live lanes before rounding each expert to tiles."""
     if ids.shape not in ((2560, 10), (4, 2560, 10)) or ids.dtype != torch.long:
@@ -152,32 +130,6 @@ def packed_route_rows(head):
     """Read [lane, token, word] using the executed head, which can group the planned row blocks."""
     rows = owner_rows(head.routing_rows, (4, 4), head.row_blocks, 4 * CHUNK, 20)
     return rows.reshape(4, 4, CHUNK // 4, 20).transpose(0, 1).reshape(4, CHUNK, 20).long() & 0xFFFF
-
-
-def check_placement(head, *, live=2560, return_weights=False):
-    """Validate the entire active table and the zero padding, outside timing."""
-    rows = torch.cat([ttnn.to_torch(t).reshape(-1, 20) for t in ttnn.get_device_tensors(head.routing_rows)])
-    # At a chunk boundary the routed rows are the first live tokens across the 16 owners.
-    assert tuple(rows.shape) == (2560, 20) and 0 < live <= 2560
-    rows = rows[:live]
-    outputs = [ttnn.get_device_tensors(t) for t in (head.counts, head.regions, head.token_index, head.table)]
-    assert all(len(shards) == 16 for shards in outputs)
-    for chip, parts in enumerate(zip(*outputs, strict=True)):
-        counts, starts, indices, table = _expected_placement(rows, chip)
-        own = slice(32 * chip, 32 * (chip + 1))
-        count_words, start_words, index_words, table_words = [ttnn.to_torch(t).reshape(-1).long() for t in parts]
-        assert torch.equal(count_words[own], counts), f"Counts on chip {chip}"
-        assert torch.equal(start_words[own], starts), f"Regions on chip {chip}"
-        assert torch.equal(index_words[: indices.numel()], indices), f"Token order on chip {chip}"
-        actual = table_words[: table.numel()].view(-1, 2)
-        # The low byte selects a physical port or accumulator. Routing
-        # identity and exact BF16 scores are independent of placement.
-        actual[:, 0] &= 0xFFFFFF00
-        assert torch.equal(actual, table), f"Routing table on chip {chip}"
-    picks = rows[:, :10].long() & 0xFFFF
-    if return_weights:
-        return picks, rows[:, 10:].long() & 0xFFFF
-    return picks
 
 
 def routing_ids(layer, width=1):
@@ -243,7 +195,7 @@ def checkpoint_case(mesh, case, request):
 
     def check(joint, read):
         block = op._block(CHUNK)
-        ids, bits = check_placement(block.last_head, live=live, return_weights=True)
+        ids, bits = check_placement(block.last_head, op.dims, CHUNK, live=live)
         selected = routes.gather(1, checkpoint_ids(op)[ids])
         assert (selected > 0).all()
         torch.testing.assert_close(bits.to(torch.int16).view(torch.bfloat16).float(), selected, atol=0.003, rtol=0.005)
@@ -286,14 +238,15 @@ def checkpoint_case(mesh, case, request):
             return op(hot_x, shared_input=hot_y, **kwargs)
 
         hot_x, hot_y = (upload(t[:1].repeat(CHUNK, 1)) for t in (shortcut, shared))
-        _check_handoff(mesh, block, hot, read, ids[:1], joint[:1])
+        _check_handoff(mesh, op, hot, read, ids[:1], joint[:1])
 
     return op, x, y, (routed + sh).repeat(CHUNK // live, 1), check
 
 
-def _check_handoff(mesh, block, hot, read, ids, want):
+def _check_handoff(mesh, op, hot, read, ids, want):
     """Alternate a full trace and socket masks, including the hot-expert split threshold."""
 
+    block = op._block(CHUNK)
     record = block._meta_tensor([0, 0, CHUNK])
 
     def stage(slot, start, count):
@@ -330,15 +283,15 @@ def _check_handoff(mesh, block, hot, read, ids, want):
             for slot, n in probes + [(2, 1023), (3, 1024), (5, 1025), (15, 2559), (12, 1)]:
                 chunk = stage(slot, CHUNK, n)
                 actual = read(hot(**moe_forward_kwargs([chunk], record)))[:n]
-                assert torch.equal(check_placement(block.last_head, live=n), ids.expand(n, -1))
+                assert torch.equal(check_placement(block.last_head, op.dims, CHUNK, live=n)[0], ids.expand(n, -1))
                 expected = read(hot(chunks=[chunk]))[:n]
-                assert torch.equal(check_placement(block.last_head, live=n), ids.expand(n, -1))
+                assert torch.equal(check_placement(block.last_head, op.dims, CHUNK, live=n)[0], ids.expand(n, -1))
                 torch.testing.assert_close(actual, expected, rtol=0, atol=0)
                 torch.testing.assert_close(actual, full[:n], rtol=0, atol=0)
             stage(0, 0, CHUNK)
             trace.replay()
             torch.testing.assert_close(read(trace.output), full, atol=0, rtol=0)
-            assert torch.equal(check_placement(captured), ids.expand(CHUNK, -1))
+            assert torch.equal(check_placement(captured, op.dims, CHUNK)[0], ids.expand(CHUNK, -1))
 
 
 def within_tolerance(pcc, nrmse):
@@ -526,7 +479,7 @@ def _checkpoint_forward(mesh, moe, layer, inputs, *, measure, serving):
                 ttnn.deallocate(t)
 
     if width == 1:
-        picks, weights = check_placement(block.last_head, return_weights=True)
+        picks, weights = check_placement(block.last_head, moe.dims, CHUNK)
         routes = torch.cat([picks, weights], dim=-1).unsqueeze(0)
     else:
         routes = packed_route_rows(block.last_head)
