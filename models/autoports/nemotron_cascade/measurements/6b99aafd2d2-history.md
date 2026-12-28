@@ -52,3 +52,26 @@ TT_METAL_TRACE_ALLOC_TRACKING=1 PYTHONFAULTHANDLER=1 python "$M/job.py" --rev 97
 ```
 
 The same diagnostic with `--cluster` produces the layer 14, 16 and 18 comparison in REPORT.md. Its separate snapshot started 20261228-093528 on c930581f81d. The all-recurrent pass repeated the all-history condition with identical overall and per-bucket statistics.
+
+## Complete device suffix by history depth
+
+Revision 56e18aebb6a, snapshot 20261228-132444-56e18aebb6a, 323.05 s. Use the earlier command with revision 56e18aebb6a, a 625 s timeout, a 390 s idle limit and `--depth` in place of `--all-recurrent`. The controls must reproduce every cold logit on the measured model before and after testing. For each intermediate row, every saved history through the named layer is replaced with the corresponding FP32 teacher value, including both convolution and scan states. KV uses the same paired representation as the model. Later history remains from the unmodified device trajectory. The adapter reprocesses all 1,024 current rows on QB2, including every layer through the cut. The [FP32 suffix comparisons](6b99aafd2d2-depth.md) independently measure several of these boundaries on CPU.
+
+| Through layer | KV layers | State layers | Matches | Mean KL | p95 KL | Worst bucket p95 | Unchanged logits |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Original | 0 | 0 | 343/351 | 0.0076610 | 0.0406445 | 0.0432017 | 50462720 |
+| 5 | 1 | 3 | 344/351 | 0.0081868 | 0.0452985 | 0.0489551 | 39240107 |
+| 11 | 1 | 6 | 342/351 | 0.0092429 | 0.0482955 | 0.0485171 | 37358927 |
+| 12 | 2 | 6 | 340/351 | 0.0099298 | 0.0565608 | 0.0790358 | 24848871 |
+| 18 | 2 | 9 | 336/351 | 0.0102165 | 0.0413417 | 0.0639651 | 24536000 |
+| 19 | 3 | 9 | 339/351 | 0.0108660 | 0.0415704 | 0.0707412 | 24262749 |
+| 25 | 3 | 12 | 342/351 | 0.0081976 | 0.0449843 | 0.0626310 | 24383454 |
+| 26 | 4 | 12 | 343/351 | 0.0059755 | 0.0289937 | 0.0425632 | 24120452 |
+| 32 | 4 | 15 | 345/351 | 0.0049822 | 0.0172518 | 0.0308547 | 23857469 |
+| 33 | 5 | 15 | 342/351 | 0.0053458 | 0.0197051 | 0.0366354 | 23556673 |
+| 41 | 5 | 19 | 343/351 | 0.0051322 | 0.0180552 | 0.0304598 | 23406008 |
+| 42 | 6 | 19 | 344/351 | 0.0037799 | 0.0153949 | 0.0282144 | 22502802 |
+| 51 | 6 | 23 | 346/351 | 0.0036438 | 0.0122031 | 0.0285187 | 22472452 |
+| Restored | 0 | 0 | 343/351 | 0.0076610 | 0.0406445 | 0.0432017 | 50462720 |
+
+At layer 26 the p95 dropped from .04498 at the prior cut to .02899, still above .020. Substituting the additional recurrent histories of 28, 30 and 32 brought it to .01725. These three histories are the only stored inputs changed between the two conditions. The experiment does not rank the three individually. Through 32 was the first measured cut to meet all maximum-length bounds on this suffix. The all-history row reproduced the earlier 32-condition study at full precision of the reported values. Returning to the captured history recovered every one of the original 50,462,720 logits.
