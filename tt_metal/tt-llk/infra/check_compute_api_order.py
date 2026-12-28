@@ -41,6 +41,7 @@ from __future__ import annotations
 import argparse
 import collections
 import dataclasses
+import fnmatch
 import json
 import os
 import re
@@ -170,6 +171,7 @@ SURFACE_MARKERS = (
 # them whether or not a rule-table entry exists, so an unmodelled LLK call is an
 # explicit hole instead of silently walking into the hardware layer.
 LLK_API_PREFIX = "llk_"
+ASSERT_MARKER = "compute_api_order_llk_assert"
 
 
 def eprint(*args, **kwargs):
@@ -253,6 +255,91 @@ class SequenceRule:
     architectures: tuple[str, ...] = ()
 
 
+@dataclasses.dataclass(frozen=True)
+class AssertRule:
+    id: str
+    macro: str
+    severity: str = "error"
+    message: str = ""
+    citation: str = ""
+    architectures: tuple[str, ...] = ()
+
+
+@dataclasses.dataclass(frozen=True)
+class BalanceRule:
+    """A stateful window/credit balance rule for DST or circular buffers."""
+
+    id: str
+    kind: str  # dst_window | cb_credit
+    thread: str
+    open_fns: tuple[str, ...] = ()
+    close_fns: tuple[str, ...] = ()
+    credit_fns: tuple[str, ...] = ()
+    consume_fns: tuple[str, ...] = ()
+    message: str = ""
+    citation: str = ""
+    architectures: tuple[str, ...] = ()
+
+
+@dataclasses.dataclass(frozen=True)
+class SfpuWriter:
+    function: str
+    resources: tuple[str, ...]
+    architectures: tuple[str, ...] = ()
+    except_functions: tuple[str, ...] = ()
+    unless_template: tuple[tuple[int, int], ...] = ()
+    scope: str = ""
+
+
+@dataclasses.dataclass(frozen=True)
+class SfpuRequirement:
+    function: str
+    resources: tuple[str, ...]
+    owner_mode: str = "op-init"  # op-init | allowed | forbidden
+    owners: tuple[str, ...] = ()
+    allow_unowned: bool = False
+    architectures: tuple[str, ...] = ()
+    message: str = ""
+    citation: str = ""
+
+
+@dataclasses.dataclass
+class SfpuStateRules:
+    resources: dict[str, str] = dataclasses.field(default_factory=dict)
+    writers: tuple[SfpuWriter, ...] = ()
+    requirements: tuple[SfpuRequirement, ...] = ()
+    functions: frozenset = frozenset()
+
+    def writers_for(self, function: str, template: tuple, arch: str) -> list[SfpuWriter]:
+        out = []
+        for w in self.writers:
+            if w.architectures and arch not in w.architectures:
+                continue
+            if w.scope == "sfpu" and function not in self.functions:
+                continue
+            if not fnmatch.fnmatchcase(function, w.function):
+                continue
+            if any(fnmatch.fnmatchcase(function, pat) for pat in w.except_functions):
+                continue
+            skip = False
+            for idx, value in w.unless_template:
+                if idx < len(template) and template[idx][0] == "int" and template[idx][1] == value:
+                    skip = True
+                    break
+            if skip:
+                continue
+            out.append(w)
+        return out
+
+    def requirements_for(self, function: str, arch: str) -> list[SfpuRequirement]:
+        return [
+            r
+            for r in self.requirements
+            if fnmatch.fnmatchcase(function, r.function)
+            and (not r.architectures or arch in r.architectures)
+        ]
+
+
 @dataclasses.dataclass
 class RuleTable:
     operations: dict[str, OperationRule]
@@ -264,6 +351,9 @@ class RuleTable:
     deprecated_init_apis: set[str]
     sfpu_groups: dict[str, OperationRule]
     sequence_rules: dict[str, list[SequenceRule]] = dataclasses.field(default_factory=dict)
+    assertion_rules: tuple[AssertRule, ...] = ()
+    balance_rules: tuple[BalanceRule, ...] = ()
+    sfpu_state_rules: SfpuStateRules = dataclasses.field(default_factory=SfpuStateRules)
 
     @classmethod
     def load(cls, arch: Optional[str]) -> "RuleTable":
@@ -385,7 +475,7 @@ class RuleTable:
                 id=entry["id"],
                 thread="MATH",
                 exu="Sfpu",
-                transitions=(
+                transitions=tuple(
                     Transition(
                         init_fn=init,
                         execute_fns=tuple(entry.get("execute", ())),
@@ -408,6 +498,84 @@ class RuleTable:
                     uninit_by[fn].append((op, tr))
             sfpu_groups[op.id] = op
 
+        assertion_rules = []
+        for entry in raw.get("assertion_rules", ()) or ():
+            arches = tuple(entry.get("architectures", ()))
+            if arch and arches and arch not in arches:
+                continue
+            assertion_rules.append(
+                AssertRule(
+                    id=entry["id"],
+                    macro=entry.get("macro", "LLK_ASSERT"),
+                    severity=entry.get("severity", "error"),
+                    message=entry.get("message", ""),
+                    citation=entry.get("citation", ""),
+                    architectures=arches,
+                )
+            )
+
+        balance_rules = []
+        for entry in raw.get("balance_rules", ()) or ():
+            arches = tuple(entry.get("architectures", ()))
+            if arch and arches and arch not in arches:
+                continue
+            balance_rules.append(
+                BalanceRule(
+                    id=entry["id"],
+                    kind=entry["kind"],
+                    thread=entry["thread"],
+                    open_fns=tuple(entry.get("open", ())),
+                    close_fns=tuple(entry.get("close", ())),
+                    credit_fns=tuple(entry.get("credit", ())),
+                    consume_fns=tuple(entry.get("consume", ())),
+                    message=entry.get("message", ""),
+                    citation=entry.get("citation", ""),
+                    architectures=arches,
+                )
+            )
+
+        sfpu_state_raw = raw.get("sfpu_state_rules") or {}
+        writers = []
+        for entry in sfpu_state_raw.get("writers", ()) or ():
+            writers.append(
+                SfpuWriter(
+                    function=entry["function"],
+                    resources=tuple(entry.get("resources", ())),
+                    architectures=tuple(entry.get("architectures", ())),
+                    except_functions=tuple(entry.get("except_functions", ())),
+                    unless_template=tuple(tuple(x) for x in entry.get("unless_template", ())),
+                    scope=entry.get("scope", ""),
+                )
+            )
+        requirements = []
+        for entry in sfpu_state_raw.get("requirements", ()) or ():
+            requirements.append(
+                SfpuRequirement(
+                    function=entry["function"],
+                    resources=tuple(entry.get("resources", ())),
+                    owner_mode=entry.get("owner", "op-init"),
+                    owners=tuple(entry.get("owners", ())),
+                    allow_unowned=bool(entry.get("allow_unowned", False)),
+                    architectures=tuple(entry.get("architectures", ())),
+                    message=entry.get("message", ""),
+                    citation=entry.get("citation", ""),
+                )
+            )
+        scope_functions = set(sfpu_state_raw.get("functions", ()) or ())
+        for op in sfpu_groups.values():
+            for tr in op.transitions:
+                scope_functions.add(tr.init_fn)
+                scope_functions.update(tr.execute_fns)
+        for entry in raw.get("sfpu_extra_groups", ()) or ():
+            scope_functions.update(entry.get("init", ()) or ())
+            scope_functions.update(entry.get("execute", ()) or ())
+        sfpu_state_rules = SfpuStateRules(
+            resources=dict(sfpu_state_raw.get("resources", {}) or {}),
+            writers=tuple(writers),
+            requirements=tuple(requirements),
+            functions=frozenset(scope_functions),
+        )
+
         return cls(
             operations=ops,
             init_by_function=dict(init_by),
@@ -418,6 +586,9 @@ class RuleTable:
             deprecated_init_apis=set(raw.get("deprecated_init_apis", ()) or ()),
             sfpu_groups=sfpu_groups,
             sequence_rules=dict(sequence_rules),
+            assertion_rules=tuple(assertion_rules),
+            balance_rules=tuple(balance_rules),
+            sfpu_state_rules=sfpu_state_rules,
         )
 
 
@@ -677,6 +848,26 @@ class ExprEval:
         return None
 
     def _operator_token(self, cursor, children) -> str:
+        spelling = (cursor.spelling or "").strip()
+        if spelling in _BINARY_OPS:
+            return spelling
+        try:
+            tokens = [t.spelling for t in cursor.get_tokens()]
+            if len(children) >= 2:
+                ltoks = [t.spelling for t in children[0].get_tokens()]
+                rtoks = [t.spelling for t in children[1].get_tokens()]
+                if (
+                    ltoks
+                    and rtoks
+                    and len(tokens) >= len(ltoks) + len(rtoks)
+                    and tokens[: len(ltoks)] == ltoks
+                    and tokens[-len(rtoks) :] == rtoks
+                ):
+                    op = "".join(tokens[len(ltoks) : len(tokens) - len(rtoks)])
+                    if op in _BINARY_OPS:
+                        return op
+        except Exception:
+            pass
         try:
             lhs_end = children[0].extent.end.offset
             rhs_start = children[1].extent.start.offset
@@ -1052,12 +1243,52 @@ class FormatRecord:
 
 
 @dataclasses.dataclass
+class WindowOpen:
+    """An open DST acquire/wait window recorded at a kernel call site."""
+
+    function: str
+    file: str
+    line: int
+    column: int
+    unknown: bool = False
+
+    @property
+    def site(self) -> str:
+        return f"{self.file}:{self.line}"
+
+    def clone(self) -> "WindowOpen":
+        return dataclasses.replace(self)
+
+
+@dataclasses.dataclass
+class ResourceOwner:
+    """The call that most recently wrote a shared SFPU register/address-mode state."""
+
+    function: str
+    file: str
+    line: int
+    column: int
+    unknown: bool = False
+
+    @property
+    def site(self) -> str:
+        return f"{self.file}:{self.line}"
+
+    def clone(self) -> "ResourceOwner":
+        return dataclasses.replace(self)
+
+
+@dataclasses.dataclass
 class State:
     seated: dict[str, Optional[InitRecord]] = dataclasses.field(default_factory=dict)
     armed: dict[str, InitRecord] = dataclasses.field(default_factory=dict)
     sfpu: dict[str, list[InitRecord]] = dataclasses.field(default_factory=dict)
     format: Optional[FormatRecord] = None
     unknown: bool = False
+    dst_windows: dict[str, Optional[WindowOpen]] = dataclasses.field(default_factory=dict)
+    cb_balances: dict[tuple[str, Optional[int]], Optional[int]] = dataclasses.field(default_factory=dict)
+    cb_unknown_all: set[str] = dataclasses.field(default_factory=set)
+    resources: dict[str, ResourceOwner] = dataclasses.field(default_factory=dict)
 
     def clone(self) -> "State":
         return State(
@@ -1066,6 +1297,10 @@ class State:
             sfpu={k: [r.clone() for r in v] for k, v in self.sfpu.items()},
             format=self.format.clone() if self.format is not None else None,
             unknown=self.unknown,
+            dst_windows={k: (v.clone() if v else None) for k, v in self.dst_windows.items()},
+            cb_balances=dict(self.cb_balances),
+            cb_unknown_all=set(self.cb_unknown_all),
+            resources={k: v.clone() for k, v in self.resources.items()},
         )
 
 
@@ -1076,6 +1311,8 @@ class LoopInfo:
     key: tuple = ()
     conditional_depth: int = 0
     warned: set = dataclasses.field(default_factory=set)
+    dst_touched: set = dataclasses.field(default_factory=set)
+    cb_rules_touched: set = dataclasses.field(default_factory=set)
 
 
 @dataclasses.dataclass
@@ -1123,6 +1360,8 @@ class Analyzer:
         self._exit_states: list[State] = []
         self._entry_name = ""
         self._diagnostic_count = 0
+        self.unknown_fallback_calls = 0
+        self.unknown_fallback_reasons: collections.Counter = collections.Counter()
         self._forced_conditions: dict[str, bool] = {}
         self._discovered_conditions: set[str] = set()
         self._condition_files: dict[str, str] = {}
@@ -1145,6 +1384,11 @@ class Analyzer:
             return
         self._finding_keys.add(key)
         self.findings.append(finding)
+
+    def _mark_unknown(self, state: State, reason: str):
+        state.unknown = True
+        self.unknown_fallback_calls += 1
+        self.unknown_fallback_reasons[reason] += 1
 
     def _loc(self, cursor) -> tuple[str, int, int]:
         loc = cursor.location
@@ -1236,6 +1480,7 @@ class Analyzer:
         for exit_state in self._exit_states or [state]:
             if exit_state.unknown:
                 continue
+            self._check_balance_exit(exit_state)
             for op_id, record in exit_state.armed.items():
                 op = self.table.operations.get(op_id)
                 if op is None or not op.requires_uninit:
@@ -1360,7 +1605,7 @@ class Analyzer:
     def _run_function(self, body, state: State, top_level: bool = False, bindings: Optional[dict] = None) -> State:
         key = self._call_key(body)
         if key in self._call_stack:
-            state.unknown = True
+            self._mark_unknown(state, "recursive-call")
             return state
         self._call_stack.append(key)
         self.canon.push(dict(bindings or {}))
@@ -1381,7 +1626,27 @@ class Analyzer:
 
     def _walk_expr(self, cursor, state: State) -> State:
         kind = _kind(cursor)
+        if kind == ci.CursorKind.UNEXPOSED_EXPR:
+            unresolved = self._unresolved_call_name(cursor)
+            if unresolved and self._is_balance_event_name(unresolved):
+                self._apply_balance_event(unresolved, cursor, state)
+                return state
+            if unresolved and not any(unresolved.startswith(p) for p in TRANSPARENT_PREFIXES):
+                # An unresolved template/overload call in the kernel itself can
+                # perform CB waits or pops inside a helper (e.g.
+                # compute_kernel_lib::reduce).  Header-only unresolved helper
+                # calls (format/geometry accessors, SFINAE helpers) do not own
+                # CB credits, so scope this conservatism to kernel source.
+                loc_file = cursor.location.file.name if cursor.location.file else ""
+                if loc_file and self._is_kernel_file(loc_file):
+                    for rule in self._balance_rules_for_thread():
+                        if rule.kind == "cb_credit":
+                            state.cb_unknown_all.add(rule.id)
+                            state.cb_balances[(rule.id, None)] = None
         if kind in (ci.CursorKind.CALL_EXPR, ci.CursorKind.CALL_EXPR):
+            ref = cursor.referenced
+            if ref is not None and ref.spelling == ASSERT_MARKER:
+                return self._handle_assert_call(cursor, state)
             args = list(cursor.get_arguments())
             arg_set = {id(a) for a in args}
             for child in cursor.get_children():
@@ -1647,6 +1912,18 @@ class Analyzer:
             cursor.extent.end.offset,
         )
         info = LoopInfo(variables=loop_vars, call_depth=len(self._call_stack), key=loop_key)
+        if body is not None:
+            try:
+                body_tokens = {t.spelling for t in body.get_tokens()}
+            except Exception:
+                body_tokens = set()
+            for rule in self._balance_rules_for_thread():
+                if rule.kind == "dst_window":
+                    if body_tokens & set(rule.open_fns) or body_tokens & set(rule.close_fns):
+                        info.dst_touched.add(rule.id)
+                elif rule.kind == "cb_credit":
+                    if body_tokens & set(rule.credit_fns) or body_tokens & set(rule.consume_fns):
+                        info.cb_rules_touched.add(rule.id)
         self._loop_stack.append(info)
         try:
             if body is not None:
@@ -1669,6 +1946,16 @@ class Analyzer:
             merged = body_state
         else:
             merged = self._merge(entry, body_state)
+        # Loop-carried credits/windows are deliberately conservative: a wait or
+        # acquire in one iteration can cover a pop/commit in the next, and a
+        # skipped branch on the first iteration can later execute.  Mark any
+        # balance state touched in the loop unknown after the loop instead of
+        # reporting a false imbalance from a single-iteration path.
+        for rule_id in info.dst_touched:
+            merged.dst_windows[rule_id] = WindowOpen("", "", 0, 0, unknown=True)
+        for rule_id in info.cb_rules_touched:
+            merged.cb_unknown_all.add(rule_id)
+            merged.cb_balances[(rule_id, None)] = None
         return merged, Flow.NORMAL
 
     def _merge(self, a: State, b: State) -> State:
@@ -1715,6 +2002,46 @@ class Analyzer:
                         break
             if same:
                 out.sfpu[op_id] = same
+        for rule_id in set(a.dst_windows) | set(b.dst_windows):
+            wa = a.dst_windows.get(rule_id)
+            wb = b.dst_windows.get(rule_id)
+            if wa is None and wb is None:
+                out.dst_windows[rule_id] = None
+            elif (
+                wa is not None
+                and wb is not None
+                and not wa.unknown
+                and not wb.unknown
+                and (wa.function, wa.file, wa.line, wa.column) == (wb.function, wb.file, wb.line, wb.column)
+            ):
+                out.dst_windows[rule_id] = wa.clone()
+            else:
+                base = wa or wb
+                out.dst_windows[rule_id] = WindowOpen(
+                    base.function if base else "", base.file if base else "", base.line if base else 0,
+                    base.column if base else 0, unknown=True,
+                )
+        out.cb_unknown_all = set(a.cb_unknown_all) | set(b.cb_unknown_all)
+        for key in set(a.cb_balances) | set(b.cb_balances):
+            va = a.cb_balances.get(key, 0)
+            vb = b.cb_balances.get(key, 0)
+            if va == vb:
+                out.cb_balances[key] = va
+            else:
+                out.cb_balances[key] = None
+        for resource in set(a.resources) | set(b.resources):
+            ra = a.resources.get(resource)
+            rb = b.resources.get(resource)
+            if (
+                ra is not None
+                and rb is not None
+                and not ra.unknown
+                and not rb.unknown
+                and (ra.function, ra.file, ra.line, ra.column) == (rb.function, rb.file, rb.line, rb.column)
+            ):
+                out.resources[resource] = ra.clone()
+            else:
+                out.resources[resource] = ResourceOwner("", "", 0, 0, unknown=True)
         return out
 
     # -- rule application ------------------------------------------------
@@ -1772,7 +2099,15 @@ class Analyzer:
             self._site_stack.append((self._loc(call)[0], loc.line, loc.column, call))
             pushed = True
         try:
-            return self._handle_call_inner(call, state)
+            ref = call.referenced
+            name = ref.spelling if ref is not None else ""
+            if name and ref is not None and name != ASSERT_MARKER:
+                self._apply_balance_event(name, call, state)
+            new_state = self._handle_call_inner(call, state)
+            if name and ref is not None and name != ASSERT_MARKER:
+                self._check_sfpu_requirements(name, call, new_state)
+                self._apply_sfpu_writes(name, call, new_state)
+            return new_state
         finally:
             if pushed:
                 self._site_stack.pop()
@@ -1788,7 +2123,7 @@ class Analyzer:
             # are not calls and must not poison the path state.
             tokens = [t.spelling for t in call.get_tokens()]
             if tokens and re.fullmatch(r"[A-Za-z_]\w*", tokens[0]) and "(" in tokens:
-                state.unknown = True
+                self._mark_unknown(state, "unresolved-call")
             return state
         name = ref.spelling
         if not name:
@@ -1873,7 +2208,7 @@ class Analyzer:
                 # Experimental LLK APIs marked unsupported by the sanitizer can
                 # reconfigure engine state outside the rule model (e.g.
                 # llk_unpack_A_sdpa_init); treat the path state as unknown.
-                state.unknown = True
+                self._mark_unknown(state, "experimental-unsupported")
                 return state
             params = [c for c in body.get_children() if _kind(c) == ci.CursorKind.PARM_DECL]
             args = list(call.get_arguments())
@@ -1916,7 +2251,7 @@ class Analyzer:
         if name.startswith("_llk_") or name.startswith("ckernel::"):
             return state
         if in_surface and body is None and name.startswith(LLK_API_PREFIX):
-            state.unknown = True
+            self._mark_unknown(state, "unresolved-llk-api")
             return state
         if in_surface and body is None:
             return state
@@ -2265,6 +2600,391 @@ class Analyzer:
             if record is not None and record.op_id == op.id:
                 state.seated[op.exu] = None
         state.armed.pop(op.id, None)
+
+    # -- DST/CB window balance -------------------------------------------
+
+    def _balance_rules_for_thread(self) -> list[BalanceRule]:
+        return [
+            r
+            for r in self.table.balance_rules
+            if r.thread == self.thread and (not r.architectures or self.arch in r.architectures)
+        ]
+
+    def _is_balance_event_name(self, name: str) -> bool:
+        if name in ("wait_front", "pop_front", "reserve_back", "push_back"):
+            return bool(self._balance_rules_for_thread())
+        for rule in self._balance_rules_for_thread():
+            if name in rule.open_fns or name in rule.close_fns:
+                return True
+            if name in rule.credit_fns or name in rule.consume_fns:
+                return True
+        return False
+
+    def _unresolved_call_name(self, cursor) -> str:
+        tokens = [t.spelling for t in cursor.get_tokens()]
+        if not tokens:
+            return ""
+        if re.fullmatch(r"[A-Za-z_]\w*", tokens[0]) and "(" in tokens:
+            return tokens[0]
+        for node in self._descendant_cursors(cursor):
+            if _kind(node) == ci.CursorKind.OVERLOADED_DECL_REF and node.spelling:
+                return node.spelling
+        return ""
+
+    def _call_arg_int(self, call, index: int) -> Optional[int]:
+        args = list(call.get_arguments())
+        if index >= len(args):
+            return None
+        return self.evaluator.eval(args[index])
+
+    def _apply_balance_event(self, name: str, call, state: State):
+        rules = self._balance_rules_for_thread()
+        if name in ("wait_front", "pop_front", "reserve_back", "push_back"):
+            # DataflowBuffer / CircularBuffer method calls carry CB ids in
+            # C++ objects rather than as folded call arguments.  They can wait
+            # or pop any CB; treat CB credits as unknown rather than guessing.
+            for rule in rules:
+                if rule.kind == "cb_credit":
+                    state.cb_unknown_all.add(rule.id)
+                    state.cb_balances[(rule.id, None)] = None
+            return
+        for rule in rules:
+            if rule.kind == "dst_window":
+                if name in rule.open_fns:
+                    self._dst_open(rule, name, call, state)
+                elif name in rule.close_fns:
+                    self._dst_close(rule, name, call, state)
+            elif rule.kind == "cb_credit":
+                if name in rule.credit_fns:
+                    self._cb_event(rule, name, call, state, credit=True)
+                elif name in rule.consume_fns:
+                    self._cb_event(rule, name, call, state, credit=False)
+
+    def _dst_open(self, rule: BalanceRule, name: str, call, state: State):
+        file, line, col = self._record_site(call)
+        current = state.dst_windows.get(rule.id)
+        if current is None:
+            for info in self._loop_stack:
+                info.dst_touched.add(rule.id)
+            state.dst_windows[rule.id] = WindowOpen(name, file, line, col)
+            return
+        if current.unknown:
+            for info in self._loop_stack:
+                info.dst_touched.add(rule.id)
+            state.dst_windows[rule.id] = WindowOpen(name, file, line, col, unknown=True)
+            return
+        for info in self._loop_stack:
+            info.dst_touched.add(rule.id)
+        if not state.unknown and not self._loop_stack:
+            close_names = ", ".join(rule.close_fns) or "a matching close"
+            self._add(
+                Finding(
+                    rule=rule.id,
+                    severity="error",
+                    file=file,
+                    line=line,
+                    column=col,
+                    thread=self.thread,
+                    arch=self.arch,
+                    op=name,
+                    message=(
+                        f"'{name}' opens a DST window while '{current.function}' at line "
+                        f"{current.line} is still open (missing {close_names})"
+                    ),
+                    earlier=f"{current.site} ({current.function})",
+                    citation=rule.citation,
+                    detail={"balance": "dst_window", "event": "nested-open", "close_functions": list(rule.close_fns)},
+                )
+            )
+        state.dst_windows[rule.id] = WindowOpen(name, file, line, col, unknown=True)
+
+    def _dst_close(self, rule: BalanceRule, name: str, call, state: State):
+        file, line, col = self._record_site(call)
+        current = state.dst_windows.get(rule.id)
+        if current is None:
+            for info in self._loop_stack:
+                info.dst_touched.add(rule.id)
+            if not state.unknown and not self._loop_stack:
+                open_names = ", ".join(rule.open_fns) or "a matching open"
+                self._add(
+                    Finding(
+                        rule=rule.id,
+                        severity="error",
+                        file=file,
+                        line=line,
+                        column=col,
+                        thread=self.thread,
+                        arch=self.arch,
+                        op=name,
+                        message=f"'{name}' closes a DST window with no preceding {open_names} on this path",
+                        citation=rule.citation,
+                        detail={"balance": "dst_window", "event": "unmatched-close", "open_functions": list(rule.open_fns)},
+                    )
+                )
+            return
+        for info in self._loop_stack:
+            info.dst_touched.add(rule.id)
+        # Closing an unknown window is conservative: both paths are closed now.
+        state.dst_windows[rule.id] = None
+
+    def _check_balance_exit(self, state: State):
+        if state.unknown:
+            return
+        for rule in self._balance_rules_for_thread():
+            if rule.kind != "dst_window":
+                continue
+            current = state.dst_windows.get(rule.id)
+            if current is None or current.unknown:
+                continue
+            close_names = ", ".join(rule.close_fns) or "a matching close"
+            self._add(
+                Finding(
+                    rule=rule.id,
+                    severity="error",
+                    file=current.file,
+                    line=current.line,
+                    column=current.column,
+                    thread=self.thread,
+                    arch=self.arch,
+                    op=current.function,
+                    message=(
+                        f"'{current.function}' leaves a DST window open at kernel return "
+                        f"(missing {close_names})"
+                    ),
+                    earlier=f"{current.site} ({current.function})",
+                    citation=rule.citation,
+                    detail={"balance": "dst_window", "event": "unclosed-at-exit", "close_functions": list(rule.close_fns)},
+                )
+            )
+
+    def _cb_event(self, rule: BalanceRule, name: str, call, state: State, credit: bool):
+        for info in self._loop_stack:
+            info.cb_rules_touched.add(rule.id)
+        cbid = self._call_arg_int(call, 0)
+        ntiles = self._call_arg_int(call, 1)
+        if cbid is None:
+            state.cb_unknown_all.add(rule.id)
+            state.cb_balances[(rule.id, None)] = None
+            return
+        if ntiles is None or ntiles < 0:
+            state.cb_balances[(rule.id, cbid)] = None
+            return
+        unknown_all = rule.id in state.cb_unknown_all or (
+            (rule.id, None) in state.cb_balances and state.cb_balances[(rule.id, None)] is None
+        )
+        if unknown_all:
+            state.cb_balances[(rule.id, cbid)] = None
+            return
+        key = (rule.id, cbid)
+        current = state.cb_balances.get(key, 0)
+        if current is None:
+            return
+        if credit:
+            state.cb_balances[key] = current + ntiles
+            return
+        if ntiles > current:
+            if not state.unknown and not self._loop_stack:
+                file, line, col = self._record_site(call)
+                credit_names = ", ".join(rule.credit_fns) or "a matching credit"
+                self._add(
+                    Finding(
+                        rule=rule.id,
+                        severity="error",
+                        file=file,
+                        line=line,
+                        column=col,
+                        thread=self.thread,
+                        arch=self.arch,
+                        op=name,
+                        message=(
+                            f"'{name}' consumes {ntiles} tile(s) from CB {cbid}, but only {current} "
+                            f"tile(s) are available from {credit_names} on this path"
+                        ),
+                        citation=rule.citation,
+                        detail={
+                            "balance": "cb_credit",
+                            "cbid": cbid,
+                            "requested": ntiles,
+                            "available": current,
+                            "consume_function": name,
+                            "credit_functions": list(rule.credit_fns),
+                        },
+                    )
+                )
+            state.cb_balances[key] = 0
+        else:
+            state.cb_balances[key] = current - ntiles
+
+    # -- SFPU shared-register / address-mode state -----------------------
+
+    def _apply_sfpu_writes(self, name: str, call, state: State):
+        if self.thread != "MATH":
+            return
+        ref = call.referenced
+        if ref is None:
+            return
+        template = self._template_args(ref)
+        writers = self.table.sfpu_state_rules.writers_for(name, template, self.arch)
+        if not writers:
+            return
+        file, line, col = self._record_site(call)
+        for writer in writers:
+            for resource in writer.resources:
+                if resource in self.table.sfpu_state_rules.resources:
+                    state.resources[resource] = ResourceOwner(name, file, line, col)
+
+    def _check_sfpu_requirements(self, name: str, call, state: State):
+        if self.thread != "MATH" or state.unknown:
+            return
+        requirements = self.table.sfpu_state_rules.requirements_for(name, self.arch)
+        if not requirements:
+            return
+        file, line, col = self._record_site(call)
+        op_entries = self._entries_for(name, self.table.execute_by_function)
+        init_names: set[str] = set()
+        for _op, tr in op_entries:
+            init_names.add(tr.init_fn)
+        for req in requirements:
+            bad_resource = None
+            owner = None
+            for resource in req.resources:
+                if resource not in self.table.sfpu_state_rules.resources:
+                    continue
+                candidate = state.resources.get(resource)
+                if candidate is None:
+                    # Missing init is the existing missing-init rule's job for
+                    # generated SFPU ops; this rule reports a clobbered owner.
+                    if req.owner_mode in ("op-init", "forbidden") or req.allow_unowned:
+                        continue
+                    bad_resource = resource
+                    owner = None
+                    break
+                if candidate.unknown:
+                    continue
+                if req.owner_mode == "op-init":
+                    allowed = init_names
+                    if candidate.function in allowed:
+                        continue
+                elif req.owner_mode == "allowed":
+                    if candidate.function in req.owners:
+                        continue
+                elif req.owner_mode == "forbidden":
+                    if candidate.function not in req.owners:
+                        continue
+                else:
+                    continue
+                bad_resource = resource
+                owner = candidate
+                break
+            if bad_resource is None:
+                continue
+            resource_desc = self.table.sfpu_state_rules.resources.get(bad_resource, bad_resource)
+            if owner is not None:
+                init_hint = ", ".join(sorted(init_names)) if init_names else ", ".join(req.owners)
+                message = req.message or (
+                    f"'{name}' relies on shared SFPU state {bad_resource} ({resource_desc}) "
+                    f"overwritten by '{owner.function}' at line {owner.line}; "
+                    f"re-run {init_hint or 'the matching init'} after it"
+                )
+                earlier = f"{owner.site} ({owner.function})"
+            else:
+                message = req.message or (
+                    f"'{name}' relies on shared SFPU state {bad_resource} ({resource_desc}) "
+                    f"that has not been initialized on this path"
+                )
+                earlier = None
+            self._add(
+                Finding(
+                    rule="sfpu-clobber",
+                    severity="error",
+                    file=file,
+                    line=line,
+                    column=col,
+                    thread=self.thread,
+                    arch=self.arch,
+                    op=name,
+                    message=message,
+                    earlier=earlier,
+                    citation=req.citation,
+                    detail={
+                        "resource": bad_resource,
+                        "owner": owner.function if owner is not None else None,
+                        "owner_site": owner.site if owner is not None else None,
+                    },
+                )
+            )
+
+    # -- constant-folded LLK_ASSERT --------------------------------------
+
+    def _descendant_cursors(self, cursor):
+        yield cursor
+        for child in cursor.get_children():
+            yield from self._descendant_cursors(child)
+
+    def _condition_text(self, cursor) -> str:
+        tokens = [t.spelling for t in cursor.get_tokens()]
+        text = _norm("".join(tokens)) if tokens else ""
+        if text and "condition" not in text:
+            return text
+        for child in cursor.get_children():
+            text = self._condition_text(child)
+            if text:
+                return text
+        return ""
+
+    def _handle_assert_call(self, call, state: State) -> State:
+        rules = [r for r in self.table.assertion_rules if r.macro == "LLK_ASSERT"]
+        if not rules:
+            return state
+        rule = rules[0]
+        args = list(call.get_arguments())
+        if not args:
+            return state
+        condition = args[0]
+        value = self.evaluator.eval(condition)
+        if value is None or value != 0:
+            return state
+        assert_msg = ""
+        if len(args) > 1:
+            for node in self._descendant_cursors(args[1]):
+                if _kind(node) != ci.CursorKind.STRING_LITERAL:
+                    continue
+                tokens = [t.spelling for t in node.get_tokens()]
+                assert_msg = "".join(tokens) if tokens else (node.spelling or "")
+                break
+            if not assert_msg:
+                tokens = [t.spelling for t in args[1].get_tokens()]
+                assert_msg = "".join(tokens) if tokens else (args[1].spelling or "")
+            if len(assert_msg) >= 2 and assert_msg[0] == '"' and assert_msg[-1] == '"':
+                assert_msg = assert_msg[1:-1]
+        cond_text = self._condition_text(condition) or self.canon.text(condition)
+        file, line, col = self._record_site(call)
+        assert_file, assert_line, _assert_col = self._loc(call)
+        message = f"{rule.macro}({cond_text}) constant-folds to false"
+        if assert_msg:
+            message += f": {assert_msg}"
+        if rule.message:
+            message = f"{rule.message}: {message}"
+        self._add(
+            Finding(
+                rule=rule.id,
+                severity=rule.severity,
+                file=file,
+                line=line,
+                column=col,
+                thread=self.thread,
+                arch=self.arch,
+                op=rule.macro,
+                message=message,
+                citation=rule.citation,
+                detail={
+                    "condition": cond_text,
+                    "assert_message": assert_msg,
+                    "assert_site": f"{assert_file}:{assert_line}",
+                },
+            )
+        )
+        return state
 
     def _track_format_state(self, name: str, call, ref, state: State):
         """Remember which CB operands the last unpack format reconfig configured."""
@@ -2896,6 +3616,104 @@ def _format_finding(f: Finding) -> list[str]:
     return lines
 
 
+def _sarif_level(f: Finding) -> str:
+    if f.rule == "loop-invariant-init":
+        return "note"
+    return "error" if f.severity == "error" else "note"
+
+
+def _sarif_uri(path: str) -> str:
+    try:
+        return Path(path).resolve().as_uri()
+    except Exception:
+        return path.replace(os.sep, "/")
+
+
+def _format_sarif(findings: list[Finding], holes: list[dict], reports: list[dict]) -> str:
+    rules: dict[str, dict] = {}
+    results = []
+    for f in sorted(findings, key=lambda f: (f.file, f.line, f.column, f.rule)):
+        level = _sarif_level(f)
+        if f.rule not in rules:
+            rules[f.rule] = {
+                "id": f.rule,
+                "name": f.rule,
+                "shortDescription": {"text": f"compute API ordering rule {f.rule}"},
+                "defaultConfiguration": {"level": level},
+            }
+        message = f.message
+        if f.earlier:
+            message += f" (earlier call: {f.earlier})"
+        result = {
+            "ruleId": f.rule,
+            "level": level,
+            "message": {"text": message},
+            "locations": [
+                {
+                    "physicalLocation": {
+                        "artifactLocation": {"uri": _sarif_uri(f.file)},
+                        "region": {
+                            "startLine": max(1, int(f.line or 1)),
+                            "startColumn": max(1, int(f.column or 1)),
+                        },
+                    }
+                }
+            ],
+            "properties": {
+                "thread": f.thread,
+                "arch": f.arch,
+                "severity": f.severity,
+                "op": f.op,
+            },
+        }
+        if f.earlier:
+            result["properties"]["earlier"] = f.earlier
+        if f.citation:
+            result["properties"]["citation"] = f.citation
+        if f.detail:
+            result["properties"]["detail"] = f.detail
+        results.append(result)
+    invocation = {
+        "executionSuccessful": not holes,
+        "toolExecutionNotifications": [
+            {
+                "level": "error",
+                "message": {"text": f"{h.get('file', '')}: {h.get('error', 'analysis hole')}"},
+                "properties": {
+                    "file": h.get("file"),
+                    "arch": h.get("arch"),
+                    "thread": h.get("thread"),
+                },
+            }
+            for h in holes
+        ],
+    }
+    unknown_calls = sum(int(r.get("unknown_calls", 0) or 0) for r in reports)
+    payload = {
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [
+            {
+                "tool": {
+                    "driver": {
+                        "name": "compute-api-order-checker",
+                        "informationUri": "https://github.com/tenstorrent/tt-metal",
+                        "rules": list(rules.values()),
+                    }
+                },
+                "invocations": [invocation],
+                "results": results,
+                "properties": {
+                    "unknown_calls": unknown_calls,
+                    "units": len(reports),
+                    "holes": len(holes),
+                },
+            }
+        ],
+    }
+    return json.dumps(payload, indent=2)
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     global RULES_PATH
     parser = argparse.ArgumentParser(
@@ -2919,7 +3737,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--sfpi", help="SFPI install root (contains include/sfpi.h)")
     parser.add_argument("--libclang", help="path to libclang.so")
     parser.add_argument("--rules", default=str(RULES_PATH), help=argparse.SUPPRESS)
-    parser.add_argument("--format", choices=("text", "json"), default="text")
+    parser.add_argument("--format", choices=("text", "json", "sarif"), default="text")
     parser.add_argument("--output", help="write the report to this file")
     parser.add_argument("--fail-on-findings", action="store_true", help="exit 1 when anything is found")
     parser.add_argument("--quiet", action="store_true", help="only print the summary")
@@ -2984,20 +3802,29 @@ def main(argv: Optional[list[str]] = None) -> int:
                 "entry": analyzer._entry_name,
                 "parse_errors": len(analyzer.parse_errors),
                 "findings": len(analyzer.findings),
+                "unknown_calls": analyzer.unknown_fallback_calls,
+                "unknown_call_reasons": dict(analyzer.unknown_fallback_reasons),
             }
         )
         all_findings.extend(analyzer.findings)
 
     all_findings.sort(key=lambda f: (f.file, f.line, f.column, f.rule))
     if args.format == "json":
+        unknown_reasons: collections.Counter = collections.Counter()
+        for r in reports:
+            unknown_reasons.update(r.get("unknown_call_reasons", {}))
         payload = {
             "version": 1,
             "findings": [f.as_json() for f in all_findings],
             "units": reports,
             "holes": holes,
             "summary": _summary(all_findings),
+            "unknown_calls": sum(int(r.get("unknown_calls", 0) or 0) for r in reports),
+            "unknown_call_reasons": dict(unknown_reasons),
         }
         text = json.dumps(payload, indent=2)
+    elif args.format == "sarif":
+        text = _format_sarif(all_findings, holes, reports)
     else:
         lines = []
         for f in all_findings:

@@ -1,6 +1,6 @@
 # ttsim verification of the compute-kernel API ordering checker
 
-Date: 2026-12-20
+Date: 2026-12-29
 
 ## Environment
 
@@ -36,6 +36,59 @@ flags and parsed with the analysis prelude; the pinned SFPI 8.7.0 headers
 produce known clang analysis diagnostics on SFPI's own headers, but those do
 not prevent the kernel walk (the real-compile units report the same findings
 as the synthesized-flag fixtures).
+
+## Paired buggy-vs-fixed runs for every active error rule
+
+A single-core TT-Sim v1.18.0 harness (`eltwise_binary` dataflow interface,
+one 32x32 input tile pair, `TT_METAL_LLK_ASSERTS=1`) was compiled against the
+rebased tree for both `libttsim_wh.so` and `libttsim_bh.so` (Blackhole also with
+`TT_METAL_DISABLE_SFPLOADMACRO=1`).  For each error-severity rule in the
+checker, a valid fixed kernel and a minimal buggy variant were compiled and run
+on both architectures; the checker was also run on every variant.  All 22 fixed
+runs completed with the checker clean.  The unmodified add kernel result hash is
+`10d970bdbf8b81c8`; the SFPU result uses its own fixed hash shown below.
+Hash/status results come from `/tmp/opencode/ttsim_all.json`; buggy `dst-balance`
+and `cb-balance` runs timed out after 15 s because the missing synchronization
+stalls the PACK thread.
+
+| Active error rule | Arch | Buggy checker | Buggy TT-Sim | Fixed checker | Fixed TT-Sim |
+| --- | --- | --- | --- | --- | --- |
+| `missing-init` (omit `add_init`) | Wormhole | `missing-init` | failed (rc=1) | clean | ok `10d970bdbf8b81c8` |
+| `missing-init` (omit `add_init`) | Blackhole | `missing-init` | failed (rc=1) | clean | ok `10d970bdbf8b81c8` |
+| `wrong-init` (binary init then matmul init) | Wormhole | `wrong-init` | failed (rc=1) | clean | ok `10d970bdbf8b81c8` |
+| `wrong-init` (binary init then matmul init) | Blackhole | `wrong-init` | failed (rc=1) | clean | ok `10d970bdbf8b81c8` |
+| `init-arg-mismatch` (`add_init` then `sub_tiles`) | Wormhole | `init-arg-mismatch` | ok `10d970bdbf8b81c8` | clean | ok `10d970bdbf8b81c8` |
+| `init-arg-mismatch` (`add_init` then `sub_tiles`) | Blackhole | `init-arg-mismatch` | ok `10d970bdbf8b81c8` | clean | ok `10d970bdbf8b81c8` |
+| `operand-format-mismatch` (`reconfig_data_format(0,1)` vs `(1,0)`) | Wormhole | `operand-format-mismatch` | ok `10dbd9083dc271b1` | clean | ok `10dbd9083dc271b1` |
+| `operand-format-mismatch` (`reconfig_data_format(0,1)` vs `(1,0)`) | Blackhole | `operand-format-mismatch` | ok `10dbd9083dc271b1` | clean | ok `10dbd9083dc271b1` |
+| `missing-uninit` (omit `tilize_uninit`) | Wormhole | `missing-uninit` | ok `f18b704f6f218980` | clean | ok `f18b704f6f218980` |
+| `missing-uninit` (omit `tilize_uninit`) | Blackhole | `missing-uninit` | ok `f18b704f6f218980` | clean | ok `f18b704f6f218980` |
+| `deprecated-init` (deprecated init wrapper) | Wormhole | `deprecated-init` | ok `10d970bdbf8b81c8` | clean | ok `10d970bdbf8b81c8` |
+| `deprecated-init` (deprecated init wrapper) | Blackhole | `deprecated-init` | ok `10d970bdbf8b81c8` | clean | ok `10d970bdbf8b81c8` |
+| `deprecated-api` (`copy_dest_values(0,1)`) | Wormhole | `deprecated-api` | ok `10d970bdbf8b81c8` | clean | ok `10d970bdbf8b81c8` |
+| `deprecated-api` (`copy_dest_values(0,1)`) | Blackhole | `deprecated-api` | ok `10d970bdbf8b81c8` | clean | ok `10d970bdbf8b81c8` |
+| `dst-balance` (omit `tile_regs_commit`) | Wormhole | `dst-balance` | timeout (>15 s) | clean | ok `10d970bdbf8b81c8` |
+| `dst-balance` (omit `tile_regs_commit`) | Blackhole | `dst-balance` | timeout (>15 s) | clean | ok `10d970bdbf8b81c8` |
+| `cb-balance` (`cb_pop_front` before wait) | Wormhole | `cb-balance` | timeout (>15 s) | clean | ok `10d970bdbf8b81c8` |
+| `cb-balance` (`cb_pop_front` before wait) | Blackhole | `cb-balance` | timeout (>15 s) | clean | ok `10d970bdbf8b81c8` |
+| `sfpu-clobber` (`exp_tile_init`, `recip_tile_init`, `exp_tile`) | Wormhole | `sfpu-clobber` | ok, wrong hash `eff7672cc8e3cb76` | clean | ok `a1845dfd398983a2` |
+| `sfpu-clobber` (`exp_tile_init`, `recip_tile_init`, `exp_tile`) | Blackhole | `sfpu-clobber` | ok, wrong hash `5215eaf35b725eb0` | clean | ok `a1845dfd398983a2` |
+| `llk-assert-failed` (`LLK_ASSERT(0 == 1)`) | Wormhole | `llk-assert-failed` | failed (rc=1, assert trap) | clean | ok `10d970bdbf8b81c8` |
+| `llk-assert-failed` (`LLK_ASSERT(0 == 1)`) | Blackhole | `llk-assert-failed` | failed (rc=1, assert trap) | clean | ok `10d970bdbf8b81c8` |
+
+The `sfpu-clobber` pair is the clearest output-difference check: `exp_tile`
+reads the shared programmable constants overwritten by `recip_tile_init`, so
+the buggy kernel produces a different result hash than the re-initialized fixed
+kernel on both architectures.  `missing-init`, `wrong-init`, and
+`llk-assert-failed` fail at runtime on both; `dst-balance` and `cb-balance`
+stall because the missing DST commit or premature CB pop breaks the producer/
+consumer handshake.  `init-arg-mismatch` and `operand-format-mismatch` complete
+with the init-seated hardware configuration in this single-tile bf16 harness
+(the configuration is still rejected statically), and `missing-uninit`,
+`deprecated-init`, and `deprecated-api` complete while the checker isolates the
+contract violation.  The mutation-testing script additionally compiles the
+six mutation classes for both architectures and checks equivalent mutants stay
+clean.
 
 ## Issue #59276: transpose init/execute agreement
 

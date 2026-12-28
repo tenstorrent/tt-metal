@@ -62,6 +62,11 @@ jobs:
         run: |
           python -m pytest --noconftest tt_metal/tt-llk/infra/tests/test_check_compute_api_order.py -q
 
+      - name: Compiling mutation tests
+        continue-on-error: true
+        run: |
+          python -m pytest --noconftest tt_metal/tt-llk/infra/tests/test_compute_api_order_mutations.py -q
+
       - name: Corpus sweep (bounded discovery)
         continue-on-error: true
         run: |

@@ -467,3 +467,374 @@ extra_events:
     kind: init
     op: pack.tile
     match: {}
+
+# Constant-folded LLK_ASSERT rules.  The analysis prelude routes LLK_ASSERT
+# through a marker call; the checker evaluates the condition with ExprEval and
+# reports an error only when it folds strictly to false.
+assertion_rules:
+  - id: llk-assert-failed
+    macro: LLK_ASSERT
+    severity: error
+    citation: tt_metal/tt-llk/common/llk_assert.h:19; compile-time LLK_ASSERT contract
+
+# DST/CB window balance.  DST windows are per-thread (MATH acquire/commit,
+# PACK wait/release); CB credits are tracked per CB id and count only when the
+# id and tile count constant-fold through ExprEval.
+balance_rules:
+  - id: dst-balance
+    kind: dst_window
+    thread: MATH
+    open: [tile_regs_acquire]
+    close: [tile_regs_commit]
+    citation: tt_metal/hw/inc/api/compute/reg_api.h:53,92 (MATH DST lock acquire/commit pair)
+  - id: dst-balance
+    kind: dst_window
+    thread: PACK
+    open: [tile_regs_wait]
+    close: [tile_regs_release]
+    citation: tt_metal/hw/inc/api/compute/reg_api.h:60,102 (PACK DST lock wait/release pair)
+  - id: cb-balance
+    kind: cb_credit
+    thread: UNPACK
+    credit: [cb_wait_front]
+    consume: [cb_pop_front]
+    citation: tt_metal/hw/inc/api/compute/cb_api.h:24,63 (consumer wait/pop credit)
+  - id: cb-balance
+    kind: cb_credit
+    thread: PACK
+    credit: [cb_reserve_back]
+    consume: [cb_push_back]
+    citation: tt_metal/hw/inc/api/compute/cb_api.h:92,117 (producer reserve/push credit)
+
+# Kernel-visible shared SFPU state.  Resources are shared registers/address
+# modes; writers update the most recent owner and requirements check that an
+# execute still sees the state its matching init established.
+sfpu_state_rules:
+  resources:
+    vconst0: "SFPU programmable constant register 0 (vConstFloatPrgm0 / vConstIntPrgm0, LREG12)"
+    vconst1: "SFPU programmable constant register 1 (vConstFloatPrgm1 / vConstIntPrgm1, LREG13)"
+    vconst2: "SFPU programmable constant register 2 (vConstFloatPrgm2 / vConstIntPrgm2, LREG14)"
+    sfpu_ctrl: "SFPU control/config register (index-tracking vs generic cleared state)"
+    bcast_col: "SFPLU column-broadcast lane mask LREG6, replay program, shared SFPU config and zero-stride ADDR_MOD_7"
+  functions:
+    - rand_tile
+    - rand_tile_init
+    - rand_keyed_tile
+    - rand_keyed_tile_init
+    - dropout_kernel_init
+    - dropout_keyed_tile
+    - dropout_keyed_tile_init
+    - topk_tile_init
+    - topk_local_sort
+    - topk_merge
+    - topk_rebuild
+    - topk_fuse_tile
+    - topk_defuse_tile
+    - topk_stamp_local_positions
+    - topk_stamp_tile_rank_range
+    - topk_canonicalize_negzero_values
+    - topk_strip_rank_tags
+    - topk_finalize_uint16_indices
+    - topk_uint16_prepare_value_tile_for_pack
+    - topk_uint16_move_dest_tile_to_pack_half
+    - sfpu_bcast_col_init
+    - sfpu_sub_bcast_col_init
+    - sfpu_add_bcast_col_init
+    - sfpu_mul_bcast_col_init
+    - sfpu_sub_bcast_col
+    - sfpu_add_bcast_col
+    - sfpu_mul_bcast_col
+    - sfpu_sub_bcast_col_band
+    - sfpu_add_bcast_col_band
+    - sfpu_mul_bcast_col_band
+    - sfpu_normalize_bcast_col
+    - sfpu_normalize_bcast_col_two_tiles
+    - sfpu_residual_normalize_bcast_col
+    - sfpu_bcast_col_band
+    - sfpu_bcast_row_init
+    - sfpu_sub_bcast_row_init
+    - sfpu_add_bcast_row_init
+    - sfpu_mul_bcast_row_init
+    - sfpu_sub_bcast_row
+    - sfpu_add_bcast_row
+    - sfpu_mul_bcast_row
+    - sfpu_bcast_scalar_init
+    - sfpu_normalize_bcast_scalar_init
+    - sfpu_normalize_bcast_scalar
+    - sfpu_bcast_scalar_load
+    - sfpu_mul_bcast_scalar
+    - sfpu_bcast_init
+    - sfpu_bcast
+  writers:
+    # Generic SFPU inits clear the control register; topk_tile_init is handled
+    # separately because its fused mode leaves index tracking off and its plain
+    # / rank-stamped modes enable it.
+    - function: "*_tile_init"
+      except_functions: [topk_tile_init]
+      resources: [sfpu_ctrl]
+    - function: topk_tile_init
+      unless_template: [[0, 1]]
+      resources: [sfpu_ctrl]
+    - function: "sfpu_*bcast_col_init"
+      resources: [bcast_col, sfpu_ctrl]
+    - function: "sfpu_*bcast_row_init"
+      resources: [sfpu_ctrl]
+    - function: "sfpu_bcast_scalar_init"
+      resources: [sfpu_ctrl]
+    - function: "sfpu_normalize_bcast_scalar_init"
+      resources: [sfpu_ctrl]
+    - function: "sfpu_bcast_init"
+      resources: [sfpu_ctrl]
+    - function: "dropout_kernel_init"
+      resources: [sfpu_ctrl]
+    # Shared programmable-constant writers (LREG12..14).
+    - function: exp_tile_init
+      resources: [vconst0, vconst1, vconst2]
+    - function: recip_tile_init
+      resources: [vconst0, vconst1, vconst2]
+    - function: fmod_tile_init
+      resources: [vconst0, vconst1]
+    - function: remainder_tile_init
+      resources: [vconst0, vconst1]
+    - function: i0_tile_init
+      architectures: [wormhole_b0]
+      resources: [vconst0, vconst1, vconst2]
+    - function: logsigmoid_tile_init
+      architectures: [wormhole_b0]
+      resources: [vconst0, vconst1, vconst2]
+    - function: softplus_tile_init
+      resources: [vconst0, vconst1, vconst2]
+    - function: hardmish_tile_init
+      architectures: [wormhole_b0]
+      resources: [vconst0]
+    - function: expm1_tile_init
+      resources: [vconst0, vconst1, vconst2]
+      citation: tt_metal/hw/ckernels/*/metal/llk_api/llk_sfpu/ckernel_sfpu_expm1.h:193
+    - function: exp2_tile_init
+      resources: [vconst0, vconst1, vconst2]
+      citation: tt_metal/hw/ckernels/*/metal/llk_api/llk_sfpu/ckernel_sfpu_exp2.h:157
+    - function: log_tile_init
+      resources: [vconst0, vconst1, vconst2]
+      citation: tt_metal/hw/ckernels/*/metal/llk_api/llk_sfpu/ckernel_sfpu_log.h:584
+    - function: log1p_tile_init
+      resources: [vconst0, vconst1, vconst2]
+      citation: tt_metal/hw/ckernels/*/metal/llk_api/llk_sfpu/ckernel_sfpu_log1p.h:162
+    - function: xielu_tile_init
+      resources: [vconst0, vconst1, vconst2]
+      citation: tt_metal/hw/ckernels/*/metal/llk_api/llk_sfpu/ckernel_sfpu_xielu.h:175
+    - function: cbrt_tile_init
+      resources: [vconst0, vconst1, vconst2]
+      citation: tt_metal/hw/ckernels/*/metal/llk_api/llk_sfpu/ckernel_sfpu_cbrt.h:75
+    - function: erf_tile_init
+      resources: [vconst0, vconst1, vconst2]
+      citation: tt_metal/hw/ckernels/*/metal/llk_api/llk_sfpu/ckernel_sfpu_erf*.h
+    - function: erfc_tile_init
+      resources: [vconst0, vconst1, vconst2]
+      citation: tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_erfc.h:206
+    - function: gelu_tile_init
+      resources: [vconst0, vconst1, vconst2]
+      citation: tt_metal/hw/ckernels/*/metal/llk_api/llk_sfpu/ckernel_sfpu_gelu.h:206
+    - function: tanh_tile_init
+      resources: [vconst0, vconst1, vconst2]
+      citation: tt_metal/hw/ckernels/*/metal/llk_api/llk_sfpu/ckernel_sfpu_tanh.h:250
+    - function: sqrt_tile_init
+      resources: [vconst0, vconst1, vconst2]
+      citation: tt_metal/hw/ckernels/*/metal/llk_api/llk_sfpu/ckernel_sfpu_sqrt.h:165
+    - function: rsqrt_tile_init
+      resources: [vconst0, vconst1, vconst2]
+      citation: tt_metal/hw/ckernels/*/metal/llk_api/llk_sfpu/ckernel_sfpu_rsqrt.h:24
+    - function: snake_beta_tile_init
+      resources: [vconst1, vconst2]
+      citation: tt_metal/hw/ckernels/*/metal/llk_api/llk_sfpu/ckernel_sfpu_snake_beta.h:96
+    - function: "sfpu_bcast_scalar_load"
+      resources: [vconst2, bcast_col, sfpu_ctrl]
+    - function: "sfpu_normalize_bcast_scalar"
+      resources: [vconst2, bcast_col]
+    - function: "rand_tile"
+      architectures: [wormhole_b0]
+      resources: [vconst0, vconst1]
+    - function: "rand_keyed_tile"
+      architectures: [wormhole_b0]
+      resources: [vconst0, vconst1, vconst2]
+    - function: "dropout_keyed_tile"
+      architectures: [wormhole_b0]
+      resources: [vconst0, vconst1, vconst2]
+    # Any other SFPU operation overwrites the persistent column-broadcast state.
+    # Column-broadcast inits/executions preserve it (their own init re-arms it).
+    - function: "*"
+      scope: sfpu
+      resources: [bcast_col]
+      except_functions:
+        - "sfpu_*bcast_col_init"
+        - "sfpu_*bcast_col"
+        - "sfpu_*bcast_col_band"
+        - "sfpu_normalize_bcast_col*"
+        - "sfpu_residual_normalize_bcast_col"
+        - "sfpu_bcast_init"
+        - "sfpu_bcast"
+        - "sfpu_bcast_scalar_init"
+        - "sfpu_bcast_scalar_load"
+  requirements:
+    - function: exp_tile
+      resources: [vconst0, vconst1, vconst2]
+      owner: op-init
+      citation: tt_metal/hw/inc/api/compute/eltwise_unary/exp.h:73 (other SFPU inits overwrite exp state; re-run exp_tile_init)
+    - function: recip_tile
+      resources: [vconst0, vconst1, vconst2]
+      owner: op-init
+      citation: tt_metal/hw/inc/api/compute/eltwise_unary/recip.h:25 (other SFPU inits may overwrite the seed)
+    - function: fmod_tile
+      resources: [vconst0, vconst1]
+      owner: op-init
+      citation: tt_metal/hw/inc/api/compute/eltwise_unary/fmod.h:30 (denominator loaded by fmod_tile_init into vConstFloatPrgm0/1)
+    - function: remainder_tile
+      resources: [vconst0, vconst1]
+      owner: op-init
+      citation: tt_metal/hw/inc/api/compute/eltwise_unary/remainder.h:30 (divisor loaded by remainder_tile_init)
+    - function: i0_tile
+      architectures: [wormhole_b0]
+      resources: [vconst0, vconst1, vconst2]
+      owner: op-init
+      citation: tt_metal/hw/inc/api/compute/eltwise_unary/i0.h:34 (series coefficients loaded into vConstFloatPrgm0-2)
+    - function: logsigmoid_tile
+      architectures: [wormhole_b0]
+      resources: [vconst0, vconst1, vconst2]
+      owner: allowed
+      owners: [logsigmoid_tile_init]
+      citation: tt_metal/hw/inc/api/compute/logsigmoid.h:43 (coefficients loaded into vConstFloatPrgm0..2)
+    - function: softplus_tile
+      resources: [vconst0, vconst1, vconst2]
+      owner: op-init
+      citation: tt_metal/hw/inc/api/compute/eltwise_unary/softplus.h:56 (programmable constants loaded by softplus_tile_init)
+    - function: hardmish_tile
+      architectures: [wormhole_b0]
+      resources: [vconst0]
+      owner: op-init
+      citation: tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_sfpu/ckernel_sfpu_hardmish.h:32
+    - function: expm1_tile
+      resources: [vconst0, vconst1, vconst2]
+      owner: op-init
+      citation: tt_metal/hw/ckernels/*/metal/llk_api/llk_sfpu/ckernel_sfpu_expm1.h:195
+    - function: exp2_tile
+      resources: [vconst0, vconst1, vconst2]
+      owner: op-init
+      citation: tt_metal/hw/ckernels/*/metal/llk_api/llk_sfpu/ckernel_sfpu_exp2.h:161
+    - function: log_tile
+      resources: [vconst0, vconst1, vconst2]
+      owner: op-init
+      citation: tt_metal/hw/ckernels/*/metal/llk_api/llk_sfpu/ckernel_sfpu_log.h:584
+    - function: log1p_tile
+      resources: [vconst0, vconst1, vconst2]
+      owner: op-init
+      citation: tt_metal/hw/ckernels/*/metal/llk_api/llk_sfpu/ckernel_sfpu_log1p.h:162
+    - function: xielu_tile
+      resources: [vconst0, vconst1, vconst2]
+      owner: op-init
+      citation: tt_metal/hw/ckernels/*/metal/llk_api/llk_sfpu/ckernel_sfpu_xielu.h:172
+    - function: cbrt_tile
+      resources: [vconst0, vconst1, vconst2]
+      owner: op-init
+      citation: tt_metal/hw/ckernels/*/metal/llk_api/llk_sfpu/ckernel_sfpu_cbrt.h:75
+    - function: erf_tile
+      resources: [vconst0, vconst1, vconst2]
+      owner: op-init
+      citation: tt_metal/hw/ckernels/*/metal/llk_api/llk_sfpu/ckernel_sfpu_erf*.h
+    - function: erfc_tile
+      resources: [vconst0, vconst1, vconst2]
+      owner: op-init
+      citation: tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_erfc.h:206
+    - function: gelu_tile
+      resources: [vconst0, vconst1, vconst2]
+      owner: op-init
+      citation: tt_metal/hw/ckernels/*/metal/llk_api/llk_sfpu/ckernel_sfpu_gelu.h:204
+    - function: tanh_tile
+      resources: [vconst0, vconst1, vconst2]
+      owner: op-init
+      citation: tt_metal/hw/ckernels/*/metal/llk_api/llk_sfpu/ckernel_sfpu_tanh.h:217
+    - function: sqrt_tile
+      resources: [vconst0, vconst1, vconst2]
+      owner: op-init
+      citation: tt_metal/hw/ckernels/*/metal/llk_api/llk_sfpu/ckernel_sfpu_sqrt.h:165
+    - function: rsqrt_tile
+      resources: [vconst0, vconst1, vconst2]
+      owner: op-init
+      citation: tt_metal/hw/ckernels/*/metal/llk_api/llk_sfpu/ckernel_sfpu_rsqrt.h:24
+    - function: snake_beta_tile
+      resources: [vconst1, vconst2]
+      owner: allowed
+      owners: [snake_beta_tile_init]
+      citation: tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_sfpu/ckernel_sfpu_snake_beta.h:96
+    - function: sfpu_mul_bcast_scalar
+      resources: [vconst2]
+      owner: allowed
+      owners: [sfpu_bcast_scalar_load]
+      allow_unowned: true
+      citation: tt_metal/hw/inc/api/compute/sfpu_binary_bcast.h:450 (parked scalar consumed from vConstFloatPrgm2; init overwrites it)
+    - function: rand_tile
+      resources: [sfpu_ctrl]
+      owner: forbidden
+      owners: [topk_tile_init, topk_local_sort, topk_merge, topk_rebuild, topk_fuse_tile, topk_defuse_tile]
+      allow_unowned: true
+      citation: tt_metal/hw/inc/api/compute/eltwise_unary/rand.h:32 (rand relies on cleared SFPU control register; topk enables index tracking)
+    - function: rand_keyed_tile
+      resources: [sfpu_ctrl]
+      owner: forbidden
+      owners: [topk_tile_init, topk_local_sort, topk_merge, topk_rebuild, topk_fuse_tile, topk_defuse_tile]
+      allow_unowned: true
+      citation: tt_metal/hw/inc/api/compute/eltwise_unary/rand.h:97 (rand_keyed_tile relies on cleared SFPU control register)
+    - function: dropout_keyed_tile
+      resources: [sfpu_ctrl]
+      owner: forbidden
+      owners: [topk_tile_init, topk_local_sort, topk_merge, topk_rebuild, topk_fuse_tile, topk_defuse_tile]
+      allow_unowned: true
+      citation: tt_metal/hw/inc/api/compute/eltwise_unary/dropout.h:63 (dropout_keyed_tile relies on cleared SFPU control register)
+    - function: "sfpu_*bcast_col"
+      resources: [bcast_col]
+      owner: allowed
+      owners:
+        - sfpu_bcast_col_init
+        - sfpu_sub_bcast_col_init
+        - sfpu_add_bcast_col_init
+        - sfpu_mul_bcast_col_init
+      allow_unowned: true
+      citation: tt_metal/hw/inc/api/compute/sfpu_binary_bcast.h:36 (any other SFPU op may overwrite the column-broadcast mask/replay; re-run init)
+    - function: "sfpu_*bcast_col_band"
+      resources: [bcast_col]
+      owner: allowed
+      owners:
+        - sfpu_bcast_col_init
+        - sfpu_sub_bcast_col_init
+        - sfpu_add_bcast_col_init
+        - sfpu_mul_bcast_col_init
+      allow_unowned: true
+      citation: tt_metal/hw/inc/api/compute/sfpu_binary_bcast.h:36
+    - function: "sfpu_normalize_bcast_col"
+      resources: [bcast_col]
+      owner: allowed
+      owners:
+        - sfpu_bcast_col_init
+        - sfpu_sub_bcast_col_init
+        - sfpu_add_bcast_col_init
+        - sfpu_mul_bcast_col_init
+      allow_unowned: true
+      citation: tt_metal/hw/inc/api/compute/sfpu_binary_bcast.h:36
+    - function: "sfpu_normalize_bcast_col_two_tiles"
+      resources: [bcast_col]
+      owner: allowed
+      owners:
+        - sfpu_bcast_col_init
+        - sfpu_sub_bcast_col_init
+        - sfpu_add_bcast_col_init
+        - sfpu_mul_bcast_col_init
+      allow_unowned: true
+      citation: tt_metal/hw/inc/api/compute/sfpu_binary_bcast.h:36
+    - function: "sfpu_residual_normalize_bcast_col"
+      resources: [bcast_col]
+      owner: allowed
+      owners:
+        - sfpu_bcast_col_init
+        - sfpu_sub_bcast_col_init
+        - sfpu_add_bcast_col_init
+        - sfpu_mul_bcast_col_init
+      allow_unowned: true
+      citation: tt_metal/hw/inc/api/compute/sfpu_binary_bcast.h:36

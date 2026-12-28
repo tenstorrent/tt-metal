@@ -49,6 +49,23 @@ What it reports
    * - ``deprecated-api``
      - any other deprecated API is used (for example the legacy
        ``acquire_dst`` / ``release_dst`` pair)
+   * - ``dst-balance``
+     - an unmatched DST window: MATH ``tile_regs_acquire`` / ``tile_regs_commit``
+       or PACK ``tile_regs_wait`` / ``tile_regs_release`` is open at kernel
+       return, closed without opening, or nested
+   * - ``cb-balance``
+     - ``cb_pop_front`` exceeds the tiles credited by ``cb_wait_front`` on
+       UNPACK, or ``cb_push_back`` exceeds ``cb_reserve_back`` on PACK; both CB
+       id and tile count must constant-fold through ``ExprEval``
+   * - ``sfpu-clobber``
+     - an SFPU execute relies on kernel-visible shared register or address-mode
+       state (``vConstFloatPrgm0..2`` / LREG12..14, the SFPU control register,
+       or persistent broadcast/address-mode state) overwritten by another SFPU
+       call since its matching init
+   * - ``llk-assert-failed``
+     - a constant-folded ``LLK_ASSERT(condition, message)`` condition folds
+       strictly to false through ``ExprEval``; conditions that stay symbolic are
+       never reported
    * - ``loop-invariant-init``
      - warning only: an init that does not depend on the loop variable is re-run
        every iteration
@@ -72,6 +89,20 @@ same mechanism in the other direction.  The ``compute.tilize_pack`` rule models
 Tilize Z stride on Blackhole, while Wormhole's stride setup has no mode toggle,
 so the same sequence is clean on Wormhole.  Architecture-specific invalidations
 are expressed in the rule table as ``{function, architectures}`` entries.
+
+Case-balance and shared-state rules are table-driven in the same YAML file.
+``balance_rules`` names the per-thread DST open/close functions and the CB
+credit/consume functions; ``assertion_rules`` selects the constant-folded
+``LLK_ASSERT`` diagnostic; and ``sfpu_state_rules`` declares shared SFPU
+resources, writers (including generic ``*_tile_init`` control-register resets
+and per-op programmable-constant loads), and requirements.  The analysis prelude
+routes ``LLK_ASSERT`` through a marker call so the checker can evaluate its
+condition with ``ExprEval``; only a strictly-false constant is reported.  CB
+balance reports only when both the CB id and tile bound fold to integers, and a
+symbolic wait/reserve bound conservatively makes the credit unknown instead of
+guessing.  This models kernel-visible shared SFPU register/address-mode clobbers
+between operations; the #50381 failure remains documented as an API-internal
+per-op register rewrite rather than a kernel-order rule.
 
 The unpack format state is tracked independently of the init snapshots.  The
 last ``llk_unpack_reconfig_data_format*`` call records which operands were placed
@@ -135,8 +166,13 @@ injected even when the capture has its own PCH ``-include``.  Both ``--log`` and
 ``--compile-db`` use this path; the corpus runner replays captured entries with
 the same per-entry arguments rather than re-synthesizing flags.
 
-Use ``--format json`` for machine-readable output and ``--output FILE`` to write
-the report.  ``--list-rules`` prints the operation table with citations.
+Use ``--format json`` or ``--format sarif`` for machine-readable output and
+``--output FILE`` to write the report.  SARIF results map error findings to
+``error`` and the advisory ``loop-invariant-init`` rule to ``note``.  JSON and
+corpus reports include exact counts of calls that hit the unknown-state fallback
+(unresolved calls, experimental ``SAN_HOOK(unsupported())`` APIs, and missing
+LLK bodies) for recall transparency.  ``--list-rules`` prints the operation
+table with citations.
 
 The corpus runner aggregates findings over discovery or a captured database and
 renders a Markdown report with coverage, triage, and false-positive accounting.
@@ -159,6 +195,9 @@ total and false-positive rate are not diluted by warning-only findings.
    python3 tt_metal/tt-llk/infra/run_compute_api_order_corpus.py \
        --log build.log --triage triage.yaml \
        --output /tmp/compute_api_order_corpus.md
+
+   # Compiling mutation tests (discard non-compiling mutants; equivalent mutants stay clean)
+   python3 tt_metal/tt-llk/infra/tests/test_compute_api_order_mutations.py --json
 
 Corpus report
 -------------
@@ -224,9 +263,12 @@ Limitations
   the compute/LLK APIs are out of scope, matching the bounty terms.  The SFPU
   init/operation pairs are not modelled by the LLK sanitizer and are checked only
   from the host-side generator.
-* SFPU register-assignment order is not modelled.  The #50381 failure was an
-  API-internal per-op rewrite of a once-per-kernel SFPU config register, not a
-  kernel-level init/execute ordering mistake; the checker reports the latter.
+* Kernel-visible SFPU shared-register and address-mode clobbers are modelled
+  from the table; API-internal register-assignment order inside one operation
+  is not.  The #50381 failure was an API-internal per-op rewrite of a
+  once-per-kernel SFPU config register, not a kernel-level init/execute
+  ordering mistake; the checker reports the latter and keeps #50381 documented
+  as API-internal rather than inventing a kernel-order rule for it.
 
 CI
 --

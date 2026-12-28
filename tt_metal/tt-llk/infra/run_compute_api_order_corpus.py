@@ -153,6 +153,8 @@ def _run_one(task, sfpi_root=None, max_paths=24):
         return cc._entry_source(entry), arch, thread, [f.as_json() for f in analyzer.findings], {
             "entry": analyzer._entry_name,
             "parse_errors": len(analyzer.parse_errors),
+            "unknown_calls": analyzer.unknown_fallback_calls,
+            "unknown_call_reasons": dict(analyzer.unknown_fallback_reasons),
         }, None
     arch, thread, src = task
     args = cc.synth_args(src, arch, thread, sfpi)
@@ -164,6 +166,8 @@ def _run_one(task, sfpi_root=None, max_paths=24):
     return src, arch, thread, [f.as_json() for f in analyzer.findings], {
         "entry": analyzer._entry_name,
         "parse_errors": len(analyzer.parse_errors),
+        "unknown_calls": analyzer.unknown_fallback_calls,
+        "unknown_call_reasons": dict(analyzer.unknown_fallback_reasons),
     }, None
 
 
@@ -419,6 +423,8 @@ def main(argv=None) -> int:
                         "entry": meta.get("entry"),
                         "parse_errors": meta.get("parse_errors", 0),
                         "findings": len(fjson),
+                        "unknown_calls": meta.get("unknown_calls", 0),
+                        "unknown_call_reasons": meta.get("unknown_call_reasons", {}),
                     }
                 )
                 finding_dicts.extend(fjson)
@@ -438,6 +444,8 @@ def main(argv=None) -> int:
                         "entry": meta.get("entry"),
                         "parse_errors": meta.get("parse_errors", 0),
                         "findings": len(fjson),
+                        "unknown_calls": meta.get("unknown_calls", 0),
+                        "unknown_call_reasons": meta.get("unknown_call_reasons", {}),
                     }
                 )
                 finding_dicts.extend(fjson)
@@ -461,6 +469,9 @@ def main(argv=None) -> int:
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(report)
     if args.json_output:
+        unknown_reasons = collections.Counter()
+        for u in units:
+            unknown_reasons.update(u.get("unknown_call_reasons", {}) or {})
         Path(args.json_output).write_text(
             json.dumps(
                 {
@@ -468,6 +479,8 @@ def main(argv=None) -> int:
                     "findings": [f.as_json() for f in findings],
                     "holes": holes,
                     "units": units,
+                    "unknown_calls": sum(int(u.get("unknown_calls", 0) or 0) for u in units),
+                    "unknown_call_reasons": dict(unknown_reasons),
                 },
                 indent=2,
             )
@@ -501,6 +514,17 @@ def _rule_totals(findings, triage, rule) -> tuple[int, int, int, int]:
     tp = sum(1 for f in entries if _triage_entry(f, triage).get("true_positive") is True)
     fp = sum(1 for f in entries if _triage_entry(f, triage).get("true_positive") is False)
     return len(entries), tp, fp, len(entries) - tp - fp
+
+
+def _unknown_report_line(units) -> str:
+    total = sum(int(u.get("unknown_calls", 0) or 0) for u in units)
+    reasons = collections.Counter()
+    for u in units:
+        reasons.update(u.get("unknown_call_reasons", {}) or {})
+    if reasons:
+        detail = ", ".join(f"{name}={count}" for name, count in sorted(reasons.items()))
+        return f"- Calls hitting unknown-state fallback: {total} ({detail})"
+    return f"- Calls hitting unknown-state fallback: {total}"
 
 
 def render_report(arches, args, started, findings, holes, units, triage, runtime_seconds=None) -> str:
@@ -538,6 +562,7 @@ def render_report(arches, args, started, findings, holes, units, triage, runtime
         ),
         f"- Units analysed: {len(units)}",
         f"- Units that could not be analysed: {len(holes)}",
+        _unknown_report_line(units),
         f"- Error findings: {len(error_findings)}",
         f"- Advisory warnings: {len(warning_findings)}",
         f"- Findings: {len(findings)}",

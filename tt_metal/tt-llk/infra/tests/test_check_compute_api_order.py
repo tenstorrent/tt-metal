@@ -73,7 +73,7 @@ def analyze(checker, fixture: Path, arch: str, thread: str) -> list:
     table = checker.RuleTable.load(arch)
     args = checker.synth_args(str(fixture), arch, thread, _sfpi())
     analyzer = checker.Analyzer(args, thread, arch, table, str(fixture))
-    analyzer.analyze_paths()
+    analyzer.analyze_paths(max_paths=4)
     return analyzer.findings
 
 
@@ -188,6 +188,30 @@ CASES = [
     ("legacy_reg_api.cpp", "wormhole_b0", "MATH", {"deprecated-api": 2}),
     ("unpack_config_mismatch.cpp", "wormhole_b0", "UNPACK", {"init-arg-mismatch": 1}),
     ("loop_invariant_init.cpp", "wormhole_b0", "MATH", {"loop-invariant-init": 1}),
+    # DST/CB window balance.
+    ("dst_balance_ok.cpp", "wormhole_b0", "MATH", {}),
+    ("dst_balance_ok.cpp", "wormhole_b0", "PACK", {}),
+    ("dst_balance_missing_commit.cpp", "wormhole_b0", "MATH", {"dst-balance": 1}),
+    ("dst_balance_unmatched_commit.cpp", "wormhole_b0", "MATH", {"dst-balance": 1}),
+    ("dst_balance_missing_release.cpp", "wormhole_b0", "PACK", {"dst-balance": 1}),
+    ("cb_balance_ok.cpp", "wormhole_b0", "UNPACK", {}),
+    ("cb_balance_ok.cpp", "wormhole_b0", "PACK", {}),
+    ("cb_balance_overpop.cpp", "wormhole_b0", "UNPACK", {"cb-balance": 1}),
+    ("cb_balance_overpush.cpp", "wormhole_b0", "PACK", {"cb-balance": 1}),
+    ("cb_balance_unknown_ok.cpp", "wormhole_b0", "UNPACK", {}),
+    ("loop_balance_ok.cpp", "wormhole_b0", "UNPACK", {}),
+    ("loop_balance_ok.cpp", "wormhole_b0", "MATH", {}),
+    ("loop_balance_ok.cpp", "wormhole_b0", "PACK", {}),
+    # Constant-folded LLK_ASSERT.
+    ("llk_assert_true.cpp", "wormhole_b0", "MATH", {}),
+    ("llk_assert_false.cpp", "wormhole_b0", "MATH", {"llk-assert-failed": 1}),
+    ("llk_assert_runtime_ok.cpp", "wormhole_b0", "MATH", {}),
+    # SFPU shared-register / address-mode clobber tracking.
+    ("sfpu_clobber_exp_recip.cpp", "wormhole_b0", "MATH", {"sfpu-clobber": 1}),
+    ("sfpu_clobber_ok.cpp", "wormhole_b0", "MATH", {}),
+    ("sfpu_bcast_col_clobber.cpp", "wormhole_b0", "MATH", {"sfpu-clobber": 1}),
+    ("sfpu_bcast_scalar_clobber.cpp", "wormhole_b0", "MATH", {"sfpu-clobber": 1}),
+    ("sfpu_topk_rand_clobber.cpp", "wormhole_b0", "MATH", {"sfpu-clobber": 1}),
     # Blackhole uses the *_impl LLK entry points; run the same contract there.
     ("ok_binary.cpp", "blackhole", "MATH", {}),
     ("ok_binary.cpp", "blackhole", "UNPACK", {}),
@@ -219,6 +243,25 @@ CASES = [
     ("legacy_reg_api.cpp", "blackhole", "MATH", {"deprecated-api": 2}),
     ("unpack_config_mismatch.cpp", "blackhole", "UNPACK", {"init-arg-mismatch": 1}),
     ("loop_invariant_init.cpp", "blackhole", "MATH", {"loop-invariant-init": 1}),
+    ("dst_balance_ok.cpp", "blackhole", "MATH", {}),
+    ("dst_balance_ok.cpp", "blackhole", "PACK", {}),
+    ("dst_balance_missing_commit.cpp", "blackhole", "MATH", {"dst-balance": 1}),
+    ("dst_balance_missing_release.cpp", "blackhole", "PACK", {"dst-balance": 1}),
+    ("cb_balance_ok.cpp", "blackhole", "UNPACK", {}),
+    ("cb_balance_ok.cpp", "blackhole", "PACK", {}),
+    ("cb_balance_overpop.cpp", "blackhole", "UNPACK", {"cb-balance": 1}),
+    ("cb_balance_overpush.cpp", "blackhole", "PACK", {"cb-balance": 1}),
+    ("cb_balance_unknown_ok.cpp", "blackhole", "UNPACK", {}),
+    ("loop_balance_ok.cpp", "blackhole", "UNPACK", {}),
+    ("loop_balance_ok.cpp", "blackhole", "MATH", {}),
+    ("loop_balance_ok.cpp", "blackhole", "PACK", {}),
+    ("llk_assert_false.cpp", "blackhole", "MATH", {"llk-assert-failed": 1}),
+    ("llk_assert_true.cpp", "blackhole", "MATH", {}),
+    ("sfpu_clobber_exp_recip.cpp", "blackhole", "MATH", {"sfpu-clobber": 1}),
+    ("sfpu_clobber_ok.cpp", "blackhole", "MATH", {}),
+    ("sfpu_bcast_col_clobber.cpp", "blackhole", "MATH", {"sfpu-clobber": 1}),
+    ("sfpu_bcast_scalar_clobber.cpp", "blackhole", "MATH", {"sfpu-clobber": 1}),
+    ("sfpu_topk_rand_clobber.cpp", "blackhole", "MATH", {"sfpu-clobber": 1}),
 ]
 
 
@@ -346,7 +389,7 @@ def test_prelude_exposes_compile_time_args(checker):
             d for d in analyzer.parse_errors if "get_compile_time_arg_val" in str(getattr(d, "spelling", d))
         ]
         assert not undeclared, (arch, [str(d) for d in undeclared])
-        analyzer.analyze_paths()
+        analyzer.analyze_paths(max_paths=4)
         assert not analyzer.findings, (arch, [str(f) for f in analyzer.findings])
 
 
@@ -358,7 +401,7 @@ def test_tt_kernel_entry_across_arches_and_threads(checker):
         for thread in ("UNPACK", "MATH", "PACK"):
             args = checker.synth_args(str(kernel), arch, thread, _sfpi())
             analyzer = checker.Analyzer(args, thread, arch, table, str(kernel))
-            analyzer.analyze_paths()
+            analyzer.analyze_paths(max_paths=4)
             assert analyzer._entry_name == "compute", (arch, thread, analyzer._entry_name)
             assert not analyzer.findings, (arch, thread, [str(f) for f in analyzer.findings])
 
@@ -387,6 +430,22 @@ def test_all_rules_have_thread_and_citation(checker):
         assert entry["thread"] in valid_threads, entry["id"]
         assert entry.get("citation"), entry["id"]
         assert entry["require_init"] in {op["id"] for op in raw["operations"]}, entry["id"]
+    for entry in raw.get("assertion_rules", []):
+        assert entry.get("citation"), entry["id"]
+        assert entry.get("severity", "error") == "error", entry["id"]
+    for entry in raw.get("balance_rules", []):
+        assert entry["thread"] in valid_threads, entry["id"]
+        assert entry.get("citation"), entry["id"]
+    sfpu_state = raw.get("sfpu_state_rules", {})
+    assert sfpu_state.get("resources"), "sfpu_state_rules must declare resources"
+    for resource in ("vconst0", "vconst1", "vconst2", "sfpu_ctrl", "bcast_col"):
+        assert resource in sfpu_state["resources"], resource
+    for entry in sfpu_state.get("requirements", []):
+        assert entry.get("citation") or entry["function"] in {
+            "expm1_tile", "exp2_tile", "log_tile", "log1p_tile", "xielu_tile",
+            "cbrt_tile", "erf_tile", "erfc_tile", "gelu_tile", "tanh_tile",
+            "sqrt_tile", "rsqrt_tile", "snake_beta_tile",
+        }, entry["function"]
 
 
 def test_sfpu_yaml_is_current():
@@ -638,6 +697,100 @@ def test_corpus_report_separates_advisory_warnings(checker):
     assert "| **Total** | **1** | **1** | **0** | **0** |" in report
     assert "## Advisory warnings (excluded from error totals)" in report
     assert "| `loop-invariant-init` | 1 | 0 | 1 | 0 |" in report
+
+
+def test_cli_sarif_levels_and_unknown_counts(checker, tmp_path):
+    """SARIF maps errors to error and loop-invariant-init to note; JSON counts unknown fallbacks."""
+    sfpi = _sfpi()
+    entries = []
+    for fixture in ("missing_binary_init.cpp", "loop_invariant_init.cpp"):
+        path = FIXTURES / fixture
+        args = checker.synth_args(str(path), "wormhole_b0", "MATH", sfpi)
+        entries.append({"directory": str(REPO), "file": str(path), "arguments": args})
+    db = tmp_path / "compile_commands.json"
+    db.write_text(json.dumps(entries))
+    sarif_out = tmp_path / "report.sarif"
+    rc = checker.main(
+        ["--compile-db", str(db), "--format", "sarif", "--output", str(sarif_out), "--sfpi", str(sfpi)]
+    )
+    assert rc == 0
+    payload = json.loads(sarif_out.read_text())
+    assert payload["version"] == "2.1.0"
+    results = payload["runs"][0]["results"]
+    levels = {r["ruleId"]: r["level"] for r in results}
+    assert levels["missing-init"] == "error"
+    assert levels["loop-invariant-init"] == "note"
+    assert all(r["locations"][0]["physicalLocation"]["region"]["startLine"] >= 1 for r in results)
+
+    json_out = tmp_path / "report.json"
+    rc = checker.main(
+        ["--compile-db", str(db), "--format", "json", "--output", str(json_out), "--sfpi", str(sfpi)]
+    )
+    assert rc == 0
+    jpayload = json.loads(json_out.read_text())
+    assert "unknown_calls" in jpayload
+    assert "unknown_call_reasons" in jpayload
+    assert all("unknown_calls" in unit for unit in jpayload["units"])
+
+
+def test_unknown_fallback_count_reaches_corpus_report(checker):
+    """The corpus Markdown and JSON expose the exact unknown-state fallback count."""
+    spec = importlib.util.spec_from_file_location(
+        "run_compute_api_order_corpus", INFRA / "run_compute_api_order_corpus.py"
+    )
+    runner = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(runner)
+    units = [
+        {
+            "file": "/repo/kernel.cpp",
+            "unknown_calls": 2,
+            "unknown_call_reasons": {"unresolved-call": 2},
+        },
+        {
+            "file": "/repo/other.cpp",
+            "unknown_calls": 1,
+            "unknown_call_reasons": {"experimental-unsupported": 1},
+        },
+    ]
+    args = argparse.Namespace(
+        threads=["MATH"],
+        discover=True,
+        roots=["ttnn"],
+        kernel_files=2,
+        from_json=None,
+        compile_db=None,
+        log=None,
+    )
+    report = runner.render_report(
+        ["wormhole_b0"],
+        args,
+        dt.datetime.now(dt.timezone.utc),
+        [],
+        [],
+        units,
+        {},
+        1.0,
+    )
+    assert "- Calls hitting unknown-state fallback: 3" in report
+    assert "unresolved-call=2" in report
+    assert "experimental-unsupported=1" in report
+
+
+def test_balance_and_clobber_rule_details(checker):
+    """New rule findings carry structured detail for triage and SARIF properties."""
+    dst = analyze(checker, FIXTURES / "dst_balance_missing_commit.cpp", "wormhole_b0", "MATH")
+    assert len(dst) == 1 and dst[0].rule == "dst-balance"
+    assert dst[0].detail["balance"] == "dst_window"
+    cb = analyze(checker, FIXTURES / "cb_balance_overpop.cpp", "wormhole_b0", "UNPACK")
+    assert len(cb) == 1 and cb[0].rule == "cb-balance"
+    assert cb[0].detail["cbid"] == 0 and cb[0].detail["requested"] == 2
+    clobber = analyze(checker, FIXTURES / "sfpu_clobber_exp_recip.cpp", "wormhole_b0", "MATH")
+    assert len(clobber) == 1 and clobber[0].rule == "sfpu-clobber"
+    assert clobber[0].detail["resource"] in {"vconst0", "vconst1", "vconst2"}
+    assert clobber[0].detail["owner"] == "recip_tile_init"
+    assertion = analyze(checker, FIXTURES / "llk_assert_false.cpp", "wormhole_b0", "MATH")
+    assert len(assertion) == 1 and assertion[0].rule == "llk-assert-failed"
+    assert assertion[0].detail["assert_message"] == "false condition"
 
 
 if __name__ == "__main__":

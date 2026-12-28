@@ -130,3 +130,16 @@ constexpr std::uint32_t get_named_compile_time_arg_val(std::string_view) { retur
 #include "api/debug/waypoint.h"
 #include "api/debug/dprint.h"
 #include "internal/debug/stack_usage.h"
+
+// Mark LLK_ASSERT invocations with a real call so the checker can constant-fold
+// the condition with ExprEval.  The original macro evaluates its condition in
+// an unevaluated sizeof context; overriding it after llk_assert.h is included
+// keeps the device semantics type-checked while giving the checker the AST.
+#include "llk_assert.h"
+namespace compute_api_order_detail {
+template <typename Condition, typename... Message>
+constexpr inline void compute_api_order_llk_assert(Condition&&, Message&&...) {}
+}
+#undef LLK_ASSERT
+#define LLK_ASSERT(condition, message) \
+    compute_api_order_detail::compute_api_order_llk_assert((condition), (message))

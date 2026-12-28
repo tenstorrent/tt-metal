@@ -41,6 +41,10 @@ operand-format-mismatch:
   true_positive: true
   note: reversed matmul format reconfiguration; reconfig_data_format(in0, in1) must match matmul's SrcA=in1 / SrcB=in0 mapping (#39199 / #39945)
 
+cb-balance:
+  true_positive: true
+  note: cb_push_back/cb_pop_front exceeds the reserve/wait credit; add the missing cb_reserve_back/cb_wait_front or reduce the pushed/popped tile count
+
 # The former groupnorm_sharded_v2.cpp wrong-init findings are not retriaged
 # here because they no longer occur: ExprEval now folds the helper-local
 # is_sfpu_reduce_path<...>() constexpr and selects the FPU reduce branch.

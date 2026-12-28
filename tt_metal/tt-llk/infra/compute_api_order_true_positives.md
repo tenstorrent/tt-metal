@@ -5,7 +5,7 @@ holes**, **100%** of the discovered kernels analysed.  The full report is
 `compute_api_order_corpus.md`; the exact verdict map is
 `compute_api_order_corpus_triage.yaml`.
 
-Error findings: **125 reviewed, 125 true positives, 0 false positives (0.0%)**.
+Error findings: **127 reviewed, 127 true positives, 0 false positives (0.0%)**.
 The 3,171 `loop-invariant-init` warnings are advisory, are reported in a
 separate table, and are excluded from the error total and false-positive rate.
 No per-site false-positive overrides remain in the triage file; every reported
@@ -48,6 +48,13 @@ is its first operand (SrcB).  Reconfigure in the matmul's SrcA/SrcB order (or us
 `SrcOrder::Reverse` consistently).  This is the pattern tracked by #39199 and
 #39945; the historical fixtures `history_39199_reconfig_order_mismatch.cpp` and
 `history_39199_reconfig_order_ok.cpp` pin the reversed and correct order.
+
+### CB window over-push — 2 findings at 1 source site
+
+- `tt_metal/programming_examples/add_2_integers_in_compute/kernels/compute/add_2_tiles.cpp:49`
+  (2 findings: PACK × Wormhole/Blackhole): `pack_tile` and
+  `cb_push_back(cb_out0, 1)` are called without a preceding
+  `cb_reserve_back(cb_out0, 1)`.  Add the reserve before packing/pushing.
 
 ### Missing required uninit — 72 findings across 21 source sites
 
@@ -169,6 +176,31 @@ call).  All seven kernels do call `compute_kernel_hw_startup` before packing:
 `topk.cpp`, and `gated_delta_attn.cpp`.  Treating unresolved calls as unknown
 removed these false positives; the true `sdpa_bw_kv`/`eltwise_copy_block`
 missing-init findings remain.
+
+### New-rule false positives eliminated — 10 findings
+
+- **`cb-balance` (2):** `tests/ttnn/unit_tests/kernel_lib/reduce/kernels/reduce.cpp:102`
+  (UNPACK × both architectures) pops the scaler after `reduce()` waited on it
+  through a `DataflowBuffer::wait_front` method call and an unresolved
+  kernel-local template helper.  DataflowBuffer/CircularBuffer method waits and
+  kernel-local unresolved helpers now make CB credits unknown instead of
+  assuming zero.  The two `add_2_tiles.cpp` over-push findings remain true
+  positives.
+- **`dst-balance` (4):** three Blackhole-only/experimental helper kernels
+  (`generic_moe_gate_compute.cpp` on Wormhole, `sdpa_compute.cpp`,
+  `top32_rm_dev_compute.cpp`) had unresolved template
+  `tile_regs_commit`/`tile_regs_release` calls represented as
+  `UNEXPOSED_EXPR` overload references; the missing close looked like an open
+  DST window.  Balance-event recognition now handles unresolved overload calls
+  too.
+- **`sfpu-clobber` (4):** `models/tt_dit/layers/kernels/aa_snake_compute.cpp`
+  initializes `snake_beta_tile` once and executes it twice; `snake_beta_tile`
+  (and `logsigmoid_tile`) are outside the generated SFPU pair table, so the
+  generic `op-init` allowed-owner set was empty.  Their requirements now name
+  `snake_beta_tile_init` / `logsigmoid_tile_init` explicitly.
+
+`dst-balance`, `sfpu-clobber`, and `llk-assert-failed` otherwise have no corpus
+findings after these fixes.
 
 ### `loop-invariant-init` — 3,171 warnings, all advisory
 
