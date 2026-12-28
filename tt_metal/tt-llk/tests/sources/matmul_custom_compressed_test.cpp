@@ -166,9 +166,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
-            // Every in0 tile-row repeats the dvalid sequence of the weight metadata.
-            compressed_mm_isolate_dvalids<true /*post*/>(
-                LOOP_FACTOR * RT_DIM /*loop_factor*/, num_calls, kt_per_call, CT_DIM, buffer_C[0], meta_bytes_per_call);
+            compressed_mm_isolate_dvalids<true /*post*/>(LOOP_FACTOR, num_calls, kt_per_call, CT_DIM, buffer_C[0], meta_bytes_per_call, RT_DIM);
         }
         else
         {
@@ -280,8 +278,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE)
         {
-            compressed_mm_isolate_dvalids<false /*post*/>(
-                LOOP_FACTOR * RT_DIM /*loop_factor*/, num_calls, kt_per_call, CT_DIM, buffer_C[0], meta_bytes_per_call);
+            compressed_mm_isolate_dvalids<false /*post*/>(LOOP_FACTOR, num_calls, kt_per_call, CT_DIM, buffer_C[0], meta_bytes_per_call, RT_DIM);
         }
         else
         {
