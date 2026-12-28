@@ -129,7 +129,7 @@ inline void _llk_math_reduce_row_sum_partial_(
     const std::uint32_t dest_row_pitch = DENSE_TILES ? FACE_R_DIM : _reduce_dest_face_rows_(tensor_shape) * tensor_shape.num_faces_c_dim;
     const std::uint32_t row_groups     = std::max<std::uint32_t>(tensor_shape.face_r_dim / ELTWISE_MATH_ROWS, 1u);
     const std::uint32_t num_faces      = tensor_shape.total_num_faces();
-    const bool wait_srcb               = false;
+    const bool wait_srcb               = (tensor_shape.face_r_dim < MAX_FACE_R_DIM);
 
     addr_mod_t {.srcb = {.incr = ELTWISE_MATH_ROWS}}.set(ADDR_MOD_0);
     addr_mod_t {.srcb = {.clr = 1}, .fidelity = {.incr = fidelity.phase_increment}}.set(ADDR_MOD_1);
@@ -154,7 +154,7 @@ inline void _llk_math_reduce_row_sum_partial_(
                 const bool is_last_face    = (f + 1 == num_faces);
                 if (wait_srcb)
                 {
-                    TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::NOTHING, p_stall::MATH, p_stall::SRCB_VLD);
+                    TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::NOTHING, p_stall::NOTHING, p_stall::SRCB_VLD);
                 }
                 for (std::uint32_t phase = 1; phase <= fidelity.phase_count; ++phase)
                 {
