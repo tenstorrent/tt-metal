@@ -1885,10 +1885,11 @@ class WanDecoder(Module):
         z_tile_BTHWC = _to_layout(z_BTHWC, ttnn.TILE_LAYOUT, runtime_shape=True)
         x_tile_BTHWC = self.post_quant_conv(z_tile_BTHWC)
         x_BTHWC = _to_layout(x_tile_BTHWC, ttnn.ROW_MAJOR_LAYOUT, runtime_shape=True)
-        if t_chunk_size is None or t_chunk_size >= T:
+        if t_chunk_size is None:
             chunk_bounds = [(0, T)]
         else:
-            # Frame 0 first, as in `forward`.
+            # Frame 0 first, as in `forward`, also when the chunk size covers all frames: an uncached
+            # pass over T == 2 frames doesn't double frame 1 in the upsamplers.
             chunk_bounds = [(0, 1)] + [(s, min(s + t_chunk_size, T)) for s in range(1, T, t_chunk_size)]
         for t_start, t_end in chunk_bounds:
             cached = len(chunk_bounds) > 1
