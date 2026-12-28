@@ -122,7 +122,7 @@ Through the server: section 3.
 | 16 users decoding while 32,768-token prompts arrive (`serve/checks/mixed_load.py`) | slowest user 7.0 tok/s, mean 24.6; 0 of 87 windows of 2 s below 5; longest gap 0.39 s | target: nobody below 5 |
 | first token of the arriving prompts | 15.4 s mean, 21.2 at most: 9.3 waiting for a slot (all 16 are in use), 6.0 reading | 4.6 s alone on the boards |
 
-Tier by the served-speed skill's formula (11.31e9 parameters read a step, 155.6e9 in all, 2 bytes each, 560 GB/s a chip): 1.59 times the decode ceiling and 0.51 times the first token's; above the ceiling because the experts are read at 4 bits, not 16.
+Tier by the served-speed skill's formula (11.31e9 parameters read a step, 155.6e9 in all, 2 bytes each, 560 GB/s a chip): 1.65 and 1.64 times the decode ceiling and 0.53 and 0.50 times the first token's; above the ceiling because the experts are read at 4 bits, not 16.
 
 First token by prompt length, cold, 1 user, random tokens (2 requests each, the last two lengths 1):
 
