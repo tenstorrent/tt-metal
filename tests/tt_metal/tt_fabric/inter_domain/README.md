@@ -102,7 +102,8 @@ knobs below is set.
 | `PeerDropsALandingOutsideTheDomain` | Each exit sends to an invalid mesh. |
 | `PeerDropsAMalformedPacket` | Each exit sends an unsupported send type and a scatter write whose first chunk exceeds its payload. |
 | `ConnectTimeoutRestoresPeer` | Zero is rejected without changing the port. After an idle disconnect, each host tries to connect while its peer waits. The failed request is acknowledged, the old peer ID survives and a fresh round succeeds. |
-| `RelayingPlanes` | Routing plane mismatch: every routed port, live or relaying into a live one, carries streams into the peer domain intact; with bandwidth telemetry, a last round of single probes checks which plane each lands on. |
+| `DropsAFailedSource` | Between two connections that deliver everything, each domain drops all the other sends (`drop_inter_domain_source`): its senders finish, nothing lands, and `refused_packets` rises by the exact number of packets or pieces. Every rank of a domain takes part. Run it with several meshes (`0:1 2:3`), several host ranks (`0/1 2/3`) and unequal packet sizes (`PAYLOAD_B=1088`). |
+| `RelayingPlanes` | Routing plane mismatch: every routed port, live or relaying into a live one, carries streams into the peer domain intact. In a first round each domain drops the other's streams, and in the others every router answers a drop of a third domain after relaying, splitting or scattering. With bandwidth telemetry, a last round of single probes checks which plane each lands on. |
 
 Append `Reverse` to each asymmetric case name to swap the roles, for example `TEST=LateJoinReverse`.
 Each `PeerDrops*` case sends 64 packets per cable, invalid header and destination mesh in both directions.
@@ -184,6 +185,44 @@ done
 | `ReconnectWhileThePeerStillSends` | The receiver counts old-session drops in `CONNECT` while it waits for the peer handshake. |
 | `DisconnectWaitsForTheNewSessionsPeer` | After reconnect, the host injects the previous nonzero disconnect marker. The router times out while the peer withholds its current marker. |
 
+### InterDomainSourceDrop
+
+These cases, in the same file and with the same setup and `TT_INTER_DOMAIN_FAILED_ID`, have the failed domain send and
+the healthy domain drop its packets with `drop_inter_domain_source`. Name one case per run: the launcher rejects a skip,
+and a case skips, saying what it needs, on a layout that lacks its path.
+
+```bash
+TEST=InterDomainSourceDrop.StartsMidStream tests/tt_metal/tt_fabric/inter_domain/run_inter_domain_sanity.sh 0,1 2,3 \
+    tt_metal/fabric/mesh_graph_descriptors/p300_mesh_graph_descriptor.textproto
+```
+
+"Forwarding" below is a healthy domain of two chips or more with a cable into a chip other than its first.
+
+| Case | What it proves | Layout |
+| --- | --- | --- |
+| `DropsUntilEnded` | A batch sent during the drop finishes at its senders and none of it lands. The batches before and after it land whole. | Forwarding |
+| `SteadyTrafficFromAnotherDomainNeitherWaitsNorDelays` | Drops of a domain that sends nothing return repeatedly while the peer streams over the same hops. Every packet of the stream lands. | Forwarding |
+| `StartsMidStream` | After a drop that starts during a stream has returned, nothing lands and no router inside the domain has a packet left to refuse. Arrivals and refusals add up to the packets sent. | Forwarding |
+| `WaitsForPacketsHeldInside` | The landing router does not answer while the next router holds its packets. | Forwarding |
+| `WaitsForPacketsHeldPastTheFirstHop` | Nor does a router without an inter-domain link that forwarded them on. | A cable two VC2 hops from the healthy domain's first chip: a 1x3, or a 2x2 with a cable at the far corner |
+| `WaitsForPacketsHeldInTheReceiveRelay` | Nor does an auxiliary router while the owner of its plane holds what it relayed. | Two chips or more, `TT_INTER_DOMAIN_ROUTING_PLANES_<healthy domain>` below the cables on a side |
+| `WaitsForPacketsHeldInTheScatterBank` | Nor does a landing router while its partner plane holds what it scattered. | Two chips or more, `TT_METAL_FABRIC_INTER_DOMAIN_DOWN_PLANES` with a live cable left on the side |
+| `ReplacesAFailedDomain` | The peer's routers stop for good with packets held inside the healthy domain. A forced landing router waits for them in `DRAIN` too. After the drop the port refuses the same ID, and after its end it reconnects without a loss. | Forwarding |
+| `SparesAnotherDomain` | A second cable carries traffic under another domain ID, all of which lands while the first cable's is dropped. | Two forwarding cables |
+| `ConnectRefusesWhileAnotherRouterDrops` | After an end that one router did not finish, an idle port that did finish refuses the ID. | Two chips or more in the healthy domain |
+| `RefusedCallsChangeNothing` | A submesh and a bad timeout change no router. Idle routers in `DRAIN` answer every call with its own number. | Any |
+
+The `WaitsForPacketsHeld*` cases do not depend on timing. They pause the routers after the slots in question, and
+require the call to throw and to name a running router before them that has seen the request (it refuses packets) and
+not answered it. Then a retry, and in a second pass an end, must take no answer to that call. When the retry returns,
+arrivals and refusals add up to the packets sent, so none is still held.
+
+A drop counts in `refused_packets` on the router that dropped the packet, which need not have an inter-domain link.
+The cases read the refusals as soon as a call returns and the arrivals 1 ms later: a NoC write that a router had
+issued to its own chip before it answered can still be on its way at the return, by contract.
+
+### Drains and faults
+
 `BlockedWorkerKeepsItsConnection` uses one cable. The other chips in the healthy domain post their drain
 markers while the exit worker holds its connection open with all credits returned.
 
@@ -220,12 +259,12 @@ next connection.
 | `TT_INTER_DOMAIN_ROUNDS` | `2` | Connect / send / verify / disconnect rounds for ordinary traffic cases. Lifecycle cases have fixed lengths. |
 | `TT_INTER_DOMAIN_DEADLINE_S` | `30` | Seconds per `InterDomain` wait for data, idle routers or a peer exchange, including mesh reopen. |
 | `TT_METAL_FABRIC_ROUTER_SYNC_TIMEOUT_MS` | `30000` | Router sync timeout (the fabric's default is 10000). Ranks compile their router kernels independently, so on a cold JIT cache a larger mesh's routers can start 12-20 s after its neighbours'. |
-| `TT_INTER_DOMAIN_FAILED_ID` | `2` | `InterDomainCleanup`: the domain (1 or 2) that plays the failed one. |
+| `TT_INTER_DOMAIN_FAILED_ID` | `2` | `InterDomainCleanup` and `InterDomainSourceDrop`: the domain (1 or 2) that plays the failed one. |
 | `INTER_DOMAIN` | `1` | Value of `TT_METAL_FABRIC_INTER_DOMAIN`. |
 | `TCP_INTERFACE` | `lo` without `--hosts`, else unset | Passed to `tt-run --tcp-interface`. |
 | `TT_METAL_CACHE` | `~/.cache/tt-metal-cache` | JIT cache root; each world rank builds in `<root>/r<rank>`, reused across runs. Two runs at once on one host need different roots, and with `--hosts` the root must be at the same path on every host. |
 | `TT_METAL_FABRIC_INTER_DOMAIN_DOWN_PLANES` | unset | `RelayingPlanes`: planes whose inter-domain links are taken down, e.g. `2,3` with 4 links per chip pair. Each end numbers its planes in its own channel order, so the value names the same cable at both ends only where the wiring keeps that order (a Galaxy); a cross-wired P300 QuietBox reverses it. |
-| `TT_INTER_DOMAIN_ROUTING_PLANES_<domain>` | unset | Every case: domain 0 or 1 routes on this many planes (1 to 255); `RelayingPlanes` runs scenarios 3 and 4 with it. |
+| `TT_INTER_DOMAIN_ROUTING_PLANES_<domain>` | unset | Every case, the cleanup and source drop suites included: domain 0 or 1 routes on this many planes (1 to 255); `RelayingPlanes` runs scenarios 3 and 4 with it. |
 | `PAYLOAD_A`, `PAYLOAD_B` | unset | Set `TT_INTER_DOMAIN_PAYLOAD_BYTES_0` and `_1`. |
 | `TT_INTER_DOMAIN_PAYLOAD_BYTES_<domain>` | unset (the fabric's default) | For the traffic and recovery suites, domain 0 or 1's packet payload in bytes. Each domain sends packets of its own payload; where the peer's are smaller, the cable routers split them. |
 | `FUSED` | `0` | Value of `TT_INTER_DOMAIN_FUSED`. |

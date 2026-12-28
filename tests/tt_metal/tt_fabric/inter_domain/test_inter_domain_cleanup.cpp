@@ -17,6 +17,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 
 #include <fmt/format.h>
 #include <tt-logger/tt-logger.hpp>
@@ -101,6 +102,7 @@ struct Requests {
     bool fused = false;         // each packet increments its region's arrival counter
     bool halve_second_request_packets = false;  // same byte count with twice as many writes
     uint32_t packets = kPacketsPerSender;  // 1..kPacketsPerSender packets per request
+    uint32_t repeats = 1;                  // times each sender goes through its requests
 };
 
 class Domain {
@@ -114,6 +116,7 @@ public:
     std::vector<InterDomainPort> ports;
     std::vector<PortInfo> mine, theirs;
     std::vector<RxInfo> my_rx, peer_rx;
+    size_t receiver = 0;  // which chip of the receiving domain takes the requests, the same on both hosts
 
     std::shared_future<void> finish;
 
@@ -129,12 +132,25 @@ public:
         return protocol.step(name, value);
     }
 
+    // The routing planes TT_INTER_DOMAIN_ROUTING_PLANES_<domain> gives this domain, if any.
+    std::optional<uint8_t> routing_planes() const {
+        const char* value = std::getenv(fmt::format("TT_INTER_DOMAIN_ROUTING_PLANES_{}", protocol.domain).c_str());
+        if (value == nullptr) {
+            return std::nullopt;
+        }
+        const auto planes = std::stoul(value);
+        if (planes == 0 || planes > 255) {
+            throw std::invalid_argument(fmt::format("{} routing planes: a count is 1 to 255", planes));
+        }
+        return static_cast<uint8_t>(planes);
+    }
+
     // Opens this host's mesh and collects its ports and receive addresses. Returns false if the test cannot run on it.
     bool open(const FabricRouterConfig& router_config) {
         SetFabricConfig(
             FabricConfig::FABRIC_2D,
             FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE,
-            std::nullopt,
+            routing_planes(),
             FabricTensixConfig::DISABLED,
             FabricUDMMode::DISABLED,
             FabricManagerMode::DEFAULT,
@@ -310,21 +326,139 @@ public:
         step("done");
     }
 
-    // Sends PAUSE or RUN to all named routers and waits up to five seconds for them to reach that state.
-    void set_routers(const std::vector<size_t>& cables, RouterCommand command) const {
+    // Sends PAUSE or RUN to all named routers. Returns whether they reached that state within five seconds.
+    static bool command_routers(const std::vector<InterDomainPort>& named, RouterCommand command) {
         FabricCommandInterface routers(MetalContext::instance().get_control_plane());
-        for (size_t i : cables) {
-            routers.issue_command_to_router(ports[i].node, ports[i].eth_chan, command);
+        for (const auto& router : named) {
+            routers.issue_command_to_router(router.node, router.eth_chan, command);
         }
         const auto want = command == RouterCommand::PAUSE ? RouterState::PAUSED : RouterState::RUNNING;
         const auto deadline = Clock::now() + std::chrono::seconds(5);
-        for (size_t i : cables) {
-            while (routers.read_router_state(ports[i].node, ports[i].eth_chan) != want) {
-                ASSERT_LT(Clock::now(), deadline) << "router " << ports[i].node << " chan " << ports[i].eth_chan
-                                                  << " never reached " << static_cast<uint32_t>(want);
+        for (const auto& router : named) {
+            while (routers.read_router_state(router.node, router.eth_chan) != want) {
+                if (Clock::now() > deadline) {
+                    log_error(
+                        tt::LogTest,
+                        "router {} chan {} never reached state {}",
+                        router.node,
+                        router.eth_chan,
+                        static_cast<uint32_t>(want));
+                    return false;
+                }
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
             }
         }
+        return true;
+    }
+    void set_routers(const std::vector<size_t>& cables, RouterCommand command) const {
+        std::vector<InterDomainPort> named;
+        named.reserve(cables.size());
+        for (size_t i : cables) {
+            named.push_back(ports[i]);
+        }
+        ASSERT_TRUE(command_routers(named, command));
+    }
+
+    // Every router that answers a source drop, as the call lists them.
+    std::vector<InterDomainPort> routers() const {
+        std::vector<FabricNodeId> chips;
+        for (const auto& [_, node] : node_of) {
+            chips.push_back(node);
+        }
+        return inter_domain_detail::source_drop_routers(ports.front().context, chips);
+    }
+
+    // Those on `node`, or on every chip, that face another chip of this domain.
+    std::vector<InterDomainPort> inner_routers(std::optional<FabricNodeId> node = std::nullopt) const {
+        auto out = routers();
+        std::erase_if(out, [&](const InterDomainPort& router) {
+            return (node && router.node != *node) || std::ranges::any_of(ports, [&](const InterDomainPort& port) {
+                       return port.node == router.node && port.eth_chan == router.eth_chan;
+                   });
+        });
+        return out;
+    }
+
+    // Slots of every channel of these routers.
+    static uint32_t slots_of(const std::vector<InterDomainPort>& named) {
+        const auto& builder = MetalContext::instance().get_control_plane().get_fabric_context().get_builder_context();
+        uint32_t total = 0;
+        for (const auto& router : named) {
+            const auto& layout = builder.get_router_channel_layout(router.node, router.eth_chan);
+            for (const auto* channels : {&layout.senders, &layout.receivers}) {
+                for (const auto& vc : *channels) {
+                    for (const auto& channel : vc) {
+                        total += channel.num_slots;
+                    }
+                }
+            }
+        }
+        return total;
+    }
+
+    // VC2 slots these routers have refused, dropped ones included.
+    static uint32_t refused_by(const std::vector<InterDomainPort>& named) {
+        uint32_t total = 0;
+        for (const auto& router : named) {
+            total += get_inter_domain_control(router).refused_packets;
+        }
+        return total;
+    }
+    uint32_t refused() const { return refused_by(routers()); }
+
+    // The receiving chip, on either host.
+    const RxInfo& receiving() const { return (is_failed() ? peer_rx : my_rx).at(receiver); }
+    FabricNodeId receiving_node() const { return FabricNodeId{MeshId{receiving().mesh}, receiving().chip}; }
+
+    // The chips a packet that lands on `from` crosses to `to` in this domain: Y, then X, over the domain's grid.
+    static std::vector<FabricNodeId> vc2_path(const FabricNodeId& from, const FabricNodeId& to) {
+        const auto& domain = MetalContext::instance().get_control_plane().get_fabric_context().get_inter_domain_mesh();
+        const auto cols = static_cast<int>(domain.shape()[1]);
+        std::map<int, FabricNodeId> node_at;
+        for (const auto& [node, chip] : domain.domain_chip) {
+            node_at.emplace(static_cast<int>(chip), node);
+        }
+        int chip = domain.domain_chip.at(from);
+        const int last = domain.domain_chip.at(to);
+        std::vector<FabricNodeId> path{from};
+        while (chip != last) {
+            const int step = chip / cols != last / cols ? cols : 1;
+            chip += last > chip ? step : -step;
+            path.push_back(node_at.at(chip));
+        }
+        return path;
+    }
+
+    // Collective on both hosts. The healthy one picks links by their indices in `ports`; returns this host's indices of
+    // the same links in that order.
+    std::vector<size_t> agree_on_links(const std::vector<size_t>& picked) const {
+        std::vector<PortInfo> chosen;
+        for (size_t i : picked) {
+            chosen.push_back(mine[i]);
+        }
+        const auto theirs_chosen = protocol.all_gather_by_domain<PortInfo>(RecordKind::Ports, chosen).second;
+        if (!is_failed()) {
+            return picked;
+        }
+        std::vector<size_t> out;
+        for (const auto& far : theirs_chosen) {
+            for (size_t i = 0; i < mine.size(); ++i) {
+                if (mine[i].asic == far.peer_asic && mine[i].chan == far.peer_chan) {
+                    out.push_back(i);
+                }
+            }
+        }
+        return out;
+    }
+
+    // Those of `cables` whose healthy end is not the chip that receives, so that the healthy domain forwards what comes
+    // in over them. The same on both hosts.
+    std::vector<size_t> forwarded_cables(const std::vector<size_t>& cables) const {
+        std::vector<size_t> out;
+        std::ranges::copy_if(cables, std::back_inserter(out), [&](size_t i) {
+            return (is_failed() ? mine[i].peer_asic : mine[i].asic) != receiving().asic;
+        });
+        return out;
     }
 
     // Polls the port until done accepts its control block, or returns an empty result at kFinishDeadline.
@@ -385,7 +519,7 @@ public:
         }
         const auto& port = ports[cable];
         const uint64_t exit_asic = mine[cable].asic;
-        const RxInfo& to = peer_rx.front();
+        const RxInfo& to = peer_rx.at(receiver);
         const uint32_t out_cable = mine[cable].action;
         distributed::MeshWorkload workload;
         uint32_t started = 0;
@@ -423,7 +557,8 @@ public:
                     .noc = NOC::RISCV_0_default,
                     .defines = {
                         {"FABRIC_2D", "1"},
-                        {"HALVE_SECOND_REQUEST_PACKETS", requests.halve_second_request_packets ? "1" : "0"}}});
+                        {"HALVE_SECOND_REQUEST_PACKETS", requests.halve_second_request_packets ? "1" : "0"},
+                        {"REPEATS", std::to_string(requests.repeats)}}});
             std::vector<uint32_t> args = {
                 base + kSrcOffset,
                 base + kHeaderOffset,
@@ -469,7 +604,7 @@ public:
             }
             SetRuntimeArgs(program, kernel, kTxCore, args);
             workload.add_program(distributed::MeshCoordinateRange(coord_of.at(asic)), std::move(program));
-            started += count * requests.packets;
+            started += count * requests.packets * requests.repeats;
             if (requests.halve_second_request_packets && count > 1) {
                 started += requests.packets;
             }
@@ -548,7 +683,7 @@ public:
 
     // Snapshot of the fused increments for all senders into `region` since clear_rx.
     uint32_t arrivals(uint32_t region) const {
-        const RxInfo& rx = my_rx.front();
+        const RxInfo& rx = my_rx.at(receiver);
         std::vector<uint32_t> got;
         tt::tt_metal::detail::ReadFromDeviceL1(device_of.at(rx.asic), kRxCore, counter_addr(rx, region), 4, got);
         return got.at(0);
@@ -556,7 +691,7 @@ public:
 
     // Whole packets of `batch` from each of the peer's chips in its slot of `region` (Requests).
     uint32_t landed(uint32_t batch, uint32_t region = 0) const {
-        const RxInfo& rx = my_rx.front();
+        const RxInfo& rx = my_rx.at(receiver);
         const uint32_t first_word = region * (kSenderBytes / 4);
         uint32_t n = 0;
         for (size_t slot = 0; slot < peer_rx.size(); ++slot) {
@@ -580,7 +715,7 @@ public:
 
     // Zeroes `regions` regions (Requests) and their counters. Throws when they do not fit the core's L1.
     void clear_rx(uint32_t regions = 1) const {
-        const RxInfo& rx = my_rx.front();
+        const RxInfo& rx = my_rx.at(receiver);
         IDevice* dev = device_of.at(rx.asic);
         const uint64_t needed = uint64_t{kSenderBytes} * peer_rx.size() * regions;
         const uint64_t available = dev->l1_size_per_core() - rx.addr;
@@ -1398,6 +1533,591 @@ TEST_F(InterDomainCleanup, WorkerKeepsItsConnection) {
         d.set_routers(cables, RouterCommand::RUN);
         ASSERT_NO_FATAL_FAILURE(expect_cleaned(d, cables));
         EXPECT_EQ(d.arrivals(2), 0u) << "a packet sent in NOTIFY_HOST was delivered";
+    }
+    d.done();
+}
+
+// The healthy domain drops what the failed domain sends, in these tests over a cable whose packets the healthy domain
+// forwards at least once.
+class InterDomainSourceDrop : public InterDomainCleanup {
+protected:
+    // 2.6 GB of packets: over 50 ms at any rate a cable reaches (400 Gb/s), for a call that takes a few, and under
+    // kFinishDeadline down to 90 MB/s. The cases check that the stream did outlast the call.
+    static constexpr uint32_t kStreamRepeats = 40000;
+
+    // For a write a router had issued to its own chip before it answered: it can land after a call has returned.
+    static constexpr auto kLanding = std::chrono::milliseconds(1);
+
+    using Routers = std::vector<InterDomainPort>;
+
+    // Pauses routers for as long as it lives. No fatal assertion may run meanwhile: one aborts the process, without
+    // destructors, and leaves them paused.
+    class Parked {
+    public:
+        explicit Parked(Routers routers) : routers_(std::move(routers)) {
+            if (!Domain::command_routers(routers_, RouterCommand::PAUSE)) {
+                Domain::command_routers(routers_, RouterCommand::RUN);
+                throw std::runtime_error("routers did not pause");
+            }
+        }
+        ~Parked() { resume(); }
+        Parked(const Parked&) = delete;
+        Parked& operator=(const Parked&) = delete;
+
+        void resume() {
+            if (!routers_.empty()) {
+                EXPECT_TRUE(Domain::command_routers(routers_, RouterCommand::RUN));
+                routers_.clear();
+            }
+        }
+
+    private:
+        Routers routers_;
+    };
+
+    std::vector<size_t> connected;
+    size_t cable = 0;
+
+    // Connects the links the healthy domain picked, the first of which becomes `cable`. Skips, naming the layout the
+    // case needs, where it picked none.
+    void connect_picked(const std::vector<size_t>& picked, const char* needs) {
+        connected = d.agree_on_links(picked);
+        if (connected.empty()) {
+            GTEST_SKIP() << needs;
+        }
+        cable = connected.front();
+        d.connect_all(connected, d.protocol.begin_attempt());
+        d.clear_rx(4);
+        d.step("connected");
+    }
+
+    // Connects every cable and picks `cable`. Skips where the healthy domain would forward nothing.
+    void connect_forwarded(uint32_t clear_regions) {
+        const auto usable = d.forwarded_cables(d.cables());
+        if (usable.empty()) {
+            GTEST_SKIP() << "needs a cable into a chip of the healthy domain other than its first";
+        }
+        cable = usable.front();
+        connected = d.connect(clear_regions);
+    }
+
+    // The failed domain sends one batch into `region` and its senders finish, so every credit came back. Returns the
+    // packets sent, on both hosts.
+    uint32_t send_batch(uint32_t batch, uint32_t region) {
+        uint32_t sent = 0;
+        if (d.is_failed()) {
+            sent = d.start_senders(cable, batch, true, {.first_region = region, .fused = true});
+            d.wait_for_senders();
+        }
+        const uint32_t peer_sent = d.step(fmt::format("batch-{}", batch), sent);
+        return d.is_failed() ? sent : peer_sent;
+    }
+
+    // Polls until the packets that arrived in regions [0, regions) and those refused since `refused_before` add up to
+    // `sent`: none lost, none counted twice.
+    void expect_all_accounted(uint32_t sent, uint32_t regions, uint32_t refused_before) const {
+        const auto deadline = Clock::now() + kFinishDeadline;
+        uint32_t arrived = 0;
+        uint32_t refused = 0;
+        do {
+            arrived = 0;
+            for (uint32_t region = 0; region < regions; ++region) {
+                arrived += d.arrivals(region);
+            }
+            refused = d.refused() - refused_before;
+        } while (arrived + refused != sent && Clock::now() < deadline);
+        EXPECT_EQ(arrived + refused, sent) << arrived << " arrived, " << refused << " refused";
+    }
+
+    static std::string named(const InterDomainPort& p) {
+        return fmt::format(" {} eth channel {};", p.node, p.eth_chan);
+    }
+
+    // Those of `upstream` a failed call named that run, saw its request (they refused packets since `refused`, their
+    // counts then) and have not answered it: the ones that wait for slots they filled.
+    Routers holding_back(
+        const std::string& error, const Routers& upstream, const std::vector<uint32_t>& refused) const {
+        FabricCommandInterface commands(MetalContext::instance().get_control_plane());
+        Routers out;
+        for (size_t i = 0; i < upstream.size(); ++i) {
+            const auto& router = upstream[i];
+            const auto c = get_inter_domain_control(router);
+            if (error.find(named(router)) != std::string::npos && c.refused_packets != refused[i] &&
+                c.source_drop_ack != c.source_drop_request &&
+                commands.read_router_state(router.node, router.eth_chan) == RouterState::RUNNING) {
+                out.push_back(router);
+            }
+        }
+        return out;
+    }
+
+    // Packets of the failed domain sit in the rings before the healthy domain's paused routers `parked`. One of
+    // `upstream`, the running routers that can have filled those slots, must hold back its answer to a drop: the call
+    // throws and names it. Nothing depends on how fast a packet moves. Then a retry, and in a second pass an end, takes
+    // no answer to that call. On return from the retry every packet is accounted for. Needs regions 0 to 3;
+    // disconnects.
+    void check_held(const Routers& parked, const Routers& upstream) {
+        for (const bool retry : {true, false}) {
+            SCOPED_TRACE(retry ? "retry" : "end");
+            const uint32_t held_region = retry ? 0 : 2;
+            uint32_t refused = 0;
+            std::vector<uint32_t> upstream_refused;
+            ASSERT_EQ(parked.empty(), d.is_failed());
+            Parked pause(parked);
+            if (!d.is_failed()) {
+                refused = d.refused();
+                for (const auto& router : upstream) {
+                    upstream_refused.push_back(get_inter_domain_control(router).refused_packets);
+                }
+            }
+            // more packets than the healthy domain and the sending router have slots, so every ring on the way fills
+            const uint32_t healthy_slots = d.step("parked", d.is_failed() ? 0 : d.slots_of(d.routers()));
+            uint32_t sent = 0;
+            if (d.is_failed()) {
+                const uint32_t repeats = (healthy_slots + d.slots_of({d.ports[cable]})) / kPacketsPerSender + 1;
+                sent =
+                    d.start_senders(cable, 0, true, {.first_region = held_region, .fused = true, .repeats = repeats});
+                EXPECT_FALSE(d.finished_within(kSettle)) << "nothing stalled: the healthy domain held no packet";
+            }
+            const uint32_t expected = d.step("held", sent);
+            if (!d.is_failed()) {
+                const auto error =
+                    error_of([&] { drop_inter_domain_source(*d.mesh, d.peer, std::chrono::seconds(2)); });
+                EXPECT_THAT(error, HasSubstr("not finished within"));
+                for (const auto& router : parked) {
+                    EXPECT_THAT(error, HasSubstr(named(router)));
+                }
+                EXPECT_FALSE(holding_back(error, upstream, upstream_refused).empty())
+                    << "no running router waits for the slots before the paused ones: " << error;
+                EXPECT_EQ(d.arrivals(held_region), 0u);
+            } else {
+                d.wait_for_senders();
+            }
+            d.step("timed-out");
+            if (!d.is_failed()) {
+                if (!retry) {
+                    // the parked routers cannot answer; the others can, as they wait for no packet to stop dropping
+                    const auto error =
+                        error_of([&] { end_inter_domain_source_drop(*d.mesh, d.peer, std::chrono::seconds(2)); });
+                    EXPECT_THAT(error, HasSubstr("not finished within"));
+                    for (const auto& router : upstream) {
+                        EXPECT_THAT(error, Not(HasSubstr(named(router))));
+                    }
+                }
+                pause.resume();
+                if (retry) {
+                    // the senders are done and every router drops, so the sum falls short by any packet still held
+                    drop_inter_domain_source(*d.mesh, d.peer);
+                    const uint32_t refused_by_return = d.refused() - refused;
+                    std::this_thread::sleep_for(kLanding);
+                    EXPECT_EQ(refused_by_return + d.arrivals(held_region), expected);
+                }
+                end_inter_domain_source_drop(*d.mesh, d.peer);
+                const auto deadline = Clock::now() + kFinishDeadline;
+                while (d.arrivals(held_region) + d.refused() - refused != expected && Clock::now() < deadline) {
+                }
+                EXPECT_EQ(d.arrivals(held_region) + d.refused() - refused, expected);
+            }
+            d.step("released");
+            const uint32_t after = send_batch(1, held_region + 1);
+            if (!d.is_failed()) {
+                d.expect_batch(1, held_region + 1, after);
+            }
+            d.step("verified");
+        }
+        d.done(connected);
+    }
+};
+
+TEST_F(InterDomainSourceDrop, DropsUntilEnded) {
+    ASSERT_NO_FATAL_FAILURE(connect_forwarded(3));
+    if (IsSkipped()) {
+        return;
+    }
+    const uint32_t before = send_batch(0, 0);
+    if (!d.is_failed()) {
+        d.expect_batch(0, 0, before);
+        drop_inter_domain_source(*d.mesh, d.peer);
+    }
+    d.step("dropping");
+    const uint32_t refused = d.is_failed() ? 0 : d.refused();
+    const uint32_t dropped = send_batch(1, 1);
+    if (!d.is_failed()) {
+        expect_all_accounted(dropped, 0, refused);
+        EXPECT_EQ(d.arrivals(1), 0u);
+        EXPECT_EQ(d.landed(1, 1), 0u);
+        end_inter_domain_source_drop(*d.mesh, d.peer);
+    }
+    d.step("ended");
+    const uint32_t after = send_batch(2, 2);
+    if (!d.is_failed()) {
+        d.expect_batch(2, 2, after);
+        EXPECT_EQ(d.refused() - refused, dropped) << "a packet was dropped after the drop ended";
+        EXPECT_EQ(d.arrivals(1), 0u) << "a dropped packet was delivered later";
+    }
+    d.step("verified");
+    d.done(connected);
+}
+
+// While the peer streams through the same hops, a drop of a domain that sends nothing returns, again and again, and
+// the stream loses nothing.
+TEST_F(InterDomainSourceDrop, SteadyTrafficFromAnotherDomainNeitherWaitsNorDelays) {
+    ASSERT_NO_FATAL_FAILURE(connect_forwarded(1));
+    if (IsSkipped()) {
+        return;
+    }
+    const uint32_t refused = d.is_failed() ? 0 : d.refused();
+    const uint32_t sent =
+        d.is_failed() ? d.start_senders(cable, 0, true, {.fused = true, .repeats = kStreamRepeats}) : 0;
+    const uint32_t expected = d.step("streaming", sent);
+    if (!d.is_failed()) {
+        uint32_t during = 0;
+        while (d.arrivals(0) < expected && during < 1000) {
+            const uint32_t first = d.arrivals(0);
+            drop_inter_domain_source(*d.mesh, d.unknown_domain(), std::chrono::seconds(5));
+            const uint32_t last = d.arrivals(0);
+            end_inter_domain_source_drop(*d.mesh, d.unknown_domain(), std::chrono::seconds(5));
+            during += first != 0 && last > first && last < expected;
+        }
+        EXPECT_GT(during, 0u) << "no drop ran while packets were arriving";
+        expect_all_accounted(expected, 1, refused);
+        EXPECT_EQ(d.refused(), refused);
+        EXPECT_EQ(d.landed(0), kPacketsPerSender);
+    }
+    d.step("verified");
+    if (d.is_failed()) {
+        d.wait_for_senders();
+    }
+    d.done(connected);
+}
+
+// Nothing arrives after a drop that starts mid-stream has returned, and the senders still finish. With every router
+// dropping, a packet left between two of them is refused by one without an inter-domain link, which from the return on
+// must refuse none.
+TEST_F(InterDomainSourceDrop, StartsMidStream) {
+    ASSERT_NO_FATAL_FAILURE(connect_forwarded(2));
+    if (IsSkipped()) {
+        return;
+    }
+    const uint32_t refused = d.is_failed() ? 0 : d.refused();
+    const uint32_t sent =
+        d.is_failed() ? d.start_senders(cable, 0, true, {.fused = true, .repeats = kStreamRepeats}) : 0;
+    const uint32_t expected = d.step("streaming", sent);
+    uint32_t arrived = 0;
+    uint32_t refused_inside = 0;
+    if (!d.is_failed()) {
+        ASSERT_TRUE(d.control_when(d.ports[cable], [&](const auto&) { return d.arrivals(0) != 0; }));
+        drop_inter_domain_source(*d.mesh, d.peer);
+        refused_inside = d.refused_by(d.inner_routers());
+        std::this_thread::sleep_for(kLanding);
+        arrived = d.arrivals(0);
+        EXPECT_LT(arrived, expected) << "the stream ended before the drop";
+    } else {
+        d.wait_for_senders();
+    }
+    d.step("senders-finished");
+    if (!d.is_failed()) {
+        expect_all_accounted(expected, 1, refused);
+        EXPECT_EQ(d.arrivals(0), arrived) << "a packet was delivered after the drop had returned";
+        EXPECT_EQ(d.refused_by(d.inner_routers()), refused_inside) << "a packet was still between two routers";
+        end_inter_domain_source_drop(*d.mesh, d.peer);
+    }
+    d.step("ended");
+    const uint32_t after = send_batch(1, 1);
+    if (!d.is_failed()) {
+        d.expect_batch(1, 1, after);
+    }
+    d.step("verified");
+    d.done(connected);
+}
+
+TEST_F(InterDomainSourceDrop, WaitsForPacketsHeldInside) {
+    ASSERT_NO_FATAL_FAILURE(connect_forwarded(4));
+    if (IsSkipped()) {
+        return;
+    }
+    check_held(d.is_failed() ? Routers{} : d.inner_routers(d.receiving_node()), {d.ports[cable]});
+}
+
+// The router that holds back its answer has no inter-domain link: it took the held packets off a link of the domain.
+TEST_F(InterDomainSourceDrop, WaitsForPacketsHeldPastTheFirstHop) {
+    std::vector<size_t> picked;
+    Routers upstream;
+    if (!d.is_failed()) {
+        for (size_t i : d.cables()) {
+            const auto path = d.vc2_path(d.ports[i].node, d.receiving_node());
+            if (path.size() > 2) {
+                picked = {i};
+                upstream = d.inner_routers(path[path.size() - 2]);
+                break;
+            }
+        }
+    }
+    ASSERT_NO_FATAL_FAILURE(connect_picked(
+        picked,
+        "needs a healthy domain with a cable two VC2 hops from its first chip, such as a 1x3 or a 2x2 mesh with a "
+        "cable at the far corner"));
+    if (IsSkipped()) {
+        return;
+    }
+    check_held(d.is_failed() ? Routers{} : d.inner_routers(d.receiving_node()), upstream);
+}
+
+// An auxiliary router waits for what it relayed into the ring of the router that owns its plane.
+TEST_F(InterDomainSourceDrop, WaitsForPacketsHeldInTheReceiveRelay) {
+    std::vector<size_t> picked;
+    Routers owners;
+    for (size_t aux = 0; !d.is_failed() && aux < d.ports.size() && picked.empty(); ++aux) {
+        if (d.ports[aux].owns_plane || !d.peer_end(aux)) {
+            continue;
+        }
+        for (size_t i = 0; i < d.ports.size(); ++i) {
+            if (d.ports[i].owns_plane && d.ports[i].node == d.ports[aux].node &&
+                d.ports[i].direction == d.ports[aux].direction && d.peer_end(i)) {
+                picked.push_back(i);
+                owners.push_back(d.ports[i]);
+            }
+        }
+        if (!picked.empty()) {
+            picked.insert(picked.begin(), aux);
+        }
+    }
+    ASSERT_NO_FATAL_FAILURE(connect_picked(
+        picked,
+        "needs a healthy domain of two chips or more with fewer routing planes than cables on one side "
+        "(TT_INTER_DOMAIN_ROUTING_PLANES_<healthy domain>)"));
+    if (IsSkipped()) {
+        return;
+    }
+    check_held(owners, {d.ports[cable]});
+}
+
+// A landing router that scatters waits for the bank on its partner plane too, which takes the odd chips' packets.
+TEST_F(InterDomainSourceDrop, WaitsForPacketsHeldInTheScatterBank) {
+    std::vector<size_t> picked;
+    size_t odd = 0;
+    if (!d.is_failed()) {
+        for (const auto& down : get_inter_domain_ports(*d.mesh)) {
+            if (!down.has_router || down.link_trained) {
+                continue;
+            }
+            // the side's live link on the lowest plane is the first to take a down one as its partner
+            std::optional<size_t> live;
+            for (size_t i = 0; i < d.ports.size(); ++i) {
+                const auto& port = d.ports[i];
+                if (port.owns_plane && port.node == down.node && port.direction == down.direction && d.peer_end(i) &&
+                    (!live || port.plane < d.ports[*live].plane)) {
+                    live = i;
+                }
+            }
+            // RxInfo::chip is what the sender writes to dst_start_chip_id, the number the router scatters by. A landing
+            // that translates to the domain's grid puts it back before that.
+            const auto to = std::ranges::find_if(d.my_rx, [&](const RxInfo& rx) {
+                return (rx.chip & 1u) != 0 && FabricNodeId(MeshId{rx.mesh}, rx.chip) != down.node;
+            });
+            if (live && to != d.my_rx.end()) {
+                picked = {*live};
+                odd = static_cast<size_t>(to - d.my_rx.begin());
+                break;
+            }
+        }
+    }
+    const uint32_t peer_odd = d.step("receiver", static_cast<uint32_t>(odd));
+    d.receiver = d.is_failed() ? peer_odd : odd;
+    ASSERT_NO_FATAL_FAILURE(connect_picked(
+        picked,
+        "needs a healthy domain with a relaying router beside a live one and an odd chip elsewhere "
+        "(TT_METAL_FABRIC_INTER_DOMAIN_DOWN_PLANES)"));
+    if (IsSkipped()) {
+        return;
+    }
+    Routers parked;
+    if (!d.is_failed()) {
+        parked = d.inner_routers(d.vc2_path(d.ports[cable].node, d.receiving_node()).at(1));
+    }
+    check_held(parked, {d.ports[cable]});
+}
+
+// The failed domain stops for good mid-stream: its ports are forced, its packets dropped and drained, the drop ended.
+// Only then does a port take a domain with the same ID, and that one loses nothing.
+TEST_F(InterDomainSourceDrop, ReplacesAFailedDomain) {
+    ASSERT_NO_FATAL_FAILURE(connect_forwarded(2));
+    if (IsSkipped()) {
+        return;
+    }
+    if (d.is_failed()) {
+        d.start_senders(cable, 0, true, {.fused = true, .repeats = kStreamRepeats});
+    } else {
+        ASSERT_TRUE(d.control_when(d.ports[cable], [&](const auto&) { return d.arrivals(0) != 0; }));
+    }
+    d.step("streaming");
+    // packets stay in the rings before the receiving chip's routers while the domain fails and its ports are forced
+    Parked pause(d.is_failed() ? Routers{} : d.inner_routers(d.receiving_node()));
+    if (!d.is_failed()) {
+        std::this_thread::sleep_for(kSettle);
+    }
+    d.step("held");
+    d.hang(connected);
+
+    const uint32_t probe_id = d.protocol.begin_attempt();
+    if (!d.is_failed()) {
+        EXPECT_THAT(error_of([&] { d.cleanup(d.peer, std::chrono::seconds(3)); }), HasSubstr("not confirmed within"));
+        const auto& landing = d.ports[cable];
+        EXPECT_EQ(get_inter_domain_control(landing).state, InterDomainState::DRAIN);
+        EXPECT_THAT(
+            error_of([&] { drop_inter_domain_source(*d.mesh, d.peer, std::chrono::seconds(2)); }),
+            HasSubstr(named(landing)));
+        const auto waiting = get_inter_domain_control(landing);
+        EXPECT_NE(waiting.source_drop_ack, waiting.source_drop_request) << "it answered in DRAIN for a held packet";
+
+        pause.resume();
+        d.post_markers(connected);
+        EXPECT_EQ(keys(d.cleanup(d.peer)), keys(d, connected));
+        drop_inter_domain_source(*d.mesh, d.peer);
+        const uint32_t refused_inside = d.refused_by(d.inner_routers());
+        std::this_thread::sleep_for(kLanding);
+        const uint32_t arrived = d.arrivals(0);
+        const auto was = d.controls();
+        EXPECT_THAT(
+            error_of([&] { d.connect_all({cable}, probe_id, std::chrono::seconds(5)); }),
+            HasSubstr("still drops packets from domain"));
+        expect_unchanged(d, was);
+        end_inter_domain_source_drop(*d.mesh, d.peer);
+        std::this_thread::sleep_for(kSettle);
+        EXPECT_EQ(d.arrivals(0), arrived) << "a packet of the failed domain outlived its drain";
+        EXPECT_EQ(d.refused_by(d.inner_routers()), refused_inside) << "a packet was still between two routers";
+    }
+    d.step("drained");
+    if (d.is_failed()) {
+        d.set_routers(connected, RouterCommand::RUN);
+        ASSERT_NO_FATAL_FAILURE(expect_cleaned(d, connected));
+        d.wait_for_senders();
+    }
+    d.step("failed-domain-clean");
+    if (!d.is_failed()) {
+        // what the failed domain still sent as it resumed was discarded in DRAIN, which takes a new wave
+        std::vector<size_t> moved;
+        std::ranges::copy_if(connected, std::back_inserter(moved), [&](size_t i) {
+            const auto c = get_inter_domain_control(d.ports[i]);
+            return c.drained_packets != c.confirmed_drained_packets;
+        });
+        if (!moved.empty()) {
+            ASSERT_NO_FATAL_FAILURE(expect_cleaned(d, moved));
+        }
+    }
+    d.step("both-clean");
+
+    d.connect_all(connected, d.protocol.begin_attempt());
+    d.step("reconnected");
+    const uint32_t refused = d.is_failed() ? 0 : d.refused();
+    const uint32_t after = send_batch(1, 1);
+    if (!d.is_failed()) {
+        d.expect_batch(1, 1, after);
+        EXPECT_EQ(d.refused(), refused);
+    }
+    d.step("verified");
+    d.done(connected);
+}
+
+// Two cables carry two source domains into the healthy domain, the second under an ID of its own. Dropping the first
+// takes nothing from the second.
+TEST_F(InterDomainSourceDrop, SparesAnotherDomain) {
+    const auto usable = d.forwarded_cables(d.cables());
+    if (usable.size() < 2) {
+        GTEST_SKIP() << "needs two cables into chips of the healthy domain other than its first";
+    }
+    const std::vector<size_t> pair(usable.begin(), usable.begin() + 2);
+    const uint32_t connection_id = d.protocol.begin_attempt();
+    const uint32_t other = d.unknown_domain();
+    d.connect_all({pair[0]}, connection_id);
+    auto md = d.peer_end(pair[1])->md;
+    md.domain_id = d.is_failed() ? d.peer : other;
+    connect_inter_domain(d.ports[pair[1]], d.is_failed() ? other : d.id, md, connection_id);
+    d.clear_rx(2);
+    d.step("connected");
+
+    if (!d.is_failed()) {
+        drop_inter_domain_source(*d.mesh, d.peer);
+    }
+    d.step("dropping");
+    uint32_t sent = 0;
+    if (d.is_failed()) {
+        for (uint32_t region = 0; region < 2; ++region) {
+            sent = d.start_senders(pair[region], region, true, {.first_region = region, .fused = true});
+            d.wait_for_senders();
+        }
+    }
+    const uint32_t each = d.step("sent", sent);
+    if (!d.is_failed()) {
+        d.expect_batch(1, 1, each);
+        EXPECT_EQ(d.arrivals(0), 0u);
+        EXPECT_THAT(error_of([&] { drop_inter_domain_source(*d.mesh, other); }), HasSubstr("end that drop first"));
+        end_inter_domain_source_drop(*d.mesh, d.peer);
+    }
+    d.step("verified");
+    d.done(pair);
+}
+
+// An end that one router did not finish leaves it dropping, and a port that did finish refuses the ID on its account.
+TEST_F(InterDomainSourceDrop, ConnectRefusesWhileAnotherRouterDrops) {
+    if (d.healthy_chips() < 2) {
+        GTEST_SKIP() << "needs a healthy domain of two chips or more, for a router without an inter-domain link";
+    }
+    const auto cables = d.cables();
+    ASSERT_FALSE(cables.empty());
+    const uint32_t connection_id = d.protocol.begin_attempt();
+    if (!d.is_failed()) {
+        const Routers parked{d.inner_routers().at(0)};
+        Parked pause(parked);
+        EXPECT_THAT(
+            error_of([&] { drop_inter_domain_source(*d.mesh, d.peer, std::chrono::seconds(1)); }),
+            HasSubstr(named(parked[0])));
+        EXPECT_THAT(
+            error_of([&] { end_inter_domain_source_drop(*d.mesh, d.peer, std::chrono::seconds(1)); }),
+            HasSubstr(named(parked[0])));
+        const auto was = d.controls();
+        for (const auto& c : was) {
+            EXPECT_FALSE(inter_domain_source_drop_open(c.source_drop_request, c.source_drop_ack));
+        }
+        EXPECT_THAT(
+            error_of([&] { d.connect_all({cables[0]}, connection_id, std::chrono::seconds(1)); }),
+            HasSubstr(fmt::format(
+                "{} eth channel {} still drops packets from domain {}", parked[0].node, parked[0].eth_chan, d.peer)));
+        expect_unchanged(d, was);
+        pause.resume();
+        end_inter_domain_source_drop(*d.mesh, d.peer);
+    }
+    d.step("ended");
+    d.connect_all({cables[0]}, connection_id);
+    d.step("connected");
+    d.done({cables[0]});
+}
+
+TEST_F(InterDomainSourceDrop, RefusedCallsChangeNothing) {
+    const auto was = d.controls();
+    const auto submesh =
+        d.mesh->create_submesh(distributed::MeshShape(ttsl::SmallVector<uint32_t>(d.mesh->shape().dims(), 1)));
+    EXPECT_THAT(
+        error_of([&] { drop_inter_domain_source(*submesh, d.peer); }),
+        HasSubstr("needs a root mesh device, not a submesh"));
+    EXPECT_THAT(
+        error_of([&] { drop_inter_domain_source(*d.mesh, d.peer, std::chrono::milliseconds(0)); }),
+        HasSubstr("timeout 0 ms"));
+    expect_unchanged(d, was);
+
+    // idle routers in DRAIN answer, and each call has a number of its own
+    drop_inter_domain_source(*d.mesh, d.peer);
+    const auto first = d.controls();
+    drop_inter_domain_source(*d.mesh, d.peer);
+    const auto second = d.controls();
+    end_inter_domain_source_drop(*d.mesh, d.peer);
+    end_inter_domain_source_drop(*d.mesh, d.peer);
+    for (size_t i = 0; i < d.ports.size(); ++i) {
+        EXPECT_NE(first[i].source_drop_ack, second[i].source_drop_ack);
+        EXPECT_EQ(second[i].source_drop_ack, second[i].source_drop_request);
+        const auto ended = get_inter_domain_control(d.ports[i]);
+        EXPECT_FALSE(inter_domain_source_drop_open(ended.source_drop_request, ended.source_drop_ack));
+        EXPECT_EQ(ended.state, InterDomainState::DRAIN);
     }
     d.done();
 }
