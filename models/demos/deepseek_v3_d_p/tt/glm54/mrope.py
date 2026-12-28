@@ -14,7 +14,7 @@ from dataclasses import dataclass
 import torch
 
 import ttnn
-from models.demos.common.prefill.chunk_layout import chunk_start_rows, rotated_chunk_positions
+from models.demos.common.prefill.chunk_layout import chunk_start_rows
 from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup, cos_sin_from_angles
 
 
@@ -91,8 +91,15 @@ def chunk_tables(
     axes: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """BF16 cos/sin for a validated chunk, in the block-cyclic token input's chip order."""
-    physical = torch.tensor(rotated_chunk_positions(start, sp, chunk_size // sp)).flatten()
-    angles = positions.coordinates(physical).index_select(1, axes).float() * inv_freq
+    local = chunk_size // sp
+    rows = torch.tensor(chunk_start_rows(start, sp, local)).unsqueeze(1) + torch.arange(local)
+    physical = (rows // local * chunk_size + torch.arange(sp).unsqueeze(1) * local + rows % local).flatten()
+    ids = positions.coordinates(physical)
+    # Text rows have one position on every axis. Only grid rows need a position per rotary pair.
+    angles = torch.outer(ids[:, 0].float(), inv_freq)
+    if positions.grids:
+        grid = (ids != ids[:, :1]).any(dim=1)
+        angles[grid] = ids[grid].index_select(1, axes).float() * inv_freq
     cos, sin = cos_sin_from_angles(angles)
     return cos.bfloat16(), sin.bfloat16()
 
