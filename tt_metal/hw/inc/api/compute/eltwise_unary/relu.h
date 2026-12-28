@@ -10,8 +10,12 @@
 #include "llk_math_eltwise_unary_sfpu_macros.h"
 #endif
 #ifndef ARCH_QUASAR
-// Every TRISC: the out-of-place leaky_relu_tile signature names llk::sfpu::PaddingAgnostic.
+// Every TRISC: the out-of-place leaky_relu_tile signature names PaddingAgnostic and TensorShape.
+#include "sfpu/padding.h"
+#include "tensor_shape.h"
+#ifdef TRISC_MATH
 #include "sfpu/macro/prelu.h"
+#endif
 #endif
 
 namespace ckernel {
