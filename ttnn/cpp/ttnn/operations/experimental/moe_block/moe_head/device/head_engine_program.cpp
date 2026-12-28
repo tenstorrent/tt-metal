@@ -534,8 +534,6 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
         {names::kXStepsCached, x_steps},
         {names::kGateUpPasses, sizing.gate_up_passes},
         {names::kSharedInputPasses, shared_input_passes},
-        {names::kSharedInputStepBytes,
-         shared_input_passes > 1 && !retain_x ? sizing.shared_input_step_bytes(model.row_blocks) : 0},
         {names::kRowChunks, sizing.row_chunks},
         {names::kMaxColumnPairs, sizing.max_column_pairs},
         {names::kFamily0Columns, sizing.family0_size},

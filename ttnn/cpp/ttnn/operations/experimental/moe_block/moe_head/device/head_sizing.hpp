@@ -308,7 +308,6 @@ struct SharedExpertSizing {
         return (args.nongated ? w_packed_tiles : int64_t(hidden_tiles) * 3 * shared_expert_tiles) * w_tile_bytes;
     }
     int64_t at(const std::string& region_name) const;  // offsets[region_name]
-    int64_t shared_input_step_bytes(uint32_t row_blocks) const;
     bool in_family0(uint32_t column) const;
     bool in_family1(uint32_t column) const;
     // (x slots column owns a row chunk: its family 0 ones, all of them)
