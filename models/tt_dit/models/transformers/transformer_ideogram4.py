@@ -11,10 +11,11 @@ import ttnn
 from ...layers.embeddings import Embedding
 from ...layers.linear import ColParallelLinear, Linear
 from ...layers.module import Module, ModuleList
-from ...layers.normalization import DistributedRMSNorm, LayerNorm, RMSNorm
+from ...layers.normalization import DistributedLayerNorm, DistributedRMSNorm, LayerNorm, RMSNorm
 from ...parallel.config import DiTParallelConfig
 from ...parallel.manager import CCLManager
 from ...reference.ideogram4.constants import QWEN3_VL_ACTIVATION_LAYERS
+from ...utils import tensor
 from ...utils.mochi import get_rot_transformation_mat
 from ...utils.padding import pad_weight_tensor
 from ...utils.substate import pop_substate
@@ -106,10 +107,16 @@ class Ideogram4TransformerBlock(Module):
         ccl_manager: CCLManager | None = None,
         parallel_config: DiTParallelConfig | None = None,
         padding_config=None,
+        row_capacity: int | None = None,
     ) -> None:
+        """`row_capacity` is the maximum number of sequence rows per device (a multiple of 32). If set,
+        the norms, gathers, head split and merge, and ring attention take the row count at run time,
+        so one program and one set of buffers serve all sequence lengths up to it. If None, programs
+        and buffers are created per sequence length."""
         super().__init__()
 
         assert hidden_size % num_heads == 0
+        self.row_capacity = row_capacity
         self.hidden_size = hidden_size
         self.intermediate_size = intermediate_size
         self.num_heads = num_heads
@@ -154,6 +161,7 @@ class Ideogram4TransformerBlock(Module):
             mesh_device=mesh_device,
             mesh_axis=self.tp_axis,
             ccl_manager=ccl_manager,
+            row_independent_matmul_config=row_capacity is not None,
         )
         self.o = ColParallelLinear(
             padded_inner_dim,
@@ -162,6 +170,7 @@ class Ideogram4TransformerBlock(Module):
             mesh_device=mesh_device,
             mesh_axis=self.tp_axis,
             ccl_manager=ccl_manager,
+            row_independent_matmul_config=row_capacity is not None,
         )
 
         # QK-RMSNorm over head_dim (reference norm_q / norm_k = Ideogram4RMSNorm, eps=1e-5).
@@ -178,6 +187,7 @@ class Ideogram4TransformerBlock(Module):
             mesh_axis=self.tp_axis,
             mesh_device=mesh_device,
             ccl_manager=ccl_manager,
+            row_capacity=row_capacity,
         )
         self.norm_q = DistributedRMSNorm(**_qk_norm_kwargs)
         self.norm_k = DistributedRMSNorm(**_qk_norm_kwargs)
@@ -196,6 +206,7 @@ class Ideogram4TransformerBlock(Module):
                 mesh_axis=self.tp_axis,
                 mesh_device=mesh_device,
                 ccl_manager=ccl_manager,
+                row_capacity=row_capacity,
             )
 
         self.attention_norm1 = _block_norm()
@@ -216,6 +227,7 @@ class Ideogram4TransformerBlock(Module):
             mesh_device=mesh_device,
             mesh_axis=self.tp_axis,
             ccl_manager=ccl_manager,
+            row_independent_matmul_config=row_capacity is not None,
         )
         self.ff2 = ColParallelLinear(
             intermediate_size,
@@ -224,6 +236,7 @@ class Ideogram4TransformerBlock(Module):
             mesh_device=mesh_device,
             mesh_axis=self.tp_axis,
             ccl_manager=ccl_manager,
+            row_independent_matmul_config=row_capacity is not None,
         )
 
         # --- AdaLN: project adaln_input -> 4 * hidden_size (with bias) ---
@@ -440,6 +453,12 @@ class Ideogram4TransformerBlock(Module):
         """
         if self.tp_factor <= 1:
             return t
+        if self.row_capacity is not None:
+            # Not the persistent-buffer gather: it returns its buffer as the output, so it would need a
+            # buffer pair per row count.
+            return self.ccl_manager.all_gather(
+                t, dim=2, mesh_axis=self.tp_axis, use_hyperparams=True, hyperparam_rows=self.row_capacity
+            )
         return self.ccl_manager.all_gather_persistent_buffer(t, dim=2, mesh_axis=self.tp_axis, use_hyperparams=True)
 
     def _block_norm(self, norm, x: ttnn.Tensor, dynamic_weight: ttnn.Tensor | None = None) -> ttnn.Tensor:
@@ -567,11 +586,15 @@ class Ideogram4TransformerBlock(Module):
             trans_mat=self.rope_trans_mat,
             per_head_norm=True,
         )
+        runtime_rows = self.row_capacity is not None
         v, _, _ = ttnn.experimental.nlp_create_qkv_heads(
-            v_f, num_heads=self.n_local_heads, num_kv_heads=0, transpose_k_heads=False
+            v_f, num_heads=self.n_local_heads, num_kv_heads=0, transpose_k_heads=False, runtime_rows=runtime_rows
         )
 
-        if self.sp_factor > 1 and attn_mask is None:
+        if runtime_rows:
+            assert self.sp_factor > 1 and attn_mask is None, "row_capacity needs SP and no attention mask"
+            out = self._ring_sdpa_dynamic(q, k, v, logical_n=spatial_sequence_length)
+        elif self.sp_factor > 1 and attn_mask is None:
             # Sequence parallel, unmasked (full attention): ring SDPA all-gathers K/V
             # across the SP axis. Empty "joint" => plain self-attention over the full seq.
             empty = self.dummy_joint
@@ -620,12 +643,51 @@ class Ideogram4TransformerBlock(Module):
                 compute_kernel_config=self.sdpa_compute_kernel_config,
             )  # [B, n_local_heads, L/sp, head_dim]
 
-        out = ttnn.transformer.concatenate_heads(out)  # [B, L/sp, n_local_heads * head_dim] (fractured on heads)
+        # [B, L/sp, n_local_heads * head_dim] (fractured on heads)
+        out = ttnn.transformer.concatenate_heads(out, runtime_rows=runtime_rows)
         # o is ColParallel: all-gather the concatenated-heads activation to the full
         # (padded) inner dim, then matmul -> output FRACTURED on hidden, matching the
         # fractured residual. No RowParallel reduce-scatter + separate all-gather.
         out = self._all_gather_hidden(out)  # heads fractured -> replicated padded_inner
         out = self.o(out, compute_kernel_config=self.matmul_compute_kernel_config)  # fractured on hidden
+        return out
+
+    def _ring_sdpa_dynamic(
+        self, q: ttnn.Tensor, k: ttnn.Tensor, v: ttnn.Tensor, *, logical_n: ttnn.Tensor
+    ) -> ttnn.Tensor:
+        """Ring self-attention with the number of rows per device passed at run time.
+
+        With `dynamic_local_n`, the rows per device are not part of the program, so one program and
+        one pair of K/V gather buffers serve all sequence lengths up to `row_capacity` rows per device.
+        `logical_n` is a one-element uint32 device tensor used to mask the padding rows."""
+        capacity = self.row_capacity * self.sp_factor
+        out, _, _ = ttnn.transformer.ring_joint_scaled_dot_product_attention(
+            q,
+            k,
+            v,
+            None,
+            None,
+            None,
+            persistent_output_buffer_k=self.ccl_manager.get_ag_ping_pong_buffer(
+                k.shape, 2, self.sp_axis, dtype=k.dtype, capacity=capacity
+            ),
+            persistent_output_buffer_v=self.ccl_manager.get_ag_ping_pong_buffer(
+                v.shape, 2, self.sp_axis, dtype=v.dtype, capacity=capacity
+            ),
+            joint_strategy="rear",
+            logical_n=logical_n,
+            program_config=self._get_ring_sdpa_program_config(self.row_capacity),
+            compute_kernel_config=self.sdpa_compute_kernel_config,
+            dim=2,
+            multi_device_global_semaphore=self.ccl_manager.get_ag_ping_pong_semaphore(self.sp_axis),
+            num_links=self.ccl_manager.num_links,
+            cluster_axis=self.sp_axis,
+            mesh_device=self.mesh_device,
+            topology=self.ccl_manager.topology,
+            subdevice_id=self.ccl_manager.ccl_sub_device_id,
+            ccl_core_grid_offset=(0, self.sdpa_worker_grid[1]),
+            dynamic_local_n=True,
+        )
         return out
 
 
@@ -648,10 +710,22 @@ class _EmbedScalarMLP(Module):
 class _FinalLayer(Module):
     """Reference Ideogram4FinalLayer: linear(norm_final(x) * (1 + adaln_modulation(silu(c))))."""
 
-    def __init__(self, hidden_size: int, out_channels: int, adaln_dim: int, *, mesh_device: ttnn.MeshDevice) -> None:
+    def __init__(
+        self,
+        hidden_size: int,
+        out_channels: int,
+        adaln_dim: int,
+        *,
+        mesh_device: ttnn.MeshDevice,
+        row_independent: bool = False,
+    ) -> None:
+        """If `row_independent` is set, `linear` uses one matmul config for all row counts. Its row
+        count depends on the sequence length."""
         super().__init__()
         self.norm_final = LayerNorm(hidden_size, norm_eps=1e-6, norm_elementwise_affine=False, mesh_device=mesh_device)
-        self.linear = Linear(hidden_size, out_channels, bias=True, mesh_device=mesh_device)
+        self.linear = Linear(
+            hidden_size, out_channels, bias=True, mesh_device=mesh_device, row_independent_matmul_config=row_independent
+        )
         self.adaln_modulation = Linear(adaln_dim, hidden_size, bias=True, mesh_device=mesh_device)
         # Once-per-forward final projection + scale/shift: keep HiFi4 for safety
         # (cheap, and it is the last layer before the velocity output).
@@ -663,9 +737,11 @@ class _FinalLayer(Module):
             packer_l1_acc=True,
         )
 
-    def forward(self, x: ttnn.Tensor, c: ttnn.Tensor) -> ttnn.Tensor:
+    def forward(self, x: ttnn.Tensor, c: ttnn.Tensor, *, normed: bool = False) -> ttnn.Tensor:
+        """Set `normed` if norm_final has already been applied to `x`."""
         scale = self.adaln_modulation(ttnn.silu(c), compute_kernel_config=self.hifi4_config) + 1.0
-        return self.linear(self.norm_final(x) * scale, compute_kernel_config=self.hifi4_config)
+        x = x if normed else self.norm_final(x)
+        return self.linear(x * scale, compute_kernel_config=self.hifi4_config)
 
 
 class Ideogram4Transformer(Module):
@@ -707,8 +783,17 @@ class Ideogram4Transformer(Module):
         ccl_manager: CCLManager | None = None,
         parallel_config: DiTParallelConfig | None = None,
         padding_config=None,
+        row_capacity: int | None = None,
     ) -> None:
+        """`row_capacity` is the maximum number of sequence rows per device (a multiple of 32). If set,
+        every op whose program or buffers depend on the row count takes the row count at run time, so
+        one set of programs and buffers serves all sequence lengths up to it. The input and
+        conditioning projections and the image-indicator embedding are then split on the TP axis,
+        instead of partitioning their sum over the mesh. If None, programs and buffers are created
+        per sequence length."""
         super().__init__()
+        self.row_capacity = row_capacity
+        self._llm_cond_norm_weight: torch.Tensor | None = None
         self.emb_dim = emb_dim
         self.num_layers = num_layers
         self.in_channels = in_channels
@@ -723,13 +808,23 @@ class Ideogram4Transformer(Module):
         self.tp_factor = parallel_config.tensor_parallel.factor if parallel_config is not None else 1
         self.tp_axis = parallel_config.tensor_parallel.mesh_axis if parallel_config is not None else 0
 
-        # --- input / conditioning embeddings (replicated) ---
-        self.input_proj = Linear(in_channels, emb_dim, bias=True, mesh_device=mesh_device)
+        # --- input / conditioning embeddings (replicated, or TP-split with a row_capacity) ---
+        split = row_capacity is not None and self.tp_factor > 1
+        if split:
+            # Partitioning their sum over the mesh would build a program per sequence length. Split on
+            # the TP axis, they produce the fractured residual directly.
+            tp = {"mesh_axis": self.tp_axis, "ccl_manager": ccl_manager, "row_independent_matmul_config": True}
+            self.input_proj = ColParallelLinear(in_channels, emb_dim, bias=True, mesh_device=mesh_device, **tp)
+            self.llm_cond_proj = ColParallelLinear(llm_features_dim, emb_dim, bias=True, mesh_device=mesh_device, **tp)
+        else:
+            self.input_proj = Linear(in_channels, emb_dim, bias=True, mesh_device=mesh_device)
+            self.llm_cond_proj = Linear(llm_features_dim, emb_dim, bias=True, mesh_device=mesh_device)
         self.llm_cond_norm = RMSNorm(embedding_dim=llm_features_dim, norm_eps=1e-6, bias=False, mesh_device=mesh_device)
-        self.llm_cond_proj = Linear(llm_features_dim, emb_dim, bias=True, mesh_device=mesh_device)
         self.t_embedding = _EmbedScalarMLP(emb_dim, mesh_device=mesh_device)
         self.adaln_proj = Linear(emb_dim, adaln_dim, bias=True, mesh_device=mesh_device)
-        self.embed_image_indicator = Embedding(2, emb_dim, device=mesh_device)
+        self.embed_image_indicator = Embedding(
+            2, emb_dim, device=mesh_device, mesh_axis=self.tp_axis if split else None
+        )
 
         self.layers = ModuleList(
             Ideogram4TransformerBlock(
@@ -742,11 +837,30 @@ class Ideogram4Transformer(Module):
                 ccl_manager=ccl_manager,
                 parallel_config=parallel_config,
                 padding_config=padding_config,
+                row_capacity=row_capacity,
             )
             for _ in range(num_layers)
         )
 
-        self.final_layer = _FinalLayer(emb_dim, in_channels, adaln_dim, mesh_device=mesh_device)
+        self.final_layer = _FinalLayer(
+            emb_dim, in_channels, adaln_dim, mesh_device=mesh_device, row_independent=row_capacity is not None
+        )
+        # With a row_capacity, the final norm runs on the fractured residual before the gather, using
+        # the fused distributed norm, which takes the row count at run time. It has no parameters.
+        self.final_norm_tp = (
+            DistributedLayerNorm(
+                emb_dim,
+                norm_eps=1e-6,
+                norm_elementwise_affine=False,
+                bias=False,
+                mesh_axis=self.tp_axis,
+                mesh_device=mesh_device,
+                ccl_manager=ccl_manager,
+                row_capacity=row_capacity,
+            )
+            if split
+            else None
+        )
 
         # Once-per-forward patchify / conditioning projections: keep HiFi4 for
         # safety (cheap; the block matmuls run HiFi2 — see the block class).
@@ -758,7 +872,19 @@ class Ideogram4Transformer(Module):
             packer_l1_acc=True,
         )
 
+    def llm_cond_norm_host(self, llm_features: torch.Tensor) -> torch.Tensor:
+        """Applies `llm_cond_norm` on the host in float32. Takes [..., llm_features_dim] and returns
+        bfloat16. All-zero rows stay zero, as with the device norm of the masked features."""
+        if self._llm_cond_norm_weight is None:
+            weight = tensor.to_torch(self.llm_cond_norm.weight.data, mesh_axes=[None, None])
+            self._llm_cond_norm_weight = weight.float().reshape(-1)
+        x = llm_features.float()
+        x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.llm_cond_norm.norm_eps)
+        return (x * self._llm_cond_norm_weight).to(torch.bfloat16)
+
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
+        # Drop the host copy of the old norm weight.
+        self._llm_cond_norm_weight = None
         # rotary_emb is a parameter-free buffer module in the reference; drop it (cos/sin
         # are precomputed on host). Everything else maps 1:1 by attribute name.
         for key in list(state):
@@ -797,8 +923,13 @@ class Ideogram4Transformer(Module):
         output_image_mask: ttnn.Tensor,
         attn_mask: ttnn.Tensor | None = None,
         spatial_sequence_length: int | ttnn.Tensor | None = None,
+        llm_features_normed: bool = False,
     ) -> ttnn.Tensor:
         """Velocity prediction.
+
+        Set `llm_features_normed` if `llm_cond_norm_host` has already been applied to `llm_features`.
+        That norm is a per-token RMS norm over 53248 features. As one fused program it does not fit
+        in a core's L1 for every row count, and on the host it costs about as much as the upload.
 
         Host-precomputed device inputs (sharded on sequence for SP, replicated otherwise):
             x: [B, L/sp, in_channels] noise tokens.
@@ -812,20 +943,22 @@ class Ideogram4Transformer(Module):
 
         Returns [B, L/sp, in_channels] velocity (only OUTPUT_IMAGE positions are meaningful).
         """
+        rows = self.row_capacity
         x = self.input_proj(x * output_image_mask, compute_kernel_config=self.hifi4_config) * output_image_mask
 
-        llm = self.llm_cond_norm(llm_features * llm_token_mask)
-        llm = self.llm_cond_proj(llm, compute_kernel_config=self.hifi4_config) * llm_token_mask
+        if not llm_features_normed:
+            llm_features = self.llm_cond_norm(llm_features * llm_token_mask)
+        llm = self.llm_cond_proj(llm_features, compute_kernel_config=self.hifi4_config) * llm_token_mask
 
         h = x + llm
-        h = h + self.embed_image_indicator(image_indicator_index)
+        h = h + self.embed_image_indicator(image_indicator_index, runtime_rows=rows is not None)
 
         adaln_input = ttnn.silu(self.adaln_proj(self.t_embedding(t_sin)))
 
         # Fracture the replicated-hidden residual on the TP axis (local slice, the
         # inverse of all-gather — no cross-device movement) so the block stack runs on
         # [B, L/sp, hidden/tp].
-        if self.tp_factor > 1:
+        if self.tp_factor > 1 and self.final_norm_tp is None:
             h = ttnn.mesh_partition(h, dim=-1, cluster_axis=self.tp_axis)
 
         for layer in self.layers:
@@ -840,6 +973,12 @@ class Ideogram4Transformer(Module):
 
         # Gather the fractured residual back to replicated hidden for the final layer
         # (norm_final / adaln / proj_out all run replicated).
+        if self.final_norm_tp is not None:
+            h = ttnn.squeeze(self.final_norm_tp(ttnn.unsqueeze(h, 0)), 0)
+            h = self.ccl_manager.all_gather(
+                h, dim=2, mesh_axis=self.tp_axis, use_hyperparams=True, hyperparam_rows=rows
+            )
+            return self.final_layer(h, adaln_input, normed=True)
         if self.tp_factor > 1:
             h = self.ccl_manager.all_gather_persistent_buffer(h, dim=2, mesh_axis=self.tp_axis, use_hyperparams=True)
 
