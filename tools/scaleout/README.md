@@ -142,7 +142,7 @@ Generates cluster descriptor YAML file(s) from a Factory System Descriptor (FSD)
 
 ### run_regen_descriptors
 
-Regenerates the FSD and cabling descriptor with unretrainable cables removed. It reads the `unretrainable_channels.yaml` file that `run_cluster_validation` writes when it exhausts its retrain budget and drops every cable that uses one of those channels. The tool writes fixed filenames (`factory_system_descriptor.textproto`, `cabling_descriptor.textproto`, `deployment_descriptor.textproto`) into `--output-dir` without checking for collisions, so write to a separate directory: if `--output-dir` is the directory that holds the input descriptors, they are overwritten.
+Reads `unretrainable_channels.yaml` from `run_cluster_validation` and removes each affected cable from the regenerated FSD. Affected inter-node cables are also removed from the regenerated cabling descriptor. The tool writes fixed filenames (`factory_system_descriptor.textproto`, `cabling_descriptor.textproto`, `deployment_descriptor.textproto`) into `--output-dir` without checking for collisions, so write to a separate directory: an input file with one of those names is overwritten if it is in `--output-dir`.
 
 **Usage:**
 ```bash
