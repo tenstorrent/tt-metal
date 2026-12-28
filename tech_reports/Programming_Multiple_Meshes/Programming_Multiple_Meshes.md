@@ -621,7 +621,10 @@ def run_multiprocess_workload():
     torch_input = torch.randn(1, 1, 1024, 1024, dtype=torch.float32)
     ttnn_input = ttnn.from_torch(
         torch_input, device=device, layout=ttnn.TILE_LAYOUT,
-        mesh_mapper=ttnn.ShardTensor2dMesh(device, dims=(2, 3), mesh_shape=mesh_shape),
+        mesh_mapper=ttnn.create_mesh_mapper(
+            device,
+            ttnn.MeshMapperConfig([ttnn.PlacementShard(2), ttnn.PlacementShard(3)], ttnn.MeshShape(*mesh_shape)),
+        ),
     )
 
     def torch_op_chain(tensor):
@@ -640,7 +643,9 @@ def run_multiprocess_workload():
 
         torch_tensor = ttnn.to_torch(
             ttnn.from_device(ttnn.exp(upstream_input)),
-            mesh_composer=ttnn.ConcatMesh2dToTensor(device, mesh_shape=mesh_shape, dims=(2, 3)),
+            mesh_composer=ttnn.create_mesh_composer(
+                device, ttnn.MeshComposerConfig([2, 3], ttnn.MeshShape(*mesh_shape))
+            ),
         )
         if torch.allclose(torch_tensor, torch_op_chain(torch_input)):
             print("Test passed: Output tensor matches expected tensor")
