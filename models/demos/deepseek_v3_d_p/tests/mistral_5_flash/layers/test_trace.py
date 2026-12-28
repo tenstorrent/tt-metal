@@ -240,6 +240,9 @@ def _trace_schedule(width, before):
         # shares a dispatch replay with three lanes spanning the switch.
         *(([1] * min(4, (before - p) // CHUNK), p, CHUNK) for p in range(0, before, 4 * CHUNK)),
         ([0, 1, 1, 1], {0: 0, 1: before}, CHUNK),
+        # One live lane must reuse the dispatch program on a rotated restart.
+        ([1], before + 3 * CHUNK, 32),
+        ([1], before + 3 * CHUNK + 32, 1),
     ):
         yield slots, start, tail, 4
 
@@ -296,7 +299,7 @@ def trace_replay(mesh, request, width, check):
 
             ttnn.copy(message(eager), eager_record)
             ttnn.copy(message(chunks), record)
-            if isinstance(start, int) and start >= 4 * CHUNK:
+            if isinstance(start, int) and 4 * CHUNK <= start < before:
                 # Replay both histories to the dispatch boundary. Compare the mixed-depth forward below.
                 rt.prefill_forward(tokens_in(), state, eager, metadata_msg=eager_record)
                 rt.prefill_forward(tokens_in(), state, chunks, metadata_msg=record)

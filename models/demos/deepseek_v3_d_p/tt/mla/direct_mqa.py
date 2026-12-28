@@ -208,20 +208,13 @@ class TtDirectMQA(SparseKvTransport):
             raise ValueError("Device-addressed DSA requires a chunk-aligned start")
         return self._forward(x, cache, slot, start, end, metadata, compact=self._full_layer_dispatches(start, metadata))
 
-    def warm_eager_transport(self, cache):
+    def warm_eager_transport(self, x, cache):
         """Warm rotated writes and the scalar K/V plan on the already populated first stripe."""
-        x = ttnn.zeros(
-            (1, 1, self.local_rows, self.hidden_size // self.tp_factor),
-            device=self.mesh,
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-        )
         # Use the first stripe for dispatch without borrowing a long slot.
         out = self._forward(
             x, cache, 0, CHUNK_START_ALIGN, self.active_seq_len - 1, None, compact=self._dispatch is not None
         )
         ttnn.deallocate(out)
-        ttnn.deallocate(x)
 
     def _forward(self, x, cache, slot, start, end, metadata, *, compact):
         # Every layer selects its own keys. A previous layer's plan cannot be reused.
