@@ -170,8 +170,6 @@ inline void _llk_pack_dest_dvalid_section_done_()
     {
         TT_ZEROACC(ZEROACC_CLR_MODE, EN_32BIT_DEST, 0, ADDR_MOD_0, ckernel::pack::clear_dest_bank_id);
     }
-    // Wait for ZEROACC to complete in the math pipe before releasing Dest dvalid.
-    TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::NOTHING, p_stall::NOTHING, p_stall::MATH);
     TTI_CLEARDVALID(0, 0, 0, 0, p_cleardvalid::PACK, 0);
     if constexpr (DST == DstSync::SyncFull)
     {

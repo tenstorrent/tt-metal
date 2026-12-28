@@ -14,6 +14,28 @@ using namespace ckernel;
 
 
 /**
+ * @brief True when a partial-row reduce unpack can clear its data source banks once at init
+ * instead of issuing per-face UNPACR_NOP clears inside the MOP loop.
+ *
+ * Only enabled for partial-row faces (face_r_dim < 16) on REDUCE_ROW/REDUCE_COL SUM/AVG,
+ * where math never modifies the data source register. Full-row tiles (face_r_dim == 16)
+ * overwrite all rows and never issue ZEROSRC at init, so fused pipelines are never clobbered.
+ */
+template <PoolType POOL_TYPE, ReduceDim REDUCE_DIMENSION>
+constexpr bool _llk_unpack_reduce_can_init_clear_(const TensorShape& tensor_shape)
+{
+    if (tensor_shape.face_r_dim < MAX_FACE_R_DIM)
+    {
+        if constexpr (REDUCE_DIMENSION == ReduceDim::REDUCE_SCALAR)
+        {
+            return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+/**
  * @brief Builds the MOP for unpack reduce operations.
  *
  * For full 4-face tiles (32x32), unpacks the entire tile into one data bank (1 SetDatValid per tile)
@@ -31,27 +53,29 @@ inline void _llk_unpack_reduce_mop_config_(
     const bool clear_data_src)
 {
     constexpr bool swap_operands          = reduce_swaps_operands<POOL_TYPE, REDUCE_DIMENSION>();
-    constexpr std::uint32_t data_unpacker = swap_operands ? p_unpacr::UNP_B : p_unpacr::UNP_A;
+    constexpr std::uint32_t data_unpacker   = swap_operands ? p_unpacr::UNP_B : p_unpacr::UNP_A;
     constexpr std::uint32_t clr_mode      = (POOL_TYPE == PoolType::MAX) ? p_unpacr::UNP_CLRSRC_NEGINF : p_unpacr::UNP_CLRSRC_ZERO;
 
     const std::uint32_t num_faces = tensor_shape.total_num_faces();
     const bool needs_clear        = (tensor_shape.face_r_dim < MAX_FACE_R_DIM || clear_data_src);
-    // Always clear the unpacker's write bank with UNP_STALL_UNP_WR when partial-face padding or 2x clearing is needed,
-    // avoiding any mid-kernel ALL_BANKS clear that could race an in-flight consumer on the other bank.
-    const bool per_face_clear     = needs_clear;
+    const bool per_face_clear     = clear_data_src || (needs_clear && !_llk_unpack_reduce_can_init_clear_<POOL_TYPE, REDUCE_DIMENSION>(tensor_shape));
 
     const auto scaler_fmt = static_cast<DataFormat>((ckernel::trisc::bd_table_word0_shadow[buf_desc_id_1] & BUFFER_DESCRIPTOR_TABLE_REG0_TILE_FORMAT_MASK) >> BUFFER_DESCRIPTOR_TABLE_REG0_TILE_FORMAT_SHAMT);
     const bool scaler_is_float = (scaler_fmt == DataFormat::Float16_b || scaler_fmt == DataFormat::Float16 || scaler_fmt == DataFormat::Float32);
-    if (num_faces == NUM_FACES && tensor_shape.face_r_dim == MAX_FACE_R_DIM && !clear_data_src)
+    const bool full_tile_2x = (REDUCE_DIMENSION == ReduceDim::REDUCE_COL) && (POOL_TYPE != PoolType::MAX) && clear_data_src;
+    if (num_faces == NUM_FACES && tensor_shape.face_r_dim == MAX_FACE_R_DIM && (!clear_data_src || full_tile_2x))
     {
         // Full 32x32 tile: single tile-bank unpack (1 data dvalid + 1 scaler dvalid per tile).
+        // For MxFp4_2x REDUCE_COL, UNPACR0_TILE_INC folds f0+f2 into rows 0..15 (lo/hi) and f1+f3 into rows 16..31 (lo/hi),
+        // and UNPACR1_TILE_INC populates both lo and hi halves of SrcB row 0 with the scaler (zero UNP_CLRSRC needed).
         // For non-swapped float ops (COL/SCALAR/ROW-MAX), GAPOOL/GMPOOL reads scaler row 0 only: UNPACR1_ROW cuts 16x scaler L1 traffic.
         const std::uint32_t unpack_data_tile = swap_operands ? TT_OP_UNPACR1_TILE_INC(0, 1 /*Src Tile Idx*/, buf_desc_id_0, 1 /*Set Dvalid*/)
                                                              : TT_OP_UNPACR0_TILE_INC(0, 1 /*Src Tile Idx*/, buf_desc_id_0, 1 /*Set Dvalid*/);
         const std::uint32_t unpack_scaler    = swap_operands
                                                    ? TT_OP_UNPACR0_FACE_INC(0, 0, 0, 0, buf_desc_id_1, 1 /*Set Dvalid*/)
-                                                   : (scaler_is_float ? TT_OP_UNPACR1_ROW(0, 0, 0, 0, 0, 0, buf_desc_id_1, 1 /*Set Dvalid*/)
-                                                                      : TT_OP_UNPACR1_FACE_INC(0, 0, 0, 0, buf_desc_id_1, 1 /*Set Dvalid*/));
+                                                   : (full_tile_2x ? TT_OP_UNPACR1_TILE_INC(0, 0 /*Src Tile Idx*/, buf_desc_id_1, 1 /*Set Dvalid*/)
+                                                                   : (scaler_is_float ? TT_OP_UNPACR1_ROW(0, 0, 0, 0, 0, 0, buf_desc_id_1, 1 /*Set Dvalid*/)
+                                                                                      : TT_OP_UNPACR1_FACE_INC(0, 0, 0, 0, buf_desc_id_1, 1 /*Set Dvalid*/)));
         ckernel_template temp(num_tiles, 1u, swap_operands ? unpack_data_tile : unpack_scaler, swap_operands ? unpack_scaler : unpack_data_tile);
         temp.program_bank0_sw_cntl(instrn_buffer);
         return;
@@ -67,8 +91,11 @@ inline void _llk_unpack_reduce_mop_config_(
                                          : TT_OP_UNPACR0_FACE_INC(0, 1 /*Src Face Idx*/, 0, 0, buf_desc_id_0, 1 /*Set Dvalid*/);
         unpack_data_face_last = swap_operands ? TT_OP_UNPACR1_FACE_INC(0, 1 /*Src Face Idx*/, 0, 1 /*Src Tile Offset Idx*/, buf_desc_id_0, 1 /*Set Dvalid*/)
                                               : TT_OP_UNPACR0_FACE_INC(0, 1 /*Src Face Idx*/, 0, 1 /*Src Tile Offset Idx*/, buf_desc_id_0, 1 /*Set Dvalid*/);
-        unpack_scaler         = swap_operands ? TT_OP_UNPACR0_FACE_INC(0, 0, 0, 0, buf_desc_id_1, 1 /*Set Dvalid*/)
-                                              : TT_OP_UNPACR1_FACE_INC(0, 0, 0, 0, buf_desc_id_1, 1 /*Set Dvalid*/);
+        unpack_scaler         = swap_operands
+                                    ? (clear_data_src ? TT_OP_UNPACR0_TILE_INC(0, 0, buf_desc_id_1, 1 /*Set Dvalid*/)
+                                                      : TT_OP_UNPACR0_FACE_INC(0, 0, 0, 0, buf_desc_id_1, 1 /*Set Dvalid*/))
+                                    : (clear_data_src ? TT_OP_UNPACR1_TILE_INC(0, 0, buf_desc_id_1, 1 /*Set Dvalid*/)
+                                                      : TT_OP_UNPACR1_FACE_INC(0, 0, 0, 0, buf_desc_id_1, 1 /*Set Dvalid*/));
     }
     else
     {
@@ -137,8 +164,27 @@ inline void _llk_unpack_reduce_init_(
     TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_FACE_ROW_SEL, p_unpacr::UNP_A, 0);
     TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_FACE_ROW_SEL, p_unpacr::UNP_B, 0);
 
-
-
+    if (tensor_shape.face_r_dim < MAX_FACE_R_DIM && !clear_data_src)
+    {
+        // Partial-row non-2x tiles only overwrite rows 0..face_r_dim-1; clear both SrcA/SrcB banks once on TRISC0
+        // at init so rows outside face_r_dim hold clean padding and no stale 2x-format tags remain before TILE_LOOP.
+        if constexpr (POOL_TYPE == PoolType::MAX)
+        {
+            const auto data_fmt = static_cast<DataFormat>(
+                (ckernel::trisc::bd_table_word0_shadow[buf_desc_id_0] & BUFFER_DESCRIPTOR_TABLE_REG0_TILE_FORMAT_MASK) >>
+                BUFFER_DESCRIPTOR_TABLE_REG0_TILE_FORMAT_SHAMT);
+            const std::uint32_t is_int   = (data_fmt == DataFormat::Int8 || data_fmt == DataFormat::UInt8 ||
+                                            data_fmt == DataFormat::Int16 || data_fmt == DataFormat::UInt16 ||
+                                            data_fmt == DataFormat::Int32) ? 1u : 0u;
+            const std::uint32_t exp_8bit = (data_fmt == DataFormat::Float16) ? 0u : 1u;
+            TTI_ZEROSRC(0, 0, 0, 0, 0, p_zerosrc::ALL_BANKS, p_zerosrc::CLR_B);
+            TT_ZEROSRC(0 /*whole*/, is_int, exp_8bit, 1 /*-inf*/, 0, p_zerosrc::ALL_BANKS, p_zerosrc::CLR_A);
+        }
+        else
+        {
+            TTI_ZEROSRC(0, 0, 0, 0, 0, p_zerosrc::ALL_BANKS, p_zerosrc::CLR_AB);
+        }
+    }
 
     _llk_unpack_reduce_mop_config_<POOL_TYPE, REDUCE_DIMENSION>(buf_desc_id_0, buf_desc_id_1, tensor_shape, num_tiles, clear_data_src);
 }

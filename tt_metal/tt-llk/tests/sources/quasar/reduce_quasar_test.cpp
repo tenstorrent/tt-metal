@@ -38,7 +38,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
     const ckernel::TensorShape tensor_shape_A = TENSOR_SHAPE_FROM_PARAMS(params);
     const bool data_is_2x                     = (static_cast<DataFormat>(formats.unpack_A_dst) == DataFormat::MxFp4_2x_A || static_cast<DataFormat>(formats.unpack_A_dst) == DataFormat::MxFp4_2x_B);
-    const bool single_bank_data               = (tensor_shape_A.total_num_faces() == NUM_FACES && tensor_shape_A.face_r_dim == MAX_FACE_R_DIM && !data_is_2x);
+    const bool single_bank_data               = (tensor_shape_A.total_num_faces() == NUM_FACES && tensor_shape_A.face_r_dim == MAX_FACE_R_DIM && (!data_is_2x || (REDUCE_DIM == ReduceDim::REDUCE_COL && POOL_TYPE != PoolType::MAX)));
     {
         START_PERF_MEASURE("INIT")
         set_up_fpu_to_pack_dest_dvalid_chain<dest_dvalid_client::UNPACK>();
@@ -119,12 +119,15 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
     const ckernel::TensorShape tensor_shape_A = TENSOR_SHAPE_FROM_PARAMS(params);
     const bool data_is_2x                     = (static_cast<DataFormat>(formats.unpack_A_dst) == DataFormat::MxFp4_2x_A || static_cast<DataFormat>(formats.unpack_A_dst) == DataFormat::MxFp4_2x_B);
-    const bool single_bank_data               = (tensor_shape_A.total_num_faces() == NUM_FACES && tensor_shape_A.face_r_dim == MAX_FACE_R_DIM && !data_is_2x);
+    const bool single_bank_data               = (tensor_shape_A.total_num_faces() == NUM_FACES && tensor_shape_A.face_r_dim == MAX_FACE_R_DIM && (!data_is_2x || (REDUCE_DIM == ReduceDim::REDUCE_COL && POOL_TYPE != PoolType::MAX)));
     constexpr std::uint32_t max_tiles_dest    = is_fp32_dest_acc_en ? 4 : 8;
     const std::uint32_t tiles_per_section     = IS_REDUCE_TO_ONE ? TILE_CNT : max_tiles_dest;
-    // Reduce accumulates into Dest, so ZEROACC must run on pack side after STALLWAIT(PACK) via _llk_pack_dest_dvalid_section_done_
-    // rather than on math side with inline ClrDatValid (ZEROACC at INSTISSUE does not stall on dest-dvalid).
-    const bool inline_pack_clr_dvalid = false;
+    const std::uint32_t output_tile_cnt  = IS_REDUCE_TO_ONE ? 1 : TILE_CNT;
+    const std::uint32_t pack_block_tiles = std::min(output_tile_cnt, max_tiles_dest);
+    // For SyncHalf full-block sections, PACK clears dest-dvalid inline on the final PACR0_TILE_INC
+    // (avoiding the ~50-cycle pack pipeline drain of STALLWAIT(PACK)), and MATH gates its per-bank
+    // ZEROACC behind a 1-cycle dest-dvalid-checked FPU probe + STALLWAIT(STALL_MATH, MATH).
+    const bool inline_pack_clr_dvalid = (dest_sync == DstSync::SyncHalf) && (output_tile_cnt % pack_block_tiles == 0);
     const bool auto_inc_dest = !IS_REDUCE_TO_ONE;
 
     if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 || PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
@@ -132,10 +135,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         set_up_fpu_to_pack_dest_dvalid_chain<dest_dvalid_client::FPU>();
         if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
         {
-            if (!inline_pack_clr_dvalid)
-            {
-                TTI_ZEROACC(p_zeroacc::CLR_ALL, is_fp32_dest_acc_en, 0, ADDR_MOD_0, 0);
-            }
+            TTI_ZEROACC(p_zeroacc::CLR_ALL, is_fp32_dest_acc_en, 0, ADDR_MOD_0, 0);
         }
     }
     {
@@ -178,21 +178,30 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else
         {
-            std::uint32_t math_clear_bank_id = 0u;
+            std::uint32_t math_section_idx = 0u;
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
             {
                 for (std::uint32_t block_start = 0; block_start < TILE_CNT; block_start += tiles_per_section)
                 {
                     const std::uint32_t block_tiles = std::min(TILE_CNT - block_start, tiles_per_section);
+                    TTI_SETRWC(0, 0, 0, p_setrwc::SET_D);
                     if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                     {
-                        if (inline_pack_clr_dvalid)
+                        if (inline_pack_clr_dvalid && math_section_idx >= 2u)
                         {
-                            TT_ZEROACC(p_zeroacc::CLR_HALF, is_fp32_dest_acc_en, 0, ADDR_MOD_0, math_clear_bank_id);
-                            math_clear_bank_id ^= 1u;
+                            if constexpr (REDUCE_DIM == ReduceDim::REDUCE_ROW && POOL_TYPE != PoolType::MAX)
+                            {
+                                TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_7, 0);
+                            }
+                            else
+                            {
+                                tti_pool_instr_func<POOL_TYPE, p_gpool::CLR_NONE, p_gpool::DIM_16X16, ADDR_MOD_7, p_gpool::INDEX_DIS, 0>();
+                            }
+                            TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::NOTHING, p_stall::NOTHING, p_stall::MATH);
+                            TT_ZEROACC(p_zeroacc::CLR_HALF, is_fp32_dest_acc_en, 0, ADDR_MOD_7, math_section_idx & 1u);
                         }
                     }
-                    TTI_SETRWC(0, 0, 0, p_setrwc::SET_D);
+                    ++math_section_idx;
                     for (std::uint32_t block_tile = 0; block_tile < block_tiles; ++block_tile)
                     {
                         _llk_math_reduce_<POOL_TYPE, REDUCE_DIM, true /*SKIP_DST_ADDR*/>(0, tensor_shape_A);
@@ -239,10 +248,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
     constexpr std::uint32_t max_tiles_dest      = is_fp32_dest_acc_en ? 4 : 8;
     const std::uint32_t output_tile_cnt         = IS_REDUCE_TO_ONE ? 1 : TILE_CNT;
     const std::uint32_t pack_block_tiles        = std::min(output_tile_cnt, max_tiles_dest);
-    // Reduce accumulates into Dest, so ZEROACC must run on pack side after STALLWAIT(PACK) via _llk_pack_dest_dvalid_section_done_
-    // rather than on math side with inline ClrDatValid (ZEROACC at INSTISSUE does not stall on dest-dvalid).
-    const bool inline_pack_clr_dvalid = false;
-    const bool multi_tile_pack = (output_tile_cnt % pack_block_tiles == 0);
+    const bool multi_tile_pack        = (output_tile_cnt % pack_block_tiles == 0);
+    const bool inline_pack_clr_dvalid = (PERF_RUN_TYPE == PerfRunType::L1_TO_L1) && (dest_sync == DstSync::SyncHalf) && multi_tile_pack;
 
     if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
     {
