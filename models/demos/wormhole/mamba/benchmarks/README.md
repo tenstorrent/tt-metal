@@ -15,7 +15,7 @@ pip install -e .
 
 ## CPU
 
-Running against the CPU reference model (`MambaDecode`)
+From the tt-metal repository root, run the evaluation against the CPU reference model (`MambaDecode`):
 
 ```sh
 python models/demos/wormhole/mamba/benchmarks/lm_harness_eval.py --tasks hellaswag \
