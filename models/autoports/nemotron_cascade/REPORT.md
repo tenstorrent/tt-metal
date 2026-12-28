@@ -1,4 +1,4 @@
-Current item — isolate the upstream sources of carry drift across the first 19 layers | 2026-12-28T08:20:39Z | Next — complete state and position comparisons | B1 32768 DRAM 63.42%
+Current item — compare inherited inputs and discrete expert choices over the full prefix | 2026-12-28T08:28:21Z | Next — QB2 interventions at layers 14–18 | B1 32768 DRAM 63.42%
 
 ## Release gates
 
@@ -1023,3 +1023,18 @@ python "$M/job.py" --rev 8862ef3a92d --timeout 1600 --idle 390 -- python -u -m "
 ```
 
 * Full-history attribution estimate .08 h design and .58 h QB2. Run up to layer 18 from the original tokens with a required exact check at every recurrent layer. Substitute the full CPU outputs of 0, 4, 5 and 11 as independent inputs and recompute all subsequent state up to 18. The one-million-token attention pair took ~211 s on the physical sweep. Eight such single layers, 5 passes of up to 17 non-attention layers and five sets of host transfers at the prior experiment's pace suggest 1,300–2,100 s for the control and four cuts. Quantify whether most of the error enters the path by layer 5 or between 5 and 12.
+
+#### Discrete routing on the final 1,024 tokens
+
+133760849ab, .020 h design and .432 h execution. Run `python -m "$R.max_choice" "$W" "$D" "$P" "$Y" "$B" --threads 4`. Keep the earlier 6b99aafd2d2 KV and recurrent states, recompute all final rows in FP32, and vary only the choice of six experts. For the selected layers, when the set differs, use the teacher's IDs and recompute the normalized weights on the perturbed row. Route changes count positions times layers on which the set differed before any repair at that layer. Repairing earlier layers changes the inputs to later ones. The third column counts distinct affected rows out of 351.
+
+| Teacher sets used | Changed sets on scored rows | Affected rows | Top-1 matches | Mean KL | p95 KL | Worst bucket p95 | Rows above .020 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| None | 1003 | 248 | 341 | .0100506 | .0517571 | .0562072 | 41 |
+| Before 19 | 751 | 237 | 337 | .0074773 | .0299340 | .0368001 | 29 |
+| From 19 onward | 436 | 209 | 344 | .0016103 | .0025065 | .0039906 | 2 |
+| All | 282 | 191 | 347 | .0002573 | .0013577 | .0014341 | 0 |
+
+The natural arm reproduced the original suffix study. Its first scored set changes appear at layer 13 (six), then 11 at 15, 15 at 17, 28 at 20 and 98 at 49. Scoring the captured device residuals with the FP32 gate gave six at 13, 11 at 15, 15 at 17, 30 at 20 and 94 at 49. That last comparison measures the effect of inherited input error, without reading the device's discrete decisions. Restoring later choices in FP32 had a much larger effect than restoring early choices alone. This identifies a source of high KL, but requires the teacher's unseen activations and cannot be deployed. None of the substitutions are included in the acceptance measurements.
+
+* Storage estimate .01 h, actual .006 h including planning and verification. To keep the 38 GiB reference reserve, compressed 18 prequalification `attn-*.pt` diagnostics under 20261227-051834-bb7772f6831, 20261227-034023-8df9c01ca0f and 20261227-050328-bb7772f6831. The .zst files round-tripped through a bytewise comparison against the originals, then reclaimed 17.844 GiB. Restore with `zstd -dk` if needed. No change to the qualification or active studies.
