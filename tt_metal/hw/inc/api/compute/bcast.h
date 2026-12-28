@@ -466,9 +466,21 @@ ALWI void mul_bcast_cols_init(
     UNPACK((llk_unpack_AB_init<BroadcastType::COL>(icb0, icb1)));
 }
 
+// clang-format off
 /**
  * Performs a switch-from-another-op tile hw reconfiguration step needed for mul_bcast_rows to be executed correctly.
+ *
+ * acc_to_dest only has an effect on Quasar, where it makes every following *mul_tiles_bcast_rows* accumulate into its
+ * destination tile rather than overwrite it: DST[idst] += A * row 0 of B. WH/BH ignore it: their multiply always
+ * accumulates into DST.
+ *
+ * | Argument    | Description                                                                    | Type     | Valid Range | Required |
+ * |-------------|--------------------------------------------------------------------------------|----------|-------------|----------|
+ * | icb0        | CB whose tile is unpacked into SrcA (operand A)                                | uint32_t | 0 to 31     | True     |
+ * | icb1        | CB whose tile is unpacked into SrcB (operand B, row 0 broadcast)               | uint32_t | 0 to 31     | True     |
+ * | acc_to_dest | Quasar only: if true, operation = A * B + dst_tile_idx of mul_tiles_bcast_rows | bool     | 0,1         | False    |
  */
+// clang-format on
 ALWI void mul_bcast_rows_init(
     uint32_t icb0, uint32_t icb1, bool acc_to_dest = false, uint32_t call_line = __builtin_LINE()) {
     state_configure(icb0, icb1, call_line);

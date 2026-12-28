@@ -31,6 +31,7 @@ void kernel_main() {
 
     constexpr auto Wt = get_arg(args::Wt);
     constexpr auto Ht = get_arg(args::Ht);  // How many rows (tiles) in n_heads dimension
+#ifndef ARCH_QUASAR
     constexpr auto bulk_block_input = [](auto dfb_id) {
         return ckl::input(
             dfb_id,
@@ -50,14 +51,17 @@ void kernel_main() {
     constexpr auto bulk_output = [](auto dfb_id) {
         return ckl::output(dfb_id, ckl::ReservePolicy::None, ckl::PushPolicy::AtEnd, ckl::DataFormatReconfig::Disabled);
     };
+#endif
 
     DataflowBuffer in_dfb_obj(dfb::input);
     DataflowBuffer cos_dfb_obj(dfb::cos);
     DataflowBuffer sin_dfb_obj(dfb::sin);
     DataflowBuffer trans_mat_dfb_obj(dfb::trans_mat);
     DataflowBuffer rotated_in_interm_dfb_obj(dfb::rotated_interm);
+#ifndef ARCH_QUASAR
     DataflowBuffer cos_interm_dfb_obj(dfb::cos_interm);
     DataflowBuffer sin_interm_dfb_obj(dfb::sin_interm);
+#endif
     DataflowBuffer out_dfb_obj(dfb::out);
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(dfb::input, dfb::trans_mat, dfb::out);
@@ -88,6 +92,10 @@ void kernel_main() {
 #endif
     sin_dfb_obj.push_back(Wt);
     cos_dfb_obj.push_back(Wt);
+#ifdef ARCH_QUASAR
+    sin_dfb_obj.wait_front(Wt);
+    cos_dfb_obj.wait_front(Wt);
+#endif
 
     for (uint32_t ht = 0; ht < Ht; ht++) {  // Over n_heads_t dimension
         rotated_in_interm_dfb_obj.reserve_back(Wt);
@@ -132,7 +140,7 @@ void kernel_main() {
         for (uint32_t j = 0; j < Wt; ++j) {
             mul_tiles_bcast_rows(dfb::input, dfb::cos, j, j, j);
         }
-        mul_bcast_rows_init(dfb::rotated_interm, dfb::sin, /*acc_to_dest=*/true);
+        mul_bcast_rows_init(dfb::rotated_interm, dfb::sin, true /*acc_to_dest*/);
         for (uint32_t j = 0; j < Wt; ++j) {
             mul_tiles_bcast_rows(dfb::rotated_interm, dfb::sin, j, j, j);
         }

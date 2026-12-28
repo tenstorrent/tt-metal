@@ -4,7 +4,6 @@
 
 #include "rotary_embedding_llama_multi_core_program_factory.hpp"
 #include "rotary_embedding_llama_metal2_common.hpp"
-#include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/utils/work_split.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
@@ -107,12 +106,13 @@ ttnn::device_operation::ProgramArtifacts RotaryEmbeddingLlamaMultiCore::create_p
 
     // The reader writes each batch's cos/sin rows contiguously from the write pointer with no wrap check, so the
     // buffer must be a whole number of those per-batch blocks; only rotary_seq_len_t rows are read per batch.
+    // Two blocks let the reader run a batch ahead; on Quasar a core with a single batch gets one block.
+    const bool is_quasar = device->arch() == tt::ARCH::QUASAR;
+    const uint32_t num_cos_sin_blocks = is_quasar && batch_per_core == 1 ? 1 : 2;
     uint32_t num_cos_sin_tiles =
-        2 * head_dim_t * std::max<uint32_t>(1, std::min(num_sin_cos_rows_per_core, rotary_seq_len_t));
+        num_cos_sin_blocks * head_dim_t * std::max<uint32_t>(1, std::min(num_sin_cos_rows_per_core, rotary_seq_len_t));
 
-    // Quasar keeps cos/sin resident for long sequences (below), so its input ring covers only the rotated rows.
-    uint32_t input_cb_num_tiles =
-        device->arch() == tt::ARCH::QUASAR ? num_cos_sin_tiles : num_sin_cos_rows_per_core * num_input_tiles;
+    uint32_t input_cb_num_tiles = num_sin_cos_rows_per_core * num_input_tiles;
 
     // Reload implementation is used if sequence length is larger than some heuristic threshold where
     // the buffer size will be too large or if sin/cos are not broadcasted across heads.
@@ -120,9 +120,8 @@ ttnn::device_operation::ProgramArtifacts RotaryEmbeddingLlamaMultiCore::create_p
     constexpr uint32_t kQuasarMaxResidentCosSinBytes = 512 * 1024;
     const bool use_reload_impl =
         freq_per_head ||
-        (device->arch() == tt::ARCH::QUASAR
-             ? num_cos_sin_tiles * (cos_single_tile_size + sin_single_tile_size) > kQuasarMaxResidentCosSinBytes
-             : num_rows_per_core > 8);
+        (is_quasar ? num_cos_sin_tiles * (cos_single_tile_size + sin_single_tile_size) > kQuasarMaxResidentCosSinBytes
+                   : num_rows_per_core > 8);
     if (use_reload_impl) {
         // Only size CBs to double buffer head_dim_t tiles for all inputs
         input_cb_num_tiles = num_input_tiles;
@@ -130,19 +129,21 @@ ttnn::device_operation::ProgramArtifacts RotaryEmbeddingLlamaMultiCore::create_p
     }
 
     // Quasar: rows move in blocks of up to get_dest_reg_count tiles, a block row per kQuasarRowsPerCorePerBlockRow
-    // rows. The DM ring wraps only at its exact end: one batch per core and an input ring of whole blocks.
+    // rows. The DM ring wraps only at its exact end: one batch per core, and input / output rings of two whole blocks.
     constexpr uint32_t kQuasarRowsPerCorePerBlockRow = 16;
-    uint32_t rows_per_block = 1;
-    if (device->arch() == tt::ARCH::QUASAR && !use_reload_impl && batch_per_core == 1) {
+    constexpr uint32_t kMinRowsPerBlock = 1;
+    uint32_t rows_per_block = kMinRowsPerBlock;
+    if (is_quasar && !use_reload_impl && batch_per_core == 1) {
         // The Quasar compute below always runs half-sync DST (no double_buffer_dest override).
         auto half_sync_config = operation_attributes.compute_kernel_config;
         half_sync_config.dst_full_sync_en = false;
         rows_per_block = std::clamp(
             num_rows_per_core / kQuasarRowsPerCorePerBlockRow,
-            1u,
-            std::max(1u, ttnn::get_dest_reg_count(half_sync_config) / head_dim_t));
-        input_cb_num_tiles =
-            tt::round_up(std::max(input_cb_num_tiles, rows_per_block * num_input_tiles), rows_per_block * head_dim_t);
+            kMinRowsPerBlock,
+            std::max(kMinRowsPerBlock, ttnn::get_dest_reg_count(half_sync_config) / head_dim_t));
+    }
+    if (is_quasar) {
+        input_cb_num_tiles = rows_per_block * num_input_tiles;
     }
     const uint32_t out_cb_num_tiles = rows_per_block * num_output_tiles;
 
@@ -218,7 +219,7 @@ ttnn::device_operation::ProgramArtifacts RotaryEmbeddingLlamaMultiCore::create_p
     // ------------------------------------------------------------------
     ComputeHardwareConfig compute_hw_config =
         ComputeHardwareConfig{.fpu_math_fidelity = math_fidelity, .enable_32_bit_dest = fp32_dest_acc_en};
-    if (device->arch() == tt::ARCH::QUASAR) {
+    if (is_quasar) {
         // Quasar sets the same common fields (gen2_hardware_configs.md shape 4).
         // TODO(#52269): Quasar unpack_modes are copied from TT-1.x.x and not yet optimized for Quasar.
         compute_hw_config = ComputeHardwareConfig{
@@ -228,7 +229,7 @@ ttnn::device_operation::ProgramArtifacts RotaryEmbeddingLlamaMultiCore::create_p
     }
 
     KernelSpec::CompilerOptions::Defines reload_define{{"RELOAD_IMPL", use_reload_impl ? "1" : "0"}};
-    if (device->arch() == tt::ARCH::QUASAR) {
+    if (is_quasar) {
         reload_define.insert({"ROWS_PER_BLOCK", std::to_string(rows_per_block)});
     }
 
@@ -295,35 +296,26 @@ ttnn::device_operation::ProgramArtifacts RotaryEmbeddingLlamaMultiCore::create_p
                  .dfb_spec_name = TRANS_MAT_DFB,
                  .accessor_name = "trans_mat",
                  .endpoint_type = DFBEndpointType::CONSUMER},
-             DFBBinding{.dfb_spec_name = OUT_DFB, .accessor_name = "out", .endpoint_type = DFBEndpointType::PRODUCER},
-             // Intermediate CBs: compute is the sole toucher → self-loop (PRODUCER + CONSUMER).
-             DFBBinding{
-                 .dfb_spec_name = ROTATED_INTERM_DFB,
-                 .accessor_name = "rotated_interm",
-                 .endpoint_type = DFBEndpointType::PRODUCER},
-             DFBBinding{
-                 .dfb_spec_name = ROTATED_INTERM_DFB,
-                 .accessor_name = "rotated_interm",
-                 .endpoint_type = DFBEndpointType::CONSUMER},
-             DFBBinding{
-                 .dfb_spec_name = COS_INTERM_DFB,
-                 .accessor_name = "cos_interm",
-                 .endpoint_type = DFBEndpointType::PRODUCER},
-             DFBBinding{
-                 .dfb_spec_name = COS_INTERM_DFB,
-                 .accessor_name = "cos_interm",
-                 .endpoint_type = DFBEndpointType::CONSUMER},
-             DFBBinding{
-                 .dfb_spec_name = SIN_INTERM_DFB,
-                 .accessor_name = "sin_interm",
-                 .endpoint_type = DFBEndpointType::PRODUCER},
-             DFBBinding{
-                 .dfb_spec_name = SIN_INTERM_DFB,
-                 .accessor_name = "sin_interm",
-                 .endpoint_type = DFBEndpointType::CONSUMER}},
+             DFBBinding{.dfb_spec_name = OUT_DFB, .accessor_name = "out", .endpoint_type = DFBEndpointType::PRODUCER}},
         .compile_time_args = {{"Wt", head_dim_t}, {"rotary_Ht", rotary_seq_len_t}},
         .runtime_arg_schema = {.runtime_arg_names = kPrefillComputeArgNames},
         .hw_config = compute_hw_config};
+
+    // Intermediate CBs: compute is the sole toucher → self-loop (PRODUCER + CONSUMER). Quasar computes in DST.
+    Group<DataflowBufferSpec> dataflow_buffers{input_dfb, cos_dfb, sin_dfb, trans_mat_dfb};
+    if (!is_quasar) {
+        for (const auto& [dfb, name] :
+             {std::pair{rotated_interm_dfb, "rotated_interm"},
+              std::pair{cos_interm_dfb, "cos_interm"},
+              std::pair{sin_interm_dfb, "sin_interm"}}) {
+            dataflow_buffers.push_back(dfb);
+            for (auto endpoint : {DFBEndpointType::PRODUCER, DFBEndpointType::CONSUMER}) {
+                compute_spec.dfb_bindings.push_back(
+                    DFBBinding{.dfb_spec_name = dfb.unique_id, .accessor_name = name, .endpoint_type = endpoint});
+            }
+        }
+    }
+    dataflow_buffers.push_back(out_dfb);
 
     // ------------------------------------------------------------------
     // Per-node runtime args (batch×seq parallelization; idle cores zero-filled exactly as legacy).
@@ -394,8 +386,7 @@ ttnn::device_operation::ProgramArtifacts RotaryEmbeddingLlamaMultiCore::create_p
     ProgramSpec spec{
         .name = "rotary_embedding_llama_multi_core",
         .kernels = {reader_spec, writer_spec, compute_spec},
-        .dataflow_buffers =
-            {input_dfb, cos_dfb, sin_dfb, trans_mat_dfb, rotated_interm_dfb, cos_interm_dfb, sin_interm_dfb, out_dfb},
+        .dataflow_buffers = dataflow_buffers,
         .scratchpads = {zero_scratchpad},
         .tensor_parameters = {input_param, cos_param, sin_param, trans_mat_param, output_param},
         .work_units = {WorkUnitSpec{.name = "main", .kernels = {READER, WRITER, COMPUTE}, .target_nodes = all_cores}}};

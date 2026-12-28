@@ -149,18 +149,23 @@ ttnn::device_operation::ProgramArtifacts RotaryEmbeddingLlamaMultiCoreSharded::c
             DFBBinding{.dfb_spec_name = dfb, .accessor_name = name, .endpoint_type = DFBEndpointType::PRODUCER},
             DFBBinding{.dfb_spec_name = dfb, .accessor_name = name, .endpoint_type = DFBEndpointType::CONSUMER}};
     };
+    std::vector<std::pair<DataflowBufferSpec, std::string>> dfbs = {
+        {input_dfb, "input"},
+        {cos_dfb, "cos"},
+        {sin_dfb, "sin"},
+        {trans_mat_dfb, "trans_mat"},
+        {rotated_interm_dfb, "rotated_interm"},
+    };
+    if (device->arch() != tt::ARCH::QUASAR) {  // Quasar sums both products in DST
+        dfbs.emplace_back(cos_interm_dfb, "cos_interm");
+        dfbs.emplace_back(sin_interm_dfb, "sin_interm");
+    }
+    dfbs.emplace_back(out_dfb, "out");
+    Group<DataflowBufferSpec> dataflow_buffers;
     Group<DFBBinding> compute_bindings;
-    for (const auto& [dfb, name] : {
-             std::pair{INPUT_DFB, std::string{"input"}},
-             std::pair{COS_DFB, std::string{"cos"}},
-             std::pair{SIN_DFB, std::string{"sin"}},
-             std::pair{TRANS_MAT_DFB, std::string{"trans_mat"}},
-             std::pair{ROTATED_INTERM_DFB, std::string{"rotated_interm"}},
-             std::pair{COS_INTERM_DFB, std::string{"cos_interm"}},
-             std::pair{SIN_INTERM_DFB, std::string{"sin_interm"}},
-             std::pair{OUT_DFB, std::string{"out"}},
-         }) {
-        auto pair = self_loop(dfb, name);
+    for (const auto& [dfb, name] : dfbs) {
+        dataflow_buffers.push_back(dfb);
+        auto pair = self_loop(dfb.unique_id, name);
         compute_bindings.push_back(pair[0]);
         compute_bindings.push_back(pair[1]);
     }
@@ -176,8 +181,7 @@ ttnn::device_operation::ProgramArtifacts RotaryEmbeddingLlamaMultiCoreSharded::c
     ProgramSpec spec{
         .name = "rotary_embedding_llama_sharded",
         .kernels = {compute_spec},
-        .dataflow_buffers =
-            {input_dfb, cos_dfb, sin_dfb, trans_mat_dfb, rotated_interm_dfb, cos_interm_dfb, sin_interm_dfb, out_dfb},
+        .dataflow_buffers = dataflow_buffers,
         .tensor_parameters = {input_param, cos_param, sin_param, trans_mat_param, output_param},
         .work_units = {WorkUnitSpec{.name = "main", .kernels = {COMPUTE}, .target_nodes = all_cores}}};
 
