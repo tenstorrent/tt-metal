@@ -80,7 +80,8 @@ sfpi_inline sfpi::vFloat _sfpu_silu_bf16_(sfpi::vFloat x) {
 //      valid (f is tiny).
 //   2. j = round(-|x|/ln2) and
 //      f = -|x| - j * ln2 (Cody-Waite)
-//      The polynomial r = exp(f) is the same as in _sfpu_exp_fp32_accurate_.
+//      _sfpu_exp_fp32_split_ does this reduction and returns r = exp(f). It sets i = j. It is the first half of
+//      _sfpu_exp_fp32_accurate_.
 //   3. tk = r * P where P = 2^(j + 49)
 //      P is built from its exponent field j + 176, which is 0 when j = -176. When |x| > 122, tk = 0.
 //      So -inf gives x * tk = -inf * 0 = NaN and +inf gives denominator d = 1 + t = 1.
@@ -94,18 +95,7 @@ sfpi_inline sfpi::vFloat _sfpu_silu_fp32_(sfpi::vFloat x) {
     sfpi::vFloat na = sfpi::setsgn(x, 1 /*sgn*/);  // -|x|
     sfpi::vFloat nc = sfpi::max(na, SILU_FP32_CLAMP);
     sfpi::vInt i;
-    sfpi::vFloat j = _sfpu_round_to_nearest_int32_(nc * SILU_ONE_LN2, i);
-    sfpi::vFloat f = j * -6.93145752e-1f + nc;
-    f = j * -1.42860677e-6f + f;
-
-    // r = exp(f) on [-ln2/2, ln2/2], the polynomial of _sfpu_exp_fp32_accurate_.
-    sfpi::vFloat r = 1.37805939e-3f;
-    r = r * f + 8.37312452e-3f;
-    r = r * f + 4.16695364e-2f;
-    r = r * f + 1.66664720e-1f;
-    r = r * f + 4.99999851e-1f;
-    r = r * f + 1.0f;
-    r = r * f + 1.0f;
+    sfpi::vFloat r = _sfpu_exp_fp32_split_(nc, i);
 
     sfpi::vFloat one = 1.0f;
     sfpi::vFloat p = sfpi::setexp(one, i + (SILU_FP32_SHIFT + 127));
