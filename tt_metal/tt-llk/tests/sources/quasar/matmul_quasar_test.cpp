@@ -131,6 +131,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 static_assert(!MATMUL_TILE_MODE || (!ENABLE_DIRECT_INDEXING && !ENABLE_2X_FORMAT), "MATMUL_TILE_MODE runs the standard MOP only");
 
 // One K step into the rt_dim x ct_dim block of output tiles, Dest index r * ct_dim + c.
+template <bool SET_DEST_BASE = true>
 inline void matmul_kt_step(const std::uint32_t ct_dim, const std::uint32_t rt_dim)
 {
     if constexpr (MATMUL_TILE_MODE)
@@ -145,7 +146,7 @@ inline void matmul_kt_step(const std::uint32_t ct_dim, const std::uint32_t rt_di
     }
     else
     {
-        _llk_math_matmul_block_(ct_dim, rt_dim);
+        _llk_math_matmul_block_<SET_DEST_BASE>(ct_dim, rt_dim);
     }
 }
 
@@ -213,9 +214,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
         {
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR * REPEAT_BLOCKS * dest_blocks; loop++)
             {
+                _llk_math_matmul_set_dest_base_();
                 for (std::uint32_t i = 0; i < KT_DIM; i++)
                 {
-                    matmul_kt_step(CT_DIM, rt_block);
+                    matmul_kt_step<false /*SET_DEST_BASE*/>(CT_DIM, rt_block);
                 }
             }
         }
@@ -225,9 +227,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR * REPEAT_BLOCKS * dest_blocks; loop++)
             {
                 _llk_math_wait_for_dest_available_();
+                _llk_math_matmul_set_dest_base_();
                 for (std::uint32_t i = 0; i < KT_DIM; i++)
                 {
-                    matmul_kt_step(CT_DIM, rt_block);
+                    matmul_kt_step<false /*SET_DEST_BASE*/>(CT_DIM, rt_block);
                 }
                 _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
             }

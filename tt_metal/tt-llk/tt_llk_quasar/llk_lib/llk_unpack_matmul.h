@@ -269,6 +269,11 @@ inline void _llk_unpack_matmul_init_(
     cfg_rmw(THCON_UNPACKER0_REG0_TRANSPOSE_RMW, TRANSPOSE_EN);
     cfg_rmw(THCON_UNPACKER1_REG0_TRANSPOSE_RMW, 0);
 
+    // Zero the unpacker Dest tile counters once. No matmul MOP advances them across launches
+    // (full-tile MOPs use a zero Dest increment; tiny-tile replays re-zero them).
+    TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_A, 0);
+    TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_B, 0);
+
     if (src_b_shape.total_num_faces() == NUM_FACES && src_a_shape.total_num_faces() == NUM_FACES)
     {
         _llk_unpack_matmul_mop_config_<TRANSPOSE_EN>(buf_desc_id_0, buf_desc_id_1, ct_dim, rt_dim, kt_dim);
@@ -295,6 +300,8 @@ inline void _llk_unpack_matmul_init_(
  * @param src_b_shape: Input 0/SrcB tile shape. Default is a full 32x32 tile.
  * @param src_a_shape: Input 1/SrcA tile shape. Default is a full 32x32 tile.
  * @note Call @ref _llk_unpack_matmul_init_ with matching template args before this function.
+ * @note This function does not reset the UNP_A/UNP_B Dest counters. Re-run @ref _llk_unpack_matmul_init_ after any
+ * other unpack op that moves them.
  */
 inline void _llk_unpack_matmul_(
     const std::uint8_t ct_dim,
@@ -305,11 +312,11 @@ inline void _llk_unpack_matmul_(
     const TensorShape src_b_shape = DEFAULT_TENSOR_SHAPE,
     const TensorShape src_a_shape = DEFAULT_TENSOR_SHAPE)
 {
-    // Reset Dest counters for Unpacker to 0
-    TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_A, 0);
-    TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_B, 0);
+    // No Dest tile counter reset here. Full-tile MOPs record no SET_DST_TILE_FACE_ROW_IDX and use zero Dest
+    // increments, so they rely on the one-time zeroing in _llk_unpack_matmul_init_. Only the tiny-tile replays
+    // (_llk_unpack_matmul_load_tile_replay_) reset the counters on every launch.
 
-    const bool reuse_a                   = ct_dim >= rt_dim;
+    const bool reuse_a                  = ct_dim >= rt_dim;
     const std::uint32_t t_dim            = reuse_a ? rt_dim : ct_dim;
     const std::uint32_t src_b_tile_scale = _llk_unpack_matmul_src_tile_scale_(src_b_shape);
     const std::uint32_t src_a_tile_scale = _llk_unpack_matmul_src_tile_scale_(src_a_shape);

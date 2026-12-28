@@ -101,9 +101,38 @@ inline void llk_math_matmul_tile(const std::uint32_t dst_index) {
  * Dest index is always assumed to start at 0 for this operation
  *
  */
+/**
+ * @brief Programs the Math Dest base offset register once before a sequence of
+ * @ref llk_math_matmul_block<false> K-steps accumulating into the same output block.
+ */
+inline void llk_math_matmul_set_dest_base() { _llk_math_matmul_set_dest_base_(); }
+
+template <bool set_dest_base = true>
 inline void llk_math_matmul_block(const std::uint32_t ct_dim, const std::uint32_t rt_dim) {
     LLK_ASSERT(
         (ct_dim * rt_dim <= get_dest_max_tiles<DST_SYNC_MODE, DST_ACCUM_MODE>()),
         "llk_math_matmul_block: ct_dim * rt_dim exceeds dest capacity");
-    _llk_math_matmul_block_(ct_dim, rt_dim);
+    _llk_math_matmul_block_<set_dest_base>(ct_dim, rt_dim);
+}
+
+/**
+ * @brief Runs k_steps consecutive block matmul steps into the same output Dest block,
+ * programming the Math Dest base once before the K-loop and reusing it across all steps.
+ *
+ * @param ct_dim: number of tiles in the column dimension for a matrix multiply
+ * @param rt_dim: number of tiles in the row dimension for a matrix multiply
+ * @param k_steps: number of inner-dimension steps to accumulate
+ */
+inline void llk_math_matmul_block_k(
+    const std::uint32_t ct_dim, const std::uint32_t rt_dim, const std::uint32_t k_steps) {
+    LLK_ASSERT(
+        (ct_dim * rt_dim <= get_dest_max_tiles<DST_SYNC_MODE, DST_ACCUM_MODE>()),
+        "llk_math_matmul_block_k: ct_dim * rt_dim exceeds dest capacity");
+    if (k_steps == 0) {
+        return;
+    }
+    _llk_math_matmul_set_dest_base_();
+    for (std::uint32_t k = 0; k < k_steps; k++) {
+        _llk_math_matmul_block_<false /*SET_DEST_BASE*/>(ct_dim, rt_dim);
+    }
 }
