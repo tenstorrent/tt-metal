@@ -73,6 +73,7 @@ inline void write_scratch_sec0(const std::uint32_t value)
     sync::wait::stall<sync::StallTarget::Config, sync::StallCondition::ScalarIdle>();
     cfg::write<cfg::Access::TensixCfgUnit, cfg::Scratch::val, cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(
         hal::gpr<p_gpr_unpack::TMP0>());
+    ckernel::unpacker::matmul_scratch_mode = ckernel::unpacker::MatmulScratchMode::None;
 }
 
 // Add SCRATCH_SEC0_val to the L1 base address of the active unpack context. CFGSHIFTMASK's target is

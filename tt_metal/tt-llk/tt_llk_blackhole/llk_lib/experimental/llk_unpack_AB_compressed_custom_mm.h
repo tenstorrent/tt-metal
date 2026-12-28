@@ -135,6 +135,8 @@ inline void _llk_unpack_AB_compressed_custom_mm_init_(const std::uint32_t unpB_f
     hcfg::write<hcfg::Access::MMIO, hcfg::Scratch::val, hcfg::Sec::S0>(68);
     hcfg::write<hcfg::Access::MMIO, hcfg::Scratch::val, hcfg::Sec::S1>(36);
     hcfg::write<hcfg::Access::MMIO, hcfg::Scratch::val, hcfg::Sec::S2>(20);
+    ckernel::unpacker::matmul_scratch_mode = ckernel::unpacker::MatmulScratchMode::None;
+    ckernel::unpacker::unpA_in_data_format = 0xffu;
     hal::scalar::set<hal::scalar::Access::MMIO>(hal::gpr<p_gpr_unpack::PERF_UNPACK_NUM_TILES_3>(), 0x10 | static_cast<std::uint32_t>(DataFormat::Bfp8_b));
     hal::scalar::set<hal::scalar::Access::MMIO>(hal::gpr<p_gpr_unpack::PERF_UNPACK_NUM_TILES_2>(), 0x10 | static_cast<std::uint32_t>(DataFormat::Bfp4_b));
     hal::scalar::set<hal::scalar::Access::MMIO>(hal::gpr<p_gpr_unpack::PERF_UNPACK_NUM_TILES_1>(), 0x10 | static_cast<std::uint32_t>(DataFormat::Bfp2_b));

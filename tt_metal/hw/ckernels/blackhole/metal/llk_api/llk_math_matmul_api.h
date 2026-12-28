@@ -18,7 +18,7 @@
 // already takes no operand, so it is reused directly by the id-free API.
 // ROW_MOP: see _llk_math_matmul_init_.
 template <MathFidelity math_fidelity, int THROTTLE_LEVEL = 0, bool ROW_MOP = false>
-inline void llk_math_matmul_init_impl(
+__attribute__((always_inline)) inline void llk_math_matmul_init_impl(
     const ckernel::TensorShape in0_tensor_shape,
     const ckernel::TensorShape in1_tensor_shape,
     const std::uint32_t transpose,
@@ -32,7 +32,7 @@ inline void llk_math_matmul_init_impl(
 // Builds exact shapes from the tile dims (1/2/4/8/16/32 rows, 16/32 cols); the LLK derives the same tile dims
 // and partial_face (in0 face_r_dim < FACE_R_DIM) back from them.
 template <MathFidelity math_fidelity, int THROTTLE_LEVEL = 0, bool ROW_MOP = false>
-inline void llk_math_matmul_init_impl(
+__attribute__((always_inline)) inline void llk_math_matmul_init_impl(
     const std::uint32_t in0_tile_r_dim,
     const std::uint32_t in0_tile_c_dim,
     const std::uint32_t in1_tile_r_dim,
@@ -82,7 +82,7 @@ template <
     int THROTTLE_LEVEL = 0,
     bool ROW_MOP = false,
     std::uint32_t num_faces = 4 /*not used*/>
-inline void llk_math_matmul(
+__attribute__((always_inline)) inline void llk_math_matmul(
     const std::uint32_t dst_index,
     const std::uint32_t ct_dim = 1,
     const std::uint32_t rt_dim = 1,
