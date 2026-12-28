@@ -1043,9 +1043,10 @@ bool is_native_L1_sharding(
     bool a_is_sharded = a.memory_config().is_sharded();
     bool b_is_sharded = b->memory_config().is_sharded();
     bool a_not_broadcast = (output_shape == a.logical_shape());
-    // Gates the subtile-broadcast branch below, its only consumer.
-    bool a_native_cb_eligible =
-        a_is_sharded && a_not_broadcast && a_is_l1 && c_is_l1 && c_shard_matches_a && !is_uneven(a);
+    // Gates the subtile-broadcast branch below, its only consumer. The native factory gives every core of the grid a
+    // full shard of work, so a grid with more cores than shards waits forever on the cores that hold none.
+    bool a_native_cb_eligible = a_is_sharded && a_not_broadcast && a_is_l1 && c_is_l1 && c_shard_matches_a &&
+                                !is_uneven(a) && !has_empty_shards(a, c);
 
     // avoid complex case when a and b are both sharded
     if (a_native_cb_eligible && !b_is_sharded) {
