@@ -288,6 +288,7 @@ def test_prefill_pipeline(mesh_device):
     adapter = get_adapter("glm_5_3_wh")
     hf_config = adapter.load_hf_config()
     hf_config.max_seq_len = CACHE_LEN
+    hf_config.mla_row_attention = os.environ.get("GLM53_PREFILL_ROW_ATTENTION", "1" if STAGES == 8 else "0") == "1"
     hf_config.mla_ccl_num_links = LINKS
     for s in stages:
         s.build(adapter, hf_config)

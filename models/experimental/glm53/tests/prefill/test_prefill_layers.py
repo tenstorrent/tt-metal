@@ -89,6 +89,7 @@ def test_prefill_layers(mesh_device, monkeypatch):
     assert len(tokens) == CHUNK
     hf_config = adapter.load_hf_config()
     hf_config.max_seq_len = CACHE_LEN
+    hf_config.mla_row_attention = os.environ.get("GLM53_PREFILL_ROW_ATTENTION", "1" if TP8 else "0") == "1"
     params = PrefillRunParams(
         mesh_shape=MESH,
         sp_axis=SP_AXIS,

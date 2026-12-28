@@ -6,6 +6,7 @@
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
+#include <algorithm>
 #include "nlp_concat_heads_program_factory.hpp"
 #include "nlp_concat_heads_device_operation.hpp"
 #include <tt-metalium/utils/work_split.hpp>
@@ -206,6 +207,10 @@ ttnn::device_operation::ProgramArtifacts NLPConcatHeadsProgramFactory::create_pr
     uint32_t in0_dfb_num_entries = per_tensor_tiles;
     if (!in_sharded) {
         in0_dfb_num_entries *= 2;  // double buffer
+    }
+    if (head_parallel) {
+        // Never more than a core's own heads: two rows of many wide heads do not fit in L1 (64 heads of 256: 2 MB).
+        in0_dfb_num_entries = std::min(in0_dfb_num_entries, num_blocks_per_core_group_1 * block_tiles);
     }
     Group<DataflowBufferSpec> dataflow_buffers;
     dataflow_buffers.push_back(DataflowBufferSpec{

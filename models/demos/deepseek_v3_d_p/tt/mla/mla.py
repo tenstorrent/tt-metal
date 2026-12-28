@@ -222,6 +222,21 @@ class ttMLA:
         return tuple(names)
 
     @staticmethod
+    def uses_row_attention(config, tp_factor: int, has_indexer: bool, is_blackhole: bool) -> bool:
+        """Sparse layers with config.mla_row_attention: from q_b_proj to o_proj, a chip computes every head of its 1/tp of
+        the rows, and one all-to-all takes o_proj's complete output back to 1/tp of the hidden size. That replaces the
+        q_a gather, both heads <-> rows all-to-alls and o_proj's reduce-scatter. q_b_proj, wkv_b2 and o_proj are
+        replicated: for GLM-5.3 at TP=8, 133 MB more DRAM a layer and chip."""
+        return (
+            bool(getattr(config, "mla_row_attention", False))
+            and ttMLA.replicates_wkv_b1(config, tp_factor, has_indexer)
+            and not ttMLA.uses_all_to_all_matmul(config, tp_factor, has_indexer, is_blackhole)
+            and not getattr(config, "mla_use_output_gate", False)
+            and config.q_lora_rank is not None  # (a direct Q has no q_a rows to project)
+            and not has_ssmax(config)
+        )
+
+    @staticmethod
     def merges_qkv_a(config, tp_factor: int, kv_only: bool, has_indexer: bool) -> bool:
         """True when q_a and kv_a run as one merged projection with a TP all-reduce."""
         return (
@@ -945,6 +960,20 @@ class ttMLA:
                 config, self.tp_factor, self._has_indexer, self._is_blackhole
             ),
         )
+        self._row_attention = not kv_only and ttMLA.uses_row_attention(
+            config, self.tp_factor, self._has_indexer, self._is_blackhole
+        )
+        if self._row_attention:
+            # From the TP shards of the cache: the shards end on tiles, so the gathered bfp8 weights are exact.
+            for name, dim in (("q_b_proj", -1), ("wkv_b2", 1), ("o_proj", -2)):
+                shard = weights[name]
+                weights[name] = ttnn.all_gather(
+                    shard,
+                    dim=dim % len(shard.shape),
+                    cluster_axis=tp_axis,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
+                ttnn.deallocate(shard)
         if self._owns_kv:
             self.kv_a_layernorm_weight = weights["kv_a_layernorm"]
             self.kv_a_proj_with_mqa_weight = weights["kv_a_proj_with_mqa"]
@@ -1974,8 +2003,8 @@ class ttMLA:
     def _attention_l1_shapes(self, seq_len_local: int):
         """Per-chip shapes of the sequence-sharded q and of sparse_sdpa's output, each None when it goes to DRAM.
         q in L1: sparse_sdpa reads it one (head, token) row at a time, and from DRAM those reads stall its start (up
-        to K3.1's 160-row case, measured; above _Q_L1_MAX_BYTES (_WORMHOLE) it stays in DRAM). The output goes to L1 when it fits
-        (_SDPA_OUT_L1_MAX_BYTES)."""
+        to K3.1's 160-row case, measured; above _Q_L1_MAX_BYTES (_WORMHOLE) it stays in DRAM). The output goes to
+        L1 when it fits (_SDPA_OUT_L1_MAX_BYTES)."""
         q_limit = self._Q_L1_MAX_BYTES if self._is_blackhole else self._Q_L1_MAX_BYTES_WORMHOLE
         rows = seq_len_local // self.tp_factor
         q_shape = [1, self.num_heads, rows, self.kv_lora_rank + self.qk_rope_head_dim]
@@ -2018,6 +2047,93 @@ class ttMLA:
         qk_nope + qk_rope wide instead of 576; RoPE writes it row-major for sparse_sdpa. Needs wkv_b1 replicated."""
         return ttMLA.replicates_wkv_b1(self.config, self.tp_factor, self._has_indexer)
 
+    def _row_mm_kwargs(self, weight: ttnn.Tensor, rows: int, compute_kernel_config) -> dict:
+        """A matmul of this chip's few rows with a wide replicated weight: the output columns split over the grid."""
+        grid = self.mesh_device.compute_with_storage_grid_size()
+        m, k, n = (d // ttnn.TILE_SIZE for d in (rows, weight.shape[-2], weight.shape[-1]))
+        per_core_n = -(-n // (grid.x * grid.y))
+        dest_tiles = 4 if compute_kernel_config.fp32_dest_acc_en else 8
+        subblock_w = max(w for w in range(1, dest_tiles + 1) if per_core_n % w == 0)
+        subblock_h = (
+            max(h for h in range(1, dest_tiles // subblock_w + 1) if m % h == 0) if subblock_w == per_core_n else 1
+        )
+        return dict(
+            program_config=ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+                compute_with_storage_grid_size=grid,
+                in0_block_w=max(w for w in range(1, 9) if k % w == 0),
+                out_subblock_h=subblock_h,
+                out_subblock_w=subblock_w,
+                per_core_M=m,
+                per_core_N=per_core_n,
+                fuse_batch=True,
+                fused_activation=None,
+                mcast_in0=True,
+            ),
+            dtype=ttnn.bfloat16,
+            compute_kernel_config=compute_kernel_config,
+        )
+
+    def _q_stem_rows(self, qr_rows: ttnn.Tensor) -> ttnn.Tensor:
+        """q_b_proj of every head on this chip's rows (row attention): [1, 1, S/(sp*tp), H * qk]."""
+        rows = qr_rows.shape[2]
+        return ttnn.linear(
+            qr_rows,
+            self.q_b_proj_weight,
+            memory_config=l1_if_fits((rows, self.q_b_proj_weight.shape[-1]), 2, 16 << 20),
+            **self._row_mm_kwargs(self.q_b_proj_weight, rows, self.default_compute_kernel_config),
+        )
+
+    def _row_epilogue(self, attn_out: ttnn.Tensor) -> ttnn.Tensor:
+        """Row attention after wkv_b2: heads -> o_proj on this chip's rows -> all-to-all to 1/tp of the hidden size.
+        o_proj's output is complete here, not a TP partial."""
+        rows = attn_out.shape[2]
+        v_out = ttnn.experimental.nlp_concat_heads(attn_out, memory_config=l1_if_fits(attn_out.shape, 2, 8 << 20))
+        ttnn.deallocate(attn_out)
+        out = ttnn.linear(
+            v_out,
+            self.o_proj_weight,
+            memory_config=l1_if_fits((rows, self.o_proj_weight.shape[-1]), 2, 8 << 20),
+            **self._row_mm_kwargs(self.o_proj_weight, rows, self.hifi2_fp32_compute_kernel_config),
+        )
+        ttnn.deallocate(v_out)
+        exchanged = ttnn.experimental.all_to_all_async_generic(
+            out,
+            in_dim=2,
+            out_dim=3,
+            num_links=self.ccl_num_links,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            cluster_axis=self.tp_axis,
+        )
+        ttnn.deallocate(out)
+        return exchanged
+
+    def _row_wkv_b2(self, latent_rm: ttnn.Tensor) -> ttnn.Tensor:
+        """wkv_b2 of every head on this chip's rows; one head and up to 10 row tiles a core."""
+        latent = ttnn.to_layout(latent_rm, ttnn.TILE_LAYOUT)
+        ttnn.deallocate(latent_rm)
+        m, k, n = (
+            latent.shape[2] // ttnn.TILE_SIZE,
+            self.kv_lora_rank // ttnn.TILE_SIZE,
+            self.v_head_dim // ttnn.TILE_SIZE,
+        )
+        out = ttnn.linear(
+            latent,
+            self.wkv_b2_weight,
+            memory_config=l1_if_fits((self.num_heads, latent.shape[2], self.v_head_dim), 2, 8 << 20),
+            program_config=ttnn.MatmulMultiCoreReuseProgramConfig(
+                compute_with_storage_grid_size=self.mesh_device.compute_with_storage_grid_size(),
+                in0_block_w=max(w for w in range(1, 9) if k % w == 0),
+                out_subblock_h=1,
+                out_subblock_w=max(w for w in range(1, 9) if n % w == 0),
+                per_core_M=max(h for h in range(1, 11) if m % h == 0),
+                per_core_N=n,
+            ),
+            dtype=ttnn.bfloat16,
+            compute_kernel_config=self.default_compute_kernel_config,
+        )
+        ttnn.deallocate(latent)
+        return out
+
     def _q_stem_seq_sharded(
         self,
         tt_q,
@@ -2043,16 +2159,20 @@ class ttMLA:
             ), "the Q stem runs beside only with all_to_all_matmul"
             # [1, 1, S/sp, H/tp*qk] -> [1, 1, S/(sp*tp), H*qk]: each TP rank's head columns are contiguous, so the
             # concatenation is in global head order.
-            q_seq = ttnn.experimental.all_to_all_async_generic(
-                tt_q,
-                in_dim=3,
-                out_dim=2,
-                num_links=self.ccl_num_links,
-                # It and its head split live for one op each: L1 when small (GLM-5.3 640 rows: 5.2 MB).
-                memory_config=(q_stem_mem := l1_if_fits(tt_q.shape, 2, 16 << 20)),
-                cluster_axis=self.tp_axis,
-            )
-            ttnn.deallocate(tt_q)
+            # It and its head split live for one op each: L1 when small (GLM-5.3 640 rows: 5.2 MB).
+            q_stem_mem = l1_if_fits(tt_q.shape, 2, 16 << 20)
+            if self._row_attention:
+                q_seq = tt_q  # _q_stem_rows made it on this chip's rows
+            else:
+                q_seq = ttnn.experimental.all_to_all_async_generic(
+                    tt_q,
+                    in_dim=3,
+                    out_dim=2,
+                    num_links=self.ccl_num_links,
+                    memory_config=q_stem_mem,
+                    cluster_axis=self.tp_axis,
+                )
+                ttnn.deallocate(tt_q)
             nope_seq, rope_seq = ttnn.experimental.nlp_create_q_heads_split(
                 q_seq,
                 num_heads=self.num_heads,
@@ -2770,7 +2890,7 @@ class ttMLA:
                 **indexer_qr_kwargs,
             )
 
-        if qr_local is not None:
+        if qr_local is not None and not self._row_attention:
             qr = self._gather_tp_rows(qr_local, seq_len_local)
             ttnn.deallocate(qr_local)
         beside = self._qkv_a_rows and self._stems_beside_attention(
@@ -2857,6 +2977,11 @@ class ttMLA:
                 if self._ssmax:
                     tt_q = self._ssmax_scale(tt_q, kv_actual_isl, seq_len_local, metadata)
                 tt_q = self._q_heads(tt_q, rope_tensors, kv_actual_isl, seq_len_local, metadata, q_slot)
+            elif self._row_attention:
+                q_slot = self._reserve_attention_l1(seq_len_local)
+                tt_q = self._q_stem_rows(qr_local)
+                ttnn.deallocate(qr_local)
+                tt_q = self._q_heads(tt_q, rope_tensors, kv_actual_isl, seq_len_local, metadata, q_slot)
             else:
                 tt_q = self._q_stem(
                     qr,
@@ -2899,7 +3024,10 @@ class ttMLA:
             else:
                 attn_out = (self._attention if attention is None else attention)(**attention_kwargs)
 
-        out = self._o_proj_epilogue(attn_out, seq_len_local, hidden_states=hidden_states)
+        if self._row_attention:
+            out = self._row_epilogue(attn_out)
+        else:
+            out = self._o_proj_epilogue(attn_out, seq_len_local, hidden_states=hidden_states)
         ttnn.tracy_message("`TT_SIGNPOST: MLA_END`")
         # ``indices`` survives _sparse_mla (it deallocs only re-sharded copies), so it is safe to return
         # for a "full" layer to hand to downstream "shared" layers (GLM-5.3 reuse).
@@ -3930,6 +4058,8 @@ class ttMLA:
             ttnn.deallocate(q_rm)
         if idx is not indices:
             ttnn.deallocate(idx)
+        if self._row_attention:
+            return self._row_wkv_b2(out)
         if self._early_q_reshard:
             # The all-to-all back to heads reads sparse_sdpa's row-major output and tilizes it on the way.
             ret = out
