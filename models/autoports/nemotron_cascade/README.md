@@ -1,6 +1,6 @@
 # Nemotron Labs Cascade 3 30B A3B on QB2
 
-This folder contains a text generator, vLLM adapter, device kernels, reference implementation, benchmarks and release checks for a 1×4 Blackhole mesh. [REPORT.md](REPORT.md) tracks measured results and unresolved release gates. The agreed hardware, software versions and workload are in [run_spec.json](run_spec.json).
+This folder contains a text generator, vLLM adapter, device kernels, reference implementation, benchmarks and release checks for a 1×4 Blackhole mesh. [REPORT.md](REPORT.md) records all seven gate results and the separate accuracy failure at the million-token limit. The agreed hardware, software versions and workload are in [run_spec.json](run_spec.json).
 
 ## Run a committed build
 
@@ -63,12 +63,17 @@ The qualification driver includes these checks. Use `python -m "$mod.results" la
 Run the driver below from this checkout on the allocation described above, with the environment activated. The CPU and benchmark fixtures must be in `/tmp/cascade-reference`. Prepare an isolated [API suite](serving/README.md) and the frozen teacher replay plan as described there. Set `API_HOME` and `REPLAY_PLAN` to their absolute paths. The optional `EXACT_ADAPTER`, `EXACT_MAX` and `EXACT_PROBE` inputs point to the same-precision control logits directories and probe JSONL for bitwise comparisons.
 
 ```bash
-rev=$(git rev-parse HEAD)
+rev=$(git rev-parse 6b99aafd2d2)
 out=$(mktemp -d /tmp/cascade-qualification.XXXXXXXX)
-bash "$model/qualify.sh" "$rev" "$out" accuracy max validate short replay
-bash "$model/qualify.sh" "$rev" "$out" gpqa198 swe30 terminal tau
+bash "$model/qualify.sh" "$rev" "$out" accuracy
+bash "$model/qualify.sh" "$rev" "$out" max
+bash "$model/qualify.sh" "$rev" "$out" validate short replay
+bash "$model/qualify.sh" "$rev" "$out" gpqa198 swe30 terminal
+bash "$model/qualify.sh" "$rev" "$out" tau
 bash "$model/qualify.sh" "$rev" "$out" sweep physical
 ```
+
+Run each line independently and inspect any nonzero exit before continuing. On the reported run, `max` returned 1 on the p95 KL comparison and `tau` returned 1 on a missing reward. Their saved outputs remain available for analysis. The driver stops at the first failing suite in an invocation.
 
 The driver binds each output directory to one commit. It rejects model overrides and refuses to overwrite any suite log. Each log identifies its actual snapshot with the device job log and results. The `physical` job takes its prompt seeds from the same run's HTTP sweep. After the [SWE audit](evals/README.md), run `bash "$model/qualify.sh" "$rev" "$out" gates`. This recomputes the seven checks in the run spec. Inspect the accuracy results, short evaluations and report-only Tau3 separately. Preserve failed runs and report any retest with its reason.
 
