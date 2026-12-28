@@ -54,13 +54,13 @@ class _Expert:
 def _expert_order(gate, chips):
     """Keep co-activated experts on different chips using only the checkpoint router.
 
-    Assign the closest pairs first. The eighth power of positive cosine similarity
-    gives strong pairs priority over many weak matches. Ties use checkpoint order.
+    Place the most similar pairs first, then minimise the sum of positive cosine
+    similarities to experts on each chip. Ties use checkpoint order.
     """
     if gate.ndim != 2 or not gate.numel() or len(gate) % chips:
         raise ValueError("Expected a gate matrix with equal expert counts per chip")
     rows = torch.nn.functional.normalize(gate.detach().float(), dim=1)
-    costs = np.maximum((rows @ rows.T).fill_diagonal_(0).numpy(), 0) ** 8
+    costs = np.maximum((rows @ rows.T).fill_diagonal_(0).numpy(), 0)
     if not np.isfinite(costs).all():
         raise ValueError("Nonfinite expert similarity")
     capacity = len(gate) // chips
