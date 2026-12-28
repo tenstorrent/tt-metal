@@ -1,4 +1,4 @@
-Current item — run all 20 Tau3 tasks with the final seed block | 2026-12-28T12:10:15Z | Next — measure the effect of the first layer 12 cache entries | B1 32768 DRAM 63.42%
+Current item — audit the terminal stops from both roles in the final Tau3 trial | 2026-12-28T12:37:47Z | Next — complete the layer 12 and complementary cache controls | B1 32768 DRAM 63.42%
 
 ## Release gates
 
@@ -1175,3 +1175,5 @@ Replacing this group without correcting its associated KV histories increased p9
 * The final Tau3 sample started at 12:10:02 UTC with the fixed worker seeds on 6b99aafd2d2. The last CPU history experiment used eight low-priority threads during the first 106 seconds of server startup and ended before the first evaluation request. All new device controls are serialized behind this run.
 
 * [14 context scaling experiments](measurements/6b99aafd2d2-depth.md#sensitivity-to-smaller-stored-errors) 5bc95f7782b 11:11:10–12:11:48 UTC (1.011 h including process starts). On the unmodified device histories the CPU suffix had 988 different expert sets over 250 scored rows. With 1/4 of the context error retained the counts were 562 over 164. With 1/8, 462 over 133 and p95 .015058. A fourfold reduction through 26 alone left .029525 p95 vs .013290 with those histories all exact. Full replacement at all layers recovered 351 top choices, p95 5.15e−9 and zero changed sets on the scored positions. The fully restored post-11 and embedding starts have different FP32 reduction histories. The remaining perturbations can still change routes in unscored rows. No correction here is part of the measured runtime.
+
+* Trial three stopped without visible content at reply 282 for task 6 and at 836 for task 14. Preserve the first observation from each, 98 tokens on 21135 earlier IDs and 50 tokens on 14165 earlier IDs. Compare every generated token, including the end token, on the same original-weight CPU path and on the qualified model kernels. Restore the measured prefix separately. Expected .31 h on eight CPU threads, .09 h QB2 with startup. Keep all task outcomes from the evaluator as observed.
