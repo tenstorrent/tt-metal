@@ -529,6 +529,12 @@ def run_training(
     if flops_fn is not None:
         flops_per_token = flops_fn(model.config, seq_len)
 
+    # SP linear layers default to fused_sequence_parallel=True; clear them before fully_shard if opted out.
+    if device_cfg.enable_sp and not device_cfg.sp_fused_linear:
+        for _, layer in model.named_modules():
+            if getattr(layer, "fused_sequence_parallel", False):
+                layer.fused_sequence_parallel = False
+
     # Shard params before the optimizer is built so its state matches the sharded shapes (the caller
     # owns sharding, not the trainer).
     if device_cfg.enable_fsdp:
@@ -543,12 +549,10 @@ def run_training(
             fused = ttml.fsdp.fused_linear_parameters(model)
             print(f"FSDP: {len(fused)} linear weights are gathered inside their forward matmul", flush=True)
 
-    # Must run after fully_shard. A matmul can gather only one operand: where FSDP already gathers the weight inside the
-    # matmul, the layer's sequence all-gather / reduce-scatter stay separate ops.
     if device_cfg.sp_fused_linear:
-        sp_fused = ttml.parallel.fuse_sequence_parallel(model)
+        sp_fused = [name for name, layer in model.named_modules() if getattr(layer, "fused_sequence_parallel", False)]
         print(
-            f"SP: {len(sp_fused)} linear layers marked to run their sequence collective inside their matmul",
+            f"SP: {len(sp_fused)} linear layers run their sequence collective inside their matmul",
             flush=True,
         )
 

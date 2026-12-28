@@ -812,7 +812,7 @@ def fully_shard(
     replicate: Sequence[str] = (),
     *,
     reduce_dtype: Optional[ttnn.DataType] = None,
-    fused_linear: bool = False,
+    fused_linear: bool = True,
 ) -> AbstractModuleBase:
     """Wrap ``module`` with torch-style FSDP in place.
 
@@ -850,7 +850,7 @@ def fully_shard(
             (``AutoContext.get_gradient_reduce_dtype``), read when the backward hook runs, as ``ttml.sync_gradients``
             does; with no default stored either, it sums in each gradient's own dtype. A value passed here applies to
             the parameters this call shards and wins over the stored one.
-        fused_linear: If ``True``, the weights of ``LinearLayer``, ``RowParallelLinear`` and
+        fused_linear: If ``True`` (default), the weights of ``LinearLayer``, ``RowParallelLinear`` and
             ``ColumnParallelLinear`` modules stay sharded in the forward and in the backward, and
             the layer gathers them over fabric while its matmuls run
             (``ttml.ops.linear.sharded_weight_linear``) instead of FSDP gathering them first. The
@@ -1024,6 +1024,7 @@ def _linear_layer_weights(module: AbstractModuleBase) -> set:
         id(mod.weight)
         for prefix, mod in owned
         if type(mod) in (LinearLayer, RowParallelLinear, ColumnParallelLinear)
+        and not getattr(mod, "fused_sequence_parallel", False)
         and not any(d == "" or prefix == d or prefix.startswith(f"{d}.") for d in direct_reads)
     }
 

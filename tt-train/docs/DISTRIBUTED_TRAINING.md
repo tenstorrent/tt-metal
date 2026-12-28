@@ -253,8 +253,9 @@ Skip it and the copies of these parameters silently drift apart. The C++
 
 With sequence parallelism every TP rank holds its stripe of the sequence. A column-parallel layer all-gathers the
 stripes before its matmul, a row-parallel layer reduce-scatters its output after it, and the backward does the mirror
-image. With `sp_fused_linear` these collectives run over fabric while the layer's matmul runs, so they are hidden
-behind compute instead of preceding or following it:
+image. With `sp_fused_linear` (on by default whenever `enable_sp: true`; set `sp_fused_linear: false` to opt out), these
+collectives run over fabric while the layer's matmul runs, so they are hidden behind compute instead of preceding or
+following it:
 
 ```yaml
 device_config:

@@ -122,7 +122,7 @@ class TestFusedLinearOnTPxFSDP:
     def test_forward_matches_gathered_forward(self):
         gathered = _build_tp_block()
         gathered.eval()
-        ttml.fsdp.fully_shard(gathered)
+        ttml.fsdp.fully_shard(gathered, fused_linear=False)
         expected = self._outputs(gathered)
 
         fused = _build_tp_block()
