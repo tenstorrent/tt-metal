@@ -31,10 +31,6 @@ constexpr uint32_t engine_columns = get_named_compile_time_arg_val(names::kEngin
 constexpr uint32_t row_tiles_per_core = get_named_compile_time_arg_val(names::kRowTilesPerCore);
 constexpr uint32_t k_step_tiles = get_named_compile_time_arg_val(names::kKStepTiles);
 constexpr uint32_t shared_input_passes = get_named_compile_time_arg_val(names::kSharedInputPasses);
-constexpr uint32_t shared_input_step_bytes = get_named_compile_time_arg_val(names::kSharedInputStepBytes);
-static_assert(
-    shared_input_step_bytes == 0 ||
-    shared_input_step_bytes == row_tiles_per_core * k_step_tiles * moe_block_tiles::kBf16TileBytes);
 constexpr uint32_t x_steps_cached = get_named_compile_time_arg_val(names::kXStepsCached);
 constexpr bool gate_up_holds_dest = get_named_compile_time_arg_val(names::kGateUpHoldsDest) != 0;
 constexpr uint32_t gate_up_passes = get_named_compile_time_arg_val(names::kGateUpPasses);
@@ -465,24 +461,21 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& re
                                 constexpr uint32_t rows = row_chunks *
                                                           get_named_compile_time_arg_val(names::kEngineRows) *
                                                           row_tiles_per_core;
-                                source = shared_input_step_bytes ? args.x_in_address - shared_input_step_bytes
-                                                                 : get_write_ptr(cb_x);
-                                if (shared_input_step_bytes == 0 || pass == 0) {
-                                    const auto shared = TensorAccessor(x_args, args.shared_input_address, bytes);
-                                    const uint32_t first =
-                                        (args.shared_segments[segment] * x_segment_steps + step) * k_step_tiles;
-                                    for (uint32_t r = 0; r < row_tiles_per_core; ++r) {
-                                        const uint32_t row =
-                                            block * rows + global_row_tile(chunk, args.row * row_tiles_per_core + r);
-                                        for (uint32_t k = 0; k < k_step_tiles; ++k) {
-                                            noc_async_read(
-                                                shared.get_noc_addr(row * hidden_tiles + first + k),
-                                                source + (r * k_step_tiles + k) * bytes,
-                                                bytes);
-                                        }
+                                source = get_write_ptr(cb_x);
+                                const auto shared = TensorAccessor(x_args, args.shared_input_address, bytes);
+                                const uint32_t first =
+                                    (args.shared_segments[segment] * x_segment_steps + step) * k_step_tiles;
+                                for (uint32_t r = 0; r < row_tiles_per_core; ++r) {
+                                    const uint32_t row =
+                                        block * rows + global_row_tile(chunk, args.row * row_tiles_per_core + r);
+                                    for (uint32_t k = 0; k < k_step_tiles; ++k) {
+                                        noc_async_read(
+                                            shared.get_noc_addr(row * hidden_tiles + first + k),
+                                            source + (r * k_step_tiles + k) * bytes,
+                                            bytes);
                                     }
-                                    noc_async_read_barrier();
                                 }
+                                noc_async_read_barrier();
                             }
                             multicast_row(source, get_write_ptr(cb_x), step_bytes, slot);
                         }

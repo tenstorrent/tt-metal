@@ -1527,27 +1527,6 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args, cons
 
 int64_t SharedExpertSizing::at(const std::string& region_name) const { return region_bytes(offsets, region_name); }
 
-// A separate shared input is read once per shared projection pass. In a one-chunk call
-// the h exchange has no previous slot in flight. Its tail can hold one BF16 X step
-// per sender, provided the router's live buffers don't extend into that space.
-int64_t SharedExpertSizing::shared_input_step_bytes(uint32_t row_blocks) const {
-    if (!args.nongated || !args.latent || row_blocks != 1 || row_chunks != 1 || args.router_iterations != 1 ||
-        gate_up_pass_latent.front().size() < 2 || gate_up_pass_latent.front()[1] != 0) {
-        return 0;
-    }
-    // The two families occupy opposite ends of the row. A segment has at most
-    // k_steps_per_shard steps. Each sender must own at most one of them.
-    if (family0_size + family1_size > engine_columns || 2 * std::min(family0_size, family1_size) < k_steps_per_shard) {
-        return 0;
-    }
-    const int64_t step = int64_t(row_tiles_per_core) * k_step_tiles * kBf16TileBytes;
-    const int64_t end = at("xin");  // immediately follows hall
-    const int64_t router_end = at("ro") + int64_t(router_expert_tiles_per_column) * row_tiles_per_core * kFp32TileBytes;
-    if (end - step < at("hall") || (at("rx") < end && router_end > end - step)) {
-        return 0;
-    }
-    return step;
-}
 bool SharedExpertSizing::in_family0(uint32_t column) const {
     return std::find(family0_columns.begin(), family0_columns.end(), column) != family0_columns.end();
 }
