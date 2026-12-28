@@ -30,8 +30,8 @@ class ErgoModelConfig:
     HEAD_DIM = 128
     # HF Ergo already rotates interleaved pairs, as the device does.
     GOLDEN_K_HALF_SPLIT = False
-    # The default 1D fabric packet; the MoE dispatch was validated with it.
-    FABRIC_PAYLOAD_SIZE = 4352
+    # Half a bf16 token row; a whole number of bfp8 tiles.
+    FABRIC_PAYLOAD_SIZE = 8704
 
 
 @dataclass
