@@ -23,8 +23,10 @@ fabric. The output stays reduce-scattered over TP, the residual stream's layout.
 The shared expert runs beside routing setup and dispatch, as DeepSeek prefill's TtMoe runs it beside dispatch: a
 sub-device manager splits the Tensix grid into the dispatch row and the rest, loaded around them. The queue launches
 programs in order, so the shared expert's up projection goes first and the dispatch row counts tokens and exchanges
-offsets under it. Dispatch is enqueued before the rest of the shared expert, so no buffer the shared expert frees
-inside that window can be handed to it while it still runs, and the clear after it waits for both sub-devices.
+offsets under it. The two sub-devices are not ordered inside that window, so neither may be handed a buffer the other
+freed but still uses: dispatch is enqueued before the rest of the shared expert, which frees its inputs, and the shared
+expert's buffers are all allocated with its up projection, before routing setup frees any. The clear after it waits for
+both sub-devices.
 The load and clear go through the model's trace controller, which splits a captured trace there.
 
 Movable experts (``expert_labels``): slot j of chip (r, c) always serves label ``(c * rows + r) * experts_per_chip +
