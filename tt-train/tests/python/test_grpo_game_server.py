@@ -6,6 +6,7 @@
 real server over a local connection."""
 
 import queue
+import subprocess
 import sys
 import threading
 from multiprocessing.managers import BaseManager
@@ -17,8 +18,10 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "sources" / "examples" / "grpo"))
 
 from game_server import client as client_module
+from game_server import lora_sync
 from game_server.client import GameServerClient
-from game_server.specs import Game, GameServerSpec
+from game_server.lora_sync import LoraSync
+from game_server.specs import Game, GameServerSpec, LoraSyncSpec
 
 _PASSWORD = "test-password"
 
@@ -28,6 +31,7 @@ class _Control:
 
     def __init__(self):
         self.version = 0
+        self.lora = None
         self.token_allowance = 0
         self.failed = False
         self.stopped = False
@@ -37,6 +41,9 @@ class _Control:
 
     def add_token_allowance(self, delta):
         self.token_allowance += delta
+
+    def publish_lora(self, version, adapter_dir):
+        self.lora = (version, adapter_dir)
 
     def is_failed(self):
         return self.failed
@@ -160,3 +167,33 @@ def test_game_rejects_bad_data(expect_error, overrides, message):
     wire = {name: value for name, value in _wire_game(**overrides).items() if value is not None}
     with expect_error(ValueError, message):
         Game.from_wire(wire)
+
+
+@pytest.fixture
+def commands(monkeypatch):
+    """Records the commands LoraSync would run."""
+    commands = []
+    monkeypatch.setattr(lora_sync.subprocess, "run", lambda command, **kwargs: commands.append(command))
+    monkeypatch.setattr(lora_sync, "export_peft", lambda *args, **kwargs: None)
+    return commands
+
+
+def _publish_lora(server, tmp_path):
+    spec = LoraSyncSpec(adapter_dir=str(tmp_path), base_model="base", sync_to="user@host:/loras")
+    LoraSync(spec, _connect(server), hf_spec=None).publish(model=None, version=1)
+
+
+def test_lora_sync_copies_the_lora_and_loads_it(server, commands, tmp_path):
+    _publish_lora(server, tmp_path)
+    assert commands[0][-2:] == [f"{tmp_path}/v1/", "user@host:/loras/v1/"]
+    assert server.control.lora == (1, "/loras/v1")
+
+
+def test_lora_sync_does_not_load_a_lora_it_could_not_copy(server, commands, monkeypatch, tmp_path, expect_error):
+    def fail(command, **kwargs):
+        raise subprocess.CalledProcessError(1, command, stderr="disk full")
+
+    monkeypatch.setattr(lora_sync.subprocess, "run", fail)
+    with expect_error(RuntimeError, "rsync to user@host:/loras failed: disk full"):
+        _publish_lora(server, tmp_path)
+    assert server.control.lora is None

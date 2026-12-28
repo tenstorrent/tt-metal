@@ -2,13 +2,14 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""What the trainer and the game server agree on: how to connect, and what a finished game contains."""
+"""What the trainer and the game server agree on: how to connect, how a LoRA is handed over, and what a finished
+game contains."""
 
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any, Dict, Mapping, Tuple, Union
+from typing import Any, Dict, Mapping, Optional, Tuple, Union
 
 import numpy as np
 
@@ -51,6 +52,33 @@ class GameServerSpec:
                 f"GameServerSpec: 'address' must be host:port or an absolute socket path, got {self.address!r}."
             )
         return host, int(port)
+
+
+@dataclass(frozen=True)
+class LoraSyncSpec:
+    """Settings for sending the trained LoRA to the game server.
+
+    Fields:
+        adapter_dir: Folder on this machine where the LoRAs are saved.
+        base_model: The Hugging Face model that the LoRA was trained on, as a name or a path.
+        sync_to: Where to copy the LoRAs, for example ``user@host:/loras``. Leave it empty (``None``) if the game
+            server can open ``adapter_dir`` directly, for example because it runs on the same machine.
+        copy_timeout_s: Stop with an error if copying one LoRA takes longer than this many seconds.
+    """
+
+    adapter_dir: str
+    base_model: str
+    sync_to: Optional[str] = None
+    copy_timeout_s: float = 600.0
+
+    def __post_init__(self) -> None:
+        if self.sync_to is not None:
+            # For example "user@host:/loras": a machine, then a folder that starts with "/".
+            host, _, folder = self.sync_to.partition(":")
+            if not host or not folder.startswith("/"):
+                raise ValueError(f"LoraSyncSpec: 'sync_to' must be <ssh host>:<absolute dir>, got {self.sync_to!r}.")
+        if not (math.isfinite(self.copy_timeout_s) and self.copy_timeout_s > 0):
+            raise ValueError(f"LoraSyncSpec: 'copy_timeout_s' must be a positive number, got {self.copy_timeout_s}.")
 
 
 @dataclass(frozen=True)

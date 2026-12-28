@@ -31,7 +31,7 @@ for _name in ("get_rollout_buffer", "get_exception_queue", "get_control"):
 
 
 class GameServerClient:
-    """Receives finished games and tells the server how much more it may play.
+    """Receives finished games, and tells the server how much more it may play and which LoRA to play with.
 
     The connection uses ``multiprocessing.managers``, which unpickles what it receives: whoever knows the password can
     run code on both ends. Keep the password out of the code, and reach another machine through an SSH tunnel.
@@ -98,6 +98,16 @@ class GameServerClient:
         """
         self._require_connection()
         self._control.add_token_allowance(int(count))
+
+    def load_lora(self, version: int, adapter_dir: str) -> None:
+        """Have the server play new games with the LoRA in ``adapter_dir``, a path on the server's machine."""
+        self._require_connection()
+        try:
+            self._control.publish_lora(int(version), adapter_dir)
+        except Exception as e:  # the server's own error, of any type
+            raise RuntimeError(
+                f"The game server could not load LoRA version {version} from {adapter_dir}: {e!r}"
+            ) from e
 
     def close(self) -> None:
         """Disconnect. Safe to call twice, or without a connection."""
