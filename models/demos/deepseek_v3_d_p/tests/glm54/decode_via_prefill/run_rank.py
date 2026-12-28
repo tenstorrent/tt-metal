@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Run the SC4 prefill pipeline and replace the serving loop with greedy generation."""
+"""Run the SC4 prefill pipeline and generate greedily, on the 8x4 stages or the ping-pong 4x4 stages."""
 
 import gc
 import hashlib
@@ -13,7 +13,7 @@ from pathlib import Path
 
 import torch
 import torch.nn.functional as F
-from prompts import prompt, questions, stop, tok
+from prompts import MAX_STEPS, prompt, questions, stop, tok
 
 import ttnn
 from models.demos.deepseek_v3_d_p.tt.tt_distributed_rms_norm import TtDistributedRmsNorm
@@ -21,7 +21,7 @@ from models.demos.deepseek_v3_d_p.tt.tt_distributed_rms_norm import TtDistribute
 job = Path(os.environ["GLM54_RUN_DIR"])
 orig = job / "reference"
 ck = Path(os.environ["GLM54_HF_MODEL"])
-cache = Path(os.environ["PREFILL_TTNN_CACHE"]) / "glm_5_4_bh_32dev/8x4"
+cache = Path(os.environ["GLM54_STAGE_CACHE"])
 logrank = os.getenv("OMPI_COMM_WORLD_RANK", socket.gethostname())
 
 
@@ -49,7 +49,7 @@ from models.demos.common.prefill.runners import prefill_runner as r  # isort: sk
 
 adapter = r.ADAPTER
 assert adapter.name == "glm_5_4" and Path(adapter.hf_model_path) == ck and not r.USE_TRACE
-assert r.NUM_LAYERS == 106 and r.CHUNK_SIZE == 5120 and not r.MTP_LEVELS
+assert r.NUM_LAYERS == 106 and r.CHUNK_SIZE == (2560 if r.REVISITS else 5120) and not r.MTP_LEVELS
 # Keep the last FFN and residual so the final rank can produce logits.
 params = r.PrefillRunParams
 
@@ -170,14 +170,16 @@ def serve(runtime, kv, mesh, cfg, layout, rank, is_first_rank):
 
         def capture(*a, **kw):
             h, idx = layers(*a, **kw)
+            if end != n:
+                return h, idx
             y = final_norm(h)
             # Release rank 0's timer only after the last device has finished.
             # The host copies, CPU projection and greedy choice follow this barrier.
             ttnn.synchronize_device(mesh)
             barrier()
-            last = host(y)[n - 1].float().clone()
+            last = host(y)[n - 1 - offset].float().clone()
             ttnn.deallocate(y)
-            raw = host(h)[n - 1].float().clone()
+            raw = host(h)[n - 1 - offset].float().clone()
             check = F.rms_norm(raw, (cfg.hidden_size,), weight=gain, eps=cfg.rms_norm_eps)
             logit = F.linear(last, head)
             alt = F.linear(check, head)
@@ -222,44 +224,46 @@ def serve(runtime, kv, mesh, cfg, layout, rank, is_first_rank):
         handoff_out=runtime.sends_loop_handoff,
     )
     count = 0
-    # Recompute the entire prefix at offset zero. Position n-1 is the final real token.
+    # Recompute the entire prefix from offset zero. Position n-1 is the final real token.
     for question_idx, q in enumerate(questions):
         generation_start = time.perf_counter()
         text, ids = prompt(q)
         output = []
         if rank == 0:
             audit("prompt", question=question_idx, text=text, ids=ids)
-        for step in range(80):
+        for step in range(MAX_STEPS):
             # A single monotonic clock on rank 0 spans all stages and handoffs.
             barrier()
             start = time.perf_counter()
             n = len(ids)
-            assert n <= 640  # Keep these short prompts in the first sequence-parallel shard.
             scores = {}
             completed = []
-            meta = r._meta_from_words([0, 0, n])
-            r._lease_grant_receive(inbound)
-            if is_first_rank:
-                inp = runtime.make_chunk_input(ids + [0] * (5120 - n))
-                extras = None
-            else:
-                inp, extras, received = r._d2d_recv(receiver, buffers)
-                assert (received["slot_id"], received["actual_start"], received["actual_end"]) == (0, 0, n)
-                ttnn.deallocate(buffers.metadata)
-                buffers.metadata = None
-            r._lease_reclaim(inbound, outbound)
-            out = runtime.prefill_chunk(
-                inp,
-                kv,
-                slot_id=0,
-                actual_start=0,
-                actual_end=n,
-                request_id=count,
-                loop_handoff=extras if runtime.receives_loop_handoff else None,
-            )
-            if sender is not None:
-                r._d2d_send(sender, out, rank, meta)
-                sender.release_fabric_links()
+            for offset in range(0, n, 5120):
+                end = min(offset + 5120, n)
+                meta = r._meta_from_words([0, offset, end])
+                r._lease_grant_receive(inbound)
+                if is_first_rank:
+                    chunk = ids[offset:end]
+                    inp = runtime.make_chunk_input(chunk + [0] * (5120 - len(chunk)))
+                    extras = None
+                else:
+                    inp, extras, received = r._d2d_recv(receiver, buffers)
+                    assert (received["slot_id"], received["actual_start"], received["actual_end"]) == (0, offset, end)
+                    ttnn.deallocate(buffers.metadata)
+                    buffers.metadata = None
+                r._lease_reclaim(inbound, outbound)
+                out = runtime.prefill_chunk(
+                    inp,
+                    kv,
+                    slot_id=0,
+                    actual_start=offset,
+                    actual_end=end,
+                    request_id=count,
+                    loop_handoff=extras if runtime.receives_loop_handoff else None,
+                )
+                if sender is not None:
+                    r._d2d_send(sender, out, rank, meta)
+                    sender.release_fabric_links()
             if rank != 3:
                 barrier()  # Matches the barrier in capture() on the last stage.
             if rank == 0:
@@ -313,6 +317,11 @@ def serve(runtime, kv, mesh, cfg, layout, rank, is_first_rank):
 
 
 if __name__ == "__main__":
-    r._serve_request = serve
+    if r.REVISITS:
+        import visits
+
+        visits.install(job, cache, audit, digest)
+    else:
+        r._serve_request = serve
     r.main()
     audit("clean_shutdown")

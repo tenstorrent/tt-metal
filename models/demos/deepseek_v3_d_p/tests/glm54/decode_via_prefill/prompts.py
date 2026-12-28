@@ -21,8 +21,22 @@ questions = [
     "What is the capital of Japan? Answer in one word.",
     "What is the capital of Paris?",
 ]
-if os.environ.get("GLM54_PROMPTS", "paris") == "paris":
+MAX_STEPS = 80
+NEEDLE = "7413"
+
+
+def _long_question() -> str:
+    """About 12k tokens with one fact near the start, so sparse attention has to find it across several chunks."""
+    notes = [f"Entry {i}: the crew checked pump {i % 17} and logged a reading of {100 + i * 7 % 83} units." for i in range(600)]
+    notes.insert(40, f"Entry 40b: the access code of the Kestrel station is {NEEDLE}.")
+    return "\n".join(notes) + "\n\nWhat is the access code of the Kestrel station? Answer with the number only."
+
+
+_selected = os.environ.get("GLM54_PROMPTS", "paris")
+if _selected == "paris":
     questions = questions[-1:]
+elif _selected == "all":
+    questions.append(_long_question())
 
 
 def prompt(q):

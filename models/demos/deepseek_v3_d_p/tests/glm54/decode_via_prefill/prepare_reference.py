@@ -16,16 +16,21 @@ j = Path(sys.argv[1])
 orig = j / "reference"
 orig.mkdir(exist_ok=True)
 sha = lambda path: hashlib.sha256(path.read_bytes()).hexdigest()
-hf = "cd20088dd857fdd2f08cf7a040e7d82a1133e32c"
-cache = Path(os.environ["PREFILL_TTNN_CACHE"]) / "glm_5_4_bh_32dev/8x4"
+REVISIONS = {
+    "GLM-5.4": "cd20088dd857fdd2f08cf7a040e7d82a1133e32c",
+    "GLM-5.4-BF16": "a546af7b525aac32187222e5fcff6a67ed960a08",
+}
+repo = "GLM-5.4-BF16" if "BF16" in os.environ["GLM54_HF_MODEL"] else "GLM-5.4"
+hf = REVISIONS[repo]
+cache = Path(os.environ["GLM54_STAGE_CACHE"])
 ck = Path(os.environ["GLM54_HF_MODEL"])
 files = json.loads((cache / "source.json").read_text())["files"]
 for name in ["config.json", "model.safetensors.index.json"]:
-    response = requests.get(f"https://huggingface.co/zai-org/GLM-5.4/resolve/{hf}/{name}", timeout=45)
+    response = requests.get(f"https://huggingface.co/zai-org/{repo}/resolve/{hf}/{name}", timeout=45)
     response.raise_for_status()
     (orig / name).write_bytes(response.content)
     assert sha(orig / name) == sha(ck / name) == files[name][-1]
-url = f"https://huggingface.co/api/models/zai-org/GLM-5.4/revision/{hf}?blobs=true"
+url = f"https://huggingface.co/api/models/zai-org/{repo}/revision/{hf}?blobs=true"
 r = requests.get(url, timeout=25)
 r.raise_for_status()
 data = r.json()
@@ -44,7 +49,7 @@ assert all(files[name][-1] == digest for name, digest in oids.items())
 print("HF shard hashes matched the cache source manifest", len(oids))
 
 shard = json.loads((orig / "model.safetensors.index.json").read_text())["weight_map"]["loop_region_gate_1_0.weight"]
-url = f"https://huggingface.co/zai-org/GLM-5.4/resolve/{hf}/{shard}"
+url = f"https://huggingface.co/zai-org/{repo}/resolve/{hf}/{shard}"
 
 
 def read(a, b):

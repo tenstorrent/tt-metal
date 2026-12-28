@@ -18,7 +18,8 @@ ck = Path(os.environ["GLM54_HF_MODEL"])
 keys = json.loads((ck / "model.safetensors.index.json").read_text())["weight_map"]
 source = next(
     v
-    for line in (j / "evidence-3.jsonl").read_text().splitlines()
+    for file in j.glob("evidence-*.jsonl")
+    for line in file.read_text().splitlines()
     if (v := json.loads(line))["event"] == "output_source"
 )
 
