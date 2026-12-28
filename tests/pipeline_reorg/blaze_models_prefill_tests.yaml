@@ -1640,7 +1640,7 @@
     [ "$status" -eq 0 ] || exit "$status"
     grep -qE "[0-9]+ passed" /tmp/glm54_mtp_multiturn.out && ! grep -qE "[0-9]+ skipped" /tmp/glm54_mtp_multiturn.out || { echo "::error::GLM-5.4 MTP multi-turn: no case passed, or a case skipped"; exit 1; }
   test_type: glm_mtp_accuracy
-  test_tags: [glm_5_4, mtp, glm_mtp_kv_share, accuracy]
+  test_tags: [glm_5_4, mtp, glm_mtp_kv_share, accuracy, glm54_mtp_accuracy]
   test_group: disagg_prefill
   skus:
     # The section's timeout plus 2 min of kill grace.
