@@ -17,8 +17,10 @@ import torch
 from models.demos.ergo_d_p.tt import expert_placement
 from models.demos.ergo_d_p.tt.expert_placement import (
     COUNT_DECAY,
+    MOVE_US,
     MOVES_PER_CHIP,
     OnlineExpertSwaps,
+    _queue_order,
     expert_counts,
     label_rows,
     layer_us,
@@ -158,6 +160,26 @@ def test_counts_map_back_to_experts():
     column_of_label = torch.arange(epc * CHIPS) // (MESH_SHAPE[0] * epc)
     shards = [torch.where(column_of_label == column, by_label, 0).int() for column in range(MESH_SHAPE[1])]
     assert torch.equal(expert_counts(shards, labels), counts)
+
+
+def test_queue_order_keeps_layers_and_cuts_waiting():
+    def finish_us(moves):
+        free = [0.0] * CHIPS
+        for _, kind, a, b in moves:
+            free[a // epc] = free[b // epc] = max(free[a // epc], free[b // epc]) + MOVE_US[kind]
+        return max(free)
+
+    epc, rows = HOMES_PER_CHIP + 1, MESH_SHAPE[0]
+    draw = torch.randint(0, 1 << 16, (60, 4), generator=torch.Generator().manual_seed(0)).tolist()
+    planned = []
+    for layer, column, row, kind in draw:
+        chip, partner = (column % MESH_SHAPE[1] * rows + r % rows for r in (row, row + 1))
+        planned.append((layer % LAYERS, "swap" if kind % 4 == 0 else "copy", chip * epc, partner * epc + 1))
+    queued = _queue_order(planned, CHIPS, epc)
+    assert len(queued) == len(planned)
+    for layer in range(LAYERS):
+        assert [m for m in queued if m[0] == layer] == [m for m in planned if m[0] == layer], f"layer {layer} reordered"
+    assert finish_us(queued) < finish_us(planned)
 
 
 def test_plan_averages_counts_until_reset(monkeypatch):
