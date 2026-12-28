@@ -185,6 +185,8 @@ We can create a very simple generic kernel that works on any kind of input with 
 <details>
 <summary>Kernels code:</summary>
 
+> **Note:** The kernels shown are from the linked commit and use the pre-Metal 2.0 dataflow API. Current main uses the Metal 2.0 API (`get_arg(args::...)`, `TensorAccessor(tensor::input)`, `DataflowBuffer`, `noc.async_read(...)`/`noc.async_write(...)`); see the current [reader](../../ttnn/cpp/ttnn/operations/data_movement/sharded/reshard/device/kernels/nd_reshard_copy_pages_reader.cpp) and [writer](../../ttnn/cpp/ttnn/operations/data_movement/sharded/reshard/device/kernels/nd_reshard_copy_pages_writer.cpp).
+
 **Reader**
 ```C++
 void kernel_main() {
