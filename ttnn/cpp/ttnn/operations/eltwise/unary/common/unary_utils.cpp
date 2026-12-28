@@ -44,7 +44,15 @@ RmPageUnits get_rm_page_units(const tt::tt_metal::TensorSpec& input_spec, const 
                    ? tt::tt_metal::hal::get_dram_alignment()
                    : tt::tt_metal::hal::get_l1_alignment();
     };
-    units.aligned = (units.input_units_per_page == 1 || units.input_unit_bytes % alignment(input_spec) == 0) &&
+    // Unit k of a row sits in page k / units_per_page only when both sides have the same number of units per
+    // row. A last shard narrower than its page pads that side's row, so the two unit counts differ.
+    const uint32_t in_row_width = input_spec.padded_shape()[-1];
+    const uint32_t out_row_width = output_spec.padded_shape()[-1];
+    const bool split = units.input_units_per_page > 1 || units.output_units_per_page > 1;
+    const bool pages_tile_row = !split || (in_row_width == out_row_width && in_row_width % in_width == 0 &&
+                                           out_row_width % out_width == 0);
+    units.aligned = pages_tile_row &&
+                    (units.input_units_per_page == 1 || units.input_unit_bytes % alignment(input_spec) == 0) &&
                     (units.output_units_per_page == 1 || units.output_unit_bytes % alignment(output_spec) == 0);
     return units;
 }
