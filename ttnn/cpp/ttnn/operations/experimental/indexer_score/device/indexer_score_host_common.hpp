@@ -264,12 +264,9 @@ static_assert(
     "indexer_score causal geometry assumes TILE_WIDTH == 32 (the shared kernel-includable header cannot "
     "include tt-metalium constants)");
 
-// A fused full-mesh ring has no named SP axis, but every canonical tensor rank is an SP rank and
-// block-cyclic ownership is the same rotation-exact mapping as the named-axis case, so it must NOT go
-// through the flat both-axes approximation. The metadata path hands this same predicate to the reader as a
-// compile-time argument, so host and device select the same branch by construction.
+// Host and metadata-driven calls must agree on which layouts rotate query ownership at a mid-slab start.
 inline bool rotation_exact_sp_geometry(const operation_attributes_t& args) {
-    return args.sp_axis().has_value() || (args.has_fused_ring() && args.fused_ring->full_mesh);
+    return args.sp_axis().has_value() || args.msa_full_mesh || (args.has_fused_ring() && args.fused_ring->full_mesh);
 }
 
 // Query ownership on a fused full-mesh ring follows the model's SP x TP layout, not the key cache's
@@ -315,8 +312,8 @@ inline QueryGeometryRanks query_geometry_ranks(
 // The linear form only misses (a) when boundary_chip != 0 -- exactly the mid-slab, non-chip-0-start case
 // (e.g. the multi-turn rotated prefill). Chunk-aligned (offset == 0, boundary_chip == 0) reduces to linear.
 // No block_cyclic -> plain linear. The classic both-axes case (SP axis unset,
-// block_cyclic_chunk_local == tp*Sq) keeps the prior linear+straddle form; fused full-mesh is the exception and
-// uses rotation-exact SP ownership. Shared by create_at (device_index from the coordinate) and override (stored
+// block_cyclic_chunk_local == tp*Sq) keeps the prior linear+straddle form; full-mesh MSA and the fused full-mesh ring
+// use rotation-exact SP ownership. Shared by create_at (device_index from the coordinate) and override (stored
 // device_index).
 // Unpack and validate host attributes before calling the shared causal-geometry implementation.
 inline CausalGeometryTiles device_causal_geometry(

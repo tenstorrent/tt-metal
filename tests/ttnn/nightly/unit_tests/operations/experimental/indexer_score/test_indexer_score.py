@@ -2202,19 +2202,18 @@ def test_indexer_score_compressed_key_ratio4_block_cyclic(mesh_device):
     assert_indexer_match(out_t, ref, query_chunk, total_keys, check_neg=True)
 
 
-@pytest.mark.parametrize("mesh_device", [(4, 1)], ids=["sp4"], indirect=True)
+@pytest.mark.parametrize("mesh_device", [(4, 1), (4, 2)], ids=["sp4", "full-mesh"], indirect=True)
 def test_indexer_score_msa_compressed_key_ratio4_block_cyclic(mesh_device):
     """A rotated chunk crosses a slab on one rank. Both scalar and tensor starts use token positions."""
-    sp, local, keys = 4, 256, 768
+    sp, local = mesh_device.get_num_devices(), 256
+    keys = 3 * sp * local // 4
     chunk = sp * local
     q, k, _ = _global_inputs(16, chunk, keys, seed=92)
-    shape = tuple(mesh_device.shape)
+    layout = dict(seq_shard_axes=[0], block_cyclic_sp_axis=0) if mesh_device.shape[1] == 1 else {}
     replicate = ttnn.ReplicateTensorToMesh(mesh_device)
-    q_dev = _to_mesh(
-        mesh_device, q, ttnn.bfloat16, ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=shape, dims=(2, None))
-    )
+    q_dev = _to_mesh(mesh_device, q, ttnn.bfloat16, ttnn.shard_tensor_to_mesh_mapper(mesh_device, 2))
     k_dev = _to_mesh(mesh_device, _to_slab(k, sp, chunk // 4), ttnn.bfloat16, replicate)
-    for start in (384, 1024):
+    for start in (384, chunk):
         rows = torch.arange(start, start + chunk)
         positions = torch.cat([rows[rows // local % sp == rank] for rank in range(sp)])
         ref = _compressed_msa_ref(q, k, positions)
@@ -2229,13 +2228,10 @@ def test_indexer_score_msa_compressed_key_ratio4_block_cyclic(mesh_device):
                 reduce_max=True,
                 key_compression_ratio=4,
                 block_size=4,
-                seq_shard_axes=[0],
-                block_cyclic_sp_axis=0,
                 block_cyclic_chunk_local=local,
                 program_config=ttnn.IndexerScoreProgramConfig(q_chunk_size=64, k_chunk_size=128),
+                **layout,
                 **kwargs,
             )
-            actual = ttnn.to_torch(
-                out, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh_device, mesh_shape=shape, dims=(2, 1))
-            )
+            actual = ttnn.to_torch(out, mesh_composer=ttnn.concat_mesh_to_tensor_composer(mesh_device, 2))
             assert_pooled_match(actual, ref, 1, chunk, keys // 4)

@@ -126,6 +126,7 @@ struct operation_attributes_t {
     // shape the reader binary via compile-time arguments). nullopt == contiguous K.
     std::optional<BlockCyclicLayout> block_cyclic{std::nullopt};
     bool has_block_cyclic() const { return block_cyclic.has_value(); }
+    bool msa_full_mesh{false};  // Rotate query positions over all chips, one stripe per chip.
     // Ring-fused all-gather config (see FusedRingConfig). nullopt = the classic unfused path (caller pre-gathers
     // K), which selects the classic program factory and stays byte-identical.
     std::optional<FusedRingConfig> fused_ring{std::nullopt};

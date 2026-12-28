@@ -176,13 +176,13 @@ void bind_indexer_score(nb::module_& mod) {
             seq_shard_axes: the mesh axes the query seq is sharded over. MSA has no
                 TP sub-shard, so at most one axis: [] = linear device order, [sp] = SP
                 ring (device r along it uses chunk_start = chunk_start_idx + r*Sq).
-            block_cyclic_sp_axis / block_cyclic_chunk_local: same semantics as
-                indexer_score_dsa. block_cyclic_sp_axis = the MESH AXIS the K cache
-                was striped over (sp derived from the mesh shape on that axis) and
-                block_cyclic_chunk_local = per-shard chunk in query tokens. The reader
-                reads the permuted cache back in natural token order so the per-group
-                scores (and the block-max-pool, which pools token-contiguous blocks)
-                come out correct. Unset = contiguous K.
+            block_cyclic_sp_axis / block_cyclic_chunk_local: the mesh axis the
+                K cache was striped over and the per-shard chunk in query tokens.
+                The reader restores natural key order before scoring and pooling.
+                For one stripe per device across the full mesh, pass only
+                block_cyclic_chunk_local=Sq, leave seq_shard_axes empty and keep
+                block_cyclic_cache_tp_sharded=False. Query ownership then rotates
+                in row-major mesh order. Unset both arguments for contiguous K.
             block_cyclic_cache_tp_sharded: optional bool (default False). KV dedup, same
                 semantics as indexer_score_dsa: the index-key cache is striped across ALL
                 sp*tp devices (linear chip = sp_coord*tp + tp_coord), so only the key remap

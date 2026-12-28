@@ -491,6 +491,7 @@ ttsl::hash::hash_t IndexerScoreDeviceOperation::compute_program_hash(
         // The block-cyclic layout bakes invP divisors into the reader as compile-time arguments, so sp/chunk_local
         // must be hashed (a contiguous vs block-cyclic read, or a different layout shape, is a different binary).
         attrs.has_block_cyclic(),
+        attrs.msa_full_mesh,
         attrs.block_cyclic.has_value() ? attrs.block_cyclic->sp : 0u,
         attrs.block_cyclic.has_value() ? attrs.block_cyclic->chunk_local : 0u,
         // Fused ring selects a different program factory and compile-time kernel paths, so it MUST be hashed
@@ -549,6 +550,12 @@ void IndexerScoreDeviceOperation::validate_on_program_cache_miss(
     validate_static(attrs, tensor_args);
     validate_runtime_values(attrs, tensor_args);
     validate_block_cyclic(attrs, tensor_args);
+    if (attrs.msa_full_mesh) {
+        TT_FATAL(
+            ttnn::operations::ccl::common::has_row_major_mesh_coordinates(q) &&
+                ttnn::operations::ccl::common::has_row_major_mesh_coordinates(k),
+            "indexer_score_msa full-mesh mode requires row-major coordinates across the entire mesh");
+    }
     validate_fused_runtime_values(attrs, tensor_args);
     validate_metadata_mode(attrs, tensor_args);
     validate_cache_slot_metadata(attrs, tensor_args);
@@ -1018,25 +1025,28 @@ ttnn::Tensor launch_indexer_score(
         key_compression_ratio == 1 || key_compression_ratio == 4,
         "indexer_score: key_compression_ratio must be 1 or 4 (got {})",
         key_compression_ratio);
-    const bool full_mesh = fused_ring.has_value() && fused_ring->full_mesh;
+    // MSA with only a local chunk length uses one query and key stripe per device, in row-major order.
+    const bool msa_full_mesh =
+        synthesize_gate && block_cyclic_chunk_local.has_value() && !block_cyclic_sp_axis.has_value();
+    const bool full_mesh = msa_full_mesh || (fused_ring.has_value() && fused_ring->full_mesh);
 
     // Block-cyclic (per-SP-shard) K layout -- interface matches ttnn.transformer.sparse_sdpa: the caller
     // names the MESH AXIS the cache was striped over (block_cyclic_sp_axis) and passes the per-shard chunk
     // length (block_cyclic_chunk_local); `sp` is DERIVED from the mesh shape on that axis, so a caller cannot
-    // pass an sp that disagrees with the device. Both set together or neither. sp == 1 (single chip / size-1
+    // pass an sp that disagrees with the device. Outside full-mesh mode set both or neither. sp == 1 (size-1
     // axis) is the identity permutation, represented as no block-cyclic layout.
     if (full_mesh) {
         TT_FATAL(
             !cluster_axis.has_value() && !seq_subshard_axis.has_value(),
-            "indexer_score fused full-mesh mode requires empty sequence-axis roles");
+            "indexer_score full-mesh mode requires empty sequence-axis roles");
         TT_FATAL(
             !block_cyclic_sp_axis.has_value(),
-            "indexer_score fused full-mesh mode takes block_cyclic_chunk_local without block_cyclic_sp_axis");
+            "indexer_score full-mesh mode takes block_cyclic_chunk_local without block_cyclic_sp_axis");
         // Complete-mesh mode expresses the sp*tp striping through sp = mesh_size directly, so the TP-dedup
         // flag is redundant here and would double-apply the split in the reader's invP divisors.
         TT_FATAL(
             !block_cyclic_cache_tp_sharded,
-            "indexer_score fused full-mesh mode already stripes the key cache across every device; "
+            "indexer_score full-mesh mode already stripes the key cache across every device; "
             "block_cyclic_cache_tp_sharded must be unset");
     } else {
         TT_FATAL(
@@ -1074,7 +1084,7 @@ ttnn::Tensor launch_indexer_score(
         const uint32_t query_chunk_local = *block_cyclic_chunk_local;
         TT_FATAL(
             query_chunk_local == Sq,
-            "indexer_score fused full-mesh block_cyclic_chunk_local ({}) must equal q_isl ({})",
+            "indexer_score full-mesh block_cyclic_chunk_local ({}) must equal q_isl ({})",
             query_chunk_local,
             Sq);
         TT_FATAL(
@@ -1231,6 +1241,7 @@ ttnn::Tensor launch_indexer_score(
         block_cyclic,
         key_stripe_split);
     operation_attributes.reduce_max = reduce_max;
+    operation_attributes.msa_full_mesh = msa_full_mesh;
     // Attach the fused-ring config + local shard (both nullopt on the classic path -> byte-identical behavior).
     operation_attributes.fused_ring = std::move(fused_ring);
     tensor_args.k_local = std::move(k_local);
