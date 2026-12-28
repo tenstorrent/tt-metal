@@ -11,8 +11,7 @@ its captured forward fills, and G2's inbound buffers, which the D2D drain fills 
 G1 returns fresh handoff buffers per chunk and G2 takes the received segments as ``prefill_chunk(loop_handoff=...)``.
 
 Media: the first rank of an eager runtime takes the chunk's ``media_refs`` and its model splices their image rows, read
-from ``media_embedding_reader`` (which ``release_trace`` closes), over the token embeddings. With MTP, the MTP layer
-still takes the image positions' token embeddings: the splice leaves the MTP union's rows as they are.
+from ``media_embedding_reader`` (which ``release_trace`` closes), over the token embeddings.
 """
 
 from __future__ import annotations

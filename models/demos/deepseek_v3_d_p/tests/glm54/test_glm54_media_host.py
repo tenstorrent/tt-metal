@@ -47,21 +47,19 @@ def _runner_globals(monkeypatch, tmp_path, **env):
 
     for key in ("PREFILL_MANIFEST", "GLM54_HF_MODEL", "PREFILL_HF_MODEL"):
         monkeypatch.delenv(key, raising=False)
-    # a fresh adapter that reads this environment, not one an earlier test cached
     monkeypatch.setattr(prefill_adapter, "_ADAPTER_INSTANCES", {})
     monkeypatch.setattr(prefill_adapter, "_ADAPTERS_OF_CONFIG", {})
     env = {
-        "PREFILL_TTNN_CACHE": "",  # the runner's defaults, set here so the test undoes them
+        "PREFILL_TTNN_CACHE": "",
         "TT_METAL_FABRIC_DISABLE_INTERMESH_VC": "1",
         "PREFILL_MODEL": "glm_5_4",
-        "GLM53_HF_MODEL": str(tmp_path),  # the legacy checkpoint: the released one takes no media
+        "GLM53_HF_MODEL": str(tmp_path),
         "PREFILL_MTP_LEVELS": "1",
         "PREFILL_MEDIA_MAX_REFS": "4",
         **env,
     }
     for key, value in env.items():
         monkeypatch.setenv(key, value)
-    # the path only: importing the runner would run its module code under the caller's environment
     return runpy.run_path(importlib.util.find_spec("models.demos.common.prefill.runners.prefill_runner").origin)
 
 

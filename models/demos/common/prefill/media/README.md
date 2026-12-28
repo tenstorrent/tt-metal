@@ -140,12 +140,9 @@ D2H and indices records keep their sizes.
   with `PREFILL_MTP_LEVELS > 0` for an adapter without `supports_media_with_mtp`, and with a first stage on more than
   one host (`PREFILL_STAGE_HOSTS`). Traced media requires `supports_traced_media` and `PREFILL_LAYER_ACK_D2H=1`. DFlash
   requires a traced, single-chunk forward.
-- **MTP.** With `PREFILL_MTP_LEVELS > 0` (an adapter with `supports_media_with_mtp`: GLM-5.4 today) the MTP layer takes
-  the token embeddings at the media positions: its union is built from the token ids (on a pipeline's last rank, from
-  the ids the first rank forwards). Every first rank's input is then the union's trunk, already embedded, so the splice
-  must write a new tensor: on a single rank the MTP layer reads that trunk after the layers. GLM-5.4 runs MTP at one
-  chunk per forward (`PREFILL_FORWARD_TOKENS_BUDGET` = `PREFILL_CHUNK_SIZE`), and refuses media refs with its released
-  checkpoint until its own vision tower is wired in.
+- **MTP.** The MTP layer uses the token embeddings at media positions, not the image rows. With MTP the first rank's
+  input is already embedded, and on a single rank the MTP layer reads it after the layers, so a model must splice into a
+  new tensor, leave that input unchanged, and declare `supports_media_with_mtp`.
 
 ## Integration steps
 

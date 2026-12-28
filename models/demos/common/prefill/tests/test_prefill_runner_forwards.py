@@ -127,11 +127,16 @@ MEDIA_REFS = [[MediaRef(0, 100, 150, bytes(32))], [MediaRef(0, 10, 20, bytes(ran
 
 
 class _MediaRuntime(_PackedRuntime):
+    def __init__(self):
+        super().__init__()
+        self.mtp_tokens = []
+
     def prefill_forward(self, inp, kv, chunks, request_id=0, d2h_service=None, *, metadata_msg=None, **kw):
         self.calls.append(("prefill_forward", kw.get("media_refs"), metadata_msg))
 
     def prefill_chunk(self, inp, kv, *, metadata_msg=None, **kw):
         self.calls.append(("prefill_chunk", kw.get("media_refs"), metadata_msg))
+        self.mtp_tokens.append(kw.get("mtp_tokens"))
 
 
 def _run_media_loop(
@@ -191,17 +196,12 @@ def test_first_rank_with_media_acks_one_chunk_with_its_record(monkeypatch):
 
 def test_first_rank_with_media_and_mtp_passes_both_to_prefill_chunk(monkeypatch):
     """GLM-5.4's case: one chunk per forward gets its media refs and its MTP lookahead in the same prefill_chunk."""
-    seen = []
-    monkeypatch.setattr(
-        _MediaRuntime,
-        "prefill_chunk",
-        lambda self, inp, kv, *, metadata_msg=None, **kw: seen.append(
-            {k: kw.get(k) for k in ("media_refs", "mtp_tokens")}
-        ),
-    )
     mtp_tokens = _Tensor()
-    _run_media_loop(monkeypatch, 1, [FORWARDS[0][:1], FORWARDS[1]], d2h_service=object(), mtp_tokens=mtp_tokens)
-    assert seen == [{"media_refs": MEDIA_REFS[k], "mtp_tokens": mtp_tokens} for k in range(2)]
+    runtime, _, _, record, _ = _run_media_loop(
+        monkeypatch, 1, [FORWARDS[0][:1], FORWARDS[1]], d2h_service=object(), mtp_tokens=mtp_tokens
+    )
+    assert runtime.calls == [("prefill_chunk", MEDIA_REFS[k], record) for k in range(2)]
+    assert runtime.mtp_tokens == [mtp_tokens, mtp_tokens]
 
 
 @pytest.mark.parametrize(

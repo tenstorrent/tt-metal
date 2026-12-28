@@ -43,6 +43,7 @@ FORMAT = MlaKvCacheFormat.SCALED_FP8
 KEYS = tuple(bytes([k]) * 32 for k in (1, 2, 3))
 N = 256  # image tokens: a 448x448 image's
 END = 2 * CHUNK + N // 2
+STARTS = (0, CHUNK, 2 * CHUNK)
 
 
 class _Store:
@@ -108,6 +109,46 @@ def _runtime(mesh_device, device_params, config, state_dict, reader, mtp_levels)
     return rt, caches
 
 
+def _tap_forward(monkeypatch, rows_of):
+    """The rows each forward's layers get, and, with MTP, its union's rows after the layers ran."""
+    got, unions, mtp_rows = [], [], []
+    forward, from_ids = TtPrefillTransformer.forward, MTPUnionEmbedding.from_ids
+
+    def tap(self, token_ids, *args, input_is_embedded=False, **kwargs):
+        if input_is_embedded:
+            got.append(rows_of(token_ids))
+        out = forward(self, token_ids, *args, input_is_embedded=input_is_embedded, **kwargs)
+        if unions:
+            mtp_rows.append([rows_of(part) for part in unions.pop().parts])
+        return out
+
+    monkeypatch.setattr(TtPrefillTransformer, "forward", tap)
+    monkeypatch.setattr(MTPUnionEmbedding, "from_ids", lambda *a, **kw: unions.append(from_ids(*a, **kw)) or unions[-1])
+    return got, mtp_rows
+
+
+def _mtp_input(rt, ids, mtp_levels, start):
+    """prefill_chunk's MTP lookahead for the chunk at ``start``: none without MTP."""
+    if not mtp_levels:
+        return {}
+    n_mtp = num_mtp_tokens(mtp_levels)
+    mtp_ids = torch.cat([ids[:END], torch.full((3 * CHUNK + n_mtp - END,), MTP_PAD_TOKEN_ID)])
+    return {"mtp_tokens": rt.make_mtp_tokens_input(mtp_ids[start : start + CHUNK + n_mtp].tolist())}
+
+
+def _check_mtp_unions(mtp_rows, ids, embed, mtp_levels):
+    """MTP's union keeps the token embeddings after the layers ran: its trunk, and each chip's first lookahead slot,
+    two of them on images."""
+    n_mtp = num_mtp_tokens(mtp_levels)
+    assert len(mtp_rows) == 3
+    for start, (trunk, lookahead) in zip(STARTS, mtp_rows):
+        assert torch.equal(trunk, embed[ids[start : start + CHUNK]]), f"chunk at {start}: MTP trunk"
+        for c in range(SP):
+            pos = start + (c + 1) * (CHUNK // SP)  # chip c's first lookahead slot (prepare_prefill_mtp_tokens)
+            if pos < END:
+                assert torch.equal(lookahead[c * n_mtp], embed[ids[pos]]), f"chunk at {start}: chip {c}'s lookahead"
+
+
 @pytest.mark.parametrize(
     "mesh_device, device_params",
     [
@@ -151,36 +192,19 @@ def test_glm54_splices_the_towers_rows(mesh_device, device_params, monkeypatch, 
     for ref in refs:
         ids[ref.start_pos : ref.end_pos] = IMAGE_TOKEN_ID
         want[ref.start_pos : ref.end_pos] = rows[ref.media_key].float()  # HF: masked_scatter(image_mask, image_embeds)
-    n_mtp = num_mtp_tokens(mtp_levels)
-    mtp_ids = torch.cat([ids[:END], torch.full((3 * CHUNK + n_mtp - END,), MTP_PAD_TOKEN_ID)])
-
     composer = ttnn.ConcatMesh2dToTensor(mesh_device, dims=(-2, -1), mesh_shape=(SP, 4))
 
     def rows_of(t):
         h = ttnn.to_torch(t, mesh_composer=composer)
         return h.reshape(-1, h.shape[-1]).float()
 
-    got, unions, mtp_rows = [], [], []
-    forward, from_ids = TtPrefillTransformer.forward, MTPUnionEmbedding.from_ids
-
-    def tap(self, token_ids, *args, input_is_embedded=False, **kwargs):
-        if input_is_embedded:
-            got.append(rows_of(token_ids))
-        out = forward(self, token_ids, *args, input_is_embedded=input_is_embedded, **kwargs)
-        if unions:
-            mtp_rows.append([rows_of(part) for part in unions.pop().parts])
-        return out
-
-    monkeypatch.setattr(TtPrefillTransformer, "forward", tap)
-    monkeypatch.setattr(MTPUnionEmbedding, "from_ids", lambda *a, **kw: unions.append(from_ids(*a, **kw)) or unions[-1])
+    got, mtp_rows = _tap_forward(monkeypatch, rows_of)
     try:
-        for start in (0, CHUNK, 2 * CHUNK):
+        for start in STARTS:
             end = min(start + CHUNK, END)
             chunk_refs = [r for r in refs if r.start_pos < end and r.end_pos > start]
             chunk_ids = ids[start : start + CHUNK].tolist()
-            mtp = {}
-            if mtp_levels:
-                mtp["mtp_tokens"] = rt.make_mtp_tokens_input(mtp_ids[start : start + CHUNK + n_mtp].tolist())
+            mtp = _mtp_input(rt, ids, mtp_levels, start)
             rt.prefill_chunk(rt.make_chunk_input(chunk_ids), caches, 0, start, end, media_refs=chunk_refs, **mtp)
         ttnn.synchronize_device(mesh_device)
         served = mesh_device.num_program_cache_entries()
@@ -193,13 +217,5 @@ def test_glm54_splices_the_towers_rows(mesh_device, device_params, monkeypatch, 
     assert torch.equal(got[1], want[CHUNK : 2 * CHUNK]), "second chunk: the straddling image, the last image's head"
     assert torch.equal(got[2], want[2 * CHUNK :]), "partial last chunk: the last image's tail, then pad"
     assert served == programs, "serving compiled a program that compile() did not"
-    if not mtp_levels:
-        return
-    embed = state_dict["embed_weight"].float()
-    assert len(mtp_rows) == 3
-    for start, (trunk, lookahead) in zip((0, CHUNK, 2 * CHUNK), mtp_rows):
-        assert torch.equal(trunk, embed[ids[start : start + CHUNK]]), f"chunk at {start}: MTP trunk"
-        for c in range(SP):
-            pos = start + (c + 1) * (CHUNK // SP)  # chip c's first lookahead slot (prepare_prefill_mtp_tokens)
-            if pos < END:
-                assert torch.equal(lookahead[c * n_mtp], embed[ids[pos]]), f"chunk at {start}: chip {c}'s lookahead"
+    if mtp_levels:
+        _check_mtp_unions(mtp_rows, ids, state_dict["embed_weight"].float(), mtp_levels)
