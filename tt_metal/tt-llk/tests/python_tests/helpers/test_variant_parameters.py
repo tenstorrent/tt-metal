@@ -2549,6 +2549,25 @@ class NUM_EXECUTE_CALLS(RuntimeParameter):
 
 
 @dataclass
+class START_L1_TILE_IDX_0(RuntimeParameter):
+    """The tile of the Input 0 L1 buffer where the op of a test kernel starts to read.
+
+    The kernel passes it as the ``start_l1_tile_idx_0`` of the unpack execute, so a test can put
+    other tiles in front of Input 0 and check that the op starts at the index it is given.
+    """
+
+    start_l1_tile_idx_0: int = 0
+
+    def convert_to_cpp(self) -> str:
+        return (
+            f"constexpr std::uint32_t START_L1_TILE_IDX_0 = {self.start_l1_tile_idx_0};"
+        )
+
+    def convert_to_struct_fields(self) -> tuple[str, str]:
+        return "std::uint32_t START_L1_TILE_IDX_0;", "I"
+
+
+@dataclass
 class NUM_GUARD_TILES(RuntimeParameter):
     num_guard_tiles: int = 0
 

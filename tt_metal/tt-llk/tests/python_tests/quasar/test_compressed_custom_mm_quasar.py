@@ -40,6 +40,7 @@ from helpers.llk_params import (
     format_dict,
     format_tile_sizes,
 )
+from helpers.matmul_sweep import matmul_tile_count
 from helpers.param_config import max_dest_tiles, parametrize, runtime
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
@@ -54,6 +55,7 @@ from helpers.test_variant_parameters import (
     NUM_EXECUTE_CALLS,
     NUM_FACES_C_DIM,
     NUM_FACES_R_DIM,
+    START_L1_TILE_IDX_0,
     TILE_COUNT,
 )
 from helpers.tile_constants import calculate_tile_size_bytes
@@ -260,9 +262,12 @@ def run_compressed_custom_mm(
         ],
         runtimes=[
             CRK_TILE_DIMM(c_dimm=ct_dim, r_dimm=1, k_dimm=kt_dim),
-            # The tiles of the in0 buffer: in0 is the last kt_dim of them. It is not the number of
-            # weight tiles, kt_dim * ct_dim, which is what a perf run divides its cycles by.
-            TILE_COUNT(tile_cnt=in0_buffer_tiles),
+            # The weight tiles, one multiply-accumulate each: a perf run divides the cycles of its
+            # tile loop by this count.
+            TILE_COUNT(
+                tile_cnt=matmul_tile_count(rt_dim=1, ct_dim=ct_dim, kt_dim=kt_dim)
+            ),
+            START_L1_TILE_IDX_0(start_l1_tile_idx_0=in0_start_tile),
             NUM_EXECUTE_CALLS(num_execute_calls=num_calls, init_per_call=init_per_call),
             IN_FACE_DIMS(
                 in0_face_r_dim=in0_tile_shape.face_r_dim,

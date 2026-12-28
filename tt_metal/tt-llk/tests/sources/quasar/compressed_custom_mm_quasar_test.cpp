@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Buffers, all written to L1 already packed by the Python test:
-//   buffer_A: TILE_CNT tiles of two M x 16 faces, in0 is the last kt_dim of them
+//   buffer_A: START_L1_TILE_IDX_0 + kt_dim tiles of two M x 16 faces, in0 is the last kt_dim of them
 //   buffer_B: the compressed in1 stream
 //   buffer_C: the metadata, one word per in1 tile
 //   buffer_Res: ct_dim output tiles of two M x 16 faces
@@ -73,9 +73,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
     constexpr std::uint8_t bfd_a = ckernel::trisc::BFD_ID_UNP1;
     constexpr std::uint8_t bfd_b = ckernel::trisc::BFD_ID_UNP0;
 
-    // buffer_A holds TILE_CNT in0 tiles and the op multiplies the last KT_DIM of them, so that in0 does not always
-    // start at tile 0 of its buffer descriptor.
-    const std::uint32_t start_l1_tile_idx_0 = params.TILE_CNT - params.KT_DIM;
+    // in0 is the KT_DIM tiles of buffer_A from this tile on, so that it does not always start at tile 0 of its buffer
+    // descriptor.
+    const std::uint32_t start_l1_tile_idx_0 = params.START_L1_TILE_IDX_0;
 
     // Leave every counter of both unpackers at a value another op could have left there: the op must not depend on
     // them. This stands in for the op that ran before, so it is in front of INIT.
