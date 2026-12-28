@@ -1584,9 +1584,11 @@ def _measure_checkpoint(mesh, run):
 @torch.inference_mode()
 def test_moe_block_checkpoint_perf(mesh_device, device_params, layer, block_case):
     replay = block_case.moe_replay()
-    root, groups = replay.checkpoint_groups()
+    root, records = replay.checkpoint_records()
     try:
-        failures, misses = replay.checkpoint_replays(mesh_device, root, [layer], groups, 1, measure=_measure_checkpoint)
+        failures, misses = replay.checkpoint_replays(
+            mesh_device, root, [layer], records, 1, measure=_measure_checkpoint
+        )
     finally:
         _release_blocks(mesh_device)
     assert_no_perf_failures(failures)
@@ -1606,7 +1608,7 @@ def test_serving_moe(monkeypatch):
     assert runner.D2D_RELAY == profile.relay
     assert os.getenv("MOE_PERF_BARRIER", "1") == "1"
     replay = case.moe_replay()
-    root, stages, groups = replay.serving_groups()
+    root, stages, records = replay.serving_records()
     if not ttnn.distributed_context_is_initialized():
         ttnn.init_distributed_context()
     assert int(ttnn.distributed_context_get_size()) == 2
@@ -1618,7 +1620,7 @@ def test_serving_moe(monkeypatch):
         case.check_worker_l1(mesh)
         try:
             failures, misses = replay.checkpoint_replays(
-                mesh, root, layers, groups, runner.FORWARD_CHUNKS, measure=_measure_checkpoint, serving=True
+                mesh, root, layers, records, runner.FORWARD_CHUNKS, measure=_measure_checkpoint, serving=True
             )
             ttnn.distributed_context_barrier()
         finally:

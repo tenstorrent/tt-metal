@@ -12,7 +12,6 @@ from safetensors import safe_open
 from safetensors.torch import load_file
 
 import ttnn
-from models.demos.common.prefill.chunk_layout import pack_forward_tokens
 from models.demos.common.prefill.prefill_chunk import EMPTY_CHUNK, PrefillChunk
 from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.golden import (
     ORIGINAL_PROFILE,
@@ -21,11 +20,7 @@ from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.golden import (
 )
 from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.weights import FlashWeights
 from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.mesh import check_dsa_workspace, isolated_layers, resident_stack
-from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.moe_reference import (
-    checkpoint_ids,
-    packed_route_rows,
-    routing_ids,
-)
+from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.moe_reference import checkpoint_ids, packed_order, route_rows
 from models.demos.deepseek_v3_d_p.tests.moe_block.checkpoint import check_placement
 from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_5_flash import flash_stage_reader
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import chunk_to_device
@@ -86,10 +81,7 @@ def packed_layer(mesh, layer, compare):
     with isolated_layers(mesh, [layer], width=4, users=2) as ((model,), state, _):
 
         def forward(chunks, prefix, offset):
-            starts = [c.actual_start for c in chunks]
-            order = torch.tensor(
-                pack_forward_tokens([list(range(i * CHUNK, (i + 1) * CHUNK)) for i in range(len(chunks))], starts, 4)
-            )
+            order = packed_order([c.actual_start for c in chunks])
             # Vary the repeated reference rows independently on each lane.
             source = (order + order // CHUNK + offset * (CHUNK + 1)) % len(x)
             dev = replay_input(mesh, x[source])
@@ -126,7 +118,7 @@ def _check_packed_first_chunk(mesh, model, state, read, record, serial, slot, sc
     if serial_routes is not None:
         head = model.feed_forward._block(4 * CHUNK, 4).last_head
         ids, weights = serial_routes
-        for lane, route in enumerate(packed_route_rows(head)):
+        for lane, route in enumerate(route_rows(head, 4)):
             assert torch.equal(route[:, :10], ids), (model.layer, lane)
             # Positive BF16 scores are stored as unsigned words. Grouping can change the last bit.
             assert (route[:, 10:] - weights).abs().max() <= 1, (model.layer, lane)
@@ -269,7 +261,10 @@ def _prefix(mesh, layer, state, read, width, records, compare):
         out = layer(streams, state, chunks=chunks, prefix_lengths={slot: active[0]}, on_write=on_write)
         full = ttnn.to_torch(out, mesh_composer=composer)
         lanes = first_chunk_streams(full, width, CHUNK)
-        routes = routing_ids(layer, width) if layer.ffn == "moe" else None
+        routes = None
+        if layer.ffn == "moe":
+            head = layer.feed_forward._block(CHUNK * width, width).last_head
+            routes = route_rows(head, width)[..., :10]
         for lane, start in enumerate(active):
             record = records[start]
             expected = record["out"].reshape(CHUNK, 3, 5632)
