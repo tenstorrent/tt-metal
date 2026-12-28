@@ -65,7 +65,6 @@ class TtDirectMQA(SparseKvTransport):
     # returns row-major context for the shared all-to-all back to heads.
     _needs_head_to_seq_reshard = True
     _early_q_reshard = True
-    _direct_kv_write = True
 
     def __init__(
         self,
@@ -188,7 +187,7 @@ class TtDirectMQA(SparseKvTransport):
         # Both paths return one stripe per device in SP-major, TP-minor order.
         # A rotated prefix shifts the source window.
         query, kv = self._project(x)
-        direct = self._direct_kv_write and start % self.active_seq_len == 0
+        direct = start % self.active_seq_len == 0
         if direct:
             # Socket placeholders and embedding reshapes can label the SP axis replicated.
             # The local block and TP row scatter give exactly the cache's row-major window.

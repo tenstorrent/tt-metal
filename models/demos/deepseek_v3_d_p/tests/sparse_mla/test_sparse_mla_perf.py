@@ -39,7 +39,9 @@ import hashlib
 import json
 import time
 from contextlib import ExitStack, contextmanager
+from functools import partial
 from statistics import median
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -330,11 +332,48 @@ def test_sparse_mla_real_data_perf(request, mesh_device, device_params, variant,
     assert_perf_gate(not misses, "\n".join(misses))
 
 
+def _prefix_probes(mesh, request, build, layer, starts, source, *, compare=False):
+    from models.demos.deepseek_v3_d_p.tests.prefill_cases.execution import metadata_msg
+
+    require_high_power(f"sparse MLA {tuple(mesh.shape)} L{layer} starts={starts}")
+    if source:
+        assert source.capture == source.expected_capture
+    att, cache, slot, local = build(mesh, request, layer)
+    assert att._dispatch is not None and att.local == local
+    chunk = att.active_seq_len
+    if compare:
+        # Only the forced gather control needs a larger buffer.
+        att.tt_ccl.reserve_mla_sparse_kv_gather_rows(**att._sparse_kv_gather_spec, rows=starts[-1] + chunk)
+    request.addfinalizer(lambda: setattr(att._dispatch, "full_layers_dispatch", False))
+    for pos, x in prefix_steps(att, cache, slot, starts, source):
+        words = (slot, pos, pos + chunk)
+        metadata = tuple(metadata_msg(mesh, (w,)) for w in words), metadata_msg(mesh, words)
+        step = partial(att, x, cache, slot=0, start=0, end=chunk, device_chunk=metadata)
+        yield att, source, cache, slot, x, step
+
+
 def _real_cases(request, mesh_device, device_params, variant, case_name, layer, data):
     real_data = real_data_for(variant.name, layer)
     if isinstance(data, tuple):
-        # One growing prefix for all depths. The loader owns the model's cache and projections.
-        yield from real_data.probes(mesh_device, request, data)
+        starts = [REAL_DATA_CASES[depth] for depth in data]
+        probes = _prefix_probes(mesh_device, request, real_data.build, real_data.layer, starts, real_data)
+        for depth, pos, (att, source, cache, slot, x, step) in zip(data, starts, probes, strict=True):
+            with selected_rows(att) as selected:
+                ref = att(x, cache, slot=slot, start=pos, end=pos + att.active_seq_len)
+            ids = global_ids(mesh_device, selected.pop())
+            torch.testing.assert_close(ids, source.selection(pos), rtol=0, atol=0)
+            counts = dsa_row_counts(ids.numpy(), pos)["historical"]
+            att._dispatch.full_layers_dispatch = att._full_layer_dispatches(pos, None)
+            actual = step()
+            torch.testing.assert_close(_device_tensors(actual), _device_tensors(ref), atol=0, rtol=0)
+            ttnn.deallocate(actual)
+            ttnn.deallocate(ref)
+            yield depth, SimpleNamespace(
+                mla=att,
+                forward=lambda _, run=step: run(),
+                historical_rows=counts,
+                distinct_historical_rows_chip0=counts[0],
+            ), "pretrained"
         return
     if reason := real_data.missing():
         # Galaxy CI gates the real prompt. LoudBox always gates the filled synthetic prefix.
@@ -575,7 +614,7 @@ def test_dsa_crossover(mesh_device, device_params, request, case, i, starts, syn
     clock = hold_full_cpu_clock()
     request.addfinalizer(clock.restore)
     source = None if synthetic else case.dsa_input(i)
-    inputs = case.dsa_module().prefixes(mesh_device, request, i, starts, source=source, crossover=True)
+    inputs = _prefix_probes(mesh_device, request, case.dsa_prefix, i, starts, source, compare=True)
     for start, args in zip(starts, inputs, strict=True):
         _compare(i, start, *args)
 

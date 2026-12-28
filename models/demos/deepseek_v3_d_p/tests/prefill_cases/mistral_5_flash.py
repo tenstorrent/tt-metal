@@ -14,7 +14,7 @@ import torch
 
 import ttnn
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import model_fabric_payload, stage_mesh_4x4
-from models.demos.deepseek_v3_d_p.tests.prefill_cases import StageProfile
+from models.demos.deepseek_v3_d_p.tests.prefill_cases import StageProfile, get_case
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.model_config import FlashConfig
 
 NAME = "mistral_5_flash"
@@ -523,31 +523,133 @@ REAL_DATA_LAYERS = {"L23-median": 23, "L32-max": 32}
 DSA_US = {0: 1300, 51200: 1950, 512000: 4950, 1_044_480: 7200}
 
 
-def dsa_module():
-    from models.demos.deepseek_v3_d_p.tests.mistral_5_flash import dsa_data
-
-    return dsa_data
-
-
 def dsa_input(layer):
-    return dsa_module().FlashInputs(os.environ["M5_DSA_TRACE"], layer)
+    import json
+
+    from safetensors.torch import load_file
+
+    from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.golden import token_hash
+    from models.demos.deepseek_v3_d_p.utils.test_utils import read_sharded_rows
+
+    root = Path(os.environ["M5_DSA_TRACE"])
+    ids = json.loads((root / "metadata.json").read_text())["token_ids"]
+    folder = root / "decoder_io" / f"attention_input_layer_{layer}"
+    return SimpleNamespace(
+        layer=layer,
+        capture=(len(ids), token_hash(ids)),
+        expected_capture=(517120, "a83ce75e69bf7614bd8f88bd9b81417b9013b094ae7ce426869172a7d50c8d41"),
+        layer_input=lambda cfg, start, end: read_sharded_rows(folder, folder.name, start, end)[None, None].bfloat16(),
+        selection=lambda start: load_file(root / "selected" / f"{start}-L{layer}.safetensors")["ids"],
+        build=dsa_prefix,
+    )
 
 
-def rotated_cases():
-    def inputs(*args, migration):
-        return dsa_module().rotated_chunks(*args, migration=migration)
+def dsa_prefix(mesh, request, layer):
+    _, att, cache, stage = dsa_layer(mesh, request, layer)
+    return att, cache, stage.token_slots() - 1, stage.layout.dsa.index(layer)
 
-    for suffix, migration in (("", False), ("-migration", True)):
-        yield pytest.param(
-            NAME,
-            (4, 4),
-            2560,
-            STAGE.device_params(),
-            [672, 2560, 641],
-            partial(inputs, migration=migration),
-            marks=(pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"), requires_checkpoint()),
-            id=f"{NAME}-4x4{suffix}",
-        )
+
+INDEX_QUERY_DTYPE = ttnn.bfloat16
+ROTATED_BATCHES = ((1, (2560, 2560)), (1, (672, 2560, 641)), (0, (2560,)), (0, (641,)), (1, (1,)))
+
+
+def dsa_case(*inputs, suffix=""):
+    return pytest.param(
+        NAME,
+        (4, 4),
+        2560,
+        STAGE.device_params(),
+        *inputs,
+        marks=(pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"), requires_checkpoint()),
+        id=f"{NAME}-4x4{suffix}",
+    )
+
+
+def dsa_layer(mesh, request, layer, extent=None, slots=1):
+    from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.model import NemoChonkReference
+    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.kv_layout import KvLayout
+    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import LAYERS_PER_STAGE, FlashStage
+
+    ref = NemoChonkReference(os.environ["M5_CHECKPOINT"], layers=[layer])
+    request.addfinalizer(ref.ckpt.close)
+    if extent is None:
+        stage = FlashStage.build(ref.cfg, layer // LAYERS_PER_STAGE, forward_chunks=1, users=STAGE.slots)
+    else:
+        stage = FlashStage(KvLayout(ref.cfg, [layer], extent, slots), 1)
+    block = stage.direct_mqa(mesh, ref.cfg, ref.w[layer], layer)
+    request.addfinalizer(block.release_sparse_mla_overlap_manager)
+    return ref, block, stage.allocate_caches(mesh, attention_only=True), stage
+
+
+def attention_case(mesh, chunk, extent, sp_axis, *, request, **_):
+    from models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_reference import AttentionCase
+
+    layer = FlashConfig.DSA_LAYERS[0]
+    ref, block, cache, _ = dsa_layer(mesh, request, layer, extent, 2)
+
+    def read(slot, end, natural):
+        packed = natural(cache.kvpe.storage, slot, unpack=cache.kvpe.unpack_host)[:end]
+        return {
+            "value": packed[:, : ref.v_head_dim],
+            "key": packed[:, ref.v_head_dim : ref.v_head_dim + ref.head_dim],
+            "index_key": natural(cache.index, slot)[:end],
+        }
+
+    def reference(hidden):
+        state = ref.new_state(extent)
+
+        def step(start, end, chosen=None):
+            x = hidden[start:end].float()
+            ctx = ref.chunk_context(layer, start, len(x), state)
+            ids = ref.component(layer, "indexer")(ctx, x) if chosen is None else chosen
+            output = ref.component(layer, "attention")(ctx, x, ids)
+            return output, ref.state_tensors(state, layer, end), ids
+
+        return step
+
+    weights = tuple((key, ref.w[layer][f"attention.{key}.weight"]) for key in ("wq", "wv", "wk"))
+    limits = dict.fromkeys(("output", "key", "value", "index_key"), (0.99, 0.10))
+    limits["projection"] = (0.995, 0.10)
+    return AttentionCase(
+        block,
+        lambda x, slot, start, end: block(x, cache, slot=slot, start=start, end=end),
+        reference,
+        read,
+        limits,
+        projection=weights,
+        recall=(0.95, 0.925),
+        k_block=11,
+        storage=(
+            (cache.kvpe.storage, ttnn.fp8_e4m3, ttnn.ROW_MAJOR_LAYOUT),
+            (cache.index, ttnn.bfloat8_b, ttnn.TILE_LAYOUT),
+            (block.indexer._idx_wq_b, ttnn.bfloat16, ttnn.TILE_LAYOUT),
+            (block.indexer._idx_wk, ttnn.bfloat16, ttnn.TILE_LAYOUT),
+        ),
+    )
+
+
+def dispatch_layers(mesh, request, chunk, *_):
+    from models.demos.common.prefill.prefill_chunk import CHUNK_START_ALIGN
+    from models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_reference import DispatchCase
+    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import DEPTH, SPARSE_DISPATCH_FROM
+
+    ref, att, cache, _ = dsa_layer(mesh, request, FlashConfig.DSA_LAYERS[0], DEPTH, 1)
+    x = torch.randn(1, chunk, ref.H, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(999))
+
+    def stack(dispatch):
+        def forward(i, dev, start, indices):
+            return att._forward(dev, cache, 0, start, start + chunk, None, compact=dispatch), None
+
+        return [att], forward
+
+    return DispatchCase(
+        stack=stack,
+        chunk=chunk,
+        starts=[SPARSE_DISPATCH_FROM - CHUNK_START_ALIGN],
+        inputs=lambda *_: x,
+        parts=("ALL",),
+        prefix=(cache, 0, DEPTH, 64),
+    )
 
 
 def real_data_params(box, depths):
@@ -562,24 +664,17 @@ def real_data_params(box, depths):
 
 
 def crossover_cases():
-    from models.demos.deepseek_v3_d_p.tests.prefill_cases import get_case
-
-    def probe(i, depths, kind, synthetic=False):
-        return pytest.param(
-            get_case(NAME),
-            i,
-            depths,
-            synthetic,
-            id=f"stage{i // STAGE.layers[0]}-layer{i}-{kind}",
-            marks=requires_checkpoint() if synthetic else requires_checkpoint("M5_DSA_TRACE"),
-        )
+    def probe(i, depths, tag, *, synthetic=False):
+        marks = requires_checkpoint() if synthetic else requires_checkpoint("M5_DSA_TRACE")
+        name = f"stage{i // STAGE.layers[0]}-layer{i}-{tag}"
+        return pytest.param(get_case(NAME), i, depths, synthetic, id=name, marks=marks)
 
     seam = [FlashConfig.TWO_LEVEL_FROM + j * 2560 for j in (-2, -1, 0)]
     for i in FlashConfig.DSA_LAYERS:
         yield probe(i, seam, "switch")
     for i in REAL_DATA_LAYERS.values():
         yield probe(i, [512000], "long-code-debug-512k")
-        yield probe(i, [512000, max(DSA_US)], "long-synthetic-512k-1m")
+        yield probe(i, [512000, max(DSA_US)], "long-synthetic-512k-1m", synthetic=True)
 
 
 def _replay(factory, *args, **kwargs):

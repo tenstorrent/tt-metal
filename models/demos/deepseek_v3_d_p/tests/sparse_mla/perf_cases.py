@@ -327,7 +327,9 @@ def prefix_chunk_input(
 ) -> ttnn.Tensor:
     """Load normalized captured input or mix a shared prompt direction with seeded token noise."""
     if real_data is not None:
-        return chunk_to_device(mesh_device, real_data.layer_input(config, start, start + chunk), shard_dims)
+        x = real_data.layer_input(config, start, start + chunk)
+        assert x.shape == (1, 1, chunk, config.hidden_size) and torch.isfinite(x).all()
+        return chunk_to_device(mesh_device, x, shard_dims)
     generator = torch.Generator().manual_seed(1000 + start // chunk)
     hidden = torch.randn(1, 1, chunk, config.hidden_size, generator=generator)
     return chunk_to_device(

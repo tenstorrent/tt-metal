@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Sparse MLA / DSA tests for GLM-5.3 and Kimi-K3.1.
+"""Sparse MLA and direct MQA checks for GLM-5.3, Kimi-K3.1 and Mistral 5 Flash.
 
 These compare against a CPU reference cached under ``variant.mla_ref_cache_env``. GLM-5.3 can reuse a GLM-5.2
 cache (CI points GLM53_MLA_REF_CACHE at it): the two are architecturally identical, these runs use random
@@ -30,9 +30,12 @@ from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
 )
 from models.demos.deepseek_v3_d_p.tests.prefill_cases import mistral_5_flash as flash
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.indexer_accuracy import assert_index_selection, measure_index_keys
-from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import chunk_to_device
+from models.demos.deepseek_v3_d_p.tests.sparse_mla.kv_dispatch_test_data import global_ids, selected_rows
+from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import chunk_to_device, prefix_steps
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_mesh import KVPE_MIN_TOKENS_PER_CHIP, detect_num_devices
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_reference import (
+    AttentionCase,
+    DispatchCase,
     build_weights,
     cpu_ref_cache_dir,
     make_hidden,
@@ -54,6 +57,7 @@ from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
     striped_cache_to_host,
 )
 from models.demos.deepseek_v3_d_p.utils.test_utils import WH_WORKER_L1_SIZE
+from tt_py_test_utils_common.measure.accuracy import assert_accurate
 from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 
 SPARSE_OUTPUT_PCC = 0.98
@@ -260,7 +264,7 @@ def _init_index_kv_cache(
     )
 
 
-def _cache_natural(tt_cache, mesh_device, chunk_size_global, batch_slot=0, sp_axis=0):
+def _cache_natural(tt_cache, mesh_device, chunk_size_global, batch_slot=0, sp_axis=0, *, unpack=None):
     """Read a block-cyclic KV/index cache back to a natural-order [S, D] tensor.
 
     The sparse path always dedups, so every tp-coord holds a DIFFERENT 1/tp slice rather than a replica.
@@ -269,7 +273,8 @@ def _cache_natural(tt_cache, mesh_device, chunk_size_global, batch_slot=0, sp_ax
     blockcyclic_positions is generic in the stripe count, so the un-rotation is the same call with sp*tp.
     """
     n0, n1 = mesh_device.shape[0], mesh_device.shape[1]
-    flat = striped_cache_to_host(tt_cache, mesh_device, sp_axis)[batch_slot].to(torch.bfloat16)
+    rows = striped_cache_to_host(tt_cache, mesh_device, sp_axis)
+    flat = (unpack(rows) if unpack else rows)[batch_slot].to(torch.bfloat16)
     p = blockcyclic_positions(n0 * n1, chunk_size_global, flat.shape[0])
     nat = torch.empty(flat.shape[0], flat.shape[-1], dtype=torch.bfloat16)
     nat[p] = flat
@@ -311,77 +316,20 @@ def run_sparse_mla_accuracy_case(
     sp_axis=0,
 ):
     """Sparse-MLA accuracy: device output + KVPE cache vs MLACPU sparse reference."""
-    # Validity (tp<=cap, seq/sp>=min tokens, off-box shapes) is enforced by _sparse_cases at
-    # collection time, so there are no runtime skips here: collected == run.
-    logger.info(
-        f"[{variant.name}] sparse MLA accuracy start: seq_len={seq_len} "
-        f"mesh={tuple(mesh_device.shape)} topology={topology}"
-    )
-    logger.debug(f"[{variant.name}] sparse MLA accuracy: building TT/CPU weights")
-    weights, src_tag = build_weights(variant, config, layer=ds_layer, checkpoint_path=ds_checkpoint, repo=ds_repo)
-    config.max_seq_len = seq_len
-    logger.debug(f"[{variant.name}] sparse MLA accuracy: reference source tag={src_tag}")
-
-    mesh_shape = list(mesh_device.shape)
-    tp_axis = 1 - sp_axis
-    logger.debug(f"[{variant.name}] sparse MLA accuracy: initializing KVPE cache mesh_shape={mesh_shape}")
-    tt_kvpe_cache = init_mla_kv_cache(
-        cache_format=cache_format,
-        hf_config=config,
-        mesh_device=mesh_device,
-        seq_len=seq_len,
-        mesh_shape=mesh_shape,
+    _check_attention(
+        mesh_device,
+        partial(
+            _mla_case,
+            config=config,
+            variant=variant,
+            topology=topology,
+            fmt=cache_format,
+            source=(ds_layer, ds_checkpoint, ds_repo),
+        ),
+        seq_len,
+        [(0, (seq_len,))],
         sp_axis=sp_axis,
-        num_kvpe_cache_layers=1,
-        tp_axis=tp_axis,
     )
-
-    logger.info(f"[{variant.name}] sparse MLA accuracy: running TT inference")
-    # Sparse has no single-shot path: one chunk, spanning the whole sequence, at offset 0.
-    tt_output, hidden_states, _, shard_dims = run_mla_inference(
-        config=config,
-        weights=weights,
-        mesh_device=mesh_device,
-        seq_len=seq_len,
-        mesh_shape=mesh_shape,
-        sp_axis=sp_axis,
-        tp_axis=tp_axis,
-        is_balanced=False,
-        topology=topology,
-        tt_kvpe_cache=tt_kvpe_cache,
-        is_chunked=True,
-        active_seq_len=seq_len,
-        actual_start=0,
-    )
-
-    cache_dir = cpu_ref_cache_dir(variant)
-    logger.info(f"[{variant.name}] sparse MLA accuracy: running CPU reference")
-    # ref_index (the indexer key-cache truth) is dropped: one full-sequence chunk fills a single
-    # block-cyclic slab, so chunked/rotated are where that cache is asserted (SPARSE_INDEX_PCC).
-    ref_output, ref_kvpe, _ = run_cpu_reference(
-        config, weights, hidden_states, seq_len, cache_dir, cache_tag=f"{src_tag}_funcidx"
-    )
-
-    logger.debug(f"[{variant.name}] sparse MLA accuracy: collecting TT output shard_dims={shard_dims}")
-    tt_output_cpu = ttnn.to_torch(
-        tt_output,
-        mesh_composer=ttnn.ConcatMesh2dToTensor(mesh_device, dims=shard_dims, mesh_shape=mesh_device.shape),
-    ).to(torch.bfloat16)
-    if seq_len > 2048:
-        for name, sl in [("rows<2048", slice(0, 2048)), ("rows>=2048", slice(2048, seq_len))]:
-            _, m = comp_pcc(ref_output[:, sl], tt_output_cpu[0, :, sl], 0)
-            logger.info(f"[{variant.name}] band {name}: {m}")
-    _, pcc_message = assert_with_pcc(ref_output.unsqueeze(0), tt_output_cpu, SPARSE_OUTPUT_PCC)
-    logger.info(f"[{variant.name}] Output PCC: {pcc_message}")
-
-    logger.debug(f"[{variant.name}] sparse MLA accuracy: collecting KVPE cache")
-    tt_kvpe = _collect_kvpe_cache(tt_kvpe_cache, mesh_device, sp_axis)[:1, :1]
-    kv = config.kv_lora_rank
-    _, kv_pcc = assert_with_pcc(ref_kvpe[..., :kv], tt_kvpe[..., :kv], SPARSE_KVPE_PCC)
-    _, pe_pcc = assert_with_pcc(ref_kvpe[..., kv:], tt_kvpe[..., kv:], SPARSE_KVPE_PCC)
-    logger.info(f"[{variant.name}] KVPE cache PCC: kv={kv_pcc} pe={pe_pcc}")
-    ttnn.synchronize_device(mesh_device)
-    logger.info(f"[{variant.name}] sparse MLA accuracy complete")
 
 
 def run_sparse_mla_determinism_case(
@@ -909,159 +857,201 @@ def run_sparse_mla_kv_only_case(
     ttnn.synchronize_device(mesh_device)
 
 
-def _rotated_chunks(mesh, hidden, lengths, chunk, forward, *, sp_axis=0, pad=0, offset=0):
-    """Run aligned and rotated chunks through the same SP/TP sharding and undo rotation on live rows."""
-    sp = mesh.shape[sp_axis]
+def _mla_case(mesh, chunk, length, sp_axis, *, rotated, request=None, config=None, variant, topology, fmt, source):
+    layer, checkpoint, repo = source
+    if config is None:
+        config = request.getfixturevalue("config_only")
+    tp_axis = 1 - sp_axis
+    shape = list(mesh.shape)
+    weights, tag = build_weights(variant, config, layer=layer, checkpoint_path=checkpoint, repo=repo)
+    config.max_seq_len = length
+    index = _init_index_kv_cache(config, mesh, length, shape, sp_axis, tp_axis=tp_axis)
+    att = ttMLA(
+        config,
+        weights,
+        mesh,
+        layer_idx=0,
+        seq_len=length,
+        sp_axis=sp_axis,
+        tp_axis=tp_axis,
+        topology=topology,
+        is_chunked=True,
+        active_seq_len=chunk,
+        slot_num=1,
+        layer_num=1,
+        sparse_kv_cache_format=fmt,
+    )
+    rope = RotarySetup(config, mesh, sp_axis=sp_axis, is_balanced=False).get_rope_tensors_indexed(length, chunk)
+    cache = init_mla_kv_cache(
+        cache_format=fmt,
+        hf_config=config,
+        mesh_device=mesh,
+        seq_len=length,
+        mesh_shape=shape,
+        sp_axis=sp_axis,
+        num_kvpe_cache_layers=1,
+        tp_axis=tp_axis,
+    )
+
+    def forward(x, slot, start, end):
+        return att.forward(x, rope, cache, actual_start=start, cache_user_id=slot, index_kv_cache=index)
+
+    def fields(kv, idx):
+        k = config.kv_lora_rank
+        return {"latent": kv[:, :k], "rope": kv[:, k:], "index_key": idx}
+
+    def read(slot, end, natural):
+        kv = natural(cache.storage, slot, unpack=cache.unpack_host)
+        idx = _collect_index_cache_natural(index, mesh, config, chunk, slot, sp_axis)
+        return fields(kv[:end], idx[:end])
+
+    def reference(hidden):
+        # Keep existing CPU oracle keys and their input generation (FP32 then BF16 for accuracy).
+        name = f"{tag}_rot{len(hidden)}_funcidx" if rotated else f"{tag}_funcidx"
+        y, kv, ids = run_cpu_reference(
+            config, weights, hidden[None], len(hidden), cpu_ref_cache_dir(variant), cache_tag=name
+        )
+        target = fields(kv.reshape(len(hidden), -1), ids[0])
+
+        def step(start, end, chosen=None):
+            return y[0, start:end], {k: v[:end] for k, v in target.items()}, None
+
+        return step
+
+    limits = {
+        "output": (SPARSE_OUTPUT_PCC, None),
+        "latent": (SPARSE_KVPE_PCC, None),
+        "rope": (SPARSE_KVPE_PCC, None),
+        "index_key": (SPARSE_INDEX_PCC, None),
+    }
+    return AttentionCase(
+        att,
+        forward,
+        reference,
+        read,
+        limits,
+        storage=((cache.storage, fmt.storage_dtype, fmt.storage_layout), (index, ttnn.bfloat8_b, ttnn.TILE_LAYOUT)),
+    )
+
+
+def _compare_attention(case, name, expected, actual):
+    pcc, error = case.limits[name]
+    assert_accurate(expected.float(), actual.float(), name=name, pcc_threshold=pcc, nrmse_threshold=error)
+
+
+def _check_projection(case, mesh, x, ordered):
+    q, kv = case.module._project(x)
+    if case.k_block is not None:
+        plan = ttnn._ttnn.operations.experimental.ccl_experimental._matmul_reduce_scatter_prefill_last_plan()
+        assert plan["kb"] == case.k_block
+    chips = mesh.shape[0] * mesh.shape[1]
+    compose = ttnn.ConcatMesh2dToTensor(mesh, mesh_shape=mesh.shape, dims=(0, 1))
+    query, vk = [ttnn.to_torch(t, mesh_composer=compose).reshape(chips, len(ordered) // chips, -1) for t in (q, kv)]
+    for (key, w), y in zip(case.projection, (query, *vk.chunk(2, dim=-1)), strict=True):
+        expected = ordered.float() @ w.T.float()
+        pcc, error = case.limits["projection"]
+        assert_accurate(expected.view_as(y), y.float(), name=key, pcc_threshold=pcc, nrmse_threshold=error, slice_dim=0)
+    ttnn.deallocate(q)
+    ttnn.deallocate(kv)
+
+
+def _check_attention(mesh, build, chunk, runs, *, sp_axis=0, rotated=False):
+    # One physical stripe per chip. Only the last live length may end off tile.
+    assert (chunk // (mesh.shape[0] * mesh.shape[1])) % ttnn.TILE_SIZE == 0
+    size = max(sum(seq[:-1]) + chunk for _, seq in runs)
+    extent = ((size + chunk - 1) // chunk) * chunk
+    case = build(mesh, chunk, extent, sp_axis, rotated=rotated)
+    for tensor, dtype, layout in case.storage:
+        assert (tensor.dtype, tensor.layout) == (dtype, layout)
     dims = (-2, -1) if sp_axis == 0 else (-1, -2)
-    composer = ttnn.ConcatMesh2dToTensor(mesh, dims=dims, mesh_shape=mesh.shape)
-    start = offset
-    for length in lengths:
-        end = start + length
-        assert start % ttnn.TILE_SIZE == 0 and 0 < length <= chunk
-        positions = torch.tensor(rotated_chip_positions(start, sp, chunk // sp)).flatten()
-        x = hidden[(positions - offset).clamp_max(len(hidden) - 1)]
-        if pad is not None:
-            x[positions >= end] = pad
-        dev = chunk_to_device(mesh, x[None, None], dims)
-        out, expected = forward(dev, x, start, end)
-        rows = ttnn.to_torch(out, mesh_composer=composer)[0, 0]
-        yield start, end, rows[positions.argsort()[:length]], expected
-        start = end
+    compose = ttnn.ConcatMesh2dToTensor(mesh, dims=dims, mesh_shape=mesh.shape)
+
+    def natural(t, slot, **kw):
+        return _cache_natural(t, mesh, chunk, slot, sp_axis, **kw)
+
+    saved = {}
+    for run, (slot, seq) in enumerate(runs):
+        torch.manual_seed(42 + run)
+        hidden = torch.randn(
+            sum(seq), case.module.hidden_size, dtype=torch.bfloat16 if rotated else torch.float32
+        ).bfloat16()
+        reference = case.reference(hidden)
+        actual, expected = [], []
+        start = 0
+        for live in seq:
+            end = start + live
+            assert start % ttnn.TILE_SIZE == 0 and 0 < live <= chunk
+            pos = torch.tensor(
+                rotated_chip_positions(start, mesh.shape[sp_axis], chunk // mesh.shape[sp_axis])
+            ).flatten()
+            x = hidden[pos.clamp_max(len(hidden) - 1)]
+            x[pos >= end] = 0
+            dev = chunk_to_device(mesh, x[None, None], dims)
+            if case.projection and live == chunk and start == 0:
+                _check_projection(case, mesh, dev, x)
+            with selected_rows(case.module if case.recall else None) as picks:
+                out = case.forward(dev, slot, start, end)
+            order = pos.argsort()[:live]
+            actual.append(ttnn.to_torch(out, mesh_composer=compose)[0, 0][order])
+            ttnn.deallocate(out)
+            ttnn.deallocate(dev)
+            y, target, ids = reference(start, end)
+            if picks:
+                assert picks[0].dtype == ttnn.uint32
+                chosen = global_ids(mesh, picks.pop()).reshape(chunk, -1)[order]
+                if end <= ids.shape[1]:
+                    assert torch.equal(chosen.sort(1).values, ids.sort(1).values)
+                else:
+                    mean, minimum = case.recall
+                    recall = assert_index_selection(ids, chosen, start_pos=start, recall_threshold=mean)
+                    assert recall.min() >= minimum
+                    matched, _, _ = reference(start, end, chosen)
+                    _compare_attention(case, "output", y, matched)
+                _compare_attention(case, "output", y, actual[-1])
+            expected.append(y)
+            values = case.read_cache(slot, end, natural)
+            assert values.keys() == target.keys()
+            for key, ref in target.items():
+                _compare_attention(case, key, ref, values[key])
+            for other, (n, prev) in saved.items():
+                if slot != other:
+                    torch.testing.assert_close(case.read_cache(other, n, natural), prev, rtol=0, atol=0)
+            saved[slot] = end, values
+            start = end
+        _compare_attention(case, "output", torch.cat(expected), torch.cat(actual))
+    ttnn.synchronize_device(mesh)
 
 
 def run_sparse_mla_rotated_case(
     variant, config, mesh_device, iters_isl, chunk_size_global, ds_layer, ds_checkpoint, ds_repo, sp_axis=0
 ):
-    """Rotation/padding scenario (sparse analogue of test_mla._run_chunked_prefill): one DENSE sequence
-    chunked VARIABLY by iters_isl (per-iter valid token counts). Each iter's real tokens are rotated to
-    start at the previous iter's real end (actual_start=kv_actual, tile-aligned); the fixed-width chunk's
-    non-valid rows are zeroed. This exercises: partial chunks, rotated (mid-slab) chunk_start, and — the
-    thing under test — that a later iter never attends the pad a partial earlier iter left in the cache
-    (the next iter's write overwrites it before scoring; causal masks the tail). Ground truth is the
-    single-shot sparse reference over the whole dense sequence; we compare each iter's valid region."""
-    seed = 42
-    tp_axis = 1 - sp_axis
-    mesh_shape = list(mesh_device.shape)
-    sp = mesh_shape[sp_axis]
-    tile = ttnn.TILE_SIZE
-    # GLM-5.3 KV dedup: caches striped over ALL sp*tp chips instead of TP-replicated. The QUERY sharding
-    # (and hence the rotation pattern fed to the model below) is unchanged -- only the cache layout and
-    # its readback stride change, which is exactly the decoupling this case is meant to stress.
-    kv_tp_axis = tp_axis  # the sparse path always dedups; there is no TP-replicated variant
-    stripe = chunk_size_global // (sp * mesh_shape[tp_axis])
-    assert stripe % tile == 0, (
-        f"the deduped cache needs a tile-aligned per-chip stripe: chunk {chunk_size_global} / "
-        f"(sp {sp} * tp {mesh_shape[tp_axis]}) = {stripe}"
-    )
-    for v in iters_isl:
-        assert 0 < v <= chunk_size_global and v % tile == 0, f"iter isl {v}: tile-aligned, <= {chunk_size_global}"
-    total_len = sum(iters_isl)
-
-    weights, src_tag = build_weights(
-        variant, config, seed=seed, layer=ds_layer, checkpoint_path=ds_checkpoint, repo=ds_repo
-    )
-    max_window = max(sum(iters_isl[:i]) + chunk_size_global for i in range(len(iters_isl)))
-    seq_len_cache = ((max_window + chunk_size_global - 1) // chunk_size_global) * chunk_size_global
-    config.max_seq_len = seq_len_cache
-    kv_layout = f"SPxTP-deduped (stripe={stripe})"
-    logger.info(
-        f"[{variant.name}] rotated: iters={iters_isl} total={total_len} chunk={chunk_size_global} "
-        f"cache={seq_len_cache} mesh={tuple(mesh_device.shape)} kv={kv_layout}"
-    )
-
-    hidden = make_hidden(total_len, config.hidden_size, seed)[0]  # [total_len, H]
-    cache_dir = cpu_ref_cache_dir(variant)
-    ref_output, ref_kvpe, ref_index = run_cpu_reference(
-        config, weights, hidden.unsqueeze(0), total_len, cache_dir, cache_tag=f"{src_tag}_rot{total_len}_funcidx"
-    )
-    ref_output = ref_output[0]  # [total_len, out_dim]
-    out_dim = ref_output.shape[-1]
-    ref_kvpe = ref_kvpe.reshape(-1, ref_kvpe.shape[-1])  # [total_len, kvpe_dim]
-    ref_index = ref_index[0]  # [total_len, index_head_dim]
-
-    tt_index_kv_cache = _init_index_kv_cache(
-        config, mesh_device, seq_len_cache, mesh_shape, sp_axis, slot_num=1, tp_axis=kv_tp_axis
-    )
-    mla_tt = ttMLA(
-        config,
-        weights,
+    _check_attention(
         mesh_device,
-        layer_idx=0,
-        seq_len=seq_len_cache,
+        partial(
+            _mla_case,
+            config=config,
+            variant=variant,
+            topology=ttnn.Topology.Linear,
+            fmt=MlaKvCacheFormat.BF16_RM,
+            source=(ds_layer, ds_checkpoint, ds_repo),
+        ),
+        chunk_size_global,
+        [(0, iters_isl)],
         sp_axis=sp_axis,
-        tp_axis=tp_axis,
-        is_chunked=True,
-        active_seq_len=chunk_size_global,
-        slot_num=1,
-        layer_num=1,
+        rotated=True,
     )
-    rope = RotarySetup(config, mesh_device, sp_axis=sp_axis, is_balanced=False)
-    rope_tensors = rope.get_rope_tensors_indexed(
-        cache_seq_len_global=seq_len_cache, chunk_size_global=chunk_size_global
-    )
-    tt_kvpe_cache = init_mla_kv_cache(
-        cache_format=MlaKvCacheFormat.BF16_RM,
-        hf_config=config,
-        mesh_device=mesh_device,
-        seq_len=seq_len_cache,
-        mesh_shape=mesh_shape,
-        sp_axis=sp_axis,
-        num_kvpe_cache_layers=1,
-        tp_axis=kv_tp_axis,
-    )
-
-    def forward(x, host, start, end):
-        out = mla_tt.forward(
-            x, rope_tensors, tt_kvpe_cache, actual_start=start, cache_user_id=0, index_kv_cache=tt_index_kv_cache
-        )
-
-        return out, ref_output[start:end]
-
-    out_accum = torch.empty_like(ref_output, dtype=torch.bfloat16)
-    for start, end, actual, expected in _rotated_chunks(
-        mesh_device, hidden, iters_isl, chunk_size_global, forward, sp_axis=sp_axis
-    ):
-        out_accum[start:end] = actual
-        _, msg = comp_pcc(expected, actual, 0)
-        logger.info(f"[{variant.name}] rotated [{start}:{end}]: {msg}")
-
-    # ISOLATION: is the block-cyclic WRITE correct under rotation? Un-rotate the final KVPE cache and
-    # compare per-iter region + full to the reference. If cache matches but output above diverged, the
-    # bug is in SCORING (indexer top-k / sparse_sdpa), not the write.
-    nat = _cache_natural(tt_kvpe_cache.storage, mesh_device, chunk_size_global, sp_axis=sp_axis)
-    for i, isl in enumerate(iters_isl):
-        s = sum(iters_isl[:i])
-        _, m = comp_pcc(ref_kvpe[s : s + isl], nat[s : s + isl], 0)
-        logger.info(f"[{variant.name}] KVPE cache region iter {i} [{s}:{s + isl}]: {m}")
-    _, mk = comp_pcc(ref_kvpe[:total_len], nat[:total_len], 0)
-    logger.info(f"[{variant.name}] KVPE cache full PCC: {mk}")
-
-    # Same isolation for the block-cyclic INDEXER key cache — the untested-on-main tensor. Per-iter region
-    # PCCs are logged for diagnosis (they localize a rotated-write bug to the offending iter); the full-cache
-    # PCC is the gate, so a silent indexer-cache write regression fails here, not just via the output.
-    idx_nat = _collect_index_cache_natural(tt_index_kv_cache, mesh_device, config, chunk_size_global, sp_axis=sp_axis)
-    for i, isl in enumerate(iters_isl):
-        s = sum(iters_isl[:i])
-        _, m = comp_pcc(ref_index[s : s + isl], idx_nat[s : s + isl], 0)
-        logger.info(f"[{variant.name}] indexer cache region iter {i} [{s}:{s + isl}]: {m}")
-    _, imsg = assert_with_pcc(ref_index[:total_len], idx_nat[:total_len], SPARSE_INDEX_PCC)
-    logger.info(f"[{variant.name}] indexer cache full PCC: {imsg}")
-
-    _, msg = assert_with_pcc(
-        ref_output.reshape(1, 1, total_len, out_dim), out_accum.reshape(1, 1, total_len, out_dim), SPARSE_OUTPUT_PCC
-    )
-    logger.info(f"[{variant.name}] rotated full PCC: {msg}")
-    ttnn.synchronize_device(mesh_device)
 
 
 def _rotated_cases():
     for case in _only(SPARSE_ANCHOR_CASES, "glm_5_3"):
-        yield pytest.param(*case.values, [2560, 1600, 5120], None, marks=case.marks, id=f"maxedge-{case.id}")
-    yield from flash.rotated_cases()
+        yield pytest.param(
+            *case.values, [(0, [2560, 1600, 5120])], _mla_case, marks=case.marks, id=f"maxedge-{case.id}"
+        )
+    yield flash.dsa_case(flash.ROTATED_BATCHES, flash.attention_case)
 
 
 @pytest.mark.parametrize(
-    "variant, mesh_device, seq_len, device_params, iters_isl, inputs",
+    "variant, mesh_device, seq_len, device_params, batches, build",
     _rotated_cases(),
     indirect=["variant", "mesh_device", "device_params"],
 )
@@ -1074,34 +1064,27 @@ def _rotated_cases():
 @pytest.mark.skipif(not is_blackhole(), reason="DSA ops (indexer / sparse SDPA) are Blackhole-only")
 @pytest.mark.timeout(0)
 def test_sparse_mla_rotated_chunked(
-    mesh_device, seq_len, iters_isl, device_params, variant, request, ds_layer, ds_checkpoint, ds_repo, inputs
+    mesh_device, seq_len, batches, device_params, variant, request, ds_layer, ds_checkpoint, ds_repo, build
 ):
-    if inputs:
-        from tt_py_test_utils_common.measure.accuracy import assert_accurate
-
-        for step in inputs(mesh_device, request, iters_isl):
-            for start, end, output, expected in _rotated_chunks(mesh_device, chunk=seq_len, **step):
-                assert_accurate(
-                    expected.float(), output.float(), name=f"DSA at {start}", pcc_threshold=0.99, nrmse_threshold=0.10
-                )
-        return
-    run_sparse_mla_rotated_case(
-        variant,
-        request.getfixturevalue("config_only"),
-        mesh_device,
-        iters_isl,
-        seq_len,
-        ds_layer,
-        ds_checkpoint,
-        ds_repo,
+    setup = partial(
+        build,
+        request=request,
+        variant=variant,
+        topology=per_axis_topology(device_params["fabric_config"]),
+        fmt=MlaKvCacheFormat.BF16_RM,
+        source=(ds_layer, ds_checkpoint, ds_repo),
     )
+    _check_attention(mesh_device, setup, seq_len, batches, rotated=True)
 
 
-# One combined parametrization instead of independent variant/mesh/sequence/format axes. BF16 retains
-# both sparsity regimes; scaled FP8 is restricted to the real-pruning sequence to avoid redundant CI work.
+# Keep every original cache-format parameter. Each builder receives the same independent inputs.
 @pytest.mark.parametrize(
-    "variant, mesh_device, seq_len, device_params, cache_format",
-    SPARSE_ACCURACY_CASES,
+    "variant, mesh_device, seq_len, device_params, cache_format, build, query_dtype",
+    [
+        pytest.param(*case.values, _mla_case, ttnn.bfloat8_b, id=case.id, marks=case.marks)
+        for case in SPARSE_ACCURACY_CASES
+    ]
+    + [flash.dsa_case(MlaKvCacheFormat.SCALED_FP8, flash.attention_case, flash.INDEX_QUERY_DTYPE)],
     indirect=["variant", "mesh_device", "device_params"],
 )
 @pytest.mark.skipif(not is_blackhole(), reason="DSA ops (indexer / sparse SDPA) are Blackhole-only")
@@ -1112,7 +1095,9 @@ def test_sparse_mla_accuracy_chunked(
     device_params,
     cache_format,
     variant,
-    config_only,
+    build,
+    request,
+    query_dtype,
     ds_layer,
     ds_checkpoint,
     ds_repo,
@@ -1121,22 +1106,20 @@ def test_sparse_mla_accuracy_chunked(
     original = ttnn.experimental.ring_indexer_score_dsa
 
     def check_indexer_q_format(q, *args, **kwargs):
-        assert q.dtype == ttnn.bfloat8_b
+        assert q.dtype == query_dtype
         return original(q, *args, **kwargs)
 
     monkeypatch.setattr(ttnn.experimental, "ring_indexer_score_dsa", check_indexer_q_format)
     topology = per_axis_topology(device_params["fabric_config"])
-    run_sparse_mla_accuracy_case(
-        variant,
-        config_only,
-        mesh_device,
-        seq_len,
-        topology,
-        cache_format,
-        ds_layer,
-        ds_checkpoint,
-        ds_repo,
+    setup = partial(
+        build,
+        request=request,
+        variant=variant,
+        topology=topology,
+        fmt=cache_format,
+        source=(ds_layer, ds_checkpoint, ds_repo),
     )
+    _check_attention(mesh_device, setup, seq_len, [(0, (seq_len,))])
 
 
 def run_sparse_mla_indexer_reuse_case(
@@ -1248,26 +1231,10 @@ DISPATCH_LAYERS_INDEXER_TYPES = ["full", "shared", "shared"]
 DISPATCH_LAYERS_CHUNK = 5120
 
 
-@pytest.mark.parametrize(
-    "variant, mesh_device, seq_len, device_params",
-    SPARSE_DISPATCH_LAYERS_CASES,
-    indirect=["variant", "mesh_device", "device_params"],
-)
-@pytest.mark.skipif(not is_blackhole(), reason="DSA ops (indexer / sparse SDPA) are Blackhole-only")
-@pytest.mark.timeout(0)
-def test_sparse_mla_dispatch_layers_chunked(
-    mesh_device, seq_len, device_params, variant, config_only, ds_layer, ds_checkpoint, ds_repo, monkeypatch
+def _mla_dispatch_layers(
+    mesh_device, request, seq_len, variant, device_params, ds_layer, ds_checkpoint, ds_repo, monkeypatch
 ):
-    """The sparse KV dispatch wired across layers and chunks, bit-for-bit against gathering the prefix.
-
-    A full -> shared -> shared stack over two chunks, as TtPrefillTransformer runs it: the full layer computes the
-    top-k and the shared layers reuse it, so the dispatch plan is cached across layers and dropped by the full layer of
-    the next chunk; each layer sends its successor's prefix beside its own attention (empty in chunk 0, the first
-    chunk's rows in chunk 1) and the successor sends the rest into the same buffer; and the shared layers alternate
-    between the dense gather buffer and the compact buffer. Every layer has its own weights and input, so its KV slot
-    differs from the others' and a dispatch from the wrong slot or buffer changes the output. The reference runs the
-    same stack with the dispatch off, gathering the whole prefix in every layer."""
-    config = config_only
+    config = request.getfixturevalue("config_only")
     config.max_seq_len = seq_len
     monkeypatch.setattr(config, "indexer_types", DISPATCH_LAYERS_INDEXER_TYPES, raising=False)
     num_layers, chunk = len(DISPATCH_LAYERS_INDEXER_TYPES), DISPATCH_LAYERS_CHUNK
@@ -1282,25 +1249,8 @@ def test_sparse_mla_dispatch_layers_chunked(
     rope_tensors = RotarySetup(config, mesh_device, sp_axis=sp_axis, is_balanced=False).get_rope_tensors_indexed(
         seq_len, chunk
     )
-    shard_dims = [None, None]
-    shard_dims[tp_axis], shard_dims[sp_axis] = -1, -2
 
-    def to_device(t):
-        return ttnn.from_torch(
-            t.unsqueeze(0),
-            device=mesh_device,
-            dtype=ttnn.bfloat16,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            layout=ttnn.TILE_LAYOUT,
-            mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=shard_dims),
-        )
-
-    def to_torch(t):
-        return ttnn.to_torch(
-            t, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh_device, dims=shard_dims, mesh_shape=mesh_device.shape)
-        ).to(torch.bfloat16)
-
-    def run(dispatch):
+    def stack(dispatch):
         with monkeypatch.context() as m:
             if not dispatch:
                 m.setattr(mla_module, "sparse_kv_dispatch_supported", lambda *_: False)
@@ -1322,12 +1272,6 @@ def test_sparse_mla_dispatch_layers_chunked(
                 )
                 for i in range(num_layers)
             ]
-        # The dispatch is on for every layer and each layer prefetches its successor's prefix, or it is off everywhere.
-        assert all((layer._dispatch is not None) == dispatch for layer in layers)
-        assert [layer._dispatch_next_layer for layer in layers] == [dispatch, dispatch, False]
-        if dispatch:
-            # (the planner outlives this run: count this run's calls)
-            calls_before = dict(layers[0]._dispatch.dispatches)
         kvpe_cache = init_mla_kv_cache(
             cache_format=MlaKvCacheFormat.BF16_RM,
             hf_config=config,
@@ -1339,44 +1283,143 @@ def test_sparse_mla_dispatch_layers_chunked(
             tp_axis=tp_axis,
         )
         index_kv_cache = _init_index_kv_cache(config, mesh_device, seq_len, mesh_shape, sp_axis, tp_axis=tp_axis)
-        outs = {}
-        for start in range(0, seq_len, chunk):
+
+        def forward(i, x, start, indices):
+            out = layers[i].forward(
+                x,
+                rope_tensors,
+                kvpe_cache,
+                cache_layer_idx=i,
+                actual_start=start,
+                index_kv_cache=index_kv_cache,
+                indexer_indices=indices,
+                return_indexer_indices=indices is None,
+            )
+            return out if indices is None else (out, indices)
+
+        return layers, forward
+
+    return DispatchCase(
+        stack=stack,
+        chunk=chunk,
+        starts=range(0, seq_len, chunk),
+        parts=("PREFIX", "REST"),
+        presend=(True, True, False),
+        inputs=lambda i, s: hidden[i][:, s : s + chunk],
+    )
+
+
+def _pressure_check(mesh, run, expected):
+    # Cross an automatic dispatch budget bucket while leaving the pinned reduction tree enough L1.
+    grid = mesh.compute_with_storage_grid_size()
+    programs = mesh.num_program_cache_entries()
+    extra = ttnn.empty(
+        (1, 1, grid.x * grid.y * 32, 1024),
+        device=mesh,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        memory_config=ttnn.L1_MEMORY_CONFIG,
+    )
+    try:
+        actual = run()
+        assert mesh.num_program_cache_entries() == programs
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    finally:
+        ttnn.deallocate(extra)
+
+
+def _check_partial_chunk(att, cache, slot, tail, depth, trim, expect_error):
+    # Different poison values after the live prefix must not change valid selections or output.
+    mesh, chunk = att.mesh, att.active_seq_len
+    join = ttnn.ConcatMesh2dToTensor(mesh, mesh_shape=mesh.shape, dims=(2, 3))
+    x = torch.randn(1, 1, chunk, att.hidden_size, dtype=torch.bfloat16, generator=torch.Generator().manual_seed(999))
+    dev = chunk_to_device(mesh, x, (2, 3))
+    for end in (depth + 1, tail + chunk):
+        with expect_error(ValueError, "Invalid DSA prefix"):
+            att(dev, cache, slot=slot, start=tail, end=end)
+    ttnn.deallocate(dev)
+    expected = None
+    for end in (depth, depth - trim, depth):
+        count = end - tail
+        padded = x.clone()
+        padded[:, :, count:] = 17 if end == depth else -23
+        dev = chunk_to_device(mesh, padded, (2, 3))
+        with selected_rows(att) as picked:
+            out = att(dev, cache, slot=slot, start=tail, end=end)
+        ids = global_ids(mesh, picked.pop()).reshape(chunk, -1)[:count]
+        actual = ttnn.to_torch(out, mesh_composer=join).reshape(chunk, -1)[:count].clone()
+        ttnn.deallocate(out)
+        ttnn.deallocate(dev)
+        assert (ids >= 0).all() and (ids <= torch.arange(tail, end)[:, None]).all()
+        assert (ids.sort(1).values.diff(dim=1) > 0).all() and ids.min() < tail - chunk
+        assert torch.isfinite(actual).all() and actual.abs().max() > 0
+        if expected is None:
+            expected, expected_ids = actual, ids
+        else:
+            torch.testing.assert_close(ids, expected_ids[:count], rtol=0, atol=0)
+            torch.testing.assert_close(actual, expected[:count], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "variant, mesh_device, seq_len, device_params, build",
+    [pytest.param(*c.values, _mla_dispatch_layers, id=c.id, marks=c.marks) for c in SPARSE_DISPATCH_LAYERS_CASES]
+    + [flash.dsa_case(flash.dispatch_layers, suffix="-1M-partial")],
+    indirect=["variant", "mesh_device", "device_params"],
+)
+@pytest.mark.skipif(not is_blackhole(), reason="DSA ops require Blackhole")
+@pytest.mark.timeout(0)
+def test_sparse_mla_dispatch_layers_chunked(
+    mesh_device, seq_len, device_params, variant, ds_layer, ds_checkpoint, ds_repo, monkeypatch, request, build
+):
+    """Compare dispatch with gather over every layer on identical inputs.
+
+    With index reuse, verify pre-sends and consumption of every prefetched prefix. For independent
+    selectors, seed the prefix once and force both transports on the last rotated gather window.
+    """
+    spec = build(mesh_device, request, seq_len, variant, device_params, ds_layer, ds_checkpoint, ds_repo, monkeypatch)
+    join = ttnn.ConcatMesh2dToTensor(mesh_device, dims=(2, 3), mesh_shape=mesh_device.shape)
+    results = {}
+    for dispatch in (True, False):
+        layers, forward = spec.stack(dispatch)
+        planner = layers[0]._dispatch
+        if spec.presend:
+            assert all((layer._dispatch is not None) == dispatch for layer in layers)
+            assert [layer._dispatch_next_layer for layer in layers] == [dispatch and flag for flag in spec.presend]
+        if dispatch and spec.prefix is not None:
+            cache, slot, depth, trim = spec.prefix
+            assert not layers[0]._full_layer_dispatches(spec.starts[0], None)
+            tail = depth // spec.chunk * spec.chunk
+            for _ in prefix_steps(layers[0], cache, slot, [tail]):
+                _check_partial_chunk(layers[0], cache, slot, tail, depth, trim, request.getfixturevalue("expect_error"))
+        if dispatch:
+            before = dict(planner.dispatches)
+        for start in spec.starts:
             indices = None
             for i, layer in enumerate(layers):
-                out = layer.forward(
-                    to_device(hidden[i][:, start : start + chunk]),
-                    rope_tensors,
-                    kvpe_cache,
-                    cache_layer_idx=i,
-                    actual_start=start,
-                    index_kv_cache=index_kv_cache,
-                    indexer_indices=indices,
-                    return_indexer_indices=indices is None,
-                )
-                if indices is None:
-                    out, indices = out
-                outs[(start, i)] = to_torch(out)
-            if dispatch:
-                # Every prefix sent beside an attention was read by the layer after it.
-                assert not layers[0].tt_ccl.sparse_kv_dispatch_planner.prefetched
-        if dispatch:  # the rows went through the dispatch: pre-sends and the rests after them
-            calls = layers[0]._dispatch.dispatches
-            for part in ("PREFIX", "REST"):
-                assert calls[part] > calls_before.get(part, 0), f"no {part} dispatch in this run: {dict(calls)}"
-        ttnn.synchronize_device(mesh_device)
-        return outs
+                x = chunk_to_device(mesh_device, spec.inputs(i, start).unsqueeze(0), (-2, -1))
 
-    sent, gathered = run(dispatch=True), run(dispatch=False)
-    for key in gathered:
-        start, i = key
-        assert torch.equal(sent[key], gathered[key]), (
-            f"layer {i} ({DISPATCH_LAYERS_INDEXER_TYPES[i]}), chunk at {start}: dispatched output differs from "
-            "gathered; "
-            f"{comp_pcc(gathered[key].float(), sent[key].float())[1]}"
-        )
-    logger.info(
-        f"[{variant.name}] dispatch across {num_layers} layers x {seq_len // chunk} chunks: bit-exact vs gather"
-    )
+                def run():
+                    nonlocal indices
+                    out, indices = forward(i, x, start, indices)
+                    result = ttnn.to_torch(out, mesh_composer=join).clone()
+                    ttnn.deallocate(out)
+                    return result
+
+                y = run()
+                if dispatch:
+                    results[start, i] = y
+                    if spec.prefix is not None:
+                        _pressure_check(mesh_device, run, y)
+                else:
+                    torch.testing.assert_close(y, results[start, i], atol=0, rtol=0)
+                ttnn.deallocate(x)
+            if dispatch:
+                assert not planner.prefetched
+        if dispatch:
+            for part in spec.parts:
+                assert planner.dispatches[part] > before.get(part, 0), f"no {part} dispatch: {planner.dispatches}"
+        ttnn.synchronize_device(mesh_device)
+    assert results
 
 
 def _chunked_cases():
