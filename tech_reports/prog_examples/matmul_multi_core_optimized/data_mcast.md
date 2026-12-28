@@ -175,9 +175,9 @@ You can see there are many arguments with which to experiment with, such as mcas
     in0_mcast_dest_noc_end_x
     in0_mcast_dest_noc_end_y
 
-## New Compute Kernel: Fused Bias Addition and Activation Functions
+## Compute Kernel: `bmm_large_block_zm`
 
-Like all the examples preceding, we call our compute kernel as usual, except here we introduce a new one called `bmm_large_block_zm`.
+Like all the examples preceding, we call our compute kernel as usual; this example reuses `bmm_large_block_zm`, the same non-fused matrix-multiply kernel used in the data reuse example.
 
 ``` cpp
 auto mm_kernel_id = tt_metal::CreateKernel(
@@ -190,40 +190,23 @@ auto mm_kernel_id = tt_metal::CreateKernel(
 
 a.  **Flow Control through Conditionals**
 
-When bias fusion is enabled ([FUSE_BIAS]{ title-ref}), intermediate results are directly packed and may not require reloading for subsequent operations within the same batch, indicated by [enable_reload = false]. We can employ this as a means of minimizing mem-to-mem operations.
+`last_out` is true only for the final block of the reduction. That block packs the finished result to the output circular buffer (`c_16`); every earlier block packs its partial sums to the intermediate buffer (`c_24`), and `spill` (`num_blocks > 1`) sets `enable_reload` so each later block reloads those partial sums before accumulating.
 
-For kernels without bias fusion or when the [PACKER_L1_ACC] is not defined, we determine whether intermediate results need to be reloaded based on the computation phase (ie. our [spill] condition and the current [block]{.title-ref}). This ensures that for operations that accumulate results over multiple blocks, intermediate data is correctly managed across iterations.
-
-b.  **Bias Broadcasting Mechanism**
-
-    ``` cpp
-    add_bcast_rows_init(mm_partials_cb_id, bias_cb_id);
-    for (uint32_t i = 0, j = 0; j < out_subblock_h; j++) {
-        uint32_t bcast_tile_idx = in1_index_subblock_offset;
-        for (uint32_t k = 0; k < out_subblock_w; k++, i++) {
-            add_tiles_bcast_rows(mm_partials_cb_id, bias_cb_id, i, bcast_tile_idx, i);
-            bcast_tile_idx++;
-        }
-    }
-    ```
-
-c.  **In-place Activation Function**
-
-    ``` cpp
-    #ifdef SFPU_OP_INIT_ACTIVATION
-    for (uint32_t i = 0; i < out_subblock_num_tiles; i++) {
-        SFPU_OP_FUNC_ACTIVATION
-    }
-    #endif
-    ```
-
-d.  **Handling Partial Results**
+b.  **Handling Partial Results**
 
     ``` cpp
     if (enable_reload) {
-        reload_from_cb_to_dst(in0_cb_id, in1_cb_id, mm_partials_cb_id, out_subblock_num_tiles, out_subblock_w, out_subblock_h, in0_block_w);
+        copy_init(tt::CBIndex::c_24);
+        cb_wait_front(tt::CBIndex::c_24, out_subblock_num_tiles);
+        for (uint32_t i = 0; i < out_subblock_num_tiles; i++) {
+            copy_tile(tt::CBIndex::c_24, i, i);
+        }
+        cb_pop_front(tt::CBIndex::c_24, out_subblock_num_tiles);
+        matmul_init(tt::CBIndex::c_0, tt::CBIndex::c_1);
     }
     ```
+
+Fused bias and activation variants of this kernel live in the TT-NN matmul op (for example `ttnn/cpp/ttnn/operations/matmul/device/kernels/compute/bmm_large_block_zm_fused_bias_activation.cpp`) and are not used by this example.
 
 ## Semaphores
 
