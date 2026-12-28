@@ -49,7 +49,7 @@ Watcher features can be disabled individually using the following environment va
    export TT_METAL_WATCHER_DISABLE_ASSERT=1
    export TT_METAL_WATCHER_DISABLE_PAUSE=1
    export TT_METAL_WATCHER_DISABLE_RING_BUFFER=1
-   export TT_METAL_WATCHER_DISABLE_NOC_SANITIZE=1
+   export TT_METAL_WATCHER_DISABLE_SANITIZE_NOC=1
    export TT_METAL_WATCHER_DISABLE_WAYPOINT=1
    export TT_METAL_WATCHER_DISABLE_STACK_USAGE=1
    export TT_METAL_WATCHER_DISABLE_ETH_LINK_STATUS=1
@@ -281,7 +281,7 @@ The * can be one of: READ, WRITE or ATOMIC indicating whether the delays will be
 transactions. Finally, the delay can be set for a specific RISCs (BRISC, NCRISC, TRISC0, TRISC1, TRISC2) through the
 environment variable ``TT_METAL_*_DEBUG_DELAY_RISCVS``: (one of: BR,NC,TR0,TR1,TR2); if not set, the delay
 is applied to all RISCs.
-Note that ``TT_METAL_WATCHER`` must be set and ``TT_METAL_WATCHER_DISABLE_NOC_SANITIZE`` must not be
+Note that ``TT_METAL_WATCHER`` must be set and ``TT_METAL_WATCHER_DISABLE_SANITIZE_NOC`` must not be
 set for the delays to be applied.
 
 For example, the following command will run the EltwiseBinaryAdd unit test with a delay of 10 iterations added to both READ and WRITE
