@@ -22,7 +22,9 @@ only), then lowers each layer's busiest chip greedily, up to ``STEPS_PER_LAYER``
 chip from its home slot into a free spare slot of a partner chip that does not hold it yet, and a swap of a home
 expert of the busiest chip with a home expert of a partner chip. Steps of all layers are admitted by descending gain
 while each chip has joined fewer than ``MOVES_PER_CHIP`` moves at this boundary (a swap joins both chips, a copy its
-source and target), which bounds the boundary's move time on every chip; a refused step ends its layer's plan.
+source and target), which bounds the boundary's move time on every chip; a refused step ends its layer's plan. A move
+holds both of its chips and each chip runs its moves in queue order, so ``_queue_order`` then queues them so that chips
+wait little for a busy partner; only moves of one layer share slots and must keep their order.
 
 Partners share a mesh column (``PARTNER_AXES``), so an expert and its replicas stay in its home column and its rows
 still go back to its tokens' chips in that column, which sum the token's local experts in top-k order before the
@@ -35,13 +37,16 @@ each expert's labels (``expert_counts``). The model's ``label_table`` is the onl
 reads it and returns the next one.
 
 ``OnlineExpertSwaps`` is the boundary step with lag 2: after chunk k it enqueues a non-blocking read of chunk k's
-ledger, then waits for chunk k-1's (finished on device, since chunk k is queued behind it) and plans from it while
-chunk k runs; before chunk k+1 it applies that plan, all moves and then one label-table write on the one command
-queue, so chunk k+1 sees new weights and new labels together.
+ledger, then waits for chunk k-1's (finished on device, since chunk k is queued behind it) and plans while chunk k
+runs; before chunk k+1 it applies that plan, all moves and then one label-table write on the one command queue, so
+chunk k+1 sees new weights and new labels together. It plans from a running average of the counts so far, each chunk
+weighing ``COUNT_DECAY`` of the next: one chunk's counts are a noisy guess of a later chunk's, and moves that follow
+the noise use up the budget.
 """
 
 import heapq
 import time
+from collections import deque
 
 import torch
 from loguru import logger
@@ -51,7 +56,11 @@ import ttnn
 # Swaps and copies per chip per boundary.
 MOVES_PER_CHIP = 4
 STEPS_PER_LAYER = 24
+# Weight of older chunks in the planned counts.
+COUNT_DECAY = 0.85
 MIN_GAIN_US = 20.0
+# Time a move holds both chips: one send, or two and a local copy.
+MOVE_US = {"copy": 870.0, "swap": 2040.0}
 # Busiest chip's heaviest experts tried as replicas.
 REPLICA_CANDIDATES = 3
 # Mesh axes a partner may differ along; (0,) keeps columns.
@@ -273,6 +282,33 @@ def _layer_steps(
     return steps
 
 
+def _queue_order(
+    moves: list[tuple[int, str, int, int]], num_chips: int, experts_per_chip: int
+) -> list[tuple[int, str, int, int]]:
+    """``moves`` reordered across layers: next is the move that can start first, ties to the chip with most work left."""
+    chips = [(a // experts_per_chip, b // experts_per_chip) for _, _, a, b in moves]
+    by_layer = {}
+    free, work = [0.0] * num_chips, [0.0] * num_chips
+    for i, (row, kind, _, _) in enumerate(moves):
+        by_layer.setdefault(row, []).append(i)
+        for chip in set(chips[i]):
+            work[chip] += MOVE_US[kind]
+    queues = [deque(layer) for layer in by_layer.values()]
+    order = []
+    while queues:
+        queue = min(queues, key=lambda q: (max(free[c] for c in chips[q[0]]), -max(work[c] for c in chips[q[0]])))
+        i = queue.popleft()
+        order.append(moves[i])
+        cost = MOVE_US[moves[i][1]]
+        end = max(free[chip] for chip in chips[i]) + cost
+        for chip in set(chips[i]):
+            free[chip] = end
+            work[chip] -= cost
+        if not queue:
+            queues.remove(queue)
+    return order
+
+
 def plan_moves(
     labels: torch.Tensor, counts: torch.Tensor, mesh_shape: tuple[int, int], experts_per_chip: int
 ) -> tuple[list[tuple[int, str, int, int]], torch.Tensor, torch.Tensor, int]:
@@ -301,6 +337,7 @@ def plan_moves(
         taken[row] += 1
         if taken[row] < len(steps[row]):
             heapq.heappush(heap, (-steps[row][taken[row]][0], row))
+    moves = _queue_order(moves, chips, experts_per_chip)
     return moves, label_rows(owner, num_experts, experts_per_chip, slices), torch.tensor(joined), dropped
 
 
@@ -312,13 +349,17 @@ class OnlineExpertSwaps:
         self.boundaries = []
         self._read = None
         self._plan = None
+        self._counts = 0
+        self._weight = 0
 
     def reset(self) -> None:
-        """Drops the pending ledger read and plan, so the chunks run so far (a warm-up) place nothing."""
+        """Drops the pending ledger read, the plan and the counts, so the chunks run so far (a warm-up) place nothing."""
         if self._read is not None:
             ttnn.event_synchronize(self._read[1])
         self._read = None
         self._plan = None
+        self._counts = 0
+        self._weight = 0
 
     def before_chunk(self) -> None:
         """Applies the pending plan: every move, then one label-table write."""
@@ -339,7 +380,7 @@ class OnlineExpertSwaps:
         )
 
     def after_chunk(self) -> None:
-        """Enqueues the ledger read of the chunk just queued, then plans from the previous chunk's counts."""
+        """Enqueues the ledger read of the chunk just queued, then plans from the counts up to the previous chunk."""
         start = time.perf_counter()
         model = self.model
         shards = ttnn.get_device_tensors(model.route_ledger)[: model.mesh_device.shape[1]]
@@ -349,10 +390,14 @@ class OnlineExpertSwaps:
             return
         hosts, event, labels = previous
         ttnn.event_synchronize(event)
-        counts = expert_counts([ttnn.to_torch(host) for host in hosts], labels)
+        self._counts = COUNT_DECAY * self._counts + expert_counts([ttnn.to_torch(host) for host in hosts], labels)
+        self._weight = COUNT_DECAY * self._weight + 1
         planned = time.perf_counter()
         moves, labels, joined, dropped = plan_moves(
-            model.label_table, counts, tuple(model.mesh_device.shape), model.moes[0].experts_per_chip
+            model.label_table,
+            self._counts / self._weight,
+            tuple(model.mesh_device.shape),
+            model.moes[0].experts_per_chip,
         )
         end = time.perf_counter()
         self._plan = {

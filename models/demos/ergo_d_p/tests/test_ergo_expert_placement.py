@@ -9,12 +9,18 @@ layers want more moves than the per-chip budget allows, so the budget is what st
 slots per chip (swaps only) and with one spare slot per chip (swaps and replica copies).
 """
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
 from models.demos.ergo_d_p.tt import expert_placement
 from models.demos.ergo_d_p.tt.expert_placement import (
+    COUNT_DECAY,
+    MOVE_US,
     MOVES_PER_CHIP,
+    OnlineExpertSwaps,
+    _queue_order,
     expert_counts,
     label_rows,
     layer_us,
@@ -154,3 +160,61 @@ def test_counts_map_back_to_experts():
     column_of_label = torch.arange(epc * CHIPS) // (MESH_SHAPE[0] * epc)
     shards = [torch.where(column_of_label == column, by_label, 0).int() for column in range(MESH_SHAPE[1])]
     assert torch.equal(expert_counts(shards, labels), counts)
+
+
+def test_queue_order_keeps_layers_and_cuts_waiting():
+    def finish_us(moves):
+        free = [0.0] * CHIPS
+        for _, kind, a, b in moves:
+            free[a // epc] = free[b // epc] = max(free[a // epc], free[b // epc]) + MOVE_US[kind]
+        return max(free)
+
+    epc, rows = HOMES_PER_CHIP + 1, MESH_SHAPE[0]
+    draw = torch.randint(0, 1 << 16, (60, 4), generator=torch.Generator().manual_seed(0)).tolist()
+    planned = []
+    for layer, column, row, kind in draw:
+        chip, partner = (column % MESH_SHAPE[1] * rows + r % rows for r in (row, row + 1))
+        planned.append((layer % LAYERS, "swap" if kind % 4 == 0 else "copy", chip * epc, partner * epc + 1))
+    queued = _queue_order(planned, CHIPS, epc)
+    assert len(queued) == len(planned)
+    for layer in range(LAYERS):
+        assert [m for m in queued if m[0] == layer] == [m for m in planned if m[0] == layer], f"layer {layer} reordered"
+    assert finish_us(queued) < finish_us(planned)
+
+
+def test_plan_averages_counts_until_reset(monkeypatch):
+    chunks = [skewed_counts(seed) for seed in range(3)]
+    ledger, planned = iter(chunks + chunks), []
+    device = SimpleNamespace(
+        get_device_tensors=lambda _: [None] * MESH_SHAPE[1],
+        from_device=lambda shard, blocking: shard,
+        record_event=lambda mesh_device, *_: None,
+        event_synchronize=lambda event: None,
+        to_torch=lambda host: host,
+    )
+    monkeypatch.setattr(expert_placement, "ttnn", device)
+    monkeypatch.setattr(expert_placement, "expert_counts", lambda columns, labels: next(ledger))
+    monkeypatch.setattr(
+        expert_placement,
+        "plan_moves",
+        lambda labels, counts, *_: planned.append(counts) or ([], labels, torch.zeros(CHIPS), 0),
+    )
+    swaps = OnlineExpertSwaps(
+        SimpleNamespace(
+            mesh_device=SimpleNamespace(shape=MESH_SHAPE),
+            route_ledger=None,
+            label_table=home_table(1),
+            moes=[SimpleNamespace(experts_per_chip=HOMES_PER_CHIP + 1)],
+            moe_layer_ids=list(range(LAYERS)),
+        )
+    )
+    for _ in range(4):
+        swaps.after_chunk()
+    weights = [COUNT_DECAY**2, COUNT_DECAY, 1]
+    assert torch.equal(planned[0], chunks[0].float()), "the first plan must use the first chunk's counts alone"
+    expected = sum(w * c for w, c in zip(weights, chunks)) / sum(weights)
+    assert torch.allclose(planned[2], expected), "older chunks must weigh COUNT_DECAY less per chunk"
+    swaps.reset()
+    swaps.after_chunk()
+    swaps.after_chunk()
+    assert torch.equal(planned[3], chunks[0].float()), "reset must forget earlier counts"
