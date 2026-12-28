@@ -10,7 +10,8 @@ Log lines the test prints, one per line, from the line start:
   FDC iteration n=<i> elapsed_s=<s>          after each iteration; elapsed from the start of iteration 0
   FDC pcc value=<pcc>                        optional: iteration 0 vs a host reference, where one exists
   FDC determinism n=<i> result=match         iteration i vs iteration 0, every iteration after 0
-  FDC determinism n=<i> result=differ mesh=<r>,<c>;<r>,<c>
+  FDC determinism n=<i> result=differ mesh=<r>,<c>;<r>,<c> elements=<e>;<e> max_abs=<d>;<d>
+                                             per differing chip: elements whose bits differ, max abs difference
   FDC done iterations=<n> duration_s=<s>     last line of a run that reached its end
 
 load.json: {"requested": <load_plan.plan()>, "achieved": [{"iteration": i, "moe_rows": [[r, c, rows], ...],
@@ -124,6 +125,13 @@ def load_check(doc: dict, lim: Limits, last: int) -> tuple[dict, str | None]:
     return out, None
 
 
+def _differ_detail(d: dict[str, str]) -> str:
+    text = f"iteration {d['n']} differs on mesh {d.get('mesh', '?')}"
+    if "elements" in d:
+        text += f" (elements {d['elements']}, max abs {d.get('max_abs', '?')})"
+    return text
+
+
 def _differ_devices(mesh: list[tuple[int, int]], chip_map: list | None, chips: dict) -> list[dict]:
     """Host identity joined on BDF from the step's own chip map; a mesh coord alone when the map lacks it."""
     by_mesh = {tuple(e["mesh"]): e for e in chip_map or [] if "mesh" in e}
@@ -179,7 +187,7 @@ def classify(
     if differ:
         first = differ[0]
         mesh = _mesh_list(first.get("mesh", ""))
-        details = [f"iteration {d['n']} differs on mesh {d.get('mesh', '?')}" for d in differ[:8]]
+        details = [_differ_detail(d) for d in differ[:8]]
         devices = _differ_devices(mesh, chip_map, chips)
         why = f"output differs from iteration 0 at iteration {first['n']} ({len(differ)} of {len(det)} checks)"
         return Result(Status.FAIL, why, details), devices, metrics

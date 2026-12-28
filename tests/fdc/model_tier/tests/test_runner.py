@@ -181,7 +181,10 @@ def test_pass_without_pcc_line():
 def test_fail_not_bit_exact_names_the_chips():
     r, devices, m = _classify("smoke_differ.txt", chip_map=CHIP_MAP)
     assert (r.status, r.reason) == (Status.FAIL, "output differs from iteration 0 at iteration 3 (2 of 4 checks)")
-    assert r.details == ["iteration 3 differs on mesh 1,2;5,3", "iteration 4 differs on mesh 1,2"]
+    assert r.details == [
+        "iteration 3 differs on mesh 1,2;5,3 (elements 12;1, max abs 0.03125;inf)",
+        "iteration 4 differs on mesh 1,2",
+    ]
     assert m["deterministic"] is False
     by_mesh = {tuple(e["mesh"]): e for e in CHIP_MAP}
     for d, mesh in zip(devices, [(1, 2), (5, 3)]):

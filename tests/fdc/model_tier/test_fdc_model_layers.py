@@ -168,13 +168,20 @@ def chip_map(mesh_device) -> list[dict]:
     return out
 
 
-def shard_bits(tensor) -> list[torch.Tensor]:
-    """Every chip's shard as raw bits: a float compare would take -0 for +0 and fail an unchanged NaN."""
-    out = []
-    for d in ttnn.get_device_tensors(tensor):
-        h = ttnn.to_torch(d)
-        out.append(h.view(torch.int16) if h.element_size() == 2 else h.view(torch.int32))
-    return out
+def shards(tensor) -> list[torch.Tensor]:
+    return [ttnn.to_torch(d) for d in ttnn.get_device_tensors(tensor)]
+
+
+def bits(t: torch.Tensor) -> torch.Tensor:
+    """Raw bits: a float compare would take -0 for +0 and fail an unchanged NaN."""
+    return t.view(torch.int16) if t.element_size() == 2 else t.view(torch.int32)
+
+
+def shard_delta(ref: torch.Tensor, got: torch.Tensor) -> tuple[int, float]:
+    """(elements whose bits differ, max abs difference among them); a NaN on one side counts as inf."""
+    mask = bits(ref) != bits(got)
+    diff = (got.float() - ref.float()).abs().nan_to_num(nan=float("inf"))[mask]
+    return int(mask.sum()), float(diff.max()) if diff.numel() else 0.0
 
 
 def gather_rows(tensor, mesh_shape, sp_axis: int, hidden: int) -> torch.Tensor:
@@ -722,7 +729,7 @@ def replay_loop(mesh_device, layer, env: FdcEnv, load_doc: dict, load_path: Path
         ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=True)
         replay_s = time.time() - start
         t = time.time()
-        ref = shard_bits(out)
+        ref = shards(out)
         read_s = time.time() - t
         rows0 = moe_rows(layer.ffn, STAGE.chunk)
         load_doc["achieved"] = [achieved(layer, rows0, 0)]
@@ -741,11 +748,19 @@ def replay_loop(mesh_device, layer, env: FdcEnv, load_doc: dict, load_path: Path
             for _ in range(replays - 1):
                 ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=False)
             ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=True)
-            bits = shard_bits(out)
+            got = shards(out)
             cols = mesh_device.shape[1]
-            differ = [i for i, (a, b) in enumerate(zip(ref, bits)) if not torch.equal(a, b)]
+            differ = [i for i, (a, b) in enumerate(zip(ref, got)) if not torch.equal(bits(a), bits(b))]
             if differ:
-                fdc("determinism", n=n, result="differ", mesh=";".join(f"{i // cols},{i % cols}" for i in differ))
+                deltas = [shard_delta(ref[i], got[i]) for i in differ]
+                fdc(
+                    "determinism",
+                    n=n,
+                    result="differ",
+                    mesh=";".join(f"{i // cols},{i % cols}" for i in differ),
+                    elements=";".join(str(e) for e, _ in deltas),
+                    max_abs=";".join(f"{m:.6g}" for _, m in deltas),
+                )
             else:
                 fdc("determinism", n=n, result="match")
             elapsed = time.time() - start

@@ -346,7 +346,7 @@ Test -> runner contract (`verdict.py`). The test measures and logs; the runner a
 |---|---|
 | `FDC iteration n=<i> elapsed_s=<s>` | after each iteration; elapsed from the start of iteration 0. Iteration 0 = the first replay; every later iteration = `replays` replays back to back, `replays` set so the read-back is at most 10% of an iteration (`FDC replays per_iteration=` line) |
 | `FDC pcc value=<pcc>` | `kimi-k3.1-l1` only (no prefix): the MoE block's output in the eager warm-up vs the host MoE reference (`tests/moe_block/block_cases.py` `_k3_reference`, same biased router) on 64 strided rows. That reference's own floor is 0.965 (`MODELS["kimi_k3_1"]`) |
-| `FDC determinism n=<i> result=match` / `result=differ mesh=<r>,<c>;...` | every iteration after 0: its last replay's output vs iteration 0's, raw bits per chip |
+| `FDC determinism n=<i> result=match` / `result=differ mesh=<r>,<c>;... elements=<e>;... max_abs=<d>;...` | every iteration after 0: its last replay's output vs iteration 0's, raw bits per chip; per differing chip, the count of differing elements and the max abs difference (logged only, the gate stays bit-exact) |
 | `FDC done iterations=<n> duration_s=<s>` | last line of a run that reached `duration_s` |
 | `FDC progress n=<i> elapsed_s=<s>` | soak, every `progress_s`; info |
 | `FDC_OUT/load.json` | `{"requested": load_plan.plan(), "achieved": [{"iteration", "moe_rows": [[r,c,n]], "idx_picks": [[r,c,n]]}]}`: iteration 0, plus the last in soak |

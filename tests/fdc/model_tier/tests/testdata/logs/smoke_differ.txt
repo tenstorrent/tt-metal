@@ -13,7 +13,7 @@ FDC determinism n=1 result=match
 FDC iteration n=2 elapsed_s=151.8
 FDC determinism n=2 result=match
 FDC iteration n=3 elapsed_s=227.7
-FDC determinism n=3 result=differ mesh=1,2;5,3
+FDC determinism n=3 result=differ mesh=1,2;5,3 elements=12;1 max_abs=0.03125;inf
 FDC iteration n=4 elapsed_s=303.6
 FDC determinism n=4 result=differ mesh=1,2
 FDC done iterations=5 duration_s=303.6
