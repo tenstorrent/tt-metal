@@ -72,8 +72,16 @@ JOB_KEYS = frozenset(
         # Request keys of the reference path (`C2SRequest.ref_pool`, `vsa_coarse`).
         "ref_pool",
         "vsa_coarse",
+        # The step cache of the request (the pipeline's `step_cache` argument: a dict of STEP_CACHE_KEYS, any mode)
+        # and the one-window-per-full-grid-stage switch (`C2SRequest.windows_fixed`, every mode but off).
+        "step_cache",
+        "windows_fixed",
     }
 )
+# `step_cache_minimax_h3.STEP_CACHE_KEYS`: the threshold on block 0's relative change, the warm-up steps, the cap on
+# cached steps in a row (null = none) and the TaylorSeer order (0 or 1).
+STEP_CACHE_KEYS = ("threshold", "warmup", "max_consecutive", "taylorseer")
+TAYLORSEER_ORDERS = (0, 1)
 
 PIPELINE_CLASSES = ("base", "turbo", "hyperflow", "fast", "flash", "pdd")
 ADAPTER_CLASSES = ("turbo", "hyperflow", "fast")
@@ -152,11 +160,49 @@ def load_jobs(path) -> tuple:
             raise ValueError(f"{path}: job {name!r} has unknown keys {sorted(unknown)}")
         try:
             conditioning_spec(job)
+            step_cache_setting(job)
+            if not isinstance(job.get("windows_fixed", False), bool):
+                raise ValueError(f"'windows_fixed' must be true or false, got {job.get('windows_fixed')!r}")
         except ValueError as error:
             raise ValueError(f"{path}: job {name!r}: {error}") from None
     if len(set(names)) != len(names):
         raise ValueError(f"{path}: job names must be unique, got {names}")
     return defaults, jobs
+
+
+def step_cache_setting(job: dict):
+    """The job's `step_cache` as the pipeline will read it (`step_cache_minimax_h3.step_cache_setting`'s rule, without
+    the pipeline code): None when the key is absent or null, else the dict with every key present and typed; a
+    threshold of 0 is off and gives None too. Raises on a malformed value."""
+    value = job.get("step_cache")
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError(f"'step_cache' must be an object of {STEP_CACHE_KEYS} or null, got {value!r}")
+    unknown = set(value) - set(STEP_CACHE_KEYS)
+    if unknown:
+        raise ValueError(f"'step_cache' has unknown keys {sorted(unknown)}; the keys are {STEP_CACHE_KEYS}")
+    if value.get("threshold") is None:
+        raise ValueError("'step_cache' needs 'threshold' (0 = off)")
+    try:
+        threshold = float(value["threshold"])
+        warmup = int(value.get("warmup") or 0)
+        cap = value.get("max_consecutive")
+        cap = None if cap is None else int(cap)
+        order = int(value.get("taylorseer") or 0)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"'step_cache': {error}") from None
+    if threshold == 0.0:
+        return None
+    if not threshold > 0.0:
+        raise ValueError(f"'step_cache': threshold must be a positive number, got {threshold!r}")
+    if warmup < 0:
+        raise ValueError(f"'step_cache': warmup must be 0 or more steps, got {warmup!r}")
+    if cap is not None and cap < 1:
+        raise ValueError(f"'step_cache': max_consecutive must be null or 1 or more, got {cap!r}")
+    if order not in TAYLORSEER_ORDERS:
+        raise ValueError(f"'step_cache': taylorseer must be one of {TAYLORSEER_ORDERS}, got {order!r}")
+    return {"threshold": threshold, "warmup": warmup, "max_consecutive": cap, "taylorseer": order}
 
 
 # ---------------------------------------------------------------------------------------------- conditioning inputs
@@ -685,6 +731,8 @@ __all__ = [
     "PIPELINE_BLOCK_KEYS",
     "PIPELINE_CLASSES",
     "PIPELINE_PLAIN_KEYS",
+    "STEP_CACHE_KEYS",
+    "TAYLORSEER_ORDERS",
     "ConditioningSpec",
     "PipelineSpec",
     "ReferenceSpec",
@@ -704,4 +752,5 @@ __all__ = [
     "resolve_dit_fsdp",
     "resolve_dynamic_length",
     "resolve_vsa",
+    "step_cache_setting",
 ]

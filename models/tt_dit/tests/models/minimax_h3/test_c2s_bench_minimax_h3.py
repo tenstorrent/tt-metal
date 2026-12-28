@@ -24,6 +24,9 @@ dump_states; `dump_states` writes the kept states into <job>/states/) and the ha
     delete_y4m    remove video.y4m after the mp4 and the hashes are written
     clip          score CLIP prompt alignment on 8 frames (as the e2e test does for run 0)
     note          free text, copied into the row
+    step_cache    the pipeline's `step_cache` argument (any mode): {"threshold", "warmup", "max_consecutive",
+                  "taylorseer"}; the row records what every stage's cache did (`stage_step_cache`)
+    windows_fixed one attention window over each full-grid stage (`C2SRequest.windows_fixed`, every mode but off)
 
 A job may carry conditioning inputs by asset file name (`c2s_bench_jobs`): `image` / `last_image` (fl2va) or
 `references` (ref2va), resolved against `assets_dir` and loaded as the repo's flash and PDD benches load them. A
@@ -65,6 +68,7 @@ from models.common.utility_functions import is_blackhole
 from models.perf.benchmarking_utils import BenchmarkProfiler
 
 from ....models.transformers.minimax_h3.sol_attn import MiniMaxH3SolConfig
+from ....models.transformers.minimax_h3.step_cache_minimax_h3 import STEP_CACHE_KEYS, TAYLORSEER_ORDERS
 from ....pipelines.events import profiler_event_callback
 from ....pipelines.minimax_h3.c2s_channel_handover import file_sha256
 from ....pipelines.minimax_h3.c2s_minimax_h3 import summarize_times
@@ -106,6 +110,8 @@ from .test_e2e_wall_minimax_h3 import mux_mp4, rgb_frames_from_y4m, write_y4m_wa
 assert c2s_bench_jobs.FLASH_SUBFOLDERS == FLASH_SUBFOLDERS, "c2s_bench_jobs.FLASH_SUBFOLDERS is out of date"
 assert c2s_bench_jobs.MODEL_NAME == MODEL_NAME, "c2s_bench_jobs.MODEL_NAME is out of date"
 assert c2s_bench_jobs.VSA_SPARSITY_ENV == VSA_SPARSITY_ENV, "c2s_bench_jobs.VSA_SPARSITY_ENV is out of date"
+assert c2s_bench_jobs.STEP_CACHE_KEYS == STEP_CACHE_KEYS, "c2s_bench_jobs.STEP_CACHE_KEYS is out of date"
+assert c2s_bench_jobs.TAYLORSEER_ORDERS == TAYLORSEER_ORDERS, "c2s_bench_jobs.TAYLORSEER_ORDERS is out of date"
 
 _JOB_KEYS = {
     "name",
@@ -154,6 +160,9 @@ _JOB_KEYS = {
     "assets_dir",
     "ref_pool",
     "vsa_coarse",
+    # The step cache of the request (a pipeline argument, any mode) and the fixed-window switch (every mode but off).
+    "step_cache",
+    "windows_fixed",
 }
 assert _JOB_KEYS == set(c2s_bench_jobs.JOB_KEYS), "the harness and c2s_bench_jobs disagree on the job keys"
 # `create_pipeline` kwargs a jobs file may set in its defaults["pipeline"] (besides the keys `_pipeline_build` handles).
@@ -199,6 +208,8 @@ _REFERENCE_KEYS = ("ref_pool", "vsa_coarse")
 # Attention windows: every mode but off. "window" is one of them when it is a list ([wt, wh, ww]) and a mode
 # c2s setting when it is a dict; the request class tells them apart.
 _ATTENTION_KEYS = ("window", "attn_window", "attn_windows", "windows", "attn_force_sparse", "attn_dense_above")
+# Switches of every mode but off (false is the same as absent, so mode off may carry them unset).
+_SWITCH_KEYS = ("windows_fixed",)
 
 # Denoise stage of the unchanged pipeline for the 15 s 1344x768 fox request (50 sigma points, seed 0): one measurement
 # through this harness with mode off at main b2782108 on one Blackhole galaxy (mesh 4x8) at 130 W. Rows of that shape
@@ -460,17 +471,17 @@ def _c2s_request(job: dict) -> dict:
             request["decode"] = job["decode"]
         if "audio_noise" in job:
             request["audio_noise"] = job["audio_noise"]
-        for key in _ATTENTION_KEYS + _STATE_KEYS + _REFERENCE_KEYS:
+        for key in _ATTENTION_KEYS + _STATE_KEYS + _REFERENCE_KEYS + _SWITCH_KEYS:
             if key in job:
                 request[key] = job[key]
     elif (
         any(job.get(key) is not None for key in _ATTENTION_KEYS)
-        or any(job.get(key) for key in _STATE_KEYS)
+        or any(job.get(key) for key in _STATE_KEYS + _SWITCH_KEYS)
         or any(job.get(key) is not None for key in _REFERENCE_KEYS)
     ):
         raise ValueError(
-            f"job {job.get('name')!r}: {list(_ATTENTION_KEYS + _STATE_KEYS + _REFERENCE_KEYS)} do not go with "
-            "mode 'off'"
+            f"job {job.get('name')!r}: {list(_ATTENTION_KEYS + _STATE_KEYS + _REFERENCE_KEYS + _SWITCH_KEYS)} do "
+            "not go with mode 'off'"
         )
     return request
 
@@ -515,6 +526,10 @@ def _run_job(pipeline, job: dict, directory: Path, row: dict, off_denoise: dict)
     if job.get("steps") is not None:
         gen["num_inference_steps"] = steps
     request = _c2s_request(job)
+    # The step cache (any mode): the pipeline's own argument, checked as the pipeline checks it; None = no hook.
+    step_cache = c2s_bench_jobs.step_cache_setting(job)
+    if step_cache is not None:
+        gen["step_cache"] = step_cache
     dump_latents = bool(job.get("dump_latents", False))
     conditioning = conditioning_spec(job)
     row.update(
@@ -525,6 +540,8 @@ def _run_job(pipeline, job: dict, directory: Path, row: dict, off_denoise: dict)
             "steps": steps,
             "steps_from": "job" if job.get("steps") is not None else "pipeline class default",
             "retime": request.get("retime", True) if request["mode"] == "c2s" else None,
+            "step_cache_setting": step_cache,
+            "windows_fixed": bool(request.get("windows_fixed", False)),
             "duration_s": duration_s,
             "frames": expected_frames,
             "canvas": f"{width}x{height}",
@@ -565,6 +582,7 @@ def _run_job(pipeline, job: dict, directory: Path, row: dict, off_denoise: dict)
         row["warm_decode_error"] = warm_output.c2s["decode_error"]
         row["warm_forward_s"] = warm_output.c2s["forward_s"]
         row["warm_attention"] = _attention_summary(warm_output.c2s)
+        row["warm_step_cache"] = warm_output.c2s.get("step_cache")
         del warm_output
         gc.collect()
 
@@ -682,6 +700,17 @@ def _run_job(pipeline, job: dict, directory: Path, row: dict, off_denoise: dict)
             # (window, kept fraction, whether the mask was already on the device, its build and upload seconds).
             "attention": _attention_summary(report),
             "forward_attention": [entry for stage in report["stages"] for entry in stage.get("attention") or []],
+            # The step cache: the request's totals and knobs (None without one), and per stage what its own cache
+            # did (knobs, path, steps computed / cached, which steps, the block-0 relative change by step).
+            "step_cache": report.get("step_cache"),
+            "stage_step_cache": [stage.get("step_cache") for stage in report["stages"]],
+            "stage_computed_steps": [
+                None if stage.get("step_cache") is None else stage["step_cache"]["computed"]
+                for stage in report["stages"]
+            ],
+            "stage_cached_steps": [
+                None if stage.get("step_cache") is None else stage["step_cache"]["cached"] for stage in report["stages"]
+            ],
             # Against the unchanged pipeline's denoise stage. Only for a request of the baseline's shape.
             "baseline_denoise_s": BASELINE_DENOISE_S,
             "baseline_denoise_source": BASELINE_DENOISE_SOURCE,

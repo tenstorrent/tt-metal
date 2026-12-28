@@ -121,6 +121,8 @@ def test_job_keys_hold_the_old_set_and_the_conditioning_keys():
         "assets_dir",
         "ref_pool",
         "vsa_coarse",
+        "step_cache",
+        "windows_fixed",
     }
     assert J.PIPELINE_CLASSES == ("base", "turbo", "hyperflow", "fast", "flash", "pdd")
     assert set(J.C2S_REFERENCE_CLASSES) == {"base", "hyperflow", "flash", "pdd"}
