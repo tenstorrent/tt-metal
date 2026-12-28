@@ -13,8 +13,8 @@ from helpers.compressed_utils import (
     generate_exact_assignment,
     run_compressed,
 )
-from helpers.llk_params import CustomMmDestLayout, DestSync
-from helpers.param_config import parametrize
+from helpers.llk_params import CustomMmDestLayout, DestAccumulation, DestSync
+from helpers.param_config import max_dest_tiles, parametrize
 from helpers.test_variant_parameters import CUSTOM_MM_CALLS
 from helpers.tile_constants import DEFAULT_TILE_C_DIM, DEFAULT_TILE_R_DIM
 
@@ -212,11 +212,14 @@ def test_matmul_custom_compressed_interleaved(shape, formats, interleave_n):
 # so tile-kernel vs face-kernel on identical compression is a controlled comparison.
 # Exact-count (not sampled) so the small shapes below still hit the target shares.
 
+# The seed of that weight assignment, for every test of the DeepSeek grids in this file
+DEEPSEEK_SEED = 0
+
 
 @blackhole_only
 @parametrize(
     shape=DEEPSEEK_SHAPES,
-    seed=[0],
+    seed=[DEEPSEEK_SEED],
 )
 def test_matmul_custom_compressed_deepseek(shape, seed):
     M, K, N = shape
@@ -327,14 +330,11 @@ def test_matmul_custom_compressed_in0_block(M, rt_dim, K, N, dest_layout, dest_s
 
 # The DeepSeek weight grids under an in0 of one and of two tile-rows of [32, 32] tiles.
 DEEPSEEK_IN0_TILE_ROWS = [1, 2]
-# The weight assignment test_matmul_custom_compressed_deepseek runs
-DEEPSEEK_IN0_BLOCK_SEED = 0
-# [32, 32] output tiles a 16-bit SyncHalf DEST holds
-SYNC_HALF_FULL_TILES = 8
 
 
 def run_deepseek_in0_block(shape, rt_dim, seed, **perf_kwargs):
-    # The DEST sync follows the output: 8x7 under two tile-rows is 14 output tiles, which needs the SyncFull DEST.
+    # The DEST sync follows the output: 8x7 under two tile-rows is 14 [32, 32] output tiles, more than the SyncHalf
+    # section of a 16-bit DEST holds, so it needs the SyncFull DEST.
     _, K, N = shape
     assignment = generate_exact_assignment(K, N, DEEPSEEK_T420, seed=seed)
     output_tiles = rt_dim * (N // DEFAULT_TILE_C_DIM)
@@ -345,7 +345,9 @@ def run_deepseek_in0_block(shape, rt_dim, seed, **perf_kwargs):
         assignment,
         dest_layout=CustomMmDestLayout.Default,
         dest_sync=(
-            DestSync.Half if output_tiles <= SYNC_HALF_FULL_TILES else DestSync.Full
+            DestSync.Half
+            if output_tiles <= max_dest_tiles(DestAccumulation.No, DestSync.Half)
+            else DestSync.Full
         ),
         rt_dim=rt_dim,
         **perf_kwargs,
@@ -358,7 +360,7 @@ def run_deepseek_in0_block(shape, rt_dim, seed, **perf_kwargs):
     rt_dim=DEEPSEEK_IN0_TILE_ROWS,
 )
 def test_matmul_custom_compressed_deepseek_in0_block(shape, rt_dim):
-    run_deepseek_in0_block(shape, rt_dim, DEEPSEEK_IN0_BLOCK_SEED)
+    run_deepseek_in0_block(shape, rt_dim, DEEPSEEK_SEED)
 
 
 # ---------------------------------------------------------------------------
