@@ -1,0 +1,251 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+#
+# SPDX-License-Identifier: Apache-2.0
+
+"""A LoRA GRPO policy trainer for scored rollouts, on a DP4 x TP4 mesh.
+
+The caller owns the rollouts. It opens an update, accumulates the groups it has, and commits:
+
+    with GRPOLoraTrainer(torch.load(start_state, weights_only=True)) as trainer:
+        update = trainer.update(max_groups=16)
+        for key, group, version in requests:
+            update.accumulate(key, group, version)
+        step = update.commit()
+        snapshot = trainer.export()
+
+Nothing here reads a queue or writes a file; publishing a snapshot is the caller's job.
+"""
+
+import time
+
+import numpy as np
+import torch
+import ttml
+import ttnn
+from ttml.common.utils import get_loss_over_devices, set_seed
+from ttml.models import EmbeddingPlacement, RunnerType
+from ttml.models.llama import Llama, LlamaConfig, load_from_safetensors
+from ttml.parallel import TPStrategy
+
+from . import adapters
+from .loss import EPS, SCALE
+from .objective import backward
+from .trajectory import GROUP, MAX_NEW, MAX_PROMPT, VOCAB
+
+MESH = (4, 4)
+AXES = ("dp", "tp")
+SEED = 2313
+MAX_LAG = 8  # an update may train on a rollout at most this many steps old
+
+
+def policy_config(model_path):
+    """The Llama config of the policy: vocabulary-parallel TP, one replicated sequence of prompt plus answer."""
+    config = LlamaConfig.from_hf(
+        model_path,
+        max_position_embeddings=MAX_PROMPT + MAX_NEW,
+        attention_dropout=0.0,
+        mlp_dropout=0.0,
+        runner_type=RunnerType.Default,
+        tp_strategy=TPStrategy.from_flags(True),
+        embedding_placement=EmbeddingPlacement.VocabParallel,
+    )
+    if VOCAB > config.vocab_size:
+        raise ValueError(f"the policy samples {VOCAB} tokens but the checkpoint embeds {config.vocab_size}")
+    return config
+
+
+class Update:
+    """One optimizer step: the groups accumulated into the gradient since the last commit."""
+
+    def __init__(self, trainer, max_groups):
+        self.trainer = trainer
+        self.step = trainer.step
+        self.max_groups = max_groups
+        self.keys = set()
+        self.committed = False
+        self.stats = dict(loss=0.0, targets=0, seconds=0.0, norm=None)
+        trainer.synchronize()
+        trainer.optimizer.zero_grad()
+        trainer.log("backward_start", step=self.step)
+
+    def accumulate(self, key, group, version):
+        """Add one group's policy gradient, and return what it did: see ``current`` for its new log probabilities."""
+        if self.committed or key in self.keys or len(self.keys) >= self.max_groups:
+            raise ValueError("Invalid group for pending update")
+        if not 0 <= self.step - version <= self.trainer.max_lag:
+            raise ValueError(f"Group sampled by policy {version}, {self.step - version} steps behind")
+        self.keys.add(key)
+        started = time.monotonic()
+        loss, current, logit_abs = backward(self.trainer.model, group, denominator=SCALE)
+        self.trainer.synchronize()
+        if not np.isfinite(loss):
+            raise ArithmeticError("Nonfinite policy loss")
+        mask = group.mask.astype(bool)
+        delta = (current - group.old)[mask]
+        clipped = np.abs(np.exp(current[mask]) - np.exp(group.old[mask])) > EPS
+        seconds = time.monotonic() - started
+        metrics = dict(
+            length=group.ids.shape[1],
+            loss=loss,
+            generated=delta.size,
+            clipped=int(clipped.sum()),
+            lag=self.step - version,
+            trainer_logit_abs=logit_abs,
+            mismatch_kl=float((np.expm1(delta.astype(np.float64)) - delta).mean()),
+            mean_delta=float(delta.mean()),
+            mean_abs_nats=float(np.abs(delta).mean()),
+            max_abs_nats=float(np.abs(delta).max()),
+            p95_abs_nats=float(np.quantile(np.abs(delta), 0.95)),
+            outside=int(((delta > np.log(1.2)) | (delta < np.log(0.9))).sum()),
+            seconds=seconds,
+        )
+        self.stats["loss"] += loss
+        self.stats["targets"] += delta.size
+        self.stats["seconds"] += seconds
+        self.trainer.log("group", step=self.step, key=key, **metrics)
+        return dict(metrics, current=current)
+
+    def commit(self):
+        """Average, rescale and clip the accumulated gradient, step AdamW, and return the new step."""
+        if self.committed or not self.keys:
+            raise RuntimeError("No pending gradients")
+        self.committed = True
+        trainer = self.trainer
+        trainer.synchronize()
+        trainer.log(
+            "backward",
+            step=self.step,
+            groups=len(self.keys),
+            loss=self.stats["loss"],
+            targets=self.stats["targets"],
+            seconds=self.stats["seconds"],
+        )
+        started = time.monotonic()
+        params = trainer.model.parameters()
+        ttml.sync_gradients(params)
+        gradient = next((p.get_grad().dtype for p in params.values() if p.is_grad_initialized()), None)
+        # sync averages the four data-parallel rows, so this makes the gradient sum(tokens)/trained tokens.
+        for p in params.values():
+            if p.is_grad_initialized():
+                p.set_grad(ttnn.multiply(p.get_grad(), GROUP * SCALE / self.stats["targets"]))
+        norm = float(get_loss_over_devices(ttml.core.clip_grad_norm(params, 1.0)))
+        if not 0 < norm < float("inf"):
+            raise ArithmeticError("Invalid gradient norm")
+        trainer.optimizer.step()
+        trainer.synchronize()
+        if trainer.step != self.step + 1:
+            raise RuntimeError("AdamW did not advance by one step")
+        self.stats["norm"] = norm
+        # The gradient dtype is logged because AdamW steps on whatever clip_grad_norm leaves it, and it decides
+        # how closely this reproduces a run trained before that op was rewritten.
+        trainer.log(
+            "optimizer", step=trainer.step, seconds=time.monotonic() - started, norm=norm, gradient=str(gradient)
+        )
+        return trainer.step
+
+
+class GRPOLoraTrainer:
+    """The policy, its LoRA factors and its AdamW state, open on the device mesh."""
+
+    def __init__(self, state, *, model_path=None, max_lag=MAX_LAG, seed=SEED, log=None):
+        self.config = state["config"]
+        self.identity = self.config["identity"]
+        self.max_lag = max_lag
+        self._log = log
+        self._previous = state["weights"]
+        self._exported_step = state["step"]
+        self._param_groups = state.get("optimizer", {}).get("param_groups")
+        self._open = None
+        set_seed(seed)
+        ttml.open_device_mesh(ttml.Mesh(MESH, AXES))
+        try:
+            if ttml.mesh().shape[0] != GROUP:
+                raise ValueError(f"Expected {GROUP} data-parallel rows, one per trajectory")
+            path = model_path or self.config["model"]
+            self.model = Llama(policy_config(path))
+            loaded = load_from_safetensors(self.model, path)
+            self.mapping = adapters.install(self.model, state["weights"])
+            self.optimizer = adapters.optimizer(self.model, self.mapping, state if state["step"] else None)
+            self.synchronize()
+        except BaseException:
+            ttml.close_device_mesh()
+            raise
+        self.log(
+            "model",
+            step=self.step,
+            factors=len(self.mapping),
+            context=MAX_PROMPT + MAX_NEW,
+            base_weights=len(loaded.loaded),
+            left_at_init=list(loaded.left_at_init),
+            backbone=Llama.__module__,
+            optimizer=type(self.optimizer).__name__,
+        )
+
+    @classmethod
+    def restore(cls, path, **kwargs):
+        """Open a trainer on a state ``save`` wrote, or on the run's start state."""
+        return cls(torch.load(path, map_location="cpu", mmap=True, weights_only=True), **kwargs)
+
+    @property
+    def step(self):
+        return self.optimizer.get_state_dict()["steps"]
+
+    def log(self, event, **fields):
+        if self._log is not None:
+            self._log(event, **fields)
+
+    def synchronize(self):
+        ttnn.synchronize_device(ttml.autograd.AutoContext.get_instance().get_device())
+
+    def update(self, max_groups):
+        """Open the next optimizer step, which accepts at most *max_groups* groups."""
+        if self._open is not None and not self._open.committed:
+            raise RuntimeError("The previous update is still open")
+        self._open = Update(self, max_groups)
+        return self._open
+
+    def export(self, *, optimizer=False):
+        """The current adapter as a checkpoint: the same keys, order and shapes the trainer started from."""
+        step = self.step
+        self.log("export_start", step=step, full=optimizer)
+        started = time.monotonic()
+        reuse = step == self._exported_step
+        weights = self._previous if reuse else adapters.export(self.model, self.mapping, self._previous)
+        changed = sum(not torch.equal(w, self._previous[k]) for k, w in weights.items())
+        if not reuse and not changed:
+            raise ArithmeticError("Unchanged adapter")
+        snapshot = dict(step=step, config=self.config, identity=self.identity, weights=weights)
+        if optimizer:
+            if self._param_groups is None:
+                raise ValueError("The state the trainer opened holds no optimizer parameter groups")
+            moments = self.optimizer.get_state_dict()
+            moments = {
+                name: adapters.export(self.model, self.mapping, self._previous, moments[name])
+                for name in ("exp_avg", "exp_avg_sq")
+            }
+            saved = {
+                i: dict(
+                    step=torch.tensor(float(step)),
+                    exp_avg=moments["exp_avg"][key],
+                    exp_avg_sq=moments["exp_avg_sq"][key],
+                )
+                for i, key in zip(self._param_groups[0]["params"], weights, strict=True)
+            }
+            snapshot["optimizer"] = dict(state=saved, param_groups=self._param_groups)
+        self.synchronize()
+        self._previous, self._exported_step = weights, step
+        self.log("export", step=step, full=optimizer, reused=reuse, seconds=time.monotonic() - started, changed=changed)
+        return snapshot
+
+    def save(self, path):
+        """Write everything a restart needs: the adapter and the AdamW moments."""
+        torch.save(self.export(optimizer=True), path)
+
+    def close(self):
+        ttml.close_device_mesh()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
