@@ -336,24 +336,42 @@ _CODEGEN_CASE_IDS = ["interleaved", "tiled"]
 _force_native = ttnn._ttnn.operations.data_movement.gather_force_native
 _force_codegen = ttnn._ttnn.operations.data_movement.gather_force_codegen
 
+_CODEGEN_DTYPES = [ttnn.bfloat16, ttnn.uint16, ttnn.float32, ttnn.int32, ttnn.uint32]
+_CODEGEN_DTYPE_IDS = ["bfloat16", "uint16", "float32", "int32", "uint32"]
+
+
 _TILE_BYTES = 32 * 32 * 2
 
 
-def _codegen_tensors(device, input_shape, index_shape, dim):
+def _tile_bytes(dtype):
+    return _TILE_BYTES if dtype in (ttnn.bfloat16, ttnn.uint16) else 2 * _TILE_BYTES
+
+
+def _codegen_input(input_shape, dtype):
+    if dtype == ttnn.bfloat16:
+        return torch.rand(input_shape, dtype=torch.bfloat16)
+    if dtype == ttnn.float32:
+        return torch.randn(input_shape, dtype=torch.float32)
+    # Full-width bit patterns (top bit included), so a kernel that moved only part of an element would be caught.
+    if dtype == ttnn.uint16:
+        return torch.randint(0, 2**16, input_shape, dtype=torch.int32)
+    return torch.randint(-(2**31), 2**31 - 1, input_shape, dtype=torch.int32)
+
+
+def _codegen_tensors(device, input_shape, index_shape, dim, dtype=ttnn.bfloat16):
     """The gathered axis fixes the index dtype: uint16 cannot name a position past 65535."""
     axis_len = input_shape[dim]
-    xt = ttnn.from_torch(
-        torch.rand(input_shape, dtype=torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
-    )
+    xt = ttnn.from_torch(_codegen_input(input_shape, dtype), dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
     index = torch.randint(0, axis_len, index_shape, dtype=torch.int32)
     index_dtype = ttnn.uint16 if axis_len <= 65535 else ttnn.uint32
     return xt, ttnn.from_torch(index, dtype=index_dtype, layout=ttnn.TILE_LAYOUT, device=device)
 
 
+@pytest.mark.parametrize("dtype", _CODEGEN_DTYPES, ids=_CODEGEN_DTYPE_IDS)
 @pytest.mark.parametrize("input_shape, index_shape, dim", _CODEGEN_CASES, ids=_CODEGEN_CASE_IDS)
-def test_gather_codegen(device, input_shape, index_shape, dim):
+def test_gather_codegen(device, input_shape, index_shape, dim, dtype):
     torch.manual_seed(42)
-    xt, it = _codegen_tensors(device, input_shape, index_shape, dim)
+    xt, it = _codegen_tensors(device, input_shape, index_shape, dim, dtype)
 
     golden = _force_native(xt, dim, it)
     output = _force_codegen(xt, dim, it)
@@ -362,7 +380,8 @@ def test_gather_codegen(device, input_shape, index_shape, dim):
     assert_equal(ttnn.to_torch(golden), ttnn.to_torch(output))
 
 
-def test_gather_codegen_streaming(device):
+@pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.float32], ids=["bfloat16", "float32"])
+def test_gather_codegen_streaming(device, dtype):
     # An input row the per-core SRAM budget can only just hold streams as ONE block whose depth is the
     # row itself; a wider row splits into two half-depth blocks and fits under any budget. So the
     # witness row is the budget in tile pages net of the index and output pages sharing it, and it
@@ -371,13 +390,33 @@ def test_gather_codegen_streaming(device):
     # max(4, Wt_index)-deep output DFB past the same budget, so selection reaches streaming.
     torch.manual_seed(42)
     budget = ttnn.get_memory_view(device, ttnn.BufferType.L1).total_bytes_per_bank
-    wt_input = (budget - 2 * _TILE_BYTES) // _TILE_BYTES
-    xt, it = _codegen_tensors(device, [1, 1, 64, 32 * wt_input], [1, 1, 64, 32 * 16], -1)
+    tile_bytes = _tile_bytes(dtype)
+    wt_input = (budget - 2 * tile_bytes) // tile_bytes
+    xt, it = _codegen_tensors(device, [1, 1, 64, 32 * wt_input], [1, 1, 64, 32 * 16], -1, dtype)
 
     golden = _force_native(xt, -1, it)
     output = _force_codegen(xt, -1, it)
 
     assert_equal(ttnn.to_torch(golden), ttnn.to_torch(output))
+
+
+@pytest.mark.parametrize("dtype", _CODEGEN_DTYPES[1:], ids=_CODEGEN_DTYPE_IDS[1:])
+def test_gather_routes_non_bf16_tile_input_to_codegen(device, dtype):
+    # ttnn.gather must serve uint16 and 32-bit TILE inputs from the codegen program the forced entry already
+    # cached, so the cache does not grow; a native dispatch would add its own entry.
+    torch.manual_seed(0)
+    input_shape, index_shape = [1, 1, 64, 4096], [1, 1, 64, 32]
+    x = _codegen_input(input_shape, dtype)
+    xt = ttnn.from_torch(x, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    index = torch.randint(0, input_shape[-1], index_shape, dtype=torch.int32)
+    it = ttnn.from_torch(index, dtype=ttnn.uint16, layout=ttnn.TILE_LAYOUT, device=device)
+
+    _force_codegen(xt, -1, it)
+    entries_before = device.num_program_cache_entries()
+    out = ttnn.gather(xt, -1, index=it)
+
+    assert device.num_program_cache_entries() == entries_before, "a non-bf16 TILE gather did not route to codegen"
+    assert_equal(torch.gather(x, -1, index.long()), ttnn.to_torch(out))
 
 
 @pytest.mark.parametrize("input_shape, index_shape, dim", _CODEGEN_CASES, ids=_CODEGEN_CASE_IDS)
