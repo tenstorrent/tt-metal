@@ -26,7 +26,7 @@ from models.demos.deepseek_v3_d_p.tests.kda.utils import (
     upload_slab,
 )
 from models.demos.deepseek_v3_d_p.tests.measure.gate import MARGIN, gate
-from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_5_flash import flash_checkpoint, recorded_layer
+from models.demos.deepseek_v3_d_p.tests.prefill_cases import mistral_5_flash as flash
 from models.demos.deepseek_v3_d_p.tt.kda.kda import KdaState, ttKDA
 from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import KdaContractGeometry, KdaStates, device_scalar
 from models.demos.deepseek_v3_d_p.utils.chunk_config import PREFILL_CHUNK_TOKENS, PREFILL_CHUNK_TOKENS_PER_CHIP
@@ -313,14 +313,11 @@ def test_synthetic_kimi_k3_perf(
 
 
 # Start at zero and resume a nonempty slot 320 rows into the third SP shard.
-FLASH_KDA_US = {0: 1320, 1600: 1360}
+checkpoint_layer = pytest.fixture(flash.recorded_layer)
 
 
-checkpoint_layer = pytest.fixture(recorded_layer)
-
-
-@flash_checkpoint("gdp", 2)
-def test_checkpoint_layer_perf(mesh_device, device_params, layer, checkpoint_layer):
+@flash.checkpoint("gdp", 2)
+def test_checkpoint_layer_perf(mesh_device, device_params, layer, checkpoint_layer, block_case):
     import hashlib
 
     from models.demos.common.prefill.chunk_layout import rotate_chunk_tokens
@@ -348,7 +345,7 @@ def test_checkpoint_layer_perf(mesh_device, device_params, layer, checkpoint_lay
         return digest.hexdigest()
 
     failures = []
-    for start, limit in FLASH_KDA_US.items():
+    for start, limit in block_case.KDA_US.items():
         data = x
         if start:
             perm = rotate_chunk_tokens(list(range(chunk)), start, mesh_device.shape[0])
@@ -363,7 +360,7 @@ def test_checkpoint_layer_perf(mesh_device, device_params, layer, checkpoint_lay
             else None,
             state_digest=snapshot,
         )
-        label = f"Flash F1 L{layer} KDA prior={start}"
+        label = f"{block_case.NAME} F1 L{layer} KDA prior={start}"
         if not start:
             assert_accurate(values["attn_out"], actual, name=label, pcc_threshold=0.99, nrmse_threshold=0.10)
         print(label, times)

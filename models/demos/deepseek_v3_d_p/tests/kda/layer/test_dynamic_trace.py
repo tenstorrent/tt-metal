@@ -19,7 +19,7 @@ from models.demos.deepseek_v3_d_p.tests.kda.utils import (
     reference_case,
     to_sp_input,
 )
-from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_5_flash import flash_stage_mesh
+from models.demos.deepseek_v3_d_p.tests.prefill_cases import mistral_5_flash as flash
 from tt_py_test_utils_common.measure.accuracy import assert_equal
 
 
@@ -217,73 +217,39 @@ def test_production_local_trace(mesh_device, tp_axis, device_params, local_rows)
         ttnn.deallocate(actual_start_tt)
 
 
-@flash_stage_mesh(trace_region_size=128 << 20)
-def test_flash_gdp_relay_trace(mesh_device, device_params, request):
+@flash.flash_stage_mesh(trace_region_size=128 << 20)
+@pytest.mark.parametrize("case", [pytest.param(flash, id=flash.NAME)])
+def test_multi_update_relay_trace(mesh_device, device_params, request, case):
     """A single capture follows alternating slots, a split rank, new prompts and short continuations."""
-    import os
-
     from models.demos.common.prefill.chunk_layout import rotate_chunk_tokens
-    from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.model import NemoChonkReference
-    from models.demos.deepseek_v3_d_p.tests.kda.utils import _device_shards
-    from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_5_flash import flash_stage_reader
     from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import chunk_to_device
-    from models.demos.deepseek_v3_d_p.tt.kda.multi_update import TtMultiUpdateKDA, multi_update_bounds
+    from models.demos.deepseek_v3_d_p.tt.kda.multi_update import multi_update_bounds
     from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import device_scalar
-    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import CHUNK, FlashStage
     from models.demos.deepseek_v3_d_p.tt.mla.rope import write_chunk_metadata
     from tt_py_test_utils_common.measure.accuracy import assert_accurate
     from tt_py_test_utils_common.measure.trace import TracedStep
 
-    if not os.getenv("M5_CHECKPOINT"):
-        pytest.skip("set M5_CHECKPOINT for the Flash multi-update relay case")
     mesh = mesh_device
-    ref = NemoChonkReference(os.environ["M5_CHECKPOINT"], layers=(0,))
-    request.addfinalizer(ref.ckpt.close)
-    stage = FlashStage.build(ref.cfg, 0, forward_chunks=1, users=2)
-    state = stage.allocate_caches(mesh)
-    block = TtMultiUpdateKDA(
-        mesh,
-        ref.w[0],
-        stage.layout.geo,
-        chunk_size=stage.layout.chunk,
-        max_seq_len=stage.layout.max_seq,
-        eps=ref.eps,
-        decay_lower_bound=ref.cfg["linear_decay_lower_bound"],
-    )
+    ref, block, state, read, chunk, chunks = case.relay_case(mesh, request)
     generator = torch.Generator().manual_seed(438)
-    chunks = (
-        (0, 0, 1600),
-        (1, 0, CHUNK),
-        (0, 1600, CHUNK),
-        (1, CHUNK, 1),
-        (0, 4160, 2),
-        (1, 0, CHUNK),
-        (0, 0, CHUNK),
-        (1, CHUNK, CHUNK),
-        (1, 2 * CHUNK, 672),
-        (1, 5792, CHUNK),
-        (1, 8352, 1),
-        (1, 0, 2),
-    )
 
     def live(y, start, length):
-        order = rotate_chunk_tokens(list(range(CHUNK)), start, 4)
-        out = ttnn.to_torch(y, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh, mesh_shape=(4, 4), dims=(2, 3)))
-        return out.reshape(CHUNK, -1)[torch.tensor(order).argsort()[:length]].clone()
+        order = rotate_chunk_tokens(list(range(chunk)), start, mesh.shape[0])
+        out = ttnn.to_torch(y, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh, mesh_shape=mesh.shape, dims=(2, 3)))
+        return out.reshape(chunk, -1)[torch.tensor(order).argsort()[:length]].clone()
 
-    read = flash_stage_reader(mesh, stage, state, ref.cfg)
     cases, users, ends = [], {}, {}
     # Compare mixed placement against all-DRAM preparation with the same state.
     chosen = block.scan.preparation_l1_mask
     block.scan.preparation_l1_mask = 0
     for slot, start, length in chunks:
         if start == 0:
-            users[slot] = ref.new_state(9000)
+            users[slot] = ref.new_state(max(start + size for _, start, size in chunks))
         ctx = ref.chunk_context(0, start, length, users[slot])
-        ids = torch.randint(0, ref.cfg["vocab_size"], (CHUNK,), generator=generator)
-        hidden = ref.embed_weight()[ids].float().repeat_interleave(3, dim=0)
+        ids = torch.randint(0, ref.cfg["vocab_size"], (chunk,), generator=generator)
+        hidden = ref.embed_weight()[ids].float().repeat_interleave(case.STAGE.planes, dim=0)
         tokens = ref.component(0, "attn_norm")(ctx, hidden).bfloat16()
-        order = rotate_chunk_tokens(list(range(CHUNK)), start, 4)
+        order = rotate_chunk_tokens(list(range(chunk)), start, mesh.shape[0])
         x = chunk_to_device(mesh, tokens[order][None, None], (2, 3))
         value = block.forward_slot(x, state.kda_states, layer=0, slot=slot, start=start, length=length)
         y = live(value, start, length)
@@ -297,33 +263,32 @@ def test_flash_gdp_relay_trace(mesh_device, device_params, request):
             ("history", snapshot["conv_state"], ctx.state.conv),
         ):
             assert_accurate(
-                want.float(), got.float(), name=f"GDP {name} at {start}", pcc_threshold=0.995, nrmse_threshold=0.02
+                want.float(),
+                got.float(),
+                name=f"{case.NAME} {name} at {start}",
+                pcc_threshold=0.995,
+                nrmse_threshold=0.02,
             )
         cases.append((x, y, snapshots))
         ttnn.deallocate(value)
 
     block.scan.preparation_l1_mask = chosen
-    assert block.scan._affine_relay.cores_per_head == 6
-    metadata = tuple(ttnn.reshape(device_scalar(mesh, n), (1, 1, 1, 1)) for n in (0, 0, CHUNK))
+    assert block.scan._affine_relay.cores_per_head == case.RELAY_CORES
+    metadata = tuple(ttnn.reshape(device_scalar(mesh, n), (1, 1, 1, 1)) for n in (0, 0, chunk))
     staged = ttnn.clone(cases[0][0])
 
     def run():
-        bounds = multi_update_bounds(mesh, 0, 0, CHUNK, block.updates, metadata)
+        bounds = multi_update_bounds(mesh, 0, 0, chunk, block.updates, metadata)
         return block.forward_slot(staged, state.kda_states, layer=0, slot=0, start=0, bounds=bounds)
 
     ttnn.deallocate(run())
     with TracedStep(mesh, run) as trace:
         trace.capture()
         for (slot, start, length), (x, want, slots) in zip(chunks, cases, strict=True):
-            write_chunk_metadata(metadata, (slot, start, start + length), mesh_device=mesh, chunk_size_global=CHUNK)
+            write_chunk_metadata(metadata, (slot, start, start + length), mesh_device=mesh, chunk_size_global=chunk)
             ttnn.copy(x, staged)
             trace.replay()
             torch.testing.assert_close(live(trace.output, start, length), want, atol=0, rtol=0)
             for s, (end, prior) in slots.items():
                 torch.testing.assert_close(read(0, s, end), prior, atol=0, rtol=0)
-    # The last two SP owners in each column each have one unused lane.
-    slabs = state.kda_states
-    carry = torch.stack(_device_shards(slabs.recurrent))
-    for slot in ends:
-        entry = carry[:, slabs.batch_index(slot, 0)]
-        assert not entry.reshape(4, 4, 3, 128, 128)[2:, :, 2].count_nonzero()
+    case.check_idle_heads(state.kda_states, ends)

@@ -21,14 +21,12 @@ import json
 import os
 from dataclasses import dataclass, field
 from fractions import Fraction
-from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
 from safetensors import safe_open
-from safetensors.torch import load_file
 
 import ttnn
 from models.demos.deepseek_v3_d_p.reference.cpu_deepseek_v32 import random_mla_weights
@@ -43,11 +41,7 @@ from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     torus_x_device_params,
     torus_xy_device_params,
 )
-from models.demos.deepseek_v3_d_p.tests.sparse_mla.kv_dispatch_test_data import (
-    dsa_row_counts,
-    global_ids,
-    selected_rows,
-)
+from models.demos.deepseek_v3_d_p.tests.prefill_cases import mistral_5_flash as flash
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_mesh import detect_num_devices
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_reference import make_hidden
 from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
@@ -113,8 +107,6 @@ REAL_DATA_LAYERS = {"L58-median": 58, "L42-max": 42}
 # distinct rows from 256K on; L31 sits at the middle rank at both 256K and 512K.
 K31_REAL_DATA_TRACE = Path(KimiK31Adapter.prefill_trace_default).parents[1] / "k31-real-prompt-517k"
 K31_REAL_DATA_LAYERS = {"L31-median": 31, "L11-max": 11}
-# Flash uses the same code_debug prompt and ranks layers by distinct historical rows per chip.
-M5_REAL_DATA_LAYERS = {"L23-median": 23, "L32-max": 32}
 
 
 def _glm53_checkpoint() -> Path:
@@ -212,7 +204,11 @@ class K31RealData:
 
 
 # Per model variant: its captured layers' loader and their names.
-REAL_DATA = {"glm_5_3": (RealData, REAL_DATA_LAYERS), "kimi_k3_1": (K31RealData, K31_REAL_DATA_LAYERS)}
+REAL_DATA = {
+    "glm_5_3": (RealData, REAL_DATA_LAYERS),
+    "kimi_k3_1": (K31RealData, K31_REAL_DATA_LAYERS),
+    flash.NAME: (flash.dsa_input, flash.REAL_DATA_LAYERS),
+}
 
 
 def real_data_for(variant_name: str, layer_name: str):
@@ -640,20 +636,8 @@ def gate_params():
 
 def real_data_params():
     """Read captured rows at their original token positions, re-sharded to the box by build_sparse_perf_case."""
-    if BOX and BOX.name == "Galaxy 4x4" and os.getenv("M5_CHECKPOINT") and os.getenv("M5_DSA_TRACE"):
-        from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.model_config import FlashConfig
-
-        name = "mistral_5_flash"
-        params = BOX.device_params(
-            fabric_payload_size=model_fabric_payload(name),
-            l1_small_size=FlashConfig.L1_SMALL_SIZE,
-            trace_region_size=32 << 20,
-        )
-        # One growing prefix per layer keeps all four probes in one checkpoint load.
-        return [
-            pytest.param(BOX.mesh, params, name, name, layer, tuple(REAL_DATA_CASES), id=f"{BOX.id}-{name}-{layer}")
-            for layer in M5_REAL_DATA_LAYERS
-        ]
+    if BOX and BOX.name == flash.DSA_BOX:
+        return flash.real_data_params(BOX, tuple(REAL_DATA_CASES))
     if BOX is None or BOX.name not in ("Galaxy", "Galaxy 4x4 subtorus", "LoudBox"):
         return [
             pytest.param(
@@ -678,47 +662,9 @@ def real_data_params():
     ]
 
 
-# Retokenized GLM 5.3 prompt, including two chunks after the 512k benchmark prefix.
-M5_CAPTURE_ROWS = 517120
-M5_PROMPT_SHA256 = "a83ce75e69bf7614bd8f88bd9b81417b9013b094ae7ce426869172a7d50c8d41"
-
-
-def check_tokens(tokens):
-    from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.golden import token_hash
-
-    if len(tokens) != M5_CAPTURE_ROWS or token_hash(tokens) != M5_PROMPT_SHA256:
-        raise ValueError("Expected the first 517,120 Flash tokens of code_debug")
-
-
-def input_dir(root, layer):
-    return root / "decoder_io" / f"attention_input_layer_{layer}"
-
-
-def selected_file(root, layer, start):
-    return root / "selected" / f"{start}-L{layer}.safetensors"
-
-
-class FlashInputs:
-    """Implements the sparse MLA prefix_chunk_input real-data interface."""
-
-    def __init__(self, root, layer):
-        self.root, self.layer = Path(root), layer
-        metadata = json.loads((self.root / "metadata.json").read_text())
-        check_tokens(metadata["token_ids"])
-        self.folder = input_dir(self.root, layer)
-
-    def layer_input(self, config, start, end):
-        x = read_sharded_rows(self.folder, self.folder.name, start, end)
-        assert x.shape == (end - start, config.hidden_size) and torch.isfinite(x).all()
-        return x[None, None].bfloat16()
-
-    def selection(self, start):
-        return load_file(selected_file(self.root, self.layer, start))["ids"]
-
-
 def prefix_steps(att, cache, slot, starts, source=None):
     """Advance one cache with the shared MLA generator, independent of the transport under test."""
-    chunk = STAGE_4X4_CHUNK_TOKENS
+    chunk = att.active_seq_len
     config = SimpleNamespace(hidden_size=att.hidden_size)
     direction = None if source else torch.randn(config.hidden_size, generator=torch.Generator().manual_seed(999))
     for pos in range(0, starts[-1] + chunk, chunk):
@@ -734,58 +680,3 @@ def prefix_steps(att, cache, slot, starts, source=None):
             )
             ttnn.deallocate(att.write_kv(x, cache, slot, pos, pos + chunk))
         ttnn.deallocate(x)
-
-
-def flash_prefixes(mesh, request, i, starts, *, synthetic=False, crossover=False):
-    """Advance one cache per layer and input source. Only prefix writes run between probes."""
-    import pytest
-
-    from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.model import NemoChonkReference
-    from models.demos.deepseek_v3_d_p.tests.kimi_k3.test_k3_prefill_multiuser import _metadata_msg
-    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.model_config import FlashConfig
-    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import LAYERS_PER_STAGE, FlashStage
-    from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
-
-    if not synthetic and not (root := os.environ.get("M5_DSA_TRACE")):
-        pytest.fail("Set M5_DSA_TRACE to the 517,120-token Flash code_debug capture")
-    require_high_power(f"mistral_5_flash sparse MLA Galaxy 4x4 L{i} starts={starts}")
-    source = None if synthetic else FlashInputs(Path(root), i)
-    ref = NemoChonkReference(os.environ["M5_CHECKPOINT"], layers=[i])
-    request.addfinalizer(ref.ckpt.close)
-    stage = FlashStage.build(ref.cfg, i // LAYERS_PER_STAGE, forward_chunks=1, users=FlashConfig.MAX_USERS)
-    layout = stage.layout
-    slot = stage.token_slots() - 1
-    att = stage.direct_mqa(mesh, ref.cfg, ref.w[i], i)
-    request.addfinalizer(att.release_sparse_mla_overlap_manager)
-    assert att._dispatch is not None and att.local == layout.dsa.index(i)
-    cache = stage.allocate_caches(mesh, attention_only=True)
-    if crossover:
-        # Only the forced HBAG control needs the longer buffer. Reserve once before first use.
-        att.tt_ccl.reserve_mla_sparse_kv_gather_rows(**att._sparse_kv_gather_spec, rows=starts[-1] + layout.chunk)
-    request.addfinalizer(lambda: setattr(att._dispatch, "full_layers_dispatch", False))
-    for pos, x in prefix_steps(att, cache, slot, starts, source):
-        words = (slot, pos, pos + layout.chunk)
-        metadata = tuple(_metadata_msg(mesh, (w,)) for w in words), _metadata_msg(mesh, words)
-        step = partial(att, x, cache, slot=0, start=0, end=layout.chunk, device_chunk=metadata)
-        yield att, source, cache, slot, x, step
-
-
-def flash_real_cases(mesh, request, layer, depths):
-    """Build one prefix, then check the saved IDs and host-addressed result before timing each probe."""
-    starts = [REAL_DATA_CASES[d] for d in depths]
-    probes = flash_prefixes(mesh, request, M5_REAL_DATA_LAYERS[layer], starts)
-    for depth, start, (att, source, cache, slot, x, step) in zip(depths, starts, probes, strict=True):
-        with selected_rows(att) as selected:
-            ref = att(x, cache, slot=slot, start=start, end=start + STAGE_4X4_CHUNK_TOKENS)
-        ids = global_ids(mesh, selected.pop())
-        torch.testing.assert_close(ids, source.selection(start), rtol=0, atol=0)
-        counts = dsa_row_counts(ids.numpy(), start)["historical"]
-        att._dispatch.full_layers_dispatch = att._full_layer_dispatches(start, None)
-        actual = step()
-        for a, b in zip(ttnn.get_device_tensors(actual), ttnn.get_device_tensors(ref), strict=True):
-            torch.testing.assert_close(ttnn.to_torch(a), ttnn.to_torch(b), atol=0, rtol=0)
-        ttnn.deallocate(actual)
-        ttnn.deallocate(ref)
-        yield depth, SimpleNamespace(
-            mla=att, forward=lambda _, run=step: run(), historical_rows=counts, distinct_historical_rows_chip0=counts[0]
-        ), "pretrained"

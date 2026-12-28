@@ -12,7 +12,6 @@ path separate while reusing the same TT execution helper and the production mesh
 / fabric axes from the dense MLA tests.
 """
 
-import os
 from functools import partial
 
 import pytest
@@ -29,6 +28,7 @@ from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     torus_x_device_params,
     torus_xy_device_params,
 )
+from models.demos.deepseek_v3_d_p.tests.prefill_cases import mistral_5_flash as flash
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.indexer_accuracy import assert_index_selection, measure_index_keys
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import chunk_to_device
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_mesh import KVPE_MIN_TOKENS_PER_CHIP, detect_num_devices
@@ -1055,26 +1055,13 @@ def run_sparse_mla_rotated_case(
 
 def _rotated_cases():
     for case in _only(SPARSE_ANCHOR_CASES, "glm_5_3"):
-        yield pytest.param(*case.values, [2560, 1600, 5120], marks=case.marks, id=f"maxedge-{case.id}")
-    # Flash uses the local checkpoint, with one 4x4 stage per process.
-    if os.getenv("M5_CHECKPOINT"):
-        from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.model_config import FlashConfig
-
-        yield pytest.param(
-            "mistral_5_flash",
-            (4, 4),
-            2560,
-            torus_x_device_params(
-                fabric_payload_size=FlashConfig.FABRIC_PAYLOAD_SIZE, l1_small_size=FlashConfig.L1_SMALL_SIZE
-            ),
-            [672, 2560, 641],
-            marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="mistral_5_flash-4x4",
-        )
+        yield pytest.param(*case.values, [2560, 1600, 5120], None, marks=case.marks, id=f"maxedge-{case.id}")
+    if flash.has_checkpoint():
+        yield flash.rotated_case()
 
 
 @pytest.mark.parametrize(
-    "variant, mesh_device, seq_len, device_params, iters_isl",
+    "variant, mesh_device, seq_len, device_params, iters_isl, inputs",
     _rotated_cases(),
     indirect=["variant", "mesh_device", "device_params"],
 )
@@ -1087,12 +1074,12 @@ def _rotated_cases():
 @pytest.mark.skipif(not is_blackhole(), reason="DSA ops (indexer / sparse SDPA) are Blackhole-only")
 @pytest.mark.timeout(0)
 def test_sparse_mla_rotated_chunked(
-    mesh_device, seq_len, iters_isl, device_params, variant, request, ds_layer, ds_checkpoint, ds_repo
+    mesh_device, seq_len, iters_isl, device_params, variant, request, ds_layer, ds_checkpoint, ds_repo, inputs
 ):
-    if variant.name == "mistral_5_flash":
+    if inputs:
         from tt_py_test_utils_common.measure.accuracy import assert_accurate
 
-        for hidden, lengths, forward in flash_chunks(mesh_device, request, iters_isl):
+        for hidden, lengths, forward in inputs(mesh_device, request, iters_isl):
             for start, end, output, expected in _rotated_chunks(mesh_device, hidden, lengths, seq_len, forward, pad=1):
                 assert_accurate(
                     expected.float(), output.float(), name=f"DSA at {start}", pcc_threshold=0.99, nrmse_threshold=0.10
@@ -1635,90 +1622,3 @@ def test_sparse_mla_kv_only_chunked(
     run_sparse_mla_kv_only_case(
         variant, config_only, mesh_device, seq_len, chunk, cache_format, ds_layer, ds_checkpoint, ds_repo
     )
-
-
-def flash_chunks(mesh, request, rotated_lengths):
-    """Real Flash projections and two slots for the sparse MLA rotated-chunk suite."""
-    from unittest.mock import patch
-
-    from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.model import NemoChonkReference
-    from models.demos.deepseek_v3_d_p.tests.sparse_mla.indexer_accuracy import assert_index_selection
-    from models.demos.deepseek_v3_d_p.tests.sparse_mla.kv_dispatch_test_data import global_ids, selected_rows
-    from models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_reference import make_hidden
-    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.kv_layout import KvLayout
-    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.model_config import FlashConfig
-    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import CHUNK, FlashStage
-    from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import striped_cache_to_host
-    from tt_py_test_utils_common.measure.accuracy import assert_accurate
-
-    layer, extent = FlashConfig.DSA_LAYERS[0], 2 * CHUNK
-    ref = NemoChonkReference(os.environ["M5_CHECKPOINT"], layers=[layer])
-    request.addfinalizer(ref.ckpt.close)
-    stage = FlashStage(KvLayout(ref.cfg, [layer], extent, slots=2), forward_chunks=1)
-    block = stage.direct_mqa(mesh, ref.cfg, ref.w[layer], layer)
-    request.addfinalizer(block.release_sparse_mla_overlap_manager)
-    cache, control = [stage.allocate_caches(mesh, attention_only=True) for _ in range(2)]
-    assert block.indexer._idx_wq_b.dtype == block.indexer._idx_wk.dtype == ttnn.bfloat16
-    assert cache.kvpe.storage.dtype == ttnn.fp8_e4m3 and cache.kvpe.storage.layout == ttnn.ROW_MAJOR_LAYOUT
-    assert cache.index.dtype == ttnn.bfloat8_b and cache.index.layout == ttnn.TILE_LAYOUT
-
-    def pages(c, slot):
-        kv, index = (striped_cache_to_host(t, mesh, sp_axis=0)[slot] for t in (c.kvpe.storage, c.index))
-        return kv.contiguous().view(torch.uint8), index.float()
-
-    def run(dev, ordered, start, end):
-        if end - start == CHUNK and slot == 1 and start < CHUNK:
-            # Before packing, each chip must hold its own 160 rows in SP-major, TP-minor order.
-            composer = ttnn.ConcatMesh2dToTensor(mesh, mesh_shape=tuple(mesh.shape), dims=(0, 1))
-            q, kv = block._project(dev)
-            query, vk = (ttnn.to_torch(t, mesh_composer=composer).reshape(16, 160, -1) for t in (q, kv))
-            ttnn.deallocate(q)
-            ttnn.deallocate(kv)
-            for key, actual in zip(("wq", "wv", "wk"), (query, *vk.chunk(2, dim=-1)), strict=True):
-                want = ordered.float() @ ref.w[layer][f"attention.{key}.weight"].T.float()
-                assert_accurate(
-                    want.view_as(actual).float(),
-                    actual.float(),
-                    name=key,
-                    pcc_threshold=0.995,
-                    nrmse_threshold=0.10,
-                    slice_dim=0,
-                )
-
-        # Check the direct owner writes against the former TP gather on all 16 chips.
-        full = end - start == CHUNK and start % CHUNK == 0
-        with patch.object(block, "_direct_kv_write", False):
-            ttnn.deallocate(block.write_kv(dev, control, slot, start, end))
-        if full:
-            with patch.object(block.indexer, "_sequence_sharded_keys", False):
-                block.indexer.write_k(
-                    dev, CHUNK // 4, start, cache_user_id=slot, index_kbuf=control.index, actual_end=end
-                )
-        with selected_rows(block if full else None) as picks:
-            out = block(dev, cache, slot=slot, start=start, end=end)
-        x = hidden[start:end].float()
-        ctx = ref.chunk_context(layer, start, end - start, state)
-        ids = ref.component(layer, "indexer")(ctx, x)
-        expected = ref.component(layer, "attention")(ctx, x, ids)
-        kv, index = pages(cache, slot)
-        previous_kv, previous = pages(control, slot)
-        assert torch.equal(kv, previous_kv)
-        if picks:
-            assert picks[0].dtype == ttnn.uint32
-            recall = assert_index_selection(
-                ids, global_ids(mesh, picks.pop()).reshape(CHUNK, -1), start_pos=start, recall_threshold=0.95
-            )
-            assert recall.min() >= 0.925
-            rows = previous.norm(dim=-1)
-            assert int((rows > 0).sum()) == end
-            assert torch.equal(index[rows == 0], previous[rows == 0])
-            assert ((index - previous).norm(dim=-1) / rows.clamp_min(1e-12)).max() <= 0.10
-            assert torch.corrcoef(torch.stack([index.flatten(), previous.flatten()]))[0, 1] >= 0.99
-        assert all(torch.equal(a, b) for a, b in zip(untouched, pages(cache, 1 - slot), strict=True))
-        return out, expected
-
-    for i, (slot, lengths) in enumerate([(1, [CHUNK, CHUNK]), (1, rotated_lengths), (0, [CHUNK]), (0, [641])]):
-        hidden = make_hidden(sum(lengths), ref.H, seed=923 + i)[0]
-        state = ref.new_state(extent)
-        untouched = [t.clone() for t in pages(cache, 1 - slot)]
-        yield hidden, lengths, run
