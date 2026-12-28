@@ -181,3 +181,25 @@ class TestCompPccTinyValues:
         passing, pcc_val = comp_pcc(golden, golden * 2**-149, pcc=0.99)
         assert passing, f"Expected pass but got passing=False, pcc={pcc_val}"
         assert pcc_val == pytest.approx(1.0, abs=1e-6)
+
+    def test_unrelated_tiny_float16_fails(self):
+        """float16 squares of values near 1e-6 underflow too."""
+        golden = (torch.rand(32, 32, generator=torch.Generator().manual_seed(0)) * 2e-6).half()
+        calculated = (torch.rand(32, 32, generator=torch.Generator().manual_seed(1)) * 2e-6).half()
+        expected = torch.corrcoef(torch.stack([golden.flatten(), calculated.flatten()]).double())[0, 1].item()
+
+        passing, pcc_val = comp_pcc(golden, calculated, pcc=0.99)
+        assert not passing, f"Expected failure but got passing=True, pcc={pcc_val}"
+        assert pcc_val == pytest.approx(expected, abs=1e-6)
+
+    def test_float64_inputs_unchanged(self):
+        """The float64 retry must not center the caller's float64 tensors in place."""
+        # Squares of 1e-170 underflow in float64, so this takes the retry.
+        golden = torch.tensor([1.0, -1.0, 1.0, 3.0], dtype=torch.float64) * 1e-170
+        calculated = torch.tensor([1.0, -1.0, 1.0, 2.9], dtype=torch.float64) * 1e-170
+        golden_before, calculated_before = golden.clone(), calculated.clone()
+
+        passing, pcc_val = comp_pcc(golden, calculated, pcc=0.99)
+        assert torch.equal(golden, golden_before)
+        assert torch.equal(calculated, calculated_before)
+        assert passing, f"Expected pass but got passing=False, pcc={pcc_val}"

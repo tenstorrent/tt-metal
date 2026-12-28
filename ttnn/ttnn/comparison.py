@@ -150,9 +150,9 @@ def comp_pcc(golden, calculated, pcc=0.99, rtol=1e-05, atol=1e-04):
     overflow = not math.isfinite(denom.item()) or not math.isfinite(cov.item())
     underflow = min(g_sq_sum.item(), c_sq_sum.item()) / n < finfo.tiny / finfo.eps
     if overflow or (underflow and all(bool(t.min() != t.max()) for t in (golden, calculated))):
-        g_centered = golden.to(torch.float64)
+        g_centered = golden.to(torch.float64, copy=True)
         g_centered -= g_centered.mean()
-        c_centered = calculated.to(torch.float64)
+        c_centered = calculated.to(torch.float64, copy=True)
         c_centered -= c_centered.mean()
         cov = (g_centered * c_centered).sum()
         denom = torch.sqrt(g_centered.pow(2).sum() * c_centered.pow(2).sum())
