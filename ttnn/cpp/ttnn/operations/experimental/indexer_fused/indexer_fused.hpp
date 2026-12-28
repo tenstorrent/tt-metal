@@ -34,6 +34,8 @@ using IndexerFusedPosition = std::variant<Tensor, uint32_t>;
 // The Q cores form heads(projected_q * (qr @ wq_b)) before rotation and bf8 packing.
 // rope_hadamard (rope_tensors {cos_matrix, sin_matrix, trans_matrix} + rotation): interleaved RoPE then @ rotation.
 // query_rotation replaces rotation for the queries, for keys and queries rotated by different matrices.
+// key_limit: the rotated keys are clamped to +-key_limit and rounded to the nearest bf4 value (ties to even) before
+// they are packed into a bf4 cache; without it the packer truncates them.
 //
 // ready_semaphore: the op's one counter kept across calls (the TP neighbours' ready handshake): a GlobalSemaphore of
 // the mesh, initial value 0, in L1 or L1_SMALL, on cores covering the worker grid's row 0, dedicated to this op. Every
@@ -71,6 +73,7 @@ std::tuple<Tensor, Tensor> indexer_fused(
     const std::optional<std::vector<std::optional<Tensor>>>& output_tensors = std::nullopt,
     std::optional<int32_t> row_blocks = std::nullopt,
     const std::optional<Tensor>& projected_q = std::nullopt,
-    const std::optional<Tensor>& query_rotation = std::nullopt);
+    const std::optional<Tensor>& query_rotation = std::nullopt,
+    std::optional<float> key_limit = std::nullopt);
 
 }  // namespace ttnn::experimental

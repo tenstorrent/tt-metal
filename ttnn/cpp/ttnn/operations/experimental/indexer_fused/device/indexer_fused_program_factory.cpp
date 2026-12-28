@@ -529,6 +529,7 @@ ProgramDescriptor IndexerFusedProgramFactory::create_descriptor(
         c[ct::CB_RELAY_ACC] = ifa::cb::RELAY_ACC;
         c[ct::ROW_BLOCKS] = row_blocks;
         c[ct::KEY_ROTATION_ONLY] = attrs.ssmax && !rope;
+        c[ct::KEY_LIMIT_BITS] = std::bit_cast<uint32_t>(attrs.key_limit.value_or(0.0f));
         a_compute.compile_time_args = std::move(c);
         std::vector<uint32_t> common(ifa::a_compute_common::COUNT);
         common[ifa::a_compute_common::P] = t;

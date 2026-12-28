@@ -20,8 +20,8 @@
   picks; row_blocks > 1 bit-identical to one block (blocks with no rows on some A cells; where the TP group rings, also
   under FABRIC_2D for a TP line); a call in row blocks traced and replayed.
 - post_commit marks the fast tier: one production cell per model on the TP ring and the input refusals.
-- Exact-encoding regressions: TP partials, head-weight row ownership, query head split, cache slot addressing,
-  determinism, and a captured trace replayed over the chunk schedule.
+- Exact-encoding regressions: TP partials, head-weight row ownership, query head split, cache slot addressing, the
+  BFP4 keys of key_limit, determinism, and a captured trace replayed over the chunk schedule.
 - Positions as host ints (scalar mode): bit-identical to tensors over the schedule, one program for every int
   position, a captured int call replayed, no DRAM left allocated by new positions; a mix of forms is refused.
 - Contract: the refusals (support contract, default 32x32 tiles, tensors on every device of the mesh, the
@@ -39,11 +39,14 @@ import ttnn
 
 from tests.ttnn.unit_tests.operations.experimental.indexer_fused.indexer_fused_test_utils import (
     CACHE_CHUNKS,
+    D,
     FABRIC_CONFIG,
     NUM_LAYERS,
     ROPE_CHUNKS,
+    ROPE_DIM,
     NUM_USERS,
     IndexerCase,
+    check_cache,
     create_ready_semaphore,
     create_ttnn_input_tensor,
     cell_feasible,
@@ -51,6 +54,7 @@ from tests.ttnn.unit_tests.operations.experimental.indexer_fused.indexer_fused_t
     tp_axis_of,
     device_torch,
     expected_topology,
+    quantize_like_device,
     ring_mock_meshes,
     run_indexer_fused,
     sp_tp_of,
@@ -542,6 +546,67 @@ def test_query_rotation(sp_axis, mesh_device):
     run_indexer_fused(REGRESSION_INPUTS, mesh_device=mesh_device, extras=extras, **axes)
 
 
+def _limit_probe_operands(positions):
+    """k_norm, rope and rotation that make every key exact, whatever hidden_states holds: the norm's weight is 0, so
+    a key is its bias turned by the tables and permuted. The two values a table row turns become c - s and c + s, with
+    c a multiple of a quarter and s too small for bfloat16 at their size, both scaled down by the row's position. In
+    the last two of the 8 groups they alternate with bias values, whose last is 1."""
+    generator = torch.Generator().manual_seed(17)
+    scale = torch.exp2(-(torch.arange(positions) % 6).float())[:, None]
+    c = torch.randint(-63, 64, (positions, ROPE_DIM // 2), generator=generator) / 4
+    c[torch.rand(c.shape, generator=generator) < 1 / 16] *= 32
+    s = torch.randint(-1, 2, c.shape, generator=generator) * 2.0**-12
+    rope = tuple((t * scale).repeat_interleave(2, dim=-1) for t in (c, s))
+
+    bias = torch.ones(D)
+    bias[ROPE_DIM:] = torch.randint(-31, 32, (D - ROPE_DIM,), generator=generator) / 4
+    bias[ROPE_DIM + 1] = 20
+    bias[-1] = 1
+    alternating = 16  # of each kind
+    order = torch.cat(
+        (
+            torch.arange(ROPE_DIM - alternating),
+            torch.arange(ROPE_DIM, D - alternating),
+            torch.stack(
+                (torch.arange(ROPE_DIM - alternating, ROPE_DIM), torch.arange(D - alternating, D)), -1
+            ).flatten(),
+        )
+    )
+    return dict(k_norm=(torch.zeros(D), bias), rope=rope, rotation=torch.eye(D)[:, order])
+
+
+@pytest.mark.parametrize("sp_axis", REGRESSION_SP_AXES)
+def test_key_limit_matches_host_encoding(sp_axis, mesh_device):
+    """With key_limit the cache holds, value for value, the keys as bfloat16, clamped and encoded to BFP4 by the host
+    (nearest, ties to even). The keys (_limit_probe_operands) go past the limit, lie on ties between BFP4 values, and
+    lie beside ties that only their rounding to bfloat16 makes ties."""
+    limit = 7.0
+    axes = {**_REGRESSION_AXES, "variant": "rope_hadamard", "sp_axis": sp_axis}
+    extras = {"key_limit": limit, "cache_dtype": ttnn.bfloat4_b}
+    case = IndexerCase(REGRESSION_INPUTS, mesh_device=mesh_device, extras=extras, **axes)
+    case.set_data(**_limit_probe_operands(ROPE_CHUNKS * case.chunk_global))
+    for chunk in range(len(case.schedule)):
+        case.load_chunk(chunk)
+        before = case.read_cache()
+        case.call()
+        _, _, writes = case.reference(chunk)
+        for device, (rows, keys) in writes.items():
+            limited = keys.to(torch.bfloat16).clamp(-limit, limit)
+            assert (limited[:, -1] == 1).all()
+            writes[device] = (rows, quantize_like_device(limited, ttnn.bfloat4_b) if rows.numel() else limited)
+        check_cache(
+            case.read_cache(),
+            before,
+            writes,
+            slot=case.slot,
+            layer=case.layer,
+            fp32_dest_acc_en=case.fp32_dest_acc_en,
+            extras=case.extras,
+            chunk=chunk,
+            exact=True,
+        )
+
+
 @pytest.mark.parametrize("sp_axis", REGRESSION_SP_AXES[:1])
 def test_epsilon_reaches_layernorm(sp_axis, mesh_device):
     """Every 4th key row with a variance near a non-default epsilon (1e-4): an epsilon the kernel dropped or replaced
@@ -732,6 +797,12 @@ def _refusals():
     def output_wrong_shape(case):
         return {"output_tensors": [ttnn.clone(case.tt_qr), None]}
 
+    def key_limit_zero(case):
+        return {"key_limit": 0.0}
+
+    def key_limit_without_rope(case):
+        return {"key_limit": 7.0}
+
     def hidden_on_host(case):
         case.tt_hidden = ttnn.from_device(case.tt_hidden)
         return {}
@@ -770,6 +841,8 @@ def _refusals():
         pytest.param(output_in_place, ValueError, "q\\) must not share a buffer with an input", id="output_in_place"),
         pytest.param(outputs_shared, ValueError, "q and weights must not share a buffer", id="outputs_shared"),
         pytest.param(output_wrong_shape, ValueError, "output_tensor \\(q\\) shape", id="output_wrong_shape"),
+        pytest.param(key_limit_zero, ValueError, "key_limit must be positive", id="key_limit_zero"),
+        pytest.param(key_limit_without_rope, ValueError, "key_limit requires rope_tensors", id="key_limit_no_rope"),
         pytest.param(hidden_on_host, ValueError, "hidden_states must be an allocated device", id="hidden_on_host"),
         pytest.param(cache_dim1_two, ValueError, "index_kv_cache must be \\(U\\*L, 1", id="cache_dim1_two"),
         pytest.param(ready_off_port_row, ValueError, "ready_semaphore must be", id="ready_off_port_row"),
@@ -794,6 +867,16 @@ def test_refusal_nope_wide_heads(sp_axis, mesh_device, expect_error):
     inputs = ((1, 1, 256, 1792), (1536, 96 * 128))
     with expect_error(NotImplementedError, "H \\(NoPE\\)"):
         IndexerCase(inputs, mesh_device=mesh_device, sp_axis=sp_axis, **_REGRESSION_AXES).call()
+
+
+@pytest.mark.post_commit
+@pytest.mark.parametrize("sp_axis", REGRESSION_SP_AXES[:1])
+def test_refusal_key_limit_bfp8_cache(sp_axis, mesh_device, expect_error):
+    """key_limit encodes keys to BFP4 only."""
+    axes = {**_REGRESSION_AXES, "variant": "rope_hadamard", "sp_axis": sp_axis}
+    case = IndexerCase(REGRESSION_INPUTS, mesh_device=mesh_device, extras={"key_limit": 7.0}, **axes)
+    with expect_error(ValueError, "a bfloat4_b index_kv_cache"):
+        case.call()
 
 
 @pytest.mark.post_commit

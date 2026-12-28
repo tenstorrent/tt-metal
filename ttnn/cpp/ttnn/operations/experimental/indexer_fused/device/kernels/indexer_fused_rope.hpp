@@ -15,6 +15,7 @@
 #include "indexer_fused_matmul_block.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/chain.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/convenience.hpp"
+#include "ttnn/cpp/ttnn/operations/experimental/deepseek_prefill/update_padded_kv_cache/device/kernels/compute/bfp4_key_limit_sfpu.hpp"
 
 namespace indexer_fused {
 
@@ -41,6 +42,17 @@ constexpr auto strided_out() {
         ckl::DataFormatReconfig::Enabled,
         ckl::TileAddressing::Strided);
 }
+
+// Clamps and rounds the DEST tiles to BFP4.
+template <uint32_t limit_bits>
+struct LimitKeys {
+    ALWI void operator()(uint32_t tiles) const {
+        bfp4_key_limit_tile_init();
+        for (uint32_t j = 0; j < tiles; ++j) {
+            bfp4_key_limit_tile<limit_bits>(j);
+        }
+    }
+};
 }  // namespace rope_detail
 
 // cb_rot_ext <- [T @ Rot(0,:) ; T @ Rot(1,:) ; Rot] (kRopeK x kTileRowTiles tiles). Consumes cb_trans (1) and
@@ -72,7 +84,14 @@ ALWI void build_rot_ext(DataflowBuffer& trans, DataflowBuffer& rot, DataflowBuff
 // n rows x heads of rope + rotation -> cb_out (n * heads x 4 tiles, unit (row, head) major).
 // Caller fronts x (head h of row i at x_base + i * x_stride + kTileRowTiles * h), cos / sin (row i at cos_base /
 // sin_base + kRopeRotTiles * i) and cb_rot_ext; cb_rope_in holds n * heads * kRopeK tiles. Inputs are not popped.
-template <uint32_t cb_x, uint32_t cb_cs, uint32_t cb_rope_in, uint32_t cb_rot_ext, uint32_t cb_out>
+// PostCompute: see matmul_block.
+template <
+    uint32_t cb_x,
+    uint32_t cb_cs,
+    uint32_t cb_rope_in,
+    uint32_t cb_rot_ext,
+    uint32_t cb_out,
+    typename PostCompute = indexer_fused_ckl::NoPostCompute>
 ALWI void rope_rotate_block(
     DataflowBuffer& x,
     DataflowBuffer& cs,
@@ -116,8 +135,10 @@ ALWI void rope_rotate_block(
         ckl::OutputCBLayout::SubblockMajor,
         ckl::matmul_config::InitMode::Short,
         ckl::InputPolicy::WaitAndPopPerKBlock,
-        ckl::InputPolicy::WaitAndRetainOnLastBlock>(
-        rope_in, ext, out, out, ckl::MatmulBlockShape::of(n * heads, 1, 1, kTileRowTiles, kRopeK, 1));
+        ckl::InputPolicy::WaitAndRetainOnLastBlock,
+        false,
+        ckl::matmul_config::DataFormatReconfig::INPUT_AND_OUTPUT,
+        PostCompute>(rope_in, ext, out, out, ckl::MatmulBlockShape::of(n * heads, 1, 1, kTileRowTiles, kRopeK, 1));
 }
 
 }  // namespace indexer_fused

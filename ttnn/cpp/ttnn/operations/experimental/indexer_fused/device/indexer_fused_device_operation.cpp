@@ -256,6 +256,7 @@ ttsl::hash::hash_t IndexerFusedDeviceOperation::compute_program_hash(
         attrs.sp_axis,
         attrs.tp_axis,
         attrs.epsilon,
+        attrs.key_limit,
         attrs.pos_scalar,
         attrs.rope,
         attrs.ring,

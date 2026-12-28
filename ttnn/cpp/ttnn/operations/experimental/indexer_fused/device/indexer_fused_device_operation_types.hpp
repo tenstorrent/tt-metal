@@ -37,6 +37,7 @@ struct IndexerFusedParams {
     uint32_t sp_axis = 0;
     uint32_t tp_axis = 1;
     double epsilon = 1e-6;  // packed to fp32 bits for the A compute (compile-time)
+    std::optional<float> key_limit;  // clamp of the bf4 keys (compile-time)
     bool rope = false;      // variant rope_hadamard (rope tensors + rotation given)
     bool ssmax = false;     // multiply preprojected queries by the position-dependent factors
     bool ring = false;      // the open fabric rings the TP axis (planner::discover_tp_fabric)

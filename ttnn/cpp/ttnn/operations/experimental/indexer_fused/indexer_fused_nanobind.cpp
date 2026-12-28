@@ -87,7 +87,8 @@ std::tuple<Tensor, Tensor> indexer_fused_any_rope(
     const std::optional<std::vector<std::optional<Tensor>>>& output_tensors,
     std::optional<int32_t> row_blocks,
     const std::optional<Tensor>& projected_q,
-    const std::optional<Tensor>& query_rotation) {
+    const std::optional<Tensor>& query_rotation,
+    std::optional<float> key_limit) {
     const auto rope = rope_map_of(rope_tensors);
     const nb::gil_scoped_release release;
     return ttnn::experimental::indexer_fused(
@@ -115,7 +116,8 @@ std::tuple<Tensor, Tensor> indexer_fused_any_rope(
         output_tensors,
         row_blocks,
         projected_q,
-        query_rotation);
+        query_rotation,
+        key_limit);
 }
 
 }  // namespace
@@ -189,6 +191,9 @@ void bind_indexer_fused_operation(nb::module_& mod) {
                 the rotation folded into the projection weights. wk may still be bfloat8_b.
             query_rotation (ttnn.Tensor, optional): (128, 128) rotation of the queries, given with rope_tensors when
                 it differs from the keys' rotation.
+            key_limit (float, optional): clamp the rotated keys to +-key_limit and round them to the nearest bfloat4_b
+                value (ties to even) before the cache write, which otherwise truncates. Requires rope_tensors and a
+                bfloat4_b index_kv_cache.
             row_blocks (int, optional): run the rows in this many passes, each holding a 1 / row_blocks share of the
                 rows in L1 (the weights are multicast once per pass). It must divide S / (32 * G). When None, the
                 fewest passes whose buffers fit the free L1: one up to about 5,120 rows per device (Kimi-K3.1) /
@@ -229,7 +234,8 @@ void bind_indexer_fused_operation(nb::module_& mod) {
             nb::arg("output_tensors") = nb::none(),
             nb::arg("row_blocks") = nb::none(),
             nb::arg("projected_q") = nb::none(),
-            nb::arg("query_rotation") = nb::none()),
+            nb::arg("query_rotation") = nb::none(),
+            nb::arg("key_limit") = nb::none()),
         ttnn::gil_held_overload_t(
             &indexer_fused_any_rope,
             nb::arg("hidden_states"),
@@ -257,7 +263,8 @@ void bind_indexer_fused_operation(nb::module_& mod) {
             nb::arg("output_tensors") = nb::none(),
             nb::arg("row_blocks") = nb::none(),
             nb::arg("projected_q") = nb::none(),
-            nb::arg("query_rotation") = nb::none()));
+            nb::arg("query_rotation") = nb::none(),
+            nb::arg("key_limit") = nb::none()));
 }
 
 }  // namespace ttnn::operations::experimental::indexer_fused
