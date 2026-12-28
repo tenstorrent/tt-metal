@@ -74,6 +74,12 @@ the full [local checks](README.md#local-checks) for qualification.
 | GDP | Three updates per token. BFP8_B input and output weights with HiFi2 and HiFi3 respectively. The relay stores and transfers only the 128×64 FP32 carry for each head. The convolution keeps three BF16 samples per channel. Preparation and scan use HiFi4, with HiFi3 relay. |
 | MoE | [BF16 router weights](../../../../../ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/head_weights.cpp) with FP32 bias and logits. The [router matmul](../../../../../ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/compute/shared_expert_compute.cpp) uses HiFi3. Shared BFP8_B experts use HiFi2. Routed W1 and W2 use BFP4_B and LoFi. ReLU squared with soft cap 16 is fused into the up pass. |
 
+Expert placement spreads positively correlated router rows across chips. On a held-out
+10,240-token coding prompt, mean MoE time across all 36 layers fell from 1.356 to
+1.306 ms at F1 and 3.580 to 3.400 ms at F4 versus `block_order_perm`. Positive
+cosine similarity needed no exponent. Powers 2, 4 and 8 were all slower. This
+permutation changes weight placement, so a cache from a different order cannot serve it.
+
 ## Feed-forward and attention timings
 
 Use a JSON array of at least 2,560 input token IDs in `$token_file`. Reuse matching
