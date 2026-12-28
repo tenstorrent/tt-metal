@@ -494,6 +494,60 @@ def test_pad_rm_sharded_stickwise(
     assert_with_pcc(torch_padded_tensor, torch_output_tensor, 0.99)
 
 
+# A height shard wider than the row pads each input row to the shard width. Pads of the width (front and back), of
+# the rows or of both into a sharded output must still read the input row by row.
+@pytest.mark.parametrize(
+    "width, shard_width, padded_width, padded_rows, front",
+    [
+        (8, 16, 16, 128, 0),
+        (4, 16, 16, 128, 0),
+        (8, 16, 16, 128, 4),
+        (32, 64, 64, 128, 0),
+        (40, 64, 64, 128, 0),
+        (32, 64, 40, 128, 0),
+        (32, 64, 32, 160, 0),
+        (8, 16, 8, 160, 0),
+        (8, 16, 16, 160, 0),
+        # Shards only as wide as the row rounded up to 16 B
+        (5, 8, 8, 128, 0),
+        (6, 8, 8, 128, 1),
+        (13, 16, 16, 128, 0),
+        (5, 8, 8, 160, 0),
+    ],
+)
+@pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.float32])
+@pytest.mark.requires_grid_size((4, 1))
+def test_pad_rm_height_shard_wider_than_row(device, width, shard_width, padded_width, padded_rows, front, dtype):
+    rows, num_cores = 128, 4
+    torch_dtype = torch.bfloat16 if dtype == ttnn.bfloat16 else torch.float32
+    torch_input = ((torch.arange(rows * width) % 241 - 120) / 4).reshape(1, 1, rows, width).to(torch_dtype)
+    torch_output = torch.nn.functional.pad(
+        torch_input, (front, padded_width - width - front, 0, padded_rows - rows), value=2.5
+    )
+
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(num_cores - 1, 0))})
+
+    def height_sharded(shard_h, shard_w):
+        shard_spec = ttnn.ShardSpec(grid, (shard_h, shard_w), ttnn.ShardOrientation.ROW_MAJOR)
+        return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard_spec)
+
+    input_tensor = ttnn.from_torch(
+        torch_input,
+        dtype=dtype,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=height_sharded(rows // num_cores, shard_width),
+    )
+    output_tensor = ttnn.pad(
+        input_tensor,
+        [(0, 0), (0, 0), (0, padded_rows - rows), (front, padded_width - width - front)],
+        2.5,
+        memory_config=height_sharded(padded_rows // num_cores, padded_width),
+    )
+
+    assert torch.equal(torch_output, ttnn.to_torch(output_tensor))
+
+
 @pytest.mark.parametrize("n", [20])
 @pytest.mark.parametrize("c", [3])
 @pytest.mark.parametrize("h", [224])

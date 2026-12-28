@@ -34,6 +34,12 @@ bool can_use_sharded_optimized_factory(const PadParams& operation_attributes, co
     if (input_tensor.memory_config().memory_layout() != TensorMemoryLayout::HEIGHT_SHARDED) {
         return false;
     }
+    // Both sharded factories step through the input by the row size rounded up to the alignment, not the shard width.
+    const auto& input_buffer = input_tensor.mesh_buffer();
+    if (input_buffer.aligned_page_size() !=
+        tt::align(input_tensor.logical_shape()[-1] * input_tensor.element_size(), input_buffer.alignment())) {
+        return false;
+    }
     if (!operation_attributes.output_mem_config.is_sharded()) {
         return false;
     }

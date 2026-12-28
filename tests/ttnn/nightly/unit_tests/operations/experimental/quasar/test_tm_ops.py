@@ -853,6 +853,59 @@ def test_quasar_pad_rm_l1_height_sharded_to_dram_height_sharded(device, pad_w, d
     assert torch.equal(ttnn.to_torch(tt_output), expected)
 
 
+# Mirrors test_pad_rm_height_shard_wider_than_row in tests/ttnn/unit_tests/operations/data_movement/test_pad.py.
+@pytest.mark.parametrize(
+    "width, shard_width, padded_width, padded_rows, front",
+    [
+        (8, 16, 16, 128, 0),
+        (4, 16, 16, 128, 0),
+        (8, 16, 16, 128, 4),
+        (32, 64, 64, 128, 0),
+        (40, 64, 64, 128, 0),
+        (32, 64, 40, 128, 0),
+        (32, 64, 32, 160, 0),
+        (8, 16, 8, 160, 0),
+        (8, 16, 16, 160, 0),
+        # Shards only as wide as the row rounded up to 16 B
+        (5, 8, 8, 128, 0),
+        (6, 8, 8, 128, 1),
+        (13, 16, 16, 128, 0),
+        (5, 8, 8, 160, 0),
+    ],
+)
+# FLOAT32 pads with 0 here: the Quasar row-major factories pack a nonzero FLOAT32 pad value wrong (#69662).
+@pytest.mark.parametrize("dtype, value", [(ttnn.bfloat16, 2.5), (ttnn.float32, 0.0)], ids=["bfloat16", "float32"])
+def test_quasar_pad_rm_height_shard_wider_than_row(
+    device, width, shard_width, padded_width, padded_rows, front, dtype, value
+):
+    rows, num_cores = 128, 4
+    torch_dtype = torch.bfloat16 if dtype == ttnn.bfloat16 else torch.float32
+    torch_input = ((torch.arange(rows * width) % 241 - 120) / 4).reshape(1, 1, rows, width).to(torch_dtype)
+    expected = torch.nn.functional.pad(
+        torch_input, (front, padded_width - width - front, 0, padded_rows - rows), value=value
+    )
+
+    tt_input = ttnn.from_torch(
+        torch_input,
+        dtype=dtype,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=_explicit_height_shard_config(device, num_cores, rows // num_cores, shard_width),
+    )
+    tt_output = ttnn.experimental.quasar.pad(
+        tt_input,
+        padding=((0, 0), (0, 0), (0, padded_rows - rows), (front, padded_width - width - front)),
+        value=value,
+        memory_config=_explicit_height_shard_config(device, num_cores, padded_rows // num_cores, padded_width),
+    )
+    actual = ttnn.to_torch(tt_output)
+    # Free the shards before the check: this module keeps one device open, and a failure would hold their L1.
+    ttnn.deallocate(tt_input)
+    ttnn.deallocate(tt_output)
+
+    assert torch.equal(actual, expected)
+
+
 # Interleaved row-major pads take the default row-major factory. Its reader builds each output row from a pad-value
 # row; with front padding, or a padded row whose size isn't a multiple of the DRAM alignment, it stages each input
 # row first. The last case's padded row is 48 B in bfloat16, not a multiple of the DRAM alignment on any arch (32 B on
