@@ -242,6 +242,20 @@ TEST_F(QueuedKernelBuilds, CPU_DryRunAndQueueBelongToOneEnvironment) {
     EXPECT_EQ(internal::dry_run::finished_builds(*other_env).built, 0u);
 }
 
+TEST_F(QueuedKernelBuilds, CPU_BuildsStillQueuedAreDroppedWithTheEnvironment) {
+    Program program = inline_dm_program(trivial_source(marker("dropped")));
+    program.impl().queue_builds(device());
+    ASSERT_EQ(queue().num_listed(), 1u);
+    program = Program();
+    close_device();
+    env_.reset();
+
+    // Another environment starts with an empty queue and no dry run.
+    open_device();
+    EXPECT_EQ(queue().num_listed(), 0u);
+    EXPECT_FALSE(queue().in_dry_run());
+}
+
 // ---- the stage builds what the constructor path builds ----
 
 namespace {
