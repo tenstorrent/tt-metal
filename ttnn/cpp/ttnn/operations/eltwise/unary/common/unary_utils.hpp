@@ -85,6 +85,13 @@ DramReadPlan get_dram_read_plan(
     const tt::tt_metal::TensorSpec& output_spec,
     const tt::tt_metal::CoreRangeSet& worker_grid);
 
+// True when a Quasar hardswish has so few tiles per core that more threads cost more than they save, or gain little.
+bool keeps_one_thread(
+    const std::vector<EltwiseUnaryWithParam>& op_chain,
+    const Tensor& input,
+    const tt::tt_metal::TensorSpec& output_spec,
+    const tt::tt_metal::CoreRangeSet& worker_grid);
+
 // The cores an op runs on: sub_core_grids, a shard grid, or the device's workers, fewer for small DRAM tensors.
 tt::tt_metal::CoreRangeSet get_worker_grid(
     const std::vector<EltwiseUnaryWithParam>& op_chain,

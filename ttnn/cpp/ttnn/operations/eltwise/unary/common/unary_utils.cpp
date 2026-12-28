@@ -550,6 +550,18 @@ DramReadPlan get_dram_read_plan(
         device->num_dram_channels());
 }
 
+bool keeps_one_thread(
+    const std::vector<EltwiseUnaryWithParam>& op_chain,
+    const Tensor& input,
+    const tt::tt_metal::TensorSpec& output_spec,
+    const tt::tt_metal::CoreRangeSet& worker_grid) {
+    // On ttsim-perf 4 compute threads are slower at up to 3 tiles per core and 0 to 8 % faster at 4.
+    constexpr uint64_t kMaxTilesPerCore = 4;
+    return input.device()->arch() == tt::ARCH::QUASAR && op_chain[0].type() == UnaryOpType::HARDSWISH &&
+           output_spec.padded_shape().volume() / output_spec.tile().get_tile_hw() <=
+               kMaxTilesPerCore * worker_grid.num_cores();
+}
+
 std::optional<UnaryShardSpecs> get_shard_specs(
     const tt::tt_metal::TensorSpec& input_spec, const tt::tt_metal::TensorSpec& output_spec, uint32_t l1_alignment) {
     const bool input_sharded = input_spec.memory_config().is_sharded();

@@ -97,10 +97,19 @@ void kernel_main() {
     // One thread (every other arch) reads them all. Only this walk is split; the factory runs every other branch on
     // one thread.
     const uint32_t num_threads = get_num_threads();
+#if THREAD_TRIDS
+    // Each thread's reads carry their own transaction ID, 1 + thread: a Quasar read barrier on ID 0 waits for every
+    // ID-0 request of the tile, the other threads' reads and the writers' unacknowledged writes with them.
+    constexpr NocOptions opts = NocOptions::TXN_ID;
+    const NocOptVals trid{.trid = 1 + get_my_thread_id()};
+#else
+    constexpr NocOptions opts = NocOptions::DEFAULT;
+    const NocOptVals trid{};
+#endif
     for (uint32_t i = start_id + get_my_thread_id(); i < end_id; i += num_threads) {
         dfb_src.reserve_back(onepage);
-        noc.async_read(src, dfb_src, page_bytes, {.page_id = i}, {.offset_bytes = 0});
-        noc.async_read_barrier();
+        noc.async_read<opts>(src, dfb_src, page_bytes, {.page_id = i}, {.offset_bytes = 0}, trid);
+        noc.async_read_barrier<opts>(trid);
         dfb_src.push_back(onepage);
     }
 #endif  // DRAM_FLOW

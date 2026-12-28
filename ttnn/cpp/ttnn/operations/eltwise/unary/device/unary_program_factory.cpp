@@ -624,9 +624,10 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
         "ttnn/cpp/ttnn/operations/eltwise/unary/device/kernels/compute/{}",
         generic_chain_kernel ? std::string_view{"eltwise_sfpu_metal2.cpp"}
                              : get_compute_kernel_path(ops_chain[0].type(), input.dtype()));
-    // The generic chain and identity kernels split their tiles by thread id, so they alone may run on several compute
-    // threads.
-    const bool thread_split_kernel = generic_chain_kernel || ops_chain[0].type() == unary::UnaryOpType::IDENTITY;
+    // The generic chain, identity and hardswish kernels split their tiles by thread id, so they alone may run on
+    // several compute threads.
+    const bool thread_split_kernel = generic_chain_kernel || ops_chain[0].type() == unary::UnaryOpType::IDENTITY ||
+                                     ops_chain[0].type() == unary::UnaryOpType::HARDSWISH;
 
     DataFormat dfb_data_format_for_input =
         (ops_chain[0].type() == unary::UnaryOpType::BITCAST) ? dfb_data_format_output : dfb_data_format;
@@ -643,8 +644,14 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
     constexpr uint32_t kComputeThreads = 4;
     constexpr uint32_t kWriterThreads = 2;
     static_assert(kComputeThreads % kReaderThreads == 0 && kComputeThreads % kWriterThreads == 0);
+    // Threaded hardswish readers and writers each take a transaction ID of their own, 1 to R + W, from the kernels'
+    // pool.
+    constexpr uint32_t kUserTxnIdMax = 7;  // USER_TXN_ID_MAX, tt-2xx dataflow_buffer_config.h
+    static_assert(kReaderThreads + kWriterThreads <= kUserTxnIdMax);
     const bool threaded = arch == tt::ARCH::QUASAR && thread_split_kernel && !has_sharding && !rm_interleaved &&
-                          !dram_flow && !needs_tmp0;
+                          !dram_flow && !needs_tmp0 &&
+                          !keeps_one_thread(ops_chain, input, output.tensor_spec(), all_device_cores);
+    const bool thread_trids = threaded && ops_chain[0].type() == unary::UnaryOpType::HARDSWISH;
     const uint32_t reader_threads = threaded ? kReaderThreads : 1;
     const uint32_t compute_threads = threaded ? kComputeThreads : 1;
     const uint32_t writer_threads = threaded ? kWriterThreads : 1;
@@ -751,6 +758,7 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
                      {"READ_BURST", std::to_string(read_burst(plan.flow))},
                      {"DRAM_FLOW", dram_flow ? "1" : "0"},
                      {"WORK_QUEUE", work_queue ? "1" : "0"},
+                     {"THREAD_TRIDS", thread_trids ? "1" : "0"},
                  }},
         .dfb_bindings = {DFBBinding{
             .dfb_spec_name = IN_DFB,
@@ -780,6 +788,8 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
                      {"WRITE_BURST", std::to_string(write_burst(plan.flow))},
                      {"DRAM_FLOW", dram_flow ? "1" : "0"},
                      {"WORK_QUEUE", work_queue ? "1" : "0"},
+                     {"THREAD_TRIDS", thread_trids ? "1" : "0"},
+                     {"READER_THREADS", std::to_string(reader_threads)},
                  }},
         .dfb_bindings = {DFBBinding{
             .dfb_spec_name = OUT_DFB,
