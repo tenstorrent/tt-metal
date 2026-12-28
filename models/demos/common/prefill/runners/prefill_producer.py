@@ -930,7 +930,7 @@ def _read_slot_kv_and_check_pcc(
             real_len,
             trace_dir,
             checks=error_bars,
-            read_chunks=_read_chunks,
+            read_chunks=read_chunks,
             rank=rank,
             num_ranks=1 if num_ranks is None else num_ranks,
         )
@@ -978,7 +978,7 @@ def _local_group_nodes(table, group_index, local_host):
     return [node for node in nodes if local_host is None or table.get_host(node) == local_host]
 
 
-def _read_chunks(table, device_map, config_id, layer, slot_id, positions, local_host=None) -> list:
+def read_chunks(table, device_map, config_id, layer, slot_id, positions, local_host=None) -> list:
     """Raw bytes of the chunk at each position of one layer, from a single batched read. ``local_host``: the
     table's name for this host; a chunk whose chips the table places on another host comes back as None, and
     every chunk on this host is read (a failing read raises)."""
@@ -1029,7 +1029,7 @@ def _read_kv_slice_masked(table, device_map, config_id, layer, slot_id, read_len
     from models.demos.minimax_m3.tt.attention.kv_cache import NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK
 
     positions = range(start, read_len, NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK)
-    raws = _read_chunks(
+    raws = read_chunks(
         table, device_map, config_id, layer, slot_id, positions, local_host=_local_host_name(_MULTI_HOST_STAGES)
     )
     rows = [None if raw is None else decode(raw, head_dim) for raw in raws]
