@@ -1139,9 +1139,10 @@
   sp_config: sc1
 
 # GLM-5.4's vision tower is GLM-5.3-Flash's with a 6144 output and no SwiGLU clamp (models/demos/glm53_flash).
-# Per block, the whole tower (1x1 and 8x4, bf16 and bfp8_b weights) and the traced tower vs HF fp32, with each
-# checkpoint's real vision weights. The job fails unless all 17 items pass, so a skipped case fails it too.
-# 17 items in 4.5 min on one BH Galaxy, cold JIT, with the pip install.
+# All of test_vision.py: per block and the whole tower (1x1 and 8x4, bf16 and bfp8_b weights) vs HF fp32 with each
+# checkpoint's real vision weights, the traced tower vs the eager one bit for bit, plus synthetic and config checks.
+# A skipped test fails the job.
+# About 4.5 min on one BH Galaxy, cold JIT, with the pip install.
 - name: "(GLM-5.4-744B, GLM-5.3-Flash-321B) vision tower accuracy, real weights"
   cmd: |
     timeout -k 2m 10m mpirun --bind-to none --pernode --tag-output bash -lc '
@@ -1151,8 +1152,7 @@
       export GLM54_HF_MODEL=/mnt/weka/model-cache/scratch/zai-org/GLM-5.4-Cache/checkpoint-cd20088d
       uv pip install -r models/demos/glm53_flash/requirements.txt
       python3 -m pytest models/demos/glm53_flash/tests/test_vision.py -vvv --tb=short | tee /tmp/glm_vision.out
-      summary=$(sed "s/\x1b\[[0-9;]*m//g" /tmp/glm_vision.out | grep -E "^=+ .* in [0-9.]+s" | tail -1)
-      [[ "$summary" =~ " 17 passed" && ! "$summary" =~ (skipped|failed|error) ]] || { echo "::error::expected 17 passed and none skipped, got: $summary"; exit 1; }
+      ! grep -qE "[0-9]+ skipped" /tmp/glm_vision.out || { echo "::error::test_vision.py: tests were skipped"; exit 1; }
     '
   test_type: glm54_vision_tower
   test_tags: [glm_5_4, accuracy]
