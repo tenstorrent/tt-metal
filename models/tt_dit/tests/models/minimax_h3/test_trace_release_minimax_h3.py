@@ -58,6 +58,7 @@ def _fake_pipeline(*, trace_denoise):
         _lowres_weights=lambda: None,
         _log=lambda message: None,
         _padded_length=lambda seq_len: seq_len,
+        _sound_column_geometry=lambda *args: None,
         _step_endpoints=lambda scheduler, audio_scheduler: None,
         _before_denoise=lambda rung, canvas, steps: None,
         _tile_warm=lambda geometry: True,

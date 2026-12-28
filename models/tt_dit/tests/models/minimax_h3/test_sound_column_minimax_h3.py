@@ -12,12 +12,16 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
+import ttnn
+
+from ....models.transformers.minimax_h3.attention_minimax_h3 import fewest_rounds_chunks
 from ....pipelines.minimax_h3 import pipeline_minimax_h3_turbo as pt
 from ....pipelines.minimax_h3.packing import padded_sequence_length
 from ....pipelines.minimax_h3.packing_ref2va import MiniMaxH3PreparedReference, build_ref2va_packed_sequence
 from ....pipelines.minimax_h3.sound_column import build_sound_column_geometry, sound_column_length
 from ....utils import cache
 from ...unit.test_residency import _StubModule
+from .test_flash_minimax_h3 import _one_block_transformer
 
 SP = 8
 
@@ -30,24 +34,25 @@ def _layout(frames=8, height=24, width=42, audio=60):
     return build_ref2va_packed_sequence(text, [picture, voice], frames, height, width, audio, (1, 2, 2))
 
 
+@pytest.mark.parametrize("given_share", [1, 1 / 8])
 @pytest.mark.parametrize(
-    ("shape", "longer", "given_fits"),
+    ("shape", "longer"),
     [
-        ({}, 0, False),
-        ({"frames": 2, "audio": 300}, 0, False),
-        ({"frames": 72}, 0, True),
-        ({"height": 48, "width": 84}, 0, True),
-        ({}, 8192, True),
+        ({}, 0),
+        ({"frames": 2, "audio": 300}, 0),
+        ({"frames": 72}, 0),
+        ({"height": 48, "width": 84}, 0),
+        ({}, 8192),
     ],
 )
-def test_prompt_and_picture_are_on_the_first_columns_and_every_sound_row_on_the_last(shape, longer, given_fits):
+def test_the_picture_is_on_the_first_columns_and_every_sound_row_on_the_last(shape, longer, given_share):
     layout = _layout(**shape)
-    shortest = sound_column_length(layout, SP)
+    shortest = sound_column_length(layout, SP, given_share)
     assert padded_sequence_length(shortest, SP) == shortest
     geometry = build_sound_column_geometry(layout, sp_factor=SP, padded_len=shortest + longer)
     start = geometry.padded_len // SP * (SP - 1)
     first, last = geometry.row_source[:start], geometry.row_source[start:]
-    target = layout.video_indices[layout.num_condition_video_rows :]
+    given, target = layout.video_indices.tensor_split([layout.num_condition_video_rows])
     assert len(geometry.row_source) == geometry.padded_len and geometry.seq_len == layout.sequence_length
     assert (layout.token_tags[first] != 2).all() and not torch.isin(last, target).any()
     assert torch.isin(layout.text_indices, first).all()
@@ -55,19 +60,30 @@ def test_prompt_and_picture_are_on_the_first_columns_and_every_sound_row_on_the_
     rows = torch.arange(layout.sequence_length)
     assert torch.equal(geometry.permute_metadata(rows)[geometry.untile_index], rows)
     assert geometry.untile_index.max() + 1 == geometry.logical_n
-    # the given pictures fill the last column; what does not fit stays with the clip's picture
-    given = layout.video_indices[: layout.num_condition_video_rows]
-    left = first[torch.isin(first, given)]
-    assert (len(left) == 0) == given_fits
-    assert given_fits or (geometry.logical_n == geometry.padded_len and torch.equal(left, given[-len(left) :]))
+    # the given pictures' rows that go to the last column are those that do not fit before it, and no more than asked
+    moved = given[torch.isin(given, last)]
+    own = len(layout.text_indices) + len(given) + len(target)
+    assert len(moved) == max(own - start, 0) <= given_share * len(given)
+    assert not torch.isin(moved, first).any()
     # the rows left over before the last column repeat the clip's own picture, from its first row to its last
-    spare = first[len(layout.text_indices) + len(left) + len(target) :]
+    spare = first[own - len(moved) :]
     assert torch.isin(spare, target).all() and (len(spare) < 2 or (spare[0], spare[-1]) == (target[0], target[-1]))
+
+
+def test_the_given_pictures_rows_beside_the_sound_are_from_all_over_the_pictures():
+    layout = _layout(height=48, width=84)
+    padded_len = sound_column_length(layout, SP, 0) - 1024
+    geometry = build_sound_column_geometry(layout, sp_factor=SP, padded_len=padded_len)
+    given = layout.video_indices[: layout.num_condition_video_rows]
+    moved = torch.nonzero(torch.isin(given, geometry.row_source[padded_len // SP * (SP - 1) :]))[:, 0]
+    assert 2 < len(moved) < len(given) and (moved[0], moved[-1]) == (0, len(given) - 1)
+    steps = moved.diff()
+    assert steps.max() - steps.min() <= 1
 
 
 def test_a_length_the_rows_do_not_fit_is_refused(expect_error):
     layout = _layout()
-    padded_len = sound_column_length(layout, SP) - 1024
+    padded_len = sound_column_length(layout, SP, 1) - 1024
     with expect_error(ValueError, "do not fit"):
         build_sound_column_geometry(layout, sp_factor=SP, padded_len=padded_len)
 
@@ -204,12 +220,14 @@ def test_the_length_goes_in_steps_and_warmup_keeps_the_packed_order(pipeline, ex
     pipeline._force_bucket = pipeline._force_pad_to = None
     for frames, height, width in ((29, 32, 56), (72, 32, 56), (29, 48, 84), (72, 48, 84)):  # 4 and 10 s, both stages
         layout = _layout(frames, height, width, audio=5 * frames)
-        geometry = pipeline._sound_column_geometry(layout)
-        assert geometry.padded_len % 1024 == 0
-        column = geometry.padded_len // SP
-        first = geometry.row_source[: (SP - 1) * column]
-        repeats = len(first) - len(first.unique())
-        assert 0 <= repeats < 0.1 * (len(layout.video_indices) - layout.num_condition_video_rows)
+        given, target = layout.video_indices.tensor_split([layout.num_condition_video_rows])
+        for after_lowres in (False, True):
+            geometry = pipeline._sound_column_geometry(layout, after_lowres)
+            assert geometry.padded_len % 1024 == 0
+            first, last = geometry.row_source.tensor_split([(SP - 1) * geometry.padded_len // SP])
+            assert 0 <= len(first) - len(first.unique()) < 0.1 * len(target)
+            # a clip's first steps read nearly all of the given pictures by the picture model
+            assert after_lowres or torch.isin(given, last).sum() <= len(given) / 8
     pipeline.max_sequence_length = 1024
     with expect_error(ValueError, "over 1024"):
         pipeline._sound_column_geometry(layout)
@@ -229,3 +247,26 @@ def test_off_by_default(pipeline):
     pipeline.sound_lora_path = pipeline._sound_lora_digest = None
     assert pipeline._task_subfolder("ref2va") == "transformer_ref" and pipeline._task_subfolder("t2va") == "transformer"
     assert pipeline._sound_column_geometry(_layout()) is None and pipeline._lowres_weights() == "1313"
+
+
+@pytest.mark.parametrize(
+    ("tiles", "chunks"),  # the fastest measured pairs: the small stage at 5, 8 and 10 s, the full one at 8 and 10 s
+    [(88, (352, 320, 2)), (128, (256, 512, 2)), (160, (320, 384, 2)), (280, (224, 512, 2)), (336, (224, 512, 2))],
+)
+def test_the_attention_s_block_sizes_leave_the_busiest_core_the_fewest_rows(tiles, chunks):
+    assert fewest_rounds_chunks(tiles * 32, heads=14, cores=110) == chunks
+
+
+def test_the_block_sizes_are_a_sound_columns_until_the_next_packed_order(monkeypatch):
+    transformer = _one_block_transformer(monkeypatch, {9728})
+    block = transformer.transformer_blocks[0]
+    transformer.set_sound_column_rows(10752)
+    block.attn._ring_sdpa_program_config(10752)
+    made = ttnn.SDPAProgramConfig.call_args.kwargs
+    assert (made["q_chunk_size"], made["k_chunk_size"]) == (224, 512)
+    assert block.agmm_table_floor_rows == block.attn.agmm_table_floor_rows == {10752}
+    transformer.set_balanced_rows_pins(True)
+    block.attn._ring_sdpa_program_config(10752)
+    made = ttnn.SDPAProgramConfig.call_args.kwargs
+    assert (made["q_chunk_size"], made["k_chunk_size"]) != (224, 512)
+    assert block.agmm_table_floor_rows == block.attn.agmm_table_floor_rows == {9728}

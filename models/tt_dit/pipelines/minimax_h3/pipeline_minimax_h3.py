@@ -2578,7 +2578,9 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         self._log(f"VSA geometry: {geometry.n_real_tiles} tiles in {geometry.n_blocks} blocks at rung {rung}")
         return geometry
 
-    def _sound_column_geometry(self, layout: MiniMaxH3PackedSequence) -> SoundColumnGeometry | None:
+    def _sound_column_geometry(
+        self, layout: MiniMaxH3PackedSequence, after_lowres: bool = False
+    ) -> SoundColumnGeometry | None:
         """The row order of a pipeline whose sound rows run through weights of their own; None: the packed order."""
         return None
 
@@ -4920,6 +4922,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             audio_scheduler,
             # for what it gives a stage: every forward dense, no step cache default, the prompt left in place
             first_stage=True,
+            after_lowres=True,  # nor a clip's first steps
             num_latent_frames=num_latent_frames,
             sampler_noise=MiniMaxH3Scheduler.lcm_noise_generator(_refine_seed(seed)),
             **job,
@@ -5435,7 +5438,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         if vsa_grid is not None:
             vsa_geometry = self._vsa_geometry(layout, vsa_grid, keyframe_anchors, canvas)
         else:
-            vsa_geometry = self._sound_column_geometry(layout)
+            vsa_geometry = self._sound_column_geometry(layout, after_lowres)
         if vsa_geometry is not None:
             rung = vsa_geometry.padded_len
         elif self.bucket_denoise:
@@ -5446,6 +5449,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         # The full-size passes say their canvas; a low-res stage's rung has no pins by rows.
         rows_pins = canvas is None or self._balanced_pins_at(rung, canvas)
         transformer.set_balanced_rows_pins(rows_pins)
+        if isinstance(vsa_geometry, SoundColumnGeometry):
+            transformer.set_sound_column_rows(rung // self.sp_factor)
         self._log(
             f"packed sequence {layout.sequence_length} -> bucket {rung}, "
             f"{rung // self.sp_factor} rows/device, {num_cond} condition rows"

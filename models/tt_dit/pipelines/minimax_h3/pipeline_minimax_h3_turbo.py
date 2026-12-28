@@ -349,11 +349,14 @@ class MiniMaxH3TurboPipeline(MiniMaxH3Pipeline):
         transformer.sound_column = asked
         self._host_log(f"sound rows: {self.sound_lora_path.name} on the last of {self.sp_factor} columns")
 
-    def _sound_column_geometry(self, layout: MiniMaxH3PackedSequence) -> SoundColumnGeometry | None:
+    def _sound_column_geometry(
+        self, layout: MiniMaxH3PackedSequence, after_lowres: bool = False
+    ) -> SoundColumnGeometry | None:
         # Warmup forces a length to compile its programs, which are the packed order's; its clip is thrown away.
         if self.sound_lora_path is None or self._force_bucket is not None or self._force_pad_to is not None:
             return None
-        padded_len = sound_column_length(layout, self.sp_factor)
+        # A clip's first steps set its colours: there all but a few rows of the given pictures are the picture model's.
+        padded_len = sound_column_length(layout, self.sp_factor, given_share=1 if after_lowres else 1 / 8)
         if self.max_sequence_length is not None and padded_len > self.max_sequence_length:
             raise ValueError(f"{padded_len} rows with the sound's own column are over {self.max_sequence_length}")
         return build_sound_column_geometry(layout, sp_factor=self.sp_factor, padded_len=padded_len)

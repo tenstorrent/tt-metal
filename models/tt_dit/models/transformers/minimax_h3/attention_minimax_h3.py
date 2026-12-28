@@ -59,6 +59,21 @@ FLOOR_RUNG_SDPA_CHUNKS_FLAG = "MINIMAX_H3_FLOOR_RUNG_SDPA_CHUNKS"
 FLOOR_RUNG_SDPA_EXTRA_CORES = {14208: (256, 512, 2)}
 FLOOR_RUNG_SDPA_EXTRA_CORES_FLAG = "MINIMAX_H3_FLOOR_RUNG_SDPA_EXTRA_CORES"
 
+
+def fewest_rounds_chunks(rows: int, heads: int, cores: int) -> tuple[int, int, int]:
+    """Ring SDPA (q, k, extra worker cores) for `rows` and `heads` a device at a length outside the swept ones: the Q
+    size whose busiest core has the fewest rows to do, over Q sizes measured to run at full speed, each with the K that
+    fits L1 beside it. The two extra cores are those of FLOOR_RUNG_SDPA_EXTRA_CORES."""
+
+    def busiest(pair: tuple[int, int], extra: int) -> int:
+        q = pair[0]
+        return -(-heads * -(-rows // q) // (cores + extra)) * q
+
+    pairs = ((256, 512), (224, 512), (320, 384), (352, 320))
+    (q, k), extra = min(((pair, extra) for pair in pairs for extra in (0, 2)), key=lambda c: busiest(*c))
+    return q, k, extra
+
+
 # The sparse op's smallest K piece. The piece grows with the rung so a shard never holds more than the 64 pieces the
 # op tracks.
 VSA_K_CHUNK = 256
@@ -173,6 +188,7 @@ class MiniMaxH3Attention(Module):
         super().__init__()
         self.agmm_table_floor_rows = agmm_table_floor_rows
         self.balanced_rows_pins = True  # the transformer's `set_balanced_rows_pins`
+        self.fewest_rounds_chunks = False  # the transformer's `set_sound_column_rows`
 
         self.kv_gather_capacity = kv_gather_capacity
         self.use_persistent_ccl_buffers = use_persistent_ccl_buffers
@@ -538,17 +554,25 @@ class MiniMaxH3Attention(Module):
         fidelity = None
         if ring:
             fidelity = self.sdpa_matmul_fidelity if self._sdpa_step_fidelity is None else self._sdpa_step_fidelity
-        key = (seq_local, ring, windowed, fidelity)
+        fewest_rounds = ring and self.fewest_rounds_chunks
+        key = (seq_local, ring, windowed, fidelity, fewest_rounds)
         if key not in self._sdpa_program_configs:
             tile = ttnn.TILE_SIZE
             measured = self.measured_sdpa_chunk_sizes.get(seq_local)
-            extra_cores = None
-            if seq_local in self.agmm_table_floor_rows and os.environ.get(FLOOR_RUNG_SDPA_CHUNKS_FLAG) != "0":
+            extra = None
+            if fewest_rounds:
+                extra = fewest_rounds_chunks(
+                    seq_local, self.n_local_heads, self.sdpa_worker_grid[0] * self.sdpa_worker_grid[1]
+                )
+            elif seq_local in self.agmm_table_floor_rows and os.environ.get(FLOOR_RUNG_SDPA_CHUNKS_FLAG) != "0":
                 measured = FLOOR_RUNG_SDPA_CHUNKS.get(seq_local, measured)
-                extra = FLOOR_RUNG_SDPA_EXTRA_CORES.get(seq_local)
-                if extra and ring and os.environ.get(FLOOR_RUNG_SDPA_EXTRA_CORES_FLAG) != "0":
-                    column, rows, count = self.sdpa_worker_grid[0], self.full_grid.y, extra[2]
-                    measured = extra[:2]
+                if ring and os.environ.get(FLOOR_RUNG_SDPA_EXTRA_CORES_FLAG) != "0":
+                    extra = FLOOR_RUNG_SDPA_EXTRA_CORES.get(seq_local)
+            extra_cores = None
+            if extra:
+                column, rows, count = self.sdpa_worker_grid[0], self.full_grid.y, extra[2]
+                measured = extra[:2]
+                if count:
                     extra_cores = ttnn.CoreRangeSet(
                         [ttnn.CoreRange(ttnn.CoreCoord(column, rows - count), ttnn.CoreCoord(column, rows - 1))]
                     )

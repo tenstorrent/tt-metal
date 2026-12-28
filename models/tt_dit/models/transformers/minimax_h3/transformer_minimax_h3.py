@@ -1054,6 +1054,14 @@ class MiniMaxH3Transformer3DModel(Module):
         for block in self.transformer_blocks:
             block.balanced_rows_pins = block.attn.balanced_rows_pins = on
             block.agmm_table_floor_rows = block.attn.agmm_table_floor_rows = self._floor_rows[on]
+            block.attn.fewest_rounds_chunks = False
+
+    def set_sound_column_rows(self, rows: int) -> None:
+        """Run the next forwards, until `set_balanced_rows_pins`, with block sizes for `rows` a device: the lengths of a
+        clip whose sound has its own column are on no swept list, where the default sizes cost up to a fifth."""
+        for block in self.transformer_blocks:
+            block.agmm_table_floor_rows = block.attn.agmm_table_floor_rows = frozenset([rows])
+            block.attn.fewest_rounds_chunks = True
 
     def release_traces(self) -> None:
         """Release every captured `block_stack` trace, across all `tracer_trace_key` buckets."""

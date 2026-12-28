@@ -684,7 +684,11 @@ def test_a_frame_request_runs_the_two_pass_recipe_as_one_request(monkeypatch, la
     assert lowres[2]["first_stage"] is True and lowres[0].num_condition_video_rows == frames * 16 * 28
     assert [stage[2]["forwards"] for stage in (lowres, full, refine)] == [4, 0, 3]
     # The second pass: the full-size layout and frames, on the upscaled latent.
-    assert refine[2]["first_stage"] is True and refine[0].num_condition_video_rows == frames * 24 * 42
+    assert (
+        refine[2]["first_stage"] is True
+        and refine[0].num_condition_video_rows == frames * 24 * 42
+        and refine[2]["after_lowres"] is True
+    )
     assert refine[1].shape[0] == (frames + 72) * 24 * 42
 
 
