@@ -7,7 +7,7 @@
 Both plans are pure functions of labels, shapes and transforms, so the resharding math is tested without a device.
 
 Save: every key's label gives one box per device; devices that hold the same box form a replica group, and one of
-them, elected by a hash of the key, writes it. A file per device collects the chunks its device owns, largest first,
+them, elected to balance the bytes, writes it. A file per device collects the chunks its device owns, largest first,
 at offsets fixed before any byte moves. Before that, a label that shards a dim the tensor does not have is refused at
 save instead of producing a checkpoint every load rejects; any other label's unique boxes tile the global shape.
 

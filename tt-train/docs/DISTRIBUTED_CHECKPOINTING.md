@@ -3,7 +3,7 @@
 `ttml.distributed_checkpointing` saves and loads a training run's model, optimizer, scheduler, dataloader and random
 generators. Every device writes its own shards straight to the shared filesystem, one index records where each block
 of every tensor lives, and any mesh can load the result: a checkpoint saved with one mesh shape and parallelism
-strategy loads onto another.<sup>[*](#moe-expert-parallelism-across-ep-sizes)</sup>
+strategy loads onto another.<sup>[*](#6-current-limitations-and-future-work)</sup>
 
 This guide covers how to use it, the components of a save, the box arithmetic that frees a checkpoint from the
 parallelism that wrote it, the coordinator that extends it across processes and hosts, and the files it leaves on disk.
@@ -352,6 +352,10 @@ sequenceDiagram
   handler that keeps training, or a normal exit through `MPI_Finalize`, would wait for it.
 
 ```python
+import os
+import sys
+import traceback
+
 try:
     dcp.save(ckpt_dir, model=model, optimizer=optimizer)
 except dcp.CheckpointFatalError:
