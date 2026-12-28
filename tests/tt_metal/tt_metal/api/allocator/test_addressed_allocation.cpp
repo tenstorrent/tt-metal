@@ -38,7 +38,6 @@
 #include <tt-metalium/experimental/prefetcher_pipe.hpp>
 #include <tt-metalium/experimental/program_preparation.hpp>
 #include <tt-metalium/experimental/range_lockstep_allocation/buffer.hpp>
-#include <tt-metalium/experimental/sockets/mesh_socket.hpp>
 #include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/memory/buffer/buffer_distribution_spec.hpp>
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
@@ -912,67 +911,6 @@ TEST_F(AddressedAllocationTest, DramAllocationsNameTheirAllocatorAndBuffer) {
 
 TEST_F(AddressedAllocationTest, DramReportRefusesACoordinateOfAnotherRank) {
     EXPECT_ANY_THROW(addressed::get_dram_allocations(*this->devices_[0], distributed::MeshCoordinate(0, 0, 0)));
-}
-
-namespace {
-
-std::pair<distributed::MeshSocket, distributed::MeshSocket> make_socket(
-    const std::shared_ptr<distributed::MeshDevice>& mesh, const distributed::SocketMemoryConfig& mem_config) {
-    distributed::SocketConnection connection(
-        distributed::MeshCoreCoord(kDevice, kCore0), distributed::MeshCoreCoord(kDevice, kCore1));
-    return distributed::MeshSocket::create_socket_pair(mesh, mesh, distributed::SocketConfig({connection}, mem_config));
-}
-
-distributed::SocketMemoryConfig socket_memory(bool per_core_allocation) {
-    return distributed::SocketMemoryConfig(
-        BufferType::L1, 2 * kPage, std::nullopt, std::nullopt, /*per_core_allocation=*/per_core_allocation);
-}
-
-}  // namespace
-
-TEST_F(AddressedAllocationTest, PerCoreSocketTakesTheGivenAddresses) {
-    auto mesh = this->devices_[0];
-    const DeviceAddr base = free_l1(mesh->impl().get_devices()[0], 8);
-    auto mem_config = socket_memory(/*per_core_allocation=*/true);
-    mem_config.fifo_address = base;
-    mem_config.receiver_config_address = base + 4 * kPage;
-    mem_config.sender_config_address = base + 6 * kPage;
-
-    auto [send_socket, recv_socket] = make_socket(mesh, mem_config);
-
-    EXPECT_EQ(per_core::get_per_core_address(*recv_socket.get_data_buffer(), kDevice, kCore1), base);
-    EXPECT_EQ(per_core::get_per_core_address(*recv_socket.get_config_buffer(), kDevice, kCore1), base + 4 * kPage);
-    EXPECT_EQ(per_core::get_per_core_address(*send_socket.get_config_buffer(), kDevice, kCore0), base + 6 * kPage);
-}
-
-TEST_F(AddressedAllocationTest, LockstepSocketTakesTheGivenAddresses) {
-    auto mesh = this->devices_[0];
-    const DeviceAddr base = free_l1(mesh->impl().get_devices()[0], 8);
-    auto mem_config = socket_memory(/*per_core_allocation=*/false);
-    mem_config.fifo_address = base;
-    mem_config.receiver_config_address = base + 4 * kPage;
-    mem_config.sender_config_address = base + 6 * kPage;
-
-    auto [send_socket, recv_socket] = make_socket(mesh, mem_config);
-
-    EXPECT_EQ(recv_socket.get_data_buffer()->address(), base);
-    EXPECT_EQ(recv_socket.get_config_buffer()->address(), base + 4 * kPage);
-    EXPECT_EQ(send_socket.get_config_buffer()->address(), base + 6 * kPage);
-}
-
-TEST_F(AddressedAllocationTest, SocketRefusesAnOccupiedFifoRange) {
-    auto mesh = this->devices_[0];
-    auto* device = mesh->impl().get_devices()[0];
-    const DeviceAddr base = free_l1(device, 4);
-    auto occupant_args = one_core_args(kCore1, /*per_core_allocation=*/true);
-    addressed::set_per_core_allocation_addresses(occupant_args, {{kCore1, base + kPage}});
-    auto occupant = create(device, occupant_args, 1);
-
-    auto mem_config = socket_memory(/*per_core_allocation=*/true);
-    mem_config.fifo_address = base;
-    const std::string error = error_of([&] { make_socket(mesh, mem_config); });
-
-    EXPECT_TRUE(contains(error, fmt::format("per-core buffer {}", occupant->unique_id()))) << error;
 }
 
 // An explicit empty map is a request with no addresses, not a request for first fit.

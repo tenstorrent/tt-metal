@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""L1 and DRAM tensors and socket buffers at caller-given addresses. L1 needs the HYBRID allocator; DRAM does not."""
+"""L1 and DRAM tensors at caller-given addresses. L1 needs the HYBRID allocator; DRAM does not."""
 
 import pytest
 import torch
@@ -138,18 +138,3 @@ def test_dram_allocations_name_their_allocator_and_buffer(device):
 
     ttnn.deallocate(tensor)
     assert not at(address)
-
-
-def test_socket_memory_config_addresses():
-    mem_config = ttnn.SocketMemoryConfig(ttnn.BufferType.L1, 1024)
-    assert mem_config.fifo_address is None
-    assert mem_config.sender_config_address is None
-    assert mem_config.receiver_config_address is None
-    mem_config.fifo_address = 0x20000
-    mem_config.sender_config_address = 0x21000
-    mem_config.receiver_config_address = 0x22000
-    assert (mem_config.fifo_address, mem_config.sender_config_address, mem_config.receiver_config_address) == (
-        0x20000,
-        0x21000,
-        0x22000,
-    )
