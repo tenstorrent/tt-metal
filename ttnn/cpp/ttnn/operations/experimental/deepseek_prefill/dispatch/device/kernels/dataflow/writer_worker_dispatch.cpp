@@ -80,7 +80,7 @@ void kernel_main() {
 
     // Per-entry CB protocol on sender side (sender writer CBs, writer_cb_size slots deep).
     constexpr uint32_t route_info_slot_stride = get_compile_time_arg_val(10);    // l1_alignment
-    constexpr uint32_t writer_cb_size = get_compile_time_arg_val(11);            // ring depth
+    constexpr uint32_t writer_cb_size = get_compile_time_arg_val(11);            // = read_batch_size = 32
     constexpr uint32_t cb_route_info_scratch_id = get_compile_time_arg_val(12);  // 16B local scratch
     CircularBuffer cb_route_info_scratch(cb_route_info_scratch_id);
     constexpr uint32_t meta_scratch_slots = get_compile_time_arg_val(13);

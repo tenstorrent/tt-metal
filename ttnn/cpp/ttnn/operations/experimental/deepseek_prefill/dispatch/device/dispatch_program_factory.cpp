@@ -296,9 +296,7 @@ tt::tt_metal::ProgramDescriptor create_dispatch_program(
     // Per-entry credit, each kept on the consumer's L1 (producer NOC-incs):
     //   data_avail  (sender L1, init=0):                worker → sender, "entry ready".
     //   space_avail (worker L1, init=writer_cb_size): sender → worker, "slot freed".
-    // One batch deep (32 tile / 8 row-major) for up to two workers; more workers share those two batches.
-    const uint32_t writer_cb_size = std::min(read_batch_size, 2 * read_batch_size / num_workers);
-    TT_FATAL(writer_cb_size > 0, "{} workers per sender leave no ring slot per worker.", num_workers);
+    const uint32_t writer_cb_size = read_batch_size;  // one batch deep (32 tile / 8 row-major)
     uint32_t next_sema_id = 0;
     auto add_sema = [&](const CoreRangeSet& crs, uint32_t init_val = 0) -> uint32_t {
         uint32_t id = next_sema_id++;
