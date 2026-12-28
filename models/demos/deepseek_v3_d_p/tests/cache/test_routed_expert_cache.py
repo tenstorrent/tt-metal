@@ -1,7 +1,9 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
+import hashlib
 import json
+import os
 
 import pytest
 
@@ -113,8 +115,41 @@ def test_checkpoint_cache_identity(tmp_path, name, monkeypatch, expect_error):
     (a / index).write_text(json.dumps({"weight_map": {"one": "weights"}}))
     reject()
     (a / index).write_bytes((b / index).read_bytes())
+    before = (a / "weights").stat()
+    (a / "weights").write_bytes(b"z")
+    os.utime(a / "weights", ns=(before.st_atime_ns, before.st_mtime_ns))
+    reject()
     (a / "weights").write_bytes(b"replacement")
     reject()
     marker.write_text("{}")
     with expect_error(case.CACHE_ERROR, "identity mismatch"):
         case.claim_cache(a, cache, "blackhole")
+
+
+@pytest.mark.parametrize("name", TWO_STAGE_MODELS)
+def test_cache_follows_checkpoint_across_mounts(tmp_path, name):
+    """A read-only LFS snapshot and a local download of the same revision share weights."""
+    case = get_case(name)
+    blob = tmp_path / "blobs" / hashlib.sha256(b"shard").hexdigest()
+    blob.parent.mkdir()
+    blob.write_bytes(b"shard")
+    blob.chmod(0o444)
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    for mount in ("snapshot", "local"):
+        source = tmp_path / mount
+        metadata = source / ".cache/huggingface/download"
+        metadata.mkdir(parents=True)
+        index = source / "consolidated.safetensors.index.json"
+        index.write_text(json.dumps({"weight_map": {"one": "weights"}}))
+        shard = source / "weights"
+        if mount == "snapshot":
+            shard.symlink_to(blob)
+        else:
+            shard.write_bytes(blob.read_bytes())
+            os.utime(shard, (1, 1))
+        for path in (index, shard):
+            (metadata / f"{path.name}.metadata").write_text(
+                f"{'a'*40}\n{hashlib.sha256(path.read_bytes()).hexdigest()}\n{path.stat().st_mtime + 1}\n"
+            )
+        case.claim_cache(source, cache, "blackhole")
