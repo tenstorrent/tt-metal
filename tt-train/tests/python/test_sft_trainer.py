@@ -279,8 +279,8 @@ def test_sft_config_custom_values():
 # ---------------------------------------------------------------------------
 
 
-def _stepped_lrs(monkeypatch, start_step=0, lr=1.0, **lr_kwargs):
-    """LRs a 4-step SFTTrainer run steps its optimizer with, from start_step on (as after load_checkpoint)."""
+def _run_fake_trainer(monkeypatch, *, start_step=0, lr=1.0, config=None, **trainer_kwargs):
+    """Run ``SFTTrainer`` on a zero-parameter stub model and mock optimizer; returns ``(trainer, optimizer)``."""
     from ttml.modules import AbstractModuleBase
     from ttml.trainers import SFTConfig, SFTTrainer
 
@@ -309,18 +309,25 @@ def _stepped_lrs(monkeypatch, start_step=0, lr=1.0, **lr_kwargs):
 
     monkeypatch.setattr("ttml.trainers.sft_trainer.profiler_marker", lambda *args, **kwargs: None)
     optimizer = MockOptimizer()
+    cfg = config or SFTConfig(max_steps=4, eval_interval=0, save_interval=0, disable_progress_bar=True)
     trainer = SFTTrainer(
         NoParamsModel(),
         [Batch(input_ids=None, labels=None, loss_mask=None)],
         None,
-        SFTConfig(max_steps=4, eval_interval=0, save_interval=0, disable_progress_bar=True),
+        cfg,
         optimizer=optimizer,
         compute_loss_func=lambda logits, batch: _FakeTensor(1.0),
         loss_composer=object(),
-        **lr_kwargs,
+        **trainer_kwargs,
     )
     trainer.step = start_step
     trainer.train()
+    return trainer, optimizer
+
+
+def _stepped_lrs(monkeypatch, start_step=0, lr=1.0, **lr_kwargs):
+    """LRs a 4-step SFTTrainer run steps its optimizer with, from start_step on (as after load_checkpoint)."""
+    _, optimizer = _run_fake_trainer(monkeypatch, start_step=start_step, lr=lr, **lr_kwargs)
     return optimizer.stepped_lrs
 
 
@@ -341,3 +348,74 @@ def test_sft_trainer_deprecated_lr_schedule(monkeypatch, expect_error):
         assert _stepped_lrs(monkeypatch, lr=0.5, lr_schedule=lambda step: absolute_lrs[step]) == absolute_lrs
     with expect_error(ValueError, "not both"):
         _stepped_lrs(monkeypatch, lr_lambda=lambda step: 1.0, lr_schedule=lambda step: 1.0)
+
+
+def test_sft_save_checkpoint_custom_return_and_default_round_trip(tmp_path, monkeypatch, expect_error):
+    """Custom ``checkpoint_saver`` return values (``str``/``Path``/``None``) are forwarded to ``on_save``; non-str
+    paths are rejected, and the default pickle saver round-trips through ``load_checkpoint``."""
+    from types import SimpleNamespace
+
+    from ttml.trainers import SFTConfig, SFTTrainer, TrainerCallback
+
+    class _FakeParam:
+        def __init__(self, arr: np.ndarray) -> None:
+            self._arr = arr
+
+        def to_numpy(self, _dtype, composer=None) -> np.ndarray:
+            return self._arr
+
+        def shape(self) -> list[int]:
+            return list(self._arr.shape)
+
+    def _make_stub(saver):
+        stub = object.__new__(SFTTrainer)
+        stub.config = SFTConfig(checkpoint_dir=str(tmp_path), checkpoint_prefix="run")
+        stub.step = 3
+        stub._checkpoint_saver = saver
+        stub._checkpoint_loader = None
+        stub._loss_composer = None
+        arr = np.arange(6, dtype=np.float32).reshape(2, 3)
+        stub.model = SimpleNamespace(parameters=lambda: {"w": _FakeParam(arr)})
+        return stub
+
+    default_path = str(tmp_path / "run_step_3.pkl")
+    assert _make_stub(lambda _t, _p: str(tmp_path / "custom"))._save_checkpoint() == str(tmp_path / "custom")
+    assert _make_stub(lambda _t, _p: tmp_path / "path_obj")._save_checkpoint() == str(tmp_path / "path_obj")
+    assert _make_stub(lambda _t, _p: None)._save_checkpoint() == default_path
+    with expect_error(TypeError, "expected str, bytes or os.PathLike"):
+        _make_stub(lambda _t, _p: SimpleNamespace(path="not_a_path"))._save_checkpoint()
+    with expect_error(TypeError, r"checkpoint_saver return value must be str or os.PathLike\[str\]"):
+        _make_stub(lambda _t, _p: b"/tmp/bytes_path")._save_checkpoint()
+
+    # SFTTrainer.train() forwards the custom saver's returned Path (or default path on None) to on_save.
+    saves: list[str] = []
+
+    class _RecordSaves(TrainerCallback):
+        def on_save(self, trainer, step, path):
+            saves.append(path)
+
+    returns = [tmp_path / "elsewhere-2", None]
+    _run_fake_trainer(
+        monkeypatch,
+        config=SFTConfig(
+            max_steps=4, eval_interval=0, save_interval=2, checkpoint_dir=str(tmp_path), disable_progress_bar=True
+        ),
+        checkpoint_saver=lambda trainer, _path: returns[trainer.step // 2 - 1],
+        callbacks=[_RecordSaves()],
+    )
+    assert saves == [str(tmp_path / "elsewhere-2"), str(tmp_path / "step_4.pkl")]
+
+    # Default saver writes a checkpoint that SFTTrainer.load_checkpoint restores.
+    written = _make_stub(None)._save_checkpoint()
+    assert written == default_path
+
+    restored: list[tuple[object, np.ndarray]] = []
+    monkeypatch.setattr(ttml.autograd, "assign_numpy", lambda param, arr: restored.append((param, arr)))
+    target = _FakeParam(np.zeros((2, 3), dtype=np.float32))
+    reader = _make_stub(None)
+    reader.step = 0
+    reader.model = SimpleNamespace(parameters=lambda: {"w": target})
+    assert reader.load_checkpoint(written) == 3
+    assert reader.step == 3
+    assert len(restored) == 1 and restored[0][0] is target
+    np.testing.assert_array_equal(restored[0][1], np.arange(6, dtype=np.float32).reshape(2, 3))

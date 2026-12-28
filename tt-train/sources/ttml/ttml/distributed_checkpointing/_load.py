@@ -13,16 +13,20 @@ never corrupt the next save.
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import time
 import zlib
+from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from math import prod
+from typing import Any
 
 import numpy as np
 import ttnn
+from ttml.common.utils import resolve_str_path
 
 from ._coordinator import checked_payload, current_group
 from ._errors import CheckpointError, IncompleteCheckpointError, MissingKeyError, UnexpectedKeyError
@@ -442,7 +446,7 @@ def _read_and_place(
 
 
 def load(
-    ckpt_dir: str,
+    ckpt_dir: str | os.PathLike[str],
     *,
     model=None,
     optimizer=None,
@@ -453,6 +457,7 @@ def load(
     threads: int | None = None,
     trainable_only: bool = False,
     ranks: list[int] | None = None,
+    validate_header: Callable[[Mapping[str, Any]], None] | None = None,
 ) -> LoadResult:
     """Restore ``model`` and ``optimizer`` in place from the checkpoint directory ``ckpt_dir``.
 
@@ -482,7 +487,12 @@ def load(
     header passed to ``save``, the train state stored and the names restored.
 
     Everything that can be checked without reading tensor data is checked before the first tensor is placed: keys,
-    shapes, dtypes, layouts, param groups, the sizes of the data files and the stored RNG state. A failure after that (a
+    shapes, dtypes, layouts, param groups, the sizes of the data files and the stored RNG state. When
+    ``validate_header`` is given, it is called with a deep copy of the checkpoint's user header dict inside the
+    pre-load check phase, before any FSDP resharding, device work or state mutation (its return value is ignored;
+    raise an exception to reject). Any exception it raises fails the load collectively on every rank (as its
+    ``CheckpointError`` subclass when it raises an exported one, or wrapped in ``CheckpointError`` with the original
+    exception as ``__cause__`` on the failing rank). A failure after that (a
     read error, the device out of memory) leaves the model and optimizer partly restored; the ``CheckpointError`` raised
     then says, on every rank, how many tensors each rank that placed any had placed, and the model should be loaded
     again or discarded. On a mesh several ranks share, the ranks may then have placed different tensors, and such a mesh
@@ -507,10 +517,15 @@ def load(
             raise TypeError("load needs a model and/or an optimizer")
         if optimizer is not None and model is None:
             raise TypeError("optimizer state is keyed by the model's parameters; pass model= as well")
+        if validate_header is not None and not callable(validate_header):
+            raise TypeError(f"validate_header must be callable or None, got {type(validate_header).__name__}")
         check_threads(threads)
         # Read off the open mesh, no device work: checked across the ranks once the phase has passed.
         holding = mesh_holding() if group.subset else None
-        return os.path.abspath(ckpt_dir), holding
+        resolved = resolve_str_path(ckpt_dir, "ckpt_dir")
+        if not resolved:
+            raise ValueError("ckpt_dir must not be empty")
+        return os.path.abspath(resolved), holding
 
     # In a phase of its own: a rank called with a bad argument (a None directory from a find_latest that saw no
     # checkpoint) then stops every rank instead of leaving them waiting in the first collective.
@@ -542,6 +557,8 @@ def load(
         index: Index = read_index(ckpt_dir)
         header = read_checked_header(ckpt_dir)
         train_state = train_state_of(header, ckpt_dir)
+        if validate_header is not None:
+            validate_header(copy.deepcopy(header["user"]))
         missing_state = missing_train_state(train_state, scheduler=scheduler, dataloader=dataloader, rng=rng, rank=rank)
         if strict and missing_state:
             raise missing_train_state_error(missing_state, rng_by_default=rng_by_default)

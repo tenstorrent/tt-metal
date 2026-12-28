@@ -26,7 +26,7 @@ logger = logging.getLogger(__name__)
 import ttml
 from ttml.common.profiler_utils import profiler_marker
 from ttml.common.schedulers import LambdaScheduler, linear_warmup_lambda
-from ttml.common.utils import apply_precision, no_grad
+from ttml.common.utils import apply_precision, no_grad, resolve_str_path
 from ttml.datasets import Batch, TTMLDataloader
 from ttml.trainers.callback import TrainerCallback
 
@@ -126,7 +126,7 @@ class SFTTrainer:
         compute_loss_func: Optional[Callable] = None,
         loss_composer: Any = None,
         attention_mask: Any = None,
-        checkpoint_saver: Optional[Callable[["SFTTrainer", str], None]] = None,
+        checkpoint_saver: Optional[Callable[["SFTTrainer", str], Optional[str | os.PathLike[str]]]] = None,
         checkpoint_loader: Optional[Callable[["SFTTrainer", str], int]] = None,
         *,
         lr_lambda: Optional[Callable[[int], float]] = None,
@@ -165,10 +165,11 @@ class SFTTrainer:
             attention_mask: Optional attention mask passed as the second
                 argument to ``model(input_ids, mask)``.  ``None`` (default)
                 lets the model generate a causal mask on the fly.
-            checkpoint_saver: Optional ``(trainer, path) -> None`` that
-                replaces the default thin save (which stores only
+            checkpoint_saver: Optional ``(trainer, path) -> str | os.PathLike | None``
+                that replaces the default thin save (which stores only
                 ``{step, model_state}``).  Caller is free to serialise
-                tokenizer, configs, RNG, etc.
+                tokenizer, configs, RNG, etc.  If it returns a ``str`` or
+                ``os.PathLike`` path, ``on_save`` reports that path as a ``str``.
             checkpoint_loader: Optional ``(trainer, path) -> int`` that
                 restores ``model.parameters()`` from ``path`` and returns
                 the step the checkpoint was taken at.  Called by
@@ -338,8 +339,7 @@ class SFTTrainer:
                         cb.on_eval_end(self, self.step, val_loss)
 
             if cfg.save_interval > 0 and self.step % cfg.save_interval == 0 and self.step > 0:
-                self._save_checkpoint()
-                save_path = self._checkpoint_path()
+                save_path = self._save_checkpoint()
                 for cb in list(self._callbacks):
                     cb.on_save(self, self.step, save_path)
 
@@ -421,13 +421,18 @@ class SFTTrainer:
         self.model.train()
         return float(np.mean(losses))
 
-    def _save_checkpoint(self) -> None:
-        """Persist a checkpoint via ``checkpoint_saver`` (or the default).
+    def _save_checkpoint(self) -> str:
+        """Persist a checkpoint via ``checkpoint_saver`` (or the default); returns where it was written.
 
         The default saver stores ``{step, model_state}`` (model parameters as
         FLOAT32 numpy arrays).  When ``checkpoint_saver`` was provided to
         ``__init__`` it is called instead — callers use this hook to embed
-        tokenizers, configs, RNG state, etc.
+        tokenizers, configs, RNG state, etc. A saver that writes somewhere other
+        than the path it is given (a directory, say) returns that path (a ``str``
+        or a ``pathlib.Path``), which ``on_save`` then reports as a ``str``; one
+        that returns ``None`` wrote to the given path.
+        ``ttml.trainers.DcpCheckpointing`` saves and loads full resumable checkpoints
+        across meshes (bit-exact on the same mesh).
 
         .. note::
             When a ``peft_config`` is used and the model is wrapped in
@@ -443,8 +448,10 @@ class SFTTrainer:
         path = self._checkpoint_path()
 
         if self._checkpoint_saver is not None:
-            self._checkpoint_saver(self, path)
-            return
+            written = self._checkpoint_saver(self, path)
+            if written is None:
+                return path
+            return resolve_str_path(written, "checkpoint_saver return value")
 
         state = {}
         for name, param in self.model.parameters().items():
@@ -468,6 +475,7 @@ class SFTTrainer:
 
         with open(path, "wb") as f:
             pickle.dump({"step": self.step, "model_state": state}, f)
+        return path
 
     def load_checkpoint(self, path: str) -> int:
         """Restore training state from a checkpoint and advance ``self.step``.

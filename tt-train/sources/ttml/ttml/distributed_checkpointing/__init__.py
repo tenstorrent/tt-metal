@@ -79,7 +79,7 @@ from ._errors import (
     UnexpectedKeyError,
     VersionError,
 )
-from ._index import Entry, Index, alias_map, find_latest, is_complete, read_index, step_dir_name
+from ._index import Entry, Index, alias_map, check_json, find_latest, is_complete, read_index, step_dir_name
 from ._index import read_user_header as read_header
 from ._layouts import Identity, Pad, Segments, Transform, fused_segments
 from ._load import LoadResult, load
@@ -121,6 +121,7 @@ __all__ = [
     "assign_canonical",
     "assign_canonical_stream",
     "canonical_parameters",
+    "check_json",
     "find_latest",
     "fused_segments",
     "inspect_model",
