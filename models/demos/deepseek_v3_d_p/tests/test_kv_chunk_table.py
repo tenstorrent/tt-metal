@@ -45,7 +45,8 @@ def test_glm_merged_table_config_names_survive_protobuf_round_trip(tmp_path, mon
     assert [table.config_name(i) for i in range(table.num_configs())] == ["00", "01"]
 
 
-def test_kimi_k3_kda_config_names_match_decode(tmp_path, monkeypatch):
+@pytest.mark.parametrize("kv_row, snapshot_row", [(1, 0), (0, 1)], ids=["attention-last", "recurrent-last"])
+def test_kimi_k3_kda_config_names_match_decode(tmp_path, monkeypatch, kv_row, snapshot_row):
     """KV Manager pairs configs by name; decode publishes K3 as "00"/"01"/"02"."""
     from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import kimi_k3_kda_config
     from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import KdaContractGeometry
@@ -59,7 +60,7 @@ def test_kimi_k3_kda_config_names_match_decode(tmp_path, monkeypatch):
         convolution=None,
         recurrent_layout=kda_layout,
         convolution_layout=kda_layout,
-        layer_rows=[0],
+        layer_rows=[snapshot_row],
     )
     monkeypatch.setattr(kv_chunk_table, "populate_kv_chunk_address_table_block_cyclic", lambda **kwargs: None)
     monkeypatch.setattr(kv_chunk_table, "populate_kv_chunk_address_table_kda", lambda **kwargs: None)
@@ -78,12 +79,13 @@ def test_kimi_k3_kda_config_names_match_decode(tmp_path, monkeypatch):
         num_users=1,
         path=str(tmp_path / "k3_merge_table.pb"),
         stage_layouts=[[{"rank": 0, "first_layer": 0, "count": 1, "base_addr": 0x10000}]],
-        kvpe_layer_rows=[1],
+        kvpe_layer_rows=[kv_row],
     )
     table = ttnn.experimental.disaggregation.import_from_protobuf_file(path)
 
     assert [table.config_name(i) for i in range(table.num_configs())] == ["00", "01", "02"]
-    assert table.config(0).num_layers == 2
+    # All configs share model layer numbers, including an empty KV row at the end of a hybrid stack.
+    assert [table.config(i).num_layers for i in range(3)] == [2, 2, 2]
     # The KDA configs reach the KV Manager as one Snapshot window each; kvpe stays a token cache.
     tensor_type = ttnn.experimental.disaggregation.KvChunkTensorType
     assert [table.config(i).tensor_type for i in range(3)] == [

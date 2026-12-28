@@ -537,6 +537,8 @@ def _build_and_serialize_merged_kv_chunk_table(
         # One layer axis for every config: the KDA rows sit at their model layers, so the extent is the
         # kvpe config's (already widened to the model's layer count) or the KDA rows', whichever is larger.
         cfg.num_layers = max(configs[kvpe_config_name].num_layers, max(spec.layer_rows) + 1)
+        # A hybrid stack may end in recurrent layers after its last attention layer.
+        configs[kvpe_config_name].num_layers = cfg.num_layers
         cfg.max_sequence_length = kda_window(spec.geometry)
         cfg.num_slots = num_users
         cfg.chunk_n_tokens = kda_chunk_n_tokens(spec.geometry, kind)
