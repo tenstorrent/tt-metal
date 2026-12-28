@@ -1774,11 +1774,6 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
     writer_kernel.compile_time_args = writer_compile_time_args;
     writer_kernel.defines = kernel_defines;
     writer_kernel.config = WriterConfigDescriptor{};
-    // The reader and writer are built for size: the kernel config buffer holds all five kernels' text, and the long
-    // builds (several passes, pair steps, LoFi with block-float K / V) come within a few hundred bytes of it at O2.
-    // Their time is mostly NoC waits.
-    reader_kernel.opt_level = tt::tt_metal::KernelBuildOptLevel::Os;
-    writer_kernel.opt_level = tt::tt_metal::KernelBuildOptLevel::Os;
 
     KernelDescriptor compute_kernel{};
     compute_kernel.kernel_source =
@@ -1857,8 +1852,6 @@ tt::tt_metal::ProgramDescriptor build_sparse_ring_sdpa_program_descriptor(
     reader_kernel.named_compile_time_args.emplace_back(
         "v_row_Wt", input_tensor_v.padded_shape()[3] / tt::constants::TILE_WIDTH);
     compute_kernel.defines = kernel_defines;
-    // Built at O2 to fit the kernel config buffer.
-    compute_kernel.opt_level = tt::tt_metal::KernelBuildOptLevel::O2;
     compute_kernel.config = ComputeConfigDescriptor{
         .math_fidelity = math_fidelity,
         .fp32_dest_acc_en = fp32_dest_acc_en,

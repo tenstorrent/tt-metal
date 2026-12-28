@@ -772,8 +772,6 @@ tt::tt_metal::KernelHandle generate_multi_command_stream_kernel_ct_args(
             log_trace(tt::LogOp, "\t\t{}: {}", i, arg);
         }
     }
-    // Kernel overflowed with O2
-    datamovement_kernel_config.opt_level = tt::tt_metal::KernelBuildOptLevel::Os;
     auto sender_worker_reader_kernel = tt::tt_metal::CreateKernel(
         program,
         "ttnn/cpp/ttnn/operations/ccl/common/kernels/ccl_send_reader_two_input.cpp",

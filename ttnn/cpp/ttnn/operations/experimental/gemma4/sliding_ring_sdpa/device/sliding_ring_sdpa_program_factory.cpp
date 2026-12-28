@@ -1952,11 +1952,6 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
         .fp32_dest_acc_en = fp32_dest_acc_en,
         .math_approx_mode = math_approx_mode,
     };
-    if (ksplit_count > 1) {
-        // Code size, not correctness: at O3 the merge epilogue grows the q128 compute binaries past the 70,656 B
-        // kernel config buffer ("Program size too large"). O2 cuts the three TRISC binaries by ~30%.
-        compute_kernel.opt_level = tt::tt_metal::KernelBuildOptLevel::O2;
-    }
 
     // Set reader rt args
     for (uint32_t i = 0; i < num_cores; ++i) {

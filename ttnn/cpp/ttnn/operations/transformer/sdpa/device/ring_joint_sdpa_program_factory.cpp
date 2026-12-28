@@ -3456,11 +3456,6 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
         .dst_full_sync_en = dst_full_sync_en,
         .math_approx_mode = math_approx_mode,
     };
-    if (ksplit_count > 1 || (dynamic_local_n && !use_streaming_compute)) {
-        // Code size, not correctness: at O3 the K-split merge epilogue and the fp32 path under dynamic_local_n push
-        // the compute binaries past the kernel config buffer ("Program size too large"). O2 fits.
-        compute_kernel.opt_level = tt::tt_metal::KernelBuildOptLevel::O2;
-    }
 
     // Set reader rt args
     for (uint32_t i = 0; i < num_cores; ++i) {

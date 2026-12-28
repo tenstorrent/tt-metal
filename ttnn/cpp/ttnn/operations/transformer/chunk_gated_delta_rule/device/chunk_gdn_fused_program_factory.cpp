@@ -341,8 +341,6 @@ tt::tt_metal::ProgramDescriptor ChunkGdnFusedProgramFactory::create_descriptor(
         .compile_time_args = prep_reader_ct,
         // The fused producer variant: items from the shared producer map instead of a strided slice.
         .defines = {{"GDN_FUSED_PRODUCER", "1"}},
-        // Size-optimised like the phased prep reader (see chunk_gdn_phased_program_factory.cpp).
-        .opt_level = KernelBuildOptLevel::Os,
         .config = ReaderConfigDescriptor{},
     };
     prep_reader.runtime_args.reserve(P);
