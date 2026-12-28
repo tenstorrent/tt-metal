@@ -201,6 +201,28 @@ def warm_token_gather(ctx: VaeContext, channels: int) -> None:
     ttnn.deallocate(x)
 
 
+def warm_attention_reshapes(ctx: VaeContext, channels: int) -> None:
+    """Run VaeAttention's two reshapes, between [N, h, w, C] and [N, 1, h * w, C], once at a width that is
+    not whole tiles.
+
+    With a width of whole tiles they are views and run no program, so a model warmed at such a size, as
+    1024x1024, would compile the data-moving reshape at the first size whose width per chip is not. With
+    RUNTIME_ROWS one program serves every such size."""
+    rows = ttnn.TileReshapeMapMode.RUNTIME_ROWS
+    image = ttnn.from_torch(
+        torch.zeros(1, 2, ttnn.TILE_SIZE + 1, channels),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=ctx.device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(ctx.device),
+    )
+    tokens = ttnn.reshape(image, (1, 1, 2 * (ttnn.TILE_SIZE + 1), channels), reshape_tile_mode=rows)
+    ttnn.deallocate(ttnn.reshape(tokens, (1, 2, ttnn.TILE_SIZE + 1, channels), reshape_tile_mode=rows))
+    ttnn.deallocate(tokens)
+    ttnn.deallocate(image)
+
+
 def _get_neighbor_pad_num_links(ccl_manager: CCLManager, input_tensor: ttnn.Tensor, dim: int) -> int:
     """Cap links at the product of dimensions above ``dim`` (kernel constraint)."""
     upper_dims = 1

@@ -25,6 +25,7 @@ from models.tt_dit.models.vae.vae import (
     VaeRmsNorm,
     VaeUpBlock,
     fold_quant_conv_mean,
+    warm_attention_reshapes,
     warm_token_gather,
 )
 from models.tt_dit.parallel.config import VaeHWParallelConfig
@@ -291,9 +292,11 @@ class WanVaeDecoder2D(Module):
         self._ctx = ctx
 
         # Warm up the mid block's token gather with a token count per chip that is not a multiple of the
-        # tile height. A warm-up size such as 1024x1024 does not produce one.
+        # tile height, and its attention's reshapes with a width that is not whole tiles. A warm-up size
+        # such as 1024x1024 produces neither.
         if ctx.runtime_shape:
             warm_token_gather(ctx, dims[0])
+            warm_attention_reshapes(ctx, dims[0])
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         pop_substate(state, "encoder")
@@ -402,9 +405,10 @@ class WanVaeEncoder2D(Module):
 
         self._z_dim = z_dim
 
-        # Same as in the decoder: warm up the mid block's token gather.
+        # Same as in the decoder: warm up the mid block's token gather and attention reshapes.
         if ctx.runtime_shape:
             warm_token_gather(ctx, dims[-1])
+            warm_attention_reshapes(ctx, dims[-1])
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         pop_substate(state, "decoder")
