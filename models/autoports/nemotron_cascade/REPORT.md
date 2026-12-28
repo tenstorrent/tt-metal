@@ -1,4 +1,4 @@
-Current item — check the two Tau3 stops against full FP32 distributions | 2026-12-28T12:48:24Z | Next — complete causal controls and verify the same 128-token prompts on a fresh server | B1 32768 DRAM 63.42%
+Current item — verify all seven gates during the complementary precision control | 2026-12-28T12:59:53Z | Next — compare both terminal distributions and repeat the measured 128-token point | B1 32768 DRAM 63.42%
 
 ## Release gates
 
@@ -1184,3 +1184,6 @@ Replacing this group without correcting its associated KV histories increased p9
 
 * CPU reference with the original checkpoint at eight threads on the final Tau3 trial, .140 h including validation. Record 282 generation 295.42 s, 97/98 observed IDs were ranked first. Stop 11 was first on the final row with probability .7250501. Record 836 generation 196.90 s, 49/50 observed IDs ranked first, with stop 11 ranked second behind 13 on the final row at .0558704. All 148 observations fall within the FP32 top-p set. Verify against the cold adapter and exact served restore lengths.
 * I also plan an independent five-stream 128/128 repetition on the original prompts after the replays. Estimated .10 h including compilation. This tests the 7.074 ms difference in client first-token measurements under different host loads. Same defaults, seed 1798290881678920142 and suite. Preserve both original results. The release comparison remains the dedicated sweep and the new point is a reproducibility check.
+
+* 816408b6f71 20261228-123935, 1202.23 s (.334 h). Supplying only the first 32768 K and V at layer 12 from the teacher gave 344/351 at the endpoint with mean .0044877, p95 .0154998 and worst bucket .0219712. P95 at 655360, 786432 and 917504 was .0886671, .0472045 and .0736825 respectively. This narrowly scoped change was enough to help the endpoint but left three substantial misses.
+* Estimate .01 h to independently repeat the committed gate calculations, .03 h for a final scope, link and provenance check. The original qualification set remains fixed for all seven comparisons.
