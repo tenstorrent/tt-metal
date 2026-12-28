@@ -128,10 +128,10 @@ __Important note: only tests that use Google Test should be placed in the follow
  - Contains tests which test custom data structures and algorithms used in `tt-metal`
  - None of the tests in this directory should run on the device
 
-The following directory contains tests that do not use Google Test.
+The following directory holds standalone performance microbenchmarks plus a few Google Test suites.
 
 ### `perf_microbenchmark/`
- - Contains standalone performance microbenchmarks (compute, NOC, DRAM, PCIe, Ethernet, dispatch), each built as its own executable
+ - Contains performance microbenchmarks (compute, NOC, DRAM, PCIe, Ethernet, dispatch), each built as its own executable; the dispatch prefetcher and dispatcher tests (`dispatch/test_prefetcher.cpp`, `dispatch/test_dispatcher.cpp`) are Google Test suites
 
 The following directories should be reserved for files that support testing but should not contain actual tests themselves.
 
