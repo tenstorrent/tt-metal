@@ -28,7 +28,12 @@ from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.golden import (
 from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.model import NemoChonkReference
 from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
 from models.demos.deepseek_v3_d_p.tests.moe_block.block_cases import _bfp4_round_trip
-from models.demos.deepseek_v3_d_p.tests.moe_block.checkpoint import block_accuracy, owner_loads, routing_counts
+from models.demos.deepseek_v3_d_p.tests.moe_block.checkpoint import (
+    block_accuracy,
+    owner_loads,
+    owner_rows,
+    routing_counts,
+)
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import chunk_to_device
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.model_config import FlashConfig
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.moe import build_moe, moe_forward_kwargs
@@ -145,15 +150,8 @@ def expert_counts(ids):
 
 def packed_route_rows(head):
     """Read [lane, token, word] using the executed head, which can group the planned row blocks."""
-    row_blocks = head.row_blocks
-    rows = torch.stack([ttnn.to_torch(t).reshape(-1, 20) for t in ttnn.get_device_tensors(head.routing_rows)])
-    if rows.shape != (16, 640, 20) or row_blocks <= 0 or 640 % row_blocks:
-        raise ValueError("Expected 16 owner tables with complete F4 row blocks")
-    # Same order as the donor's padding test. The head visits row blocks
-    # within each TP owner. Interleave the owners before separating lanes.
-    by_owner = rows.reshape(4, 4, row_blocks, -1, 20)
-    by_sp = by_owner.transpose(1, 2).reshape(4, 4, 640, 20)
-    return by_sp.transpose(0, 1).reshape(4, 2560, 20).long() & 0xFFFF
+    rows = owner_rows(head.routing_rows, (4, 4), head.row_blocks, 4 * CHUNK, 20)
+    return rows.reshape(4, 4, CHUNK // 4, 20).transpose(0, 1).reshape(4, CHUNK, 20).long() & 0xFFFF
 
 
 def check_placement(head, *, live=2560, return_weights=False):
@@ -183,13 +181,12 @@ def check_placement(head, *, live=2560, return_weights=False):
 
 
 def routing_ids(layer, width=1):
-    """Read each owner once per forward and recover the logical lane and token order."""
+    """Physical top-k IDs in logical chunk order, independent of packed head grouping."""
     head = layer.feed_forward._block(CHUNK * width, width).last_head
     if width == 4:
         return packed_route_rows(head)[:, :, :10]
-    rows = torch.cat([ttnn.to_torch(t).reshape(-1, 20) for t in ttnn.get_device_tensors(head.routing_rows)])
-    assert width == 1 and tuple(rows.shape) == (CHUNK, 20), rows.shape
-    return (rows[:, :10].long() & 65535).unsqueeze(0)
+    assert width == 1
+    return (owner_rows(head.routing_rows, (4, 4), head.row_blocks, CHUNK, 20)[:, :10].long() & 0xFFFF).unsqueeze(0)
 
 
 def _checkpoint_inputs(layer, live):

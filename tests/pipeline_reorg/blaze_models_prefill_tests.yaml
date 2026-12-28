@@ -122,6 +122,7 @@
       python3 -m pytest "$F" --ignore="$F/layers" \
         --ignore="$F/test_migration_device.py" --ignore="$F/test_dsa_reference.py" \
         "$T/cache/test_routed_expert_cache.py::test_checkpoint_cache_identity" \
+        "$T/moe_block/test_moe_block_models.py::test_program_cache_separates_models_but_shares_layers" \
         "$C/test_model_descriptor.py::test_worker_descriptor" "$C/test_model_descriptor.py::test_worker_reconnect" \
         "$C/test_prefill_registry.py::test_two_stage_profile" \
         "$C/test_prefill_producer_forwards.py::test_mixed_first_continuation" \

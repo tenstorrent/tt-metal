@@ -140,3 +140,26 @@ def test_flash_moe_config_and_fabric(cfg, monkeypatch):
     params = torus_x_device_params(fabric_payload_size=payload)
     assert params["fabric_config"] == ttnn.FabricConfig.FABRIC_2D_TORUS_X
     assert params["fabric_router_config"].max_packet_payload_size_bytes == payload
+
+
+def test_bias_selects_experts_without_changing_combine_weights():
+    from types import SimpleNamespace
+
+    from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.model import NemoChonkReference, clamped_relu2
+
+    spec = SimpleNamespace(top_k=10, bias_space="logit", routed_scale=3.16)
+    logits = torch.linspace(-2, 2, 512)
+    bias = torch.zeros(512, dtype=torch.float32)
+    # Move the first expert just above the tenth. Substituting sigmoid scores
+    # before bias, or folding the bias into the mixture, changes this result.
+    bias[0] = logits[-10] - logits[0] + 1e-5
+    bias[1] = 1.0
+    weights = NemoChonkReference._router(
+        spec, {"gate.weight": logits[:, None], "router_biases": bias}, torch.ones((1, 1), dtype=torch.bfloat16)
+    )[0]
+    ids = torch.tensor([0, *range(503, 512)])
+    assert weights.dtype == torch.float32 and torch.equal(weights.nonzero().flatten(), ids)
+    probabilities = logits[ids].sigmoid()
+    torch.testing.assert_close(weights[ids], probabilities / probabilities.sum() * 3.16)
+    values = torch.tensor([-1e4, 0, 16, 1e4])
+    torch.testing.assert_close(clamped_relu2(values, 16), torch.tensor([0.0, 0.0, 148.48657, 256.0]))

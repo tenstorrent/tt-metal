@@ -10,6 +10,20 @@ import ttnn
 from tt_py_test_utils_common.measure.accuracy import nrmse, pcc
 
 
+def owner_rows(tensor, mesh_shape, row_blocks, chunk, width=None, pad_rows=0):
+    """Undo the MoE head's TP ownership inside each SP row and drop trailing SP padding."""
+    sp, tp = mesh_shape
+    rows, extra = divmod(chunk, sp)
+    assert not extra and row_blocks > 0 and (rows + pad_rows) % (row_blocks * tp) == 0
+    shards = ttnn.get_device_tensors(tensor)
+    assert len(shards) == sp * tp
+    width = width or shards[0].shape[-1]
+    local = (rows + pad_rows) // tp
+    data = torch.stack([ttnn.to_torch(x).reshape(local, width) for x in shards])
+    ordered = data.reshape(sp, tp, row_blocks, local // row_blocks, width).transpose(1, 2)
+    return ordered.reshape(sp, rows + pad_rows, width)[:, :rows].reshape(chunk, width)
+
+
 def routing_counts(head, num_experts: int, chips: int) -> torch.Tensor:
     """Per-(chip, local_expert) planned real-token counts from moe_head.counts."""
     epc = num_experts // chips
