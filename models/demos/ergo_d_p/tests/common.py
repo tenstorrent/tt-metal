@@ -20,9 +20,11 @@ from safetensors import safe_open
 import ttnn
 from models.common.utility_functions import comp_pcc
 from models.demos.deepseek_v3_d_p.tt.mla.rope import write_chunk_metadata
+from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import create_fabric_router_config
 from models.demos.deepseek_v3_d_p.utils.chunk_config import PREFILL_CHUNK_TOKENS
 from models.demos.ergo_d_p.tt.model import ErgoModel, allocate_chunk_metadata
 from models.demos.ergo_d_p.tt.rope import build_indexed_rope
+from models.demos.ergo_d_p.tt.runners.adapters.ergo import ErgoModelConfig
 from models.demos.gpt_oss_d_p.tt.attention.kv_cache import allocate_kv_cache
 from models.demos.gpt_oss_d_p.tt.ccl import CCLManager
 from models.demos.gpt_oss_d_p.utils.general_utils import get_default_num_links
@@ -37,7 +39,10 @@ PCC_GATE = 0.99
 MESH_SHAPE = (4, 8)
 # The runner's fabric mode: 1d_ring on torus galaxies, 1d on a galaxy without wraparound links.
 RING_FABRIC = os.environ.get("PREFILL_FABRIC_MODE", "1d_ring") == "1d_ring"
-DEVICE_PARAMS = {"fabric_config": ttnn.FabricConfig.FABRIC_1D_RING if RING_FABRIC else ttnn.FabricConfig.FABRIC_1D}
+DEVICE_PARAMS = {
+    "fabric_config": ttnn.FabricConfig.FABRIC_1D_RING if RING_FABRIC else ttnn.FabricConfig.FABRIC_1D,
+    "fabric_router_config": create_fabric_router_config(ErgoModelConfig.FABRIC_PAYLOAD_SIZE),
+}
 TOPOLOGY = ttnn.Topology.Ring if RING_FABRIC else ttnn.Topology.Linear
 CHUNK_SIZE = PREFILL_CHUNK_TOKENS
 # GLM-5.3 prefill's trace region size.
