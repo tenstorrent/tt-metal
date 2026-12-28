@@ -4,7 +4,10 @@
 """Compare traced and eager activations and cache state on the two-stage Mistral profiles."""
 
 import gc
-import time
+import hashlib
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -12,247 +15,20 @@ from loguru import logger
 
 import ttnn
 from models.common.utility_functions import is_blackhole
-from models.demos.common.prefill.adapter import PrefillRunParams, get_adapter
+from models.demos.common.prefill.prefill_chunk import PrefillChunk, forward_metadata_words
+from models.demos.deepseek_v3_d_p.tests.fabric_profiles import stage_mesh_4x4
 from models.demos.deepseek_v3_d_p.tests.prefill_cases import mistral_5_flash, mistral_large_4
-from models.demos.deepseek_v3_d_p.tests.prefill_cases.execution import metadata_msg
+from models.demos.deepseek_v3_d_p.tests.prefill_cases.execution import TraceSchedule, full_moe_loop, metadata_msg
+
+ML4_CHUNK = 2560
 
 
-def _build(mesh_device, hf_config, weight_cache_path, num_layers, num_links, use_trace, model, **stage):
-    """Build a runtime through the production adapter rather than assembling TtPrefillRuntimeConfig
-    here, so this test exercises the same construction serving does and does not drift from it.
-    ``stage`` overrides PrefillRunParams fields (a pipeline rank's layer range, window, users, axes)."""
-    adapter = get_adapter(model)
-    fields = dict(
-        mesh_shape=tuple(mesh_device.shape),
-        num_layers=num_layers,
-        first_layer_idx=0,
-        is_first_rank=True,
-        is_last_rank=True,
-        capacity_factor=8,  # PREFILL_CAPACITY_FACTOR default; 1 undersizes the MoE dispatch buffers
-        num_links=num_links,
-        gate_mode_name=adapter.default_gate_mode,
-        # Load-bearing for a traced single-rank build: False runs the forward into norm + lm_head, whose
-        # readback records an event, which is illegal inside a capture.
-        kv_only_last_layer=True,
-        weight_cache_path=weight_cache_path,
-        use_trace=use_trace,
-    )
-    fields.update(stage)
-    params = PrefillRunParams(**fields)
-    runtime = adapter.build_runtime(mesh_device=mesh_device, hf_config=hf_config, params=params)
-    kv_caches = adapter.allocate_kv_cache(mesh_device=mesh_device, hf_config=hf_config, params=params)
-    return runtime, kv_caches
-
-
-# ---------------------------------------------------------------------------------------------------------------
-# Mistral Large 4: traced == eager, bit for bit, on its 4x4 stages with real weights
-# ---------------------------------------------------------------------------------------------------------------
-#
-# The same comparison on the model's own serving path: prefill_chunk on a 4x4 tray-half stage (SP on axis 0, the
-# weight cache's real layers), against runtime.model.forward on the same runtime. ML4 adds seams a capture must
-# carry: the SSMax position terms gathered from the replay's start, the KV-sharing record passed from source to
-# consumer within the stage, full-to-shared indexer top-k handoff and NoPE layers.
-#
-# Rows (one (first layer, layer count) stage each):
-# * L0-3: the first stage's layers: the embedding, dense layer 0, MoE layers 1-3, NoPE layer 3, full indexers.
-# * L35-39: the second stage's first layers on the vLLM trace's layer-35 input: the KV source 35 (NoPE), full-indexer
-#   layer 36, shared-indexer layers 37 and 38 on 36's top-k, and KV consumer 39 on 35's record.
-#
-# Every stage replays twice and runs eager twice, each pass into its own KV slot, so the same checks give traced ==
-# eager and run-to-run determinism: every KV and indexer-key slot and every chunk's output activation, byte for byte. Traced and eager run the same programs on the same device; the traced ones read the per-chunk scalars
-# and the SSMax terms from device buffers, so any difference is a capture or staging fault, not rounding.
-
-ML4_CHUNK = 2560  # the 4x4 manifest's PREFILL_CHUNK_SIZE
-# A fresh request, then a prefix continuation at a tile boundary inside an SP block. Its second
-# chunk has a 311-token tail like the serving failure. The preceding request populated the prefix.
-# (start, end, source shift): shift only the resumed suffix by one row so a missed KV write
-# cannot pass by leaving the first request's identical rows in the slot.
-ML4_CHUNKS = [(0, 2560, 0), (2560, 5120, 0), (5120, 7680, 0), (3616, 6176, 1), (6176, 6487, 1)]
-# A multiple of the chunk whose 16 TP-deduped stripes start every slot on DRAM bank 0 (check_binding).
-ML4_MAX_SEQ_LEN = 20480
-ML4_NUM_LINKS = 1  # the prefill runtime's default
-ML4_SLOT_WARMUP = 0  # written by compile() / capture_trace(); never compared
-ML4_TRACED_SLOTS = (1, 2)
-ML4_EAGER_SLOTS = (3, 4)
-ML4_NUM_USERS = 5
-ML4_TRACE_REGION_SIZE = 256 * 1024 * 1024  # the runner's PREFILL_TRACE_REGION_SIZE default
-
-
-def _ml4_device_params():
-    from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config
-    from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_x_device_params
-    from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_large_4 import ML4_FABRIC_PAYLOAD
-
-    return torus_x_device_params(
-        fabric_payload_size=ML4_FABRIC_PAYLOAD,
-        l1_small_size=MistralLarge4Config.L1_SMALL_SIZE,
-        trace_region_size=ML4_TRACE_REGION_SIZE,
-    )
-
-
-def _ml4_bytes(t: ttnn.Tensor, mesh_device) -> torch.Tensor:
-    """Every chip's shard of ``t`` (host or device), back to back, as raw bytes."""
-    host = ttnn.to_torch(t, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=0))
-    return host.contiguous().reshape(-1).view(torch.uint8)
-
-
-def _ml4_slots(cache: ttnn.Tensor, mesh_device, num_slots: int) -> list[torch.Tensor]:
-    """Per user slot, that slot's layers of ``cache`` on every chip, as raw bytes (the caches are user-major:
-    ``slot * layers + layer`` on dim 0, on every chip)."""
-    host = ttnn.to_torch(cache, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=1))
-    assert host.shape[0] % num_slots == 0, f"cache dim 0 {host.shape[0]} is not {num_slots} slots"
-    per_slot = host.shape[0] // num_slots
-    return [host[s * per_slot : (s + 1) * per_slot].contiguous() for s in range(num_slots)]
-
-
-def _ml4_layer_slot(cache_slot: torch.Tensor, layer: int) -> torch.Tensor:
-    return cache_slot[layer].contiguous().reshape(-1).view(torch.uint8)
-
-
-def _ml4_run_stage(mesh_device, hf_config, cache_path, first: int, n: int, chunk_inputs: list, cache_format) -> dict:
-    """Build stage [first, first + n) traced, replay its chunks twice and run them eager twice (each pass into its own
-    KV slot), then release it. ``chunk_inputs[c]`` is an input maker returning a fresh device tensor. Returns per slot,
-    per chunk, the output activation as a host tensor, and the KVPE / indexer-key cache slots."""
-    from models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_large_4 import STAGE_SP_AXIS
-
-    runtime, caches = _build(
-        mesh_device,
-        hf_config,
-        cache_path,
-        n,
-        ML4_NUM_LINKS,
-        True,
-        model="mistral_large_4",
-        first_layer_idx=first,
-        is_first_rank=first == 0,
-        is_last_rank=False,
-        max_seq_len=ML4_MAX_SEQ_LEN,
-        chunk_size=ML4_CHUNK,
-        num_users=ML4_NUM_USERS,
-        kv_only_last_layer=False,
-        sp_axis=STAGE_SP_AXIS,
-        tp_axis=1 - STAGE_SP_AXIS,
-        tp_shard_kv=True,
-        sparse_kv_cache_format=cache_format,
-    )
-    model = runtime.model
-    label = f"[ml4 traced L{first}-{first + n - 1}]"
-    try:
-        mesh_device.enable_program_cache()
-        t0 = time.perf_counter()
-        runtime.compile(caches)
-        runtime.capture_trace(caches)
-        logger.info(f"{label} compiled and captured in {time.perf_counter() - t0:.1f}s")
-        programs_after_capture = mesh_device.num_program_cache_entries()
-        first_call_programs = None
-        outputs = {}
-        for slot in ML4_TRACED_SLOTS:
-            outputs[slot] = []
-            for c, make_input in enumerate(chunk_inputs):
-                start, end, _ = ML4_CHUNKS[c]
-                msg = metadata_msg(mesh_device, (slot, start, end))
-                out = runtime.prefill_chunk(
-                    make_input(runtime),
-                    caches,
-                    slot_id=slot,
-                    actual_start=start,
-                    actual_end=end,
-                    request_id=c,
-                    metadata_msg=msg,
-                )
-                ttnn.deallocate(msg)
-                if first_call_programs is None:
-                    first_call_programs = mesh_device.num_program_cache_entries() - programs_after_capture
-                # The persistent buffer the next replay overwrites: copied to the host now.
-                outputs[slot].append({"activation": ttnn.from_device(out)})
-            logger.info(f"{label} traced pass into slot {slot} done ({time.perf_counter() - t0:.1f}s)")
-        ttnn.synchronize_device(mesh_device)
-        # A program compiled after capture can land on trace memory. Even a new prefix offset
-        # must replay the same captured SSMax lookup without compiling a program.
-        new_programs = mesh_device.num_program_cache_entries() - programs_after_capture
-        logger.info(f"{label} programs compiled by the first traced call {first_call_programs}, by all {new_programs}")
-        assert first_call_programs == 0, f"{label} {first_call_programs} program(s) compiled by the first traced call"
-        assert (
-            new_programs == first_call_programs
-        ), f"{label} {new_programs - first_call_programs} program(s) compiled by later replays"
-
-        # Eager reference on the same runtime: prefill_chunk dispatches on config.use_trace, so mirror its eager branch
-        # (the model with host scalars).
-        for slot in ML4_EAGER_SLOTS:
-            outputs[slot] = []
-            for c, make_input in enumerate(chunk_inputs):
-                start, end, _ = ML4_CHUNKS[c]
-                x = make_input(runtime)
-                out = model.forward(
-                    x,
-                    caches.kvpe,
-                    actual_isl=end - start,
-                    actual_start=start,
-                    actual_end=end,
-                    cache_user_id=slot,
-                    index_kv_cache=caches.index,
-                )
-                ttnn.deallocate(x)
-                outputs[slot].append({"activation": ttnn.from_device(out)})
-                ttnn.deallocate(out)
-            logger.info(f"{label} eager pass into slot {slot} done ({time.perf_counter() - t0:.1f}s)")
-        ttnn.synchronize_device(mesh_device)
-
-        num_slots = runtime.config.cache_num_users
-        kvpe = _ml4_slots(caches.kvpe.storage, mesh_device, num_slots)
-        index = _ml4_slots(caches.index, mesh_device, num_slots) if caches.index is not None else None
-    finally:
-        # Before the next stage builds: one captured runtime on the mesh at a time.
-        runtime.release_trace()
-        ttnn.deallocate(caches.kvpe.storage)
-        if caches.index is not None:
-            ttnn.deallocate(caches.index)
-        del runtime, model
-        gc.collect()
-    return {"outputs": outputs, "kvpe": kvpe, "index": index}
-
-
-def _ml4_check_stage(first, n, result, mesh_device, check):
-    """Bitwise: every compared slot against the first traced one (the other replay, both eager passes), per layer of
-    each cache and per chunk of each output."""
-    ref = ML4_TRACED_SLOTS[0]
-    for name in ("kvpe", "index"):
-        slots = result[name]
-        if slots is None:
-            continue
-        for layer in range(slots[ref].shape[0]):
-            want = _ml4_layer_slot(slots[ref], layer)
-            assert want.any(), f"L{first}+{layer} {name}: traced slot {ref} is empty"
-            for slot in (*ML4_TRACED_SLOTS[1:], *ML4_EAGER_SLOTS):
-                got = _ml4_layer_slot(slots[slot], layer)
-                check(f"L{first}+{layer} {name} slots {ref}/{slot}", want, got)
-    outputs = result["outputs"]
-    for c, want_chunk in enumerate(outputs[ref]):
-        for key, want_t in want_chunk.items():
-            want = _ml4_bytes(want_t, mesh_device)
-            if key == "activation":
-                host = ttnn.to_torch(want_t, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=0)).float()
-                assert torch.isfinite(host).all() and host.any(), f"Invalid traced activation in chunk {c}"
-            for slot in (*ML4_TRACED_SLOTS[1:], *ML4_EAGER_SLOTS):
-                got = _ml4_bytes(outputs[slot][c][key], mesh_device)
-                check(f"L{first}-{first+n-1} chunk {c} {key} slots {ref}/{slot}", want, got)
-
-
-ML4_MESH = pytest.mark.parametrize(
-    "mesh_device, device_params",
-    [
-        pytest.param(
-            (4, 4),
-            _ml4_device_params(),
-            marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torus-x-4x4",
-        ),
-    ],
-    indirect=True,
+@stage_mesh_4x4(
+    payload=mistral_large_4.ML4_FABRIC_PAYLOAD,
+    l1_small_size=mistral_large_4.STAGE.small_l1,
+    name="torus-x-4x4",
+    trace_region_size=256 << 20,
 )
-
-
-@ML4_MESH
 def test_ml4_ssmax_traced_positions(mesh_device, device_params, monkeypatch):
     """Expose the exact query-scale operand at the model boundary, using the real compile, capture
     and chunk staging. Cover both reported offsets and a return to zero after a long request."""
@@ -313,78 +89,243 @@ def test_ml4_ssmax_traced_positions(mesh_device, device_params, monkeypatch):
         runtime.release_trace()
 
 
-def _ml4_replay(mesh_device, request, stage, check):
-    """Repeat the five trace chunks twice in both modes, including a rotated partial continuation."""
-    import json
+def _activation(out, rows):
+    # The next replay overwrites the persistent output. Read all chips now, including every residual stream.
+    host = torch.stack([ttnn.to_torch(t) for t in ttnn.get_device_tensors(out)])[..., :rows, :]
+    assert host.shape[-2] == rows and torch.isfinite(host).all() and host.any()
+    return host.contiguous().view(torch.uint8)
 
-    from models.demos.common.prefill.chunk_layout import rotated_chunk_positions
-    from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import mistral_large_4_hf_config
-    from models.demos.deepseek_v3_d_p.tests.ml4_trace import TRACE_DIR, rows_to_mesh, trace_reader
-    from models.demos.deepseek_v3_d_p.tt.runners import mistral_large_4_weights as W
-    from models.demos.deepseek_v3_d_p.tt.runners.adapters import mistral_large_4
-    from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat
 
-    monkeypatch = request.getfixturevalue("monkeypatch")
-    # Short stages of the model's layers: check_binding admits only the model's two stages.
-    monkeypatch.setattr(mistral_large_4, "is_galaxy_stage", lambda first, count, model_layers: True)
-    if not (TRACE_DIR / "metadata.json").is_file():
-        pytest.skip(f"no golden trace at {TRACE_DIR}")
-    hf_config = mistral_large_4_hf_config(max_seq=ML4_MAX_SEQ_LEN)
-    cache = request.getfixturevalue("ml4_prepared_cache")
-    first, n = stage
-    for layer in range(first, first + n):
-        if not W.layer_cache_complete(cache, layer, mesh_device, hf_config):
-            pytest.skip(f"layer {layer} is not in the weight cache {cache}")
+def _offset(batch, delta):
+    return [c if c.is_empty else replace(c, slot_id=c.slot_id + delta) for c in batch]
 
-    tokens = max(end + shift for _, end, shift in ML4_CHUNKS)
-    if first == 0:
-        md = json.loads((TRACE_DIR / "metadata.json").read_text())
-        token_ids = (list(md["token_ids"]) + list(md["completion_token_ids"]))[:tokens]
-        assert len(token_ids) == tokens
-    else:
-        hidden = trace_reader().get_decoder_input(first, rows=slice(0, tokens)).float()
 
-    # Rotate both token ids and downstream activations as the runner does. Invalid rows are zero.
-    sp = mesh_device.shape[mistral_large_4.STAGE_SP_AXIS]
-    chunk_inputs = []
-    for start, end, shift in ML4_CHUNKS:
-        positions = torch.tensor(rotated_chunk_positions(start, sp, ML4_CHUNK // sp)).flatten()
-        if first == 0:
-            ids = [token_ids[p + shift] if p < end else 0 for p in positions.tolist()]
-            chunk_inputs.append(lambda rt, ids=ids: rt.make_chunk_input(ids))
+def _allocation(mesh):
+    ttnn.synchronize_device(mesh)
+    view = ttnn.get_memory_view(mesh, ttnn.BufferType.DRAM)
+    return (view.total_bytes_allocated_per_bank, view.total_bytes_free_per_bank, mesh.num_program_cache_entries())
+
+
+def _digest(tensor):
+    # Bound host memory when comparing every field of a resident stage.
+    return torch.tensor(list(hashlib.sha256(tensor.contiguous().view(torch.uint8).numpy()).digest()), dtype=torch.uint8)
+
+
+class _TraceDriver:
+    """Capture once per runtime. Drive both modes through the serving API on exactly the same inputs."""
+
+    def __init__(self, rt, state, inputs, read_state, schedule: TraceSchedule):
+        self.rt, self.state, self.mesh = rt, state, rt.mesh_device
+        self.inputs, self.read_state, self.schedule = inputs, read_state, schedule
+        self.width = rt.config.forward_chunks
+        self.rows = rt.config.chunk_size // rt.config.sp_factor
+        self.ends = {}
+        self.events = []
+        self.compared = 0
+
+    def _check(self, label, expected, actual):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0, msg=lambda m: f"{label} {m}")
+        self.compared += 1
+
+    def _message(self, chunks):
+        return metadata_msg(self.mesh, forward_metadata_words(chunks, self.width))
+
+    def _capture(self):
+        rt = self.rt
+        if self.schedule.completion_layers:
+            rt.set_layer_completion_sink(SimpleNamespace(layers_completed=lambda *args: self.events.append(args)))
+        rt.capture_trace(self.state)
+        self.programs = self.mesh.num_program_cache_entries()
+        assert not self.events
+        if self.schedule.dispatch_from is not None:
+            assert rt._full_layers_from == self.schedule.dispatch_from and rt._dispatch_captures is not None
+        if self.width > 1:
+            counts = set(range(1, self.width))
+            assert set(rt._controllers_by_real_count) == counts
+            assert rt.capture_new_programs == dict.fromkeys(range(1, self.width + 1), 0)
+            assert len({r.buffer_address() for r in rt._packed_ack_records}) == self.width
+            if rt._dispatch_captures is not None:
+                assert set(rt._dispatch_captures[1]) == counts
+
+    def _forward(self, chunks, x, msg, *, eager=False, request_id=0):
+        self.events.clear()
+        rt = self.rt
+        # Eager controls after the last replay may compile. Nothing may allocate a new program
+        # between capture and any replay, including during the first replay itself.
+        if not eager:
+            assert self.mesh.num_program_cache_entries() == self.programs, chunks
+        with patch.object(rt.config, "use_trace", not eager):
+            if self.width == 1:
+                (c,) = chunks
+                out = rt.prefill_chunk(
+                    x,
+                    self.state,
+                    slot_id=c.slot_id,
+                    actual_start=c.actual_start,
+                    actual_end=c.actual_end,
+                    request_id=request_id,
+                    metadata_msg=msg,
+                )
+                if self.schedule.completion_layers:
+                    assert self.events == [
+                        (i, i + 1, c.slot_id, c.actual_start, c.actual_end) for i in self.schedule.completion_layers
+                    ]
+            else:
+                out = rt.prefill_forward(x, self.state, chunks, request_id=request_id, metadata_msg=msg)
+        if not eager:
+            assert self.mesh.num_program_cache_entries() == self.programs, chunks
+        if hasattr(self.state, "live_prefixes"):
+            self.ends.update((c.slot_id, c.actual_end) for c in chunks if not c.is_empty)
+            assert self.state.live_prefixes == self.ends
+        return out
+
+    def _sequence(self, seq, pages, queued=None):
+        make_inputs = [self.inputs(i, b) for i, b in enumerate(seq.batches)] if queued is None else None
+        windows = seq.windows or {c.slot_id: (0, c.actual_end) for b in seq.batches for c in b if not c.is_empty}
+
+        def snapshot(delta):
+            return {
+                (slot, key): value
+                for slot, (start, end) in windows.items()
+                for key, value in self.read_state(slot + delta, start, end).items()
+            }
+
+        outputs, states = {}, []
+        for step, (mode, delta) in enumerate(seq.passes):
+            assert mode in ("eager", "trace")
+            eager = mode == "eager"
+            for i, batch in enumerate(seq.batches):
+                chunks = _offset(batch, delta)
+                if queued is not None:
+                    ids, msg = queued[i]
+                    if eager:
+                        x, msg = ids, None  # the control must construct its own padding metadata
+                    else:
+                        x = self.received
+                        ttnn.copy(ids, x)
+                        self.rt.stage_metadata(msg)
+                else:
+                    msg = pages[step % len(pages)]
+                    ttnn.copy(self._message(chunks), msg)
+                    x = make_inputs[i]()
+                sample = seq.samples is None or i in seq.samples
+                if sample and not eager and self.schedule.dispatch_from is not None:
+                    dispatch = self.rt._dispatch_captures[0]
+                    with patch.object(dispatch, "replay", wraps=dispatch.replay) as replay:
+                        out = self._forward(chunks, x, msg, request_id=i)
+                    assert replay.call_count == int(chunks[0].actual_start >= self.schedule.dispatch_from)
+                else:
+                    out = self._forward(chunks, x, msg, eager=eager, request_id=i)
+                if sample:
+                    live = sum(not c.is_empty for c in chunks)
+                    host = _activation(out, live * self.rows)
+                    if step == 0:
+                        outputs[i] = host
+                    else:
+                        self._check(f"{mode} {chunks}", outputs[i], host)
+                del out
+            if queued is not None:
+                # The next pass reuses the same slots from zero, so save their live state now.
+                states.append(snapshot(delta))
+        if not outputs:
+            return
+        if not states:
+            # Disjoint slots allow a single bulk cache read after all four passes.
+            states = [snapshot(delta) for _, delta in seq.passes]
+        expected = states[0]
+        assert expected
+        for (mode, delta), actual in zip(seq.passes[1:], states[1:]):
+            assert actual.keys() == expected.keys()
+            for key, want in expected.items():
+                self._check(f"{mode} offset={delta} {key}", want, actual[key])
+
+    def _full_loop(self, batches, monkeypatch):
+        """Compare prefix and fallback traces to full-loop controls with matching BF16 grouping."""
+        rt = self.rt
+        requests = {}
+        for i, batch in enumerate(batches):
+            live = sum(not c.is_empty for c in batch)
+            requests[live] = batch, self.inputs(i, batch)(), self._message(batch)
+        assert set(requests) == set(range(1, self.width + 1))
+
+        def snapshot(live, out):
+            chunks = requests[live][0]
+            slot, end = chunks[0].slot_id, chunks[live - 1].actual_end
+            result = {"residual": _digest(_activation(out, live * self.rows))}
+            for layer, fields in self.read_state(slot, 0, end).items():
+                for key, tensor in fields.items():
+                    result[layer, key] = _digest(tensor)
+            return result
+
+        controls = {}
+        for live, (chunks, x, msg) in requests.items():
+            rt._stage_packed(ttnn.clone(x), chunks, msg)
+            rt._write_packed_ack_records(chunks)
+            controls[live, False] = snapshot(live, rt._forward_traced(self.state))
+            # An odd prefix cannot use the fallback's grouped head.
+            if live % 2:
+                with full_moe_loop(monkeypatch, self.width, live):
+                    controls[live, True] = snapshot(live, rt._forward_traced(self.state))
+            else:
+                controls[live, True] = controls[live, False]
+
+        self._capture()
+        received = rt.claim_persistent_input()
+        assert received is not None
+        choices = rt._controllers_by_real_count
+
+        def replay(live, bounded):
+            chunks, x, msg = requests[live]
+            with patch.object(rt, "_controllers_by_real_count", choices if bounded else {}):
+                ttnn.copy(x, received)
+                return self._forward(chunks, received, msg)
+
+        for live, bounded in controls:
+            self._check(f"live={live} prefix={bounded}", controls[live, bounded], snapshot(live, replay(live, bounded)))
+        # Queue both orders without per-call synchronization.
+        before = _allocation(self.mesh)
+        for i in range(9):
+            for live in requests if i % 2 == 0 else reversed(requests):
+                replay(live, bool(i % 2))
+                replay(live, not bool(i % 2))
+        assert before == _allocation(self.mesh)
+
+    def run(self, monkeypatch):
+        if self.schedule.full_loop_batches is not None:
+            self._full_loop(self.schedule.full_loop_batches, monkeypatch)
+        elif self.schedule.stage_inputs:
+            (seq,) = self.schedule.sequences
+            queued = [(self.inputs(i, b)(), self._message(b)) for i, b in enumerate(seq.batches)]
+            self.received = self.rt.claim_persistent_input()
+            assert self.received is not None
+            self._capture()
+            self._sequence(seq, [], queued)
         else:
-            rows = torch.zeros(ML4_CHUNK, hidden.shape[-1])
-            rows[positions < end] = hidden[positions[positions < end] + shift]
-            chunk_inputs.append(lambda rt, rows=rows: rows_to_mesh(mesh_device, rows))
-
-    formats = [MlaKvCacheFormat.SCALED_FP8]
-    if first == 0:
-        formats.append(MlaKvCacheFormat.BF16_RM)  # prefix reuse in the serving report
-    for cache_format in formats:
-        result = _ml4_run_stage(mesh_device, hf_config, cache, first, n, chunk_inputs, cache_format)
-        _ml4_check_stage(first, n, result, mesh_device, check)
+            # Reserve socket buffers before capture, then overwrite them in command-queue order.
+            seed = [PrefillChunk(0, 0, self.rt.config.chunk_size)]
+            pages = [self._message(seed) for _ in range(2)]
+            ttnn.copy(*pages)
+            self._capture()
+            for seq in self.schedule.sequences:
+                self._sequence(seq, pages)
+        assert self.compared, "No controls were compared"
+        return self.compared
 
 
 @pytest.mark.parametrize(
-    "mesh_device,device_params,replay,scenario",
-    [*mistral_large_4.trace_cases(_ml4_replay), *mistral_5_flash.trace_cases()],
+    "mesh_device,device_params,stages",
+    [*mistral_large_4.trace_cases(), *mistral_5_flash.trace_cases()],
     indirect=["mesh_device", "device_params"],
 )
 @pytest.mark.skipif(not is_blackhole(), reason="Blackhole 4x4 stage traces")
-def test_traced_matches_eager(mesh_device, device_params, request, replay, scenario):
+def test_traced_matches_eager(mesh_device, device_params, request, stages, monkeypatch):
     """Require exact equality on each live output and every corresponding state tensor."""
+    mesh_device.enable_program_cache()
     count = 0
-    failures = []
-
-    def check(label, expected, actual):
-        nonlocal count
-        count += 1
-        try:
-            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
-        except AssertionError as error:
-            failures.append(f"{label} {error}")
-
-    replay(mesh_device, request, scenario, check)
-    assert count, "No controls were compared"
+    for build in stages:
+        with build(mesh_device, request) as stage:
+            count += _TraceDriver(*stage).run(monkeypatch)
+        del stage
+        gc.collect()
+    assert count
     logger.info("{} compared {} activations and state records", request.node.name, count)
-    assert not failures, "\n".join(failures)

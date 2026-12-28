@@ -666,10 +666,10 @@ def replay_reference(mesh, device, request, layer, compare):
 
 
 def trace_cases():
-    def replay(*args):
-        from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.layers.trace_replay import trace_replay
+    def stage(mesh, request, scenario):
+        from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.layers.trace_replay import trace_stage
 
-        trace_replay(*args)
+        return trace_stage(mesh, request, scenario=scenario)
 
     for scenario, timeout, inputs in (
         (1, 1800, ()),
@@ -680,4 +680,4 @@ def trace_cases():
     ):
         label = f"F{scenario}" if isinstance(scenario, int) else scenario
         marks = (pytest.mark.timeout(timeout), requires_checkpoint(*inputs))
-        yield STAGE.device_case(replay, scenario, id=label, marks=marks, trace_region_size=256 << 20)
+        yield STAGE.device_case([partial(stage, scenario=scenario)], id=label, marks=marks, trace_region_size=256 << 20)
