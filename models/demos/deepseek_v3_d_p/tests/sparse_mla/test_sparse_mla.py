@@ -301,6 +301,15 @@ def _collect_index_cache_natural(tt_index_kv_cache, mesh_device, config, chunk, 
     return nat
 
 
+def _assert_folded_index_keys(folds_path, reference, tt_index_kv_cache, mesh_device, chunk, batch_slot=0, sp_axis=0):
+    """The index cache holds the BFP4 values layer 0's fold gives for the ``reference`` keys [S, 128]; returns their
+    PCC."""
+    stored = _cache_natural(tt_index_kv_cache, mesh_device, chunk, batch_slot, sp_axis)[: len(reference)].float()
+    assert (stored[:, -1] == 1).all() and stored.abs().max() <= FOLDED_KEY_LIMIT
+    expected = IndexerKeyFold.load(folds_path, 0).stored_keys(reference)
+    return assert_with_pcc(expected, stored, SPARSE_FOLDED_INDEX_PCC)[1]
+
+
 def run_sparse_mla_accuracy_case(
     variant,
     config,
@@ -649,10 +658,9 @@ def run_sparse_mla_chunked_case(
         tt_index_kv_cache, mesh_device, config, chunk, cache_batch_idx=index_cache_batch_idx, sp_axis=sp_axis
     )
     if folds_path:
-        stored = _cache_natural(tt_index_kv_cache, mesh_device, chunk, index_cache_batch_idx, sp_axis)[:seq_len].float()
-        assert (stored[:, -1] == 1).all() and stored.abs().max() <= FOLDED_KEY_LIMIT
-        expected = IndexerKeyFold.load(folds_path, 0).stored_keys(ref.index[0, :seq_len])
-        _, idx_pcc = assert_with_pcc(expected, stored, SPARSE_FOLDED_INDEX_PCC)
+        idx_pcc = _assert_folded_index_keys(
+            folds_path, ref.index[0, :seq_len], tt_index_kv_cache, mesh_device, chunk, index_cache_batch_idx, sp_axis
+        )
         logger.info(f"[{variant.name}] Chunked folded indexer cache PCC: {idx_pcc}")
     # Keep the full-cache BFP8 regression check against BF16 keys on every mesh.
     if index_dtype is IndexerCacheDtype.BFP8:
@@ -843,14 +851,29 @@ def run_sparse_mla_pad_overflow_case(
 
 
 def run_sparse_mla_kv_only_case(
-    variant, config, mesh_device, seq_len, chunk, cache_format, ds_layer, ds_checkpoint, ds_repo, sp_axis=0
+    variant,
+    config,
+    mesh_device,
+    seq_len,
+    chunk,
+    cache_format,
+    ds_layer,
+    ds_checkpoint,
+    ds_repo,
+    sp_axis=0,
+    folds_path=None,
 ):
-    """Last-layer chunked fast path must populate KVPE and tiled index caches without an output."""
+    """Last-layer chunked fast path must populate KVPE and tiled index caches without an output. ``folds_path``: fold
+    the index keys with synthetic folds written there, into a BFP4 cache."""
     seed = 42
     weights, src_tag = build_weights(
         variant, config, seed=seed, layer=ds_layer, checkpoint_path=ds_checkpoint, repo=ds_repo
     )
     config.max_seq_len = seq_len
+    mla_config = copy.copy(config)
+    if folds_path:
+        save_synthetic_folds(folds_path, weights["indexer.k_norm_bias.weight"], layer=0)
+        mla_config.index_key_folds = folds_path
     mesh_shape = list(mesh_device.shape)
     tp_axis = 1 - sp_axis
     tt_kvpe_cache = init_mla_kv_cache(
@@ -863,9 +886,12 @@ def run_sparse_mla_kv_only_case(
         num_kvpe_cache_layers=1,
         tp_axis=tp_axis,
     )
-    tt_index_kv_cache = _init_index_kv_cache(config, mesh_device, seq_len, mesh_shape, sp_axis, tp_axis=tp_axis)
+    index_dtype = ttnn.bfloat4_b if folds_path else ttnn.bfloat8_b
+    tt_index_kv_cache = _init_index_kv_cache(
+        config, mesh_device, seq_len, mesh_shape, sp_axis, tp_axis=tp_axis, dtype=index_dtype
+    )
     mla_tt = ttMLA(
-        config,
+        mla_config,
         weights,
         mesh_device,
         layer_idx=0,
@@ -917,8 +943,13 @@ def run_sparse_mla_kv_only_case(
     cache_natural[positions] = cache_sr[0, 0]
     _, kv_msg = assert_with_pcc(ref_kvpe, cache_natural[:chunk].unsqueeze(0).unsqueeze(0), SPARSE_KVPE_PCC)
 
-    index_natural = _collect_index_cache_natural(tt_index_kv_cache, mesh_device, config, chunk, sp_axis=sp_axis)
-    _, index_msg = assert_with_pcc(ref_index[0, :chunk], index_natural[:chunk], SPARSE_INDEX_PCC)
+    if folds_path:
+        index_msg = _assert_folded_index_keys(
+            folds_path, ref_index[0, :chunk], tt_index_kv_cache, mesh_device, chunk, sp_axis=sp_axis
+        )
+    else:
+        index_natural = _collect_index_cache_natural(tt_index_kv_cache, mesh_device, config, chunk, sp_axis=sp_axis)
+        _, index_msg = assert_with_pcc(ref_index[0, :chunk], index_natural[:chunk], SPARSE_INDEX_PCC)
     logger.info(f"[{variant.name}] kv_only cache PCC: kvpe={kv_msg} index={index_msg}")
     ttnn.synchronize_device(mesh_device)
 
@@ -1532,6 +1563,7 @@ SPARSE_4X4_STAGE_CASES = {
         "indexer_reuse",
         "indexer_reuse_dispatch_off",
         "kv_only",
+        "kv_only_folded",
         "pad_overflow",
         "rotated",
     ),
@@ -1551,7 +1583,17 @@ SPARSE_4X4_STAGE_CASES = {
 @pytest.mark.skipif(not is_blackhole(), reason="DSA ops (indexer / sparse SDPA) are Blackhole-only")
 @pytest.mark.timeout(0)
 def test_sparse_mla_4x4_stage(
-    mesh_device, device_params, case, variant, config_only, ds_layer, ds_checkpoint, ds_repo, ds_input, monkeypatch
+    mesh_device,
+    device_params,
+    case,
+    variant,
+    config_only,
+    ds_layer,
+    ds_checkpoint,
+    ds_repo,
+    ds_input,
+    monkeypatch,
+    tmp_path,
 ):
     seq_len, chunk, fmt = 5120, 1024, SPARSE_MAIN_KV_FORMAT[variant.name]
     topology = per_axis_topology(device_params["fabric_config"])
@@ -1569,6 +1611,10 @@ def test_sparse_mla_4x4_stage(
         run_sparse_mla_indexer_reuse_case(variant, config_only, mesh_device, seq_len, device_params, *ds)
     elif case == "kv_only":
         run_sparse_mla_kv_only_case(variant, config_only, mesh_device, seq_len, chunk, fmt, *ds)
+    elif case == "kv_only_folded":
+        run_sparse_mla_kv_only_case(
+            variant, config_only, mesh_device, seq_len, chunk, fmt, *ds, folds_path=tmp_path / "folds.safetensors"
+        )
     elif case == "pad_overflow":
         run_sparse_mla_pad_overflow_case(variant, config_only, mesh_device, seq_len, chunk, fmt, *ds, ds_input)
     else:
@@ -1621,15 +1667,35 @@ SPARSE_KV_ONLY_CASES = _only(SPARSE_ANCHOR_CASES, "glm_5_3")
 )
 @pytest.mark.parametrize("chunk", [1024], ids=["c1k"])
 @pytest.mark.parametrize(
-    "cache_format",
-    [MlaKvCacheFormat.BF16_RM, MlaKvCacheFormat.SCALED_FP8],
-    ids=["kv_bf16", "kv_scaled_fp8"],
+    "cache_format, folded",
+    [(MlaKvCacheFormat.BF16_RM, False), (MlaKvCacheFormat.SCALED_FP8, False), (MlaKvCacheFormat.SCALED_FP8, True)],
+    ids=["kv_bf16", "kv_scaled_fp8", "kv_scaled_fp8-index_bfp4_folded"],
 )
 @pytest.mark.skipif(not is_blackhole(), reason="DSA ops (indexer / sparse SDPA) are Blackhole-only")
 @pytest.mark.timeout(0)
 def test_sparse_mla_kv_only_chunked(
-    mesh_device, seq_len, chunk, cache_format, device_params, variant, config_only, ds_layer, ds_checkpoint, ds_repo
+    mesh_device,
+    seq_len,
+    chunk,
+    cache_format,
+    folded,
+    device_params,
+    variant,
+    config_only,
+    ds_layer,
+    ds_checkpoint,
+    ds_repo,
+    tmp_path,
 ):
     run_sparse_mla_kv_only_case(
-        variant, config_only, mesh_device, seq_len, chunk, cache_format, ds_layer, ds_checkpoint, ds_repo
+        variant,
+        config_only,
+        mesh_device,
+        seq_len,
+        chunk,
+        cache_format,
+        ds_layer,
+        ds_checkpoint,
+        ds_repo,
+        folds_path=tmp_path / "folds.safetensors" if folded else None,
     )
