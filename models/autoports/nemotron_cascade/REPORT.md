@@ -1,4 +1,4 @@
-Current item — replace all 23 recurrent states then restore one device state at a time | 2026-12-28T09:50:31Z | Next — layer 10 and progressive cache controls | B1 32768 DRAM 63.42%
+Current item — measure earlier attention errors on the 10 fixed windows | 2026-12-28T09:51:26Z | Next — all-history and layer 10 experiments | B1 32768 DRAM 63.42%
 
 ## Release gates
 
@@ -1076,3 +1076,5 @@ c930581f81d, 20261228-093528, 462.13 s (.128 h). Substitute only the named earli
 Replacing this group without correcting its associated KV histories increased p95. Replacing the group and all earlier KV together came closest in this sweep but still missed .020. A single history's apparent effect depends on the other histories present. Check all 23 with no unverified states.
 
 * All 23 FP32 recurrent histories available as of 09:45:19 UTC. Final eight-thread regeneration took 3,106.6 s (.863 h) for layers 13–18 and 6–11 together. Each layer matched every retained FP32 row. Independent early layers 0, 2, 4 also matched. Use the verified directory throughout the leave-one-state-out experiment, including all controls and the final return to the original serving history.
+
+* Windowed CPU comparison estimate .04 h implementation and .70 h at four threads. Earlier 351-row full-length FP32 attention calls took ~33 s. For all six layers compare the delivered keys and values in logical order to the FP32 projections in successive 131072-row intervals. At the three attention layers with complete FP32 input trajectories, measure the contribution of these earlier device histories with FP32 queries at all scored positions of the ten windows. Separate K and V, then restore only the initial 32768 keys and values. Preserve teacher KV at and after each replay boundary. These conditional local errors leave the active reference trajectory unchanged.
