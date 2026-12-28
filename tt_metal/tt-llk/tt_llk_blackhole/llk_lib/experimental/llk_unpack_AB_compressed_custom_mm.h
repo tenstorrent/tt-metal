@@ -158,6 +158,14 @@ inline void _llk_unpack_AB_compressed_custom_mm_init_(const std::uint32_t unpB_f
     {
         LLK_ASSERT(unpB_face_r_dim == FACE_R_DIM, "compressed custom_mm: a [32, 32] in0 tile has 16-row faces");
     }
+    else
+    {
+        // The walk of a short in0 tile takes two faces per tile and multiplies at most 8 rows of each. A taller face
+        // would give a wrong result without a hang.
+        LLK_ASSERT(
+            unpB_face_r_dim == 1 || unpB_face_r_dim == 2 || unpB_face_r_dim == 4 || unpB_face_r_dim == 8,
+            "compressed custom_mm: a short in0 tile has 1, 2, 4 or 8 rows per face, a [32, 32] in0 tile needs full_in0");
+    }
 
     // Within-face transpose on or off: one RMWCIB with a compile-time value.
     hcfg::write<hcfg::Access::TensixCfgUnit, hcfg::Thcon[hcfg::Reg2].Haloize_mode, hcfg::Sec::S0, (transpose ? 1u : 0u)>();
