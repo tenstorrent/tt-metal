@@ -229,7 +229,7 @@ def _bfp4_page(values):
 @pytest.fixture
 def folded_index_slot(tmp_path, monkeypatch):
     """A one-layer MLA slot with BFP4 index pages of folded keys, some past the clamp. ``check(stored)`` scores a cache
-    that holds ``stored`` [64, 128]; ``check.stored`` is the right one."""
+    that holds ``stored`` [64, 128] against ``check.table``; ``check.stored`` is the right one."""
     rows, kv_lora, rope = 64, 8, 4
     generator = torch.Generator().manual_seed(13)
     kvpe = torch.randn(rows, kv_lora + rope, generator=generator).to(torch.bfloat16)
@@ -277,6 +277,7 @@ def folded_index_slot(tmp_path, monkeypatch):
         return producer._read_slot_kv_and_check_pcc_mla(table, {(0, 0): 0}, 0, rows, tmp_path)
 
     check.stored = IndexerKeyFold.load(folds, 0).stored_keys(keys)
+    check.table = table
     return check
 
 
@@ -285,6 +286,13 @@ def test_folded_index_keys_are_scored_in_the_caches_basis(folded_index_slot, mon
     assert folded_index_slot(folded_index_slot.stored)["index"] == pytest.approx(1.0, abs=1e-6)
     monkeypatch.delenv("PREFILL_KV_FOLDS")
     assert folded_index_slot(folded_index_slot.stored)["index"] < 0.9
+
+
+def test_folds_with_another_key_format_are_refused(folded_index_slot, expect_error):
+    bfp8_chunk = len(_bfp8_page(torch.zeros(32, INDEX_KEY_DIM)))
+    folded_index_slot.table.config = lambda index: SimpleNamespace(num_layers=1, chunk_size_bytes=bfp8_chunk)
+    with expect_error(ValueError, "needs BFP4 index keys"):
+        folded_index_slot(folded_index_slot.stored)
 
 
 def test_a_folded_index_key_must_end_in_exactly_one(folded_index_slot, expect_error):

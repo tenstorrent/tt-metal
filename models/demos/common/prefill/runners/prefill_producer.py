@@ -1681,7 +1681,9 @@ def _read_slot_kv_and_check_pcc_mla(table, device_map: dict, slot_id: int, real_
 
         # Folded keys: score in the cache's basis.
         bfp4_keys = table.config(1).chunk_size_bytes == index_head_dim // 32 * _BFP4_TILE_BYTES
-        key_folds = os.environ.get("PREFILL_KV_FOLDS") if bfp4_keys else None
+        key_folds = os.environ.get("PREFILL_KV_FOLDS")
+        if key_folds and not bfp4_keys:
+            raise ValueError(f"PREFILL_KV_FOLDS={key_folds} needs BFP4 index keys, and the table's are not")
 
         min_index = 1.0
         checked_index = 0
