@@ -74,11 +74,11 @@ class IndexerKeyFold:
         if not torch.equal(self.query_map[-1], self.offset):
             raise ValueError("index key fold: the query map's last row is the keys' offset")
         scales = self.query_map.diagonal()[:INDEX_ROPE_DIM]
-        if not (
-            torch.equal(self.query_map[:INDEX_ROPE_DIM, :INDEX_ROPE_DIM], scales.diag())
-            and torch.equal(scales[::2], scales[1::2])
-        ):
-            raise ValueError("index key fold: the query map may only scale a rotated pair")
+        crossed = self.query_map[:-1].clone()
+        crossed[INDEX_ROPE_DIM:, INDEX_ROPE_DIM:] = 0
+        crossed[:INDEX_ROPE_DIM, :INDEX_ROPE_DIM] -= scales.diag()
+        if crossed.any() or not torch.equal(scales[::2], scales[1::2]):
+            raise ValueError("index key fold: the query map may only scale a rotated pair, not mix it with the rest")
         stored = (spreading_matrix().T @ self.key_matrix.double())[:-1, :-1]
         kept = self.query_map[:-1, self.order[:-1]].double().T @ stored
         if not torch.allclose(kept, torch.eye(INDEX_KEY_DIM - 1, dtype=torch.float64), atol=_INVERSE_TOLERANCE):

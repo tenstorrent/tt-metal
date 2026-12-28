@@ -106,6 +106,9 @@ def _with(values: torch.Tensor, index, value) -> torch.Tensor:
         ("offset", lambda offset: offset * 2, "last row is the keys' offset"),
         ("query_map", lambda queries: _with(queries, (0, 0), 3), "only scale a rotated pair"),
         ("query_map", lambda queries: _with(queries, (0, 1), 1), "only scale a rotated pair"),
+        ("query_map", lambda queries: _with(queries, (0, 70), 1), "only scale a rotated pair"),
+        ("query_map", lambda queries: _with(queries, (70, 0), 1), "only scale a rotated pair"),
+        ("query_map", lambda queries: _with(queries, (0, DROPPED_KEY_DIM), 1), "only scale a rotated pair"),
         ("query_map", lambda queries: _with(queries, (80, 80), 3), "must undo the key matrix"),
     ],
 )
