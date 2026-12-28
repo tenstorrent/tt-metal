@@ -10,9 +10,10 @@ of an in1 tile has its own MX format and all-zero faces are not stored.
 
 The inputs, the golden, the result check and the test source are those of
 test_compressed_custom_mm_quasar.py, whose runner this test calls. Only the packing of in1 and the
-unpack kernel differ. As there, both tests run on a 16-bit and on a 32-bit Dest, and split the K
-tiles over two calls of the op where kt_dim is even. The widest shape of the sweep is the one of the
-tile test whose output takes three Dest sections, run as one block of calls per section.
+unpack kernel differ. As there, both tests run on a 16-bit and on a 32-bit Dest, each in both Dest
+sync modes, and split the K tiles over two calls of the op where kt_dim is even. The widest shape of
+the sweep is the one of the tile test whose output takes three Dest sections, run as one block of
+calls per section.
 """
 
 import pytest
@@ -39,6 +40,7 @@ from quasar.test_compressed_custom_mm_quasar import (
     DEEPSEEK_SHAPES,
     DEEPSEEK_STIMULI_SPEC,
     DEST_ACC_MODES,
+    DEST_SYNC_MODES,
     IN0_START_TILE,
     call_modes,
     run_compressed_custom_mm,
@@ -102,20 +104,35 @@ TAIL_SHAPES = [
 ]
 
 
-def face_sweep_shapes(dest_acc):
-    """The shapes of the tile test for one Dest width, and TAIL_SHAPES, which fit either width."""
-    return sweep_shapes(dest_acc) + TAIL_SHAPES
+def face_sweep_shapes(dest_acc, dest_sync):
+    """The shapes of the tile test for one Dest width and sync mode, and TAIL_SHAPES.
+
+    The outputs of TAIL_SHAPES fit the Dest section of every width and sync mode.
+    """
+    return sweep_shapes(dest_acc, dest_sync) + TAIL_SHAPES
 
 
-@pytest.mark.quasar
-@parametrize(
+# The sweeps of the two tests, at module level as those of the tile test, for a perf module of the op.
+FACE_COMPRESSED_CUSTOM_MM_SWEEP = dict(
     dest_acc=DEST_ACC_MODES,
+    dest_sync=DEST_SYNC_MODES,
     weight_assignment=runtime(list(WEIGHT_ASSIGNMENTS)),
     ct_kt_rows=runtime(face_sweep_shapes),
     calls=runtime(lambda ct_kt_rows: call_modes(ct_kt_rows[1])),
 )
+FACE_COMPRESSED_CUSTOM_MM_DEEPSEEK_SWEEP = dict(
+    dest_acc=DEST_ACC_MODES,
+    dest_sync=DEST_SYNC_MODES,
+    shape=runtime(DEEPSEEK_SHAPES),
+    switch_mult=runtime(FACE_SWITCH_MULTS),
+    calls=runtime(lambda shape: call_modes(shape[1] // TILE_DIM)),
+)
+
+
+@pytest.mark.quasar
+@parametrize(**FACE_COMPRESSED_CUSTOM_MM_SWEEP)
 def test_face_compressed_custom_mm_quasar(
-    dest_acc, weight_assignment, ct_kt_rows, calls
+    dest_acc, dest_sync, weight_assignment, ct_kt_rows, calls
 ):
     ct_dim, kt_dim, in0_rows = ct_kt_rows
     assignment = WEIGHT_ASSIGNMENTS[weight_assignment](kt_dim, ct_dim)
@@ -125,6 +142,7 @@ def test_face_compressed_custom_mm_quasar(
         in0_rows,
         assignment,
         dest_acc,
+        dest_sync,
         in0_start_tile=IN0_START_TILE,
         **CALL_MODES[calls],
         **FACE_KERNEL,
@@ -135,13 +153,10 @@ def test_face_compressed_custom_mm_quasar(
 # densities of format changes inside a tile, FACE_SWITCH_MULTS (1.0 is none: every face has the format
 # of its tile). Each BFP format is mapped to the MX format of the same width, as in the tile test.
 @pytest.mark.quasar
-@parametrize(
-    dest_acc=DEST_ACC_MODES,
-    shape=runtime(DEEPSEEK_SHAPES),
-    switch_mult=runtime(FACE_SWITCH_MULTS),
-    calls=runtime(lambda shape: call_modes(shape[1] // TILE_DIM)),
-)
-def test_face_compressed_custom_mm_quasar_deepseek(dest_acc, shape, switch_mult, calls):
+@parametrize(**FACE_COMPRESSED_CUSTOM_MM_DEEPSEEK_SWEEP)
+def test_face_compressed_custom_mm_quasar_deepseek(
+    dest_acc, dest_sync, shape, switch_mult, calls
+):
     M, K, N = shape
     codes = generate_refined_face_assignment(
         K, N, DEEPSEEK_T420, switch_mult=switch_mult
@@ -152,6 +167,7 @@ def test_face_compressed_custom_mm_quasar_deepseek(dest_acc, shape, switch_mult,
         M,
         [BFP_CODE_TO_MX[code] for code in codes],
         dest_acc,
+        dest_sync,
         spec=DEEPSEEK_STIMULI_SPEC,
         **CALL_MODES[calls],
         **FACE_KERNEL,
