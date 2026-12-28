@@ -1143,6 +1143,7 @@
 # with GLM-5.4's real vision weights, the traced tower vs the eager one bit for bit, plus the 6144 synthetic and config
 # checks. Its GLM-5.3-Flash checkpoint cases (the `ref` fixture's id flash_ckpt) are left out.
 # A skipped test fails the job.
+# About 3 min of pytest on one BH Galaxy, cold JIT, plus the pip install.
 - name: "(GLM-5.4-744B) vision tower accuracy, real weights"
   cmd: |
     timeout -k 2m 10m mpirun --bind-to none --pernode --tag-output bash -lc '
