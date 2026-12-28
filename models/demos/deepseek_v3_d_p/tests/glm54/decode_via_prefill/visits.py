@@ -148,7 +148,9 @@ def install(job: Path, cache: Path, audit, digest) -> None:
 
         runtime.run_visit = run_visit
         if plan.visits[terminal].stage == self.stage:
-            _project_output(self, runtime._visits[terminal].model, runtime.hf_config, job, cache, current, audit, digest)
+            _project_output(
+                self, runtime._visits[terminal].model, runtime.hf_config, job, cache, current, audit, digest
+            )
 
         def epoch(*args):
             request = self.epoch
@@ -225,9 +227,7 @@ def _project_output(io, model, cfg, job, cache, current, audit, digest) -> None:
                 assert torch.isfinite(logits).all() and torch.isfinite(alternative).all()
                 values, top = logits.topk(5)
                 if request["step"] == 0:
-                    torch.save(
-                        dict(hidden=raw, normed=last, logits=logits), job / f"last-q{request['question']}.pt"
-                    )
+                    torch.save(dict(hidden=raw, normed=last, logits=logits), job / f"last-q{request['question']}.pt")
                 publish(
                     job / f"step-{current['request']:04d}.json",
                     dict(

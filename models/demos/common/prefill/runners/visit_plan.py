@@ -267,9 +267,7 @@ def configured_plan(env: Mapping[str, str], model: str, stages: int | None = Non
     if int(env.get("PREFILL_NUM_LAYERS", len(schedule))) != len(schedule):
         raise ValueError("PREFILL_NUM_LAYERS: a visit plan requires the complete pass schedule")
     depth = int(env.get("PREFILL_INFLIGHT_DEPTH", 2))
-    plan = owner_visits(
-        schedule, config.indexer_types, placement["cuts"], depth, placement.get("shared_edges", (0, 0))
-    )
+    plan = owner_visits(schedule, config.indexer_types, placement["cuts"], depth, placement.get("shared_edges", (0, 0)))
     if not interval:
         return plan
     return streamed(replace(plan, host_return=True), interval, placement["starts"])

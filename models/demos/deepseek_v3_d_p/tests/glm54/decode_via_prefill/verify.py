@@ -125,7 +125,9 @@ for i in range(RANKS):
 if PINGPONG:
     starts = [rows(i, "start")[0] for i in range(RANKS)]
     plan = starts[0]["plan"]
-    assert all(s["plan"] == plan for s in starts) and [p for _, lo, hi in plan for p in range(lo, hi)] == list(range(106))
+    assert all(s["plan"] == plan for s in starts) and [p for _, lo, hi in plan for p in range(lo, hi)] == list(
+        range(106)
+    )
     # The loop returns once, to a stage it already visited, through host memory.
     assert starts[0]["host_visit"] is not None
     leaders = [i for i in range(RANKS) if starts[i]["leader"]]
@@ -142,7 +144,9 @@ for k in range(pos):
         assert sorted(done) == sorted((a, b, p) for a, b in chunks for p in range(106))
         for i in range(RANKS):
             mine = [v for v, (stage, _, _) in enumerate(plan) if stage == starts[i]["stage"]]
-            assert sorted(map(tuple, rows(i, "layer")[k]["visits"])) == sorted((v, a, b) for v in mine for a, b in chunks)
+            assert sorted(map(tuple, rows(i, "layer")[k]["visits"])) == sorted(
+                (v, a, b) for v in mine for a, b in chunks
+            )
     else:
         assert sorted(p for i in leaders for p in rows(i, "layer")[k]["ack_ids"]) == sorted([*range(106)] * len(chunks))
 summary["passes_per_forward"] = 106
