@@ -127,7 +127,7 @@ def prefixes(mesh, request, i, starts, *, source=None, crossover=False):
         yield att, source, cache, slot, x, step
 
 
-def rotated_chunks(mesh, request, rotated_lengths):
+def rotated_chunks(mesh, request, rotated_lengths, *, migration):
     """Real Flash projections and two slots for the sparse MLA rotated-chunk suite."""
     from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.model import NemoChonkReference
     from models.demos.deepseek_v3_d_p.tests.sparse_mla.indexer_accuracy import assert_index_selection
@@ -137,12 +137,75 @@ def rotated_chunks(mesh, request, rotated_lengths):
     from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import striped_cache_to_host
     from tt_py_test_utils_common.measure.accuracy import assert_accurate
 
-    layer, extent = FlashConfig.DSA_LAYERS[0], 2 * CHUNK
+    extent = 2 * CHUNK
+    if migration:
+        from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.config import load_config
+        from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_5_flash import flash_stage_reader
+
+        cfg = load_config(Path(os.environ["M5_CHECKPOINT"]))
+        stage = FlashStage.build(cfg, int(os.getenv("M5_RANK", "0")), forward_chunks=1, users=2)
+        layer = stage.layout.dsa[-1]
+    else:
+        layer = FlashConfig.DSA_LAYERS[0]
     ref = NemoChonkReference(os.environ["M5_CHECKPOINT"], layers=[layer])
     request.addfinalizer(ref.ckpt.close)
-    stage = FlashStage(KvLayout(ref.cfg, [layer], extent, slots=2), forward_chunks=1)
+    if not migration:
+        stage = FlashStage(KvLayout(ref.cfg, [layer], extent, slots=2), forward_chunks=1)
     block = stage.direct_mqa(mesh, ref.cfg, ref.w[layer], layer)
     request.addfinalizer(block.release_sparse_mla_overlap_manager)
+
+    def reference(x, state, start, chosen=None):
+        ctx = ref.chunk_context(layer, start, len(x), state)
+        ids = ref.component(layer, "indexer")(ctx, x)
+        attend = ref.component(layer, "attention")
+        expected = attend(ctx, x, ids)
+        if chosen is not None:
+            # Separate key selection from attention on the migrated rows. The ordinary
+            # rotated case still checks the combined output against the independent top-k.
+            if start + len(x) > ids.shape[1]:
+                recall = assert_index_selection(ids, chosen, start_pos=start, recall_threshold=0.95)
+                assert recall.min() >= 0.925
+                matched = attend(ctx, x, chosen)
+                assert_accurate(expected, matched, name="top-k effect", pcc_threshold=0.99, nrmse_threshold=0.10)
+                expected = matched
+            else:
+                assert torch.equal(ids.sort(1).values, chosen.sort(1).values)
+        return expected, ids
+
+    if migration:
+        cache = stage.allocate_caches(mesh)
+        read = flash_stage_reader(mesh, stage, cache, ref.cfg)
+        saved = {}
+        states = [ref.new_state(extent) for _ in range(2)]
+
+        def migrate(dev, ordered, start, end):
+            from models.demos.deepseek_v3_d_p.tt.mla.utils import rotated_chip_positions
+
+            with selected_rows(block) as picks:
+                out = block(dev, cache, slot=slot, start=start, end=end)
+            order = torch.tensor(rotated_chip_positions(start, 4, CHUNK // 4)).flatten().argsort()[: end - start]
+            chosen = global_ids(mesh, picks.pop()).reshape(CHUNK, -1)[order]
+            expected, _ = reference(hidden[: end - start].float(), states[slot], start, chosen)
+            ttnn.synchronize_device(mesh)
+            actual = read(layer, slot, end)
+            want = ref.state_tensors(states[slot], layer, end)
+            assert actual.keys() == want.keys()
+            for name, x in actual.items():
+                assert torch.isfinite(x).all() and (x.float() - want[name]).norm() < 0.10 * want[name].norm(), name
+            if 1 - slot in saved:
+                length, other = saved[1 - slot]
+                for name, x in read(layer, 1 - slot, length).items():
+                    assert torch.equal(x, other[name]), name
+            saved[slot] = end, actual
+            return out, expected
+
+        generator = torch.Generator().manual_seed(45)
+        first, full, tail = rotated_lengths
+        for slot, start, length in ((1, 0, full), (0, 0, first), (0, first, full), (1, full, tail), (0, 0, 1)):
+            hidden = torch.randn(CHUNK, ref.H, generator=generator, dtype=torch.bfloat16)
+            yield dict(hidden=hidden, lengths=[length], forward=migrate, pad=None, offset=start)
+        return
+
     cache, control = [stage.allocate_caches(mesh, attention_only=True) for _ in range(2)]
     assert block.indexer._idx_wq_b.dtype == block.indexer._idx_wk.dtype == ttnn.bfloat16
     assert cache.kvpe.storage.dtype == ttnn.fp8_e4m3 and cache.kvpe.storage.layout == ttnn.ROW_MAJOR_LAYOUT
@@ -182,10 +245,7 @@ def rotated_chunks(mesh, request, rotated_lengths):
                 )
         with selected_rows(block if full else None) as picks:
             out = block(dev, cache, slot=slot, start=start, end=end)
-        x = hidden[start:end].float()
-        ctx = ref.chunk_context(layer, start, end - start, state)
-        ids = ref.component(layer, "indexer")(ctx, x)
-        expected = ref.component(layer, "attention")(ctx, x, ids)
+        expected, ids = reference(hidden[start:end].float(), state, start)
         kv, index = pages(cache, slot)
         previous_kv, previous = pages(control, slot)
         assert torch.equal(kv, previous_kv)
@@ -207,7 +267,7 @@ def rotated_chunks(mesh, request, rotated_lengths):
         hidden = make_hidden(sum(lengths), ref.H, seed=923 + i)[0]
         state = ref.new_state(extent)
         untouched = [t.clone() for t in pages(cache, 1 - slot)]
-        yield hidden, lengths, run
+        yield dict(hidden=hidden, lengths=lengths, forward=run, pad=1)
 
 
 def representatives(counts):

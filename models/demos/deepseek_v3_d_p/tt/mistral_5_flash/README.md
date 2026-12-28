@@ -44,7 +44,7 @@ unset PREFILL_HF_MODEL
 work=$(mktemp -d)
 flash="$pkg/tests/mistral_5_flash"
 python -m pytest -q "$flash" --ignore="$flash/layers" \
-    --ignore="$flash/test_migration_device.py" --ignore="$flash/test_dsa_reference.py"
+    --ignore="$flash/test_dsa_reference.py" "$pkg/tests/test_kv_chunk_table.py::test_adapter_answers_match_the_published_table"
 python -m pytest -q "$flash/test_dsa_reference.py"  # Requires M5_CHECKPOINT
 ```
 

@@ -323,6 +323,25 @@ def published_table(tmp_path, monkeypatch, model, **profile):
     return verify_table(tmp_path, CONFIG, **profile)
 
 
+def stage_cache_layout(adapter, hf, p, state):
+    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.migration import migration_stages
+
+    stage = adapter.stage_for(hf, p)
+    assert p.num_users == STAGE.slots == FlashConfig.MAX_USERS
+    slots = p.num_users + (p.forward_chunks == 4)
+    assert stage.token_slots() == slots
+    rec, conv = state.kda_states.recurrent, state.kda_states.convolution
+    assert tuple(rec.shape) == (20 * p.num_users, 3, 128, 64) and rec.dtype == ttnn.float32
+    assert tuple(conv.shape) == (20 * p.num_users, 33, 192) and conv.dtype == ttnn.bfloat16
+    assert [t.buffer_aligned_page_size() for t in (rec, conv)] == [4096, 384]
+    slabs = migration_stages(stage, state)
+    assert [s.count for s in slabs] == [6, 6, 20, 20]
+    addresses = {t.buffer_address() for t in (state.kvpe.storage, state.index, rec, conv)}
+    assert len(addresses) == 4 and {s.base_addr for s in slabs} == addresses
+    estimate = sum(stage.layout.slab_bank_bytes(i, s.count, token_slots=slots) for i, s in enumerate(slabs))
+    return 6 * slots, 6 * slots, estimate
+
+
 def hybrid_cache(mesh, adapter, params):
     import torch
 
@@ -551,20 +570,21 @@ def dsa_input(layer):
     return dsa_module().FlashInputs(os.environ["M5_DSA_TRACE"], layer)
 
 
-def rotated_case():
-    def inputs(*args):
-        return dsa_module().rotated_chunks(*args)
+def rotated_cases():
+    def inputs(*args, migration):
+        return dsa_module().rotated_chunks(*args, migration=migration)
 
-    return pytest.param(
-        NAME,
-        (4, 4),
-        2560,
-        torus_x_device_params(fabric_payload_size=STAGE.payload, l1_small_size=STAGE.small_l1),
-        [672, 2560, 641],
-        inputs,
-        marks=(pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"), requires_checkpoint()),
-        id=f"{NAME}-4x4",
-    )
+    for suffix, migration in (("", False), ("-migration", True)):
+        yield pytest.param(
+            NAME,
+            (4, 4),
+            2560,
+            torus_x_device_params(fabric_payload_size=STAGE.payload, l1_small_size=STAGE.small_l1),
+            [672, 2560, 641],
+            partial(inputs, migration=migration),
+            marks=(pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"), requires_checkpoint()),
+            id=f"{NAME}-4x4{suffix}",
+        )
 
 
 def real_data_params(box, depths):
