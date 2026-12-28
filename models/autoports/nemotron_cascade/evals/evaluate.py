@@ -169,11 +169,14 @@ def run(args):
             prompt_hashes=[hashlib.sha256(t["prompt"].encode()).hexdigest() for t in tasks],
         )
     worker_seed = TASKS["seed"]
-    if os.environ.get("CASCADE_TAU_REPLICATE") == "1":
+    replica = int(os.environ.get("CASCADE_TAU_REPLICATE", "0"))
+    if replica not in (0, 1, 2):
+        raise ValueError("Only the two predeclared Tau3 replications are supported")
+    if replica:
         if args.suite != "tau" or len(tasks) != 20:
             raise ValueError("The independent replication requires the full 20-task Tau3 list")
-        worker_seed += len(tasks)
-        config.update(tau_replication=1, worker_seeds=list(range(worker_seed, worker_seed + len(tasks))))
+        worker_seed += replica * len(tasks)
+        config.update(tau_replication=replica, worker_seeds=list(range(worker_seed, worker_seed + len(tasks))))
     if args.suite == "tau":
         config.update(
             user_temperature=1.0,

@@ -1,4 +1,4 @@
-Current item — measure CPU suffix sensitivity to the selected QB2 histories | 2026-12-28T10:45:47Z | Next — isolate layer 12 in a full device trajectory | B1 32768 DRAM 63.42%
+Current item — predeclare final Tau3 replication during precision measurements | 2026-12-28T10:47:00Z | Next — evaluate depth and position controls | B1 32768 DRAM 63.42%
 
 ## Release gates
 
@@ -1103,3 +1103,7 @@ Replacing this group without correcting its associated KV histories increased p9
 * 21da0bf439d includes the [independent CPU study](reference/MAX_CONTEXT.md) on 269cf256a5a, including the verified recovery, commands, 21.58 h timeline and cut controls. Layer 12 K alone with a teacher trajectory through 11 and other histories FP32 gave p95 .043059, V alone .001946. With all histories restored in FP32, 351/351 top choices and p95 1.50e−8. The earlier build differs in expert arithmetic. Check the causal importance of the same layer with the 6b99aafd2d2 weights and programs.
 
 * CPU comparison estimate .9 h at eight threads overlapping the queued device controls. Use the actual 6b99aafd2d2 histories from the original suffix capture. Repeat the isolated 12 K, 12 V, 12 KV, 19 KV and 26 KV arms with teacher states, then the depth controls at 18, 19, 25 and 26 with subsequent histories unchanged. Include a fully restored continuation from the same post-11 data to check the new inputs. These are independent teacher-forced comparisons on the existing final 351 positions.
+
+#### Final report-only trial plan
+
+* Two different tasks failed to produce a reward on different trials. Both stopping events were plausible on the FP32 model, including a top-ranked stop on the second task. This leaves the card comparison incomplete on each trial. I am scheduling a third and final execution of all 20 fixed tasks to measure whether this grading failure recurs and seek complete coverage. Use the next disjoint worker seed block, 20261266–20261285 in task order. Same official simulator, same Cascade model on both sides, same defaults, retries, assertion judge and score checks. Preserve both prior executions and show this one separately whatever its score and coverage. No further reruns, no cross-trial pooling or task substitution. Estimate .02 h setup and .56 h on QB2. The model remains at 6b99aafd2d2.
