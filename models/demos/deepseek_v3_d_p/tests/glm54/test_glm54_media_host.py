@@ -21,6 +21,7 @@ from models.demos.common.prefill.media.stub_reader import StubEmbeddingReader
 from models.demos.common.prefill.prefill_chunk import MediaRef, PrefillChunk
 from models.demos.deepseek_v3_d_p.tt.glm54 import runtime as glm54_runtime
 from models.demos.deepseek_v3_d_p.tt.glm54 import transformer as glm54_transformer
+from models.demos.deepseek_v3_d_p.tt.glm54.mrope import MediaGrid, MediaPositions
 from models.demos.deepseek_v3_d_p.tt.glm54.runtime import TtGlm54Runtime
 from models.demos.deepseek_v3_d_p.tt.glm54.transformer import TtGlm54Transformer
 from models.demos.deepseek_v3_d_p.tt.runners.adapters import glm_5_4
@@ -124,6 +125,7 @@ def _runtime(reader=True, **config):
     runtime.media_embedding_reader = Mock() if reader else None
     runtime._media_tables = None
     runtime.model = Mock(receives_loop_handoff=False, sends_loop_handoff=False, media_refs_hook=None)
+    runtime.model.fetch_images.side_effect = lambda chunks, refs, with_grids: (refs, "rows_of", ())
     return runtime
 
 
@@ -247,7 +249,10 @@ def test_traced_chunks_stage_their_refs_before_the_replay(monkeypatch):
     ref = MediaRef(0, 40, 42, stub_media_key(2, 0))
     runtime.prefill_chunk(None, None, 3, 32, 64, media_refs=[ref])
     runtime.prefill_chunk(None, None, 3, 64, 96)
-    assert [c.args for c in staged] == [([PrefillChunk(3, 32, 64)], [ref]), ([PrefillChunk(3, 64, 96)], ())]
+    assert [c.args for c in staged] == [
+        ([PrefillChunk(3, 32, 64)], [ref], "rows_of"),
+        ([PrefillChunk(3, 64, 96)], (), None),
+    ]
     assert replays == [1, 2] and runtime.model.media_refs_hook is None
 
 
@@ -279,13 +284,34 @@ def test_runtime_arms_the_refs_for_one_forward(monkeypatch, expect_error, mtp_le
     monkeypatch.setattr(TtPrefillRuntime, "prefill_chunk", forward)
     with expect_error(RuntimeError, "device"):
         runtime.prefill_chunk(None, None, 0, 0, 32, media_refs=[REF])
-    assert seen == [(REF,)] and runtime.model.media_refs_hook is None
+    assert seen == [((REF,), "rows_of")] and runtime.model.media_refs_hook is None
+
+
+@pytest.mark.parametrize("first", [True, False])
+def test_rope_offset_and_grids_give_the_chunk_positions(monkeypatch, first):
+    monkeypatch.setattr(TtPrefillRuntime, "prefill_chunk", lambda self, *a, **kw: None)
+    runtime = _runtime(is_first_rank=first)
+    runtime.model.fetch_images.side_effect = lambda chunks, refs, with_grids: (refs, "rows_of", ((40, 2, 4),))
+    staged = []
+    runtime._stage_media_positions = lambda *args: staged.append(args)
+    kwargs = {"media_refs": [REF]} if first else {"media_grids": ((40, 2, 4),)}
+    runtime.prefill_chunk(None, None, 3, 32, 64, rope_offset=-6, **kwargs)
+    assert staged == [(3, 32, 64, MediaPositions(-6, (MediaGrid(40, 2, 4),)))]
+    assert runtime.media_grids == ((40, 2, 4),)
+    runtime.prefill_chunk(None, None, 3, 64, 96, rope_offset=0)
+    assert len(staged) == 1 and runtime.media_grids == ()
 
 
 def _transformer(**attrs):
     model = object.__new__(TtGlm54Transformer)
     model.__dict__.update(
-        {"is_first_rank": True, "is_balanced": False, "traces_media": False, "media_refs_hook": (REF,), **attrs}
+        {
+            "is_first_rank": True,
+            "is_balanced": False,
+            "traces_media": False,
+            "media_refs_hook": ((REF,), "rows_of"),
+            **attrs,
+        }
     )
     return model
 
@@ -304,10 +330,10 @@ def test_transformer_splices_the_mtp_trunk_it_is_given(monkeypatch):
     layers, spliced = {}, []
     monkeypatch.setattr(TtPrefillTransformer, "forward", lambda self, h, **kwargs: layers.update(h=h, **kwargs))
     model = _transformer(embed=Mock())
-    model._splice_media = lambda emb, chunks, refs: spliced.append((emb, chunks, refs)) or "spliced"
+    model._splice_media = lambda emb, chunks, refs, rows_of: spliced.append((emb, chunks, refs, rows_of)) or "spliced"
     model.forward("trunk", actual_start=0, actual_end=32, input_is_embedded=True)
     model.embed.assert_not_called()
-    assert spliced == [("trunk", [PrefillChunk(0, 0, 32)], (REF,))]
+    assert spliced == [("trunk", [PrefillChunk(0, 0, 32)], (REF,), "rows_of")]
     assert layers["h"] == "spliced" and layers["input_is_embedded"]
 
 
@@ -350,6 +376,35 @@ def test_staging_a_chunk_without_rows_clears_the_last_ones(failing):
     buffers.clear.assert_called_once()
     buffers.refill.assert_not_called()
     assert sink.chunk_failed.call_count == failing
+
+
+def _stored(grid, tokens=6, hidden=8):
+    buf = memoryview(bytearray(media_format.stored_nbytes(tokens, hidden)))
+    media_format.Header("image", grid).write(buf)
+    return buf
+
+
+def test_fetch_images_takes_each_grid_from_its_stored_value():
+    refs = [MediaRef(0, 4, 10, stub_media_key(6, 0)), MediaRef(0, 20, 26, stub_media_key(6, 1))]
+    chunks = [PrefillChunk(0, 0, 32)]
+
+    def model(*values):
+        reader = Mock(fetch_batch=lambda requests: list(values))
+        return _transformer(
+            embed=SimpleNamespace(emb_dim=8),
+            media_embedding_reader=reader,
+            chunk_failure_sink=Mock(),
+            media_failures=Counter(),
+        )
+
+    stub = StubEmbeddingReader(media_format, 8, token_grid=True).fetch(stub_media_key(6, 0))
+    kept, _, grids = model(_stored((2, 3)), stub).fetch_images(chunks, refs, with_grids=True)
+    assert kept == refs and grids == ((4, 2, 3), (20, 1, 6))
+    assert model(_stored(None), _stored(None)).fetch_images(chunks, refs)[::2] == (refs, ())
+    for values in [(_stored((2, 3)), _stored(None)), (_stored((2, 2)), stub)]:  # no grid; a 2x2 grid for 6 tokens
+        bad = model(*values)
+        assert bad.fetch_images(chunks, refs, with_grids=True)[0] == []
+        bad.chunk_failure_sink.chunk_failed.assert_called_once_with(0, 0, 32)
 
 
 def test_splice_refuses_a_forward_its_buffers_were_not_built_for(expect_error):
