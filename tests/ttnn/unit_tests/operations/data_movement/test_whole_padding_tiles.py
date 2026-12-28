@@ -67,6 +67,34 @@ def test_whole_padding_tiles(device, op, logical_shape, padded_shape):
     assert_equal(expected, result)
 
 
+@pytest.mark.parametrize("dim", [-1, -2, -3])
+@pytest.mark.parametrize("dtype, index_dtype", [(ttnn.bfloat16, ttnn.uint16), (ttnn.float32, ttnn.uint32)], ids=str)
+@pytest.mark.parametrize("padded", ["input", "index", "both", "output", "all"])
+def test_gather(device, padded, dtype, index_dtype, dim):
+    def tile(t, dt, padded_shape=None):
+        if padded_shape is None:
+            return ttnn.from_torch(t, dtype=dt, layout=ttnn.TILE_LAYOUT, device=device)
+        row_major = ttnn.from_torch(t, dtype=dt, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+        return ttnn.tilize_with_val_padding(row_major, ttnn.Shape(padded_shape), _PAD_VALUE)
+
+    for logical_shape, padded_shape in _SHAPES:
+        torch.manual_seed(0)
+        x = torch.randn(logical_shape)
+        x = x.bfloat16() if dtype == ttnn.bfloat16 else x
+        index = torch.randint(0, logical_shape[dim], logical_shape, dtype=torch.int32)
+        tt_x = tile(x, dtype, padded_shape if padded in ("input", "both", "all") else None)
+        tt_index = tile(index, index_dtype, padded_shape if padded in ("index", "both", "all") else None)
+        output = None
+        if padded in ("output", "all"):
+            output = tile(torch.zeros_like(x), dtype, padded_shape)
+        result = ttnn.gather(tt_x, dim, index=tt_index, out=output)
+        expected = torch.gather(x, dim, index.long())
+        assert_equal(expected, ttnn.to_torch(result))
+        if output is not None:
+            assert_equal(expected, ttnn.to_torch(output))
+            assert list(output.padded_shape) == padded_shape
+
+
 # Padding tiles that all come after the data tiles in page order: extra tile rows of a single batch, extra entries in
 # the outermost dim, a single data tile padded in both tile dims, and extra tile rows below a single tile row.
 _TRAILING_SHAPES = [
@@ -469,31 +497,3 @@ def test_reshape_regrouping_leading_dims_to_another_memory(device, input_config,
     result = ttnn.reshape(padded, ttnn.Shape([2, 1, 64, 96]), memory_config=output_config)
     assert result.memory_config().buffer_type == output_config.buffer_type
     assert torch.equal(ttnn.to_torch(result), x.reshape(2, 1, 64, 96))
-
-
-@pytest.mark.parametrize("dim", [-1, -2, -3])
-@pytest.mark.parametrize("dtype, index_dtype", [(ttnn.bfloat16, ttnn.uint16), (ttnn.float32, ttnn.uint32)], ids=str)
-@pytest.mark.parametrize("padded", ["input", "index", "both", "output", "all"])
-def test_gather(device, padded, dtype, index_dtype, dim):
-    def tile(t, dt, padded_shape=None):
-        if padded_shape is None:
-            return ttnn.from_torch(t, dtype=dt, layout=ttnn.TILE_LAYOUT, device=device)
-        row_major = ttnn.from_torch(t, dtype=dt, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
-        return ttnn.tilize_with_val_padding(row_major, ttnn.Shape(padded_shape), _PAD_VALUE)
-
-    for logical_shape, padded_shape in _SHAPES:
-        torch.manual_seed(0)
-        x = torch.randn(logical_shape)
-        x = x.bfloat16() if dtype == ttnn.bfloat16 else x
-        index = torch.randint(0, logical_shape[dim], logical_shape, dtype=torch.int32)
-        tt_x = tile(x, dtype, padded_shape if padded in ("input", "both", "all") else None)
-        tt_index = tile(index, index_dtype, padded_shape if padded in ("index", "both", "all") else None)
-        output = None
-        if padded in ("output", "all"):
-            output = tile(torch.zeros_like(x), dtype, padded_shape)
-        result = ttnn.gather(tt_x, dim, index=tt_index, out=output)
-        expected = torch.gather(x, dim, index.long())
-        assert_equal(expected, ttnn.to_torch(result))
-        if output is not None:
-            assert_equal(expected, ttnn.to_torch(output))
-            assert list(output.padded_shape) == padded_shape
