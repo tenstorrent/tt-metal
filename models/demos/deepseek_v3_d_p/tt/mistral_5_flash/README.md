@@ -84,20 +84,20 @@ The [integration guide](blaze.md) covers separate two-rank runs.
 
 ### One user, 64 slots allocated
 
-On one 14 kW Galaxy, revision `450ba119a7f` processed the same 1,044,480-token
+On one 14 kW Galaxy, revision `e1b16f2bb7b` processed the same 1,044,480-token
 `code_debug` request once per width after ten warm-up chunks. F1 ran 408 forwards.
 F4 packed the same user's chunks into 102 forwards. Time to first token (TTFT)
 measures prefill through the last acknowledgment, excluding setup and decode.
-The final window spans four F1 chunks or eight F4 forwards. Both widths passed
-all three [performance gates](blaze.md#shared-launcher).
+The final window spans four F1 chunks or eight F4 forwards. Replaying these measurements through the
+[performance gates](blaze.md#shared-launcher) passed all 17 checks per width across six probes.
 
 | Measurement | F1 | F4 |
 | --- | ---: | ---: |
-| Whole request | 36,610 tokens/s | 41,642 tokens/s |
-| TTFT at 1,044,480 tokens | 28.530 s | 25.083 s |
-| Elapsed at 51,200 tokens | 1.175 s | 1.104 s |
-| Final window | 31,989 tokens/s | 36,452 tokens/s |
-| Sum of stage times per chunk in the final window | 157.456 ms | 140.348 ms |
+| Whole request | 36,632 tokens/s | 41,694 tokens/s |
+| TTFT at 1,044,480 tokens | 28.513 s | 25.051 s |
+| Elapsed at 51,200 tokens | 1.174 s | 1.109 s |
+| Final window | 31,997 tokens/s | 36,616 tokens/s |
+| Sum of stage times per chunk in the final window | 158.184 ms | 140.426 ms |
 | Free MiB per bank after capture, top / bottom | 239.6 / 327.6 | 182.1 / 270.2 |
 
 ### Earlier capacity and slot reuse checks
