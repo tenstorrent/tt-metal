@@ -18,7 +18,7 @@ from ....models.transformers.minimax_h3.attention_minimax_h3 import fewest_round
 from ....pipelines.minimax_h3 import pipeline_minimax_h3_turbo as pt
 from ....pipelines.minimax_h3.packing import padded_sequence_length
 from ....pipelines.minimax_h3.packing_ref2va import MiniMaxH3PreparedReference, build_ref2va_packed_sequence
-from ....pipelines.minimax_h3.sound_column import build_sound_column_geometry, sound_column_length
+from ....pipelines.minimax_h3.sound_column import build_sound_column_geometry, row_counts, sound_column_length
 from ....utils import cache
 from ...unit.test_residency import _StubModule
 from .test_flash_minimax_h3 import _one_block_transformer
@@ -47,7 +47,7 @@ def _layout(frames=8, height=24, width=42, audio=60):
 )
 def test_the_picture_is_on_the_first_columns_and_every_sound_row_on_the_last(shape, longer, given_share):
     layout = _layout(**shape)
-    shortest = sound_column_length(layout, SP, given_share)
+    shortest = sound_column_length(*row_counts(layout), SP, given_share)
     assert padded_sequence_length(shortest, SP) == shortest
     geometry = build_sound_column_geometry(layout, sp_factor=SP, padded_len=shortest + longer)
     start = geometry.padded_len // SP * (SP - 1)
@@ -72,7 +72,7 @@ def test_the_picture_is_on_the_first_columns_and_every_sound_row_on_the_last(sha
 
 def test_the_given_pictures_rows_beside_the_sound_are_from_all_over_the_pictures():
     layout = _layout(height=48, width=84)
-    padded_len = sound_column_length(layout, SP, 0) - 1024
+    padded_len = sound_column_length(*row_counts(layout), SP, 0) - 1024
     geometry = build_sound_column_geometry(layout, sp_factor=SP, padded_len=padded_len)
     given = layout.video_indices[: layout.num_condition_video_rows]
     moved = torch.nonzero(torch.isin(given, geometry.row_source[padded_len // SP * (SP - 1) :]))[:, 0]
@@ -83,7 +83,7 @@ def test_the_given_pictures_rows_beside_the_sound_are_from_all_over_the_pictures
 
 def test_a_length_the_rows_do_not_fit_is_refused(expect_error):
     layout = _layout()
-    padded_len = sound_column_length(layout, SP, 1) - 1024
+    padded_len = sound_column_length(*row_counts(layout), SP, 1) - 1024
     with expect_error(ValueError, "do not fit"):
         build_sound_column_geometry(layout, sp_factor=SP, padded_len=padded_len)
 
@@ -114,9 +114,9 @@ def pipeline(tmp_path, monkeypatch, log):
         leaves.add(spec["subfolder"])
         log.append(("load_model", spec["subfolder"], spec["get_torch_state_dict"].__self__.lora_path.stem))
 
-    def load_sound_column(module, leaf, **_):
+    def load_sound_column(module, leaf, read, **_):
         assert module._loaded
-        log.append(("sound", leaf.name))
+        log.append(("sound", leaf.name) if read is None else ("sound", leaf.name, read))
 
     monkeypatch.setattr(cache, "load_model", load_model)
     monkeypatch.setattr(cache, "model_cache_dir", lambda **spec: tmp_path / spec["subfolder"])
@@ -157,6 +157,15 @@ def test_the_picture_models_weights_load_and_the_sound_models_go_on_the_last_col
     assert pipeline._prepare_transformer().sound_column == "5555" and log == [SOUND]
     # the clip's recipe goes by the sound's file, the pipeline's own adapter is the picture's still
     assert pipeline._lowres_weights() == "5555" and pipeline.lora_path.stem == "v13"
+
+
+def test_a_server_names_the_sound_leaf_and_gives_its_weights(pipeline, log):
+    assert pipeline._sound_pipeline()._transformer_spec()["subfolder"] == SOUND[1]
+    assert log == [] and pipeline.lora_path.stem == "v13" and pipeline._sound_lora_digest == "5555"
+    pipeline._transformer = _Module("placed", log, loaded=True)
+    read = object()
+    pipeline._prepare_sound_column(pipeline._transformer, read)
+    assert pipeline._prepare_transformer().sound_column == "5555" and log == [(*SOUND, read)]
 
 
 def test_a_sound_leaf_the_cache_lacks_is_written_first(pipeline, log):
@@ -228,6 +237,11 @@ def test_the_length_goes_in_steps_and_warmup_keeps_the_packed_order(pipeline, ex
             assert 0 <= len(first) - len(first.unique()) < 0.1 * len(target)
             # a clip's first steps read nearly all of the given pictures by the picture model
             assert after_lowres or torch.isin(given, last).sum() <= len(given) / 8
+            assert pipeline.sound_column_fits(*row_counts(layout))
+            if not after_lowres:  # a clip's longest pass, for these counts
+                pipeline.max_sequence_length = geometry.padded_len - 1024
+                assert not pipeline.sound_column_fits(*row_counts(layout))
+                pipeline.max_sequence_length = 122880
     pipeline.max_sequence_length = 1024
     with expect_error(ValueError, "over 1024"):
         pipeline._sound_column_geometry(layout)

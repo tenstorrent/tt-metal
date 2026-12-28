@@ -15,13 +15,16 @@ those of one set of weights.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 import torch
 
 import ttnn
 
+from ...layers.module import Parameter
 from ...utils import cache
 from ...utils.tensor import from_torch
 from .packing import MINIMAX_H3_AUDIO_TAG, MINIMAX_H3_TILE, MiniMaxH3PackedSequence
@@ -53,14 +56,18 @@ def _row_kinds(layout: MiniMaxH3PackedSequence) -> tuple[torch.Tensor, ...]:
     return torch.nonzero(is_prompt)[:, 0], given, picture, torch.nonzero(is_sound)[:, 0]
 
 
-def sound_column_length(layout: MiniMaxH3PackedSequence, sp_factor: int, given_share: float) -> int:
-    """A padded length whose first `sp_factor - 1` columns hold the prompt, the clip's picture and the given pictures
-    but for `given_share` of their rows, and whose last holds the sound and those. In steps of 4 tiles a column, 8 from
-    4096 rows on, not the ladder's: requests share their programs, and under a tenth of the picture is repeated
-    (`build_sound_column_geometry`) in a clip of 4 s or more."""
-    prompt, given, picture, sound = _row_kinds(layout)
-    own = len(prompt) + len(picture) + len(given) - int(given_share * len(given))
-    rows = max(-(-layout.sequence_length // sp_factor), -(-own // (sp_factor - 1)), len(sound))
+def row_counts(layout: MiniMaxH3PackedSequence) -> tuple[int, ...]:
+    """How many rows the prompt, the given pictures, the clip's picture and all sound have."""
+    return tuple(len(rows) for rows in _row_kinds(layout))
+
+
+def sound_column_length(prompt: int, given: int, picture: int, sound: int, sp_factor: int, given_share: float) -> int:
+    """For these counts of rows (`row_counts`), a padded length whose first `sp_factor - 1` columns hold the prompt, the
+    clip's picture and the given pictures but for `given_share` of their rows, and whose last holds the sound and those.
+    In steps of 4 tiles a column, 8 from 4096 rows on, not the ladder's: requests share their programs, and under a
+    tenth of the picture is repeated (`build_sound_column_geometry`) in a clip of 4 s or more."""
+    own = prompt + picture + given - int(given_share * given)
+    rows = max(-(-(prompt + given + picture + sound) // sp_factor), -(-own // (sp_factor - 1)), sound)
     step = MINIMAX_H3_TILE * (4 if rows <= 4096 else 8)
     return sp_factor * step * -(-rows // step)
 
@@ -97,9 +104,25 @@ def build_sound_column_geometry(
     )
 
 
-def load_sound_column(transformer, leaf: Path, *, sp_axis: int, ccl_manager) -> None:
+def _read_parameter(leaf: Path, name: str, param: Parameter) -> ttnn.Tensor:
+    """The weight `name` of the cache `leaf`, beside the one `param` holds and keeps."""
+    held, host = param.data, param._host_data
+    param._host_data = None  # the picture model's host copy (TT_DIT_HOST_WEIGHT_CACHE) is not the leaf's
+    param.load(leaf / f"{name}.tensorbin")
+    read = param.data
+    param.data, param._host_data = held, host
+    return read
+
+
+def load_sound_column(
+    transformer, leaf: Path, *, sp_axis: int, ccl_manager, read: Callable[[str, Parameter], ttnn.Tensor] | None = None
+) -> None:
     """Replace the last SP column of the loaded `transformer`'s weights by those of the cache `leaf`, in place: no
-    buffer moves, and only one parameter's second copy is held at a time. No weight may be split over `sp_axis`."""
+    buffer moves, and only one parameter's second copy is held at a time. No weight may be split over `sp_axis`.
+
+    `read(name, param)` gives the leaf's weight for `param` in place of its file: a device tensor of the shape, type
+    and layout of `param.data`, whole on every column, in buffers of its own, which are freed here."""
+    read = read or partial(_read_parameter, leaf)
     mesh = transformer.mesh_device
     last = torch.zeros(1, mesh.shape[sp_axis])
     last[0, -1] = 1
@@ -109,13 +132,9 @@ def load_sound_column(transformer, leaf: Path, *, sp_axis: int, ccl_manager) -> 
     }
     with cache._split_loading(ccl_manager, None, f"sound column {leaf.parent.name}"):
         for name, param in cache._walk_parameters(transformer):
-            picture, host = param.data, param._host_data
-            param._host_data = None  # the picture model's host copy (TT_DIT_HOST_WEIGHT_CACHE) is not the leaf's
-            param.load(leaf / f"{name}.tensorbin")
-            sound = param.data
+            picture, sound = param.data, read(name, param)
             keep, take = masks[param.dtype]
             ttnn.multiply_(picture, keep)
             ttnn.multiply_(sound, take)
             ttnn.add_(picture, sound)
             ttnn.deallocate(sound)
-            param.data, param._host_data = picture, host

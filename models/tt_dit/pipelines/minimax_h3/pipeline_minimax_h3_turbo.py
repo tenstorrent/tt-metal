@@ -45,7 +45,13 @@ from .packing import MiniMaxH3PackedSequence
 from .pipeline_minimax_h3 import AUDIO_SHIFT, VIDEO_SHIFT, MiniMaxH3Pipeline, _step_cache_threshold
 from .policy import SOL_PRESET_TASK
 from .scheduler import MiniMaxH3Scheduler, shift_sigmas
-from .sound_column import SoundColumnGeometry, build_sound_column_geometry, load_sound_column, sound_column_length
+from .sound_column import (
+    SoundColumnGeometry,
+    build_sound_column_geometry,
+    load_sound_column,
+    row_counts,
+    sound_column_length,
+)
 from .weights_minimax_h3 import LORA_PATH_ENV, SOUND_LORA_PATH_ENV, resolve_adapter_settings
 
 #: Forward counts the published adapters were distilled for; `num_inference_steps` is one more.
@@ -54,6 +60,10 @@ TURBO_NUM_FORWARDS = (4, 8)
 #: A HyperFlow file's float32 targets: the base time embedder and the endpoint copy it adds.
 HYPERFLOW_HOST_PREFIXES = ("time_embedder.", "endpoint_time_embedder.")
 _TIME_EMBEDDER_KEYS = ("linear_1.weight", "linear_1.bias", "linear_2.weight", "linear_2.bias")
+
+#: With the sound's own column, the share of the given pictures' rows that may sit beside the sound in a clip's first
+#: steps, which set its colours: the other rows are the picture model's.
+_FIRST_GIVEN_SHARE = 1 / 8
 
 #: The LightX2V 4-step adapters, by file stem: the `policy.SOL_PRESETS` entry of each.
 LIGHTX2V_SOL_PRESETS = {
@@ -314,19 +324,25 @@ class MiniMaxH3TurboPipeline(MiniMaxH3Pipeline):
         if why := [reason for reason, holds in refused.items() if holds]:
             raise ValueError(f"{SOUND_LORA_PATH_ENV} does not run with {', '.join(why)}")
 
-    def _prepare_sound_column(self, transformer) -> None:
+    def _sound_pipeline(self) -> MiniMaxH3TurboPipeline:
+        """This pipeline with the sound's adapter as its own, to name that model's weights; nothing touches the
+        device."""
+        sound = copy.copy(self)
+        sound.sound_lora_path = sound._sound_lora_digest = None
+        sound.lora_path, sound._lora_digest, sound.lora_strength = self.sound_lora_path, self._sound_lora_digest, 1.0
+        sound.transformer_subfolder = sound._task_subfolder(self.task)
+        return sound
+
+    def _prepare_sound_column(self, transformer, read=None) -> None:
         """Put the sound model's weights on the last column of a transformer that has just loaded the picture model's,
-        here or in the server. The weights' next eviction drops them."""
+        here or in the server, which may give them itself (`load_sound_column`'s `read`). The weights' next eviction
+        drops them."""
         held, asked = getattr(transformer, "sound_column", None), self._sound_lora_digest
         if held == asked:
             return
         if held is not None:
             raise RuntimeError(f"the transformer's last column holds the sound weights of {held[:12]}: load it again")
-        sound = copy.copy(self)
-        sound.sound_lora_path = sound._sound_lora_digest = None
-        sound.lora_path, sound._lora_digest, sound.lora_strength = self.sound_lora_path, asked, 1.0
-        sound.transformer_subfolder = sound._task_subfolder(self.task)
-        spec = sound._transformer_spec()
+        spec = self._sound_pipeline()._transformer_spec()
         keys = ("model_name", "subfolder", "parallel_config", "mesh_shape", "mesh_device")
         leaf = cache.model_cache_dir(**{key: spec[key] for key in keys}, required=False)
         if leaf is None:
@@ -340,7 +356,7 @@ class MiniMaxH3TurboPipeline(MiniMaxH3Pipeline):
                 transformer.deallocate_weights()
             super()._prepare_transformer()
         try:
-            load_sound_column(transformer, leaf, sp_axis=self.sp_axis, ccl_manager=self.ccl_manager)
+            load_sound_column(transformer, leaf, sp_axis=self.sp_axis, ccl_manager=self.ccl_manager, read=read)
         except BaseException:
             transformer.deallocate_weights()  # half of each model: never served
             raise
@@ -349,14 +365,19 @@ class MiniMaxH3TurboPipeline(MiniMaxH3Pipeline):
         transformer.sound_column = asked
         self._host_log(f"sound rows: {self.sound_lora_path.name} on the last of {self.sp_factor} columns")
 
+    def sound_column_fits(self, prompt: int, given: int, picture: int, sound: int) -> bool:
+        """Whether a request of these counts of rows (`sound_column.row_counts`) runs with the sound's own column."""
+        length = sound_column_length(prompt, given, picture, sound, self.sp_factor, _FIRST_GIVEN_SHARE)
+        return self.max_sequence_length is None or length <= self.max_sequence_length
+
     def _sound_column_geometry(
         self, layout: MiniMaxH3PackedSequence, after_lowres: bool = False
     ) -> SoundColumnGeometry | None:
         # Warmup forces a length to compile its programs, which are the packed order's; its clip is thrown away.
         if self.sound_lora_path is None or self._force_bucket is not None or self._force_pad_to is not None:
             return None
-        # A clip's first steps set its colours: there all but a few rows of the given pictures are the picture model's.
-        padded_len = sound_column_length(layout, self.sp_factor, given_share=1 if after_lowres else 1 / 8)
+        share = 1 if after_lowres else _FIRST_GIVEN_SHARE
+        padded_len = sound_column_length(*row_counts(layout), self.sp_factor, share)
         if self.max_sequence_length is not None and padded_len > self.max_sequence_length:
             raise ValueError(f"{padded_len} rows with the sound's own column are over {self.max_sequence_length}")
         return build_sound_column_geometry(layout, sp_factor=self.sp_factor, padded_len=padded_len)
