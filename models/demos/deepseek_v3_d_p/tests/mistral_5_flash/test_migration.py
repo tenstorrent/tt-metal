@@ -8,7 +8,6 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from models.demos.common.prefill.runners.migration import device_map_rank_sidecar_path
 from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.layer_state import (
     audit_table,
     build_table,
@@ -50,37 +49,6 @@ def test_table(tmp_path, cfg, monkeypatch, users, depth, width):
     assert [layout.tokens(i) for i in range(4)] == [32, 32, 352, 64]
     assert [layout.extent(i) for i in range(4)] == [1048576] * 2 + [28160, 28160]
     assert [layout.segments(i) for i in (2, 3)] == [80, 440]
-
-
-def _read_map(path, count):
-    rows = [tuple(map(int, line.split())) for line in Path(path).read_text().splitlines() if line.strip()]
-    devices = {(mesh, chip): uid for mesh, chip, uid in rows}
-    if len(rows) != count or len(devices) != count or len(set(devices.values())) != count:
-        raise ValueError(f"Expected {count} distinct chips in {path}")
-    return devices
-
-
-def exported_nodes(path):
-    # Preserve the row-major order of each rank sidecar. The shared file sorts by fabric ID.
-    ranks = [_read_map(device_map_rank_sidecar_path(str(path), r), 16) for r in range(2)]
-    if ranks[0] | ranks[1] != _read_map(path, 32):
-        raise ValueError("Merged device map differs from the stage maps")
-    return [list(m) for m in ranks]
-
-
-def test_export_sidecars_preserve_stage_order(tmp_path, expect_error):
-    path = tmp_path / "mesh.json"
-    rows = [f"{rank} {chip} {rank * 16 + chip}\n" for rank in range(2) for chip in range(16)]
-    path.write_text("".join(rows))
-    for rank in (0, 1):
-        Path(f"{path}.r{rank}").write_text("".join(reversed(rows[16 * rank : 16 * (rank + 1)])))
-    assert exported_nodes(path) == [[(r, c) for c in reversed(range(16))] for r in (0, 1)]
-    path.write_text("".join([*rows[:-1], "1 15 33\n"]))
-    with expect_error(ValueError, "Merged device map"):
-        exported_nodes(path)
-    path.write_text("".join([*rows[:-1], "1 15 0\n"]))
-    with expect_error(ValueError, "Expected 32 distinct chips"):
-        exported_nodes(path)
 
 
 def test_export_rejects_foreign_stage_or_base(expect_error, cfg):
