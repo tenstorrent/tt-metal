@@ -214,6 +214,7 @@ class MiniMaxH3Transformer3DModel(Module):
         freq_dim: int = 256,
         time_embed_hidden_dim: int = 5376,
         time_embed_dim: int = 2688,
+        temb_from_host: bool = False,
         # `rope_freq_dim` sets how many of each head's channels rotate: the reference builds cos/sin
         # of width 2 * 3 * rope_freq_dim and passes the rest of the head through. The tables
         # themselves are still the caller's job (see `prepare_rope_tables`), but attention needs the
@@ -308,6 +309,7 @@ class MiniMaxH3Transformer3DModel(Module):
             mesh_device=mesh_device,
         )
         self.two_time: MiniMaxH3TwoTime | None = None
+        self.temb_from_host = temb_from_host
 
         # 3. Text stream refiner. It runs before the packed sequence is fractured, so its text stream
         # is replicated on SP and attention is local.
@@ -502,7 +504,8 @@ class MiniMaxH3Transformer3DModel(Module):
         assembly_indices: [1, 1, 1, pad_to] integers, the source-table row of each packed row.
         video_out_indices / audio_out_indices: [1, 1, 1, V_cap] / [1, 1, 1, A_cap] integers, the
             packed row of each target row.
-        timestep: [1, 1, num_slots, 1] float32, replicated. Unscaled, in [0, 1].
+        timestep: [1, 1, num_slots, 1] float32, replicated. Unscaled, in [0, 1]. With `temb_from_host`, the
+            [1, 1, num_slots, time_embed_dim] temb instead.
         endpoint_timestep: like `timestep`, each slot's step endpoint `r`. Required when `two_time` is set.
         adaln_indices: [1, 1, 1, S_padded_local] integers, `timestep_indices * 3 + token_tags`, built
             for the padded global sequence and sharded on SP
@@ -650,6 +653,10 @@ class MiniMaxH3Transformer3DModel(Module):
         return select(video_all, video_out_indices), select(audio_all, audio_out_indices)
 
     def _temb(self, timestep: ttnn.Tensor, endpoint_timestep: ttnn.Tensor | None) -> ttnn.Tensor:
+        if self.temb_from_host:
+            assert self.two_time is None and endpoint_timestep is None, "temb_from_host folds the endpoint on host"
+            # Cloned so prepare_modulation can deallocate the result without freeing the caller's timestep.
+            return ttnn.clone(timestep)
         temb = self.time_embedder(self.time_proj(timestep))
         if self.two_time is not None:
             if endpoint_timestep is None:
@@ -661,7 +668,7 @@ class MiniMaxH3Transformer3DModel(Module):
     def prepare_modulation(self, timesteps: ttnn.Tensor, endpoint_timesteps: ttnn.Tensor | None = None) -> None:
         """Project every block's adaLN tables for a whole denoise at once (see the block's `prepare_modulation`).
 
-        timesteps / endpoint_timesteps: [1, 1, rows, 1] float32, replicated: the `timestep` (and
+        timesteps / endpoint_timesteps: [1, 1, rows, width] float32, replicated: the `timestep` (and
         `endpoint_timestep`) forward inputs of every step stacked, plus any padding rows. A forward then passes
         the row numbers of its step as `modulation_row_indices`. Release with `release_modulation`.
         """
@@ -671,8 +678,12 @@ class MiniMaxH3Transformer3DModel(Module):
         chunks = []
         for r in range(0, timesteps.shape[2], tile):
             end = min(r + tile, timesteps.shape[2])
-            ts = ttnn.slice(timesteps, [0, 0, r, 0], [1, 1, end, 1])
-            ep = None if endpoint_timesteps is None else ttnn.slice(endpoint_timesteps, [0, 0, r, 0], [1, 1, end, 1])
+            ts = ttnn.slice(timesteps, [0, 0, r, 0], [1, 1, end, timesteps.shape[3]])
+            ep = (
+                None
+                if endpoint_timesteps is None
+                else ttnn.slice(endpoint_timesteps, [0, 0, r, 0], [1, 1, end, endpoint_timesteps.shape[3]])
+            )
             chunks.append(self._temb(ts, ep))
         temb = ttnn.concat(chunks, dim=2) if len(chunks) > 1 else chunks[0]
         try:
@@ -721,12 +732,21 @@ class MiniMaxH3Transformer3DModel(Module):
             ttnn.deallocate(tilerow[1])
         return hidden
 
-    def set_sol_request(self, *, padded_length: int, logical_n: int, sink_tokens: int) -> None:
+    def set_sol_request(
+        self,
+        *,
+        padded_length: int,
+        logical_n: int,
+        sink_tokens: int,
+        sink_ranges: tuple[tuple[int, int], ...] | None = None,
+    ) -> None:
         """Prepare the Sol-Attn pre-pass for the request about to denoise: its padded and packed lengths and its
-        prefix length (rows before the video rows). A no-op while all three are unchanged."""
+        prefix length (rows before the video rows). Without `sol_config.keep_video_reference_dense` the exact sink is
+        `sink_ranges` (the text and audio rows) when given. A no-op while all of them are unchanged."""
         assert self.sol_prepass is not None, "set_sol_request needs a transformer built with sol_config"
         geo = SolGeometry(shards=self.sp_factor, rows=padded_length // self.sp_factor, logical_n=logical_n)
-        self.sol_prepass.prepare(geo, sink_tokens, self._sol_scale)
+        use_ranges = not self.sol_config.keep_video_reference_dense and sink_ranges is not None
+        self.sol_prepass.prepare(geo, sink_ranges if use_ranges else sink_tokens, self._sol_scale)
 
     def set_vsa_prepass(self, prepass: VSAPrepass | None) -> None:
         """Bind one geometry's VSA pre-pass to every block (its constants are shared across layers); None is dense."""

@@ -25,7 +25,7 @@ void bind_experimental_offset_cumsum_operation(nb::module_& mod) {
                  chip's expert group (experts_per_chip stride)
               3. Global offsets: local offsets + expert region offsets
 
-            Returns a tuple of four UINT32 tensors:
+            Returns a tuple of three UINT32 tensors:
               - global_dispatch_offsets: shape [1, n_routed_experts] combining local and
                 expert region offsets for this device.
               - total_counts_per_expert: shape [1, n_routed_experts] containing the total count
@@ -34,12 +34,6 @@ void bind_experimental_offset_cumsum_operation(nb::module_& mod) {
                 region component (shared across all source devices in a dispatch group):
                 exclusive prefix sum of tile-aligned total counts within each chip's expert
                 group.
-              - all_global_dispatch_offsets: shape [devices along cluster_axis, n_routed_experts],
-                replicated along cluster_axis. Row k is what device k receives in
-                global_dispatch_offsets, so any device can size the run (span of expert e's buffer)
-                that any source device writes. Rows are absolute buffer positions and include the
-                expert region component: device k's count for expert e is row[k+1][e] - row[k][e],
-                and for the last row total_counts_per_expert[e] + expert_region_offsets[e] - row[k][e].
 
             Args:
                 * :attr:`input_tensor`: 1D UINT32 tensor of expert counts [n_routed_experts].

@@ -9,7 +9,7 @@ TtGlm54Runtime per stage on one 8x4 mesh, chained in process the way the runner 
 plus the undivided runtime (all four layers, both passes) the stages are compared with. The reduced schedule is
 the 106-pass one in small: 6 positions, split (0,1) (1,2) (3,2) (5,1) by ``pass_schedule``.
 
-Pass 2 is the two-bank attention (tt/mla/two_bank.py) on both the stages and the undivided runtime, and the stages
+Pass 2 is the two-bank attention (tt/glm54/two_bank_index.py) on both the stages and the undivided runtime, and the stages
 carry nothing but the activation and the loop handoff (G1 -> G2: pass 1's KVPE rows and top-k sets), so every stage
 equals the undivided run block for block.
 
@@ -21,8 +21,8 @@ Checks, two chunks (a full one, then a partial one reading the first from cache)
   under the gate bars (``accuracy.BARS``) and not gate 2's weights; G2's output fits gate 2 and not gate 1's weights.
 * Handoff: the KVPE rows G1 sends, written at the chunk's metadata into a fresh copy, equal G1's whole cache after
   every chunk; on chunk 0 the chunk's rows of G2's cache just before its forward equal the rows G1 sent (bank A,
-  written by the runtime into G2's longer cache: pass-1 positions, then the window ring); G2 receives G1's top-k sets.
-* Layer acks: G0 0, G1 1 2, G2 5 6 (layer + 4: pass 2's own ids), G3 3; the undivided runtime 0 1 2 5 6 3.
+  written by the runtime into G2's pass-1 cache); G2 receives G1's top-k sets.
+* Layer acks: G0 0, G1 1 2, G2 3 4, G3 5. The undivided runtime reports 0 through 5.
 * Finite outputs; a second eager chain is bit-identical (caches compared after the last chunk).
 
 Traced: each stage rebuilt with use_trace alone on the mesh (one traced runtime per mesh, as on a rank), captured,
@@ -54,7 +54,6 @@ from models.demos.deepseek_v3_d_p.tests.glm54_weights import (
     glm54_reduced_config,
     glm54_tier1_weights,
 )
-from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_equal
 from models.demos.deepseek_v3_d_p.tt.glm54.runtime import TtGlm54Runtime, TtGlm54RuntimeConfig
 from models.demos.deepseek_v3_d_p.tt.loop_handoff import LoopHandoffSender, write_kvpe_copy
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeMode
@@ -64,6 +63,7 @@ from models.demos.deepseek_v3_d_p.tt.runners.kv_caches import MlaKvCaches
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 from models.demos.deepseek_v3_d_p.utils.chunk_config import PREFILL_CHUNK_TOKENS_PER_CHIP
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat, init_kvpe_cache, init_mla_kv_cache
+from tt_py_test_utils_common.measure.accuracy import assert_equal
 
 SP = 8
 CHUNK = PREFILL_CHUNK_TOKENS_PER_CHIP * SP
@@ -77,7 +77,7 @@ FORMAT = MlaKvCacheFormat.SCALED_FP8
 STAGE_TEST_L1_SMALL_SIZE = GLM54Adapter.l1_small_size + 64
 TOKEN_SEED = 11
 STAGES = {"G0": (0, 1), "G1": (1, 2), "G2": (3, 2), "G3": (5, 1)}  # pass positions
-ACKS = {"U": [0, 1, 2, 5, 6, 3], "G0": [0], "G1": [1, 2], "G2": [5, 6], "G3": [3]}
+ACKS = {"U": [0, 1, 2, 3, 4, 5], "G0": [0], "G1": [1, 2], "G2": [3, 4], "G3": [5]}
 
 
 def _stage(msg: str, t0: float, mesh=None) -> None:
@@ -106,9 +106,12 @@ def _same(a: list, b: list) -> bool:
     return len(a) == len(b) and all(torch.equal(_bits(x), _bits(y)) for x, y in zip(a, b))
 
 
-def _cache_bits(caches: MlaKvCaches) -> list[torch.Tensor]:
+def _cache_bits(caches: MlaKvCaches, model) -> list[torch.Tensor]:
     """Every device's copy of a stage's caches: KVPE, then the index cache if the stage has one."""
-    return _raw(caches.kvpe.storage) + ([] if caches.index is None else _raw(caches.index))
+    bits = _raw(caches.kvpe.storage) + ([] if caches.index is None else _raw(caches.index))
+    if model.sliding_window_cache is not None:
+        bits.extend(_raw(model.sliding_window_cache.saved_kv))
+    return bits
 
 
 def _host(mesh_device, t: ttnn.Tensor) -> torch.Tensor:
@@ -181,10 +184,9 @@ class _Rig:
             types = stage_indexer_types(config, loop_passes or ())
             n_index = sum(1 for t in types[rs.first_layer : rs.first_layer + rs.num_layers] if t == "full")
             slots = rt_config.cache_num_users
-            # A stage running pass 2 (U, G2) keeps the window ring past each slot's pass-1 positions; it is never
-            # migrated, so unaligned (GLM54Adapter.kv_cache_slot_rows).
+            # Pass-2 stages defer the alignment check until migration export.
             cache_seq = rt.model.kv_cache_seq_len
-            aligned = cache_seq == SEQ
+            aligned = not rt.model._pass2_layers
             self.caches[name] = MlaKvCaches(
                 kvpe=init_mla_kv_cache(
                     cache_format=FORMAT,
@@ -198,19 +200,21 @@ class _Rig:
                     num_users=slots,
                     bank_aligned=aligned,
                 ),
-                index=None
-                if n_index == 0
-                else init_kvpe_cache(
-                    kvpe_cache_head_dim=config.index_head_dim,
-                    mesh_device=mesh_device,
-                    seq_len=cache_seq,
-                    mesh_shape=list(mesh_device.shape),
-                    sp_axis=SP_AXIS,
-                    tp_axis=TP_AXIS,
-                    num_kvpe_cache_layers=n_index,
-                    num_users=slots,
-                    dtype=ttnn.bfloat8_b,
-                    bank_aligned=aligned,
+                index=(
+                    None
+                    if n_index == 0
+                    else init_kvpe_cache(
+                        kvpe_cache_head_dim=config.index_head_dim,
+                        mesh_device=mesh_device,
+                        seq_len=cache_seq,
+                        mesh_shape=list(mesh_device.shape),
+                        sp_axis=SP_AXIS,
+                        tp_axis=TP_AXIS,
+                        num_kvpe_cache_layers=n_index,
+                        num_users=slots,
+                        dtype=ttnn.bfloat8_b,
+                        bank_aligned=aligned,
+                    )
                 ),
             )
             rt.compile(self.caches[name])
@@ -234,6 +238,58 @@ class _Rig:
 
 def _record(rt, slot, start, end):
     return rt._meta_words_dev((slot, start, end))
+
+
+def _check_sliding_window_ownership(rig):
+    full = rig.rt["U"].model.sliding_window_cache
+    g2 = rig.rt["G2"].model.sliding_window_cache
+    assert all(rig.rt[name].model.sliding_window_cache is None for name in ("G0", "G1", "G3"))
+    assert full.active_kv.buffer_address() == g2.active_kv.buffer_address()
+    assert full.saved_kv.buffer_address() != g2.saved_kv.buffer_address()
+
+
+def _check_g2_completion(rig):
+    """Inspect the live slot at the actual eager ack and enforce ack before FFN."""
+    from models.demos.deepseek_v3_d_p.tests.glm54.sliding_window_cache_test_utils import active_kv_rows, cache_bytes
+
+    model = rig.rt["G2"].model
+    window = model.sliding_window_cache
+    sink = rig.sinks["G2"]
+    complete = sink.layers_completed
+    pending = []
+
+    def check_saved_kv(first, last, slot, start, end):
+        assert not pending and last == first + 1
+        layer = ACKS["G2"].index(first)
+        owner, base = window.layout.entry(slot, layer)
+        saved = cache_bytes(window.saved_kv)
+        active = cache_bytes(window.active_kv)
+        current = torch.arange(end - 128, end)
+        assert_equal(
+            active[active_kv_rows(start, current)],
+            saved[owner, base + current % 128],
+            name=f"saved KV slot {slot} layer {layer} end {end}",
+        )
+        if layer == 0 and start:
+            owner, base = window.layout.entry(slot, 1)
+            carry = torch.arange(start - 127, start)
+            assert_equal(
+                saved[owner, base + carry % 128],
+                active[active_kv_rows(start, carry)],
+                name=f"restored KV slot {slot} layer 1 start {start}",
+            )
+        pending.append(first)
+        complete(first, last, slot, start, end)
+
+    sink.layers_completed = check_saved_kv
+    for block, ack in zip(model.layers, ACKS["G2"], strict=True):
+
+        def checked_ffn(*args, expected=ack, run=block._ffn_half, **kwargs):
+            assert pending == [expected]
+            pending.clear()
+            return run(*args, **kwargs)
+
+        block._ffn_half = checked_ffn
 
 
 @pytest.mark.parametrize(
@@ -267,6 +323,8 @@ def test_glm54_stages_on_device(mesh_device, device_params, num_links):
     rig = _Rig(mesh_device, device_params, num_links, config, weights, use_trace=False, names=["U", *STAGES])
     rt = rig.rt
     _stage("eager runtimes built and compiled", t0, mesh_device)
+    _check_sliding_window_ownership(rig)
+    _check_g2_completion(rig)
     g2_forward = rt["G2"].model.forward
     g2_bank_a = {}
 
@@ -392,7 +450,10 @@ def test_glm54_stages_on_device(mesh_device, device_params, num_links):
         if key.startswith("G2.") and not all(torch.isfinite(t.float()).all() for t in val):
             failures.append(f"{key} not finite")
     # Each stage's caches after both chunks, for the traced runs to match.
-    eager_caches = {name: _cache_bits(rig.caches[name]) for name in STAGES}
+    # The undivided stage alternates the pass-1 and pass-2 planner ranges in
+    # one trace. All inboxes must survive invalidate() and be reused on replay.
+    cache_stages = (*STAGES, "U")
+    eager_caches = {name: _cache_bits(rig.caches[name], rig.rt[name].model) for name in cache_stages}
     assert all(any(t.any() for t in c) for c in eager_caches.values()), "an eager stage left its caches empty"
     _stage(f"eager checks done ({len(failures)} failures so far): {failures}", t0)
     rig.release()
@@ -424,7 +485,7 @@ def test_glm54_stages_on_device(mesh_device, device_params, num_links):
                     nxt[c] = [ttnn.from_device(t) for t in out]
                 ttnn.synchronize_device(mesh_device)
         traced_acks[name] = list(rig.sinks[name].layers)
-        traced_caches[name] = _cache_bits(rig.caches[name])
+        traced_caches[name] = _cache_bits(rig.caches[name], rig.rt[name].model)
         rig.release()
         feed.clear()
         feed.update(nxt)
@@ -478,6 +539,14 @@ def test_glm54_stages_on_device(mesh_device, device_params, num_links):
         r.prefill_chunk(_upload(feed[c][0]), cache, None, None, None, metadata_msg=_record(r, 0, start, end))
         return []  # the last stage's output is its cache
 
+    def undivided_step(r, cache, c, start, end, rep):
+        chunk_tokens = tokens[start:end] + [0] * (CHUNK - (end - start))
+        r.prefill_chunk(
+            r.make_chunk_input(chunk_tokens), cache, None, None, None, metadata_msg=_record(r, 0, start, end)
+        )
+        return []
+
+    run_traced("U", undivided_step)
     for name, step in (("G0", g0_step), ("G1", g1_step), ("G2", g2_step), ("G3", g3_step)):
         run_traced(name, step)
     for c in range(len(CHUNKS)):
@@ -496,7 +565,7 @@ def test_glm54_stages_on_device(mesh_device, device_params, num_links):
                 failures.append(f"traced {name} chunk {c} differs between two replays")
         if not all(torch.isfinite(t.float()).all() for t in traced[f"G2.{c}.0"]):
             failures.append(f"traced G2 chunk {c} not finite")
-    for name in STAGES:
+    for name in cache_stages:
         if not _same(traced_caches[name], eager_caches[name]):
             failures.append(f"traced {name} caches after both chunks differ from the eager chain's")
     for name, ids in ACKS.items():

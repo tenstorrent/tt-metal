@@ -3,54 +3,50 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Width concat of three or more row-major inputs: assembles each output stick from all of its input sticks.
-// A stick that fills its page and lands on a NOC-aligned output offset is read directly into the output CB; any
+// A stick that fills its page and lands on a NOC-aligned output offset is read directly into the output DFB; any
 // other is staged in scratch and copied in by RISC stores.
+#include <tuple>
+#include <type_traits>
+
 #include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
 #include "api/core_local_mem.h"
+#include "api/scratchpad.h"
+#include "experimental/kernel_args.h"
+#if !defined(ARCH_QUASAR)
 #include "ckernel.h"
+#endif
 
-constexpr uint32_t cb_out = get_compile_time_arg_val(0);
-constexpr uint32_t cb_scratch = get_compile_time_arg_val(1);
-constexpr uint32_t N_INPUTS = get_compile_time_arg_val(2);
-constexpr uint32_t OUT_PAGE_SIZE = get_compile_time_arg_val(3);
-constexpr uint32_t BATCH = get_compile_time_arg_val(4);
-constexpr uint32_t SRC_NOC_ALIGNMENT = get_compile_time_arg_val(5);
-constexpr uint32_t FIRST_ACCESSOR_ARGS = 6;
-
-constexpr uint32_t base_rt = 0;
-constexpr uint32_t stick_rt = base_rt + N_INPUTS;
-constexpr uint32_t page_rt = stick_rt + N_INPUTS;
-
-constexpr auto source_args = make_tensor_accessor_args_tuple<N_INPUTS, FIRST_ACCESSOR_ARGS>();
+constexpr uint32_t N_INPUTS = std::tuple_size_v<std::remove_cv_t<decltype(tensor::inputs)>>;
+constexpr uint32_t BATCH = get_arg(args::batch);
+constexpr uint32_t OUT_PAGE_SIZE = get_arg(args::out_page_size);
+constexpr uint32_t SRC_NOC_ALIGNMENT = get_arg(args::src_noc_alignment);
 
 // Each input carries its own accessor type (DRAM vs L1), so the one to read through is picked by walking the inputs.
-template <uint32_t Index>
-FORCE_INLINE void read_source_page(
-    Noc& noc, CircularBuffer& dst_cb, uint32_t input, uint32_t page_id, uint32_t dst_offset) {
+template <uint32_t Index, typename Dst>
+FORCE_INLINE void read_source_page(Noc& noc, Dst& dst, uint32_t input, uint32_t page_id, uint32_t dst_offset) {
     if constexpr (Index < N_INPUTS) {
         if (input == Index) {
-            constexpr auto args = std::get<Index>(source_args);
-            const uint32_t page_size = get_common_arg_val<uint32_t>(page_rt + Index);
-            const auto accessor = TensorAccessor(args, get_common_arg_val<uint32_t>(base_rt + Index), page_size);
-            noc.async_read(accessor, dst_cb, page_size, {.page_id = page_id}, {.offset_bytes = dst_offset});
+            const auto accessor = TensorAccessor(std::get<Index>(tensor::inputs));
+            noc.async_read(
+                accessor, dst, accessor.get_aligned_page_size(), {.page_id = page_id}, {.offset_bytes = dst_offset});
         } else {
-            read_source_page<Index + 1>(noc, dst_cb, input, page_id, dst_offset);
+            read_source_page<Index + 1>(noc, dst, input, page_id, dst_offset);
         }
     }
 }
 
 void kernel_main() {
-    uint32_t num_pages = get_arg_val<uint32_t>(0);
-    uint32_t src_page = get_arg_val<uint32_t>(1);
+    uint32_t num_pages = get_arg(args::num_pages);
+    uint32_t src_page = get_arg(args::start_id);
+    const auto stick_bytes = get_arg(args::stick_bytes);
+    const auto page_bytes = get_arg(args::page_bytes);
 
     Noc noc;
-    CircularBuffer out_cb(cb_out);
-    CircularBuffer scratch_cb(cb_scratch);
-
-    // Private staging: only this RISC touches it, so there is nothing to reserve or push.
-    const uint32_t scratch_addr = scratch_cb.get_write_ptr();
+    DataflowBuffer out_cb(dfb::out);
+    Scratchpad<uint8_t> scratch(scratch::scratch);
+    const auto scratch_addr = static_cast<uint32_t>(local_mem::detail::AddressAccess::address(scratch.local_mem()));
 
     while (num_pages > 0) {
         const uint32_t batch = num_pages < BATCH ? num_pages : BATCH;
@@ -66,8 +62,8 @@ void kernel_main() {
             uint32_t dst_offset = 0;
 
             for (uint32_t input = 0; input < N_INPUTS; ++input) {
-                const uint32_t stick_size = get_common_arg_val<uint32_t>(stick_rt + input);
-                const uint32_t page_size = get_common_arg_val<uint32_t>(page_rt + input);
+                const uint32_t stick_size = stick_bytes[input];
+                const uint32_t page_size = page_bytes[input];
 
                 const uint32_t out_cb_offset = page * OUT_PAGE_SIZE + dst_offset;
                 if (stick_size == page_size && (out_cb_offset % SRC_NOC_ALIGNMENT) == 0) {
@@ -76,8 +72,9 @@ void kernel_main() {
                     continue;
                 }
 
-                read_source_page<0>(noc, scratch_cb, input, src_page + page, 0);
+                read_source_page<0>(noc, scratch, input, src_page + page, 0);
                 noc.async_read_barrier();
+                const auto lock = scratch.scoped_lock(0, stick_size);
                 // A word store needs a word-aligned destination; sticks are a multiple of 2 bytes, not of 4.
                 const bool word_store = (dst_offset & 3U) == 0;
                 if (word_store) {
@@ -109,6 +106,12 @@ void kernel_main() {
         noc.async_read_barrier();
         // Staged-copy drain: RISC stores can retire after push_back, so the consumer could read the page before
         // they land. Reading the last stored address back blocks until they have reached L1.
+        // On Quasar the stores go through the uncached alias, which still needs a fence to order them before the push.
+#if defined(ARCH_QUASAR)
+        if (drain_addr != 0) {
+            __asm__ __volatile__("fence" ::: "memory");
+        }
+#else
         if (drain_addr != 0) {
             if (drain_wide) {
                 (void)ckernel::load_blocking(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(drain_addr));
@@ -116,6 +119,7 @@ void kernel_main() {
                 (void)ckernel::load_blocking(reinterpret_cast<volatile tt_l1_ptr uint16_t*>(drain_addr));
             }
         }
+#endif
         out_cb.push_back(batch);
         src_page += batch;
         num_pages -= batch;

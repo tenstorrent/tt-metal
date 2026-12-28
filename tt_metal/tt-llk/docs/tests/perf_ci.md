@@ -139,7 +139,7 @@ Stage 2 runs inside each measuring leg, after the leg has uploaded its stage-1 d
 3. measures the regressed tests at every code position on the head, then on the base,
 4. writes `stage2.json` with the outcome of each regression.
 
-It stops measuring 5 minutes before the leg timeout. Whatever it did not measure is `unmeasured`. If the base pins a different SFPI version than the head, stage 2 does not run in that leg, and the gate counts the leg as missing.
+It stops measuring 5 minutes before the leg timeout. Whatever it did not measure is `unmeasured`. If the base pins a different SFPI version than the head, each side builds with the version it pins: the base's is installed into the base tree first, and the leg counts as missing if that install fails.
 
 The gate job (`llk-perf-gate-impl.yaml`) then collects the stage-2 results of every leg (`placement_check.py gate`). When stage 1 found regressions, stage 2 decides the verdict, and it blocks if:
 - an outcome is `regression`, `review` or `unmeasured`,
@@ -216,6 +216,6 @@ The `llk-perf-accept-regression` label lets one PR merge with an LLK perf regres
 
 Anyone with triage access can add the label, but the gates check who added it. If the check fails, the gate treats the regression as usual, and the job log gives the reason. `.github/scripts/llk-perf-regression-accepted.sh` does the check. It reads the approvers file from main, so a PR cannot add its own approver.
 
-The label applies only to the code it was given for. When the PR gets a new push, `llk-perf-accept-regression-reset.yaml` removes the label and comments on the PR. After you add the label, re-run the PR gate workflow; do not push to get a new run.
+The label applies only to the code it was given for: the gates accept it only if it was added after the head commit was pushed. After a new push, add it again. After you add the label, re-run the PR gate workflow; do not push to get a new run.
 
 The merge gate run of the PR uploads its measurement as the merge baseline, so the PRs after it compare against the slower numbers.

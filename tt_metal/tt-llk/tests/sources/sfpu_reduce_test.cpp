@@ -66,10 +66,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
             formats.unpack_B_src,
             formats.unpack_A_dst,
             formats.unpack_B_dst,
-            FACE_R_DIM,
-            FACE_R_DIM,
-            num_faces /*num_faces_A*/,
-            num_faces /*num_faces_B*/);
+            ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces),
+            ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces));
         _llk_unpack_A_init_<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, unpack_to_dest>(
             0 /*transpose_of_faces*/, 0 /*within_face_16x16_transpose*/, ckernel::DEFAULT_TENSOR_SHAPE, formats.unpack_A_src, formats.unpack_A_dst);
         PROFILER_SYNC();
@@ -147,7 +145,7 @@ inline void sfpu_reduce_call(const std::uint32_t dst_index, const std::uint32_t 
     }
 }
 
-// The SFPU work on one Dest block, shared by L1_TO_L1 and MATH_ISOLATE. A column reduce runs once
+// The SFPU work on one Dest block, shared by L1_TO_L1 and MATH_ISOLATE. A column or scalar reduce runs once
 // per tile on that tile's Dest index. A row reduce needs the whole block in Dest (one block) and
 // reduces it in one call. MATH_ISOLATE clears one mock SrcA valid per tile to pace against the
 // unpack mock.
@@ -158,8 +156,8 @@ inline void sfpu_reduce_block(const std::uint32_t num_tiles_in_block)
     {
         LLK_ASSERT(
             (tile < get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()), "Block tile index exceeds maximum destination tiles");
-        const bool reduces = (REDUCE_DIM == ReduceDim::REDUCE_COL) || (tile == 0);
-        if constexpr (REDUCE_DIM == ReduceDim::REDUCE_COL)
+        const bool reduces = (REDUCE_DIM == ReduceDim::REDUCE_COL) || (REDUCE_DIM == ReduceDim::REDUCE_SCALAR) || (tile == 0);
+        if constexpr (REDUCE_DIM == ReduceDim::REDUCE_COL || REDUCE_DIM == ReduceDim::REDUCE_SCALAR)
         {
             sfpu_reduce_call<MathFormat, PackFormat>(tile, 1 /*block_ct_dim*/, 1 /*block_rt_dim*/);
         }
@@ -195,7 +193,8 @@ void run_l1_to_l1_math([[maybe_unused]] const Params& params, const Formats& for
     const std::uint32_t NUM_TILES_IN_BLOCK = params.NUM_TILES_IN_BLOCK;
 #endif
     // Row reduction requires all tiles in destination at once
-    LLK_ASSERT(REDUCE_DIM == ReduceDim::REDUCE_COL || NUM_BLOCKS == 1, "Row reduction requires all tiles in one block");
+    LLK_ASSERT(
+        REDUCE_DIM == ReduceDim::REDUCE_COL || REDUCE_DIM == ReduceDim::REDUCE_SCALAR || NUM_BLOCKS == 1, "Row reduction requires all tiles in one block");
 
     for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
     {

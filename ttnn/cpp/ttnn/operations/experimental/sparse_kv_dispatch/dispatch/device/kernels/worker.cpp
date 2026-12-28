@@ -22,11 +22,10 @@
 #include "api/dataflow/dataflow_api.h"
 #include "ttnn/cpp/ttnn/kernel_lib/l1_helpers.hpp"
 #include "api/debug/assert.h"
-#include "dispatch_active.hpp"
 #include "dispatch_common.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/local_semaphore.hpp"
 #include "worker_origin.hpp"
-#include "ttnn/cpp/ttnn/operations/experimental/sparse_kv_dispatch/common/kernels/sparse_kv_plan_constants.hpp"
+#include "ttnn/operations/experimental/sparse_kv_dispatch/common/kernels/sparse_kv_plan_constants.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -48,6 +47,7 @@ FORCE_INLINE void clear_sequence_stamps(uint32_t slot_l1, uint32_t row_data_offs
 constexpr auto coordinate_args_base = get_named_compile_time_arg_val("coordinate_args_base");
 constexpr auto core_count = get_named_compile_time_arg_val("core_count");
 constexpr auto has_batch_index = get_named_compile_time_arg_val("has_batch_index");
+constexpr bool dual_source = get_named_compile_time_arg_val("has_workspace");
 constexpr auto inbox_cb = get_named_compile_time_arg_val("inbox_cb");
 constexpr auto inbox_slot_bytes = get_named_compile_time_arg_val("inbox_slot_bytes");
 constexpr auto link_count = get_named_compile_time_arg_val("link_count");
@@ -86,13 +86,6 @@ constexpr uint32_t cb_pool = get_named_compile_time_arg_val("cb_pool");
 constexpr uint32_t idle_flush =
     get_named_compile_time_arg_val("idle_flush");  // idle spins before partial slots are published
 constexpr uint32_t class_parity = get_named_compile_time_arg_val("class_parity");  // the class parity this RISC serves
-// The call does nothing for chunks starting before this row (0: always runs).
-constexpr uint32_t active_from = get_named_compile_time_arg_val("active_from");
-constexpr uint32_t chunk_start_cb = get_named_compile_time_arg_val("chunk_start_cb");
-// Land each row where a gather of the whole prefix puts it, instead of at its compact page, so readers keep the natural
-// indices (and remap them block-cyclically, as sparse_sdpa does), with no rank table. That layout is
-// owner-major: owner o's local rows at o * (output_rows / chip_count), in its local order.
-constexpr bool natural_landing = get_named_compile_time_arg_val("natural_landing") != 0;
 constexpr uint32_t worker_go_semaphore =
     get_named_compile_time_arg_val("worker_go_semaphore");  // BRISC releases NCRISC after the chip barrier
 constexpr auto output_args = TensorAccessorArgs<0>();
@@ -100,7 +93,9 @@ constexpr auto output_args = TensorAccessorArgs<0>();
 // bitmap words); a row lands at run_base[owner] + its rank within its owner's run (the plan's compact indices)
 constexpr auto rank_args = TensorAccessorArgs<output_args.next_compile_time_args_offset()>();
 constexpr auto input_args = TensorAccessorArgs<rank_args.next_compile_time_args_offset()>();
-constexpr auto inbox_args = TensorAccessorArgs<input_args.next_compile_time_args_offset()>();
+constexpr auto workspace_args = TensorAccessorArgs<input_args.next_compile_time_args_offset()>();
+constexpr auto inbox_args = TensorAccessorArgs<
+    dual_source ? workspace_args.next_compile_time_args_offset() : input_args.next_compile_time_args_offset()>();
 constexpr auto table_args = TensorAccessorArgs<inbox_args.next_compile_time_args_offset()>();
 constexpr auto batch_args = TensorAccessorArgs<table_args.next_compile_time_args_offset()>();
 constexpr auto rec_args = TensorAccessorArgs<
@@ -200,18 +195,6 @@ struct WorkerBuffers {
     void load_run_bases() const {
         noc_async_read(rank_table.get_noc_addr(0), rank_l1, rank_page_bytes);
         noc_async_read_barrier();
-    }
-    // The output page of owner `owner`'s local row `local`: where a gather of the whole prefix puts it
-    // (natural_landing), else its compact page, from its block's rank page at `rank_page` (in L1).
-    uint32_t landing_page(uint32_t owner, uint32_t local, uint32_t rank_page) const {
-        if constexpr (natural_landing) {
-            return owner * (output_rows / chip_count) + local;
-        } else {
-            const auto* rp = addr_to_l1_ptr(rank_page);
-            const uint32_t r = local % stripe;
-            const uint32_t w = r / 32;
-            return run_bases[owner] + rp[w] + __builtin_popcount(rp[stripe / 32 + w] & ((1u << (r % 32)) - 1u));
-        }
     }
 
     // publish n slots of producer p, class c to TX at (x, y): its slot word, class word, then the total
@@ -381,8 +364,8 @@ struct ForwardedPackets {
             // the rank pages of the rows this chip needs: issued now, waited for after the onward copies (below), so
             // the DRAM round trip overlaps them
             // (one read a block: a slot's rows mostly come from a few blocks; landing_pages[i]: row i's page in the CB)
-            uint32_t landing_pages[rows_per_packet] = {};
-            if constexpr (!natural_landing) {  // (natural_landing: rows land where the gather puts them, no rank pages)
+            uint32_t landing_pages[rows_per_packet];
+            {
                 uint32_t last_blk = ~0u;
                 uint32_t pages = 0;
                 for (uint32_t i = 0; i < n; ++i) {
@@ -427,11 +410,10 @@ struct ForwardedPackets {
             for (uint32_t i = 0; i < n; ++i) {
                 if (e_m[i] & buffers.local_chip_mask) {
                     const uint32_t g = entry_row(e_w0[i]);
-                    const uint32_t blk = g / stripe;
-                    const uint32_t page = buffers.landing_page(
-                        blk % chip_count,
-                        (blk / chip_count) * stripe + g % stripe,
-                        buffers.rank_l1 + landing_pages[i] * rank_page_bytes);
+                    const auto* rp = addr_to_l1_ptr(buffers.rank_l1 + landing_pages[i] * rank_page_bytes);
+                    const uint32_t w = (g % stripe) / 32;
+                    const uint32_t rank = rp[w] + __builtin_popcount(rp[stripe / 32 + w] & ((1u << (g % 32)) - 1u));
+                    const uint32_t page = buffers.run_bases[(g / stripe) % chip_count] + rank;
                     if (page < output_rows) {
                         noc_async_write(
                             slot_l1 + row_data_offset + i * row_bytes, buffers.output.get_noc_addr(page), row_bytes);
@@ -514,6 +496,19 @@ struct OriginRows {
         reinterpret_cast<volatile tt_l1_ptr OriginRoutingParameters*>(origin_base);
     decltype(TensorAccessor(input_args, 0u, 0u)) input{
         input_args, get_common_arg_val<uint32_t>(DispatchRuntimeArgs::input), row_bytes};
+    // Record and replay virtual rows. Resolve the physical source only at the read,
+    // so local copies and remote packets use the same split on every layer.
+    uint64_t source_address(uint32_t local) const {
+        if constexpr (dual_source) {
+            constexpr uint32_t split = pages_per_slot;
+            if (local >= split) {
+                auto workspace = TensorAccessor(
+                    workspace_args, get_common_arg_val<uint32_t>(DispatchRuntimeArgs::workspace), row_bytes);
+                return workspace.get_noc_addr(local - split);
+            }
+        }
+        return input.get_noc_addr(slot_base + local);
+    }
     uint32_t slot_base = 0;
     uint32_t local_owner = 0;  // (this chip's owner index: from the params)
     uint32_t published_slots[kPortCount]{};
@@ -548,8 +543,7 @@ struct OriginRows {
         auto* de = addr_to_l1_ptr(dst + kSlotHeaderBytes);
         de[2 * open_slot_rows[q]] = e1;
         de[2 * open_slot_rows[q] + 1] = e2;
-        noc_async_read(
-            input.get_noc_addr(slot_base + local), dst + row_data_offset + open_slot_rows[q] * row_bytes, row_bytes);
+        noc_async_read(source_address(local), dst + row_data_offset + open_slot_rows[q] * row_bytes, row_bytes);
         if (++open_slot_rows[q] == rows_per_packet) {
             noc_async_read_barrier();
             publish_open_slot(q);
@@ -567,9 +561,9 @@ struct OriginRows {
         uint32_t last_lb = ~0u;
         uint32_t pages = 0;
         for (uint32_t i = 0; i < copies; ++i) {
-            noc_async_read(input.get_noc_addr(slot_base + copy_rows[i]), row_buffer_address + i * row_bytes, row_bytes);
+            noc_async_read(source_address(copy_rows[i]), row_buffer_address + i * row_bytes, row_bytes);
             // (local row lb * stripe + r is global row (local_owner + lb * N) * stripe + r; one rank page read a block)
-            if (!natural_landing && copy_rows[i] / stripe != last_lb) {
+            if (copy_rows[i] / stripe != last_lb) {
                 last_lb = copy_rows[i] / stripe;
                 ++pages;
                 noc_async_read(
@@ -581,8 +575,11 @@ struct OriginRows {
         }
         noc_async_read_barrier();
         for (uint32_t i = 0; i < copies; ++i) {
-            const uint32_t page =
-                buffers.landing_page(local_owner, copy_rows[i], buffers.rank_l1 + c_pg[i] * rank_page_bytes);
+            const auto* rp = addr_to_l1_ptr(buffers.rank_l1 + c_pg[i] * rank_page_bytes);
+            const uint32_t r = copy_rows[i] % stripe;
+            const uint32_t w = r / 32;
+            const uint32_t page = buffers.run_bases[local_owner] + rp[w] +
+                                  __builtin_popcount(rp[stripe / 32 + w] & ((1u << (r % 32)) - 1u));
             if (page < output_rows) {  // (a buffer too small for the plan loses rows, never writes past itself)
                 noc_async_write(row_buffer_address + i * row_bytes, buffers.output.get_noc_addr(page), row_bytes);
             }
@@ -1192,19 +1189,9 @@ struct OriginRows {
 };
 
 void kernel_main() {
-    if (dispatch_inactive<active_from, chunk_start_cb>(class_parity)) {
-        if constexpr (class_parity == 0) {  // the TRISCs' release, only to return
-            reinterpret_cast<volatile tt_l1_ptr WorkerControl*>(get_write_ptr(cb_ctrl))->inactive = 1;
-            cb_reserve_back(worker_plan_cb, 1);
-            cb_push_back(worker_plan_cb, 1);
-        }
-        return;
-    }
     initialize_worker();
     WorkerBuffers buffers;
-    if constexpr (!natural_landing) {  // (the compact pages' run bases)
-        buffers.load_run_bases();
-    }
+    buffers.load_run_bases();
     ForwardedPackets forwarded{buffers};
     forwarded.load_sender_coordinates();
     OriginRows origin{buffers};

@@ -66,9 +66,7 @@ inline void topk_xl_split_perf_unpack_mock(std::uint32_t elements)
             _perf_unpack_stream_set_valid<true, true, PERF_RUN_TYPE>(1);
             return;
         }
-        (void)mailbox_read(ThreadId::MathThreadId);
-        wait_for_dest_available();
-        t6_semaphore_post<p_stall::UNPACK0>(semaphore::UNPACK_TO_DEST);
+        _perf_unpack_to_dest_handshakes();
         if (elements < ELEMENTS_PER_TILE)
         {
             _perf_unpack_stream_set_valid<true, true, PERF_RUN_TYPE>(1);
@@ -93,7 +91,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
     {
         START_PERF_MEASURE("INIT")
-        _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(src_format, src_format, dst_format, dst_format, FACE_R_DIM, FACE_R_DIM, TILE_NUM_FACES, TILE_NUM_FACES);
+        _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
+            src_format, src_format, dst_format, dst_format, ckernel::DEFAULT_TENSOR_SHAPE, ckernel::DEFAULT_TENSOR_SHAPE);
         ckernel::_llk_unpack_topk_xl_copy_init_(src_format, dst_format);
         PROFILER_SYNC();
     }

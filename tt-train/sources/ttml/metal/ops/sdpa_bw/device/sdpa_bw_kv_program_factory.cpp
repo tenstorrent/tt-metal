@@ -82,11 +82,11 @@ struct RowSplit {
 };
 
 RowSplit choose_row_split(
-    ttml::metal::AttentionMaskType mask_type, uint32_t St, uint32_t NC, uint32_t num_available_cores) {
-    const uint32_t total_rows = NC * St;
-    const bool balanced = (mask_type == ttml::metal::AttentionMaskType::Causal) && (St % 2 == 0) &&
-                          (total_rows > num_available_cores) && (St > 0);
-    const uint32_t units = balanced ? NC * (St / 2U) : total_rows;
+    ttml::metal::AttentionMaskType mask_type, uint32_t Kt, uint32_t NC, uint32_t num_available_cores) {
+    const uint32_t total_rows = NC * Kt;
+    const bool balanced = (mask_type == ttml::metal::AttentionMaskType::Causal) && (Kt % 2 == 0) &&
+                          (total_rows > num_available_cores) && (Kt > 0);
+    const uint32_t units = balanced ? NC * (Kt / 2U) : total_rows;
     return RowSplit{.balanced = balanced, .num_cores = std::min(num_available_cores, units)};
 }
 
@@ -179,9 +179,10 @@ tt::tt_metal::ProgramDescriptor SDPABackwardKVProgramFactory::create_descriptor(
     // TODO[improvement](vmelnykov): explore splitting work over cores using assumption that attn_mask is
     // causal(triangular).
     const uint32_t St = qS / tt::constants::TILE_HEIGHT;  // num of tiles in seq len dim
+    const uint32_t Kt = kS / tt::constants::TILE_HEIGHT;  // num of tiles in key/value seq len dim (rows of dK/dV)
     const uint32_t NC = kB * kNH;
     const uint32_t total_rows_to_process =
-        NC * St;                    // total rows to process = batch_size * num_heads * num_tiles_in_seq_len
+        NC * Kt;                    // total rows to process = batch_size * kv_heads * num_tiles_in_key_seq_len
     const uint32_t kv_heads = kNH;  // number of heads in Key and Value
     const uint32_t heads_per_group = qNH / kv_heads;  // we read heads_per_group heads from Q for one group of K and V
     const uint32_t qWt = qEmbd / tt::constants::TILE_WIDTH;  // num of tiles in Q/K inner dim
@@ -201,9 +202,11 @@ tt::tt_metal::ProgramDescriptor SDPABackwardKVProgramFactory::create_descriptor(
     // -------------------------------------------------------------------------
     // Balanced Parallelism Decision
     // -------------------------------------------------------------------------
-    const uint32_t pairs_per_seq = St / 2;
+    // The work is K/V rows, so the split walks the key sequence (Kt). Only causal work goes out as balanced pairs,
+    // and causal needs Kt == St.
+    const uint32_t pairs_per_seq = Kt / 2;
     const uint32_t total_pairs = NC * pairs_per_seq;
-    const RowSplit row_split = choose_row_split(args.mask_type, St, NC, num_available_cores);
+    const RowSplit row_split = choose_row_split(args.mask_type, Kt, NC, num_available_cores);
     const bool use_balanced_parallelism = row_split.balanced;
 
     uint32_t num_cores = 0;
@@ -388,6 +391,7 @@ tt::tt_metal::ProgramDescriptor SDPABackwardKVProgramFactory::create_descriptor(
         St,               // 3: sequence length in tiles
         qNH,              // 4: number of query heads
         heads_per_group,  // 5: heads per group
+        Kt,               // 6: key/value sequence length in tiles
     };
     tt::tt_metal::TensorAccessorArgs(grad_output_buffer).append_to(reader_compile_args);
     tt::tt_metal::TensorAccessorArgs(query_buffer).append_to(reader_compile_args);
@@ -405,7 +409,7 @@ tt::tt_metal::ProgramDescriptor SDPABackwardKVProgramFactory::create_descriptor(
     std::vector<uint32_t> writer_compile_args = {
         kWt,             // 0: key width in tiles (grad_K)
         vWt,             // 1: value width in tiles (grad_V)
-        St,              // 2: sequence length in tiles
+        Kt,              // 2: key/value sequence length in tiles (the rows this op writes)
         qNH,             // 3: number of query heads
         heads_per_group  // 4: heads per group
     };
@@ -583,14 +587,12 @@ void SDPABackwardKVProgramFactory::override_runtime_arguments(
     const auto* grad_key_buffer = get_buffer_or_null(grad_key);
     const auto* grad_value_buffer = get_buffer_or_null(grad_value);
 
-    // The work is K/V rows, as in create_descriptor(): one per K/V head and tile row of the sequence. Grouped-query
-    // attention has fewer of them than query rows.
-    const auto [qB, qNH, qS, qEmbd] = tensor_args.query.padded_shape().to_array_4D();
+    // The work is K/V rows, as in create_descriptor(): one per K/V head and tile row of the key/value sequence.
     const auto [kB, kNH, kS, kEmbd] = tensor_args.key.padded_shape().to_array_4D();
     const auto grid = tensor_args.query.device()->compute_with_storage_grid_size();
     const RowSplit row_split = choose_row_split(
         operation_attributes.mask_type,
-        qS / tt::constants::TILE_HEIGHT,
+        kS / tt::constants::TILE_HEIGHT,
         kB * kNH,
         static_cast<uint32_t>(grid.x * grid.y));
 

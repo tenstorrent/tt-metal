@@ -134,7 +134,7 @@ public:
     IpVariant get_quasar_ip_variant() const;
 
     uint32_t get_harvesting_mask(ChipId chip) const {
-        return this->driver_->get_soc_descriptor(chip).harvesting_masks.tensix_harvesting_mask;
+        return this->driver_->get_soc_descriptor(chip).get_harvesting_masks().tensix_harvesting_mask;
     }
 
     uint16_t get_bus_id(ChipId chip) const;
@@ -385,9 +385,6 @@ public:
     /// Returns true if the devices run metal's fast-dispatch kernels and command queues: silicon, the simulator,
     /// and emulated chips opened in fast dispatch. Decided once, when the cluster is created.
     bool runs_dispatch_firmware() const;
-
-    void register_sim_fabric_endpoint_direction(
-        ChipId chip_id, tt_fabric::chan_id_t eth_chan_id, tt_fabric::eth_chan_directions direction) const;
 
     bool is_base_routing_fw_enabled() const;
 

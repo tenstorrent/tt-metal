@@ -12,6 +12,7 @@ from ..layers.feedforward import ParallelFeedForward
 from ..layers.linear import ColParallelLinear, prepare_chunked_linear_output
 from ..layers.module import Module
 from ..layers.normalization import DistributedLayerNorm
+from ..parallel.manager import CCLOp
 from ..utils.substate import rename_substate
 from ..utils.tensor import as_bf16
 from .attention_opt import Attention
@@ -327,7 +328,7 @@ class TransformerBlock(Module):
             0,
         )
 
-        is_ring = self.ccl_manager.topology == ttnn.Topology.Ring
+        is_ring = self.ccl_manager.get_topology(tp_axis, CCLOp.REDUCE_SCATTER) == ttnn.Topology.Ring
 
         # NOTE: workaround - addcmul is less accurate with fp32 gate input
         spatial_gate_attn = as_bf16(spatial_gate_attn)

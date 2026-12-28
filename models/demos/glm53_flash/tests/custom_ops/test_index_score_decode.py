@@ -255,7 +255,7 @@ def test_index_score_decode_prefill_rows_vs_shared_op(mesh_device):
         w_t,
         chunk_start_idx=query_start,
         key_compression_ratio=P,
-        program_config=ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=32, head_group_size=0),
+        program_config=ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=32),
         cache_batch_idx=slot,
         kv_len=W,
         seq_shard_axes=[0],

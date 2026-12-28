@@ -141,7 +141,7 @@ CoreCoord virtual_noc_coordinate(
     if (cluster.arch() == tt::ARCH::BLACKHOLE) {
         return coord;
     }
-    auto grid_size = cluster.get_soc_desc(device_id).grid_size;
+    auto grid_size = cluster.get_soc_desc(device_id).get_grid_size();
     if (coord.x >= grid_size.x || coord.y >= grid_size.y) {
         // Coordinate already in virtual space: NOC0 and NOC1 are the same
         return coord;
@@ -1008,7 +1008,7 @@ void WatcherDeviceReader::Core::DumpAssertStatus() const {
             assert_status.line_num());
     }
     if (tolerant_record) {
-        // The firmware claims the record (claim == 0xDEADBEEF) before filling it, so a tripped record
+        // The firmware claims the record (claim == DEBUG_ASSERT_CLAIMED) before filling it, so a tripped record
         // without the claim was not written by assert_and_hang().
         log_warning(
             tt::LogMetal,
@@ -1051,7 +1051,7 @@ void WatcherDeviceReader::Core::DumpAssertStatus() const {
     DumpWaypoints(true);
     DumpRingBuffer(true);
     LogRunningKernels();
-    if (qsr_s1 && assert_status.claim() != 0xDEADBEEF) {
+    if (qsr_s1 && assert_status.claim() != dev_msgs::DEBUG_ASSERT_CLAIMED) {
         log_warning(
             tt::LogMetal,
             "Watcher assert record on {} noted; continuing to poll (qsr.s1 simulator, partial record)",

@@ -2,17 +2,11 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-import os
-
 import numpy as np
 import pytest
 import torch
 
 import ttnn
-
-pytestmark = pytest.mark.skipif(
-    "TT_METAL_SLOW_DISPATCH_MODE" in os.environ, reason="write_tensor_regions needs fast dispatch"
-)
 
 ROWS, WIDTH = 64, 32
 

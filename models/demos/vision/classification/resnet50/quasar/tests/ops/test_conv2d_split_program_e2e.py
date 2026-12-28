@@ -25,7 +25,6 @@ import pytest
 import torch
 
 import ttnn
-from models.common.utility_functions import is_wormhole_b0
 from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 
 PCC = 0.99
@@ -47,20 +46,6 @@ def _run(
 ):
     device = mesh_device
     torch.manual_seed(0)
-
-    # WH split-path hang guard (centralized for every _run caller: e2e_pure, e2e_bias_relu, e2e_shapes, and the
-    # gap tests). On WH the split path's Program A (conv_tilize_only) drives the regular datacopy tilize_block,
-    # whose MATH<->PACK DEST-sync deadlocks on the 4x4 stem-like geometry -- MATH frozen in
-    # _llk_math_dest_section_done_, PACK in the pack MOP, drain_out waiting (watcher CWFW/UPTD/MWDD/K).
-    # Confirmed genuine with TT_METAL_LLK_ASSERTS=1 (no assert fires). It's a WH LLK/HW tilize stall
-    # (transpose_wh_rm first-tilize family), NOT the WH model path -- Quasar takes the ARCH_QUASAR tilize
-    # branch these tests validate. Imperative xfail so the WH sweep never runs the deadlock. Scoped to 4x4
-    # (every confirmed hang); 3x3 split cases (deep_k) are left to run -- widen this if they hang too.
-    if is_wormhole_b0() and use_split and tuple(kernel_size) == (4, 4):
-        pytest.xfail(
-            "WH split-path Program A (conv_tilize_only) regular tilize_block MATH<->PACK DEST-sync deadlock on "
-            "the 4x4 stem-like geometry (LLK/HW, confirmed with llk asserts on). Not the WH model path. (#69465)"
-        )
 
     batch_size = 1
     # stride 1: out = in + 2*pad - kernel + 1  ->  in = out + kernel - 1 - 2*pad
