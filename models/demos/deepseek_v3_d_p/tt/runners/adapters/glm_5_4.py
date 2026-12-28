@@ -119,6 +119,7 @@ class GLM54Adapter(GLM53Adapter):
         config.loop_last_layer = config.loop_first_layer + text["loop_layers"] - 1
         config.loop_count = text["loop_cycles"]
         config.loop_window_size = text["loop_swa_window"]
+        config.mrope_section = tuple(text["rope_parameters"]["mrope_section"])
         config.indexer_types = list(text["indexer_types"])
         config.quantization_config = self._checkpoint.quantization_config
         return config

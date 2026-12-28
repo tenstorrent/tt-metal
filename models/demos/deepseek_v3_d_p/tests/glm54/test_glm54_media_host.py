@@ -122,6 +122,7 @@ def _runtime(reader=True, **config):
         **{"is_first_rank": True, "use_trace": False, "mtp_levels": 0, "chunk_size": 64, "sp_factor": 2, **config}
     )
     runtime.media_embedding_reader = Mock() if reader else None
+    runtime._media_tables = None
     runtime.model = Mock(receives_loop_handoff=False, sends_loop_handoff=False, media_refs_hook=None)
     return runtime
 
