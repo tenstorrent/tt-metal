@@ -168,6 +168,12 @@ def run(args):
             prompt_manifest_sha256=hashlib.sha256((HERE / "gpqa_ids.json").read_bytes()).hexdigest(),
             prompt_hashes=[hashlib.sha256(t["prompt"].encode()).hexdigest() for t in tasks],
         )
+    worker_seed = TASKS["seed"]
+    if os.environ.get("CASCADE_TAU_REPLICATE") == "1":
+        if args.suite != "tau" or len(tasks) != 20:
+            raise ValueError("The independent replication requires the full 20-task Tau3 list")
+        worker_seed += len(tasks)
+        config.update(tau_replication=1, worker_seeds=list(range(worker_seed, worker_seed + len(tasks))))
     if args.suite == "tau":
         config.update(
             user_temperature=1.0,
@@ -215,7 +221,7 @@ def run(args):
                     answer = ask(endpoint, args.model, job["prompt"], MAX_TOKENS)
                     result["pass"] = grade(answer, job["answer"])
                 else:
-                    result["pass"] = trial(dict(job, model=args.model, url=endpoint, seed=TASKS["seed"] + i), dest)
+                    result["pass"] = trial(dict(job, model=args.model, url=endpoint, seed=worker_seed + i), dest)
             except Exception:
                 result.update(error=traceback.format_exc())
             result["elapsed"] = time.monotonic() - then
