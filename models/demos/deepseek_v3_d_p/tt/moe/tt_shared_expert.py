@@ -390,6 +390,7 @@ class TtSharedExpert(LightweightModule):
         self.activations_dtype = activations_dtype
         self.weights_dtype = weights_dtype
         self.compute_kernel_config = compute_kernel_config
+        self._gate_up_proj = None  # forward_partial's joined weights, made on its first call
         self.subdevice_id = subdevice_id
         self.subdevice_cores = subdevice_cores
         self.weight_cache_path = weight_cache_path
@@ -645,7 +646,70 @@ class TtSharedExpert(LightweightModule):
         )
         ttnn.deallocate(activated)
 
-        # 4) Reduce-scatter across the TP axis when TP > 1.
+        output = self.reduce_scatter(output_full)
+        if DEBUG_LOGGING_ENABLED:
+            logger.debug(f"After shared_expert_ffn: {output.shape}")
+
+        return output
+
+    def forward_partial(self, x: ttnn.Tensor, memory_config: ttnn.MemoryConfig) -> ttnn.Tensor:
+        """This chip's part of the output at full emb_dim, before reduce_scatter(), in x's dtype.
+
+        Over many TP chips the gate and up matmuls are a wide read of x for a few tiles of output, so they are
+        bound by reading x. Here every core reads its own rows of x, once for both: the two weights are joined
+        along N and broadcast. Plain SiLU gating only.
+        """
+        assert self.activation == ACTIVATION_SILU, f"forward_partial does not support {self.activation}"
+        if self._gate_up_proj is None:
+            self._gate_up_proj = ttnn.concat([self.gate_proj, self.up_proj], dim=-1)
+        grid = self.mesh_device.compute_with_storage_grid_size()
+        m_tiles = x.shape[0] * x.padded_shape[-2] // ttnn.TILE_SIZE
+        k_tiles, n_tiles = (d // ttnn.TILE_SIZE for d in tuple(self._gate_up_proj.padded_shape)[-2:])
+        per_core_M = math.ceil(m_tiles / (grid.x * grid.y))
+        subblock_h, subblock_w = _out_subblock(per_core_M, n_tiles, deep_k=False)
+        gate_up = ttnn.matmul(
+            x,
+            self._gate_up_proj,
+            program_config=ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+                compute_with_storage_grid_size=grid,
+                in0_block_w=_in0_block_w(k_tiles),
+                out_subblock_h=subblock_h,
+                out_subblock_w=subblock_w,
+                per_core_M=per_core_M,
+                per_core_N=n_tiles,
+                fuse_batch=True,
+                fused_activation=None,
+                mcast_in0=False,
+            ),
+            compute_kernel_config=self.compute_kernel_config,
+            memory_config=ttnn.L1_MEMORY_CONFIG,
+        )
+        gate_out, up_out = ttnn.split(gate_up, gate_up.shape[-1] // 2, dim=-1, memory_config=ttnn.L1_MEMORY_CONFIG)
+        ttnn.deallocate(gate_up)
+        activated = ttnn.multiply(
+            gate_out,
+            up_out,
+            input_tensor_a_activations=[ttnn.UnaryWithParam(ttnn.UnaryOpType.SILU)],
+            memory_config=ttnn.L1_MEMORY_CONFIG,
+        )
+        ttnn.deallocate(gate_out)
+        ttnn.deallocate(up_out)
+        down_k_tiles, down_n_tiles = (d // ttnn.TILE_SIZE for d in tuple(self.down_proj.padded_shape)[-2:])
+        _, _, down_program_config = get_program_configs(
+            grid, m_tiles, k_tiles, n_tiles // 2, down_k_tiles, down_n_tiles
+        )
+        output = ttnn.matmul(
+            activated,
+            self.down_proj,
+            program_config=down_program_config,
+            compute_kernel_config=self.compute_kernel_config,
+            memory_config=memory_config,
+        )
+        ttnn.deallocate(activated)
+        return output
+
+    def reduce_scatter(self, output_full: ttnn.Tensor) -> ttnn.Tensor:
+        """Sum the chips' parts over the TP axis; each chip keeps its emb_dim / num_devices."""
         if self.mesh_device.shape[self.tp_axis] > 1:
             # This reduce_scatter runs overlapped with the MoE dispatch op (on a separate
             # sub-device, overlap_shared_expert_with_dispatch). The op is async: its kernels keep
@@ -683,7 +747,4 @@ class TtSharedExpert(LightweightModule):
             self.tt_ccl.set_shared_rs_input_keepalive(output_full)
         else:
             output = output_full
-        if DEBUG_LOGGING_ENABLED:
-            logger.debug(f"After shared_expert_ffn: {output.shape}")
-
         return output

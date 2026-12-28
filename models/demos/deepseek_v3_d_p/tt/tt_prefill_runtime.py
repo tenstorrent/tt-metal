@@ -378,7 +378,10 @@ class TtPrefillRuntime:
         # that builds it rather than through ttnn's default all-rank gather, which deadlocks when ranks miss different
         # tensors (see utils/weight_cache_dump.py). Every rank owns a whole host-local mesh here.
         multi_rank = not (self.config.is_first_rank and self.config.is_last_rank)
-        with per_rank_cache_dumps(enabled=multi_rank):
+        # Without the full source weights, tensors that have a cache file are built from uninitialized placeholders.
+        # A cache file that fails to load (a hung device is enough) must then raise, not be rewritten from one.
+        full_weights = bool(state_dict) and not rebuilding_cache
+        with ttnn.as_tensor_cache_repair(full_weights), per_rank_cache_dumps(enabled=multi_rank):
             self._build_model_layers(model_cfg, state_dict)
         self.model_built = True
         if rebuilding_cache:

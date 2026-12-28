@@ -40,6 +40,8 @@ from models.demos.deepseek_v3_d_p.tt.moe.tt_reduce import TtReduceModule
 from models.demos.deepseek_v3_d_p.tt.moe.tt_routed_expert import DEFAULT_ROUTED_EXPERT_WEIGHTS_DTYPE, TtRoutedExpert
 from models.demos.deepseek_v3_d_p.tt.moe.tt_shared_expert import ACTIVATION_SILU, TtSharedExpert
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import get_tt_ccl
+from models.demos.gemma4.custom_ops.local_routed_gather import LocalRoutedGather
+from models.demos.gemma4.custom_ops.local_routed_untilize import LocalRoutedUntilize
 
 # Four similarly-named dimensions, shown for Kimi-K3, the only variant where all four differ:
 #
@@ -47,6 +49,10 @@ from models.demos.deepseek_v3_d_p.tt.tt_ccl import get_tt_ccl
 #   routed_emb_dim     3584  width the routed experts run at (K3's latent space); defaults to emb_dim.
 #   hidden_dim         3072  per-routed-expert FFN intermediate.
 #   shared_hidden_dim  6144  shared-expert FFN intermediate; defaults to hidden_dim.
+
+# Largest bfloat16 [tokens, emb_dim] tensor _forward_local keeps in L1: 5120 tokens of GLM-5.3 (60 MiB, 0.85 MB a core
+# on Wormhole's 72) still leave room for the ops' own buffers.
+LOCAL_ROUTING_L1_BYTES = 64 << 20
 
 
 class TtMoe(LightweightModule):
@@ -604,6 +610,21 @@ class TtMoe(LightweightModule):
             topology=self.tp_topology,
         )
 
+        # A dispatch group of one chip moves no token between chips: every chip already holds every token its
+        # experts need. Dispatch and combine are then only local copies, which they run on one row of cores, so
+        # the forward gathers and reduces locally over the whole grid instead (see _forward_local).
+        self.local_routing = (
+            mesh_device.shape[self.sp_axis] == 1
+            and not is_blackhole()
+            and not self.use_latent_moe
+            and shared_expert_activation == ACTIVATION_SILU
+            and not self.overlap_shared_expert_with_dispatch
+            and LocalRoutedGather.supports(num_routed_experts, experts_per_chip, num_experts_per_tok, emb_dim)
+            and os.getenv("TT_DS_PREFILL_LOCAL_ROUTING", "1") == "1"
+        )
+        self._local_gathers = {}  # per token count
+        self._local_untilize = LocalRoutedUntilize()
+
         # Load debug flags from environment
         self.debug_token_count = os.getenv("TT_DS_PREFILL_DEBUG_TOKEN_COUNT", "0").lower() in ("1", "true", "yes")
 
@@ -680,6 +701,88 @@ class TtMoe(LightweightModule):
             )
         except Exception as exc:  # diagnostics must never fail a run
             logger.warning(f"[TtMoe] routing dump for layer {self.layer_idx} failed: {exc}")
+
+    def _gather_hidden(self, x: ttnn.Tensor) -> ttnn.Tensor:
+        """All-gather x over the TP axis to the full emb_dim."""
+        if self.mesh_device.shape[self.tp_axis] > 1:
+            x = ttnn.experimental.all_gather_async(
+                x,
+                dim=-1,  # Gather along emb_dim
+                cluster_axis=self.tp_axis,  # Gather across the TP axis
+                multi_device_global_semaphore=self.tt_ccl.get_and_cycle_ag_semaphore_handles(cluster_axis=self.tp_axis),
+                barrier_semaphore=self.tt_ccl.get_and_cycle_barrier_semaphore_handle(cluster_axis=self.tp_axis),
+                num_links=self.tp_num_links,
+                topology=self.tp_topology,
+                num_workers_per_link=8,
+            )
+        return x
+
+    def _forward_local(
+        self, x: ttnn.Tensor, scores: ttnn.Tensor, indices: ttnn.Tensor, residual: Optional[ttnn.Tensor]
+    ) -> ttnn.Tensor:
+        """The MoE after the gate when a dispatch group is one chip (SP = 1): no token leaves its chip.
+
+        1. LocalRoutedGather copies the rows of this chip's (token, pick) pairs into expert regions and records
+           which row each pair went to. A pick of an expert on another chip, or of a padded token, gets no row.
+        2. The routed experts run on the regions, and LocalRoutedUntilize puts their output back as rows.
+        3. post_combine_reduce sums each token's rows straight from there: no combine, no reads for other chips.
+        4. The shared expert's output joins the sum, so one reduce-scatter over TP serves both.
+        """
+        # bfloat8_b from here to the reduce-scatter: the routed experts pack their input to it anyway, and it halves
+        # the DRAM and fabric traffic of everything around them. The residual stream keeps its own dtype.
+        x_bf8 = ttnn.typecast(x, ttnn.bfloat8_b)
+        x = self._gather_hidden(x_bf8)
+        ttnn.deallocate(x_bf8)
+        num_tokens = x.shape[-2]
+        gather = self._local_gathers.get(num_tokens)
+        if gather is None:
+            gather = self._local_gathers[num_tokens] = LocalRoutedGather(
+                num_tokens,
+                self.num_routed_experts,
+                self.experts_per_chip,
+                self.num_experts_per_tok,
+                self.routed_emb_dim,
+            )
+        expert_ids = self.routed_expert.global_expert_idx_table
+
+        # The full-width rows and the shared expert's output live only between two ops: in L1 while they fit.
+        fits_l1 = num_tokens * self.routed_emb_dim * 2 <= LOCAL_ROUTING_L1_BYTES
+        short_lived = ttnn.L1_MEMORY_CONFIG if fits_l1 else ttnn.DRAM_MEMORY_CONFIG
+        x_rows = ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat16, memory_config=short_lived)
+        scores = ttnn.to_layout(scores, ttnn.TILE_LAYOUT)
+        indices = ttnn.to_layout(indices, ttnn.TILE_LAYOUT)
+        regions, counts, offsets, row_index, weights = gather.op(x_rows, indices, scores, expert_ids)
+        for t in (x_rows, scores, indices):
+            ttnn.deallocate(t)
+
+        expert_outputs = self.routed_expert(regions, counts, offsets)
+        self._local_untilize.op(expert_outputs, counts, offsets, expert_ids, regions)
+        ttnn.deallocate(expert_outputs)
+        routed_output = ttnn.experimental.deepseek_prefill.post_combine_reduce(
+            regions,
+            weights,
+            expert_dim=3,
+            output_memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            combine_row_index=row_index,
+            skip_row=LocalRoutedGather.SKIP_ROW,
+        )
+        for t in (regions, counts, offsets, row_index, weights):
+            ttnn.deallocate(t)
+
+        shared_output = self.shared_expert.forward_partial(x, memory_config=short_lived)
+        ttnn.deallocate(x)
+        output = ttnn.add(
+            ttnn.squeeze(routed_output, dim=0),
+            shared_output,
+            dtype=ttnn.bfloat8_b,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        ttnn.deallocate(routed_output)
+        ttnn.deallocate(shared_output)
+        output = self.shared_expert.reduce_scatter(output)
+        if residual is not None:
+            output = ttnn.add(output, residual, dtype=residual.dtype, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        return output
 
     def forward(
         self,
@@ -766,6 +869,12 @@ class TtMoe(LightweightModule):
         )
         self._dump_routing(indices, scores, actual_start or 0, cache_user_id)
 
+        if self.local_routing and not return_intermediates:
+            ttnn.deallocate(gate_logits)
+            output = self._forward_local(x, scores, indices, residual)
+            ttnn.tracy_message("`TT_SIGNPOST: MoE_END`")
+            return output, None
+
         (
             tt_expert_offsets,
             tt_expert_token_counts,
@@ -815,17 +924,7 @@ class TtMoe(LightweightModule):
         # Input x is sharded: (dispatch_group_size over the SP axis, seq_len_per_chip, emb_dim over the TP axis)
         # Both shared_expert and dispatch need full emb_dim, so all-gather first
         # Only needed if there are multiple devices in the TP axis
-        if self.mesh_device.shape[self.tp_axis] > 1:
-            x = ttnn.experimental.all_gather_async(
-                x,
-                dim=-1,  # Gather along emb_dim
-                cluster_axis=self.tp_axis,  # Gather across the TP axis
-                multi_device_global_semaphore=self.tt_ccl.get_and_cycle_ag_semaphore_handles(cluster_axis=self.tp_axis),
-                barrier_semaphore=self.tt_ccl.get_and_cycle_barrier_semaphore_handle(cluster_axis=self.tp_axis),
-                num_links=self.tp_num_links,
-                topology=self.tp_topology,
-                num_workers_per_link=8,
-            )
+        x = self._gather_hidden(x)
         if DEBUG_LOGGING_ENABLED:
             logger.debug(f"[TtMoe.forward] x (after all_gather) shape: {x.shape}")
 
