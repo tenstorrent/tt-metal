@@ -32,6 +32,7 @@ EPSILON = 1e-5  # Llama RMS norm
 class PolicyHead:
     def __init__(self, mesh, model_path, temperature=TRAIN):
         self.mesh = mesh
+        self.last_check = None
         self.repeat = ttnn.replicate_tensor_to_mesh_mapper(mesh)
         self.join = ttnn.concat_mesh_to_tensor_composer(mesh, 1)
         with safe_open(Path(model_path) / "model.safetensors", framework="pt") as f:
@@ -55,9 +56,13 @@ class PolicyHead:
     def __call__(self, hidden, check=False, stats=False):
         """Sample one token per row of *hidden* (bfloat16 ``[rows, 2048]``, at most 32 rows).
 
-        Returns the tokens and their log probabilities, both ``[rows, 1]``. ``check`` also returns the full
-        float32 logits and asserts the drawn log probability against them; ``stats`` returns instead the mean
-        magnitude of each row's logits, which the trainer compares its own against.
+        Returns the tokens and their log probabilities, both ``[rows, 1]``. The log probability is the token's
+        score under the integer distribution the draw samples (see ``oracle``), which is the behaviour
+        distribution the trainer's importance ratio divides by.
+
+        ``check`` also returns the full float32 logits and audits the draw against that distribution, leaving
+        the two distances it measured in ``last_check``; ``stats`` returns instead the mean magnitude of each
+        row's logits, which the trainer compares its own against.
         """
         n, d = hidden.shape
         assert d == DIM and 0 < n <= ROWS and torch.isfinite(hidden).all()
@@ -69,8 +74,7 @@ class PolicyHead:
         if check:
             full = ttnn.to_torch(scores, mesh_composer=self.join)[:n, :VOCAB].float().contiguous()
             assert full.shape == (n, VOCAB)
-            error = (p.double() - (full.double() / self.sampler.temperature).log_softmax(-1).gather(1, a)).abs()
-            assert error.max().item() < 1e-4
+            self.last_check = self.sampler.audit(full)
             return a, p, full
         if stats:
             # The vocabulary tail is zero-padded, so the mean over 128256 needs no masking.

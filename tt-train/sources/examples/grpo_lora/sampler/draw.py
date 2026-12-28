@@ -8,14 +8,21 @@
 candidate. The shards exchange summaries, and ``finish_rng.cpp`` picks the block and reports the drawn token with
 its log probability. That kernel also owns the random stream: one MT19937 per shard, advanced on device, so a
 draw costs no host transfer.
+
+The draw works in truncated fixed point, so the distribution it samples, and the one the log probability it
+returns is the score of, is the integer distribution ``oracle`` writes out, not an ideal softmax. That integer
+distribution is the behaviour denominator of the trainer's importance ratio. ``audit`` compares a draw against
+it, and reports how far it sits from a softmax.
 """
 
 from pathlib import Path
 
+import numpy as np
 import torch
 import ttnn
 
 from ..trajectory import VOCAB
+from . import oracle
 from .tables import FRACTION, HELDOUT, TRAIN, exp_table
 
 BLOCKS = 251  # 64256 logits per shard, in blocks of 256
@@ -78,7 +85,8 @@ class TokenSampler:
         self.mesh = mesh
         self.repeat = ttnn.replicate_tensor_to_mesh_mapper(mesh)
         self.shard = ttnn.shard_tensor_to_mesh_mapper(mesh, 0)
-        self.tables = {t: self.upload(exp_table(t)) for t in (TRAIN, HELDOUT)}
+        self.host_tables = {t: exp_table(t) for t in (TRAIN, HELDOUT)}
+        self.tables = {t: self.upload(table) for t, table in self.host_tables.items()}
         self.use(temperature)
         self.draws = self.upload(torch.zeros(24, ROWS, dtype=torch.uint32), split=True)
         self.local = self.upload(torch.zeros(BLOCKS, 128, dtype=torch.uint32))
@@ -89,6 +97,7 @@ class TokenSampler:
         self.state = self.upload(state.to(torch.uint32), split=True)
         self.next_draws = self.upload(torch.zeros(24, ROWS, dtype=torch.uint32), split=True)
         self.seeded = False
+        self.used = self.pairs = None
 
     def host(self, t, split):
         return ttnn.from_torch(
@@ -113,7 +122,7 @@ class TokenSampler:
         """Pick each row's block and token, and generate the next iteration's random words."""
         tensors = [summaries, self.draws, self.result, self.state, self.next_draws]
         ttnn.generic_op(tensors, kernel(self.mesh, "finish_rng.cpp", tensors, 32 * 1024, (rows, seed)))
-        self.draws, self.next_draws = self.next_draws, self.draws
+        self.used, self.draws, self.next_draws = self.draws, self.next_draws, self.draws
 
     def __call__(self, logits, rows):
         if not 0 < rows <= ROWS or tuple(logits.shape) != (ROWS, BLOCKS * 256):
@@ -134,8 +143,37 @@ class TokenSampler:
         summaries = ttnn.all_gather(self.local, dim=0, cluster_axis=1, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         assert tuple(summaries.shape) == (2 * BLOCKS, 128)
         self.finish(summaries, rows)
-        pairs = ttnn.to_torch(self.result0).reshape(ROWS, 1, 2)[:rows]
-        actions = pairs[..., 0].long()
+        self.pairs = ttnn.to_torch(self.result0).reshape(ROWS, 1, 2)[:rows].long() & 0xFFFFFFFF
+        actions = self.pairs[..., 0]
         if (actions >= VOCAB).any():
             raise FloatingPointError("Invalid sampled token")
-        return actions, pairs[..., 1].float() * (-1 / (1 << FRACTION))
+        return actions, self.pairs[..., 1].float() * (-1 / (1 << FRACTION))
+
+    def coins(self):
+        """The coins the last draw read: each chip's four block coins, and the finish word's halves, per row."""
+        words = [ttnn.to_torch(t).reshape(-1, ROWS).long() & 0xFFFFFFFF for t in ttnn.get_device_tensors(self.used)]
+        return [w[: oracle.COIN_ROWS] for w in words], words[0][4], words[0][5]
+
+    def audit(self, logits):
+        """Check the last draw against ``oracle``: the token it should have picked, and the score of that token.
+
+        Returns the largest distance from the integer distribution, which should be nothing but the fixed-point
+        rounding, and the largest distance of that distribution from an ideal softmax, which is the truncation
+        ``oracle`` documents. Raises where the device drew a token the integer distribution could not.
+        """
+        blocks, low, high = self.coins()
+        table, bits = self.host_tables[self.temperature], logits.bfloat16().view(torch.int16).numpy()
+        reference = logits.double().div(self.temperature).log_softmax(-1)
+        score = softmax = 0.0
+        for r in range(len(self.pairs)):
+            # The finish word is built in Python: 64 unsigned bits do not fit a signed torch integer.
+            uniform = (int(high[r]) << 32) | int(low[r])
+            want = oracle.draw(bits[r].astype(np.uint16), table, [b[:, r] for b in blocks], uniform)
+            if want is None or want.token != int(self.pairs[r, 0, 0]):
+                raise FloatingPointError(f"Row {r} drew a token the integer distribution did not: {want}")
+            score = max(score, abs(want.nll_q22 - int(self.pairs[r, 0, 1])) / (1 << FRACTION))
+            error = abs(want.exact_nll + float(reference[r, want.token]))
+            if error > want.softmax_tolerance:
+                raise FloatingPointError(f"Row {r} scored {error} nats from the softmax, past {want.mass}")
+            softmax = max(softmax, error)
+        return dict(integer_nats=score, softmax_nats=softmax)

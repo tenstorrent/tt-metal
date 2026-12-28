@@ -56,9 +56,14 @@ actions, logp = head(hidden)        # hidden: bfloat16 [rows, 2048], at most 32 
 It norms the hidden states, projects them through the tied vocabulary matrix held in L1
 (`projection.py`, `proj_*.cpp`), and draws one token per row from the full vocabulary in fixed
 point (`draw.py`, `tables.py`, `blocks_one.cpp`, `finish_rng.cpp`). The random words are generated
-on device, one MT19937 stream per shard, so a draw needs no host transfer. `head(hidden,
-check=True)` also returns the full logits and checks the drawn log probability against a float64
-`log_softmax` of them.
+on device, one MT19937 stream per shard, so a draw needs no host transfer.
+
+The draw is not a softmax: it samples the integer distribution `sampler/oracle.py` writes out, whose
+weights are truncated fixed point, and the log probability it returns is the token's score under that
+distribution. That is the behaviour denominator of the trainer's importance ratio. `head(hidden,
+check=True)` also returns the full logits and audits the draw against the oracle: the token must be the
+one the oracle's coins pick and the score must match its fixed point, while the distance to an ideal
+softmax is reported separately and bounded by the drawn token's integer mass.
 
 ## Tests
 
