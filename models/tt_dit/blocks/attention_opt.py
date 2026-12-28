@@ -15,8 +15,7 @@ from models.common.utility_functions import is_blackhole
 from ..layers.linear import ColParallelLinear
 from ..layers.module import Module, Parameter, UnregisteredModule
 from ..layers.normalization import DistributedRMSNorm
-from ..utils.device_constants import agmm_num_buffers_per_channel
-from ..utils.matmul import get_agmm_matmul_config, get_matmul_config, get_matmul_core_grid
+from ..utils.matmul import get_matmul_config, get_matmul_core_grid
 from ..utils.mochi import get_rot_transformation_mat
 from ..utils.padding import PaddingConfig, pad_weight_tensor
 from ..utils.substate import pop_substate
@@ -434,7 +433,7 @@ class Attention(Module):
             core_grid = self.get_core_grid(M, full_grid)
             # core_grid = _FLUX2_MATMUL_CORE_GRIDS.get((M, K, N)) or ttnn.CoreCoord(full_grid.x, full_grid.y - 1)
             # print(f"Using core grid {core_grid} for matmul config (M, K, N) = ({M}, {K}, {N})", flush=True)
-            matmul_config = get_agmm_matmul_config(
+            matmul_config = get_matmul_config(
                 M, K, N, core_grid, use_heuristic=True, num_k_shards=self.parallel_config.tensor_parallel.factor
             )
 
@@ -458,7 +457,7 @@ class Attention(Module):
                 barrier_semaphore=None,
                 force_transpose=True,
                 num_workers_per_link=full_grid.x // self.ccl_manager.num_links,
-                num_buffers_per_channel=agmm_num_buffers_per_channel(),
+                num_buffers_per_channel=48 if not is_blackhole() else 24,
                 scalar=1.0,
                 addcmul_input_tensor1=addcmul_residual,
                 addcmul_input_tensor2=addcmul_gate,
@@ -526,9 +525,7 @@ class Attention(Module):
 
         Ring callers pass spatial/prompt fractured on TP (fused AG+matmul inside);
         Linear callers must all-gather first. addcmul_*_residual+gate fuse the
-        out projection's residual+gate when both are provided. ``precomputed_qkv_flat`` set: sequence_1's
-        (q, k, v) from a caller that fused the projection into another op, and to_qkv is skipped; None (default):
-        to_qkv projects sequence_1.
+        out projection's residual+gate when both are provided. precomputed_qkv_flat replaces to_qkv's output.
         """
 
         assert len(sequence_1.shape) == 3

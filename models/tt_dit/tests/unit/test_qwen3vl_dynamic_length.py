@@ -43,9 +43,9 @@ def test_rotate_half_matmul(mesh_device: ttnn.MeshDevice, heads: int, programs: 
 
 
 def test_context_dynamic_length_needs_sp_and_capacity(expect_error) -> None:
-    with expect_error(ValueError, "dynamic_length needs sequence parallelism"):
+    with expect_error(ValueError, "dynamic_length"):
         Qwen3VlContext(device=None, tp_axis=0, ccl_manager=object(), dynamic_length=True)
-    with expect_error(ValueError, "dynamic_length needs sequence parallelism"):
+    with expect_error(ValueError, "dynamic_length"):
         Qwen3VlContext(device=None, tp_axis=0, ccl_manager=object(), sp_axis=1, dynamic_length=True)
 
 

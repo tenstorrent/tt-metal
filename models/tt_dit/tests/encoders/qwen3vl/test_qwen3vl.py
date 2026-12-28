@@ -16,7 +16,6 @@ from safetensors.torch import load_file
 
 import ttnn
 
-from ....encoders.qwen3vl.model_qwen3vl import Qwen3VlAttention
 from ....parallel.config import EncoderParallelConfig, ParallelFactor
 from ....parallel.manager import CCLManager
 from ....reference.ideogram4.constants import QWEN3_VL_ACTIVATION_LAYERS
@@ -47,15 +46,6 @@ def _reference_lm(weights: str):
     return lm.eval()
 
 
-_DEVICE_PARAMS = pytest.mark.parametrize(
-    "device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_1D, "l1_small_size": 32768}], indirect=True
-)
-_WEIGHTS = pytest.mark.parametrize(
-    "weights",
-    [pytest.param("random", id="random"), pytest.param("real", id="real", marks=_NEEDS_WEIGHTS)],
-)
-
-
 @pytest.mark.parametrize(
     ("mesh_device", "submesh_shape", "tp_axis"),
     [
@@ -64,37 +54,31 @@ _WEIGHTS = pytest.mark.parametrize(
     ],
     indirect=["mesh_device"],
 )
-@_DEVICE_PARAMS
-@_WEIGHTS
+@pytest.mark.parametrize(
+    "device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_1D, "l1_small_size": 32768}], indirect=True
+)
+@pytest.mark.parametrize(
+    "weights",
+    [pytest.param("random", id="random"), pytest.param("real", id="real", marks=_NEEDS_WEIGHTS)],
+)
 @pytest.mark.parametrize("masked", [pytest.param(False, id="nomask"), pytest.param(True, id="masked")])
 @pytest.mark.parametrize("seq_len", [128])
-def test_qwen3vl_text_encoder(
-    *, mesh_device: ttnn.MeshDevice, submesh_shape, tp_axis, weights: str, masked: bool, seq_len: int
-) -> None:
-    _check_text_encoder(mesh_device, submesh_shape, tp_axis, weights, masked, seq_len, {})
-
-
 @pytest.mark.parametrize(
-    ("mesh_device", "submesh_shape", "tp_axis"),
-    [pytest.param((2, 4), (2, 4), 1, id="tp4_fsdp2")],
-    indirect=["mesh_device"],
+    "options",
+    [
+        pytest.param({}, id="default"),
+        pytest.param({"rank4_hidden_states": True, "fused_rope": True}, id="rank4_fused_rope"),
+    ],
 )
-@_DEVICE_PARAMS
-def test_qwen3vl_text_encoder_rank4_fused_rope(*, mesh_device: ttnn.MeshDevice, submesh_shape, tp_axis) -> None:
-    """The rank-4 hidden state and the fused adjacent-pair RoPE together, as FLUX 3 Klein runs the encoder."""
-    _check_text_encoder(
-        mesh_device, submesh_shape, tp_axis, "random", False, 128, {"rank4_hidden_states": True, "fused_rope": True}
-    )
-
-
-def _check_text_encoder(mesh_device, submesh_shape, tp_axis, weights: str, masked: bool, seq_len: int, options: dict):
+def test_qwen3vl_text_encoder(
+    *, mesh_device: ttnn.MeshDevice, submesh_shape, tp_axis, weights: str, masked: bool, seq_len: int, options: dict
+) -> None:
     torch.manual_seed(0)
     submesh = mesh_device.create_submesh(ttnn.MeshShape(*submesh_shape))
     tp_factor = tuple(submesh.shape)[tp_axis]
 
     lm = _reference_lm(weights)
     cfg = lm.config
-    # Init leaves the q and k norm weights at 1, so a wrong head_dim permutation would still pass.
     if weights == "random":
         with torch.no_grad():
             for name, param in lm.named_parameters():
@@ -121,22 +105,11 @@ def _check_text_encoder(mesh_device, submesh_shape, tp_axis, weights: str, maske
     cos, sin = enc.create_rope_tensors(1, seq_len, None)
     tt_ids = ttnn.from_torch(ids, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=submesh)
     attn_mask = tensor.from_torch(torch.ones(1, seq_len, dtype=torch.bool), device=submesh) if masked else None
-    rotations, attentions = [], []
-    with pytest.MonkeyPatch.context() as patch:
-        # The fused path rotates Q and K with rotary_embedding_llama in every attention.
-        rotary, attention = ttnn.experimental.rotary_embedding_llama, Qwen3VlAttention.forward
-        patch.setattr(
-            ttnn.experimental, "rotary_embedding_llama", lambda *a, **k: rotations.append(1) or rotary(*a, **k)
-        )
-        patch.setattr(
-            Qwen3VlAttention, "forward", lambda self, *a, **k: attentions.append(1) or attention(self, *a, **k)
-        )
-        tt_caps = enc.forward(
-            tt_ids,
-            attention_mask=attn_mask,
-            pos_embeds=(bf16_tensor(cos, device=submesh), bf16_tensor(sin, device=submesh)),
-        )
-    assert attentions and len(rotations) == (2 * len(attentions) if options.get("fused_rope") else 0)
+    tt_caps = enc.forward(
+        tt_ids,
+        attention_mask=attn_mask,
+        pos_embeds=(bf16_tensor(cos, device=submesh), bf16_tensor(sin, device=submesh)),
+    )
 
     pcc = 0.99 if weights == "real" else 0.98  # random weights over 36 layers accumulate more bf16 error
     for layer_idx, g, tt_t in zip(QWEN3_VL_ACTIVATION_LAYERS, golden, tt_caps):

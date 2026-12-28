@@ -59,12 +59,7 @@ class Qwen3VlContext:
     # One program set for every sequence length up to `kv_gather_capacity`, bar the 1D matmul and the attention
     # chunk up to their row limits; inputs arrive split per chip.
     dynamic_length: bool = False
-    # True: the hidden states and deepstack rows are [batch, 1, seq, hidden] through the decoder layers.
-    # False: [batch, seq, hidden]. The output is [batch, seq, hidden] either way.
     rank4_hidden_states: bool = False
-    # True: the q/k projection and q/k norm weights and the cos/sin tables use the adjacent-pair layout and RoPE
-    # runs as the fused rotary_embedding_llama (batch 1 only). False: half-split layout and the unfused RoPE of
-    # `_apply_rope`.
     fused_rope: bool = False
 
     def __post_init__(self) -> None:
@@ -677,8 +672,6 @@ class Qwen3VlAttention(Module):
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         if self._fused_rope:
-            # The q/k rows, the q/k norm weights and create_rope_tensors change layout together: mixing the two
-            # layouts regresses PCC silently.
             perm = rope_halfsplit_to_interleaved_perm(self._head_dim)
             for key in ("q_proj.weight", "k_proj.weight"):
                 if key in state:
@@ -1051,7 +1044,6 @@ def prompt_warm_walk(
 
 
 def _fused_rope_compute_kernel_config(arch, head_dim: int):
-    # rotary_embedding_llama refuses an fp32 dest above a 128-wide head.
     return ttnn.init_device_compute_kernel_config(
         arch, math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=head_dim <= 128
     )
