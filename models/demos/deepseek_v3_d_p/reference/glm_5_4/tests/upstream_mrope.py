@@ -28,11 +28,11 @@ def main() -> None:
 
     rotary = model.GlmLoopRotaryEmbedding(config.GlmLoopTextConfig())
     results = {}
-    for name, (length, images) in json.load(sys.stdin).items():
+    for name, (length, media) in json.load(sys.stdin).items():
         tokens = torch.zeros(1, length, dtype=torch.long)
         types = torch.zeros_like(tokens)
         grids = []
-        for start, end, height, width in images:
+        for start, end, height, width in media:
             types[:, start:end] = 1
             grids.append([1, 2 * height, 2 * width])
         ids, delta = model.GlmLoopModel.get_rope_index(Positions(), tokens, types, image_grid_thw=torch.tensor(grids))

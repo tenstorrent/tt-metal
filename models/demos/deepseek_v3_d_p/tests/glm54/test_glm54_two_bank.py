@@ -12,7 +12,7 @@ the device's bank A and top-k sets. Check shard boundaries separately where atte
 crosses into the previous shard. See accuracy.BARS for thresholds.
 The last chunk must be deterministic and traced replay must match eager execution exactly.
 For scaled FP8, compare pass-1 positional and index keys and top-k recall against independent CPU projections
-at the same query tiles on the text and image schedules.
+at the same query tiles on the text and media schedules.
 """
 
 import functools
@@ -30,7 +30,7 @@ from models.demos.common.prefill.runners.runner_utils import SP_AXIS, TP_AXIS
 from models.demos.deepseek_v3_d_p.reference.cpu_deepseek_v32 import SparseMLAReference
 from models.demos.deepseek_v3_d_p.reference.cpu_deepseek_v32.utils import apply_rotary_emb, fp8_index_cpu
 from models.demos.deepseek_v3_d_p.reference.glm_5_4 import LoopPass2MLAReference
-from models.demos.deepseek_v3_d_p.reference.glm_5_4.mrope import Image, frequencies, position_ids
+from models.demos.deepseek_v3_d_p.reference.glm_5_4.mrope import MediaSpan, frequencies, position_ids
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import stage_config, stage_indexer_types
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.synthetic_gates import GLM54_SYNTHETIC_SEED
 from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import glm_5_4_hf_config
@@ -50,7 +50,7 @@ from models.demos.deepseek_v3_d_p.tests.long_context_accuracy.kimi_k3_1.blocks i
 from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.indexer_accuracy import measure_index_keys
 from models.demos.deepseek_v3_d_p.tt.glm54.mla import TtGlm54LoopMLA
-from models.demos.deepseek_v3_d_p.tt.glm54.mrope import ChunkRotaryTables, ImageGrid, ImagePositions
+from models.demos.deepseek_v3_d_p.tt.glm54.mrope import ChunkRotaryTables, MediaGrid, MediaPositions
 from models.demos.deepseek_v3_d_p.tt.glm54.sliding_window_cache import SlidingWindowCache
 from models.demos.deepseek_v3_d_p.tt.glm54.two_bank_index import WINDOW_FORMATS, TwoBankIndex, pass1_index_set
 from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
@@ -76,10 +76,10 @@ SENTINEL = 0xFFFFFFFF
 SAVED_KV_SENTINEL_BYTE = 0xFF  # each saved KV byte: NaN in bf16 and in the FP8 scales
 
 # (slot, start, end) chunks in execution order; every chunk is a 5120-row slab, `end` its real tokens.
-IMAGE = ImageGrid(CHUNK - 96, 16, 24)
+MEDIA = MediaGrid(CHUNK - 96, 16, 24)
 SCHEDULES = {
-    # Slot 0 splits a 16x24 image across the boundary. Slot 1 is a fresh text request.
-    "images": [(0, 0, CHUNK), (1, 0, CHUNK), (0, CHUNK, CHUNK + 2048)],
+    # Slot 0 splits a 16x24 grid across the boundary. Slot 1 is a fresh text request.
+    "media": [(0, 0, CHUNK), (1, 0, CHUNK), (0, CHUNK, CHUNK + 2048)],
     # Slot 0: full chunks then a partial one (boundaries at 5120 and 10240; positions past the active buffer span 10240) whose
     # end 11999 is ragged (not a multiple of the 32-row tile): its last tile is part real rows, part padding.
     # Slot 1: a 96-token chunk, then chunks starting mid-slab (rotated layout, partial carry at 96).
@@ -425,11 +425,11 @@ def test_two_bank_device(mesh_device, window_format, schedule):
     active_kv_rows = {(slot, L): [] for slot in range(NUM_SLOTS) for L in LOOP_LAYERS}
     set_rows = {(slot, k): [] for slot in range(NUM_SLOTS) for k in range(len(LOOP_LAYERS))}
     tables = None
-    if schedule == "images":
+    if schedule == "media":
         tables = ChunkRotaryTables(stage.rope_setup, CHUNK, stage.rope)
     for slot, start, end in SCHEDULES[schedule]:
         if tables is not None:
-            tables.stage(start, ImagePositions(grids=(IMAGE,)) if slot == 0 else ImagePositions())
+            tables.stage(start, MediaPositions(grids=(MEDIA,)) if slot == 0 else MediaPositions())
         sets = stage.pass1_chunk(slot, start, end)
         for k, s in enumerate(sets):
             set_rows[(slot, k)].append(stage.indices(s, start)[: end - start])
@@ -483,10 +483,10 @@ def test_two_bank_device(mesh_device, window_format, schedule):
     config = window_config(window_format)
     # Slot 0 uses identical synthetic hidden states for both schedules through the tested rows.
     index_keys = stage.cache_natural(stage.index_cache)[0] if window_format == "scaled_fp8" else None
-    image_freqs = None
+    media_freqs = None
     if tables is not None:
-        full = Image(IMAGE.start, IMAGE.end, IMAGE.height, IMAGE.width)
-        image_freqs = frequencies(position_ids(MAX_POSITIONS, [full])[0])
+        full = MediaSpan(MEDIA.start, MEDIA.end, MEDIA.height, MEDIA.width)
+        media_freqs = frequencies(position_ids(MAX_POSITIONS, [full])[0])
     for c in cases:
         keys = None
         if index_keys is not None and c["slot"] == 0:
@@ -494,7 +494,7 @@ def test_two_bank_device(mesh_device, window_format, schedule):
         _check_vs_single_shot(
             config,
             stage.weights[c["layer"]],
-            rotary_freqs=image_freqs if c["slot"] == 0 else None,
+            rotary_freqs=media_freqs if c["slot"] == 0 else None,
             index_keys=keys,
             **c,
         )
@@ -553,7 +553,7 @@ def _check_pass1(mla_ref, layer, case, bank_a, index_keys, indices):
     """Check positional keys and competitive queries independently of pass 2's device-fed inputs."""
     mla = mla_ref._mla
     idx = mla.indexer
-    starts = (IMAGE.start, CHUNK, IMAGE.end)
+    starts = (MEDIA.start, CHUNK, MEDIA.end)
     n = starts[-1] + 32
     x = _prompt(0, layer, 1, n)
     freq = mla_ref._freqs[:n]
@@ -562,8 +562,8 @@ def _check_pass1(mla_ref, layer, case, bank_a, index_keys, indices):
     dim = idx.rope_head_dim
     pe = apply_rotary_emb(keys[..., :dim].unsqueeze(2), freq).squeeze(2)
     keys = torch.cat((pe, keys[..., dim:]), dim=-1)
-    # Single BH Galaxy, synthetic seed 1, f8098386, scaled_fp8 two_slots / images.
-    # Worst of 2 layers × 3 tiles of 32 queries per schedule, text then image:
+    # Single BH Galaxy, synthetic seed 1, f8098386, scaled_fp8 two_slots / media.
+    # Worst of 2 layers × 3 tiles of 32 queries per schedule, text then media:
     # MLA PCC/NRMSE 0.999958/0.009216 and 0.999957/0.009319.
     # Index (worse half) 0.999917/0.013060 and 0.999919/0.012928.
     # Minimum tile mean recall 0.985275 and 0.985855. The L1 CPU no-grid control reached only 0.829.

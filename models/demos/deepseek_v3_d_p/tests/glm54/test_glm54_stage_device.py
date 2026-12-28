@@ -45,7 +45,7 @@ import ttnn
 from models.common.utility_functions import is_blackhole
 from models.demos.common.prefill.runners.runner_utils import SP_AXIS, TP_AXIS
 from models.demos.deepseek_v3_d_p.reference.glm_5_4 import damp_gate_reference
-from models.demos.deepseek_v3_d_p.reference.glm_5_4.mrope import Image, frequencies, position_ids
+from models.demos.deepseek_v3_d_p.reference.glm_5_4.mrope import MediaSpan, frequencies, position_ids
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import pass_schedule, stage_indexer_types
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import model_fabric_payload, torus_xy_device_params
 from models.demos.deepseek_v3_d_p.tests.glm54.accuracy import BARS, check
@@ -56,7 +56,7 @@ from models.demos.deepseek_v3_d_p.tests.glm54_weights import (
     glm54_tier1_weights,
 )
 from models.demos.deepseek_v3_d_p.tests.long_context_accuracy.kimi_k3_1.blocks import sp_tp_rows
-from models.demos.deepseek_v3_d_p.tt.glm54.mrope import ImageGrid, ImagePositions
+from models.demos.deepseek_v3_d_p.tt.glm54.mrope import MediaGrid, MediaPositions
 from models.demos.deepseek_v3_d_p.tt.glm54.runtime import TtGlm54Runtime, TtGlm54RuntimeConfig
 from models.demos.deepseek_v3_d_p.tt.loop_handoff import LoopHandoffSender, write_kvpe_copy
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeMode
@@ -616,17 +616,17 @@ def _check_rotations(rt, start, end, phases):
 
 @_stage_mesh
 @pytest.mark.timeout(0)
-def test_glm54_image_stages(mesh_device, device_params, num_links):
+def test_glm54_media_stages(mesh_device, device_params, num_links):
     """One capture per stage. The two requests share table addresses but own separate physical KV rows."""
     t0, config, weights, tokens = _stage_inputs(mesh_device)
-    a, other = ImageGrid(5024, 16, 24), ImageGrid(5024, 12, 32)
+    a, other = MediaGrid(5024, 16, 24), MediaGrid(5024, 12, 32)
     tail = 2 * CHUNK + 287
     phases = {}
     for grid in (None, a, other):
-        images = [] if grid is None else [Image(grid.start, grid.end, grid.height, grid.width)]
-        phases[grid] = frequencies(position_ids(tail, images)[0])
+        media = [] if grid is None else [MediaSpan(grid.start, grid.end, grid.height, grid.width)]
+        phases[grid] = frequencies(position_ids(tail, media)[0])
 
-    # First run the same text and image requests in isolation. Slot B then overwrites A's first
+    # First run the same text and media requests in isolation. Slot B then overwrites A's first
     # slab with text between A's chunks. Finally change only the grid and reset to fresh text.
     schedule = [
         ("text", 1, 0, None),
@@ -652,7 +652,7 @@ def test_glm54_image_stages(mesh_device, device_params, num_links):
                 end = min(start + CHUNK, tail)
                 positions = None
                 if grid is not None:
-                    positions = ImagePositions(grids=(grid,)) if start < grid.end else ImagePositions(grid.offset)
+                    positions = MediaPositions(grids=(grid,)) if start < grid.end else MediaPositions(grid.offset)
                 record = (slot, start, end)
                 kwargs = {}
                 if rig.use_trace:
@@ -665,7 +665,7 @@ def test_glm54_image_stages(mesh_device, device_params, num_links):
                     x, *extra = [_upload(mesh_device, t) for t in feed[tag]]
                     if extra:
                         kwargs["loop_handoff"] = extra
-                out = rt.prefill_chunk(x, cache, *record, image_positions=positions, **kwargs)
+                out = rt.prefill_chunk(x, cache, *record, media_positions=positions, **kwargs)
                 if rep == 0:
                     _check_rotations(rt, start, end, phases[grid])
                     if tag == "fresh" and rig.use_trace:
@@ -704,10 +704,10 @@ def test_glm54_image_stages(mesh_device, device_params, num_links):
                     assert _same([outputs[f"alone{i}"]], [outputs[f"a{i}"]]), f"{name} interleaved chunk {i} differs"
                 for tag in ("a0", "other0"):
                     same = _same([outputs["text"][: a.start]], [outputs[tag][: a.start]])
-                    assert same, f"{name} {tag} changes the text before the image"
+                    assert same, f"{name} {tag} changes the text before the media"
                 assert not torch.equal(outputs["a0"][a.start :], outputs["text"][a.start :])
                 assert not torch.equal(outputs["a1"][:320], outputs["other1"][:320])
-            _stage(f"{name} image schedule trace={rig.use_trace} rep={rep}", t0, mesh_device)
+            _stage(f"{name} media schedule trace={rig.use_trace} rep={rep}", t0, mesh_device)
         return nxt
 
     feeds = {False: {}, True: {}}
@@ -717,7 +717,7 @@ def test_glm54_image_stages(mesh_device, device_params, num_links):
             rig = _Rig(
                 mesh_device, device_params, num_links, config, weights, use_trace=trace, names=[name], num_users=2
             )
-            _stage(f"{name} image runtime trace={trace} ready", t0, mesh_device)
+            _stage(f"{name} media runtime trace={trace} ready", t0, mesh_device)
             try:
                 feeds[trace] = run_stage(name, rig, feeds[trace], expected)
             finally:

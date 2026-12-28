@@ -6,10 +6,10 @@
 import torch
 
 from models.demos.deepseek_v3_d_p.reference.cpu_deepseek_v32 import random_mla_weights
-from models.demos.deepseek_v3_d_p.reference.glm_5_4.mrope import Image
+from models.demos.deepseek_v3_d_p.reference.glm_5_4.mrope import MediaSpan
 from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import glm_5_4_hf_config
 
-MULTI_IMAGE = (32, [Image(6, 12, 2, 3), Image(15, 27, 3, 4)])
+MULTI_MEDIA = (32, [MediaSpan(6, 12, 2, 3), MediaSpan(15, 27, 3, 4)])
 TINY_EXPERTS = 16  # > top-8 of GLMConfig, so routing selects
 
 

@@ -20,7 +20,7 @@ from models.demos.deepseek_v3_d_p.reference.glm_5_4 import (
 )
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.mrope import frequencies, position_ids
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.tests.helpers import (
-    MULTI_IMAGE,
+    MULTI_MEDIA,
     tiny_glm54_config,
     tiny_layer_weights,
     tiny_stack_inputs,
@@ -231,12 +231,12 @@ def test_looped_stack_sparse_chunked_first_chunk_exact_and_deterministic():
         assert torch.equal(got, want), name
 
 
-@pytest.mark.parametrize("seq,images", [(24, []), MULTI_IMAGE], ids=["text", "multi_image"])
-def test_looped_stack_dense_selection_chunked_matches_single_shot(seq, images):
+@pytest.mark.parametrize("seq,media", [(24, []), MULTI_MEDIA], ids=["text", "multi_media"])
+def test_looped_stack_dense_selection_chunked_matches_single_shot(seq, media):
     # index_topk >= seq selects every causal key, so no selection can flip: chunked differs from single-shot by
     # bf16 branch rounding only (measured 0.99987 at the output).
-    args = tiny_stack_inputs(seq, index_topk=seq, mrope=bool(images))
-    phases = frequencies(position_ids(seq, images)[0]) if images else None
+    args = tiny_stack_inputs(seq, index_topk=seq, mrope=bool(media))
+    phases = frequencies(position_ids(seq, media)[0]) if media else None
     single = glm54_stack_reference(*args, rotary_freqs=phases)
     chunked = glm54_stack_reference(*args, chunk_size=8, rotary_freqs=phases)
     failures = check("output", single.output, chunked.output, BARS["ref.chunked_vs_single"])[1]

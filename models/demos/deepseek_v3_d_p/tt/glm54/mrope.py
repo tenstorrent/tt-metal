@@ -3,7 +3,7 @@
 
 """GLM-5.4 prefill rotations for still images.
 
-Image tokens occupy consecutive physical KV rows. Their logical coordinates
+Media tokens occupy consecutive physical KV rows. Their logical coordinates
 share a time index and advance across the merged patch grid. The following
 text resumes after the larger grid dimension.
 """
@@ -19,8 +19,8 @@ from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup, cos_sin_from_a
 
 
 @dataclass(frozen=True)
-class ImageGrid:
-    """First physical image token and post-merge dimensions, even across chunks."""
+class MediaGrid:
+    """First physical media token and post-merge dimensions, even across chunks."""
 
     start: int
     height: int
@@ -28,7 +28,7 @@ class ImageGrid:
 
     def __post_init__(self) -> None:
         if self.start < 0 or min(self.height, self.width) <= 0:
-            raise ValueError(f"Invalid image grid {self}")
+            raise ValueError(f"Invalid media grid {self}")
 
     @property
     def end(self) -> int:
@@ -40,16 +40,16 @@ class ImageGrid:
 
 
 @dataclass(frozen=True)
-class ImagePositions:
-    """Signed offset from completed images plus the grids overlapping this chunk."""
+class MediaPositions:
+    """Signed offset from completed media plus the grids overlapping this chunk."""
 
     offset: int = 0
-    grids: tuple[ImageGrid, ...] = ()
+    grids: tuple[MediaGrid, ...] = ()
 
     def validate(self, start: int, end: int) -> None:
         first = self.grids[0].start if self.grids else start
         if not -min(first, start) <= self.offset <= 0:
-            raise ValueError(f"Invalid incoming image offset {self.offset} for [{start}, {end})")
+            raise ValueError(f"Invalid incoming media offset {self.offset} for [{start}, {end})")
         prev = 0
         for grid in self.grids:
             if grid.start < prev or grid.start >= end or grid.end <= start:
@@ -86,7 +86,7 @@ def chunk_tables(
     start: int,
     chunk_size: int,
     sp: int,
-    positions: ImagePositions,
+    positions: MediaPositions,
     inv_freq: torch.Tensor,
     axes: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -124,7 +124,7 @@ class ChunkRotaryTables:
         self.tables = tables
         self._dirty: set[int] = set()
 
-    def stage(self, start: int, positions: ImagePositions) -> None:
+    def stage(self, start: int, positions: MediaPositions) -> None:
         """Write a full padded chunk after the runtime validates its real bounds and grids."""
         if not (positions.grids or positions.offset):
             self.restore(start)
@@ -138,13 +138,13 @@ class ChunkRotaryTables:
         if not self._dirty:
             return
         for slab in tuple(self._dirty) if start is None else self._dirty & self._slabs(start):
-            self._write(slab * self.chunk_size, ImagePositions())
+            self._write(slab * self.chunk_size, MediaPositions())
             self._dirty.remove(slab)
 
     def _slabs(self, start: int) -> set[int]:
         return {start // self.chunk_size, (start + self.chunk_size - 1) // self.chunk_size}
 
-    def _write(self, start: int, positions: ImagePositions) -> None:
+    def _write(self, start: int, positions: MediaPositions) -> None:
         offsets = [row * 64 * 2 for row in chunk_start_rows(start, self.sp, self.local)]
         rows_by_table = chunk_tables(start, self.chunk_size, self.sp, positions, self.inv_freq, self.axes)
         for name, rows in zip(("cos_matrix", "sin_matrix"), rows_by_table):

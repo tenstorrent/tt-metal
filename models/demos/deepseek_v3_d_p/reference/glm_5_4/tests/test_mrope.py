@@ -15,16 +15,16 @@ import torch
 from models.demos.deepseek_v3_d_p.reference.cpu_deepseek_v32 import SparseMLAReference
 from models.demos.deepseek_v3_d_p.reference.cpu_deepseek_v32.utils import apply_rotary_emb
 from models.demos.deepseek_v3_d_p.reference.glm_5_4 import glm54_stack_reference
-from models.demos.deepseek_v3_d_p.reference.glm_5_4.mrope import PAIR_AXES, Image, frequencies, position_ids
-from models.demos.deepseek_v3_d_p.reference.glm_5_4.tests.helpers import MULTI_IMAGE, tiny_stack_inputs
+from models.demos.deepseek_v3_d_p.reference.glm_5_4.mrope import PAIR_AXES, MediaSpan, frequencies, position_ids
+from models.demos.deepseek_v3_d_p.reference.glm_5_4.tests.helpers import MULTI_MEDIA, tiny_stack_inputs
 
 CASES = {
     "text": (24, []),
-    "rect": (24, [Image(10, 16, 2, 3)]),
-    "multi": MULTI_IMAGE,
-    "wide": (24, [Image(4, 16, 2, 6)]),
-    "tall": (24, [Image(4, 16, 3, 4)]),
-    "split": (5137, [Image(5119, 5131, 3, 4)]),
+    "rect": (24, [MediaSpan(10, 16, 2, 3)]),
+    "multi": MULTI_MEDIA,
+    "wide": (24, [MediaSpan(4, 16, 2, 6)]),
+    "tall": (24, [MediaSpan(4, 16, 3, 4)]),
+    "split": (5137, [MediaSpan(5119, 5131, 3, 4)]),
 }
 TRANSFORMERS_SRC = os.getenv("GLM54_TRANSFORMERS_SRC")
 REVISION = "253bd4a79290501c0b8872347e2ce5a15a237566"
@@ -84,7 +84,7 @@ def test_split_positions_and_delta():
     assert shift == 0 and torch.equal(text, torch.arange(24).expand(3, -1))
 
 
-def test_post_image_text_and_shape_sensitivity():
+def test_post_media_text_and_shape_sensitivity():
     ids, delta = position_ids(*CASES["rect"])
     assert ids[:, 15].tolist() == [10, 11, 12]
     assert ids[:, 16].tolist() == [13, 13, 13] and delta == -3
@@ -97,17 +97,17 @@ def test_post_image_text_and_shape_sensitivity():
 
 
 @pytest.mark.parametrize(
-    "images",
+    "media",
     [
-        [Image(1, 7, 0, 6)],
-        [Image(1, 7, 2, 4)],
-        [Image(1, 7, 2, 3), Image(6, 10, 2, 2)],
-        [Image(2, 14, 3, 4)],
+        [MediaSpan(1, 7, 0, 6)],
+        [MediaSpan(1, 7, 2, 4)],
+        [MediaSpan(1, 7, 2, 3), MediaSpan(6, 10, 2, 2)],
+        [MediaSpan(2, 14, 3, 4)],
     ],
 )
-def test_invalid_grid_or_span(images, expect_error):
-    with expect_error(ValueError, "Image spans|Invalid merged image grid"):
-        position_ids(12, images)
+def test_invalid_grid_or_span(media, expect_error):
+    with expect_error(ValueError, "Media spans|Invalid merged media grid"):
+        position_ids(12, media)
 
 
 def _pair_angles():
@@ -126,8 +126,8 @@ def test_invalid_frequencies(bad, expect_error):
         SparseMLAReference(cfg, layers[1]["mla_weights"], seq_len=seq_len, rotary_freqs=bad)
 
 
-def test_sparse_loop_text_identity_and_image_positions():
-    seq_len, chunk_size = MULTI_IMAGE[0], 8
+def test_sparse_loop_text_identity_and_media_positions():
+    seq_len, chunk_size = MULTI_MEDIA[0], 8
     args = tiny_stack_inputs(seq_len, mrope=True)
     original = glm54_stack_reference(*args, chunk_size=chunk_size)
     text = glm54_stack_reference(*args, rotary_freqs=frequencies(position_ids(seq_len, [])[0]), chunk_size=chunk_size)
@@ -148,7 +148,7 @@ def test_sparse_loop_text_identity_and_image_positions():
 
 @torch.no_grad()
 def test_projected_mla_and_sparse_indexer_against_pair_angles():
-    cfg, layers, _, x = tiny_stack_inputs(MULTI_IMAGE[0], mrope=True)
+    cfg, layers, _, x = tiny_stack_inputs(MULTI_MEDIA[0], mrope=True)
     seq_len, rope_dim, chunk_size = x.shape[1], cfg.qk_rope_head_dim, 8
     num_rotary_pairs = rope_dim // 2
     phases = frequencies(position_ids(*CASES["multi"])[0])

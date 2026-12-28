@@ -13,7 +13,7 @@ import torch
 
 
 @dataclass(frozen=True)
-class Image:
+class MediaSpan:
     start: int
     end: int  # exclusive
     height: int  # after the 2x2 patch merge
@@ -24,25 +24,25 @@ class Image:
 PAIR_AXES = torch.tensor([0, 1, 2] * 8 + [1, 1, 2, 1, 1, 2, 2, 2])
 
 
-def position_ids(length: int, images: list[Image]) -> tuple[torch.Tensor, int]:
+def position_ids(length: int, media: list[MediaSpan]) -> tuple[torch.Tensor, int]:
     """Return [3, length] int64 coordinates and the signed final text offset."""
     if length < 1:
         raise ValueError("Expected a nonempty prompt")
     ids = torch.empty((3, length), dtype=torch.long)
     cursor = logical = 0
-    for im in images:
-        if not (cursor <= im.start < im.end <= length):
-            raise ValueError("Image spans must be ordered, disjoint and within the prompt")
-        if min(im.height, im.width) < 1 or im.height * im.width != im.end - im.start:
-            raise ValueError("Invalid merged image grid or span length")
-        base = logical + im.start - cursor
-        ids[:, cursor : im.start] = torch.arange(logical, base)
-        j = torch.arange(im.end - im.start)
-        ids[0, im.start : im.end] = base
-        ids[1, im.start : im.end] = base + j // im.width
-        ids[2, im.start : im.end] = base + j % im.width
-        cursor = im.end
-        logical = base + max(im.height, im.width)
+    for span in media:
+        if not (cursor <= span.start < span.end <= length):
+            raise ValueError("Media spans must be ordered, disjoint and within the prompt")
+        if min(span.height, span.width) < 1 or span.height * span.width != span.end - span.start:
+            raise ValueError("Invalid merged media grid or span length")
+        base = logical + span.start - cursor
+        ids[:, cursor : span.start] = torch.arange(logical, base)
+        j = torch.arange(span.end - span.start)
+        ids[0, span.start : span.end] = base
+        ids[1, span.start : span.end] = base + j // span.width
+        ids[2, span.start : span.end] = base + j % span.width
+        cursor = span.end
+        logical = base + max(span.height, span.width)
     ids[:, cursor:] = torch.arange(logical, logical + length - cursor)
     return ids, logical - cursor
 

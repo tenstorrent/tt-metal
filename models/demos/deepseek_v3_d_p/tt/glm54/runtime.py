@@ -25,7 +25,7 @@ from loguru import logger
 import ttnn
 from models.demos.common.prefill.media.stub_keys import stub_media_key
 from models.demos.common.prefill.prefill_chunk import CHUNK_START_ALIGN, MediaRef
-from models.demos.deepseek_v3_d_p.tt.glm54.mrope import ChunkRotaryTables, ImagePositions
+from models.demos.deepseek_v3_d_p.tt.glm54.mrope import ChunkRotaryTables, MediaPositions
 from models.demos.deepseek_v3_d_p.tt.glm54.transformer import TtGlm54Transformer
 from models.demos.deepseek_v3_d_p.tt.loop_handoff import LoopHandoff, LoopHandoffSender, write_kvpe_copy
 from models.demos.deepseek_v3_d_p.tt.runners.kv_caches import MlaKvCaches
@@ -52,7 +52,7 @@ class TtGlm54Runtime(TtPrefillRuntime):
         self, mesh_device, hf_config, state_dict: dict, config: TtGlm54RuntimeConfig, media_embedding_reader=None
     ):
         """media_embedding_reader: the first rank's EmbeddingReader, or None when this run splices no images."""
-        self._image_tables = None
+        self._media_tables = None
         # The loop handoff, built at compile(): the stage's handoff shape and cache layers, the sending stage's
         # persistent buffers (traced), the receiving stage's persistent inbound buffers.
         self._loop_handoff = None
@@ -232,19 +232,19 @@ class TtGlm54Runtime(TtPrefillRuntime):
         segments = segments if isinstance(segments, list) else [segments]
         return [*segments, *(ttnn.zeros_like(b) for b in self._loop_sender.segments())], md
 
-    def _stage_image(self, slot_id, actual_start, actual_end, positions: ImagePositions) -> None:
-        """Reject invalid image metadata before changing any rotary row, then write the chunk's rotations."""
+    def _stage_media_positions(self, slot_id, actual_start, actual_end, positions: MediaPositions) -> None:
+        """Reject invalid media metadata before changing any rotary row, then write the chunk's rotations."""
         if None in (slot_id, actual_start, actual_end):
-            raise ValueError("Image positions require host slot and chunk bounds")
+            raise ValueError("Media positions require host slot and chunk bounds")
         self._check_chunk_bounds(slot_id, actual_start, actual_end)
         if actual_start < 0 or actual_start % CHUNK_START_ALIGN:
-            raise ValueError(f"Image chunk start {actual_start} must be a nonnegative multiple of {CHUNK_START_ALIGN}")
+            raise ValueError(f"Media chunk start {actual_start} must be a nonnegative multiple of {CHUNK_START_ALIGN}")
         positions.validate(actual_start, actual_end)
-        if self._image_tables is None:
-            self._image_tables = ChunkRotaryTables(
+        if self._media_tables is None:
+            self._media_tables = ChunkRotaryTables(
                 self.model.rope_setup, self.config.chunk_size, self.model.indexed_rope
             )
-        self._image_tables.stage(actual_start, positions)
+        self._media_tables.stage(actual_start, positions)
 
     def prefill_chunk(
         self,
@@ -256,12 +256,12 @@ class TtGlm54Runtime(TtPrefillRuntime):
         *args,
         loop_handoff=None,
         media_refs=(),
-        image_positions: ImagePositions | None = None,
+        media_positions: MediaPositions | None = None,
         **kwargs,
     ):
         """``TtPrefillRuntime.prefill_chunk``, plus the loop handoff.
 
-        image_positions: signed offset from completed images and full merged grids intersecting
+        media_positions: signed offset from completed media and full merged grids intersecting
             real rows. Supply the same host (slot, start, end) used to build the trace metadata.
             KV addresses stay physical. Omit this for unshifted text, including device-only replay.
 
@@ -280,10 +280,10 @@ class TtGlm54Runtime(TtPrefillRuntime):
         )
         if media_refs:
             self._check_media_refs()
-        if image_positions is not None:
-            self._stage_image(slot_id, actual_start, actual_end, image_positions)
-        elif self._image_tables is not None:
-            self._image_tables.restore(actual_start)
+        if media_positions is not None:
+            self._stage_media_positions(slot_id, actual_start, actual_end, media_positions)
+        elif self._media_tables is not None:
+            self._media_tables.restore(actual_start)
         if self.config.use_trace:
             if loop_handoff is not None:
                 if self._extras_are_caller_filled:
