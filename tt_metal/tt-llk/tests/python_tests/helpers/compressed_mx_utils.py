@@ -40,7 +40,8 @@ _UNPACKERS = {
 # The formats a weight tile, or a weight face, can be stored in.
 COMPRESSED_FORMATS = list(_PACKERS)
 
-# Metadata word: format code in [27:20], offset of the tile in the stream in [19:0], in 16 B units.
+# Metadata word: format code in [27:20], offset of the tile or the face in the stream in [19:0], in
+# 16 B units.
 _ENTRY_FORMAT_SHIFT = 20
 _ENTRY_ADDR_MASK = (1 << _ENTRY_FORMAT_SHIFT) - 1
 _L1_ALIGNMENT = 16
@@ -83,8 +84,10 @@ def assign_with_zero_rows(rows, cols):
 
 
 def _metadata_entry(data_format, stream_offset):
-    """Metadata word of a tile stored in ``data_format``, ``stream_offset`` bytes into the stream."""
-    assert stream_offset % _L1_ALIGNMENT == 0, "tiles start on a 16 B boundary"
+    """Metadata word of a tile or a face stored in ``data_format``, ``stream_offset`` bytes into the stream."""
+    assert (
+        stream_offset % _L1_ALIGNMENT == 0
+    ), "tiles and faces start on a 16 B boundary"
     offset_16B = stream_offset // _L1_ALIGNMENT
     assert offset_16B <= _ENTRY_ADDR_MASK, "weight stream exceeds the 20-bit offset"
     # The device reads the format as its enum DataFormat.

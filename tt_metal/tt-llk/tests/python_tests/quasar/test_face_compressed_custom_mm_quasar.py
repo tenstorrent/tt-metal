@@ -112,7 +112,7 @@ def face_sweep_shapes(dest_acc, dest_sync):
     return sweep_shapes(dest_acc, dest_sync) + TAIL_SHAPES
 
 
-# The sweeps of the two tests, at module level as those of the tile test, for a perf module of the op.
+# The sweeps of the two tests, at module level as those of the tile test.
 FACE_COMPRESSED_CUSTOM_MM_SWEEP = dict(
     dest_acc=DEST_ACC_MODES,
     dest_sync=DEST_SYNC_MODES,

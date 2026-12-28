@@ -139,7 +139,7 @@ inline void _llk_unpack_compressed_custom_mm_init_(const std::uint32_t buf_desc_
  *        it checks the arguments and sets the counters of both unpackers.
  *
  * @param base_address_in1: L1 address of the compressed weight stream, in 16 B units (L1_ADDRESS()).
- * @param base_address_meta: Byte address of the metadata, which the RISC-V reads as 32-bit words.
+ * @param base_address_meta: Word-aligned byte address of the metadata, which the RISC-V reads as 32-bit words.
  * @param kt_dim: Number of tiles in the common dimension, values >= 1.
  * @param ct_dim: Number of tiles in the column dimension of Input 1, values >= 1.
  * @param start_l1_tile_idx_0: Start software-tile index into the Input 0/SrcB L1 buffer. Scaled by the faces of an
@@ -157,12 +157,13 @@ TT_ALWAYS_INLINE void _llk_unpack_compressed_custom_mm_execute_common_(
     const ckernel::TensorShape src_b_shape)
 {
     LLK_ASSERT(kt_dim >= 1 && ct_dim >= 1, "compressed_custom_mm: kt_dim and ct_dim must be at least 1");
-    // The stream address is added to the metadata word of every stored tile, so a stream that starts past the end of L1
-    // can carry into the format field of the entry. Only the upper bound of is_valid_L1_address() is checked: its lower
-    // bound is the end of the L1 the firmware reserves, and a kernel that runs without that firmware, as the LLK tests
-    // do, has its buffers below it.
+    // The stream address is added to the metadata word of every stored tile, and in the face version to the word of
+    // every face, so a stream that starts past the end of L1 can carry into the format field of the entry. Only the
+    // upper bound of is_valid_L1_address() is checked: its lower bound is the end of the L1 the firmware reserves, and
+    // a kernel that runs without that firmware, as the LLK tests do, has its buffers below it.
     LLK_ASSERT(base_address_in1 < ckernel::L1_REGION_END, "compressed_custom_mm: base_address_in1 must be an L1 address in 16 B units");
-    // The RISC-V loads the metadata as 32-bit words.
+    // The RISC-V loads the metadata as 32-bit words: one at a time in the tile version, as the elements of its vector
+    // loads in the face version.
     LLK_ASSERT(base_address_meta % sizeof(std::uint32_t) == 0, "compressed_custom_mm: base_address_meta must be a word-aligned byte address");
     // The start tile index below is scaled by the faces of this shape, so a shape the init does not take would start
     // Input0 at the wrong face.

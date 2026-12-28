@@ -43,6 +43,7 @@
 // Metadata: four 32-bit words per weight tile, the tiles in row-major (k, c) order and the words of a tile in the
 // order of its faces: top left, top right, bottom left, bottom right. A word has the layout above. A zero face has
 // no marker: its word is the word of a stored face of zeros, and all zero faces can share one.
+// As in the tile version, an execute call reads the words of its kt_dim * ct_dim tiles one after another.
 
 // Format code 0 is Float32, which is never a weight format here, so it can mark the zero tile.
 static_assert(static_cast<std::uint32_t>(DataFormat::Float32) == 0, "compressed_custom_mm uses format code 0 as the zero-tile marker");
