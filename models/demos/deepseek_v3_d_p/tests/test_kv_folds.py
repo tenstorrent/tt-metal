@@ -18,6 +18,7 @@ from safetensors.torch import save_file
 import ttnn
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.synthetic_folds import DROPPED_KEY_DIM, save_synthetic_folds
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import TtIndexer
+from models.demos.deepseek_v3_d_p.tt.runners.weight_categories import MLA, missing_trunk_categories
 from models.demos.deepseek_v3_d_p.utils.kv_folds import (
     BFP4_GROUP,
     FOLDED_KEY_LIMIT,
@@ -199,6 +200,40 @@ def test_folded_weights_have_their_own_cache_files(tmp_path):
     write(fold)
     assert complete(fold)
     assert not complete(_key_fold(offset_step=1 / 4))
+
+
+def test_a_kv_only_last_layer_needs_its_folded_files(tmp_path):
+    """A stage that ends on a layer with its own indexer builds its folded weights when the cache has only unfolded."""
+    path, layer = tmp_path / "folds.safetensors", 6
+    _save_fold(path, _key_fold(), layer=layer)
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    for name in ("kv_a_layernorm", "kv_a_proj_with_mqa"):
+        (cache / f"layer_{layer}.mla.{name}.tensorbin").touch()
+
+    def missing_mla(folds):
+        return missing_trunk_categories(
+            cache,
+            num_layers=1,
+            first_layer_idx=layer,
+            experts_per_chip=1,
+            model_cfg=SimpleNamespace(NUM_DENSE_LAYERS=0),
+            routed_expert_weights_dtype=ttnn.bfloat8_b,
+            is_first_rank=False,
+            is_last_rank=True,
+            mtp_levels=0,
+            kv_only_last_layer=True,
+            hf_config=SimpleNamespace(has_indexer=True, index_key_folds=folds),
+        ).get(MLA)
+
+    def write(fold):
+        for pattern in TtIndexer.cache_globs(f"layer_{layer}.mla", fold=fold):
+            (cache / pattern.replace("*", "layout_TILE")).touch()
+
+    write(None)
+    assert missing_mla(None) is None and missing_mla(path) == [layer]
+    write(_key_fold())
+    assert missing_mla(path) is None
 
 
 def test_spreading_matrix_keeps_the_last_value():

@@ -56,6 +56,18 @@ _PROJ = ("gate_proj", "up_proj", "down_proj")
 # ---------------------------------------------------------------------------------------------------------------
 
 
+def _indexer_cache_complete(cache_path: Path, prefix: str, layer_idx: int, hf_config) -> bool:
+    """Whether the cache holds the indexer files of one layer; a dense or a ``shared``-indexer layer owns none."""
+    from models.demos.deepseek_v3_d_p.tt.mla.indexer import TtIndexer, indexer_layer_is_reused, resolve_has_indexer
+    from models.demos.deepseek_v3_d_p.utils.kv_folds import IndexerKeyFold
+
+    if hf_config is None or not resolve_has_indexer(hf_config) or indexer_layer_is_reused(hf_config, layer_idx):
+        return True
+    return TtIndexer.check_cache_complete(
+        cache_path, f"{prefix}.mla", fold=IndexerKeyFold.of_layer(hf_config, layer_idx)
+    )
+
+
 def _mla_cache_complete(cache_path: Path, prefix: str, layer_idx: int, model_cfg, hf_config, tp_factor: int) -> bool:
     """Whether the MLA (+ indexer) cache of one layer is complete, as the model itself writes and reads it.
 
@@ -65,14 +77,12 @@ def _mla_cache_complete(cache_path: Path, prefix: str, layer_idx: int, model_cfg
     layer whose cache holds only the TP-sharded ``mla.wkv_b1`` is complete too: ttMLA gathers the shards at load.
     """
     from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
-    from models.demos.deepseek_v3_d_p.tt.mla.indexer import TtIndexer, indexer_layer_is_reused, resolve_has_indexer
+    from models.demos.deepseek_v3_d_p.tt.mla.indexer import resolve_has_indexer
     from models.demos.deepseek_v3_d_p.utils.fast_cache_checker import pattern_exists
-    from models.demos.deepseek_v3_d_p.utils.kv_folds import IndexerKeyFold
 
     # Sparse (DSA) attention is a property of the model; a `shared` layer is still sparse (it replicates wkv_b1) but
     # owns no indexer weights, so only the indexer files depend on the layer's own type.
     sparse = hf_config is not None and resolve_has_indexer(hf_config)
-    owns_indexer = sparse and not indexer_layer_is_reused(hf_config, layer_idx)
     replicated = sparse and ttMLA.replicates_wkv_b1(hf_config, tp_factor, sparse)
     for name in ttMLA.weight_names(bool(getattr(model_cfg, "USE_OUTPUT_GATE", False))):
         stems = [f"{prefix}.mla.{name}"]
@@ -80,9 +90,7 @@ def _mla_cache_complete(cache_path: Path, prefix: str, layer_idx: int, model_cfg
             stems.insert(0, f"{prefix}.mla_repl.{name}")
         if not any(pattern_exists(f"{stem}*.tensorbin", "MLA") for stem in stems):
             return False
-    return not owns_indexer or TtIndexer.check_cache_complete(
-        cache_path, f"{prefix}.mla", fold=IndexerKeyFold.of_layer(hf_config, layer_idx)
-    )
+    return _indexer_cache_complete(cache_path, prefix, layer_idx, hf_config)
 
 
 def missing_trunk_categories(
@@ -136,8 +144,8 @@ def missing_trunk_categories(
     for layer_idx in range(first_layer_idx, first_layer_idx + num_layers):
         prefix = f"layer_{layer_idx}"
         if kv_only_last_layer and is_last_rank and layer_idx == last_layer_idx:
-            # Built kv-only: the model reads attn_norm and the KV projections of this layer and nothing else, so
-            # that is all a runner-built cache ever holds for it (no Q/indexer/output projections, FFN or MoE).
+            # Built kv-only: the model reads attn_norm, the KV projections and any indexer of this layer, so that is
+            # all a runner-built cache ever holds for it (no Q/output projections, FFN or MoE).
             if not (exists and TtDistributedRmsNorm.check_cache_complete(cache_path, f"{prefix}.attn_norm")):
                 miss(NORMS, layer_idx)
             if not (
@@ -146,6 +154,7 @@ def missing_trunk_categories(
                     pattern_exists(f"{prefix}.mla.{name}*.tensorbin", "MLA")
                     for name in ("kv_a_layernorm", "kv_a_proj_with_mqa")
                 )
+                and _indexer_cache_complete(cache_path, prefix, layer_idx, hf_config)
             ):
                 miss(MLA, layer_idx)
             continue
