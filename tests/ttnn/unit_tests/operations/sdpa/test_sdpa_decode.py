@@ -74,6 +74,54 @@ def test_sdpa_decode_fp32_half_sync_cross_core_reduction(device):
         ttnn.deallocate(out)
 
 
+@pytest.mark.parametrize("fp32_dest_acc_en", [False, True], ids=["bf16_dest", "fp32_dest"])
+@pytest.mark.parametrize(
+    "num_masked, mask_value",
+    [(32, float("-inf")), (64, float("-inf")), (80, float("-inf")), (96, float("-inf")), (80, -1e9)],
+    ids=["one-chunk", "two-chunks", "left-pad", "three-chunks", "left-pad-finite"],
+)
+def test_sdpa_decode_neg_inf_mask_merged_chunks(device, num_masked, mask_value, fp32_dest_acc_en):
+    """Merging two cores that saw only -inf scores formed exp(-inf - -inf) and zeroed the whole output."""
+    torch.manual_seed(0)
+    heads, kv_heads, head_dim, chunk_size, cache = 8, 2, 64, 32, 128
+    q = torch.randn(1, 1, heads, head_dim)
+    k = torch.randn(1, kv_heads, cache, head_dim)
+    v = torch.randn(1, kv_heads, cache, head_dim)
+    # Left padding: the first num_masked positions are masked for every head
+    mask = torch.zeros(1, 1, heads, cache)
+    mask[..., :num_masked] = mask_value
+    tq, tk, tv, tt_mask = (
+        ttnn.from_torch(t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device) for t in (q, k, v, mask)
+    )
+    out = ttnn.transformer.scaled_dot_product_attention_decode(
+        tq,
+        tk,
+        tv,
+        is_causal=False,
+        attn_mask=tt_mask,
+        program_config=ttnn.SDPAProgramConfig(
+            compute_with_storage_grid_size=(4, 2),
+            q_chunk_size=32,
+            k_chunk_size=chunk_size,
+            max_cores_per_head_batch=4,  # One chunk per core: chunks 0 and 1 are merged first.
+            exp_approx_mode=False,
+        ),
+        compute_kernel_config=ttnn.WormholeComputeKernelConfig(
+            math_fidelity=ttnn.MathFidelity.HiFi4,
+            math_approx_mode=False,
+            fp32_dest_acc_en=fp32_dest_acc_en,
+            packer_l1_acc=False,
+        ),
+    )
+    ref = torch.nn.functional.scaled_dot_product_attention(
+        q.permute(1, 2, 0, 3),
+        k.repeat_interleave(heads // kv_heads, dim=1),
+        v.repeat_interleave(heads // kv_heads, dim=1),
+        attn_mask=mask.permute(1, 2, 0, 3),
+    )
+    assert_with_pcc(ref.permute(2, 0, 1, 3), ttnn.to_torch(out)[:, :, :heads], 0.999)
+
+
 @pytest.mark.parametrize(
     "dtype, q_dtype",
     [

@@ -200,6 +200,7 @@ inline void calculate_fused_max_sub_exp_add_tile(int scale_bf16) {
     // overwriting it. This fits FP32 half-sync's four available DST slots.
     static_assert(!reuse_cur_max_tile || is_fp32_dest_acc_en);
     constexpr std::uint32_t worker_sum_base_idx = reuse_cur_max_tile ? cur_max_base_idx : 128;
+    constexpr std::int32_t neg_inf_bits = static_cast<std::int32_t>(0xFF800000u);
 
     for (int d = 0; d < ITERATIONS_HALF_FACE; d++) {
         sfpi::vFloat prev_max_vec = sfpi::dst_reg[prev_max_base_idx];
@@ -210,6 +211,14 @@ inline void calculate_fused_max_sub_exp_add_tile(int scale_bf16) {
         v_else { sfpi::dst_reg[cur_max_base_idx] = prev_max_vec; }
         v_endif;
         sfpi::vFloat cur_max = sfpi::dst_reg[cur_max_base_idx];
+        // Both maxima -inf (every score masked on both sides): -inf - -inf does not give 0, so subtract zeros instead.
+        // Each exp is then 1, as in the per-core loop, and a finite partner still scales these sums to 0.
+        v_if(sfpi::as<sfpi::vInt>(cur_max) == neg_inf_bits) {
+            prev_max_vec = 0.0f;
+            worker_max_vec = 0.0f;
+            cur_max = 0.0f;
+        }
+        v_endif;
 
         sfpi::vFloat diff_prev = prev_max_vec - cur_max;
         sfpi::vFloat diff_worker = worker_max_vec - cur_max;
