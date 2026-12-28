@@ -71,7 +71,7 @@ On the software path, `page.noc_addr()` returns the address precomputed by `Page
 In case of a sharded tensor where the tensor shape is not divisible by the shard shape, the tensor shape is padded. The Pages Iterator iterates over **logical** pages, so padded pages are ignored.
 
 ### Advanced Usage 🔧
-The pages iterator is a `std::forward_iterator_tag` iterator. But if you need to access pages in a more complex way, you can increment with any positive step, like this (strided write example):
+The pages iterator supports `++` and `+= n` (n > 0). If you need to access pages in a more complex way, you can increment with any positive step, like this (strided write example):
 ```C++
 auto pages = tensor_accessor.pages(/*start_page_id=*/0, /*end_page_id=*/tensor_volume);
 auto page = pages.begin();
