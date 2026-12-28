@@ -377,7 +377,7 @@ If you don't want to execute your script directly, you can still do so by runnin
 - While iterating, run one test on one config: `pytest tools/tests/triage/test_triage.py -k "test_x and <param id>"`. `-k` matches substrings, so `sim_add2_slow` also selects `sim_add2_slow_lwassert`; add `and not lwassert`. The full file takes minutes.
 - To test new data, plant it in the hang app with known values and assert exact rows. In `test_dump_semaphores`, a program semaphore starts at 7 and is bumped twice to 9, and a global one is set to 3.
 - No unit tests of decoders or behavior on synthetic data. A drift test against metal's headers is the only test wanted for hardcoded addresses, and stopgap code gets none.
-- Other suites: `test_sqlite_serializer.py`, `test_additional_scripts_directory.py`, `test_hang_report.py`, `test_ttrun_rank.py`, `test_inspector_data.py`. The last one uses synthetic data, because the hang apps have neither several pages of programs nor a missing args file.
+- Other suites: `test_sqlite_serializer.py`, `test_additional_scripts_directory.py`, `test_hang_report.py`, `test_ttrun_rank.py`.
 
 ## Checking a change on a real hang
 
