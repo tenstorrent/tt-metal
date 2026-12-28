@@ -5,7 +5,7 @@
 import torch
 import pytest
 import ttnn
-from tt_py_test_utils_common.utility_functions import is_blackhole
+from tt_py_test_utils_common.utility_functions import is_blackhole, is_wormhole_b0
 from mpmath import mp, mpf, tanh as mp_tanh
 from tests.ttnn.utils_for_testing import (
     assert_allclose,
@@ -66,7 +66,7 @@ Accuracy criteria (FTZ = flush-to-zero, SNB = smallest normal bfloat16)
 |              | -3 < x < -2.25         | abs ≤ 2^-22              | inherits hardsigmoid cancellation          |
 |              | elsewhere              | ULP ≤ 2                  |                                            |
 | silu, swish  | |x| < 2*SNB            | exactly 0                | x/2 underflow FTZ                          |
-|              | -88.5 <= x <= -87.5    | exactly 0 [not BH]       | device sigmoid FTZ before torch's          |
+|              | -88.5 <= x <= -87.5    | exactly 0 [Quasar only]  | device sigmoid FTZ before torch's          |
 |              | elsewhere              | ULP ≤ 3                  | fp32 sigmoid exp/reciprocal error          |
 | softsign     | |x| > 1/SNB - 1        | exactly 0                | reciprocal(1 + |x|) FTZ                    |
 |              | |x| == 1/SNB - 1       | 0 or golden ±1           | arch-dependent rounding                    |
@@ -262,7 +262,7 @@ def test_hardswish(device):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# silu, swish — x * sigmoid(x), ULP ≤ 3 (SFPU FTZ for large negative inputs)
+# silu, swish — x * sigmoid(x), ULP ≤ 3 (SFPU FTZ for large negative inputs only on Quasar)
 # ─────────────────────────────────────────────────────────────────────────────
 
 
@@ -289,8 +289,8 @@ def test_silu_swish_ops(device, ttnn_op):
     The -88.5..-87.5 boundaries come from a full-negative-domain hardware
     sweep, not the analytic exp-underflow limit (~-104).
 
-    The -88.5 <= x <= -87.5 row applies to WH and Quasar. BH does not flush that band. It computes x * sigmoid(x)
-    in fp64 and rounds it to fp32 instead of torch's float32 golden which is 0 below x = -88.72 (exp(-x) overflows).
+    The -88.5 <= x <= -87.5 row applies to Quasar. WH and BH do not flush that band. They compute x * sigmoid(x)
+    in fp64 and round it to fp32 instead of torch's float32 golden which is 0 below x = -88.72 (exp(-x) overflows).
     x * sigmoid(x) is a normal float until x = -91.9.
     """
     input_tensor = generate_float32_bits()
@@ -307,7 +307,7 @@ def test_silu_swish_ops(device, ttnn_op):
     near_zero_ftz = input_tensor.abs().float() < 2 * SMALLEST_NORMAL_BF16
     assert_ftz_band(result, near_zero_ftz, "near-zero FTZ band")
 
-    if is_blackhole():
+    if is_blackhole() or is_wormhole_b0():
         x64 = input_tensor.to(torch.float64)
         reference = x64 / (1.0 + torch.exp(-x64))
         remaining = ~near_zero_ftz
@@ -331,8 +331,8 @@ def test_silu_swish_ops(device, ttnn_op):
     ],
 )
 @pytest.mark.skipif(
-    not is_blackhole(),
-    reason="only the BH silu kernel keeps x * sigmoid(x) below the sigmoid underflow (#68813)",
+    not (is_blackhole() or is_wormhole_b0()),
+    reason="only the WH and BH silu kernels keep x * sigmoid(x) below the sigmoid underflow",
 )
 def test_silu_swish_below_sigmoid_underflow(device, ttnn_op):
     # Consecutive int32 bit patterns of negative floats are consecutive floats running from -80 to -96

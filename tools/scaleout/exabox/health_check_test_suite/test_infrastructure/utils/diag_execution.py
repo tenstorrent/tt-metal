@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import logging
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -36,6 +37,31 @@ log = logging.getLogger(__name__)
 
 # Grace period between SIGTERM and SIGKILL when killing a timed-out diag run.
 _TERM_GRACE_SECONDS = 10
+
+# Shorter on a cancel: kill, report and upload all have to fit inside the
+# container's stop timeout.
+_CANCEL_GRACE_SECONDS = 5
+
+# Exit code reported when the runner itself got SIGTERM or SIGINT (Slurm cancel or
+# preemption) while the suite ran. A timeout is 137 and test results are 0 or 1.
+# The suite also exits 143 when it gets SIGTERM directly; that run was cut too,
+# so it counts as cancelled as well.
+EXIT_CANCELLED = 128 + signal.SIGTERM
+
+# The launcher turns both into a container stop, so both mean the job was cancelled.
+_CANCEL_SIGNALS = (signal.SIGTERM, signal.SIGINT)
+
+
+class _Cancelled(Exception):
+    pass
+
+
+def _raise_cancelled(signum, frame):
+    # Later signals (docker stop, the client's proxy) must not interrupt the
+    # cancelled run's own reporting.
+    for sig in _CANCEL_SIGNALS:
+        signal.signal(sig, signal.SIG_IGN)
+    raise _Cancelled()
 
 
 def default_diag_runner() -> Path:
@@ -69,6 +95,7 @@ def _build_slurm_command(
     report_path: Path,
     tt_metal_path: Path | None,
     diag_runner: Path | None,
+    extra_args: list[str] | None,
 ) -> tuple[list[str] | None, str]:
     """Bare-Slurm: invoke diag_runner.py directly with the current interpreter."""
     runner = Path(diag_runner) if diag_runner else default_diag_runner()
@@ -77,6 +104,8 @@ def _build_slurm_command(
     cmd = [sys.executable, str(runner), "--tier", tier, "--output", str(report_path)]
     if tt_metal_path is not None:
         cmd += ["--tt-metal-path", str(tt_metal_path)]
+    if extra_args:
+        cmd += list(extra_args)
     return cmd, ""
 
 
@@ -84,6 +113,7 @@ def _build_orchestration_command(
     tier: str,
     report_path: Path,
     tt_metal_path: Path | None,
+    extra_args: list[str] | None,
 ) -> tuple[list[str] | None, str]:
     """Orchestration (k8s): invoke the sibling run_diag.sh bash wrapper.
 
@@ -98,7 +128,17 @@ def _build_orchestration_command(
     cmd = ["bash", str(script), tier, "--output", str(report_path)]
     if tt_metal_path is not None:
         cmd += ["--tt-metal-path", str(tt_metal_path)]
+    if extra_args:
+        cmd += list(extra_args)
     return cmd, ""
+
+
+def _drain(proc: subprocess.Popen, timeout_s: float) -> str:
+    try:
+        output, _ = proc.communicate(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        return ""
+    return output or ""
 
 
 def _execute(cmd: list[str], env: dict, timeout_seconds: int, results_dir: Path) -> tuple[int, str, Path | None]:
@@ -106,7 +146,8 @@ def _execute(cmd: list[str], env: dict, timeout_seconds: int, results_dir: Path)
 
     Returns ``(exit_code, combined_console_output, results_dir | None)``. The
     diag tool exits 1 on FAIL and 0 on PASS/WARN; that status is propagated
-    unchanged. A timeout is reported as exit code 137 (SIGKILL).
+    unchanged. A timeout is reported as exit code 137 (SIGKILL), a SIGTERM or
+    SIGINT to this process as ``EXIT_CANCELLED``.
     """
     log.info("Running diag suite: %s", " ".join(cmd))
     log.info("Results dir: %s", results_dir)
@@ -128,23 +169,35 @@ def _execute(cmd: list[str], env: dict, timeout_seconds: int, results_dir: Path)
         log.error("Failed to start diag suite: %s", exc)
         return 1, f"Failed to start diag suite: {exc}", None
 
+    prev_handlers = {sig: signal.signal(sig, _raise_cancelled) for sig in _CANCEL_SIGNALS}
+    cancelled = False
+    # The outer try also catches a cancel that lands while a timed-out suite
+    # is being killed.
     try:
-        output, _ = proc.communicate(timeout=timeout_seconds)
-        exit_code = proc.returncode
-    except subprocess.TimeoutExpired:
-        elapsed = time.monotonic() - started_at
-        log.error(
-            "Diag suite timed out after %.0f seconds (budget %d); killing",
-            elapsed,
-            timeout_seconds,
-        )
-        kill_process_group(proc, _TERM_GRACE_SECONDS)
-        # Keep whatever the suite emitted before it hung.
         try:
-            output, _ = proc.communicate(timeout=_TERM_GRACE_SECONDS)
+            output, _ = proc.communicate(timeout=timeout_seconds)
+            exit_code = proc.returncode
         except subprocess.TimeoutExpired:
-            output = ""
-        exit_code = 137
+            elapsed = time.monotonic() - started_at
+            log.error(
+                "Diag suite timed out after %.0f seconds (budget %d); killing",
+                elapsed,
+                timeout_seconds,
+            )
+            kill_process_group(proc, _TERM_GRACE_SECONDS)
+            # Keep whatever the suite emitted before it hung.
+            output = _drain(proc, _TERM_GRACE_SECONDS)
+            exit_code = 137
+    except _Cancelled:
+        cancelled = True
+        log.error("Runner got SIGTERM/SIGINT (job cancelled or preempted); killing the diag suite")
+        kill_process_group(proc, _CANCEL_GRACE_SECONDS)
+        output = _drain(proc, _CANCEL_GRACE_SECONDS)
+        exit_code = EXIT_CANCELLED
+    finally:
+        if not cancelled:
+            for sig, handler in prev_handlers.items():
+                signal.signal(sig, handler)
 
     return exit_code, output or "", results_dir
 
@@ -157,6 +210,7 @@ def run_diag_subprocess(
     launch_mode: str = "slurm",
     diag_runner: Path | None = None,
     tt_metal_path: Path | None = None,
+    extra_args: list[str] | None = None,
 ) -> tuple[int, str, Path | None]:
     """Run the diag suite, writing its JSON report + per-test logs into results_dir.
 
@@ -171,9 +225,9 @@ def run_diag_subprocess(
     report_path.unlink(missing_ok=True)
 
     if launch_mode == "orchestration":
-        cmd, err = _build_orchestration_command(tier, report_path, tt_metal_path)
+        cmd, err = _build_orchestration_command(tier, report_path, tt_metal_path, extra_args)
     else:
-        cmd, err = _build_slurm_command(tier, report_path, tt_metal_path, diag_runner)
+        cmd, err = _build_slurm_command(tier, report_path, tt_metal_path, diag_runner, extra_args)
 
     if cmd is None:
         log.error("%s", err)

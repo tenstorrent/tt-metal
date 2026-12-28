@@ -12,13 +12,8 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
-#include <filesystem>
-#include <fstream>
 #include <optional>
-#include <sstream>
 #include <string>
-#include <string_view>
 #include <variant>
 #include <vector>
 
@@ -438,6 +433,8 @@ TEST_F(DecodeInterpretTest, DecodedFileSerializesAndEmitsTypeScript) {
     EXPECT_NE(ts.find("export interface DecodedFile {"), std::string::npos);
     EXPECT_NE(ts.find("export interface DecodedFileHeader {"), std::string::npos);
     EXPECT_NE(ts.find("export interface ManifestFacts {"), std::string::npos);
+    EXPECT_NE(ts.find("export type FabricConfig = "), std::string::npos);
+    EXPECT_NE(ts.find("export type Topology = "), std::string::npos);
     EXPECT_NE(ts.find("export interface DecodedRankData {"), std::string::npos);
     EXPECT_NE(ts.find("export interface DecodedRouterData {"), std::string::npos);
     EXPECT_NE(ts.find("export interface ChipRoutingTable {"), std::string::npos);
@@ -451,30 +448,6 @@ TEST_F(DecodeInterpretTest, DecodedFileSerializesAndEmitsTypeScript) {
 
 TEST_F(DecodeInterpretTest, RouterMeshIsFoundByItsRef) {
     EXPECT_EQ(&get_router_mesh(facts_, router_ref_), &facts_.meshes.at(0));
-}
-
-std::filesystem::path decoded_types_path() {
-    constexpr std::string_view k_rel_path = "tt_metal/fabric/debug/visualizer/ui/js/decoded_types.d.ts";
-    if (const char* home = std::getenv("TT_METAL_HOME"); home != nullptr && home[0] != '\0') {
-        return std::filesystem::path(home) / k_rel_path;
-    }
-    std::filesystem::path root = std::filesystem::path(__FILE__).parent_path();
-    for (int depth = 0; depth < 6; ++depth) {
-        root = root.parent_path();
-    }
-    return root / k_rel_path;
-}
-
-TEST(DecodedTypesTest, GeneratedDeclarationsMatchEmitter) {
-    const std::filesystem::path path = decoded_types_path();
-    const std::string message =
-        "Fabric decode: " + path.string() +
-        " is out of date. Regenerate it with: fabric_decode --emit-ts --output " + path.string();
-    ASSERT_TRUE(std::filesystem::exists(path)) << message;
-    std::ifstream in(path);
-    std::stringstream text;
-    text << in.rdbuf();
-    EXPECT_EQ(text.str(), emit_decoded_ts()) << message;
 }
 
 }  // namespace

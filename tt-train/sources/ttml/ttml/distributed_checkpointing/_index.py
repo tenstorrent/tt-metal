@@ -32,13 +32,14 @@ import secrets
 import shutil
 import struct
 import warnings
+from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Iterator, Sequence, TypeVar
 
 from ._boxes import Box
 from ._errors import CheckpointError, IncompleteCheckpointError, LayoutError, VersionError
-from ._layouts import Transform, transform_from_json
+from ._layouts import FusedSegments, Transform, fused_from_json, transform_from_json
 from ._safetensors import ITEMSIZE, pread_all
 from ._topology import Label
 
@@ -96,6 +97,10 @@ class Entry:
     # Per dim, how many shards the mesh axes other than the tensor's FSDP axis split it into at save: the TP split,
     # which decides the row order of a fused weight (FSDP splits rows already in canonical order).
     tp_split: tuple[int, ...] = field(kw_only=True)
+    # A fused weight's declared segments (names and sizes, in row order), at every TP size; None unless the tensor is a
+    # declared fused weight or one of its optimizer moments.
+    # Load refuses a live tensor whose declaration differs (``check_fused_segments_match``).
+    fused: FusedSegments | None = field(default=None, kw_only=True)
 
 
 @dataclass
@@ -233,6 +238,8 @@ def _entry_to_json(entry: Entry, label_id: int) -> dict:
     if entry.state_path:
         value["state_path"] = list(entry.state_path)
     value["tp_split"] = list(entry.tp_split)
+    if entry.fused is not None:
+        value["fused"] = entry.fused.to_json()
     return value
 
 
@@ -268,6 +275,20 @@ def _transform(key: str, value: Any, global_shape: tuple[int, ...], canonical_sh
             f"{list(canonical_shape)}"
         )
     return transform
+
+
+def _fused(key: str, value: Any, global_shape: tuple[int, ...]) -> FusedSegments:
+    """An entry's fused segments, checked against its global shape: the dim within its rank, the sizes summing to
+    that dim's extent."""
+    try:
+        fused = fused_from_json(value)
+    except LayoutError as err:
+        raise CheckpointError(f"index entry {key!r}: {err}") from None
+    if fused.dim >= len(global_shape) or sum(fused.sizes) != global_shape[fused.dim]:
+        raise CheckpointError(
+            f"index entry {key!r}: fused segments {fused.describe()} do not fit its global shape {list(global_shape)}"
+        )
+    return fused
 
 
 def _entry_from_json(key: str, value: dict, labels: Sequence[Label]) -> Entry:
@@ -330,6 +351,7 @@ def _entry_from_json(key: str, value: dict, labels: Sequence[Label]) -> Entry:
         )
     canonical_shape = _shape(key, "canonical_shape", value["canonical_shape"], ndim)
     transform = _transform(key, value["transform"], global_shape, canonical_shape)
+    fused = _fused(key, value["fused"], global_shape) if "fused" in value else None
     return Entry(
         key=key,
         role=str(value["role"]),
@@ -344,6 +366,7 @@ def _entry_from_json(key: str, value: dict, labels: Sequence[Label]) -> Entry:
         param_ref=value.get("param_ref"),
         state_path=tuple(value.get("state_path", [])),
         tp_split=tuple(tp_split),
+        fused=fused,
     )
 
 
@@ -369,11 +392,28 @@ def _scalar_from_json(value: dict) -> Any:
 _DIR_NAME = re.compile(r"^(?:(?P<prefix>.+)_)?step_(?P<step>\d+)$")
 
 
+def validate_prefix(prefix: str) -> str:
+    """Validate a checkpoint directory *prefix*: must be a ``str`` without path separators, control characters, or DCP
+    staging markers."""
+    if not isinstance(prefix, str):
+        raise TypeError(f"prefix must be str, got {type(prefix).__name__}")
+    if any(ord(ch) < 32 or ch == "\x7f" for ch in prefix):
+        raise ValueError(f"prefix must not contain control characters, got {prefix!r}")
+    if os.sep in prefix or (os.altsep and os.altsep in prefix):
+        raise ValueError(f"prefix must not contain path separators, got {prefix!r}")
+    if PARTIAL_MARK in prefix or REPLACED_MARK in prefix:
+        raise ValueError(
+            f"prefix must not contain reserved markers {PARTIAL_MARK!r} or {REPLACED_MARK!r}, got {prefix!r}"
+        )
+    return prefix
+
+
 def step_dir_name(step: int, prefix: str = "") -> str:
     """``step_0001000``, or ``<prefix>_step_0001000``. ``step`` must not be negative: ``parse_dir_name`` and
     ``find_latest`` would not recognize the name."""
     if int(step) < 0:
         raise ValueError(f"step_dir_name: step must not be negative, got {step}")
+    validate_prefix(prefix)
     name = f"step_{int(step):07d}"
     return f"{prefix}_{name}" if prefix else name
 
@@ -474,21 +514,46 @@ def begin_staging(final_dir: str, nonce: int) -> str:
     return staging
 
 
+def check_target_dir(final_dir: str, overwrite: bool) -> None:
+    """Verify *final_dir* can be committed by a save.
+
+    Without *overwrite*, any existing entry (including a dangling symlink) is refused. With *overwrite*, only a
+    complete checkpoint (``is_complete``) or an empty directory may be replaced — symlinks, regular files, and
+    non-empty non-checkpoint directories are refused so a misdirected path cannot be wiped.
+    """
+    final_dir = final_dir.rstrip(os.sep + (os.altsep or ""))
+    if not os.path.lexists(final_dir):
+        return
+    if not overwrite:
+        raise CheckpointError(f"{final_dir} already exists; pass overwrite=True to replace it")
+    if os.path.islink(final_dir) or not os.path.isdir(final_dir):
+        raise CheckpointError(
+            f"{final_dir} exists and is not a checkpoint directory; refusing to overwrite a file or symlink"
+        )
+    if is_complete(final_dir):
+        return
+    with os.scandir(final_dir) as entries:
+        if any(entries):
+            raise CheckpointError(
+                f"{final_dir} is a non-empty directory that is not a complete checkpoint; refusing to overwrite it"
+            )
+
+
 def finalize_staging(staging: str, final_dir: str, overwrite: bool = False) -> None:
     """Rename the staging directory to its final name after fsyncing it, then fsync the parent.
 
-    Without ``overwrite``, a final directory that exists is refused, and the rename that commits the checkpoint is
+    Without ``overwrite``, an existing destination is refused, and the rename that commits the checkpoint is
     itself the last check: renaming onto a directory that is not empty fails, so a checkpoint another save commits
-    meanwhile is refused here rather than replaced. With ``overwrite`` an existing final directory is first moved aside
-    to ``<final>.replaced-<nonce>`` and deleted once the new one is in place; if it cannot be deleted (busy files on
-    NFS), a warning names it. If moving the new one in fails, the old one is moved back before the error is raised, so
-    a failed overwrite leaves the previous checkpoint where it was."""
-    final_dir = final_dir.rstrip("/")
-    if os.path.exists(final_dir) and not overwrite:
-        raise CheckpointError(f"{final_dir} already exists; pass overwrite=True to replace it")
+    meanwhile is refused here rather than replaced. With ``overwrite`` an existing complete checkpoint (or empty
+    directory) is first moved aside to ``<final>.replaced-<nonce>`` and deleted once the new one is in place; symlinks,
+    regular files, and non-empty non-checkpoint directories are refused. If the replaced directory cannot be deleted
+    (busy files on NFS), a warning names it. If moving the new one in fails, the old one is moved back before the error
+    is raised, so a failed overwrite leaves the previous checkpoint where it was."""
+    final_dir = final_dir.rstrip(os.sep + (os.altsep or ""))
+    check_target_dir(final_dir, overwrite)
     _fsync_dir(staging)
     replaced = None
-    if overwrite and os.path.exists(final_dir):
+    if overwrite and os.path.lexists(final_dir):
         replaced = f"{final_dir}{REPLACED_MARK}{secrets.randbits(31)}"
         os.rename(final_dir, replaced)
     try:
@@ -543,7 +608,7 @@ def check_json(name: str, value: Any) -> Any:
             if not math.isfinite(node):
                 raise CheckpointError(f"{name} at {where}: {node} is not finite and has no JSON form")
             return float(node)
-        if isinstance(node, dict):
+        if isinstance(node, Mapping):
             out = {}
             for key, child in node.items():
                 if not isinstance(key, str):

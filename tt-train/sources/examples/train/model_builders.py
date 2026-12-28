@@ -200,7 +200,7 @@ def _build_llama(cfg: ModelConfig, tp_strategy: TPStrategy) -> Model:
             num_hidden_layers=cfg.num_blocks,
             num_attention_heads=cfg.num_heads,
             num_key_value_heads=spec.num_groups,
-            vocab_size=round_up_to_tile(cfg.vocab_size, 32),
+            vocab_size=cfg.vocab_size,
             max_position_embeddings=cfg.max_sequence_length,
             rope_theta=spec.theta,
             attention_dropout=cfg.dropout_prob,
@@ -275,7 +275,7 @@ def _build_deepseek(cfg: ModelConfig, tp_strategy: TPStrategy) -> Model:
     inter_dim = spec.inter_dim or _default_mlp_inter_dim(cfg.embedding_dim)
     return DeepSeek(
         DeepSeekConfig(
-            vocab_size=round_up_to_tile(cfg.vocab_size, 32),
+            vocab_size=cfg.vocab_size,
             dim=cfg.embedding_dim,
             inter_dim=inter_dim,
             moe_inter_dim=h.moe_inter_dim,
@@ -404,8 +404,8 @@ def parse_model_config(yaml_config: dict) -> ModelConfig:
 def create_model(cfg: ModelConfig, tp_strategy: TPStrategy = TPStrategy.NONE) -> Model:
     """Dispatch on `cfg.model_type` to the registered builder.
 
-    `cfg.vocab_size` is the raw (unpadded) vocab; each builder tile-pads it to a 32-multiple
-    for the model, since the embedding/LM-head weights must be tile-aligned.
+    `cfg.vocab_size` is the unpadded vocabulary size. Llama and DeepSeek pad their weights
+    internally and use the original size to slice or mask padded logits.
 
     ``tp_strategy`` selects tensor / sequence parallelism (llama only; see ``TPStrategy``).
     """

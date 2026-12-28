@@ -15,10 +15,10 @@ from models.demos.deepseek_v3_d_p.tests.kda.utils import (
     kda_device_params,
     reconstruct_state_at_sp_rank,
 )
-from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal
 from models.demos.deepseek_v3_d_p.tt.kda import recurrence
 from models.demos.deepseek_v3_d_p.tt.kda.config import KDARecurrenceProgramConfig
 from models.demos.deepseek_v3_d_p.tt.kda.relay_chunk_scan import OutputNorm
+from tt_py_test_utils_common.measure.accuracy import assert_accurate, assert_equal
 
 pytestmark = run_for_blackhole()
 

@@ -321,9 +321,16 @@ LayerNormInterleavedPlan LayerNormMultiCoreProgramFactory::select_plan(
 
     const bool tile_fits = footprint(false).fits(usable_l1);
     const bool two_pass_fits = footprint(true).fits(usable_l1);
+    // The tile reducer reads FP32 through TF32 SrcA/SrcB, which loses variation below a large row mean, so
+    // Blackhole FP32 layer norm takes the two-pass statistics by default. Only where they need no
+    // reciprocal table: the streaming two-pass kernels read one from the caller.
+    const bool fp32_two_pass_by_default =
+        device->arch() == tt::ARCH::BLACKHOLE && !rms_norm && input_format == tt::DataFormat::Float32 &&
+        (tensor_args.recip_tensor.has_value() ||
+         (two_pass_fits && (!fp32_finalizer_eligible || compact_fp32_finalizer_eligible)));
     plan.use_welford =
         layernorm::select_interleaved_statistics_backend(
-            requested_use_welford,
+            requested_use_welford || fp32_two_pass_by_default,
             device->arch(),
             input_is_row_major,
             fp32_dest_acc_en,

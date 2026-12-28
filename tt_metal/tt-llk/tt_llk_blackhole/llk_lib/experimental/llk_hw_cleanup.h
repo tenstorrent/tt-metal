@@ -8,6 +8,9 @@
 
 #include "ckernel.h"
 #include "ckernel_defs.h"
+#include "hal/cfg.h"
+#include "hal/nop.h"
+#include "hal/sync.h"
 #include "llk_assert.h"
 
 namespace ckernel
@@ -47,7 +50,10 @@ inline void select_cfg_state(const std::uint32_t state_id)
     // select their bank by address.
     if (cfg_state_id != state_id)
     {
-        flip_cfg_state_id();
+        cfg_state_id = 1 - cfg_state_id;
+        hal::cfg::write<hal::cfg::Access::TensixCfgUnit, hal::cfg::CfgStateId::StateID, hal::cfg::Sec::S0>(cfg_state_id);
+        hal::nop::thread();
+        hal::nop::thread();
     }
 }
 
@@ -64,32 +70,32 @@ inline void start()
     static_assert(IS_TRISC_THREAD<thread_id>, "Hardware cleanup requires a TRISC thread.");
 
     // Waits for the thread to go idle, which includes any MOP still being expanded; a separate
-    // mop_sync() adds nothing. The drain must precede the mailbox write below, a RISC store that
+    // mop_expander_idle() adds nothing. The drain must precede the mailbox write below, a RISC store that
     // no Tensix-side wait can order.
-    tensix_sync();
+    hal::sync::wait::thread_idle();
 
     if constexpr (thread_id == ThreadId::UnpackThreadId)
     {
-        mailbox_write(ThreadId::MathThreadId, UNPACK_READY);
-        const std::uint32_t configure = mailbox_read(ThreadId::MathThreadId);
+        hal::sync::mailbox::write<hal::sync::Riscv::Math>(UNPACK_READY);
+        const std::uint32_t configure = hal::sync::mailbox::read<hal::sync::Riscv::Math>();
         LLK_ASSERT(configure == UNPACK_CONFIGURE, "Unexpected unpack cleanup configuration grant.");
     }
     else if constexpr (thread_id == ThreadId::PackThreadId)
     {
-        mailbox_write(ThreadId::MathThreadId, PACK_READY);
-        const std::uint32_t configure = mailbox_read(ThreadId::MathThreadId);
+        hal::sync::mailbox::write<hal::sync::Riscv::Math>(PACK_READY);
+        const std::uint32_t configure = hal::sync::mailbox::read<hal::sync::Riscv::Math>();
         LLK_ASSERT(configure == PACK_CONFIGURE, "Unexpected pack cleanup configuration grant.");
     }
     else
     {
-        const std::uint32_t unpack_ready = mailbox_read(ThreadId::UnpackThreadId);
-        const std::uint32_t pack_ready   = mailbox_read(ThreadId::PackThreadId);
+        const std::uint32_t unpack_ready = hal::sync::mailbox::read<hal::sync::Riscv::Unpack>();
+        const std::uint32_t pack_ready   = hal::sync::mailbox::read<hal::sync::Riscv::Pack>();
         LLK_ASSERT(unpack_ready == UNPACK_READY, "Unexpected cleanup message from unpack thread.");
         LLK_ASSERT(pack_ready == PACK_READY, "Unexpected cleanup message from pack thread.");
 
         // Unpack configures while Math blocks on CONFIGURED.
-        mailbox_write(ThreadId::UnpackThreadId, UNPACK_CONFIGURE);
-        const std::uint32_t configured = mailbox_read(ThreadId::UnpackThreadId);
+        hal::sync::mailbox::write<hal::sync::Riscv::Unpack>(UNPACK_CONFIGURE);
+        const std::uint32_t configured = hal::sync::mailbox::read<hal::sync::Riscv::Unpack>();
         LLK_ASSERT(configured == UNPACK_CONFIGURED, "Unexpected unpack cleanup configuration completion.");
     }
 }
@@ -109,31 +115,31 @@ inline void finish()
     LLK_ASSERT(cfg_state_id == 0, "Blackhole cleanup must exit with configuration state zero selected.");
 
     // Do not hand off while buffered MOP / Tensix config work could overlap the
-    // next owner (or the caller's return into the next MicroOp). tensix_sync() waits for
+    // next owner (or the caller's return into the next MicroOp). thread_idle() waits for
     // the thread to go idle, MOPs still being expanded included.
-    tensix_sync();
+    hal::sync::wait::thread_idle();
 
     if constexpr (thread_id == ThreadId::UnpackThreadId)
     {
-        mailbox_write(ThreadId::MathThreadId, UNPACK_CONFIGURED);
-        const std::uint32_t done = mailbox_read(ThreadId::MathThreadId);
+        hal::sync::mailbox::write<hal::sync::Riscv::Math>(UNPACK_CONFIGURED);
+        const std::uint32_t done = hal::sync::mailbox::read<hal::sync::Riscv::Math>();
         LLK_ASSERT(done == CLEANUP_DONE, "Unexpected unpack cleanup completion.");
     }
     else if constexpr (thread_id == ThreadId::PackThreadId)
     {
-        mailbox_write(ThreadId::MathThreadId, PACK_CONFIGURED);
-        const std::uint32_t done = mailbox_read(ThreadId::MathThreadId);
+        hal::sync::mailbox::write<hal::sync::Riscv::Math>(PACK_CONFIGURED);
+        const std::uint32_t done = hal::sync::mailbox::read<hal::sync::Riscv::Math>();
         LLK_ASSERT(done == CLEANUP_DONE, "Unexpected pack cleanup completion.");
     }
     else
     {
         // Pack configures while Math blocks on CONFIGURED.
-        mailbox_write(ThreadId::PackThreadId, PACK_CONFIGURE);
-        const std::uint32_t configured = mailbox_read(ThreadId::PackThreadId);
+        hal::sync::mailbox::write<hal::sync::Riscv::Pack>(PACK_CONFIGURE);
+        const std::uint32_t configured = hal::sync::mailbox::read<hal::sync::Riscv::Pack>();
         LLK_ASSERT(configured == PACK_CONFIGURED, "Unexpected pack cleanup configuration completion.");
 
-        mailbox_write(ThreadId::UnpackThreadId, CLEANUP_DONE);
-        mailbox_write(ThreadId::PackThreadId, CLEANUP_DONE);
+        hal::sync::mailbox::write<hal::sync::Riscv::Unpack>(CLEANUP_DONE);
+        hal::sync::mailbox::write<hal::sync::Riscv::Pack>(CLEANUP_DONE);
     }
 }
 
