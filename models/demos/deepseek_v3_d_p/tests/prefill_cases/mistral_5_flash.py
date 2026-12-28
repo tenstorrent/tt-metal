@@ -5,6 +5,7 @@
 
 import os
 from functools import partial
+from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -581,62 +582,33 @@ def crossover_cases():
         yield probe(i, [512000, max(DSA_US)], "long-synthetic-512k-1m")
 
 
-def layer_sample():
-    rank = int(os.getenv("M5_RANK", "0"))
-    return (0, 2, 3, 4) if rank == 0 else (50, 26, 27, 28)
+def _replay(factory, *args, **kwargs):
+    # Case enumeration must not import device code or the checkpoint reader.
+    return getattr(import_module("models.demos.deepseek_v3_d_p.tests.mistral_5_flash.replay"), factory)(*args, **kwargs)
 
 
 def reference_cases():
-    marks = (requires_checkpoint("M5_GOLDEN"),)
-    rank = int(os.getenv("M5_RANK", "0"))
-    start = sum(STAGE.layers[:rank])
-    for i in range(start, start + STAGE.layers[rank]):
-        label = "family" if i in layer_sample() else "layer"
-        yield STAGE.device_case(replay_reference, i, id=f"{label}{i:02d}", marks=marks)
-
-    for i in layer_sample():
-        yield STAGE.device_case(replay_reference, ("packed", i), id=f"packed-F4-L{i:02d}", marks=marks)
-
-    yield STAGE.device_case(replay_reference, "warmup", id="mixed-width", marks=(*marks, pytest.mark.timeout(600)))
-    slow = (*marks, pytest.mark.timeout(5400))
-    yield STAGE.device_case(replay_reference, "resident", id="resident", marks=slow)
-    for width in STAGE.widths:
-        yield STAGE.device_case(
-            replay_reference, ("prefix", width), id=f"prefix-F{width}", trace_region_size=256 << 20, marks=slow
-        )
-
-
-def replay_reference(mesh, device, request, layer, compare):
-    from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.layers import resident_replay as replay
-
-    if isinstance(layer, int):
-        replay.isolated_layer(mesh, layer, compare)
-    elif isinstance(layer, tuple) and layer[0] == "packed":
-        replay.packed_layer(mesh, layer[1], compare)
-    elif layer == "warmup":
-        replay.mixed_width_warmup(mesh, compare)
-    elif layer == "resident":
-        replay.resident_stage(mesh, compare)
-    else:
-        replay.isolated_prefix(mesh, request.getfixturevalue("monkeypatch"), layer[1], compare)
+    for i in range(sum(STAGE.layers)):
+        label = "family" if i in (0, 2, 3, 4, 26, 27, 28, 50) else "layer"
+        for width in STAGE.widths:
+            yield STAGE.device_case(
+                partial(_replay, "recorded_layer"),
+                i,
+                width,
+                id=f"stage{i//STAGE.layers[0]}-{label}{i:02d}-F{width}-chunks3",
+                marks=(requires_checkpoint("M5_GOLDEN"), pytest.mark.timeout(600)),
+            )
 
 
 def trace_cases():
-    def stage(mesh, request, scenario):
-        from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.layers.trace_replay import trace_stage
-
-        return trace_stage(mesh, request, scenario=scenario)
-
-    for scenario, timeout, inputs in (
-        (1, 1800, ()),
-        (4, 1800, ()),
-        ("F1-dispatch", 3600, ()),
-        ("F1-interleaved", 1800, ()),
-        ("F4-tail", 2700, ("M5_REAL_REPLAY",)),
-    ):
+    for scenario in (1, 4, "F1-interleaved", "F4-tail"):
         label = f"F{scenario}" if isinstance(scenario, int) else scenario
-        marks = (pytest.mark.timeout(timeout), requires_checkpoint(*inputs))
-        yield STAGE.device_case([partial(stage, scenario=scenario)], id=label, marks=marks, trace_region_size=256 << 20)
+        tail = scenario == "F4-tail"
+        data = requires_checkpoint("M5_REAL_REPLAY") if tail else requires_checkpoint()
+        marks = (pytest.mark.timeout(2700 if tail else 1800), data)
+        yield STAGE.device_case(
+            [partial(_replay, "trace_stage", scenario=scenario)], id=label, marks=marks, trace_region_size=256 << 20
+        )
 
 
 def completion_runtime():

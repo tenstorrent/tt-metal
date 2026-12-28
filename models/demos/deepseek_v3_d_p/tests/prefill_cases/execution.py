@@ -3,7 +3,7 @@
 
 """Run equivalent prefill schedules against independent user slots on the same mesh."""
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass
 
@@ -15,6 +15,32 @@ from models.demos.common.prefill.chunk_layout import pack_forward_tokens, rotate
 from models.demos.common.prefill.prefill_chunk import PrefillChunk, pad_chunks
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import mesh_shard_dims
 from tt_py_test_utils_common.utils_for_testing import comp_pcc
+
+
+@dataclass(frozen=True)
+class StreamBar:
+    """One stream's bars against the trace: PCC at least ``pcc`` and NRMSE at most ``nrmse`` (``None``: PCC only)."""
+
+    pcc: float
+    nrmse: float | None = None
+
+
+@dataclass(frozen=True)
+class LayerReplay:
+    """One resident block. Inputs supply (args, kwargs), and readers return named host tensors.
+
+    A limit is a stream bar, a (similarity, minimum) pair, or None for an exact match.
+    Read persistent cache rows at the end. Read overwritten state in the write callback.
+    """
+
+    forward: Callable
+    inputs: Callable
+    read_output: Callable
+    reference: dict[str, torch.Tensor]
+    limits: dict[str, StreamBar | tuple[Callable, float] | None]
+    read_cache: Callable | None = None
+    read_write: Callable | None = None
+    slot: int = 0
 
 
 @dataclass(frozen=True)
@@ -38,7 +64,9 @@ class TraceSchedule:
     sequences: Iterable[TraceSequence] = ()
     completion_layers: tuple[int, ...] = ()
     dispatch_from: int | None = None
-    stage_inputs: bool = False
+    wire_words: tuple[torch.Tensor, ...] = ()
+    resources: dict | None = None
+    state_fields: int | None = None
     full_loop_batches: list[list[PrefillChunk]] | None = None
 
 

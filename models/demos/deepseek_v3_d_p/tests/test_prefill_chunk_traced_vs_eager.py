@@ -174,9 +174,9 @@ class _TraceDriver:
                 out = rt.prefill_forward(x, self.state, chunks, request_id=request_id, metadata_msg=msg)
         if not eager:
             assert self.mesh.num_program_cache_entries() == self.programs, chunks
-        if hasattr(self.state, "live_prefixes"):
+        if hasattr(rt, "live_prefixes"):
             self.ends.update((c.slot_id, c.actual_end) for c in chunks if not c.is_empty)
-            assert self.state.live_prefixes == self.ends
+            assert rt.live_prefixes == self.ends
         return out
 
     def _sequence(self, seq, pages, queued=None):
@@ -255,6 +255,8 @@ class _TraceDriver:
             for layer, fields in self.read_state(slot, 0, end).items():
                 for key, tensor in fields.items():
                     result[layer, key] = _digest(tensor)
+            if self.schedule.state_fields is not None:
+                assert len(result) - 1 == self.schedule.state_fields
             return result
 
         controls = {}
@@ -291,11 +293,18 @@ class _TraceDriver:
         assert before == _allocation(self.mesh)
 
     def run(self, monkeypatch):
+        for name, (actual, expected) in (self.schedule.resources or {}).items():
+            assert actual == expected, name
         if self.schedule.full_loop_batches is not None:
             self._full_loop(self.schedule.full_loop_batches, monkeypatch)
-        elif self.schedule.stage_inputs:
+        elif self.schedule.wire_words:
             (seq,) = self.schedule.sequences
             queued = [(self.inputs(i, b)(), self._message(b)) for i, b in enumerate(seq.batches)]
+            # Compare the real socket words on every TP column, including pad sentinels.
+            for (ids, _), words in zip(queued, self.schedule.wire_words, strict=True):
+                shape = (*self.mesh.shape, self.rows)
+                actual = torch.stack([ttnn.to_torch(t) for t in ttnn.get_device_tensors(ids)])
+                torch.testing.assert_close(actual.int().reshape(shape), words.expand(shape), rtol=0, atol=0)
             self.received = self.rt.claim_persistent_input()
             assert self.received is not None
             self._capture()
@@ -321,6 +330,10 @@ class _TraceDriver:
 def test_traced_matches_eager(mesh_device, device_params, request, stages, monkeypatch):
     """Require exact equality on each live output and every corresponding state tensor."""
     mesh_device.enable_program_cache()
+    assert (
+        ttnn.get_memory_view(mesh_device, ttnn.BufferType.L1_SMALL).total_bytes_per_bank
+        == device_params["l1_small_size"]
+    )
     count = 0
     for build in stages:
         with build(mesh_device, request) as stage:

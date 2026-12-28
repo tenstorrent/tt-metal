@@ -12,10 +12,13 @@ import torch
 
 import ttnn
 from models.demos.common.prefill.prefill_chunk import EMPTY_CHUNK, PrefillChunk
-from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.layers.resident_replay import replay_input
-from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.mesh import load_only, read
+from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.replay import load_only, read, replay_input
 from models.demos.deepseek_v3_d_p.tests.prefill_cases.execution import interleaved_errors
-from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_5_flash import flash_stage_mesh, flash_stage_reader
+from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_5_flash import (
+    flash_stage_mesh,
+    flash_stage_reader,
+    requires_checkpoint,
+)
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import CHUNK
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.transformer import FlashDecoderStage
 
@@ -217,3 +220,59 @@ def test_interleaved_split_stage(mesh_device, device_params, monkeypatch, cfg):
         for user in range(2):
             a, b = (read_state(layer.layer, slot, 2 * CHUNK) for slot in (user, user + 2))
             torch.testing.assert_close(a, b, rtol=0, atol=0)
+
+
+@flash_stage_mesh()
+@requires_checkpoint()
+def test_embedding_and_readout(mesh_device, device_params, request, monkeypatch):
+    """Exercise all three planes on the production embedding and the validation readout."""
+    from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.model import NemoChonkReference
+    from models.demos.deepseek_v3_d_p.tt.runners.input_prep import _upload_ids
+
+    mesh, ref = mesh_device, NemoChonkReference(os.environ["M5_CHECKPOINT"], layers=[])
+    request.addfinalizer(ref.ckpt.close)
+    load_only(monkeypatch, ())
+    model = FlashDecoderStage(mesh, ref, 0, users=1, forward_chunks=1)
+    vocab = ref.cfg["vocab_size"]
+    ids = torch.randint(0, vocab, (CHUNK,), generator=torch.Generator().manual_seed(226))
+    ids.view(4, -1)[:, :3] = torch.tensor([0, 11, vocab - 1])
+    out = model.embed(_upload_ids(ids.reshape(mesh.shape[0], 1, -1), mesh, tuple(mesh.shape), 0))
+    read_logit, gamma, weight = ref.head_weights()
+    sample = torch.linspace(0, vocab - 1, 1024).long()
+    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.wide import reader_mix
+    from models.demos.deepseek_v3_d_p.tt.projections import hifi4_fp32_config
+
+    shape = tuple(mesh.shape)
+    composer = ttnn.ConcatMesh2dToTensor(mesh, mesh_shape=shape, dims=(2, 3))
+    mix = reader_mix(mesh, read_logit)
+    compute = hifi4_fp32_config(mesh)
+    assert compute.math_fidelity == ttnn.MathFidelity.HiFi4 and compute.fp32_dest_acc_en
+    gamma_dev = ttnn.from_torch(
+        gamma.bfloat16().reshape(1, 1, 1, -1),
+        layout=ttnn.TILE_LAYOUT,
+        device=mesh,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+    )
+    projection = ttnn.from_torch(
+        weight[sample].T.contiguous(),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=mesh,
+        mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=shape, dims=(None, 1)),
+    )
+
+    def logits_for(x):
+        hidden = ttnn.all_gather(mix(x), dim=3, cluster_axis=1, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        norm = ttnn.rms_norm(hidden, weight=gamma_dev, epsilon=ref.eps, compute_kernel_config=compute)
+        scores = ttnn.linear(norm, projection, dtype=ttnn.float32, compute_kernel_config=compute)
+        return ttnn.to_torch(scores, mesh_composer=composer).reshape(-1, len(sample))
+
+    streams = ttnn.to_torch(out, mesh_composer=composer)[0].transpose(0, 1)
+    assert torch.equal(streams, ref.embed_weight()[ids].unsqueeze(1).expand(-1, 3, -1))
+    logits = logits_for(out)
+    expected = ref.final_norm(streams.reshape(-1, ref.H).float()) @ weight[sample].float().T
+    assert logits.dtype == torch.float32 and (logits - expected).norm() / expected.norm() <= 0.02
+    end = CHUNK // shape[0]
+    tile = ttnn.slice(out, [0, 0, end - ttnn.TILE_SIZE, 0], [1, out.shape[1], end, out.shape[-1]])
+    last = logits_for(tile)[-1]
+    assert last.isfinite().all() and last.argmax().item() == logits[-1].argmax().item()
