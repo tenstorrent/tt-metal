@@ -245,3 +245,75 @@ def test_paged_fused_update_cache_rejects_mixed_dtypes(cache_dtypes, input_dtype
 
     with expect_error(RuntimeError, error):
         ttnn.experimental.paged_fused_update_cache(caches[0], inputs[0], caches[1], inputs[1], update_idxs=[5])
+
+
+@pytest.mark.parametrize(
+    "idx_grid, idx_rows, covered",
+    [
+        (((0, 0), (3, 1)), 8, True),
+        (((0, 0), (3, 0)), 4, False),
+        (((0, 2), (3, 3)), 8, False),
+    ],
+    ids=["all_input_cores", "input1_cores_only", "other_cores"],
+)
+def test_paged_fused_update_cache_sharded_update_idxs_coverage(idx_grid, idx_rows, covered, device, expect_error):
+    """A sharded update_idxs is read in place on every input core, so every input core must hold a shard of it."""
+    num_users, seq_len, head_dim = 4, 128, 64
+    positions = [5, 40, 77, 100]
+
+    def height_sharded(start, end, shard_shape):
+        grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(*start), ttnn.CoreCoord(*end))})
+        shard_spec = ttnn.ShardSpec(grid, list(shard_shape), ttnn.ShardOrientation.ROW_MAJOR)
+        return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard_spec)
+
+    caches = [
+        ttnn.from_torch(
+            torch.zeros(num_users, 1, seq_len, head_dim), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
+        )
+        for _ in range(2)
+    ]
+    values = [[3.0 + user for user in range(num_users)], [10.0 + user for user in range(num_users)]]
+    inputs = [
+        ttnn.from_torch(
+            torch.tensor(row_values).reshape(1, num_users, 1, 1).expand(1, num_users, 32, head_dim).contiguous(),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=device,
+            memory_config=height_sharded((0, row), (num_users - 1, row), (32, head_dim)),
+        )
+        for row, row_values in enumerate(values)
+    ]
+
+    def int32_rows(rows, memory_config):
+        return ttnn.from_torch(
+            torch.tensor(rows, dtype=torch.int32),
+            dtype=ttnn.int32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=device,
+            memory_config=memory_config,
+        )
+
+    # Leave another position in free L1, where a core without a shard would read it.
+    grid_size = device.compute_with_storage_grid_size()
+    num_cores = grid_size.x * grid_size.y
+    stale = int32_rows(
+        [[3] * num_users] * num_cores, height_sharded((0, 0), (grid_size.x - 1, grid_size.y - 1), (1, num_users))
+    )
+    ttnn.deallocate(stale)
+    update_idxs = int32_rows([positions] * idx_rows, height_sharded(*idx_grid, (1, num_users)))
+
+    def update():
+        ttnn.experimental.paged_fused_update_cache(
+            caches[0], inputs[0], caches[1], inputs[1], update_idxs_tensor=update_idxs
+        )
+
+    if not covered:
+        with expect_error(RuntimeError, "must hold a shard on every input core"):
+            update()
+        return
+    update()
+    for cache, row_values in zip(caches, values):
+        expected = torch.zeros(num_users, 1, seq_len, head_dim)
+        for user in range(num_users):
+            expected[user, 0, positions[user]] = row_values[user]
+        assert torch.equal(ttnn.to_torch(cache).float(), expected)

@@ -564,3 +564,73 @@ def test_sdpa_decode_head_dim_not_divisible_by_dst_size(device, d, reset_seeds):
         sharded_out=False,
         override_k_chunk_size=128,
     )
+
+
+@pytest.mark.parametrize(
+    "cur_pos_ranges, cur_pos_rows, grid_size, covered",
+    [
+        ([((0, 0), (7, 0))], 8, (8, 1), True),
+        ([((0, 0), (4, 0)), ((0, 1), (2, 1))], 8, (5, 2), True),
+        ([((0, 0), (3, 0))], 4, (8, 1), False),
+        ([((0, 1), (7, 1))], 8, (8, 1), False),
+        ([((0, 0), (7, 0))], 4, (8, 1), False),
+    ],
+    ids=["sdpa_grid", "active_cores_only", "half_of_sdpa_grid", "other_row", "fewer_shards_than_cores"],
+)
+def test_sdpa_decode_sharded_cur_pos_coverage(device, cur_pos_ranges, cur_pos_rows, grid_size, covered, expect_error):
+    """
+    A sharded cur_pos is read in place on every active SDPA core, so each of them must hold a copy.
+    K is zero and V[t] = t / 256, so user b's output is cur_pos[b] / 512 everywhere.
+    """
+    b, nh, nkv, s, d = 8, 8, 1, 256, 128
+    positions = [37, 77, 117, 157, 197, 237, 250, 201]
+
+    def height_sharded(ranges):
+        grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(*start), ttnn.CoreCoord(*end)) for start, end in ranges])
+        shard_spec = ttnn.ShardSpec(grid, [1, b], ttnn.ShardOrientation.ROW_MAJOR)
+        return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard_spec)
+
+    def int32_rows(rows, memory_config):
+        return ttnn.from_torch(
+            torch.tensor(rows, dtype=torch.int32),
+            dtype=ttnn.int32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=device,
+            memory_config=memory_config,
+        )
+
+    def to_device(tensor):
+        return ttnn.from_torch(tensor, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+
+    torch.manual_seed(0)
+    tt_q = to_device(torch.randn(1, b, nh, d))
+    tt_k = to_device(torch.zeros(b, nkv, s, d))
+    tt_v = to_device((torch.arange(s).float() / 256).reshape(1, 1, s, 1).expand(b, nkv, s, d).contiguous())
+
+    # Leave another position in free L1, where a core without a shard would read it.
+    device_grid = device.compute_with_storage_grid_size()
+    num_cores = device_grid.x * device_grid.y
+    stale = int32_rows([[3] * b] * num_cores, height_sharded([((0, 0), (device_grid.x - 1, device_grid.y - 1))]))
+    ttnn.deallocate(stale)
+    cur_pos = int32_rows([positions] * cur_pos_rows, height_sharded(cur_pos_ranges))
+
+    def decode():
+        return ttnn.transformer.scaled_dot_product_attention_decode(
+            tt_q,
+            tt_k,
+            tt_v,
+            cur_pos_tensor=cur_pos,
+            scale=d**-0.5,
+            program_config=ttnn.SDPAProgramConfig(
+                compute_with_storage_grid_size=grid_size, q_chunk_size=32, k_chunk_size=128
+            ),
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+
+    if not covered:
+        with expect_error(RuntimeError, "must hold a copy on every active SDPA core"):
+            decode()
+        return
+    output = ttnn.to_torch(decode()).float()[:, :, :nh, :]
+    expected = torch.tensor([position / 512 for position in positions]).reshape(1, b, 1, 1).expand(1, b, nh, d)
+    assert (output - expected).abs().max() < 0.02

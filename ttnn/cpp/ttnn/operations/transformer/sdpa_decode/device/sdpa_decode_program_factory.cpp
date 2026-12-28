@@ -4,6 +4,7 @@
 
 #include "sdpa_decode_device_operation.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <climits>
 #include <cmath>
@@ -377,6 +378,30 @@ ProgramDescriptor SdpaDecodeDeviceOperation::create_descriptor(
             CoreCoord core = {i % grid_size.x, i / grid_size.x};
             (i < num_active_cores ? core_group : core_group_idle).push_back(core);
         }
+    }
+
+    // A sharded cur_pos (read when causal) or page_table is read in place (aliased CB) on every active core, so each
+    // active core must hold its own copy; idle cores return before reading them.
+    auto check_index_on_active_cores = [&](const auto& t, const char* name) {
+        const auto& spec = t.shard_spec().value();
+        const uint32_t num_shards = tt::div_up(t.physical_volume() / t.padded_shape()[-1], spec.shape[0]);
+        const auto data_cores =
+            corerange_to_cores(spec.grid, num_shards, spec.orientation == tt::tt_metal::ShardOrientation::ROW_MAJOR);
+        for (const auto& core : core_group) {
+            TT_FATAL(
+                std::find(data_cores.begin(), data_cores.end(), core) != data_cores.end(),
+                "Sharded {} must hold a copy on every active SDPA core, but core {} has none (shard grid {}, {} shards)",
+                name,
+                core,
+                spec.grid,
+                num_shards);
+        }
+    };
+    if (is_cur_pos_tensor_sharded && is_causal) {
+        check_index_on_active_cores(cur_pos_tensor.value(), "cur_pos");
+    }
+    if (is_page_table_sharded) {
+        check_index_on_active_cores(page_table_tensor.value(), "page_table");
     }
 
     // ========== Physical Core Coordinate Maps ==========
