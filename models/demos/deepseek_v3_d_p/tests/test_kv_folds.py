@@ -19,7 +19,9 @@ import ttnn
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.synthetic_folds import DROPPED_KEY_DIM, save_synthetic_folds
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import TtIndexer
 from models.demos.deepseek_v3_d_p.tt.mla.mla import ttMLA
+from models.demos.deepseek_v3_d_p.tt.mtp_prefill.tt_mtp import TtFusedMTP, TtMTPModule
 from models.demos.deepseek_v3_d_p.tt.runners.weight_categories import MLA, missing_trunk_categories
+from models.demos.deepseek_v3_d_p.tt.tt_distributed_rms_norm import TtDistributedRmsNorm
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_block import TtPrefillBlock
 from models.demos.deepseek_v3_d_p.utils.fast_cache_checker import init_checker, report_and_clear
 from models.demos.deepseek_v3_d_p.utils.kv_folds import (
@@ -209,13 +211,11 @@ def test_folded_weights_have_their_own_cache_files(tmp_path):
 
 
 def test_a_kv_only_last_layer_needs_its_folded_files(tmp_path):
-    """A cache with only unfolded files is incomplete for a folded stage that ends on a layer with its own indexer,
-    whether or not a checkpoint is there to build the rest from."""
+    """A stage that ends on a layer with its own indexer builds its folded weights when the cache has only unfolded."""
     path, layer = tmp_path / "folds.safetensors", 6
     _save_fold(path, _key_fold(), layer=layer)
     cache = tmp_path / "cache"
     cache.mkdir()
-    (cache / f"layer_{layer}.attn_norm_weight.tensorbin").touch()
     for name, suffix in ttMLA.kv_weight_suffixes(ttnn.bfloat8_b).items():
         (cache / f"layer_{layer}.mla.{name}{suffix}").touch()
 
@@ -234,28 +234,41 @@ def test_a_kv_only_last_layer_needs_its_folded_files(tmp_path):
             hf_config=SimpleNamespace(has_indexer=True, index_key_folds=folds),
         ).get(MLA)
 
-    def cache_only_complete(folds):
-        init_checker(cache)
-        try:
-            return TtPrefillBlock.check_cache_complete(
-                cache,
-                layer,
-                is_dense=False,
-                kv_only=True,
-                hf_config=SimpleNamespace(q_lora_rank=Q_LORA, has_indexer=True, index_key_folds=folds),
-            )
-        finally:
-            report_and_clear()
-
     def write(fold):
         for pattern in TtIndexer.cache_globs(f"layer_{layer}.mla", fold=fold):
             (cache / pattern.replace("*", "layout_TILE")).touch()
 
     write(None)
     assert missing_mla(None) is None and missing_mla(path) == [layer]
-    assert not cache_only_complete(path)
     write(_key_fold())
-    assert missing_mla(path) is None and cache_only_complete(path)
+    assert missing_mla(path) is None
+
+
+@pytest.mark.parametrize("kv_only", [False, True], ids=["full", "kv_only"])
+def test_the_mtp_module_needs_its_folded_files(tmp_path, monkeypatch, kv_only):
+    """A cache that holds the MTP layer's indexer under its unfolded names only is incomplete with folds."""
+    path, layer = tmp_path / "folds.safetensors", 78
+    _save_fold(path, _key_fold(), layer=layer)
+    for module in (TtFusedMTP, TtPrefillBlock, TtDistributedRmsNorm):
+        monkeypatch.setattr(module, "check_cache_complete", lambda *_, **__: True)
+
+    def complete(folds):
+        init_checker(tmp_path)
+        try:
+            return TtMTPModule.check_cache_complete(
+                tmp_path, layer, kv_only=kv_only, hf_config=SimpleNamespace(index_key_folds=folds)
+            )
+        finally:
+            report_and_clear()
+
+    def write(fold):
+        for pattern in TtIndexer.cache_globs(f"layer_{layer}.mla", key_only=kv_only, fold=fold):
+            (tmp_path / pattern.replace("*", "layout_TILE")).touch()
+
+    write(None)
+    assert complete(None) and not complete(path)
+    write(_key_fold())
+    assert complete(path)
 
 
 def test_spreading_matrix_keeps_the_last_value():
