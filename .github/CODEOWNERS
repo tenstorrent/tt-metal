@@ -469,6 +469,7 @@ ttnn/cpp/ttnn/operations/experimental/deepseek_prefill/**/CMakeLists.txt @tensto
 ttnn/cpp/ttnn/operations/experimental/deepseek/ @tenstorrent/cse-developer-ttnn
 ttnn/cpp/ttnn/operations/experimental/deepseek/**/CMakeLists.txt @tenstorrent/cse-developer-ttnn @tenstorrent/metalium-developers-infra
 ttnn/cpp/ttnn/operations/experimental/diagnostics/ @nmilicevicTT @avelickovTT @pavlepopovic @ianastasijevicTT @mbezuljTT @smohammadiTT @tcolacoTT @ctr-nradojevicTT
+ttnn/cpp/ttnn/operations/experimental/diagnostics/**/CMakeLists.txt @nmilicevicTT @avelickovTT @pavlepopovic @ianastasijevicTT @mbezuljTT @smohammadiTT @tcolacoTT @ctr-nradojevicTT @tenstorrent/metalium-developers-infra
 ttnn/cpp/ttnn/operations/experimental/experimental_nanobind.cpp @mbezuljTT @ppetrovicTT @pavlepopovic @tenstorrent/metalium-developers-ops-leads
 ttnn/cpp/ttnn/operations/experimental/fused_msda/ @ctr-mmicicTT @ctr-ikasicTT @ctr-mdukicTT
 ttnn/cpp/ttnn/operations/experimental/fused_msda/**/CMakeLists.txt @ctr-mmicicTT @ctr-ikasicTT @ctr-mdukicTT @tenstorrent/metalium-developers-infra
@@ -632,6 +633,7 @@ tests/ttnn/unit_tests/operations/experimental/indexed_page_cache/ @tenstorrent/m
 tests/ttnn/unit_tests/operations/experimental/moe_block/ @tenstorrent/metalium-developers-ds-prefill
 tests/ttnn/integration_tests/deepseek_moe/ @tenstorrent/metalium-developers-ds-prefill
 tt_py_test_utils_common/moe_block_op_checks.py @tenstorrent/metalium-developers-ds-prefill
+tt_py_test_utils_common/measure/ @tenstorrent/metalium-developers-ds-prefill
 tests/ttnn/unit_tests/operations/experimental/test_attn_res_*.py @tenstorrent/metalium-developers-ds-prefill
 tests/ttnn/unit_tests/operations/experimental/all_to_all_matmul/ @tenstorrent/metalium-developers-ops-leads @tenstorrent/tt-ops-code-gen
 tests/ttnn/unit_tests/operations/experimental/indexer_fused/ @tenstorrent/metalium-developers-ops-leads @tenstorrent/tt-ops-code-gen

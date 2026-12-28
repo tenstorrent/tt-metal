@@ -25,6 +25,7 @@ from models.demos.common.prefill.adapter import (
     selected_adapter,
     validate_manifest_model,
 )
+from models.demos.common.prefill.packed_activations import tile_aligned_chunks
 from models.demos.common.prefill.prefill_chunk import CHUNK_BYTES
 from models.demos.common.prefill.prefill_chunk import SHUTDOWN_WORD as SHUTDOWN_METADATA_WORD
 from models.demos.common.prefill.prefill_chunk import WARMUP_WORD as WARMUP_METADATA_WORD
@@ -54,7 +55,7 @@ from models.demos.common.prefill.runners.migration import (
     migration_table_path,
     setup_kv_chunk_table,
 )
-from models.demos.common.prefill.runners.pass_schedule import builds_kv_chunk_table
+from models.demos.common.prefill.runners.pass_schedule import RankSlice, builds_kv_chunk_table
 from models.demos.common.prefill.runners.runner_utils import (
     MTP_PAD_TOKEN_ID,
     SP_AXIS,
@@ -374,9 +375,6 @@ assert not (
     f"({ADAPTER.name!r}: {getattr(ADAPTER, 'supports_traced_media', False)}) and PREFILL_LAYER_ACK_D2H=1"
 )
 assert not (MEDIA_MAX_REFS and MTP_LEVELS), "PREFILL_MEDIA_MAX_REFS>0 does not support PREFILL_MTP_LEVELS>0"
-assert not (
-    MEDIA_MAX_REFS and DFLASH_ENABLED
-), "PREFILL_MEDIA_MAX_REFS>0 with PREFILL_DFLASH=1 is not tested: run media without the DFlash drafter"
 # The H2D metadata is its own socket transfer to a fixed L1 address, not part of the token page; it only has to fit
 # one page. The service refuses a larger one at construction, and this check names PREFILL_MEDIA_MAX_REFS first.
 _H2D_PAGE_BYTES = (
@@ -647,6 +645,13 @@ class D2DBoundary:
         return [m for f in fields(self) if getattr(self, f.name) is not None for m in _members(getattr(self, f.name))]
 
 
+def _d2d_packed_chunks() -> int:
+    # All packed forwards put the live count first in the metadata and the live
+    # chunks first on every SP shard. Only the primary activation is shortened.
+    # Indexer, lookahead and other auxiliary segments keep their complete layout.
+    return FORWARD_CHUNKS if tile_aligned_chunks(CHUNK_SIZE, _sp) else 1
+
+
 def build_d2d_pipeline_endpoints(
     mesh_device,
     layout: StageLayout,
@@ -700,6 +705,7 @@ def build_d2d_pipeline_endpoints(
             sender_worker_cores=workers,
             receiver_worker_cores=workers,
             metadata_size_bytes=D2D_METADATA_SIZE_BYTES,
+            packed_chunks=_d2d_packed_chunks(),
             share_fabric_links=True,
             socket_buffer_type=ttnn.BufferType.L1,
         )
@@ -763,6 +769,7 @@ def _build_row_block_endpoints(
             sender_worker_cores=workers,
             receiver_worker_cores=workers,
             metadata_size_bytes=D2D_METADATA_SIZE_BYTES,
+            packed_chunks=_d2d_packed_chunks(),
             share_fabric_links=True,
             socket_buffer_type=ttnn.BufferType.L1,
         )
@@ -1165,7 +1172,8 @@ def _write_chunk(bufs: PerChunkBuffers, act: ttnn.Tensor, k: int, rows: int, for
     if bufs.out is None:
         shape = list(act.shape)
         kw = dict(dtype=act.dtype, layout=act.layout, device=act.device(), memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        bufs.zero_chunk = ttnn.zeros(shape, **kw)
+        if _d2d_packed_chunks() == 1:
+            bufs.zero_chunk = ttnn.zeros(shape, **kw)
         shape[2] = forward_rows
         bufs.out = ttnn.zeros(shape, **kw)
     ttnn.fill_cache(bufs.out, act, batch_idx=0, update_idx=k * rows)
@@ -1184,7 +1192,8 @@ def _prefill_chunks(
 ):
     """A packed forward run one non-empty chunk at a time through prefill_chunk, chunk k as request_id + k, with
     its own media refs as chunk 0. Returns None on the last rank, else ``bufs.out``: the activation in the packed
-    layout, empty chunks as zero rows. ``bufs.out`` is rewritten by the next forward, so the caller must not free it."""
+    layout. Shortened D2D sends read only live rows. Full sends also require zeroed empty slots.
+    ``bufs.out`` is rewritten by the next forward, so the caller must not free it."""
     rows = CHUNK_SIZE // _sp
     dev = inp.device()
     last = runtime.config.is_last_rank
@@ -1212,9 +1221,10 @@ def _prefill_chunks(
         ttnn.deallocate(inp)
     if last:
         return None
-    for k in range(len(real), bufs.written):
-        ttnn.fill_cache(bufs.out, bufs.zero_chunk, batch_idx=0, update_idx=k * rows)
-    bufs.written = len(real)
+    if bufs.zero_chunk is not None:
+        for k in range(len(real), bufs.written):
+            ttnn.fill_cache(bufs.out, bufs.zero_chunk, batch_idx=0, update_idx=k * rows)
+        bufs.written = len(real)
     return bufs.out
 
 
@@ -1734,6 +1744,18 @@ def _runner_mesh(rank: int, num_ranks: int):
     ttnn.close_mesh_device(mesh_device)
 
 
+def _rank_layer_fields(first_pos: int, num_pos: int, rank_slice: RankSlice | None) -> str:
+    """Rank log fields used by the CI summary to associate completions with stages."""
+    positions = f"[{first_pos}, {first_pos + num_pos})"
+    if rank_slice is None:
+        return f"layers={positions}"
+    first = rank_slice.first_layer
+    return (
+        f"passes={positions} loop_passes={rank_slice.loop_passes} "
+        f"layers=[{first}, {first + rank_slice.num_layers}) acks={positions}"
+    )
+
+
 def main() -> None:
     if ADAPTER is None:
         raise ValueError("Set PREFILL_MODEL or PREFILL_MANIFEST before loading the runner")
@@ -1775,26 +1797,18 @@ def main() -> None:
         ), f"PREFILL_PP_LAYER_OFFSET={PP_LAYER_OFFSET} puts rank {rank} past layer {MODEL_POSITIONS}"
         kv_only_last_layer = kv_only_last_layer and first_layer_idx + num_my_layers == MODEL_POSITIONS
     loop_passes = None
-    positions = ""
-    acks = ""
-    if PASS_SCHEDULE is not None:
-        # The ids its trunk positions ack under, in run order (pass_schedule.loop_ack_id): a later loop pass acks
-        # past the model's layers, so the CI summary times this rank's stage by these, not by its layers.
-        ack_runs = PASS_SCHEDULE.ack_ranges(first_layer_idx, num_my_layers)
-        acks = "acks=" + "+".join(f"[{lo}, {hi})" for lo, hi in ack_runs) + " "
-        # The rank's pass positions -> the blocks it builds and the loop passes it runs them in.
-        first_pos, num_pos = first_layer_idx, num_my_layers
-        rank_slice = PASS_SCHEDULE.rank_slice(first_pos, num_pos)
+    first_pos, num_pos = first_layer_idx, num_my_layers
+    rank_slice = PASS_SCHEDULE.rank_slice(first_pos, num_pos) if PASS_SCHEDULE is not None else None
+    if rank_slice is not None:
         first_layer_idx, num_my_layers, loop_passes = (
             rank_slice.first_layer,
             rank_slice.num_layers,
             rank_slice.loop_passes,
         )
-        positions = f"passes=[{first_pos}, {first_pos + num_pos}) loop_passes={loop_passes} "
     print(
         f"[pp rank {rank}/{num_ranks}] stage={stage}/{num_stages} host_rank={layout.host_rank_of(rank)} "
-        f"mesh={GLOBAL_MESH_SHAPE} {positions}layers=[{first_layer_idx}, "
-        f"{first_layer_idx + num_my_layers}) {acks}is_first={is_first_rank} is_last={is_last_rank} "
+        f"mesh={GLOBAL_MESH_SHAPE} {_rank_layer_fields(first_pos, num_pos, rank_slice)} "
+        f"is_first={is_first_rank} is_last={is_last_rank} "
         f"chunk_size={CHUNK_SIZE} forward_chunks={FORWARD_CHUNKS} max_seq_len={MAX_SEQ_LEN} num_users={NUM_USERS} "
         f"sp={_sp} tp={_tp} sp_axis={SP_AXIS} traced={int(USE_TRACE)}",
         flush=True,

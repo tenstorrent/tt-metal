@@ -22,6 +22,7 @@ from .linear import (
     RowParallelLinear,
     gather_features,
     replicate_for_tp,
+    row_segments,
     shard_features,
     sum_tp_partials,
 )
@@ -172,6 +173,20 @@ def _validate_lora_blocks(blocks: LoraBlocks, out_features: int) -> None:
         raise ValueError(f"LoraBlocks of {sum(blocks.rows)} rows for a layer of {out_features}")
 
 
+def _check_blocks_are_the_segments(blocks: LoraBlocks, weight: Parameter, tp: int = 1) -> None:
+    """``blocks`` must be the row segments the layer's weight declares, if it declares any: other rows would give
+    each projection's adapter another projection's rows. Split over ``tp`` > 1 devices the layer must declare them,
+    since they say how its rows sit per device."""
+    declared = row_segments(weight)
+    segments = tuple(size for _, size in declared) if declared is not None else None
+    if (tp > 1 or segments is not None) and segments != blocks.rows:
+        split = f": split over {tp} devices, that is how its rows sit per device" if tp > 1 else ""
+        raise ValueError(
+            f"LoraBlocks rows {blocks.rows} need the layer to declare the same fused_segments (it declares "
+            f"{segments}){split}"
+        )
+
+
 def _block_diagonal(lora_B, constants: tuple | None):
     """``lora_B`` (``[out, r]``) laid out block-diagonally (``[out, n*r]``): each row keeps only its block's ``r``
     columns, so it adds up only what its own ``A_i`` produced."""
@@ -237,6 +252,7 @@ class LoraLinear(AbstractModuleBase):
         self._block_constants = None
         if blocks is not None:
             _validate_lora_blocks(blocks, self.out_features)
+            _check_blocks_are_the_segments(blocks, self.weight)
             slots = sum(blocks.adapted)
             self._block_constants = _block_constants(blocks, config.rank, shared)
 
@@ -247,6 +263,7 @@ class LoraLinear(AbstractModuleBase):
 
         self.lora_A = Parameter(_create_lora_A(self.in_features, slots * config.rank))
         self.lora_B = Parameter(_create_lora_B(config.rank, self.out_features))
+        self.lora_A.checkpoint_layout = lora_a_layout(self.weight)
         self.lora_B.checkpoint_layout = lora_b_layout(self.weight)
         # A base layer copied across a mesh axis whose devices each see part of the data has partial gradients there
         # (ttml.parallel.mark_partial); the adapters see the same part, so theirs are partial too.
@@ -309,13 +326,7 @@ class LoraColumnParallelLinear(AbstractModuleBase):
         if blocks is not None:
             _validate_lora_blocks(blocks, self.out_features)
             tp = ttml.mesh().axis_size(self.axis_name)
-            declared = lora_b_layout(self.weight).get("fused")
-            segments = tuple(int(s) for s in declared[1]) if declared is not None else None
-            if (tp > 1 or segments is not None) and segments != blocks.rows:
-                raise ValueError(
-                    f"LoraBlocks rows {blocks.rows} on a column-parallel layer split over {tp} devices need the layer "
-                    f"to declare the same fused_segments (it declares {segments}): that is how its rows sit per device"
-                )
+            _check_blocks_are_the_segments(blocks, self.weight, tp)
             if any(rows % tp for rows in blocks.rows):
                 raise ValueError(f"LoraBlocks rows {blocks.rows} do not split evenly over {tp} devices")
             slots = sum(blocks.adapted)

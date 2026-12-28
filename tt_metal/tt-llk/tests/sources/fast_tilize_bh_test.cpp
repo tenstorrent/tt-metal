@@ -98,10 +98,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 formats.unpack_B_src,
                 formats.unpack_A_dst,
                 formats.unpack_B_dst,
-                FACE_R_DIM,
-                FACE_R_DIM,
-                4 /* unpA_num_faces */,
-                4 /* unpB_num_faces */);
+                ckernel::DEFAULT_TENSOR_SHAPE,
+                ckernel::DEFAULT_TENSOR_SHAPE);
             _llk_unpack_tilize_init_(formats.unpack_A_src, formats.unpack_A_dst, BLOCK_CT_DIM, FACE_R_DIM, false /* narrow_tile */);
             PROFILER_SYNC();
         }
@@ -129,14 +127,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
         START_PERF_MEASURE("INIT")
         _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
-            formats.unpack_A_src,
-            formats.unpack_B_src,
-            unpack_dst,
-            formats.unpack_B_dst,
-            FACE_R_DIM,
-            FACE_R_DIM,
-            4 /* unpA_num_faces */,
-            4 /* unpB_num_faces */);
+            formats.unpack_A_src, formats.unpack_B_src, unpack_dst, formats.unpack_B_dst, ckernel::DEFAULT_TENSOR_SHAPE, ckernel::DEFAULT_TENSOR_SHAPE);
         if constexpr (!per_row_init)
         {
             _llk_unpack_fast_tilize_init_(unpack_dst, BLOCK_CT_DIM, unit_dims[0]);

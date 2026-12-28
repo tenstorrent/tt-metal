@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// Unified Mesh-API unicast/scatter write sender.
-// Dispatches at runtime on noc_packet_type (0=unicast, 4=scatter) and with_state (0/1).
+// Mesh-API unicast/scatter write sender. Dispatches at runtime on
+// noc_packet_type (0=unicast, 4=scatter) and with_state (0/1).
 
 #include "api/dataflow/dataflow_api.h"
 #include "experimental/kernel_args.h"
@@ -63,6 +63,7 @@ void kernel_main() {
             fabric_unicast_noc_unicast_write_with_state<UnicastWriteUpdateMask::None>(
                 (tt_l1_ptr WorkerToFabricEdmSender*)nullptr, ph, src_l1_addr, NocUnicastCommandHeader{}, 0u);
         } else {
+            NocUnicastCommandHeader uhdr{noc_addr_a};
             fabric_unicast_noc_unicast_write<WorkerToFabricEdmSender, false>(
                 (tt_l1_ptr WorkerToFabricEdmSender*)nullptr,
                 (volatile PACKET_HEADER_TYPE*)nullptr,
@@ -70,7 +71,7 @@ void kernel_main() {
                 0u,
                 src_l1_addr,
                 total_size,
-                NocUnicastCommandHeader{noc_addr_a});
+                uhdr);
         }
     }
 

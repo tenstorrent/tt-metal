@@ -132,9 +132,14 @@ D2H and indices records keep their sizes.
   positions). A ref names the whole item even when only part of it falls in the chunk: an item that spans several
   chunks has a ref in each, and the runtime replaces only the positions inside its own chunk. A video has one ref per
   segment in each chunk the segment overlaps.
-- **Refusals.** The runner refuses K > 0 for an adapter without `supports_media`, together with `PREFILL_MTP_LEVELS > 0`
-  or `PREFILL_DFLASH=1`, above what one H2D socket page holds, and with a first stage on more than one host
-  (`PREFILL_STAGE_HOSTS`). With `PREFILL_USE_TRACE=1` it also needs `supports_traced_media` (step 6 below).
+- **Kimi K3.1 with DFlash2.** Start with `kimi_k3_1_dflash.json` and set `PREFILL_MEDIA_MAX_REFS=40` on all
+  ranks. Use one 2,560-token chunk per forward with tracing and D2H layer acknowledgments enabled. The first rank
+  splices the image rows before the attention reads that feed the drafter. Only the H2D record carries the refs.
+  The D2D metadata and layer acknowledgments keep the same layout as text.
+- **Refusals.** The runner refuses K > 0 for an adapter without `supports_media`, together with `PREFILL_MTP_LEVELS > 0`,
+  above what one H2D socket page holds, and with a first stage on more than one host (`PREFILL_STAGE_HOSTS`).
+  Traced media requires `supports_traced_media` and `PREFILL_LAYER_ACK_D2H=1`. DFlash requires a traced, single-chunk
+  forward.
 
 ## Integration steps
 

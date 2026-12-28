@@ -14,10 +14,9 @@ from datasets import load_dataset
 from transformers import AutoTokenizer
 from ttml.common.config import DeviceConfig, TrainingConfig, get_model_config, load_config
 from ttml.common.utils import get_tt_metal_runtime_root
-from ttml.trainers.grpo_trainer.grpo_ttml_model import setup_ttml_model
+from ttml.trainers.grpo_trainer.grpo_ttml_model import resolve_model_source, setup_ttml_model
 from ttml.trainers.grpo_trainer.ttml_rollout_sampler import TTMLRolloutSampler
 
-MODEL_ID = "meta-llama/Llama-3.2-1B-Instruct"
 SYSTEM_PROMPT = "You are a concise assistant that outputs short sentences. Print Yes or No in the first sentence. Make sure your Yes/No answer is factually correct."
 BATCH_SIZE = 16
 MAX_COMPLETION_LENGTH = 256
@@ -60,7 +59,9 @@ def compare_boolq_answers(completion, golden_answer) -> tuple[bool, str]:
 
 
 if __name__ == "__main__":
-    tokenizer = AutoTokenizer.from_pretrained(MODEL_ID)
+    # Download once (at the pin, for repos in PINNED_REVISIONS); the tokenizer, config and weights all load from it.
+    model_source = resolve_model_source(_RAW_CONFIG["training_config"]["model_source"])
+    tokenizer = AutoTokenizer.from_pretrained(model_source)
 
     def format_boolq(example):
         messages = [
@@ -99,7 +100,7 @@ if __name__ == "__main__":
         )
         csv_writer.writeheader()
 
-        model, _ = setup_ttml_model(TRANSFORMER_CONFIG, DEVICE_CONFIG, MODEL_ID)
+        model, _ = setup_ttml_model(TRANSFORMER_CONFIG, DEVICE_CONFIG, model_source)
         sampler = TTMLRolloutSampler(model, tokenizer, MAX_COMPLETION_LENGTH, TEMPERATURE, NUM_GENERATIONS)
 
         correct_answers = 0

@@ -907,11 +907,20 @@ def test_mla_soak_pass_without_the_runs_fails(tmp_path, text, why):
 
 
 def test_mla_soak_failure_lists_the_chips(tmp_path):
+    """The localizer's `ND localize` lines follow the chips line in the failure text; they must not add or move chips."""
     line = "user 0 iter 0: eager runs differ on chips [3, 17] (device ids [11, 25])"
+    nd_lines = [
+        "ND localize chip 3 (device id 11): first difference at op 3 ttnn.linear [1, 1, 640, 576] with matching "
+        "inputs, output 0: 1/360 tiles differ; cores (0,0)x1 [single core (0,0)]",
+        "ND localize: no observed tensor differed on chips [17] (41/42 observed)",
+        "ND localize: observed tensors differ on chips [5], whose outputs the soak found identical: differences in "
+        "bytes its value compare does not see (padding, sign of zero, NaN payload)",
+    ]
     log = (
         "E           Failed: Chunked prefill is not deterministic:\n"
         f"E           {line}\n"
-        "FAILED models/x.py::t[p] - Failed: Chunked prefill is not deterministic:\n"
+        + "".join(f"E           {nd}\n" for nd in nd_lines)
+        + "FAILED models/x.py::t[p] - Failed: Chunked prefill is not deterministic:\n"
         "=== 1 failed in 9.00s ===\n"
     )
     rc, s, _ = _run_mla(tmp_path, (log, 1))

@@ -125,6 +125,7 @@ def test_weekly_steps_and_fallbacks():
         "[blackhole-sp_only-with_determinism-scalar-k3-deep-200k+5k-func-torus-xy-8x4]"
     ]
     assert opt_value(mla.opts, "--mla-determinism-reps") == "2500"
+    assert "--mla-nd-localize" in mla.opts
 
 
 def _sweep_cfg(**fb):

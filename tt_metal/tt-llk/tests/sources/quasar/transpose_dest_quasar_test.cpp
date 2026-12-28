@@ -168,8 +168,7 @@ inline void run_datacopy_transpose_loop(
     const std::uint32_t loop_factor,
     const std::uint32_t num_blocks,
     const std::uint32_t tiles_in_block,
-    const std::uint32_t num_faces,
-    const std::uint32_t face_r_dim,
+    const ckernel::TensorShape& tensor_shape,
     const int dst_index)
 {
     for (std::uint32_t loop = 0; loop < loop_factor; loop++)
@@ -185,7 +184,7 @@ inline void run_datacopy_transpose_loop(
                 // Datacopy and transpose both use bank0's instruction buffer, so
                 // each operation must program its MOP immediately before execution.
                 _configure_alu_cfg_<AluCfgType::DEFAULT, is_fp32_dest_acc_en>(math_format, math_format);
-                _llk_math_eltwise_unary_datacopy_init_<DATA_COPY_TYPE, is_fp32_dest_acc_en>(num_faces * face_r_dim /*num_rows_per_matrix*/, 1 /*num_matrices*/);
+                _llk_math_eltwise_unary_datacopy_init_<DATA_COPY_TYPE, is_fp32_dest_acc_en>(tensor_shape);
 
                 for (std::uint32_t i = 0; i < tiles_in_block; ++i)
                 {
@@ -227,13 +226,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #ifndef SPEED_OF_LIGHT
     const std::uint32_t OUTPUT_NUM_TILES_IN_BLOCK = params.OUTPUT_NUM_TILES_IN_BLOCK;
     const std::uint32_t INPUT_NUM_BLOCKS          = params.INPUT_NUM_BLOCKS;
-    const std::uint32_t num_faces                 = params.num_faces;
-    const std::uint32_t TEST_FACE_R_DIM           = params.TEST_FACE_R_DIM;
     const int DST_INDEX                           = params.DST_INDEX;
 #endif
-    const std::uint32_t tiles_in_block = static_cast<std::uint32_t>(OUTPUT_NUM_TILES_IN_BLOCK);
-    const std::uint32_t num_blocks     = static_cast<std::uint32_t>(INPUT_NUM_BLOCKS);
-    const DataFormat math_format       = static_cast<DataFormat>(formats.math);
+    const std::uint32_t tiles_in_block      = static_cast<std::uint32_t>(OUTPUT_NUM_TILES_IN_BLOCK);
+    const std::uint32_t num_blocks          = static_cast<std::uint32_t>(INPUT_NUM_BLOCKS);
+    const DataFormat math_format            = static_cast<DataFormat>(formats.math);
+    const ckernel::TensorShape tensor_shape = TENSOR_SHAPE_FROM_PARAMS(params);
     // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
     if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
     {
@@ -287,11 +285,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
-            run_datacopy_transpose_loop<false /*sync_dest*/>(math_format, LOOP_FACTOR, num_blocks, tiles_in_block, num_faces, TEST_FACE_R_DIM, DST_INDEX);
+            run_datacopy_transpose_loop<false /*sync_dest*/>(math_format, LOOP_FACTOR, num_blocks, tiles_in_block, tensor_shape, DST_INDEX);
         }
         else
         {
-            run_datacopy_transpose_loop<true /*sync_dest*/>(math_format, LOOP_FACTOR, num_blocks, tiles_in_block, num_faces, TEST_FACE_R_DIM, DST_INDEX);
+            run_datacopy_transpose_loop<true /*sync_dest*/>(math_format, LOOP_FACTOR, num_blocks, tiles_in_block, tensor_shape, DST_INDEX);
         }
         PROFILER_SYNC();
     }

@@ -34,11 +34,11 @@ from ._state_dict import (
     NUMPY_CARRIERS,
     TTNN_DTYPES,
     LiveTensor,
+    check_fused_segments_match,
     check_label_unchanged,
     check_member_union,
     check_param_groups,
     check_threads,
-    check_undeclared_fusion,
     collect_model,
     collect_optimizer,
     frozen_param_names,
@@ -606,7 +606,7 @@ def load(
                 f"{len(plan.missing)} live tensor(s) have no entry in the checkpoint: {plan.missing[:5]}{hint}"
             )
         for key, kplan in plan.keys.items():
-            check_undeclared_fusion(by_key[key], kplan.entry)
+            check_fused_segments_match(by_key[key], kplan.entry)
         if optimizer is not None:
             check_param_groups(optimizer, index.scalars, strict, excluded=excluded)  # before anything is placed
         return plan

@@ -40,5 +40,11 @@ constexpr bool llk_block_fits_dest() {
     return ntiles <= get_dest_max_tiles<DST_SYNC_MODE, is_fp32_dest_acc_en, DstTileShape::Tile32x32>();
 }
 
+// Matmul in0 / in1 tile-shape pair and output block the LLK supports.
+template <TensorShape S0, TensorShape S1, std::uint32_t ct_dim, std::uint32_t rt_dim, std::uint32_t kt_dim>
+constexpr bool llk_matmul_supported() {
+    return true;
+}
+
 }  // namespace experimental
 }  // namespace ckernel
