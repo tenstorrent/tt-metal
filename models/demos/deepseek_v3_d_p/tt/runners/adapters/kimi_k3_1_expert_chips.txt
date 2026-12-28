@@ -1,4 +1,4 @@
-# layer, then the chip (SP row * TP + TP column) of each expert, one hex digit an expert
+# layer, then the chip (SP row * TP + TP column) of each expert, one base-32 digit an expert
 # Fitted on the routing of code (k31-real-prompt-517k) and prose. Layers 1-22: the first 258k code tokens and 61k of
 # kimi_k31_pro_128k_v2_conv2_l24; 23-91: the first 20k code tokens and 6k of kimi_k31_pro_10k_v2_conv2.
 # scripts/fit_expert_placement.py does the same fit, but this file predates it and will not come out identical.

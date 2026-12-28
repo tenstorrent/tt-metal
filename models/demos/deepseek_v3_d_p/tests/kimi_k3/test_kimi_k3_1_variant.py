@@ -185,7 +185,7 @@ def test_moe_layer_takes_the_balanced_placement(monkeypatch, sp_axis):
     assert torch.equal(weights["router_bias"].long(), ffn.expert_order)
 
 
-@pytest.mark.parametrize("mesh_shape, sp_axis", [((4, 4), 0), ((4, 4), 1), ((4, 2), 0), ((2, 4), 1)])
+@pytest.mark.parametrize("mesh_shape, sp_axis", [((4, 4), 0), ((4, 4), 1), ((4, 2), 0), ((2, 4), 1), ((8, 4), 0)])
 def test_placed_sources_put_each_expert_on_its_chip(monkeypatch, tmp_path, mesh_shape, sp_axis):
     """On cache files whose shards hold their expert's id: the block's chip n (SP row * TP + TP column) must get
     expert_order[n * per_chip + le]. The mesh positions are written out here, not taken from the code under test."""

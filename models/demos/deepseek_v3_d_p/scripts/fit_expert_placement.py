@@ -9,7 +9,10 @@ chip (the same number on each) so that the busiest chip's share, averaged over w
 
     python fit_expert_placement.py --routing DIR [DIR ...] --layers 1-91 --out chips.txt
 
-DIR holds expert_ids_layer_<l>.safetensors, [tokens, top_k] checkpoint expert ids, as a prefill golden's routing/ does.
+The defaults are Kimi-K3.1's. GLM-5.4: --layers 3-77 --num-experts 256 --sp 8 --tp 4 --window 5120
+
+DIR holds expert_ids_layer_<l>.safetensors, [tokens, top_k] checkpoint expert ids, as a prefill golden's routing/ does
+(a layer that runs twice: the tokens of its second pass after those of the first, each a whole number of windows).
 Every DIR counts the same, whatever its length: use several kinds of prompt. --check DIR takes prompts the fit does not
 see, and prints the busiest chip's load on them.
 """
@@ -111,15 +114,15 @@ def main():
     parser.add_argument("--window", type=int, default=10240, help="tokens a forward")
     parser.add_argument("--workers", type=int, default=16)
     args = parser.parse_args()
-    if args.sp * args.tp > 16 or args.num_experts % (args.sp * args.tp):
-        parser.error("needs at most 16 chips (one hex digit) and the same number of experts on each")
+    if args.sp * args.tp > 32 or args.num_experts % (args.sp * args.tp):
+        parser.error("needs at most 32 chips (one base-32 digit) and the same number of experts on each")
     first, last = map(int, args.layers.split("-"))
     layers = range(first, last + 1)
     with ProcessPoolExecutor(args.workers) as pool, args.out.open("w") as out:
-        out.write("# layer, then the chip (SP row * TP + TP column) of each expert, one hex digit an expert\n")
+        out.write("# layer, then the chip (SP row * TP + TP column) of each expert, one base-32 digit an expert\n")
         out.write(f"# Fitted on {' '.join(map(str, args.routing))}, {args.window}-token windows\n")
         for layer, chips, busiest in pool.map(fit_layer, layers, [args] * len(layers)):
-            out.write(f"{layer} {''.join(f'{c:x}' for c in chips)}\n")
+            out.write(f"{layer} {''.join(np.base_repr(c, 32).lower() for c in chips)}\n")
             print(
                 f"layer {layer}: busiest chip / average, fitted then checked: {' '.join(f'{b:.2f}' for b in busiest)}"
             )
