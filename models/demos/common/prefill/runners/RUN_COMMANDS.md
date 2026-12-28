@@ -136,6 +136,8 @@ Set only what is specific to the deployment:
 For BFP4 keys, set `PREFILL_INDEXER_CACHE_DTYPE: "bfloat4_b"` in the rank
 binding's `global_env` and configure the same indexer key format on decode.
 The default is `bfloat8_b`. This setting is independent of the main KV cache.
+Plain BFP4 keys choose noticeably different tokens than BFP8 ones; fold them
+(next section) to keep the accuracy.
 
 Both live publication (`PREFILL_ENABLE_MIGRATION=1`) and file export
 (`PREFILL_MIGRATION_EXPORT_TO_FILE=1`, takes precedence) describe the native
