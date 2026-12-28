@@ -81,7 +81,11 @@ TT_METAL_CACHE
 
 **Description:**
 
-Directory used to cache compiled kernels and other build artifacts. When set, the cache is stored in a ``tt-metal-cache`` subdirectory of the given path, so the usage below writes to ``/path/to/cache/tt-metal-cache``.
+Base path for the JIT cache. With an explicit override, the runtime appends
+``tt-metal-cache`` to the supplied path and currently concatenates the build key
+without a separator. The example below stores artifacts under
+``/path/to/cache/tt-metal-cache<build-key>/``, in its ``kernels/`` and
+``firmware/`` subdirectories.
 
 **Default:** ``$XDG_CACHE_HOME/tt-metal-cache``, else ``~/.cache/tt-metal-cache``, else ``${TMPDIR:-/tmp}/tt-metal-cache-<uid>``.
 
@@ -113,7 +117,11 @@ TT_METAL_LOGS_PATH
 
 **Description:**
 
-Directory for generated logs and debug output (device print, watcher, etc.). The device profiler does not use this variable: it writes to ``TT_METAL_PROFILER_DIR`` when set, otherwise under ``${TT_METAL_HOME}/generated/profiler/.logs/`` (see :doc:`/tools/device_program_profiler`).
+Directory for generated logs and debug output (device print, watcher, etc.).
+The device profiler does not use this variable. Its logs go to
+``$TT_METAL_PROFILER_DIR/.logs/`` if set, or to ``generated/profiler/.logs/``
+under ``TT_METAL_HOME`` if set and under the current working directory otherwise.
+See :doc:`/tools/device_program_profiler`.
 
 **Default:** the current working directory.
 
