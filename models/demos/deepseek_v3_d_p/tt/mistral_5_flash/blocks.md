@@ -28,6 +28,12 @@ Select the affected shared case with the same launcher.
 | F1 and F4 MoE layouts | `moe_block/test_moe_block_models.py::test_head_plan_weight_traffic` | `mistral_5_flash and 4x4` |
 | F1/F4 switching and shared expert lanes | `moe_block/test_moe_block_models.py::test_moe_block_chunk_switch` | `mistral_5_flash and 4x4` |
 
+For recorded layers, run `test_prefill_block_chunked.py::test_layer_vs_trace` with
+`-k "mistral_5_flash and family"` for four representative layers on the selected stage.
+The same suite accepts `mixed-width`, `prefix-F1`, `prefix-F4` or `resident` for longer checks.
+Set `M5_RANK`, `M5_CHECKPOINT` and `M5_GOLDEN` for the selected stage and its recording.
+The Mistral Large 4 cases use the same stream checks with their own per-family limits.
+
 For GDP state changes use `test_kv_cache_table.py::test_hybrid_kv_cache_table -k mistral_5_flash` and the shared KDA `kda/layer/test_dynamic_trace.py::test_multi_update_relay_trace`. The Flash relay case compares
 the projection and exported state with the serial reference before replaying
 the same inputs on the production L1 placement. For the isolated scan run

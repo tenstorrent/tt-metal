@@ -11,7 +11,7 @@ Host tests (run them on a mock cluster, see instructions in the module's test pl
     the experts the MoE block expects there.
 
 Loading the cache onto the stage mesh is test_mistral_large_4_startup.py's (the runtime's start-up) and, layer by layer
-against the trace, test_mistral_large_4_trace.py's; the cache round trip is cache/test_mla_cache.py's.
+against the trace, ml4_layer.py's; the cache round trip is cache/test_mla_cache.py's.
 
 The cache tests read ``$TT_MISTRAL_LARGE_4_PREFILL_TTNN_CACHE`` (the root; the adapter's weight_cache_path rule picks
 the mesh directory under it) and need the layers built first, host-only:

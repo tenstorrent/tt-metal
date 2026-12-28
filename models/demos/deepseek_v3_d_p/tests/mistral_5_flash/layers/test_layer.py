@@ -14,29 +14,16 @@ import ttnn
 from models.demos.common.prefill.chunk_layout import pack_forward_tokens
 from models.demos.common.prefill.prefill_chunk import EMPTY_CHUNK, PrefillChunk
 from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.weights import FlashWeights
-from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.layers.resident_replay import replay_input, replay_layer
+from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.layers.resident_replay import replay_input
 from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.mesh import isolated_layers, load_only
-from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_5_flash import flash_stage_mesh, flash_stage_reader
-from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import CHUNK, LAYERS_PER_STAGE
+from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_5_flash import (
+    flash_stage_mesh,
+    flash_stage_reader,
+    layer_sample,
+)
+from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import CHUNK
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.transformer import FlashDecoderStage
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import release_blocks
-
-RANK = int(os.getenv("M5_RANK", 0))
-FAMILIES = ((0, 2, 3, 4), (50, 26, 27, 28))[RANK]
-
-
-@flash_stage_mesh
-@pytest.mark.parametrize(
-    "layer",
-    [
-        pytest.param(i, id=f"{'family' if i in FAMILIES else 'layer'}{i:02d}")
-        for i in range(LAYERS_PER_STAGE * RANK, LAYERS_PER_STAGE * (RANK + 1))
-    ],
-)
-def test_isolated_layer(mesh_device, device_params, layer):
-    mesh = mesh_device
-    with isolated_layers(mesh, [layer], width=1, users=1) as ((model,), state, cfg):
-        replay_layer(mesh, model, state, flash_stage_reader(mesh, model.stage, state, cfg))
 
 
 def _terminal_state_paths(mesh, monkeypatch, *, compare_state):
@@ -131,7 +118,7 @@ def test_mock_terminal_state_commands(mesh_device, device_params, monkeypatch):
 
 
 @flash_stage_mesh
-@pytest.mark.parametrize("layer", FAMILIES)
+@pytest.mark.parametrize("layer", layer_sample())
 def test_packed_layer(mesh_device, device_params, layer):
     mesh = mesh_device
     golden = load_file(Path(os.environ["M5_GOLDEN"]) / f"0-L{layer}.safetensors")

@@ -372,3 +372,13 @@ def test_assert_equal_compares_signed_zeros_by_value_unless_bitwise(expect_error
 
 def test_assert_equal_accepts_identical_integer_tensors() -> None:
     assert_equal(torch.arange(4), torch.arange(4), name="t", bitwise=True)
+
+
+def test_scoring_retains_double_precision() -> None:
+    # A one-unit change near 2**24 disappears if the scorer first casts to float32.
+    expected = torch.tensor([2**24, 2**24 + 2, 2**24 + 4], dtype=torch.float64)
+    actual = expected.clone()
+    actual[0] += 1
+    result = measure_accuracy(expected, actual, name="layer", pcc_threshold=None, nrmse_threshold=None)
+    assert result.nrmse == pytest.approx(1 / expected.norm().item(), rel=1e-12, abs=0)
+    assert result.pcc == pytest.approx(torch.corrcoef(torch.stack([actual, expected]))[0, 1].item(), rel=1e-12)

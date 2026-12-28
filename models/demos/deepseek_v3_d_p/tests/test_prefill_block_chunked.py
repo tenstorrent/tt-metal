@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """
-Chunked block checks for the GLM-5.3 indexer.
+Layer replay against a recorded prefix and teacher-forced GLM-5.3 index selection.
 """
 
 import os
@@ -17,6 +17,7 @@ import ttnn
 from models.common.utility_functions import is_blackhole
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_xy_device_params
+from models.demos.deepseek_v3_d_p.tests.prefill_cases import TWO_STAGE_MODELS, get_case
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import full_indexer_rank, num_full_indexer_layers, resolve_has_indexer
 from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup
 from models.demos.deepseek_v3_d_p.tt.mla.utils import blockcyclic_positions, rotated_chip_positions
@@ -32,6 +33,7 @@ from models.demos.deepseek_v3_d_p.utils.test_utils import (
     read_sharded_rows,
     unrotate_cache_layer,
 )
+from tt_py_test_utils_common.measure.accuracy import measure_accuracy
 from tt_py_test_utils_common.utils_for_testing import comp_pcc
 
 CHUNK = PREFILL_CHUNK_TOKENS  # 5120 tokens per chunk
@@ -248,3 +250,27 @@ def test_glm_prefill_block_indexer_teacher_forced(
     run_chunked_block_glm_indexer(
         variant, config_only, mesh_device, weight_cache_path, n_chunks, layer_idx, num_links, topology
     )
+
+
+@pytest.mark.parametrize(
+    "mesh_device,device_params,replay,layer",
+    [param for name in TWO_STAGE_MODELS for param in get_case(name).reference_cases()],
+    indirect=["mesh_device", "device_params"],
+)
+@pytest.mark.skipif(not is_blackhole(), reason="Blackhole 4x4 layer replay")
+def test_layer_vs_trace(mesh_device, device_params, request, replay, layer):
+    """Feed each layer its recorded input. Check every stream before reporting the failed bars together."""
+    failures, results = [], []
+
+    def compare(name, expected, actual, pcc, nrmse):
+        result = measure_accuracy(expected, actual, name=name, pcc_threshold=pcc, nrmse_threshold=nrmse)
+        if result.failures:
+            logger.error("{} {}", name, ", ".join(result.failures))
+            failures.extend(result.failures)
+        results.append(f"{name} PCC {result.pcc:.7f} NRMSE {result.nrmse:.7f}")
+        return result.ok
+
+    replay(mesh_device, device_params, request, layer, compare)
+    assert results, "The selected replay compared no layer outputs"
+    logger.info("{} {}", request.node.name, ", ".join(results))
+    assert not failures, "\n".join(failures)

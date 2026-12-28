@@ -27,20 +27,18 @@ Bars: one set per layer family (``FAMILY_BARS``, ``_family``), through the share
 structural gate) and NRMSE (the precision gate). Selection overlap and expert agreement are structural gates of their own. The owner sets the accuracy bars; these are
 regression bars.
 
-By default this file collects five layers, one per family. Set ``ML4_TRACE_ALL_LAYERS=1`` before invoking pytest
+By default the layer suite collects five layers, one per family. Set ``ML4_TRACE_ALL_LAYERS=1`` before invoking pytest
 to collect all 72 layers or select an individual layer outside the default set. With that switch, ``-m slow``
 selects just the 67 extra layers. A row skips when its layer is missing from the weight cache.
 """
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass, field
 
 import pytest
 import torch
 from loguru import logger
-from ttnn.device import is_blackhole
 
 import ttnn
 from models.demos.common.prefill.runners.runner_utils import SP_AXIS, TP_AXIS
@@ -55,16 +53,8 @@ from models.demos.deepseek_v3_d_p.tests.long_context_accuracy.kimi_k3_1.blocks i
     sp_tp_rows,
     topk_rows,
 )
-from models.demos.deepseek_v3_d_p.tests.ml4_trace import (
-    ADAPTER,
-    MOCK,
-    NUM_LINKS,
-    needs_checkpoint,
-    needs_trace,
-    rows_to_mesh,
-    trace_reader,
-)
-from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_large_4 import MESH_SHAPE, ML4_STAGE_4X4
+from models.demos.deepseek_v3_d_p.tests.ml4_trace import ADAPTER, NUM_LINKS, rows_to_mesh, trace_reader
+from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_large_4 import MESH_SHAPE
 from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup
 from models.demos.deepseek_v3_d_p.tt.mla.utils import blockcyclic_positions
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeMode
@@ -78,7 +68,7 @@ from models.demos.deepseek_v3_d_p.utils.test_utils import (
     interleave_pe,
     unrotate_cache_layer,
 )
-from tt_py_test_utils_common.measure.accuracy import assert_equal, measure_accuracy
+from tt_py_test_utils_common.measure.accuracy import assert_equal
 
 
 def selection_overlap(actual: torch.Tensor, expected: torch.Tensor, first_row: int) -> float:
@@ -399,7 +389,7 @@ def _run_layer(mesh_device, device_params, layer: int, chunks: int, cache) -> Me
     return measured
 
 
-def _check(layer: int, measured: Measured) -> None:
+def _check(layer: int, measured: Measured, compare) -> None:
     """Gate ``layer``'s results on its family's bars: every metric measured and logged first, then one failure listing
     every bar the layer breaks. A bar without a measurement, or a measurement without a bar, fails."""
     family = _family(layer)
@@ -411,9 +401,7 @@ def _check(layer: int, measured: Measured) -> None:
         bar = bars.get(name)
         if bar is None:
             continue
-        result = measure_accuracy(want, got, name=name, pcc_threshold=bar.pcc, nrmse_threshold=bar.nrmse)
-        failures += result.failures
-        report.append(f"{name} PCC {result.pcc:.6f} NRMSE {result.nrmse:.6f}")
+        compare(name, want, got, bar.pcc, bar.nrmse)
     for name, value in measured.scores.items():
         report.append(f"{name} {value:.6f}")
         if name in bars and not value >= bars[name]:
@@ -429,25 +417,8 @@ def _check(layer: int, measured: Measured) -> None:
 
 # Every layer over three chunks (the cross-chunk path through the caches).
 _CHUNKS = 3
-# Dense 0, RoPE MoE with its own (1) or shared (17) indexer, NoPE KV source 35 and full consumer 39.
-# This test runs full blocks. test_mla_kv_sharing.py covers the KV-only prefill tail at layer 71.
-_DEV_LOOP_LAYERS = (0, 1, 17, 35, 39)
-_LAYER_IDS = range(MistralLarge4Config.NUM_LAYERS) if os.getenv("ML4_TRACE_ALL_LAYERS") == "1" else _DEV_LOOP_LAYERS
-_LAYERS = [
-    pytest.param(layer, marks=() if layer in _DEV_LOOP_LAYERS else pytest.mark.slow, id=f"L{layer}-chunks{_CHUNKS}")
-    for layer in _LAYER_IDS
-]
 
 
-@ML4_STAGE_4X4
-@needs_checkpoint
-@needs_trace
-@pytest.mark.parametrize("layer", _LAYERS)
-@pytest.mark.skipif(not is_blackhole(), reason="Mistral Large 4 targets Blackhole 4x4 stages")
-@pytest.mark.timeout(900)
-def test_ml4_layer_vs_trace(mesh_device, device_params, layer, ml4_prepared_cache):
-    """One decoder layer from the weight cache, fed the trace's input for its first three 4x4 chunks: its output, KV,
-    top-k selection and routing against the trace's."""
-    if MOCK:
-        pytest.skip("device test")
-    _check(layer, _run_layer(mesh_device, device_params, layer, _CHUNKS, ml4_prepared_cache))
+def layer_vs_trace(mesh_device, device_params, request, layer, compare):
+    cache = request.getfixturevalue("ml4_prepared_cache")
+    _check(layer, _run_layer(mesh_device, device_params, layer, _CHUNKS, cache), compare)

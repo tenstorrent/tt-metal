@@ -584,3 +584,42 @@ def crossover_cases():
     for i in REAL_DATA_LAYERS.values():
         yield probe(i, [512000], "long-code-debug-512k")
         yield probe(i, [512000, max(DSA_US)], "long-synthetic-512k-1m")
+
+
+def layer_sample():
+    rank = int(os.getenv("M5_RANK", "0"))
+    return (0, 2, 3, 4) if rank == 0 else (50, 26, 27, 28)
+
+
+def reference_cases():
+    marks = (
+        pytest.mark.skipif(
+            not (has_checkpoint() and os.getenv("M5_GOLDEN")), reason="requires M5_CHECKPOINT and M5_GOLDEN"
+        ),
+    )
+    rank = int(os.getenv("M5_RANK", "0"))
+    start = sum(STAGE.layers[:rank])
+    for i in range(start, start + STAGE.layers[rank]):
+        label = "family" if i in layer_sample() else "layer"
+        yield STAGE.device_case(replay_reference, i, id=f"{label}{i:02d}", marks=marks)
+
+    yield STAGE.device_case(replay_reference, "warmup", id="mixed-width", marks=(*marks, pytest.mark.timeout(600)))
+    slow = (*marks, pytest.mark.timeout(5400))
+    yield STAGE.device_case(replay_reference, "resident", id="resident", marks=slow)
+    for width in STAGE.widths:
+        yield STAGE.device_case(
+            replay_reference, ("prefix", width), id=f"prefix-F{width}", trace_region_size=256 << 20, marks=slow
+        )
+
+
+def replay_reference(mesh, device, request, layer, compare):
+    from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.layers import resident_replay as replay
+
+    if isinstance(layer, int):
+        replay.isolated_layer(mesh, layer, compare)
+    elif layer == "warmup":
+        replay.mixed_width_warmup(mesh, compare)
+    elif layer == "resident":
+        replay.resident_stage(mesh, compare)
+    else:
+        replay.isolated_prefix(mesh, request.getfixturevalue("monkeypatch"), layer[1], compare)
