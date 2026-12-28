@@ -23,59 +23,14 @@
 #include "api/compute/pack_untilize.h"
 #include "api/dataflow/circular_buffer.h"
 
-#if defined(TRISC_PACK) || defined(TRISC_MATH)
-#include "ckernel_sfpu_recip.h"
-#include "llk_math_eltwise_binary_sfpu_macros.h"
+#include "routed_expert_glu.hpp"
 
-namespace ckernel::sfpu {
-
-// out = act(gate, up) in fp32 dest. SWIGLU_OAI: (clamp(up, +-7) + 1) * g * sigmoid(1.702 g), g = clamp(gate, -50, 7);
-// otherwise SiLU-GLU: up * gate * sigmoid(gate), the sigmoid's argument clamped to [-50, 80] (below -50 the output is
-// ~1e-20 instead of ~0). fp32-accurate (relative error ~3e-7) with few SFPU instructions: the sigmoid's exp as 2^a with
-// the scale folded into one multiply (a = g * -1.702 / ln2, or -gate / ln2), a degree-5 polynomial for 2^f on
-// f = a - round(a) in [-1/2, 1/2] (relative error 1.7e-7), and the reciprocal of 1 + 2^a (finite and >= 1 after the
-// clamps) by two Newton steps with no special cases.
-template <int ITERATIONS, bool SWIGLU_OAI>
-inline void calculate_routed_expert_glu(const uint gate_tile_idx, const uint up_tile_idx, const uint out_tile_idx) {
-    constexpr uint dst_tile_size = 32;
-    for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat gate = sfpi::dst_reg[gate_tile_idx * dst_tile_size];
-        sfpi::vFloat a;
-        if constexpr (SWIGLU_OAI) {
-            gate = sfpi::clamp(gate, -50.0f, 7.0f);
-            a = gate * sfpi::vConstFloatPrgm1;  // -1.702 / ln2
-        } else {
-            a = sfpi::clamp(gate, -50.0f, 80.0f) * sfpi::vConstFloatPrgm1;  // -1 / ln2
-        }
-        // 2^a = 2^j * 2^f, j = round(a)
-        sfpi::vSMag16 sm = sfpi::convert<sfpi::vSMag16>(a, sfpi::RoundMode::Nearest);
-        sfpi::vFloat j = sfpi::convert<sfpi::vFloat>(sm, sfpi::RoundMode::Nearest);
-        sfpi::vFloat f = a - j;
-        sfpi::vFloat r = f * 1.326472731307149e-3f + 9.671512991189957e-3f;
-        r = r * f + 5.550733581185341e-2f;
-        r = r * f + 2.4022242426872253e-1f;
-        r = r * f + 6.931470036506653e-1f;
-        r = r * f + 1.0f;
-        sfpi::vInt i = sfpi::abs(sfpi::as<sfpi::vInt>(sm));
-        i = sfpi::as<sfpi::vInt>(sfpi::copysgn(sfpi::as<sfpi::vFloat>(i), j));
-        sfpi::vFloat den = sfpi::setexp(r, sfpi::exexp(r, sfpi::ExponentMode::Biased) + i) + 1.0f;
-        sfpi::vFloat sig = sfpu_reciprocal_iter<2, true>(den);
-        sfpi::vFloat up = sfpi::dst_reg[up_tile_idx * dst_tile_size];  // loaded late: fewer live registers
-        if constexpr (SWIGLU_OAI) {
-            up = sfpi::clamp(up, -7.0f, 7.0f) + 1.0f;
-        }
-        sfpi::dst_reg[out_tile_idx * dst_tile_size] = up * (gate * sig);
-        sfpi::dst_reg++;
-    }
-}
-
-template <bool SWIGLU_OAI>
-inline void routed_expert_glu_init() {
-    recip_init<false, false>();
-    sfpi::vConstFloatPrgm1 = SWIGLU_OAI ? -2.4554669857025146f : -1.4426950216293335f;
-}
-
-}  // namespace ckernel::sfpu
+// The activation's 2^f polynomial degree and Newton steps (routed_expert_glu.hpp).
+#ifndef GLU_EXP_DEG
+#define GLU_EXP_DEG 5
+#endif
+#ifndef GLU_NEWTON
+#define GLU_NEWTON 2
 #endif
 
 namespace {
@@ -104,15 +59,7 @@ constexpr uint32_t P_MAX = MT * DT;
 
 #if defined(TRISC_PACK) || defined(TRISC_MATH)
 FORCE_INLINE void glu(uint32_t gate, uint32_t up, uint32_t out) {
-    SFPU_BINARY_CALL(
-        DST_SYNC_MODE,
-        DST_ACCUM_MODE,
-        calculate_routed_expert_glu,
-        (8, SWIGLU_OAI),
-        gate,
-        up,
-        out,
-        ckernel::VectorMode::RC);
+    ckernel::routed_expert_glu_tile<SWIGLU_OAI, GLU_EXP_DEG, GLU_NEWTON>(gate, up, out);
 }
 #endif
 
@@ -145,7 +92,7 @@ FORCE_INLINE uint32_t share(uint32_t v) {
 void kernel_main() {
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_x, cb_gate_up, cb_hidden);
     clear_dest();
-    PACK((llk_math_eltwise_binary_sfpu_init<SfpuType::unused>(ckernel::sfpu::routed_expert_glu_init<SWIGLU_OAI>)));
+    PACK((ckernel::routed_expert_glu_init<SWIGLU_OAI>()));
 
     CircularBuffer cbxrm(cb_x_rm), cbgu(cb_gate_up), cbdn(cb_down), cbx(cb_x), cbh(cb_hidden), cbpart(cb_partial),
         cbout(cb_out), cbplan(cb_plan);
