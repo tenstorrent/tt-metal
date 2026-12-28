@@ -34,7 +34,9 @@ def test_two_stage_profile(model, monkeypatch, expect_error):
     import ttnn
     from models.demos.common.prefill.runners.runner_utils import compute_layer_split
     from models.demos.deepseek_v3_d_p.tests.prefill_cases import get_case
+    from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_fabric_payload_size
 
+    monkeypatch.delenv("MOE_BLOCK_SPLIT_ROWS", raising=False)
     case = get_case(model)
     spec = case.STAGE
     if config := getattr(case, "CONFIG", None):
@@ -43,7 +45,12 @@ def test_two_stage_profile(model, monkeypatch, expect_error):
     assert adapter.model_config.NUM_LAYERS == sum(spec.layers)
     assert adapter.pipeline_activation_planes(spec.layers[0]) == spec.planes
     assert adapter.d2d_relay_default is spec.relay and adapter.verify_layer_completions is spec.verify
-    assert adapter.fabric_payload_size() == spec.payload and adapter.l1_small_size == spec.small_l1
+    assert adapter.fabric_payload_size() == spec.payload
+    assert adapter.l1_small_size == spec.small_l1
+    packet = moe_block_fabric_payload_size(adapter.model_config, spec.payload)
+    device = spec.device_params()
+    assert device["fabric_config"] == ttnn.FabricConfig.FABRIC_2D_TORUS_X
+    assert device["fabric_router_config"].max_packet_payload_size_bytes == packet
     for width in spec.widths:
         env = spec.env(width)
         assert all(isinstance(v, str) for v in env.values())

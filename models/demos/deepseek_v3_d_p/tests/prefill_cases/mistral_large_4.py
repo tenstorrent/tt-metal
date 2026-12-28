@@ -247,7 +247,7 @@ def reference_cases():
         ]
         if i not in quick:
             marks.append(pytest.mark.slow)
-        yield STAGE.device_case(ml4_replay, i, id=f"L{i}-chunks3", marks=marks, payload=ML4_FABRIC_PAYLOAD)
+        yield STAGE.device_case(ml4_replay, i, id=f"L{i}-chunks3", marks=marks)
 
 
 def ml4_replay(*args):
@@ -267,7 +267,6 @@ def trace_cases(replay):
             replay,
             (first, n),
             id=f"F1-L{first}-{first+n-1}",
-            payload=ML4_FABRIC_PAYLOAD,
             trace_region_size=256 << 20,
             marks=marks,
         )

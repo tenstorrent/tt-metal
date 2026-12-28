@@ -26,20 +26,23 @@ class StageProfile:
     planes: int
     relay: bool
     verify: bool
-    payload: int
+    payload: int  # Adapter minimum. The MoE combine row can require a larger packet.
     small_l1: int
     capacity: int
     gate: str
     widths: tuple[int, ...] = (1,)
 
-    def device_case(self, *values, id, marks=(), payload=None, **overrides):
+    def device_params(self, **overrides):
+        from models.demos.deepseek_v3_d_p.tests.fabric_profiles import model_fabric_payload, torus_x_device_params
+
+        return torus_x_device_params(
+            fabric_payload_size=model_fabric_payload(self.name), l1_small_size=self.small_l1, **overrides
+        )
+
+    def device_case(self, *values, id, marks=(), **overrides):
         import pytest
 
-        from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_x_device_params
-
-        device = torus_x_device_params(
-            fabric_payload_size=payload or self.payload, l1_small_size=self.small_l1, **overrides
-        )
+        device = self.device_params(**overrides)
         topology = pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4")
         return pytest.param((4, 4), device, *values, id=f"{self.name}-4x4-{id}", marks=(*marks, topology))
 

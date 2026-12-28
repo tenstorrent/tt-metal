@@ -13,11 +13,7 @@ import pytest
 import torch
 
 import ttnn
-from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
-    model_fabric_payload,
-    stage_mesh_4x4,
-    torus_x_device_params,
-)
+from models.demos.deepseek_v3_d_p.tests.fabric_profiles import model_fabric_payload, stage_mesh_4x4
 from models.demos.deepseek_v3_d_p.tests.prefill_cases import StageProfile
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.model_config import FlashConfig
 
@@ -304,7 +300,7 @@ INDEXED = True
 TABLE_LAYERS = STAGE.layers[0]
 CACHE_PARAMS = pytest.param(
     (4, 4),
-    torus_x_device_params(fabric_payload_size=STAGE.payload, l1_small_size=STAGE.small_l1),
+    STAGE.device_params(),
     0,
     2560,
     NAME,
@@ -589,7 +585,7 @@ def rotated_cases():
             NAME,
             (4, 4),
             2560,
-            torus_x_device_params(fabric_payload_size=STAGE.payload, l1_small_size=STAGE.small_l1),
+            STAGE.device_params(),
             [672, 2560, 641],
             partial(inputs, migration=migration),
             marks=(pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"), requires_checkpoint()),

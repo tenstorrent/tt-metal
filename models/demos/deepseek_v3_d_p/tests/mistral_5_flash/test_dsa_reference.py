@@ -38,21 +38,28 @@ def test_qkv_shards_have_identical_weights(layer, request):
 
 @pytest.mark.parametrize("rounded", [False, True])
 def test_sparse_transition(rounded, request):
-    ref = NemoChonkReference(os.environ["M5_CHECKPOINT"], layers=[3], fp8_diagnostic=rounded)
+    """The first native direct-MQA layer retains its raw and rounded state across 2,048 keys."""
+    layer = FlashConfig.DSA_LAYERS[0]
+    ref = NemoChonkReference(os.environ["M5_CHECKPOINT"], layers=[layer], fp8_diagnostic=rounded)
     request.addfinalizer(ref.ckpt.close)
     x = torch.randn(2050, ref.H, generator=torch.Generator().manual_seed(456)).bfloat16().float()
 
     def run(ends):
-        state = ref.new_state(len(x))
+        state = ref.new_state(len(x) + 2)
         start = 0
         ids, outputs = [], []
         for end in ends:
-            ctx = ref.chunk_context(3, start, end - start, state)
-            keys = ref.component(3, "indexer")(ctx, x[start:end])
+            ctx = ref.chunk_context(layer, start, end - start, state)
+            keys = ref.component(layer, "indexer")(ctx, x[start:end])
             ids.append(keys)
-            outputs.append(ref.component(3, "attention")(ctx, x[start:end], keys))
+            outputs.append(ref.component(layer, "attention")(ctx, x[start:end], keys))
             start = end
-        return torch.cat(ids), torch.cat(outputs), ref.state_tensors(state, 3, len(x))
+        # Zero query inputs tie every indexer score. Both rows must choose the
+        # earliest keys, even though the second query sees a longer causal prefix.
+        ctx = ref.chunk_context(layer, len(x), 2, state)
+        tied = ref.component(layer, "indexer")(ctx, torch.zeros_like(x[:2]))
+        assert torch.equal(tied, torch.arange(2048, dtype=torch.int32).expand(2, -1))
+        return torch.cat(ids), torch.cat(outputs), ref.state_tensors(state, layer, len(x))
 
     ids, y, cache = run([2050])
     other, z, resumed = run([2047, 2048, 2049, 2050])

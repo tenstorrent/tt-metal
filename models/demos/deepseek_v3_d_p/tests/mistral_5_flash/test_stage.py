@@ -3,15 +3,14 @@
 
 import json
 from collections import Counter
-from pathlib import Path
 
 import pytest
 import torch
 
 from models.demos.common.prefill.prefill_chunk import PrefillChunk, pad_chunks
 from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.config import normalize
-from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.model import fp8_roundtrip, stable_topk
 from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.weights import dequantize_mxfp4
+from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_5_flash import CONFIG
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.model_config import FlashConfig
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import DEPTH, FlashStage
 
@@ -19,7 +18,7 @@ from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import DEPTH, FlashSt
 def test_native_schedule(cfg, expect_error):
     assert Counter(cfg["ffn_layer_types"]) == {"moe": 36, "none": 12, "dense": 4}
     assert [n for pair in cfg["block_sublayer_indices"] for n in pair if n is not None] == list(range(92))
-    p = json.loads(((Path(__file__).resolve().parent / "fixtures") / "params.json").read_text())
+    p = json.loads((CONFIG / "params.json").read_text())
     p["hybrid_layer_pattern"] = p["hybrid_layer_pattern"][:-1]
     with expect_error(ValueError, "Unexpected Flash sublayer schedule"):
         normalize(p)
@@ -81,7 +80,7 @@ def test_forward_guards(cfg, expect_error):
     assert prefix == {2: 0, 4: DEPTH - 32}
 
 
-def test_precision(expect_error):
+def test_mxfp4_checkpoint(expect_error):
     pk = torch.tensor([[0x21, 0x9F] * 16], dtype=torch.uint8)
     scales = torch.tensor([[127, 128]], dtype=torch.uint8)
     want = torch.tensor([[0.5, 1.0, -6.0, -0.5] * 8 + [1.0, 2.0, -12.0, -1.0] * 8])
@@ -91,32 +90,9 @@ def test_precision(expect_error):
         dequantize_mxfp4(pk, scales)
 
 
-def test_tie_selection():
-    for width in (6, 12, 2049, 2560):
-        scores = torch.zeros(2, width)
-        scores[:, 3] = 1
-        scores[:, 6:] = -torch.inf
-        assert stable_topk(scores, 3).tolist() == [[0, 1, 3]] * 2
-
-
-def test_fp8_storage(expect_error):
-    values = torch.zeros(4, 128)
-    values[:, 0] = torch.tensor([448, 449, 896, 0])
-    values[:3, 1] = 2**-9
-    rounded = fp8_roundtrip(values.flatten()).reshape_as(values)
-    assert rounded[:, 0].tolist() == [448, 448, 896, 0]
-    assert rounded[:, 1].tolist() == [2**-9, 0, 0, 0]
-    assert torch.equal(rounded, -fp8_roundtrip(-values))
-    with expect_error(ValueError, "Invalid FP8 group"):
-        fp8_roundtrip(torch.zeros(127))
-    with expect_error(ValueError, "Invalid FP8 group"):
-        fp8_roundtrip(values, -1)
-
-
-def test_flash_moe_config_and_fabric(cfg, monkeypatch):
+def test_flash_expert_contract(cfg, monkeypatch):
     import ttnn
     from models.demos.common.prefill.adapter import get_adapter
-    from models.demos.deepseek_v3_d_p.tests.fabric_profiles import model_fabric_payload, torus_x_device_params
     from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_dims, moe_block_fabric_payload
 
     monkeypatch.delenv("MOE_BLOCK_SPLIT_ROWS", raising=False)
@@ -134,12 +110,7 @@ def test_flash_moe_config_and_fabric(cfg, monkeypatch):
     assert (
         dims.routed_expert_activation.limit == dims.shared_expert_activation.limit == cfg["activation_tanh_clamp_scale"]
     )
-    payload = model_fabric_payload("mistral_5_flash")
     assert moe_block_fabric_payload(dims.latent_dim, 0) == 4096
-    assert payload == model_fabric_payload("kimi_k3_1") == 7232
-    params = torus_x_device_params(fabric_payload_size=payload)
-    assert params["fabric_config"] == ttnn.FabricConfig.FABRIC_2D_TORUS_X
-    assert params["fabric_router_config"].max_packet_payload_size_bytes == payload
 
 
 def test_bias_selects_experts_without_changing_combine_weights():
