@@ -1,4 +1,4 @@
-Current item — check cumulative history corrections in the device suffix | 2026-12-28T13:21:52Z | Next — reconcile the repeat, device ledger and costs | B1 32768 DRAM 63.42%
+Current item — reconcile the measurements and archive earlier diagnostic tensors | 2026-12-28T13:27:06Z | Next — finalize device-depth results, hours and ledger | B1 32768 DRAM 63.42%
 
 ## Release gates
 
@@ -1198,3 +1198,6 @@ Replacing this group without correcting its associated KV histories increased p9
 
 * 6b99aafd2d2 20261228-132111, 213.04 s (.0592 h). The [128 in, 128 out repetition](measurements/6b99aafd2d2-http.md#repeating-the-single-user-point) agreed within .084 ms and .048 tokens/s of the original dedicated sweep. All 635 steps sampled on device. The independent timing has no matching physical replay. Applying the 042212 physical measurement to its new timings stopped at the source TTFT identity assertion as required. I used the standalone client report for the repeat. A separate inspection initially treated the integer client count as a sequence. Comparing the request rows confirmed the seed, lengths, zero reuse and fresh sampled responses across all three runs. No acceptance check changed.
 * The [third Tau3 stop replay](measurements/6b99aafd2d2-tau.md#final-stop-replay) confirms that both final responses are supported by both distributions. The ungraded tasks remain ungraded.
+
+* Regeneration from the original snapshots took .002 h. Matched 239 physical rows with numbers and 16 layer table lines with numbers, plus 24 accuracy and seven maximum-context lines against the committed tables. The original paired profile gave 90.50435 experts per layer and TTFT floor 26.20943 ms. Recalculated HTTP sweep host steps were 0/7933. Maximum-context scoring exited 1 with the same p95 .0406445. All other checks succeeded.
+* Earlier 33152-row development diagnostic at 20261227-070754-4052874b1ec had six full-sized attention captures occupying 17.16 GB. As the free space fell just below the 38 GiB temporary reconstruction reserve after final compilation, archive those six files with zstd, compare the decompressed bytes to the originals and retain the compressed form after each match. Estimate .04 h. This leaves all 6b99aafd2d2 and 269cf256a5a inputs and measurements unchanged.
