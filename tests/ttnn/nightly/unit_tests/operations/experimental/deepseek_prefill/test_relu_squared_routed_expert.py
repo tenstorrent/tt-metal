@@ -9,10 +9,9 @@ Single-chip PCC test for the ungated ReLU^2 activation of ``unified_routed_exper
 down weights and computes ``relu(x @ up)^2 @ down`` per expert, with no gate reads, gate matmul or gate circular
 buffers. Several experts run on one chip at Ergo's expert dims with token counts that cover a small ragged expert, an
 empty one, one past 256 rows and one spanning several M chunks, laid out ``max_tokens`` apart like the real dispatch
-buffer. Further count sets cover the split-K path, which serves an expert of at most eight row tiles (256 rows) by
-splitting the gate/up reduction over the eight cores of each grid column, four row tiles per pass over the same
-weights: experts on either side of the one-pass (128 rows) and two-pass (256 rows) edges, several split-K experts back
-to back, and split-K experts mixed with large and empty ones. Both dispatch
+buffer. Further count sets cover the split-K path, which serves an expert of at most four row tiles (128 rows) by
+splitting the gate/up reduction over the eight cores of each grid column: experts of 128 and 129 rows on either side
+of that edge, several split-K experts back to back, and split-K experts mixed with large and empty ones. Both dispatch
 layouts run: ROW_MAJOR bf16 (tilized in the op, Ergo's path) and TILE bf8 (written in place),
 each with bfp8 and bf16 intermediates. Each expert's rows are compared with a torch reference built from the device's
 own bfp4 weights, so the check isolates the op from weight quantization. On the same inputs, bf16 intermediates must
@@ -46,14 +45,11 @@ PCC = 0.97
 # Small ragged, empty, past 256 rows, several M chunks.
 COUNTS = [37, 0, 300, 2100]
 
-# Split-K takes 128 rows per pass, at most two passes.
+# Split-K takes experts of at most 128 rows.
 COUNT_SETS = [
     pytest.param(COUNTS, id="ragged"),
     pytest.param([128, 129], id="split-k-edge"),
     pytest.param([1, 32, 33, 100, 128], id="split-k-run"),
-    pytest.param([256, 257], id="split-k-two-pass-edge"),
-    pytest.param([160, 5, 255, 129, 192], id="split-k-two-pass-run"),
-    pytest.param([142, 2100, 0, 128, 300, 200], id="split-k-two-pass-mix"),
     pytest.param([97, 2100, 0, 128, 300, 5], id="split-k-mix"),
 ]
 

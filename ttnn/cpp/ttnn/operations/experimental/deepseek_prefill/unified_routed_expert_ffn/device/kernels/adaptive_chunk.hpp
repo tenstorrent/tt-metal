@@ -168,15 +168,9 @@ inline uint32_t count_in_band(uint32_t count_value, uint32_t min_tokens, uint32_
     return (count_value < min_tokens || count_value > max_tokens) ? 0u : count_value;
 }
 
-// Split-K expert: every core takes all rows, per_core_M_max of them per pass (one chunk each).
-inline bool split_k(uint32_t count_tiles, uint32_t per_core_M_max, uint32_t max_passes) {
-    return count_tiles >= 1 && count_tiles <= per_core_M_max * max_passes;
-}
-
-// Tile-rows of split-K pass `pass`.
-inline uint32_t split_k_rows(uint32_t pass, uint32_t count_tiles, uint32_t per_core_M_max) {
-    const uint32_t left = count_tiles - pass * per_core_M_max;
-    return left < per_core_M_max ? left : per_core_M_max;
+// Split-K expert: one chunk, all rows per core.
+inline bool split_k(uint32_t count_tiles, uint32_t per_core_M_max) {
+    return count_tiles >= 1 && count_tiles <= per_core_M_max;
 }
 
 // Number of chunks for `count_tiles`: full chunks of max_chunk + one tail chunk.

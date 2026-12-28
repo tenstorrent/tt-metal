@@ -149,9 +149,7 @@ void kernel_main() {
     constexpr uint32_t max_active_tokens = get_compile_time_arg_val(29);
     // Rows the expert regions may span.
     constexpr uint32_t buffer_rows = get_named_compile_time_arg_val("buffer_rows");
-    // Most split-K passes per expert, 0 when off.
-    constexpr uint32_t split_k_passes = get_named_compile_time_arg_val("split_k_passes");
-    constexpr bool split_k = split_k_passes != 0;
+    constexpr bool split_k = get_named_compile_time_arg_val("split_k") != 0;
     // Tile columns per DRAM ND shard of the weight tensors, 0 when they are DRAM-interleaved;
     // see the reader and weight_runs.hpp. Must match the reader's values — both RISCs read the
     // same tensors.
@@ -310,9 +308,9 @@ void kernel_main() {
         // Runtime chunk layout from THIS expert's count — the same math the reader
         // and compute kernels run, so all three agree on the row mapping (a
         // mismatch would emit this expert's rows at the wrong token offsets).
+        const uint32_t effective_chunks = adaptive_chunk::num_chunks(count_tiles, chunk_M_max);
         // Split-K: every core reads its own up.
-        const bool sk = split_k && adaptive_chunk::split_k(count_tiles, per_core_M_max, split_k_passes);
-        const uint32_t effective_chunks = adaptive_chunk::num_chunks(count_tiles, sk ? per_core_M_max : chunk_M_max);
+        const bool sk = split_k && adaptive_chunk::split_k(count_tiles, per_core_M_max);
         const uint32_t row_offset_tiles = start_ptr[global_expert_id] / TILE_HEIGHT;
 
         for (uint32_t chunk = 0; chunk < effective_chunks; ++chunk) {
@@ -427,8 +425,7 @@ void kernel_main() {
                     const uint32_t l1_slot =
                         cb_in1_down_buf.get_write_ptr() + (down_blk % kDownNumSlots) * down_slot_bytes;
                     ++down_blk;
-                    // Later passes: the slots still hold down.
-                    for (uint32_t i = 0; chunk == 0 && i < sk_slot_rows; ++i) {
+                    for (uint32_t i = 0; i < sk_slot_rows; ++i) {
                         // Grid rows start apart to spread banks.
                         const uint32_t r = (i + my_mt) % sk_slot_rows;
                         const uint32_t row = s * sk_slot_rows + r;
@@ -534,10 +531,10 @@ void kernel_main() {
             // Per-chunk per_core_M (per_core_M_max for full chunks, a smaller
             // divisor for the tail); chunk starts are uniform at chunk*chunk_M_max.
             // Contiguous row map: this core owns rows [row0, row0 + per_core_M).
-            // Split-K: every row of the pass, own columns.
-            const uint32_t per_core_M = sk ? adaptive_chunk::split_k_rows(chunk, count_tiles, per_core_M_max)
-                                           : adaptive_chunk::per_core_M_for_chunk(chunk, count_tiles, chunk_M_max);
-            const uint32_t row0 = sk ? chunk * per_core_M_max : chunk * chunk_M_max + my_mt * per_core_M;
+            // Split-K: every row, own columns.
+            const uint32_t per_core_M =
+                sk ? count_tiles : adaptive_chunk::per_core_M_for_chunk(chunk, count_tiles, chunk_M_max);
+            const uint32_t row0 = sk ? 0 : chunk * chunk_M_max + my_mt * per_core_M;
             const uint32_t col0 = sk ? sk_col0 : down_col0;
             const uint32_t col_end = sk ? sk_col_end : down_col_end;
             // The DOWN matmul packs and pushes the FULL compile-time-MAX ring (its

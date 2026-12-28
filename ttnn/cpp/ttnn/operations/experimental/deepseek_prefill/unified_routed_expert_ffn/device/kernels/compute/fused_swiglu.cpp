@@ -1224,9 +1224,7 @@ void kernel_main() {
     constexpr uint32_t cb_x_rm = get_named_compile_time_arg_val("cb_x_rm");
     // bf8_b staging an owner core tilizes into; its reader multicasts it to the M-row.
     constexpr uint32_t cb_x_tilized = get_named_compile_time_arg_val("cb_x_tilized");
-    // Most split-K passes per expert, 0 when off.
-    constexpr uint32_t split_k_passes = get_named_compile_time_arg_val("split_k_passes");
-    constexpr bool split_k = split_k_passes != 0;
+    constexpr bool split_k = get_named_compile_time_arg_val("split_k") != 0;
     constexpr uint32_t cb_sk_land = get_named_compile_time_arg_val("cb_sk_land");
     constexpr uint32_t cb_sk_token = get_named_compile_time_arg_val("cb_sk_token");
     constexpr uint32_t per_core_M_max = chunk_M_max / adaptive_chunk::kGridY;
@@ -1327,8 +1325,8 @@ void kernel_main() {
         const uint32_t count_tiles =
             adaptive_chunk::clamp_count_tiles(count_tiles_raw, chunk_M_max, num_chunks_max, m_tiles_full);
         ASSERT(count_tiles == count_tiles_raw);
-        const bool sk = split_k && adaptive_chunk::split_k(count_tiles, per_core_M_max, split_k_passes);
-        const uint32_t effective_chunks = adaptive_chunk::num_chunks(count_tiles, sk ? per_core_M_max : chunk_M_max);
+        const uint32_t effective_chunks = adaptive_chunk::num_chunks(count_tiles, chunk_M_max);
+        const bool sk = split_k && adaptive_chunk::split_k(count_tiles, per_core_M_max);
 
         for (uint32_t chunk = 0; chunk < effective_chunks; ++chunk) {
             // Per-chunk per_core_M (per_core_M_max for full chunks, a smaller divisor
@@ -1339,8 +1337,8 @@ void kernel_main() {
             // per_core_N_gu since gu_out_subblock_h == 1).
             const uint32_t re_m_valid = adaptive_chunk::per_core_M_for_chunk(chunk, count_tiles, chunk_M_max);
             const uint32_t re_eff_out_gu = re_m_valid * g_in1_num_subblocks * gu_out_subblock_num_tiles;
-            // Split-K: all the pass's rows, this grid row's K-blocks.
-            const uint32_t up_m = sk ? adaptive_chunk::split_k_rows(chunk, count_tiles, per_core_M_max) : re_m_valid;
+            // Split-K: all rows, this grid row's K-blocks.
+            const uint32_t up_m = sk ? count_tiles : re_m_valid;
             const uint32_t up_blocks = sk ? g_num_blocks / adaptive_chunk::kGridY : g_num_blocks;
             //
             // matmul_block_init only re-programs addressing, not SrcA/SrcB formats. On
@@ -1406,7 +1404,7 @@ void kernel_main() {
                     g_in1_per_core_w,
                     adaptive_chunk::kGridY,
                     d_out_block_num_tiles>(
-                    cb_in1_up, cb_partials_up, cb_sk_token, cb_sk_land, cb_activated, my_gy < up_m);
+                    cb_in1_up, cb_partials_up, cb_sk_token, cb_sk_land, cb_activated, my_gy < count_tiles);
             } else {
                 unary_activation_phase<gu_out_block_num_tiles>(cb_in1_up, cb_partials_up, cb_activated, re_eff_out_gu);
             }
@@ -1459,7 +1457,7 @@ void kernel_main() {
                         cb_in1_down,
                         cb_partials_d,
                         cb_out,
-                        /*m_subblocks=*/up_m,
+                        /*m_subblocks=*/count_tiles,
                         /*n_subblocks=*/get_arg_val<uint32_t>(5),
                         cb_down_bias);
                     continue;

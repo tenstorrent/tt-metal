@@ -624,10 +624,6 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
     const bool split_k = !gated && partials_df == tt::DataFormat::Float32 && !op.fuse_bias &&
                          gu_num_blocks % GRID_Y == 0 && sk_num_blocks % kIn1UpSlots == 0 &&
                          GRID_Y * per_core_N_gu <= d_out_block_num_tiles && sk_down_fits;
-    // An expert's own weight slices fill both slots, so further passes reuse them without a DRAM read.
-    constexpr uint32_t kMaxSplitKPasses = 2;
-    const bool sk_weights_resident = sk_num_blocks == kIn1UpSlots && tt::div_up(d_num_blocks, GRID_Y) == kIn1DownSlots;
-    const uint32_t split_k_passes = !split_k ? 0 : sk_weights_resident ? kMaxSplitKPasses : 1;
     TT_FATAL(
         !split_k || per_core_M <= GRID_Y,
         "unified_routed_expert_ffn: split-K needs per_core_M ({}) <= GRID_Y ({}): row m of an expert reduces on "
@@ -1101,7 +1097,7 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
     reader_kernel_desc.named_compile_time_args = {
         {"cb_x_tilized", CB_X_TILIZED},
         {"buffer_rows", buffer_rows},
-        {"split_k_passes", split_k_passes},
+        {"split_k", static_cast<uint32_t>(split_k)},
         {"cb_partials_up", CB_PARTIALS_UP},
         {"cb_sk_land", CB_SK_LAND},
         {"cb_sk_token", CB_SK_TOKEN}};
@@ -1182,7 +1178,8 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
     writer_kernel_desc.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
     writer_kernel_desc.core_ranges = core_range_set;
     writer_kernel_desc.compile_time_args = std::move(writer_ct_args);
-    writer_kernel_desc.named_compile_time_args = {{"buffer_rows", buffer_rows}, {"split_k_passes", split_k_passes}};
+    writer_kernel_desc.named_compile_time_args = {
+        {"buffer_rows", buffer_rows}, {"split_k", static_cast<uint32_t>(split_k)}};
     if (!gated) {
         writer_kernel_desc.defines.emplace_back("UNGATED", "1");
     }
@@ -1267,7 +1264,7 @@ tt::tt_metal::ProgramDescriptor UnifiedRoutedExpertFfnProgramFactory::create_des
         // (adaptive_chunk::clamp_count_tiles). Reader and writer take it as a
         // positional CT arg; compute has no free positional slot, so it is named.
         {"m_tiles_full", M_tiles_full},
-        {"split_k_passes", split_k_passes},
+        {"split_k", static_cast<uint32_t>(split_k)},
         {"cb_sk_land", CB_SK_LAND},
         {"cb_sk_token", CB_SK_TOKEN},
     };

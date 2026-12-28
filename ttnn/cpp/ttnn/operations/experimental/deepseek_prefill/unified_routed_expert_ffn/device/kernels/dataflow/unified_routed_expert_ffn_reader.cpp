@@ -472,9 +472,7 @@ void kernel_main() {
     uint32_t mc_seq = 0;
 
     // Split-K: sems, then the N-column NoC table.
-    // Most split-K passes per expert, 0 when off.
-    constexpr uint32_t split_k_passes = get_named_compile_time_arg_val("split_k_passes");
-    constexpr bool split_k = split_k_passes != 0;
+    constexpr bool split_k = get_named_compile_time_arg_val("split_k") != 0;
     constexpr uint32_t SK_RT = M_ROW_NOC_RT_OFFSET + 2 * GRID_X_NOC;
     constexpr uint32_t SK_PEERS_RT = SK_RT + 2;
     constexpr uint32_t sk_land_tiles = per_core_M_max * per_core_N_d;
@@ -523,8 +521,8 @@ void kernel_main() {
         // mapping). Full chunks span chunk_M_max tile-rows; the tail chunk shrinks
         // per_core_M to the remainder, so per_core_M is per-chunk (see the chunk
         // loop) and adapts to each expert's own load with minimal phantom work.
-        const bool sk = split_k && adaptive_chunk::split_k(count_tiles, per_core_M_max, split_k_passes);
-        const uint32_t effective_chunks = adaptive_chunk::num_chunks(count_tiles, sk ? per_core_M_max : chunk_M_max);
+        const uint32_t effective_chunks = adaptive_chunk::num_chunks(count_tiles, chunk_M_max);
+        const bool sk = split_k && adaptive_chunk::split_k(count_tiles, per_core_M_max);
 
         // x-read row offset: this expert's rows begin at start[global_id].
         // Convert the token row to a tile-page offset (row_tile * K_gate_tiles)
@@ -611,10 +609,9 @@ void kernel_main() {
         // are max_chunk; the tail is last, so its start is num_full*max_chunk too).
         const uint32_t per_core_M = adaptive_chunk::per_core_M_for_chunk(chunk, count_tiles, chunk_M_max);
         const uint32_t this_core_first_row = chunk * chunk_M_max + my_mt * per_core_M;
-        // Split-K: all the pass's rows, this grid row's K-blocks.
-        const uint32_t sk_rows = sk ? adaptive_chunk::split_k_rows(chunk, count_tiles, per_core_M_max) : 0;
-        const uint32_t x_first_row = sk ? chunk * per_core_M_max : this_core_first_row;
-        const uint32_t x_rows_max = sk ? sk_rows : per_core_M;
+        // Split-K: all rows, this grid row's K-blocks.
+        const uint32_t x_first_row = sk ? 0 : this_core_first_row;
+        const uint32_t x_rows_max = sk ? count_tiles : per_core_M;
         const uint32_t up_blocks = sk ? num_blocks_gu / adaptive_chunk::kGridY : num_blocks_gu;
         const uint32_t up_block0 = sk ? my_mt * up_blocks : 0;
 
@@ -891,24 +888,21 @@ void kernel_main() {
             }
 
             if (sk) {
-                // Later passes: the slot still holds this block.
-                if (chunk == 0) {
-                    // Own K-slice; rows rotated per grid row.
-                    const uint32_t l1_w_up = cb_in1_up_obj.get_write_ptr();
-                    for (uint32_t i = 0; i < in0_block_w_gu; ++i) {
-                        const uint32_t k = (i + my_mt) % in0_block_w_gu;
-                        GuRuns::read(
-                            noc_read,
-                            up_acc,
-                            (up_block0 + kb) * in0_block_w_gu + k,
-                            N_gate_tiles_full,
-                            gate_col0,
-                            gate_col_end,
-                            l1_w_up + k * per_core_N_gu * up_tile_bytes,
-                            up_tile_bytes);
-                    }
-                    noc_read.async_read_barrier();
+                // Own K-slice; rows rotated per grid row.
+                const uint32_t l1_w_up = cb_in1_up_obj.get_write_ptr();
+                for (uint32_t i = 0; i < in0_block_w_gu; ++i) {
+                    const uint32_t k = (i + my_mt) % in0_block_w_gu;
+                    GuRuns::read(
+                        noc_read,
+                        up_acc,
+                        (up_block0 + kb) * in0_block_w_gu + k,
+                        N_gate_tiles_full,
+                        gate_col0,
+                        gate_col_end,
+                        l1_w_up + k * per_core_N_gu * up_tile_bytes,
+                        up_tile_bytes);
                 }
+                noc_read.async_read_barrier();
                 cb_in1_up_obj.push_back(g_in1_block_num_tiles);
             } else if (is_in1_sender) {
                 if constexpr (writer_mcasts_in1) {
@@ -1076,7 +1070,7 @@ void kernel_main() {
             // Partials final, previous down phase done.
             cb_sk_token_obj.wait_front(1);
             cb_sk_token_obj.pop_front(1);
-            const bool sk_worker = my_mt < sk_rows;
+            const bool sk_worker = my_mt < count_tiles;
             if (sk_worker) {
                 cb_sk_land_obj.reserve_back(sk_land_tiles);
                 for (uint32_t r = 0; r < adaptive_chunk::kGridY; ++r) {
@@ -1087,10 +1081,10 @@ void kernel_main() {
                         1);
                 }
             }
-            sk_invites += sk_rows;
+            sk_invites += count_tiles;
             sk_invite_sem.wait_min(sk_invites);
             const uint32_t dst = cb_sk_land_obj.get_write_ptr() + my_mt * slice_bytes;
-            for (uint32_t m = 0; m < sk_rows; ++m) {
+            for (uint32_t m = 0; m < count_tiles; ++m) {
                 noc.async_write(
                     CoreLocalMem<uint32_t>(cb_partials_up_obj.get_write_ptr() + m * slice_bytes),
                     UnicastEndpoint{},
@@ -1102,7 +1096,7 @@ void kernel_main() {
             }
             // Slices land before their arrival counts.
             noc.async_write_barrier();
-            for (uint32_t m = 0; m < sk_rows; ++m) {
+            for (uint32_t m = 0; m < count_tiles; ++m) {
                 sk_landed_sem.up(
                     noc,
                     get_arg_val<uint32_t>(SK_PEERS_RT + 2 * m + 0),
@@ -1137,11 +1131,11 @@ void kernel_main() {
             const uint32_t grid_peers = get_arg_val<uint32_t>(COUNTS_BCAST_RT + 6);
             const uint32_t act_row_bytes = in0_block_w_d * cb_in0_down_full_obj.get_tile_size();
             for (uint32_t kb = 0; kb < num_blocks_d; ++kb) {
-                const bool is_act_sender = my_nt_d == kb && my_mt < sk_rows;
+                const bool is_act_sender = my_nt_d == kb && my_mt < count_tiles;
                 cb_in0_down_full_obj.reserve_back(d_in0_block_num_tiles);
                 act_valid_sem.set(0);
                 // Core (kb, m): column kb's x, row m's y.
-                for (uint32_t m = 0; m < sk_rows; ++m) {
+                for (uint32_t m = 0; m < count_tiles; ++m) {
                     if (my_nt_d != kb || my_mt != m) {
                         act_ready_sem.up(
                             noc,
@@ -1180,7 +1174,7 @@ void kernel_main() {
                     down_done_sem.wait_min(down_seq);
                     cb_in1_down_obj.push_back(d_in1_block_num_tiles);
                 }
-                act_valid_sem.wait_min(is_act_sender ? sk_rows - 1 : sk_rows);
+                act_valid_sem.wait_min(is_act_sender ? count_tiles - 1 : count_tiles);
                 cb_in0_down_full_obj.push_back(d_in0_block_num_tiles);
             }
             continue;
