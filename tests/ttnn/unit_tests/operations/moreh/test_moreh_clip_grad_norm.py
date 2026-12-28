@@ -179,3 +179,26 @@ def test_moreh_clip_grad_norm_negative_order_zero_element(fp32_dest_acc_en, devi
         compute_kernel_config=get_compute_kernel_options(fp32_dest_acc_en),
     )
     assert ttnn.to_torch(total_norm).reshape(-1)[0].item() == 0.0
+
+
+# A negative integer norm_type turns the padding of a non-tile-aligned gradient into inf (0^p), which must not
+# reach the sum; -1.5 takes the exp(log(x) * p) path and is a control. Each shape covers one case: padded height
+# only, width only, both, one element, batched, and a list mixing aligned and padded gradients.
+@pytest.mark.merge_gate
+@pytest.mark.parametrize("fp32_dest_acc_en", [False, True], ids=["bf16_acc", "fp32_acc"])
+@pytest.mark.parametrize("norm_type", [-1.0, -2.0, -3.0, -1.5], ids=["p_m1", "p_m2", "p_m3", "p_m1_5"])
+@pytest.mark.parametrize(
+    "input_shapes",
+    [
+        [[1, 1, 33, 32]],
+        [[1, 1, 32, 40]],
+        [[1, 1, 33, 40]],
+        [[1, 1, 1, 2]],
+        [[2, 1, 45, 70]],
+        [[1, 1, 32, 32], [1, 1, 33, 40], [2, 1, 45, 70]],
+    ],
+    ids=["pad_h", "pad_w", "pad_hw", "one_tile_2_elements", "batched", "mixed_list"],
+)
+def test_moreh_clip_grad_norm_negative_norm_type_unaligned(input_shapes, norm_type, fp32_dest_acc_en, device):
+    torch.manual_seed(0)
+    run_moreh_clip_grad_norm_test(input_shapes, norm_type, device, fp32_dest_acc_en=fp32_dest_acc_en)
