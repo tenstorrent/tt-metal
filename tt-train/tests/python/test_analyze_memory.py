@@ -99,3 +99,43 @@ def test_gradient_accumulation_micro_snapshots(tmp_path):
     assert math.isclose(breakdown["gradients_overhead"], 6.88)
     assert math.isclose(breakdown["total"], 332.41)
     assert math.isclose(breakdown["other"], 29.0, abs_tol=0.01)
+
+
+MULTI_LOG_SUMMARY = """=== Memory Usage Summary ===
+--- FORWARD_PASS ---
+  DRAM: Segment Peak 50.00 MB, Allocations 50.00 MB, Deallocations 0.00 MB, Segment Change +50.00 MB
+  DRAM: Cumulative Peak 350.00 MB, Cumulative Current 350.00 MB
+=== Final Totals ===
+Overall DRAM Peak: 350.00 MB, Final DRAM Usage: 350.00 MB
+"""
+
+
+def _header(params, memory_mb):
+    return f"params  {params:,}\nmemory  {memory_mb:,} MB\n" + "Step: 1, Loss: 1.0\n" * 80
+
+
+def _read_headers(content):
+    return [(params, memory) for _, _, params, memory in _load_analyze_memory().find_memory_summaries(content)]
+
+
+def test_concatenated_logs_use_their_own_header(tmp_path, capsys):
+    log = tmp_path / "combined.log"
+    log.write_text(_header(1000, 12288) + MULTI_LOG_SUMMARY + _header(2000, 24576) + MULTI_LOG_SUMMARY)
+
+    assert _read_headers(log.read_text()) == [(1000, 12288.0), (2000, 24576.0)]
+
+    breakdown = _load_analyze_memory().main(["--logs", str(log)])
+    output = capsys.readouterr().out
+    assert "Number of parameters: 2,000" in output
+    assert "24,576.00 MB" in output
+    assert breakdown["device_memory"] == 24576.0
+    assert breakdown["model"] == 2000 * 2 / (1024 * 1024)
+
+
+def test_later_summary_of_the_same_log_keeps_its_header():
+    content = _header(1000, 12288) + MULTI_LOG_SUMMARY + MULTI_LOG_SUMMARY
+    assert _read_headers(content) == [(1000, 12288.0), (1000, 12288.0)]
+
+
+def test_header_flushed_after_the_summary_is_still_found():
+    assert _read_headers(MULTI_LOG_SUMMARY + _header(1000, 12288)) == [(1000, 12288.0)]
