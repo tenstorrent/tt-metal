@@ -132,12 +132,15 @@ class IndexerKeyFold:
 
 
 def folded_layers(path: str | Path) -> set[int]:
-    """The layers a folds file holds a whole index key fold for."""
+    """The layers a folds file holds a whole index key fold for; refuses a file with a broken one."""
     with safe_open(str(path), "pt") as folds:
         names = set(folds.keys())
     layers = {int(name.split(".")[1]) for name in names}
     fields = [field.name for field in dataclasses.fields(IndexerKeyFold)]
-    return {layer for layer in layers if all(f"layers.{layer}.key_{field}" in names for field in fields)}
+    whole = {layer for layer in layers if all(f"layers.{layer}.key_{field}" in names for field in fields)}
+    for layer in whole:
+        IndexerKeyFold.load(path, layer)
+    return whole
 
 
 def encoded_keys(keys: torch.Tensor) -> torch.Tensor:

@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 
-import dataclasses
 from types import SimpleNamespace
 
 import pytest
@@ -21,7 +20,7 @@ from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
     reconstruct_scaled_fp8_kv_cache,
     unpack_scaled_fp8_kv_cache,
 )
-from models.demos.deepseek_v3_d_p.utils.kv_folds import IndexerKeyFold
+from models.demos.deepseek_v3_d_p.utils.kv_folds import INDEX_KEY_DIM, spreading_matrix
 
 
 def _tensor(shape, dtype, layout=ttnn.ROW_MAJOR_LAYOUT):
@@ -144,11 +143,20 @@ def folded_config(monkeypatch, tmp_path):
     """GLM-5.3's config as its runtime gets it, over a folds file with the given layers' entries."""
     monkeypatch.setattr(MLAPrefillAdapter, "build_runtime", lambda self, *, hf_config, **_: hf_config)
     path = tmp_path / "folds.safetensors"
+    keep = torch.ones(INDEX_KEY_DIM)
+    keep[-1] = 0
+    fold = {
+        "order": torch.arange(INDEX_KEY_DIM),
+        "offset": torch.zeros(INDEX_KEY_DIM),
+        "key_matrix": spreading_matrix().float(),
+        "query_map": keep.diag(),
+    }
 
     def config(
         layers,
         *,
         dropped=(),
+        changed={},
         index_dtype=ttnn.bfloat4_b,
         folds=path,
         first=0,
@@ -156,8 +164,8 @@ def folded_config(monkeypatch, tmp_path):
         last=True,
         mtp=1,
     ):
-        names = {f"layers.{layer}.key_{field.name}" for layer in layers for field in dataclasses.fields(IndexerKeyFold)}
-        save_file({name: torch.zeros(1) for name in names - set(dropped)}, path)
+        entries = {f"layers.{layer}.key_{name}": value for layer in layers for name, value in fold.items()} | changed
+        save_file({name: value.clone() for name, value in entries.items() if name not in dropped}, path)
         params = SimpleNamespace(
             indexer_cache_dtype=index_dtype,
             kv_folds_path=folds,
@@ -194,6 +202,8 @@ def test_glm_needs_a_fold_for_every_indexer_it_builds(folded_config, expect_erro
         folded_config([6], first=3, count=10, last=False)
     with expect_error(ValueError, r"layers \[6\]"):
         folded_config([6, 10], dropped=["layers.6.key_offset"], first=3, count=10, last=False)
+    with expect_error(ValueError, "offset must be finite"):
+        folded_config([6, 10], changed={"layers.6.key_offset": torch.zeros(1)}, first=3, count=10, last=False)
 
 
 def test_scaled_fp8_packed_host_codec_preserves_mixed_fields():
