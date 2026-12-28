@@ -173,4 +173,4 @@ Variables that control debug and profiling tools are documented on the page for 
 - :doc:`/tools/noc_debug_dump`
 - :doc:`/tools/triage`
 
-The full list of environment variables read by the runtime is the ``EnvVarID`` enum in ``tt_metal/llrt/rtoptions.cpp``.
+The ``EnvVarID`` enum in ``tt_metal/llrt/rtoptions.cpp`` lists variables handled by the runtime options parser. Some variables, including ``TT_METAL_PROFILER_DIR``, are read separately.
