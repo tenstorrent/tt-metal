@@ -47,7 +47,7 @@ def test_fill_pad_bfloat16_rounds_value(device, fill_value, expected):
 
     expected_tensor = torch.full((1, 1, 64, 64), expected, dtype=torch.bfloat16)
     expected_tensor[..., :40, :50] = torch_input
-    assert torch.equal(out, expected_tensor)
+    assert_exact(expected_tensor, out)
 
 
 def create_nd_padded_tiled_tensor(shape, tile_size, fill_value, dtype):
