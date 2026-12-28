@@ -103,7 +103,7 @@ from ...models.transformers.minimax_h3.length_classes import uncovered_class_len
 from ...models.transformers.minimax_h3.transformer_minimax_h3 import MiniMaxH3Transformer3DModel, prompt_refine_rows
 from ...models.transformers.minimax_h3.vsa_prepass import MiniMaxH3VSAConfig, VSAPrepass
 from ...models.vae.minimax_h3.decoder_minimax_h3 import ATTENTION_HIFI4
-from ...models.vae.minimax_h3.latent_upscaler_minimax_h3 import LatentUpscaler, chip_shapes
+from ...models.vae.minimax_h3.latent_upscaler_minimax_h3 import LatentUpscaler
 from ...models.vae.minimax_h3.vae_minimax_h3 import MiniMaxH3Vae, MiniMaxH3VaeConfig
 from ...parallel.config import DiTParallelConfig, EncoderParallelConfig, ParallelFactor, VAEParallelConfig
 from ...parallel.manager import CCLManager
@@ -4991,12 +4991,6 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             reason = f"its {steps} forwards leave none of the request's {total} for full size"
         elif not 0 < scale < 1 or lowres_height % patch_size[1] or lowres_width % patch_size[2]:
             reason = f"{scale} of this size is not a smaller one on the patch grid"
-        elif os.environ.get(LOWRES_UPSCALE_ENV) == "learned":
-            low, mesh = (int(lowres_height), int(lowres_width)), tuple(self.mesh_device.shape)
-            try:
-                chip_shapes(num_latent_frames, *low, (latent_height, latent_width), mesh)
-            except ValueError as error:
-                reason = str(error)
         return reason or (steps, int(lowres_height), int(lowres_width))
 
     def _lowres_keyed(self) -> bool:

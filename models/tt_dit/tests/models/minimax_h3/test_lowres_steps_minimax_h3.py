@@ -979,13 +979,12 @@ def _refine_draws(monkeypatch) -> list:
 
 RECIPE = {LOWRES_SCALE_ENV: "2/3", LOWRES_UPSCALE_ENV: "learned", REFINE_STEPS_ENV: "3"}  # and its forwards
 NOT_ON_GRID = "2/3 of this size is not a smaller one on the patch grid"
-NO_SPLIT = "the target's 42 latent rows do not split over the mesh's 4 rows"
 
 
-# The web's sizes as latent rows and columns: 16:9, 1:1 and 9:16, then 21:9, 4:3 and 3:4 with why the recipe cannot run.
+# The web's sizes as latent rows and columns: 16:9, 1:1 and 9:16, 21:9, then 4:3 and 3:4 with why the recipe cannot run.
 @pytest.mark.parametrize(
     ("height", "width", "reason"),
-    [(48, 84, None), (48, 48, None), (84, 48, None), (42, 96, NO_SPLIT), (48, 64, NOT_ON_GRID), (64, 48, NOT_ON_GRID)],
+    [(48, 84, None), (48, 48, None), (84, 48, None), (42, 96, None), (48, 64, NOT_ON_GRID), (64, 48, NOT_ON_GRID)],
 )
 def test_the_recipe_runs_at_every_length_of_a_web_size_or_says_why_not(monkeypatch, height, width, reason):
     for name, value in (RECIPE | {LOWRES_STEPS_ENV: "8"}).items():
@@ -997,8 +996,8 @@ def test_the_recipe_runs_at_every_length_of_a_web_size_or_says_why_not(monkeypat
         assert pipeline._lowres_stage(8, frames, height, width) == (reason or (8, height * 2 // 3, width * 2 // 3))
 
 
-@pytest.mark.parametrize(("size", "reason"), [((1536, 672), NO_SPLIT), ((1024, 768), NOT_ON_GRID)])
-def test_a_recipe_request_at_a_shape_the_recipe_cannot_run_renders_one_pass(monkeypatch, size, reason):
+def test_a_recipe_request_at_a_shape_the_recipe_cannot_run_renders_one_pass(monkeypatch):
+    size = (1024, 768)
     lines, refine_draws = [], _refine_draws(monkeypatch)
     asked = RECIPE | {LOWRES_STEPS_ENV: "4"}
     encoded, stages, _draws = _frame_request(monkeypatch, asked, size=size, seconds=5, log=lines)
@@ -1007,16 +1006,12 @@ def test_a_recipe_request_at_a_shape_the_recipe_cannot_run_renders_one_pass(monk
     ((_layout, _video, kwargs),) = stages  # one denoise: the request's forwards at full size, and no refine pass
     assert kwargs["forwards"] == 4 and not kwargs["after_lowres"] and not kwargs["keep_prompt"]
     (line,) = (line for line in lines if "low-res" in line or "upscale" in line or "refine" in line)
-    assert f"37 latent frames at {size[0] // 16}x{size[1] // 16}: {reason}" in line
+    assert f"37 latent frames at {size[0] // 16}x{size[1] // 16}: {NOT_ON_GRID}" in line
 
 
 def test_a_listed_request_whose_first_pass_cannot_run_still_sends_its_prompt_as_text_alone(monkeypatch):
     prompts = _prompt_encodes(monkeypatch)
-
-    def no_split(*shapes):  # a mesh the size's rows do not split over
-        raise ValueError("the target's 48 latent rows do not split over the mesh's rows")
-
-    monkeypatch.setattr(pipeline_minimax_h3, "chip_shapes", no_split)
+    monkeypatch.setattr(MiniMaxH3Pipeline, "_lowres_stage", lambda *request: NOT_ON_GRID)
     _encoded, stages, _draws = _frame_request(monkeypatch, _asks(8, 3), weights=EROS_MAX_V1_TURBO, forwards=8)
 
     assert len(stages) == 1 and prompts == [("t2va", [])]  # one pass, as the request's kind sends its prompt

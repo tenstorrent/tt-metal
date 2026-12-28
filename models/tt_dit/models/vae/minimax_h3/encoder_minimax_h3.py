@@ -112,6 +112,7 @@ class MiniMaxH3DistributedFrameGroupNorm(Module):
         # more elements than it holds.
         self.height = height
         self.elements_per_group = (num_channels // self.num_groups) * height * spatial_factor * width
+        self.own = None  # (1, 1, H * W, 1): one for a row of the frame, zero for a padding row; None: no padding rows
 
         self.weight = Parameter(total_shape=[1, 1, 1, num_channels], device=mesh_device)
         self.bias = Parameter(total_shape=[1, 1, 1, num_channels], device=mesh_device)
@@ -160,6 +161,8 @@ class MiniMaxH3DistributedFrameGroupNorm(Module):
         x = ttnn.reshape(x_BTHWC, (T, 1, H * W, C))
         if x.layout != ttnn.TILE_LAYOUT:
             x = ttnn.to_layout(x, ttnn.TILE_LAYOUT)
+        if self.own is not None:
+            x = ttnn.multiply(x, self.own)
 
         scale = 1.0 / self.elements_per_group
         if MINIMAX_H3_ONE_PASS_VARIANCE:
@@ -193,6 +196,8 @@ class MiniMaxH3DistributedFrameGroupNorm(Module):
             gamma, beta = ttnn.multiply(gamma, keep), ttnn.multiply(beta, keep)
         scaled = ttnn.multiply(centred, gamma)
         out = ttnn.add(scaled, beta, activations=[_SILU_ACTIVATION]) if fuse_silu else ttnn.add(scaled, beta)
+        if self.own is not None:
+            out = ttnn.multiply(out, self.own)
 
         out = ttnn.to_layout(out, ttnn.ROW_MAJOR_LAYOUT)
         return ttnn.reshape(out, (1, T, H, W, C))
