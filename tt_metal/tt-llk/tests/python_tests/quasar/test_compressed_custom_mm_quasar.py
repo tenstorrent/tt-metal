@@ -65,6 +65,7 @@ from helpers.test_variant_parameters import (
 from helpers.tile_constants import calculate_tile_size_bytes
 from helpers.tile_shape import construct_tile_shape
 from helpers.utils import matmul_acc_atol, passed_test
+from test_matmul_custom_compressed import DEEPSEEK_SHAPES
 
 # in0 and the output are Float16_b. The format of an in1 tile comes from the metadata; the in1 buffer
 # descriptor is programmed with MxInt8. Every weight format unpacks to Float16_b.
@@ -154,14 +155,9 @@ def call_modes(kt_dim):
 # argument, and the DeepSeek test covers index 0.
 IN0_START_TILE = 3
 
-# The shapes (M, K, N in datums) and the DEEPSEEK_T420 weight mix of the Blackhole
-# test_matmul_custom_compressed_deepseek, each BFP format mapped to the MX format of the same width.
-DEEPSEEK_SHAPES = [
-    (1, 256, 64),  #  8x2
-    (1, 896, 32),  # 28x1
-    (1, 256, 224),  #  8x7
-    (1, 1792, 32),  # 56x1
-]
+# The DeepSeek test runs DEEPSEEK_SHAPES (M, K, N in datums) and the DEEPSEEK_T420 weight mix of the
+# Blackhole test_matmul_custom_compressed_deepseek, each BFP format mapped to the MX format of the same
+# width.
 _BFP_CODE_TO_MX = {
     FMT_CODE["bfp8"]: DataFormat.MxInt8,
     FMT_CODE["bfp4"]: DataFormat.MxInt4,
@@ -370,10 +366,11 @@ def run_compressed_custom_mm(
     ), "Assert against golden failed"
 
 
-# The sweeps of the two tests, at module level so that a perf module of the op takes them from here
-# and measures the variants the tests check. The Dest width and the Dest sync mode are build
-# parameters, so a test has one build per pair of them. Every other axis only changes what is written
-# to L1 and the runtime parameters.
+# The sweeps of the two tests. They are at module level so that a perf module can build its own from
+# them, with the axes it does not measure narrowed in a copy, as perf_sfpu_ema_quasar.py narrows
+# dest_sync to the SyncHalf of perf runs. The Dest width and the Dest sync mode are build parameters,
+# so a test has one build per pair of them. Every other axis only changes what is written to L1 and
+# the runtime parameters.
 COMPRESSED_CUSTOM_MM_SWEEP = dict(
     dest_acc=DEST_ACC_MODES,
     dest_sync=DEST_SYNC_MODES,

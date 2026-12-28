@@ -73,10 +73,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     constexpr std::uint8_t bfd_a = ckernel::trisc::BFD_ID_UNP1;
     constexpr std::uint8_t bfd_b = ckernel::trisc::BFD_ID_UNP0;
 
-    // in0 is the KT_DIM tiles of buffer_A from this tile on, so that it does not always start at tile 0 of its buffer
-    // descriptor.
-    const std::uint32_t start_l1_tile_idx_0 = params.START_L1_TILE_IDX_0;
-
     // Leave every counter of both unpackers at a value another op could have left there: the op must not depend on
     // them. This stands in for the op that ran before, so it is in front of INIT.
     constexpr std::uint32_t STALE_COUNTER_VALUE = 3;
@@ -91,7 +87,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
     {
         START_PERF_MEASURE("INIT")
-        set_ttsync_enables<TRACK_ALL>(ckernel::TRISC_ID);
         ckernel::trisc::program_bfd<bfd_a>(tensor_shape_A, L1_ADDRESS(params.buffer_A[0]), formats.unpack_A_src);
         ckernel::trisc::program_bfd<bfd_b>(ckernel::DEFAULT_TENSOR_SHAPE, base_address_in1, formats.unpack_B_src);
         _llk_unpack_hw_configure_<ckernel::p_unpacr::UNP_B>(static_cast<DataFormat>(formats.unpack_A_dst));
@@ -124,10 +119,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 for (std::uint32_t call = 0; call < params.NUM_EXECUTE_CALLS; call++)
                 {
                     // Every call takes its own part of the metadata, and its own part of in0, which is the same for
-                    // every block. The offsets in the metadata count from the start of the weight stream, so the
-                    // stream address is the same for all calls.
+                    // every block. in0 is the KT_DIM tiles of buffer_A from tile START_L1_TILE_IDX_0 on, so that it
+                    // does not always start at tile 0 of its buffer descriptor. The offsets in the metadata count from
+                    // the start of the weight stream, so the stream address is the same for all calls.
                     const std::uint32_t call_address_meta = base_address_meta + block * meta_bytes_per_block + call * meta_bytes_per_call;
-                    const std::uint32_t call_start_tile_0 = start_l1_tile_idx_0 + call * kt_dim_per_call;
+                    const std::uint32_t call_start_tile_0 = params.START_L1_TILE_IDX_0 + call * kt_dim_per_call;
                     // The first init is in INIT and the last uninit in UNINIT.
                     const bool first_call = loop == 0 && block == 0 && call == 0;
                     const bool last_call  = loop + 1 == LOOP_FACTOR && block + 1 == dest_blocks && call + 1 == params.NUM_EXECUTE_CALLS;
@@ -190,11 +186,17 @@ void run_kernel(RUNTIME_PARAMETERS params)
     // The output tiles of one Dest section, and the sections the output takes.
     const std::uint32_t ct_dim_per_block = tiles_per_dest_section<dest_sync, is_fp32_dest_acc_en, OUTPUT_DEST_TILE_SHAPE>(params.CT_DIM);
     const std::uint32_t dest_blocks      = dest_section_count(params.CT_DIM, ct_dim_per_block);
-    // The init has recorded how many Dest rows an output tile takes, which is what get_dest_max_tiles counts in.
+    // The caller of the op asserts the Dest capacity, as the math execute does not know the Dest sync mode. Here
+    // get_dest_max_tiles counts in the Dest rows the init has recorded for an output tile, and the block size above in
+    // those of OUTPUT_DEST_TILE_SHAPE, so the assert also fires when a block that fits by the one does not fit by the
+    // other.
     constexpr std::uint32_t dst_index = 0;
     LLK_ASSERT(
         (dst_index + ct_dim_per_block <= ckernel::trisc::get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en>()),
         "compressed_custom_mm: the output tiles of a block overrun the Dest section");
+    LLK_ASSERT(
+        params.NUM_EXECUTE_CALLS >= 1 && params.KT_DIM % params.NUM_EXECUTE_CALLS == 0, "compressed_custom_mm: every call takes the same share of the K tiles");
+    const std::uint32_t kt_dim_per_call = params.KT_DIM / params.NUM_EXECUTE_CALLS;
     // One execute per execute call of the unpack thread, all those of a block into the same Dest tiles. The section
     // goes to pack at the end of every block. In SyncHalf mode that moves the base of the math thread to the other Dest
     // bank, so the executes of the next block write there.
@@ -205,7 +207,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     // is pushed whole, and with INIT_PER_CALL the entries of the second call can follow before the uninit of the first
     // has turned the ARG FIFO off. Either way the end of a call comes while math is still behind. A single call runs
     // with the timing the two threads have, and so does every call of a perf run: the wait is not work of the op.
-    const std::uint32_t kt_dim_per_call = params.KT_DIM / params.NUM_EXECUTE_CALLS;
     {
         START_PERF_MEASURE("TILE_LOOP")
         for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)

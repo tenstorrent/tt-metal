@@ -110,8 +110,8 @@ inline void _llk_unpack_compressed_custom_mm_init_(const std::uint32_t buf_desc_
  * from L1, SrcA is cleared for it instead.
  *
  * @param base_address_in1: L1 address of the compressed weight stream, in 16 B units (L1_ADDRESS()).
- * @param base_address_meta: Byte address of the metadata, one word per weight tile. Not L1_ADDRESS(): the RISC-V
- *        reads it.
+ * @param base_address_meta: Word-aligned byte address of the metadata, one word per weight tile. Not L1_ADDRESS():
+ *        the RISC-V reads it.
  * @param kt_dim: Number of tiles in the common dimension, values >= 1.
  * @param ct_dim: Number of tiles in the column dimension of Input 1, values >= 1. The output must fit one Dest section.
  * @param start_l1_tile_idx_0: Start software-tile index into the Input 0/SrcB L1 buffer.

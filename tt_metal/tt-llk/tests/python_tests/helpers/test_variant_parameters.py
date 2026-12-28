@@ -2525,6 +2525,9 @@ class TILE_COUNT(RuntimeParameter):
 class NUM_EXECUTE_CALLS(RuntimeParameter):
     """Split the work of a test kernel's op over back to back execute calls.
 
+    The runtime counterpart of CUSTOM_MM_CALLS, which is a build parameter and carries the rearm case
+    of the Blackhole kernel.
+
     ``NUM_EXECUTE_CALLS``  number of execute calls; 1 is the single-call kernel. With more than one,
                            a functional build of the test kernel holds math back before each call,
                            so the unpacker runs ahead of math and reaches the next call while math is

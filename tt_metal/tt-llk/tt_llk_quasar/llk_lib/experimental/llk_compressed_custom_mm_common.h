@@ -17,7 +17,8 @@
 // in1 tile format: MxInt8, MxInt4 or MxInt2, chosen per tile
 // rt_dim: 1
 // ct_dim: any integer >= 1, as long as the ct_dim output tiles fit in one Dest section. An output tile takes
-//         16 Dest rows, so a section in SyncHalf mode holds 32 of them on a 16-bit Dest and 16 on a 32-bit Dest.
+//         16 Dest rows, so a section in SyncHalf mode holds 32 of them on a 16-bit Dest and 16 on a 32-bit Dest,
+//         and twice that in SyncFull mode.
 // kt_dim: any integer >= 1
 // Dest: 16-bit or 32-bit. The op does not depend on the width, the math and the pack thread configure it.
 //
@@ -28,6 +29,8 @@
 //   [19:0]  offset of the tile from the start of the weight stream, in 16 B units
 // The word of a zero tile is 0. The word of a stored tile is its UNPACR0 ARG FIFO entry once the stream address is
 // added to it.
+// An execute call reads the kt_dim * ct_dim words of its tiles one after another. A caller that splits the output
+// over Dest sections therefore keeps the words of one section together, in (k, c) order.
 
 // Format code 0 is Float32, which is never a weight format here, so it can mark the zero tile.
 static_assert(static_cast<std::uint32_t>(DataFormat::Float32) == 0, "compressed_custom_mm uses format code 0 as the zero-tile marker");
