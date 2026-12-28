@@ -6,6 +6,9 @@
 
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/array.h>
+#include <nanobind/stl/optional.h>
+
+#include <tt-metalium/mesh/sub_device_types.hpp>
 
 #include "ttnn-nanobind/bind_function.hpp"
 #include "offset_cumsum.hpp"
@@ -50,6 +53,8 @@ void bind_experimental_offset_cumsum_operation(nb::module_& mod) {
                 * :attr:`use_l1_small_for_semaphores`: If True, route the internal all_gather's
                   global semaphores to the reserved L1_SMALL region instead of the main L1 floor.
                   Defaults to False.
+                * :attr:`subdevice_id`: Sub-device that runs the all_gather and its untilize. It must hold
+                  core (0, 0). Defaults to the first one.
 
         )doc",
         &offset_cumsum,
@@ -58,7 +63,8 @@ void bind_experimental_offset_cumsum_operation(nb::module_& mod) {
         nb::arg("num_links"),
         nb::arg("experts_per_chip"),
         nb::arg("memory_config"),
-        nb::arg("use_l1_small_for_semaphores") = false);
+        nb::arg("use_l1_small_for_semaphores") = false,
+        nb::arg("subdevice_id") = nb::none());
 }
 
 }  // namespace ttnn::operations::experimental::deepseek_prefill::offset_cumsum::detail

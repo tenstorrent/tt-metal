@@ -367,3 +367,43 @@ def test_offset_cumsum_distinct_groups_cache(mesh_device, cluster_axis, memory_c
         else:
             assert mesh_device.num_program_cache_entries() == entries
         retained.extend(outputs)
+
+
+@pytest.mark.parametrize("mesh_device", [(4, 8)], indirect=True)
+@pytest.mark.parametrize("device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_1D_RING}], indirect=True)
+def test_offset_cumsum_on_one_row(mesh_device, device_params):
+    """Confined to a sub-device of one core row, the op returns what it returns on the whole grid."""
+    experts, experts_per_chip = 288, 9
+    grid = mesh_device.compute_with_storage_grid_size()
+    rows = [
+        ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, first), ttnn.CoreCoord(grid.x - 1, last))})
+        for first, last in ((0, 0), (1, grid.y - 1))
+    ]
+    torch.manual_seed(0)
+    histograms = ttnn.from_torch(
+        torch.randint(0, 64, (8, 4, experts), dtype=torch.int32),
+        mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=mesh_device.shape, dims=(1, 0)),
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=mesh_device,
+        dtype=ttnn.uint32,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+
+    def run(subdevice_id=None):
+        outputs = ttnn.experimental.deepseek_prefill.offset_cumsum(
+            histograms,
+            cluster_axis=0,
+            num_links=2,
+            experts_per_chip=experts_per_chip,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            subdevice_id=subdevice_id,
+        )
+        return [[ttnn.to_torch(shard) for shard in ttnn.get_device_tensors(output)] for output in outputs]
+
+    whole_grid = run()
+    manager = mesh_device.create_sub_device_manager([ttnn.SubDevice([cores]) for cores in rows], 0)
+    mesh_device.load_sub_device_manager(manager)
+    one_row = run(ttnn.SubDeviceId(0))
+    mesh_device.clear_loaded_sub_device_manager()
+    for expected, actual in zip(whole_grid, one_row):
+        assert all(torch.equal(a, b) for a, b in zip(expected, actual))
