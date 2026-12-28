@@ -119,5 +119,5 @@ After completing one full 4×4 tile, **base advances by face_size** (0x1000) to 
 
 ```bash
 TT_METAL_SIMULATOR=1 TT_METAL_DPRINT_CORES=0,0 \
-  pytest tests/tt_metal/tt_metal/test_data_movement.py -k QuasarAddrgenOps
+  ./build/test/tt_metal/unit_tests_data_movement --gtest_filter="*QuasarAddrgenOps*"
 ```
