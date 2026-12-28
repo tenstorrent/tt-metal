@@ -427,6 +427,39 @@ Tensor gather_dispatch(
         dim,
         input_tensor_rank);
 
+    // For any other dim than the last, the device op works on transposed tensors and its result is transposed back, so
+    // it cannot write the caller's output: gather into a new tensor and copy that into the output.
+    if (optional_output_tensor.has_value() && normalized_dim != static_cast<int8_t>(input_tensor_rank - 1)) {
+        const Tensor& output = *optional_output_tensor;
+        TT_FATAL(
+            output.logical_shape() == original_index_tensor_lshape,
+            "Output tensor shape must be the same as index tensor shape. Got output tensor shape: {} and index tensor "
+            "shape: {}",
+            output.logical_shape(),
+            original_index_tensor_lshape);
+        TT_FATAL(
+            output.layout() == input_tensor.layout(),
+            "Output tensor layout must match the input tensor layout. Got output layout: {} and input layout: {}",
+            output.layout(),
+            input_tensor.layout());
+        TT_FATAL(
+            output.dtype() == input_tensor.dtype(),
+            "Output tensor dtype must match the input tensor dtype. Got output dtype: {} and input dtype: {}",
+            output.dtype(),
+            input_tensor.dtype());
+        const Tensor result = gather_dispatch(
+            input_tensor,
+            dim,
+            input_index_tensor,
+            tt::tt_metal::MemoryConfig(
+                tt::tt_metal::TensorMemoryLayout::INTERLEAVED, output.memory_config().buffer_type()),
+            std::nullopt,
+            sub_core_grids,
+            use_codegen);
+        ttnn::to_memory_config(result, output.memory_config(), std::nullopt, output);
+        return output;
+    }
+
     const bool input_tensor_is_dim_last_idx = (normalized_dim == input_tensor_rank - 1);
     const bool input_tensor_is_rank_le_4d = input_tensor_rank <= 4;
     const bool input_index_tensor_is_dim_last_idx = (normalized_dim == index_tensor_rank - 1);

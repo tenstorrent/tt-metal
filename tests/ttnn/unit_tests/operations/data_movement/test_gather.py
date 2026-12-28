@@ -105,6 +105,73 @@ def test_gather_preallocated_output(input_shape, index_shape, dim, device):
     assert_allclose(torch_gather, ttnn.to_torch(ttnn_output))
 
 
+_GATHER_OUTPUT_MEMORY_CONFIGS = {
+    "dram": lambda shape: ttnn.DRAM_MEMORY_CONFIG,
+    "l1": lambda shape: ttnn.L1_MEMORY_CONFIG,
+    "height_sharded": lambda shape: ttnn.create_sharded_memory_config(
+        shape, ttnn.CoreGrid(y=1, x=2), ttnn.ShardStrategy.HEIGHT
+    ),
+}
+
+
+@pytest.mark.parametrize("memory_config", list(_GATHER_OUTPUT_MEMORY_CONFIGS))
+@pytest.mark.parametrize("layout", [ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT], ids=["tile", "row_major"])
+@pytest.mark.parametrize(
+    "input_shape, index_shape, dim",
+    [
+        ([64, 96], [128, 96], 0),
+        ([3, 64, 96], [3, 128, 96], -2),
+        ([3, 64, 96], [2, 64, 96], 0),
+        ([2, 3, 64, 96], [2, 3, 64, 96], 1),
+        ([2, 3, 64, 96], [4, 3, 64, 64], 0),
+        ([2, 2, 3, 64, 96], [2, 2, 3, 64, 96], -2),
+        ([2, 2, 3, 64, 96], [2, 2, 3, 64, 96], 0),
+    ],
+)
+def test_gather_preallocated_output_dim_not_last(input_shape, index_shape, dim, layout, memory_config, device):
+    """The output is written, not only returned, when the gather dim needs a transpose."""
+    torch.manual_seed(0)
+    input = torch.randn(input_shape, dtype=torch.bfloat16)
+    index = torch.randint(0, input_shape[dim], index_shape, dtype=torch.int64)
+
+    ttnn_input = ttnn.from_torch(input, ttnn.bfloat16, layout=layout, device=device)
+    ttnn_index = ttnn.from_torch(index, ttnn.uint16, layout=layout, device=device)
+    output_memory_config = _GATHER_OUTPUT_MEMORY_CONFIGS[memory_config](index_shape)
+    ttnn_output = ttnn.from_torch(
+        torch.full(index_shape, 9.0, dtype=torch.bfloat16),
+        ttnn.bfloat16,
+        layout=layout,
+        device=device,
+        memory_config=output_memory_config,
+    )
+
+    result = ttnn.gather(ttnn_input, dim, index=ttnn_index, out=ttnn_output)
+
+    expected = torch.gather(input, dim, index)
+    assert_equal(expected, ttnn.to_torch(ttnn_output))
+    assert_equal(expected, ttnn.to_torch(result))
+    assert result.memory_config() == ttnn_output.memory_config()
+
+
+@pytest.mark.parametrize(
+    "output_shape, dtype, layout, message",
+    [
+        ([64, 64], ttnn.bfloat16, ttnn.TILE_LAYOUT, "Output tensor shape must be the same as index tensor shape"),
+        ([64, 96], ttnn.float32, ttnn.TILE_LAYOUT, "Output tensor dtype must match the input tensor dtype"),
+        ([64, 96], ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, "Output tensor layout must match the input tensor layout"),
+    ],
+    ids=["shape", "dtype", "layout"],
+)
+def test_gather_dim_not_last_rejects_mismatched_output(output_shape, dtype, layout, message, device, expect_error):
+    ttnn_input = ttnn.from_torch(torch.randn([64, 96]), ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    ttnn_index = ttnn.from_torch(
+        torch.zeros([64, 96], dtype=torch.int64), ttnn.uint16, layout=ttnn.TILE_LAYOUT, device=device
+    )
+    ttnn_output = ttnn.from_torch(torch.zeros(output_shape), dtype, layout=layout, device=device)
+    with expect_error(RuntimeError, message):
+        ttnn.gather(ttnn_input, 0, index=ttnn_index, out=ttnn_output)
+
+
 @pytest.mark.parametrize(
     "input_shape, index_shape, dim",
     [
