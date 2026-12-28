@@ -1,4 +1,4 @@
-Current item — reconcile the measurements and archive earlier diagnostic tensors | 2026-12-28T13:27:06Z | Next — finalize device-depth results, hours and ledger | B1 32768 DRAM 63.42%
+Current item — match the independent HTTP trial with its own physical profile | 2026-12-28T13:28:06Z | Next — verify both history controls, final tables, costs and ledger | B1 32768 DRAM 63.42%
 
 ## Release gates
 
@@ -1201,3 +1201,6 @@ Replacing this group without correcting its associated KV histories increased p9
 
 * Regeneration from the original snapshots took .002 h. Matched 239 physical rows with numbers and 16 layer table lines with numbers, plus 24 accuracy and seven maximum-context lines against the committed tables. The original paired profile gave 90.50435 experts per layer and TTFT floor 26.20943 ms. Recalculated HTTP sweep host steps were 0/7933. Maximum-context scoring exited 1 with the same p95 .0406445. All other checks succeeded.
 * Earlier 33152-row development diagnostic at 20261227-070754-4052874b1ec had six full-sized attention captures occupying 17.16 GB. As the free space fell just below the 38 GiB temporary reconstruction reserve after final compilation, archive those six files with zstd, compare the decompressed bytes to the originals and retain the compressed form after each match. Estimate .04 h. This leaves all 6b99aafd2d2 and 269cf256a5a inputs and measurements unchanged.
+
+* Storage work .0039 h. Verified every decompressed byte of attn-{5,12,19,26,33,42}.pt in 20261227-070754-4052874b1ec, saving 11,361,156,099 bytes (10.58 GiB). Use zstd -d on each .pt.zst to recover the original data. No cache files, weights or other users' files were removed.
+* Plan .095 h for a matching physical replay of the independent point. The earlier source TTFT mismatch requires this new measurement to associate the selected expert traffic with the new prompt times. Use the same original physical token fixture at both batches through 32768, with all decode markers and five repeats at each point. This is a separate truncated grid to verify repeatability. Keep the entire original grid as the acceptance result. No new engine settings.
