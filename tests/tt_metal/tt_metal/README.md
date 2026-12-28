@@ -19,7 +19,6 @@ Table of Contents
     - [eth/](#eth)
     - [integration/](#integration)
     - [llk/](#llk)
-    - [stl/](#stl)
     - [test_kernels/](#test_kernels)
     - [common/](#common)
 
