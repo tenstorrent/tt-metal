@@ -12,6 +12,7 @@ from transformers import AutoTokenizer
 from .bounds import check
 from .compare import compare
 from .goldens import Checkpoint
+from .max_later import observe_recurrent
 from .max_reconstruct import load
 from .streaming import streamed_block
 from .trajectory import trajectory
@@ -48,7 +49,10 @@ def recover(args):
     assert len(model.config.layers_block_type) == 52
     for i in range(43, 52):
         layer = model.block(i)
-        streamed_block(layer, x)
+        if args.boundaries and layer.block_type == "linear_attention":
+            observe_recurrent(layer, x, i, args.boundaries)
+        else:
+            streamed_block(layer, x)
         del layer
         assert all(torch.isfinite(p).all() for p in x.split(8192))
         print("completed", i, time.monotonic() - begin, flush=True)
@@ -102,6 +106,7 @@ if __name__ == "__main__":
     p.add_argument("directory", type=Path, help="Original maximum teacher and checkpoint directory")
     p.add_argument("output", type=Path, help="New teacher windows")
     p.add_argument("--threads", type=int, choices=range(1, 9), default=8)
+    p.add_argument("--boundaries", type=Path, help="Also record the four final convolution and recurrence states")
     mode = p.add_mutually_exclusive_group(required=True)
     mode.add_argument("--weights", type=Path)
     mode.add_argument("--saved", type=Path, help="Directory with cold and restored adapter logits")

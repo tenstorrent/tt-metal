@@ -158,7 +158,16 @@ def experiments(args):
     with session() as (adapter, cache):
         d.attach(adapter, cache)
         d.trial("control")
-        if args.early:
+        if args.all_recurrent:
+            layers = tuple(i for i, kind in enumerate(d.types) if kind == "linear_attention")
+            assert len(layers) == 23
+            for start, stop in ((0, 19), (19, 42), (42, 52)):
+                selected = tuple(i for i in layers if start <= i < stop)
+                d.trial(f"states-{start}-{stop-1}", states=selected)
+            d.trial("all-states", states=layers)
+            d.trial("all-history", ATTENTION, ATTENTION, layers)
+            d.trial("all-kv", ATTENTION, ATTENTION)
+        elif args.early:
             for last in (12, 26, 33):
                 layers = [i for i in ATTENTION if i <= last]
                 d.trial(f"through-{last}", layers, layers)
@@ -181,6 +190,8 @@ if __name__ == "__main__":
     p.add_argument("later", type=Path)
     p.add_argument("captures", type=Path)
     p.add_argument("original", type=Path)
-    p.add_argument("--early", action="store_true", help="Cumulative controls through layer 33, before L42 is ready")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--all-recurrent", action="store_true", help="Independent state groups and complete histories")
+    mode.add_argument("--early", action="store_true", help="Cumulative controls through layer 33, before L42 is ready")
     torch.set_num_threads(3)
     experiments(p.parse_args())
