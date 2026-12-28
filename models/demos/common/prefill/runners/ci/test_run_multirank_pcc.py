@@ -1334,9 +1334,9 @@ class MultirankPccHarnessTests(unittest.TestCase):
             self.assertIn(r"export GLM54_HF_MODEL=/weka/released\ checkpoint;", command)
             self.assertIn(r"export PREFILL_TTNN_CACHE=/weka/released\ cache;", command)
             self.assertNotIn("TT_GLM53_MTP_TTNN_CACHE", command)
-        # One computed MTP level and four decode levels, on both sides.
+        # One computed MTP level and seven decode levels, on both sides.
         for env in (runner, producer):
-            self.assertEqual((env["PREFILL_MTP_LEVELS"], env["PREFILL_MTP_DECODE_LEVELS"]), ("1", "4"))
+            self.assertEqual((env["PREFILL_MTP_LEVELS"], env["PREFILL_MTP_DECODE_LEVELS"]), ("1", "7"))
         summary = self.one_record(records, "summary")["args"]
         # 5k, 50k, 100k, 255k, 510k and 1020k into the 204-chunk request.
         self.assertEqual(summary[summary.index("--probe-chunks") + 1], "0,9,19,50,101,203")
@@ -1373,7 +1373,7 @@ class MultirankPccHarnessTests(unittest.TestCase):
         for env in (runner, producer):
             self.assertEqual(env["GLM54_HF_MODEL"], "/mnt/weka/model-weights/llm/zai-org/GLM-5.4-BF16")
             self.assertNotIn("PREFILL_TTNN_CACHE", env)
-            self.assertEqual((env["PREFILL_MTP_LEVELS"], env["PREFILL_MTP_DECODE_LEVELS"]), ("1", "4"))
+            self.assertEqual((env["PREFILL_MTP_LEVELS"], env["PREFILL_MTP_DECODE_LEVELS"]), ("1", "7"))
         summary = self.one_record(records, "summary")["args"]
         self.assertEqual(summary[summary.index("--probe-chunks") + 1], "0,9,19,50,101,203")
         self.assertEqual(summary[summary.index("--summary-name") + 1], "glm54_sc1")
