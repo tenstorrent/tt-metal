@@ -9,7 +9,6 @@
 #include "ckernel_template.h"
 #include "experimental/llk_compressed_custom_mm_common.h"
 #include "llk_memory_checks.h"
-#include "llk_sync.h"
 #include "llk_unpack_common.h"
 #include "llk_unpack_matmul.h"
 #include "tt_t6_trisc_map.h"
@@ -34,24 +33,9 @@ constexpr std::uint32_t COMPRESSED_MM_ARG_FIFO_MODE = 1;
 // Number of weight tiles whose metadata words the execute loop loads before it uses the first of them.
 constexpr std::uint32_t COMPRESSED_MM_GROUP = 8;
 
-// Byte offsets in the ARG mailbox of an unpacker. A store at offset 16 * n pushes 4 - n entries, so the store at the
-// first offset pushes exactly one. A load from the second one returns 1 when the ARG FIFO is empty.
+// Byte offset in the ARG mailbox of an unpacker. A store at offset 16 * n pushes 4 - n entries, so the store at this
+// offset pushes exactly one.
 constexpr std::uint32_t COMPRESSED_MM_ARG_MAILBOX_PUSH_ONE_ENTRY_OFFSET = 0x30;
-constexpr std::uint32_t COMPRESSED_MM_ARG_MAILBOX_FIFO_EMPTY_OFFSET     = 0x80;
-
-/**
- * @brief Waits until the unpacker has taken every entry pushed into the UNPACR0 ARG FIFO.
- *
- * @note An entry is taken by an UNPACR0_TILE, so issue the UNPACR0_TILE of every pushed entry before this call.
- */
-inline void _llk_unpack_compressed_custom_mm_wait_arg_fifo_empty_()
-{
-    volatile std::uint32_t* const arg_fifo_empty =
-        reinterpret_cast<volatile std::uint32_t*>(UNPACKER_ARG_MAILBOX_BASE0 + COMPRESSED_MM_ARG_MAILBOX_FIFO_EMPTY_OFFSET);
-    while (*arg_fifo_empty == 0)
-    {
-    }
-}
 
 /**
  * @brief Turns the UNPACR0 ARG FIFO on in mode 1 (L1 address and format per instruction), or back off.
@@ -63,12 +47,12 @@ inline void _llk_unpack_compressed_custom_mm_wait_arg_fifo_empty_()
  * @note Turning the FIFO off and on again keeps the entries that are queued in it. The op can therefore be called
  *       again right after its uninit, even when the new call pushes entries before the disable of the old one has
  *       landed.
+ * @note Nothing stalls in front of the two writes. They are RMWCIB instructions, which the hardware runs in order
+ *       with the UNPACR0 instructions issued before them, so those still see the mode they were issued in.
  */
 template <bool ENABLE>
 inline void _llk_unpack_compressed_custom_mm_arg_fifo_cfg_()
 {
-    // The UNPACR0 instructions issued so far have to finish before the mode changes.
-    _llk_stall_cfg_on_<ckernel::p_stall::UNPACK0>();
     ckernel::cfg_rmw(THCON_UNPACKER0_REG0_ENABLE_ARG_FIFO_RMW, ENABLE /*val*/);
     ckernel::cfg_rmw(THCON_UNPACKER0_REG0_ARG_FIFO_MODE_RMW, ENABLE ? COMPRESSED_MM_ARG_FIFO_MODE : 0 /*val*/);
 }
@@ -267,7 +251,7 @@ inline void _llk_unpack_compressed_custom_mm_(
  */
 inline void _llk_unpack_compressed_custom_mm_uninit_()
 {
-    // The unpacker must take the last entries before the ARG FIFO is turned off.
-    _llk_unpack_compressed_custom_mm_wait_arg_fifo_empty_();
+    // The RISC-V does not wait for the unpacker to take the last entries: the disable is behind their UNPACR0_TILEs in
+    // the instruction stream.
     _llk_unpack_compressed_custom_mm_arg_fifo_cfg_<false /*ENABLE*/>();
 }
