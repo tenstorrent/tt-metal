@@ -18,13 +18,14 @@ owners in the same order, so the table is a function of the placement alone.
 
 ``plan_moves`` first frees every replica whose removal does not raise its layer's modeled time (a label-table change
 only), then lowers each layer's busiest chip greedily, up to ``STEPS_PER_LAYER`` steps that each gain more than
-``MIN_GAIN_US``. A step is the best of: a copy of one of the ``REPLICA_CANDIDATES`` heaviest experts on the busiest
-chip from its home slot into a free spare slot of a partner chip that does not hold it yet, and a swap of a home
-expert of the busiest chip with a home expert of a partner chip. Steps of all layers are admitted by descending gain
-while each chip has joined fewer than ``MOVES_PER_CHIP`` moves at this boundary (a swap joins both chips, a copy its
-source and target), which bounds the boundary's move time on every chip; a refused step ends its layer's plan. A move
-holds both of its chips and each chip runs its moves in queue order, so ``_queue_order`` then queues them so that chips
-wait little for a busy partner; only moves of one layer share slots and must keep their order.
+``MIN_GAIN_US``. With spare slots a step is the best copy of one of the ``REPLICA_CANDIDATES`` heaviest experts on the
+busiest chip from its home slot into a free spare slot of a partner chip that does not hold it yet. Without spare
+slots it is the best swap of a home expert of the busiest chip with a home expert of a partner chip. Steps of all
+layers are admitted by descending gain; a refused step ends its layer's plan. All copies of a boundary run at once
+(``copy_expert_slots``), so the busiest link of a column ring sets their time: ``copy_route`` sends each copy the short
+way round, or the less loaded way when both are as short, and a copy is admitted while its links carry fewer than
+``COPIES_PER_LINK``. Copies read home slots and write free spares, so they need no order. Swaps run one after the
+other, and each chip joins at most ``SWAPS_PER_CHIP``.
 
 Partners share a mesh column (``PARTNER_AXES``), so an expert and its replicas stay in its home column and its rows
 still go back to its tokens' chips in that column, which sum the token's local experts in top-k order before the
@@ -46,24 +47,23 @@ the noise use up the budget.
 
 import heapq
 import time
-from collections import deque
 
 import torch
 from loguru import logger
 
 import ttnn
 
-# Swaps and copies per chip per boundary.
-MOVES_PER_CHIP = 4
+# Swaps per chip per boundary, on models without spares.
+SWAPS_PER_CHIP = 4
+# Replica copies per ring link and direction per boundary.
+COPIES_PER_LINK = 4
 STEPS_PER_LAYER = 24
 # Weight of older chunks in the planned counts.
 COUNT_DECAY = 0.85
 MIN_GAIN_US = 20.0
-# Time a move holds both chips: one send, or two and a local copy.
-MOVE_US = {"copy": 870.0, "swap": 2040.0}
 # Busiest chip's heaviest experts tried as replicas.
 REPLICA_CANDIDATES = 3
-# Mesh axes a partner may differ along; (0,) keeps columns.
+# Mesh axes a swap partner may differ along; (0,) keeps columns.
 PARTNER_AXES = (0,)
 # A replica saving no more than this is freed.
 DROP_TOLERANCE_US = 1e-6
@@ -209,10 +209,23 @@ def _drop_cold(
     return owner, dropped
 
 
+def copy_route(source: int, target: int, rows: int, load: dict[tuple[int, int], int]) -> tuple[int, int, list]:
+    """Direction (0 to the next chip, 1 to the previous), hops and links (chip, direction) of a copy between two chips
+    of one column ring, given the copies ``load`` already on each link."""
+    first, a, b = source - source % rows, source % rows, target % rows
+    routes = []
+    for direction, step in enumerate((1, -1)):
+        hops = (b - a) * step % rows
+        links = [(first + (a + step * hop) % rows, direction) for hop in range(hops)]
+        routes.append((hops, max(load.get(link, 0) for link in links), direction, links))
+    hops, _, direction, links = min(routes)
+    return direction, hops, links
+
+
 def _layer_steps(
     owner: torch.Tensor, counts: torch.Tensor, mesh_shape: tuple[int, int], experts_per_chip: int, slices: int
 ) -> list[list[tuple]]:
-    """Each layer's greedy steps [(gain us, "copy" or "swap", label a, label b, chip a, chip b)], in order."""
+    """Each layer's greedy steps [(gain us, label a, label b, chip a, chip b)], in order."""
     layers = owner.shape[0]
     num_experts = counts.shape[1]
     mesh_rows, mesh_cols = mesh_shape
@@ -232,19 +245,6 @@ def _layer_steps(
         load = _chip_rows(share, experts_per_chip)
         busiest = load.argmax(1)
 
-        mine = busiest[:, None] * experts_per_chip + home_slots
-        theirs = (partner_chips[busiest][..., None] * experts_per_chip + home_slots).flatten(1)
-        their_chip = theirs // experts_per_chip
-        delta = share.gather(1, theirs)[:, None, :] - share.gather(1, mine)[:, :, None]
-        others = load.scatter(1, busiest[:, None], -torch.inf).topk(2, dim=1)
-        rest = torch.where(their_chip == others.indices[:, :1], others.values[:, 1:], others.values[:, :1])
-        peak = torch.maximum(
-            load.gather(1, busiest[:, None])[..., None] + delta, load.gather(1, their_chip)[:, None] - delta
-        )
-        peaks = [torch.maximum(peak, rest[:, None, :]).flatten(1)]
-        label_a = [mine[:, :, None].expand_as(peak).flatten(1)]
-        label_b = [theirs[:, None, :].expand_as(peak).flatten(1)]
-
         if len(spare_slots):
             held = busiest[:, None] * experts_per_chip + torch.arange(experts_per_chip)
             top = share.gather(1, held).topk(REPLICA_CANDIDATES, dim=1)
@@ -260,76 +260,63 @@ def _layer_steps(
             grown = _cycle_order(torch.cat([labels[:, :, None, :].expand(*target.shape, -1), spare[..., None]], -1))
             trial = _contribution(grown, rows_of[..., None], len(chip), experts_per_chip, slices) + load[:, None, None]
             trial -= _contribution(labels, rows_of, len(chip), experts_per_chip, slices)[:, :, None]
-            peaks.insert(0, trial.amax(-1).where(valid, torch.inf).flatten(1))
-            label_a.insert(0, labels[..., :1].expand_as(target).flatten(1))
-            label_b.insert(0, spare.flatten(1))
+            peak = trial.amax(-1).where(valid, torch.inf).flatten(1)
+            label_a = labels[..., :1].expand_as(target).flatten(1)
+            label_b = spare.flatten(1)
+        else:
+            mine = busiest[:, None] * experts_per_chip + home_slots
+            theirs = (partner_chips[busiest][..., None] * experts_per_chip + home_slots).flatten(1)
+            their_chip = theirs // experts_per_chip
+            delta = share.gather(1, theirs)[:, None, :] - share.gather(1, mine)[:, :, None]
+            others = load.scatter(1, busiest[:, None], -torch.inf).topk(2, dim=1)
+            rest = torch.where(their_chip == others.indices[:, :1], others.values[:, 1:], others.values[:, :1])
+            peak = torch.maximum(
+                load.gather(1, busiest[:, None])[..., None] + delta, load.gather(1, their_chip)[:, None] - delta
+            )
+            peak = torch.maximum(peak, rest[:, None, :]).flatten(1)
+            label_a = mine[:, :, None].expand(-1, -1, theirs.shape[1]).flatten(1)
+            label_b = theirs[:, None, :].expand(-1, homes, -1).flatten(1)
 
-        copies = peaks[0].shape[1] if len(spare_slots) else 0
-        peak, label_a, label_b = (torch.cat(t, 1) for t in (peaks, label_a, label_b))
         best = peak.argmin(1)
         gain = layer_us(load) - layer_us(peak[rows, best][:, None])
         active &= gain > MIN_GAIN_US
         if not active.any():
             break
-        is_copy = best < copies
         a, b = label_a[rows, best], label_b[rows, best]
         held_a, held_b = owner[rows, a], owner[rows, b]
-        fields = (gain, is_copy, a, b, a // experts_per_chip, b // experts_per_chip)
-        for row, (g, copy, *step) in zip(rows[active].tolist(), zip(*(t[active].tolist() for t in fields))):
-            steps[row].append((g, "copy" if copy else "swap", *step))
+        fields = (gain, a, b, a // experts_per_chip, b // experts_per_chip)
+        for row, step in zip(rows[active].tolist(), zip(*(t[active].tolist() for t in fields))):
+            steps[row].append(step)
         owner[rows[active], b[active]] = held_a[active]
-        owner[rows[active], a[active]] = torch.where(is_copy, held_a, held_b)[active]
+        owner[rows[active], a[active]] = (held_a if len(spare_slots) else held_b)[active]
     return steps
-
-
-def _queue_order(
-    moves: list[tuple[int, str, int, int]], num_chips: int, experts_per_chip: int
-) -> list[tuple[int, str, int, int]]:
-    """``moves`` reordered across layers: next is the move that can start first, ties to the chip with most work left."""
-    chips = [(a // experts_per_chip, b // experts_per_chip) for _, _, a, b in moves]
-    by_layer = {}
-    free, work = [0.0] * num_chips, [0.0] * num_chips
-    for i, (row, kind, _, _) in enumerate(moves):
-        by_layer.setdefault(row, []).append(i)
-        for chip in set(chips[i]):
-            work[chip] += MOVE_US[kind]
-    queues = [deque(layer) for layer in by_layer.values()]
-    order = []
-    while queues:
-        queue = min(queues, key=lambda q: (max(free[c] for c in chips[q[0]]), -max(work[c] for c in chips[q[0]])))
-        i = queue.popleft()
-        order.append(moves[i])
-        cost = MOVE_US[moves[i][1]]
-        end = max(free[chip] for chip in chips[i]) + cost
-        for chip in set(chips[i]):
-            free[chip] = end
-            work[chip] -= cost
-        if not queue:
-            queues.remove(queue)
-    return order
 
 
 def plan_moves(
     labels: torch.Tensor, counts: torch.Tensor, mesh_shape: tuple[int, int], experts_per_chip: int
-) -> tuple[list[tuple[int, str, int, int]], torch.Tensor, torch.Tensor, int]:
-    """Moves [(layer row, kind, label a, label b)] in order, the label table after them, moves per chip, freed."""
+) -> tuple[list[tuple[int, str, int, int]], torch.Tensor, int, int]:
+    """Moves [(layer row, kind, label a, label b)] in order, the label table after them, copies on the busiest link (or
+    swaps on the busiest chip), replicas freed."""
     layers, slices, num_experts = labels.shape
     chips = mesh_shape[0] * mesh_shape[1]
     counts = counts.double()
     owner, dropped = _drop_cold(owners(labels, experts_per_chip * chips), counts, experts_per_chip, slices)
     steps = _layer_steps(owner, counts, mesh_shape, experts_per_chip, slices)
-    joined = [0] * chips
+    kind, budget = ("copy", COPIES_PER_LINK) if experts_per_chip * chips > num_experts else ("swap", SWAPS_PER_CHIP)
+    load = {}
     taken = [0] * layers
     heap = [(-layer[0][0], row) for row, layer in enumerate(steps) if layer]
     heapq.heapify(heap)
     moves = []
     while heap:
         _, row = heapq.heappop(heap)
-        _, kind, a, b, chip_a, chip_b = steps[row][taken[row]]
-        if joined[chip_a] >= MOVES_PER_CHIP or joined[chip_b] >= MOVES_PER_CHIP:
+        _, a, b, *used = steps[row][taken[row]]
+        if kind == "copy":
+            _, _, used = copy_route(*used, mesh_shape[0], load)
+        if any(load.get(key, 0) >= budget for key in used):
             continue
-        joined[chip_a] += 1
-        joined[chip_b] += 1
+        for key in used:
+            load[key] = load.get(key, 0) + 1
         moves.append((row, kind, a, b))
         held_a, held_b = int(owner[row, a]), int(owner[row, b])
         owner[row, b] = held_a
@@ -337,8 +324,7 @@ def plan_moves(
         taken[row] += 1
         if taken[row] < len(steps[row]):
             heapq.heappush(heap, (-steps[row][taken[row]][0], row))
-    moves = _queue_order(moves, chips, experts_per_chip)
-    return moves, label_rows(owner, num_experts, experts_per_chip, slices), torch.tensor(joined), dropped
+    return moves, label_rows(owner, num_experts, experts_per_chip, slices), max(load.values(), default=0), dropped
 
 
 class OnlineExpertSwaps:
@@ -375,7 +361,7 @@ class OnlineExpertSwaps:
         copies = sum(kind == "copy" for _, kind, _, _ in plan["moves"])
         logger.info(
             f"[ergo-pf] expert moves at boundary {len(self.boundaries)}: {len(plan['moves']) - copies} swaps, "
-            f"{copies} replica copies, {plan['dropped']} replicas freed, busiest chip {plan['busiest']}, plan "
+            f"{copies} replica copies, {plan['dropped']} replicas freed, busiest link or chip {plan['busiest']}, plan "
             f"{plan['plan_ms']:.2f} ms, boundary {plan['boundary_ms']:.2f} ms"
         )
 
@@ -393,7 +379,7 @@ class OnlineExpertSwaps:
         self._counts = COUNT_DECAY * self._counts + expert_counts([ttnn.to_torch(host) for host in hosts], labels)
         self._weight = COUNT_DECAY * self._weight + 1
         planned = time.perf_counter()
-        moves, labels, joined, dropped = plan_moves(
+        moves, labels, busiest, dropped = plan_moves(
             model.label_table,
             self._counts / self._weight,
             tuple(model.mesh_device.shape),
@@ -404,7 +390,7 @@ class OnlineExpertSwaps:
             "moves": [(model.moe_layer_ids[row], kind, a, b) for row, kind, a, b in moves],
             "labels": labels,
             "dropped": dropped,
-            "busiest": int(joined.max()),
+            "busiest": busiest,
             "plan_ms": (end - planned) * 1e3,
             "planning_ms": (end - start) * 1e3,
         }
@@ -418,7 +404,7 @@ class OnlineExpertSwaps:
             "swaps": kinds.count("swap"),
             "copies": kinds.count("copy"),
             "dropped": sum(r["dropped"] for r in records),
-            "busiest_chip_max": max((r["busiest"] for r in records), default=0),
+            "busiest_max": max((r["busiest"] for r in records), default=0),
             "plan_ms": round(sum(r["plan_ms"] for r in records), 2),
             "boundary_ms": round(sum(r["boundary_ms"] for r in records), 2),
         }

@@ -44,12 +44,13 @@ from models.demos.gpt_oss_d_p.tt.config import MeshConfig
 from models.demos.gpt_oss_d_p.tt.rope import build_transformation_mat
 from models.demos.gpt_oss_d_p.utils.general_utils import get_cache_file_name
 
+from .expert_placement import COPIES_PER_LINK, copy_route
 from .layer import ErgoDecoderLayer
 from .moe import ErgoMoE, label_slot
 
 CACHE_VERSION = 3
 COMPLETE_MARKER = ".complete"
-# Fabric links (lanes) per expert move.
+# Fabric links (lanes) per expert move, or per direction of a copy.
 MOVE_LINKS = 2
 # Label rows per MoE layer, dealt by token row.
 LABEL_SLICES = 8
@@ -112,14 +113,14 @@ class ErgoModel:
         self.expert_labels = None
         self.route_ledger = None
         labels_rows = {}
-        spare_slots = int(expert_replicas)
+        self.spare_slots = int(expert_replicas)
         self.moe_layer_ids = [i for i in self.layer_ids if not config.is_dense(i)]
         movable_experts = movable_experts and bool(self.moe_layer_ids)
         if movable_experts:
             labels_rows = {layer_id: row * LABEL_SLICES for row, layer_id in enumerate(self.moe_layer_ids)}
             homes_per_chip = config.num_experts // mesh_device.get_num_devices()
             home = torch.arange(config.num_experts)
-            home += home // homes_per_chip * spare_slots
+            home += home // homes_per_chip * self.spare_slots
             self.label_table = home.repeat(len(self.moe_layer_ids), LABEL_SLICES, 1)
             self.expert_labels = ttnn.from_torch(
                 self.label_table.flatten(0, 1),
@@ -190,7 +191,7 @@ class ErgoModel:
                     expert_labels=self.expert_labels,
                     labels_row=labels_rows.get(layer_idx, 0),
                     label_slices=LABEL_SLICES if movable_experts else 1,
-                    spare_slots=spare_slots,
+                    spare_slots=self.spare_slots,
                 )
             )
             del state
@@ -204,19 +205,30 @@ class ErgoModel:
         )
         if movable_experts:
             self.moes = [layer.ffn for layer in self.layers if isinstance(layer.ffn, ErgoMoE)]
-            self.move_temps = [
-                ttnn.allocate_tensor_on_device(t.spec, mesh_device)
-                for t in (self.moes[0].up[0], self.moes[0].down[0], self.moes[0].expert_norm[0])
-            ]
             grid = mesh_device.compute_with_storage_grid_size()
             cores = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))})
             ready, done = (ttnn.create_global_semaphore(mesh_device, cores, 0) for _ in range(2))
-            self.move = partial(
-                ttnn.experimental.deepseek_prefill.move_expert_slot,
-                ready_semaphore=ready,
-                done_semaphore=done,
-                num_links=MOVE_LINKS,
-            )
+            slot = self._slot(self.moes[0], 0)
+            links = {"ready_semaphore": ready, "done_semaphore": done, "num_links": MOVE_LINKS}
+            if self.spare_slots:
+                self.copy_list = ttnn.from_torch(
+                    self._copy_list([]),
+                    device=mesh_device,
+                    dtype=ttnn.uint32,
+                    layout=ttnn.ROW_MAJOR_LAYOUT,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                    mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=(0, 1)),
+                )
+                self.copy = partial(
+                    ttnn.experimental.deepseek_prefill.copy_expert_slots,
+                    self.copy_list,
+                    slot,
+                    topology=ccl_manager.topology,
+                    **links,
+                )
+            else:
+                self.move_temps = [ttnn.allocate_tensor_on_device(t.spec, mesh_device) for t in slot]
+                self.move = partial(ttnn.experimental.deepseek_prefill.move_expert_slot, **links)
 
     def _state(self, name, read) -> dict:
         """The checkpoint tensors of ``name``, or {} when its cache is complete (load from cache only)."""
@@ -285,29 +297,67 @@ class ErgoModel:
         ttnn.copy_host_to_device_tensor(host, self.expert_labels)
 
     def warm_expert_moves(self) -> None:
-        """Runs every chip pair's move (row or column, each spec) once, so swap and copy programs precede capture."""
+        """Runs an empty copy list, or without spares every chip pair's move, so the programs precede capture."""
+        if self.spare_slots:
+            self.copy_experts([])
+            return
         rows, cols = tuple(self.mesh_device.shape)
         coords = [ttnn.MeshCoordinate(r, c) for r in range(rows) for c in range(cols)]
-        moe = self.moes[0]
+        slot = self._slot(self.moes[0], 0)
         for src in coords:
             for dst in coords:
                 if src[0] != dst[0] and src[1] != dst[1]:
                     continue
-                for slot, temp in zip((moe.up[0], moe.down[0], moe.expert_norm[0]), self.move_temps):
-                    self.move(slot, temp, src, dst)
+                for tensor, temp in zip(slot, self.move_temps):
+                    self.move(tensor, temp, src, dst)
+
+    @staticmethod
+    def _slot(moe: ErgoMoE, local: int) -> list[ttnn.Tensor]:
+        """The tensors that hold one expert slot on every chip."""
+        return [moe.up[local], moe.down[local], moe.expert_norm[local]]
+
+    def _copy_list(self, copies) -> torch.Tensor:
+        """``copy_expert_slots``'s list for ``copies`` [rows, cols, directions, words], each routed by ``copy_route``."""
+        rows, cols = tuple(self.mesh_device.shape)
+        kinds = len(self._slot(self.moes[0], 0))
+        lists, load = torch.zeros(rows, cols, 2, 1 + 4 * kinds * COPIES_PER_LINK, dtype=torch.int64), {}
+        for source, target, source_chip, target_chip in copies:
+            direction, hops, links = copy_route(source_chip, target_chip, rows, load)
+            for link in links:
+                load[link] = load.get(link, 0) + 1
+            words = lists[source_chip % rows, source_chip // rows, direction]
+            for kind, (a, b) in enumerate(zip(source, target)):
+                first = 1 + 4 * int(words[0])
+                words[first : first + 4] = torch.tensor([hops, kind, a.buffer_address(), b.buffer_address()])
+                words[0] += 1
+        return lists
+
+    def copy_experts(self, copies) -> None:
+        """Runs all ``copies`` [(source slot tensors, target slot tensors, source chip, target chip)] at once."""
+        host = ttnn.from_torch(
+            self._copy_list(copies),
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh_device, mesh_shape=tuple(self.mesh_device.shape), dims=(0, 1)),
+        )
+        ttnn.copy_host_to_device_tensor(host, self.copy_list)
+        self.copy()
 
     def move_experts(self, moves, labels: torch.Tensor) -> None:
-        """Runs slot moves [(layer id, "swap" or "copy", label a, label b)] in order, then writes table ``labels``."""
-        shape = tuple(self.mesh_device.shape)
+        """Runs slot moves [(layer id, "swap" or "copy", label a, label b)], then writes table ``labels``: swaps in order,
+        on a model without spare slots, or copies all at once, on one with them."""
+        shape, copies = tuple(self.mesh_device.shape), []
         for layer_id, kind, label_a, label_b in moves:
             moe = self.moes[self.moe_layer_ids.index(layer_id)]
+            assert (kind == "copy") == bool(self.spare_slots), f"a {kind} with {self.spare_slots} spare slots"
             coord_a, local_a = label_slot(label_a, shape, moe.experts_per_chip)
             coord_b, local_b = label_slot(label_b, shape, moe.experts_per_chip)
-            for tensors, temp in zip((moe.up, moe.down, moe.expert_norm), self.move_temps):
-                slot_a, slot_b = tensors[local_a], tensors[local_b]
-                if kind == "copy":
-                    self.move(slot_a, slot_b, coord_a, coord_b)
-                elif coord_a == coord_b:
+            slots = self._slot(moe, local_a), self._slot(moe, local_b)
+            if kind == "copy":
+                copies.append((*slots, label_a // moe.experts_per_chip, label_b // moe.experts_per_chip))
+                continue
+            for slot_a, slot_b, temp in zip(*slots, self.move_temps):
+                if coord_a == coord_b:
                     self.move(slot_a, temp, coord_a, coord_a)
                     self.move(slot_b, slot_a, coord_a, coord_a)
                     self.move(temp, slot_b, coord_a, coord_a)
@@ -316,6 +366,8 @@ class ErgoModel:
                     self.move(slot_b, temp, coord_b, coord_a)
                     self.move(temp, slot_b, coord_b, coord_b)
                     self.move(temp, slot_a, coord_a, coord_a)
+        if copies:
+            self.copy_experts(copies)
         self.label_table = labels.clone()
         self._write_labels()
 

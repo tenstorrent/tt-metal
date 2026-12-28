@@ -6,9 +6,10 @@
 Layers 0 (dense), 1 and 3 (MoE) prefill four chunks of the TTFT document three times, each into its own KV slot:
 moves off (eager, the checkpoint placement throughout), then with ``OnlineExpertSwaps`` around every chunk, eagerly
 and by replaying one captured chunk trace. With lag 2 the planner moves experts before chunks 2 and 3, from the
-routed counts of chunks 0 and 1. With ``expert_replicas`` every chip has a spare slot per MoE layer, the planner may
-also copy hot experts into spare slots, and both passes start by copying each MoE layer's hottest expert of chunk 0
-into the spare slot of the next chip in its column, so chunks 0 and 1 deal that expert's tokens over two chips.
+routed counts of chunks 0 and 1. With ``expert_replicas`` every chip has a spare slot per MoE layer, the planner
+copies hot experts into spare slots instead of swapping, and both passes start by copying each MoE layer's hottest
+expert of chunk 0 into the spare slot of the next chip in its column, so chunks 0 and 1 deal that expert's tokens over
+two chips.
 
 Moves stay in a mesh column, so an expert's rows still return to its tokens' chips in that column, which sum a
 token's local experts in top-k order before the reduce-scatter across columns; the rows themselves depend only on
@@ -168,16 +169,18 @@ def test_online_swaps_match_swaps_off(mesh_device, device_params, expert_replica
 
 
 def sham_moves(model, scratch, sync, moves, labels) -> None:
-    """Runs the move programs of ``moves`` on the same chips in the same order between scratch tensors only."""
+    """Runs the programs of ``moves`` on the same chips, but writes scratch tensors only."""
     shape = tuple(model.mesh_device.shape)
     epc = model.moes[0].experts_per_chip
-    for _, kind, label_a, label_b in moves:
+    source = model._slot(model.moes[0], 0)
+    copies = [(source, scratch, a // epc, b // epc) for _, kind, a, b in moves if kind == "copy"]
+    if copies:
+        model.copy_experts(copies)
+    for _, _, label_a, label_b in moves[len(copies) :]:
         coord_a, _ = label_slot(label_a, shape, epc)
         coord_b, _ = label_slot(label_b, shape, epc)
         for x, y in zip(model.move_temps, scratch):
-            if kind == "copy":
-                model.move(x, y, coord_a, coord_b)
-            elif coord_a == coord_b:
+            if coord_a == coord_b:
                 model.move(x, y, coord_a, coord_a)
                 model.move(y, x, coord_a, coord_a)
                 model.move(x, y, coord_a, coord_a)
@@ -192,8 +195,9 @@ def sham_moves(model, scratch, sync, moves, labels) -> None:
 
 @pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
 @pytest.mark.parametrize("device_params", [TRACE_DEVICE_PARAMS], indirect=True)
+@pytest.mark.parametrize("expert_replicas", [False, True], ids=["swaps", "replicas"])
 @pytest.mark.timeout(1500)
-def test_sham_moves_match_swaps_off(mesh_device, device_params):
+def test_sham_moves_match_swaps_off(mesh_device, device_params, expert_replicas):
     config = ErgoConfig.from_model_dir(MODEL_DIR)
     ids = torch.tensor(json.loads(TTFT_DOC.read_text())["ids"][:N_TOKENS])
     prefill = Prefill(mesh_device, config, N_TOKENS, cache_layers=len(LAYER_IDS), num_users=3)
@@ -207,11 +211,11 @@ def test_sham_moves_match_swaps_off(mesh_device, device_params):
         layer_ids=LAYER_IDS,
         with_head=False,
         movable_experts=True,
-        expert_replicas=False,
+        expert_replicas=expert_replicas,
     )
     reference, reference_counts, _ = run_chunks(model, prefill, ids, OFF_SLOT)
     model.warm_expert_moves()
-    scratch = [ttnn.allocate_tensor_on_device(t.spec, mesh_device) for t in model.move_temps]
+    scratch = [ttnn.allocate_tensor_on_device(t.spec, mesh_device) for t in model._slot(model.moes[0], 0)]
 
     mismatched, planned = {}, {}
     for name, slot, sync in (("sham", EAGER_SLOT, False), ("sham+sync", TRACED_SLOT, True)):
@@ -232,5 +236,6 @@ def test_sham_moves_match_swaps_off(mesh_device, device_params):
             pcc(f"{name} vs off {stream}", expected, got)
             if not torch.equal(expected, got):
                 mismatched[name].append((stream, int((expected != got).sum())))
-    assert all(p["swaps"] for p in planned.values()), f"the sham passes moved nothing: {planned}"
+    kind = "copies" if expert_replicas else "swaps"
+    assert all(p[kind] for p in planned.values()), f"the sham passes moved nothing: {planned}"
     assert not any(mismatched.values()), f"sham moves differ from moves off: {mismatched}"
