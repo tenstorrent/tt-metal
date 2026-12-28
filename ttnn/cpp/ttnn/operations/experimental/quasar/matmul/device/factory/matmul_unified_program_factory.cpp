@@ -12,6 +12,7 @@
 #include <map>
 #include <string>
 
+#include <tt-metalium/experimental/device.hpp>
 #include <tt-metalium/experimental/prefetcher_pipe.hpp>
 
 #include "ttnn/operations/compute_throttle_utils.hpp"
@@ -213,6 +214,30 @@ ttnn::device_operation::ProgramArtifacts MatmulUnifiedProgramFactory::create_pro
         }
     }
     // ---- Reader ----
+    // Quasar: a DRAM channel's second subchannel is its Mimir's second die-to-die lane, which reaches the same memory.
+    // A DRAM operand's reads alternate each bank's pages between the two lanes (bank = channel); the reader maps an
+    // interleaved operand's pages itself (1) and a sharded one's through its accessor (2).
+    std::array<uint32_t, 4> dram_lane_b_xy{};
+    const uint32_t num_dram_banks = device.num_dram_channels();
+    const bool dram_lanes = device.arch() == tt::ARCH::QUASAR &&
+                            tt::tt_metal::experimental::Device::num_dram_bank_endpoints(device) > 1 &&
+                            num_dram_banks <= dram_lane_b_xy.size();
+    for (uint32_t bank = 0; dram_lanes && bank < num_dram_banks; ++bank) {
+        const CoreCoord lane_b = device.virtual_core_from_logical_core(CoreCoord{bank, 1}, CoreType::DRAM);
+        dram_lane_b_xy[bank] = device.get_noc_unicast_encoding(/*noc_index=*/0, lane_b);
+    }
+    const auto lanes_for = [&](const tt::tt_metal::MeshTensor& t, bool borrowed) {
+        const MemoryConfig& memory_config = t.tensor_spec().memory_config();
+        if (!dram_lanes || borrowed || memory_config.buffer_type() != BufferType::DRAM) {
+            return 0u;
+        }
+        if (memory_config.memory_layout() == TensorMemoryLayout::INTERLEAVED) {
+            return 1u;
+        }
+        // The reader takes a shard's bank as its DRAM bank: shards on banks 0.. in order.
+        const CoreRangeSet all_banks(CoreRange({0, 0}, {num_dram_banks - 1, 0}));
+        return memory_config.shard_spec().has_value() && memory_config.shard_spec()->grid == all_banks ? 2u : 0u;
+    };
     std::vector<std::string> mcast_semaphores;
     for (uint32_t thread = 0; thread < QUASAR_NUM_READER_THREADS; ++thread) {
         for (const char* name : MCAST_SEMAPHORES) {
@@ -254,6 +279,12 @@ ttnn::device_operation::ProgramArtifacts MatmulUnifiedProgramFactory::create_pro
                 {"num_reader_threads", plan.num_reader_threads},
                 {"A_mcast_num_dests", plan.A_mcast_num_dests},
                 {"B_mcast_num_dests", plan.B_mcast_num_dests},
+                {"A_dram_lanes", lanes_for(A, plan.borrow_A)},
+                {"B_dram_lanes", operation_attributes.prefetcher_pipes.empty() ? lanes_for(B, plan.borrow_B) : 0u},
+                {"dram_lane_b_xy_0", dram_lane_b_xy[0]},
+                {"dram_lane_b_xy_1", dram_lane_b_xy[1]},
+                {"dram_lane_b_xy_2", dram_lane_b_xy[2]},
+                {"dram_lane_b_xy_3", dram_lane_b_xy[3]},
             },
         .runtime_arg_schema =
             {.runtime_arg_names =

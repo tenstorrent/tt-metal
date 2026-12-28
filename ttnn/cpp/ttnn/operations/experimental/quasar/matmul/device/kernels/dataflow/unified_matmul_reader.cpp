@@ -12,6 +12,8 @@
 // K_chunks_per_C_slice_padded rounds the K chunks up to the reader threads; the extra ones carry credits only.
 // With multicast, the first core of a row (or of all the cores) reads the A slices and multicasts them to the rest,
 // and the first core of a column (or of all) does the same with B; a receiving core reads none of that operand.
+// A or B in DRAM, where each bank has a second lane (Quasar: the Mimir's second die-to-die link), alternates
+// a bank's pages between its lanes, so both links stream it.
 // FUSE_BIAS: before a C slice's K chunks, one reader thread pushes the bias tiles of the C slice's columns.
 // B_FROM_PREFETCHER_PIPES: B arrives over prefetcher pipes, one entry per K chunk; after pushing a K chunk's A slice
 // this reader publishes the entry to the compute through B_relay, and acks it once the compute has popped it.
@@ -34,6 +36,30 @@
 #include "ttnn/operations/matmul/device/kernels/dataflow/prefetcher_pipe_in1_window.hpp"
 #endif
 
+// The NoC address to read a DRAM page from: every other page of a bank goes through the bank's second lane. lanes: 1
+// for an interleaved operand, 2 for a sharded one (its accessor maps the page).
+template <uint32_t lanes, typename Accessor>
+FORCE_INLINE uint64_t
+dram_lane_noc_addr(const Noc& noc, const Accessor& accessor, uint32_t page, const uint32_t (&lane_b_xy)[4]) {
+    uint32_t bank, index;
+    if constexpr (lanes == 1) {
+        index = interleaved_addr_gen::get_bank_offset_index<true>(page);
+        bank = interleaved_addr_gen::get_bank_index<true>(page, index);
+    } else {
+        const auto mapping = accessor.get_bank_and_offset(page);
+        bank = mapping.bank_id;
+        index = mapping.bank_page_offset;
+    }
+    tt_buf_rw::note_if_bound<tt_buf_rw::kRead, Accessor>();
+    const uint64_t addr = noc_traits_t<BankView<Accessor>>::template src_addr<Noc::AddressType::NOC>(
+        BankView<Accessor>(accessor), noc, {.bank_id = bank, .offset_bytes = index * accessor.get_aligned_page_size()});
+    if (index & 1) {
+        return noc_address_backend::packed_worker_address(
+            lane_b_xy[bank], noc_address_backend::extract_local_address(addr));
+    }
+    return addr;
+}
+
 template <
     uint32_t M_tiles,
     uint32_t K_tiles,
@@ -52,7 +78,13 @@ template <
     uint32_t B_borrowed,
     uint32_t num_reader_threads,  // more than one only with copied A and B
     uint32_t A_mcast_num_dests,   // cores an A sender multicasts to (its row minus itself); 0 = no A multicast
-    uint32_t B_mcast_num_dests>   // cores a B sender multicasts to (its column minus itself); 0 = no B multicast
+    uint32_t B_mcast_num_dests,   // cores a B sender multicasts to (its column minus itself); 0 = no B multicast
+    uint32_t A_dram_lanes,        // A's reads alternate its banks' lanes: 1 interleaved, 2 sharded; 0 = not
+    uint32_t B_dram_lanes,
+    uint32_t dram_lane_b_xy_0,  // packed NoC coordinates of each DRAM bank's second lane
+    uint32_t dram_lane_b_xy_1,
+    uint32_t dram_lane_b_xy_2,
+    uint32_t dram_lane_b_xy_3>
 TT_KERNEL void reader(
     uint32_t first_batch,
     uint32_t num_batches,
@@ -91,6 +123,8 @@ TT_KERNEL void reader(
 
     [[maybe_unused]] const auto A = TensorAccessor(tensor::A);
     [[maybe_unused]] const auto B = TensorAccessor(tensor::B);
+    static constexpr uint32_t dram_lane_b_xy[4] = {
+        dram_lane_b_xy_0, dram_lane_b_xy_1, dram_lane_b_xy_2, dram_lane_b_xy_3};
 #ifdef FUSE_BIAS
     DataflowBuffer bias_row(dfb::bias);
     const auto bias = TensorAccessor(tensor::bias);
@@ -195,12 +229,19 @@ TT_KERNEL void reader(
                             A_batch_first_tile + (C_slice_first_M_tile + m_tile) * K_tiles + K_chunk_first_K_tile;
                         const uint32_t A_row_offset_bytes = m_tile * K_chunk_tiles * A_tile_bytes;
                         for (uint32_t k_tile = 0; k_tile < K_chunk_tiles; ++k_tile) {
-                            noc.async_read(
-                                A,
-                                A_slice,
-                                A_tile_bytes,
-                                {.page_id = A_row_first_tile + k_tile},
-                                {.offset_bytes = A_row_offset_bytes + k_tile * A_tile_bytes});
+                            const uint32_t page = A_row_first_tile + k_tile;
+                            const uint32_t offset_bytes = A_row_offset_bytes + k_tile * A_tile_bytes;
+                            if constexpr (A_dram_lanes) {
+                                noc.async_read(
+                                    PrecomposedUnicastEndpoint{},
+                                    A_slice,
+                                    A_tile_bytes,
+                                    {.noc_addr = dram_lane_noc_addr<A_dram_lanes>(noc, A, page, dram_lane_b_xy)},
+                                    {.offset_bytes = offset_bytes});
+                            } else {
+                                noc.async_read(
+                                    A, A_slice, A_tile_bytes, {.page_id = page}, {.offset_bytes = offset_bytes});
+                            }
                         }
                     }
                 }
@@ -219,12 +260,19 @@ TT_KERNEL void reader(
                         const uint32_t B_row_offset_bytes = k_tile * C_slice_N_padded_tiles * B_tile_bytes;
                         for (uint32_t n_tile = 0; n_tile < C_slice_N_tiles && C_slice_first_N_tile + n_tile < N_tiles;
                              ++n_tile) {
-                            noc.async_read(
-                                B,
-                                B_slice,
-                                B_tile_bytes,
-                                {.page_id = B_row_first_tile + n_tile},
-                                {.offset_bytes = B_row_offset_bytes + n_tile * B_tile_bytes});
+                            const uint32_t page = B_row_first_tile + n_tile;
+                            const uint32_t offset_bytes = B_row_offset_bytes + n_tile * B_tile_bytes;
+                            if constexpr (B_dram_lanes) {
+                                noc.async_read(
+                                    PrecomposedUnicastEndpoint{},
+                                    B_slice,
+                                    B_tile_bytes,
+                                    {.noc_addr = dram_lane_noc_addr<B_dram_lanes>(noc, B, page, dram_lane_b_xy)},
+                                    {.offset_bytes = offset_bytes});
+                            } else {
+                                noc.async_read(
+                                    B, B_slice, B_tile_bytes, {.page_id = page}, {.offset_bytes = offset_bytes});
+                            }
                         }
                     }
                 }
