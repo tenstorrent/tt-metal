@@ -22,9 +22,9 @@ QB2 host qb2-120-p04t04, Slurm allocation 312892, nodes 0–3, firmware 19.17.0.
 
 <!-- cost begin -->
 
-### Accounting through 2026-12-27 20:20:51 UTC
+### Accounting through 2026-12-28 04:23:33 UTC
 
-$1,564.9941 API-equivalent · 2,992,928,625 tokens
+$1,577.7651 API-equivalent · 3,010,419,213 tokens
 
 Elapsed hours are budget time, with concurrent work charged once. The work item is the status at the time of the usage sample. Its totals include parallel agents. Input includes cache hits and writes. A device replay may finish during a later item. The work log records estimates and measurements by experiment. This table comes from `python bringup/run_cost.py` in the checkout root.
 
@@ -386,8 +386,12 @@ Elapsed hours are budget time, with concurrent work charged once. The work item 
 | run Diamond and diagnose the repeated answer at index 26 | 2750400 | 2703075 | 0 | 3764 | 2754164 | 1.6104 | 1.4253 |
 | run 30 SWE Pro tasks and audit passes | 15475473 | 15323350 | 0 | 28542 | 15504015 | 8.4880 | 3.3783 |
 | audit Pro and archive earlier replays to preserve FP32 workspace | 1340783 | 1334272 | 0 | 2199 | 1342982 | 0.6738 | 0.1691 |
-| run the ten Terminal-Bench 2.1 tasks | 1975874 | 1961261 | 0 | 4620 | 1980494 | 1.0862 | 0.0658 |
-| Total (elapsed) | 2988018025 | 2965271146 | 0 | 4910600 | 2992928625 | 1564.9941 | 42.6820 |
+| run the ten Terminal-Bench 2.1 tasks | 5880752 | 5840222 | 0 | 13373 | 5894125 | 3.1952 | 2.4106 |
+| run 20 Tau3 tasks with Cascade as simulated user | 3899854 | 3678647 | 0 | 10789 | 3910643 | 3.6727 | 0.4830 |
+| measure HTTP speed across all requested prompt lengths | 6021243 | 5968256 | 0 | 13512 | 6034755 | 3.3517 | 0.9768 |
+| measure 16 near-limit requests and prepare Tau3 FP32 replay | 2148700 | 1904305 | 0 | 4886 | 2153586 | 2.9123 | 4.2194 |
+| measure physical speed and floors on the full grid | 1475983 | 1468715 | 0 | 1990 | 1477973 | 0.7252 | 0.0210 |
+| Total (elapsed) | 3005468683 | 2982170030 | 0 | 4950530 | 3010419213 | 1577.7651 | 50.7270 |
 
 <!-- cost end -->
 
@@ -806,3 +810,6 @@ These estimates include reserve for slower trajectories. See [evaluation plannin
 #### Full HTTP sweep
 
 * 20261227-231030. Paused only this run's background CPU trajectory at 23:10:28 UTC. Five new 128/128 requests after warmup, first-token times 49.805, 48.550, 49.400, 48.480 and 48.410 ms. Pooled 190.015 tokens/s and mean 48.92882 ms. Both meet the explicit limits. Keep the earlier concurrent validation point above for comparison. The 16-request near-limit wave is still in progress.
+* 95b50727850, .034 h through fixture extraction and checks. All ten Tau3 input and response ID sequences validated against the original records, including the same-speaker history and default template. No teacher or device models were run on these during the HTTP sweep. The large CPU teacher remained suspended 23:10:28–04:22:11 UTC. [Tau3 served measurements](measurements/6b99aafd2d2-tau.md) from the raw step files. The normal clean-run reader rejected this job on exit 1. The traffic reconciliation instead requires that exact failure, the error on index 6, both matching revisions, equality of all active row and host counts, and all ready events. Resolved the short revision to the full hash for this check. DRAM 56.570% over all 87,757 steps, 7.8437 ms read floor and 13.8654 ms actual, including the incomplete rollout. No gate or evaluator changed.
+* HTTP sweep exit 0 at 04:22:11 UTC. Total 18,700.98 s (5.195 h). No host sampling in 7,933 measured steps. B16 at 1,048,448+128 took 15,789.04 s wall. Each active stream averaged 34.311 tokens/s while decoding. Mean client first token 8,388.385 s, of which engine queue 7,403.68 s and engine prefill 982.58 s. Each request consumes nearly the entire cache. Client throughput including prefill 0.130 tokens/s across the wave. The adapter admitted the next full context only after release. Idle clients waiting for capacity are included in wall and first token figures.
+* Plan .35 h for the shipping suffix capture and ~.55 h CPU for fixed-history intervention on the actual 6b99aafd2d2 logits. The prior capture matched the earlier BF16 precision settings. Use a second capture so controls include the final activation grid and decode outputs. Save the last 1024 positions, six full K,V histories, convolution and recurrent states and all layer outputs over the suffix. Require exact cold-logit equality to 20261227-124633. Compare whole-trajectory teacher reconstruction of the suffix with and without each source of inherited state. No changes to the scored path.
