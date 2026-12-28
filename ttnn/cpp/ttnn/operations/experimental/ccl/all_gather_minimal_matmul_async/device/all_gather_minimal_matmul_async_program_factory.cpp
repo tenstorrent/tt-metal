@@ -12,6 +12,7 @@
 #include <tt-metalium/experimental/metal2_host_api/fabric_mux_spec.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
+#include "ttnn/per_device_run_args.hpp"
 #include "ttnn/operations/ccl/ccl_common.hpp"
 #include "ttnn/operations/ccl/common/host/moe_utils.hpp"
 #include "ttnn/kernel_lib/mcast/host/mcast.hpp"
@@ -261,15 +262,13 @@ uint32_t k_walk_rank(
            attributes.ring_size;
 }
 
-// The run args of one call: everything a program-cache hit may change, and the rank (constant per program, so a hit on
-// a single-device program leaves it out).
+// The run args of one call: everything a program-cache hit may change. They are the same on every device.
 ProgramRunArgs call_run_args(
     const AllGatherMinimalMatmulAsyncParams& attributes,
     const AllGatherMinimalMatmulAsyncInputs& tensor_args,
     const std::vector<ttnn::Tensor>& outputs,
     const DmPlacement& placement,
-    const DmKernels& kernels,
-    std::optional<uint32_t> rank) {
+    const DmKernels& kernels) {
     const uint32_t M_tiles =
         ttnn::experimental::prim::agmm_m(attributes, tensor_args.input_tensor) / tt::constants::TILE_HEIGHT;
     const bool use_fused_ternary = attributes.fused_ternary_scalar.has_value();
@@ -281,9 +280,6 @@ ProgramRunArgs call_run_args(
     auto add_dm_kernels = [&](const std::vector<KernelSpecName>& names, bool is_output_writer) {
         for (const auto& name : names) {
             ProgramRunArgs::KernelRunArgs args{.kernel = name, .common_runtime_arg_values = {{"M_tiles", M_tiles}}};
-            if (rank.has_value()) {
-                args.common_runtime_arg_values.emplace("my_rank", *rank);
-            }
             if (use_fused_ternary && !is_output_writer) {
                 args.common_runtime_arg_values.emplace("broadcast_ternary_b", broadcast_ternary_b);
             }
@@ -332,31 +328,6 @@ ProgramRunArgs call_run_args(
         run_args.global_semaphore_args.emplace(GS_FSDP_FORWARD, std::cref(attributes.fsdp_semaphore.at(1)));
     }
     return run_args;
-}
-
-// The rank of each device of a range that runs one program.
-std::vector<ttnn::device_operation::DeviceRunArgs> per_device_ranks(
-    const AllGatherMinimalMatmulAsyncParams& attributes,
-    const ttnn::Tensor& act_tensor,
-    const DmKernels& kernels,
-    const ttnn::MeshCoordinateRange& range) {
-    std::vector<ttnn::device_operation::DeviceRunArgs> per_device;
-    if (range.shape().mesh_size() == 1) {
-        return per_device;
-    }
-    for (const auto& coord : range) {
-        const uint32_t rank = k_walk_rank(attributes, act_tensor, coord);
-        ProgramRunArgs values;
-        values.kernel_run_args.reserve(kernels.in0.size() + kernels.in1.size());
-        for (const auto* names : {&kernels.in0, &kernels.in1}) {
-            for (const auto& name : *names) {
-                values.kernel_run_args.push_back(
-                    ProgramRunArgs::KernelRunArgs{.kernel = name, .common_runtime_arg_values = {{"my_rank", rank}}});
-            }
-        }
-        per_device.push_back({.device = coord, .values = std::move(values)});
-    }
-    return per_device;
 }
 
 }  // namespace
@@ -1137,13 +1108,8 @@ static ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_prog
             .target_nodes = tt::tt_metal::CoreRangeSet(std::move(ranges)).merge_ranges()});
     }
 
-    ProgramRunArgs run_args = call_run_args(
-        attributes,
-        tensor_args,
-        tensor_return_value,
-        placement,
-        kernels,
-        k_walk_rank(attributes, input_tensor, sender_device_coord));
+    ProgramRunArgs run_args = call_run_args(attributes, tensor_args, tensor_return_value, placement, kernels);
+    const uint32_t rank = k_walk_rank(attributes, input_tensor, sender_device_coord);
     // call_run_args lists the in0 kernels, then the in1 kernels.
     size_t next_run_args = 0;
 
@@ -1216,6 +1182,7 @@ static ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_prog
             {.name = "noc_coords", .size = static_cast<uint32_t>(grid_noc_coords.size())});
         auto& args = run_args.kernel_run_args[next_run_args++];
         TT_FATAL(args.kernel == kernel.unique_id, "run args of {} listed for {}", args.kernel, kernel.unique_id);
+        args.common_runtime_arg_values.emplace("my_rank", rank);
         args.common_runtime_array_arg_values.emplace("noc_coords", grid_noc_coords);
         spec.kernels.push_back(std::move(kernel));
     };
@@ -1463,78 +1430,27 @@ AgmmGroupedNSplit agmm_grouped_n_split(
     return split;
 }
 
-// Whether one program serves the whole range, with the rank per device: on a 1D Ring the devices' programs differ in
-// nothing else, provided that their muxes send the same way. (Fabric2D muxes and routes name the peer's fabric node,
-// a line's ends differ, and so do FSDP's.)
-static bool one_program_for_range(
-    const AllGatherMinimalMatmulAsyncParams& attributes,
-    const ttnn::Tensor& act_tensor,
-    const ttnn::MeshCoordinateRange& range) {
-    const auto& device = *act_tensor.device();
-    if (range.shape().mesh_size() == 1 || attributes.topology != ttnn::ccl::Topology::Ring ||
-        attributes.fsdp_cluster_axis.has_value() ||
-        tt::tt_fabric::is_2d_fabric_config(tt::tt_fabric::GetFabricConfig(device))) {
-        return false;
-    }
-    for (const int offset : {1, -1}) {
-        std::optional<tt::tt_metal::experimental::FabricTarget> first_target;
-        for (const auto& coord : range) {
-            const auto neighbour = ttnn::ccl::get_physical_neighbor_from_physical_coord(
-                act_tensor, coord, offset, attributes.topology, attributes.cluster_axis);
-            const auto target = ttnn::operations::ccl::common::get_fabric_target(
-                device, device.get_fabric_node_id(coord), device.get_fabric_node_id(neighbour.value()));
-            if (first_target.has_value() && *first_target != target) {
-                return false;
-            }
-            first_target = target;
-        }
-    }
-    return true;
-}
-
 ttnn::device_operation::MeshWorkloadArtifacts AllGatherMinimalMatmulAsyncProgramFactory::create_mesh_workload_artifacts(
     const AllGatherMinimalMatmulAsyncParams& operation_attributes,
     const AllGatherMinimalMatmulAsyncInputs& tensor_args,
     std::vector<ttnn::Tensor>& tensor_return_value,
     const ttnn::MeshCoordinateRangeSet& tensor_coords) {
-    ttnn::device_operation::MeshWorkloadArtifacts artifacts;
-    const auto& act_tensor = tensor_args.input_tensor;
-    for (const auto& range : tensor_coords.ranges()) {
-        if (one_program_for_range(operation_attributes, act_tensor, range)) {
-            auto program =
-                ::detail::build_program_at(operation_attributes, tensor_args, tensor_return_value, range.start_coord());
-            program.range = range;
-            program.per_device_run_params = per_device_ranks(
-                operation_attributes,
-                act_tensor,
-                dm_kernels(dm_placement(operation_attributes, tensor_args, range.start_coord())),
-                range);
-            artifacts.programs.push_back(std::move(program));
-            continue;
-        }
-        for (const auto& coord : range) {
-            artifacts.programs.push_back(
-                ::detail::build_program_at(operation_attributes, tensor_args, tensor_return_value, coord));
-        }
+    std::vector<ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram> programs;
+    for (const auto& coord : tensor_coords.coords()) {
+        programs.push_back(::detail::build_program_at(operation_attributes, tensor_args, tensor_return_value, coord));
     }
+    ttnn::device_operation::MeshWorkloadArtifacts artifacts;
+    artifacts.programs = ttnn::device_operation::merge_per_device_programs(std::move(programs), tensor_coords);
     return artifacts;
 }
 
-ttnn::device_operation::RangeRunArgs AllGatherMinimalMatmulAsyncProgramFactory::override_runtime_arguments(
+tt::tt_metal::ProgramRunArgs AllGatherMinimalMatmulAsyncProgramFactory::override_runtime_arguments(
     const AllGatherMinimalMatmulAsyncParams& operation_attributes,
     const AllGatherMinimalMatmulAsyncInputs& tensor_args,
     std::vector<ttnn::Tensor>& tensor_return_value,
     const ttnn::MeshCoordinateRange& range) {
     const DmPlacement placement = dm_placement(operation_attributes, tensor_args, range.start_coord());
-    const DmKernels kernels = dm_kernels(placement);
-    std::optional<uint32_t> rank;
-    if (range.shape().mesh_size() > 1) {
-        rank = k_walk_rank(operation_attributes, tensor_args.input_tensor, range.start_coord());
-    }
-    return {
-        .base = call_run_args(operation_attributes, tensor_args, tensor_return_value, placement, kernels, rank),
-        .per_device = per_device_ranks(operation_attributes, tensor_args.input_tensor, kernels, range),
-    };
+    return call_run_args(operation_attributes, tensor_args, tensor_return_value, placement, dm_kernels(placement));
 }
 
 }  // namespace ttnn::experimental::prim

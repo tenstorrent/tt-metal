@@ -139,6 +139,13 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program_at(
     const uint32_t chunk_width_in_tiles =
         operation_attributes.chunk_width_in_mm_blocks.value_or(tt::div_up(mm_N_full_block_wt, mm_block_wt)) *
         mm_block_wt;
+    TT_FATAL(
+        chunk_width_in_tiles > 0 && mm_N_full_block_wt > 0 && mm_cores_y > 0,
+        "strided_reduce_scatter_async: the chunk width, mm_N_full_block_wt and mm_cores_y must be > 0, got {}, "
+        "{} and {}",
+        chunk_width_in_tiles,
+        mm_N_full_block_wt,
+        mm_cores_y);
     const uint32_t chunks_per_mm_N_full_block = tt::div_up(mm_N_full_block_wt, chunk_width_in_tiles);
 
     // Packets and DFBs: a scatter write takes up to 4 distinct noc addresses

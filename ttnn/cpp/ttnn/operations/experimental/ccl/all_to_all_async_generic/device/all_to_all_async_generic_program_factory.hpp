@@ -18,7 +18,10 @@ struct AllToAllAsyncGenericProgram {
         bool axis_is_straight;
     };
 
-    // One ProgramSpec per coordinate: the target schedule and the fabric routes differ per device.
+    // One program per range where the chips' programs differ only in run args (schedules, routes) and fabric targets.
+    static constexpr bool uses_per_device_run_args = true;
+    static constexpr bool fixed_per_device_run_args = true;
+
     static ttnn::device_operation::MeshWorkloadArtifacts create_mesh_workload_artifacts(
         const AllToAllAsyncGenericParams& operation_attributes,
         const AllToAllAsyncGenericInputs& tensor_args,

@@ -44,11 +44,12 @@ AgmmGroupedNSplit agmm_grouped_n_split(
     uint32_t in0_parallel_axis_cores,
     uint32_t in1_parallel_axis_cores);
 
-// The mesh workload: one program per coordinate range with the rank as a per-device run arg (a 1D Ring), or one per
-// coordinate where the devices' programs differ in more. A cache hit re-applies the call's tensors, semaphores, row
-// count and ternary scalar.
+// The mesh workload: one program per coordinate range, with the rank and the routes as per-device run args, or one per
+// coordinate where the devices' programs differ in more (a line's ends). A cache hit re-applies the call's tensors,
+// semaphores, row count and ternary scalar, which are the same on every device.
 struct AllGatherMinimalMatmulAsyncProgramFactory {
     static constexpr bool uses_per_device_run_args = true;
+    static constexpr bool fixed_per_device_run_args = true;
 
     static ttnn::device_operation::MeshWorkloadArtifacts create_mesh_workload_artifacts(
         const AllGatherMinimalMatmulAsyncParams& operation_attributes,
@@ -56,7 +57,7 @@ struct AllGatherMinimalMatmulAsyncProgramFactory {
         std::vector<Tensor>& tensor_return_value,
         const ttnn::MeshCoordinateRangeSet& tensor_coords);
 
-    static ttnn::device_operation::RangeRunArgs override_runtime_arguments(
+    static tt::tt_metal::ProgramRunArgs override_runtime_arguments(
         const AllGatherMinimalMatmulAsyncParams& operation_attributes,
         const AllGatherMinimalMatmulAsyncInputs& tensor_args,
         std::vector<Tensor>& tensor_return_value,

@@ -10,6 +10,7 @@
 #include "ttnn/operations/ccl/common/host/moe_utils.hpp"
 #include "ttnn/operations/ccl/common/types/fabric_directions.hpp"
 #include "ttnn/global_semaphore.hpp"
+#include "ttnn/per_device_run_args.hpp"
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 #include <tt-metalium/utils/work_split.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
@@ -1338,9 +1339,10 @@ ttnn::device_operation::MeshWorkloadArtifacts AllToAllAsyncGenericProgram::creat
     const auto& init_barrier_semaphore = artifacts.global_semaphores[0];
     const auto& final_barrier_semaphore = artifacts.global_semaphores[1];
 
-    artifacts.programs.reserve(tensor_coords.coords().size());
+    std::vector<ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram> programs;
+    programs.reserve(tensor_coords.coords().size());
     for (const auto& coord : tensor_coords.coords()) {
-        artifacts.programs.push_back(build_program_at(
+        programs.push_back(build_program_at(
             resolved_attributes,
             routing,
             coord,
@@ -1349,6 +1351,7 @@ ttnn::device_operation::MeshWorkloadArtifacts AllToAllAsyncGenericProgram::creat
             init_barrier_semaphore,
             final_barrier_semaphore));
     }
+    artifacts.programs = ttnn::device_operation::merge_per_device_programs(std::move(programs), tensor_coords);
 
     return artifacts;
 }
