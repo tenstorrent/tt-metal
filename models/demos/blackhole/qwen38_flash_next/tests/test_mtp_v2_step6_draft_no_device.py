@@ -100,6 +100,11 @@ def test_commit_verify_into_the_draft_state_leaves_the_alignment_window_and_adva
         for target in draft_state.raw_history.locals + draft_state.raw_rows.locals:
             target[0, 0] = 5.0
         selectors = gdn_rows_selectors(accepted, constants)
+        # the draft's history-only select is bit for bit the full selector set's
+        only = gdn_module.build_history_select(replicated(torch.full((1, 1, 1, 1), float(accepted)), FP32), constants)
+        assert all(
+            torch.equal(a, b) for a, b in zip(only.torch_shards(), selectors.history_select.torch_shards())
+        ), accepted
         module.commit_verify(alignment_state, selectors, target=draft_state)
         expected = draft_history(history, raw_rows, accepted, 0)
         assert same_zero(draft_state.raw_history.torch_shards()[0][0, 0], expected), accepted
@@ -786,9 +791,10 @@ def test_draft_and_commit_bodies_create_no_host_tensors_and_move_ids_by_copy() -
     # body captured on its own in the two-queue form); the a = 0 advance sits inside the loop.
     history = source_segment(MTP_V2_SOURCE, functions["forward_draft_history"])
     assert (
-        "alignment.layer.attention.commit_verify(alignment.verify_state.attention, selectors, target=draft.qsa_state)"
+        "alignment.layer.attention.commit_verify(alignment.verify_state.attention, SimpleNamespace(history_select=history_select), target=draft.qsa_state )"
         in history
     )
+    assert "build_history_select(verify.accepted, verify.rows_constants)" in history
     for called in ordered_calls(functions["forward_draft_history"]):
         assert not called.startswith(HOST_TENSOR_CALLS), called
     assert "if derive_history: forward_draft_history(model, verify, draft)" in draft

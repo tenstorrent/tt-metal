@@ -21,6 +21,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Sequence
 
+from loguru import logger
+
 import ttnn
 
 TILE = ttnn.TILE_SIZE
@@ -315,6 +317,37 @@ def pinned_output(shape: Sequence[int], dtype, layout, mesh, memory_config=ttnn.
         import torch
 
         tensor = ttnn.from_torch(  # from_torch pads the tile with zeros
+            torch.zeros(tuple(shape), dtype=torch.float32),
+            dtype=dtype,
+            layout=layout,
+            device=mesh,
+            memory_config=memory_config,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+        )
+        _PINNED[key] = tensor
+        _PINNED_IDS.add(id(tensor))
+    return tensor
+
+
+def pinned_rows_output(shape: Sequence[int], dtype, layout, mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG, *, rows: int):
+    """The shared zero-padded ``[1, 1, 32, W]`` tensor a row-reducing program writes its R live rows into, so the
+    consumer reads rows R..31 as exact zeros without a pad program (one tensor per shape, dtype, layout and memory
+    config and live row count ``rows``, shared by every call site: they run in stream order and each result is dead before
+    the next call; a program of another row count would leave rows in the dead rows of this one).  Made
+    eagerly (``from_torch`` zero-pads the tile); asked for the first time inside a trace capture it returns None (the
+    caller keeps its pad).  Never deallocate it: ``is_pinned`` is true for it."""
+
+    key = ("rows", int(rows), tuple(int(v) for v in shape), dtype, layout, id(mesh), repr(memory_config))
+    tensor = _PINNED.get(key)
+    if tensor is None:
+        if _CAPTURE_DEPTH:
+            logger.warning(
+                "pinned rows output {} {} first asked inside a trace capture: the caller pads", list(shape), dtype
+            )
+            return None
+        import torch
+
+        tensor = ttnn.from_torch(
             torch.zeros(tuple(shape), dtype=torch.float32),
             dtype=dtype,
             layout=layout,

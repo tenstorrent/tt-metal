@@ -154,11 +154,15 @@ def main_tail_rows(
     qg_first: int = 0,
     k_first: int = 0,
     v_first: int = 0,
+    live_rows: int | None = None,
+    page_table=None,
+    page_size: int = 0,
 ):
-    """The verify tile's main tail; returns the sparse query [1, 32, 32, 512] bf16 ROW_MAJOR.
-
-    ``qg_ws`` / ``k_ws`` / ``v_ws`` are 32-row TILE row tiles (rows past R stale), ``position`` / ``rows`` device
-    scalars P / R, the RoPE tables [1, 1, 32, 64] hold row j at P + j; ``kv_cache`` is updated in place."""
+    """The verify tile's main tail: ``qg_ws`` / ``k_ws`` / ``v_ws`` the projections as 32-row TILE row tiles (rows
+    past R stale), ``position`` / ``rows`` uint32 ROW_MAJOR [1, 1, 1, 1] = P / R (device scalars), the norm weights [1, 1, 1, 256], the RoPE tables
+    [1, 1, 32, 64] (row j at P + j), the packed KV cache [1, 1, C, 512] ROW_MAJOR updated in place (the block at
+    P & ~31 and, unless ``single_row``, the next block).  With ``page_table`` / ``page_size`` the cache is the page pool
+    (see :func:`kv_stage`).  Returns the sparse query [1, 32, 32, 512] bf16 ROW_MAJOR."""
 
     for tensor, width, label in (
         (qg_ws, 2 * LOCAL_HEADS * HEAD_DIM, "qg"),
@@ -166,7 +170,8 @@ def main_tail_rows(
         (v_ws, HEAD_DIM, "v"),
     ):
         _expect_rows_tile(tensor, width, label)
-    stage = kv_stage(position, rows, kv_cache, single_row=single_row, v_ws=v_ws, v_first=v_first)
+    paged = dict(page_table=page_table, page_size=page_size)
+    stage = kv_stage(position, rows, kv_cache, single_row=single_row, v_ws=v_ws, v_first=v_first, **paged)
     return qsa_block.main_tail(
         qg_ws,
         k_ws,
@@ -183,6 +188,8 @@ def main_tail_rows(
         k_first=k_first,
         v_first=v_first,
         kv_stage=stage,
+        # the query writers handle the live lanes only (the dead lanes are zero pages)
+        live_lanes=live_rows,
     )
 
 

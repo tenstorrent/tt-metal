@@ -36,6 +36,7 @@ DEFAULT_ON: frozenset[str] = frozenset(
         "gr_recip_last",
         "gr_write",
         "greedy_tail",
+        "mm_stream_rows",
         "moe_post",
         "ple",
         "position_derive",
@@ -80,6 +81,7 @@ TP8_READY: frozenset[str] = frozenset(
         "gr_recip_last",
         "row_reduce",
         "row_gather",
+        "mm_stream_rows",  # BITWISE with the stock linear per row: tests/test_fused_mm_stream2_rows_device.py
         "gdn_rows_wrap",  # BITWISE with the chain at 5 rows on 1x8: tests/test_gdn_rows_wrap_tp8_device.py
     }
 )

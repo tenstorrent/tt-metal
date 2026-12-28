@@ -36,11 +36,7 @@ from models.demos.blackhole.qwen38_flash_next.tools.qwen38_lane_scheduler import
 from models.demos.blackhole.qwen38_flash_next.ttnn import gdn as gdn_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import mtp_lanes, mtp_v2
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import LONG_CHUNK_ROWS
-from models.demos.blackhole.qwen38_flash_next.ttnn.lanes import (
-    Qwen38LaneHostPool,
-    Qwen38LaneLayout,
-    Qwen38TTNNLanePager,
-)
+from models.demos.blackhole.qwen38_flash_next.ttnn.lanes import Qwen38LaneHostPool, Qwen38TTNNLanePager
 from models.demos.blackhole.qwen38_flash_next.ttnn.layer import PLE_CHECKPOINT_LAYER
 
 # The residue variants an import compiles: the GDN ring phase and the QSA raw-history slot rows are ``position % 4``.
@@ -61,6 +57,8 @@ ADMISSION_SEGMENTS = ("tower", "chunks", "prefilled", "evicted")
 # The narrow widths in the order the free-DRAM fallback drops them, and the floor below which it does.
 DROP_ORDER = (4, 2)
 FREE_DRAM_FLOOR_BYTES_PER_BANK = mtp_lanes.FREE_DRAM_FLOOR_BYTES_PER_BANK
+mtp_lane_buckets_from_env = mtp_lanes.mtp_lane_buckets_from_env
+mtp_context_buckets_from_env = mtp_lanes.mtp_context_buckets_from_env
 
 
 class Qwen38LanesSessionError(RuntimeError):
@@ -152,19 +150,15 @@ class Qwen38LanesSession:
         ttnn.synchronize_device(mesh)
         self.dram["before_prepare"] = _dram_view(mesh)
         started = self.clock_ns()
-        backbone_layout = model.generic_lane_layout(chain.state)
+        self.paged = paged = chain.paging is not None
+        self.lane_pages = {}
+        self.synced_pages = None
+        if paged:
+            backbone_layout = model.generic_lane_layout(chain.state, exclude_kv=True, exclude_compressed=True)
+        else:
+            backbone_layout = model.generic_lane_layout(chain.state)
         alignment_generic = chain.mtp.alignment.generic_state.attention
-        alignment_layout = Qwen38LaneLayout(
-            lanes=1,
-            allocated_context=context,
-            kv=(alignment_generic.packed_kv_cache,),
-            compressed=(alignment_generic.compressed_index_cache,),
-            staging=(alignment_generic.kv_staging,),
-            ring=(alignment_generic.raw_key_ring,),
-            recurrent=(),
-            conv=(),
-            ple=(),
-        )
+        alignment_layout = mtp_lanes.lane_alignment_layout(alignment_generic, context, shared=paged)
         for name, layout in (("backbone", backbone_layout), ("alignment", alignment_layout)):
             unallocated = [i for i, t in enumerate(layout.tensors()) if not t.is_allocated()]
             if unallocated:
@@ -181,8 +175,31 @@ class Qwen38LanesSession:
             drafts=self.drafts,
             mtp_components=chain.mtp.components,
             positions=[0] * self.lanes,
+            **({"pools": chain.pools, "mtp_pools": chain.mtp_paged_pools, "paging": chain.paging} if paged else {}),
         )
         self.draft = mtp_lanes.allocate_lane_draft_state(model, self.verify)
+        self.buckets = mtp_lane_buckets_from_env(self.lanes, self.drafts, self.environ)
+        self.width_sets = {}
+        for width in self.buckets[:-1]:  # the narrow widths: views of the full state, per-width constants and MoE
+            view = mtp_lanes.allocate_lane_width_view(model, self.verify, width, parent_draft=self.draft)
+            self.width_sets[width] = mtp_lanes.Qwen38TTNNMTPLaneWidthSet(
+                width, view.verify, view.draft, None, view=view  # traces after the captures
+            )
+            ttnn.synchronize_device(mesh)
+            self.dram[f"after_view_w{width}"] = _dram_view(mesh)
+        self.contexts = mtp_context_buckets_from_env(model.allocated_context, paged, self.environ)
+        self.context_sets = {}
+        for (
+            width
+        ) in self.buckets:  # a context-width set per width and context: the width's states, narrower QSA constants
+            base = self if width == self.lanes else self.width_sets[width]
+            for narrow in self.contexts:
+                view = mtp_lanes.allocate_lane_context_view(model, base.verify, base.draft, narrow)
+                self.context_sets[(width, narrow)] = mtp_lanes.Qwen38TTNNMTPLaneWidthSet(
+                    width, view.verify, view.draft, None, context=narrow, context_view=view  # traces after the captures
+                )
+                ttnn.synchronize_device(mesh)
+                self.dram[f"after_ctx_w{width}_c{narrow}"] = _dram_view(mesh)
         ttnn.synchronize_device(mesh)
         self.dram["after_states"] = _dram_view(mesh)
         self.warmup_ms["allocate"] = (self.clock_ns() - started) / 1e6
@@ -192,6 +209,8 @@ class Qwen38LanesSession:
         self.alignment_pager.evict(0, self.alignment_pool.slots[0])
         base = int(chain.state.position.read())
         gdn_layers = sum(1 for layer in model.layers if isinstance(layer.attention, gdn_module.Qwen38TTNNGDN))
+        if paged:  # real, distinct blocks per lane: the warm imports and eager passes write their rows
+            self._write_warm_page_table(base)
         for shift in range(IMPORT_RESIDUES):
             position = base + shift
             for lane in range(self.lanes):
@@ -206,11 +225,18 @@ class Qwen38LanesSession:
                     backbone_pager=self.backbone_pager,
                     alignment_slot=self.alignment_pool.slots[0],
                     alignment_pager=self.alignment_pager,
+                    shared=paged,
                 )
         ttnn.synchronize_device(mesh)
         self.warmup_ms["imports"] = (self.clock_ns() - started) / 1e6
-        # -- the eager passes: the bootstrap on host-written rows, then one split step
+        # -- the eager passes: the bootstrap on host-written rows, then one split step.  Narrow widths first (their device
+        # bodies on the views, every host write and mirror on the parent), the full width LAST: the chain's next tokens
+        # and pending commit belong to the full set when the captures end.
         started = self.clock_ns()
+        for width in self.buckets[:-1]:
+            self._eager_passes_at(self.width_sets[width])
+        for context_set in self.context_sets.values():  # the context sets' bodies, still before the full width's
+            self._eager_passes_at(context_set)
         mtp_lanes.write_lane_accepted(model, self.verify, [-1] * self.lanes)
         mtp_lanes.write_lane_active(model, self.verify, [1] * self.lanes, commit=[1] * self.lanes)
         tokens = [[WARM_TOKEN_ID] + [mtp_lanes.BOOTSTRAP_DRAFT_TOKEN] * self.drafts for _ in range(self.lanes)]
@@ -239,6 +265,16 @@ class Qwen38LanesSession:
         # The host-written and device-read buffers of the lane pass loop, acknowledged to the allocation tracker as the
         # chain acknowledges its own before the miss guard closes.
         verify = self.verify
+        extra = []
+        for width_set in self.width_sets.values():  # the per-width aliases and own tensors the host writes or reads
+            extra += [
+                width_set.verify.ple_rows.embedding_rows,
+                width_set.verify.accepted_lanes,
+                width_set.verify.active_lanes,
+                width_set.verify.commit_lanes,
+                width_set.verify.alignment.residual,
+                width_set.draft.pass_row,
+            ]
         for tensor in (
             verify.token_row,
             verify.draft_lanes,
@@ -251,11 +287,16 @@ class Qwen38LanesSession:
             verify.commit_lanes,
             verify.positions.row,
             self.draft.pass_row,
+            *extra,
         ):
             acknowledge_corruptible(tensor)
         for pager in (self.backbone_pager, self.alignment_pager):
             for tensor in (*pager.packs.values(), *pager.kv_stagings):
                 acknowledge_corruptible(tensor)
+        if paged:  # every lane parked until an admission sets its pages
+            self.lane_pages = {}
+            self.synced_pages = None
+            self.sync_page_tables()
         self.program_cache_entries["after_prepare"] = resident_decode.program_cache_count(mesh)
         self.dram["after_prepare"] = _dram_view(mesh)
         self.marker("after-lanes-prepare")
@@ -365,7 +406,18 @@ class Qwen38LanesSession:
         self.output = output
         acknowledge_corruptible(output.readback)
         ttnn.synchronize_device(mesh)
-        for trace_id in (*chain.trace_ids(), verify_id, commit_id, draft_id):
+        self.dram["after_captures_w%d" % self.lanes] = _dram_view(mesh)
+        # the narrow widths, descending, each its own verify_first / commit / draft
+        for width in reversed(self.buckets[:-1]):
+            self._capture_width(self.width_sets[width], guard)
+        for key in sorted(self.context_sets, key=lambda key: (-key[0], key[1])):  # the widths descending, as above
+            self._capture_context(self.context_sets[key], guard)
+        trace_ids = [*chain.trace_ids(), verify_id, commit_id, draft_id]
+        for width_set in self.width_sets.values():
+            trace_ids += [width_set.traces.verify_first, width_set.traces.commit, width_set.traces.draft]
+        for context_set in self.context_sets.values():  # the commit is the base set's, already listed
+            trace_ids += [context_set.traces.verify_first, context_set.traces.draft]
+        for trace_id in trace_ids:
             TraceAllocationTracker.verify_before_replay(mesh, trace_id)
         after = _dram_view(mesh)
         self.dram["after_captures"] = after
@@ -383,9 +435,12 @@ class Qwen38LanesSession:
             replay=chain._replay,
             enqueue=chain._enqueue,
             next_tokens=self.eager_next_tokens,
+            width_sets=self.width_sets,
+            context_sets=self.context_sets,
         )
         self.lane_chain.set_active([0] * self.lanes)  # every lane parked until an admission
         ttnn.synchronize_device(mesh)
+        self.enforce_free_dram()
         self.marker("after-lanes-captures")
 
     def _capture_width(self, width_set, guard) -> None:
@@ -614,7 +669,11 @@ class Qwen38LanesSession:
     # -- the device protocol (the driver thread) ------------------------------------------------
 
     def admit(
-        self, lane: int, ticket: Qwen38LaneTicket, between: Callable[[str, int, int], float] | None = None
+        self,
+        lane: int,
+        ticket: Qwen38LaneTicket,
+        between: Callable[[str, int, int], float] | None = None,
+        block_ids: Sequence[int] | None = None,
     ) -> Qwen38LaneAdmitted:
         """Prefill the request's prompt on the traced chain, evict its generic and alignment states into the host
         slots and import them into ``lane``.  An image prompt runs its images through the resident tower first; the
@@ -622,7 +681,11 @@ class Qwen38LanesSession:
 
         ``between`` is the scheduler's yield point, called between the admission's device segments
         (:data:`ADMISSION_SEGMENTS`) with the device idle; it returns the seconds it spent (the decoding lanes'
-        passes), which the segment records exclude.  None runs the admission whole."""
+        passes), which the segment records exclude.  None runs the admission whole.
+
+        Paged mode: ``block_ids`` (the request's blocks, required) go into the chain's page table before the prefill,
+        and into the lane's row (host mirror, then uploaded) after the import; the import moves only the state
+        families, the KV and compressed rows are already in the pools."""
 
         session, chain, model = self.session, self.chain, self.model
         if session is None or self.lane_chain is None:
@@ -630,6 +693,10 @@ class Qwen38LanesSession:
         ids = [int(token) for token in ticket.prompt_ids]
         if not ids:
             raise Qwen38LanesSessionError("an admission needs a prompt")
+        if self.paged:
+            if not block_ids:
+                raise Qwen38LanesSessionError("a paged admission needs the request's block ids")
+            chain.write_page_table(block_ids)
         spent = 0.0  # seconds ``between`` took inside the prefill segment
 
         def between_chunks(done: int, total: int) -> None:
@@ -703,7 +770,11 @@ class Qwen38LanesSession:
             alignment_slot=self.alignment_pool.slots[0],
             alignment_pager=self.alignment_pager,
             rope_shift=rope_shift,
+            shared=self.paged,
         )
+        if self.paged:
+            self.set_lane_pages(lane, block_ids)
+            self.sync_page_tables()
         ttnn.synchronize_device(self.mesh)
         imported = self.clock_ns()
         timing = None if chunked is None else chunked.timing
@@ -786,12 +857,19 @@ class Qwen38LanesSession:
     # -- release ---------------------------------------------------------------------------------
 
     def close(self) -> None:
-        """The lane traces, the output, the draft and verify states, the pagers; before the chain's own close."""
+        """The lane traces, the output, the draft and verify states, the pagers; before the chain's own close.  The
+        shared pools (paged mode) belong to the chain and stay."""
 
         if self.closed or self.mesh is None:
             return
         mesh = self.mesh
         ttnn.synchronize_device(mesh)
+        for context_set in list(self.context_sets.values()):  # the context sets first, before the sets they share with
+            self._release_context_set(context_set)
+        self.context_sets = {}
+        for width_set in list(self.width_sets.values()):  # the narrow widths next, before the parent they alias
+            self._release_width_set(width_set)
+        self.width_sets = {}
         if self.traces is not None:
             for trace_id in (self.traces.verify_first, self.traces.commit, self.traces.draft):
                 ttnn.release_trace(mesh, trace_id)

@@ -58,6 +58,8 @@ def test_mtp_input_mixer_rows_are_bitwise_the_32_row_form_per_tile_and_the_one_r
         hidden_norm_scale=sharded(1.0 + 0.1 * torch.randn(1, 1, 4, 2560), dtype=FP32),
         fc_embedding=sharded(bf16_randn(1, 1, 2560, 2560, scale=2560**-0.5)),
         fc_hidden=sharded(bf16_randn(1, 1, 2560, 2560, scale=2560**-0.5)),
+        fc_embedding_ws=None,  # the bank-sharded copies are device-only: the interleaved program runs
+        fc_hidden_ws=None,
     )
     torch.manual_seed(95)
     embedding, residual = bf16_randn(1, 1, LONG_CHUNK_ROWS, 2560), bf16_randn(1, 4, LONG_CHUNK_ROWS, 2560)
@@ -513,22 +515,30 @@ def test_admission_carries_the_long_chunk_terms(expect_error, monkeypatch) -> No
 
 def test_admission_carries_the_slab_form_term(expect_error, monkeypatch) -> None:
     """A --prefill-slab chain under --mtp adds the twin's slab form to the states estimate: per 128-row slice one FP32
-    token tile (4,096 bytes per bank) and per slice after the first one 32-byte offset page (66,016 bytes per bank at
-    2048 rows); the form takes a slab row count with the long chunks and nothing else changes against the
+    token tile (4,096 bytes per bank), the slice's QSA kept buffers (80 BF16 tile pages of 2,048 bytes over 8 banks:
+    10 pages = 20,480 bytes per bank) and per slice after the first one 32-byte offset page (393,696 bytes per bank
+    at 2048 rows); the form takes a slab row count with the long chunks and nothing else changes against the
     --long-chunks record."""
 
     monkeypatch.setattr(session_module, "packed_bf4_bytes_per_device", lambda *, ring_size: (80 << 20, 40 << 20))
     assert session_module.MTP_SLAB_TOKEN_TILE_BYTES == 4_096 and session_module.MTP_SLAB_OFFSET_PAGE_BYTES == 32
-    assert session_module.mtp_slab_form_bytes_per_bank(2048) == 16 * 4_096 + 15 * 32 == 66_016
+    # 16 slices of 128 rows.  Each owns the kept-state term (kept KV [1,1,128,512] = 64 pages and kept raw keys
+    # [1,1,128,128] = 16 pages of 2,048 bytes, interleaved over 8 banks = 10 pages = 20,480 bytes per bank), so the
+    # padded-tail hand-off of a slice survives the slices after it: 16 * (4,096 + 20,480) + 15 * 32.  This was
+    # 16 * 4,096 + 15 * 32 = 66,016 before the kept-state term.
+    kept_per_bank = (-(-80 // 8)) * 2_048
+    assert kept_per_bank == 20_480 and session_module.MTP_SLAB_KEPT_STATE_TILE_PAGES == 80
+    slab_form = 16 * (4_096 + kept_per_bank) + 15 * 32
+    assert session_module.mtp_slab_form_bytes_per_bank(2048) == slab_form == 393_696
     states = session_module.MTP_STATES_BEYOND_QSA_STATE_BYTES_PER_BANK_BY_MOE_ROWS[5]
     extension = session_module.MTP_LONG_CHUNK_EXTENSION_BYTES_PER_BANK
     for context in (32768, 65536):
         long = session_module.mtp_capacity_admission(context, drafts=4, long_chunks=True)
         slab = session_module.mtp_capacity_admission(context, drafts=4, long_chunks=True, slab_rows=2048)
         assert (long["mtp_slab_form_bytes_per_bank"], long["slab_rows"]) == (0, None)
-        assert (slab["mtp_slab_form_bytes_per_bank"], slab["slab_rows"]) == (66_016, 2048)
-        assert slab["mtp_growth_remainders_bytes_per_bank"]["long_chunk_extension"] == extension + 66_016
-        delta = _with_margin(states + extension + 66_016) - _with_margin(states + extension)
+        assert (slab["mtp_slab_form_bytes_per_bank"], slab["slab_rows"]) == (slab_form, 2048)
+        assert slab["mtp_growth_remainders_bytes_per_bank"]["long_chunk_extension"] == extension + slab_form
+        delta = _with_margin(states + extension + slab_form) - _with_margin(states + extension)
         assert slab["required_free_bytes_per_bank"] - long["required_free_bytes_per_bank"] == delta
         assert slab["free_bytes_per_bank_after_captures"] == long["free_bytes_per_bank_after_captures"]
         assert slab["fits"], context

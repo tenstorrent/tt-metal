@@ -22,9 +22,12 @@ constexpr uint32_t cb_p = 0, cb_s = 1, cb_t = 2, cb_z = 3, cb_ab = 4, cb_dtna = 
 constexpr uint32_t cb_mask = 8, cb_scaler = 9, cb_gall = 13, cb_beta = 18, cb_decay = 19;
 constexpr uint32_t rows = get_compile_time_arg_val(0);
 constexpr uint32_t block_tiles = get_compile_time_arg_val(1);
-constexpr uint32_t value_heads = 12, head_tiles = 4, qk_tiles = 2 * head_tiles, conv_tiles = qk_tiles + block_tiles;
+// SCAN_HEADS and the projection tile offsets come from gdn_rows_scan/__init__.py (48 // TP_SIZE value heads per device)
+constexpr uint32_t value_heads = SCAN_HEADS, head_tiles = 4, qk_tiles = 2 * head_tiles,
+                   conv_tiles = qk_tiles + block_tiles;
 constexpr uint32_t block_state_tiles = head_tiles * block_tiles, history_rows = 3;
-constexpr uint32_t k_tile0 = 16, v_tile0 = 32, z_tile0 = 80, a_tile = 128, b_tile = 129;
+constexpr uint32_t k_tile0 = SCAN_K_TILE0, v_tile0 = SCAN_V_TILE0, z_tile0 = SCAN_Z_TILE0, a_tile = SCAN_A_TILE,
+                   b_tile = SCAN_B_TILE;
 constexpr uint32_t bf16_tile_bytes = 2048, fp32_tile_bytes = 4096;
 constexpr uint32_t face_bytes = fused_rows::face_bytes, half_row_bytes = fused_rows::half_row_bytes, face_rows = 16;
 

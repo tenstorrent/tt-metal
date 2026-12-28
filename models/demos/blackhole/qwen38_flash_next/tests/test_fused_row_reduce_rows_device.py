@@ -162,3 +162,92 @@ def test_row_reduce_rows_is_bitwise_the_stock_reduce_scatter(mesh_device):
             for r in reports:
                 f.write(json.dumps(r) + "\n")
     assert not failures, failures
+
+
+@pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
+@pytest.mark.parametrize("device_params", [base.DEVICE_PARAMS], indirect=True)
+def test_row_reduce_into_the_pinned_rows_output_is_the_padded_stock_result(mesh_device):
+    """``row_reduce(partial, out=pinned_output(partial))`` returns the shared zero-padded 32-row tile: its live rows are
+    bitwise the call without ``out`` and rows R..31 stay exact zeros, over repeated calls that alternate shapes and dtypes
+    (one buffer serves every call site) and in a replayed trace."""
+
+    mesh = mesh_device
+    mesh.enable_program_cache()
+    rr.prepare(mesh)
+    cases = [(dtype, rows) for dtype in ("bf16", "fp32") for rows in (3, 4, 5, 8)]
+    kept = []
+    for dtype, rows in cases:
+        x = base._partials(dtype, rows, seed=900 + rows)
+        partial = base._to_mesh(mesh, x, dtype)
+        assert rr.admits(partial)
+        stock = base._from_mesh(mesh, rr.composed(partial), rows)
+        kept.append((dtype, rows, partial, stock))
+    bad = 0
+
+    def check(dtype, rows, got_tensor, stock):
+        full = ttnn.to_torch(got_tensor, mesh_composer=ttnn.ConcatMeshToTensor(mesh, dim=0))
+        assert full.shape[2] == 32, full.shape
+        live = full[:, :, :rows, :]
+        dead = full[:, :, rows:, :]
+        n_live, n_dead = base._mismatches(live, stock, dtype), int((dead != 0).sum())
+        if n_live or n_dead:
+            print(f"PINNED_BAD {dtype} rows={rows} live_mismatch={n_live} dead_nonzero={n_dead}", flush=True)
+        return n_live + n_dead
+
+    for repeat in range(3):
+        for dtype, rows, partial, stock in kept + kept[::-1]:
+            pinned = rr.pinned_output(partial)
+            assert pinned is not None
+            out = rr.row_reduce(partial, cluster_axis=1, out=pinned)
+            assert out is pinned
+            bad += check(dtype, rows, out, stock)
+    # a trace: every case once, in order; the one pinned tensor per dtype is overwritten call after call, so each result is
+    # read back right after its own replay of a one-call trace
+    for dtype, rows, partial, stock in kept:
+        pinned = rr.pinned_output(partial)
+        tid = ttnn.begin_trace_capture(mesh, cq_id=0)
+        out = rr.row_reduce(partial, cluster_axis=1, out=pinned)
+        ttnn.end_trace_capture(mesh, tid, cq_id=0)
+        for _ in range(3):
+            ttnn.execute_trace(mesh, tid, cq_id=0, blocking=True)
+            bad += check(dtype, rows, out, stock)
+        ttnn.release_trace(mesh, tid)
+    print("ROW_REDUCE_PINNED_MISMATCH", bad, flush=True)
+    assert bad == 0
+
+
+@pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
+@pytest.mark.parametrize("device_params", [base.DEVICE_PARAMS], indirect=True)
+def test_row_reduce_of_a_live_rows_view_of_the_tile_partial_is_bitwise_the_slice(mesh_device):
+    """A ``[1, 1, R, W]`` metadata view of a 32-row partial (``ttnn.reshape`` with the tile's padded shape; DRAM and L1 width
+    sharded) reduces bit for bit as the ``ttnn.slice`` copy of its first R rows does, and as the stock reduce-scatter.
+    """
+
+    mesh = mesh_device
+    mesh.enable_program_cache()
+    rr.prepare(mesh)
+    bad = 0
+    for sharded in (False, True):
+        for rows in (3, 4, 5, 8):
+            x = base._partials("bf16", rows, seed=1200 + rows)
+            partial = base._to_mesh(mesh, x, "bf16", sharded)
+            width = int(partial.shape[3])
+            view = ttnn.reshape(partial, (1, 1, rows, width), partial.padded_shape)
+            assert tuple(int(v) for v in view.shape) == (1, 1, rows, width)
+            assert rr.admits(view), "the live-rows view must be admitted"
+            sliced = ttnn.slice(partial, (0, 0, 0, 0), (1, 1, rows, width), memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            stock = base._from_mesh(mesh, rr.composed(sliced), rows)
+            for _ in range(3):
+                got = base._from_mesh(mesh, rr.row_reduce(view, cluster_axis=1), rows)
+                bad += base._mismatches(got, stock, "bf16")
+                got = base._from_mesh(mesh, rr.row_reduce(sliced, cluster_axis=1), rows)
+                bad += base._mismatches(got, stock, "bf16")
+            tid = ttnn.begin_trace_capture(mesh, cq_id=0)
+            out = rr.row_reduce(view, cluster_axis=1)
+            ttnn.end_trace_capture(mesh, tid, cq_id=0)
+            for _ in range(3):
+                ttnn.execute_trace(mesh, tid, cq_id=0, blocking=True)
+                bad += base._mismatches(base._from_mesh(mesh, out, rows), stock, "bf16")
+            ttnn.release_trace(mesh, tid)
+    print("ROW_REDUCE_VIEW_MISMATCH", bad, flush=True)
+    assert bad == 0

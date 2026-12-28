@@ -176,6 +176,19 @@ def test_lane_accept_constants_are_block_diagonal_and_zero_on_the_pad_columns(
         mtp_lanes.mtp_lane_constant_rows(7, 4)  # 35 rows
 
 
+@pytest.mark.parametrize("lanes,rows", ((4, 5), (2, 4), (8, 4)))
+def test_lane_history_select_alone_is_bitwise_the_full_selector_sets(fake, lanes: int, rows: int) -> None:
+    constants = gdn_module.Qwen38TTNNGDNLaneRowsConstants.allocate("mesh", FakeContract(), lanes=lanes, rows=rows)
+    accepted = [(3 * u) % rows for u in range(lanes)]
+    active = [u % 3 != 1 for u in range(lanes)]
+    full = _lane_selectors(accepted, active, constants)
+    only, committed = gdn_module.build_history_select_lanes(
+        _lane_column(accepted), _lane_column([int(a) for a in active]), constants
+    )
+    assert all(torch.equal(a, b) for a, b in zip(only.torch_shards(), full.history_select.torch_shards()))
+    assert all(torch.equal(a, b) for a, b in zip(committed.torch_shards(), full.committed_counts.torch_shards()))
+
+
 @pytest.mark.parametrize("lanes,rows", ((4, 5), (2, 4), (6, 5), (8, 4)))
 def test_gdn_lane_selects_expand_fold_and_pick_the_history_rows(expect_error, lanes: int, rows: int) -> None:
     selects = gdn_module.lane_rows_select_tiles(lanes, rows)
@@ -1469,7 +1482,6 @@ def _lane_chain_stub(monkeypatch) -> SimpleNamespace:
     return stub
 
 
-@pytest.mark.skip(reason="needs MTP (qwen38fn-5)")
 def test_lane_chain_steps_commit_then_ple_rows_then_verify_and_draft_and_reads_one_pass_row(
     expect_error, monkeypatch
 ) -> None:
@@ -1539,9 +1551,12 @@ def test_lane_draft_body_moves_ids_by_copy_and_orders_history_rows_and_assembly(
         assert forbidden not in body and forbidden not in history, forbidden
     assert not _loops_over_lanes(functions["forward_draft_history_lanes"])
     # The history derivation lands in the draft state with this pass's accept counts and active flags.
-    assert "commit_verify_lanes(alignment.layer_state.attention_rows, selectors, target=draft.qsa_state )" in history
     assert (
-        "build_rows_selectors_lanes(verify.accepted_lanes, verify.active_lanes, verify.gdn_lane_constants )" in history
+        "commit_verify_lanes(alignment.layer_state.attention_rows, SimpleNamespace(history_select=history_select), "
+        "target=draft.qsa_state )" in history
+    )
+    assert (
+        "build_history_select_lanes(verify.accepted_lanes, verify.active_lanes, verify.gdn_lane_constants )" in history
     )
     # The steps: the a = 0 advance between rows, one real row per lane, the alignment layer over the draft state.
     order = [
@@ -1740,7 +1755,6 @@ def test_lane_image_round_trip_restores_every_family_bitwise_and_leaves_the_othe
         mtp_lanes.readmit_lane(model, verify, target, dataclasses.replace(image, kv_rows=image.kv_rows + 1))
 
 
-@pytest.mark.skip(reason="needs MTP (qwen38fn-5)")
 def test_lane_chain_active_mask_parks_and_admits_lanes_exactly(expect_error, monkeypatch) -> None:
     """A parked lane commits nothing and keeps its position; set_active writes the coming mask with the commit mask of
     the pass being committed; set_next_tokens rewrites the row the next step runs on."""

@@ -51,6 +51,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.embedding import (
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.final_mixer import Qwen38TTNNFinalMixer
 from models.demos.blackhole.qwen38_flash_next.ttnn.fused import mtp_accept as mtp_accept_module
+from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fused_program
 from models.demos.blackhole.qwen38_flash_next.ttnn.gdn import Qwen38TTNNGDN, Qwen38TTNNGDNRowsState
 from models.demos.blackhole.qwen38_flash_next.ttnn.layer import (
     BACKBONE_LAYERS,
@@ -75,7 +76,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.ple import (
     Qwen38TTNNPLERowsState,
 )
 
-# k = 3 and 4 run the 5-row verify MoE form, k = 5 its own (``moe_rows_for``). The QSA verify path admits
+# k = 3 runs the exact 4-row verify MoE form, k = 4 the 5-row one, k = 5 its own (``moe_rows_for``). The QSA verify path admits
 # k + 1 <= qsa.VERIFY_MAX_ROWS = 6 rows per pass (two compressed blocks completed, two KV blocks spanned, so the op
 # sequence never depends on P), which caps k at 5.
 SUPPORTED_DRAFTS = (3, 4, 5)
@@ -110,7 +111,7 @@ def _tensor_key(tensor) -> tuple[str, int]:
 def _deallocate(*tensors) -> None:
     seen: set[tuple[str, int]] = set()
     for tensor in tensors:
-        if tensor is None:
+        if tensor is None or fused_program.is_pinned(tensor):  # a shared pinned tensor stays
             continue
         key = _tensor_key(tensor)
         if key not in seen:
@@ -507,16 +508,25 @@ class Qwen38TTNNVerifyReadback:
 
 # The 6-row verify MoE form (k = 5) was checked bitwise against six 1-row steps on device.
 ROWS6_HARDWARE_PROVEN = True
+# The 4-row verify MoE form (k = 3): the exact-rows instance, so no pad row reaches the router.  A zero pad row has all
+# router logits tied, its top-10 is the fixed experts 0..9 and every one of them is owned by device 0, whose
+# ``moe_experts`` then streams the extra experts of every layer while the other seven devices wait in the MoE reduce.
+ROWS4_HARDWARE_PROVEN = True
 
 
 def moe_rows_for(rows: int) -> int:
-    """The smallest admitted MoE row count that holds ``rows`` (5 for k = 3 and 4, 6 for k = 5, 32 for 7..32).
+    """The smallest admitted MoE row count that holds ``rows`` (4 for k = 3, 5 for k = 4, 6 for k = 5, 32 for 7..32).
 
     A verify pass is one 32-row tile, so the 128-row prefill form is not a candidate."""
 
-    # The verify forms proven on silicon: 5, 6 (behind ROWS6_HARDWARE_PROVEN) and 32 rows.  SUPPORTED_ROWS also admits
+    # The verify forms proven on silicon: 4, 6 (behind their flags), 5 and 32 rows.  SUPPORTED_ROWS also admits
     # the batched lanes' 1..32, which are not verify candidates (the choice is pinned by the MTP tables).
-    proven = (TARGET_VERIFIER_ROWS, *((TARGET_VERIFIER_ROWS + 1,) if ROWS6_HARDWARE_PROVEN else ()), CHUNK_ROWS)
+    proven = (
+        *((TARGET_VERIFIER_ROWS - 1,) if ROWS4_HARDWARE_PROVEN else ()),
+        TARGET_VERIFIER_ROWS,
+        *((TARGET_VERIFIER_ROWS + 1,) if ROWS6_HARDWARE_PROVEN else ()),
+        CHUNK_ROWS,
+    )
     candidates = tuple(count for count in proven if count in SUPPORTED_ROWS)
     admitted = [count for count in candidates if rows <= count <= CHUNK_ROWS]
     if not admitted:
@@ -566,6 +576,7 @@ def _allocate_layer_verify_state(
             synchronization_policy=layer.mlp.synchronization_policy,
             admitted_rows=SUPPORTED_ROWS if moe_rows in SUPPORTED_ROWS else (moe_rows,),
         )
+        moe.pinned_rows_output = moe_rows != CHUNK_ROWS  # the block output comes back as the zero-padded tile
         if moe_rows != CHUNK_ROWS:
             moe_input = _allocate_hidden_sharded_zeros(
                 layer.mlp.mesh_device,
@@ -1282,12 +1293,17 @@ def _forward_layer_verify(
         moe_input = mlp_input
     else:
         moe_rows = layer_verify.moe.rows
-        landed = ttnn.slice(
-            mlp_input, (0, 0, 0, 0), (1, 1, moe_rows, LOCAL_HIDDEN_SIZE), output_tensor=layer_verify.moe_input
-        )
-        if landed is not None and _tensor_key(landed) != _tensor_key(layer_verify.moe_input):
-            raise RuntimeError("verify MoE input slice did not land in its persistent buffer")
-        moe_input = layer_verify.moe_input
+        if mlp_input.layout == ttnn.TILE_LAYOUT and int(mlp_input.padded_shape[2]) == CHUNK_ROWS:
+            # the first ``moe_rows`` rows of the GR read's 32-row tile as a metadata view (the padded tile stays, its dead
+            # rows zero as the slice copy's were): no slice program; the MoE reads the live rows of the same tile pages
+            moe_input = ttnn.reshape(mlp_input, (1, 1, moe_rows, LOCAL_HIDDEN_SIZE), mlp_input.padded_shape)
+        else:
+            landed = ttnn.slice(
+                mlp_input, (0, 0, 0, 0), (1, 1, moe_rows, LOCAL_HIDDEN_SIZE), output_tensor=layer_verify.moe_input
+            )
+            if landed is not None and _tensor_key(landed) != _tensor_key(layer_verify.moe_input):
+                raise RuntimeError("verify MoE input slice did not land in its persistent buffer")
+            moe_input = layer_verify.moe_input
         moe_input.update_tensor_topology(mlp_input.tensor_topology())
     with layer.expert_streamer.layer(layer.layer_index, namespace=layer.namespace.value) as packed_experts:
         if not isinstance(packed_experts, tuple) or len(packed_experts) != 2:
@@ -1295,7 +1311,9 @@ def _forward_layer_verify(
         mlp_result = layer_verify.moe.forward(moe_input, packed_experts[0], packed_experts[1])
     _deallocate(mlp_input)
     moe_hidden = mlp_result.hidden_sharded
-    if layer_verify.moe_input is not None:
+    if layer_verify.moe_input is not None and not fused_program.is_pinned(
+        moe_hidden
+    ):  # pinned: already the padded tile
         moe_hidden = _pad_rows(moe_hidden, layer_verify.moe.rows, label="verify MoE output rows")
     if _shape(moe_hidden) != BLOCK_ROWS_SHAPE:
         raise RuntimeError(f"verify MoE output has shape {_shape(moe_hidden)}, expected {BLOCK_ROWS_SHAPE}")
@@ -2370,9 +2388,13 @@ def forward_draft_history(model: Qwen38TTNNTextModel, verify: Qwen38TTNNVerifySt
         raise RuntimeError("the text model is poisoned")
     alignment = verify.alignment
     try:
-        selectors = gdn_module.build_rows_selectors(verify.accepted, verify.rows_constants)
-        alignment.layer.attention.commit_verify(alignment.verify_state.attention, selectors, target=draft.qsa_state)
-        selectors.deallocate()
+        # the QSA raw-key history commit reads only the history select: the mask / one-hot comparisons of the full
+        # selector set (7 programs) are not built here
+        history_select = gdn_module.build_history_select(verify.accepted, verify.rows_constants)
+        alignment.layer.attention.commit_verify(
+            alignment.verify_state.attention, SimpleNamespace(history_select=history_select), target=draft.qsa_state
+        )
+        _deallocate(history_select)
     except BaseException as error:
         model._mark_poisoned("forward_draft_history", 0, error)
 
@@ -2446,6 +2468,7 @@ def forward_draft(
         next_token = _lane(verify_output.readback, READBACK_FIXED_LANES.index("next_token"))
         drafts = [_lane(verify_output.readback, READBACK_FIXED_LANES.index("first_draft"))]
         residual_row = alignment.residual  # the persistent row: never deallocated here
+        resolved_row = None
         stage("history")
         for row in range(verify.drafts - 1):
             position = state.position.scalar if row == 0 else ttnn.add(state.position.scalar, row, memory_config=dram)
@@ -2460,7 +2483,10 @@ def forward_draft(
                     draft.ring_select_stack,
                 )
             stage(f"row-{row}:inputs")
-            token_row = _token_row_from_lane(model, drafts[-1], draft.sentinel_rest)
+            if resolved_row is None:  # row 0: the verify readback's first draft lane
+                token_row = _token_row_from_lane(model, drafts[-1], draft.sentinel_rest)
+            else:  # the previous row's resolved token row as the greedy resolve made it (as the plain decode step feeds it)
+                token_row, resolved_row = resolved_row, None
             embedding = model.model_io.embedding.embed_device_token(token_row)
             _deallocate(token_row)
             mixed = alignment.input_mixer(embedding, residual_row)
@@ -2483,7 +2509,10 @@ def forward_draft(
             resolved = lm_head.resolve_greedy_on_device(candidates)  # FP32 TILE token row, column 0 = the id
             _deallocate(candidates.local_indices, candidates.local_values)
             resolved_lanes = ttnn.to_layout(resolved, ttnn.ROW_MAJOR_LAYOUT, memory_config=dram)
-            _deallocate(resolved)
+            if row + 1 < verify.drafts - 1:
+                resolved_row = resolved  # the next row embeds it: its lanes 1..31 hold 0, whose embedding rows are pad
+            else:
+                _deallocate(resolved)
             drafts.append(_lane(resolved_lanes, 0))
             _deallocate(resolved_lanes)
             if row:
@@ -2953,6 +2982,7 @@ class Qwen38TTNNMTPChain:
 
         if self.records:
             raise RuntimeError("the chain was already bootstrapped")
+        ple_request_proof(self.model, "at the request start", defer_after=True)
         self._require_room()
         segments: dict[str, int] = {}
         self._timed(segments, "host_inputs", lambda: write_verify_inputs(self.model, self.verify, tokens))
@@ -3194,6 +3224,7 @@ class Qwen38TTNNMTPChunkExtension:
             local_combine_output=chunk_state.local_combine_output,
         )
         allocated: list[Any] = []
+        allocated_states: list[Any] = []
         try:
             token_row = model.model_io.embedding.upload_token_rows(rows)
             allocated.append(token_row)
@@ -3202,8 +3233,13 @@ class Qwen38TTNNMTPChunkExtension:
             slab_token_rows: list[Any] = []
             slab_feature_rows: list[Any] = []
             slab_position_offsets: list[Any] = []
+            slab_layer_states: list[Any] = []
             if slab_rows is not None:
                 for index in range(slab_rows // LONG_CHUNK_ROWS):
+                    slice_attention = verify.alignment.layer.attention.allocate_chunk_state(LONG_CHUNK_ROWS)
+                    slice_state = replace(layer_chunk_state, attention=slice_attention)
+                    slab_layer_states.append(slice_state)
+                    allocated_states.append(slice_state)
                     slab_token_rows.append(model.model_io.embedding.upload_token_rows(LONG_CHUNK_ROWS))
                     allocated.append(slab_token_rows[-1])
                     slab_feature_rows.append(model._allocate_chunk_feature_rows(LONG_CHUNK_ROWS))
@@ -3221,6 +3257,8 @@ class Qwen38TTNNMTPChunkExtension:
                         allocated.append(offset)
         except BaseException:
             _deallocate(*allocated)
+            for state in allocated_states:
+                verify.alignment.layer.attention.release_chunk_state(state.attention)
             verify.alignment.layer.release_chunk_state(layer_chunk_state)
             raise
         return cls(
@@ -3234,6 +3272,7 @@ class Qwen38TTNNMTPChunkExtension:
             slab_feature_rows=tuple(slab_feature_rows),
             slab_position_offsets=tuple(slab_position_offsets),
             qsa_chunk_constants=chunk_state.qsa_chunk_constants if slab_rows is not None else None,
+            slab_layer_states=tuple(slab_layer_states),
         )
 
     def release(self) -> None:
@@ -3245,6 +3284,12 @@ class Qwen38TTNNMTPChunkExtension:
                 ("MTP slab token rows", lambda: _deallocate(*self.slab_token_rows)),
                 ("MTP slab feature rows", lambda: _deallocate(*(rows.tensor for rows in self.slab_feature_rows))),
                 ("MTP slab position offsets", lambda: _deallocate(*self.slab_position_offsets)),
+                (
+                    "MTP slab slice kept buffers",
+                    lambda: [
+                        self.alignment.layer.attention.release_chunk_state(s.attention) for s in self.slab_layer_states
+                    ],
+                ),
                 ("MTP layer chunk state", lambda: self.alignment.layer.release_chunk_state(self.layer_chunk_state)),
             ],
         )
@@ -3354,6 +3399,7 @@ class Qwen38TTNNMTPChunkExtension:
                 selectors=None,
                 token_row=self.slab_token_rows[index],
                 feature_rows=self.slab_feature_rows[index],
+                layer_chunk_state=self.slab_layer_states[index],
             )
             qsa_chunk.deallocate()
             rope_slice.deallocate()
@@ -3372,6 +3418,7 @@ class Qwen38TTNNMTPChunkExtension:
         selectors,
         token_row=None,
         feature_rows=None,
+        layer_chunk_state=None,
     ):
         """The MTP layer's rows at the chunk's positions: the token rows' embedding plus their vision feature rows,
         mixed with the chunk's layer-47 residual rows (not consumed), through the layer's chunk body.
@@ -3399,7 +3446,7 @@ class Qwen38TTNNMTPChunkExtension:
         out = self.alignment.layer.forward_chunk_generic(
             mixed,
             self.alignment.generic_state,
-            self.layer_chunk_state,
+            self.layer_chunk_state if layer_chunk_state is None else layer_chunk_state,
             prepared_ple_rows=None,
             rope_rows=rope_rows,
             qsa_chunk=qsa_chunk,
@@ -3541,11 +3588,9 @@ __all__ = [
     "capture_draft_history",
     "capture_verify",
     "capture_verify_head",
-    "capture_verify_sampled",
     "capture_verify_tail",
     "commit_verify_host",
     "decide_greedy",
-    "DEVICE_ACCEPT_ARITHMETIC",
     "DEFAULT_DRAFTS",
     "enter_verify_mode",
     "forward_commit",
@@ -3554,7 +3599,6 @@ __all__ = [
     "forward_mtp_step_row",
     "forward_verify",
     "forward_verify_head",
-    "forward_verify_sampled",
     "forward_verify_tail",
     "head_readback_width",
     "HEAD_READBACK_FIXED_LANES",
@@ -3566,8 +3610,6 @@ __all__ = [
     "Qwen38TTNNCommitQueue",
     "Qwen38TTNNDraftState",
     "Qwen38TTNNEarlyRowsReader",
-    "parse_accept_statistics",
-    "Qwen38TTNNAcceptStatistics",
     "Qwen38TTNNMTPChain",
     "Qwen38TTNNMTPChunkExtension",
     "Qwen38TTNNMTPPassRecord",
@@ -3584,8 +3626,6 @@ __all__ = [
     "Qwen38TTNNVerifySplit",
     "Qwen38TTNNVerifyState",
     "PASS_ROW_WIDTH",
-    "read_accept_statistics",
-    "read_candidate_rows",
     "read_pass_row",
     "read_verify_head",
     "read_verify_output",
@@ -3601,4 +3641,11 @@ __all__ = [
     "write_verify_decision",
     "write_verify_inputs",
     "write_verify_ple_rows",
+    "capture_verify_sampled",
+    "DEVICE_ACCEPT_ARITHMETIC",
+    "forward_verify_sampled",
+    "parse_accept_statistics",
+    "Qwen38TTNNAcceptStatistics",
+    "read_accept_statistics",
+    "read_candidate_rows",
 ]

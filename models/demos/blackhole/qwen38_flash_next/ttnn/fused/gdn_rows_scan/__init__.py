@@ -201,7 +201,7 @@ def run(projected, history, taps, constants, norm, recurrent, prefix, out, *, sp
     ]
     writer_cta = [rows, vbt, *fp.accessor_args(prefix), *fp.accessor_args(out)]
     writer_addrs = [prefix.buffer_address(), out.buffer_address()]
-    defines = [("INP_FLOAT32", "1")]
+    defines = [("INP_FLOAT32", "1"), *dims_defines()]
     cbs = [
         fp.cb_descriptor(index, dtype, fp.TILE_BYTES[dtype], pages, cores)
         for index, dtype, pages in cb_table(rows, vbt)
@@ -272,7 +272,9 @@ def run_pick(accepted, prefix, recurrent):
         fp.cb_descriptor(0, FP32, fp.TILE_BYTES[FP32], 1, cores),
         fp.cb_descriptor(1, FP32, fp.TILE_BYTES[FP32], HT, cores),
     ]
-    kernel = fp.reader_kernel(PICK, cores, cta, [(w.core, [*addrs, w.count, *pairs(w)]) for w in work])
+    kernel = fp.reader_kernel(
+        PICK, cores, cta, [(w.core, [*addrs, w.count, *pairs(w)]) for w in work], defines=dims_defines()
+    )
     meta = fp.program_meta(
         NAME,
         "commit_pick",
@@ -357,7 +359,7 @@ def run_lanes(projected, history, taps, constants, norm, recurrent, prefix, out,
     ]
     writer_cta = [rows, vbt, lanes, *fp.accessor_args(prefix), *fp.accessor_args(out)]
     writer_addrs = [prefix.buffer_address(), out.buffer_address()]
-    defines = [("INP_FLOAT32", "1")]
+    defines = [("INP_FLOAT32", "1"), *dims_defines()]
     cbs = [
         fp.cb_descriptor(index, dtype, fp.TILE_BYTES[dtype], pages, cores)
         for index, dtype, pages in cb_table(rows, vbt)
@@ -436,7 +438,9 @@ def run_pick_lanes(counts, prefix, recurrent, *, lanes: int, rows: int):
         fp.cb_descriptor(0, FP32, fp.TILE_BYTES[FP32], lanes, cores),
         fp.cb_descriptor(1, FP32, fp.TILE_BYTES[FP32], HT, cores),
     ]
-    kernel = fp.reader_kernel(PICK_LANES, cores, cta, [(w.core, [*addrs, w.count, *triples(w)]) for w in work])
+    kernel = fp.reader_kernel(
+        PICK_LANES, cores, cta, [(w.core, [*addrs, w.count, *triples(w)]) for w in work], defines=dims_defines()
+    )
     meta = fp.program_meta(
         NAME,
         "commit_pick_lanes",
@@ -540,6 +544,8 @@ class LaneBuffers:
         )
 
     def deallocate(self) -> None:
+        if self.is_view:
+            return  # the prefix alias belongs to the parent buffers; a deallocate on it frees the parent
         _release(self.prefix)
 
 
@@ -615,7 +621,8 @@ def rows_body_scan(gdn, full_hidden, rows_state, state, *, full_tile: bool = Fal
     )
     _release(projected)
     # the gated tile and the prefix states carry their placements from the launch (the program meta's outputs)
-    output = gdn._out_proj_tile(gated, full_hidden)  # consumes the gated tile
+    # the fused row reduce on the R live rows (bitwise the stock reduce-scatter; rows R..31 come back as exact zeros)
+    output = gdn._out_proj_tile(gated, full_hidden, live_rows=rows_state.constants.rows)  # consumes the gated tile
     _release(full_hidden)
     return gdn._rows_output_tile(output, rows_state, full_tile=full_tile), None
 
@@ -724,7 +731,8 @@ def rows_body_scan_lanes(gdn, full_hidden, rows_state, state):
         rows=buffers.rows,
     )
     _release(projected)
-    output = gdn._out_proj_tile(gated, full_hidden)  # consumes the gated tile
+    # the fused row reduce on the B * R live rows (a count the row reduce does not admit takes the stock reduce-scatter)
+    output = gdn._out_proj_tile(gated, full_hidden, live_rows=buffers.lanes * buffers.rows)  # consumes the gated tile
     _release(full_hidden)
     return output, None
 

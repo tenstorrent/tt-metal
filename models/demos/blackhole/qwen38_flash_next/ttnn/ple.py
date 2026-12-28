@@ -677,6 +677,11 @@ class Qwen38TTNNPLELaneRowsState:
         self.token_contexts = _validate_lane_contexts(self.token_contexts, lanes, label="PLE lane rows token contexts")
 
     def deallocate(self) -> None:
+        if self.lane_alias:
+            raise RuntimeError(
+                "a PLE lane rows width view aliases the parent's buffers (a deallocate frees the parent); "
+                "release the parent state"
+            )
         _deallocate(self.history, self.normalized)
 
 

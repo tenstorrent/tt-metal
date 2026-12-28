@@ -467,8 +467,8 @@ def test_verify_token_rows_pad_with_the_zero_embedding_token_and_readback_parses
 def test_moe_row_admission_and_flags_are_untouched(expect_error) -> None:
     assert moe_module.SUPPORTED_ROWS == (*range(1, 33), 128)
     assert moe_module.ROWS5_HARDWARE_PROVEN is True and moe_module.ROWS32_HARDWARE_PROVEN is True
-    # k = 5 runs the 6-row form (ROWS6_HARDWARE_PROVEN)
-    assert [mtp_v2.moe_rows_for(k + 1) for k in mtp_v2.SUPPORTED_DRAFTS] == [5, 5, 6]
+    # k = 3 runs the exact 4-row form (no pad row), k = 5 the 6-row form (ROWS6_HARDWARE_PROVEN)
+    assert [mtp_v2.moe_rows_for(k + 1) for k in mtp_v2.SUPPORTED_DRAFTS] == [4, 5, 6]
     assert mtp_v2.SUPPORTED_DRAFTS == (3, 4, 5) and mtp_v2.DEFAULT_DRAFTS == 4
     # The 32-row form holds every k up to 31; the QSA verify path caps a pass at VERIFY_MAX_ROWS = 6 rows, so k = 5 is
     # the largest draft count the verify runs.
@@ -477,8 +477,12 @@ def test_moe_row_admission_and_flags_are_untouched(expect_error) -> None:
     with expect_error(ValueError):  # allow-pytest.raises: the row bound is a contract
         mtp_v2.moe_rows_for(33)
     # An explicit override (the runner's argument) is admitted for the instance it constructs, nothing else.
-    assert [mtp_v2.resolve_moe_rows(k + 1, None) for k in mtp_v2.SUPPORTED_DRAFTS] == [5, 5, 6]
-    assert mtp_v2.resolve_moe_rows(6, 6) == 6 and mtp_v2.resolve_moe_rows(4, 5) == 5
+    assert [mtp_v2.resolve_moe_rows(k + 1, None) for k in mtp_v2.SUPPORTED_DRAFTS] == [4, 5, 6]
+    assert (
+        mtp_v2.resolve_moe_rows(6, 6) == 6
+        and mtp_v2.resolve_moe_rows(4, 5) == 5
+        and mtp_v2.resolve_moe_rows(4, None) == 4
+    )
     source = inspect.getsource(mtp_v2._allocate_layer_verify_state)
     assert "admitted_rows=SUPPORTED_ROWS if moe_rows in SUPPORTED_ROWS else (moe_rows,)," in source
     # The GDN state re-anchor is per layer state and reaches both commit sites as the commit_rows keyword.

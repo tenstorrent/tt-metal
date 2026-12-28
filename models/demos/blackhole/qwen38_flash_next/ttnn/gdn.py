@@ -1162,19 +1162,16 @@ class Qwen38TTNNRowsSelectors:
         _deallocate(self.committed_mask, *self.onehot_bf16, self.history_select, self.committed_mask_c)
 
 
-def build_rows_selectors(accepted, constants: Qwen38TTNNGDNRowsConstants) -> Qwen38TTNNRowsSelectors:
-    """Derive the commit selects from the device accept count (fp32 ``[1,1,1,1]``, replicated).
-
-    A few tiny ops per pass, not per layer: the mask, the one-hot row, the history select as
-    ``onehot_row @ history_select_stack`` (exact: one row of the stack) and the PLE's one-hot scalars. Comparisons on
-    fp32 integers are exact.
-    """
+def build_history_select(accepted, constants: Qwen38TTNNGDNRowsConstants):
+    """The history select of :func:`build_rows_selectors` alone (``onehot_row @ history_select_stack``, relaid to
+    ``[1, 1, CHUNK_SIZE, CONV_WINDOW_TILE_ROWS]``), for a caller that reads no other selector (the MTP draft's history
+    derivation: the QSA raw-key history commit): the same three programs on the same operands, none of the mask or
+    one-hot comparisons."""
 
     _require_shape(accepted, (1, 1, 1, 1), label="accept count")
     if accepted.dtype != ttnn.float32:
         raise RuntimeError(f"accept count must be FP32, got {accepted.dtype}")
     dram = ttnn.DRAM_MEMORY_CONFIG
-    committed_mask = ttnn.le(constants.arange, accepted, memory_config=dram)
     onehot_row = ttnn.eq(constants.arange_row, accepted, dtype=ttnn.bfloat16, memory_config=dram)
     _require_shape(onehot_row, (1, 1, 1, CHUNK_SIZE), label="rows one-hot row")
     select_flat = ttnn.matmul(
@@ -1188,6 +1185,23 @@ def build_rows_selectors(accepted, constants: Qwen38TTNNGDNRowsConstants) -> Qwe
     # The last dim changes, so this is a real relayout into a new buffer, not a view of select_flat.
     history_select = ttnn.reshape(select_flat, (1, 1, CHUNK_SIZE, CONV_WINDOW_TILE_ROWS))
     _deallocate(select_flat)
+    return history_select
+
+
+def build_rows_selectors(accepted, constants: Qwen38TTNNGDNRowsConstants) -> Qwen38TTNNRowsSelectors:
+    """Derive the commit selects from the device accept count (fp32 ``[1,1,1,1]``, replicated).
+
+    A few tiny ops per pass, not per layer: the mask, the one-hot row, the history select as
+    ``onehot_row @ history_select_stack`` (exact: one row of the stack) and the PLE's one-hot scalars. Comparisons on
+    fp32 integers are exact.
+    """
+
+    _require_shape(accepted, (1, 1, 1, 1), label="accept count")
+    if accepted.dtype != ttnn.float32:
+        raise RuntimeError(f"accept count must be FP32, got {accepted.dtype}")
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    committed_mask = ttnn.le(constants.arange, accepted, memory_config=dram)
+    history_select = build_history_select(accepted, constants)
     onehot_bf16 = tuple(
         ttnn.eq(accepted, float(index), dtype=ttnn.bfloat16, memory_config=dram) for index in range(constants.rows)
     )
@@ -1644,6 +1658,11 @@ class Qwen38TTNNGDNLaneRowsState:
             self.mesh_contract.validate_tensor(tensor, placement=TensorPlacement.HEAD_SHARDED, shard_dim=shard_dim)
 
     def deallocate(self) -> None:
+        if self.lane_alias:
+            raise RuntimeError(
+                "a GDN lane rows width view aliases the parent's buffers (a deallocate frees the parent); "
+                "release the parent state"
+            )
         _deallocate(self.history, self.qkv, self.qkv_lanes, self.q, self.k, self.v, self.beta, self.g)
         if self.scan_buffers is not None:
             self.scan_buffers.deallocate()
@@ -1704,6 +1723,34 @@ class Qwen38TTNNRowsSelectorsLanes:
             *self.onehot_bf16,
             self.committed_counts,
         )
+
+
+def build_history_select_lanes(accepted_lanes, active_lanes, constants: Qwen38TTNNGDNLaneRowsConstants):
+    """The per-lane history select of :func:`build_rows_selectors_lanes` alone, for a caller that reads no other
+    selector (the lane draft's history derivation: the QSA raw-key history commit): the same programs on the same
+    operands, none of the mask / keep / one-hot ones.  Returns ``(history_select, committed)``; the caller
+    deallocates both."""
+
+    lanes = constants.lanes
+    for name, tensor in (("accept counts", accepted_lanes), ("active mask", active_lanes)):
+        _require_shape(tensor, (1, lanes, 1, 1), label=f"lane {name}")
+        if tensor.dtype != ttnn.float32:
+            raise RuntimeError(f"lane {name} must be FP32, got {tensor.dtype}")
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    plus_one = ttnn.add(accepted_lanes, 1.0, memory_config=dram)
+    committed = ttnn.multiply(plus_one, active_lanes, memory_config=dram)
+    onehot_row = ttnn.eq(constants.arange_row, committed, dtype=ttnn.bfloat16, memory_config=dram)
+    _require_shape(onehot_row, (1, lanes, 1, CHUNK_SIZE), label="lane committed one-hot row")
+    select_flat = ttnn.matmul(
+        onehot_row,
+        constants.history_select_stack,
+        memory_config=dram,
+        compute_kernel_config=constants.select_compute_config,
+    )
+    _require_shape(select_flat, (1, lanes, 1, CHUNK_SIZE * CONV_WINDOW_TILE_ROWS), label="lane history select row")
+    history_select = ttnn.reshape(select_flat, (1, lanes, CHUNK_SIZE, CONV_WINDOW_TILE_ROWS))
+    _deallocate(plus_one, onehot_row, select_flat)
+    return history_select, committed
 
 
 def build_rows_selectors_lanes(
@@ -2684,12 +2731,15 @@ class Qwen38TTNNGDN:
 
         tile_rows = rows_state.constants.tile_rows
         if tile_rows == CHUNK_SIZE:
-            projected_ws = ttnn.linear(
+            # the verify rows (2..8 live rows of the single-user tile) take the streamed decode linear (mm_stream_rows,
+            # bitwise per row; rows past R are the pinned zeros), the lanes' tile and 9..32 rows the stock op
+            projected_ws = fused_mm_stream.linear(
                 full_hidden,
                 self.weights.qkvzab,
                 memory_config=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG,
                 program_config=self.in_proj_program_config,
                 compute_kernel_config=self.projection_compute_config,
+                live_rows=None if isinstance(rows_state, Qwen38TTNNGDNLaneRowsState) else rows_state.constants.rows,
             )
             projected = ttnn.to_memory_config(projected_ws, ttnn.L1_MEMORY_CONFIG)
             _deallocate(projected_ws)
@@ -3154,12 +3204,15 @@ class Qwen38TTNNGDN:
         in-place pad whose result is a view of the reduce output: never deallocate the reduce output, only the result).
         Otherwise the 32-row reduce-scatter (rows past R: exact zeros of the zero q rows)."""
 
-        partial_ws = ttnn.linear(
-            gated_tile,
-            self.weights.out,
-            memory_config=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG,
-            program_config=self.out_proj_program_config,
-            compute_kernel_config=self.projection_compute_config,
+        partial_ws = (
+            fused_mm_stream.linear(  # live_rows 2..8: the streamed decode linear (mm_stream_rows), else the stock op
+                gated_tile,
+                self.weights.out,
+                memory_config=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG,
+                program_config=self.out_proj_program_config,
+                compute_kernel_config=self.projection_compute_config,
+                live_rows=live_rows,
+            )
         )
         _deallocate(gated_tile)
         self.mesh_contract.mark_local_partial(
@@ -3168,28 +3221,35 @@ class Qwen38TTNNGDN:
             expected_shape=(1, 1, CHUNK_SIZE, HIDDEN_SIZE),
         )
         if live_rows is not None and live_rows < CHUNK_SIZE and fused.row_reduce.admits_rows(partial_ws, live_rows):
-            # a metadata view cannot drop rows (reshape keeps the volume): the first R rows are one slice copy
-            live = ttnn.slice(
-                partial_ws, (0, 0, 0, 0), (1, 1, live_rows, HIDDEN_SIZE), memory_config=ttnn.DRAM_MEMORY_CONFIG
+            # the first R rows as a metadata view of the partial's tile (logical R rows over the same 32-row padded tile
+            # pages; ``row_reduce`` reads only the live rows): no slice program
+            live = ttnn.reshape(partial_ws, (1, 1, live_rows, HIDDEN_SIZE), partial_ws.padded_shape)
+            # the shared zero-padded output tile: the program writes only the R live rows, rows R..31 stay exact zeros
+            # (no pad program); where it cannot be had (first asked inside a capture) the reduce allocates and the pad runs
+            pinned = fused.row_reduce.pinned_output(live)
+            reduced = fused.row_reduce.row_reduce(
+                live, cluster_axis=TP_AXIS, memory_config=ttnn.DRAM_MEMORY_CONFIG, out=pinned
             )
-            reduced = fused.row_reduce.row_reduce(live, cluster_axis=TP_AXIS, memory_config=ttnn.DRAM_MEMORY_CONFIG)
             aliased = same_buffer(live, partial_ws)
             _deallocate(partial_ws)
             if not aliased:
                 _deallocate(live)
-            self.mesh_contract.mark_collective_shard(
-                reduced,
-                replicated_reference=full_hidden,
-                shard_dim=3,
-                expected_local_shape=(1, 1, live_rows, HIDDEN_SIZE_PER_DEVICE),
-            )
-            output = ttnn.pad(
-                reduced,
-                [(0, 0), (0, 0), (0, CHUNK_SIZE - live_rows), (0, 0)],
-                0.0,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            )
-            output.update_tensor_topology(reduced.tensor_topology())
+            if pinned is not None:
+                output = reduced
+            else:
+                self.mesh_contract.mark_collective_shard(
+                    reduced,
+                    replicated_reference=full_hidden,
+                    shard_dim=3,
+                    expected_local_shape=(1, 1, live_rows, HIDDEN_SIZE_PER_DEVICE),
+                )
+                output = ttnn.pad(
+                    reduced,
+                    [(0, 0), (0, 0), (0, CHUNK_SIZE - live_rows), (0, 0)],
+                    0.0,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
+                output.update_tensor_topology(reduced.tensor_topology())
         else:
             output = ttnn.reduce_scatter(
                 partial_ws,
@@ -3727,7 +3787,9 @@ class Qwen38TTNNGDN:
         """
 
         rows = self._validate_lane_rows_state(rows_state, state)
-        full_hidden = self._all_gather_rows(hidden_rows, rows)
+        # The lanes' real rows are B * R of the tile (every lane's block), not the per-lane R: with R the live-row
+        # gather of the verify rows body would move lane 0's rows only and zero the other lanes' rows.
+        full_hidden = self._all_gather_rows(hidden_rows, rows_state.lanes * rows)
         # The body between the gather and the result, dispatched as ``forward_rows`` dispatches it: the verify-rows
         # fold's lanes form on a lane rows state that carries its buffers, else the lanes chain
         # (``_rows_body_lanes_chain``); QWEN38_FUSED_OFF=gdn_rows_scan restores the chain for both streams.
