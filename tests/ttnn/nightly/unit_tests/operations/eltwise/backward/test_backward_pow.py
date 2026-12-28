@@ -276,7 +276,8 @@ def test_bw_pow_small_exp(input_shapes, torch_dtype, ttnn_dtype, exponent, devic
     # The gradient at x = 0 is inf
     assert torch.equal(actual[base == 0], golden_tensor[0][base == 0])
 
-    # FP32 checks the negative base (outputs NaN).
+    # The negative base is checked for fp32 only (NaN output). In bf16, torch rounds exponent - 1 to exactly -1
+    # and returns a finite gradient at x < 0, so ttnn and the golden function disagree there.
     if ttnn_dtype == ttnn.float32:
         assert torch.isnan(actual[base < 0]).all(), "the gradient at x < 0 must be NaN"
 
