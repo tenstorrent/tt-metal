@@ -57,7 +57,7 @@ class IndexerKeyFold:
     query_map: torch.Tensor
 
     def __post_init__(self) -> None:
-        """Refuses a fold of another width, with values that are not finite, or that the rotation or the 1 would break."""
+        """Refuses a fold of another width, with values that are not finite, or that breaks the rotation or the 1."""
         square = (INDEX_KEY_DIM, INDEX_KEY_DIM)
         shapes = {"order": (INDEX_KEY_DIM,), "offset": (INDEX_KEY_DIM,), "key_matrix": square, "query_map": square}
         for name, shape in shapes.items():

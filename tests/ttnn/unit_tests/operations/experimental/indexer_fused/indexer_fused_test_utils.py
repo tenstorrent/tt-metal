@@ -655,8 +655,8 @@ def check_cache(after, before, writes, *, slot, layer, fp32_dest_acc_en, extras,
 
     after / before: {(r, c): (NUM_USERS*NUM_LAYERS, 1, rows, D)} read back after and before the call. Rows the chunk
     writes (writes[(r, c)], cache batch slot * NUM_LAYERS + layer) are graded against the reference keys, to which they
-    must be equal if `exact`; every other element on the device — other slots and layers, positions before kv_actual_global, the pad tail past
-    ceil32(valid_global) — must be bit-identical to what it held before the call."""
+    must be equal if `exact`; every other element on the device — other slots and layers, positions before
+    kv_actual_global, the pad tail past ceil32(valid_global) — must be bit-identical to what it held before the call."""
     b = slot * NUM_LAYERS + layer
     worst = _Worst(_tolerance_for(ttnn.bfloat8_b, fp32_dest_acc_en), extras)
     for dev, cur in after.items():
