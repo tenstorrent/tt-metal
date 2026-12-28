@@ -2337,8 +2337,8 @@ def test_validate_rollout_batch_rejects_bad_loss_mask(expect_error, loss_mask):
 @pytest.mark.parametrize(
     "advantages, message",
     [
-        (np.zeros(3, np.float32), "advantages must be a float32 array of shape [2]"),
-        (np.zeros(2, np.float64), "advantages must be a float32 array of shape [2]"),
+        (np.zeros(3, np.float32), r"advantages must be a float32 array of shape \[2\]"),
+        (np.zeros(2, np.float64), r"advantages must be a float32 array of shape \[2\]"),
         (np.array([0.0, np.nan], np.float32), "advantages must be finite"),
     ],
 )
