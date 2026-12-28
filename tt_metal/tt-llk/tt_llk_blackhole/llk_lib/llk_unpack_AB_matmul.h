@@ -143,6 +143,10 @@ inline bool matmul_stream_uses_cfgshiftmask(const bool partial_face)
     }
 }
 
+// True while the last matmul init streams in1 (SrcA) with CFGSHIFTMASK, so Scratch::val holds the SrcA step. Without
+// reuse_a, Scratch::val may hold the SrcB step instead.
+inline bool matmul_scratch_holds_srca_step = false;
+
 } // namespace hal_lib
 
 /**
@@ -151,16 +155,23 @@ inline bool matmul_stream_uses_cfgshiftmask(const bool partial_face)
  * tile_size is in unpacker L1 address units (16-byte words), not bytes. Only the
  * column-streaming path (ct_dim >= rt_dim, no in1 kernel broadcast) uses this step.
  * A stride of one restores the normal contiguous-tile step.
+ * Call after @ref _llk_unpack_AB_matmul_init_, which selects where the step is read from.
  */
 inline void _llk_unpack_AB_matmul_set_in1_column_stride_(const std::uint32_t tile_size, const std::uint32_t stride_tiles)
 {
     LLK_ASSERT(tile_size > 0 && tile_size <= 0xffff, "Matmul tile size must fit the SrcA address-step register");
     LLK_ASSERT(stride_tiles > 0 && stride_tiles <= 0xffff / tile_size, "Matmul column stride must fit the SrcA address-step register");
     hal::scalar::set_low(hal::gpr<p_gpr_unpack::TILE_SIZE_A>(), LOWER_HALFWORD(tile_size * stride_tiles));
-    hal::sync::wait::stall<hal::sync::StallTarget::Config, hal::sync::StallCondition::ScalarIdle>();
-    hal::cfg::
-        write<hal::cfg::Access::TensixCfgUnit, hal::cfg::Scratch::val, hal::cfg::Sec::S0, hal::cfg::GprTransferSize::Bits32, hal::cfg::WrcfgCompletion::Wait>(
-            hal::gpr<p_gpr_unpack::TILE_SIZE_A>());
+    if (hal_lib::matmul_scratch_holds_srca_step)
+    {
+        hal::sync::wait::stall<hal::sync::StallTarget::Config, hal::sync::StallCondition::ScalarIdle>();
+        hal::cfg::write<
+            hal::cfg::Access::TensixCfgUnit,
+            hal::cfg::Scratch::val,
+            hal::cfg::Sec::S0,
+            hal::cfg::GprTransferSize::Bits32,
+            hal::cfg::WrcfgCompletion::Wait>(hal::gpr<p_gpr_unpack::TILE_SIZE_A>());
+    }
 }
 
 /**
@@ -210,6 +221,7 @@ inline void _llk_unpack_AB_matmul_mop_config_impl_(
         constexpr std::uint32_t min_ct_cfgshiftmask = (Dst == DstSync::SyncFull) ? 2 : 3;
         const bool use_cfgshiftmask =
             (kernel_broadcast_b != 1) && (ct_dim >= min_ct_cfgshiftmask) && hal_lib::matmul_stream_uses_cfgshiftmask<Dst, true>(unpA_partial_face);
+        hal_lib::matmul_scratch_holds_srca_step = use_cfgshiftmask;
         if (!use_cfgshiftmask)
         {
             const std::uint32_t replay_buf_prog_len = (kernel_broadcast_b == 1) ? (unpA_partial_face ? 8 : 2) : (unpA_partial_face ? 18 : 12);
@@ -275,6 +287,7 @@ inline void _llk_unpack_AB_matmul_mop_config_impl_(
     else
     {
         static_assert(kernel_broadcast_a <= 1, "kernel_broadcast>1 on matmul input 0 is not supported with reuse enabled");
+        hal_lib::matmul_scratch_holds_srca_step = false;
         if (set_kt_dim)
         {
             // KT_DIM is only read on !reuse_a; skip the SETDMAREG completely on reuse_a.
