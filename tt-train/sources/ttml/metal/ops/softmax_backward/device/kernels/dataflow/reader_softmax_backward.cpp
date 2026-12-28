@@ -9,9 +9,9 @@
 
 void kernel_main() {
     // Compile time args
-    constexpr uint32_t src0_cb_id = get_compile_time_arg_val(0);  // softmax_output
-    constexpr uint32_t src1_cb_id = get_compile_time_arg_val(1);  // upstream_grad
-    constexpr uint32_t ones_cb_id = get_compile_time_arg_val(2);  // ones vector for matmul reduction
+    constexpr uint32_t src0_cb_id = get_compile_time_arg_val(0);    // softmax_output
+    constexpr uint32_t src1_cb_id = get_compile_time_arg_val(1);    // upstream_grad
+    constexpr uint32_t reduce_cb_id = get_compile_time_arg_val(2);  // -1 column for the matmul reduction, FP32
     constexpr uint32_t num_tiles_per_row = get_compile_time_arg_val(3);
     constexpr uint32_t tiles_per_block = get_compile_time_arg_val(4);  // block size - must match compute/writer kernels
     constexpr uint32_t mask_w = get_compile_time_arg_val(5);           // padding mask width (0 if no padding)
@@ -35,8 +35,10 @@ void kernel_main() {
     const auto softmax_output_accessor = TensorAccessor(softmax_output_args, softmax_output_addr);
     const auto upstream_grad_accessor = TensorAccessor(upstream_grad_args, upstream_grad_addr);
 
-    // Column of ones for matmul row reduction; format matches ones_cb (BF16 or FP32).
-    generate_matmul_row_reduce_tile(ones_cb_id);
+    // -1 in column 0: the compute kernel's matmul against it gives -sum(y * grad) per row.
+    cb_reserve_back(reduce_cb_id, onetile);
+    fill_matmul_row_reduce_tile<uint32_t, FP32_NEG_ONE_BITS>(reduce_cb_id);
+    cb_push_back(reduce_cb_id, onetile);
 
     // When full row fits in L1 (num_tiles_per_row == tiles_per_block), read once; else stream and read twice
     constexpr bool full_row_in_l1 = (num_tiles_per_row == tiles_per_block);

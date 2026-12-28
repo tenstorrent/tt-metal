@@ -382,7 +382,6 @@ TEST_P(SoftmaxBackwardOpTypedTest, SoftmaxBackward_CacheHit_FreshTensors_UnevenR
     if (num_rows % 3U == 0U) {
         ++num_rows;
     }
-    // grad in [-1, 1] keeps the bf16 rounding of sum(y * grad) inside the tolerance on every one of these rows.
     const SoftmaxBackwardCase test_case{
         .name = "cache_hit_uneven_row_chunks",
         .n = 1,
@@ -392,8 +391,8 @@ TEST_P(SoftmaxBackwardOpTypedTest, SoftmaxBackward_CacheHit_FreshTensors_UnevenR
         .dim = 3,
         .atol = 2e-2F,
         .rtol = 2e-2F,
-        .grad_min = -1.0F,
-        .grad_max = 1.0F,
+        .grad_min = -10.0F,
+        .grad_max = 10.0F,
     };
     run_softmax_backward_cache_hit_case(test_case, GetParam(), s_device);
 }
@@ -402,7 +401,6 @@ TEST_P(SoftmaxBackwardOpTypedTest, SoftmaxBackward_CacheHit_FreshTensors_UnevenR
 // same values as DRAM-interleaved inputs then need a program of their own: the memory config sets the kernels'
 // TensorAccessor args.
 TEST_P(SoftmaxBackwardOpTypedTest, SoftmaxBackward_CacheHit_FreshTensors_HeightSharded) {
-    // grad in [-1, 1] for the same bf16 margin as the uneven-row-chunks case.
     constexpr SoftmaxBackwardCase test_case{
         .name = "cache_hit_height_sharded_l1",
         .n = 1,
@@ -412,8 +410,8 @@ TEST_P(SoftmaxBackwardOpTypedTest, SoftmaxBackward_CacheHit_FreshTensors_HeightS
         .dim = 3,
         .atol = 2e-2F,
         .rtol = 2e-2F,
-        .grad_min = -1.0F,
-        .grad_max = 1.0F,
+        .grad_min = -10.0F,
+        .grad_max = 10.0F,
     };
     run_softmax_backward_cache_hit_case(
         test_case,
@@ -545,8 +543,8 @@ TEST_P(SoftmaxBackwardOpTypedTest, NIGHTLY_SoftmaxBackward_llama8b) {
 
 // The kernel reduces the last dim; every other dim runs on it between two transposes. Cases from moreh's softmax
 // backward tests, with 2D and 3D shapes padded to 4D. Rows shorter than a tile take grad in [-1, 1]: their softmax
-// values are large, so the kernel's rounding of sum(y * grad) reaches the result almost undamped. One such case keeps
-// moreh's [-10, 10] in SoftmaxBackward_ShortRowsLargeGrads.
+// values are large, so with grads in [-10, 10] FLOAT32 inputs, which the FPU reads as TF32, come out up to 0.03 off.
+// SoftmaxBackward_ShortRowsLargeGrads keeps moreh's [-10, 10] on one such case.
 TEST_P(SoftmaxBackwardOpTypedTest, SoftmaxBackward_AnyDim) {
     constexpr std::array<SoftmaxBackwardCase, 11> cases = {{
         {"single_tile_dim_h", 1, 1, 32, 32, 2, 2e-2F, 2e-2F, -10.0F, 10.0F},
@@ -583,11 +581,10 @@ TEST_P(SoftmaxBackwardOpTypedTest, NIGHTLY_SoftmaxBackward_AnyDim) {
     }
 }
 
-// Moreh's unaligned_dim_h case with its grads in [-10, 10]. For BFLOAT16 inputs the kernel rounds the column partials,
-// sum(y * grad) and grad - sum to BFLOAT16: 0.052 off here, where moreh's softmax backward is 0.018 off
-// (tt-metal#70847).
+// Moreh's unaligned_dim_h case with its grads in [-10, 10] and moreh's tolerance. In rows this short any rounding of
+// sum(y * grad) reaches the result almost undamped: rounded to BFLOAT16, it puts this case 0.052 off.
 TEST_P(SoftmaxBackwardOpTypedTest, SoftmaxBackward_ShortRowsLargeGrads) {
-    constexpr SoftmaxBackwardCase test_case{"unaligned_dim_h", 1, 1, 15, 10, 2, 6e-2F, 2e-2F, -10.0F, 10.0F};
+    constexpr SoftmaxBackwardCase test_case{"unaligned_dim_h", 1, 1, 15, 10, 2, 2e-2F, 2e-2F, -10.0F, 10.0F};
     run_softmax_backward_case(test_case, GetParam(), s_device);
 }
 

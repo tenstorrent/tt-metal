@@ -6,9 +6,7 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <map>
 #include <optional>
-#include <string>
 #include <tt-logger/tt-logger.hpp>
 #include <tt-metalium/data_formats/data_format.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
@@ -27,12 +25,12 @@ using namespace tt::tt_metal;
 
 namespace {
 
-constexpr uint32_t src0_cb_index = tt::CBIndex::c_0;         // softmax_output
-constexpr uint32_t src1_cb_index = tt::CBIndex::c_1;         // upstream_grad
-constexpr uint32_t ones_cb_index = tt::CBIndex::c_2;         // ones vector for matmul reduction
-constexpr uint32_t out_cb_index = tt::CBIndex::c_7;          // output
-constexpr uint32_t sum_reduce_cb_index = tt::CBIndex::c_14;  // sum(y * grad)
-constexpr uint32_t partial_cb_index = tt::CBIndex::c_15;     // 32 column partials before final reduction
+constexpr uint32_t src0_cb_index = tt::CBIndex::c_0;      // softmax_output
+constexpr uint32_t src1_cb_index = tt::CBIndex::c_1;      // upstream_grad
+constexpr uint32_t reduce_cb_index = tt::CBIndex::c_2;    // -1 in column 0, for the matmul row reduction
+constexpr uint32_t out_cb_index = tt::CBIndex::c_7;       // output
+constexpr uint32_t neg_sum_cb_index = tt::CBIndex::c_14;  // -sum(y * grad)
+constexpr uint32_t partial_cb_index = tt::CBIndex::c_15;  // 32 column partials before final reduction
 
 constexpr const char* const kReaderPath =
     "tt-train/sources/ttml/metal/ops/softmax_backward/device/kernels/dataflow/reader_softmax_backward.cpp";
@@ -114,16 +112,25 @@ struct KernelMode {
     uint32_t tiles_per_block;
 };
 
-static constexpr uint32_t memory_estimator(uint32_t width_tiles, uint32_t tile_size) {
-    return (width_tiles * tile_size) * 3U + (1U * tile_size) * 3U;  // src0, src1, out; sum_reduce, ones, partial
+// src0, src1 and out hold a block each; partial, neg_sum and the reduce tile one intermediate tile each.
+static constexpr uint32_t memory_estimator(
+    uint32_t block_tiles, uint32_t input_tile_size, uint32_t output_tile_size, uint32_t intermed_tile_size) {
+    return block_tiles * (2U * input_tile_size + output_tile_size) + 3U * intermed_tile_size;
 }
 
-static KernelMode get_kernel_mode(uint32_t width_tiles, uint32_t tile_size, const tt::tt_metal::IDevice* device) {
+static KernelMode get_kernel_mode(
+    uint32_t width_tiles,
+    uint32_t input_tile_size,
+    uint32_t output_tile_size,
+    uint32_t intermed_tile_size,
+    const tt::tt_metal::IDevice* device) {
     const uint32_t available_L1_in_bytes =
         device->l1_size_per_core() - device->allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1);
-    const uint32_t full_row_memory_needed = memory_estimator(width_tiles, tile_size);
+    const uint32_t full_row_memory_needed =
+        memory_estimator(width_tiles, input_tile_size, output_tile_size, intermed_tile_size);
     const uint32_t tiles_per_block = (full_row_memory_needed < available_L1_in_bytes) ? width_tiles : 4U;
-    const uint32_t new_estimation_memory_needed = memory_estimator(tiles_per_block, tile_size);
+    const uint32_t new_estimation_memory_needed =
+        memory_estimator(tiles_per_block, input_tile_size, output_tile_size, intermed_tile_size);
     // Double buffering when total L1 with 2x fits: for streaming (small blocks) and for short rows (e.g. 6000x5).
     // Long full rows (e.g. 127 tiles) get 1x so we stay under L1.
     const uint32_t buffering_multiplier = (new_estimation_memory_needed * 2U <= available_L1_in_bytes) ? 2U : 1U;
@@ -150,7 +157,7 @@ static void get_tensor_properties(
     // Tile counts must come from the padded shape: physical_volume includes tile padding,
     // so dividing it by logical H/W overcounts rows and the kernels index past both input
     // tensors and the output buffer. Padded-H tile-rows are processed like any other row;
-    // every compute step is per-lane (elementwise mul, matmul-with-ones reduction, COL
+    // every compute step is per-lane (elementwise mul, matmul row reduction, COL
     // broadcast), so padding lanes never contaminate valid lanes.
     const auto& padded_shape = softmax_output.padded_shape();
     const uint32_t padded_height = padded_shape[-2];
@@ -166,8 +173,9 @@ static void get_tensor_properties(
     num_rows = num_outer_dims * height_tiles;
     input_data_format = datatype_to_dataformat_converter(softmax_output.dtype());
     output_data_format = datatype_to_dataformat_converter(tensor_return_value.dtype());
-    // y*grad and reduction tiles use the same format as activations (BFLOAT16 or FLOAT32 today).
-    intermed_data_format = input_data_format;
+    // The column partials, -sum and the reduce tile are FP32 for BFLOAT16 inputs too: on short rows any rounding of
+    // sum(y * grad) reaches the result almost undamped.
+    intermed_data_format = tt::DataFormat::Float32;
     input_tile_size = tile_size(input_data_format);
     output_tile_size = tile_size(output_data_format);
     intermed_tile_size = tile_size(intermed_data_format);
@@ -200,7 +208,7 @@ tt::tt_metal::ProgramDescriptor SoftmaxBackwardFactory::create_descriptor(
         tensor_return_value);
 
     const auto [buffering_multiplier, required_memory_bytes, tiles_per_block] =
-        get_kernel_mode(width_tiles, intermed_tile_size, device);
+        get_kernel_mode(width_tiles, input_tile_size, output_tile_size, intermed_tile_size, device);
 
     log_debug(
         tt::LogOp,
@@ -226,16 +234,16 @@ tt::tt_metal::ProgramDescriptor SoftmaxBackwardFactory::create_descriptor(
         make_cb_descriptor(worker_cores, src0_cb_index, input_data_format, input_tile_size, block_cb_num_tiles));
     desc.cbs.push_back(
         make_cb_descriptor(worker_cores, src1_cb_index, input_data_format, input_tile_size, block_cb_num_tiles));
-    desc.cbs.push_back(make_cb_descriptor(worker_cores, ones_cb_index, intermed_data_format, intermed_tile_size, 1U));
+    desc.cbs.push_back(make_cb_descriptor(worker_cores, reduce_cb_index, intermed_data_format, intermed_tile_size, 1U));
     desc.cbs.push_back(
         make_cb_descriptor(worker_cores, out_cb_index, output_data_format, output_tile_size, block_cb_num_tiles));
     desc.cbs.push_back(
-        make_cb_descriptor(worker_cores, sum_reduce_cb_index, intermed_data_format, intermed_tile_size, 1U));
+        make_cb_descriptor(worker_cores, neg_sum_cb_index, intermed_data_format, intermed_tile_size, 1U));
     desc.cbs.push_back(
         make_cb_descriptor(worker_cores, partial_cb_index, intermed_data_format, intermed_tile_size, 1U));
 
     std::vector<uint32_t> reader_compile_time_args = {
-        src0_cb_index, src1_cb_index, ones_cb_index, width_tiles, tiles_per_block, mask_w};
+        src0_cb_index, src1_cb_index, reduce_cb_index, width_tiles, tiles_per_block, mask_w};
     TensorAccessorArgs(softmax_output.mesh_tensor()).append_to(reader_compile_time_args);
     TensorAccessorArgs(upstream_grad.mesh_tensor()).append_to(reader_compile_time_args);
 
@@ -246,14 +254,11 @@ tt::tt_metal::ProgramDescriptor SoftmaxBackwardFactory::create_descriptor(
         src0_cb_index,
         src1_cb_index,
         out_cb_index,
-        sum_reduce_cb_index,
-        ones_cb_index,
+        neg_sum_cb_index,
+        reduce_cb_index,
         partial_cb_index,
         width_tiles,
         tiles_per_block};
-
-    std::map<std::string, std::string> compute_defines = {
-        {"BROADCAST_TYPE", "BroadcastType::COL"}, {"FP32_DEST_ACC_EN", "1"}};
 
     KernelDescriptor reader =
         make_reader_kernel_descriptor(worker_cores, reader_compile_time_args, /*defines=*/{}, kReaderPath);
@@ -261,7 +266,7 @@ tt::tt_metal::ProgramDescriptor SoftmaxBackwardFactory::create_descriptor(
         make_writer_kernel_descriptor(worker_cores, writer_compile_time_args, /*defines=*/{}, kWriterPath);
     // Precise math: fp32 dest accumulation, HiFi4, no approximation.
     KernelDescriptor compute = make_compute_kernel_descriptor(
-        worker_cores, compute_compile_time_args, compute_defines, kComputePath, /*fp32_dest_acc_en=*/true);
+        worker_cores, compute_compile_time_args, /*defines=*/{}, kComputePath, /*fp32_dest_acc_en=*/true);
 
     // Buffer addresses travel in common runtime args (slots named at the top of the file); override_runtime_arguments()
     // rewrites them on every cache hit. start_row/num_rows follow from the hashed tensor specs and sub_core_grids.
