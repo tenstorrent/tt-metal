@@ -170,7 +170,9 @@ class TokenSampler:
             uniform = (int(high[r]) << 32) | int(low[r])
             want = oracle.draw(bits[r].astype(np.uint16), table, [b[:, r] for b in blocks], uniform)
             if want is None or want.token != int(self.pairs[r, 0, 0]):
-                raise FloatingPointError(f"Row {r} drew token {int(self.pairs[r, 0, 0])}, the integer distribution {want}")
+                raise FloatingPointError(
+                    f"Row {r} drew token {int(self.pairs[r, 0, 0])}, the integer distribution {want}"
+                )
             score = max(score, abs(want.nll_q22 - int(self.pairs[r, 0, 1])) / (1 << FRACTION))
             error = abs(want.exact_nll + float(reference[r, want.token]))
             if error > want.softmax_tolerance:

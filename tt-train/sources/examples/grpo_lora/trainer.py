@@ -202,7 +202,9 @@ class GRPOLoraTrainer:
             self.model = Llama(policy_config(path))
             loaded = load_from_safetensors(self.model, path)
             self.mapping = adapters.install(self.model, state["weights"])
-            self.optimizer = adapters.optimizer(self.model, self.mapping, self._param_groups[0]["lr"], state if state["step"] else None)
+            self.optimizer = adapters.optimizer(
+                self.model, self.mapping, self._param_groups[0]["lr"], state if state["step"] else None
+            )
             self.synchronize()
         except BaseException:
             ttml.close_device_mesh()
