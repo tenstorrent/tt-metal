@@ -121,6 +121,16 @@ class GLM53Adapter(MLAPrefillAdapter):
         indexer-key cache sized to the stage's full-indexer layers (GLM-5.3 cross-layer reuse)."""
         return self.allocate_dsa_kv_caches(mesh_device=mesh_device, hf_config=hf_config, params=params)
 
+    def build_runtime(self, *, mesh_device, hf_config, params):
+        """The runtime; a folds file (utils/kv_folds.py) folds the weights around its BFP4 index keys."""
+        import ttnn
+
+        if params.kv_folds_path:
+            if params.indexer_cache_dtype != ttnn.bfloat4_b:
+                raise ValueError(f"{self.name}: kv_folds_path folds only a bfloat4_b index cache")
+            hf_config.index_key_folds = params.kv_folds_path
+        return super().build_runtime(mesh_device=mesh_device, hf_config=hf_config, params=params)
+
     @property
     def default_sparse_kv_cache_format(self):
         """Scaled-FP8 KVPE cache unless the caller asks for another format."""

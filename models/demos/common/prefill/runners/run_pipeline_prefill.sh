@@ -112,8 +112,8 @@ FWD_ENV=""
 [[ -v PREFILL_INDEXER_CACHE_DTYPE ]] && FWD_ENV="${FWD_ENV} -x PREFILL_INDEXER_CACHE_DTYPE"
 [ -n "${PREFILL_MODEL_DESCRIPTOR_PATH:-}" ] && FWD_ENV="${FWD_ENV} -x PREFILL_MODEL_DESCRIPTOR_PATH"
 
-# Propagate only the checkpoint and cache selectors. Open MPI inherits their exported values by name.
-for key in PREFILL_HF_MODEL PREFILL_TTNN_CACHE GLM54_HF_MODEL TT_GLM54_PREFILL_TTNN_CACHE; do
+# Propagate only the checkpoint, cache and fold selectors. Open MPI inherits their exported values by name.
+for key in PREFILL_HF_MODEL PREFILL_TTNN_CACHE PREFILL_KV_FOLDS GLM54_HF_MODEL TT_GLM54_PREFILL_TTNN_CACHE; do
   [[ -v "$key" ]] && FWD_ENV+=" -x $key"
 done
 

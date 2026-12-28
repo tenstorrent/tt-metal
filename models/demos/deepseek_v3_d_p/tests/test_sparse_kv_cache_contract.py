@@ -7,6 +7,8 @@ import pytest
 import torch
 
 import ttnn
+from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_3 import GLM53Adapter
+from models.demos.deepseek_v3_d_p.tt.runners.adapters.mla import MLAPrefillAdapter
 from models.demos.deepseek_v3_d_p.utils import kv_cache_utils
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
     MlaKvCache,
@@ -131,6 +133,20 @@ def test_scaled_fp8_sparse_kv_contract_owns_one_mixed_format_cache():
     assert cache.storage is packed
     assert cache.geometry.packed_row_bytes == 656
     assert cache.geometry.packed_row_bytes < 0.59 * cache.geometry.logical_width * 2
+
+
+def test_glm_folds_only_bfp4_index_keys(monkeypatch, expect_error):
+    monkeypatch.setattr(MLAPrefillAdapter, "build_runtime", lambda self, *, hf_config, **_: hf_config)
+
+    def config(index_dtype, folds):
+        params = SimpleNamespace(indexer_cache_dtype=index_dtype, kv_folds_path=folds)
+        return GLM53Adapter().build_runtime(mesh_device=None, hf_config=SimpleNamespace(), params=params)
+
+    assert config(ttnn.bfloat4_b, "folds.safetensors").index_key_folds == "folds.safetensors"
+    assert not hasattr(config(ttnn.bfloat4_b, None), "index_key_folds")
+    for index_dtype in (ttnn.bfloat8_b, None):
+        with expect_error(ValueError, "folds only a bfloat4_b index cache"):
+            config(index_dtype, "folds.safetensors")
 
 
 def test_scaled_fp8_packed_host_codec_preserves_mixed_fields():

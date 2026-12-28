@@ -7,6 +7,7 @@ import os
 import runpy
 from contextlib import nullcontext
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -39,7 +40,10 @@ def test_glm53_bfp4_migration_startup(monkeypatch, transport):
     monkeypatch.setenv("PREFILL_MIGRATION_EXPORT_TO_FILE", "0")
     monkeypatch.setenv(transport, "1")
     monkeypatch.setenv("PREFILL_INDEXER_CACHE_DTYPE", "bfloat4_b")
-    assert runpy.run_path(runner.__file__)["INDEXER_CACHE_DTYPE"] == runner.ttnn.bfloat4_b
+    monkeypatch.setenv("PREFILL_KV_FOLDS", "/folds/glm53.safetensors")
+    settings = runpy.run_path(runner.__file__)
+    assert settings["INDEXER_CACHE_DTYPE"] == runner.ttnn.bfloat4_b
+    assert settings["KV_FOLDS_PATH"] == Path("/folds/glm53.safetensors")
 
 
 class _Tensor:

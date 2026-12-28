@@ -132,7 +132,7 @@ elif args and args[0].endswith("ttrun.py"):
         rankfile.write_text("".join(lines))
     # tt-run forwards no PREFILL_* variable to its ranks: drop the caller's measurement knobs, so a knob reaches the
     # runner only if the launch exports it.
-    for knob in ("PREFILL_PP_LAYER_COUNTS", "PREFILL_USE_TRACE", "PREFILL_INDEXER_CACHE_DTYPE"):
+    for knob in ("PREFILL_PP_LAYER_COUNTS", "PREFILL_USE_TRACE", "PREFILL_INDEXER_CACHE_DTYPE", "PREFILL_KV_FOLDS"):
         os.environ.pop(knob, None)
     sys.exit(shell_command())
 elif args and args[0].endswith("gen_pipeline_binding.py"):
@@ -801,6 +801,16 @@ class MultirankPccHarnessTests(unittest.TestCase):
         self.assertEqual(runner["PREFILL_STAGE_HOSTS"], "1,2,1,2,1,2,1,2")
         for key, value in knobs.items():
             self.assertEqual(runner[key], value)
+
+    def test_the_index_key_folds_reach_the_runner_and_the_producer(self):
+        """Both launches export the folds file: the runner folds the keys, the producer checks them against it."""
+        folds = "/folds/glm53.safetensors"
+        result, records = self.run_harness("glm53", extra_env={"PREFILL_KV_FOLDS": folds})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.one_record(records, "runner")["env"]["PREFILL_KV_FOLDS"], folds)
+        producer_mpi = [r for r in records if r["kind"] == "mpi" and "prefill_producer" in r["args"][-1]]
+        self.assertEqual(len(producer_mpi), 1)
+        self.assertIn(f"export PREFILL_KV_FOLDS={folds};", producer_mpi[0]["args"][-1])
 
     def test_the_callers_trace_setting_wins_over_the_models_own(self):
         """An explicit eager run overrides the trace setting in the manifest."""
