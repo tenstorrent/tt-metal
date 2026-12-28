@@ -1,4 +1,4 @@
-Current item — isolate persistent recurrent errors and trace the position dependence | 2026-12-28T07:24:59Z | Next — validate proposed corrections against FP32 | B1 32768 DRAM 63.42%
+Current item — measure layer 14 carry on a million FP32 inputs | 2026-12-28T07:39:14Z | Next — cluster and intermediate-position controls | B1 32768 DRAM 63.42%
 
 ## Release gates
 
@@ -982,3 +982,9 @@ python -m "$R.tau_turns" "$S/tau" "$D/exact.jsonl" "$D/fp" --compare "$Y/adapter
 | Original restored | 343 | .0076610 | .0406445 | .0432017 |
 
 * At 269cf256a5a, a separate CPU control with all teacher K,V and an FP32 suffix first saw a large rise in scored residual error at recurrent layer 14 (.000095→.001702) followed by expert layer 15 (.006648). Test physical recurrent state substitutions at layers 14, 16 and 18 individually and together, both with normal and with teacher attention history. Estimate .19 h. To check all boundaries systematically, extend the full-history device control to leave out one recurrent history at a time and return to the control, 24 additional forwards and an estimated .11 h incremental. Each combination uses the same 351 rows.
+
+#### Intrinsic and inherited recurrence error
+
+* On the 6b99aafd2d2 capture, CPU local controls and the all-K,V continuation took 1362 s (.378 h). Run `reference.max_study W D P Y B --threads 4 --steps local all-kv` after the prepare and baseline steps, with the original weights, reference root, later teacher directory, suffix snapshot and boundary directory in order. Every earlier K,V replaced by the FP32 teacher, all 23 recurrent states retained from QB2 and the final 1024 tokens recomputed in FP32 gave 341/351, mean .0071181 and p95 .0369730. Correcting the attention histories and current-row arithmetic together did not fix p95. Scored residual L2 error in parts per million at layers 13/14/15/16/17/18/24/51 was 96/1436/5620/4634/14836/10954/31205/66572. Layer 14 had 28 heads retaining over .35 of the incoming state, including one retaining .99999943.
+* With the correct incoming residual and only the prior attention K,V from QB2, output residual error in ppm by layer was 5/28, 12/2405, 19/1276, 26/6266, 33/662, 42/8245. With prior convolution and recurrent state from QB2 and all else FP32, layers 0/2/4/7/9/11 gave 2/7/8/57/24/38 ppm. The jump to 1436 ppm at layer 14 motivates a full-prefix replay on the layer's own inputs. This distinguishes arithmetic within the scan from drift already present in its inputs.
+* Estimate .27 h to regenerate the post-13 activation in private shared memory and .06 h for a layer-14-only scan, the 13–18 subnetwork from exact layer 12, and one precision sensitivity control. Repeating the isolated scan must reproduce its states. Using four BF16 planes for layer 13 adds 1,341,849,600 bytes/rank and 2.62 ms per bulk chunk at the read floor, about 2.68 s over this prompt. This subset fits in isolation. Test whether it removes at least half of the input-induced residual error before considering any reallocation of memory in the full build. The test uses existing kernels and no additional disk cache for these planes.
