@@ -25,3 +25,4 @@
 {"event":"tool_use","tool":"Agent","subagent":"perf-part-optimizer","description":"Perf1: x multicast streaming","ts":"2026-12-24T07:36:04+00:00"}
 {"event":"perf_measurement","round":1,"ideas":{"parallel_group_gather":"WIN 9.8->4.1us/chunk isolated","reduce_rendezvous":"NULL","x_mcast_stream":"WIN dual_chain 1.57x isolated, 1.28x with hold"},"ts":"2026-12-24T07:36:04+00:00"}
 {"event":"perf_measurement","round":1,"graduated":"parallel_group_gather","typical_ns":1118619,"hot_ns":1552674,"ts":"2026-12-24T07:40:13+00:00"}
+{"event":"stage","stage":"perf","status":"start","round":2,"reference":{"typical_ns":1118619,"hot_ns":1552674},"ts":"2026-12-24T07:41:21+00:00"}

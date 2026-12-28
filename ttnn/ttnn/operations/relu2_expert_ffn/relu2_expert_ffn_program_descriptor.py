@@ -34,7 +34,7 @@ X_DEPTH = 2  # x K-block buffers
 A_DEPTH = 2  # gathered-a chunk buffers
 RED_DEPTH = 2  # reduce-scatter landing buffers
 WEIGHT_ISSUE_SPREAD = 1  # 1: next expert's weight reads issued in pieces between x rounds; 0: all at once
-MM2_LAG = 0  # 0: mm2 + owner sum right after mm1 of the same chunk; 1: one chunk behind (overlaps gather/reduce)
+MM2_LAG = 1  # 0: mm2 + owner sum right after mm1 of the same chunk; 1: one chunk behind (overlaps gather/reduce)
 DEST_TILES = 8  # 16-bit DEST, half sync
 L1_BUDGET_BYTES = 1_300_000
 
