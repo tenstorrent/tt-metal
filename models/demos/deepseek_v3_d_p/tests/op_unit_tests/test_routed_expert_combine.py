@@ -7,8 +7,8 @@ Test for ttnn.experimental.deepseek_prefill.routed_expert_combine at Amazon Ergo
 
 The op runs the routed experts, their output RMSNorm and combine as one program. Its output must match the three
 separate ops on the same dispatched tokens. One dispatch group of four chips holds 32 experts, so every top-k slot
-of every token is written. The op runs twice with different tokens, counts and buffers: the second run must reuse
-the first one's program.
+of every token is written. Some experts get no tokens. The op runs twice with different tokens, counts and buffers:
+the second run must reuse the first one's program.
 """
 
 import pytest
@@ -32,8 +32,11 @@ from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import (
 EMB = 8192
 HIDDEN = 4096
 NUM_EXPERTS = 32
+# One chip's first expert and every chip's last.
+IDLE_EXPERTS = (0, 7, 15, 23, 31)
 TOP_K = 8
-CAPACITY_FACTOR = 2
+# Every pick of every token may land on one chip.
+CAPACITY_FACTOR = TOP_K
 NUM_LINKS = 2
 UP_SCALE = 0.02
 DOWN_SCALE = 0.01
@@ -58,9 +61,11 @@ def _dispatched(mesh_device, seq_len_per_chip, mesh_config, constants):
     """Device tensors of a torch dispatch: buffer, metadata, region offsets and token counts."""
     experts_per_chip, metadata_len, max_buffer, max_tokens = constants
     group_size, num_groups = mesh_config.dispatch_group_size, mesh_config.num_dispatch_groups
+    busy = torch.tensor([expert for expert in range(NUM_EXPERTS) if expert not in IDLE_EXPERTS])
     x, weights, indices = initialize_test_inputs(
-        group_size, seq_len_per_chip, EMB, NUM_EXPERTS, TOP_K, max_tokens, num_dispatch_groups=num_groups
+        group_size, seq_len_per_chip, EMB, len(busy), TOP_K, max_tokens, num_dispatch_groups=num_groups
     )
+    indices = busy[indices.long()].to(indices.dtype)
     table = ExpertMapping.create_dispatch_table(
         num_routed_experts=NUM_EXPERTS, dispatch_group_size=group_size, num_dispatch_groups=num_groups
     )
