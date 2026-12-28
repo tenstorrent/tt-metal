@@ -121,11 +121,16 @@ class FlashDecoderStage:
         # The serving endpoint consumes only the last GDP state. A reference
         # comparison requesting hidden rows still observes the full final layer.
         state_only = self.kv_only_last_layer and after_layer is None
-        # A residual may stay in L1 only until the next local GDN writer.
-        # Sparse attention switches subdevices, and observers can retain outputs.
+        # Keep the residual local until the next writer. A packed residual
+        # beside DSA would force the QKV projection off its 11-tile K block.
+        # Observers and the stage boundary can retain their outputs.
         local = False
         for index, layer in enumerate(self.layers):
-            next_local = after_layer is None and index + 1 < len(self.layers) and not self.layers[index + 1].dsa
+            next_local = (
+                after_layer is None
+                and index + 1 < len(self.layers)
+                and (len(chunks) == 1 or not self.layers[index + 1].dsa)
+            )
             streams = layer(
                 streams,
                 state,
