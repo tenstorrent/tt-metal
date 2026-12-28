@@ -1,4 +1,4 @@
-Current item — replicate all 20 Tau3 trials with fresh sampling and the fixed task list | 2026-12-28T07:42:34Z | Next — carry and position controls | B1 32768 DRAM 63.42%
+Current item — isolate expert selection effects and queue full-prefix layer 14 replay | 2026-12-28T07:56:50Z | Next — multiple fixed windows and recurrent interventions | B1 32768 DRAM 63.42%
 
 ## Release gates
 
@@ -992,3 +992,6 @@ python -m "$R.tau_turns" "$S/tau" "$D/exact.jsonl" "$D/fp" --compare "$Y/adapter
 #### Independent Tau3 replication plan
 
 * Keep the first 20-task trial as reported, including its missing reward. With the repeated empty sample explained by a .253 FP32 stop probability and four identical attempts at the same seed, run one additional full replication with the next non-overlapping sequence of 20 sampling seeds. Estimate .03 h setup and .51 h with server startup. Freeze worker seeds 20261246 through 20261265 inclusive for task indices 0 through 19 before any requests. The stock simulator derives its own internal seed from each. Keep all 20 IDs in the same order, the model in both roles, the assertion judge, sampling policy, history, retries, six workers, validation and failure rules unchanged. Use server revision 6b99aafd2d2. Report the two runs separately regardless of rewards or completeness. No replacement of individual tasks and no new pass criterion.
+
+* 932b99739aa source. FP32 layer 13 regenerated in .285 h wall, including checks and I/O. The final 16,384 rows reproduced the original trajectory to 8.70e−10 relative error. The private temporary 10.5 GiB array lives in shared memory. Record the device results separately after the second Tau3 run.
+* Estimate .04 h implementation, .70 h serial CPU replays at four threads. Start all 1,024 rows from the shipped boundary, retaining all six KV histories and all 23 recurrent states. In the FP32 suffix compare natural routing with restoring the teacher's expert set on differing rows at layers before 19, at 19 and later, or throughout. Recompute routing weights for those indices on the actual perturbed input in each arm. This measures the contribution of discrete expert changes beyond continuous activation drift. No change to the model or to scored rows.
