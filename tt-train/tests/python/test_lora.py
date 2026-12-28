@@ -905,6 +905,12 @@ def test_lora_blocks_and_model_config_validation(expect_error):
         ({"use_rslora": 1}, TypeError, "use_rslora must be bool"),
         ({"is_bias_trainable": 1}, TypeError, "is_bias_trainable must be bool"),
         ({"verbose": 1}, TypeError, "verbose must be bool"),
+        ({"target_modules": "q_proj"}, TypeError, "target_modules"),
+        ({"target_modules": [""]}, ValueError, "non-empty strings"),
+        ({"trainable_modules": "norm"}, TypeError, "trainable_modules"),
+        ({"trainable_modules": [""]}, ValueError, "non-empty strings"),
+        ({"target_blocks": ["bad"]}, TypeError, "target_blocks"),
+        ({"target_blocks": {"q_proj": "bad"}}, TypeError, "LoraBlocks"),
     ],
 )
 def test_lora_config_validates_scalar_fields(expect_error, kwargs, error, message):

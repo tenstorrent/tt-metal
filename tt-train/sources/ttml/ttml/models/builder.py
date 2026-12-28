@@ -53,8 +53,6 @@ class HfModelSpec:
     config: Any  # LlamaConfig or Qwen3Config
     hf_spec: HfSpec
     lora_config: Any = None  # resolved ttml.modules.LoraConfig, or None for full fine-tuning
-    lora: Any = None  # caller's LoraConfig (HF target names), or None for full fine-tuning
-    tp_strategy: Any = None
 
 
 @dataclass
@@ -77,6 +75,10 @@ def _build_lora_config(hf_spec: HfSpec, lora: LoraConfig) -> LoraConfig:
 
     if lora.target_blocks:
         raise ValueError("pass HF projection names in lora.target_modules, not lora.target_blocks")
+    if lora.trainable_modules:
+        raise ValueError(
+            "from_hf / check_hf do not support lora.trainable_modules (PEFT adapters cover LoRA projections only)"
+        )
     targets, blocks = lora_targets(hf_spec, lora.target_modules)
     return replace(lora, target_modules=targets, target_blocks=blocks)
 
@@ -144,7 +146,7 @@ def _resolve_spec(
         hf_format.check(hf_path, hf_spec)
 
     lora_config = _build_lora_config(hf_spec, lora) if lora is not None else None
-    return HfModelSpec(hf_path, resolved_type, model_cls, config, hf_spec, lora_config, lora, tp_strategy)
+    return HfModelSpec(hf_path, resolved_type, model_cls, config, hf_spec, lora_config)
 
 
 def check_hf(
@@ -216,8 +218,7 @@ def from_hf(
     base = spec.model_cls(spec.config)
     live_hf_spec = spec.model_cls.hf_spec(spec.config, base.parameters())
     loaded = hf_format.load(base, spec.hf_dir, spec=live_hf_spec)
-    lora_config = _build_lora_config(live_hf_spec, spec.lora) if spec.lora is not None else spec.lora_config
-    spec = replace(spec, hf_spec=live_hf_spec, lora_config=lora_config)
+    spec = replace(spec, hf_spec=live_hf_spec)
     model = LoraModel(base, spec.lora_config) if spec.lora_config is not None else base
     return HfModel(model, base, spec, loaded)
 

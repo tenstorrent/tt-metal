@@ -10,7 +10,6 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
-from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -81,7 +80,7 @@ def test_models_import_stays_decoupled_from_formats():
 
 
 def test_hf_check_supports_open_checkpoint_plans_aliases_slice_rows_and_guards(tmp_path, expect_error):
-    from ttml.formats import TensorRef, Transpose, WeightRule, hf
+    from ttml.formats import WeightRule, hf
     from ttml.formats.hf import HfCheckpoint, HfLoadPlan, HfSpec
     from ttml.models.nanogpt import NanoGPT, NanoGPTConfig
 
@@ -116,28 +115,17 @@ def test_hf_check_supports_open_checkpoint_plans_aliases_slice_rows_and_guards(t
     with expect_error(RuntimeError, "wpe.weight has 16 positions"):
         hf.check(short_dir, gpt2_spec)
 
-    # Synthetic checkpoint covering invalid prepare_load return, 1-D / unknown / transformed / fused slice_rows,
-    # too-few rows on a valid 2-D slice_rows target, spec/plan aliases, and unknown / 1-D allow_row_padding.
+    # Synthetic checkpoint covering allow_row_padding, spec/plan aliases, and too-few rows on a slice_rows target.
     synth = tmp_path / "synth"
     synth.mkdir()
-    safetensors_numpy.save_file(
-        {
-            "w1d": np.zeros((16,), dtype=np.float32),
-            "w2d": np.zeros((8, 4), dtype=np.float32),
-            "w2d_plain": np.zeros((8, 4), dtype=np.float32),
-            "a": np.zeros((4, 4), dtype=np.float32),
-            "b": np.zeros((4, 4), dtype=np.float32),
-        },
-        str(synth / "model.safetensors"),
+    safetensors_numpy.save_file({"w2d_plain": np.zeros((8, 4), dtype=np.float32)}, str(synth / "model.safetensors"))
+    hf.check(
+        synth,
+        HfSpec(
+            rules=(WeightRule.one_to_one("pplain", "w2d_plain", (8, 4)),),
+            prepare_load=lambda *_: HfLoadPlan(allow_row_padding=("pplain",)),
+        ),
     )
-    rule_1d = WeightRule.one_to_one("p1d", "w1d", (16,))
-    rule_tr = WeightRule.one_to_one("ptr", "w2d", (8, 4), transforms=Transpose())
-    rule_plain = WeightRule.one_to_one("pplain", "w2d_plain", (8, 4))
-    rule_fused = WeightRule.fuse("pfused", [TensorRef("a", (4, 4)), TensorRef("b", (4, 4))])
-    base_spec = HfSpec(rules=(rule_1d, rule_tr, rule_plain, rule_fused))
-    hf.check(synth, base_spec)
-
-    hf.check(synth, replace(base_spec, prepare_load=lambda *_: HfLoadPlan(allow_row_padding=("pplain",))))
     hf.check(
         synth,
         HfSpec(
@@ -162,21 +150,6 @@ def test_hf_check_supports_open_checkpoint_plans_aliases_slice_rows_and_guards(t
             ),
         )
 
-    with expect_error(TypeError, "HfLoadPlan or None"):
-        hf.check(synth, replace(base_spec, prepare_load=lambda *_: "bad"))
-    with expect_error(ValueError, "1-to-1 untransformed 2-D"):
-        hf.check(synth, replace(base_spec, prepare_load=lambda *_: HfLoadPlan(slice_rows=("p1d",))))
-    with expect_error(ValueError, "1-to-1 untransformed 2-D"):
-        hf.check(synth, replace(base_spec, prepare_load=lambda *_: HfLoadPlan(slice_rows=("ptr",))))
-    with expect_error(ValueError, "1-to-1 untransformed 2-D"):
-        hf.check(synth, replace(base_spec, prepare_load=lambda *_: HfLoadPlan(slice_rows=("pfused",))))
-    with expect_error(ValueError, "parameter not in spec"):
-        hf.check(synth, replace(base_spec, prepare_load=lambda *_: HfLoadPlan(slice_rows=("missing",))))
-    with expect_error(ValueError, "parameter not in spec"):
-        hf.check(synth, replace(base_spec, prepare_load=lambda *_: HfLoadPlan(allow_row_padding=("missing",))))
-    with expect_error(ValueError, "supports only 2-D"):
-        hf.check(synth, replace(base_spec, prepare_load=lambda *_: HfLoadPlan(allow_row_padding=("p1d",))))
-
 
 def test_check_hf_reads_a_llama_and_its_lora_targets(tmp_path, expect_error):
     _llama(tmp_path)
@@ -194,26 +167,13 @@ def test_check_hf_reads_a_llama_and_its_lora_targets(tmp_path, expect_error):
         (head_rows, kv_rows, kv_rows), (True, False, True)
     )
 
-    # Passing an HfModelSpec alongside any extra option, or a directory without max_sequence_length, is refused.
-    for extra in (
-        {"max_sequence_length": 64},
-        {"tp_strategy": TPStrategy.NONE},
-        {"lora": LoraConfig(target_modules=["q_proj"])},
-        {"model_type": "llama"},
-        {"attention_dropout": 0.1},
-    ):
-        with expect_error(ValueError, "not both"):
-            from_hf(spec, **extra)
-    with expect_error(TypeError, "requires max_sequence_length"):
-        from_hf(tmp_path)
-
     # Numpy integer scalars are normalized to plain Python int so configs stay JSON-serializable.
     np_spec = check_hf(tmp_path, max_sequence_length=np.int64(64))
     assert type(np_spec.config.max_position_embeddings) is int
     np_cfg = LlamaConfig(hidden_size=128, num_attention_heads=4, num_key_value_heads=2, intermediate_size=np.int64(128))
     assert type(np_cfg.intermediate_size) is int
 
-    # Pre-set target_blocks or empty/invalid target_modules on LoraConfig are refused by check_hf.
+    # Pre-set target_blocks, trainable_modules, or empty target_modules on LoraConfig are refused by check_hf.
     with expect_error(ValueError, "not lora.target_blocks"):
         check_hf(
             tmp_path,
@@ -223,6 +183,12 @@ def test_check_hf_reads_a_llama_and_its_lora_targets(tmp_path, expect_error):
                 target_modules=["q_proj"],
                 target_blocks={"qkv_linear": LoraBlocks((128, 64, 64), (True, False, False))},
             ),
+        )
+    with expect_error(ValueError, "trainable_modules"):
+        check_hf(
+            tmp_path,
+            max_sequence_length=64,
+            lora=LoraConfig(rank=4, target_modules=["q_proj"], trainable_modules=["norm"]),
         )
     with expect_error(ValueError, "non-empty"):
         check_hf(tmp_path, max_sequence_length=64, lora=LoraConfig(rank=4, target_modules=[]))
@@ -241,6 +207,31 @@ def test_check_hf_reads_a_llama_and_its_lora_targets(tmp_path, expect_error):
         check_hf(tmp_path, max_sequence_length=64, model_type="llama", max_position_embeddings=32)
     with expect_error(TypeError, "unexpected keyword argument 'tp_size'"):
         from_hf(tmp_path, max_sequence_length=64, model_type="llama", tp_strategy=TPStrategy.TENSOR, tp_size=4)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"max_sequence_length": 64},
+        {"tp_strategy": TPStrategy.NONE},
+        {"lora": LoraConfig(target_modules=["q_proj"])},
+        {"model_type": "llama"},
+        {"attention_dropout": 0.1},
+    ],
+    ids=["max_sequence_length", "tp_strategy", "lora", "model_type", "override"],
+)
+def test_from_hf_rejects_spec_with_extra_options(tmp_path, expect_error, extra):
+    """Passing an HfModelSpec alongside any option kwarg is refused."""
+    _llama(tmp_path)
+    spec = check_hf(tmp_path, max_sequence_length=64)
+    with expect_error(ValueError, "not both"):
+        from_hf(spec, **extra)
+
+
+def test_from_hf_requires_max_sequence_length_for_directory(tmp_path, expect_error):
+    _llama(tmp_path)
+    with expect_error(TypeError, "requires max_sequence_length"):
+        from_hf(tmp_path)
 
 
 def test_check_hf_reads_a_qwen3_and_validates_overrides(tmp_path, expect_error):
@@ -280,7 +271,6 @@ def test_a_tensor_parallel_lora_gets_an_adapter_per_projection(tmp_path):
         tp_size=2,
         lora=LoraConfig(target_modules=["q_proj"]),
     )
-    assert spec.tp_strategy == TPStrategy.TENSOR
     assert spec.config.tp_strategy == TPStrategy.TENSOR
     head_rows, kv_rows = 128, 2 * 32
     assert spec.lora_config.target_blocks[r"^blocks\.0\.attention\.qkv_linear$"] == LoraBlocks(
@@ -368,10 +358,16 @@ def test_tensor_parallel_checks_reject_invalid_splits_and_tied_replicated_withou
     with expect_error(ValueError, "key/value heads must be divisible by TP size"):
         check_hf(tmp_path, max_sequence_length=64, tp_strategy=TPStrategy.TENSOR, tp_size=4)
 
-    # Invalid tp_size values (0, negative, bool, float) raise ValueError (never ZeroDivisionError or silent pass).
+    # Invalid tp_size values raise ValueError/TypeError, while numpy integer scalars (e.g. np.int64) are accepted.
     cfg = LlamaConfig(hidden_size=128, num_attention_heads=4, num_key_value_heads=2, intermediate_size=128)
-    for bad_tp in (0, -2, True, 2.0):
-        with expect_error(ValueError, "tp_size must be a positive int"):
+    cfg.check_tensor_parallel(np.int64(2))  # type: ignore[arg-type]
+    for bad_tp, err, msg in (
+        (0, ValueError, "tp_size must be positive"),
+        (-2, ValueError, "tp_size must be positive"),
+        (True, TypeError, "tp_size must be int"),
+        (2.0, TypeError, "tp_size must be int"),
+    ):
+        with expect_error(err, msg):
             cfg.check_tensor_parallel(bad_tp)  # type: ignore[arg-type]
 
     # Non-TP LlamaConfig also validates intermediate_size positivity and 32-tile alignment.

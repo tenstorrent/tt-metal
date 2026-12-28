@@ -137,8 +137,7 @@ class LlamaConfig:
         divisible by ``32 * tp_size``. Needs no device: ``__post_init__`` runs it at ``tp_size=1`` when tensor
         parallel is on, ``Llama.__init__`` checks the open mesh's ``"tp"`` size, and ``ttml.models.check_hf`` checks
         before a device opens."""
-        if isinstance(tp_size, bool) or not isinstance(tp_size, int) or tp_size < 1:
-            raise ValueError(f"tp_size must be a positive int, got {tp_size!r}")
+        tp_size = validate_positive_int(tp_size, what="tp_size")
         if (
             self.weight_tying == WeightTyingType.Enabled
             and self.embedding_placement != EmbeddingPlacement.VocabParallel
