@@ -719,17 +719,29 @@ def test_glm54_visits_on_device(mesh_device, device_params, num_links, cfg, cuts
             _stage(f"stage {s} visits captured", t0, mesh_device)
             rig.sinks[s].records.clear()
             acks = []
-            for i, lane, c in operations:
+            own = [op for op in operations if plan.visits[op[0]].stage == s]
+            waiting = {}
+            for n, (i, lane, c) in enumerate(own):
                 v = plan.visits[i]
-                if v.stage != s:
-                    continue
+                # The next chunk of the stage's other visit waits in that visit's input buffers meanwhile.
+                for j, _, d in own[n + 1 :]:
+                    if j != i and j not in waiting:
+                        waiting[j] = d
+                        for src, dst in zip(inputs(rt, j, d), rt.visit_inputs(j), strict=True):
+                            ttnn.copy(src, dst)
                 acks.extend((pos, *chunks[c]) for pos in range(v.start, v.stop))
-                out = rt.run_visit(i, lane, inputs(rt, i, c), rig.caches[s], *chunks[c])
+                arrived = waiting.pop(i, None) == c
+                out = rt.run_visit(
+                    i, lane, rt.visit_inputs(i) if arrived else inputs(rt, i, c), rig.caches[s], *chunks[c]
+                )
                 assert len(out) == len(feeds[i, c])
                 for j, (got, ref) in enumerate(zip(out, feeds[i, c])):
                     want = ttnn.to_device(ref, mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
                     assert _same(_raw(got), _raw(want)), (i, c, j)
                     del want
+                for j, d in waiting.items():
+                    for k, (got, want) in enumerate(zip(rt.visit_inputs(j), inputs(rt, j, d), strict=True)):
+                        assert _same(_raw(got), _raw(want)), f"visit {i} changed input {k} of visit {j}, chunk {d}"
             assert rig.sinks[s].records == acks
             assert _same(caches[s], _cache_bits(rig.caches[s], rt.model)), s
             del rt, out

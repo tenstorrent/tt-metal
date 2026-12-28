@@ -1272,7 +1272,10 @@ class _VisitIO:
     """Single-credit directed sockets. Every destination exists before either compute trace.
 
     The wire layout is the union for that link. Pass two can ignore the trailing seed and gate
-    planes. Keep a received chunk outside trace scratch until its visit actually executes.
+    planes. A received chunk waits in its visit's inbox while the stage runs its other visit. The plan
+    runs it before the visit's next chunk arrives, so one inbox per visit is enough. The inbox of a
+    traced visit is the buffers its trace reads. They exist before any capture, so no trace uses them
+    as scratch.
     """
 
     def __init__(self, plan: VisitPlan, layout, rank, runtime, h2d, rows, width):
@@ -1280,14 +1283,19 @@ class _VisitIO:
         self.mesh, self.h2d = runtime.mesh_device, h2d
         self.host_rows = layout.host_rows(rank, GLOBAL_MESH_SHAPE[0])
         self.rx, self.tx, self.inbox = {}, {}, {}
-        # Traced transfers on a visit's own buffers: sends by visit, drains by (visit, lane).
+        # Traced transfers on a visit's own buffers, by visit.
         self.sends, self.drains = {}, {}
         self.host = self.returns = None
         self.epoch = 0
         if h2d is not None:
-            ids = runtime._mtp_zero_ids() if MTP_LEVELS else (runtime.make_chunk_input([0] * CHUNK_SIZE), None)
+            if runtime.config.use_trace:
+                ids = runtime.visit_inputs(0)
+            else:
+                ids = runtime._mtp_zero_ids() if MTP_LEVELS else [runtime.make_chunk_input([0] * CHUNK_SIZE)]
             self.host = SocketBuffers(
-                _make_socket_metadata_buffer(self.mesh, H2D_METADATA_SIZE_BYTES), tokens=ids[0], overhang=ids[1]
+                _make_socket_metadata_buffer(self.mesh, H2D_METADATA_SIZE_BYTES),
+                tokens=ids[0],
+                overhang=ids[1] if MTP_LEVELS else None,
             )
         for link in plan.links:
             if self.stage not in link:
@@ -1334,18 +1342,18 @@ class _VisitIO:
                 for i, v in enumerate(plan.visits):
                     if i and (plan.visits[i - 1].stage, v.stage) == link:
                         n = 2 * bool(MTP_LEVELS) + int(v.seed is not None) + bool(v.kv_layers) + int(v.gate_input)
-                        self._reserve(i, [sock.tokens, *extras[:n]])
+                        self._reserve(runtime, i, [sock.tokens, *extras[:n]])
             else:
                 self.tx[link] = outbound, sock
         if plan.host_return and self.stage in {plan.visits[i].stage for i in (plan.host_visit - 1, plan.host_visit)}:
             segments = [runtime.make_placeholder_activation(), *(runtime._mtp_zero_ids() if MTP_LEVELS else ())]
             self.returns = _HostReturn(plan, layout, rank, self.mesh, segments)
             if self.returns.receiver:
-                self._reserve(plan.host_visit, segments)
+                self._reserve(runtime, plan.host_visit, segments)
 
-    def _reserve(self, index, segments):
-        for lane in range(self.plan.depth):
-            self.inbox[index, lane] = [ttnn.zeros_like(t) for t in segments]
+    def _reserve(self, runtime, index, segments):
+        traced = runtime.config.use_trace
+        self.inbox[index] = runtime.visit_inputs(index) if traced else [ttnn.zeros_like(t) for t in segments]
 
     def _payload(self, sock, segments):
         """A visit's segments in the link's layout. The planes its receiver ignores come from the link's buffers."""
@@ -1369,20 +1377,19 @@ class _VisitIO:
             link = (visits[i - 1].stage, v.stage) if i else None
             if link in self.rx:
                 service, sock = self.rx[link]
-                for lane in range(self.plan.depth):
-                    tokens, *extras = self._payload(sock, self.inbox[i, lane])
-                    into = SocketBuffers(sock.metadata, tokens=tokens, extras=extras)
-                    into.drain_trace = CapturedCall(self.mesh)
-                    into.drain_trace.capture(lambda: _d2d_drain_op(service, into))
-                    self.drains[i, lane] = into
+                tokens, *extras = self._payload(sock, self.inbox[i])
+                into = self.drains[i] = SocketBuffers(sock.metadata, tokens=tokens, extras=extras)
+                into.drain_trace = CapturedCall(self.mesh)
+                into.drain_trace.capture(lambda: _d2d_drain_op(service, into))
 
-    def _receive(self, index, lane, before_read=None):
+    def _receive(self, index, before_read=None):
         """Drain one transfer into the visit's inbox and return its record."""
         inbound, sock = self.rx[self.plan.visits[index - 1].stage, self.stage]
-        into = self.drains.get((index, lane))
+        into = self.drains.get(index)
         h, extras, meta = _d2d_recv(inbound, into or sock, before_read=before_read)
         if into is None:
-            self._store(index, lane, [h, *extras])
+            for src, dst in zip([h, *extras], self.inbox[index]):
+                ttnn.copy(src, dst)
         return meta
 
     def _send(self, service, sock, msg, trace):
@@ -1408,10 +1415,6 @@ class _VisitIO:
                 ttnn.copy(src, dst)
         _fill_send_record(sock.metadata, msg)
         return service, sock, msg, trace
-
-    def _store(self, index, lane, parts):
-        for src, dst in zip(parts, self.inbox[index, lane]):
-            ttnn.copy(src, dst)
 
     def _capture(self, runtime, caches):
         # A real H2D drain compiled its programs. Warm each D2D pair in the global link order.
@@ -1494,7 +1497,7 @@ class _VisitIO:
                     if meta["status"] & _STREAM_END:
                         end, stop = chunk, bool(meta["status"] & _STREAM_SHUTDOWN)
                 else:
-                    meta, inputs = ready.pop(run), self.inbox[i, lane]
+                    meta, inputs = ready.pop(run), self.inbox[i]
                 with watch_visit(self.rank, run), _with_hang_timeout(self.mesh):
                     if clock:
                         clock.start()
@@ -1532,7 +1535,7 @@ class _VisitIO:
                     outbound = send[0]
                     self._send(*send)
                 if take:
-                    meta = self._receive(j, chunk % lanes, before_read=clock.settle if clock else None)
+                    meta = self._receive(j, before_read=clock.settle if clock else None)
                     if clock:
                         clock.received(j, chunk % lanes, meta)
                     if (meta["visit"], meta["lane"]) != (j, chunk % lanes):

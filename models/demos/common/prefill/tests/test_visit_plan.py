@@ -314,7 +314,7 @@ def test_runner_waits_for_receives_and_flushes_warmup(monkeypatch, stages, fault
         io.sends, io.drains = {}, {}
         io.plan = p
         io._capture = lambda *args: None
-        io.inbox = {(i, lane): [[]] for i, v in enumerate(p.visits) if v.stage == stage for lane in range(p.depth)}
+        io.inbox = {i: [[]] for i, v in enumerate(p.visits) if v.stage == stage}
         io.rx = {k: (l.rx, None) for k, l in links.items() if k[1] == stage}
         io.tx = {k: (l.tx, runner.SocketBuffers(None, tokens=[], extras=[])) for k, l in links.items() if k[0] == stage}
         return io.run(SimpleNamespace(run_visit=visit), None)
@@ -465,7 +465,7 @@ def test_visit_clock_ends_a_visit_before_the_host_return_wait(monkeypatch):
     io = runner._VisitIO.__new__(runner._VisitIO)
     io.stage = io.rank = io.epoch = 0
     io.mesh, io.host_rows = SimpleNamespace(shape=(4, 4)), (0, 4)
-    io.inbox = {(6, 0): []}
+    io.inbox = {6: []}
     io.returns = SimpleNamespace(visit=6, receiver=None, sender=None, take=take, drain=lambda: None)
     other = SimpleNamespace(stage=1)
     own = SimpleNamespace(stage=0)

@@ -61,7 +61,6 @@ class TtGlm54Runtime(TtPrefillRuntime):
         self._loop_sender = None
         self._loop_handoff_in = None
         self._visits = {}
-        self._visit_inputs = {}  # The buffers each traced visit reads, in wire order.
         super().__init__(mesh_device, hf_config, state_dict, config)
         self.media_embedding_reader = self.model.media_embedding_reader = media_embedding_reader
 
@@ -232,12 +231,10 @@ class TtGlm54Runtime(TtPrefillRuntime):
             raise ValueError(f"visit plan requires {placement}")
         if cfg.loop_passes:
             self.model.visit_gate = self.make_placeholder_activation()
-        self._retained = []
-        if len(plan.local(stage)) == 2:
-            self._retained = [*self.model.loop_index_sets]
-            if self.model.loop_gates:
-                self._retained.append(self.model.visit_gate)
-        self._saved = [[ttnn.zeros_like(t) for t in self._retained] for _ in range(plan.depth)]
+        self._retained = {}  # What each visit of a revisited stage leaves for, or takes from, its lane.
+        revisited = len(plan.local(stage)) == 2
+        kept = [*self.model.loop_index_sets, *([self.model.visit_gate] if self.model.loop_gates else [])]
+        self._saved = [[ttnn.zeros_like(t) for t in kept if revisited] for _ in range(plan.depth)]
         self._live = [None] * plan.depth
 
         for i, visit in enumerate(plan.visits):
@@ -254,6 +251,11 @@ class TtGlm54Runtime(TtPrefillRuntime):
             if not model.is_last_rank:
                 model.mtp_predictor = view.mtp_predictor = None
             model.visit = visit
+            if revisited:
+                if model.loop_gates and self._visits:
+                    # The next chunk of the first visit may wait in that visit's gate input while this one runs.
+                    model.visit_gate = self.make_placeholder_activation()
+                self._retained[i] = [*model.loop_index_sets, *([model.visit_gate] if model.loop_gates else [])]
             model.successor = None if model.is_last_rank else plan.visits[i + 1]
             calls = plan.schedule.passes[visit.start : visit.stop]
             model.steps = [
@@ -283,13 +285,12 @@ class TtGlm54Runtime(TtPrefillRuntime):
         if not self._visits:
             return super().capture_trace(kv_caches)
         try:
-            for index, view in self._visits.items():
+            for view in self._visits.values():
                 view.model.set_trace_controller(view._controller)
                 view.capture_trace(kv_caches)
                 view._extras_are_caller_filled = not view.config.is_first_rank
-                overhang = view.claim_persistent_overhang()
-                extras = [overhang] if view.config.is_first_rank else view._persistent_extras()
-                self._visit_inputs[index] = [t for t in (view.claim_persistent_input(), *extras) if t is not None]
+                view.claim_persistent_overhang()
+                view.claim_persistent_input()
         except BaseException:
             self.release_captures()
             raise
@@ -298,6 +299,14 @@ class TtGlm54Runtime(TtPrefillRuntime):
         for view in self._visits.values():
             view.release_captures()
         super().release_captures()
+
+    def visit_inputs(self, index: int) -> list:
+        """The fixed buffers a traced visit reads, in wire order. A chunk may wait in them for its turn. They exist
+        from compile() on, so no trace uses them as scratch."""
+        view = self._visits[index]
+        extras = [view._trace_mtp_tokens] if view.config.is_first_rank else view._persistent_extras()
+        gate = [view.model.visit_gate] if view.model.visit.gate_input else []
+        return [t for t in (view._trace_input, *extras, *gate) if t is not None]
 
     def run_visit(
         self,
@@ -322,7 +331,8 @@ class TtGlm54Runtime(TtPrefillRuntime):
         key = (slot, start, end)
         if not 0 <= lane < len(self._live):
             raise ValueError(f"invalid retention lane {lane}")
-        returning = bool(self._retained) and model.steps[0].loop_pass == 2
+        retained = self._retained.get(index, [])
+        returning = bool(retained) and model.steps[0].loop_pass == 2
         if self._live[lane] != (key if returning else None):
             raise ValueError(f"visit {index} chunk {key} conflicts with lane {lane} holding {self._live[lane]}")
         ids = int(bool(view.config.mtp_levels)) * (1 if model.is_first_rank else 2)
@@ -330,18 +340,19 @@ class TtGlm54Runtime(TtPrefillRuntime):
         if len(inputs) != 1 + ids + seeds + int(bool(visit.kv_layers)) + int(visit.gate_input):
             raise ValueError(f"unexpected {len(inputs)} inputs for {visit}")
         if returning:
-            for src, dst in zip(self._saved[lane], self._retained):
+            for src, dst in zip(self._saved[lane], retained):
                 ttnn.copy(src, dst)
-        elif visit.gate_input:
-            ttnn.copy(inputs[-1], model.visit_gate)
         record = key + ((provided_levels,) if ids == 2 else ())
         metadata = view._meta_words_dev(record) if view.config.use_trace else None
         if view.config.use_trace:
-            # The replay reads fixed buffers, so an input is copied once, into the buffer its trace reads.
-            for src, dst in zip(inputs, self._visit_inputs[index]):
-                ttnn.copy(src, dst)
-            inputs = self._visit_inputs[index]
+            buffers = self.visit_inputs(index)
+            for src, dst in zip(inputs, buffers, strict=True):
+                if src is not dst:
+                    ttnn.copy(src, dst)
+            inputs = buffers
         else:
+            if visit.gate_input:
+                ttnn.copy(inputs[-1], model.visit_gate)
             inputs = [ttnn.clone(t) for t in inputs]
         out = view.prefill_chunk(
             inputs[0],
@@ -356,8 +367,8 @@ class TtGlm54Runtime(TtPrefillRuntime):
         )
         if returning:
             self._live[lane] = None
-        elif self._retained:
-            for src, dst in zip(self._retained, self._saved[lane]):
+        elif retained:
+            for src, dst in zip(retained, self._saved[lane]):
                 ttnn.copy(src, dst)
             self._live[lane] = key
         return self._visit_segments(view, out)
