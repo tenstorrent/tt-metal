@@ -18,7 +18,10 @@ from safetensors.torch import save_file
 import ttnn
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.synthetic_folds import DROPPED_KEY_DIM, save_synthetic_folds
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import TtIndexer
+from models.demos.deepseek_v3_d_p.tt.mla.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.runners.weight_categories import MLA, missing_trunk_categories
+from models.demos.deepseek_v3_d_p.tt.tt_prefill_block import TtPrefillBlock
+from models.demos.deepseek_v3_d_p.utils.fast_cache_checker import init_checker, report_and_clear
 from models.demos.deepseek_v3_d_p.utils.kv_folds import (
     BFP4_GROUP,
     FOLDED_KEY_LIMIT,
@@ -206,13 +209,15 @@ def test_folded_weights_have_their_own_cache_files(tmp_path):
 
 
 def test_a_kv_only_last_layer_needs_its_folded_files(tmp_path):
-    """A stage that ends on a layer with its own indexer builds its folded weights when the cache has only unfolded."""
+    """A cache with only unfolded files is incomplete for a folded stage that ends on a layer with its own indexer,
+    whether or not a checkpoint is there to build the rest from."""
     path, layer = tmp_path / "folds.safetensors", 6
     _save_fold(path, _key_fold(), layer=layer)
     cache = tmp_path / "cache"
     cache.mkdir()
-    for name in ("kv_a_layernorm", "kv_a_proj_with_mqa"):
-        (cache / f"layer_{layer}.mla.{name}.tensorbin").touch()
+    (cache / f"layer_{layer}.attn_norm_weight.tensorbin").touch()
+    for name, suffix in ttMLA.kv_weight_suffixes(ttnn.bfloat8_b).items():
+        (cache / f"layer_{layer}.mla.{name}{suffix}").touch()
 
     def missing_mla(folds):
         return missing_trunk_categories(
@@ -229,14 +234,28 @@ def test_a_kv_only_last_layer_needs_its_folded_files(tmp_path):
             hf_config=SimpleNamespace(has_indexer=True, index_key_folds=folds),
         ).get(MLA)
 
+    def cache_only_complete(folds):
+        init_checker(cache)
+        try:
+            return TtPrefillBlock.check_cache_complete(
+                cache,
+                layer,
+                is_dense=False,
+                kv_only=True,
+                hf_config=SimpleNamespace(q_lora_rank=Q_LORA, has_indexer=True, index_key_folds=folds),
+            )
+        finally:
+            report_and_clear()
+
     def write(fold):
         for pattern in TtIndexer.cache_globs(f"layer_{layer}.mla", fold=fold):
             (cache / pattern.replace("*", "layout_TILE")).touch()
 
     write(None)
     assert missing_mla(None) is None and missing_mla(path) == [layer]
+    assert not cache_only_complete(path)
     write(_key_fold())
-    assert missing_mla(path) is None
+    assert missing_mla(path) is None and cache_only_complete(path)
 
 
 def test_spreading_matrix_keeps_the_last_value():
