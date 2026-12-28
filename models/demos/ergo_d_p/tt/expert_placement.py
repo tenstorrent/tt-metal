@@ -35,9 +35,11 @@ each expert's labels (``expert_counts``). The model's ``label_table`` is the onl
 reads it and returns the next one.
 
 ``OnlineExpertSwaps`` is the boundary step with lag 2: after chunk k it enqueues a non-blocking read of chunk k's
-ledger, then waits for chunk k-1's (finished on device, since chunk k is queued behind it) and plans from it while
-chunk k runs; before chunk k+1 it applies that plan, all moves and then one label-table write on the one command
-queue, so chunk k+1 sees new weights and new labels together.
+ledger, then waits for chunk k-1's (finished on device, since chunk k is queued behind it) and plans while chunk k
+runs; before chunk k+1 it applies that plan, all moves and then one label-table write on the one command queue, so
+chunk k+1 sees new weights and new labels together. It plans from a running average of the counts so far, each chunk
+weighing ``COUNT_DECAY`` of the next: one chunk's counts are a noisy guess of a later chunk's, and moves that follow
+the noise use up the budget.
 """
 
 import heapq
@@ -51,6 +53,8 @@ import ttnn
 # Swaps and copies per chip per boundary.
 MOVES_PER_CHIP = 4
 STEPS_PER_LAYER = 24
+# Weight of older chunks in the planned counts.
+COUNT_DECAY = 0.85
 MIN_GAIN_US = 20.0
 # Busiest chip's heaviest experts tried as replicas.
 REPLICA_CANDIDATES = 3
@@ -312,13 +316,17 @@ class OnlineExpertSwaps:
         self.boundaries = []
         self._read = None
         self._plan = None
+        self._counts = 0
+        self._weight = 0
 
     def reset(self) -> None:
-        """Drops the pending ledger read and plan, so the chunks run so far (a warm-up) place nothing."""
+        """Drops the pending ledger read, the plan and the counts, so the chunks run so far (a warm-up) place nothing."""
         if self._read is not None:
             ttnn.event_synchronize(self._read[1])
         self._read = None
         self._plan = None
+        self._counts = 0
+        self._weight = 0
 
     def before_chunk(self) -> None:
         """Applies the pending plan: every move, then one label-table write."""
@@ -339,7 +347,7 @@ class OnlineExpertSwaps:
         )
 
     def after_chunk(self) -> None:
-        """Enqueues the ledger read of the chunk just queued, then plans from the previous chunk's counts."""
+        """Enqueues the ledger read of the chunk just queued, then plans from the counts up to the previous chunk."""
         start = time.perf_counter()
         model = self.model
         shards = ttnn.get_device_tensors(model.route_ledger)[: model.mesh_device.shape[1]]
@@ -349,10 +357,14 @@ class OnlineExpertSwaps:
             return
         hosts, event, labels = previous
         ttnn.event_synchronize(event)
-        counts = expert_counts([ttnn.to_torch(host) for host in hosts], labels)
+        self._counts = COUNT_DECAY * self._counts + expert_counts([ttnn.to_torch(host) for host in hosts], labels)
+        self._weight = COUNT_DECAY * self._weight + 1
         planned = time.perf_counter()
         moves, labels, joined, dropped = plan_moves(
-            model.label_table, counts, tuple(model.mesh_device.shape), model.moes[0].experts_per_chip
+            model.label_table,
+            self._counts / self._weight,
+            tuple(model.mesh_device.shape),
+            model.moes[0].experts_per_chip,
         )
         end = time.perf_counter()
         self._plan = {

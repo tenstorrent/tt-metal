@@ -9,12 +9,16 @@ layers want more moves than the per-chip budget allows, so the budget is what st
 slots per chip (swaps only) and with one spare slot per chip (swaps and replica copies).
 """
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
 from models.demos.ergo_d_p.tt import expert_placement
 from models.demos.ergo_d_p.tt.expert_placement import (
+    COUNT_DECAY,
     MOVES_PER_CHIP,
+    OnlineExpertSwaps,
     expert_counts,
     label_rows,
     layer_us,
@@ -154,3 +158,41 @@ def test_counts_map_back_to_experts():
     column_of_label = torch.arange(epc * CHIPS) // (MESH_SHAPE[0] * epc)
     shards = [torch.where(column_of_label == column, by_label, 0).int() for column in range(MESH_SHAPE[1])]
     assert torch.equal(expert_counts(shards, labels), counts)
+
+
+def test_plan_averages_counts_until_reset(monkeypatch):
+    chunks = [skewed_counts(seed) for seed in range(3)]
+    ledger, planned = iter(chunks + chunks), []
+    device = SimpleNamespace(
+        get_device_tensors=lambda _: [None] * MESH_SHAPE[1],
+        from_device=lambda shard, blocking: shard,
+        record_event=lambda mesh_device, *_: None,
+        event_synchronize=lambda event: None,
+        to_torch=lambda host: host,
+    )
+    monkeypatch.setattr(expert_placement, "ttnn", device)
+    monkeypatch.setattr(expert_placement, "expert_counts", lambda columns, labels: next(ledger))
+    monkeypatch.setattr(
+        expert_placement,
+        "plan_moves",
+        lambda labels, counts, *_: planned.append(counts) or ([], labels, torch.zeros(CHIPS), 0),
+    )
+    swaps = OnlineExpertSwaps(
+        SimpleNamespace(
+            mesh_device=SimpleNamespace(shape=MESH_SHAPE),
+            route_ledger=None,
+            label_table=home_table(1),
+            moes=[SimpleNamespace(experts_per_chip=HOMES_PER_CHIP + 1)],
+            moe_layer_ids=list(range(LAYERS)),
+        )
+    )
+    for _ in range(4):
+        swaps.after_chunk()
+    weights = [COUNT_DECAY**2, COUNT_DECAY, 1]
+    assert torch.equal(planned[0], chunks[0].float()), "the first plan must use the first chunk's counts alone"
+    expected = sum(w * c for w, c in zip(weights, chunks)) / sum(weights)
+    assert torch.allclose(planned[2], expected), "older chunks must weigh COUNT_DECAY less per chunk"
+    swaps.reset()
+    swaps.after_chunk()
+    swaps.after_chunk()
+    assert torch.equal(planned[3], chunks[0].float()), "reset must forget earlier counts"
