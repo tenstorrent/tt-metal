@@ -12,6 +12,7 @@ from safetensors import safe_open
 from safetensors.torch import load_file
 
 import ttnn
+from models.demos.common.prefill.chunk_layout import pack_forward_tokens
 from models.demos.common.prefill.prefill_chunk import EMPTY_CHUNK, PrefillChunk
 from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.golden import (
     ORIGINAL_PROFILE,
@@ -50,21 +51,17 @@ def replay_input(mesh, rows):
     return chunk_to_device(mesh, rows.transpose(0, 1).unsqueeze(0).contiguous(), (2, 3))
 
 
-def run_stage_chunk(mesh, model, state, root, chunk, tokens, observe):
+def run_stage_chunk(mesh, model, state, root, chunk, tokens):
     """Enter at tokens on stage 0 and the recorded BF16 residual on stage 1. Keep state between chunks."""
     start, end, slot = chunk.actual_start, chunk.actual_end, chunk.slot_id
     if not 0 < end - start == len(tokens) <= CHUNK:
         raise ValueError("Expected one nonempty stage chunk and its token IDs")
     stage = model.stage
     if stage.layout.layers[0] == 0:
-        ids = torch.tensor((tokens * ((CHUNK + len(tokens) - 1) // len(tokens)))[:CHUNK], dtype=torch.int32)
-        x = ttnn.from_torch(
-            ids.view(1, 1, -1),
-            device=mesh,
-            dtype=ttnn.uint32,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=(4, 4), dims=(2, None)),
-        )
+        from models.demos.deepseek_v3_d_p.tt.runners.input_prep import prepare_prefill_input_tensor
+
+        ids = (tokens * ((CHUNK + len(tokens) - 1) // len(tokens)))[:CHUNK]
+        x = prepare_prefill_input_tensor(ids, mesh, 4, False, tuple(mesh.shape), 0, chunk_start=start)
     else:
         first = stage.layout.layers[0]
         assert first == LAYERS_PER_STAGE
@@ -74,14 +71,45 @@ def run_stage_chunk(mesh, model, state, root, chunk, tokens, observe):
             x = replay_input(mesh, rows)
     completed = []
 
-    def receive(i, streams):
-        completed.append(i)
-        observe(i, streams)
-
-    out, offsets = model.forward(x, state, chunks=[chunk], prefix_lengths={slot: start}, after_layer=receive)
+    out, offsets = model.forward(
+        x, state, chunks=[chunk], prefix_lengths={slot: start}, after_layer=lambda i, _: completed.append(i)
+    )
     assert offsets == {slot: end}
     assert completed == stage.layout.layers
     return out
+
+
+def packed_layer(mesh, layer, compare):
+    """Cross an SP boundary, then reuse dirty slots for the F1 control."""
+    golden = load_file(Path(os.environ["M5_GOLDEN"]) / f"0-L{layer}.safetensors")
+    x = golden["in"].reshape(-1, 3, golden["in"].shape[-1])
+    with isolated_layers(mesh, [layer], width=4, users=2) as ((model,), state, _):
+
+        def forward(chunks, prefix, offset):
+            starts = [c.actual_start for c in chunks]
+            order = torch.tensor(
+                pack_forward_tokens([list(range(i * CHUNK, (i + 1) * CHUNK)) for i in range(len(chunks))], starts, 4)
+            )
+            # Vary the repeated reference rows independently on each lane.
+            source = (order + order // CHUNK + offset * (CHUNK + 1)) % len(x)
+            dev = replay_input(mesh, x[source])
+            out = model(dev, state, chunks=chunks, prefix_lengths=prefix)
+            values = ttnn.to_torch(out, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh, mesh_shape=(4, 4), dims=(2, 3)))
+            live = torch.cat([torch.arange(c.actual_end - c.actual_start) + i * CHUNK for i, c in enumerate(chunks)])
+            return values[0].transpose(0, 1)[order.argsort()[live]].float()
+
+        initial = [PrefillChunk(0, 0, 672)]
+        chunks = [PrefillChunk(0, 672, 3232), PrefillChunk(0, 3232, 3297), PrefillChunk(1, 0, 123), EMPTY_CHUNK]
+        forward(initial, {0: 0}, 3)
+        actual = forward(chunks, {0: 672, 1: 0}, 0)
+        # Reuse dirty slots to exercise the zero-start path in both cache types.
+        forward(initial, {0: 0}, 3)
+        expected = torch.cat(
+            [forward([c], {c.slot_id: c.actual_start}, i) for i, c in enumerate(chunks) if not c.is_empty]
+        )
+        lengths = [c.actual_end - c.actual_start for c in chunks if not c.is_empty]
+        for lane, (a, b) in enumerate(zip(actual.split(lengths), expected.split(lengths), strict=True)):
+            compare(f"L{layer} packed lane {lane}", b, a, 0.99, 0.01)
 
 
 def _check_packed_first_chunk(mesh, model, state, read, record, serial, slot, score, serial_routes):
@@ -126,11 +154,11 @@ def replay_layer(mesh, model, state, read, compare, *, slot=0, packed=False):
     full = ttnn.to_torch(y, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh, mesh_shape=(4, 4), dims=(2, 3)))
     assert torch.isfinite(full).all()
     actual = first_chunk_streams(full, 1, n)[0].float()
-    failures = []
+    ok = True
 
     def score(name, a, b, *, limit=0.10):
-        if not compare(f"L{layer} {name}", b.float(), a.float(), 0.99, limit):
-            failures.append(name)
+        nonlocal ok
+        ok &= compare(f"L{layer} {name}", b.float(), a.float(), 0.99, limit)
 
     for i in range(3):
         score(f"stream={i}", actual[:, i], expected[:, i])
@@ -146,7 +174,7 @@ def replay_layer(mesh, model, state, read, compare, *, slot=0, packed=False):
             print(f"Flash placement layer={layer} matched={matched} picks={picks.numel()}")
     if packed:
         _check_packed_first_chunk(mesh, model, state, read, record, actual, slot, score, serial_routes)
-    assert not failures, failures
+    return ok
 
 
 def isolated_layer(mesh, layer, compare):
@@ -164,32 +192,20 @@ def stage_records():
     return rank, layers, root, checkpoint, manifest
 
 
-def _memory(mesh, label):
-    ttnn.synchronize_device(mesh)
-    v = ttnn.get_memory_view(mesh, ttnn.BufferType.DRAM)
-    print(
-        f"Flash DRAM {label} banks={v.num_banks} allocated={v.total_bytes_allocated_per_bank} free={v.total_bytes_free_per_bank} contiguous={v.largest_contiguous_bytes_free_per_bank}"
-    )
-
-
 def _isolate(mesh, model, state, cfg, compare):
     read = flash_stage_reader(mesh, model.stage, state, cfg)
-    failures = []
     packed = os.environ.get("M5_CHECK_F4_LAYERS") == "1"
+    ok = True
     for layer in model.layers:
-        try:
-            replay_layer(mesh, layer, state, read, compare, slot=state.kda_states.num_slots - 1, packed=packed)
-        except AssertionError as error:
-            failures.append((layer.layer, str(error)))
-            print("Flash parity failure", layer.layer, str(error)[:200])
+        ok &= replay_layer(mesh, layer, state, read, compare, slot=state.kda_states.num_slots - 1, packed=packed)
         if layer.ffn == "moe":
             # Materialize the F4 head and prove that it shares routed storage.
             moe = layer.feed_forward
             moe._weights(moe._block(4 * CHUNK, 4))
             assert len(moe._routed_w) == 1
-        _memory(mesh, f"layer_{layer.layer}")
+
     check_dsa_workspace(model)
-    return failures
+    return ok
 
 
 def resident_stage(mesh, compare):
@@ -199,22 +215,21 @@ def resident_stage(mesh, compare):
     ref = FlashWeights(checkpoint)
     model = None
     try:
-        _memory(mesh, "empty")
         folder = FlashAdapter().weight_cache_path(tuple(mesh.shape))
         model = FlashDecoderStage(mesh, ref, rank, users=16, forward_chunks=4, cache_path=folder)
         state = model.stage.allocate_caches(mesh)
-        _memory(mesh, "before_experts")
-        failures = _isolate(mesh, model, state, ref.cfg, compare)
-        assert not failures, failures
+
+        if not _isolate(mesh, model, state, ref.cfg, compare):
+            return
 
         # Exercise the sequential path only after every independent check passes.
         tokens = manifest["tokens"][:CHUNK]
-        out = run_stage_chunk(mesh, model, state, root, PrefillChunk(15, 0, len(tokens)), tokens, lambda *_: None)
+        out = run_stage_chunk(mesh, model, state, root, PrefillChunk(15, 0, len(tokens)), tokens)
         actual = ttnn.to_torch(out, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh, mesh_shape=(4, 4), dims=(2, 3)))
         actual = first_chunk_streams(actual, 1, len(tokens)).reshape(-1, 5632).float()
         expected = load_file(root / f"0-L{layers[-1]}.safetensors")["out"].float()
         compare(f"rank {rank} stage output", expected, actual, 0.99, 0.10)
-        _memory(mesh, "resident")
+
     finally:
         if model is not None:
             model.release_sub_device_managers()
