@@ -132,7 +132,7 @@ elif args and args[0].endswith("ttrun.py"):
         rankfile.write_text("".join(lines))
     # tt-run forwards no PREFILL_* variable to its ranks: drop the caller's measurement knobs, so a knob reaches the
     # runner only if the launch exports it.
-    for knob in ("PREFILL_VISIT_PLAN","PREFILL_INFLIGHT_DEPTH","PREFILL_LOOP_RETURN_INTERFACE","PREFILL_PP_LAYER_COUNTS", "PREFILL_USE_TRACE", "PREFILL_INDEXER_CACHE_DTYPE"):
+    for knob in ("PREFILL_VISIT_PLAN","PREFILL_LOOP_RETURN_INTERFACE","PREFILL_PP_LAYER_COUNTS", "PREFILL_USE_TRACE", "PREFILL_INDEXER_CACHE_DTYPE"):
         os.environ.pop(knob, None)
     sys.exit(shell_command())
 elif args and args[0].endswith("gen_pipeline_binding.py"):
@@ -1508,14 +1508,13 @@ class MultirankPccHarnessTests(unittest.TestCase):
         self.assertIn("TPS GATE FAIL", result.stdout + result.stderr)
 
     def test_glm54_visits(self):
-        for config, hosts, ranks, plan, knobs, depth in [
-            ("sc1_4x4", self.SC4_HOSTS[:1], 2, "glm54_pp2", {}, "2"),
-            ("sc1_4x4", self.SC4_HOSTS[:1], 2, "glm54_pp2", {"PREFILL_INFLIGHT_DEPTH": "4"}, "4"),
-            ("sc4_rr", self.SC4_HOSTS, 12, "glm54_pp8", {}, None),
+        for config, hosts, ranks, plan in [
+            ("sc1_4x4", self.SC4_HOSTS[:1], 2, "glm54_pp2"),
+            ("sc4_rr", self.SC4_HOSTS, 12, "glm54_pp8"),
         ]:
-            with self.subTest(config=config, knobs=knobs):
+            with self.subTest(config=config):
                 result, records = self.run_harness(
-                    "glm54", config=config, hosts=hosts, extra_env={"TEST_READY_RANKS": str(ranks)} | knobs
+                    "glm54", config=config, hosts=hosts, extra_env={"TEST_READY_RANKS": str(ranks)}
                 )
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 for name in ("runner", "producer"):
@@ -1523,7 +1522,6 @@ class MultirankPccHarnessTests(unittest.TestCase):
                     self.assertEqual(env["PREFILL_VISIT_PLAN"], plan)
                     if name == "producer":
                         self.assertNotIn(",", env["TEST_MPI_HOST"])
-                    self.assertEqual(env.get("PREFILL_INFLIGHT_DEPTH"), depth)
                     self.assertEqual(env["PREFILL_CHUNK_SIZE"], "2560")
                     self.assertEqual(env["PREFILL_MTP_LEVELS"], "1")
                     self.assertEqual(env["PREFILL_MTP_DECODE_LEVELS"], "4")
@@ -1561,7 +1559,6 @@ class MultirankPccHarnessTests(unittest.TestCase):
         for config, knob, value in (
             ("sc1_4x4", "PREFILL_PP_LAYER_COUNTS", "40,38"),
             ("sc1_4x4", "PREFILL_VISIT_PLAN", "glm54_pp8"),
-            ("sc4_rr", "PREFILL_INFLIGHT_DEPTH", "2"),
             ("sc4", "PREFILL_VISIT_PLAN", "glm54_pp8"),
         ):
             with self.subTest(config=config, knob=knob):

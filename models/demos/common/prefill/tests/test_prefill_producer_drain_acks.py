@@ -56,7 +56,6 @@ def run_main(monkeypatch):
         pushes = []
         stats = types.SimpleNamespace(
             total_chunks=CHUNKS,
-            total_tokens=CHUNKS * 1024,
             total_pushes=CHUNKS,
             completed=1,
             wall_s=1.0,
@@ -112,12 +111,10 @@ def test_drain_acks_passes_when_every_ack_arrives(run_main):
     assert [p[-1] for p in pushes] == [b"\0" * METADATA_BYTES]  # the SHUTDOWN sentinel
 
 
-@pytest.mark.parametrize("depth", [2, 4])
-def test_visits_close_warmup_rewind_and_short_final_group(run_main, monkeypatch, depth):
+def test_visits_close_the_stream_before_a_wait(run_main, monkeypatch):
     import struct
 
     monkeypatch.setenv("PREFILL_VISIT_PLAN", "glm54_pp2")
-    monkeypatch.setenv("PREFILL_INFLIGHT_DEPTH", str(depth))
     monkeypatch.setenv("PREFILL_PRODUCER_WARMUP_CHUNKS", "1")
     monkeypatch.setattr(producer, "MTP_LEVELS", 1)
     monkeypatch.setattr(producer, "MTP_DECODE_LEVELS", 4)
@@ -127,9 +124,6 @@ def test_visits_close_warmup_rewind_and_short_final_group(run_main, monkeypatch,
     waits = []
     rc, connected, records = run_main(drain_acks=True, chunks=pushes, waits=waits)
     assert (rc, connected) == (0, True)
-    if depth == 2:
-        assert waits == [(2, 110), (4, 330), (6, 550)]
-        return
     assert waits == [(2, 110), (5, 330), (8, 550)]
     assert [struct.unpack("iii", r[-1]) for r in records[:-1]] == [
         (0, 0, 1024),
@@ -141,21 +135,6 @@ def test_visits_close_warmup_rewind_and_short_final_group(run_main, monkeypatch,
         (0, 1024, 1500),
         (0, 0, 0),
     ]
-
-
-def test_a_stream_closes_only_before_a_wait(run_main, monkeypatch):
-    import struct
-
-    monkeypatch.setenv("PREFILL_VISIT_PLAN", "glm54_pp8")
-    monkeypatch.setattr(producer, "NUM_LAYERS", 106)
-    monkeypatch.setattr(producer, "NUM_ACK_LAYERS", 106)
-    monkeypatch.setattr(producer, "MTP_LEVELS", 1)
-    monkeypatch.setattr(producer, "MTP_DECODE_LEVELS", 4)
-    pushes = [producer.ChunkPush(0, i, i * 1024, (i + 1) * 1024, 4096) for i in range(4)]
-    rc, connected, records = run_main(drain_acks=True, chunks=pushes, waits=[])
-    assert (rc, connected) == (0, True)
-    ends = [struct.unpack("iii", r[-1])[2] for r in records[:-1]]
-    assert ends == [1024, 2048, 3072, 4096, 0]
 
 
 def test_visit_warmup_requires_a_drain_and_shuts_down_on_a_short_count(run_main, monkeypatch):

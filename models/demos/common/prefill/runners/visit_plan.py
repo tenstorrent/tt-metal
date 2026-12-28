@@ -2,14 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """GLM-5.4 pipeline visits. Positions count layer executions, stages own physical blocks.
 
-The global order of one chunk comes from the reference schedule. Each rank executes the same
-rounds, filtering for its own compute and receives. A directed link has one receiver backing
-buffer. Drain it to a chunk's destination and reclaim both leases before the next round.
+The global order of one chunk comes from the reference schedule. A directed link has one receiver
+backing buffer. Drain it to a chunk's destination and reclaim both leases before the next round.
 
-Two schedules place visits in rounds. A grouped plan drains at most ``depth`` chunks completely
-before it admits more (``rounds``). A streamed plan admits a chunk every ``interval`` rounds and
-runs visit i of chunk c in round ``c * interval + starts[i]`` (``stream``). That order is fixed, so
-every host of a stage takes the same steps from its own links, with no agreement between ranks.
+A chunk is admitted every ``interval`` rounds, and visit i of chunk c runs in round
+``c * interval + starts[i]`` (``stream``). That order is fixed, so every host of a stage takes the
+same steps from its own links, with no agreement between ranks.
 """
 
 from __future__ import annotations
@@ -35,8 +33,8 @@ class Visit:
 class VisitPlan:
     schedule: PassSchedule
     visits: tuple[Visit, ...]
-    depth: int  # retention lanes per owner, and the group size of a grouped plan
-    interval: int = 0  # rounds between admissions, 0 for a grouped plan
+    depth: int = 1  # retention lanes per owner
+    interval: int = 0  # rounds between admissions
     starts: tuple[int, ...] = ()  # round of each visit relative to its chunk's admission
     host_return: bool = False  # the loop return goes through host memory instead of the fabric
 
@@ -75,10 +73,6 @@ class VisitPlan:
     def ack_ids(self, stage: int) -> list[int]:
         return [pos for v in self.local(stage) for pos in range(v.start, v.stop)]
 
-    @property
-    def revisits(self) -> bool:
-        return len(self.visits) > self.num_stages
-
     def link_extras(self, link: tuple[int, int]) -> tuple[bool, bool, tuple[int, ...]]:
         """(top-k, gate input, KV layers). A directed link has one fixed segment layout, including on return visits."""
         arrivals = [b for a, b in zip(self.visits, self.visits[1:]) if (a.stage, b.stage) == link]
@@ -110,36 +104,6 @@ class VisitPlan:
             if step != (None, None):
                 yield step
 
-    def rounds(self, count: int) -> list[list[tuple[int, int]]]:
-        """(visit index, group slot) per operation. One sender and one receiver per stage per round.
-
-        An input arrives at the end of a round. Prefer earlier visits, and maintain chunk order
-        at every visit. This permits opposing transfers without two grants in one lease group.
-        Closing a partial group never depends on the next group's inputs.
-        """
-        if not 1 <= count <= self.depth:
-            raise ValueError(f"group of {count} outside depth {self.depth}")
-        done = [0] * len(self.visits)
-        result = []
-        while done[-1] != count:
-            busy, receiving, operations = set(), set(), []
-            for i, v in enumerate(self.visits):
-                if done[i] == (done[i - 1] if i else count) or v.stage in busy:
-                    continue
-                if i + 1 < len(done):
-                    dst = self.visits[i + 1].stage
-                    if dst in receiving:
-                        continue
-                    receiving.add(dst)
-                busy.add(v.stage)
-                operations.append((i, done[i]))
-            if not operations:
-                raise RuntimeError(f"stalled visit order at {done}")
-            for i, _ in operations:
-                done[i] += 1
-            result.append(operations)
-        return result
-
 
 def streamed(plan: VisitPlan, interval: int, starts: tuple[int, ...]) -> VisitPlan:
     """Check a periodic schedule and size its retention lanes.
@@ -169,7 +133,6 @@ def owner_visits(
     schedule: PassSchedule,
     indexer_types: list,
     cuts: tuple[int, ...],
-    depth: int,
     shared_edges: tuple[int, int] = (0, 0),
 ) -> VisitPlan:
     """Cut before each of the physical layers ``cuts``. A loop layer's owner runs it in both passes.
@@ -180,8 +143,6 @@ def owner_visits(
     """
     from bisect import bisect_right
 
-    if not 1 <= depth <= 4:
-        raise ValueError("PREFILL_INFLIGHT_DEPTH must be in 1..4")
     if not cuts or tuple(sorted(set(cuts))) != cuts or cuts[0] <= 0 or cuts[-1] >= schedule.num_layers:
         raise ValueError(f"invalid stage cuts {cuts}")
     if len(indexer_types) != schedule.num_layers or indexer_types[0] != "full":
@@ -214,7 +175,7 @@ def owner_visits(
                 if k == 2 and owner == stage and first_pass[layer] == visits[-1].stage
             )
         visits.append(Visit(stage, start, stop, seed, inside, kv_layers=kv_layers))
-    plan = VisitPlan(schedule, tuple(visits), depth)
+    plan = VisitPlan(schedule, tuple(visits))
     if not any(len(plan.local(rank)) == 2 for rank in range(plan.num_stages)):
         raise ValueError("ping-pong needs a stage boundary inside the loop")
     for stage in range(plan.num_stages):
@@ -228,17 +189,17 @@ def owner_visits(
     return plan
 
 
-# GLM-5.4's plans by PREFILL_VISIT_PLAN. ``cuts`` and ``shared_edges`` are owner_visits' arguments.
-# glm54_pp8 streams with the loop return through host memory. The twelve visits' starts leave the return three rounds,
-# and give S2, S3, S4 and S5 their two passes in alternate rounds.
+# GLM-5.4's plans by PREFILL_VISIT_PLAN. ``cuts`` and ``shared_edges`` are owner_visits' arguments. Both admit a chunk
+# every INTERVAL rounds and give a loop stage its two passes in alternate rounds. glm54_pp8's starts leave its loop
+# return through host memory three rounds.
+INTERVAL = 2
 _PLANS = {
-    "glm54_pp2": dict(stages=2, cuts=(40,)),
+    "glm54_pp2": dict(cuts=(40,), shared_edges=(0, 0), starts=(0, 1, 3, 4), host_return=False),
     "glm54_pp8": dict(
-        stages=8,
         cuts=(14, 26, 33, 39, 46, 54, 65),
         shared_edges=(1, 3),
-        interval=2,
         starts=(0, 1, 2, 3, 4, 6, 9, 10, 11, 13, 14, 15),
+        host_return=True,
     ),
 }
 
@@ -247,18 +208,13 @@ def configured_plan(env: Mapping[str, str], model: str, stages: int | None = Non
     """Resolve the same visit plan in the launcher, runner and producer."""
     name = env.get("PREFILL_VISIT_PLAN", "")
     if not name:
-        if "PREFILL_INFLIGHT_DEPTH" in env:
-            raise ValueError("PREFILL_INFLIGHT_DEPTH requires PREFILL_VISIT_PLAN")
         return None
     placement = _PLANS.get(name)
-    if placement is None or model != "glm_5_4" or (stages is not None and placement["stages"] != stages):
+    if placement is None or model != "glm_5_4" or (stages is not None and len(placement["cuts"]) + 1 != stages):
         raise ValueError(f"invalid PREFILL_VISIT_PLAN={name!r} for {model} on {stages} stages")
     for key in ("PREFILL_PP_LAYER_COUNTS", "PREFILL_PP_LAYER_OFFSET"):
         if env.get(key):
             raise ValueError(f"{key} conflicts with PREFILL_VISIT_PLAN")
-    interval = placement.get("interval")
-    if interval and "PREFILL_INFLIGHT_DEPTH" in env:
-        raise ValueError(f"PREFILL_INFLIGHT_DEPTH sizes groups, and {name} streams its chunks")
     from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import pass_schedule
     from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import glm_5_4_hf_config
 
@@ -266,8 +222,5 @@ def configured_plan(env: Mapping[str, str], model: str, stages: int | None = Non
     schedule = pass_schedule(config)
     if int(env.get("PREFILL_NUM_LAYERS", len(schedule))) != len(schedule):
         raise ValueError("PREFILL_NUM_LAYERS: a visit plan requires the complete pass schedule")
-    depth = int(env.get("PREFILL_INFLIGHT_DEPTH", 2))
-    plan = owner_visits(schedule, config.indexer_types, placement["cuts"], depth, placement.get("shared_edges", (0, 0)))
-    if not interval:
-        return plan
-    return streamed(replace(plan, host_return=True), interval, placement["starts"])
+    plan = owner_visits(schedule, config.indexer_types, placement["cuts"], placement["shared_edges"])
+    return streamed(replace(plan, host_return=placement["host_return"]), INTERVAL, placement["starts"])

@@ -46,8 +46,8 @@ class Pair:
         server.close()
         self.out = {b: lanes(depth) for b in BLOCKS}
         self.inbox = [{b: lanes(1)[0] for b in BLOCKS} for _ in range(depth)]
-        self.tx = {b: hr.ReturnSender(self.socks[b], TOKEN, b, self.out[b]) for b in BLOCKS}
-        self.rx = hr.ReturnReceiver(links, TOKEN, self.inbox)
+        self.tx = {b: hr.ReturnSender(self.socks[b], b, self.out[b]) for b in BLOCKS}
+        self.rx = hr.ReturnReceiver(links, self.inbox)
 
     def send(self, block, r, before=lambda: None):
         if r.status:
@@ -85,14 +85,14 @@ def test_lanes_wrap_across_epochs(pair):
         for c in range(chunks + 1):
             r = record(c, epoch, status=int(c == chunks))
             if c >= 2:
-                assert pair.rx.wait(c - 2, 5).status == 0
+                assert pair.rx.wait(c - 2, 5) == 0
                 pair.check(c - 2)
                 pair.rx.release(c - 2)
             pair.rx.reserve(r)
             for b in BLOCKS:
                 pair.send(b, r)
         for c in range(max(0, chunks - 1), chunks + 1):
-            assert pair.rx.wait(c, 5).status == int(c == chunks)
+            assert pair.rx.wait(c, 5) == int(c == chunks)
             pair.rx.release(c)
         for tx in pair.tx.values():
             tx.drain(5)
@@ -112,7 +112,7 @@ def test_a_late_half_holds_back_later_chunks(pair, late):
         waiting = pool.submit(pair.rx.wait, 0, 5)
         assert not futures.wait([waiting], 0.2).done
         gate.set()
-        assert waiting.result(5).status == 0
+        assert waiting.result(5) == 0
     for c in range(3):
         pair.rx.wait(c, 5)
         pair.check(c)
@@ -123,7 +123,7 @@ def test_a_failed_half_marks_the_chunk(pair):
     pair.rx.reserve(record(0))
     pair.send(BLOCKS[0], record(0))
     pair.send(BLOCKS[1], record(0, status=4))
-    assert pair.rx.wait(0, 5).status == 4
+    assert pair.rx.wait(0, 5) == 4
     pair.rx.release(0)
     pair.rx.drain()
 
@@ -146,8 +146,8 @@ def test_a_sender_waits_for_its_own_lane(pair, expect_error):
     gate.set()
 
 
-def raw_frame(r, rows=BLOCKS[0], token=TOKEN, size=sum(SIZES)):
-    return hr._FRAME.pack(token, *astuple(r), *rows, size) + b"\0" * size
+def raw_frame(r):
+    return hr._FRAME.pack(*astuple(r)) + b"\0" * sum(SIZES)
 
 
 @pytest.mark.parametrize(
@@ -158,16 +158,12 @@ def raw_frame(r, rows=BLOCKS[0], token=TOKEN, size=sum(SIZES)):
         ([raw_frame(record(0, slot=5))], "is due"),
         ([raw_frame(record(0, levels=0))], "is due"),
         ([raw_frame(record(0, visit=5))], "is due"),
-        ([raw_frame(record(0), rows=(2, 4))], "foreign"),
-        ([raw_frame(record(0), token=b"x" * 16)], "foreign"),
-        ([raw_frame(record(0), size=64)], "carries 64 bytes"),
-        ([raw_frame(record(0, status=4), size=64)], "carries 64 bytes"),
         ([raw_frame(record(0)), raw_frame(record(0))], "not asked for"),
         ([raw_frame(record(0))[:-1]], "closed inside"),
         ([raw_frame(record(0))[:20]], "header bytes"),
         ([], "header bytes with 1 returns due"),
     ],
-    ids="epoch order slot mtp visit rows launch short fault-payload duplicate torn-payload torn-header peer-gone".split(),
+    ids="epoch order slot mtp visit duplicate torn-payload torn-header peer-gone".split(),
 )
 def test_bad_frames_stop_the_receiver(pair, frames, message, expect_error):
     pair.rx.reserve(record(0))

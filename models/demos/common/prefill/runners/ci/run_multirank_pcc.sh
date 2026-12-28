@@ -319,15 +319,7 @@ case "${MODEL}" in
            -z "${PREFILL_PP_LAYER_COUNTS:-}${PREFILL_PP_LAYER_OFFSET:-}" ]] ||
           { echo "glm54 ${CONFIG} runs ${PLAN} without PREFILL_PP_LAYER_COUNTS or an offset" >&2; exit 2; }
         VISITS=" export PREFILL_VISIT_PLAN=${PLAN};"
-        if [ "${CONFIG}" = sc4_rr ]; then
-          [ -z "${PREFILL_INFLIGHT_DEPTH:-}" ] ||
-            { echo "glm54 sc4_rr streams its chunks, PREFILL_INFLIGHT_DEPTH sizes sc1_4x4's groups" >&2; exit 2; }
-          RUNNER_ENV+=" export PREFILL_LOOP_RETURN_INTERFACE=${TCP_INTERFACE};"
-        else
-          DEPTH=${PREFILL_INFLIGHT_DEPTH:-2}
-          [[ "${DEPTH}" =~ ^[1-4]$ ]] || { echo "PREFILL_INFLIGHT_DEPTH=${DEPTH} must be 1..4" >&2; exit 2; }
-          VISITS+=" export PREFILL_INFLIGHT_DEPTH=${DEPTH};"
-        fi
+        [ "${CONFIG}" = sc4_rr ] && RUNNER_ENV+=" export PREFILL_LOOP_RETURN_INTERFACE=${TCP_INTERFACE};"
         # Unlike the unrolled stages, visits ack their layers from the host. A D2H record has no layer ID, its place
         # in the chunk's sequence gives it, and a stage's two visits interleave the records of different chunks.
         RUNNER_ENV+=" export PREFILL_LAYER_ACK_D2H=0;"
@@ -350,7 +342,7 @@ case "${MODEL}" in
           PRODUCER_ENV+=" export PREFILL_PRODUCER_INTERLEAVE=${PREFILL_PRODUCER_INTERLEAVE};"
         ;;
       *)
-        [ -z "${PREFILL_VISIT_PLAN:-}${PREFILL_INFLIGHT_DEPTH:-}" ] ||
+        [ -z "${PREFILL_VISIT_PLAN:-}" ] ||
           { echo "glm54 ${CONFIG} runs without visits, use sc1_4x4 or sc4_rr" >&2; exit 2; }
         ;;
     esac

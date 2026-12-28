@@ -711,7 +711,6 @@ class RunStats:
     completed: int
     wall_s: float
     total_chunks: int = 0
-    total_tokens: int = 0
 
 
 class _ChunkRetireClock:
@@ -781,7 +780,6 @@ def run_schedule(cfg: ProducerConfig, *, push_fn, now_fn=time.perf_counter, slee
     push_ms: list = []
     total_pushes = 0
     total_chunks = 0
-    total_tokens = 0
     completed = 0
     round_robin_cursor = -1
     start = now_fn()
@@ -820,12 +818,11 @@ def run_schedule(cfg: ProducerConfig, *, push_fn, now_fn=time.perf_counter, slee
                 next_req_id += 1
 
     def send(runs: list) -> None:
-        nonlocal total_pushes, total_chunks, total_tokens
+        nonlocal total_pushes, total_chunks
         pushes = [push for _, run in runs for push in run]
         push_ms.append(push_fn(pushes))
         total_pushes += 1
         total_chunks += len(pushes)
-        total_tokens += sum(p.actual_end - p.actual_start for p in pushes)
         for slot, run in runs:
             for push in run:
                 advance(slot, push)
@@ -894,7 +891,6 @@ def run_schedule(cfg: ProducerConfig, *, push_fn, now_fn=time.perf_counter, slee
         completed=completed,
         wall_s=now_fn() - start,
         total_chunks=total_chunks,
-        total_tokens=total_tokens,
     )
 
 
@@ -2145,9 +2141,8 @@ def main() -> None:
         return
 
     cfg = _config_from_env()
-    grouped = plan is not None and plan.revisits
-    if grouped and not (cfg.verify or cfg.drain_acks):
-        logger.error("[producer] visit groups need a completion drain before warm-up or slot reuse")
+    if plan and not (cfg.verify or cfg.drain_acks):
+        logger.error("[producer] visits need a completion drain before warm-up or slot reuse")
         sys.exit(1)
     if world_size > 1 and not cfg.verify:
         logger.error("[producer] multi-rank requires PREFILL_PRODUCER_CHECK_PCC=1 (all ranks verify).")
@@ -2204,19 +2199,19 @@ def main() -> None:
         else:
             logger.info("[producer] exiting (the runner keeps its sync-op loop running).")
 
-    pending = issued = 0
+    streaming, issued = False, 0
     slot_ends = {}
 
-    def close_group():
-        # An empty one-chunk H2D record closes a partial group. It never earns a completion.
-        nonlocal pending
-        if pending:
+    def close_stream():
+        # An empty H2D record ends the visits' stream. It never earns a completion.
+        nonlocal streaming
+        if streaming:
             rows, mtp, _ = _shutdown_payload()
             _push(service, payload_bytes, rows, mtp, _pack_metadata([EMPTY_CHUNK]))
-            pending = 0
+            streaming = False
 
     def wait_for_visits():
-        # Even after a group closes, remote MTP completions can trail local records
+        # Even after a stream closes, remote MTP completions can trail local records
         # in the asynchronous router. Never publish an overlapping key twice.
         service.barrier()
         expected = chunk_layers * issued
@@ -2232,15 +2227,14 @@ def main() -> None:
         slot_ends.clear()
 
     def push_forward(pushes: list) -> float:
-        nonlocal pending, issued
-        if grouped:
+        nonlocal streaming, issued
+        if plan:
             (push,) = pushes
             if push.actual_start < slot_ends.get(push.slot_id, 0):
-                close_group()
+                close_stream()
                 wait_for_visits()
             slot_ends[push.slot_id] = push.actual_end
-            # A full group drains by itself. A stream stays open until its end record.
-            pending = pending + 1 if plan.interval else (pending + 1) % plan.depth
+            streaming = True
             issued += 1
         for p in pushes:
             logger.info(
@@ -2268,8 +2262,8 @@ def main() -> None:
             retire_clock.warmup = True
             for i in range(0, len(warmup), FORWARD_CHUNKS):
                 push_forward(warmup[i : i + FORWARD_CHUNKS])
-            close_group()
-            if grouped:
+            close_stream()
+            if plan:
                 wait_for_visits()
             else:
                 service.barrier()
@@ -2278,7 +2272,7 @@ def main() -> None:
             logger.info("[producer] warmup complete; starting the measured request")
 
         stats = run_schedule(cfg, push_fn=push_forward)
-        close_group()
+        close_stream()
         service.barrier()
         # One completion per layer per chunk; chunk_layers is what the runner emits (KV-writing layers plus
         # MTP/DFlash extras), not NUM_LAYERS. The count is cumulative, so it includes the warm-up.
@@ -2289,14 +2283,14 @@ def main() -> None:
             drain.stop()
 
     sorted_ms = sorted(stats.push_ms)
-    total_tokens = stats.total_tokens
+    total_tokens = stats.total_chunks * CHUNK_SIZE
     packing = ""
     if FORWARD_CHUNKS > 1:
         fill = stats.total_chunks / (stats.total_pushes * FORWARD_CHUNKS) if stats.total_pushes else 0.0
         packing = f"chunks={stats.total_chunks} forward_chunks={FORWARD_CHUNKS} fill={fill:.2f} "
     logger.info(
         f"[producer] DONE wall={stats.wall_s:.1f}s pushes={stats.total_pushes} requests={stats.completed} "
-        f"{packing}tokens={total_tokens} push_rate={total_tokens / stats.wall_s if stats.wall_s else 0:.0f} tok/s "
+        f"{packing}tokens={total_tokens} throughput={total_tokens / stats.wall_s if stats.wall_s else 0:.0f} tok/s "
         f"push_ms p50={_percentile(sorted_ms, 0.5):.1f} p90={_percentile(sorted_ms, 0.9):.1f} "
         f"p99={_percentile(sorted_ms, 0.99):.1f}"
     )

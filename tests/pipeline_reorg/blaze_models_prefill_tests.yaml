@@ -1603,8 +1603,8 @@
 
 
 # GLM-5.4's loop on two 4x4 stages of one Galaxy, each visited in both passes (tt/glm54/visits.md). One
-# 1,044,480-token request, one slot, chunks in groups of two (PREFILL_INFLIGHT_DEPTH). It must complete all 110 layer acks per chunk, measure a
-# throughput and end in finite output. This placement has no throughput target.
+# 1,044,480-token request, one slot. It must complete all 110 layer acks per chunk, measure a throughput and end in
+# finite output. This placement has no throughput target.
 - name: "(GLM-5.4-744B) loop visits on two tray halves, 1M@2560, SC1"
   cmd: |
     set -euo pipefail

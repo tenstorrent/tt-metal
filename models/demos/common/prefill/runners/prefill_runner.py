@@ -303,7 +303,7 @@ H2D_METADATA_SIZE_BYTES = metadata_size_bytes(FORWARD_CHUNKS, MEDIA_MAX_REFS)
 # With MTP the D2D record carries one provided-levels word per chunk after the chunk metadata.
 MTP_LEVEL_WORDS = FORWARD_CHUNKS if MTP_LEVELS else 0
 VISIT_PLAN = configured_plan(os.environ, ADAPTER.name) if ADAPTER else None
-REVISITS = VISIT_PLAN is not None and VISIT_PLAN.revisits
+REVISITS = VISIT_PLAN is not None
 # A visit record also carries its visit, retention lane and status flags.
 VISIT_WORDS = 3
 _STREAM_END, _STREAM_SHUTDOWN, _STREAM_FAULT = 1, 2, 4
@@ -1087,8 +1087,20 @@ class SocketBuffers:
         self.drain_trace = self.send_trace = None
 
 
+def _print_free_dram(mesh_device, who: str) -> None:
+    dram = ttnn.get_memory_view(mesh_device, ttnn.BufferType.DRAM)
+    mib = 1 << 20
+    print(
+        f"{who} DRAM after trace capture, num_users={NUM_USERS}: "
+        f"free {dram.total_bytes_free_per_bank / mib:.1f} MiB/bank, "
+        f"largest free block {dram.largest_contiguous_bytes_free_per_bank / mib:.1f} MiB/bank, "
+        f"bank {dram.total_bytes_per_bank / mib:.1f} MiB",
+        flush=True,
+    )
+
+
 class _VisitClock:
-    """PREFILL_D2D_TIMING's stamps for streamed visits, taken where the host blocks anyway.
+    """PREFILL_D2D_TIMING's stamps for visits, taken where the host blocks anyway.
 
     A visit counts from its dispatch, or from the end of the visit before it if that is later, to a device event after
     it. So it includes any wait for the link of the send before it. The event is read back before the next blocking
@@ -1133,7 +1145,7 @@ class _VisitClock:
 
 
 class _HostReturn:
-    """The loop return of a streamed plan: this rank's device copies around host_return's connections.
+    """The loop return through host memory: this rank's device copies around host_return's connections.
 
     A host lane holds every local chip's pages as they lie on the device, so nothing is tiled or converted. Both copies
     are queued in order with the visit's other work, and the event wait of a read is on the sending thread.
@@ -1168,7 +1180,7 @@ class _HostReturn:
                     address = host_return.pack_address(server.getsockname(), token)
                     ttnn.distributed_context_send_bytes(address, p.sender_rank, _RETURN_TAG)
                 links = host_return.accept_all(server, token, digest, blocks, 60)
-            self.receiver = host_return.ReturnReceiver(links, token, lanes)
+            self.receiver = host_return.ReturnReceiver(links, lanes)
         elif rank in {p.sender_rank for p in pairs}:
             block = next(tuple(p.rows) for p in pairs if p.sender_rank == rank)
             raw, self.hosts = self._allocate(plan.depth, block, segments)
@@ -1180,9 +1192,8 @@ class _HostReturn:
             )
             link = host_return.connect(address, token, digest, block, 60)
             link.settimeout(self.timeout)
-            log = (lambda text: logger.info(f"[pp rank {rank}] HOST_RETURN sent {text}")) if D2D_TIMING else None
             lanes = [[buf for seg in lane for buf in seg.values()] for lane in raw]
-            self.sender = host_return.ReturnSender(link, token, block, lanes, log)
+            self.sender = host_return.ReturnSender(link, block, lanes)
 
     def _allocate(self, depth, rows, segments):
         """Per lane and segment: the bytes of each local shard, and one host tensor over them. Writing every byte here
@@ -1235,22 +1246,15 @@ class _HostReturn:
     def take(self, chunk, inbox) -> int:
         """Wait for all rows of ``chunk``, queue their write to the visit's inbox and free the lane. Returns its status."""
         begin = time.perf_counter()
-        arrival = self.receiver.wait(chunk, self.timeout)
-        ready = time.perf_counter()
-        if not arrival.status:
+        status = self.receiver.wait(chunk, self.timeout)
+        if D2D_TIMING:
+            waited = (time.perf_counter() - begin) * 1000
+            logger.info(f"[pp rank {self.rank}] HOST_RETURN chunk={chunk} wait_ms={waited:.3f}")
+        if not status:
             for src, dst in zip(self.hosts[chunk % len(self.hosts)], inbox, strict=True):
                 ttnn.copy_host_to_device_tensor(src, dst)
         self.receiver.release(chunk)
-        if D2D_TIMING:
-            now = time.perf_counter()
-            ends = [end for _, end in arrival.stamps.values()]
-            logger.info(
-                f"[pp rank {self.rank}] HOST_RETURN took {arrival.record} wait_ms={(ready-begin)*1e3:.3f} "
-                f"write_ms={(now-ready)*1e3:.3f} early_ms={(begin-max(ends))*1e3:.3f} "
-                f"skew_ms={(max(ends)-min(ends))*1e3:.3f} loop_ms={(max(ends)-arrival.reserved)*1e3:.3f} "
-                + " ".join(f"recv{r[0]}_ms={(b-a)*1e3:.3f}" for r, (a, b) in sorted(arrival.stamps.items()))
-            )
-        return arrival.status
+        return status
 
     def drain(self) -> None:
         if self.sender:
@@ -1285,8 +1289,6 @@ class _VisitIO:
             self.host = SocketBuffers(
                 _make_socket_metadata_buffer(self.mesh, H2D_METADATA_SIZE_BYTES), tokens=ids[0], overhang=ids[1]
             )
-            if not plan.interval:  # A stream runs its first visit on the drained record itself.
-                self._reserve(0, [x for x in ids if x is not None])
         for link in plan.links:
             if self.stage not in link:
                 continue
@@ -1441,117 +1443,7 @@ class _VisitIO:
                     )
                 )
             self._capture_visit_transfers(runtime)
-        dram = ttnn.get_memory_view(self.mesh, ttnn.BufferType.DRAM)
-        print(
-            f"[pp rank {self.rank}] DRAM after trace capture, num_users={NUM_USERS}: "
-            f"free {dram.total_bytes_free_per_bank/2**20:.1f} MiB/bank, "
-            f"largest free block {dram.largest_contiguous_bytes_free_per_bank/2**20:.1f} MiB/bank",
-            flush=True,
-        )
-
-    def _read_host_group(self, ready):
-        count = 0
-        if self.host is not None:
-            while count < self.plan.depth:
-                ids, mtp, meta = _socket_next(self.h2d, self.host, NUM_MTP_TOKENS)
-                if _is_shutdown_sentinel(meta):
-                    if count:
-                        raise ValueError("shutdown before the producer closed its partial group")
-                    break
-                if meta["chunks"][0].is_empty:
-                    if not count:
-                        raise ValueError("empty visit group")
-                    break
-                meta["provided_levels"] = mtp_provided_levels(mtp, meta) if MTP_LEVELS else 0
-                ready[0, count] = meta
-                self._store(0, count, [ids, mtp] if MTP_LEVELS else [ids])
-                count += 1
-        return count
-
-    def _receive_group(self, ready):
-        # Shutdown follows the final drained group. A malformed marker must reach every
-        # participant too, before anyone enters the first visit's collectives.
-        error = None
-        try:
-            count = self._read_host_group(ready)
-        except Exception as exc:
-            error = exc
-            count = self.plan.depth + 1
-        counts = ttnn.distributed_context_allgather_int(count)
-        if max(counts) > self.plan.depth:
-            raise RuntimeError("invalid visit group from producer") from error
-        return counts[0]
-
-    def _step(self, operations, runtime, caches, ready, extents):
-        send = receive = None
-        error = None
-        try:
-            for i, lane in operations:
-                v = self.plan.visits[i]
-                following = self.plan.visits[i + 1] if i + 1 < len(self.plan.visits) else None
-                if following and following.stage == self.stage:
-                    receive = ((v.stage, self.stage), i + 1, lane)
-                if v.stage != self.stage:
-                    continue
-                meta = ready.pop((i, lane))
-                slot, start, end = meta["slot_id"], meta["actual_start"], meta["actual_end"]
-                stamp = time.perf_counter()
-                inputs = self.inbox[i, lane]
-                out = runtime.run_visit(
-                    i,
-                    lane,
-                    inputs,
-                    caches,
-                    slot,
-                    start,
-                    end,
-                    provided_levels=meta.get("provided_levels", 0),
-                )
-                if following:
-                    send = self._prepare_send(i, out, dict(meta, visit=i + 1, lane=lane))
-                else:
-                    # The terminal visit runs in input order. A rewind replaces the warm-up extent.
-                    extents[slot] = end
-                if D2D_TIMING:
-                    ttnn.synchronize_device(self.mesh)
-                    logger.info(
-                        f"[pp rank {self.rank}] VISIT_TIMING visit={i} lane={lane} slot={slot} start={start} "
-                        f"compute_ms={(time.perf_counter()-stamp)*1000:.3f}"
-                    )
-        except Exception as exc:
-            error = exc
-        # Nobody grants a receive when a peer has failed to prepare its send.
-        if any(ttnn.distributed_context_allgather_int(int(error is not None))):
-            raise RuntimeError(f"failed to prepare visits {operations} on rank {self.rank}") from error
-        transfer_start = time.perf_counter()
-        if receive:
-            link, i, lane = receive
-            inbound, _ = self.rx[link]
-            inbound.release_fabric_links()
-        if send:
-            outbound = send[0]
-            self._send(*send)
-        try:
-            if receive:
-                meta = self._receive(i, lane)
-                if (meta["visit"], meta["lane"]) != (i, lane):
-                    raise RuntimeError(f"expected visit {i} lane {lane}, got {meta}")
-                ready[i, lane] = meta
-        except Exception as exc:
-            error = exc
-        finally:
-            if receive:
-                inbound.wait_for_fabric_links()
-            if send:
-                outbound.wait_for_fabric_links()
-        if D2D_TIMING and receive:
-            ttnn.synchronize_device(self.mesh)
-            logger.info(
-                f"[pp rank {self.rank}] VISIT_TIMING visit={i} lane={lane} "
-                f"transfer_ms={(time.perf_counter()-transfer_start)*1000:.3f}"
-            )
-        if any(ttnn.distributed_context_allgather_int(int(error is not None))):
-            raise RuntimeError(f"failed to drain visits {operations} on rank {self.rank}") from error
+        _print_free_dram(self.mesh, f"[pp rank {self.rank}]")
 
     def _read_stream(self, before_read=None):
         """S0's next chunk. The producer's empty record ends an epoch, its shutdown record ends the service."""
@@ -1703,7 +1595,7 @@ class _VisitIO:
         msg = dict(meta, visit=i + 1, lane=chunk % self.plan.depth, status=status)
         return self._prepare_send(i, None if status else out, msg)
 
-    def _run_stream(self, runtime, caches):
+    def run(self, runtime, caches):
         extents = {}
         first = self._read_stream() if self.host is not None else None
         # A service stopped before its first chunk has nothing to capture.
@@ -1716,29 +1608,6 @@ class _VisitIO:
             ttnn.distributed_context_barrier()
         while not _shutdown and self._stream_epoch(runtime, caches, extents, first):
             first = None
-        return extents
-
-    def run(self, runtime, caches):
-        if self.plan.interval:
-            return self._run_stream(runtime, caches)
-        prepared = False
-        extents = {}
-        while not _shutdown:
-            ready = {}
-            count = self._receive_group(ready)
-            if not count:
-                break
-            if not prepared:
-                with watch_visit(self.rank, "socket warm-up and capture", warmup=True):
-                    self._capture(runtime, caches)
-                    # Shorter stages must not start their per-round deadline while peers still capture.
-                    ttnn.distributed_context_barrier()
-                prepared = True
-            for operations in self.plan.rounds(count):
-                with watch_visit(self.rank, operations), _with_hang_timeout(self.mesh):
-                    self._step(operations, runtime, caches, ready, extents)
-            assert not ready
-        ttnn.synchronize_device(self.mesh)
         return extents
 
     def close(self):
@@ -2371,7 +2240,6 @@ def _assert_ranks_agree_on_config(rank: int, num_ranks: int) -> None:
 
     fields = {
         "PREFILL_VISIT_PLAN": os.environ.get("PREFILL_VISIT_PLAN"),
-        "PREFILL_INFLIGHT_DEPTH": os.environ.get("PREFILL_INFLIGHT_DEPTH"),
         "PREFILL_MODEL": os.environ.get("PREFILL_MODEL"),
         "adapter": ADAPTER.name,
         "num_layers": NUM_LAYERS,
@@ -2468,7 +2336,7 @@ def _pipeline_split(num_stages: int) -> list:
     if VISIT_PLAN is not None:
         if VISIT_PLAN.num_stages != num_stages:
             raise ValueError(f"visit plan needs {VISIT_PLAN.num_stages} stages, got {num_stages}")
-        if REVISITS and (FORWARD_CHUNKS != 1 or MEDIA_MAX_REFS or DFLASH_ENABLED or HYBRID_PAGE_POOL_V2 or D2D_RELAY):
+        if FORWARD_CHUNKS != 1 or MEDIA_MAX_REFS or DFLASH_ENABLED or HYBRID_PAGE_POOL_V2 or D2D_RELAY:
             raise ValueError("loop visits require single chunks, direct D2D, no media, DFlash or page pool")
         # Counts are executed passes. The first position alone cannot describe a revisiting owner.
         return [(VISIT_PLAN.local(s)[0].start, len(VISIT_PLAN.ack_ids(s))) for s in range(num_stages)]
@@ -2569,7 +2437,7 @@ def main() -> None:
             use_trace=USE_TRACE,
             overlap_shared_expert_with_dispatch=os.environ.get("PREFILL_OVERLAP_SHARED_EXPERT", "1") == "1",
             loop_passes=loop_passes,
-            visit_plan=VISIT_PLAN if REVISITS else None,
+            visit_plan=VISIT_PLAN,
         )
 
         # Model build and compile/warm-up run under the warm-up timeout: see WARMUP_TIMEOUT_SECONDS.
@@ -2955,15 +2823,7 @@ def _serve_request(
             runtime.capture_trace(kv_caches)
         # DRAM headroom per bank once caches, weights and the trace are resident: compared across ranks at the
         # same num_users, it shows which stage limits the slot count. print, as the ranks may log at ERROR.
-        dram = ttnn.get_memory_view(mesh_device, ttnn.BufferType.DRAM)
-        mib = 1 << 20
-        print(
-            f"[pp rank {rank}/{layout.num_ranks}] DRAM after trace capture, num_users={NUM_USERS}: "
-            f"free {dram.total_bytes_free_per_bank / mib:.1f} MiB/bank, "
-            f"largest free block {dram.largest_contiguous_bytes_free_per_bank / mib:.1f} MiB/bank, "
-            f"bank {dram.total_bytes_per_bank / mib:.1f} MiB",
-            flush=True,
-        )
+        _print_free_dram(mesh_device, f"[pp rank {rank}/{layout.num_ranks}]")
         _capture_socket_ops(
             sockets,
             mesh_device,

@@ -8,9 +8,8 @@ from models.demos.common.prefill.runners.stage_layout import BoundaryPair, Stage
 from models.demos.common.prefill.runners.visit_plan import configured_plan, owner_visits, streamed
 
 
-def pp2(depth=2):
-    env = {"PREFILL_VISIT_PLAN": "glm54_pp2", "PREFILL_INFLIGHT_DEPTH": str(depth)}
-    return configured_plan(env, "glm_5_4", 2)
+def pp2():
+    return configured_plan({"PREFILL_VISIT_PLAN": "glm54_pp2"}, "glm_5_4", 2)
 
 
 def pp8():
@@ -60,44 +59,13 @@ def test_shared_edges_need_the_pass_1_state(expect_error):
     p = pp2()
     types = ["full" if i in (0, 1, 2) or i % 4 == 2 else "shared" for i in range(78)]
     cuts = (13, 26, 33, 40, 47, 54, 66)
-    assert owner_visits(p.schedule, types, cuts, 2).num_stages == 8
+    assert owner_visits(p.schedule, types, cuts).num_stages == 8
     with expect_error(ValueError, "without its pass-1 KV or top-k"):
-        owner_visits(p.schedule, types, cuts, 2, (0, 5))  # layers 49..53 span two top-k groups
-
-
-@pytest.mark.parametrize("depth", [1, 2, 4])
-def test_one_credit_and_partial_drain(depth):
-    p = pp2(depth)
-    # Single warm-up completes before further submissions. Reuse the very same buffers.
-    links = dict.fromkeys(p.links)
-    for count in [1, depth, *range(1, depth)]:
-        ready = {(0, i) for i in range(count)}
-        closed = []
-        for operations in p.rounds(count):
-            assert len({p.visits[i].stage for i, _ in operations}) == len(operations)
-            receiving = set()
-            for i, slot in operations:
-                ready.remove((i, slot))
-                if i + 1 == len(p.visits):
-                    closed.append(slot)
-                    continue
-                dst = p.visits[i + 1].stage
-                assert dst not in receiving
-                receiving.add(dst)
-                link = p.visits[i].stage, dst
-                assert links[link] is None
-                links[link] = (i + 1, slot)
-            # Delay all drains until every direct write has landed, then drain in reverse.
-            for link, packet in reversed(links.items()):
-                if packet is not None:
-                    assert packet not in ready
-                    ready.add(packet)
-                    links[link] = None
-        assert not ready and closed == list(range(count))
+        owner_visits(p.schedule, types, cuts, (0, 5))  # layers 49..53 span two top-k groups
 
 
 def test_stream_steps():
-    p = streamed(pp2(), 2, (0, 1, 3, 4))
+    p = pp2()
     assert p.depth == 2
     # Stage 0 admits chunk 2 (round 4) before it runs the second pass of chunk 1 (round 5).
     steps = p.stream(0)
@@ -111,9 +79,10 @@ def test_stream_steps():
     ]
 
 
-def test_stream_order_needs_no_agreement():
+@pytest.mark.parametrize("plan", [pp2, pp8])
+def test_stream_order_needs_no_agreement(plan):
     """Each stage follows its own steps and blocks only on its links. A lane is never overwritten while in use."""
-    p = pp8()
+    p = plan()
     stages, chunks = p.num_stages, 40
     steps = [p.stream(s) for s in range(stages)]
     now = [next(s) for s in steps]
@@ -179,8 +148,6 @@ def test_reverse_seam():
 @pytest.mark.parametrize(
     "override",
     [
-        {"PREFILL_INFLIGHT_DEPTH": "0"},
-        {"PREFILL_INFLIGHT_DEPTH": "5"},
         {"PREFILL_PP_LAYER_COUNTS": "40,38"},
         {"PREFILL_PP_LAYER_OFFSET": "1"},
         {"PREFILL_VISIT_PLAN": "glm54_pp8"},
@@ -192,17 +159,12 @@ def test_reject_ambiguous_config(override, expect_error):
         configured_plan({"PREFILL_VISIT_PLAN": "glm54_pp2", **override}, "glm_5_4", 2)
 
 
-def test_streamed_plan_rejects_a_group_depth(expect_error):
-    with expect_error(ValueError, "PREFILL_INFLIGHT_DEPTH"):
-        configured_plan({"PREFILL_VISIT_PLAN": "glm54_pp8", "PREFILL_INFLIGHT_DEPTH": "2"}, "glm_5_4", 8)
-
-
 @pytest.mark.parametrize(
     "stages, fault",
     [
         (2, None),
-        (2, "marker"),
-        (2, "tag"),
+        (2, "visit"),
+        (2, "idle"),
         (8, None),
         (8, "visit"),
         (8, "visit2"),
@@ -225,7 +187,7 @@ def test_runner_waits_for_receives_and_flushes_warmup(monkeypatch, stages, fault
     from models.demos.common.prefill.runners import host_return
     from models.demos.common.prefill.runners import prefill_runner as runner
 
-    p = pp2(4) if stages == 2 else pp8()
+    p = pp2() if stages == 2 else pp8()
     workers = local()
     barrier = Barrier(stages, timeout=8)
     gathered = [0] * stages
@@ -272,10 +234,7 @@ def test_runner_waits_for_receives_and_flushes_warmup(monkeypatch, stages, fault
     def send(service, segments, rank, meta, **kwargs):
         link = service.link
         assert not link.sent.is_set() and link.record is None
-        packet = dict(meta)
-        if fault == "tag":
-            packet["lane"] += 1
-        link.record = (list(segments[0]), [], packet)
+        link.record = (list(segments[0]), [], dict(meta))
 
     def read(*args, **kwargs):
         words = source.get(timeout=6)
@@ -318,10 +277,10 @@ def test_runner_waits_for_receives_and_flushes_warmup(monkeypatch, stages, fault
             end.sender = end.receiver = None
             data = [lane[0].data for lane in end.hosts]
             if stage == 5:
-                end.sender = host_return.ReturnSender(ends["sender"], key[0], (0, 4), [[d] for d in data])
+                end.sender = host_return.ReturnSender(ends["sender"], (0, 4), [[d] for d in data])
             else:
                 lanes = [{(0, 4): [d]} for d in data]
-                end.receiver = host_return.ReturnReceiver({(0, 4): ends["receiver"]}, key[0], lanes)
+                end.receiver = host_return.ReturnReceiver({(0, 4): ends["receiver"]}, lanes)
     monkeypatch.setattr(
         runner.ttnn, "copy_device_to_host_tensor", lambda src, dst, blocking: dst.data.__setitem__(0, src[0])
     )
@@ -362,12 +321,6 @@ def test_runner_waits_for_receives_and_flushes_warmup(monkeypatch, stages, fault
 
     with ThreadPoolExecutor(max_workers=stages) as pool:
         jobs = [pool.submit(serve, s) for s in range(stages)]
-        if fault == "marker":
-            source.put([0, 0, 0])
-            for job in jobs:
-                with expect_error(RuntimeError, "invalid visit group"):
-                    job.result(timeout=8)
-            return
         if fault == "idle":
             source.put([SHUTDOWN_WORD] * 3)
             assert [j.result(timeout=8) for j in jobs] == [{}] * stages
@@ -378,12 +331,6 @@ def test_runner_waits_for_receives_and_flushes_warmup(monkeypatch, stages, fault
         assert links[0, 1].grant.is_set() and not links[0, 1].drained.is_set()
         assert completed.empty()
         proceed.set()
-        if fault == "tag":
-            for job in jobs:
-                with expect_error(RuntimeError, "failed to drain visits"):
-                    job.result(timeout=8)
-            assert not any(l.grant.is_set() or l.sent.is_set() for l in links.values())
-            return
         assert completed.get(timeout=6) == 0  # producer withholds the measured request until the warm-up retires
         for i in range(6):
             source.put([0, 32 * i, 32 * i + 32])

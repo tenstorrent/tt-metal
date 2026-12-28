@@ -30,7 +30,7 @@ from typing import Callable, Sequence
 
 TOKEN_BYTES = 16
 DIGEST_BYTES = 32
-_FRAME = struct.Struct("<16s11q")  # token, Record, first row, end row, payload bytes
+_FRAME = struct.Struct("<8q")  # Record. The payload follows if its status is 0.
 _HELLO = struct.Struct("<16s32s2q")  # token, contract digest, first row, end row
 _ADDRESS = struct.Struct("<4sH16s")
 ADDRESS_BYTES = _ADDRESS.size
@@ -149,10 +149,9 @@ def accept_all(server: socket.socket, token: bytes, digest: bytes, rows: Sequenc
 class ReturnSender:
     """One host's half of every returning chunk. ``lanes[i]`` holds the segments of lane i in wire order."""
 
-    def __init__(self, sock, token: bytes, rows: tuple[int, int], lanes: list[list], log: Callable | None = None):
-        self._sock, self._token, self._rows, self._log = sock, token, rows, log
+    def __init__(self, sock, rows: tuple[int, int], lanes: list[list]):
+        self._sock, self._rows = sock, rows
         self._lanes = [[memoryview(b).cast("B") for b in lane] for lane in lanes]
-        self._bytes = sum(len(b) for b in self._lanes[0])
         self._busy = [None] * len(lanes)
         self._pending = 0
         self._changed = threading.Condition()
@@ -181,28 +180,20 @@ class ReturnSender:
             raise ValueError(f"a payload goes with status 0 only: {record}")
         with self._changed:
             self._pending += 1
-        self._jobs.put((record, ready, time.perf_counter()))
+        self._jobs.put((record, ready))
 
     def drain(self, timeout: float) -> None:
         self._wait(lambda: not self._pending, "drain", timeout)
 
     def _run(self) -> None:
         while (job := self._jobs.get()) is not None:
-            record, ready, posted = job
+            record, ready = job
             try:
                 if ready is not None:
                     ready()
-                filled = time.perf_counter()
-                payload = self._lanes[record.chunk % len(self._lanes)] if ready is not None else []
-                size = self._bytes if ready is not None else 0
-                self._sock.sendall(_FRAME.pack(self._token, *astuple(record), *self._rows, size))
-                for part in payload:
+                self._sock.sendall(_FRAME.pack(*astuple(record)))
+                for part in self._lanes[record.chunk % len(self._lanes)] if ready is not None else ():
                     self._sock.sendall(part)
-                if self._log:
-                    now = time.perf_counter()
-                    self._log(
-                        f"{record} rows={self._rows} read_ms={(filled-posted)*1e3:.3f} send_ms={(now-filled)*1e3:.3f}"
-                    )
             except Exception as exc:
                 with self._changed:
                     self._error = self._error or f"{record}: {type(exc).__name__}: {exc}"
@@ -224,15 +215,13 @@ class _Arrival:
     def __init__(self, record: Record, rows):
         self.record, self.status = record, record.status
         self.missing = set(rows)
-        self.reserved = time.perf_counter()
-        self.stamps = {}
 
 
 class ReturnReceiver:
     """``lanes[i][rows]`` lists the buffers the sender of ``rows`` fills, in wire order."""
 
-    def __init__(self, links: dict, token: bytes, lanes: list[dict]):
-        self._links, self._token = links, token
+    def __init__(self, links: dict, lanes: list[dict]):
+        self._links = links
         self._lanes = [{r: [memoryview(b).cast("B") for b in bufs] for r, bufs in lane.items()} for lane in lanes]
         self._held = [None] * len(lanes)
         self._due = {rows: deque() for rows in links}
@@ -260,8 +249,8 @@ class ReturnReceiver:
             for due in self._due.values():
                 due.append(arrival)
 
-    def wait(self, chunk: int, timeout: float) -> _Arrival:
-        """Block until every row of ``chunk`` has arrived. A later chunk never stands in for it."""
+    def wait(self, chunk: int, timeout: float) -> int:
+        """Block until every row of ``chunk`` has arrived and return its status. A later chunk never stands in for it."""
         lane = chunk % len(self._lanes)
         with self._changed:
             arrival = self._held[lane]
@@ -271,7 +260,7 @@ class ReturnReceiver:
             if not self._changed.wait_for(lambda: self._error or not arrival.missing, timeout):
                 self._error = f"rows {sorted(arrival.missing)} of {arrival.record} not here after {timeout}s"
             self._check()
-        return arrival
+        return arrival.status
 
     def release(self, chunk: int) -> None:
         """The chunk's bytes have been consumed."""
@@ -303,28 +292,19 @@ class ReturnReceiver:
                     return  # The peer closed between streams.
                 if got != len(raw):
                     raise HostReturnError(f"sender closed after {got} header bytes with {len(due)} returns due")
-                first = time.perf_counter()
-                token, *fields, lo, hi, size = _FRAME.unpack(raw)
-                record = Record(*fields)
-                if token != self._token or (lo, hi) != rows:
-                    raise HostReturnError(f"foreign frame {record} rows {(lo, hi)}")
+                record = Record(*_FRAME.unpack(raw))
                 if not due:
                     raise HostReturnError(f"frame {record} was not asked for")
                 arrival = due[0]
                 want = arrival.record
                 if astuple(record)[:-1] != astuple(want)[:-1] or record.status & want.status != want.status:
                     raise HostReturnError(f"frame {record} where {want} is due")
-                buffers = self._lanes[record.chunk % len(self._lanes)][rows]
-                expected = 0 if record.status else sum(len(b) for b in buffers)
-                if size != expected:
-                    raise HostReturnError(f"frame {record} carries {size} bytes instead of {expected}")
-                for part in buffers if size else ():
+                for part in () if record.status else self._lanes[record.chunk % len(self._lanes)][rows]:
                     if _read_exact(sock, part) != len(part):
                         raise HostReturnError(f"sender closed inside {record}")
                 due.popleft()
                 with self._changed:
                     arrival.status |= record.status
-                    arrival.stamps[rows] = first, time.perf_counter()
                     arrival.missing.discard(rows)
                     self._changed.notify_all()
         except Exception as exc:

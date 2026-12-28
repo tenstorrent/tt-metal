@@ -500,7 +500,7 @@ def _visit_times(root, real_chunks):
     """Median host-observed compute and receive times per visit. Each includes its final device fence. A nonzero status
     marks a record that carries no chunk (the end of a stream) or a failed one."""
     pattern = re.compile(
-        r"\[pp rank (\d+)\] VISIT_TIMING visit=(\d+) (?!.*status=[1-9]).*?(compute_ms|transfer_ms|receive_ms)=([\d.]+)"
+        r"\[pp rank (\d+)\] VISIT_TIMING visit=(\d+) (?!.*status=[1-9]).*?(compute_ms|receive_ms)=([\d.]+)"
     )
     samples = {}
     for line in _iter_lines(root):

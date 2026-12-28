@@ -36,6 +36,7 @@ This is the looped stack's owner of determinism and trace replay; pass 2 across 
 
 import gc
 import time
+from dataclasses import replace
 
 import pytest
 import torch
@@ -646,7 +647,7 @@ def test_glm54_visits_on_device(mesh_device, device_params, num_links, cfg, cuts
     config.num_hidden_layers = cfg.NUM_LAYERS
     config.loop_first_layer, config.loop_last_layer = cfg.LOOP_FIRST_LAYER, cfg.LOOP_LAST_LAYER
     config.indexer_types = cfg.indexer_types()
-    plan = owner_visits(pass_schedule(config), config.indexer_types, cuts, 2, shared_edges)
+    plan = replace(owner_visits(pass_schedule(config), config.indexer_types, cuts, shared_edges), depth=2)
     stages = plan.num_stages
     weights = Glm54Weights(
         glm_random_transformer_state_dict(config, cfg, 8, seed=TOKEN_SEED, share_experts=True),
@@ -659,11 +660,12 @@ def test_glm54_visits_on_device(mesh_device, device_params, num_links, cfg, cuts
         torch.randint(0, config.vocab_size, (end - start,), generator=gen).tolist() + [0] * (CHUNK - end + start)
         for _, start, end in chunks
     ]
+    # Two chunks at a time take turns at every visit.
     operations = [
-        (i, lane, base + lane)
+        (i, c % 2, c)
         for base in range(0, len(chunks), 2)
-        for tick in plan.rounds(min(2, len(chunks) - base))
-        for i, lane in tick
+        for i in range(len(plan.visits))
+        for c in range(base, min(base + 2, len(chunks)))
     ]
     args = (mesh_device, device_params, num_links, config, weights)
     opts = dict(plan=plan, slots=2, model_cfg=cfg)
