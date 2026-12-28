@@ -50,6 +50,49 @@ def _segformer_ckpt_key_to_reference(k):
     return k
 
 
+def _name_under_prefix(key, prefix):
+    """The part of key after prefix, when prefix spans whole dot-separated names of key, or else None:
+    ``block.2.1`` covers ``encoder.block.2.1.mlp`` but not ``encoder.block.2.10.mlp``."""
+    marker = "." + prefix.strip(".") + "."
+    position = ("." + key).find(marker)
+    if position < 0:
+        return None
+    return ("." + key)[position + len(marker) :]
+
+
+def _reference_state_dict(reference_model, state_dict, target_prefix):
+    """The checkpoint's weights under reference_model's parameter names.
+
+    The checkpoint keys are first renamed to the reference names (``_segformer_ckpt_key_to_reference``;
+    a no-op for checkpoints that already use them), then narrowed to those under target_prefix (as whole names), the
+    reference names of the module's weights in the whole model. Each parameter of reference_model takes
+    the one key whose part after target_prefix is its name, or else ends with it.
+    """
+    checkpoint = {}
+    for key, value in state_dict.items():
+        key = _segformer_ckpt_key_to_reference(key)
+        if not target_prefix:
+            checkpoint[key] = value
+            continue
+        name = _name_under_prefix(key, target_prefix)
+        if name is not None:
+            checkpoint[name] = value
+
+    new_state_dict = {}
+    for name in reference_model.state_dict():
+        if name in checkpoint:
+            new_state_dict[name] = checkpoint[name]
+            continue
+        matches = [key for key in checkpoint if key.endswith("." + name)]
+        if len(matches) != 1:
+            raise KeyError(
+                f"{len(matches)} checkpoint weights match {name!r} under prefix {target_prefix!r}"
+                + (f": {matches}" if matches else "")
+            )
+        new_state_dict[name] = checkpoint[matches[0]]
+    return new_state_dict
+
+
 def load_torch_model(reference_model, target_prefix, module="semantic_sub", model_location_generator=None):
     if model_location_generator == None or "TT_GH_CI_INFRA" not in os.environ:
         if module == "image_classification":
@@ -74,29 +117,7 @@ def load_torch_model(reference_model, target_prefix, module="semantic_sub", mode
             )
         state_dict = torch.load(weights)
 
-    new_state_dict = {}
-    if target_prefix == "":
-        module_state_dict = {k: v for k, v in state_dict.items()}
-    else:
-        module_state_dict = {k: v for k, v in state_dict.items() if (target_prefix in k)}
-    new_state_dict = {}
-    keys = [name for name, parameter in reference_model.state_dict().items()]
-    # Map by name (order-independent). transformers 5.x renamed the HF Segformer parameters, so
-    # the checkpoint keys no longer match the reference model's. Try, in order: (1) direct name
-    # match (older checkpoints), (2) remap 5.x names -> reference names by key (shapes identical),
-    # (3) positional zip as a last resort (legacy behavior).
-    if set(keys).issubset(module_state_dict.keys()):
-        new_state_dict = {name: module_state_dict[name] for name in keys}
-    else:
-        remapped = {_segformer_ckpt_key_to_reference(k): v for k, v in module_state_dict.items()}
-        if set(keys).issubset(remapped.keys()):
-            new_state_dict = {name: remapped[name] for name in keys}
-        else:
-            values = [parameter for name, parameter in module_state_dict.items()]
-            for i in range(len(keys)):
-                new_state_dict[keys[i]] = values[i]
-
-    reference_model.load_state_dict(new_state_dict)
+    reference_model.load_state_dict(_reference_state_dict(reference_model, state_dict, target_prefix))
     reference_model.eval()
     return reference_model
 
