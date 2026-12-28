@@ -4,7 +4,7 @@
 
     python models/experimental/glm53/tests/prefill/summarize_prefill_profile.py /some/dir
 
-Times are per chip, averaged over the 32 chips. "slowest" is the mean, over layers, of the slowest chip's time; an op
+Times are per chip, averaged over the chips. "slowest" is the mean, over layers, of the slowest chip's time; an op
 with a large gap between the two is unevenly loaded. Collectives include waiting for the other chips to arrive.
 """
 
@@ -108,7 +108,7 @@ def main():
                     for k, v in per.items():
                         acc[k][0] += mean(v) / len(ls)
                         acc[k][1] += max(v) / len(ls)
-                acc[999, "(gaps)"] = [gap / len(ls) / 32] * 2
+                acc[999, "(gaps)"] = [gap / len(ls) / len(rows[ls[0], c, half])] * 2
                 table.append(acc)
             for k in sorted({k for t in table for k in t}):
                 print(f"  {k[0]:3} {k[1][:58]:58}" + "  ".join(f"{t[k][0]:8.0f} /{t[k][1]:7.0f}" for t in table))

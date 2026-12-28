@@ -173,8 +173,8 @@ tt::tt_metal::ProgramDescriptor create_dispatch_program(
         "topology");
     TT_FATAL(
         !local_only || (operation_attributes.experts_per_chip > 0 &&
-                        operation_attributes.num_routed_experts == operation_attributes.experts_per_chip),
-        "Local prefill dispatch requires all routed experts on its only chip");
+                        operation_attributes.num_routed_experts % operation_attributes.experts_per_chip == 0),
+        "Local prefill dispatch requires every one-chip group to hold experts_per_chip of the routed experts");
 
     auto src_fabric_node_id = mesh_device->get_fabric_node_id(mesh_coordinate);
     uint32_t src_mesh_id = *src_fabric_node_id.mesh_id;

@@ -9,6 +9,9 @@ GLM53_PREFILL_FIRST_LAYER starts further in, on a layer with its own indexer (0,
 input from GLM53_PREFILL_INPUT, which an earlier run wrote with GLM53_PREFILL_OUTPUT, or else from the reference. So one
 Galaxy can check both halves of the model, one after the other. A range ending on layer 77 also compares next tokens.
 
+GLM53_PREFILL_TP8=1 runs on one 8-chip column of the Galaxy, a stage of the pipeline-parallel prefill: every chip holds
+the whole chunk's tokens and an eighth of their hidden size.
+
 Each layer is measured twice: free-running, on the device's own previous output, and forced, on the reference input.
 """
 
@@ -38,11 +41,15 @@ LAYERS = int(os.environ.get("GLM53_PREFILL_LAYERS", 7))
 FIRST = int(os.environ.get("GLM53_PREFILL_FIRST_LAYER", 0))
 INPUT = os.environ.get("GLM53_PREFILL_INPUT")
 OUTPUT = os.environ.get("GLM53_PREFILL_OUTPUT")
+LINKS = int(os.environ.get("GLM53_PREFILL_LINKS", 2))
 DUMP = os.environ.get("GLM53_PREFILL_DUMP")  # a directory for every layer's device tensors
 RECORD = os.environ.get("GLM53_PREFILL_RECORD") == "1"  # log the PCCs, do not assert them
 CHUNK = 5120
 CACHE_LEN = 61440  # whole chunks, and every slot starts on DRAM bank 0 (a multiple of 12 banks x 32 rows x 32 chips)
-MESH = (8, 4)
+GALAXY = (8, 4)
+TP8 = os.environ.get("GLM53_PREFILL_TP8") == "1"
+MESH, SP_AXIS = ((8, 1), 1) if TP8 else (GALAXY, 0)
+DIMS = (3, 2) if TP8 else (2, 3)  # the tensor dimension each mesh axis splits
 CACHE_PCC = 0.99
 OUTPUT_PCC = 0.97
 
@@ -62,7 +69,7 @@ def next_tokens(hidden):
 @pytest.mark.skipif(not is_wormhole_b0(), reason="the glm_5_3_wh adapter")
 @pytest.mark.skipif(not REF.exists(), reason="no host references")
 @pytest.mark.timeout(0)
-@pytest.mark.parametrize("mesh_device", [MESH], indirect=True)
+@pytest.mark.parametrize("mesh_device", [GALAXY], indirect=True)
 @pytest.mark.parametrize(
     "device_params",
     [
@@ -75,6 +82,8 @@ def next_tokens(hidden):
     indirect=True,
 )
 def test_prefill_layers(mesh_device, monkeypatch):
+    if TP8:
+        mesh_device = mesh_device.create_submeshes(ttnn.MeshShape(*MESH))[0]
     adapter = get_adapter("glm_5_3_wh")
     tokens = torch.load(REF / "tokens.pt").flatten().tolist()
     assert len(tokens) == CHUNK
@@ -82,6 +91,8 @@ def test_prefill_layers(mesh_device, monkeypatch):
     hf_config.max_seq_len = CACHE_LEN
     params = PrefillRunParams(
         mesh_shape=MESH,
+        sp_axis=SP_AXIS,
+        tp_axis=1 - SP_AXIS,
         num_layers=LAYERS,
         first_layer_idx=FIRST,
         is_first_rank=FIRST == 0,
@@ -90,10 +101,10 @@ def test_prefill_layers(mesh_device, monkeypatch):
         chunk_size=CHUNK,
         num_users=1,
         capacity_factor=8,  # every pick of every token fits on one chip: dispatch cannot drop any
-        num_links=1,
+        num_links=LINKS,
         gate_mode_name=adapter.default_gate_mode,
         kv_only_last_layer=False,
-        weight_cache_path=adapter.weight_cache_path(MESH),
+        weight_cache_path=adapter.weight_cache_path(MESH, SP_AXIS),
         tp_shard_kv=True,
         overlap_shared_expert_with_dispatch=False,
     )
@@ -102,8 +113,8 @@ def test_prefill_layers(mesh_device, monkeypatch):
 
     layers = range(FIRST, FIRST + LAYERS)
     refs = {i: torch.load(REF / f"layer_{i:02d}.pt", mmap=True) for i in layers}
-    composer = ttnn.ConcatMesh2dToTensor(mesh_device, dims=(2, 3), mesh_shape=MESH)
-    mapper = ttnn.ShardTensor2dMesh(mesh_device, dims=(2, 3), mesh_shape=MESH)
+    composer = ttnn.ConcatMesh2dToTensor(mesh_device, dims=DIMS, mesh_shape=MESH)
+    mapper = ttnn.ShardTensor2dMesh(mesh_device, dims=DIMS, mesh_shape=MESH)
 
     def write(hidden, device_tensor):
         host = ttnn.from_torch(

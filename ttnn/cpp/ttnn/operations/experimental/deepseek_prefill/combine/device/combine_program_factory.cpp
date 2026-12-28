@@ -166,8 +166,8 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
         "topology");
     TT_FATAL(
         !local_only || (operation_attributes.experts_per_chip > 0 &&
-                        expert_token_counts.logical_shape()[-1] == operation_attributes.experts_per_chip),
-        "Local prefill combine requires all routed experts on its only chip");
+                        expert_token_counts.logical_shape()[-1] % operation_attributes.experts_per_chip == 0),
+        "Local prefill combine requires every one-chip group to hold experts_per_chip of the routed experts");
 
     log_debug(
         tt::LogOp,
@@ -832,7 +832,10 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
     uint32_t experts_per_dispatch_group =
         operation_attributes.experts_per_chip * (sp_on_axis_1 ? mesh_cols : mesh_rows);
     uint32_t counter_offset =
-        local_only ? 0 : group_coord * experts_per_dispatch_group + sp_coord * operation_attributes.experts_per_chip;
+        local_only
+            // A one-chip group: its experts follow those of the groups before it, and groups past the last repeat them.
+            ? group_coord * operation_attributes.experts_per_chip % expert_token_counts.logical_shape()[-1]
+            : group_coord * experts_per_dispatch_group + sp_coord * operation_attributes.experts_per_chip;
 
     // reader_untilize runs on untilizer cores for BOTH layouts: TILE reads tiles into c_0 (for the
     // compute kernel), ROW_MAJOR reads rows straight into c_2 (no compute).  The compute kernel
@@ -1203,8 +1206,8 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
                 writer_untilize_runtime_args.push_back(data_ready_semaphore_ids[s][local_core_id]);
                 writer_untilize_runtime_args.push_back(credits_semaphore_ids[s][local_core_id]);
                 writer_untilize_runtime_args.push_back(local_core_id);
-                writer_untilize_runtime_args.push_back(expert_start);  // expert_start_idx
-                writer_untilize_runtime_args.push_back(expert_end);    // expert_end_idx
+                writer_untilize_runtime_args.push_back(expert_start);                         // expert_start_idx
+                writer_untilize_runtime_args.push_back(expert_end);                           // expert_end_idx
                 writer_untilize_runtime_args.push_back(untilizer_global_pos[untilizer_idx]);  // global batch start
                 writer_untilize_runtime_args.push_back(num_untilizer_cores);                  // global batch stride (G)
             }
@@ -1421,8 +1424,7 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
             untilizer_rt_args.push_back(dispatched_metadata.mesh_tensor());
             untilizer_rt_args.push_back(untilizer_global_pos[j]);  // global batch start
             untilizer_rt_args.push_back(num_untilizer_cores);      // global batch stride (G)
-            desc.kernels[reader_untilize_kernel_ids[j]].emplace_runtime_args(
-                untilizer_row_cores[j], untilizer_rt_args);
+            desc.kernels[reader_untilize_kernel_ids[j]].emplace_runtime_args(untilizer_row_cores[j], untilizer_rt_args);
 
             // Compute kernel walks the same expert/batch iteration as reader_untilize and
             // writer_untilize (no per-batch signal CB).  Per-sender k_s + local_core_id drive

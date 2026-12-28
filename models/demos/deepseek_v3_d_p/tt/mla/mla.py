@@ -4045,13 +4045,15 @@ class ttMLA:
             ttnn.FabricConfig.FABRIC_2D_TORUS_Y,
             ttnn.FabricConfig.FABRIC_2D_TORUS_XY,
         ), f"full-mesh KVPE gather requires a 2D fabric config, got {fabric}"
+        # A single TP line (sp == 1) is striped over the TP axis alone, so it gathers along that axis.
+        tp_line = self.sp_factor == 1 and self.tp_factor > 1
         gather_kwargs = dict(
             dim=2,
             output_tensor=self._sparse_kv_gather_buffer,
             num_links=self.ccl_num_links,
-            cluster_axis=None,
+            cluster_axis=self.tp_axis if tp_line else None,
             # SP-major stripes: row-major on the mesh at sp_axis=0, column-major at sp_axis=1.
-            full_mesh_outer_axis=self.sp_axis,
+            **({} if tp_line else {"full_mesh_outer_axis": self.sp_axis}),
             **slot_meta_kwargs,
             **extent_kwargs,
         )

@@ -367,6 +367,9 @@ class TtMoe(LightweightModule):
             self.sp_topology, self.tp_topology = topology[self.sp_axis], topology[self.tp_axis]
         else:
             self.sp_topology = self.tp_topology = topology
+        if mesh_device.shape[self.sp_axis] == 1:
+            # A dispatch group of one chip: dispatch and combine only copy locally, which the ops call zero links.
+            self.sp_num_links, self.sp_topology = 0, ttnn.Topology.Linear
 
         self.overlap_shared_expert_with_dispatch = overlap_shared_expert_with_dispatch
         # Optional SubDeviceTraceController (capture phase): the shared-expert/dispatch overlap's

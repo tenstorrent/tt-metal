@@ -584,10 +584,9 @@ class TtIndexerBase:
                 "the TP-local query sequence length must contain whole tiles; "
                 f"got {self.active_seq_len_local // self.tp_factor}"
             )
-            assert self.index_args.index_head_dim % (self.tp_factor * ttnn.TILE_SIZE) == 0, (
-                "the TP-local index head dimension must be tile aligned for high_bw_all_gather; "
-                f"got {self.index_args.index_head_dim // self.tp_factor}"
-            )
+        # The k all-reduce scatters columns, or rows when a chip's share of the columns is not whole tiles (GLM's 128
+        # columns at TP=8).
+        self._k_scatter_rows = self.index_args.index_head_dim % (self.tp_factor * ttnn.TILE_SIZE) != 0
         self._upload_weights(idx_host)
         # DS block-cyclic uses the interleaved rotary_embedding_indexed op, but DS weights emit the
         # half-split (rotate_half) rope arrangement. Permute the rope half (half-split -> interleaved) so
@@ -725,8 +724,13 @@ class TtIndexerBase:
         return output
 
     def _tp_all_gather_k(self, t):
-        """All-gather the k columns that the fused wk + TP reduce-scatter left scattered on dim 3."""
-        assert tuple(t.shape) == (1, 1, self.active_seq_len_local, self.index_args.index_head_dim // self.tp_factor)
+        """All-gather what the wk + TP reduce-scatter left scattered: k's columns, or its rows (_k_scatter_rows)."""
+        rows, cols = self.active_seq_len_local, self.index_args.index_head_dim
+        if self._k_scatter_rows:
+            rows //= self.tp_factor
+        else:
+            cols //= self.tp_factor
+        assert tuple(t.shape) == (1, 1, rows, cols)
         self._k_all_gather_output = self._get_high_bw_all_gather_buffer(
             name="indexer_k_all_reduce",
             shape=[1, 1, self.active_seq_len_local, self.index_args.index_head_dim],
@@ -736,7 +740,7 @@ class TtIndexerBase:
         )
         return ttnn.experimental.high_bw_all_gather(
             t,
-            dim=3,
+            dim=2 if self._k_scatter_rows else 3,
             output_tensor=self._k_all_gather_output,
             num_links=self.ccl_num_links,
             cluster_axis=self.tp_axis,
@@ -1038,7 +1042,17 @@ class TtIndexerBase:
         ``actual_end`` (end of the chunk's real tokens) clamps the write to them, so a chunk padding past
         the cache end needs only its real tokens to fit. forward() reads back the same prefix
         (``valid_pos``)."""
-        if self.tp_factor > 1:
+        if self.tp_factor > 1 and self._k_scatter_rows:
+            partial = ttnn.linear(
+                hidden_states,
+                self._idx_wk,
+                compute_kernel_config=self.default_compute_kernel_config,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+            k = self._tp_reduce_scatter_sequence(partial)
+            ttnn.deallocate(partial)
+            k = self._tp_all_gather_k(k)
+        elif self.tp_factor > 1:
             k = matmul_reduce_scatter(
                 self.tt_ccl,
                 hidden_states,
@@ -1431,6 +1445,7 @@ class TtIndexerBase:
         block_max = None
         if (
             two_level_from is not None
+            and q_dev.device().arch() == ttnn.Arch.BLACKHOLE  # the score writes block maxima, and top-k reads them, there
             and self.index_topk_capacity == 2048
             # more than 2048 blocks, at most 2M keys: topk_large_indices' two-level widths
             and 65536 < width <= 2097152
@@ -1444,14 +1459,17 @@ class TtIndexerBase:
                 q_dev.device(),
                 ttnn.DRAM_MEMORY_CONFIG,
             )
+        # On a single TP line (sp == 1) the snake has no second axis to turn into. The cache and the queries are then
+        # both striped over the TP axis alone, which is the op's axis mode with that axis as the ring.
+        line_axis = self.tp_axis if self.sp_factor == 1 and self.tp_factor > 1 else None
         logits = ttnn.experimental.ring_indexer_score_dsa(
             q_dev,
             k_full,
             weights,
             k_local,
-            self.tt_ccl.get_and_cycle_ag_semaphore_handles(cluster_axis=None),
-            cluster_axis=None,
-            topology=self.sp_ccl_topology,
+            self.tt_ccl.get_and_cycle_ag_semaphore_handles(cluster_axis=line_axis),
+            cluster_axis=line_axis,
+            topology=self.sp_ccl_topology if line_axis is None else self.tp_ccl_topology,
             num_links=self.ccl_num_links,
             program_config=cfg,
             # Chunk start and valid extent. Under trace the kernel derives kv_len as
@@ -1475,7 +1493,7 @@ class TtIndexerBase:
             # Full mesh leaves the sequence-axis roles empty: sp == mesh_size already expresses both the
             # sp*tp striping and the TP query split, so naming either axis would double-apply it.
             seq_subshard_axis=None,
-            block_cyclic_sp_axis=None,
+            block_cyclic_sp_axis=line_axis,
             # The per-device slab is this chip's Q rows.
             block_cyclic_chunk_local=q_dev.shape[2],
             block_max_output=block_max,
@@ -1485,7 +1503,7 @@ class TtIndexerBase:
             block_cyclic_cache_tp_sharded=False,
             # Q rows and the index cache are SP-major (sp_coord*tp + tp_coord): row-major on the mesh at
             # sp_axis=0, column-major at sp_axis=1.
-            full_mesh_outer_axis=self.sp_axis,
+            full_mesh_outer_axis=self.sp_axis if line_axis is None else 0,
         )
         if host_start is not None:
             _fused_ring_host_timing["calls"] += 1

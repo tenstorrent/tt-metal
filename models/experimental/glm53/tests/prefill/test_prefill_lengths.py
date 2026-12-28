@@ -8,7 +8,7 @@ One Galaxy does not hold all 78 layers, so a full-model run is two: GLM53_PREFIL
 GLM53_PREFILL_FIRST_LAYER=38 GLM53_PREFILL_LAYERS=40. The first writes every prompt's hidden states to GLM53_LENGTHS_DIR
 and the second reads them. Each run writes its times to ``times_<first layer>.json`` there.
 
-A chunk is always 5120 tokens; the last one is padded. A chunk's time runs from its input being on the device to the
+A chunk is GLM53_PREFILL_CHUNK (default 5120) tokens; the last one is padded. A chunk's time runs from its input being on the device to the
 device going idle: no token upload, final norm, LM head or transfer between the halves.
 """
 
@@ -37,7 +37,7 @@ LAYERS = int(os.environ.get("GLM53_PREFILL_LAYERS", 38))
 FIRST = int(os.environ.get("GLM53_PREFILL_FIRST_LAYER", 0))
 LENGTHS = [int(n) for n in os.environ.get("GLM53_LENGTHS", "1024,2048,4096,8192,16384,32768,65536").split(",")]
 REPEATS = int(os.environ.get("GLM53_LENGTHS_REPEATS", 3))
-CHUNK = 5120
+CHUNK = int(os.environ.get("GLM53_PREFILL_CHUNK", 5120))
 LINKS = int(os.environ.get("GLM53_PREFILL_LINKS", 2))  # fabric links a direction; dispatch has cores for 2 of 4
 CACHE_LEN = 122880  # whole chunks, and a multiple of 12 banks x 32 rows x 32 chips
 MESH = (8, 4)

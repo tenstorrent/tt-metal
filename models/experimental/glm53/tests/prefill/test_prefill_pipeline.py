@@ -5,14 +5,24 @@ prompt length. The two hosts are the ranks of one tt-run job:
 
     PEER_IP=... models/experimental/glm53/demo/run_multihost_decode.sh --prefill
 
-Rank 0 runs layers 0-39 and sends each chunk's activation, chip to chip, to rank 1, which runs layers 40-77. The ranks
-overlap: rank 0 is on chunk n + 1 while rank 1 is on chunk n. When rank 1's first layer reuses an earlier layer's
-indexer top-k (GLM53_PREFILL_SPLIT), those indices follow the activation. A prompt's time runs from a barrier, with the tokens still
-on the host, to rank 1's device going idle after the last chunk: no final norm or LM head.
+The model is a pipeline of stages, each with a run of layers, and a prompt goes through it in chunks: stage s is on chunk
+n while stage s - 1 is on chunk n + 1. GLM53_PREFILL_STAGES picks the layout:
+
+* 8: a stage is one 8-chip column (TP8). Every chip holds all of a chunk's tokens and an eighth of their hidden size, and
+  32 of the 256 experts, so no token moves between chips to reach an expert. Four stages a Galaxy, in column order on
+  rank 0 and in reverse on rank 1: the stages on either side of the Galaxies' boundary are on the same column, which is
+  what the cables join.
+* 2: a stage is a Galaxy (SP8 x TP4).
+
+A chunk's activation goes to the next stage chip to chip. When that stage starts on a layer that reuses an earlier
+layer's indexer top-k, those indices follow. A prompt's time runs from a barrier, with the tokens still on the host, to
+the last stage's chips going idle after the last chunk: no final norm or LM head.
 
 Then GLM53_PIPELINE_PROMPTS prompts of the longest length run back to back, and the real-time profiler splits each
-rank's device time (ACTIVITY lines) into the model's programs, waiting in the send or receive for the other rank, and
+stage's device time (ACTIVITY lines) into the model's programs, waiting in the send or receive for another stage, and
 gaps with no program running.
+
+In one process, without tt-run, only the first Galaxy's stages run: a check that needs no second host.
 """
 
 import os
@@ -40,22 +50,48 @@ from models.experimental.glm53.tests.prefill.test_prefill_lengths import (
     score,
 )
 
-SPLIT = int(os.environ.get("GLM53_PREFILL_SPLIT", 40))  # rank 1's first layer
-LAYERS = int(os.environ.get("GLM53_PREFILL_LAYERS", GLM53Config.NUM_LAYERS))
-PROMPTS = int(os.environ.get("GLM53_PIPELINE_PROMPTS", 3))  # back to back, for the activity of the two ranks
-SAVE = os.environ.get("GLM53_LENGTHS_DIR")  # rank 1 writes each prompt's last hidden states here, on its host
+LAYERS = GLM53Config.NUM_LAYERS
+STAGES = int(os.environ.get("GLM53_PREFILL_STAGES", 8))
+STARTS = os.environ.get("GLM53_PREFILL_STARTS")  # every stage's first layer, "0,40"; the default balances the stages
+PROMPTS = int(os.environ.get("GLM53_PIPELINE_PROMPTS", 3))  # back to back, for the activity of the stages
+SAVE = os.environ.get("GLM53_LENGTHS_DIR")  # the last rank writes each prompt's last hidden states here, on its host
+TEXT_ROWS = 5120  # tokens an accuracy line covers, whatever the chunk (GLM53_PREFILL_CHUNK)
 SOCKET_BYTES = 2048  # send_direct_async writes the pages straight to the output; the FIFO carries only its handshake
+assert STAGES in (2, 8)
+STAGE_MESH, SP_AXIS, DIMS = ((8, 1), 1, (3, 2)) if STAGES == 8 else (MESH, 0, (2, 3))
+# ms a layer at TP8, halfway through a 64k-token prompt (profile_prefill_layers.py): with its own indexer, whose top-k
+# grows with the context, or reusing one
+DENSE_MS, OWN_INDEXER_MS, SHARED_MS = 54, 71, 51
 
 
-def activation_socket(mesh):
-    """This rank's end of the socket from rank 0 to rank 1, chip c to chip c."""
+def balanced_starts():
+    """First layers of STAGES runs of layers that minimize the slowest run."""
+    kinds = GLM53Config.indexer_types()
+    cost = [
+        DENSE_MS if i < GLM53Config.NUM_DENSE_LAYERS else OWN_INDEXER_MS if kinds[i] == "full" else SHARED_MS
+        for i in range(LAYERS)
+    ]
+    best = {LAYERS: (0, ())}  # first layer -> (slowest stage from here on, their starts)
+    for _ in range(STAGES):
+        best = {
+            a: min((max(sum(cost[a:b]), slowest), (a, *starts)) for b, (slowest, starts) in best.items() if b > a)
+            for a in range(LAYERS)
+            if any(b > a for b in best)
+        }
+    return list(best[0][1])
+
+
+def boundary_config(ranks=None):
+    """The socket between two stages, chip c to chip c."""
     cores = ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 1)
     connections = [
         ttnn.SocketConnection(*(ttnn.MeshCoreCoord(c, core) for core in cores))
-        for c in ttnn.MeshCoordinateRange(mesh.shape)
+        for c in ttnn.MeshCoordinateRange(ttnn.MeshShape(*STAGE_MESH))
     ]
     memory = ttnn.SocketMemoryConfig(ttnn.BufferType.L1, SOCKET_BYTES)
-    return ttnn.MeshSocket(mesh, ttnn.SocketConfig(connections, memory, sender_rank=0, receiver_rank=1))
+    if ranks is None:
+        return ttnn.SocketConfig(connections, memory)
+    return ttnn.SocketConfig(connections, memory, sender_rank=ranks[0], receiver_rank=ranks[1])
 
 
 def activity(records):
@@ -83,8 +119,145 @@ def activity(records):
     return dict(zip(("total", "model", "transfer", "gap"), (statistics.mean(p) for p in zip(*parts)))), transfers
 
 
+class Stage:
+    """One stage: its mesh, its layers, and its ends of the sockets to its neighbours (None at the pipeline's ends)."""
+
+    def __init__(self, index, mesh, first_layer, layers, last):
+        self.index, self.mesh, self.first_layer, self.layers = index, mesh, first_layer, layers
+        self.first, self.last = index == 0, last
+        kinds = GLM53Config.indexer_types()
+        self.takes_indices = kinds[first_layer] == "shared"
+        self.gives_indices = not last and kinds[first_layer + layers] == "shared"
+        self.rx = self.tx = None
+        self.composer = ttnn.ConcatMesh2dToTensor(mesh, dims=DIMS, mesh_shape=STAGE_MESH)
+        self.mapper = ttnn.ShardTensor2dMesh(mesh, dims=DIMS, mesh_shape=STAGE_MESH)
+        tp = STAGE_MESH[1 - SP_AXIS]
+        self.activation = (
+            ttnn.Shape([1, 1, CHUNK // STAGE_MESH[SP_AXIS], GLM53Config.EMB_SIZE // tp]),
+            ttnn.bfloat16,
+            ttnn.TILE_LAYOUT,
+        )
+        self.indices = (
+            ttnn.Shape([1, 1, CHUNK // mesh.get_num_devices(), GLM53Config.INDEX_TOPK]),
+            ttnn.uint32,
+            ttnn.ROW_MAJOR_LAYOUT,
+        )
+
+    def receive(self, spec):
+        x = ttnn.empty(*spec, self.mesh, ttnn.DRAM_MEMORY_CONFIG)
+        ttnn.experimental.recv_direct_async(x, self.rx)
+        return x
+
+    def send(self, x):
+        ttnn.experimental.send_direct_async(x, self.tx)
+
+    def host_rows(self, spec, seed):
+        """Seeded rows for the link check: the same on every rank."""
+        shape = [n * m for n, m in zip(spec[0], (1, 1, STAGE_MESH[DIMS.index(2)], STAGE_MESH[DIMS.index(3)]))]
+        g = torch.Generator().manual_seed(seed)
+        if spec[1] == ttnn.uint32:
+            return torch.randint(0, CACHE_LEN, shape, generator=g)
+        return torch.randn(shape, generator=g).to(torch.bfloat16)
+
+    def build(self, adapter, hf_config):
+        params = PrefillRunParams(
+            mesh_shape=STAGE_MESH,
+            sp_axis=SP_AXIS,
+            tp_axis=1 - SP_AXIS,
+            num_layers=self.layers,
+            first_layer_idx=self.first_layer,
+            is_first_rank=self.first,
+            is_last_rank=self.last,
+            max_seq_len=CACHE_LEN,
+            chunk_size=CHUNK,
+            num_users=1,
+            capacity_factor=8,
+            num_links=LINKS,
+            gate_mode_name=adapter.default_gate_mode,
+            kv_only_last_layer=False,
+            weight_cache_path=adapter.weight_cache_path(STAGE_MESH, SP_AXIS),
+            tp_shard_kv=True,
+            overlap_shared_expert_with_dispatch=False,
+        )
+        self.caches = adapter.allocate_kv_cache(mesh_device=self.mesh, hf_config=hf_config, params=params)
+        self.runtime = adapter.build_runtime(mesh_device=self.mesh, hf_config=hf_config, params=params)
+        assert self.runtime.receives_indexer_indices == self.takes_indices
+        if not self.last:
+            assert self.runtime.forwards_indexer_indices == self.gives_indices
+        if self.takes_indices:
+            assert tuple(self.runtime.indexer_indices_shape()) == tuple(self.indices[0])
+
+    def chunk(self, ids, start, end):
+        """Enqueues one chunk: receive, this stage's layers, send."""
+        if self.first:
+            x = self.runtime.make_chunk_input(ids[start:end] + [0] * (start + CHUNK - end))
+        else:
+            x = self.receive(self.activation)
+        indices = self.receive(self.indices) if self.takes_indices else None
+        out = self.runtime.prefill_chunk(
+            x, self.caches, slot_id=0, actual_start=start, actual_end=end, indexer_indices=indices
+        )
+        if self.tx is not None:
+            self.send(out)
+            if self.gives_indices:  # they stay in a buffer of the model's
+                self.send(self.runtime.outbound_indexer_indices)
+        if out is not None:
+            ttnn.deallocate(out)
+        if indices is not None and indices.is_allocated():
+            ttnn.deallocate(indices)
+
+
+def build_stages(mesh_device, rank, ranks):
+    """This rank's stages, joined to each other and to the other rank's."""
+    starts = [int(n) for n in STARTS.split(",")] if STARTS else balanced_starts()
+    assert len(starts) == STAGES and starts[0] == 0 and starts == sorted(set(starts))
+    ends = starts[1:] + [LAYERS]
+    if STAGES == 8:
+        meshes = mesh_device.create_submeshes(ttnn.MeshShape(*STAGE_MESH))
+        meshes = meshes[::-1] if rank % 2 else meshes
+    else:
+        meshes = [mesh_device]
+    base = rank * len(meshes)
+    stages = [
+        Stage(base + i, m, starts[base + i], ends[base + i] - starts[base + i], base + i == STAGES - 1)
+        for i, m in enumerate(meshes)
+    ]
+    for a, b in zip(stages, stages[1:]):
+        a.tx, b.rx = ttnn.create_socket_pair(a.mesh, b.mesh, boundary_config())
+    if rank > 0:
+        stages[0].rx = ttnn.MeshSocket(stages[0].mesh, boundary_config((rank - 1, rank)))
+    if rank < ranks - 1:
+        stages[-1].tx = ttnn.MeshSocket(stages[-1].mesh, boundary_config((rank, rank + 1)))
+    return stages
+
+
+def check_links(stages):
+    """Seeded rows must cross every boundary exactly."""
+    for seed, name in enumerate(("activation", "indices")):
+        for _ in range(2):  # the first compiles
+            ttnn.distributed_context_barrier() if ttnn.using_distributed_env() else None
+            t0 = time.perf_counter()
+            got = []
+            for s in stages:
+                spec = getattr(s, name)
+                if s.tx is not None:
+                    rows = s.host_rows(spec, seed)
+                    x = ttnn.from_torch(rows, dtype=spec[1], layout=spec[2], device=s.mesh, mesh_mapper=s.mapper)
+                    s.send(x)
+                    ttnn.deallocate(x)
+                if s.rx is not None:
+                    got.append((s, s.receive(spec)))
+            for s, x in got:
+                back = ttnn.to_torch(x, mesh_composer=s.composer)
+                want = s.host_rows(getattr(s, name), seed)
+                assert torch.equal(back.to(want.dtype), want), f"stage {s.index}: the {name} changed on the way"
+                ttnn.deallocate(x)
+            for s in stages:
+                ttnn.synchronize_device(s.mesh)
+        logger.info(f"LINK stages {[s.index for s in stages]}: {name} ok, {(time.perf_counter() - t0) * 1000:.0f} ms")
+
+
 @pytest.mark.skipif(not is_wormhole_b0(), reason="the glm_5_3_wh adapter")
-@pytest.mark.skipif(not ttnn.using_distributed_env(), reason="needs a two-rank tt-run job")
 @pytest.mark.timeout(0)
 @pytest.mark.parametrize("mesh_device", [MESH], indirect=True)
 @pytest.mark.parametrize(
@@ -101,138 +274,72 @@ def activity(records):
     indirect=True,
 )
 def test_prefill_pipeline(mesh_device):
-    rank = int(ttnn.distributed_context_get_rank())
-    assert int(ttnn.distributed_context_get_size()) == 2
-    first = rank == 0
-    socket = activation_socket(mesh_device)
-
-    composer = ttnn.ConcatMesh2dToTensor(mesh_device, dims=(2, 3), mesh_shape=MESH)
-    hidden_size = GLM53Config.EMB_SIZE
-    shape = ttnn.Shape([1, 1, CHUNK // MESH[0], hidden_size // MESH[1]])
-
-    indices_shape = ttnn.Shape([1, 1, CHUNK // mesh_device.get_num_devices(), GLM53Config.INDEX_TOPK])
-    pass_indices = GLM53Config.indexer_types()[SPLIT] == "shared"
-
-    def receive(shape=shape, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT):
-        x = ttnn.empty(shape, dtype, layout, mesh_device, ttnn.DRAM_MEMORY_CONFIG)
-        ttnn.experimental.recv_direct_async(x, socket)
-        return x
-
-    # The link by itself first: seeded rows must arrive exactly
-    rows = torch.randn(1, 1, CHUNK, hidden_size, generator=torch.Generator().manual_seed(0)).to(torch.bfloat16)
-    if first:
-        mapper = ttnn.ShardTensor2dMesh(mesh_device, dims=(2, 3), mesh_shape=MESH)
-        x = ttnn.from_torch(rows, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device, mesh_mapper=mapper)
-    for i in range(3):
-        ttnn.distributed_context_barrier()
-        t0 = time.perf_counter()
-        if first:
-            ttnn.experimental.send_direct_async(x, socket)
-        else:
-            x = receive()
-        ttnn.synchronize_device(mesh_device)
-        logger.info(f"LINK rank {rank}: one chunk's activation in {(time.perf_counter() - t0) * 1000:.1f} ms")
-        if not first:
-            assert torch.equal(ttnn.to_torch(x, mesh_composer=composer), rows), "the activation changed on the way"
-            ttnn.deallocate(x)
-    if first:
-        ttnn.deallocate(x)
-    if pass_indices:
-        rows = torch.randint(
-            0,
-            CACHE_LEN,
-            (1, 1, CHUNK // MESH[1], MESH[1] * GLM53Config.INDEX_TOPK),
-            generator=torch.Generator().manual_seed(1),
-        )
-        if first:
-            x = ttnn.from_torch(
-                rows, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh_device, mesh_mapper=mapper
-            )
-            ttnn.experimental.send_direct_async(x, socket)
-            ttnn.synchronize_device(mesh_device)
-        else:
-            x = receive(indices_shape, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
-            got = ttnn.to_torch(x, mesh_composer=composer).long()
-            assert torch.equal(got, rows), "the indices changed on the way"
-        ttnn.deallocate(x)
-        logger.info(f"LINK rank {rank}: indices ok")
+    distributed = ttnn.using_distributed_env()
+    rank, ranks = (
+        (int(ttnn.distributed_context_get_rank()), int(ttnn.distributed_context_get_size())) if distributed else (0, 1)
+    )
+    assert not distributed or ranks == 2
+    stages = build_stages(mesh_device, rank, ranks)
+    last = stages[-1].last
+    check_links(stages)
 
     ids = prompt(max(LENGTHS))
     adapter = get_adapter("glm_5_3_wh")
     hf_config = adapter.load_hf_config()
     hf_config.max_seq_len = CACHE_LEN
     hf_config.mla_ccl_num_links = LINKS
-    params = PrefillRunParams(
-        mesh_shape=MESH,
-        num_layers=SPLIT if first else LAYERS - SPLIT,
-        first_layer_idx=0 if first else SPLIT,
-        is_first_rank=first,
-        is_last_rank=not first,
-        max_seq_len=CACHE_LEN,
-        chunk_size=CHUNK,
-        num_users=1,
-        capacity_factor=8,
-        num_links=LINKS,
-        gate_mode_name=adapter.default_gate_mode,
-        kv_only_last_layer=False,
-        weight_cache_path=adapter.weight_cache_path(MESH),
-        tp_shard_kv=True,
-        overlap_shared_expert_with_dispatch=False,
-    )
-    caches = adapter.allocate_kv_cache(mesh_device=mesh_device, hf_config=hf_config, params=params)
-    runtime = adapter.build_runtime(mesh_device=mesh_device, hf_config=hf_config, params=params)
-    if pass_indices:
-        assert runtime.forwards_indexer_indices if first else runtime.receives_indexer_indices
-        assert tuple(runtime.indexer_indices_shape()) == tuple(indices_shape)
-    logger.info(f"READY rank {rank}")
+    for s in stages:
+        s.build(adapter, hf_config)
+        logger.info(f"READY rank {rank} stage {s.index}: layers {s.first_layer}-{s.first_layer + s.layers - 1}")
+
+    def synchronize():
+        for s in stages:
+            ttnn.synchronize_device(s.mesh)
 
     def run(length, capture=None, prompts=1):
-        """Prompts of one length back to back on this rank; returns ms from the barrier to this rank's device going idle."""
+        """Prompts of one length back to back; returns ms from the barrier to this rank's chips going idle, and to its
+        last program being enqueued."""
 
         def tap(layer, h):
             if layer == LAYERS - 1:
-                capture.append(ttnn.to_torch(h, mesh_composer=composer)[0, 0].to(torch.bfloat16))
+                capture.append(ttnn.to_torch(h, mesh_composer=stages[-1].composer)[0, 0].to(torch.bfloat16))
 
-        runtime._on_layer_hidden = tap if capture is not None else None
-        ttnn.synchronize_device(mesh_device)
-        ttnn.distributed_context_barrier()
+        stages[-1].runtime._on_layer_hidden = tap if capture is not None else None
+        chunks = [(start, min(start + CHUNK, length)) for start in range(0, length, CHUNK)] * prompts
+        synchronize()
+        if distributed:
+            ttnn.distributed_context_barrier()
         t0 = time.perf_counter()
-        for start in list(range(0, length, CHUNK)) * prompts:
-            end = min(start + CHUNK, length)
-            x = runtime.make_chunk_input(ids[start:end] + [0] * (start + CHUNK - end)) if first else receive()
-            indices = None
-            if pass_indices and not first:
-                indices = receive(indices_shape, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
-            out = runtime.prefill_chunk(
-                x, caches, slot_id=0, actual_start=start, actual_end=end, indexer_indices=indices
-            )
-            if first:
-                ttnn.experimental.send_direct_async(out, socket)
-                ttnn.deallocate(out)
-                if pass_indices:  # they stay in a buffer of the model's
-                    ttnn.experimental.send_direct_async(runtime.outbound_indexer_indices, socket)
-            elif indices is not None and indices.is_allocated():
-                ttnn.deallocate(indices)
-        ttnn.synchronize_device(mesh_device)
-        return (time.perf_counter() - t0) * 1000
+        # One thread feeds all of this rank's stages, in the order they run: a stage's chunk is enqueued with the later
+        # chunks that the stages before it work on meanwhile, so a full queue never holds up a stage that has room.
+        for step in range(len(chunks) + len(stages) - 1):
+            for i, s in enumerate(stages):
+                if 0 <= step - i < len(chunks):
+                    s.chunk(ids, *chunks[step - i])
+        enqueued = (time.perf_counter() - t0) * 1000
+        synchronize()
+        return (time.perf_counter() - t0) * 1000, enqueued
+
+    def programs():
+        return sum(s.mesh.num_program_cache_entries() for s in stages)
 
     final = {}
     for length in sorted(LENGTHS, reverse=True):
         captured = []
         run(length, captured)  # also compiles
-        if not first:
+        if last:
             final[length] = torch.cat(captured)[:length]
             assert torch.isfinite(final[length].float()).all(), f"{length} tokens: non-finite output"
             if SAVE:
                 os.makedirs(SAVE, exist_ok=True)
                 torch.save(final[length].clone(), f"{SAVE}/pipeline_{LAYERS - 1}_{length}.pt")
-        programs = mesh_device.num_program_cache_entries()
-        times = [run(length) for _ in range(REPEATS)]
-        assert mesh_device.num_program_cache_entries() == programs, "a timed pass compiled programs"
+        compiled = programs()
+        times, enqueued = zip(*(run(length) for _ in range(REPEATS)))
+        assert programs() == compiled, "a timed pass compiled programs"
         ms = statistics.median(times)
         logger.info(
             f"PIPELINE rank {rank} {length}: {ms:.0f} ms ({min(times):.0f}-{max(times):.0f}), "
-            f"{length / ms * 1000:.0f} tokens/s"
+            f"{length / ms * 1000:.0f} tokens/s; enqueued in {statistics.median(enqueued):.0f} ms"
         )
 
     records, dropped = [], 0
@@ -247,27 +354,33 @@ def test_prefill_pipeline(mesh_device):
     if PROMPTS:
         length = max(LENGTHS)
         handle = ttnn.device.RegisterProgramRealtimeProfilerCallback(on_batch)
-        ms = run(length, prompts=PROMPTS)
+        ms, _ = run(length, prompts=PROMPTS)
         n = -1
         while n != len(records):  # drain
             n = len(records)
             time.sleep(1)
         ttnn.device.UnregisterProgramRealtimeProfilerCallback(handle)
-        parts, transfers = activity(records)
         logger.info(
-            f"ACTIVITY rank {rank}: {PROMPTS} x {length} tokens in {ms:.0f} ms, {PROMPTS * length / ms * 1000:.0f} "
-            f"tokens/s; device ms " + ", ".join(f"{k} {v:.0f}" for k, v in parts.items()) + f"; dropped {dropped}"
+            f"BACK-TO-BACK rank {rank}: {PROMPTS} x {length} tokens in {ms:.0f} ms, "
+            f"{PROMPTS * length / ms * 1000:.0f} tokens/s; dropped {dropped}"
         )
-        logger.info(f"TRANSFERS rank {rank}: {[round(t) for t in transfers]}")
+        for s in stages:
+            chips = set(s.mesh.get_device_ids())
+            parts, transfers = activity([r for r in records if r[0] in chips])
+            logger.info(
+                f"ACTIVITY stage {s.index}: device ms "
+                + ", ".join(f"{k} {v:.0f}" for k, v in parts.items())
+                + f"; transfers {[round(t) for t in transfers]}"
+            )
 
-    if not first and LAYERS == GLM53Config.NUM_LAYERS:
+    if last:
         torch.set_num_threads(os.cpu_count() // 2)  # MPI leaves a rank one thread
         picks, logprobs = score(final[max(LENGTHS)], ids)
         right = (picks[:-1] == torch.tensor(ids[1:])).float()
-        for start in range(0, max(LENGTHS) - 1, CHUNK):
-            s = slice(start, start + CHUNK)
+        for start in range(0, max(LENGTHS) - 1, TEXT_ROWS):
+            s = slice(start, start + TEXT_ROWS)
             logger.info(
-                f"TEXT {start}-{min(start + CHUNK, max(LENGTHS))}: next-token accuracy {right[s].mean():.4f} "
+                f"TEXT {start}-{min(start + TEXT_ROWS, max(LENGTHS))}: next-token accuracy {right[s].mean():.4f} "
                 f"loss {-logprobs[:-1][s].mean():.4f}"
             )
         for length, h in sorted(final.items()):
@@ -276,4 +389,5 @@ def test_prefill_pipeline(mesh_device):
             logger.info(
                 f"TOKENS {length}: {same:.4f} agree with the longest run, last {got[-1]} vs {picks[length - 1]}"
             )
-    ttnn.distributed_context_barrier()
+    if distributed:
+        ttnn.distributed_context_barrier()

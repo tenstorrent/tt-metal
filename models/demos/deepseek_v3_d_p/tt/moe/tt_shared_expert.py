@@ -138,6 +138,17 @@ def _out_subblock(per_core_M: int, per_core_N: int, deep_k: bool) -> tuple[int, 
     return best
 
 
+# Tiles of output a core may hold at once. Only a chunk that is not split over an SP axis passes it (GLM-5.3 at TP=8: 18
+# tile rows of 24), and it is then computed in blocks of fewer rows.
+MAX_OUT_BLOCK_TILES = 256
+
+
+def _out_block_h(per_core_M: int, per_core_N: int) -> int:
+    return next(
+        h for h in range(per_core_M, 0, -1) if per_core_M % h == 0 and (h * per_core_N <= MAX_OUT_BLOCK_TILES or h == 1)
+    )
+
+
 def get_program_configs(
     grid: ttnn.CoreCoord,
     m_tiles: int,
@@ -167,12 +178,15 @@ def get_program_configs(
         per_core_N = math.ceil(n / grid.x)
         # Across every model the gate/up projections sit at K/N >= 4.7 and the down projections at
         # <= 0.21, so the threshold falls in a wide empty gap rather than near either cluster.
-        subblock_h, subblock_w = _out_subblock(per_core_M, per_core_N, deep_k=k >= 2 * n)
+        out_block_h = _out_block_h(per_core_M, per_core_N)
+        subblock_h, subblock_w = _out_subblock(out_block_h, per_core_N, deep_k=k >= 2 * n)
         return ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
             compute_with_storage_grid_size=grid,
             in0_block_w=_in0_block_w(k),
             out_subblock_h=subblock_h,
             out_subblock_w=subblock_w,
+            out_block_h=out_block_h,
+            out_block_w=per_core_N,
             per_core_M=per_core_M,
             per_core_N=per_core_N,
             transpose_mcast=False,

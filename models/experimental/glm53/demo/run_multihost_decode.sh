@@ -53,9 +53,10 @@
 #
 #   PEER_IP=... models/experimental/glm53/demo/run_multihost_decode.sh --serve
 #
-# --prefill: instead of the decode, tests/prefill/test_prefill_pipeline.py: the prefill of all 78 layers, 0-39 on this
-# host and 40-77 on the other, timed against prompt length (GLM53_LENGTHS, GLM53_LENGTHS_REPEATS). Each host needs its
-# layers in the prefill weight cache:
+# --prefill: instead of the decode, tests/prefill/test_prefill_pipeline.py: the prefill of all 78 layers, the first half
+# of them on this host, timed against prompt length (GLM53_LENGTHS, GLM53_LENGTHS_REPEATS). GLM53_PREFILL_STAGES=8 (the
+# default) is a pipeline of 8 stages, each one 8-chip column (TP8); 2 is a stage a Galaxy (SP8 x TP4). A host that lacks
+# its layers in that layout's weight cache converts them from the checkpoint first, about half a minute a layer:
 #
 #   PEER_IP=... models/experimental/glm53/demo/run_multihost_decode.sh --prefill
 #
@@ -86,7 +87,7 @@ if [ -z "${OMPI_COMM_WORLD_RANK:-}" ]; then
         export GLM53_MULTIHOST_RUN=prefill GLM53_FABRIC=ring
         # A virtual channel of its own for the traffic between the Galaxies takes router buffers from the collectives
         # (a chunk: 1.12 s against 0.78 s). Without it that traffic must not meet the collectives: it does not here, an
-        # activation moves only while both ends wait for it.
+        # activation moves only while both ends wait for it, one hop along the axis the collectives do not use.
         export TT_METAL_FABRIC_DISABLE_INTERMESH_VC=${TT_METAL_FABRIC_DISABLE_INTERMESH_VC:-1} ;;
       *) echo "unknown argument $arg" >&2; exit 2 ;;
     esac

@@ -30,16 +30,18 @@ from models.experimental.glm53.tests.prefill.test_prefill_lengths import (
     FIRST,
     LAYERS,
     LINKS,
-    MESH,
     prompt,
 )
 
+GALAXY = (8, 4)
+TP8 = os.environ.get("GLM53_PREFILL_TP8") == "1"  # one 8-chip column, a stage of the pipeline-parallel prefill
+MESH, SP_AXIS, DIMS = ((8, 1), 1, (3, 2)) if TP8 else (GALAXY, 0, (2, 3))
 OUT = Path(os.environ["GLM53_PROFILE_OUT"])
 LENGTH = int(os.environ.get("GLM53_PROFILE_LENGTH", 65536))
 
 
 @pytest.mark.timeout(0)
-@pytest.mark.parametrize("mesh_device", [MESH], indirect=True)
+@pytest.mark.parametrize("mesh_device", [GALAXY], indirect=True)
 @pytest.mark.parametrize(
     "device_params",
     [
@@ -53,6 +55,8 @@ LENGTH = int(os.environ.get("GLM53_PROFILE_LENGTH", 65536))
 )
 def test_profile_prefill_layers(mesh_device, monkeypatch):
     assert ttnn.device.IsProgramRealtimeProfilerActive()
+    if TP8:
+        mesh_device = mesh_device.create_submeshes(ttnn.MeshShape(*MESH))[0]
     ids = prompt(LENGTH)
     adapter = get_adapter("glm_5_3_wh")
     hf_config = adapter.load_hf_config()
@@ -60,6 +64,8 @@ def test_profile_prefill_layers(mesh_device, monkeypatch):
     hf_config.mla_ccl_num_links = LINKS
     params = PrefillRunParams(
         mesh_shape=MESH,
+        sp_axis=SP_AXIS,
+        tp_axis=1 - SP_AXIS,
         num_layers=LAYERS,
         first_layer_idx=FIRST,
         is_first_rank=FIRST == 0,
@@ -71,13 +77,13 @@ def test_profile_prefill_layers(mesh_device, monkeypatch):
         num_links=LINKS,
         gate_mode_name=adapter.default_gate_mode,
         kv_only_last_layer=False,
-        weight_cache_path=adapter.weight_cache_path(MESH),
+        weight_cache_path=adapter.weight_cache_path(MESH, SP_AXIS),
         tp_shard_kv=True,
         overlap_shared_expert_with_dispatch=False,
     )
     caches = adapter.allocate_kv_cache(mesh_device=mesh_device, hf_config=hf_config, params=params)
     runtime = adapter.build_runtime(mesh_device=mesh_device, hf_config=hf_config, params=params)
-    mapper = ttnn.ShardTensor2dMesh(mesh_device, dims=(2, 3), mesh_shape=MESH)
+    mapper = ttnn.ShardTensor2dMesh(mesh_device, dims=DIMS, mesh_shape=MESH)
     hidden_in = torch.load(Path(os.environ["GLM53_LENGTHS_DIR"]) / f"hidden_{FIRST - 1}_{LENGTH}.pt") if FIRST else None
 
     marker_src = ttnn.from_torch(
