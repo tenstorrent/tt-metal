@@ -35,11 +35,10 @@ for _name in ("get_rollout_buffer", "get_exception_queue", "get_control"):
 
 
 class GameServerClient:
-    """Receives finished games, and tells the server how much more it may play and which LoRA to play with.
+    """Receives finished games, and tells the server which LoRA to play with.
 
-    The connection uses ``multiprocessing.managers``, which unpickles what it receives: whoever knows the password can
-    run code on both ends. The default password is public, so never open the server's port to the network: reach
-    another machine through an SSH tunnel.
+    Whoever knows the password can run code on both machines, and the default one is public. Never open the server's
+    port to the network: use an SSH tunnel.
     """
 
     def __init__(self, spec: GameServerSpec) -> None:
@@ -49,7 +48,7 @@ class GameServerClient:
         self._control: Any = None
 
     def connect(self) -> None:
-        """Connect, retrying until ``connect_timeout_s`` while the server is not up yet."""
+        """Connect, and keep trying for ``connect_timeout_s`` in case the server is still starting."""
         authkey = os.environ.get(self._spec.authkey_env) or _DEFAULT_PASSWORD
         manager = _ServerObjects(address=self._spec.socket_address, authkey=authkey.encode())
         deadline = time.monotonic() + self._spec.connect_timeout_s
@@ -74,7 +73,7 @@ class GameServerClient:
         logger.info("Connected to the game server at %s", self._spec.address)
 
     def next_game(self) -> Optional[Game]:
-        """Wait for the next game. ``None`` stands for a group of games the server could not score."""
+        """Wait for the next game. ``None`` means the server could not score a group of games."""
         self._require_connection()
         deadline = time.monotonic() + self._spec.game_timeout_s
         while True:
@@ -90,21 +89,16 @@ class GameServerClient:
             return None if isinstance(message, int) else Game.from_wire(message)
 
     def weight_version(self) -> int:
-        """The LoRA version the server plays new games with."""
         self._require_connection()
         return int(self._control.get_model_version())
 
     def return_tokens(self, count: int) -> None:
-        """Let the server generate ``count`` more tokens.
-
-        It pauses once its budget is used up, so the tokens of every received game must come back here, including the
-        games that are not trained on.
-        """
+        """Give tokens back to the server. It stops playing when it runs out, so return those of skipped games too."""
         self._require_connection()
         self._control.add_token_allowance(int(count))
 
     def load_lora(self, version: int, adapter_dir: str) -> None:
-        """Have the server play new games with the LoRA in ``adapter_dir``, a path on the server's machine."""
+        """Tell the server to play with this LoRA. ``adapter_dir`` is a folder on the server's machine."""
         self._require_connection()
         try:
             self._control.publish_lora(int(version), adapter_dir)
@@ -114,7 +108,6 @@ class GameServerClient:
             ) from e
 
     def close(self) -> None:
-        """Disconnect. Safe to call twice, or without a connection."""
         control, self._control, self._games, self._errors = self._control, None, None, None
         if control is None or not self._spec.stop_server_on_close:
             return

@@ -15,16 +15,18 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from ttml.trainers.grpo_trainer import validate_rollout_batch
+from ttml.trainers.grpo_trainer import GRPOConfig, GRPOTrainer, grpo_trainer, validate_rollout_batch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "sources" / "examples" / "grpo"))
 
 from game_server import client as client_module
 from game_server import lora_sync
+from game_server import trainer as trainer_module
 from game_server.client import GameServerClient
 from game_server.lora_sync import LoraSync
 from game_server.rollout_source import GameServerRolloutSource
 from game_server.specs import Game, GameServerSpec, LoraSyncSpec
+from game_server.trainer import ConnectionServerGRPOTrainer
 
 _PASSWORD = "test-password"
 
@@ -255,3 +257,66 @@ def test_source_sends_the_lora_after_each_step_but_not_before_training(server, c
     assert server.control.lora is None
     source.update_weights(model=None, step=1)
     assert server.control.lora == (1, f"{tmp_path}/v1")
+
+
+def _trainer(server, monkeypatch, tmp_path, optimize):
+    """A trainer for 2 batches of 2 games. The device and the training math are faked."""
+    for module in (grpo_trainer, trainer_module):
+        monkeypatch.setattr(module, "resolve_batch_layout", lambda: SimpleNamespace(num_shards=1))
+    monkeypatch.setattr(grpo_trainer, "init_distributed_training", lambda *args: None)
+    monkeypatch.setattr(grpo_trainer, "apply_precision", lambda *args: None)
+    monkeypatch.setattr(grpo_trainer, "create_optimizer", lambda *args: None)
+    monkeypatch.setattr(grpo_trainer, "_build_lr_scheduler", lambda *args: None)
+    monkeypatch.setattr(GRPOTrainer, "_optimize", optimize)
+    monkeypatch.setattr(GRPOTrainer, "_apply_gradients", lambda self: None)
+    config = GRPOConfig(
+        rollout_backend="external",
+        per_device_train_batch_size=2,
+        gradient_accumulation_steps=1,
+        max_completion_length=8,
+        epsilon=0.2,
+        num_iterations=1,
+        num_generations=1,
+        prompts_to_train=1,
+        temperature=1.0,
+        warmup_steps=0,
+        logging_steps=1,
+        output_dir="",
+        checkpointing=False,
+        checkpoint_interval=1,
+        disable_default_monitor=True,
+    )
+    for _ in range(4):
+        server.games.put(_wire_game(model_version=0))
+    return ConnectionServerGRPOTrainer(
+        SimpleNamespace(model=SimpleNamespace(), hf_spec=None, spec=SimpleNamespace(lora_config="lora")),
+        SimpleNamespace(pad_token_id=0, eos_token_id=2),
+        config,
+        server=GameServerSpec(address=server.address, stop_server_on_close=True),
+        lora_sync=LoraSyncSpec(adapter_dir=str(tmp_path), base_model="base", sync_to="user@host:/loras"),
+        num_batches=2,
+        optimizer_dict={"type": "AdamW"},
+    )
+
+
+def test_trainer_trains_on_games_and_sends_every_lora(server, commands, monkeypatch, tmp_path):
+    trained = []
+    trainer = _trainer(
+        server, monkeypatch, tmp_path, lambda self, batch, advantages, prox_nlogs: trained.append(advantages)
+    )
+    trainer.train()
+    assert [advantages.tolist() for advantages in trained] == [[1.5, 1.5], [1.5, 1.5]]
+    assert [command[0] for command in commands] == ["ssh", "rsync", "rsync"]  # the check, then a LoRA per batch
+    assert server.control.lora == (2, "/loras/v2")
+    assert server.control.stopped
+
+
+def test_trainer_disconnects_when_training_fails(server, commands, monkeypatch, tmp_path, expect_error):
+    def fail(self, batch, advantages, prox_nlogs):
+        raise RuntimeError("out of memory")
+
+    trainer = _trainer(server, monkeypatch, tmp_path, fail)
+    with expect_error(RuntimeError, "out of memory"):
+        trainer.train()
+    assert server.control.lora is None
+    assert server.control.stopped

@@ -22,9 +22,9 @@ logger = logging.getLogger(__name__)
 
 
 class GameServerRolloutSource(RolloutBatchSource):
-    """Gives the trainer batches of games from the game server, and sends the server each new LoRA.
+    """Gives the trainer batches of games, and sends the server each new LoRA. Works for any game.
 
-    It knows nothing about the game being played. It does not close the client: whoever connected it does that.
+    ``max_game_length`` must equal the trainer's ``max_completion_length``.
     """
 
     def __init__(
@@ -37,13 +37,6 @@ class GameServerRolloutSource(RolloutBatchSource):
         max_game_length: int,
         max_staleness: int,
     ) -> None:
-        """
-        Args:
-            num_batches: How many batches to train on.
-            batch_size: Games in one batch.
-            max_game_length: Skip games with more tokens than this. Use the trainer's ``max_completion_length``.
-            max_staleness: Skip games played with a LoRA that is more than this many training steps old.
-        """
         self._client = client
         self._lora_sync = lora_sync
         self._num_batches = num_batches

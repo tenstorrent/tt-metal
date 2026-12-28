@@ -2,8 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""What the trainer and the game server agree on: how to connect, how a LoRA is handed over, and what a finished
-game contains."""
+"""The settings of the game server bridge, and the games it receives."""
 
 from __future__ import annotations
 
@@ -16,19 +15,8 @@ import numpy as np
 
 @dataclass(frozen=True)
 class GameServerSpec:
-    """How to reach the game server.
-
-    Fields:
-        address: ``host:port``, or the absolute path of a Unix socket.
-        authkey_env: Name of the environment variable with the server's password. If it is not set, the client uses
-            the server's current fixed password.
-        connect_timeout_s: How long to keep trying to connect, e.g. while the server starts.
-        game_timeout_s: How long to wait for one game before giving up.
-        stop_server_on_close: Ask the server to stop when training ends.
-    """
-
-    address: str
-    authkey_env: str = "GAME_SERVER_AUTHKEY"
+    address: str  # "host:port", or the path of a Unix socket
+    authkey_env: str = "GAME_SERVER_AUTHKEY"  # the environment variable with the password
     connect_timeout_s: float = 30.0
     game_timeout_s: float = 900.0
     stop_server_on_close: bool = False
@@ -44,7 +32,6 @@ class GameServerSpec:
 
     @property
     def socket_address(self) -> Union[str, Tuple[str, int]]:
-        """``address`` in the form ``multiprocessing`` takes: a socket path or ``(host, port)``."""
         if self.address.startswith("/"):
             return self.address
         host, _, port = self.address.rpartition(":")
@@ -57,24 +44,14 @@ class GameServerSpec:
 
 @dataclass(frozen=True)
 class LoraSyncSpec:
-    """Settings for sending the trained LoRA to the game server.
-
-    Fields:
-        adapter_dir: Folder on this machine where the LoRAs are saved.
-        base_model: The Hugging Face model that the LoRA was trained on, as a name or a path.
-        sync_to: Where to copy the LoRAs, for example ``user@host:/loras``. Leave it empty (``None``) if the game
-            server can open ``adapter_dir`` directly, for example because it runs on the same machine.
-        copy_timeout_s: Stop with an error if copying one LoRA takes longer than this many seconds.
-    """
-
     adapter_dir: str
     base_model: str
+    # For example "user@host:/loras". None if the server can open adapter_dir itself.
     sync_to: Optional[str] = None
     copy_timeout_s: float = 600.0
 
     def __post_init__(self) -> None:
         if self.sync_to is not None:
-            # For example "user@host:/loras": a machine, then a folder that starts with "/".
             host, _, folder = self.sync_to.partition(":")
             if not host or not folder.startswith("/"):
                 raise ValueError(f"LoraSyncSpec: 'sync_to' must be <ssh host>:<absolute dir>, got {self.sync_to!r}.")
@@ -84,34 +61,22 @@ class LoraSyncSpec:
 
 @dataclass(frozen=True)
 class Game:
-    """One finished, already scored game.
+    """One finished and scored game. The arrays have one entry per token."""
 
-    Fields:
-        token_ids: [S] int64. The whole game as one sequence: prompts, the model's moves and the replies to them.
-        loss_mask: [S] bool. True for the tokens the model generated.
-        logprobs: [S] float32. Log-prob of each generated token when it was sampled; 0 for the others.
-        reward: The game's score. The server sends it as the metric ``reward_trained``.
-        advantage: How much better the game went than the others in its group.
-        weight_version: The LoRA version that played it (0: the base model).
-        metrics: Whatever numbers the game reports, by name.
-    """
-
-    token_ids: np.ndarray
-    loss_mask: np.ndarray
-    logprobs: np.ndarray
-    reward: float
+    token_ids: np.ndarray  # the whole game: prompts, the model's moves and the replies to them
+    loss_mask: np.ndarray  # True for the tokens the model generated
+    logprobs: np.ndarray  # 0 for the tokens the model did not generate
+    reward: float  # the server sends it as the metric "reward_trained"
     advantage: float
-    weight_version: int
+    weight_version: int  # the LoRA that played it; 0 is the base model
     metrics: Dict[str, float]
 
     @property
     def num_generated_tokens(self) -> int:
-        """The tokens this game took from the server's token budget."""
         return int(self.loss_mask.sum())
 
     @classmethod
     def from_wire(cls, wire: Mapping[str, Any]) -> Game:
-        """Decode and check a game as the server sends it."""
         kind = wire.get("__kind__")
         if kind != "rollout_sample":
             raise ValueError(f"The game server sent an unknown message kind: {kind!r}.")
