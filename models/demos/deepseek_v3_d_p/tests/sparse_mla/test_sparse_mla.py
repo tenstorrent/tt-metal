@@ -1674,25 +1674,8 @@ SPARSE_KV_ONLY_CASES = _only(SPARSE_ANCHOR_CASES, "glm_5_3")
 @pytest.mark.skipif(not is_blackhole(), reason="DSA ops (indexer / sparse SDPA) are Blackhole-only")
 @pytest.mark.timeout(0)
 def test_sparse_mla_kv_only_chunked(
-    mesh_device,
-    seq_len,
-    chunk,
-    cache_format,
-    device_params,
-    variant,
-    config_only,
-    ds_layer,
-    ds_checkpoint,
-    ds_repo,
+    mesh_device, seq_len, chunk, cache_format, device_params, variant, config_only, ds_layer, ds_checkpoint, ds_repo
 ):
     run_sparse_mla_kv_only_case(
-        variant,
-        config_only,
-        mesh_device,
-        seq_len,
-        chunk,
-        cache_format,
-        ds_layer,
-        ds_checkpoint,
-        ds_repo,
+        variant, config_only, mesh_device, seq_len, chunk, cache_format, ds_layer, ds_checkpoint, ds_repo
     )
