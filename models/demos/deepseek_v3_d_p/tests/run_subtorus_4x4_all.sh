@@ -104,8 +104,8 @@ section_subtorus_glm_mtp() {
   export GLM53_HF_MODEL=/mnt/weka/model-weights/llm/zai-org/GLM-5.3-fp8-aca966e4
   export TT_GLM53_PREFILL_TTNN_CACHE=/tmp/glm53_4x4_prefill_cache
   export TT_GLM53_MTP_TTNN_CACHE=/tmp/glm53_4x4_mtp_cache
-  "$HELPER" --timeout-s 1200 -k "not multiturn and not trunk_tail and (fused or pretrained)" $T/mtp_prefill/test_mtp.py || return $?
-  "$HELPER" --timeout-s 900 -k "pretrained and levels1 and aligned_min" $T/mtp_prefill/test_mtp.py::test_mtp_multiturn_pcc || return $?
+  "$HELPER" --timeout-s 1200 -k "glm53 and not multiturn and not trunk_tail and (fused or pretrained)" $T/mtp_prefill/test_mtp.py || return $?
+  "$HELPER" --timeout-s 900 -k "glm53 and pretrained and levels1 and aligned_min" $T/mtp_prefill/test_mtp.py::test_mtp_multiturn_pcc || return $?
 }
 
 section_subtorus_glm_prefill_transformer() {

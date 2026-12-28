@@ -2,11 +2,14 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""PCC tests for GLM-5.3 MTP, single galaxy.
+"""PCC tests for GLM-5.3 and GLM-5.4 MTP, single galaxy.
 
 Four tests, most-local first: the fused projection alone, one whole MTP module, K levels over
 that module with per-slot KV comparison, and those K levels across a multi-turn conversation on one
 cache. Every test carries both weight options.
+
+GLM-5.4's MTP layer is GLM-5.3's with its own weights, so both run the same tests and thresholds. The two cache
+builders are GLM-5.3's only: ``scripts/prepare_glm_5_4_cache.py`` writes GLM-5.4's caches.
 """
 
 from __future__ import annotations
@@ -31,7 +34,7 @@ from models.demos.deepseek_v3_d_p.reference.glm_5_3.mtp import (
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
 from models.demos.deepseek_v3_d_p.tests._reuse import acquire_module
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_x_device_params, torus_xy_device_params
-from models.demos.deepseek_v3_d_p.tests.mtp_prefill.conftest import glm53_checkpoint_path
+from models.demos.deepseek_v3_d_p.tests.mtp_prefill.conftest import mtp_checkpoint_path
 from models.demos.deepseek_v3_d_p.tests.mtp_prefill.predictor_reference import (
     compute_predictor_reference,
     load_reference,
@@ -79,6 +82,9 @@ FUSED_MTP_PCC = 0.999
 MTP_MODULE_OUTPUT_PCC = {False: 0.98, True: 0.95}
 KVPE_PCC = 0.999
 INDEX_K_PCC = 0.999
+
+
+_VARIANTS = pytest.mark.parametrize("variant", ["glm_5_3", "glm_5_4"], indirect=True, ids=["glm53", "glm54"])
 
 
 def _accumulated_pcc(base: float, upstream_levels: int, module_pcc: float) -> float:
@@ -221,10 +227,10 @@ def _mtp_level_inputs(num_levels: int, seq_len: int, hidden: int, seed: int = 7)
     return embeds, h0
 
 
-def _glm53_config_for_mtp(config_only, seq_len: int, layer_idx: int):
-    """A GLM-5.3 config with the MTP layer's indexer slot declared, safe to mutate.
+def _config_for_mtp(config_only, seq_len: int, layer_idx: int):
+    """The model's config with the MTP layer's indexer slot declared, safe to mutate.
 
-    ``copy.copy`` because ``config_only`` is lru_cached; GLM-5.3's own map stops at the trunk.
+    ``copy.copy`` because ``config_only`` is lru_cached; the checkpoint's own map stops at the trunk.
     """
     config = copy.copy(config_only)
     config.max_seq_len = seq_len
@@ -254,7 +260,7 @@ def _glm_layer_weights(variant, config, layer_state_dict=None):
     mla_weights, _ = build_weights(variant, config, seed=42)
     attn_norm_w, ffn_norm_w = _glm_norm_weight(hidden, 1), _glm_norm_weight(hidden, 2)
     gate_weights, routed, shared = _glm_random_moe_weights(
-        hidden, GLM53Config.MOE_INTERMEDIATE_SIZE, GLM53Config.NUM_ROUTED_EXPERTS, seed=3
+        hidden, variant.model_config.MOE_INTERMEDIATE_SIZE, variant.model_config.NUM_ROUTED_EXPERTS, seed=3
     )
     moe_weights = {"gate_weights": gate_weights, "routed_expert_weights": routed, "shared_expert_weights": shared}
     layer_state_dict = {
@@ -269,27 +275,33 @@ def _glm_layer_weights(variant, config, layer_state_dict=None):
 def _mtp_device_weights(
     variant, mesh_device, layer_idx: int, use_pretrained: bool, mtp_sd: dict, layer_sd: dict, sp_axis: int = 0
 ):
-    """``(state_dict, weight_cache_path)`` for an MTP constructor: cache-only, as the runner builds it, when
-    ``$TT_GLM53_MTP_TTNN_CACHE`` holds a complete cache for this mesh. Otherwise the weights are converted and
-    nothing is written, so a read-only shared tree stays untouched."""
+    """``(state_dict, weight_cache_path)`` for an MTP constructor: cache-only, as the runner builds it, when the
+    runner's MTP cache for this mesh is complete: under ``$TT_GLM53_MTP_TTNN_CACHE`` for GLM-5.3, in the trunk cache's
+    ``mtp`` directory for GLM-5.4. Otherwise the weights are converted and nothing is written, so a read-only shared
+    tree stays untouched."""
     state_dict = {"mtp": mtp_sd, "layer": layer_sd}
-    root = os.environ.get(MTP_CACHE_ENV)
-    if not (use_pretrained and root):
+    if not use_pretrained:
         return state_dict, None
     mesh_shape = list(mesh_device.shape)
-    path = (
-        Path(root)
-        / f"{variant.name}_{'bh' if is_blackhole() else 'wh'}_{ttnn.get_num_devices()}dev"
-        / mesh_cache_key(mesh_shape, sp_axis)
-    )
+    if variant.name == "glm_5_4":
+        path = variant.weight_cache_path(mesh_shape, sp_axis) / "mtp"
+    else:
+        root = os.environ.get(MTP_CACHE_ENV)
+        if not root:
+            return state_dict, None
+        path = (
+            Path(root)
+            / f"{variant.name}_{'bh' if is_blackhole() else 'wh'}_{ttnn.get_num_devices()}dev"
+            / mesh_cache_key(mesh_shape, sp_axis)
+        )
     if path.is_dir():
         init_checker(path)
         if TtMTPPredictor.check_cache_complete(
             path,
             layer_idx,
             cache_name_prefix=MTP_CACHE_PREFIX,
-            experts_per_chip=GLM53Config.NUM_ROUTED_EXPERTS // mesh_device.get_num_devices(),
-            model_cfg=GLM53Config,
+            experts_per_chip=variant.model_config.NUM_ROUTED_EXPERTS // mesh_device.get_num_devices(),
+            model_cfg=variant.model_config,
         ):
             logger.info(f"MTP layer {layer_idx} weights: from the cache at {path}")
             return {"mtp": {}, "layer": {}}, path
@@ -337,10 +349,11 @@ def _mtp_device_caches(
     "mesh_device, device_params, num_links, sp_axis", _MESH_PARAMS, indirect=["mesh_device", "device_params"]
 )
 @pytest.mark.parametrize("seq_len", [5120], ids=["seq5120"])
+@_VARIANTS
 @pytest.mark.parametrize("use_pretrained", [False, True], ids=["random", "pretrained"], indirect=True)
 @pytest.mark.timeout(0)
 def test_fused_mtp_pcc(
-    mesh_device, device_params, num_links, sp_axis, seq_len, use_pretrained, mtp_cfg, mtp_state_dict
+    variant, mesh_device, device_params, num_links, sp_axis, seq_len, use_pretrained, mtp_cfg, mtp_state_dict
 ):
     """``TtFusedMTP`` vs ``fused_mtp_reference`` -- the only new math in the feature.
 
@@ -361,7 +374,9 @@ def test_fused_mtp_pcc(
             eh_proj_expected_chip_shard(mtp_state_dict["eh_proj"], tp, chip),
         ), f"chip {chip} holds the wrong eh_proj rows"
 
-    logger.info(f"[fused mtp] use_pretrained={use_pretrained} seq_len={seq_len} mesh={list(mesh_device.shape)}")
+    logger.info(
+        f"[fused mtp] {variant.name} use_pretrained={use_pretrained} seq_len={seq_len} mesh={list(mesh_device.shape)}"
+    )
     fused = TtFusedMTP(
         mesh_device,
         mtp_cfg,
@@ -393,7 +408,7 @@ def test_fused_mtp_pcc(
     "mesh_device, device_params, num_links, sp_axis", _MESH_PARAMS, indirect=["mesh_device", "device_params"]
 )
 @pytest.mark.parametrize("seq_len", [5120], ids=["seq5120"])
-@pytest.mark.parametrize("variant", ["glm_5_3"], indirect=True, ids=["glm53"])
+@_VARIANTS
 @pytest.mark.parametrize("use_pretrained", [False, True], ids=["random", "pretrained"], indirect=True)
 @pytest.mark.skipif(not is_blackhole(), reason="DSA ops (indexer / sparse SDPA) are Blackhole-only")
 @pytest.mark.timeout(0)
@@ -419,7 +434,7 @@ def test_mtp_module_pcc(
     mesh_shape = list(mesh_device.shape)
     layer_idx = mtp_cfg.mtp_layer_idx
 
-    config = _glm53_config_for_mtp(config_only, seq_len, layer_idx)
+    config = _config_for_mtp(config_only, seq_len, layer_idx)
     hidden = config.hidden_size
     assert hidden == mtp_cfg.hidden_size
 
@@ -438,7 +453,7 @@ def test_mtp_module_pcc(
     module = TtMTPModule(
         mesh_device,
         config,
-        GLM53Config,
+        variant.model_config,
         device_weights,
         mtp_cfg,
         seq_len=seq_len,
@@ -542,7 +557,7 @@ def test_mtp_build_ttnn_cache(
     path.mkdir(parents=True, exist_ok=True)
 
     seq_len = 5120
-    config = _glm53_config_for_mtp(config_only, seq_len, layer_idx)
+    config = _config_for_mtp(config_only, seq_len, layer_idx)
     *_, layer_state_dict = _glm_layer_weights(variant, config, mtp_layer_state_dict)
     logger.info(f"Building the MTP layer {layer_idx} cache for mesh {mesh_shape} (sp_axis={sp_axis}) at {path}")
     TtMTPModule(
@@ -656,7 +671,7 @@ def test_mtp_build_trunk_tail_cache(
 )
 @pytest.mark.parametrize("num_levels", [1, 4], ids=["levels1", "levels4"])
 @pytest.mark.parametrize("seq_len", [5120], ids=["seq5120"])
-@pytest.mark.parametrize("variant", ["glm_5_3"], indirect=True, ids=["glm53"])
+@_VARIANTS
 @pytest.mark.parametrize("use_pretrained", [False, True], ids=["random", "pretrained"], indirect=True)
 @pytest.mark.skipif(not is_blackhole(), reason="DSA ops (indexer / sparse SDPA) are Blackhole-only")
 @pytest.mark.timeout(0)
@@ -683,7 +698,7 @@ def test_mtp_predictor_pcc(
     topology = per_axis_topology(device_params["fabric_config"])
     mesh_shape = list(mesh_device.shape)
     layer_idx = mtp_cfg.mtp_layer_idx
-    config = _glm53_config_for_mtp(config_only, seq_len, layer_idx)
+    config = _config_for_mtp(config_only, seq_len, layer_idx)
     hidden = config.hidden_size
     assert hidden == mtp_cfg.hidden_size
 
@@ -702,7 +717,7 @@ def test_mtp_predictor_pcc(
     predictor = TtMTPPredictor(
         mesh_device,
         config,
-        GLM53Config,
+        variant.model_config,
         device_weights,
         mtp_cfg,
         seq_len=seq_len,
@@ -826,28 +841,36 @@ def _turn_chunks(turns) -> list[tuple[int, int]]:
     return chunks
 
 
+# Where each model's multi-turn CPU reference is stored.
+_REF_CACHE_ENV = {"glm_5_3": "TT_GLM53_MTP_REF_CACHE", "glm_5_4": "TT_GLM54_MTP_REF_CACHE"}
+
 # The last reference used, kept for the next case: no test may mutate it.
 _MULTITURN_REFERENCES: dict = {}
 
 
 def _multiturn_reference(
-    config, mtp_sd, layer_sd, use_pretrained: bool, layer_idx: int, index_share: bool, levels: int
+    variant, config, mtp_sd, layer_sd, use_pretrained: bool, layer_idx: int, index_share: bool, levels: int
 ):
     """The stored reference when this checkpoint has one, else computed once per process: every level, and stored,
-    when ``$TT_GLM53_MTP_REF_CACHE`` is writable. Either has at least ``levels`` levels, and levels 1..K of a longer
+    when the model's ``_REF_CACHE_ENV`` directory is writable. Either has at least ``levels`` levels, and levels 1..K of a longer
     run are the K-level run."""
-    key = (use_pretrained, layer_idx, index_share)
+    key = (variant.name, use_pretrained, layer_idx, index_share)
     ref = _MULTITURN_REFERENCES.get(key)
     if ref is not None and ref["x"].shape[0] >= levels:
         return ref
     args = dict(
         index_share=index_share, seed=INPUT_SEED, vocab=VOCAB, seq_len=REFERENCE_LEN, chunk=CHUNK, cache_len=CACHE_LEN
     )
-    root = os.environ.get("TT_GLM53_MTP_REF_CACHE")
+    root = os.environ.get(_REF_CACHE_ENV[variant.name])
     path = None
     if use_pretrained and root:
         path = stored_reference_path(
-            root, "glm53_mtp_multiturn_ref", glm53_checkpoint_path(), layer_idx, num_levels=MAX_LEVELS, **args
+            root,
+            f"{variant.name.replace('_', '')}_mtp_multiturn_ref",
+            mtp_checkpoint_path(variant),
+            layer_idx,
+            num_levels=MAX_LEVELS,
+            **args,
         )
     if path is not None and path.exists():
         logger.info(f"[mtp multiturn] CPU reference stored at {path}")
@@ -879,7 +902,7 @@ def _multiturn_reference(
 )
 @pytest.mark.parametrize("turns", _MULTITURN_TURNS)
 @pytest.mark.parametrize("num_levels", [1, 4], ids=["levels1", "levels4"])
-@pytest.mark.parametrize("variant", ["glm_5_3"], indirect=True, ids=["glm53"])
+@_VARIANTS
 @pytest.mark.parametrize("use_pretrained", [False, True], ids=["random", "pretrained"], indirect=True)
 @pytest.mark.skipif(not is_blackhole(), reason="DSA ops (indexer / sparse SDPA) are Blackhole-only")
 @pytest.mark.timeout(0)
@@ -905,7 +928,7 @@ def test_mtp_multiturn_pcc(
     mesh_shape = list(mesh_device.shape)
     sp = mesh_shape[sp_axis]
     layer_idx = mtp_cfg.mtp_layer_idx
-    config = _glm53_config_for_mtp(config_only, CACHE_LEN, layer_idx)
+    config = _config_for_mtp(config_only, CACHE_LEN, layer_idx)
     hidden = config.hidden_size
     assert hidden == mtp_cfg.hidden_size
     chunks = _turn_chunks(turns)
@@ -936,7 +959,7 @@ def test_mtp_multiturn_pcc(
         lambda: TtMTPPredictor(
             mesh_device,
             config,
-            GLM53Config,
+            variant.model_config,
             device_weights,
             mtp_cfg,
             seq_len=CHUNK,
@@ -1047,7 +1070,7 @@ def test_mtp_multiturn_pcc(
 
     t0 = time.monotonic()
     ref = _multiturn_reference(
-        config, mtp_state_dict, layer_state_dict, use_pretrained, layer_idx, predictor.index_share, num_levels
+        variant, config, mtp_state_dict, layer_state_dict, use_pretrained, layer_idx, predictor.index_share, num_levels
     )
     logger.info(f"[mtp multiturn] CPU reference took {time.monotonic() - t0:.1f}s")
 

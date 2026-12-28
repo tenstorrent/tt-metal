@@ -849,7 +849,7 @@
         test -f "$GLM53_HF_MODEL/config.json" || { echo "MTP leg: GLM53_HF_MODEL=$GLM53_HF_MODEL has no config.json on this worker; the pretrained parametrization would skip and leave the leg green on random weights alone"; exit 1; }
         export OMP_NUM_THREADS=$(nproc)
         # not trunk_tail: test_mtp_build_trunk_tail_cache is a cache builder; it writes under the read-only checkpoint dir.
-        python3 -m pytest models/demos/deepseek_v3_d_p/tests/mtp_prefill/test_mtp.py -k "torus-xy-8x4 and not multiturn and not trunk_tail and (fused or pretrained)" -vvv --tb=short
+        python3 -m pytest models/demos/deepseek_v3_d_p/tests/mtp_prefill/test_mtp.py -k "glm53 and torus-xy-8x4 and not multiturn and not trunk_tail and (fused or pretrained)" -vvv --tb=short
       '
     )
 
@@ -1073,6 +1073,46 @@
       tier: 2
       release_ready: false
   owner_id: U0AC4LTJH1P # Jaksa Jovicic
+  team: shield
+  budget_type: demo
+  sp_config: sc1
+
+# GLM-5.4 MTP accuracy on one Galaxy, the GLM-5.3 MTP tests on GLM-5.4's released weights and the MTP cache its runner
+# serves: [1/2] the fused projection, one MTP module and the predictor at 1 and 4 levels, [2/2] the MTP1 predictor over
+# 8 multi-turn schedules. Each section fails unless its cases all run and pass (pytest exits 0 when every case skips).
+- name: "(GLM-5.4-744B) MTP module and predictor accuracy 5k + MTP1 predictor multi-turn accuracy"
+  fabric_profile: torus_xy
+  cmd: |
+    set -euo pipefail
+    export MESH_DEVICE=TG
+    export GLM54_HF_MODEL=/mnt/weka/model-weights/llm/zai-org/GLM-5.4-BF16
+    export TT_GLM54_MTP_REF_CACHE=/mnt/weka/model-cache/scratch/zai-org/GLM-5.4-BF16-Cache/glm54_mtp_multiturn_ref
+    T=models/demos/deepseek_v3_d_p/tests/mtp_prefill/test_mtp.py
+    run_section() (
+      export SELECT="$1" EXPECT="$2" T
+      timeout -k 2m "$3" mpirun --bind-to none --pernode --tag-output bash -lc '
+        export OMP_NUM_THREADS=$(nproc)
+        # The turn schedules share one mesh open, one weight load and one predictor build.
+        export DS_PREFILL_REUSE_MODEL=1
+        python3 -m pytest "$T" -k "$SELECT" -vvv --tb=short
+      ' 2>&1 | tee /tmp/glm54_mtp.out
+      grep -qE "(^|[^0-9])$EXPECT passed" /tmp/glm54_mtp.out && ! grep -qE "[0-9]+ (skipped|failed|errors?)" /tmp/glm54_mtp.out || { echo "::error::GLM-5.4 MTP: expected $EXPECT passed and nothing skipped for: $SELECT"; exit 1; }
+    )
+    echo "===== [1/2] (GLM-5.4-744B) MTP module and predictor accuracy ====="
+    run_section "glm54 and torus-xy-8x4 and pretrained and not multiturn" 4 20m
+    echo "===== [2/2] (GLM-5.4-744B) MTP1 predictor multi-turn accuracy, 8 turn schedules ====="
+    run_section "glm54 and torus-xy-8x4 and pretrained and multiturn and levels1" 8 20m
+    echo "===== both sections passed ====="
+  test_type: glm54_mtp_accuracy
+  test_tags: [glm_5_4, mtp, accuracy]
+  test_group: module
+  skus:
+    bh_sc1:
+      # The sum of the two sections' timeouts (20 + 20) plus 2 min of kill grace each.
+      timeout: 44
+      tier: 1
+      release_ready: false
+  owner_id: U04S2UV6L8N # Sofija Jovic
   team: shield
   budget_type: demo
   sp_config: sc1
@@ -1718,7 +1758,7 @@
         export OMP_NUM_THREADS=$(nproc)
         # The 8 turn schedules share one mesh open, one weight load and one predictor build.
         export DS_PREFILL_REUSE_MODEL=1
-        python3 -m pytest models/demos/deepseek_v3_d_p/tests/mtp_prefill/test_mtp.py::test_mtp_multiturn_pcc -k "torus-xy-8x4 and pretrained and levels1" -vvv --tb=short
+        python3 -m pytest models/demos/deepseek_v3_d_p/tests/mtp_prefill/test_mtp.py::test_mtp_multiturn_pcc -k "glm53 and torus-xy-8x4 and pretrained and levels1" -vvv --tb=short
       '
     ) 2>&1 | tee /tmp/glm_mtp_multiturn.out
     status=${PIPESTATUS[0]}
