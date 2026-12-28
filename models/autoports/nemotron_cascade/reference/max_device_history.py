@@ -158,7 +158,14 @@ def experiments(args):
     with session() as (adapter, cache):
         d.attach(adapter, cache)
         d.trial("control")
-        if args.all_recurrent:
+        if args.cluster:
+            # Earlier full-KV runs showed a sharp increase across 14–18.
+            # Check separately before and after substituting attention history.
+            for name, kv in (("device", ()), ("teacher", ATTENTION)):
+                for selected in ((), (14,), (16,), (18,), (14, 16), (14, 16, 18)):
+                    suffix = "-".join(map(str, selected)) or "none"
+                    d.trial(f"{name}-kv-states-{suffix}", kv, kv, selected)
+        elif args.all_recurrent:
             layers = tuple(i for i, kind in enumerate(d.types) if kind == "linear_attention")
             assert len(layers) == 23
             for start, stop in ((0, 19), (19, 42), (42, 52)):
@@ -166,6 +173,10 @@ def experiments(args):
                 d.trial(f"states-{start}-{stop-1}", states=selected)
             d.trial("all-states", states=layers)
             d.trial("all-history", ATTENTION, ATTENTION, layers)
+            for i in layers:
+                other = tuple(layer for layer in layers if layer != i)
+                d.trial(f"all-except-state-{i}", ATTENTION, ATTENTION, other)
+            d.trial("all-history-restored", ATTENTION, ATTENTION, layers)
             d.trial("all-kv", ATTENTION, ATTENTION)
         elif args.early:
             for last in (12, 26, 33):
@@ -191,6 +202,7 @@ if __name__ == "__main__":
     p.add_argument("captures", type=Path)
     p.add_argument("original", type=Path)
     mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--cluster", action="store_true", help="Isolate the states of layers 14, 16 and 18")
     mode.add_argument("--all-recurrent", action="store_true", help="Independent state groups and complete histories")
     mode.add_argument("--early", action="store_true", help="Cumulative controls through layer 33, before L42 is ready")
     torch.set_num_threads(3)

@@ -1,4 +1,4 @@
-Current item — isolate late attention and recurrent history | 2026-12-28T07:06:31Z | Next — check accuracy on the full position grid | B1 32768 DRAM 63.42%
+Current item — isolate persistent recurrent errors and trace the position dependence | 2026-12-28T07:24:59Z | Next — validate proposed corrections against FP32 | B1 32768 DRAM 63.42%
 
 ## Release gates
 
@@ -966,3 +966,19 @@ python -m "$R.tau_turns" "$S/tau" "$D/exact.jsonl" "$D/fp" --weights "$W"
 python "$M/job.py" --rev b0678d09342 --timeout 1800 --idle 360 -- python -u -m "$R.tau_turns" "$S/tau" "$D/exact.jsonl" "$D/fp" --threads 3 --device adapter
 python -m "$R.tau_turns" "$S/tau" "$D/exact.jsonl" "$D/fp" --compare "$Y/adapter"
 ```
+
+#### Late cache and middle recurrent controls
+
+* 9789ee87519 20261228-071339, 626.27 s (.174 h). For each of layers 5/12/19/26/33/42 replace only its earlier keys and values on the device. Matches 342/342/342/343/344/342 of 351. Mean KL .008134/.009384/.008063/.007727/.007675/.007421. p95 .041517/.055050/.042932/.041353/.041079/.041890. No individual attention history corrected the miss. Endpoint control and restoration equal across all 50,462,720 logits. Q, K and V of the final 1024 rows use the original programs in every arm.
+
+| Changed device input before last 1024 rows | Top-1 matches of 351 | KL mean | p95 KL | Worst bucket p95 |
+|---|---:|---:|---:|---:|
+| None | 343 | .0076610 | .0406445 | .0432017 |
+| All V | 341 | .0085739 | .0425710 | .0427984 |
+| All K | 342 | .0086192 | .0295640 | .0413169 |
+| All K and V | 340 | .0077474 | .0362855 | .0476918 |
+| All K,V plus ten recurrent states within layers 21–41 | 339 | .0078157 | .0362671 | .0369675 |
+| Those ten states alone | 337 | .0092170 | .0483792 | .0592425 |
+| Original restored | 343 | .0076610 | .0406445 | .0432017 |
+
+* At 269cf256a5a, a separate CPU control with all teacher K,V and an FP32 suffix first saw a large rise in scored residual error at recurrent layer 14 (.000095→.001702) followed by expert layer 15 (.006648). Test physical recurrent state substitutions at layers 14, 16 and 18 individually and together, both with normal and with teacher attention history. Estimate .19 h. To check all boundaries systematically, extend the full-history device control to leave out one recurrent history at a time and return to the control, 24 additional forwards and an estimated .11 h incremental. Each combination uses the same 351 rows.
