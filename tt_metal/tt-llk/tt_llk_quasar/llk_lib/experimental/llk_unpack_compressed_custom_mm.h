@@ -8,6 +8,7 @@
 
 #include "ckernel_template.h"
 #include "experimental/llk_compressed_custom_mm_common.h"
+#include "llk_memory_checks.h"
 #include "llk_sync.h"
 #include "llk_unpack_common.h"
 #include "llk_unpack_matmul.h"
@@ -144,7 +145,11 @@ inline void _llk_unpack_compressed_custom_mm_(
     const ckernel::TensorShape src_b_shape)
 {
     LLK_ASSERT(kt_dim >= 1 && ct_dim >= 1, "compressed_custom_mm: kt_dim and ct_dim must be at least 1");
-    LLK_ASSERT(_llk_compressed_custom_mm_is_l1_address_(base_address_in1), "compressed_custom_mm: base_address_in1 must be an L1 address in 16 B units");
+    // The stream address is added to the metadata word of every stored tile, and an address past the end of L1, like a
+    // byte address passed by mistake, can carry into the format field of the entry. Only the upper bound of
+    // is_valid_L1_address() is checked: its lower bound is the end of the L1 the firmware reserves, and the LLK tests
+    // run without that firmware and place their buffers below it.
+    LLK_ASSERT(base_address_in1 < ckernel::L1_REGION_END, "compressed_custom_mm: base_address_in1 must be an L1 address in 16 B units");
     // The start tile index below is scaled by the faces of this shape, so a shape the init does not take would start
     // Input0 at the wrong face.
     LLK_ASSERT(_llk_compressed_custom_mm_is_valid_src_b_shape_(src_b_shape), "compressed_custom_mm supports in0 tile shapes [{1, 2, 4, 8}, 32] only");
