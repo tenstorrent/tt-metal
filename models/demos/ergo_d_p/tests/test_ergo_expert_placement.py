@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The online expert placement planner on the host, no device: budget, partners, replica label rows, ledger mapping.
+"""The online expert placement planner on the host, no device: budget, partners, replica slices, ledger mapping.
 
 Counts are synthetic: four hot experts on chip 0 in the first half of the layers, which swaps spread over the column,
 and in the second half one expert on chip 9 hotter than a whole chip's traffic, which only a replica splits. The
@@ -19,9 +19,11 @@ from models.demos.ergo_d_p.tt.expert_placement import (
     COUNT_DECAY,
     MOVES_PER_CHIP,
     OnlineExpertSwaps,
+    even_slices,
     expert_counts,
     label_rows,
     layer_us,
+    level_slices,
     owners,
     plan_moves,
 )
@@ -96,22 +98,29 @@ def test_plan_keeps_budget_and_columns(start, spare):
     assert torch.equal(replay(labels, moves, epc), owners(after, epc * CHIPS)), "moves do not give the new table"
 
 
-def test_label_rows_are_replica_cycles():
+def test_labels_level_the_columns():
     epc = HOMES_PER_CHIP + 1
     labels = home_table(1)
     for seed in range(3):
-        _, labels, _, _ = plan_moves(labels, skewed_counts(seed), MESH_SHAPE, epc)
+        counts = skewed_counts(seed)
+        _, labels, _, _ = plan_moves(labels, counts, MESH_SHAPE, epc)
     owner = owners(labels, epc * CHIPS)
-    assert torch.equal(label_rows(owner, EXPERTS, epc, SLICES), labels), "table is not its own placement's rows"
     home_slot = torch.arange(epc * CHIPS) % epc < HOMES_PER_CHIP
     assert torch.equal(owner[:, home_slot].sort(1).values, torch.arange(EXPERTS).repeat(LAYERS, 1)), "homes"
     assert bool((owner[:, ~home_slot] >= 0).any()), "no replica placed"
-    for row in range(LAYERS):
-        for expert in range(EXPERTS):
-            served = labels[row, :, expert].tolist()
-            held = sorted(set(served), key=lambda label: (label % epc >= HOMES_PER_CHIP, label))
-            assert served == [held[s % len(held)] for s in range(SLICES)], f"layer {row} expert {expert}: {served}"
-            assert len({label // epc for label in held}) == len(held), f"two labels on one chip: {held}"
+    even = even_slices(owner, EXPERTS, epc, SLICES)
+    level = level_slices(owner, counts, MESH_SHAPE[1], epc, SLICES)
+    assert torch.equal(label_rows(owner, level, EXPERTS), labels), "table is not its own placement's rows"
+    assert not torch.equal(level, even), "skewed counts kept the even split"
+    assert torch.equal(level > 0, owner >= 0), "a label lost its last slice"
+    assert torch.equal(owners(label_rows(owner, even, EXPERTS), epc * CHIPS), owner), "the split changed the owners"
+    rows = counts.gather(1, owner.clamp(min=0)) / SLICES
+    for name, taken in (("even", even), ("level", level)):
+        dealt = torch.zeros(LAYERS, EXPERTS, dtype=torch.long).scatter_add_(1, owner.clamp(min=0), taken)
+        assert bool((dealt == SLICES).all()), f"{name} split does not serve every slice once"
+    busiest = [(rows * t).reshape(LAYERS * MESH_SHAPE[1], MESH_SHAPE[0], epc).sum(-1).amax(1) for t in (level, even)]
+    assert bool((busiest[0] <= busiest[1]).all()), "leveling raised a column's busiest chip"
+    assert modeled_us(labels, counts, epc) < modeled_us(label_rows(owner, even, EXPERTS), counts, epc)
 
 
 def test_cold_replica_is_freed():

@@ -11,10 +11,11 @@ chip, experts and norm the chip itself). Every term grows with rows, so the laye
 ``US_PER_ROW`` times the busiest chip's rows.
 
 A layer's placement is its label table [slices, experts] (``moe.py``); ``owners`` gives the expert each label serves,
--1 for a free spare slot. An expert's labels, home first and then its replicas in label order, cycle over the slices,
-and the gate deals token row t to slice t % slices, so label i of an expert's n takes ceil((slices - i) / n) of the
-slices and that share of its rows (``_shares``, the planner's load model); ``label_rows`` builds the table from the
-owners in the same order, so the table is a function of the placement alone.
+-1 for a free spare slot. The gate deals token row t to slice t % slices, so a label that takes s of an expert's
+slices takes that share of its rows; ``label_rows`` builds the table from the slices per label. The planner weighs
+moves as if an expert's labels, home first and then its replicas in label order, shared the slices evenly
+(``even_slices``). Once the moves are chosen, ``level_slices`` hands slices of replicated experts from each column's
+busiest chip to chips with fewer rows, which changes labels only. Every label keeps a slice, so ``owners`` finds it.
 
 ``plan_moves`` first frees every replica whose removal does not raise its layer's modeled time (a label-table change
 only), then lowers each layer's busiest chip greedily, up to ``STEPS_PER_LAYER`` steps that each gain more than
@@ -128,28 +129,55 @@ def _expert_labels(
     return torch.cat([home.gather(1, experts)[..., None], spares.where(spares < num_labels, -1)], -1)
 
 
-def label_rows(owner: torch.Tensor, num_experts: int, experts_per_chip: int, slices: int) -> torch.Tensor:
-    """Label table [layers, slices, experts] of placement ``owner``: each expert cycles its labels over the slices."""
+def even_slices(owner: torch.Tensor, num_experts: int, experts_per_chip: int, slices: int) -> torch.Tensor:
+    """Slices each label takes [layers, labels] when an expert's labels share its slices evenly, home first."""
     position, size, _ = _placement(owner, num_experts, experts_per_chip)
-    layers, num_labels = owner.shape
-    width = int(size.max())
-    labels = torch.full((layers, (num_experts + 1) * width), -1, dtype=torch.long)
-    labels.scatter_(
-        1, owner.where(owner >= 0, num_experts) * width + position, torch.arange(num_labels).expand_as(owner)
-    )
-    labels = labels.reshape(layers, num_experts + 1, width)[:, :num_experts]
-    return labels.gather(-1, torch.arange(slices) % size[..., None]).transpose(-1, -2)
+    n = size.gather(-1, owner.where(owner >= 0, 0))
+    return ((slices - position + n - 1) // n).where(owner >= 0, 0)
+
+
+def label_rows(owner: torch.Tensor, taken: torch.Tensor, num_experts: int) -> torch.Tensor:
+    """Label table [layers, slices, experts] of ``owner``: its label i serves ``taken[i]`` slices of its expert."""
+    order = owner.where(owner >= 0, num_experts).sort(dim=-1, stable=True).indices
+    labels = torch.repeat_interleave(order.flatten(), taken.gather(-1, order).flatten())
+    return labels.reshape(len(owner), num_experts, -1).transpose(-1, -2)
+
+
+def level_slices(
+    owner: torch.Tensor, counts: torch.Tensor, mesh_cols: int, experts_per_chip: int, slices: int
+) -> torch.Tensor:
+    """Slices each label takes [layers, labels], moved from the even split one at a time off each mesh column's busiest
+    chip while that lowers the pair's higher load by a row or more."""
+    shape = owner.shape
+    taken = even_slices(owner, counts.shape[-1], experts_per_chip, slices)
+    weight = (counts.gather(-1, owner.where(owner >= 0, 0)) / slices).where(owner >= 0, 0)
+    # One row per layer and mesh column.
+    owner, taken, weight = (t.reshape(shape[0] * mesh_cols, -1) for t in (owner, taken, weight))
+    rows, chip = torch.arange(len(owner)), torch.arange(owner.shape[-1]) // experts_per_chip
+    same = (owner[:, :, None] == owner[:, None, :]) & (owner >= 0)[:, :, None]
+    while True:
+        load = _chip_rows(taken * weight, experts_per_chip)
+        peak, busiest = load.max(-1, keepdim=True)
+        gives = (chip == busiest) & (taken > 1)
+        gets = (same & gives[:, None, :]).any(-1) & (chip != busiest)
+        best, to = torch.maximum(peak - weight, load[:, chip] + weight).where(gets, torch.inf).min(-1)
+        moved = best <= peak[:, 0] - 1
+        if not moved.any():
+            return taken.reshape(shape)
+        source = (same[rows, to] & gives).long().argmax(-1)
+        taken[rows[moved], source[moved]] -= 1
+        taken[rows[moved], to[moved]] += 1
 
 
 def _shares(
     owner: torch.Tensor, counts: torch.Tensor, experts_per_chip: int, slices: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Rows each label takes [layers, labels] (its slices' share of its expert's), and each expert's home label."""
-    position, size, home = _placement(owner, counts.shape[-1], experts_per_chip)
-    served = owner.where(owner >= 0, 0)
-    n = size.gather(-1, served)
-    share = counts.gather(-1, served) * ((slices - position + n - 1) // n) / slices
-    return share.where(owner >= 0, 0), home
+    """Rows each label takes [layers, labels] under an even split, and each expert's home label."""
+    taken = even_slices(owner, counts.shape[-1], experts_per_chip, slices)
+    return (
+        counts.gather(-1, owner.where(owner >= 0, 0)) * taken / slices,
+        _placement(owner, counts.shape[-1], experts_per_chip)[2],
+    )
 
 
 def _chip_rows(shares: torch.Tensor, experts_per_chip: int) -> torch.Tensor:
@@ -305,7 +333,8 @@ def plan_moves(
         taken[row] += 1
         if taken[row] < len(steps[row]):
             heapq.heappush(heap, (-steps[row][taken[row]][0], row))
-    return moves, label_rows(owner, num_experts, experts_per_chip, slices), torch.tensor(joined), dropped
+    taken = level_slices(owner, counts, mesh_shape[1], experts_per_chip, slices)
+    return moves, label_rows(owner, taken, num_experts), torch.tensor(joined), dropped
 
 
 class OnlineExpertSwaps:
@@ -335,7 +364,7 @@ class OnlineExpertSwaps:
             return
         start = time.perf_counter()
         labels = plan.pop("labels")
-        if plan["moves"] or plan["dropped"]:
+        if not torch.equal(labels, self.model.label_table):
             self.model.move_experts(plan["moves"], labels)
         plan["boundary_ms"] = plan.pop("planning_ms") + (time.perf_counter() - start) * 1e3
         self.boundaries.append(plan)
