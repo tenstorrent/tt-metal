@@ -69,7 +69,8 @@ def replay(labels: torch.Tensor, moves: list, epc: int) -> torch.Tensor:
 
 @pytest.mark.parametrize("spare", [0, 1], ids=["no-spare", "spare"])
 @pytest.mark.parametrize("start", ["home", "shuffled"])
-def test_plan_keeps_budget_and_columns(start, spare):
+@pytest.mark.parametrize("ring", [True, False], ids=["ring", "line"])
+def test_plan_keeps_budget_and_columns(ring, start, spare):
     epc = HOMES_PER_CHIP + spare
     column = MESH_SHAPE[0] * epc
     labels = home_table(spare)
@@ -80,11 +81,11 @@ def test_plan_keeps_budget_and_columns(start, spare):
                 block = labels[row, 0, col * 32 : (col + 1) * 32]
                 labels[row, :, col * 32 : (col + 1) * 32] = block[torch.randperm(32, generator=generator)]
     counts = skewed_counts()
-    moves, after, busiest, _ = plan_moves(labels, counts, MESH_SHAPE, epc)
+    moves, after, busiest, _ = plan_moves(labels, counts, MESH_SHAPE, epc, ring)
     chips = [(a // epc, b // epc) for _, _, a, b in moves]
     load = {}
     for pair in chips:
-        for key in copy_route(*pair, MESH_SHAPE[0], load)[2] if spare else pair:
+        for key in copy_route(*pair, MESH_SHAPE[0], load, ring)[2] if spare else pair:
             load[key] = load.get(key, 0) + 1
     budget = COPIES_PER_LINK if spare else SWAPS_PER_CHIP
 
@@ -105,20 +106,30 @@ def test_plan_keeps_budget_and_columns(start, spare):
 
 def test_copy_route_balances_the_ring():
     rows, first, load = MESH_SHAPE[0], 2 * MESH_SHAPE[0], {}
-    assert copy_route(first, first + 1, rows, load) == (0, 1, [(first, 0)])
-    assert copy_route(first, first + 3, rows, load) == (1, 1, [(first, 1)])
-    around = [copy_route(first + 1, first + 3, rows, load)]
+    assert copy_route(first, first + 1, rows, load, ring=True) == (0, 1, [(first, 0)])
+    assert copy_route(first, first + 3, rows, load, ring=True) == (1, 1, [(first, 1)])
+    around = [copy_route(first + 1, first + 3, rows, load, ring=True)]
     for link in around[0][2]:
         load[link] = 1
-    around.append(copy_route(first + 1, first + 3, rows, load))
+    around.append(copy_route(first + 1, first + 3, rows, load, ring=True))
     assert [links for _, _, links in around] == [[(first + 1, 0), (first + 2, 0)], [(first + 1, 1), (first, 1)]]
+
+
+def test_copy_route_stays_on_a_line():
+    rows, first = MESH_SHAPE[0], 2 * MESH_SHAPE[0]
+    for a in range(rows):
+        for b in set(range(rows)) - {a}:
+            direction, hops, links = copy_route(first + a, first + b, rows, {}, ring=False)
+            chips = range(a, b) if b > a else range(a, b, -1)
+            assert (direction, hops) == (int(b < a), abs(b - a))
+            assert links == [(first + chip, direction) for chip in chips]
 
 
 def test_label_rows_are_replica_cycles():
     epc = HOMES_PER_CHIP + 1
     labels = home_table(1)
     for seed in range(3):
-        _, labels, _, _ = plan_moves(labels, skewed_counts(seed), MESH_SHAPE, epc)
+        _, labels, _, _ = plan_moves(labels, skewed_counts(seed), MESH_SHAPE, epc, ring=True)
     owner = owners(labels, epc * CHIPS)
     assert torch.equal(label_rows(owner, EXPERTS, epc, SLICES), labels), "table is not its own placement's rows"
     home_slot = torch.arange(epc * CHIPS) % epc < HOMES_PER_CHIP
@@ -137,7 +148,7 @@ def test_cold_replica_is_freed():
     labels = home_table(1)
     labels[:, 1::2, 200] = 24 * epc + HOMES_PER_CHIP
     counts = torch.full((LAYERS, EXPERTS), 160)
-    moves, after, _, freed = plan_moves(labels, counts, MESH_SHAPE, epc)
+    moves, after, _, freed = plan_moves(labels, counts, MESH_SHAPE, epc, ring=True)
     assert moves == [] and freed == LAYERS, f"{freed} replicas freed, moves {moves}"
     assert torch.equal(after, home_table(1)), "the freed replica is still in the table"
 
@@ -146,7 +157,7 @@ def test_cold_replica_is_freed():
 def test_balanced_counts_plan_nothing(spare):
     labels = home_table(spare)
     moves, after, busiest, freed = plan_moves(
-        labels, torch.full((LAYERS, EXPERTS), 160), MESH_SHAPE, HOMES_PER_CHIP + spare
+        labels, torch.full((LAYERS, EXPERTS), 160), MESH_SHAPE, HOMES_PER_CHIP + spare, ring=True
     )
     assert moves == [] and freed == 0 and busiest == 0 and torch.equal(after, labels)
 
@@ -154,7 +165,7 @@ def test_balanced_counts_plan_nothing(spare):
 def test_row_partners_when_allowed(monkeypatch):
     monkeypatch.setattr(expert_placement, "PARTNER_AXES", (0, 1))
     labels = home_table(0)
-    moves, _, busiest, _ = plan_moves(labels, skewed_counts(), MESH_SHAPE, HOMES_PER_CHIP)
+    moves, _, busiest, _ = plan_moves(labels, skewed_counts(), MESH_SHAPE, HOMES_PER_CHIP, ring=True)
     chips = [(a // HOMES_PER_CHIP, b // HOMES_PER_CHIP) for _, _, a, b in moves]
     rows = MESH_SHAPE[0]
     assert all(a % rows == b % rows or a // rows == b // rows for a, b in chips), f"partner off row and column: {chips}"
@@ -164,7 +175,7 @@ def test_row_partners_when_allowed(monkeypatch):
 
 def test_counts_map_back_to_experts():
     epc = HOMES_PER_CHIP + 1
-    _, labels, _, _ = plan_moves(home_table(1), skewed_counts(), MESH_SHAPE, epc)
+    _, labels, _, _ = plan_moves(home_table(1), skewed_counts(), MESH_SHAPE, epc, ring=True)
     counts = skewed_counts(seed=3)
     by_label = torch.zeros(LAYERS, epc * CHIPS, dtype=torch.long)
     for row in range(LAYERS):
@@ -202,6 +213,7 @@ def test_plan_averages_counts_until_reset(monkeypatch):
             label_table=home_table(1),
             moes=[SimpleNamespace(experts_per_chip=HOMES_PER_CHIP + 1)],
             moe_layer_ids=list(range(LAYERS)),
+            ring=True,
         )
     )
     for _ in range(4):
