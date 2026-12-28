@@ -678,3 +678,46 @@ def test_upsample_bilinear_rejects_invalid_scale(device, expect_error, scale_fac
     )
     with expect_error(RuntimeError, message):
         ttnn.upsample(input_tensor, scale_factor, mode="bilinear")
+
+
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 24576}], indirect=True)
+@pytest.mark.parametrize("op", ["upsample", "repeat_interleave"])
+@pytest.mark.parametrize(
+    "input_shape, grid_start, grid_end, shard_shape, scale_h, scale_w",
+    [
+        ((1, 1, 4, 64), (0, 0), (1, 1), (2, 64), 2, 1),
+        ((1, 1, 4, 128), (0, 0), (3, 1), (2, 64), 2, 1),
+        ((1, 1, 4, 128), (1, 1), (4, 2), (2, 64), 2, 1),
+        ((1, 2, 8, 96), (0, 0), (3, 2), (8, 32), 2, 2),
+        ((1, 1, 4, 128), (0, 0), (1, 1), (2, 64), 2, 1),
+        ((1, 1, 4, 64), (0, 0), (0, 2), (2, 64), 2, 1),
+    ],
+    ids=[
+        "one_shard_column_on_two",
+        "two_shard_columns_on_four",
+        "two_shard_columns_on_four_offset",
+        "spare_column_and_row",
+        "no_spare_column",
+        "spare_row_only",
+    ],
+)
+def test_upsample_block_sharded_grid_wider_than_shards(
+    device, op, input_shape, grid_start, grid_end, shard_shape, scale_h, scale_w
+):
+    """A ROW_MAJOR block-sharded input fills the grid's columns from the left; the grid may have more columns."""
+    if op == "repeat_interleave" and scale_w != 1:
+        pytest.skip("repeat_interleave repeats along one dim")
+    # Multiples of 1/8 up to 32 are exact in bfloat16.
+    torch_input = ((torch.arange(math.prod(input_shape)) % 255 + 1) / 8).reshape(input_shape).bfloat16()
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(*grid_start), ttnn.CoreCoord(*grid_end))})
+    shard_spec = ttnn.ShardSpec(grid, list(shard_shape), ttnn.ShardOrientation.ROW_MAJOR)
+    memory_config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.BLOCK_SHARDED, ttnn.BufferType.L1, shard_spec)
+    input_tensor = ttnn.from_torch(
+        torch_input, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=memory_config
+    )
+    if op == "upsample":
+        output_tensor = ttnn.upsample(input_tensor, scale_factor=[scale_h, scale_w])
+    else:
+        output_tensor = ttnn.repeat_interleave(input_tensor, scale_h, 1)
+    expected = torch_input.repeat_interleave(scale_h, dim=1).repeat_interleave(scale_w, dim=2)
+    assert torch.equal(ttnn.to_torch(output_tensor), expected)
