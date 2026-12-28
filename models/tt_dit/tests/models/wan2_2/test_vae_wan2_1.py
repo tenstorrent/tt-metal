@@ -2516,12 +2516,15 @@ def test_wan_encoder(mesh_device, B, C, T, H, W, mean, std, h_axis, w_axis, num_
     ids=["line"],
     indirect=True,
 )
-@pytest.mark.parametrize("t_chunk_size", [1, 2], ids=["chunk_1", "chunk_2"])
+@pytest.mark.parametrize("t_chunk_size", [1, 2, 3], ids=["chunk_1", "chunk_2", "chunk_3"])
 def test_wan_decoder_runtime_shape(mesh_device, h_axis, w_axis, num_links, t_chunk_size):
     """Checks that with runtime_shape the chunked decoder matches diffusers, at latent sizes whose tokens
-    split evenly over the mesh and at sizes that need padding, and that sizes after the first build no
-    programs. A chunk of 2 gives the attention two frames per call. The input is converted to bfloat16 on the host, as a device conversion would build
-    programs per size."""
+    split evenly over the mesh and at sizes that need padding, and that later sizes build no programs.
+    With a chunk of 2 or 3, the chunks after the first have one frame or more, and a cached chunk of one
+    frame takes other ops than a longer one, so the first two sizes warm a chunk of each. Later sizes must
+    add nothing, including at chunk 3 the 4-frame case, whose chunk of 3 frames the first two didn't
+    have. The input is converted to bfloat16 on the host, as a device conversion would build programs per
+    size."""
     from diffusers.models.autoencoders.autoencoder_kl_wan import AutoencoderKLWan as TorchAutoencoderKLWan
 
     ensure_cached(VAE_CHECKPOINT_NAME)
@@ -2553,7 +2556,7 @@ def test_wan_decoder_runtime_shape(mesh_device, h_axis, w_axis, num_links, t_chu
     # (T, H, W) of the latents for 480x832, 544x960 and 624x624. The 78 latent rows of 624x624 need
     # padding with a height factor of 4.
     entries = []
-    for T, H, W in [(3, 60, 104), (2, 68, 120), (2, 78, 78)]:
+    for T, H, W in [(3, 60, 104), (2, 68, 120), (3, 78, 78), (2, 78, 78), (4, 60, 104)]:
         torch.manual_seed(0)
         torch_input = torch.randn(1, 16, T, H, W).bfloat16()
         tt_input, logical_h, logical_w = torch_to_tt_input(
@@ -2580,7 +2583,7 @@ def test_wan_decoder_runtime_shape(mesh_device, h_axis, w_axis, num_links, t_chu
         tt_output_torch = trim_tensors_with_warnings(tt_output_torch, torch_output, new_logical_h, new_logical_w)
         logger.info(f"latents {T}x{H}x{W}: {entries[-1]} programs")
         assert_quality(torch_output, tt_output_torch, pcc=0.999, relative_rmse=0.046)
-    assert entries[1:] == entries[:1] * (len(entries) - 1), f"program cache entries after each size: {entries}"
+    assert entries[2:] == entries[1:2] * (len(entries) - 2), f"program cache entries after each size: {entries}"
 
 
 @pytest.mark.parametrize(
