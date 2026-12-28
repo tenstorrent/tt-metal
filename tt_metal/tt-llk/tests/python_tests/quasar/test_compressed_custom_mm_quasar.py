@@ -125,9 +125,9 @@ def sweep_shapes(dest_acc):
 #   two_calls         two calls, and one init and one uninit for the whole variant
 #   two_calls_reinit  two calls with an init and an uninit each, so a call starts right after the
 #                     uninit of the one before
-# With two calls the test source also holds the math thread back in front of each of them. The unpack
-# thread then runs ahead of math: it fills the ARG FIFO where a call has enough tiles, and it reaches
-# the end of a call while math is still behind.
+# With two calls the test source also holds the math thread of a functional run back in front of each
+# of them. The unpack thread then runs ahead of math: it fills the ARG FIFO where a call has enough
+# tiles, and it reaches the end of a call while math is still behind. A perf run has no such wait.
 CALL_MODES = {
     "one_call": dict(num_calls=1),
     "two_calls": dict(num_calls=2),

@@ -199,14 +199,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
     // goes to pack at the end of every block. That moves the base of the math thread to the other Dest bank, so the
     // executes of the next block write there.
     //
-    // With more than one call the math thread is held back in front of every execute, as in the Blackhole test of this
-    // op, so that the unpack thread runs ahead of math until the hardware stops it. A call with enough tiles fills the
-    // ARG FIFO, and the store of the next entry is held until math takes a tile. A shorter call is pushed whole, and
-    // with INIT_PER_CALL the entries of the second call can follow before the uninit of the first has turned the ARG
-    // FIFO off. Either way the end of a call comes while math is still behind. A single call runs with the timing the
-    // two threads have.
-    constexpr std::uint32_t math_hold_back_cycles = 2000;
-    const std::uint32_t kt_dim_per_call           = params.KT_DIM / params.NUM_EXECUTE_CALLS;
+    // With more than one call the math thread of a functional run is held back in front of every execute, as in the
+    // Blackhole test of this op, so that the unpack thread runs ahead of math until the hardware stops it. A call with
+    // enough tiles fills the ARG FIFO, and the store of the next entry is held until math takes a tile. A shorter call
+    // is pushed whole, and with INIT_PER_CALL the entries of the second call can follow before the uninit of the first
+    // has turned the ARG FIFO off. Either way the end of a call comes while math is still behind. A single call runs
+    // with the timing the two threads have, and so does every call of a perf run: the wait is not work of the op.
+    const std::uint32_t kt_dim_per_call = params.KT_DIM / params.NUM_EXECUTE_CALLS;
     {
         START_PERF_MEASURE("TILE_LOOP")
         for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
@@ -216,13 +215,16 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 _llk_math_wait_for_dest_available_();
                 for (std::uint32_t call = 0; call < params.NUM_EXECUTE_CALLS; call++)
                 {
+#ifndef LLK_PROFILER
                     if (params.NUM_EXECUTE_CALLS > 1)
                     {
-                        const std::uint64_t hold_back_start = ckernel::read_wall_clock();
+                        constexpr std::uint32_t math_hold_back_cycles = 2000;
+                        const std::uint64_t hold_back_start           = ckernel::read_wall_clock();
                         while (ckernel::read_wall_clock() - hold_back_start < math_hold_back_cycles)
                         {
                         }
                     }
+#endif
                     _llk_math_compressed_custom_mm_(dst_index, kt_dim_per_call, ct_dim_per_block);
                 }
                 _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
