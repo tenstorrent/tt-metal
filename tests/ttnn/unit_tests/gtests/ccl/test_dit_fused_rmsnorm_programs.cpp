@@ -14,6 +14,7 @@
 #include <tt-metalium/discovery/cluster.hpp>
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
 
 #include "ttnn/distributed/distributed_tensor.hpp"
 #include "ttnn/global_semaphore.hpp"
@@ -111,6 +112,15 @@ TEST_P(DitFusedRmsnormProgramsTest, AllChipsShareAProgram) {
     ASSERT_EQ(artifacts.programs.size(), 1u);
     EXPECT_EQ(artifacts.programs.front().range, range);
     EXPECT_EQ(artifacts.programs.front().per_device_run_params.size(), range.shape().mesh_size() - 1);
+
+    // The workload the adapter builds from them: one program, its fabric bindings resolved on every chip.
+    if (tt::tt_metal::distributed::ArePerDeviceRuntimeArgsSupported(*mesh_device_, range)) {
+        using Adapter = ttnn::device_operation::MeshDeviceOperationAdapter<Op>::MeshWorkloadSpecFactoryAdapter<
+            ttnn::experimental::prim::DitFusedDistributedRmsnormMeshWorkloadFactory>;
+        auto cached = Adapter::create_mesh_workload(args, ttnn::MeshCoordinateRangeSet(range), inputs, outputs);
+        ASSERT_EQ(cached.workload.get_programs().size(), 1u);
+        EXPECT_EQ(cached.workload.get_programs().begin()->first, range);
+    }
 }
 
 INSTANTIATE_TEST_SUITE_P(

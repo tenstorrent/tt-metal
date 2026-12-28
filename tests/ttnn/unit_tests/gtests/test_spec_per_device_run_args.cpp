@@ -303,7 +303,9 @@ struct PerDeviceRunArgsOp {
     struct FixedOverrideFactory {
         static constexpr bool uses_per_device_run_args = true;
         static constexpr bool fixed_per_device_run_args = true;
-        static inline uint32_t override_calls = 0;
+
+        // Core 0's bias, which the override sets on every hit.
+        static uint32_t core0_bias(const operation_attributes_t& attrs) { return kBaseBias + 100 + attrs.call; }
 
         static MeshWorkloadArtifacts create_mesh_workload_artifacts(
             const operation_attributes_t& attrs,
@@ -319,12 +321,11 @@ struct PerDeviceRunArgsOp {
             const tensor_args_t& /*tensor_args*/,
             tensor_return_value_t& /*output*/,
             const ttnn::MeshCoordinateRange& /*range*/) {
-            ++override_calls;
             m2::ProgramRunArgs::KernelRunArgs main{.kernel = m2::KernelSpecName{kMain}};
             for (size_t c = 0; c < kCores.size(); ++c) {
                 main.runtime_arg_values["address"][kCores[c]] = main_address(c);
             }
-            main.runtime_arg_values["bias"][kCores[0]] = kBaseBias;
+            main.runtime_arg_values["bias"][kCores[0]] = core0_bias(attrs);
             if (attrs.override_lists_salt) {
                 main.common_runtime_arg_values = {{"salt", kBaseSalt}};
             }
@@ -775,7 +776,8 @@ TEST_F(SpecPerDeviceRunArgsTest, WithoutOverrideSplitKeepsMissValues) {
     run_fixed(/*ranges=*/0, /*expected_programs=*/mesh_device_->shape().mesh_size());
 }
 
-// With `fixed_per_device_run_args` and an override, a hit applies the override and keeps the miss's per-device values.
+// With `fixed_per_device_run_args` and an override, a hit applies the override's args and keeps the miss's per-device
+// values.
 TEST_F(SpecPerDeviceRunArgsTest, FixedWithOverrideHitKeepsMissValues) {
     using Attrs = PerDeviceRunArgsOp::operation_attributes_t;
     const Attrs miss{.call = 0, .bias_cores = {1}, .array_per_device = true, .ranges = 2};
@@ -783,15 +785,28 @@ TEST_F(SpecPerDeviceRunArgsTest, FixedWithOverrideHitKeepsMissValues) {
     (void)ttnn::device_operation::launch<FixedOverridePerDeviceRunArgsOp>(miss, input());
     tt::tt_metal::distributed::Finish(mesh_device_->mesh_command_queue(0));
     expect_values(miss);
-    const uint32_t calls = PerDeviceRunArgsOp::FixedOverrideFactory::override_calls;
     Attrs hit = miss;
     hit.call = 1;
     clear_l1();
     (void)ttnn::device_operation::launch<FixedOverridePerDeviceRunArgsOp>(hit, input());
     tt::tt_metal::distributed::Finish(mesh_device_->mesh_command_queue(0));
-    expect_values(miss);
-    EXPECT_GT(PerDeviceRunArgsOp::FixedOverrideFactory::override_calls, calls);
     EXPECT_EQ(mesh_device_->get_program_cache().num_entries(), 1u);
+    // Core 0's bias is the override's, from the hit; the salt, core 1's bias and core 0's array are the miss's.
+    const auto shape = mesh_device_->shape();
+    for (const auto& coord : ttnn::MeshCoordinateRange(shape)) {
+        const uint32_t index = PerDeviceRunArgsOp::index_of(coord, shape);
+        const uint32_t salt = PerDeviceRunArgsOp::device_salt(miss, index);
+        const auto array = PerDeviceRunArgsOp::device_array(miss, index);
+        EXPECT_EQ(
+            read(coord, kCores[0], main_address(0), 4),
+            (std::vector<uint32_t>{
+                salt, PerDeviceRunArgsOp::FixedOverrideFactory::core0_bias(hit), array[0], array[1]}))
+            << "device " << coord << ", core 0";
+        EXPECT_EQ(
+            read(coord, kCores[1], main_address(1), 4),
+            (std::vector<uint32_t>{salt, PerDeviceRunArgsOp::device_bias(miss, index, 1), 11u, 12u}))
+            << "device " << coord << ", core 1";
+    }
 }
 
 // The override of a factory with fixed per-device values must leave those args out: listing one would drop them.
