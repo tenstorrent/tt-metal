@@ -38,7 +38,8 @@ import ttnn
 class SlabEntry:
     """Entry ``index * scale + offset`` of a ``[entries, ...]`` state slab; ``index`` is a replicated UINT32 device
     scalar the KDA ops read on device, so a captured trace follows the index of each replay. The ops read the carry
-    from the entry (zeros where ``actual_start`` reads 0) and write the replacement back in place."""
+    from the entry (zeros where ``actual_start`` reads 0) and write the replacement back in place.
+    A raw relay can use a [entries, H/SP, K, value_dim] slab. The gated path uses the square state."""
 
     slab: ttnn.Tensor
     index: ttnn.Tensor
@@ -278,9 +279,9 @@ class RelayChunkScan:
         actual_start,
         actual_end=None,
     ):
-        """Return the gated or raw rows (OutputNorm or RawOutput) and the chunk's final carry [BH, K, K] FP32 on every rank.
-        Frees the landing buffer once the relay has run. A slab entry ``initial_state`` is read in place (zeros at a
-        request's head) and the final carry is written back into it: the carry returned is then the slab."""
+        """Return the gated or raw rows and the FP32 carry, then free the landing buffer.
+        A tensor state returns [BH, K, K] on each rank. A slab entry starts from zeros at the request's
+        head and otherwise reads its own carry. The returned slab contains the updated entry in place."""
         # Reserving here suffices only when no program of this rank runs between its predecessor's relay and its own.
         self.reserve()
         slab_kwargs = {}

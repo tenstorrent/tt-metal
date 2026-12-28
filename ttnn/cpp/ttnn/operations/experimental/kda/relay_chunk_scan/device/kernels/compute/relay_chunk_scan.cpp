@@ -3,6 +3,8 @@
 
 #include <cstdint>
 
+#include "ttnn/cpp/ttnn/operations/experimental/kda/relay_chunk_scan/device/kernels/state_layout.hpp"
+
 #include "api/compute/bcast.h"
 #include "api/compute/cb_api.h"
 #include "api/compute/compute_kernel_api.h"
@@ -27,13 +29,16 @@ namespace ckl = compute_kernel_lib;
 
 constexpr uint32_t cb_ctl = get_compile_time_arg_val(0);  // the reader's chunk counts
 constexpr uint32_t kt = get_compile_time_arg_val(1);
+constexpr uint32_t vt = KDA_STATE_VALUE_TILES;
+using State = kda_relay::StateLayout<kt, vt>;
 #ifdef KDA_RAW_OUTPUT_TILES
 // Each output column depends on all K differences but only its own seed column.
-// Leave the square state and reduction unchanged for narrow raw outputs.
+// A rectangular slab must supply all requested columns.
 constexpr uint32_t output_tiles = KDA_RAW_OUTPUT_TILES;
-static_assert(output_tiles > 0 && output_tiles <= kt);
+static_assert(output_tiles > 0 && output_tiles <= vt);
 #else
 constexpr uint32_t output_tiles = kt;
+static_assert(vt == kt);
 #endif
 // The entry correction: the seeds, the chunk terms, their differences and the chunk outputs (FP32).
 constexpr uint32_t cb_seed = get_compile_time_arg_val(2);
@@ -63,7 +68,7 @@ constexpr uint32_t cb_gin1 = get_compile_time_arg_val(20);
 constexpr uint32_t gate_kb = get_compile_time_arg_val(21);
 constexpr uint32_t gate_blocks = get_compile_time_arg_val(22);
 constexpr auto gate_fidelity = static_cast<ckernel::MathFidelity>(get_compile_time_arg_val(23));
-constexpr uint32_t state_tiles = kt * kt;
+constexpr uint32_t state_tiles = State::tiles;
 // A chunk row of the outputs is formed in one DST pass (the op checks K against the DST).
 static_assert(kt <= compute_kernel_lib::DEST_AUTO_LIMIT);
 // The terms buffer holds a chunk row of F(0) at tile row, and of F(I) at fi_offset further: in place, the core's whole

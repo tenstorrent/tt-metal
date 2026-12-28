@@ -315,8 +315,8 @@ def test_multi_update_heads_have_one_owner():
         tensor_parallel_size=4,
         sequence_parallel_axis=0,
     )
-    assert geometry.stored_recurrent_shape == (1, 3, 128, 128)
-    assert geometry.bands == 2 and geometry.recurrent_shards_per_layer == 12
+    assert geometry.stored_recurrent_shape == (1, 3, 128, 64)
+    assert geometry.bands == 2 and geometry.recurrent_shards_per_layer == 6
     assert geometry.stored_convolution_shape == (1, 33, 192)
     for i in range(geometry.convolution_segments_per_layer):
         assert geometry.convolution_segment(*geometry.decompose_convolution(i)) == i
@@ -339,7 +339,7 @@ def test_multi_update_heads_have_one_owner():
                         ]
                         assert shard == pages[part]
                     else:
-                        assert shard == lane * 4 + part
+                        assert shard == lane * width + part
                     owned[segment] = (row, col, shard)
         assert sorted(owned) == list(range(40 * width))
         assert len(set(owned.values())) == len(owned)
