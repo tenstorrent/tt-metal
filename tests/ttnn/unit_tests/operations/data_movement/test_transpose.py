@@ -12,6 +12,7 @@ from tt_py_test_utils_common.utility_functions import is_quasar
 from tests.ttnn.utils_for_testing import assert_equal, assert_with_pcc
 from tests.ttnn.unit_tests.operations.data_movement.data_movement_test_utils import (
     assert_dram_sharded_on_banks,
+    assert_output_memory_config,
     bfloat16_with_special_bits,
     height_sharded_l1_config,
     int8_with_min_value,
@@ -255,3 +256,142 @@ def test_transpose_wh_sharded_rm_output_rows_longer_than_a_noc_burst(device, h, 
 
     assert tt_output.memory_config().memory_layout == ttnn.TensorMemoryLayout.WIDTH_SHARDED
     assert_equal(torch_input.transpose(2, 3), ttnn.to_torch(tt_output))
+
+
+# Row-major DRAM height-sharded CN input with rows (48 B, 80 B) that are not a multiple of the DRAM alignment: each
+# DFB slot must start on that alignment, as a NoC read needs source and destination at the same offset within it.
+@pytest.mark.parametrize("memory_config", [None, ttnn.L1_MEMORY_CONFIG], ids=["default_output", "l1_output"])
+@pytest.mark.parametrize("width", [24, 40], ids=["bf16_48B_rows", "bf16_80B_rows"])
+@pytest.mark.parametrize("transpose", [ttnn.transpose, ttnn.experimental.quasar.transpose], ids=["main", "quasar"])
+def test_transpose_cn_rm_dram_height_sharded_input(device, transpose, width, memory_config):
+    shape = [8, 2, 32, width]
+    x = _ramp_bf16(shape)
+    rows = shape[0] * shape[1] * shape[2]
+    dram_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(3, 0))})
+    dram_in = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.DRAM,
+        ttnn.ShardSpec(dram_grid, (rows // 4, width), ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    t = ttnn.from_torch(x, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=dram_in)
+
+    out = transpose(t, 0, 1, memory_config=memory_config)
+
+    assert_equal(x.transpose(0, 1), ttnn.to_torch(out))
+
+
+def _rm_shards(layout, buffer_type, grid_end, shard_shape):
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(*grid_end))})
+    return ttnn.MemoryConfig(layout, buffer_type, ttnn.ShardSpec(grid, shard_shape, ttnn.ShardOrientation.ROW_MAJOR))
+
+
+_HS = ttnn.TensorMemoryLayout.HEIGHT_SHARDED
+_WS = ttnn.TensorMemoryLayout.WIDTH_SHARDED
+_BS = ttnn.TensorMemoryLayout.BLOCK_SHARDED
+_DRAM = ttnn.BufferType.DRAM
+_L1 = ttnn.BufferType.L1
+
+_HC_DRAM_HS_INTO_L1 = [
+    pytest.param(
+        [1, 8, 64, 50],
+        ttnn.bfloat16,
+        _rm_shards(_HS, _DRAM, (3, 0), (128, 50)),
+        ttnn.L1_MEMORY_CONFIG,
+        id="dram_hs_100B_rows-l1_interleaved",
+    ),
+    pytest.param(
+        [2, 8, 32, 24],
+        ttnn.bfloat16,
+        _rm_shards(_HS, _DRAM, (3, 0), (128, 24)),
+        ttnn.L1_MEMORY_CONFIG,
+        id="dram_hs_48B_rows-l1_interleaved",
+    ),
+    pytest.param(
+        [1, 16, 32, 25],
+        ttnn.float32,
+        _rm_shards(_HS, _DRAM, (3, 0), (128, 25)),
+        ttnn.L1_MEMORY_CONFIG,
+        id="dram_hs_fp32_100B_rows-l1_interleaved",
+    ),
+    pytest.param(
+        [1, 8, 64, 50],
+        ttnn.bfloat16,
+        _rm_shards(_HS, _DRAM, (3, 0), (128, 50)),
+        _rm_shards(_HS, _L1, (7, 0), (64, 50)),
+        id="dram_hs_100B_rows-l1_hs",
+    ),
+    pytest.param(
+        [2, 8, 32, 24],
+        ttnn.bfloat16,
+        _rm_shards(_HS, _DRAM, (3, 0), (128, 24)),
+        _rm_shards(_HS, _L1, (7, 0), (64, 24)),
+        id="dram_hs_48B_rows-l1_hs",
+    ),
+    pytest.param(
+        [1, 16, 32, 25],
+        ttnn.float32,
+        _rm_shards(_HS, _DRAM, (3, 0), (128, 25)),
+        _rm_shards(_HS, _L1, (7, 0), (64, 25)),
+        id="dram_hs_fp32_100B_rows-l1_hs",
+    ),
+    pytest.param(
+        [1, 8, 64, 40],
+        ttnn.bfloat16,
+        _rm_shards(_HS, _DRAM, (3, 0), (128, 40)),
+        _rm_shards(_WS, _L1, (4, 0), (512, 8)),
+        id="dram_hs_80B_rows-l1_ws_16B_shards",
+    ),
+]
+
+_HC_SPLIT_ROWS = [
+    pytest.param(
+        [1, 2, 32, 64], ttnn.bfloat16, _rm_shards(_WS, _L1, (1, 0), (64, 32)), None, id="l1_ws_2_shards-default"
+    ),
+    pytest.param(
+        [1, 2, 32, 64],
+        ttnn.bfloat16,
+        _rm_shards(_WS, _L1, (1, 0), (64, 32)),
+        ttnn.L1_MEMORY_CONFIG,
+        id="l1_ws_2_shards-l1_interleaved",
+    ),
+    pytest.param([1, 2, 32, 64], ttnn.float32, _rm_shards(_WS, _L1, (1, 0), (64, 32)), None, id="l1_ws_fp32-default"),
+    pytest.param(
+        [1, 2, 32, 96], ttnn.bfloat16, _rm_shards(_WS, _L1, (2, 0), (64, 32)), None, id="l1_ws_3_shards-default"
+    ),
+    pytest.param([1, 2, 64, 64], ttnn.bfloat16, _rm_shards(_BS, _L1, (1, 1), (64, 32)), None, id="l1_bs_2x2-default"),
+    pytest.param(
+        [1, 2, 32, 64],
+        ttnn.bfloat16,
+        _rm_shards(_HS, _L1, (1, 0), (32, 64)),
+        _rm_shards(_WS, _L1, (1, 0), (64, 32)),
+        id="l1_hs-l1_ws",
+    ),
+]
+
+
+# Row-major HC transposes whose output does not keep the input's shards run TransposeHCRMProgramFactory. A DRAM
+# height-sharded row is padded to the DRAM alignment and an L1 row only to 16 B, so each kernel moves its own tensor's
+# page. Rows that span several width shards are moved whole and split per page.
+@pytest.mark.parametrize(
+    "op, shape, dtype, in_config, out_config",
+    [
+        pytest.param(op, *case.values, id=f"{op}-{case.id}")
+        for op in ("transpose", "permute", "quasar_transpose")
+        for case in _HC_DRAM_HS_INTO_L1
+    ]
+    + [pytest.param("transpose", *case.values, id=f"transpose-{case.id}") for case in _HC_SPLIT_ROWS],
+)
+def test_transpose_hc_rm_sharded_page_sizes(device, op, shape, dtype, in_config, out_config):
+    torch.manual_seed(0)
+    x = torch.randn(shape).to(torch.bfloat16 if dtype == ttnn.bfloat16 else torch.float32)
+    t = ttnn.from_torch(x, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=in_config)
+
+    if op == "transpose":
+        out = ttnn.transpose(t, 1, 2, memory_config=out_config)
+    elif op == "permute":
+        out = ttnn.permute(t, (0, 2, 1, 3), memory_config=out_config)
+    else:
+        out = ttnn.experimental.quasar.transpose(t, 1, 2, memory_config=out_config)
+
+    assert_equal(x.transpose(1, 2), ttnn.to_torch(out))
+    assert_output_memory_config(out, out_config)
