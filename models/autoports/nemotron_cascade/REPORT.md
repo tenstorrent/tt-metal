@@ -1,4 +1,4 @@
-Current item — recover the remaining FP32 recurrent boundaries | 2026-12-28T05:57:37Z | Next — compare additional context windows and full device states | B1 32768 DRAM 63.42%
+Current item — isolate late attention and recurrent history | 2026-12-28T07:06:31Z | Next — check accuracy on the full position grid | B1 32768 DRAM 63.42%
 
 ## Release gates
 
@@ -110,9 +110,9 @@ QB2 host qb2-120-p04t04, Slurm allocation 312892, nodes 0–3, firmware 19.17.0.
 
 <!-- cost begin -->
 
-### Accounting through 2026-12-28 05:21:46 UTC
+### Accounting through 2026-12-28 07:06:31 UTC
 
-$1,581.2098 API-equivalent · 3,015,094,128 tokens
+$1,592.4161 API-equivalent · 3,035,058,209 tokens
 
 Elapsed hours are budget time, with concurrent work charged once. The work item is the status at the time of the usage sample. Its totals include parallel agents. Input includes cache hits and writes. A device replay may finish during a later item. The work log records estimates and measurements by experiment. This table comes from `python bringup/run_cost.py` in the checkout root.
 
@@ -480,8 +480,13 @@ Elapsed hours are budget time, with concurrent work charged once. The work item 
 | measure 16 near-limit requests and prepare Tau3 FP32 replay | 2148700 | 1904305 | 0 | 4886 | 2153586 | 2.9123 | 4.2194 |
 | measure physical speed and floors on the full grid | 2920600 | 2779790 | 0 | 4252 | 2924852 | 2.4085 | 0.9379 |
 | reconcile per-build release gate evidence | 967876 | 961907 | 0 | 1416 | 969292 | 0.4892 | 0.0185 |
-| diagnose maximum-context p95 and replay anomalous Tau3 responses | 2253225 | 2233454 | 0 | 5519 | 2258744 | 1.2723 | 0.0348 |
-| Total (elapsed) | 3010134401 | 2986676466 | 0 | 4959727 | 3015094128 | 1581.2098 | 51.6972 |
+| diagnose maximum-context p95 and replay anomalous Tau3 responses | 4452222 | 4417110 | 0 | 8130 | 4460352 | 2.3729 | 0.0580 |
+| test inherited cache error in a controlled device suffix | 3164006 | 3152175 | 0 | 5542 | 3169548 | 1.5772 | 0.4070 |
+| reproduce Tau3 history lengths and compare against FP32 | 2490030 | 2479988 | 0 | 4933 | 2494963 | 1.2697 | 0.0346 |
+| Tau3 replay and intermediate context controls | 2831244 | 2818720 | 0 | 3133 | 2834377 | 1.3530 | 0.0810 |
+| bound expert correction at the later layers | 5078023 | 5061519 | 0 | 6201 | 5084224 | 2.4047 | 0.0519 |
+| recover the remaining FP32 recurrent boundaries | 4176201 | 3951950 | 0 | 3160 | 4179361 | 3.5012 | 1.1483 |
+| Total (elapsed) | 3030072902 | 3006324474 | 0 | 4985307 | 3035058209 | 1592.4161 | 53.4432 |
 
 <!-- cost end -->
 
@@ -931,3 +936,33 @@ The earlier 269cf256a5a reconstruction saw a .007175 relative change in post-att
 #### Full FP32 recurrent boundary study
 
 * Capture the exact L44/46/48/50 convolution and scan histories while regenerating the fixed windows. Passive hooks require about .01 h beyond the expected final-layer run, and the 2048-row reconstruction check must hold on all four layers. In parallel, regenerate the remaining early histories using the preserved full residuals through layers 5 and 12. Estimate 1.9–2.3 h on four threads. The main trajectory recovers layers 21–41. Use the resulting 23 states independently of K,V in a second device sweep, disjoint groups before layer 19, between 19 and 42, after 42, then all states, all states and all six K,V, then K,V alone. Estimate .18 h device and .03 h code. These conditional comparisons distinguish material loss already present at the suffix boundary from arithmetic error on the active rows.
+
+#### Exact conditional comparisons on the serving arithmetic
+
+* The FP32 suffix may be recomputed from the prior device history without weighting any outcomes. At 405471e8a88 (max_study code 1fb948a62e0), from the 6b99aafd2d2 cache, 516.7 s (.144 h) for the baseline. Full FP32 arithmetic over the last 1024 rows alone gave 341/351 top matches, mean .010051, p95 .051757. Thus isolating and improving the tail alone still misses p95, even in FP32. Earlier projections, recurrence or attention history are necessary to explain the residual error.
+
+Tau3 conditional comparison, 1.763 h for ten original-weight FP32 trajectories and .005 h for final comparison. Exact input, output and speaker checks as in [the audit](evals/README.md). All 1,715 sampled IDs were within the cold adapter p=.95 set, and 1,714 were inside the FP32 set. In the table, agreement compares the two argmax choices. The last two columns compare the actual sampled output with each teacher's argmax.
+
+| JSONL record | Case | Agreement | Mean KL | p95 KL | Sample = FP32 top | Sample = TT top |
+|---:|---|---:|---:|---:|---:|---:|
+| 131 | Retail empty | 1/1 | .0000211 | .0000211 | 0 | 0 |
+| 115 | Previous nonempty | 356/356 | .0000290 | .0001462 | 349 | 349 |
+| 521 | Undeclared tool | 109/109 | .0003707 | .0002796 | 104 | 104 |
+| 551 | Valid tool control | 98/99 | .0000988 | .0004612 | 91 | 90 |
+| 572 | Malformed tool | 120/120 | .0001568 | .0006021 | 114 | 114 |
+| 700 | Task 14 user | 258/258 | .0000033 | .0000086 | 258 | 258 |
+| 707 | Task 14 user | 258/258 | .0000031 | .0000101 | 258 | 258 |
+| 759 | Task 14 agent | 175/175 | .0000049 | .0000134 | 175 | 175 |
+| 872 | Task 18 user | 184/184 | .0000101 | .0000475 | 183 | 183 |
+| 899 | Task 18 agent | 155/155 | .0000027 | .0000166 | 154 | 154 |
+
+At record 521 offset 84 the more likely tokens held .950631 probability in FP32 vs .949773 in TT, so the sampled ID fell just outside the FP32 nucleus. Its own probability was .029988 vs .030696. This occurs in reasoning, before the undeclared tool name. Different FP32 samples could follow a different path. The experiment checks distributions conditional on the original sequence. Restoring the same number of prefix pages on the same input gave bitwise equal results, so there is no evidence of reuse corruption behind the two closing loops. All ten were diagnostics. No evaluation score was replaced.
+
+To reproduce with the saved suite and original checkpoint, change to the checkout root. Set M to this model directory, D to an empty directory, W to the checkpoint, S to the 20261227-224132 snapshot, and R to models.autoports.nemotron_cascade.reference. The device invocation logs its own directory, Y.
+
+```bash
+python "$M/evals/residual_tau.py" "$S" "$D/exact.jsonl" 131 115 521 551 572 700 707 759 872 899
+python -m "$R.tau_turns" "$S/tau" "$D/exact.jsonl" "$D/fp" --weights "$W"
+python "$M/job.py" --rev b0678d09342 --timeout 1800 --idle 360 -- python -u -m "$R.tau_turns" "$S/tau" "$D/exact.jsonl" "$D/fp" --threads 3 --device adapter
+python -m "$R.tau_turns" "$S/tau" "$D/exact.jsonl" "$D/fp" --compare "$Y/adapter"
+```
