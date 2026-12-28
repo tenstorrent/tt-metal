@@ -9,7 +9,7 @@
 // first job of a block the block's pick rows and weights are read (one 64-byte-aligned row each) and the k diagonal
 // weight tiles diag(w[:, j]) are built into cb_w (bf16, exact), which the compute keeps until the block's last job.
 #include <stdint.h>
-#include <tt-metalium/constants.hpp>
+#include "api/tile_constants.h"
 #include "api/dataflow/dataflow_api.h"
 
 namespace rct {

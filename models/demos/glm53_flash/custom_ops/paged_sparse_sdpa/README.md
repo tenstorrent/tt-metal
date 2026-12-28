@@ -20,7 +20,7 @@ Scalars: `slot_block0` = the user's first physical block (the identity page tabl
 `k_chunk_size` (128), `pool` (4).
 
 Kernels (`kernels/`): `compute_paged_sparse_sdpa.cpp` is tt-metal's `sparse_sdpa_compute.cpp` with one compile-time
-switch (`PAGED` at `sparse_sdpa::compute_ct_arg::END`): the K chunk arrives already tiled in `cb_k_in`, so the per-chunk
+switch (`PAGED`, the index after `sparse_sdpa::compute_ct_arg::CB_ATTENTION_SINK`): the K chunk arrives already tiled in `cb_k_in`, so the per-chunk
 K tilize is skipped; QK, masks, online softmax, PV, SALAD and the normalize are the stock code. `writer_...` is the
 stock writer without the dual-NoC K-half gather and the attention sink. `reader_...` keeps the stock per-token flow
 (Q rows, index row, nv = the first sentinel, the control message, the boundary mask tile) and gathers each 128-row
@@ -31,7 +31,9 @@ reads need 64-byte alignment, which 1-row reads would break). Rows at or past nv
 argument layout mirror the stock program factory (`sparse_sdpa_program_factory.cpp`), with `cb_k_rm` a 64-byte dummy.
 
 Contract: bit-identical to `ttnn.transformer.sparse_sdpa(q, user_rows_rm, indices)` on the same data (same compute
-kernel, same tiles); the index rows must have the pool structure above (the indexer's `expand_pools` output).
+kernel, same tiles) when the stock op keeps each token on one core. With at least twice as many cores as query rows the
+stock op can split a token's K chunks over two cores, which rounds differently, so the two then differ in low bits. The index rows
+must have the pool structure above (the indexer's `expand_pools` output).
 Cost: the gather issues 8x the NoC transactions of the stock 1 KiB row reads (single NoC in this first version);
 the stock op's whole-prefix copy (~13 ms per layer-chunk at 1 M) disappears.
 
