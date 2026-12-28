@@ -409,6 +409,7 @@ class ErgoMoE:
             expert_dim=3,
             num_links=self.ccl.num_links,
             topology=self.ccl.topology,
+            memory_config=ttnn.L1_MEMORY_CONFIG,
         )
         shared_normed = tp_rms_norm(
             shared,

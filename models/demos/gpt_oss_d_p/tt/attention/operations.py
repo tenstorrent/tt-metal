@@ -26,7 +26,7 @@ def apply_qkv_projection(hidden_states, weights: AttentionWeights):
     return xqkv_fused
 
 
-def split_qkv_heads_prefill(xqkv_fused, num_heads: int, num_kv_heads: int):
+def split_qkv_heads_prefill(xqkv_fused, num_heads: int, num_kv_heads: int, memory_config=ttnn.DRAM_MEMORY_CONFIG):
     """
     Split fused QKV into separate head tensors for prefill mode (GQA: num_heads Q, num_kv_heads K/V).
 
@@ -34,6 +34,7 @@ def split_qkv_heads_prefill(xqkv_fused, num_heads: int, num_kv_heads: int):
         xqkv_fused: Fused QKV tensor
         num_heads: Number of (local) Q heads
         num_kv_heads: Number of (local) K/V heads
+        memory_config: Placement of the three outputs
 
     Returns:
         Tuple (Q, K, V) with shapes [1, num_heads, seq_len, head_dim] / [1, num_kv_heads, seq_len, head_dim]
@@ -43,12 +44,18 @@ def split_qkv_heads_prefill(xqkv_fused, num_heads: int, num_kv_heads: int):
         num_heads=num_heads,
         num_kv_heads=num_kv_heads,
         transpose_k_heads=False,
-        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        memory_config=memory_config,
     )
 
 
 def apply_rope(
-    tensor, rope_mats, transformation_mat, is_decode_mode: bool = False, kv_actual_global=None, cluster_axis=None
+    tensor,
+    rope_mats,
+    transformation_mat,
+    is_decode_mode: bool = False,
+    kv_actual_global=None,
+    cluster_axis=None,
+    memory_config=None,
 ):
     """
     Apply rotary position embedding (RoPE) — FULL rotary for gpt-oss (rotary_dim == head_dim, 64).
@@ -71,6 +78,7 @@ def apply_rope(
         is_decode_mode: Whether in decode mode (False for prefill)
         kv_actual_global: prior valid global KV length (tile-aligned). Set -> indexed on-device RoPE.
         cluster_axis: SP mesh axis the whole-cache cos/sin are sharded along (required when indexed).
+        memory_config: Placement of the output; the input's when None.
 
     Returns:
         Tensor with RoPE applied
@@ -83,23 +91,30 @@ def apply_rope(
             transformation_mat,
             kv_actual_global=kv_actual_global,
             cluster_axis=cluster_axis,
+            memory_config=memory_config,
         )
     return ttnn.experimental.rotary_embedding_llama(
-        tensor, rope_mats[0], rope_mats[1], transformation_mat, is_decode_mode=is_decode_mode
+        tensor,
+        rope_mats[0],
+        rope_mats[1],
+        transformation_mat,
+        is_decode_mode=is_decode_mode,
+        memory_config=memory_config,
     )
 
 
-def concat_heads(tensor):
+def concat_heads(tensor, memory_config=ttnn.DRAM_MEMORY_CONFIG):
     """
     Concatenate attention heads back to the hidden dimension (prefill).
 
     Args:
         tensor: Attention output tensor with separate heads [1, n_heads, seq_len, head_dim]
+        memory_config: Placement of the output
 
     Returns:
         Tensor with concatenated heads [1, 1, seq_len, hidden_size]
     """
-    return ttnn.experimental.nlp_concat_heads(tensor, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    return ttnn.experimental.nlp_concat_heads(tensor, memory_config=memory_config)
 
 
 def apply_output_projection(tensor, weights: AttentionWeights, activation_dtype):
