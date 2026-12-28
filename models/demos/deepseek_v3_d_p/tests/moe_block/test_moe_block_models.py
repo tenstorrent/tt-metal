@@ -28,6 +28,7 @@ default) - they skip without them, and fail in CI."""
 import os
 import re
 import time
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from typing import Optional
 
@@ -695,24 +696,11 @@ def test_moe_block_skew(case, mesh_device, device_params):
     # Phase 2: capture one trace (with MeshBarrier for clean device timings) and replay all routings in place.
     t_tc0 = time.perf_counter()
     _copy_x(x_by_routing["uniform"], run, mesh_device, case, H)
-    barrier = MeshBarrier(mesh_device) if os.environ.get("MOE_PERF_BARRIER", "1") == "1" else None
-    tid = None
-    y_tr = None
-    try:
-        if barrier is not None:
-            barrier()
-        ttnn.synchronize_device(mesh_device)
-        pre_capture_cache = mesh_device.num_program_cache_entries()
-        tid = ttnn.begin_trace_capture(mesh_device, cq_id=0)
-        if barrier is not None:
-            barrier()
-        y_tr = run()
-        ttnn.end_trace_capture(mesh_device, tid, cq_id=0)
+    with _capture_block(run, mesh_device) as (tid, y_tr, pre_capture_cache):
         trace_cache_entries = mesh_device.num_program_cache_entries()
         assert (
             trace_cache_entries == pre_capture_cache
         ), f"{case.id}: trace capture grew program cache from {pre_capture_cache} to {trace_cache_entries}"
-        ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=True)
         t_trace_cap = time.perf_counter() - t_tc0
 
         measured_e2e = {}
@@ -720,7 +708,7 @@ def test_moe_block_skew(case, mesh_device, device_params):
             t_pf0 = time.perf_counter()
             if preset != "uniform":
                 _copy_x(x_by_routing[preset], run, mesh_device, case, H)
-                ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=True)  # warm replay on new x
+            _warm_trace(mesh_device, tid)
             e2e_ns, t_ops, min_freq = traced_block_device_times(mesh_device, tid, PERF_RUNS)
             for rep in range(SKEW_DET_REPLAYS):
                 ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=True)
@@ -747,13 +735,7 @@ def test_moe_block_skew(case, mesh_device, device_params):
             "uniform"
         ].differ, f"{case.id}: uniform replay after skewed routings differs from initial uniform output"
         t_reroute = time.perf_counter() - t_rr0
-    finally:
-        if tid is not None:
-            ttnn.release_trace(mesh_device, tid)
-        if y_tr is not None:
-            ttnn.deallocate(y_tr)
-        if barrier is not None:
-            barrier.close()
+    ttnn.deallocate(y_tr)
 
     t_all = time.perf_counter() - t_total
     logger.info(
@@ -884,39 +866,42 @@ def _spread(t):
     ) + (f" | other {len(t['other'])} programs {sum(t['other']) / 1e3:.0f} us" if t.get("other") else "")
 
 
-def _traced_times(run: _Run, mesh_device, out=None, *, report_span=False) -> dict:
-    """{op: [ns]} of PERF_RUNS replays of one captured call, each op's slowest chip. A barrier ahead of the block in
-    the trace (op_checks.MeshBarrier): every chip starts the head together - with it the head is 202 (199-204) us, with
-    or without a long device lead ahead. MOE_PERF_BARRIER=0 measures without it. out: a list the captured call's output
-    is appended to (read after the replays). report_span also times the longest chip-local head-to-tail span."""
-    barrier = MeshBarrier(mesh_device) if os.environ.get("MOE_PERF_BARRIER", "1") == "1" else None
-
-    def sync():
+@contextmanager
+def _capture_block(run, mesh_device):
+    """Capture one call after an optional mesh barrier. The caller owns the output."""
+    with ExitStack() as cleanup:
+        barrier = MeshBarrier(mesh_device) if os.environ.get("MOE_PERF_BARRIER", "1") == "1" else None
         if barrier is not None:
+            cleanup.callback(barrier.close)
             barrier()
+        ttnn.synchronize_device(mesh_device)
+        programs = mesh_device.num_program_cache_entries()
+        tid = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+        cleanup.callback(ttnn.release_trace, mesh_device, tid)
+        try:
+            if barrier is not None:
+                barrier()
+            y = run()
+        finally:
+            ttnn.end_trace_capture(mesh_device, tid, cq_id=0)
+        yield tid, y, programs
 
-    sync()
-    ttnn.synchronize_device(mesh_device)
-    tid = ttnn.begin_trace_capture(mesh_device, cq_id=0)
-    sync()
-    y = run()
-    ttnn.end_trace_capture(mesh_device, tid, cq_id=0)
-    try:
+
+def _warm_trace(mesh, tid):
+    # Warm up in a separate profiler window. A blocking replay can still leave late
+    # tail records in the receiver, corrupting the first measured head-to-tail span.
+    profile_realtime_program(mesh, lambda: ttnn.execute_trace(mesh, tid, cq_id=0, blocking=False), collect_all=True)
+
+
+def _traced_times(run: _Run, mesh_device, out=None, *, report_span=False) -> dict:
+    """Per-op nanoseconds over PERF_RUNS, optionally including the longest chip-local head-to-tail span."""
+    with _capture_block(run, mesh_device) as (tid, y, _):
+        _warm_trace(mesh_device, tid)
         if report_span:
-            # Device completion can precede the last profiler callbacks. Drain warm-up in its own
-            # window so a late tail cannot be paired with a measured head.
-            profile_realtime_program(
-                mesh_device, lambda: ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=False), collect_all=True
-            )
             span, t, _ = traced_block_device_times(mesh_device, tid, PERF_RUNS)
             t["moe_span"] = span
         else:
-            ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=True)
             t = traced_op_device_times(mesh_device, tid, PERF_RUNS)
-    finally:
-        ttnn.release_trace(mesh_device, tid)
-        if barrier is not None:
-            barrier.close()
     if out is not None:
         out.append(y)
     return t
@@ -1353,19 +1338,27 @@ def test_moe_block_chunk_switch(model, mesh, mesh_device, device_params):
             if first == b and runs[b].shared_tt is not None:
                 # F4 reads each shared input independently. F1 updates the address at each K step.
                 # Compare before the tail, using all four distinct lanes on every SP rank.
-                def shared(ffn, c):
-                    t = ffn._block(c, runs[c].F).last_head.shared_expert_output
-                    return _to_host(t, mesh_device, c, H).reshape(R, -1, a // R, H)
+                k = ffn.dims.top_k
 
-                packed = shared(ffn, b)
+                def head_outputs(c):
+                    head = ffn._block(c, runs[c].F).last_head
+                    shared = _to_host(head.shared_expert_output, mesh_device, c, H)
+                    words = owner_rows(head.routing_rows, (R, C), head.row_blocks, c, 2 * k)
+                    return shared.reshape(R, -1, a // R, H), words.reshape(R, -1, a // R, 2 * k).long() & 0xFFFF
+
+                packed, routes = head_outputs(b)
                 assert packed.abs().amax() > 0
                 xs, ys = (ttnn.split(t, a // R, dim=2) for t in (runs[b].x_tt, runs[b].shared_tt))
                 for i, (x, y) in enumerate(zip(xs, ys, strict=True)):
                     ttnn.deallocate(ffn(x, shared_input=y))
+                    serial, route = head_outputs(a)
+                    assert torch.equal(route[:, 0, :, :k], routes[:, i, :, :k]), i
+                    # Positive BF16 combine weights can round one unit apart.
+                    assert (route[:, 0, :, k:] - routes[:, i, :, k:]).abs().max() <= 1, i
                     # A different TP reduction order is legal across widths. Bound the
                     # relative RMS error by BF16 unit roundoff before the tail.
                     result = measure_accuracy(
-                        shared(ffn, a)[:, 0],
+                        serial[:, 0],
                         packed[:, i],
                         name=f"shared expert F1 vs packed lane {i}",
                         pcc_threshold=0.9999,
