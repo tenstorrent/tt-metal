@@ -53,6 +53,8 @@ def _run(
     grid_size=None,
     workers_per_link=None,
     num_buffers=24,
+    fp32_acc=True,
+    dst_full_sync=False,
     **op_arguments,
 ):
     """Runs the calls (rows per device of each in rows_per_call) and returns how many programs they added. With
@@ -124,8 +126,9 @@ def _run(
         mesh_device.arch(),
         math_fidelity=ttnn.MathFidelity.HiFi2,
         math_approx_mode=False,
-        fp32_dest_acc_en=True,
+        fp32_dest_acc_en=fp32_acc,
         packer_l1_acc=True,
+        dst_full_sync_en=dst_full_sync,
     )
     config = ttnn.MinimalMatmulConfig(
         M_block_size=M_block,
@@ -245,6 +248,18 @@ def _galaxy(fabric_config, id, max_payload_size=7168):
 @pytest.mark.parametrize("use_mcast", [True, False], ids=["mcast", "relay"])
 def test_all_gather_minimal_matmul_fabric2d(mesh_device, case, use_mcast):
     _run(mesh_device, **case, use_mcast=use_mcast)
+
+
+@pytest.mark.parametrize(
+    "mesh_device, device_params", [_galaxy(ttnn.FabricConfig.FABRIC_2D_TORUS_XY, "SP8xTP4-torus-xy")], indirect=True
+)
+def test_all_gather_minimal_matmul_fabric2d_full_sync_bf16_acc(mesh_device):
+    # Two M blocks per core, 2 x 2 subblocks, full-sync DEST and a bfloat16 intermediate: the second M block starts
+    # its matmul with SrcA on the intermediate's format (left by the first block's copy to the output), while in1 is
+    # bfloat8_b. Its in1 tiles must still be stepped by the bfloat8_b tile size.
+    _run(
+        mesh_device, **dict(_KDA, rows_per_device=1280, subblock_h=2, subblock_w=2), fp32_acc=False, dst_full_sync=True
+    )
 
 
 @pytest.mark.parametrize(
