@@ -6,11 +6,13 @@
 import math
 
 import torch
+from loguru import logger
 
 import ttnn
 from models.demos.common.prefill.prefill_chunk import CHUNK_START_ALIGN
 from models.demos.deepseek_v3_d_p.tt.kda.config import (
     KDA_CHUNK_SIZE,
+    KDA_MULTI_UPDATE_PREPARATION_L1_BYTES_PER_CORE,
     kimi_k3_program_config,
     preparation_bytes,
     tuned_projection_matmul_configs,
@@ -245,7 +247,16 @@ class TtMultiUpdateKDA:
         on_chip = preparation_bytes(
             heads, updates * self.local_rows // KDA_CHUNK_SIZE, key, key, output_mask=PREPARATION_L1_MASK
         )
-        keep_terms = (grid.x, grid.y) == (12, 10) and on_chip <= grid.x * grid.y * 336 * 1024
+        budget = KDA_MULTI_UPDATE_PREPARATION_L1_BYTES_PER_CORE.get((grid.x, grid.y), 0)
+        keep_terms = on_chip <= grid.x * grid.y * budget
+        if not keep_terms:
+            logger.warning(
+                "Multi-update KDA using DRAM for chunk terms on {}x{} ({} bytes required, {} bytes per core available)",
+                grid.x,
+                grid.y,
+                on_chip,
+                budget,
+            )
         self.scan = KDARecurrence(
             mesh,
             cfg.recurrence,
