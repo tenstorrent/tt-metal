@@ -223,10 +223,19 @@ def minimal_prefill_matmul_blocks(num_devices: int, grid) -> Tuple[int, int]:
 
 
 def disables_batched_prefill(base_model_name: str, device_name: str) -> bool:
+    if batched_prefill_uses_per_user_kernels(base_model_name, device_name):
+        return False
     return (base_model_name == "Qwen3-32B" and device_name == "P150x4") or (
         base_model_name in ("Llama-3.1-8B", "Llama-3.2-1B", "Qwen3-0.6B")
         and device_name in ("P100", "P150", "P300", "P150x4", "P150x8")
     )
+
+
+def batched_prefill_uses_per_user_kernels(base_model_name: str, device_name: str) -> bool:
+    # Batched prefill flattens its users into one row dimension. Here the kernels are chosen from one user's length,
+    # so a prompt gets the same results alone and batched (measured on P150 for these models; Llama-3.2-1B still
+    # differs at 1024 tokens). Everywhere else batched prefill keeps the faster flattened choice.
+    return device_name == "P150" and base_model_name in ("Llama-3.1-8B", "Qwen3-0.6B")
 
 
 class MathFidelitySetting(Enum):
@@ -786,6 +795,9 @@ class ModelArgs:
         # test_non_uniform_seeding). Forcing per-user batch-1 prefill removes the
         # variance. Workaround until the prefill kernels are batch-invariant.
         self.disable_batched_prefill = disables_batched_prefill(self.base_model_name, self.device_name)
+        self.batched_prefill_per_user_kernels = batched_prefill_uses_per_user_kernels(
+            self.base_model_name, self.device_name
+        )
 
         if (
             self.base_model_name
@@ -1487,7 +1499,9 @@ class ModelArgs:
             )
 
     @lru_cache(maxsize=None)
-    def get_mlp_ff2_prg_config(self, mode: Mode, seq_len: int = 1, prefetcher: Prefetcher = None):
+    def get_mlp_ff2_prg_config(
+        self, mode: Mode, seq_len: int = 1, prefetcher: Prefetcher = None, per_user_seq_len: int = None
+    ):
         if mode == Mode.DECODE:
             if self.dim >= 4096 and self.is_galaxy:
                 return self.matmul_1d_config_from_tensor_shapes(
@@ -1526,7 +1540,9 @@ class ModelArgs:
                         num_workers_per_dram_bank=self.get_dram_sharded_matmul_num_workers(TensorGroup.FF2, self.dim),
                     )
         elif mode == Mode.PREFILL:
-            if self.use_minimal_prefill_matmul(seq_len):
+            # Batched prefill flattens its users into seq_len rows; the kernel choice follows one user's length
+            # so a prompt gets the same FF2 results alone and batched.
+            if self.use_minimal_prefill_matmul(seq_len if per_user_seq_len is None else per_user_seq_len):
                 grid = self.mlp2_grid(seq_len)
                 m_block, subblock_w = minimal_prefill_matmul_blocks(
                     self.num_devices, getattr(self, "max_grid_size", None)
@@ -1858,7 +1874,9 @@ class ModelArgs:
     # QKV, WO, All-Reduce, All-Gather configs
     # =========================================================================
     @lru_cache(maxsize=None)
-    def get_attn_qkv_program_config(self, mode: Mode, seq_len: int = 1, prefetcher: Prefetcher = None):
+    def get_attn_qkv_program_config(
+        self, mode: Mode, seq_len: int = 1, prefetcher: Prefetcher = None, per_user_seq_len: int = None
+    ):
         """Get the program config for the QKV matmul in attention."""
         if mode == Mode.DECODE:
             if prefetcher is not None:
@@ -1883,7 +1901,8 @@ class ModelArgs:
                 )
         elif mode == Mode.PREFILL:
             self.MAX_QKV_MM_SEQ_LEN = 2048
-            if self.use_minimal_qkv_prefill_matmul(seq_len):
+            # As for FF2: batched prefill flattens its users, and the kernel follows one user's length.
+            if self.use_minimal_qkv_prefill_matmul(seq_len if per_user_seq_len is None else per_user_seq_len):
                 m_block, subblock_w = minimal_prefill_matmul_blocks(
                     self.num_devices, getattr(self, "max_grid_size", None)
                 )
@@ -1904,12 +1923,15 @@ class ModelArgs:
                     out_subblock_w=(
                         get_out_subblock_w(qkv_per_core_N, 1) if is_wormhole_b0() and self.num_devices == 1 else 1
                     ),  # Must be divisible by per_core_N, out_subblock_w * out_subblock_h <= 4
-                    # This branch is only reached when use_minimal_qkv_prefill_matmul() is False,
-                    # i.e. seq_len <= 128, so the former `8 if seq_len >= MAX_QKV_MM_SEQ_LEN` arm
-                    # (MAX_QKV_MM_SEQ_LEN == 2048) was unreachable and has been removed. At every
-                    # reachable seq_len the max(1, ...) floor makes this 1.
+                    # Reached when use_minimal_qkv_prefill_matmul() is False for one user's length (<= 128): a
+                    # single prompt, where this is 1, or a batch of short prompts with per-user kernels, where
+                    # seq_len is the flattened batch; forward_prefill passes at most MAX_QKV_MM_SEQ_LEN rows per call.
                     # NOTE: P100 runs OOM in L1 with a larger per_core_M (workaround for issue #50656).
-                    per_core_M=1 if self.device_name == "P100" else max(1, math.ceil(seq_len / ttnn.TILE_SIZE / 8)),
+                    per_core_M=(
+                        1
+                        if self.device_name == "P100"
+                        else max(1, math.ceil(min(seq_len, self.MAX_QKV_MM_SEQ_LEN) / ttnn.TILE_SIZE / 8))
+                    ),
                     per_core_N=qkv_per_core_N,  # N / TILE_WIDTH / grid width
                     transpose_mcast=False,
                     fused_activation=None,

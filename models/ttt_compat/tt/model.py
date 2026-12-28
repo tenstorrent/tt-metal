@@ -390,7 +390,7 @@ class Transformer(LightweightModule):
         return logits
 
     def extract_last_tokens_batched_prefill(
-        self, hidden_states, last_token_idx_list, padded_batch, prefill_seq_len, target_batch=None
+        self, hidden_states, last_token_idx_list, padded_batch, prefill_seq_len, target_batch=None, slot_map=None
     ):
         """Extract each user's last-token hidden state from batched prefill output.
 
@@ -399,21 +399,25 @@ class Transformer(LightweightModule):
             last_token_idx_list: list of length padded_batch with per-user last token positions
             padded_batch: number of slots (typically 32)
             prefill_seq_len: padded sequence length per user
+            slot_map: compact rows only; row i holds request i, whose last token goes to output row slot_map[i]
 
         Returns:
             user_tokens: [1, 1, target_batch or padded_batch, dim_per_device] per device,
-            column-sharded, TILE_LAYOUT. Rows past padded_batch are zero.
+            column-sharded, TILE_LAYOUT. Rows not selected are zero.
         """
         target_batch = padded_batch if target_batch is None else target_batch
         if target_batch < padded_batch:
             raise ValueError(f"target_batch {target_batch} must be >= padded_batch {padded_batch}")
+        out_rows = list(range(padded_batch)) if slot_map is None else [int(s) for s in slot_map]
+        if len(out_rows) > padded_batch or (out_rows and max(out_rows) >= target_batch):
+            raise ValueError(f"slot_map {out_rows} does not fit {padded_batch} rows and target_batch {target_batch}")
 
         fold_len = padded_batch * prefill_seq_len
         sel = torch.zeros(1, 1, target_batch, fold_len, dtype=torch.bfloat16)
-        for slot in range(padded_batch):
-            last = last_token_idx_list[slot]
-            assert 0 <= last < prefill_seq_len, f"slot {slot}: last token index {last} outside [0, {prefill_seq_len})"
-            sel[0, 0, slot, slot * prefill_seq_len + last] = 1.0
+        for row, out_row in enumerate(out_rows):
+            last = last_token_idx_list[row]
+            assert 0 <= last < prefill_seq_len, f"row {row}: last token index {last} outside [0, {prefill_seq_len})"
+            sel[0, 0, out_row, row * prefill_seq_len + last] = 1.0
         sel_tt = ttnn.from_torch(
             sel,
             device=self.mesh_device,

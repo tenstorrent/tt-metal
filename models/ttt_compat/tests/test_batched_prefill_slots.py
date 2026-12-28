@@ -371,6 +371,25 @@ def test_compact_slot_map_capability_and_default_path():
     validate_compact_prefill_model(SimpleNamespace(users_row_sharded=True), SimpleNamespace())
 
 
+@pytest.mark.parametrize(("slot_map", "out_rows"), [(None, [0, 1]), ([20, 21], [20, 21])])
+def test_extract_last_tokens_writes_each_request_to_its_slot_row(monkeypatch, slot_map, out_rows):
+    from models.ttt_compat.tt import model as model_module
+
+    selections = []
+    stub = Mock()
+    stub.from_torch.side_effect = lambda sel, **kwargs: selections.append(sel) or sel
+    monkeypatch.setattr(model_module, "ttnn", stub)
+    transformer = object.__new__(model_module.Transformer)
+    transformer.mesh_device = Mock()
+
+    transformer.extract_last_tokens_batched_prefill(
+        Mock(shape=(2, 1, 128, 64)), [79, 66], 2, 128, target_batch=32, slot_map=slot_map
+    )
+
+    (sel,) = selections
+    assert sel.nonzero().tolist() == [[0, 0, out_rows[0], 79], [0, 0, out_rows[1], 128 + 66]]
+
+
 def test_layer_page_width_is_stable_inside_a_padded_trace_bucket():
     table = torch.arange(16, dtype=torch.int32).reshape(1, 16)
     prepared = [

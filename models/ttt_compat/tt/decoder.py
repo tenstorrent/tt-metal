@@ -324,6 +324,8 @@ class TransformerBlock(LightweightModule):
 
         # Norms take fractured inputs and output replicated across devices
         attn_norm_config = self.args.get_norm_config("attn", mode, self.prefetcher)
+        if mode == Mode.PREFILL and batch_size > 1 and getattr(self.args, "batched_prefill_per_user_kernels", False):
+            attn_norm_config = {**(attn_norm_config or {}), "rows_per_user": x.shape[-2] // batch_size}
         attn_in = self.attention_norm(x, mode, norm_config=attn_norm_config)
 
         # Reshape to [B, 1, S_per_user, H] so attention infers batch_size from shape[0]
@@ -361,6 +363,8 @@ class TransformerBlock(LightweightModule):
             hidden_states = attn_out
 
         ff_norm_config = self.args.get_norm_config("ff", mode, self.prefetcher)
+        if mode == Mode.PREFILL and batch_size > 1 and getattr(self.args, "batched_prefill_per_user_kernels", False):
+            ff_norm_config = {**(ff_norm_config or {}), "rows_per_user": hidden_states.shape[-2] // batch_size}
         hidden_states = self.ff_norm(hidden_states, mode, norm_config=ff_norm_config)
 
         if self.pre_ff_norm is not None:
@@ -386,7 +390,10 @@ class TransformerBlock(LightweightModule):
             hidden_states = ttnn.to_memory_config(hidden_states, memory_config=self.args.get_mlp_act_mem_config(mode))
         # MLP takes replicated inputs and produces fractured outputs
 
-        hidden_states = self.feed_forward.forward(hidden_states, mode)
+        if isinstance(self.feed_forward, MLP):
+            hidden_states = self.feed_forward.forward(hidden_states, mode, batch_size=batch_size)
+        else:
+            hidden_states = self.feed_forward.forward(hidden_states, mode)
 
         activation_dtype = self.args.decoders_optimizations.get_tensor_dtype(
             decoder_id=self.layer_num, tensor=TensorGroup.ACTIVATION
