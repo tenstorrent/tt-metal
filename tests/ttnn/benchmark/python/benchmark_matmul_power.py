@@ -14,6 +14,11 @@ A 32x32 tile product is 16 MVMULs per fidelity phase. All orders do the same 16,
     gray    one of SrcA column, SrcB row face, SrcB half changes per MVMUL (a 3-bit Gray code). 18, of the cheapest kinds
     llk     whatever the LLK of this tree records (a control: on main it must match nested)
 
+Measured on the four chips of a QuietBox 2 (p300c, 125 W a chip), change against nested, mean of the chips:
+
+    LoFi bfp8 x bfp4    hold  -4.6% energy  +3.0% speed     gray  -8.3% energy  +5.5% speed
+    HiFi2 bf16 x bf16   hold  -5.6% energy  +4.7% speed     gray  -9.8% energy  +8.6% speed
+
 Every core multiplies the same random tiles from its L1 over and over (no DRAM, no NoC). The kernel lets the LLK set up
 its matmul, then records another order over the LLK's in the replay buffer, so no LLK file is changed. Two loads:
 
@@ -22,6 +27,8 @@ its matmul, then records another order over the LLK's in the replay buffer, so n
 
 Clock and power are the driver's sensors, sampled after --settle seconds of load. The clock is checked against the cores'
 own cycle counters. The orders take turns within a round, and are compared with the first order in the same round.
+
+To test an LLK change, apply it and compare its order with the ones here: --orders nested,gray,llk.
 
 To measure other work: `with Sensors(chip) as s: ...`, then `s.mean(t0, t1)` for a window of time.time().
 Needs a Blackhole and a tt-kmd with the sensors in /sys/class/tenstorrent. Leave the chip to this script while it runs.
@@ -422,6 +429,11 @@ def main():
     args.start_celsius = read_sensors(sensor_files(sensor))[3] + 3
 
     os.environ["TT_VISIBLE_DEVICES"] = str(args.chip)
+    with open(f"/sys/class/tenstorrent/tenstorrent!{sensor}/tt_card_type") as card:
+        if card.read().startswith("p300"):  # one chip of a two-chip board has no mesh descriptor of its own
+            root = os.path.abspath(os.path.join(os.path.dirname(__file__), *[".."] * 4))
+            path = f"{root}/tt_metal/fabric/mesh_graph_descriptors/p150_mesh_graph_descriptor.textproto"
+            os.environ.setdefault("TT_MESH_GRAPH_DESC_PATH", path)
     import ttnn
 
     device, rows = ttnn.open_device(device_id=0), []
