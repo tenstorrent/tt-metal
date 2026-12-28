@@ -11,6 +11,8 @@ needs no `_ttnn.so` rebuild.
     custom_ops/
         __init__.py              package surface
         README.md                this file
+        balanced_layernorm/      balanced LayerNorm (used by tt/norm.py)
+            op.py, kernels/
         encoder_sdpa/            encoder SDPA (see its own README)
             op.py, config.py, kernels/
         fused_qkv_heads/         fused QKV to Q/K/V head split
