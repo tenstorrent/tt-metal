@@ -33,18 +33,65 @@ _SHAPES_AND_DIM_PAIRS = [
 _BLOCK_FLOATS = (ttnn.bfloat8_b, ttnn.bfloat4_b)
 
 
-def _docstring_quasar_excluded_dtypes():
-    """The dtypes the ttnn.transpose docstring rules out on Quasar, from its sentence "On Quasar, input values can't be
-    ``<DTYPE>``, ``<DTYPE>`` or ``<DTYPE>``.". Fails the test if the sentence isn't there or names an unknown dtype."""
-    doc = " ".join(ttnn.transpose.__doc__.split())
-    match = re.search(r"On Quasar, input values can't be (.+?)\.", doc)
-    if not match:
-        pytest.fail('no "On Quasar, input values can\'t be ..." sentence in the ttnn.transpose docstring')
-    names = re.findall(r"``(\w+)``", match.group(1))
+# The no-op transpose that the Quasar sentence's exception names, as the TILE sentence words it.
+_QUASAR_NO_OP = (
+    "in a transpose that keeps the input's memory configuration and whose ``dim1`` and ``dim2`` name the same "
+    "dimension or two size-1 dimensions before the last two"
+)
+
+
+def _dtype_names(text, what):
+    names = re.findall(r"``(\w+)``", text)
     dtypes = {getattr(ttnn.DataType, name, None) for name in names}
     if not names or not all(isinstance(dtype, ttnn.DataType) for dtype in dtypes):
-        pytest.fail(f"not a list of ttnn.DataType names in the ttnn.transpose Quasar sentence: {match.group(1)!r}")
+        raise ValueError(f"not a list of ttnn.DataType names in the ttnn.transpose Quasar sentence's {what}: {text!r}")
     return dtypes
+
+
+def _read_quasar_dtype_rule():
+    """The ttnn.transpose docstring's sentence "On Quasar, input values can't be ``<DTYPE>``, ``<DTYPE>`` or
+    ``<DTYPE>``, except ``<DTYPE>`` in a transpose that keeps ...": the dtypes it rules out, and the dtypes its no-op
+    exception allows (empty without one). Raises ValueError if the sentence isn't there or names an unknown dtype."""
+    doc = " ".join(ttnn.transpose.__doc__.split())
+    match = re.search(
+        r"On Quasar, input values can't be (.+?)(?:, except (.+?) " + re.escape(_QUASAR_NO_OP) + r")?\.", doc
+    )
+    if not match:
+        raise ValueError('no "On Quasar, input values can\'t be ..." sentence in the ttnn.transpose docstring')
+    excluded = _dtype_names(match.group(1), "excluded dtypes")
+    no_op = _dtype_names(match.group(2), "exception") if match.group(2) else set()
+    if not no_op <= excluded:
+        raise ValueError(f"the exception names dtypes the sentence doesn't rule out: {match.group(2)!r}")
+    return excluded, no_op
+
+
+def _docstring_quasar_excluded_dtypes():
+    """The dtypes the ttnn.transpose docstring rules out on Quasar. Fails the test if its sentence can't be read."""
+    try:
+        return _read_quasar_dtype_rule()[0]
+    except ValueError as error:
+        pytest.fail(str(error))
+
+
+def _docstring_quasar_no_op_params():
+    """One ``pytest.param(dtype, layout)`` per dtype the docstring's Quasar exception allows, in each layout its dtype
+    table lists for that dtype."""
+    try:
+        no_op = _read_quasar_dtype_rule()[1]
+        if not no_op:
+            raise ValueError("the Quasar sentence has no exception")
+        params = docstring_dtype_layout_params(ttnn.transpose)
+        if any(isinstance(p.values[0], UnreadableDocstring) for p in params):
+            return params
+        params = [p for p in params if p.values[0] in no_op]
+        if {p.values[0] for p in params} != no_op:
+            raise ValueError(
+                f"the dtype table doesn't list every dtype of the Quasar exception: {sorted(map(str, no_op))}"
+            )
+        return params
+    except Exception as error:
+        reason = UnreadableDocstring(f"could not read the Quasar exception from the ttnn.transpose docstring: {error}")
+        return [pytest.param(reason, reason, id="docstring-unreadable")]
 
 
 def _one_exponent_input(shape):
@@ -172,6 +219,39 @@ def test_transpose_docstring_supported_inputs(dtype, layout, buffer_type, shape,
                 assert torch.all(padded[..., :, width:] == pad_value)
             else:
                 assert torch.all(padded[..., height:, :] == pad_value)
+
+
+# The no-op transposes the Quasar sentence's exception names: the same dimension (one before the last two, and the
+# last one), and two size-1 dimensions before the last two.
+_NO_OP_CASES = [
+    pytest.param((2, 3, 32, 64), (1, 1), id="same-dim"),
+    pytest.param((2, 3, 32, 64), (3, 3), id="same-last-dim"),
+    pytest.param((1, 1, 32, 64), (0, 1), id="size-1-dims"),
+]
+
+
+@pytest.mark.parametrize("shape, dims", _NO_OP_CASES)
+@pytest.mark.parametrize("buffer_type", docstring_interleaved_buffer_type_params(ttnn.transpose))
+@pytest.mark.parametrize("dtype, layout", _docstring_quasar_no_op_params())
+def test_transpose_docstring_quasar_no_op_exception(dtype, layout, buffer_type, shape, dims, device):
+    """Runs each dtype the docstring's Quasar sentence makes an exception for, in each layout and interleaved buffer
+    type the docstring lists, in the no-op transposes the exception names, with the default ``memory_config`` and with
+    the input's own. The output holds the input's values, dtype, layout and memory configuration, on every
+    architecture, Quasar included."""
+    check_readable(dtype, layout, buffer_type)
+    memory_config = interleaved_memory_config(buffer_type)
+    rank = len(shape)
+    input_tensor = ttnn.from_torch(
+        full_range_input(shape, dtype), dtype=dtype, layout=layout, device=device, memory_config=memory_config
+    )
+    expected = ttnn.to_torch(input_tensor).transpose(*dims)
+    for call_dims in (dims, (dims[1] - rank, dims[0] - rank)):
+        for kwargs in ({}, {"memory_config": memory_config}):
+            output = ttnn.transpose(input_tensor, *call_dims, **kwargs)
+            assert output.dtype == dtype
+            assert output.layout == layout
+            assert output.memory_config() == memory_config
+            assert_exact(expected, ttnn.to_torch(output))
 
 
 # Input shape per pair of dims. The flattened height and the width of the input and of the output are multiples of 64,
