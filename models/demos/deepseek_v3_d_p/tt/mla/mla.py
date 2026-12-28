@@ -47,6 +47,7 @@ from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
     is_tp_deduped_kv_cache,
     striped_cache_to_host,
 )
+from models.demos.deepseek_v3_d_p.utils.kv_folds import IndexerKeyFold
 from models.demos.deepseek_v3_d_p.utils.weight_cache_dump import weight_cache_dump_mode
 
 # Axis 0 is N/S (mesh rows), axis 1 is E/W (mesh cols) -- the same convention high_bw_all_gather uses.
@@ -246,6 +247,7 @@ class ttMLA:
         ssmax: bool = False,
         owns_kv: bool = True,
         kv_a_proj_dtype: ttnn.DataType = ttnn.bfloat8_b,
+        key_fold: IndexerKeyFold | None = None,
     ) -> bool:
         """Check that the dense MLA weight cache files exist, plus the indexer tensorbins when sparse.
 
@@ -257,7 +259,8 @@ class ttMLA:
         only the indexer's key side (a layer built with ``indexer_key_only``). ``direct_q`` (config.q_lora_rank is
         None) requires ``q_proj`` in place of the q_lora weights, ``ssmax`` (config.ssmax_scaling) the SSMax
         weight, and ``owns_kv`` False (``owns_kv``) no KV branch. ``kv_a_proj_dtype`` (``kv_a_proj_dtype``) pins
-        kv_a_proj_with_mqa's file to the dtype it loads at, so a file at the other dtype does not count."""
+        kv_a_proj_with_mqa's file to the dtype it loads at, so a file at the other dtype does not count.
+        ``key_fold`` (kv_folds.py) names the files of the indexer weights it changes."""
         from models.demos.deepseek_v3_d_p.utils.fast_cache_checker import pattern_exists
 
         kv_suffixes = ttMLA.kv_weight_suffixes(kv_a_proj_dtype)
@@ -273,7 +276,7 @@ class ttMLA:
                 logger.debug(f"TTNN cache missing: {cache_name_prefix}.{name}{suffix}")
                 return False
         if has_indexer and not TtIndexer.check_cache_complete(
-            cache_path, cache_name_prefix, key_only=indexer_key_only, direct_q=direct_q, ssmax=ssmax
+            cache_path, cache_name_prefix, key_only=indexer_key_only, direct_q=direct_q, ssmax=ssmax, fold=key_fold
         ):
             return False
         return True

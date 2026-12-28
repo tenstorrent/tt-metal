@@ -27,6 +27,7 @@ from models.demos.deepseek_v3_d_p.tt.mtp_prefill.mtp_config import MTPConfig
 from models.demos.deepseek_v3_d_p.tt.mtp_prefill.utils import eh_proj_to_tt_layout
 from models.demos.deepseek_v3_d_p.tt.tt_distributed_rms_norm import TtDistributedRmsNorm
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_block import TopologyArg, TtPrefillBlock
+from models.demos.deepseek_v3_d_p.utils.kv_folds import IndexerKeyFold
 from models.demos.deepseek_v3_d_p.utils.weight_cache_dump import weight_cache_dump_mode
 
 
@@ -361,10 +362,11 @@ class TtMTPModule(LightweightModule):
         model_cfg: type | None = None,
         kv_only: bool = False,
         owns_indexer: bool = True,
+        hf_config=None,
     ) -> bool:
         """Whether the module's cache is present: fused MTP + block + shared_head.norm, or with ``kv_only`` what a
         KV-only build loads (fused MTP, attn_norm, the MLA KV branch). When the layer ``owns_indexer``, also its
-        indexer: every file, or the key side only for ``kv_only``."""
+        indexer: every file, or the key side only for ``kv_only``, named by the key fold of ``hf_config`` if any."""
         if not TtFusedMTP.check_cache_complete(cache_path, cache_name_prefix):
             return False
         if kv_only:
@@ -380,7 +382,10 @@ class TtMTPModule(LightweightModule):
         if not block_ok:
             return False
         return not owns_indexer or TtIndexer.check_cache_complete(
-            cache_path, f"layer_{layer_idx}.mla", key_only=kv_only
+            cache_path,
+            f"layer_{layer_idx}.mla",
+            key_only=kv_only,
+            fold=IndexerKeyFold.of_layer(hf_config, layer_idx),
         )
 
     def forward(self, embed: ttnn.Tensor, hidden: ttnn.Tensor, rope_tensors: dict, kvpe_cache, **fwd_kwargs):

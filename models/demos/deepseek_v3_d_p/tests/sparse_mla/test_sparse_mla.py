@@ -12,6 +12,7 @@ path separate while reusing the same TT execution helper and the production mesh
 / fabric axes from the dense MLA tests.
 """
 
+import copy
 from functools import partial
 
 import pytest
@@ -38,6 +39,7 @@ from models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_reference import (
     run_cpu_reference_chunked,
     run_cpu_reference_ragged,
 )
+from models.demos.deepseek_v3_d_p.tests.sparse_mla.synthetic_folds import save_synthetic_folds
 from models.demos.deepseek_v3_d_p.tests.test_mla import run_mla_inference
 from models.demos.deepseek_v3_d_p.tt.mla import mla as mla_module
 from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
@@ -51,6 +53,7 @@ from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
     init_mla_kv_cache,
     striped_cache_to_host,
 )
+from models.demos.deepseek_v3_d_p.utils.kv_folds import FOLDED_KEY_LIMIT, IndexerKeyFold
 from models.demos.deepseek_v3_d_p.utils.test_utils import WH_WORKER_L1_SIZE
 from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 
@@ -60,6 +63,8 @@ SPARSE_KVPE_PCC = 0.99
 # quantization noise. Measured ~0.99991 on 2x4 BH (chunked + rotated), tracking the
 # bf16 KVPE cache; 0.999 keeps ample bf8 headroom while still catching a real write regression.
 SPARSE_INDEX_PCC = 0.999
+# A small error can move a whole step.
+SPARSE_FOLDED_INDEX_PCC = 0.99
 # glm_5_3: GLM's DSA MLA with a multi-layer index-cache slab.
 # kimi_k3_1: K3's gated NoPE MLA (96 heads) + a NoPE lightning indexer; its main KVPE cache is scaled FP8.
 SPARSE_VARIANTS = ["glm_5_3", "kimi_k3_1"]
@@ -494,8 +499,10 @@ def run_sparse_mla_chunked_case(
     sp_axis=0,
     index_dtype: IndexerCacheDtype = IndexerCacheDtype.BFP8,
     compare_index_precision: bool = False,
+    folds_path=None,
 ):
-    """Sparse chunked prefill on nonzero user slot: compare ttMLA against MLACPU sparse chunked truth."""
+    """Sparse chunked prefill on nonzero user slot: compare ttMLA against MLACPU sparse chunked truth. ``folds_path``:
+    fold the index keys with synthetic folds written there."""
     # Anchor mesh (TP>=2) and seq/SP validity are guaranteed by _sparse_cases (no runtime skips).
     #
     # CACHE-QUANTIZATION NOTE: the canonical CPU reference keeps KVPE in BF16. The BF16 device case
@@ -513,6 +520,10 @@ def run_sparse_mla_chunked_case(
         variant, config, seed=seed, layer=ds_layer, checkpoint_path=ds_checkpoint, repo=ds_repo
     )
     config.max_seq_len = seq_len
+    mla_config = copy.copy(config)
+    if folds_path:
+        save_synthetic_folds(folds_path, weights["indexer.k_norm_bias.weight"], layer=0)
+        mla_config.index_key_folds = folds_path
 
     mesh_shape = list(mesh_device.shape)
     tp_axis = 1 - sp_axis
@@ -536,7 +547,7 @@ def run_sparse_mla_chunked_case(
     )
     logger.debug(f"[{variant.name}] sparse MLA chunked: constructing TT module and indexed RoPE tensors")
     mla_tt = ttMLA(
-        config,
+        mla_config,
         weights,
         mesh_device,
         layer_idx=0,
@@ -637,6 +648,12 @@ def run_sparse_mla_chunked_case(
     idx_nat = _collect_index_cache_natural(
         tt_index_kv_cache, mesh_device, config, chunk, cache_batch_idx=index_cache_batch_idx, sp_axis=sp_axis
     )
+    if folds_path:
+        stored = _cache_natural(tt_index_kv_cache, mesh_device, chunk, index_cache_batch_idx, sp_axis)[:seq_len].float()
+        assert (stored[:, -1] == 1).all() and stored.abs().max() <= FOLDED_KEY_LIMIT
+        expected = IndexerKeyFold.load(folds_path, 0).stored_keys(ref.index[0, :seq_len])
+        _, idx_pcc = assert_with_pcc(expected, stored, SPARSE_FOLDED_INDEX_PCC)
+        logger.info(f"[{variant.name}] Chunked folded indexer cache PCC: {idx_pcc}")
     # Keep the full-cache BFP8 regression check against BF16 keys on every mesh.
     if index_dtype is IndexerCacheDtype.BFP8:
         _, idx_pcc = assert_with_pcc(ref.index[0, :seq_len], idx_nat[:seq_len], SPARSE_INDEX_PCC)
@@ -1391,6 +1408,15 @@ def _chunked_cases():
                 marks=case.marks,
                 id=f"kv_scaled_fp8-{chunk_id}-{case.id}",
             )
+            if variant == "glm_5_3":  # only GLM folds index keys
+                yield pytest.param(
+                    *args,
+                    MlaKvCacheFormat.SCALED_FP8,
+                    IndexerCacheDtype.BFP4,
+                    False,
+                    marks=case.marks,
+                    id=f"kv_scaled_fp8-{chunk_id}-{case.id}-index_bfp4_folded",
+                )
 
 
 @pytest.mark.parametrize(
@@ -1414,7 +1440,10 @@ def test_sparse_mla_chunked(
     ds_checkpoint,
     ds_repo,
     ds_input,
+    tmp_path,
 ):
+    # The precision cases score plain BFP4.
+    folded = index_dtype is IndexerCacheDtype.BFP4 and not compare_index_precision
     run_sparse_mla_chunked_case(
         variant,
         config_only,
@@ -1428,6 +1457,7 @@ def test_sparse_mla_chunked(
         ds_input,
         index_dtype=index_dtype,
         compare_index_precision=compare_index_precision,
+        folds_path=tmp_path / "folds.safetensors" if folded else None,
     )
 
 

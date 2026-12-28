@@ -28,6 +28,7 @@ from models.demos.deepseek_v3_d_p.tt.mla.mla_config import get_indexer_key_chunk
 from models.demos.deepseek_v3_d_p.tt.mla.rope import has_ssmax, interleaved_perm_matrix, ssmax_weight_host
 from models.demos.deepseek_v3_d_p.tt.mla.utils import l1_if_fits
 from models.demos.deepseek_v3_d_p.utils.fast_cache_checker import FastCacheChecker
+from models.demos.deepseek_v3_d_p.utils.kv_folds import FOLDED_KEY_LIMIT, IndexerKeyFold, spreading_matrix
 from models.demos.deepseek_v3_d_p.utils.weight_cache_dump import weight_cache_dump_mode
 
 # DSA indexer weight names are owned by TtIndexer.WEIGHT_NAMES (single source of truth). A
@@ -210,22 +211,36 @@ class TtIndexerBase:
 
     @classmethod
     def cache_globs(
-        cls, cache_name_prefix: str, key_only: bool = False, *, direct_q: bool = False, ssmax: bool = False
+        cls,
+        cache_name_prefix: str,
+        key_only: bool = False,
+        *,
+        direct_q: bool = False,
+        ssmax: bool = False,
+        fold: IndexerKeyFold | None = None,
     ) -> tuple[str, ...]:
         """One glob per indexer tensorbin under cache_name_prefix (e.g. 'layer_0.mla'), AT ITS EXPECTED DTYPE.
         The glob pins ``_dtype_{name}_`` (WEIGHT_DTYPES) because as_tensor encodes dtype in the filename: a
         dtype-blind glob would accept a stale bf16-only cache for a now-bf8 weight, report complete, and let
         cache-only construction load the empty placeholder as garbage. Indexer files are `{prefix}.indexer_{short}`
         — a disjoint prefix space from the dense MLA names, so dense and indexer checks never alias. ``direct_q`` and
-        ``ssmax`` are the model's (ttMLA.check_cache_complete's flags of the same names); see ``_cache_files``."""
+        ``ssmax`` are the model's (ttMLA.check_cache_complete's flags of the same names); see ``_cache_files``.
+        ``fold``: the layer's key fold, which names the files of the weights it changes."""
         return tuple(
-            f"{cache_name_prefix}.indexer_{short}_dtype_{dtype.name}_*.tensorbin"
+            f"{cache_name_prefix}.indexer_{fold.cache_stem(short) if fold else short}_dtype_{dtype.name}_*.tensorbin"
             for short, dtype in cls._cache_files(key_only=key_only, direct_q=direct_q, ssmax=ssmax).items()
         )
 
     @classmethod
     def check_cache_complete(
-        cls, cache_path, cache_name_prefix: str, key_only: bool = False, *, direct_q: bool = False, ssmax: bool = False
+        cls,
+        cache_path,
+        cache_name_prefix: str,
+        key_only: bool = False,
+        *,
+        direct_q: bool = False,
+        ssmax: bool = False,
+        fold: IndexerKeyFold | None = None,
     ) -> bool:
         """True iff every indexer tensorbin of ``cache_globs`` exists. Lists the directory once with its own
         FastCacheChecker (no `init_checker`/global-state dependency) because this also runs at ttMLA
@@ -234,7 +249,7 @@ class TtIndexerBase:
         if cache_path is None or not Path(cache_path).is_dir():
             return False
         checker = FastCacheChecker(Path(cache_path))
-        for pattern in cls.cache_globs(cache_name_prefix, key_only=key_only, direct_q=direct_q, ssmax=ssmax):
+        for pattern in cls.cache_globs(cache_name_prefix, key_only=key_only, direct_q=direct_q, ssmax=ssmax, fold=fold):
             if not checker.pattern_exists(pattern, "Indexer"):
                 logger.debug(f"TTNN indexer cache missing: {pattern}")
                 return False
@@ -282,8 +297,11 @@ class TtIndexerBase:
         ssmax = has_ssmax(config)
         q_input_width = hidden_size if direct_q else q_lora_rank
 
+        fold = IndexerKeyFold.of_layer(config, layer_idx)
+
         def _cache_name(short):
-            return str(cache_path / f"layer_{layer_idx}.mla.indexer_{short}") if cache_path else None
+            stem = fold.cache_stem(short) if fold else short
+            return str(cache_path / f"layer_{layer_idx}.mla.indexer_{stem}") if cache_path else None
 
         # A device load with no host weights must be backed by a complete tensorbin set, else
         # `as_tensor` converts the empty placeholders into garbage indexer weights. Mirror dense MLA's
@@ -294,7 +312,7 @@ class TtIndexerBase:
             not idx_host
             and device is not None
             and not cls.check_cache_complete(
-                cache_path, f"layer_{layer_idx}.mla", key_only=key_only, direct_q=direct_q, ssmax=ssmax
+                cache_path, f"layer_{layer_idx}.mla", key_only=key_only, direct_q=direct_q, ssmax=ssmax, fold=fold
             )
         ):
             logger.warning(
@@ -303,6 +321,8 @@ class TtIndexerBase:
                 f"Build the indexer cache or pass the indexer weights."
             )
 
+        if idx_host and fold:
+            idx_host = fold.fold_weights(idx_host)
         if idx_host:
             # A key-only load needs only the key side, so host weights may omit the query side.
             wq_b = idx_host.get("indexer.wq_b") if key_only else idx_host["indexer.wq_b"]
@@ -608,17 +628,15 @@ class TtIndexerBase:
         # and score indexer keys in the orthonormal Hadamard basis, so prefill applies the same transform to both
         # Q and K -- scores are unchanged (H cancels in q.k) and the persistent index cache stays byte-compatible
         # with decode after migration. Kimi-K3.1's decode and reference rotate neither: natural basis, no H.
-        self._index_hadamard = None
-        if index_keys_hadamard_rotated(config):
-            hadamard = normalized_hadamard_matrix(self.index_args.index_head_dim).reshape(
-                1, 1, self.index_args.index_head_dim, self.index_args.index_head_dim
-            )
-            self._index_hadamard = ttnn.from_torch(
-                hadamard,
-                device=self.mesh_device,
-                layout=ttnn.TILE_LAYOUT,
-                dtype=ttnn.bfloat16,
-                mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh_device),
+        self._key_rotation = self._query_rotation = None
+        fold = IndexerKeyFold.of_layer(config, layer_idx)
+        self._key_limit = FOLDED_KEY_LIMIT if fold else None
+        if fold:  # the matrices act on column vectors
+            self._key_rotation = self._upload_rotation(fold.key_matrix.T)
+            self._query_rotation = self._upload_rotation(spreading_matrix().T)
+        elif index_keys_hadamard_rotated(config):
+            self._key_rotation = self._query_rotation = self._upload_rotation(
+                normalized_hadamard_matrix(self.index_args.index_head_dim)
             )
         else:
             # Unrotated keys are validated for the NoPE indexer only (Kimi-K3.1), whose query needs no
@@ -627,13 +645,13 @@ class TtIndexerBase:
         # The query leaves wq_b final (emitted BFP8, no per-call matmul in score()) unless a Hadamard follows
         # the rope. NoPE: wq_b -> per-head split -> Hadamard has nothing nonlinear between, so fold the Hadamard
         # into wq_b once here.
-        self._q_hadamard_per_call = self._index_hadamard is not None and self._index_rope_dim != 0
-        if self._index_hadamard is not None and self._index_rope_dim == 0 and self._idx_wq_b is not None:
+        self._q_hadamard_per_call = self._query_rotation is not None and self._index_rope_dim != 0
+        if self._query_rotation is not None and self._index_rope_dim == 0 and self._idx_wq_b is not None:
             self._idx_wq_b = self._fold_q_hadamard(self._idx_wq_b)
         # Latent Q uses the fused projection. Direct Q reduces over TP first and uses the
         # same Q cores for SSMax. On its NoPE layers only the keys still need the rotation.
         rope = self._index_rope_dim != 0
-        rotated = self._index_hadamard is not None
+        rotated = self._key_rotation is not None
         self._use_fused_stem = (
             self._is_blackhole
             and self.tp_factor > 1
@@ -659,7 +677,9 @@ class TtIndexerBase:
                 sp_axis=sp_axis,
                 tp_axis=tp_axis,
                 epsilon=self._index_k_norm_eps,
-                rotation=self._index_hadamard,
+                rotation=self._key_rotation,
+                query_rotation=self._query_rotation if fold else None,
+                key_limit=self._key_limit,
                 num_links=ccl_num_links,
             )
 
@@ -669,6 +689,16 @@ class TtIndexerBase:
                     ("indexer_q_layernorm", self.active_seq_len_local, width, tp_axis, ccl_num_links),
                     lambda: self._build_q_norm_resources(width),
                 )
+
+    def _upload_rotation(self, matrix: torch.Tensor) -> ttnn.Tensor:
+        """A rotation of index keys or queries on every chip."""
+        return ttnn.from_torch(
+            matrix.float().reshape(1, 1, *matrix.shape).to(torch.bfloat16),
+            device=self.mesh_device,
+            layout=ttnn.TILE_LAYOUT,
+            dtype=ttnn.bfloat16,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh_device),
+        )
 
     def _build_q_norm_resources(self, width):
         """Keep two sets of stats and semaphores across trace replays to absorb TP skew."""
@@ -790,7 +820,7 @@ class TtIndexerBase:
         h, d = self.index_args.index_n_heads, self.index_args.index_head_dim
         w = ttnn.reshape(ttnn.typecast(wq_b, ttnn.bfloat16), (1, k, h, d))
         folded = ttnn.matmul(
-            w, self._index_hadamard, dtype=ttnn.bfloat16, compute_kernel_config=self.hifi4_fp32_compute_kernel_config
+            w, self._query_rotation, dtype=ttnn.bfloat16, compute_kernel_config=self.hifi4_fp32_compute_kernel_config
         )
         ttnn.deallocate(w)
         result = ttnn.typecast(ttnn.reshape(folded, tuple(wq_b.shape)), wq_b.dtype)
@@ -1057,7 +1087,7 @@ class TtIndexerBase:
                 **({"program_config": wk_cfg["program_config"]} if wk_cfg is not None else {}),
             )  # [1, 1, S/sp, D_idx]
         # With no rope or Hadamard after it, the norm writes the cache dtype itself (no typecast op).
-        norm_dtype = index_kbuf.dtype if self._index_rope_dim == 0 and self._index_hadamard is None else None
+        norm_dtype = index_kbuf.dtype if self._index_rope_dim == 0 and self._key_rotation is None else None
         k = ttnn.layer_norm(
             k,
             weight=self._idx_knorm_w,
@@ -1079,12 +1109,13 @@ class TtIndexerBase:
         cache_layer_idx = self._cache_slot(cache_layer_idx)
         k = self._bc_rope_pe(k, rope_tensors, start_pos, metadata=metadata)  # [1, 1, S/sp, D_idx] bf16
         # Into the cache's basis (index_keys_hadamard_rotated) and dtype.
-        if self._index_hadamard is not None:
+        if self._key_rotation is not None:
             k_hadamard_cfg = self._resolve_mm_cfg("indexer.k_hadamard", seq_len)
             k_cache = ttnn.matmul(
                 k,
-                self._index_hadamard,
-                dtype=index_kbuf.dtype,
+                self._key_rotation,
+                # The cache write encodes limited keys.
+                dtype=index_kbuf.dtype if self._key_limit is None else ttnn.bfloat16,
                 memory_config=k_mem,
                 compute_kernel_config=self.default_compute_kernel_config,
                 **({"program_config": k_hadamard_cfg["program_config"]} if k_hadamard_cfg is not None else {}),
@@ -1116,6 +1147,7 @@ class TtIndexerBase:
                 cluster_axis=self.sp_axis,
                 valid_global=metadata[2],  # actual_end tensor: real-token clamp, same as the dense path
                 tp_axis=self.tp_shard_kv_axis,  # KV dedup: write only this chip's 1/tp window
+                key_limit=self._key_limit,
             )
         else:
             ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
@@ -1128,6 +1160,7 @@ class TtIndexerBase:
                 cluster_axis=self.sp_axis,
                 valid_global=actual_end,
                 tp_axis=self.tp_shard_kv_axis,  # KV dedup: write only this chip's 1/tp window
+                key_limit=self._key_limit,
             )
         ttnn.deallocate(k)
 
@@ -1213,7 +1246,7 @@ class TtIndexerBase:
             q_hadamard_cfg = self._resolve_mm_cfg("indexer.q_hadamard", sq_local)
             q_h = ttnn.matmul(
                 q_dev,
-                self._index_hadamard,
+                self._query_rotation,
                 dtype=ttnn.bfloat8_b,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,  # ring_indexer_score_dsa writes its logits where q is
                 compute_kernel_config=self.default_compute_kernel_config,

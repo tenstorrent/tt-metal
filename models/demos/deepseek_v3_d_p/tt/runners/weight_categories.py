@@ -67,6 +67,7 @@ def _mla_cache_complete(cache_path: Path, prefix: str, layer_idx: int, model_cfg
     from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
     from models.demos.deepseek_v3_d_p.tt.mla.indexer import TtIndexer, indexer_layer_is_reused, resolve_has_indexer
     from models.demos.deepseek_v3_d_p.utils.fast_cache_checker import pattern_exists
+    from models.demos.deepseek_v3_d_p.utils.kv_folds import IndexerKeyFold
 
     # Sparse (DSA) attention is a property of the model; a `shared` layer is still sparse (it replicates wkv_b1) but
     # owns no indexer weights, so only the indexer files depend on the layer's own type.
@@ -79,7 +80,9 @@ def _mla_cache_complete(cache_path: Path, prefix: str, layer_idx: int, model_cfg
             stems.insert(0, f"{prefix}.mla_repl.{name}")
         if not any(pattern_exists(f"{stem}*.tensorbin", "MLA") for stem in stems):
             return False
-    return not owns_indexer or TtIndexer.check_cache_complete(cache_path, f"{prefix}.mla")
+    return not owns_indexer or TtIndexer.check_cache_complete(
+        cache_path, f"{prefix}.mla", fold=IndexerKeyFold.of_layer(hf_config, layer_idx)
+    )
 
 
 def missing_trunk_categories(
