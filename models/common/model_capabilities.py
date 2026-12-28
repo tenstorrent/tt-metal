@@ -1,8 +1,13 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-__all__ = ("ModelCapabilitiesMixin",)
+__all__ = (
+    "ModelCapabilitiesError",
+    "ModelCapabilitiesMixin",
+    "ModelCapabilitiesWarning",
+)
 
+import warnings
 from collections.abc import Callable, Mapping, Sequence
 from typing import Literal, TypedDict
 
@@ -13,6 +18,21 @@ from typing import Literal, TypedDict
 # the TT vLLM worker (tenstorrent/vllm#315).
 # See also: https://github.com/tenstorrent/vllm/issues/315
 FALLBACK_MAX_TOKENS_ALL_USERS = 131_072
+
+
+class ModelCapabilitiesError(ValueError):
+    """A model declares incompatible capabilities."""
+
+    def __init__(self, model_name: str, reason: str) -> None:
+        super().__init__(model_name, reason)
+
+    def __str__(self) -> str:
+        model_name, reason = self.args
+        return f"`{model_name}`, unsupported capability: {reason}"
+
+
+class ModelCapabilitiesWarning(UserWarning):
+    """A model declares potentially unsupported capabilities."""
 
 
 class ModelCapabilities(TypedDict, total=False):
@@ -48,6 +68,7 @@ class ModelCapabilities(TypedDict, total=False):
     #: Sample tokens directly from device logits.
     supports_sample_on_device: bool
     #: Largest exact stochastic top_k on device. Zero routes stochastic rows to the host.
+    #: With device grammar enabled, limits above 32 trigger a warning.
     max_device_top_k: int
     #: Sample unfiltered rows across the full vocabulary on supported meshes.
     #: Requires device sampling and max_device_top_k. Seeds, logprobs and filtered
@@ -123,17 +144,66 @@ class ModelCapabilitiesMixin:
     When implementing a generator, subclass this mixin and define the capabilities of
     the model. ``ModelCapabilities`` declares all the capability keys and value types.
     Only the capabilities declared in the generator will be available - no defaults.
+
+    TODO: Migrate generators that still declare ``model_capabilities`` without
+          inheriting this mixin.
+
     Example:
 
     >>> class Gemma4Generator(ModelCapabilitiesMixin):
     ...     model_capabilities = {
-    ...         "supports_device_grammar": True,
+    ...         "max_device_top_k": 32,
     ...         "supports_sample_on_device": True}
     >>> Gemma4Generator.model_capabilities
-    {"supports_device_grammar": True, "supports_sample_on_device": True}
+    {"max_device_top_k": 32, "supports_sample_on_device": True}
+
+    >>> class Qwen3_8Generator(ModelCapabilitiesMixin):
+    ...     model_capabilities = {"supports_device_grammar": True}
+    ModelCapabilitiesError                    Traceback (most recent call last)
+    ...
+    ModelCapabilitiesError: `Qwen3_8Generator`, unsupported capability:
+    `supports_device_grammar=True` requires `supports_sample_on_device=True`.
     """
 
     model_capabilities: ModelCapabilities
+
+    def __init_subclass__(cls, **kwargs) -> None:
+        """Validate capability combinations and support.
+
+        NOTE: Currently, ``vllm-tt-plugin`` declares capability constraints;
+              however, model-specific and common rules should naturally go here.
+        TODO: This hook currently checks only device-grammar constraints.
+              Extend it to cover other capability combinations.
+        """
+        super().__init_subclass__(**kwargs)
+
+        caps = getattr(cls, "model_capabilities", {})
+        if not caps:
+            return
+
+        # region Device-grammar capability constraints
+        supports_device_grammar = caps.get("supports_device_grammar")
+        supports_sample_on_device = caps.get("supports_sample_on_device")
+
+        if supports_device_grammar and not supports_sample_on_device:
+            raise ModelCapabilitiesError(
+                cls.__name__,
+                "`supports_device_grammar=True` requires `supports_sample_on_device=True`.",
+            )
+
+        max_device_top_k = caps.get("max_device_top_k")
+
+        if supports_device_grammar and max_device_top_k is not None and max_device_top_k > 32:
+            warnings.warn(
+                (
+                    f"`{cls.__name__}` declares `supports_device_grammar=True` with "
+                    f"`max_device_top_k={max_device_top_k}`. Verify that the device sampler "
+                    "honors `top_k` above 32 without clamping or rejecting requests."
+                ),
+                category=ModelCapabilitiesWarning,
+                stacklevel=2,
+            )
+        # endregion
 
     @classmethod
     def get_max_tokens_all_users(cls, **kwargs) -> int:
