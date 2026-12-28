@@ -199,6 +199,9 @@ def _params(cases):
     return out
 
 
+pytestmark = pytest.mark.usefixtures("moe_block_mesh_reset")
+
+
 def _parametrize(cases):
     return pytest.mark.parametrize(
         "case, mesh_device, device_params", _params(cases), indirect=["mesh_device", "device_params"]
