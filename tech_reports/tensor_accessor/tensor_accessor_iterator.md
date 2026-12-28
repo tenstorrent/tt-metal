@@ -178,12 +178,14 @@ Since `TensorAccessor` abstracts away the tensor specification, we essentially n
 We can create a very simple generic kernel that works on any kind of input with the help of `TA.pages(...)`.
 
 - On the [host side](https://github.com/tenstorrent/tt-metal/blob/f0b96983b1fd5817290c2a5babc1c14f4c60f330/ttnn/cpp/ttnn/operations/data_movement/sharded/reshard/device/nd_reshard_program_factory.cpp#L13), we simply split all pages that need to be copied evenly between cores (core 0: [0 : n_pages / n_cores], core 1: [n_pages / n_cores : n_pages / n_cores*2], ... core n: [n_pages / n_cores * (n_cores - 1) : n_pages]).
-- On the [device side](https://github.com/tenstorrent/tt-metal/blob/f0b96983b1fd5817290c2a5babc1c14f4c60f330/ttnn/cpp/ttnn/operations/data_movement/sharded/reshard/device/kernels/nd_reshard_copy_pages_reader.cpp#L9), we create a Pages Iterator over a given range of pages for a given core.
+- On the [device side](https://github.com/tenstorrent/tt-metal/blob/f0b96983b1fd5817290c2a5babc1c14f4c60f330/ttnn/cpp/ttnn/operations/data_movement/sharded/reshard/device/kernels/nd_reshard_copy_pages_reader.cpp#L9), each core copies its assigned range of pages. The snippets below show a Pages Iterator over that range.
   - The reader reads pages from the input tensor and pushes them into a CB
   - The writer pops pages from the CB and writes them to the output tensor
 
 <details>
 <summary>Kernels code:</summary>
+
+> **Note:** The snippets below illustrate an earlier implementation and use the pre-Metal 2.0 dataflow API. Current main uses the Metal 2.0 API (`get_arg(args::...)`, `TensorAccessor(tensor::input)`, `DataflowBuffer`, `noc.async_read(...)`/`noc.async_write(...)`); see the current [reader](../../ttnn/cpp/ttnn/operations/data_movement/sharded/reshard/device/kernels/nd_reshard_copy_pages_reader.cpp) and [writer](../../ttnn/cpp/ttnn/operations/data_movement/sharded/reshard/device/kernels/nd_reshard_copy_pages_writer.cpp).
 
 **Reader**
 ```C++
