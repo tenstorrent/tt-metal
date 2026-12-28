@@ -253,6 +253,7 @@ class ErgoMoE:
             num_links=ccl_manager.num_links,
             topology=ccl_manager.topology,
             subdevice_id=dispatch_sub_device,
+            num_workers_per_sender=grid.x // ccl_manager.num_links - 1,
         )
         global_idx = ttnn.from_torch(
             ExpertMapping.create_global_expert_idx_table(

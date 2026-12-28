@@ -24,7 +24,7 @@ from models.demos.deepseek_v3_d_p.reference.kimi_k2_7_config import KimiK27Confi
 from models.demos.deepseek_v3_d_p.reference.minimax_m2_7_config import MiniMaxM27Config
 from models.demos.deepseek_v3_d_p.reference.mistral_small_4_config import MistralSmall4Config
 from models.demos.deepseek_v3_d_p.reference.tt.moe.dispatch import TorchDispatchModule
-from models.demos.deepseek_v3_d_p.tests.pcc.mesh_configs import ALL_MESH_CONFIGS
+from models.demos.deepseek_v3_d_p.tests.pcc.mesh_configs import ALL_MESH_CONFIGS, fabric_to_device_params
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import (
     ExpertMapping,
     compute_constants,
@@ -114,6 +114,7 @@ def run_dispatch(
     verbose,
     run_pcc_check,
     sp_axis=0,
+    num_workers_per_sender=2,
 ):
     """Run the TTNN dispatch op in isolation against the torch reference. Shared body for the
     per-model test entrypoints below — they differ only on the (emb_dim, num_routed_experts,
@@ -289,6 +290,7 @@ def run_dispatch(
         num_links=num_links,
         topology=topology,
         fp8_output=fp8_output,
+        num_workers_per_sender=num_workers_per_sender,
     )
 
     # Compute gate outputs (offsets and token counts) before dispatch
@@ -616,4 +618,40 @@ def test_ttnn_dispatch(
         verbose,
         run_pcc_check,
         sp_axis=sp_axis,
+    )
+
+
+@pytest.mark.parametrize("num_workers_per_sender", [2, 4])
+@pytest.mark.parametrize(
+    "mesh_device, device_params",
+    [
+        pytest.param(
+            (4, 8),
+            fabric_to_device_params(ttnn.FabricConfig.FABRIC_1D),
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 8), topology="mesh-4x8"),
+            id="fabric1d-4x8",
+        )
+    ],
+    indirect=True,
+)
+def test_ttnn_dispatch_workers_per_sender(mesh_device, device_params, num_workers_per_sender):
+    """Every worker count fills the same buffer; past two workers each gets a shallower ring in the sender's L1."""
+    run_dispatch(
+        mesh_device,
+        "gptoss_120b",
+        seq_len_per_chip=256,
+        emb_dim=GptOss120BConfig.EMB_SIZE,
+        num_routed_experts=GptOss120BConfig.NUM_ROUTED_EXPERTS,
+        num_experts_per_tok=GptOss120BConfig.NUM_EXPERTS_PER_TOKEN,
+        dispatch_buffer_capacity_factor=2,
+        num_links=2,
+        topology=per_axis_topology(device_params["fabric_config"])[0],
+        use_predictable_data=False,
+        input_layout=ttnn.TILE_LAYOUT,
+        input_dtype=ttnn.bfloat16,
+        output_dtype=ttnn.bfloat16,
+        fp8_scaled_input=False,
+        verbose=False,
+        run_pcc_check=True,
+        num_workers_per_sender=num_workers_per_sender,
     )
