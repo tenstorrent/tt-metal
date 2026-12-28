@@ -44,6 +44,12 @@ Decode of a final grid below the full one (`decode=`): `auto` tries the VAE at t
 and falls back to "dct_up" (noise-free DCT zero-pad of the latents to the full grid, decode at full size) when
 that raises; `native` and `dct_up` force one; `none` skips both decodes.
 
+The step cache (`__call__`'s `step_cache`, see `step_cache_minimax_h3`) is the base `_denoise`'s: every stage's
+call builds its own cache and releases it at its end, so a stage's first forward always computes and its later
+forwards may skip blocks 1.. (the full-grid stage's are the costly ones). `windows_fixed` keeps one attention
+window over a full-grid stage, so the block-0 change the cache decides on is not moved by the window changing.
+Each stage's record reports what its cache did.
+
 Every output carries `c2s`, a report with per-forward wall times and one record per `_denoise` call.
 
 What each base trap needed:
@@ -71,6 +77,7 @@ from PIL import ImageOps
 import ttnn
 
 from ...models.transformers.minimax_h3.length_classes import length_class
+from ...models.transformers.minimax_h3.step_cache_minimax_h3 import fix_stage_windows
 from ...utils import dram_probe
 from ..events import DenoiseStep, null_callback
 from .c2s_channel_handover import make_coupled_expand_clean
@@ -205,6 +212,8 @@ class _StageRecord:
     attention: list[dict] = field(default_factory=list)
     # The VSA token grid this call ran with (a pipeline built with `vsa_config`), None = dense ring attention.
     vsa_grid: tuple[int, int, int] | None = None
+    # What this call's step cache did (`H3StepCache.report`), None when the call ran without one.
+    step_cache: dict | None = None
 
 
 class _C2SContext:
@@ -248,7 +257,8 @@ class _C2SContext:
         # Attention windows: one `(wt, wh, ww)` or None per forward of the request, or None = no window at all
         # (always None in mode off). `sparse_layout` is the mask layout of the `_denoise` call that is running.
         self.windows: list | None = None
-        self.requested_windows: list | None = None  # before `max_masks` rounded them
+        self.requested_windows: list | None = None  # before `max_masks` rounded them or `windows_fixed` fixed them
+        self.windows_fixed: list = []  # `windows_fixed`: per full-grid stage its index and the window chosen
         self.sparse_layout: C2SSparseLayout | None = None
         self.mask_cache_start: dict | None = None
         self.states: list = []  # `dump_states`: see MiniMaxH3C2SOutput.states
@@ -545,6 +555,15 @@ class MiniMaxH3C2SMixin:
                 tokens = (ctx.num_latent_frames, stage.grid[0] // patch_h, stage.grid[1] // patch_w)
                 span = slice(stage.first_forward, stage.first_forward + stage.num_forwards)
                 windows[span] = quantise_windows(windows[span], tokens, request.max_masks)
+        if request.windows_fixed:
+            # One window over each full-grid stage: its middle forward's. A step cache compares block 0's change
+            # between forwards, which a window change would move on its own; the coarse stages are left as planned.
+            for stage in stages:
+                if tuple(stage.grid) != tuple(ctx.full_grid):
+                    continue
+                span = slice(stage.first_forward, stage.first_forward + stage.num_forwards)
+                windows[span], chosen = fix_stage_windows(windows[span])
+                ctx.windows_fixed.append((stage.index, None if chosen is None else list(chosen)))
         return windows
 
     def _sparse_layout(self, ctx: _C2SContext, layout) -> C2SSparseLayout:
@@ -650,6 +669,9 @@ class MiniMaxH3C2SMixin:
         record.seq_padded = int(self.last_seq_len.padded) if self.last_seq_len is not None else None
         record.condition_rows = int(layout.num_condition_video_rows)
         record.condition_audio_rows = int(layout.num_condition_audio_rows)
+        # The base call built this stage's own step cache (when the request has one) and released it: the stage's
+        # first forward computed, any later one may have been cached; the next stage starts from nothing again.
+        record.step_cache = self.last_step_cache_report
         return result
 
     # ------------------------------------------------------------------ latent capture (every mode)
@@ -1321,9 +1343,26 @@ class MiniMaxH3C2SMixin:
                     # "vsa" on this call's grid, else "dense" ring attention (a bound window mask is in `attention`).
                     "attention_backend": "vsa" if record.vsa_grid is not None else "dense",
                     "vsa_grid": None if record.vsa_grid is None else list(record.vsa_grid),
+                    # The stage's step cache: its knobs, the steps computed and cached, the change by step.
+                    "step_cache": record.step_cache,
                 }
             )
         summary = summarize_times(all_forwards)
+        # The request's step cache over its stages (None when no stage ran with one).
+        step_cache = None
+        cached_stages = [record.step_cache for record in ctx.records if record.step_cache is not None]
+        if cached_stages:
+            first = cached_stages[0]
+            knobs = ("threshold", "warmup", "max_consecutive", "taylorseer", "source", "path")
+            step_cache = {
+                **{key: first[key] for key in knobs},
+                "stages": len(cached_stages),
+                "steps": sum(report["steps"] for report in cached_stages),
+                "computed": sum(report["computed"] for report in cached_stages),
+                "cached": sum(report["cached"] for report in cached_stages),
+                "cached_per_stage": [None if r.step_cache is None else r.step_cache["cached"] for r in ctx.records],
+                "computed_per_stage": [None if r.step_cache is None else r.step_cache["computed"] for r in ctx.records],
+            }
         # One entry per grid change: its cost between the last forward on the old grid and the first on the new one
         # (re-grid on the host, new layout, transformer prepared again, the next `_denoise` call's preamble).
         transitions = []
@@ -1395,6 +1434,8 @@ class MiniMaxH3C2SMixin:
                 ),
                 "windows": as_lists(ctx.windows),
                 "requested_windows": None if ctx.requested_windows == ctx.windows else as_lists(ctx.requested_windows),
+                # `windows_fixed`: per full-grid stage [index, the window every forward of it got] (empty: not asked).
+                "windows_fixed": [[index, window] for index, window in ctx.windows_fixed],
                 "forwards": len(entries),
                 "sparse_forwards": sum(1 for entry in entries if entry["sparse_op"]),
                 "kept_fraction": [entry["kept_fraction"] for entry in entries],
@@ -1455,6 +1496,7 @@ class MiniMaxH3C2SMixin:
             if ctx.request.dump_states
             else None,
             "attention": attention,
+            "step_cache": step_cache,
             "forward_s": [round(v, 4) for v in all_forwards],
             "forward_summary": {k: (round(v, 4) if isinstance(v, float) else v) for k, v in summary.items()},
             "call_s": round(ctx.t_done - ctx.t_call, 4),

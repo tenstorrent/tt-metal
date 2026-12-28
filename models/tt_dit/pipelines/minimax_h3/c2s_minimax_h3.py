@@ -907,6 +907,9 @@ _REQUEST_KEYS = {
     "windows",
     "attn_force_sparse",
     "attn_dense_above",
+    # every mode but off: one window for the whole of every full-grid stage (its middle forward's), so a step cache's
+    # block-0 change is not moved by the window changing between forwards
+    "windows_fixed",
     # mode c2s: how the low band is carried over a grid change; the forwards per grid given by hand
     "handover",
     "stage_forwards",
@@ -1081,6 +1084,9 @@ class C2SRequest:
       applies to the plan's windows. Given as a dict it is one fraction per TOKEN grid, `{"24x42": 0.75, "20x35":
       0.6}` (where the sparse op meets the dense one depends on the rows per chip); a forward on a grid that the
       dict does not list runs dense, and no mask is built for it.
+    - `windows_fixed`: every forward of a full-grid stage attends through one window, the stage's middle
+      forward's (the plan's or the request's window at that forward; dense when that one is), so a step cache's
+      block-0 change is not moved by the window changing between forwards. The coarse stages keep their windows.
 
     Mode `c2s` also takes `handover` = `{"gain": "none" | "equal" | "taper" | "equal+taper", "rho": 0.75,
     "spectra": "<json file>"}`: how the carried low band is treated when the grid grows (`C2S_HANDOVER_GAINS`;
@@ -1132,6 +1138,7 @@ class C2SRequest:
     attn_dense_above: float | None = None
     # `attn_dense_above` given per token grid: ((h_tok, w_tok), fraction) pairs, sorted. None = the one number above.
     attn_dense_above_by_grid: tuple[tuple[tuple[int, int], float], ...] | None = None
+    windows_fixed: bool = False
     handover_gain: str = "none"
     handover_rho: float = 0.75
     handover_spectra: str | None = None
@@ -1211,6 +1218,11 @@ class C2SRequest:
                 raise ValueError(f"c2s mode {mode!r} takes no {given} (they belong to mode 'c2s')")
         if mode == "off" and (attn_window is not None or attn_windows is not None or attn_force_sparse):
             raise ValueError("c2s mode 'off' is the base pipeline: it takes no attention window")
+        windows_fixed = value.get("windows_fixed", False)
+        if not isinstance(windows_fixed, bool):
+            raise ValueError(f"'windows_fixed' must be true or false, got {windows_fixed!r}")
+        if mode == "off" and windows_fixed:
+            raise ValueError("c2s mode 'off' is the base pipeline: it takes no 'windows_fixed'")
         if attn_window is not None and attn_windows is not None:
             raise ValueError("give 'attn_window' (every forward) or 'attn_windows' (one per forward), not both")
         if attn_window is not None:
@@ -1250,6 +1262,7 @@ class C2SRequest:
             "attn_force_sparse": attn_force_sparse,
             "attn_dense_above": attn_dense_above,
             "attn_dense_above_by_grid": attn_dense_above_by_grid,
+            "windows_fixed": windows_fixed,
             "start": start,
             "dump_states": dump_states,
             "ref_pool": ref_pool,
