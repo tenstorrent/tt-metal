@@ -9,8 +9,9 @@ export GLM54_PROMPTS=paris GLM54_LAYOUT=sc4
 for option in "$@"; do
     case "$option" in
         --all) GLM54_PROMPTS=all ;;
+        --long) GLM54_PROMPTS=long ;;
         --pingpong) GLM54_LAYOUT=pingpong ;;
-        *) echo "Usage: $0 [--all] [--pingpong]" >&2; exit 2 ;;
+        *) echo "Usage: $0 [--all | --long] [--pingpong]" >&2; exit 2 ;;
     esac
 done
 here=$(cd "$(dirname "$0")" && pwd)
@@ -38,11 +39,15 @@ export GLM54_STAGE_CACHE="$PREFILL_TTNN_CACHE/$stage"
 output="${GLM54_OUTPUT:-$TT_METAL_HOME/generated/glm54-capitals}"
 mkdir -p "$output"
 job=$(mktemp -d "$(realpath "$output")/run.XXXXXX")
+export GLM54_RUN_DIR="$job"
 echo "Run directory $job" >&2
 git rev-parse HEAD > "$job/commit"
 cd "$job"
 echo "Checking the released checkpoint and fetching both gate projections" >&2
 python3 "$here/prepare_reference.py" "$job" > reference.log
+if [[ "$GLM54_PROMPTS" == long ]]; then
+    python3 "$here/fetch_needles.py" "$job" >&2
+fi
 
 mgd="$TT_METAL_HOME/models/demos/common/prefill/runners/topology_configuration/ci/$mgd"
 export TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES=0

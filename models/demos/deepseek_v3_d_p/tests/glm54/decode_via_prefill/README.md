@@ -8,6 +8,8 @@ bash models/demos/deepseek_v3_d_p/tests/glm54/decode_via_prefill/run.sh
 
 By default the script asks “What is the capital of Paris?” and prints the model’s answer and timings. Use `run.sh --all` for all four prompts: France, Japan, Paris and a prompt of about 12k tokens that asks for a number stated near its start. The one-word answers must be Paris, Tokyo and that number. The free-form Paris answer must mention France. The expected answers are checked only after inference.
 
+Use `run.sh --long` for seven public needle-in-a-haystack prompts of about 31k to 125k tokens: two [BABILong](https://huggingface.co/datasets/RMT-team/babilong) `qa1` samples at each of 32k, 64k and 128k (“Where is Mary?”) and one [InfiniteBench](https://huggingface.co/datasets/xinrongzhang2022/InfiniteBench) passkey. `fetch_needles.py` downloads them at pinned revisions. The model itself can miss a needle, so compare a wrong answer with the other placement before suspecting the implementation. All records are written before the run fails on it.
+
 Add `--pingpong` to run the balanced eight-stage 4×4 placement instead of the four 8×4 stages.
 
 ## Timing

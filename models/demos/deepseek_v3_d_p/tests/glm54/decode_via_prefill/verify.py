@@ -10,7 +10,7 @@ import re
 import sys
 from pathlib import Path
 
-from prompts import NEEDLE, prompt, questions, stop, tok
+from prompts import expected, prompt, questions, stop, tok
 
 j = Path(sys.argv[1])
 PINGPONG = os.environ["GLM54_LAYOUT"] == "pingpong"
@@ -80,10 +80,6 @@ for i in range(RANKS):
 assert summary["manifest_sha256"] == manifest["cache_manifest_sha256"] and manifest["matched_shards"] == 282
 steps = [json.loads(f.read_text()) for f in sorted(j.glob("step-*.json"))]
 answers = [json.loads((j / f"answer-{q}.json").read_text()) for q in range(len(questions))]
-# Check the two unambiguous one-word answers. Preserve the free-form correction verbatim.
-if len(questions) == 4:
-    assert [a["answer"].strip().rstrip(".") for a in (*answers[:2], answers[3])] == ["Paris", "Tokyo", NEEDLE]
-assert "france" in answers[min(2, len(answers) - 1)]["answer"].lower()
 timings = rows(0, "prefill")
 assert len(timings) == len(steps)
 for k, (record, step) in enumerate(zip(timings, steps)):
@@ -107,6 +103,9 @@ for q, answer in enumerate(answers):
         else:
             assert s["id"] in stop
         pos += 1
+    said = answer["answer"].strip().rstrip(".").lower()
+    answer["prompt_tokens"], answer["expected"] = len(inputs), expected[q]
+    answer["correct"] = "france" in said if expected[q] is None else said == expected[q].lower()
     answer["stop_id"] = s["id"]
     answer["output_prefill_s"] = sum(t["seconds"] for t in timings[first : pos - 1])
     answer["stop_prefill_s"] = timings[pos - 1]["seconds"]
@@ -158,9 +157,14 @@ print(
 )
 for a in answers:
     question = a["prompt"] if len(a["prompt"]) < 200 else "..." + a["prompt"][-90:]
-    print(f"\nQ: {question}\nA: {a['answer']}")
+    print(f"\nQ ({a['prompt_tokens']:,} tokens): {question}\nA: {a['answer']}")
+    if not a["correct"]:
+        print(f"WRONG, expected {a['expected'] or 'a mention of France'}")
     print(f"\nSummed prefill time for {len(a['ids'])} answer tokens = {a['output_prefill_s']:.3f} s")
     print(f"Including the extra stop-token pass = {a['total_prefill_s']:.3f} s")
     print(f"Generation including host work = {a['generation_s']:.3f} s")
 sys.stdout.flush()
+wrong = sum(not a["correct"] for a in answers)
+if wrong:
+    sys.exit(f"FAIL  {wrong} of {len(answers)} answers are wrong. Evidence in {j}/summary.json")
 print(f"PASS  {pos} forwards with 106 layer passes each. Evidence in {j}/summary.json", file=sys.stderr)

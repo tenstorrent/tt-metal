@@ -16,11 +16,6 @@ template = ImmutableSandboxedEnvironment(
     trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols"]
 ).from_string((ck / "chat_template.jinja").read_text())
 stop = set(json.loads((ck / "generation_config.json").read_text())["eos_token_id"])
-questions = [
-    "What is the capital of France? Answer in one word.",
-    "What is the capital of Japan? Answer in one word.",
-    "What is the capital of Paris?",
-]
 MAX_STEPS = 80
 NEEDLE = "7413"
 
@@ -35,11 +30,21 @@ def _long_question() -> str:
     return "\n".join(notes) + "\n\nWhat is the access code of the Kestrel station? Answer with the number only."
 
 
+# The questions of this run and their one-word answers. None marks a free-form answer that must mention France.
 _selected = os.environ.get("GLM54_PROMPTS", "paris")
-if _selected == "paris":
-    questions = questions[-1:]
-elif _selected == "all":
-    questions.append(_long_question())
+if _selected == "long":
+    _needles = json.loads((Path(os.environ["GLM54_RUN_DIR"]) / "needles.json").read_text())
+    _cases = [(n["question"], n["answer"]) for n in _needles]
+else:
+    _cases = [("What is the capital of Paris?", None)]
+    if _selected == "all":
+        _cases = [
+            ("What is the capital of France? Answer in one word.", "Paris"),
+            ("What is the capital of Japan? Answer in one word.", "Tokyo"),
+            *_cases,
+            (_long_question(), NEEDLE),
+        ]
+questions, expected = map(list, zip(*_cases))
 
 
 def prompt(q):
