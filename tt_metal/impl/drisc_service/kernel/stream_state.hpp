@@ -190,7 +190,7 @@ __attribute__((noinline, optimize("Os"))) abi::StreamRefusal check_stream_blocks
         return abi::STREAM_REFUSED_BLOCK_COUNT;
     }
     if ((st.pipe.flags & abi::STREAM_PIPE_KROW) != 0u) {
-        const uint32_t row_bytes = st.desc.recv_sent_l1_addr;
+        const uint32_t row_bytes = st.desc.row_bytes;
         if (row_bytes == 0u || (row_bytes & align_mask) != 0u || blk % row_bytes != 0u) {
             return abi::STREAM_REFUSED_ROW_BYTES;
         }
@@ -203,11 +203,11 @@ __attribute__((noinline, optimize("Os"))) void load_stream_desc(StreamState& st,
         reinterpret_cast<const volatile abi::StreamDesc*>(desc_addr != 0u ? desc_addr : l1::stream_desc_addr(slot, 0));
     st.desc.dram_src_base = src->dram_src_base;
     st.desc.dram_recv_stride = src->dram_recv_stride;
-    st.desc.dram_layer_blocks = src->dram_layer_blocks;
+    st.desc.config_page_addr = src->config_page_addr;
     st.desc.recv_l1_base = src->recv_l1_base;
-    st.desc.recv_sent_l1_addr = src->recv_sent_l1_addr;
+    st.desc.row_bytes = src->row_bytes;
     st.desc.block_bytes = src->block_bytes;
-    st.desc.window_blocks = src->window_blocks;
+    st.desc.ring_bytes = src->ring_bytes;
     st.desc.total_blocks = src->total_blocks;
     st.desc.num_receivers = src->num_receivers;
     st.desc.max_coalesce = src->max_coalesce;
@@ -230,7 +230,7 @@ __attribute__((noinline, optimize("Os"))) void load_stream_desc(StreamState& st,
             st.pipe.sub_state = PIPE_SUB_WAIT_SIG;
             return;
         }
-        const uint32_t cfg_addr = st.desc.dram_layer_blocks;
+        const uint32_t cfg_addr = st.desc.config_page_addr;
         const volatile uint32_t* cfg = reinterpret_cast<const volatile uint32_t*>(cfg_addr);
         const uint32_t num_recv = cfg[REMOTE_DFB_CFG_NUM_RECEIVERS];
         if (num_recv == 0u || num_recv > abi::STREAM_MAX_RECV) {
@@ -247,7 +247,7 @@ __attribute__((noinline, optimize("Os"))) void load_stream_desc(StreamState& st,
         st.pipe.remote_sent_base = cfg_addr + cfg[PREFETCHER_PIPE_CFG_PEER_COUNTER_OFFSET];
         st.desc.num_receivers = static_cast<uint16_t>(num_recv);
         st.desc.recv_l1_base = ring_base;
-        st.desc.window_blocks = ring_bytes;
+        st.desc.ring_bytes = ring_bytes;
         if (st.pipe.flags & abi::STREAM_PIPE_DRAIN) {
             st.pipe.sub_state = PIPE_SUB_DRAIN;
             return;
@@ -263,7 +263,7 @@ __attribute__((noinline, optimize("Os"))) void load_stream_desc(StreamState& st,
         st.pipe.ring_units = ring_bytes / credit_unit_bytes;
         st.pipe.blk_units = blk / credit_unit_bytes;
         st.pipe.gap_units = gap_bytes / credit_unit_bytes;
-        st.pipe.krow_row_bytes = st.desc.recv_sent_l1_addr;
+        st.pipe.krow_row_bytes = st.desc.row_bytes;
         const bool is_krow = (st.pipe.flags & abi::STREAM_PIPE_KROW) != 0u;
         const bool is_streaming = (st.pipe.flags & abi::STREAM_PIPE_STREAMING) != 0u;
 
@@ -280,7 +280,7 @@ __attribute__((noinline, optimize("Os"))) void load_stream_desc(StreamState& st,
             st.pipe.wr_off[r] = sslot[1];
             st.pipe.blocks_done[r] = 0u;
             st.pipe.blk_off_16[r] = 0u;
-            const uint16_t cb = is_streaming ? src->recv_noc_xy[r] : 0u;
+            const uint16_t cb = is_streaming ? src->start_block[r] : 0u;
             st.pipe.cur_blk[r] = cb;
             st.pipe.dram_pos[r] = (cb != 0u) ? (dslab + cb * blk) : dslab;
             dslab += rstep;
@@ -294,7 +294,7 @@ __attribute__((noinline, optimize("Os"))) void load_stream_desc(StreamState& st,
             if (!is_streaming && num_recv >= 1u && rbytes > 0u && rbytes <= NOC_MAX_BURST_SIZE && blk >= rbytes) {
                 const uint32_t rows_per_block = blk / rbytes;
                 const uint32_t blk_rem = blk % rbytes;
-                const uint32_t row_bytes = st.desc.dram_recv_stride;
+                const uint32_t row_stride = st.desc.dram_row_stride;
                 bool same_wr = true;
                 for (uint32_t r = 1u; r < num_recv; ++r) {
                     if (st.pipe.wr_off[r] != st.pipe.wr_off[0]) {
@@ -303,12 +303,12 @@ __attribute__((noinline, optimize("Os"))) void load_stream_desc(StreamState& st,
                     }
                 }
                 if (blk_rem == 0u && rows_per_block > 0u && rows_per_block <= 0xFFFFu &&
-                    row_bytes == num_recv * rbytes && same_wr) {
+                    row_stride == num_recv * rbytes && same_wr) {
                     krow_contig = true;
                     st.stream_mode = STREAM_MODE_PIPE_KROW;
                     compute_krow_plan(
                         l1::BOUNCE_BUFFER_SIZE / 2u,
-                        row_bytes,
+                        row_stride,
                         rows_per_block,
                         rbytes,
                         num_recv,
@@ -318,7 +318,7 @@ __attribute__((noinline, optimize("Os"))) void load_stream_desc(StreamState& st,
                         st.pipe.krow_plan_boff_step[0]);
                     compute_krow_plan(
                         abi::CHUNK_SIZE,
-                        row_bytes,
+                        row_stride,
                         rows_per_block,
                         rbytes,
                         num_recv,
@@ -417,8 +417,8 @@ __attribute__((noinline, optimize("Os"))) bool pipe_carve_ready(uint32_t slot) {
         if (client.inflight != 0u) {
             return false;
         }
-        const uint32_t cur = *reinterpret_cast<const volatile uint32_t*>(st.desc.recv_sent_l1_addr);
-        return static_cast<int32_t>(cur - st.desc.block_bytes) >= 0;
+        const uint32_t cur = *reinterpret_cast<const volatile uint32_t*>(st.desc.wait_slot_addr);
+        return static_cast<int32_t>(cur - st.desc.wait_value) >= 0;
     }
     if (st.pipe.sub_state == PIPE_SUB_DRAIN) {
         if (client.inflight != 0u) {

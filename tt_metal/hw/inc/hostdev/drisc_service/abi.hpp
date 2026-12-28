@@ -104,11 +104,11 @@ enum CommandKind : uint16_t {
 // unified KRowMajor 48KB/24KB, DRAIN, and WAIT_SIG, sharing the 96 KB BounceArena & 24 KB fairness).
 inline constexpr uint32_t STREAM_MAX_RECV = 8;
 
-inline constexpr uint8_t STREAM_PIPE_ENABLE = 1u << 0;  // PrefetcherPipe mode (config_page_addr in dram_layer_blocks)
-inline constexpr uint8_t STREAM_PIPE_STREAMING = 1u << 1;  // RecvContig with per-receiver rotation[] in recv_noc_xy[]
+inline constexpr uint8_t STREAM_PIPE_ENABLE = 1u << 0;     // PrefetcherPipe mode (config page at config_page_addr)
+inline constexpr uint8_t STREAM_PIPE_STREAMING = 1u << 1;  // RecvContig, each receiver from its start_block
 inline constexpr uint8_t STREAM_PIPE_KROW = 1u << 2;       // KRowMajor mode
 inline constexpr uint8_t STREAM_PIPE_DRAIN = 1u << 3;      // Drain pipe config_page (wait acked == sent for all r)
-inline constexpr uint8_t STREAM_PIPE_WAIT_SIG = 1u << 4;   // Wait signal slot at recv_sent_l1_addr >= block_bytes
+inline constexpr uint8_t STREAM_PIPE_WAIT_SIG = 1u << 4;   // Wait until wait_slot_addr reaches wait_value
 
 inline constexpr uint8_t STREAM_OPT_NOC0 = 1u << 0;  // Route CMD_STREAM writes & SENT atomics via NIU0 (NOC0)
 
@@ -127,21 +127,37 @@ inline constexpr uint32_t STREAM_REFUSED_SLOT_SHIFT = 8;
 inline constexpr uint32_t STREAM_MAX_BLOCKS = 0xFFFF;
 inline constexpr uint32_t STREAM_MAX_BLOCK_BYTES = 1024 * 1024;
 
+// Union members name each use of one word.
 struct StreamDesc {
-    uint64_t dram_src_base;                 // bank-local GDDR base offset
-    uint32_t dram_recv_stride;              // Pipe RecvContig: slab stride | Pipe KRow: row_stride
-    uint32_t dram_layer_blocks;             // Pipe: config_page_addr in DRISC L1
-    uint32_t recv_l1_base;                  // leave 0: the kernel fills it from the config page
-    uint32_t recv_sent_l1_addr;             // Pipe KRow: row_bytes_per_recv | WaitSig: slot_addr
-    uint32_t block_bytes;                   // bytes per receiver block | WaitSig: wait_value
-    uint32_t window_blocks;                 // WaitSig: forward_noc_xy (0=none)
-    uint32_t total_blocks;                  // total blocks (chunks) to deliver per receiver
-    uint16_t num_receivers;                 // leave 0: the kernel fills it from the config page
-    uint16_t max_coalesce;                  // max contiguous blocks per txn (0=auto)
-    uint16_t recv_noc_xy[STREAM_MAX_RECV];  // Pipe streaming: rotation[r]
-    uint8_t reserved[5];                    // reserved for future CMD_STREAM modes (must be 0)
-    uint8_t pipe_flags;                     // STREAM_PIPE_* flags
-    uint8_t stream_opts;                    // STREAM_OPT_* flags (0 = use seat's noc_index)
+    uint64_t dram_src_base;  // bank-local GDDR base offset
+    union {
+        uint32_t dram_recv_stride;  // RecvContig: bytes between receivers' slabs
+        uint32_t dram_row_stride;   // KRowMajor: bytes between rows
+    };
+    uint32_t config_page_addr;  // pipe config page in DRISC L1
+    uint32_t recv_l1_base;      // leave 0: the kernel fills it from the config page
+    union {
+        uint32_t row_bytes;       // KRowMajor: one receiver's bytes of a row
+        uint32_t wait_slot_addr;  // WaitSig: L1 word to wait on
+    };
+    union {
+        uint32_t block_bytes;  // bytes per receiver block
+        uint32_t wait_value;   // WaitSig: value the word must reach
+    };
+    union {
+        uint32_t ring_bytes;      // leave 0: the kernel fills it from the config page
+        uint32_t forward_noc_xy;  // WaitSig: tile to forward the word to (0 = none)
+    };
+    uint32_t total_blocks;   // total blocks (chunks) to deliver per receiver
+    uint16_t num_receivers;  // leave 0: the kernel fills it from the config page
+    uint16_t max_coalesce;   // max contiguous blocks per txn (0=auto)
+    union {
+        uint16_t start_block[STREAM_MAX_RECV];  // Streaming: each receiver's first block, else 0
+        uint16_t recv_noc_xy[STREAM_MAX_RECV];  // the kernel fills it from the config page
+    };
+    uint8_t reserved[5];   // reserved for future CMD_STREAM modes (must be 0)
+    uint8_t pipe_flags;    // STREAM_PIPE_* flags
+    uint8_t stream_opts;   // STREAM_OPT_* flags (0 = use seat's noc_index)
     uint8_t dma_read_cap;  // max in-flight DMA reads (0 = auto clamp(floor(96KB/chunk)-2, 1, 4); 1..4 = explicit)
 };
 static_assert(sizeof(StreamDesc) == 64);

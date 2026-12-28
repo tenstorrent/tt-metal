@@ -19,7 +19,7 @@
 #include "transaction.hpp"
 
 __attribute__((noinline, optimize("Os"))) void finish_pipe_stream(StreamState& st, Client& client, uint32_t next_wr) {
-    volatile uint32_t* cfg = reinterpret_cast<volatile uint32_t*>(st.desc.dram_layer_blocks);
+    volatile uint32_t* cfg = reinterpret_cast<volatile uint32_t*>(st.desc.config_page_addr);
     cfg[PREFETCHER_PIPE_CFG_FIFO_PTR_CHECKPOINT] = st.desc.recv_l1_base + next_wr;
     client.carve.state = CARVE_IDLE;
     ++client.accepted;
@@ -168,7 +168,7 @@ FORCE_INLINE AcceptOutcome accept_pipe_krow(
         const uint32_t rbytes = st.pipe.krow_row_bytes;
         const uint32_t bytes = __builtin_expect(cur_rows == rpc_rows && count == rpc_recv, 1)
                                    ? st.pipe.krow_chunk_bytes
-                                   : ((cur_rows == 1u) ? (count * rbytes) : (cur_rows * st.desc.dram_recv_stride));
+                                   : ((cur_rows == 1u) ? (count * rbytes) : (cur_rows * st.desc.dram_row_stride));
 
         if (shared && turn > 0u && bytes > abi::CHUNK_SIZE - turn) {
             return ACCEPT_TURN_END;
@@ -288,14 +288,14 @@ accept_pipe_control(uint32_t slot, uint32_t& done_changed, bool& continue_run) {
         if (client.inflight != 0u) {
             return ACCEPT_STALL_CREDIT;
         }
-        const uint32_t cur = *reinterpret_cast<const volatile uint32_t*>(st.desc.recv_sent_l1_addr);
-        if (static_cast<int32_t>(cur - st.desc.block_bytes) < 0) {
+        const uint32_t cur = *reinterpret_cast<const volatile uint32_t*>(st.desc.wait_slot_addr);
+        if (static_cast<int32_t>(cur - st.desc.wait_value) < 0) {
             return ACCEPT_STALL_CREDIT;
         }
-        if (st.desc.window_blocks != 0u) {
+        if (st.desc.forward_noc_xy != 0u) {
             const uint32_t s_noc = (noc_index == 0) ? 0u : st.stream_noc;
-            const abi::NocEndpoint fdst{st.desc.recv_sent_l1_addr, static_cast<uint16_t>(st.desc.window_blocks)};
-            if (noc_try_posted_write_packet(st.desc.recv_sent_l1_addr, fdst, sizeof(uint32_t), s_noc) == 0u) {
+            const abi::NocEndpoint fdst{st.desc.wait_slot_addr, static_cast<uint16_t>(st.desc.forward_noc_xy)};
+            if (noc_try_posted_write_packet(st.desc.wait_slot_addr, fdst, sizeof(uint32_t), s_noc) == 0u) {
                 return ACCEPT_STALL_PIPE;
             }
         }
@@ -331,7 +331,7 @@ accept_pipe_control(uint32_t slot, uint32_t& done_changed, bool& continue_run) {
         }
         const uint32_t blk = st.desc.block_bytes;
         const uint32_t ring_base = st.desc.recv_l1_base;
-        const uint32_t ring_bytes = st.desc.window_blocks;
+        const uint32_t ring_bytes = st.desc.ring_bytes;
         const uint32_t ring_u = st.pipe.ring_units;
         const uint32_t usable = st.pipe.usable_bytes;
         for (uint32_t r = st.pipe.next_r; r < nrecv; ++r) {
@@ -365,7 +365,7 @@ accept_pipe_control(uint32_t slot, uint32_t& done_changed, bool& continue_run) {
                     (noc_index == 0) ? 0u : st.stream_noc);
             }
         }
-        volatile uint32_t* cfg = reinterpret_cast<volatile uint32_t*>(st.desc.dram_layer_blocks);
+        volatile uint32_t* cfg = reinterpret_cast<volatile uint32_t*>(st.desc.config_page_addr);
         cfg[PREFETCHER_PIPE_CFG_APPLIED_ENTRY_SIZE] = blk;
         cfg[PREFETCHER_PIPE_CFG_FIFO_PTR_CHECKPOINT] = ring_base + st.pipe.wr_off[0];
         st.pipe.next_r = 0u;
@@ -538,7 +538,7 @@ __attribute__((noinline)) AcceptOutcome accept_pipe_stream(
         const uint8_t cur_r = static_cast<uint8_t>(r);
 
         if (is_krow && krow_row_end) {
-            st.pipe.dram_pos[r] += st.desc.dram_recv_stride - st.pipe.krow_row_bytes + bytes;
+            st.pipe.dram_pos[r] += st.desc.dram_row_stride - st.pipe.krow_row_bytes + bytes;
         } else {
             st.pipe.dram_pos[r] += bytes;
         }

@@ -495,14 +495,16 @@ public:
 
         abi::StreamDesc desc{};
         desc.dram_src_base = device_.bank_offset(dram_bank) + dram_addr;
-        desc.dram_recv_stride = krow ? row_stride : slab_bytes;
-        desc.dram_layer_blocks = config_addr;
-        desc.recv_sent_l1_addr = stream.row_bytes;
+        desc.config_page_addr = config_addr;
         desc.block_bytes = stream.block_bytes;
         desc.total_blocks = stream.blocks;
         desc.pipe_flags = abi::STREAM_PIPE_ENABLE;
         if (krow) {
+            desc.dram_row_stride = row_stride;
+            desc.row_bytes = stream.row_bytes;
             desc.pipe_flags |= abi::STREAM_PIPE_KROW;
+        } else {
+            desc.dram_recv_stride = slab_bytes;
         }
         if (stream.layout == Layout::streaming) {
             desc.pipe_flags |= abi::STREAM_PIPE_STREAMING;
@@ -522,7 +524,7 @@ public:
                 receiver.expected.push_back({skipped / credit_bytes, 0, {}});
             }
             const uint32_t rotation = stream.layout == Layout::streaming ? (r + 1) % stream.blocks : 0;
-            desc.recv_noc_xy[r] = static_cast<uint16_t>(rotation);
+            desc.start_block[r] = static_cast<uint16_t>(rotation);
             for (uint32_t b = 0; b < stream.blocks; b++) {
                 Block block{stream.block_bytes / credit_bytes, receiver.wr, {}};
                 const uint32_t dram_block = (rotation + b) % stream.blocks;
@@ -552,7 +554,7 @@ public:
     // Completes once every receiver has returned every credit it was sent.
     void issue_drain() {
         abi::StreamDesc desc{};
-        desc.dram_layer_blocks = config_addr;
+        desc.config_page_addr = config_addr;
         desc.pipe_flags = abi::STREAM_PIPE_ENABLE | abi::STREAM_PIPE_DRAIN;
         issue(desc);
     }
@@ -1921,7 +1923,7 @@ TEST_F(DriscService, MalformedStreamIsRefused) {
     abi::StreamDesc good{};
     good.dram_src_base = device().bank_offset(StreamPipe::dram_bank) + dram_test_offset;
     good.dram_recv_stride = 4096;
-    good.dram_layer_blocks = StreamPipe::config_addr;
+    good.config_page_addr = StreamPipe::config_addr;
     good.block_bytes = 4096;
     good.total_blocks = 2;
     good.pipe_flags = abi::STREAM_PIPE_ENABLE;
@@ -1933,7 +1935,7 @@ TEST_F(DriscService, MalformedStreamIsRefused) {
     const auto krow = [&](uint32_t row_bytes) {
         return with([&](abi::StreamDesc& d) {
             d.pipe_flags |= abi::STREAM_PIPE_KROW;
-            d.recv_sent_l1_addr = row_bytes;
+            d.row_bytes = row_bytes;
         });
     };
     struct Case {
