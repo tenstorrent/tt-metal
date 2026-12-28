@@ -18,7 +18,7 @@ pip install -e .
 Running against the CPU reference model (`MambaDecode`)
 
 ```sh
-python benchmarks/lm_harness_eval.py --tasks hellaswag \
+python models/demos/wormhole/mamba/benchmarks/lm_harness_eval.py --tasks hellaswag \
     --device cpu --batch_size 1 --limit 0.1 \
     --model mamba-cpu-reference
 ```
