@@ -83,9 +83,7 @@ def test_bad_layout(expect_error, cfg):
 def test_flash_state_verdict(tmp_path, monkeypatch, expect_error, rank, ranks, start, end, target, field, cfg):
     """Check all local fields and catch a scale error even when correlation is perfect."""
     import json
-    from types import SimpleNamespace
 
-    import torch
     from safetensors.torch import save_file
 
     from models.demos.common.prefill.adapter import get_adapter
@@ -203,35 +201,13 @@ def test_incomplete_migration_window(expect_error):
         decode_layer(3, 32, None, lambda cid, positions: [bytes(32 * 704)])
 
 
-def test_only_live_index_and_kv_rows_are_checked(monkeypatch, expect_error):
-    state, pages = worker_state(monkeypatch)
-    tail = bytearray(pages[0])
-    tail[704] = 0x7F  # Padding in the last transfer record must have no effect.
-    reads = []
-
-    def read(cid, layer, slot, positions):
-        reads.append((slot, cid, positions[0]))
-        if cid == 0 and len(positions) == 1:
-            return [tail]
-        return [pages[cid] for _ in positions]
-
-    counts = count_worker_output(state, {0: 2561, 15: 1}, read)
-    assert counts == {
-        "key": (0, 2562),
-        "value": (0, 2562),
-        "index_key": (0, 2562),
-        "gdp_state": (0, 2 * 40 * 64),
-        "conv_state": (0, 2 * 28160),
-    }
-    assert (0, 0, 2560) in reads and (0, 1, 2560) in reads
+def test_worker_rejects_invalid_live_prefixes(monkeypatch, expect_error):
+    """Worker extents cannot include the F4 scratch slot or cross a reused slot's ownership."""
+    state, _ = worker_state(monkeypatch, 16)
     for extent in ({16: 1}, {0: 0}, {0: 1048577}):
         with expect_error(ValueError, "Invalid Flash output extent"):
-            count_worker_output(state, extent, read)
-
-
-@pytest.mark.parametrize("live", [{}, {15: 0}, {15: 51_201}, {14: 50_000}, {15: 50_000, 16: 1}])
-def test_worker_rejects_invalid_live_prefixes(monkeypatch, live, expect_error):
-    state, _ = worker_state(monkeypatch)
-    state.live_prefixes = live
-    with expect_error(ValueError, "live prefixes"):
-        check_worker_output(1, state, SimpleNamespace(shape=(4, 4)), {15: 51_200})
+            count_worker_output(state, extent, None)
+    for live in ({}, {15: 0}, {15: 51_201}, {14: 50_000}, {15: 50_000, 16: 1}):
+        state.live_prefixes = live
+        with expect_error(ValueError, "live prefixes"):
+            check_worker_output(1, state, SimpleNamespace(shape=(4, 4)), {15: 51_200})

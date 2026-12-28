@@ -69,10 +69,19 @@ def test_routed_expert_check_cache_complete_is_dtype_aware(tmp_path):
 
 
 @pytest.mark.parametrize("name", TWO_STAGE_MODELS)
-def test_checkpoint_cache_identity(tmp_path, name, expect_error):
+def test_checkpoint_cache_identity(tmp_path, name, monkeypatch, expect_error):
     """A partial build may be resumed only by the checkpoint and device that started it."""
+    from models.demos.common.prefill.adapter import get_adapter
+
     case = get_case(name)
-    cache = tmp_path / "cache"
+    adapter = get_adapter(name)
+    monkeypatch.delenv("PREFILL_TTNN_CACHE", raising=False)
+    assert adapter.weight_cache_path((4, 4)) is None
+    monkeypatch.setenv("PREFILL_TTNN_CACHE", str(tmp_path))
+    monkeypatch.setattr("models.common.utility_functions.is_blackhole", lambda: True)
+    monkeypatch.setattr(ttnn, "get_num_devices", lambda: 16)
+    cache = adapter.weight_cache_path((4, 4))
+    assert cache == tmp_path / case.CACHE_DIR
     a, b = tmp_path / "a", tmp_path / "b"
     index = "consolidated.safetensors.index.json"
     for source in (a, b):
