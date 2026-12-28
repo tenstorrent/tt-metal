@@ -72,8 +72,8 @@ Generates a Factory System Descriptor (FSD) and Cabling Guide from Cabling and D
 - `--deployment, -d`: Path to the deployment descriptor file (.textproto)
 - `--output, -o`: Optional name suffix for output files
 - `--simple, -s`: Generate simple CSV output (hostname-based) instead of detailed location information
-- `--include <path>`: Keep only the node or subgraph at this slash-delimited instance path (e.g. `bh_galaxy_sp_1/bh_galaxy_node_2`); only connections with both endpoints in the selection are emitted. Repeatable.
-- `--exclude <path>`: Drop the node or subgraph at this instance path. Repeatable; applied after `--include` (with no `--include`, keeps everything except the excluded paths).
+- `--include <path>`: Keep only the node or subgraph matching this slash-delimited instance path, matched as a suffix: `bh_galaxy_sp_1/bh_galaxy_node_2` selects that node, and `bh_galaxy_node_0` selects that node under every parent. The matched instance's whole subtree is kept; only connections with both endpoints in the selection are emitted. Repeatable.
+- `--exclude <path>`: Drop the node or subgraph matching this suffix-matched instance path, together with its whole subtree. Repeatable; applied after `--include` (with no `--include`, keeps everything except the excluded paths).
 - `--aggregate`: Nested aggregation mode: nest each `--child` descriptor as a subgraph under a composite root, wired by `--glue` cabling. Requires `--name`, `--deployment`, and one or more `--child`; `--cabling` is ignored. See `--help` for the related `--name`, `--child`, `--child-fsd`, `--child-deployment`, and `--glue` options.
 
 **Outputs:**
@@ -142,7 +142,7 @@ Generates cluster descriptor YAML file(s) from a Factory System Descriptor (FSD)
 
 ### run_regen_descriptors
 
-Regenerates the FSD and cabling descriptor with unretrainable cables removed. It reads the `unretrainable_channels.yaml` file that `run_cluster_validation` writes when it exhausts its retrain budget and drops every cable that uses one of those channels. The input descriptors are not modified.
+Regenerates the FSD and cabling descriptor with unretrainable cables removed. It reads the `unretrainable_channels.yaml` file that `run_cluster_validation` writes when it exhausts its retrain budget and drops every cable that uses one of those channels. The tool writes fixed filenames (`factory_system_descriptor.textproto`, `cabling_descriptor.textproto`, `deployment_descriptor.textproto`) into `--output-dir` without checking for collisions, so write to a separate directory: if `--output-dir` is the directory that holds the input descriptors, they are overwritten.
 
 **Usage:**
 ```bash
@@ -153,7 +153,7 @@ Regenerates the FSD and cabling descriptor with unretrainable cables removed. It
 - `--cabling, -c`: Path to the original cabling descriptor file (.textproto) or directory of descriptors
 - `--deployment, -d`: Path to the original deployment descriptor (.textproto)
 - `--unretrainable-channels, -u`: Path to `unretrainable_channels.yaml` emitted by `run_cluster_validation`
-- `--output-dir, -o`: Directory to write the regenerated descriptor set into
+- `--output-dir, -o`: Directory to write the regenerated descriptor set into; keep it separate from the input descriptors' directory to preserve the originals
 
 **Outputs** (under `<output-dir>`): `factory_system_descriptor.textproto`, `cabling_descriptor.textproto`, and `deployment_descriptor.textproto` (unchanged).
 
