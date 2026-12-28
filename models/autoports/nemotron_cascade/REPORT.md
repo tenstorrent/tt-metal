@@ -1,4 +1,4 @@
-Current item — finish CPU key and value intervals and reconcile the 23-state study | 2026-12-28T10:18:53Z | Next — evaluate the corrected early-history trajectory | B1 32768 DRAM 63.42%
+Current item — test a single earlier-KV replacement after 524288 prompt tokens | 2026-12-28T10:19:36Z | Next — compare both corrections and native precision variants | B1 32768 DRAM 63.42%
 
 ## Release gates
 
@@ -1090,3 +1090,5 @@ Replacing this group without correcting its associated KV histories increased p9
 #### All histories on QB2
 
 * 971beb7fbe6 20261228-100800, .178 h. [All 32 conditions](measurements/6b99aafd2d2-history.md). Starting from all earlier states and KV supplied by the CPU, the same served path over the final 1024 tokens achieved 346/351, .0036438 mean KL and .0122031 p95. Using only teacher recurrent states gave 340/351 and p95 .0494635. Using only teacher KV gave 340/351 and p95 .0362855. With every other history from FP32, the device history at layer 11, 14 or 21 by itself exceeded .020 p95 at .022065, .029861 or .022387 respectively. The prefill arithmetic is accumulating discrepancies in multiple persistent tensors. Restoring the original history reproduced every original logit. This narrows the defect and leaves the served accuracy miss unchanged.
+
+* Late KV control estimate .36 h. The progressive replay before the 524288 change must reproduce the independent full logits exactly for each of the first six windows. This replaces the cache once at the end of the longest tested prefix that met the maximum-context bounds before continuing through the four remaining windows. It does not replace state, change the prompt, alter the stored reference, or enter a serving build.
