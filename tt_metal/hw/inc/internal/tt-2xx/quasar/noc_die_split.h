@@ -14,7 +14,8 @@
 //
 // When the multicast rectangle in dest_addr covers more than one die, calls
 // issue(die_dest_addr, die_num_dests, die_has_sender) once per die, with the rectangle clipped to that die's worker
-// rows and num_dests split so the pieces add up to the caller's. Returns false, issuing nothing, otherwise.
+// rows and num_dests split so the pieces add up to the caller's; a piece with no destinations is skipped. Returns
+// false, issuing nothing, otherwise.
 template <typename IssueFn>
 inline __attribute__((always_inline)) bool noc_multicast_split_per_die(
     uint32_t noc, uint64_t dest_addr, uint32_t num_dests, bool src_include, IssueFn issue) {
@@ -50,6 +51,9 @@ inline __attribute__((always_inline)) bool noc_multicast_split_per_die(
         }
         const bool has_sender = sender_in_x && y0 <= my_y[noc] && my_y[noc] <= y1;
         const uint32_t die_dests = (width * (y1 - y0 + 1)) - ((has_sender && !src_include) ? 1 : 0);
+        if (die_dests == 0) {
+            continue;  // The piece holds only the sender, which this multicast does not write.
+        }
         // Keep the caller's orientation: start_y stays the end of the rectangle it was.
         const uint64_t die_y =
             start_y <= end_y ? NOC_MULTICAST_ADDR(0, y0, 0, y1, 0) : NOC_MULTICAST_ADDR(0, y1, 0, y0, 0);

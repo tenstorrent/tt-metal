@@ -75,13 +75,16 @@ inline __attribute__((always_inline)) void ncrisc_noc_fast_write(
     bool posted = false,
     uint32_t trid = 0) {
     static_assert(noc_mode != DM_DYNAMIC_NOC, "Quasar does not support DYNAMIC_NOC as it has only 1 NOC");
-    // A linked pair must target one rectangle, so the per-die pieces go unlinked.
+    // A linked pair must target one rectangle, so the per-die pieces go unlinked. If the caller asked for linked,
+    // wait for the pieces' acks so a following write to the same rectangle cannot overtake them.
     if constexpr (per_die) {
         auto write_die = [&](uint64_t addr, uint32_t dests, bool) __attribute__((always_inline)) {
             ncrisc_noc_fast_write<noc_mode, use_trid, update_counter, false>(
                 noc, cmd_buf, src_addr, addr, len_bytes, vc, mcast, false, dests, multicast_path_reserve, posted, trid);
         };
         if (mcast && noc_multicast_split_per_die(noc, dest_addr, num_dests, false, write_die)) {
+            while (linked && !ncrisc_noc_nonposted_writes_flushed(noc)) {
+            }
             return;
         }
     }
@@ -145,7 +148,8 @@ inline __attribute__((always_inline)) void ncrisc_noc_fast_write_loopback_src(
     uint32_t num_dests,
     bool multicast_path_reserve) {
     static_assert(noc_mode != DM_DYNAMIC_NOC, "Quasar does not support DYNAMIC_NOC as it has only 1 NOC");
-    // Only the sender's die gets the loopback; the other dies get a plain multicast.
+    // Only the sender's die gets the loopback; the other dies get a plain multicast. The pieces go unlinked; if the
+    // caller asked for linked, wait for their acks so a following write to the same rectangle cannot overtake them.
     if constexpr (per_die) {
         auto write_die = [&](uint64_t addr, uint32_t dests, bool has_sender) __attribute__((always_inline)) {
             if (has_sender) {
@@ -157,6 +161,8 @@ inline __attribute__((always_inline)) void ncrisc_noc_fast_write_loopback_src(
             }
         };
         if (mcast && noc_multicast_split_per_die(noc, dest_addr, num_dests, true, write_die)) {
+            while (linked && !ncrisc_noc_nonposted_writes_flushed(noc)) {
+            }
             return;
         }
     }

@@ -7,5 +7,11 @@
 
 void kernel_main() {
     constexpr uint32_t flag_addr = get_arg(args::flag_addr);
-    noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(flag_addr), 1);
+#ifdef ARCH_QUASAR
+    // The sender's NoC write does not update this core's L1 cache, so poll the flag uncached.
+    constexpr uint32_t flag_read_addr = flag_addr + MEM_L1_UNCACHED_BASE;
+#else
+    constexpr uint32_t flag_read_addr = flag_addr;
+#endif
+    noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(flag_read_addr), 1);
 }
