@@ -1,12 +1,12 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The online expert placement planner on the host, no device: budget, partners, replica label rows, ledger mapping.
+"""The online expert placement planner on the host, no device: budgets, partners, replica label rows, ledger mapping.
 
 Counts are synthetic: four hot experts on chip 0 in the first half of the layers, which swaps spread over the column,
 and in the second half one expert on chip 9 hotter than a whole chip's traffic, which only a replica splits. The
-layers want more moves than the per-chip budget allows, so the budget is what stops the plan. Each case runs with 8
-slots per chip (swaps only) and with one spare slot per chip (swaps and replica copies).
+layers want more moves than the budget allows, so the budget is what stops the plan. Each case runs with 8 slots per
+chip (swaps, limited per chip) and with one spare slot per chip (replica copies, limited per ring link).
 """
 
 from types import SimpleNamespace
@@ -16,9 +16,11 @@ import torch
 
 from models.demos.ergo_d_p.tt import expert_placement
 from models.demos.ergo_d_p.tt.expert_placement import (
+    COPIES_PER_LINK,
     COUNT_DECAY,
-    MOVES_PER_CHIP,
+    SWAPS_PER_CHIP,
     OnlineExpertSwaps,
+    copy_route,
     expert_counts,
     label_rows,
     layer_us,
@@ -78,22 +80,38 @@ def test_plan_keeps_budget_and_columns(start, spare):
                 block = labels[row, 0, col * 32 : (col + 1) * 32]
                 labels[row, :, col * 32 : (col + 1) * 32] = block[torch.randperm(32, generator=generator)]
     counts = skewed_counts()
-    moves, after, joined, _ = plan_moves(labels, counts, MESH_SHAPE, epc)
+    moves, after, busiest, _ = plan_moves(labels, counts, MESH_SHAPE, epc)
     chips = [(a // epc, b // epc) for _, _, a, b in moves]
-    applied = torch.zeros(CHIPS, dtype=torch.long)
+    load = {}
     for pair in chips:
-        applied[list(pair)] += 1
+        for key in copy_route(*pair, MESH_SHAPE[0], load)[2] if spare else pair:
+            load[key] = load.get(key, 0) + 1
+    budget = COPIES_PER_LINK if spare else SWAPS_PER_CHIP
 
     assert moves, "skewed counts planned no move"
-    assert torch.equal(joined, applied), f"planner counted {joined.tolist()}, moves join {applied.tolist()}"
-    assert int(joined.max()) == MOVES_PER_CHIP, f"budget {MOVES_PER_CHIP} not reached: {joined.tolist()}"
+    assert busiest == max(load.values()) == budget, f"budget {budget}, planner counted {busiest}, moves give {load}"
     assert all(a != b and a // MESH_SHAPE[0] == b // MESH_SHAPE[0] for a, b in chips), f"cross-column move: {chips}"
     assert torch.equal(after // column, labels // column), "an expert or replica left its column"
     assert modeled_us(after, counts, epc) < modeled_us(labels, counts, epc), "moves did not lower the busiest chips"
-    copies = [(a, b) for _, kind, a, b in moves if kind == "copy"]
-    assert bool(copies) == bool(spare), f"{len(copies)} replica copies with {spare} spare slots"
-    assert all(a % epc < HOMES_PER_CHIP <= b % epc for a, b in copies), f"copy not home -> spare: {copies}"
+    assert {kind for _, kind, _, _ in moves} == {
+        "copy" if spare else "swap"
+    }, f"moves with {spare} spare slots: {moves}"
+    if spare:
+        targets = [(row, b) for row, _, _, b in moves]
+        assert all(a % epc < HOMES_PER_CHIP <= b % epc for _, _, a, b in moves), f"copy not home -> spare: {moves}"
+        assert len(set(targets)) == len(targets), f"two copies write one slot: {moves}"
     assert torch.equal(replay(labels, moves, epc), owners(after, epc * CHIPS)), "moves do not give the new table"
+
+
+def test_copy_route_balances_the_ring():
+    rows, first, load = MESH_SHAPE[0], 2 * MESH_SHAPE[0], {}
+    assert copy_route(first, first + 1, rows, load) == (0, 1, [(first, 0)])
+    assert copy_route(first, first + 3, rows, load) == (1, 1, [(first, 1)])
+    around = [copy_route(first + 1, first + 3, rows, load)]
+    for link in around[0][2]:
+        load[link] = 1
+    around.append(copy_route(first + 1, first + 3, rows, load))
+    assert [links for _, _, links in around] == [[(first + 1, 0), (first + 2, 0)], [(first + 1, 1), (first, 1)]]
 
 
 def test_label_rows_are_replica_cycles():
@@ -127,21 +145,21 @@ def test_cold_replica_is_freed():
 @pytest.mark.parametrize("spare", [0, 1], ids=["no-spare", "spare"])
 def test_balanced_counts_plan_nothing(spare):
     labels = home_table(spare)
-    moves, after, joined, freed = plan_moves(
+    moves, after, busiest, freed = plan_moves(
         labels, torch.full((LAYERS, EXPERTS), 160), MESH_SHAPE, HOMES_PER_CHIP + spare
     )
-    assert moves == [] and freed == 0 and int(joined.sum()) == 0 and torch.equal(after, labels)
+    assert moves == [] and freed == 0 and busiest == 0 and torch.equal(after, labels)
 
 
 def test_row_partners_when_allowed(monkeypatch):
     monkeypatch.setattr(expert_placement, "PARTNER_AXES", (0, 1))
     labels = home_table(0)
-    moves, _, joined, _ = plan_moves(labels, skewed_counts(), MESH_SHAPE, HOMES_PER_CHIP)
+    moves, _, busiest, _ = plan_moves(labels, skewed_counts(), MESH_SHAPE, HOMES_PER_CHIP)
     chips = [(a // HOMES_PER_CHIP, b // HOMES_PER_CHIP) for _, _, a, b in moves]
     rows = MESH_SHAPE[0]
     assert all(a % rows == b % rows or a // rows == b // rows for a, b in chips), f"partner off row and column: {chips}"
     assert any(a // rows != b // rows for a, b in chips), "row partners allowed but never used"
-    assert int(joined.max()) <= MOVES_PER_CHIP
+    assert busiest <= SWAPS_PER_CHIP
 
 
 def test_counts_map_back_to_experts():
@@ -175,7 +193,7 @@ def test_plan_averages_counts_until_reset(monkeypatch):
     monkeypatch.setattr(
         expert_placement,
         "plan_moves",
-        lambda labels, counts, *_: planned.append(counts) or ([], labels, torch.zeros(CHIPS), 0),
+        lambda labels, counts, *_: planned.append(counts) or ([], labels, 0, 0),
     )
     swaps = OnlineExpertSwaps(
         SimpleNamespace(
