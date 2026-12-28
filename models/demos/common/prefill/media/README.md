@@ -122,6 +122,11 @@ With `PREFILL_MEDIA_MAX_REFS` = K > 0 (the same on every rank and in the engine;
 and up to K `MediaRef(chunk_index, start_pos, end_pos, media_key)` records (layout in `prefill_chunk.py`). The D2D,
 D2H and indices records keep their sizes.
 
+With `PREFILL_ROPE_OFFSET=1` (an adapter with `supports_rope_offset`, one chunk per forward) every chunk record
+carries a fourth word, the engine's M-RoPE offset of the media before the chunk, so H2D, D2D and D2H records grow by
+4 B. The D2D record also ends with the chunk's image grids (`media_grid_words`, 1 + 3K words), which the first rank
+reads from its stored values and later ranks position their media tokens by; D2H acks leave them out.
+
 - **Validate.** The runner decodes the refs and checks them with `validate_media_refs`: each overlaps a non-empty
   chunk of the forward, and they come in chunk order, then position order, without overlaps. A runtime may rely on
   that order.

@@ -127,8 +127,8 @@ class TtGlm54Transformer(TtPrefillTransformer):
             )
             self.loop_index_sets = [ttnn.allocate_tensor_on_device(spec, self.mesh_device) for _ in range(num_sets)]
 
-        # Media (first rank): the runtime arms media_refs_hook for one forward, whose image rows are read from
-        # media_embedding_reader; a chunk whose rows cannot be served is reported to chunk_failure_sink (None raises).
+        # Media (first rank): the runtime arms media_refs_hook, (refs, rows_of) from fetch_images, for one forward; a
+        # chunk whose rows cannot be served is reported to chunk_failure_sink (None raises).
         self.media_embedding_reader = None
         self.media_refs_hook = None
         self.chunk_failure_sink = None
@@ -357,10 +357,11 @@ class TtGlm54Transformer(TtPrefillTransformer):
 
     def forward(self, token_ids, *args, **kwargs):
         """``TtPrefillTransformer.forward``. With ``media_refs_hook`` armed (first rank, eager), the chunk's token
-        embeddings at the refs' positions are replaced with image rows, then the layers run on that embedding. Traced
-        (``traces_media``), it splices the rows ``stage_media`` wrote. With ``input_is_embedded`` (MTP's union trunk) it
-        splices that embedding, which the splice never writes."""
-        media_refs, self.media_refs_hook = self.media_refs_hook, None
+        embeddings at the refs' positions are replaced with their fetched rows, then the layers run on that embedding.
+        Traced (``traces_media``), it splices the rows ``stage_media`` wrote. With ``input_is_embedded`` (MTP's union
+        trunk) it splices that embedding, which the splice never writes."""
+        media_refs, rows_of = self.media_refs_hook or ((), None)
+        self.media_refs_hook = None
         if media_refs:
             self._check_media()
             chunk = PrefillChunk(kwargs.get("cache_user_id", 0), kwargs["actual_start"], kwargs["actual_end"])
@@ -370,7 +371,7 @@ class TtGlm54Transformer(TtPrefillTransformer):
             if self.traces_media:
                 token_ids = splice_media(token_ids, self._media_buffers)
             else:
-                token_ids = self._splice_media(token_ids, [chunk], media_refs)
+                token_ids = self._splice_media(token_ids, [chunk], media_refs, rows_of)
             kwargs["input_is_embedded"] = True
         return super().forward(token_ids, *args, **kwargs)
 
@@ -413,22 +414,37 @@ class TtGlm54Transformer(TtPrefillTransformer):
             by_position=True,
         )
 
+    def fetch_images(self, chunks, media_refs, with_grids: bool = False) -> tuple:
+        """The refs whose rows can be served and ``rows_of`` for stage_media, read from ``media_embedding_reader``, and
+        with ``with_grids`` each such ref's (start, rows, columns) from its stored value's header. A chunk whose rows
+        cannot be served, or with ``with_grids`` a value without a grid, keeps its token embeddings and fails alone
+        (fetch_media, report_failed)."""
+        self._check_media()
+        if self.media_embedding_reader is None:
+            raise ValueError("media refs need a media_embedding_reader")
+        grids, rows = {}, image_rows(media_format, self.embed.emb_dim)
+
+        def decode(key, buf):
+            got = rows(key, buf)
+            if with_grids:
+                grid = grids[key] = media_format.Header.read(buf).grid
+                if grid is None:
+                    raise ValueError(f"media key {key.hex()} has no token grid")
+                if grid[0] * grid[1] != len(got):
+                    raise ValueError(f"grid {grid[0]}x{grid[1]} does not hold the stored value's {len(got)} tokens")
+            return got
+
+        refs, rows_of, failed = fetch_media(
+            self.media_embedding_reader, media_refs, decode, self.chunk_failure_sink, self.media_failures
+        )
+        report_failed(chunks, failed, self.chunk_failure_sink, self.media_failures)
+        return refs, rows_of, tuple((r.start_pos, *grids[r.media_key]) for r in refs) if with_grids else ()
+
     def stage_media(self, chunks, media_refs, rows_of=None) -> bool:
         """Write the image rows of ``media_refs`` into the splice's buffers, or clear them when no ref has rows; returns
-        whether any ref has rows. ``rows_of(ref)`` gives a ref's rows; by default they are read from
-        ``media_embedding_reader``, and a chunk whose rows cannot be served keeps its token embeddings and fails alone
-        (fetch_media, report_failed)."""
-        failed = {}
+        whether any ref has rows. ``rows_of(ref)`` gives a ref's rows; by default they are fetched (fetch_images)."""
         if media_refs and rows_of is None:
-            if self.media_embedding_reader is None:
-                raise ValueError("media refs need a media_embedding_reader")
-            media_refs, rows_of, failed = fetch_media(
-                self.media_embedding_reader,
-                media_refs,
-                image_rows(media_format, self.embed.emb_dim),
-                self.chunk_failure_sink,
-                self.media_failures,
-            )
+            media_refs, rows_of, _ = self.fetch_images(chunks, media_refs)
         if media_refs:
             sp = tuple(self.mesh_device.shape)[self.sp_axis]
             rows = self._media_rows // len(chunks)
@@ -438,7 +454,6 @@ class TtGlm54Transformer(TtPrefillTransformer):
             self._media_buffers.refill(plan)
         elif self._media_buffers is not None:
             self._media_buffers.clear()
-        report_failed(chunks, failed, self.chunk_failure_sink, self.media_failures)
         return bool(media_refs)
 
     def warm_media(self, refs, chunk_size: int) -> None:

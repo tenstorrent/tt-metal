@@ -22,6 +22,7 @@ from models.demos.common.prefill.prefill_chunk import (
     INVALID_SLOT,
     PrefillChunk,
     forward_metadata_words,
+    media_grid_word_count,
     metadata_size_bytes,
     packed_warmup_plan,
     partial_chunk_counts,
@@ -155,6 +156,9 @@ class TtPrefillRuntimeConfig:
     # opens its mesh with the block's fabric payload (moe_impl.moe_block_fabric_payload_size).
     moe_impl: Optional[str] = None
     media_max_refs: int = 0
+    # The chunk record carries the engine's M-RoPE offset (PREFILL_ROPE_OFFSET), and a later rank's D2D record with
+    # media the chunk's image grids.
+    rope_offset: bool = False
 
     @property
     def sp_factor(self) -> int:
@@ -254,7 +258,7 @@ class TtPrefillRuntime:
         #   _mtp_is_caller_filled — the same for _trace_mtp_tokens and claim_persistent_overhang()
         #   _trace_metadata   — 3 persistent 1-element uint32 tensors (slot_id, actual_start, actual_end)
         #   _trace_metadata_msg — persistent packed uint32 tensor holding the same three words (plus
-        #                       provided_levels on a downstream MTP rank);
+        #                       rope_offset, and provided_levels on a downstream MTP rank);
         #                       the D2H layer-ack ships it as the record, so it needs an address the
         #                       capture can bake in (the per-chunk socket tensor moves every chunk)
         #   _trace_d2h_service — the D2H ack service baked into the capture by set_d2h_ack_service()
@@ -1450,24 +1454,28 @@ class TtPrefillRuntime:
             mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh_device),
         )
 
+    def _received_words(self) -> int:
+        """The single-chunk metadata message this rank receives, in words: the persistent record, then a first rank's
+        ``media_max_refs`` ref slots or, with ``rope_offset``, a later rank's image grids."""
+        cfg = self.config
+        if cfg.is_first_rank:
+            return metadata_size_bytes(1, cfg.media_max_refs, cfg.rope_offset) // 4
+        grids = media_grid_word_count(cfg.media_max_refs) if cfg.rope_offset else 0
+        return self._trace_metadata_msg.shape[-1] + grids
+
     def _warm_metadata_msg(self, words: tuple) -> ttnn.Tensor:
-        """A received metadata message for the single-chunk warm pass: ``words``, padded on a first rank to the
-        width its H2D metadata has with ``media_max_refs`` ref slots after the chunk record."""
-        width = len(words)
-        if self.config.is_first_rank and self.config.media_max_refs:
-            width = max(width, metadata_size_bytes(1, self.config.media_max_refs) // 4)
-        return self._meta_words_dev(words + (0,) * (width - len(words)))
+        """A received metadata message for the single-chunk warm pass: ``words``, padded to the width this rank
+        receives."""
+        return self._meta_words_dev(words + (0,) * (self._received_words() - len(words)))
 
     def _leading_record(self, metadata_msg: ttnn.Tensor) -> ttnn.Tensor:
-        """metadata_msg's leading words, as many as the persistent record holds: a first rank with media refs
-        receives its chunk record followed by the refs. metadata_msg itself when it is already that wide. Any other
-        width raises: only that first rank's message, of ``media_max_refs`` ref slots, is wider than the record."""
+        """metadata_msg's leading words, as many as the persistent record holds, or metadata_msg itself when it is
+        already that wide. Any width but that or the received one (_received_words) raises."""
         width = self._trace_metadata_msg.shape[-1]
         got = metadata_msg.shape[-1]
         if got == width:
             return metadata_msg
-        cfg = self.config
-        want = metadata_size_bytes(1, cfg.media_max_refs) // 4 if cfg.is_first_rank and cfg.media_max_refs else width
+        want = self._received_words()
         if got != want:
             raise ValueError(
                 f"metadata message of {got} words: the traced record holds {width}, this rank sends {want}"
@@ -2220,9 +2228,11 @@ class TtPrefillRuntime:
         self._trace_metadata = ChunkMetadata(self._meta1_dev(0), self._meta1_dev(0), self._meta1_dev(chunk))
         # Same three words packed, for the D2H ack record. Allocated whether or not the ack is wired:
         # set_d2h_ack_service() runs after compile(), and the capture needs an address that predates it.
-        # A downstream MTP rank receives a fourth word (provided_levels) and forwards it, so its
-        # record is as wide as the D2D message it is copied from.
-        words = (0, 0, chunk, 0) if self.config.mtp_levels and not self.config.is_first_rank else (0, 0, chunk)
+        # With rope_offset the record has a fourth word, the offset. A downstream MTP rank receives a
+        # provided_levels word after them and forwards it, so its record is as wide as the D2D message it is
+        # copied from, less any image grids.
+        level_words = 1 if self.config.mtp_levels and not self.config.is_first_rank else 0
+        words = (0, 0, chunk) + (0,) * (self.config.rope_offset + level_words)
         self._trace_metadata_msg = self._meta_words_dev(words)
 
         controller = SubDeviceTraceController(self.mesh_device)

@@ -138,7 +138,7 @@ def _parse_media(spec: str) -> list:
 
 def _load_env_config(check_budget: bool = True) -> None:
     global SP_FACTOR, CHUNK_SIZE, MAX_SEQ_LEN, NUM_LAYERS, ADAPTER, NUM_ACK_LAYERS, MTP_LEVELS
-    global MTP_DECODE_LEVELS, FORWARD_CHUNKS, H2D_METADATA_SIZE_BYTES, MEDIA_MAX_REFS, MEDIA, PASS_SCHEDULE
+    global MTP_DECODE_LEVELS, FORWARD_CHUNKS, H2D_METADATA_SIZE_BYTES, MEDIA_MAX_REFS, MEDIA, PASS_SCHEDULE, ROPE_OFFSET
     # The host payload is one row per SP chip, in SP order, whichever mesh axis SP runs on; the
     # runner's H2D mapper places the rows, so the producer needs only the factor.
     SP_FACTOR = int(os.environ.get("PREFILL_SP", 8))
@@ -154,7 +154,9 @@ def _load_env_config(check_budget: bool = True) -> None:
     # positions of every request; the runner reads them from the metadata as the engine would send them.
     MEDIA_MAX_REFS = int(os.environ.get("PREFILL_MEDIA_MAX_REFS", 0))
     assert MEDIA_MAX_REFS >= 0, f"PREFILL_MEDIA_MAX_REFS={MEDIA_MAX_REFS} must be >= 0"
-    H2D_METADATA_SIZE_BYTES = metadata_size_bytes(FORWARD_CHUNKS, MEDIA_MAX_REFS)
+    # The stub reader's images are one row of tokens, which shifts no position: every chunk's rope_offset is 0.
+    ROPE_OFFSET = os.environ.get("PREFILL_ROPE_OFFSET", "0") == "1"
+    H2D_METADATA_SIZE_BYTES = metadata_size_bytes(FORWARD_CHUNKS, MEDIA_MAX_REFS, ROPE_OFFSET)
     MEDIA = _parse_media(os.environ.get("PREFILL_PRODUCER_MEDIA", ""))
     assert not MEDIA or MEDIA_MAX_REFS, "PREFILL_PRODUCER_MEDIA needs PREFILL_MEDIA_MAX_REFS > 0"
     # Every chunk of a forward may sit at the same positions (one per slot), so size K for the busiest window.
@@ -201,7 +203,7 @@ def _media_refs(chunks, prompt_lens) -> list:
 
 def _pack_metadata(chunks, refs=()) -> bytes:
     validate_media_refs(refs, chunks)
-    return pack_forward_metadata(chunks, FORWARD_CHUNKS, refs, MEDIA_MAX_REFS)
+    return pack_forward_metadata(chunks, FORWARD_CHUNKS, refs, MEDIA_MAX_REFS, 0 if ROPE_OFFSET else None)
 
 
 def _push(service, expect_bytes: int, tokens, mtp_tokens, metadata: bytes) -> None:
@@ -306,7 +308,7 @@ def _shutdown_payload() -> tuple:
     mtp = _mtp_rows([], 0)
     if mtp is not None:
         mtp = np.concatenate([mtp] * FORWARD_CHUNKS, axis=-1)  # one block per chunk position
-    return rows, mtp, sentinel_metadata(SHUTDOWN_WORD, FORWARD_CHUNKS, MEDIA_MAX_REFS)
+    return rows, mtp, sentinel_metadata(SHUTDOWN_WORD, FORWARD_CHUNKS, MEDIA_MAX_REFS, ROPE_OFFSET)
 
 
 def _mtp_rows(pool, actual_start: int, actual_isl=None, actual_end=None):

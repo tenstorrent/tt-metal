@@ -98,6 +98,8 @@ class PrefillRunParams:
     loop_passes: Optional[tuple] = None
     # Most media refs per forward in the first rank's H2D metadata, PREFILL_MEDIA_MAX_REFS; 0 = no media.
     media_max_refs: int = 0
+    # PREFILL_ROPE_OFFSET: the chunk record carries the engine's M-RoPE offset.
+    rope_offset: bool = False
     # Sparse indexer keys only. None preserves the adapter's default, independently of the primary KV cache.
     indexer_cache_dtype: Optional[ttnn.DataType] = None
 
@@ -162,6 +164,9 @@ class PrefillModelAdapter(ABC):
     supports_mtp: bool = False
     # The runtime's prefill_forward / prefill_chunk take media_refs on the first rank (PREFILL_MEDIA_MAX_REFS > 0).
     supports_media: bool = False
+    # Positions media by M-RoPE: prefill_chunk takes the chunk's rope_offset (PREFILL_ROPE_OFFSET=1) and, on a later
+    # rank, the first rank's media_grids, which a first rank exposes as runtime.media_grids.
+    supports_rope_offset: bool = False
     supports_tp_shard_kv: bool = False
     # Builds any missing TTNN weight-cache pieces from the HF checkpoint (PREFILL_HF_MODEL) at start-up.
     builds_missing_weight_cache: bool = False
