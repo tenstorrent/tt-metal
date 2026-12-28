@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <gtest/gtest.h>
+#include <sched.h>
 
 #include <algorithm>
 #include <array>
@@ -135,6 +136,39 @@ TEST(ThreadPoolTest, ParallelForUsesWorkers) {
     });
     auto on_caller = std::count(ran_on.begin(), ran_on.end(), std::this_thread::get_id());
     EXPECT_LT(on_caller, static_cast<int64_t>(ran_on.size()));
+}
+
+// A pool sized by thread count, like the profiler's, has no device per worker: its workers spread over the
+// allowed CPUs, one each, instead of crowding into the first devices' CPU blocks.
+TEST(ThreadPoolTest, ThreadCountPoolSpreadsWorkers) {
+    cpu_set_t allowed;
+    CPU_ZERO(&allowed);
+    ASSERT_EQ(sched_getaffinity(0, sizeof(allowed), &allowed), 0);
+    const uint32_t num_threads = std::min<uint32_t>(4, CPU_COUNT(&allowed));
+    auto thread_pool = create_device_bound_thread_pool(DEFAULT_CONTEXT_ID, num_threads);
+    std::vector<std::vector<uint32_t>> worker_cpus(num_threads);
+    for (uint32_t worker = 0; worker < num_threads; worker++) {
+        thread_pool->enqueue(
+            [&worker_cpus, worker]() {
+                cpu_set_t mask;
+                CPU_ZERO(&mask);
+                sched_getaffinity(0, sizeof(mask), &mask);
+                for (uint32_t cpu = 0; cpu < CPU_SETSIZE; cpu++) {
+                    if (CPU_ISSET(cpu, &mask)) {
+                        worker_cpus[worker].push_back(cpu);
+                    }
+                }
+            },
+            worker);
+    }
+    thread_pool->wait();
+    std::vector<uint32_t> cpus;
+    for (const auto& worker : worker_cpus) {
+        ASSERT_EQ(worker.size(), 1u);
+        cpus.push_back(worker.front());
+    }
+    std::sort(cpus.begin(), cpus.end());
+    EXPECT_EQ(std::unique(cpus.begin(), cpus.end()), cpus.end());
 }
 
 // Worker placement over explicit per-node CPU lists, as thread_binding::pick_cpu sees them.

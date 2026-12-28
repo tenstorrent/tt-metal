@@ -245,9 +245,10 @@ void release_cpus(
 
 // Picks a CPU for the pool's next worker and counts it as taken; pool_cpus: the CPUs the pool holds so far.
 // Sets affinity to the CPUs the worker may run on: the device's whole block when it has one, else the picked CPU.
+// A worker with no device, as in a pool sized by thread count, takes the least-used allowed CPU.
 uint32_t reserve_cpu_for_physical_device(
     ContextId context_id,
-    uint32_t physical_device_id,
+    std::optional<uint32_t> physical_device_id,
     const std::vector<uint32_t>& pool_cpus,
     std::vector<uint32_t>& affinity) {
     auto& placement = cpu_placement();
@@ -275,12 +276,12 @@ uint32_t reserve_cpu_for_physical_device(
     int numa_node = -1;
     std::optional<DeviceSlot> slot;
     auto& cluster = MetalContext::instance(context_id).get_cluster();
-    if (physical_device_id < cluster.number_of_devices() &&
+    if (physical_device_id && *physical_device_id < cluster.number_of_devices() &&
         cluster.get_target_device_type() == tt::TargetDevice::Silicon &&
         !MetalContext::instance(context_id).rtoptions().get_simulator_enabled()) {
         static const std::unordered_map<int, DeviceSlot> host_slots = device_slots(host_pcie_device_numa_nodes());
         const auto& pcie_devices = cluster.get_chips_with_mmio();
-        const auto pcie = pcie_devices.find(cluster.get_associated_mmio_device(physical_device_id));
+        const auto pcie = pcie_devices.find(cluster.get_associated_mmio_device(*physical_device_id));
         if (pcie != pcie_devices.end()) {
             if (const auto it = host_slots.find(static_cast<int>(pcie->second)); it != host_slots.end()) {
                 numa_node = it->second.numa_node;
@@ -294,7 +295,25 @@ uint32_t reserve_cpu_for_physical_device(
         // CPU of its block, so another process keeping one of them busy does not stall it.
         size_t next_in_block = 0;
         affinity = device_cpu_block(cpu_cores_per_numa_node[numa_node], slot->slot, slot->num_slots);
+        static std::once_flag block_info;
+        std::call_once(block_info, [&] {
+            log_info(
+                tt::LogMetal,
+                "Device worker threads keep to their own device's block of {} CPUs on NUMA node {}.",
+                affinity.size(),
+                numa_node);
+        });
         return pick_cpu(affinity, pool_cpus, workers_per_cpu, next_in_block);
+    }
+    if (slot) {
+        static std::once_flag fallback_info;
+        std::call_once(fallback_info, [&] {
+            log_info(
+                tt::LogMetal,
+                "The process may run on only part of NUMA node {}, so device worker threads do not keep to "
+                "per-device CPU blocks and may share CPUs with other processes' workers.",
+                numa_node);
+        });
     }
     uint32_t cpu = 0;
     if (cpu_cores_per_numa_node.contains(numa_node)) {
@@ -308,7 +327,7 @@ uint32_t reserve_cpu_for_physical_device(
     } else {
         uint32_t num_threads = std::thread::hardware_concurrency();
         TT_FATAL(num_threads, "Could not detect the number of CPU cores on host.");
-        cpu = physical_device_id % num_threads;
+        cpu = physical_device_id.value_or(pool_cpus.size()) % num_threads;
         workers_per_cpu[cpu]++;
     }
     affinity = {cpu};
@@ -975,7 +994,7 @@ public:
 
         for (uint32_t i = 0; i < thread_count; i++) {
             cpu_reservation_.cpus.push_back(thread_binding::reserve_cpu_for_physical_device(
-                context_id, i, cpu_reservation_.cpus, cpu_reservation_.affinities[i]));
+                context_id, std::nullopt, cpu_reservation_.cpus, cpu_reservation_.affinities[i]));
             workers_.emplace_back(std::make_unique<NumaAwareExecutor>(
                 cpu_reservation_.affinities[i],
                 completion_,
