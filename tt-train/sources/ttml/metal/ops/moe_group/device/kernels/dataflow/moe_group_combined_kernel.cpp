@@ -586,12 +586,19 @@ void kernel_main() {
                 } else {
                     uint64_t row_noc = dispatched_addrgen.get_noc_addr(src, chunk_off_bytes);
                     noc_async_read(row_noc, dst + row_off, read_bytes);
-                    if (pad_bytes > 0U) {
-                        noc.async_write_zeros(src0_cb, pad_bytes, {.offset_bytes = row_off + read_bytes});
-                    }
                 }
             }
             noc_async_read_barrier();
+            // The tail of a row that ends inside its chunk starts where the row's bytes end, which is not a
+            // NoC-aligned address unless the row holds a multiple of 8 values. It is zeroed once the reads are in:
+            // a read that lands past its length must not overwrite the zeros.
+            if (pad_bytes > 0U) {
+                for (uint32_t r = 0; r < tt::constants::TILE_HEIGHT; ++r) {
+                    if (plan_l1_buf[r] != SENTINEL) {
+                        fill_zeros_from_any_offset(noc, cb_src0, pad_bytes, r * hidden_chunk_bytes + read_bytes);
+                    }
+                }
+            }
             noc.write_zeros_l1_barrier();
             cb_push_back(cb_src0, tiles_per_chunk);
         }

@@ -66,9 +66,11 @@
   # Tests of kernels whose bugs only the watcher reports, such as gumbel_sample's NOC write past its staging CB and
   # its missing atomic barrier (#62090), the atomic barrier in the partial-sum gather of grad_pow_sum and
   # frobenius_normalize (ClipGradNormTest.ManyGradients runs grad_pow_sum and clip_grads on many cores), plus rows
-  # running the kernel variants that the frozen-grad skip flags of rmsnorm_bw, layernorm_bw and sdpa_bw compile. This
-  # job doesn't pass enable-watcher, so the cmd sets the same four variables enable-watcher would; without them the
-  # watcher's device-side checks are compiled out.
+  # running the kernel variants that the frozen-grad skip flags of rmsnorm_bw, layernorm_bw and sdpa_bw compile, and
+  # MoeUngroupTest.RowWidthNotAMultipleOf8, where moe_group has cores without a block, which must skip the tilize
+  # helper, and zero-fills a row's tail from an address that is not NoC-aligned. This job doesn't pass
+  # enable-watcher, so the cmd sets the same four variables enable-watcher would; without them the watcher's
+  # device-side checks are compiled out.
   cmd: |
     mkdir -p generated/test_reports
     export TT_METAL_WATCHER=2 TT_METAL_WATCHER_APPEND=1
@@ -85,6 +87,7 @@
     filter="$filter:*SDPABackwardSkipTest.*/FrozenV:*SDPABackwardSkipTest.*/OnlyV_Balanced"
     filter="$filter:*SDPABackwardSkipTest.*/Gate_OnlyV:*SDPABackwardSkipTest.*/Gate_QAndGate_Balanced"
     filter="$filter:*SDPABackwardSkipTest.*/Gate_OnlyGate_SmallV"
+    filter="$filter:MoeUngroupTest.RowWidthNotAMultipleOf8"
     build/tt-train/tests/ttml_tests --gtest_output=xml:generated/test_reports/ctest_report.xml --gtest_filter="$filter"
   skus:
     bh_p150b_civ2:

@@ -212,47 +212,23 @@ void kernel_main() {
 
                 // (2) Read existing rows from ungrouped DRAM into cb_existing_rm.
                 // CB has 32 pages per chunk (asymmetric, one page per row).
-                // For the last chunk, chunk_bytes < hidden_chunk_bytes when h
-                // isn't tile-aligned — zero-pad the L1 tail so tilize sees
-                // zeros in the partial last tile column (otherwise it'd read
-                // uninit bytes that round-trip into the writer's RMW).
+                // The rows the plan skips (SENTINEL) and, when h isn't
+                // tile-aligned, the last chunk's bytes past a row's own stay as
+                // L1 holds them. They never reach `ungrouped`: compute works
+                // element by element (tilize, mul by the row's weight, add,
+                // untilize), and write_chunk writes back only each row's own
+                // bytes and skips the SENTINEL rows.
                 cb_reserve_back(cb_existing_rm, tt::constants::TILE_HEIGHT);
                 uint32_t existing_l1 = get_write_ptr(cb_existing_rm);
-                uint32_t pad_bytes = hidden_chunk_bytes - chunk_bytes;
-                bool zeros_pending = false;
                 for (uint32_t r = 0; r < tt::constants::TILE_HEIGHT; ++r) {
                     uint32_t flat = plan_buf[r];
-                    uint32_t row_buf = existing_l1 + r * hidden_chunk_bytes;
                     if (flat == SENTINEL) {
-                        // Skipped row — fill via NOC DMA so tilize sees zeros.
-                        fill_zeros_async(noc, cb_existing_rm, hidden_chunk_bytes, r * hidden_chunk_bytes);
-                        zeros_pending = true;
                         continue;
                     }
                     uint64_t dst_noc = ungrouped_addrgen.get_noc_addr(flat, chunk * hidden_chunk_bytes);
-                    noc_async_read(dst_noc, row_buf, chunk_bytes);
+                    noc_async_read(dst_noc, existing_l1 + r * hidden_chunk_bytes, chunk_bytes);
                 }
                 noc_async_read_barrier();
-                // Zero the partial-last-tile tail AFTER the reads complete:
-                // doing it before the barrier would race with NOC writes that
-                // can land slightly after their request size due to packet
-                // alignment, overwriting the pad with neighbour-row bytes.
-                if (pad_bytes > 0U) {
-                    for (uint32_t r = 0; r < tt::constants::TILE_HEIGHT; ++r) {
-                        uint32_t flat = plan_buf[r];
-                        if (flat == SENTINEL) {
-                            continue;
-                        }
-                        fill_zeros_async(noc, cb_existing_rm, pad_bytes, r * hidden_chunk_bytes + chunk_bytes);
-                        zeros_pending = true;
-                    }
-                }
-                if (zeros_pending) {
-                    // SENTINEL and pad fills went through async_write_zeros; one
-                    // barrier covers the whole batch and restores the write path
-                    // (Quasar zero mode) before write_chunk's NoC writes.
-                    noc.write_zeros_l1_barrier();
-                }
                 cb_push_back(cb_existing_rm, tt::constants::TILE_HEIGHT);
             };
 

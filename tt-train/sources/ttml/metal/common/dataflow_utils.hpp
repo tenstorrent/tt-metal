@@ -13,6 +13,8 @@
 #include "api/debug/dprint.h"
 #include "api/debug/dprint_pages.h"
 #include "api/tile_constants.h"
+#include "ttnn/cpp/ttnn/kernel_lib/l1_helpers.hpp"
+#include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/pipes/pipe_common.hpp"
 #include "ttnn/operations/kernel_helper_functions/pad_tile.hpp"
 
 #ifndef FORCE_INLINE
@@ -178,6 +180,33 @@ inline void fill_reserved_tiles_with_zero(uint32_t cb_id, uint32_t start_slot, u
 inline void fill_zeros_async(const Noc& noc, uint32_t cb_id, uint32_t bytes, uint32_t offset_bytes = 0) {
     CircularBuffer cb(cb_id);
     noc.async_write_zeros(cb, bytes, {.offset_bytes = offset_bytes});
+}
+
+/**
+ * Zero-fill an L1 region of a CB that may start at an address the NoC cannot take.
+ * Noc::async_write_zeros needs a destination aligned to NOC_L1_READ_ALIGNMENT_BYTES, so the core stores the bytes
+ * up to the next aligned address itself and the NoC zeroes the rest. The stored bytes have reached L1 when it
+ * returns, so the caller may push the CB. Call it once no NoC read into the same region is in flight, and pair it
+ * with noc.write_zeros_l1_barrier() when it returns true.
+ *
+ * @return true when a NoC zero-write was issued.
+ */
+inline bool fill_zeros_from_any_offset(const Noc& noc, uint32_t cb_id, uint32_t bytes, uint32_t offset_bytes) {
+    const uint32_t start = get_write_ptr(cb_id) + offset_bytes;
+    uint32_t head = (NOC_L1_READ_ALIGNMENT_BYTES - start % NOC_L1_READ_ALIGNMENT_BYTES) % NOC_L1_READ_ALIGNMENT_BYTES;
+    if (head > bytes) {
+        head = bytes;
+    }
+    if (head > 0U) {
+        dataflow_kernel_lib::fill_l1_range<sizeof(uint8_t)>(start, head, 0U);
+        // cb_push_back signals through a register outside L1, which the core's stores to L1 are not ordered with.
+        dataflow_kernel_lib::l1_stores_landed(start + head - 1U);
+    }
+    if (bytes == head) {
+        return false;
+    }
+    fill_zeros_async(noc, cb_id, bytes - head, offset_bytes + head);
+    return true;
 }
 
 // Fills a tile (32x32 bfloat16 values) with a single bfloat16 value.

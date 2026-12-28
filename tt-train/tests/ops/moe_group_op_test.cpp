@@ -7,7 +7,9 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <tt-metalium/data_formats/bfloat16.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/data_formats/tilize_utils.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tuple>
 #include <vector>
@@ -18,6 +20,7 @@
 #include "moe_test_utils.hpp"
 #include "test_utils/moe_group_capacity.hpp"
 #include "test_utils/program_cache.hpp"
+#include "ttnn/tensor/host_buffer/functions.hpp"
 
 namespace {
 
@@ -195,6 +198,7 @@ ttml::test_utils::moe::MoeHostInputs make_inputs(
 // Host-side copies of the device op's outputs, as plain arrays.
 struct DeviceOutputs {
     std::vector<float> grouped;         // [T_cap * H]
+    std::vector<bfloat16> grouped_padded;  // [T_cap * W_padded]: the buffer row by row, tile padding included
     std::vector<float> grouped_scores;  // [T_cap]
     std::vector<uint32_t> k_slot;       // [T_cap]
     std::vector<uint32_t> counts;       // [E_local]
@@ -202,6 +206,7 @@ struct DeviceOutputs {
     std::vector<uint32_t> plan;         // [T_cap]
     uint32_t T_cap{};
     uint32_t H{};
+    uint32_t W_padded{};  // H rounded up to whole tiles
 };
 
 DeviceOutputs read_outputs(const ttml::metal::MoeGroupResult& result) {
@@ -213,6 +218,12 @@ DeviceOutputs read_outputs(const ttml::metal::MoeGroupResult& result) {
     out.T_cap = static_cast<uint32_t>(grouped_xt.shape(2));
     out.H = static_cast<uint32_t>(grouped_xt.shape(3));
     out.grouped.assign(grouped_xt.begin(), grouped_xt.end());
+    // to_xtensor drops the tile padding, so the buffer is also kept as the device holds it.
+    const auto grouped_host = grouped.cpu(/*blocking=*/true);
+    const auto grouped_tiles = tt::tt_metal::host_buffer::get_as<const bfloat16>(grouped_host);
+    out.W_padded = tt::round_up(out.H, tt::constants::TILE_WIDTH);
+    out.grouped_padded =
+        untilize_nfaces(std::vector<bfloat16>(grouped_tiles.begin(), grouped_tiles.end()), out.T_cap, out.W_padded);
 
     auto gs_xt = ttml::core::to_xtensor(grouped_scores);
     out.grouped_scores.assign(gs_xt.begin(), gs_xt.end());
@@ -295,6 +306,9 @@ void expect_outputs_match_reference(
     // moe_group only reorders dispatched rows into the grouped layout — no math is
     // performed on the values — so each active grouped row must be bit-identical
     // to the bf16-roundtripped dispatched source. EXPECT_FLOAT_EQ is intentional.
+    // The tile padding past an active row's H values must be zero: the expert matmul reads whole tiles.
+    ASSERT_EQ(out.grouped_padded.size(), static_cast<size_t>(ref.t_cap) * out.W_padded);
+    uint32_t nonzero_padding = 0;
     for (uint32_t i = 0; i < ref.t_cap; ++i) {
         const uint32_t src = ref.plan[i];
         if (src == kSentinel)
@@ -304,7 +318,11 @@ void expect_outputs_match_reference(
             const float exp = disp_rt.flat(src * H + hh);
             EXPECT_FLOAT_EQ(got, exp) << "grouped[" << i << ", " << hh << "] (plan=" << src << ")";
         }
+        for (uint32_t hh = H; hh < out.W_padded; ++hh) {
+            nonzero_padding += static_cast<float>(out.grouped_padded[i * out.W_padded + hh]) != 0.0F ? 1U : 0U;
+        }
     }
+    EXPECT_EQ(nonzero_padding, 0U) << "nonzero values in the tile padding of grouped's active rows";
 }
 
 void check_against_reference(
@@ -330,6 +348,15 @@ TEST_F(MoeGroupTest, LargerH) {
 
 TEST_F(MoeGroupTest, NonTileAlignedH) {
     constexpr uint32_t D = 2, B = 1, S = 32, H = 80;
+    constexpr uint32_t E = 4, K = 2;
+    const std::vector<uint16_t> leids = {0, 1};
+    check_against_reference(make_inputs(D, B, S, H, E, K), leids, K);
+}
+
+// 20 values are 40 bytes: a row ends in the middle of a 16-byte word, so the zero-fill of its tail starts at an
+// address the NoC cannot take.
+TEST_F(MoeGroupTest, RowWidthNotAMultipleOf8) {
+    constexpr uint32_t D = 2, B = 1, S = 32, H = 20;
     constexpr uint32_t E = 4, K = 2;
     const std::vector<uint16_t> leids = {0, 1};
     check_against_reference(make_inputs(D, B, S, H, E, K), leids, K);
