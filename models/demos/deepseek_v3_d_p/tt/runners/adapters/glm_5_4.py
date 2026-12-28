@@ -52,6 +52,7 @@ class GLM54Adapter(GLM53Adapter):
     supports_packed_forward_indexer_indices = False
     supports_packed_forward_mtp = False
     supports_media = True
+    supports_index_key_folds = False
 
     def __init__(self):
         self._release_path = os.environ.get("GLM54_HF_MODEL")

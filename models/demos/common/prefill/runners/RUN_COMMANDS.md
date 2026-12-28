@@ -150,8 +150,9 @@ format and the same folds file:
 
 - `PREFILL_INDEXER_CACHE_DTYPE: "bfloat4_b"`
 - `PREFILL_KV_FOLDS`: path of the safetensors file of per-layer weight folds
-  (`models/demos/deepseek_v3_d_p/utils/kv_folds.py`). The runner refuses it with
-  another key format.
+  (`models/demos/deepseek_v3_d_p/utils/kv_folds.py`). The runner refuses it for
+  another model or key format, and a file that lacks the fold of a layer whose
+  index keys the run writes, the MTP layer included when MTP is on.
 
 Folded keys are clamped to ±7 and rounded to the nearest BFP4 value in the cache
 write, which stores the 1 in their last value exactly. The weight cache keeps

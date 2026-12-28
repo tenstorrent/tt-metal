@@ -344,6 +344,8 @@ if ADAPTER and "PREFILL_INDEXER_CACHE_DTYPE" in os.environ:
 
 # Decode must use the same folds file.
 KV_FOLDS_PATH = Path(os.environ["PREFILL_KV_FOLDS"]) if os.environ.get("PREFILL_KV_FOLDS") else None
+if ADAPTER and KV_FOLDS_PATH and not ADAPTER.supports_index_key_folds:
+    raise ValueError(f"{ADAPTER.name} does not support PREFILL_KV_FOLDS={KV_FOLDS_PATH}")
 
 # PREFILL_D2D_TIMING=1: every pipeline rank logs one D2D_TIMING line per chunk (run_request_loop) with the host clock's
 # view of three device points: its previous chunk's work done (post), this chunk's receive done (recv), and its

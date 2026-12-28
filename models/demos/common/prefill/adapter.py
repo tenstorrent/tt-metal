@@ -164,6 +164,8 @@ class PrefillModelAdapter(ABC):
     supports_mtp: bool = False
     # The runtime's prefill_forward / prefill_chunk take media_refs on the first rank (PREFILL_MEDIA_MAX_REFS > 0).
     supports_media: bool = False
+    # Folds the weights around BFP4 index keys (PREFILL_KV_FOLDS).
+    supports_index_key_folds: bool = False
     supports_tp_shard_kv: bool = False
     # Builds any missing TTNN weight-cache pieces from the HF checkpoint (PREFILL_HF_MODEL) at start-up.
     builds_missing_weight_cache: bool = False

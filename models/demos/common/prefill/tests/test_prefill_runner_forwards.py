@@ -46,6 +46,18 @@ def test_glm53_bfp4_migration_startup(monkeypatch, transport):
     assert settings["KV_FOLDS_PATH"] == Path("/folds/glm53.safetensors")
 
 
+@pytest.mark.parametrize("model", ["glm_5_4", "kimi_k3_1", "minimax_m3"])
+def test_index_key_folds_are_refused_by_other_models(monkeypatch, expect_error, tmp_path, model):
+    for key in ("PREFILL_MANIFEST", "GLM54_HF_MODEL", "PREFILL_HF_MODEL"):
+        monkeypatch.delenv(key, raising=False)
+    # GLM-5.4 then reads no release checkpoint.
+    monkeypatch.setenv("GLM53_HF_MODEL", str(tmp_path))
+    monkeypatch.setenv("PREFILL_MODEL", model)
+    monkeypatch.setenv("PREFILL_KV_FOLDS", "/folds/glm53.safetensors")
+    with expect_error(ValueError, f"{model} does not support PREFILL_KV_FOLDS"):
+        runpy.run_path(runner.__file__)
+
+
 class _Tensor:
     def is_allocated(self):
         return True
