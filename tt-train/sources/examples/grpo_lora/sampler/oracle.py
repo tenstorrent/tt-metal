@@ -109,12 +109,14 @@ def block_coin(block, coins):
 class Draw:
     """What the device should have drawn for one row, and the two log probabilities to judge it by."""
 
-    def __init__(self, token, nll_q22, exact_nll, mass, blocks):
+    def __init__(self, token, nll_q22, exact_nll, mass):
         self.token = token
         self.nll_q22 = nll_q22  # the fixed-point score the finish kernel reports
         self.exact_nll = exact_nll  # -ln Q(token), in float64
         self.mass = mass  # the drawn token's integer weight: its truncation bounds the error against softmax
-        self.blocks = blocks  # (total, peak exponent, candidate, candidate weight) per block
+
+    def __repr__(self):
+        return f"Draw(token={self.token}, nll={self.nll:.6f}, mass={self.mass})"
 
     @property
     def nll(self):
@@ -154,6 +156,6 @@ def draw(bits, table, coins, uniform):
             bits_q26 = log2_q26(total) - log2_q26(selected) + shift * (1 << 26)
             nll = 0 if bits_q26 <= 0 else (bits_q26 * 93032640 + (1 << 30)) >> 31
             exact = (math.log2(total) - math.log2(selected) + shift) * LN2
-            return Draw(i * BLOCK + index, nll, max(exact, 0.0), selected, summaries)
+            return Draw(i * BLOCK + index, nll, max(exact, 0.0), selected)
         target -= mass
     return None

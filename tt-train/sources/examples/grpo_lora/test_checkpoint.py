@@ -7,7 +7,7 @@
 import pytest
 import torch
 
-from grpo_lora.checkpoint import SETTINGS, factor_names, moments, param_groups
+from grpo_lora.checkpoint import LEARNING_RATE, SETTINGS, factor_names, moments, param_groups
 
 KEYS = [f"layers.0.qkv.lora.{p}.a" for p in ("q", "k", "v")] + ["layers.0.qkv.lora.q.b"]
 
@@ -20,7 +20,7 @@ def state(keys=KEYS, step=7, ids=None, names=True, **group):
     ids = list(range(len(keys))) if ids is None else ids
     optimizer = dict(
         state={i: slot(step, float(KEYS.index(key))) for i, key in zip(ids, keys, strict=True)},
-        param_groups=[dict(params=ids, **dict(SETTINGS, **group))],
+        param_groups=[dict(params=ids, **dict(SETTINGS, lr=1.0e-5, **group))],
     )
     if names:
         optimizer["param_names"] = dict(zip(ids, keys, strict=True))
@@ -31,6 +31,30 @@ def test_a_start_state_without_an_optimizer_gets_the_groups_it_would_have_had():
     groups = param_groups(dict(step=0, weights={}), KEYS)
     assert groups[0]["params"] == list(range(len(KEYS)))
     assert {k: groups[0][k] for k in SETTINGS} == SETTINGS
+    assert groups[0]["lr"] == LEARNING_RATE
+
+
+def test_the_learning_rate_is_the_checkpoints_own_unless_the_caller_gives_one():
+    assert param_groups(state(), KEYS)[0]["lr"] == 1.0e-5
+    assert param_groups(state(), KEYS, 3.0e-5)[0]["lr"] == 3.0e-5
+
+
+def test_settings_that_went_through_float32_still_match():
+    rounded = state(eps=torch.tensor(1.0e-8), betas=(torch.tensor(0.9), torch.tensor(0.999)))
+    assert param_groups(rounded, KEYS)[0]["betas"] == SETTINGS["betas"]
+
+
+@pytest.mark.parametrize("name", ["lr", *SETTINGS])
+def test_a_checkpoint_that_does_not_record_a_setting_is_refused(name):
+    silent = state()
+    del silent["optimizer"]["param_groups"][0][name]
+    with pytest.raises(ValueError):
+        param_groups(silent, KEYS)
+
+
+def test_an_adapter_without_moments_cannot_be_resumed():
+    with pytest.raises(ValueError):
+        moments(dict(step=7, weights={}), KEYS)
 
 
 def test_a_restored_factor_keeps_its_own_moments_whatever_order_the_keys_come_in():
@@ -59,7 +83,6 @@ def test_a_name_map_that_does_not_cover_the_factors_is_refused():
 @pytest.mark.parametrize(
     "broken",
     [
-        dict(lr=3.0e-5),
         dict(betas=(0.9, 0.95)),
         dict(weight_decay=0.01),
         dict(eps=1.0e-6),

@@ -35,7 +35,10 @@ the gradient, `token_mean` the comparable per-token loss.
 `commit` returns the new step, or `None` where the window held nothing to train on: every token
 rejected by the cutoff, or every group scored uniformly. That is a skip and not a failure. AdamW does
 not step, the adapter keeps its version, and the caller refills and opens another update. A gradient
-that is zero or nonfinite for any other reason still raises.
+that is zero or nonfinite for any other reason still raises. So does committing an update no
+group was accumulated into.
+
+The learning rate is the checkpoint's own, or 1e-5 for a start state; `learning_rate=` overrides either.
 
 * `trajectory.py` packs a prompt's answers into a padded batch and computes the length-shaped
   group advantage.
@@ -75,7 +78,8 @@ softmax is reported separately and bounded by the drawn token's integer mass.
 
 ## Tests
 
-`test_trajectory.py`, `test_loss.py` and `sampler/test_tables.py` run on the host, with no device:
+`test_trajectory.py`, `test_loss.py`, `test_checkpoint.py`, `sampler/test_tables.py` and
+`sampler/test_oracle.py` run on the host, with no device:
 
 ```bash
 pytest tt-train/sources/examples/grpo_lora

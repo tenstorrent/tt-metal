@@ -87,7 +87,7 @@ class Update:
         # The weights the device applied, not a host recomputation of them: a rejected token weighs nothing.
         weight = applied[mask]
         rejected = weight == 0.0
-        capped = weight >= MAX_RATIO * (1.0 - 1e-5)  # the cap is reached through a float exponential
+        capped = ~rejected & (delta >= np.log(MAX_RATIO))
         square = float(np.square(weight).sum())
         seconds = time.monotonic() - started
         metrics = dict(
@@ -123,13 +123,14 @@ class Update:
     def commit(self):
         """Average, rescale and clip the accumulated gradient, step AdamW, and return the new step.
 
-        Returns ``None`` for a window that carried nothing to train on: no groups at all, or no token left
-        that both survived the IPO cutoff and sits in a group with an advantage. That is a skip, not a
-        failure: AdamW does not step, the policy keeps its version, and the caller refills and opens another
+        Returns ``None`` when the groups carried nothing to train on: no token left that both survived the
+        IPO cutoff and sits in a group with an advantage. That is a skip, not a failure: AdamW does not step, the policy keeps its version, and the caller refills and opens another
         update. A gradient that is zero or nonfinite for any other reason still raises.
         """
         if self.committed:
             raise RuntimeError("This update is already committed")
+        if not self.keys:
+            raise RuntimeError("This update accumulated no group")
         self.committed = True
         trainer = self.trainer
         trainer.synchronize()
@@ -181,7 +182,7 @@ class Update:
 class GRPOLoraTrainer:
     """The policy, its LoRA factors and its AdamW state, open on the device mesh."""
 
-    def __init__(self, state, *, model_path=None, max_lag=MAX_LAG, seed=SEED, log=None):
+    def __init__(self, state, *, model_path=None, learning_rate=None, max_lag=MAX_LAG, seed=SEED, log=None):
         self.config = state["config"]
         self.identity = self.config["identity"]
         self.max_lag = max_lag
@@ -189,7 +190,7 @@ class GRPOLoraTrainer:
         self._previous = state["weights"]
         self._exported_step = state["step"]
         keys = list(state["weights"])
-        self._param_groups = checkpoint.param_groups(state, keys)
+        self._param_groups = checkpoint.param_groups(state, keys, learning_rate)
         self._param_names = checkpoint.factor_names(state, keys, self._param_groups)
         self._open = None
         set_seed(seed)
@@ -201,7 +202,7 @@ class GRPOLoraTrainer:
             self.model = Llama(policy_config(path))
             loaded = load_from_safetensors(self.model, path)
             self.mapping = adapters.install(self.model, state["weights"])
-            self.optimizer = adapters.optimizer(self.model, self.mapping, state if state["step"] else None)
+            self.optimizer = adapters.optimizer(self.model, self.mapping, self._param_groups[0]["lr"], state if state["step"] else None)
             self.synchronize()
         except BaseException:
             ttml.close_device_mesh()

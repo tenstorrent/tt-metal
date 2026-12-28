@@ -12,6 +12,9 @@ from .loss import importance_weight
 from .trajectory import GROUP, TEMPERATURE, VOCAB, trained_windows
 
 
+NATIVE = ttml.autograd.PreferredPrecision.NATIVE  # get_value() alone narrows an FP32 tensor to BF16
+
+
 def upload(array, ids=False, precise=False):
     """Put one host array on the mesh, one data-parallel row per trajectory.
 
@@ -69,9 +72,11 @@ def head(model, hidden, batch, positions, temperature, denominator):
     n = nll.get_value()
     # cross_entropy_loss narrows its unreduced output to BF16 (ttml ops/distributed/losses.cpp), so the
     # cutoff and the ratio are taken in FP32 against the FP32 behaviour scores. The weight the device applied
-    # then comes back exactly, instead of the host recomputing a mask the device never used.
+    # then comes back, instead of the host recomputing a mask the device never used. The gradient takes that
+    # weight rounded to BF16.
     lp = ttnn.multiply(ttnn.typecast(n, ttnn.DataType.FLOAT32), -1.0)
-    applied = ttnn.typecast(importance_weight(lp, old.get_value(), ttnn), ttnn.DataType.FLOAT32)
+    applied = importance_weight(lp, old.get_value(NATIVE), ttnn)
+    assert applied.dtype == ttnn.DataType.FLOAT32
     factor = ttml.autograd.create_tensor(ttnn.typecast(applied, ttnn.DataType.BFLOAT16), requires_grad=False)
     # The importance ratio is a constant weight here; its score derivative comes from (fixed - nll).
     fixed = ttml.autograd.create_tensor(n, requires_grad=False)
@@ -84,7 +89,7 @@ def head(model, hidden, batch, positions, temperature, denominator):
 def backward(model, batch, *, chunk=128, temperature=TEMPERATURE, denominator=1):
     """Sum this group's policy gradient into the model.
 
-    Returns the loss, the new log probabilities, and the importance weight the device applied to every token,
+    Returns the loss, the new log probabilities (zero across a window nothing trains in), and the importance weight the device applied to every token,
     which is where an update's rejected and capped token counts come from.
     """
     ctx = ttml.autograd.AutoContext.get_instance()
@@ -97,14 +102,16 @@ def backward(model, batch, *, chunk=128, temperature=TEMPERATURE, denominator=1)
         if not windows.any():
             raise ValueError("The group trains on no token")
         blank = np.zeros((GROUP, 1, 1, chunk), np.float32)
+        # One dtype per concat: the scores are BF16 and the applied weights FP32.
+        no_score, no_weight = upload(blank).get_value(), upload(blank, precise=True).get_value(NATIVE)
         scores, used, losses, grads, magnitude = [], [], [], [], None
         for i in range(0, width, chunk):
             part = ttnn.slice(hidden.get_value(), [0, 0, i, 0], [1, 1, i + chunk, dim])
             if not windows[i // chunk]:
                 # Nothing trains here, so the whole window weighs zero: keep its place and skip the head.
                 grads.append(ttnn.multiply(part, 0.0))
-                scores.append(upload(blank).get_value())
-                used.append(upload(blank, precise=True).get_value())
+                scores.append(no_score)
+                used.append(no_weight)
                 continue
             h = ttml.autograd.create_tensor(part, requires_grad=True)
             loss, nll, applied, first = head(model, h, batch, slice(i, i + chunk), temperature, denominator)

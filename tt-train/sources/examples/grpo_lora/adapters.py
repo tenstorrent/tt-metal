@@ -134,13 +134,13 @@ def install(model, weights):
     return mapping
 
 
-def optimizer(model, mapping, checkpoint=None):
+def optimizer(model, mapping, learning_rate, checkpoint=None):
     """AdamW over the installed factors, with the checkpoint's moments when it holds any.
 
     The moments are read by factor name, never by the order either dictionary iterates in: see ``checkpoint``.
     """
     config = ttml.optimizers.AdamWConfig.make(
-        SETTINGS["lr"], *SETTINGS["betas"], SETTINGS["eps"], SETTINGS["weight_decay"]
+        learning_rate, *SETTINGS["betas"], SETTINGS["eps"], SETTINGS["weight_decay"]
     )
     opt = ttml.optimizers.AdamW(model.parameters(), config)
     if checkpoint is None:
