@@ -13,10 +13,10 @@ multiplies in1 after MX quantization, so the quantization error does not count a
 
 One call of the op has to fit one Dest section. A wider output runs as blocks of one section each:
 the test source calls the op once per block and hands the section to the packer after every block.
-The widest shape of the sweep takes three sections, so the op also runs in the second Dest bank and
-in the first one again. Both tests run on a 16-bit and on a 32-bit Dest. Where kt_dim is even they
-also split the K tiles over two execute calls of the op, see CALL_MODES: the result is that of one
-call.
+The widest shape of the sweep takes three sections, so in SyncHalf mode the op also runs in the
+second Dest bank and in the first one again. Both tests run on a 16-bit and on a 32-bit Dest, each
+in both Dest sync modes. Where kt_dim is even they also split the K tiles over two execute calls of
+the op, see CALL_MODES: the result is that of one call.
 """
 
 import pytest
@@ -34,14 +34,18 @@ from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generators import TILE_DIM, MatmulGolden, get_golden_generator
 from helpers.llk_params import (
     DestAccumulation,
-    DestSync,
     MathFidelity,
     PerfRunType,
     format_dict,
     format_tile_sizes,
 )
 from helpers.matmul_sweep import matmul_tile_count
-from helpers.param_config import max_dest_tiles, parametrize, runtime
+from helpers.param_config import (
+    max_dest_tiles,
+    parametrize,
+    quasar_dest_sync_modes,
+    runtime,
+)
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import StimuliSpec, generate_stimuli
@@ -82,33 +86,37 @@ WEIGHT_ASSIGNMENTS = {
     "all_zero": lambda kt, ct: assign_uniform(kt, ct, ZERO_TILE),
 }
 
-# Both Dest widths. The op itself does not know the width: the products are accumulated at the width
-# the math and the pack thread configure, and a 32-bit Dest section holds half as many output tiles.
+# Both Dest widths and both Dest sync modes. The op itself knows neither: the products are accumulated
+# at the width the math and the pack thread configure, and the two set how many output tiles a Dest
+# section holds, half as many on a 32-bit Dest and twice as many in SyncFull mode.
 DEST_ACC_MODES = [DestAccumulation.No, DestAccumulation.Yes]
-DEST_SYNC_MODE = DestSync.Half
+DEST_SYNC_MODES = quasar_dest_sync_modes()
 # An output tile is two M x 16 faces and takes 16 Dest rows, a quarter of the 32x32 tile that
 # max_dest_tiles counts in.
 OUTPUT_TILES_PER_FULL_TILE = 4
 
 
-# The Dest sections of the widest output of the sweep. Three is the smallest count that comes back
-# to the bank it started in.
+# The Dest sections of the widest output of the sweep. In SyncHalf mode three is the smallest count
+# that comes back to the bank it started in.
 DEST_SECTIONS_OF_WIDE_OUTPUT = 3
 
 
-def max_output_tiles(dest_acc):
-    """Output tiles that fit the Dest section: 32 on a 16-bit Dest and 16 on a 32-bit one."""
-    return max_dest_tiles(dest_acc, DEST_SYNC_MODE) * OUTPUT_TILES_PER_FULL_TILE
+def max_output_tiles(dest_acc, dest_sync):
+    """Output tiles that fit the Dest section.
+
+    In SyncHalf mode 32 on a 16-bit Dest and 16 on a 32-bit one, and twice that in SyncFull mode.
+    """
+    return max_dest_tiles(dest_acc, dest_sync) * OUTPUT_TILES_PER_FULL_TILE
 
 
-def sweep_shapes(dest_acc):
-    """The (ct_dim, kt_dim, M) of the sweep for one Dest width.
+def sweep_shapes(dest_acc, dest_sync):
+    """The (ct_dim, kt_dim, M) of the sweep for one Dest width and sync mode.
 
     A single tile, the widest output that fits the Dest section with 8 and with 1 in0 rows, two
     small grids for M = 4 and M = 2, the first of them with odd sizes, and an output of three Dest
-    sections, which walks the Dest banks 0, 1, 0.
+    sections, which in SyncHalf mode walks the Dest banks 0, 1, 0.
     """
-    widest = max_output_tiles(dest_acc)
+    widest = max_output_tiles(dest_acc, dest_sync)
     return [
         (1, 1, 1),
         (widest, 2, 8),
@@ -189,6 +197,7 @@ def run_compressed_custom_mm(
     in0_rows,
     assignment,
     dest_acc,
+    dest_sync,
     spec=StimuliSpec.uniform(low=0.0, high=1.0),
     in0_start_tile=0,
     num_calls=1,
@@ -213,7 +222,7 @@ def run_compressed_custom_mm(
         pytest.skip(TTSIM_SKIP_REASON)
 
     # The test source runs an output that is wider than one Dest section as blocks of one section.
-    ct_dim_per_block = min(ct_dim, max_output_tiles(dest_acc))
+    ct_dim_per_block = min(ct_dim, max_output_tiles(dest_acc, dest_sync))
     assert (
         ct_dim % ct_dim_per_block == 0
     ), "An output wider than one Dest section has to be a whole number of sections"
@@ -258,7 +267,7 @@ def run_compressed_custom_mm(
         templates=[
             LOOP_FACTOR(loop_factor),
             MATH_FIDELITY(FIDELITY),
-            DEST_SYNC(DEST_SYNC_MODE),
+            DEST_SYNC(dest_sync),
         ],
         runtimes=[
             CRK_TILE_DIMM(c_dimm=ct_dim, r_dimm=1, k_dimm=kt_dim),
@@ -361,16 +370,19 @@ def run_compressed_custom_mm(
     ), "Assert against golden failed"
 
 
-# The Dest width is a build parameter, so a test has one build per width. Every other axis only
-# changes what is written to L1 and the runtime parameters.
+# The Dest width and the Dest sync mode are build parameters, so a test has one build per pair of
+# them. Every other axis only changes what is written to L1 and the runtime parameters.
 @pytest.mark.quasar
 @parametrize(
     dest_acc=DEST_ACC_MODES,
+    dest_sync=DEST_SYNC_MODES,
     weight_assignment=runtime(list(WEIGHT_ASSIGNMENTS)),
     ct_kt_rows=runtime(sweep_shapes),
     calls=runtime(lambda ct_kt_rows: call_modes(ct_kt_rows[1])),
 )
-def test_compressed_custom_mm_quasar(dest_acc, weight_assignment, ct_kt_rows, calls):
+def test_compressed_custom_mm_quasar(
+    dest_acc, dest_sync, weight_assignment, ct_kt_rows, calls
+):
     ct_dim, kt_dim, in0_rows = ct_kt_rows
     assignment = WEIGHT_ASSIGNMENTS[weight_assignment](kt_dim, ct_dim)
     run_compressed_custom_mm(
@@ -379,6 +391,7 @@ def test_compressed_custom_mm_quasar(dest_acc, weight_assignment, ct_kt_rows, ca
         in0_rows,
         assignment,
         dest_acc,
+        dest_sync,
         in0_start_tile=IN0_START_TILE,
         **CALL_MODES[calls],
     )
@@ -387,10 +400,11 @@ def test_compressed_custom_mm_quasar(dest_acc, weight_assignment, ct_kt_rows, ca
 @pytest.mark.quasar
 @parametrize(
     dest_acc=DEST_ACC_MODES,
+    dest_sync=DEST_SYNC_MODES,
     shape=runtime(DEEPSEEK_SHAPES),
     calls=runtime(lambda shape: call_modes(shape[1] // TILE_DIM)),
 )
-def test_compressed_custom_mm_quasar_deepseek(dest_acc, shape, calls):
+def test_compressed_custom_mm_quasar_deepseek(dest_acc, dest_sync, shape, calls):
     M, K, N = shape
     codes = generate_exact_assignment(K, N, DEEPSEEK_T420)
     run_compressed_custom_mm(
@@ -399,6 +413,7 @@ def test_compressed_custom_mm_quasar_deepseek(dest_acc, shape, calls):
         M,
         [_BFP_CODE_TO_MX[code] for code in codes],
         dest_acc,
+        dest_sync,
         # Zero-mean inputs: with [0, 1] every output of a long K lands near K / 4 and PCC says little.
         spec=StimuliSpec.uniform(low=-1.0, high=1.0),
         **CALL_MODES[calls],

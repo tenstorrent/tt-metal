@@ -9,8 +9,8 @@
 //   buffer_Res: ct_dim output tiles of two M x 16 faces
 //
 // One call of the op has to fit one Dest section, so an output that is wider runs as blocks of one section each. A
-// block multiplies in0 with the next columns of in1, and at its end math hands the section to pack, so the block
-// after it runs in the other Dest bank. The metadata holds one block after another.
+// block multiplies in0 with the next columns of in1, and at its end math hands the section to pack. In SyncHalf mode
+// the block after it then runs in the other Dest bank. The metadata holds one block after another.
 //
 // Math and pack hand Dest over with the semaphore scheme, which is the one the compute API uses on Quasar. In that
 // scheme the math thread keeps the base of the bank it writes, and the execute of the op starts its output there.
@@ -196,8 +196,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
         (dst_index + ct_dim_per_block <= ckernel::trisc::get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en>()),
         "compressed_custom_mm: the output tiles of a block overrun the Dest section");
     // One execute per execute call of the unpack thread, all those of a block into the same Dest tiles. The section
-    // goes to pack at the end of every block. That moves the base of the math thread to the other Dest bank, so the
-    // executes of the next block write there.
+    // goes to pack at the end of every block. In SyncHalf mode that moves the base of the math thread to the other Dest
+    // bank, so the executes of the next block write there.
     //
     // With more than one call the math thread of a functional run is held back in front of every execute, as in the
     // Blackhole test of this op, so that the unpack thread runs ahead of math until the hardware stops it. A call with
