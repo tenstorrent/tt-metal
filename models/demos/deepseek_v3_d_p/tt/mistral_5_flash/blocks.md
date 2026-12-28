@@ -27,7 +27,7 @@ Select the affected shared case with the same launcher.
 | F1 and F4 MoE layouts | `moe_block/test_moe_block_models.py::test_head_plan_weight_traffic` | `mistral_5_flash and 4x4` |
 | F1/F4 switching and shared expert lanes | `moe_block/test_moe_block_models.py::test_moe_block_chunk_switch` | `mistral_5_flash and 4x4` |
 
-For GDP state changes use `test_migration_device.py::test_gdp_export` and the shared KDA `test_dynamic_trace.py`. The Flash relay case compares
+For GDP state changes use `test_kv_cache_table.py::test_hybrid_kv_cache_table -k mistral_5_flash` and the shared KDA `test_dynamic_trace.py`. The Flash relay case compares
 the projection and exported state with the serial reference before replaying
 the same inputs on the production L1 placement. For the isolated scan run
 `tests/ttnn/integration_tests/kda/test_prepare_chunk_recurrence.py -k multi_update`.

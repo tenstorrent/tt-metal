@@ -1,0 +1,47 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Kimi K3 test parameters and adapter setup shared with K3.1."""
+
+from types import SimpleNamespace
+
+INDEXED = False
+TABLE_LAYERS = 8
+
+
+def hybrid_cache(mesh_device, adapter, params):
+    import ttnn
+    from models.demos.common.prefill.runners.migration import setup_kv_chunk_table
+    from models.demos.deepseek_v3_d_p.tests.kda.utils import native_state_from_global, write_slab_layer
+    from models.demos.deepseek_v3_d_p.tt.kimi_k3.runtime import TtKimiK3Runtime
+
+    hf_config = adapter.load_hf_config()
+    params.cache_num_users = adapter.kv_cache_slots(params)
+    caches = adapter.allocate_kv_cache(mesh_device=mesh_device, hf_config=hf_config, params=params)
+
+    def write_state(patterns):
+        kda = caches.kda_states
+        for (slot, layer), (carry, history) in patterns.items():
+            state = native_state_from_global(mesh_device, kda.geometry, carry, history, params.tp_axis)
+            write_slab_layer(mesh_device, kda, state, slot, layer)
+            ttnn.deallocate(state.recurrent)
+            ttnn.deallocate(state.convolution)
+
+    def publish(table_path):
+        runtime = TtKimiK3Runtime.__new__(TtKimiK3Runtime)
+        runtime.config, runtime.hf_config, runtime.mesh_device = params, hf_config, mesh_device
+        setup_kv_chunk_table(
+            runtime,
+            caches,
+            mesh_device,
+            params.mesh_shape,
+            rank=0,
+            num_ranks=1,
+            first_layer_idx=0,
+            num_my_layers=params.num_layers,
+        )
+        return ttnn.experimental.disaggregation.import_from_protobuf_file(str(table_path))
+
+    return SimpleNamespace(
+        caches=caches, layers=range(params.num_layers), token_layers=[3, 7], write_state=write_state, publish=publish
+    )

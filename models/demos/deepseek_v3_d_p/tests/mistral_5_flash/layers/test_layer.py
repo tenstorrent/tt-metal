@@ -16,8 +16,7 @@ from models.demos.common.prefill.prefill_chunk import EMPTY_CHUNK, PrefillChunk
 from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.weights import FlashWeights
 from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.layers.resident_replay import replay_input, replay_layer
 from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.mesh import isolated_layers, load_only
-from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_5_flash import flash_stage_mesh
-from models.demos.deepseek_v3_d_p.tests.test_kv_chunk_table import flash_stage_reader
+from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_5_flash import flash_stage_mesh, flash_stage_reader
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import CHUNK, LAYERS_PER_STAGE
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.transformer import FlashDecoderStage
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import release_blocks
