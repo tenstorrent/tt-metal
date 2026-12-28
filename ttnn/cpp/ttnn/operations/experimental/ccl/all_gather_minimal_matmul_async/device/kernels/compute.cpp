@@ -620,11 +620,14 @@ void kernel_main() {
             if (current_subblock_h < current_subblock_w) {
                 current_subblock_h = 1;
             }
+            // The formats before the init: on Blackhole the matmul init reads the operand's format and tile size.
+            reconfig_data_format(in0_cb_id, in1_cb_id);
             matmul_block_init(
                 in1_cb_id, in0_cb_id, transpose_gathered /*transpose*/, current_subblock_h, current_subblock_w, 1);
-            reconfig_data_format(in0_cb_id, in1_cb_id);
             matmul_set_in1_column_stride(in0_cb_id, K_block_tiles);
 #else
+            // The formats before the init: on Blackhole the matmul init reads the operand's format and tile size.
+            reconfig_data_format(in1_cb_id, in0_cb_id);
             matmul_block_init<row_mop>(
                 in0_cb_id,
                 in1_cb_id,
@@ -632,7 +635,6 @@ void kernel_main() {
                 current_subblock_w /*ct_dim*/,
                 current_subblock_h /*rt_dim*/,
                 K_block_tiles /*kt_dim*/);
-            reconfig_data_format(in1_cb_id, in0_cb_id);
 #endif
             pack_reconfig_data_format(intermediate_cb_id);
             // Accumulation buffer
