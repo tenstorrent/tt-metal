@@ -26,8 +26,8 @@ def _check(ref, out, atol=BF16_ATOL):
 
 def _run_rms_norm(device, x, affine, compute_kernel_config=None, eps=1e-5):
     W = x.shape[-1]
-    gamma = torch.randn((1, 1, 1, W), dtype=torch.bfloat16) if affine != "none" else None
-    beta = torch.randn((1, 1, 1, W), dtype=torch.bfloat16) if affine == "gamma_beta" else None
+    gamma = torch.randn((1, 1, 1, W), dtype=torch.bfloat16) if affine in ("gamma", "gamma_beta") else None
+    beta = torch.randn((1, 1, 1, W), dtype=torch.bfloat16) if affine in ("beta", "gamma_beta") else None
 
     xf = x.float()
     ref = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps)
@@ -62,7 +62,8 @@ def _run_rms_norm(device, x, affine, compute_kernel_config=None, eps=1e-5):
         (100,),  # rank 1: implicit tile-height dim ([100] pads to [32, 128])
     ],
 )
-@pytest.mark.parametrize("affine", ["none", "gamma", "gamma_beta"])
+# "beta" (a bias and no weight) is the one call whose kernels apply the bias on their own, not after a gamma multiply.
+@pytest.mark.parametrize("affine", ["none", "gamma", "beta", "gamma_beta"])
 def test_quasar_rms_norm(device, shape, affine):
     if device.arch() != ttnn.device.Arch.QUASAR:
         pytest.skip(QUASAR_ONLY)
