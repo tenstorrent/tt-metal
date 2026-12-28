@@ -146,14 +146,16 @@ void kernel_main() {
     arg_idx += num_inputs;
     auto output_addrgens = make_abstract_tensor_accessor_wrappers(outputs_tuple);
     // Concrete accessors for 1 or 2 inputs avoid the abstract wrapper's indirect call per page.
+    // The peer's router writes on its own NoC.
     const auto output_noc_addr = [&](uint32_t input_idx, uint32_t page) -> uint64_t {
         if constexpr (num_inputs == 1) {
-            return std::get<0>(outputs_tuple).get_noc_addr(page);
+            return std::get<0>(outputs_tuple).get_noc_addr(page, 0, edm_to_local_chip_noc);
         } else if constexpr (num_inputs == 2) {
-            return input_idx == 0 ? std::get<0>(outputs_tuple).get_noc_addr(page)
-                                  : std::get<num_inputs - 1>(outputs_tuple).get_noc_addr(page);
+            return input_idx == 0
+                       ? std::get<0>(outputs_tuple).get_noc_addr(page, 0, edm_to_local_chip_noc)
+                       : std::get<num_inputs - 1>(outputs_tuple).get_noc_addr(page, 0, edm_to_local_chip_noc);
         } else {
-            return output_addrgens[input_idx].get_noc_addr(page);
+            return output_addrgens[input_idx].get_noc_addr(page, 0, edm_to_local_chip_noc);
         }
     };
     size_t fabric_args_idx = arg_idx;
