@@ -1,4 +1,4 @@
-Current item — measure earlier attention errors on the 10 fixed windows | 2026-12-28T09:51:26Z | Next — all-history and layer 10 experiments | B1 32768 DRAM 63.42%
+Current item — test early attention history corrections throughout the remaining prefill | 2026-12-28T10:03:20Z | Next — compare the expert precision probes and all-history effects | B1 32768 DRAM 63.42%
 
 ## Release gates
 
@@ -1078,3 +1078,5 @@ Replacing this group without correcting its associated KV histories increased p9
 * All 23 FP32 recurrent histories available as of 09:45:19 UTC. Final eight-thread regeneration took 3,106.6 s (.863 h) for layers 13–18 and 6–11 together. Each layer matched every retained FP32 row. Independent early layers 0, 2, 4 also matched. Use the verified directory throughout the leave-one-state-out experiment, including all controls and the final return to the original serving history.
 
 * Windowed CPU comparison estimate .04 h implementation and .70 h at four threads. Earlier 351-row full-length FP32 attention calls took ~33 s. For all six layers compare the delivered keys and values in logical order to the FP32 projections in successive 131072-row intervals. At the three attention layers with complete FP32 input trajectories, measure the contribution of these earlier device histories with FP32 queries at all scored positions of the ten windows. Separate K and V, then restore only the initial 32768 keys and values. Preserve teacher KV at and after each replay boundary. These conditional local errors leave the active reference trajectory unchanged.
+
+* Progressive control b286d6e5698 20261228-094311, 1189.25 s (.330 h), equal on all 504,627,200 logits, one complete prefix traversal, one final prompt projection and 384 teacher-forced steps at each of the ten windows. This removes repeated work only in the offline diagnostic. Cold and restored acceptance results used the independent full computations. The position-786432 layer 12 CPU control with earlier QB2 KV gave 2,764 ppm relative error in the residual. Correcting the first 32,768 keys and values alone reduced that to 180 ppm. Apply that correction once to all six layers in the progressive replay, preserving every recurrent state. Unlike the earlier single-suffix intervention, this changes the histories of later blocks as well.
