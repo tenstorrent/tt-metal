@@ -243,3 +243,23 @@ def ml4_replay(*args):
     from models.demos.deepseek_v3_d_p.tests.ml4_layer import layer_vs_trace
 
     layer_vs_trace(*args)
+
+
+def trace_cases(replay):
+    import pytest
+
+    from models.demos.deepseek_v3_d_p.tests.ml4_trace import MOCK, needs_trace
+
+    marks = (needs_trace, pytest.mark.timeout(1200), pytest.mark.skipif(MOCK, reason="device test"))
+    for first, n in ((0, 4), (35, 5)):
+        yield STAGE.device_case(
+            replay,
+            (first, n),
+            id=f"F1-L{first}-{first+n-1}",
+            payload=ML4_FABRIC_PAYLOAD,
+            trace_region_size=256 << 20,
+            marks=marks,
+        )
+    yield STAGE.device_case(
+        replay, None, id="F4", marks=(pytest.mark.skip(reason="The Mistral Large 4 manifest serves F1 only"),)
+    )

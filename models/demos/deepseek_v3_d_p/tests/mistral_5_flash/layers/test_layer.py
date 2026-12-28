@@ -4,7 +4,9 @@
 """Isolated layers, rotated packed forwards against F1 and terminal state-only execution."""
 
 import os
+from copy import copy
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -15,7 +17,8 @@ from models.demos.common.prefill.chunk_layout import pack_forward_tokens
 from models.demos.common.prefill.prefill_chunk import EMPTY_CHUNK, PrefillChunk
 from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.weights import FlashWeights
 from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.layers.resident_replay import replay_input
-from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.mesh import isolated_layers, load_only
+from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.mesh import isolated_layers, load_only, read
+from models.demos.deepseek_v3_d_p.tests.prefill_cases.execution import interleaved_errors
 from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_5_flash import (
     flash_stage_mesh,
     flash_stage_reader,
@@ -208,3 +211,70 @@ def test_flash_wide_norm_staging(mesh_device, device_params, capacity):
             trace.replay(sync=False)
         ttnn.synchronize_device(mesh)
         compare(trace.output)
+
+
+def _dense_weights(cfg, layer):
+    """Two GDP layers with distinct BF16 weights and no checkpoint dependency."""
+    h, f, planes = (cfg[k] for k in ("hidden_size", "intermediate_size", "num_residual_streams"))
+    heads, updates = cfg["linear_num_key_heads"], cfg["linear_num_householder"]
+    q = heads * cfg["linear_key_head_dim"]
+    v = cfg["linear_num_value_heads"] * cfg["linear_value_head_dim"]
+    generator = torch.Generator().manual_seed(1729 + layer)
+
+    def w(*shape):
+        return torch.randn(shape, generator=generator).mul_(shape[-1] ** -0.5).bfloat16()
+
+    result = {
+        "attention.wq.weight": w(q, h),
+        "attention.wk.weight": w(q * updates, h),
+        "attention.wv.weight": w(v * updates, h),
+        "attention.wo.weight": w(h, v),
+        "attention.wo_gate.weight": w(v, h),
+        "attention.w_decay.weight": w(heads, h),
+        "attention.w_beta.weight": w(heads * updates, h),
+        "attention.decay.A_log": w(heads),
+        "attention.decay.dt_bias": w(heads),
+        "attention.o_norm.weight": 1 + w(v),
+        "conv_w": w(q + (q + v) * updates, cfg["linear_conv_kernel_dim"]),
+        "ffn.ffn.w1.weight": w(f, h),
+        "ffn.ffn.w2.weight": w(h, f),
+    }
+    for name in ("attention", "ffn"):
+        result[name + "_norm.weight"] = 1 + w(h)
+        for role in ("reader.read_logit", "writer.write_logit", "writer.discount.retention_logit"):
+            result[f"{name}_connection.{role}"] = w(planes)
+    return result
+
+
+@flash_stage_mesh
+def test_interleaved_split_stage(mesh_device, device_params, monkeypatch, cfg):
+    """Compare serial users on one stage with round robin through a three-plane boundary."""
+    end = cfg["num_hidden_layers"]
+    load_only(monkeypatch, range(end - 2, end))
+    weights = SimpleNamespace(cfg=cfg, layer=lambda i: _dense_weights(cfg, i))
+    full = FlashDecoderStage(mesh_device, weights, 1, users=4, forward_chunks=1)
+    left, right = copy(full), copy(full)
+    left.layers, right.layers = full.layers[:1], full.layers[1:]
+    state = full.stage.allocate_caches(mesh_device)
+    read_state = flash_stage_reader(mesh_device, full.stage, state, cfg)
+
+    def run(slot, step):
+        rng = torch.Generator().manual_seed(321 + step + 2 * (slot % 2))
+        hidden = replay_input(
+            mesh_device, torch.randn((CHUNK, cfg["num_residual_streams"], cfg["hidden_size"]), generator=rng)
+        )
+        start = step * CHUNK
+        chunks = [PrefillChunk(slot, start, start + CHUNK)]
+        for part in (full,) if slot < 2 else (left, right):
+            hidden, updated = part.forward(hidden, state, chunks=chunks, prefix_lengths={slot: start})
+            assert updated == {slot: start + CHUNK}
+            if part is left:
+                hidden = ttnn.clone(hidden)
+        return read(hidden)
+
+    failures = interleaved_errors(run, 2, 2, 0.9999, 0.99)
+    assert not failures, failures
+    for layer in full.layers:
+        for user in range(2):
+            a, b = (read_state(layer.layer, slot, 2 * CHUNK) for slot in (user, user + 2))
+            torch.testing.assert_close(a, b, rtol=0, atol=0)

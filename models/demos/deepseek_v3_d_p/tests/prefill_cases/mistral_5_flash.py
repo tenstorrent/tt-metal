@@ -623,3 +623,14 @@ def replay_reference(mesh, device, request, layer, compare):
         replay.resident_stage(mesh, compare)
     else:
         replay.isolated_prefix(mesh, request.getfixturevalue("monkeypatch"), layer[1], compare)
+
+
+def trace_cases():
+    def replay(mesh, request, width, check):
+        from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.layers.test_trace import trace_replay
+
+        trace_replay(mesh, request, width, check)
+
+    for width in STAGE.widths:
+        marks = (pytest.mark.timeout(1800), pytest.mark.skipif(not has_checkpoint(), reason="requires M5_CHECKPOINT"))
+        yield STAGE.device_case(replay, width, id=f"F{width}", marks=marks, trace_region_size=256 << 20)

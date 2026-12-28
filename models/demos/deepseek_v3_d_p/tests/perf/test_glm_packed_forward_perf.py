@@ -29,6 +29,7 @@ from models.demos.common.prefill.prefill_chunk import PrefillChunk
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import fabric2d_device_params, torus_xy_device_params
 from models.demos.deepseek_v3_d_p.tests.glm_synthetic_weights import glm_random_transformer_state_dict
+from models.demos.deepseek_v3_d_p.tests.prefill_cases.execution import metadata_msg
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import full_indexer_rank
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeMode
 from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_fabric_payload_size
@@ -47,17 +48,6 @@ _DEPTH_CHUNKS = 1  # KV prefix each timed chunk attends to, in chunks
 # Profile only: the prefix each profiled chunk attends to, in tokens (default one chunk). Timing does not depend
 # on the prefix's values, so it is left unwritten: 40960 profiles the workload test's depth without 20 fills.
 _PROFILE_DEPTH = int(os.environ.get("GLM_PROFILE_DEPTH", "0"))
-
-
-def _metadata_msg(mesh_device, words):
-    return ttnn.from_torch(
-        torch.tensor(list(words), dtype=torch.int64).reshape(1, 1, 1, len(words)),
-        device=mesh_device,
-        dtype=ttnn.uint32,
-        layout=ttnn.ROW_MAJOR_LAYOUT,
-        memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
-    )
 
 
 @pytest.mark.skipif(not is_blackhole(), reason="GLM DSA ops (indexer / sparse SDPA) are Blackhole-only")
@@ -149,7 +139,7 @@ def test_glm_packed_forward_perf(
 
         def run(chunk_start):
             if forward_chunks == 1:
-                msg = _metadata_msg(mesh_device, (0, chunk_start, chunk_start + chunk))
+                msg = metadata_msg(mesh_device, (0, chunk_start, chunk_start + chunk))
                 runtime.prefill_chunk(
                     runtime.make_chunk_input(tokens()),
                     caches,

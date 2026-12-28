@@ -77,12 +77,15 @@ from models.demos.deepseek_v3_d_p.tests.kimi_k3.synthetic import (
     window,
 )
 from models.demos.deepseek_v3_d_p.tests.kimi_k3.test_k3_prefill_multiuser import _PlainK3Runtime, _read_d2h_records
+from models.demos.deepseek_v3_d_p.tests.prefill_cases.execution import chunk_tokens, full_moe_loop
+from models.demos.deepseek_v3_d_p.tests.prefill_cases.execution import pcc as _pcc
+from models.demos.deepseek_v3_d_p.tests.prefill_cases.kimi_k3_1 import packed_forward, packed_four, single_forward
 from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import deallocate_state
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.residual import PlainResidualStream
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.runtime import TtKimiK3Runtime
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import mesh_shard_dims
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeMode
-from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block import MoEBlock, to_mesh_order
+from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block import to_mesh_order
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import TtMoEBlockFfn, release_blocks
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.kimi_k3_1 import KimiK31Adapter
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
@@ -90,7 +93,6 @@ from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntimeC
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat
 from models.demos.deepseek_v3_d_p.utils.test_utils import gather_cache_natural
 from models.experimental.kimi_k3_moonvit_v2.service import format as media_format
-from tt_py_test_utils_common.utils_for_testing import comp_pcc
 
 # Layers 0-7: KDA 0-2 and 4-6, DSA 3 and 7 (two DSA layers, so the index cache has two layer slots per user).
 NUM_LAYERS = 8
@@ -124,58 +126,15 @@ REAL_MOE_PLACEMENTS = [
 
 
 def _schedule(mesh_device):
-    """(user lengths, forwards): the K3 packed schedule at the mesh layout's chunk (`stage_layout`: 8x4 or a 4x4
-    stage). User u lives in slot u. Starts are chunk-aligned (no rotated token layout) and 32-aligned (KDA); ends are
-    not."""
-    C = stage_layout(mesh_device).chunk
-    lengths = [3 * C, C + 704, 896, 2 * C]
-    E = PrefillChunk(0, 0, 0)
-    forwards = [
-        [PrefillChunk(0, 0, C), PrefillChunk(1, 0, C)],
-        [PrefillChunk(0, C, 2 * C), E],
-        [PrefillChunk(3, 0, C), PrefillChunk(3, C, 2 * C)],
-        [PrefillChunk(2, 0, 896), PrefillChunk(0, 2 * C, 3 * C)],
-        [PrefillChunk(1, C, C + 704), E],
-    ]
-    return lengths, forwards
+    return packed_forward(stage_layout(mesh_device).chunk)
 
 
 def _schedule4(mesh_device):
-    """(user lengths, forwards) at four chunks per forward, the production shape: forwards with 3, 1, 2, 4, 1, 3, 2
-    and 1 real chunks, so every partial capture replays two or three times, with other captures in between, and one
-    zero block fills up to three empty positions of a forward. The last forward is a partial chunk alone."""
-    C = stage_layout(mesh_device).chunk
-    lengths = [6 * C, C + 704, C + 896, 6 * C + 1344]
-    E = PrefillChunk(0, 0, 0)
-    forwards = [
-        [PrefillChunk(0, 0, C), PrefillChunk(1, 0, C), PrefillChunk(2, 0, C), E],
-        [PrefillChunk(0, C, 2 * C), E, E, E],
-        [PrefillChunk(3, 0, C), PrefillChunk(3, C, 2 * C), E, E],
-        [
-            PrefillChunk(0, 2 * C, 3 * C),
-            PrefillChunk(1, C, C + 704),
-            PrefillChunk(2, C, C + 896),
-            PrefillChunk(3, 2 * C, 3 * C),
-        ],
-        [PrefillChunk(0, 3 * C, 4 * C), E, E, E],
-        [PrefillChunk(3, 3 * C, 4 * C), PrefillChunk(3, 4 * C, 5 * C), PrefillChunk(0, 4 * C, 5 * C), E],
-        [PrefillChunk(0, 5 * C, 6 * C), PrefillChunk(3, 5 * C, 6 * C), E, E],
-        [PrefillChunk(3, 6 * C, 6 * C + 1344), E, E, E],
-    ]
-    return lengths, forwards
+    return packed_four(stage_layout(mesh_device).chunk)
 
 
 def _schedule1(mesh_device):
-    """(user lengths, forwards) at one chunk per forward: two users' chunks interleaved, the last one partial."""
-    C = stage_layout(mesh_device).chunk
-    lengths = [2 * C, C + 704]
-    forwards = [
-        [PrefillChunk(0, 0, C)],
-        [PrefillChunk(1, 0, C)],
-        [PrefillChunk(0, C, 2 * C)],
-        [PrefillChunk(1, C, C + 704)],
-    ]
-    return lengths, forwards
+    return single_forward(stage_layout(mesh_device).chunk)
 
 
 def _schedule1_media(mesh_device):
@@ -237,22 +196,13 @@ def _streams(num_users, length):
     return [torch.tensor(token_ids(length, seed=100 + u)) for u in range(num_users)]
 
 
-def _chunk_tokens(chunks, streams, user_of, chunk_len):
-    """Each chunk's natural-order tokens, a partial or empty chunk padded with token 0 to ``chunk_len``."""
-    out = []
-    for c in chunks:
-        real = [] if c.is_empty else streams[user_of(c.slot_id)][c.actual_start : c.actual_end].tolist()
-        out.append(real + [0] * (chunk_len - len(real)))
-    return out
-
-
 def _upload(mesh_device, chunks, streams, user_of):
     """A forward's tokens in the packed per-chip layout (every start here is chunk-aligned, so no rotation): chip c's
     rows are slice c of every chunk, in chunk order. SP-sharded on the layout's SP axis."""
     layout = stage_layout(mesh_device)
     sp = mesh_device.shape[layout.sp_axis]
     per_chip = [[] for _ in range(sp)]
-    for tokens in _chunk_tokens(chunks, streams, user_of, layout.chunk):
+    for tokens in chunk_tokens(chunks, streams, user_of, layout.chunk):
         s = layout.chunk // sp
         for c in range(sp):
             per_chip[c] += tokens[c * s : (c + 1) * s]
@@ -335,10 +285,6 @@ def _forward(model, caches, mesh_device, chunks, streams, user_of=lambda s: s):
     host = _host(mesh_device, out)
     ttnn.deallocate(out)
     return host
-
-
-def _pcc(a, b):
-    return float(comp_pcc(a, b)[1])
 
 
 def _state(mesh_device, schedule, first_layer_idx, num_layers, caches, slots):
@@ -659,22 +605,13 @@ def _assert_partial_moe_matches_full(model, caches, mesh_device, streams, monkey
     layout = stage_layout(mesh_device)
     sp = mesh_device.shape[layout.sp_axis]
     capacity = model.forward_chunks
-    call = MoEBlock.__call__
-
-    def run_all_blocks(self, x, weights, **kwargs):
-        # Keep the shorter launch's grouping so only the loop limit changes.
-        kwargs["live_chunks"] = capacity
-        kwargs["allow_grouping"] = capacity == 4 and active == 2
-        return call(self, x, weights, **kwargs)
-
     for active in reversed(range(1, capacity)):
         chunks = [PrefillChunk(0, 0, 705)]
         chunks.extend(PrefillChunk(i, 0, layout.chunk) for i in range(1, active))
         chunks += [PrefillChunk(0, 0, 0)] * (capacity - active)
         # All runs start at zero, resetting the slots' carries.
         small = _forward(model, caches, mesh_device, chunks, streams)
-        with monkeypatch.context() as patch:
-            patch.setattr(MoEBlock, "__call__", run_all_blocks)
+        with full_moe_loop(monkeypatch, capacity, active):
             full = _forward(model, caches, mesh_device, chunks, streams)
         with monkeypatch.context() as patch:
             patch.setattr(model, "_compact_attn_res", False)
@@ -800,7 +737,7 @@ def _traced_matches_eager(
         programs = mesh_device.num_program_cache_entries()
 
         def forward_input(chunks, user_of):
-            tokens = _chunk_tokens(chunks, streams, user_of, chunk_len)
+            tokens = chunk_tokens(chunks, streams, user_of, chunk_len)
             if not packed:
                 return rt.make_chunk_input(tokens[0])
             return rt.make_forward_input(tokens, [c.actual_start for c in chunks])
@@ -1009,7 +946,7 @@ def test_k31_real_moe_packed_eager_warmup(mesh_device, device_params, forward_ch
         for sizes in [(705, chunk), (1344,), *full_chunks, (1,)]:
             chunks = [PrefillChunk(i, 0, size) for i, size in enumerate(sizes)]
             chunks += [PrefillChunk(0, 0, 0)] * (forward_chunks - len(sizes))
-            tokens = _chunk_tokens(chunks, streams, lambda s: s, chunk)
+            tokens = chunk_tokens(chunks, streams, lambda s: s, chunk)
             picks.clear()
             rt.prefill_forward(rt.make_forward_input(tokens, [0] * forward_chunks), caches, chunks)
             assert picks == [(len(sizes), sum(sizes) * KimiK31Config.NUM_EXPERTS_PER_TOKEN)]
@@ -1067,7 +1004,7 @@ def test_k31_packed_pipeline_matches_one_rank(
 
     def tokens(rt, chunks):
         return rt.make_forward_input(
-            _chunk_tokens(chunks, streams, user_of, stage_layout(mesh_device).chunk), [c.actual_start for c in chunks]
+            chunk_tokens(chunks, streams, user_of, stage_layout(mesh_device).chunk), [c.actual_start for c in chunks]
         )
 
     ref_state = None
