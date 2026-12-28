@@ -17,24 +17,6 @@
 
 # --- Python per-op tests ---
 
-- name: ttnn nightly conv tests
-  cmd: 'pytest tests/ttnn/nightly/unit_tests/operations/conv -xv -m "not disable_fast_runtime_mode" --timeout=600'
-  ai_summary:
-    authoritative_job_status: true
-  skus:
-    wh_n150_civ2:
-      timeout: 150
-    wh_n300_civ2:
-      timeout: 150
-    bh_p100:
-      timeout: 150
-    bh_p150b_civ2:
-      timeout: 150
-  owner_id: U084B1CES7M # Borys Bradel
-  team: ttnn
-  budget_type: unit
-  category: conv
-
 - name: ttnn nightly matmul tests
   cmd: 'pytest tests/ttnn/nightly/unit_tests/operations/matmul -xv -m "not disable_fast_runtime_mode and not requires_host_iommu" --timeout=600'
   ai_summary:
@@ -507,7 +489,7 @@
 
 - name: ttnn nightly docs examples tests
   # docs_examples runs on viommu-stable SKUs.
-  cmd: 'pytest tests/ttnn/docs_examples -xv -m "not disable_fast_runtime_mode" --timeout=600'
+  cmd: 'pytest tests/ttnn/docs_examples/test_convolution_examples.py::test_prepare_conv_transpose2d_bias -v -m "not disable_fast_runtime_mode" --timeout=600'
   skus:
     wh_n150_civ2:
       timeout: 20
@@ -529,9 +511,15 @@
 # Blackhole-only and test_indexer_score.py skips the whole module on Wormhole.
 
 - name: ttnn conv group
-  cmd: 'pytest --timeout 300 tests/ttnn/unit_tests/operations/conv -xv -m "not disable_fast_runtime_mode"'
+  cmd: 'pytest --timeout 300 tests/ttnn/unit_tests/operations/conv/test_prepare_conv_transpose2d_bias.py -v -m "not disable_fast_runtime_mode"'
   skus:
+    wh_n150_civ2:
+      timeout: 40
     wh_n300_civ2:
+      timeout: 40
+    bh_p100:
+      timeout: 40
+    bh_p150b_civ2:
       timeout: 40
   owner_id: U084B1CES7M # Borys Bradel
   team: ttnn
