@@ -65,7 +65,7 @@ for (const auto& page_src : pages_src) {
 ```
 
 ### Note on NOC Address Computation ⚠️
-`tensor_accessor.get_noc_addr(...)` can be quite expensive, but when using the iterator, `page.noc_addr()` returns a precomputed address. Actual address calculation is done in `PagesAddressIterator::operator++`.
+On the software path, `page.noc_addr()` returns the address precomputed by `PagesAddressIteratorSharded::operator++` or `PagesAddressIteratorInterleaved::operator++`. When the accessor's transfers are served by the hardware address generator (a bound accessor on Quasar with the ATT backend), the iterator defers this computation and `noc_addr()` computes the address on demand; prefer passing the page directly to `noc.async_read`/`noc.async_write`. Unbound accessors and the software fallback still return a precomputed address.
 
 ### Note on Padding ⚠️
 In case of a sharded tensor where the tensor shape is not divisible by the shard shape, the tensor shape is padded. The Pages Iterator iterates over **logical** pages, so padded pages are ignored.
