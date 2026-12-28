@@ -65,6 +65,7 @@ ALWI void copy_init(LLKOperand<Format, Shape> src) {
 template <bool direct, DataFormat Format, TensorShape Shape>
 ALWI void copy_tile(LLKOperand<Format, Shape> src, std::uint32_t itile, std::uint32_t dst_tile_index) {
     copy_check<direct, Format, Shape>();
+    LLK_CHECK_INIT_BASE(UNPACK, UNP0, src);
     constexpr auto DESC = LLKOperand<Format, Shape>::descriptor;
     if constexpr (direct) {
         UNPACK((llk_unpack_A_to_dest<DESC, DST_ACCUM_MODE>(detail::tile_address(src, itile), dst_tile_index)));
@@ -78,6 +79,7 @@ ALWI void copy_tile(LLKOperand<Format, Shape> src, std::uint32_t itile, std::uin
 template <bool direct, std::uint32_t ntiles, DataFormat Format, TensorShape Shape>
 ALWI void copy_block(LLKOperand<Format, Shape> src, std::uint32_t start_itile, std::uint32_t start_idst) {
     static_assert(llk_block_fits_dest<DST_ACCUM_MODE, ntiles>(), "copy: block exceeds the Dest section");
+    LLK_ASSERT(ntiles == 1 || contiguous(src), "copy block: contiguous src only");
     for (std::uint32_t i = 0; i < ntiles; ++i) {
         copy_tile<direct>(src, start_itile + i, start_idst + i);
     }
@@ -149,8 +151,9 @@ ALWI void copy_direct_to_dest_init(LLKOperand<Format, Shape> src) {
 /**
  * Id-free datacopy, Src path. Copies tile `itile` of `src` through SrcA into DST. Blackhole: the unpack address is
  * `tile_address(src, itile)` (src.l1_address is the buffer base). Quasar: L1 tile src.entry_idx + itile *
- * src.stride_tiles, relative to the init's buffer-descriptor base. Requires copy_src_to_dest_init, and the DST
- * register to be acquired (tile_regs_acquire) before this call.
+ * src.stride_tiles, relative to the init's buffer-descriptor base, so `src` must be based where the last init
+ * programmed: re-init before copying from another buffer (an LLK-assert build checks this). Requires
+ * copy_src_to_dest_init, and the DST register to be acquired (tile_regs_acquire) before this call.
  *
  * | Param Type | Name | Description | Type | Valid Range | Required |
  * |------------|------|-------------|------|-------------|----------|
@@ -171,7 +174,8 @@ ALWI void copy_src_to_dest_tile(LLKOperand<Format, Shape> src, std::uint32_t iti
  * Id-free datacopy, direct path. Unpacks tile `itile` of `src` straight into DST. Requires copy_direct_to_dest_init,
  * and the DST register to be acquired (tile_regs_acquire). The copy itself does not borrow: the caller must wrap the
  * copies in ONE experimental::tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>() /
- * experimental::tile_regs_return<DstClient::MATH, DstClient::UNPACK>() pair (a no-op on Blackhole).
+ * experimental::tile_regs_return<DstClient::MATH, DstClient::UNPACK>() pair (a no-op on Blackhole). Quasar: as
+ * copy_src_to_dest_tile, re-init before copying from another buffer (an LLK-assert build checks this).
  *
  * | Param Type | Name | Description | Type | Valid Range | Required |
  * |------------|------|-------------|------|-------------|----------|
@@ -191,8 +195,9 @@ ALWI void copy_direct_to_dest_tile(LLKOperand<Format, Shape> src, std::uint32_t 
 /**
  * Id-free block datacopy, Src path, of a ct_dim x rt_dim block: source tile start_in_tile_index + i lands in DST
  * slot start_dst_tile_index + i. Loop form of copy_src_to_dest_tile. Requires copy_src_to_dest_init. Quasar: the
- * block must fit one Dest section (static_assert). No tails: the block divides the full dim, so every block op covers
- * the same tile count.
+ * block must fit one Dest section (static_assert). A block of more than one tile needs adjacent tiles (stride_tiles
+ * == 1, asserted): on a STRIDED side shared by several threads loop the tile form over the tiles of each wait, or
+ * bind the side BLOCKED. No tails: the block divides the full dim, so every block op covers the same tile count.
  *
  * | Param Type | Name                 | Description                                 | Type       | Valid Range | Required |
  * |------------|----------------------|---------------------------------------------|------------|-------------|----------|
@@ -216,6 +221,8 @@ ALWI void copy_src_to_dest_block(
  * the full dim, so every block op covers the same tile count. The copy itself does not borrow: the caller must wrap
  * the block in ONE experimental::tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>() /
  * experimental::tile_regs_return<DstClient::MATH, DstClient::UNPACK>() pair (a no-op on Blackhole).
+ * Quasar: a block of more than one tile needs adjacent tiles (stride_tiles == 1, asserted): on a STRIDED side shared
+ * by several threads loop the tile form over the tiles of each wait, or bind the side BLOCKED.
  *
  * | Param Type | Name                 | Description                                 | Type       | Valid Range | Required |
  * |------------|----------------------|---------------------------------------------|------------|-------------|----------|

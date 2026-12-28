@@ -132,6 +132,42 @@ def test_glm54_mxfp8_scales_are_biased_exponents_per_row_and_32_columns(tmp_path
     assert weight[1, [0, 31, 32]].tolist() == [2.0, 2.0, 0.5]
 
 
+def test_glm54_bf16_preserves_native_weights_and_fp32_router_bias(tmp_path):
+    from models.demos.deepseek_v3_d_p.reference.glm_5_4.checkpoint import GLM54Checkpoint
+
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "glm_loop", "text_config": {"dtype": "bfloat16"}}))
+    gate = torch.tensor([[1.125]], dtype=torch.bfloat16)
+    bias = torch.tensor([1.0001], dtype=torch.float32)
+    names = {"gate": "mlp.gate.weight", "bias": "mlp.gate.e_score_correction_bias"}
+    write_shards(tmp_path, {"weights": {names["gate"]: gate, names["bias"]: bias}})
+    source = GLM54Checkpoint(tmp_path)
+    torch.testing.assert_close(source.tensors(names), {"gate": gate, "bias": bias}, rtol=0, atol=0)
+    cast = source.tensors(names, dtype=torch.float32)
+    torch.testing.assert_close(cast, {"gate": gate.float(), "bias": bias}, rtol=0, atol=0)
+
+
+def test_glm54_bf16_rejects_quantized_weights(tmp_path, expect_error):
+    from models.demos.deepseek_v3_d_p.reference.glm_5_4.checkpoint import GLM54Checkpoint
+
+    config = {"model_type": "glm_loop", "text_config": {"dtype": "bfloat16"}}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    weights = {"w": torch.ones(1, 32).to(torch.float8_e4m3fn)}
+    write_shards(tmp_path, {"weights": weights})
+    with expect_error(ValueError, "unexpected torch.float8"):
+        GLM54Checkpoint(tmp_path).tensors({"w": "w"}, dtype=torch.float32)
+    weights["w_scale_inv"] = torch.tensor([[127]], dtype=torch.uint8)
+    write_shards(tmp_path, {"weights": weights})
+    with expect_error(ValueError, "Unexpected quantization scales"):
+        GLM54Checkpoint(tmp_path)
+    for quant in (
+        {"quant_method": "fp8"},
+        {"quant_method": "mxfp8", "scale_fmt": "ue8m0", "weight_block_size": [128, 128]},
+    ):
+        (tmp_path / "config.json").write_text(json.dumps({**config, "quantization_config": quant}))
+        with expect_error(ValueError, "Expected a GLM-5.4"):
+            GLM54Checkpoint(tmp_path)
+
+
 def test_glm54_cache_matches_checkpoint_contents_across_copies(tmp_path, expect_error):
     from models.demos.deepseek_v3_d_p.reference.glm_5_4.checkpoint import GLM54Checkpoint
 
