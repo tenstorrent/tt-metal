@@ -2022,26 +2022,33 @@ def _packed_scaled_fp8(latent, rope):
     return packed
 
 
-ENCODING_WRITE_MESHES = pytest.mark.parametrize(
-    "mesh_device, sp_axis, tp_axis",
-    [
-        pytest.param(
-            (1, 1),
-            0,
-            None,
-            marks=pytest.mark.requires_mesh_topology(mesh_shape=(1, 1), topology="mesh-1x1"),
-            id="1x1",
-        ),
-        pytest.param(
-            (2, 4),
-            0,
-            1,
-            marks=pytest.mark.requires_mesh_topology(mesh_shape=(2, 4), topology="mesh-2x4"),
-            id="2x4-tp1",
-        ),
-    ],
-    indirect=["mesh_device"],
-)
+ENCODING_MESHES = [
+    pytest.param(
+        (1, 1),
+        0,
+        None,
+        marks=pytest.mark.requires_mesh_topology(mesh_shape=(1, 1), topology="mesh-1x1"),
+        id="1x1",
+    ),
+    pytest.param(
+        (2, 4),
+        0,
+        1,
+        marks=pytest.mark.requires_mesh_topology(mesh_shape=(2, 4), topology="mesh-2x4"),
+        id="2x4-tp1",
+    ),
+]
+# The Galaxy leg of CI takes the 4x4 row.
+KEY_LIMIT_MESHES = [
+    *ENCODING_MESHES,
+    pytest.param(
+        (4, 4),
+        0,
+        1,
+        marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
+        id="4x4-tp1",
+    ),
+]
 
 
 def _cache_rows(cache, mesh_device, sp_axis, tp_axis):
@@ -2051,7 +2058,7 @@ def _cache_rows(cache, mesh_device, sp_axis, tp_axis):
     return ttnn.to_torch(cache, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=2))
 
 
-@ENCODING_WRITE_MESHES
+@pytest.mark.parametrize("mesh_device, sp_axis, tp_axis", ENCODING_MESHES, indirect=["mesh_device"])
 # c10240 puts several units on a core, some starting a tile row (RoPE) mid-core; its inputs live in DRAM.
 @pytest.mark.parametrize("chunk_local", [128, 640, 10240], ids=["c128", "c640", "c10240"])
 @pytest.mark.parametrize("path", ["scalar", "metadata"])
@@ -2171,7 +2178,7 @@ def _limit_probe_keys(tokens, generator):
     return keys.to(torch.bfloat16)
 
 
-@ENCODING_WRITE_MESHES
+@pytest.mark.parametrize("mesh_device, sp_axis, tp_axis", KEY_LIMIT_MESHES, indirect=["mesh_device"])
 # c10240: more tiles than the output CB.
 @pytest.mark.parametrize("chunk_local", [128, 10240], ids=["c128", "c10240"])
 @pytest.mark.parametrize("path", ["scalar", "metadata"])
