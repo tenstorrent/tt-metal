@@ -63,7 +63,9 @@ class Update:
         self.max_groups = max_groups
         self.keys = set()
         self.committed = False
-        self.stats = dict(loss=0.0, targets=0, rejected=0, seconds=0.0, norm=None)
+        # targets counts the masked-in tokens of every group, before the IPO cutoff rejects any of them;
+        # it is the denominator commit() rescales the summed gradient to a token mean with.
+        self.stats = dict(scaled_sum=0.0, targets=0, rejected=0, signal=0, seconds=0.0, norm=None)
         trainer.synchronize()
         trainer.optimizer.zero_grad()
         trainer.log("backward_start", step=self.step)
@@ -90,13 +92,16 @@ class Update:
         seconds = time.monotonic() - started
         metrics = dict(
             length=group.ids.shape[1],
-            loss=loss,
+            # The scaled sum is what backward left in the gradient: mean(gain) * -width / SCALE, summed over
+            # chunks. The token mean is the comparable per-token loss, over this group's masked-in tokens.
+            scaled_sum=loss,
+            token_mean=loss * GROUP * SCALE / delta.size,
             generated=delta.size,
             clipped=int(rejected.sum()),
             capped=int(capped.sum()),
             cap_fraction=float(capped.mean()),
             # Kish's effective sample size of the importance weights, over this group's trained tokens.
-            effective=float(weight.sum() ** 2 / square) if square else 0.0,
+            effective_sample_size=float(weight.sum() ** 2 / square) if square else 0.0,
             lag=self.step - version,
             trainer_logit_abs=logit_abs,
             mismatch_kl=float((np.expm1(delta.astype(np.float64)) - delta).mean()),
@@ -107,17 +112,24 @@ class Update:
             outside=int(((delta > np.log(1.2)) | (delta < np.log(0.9))).sum()),
             seconds=seconds,
         )
-        self.stats["loss"] += loss
+        self.stats["scaled_sum"] += loss
         self.stats["targets"] += delta.size
         self.stats["rejected"] += int(rejected.sum())
+        self.stats["signal"] += int((weight * np.abs(group.weights[mask]) > 0).sum())
         self.stats["seconds"] += seconds
         self.trainer.log("group", step=self.step, key=key, **metrics)
         return dict(metrics, current=current)
 
     def commit(self):
-        """Average, rescale and clip the accumulated gradient, step AdamW, and return the new step."""
-        if self.committed or not self.keys:
-            raise RuntimeError("No pending gradients")
+        """Average, rescale and clip the accumulated gradient, step AdamW, and return the new step.
+
+        Returns ``None`` for a window that carried nothing to train on: no groups at all, or no token left
+        that both survived the IPO cutoff and sits in a group with an advantage. That is a skip, not a
+        failure: AdamW does not step, the policy keeps its version, and the caller refills and opens another
+        update. A gradient that is zero or nonfinite for any other reason still raises.
+        """
+        if self.committed:
+            raise RuntimeError("This update is already committed")
         self.committed = True
         trainer = self.trainer
         trainer.synchronize()
@@ -125,11 +137,22 @@ class Update:
             "backward",
             step=self.step,
             groups=len(self.keys),
-            loss=self.stats["loss"],
+            scaled_sum=self.stats["scaled_sum"],
+            token_mean=self.stats["scaled_sum"] * GROUP * SCALE / max(self.stats["targets"], 1),
             targets=self.stats["targets"],
             rejected=self.stats["rejected"],
+            signal=self.stats["signal"],
             seconds=self.stats["seconds"],
         )
+        if not self.stats["signal"]:
+            trainer.log(
+                "skipped",
+                step=self.step,
+                groups=len(self.keys),
+                targets=self.stats["targets"],
+                rejected=self.stats["rejected"],
+            )
+            return None
         started = time.monotonic()
         params = trainer.model.parameters()
         ttml.sync_gradients(params)
@@ -140,7 +163,8 @@ class Update:
                 p.set_grad(ttnn.multiply(p.get_grad(), GROUP * SCALE / self.stats["targets"]))
         norm = float(get_loss_over_devices(ttml.core.clip_grad_norm(params, 1.0)))
         if not 0 < norm < float("inf"):
-            raise ArithmeticError("Invalid gradient norm")
+            # Every empty case is already a skip, so a gradient with no norm here is one nothing explains.
+            raise ArithmeticError(f"Invalid gradient norm {norm} over {self.stats['signal']} trained tokens")
         trainer.optimizer.step()
         trainer.synchronize()
         if trainer.step != self.step + 1:

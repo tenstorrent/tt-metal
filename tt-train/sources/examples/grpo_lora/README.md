@@ -27,7 +27,15 @@ with GRPOLoraTrainer(torch.load(start_state, weights_only=True)) as trainer:
 
 One group is one prompt with four sampled answers. `trainer.update` sums their policy gradients;
 `commit` averages over the four data-parallel rows, rescales to a mean over the window's trained
-tokens, clips the gradient norm to 1.0 and steps AdamW.
+tokens, clips the gradient norm to 1.0 and steps AdamW. The denominator of that rescaling counts the
+masked-in tokens of every accumulated group, before the IPO cutoff rejects any of them, and the two
+losses are logged under names that say which is which: `scaled_sum` is what the backward pass left in
+the gradient, `token_mean` the comparable per-token loss.
+
+`commit` returns the new step, or `None` where the window held nothing to train on: every token
+rejected by the cutoff, or every group scored uniformly. That is a skip and not a failure. AdamW does
+not step, the adapter keeps its version, and the caller refills and opens another update. A gradient
+that is zero or nonfinite for any other reason still raises.
 
 * `trajectory.py` packs a prompt's answers into a padded batch and computes the length-shaped
   group advantage.
