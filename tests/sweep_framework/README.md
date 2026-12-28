@@ -263,6 +263,7 @@ python tests/sweep_framework/sweeps_parameter_generator.py --module-name matmul.
 | `--suite-name <name>`       | Generate a specific suite only                    |
 | `--mesh-shape <RxC>`        | Filter to a specific mesh shape (e.g., `2x4`)     |
 | `--group-by {mesh,hw}`      | Grouping strategy for output files (default: `mesh`) |
+| `--use-db`                  | Load configurations from PostgreSQL instead of the master JSON (needs `TTNN_OPS_DATABASE_URL` or `POSTGRES_*`) |
 
 
 Output goes to `tests/sweep_framework/vectors_export/`. For multi-chip ops, vectors are split into separate files per grouping key (e.g., `module__mesh_2x4.json` for mesh grouping, or `module__hw_wormhole_n300_1c.json` for hardware grouping).
@@ -317,10 +318,12 @@ python tests/sweep_framework/sweeps_runner.py \
 | `--vector-id <hash>`   | Run a single vector (disables hang detection for debugging)             |
 | `--vector-source`      | `vectors_export` or `file` (required)                                   |
 | `--file-path <path>`   | JSON path (required when `--vector-source file`)                        |
+| `--mesh-dims {1d,2d}` | Run only vectors whose mesh is 1D or 2D (omit to run all meshes)        |
 | `--result-dest`        | `results_export` or `superset` (required)                               |
 | `--tag <tag>`          | Reserved; tag field is stored in vectors but not used for filtering yet |
 | `--skip-modules <a,b>` | Skip these modules when running all                                     |
 | `--perf`               | Measure end-to-end performance                                          |
+| `--perf-with-cache`    | Measure end-to-end performance with and without program cache (cannot be combined with `--perf`) |
 | `--device-perf`        | Measure device-level performance (requires profiler build); inputs are built on the host so only the op is timed, see Device Perf |
 | `--device-side-setup`  | With `--device-perf`, build inputs on the device as before; setup programs then count toward the op (`TTNN_SWEEP_DEVICE_SIDE_SETUP=1`) |
 | `--measure-memory`     | Capture per-core L1 memory usage via graph trace                        |
@@ -330,6 +333,8 @@ python tests/sweep_framework/sweeps_runner.py \
 | `--main-proc-verbose`  | Run in main process (not subprocess) for easier debugging               |
 | `--dry-run`            | Plan without executing                                                  |
 | `--summary`            | Print execution summary                                                 |
+| `--trace-params`       | Serialize ttnn operation inputs to `generated/ttnn/reports/operation_parameters/` |
+| `--fail-on-test-failure` | Exit non-zero if any test fails, crashes, or hangs (for CI)           |
 
 
 ### Test Statuses
