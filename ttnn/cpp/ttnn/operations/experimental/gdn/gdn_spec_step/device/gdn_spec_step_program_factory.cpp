@@ -324,6 +324,9 @@ ttnn::device_operation::ProgramArtifacts GdnSpecStepProgramFactory::create_progr
     const uint32_t out_w_tiles = Nv * Vt;                                                       // tiles per out row
 
     // ---- reader
+    // The reader and writer are built for size. With both at O2 the program is up to 1,040 B past the 70,656 B
+    // kernel config buffer; with only the reader at O2 it fits, but overflows more often than Os does once the
+    // watcher and asserts are compiled in (#70843).
     m2::KernelSpec reader{
         .unique_id = READER,
         .source = std::string(kDir) + "dataflow/reader_gdn_spec_step.cpp",

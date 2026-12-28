@@ -110,7 +110,6 @@ ttnn::device_operation::ProgramArtifacts Fold::MultiCore::create_program_artifac
     // Dual-instance work-split: one kernel source instantiated twice over the same grid,
     // splitting the output columns. Both instances raw-touch both borrowed DFBs (no FIFO ops),
     // so the endpoints are role-free — assign 1P+1C per DFB (cosmetic on Gen1), not multi-binding.
-    // Build optimization level Os was faster than O2 when this kernel was originally tuned.
     auto make_cta = [&](uint32_t is_reader) {
         KernelSpec::CompileTimeArgs cta = common_cta;
         cta.insert({"is_reader", is_reader});
@@ -120,7 +119,6 @@ ttnn::device_operation::ProgramArtifacts Fold::MultiCore::create_program_artifac
     KernelSpec writer_spec{
         .unique_id = WRITER,
         .source = std::filesystem::path{FOLD_KERNEL},
-        .compiler_options = {.opt_level = KernelBuildOptLevel::Os},
         .dfb_bindings =
             {DFBBinding{.dfb_spec_name = SRC0, .accessor_name = "src0", .endpoint_type = DFBEndpointType::PRODUCER},
              DFBBinding{.dfb_spec_name = DST0, .accessor_name = "dst0", .endpoint_type = DFBEndpointType::PRODUCER}},
@@ -131,7 +129,6 @@ ttnn::device_operation::ProgramArtifacts Fold::MultiCore::create_program_artifac
     KernelSpec reader_spec{
         .unique_id = READER,
         .source = std::filesystem::path{FOLD_KERNEL},
-        .compiler_options = {.opt_level = KernelBuildOptLevel::Os},
         .dfb_bindings =
             {DFBBinding{.dfb_spec_name = SRC0, .accessor_name = "src0", .endpoint_type = DFBEndpointType::CONSUMER},
              DFBBinding{.dfb_spec_name = DST0, .accessor_name = "dst0", .endpoint_type = DFBEndpointType::CONSUMER}},
