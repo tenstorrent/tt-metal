@@ -1,4 +1,4 @@
-Current item — isolate the effect of the earliest layer 12 keys and values | 2026-12-28T12:40:20Z | Next — measure the complementary five layers and verify both terminal stops | B1 32768 DRAM 63.42%
+Current item — check the two Tau3 stops against full FP32 distributions | 2026-12-28T12:48:24Z | Next — complete causal controls and verify the same 128-token prompts on a fresh server | B1 32768 DRAM 63.42%
 
 ## Release gates
 
@@ -1181,3 +1181,6 @@ Replacing this group without correcting its associated KV histories increased p9
 
 * 6b99aafd2d2 server and 62aef4e82ef harness 20261228-121002, 1772.29 s (.492 h) including startup. The server exited normally. The strict evaluator returned 1 after two missing rewards. The last replication graded 18 tasks, 14 positive, four negative, two missing. All 1,547 calls had exact token IDs. No rewards are filled in. Reply 282 from the agent and 836 from the simulated user each stopped after reasoning alone, four times on identical seeds across the built-in retries. The 14,165-token user prefix had 13,952 cached tokens on the first attempt and 14,080 on the next three. The diagnostic replay reader checked both request histories and all 148 response IDs against the original records. Analysis and audit .012 h.
 * Complete the early-cache comparison by changing the other five layers without changing layer 12. Retain all measured scores including interventions that worsen the endpoint. This is the final complete trajectory in the comparison.
+
+* CPU reference with the original checkpoint at eight threads on the final Tau3 trial, .140 h including validation. Record 282 generation 295.42 s, 97/98 observed IDs were ranked first. Stop 11 was first on the final row with probability .7250501. Record 836 generation 196.90 s, 49/50 observed IDs ranked first, with stop 11 ranked second behind 13 on the final row at .0558704. All 148 observations fall within the FP32 top-p set. Verify against the cold adapter and exact served restore lengths.
+* I also plan an independent five-stream 128/128 repetition on the original prompts after the replays. Estimated .10 h including compilation. This tests the 7.074 ms difference in client first-token measurements under different host loads. Same defaults, seed 1798290881678920142 and suite. Preserve both original results. The release comparison remains the dedicated sweep and the new point is a reproducibility check.
