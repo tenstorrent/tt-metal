@@ -11,7 +11,7 @@
 // Expert range: every untilizer group now handles EVERY expert [expert_start_idx, expert_end_idx) =
 // [0, experts_per_chip).  The work is split across ALL untilizer cores by DATA via one global
 // round-robin: each core has a global interleaved position (rank-major, sender-minor:
-// [S0.U0, S1.U0, S0.U1, S1.U1, …]) and processes batches global_pos, +G, +2G, … of every expert,
+// [S0.U0, S1.U0, S0.U1, S1.U1, …]) and processes tile rows global_pos, +G, +2G, … of the buffer,
 // where G = total untilizer cores.  Consecutive batches of an expert thus fan out across senders,
 // so neither sender's forwarder gets a monopoly of local (or remote) rows however dispatch
 // clustered them; a sender's batch share is proportional to its untilizer-core count.
@@ -34,6 +34,7 @@
 #include "api/dataflow/circular_buffer.h"
 #include "api/dataflow/noc_semaphore.h"
 #include "api/debug/dprint.h"
+#include "ttnn/operations/experimental/deepseek_prefill/combine/device/kernels/untilizer_batches.hpp"
 
 #define ENABLE_COMBINE_DEBUG 0
 #if ENABLE_COMBINE_DEBUG
@@ -106,7 +107,7 @@ void kernel_main() {
     //                                    reads it locally so the sender no longer has to unicast
     //                                    per-batch metadata to this core
     //   5: untilizer_global_pos        - this core's position in the global interleaved untilizer
-    //                                    ordering; its batches are global_pos, +G, +2G, … per expert
+    //                                    ordering; its tile rows are global_pos, +G, +2G, …
     //   6: total_untilizers            - G, total untilizer cores across all senders (global stride)
     // (sender NOC coords, data_ready and start semaphores are now consumed by the
     //  writer_untilize kernel on the same core — they no longer belong here.)
@@ -185,11 +186,14 @@ void kernel_main() {
 
         uint32_t actual_batches = (expert_tokens + read_batch_size - 1) / read_batch_size;
 
-        // Global round-robin: this core handles batches untilizer_global_pos, +G, +2G, … of every
-        // expert (G = total_untilizers across all senders) — disjoint across cores, covering
+        // Global round-robin over the buffer's tile rows, continued from expert to expert
+        // (G = total_untilizers across all senders) — disjoint across cores, covering
         // [0, actual_batches) exactly.  Must match writer_untilize / compute exactly so the
         // c_0 / c_2 producer-consumer protocol stays in lockstep.
-        for (uint32_t batch_idx = untilizer_global_pos; batch_idx < actual_batches; batch_idx += total_untilizers) {
+        for (uint32_t batch_idx =
+                 first_untilizer_batch(start_page_tiled / tiles_per_batch, untilizer_global_pos, total_untilizers);
+             batch_idx < actual_batches;
+             batch_idx += total_untilizers) {
             uint32_t batch_tile_start = start_page_tiled + batch_idx * tiles_per_batch;
             uint32_t batch_token_start = batch_idx * read_batch_size;
             uint32_t batch_count = ((batch_token_start + read_batch_size) <= expert_tokens)

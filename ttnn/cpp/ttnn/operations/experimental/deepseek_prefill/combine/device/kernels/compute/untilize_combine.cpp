@@ -13,6 +13,7 @@
 #include "api/debug/dprint.h"
 #include "internal/circular_buffer_interface.h"
 #include "api/debug/kernel_profiler.hpp"
+#include "ttnn/operations/experimental/deepseek_prefill/combine/device/kernels/untilizer_batches.hpp"
 
 #define ENABLE_COMBINE_DEBUG 0
 #if ENABLE_COMBINE_DEBUG
@@ -41,7 +42,7 @@
 //   2: core_id                         - local index in the owning sender's untilizer group (0..k_s-1)
 //   3: num_untilizer_cores                  - k_s, size of the owning sender's untilizer group
 //   4: untilizer_global_pos            - this core's position in the global interleaved untilizer
-//                                        ordering; its batches are global_pos, +G, +2G, … per expert
+//                                        ordering; its tile rows are global_pos, +G, +2G, …
 //   5: total_untilizers                - G, total untilizer cores across all senders (global stride)
 void kernel_main() {
     constexpr uint32_t cb_untilize_id = get_compile_time_arg_val(0);
@@ -119,10 +120,13 @@ void kernel_main() {
 
         uint32_t actual_batches = (expert_tokens + read_batch_size - 1) / read_batch_size;
 
-        // Global round-robin: this core handles batches untilizer_global_pos, +G, +2G, … of every
-        // expert (G = total_untilizers across all senders).  Must match reader_untilize /
+        // Global round-robin over the buffer's tile rows, continued from expert to expert
+        // (G = total_untilizers across all senders).  Must match reader_untilize /
         // writer_untilize exactly so the c_0 / c_2 producer-consumer protocol stays in lockstep.
-        for (uint32_t batch_idx = untilizer_global_pos; batch_idx < actual_batches; batch_idx += total_untilizers) {
+        for (uint32_t batch_idx =
+                 first_untilizer_batch(start_page_tiled / tiles_per_batch, untilizer_global_pos, total_untilizers);
+             batch_idx < actual_batches;
+             batch_idx += total_untilizers) {
             cb_untilize.reserve_back(read_batch_size);
             for (uint32_t block = 0; block < num_blocks; block++) {
                 cb_in.wait_front(block_ct_dim);

@@ -1129,8 +1129,8 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
     }
 
     // Global interleaved position of each untilizer core in rank-major / sender-minor order
-    // [S0.U0, S1.U0, S0.U1, S1.U1, …]: every untilizer core processes batches global_pos, +G,
-    // +2G, … of every expert (G = num_untilizer_cores, the total untilizer-core count).  Spreading
+    // [S0.U0, S1.U0, S0.U1, S1.U1, …]: every untilizer core processes every G-th batch
+    // of each expert (G = num_untilizer_cores), starting where first_untilizer_batch() says.  Spreading
     // consecutive batches of an expert across senders keeps either sender's forwarder from getting
     // a monopoly of local (or remote) rows regardless of how dispatch clustered them; each sender's
     // batch share is proportional to its untilizer-core count.  Indexed by untilizer idx so both

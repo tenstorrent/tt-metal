@@ -29,6 +29,7 @@
 #include "api/dataflow/circular_buffer.h"
 #include "api/dataflow/noc_semaphore.h"
 #include "ttnn/operations/experimental/deepseek_prefill/combine/device/kernels/dataflow/zero_init_common.hpp"
+#include "ttnn/operations/experimental/deepseek_prefill/combine/device/kernels/untilizer_batches.hpp"
 
 // Sentinel used by compute to tell this kernel to exit its send loop.
 constexpr uint32_t ROUTE_INFO_SENTINEL = 0xFFFFFFFF;
@@ -152,7 +153,7 @@ void kernel_main() {
     //                                  group; used to pick our k_s-way slice of receive_buf.
     //   expert_start_idx / expert_end_idx - expert range (now [0, experts_per_chip); every group does all experts)
     //   untilizer_global_pos              - this core's position in the global interleaved untilizer
-    //                                       ordering; its batches are global_pos, +G, +2G, … per expert
+    //                                       ordering; its tile rows are global_pos, +G, +2G, …
     //   total_untilizers                  - G, total untilizer cores across all senders (global stride)
     uint32_t counter_ready_semaphore_id = get_arg_val<uint32_t>(rt_args_idx++);
     uint32_t sender_noc_x = get_arg_val<uint32_t>(rt_args_idx++);
@@ -246,11 +247,14 @@ void kernel_main() {
 
         uint32_t actual_batches = (expert_tokens + read_batch_size - 1) / read_batch_size;
 
-        // Global round-robin: this core handles batches untilizer_global_pos, +G, +2G, … of every
-        // expert (G = total_untilizers across all senders).  Must match reader_untilize / compute
+        // Global round-robin over the buffer's tile rows, continued from expert to expert
+        // (G = total_untilizers across all senders).  Must match reader_untilize / compute
         // exactly so the c_2 / c_9 producer-consumer protocol and the per-row routing stay in
         // lockstep.
-        for (uint32_t batch_idx = untilizer_global_pos; batch_idx < actual_batches; batch_idx += total_untilizers) {
+        for (uint32_t batch_idx =
+                 first_untilizer_batch(start_page_tiled / tiles_per_batch, untilizer_global_pos, total_untilizers);
+             batch_idx < actual_batches;
+             batch_idx += total_untilizers) {
             uint32_t batch_token_start = batch_idx * read_batch_size;
             uint32_t batch_count = ((batch_token_start + read_batch_size) <= expert_tokens)
                                        ? read_batch_size
