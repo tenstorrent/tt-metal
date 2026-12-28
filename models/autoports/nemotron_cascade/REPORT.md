@@ -1,4 +1,4 @@
-Current item — check the nine intermediate prefixes on the frozen adapter | 2026-12-28T08:01:31Z | Next — cumulative and isolated carry controls | B1 32768 DRAM 63.42%
+Current item — verify the second Tau3 stop and run the fixed-window and routing checks | 2026-12-28T08:02:12Z | Next — recurrent-state controls | B1 32768 DRAM 63.42%
 
 ## Release gates
 
@@ -997,3 +997,5 @@ python -m "$R.tau_turns" "$S/tau" "$D/exact.jsonl" "$D/fp" --compare "$Y/adapter
 * Estimate .04 h implementation, .70 h serial CPU replays at four threads. Start all 1,024 rows from the shipped boundary, retaining all six KV histories and all 23 recurrent states. In the FP32 suffix compare natural routing with restoring the teacher's expert set on differing rows at layers before 19, at 19 and later, or throughout. Recompute routing weights for those indices on the actual perturbed input in each arm. This measures the contribution of discrete expert changes beyond continuous activation drift. No change to the model or to scored rows.
 
 * 405471e8a88, 3323 s (.923 h) for layers 43–51, comparison and export. The 1M teacher reconstruction matched the independent saved final 50,462,720 FP32 logits exactly. At 32K the same prefix of this full teacher vs the independently generated shorter FP32 fixture gave 358/358, mean .00023683, p95 .00000441. Different sequence lengths can change CPU reductions. Preserve the original independent check and show the new same-trajectory controls separately. Frozen 6b99aafd2d2 adapter sweep queued after the intrinsic replay.
+
+* The second Tau3 execution graded retail/11 and reproduced an immediate EOS four times on a different task, retail/29. The first occurrence is again record 131 in this independent log. Select it and the preceding agent reply, 126, using the existing same-speaker and native prompt checks. Estimate .18 h on four CPU threads, .07 h on device. No change to either trial.
