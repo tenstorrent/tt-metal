@@ -34,9 +34,9 @@
 
 namespace tt::tt_metal::inspector {
 
-// 8 MiB, far below the 64 MiB that Cap'n Proto allows in a message: pointers between its segments come on top, and a
-// reader with the default limit counts data again each time it reads it.
-static constexpr uint64_t PROGRAMS_PAGE_WORDS = 8 * 1024 * 1024 / sizeof(::capnp::word);
+// 16 MiB, well below the 64 MiB that Cap'n Proto allows in a message: pointers between its segments can add half of a
+// page's size, and a reader with the default limit counts data again each time it reads it.
+static constexpr uint64_t PROGRAMS_PAGE_WORDS = 16 * 1024 * 1024 / sizeof(::capnp::word);
 
 std::string stringify_tensor_specs(const std::vector<TensorSpec>& tensor_specs) {
     if (tensor_specs.empty()) {
