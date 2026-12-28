@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Prepare the GLM-5.4 text prefill and MTP weights for an 8x4 Blackhole stage on the host.
+"""Prepare the GLM-5.4 text prefill and MTP weights for an 8x4 or 4x4 Blackhole stage on the host.
 
 From the tt-metal checkout, with its Python environment active:
 
@@ -10,6 +10,7 @@ From the tt-metal checkout, with its Python environment active:
 
 Use an immutable local snapshot and a new cache location for each revision. The command opens a
 mock Galaxy and publishes the mesh directory only after the runtime's completeness checks pass.
+Pass --mesh-shape 4x4 for the stages that take half a Galaxy.
 Pass --workers 2 or 3 to prepare independent layers concurrently (allow about 30 GiB RAM per worker).
 Serve with GLM54_HF_MODEL and PREFILL_TTNN_CACHE set to the same checkpoint and cache root.
 """
@@ -64,7 +65,7 @@ def _watch_publisher() -> None:
     threading.Thread(target=watch, daemon=True).start()
 
 
-def _worker_layer(checkpoint_dir: Path, work: Path, idx: int, publisher_lock) -> None:
+def _worker_layer(checkpoint_dir: Path, work: Path, idx: int, publisher_lock, shape: tuple[int, int]) -> None:
     """Spawned workers own their reader and mesh. Only the parent assembles and publishes."""
     import ttnn
     from models.demos.deepseek_v3_d_p.reference.glm_5_4.checkpoint import GLM54Checkpoint
@@ -77,14 +78,16 @@ def _worker_layer(checkpoint_dir: Path, work: Path, idx: int, publisher_lock) ->
         checkpoint = GLM54Checkpoint(checkpoint_dir)
         config = glm_5_4_hf_config()
         enable_mtp_indexer_slot(config, config.num_hidden_layers)
-        mesh = ttnn.open_mesh_device(ttnn.MeshShape(8, 4))
+        mesh = ttnn.open_mesh_device(ttnn.MeshShape(*shape))
         try:
             build_part(work, f"layer_{idx}", partial(_write_layer, checkpoint, config, mesh, idx))
         finally:
             ttnn.close_mesh_device(mesh)
 
 
-def _parallel_layers(checkpoint_dir: Path, work: Path, pending: list[int], workers: int, lock_fd: int) -> None:
+def _parallel_layers(
+    checkpoint_dir: Path, work: Path, pending: list[int], workers: int, lock_fd: int, shape: tuple[int, int]
+) -> None:
     # Submit at most one layer per process at a time. A failure drains only the bounded active batch;
     # exiting the pool joins the children before the parent releases its publication lock.
     with ProcessPoolExecutor(
@@ -92,14 +95,14 @@ def _parallel_layers(checkpoint_dir: Path, work: Path, pending: list[int], worke
     ) as pool:
         for start in range(0, len(pending), workers):
             futures = [
-                pool.submit(_worker_layer, checkpoint_dir, work, idx, DupFd(lock_fd))
+                pool.submit(_worker_layer, checkpoint_dir, work, idx, DupFd(lock_fd), shape)
                 for idx in pending[start : start + workers]
             ]
             for job in futures:
                 job.result()
 
 
-def build(checkpoint_dir: Path, cache_root: Path, workers: int = 1) -> Path:
+def build(checkpoint_dir: Path, cache_root: Path, workers: int = 1, shape: tuple[int, int] = (8, 4)) -> Path:
     import ttnn
     from models.demos.deepseek_v3_d_p.reference.glm_5_4.checkpoint import GLM54Checkpoint
     from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import GLM54Config, glm_5_4_hf_config
@@ -131,8 +134,8 @@ def build(checkpoint_dir: Path, cache_root: Path, workers: int = 1) -> Path:
             raise ValueError(f"Checkpoint {key} does not match the GLM-5.4 runtime")
     mtp_config = MTPConfig.from_hf_config(checkpoint.config)
     enable_mtp_indexer_slot(config, mtp_config.mtp_layer_idx)
-    shape = (8, 4)
-    destination = cache_root / "glm_5_4_bh_32dev" / mesh_cache_key(shape)
+    num_devices = shape[0] * shape[1]
+    destination = cache_root / f"glm_5_4_bh_{num_devices}dev" / mesh_cache_key(shape)
     destination.parent.mkdir(parents=True, exist_ok=True)
     with (destination.parent / ".prepare.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -140,8 +143,8 @@ def build(checkpoint_dir: Path, cache_root: Path, workers: int = 1) -> Path:
             raise FileExistsError(f"Cache destination {destination} already exists. Choose a new cache root.")
         mesh = ttnn.open_mesh_device(ttnn.MeshShape(*shape))
         try:
-            if mesh.arch() != ttnn.Arch.BLACKHOLE or mesh.get_num_devices() != 32:
-                raise ValueError("GLM-5.4 SC4 stages require a mock 32-chip Blackhole Galaxy")
+            if mesh.arch() != ttnn.Arch.BLACKHOLE or mesh.get_num_devices() != num_devices:
+                raise ValueError(f"GLM-5.4 stages need {num_devices} chips of a mock Blackhole Galaxy")
             work = destination.parent / ("." + destination.name + ".incomplete")
             work.mkdir(exist_ok=True)
             identity = work / "source.json"
@@ -179,7 +182,7 @@ def build(checkpoint_dir: Path, cache_root: Path, workers: int = 1) -> Path:
                 for idx in pending:
                     build_part(work, f"layer_{idx}", partial(_write_layer, checkpoint, config, mesh, idx))
             else:
-                _parallel_layers(checkpoint_dir, work, pending, workers, lock.fileno())
+                _parallel_layers(checkpoint_dir, work, pending, workers, lock.fileno(), shape)
 
             checkpoint.assert_generation(generation)
             # Hard links assemble the runtime's flat layout without duplicating the weight data.
@@ -223,6 +226,7 @@ def main() -> None:
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--cache-root", type=Path, required=True)
     parser.add_argument("--workers", type=int, choices=(1, 2, 3), default=1, help="concurrent layer conversions")
+    parser.add_argument("--mesh-shape", choices=("8x4", "4x4"), default="8x4", help="chips of one stage (SP x TP)")
     args = parser.parse_args()
     # Set before importing TTNN, so driver calls during discovery are also mocked.
     root = Path(__file__).resolve().parents[4]
@@ -235,7 +239,7 @@ def main() -> None:
         raise SystemExit(128 + signum)
 
     signal.signal(signal.SIGTERM, stop)
-    build(args.checkpoint, args.cache_root, args.workers)
+    build(args.checkpoint, args.cache_root, args.workers, tuple(map(int, args.mesh_shape.split("x"))))
 
 
 if __name__ == "__main__":
