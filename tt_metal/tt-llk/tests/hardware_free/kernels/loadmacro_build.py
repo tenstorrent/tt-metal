@@ -61,20 +61,26 @@ def build_and_grep_loadmacro(
         f"{build.stdout[-4000:]}\n{build.stderr[-2000:]}"
     )
 
+    build_root = (tmp_path / "tt-llk-build" / "sources" / "quasar").resolve()
     for source, expected_count in expected_elfs_by_source.items():
-        elfs = sorted(
-            (tmp_path / "tt-llk-build" / "sources" / "quasar" / source).glob(elf_glob)
-        )
+        source_dir = (build_root / source).resolve()
+        assert source_dir.is_relative_to(build_root), f"invalid source path: {source!r}"
+        elfs = sorted(source_dir.glob(elf_glob))
         assert len(elfs) == expected_count, (
             f"{source}: expected {expected_count} ELFs matching {elf_glob!r}, "
             f"found {[str(e) for e in elfs]}"
         )
         for elf in elfs:
+            elf_path = elf.resolve()
+            assert elf_path.is_relative_to(
+                build_root
+            ), f"ELF outside build root: {elf_path}"
             disassembly = subprocess.run(
-                [str(_OBJDUMP), "-d", str(elf)],
+                [str(_OBJDUMP), "-d", "--", str(elf_path)],
                 capture_output=True,
                 text=True,
                 check=True,
+                shell=False,
             ).stdout
             assert pattern.search(
                 disassembly

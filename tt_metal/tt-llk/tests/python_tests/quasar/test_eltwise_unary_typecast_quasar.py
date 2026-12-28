@@ -98,6 +98,7 @@ _INT32_TYPECAST_PAIRS = [
     InputOutputFormat(DataFormat.Int16, DataFormat.Int32),
     # An 8-bit result is stored as a whole word in the 32-bit Dest and narrowed by the packer.
     InputOutputFormat(DataFormat.Int32, DataFormat.Int8),
+    InputOutputFormat(DataFormat.Int8, DataFormat.Int32),
     InputOutputFormat(DataFormat.Int32, DataFormat.UInt8),
 ]
 

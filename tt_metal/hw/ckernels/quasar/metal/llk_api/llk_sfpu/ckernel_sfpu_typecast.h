@@ -249,9 +249,9 @@ inline constexpr std::uint32_t _typecast_simple_sfpcast_mod_() {
 template <TypecastSimpleOp OP, std::uint32_t CAPTURE_REG>
 inline void _typecast_capture_simple_() {
     if constexpr (OP == TypecastSimpleOp::ReluFp32) {
-        TTI_SFPNONLINEAR(0, CAPTURE_REG, p_sfpnonlinear::RELU_MODE);
+        TTI_SFPNONLINEAR(0 /*lreg_c*/, CAPTURE_REG, p_sfpnonlinear::RELU_MODE);
     } else if constexpr (OP != TypecastSimpleOp::None) {
-        TTI_SFPCAST(0, CAPTURE_REG, _typecast_simple_sfpcast_mod_<OP>());
+        TTI_SFPCAST(0 /*lreg_c*/, CAPTURE_REG, _typecast_simple_sfpcast_mod_<OP>());
     }
 }
 
@@ -281,9 +281,10 @@ inline void _typecast_capture_round_() {
     constexpr std::uint32_t rnd = p_sfpu::sfp_stochrnd_rnd_mod::NearEven;
     constexpr std::uint32_t mod = _typecast_round_stochrnd_mod_<OP>();
     if constexpr (OP == TypecastRoundOp::Int32ToInt8 || OP == TypecastRoundOp::Int32ToUInt8) {
-        TTI_SFP_STOCH_RND(rnd, 0, 0, 0, CAPTURE_REG, sfpi::SFPSTOCHRND_MOD1_IMM8 | mod);
+        TTI_SFP_STOCH_RND(
+            rnd, 0 /*imm8_math*/, 0 /*lreg_b*/, 0 /*lreg_c*/, CAPTURE_REG, sfpi::SFPSTOCHRND_MOD1_IMM8 | mod);
     } else {
-        TTI_SFP_STOCH_RND(rnd, 0, p_sfpu::LCONST_0, 0, CAPTURE_REG, mod);
+        TTI_SFP_STOCH_RND(rnd, 0 /*imm8_math*/, p_sfpu::LCONST_0, 0 /*lreg_c*/, CAPTURE_REG, mod);
     }
 }
 
@@ -299,6 +300,10 @@ inline void _typecast_emit_simple_(const std::uint32_t lreg) {
 template <TypecastMacroKind KIND, bool HAS_SIMPLE, bool HAS_ROUND>
 inline constexpr std::uint32_t _typecast_macro_seq0_word_(
     const std::uint32_t simple_template_id, const std::uint32_t round_template_id) {
+    constexpr std::uint32_t kSlotFlagsNone = 0u;
+    constexpr std::uint32_t kMacroSeqRoundShift = 16;
+    constexpr std::uint32_t kMacroSeqStoreShift = 24;
+
     std::uint32_t simple_bits = 0;
     std::uint32_t round_bits = 0;
     std::uint32_t store_bits = 0;
@@ -306,34 +311,34 @@ inline constexpr std::uint32_t _typecast_macro_seq0_word_(
     if constexpr (KIND == TypecastMacroKind::Pipe1Cycle) {
         if constexpr (!HAS_SIMPLE && !HAS_ROUND) {
             // Load -> Store directly from VD (delay 0).
-            store_bits = loadmacro_slot(0, 0, LOADMACRO_SLOT_SFPSTORE_TEMPLATE);
+            store_bits = loadmacro_slot(kSlotFlagsNone, 0 /*issue_delay*/, LOADMACRO_SLOT_SFPSTORE_TEMPLATE);
         } else if constexpr (HAS_SIMPLE && !HAS_ROUND) {
             // Load -> Simple (delay 0, -> STG) -> Store (delay 1, <- STG).
-            simple_bits = loadmacro_slot(LOADMACRO_SLOT_STG, 0, simple_template_id);
-            store_bits = loadmacro_slot(LOADMACRO_SLOT_STG, 1, LOADMACRO_SLOT_SFPSTORE_TEMPLATE);
+            simple_bits = loadmacro_slot(LOADMACRO_SLOT_STG, 0 /*issue_delay*/, simple_template_id);
+            store_bits = loadmacro_slot(LOADMACRO_SLOT_STG, 1 /*issue_delay*/, LOADMACRO_SLOT_SFPSTORE_TEMPLATE);
         } else if constexpr (!HAS_SIMPLE && HAS_ROUND) {
             // Load -> Round (delay 0, -> STG) -> Store (delay 1, <- STG).
-            round_bits = loadmacro_slot(LOADMACRO_SLOT_STG, 0, round_template_id);
-            store_bits = loadmacro_slot(LOADMACRO_SLOT_STG, 1, LOADMACRO_SLOT_SFPSTORE_TEMPLATE);
+            round_bits = loadmacro_slot(LOADMACRO_SLOT_STG, 0 /*issue_delay*/, round_template_id);
+            store_bits = loadmacro_slot(LOADMACRO_SLOT_STG, 1 /*issue_delay*/, LOADMACRO_SLOT_SFPSTORE_TEMPLATE);
         } else {
             // Load -> Simple (delay 0, -> VD) -> Round (delay 1, -> STG) -> Store (delay 2, <- STG).
-            simple_bits = loadmacro_slot(0, 0, simple_template_id);
-            round_bits = loadmacro_slot(LOADMACRO_SLOT_STG, 1, round_template_id);
-            store_bits = loadmacro_slot(LOADMACRO_SLOT_STG, 2, LOADMACRO_SLOT_SFPSTORE_TEMPLATE);
+            simple_bits = loadmacro_slot(kSlotFlagsNone, 0 /*issue_delay*/, simple_template_id);
+            round_bits = loadmacro_slot(LOADMACRO_SLOT_STG, 1 /*issue_delay*/, round_template_id);
+            store_bits = loadmacro_slot(LOADMACRO_SLOT_STG, 2 /*issue_delay*/, LOADMACRO_SLOT_SFPSTORE_TEMPLATE);
         }
     } else if constexpr (KIND == TypecastMacroKind::Pipe2Cycle) {
         // One load every 2 cycles: Macro Simple at delay 1 (even cycles), Thread Simple at t+3 (odd cycles).
-        simple_bits = loadmacro_slot(0, 1, simple_template_id);
+        simple_bits = loadmacro_slot(kSlotFlagsNone, 1 /*issue_delay*/, simple_template_id);
         if constexpr (HAS_ROUND) {
             // Macro Round (delay 3, -> STG, even cycles) -> Macro Store (delay 4, <- STG, odd cycles).
-            round_bits = loadmacro_slot(LOADMACRO_SLOT_STG, 3, round_template_id);
-            store_bits = loadmacro_slot(LOADMACRO_SLOT_STG, 4, LOADMACRO_SLOT_SFPSTORE_TEMPLATE);
+            round_bits = loadmacro_slot(LOADMACRO_SLOT_STG, 3 /*issue_delay*/, round_template_id);
+            store_bits = loadmacro_slot(LOADMACRO_SLOT_STG, 4 /*issue_delay*/, LOADMACRO_SLOT_SFPSTORE_TEMPLATE);
         } else {
             // Macro Store directly from VD (delay 3, even cycles).
-            store_bits = loadmacro_slot(0, 3, LOADMACRO_SLOT_SFPSTORE_TEMPLATE);
+            store_bits = loadmacro_slot(kSlotFlagsNone, 3 /*issue_delay*/, LOADMACRO_SLOT_SFPSTORE_TEMPLATE);
         }
     }
-    return (store_bits << 24) | (round_bits << 16) | simple_bits;
+    return (store_bits << kMacroSeqStoreShift) | (round_bits << kMacroSeqRoundShift) | simple_bits;
 }
 
 template <DataFormat SRC_FMT, DataFormat DST_FMT, bool EN_32BIT_DEST>
@@ -361,21 +366,24 @@ inline void _init_typecast_loadmacro_() {
         _typecast_capture_round_<plan.macro_round, kRoundCaptureReg>();
     }
 
+    constexpr std::uint32_t kHalfWordMask = 0xFFFFu;
+    constexpr std::uint32_t kUpperHalfWordShift = 16;
     constexpr std::uint32_t seq0_word =
         _typecast_macro_seq0_word_<plan.kind, has_simple, has_round>(kSimpleTemplateId, kRoundTemplateId);
-    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_LOWER, seq0_word & 0xFFFFu);
-    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, seq0_word >> 16);
+    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_LOWER, seq0_word & kHalfWordMask);
+    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, seq0_word >> kUpperHalfWordShift);
     TTI_SFPNOP(0, 0, 0);  // separate SFPLOADI(LREG0) from SFPCONFIG reading LREG0
-    TTI_SFPCONFIG(0, p_sfpconfig::MACRO_SEQ0, 0);
+    TTI_SFPCONFIG(0 /*imm16_math*/, p_sfpconfig::MACRO_SEQ0, 0 /*instr_mod1: load from LREG0*/);
     TTI_SFPNOP(0, 0, 0);  // SFPCONFIG hazard: nothing may issue the cycle after SFPCONFIG
 
     // [3:0] StoreMod0 = output sfpmem mode. [4] = 0 so seq 0 uses StoreMod0 rather than load_sfpmem.
     // [11:8] = 0xF: all units (Simple/MAD/Round/Store) count delays in issued SFPU instructions,
     // so an instruction-stream stall cannot let a macro Round or Store overtake an earlier op.
     constexpr std::uint32_t kMacroCtrlStoreModMask = 0xFu;
-    constexpr std::uint32_t kMacroCtrlWaitAllUnits = 0xFu << 8;
+    constexpr std::uint32_t kMacroCtrlWaitModeShift = 8;
+    constexpr std::uint32_t kMacroCtrlWaitAllUnits = 0xFu << kMacroCtrlWaitModeShift;
     constexpr std::uint32_t macro_ctrl = (plan.store_sfpmem & kMacroCtrlStoreModMask) | kMacroCtrlWaitAllUnits;
-    TTI_SFPCONFIG(macro_ctrl, p_sfpconfig::MACRO_CTRL, 1);
+    TTI_SFPCONFIG(macro_ctrl, p_sfpconfig::MACRO_CTRL, 1 /*instr_mod1: load from imm16*/);
     TTI_SFPNOP(0, 0, 0);  // SFPCONFIG hazard: nothing may issue the cycle after SFPCONFIG
 }
 #endif
