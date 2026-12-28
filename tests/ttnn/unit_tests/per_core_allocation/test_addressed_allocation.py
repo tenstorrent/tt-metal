@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""L1 and DRAM tensors at caller-given addresses. L1 needs the HYBRID allocator; DRAM does not."""
+"""L1 and DRAM tensors at caller-given addresses. Only per-core L1 needs the HYBRID allocator."""
 
 import pytest
 import torch
@@ -37,7 +37,6 @@ def _dram_spec(sharded):
     return ttnn.from_torch(data, dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=mem_config).spec
 
 
-@requires_hybrid_allocator
 def test_lockstep_tensor_at_address(device, expect_error):
     spec = _spec(per_core=False)
     probe = ttnn.allocate_tensor_on_device(spec, device)
