@@ -107,15 +107,35 @@ Each decode block is one generic Metal program, from input normalization to resi
 
 The selected build uses BF16 expert weights, additional BF16 pairs at early expert layers 1, 3, 6 and 8 for bulk prompts, paired dense prompt projections, two BF16 planes each for K and V and FP32 recurrent states, residuals and reductions. Each vocabulary shard stores 2048 columns in BF16 and 30720 in BFP8_B. Early recurrent and attention-output decode pairs improved the maximum-context comparison with a small cost per step. Earlier compressed-expert configurations were faster but failed the accuracy comparison by larger margins. No context, scoring mask or acceptance criterion was reduced.
 
+### Remaining limitations and estimates
+
+**Long-context drift remains a defect.** The service can admit the full context. Accuracy through 131,072 held on every measured fixture. The largest measured discrepancy is at 786,432. The exact cold and restored matches rule out a prefix restore discrepancy on this trajectory. The results do not support a guarantee at unmeasured positions.
+
+* The [input substitutions](measurements/6b99aafd2d2-inputs.md) reduced the layer 12 residual error from 3,676 to 83 parts per million when the input to that block was exact. The [attention history analysis](measurements/6b99aafd2d2-cache.md) shows that a small part of the early key history can affect the last queries strongly. With exact queries at 786,432, changing only the first 32,768 K and V at layer 12 back to the reference reduced residual error from 2,764 to 180 parts per million.
+* [The device controls](measurements/6b99aafd2d2-history.md) gave p95 KL .01220 with every earlier history corrected for the final 1,024 tokens. Correcting just KV or just recurrent history left .03629 or .04946. [The CPU controls](measurements/6b99aafd2d2-depth.md) identify sensitive keys at 12 and additional damage by 26. Discrete expert changes amplify small errors in these stored histories. Forcing later expert choices to match the teacher lowered p95 from .05176 to .00251 in the four-thread FP32 suffix experiment below. These controls need information unavailable to the server.
+* I kept all context slots, sampling defaults and scoring masks unchanged. No teacher values, forced routes or fixture-specific corrections enter inference. The early-layer precision experiments ran outside the production loader. Repeating the original qualification sequence on one changed runtime would take about 16.7 h on this target, based on the measured serial commands from 20261227-123625 through 20261228-042212. The measurements above apply only to the qualified runtime.
+
+The following are estimates in agent-hours for work still open, excluding that requalification time. They describe unresolved performance or accuracy gaps. There are no unset production switches.
+
+| Work still open | Estimate | Measured constraint |
+|---|---:|---|
+| Improve history quality through layer 26, measure all ten windows and check routing changes | 4–8 h | Adding both paired projections at one more expert layer requires 1,341,849,600 bytes per chip. Only 1,145,360,384 contiguous bytes were free after allocation. Extending the same representation needs another way to store or stage weights. |
+| Reduce exposed waits in decode and remeasure per stage at both batches | 2–4 h | At B1, 32K, the entire 2.118 ms gap includes .726 ms in recurrence, .621 ms in attention and .688 ms in experts. The measured terms include remote waits. |
+| Improve the causal attention schedule at long prefill and recheck the two-plane arithmetic | 3–6 h | The 1M attention mixer used 631.85 s. The 88.85 s useful-product floor excludes extra products required for accuracy. |
+| Reduce short-prompt expert fetch time and queueing for long prompts | 2–4 h | The marked 128-token expert path took 39.47 ms. Sixteen independent near-limit requests cannot reside together in the shared KV pool. Each was served in the offered-load test. |
+| Reproduce the full card evaluation environment | At least 8.6 h for one local gated repeat | The three gated long runs took 8.63 h including setup. Full task populations, the exact Terminal agent combination and the card's Tau3 simulated user are outside the identified local setup. The measured trials and remaining protocol differences are listed in the evaluation notes. |
+
 ### Environment and scope
 
 QB2 host qb2-120-p04t04, Slurm allocation 312892, nodes 0–3, firmware 19.17.0.0. Codex CLI 0.175.0, gpt-6.3-astra. Base stack tenstorrent/agentic-models@19d964d7ad6297e8356f4f896d5a29c1c308702d. tt-metal 57d4ca8d9112119828b9c47dbc014116b570aa8c plus 36 patches through 8db5747f21dac7075891f7b4351be0ed4332d978. vllm-tt-plugin 0.1.0, f6fe76b63366053b648a7152e087daa3a507d033 plus 17 patches through 2162f95499e706c55487e6d76afaea5e5d2263cd. vLLM 0.32.0+empty installed without source commit metadata (commit_id is None). The plugin checkout remains unchanged. No changes in tt-metal outside this model folder. All device measurements use a committed archive of the model on the 1×4 mesh. Cost and hours are tracked with bringup/run_cost.py.
 
 <!-- cost begin -->
 
-### Accounting through 2026-12-28 07:06:31 UTC
+### Accounting through 2026-12-28 11:26:56 UTC
 
-$1,592.4161 API-equivalent · 3,035,058,209 tokens
+$1,623.3040 API-equivalent · 3,093,974,584 tokens
+
+57.7836 budget hours, 0.0000 paused. Agent spans overlap. Model hours sum agent spans. Cached and write tokens are included in input.
 
 Elapsed hours are budget time, with concurrent work charged once. The work item is the status at the time of the usage sample. Its totals include parallel agents. Input includes cache hits and writes. A device replay may finish during a later item. The work log records estimates and measurements by experiment. This table comes from `python bringup/run_cost.py` in the checkout root.
 
@@ -488,8 +508,38 @@ Elapsed hours are budget time, with concurrent work charged once. The work item 
 | reproduce Tau3 history lengths and compare against FP32 | 2490030 | 2479988 | 0 | 4933 | 2494963 | 1.2697 | 0.0346 |
 | Tau3 replay and intermediate context controls | 2831244 | 2818720 | 0 | 3133 | 2834377 | 1.3530 | 0.0810 |
 | bound expert correction at the later layers | 5078023 | 5061519 | 0 | 6201 | 5084224 | 2.4047 | 0.0519 |
-| recover the remaining FP32 recurrent boundaries | 4176201 | 3951950 | 0 | 3160 | 4179361 | 3.5012 | 1.1483 |
-| Total (elapsed) | 3030072902 | 3006324474 | 0 | 4985307 | 3035058209 | 1592.4161 | 53.4432 |
+| recover the remaining FP32 recurrent boundaries | 4176201 | 3951950 | 0 | 3160 | 4179361 | 3.5012 | 1.1486 |
+| isolate late attention and recurrent history | 5797151 | 5778946 | 0 | 5016 | 5802167 | 2.6579 | 0.3075 |
+| isolate persistent recurrent errors and trace the position dependence | 3512323 | 3465020 | 0 | 5831 | 3518154 | 1.9977 | 0.2374 |
+| measure layer 14 carry on a million FP32 inputs | 2164546 | 2108701 | 0 | 6769 | 2171315 | 1.5610 | 0.0558 |
+| replicate all 20 Tau3 trials with fresh sampling and the fixed task list | 3355773 | 3330972 | 0 | 4958 | 3360731 | 1.7291 | 0.2376 |
+| isolate expert selection effects and queue full-prefix layer 14 replay | 838653 | 832673 | 0 | 2155 | 840808 | 0.4671 | 0.0781 |
+| check the nine intermediate prefixes on the frozen adapter | 619634 | 614801 | 0 | 1219 | 620853 | 0.3333 | 0.0114 |
+| verify the second Tau3 stop and run the fixed-window and routing checks | 1469842 | 1459277 | 0 | 2366 | 1472208 | 0.7629 | 0.2548 |
+| reconcile the second Tau3 run and compare its cold and restored logits | 1414434 | 1401779 | 0 | 3697 | 1418131 | 0.8098 | 0.0525 |
+| isolate the upstream sources of carry drift across the first 19 layers | 3029279 | 3014621 | 0 | 6503 | 3035782 | 1.5832 | 0.1285 |
+| compare inherited inputs and discrete expert choices over the full prefix | 3340640 | 3327886 | 0 | 3947 | 3344587 | 1.5911 | 0.1369 |
+| replay first 19 layers and regenerate FP32 carries at the original thread count | 4832643 | 4807807 | 0 | 7887 | 4840530 | 2.4373 | 0.5097 |
+| track the failure across 10 positions and test early KV corrections | 4090764 | 4073624 | 0 | 6612 | 4097376 | 2.0310 | 0.2624 |
+| test exact carries of layers 14, 16 and 18 on the serving kernels | 988916 | 983802 | 0 | 1783 | 990699 | 0.5058 | 0.2265 |
+| validate progressive scoring against all independent cold and restored logits | 1769544 | 1757669 | 0 | 3435 | 1772979 | 0.9355 | 0.0246 |
+| bound two precision allocations for expert layer 10 | 1069632 | 1065751 | 0 | 2173 | 1071805 | 0.5443 | 0.0923 |
+| isolate the layer 10 up projection on the complete prefix | 1567870 | 1562933 | 0 | 2408 | 1570278 | 0.7610 | 0.1174 |
+| replace all 23 recurrent states then restore one device state at a time | 1094804 | 1091978 | 0 | 1652 | 1096456 | 0.5255 | 0.0148 |
+| measure earlier attention errors on the 10 fixed windows | 2611684 | 2602044 | 0 | 4155 | 2615839 | 1.2841 | 0.1985 |
+| test early attention history corrections throughout the remaining prefill | 1580602 | 1574833 | 0 | 1667 | 1582269 | 0.7428 | 0.0821 |
+| compare two placements of the additional expert pair | 455687 | 454074 | 0 | 609 | 456296 | 0.2189 | 0.0037 |
+| test an added layer 10 projection pair on all ten scored windows | 2233962 | 2227907 | 0 | 1422 | 2235384 | 0.9965 | 0.1734 |
+| finish CPU key and value intervals and reconcile the 23-state study | 695823 | 693444 | 0 | 1959 | 697782 | 0.3748 | 0.0118 |
+| test a single earlier-KV replacement after 524288 prompt tokens | 2713243 | 2704004 | 0 | 3036 | 2716279 | 1.2770 | 0.3384 |
+| measure the accumulated effect of updating all six KV histories | 3208971 | 3196206 | 0 | 4476 | 3213447 | 1.5596 | 0.0621 |
+| test the second expert allocation across the 1M trajectory | 588455 | 560333 | 0 | 1137 | 589592 | 0.4946 | 0.0358 |
+| measure CPU suffix sensitivity to the selected QB2 histories | 547648 | 516778 | 0 | 2826 | 550474 | 0.5667 | 0.0203 |
+| predeclare final Tau3 replication during precision measurements | 1035180 | 1020160 | 0 | 5371 | 1040551 | 0.7431 | 0.2931 |
+| test one correction after the first half of the prompt | 404312 | 395756 | 0 | 1365 | 405677 | 0.2814 | 0.0148 |
+| bound the required reduction in accumulated context error | 798432 | 790926 | 0 | 3051 | 801483 | 0.4985 | 0.3340 |
+| measure drift between periodic cache replacements | 983046 | 971525 | 0 | 3397 | 986443 | 0.6167 | 0.0238 |
+| Total (elapsed) | 3088886395 | 3064710704 | 0 | 5088189 | 3093974584 | 1623.3040 | 57.7836 |
 
 <!-- cost end -->
 
