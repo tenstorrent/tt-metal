@@ -20,9 +20,11 @@ reduce-scatter run as one program (``post_combine_reduce_scatter``): the sum wri
 sends each batch as soon as it is written, bit-identical to the two ops run one after the other. It needs the ring
 fabric. The output stays reduce-scattered over TP, the residual stream's layout.
 
-The shared expert runs beside dispatch, as in DeepSeek prefill's TtMoe: a sub-device manager splits the Tensix grid
-into the dispatch row and the rest, loaded around the two. Dispatch is enqueued first, so no buffer the shared expert
-frees inside that window can be handed to it while it still runs, and the clear after it waits for both sub-devices.
+The shared expert runs beside routing setup and dispatch, as DeepSeek prefill's TtMoe runs it beside dispatch: a
+sub-device manager splits the Tensix grid into the dispatch row and the rest, loaded around them. The queue launches
+programs in order, so the shared expert's up projection goes first and the dispatch row counts tokens and exchanges
+offsets under it. Dispatch is enqueued before the rest of the shared expert, so no buffer the shared expert frees
+inside that window can be handed to it while it still runs, and the clear after it waits for both sub-devices.
 The load and clear go through the model's trace controller, which splits a captured trace there.
 
 Movable experts (``expert_labels``): slot j of chip (r, c) always serves label ``(c * rows + r) * experts_per_chip +
@@ -108,14 +110,14 @@ class ErgoMoE:
         self.seq_len_per_chip = seq_len_per_chip
         self.trace_controller = trace_controller
         grid = mesh_device.compute_with_storage_grid_size()
-        dispatch_cores = ttnn.CoreRangeSet(
+        self.dispatch_cores = ttnn.CoreRangeSet(
             {ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, DISPATCH_ROWS - 1))}
         )
         shared_cores = ttnn.CoreRangeSet(
             {ttnn.CoreRange(ttnn.CoreCoord(0, DISPATCH_ROWS), ttnn.CoreCoord(grid.x - 1, grid.y - 1))}
         )
         self.sub_device_manager = mesh_device.create_sub_device_manager(
-            [ttnn.SubDevice([dispatch_cores]), ttnn.SubDevice([shared_cores])], 0
+            [ttnn.SubDevice([self.dispatch_cores]), ttnn.SubDevice([shared_cores])], 0
         )
         dispatch_sub_device, shared_sub_device = ttnn.SubDeviceId(0), ttnn.SubDeviceId(1)
         rows, cols = tuple(mesh_device.shape)
@@ -236,7 +238,11 @@ class ErgoMoE:
             self.num_labels, mc.dispatch_group_size, mc.num_dispatch_groups
         )
         self.routing_setup = TtMoERoutingSetup(
-            mesh_device, dispatch_table, num_links=ccl_manager.num_links, experts_per_chip=self.experts_per_chip
+            mesh_device,
+            dispatch_table,
+            num_links=ccl_manager.num_links,
+            experts_per_chip=self.experts_per_chip,
+            subdevice_id=dispatch_sub_device,
         )
         self.dispatch_table = TtDispatchModule.shard_expert_dispatch_table(mesh_device, dispatch_table, dispatch_axis=0)
         self.dispatch = TtDispatchModule(
@@ -366,6 +372,8 @@ class ErgoMoE:
         """``x`` [1, 1, chunk/SP, hidden], full hidden on every chip -> routed + shared expert output, TP-sharded."""
         seq_local, hidden = x.shape[-2], x.shape[-1]
         weights, indices = self.route(x, metadata)
+        self.trace_controller.sub_device_load(self.sub_device_manager)
+        shared_up = self.shared.project_up(x)
         offsets, counts, region_offsets, _, _ = self.routing_setup(
             ttnn_top_k_experts_indices=indices,
             num_routed_experts=self.num_labels,
@@ -374,10 +382,10 @@ class ErgoMoE:
         if self.expert_labels is not None:
             self.route_counts = counts
         top_k = self.config.num_experts_per_tok
-        indices = ttnn.reshape(ttnn.to_layout(indices, ttnn.ROW_MAJOR_LAYOUT), (1, seq_local, top_k))
-        weights = ttnn.reshape(ttnn.to_layout(weights, ttnn.ROW_MAJOR_LAYOUT), (1, seq_local, top_k))
+        indices = ttnn.to_layout(indices, ttnn.ROW_MAJOR_LAYOUT, sub_core_grids=self.dispatch_cores)
+        indices = ttnn.reshape(indices, (1, seq_local, top_k))
+        weights = ttnn.reshape(weights, (1, seq_local, top_k))
         x3d = ttnn.reshape(x, (1, seq_local, hidden))
-        self.trace_controller.sub_device_load(self.sub_device_manager)
         dispatched, dispatch_metadata = self.dispatch(
             x3d,
             weights,
@@ -386,7 +394,7 @@ class ErgoMoE:
             self.dispatch_table,
             padding_config=self.padding_config,
         )
-        shared = self.shared(x)
+        shared = self.shared.finish(shared_up)
         self.trace_controller.sub_device_clear()
         weights = ttnn.to_memory_config(weights, ttnn.DRAM_MEMORY_CONFIG)
         indices = ttnn.to_memory_config(indices, ttnn.DRAM_MEMORY_CONFIG)
