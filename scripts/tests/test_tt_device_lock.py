@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: © 2026 Tenstorrent Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""tt_device_reset in scripts/tt-device-lock.sh, without devices: a stub tt-smi and a fake tt_umd.
+"""scripts/tt-device-lock.sh and tt-probe.sh's resets, without devices: a stub tt-smi and a fake tt_umd.
 
 The script runs from a copy whose /tmp/tt-device* and /dev/tenstorrent paths point into a temp dir, so no real lock
 or device is touched. The fake tt_umd reports the links and the UMD-to-PCI order each test gives it, so the cases
@@ -12,12 +12,13 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import textwrap
 import time
 import unittest
 
-SCRIPT = Path(__file__).resolve().parents[1] / "tt-device-lock.sh"
+SCRIPTS = Path(__file__).resolve().parents[1]
 
 FAKE_UMD = """
 import json, os
@@ -69,11 +70,14 @@ class TtDeviceResetTests(unittest.TestCase):
         self.dev = self.base / "dev"
         self.dev.mkdir()
         (self.base / "locks").mkdir()
-        text = SCRIPT.read_text()
-        self.assertIn("/tmp/tt-device", text)
-        text = text.replace("/tmp/tt-device", f"{self.base}/locks/tt-device").replace("/dev/tenstorrent", str(self.dev))
-        self.lock_sh = self.base / "tt-device-lock.sh"
-        self.lock_sh.write_text(text)
+        (self.base / "scripts").mkdir()
+        for name in ("tt-device-lock.sh", "tt-probe.sh"):
+            text = (SCRIPTS / name).read_text()
+            text = text.replace("/tmp/tt-device", f"{self.base}/locks/tt-device")
+            (self.base / "scripts" / name).write_text(text.replace("/dev/tenstorrent", str(self.dev)))
+        self.lock_sh = self.base / "scripts/tt-device-lock.sh"
+        self.assertIn(f"{self.base}/locks/tt-device.lock", self.lock_sh.read_text())
+        self.left = []
         bin_dir, umd_dir = self.base / "bin", self.base / "umd"
         bin_dir.mkdir()
         umd_dir.mkdir()
@@ -92,15 +96,17 @@ class TtDeviceResetTests(unittest.TestCase):
             FAKE_UMD=str(self.base / "umd.json"),
             FAKE_UMD_CALLS=str(self.base / "umd_calls"),
         )
-        self.env.pop("TT_VISIBLE_DEVICES", None)
+        for name in ("TT_VISIBLE_DEVICES", "TT_DEVICE_RESET_TIMEOUT", "TT_METAL_SIMULATOR", "TT_DEVICE_TIMING_LOG"):
+            self.env.pop(name, None)
 
     def host(self, edges, pci_order, fail=False):
         for pci in pci_order:
             (self.dev / str(pci)).touch()
         (self.base / "umd.json").write_text(json.dumps(topology(edges, pci_order, fail)))
 
-    def run_lock(self, visible, then="", hold_s=0, reset=True):
-        """Takes the lock as run_safe_pytest.sh does, holds it `hold_s` seconds, calls tt_device_reset, runs `then`."""
+    def run_lock(self, visible, then="", hold_s=0, reset=True, before=""):
+        """Takes the lock as run_safe_pytest.sh does, holds it `hold_s` seconds, runs `before`, calls tt_device_reset,
+        runs `then`."""
         visible_line = f"export TT_VISIBLE_DEVICES={visible}" if visible is not None else ""
         script = textwrap.dedent(
             f"""\
@@ -108,14 +114,15 @@ class TtDeviceResetTests(unittest.TestCase):
             . {self.lock_sh}
             tt_device_lock_setup && tt_device_lock_open && flock "$TT_DEVICE_LOCK_MODE" 9 && tt_device_lock_chips || exit 9
             sleep {hold_s}
+            {before}
             {"tt_device_reset 2>> " + str(self.base) + "/stderr; echo rc=$?" if reset else ""}
             {then}
             """
         )
         return subprocess.Popen(["bash", "-c", script], env=self.env, stdout=subprocess.PIPE, text=True)
 
-    def reset(self, visible, then=""):
-        proc = self.run_lock(visible, then)
+    def reset(self, visible, then="", before=""):
+        proc = self.run_lock(visible, then, before=before)
         out, _ = proc.communicate(timeout=30)
         return out
 
@@ -208,6 +215,146 @@ class TtDeviceResetTests(unittest.TestCase):
         waiter = self.run_lock("2,3,4,5")
         self.assertEqual(resetting.communicate(timeout=30)[0], "rc=0\n")
         self.assertEqual(waiter.communicate(timeout=30)[0], "rc=0\n")
+
+    def test_reset_gives_up_after_the_timeout(self):
+        self.host(LADDER, LADDER_PCI)
+        self.env["TT_DEVICE_RESET_TIMEOUT"] = "1"
+        other = self.run_lock("4,5,6,7", hold_s=4, reset=False)
+        time.sleep(0.5)
+        self.assertIn("rc=1", self.reset("0,1,2,3"))
+        self.assertEqual(self.resets(), [])
+        self.assertIn("still waiting", (self.base / "stderr").read_text())
+        self.assertIn("not resetting", (self.base / "stderr").read_text())
+        self.assertTrue(self.flag("0-1-2-3").exists())
+        other.communicate(timeout=30)
+
+    def test_no_reset_without_the_host_lock(self):
+        self.host(LADDER, LADDER_PCI)
+        started = time.monotonic()
+        self.assertIn("rc=1", self.reset("0,1,2,3", before="exec 9<&-"))  # flock fails: fd 9 is closed
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual(self.resets(), [])
+
+    # --- dirty chips: seen by every run that uses one of them ---
+
+    IS_DIRTY = '[[ -f "$TT_DEVICE_DIRTY_FLAG" ]] && echo dirty || echo clean'
+
+    def flag(self, key=""):
+        return self.base / "locks" / ("tt-device.dirty" + (f".{key}" if key else ""))
+
+    def leave_dirty(self, *keys):
+        self.left = [self.flag(key) for key in keys]
+        for flag in self.left:
+            flag.touch()
+
+    def starts(self, visible):
+        """What a run on `visible` finds once it has its locks: "dirty" (it resets first) or "clean"."""
+        found = self.run_lock(visible, then=self.IS_DIRTY, reset=False).communicate(timeout=30)[0].strip()
+        for flag in (self.base / "locks").glob("tt-device.dirty*"):
+            if flag not in self.left:
+                flag.unlink()
+        return found
+
+    def test_run_that_gets_the_chips_before_the_reset_sees_they_are_dirty(self):
+        # 6,7 keeps the reset of 0-3 waiting; 2,3,4,5 gets the released chips first.
+        self.host(TWO_SQUARES, OTHER_PCI)
+        other = self.run_lock("6,7", hold_s=2.5, reset=False)
+        time.sleep(0.3)
+        resetting = self.run_lock("0,1,2,3", hold_s=0.5)
+        time.sleep(0.2)
+        waiter = self.run_lock("2,3,4,5", then=self.IS_DIRTY, reset=False)
+        self.assertEqual(waiter.communicate(timeout=30)[0], "dirty\n")
+        self.assertEqual(self.resets(), [])  # it started before the reset
+        self.assertEqual(resetting.communicate(timeout=30)[0], "rc=0\n")
+        other.communicate(timeout=30)
+
+    def test_a_dirty_flag_counts_for_every_run_on_its_chips(self):
+        self.host(LADDER, LADDER_PCI)
+        self.leave_dirty("0-1-2-3")
+        for visible, found in (("0,1,2,3", "dirty"), ("3,4", "dirty"), ("4,5,6,7", "clean"), (None, "dirty")):
+            self.assertEqual(self.starts(visible), found, visible)
+        self.flag("0-1-2-3").unlink()
+        self.leave_dirty("")  # a whole-host run
+        self.assertEqual(self.starts("6"), "dirty")
+
+    def test_chip_10_is_not_chip_1(self):
+        self.host(LADDER, LADDER_PCI)
+        self.leave_dirty("10-11")
+        self.assertEqual(self.starts("0,1"), "clean")
+
+    def test_a_reset_of_every_board_voids_older_flags(self):
+        self.host(LADDER, LADDER_PCI)
+        self.leave_dirty("4-5", "6-7", "")
+        self.assertEqual(self.starts("7"), "dirty")
+        self.assertIn("rc=0", self.reset("0,1,2,3", then='rm -f "$TT_DEVICE_DIRTY_FLAG"'))
+        self.assertEqual(self.starts("5,6"), "clean")
+        self.assertEqual(self.starts("7"), "clean")
+        self.flag("6-7").touch()  # dirty again, after the reset
+        self.assertEqual(self.starts("7"), "dirty")
+
+    def test_a_reset_of_some_boards_voids_flags_only_for_them(self):
+        self.host(TWO_SQUARES, OTHER_PCI)
+        self.leave_dirty("")
+        self.assertIn("rc=0", self.reset("0,1,2,3", then='rm -f "$TT_DEVICE_DIRTY_FLAG"'))
+        self.assertEqual(self.starts("0,1"), "clean")
+        self.assertEqual(self.starts("4,5,6,7"), "dirty")
+
+    def test_a_failed_reset_voids_nothing(self):
+        self.host(LADDER, LADDER_PCI)
+        self.env["FAKE_TT_SMI_RC"] = "1"
+        self.leave_dirty("0-1-2-3")
+        self.assertIn("rc=1", self.reset("0,1,2,3"))
+        self.assertEqual(self.starts("2,3"), "dirty")
+
+    # --- the python that reads the links ---
+
+    def test_links_are_read_with_the_python_env_of_the_checkout(self):
+        self.host(TWO_SQUARES, OTHER_PCI)
+        (self.base / "umd/tt_umd.py").rename(self.base / "tt_umd.py")
+        (self.base / "umd/tt_umd.py").write_text("raise ImportError('no tt_umd in the system python3')\n")
+        self.reset("4,5,6,7")
+        self.assertEqual(self.resets(), ["tt-smi -r TT_VISIBLE_DEVICES=unset"])
+        self.assertIn("could not read the chip links", (self.base / "stderr").read_text())
+        self.events.unlink()
+        python = self.base / "python_env/bin/python3"
+        python.parent.mkdir(parents=True)
+        python.write_text(f'#!/bin/bash\nPYTHONPATH={self.base} exec {sys.executable} "$@"\n')
+        python.chmod(0o755)
+        self.reset("4,5,6,7")
+        self.assertEqual(self.resets(), ["tt-smi -r 4 5 6 7 TT_VISIBLE_DEVICES=unset"])
+
+    # --- tt-probe.sh ---
+
+    def probe(self, code):
+        return subprocess.run(
+            ["bash", str(self.base / "scripts/tt-probe.sh"), "op"],
+            input=code,
+            env=dict(self.env, TT_VISIBLE_DEVICES="0,1,2,3"),
+            capture_output=True,
+            text=True,
+        )
+
+    def test_probe_that_passes_does_not_reset(self):
+        self.host(LADDER, LADDER_PCI)
+        self.assertEqual(self.probe("print('ok')").returncode, 0)
+        self.assertEqual(self.resets(), [])
+        self.assertFalse(self.flag("0-1-2-3").exists())
+
+    def test_probe_that_may_leave_the_device_dirty_resets(self):
+        self.host(LADDER, LADDER_PCI)
+        hang = "import os; os.system(os.environ['TT_METAL_DISPATCH_TIMEOUT_COMMAND_TO_EXECUTE'])"
+        stuck = "print('Skipping RISC reset on device 0 during teardown')"
+        for code, rc in (("raise SystemExit(5)", 1), (hang, 2), (stuck, 0)):
+            self.events.unlink(missing_ok=True)
+            self.assertEqual(self.probe(code).returncode, rc, code)
+            self.assertEqual(self.resets(), ["tt-smi -r TT_VISIBLE_DEVICES=unset"], code)
+            self.assertFalse(self.flag("0-1-2-3").exists())
+
+    def test_killed_probe_leaves_the_chips_dirty(self):
+        self.host(LADDER, LADDER_PCI)
+        self.probe("import os, signal; os.kill(os.getppid(), signal.SIGKILL)")
+        self.assertEqual(self.resets(), [])
+        self.assertTrue(self.flag("0-1-2-3").exists())
 
 
 if __name__ == "__main__":

@@ -4,17 +4,22 @@
 # With TT_VISIBLE_DEVICES (one host's chips split between jobs, e.g. the two 2x2 halves of a 2x4 box) a run takes a
 # SHARED flock on /tmp/tt-device.lock, so whole-host runs and resets wait for it and it waits for them, plus an
 # exclusive flock per chip, lowest id first, so overlapping chip sets (0,1 and 0,1,2,3) exclude each other and two
-# runs cannot deadlock. Its dirty flag is per chip set (ids sorted, so 1,0 and 0,1 are the same set) and its resets
-# touch only its own boards (UMD ids, as TT_VISIBLE_DEVICES names them; tt-smi runs without the variable so the ids
-# are not renumbered).
+# runs cannot deadlock. Its resets touch only its own boards (UMD ids, as TT_VISIBLE_DEVICES names them; tt-smi runs
+# without the variable so the ids are not renumbered), or every board when its chips are linked to others.
+#
+# A dirty flag names the chips it covers: /tmp/tt-device.dirty.0-1 (ids sorted, so 1,0 and 0,1 are the same set), or
+# /tmp/tt-device.dirty for the whole host. A run looks at every flag that covers one of its chips, whichever run left
+# it. A reset leaves a stamp, /tmp/tt-device.reset.<uid>[.0-1], and flags older than it no longer count for the chips
+# it names (a flag of another user can't be deleted in a sticky /tmp).
 #
 # tt_device_lock_setup   sets TT_DEVICE_LOCK_FILE, TT_DEVICE_LOCK_MODE (-x | -s), DIRTY flag TT_DEVICE_DIRTY_FLAG,
 #                        TT_SMI_RESET_TARGETS (empty = every board) and TT_DEVICE_CHIPS
 # tt_device_lock_open    opens TT_DEVICE_LOCK_FILE on fd 9 (lock it with flock "$TT_DEVICE_LOCK_MODE" 9)
 # tt_device_lock_chips [timeout_s]
 #                        after the caller holds fd 9 on TT_DEVICE_LOCK_FILE: takes the per-chip locks (fds 20+);
-#                        no-op without TT_VISIBLE_DEVICES. Waits at most timeout_s seconds in all (default: no limit).
-#                        Prints what it waits for; returns non-zero on failure or timeout.
+#                        none without TT_VISIBLE_DEVICES. Waits at most timeout_s seconds in all (default: no limit).
+#                        Prints what it waits for; returns non-zero on failure or timeout. Then sets this run's
+#                        dirty flag if any run left one of its chips dirty, so the caller resets before it starts.
 #
 # Several users can share a node, and /tmp is sticky with fs.protected_regular set, so opening another user's file
 # there with O_CREAT (exec 9>file) fails even when the file is world-writable. Every lock file is created
@@ -22,11 +27,16 @@
 # tt_device_reset        tt-smi -r of this run's boards. When they are linked by Ethernet to chips outside the run, a
 #                        reset of only these breaks those links, so it resets every board instead. Under
 #                        TT_VISIBLE_DEVICES it first takes /tmp/tt-device.lock exclusively, as a whole-host run does,
-#                        so it resets no chip another run is using: it unlocks its chips, waits for every other run on
-#                        the host to end, resets, then takes its shared lock and its chips back. It holds no chip
-#                        while it waits, so two runs that reset cannot deadlock, but a run on an overlapping chip set
-#                        can start on these chips before the reset. The links come from UMD topology discovery
-#                        (tt_umd of the active python3); if they cannot be read, every board is reset.
+#                        so it resets no chip another run is using: it marks its chips dirty, unlocks them, waits for
+#                        every other run on the host to end, resets, then takes its chips and its shared lock back. It
+#                        holds no chip while it waits, so two runs that reset cannot deadlock; a run that gets one of
+#                        these chips first sees that it is dirty and resets too. New runs can keep taking the lock
+#                        shared, so the wait ends after TT_DEVICE_RESET_TIMEOUT seconds (default 1800): nothing is
+#                        reset, the chips stay marked dirty and it returns non-zero. The run then holds no lock and
+#                        must not use the device. The links come from UMD topology discovery (tt_umd of this
+#                        checkout's python_env, else of python3); if they cannot be read, every board is reset.
+
+_TT_DEVICE_LOCK_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 
 tt_device_lock_setup() {
     TT_DEVICE_LOCK_FILE="/tmp/tt-device.lock"
@@ -55,6 +65,14 @@ tt_device_lock_open() {
 }
 
 tt_device_lock_chips() {
+    _tt_device_take_chips "$@" || return 1
+    if _tt_device_chips_dirty; then
+        touch "$TT_DEVICE_DIRTY_FLAG" 2> /dev/null
+    fi
+    return 0
+}
+
+_tt_device_take_chips() {
     local chip fd=20 path left
     local deadline=$(( ${1:+SECONDS + $1} ))
     for chip in "${TT_DEVICE_CHIPS[@]}"; do
@@ -76,33 +94,102 @@ tt_device_lock_chips() {
     done
 }
 
-# Succeeds only when UMD reads the links and no chip of this run is linked to a chip outside it.
-_tt_device_chips_isolated() {
-    env -u TT_VISIBLE_DEVICES timeout 120 python3 - "${TT_DEVICE_CHIPS[@]}" > /dev/null 2>&1 << 'EOF'
+# Whether chip $2 was reset after dirty flag $1 was set ("any": every chip was).
+_tt_device_reset_since() {
+    local stamp key
+    for stamp in /tmp/tt-device.reset.*; do
+        [[ "$stamp" -nt "$1" ]] || continue
+        key="${stamp#/tmp/tt-device.reset.}"
+        [[ "$key" == *.* ]] || return 0
+        [[ "-${key#*.}-" == *"-$2-"* ]] && return 0
+    done
+    return 1
+}
+
+# Succeeds when a run, this one or another, left a chip of this run dirty and nothing reset that chip since.
+_tt_device_chips_dirty() {
+    local flag key chip chips
+    for flag in /tmp/tt-device.dirty*; do
+        [[ -e "$flag" ]] || continue
+        key="${flag#/tmp/tt-device.dirty}"
+        IFS=- read -r -a chips <<< "${key#.}"
+        (( ${#chips[@]} )) || chips=("${TT_DEVICE_CHIPS[@]:-any}")
+        for chip in "${chips[@]}"; do
+            (( ${#TT_DEVICE_CHIPS[@]} == 0 )) || [[ " ${TT_DEVICE_CHIPS[*]} " == *" $chip "* ]] || continue
+            _tt_device_reset_since "$flag" "$chip" || return 0
+        done
+    done
+    return 1
+}
+
+# UMD's view of this run's chips: 0 = none is linked to a chip outside the run, 1 = linked, 2 = could not be read.
+_tt_device_chips_linked() {
+    local python="${_TT_DEVICE_LOCK_DIR}/../python_env/bin/python3"
+    [[ -x "$python" ]] || python=python3  # a run that starts on dirty chips resets before it activates python_env
+    env -u TT_VISIBLE_DEVICES timeout 120 "$python" - "${TT_DEVICE_CHIPS[@]}" > /dev/null 2>&1 << 'EOF'
 import sys, tt_umd
 mine = {int(c) for c in sys.argv[1:]}
 links = tt_umd.TopologyDiscovery.create_cluster_descriptor().get_ethernet_connections()
-sys.exit(any((c in mine) != (p in mine) for c, ch in links.items() for p, _ in ch.values()))
+sys.exit(10 if any((c in mine) != (p in mine) for c, ch in links.items() for p, _ in ch.values()) else 0)
 EOF
+    case $? in
+        0) return 0 ;;
+        10) return 1 ;;
+        *) return 2 ;;
+    esac
+}
+
+# Takes the host lock exclusively, within TT_DEVICE_RESET_TIMEOUT seconds. Says every 20 s that it still waits.
+_tt_device_wait_for_host() {
+    local timeout="${TT_DEVICE_RESET_TIMEOUT:-1800}" start=$SECONDS left rc
+    echo "tt-device-lock: waiting for the other runs on this host to end, to reset" >&2
+    while :; do
+        left=$(( timeout - (SECONDS - start) ))
+        (( left > 0 )) || break
+        flock -x -w "$(( left < 20 ? left : 20 ))" 9 && return 0
+        rc=$?
+        if (( rc != 1 )); then  # 1 = timed out; anything else will not get better
+            echo "tt-device-lock: could not lock ${TT_DEVICE_LOCK_FILE} (flock exit ${rc}); not resetting" >&2
+            return 1
+        fi
+        echo "[$(date '+%Y-%m-%d %H:%M:%S')] tt-device-lock: still waiting for the other runs on this host" \
+            "($(( SECONDS - start ))s of ${timeout}s)" >&2
+    done
+    echo "tt-device-lock: other runs kept this host busy for ${timeout}s; not resetting, the chips stay marked dirty" >&2
+    return 1
 }
 
 tt_device_reset() {
-    local fd rc host_chips
+    local fd rc host_chips stamp
+    stamp="/tmp/tt-device.reset.$(id -u)"
     host_chips=$(ls -d /dev/tenstorrent/[0-9]* 2> /dev/null | wc -l)
+    # Before the chips are unlocked: a run that gets one of them before the reset must see that it is dirty.
+    touch "$TT_DEVICE_DIRTY_FLAG" 2> /dev/null
     if (( ${#TT_DEVICE_CHIPS[@]} == 0 || ${#TT_DEVICE_CHIPS[@]} >= host_chips )); then
-        env -u TT_VISIBLE_DEVICES tt-smi -r "${TT_SMI_RESET_TARGETS[@]}"
-        return
+        env -u TT_VISIBLE_DEVICES tt-smi -r "${TT_SMI_RESET_TARGETS[@]}" || return
+        touch "$stamp"
+        return 0
     fi
     for (( fd = 20; fd < 20 + ${#TT_DEVICE_CHIPS[@]}; fd++ )); do flock -u "$fd"; done
-    echo "tt-device-lock: waiting for the other runs on this host to end, to reset" >&2
-    flock -x 9
-    if _tt_device_chips_isolated; then
-        env -u TT_VISIBLE_DEVICES tt-smi -r "${TT_SMI_RESET_TARGETS[@]}"
-    else
-        echo "tt-device-lock: chips ${TT_DEVICE_CHIPS[*]} are linked to other chips (or the links could not be read); resetting every board" >&2
-        env -u TT_VISIBLE_DEVICES tt-smi -r
-    fi
+    _tt_device_wait_for_host || return 1
+    _tt_device_chips_linked
+    case $? in
+        0) stamp="${stamp}.$(IFS=-; echo "${TT_DEVICE_CHIPS[*]}")" ;;
+        1) echo "tt-device-lock: chips ${TT_DEVICE_CHIPS[*]} are linked to other chips; resetting every board" >&2
+           TT_SMI_RESET_TARGETS=() ;;
+        *) echo "tt-device-lock: could not read the chip links (UMD topology discovery); resetting every board" >&2
+           TT_SMI_RESET_TARGETS=() ;;
+    esac
+    env -u TT_VISIBLE_DEVICES tt-smi -r "${TT_SMI_RESET_TARGETS[@]}"
     rc=$?
-    flock -s 9 && tt_device_lock_chips || return 1
-    return $rc
+    TT_SMI_RESET_TARGETS=("${TT_DEVICE_CHIPS[@]}")
+    (( rc == 0 )) && touch "$stamp"
+    # The chips first, while no other run is on the host: once the lock is shared again, another run could take them.
+    _tt_device_take_chips && flock -s 9 || return 1
+    (( rc == 0 )) || return "$rc"
+    # flock drops the exclusive lock before it takes the shared one, so a whole-host run can come in between.
+    if _tt_device_chips_dirty; then
+        tt_device_reset
+        return
+    fi
 }
