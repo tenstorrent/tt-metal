@@ -124,7 +124,8 @@ def load_and_cache_context(context_url, cache_dir, max_length=None):
         try:
             response = requests.get(context_url, timeout=60)
             if response.status_code == 200:
-                context_text = response.text
+                # read_text() turns CRLF into LF on later runs; do the same here so every run gets the same prompt
+                context_text = response.text.replace("\r\n", "\n").replace("\r", "\n")
                 cache_file.write_text(context_text)
                 logger.info(f"Downloaded and cached context: {context_url}")
             else:

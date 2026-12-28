@@ -130,7 +130,8 @@ def _load_and_cache_context(url, max_chars=None):
     else:
         resp = requests.get(url, timeout=60)
         resp.raise_for_status()
-        text = resp.text
+        # read_text() turns CRLF into LF on later runs; do the same here so every run gets the same prompt
+        text = resp.text.replace("\r\n", "\n").replace("\r", "\n")
         cache_file.write_text(text)
         logger.info(f"Cached context from {url} ({len(text)} chars)")
 
