@@ -34,7 +34,8 @@ Tensor sparse_kv_dispatch(
     uint32_t replay,
     const std::optional<Tensor>& replay_buffer,
     uint32_t replay_generation,
-    const std::optional<Tensor>& workspace) {
+    const std::optional<Tensor>& workspace,
+    std::optional<uint32_t> l1_budget) {
     return ttnn::prim::sparse_kv_dispatch(
         input_tensor,
         output_tensor,
@@ -59,7 +60,8 @@ Tensor sparse_kv_dispatch(
         replay,
         replay_buffer,
         replay_generation,
-        workspace);
+        workspace,
+        l1_budget);
 }
 
 bool is_sparse_kv_dispatch_supported(

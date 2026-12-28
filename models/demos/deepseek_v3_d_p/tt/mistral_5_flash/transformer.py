@@ -55,21 +55,16 @@ class FlashDecoderStage:
 
     def warm_eager_transport(self, state):
         """Warm both rotated cache writes at every local DSA layer before trace capture."""
-        # Sparse dispatch hashes available L1 in 64 KiB steps. Keep the same
-        # residual and shortcut live as in a rotated restart after capture.
         layout = self.stage.layout
-        streams = ttnn.zeros(
-            (1, 3, layout.blk, FlashConfig.EMB_SIZE // layout.tp),
+        x = ttnn.zeros(
+            (1, 1, layout.blk, FlashConfig.EMB_SIZE // layout.tp),
             device=self.mesh,
             dtype=ttnn.bfloat16,
             layout=ttnn.TILE_LAYOUT,
-            memory_config=ttnn.L1_MEMORY_CONFIG if self.stage.forward_chunks == 1 else ttnn.DRAM_MEMORY_CONFIG,
         )
         for layer in self.layers:
             if layer.dsa:
-                x, shortcut = layer.before.read_with_shortcut(streams, layer.shortcut)
                 layer.attention.warm_eager_transport(x, state)
-                del x, shortcut
 
     def set_trace_controller(self, controller):
         for layer in self.layers:
