@@ -1,4 +1,4 @@
-Status: current: 128 in / 128 out once more on a fresh server, then the final report; all four gates met on the build that ships, a4b9b169314 | started at: 2026-12-28T00:24:40Z | next: finish | decode DRAM utilization (b1, 32K): 0.80 (5.98 ms per step on real pages, floor 4.80; target 0.5)
+Status: current: words in foreign scripts in the evals' English replies: does the sampler draw them more often than their probability says (test_foreign, the 198 GPQA replies once more) | started at: 2026-12-28T00:26:00Z | next: final report | decode DRAM utilization (b1, 32K): 0.80 (5.98 ms per step on real pages, floor 4.80; target 0.5)
 
 # Hy4.1-flash on QB2: report (in progress)
 
@@ -9,10 +9,10 @@ Started 2026-12-25T23:14:25Z, budget 60 h. Run spec: `run_spec.json` beside this
 
 "Measured" is the result on the build that ships, a4b9b169314, and all four gates are met on it.
 
-| Gate | Needed | Measured so far | Met | Commit |
+| Gate | Needed | Measured | Met | Commit |
 |---|---|---|---|---|
 | API parameter tests | 22 of 22, no waivers | 22 of 22 (thinking off in the test requests only; 2026-12-27 19:51Z) | **met** | a4b9b169314 |
-| Served 128/128, 1 user | FUNCTIONAL (>= 9.9 tok/s) | 157.3 tok/s, first token 71 ms (100 requests, random prompts): tier COMPLETE (>= 49.5 tok/s and <= 278 ms) | **met** | a4b9b169314 |
+| Served 128/128, 1 user | FUNCTIONAL (>= 9.9 tok/s) | 162.6 and 163.4 tok/s, first token 70 and 73 ms (fresh server, 2026-12-28 00:30Z; 157.3 and 71 ms on 12-27 19:40Z; 100 requests each, random prompts): tier COMPLETE (>= 49.5 tok/s and <= 278 ms) | **met** | a4b9b169314 |
 | SWE-bench Pro V1, 10 tasks | >= 3 solved | **7 of 10 audited** (8 raw) | **met** | a4b9b169314 |
 | Terminal-Bench 2.1, 10 tasks | >= 3 solved | **5 of 10 audited** (7 raw) | **met** | a4b9b169314 |
 
@@ -118,7 +118,7 @@ Through the server: section 3.
 
 | Point | Measured | Floor |
 |---|---|---|
-| 128 in / 128 out, 1 user, 100 requests in a row | **157.3 tok/s, first token 71.3 ms: COMPLETE** (needs 49.5 tok/s and 278 ms); 162.6 and 69.8 on b65827b9127 an hour before, same kernels | 4.79 ms a step = 209 tok/s; first token 34.8 ms (one chunk of 128, floor of all limits) and one decode step 4.8 |
+| 128 in / 128 out, 1 user, 100 requests in a row | **163.4 and 162.6 tok/s, first token 73.4 and 69.7 ms: COMPLETE** (needs 49.5 tok/s and 278 ms; two runs on a fresh server, 2026-12-28); 157.3 and 71.3 on 12-27, 162.6 and 69.8 on b65827b9127, same kernels: runs differ by up to 4 % | 4.79 ms a step = 209 tok/s; first token 34.8 ms (one chunk of 128, floor of all limits) and one decode step 4.8 |
 | 16 users decoding while 32,768-token prompts arrive (`serve/checks/mixed_load.py`) | slowest user 7.0 tok/s, mean 24.6; 0 of 87 windows of 2 s below 5; longest gap 0.39 s | target: nobody below 5 |
 | first token of the arriving prompts | 15.4 s mean, 21.2 at most: 9.3 waiting for a slot (all 16 are in use), 6.0 reading | 4.6 s alone on the boards |
 
@@ -319,7 +319,7 @@ exchange. Bounds at 2048: boundary beside both shuffles 7.3 ms, built since as o
 - **tests/test_image.py fails on layer 42 (the output layer), found 2026-12-27 01:57Z, in the weights served so far as in the new ones (same bytes).** It allows a mean error of 0.3 steps per tile; one of six sampled streams (the end of the
   vocabulary) has 190 of 2,880 tiles above, the one it stops at has 0.306. The largest single error in all tiles looked at is 0.5 steps, which is correct rounding. The limit stays, the failure stands; layers 0 to 41 pass.
 - A greedy reply can depend on whether other requests run at the same time: one user and 16 users are two programs with different rounding. The determinism check
-  therefore reports seven known differences (eight with the drafter and the new 16-user settings) and FAILS; within one program repeats are bit for bit equal: a request beside 15 others gave the same tokens and probabilities 4 of 4 times in all 14 cases
+  therefore reports six known differences on the build that ships (seven on earlier ones, eight with the drafter and the new 16-user settings) and FAILS; within one program repeats are bit for bit equal: a request beside 15 others gave the same tokens and probabilities 4 of 4 times in all 14 cases
   (`serve/checks/repeat_busy.py`, 0c4763cf7d0). `pair.py` prints `batch_repeats: false` in 10 of 13 cases and must not be read as that: its second run starts at a cached prefix, in other chunks.
 - One running request with `logprobs` has the whole batch sampled on the host: 16 users then get 150-190 tok/s together instead of 580-660.
 - Sparse attention ranks scores as score + 96. A score below -96 or not a number would rank as the highest and a wrong group would be chosen; nothing checks for it. Seen so far: -9.7 to 13.6 (prefill).
