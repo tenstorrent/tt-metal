@@ -81,7 +81,7 @@ TT_METAL_CACHE
 
 **Description:**
 
-Directory used to cache compiled kernels and other build artifacts.
+Directory used to cache compiled kernels and other build artifacts. When set, the cache is stored in a ``tt-metal-cache`` subdirectory of the given path, so the usage below writes to ``/path/to/cache/tt-metal-cache``.
 
 **Default:** ``$XDG_CACHE_HOME/tt-metal-cache``, else ``~/.cache/tt-metal-cache``, else ``${TMPDIR:-/tmp}/tt-metal-cache-<uid>``.
 
@@ -98,7 +98,7 @@ TT_METAL_KERNEL_PATH
 
 **Description:**
 
-Path to kernel source files. If not set, kernel paths are resolved relative to the runtime root (see ``TT_METAL_RUNTIME_ROOT`` above).
+Path to kernel source files. Relative kernel paths are resolved in this order: the current working directory, this directory (when set), the system kernel directory, then the runtime root (see ``TT_METAL_RUNTIME_ROOT`` above). Absolute paths are used as-is.
 
 **Usage:**
 
@@ -113,7 +113,7 @@ TT_METAL_LOGS_PATH
 
 **Description:**
 
-Directory for generated logs and debug output (device print, watcher, profiler, etc.).
+Directory for generated logs and debug output (device print, watcher, etc.). The device profiler does not use this variable: it writes to ``TT_METAL_PROFILER_DIR`` when set, otherwise under ``${TT_METAL_HOME}/generated/profiler/.logs/`` (see :doc:`/tools/device_program_profiler`).
 
 **Default:** the current working directory.
 
@@ -130,7 +130,7 @@ TT_METAL_SIMULATOR
 
 **Description:**
 
-Path to a simulator executable. When set, the runtime targets the simulator instead of hardware. If ``TT_METAL_MOCK_CLUSTER_DESC_PATH`` is also set, the simulator takes precedence.
+Path to the simulator to target instead of hardware: a simulator build directory for RTL emulation, or a ttsim ``.so`` library (the runtime selects ttsim when the path ends in ``.so``). If ``TT_METAL_MOCK_CLUSTER_DESC_PATH`` is also set, the simulator takes precedence.
 
 **Default:** not set (hardware mode).
 
@@ -138,7 +138,7 @@ Path to a simulator executable. When set, the runtime targets the simulator inst
 
 .. code-block:: bash
 
-   export TT_METAL_SIMULATOR=/path/to/simulator
+   export TT_METAL_SIMULATOR=/path/to/simulator/build_dir
 
 TT_METAL_OPERATION_TIMEOUT_SECONDS
 ----------------------------------
@@ -147,7 +147,7 @@ TT_METAL_OPERATION_TIMEOUT_SECONDS
 
 **Description:**
 
-Timeout for device operations, in seconds.
+Inactivity timeout, in seconds, for command-queue waits. A wait that sees no dispatch progress for this long runs ``TT_METAL_DISPATCH_TIMEOUT_COMMAND_TO_EXECUTE`` (if set) and throws; a wait that keeps making progress is not aborted, so this is not a total execution deadline. ``0`` disables the timeout.
 
 **Default:** ``0`` (no timeout).
 
