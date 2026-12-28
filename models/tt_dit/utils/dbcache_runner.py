@@ -69,6 +69,10 @@ class ResidualForecaster:
         self.prev = [alloc() for _ in range(order + 1)]
         self.reset()
 
+    def release(self) -> None:
+        for tensor in (*self.cur, *self.prev):
+            ttnn.deallocate(tensor)
+
     def reset(self) -> None:
         self.valid_cur = 0  # number of valid entries in `cur` (0 = nothing cached yet)
         self.valid_prev = 0
@@ -186,6 +190,12 @@ class DBCache:
         for runner in self._runners:
             runner.reset()
 
+    def release(self) -> None:
+        """Free every trace and device buffer, for a caller that cannot keep them between runs. The run's
+        ``cached_steps`` and ``diffs`` stay readable; ``reset`` starts the next run."""
+        for runner in self._runners:
+            runner.release()
+
     @property
     def config(self) -> DBCacheConfig:
         return self._context.config
@@ -204,17 +214,29 @@ class DBCache:
         """The inputs of device ``index``'s last ``start``, as ``Tracer.inputs`` gives them."""
         return self._runners[index].inputs
 
-    def start(self, index: int, *, traced: bool, diff_mask: ttnn.Tensor | None = None, **inputs: Any) -> None:
+    def start(
+        self,
+        index: int,
+        *,
+        traced: bool,
+        diff_mask: ttnn.Tensor | None = None,
+        diff_rows: int | None = None,
+        **inputs: Any,
+    ) -> None:
         """Dispatch the head of the step on device ``index``; ``inputs`` are the arguments of ``prologue``.
 
         ``diff_mask``, which broadcasts to the hidden state, is 1 on the positions the difference
         counts, such as the tokens that are not padding. It must be allocated before any trace is
-        captured.
+        captured. ``diff_rows`` instead counts the leading rows of the hidden state's row axis (the
+        second last) on every device and leaves the rest out: for a model whose padding rows are never
+        written (an eager runtime-rows path), where a NaN left there would reach a masked sum.
         """
         if self._gate is None:
             self._context.mark_step_begin()
             self._gate = self._context.gate(0)
-        self._runners[index].start(traced=traced, measure=self._gate == "dynamic", diff_mask=diff_mask, inputs=inputs)
+        self._runners[index].start(
+            traced=traced, measure=self._gate == "dynamic", diff_mask=diff_mask, diff_rows=diff_rows, inputs=inputs
+        )
 
     def finish(self) -> list[ttnn.Tensor]:
         """Complete the step on every device, returning each device's output."""
@@ -286,6 +308,17 @@ class _Runner:
         for buffers in self._buffers.values():
             buffers.forecaster.reset()
 
+    def release(self) -> None:
+        for traces in self._traces.values():
+            for tracer in traces:
+                tracer.release_trace()
+        for buffers in self._buffers.values():
+            ttnn.deallocate(buffers.prev_fn_residual)
+            buffers.forecaster.release()
+        self._traces.clear()
+        self._buffers.clear()
+        self._current = self._pending = None
+
     @property
     def started(self) -> bool:
         return self._pending is not None
@@ -295,7 +328,15 @@ class _Runner:
         assert self._current is not None
         return self._current.head.inputs
 
-    def start(self, *, traced: bool, measure: bool, diff_mask: ttnn.Tensor | None, inputs: dict[str, Any]) -> None:
+    def start(
+        self,
+        *,
+        traced: bool,
+        measure: bool,
+        diff_mask: ttnn.Tensor | None,
+        inputs: dict[str, Any],
+        diff_rows: int | None = None,
+    ) -> None:
         if self._pending is not None:
             msg = "the previous step was not finished"
             raise RuntimeError(msg)
@@ -305,7 +346,9 @@ class _Runner:
 
         hidden, carry, fn_residual = traces.head(**inputs, traced=traced, tracer_blocking_execution=False)
         buffers = self._buffers_for(fn_residual, traced=traced)
-        sums = self._diff_sums(fn_residual, buffers.prev_fn_residual, diff_mask) if measure else None
+        sums = None
+        if measure:
+            sums = self._diff_sums(fn_residual, buffers.prev_fn_residual, diff_mask, rows=diff_rows)
         self._pending = _Pending(traces, traced, hidden, carry, fn_residual, buffers, sums)
 
     def diff(self) -> float:
@@ -370,11 +413,24 @@ class _Runner:
         return output, output - hidden
 
     @staticmethod
-    def _diff_sums(fn_residual: ttnn.Tensor, prev_fn_residual: ttnn.Tensor, mask: ttnn.Tensor | None) -> ttnn.Tensor:
+    def _diff_sums(
+        fn_residual: ttnn.Tensor,
+        prev_fn_residual: ttnn.Tensor,
+        mask: ttnn.Tensor | None,
+        rows: int | None = None,
+    ) -> ttnn.Tensor:
         """sum(|fn_residual - prev_fn_residual|) and sum(|prev_fn_residual|) of this device's shard.
 
-        Only the positions where ``mask`` is 1 count. The result has shape [batch_size, 1, ..., 2].
+        Only the positions where ``mask`` is 1 count; with ``rows``, only the leading rows of the row axis (the
+        second last) do, cut before any arithmetic so what the rows behind hold never reaches the sums. The
+        result has shape [batch_size, 1, ..., 2].
         """
+        if rows is not None:
+            ends = list(fn_residual.shape)
+            ends[-2] = rows
+            starts = [0] * len(ends)
+            fn_residual = ttnn.slice(fn_residual, starts, ends)
+            prev_fn_residual = ttnn.slice(prev_fn_residual, starts, ends)
         dims = list(range(1, len(fn_residual.shape)))
         change = ttnn.abs(fn_residual - prev_fn_residual)
         size = ttnn.abs(prev_fn_residual)
