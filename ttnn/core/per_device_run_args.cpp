@@ -12,7 +12,6 @@
 #include <variant>
 
 #include <fmt/format.h>
-#include <tt-logger/tt-logger.hpp>
 #include <tt_stl/assert.hpp>
 #include <tt_stl/overloaded.hpp>
 #include <tt_stl/reflection.hpp>
@@ -433,24 +432,9 @@ void pad_array_args(const std::vector<PerCoordProgram*>& programs) {
     }
 }
 
-// `programs`, one per coordinate of `range` in its order, as one program; nullopt if they differ in structure.
-std::optional<PerCoordProgram> merge_range(
-    const std::vector<PerCoordProgram*>& programs, const ttnn::MeshCoordinateRange& range) {
+// `programs`, one per coordinate of `range` in its order which may merge, as one program.
+PerCoordProgram merge_range(const std::vector<PerCoordProgram*>& programs, const ttnn::MeshCoordinateRange& range) {
     const auto& first = *programs.front();
-    const auto first_hash = structure_hash(first.spec);
-    for (const auto* program : programs) {
-        if (!program->per_device_run_params.empty() || !same_program_args(first.run_params, program->run_params) ||
-            structure_hash(program->spec) != first_hash) {
-            log_debug(
-                tt::LogOp,
-                "Per-device programs of range {} not merged: the program of {} differs from that of {} in more than "
-                "named run args and fabric targets",
-                range,
-                program->range,
-                first.range);
-            return std::nullopt;
-        }
-    }
     pad_array_args(programs);
 
     PerCoordProgram merged{.range = range, .spec = first.spec, .run_params = first.run_params};
@@ -508,29 +492,54 @@ std::vector<PerCoordProgram> merge_per_device_programs(
             "merge_per_device_programs takes one program per coordinate, but got range {}",
             programs[i].range);
     }
+    std::vector<ttsl::hash::hash_t> structures;
+    structures.reserve(programs.size());
+    for (const auto& program : programs) {
+        structures.push_back(structure_hash(program.spec));
+    }
+    const auto can_merge = [&](size_t a, size_t b) {
+        return structures[a] == structures[b] && programs[a].per_device_run_params.empty() &&
+               programs[b].per_device_run_params.empty() &&
+               same_program_args(programs[a].run_params, programs[b].run_params);
+    };
+
     std::vector<PerCoordProgram> out;
-    std::vector<bool> merged_away(programs.size(), false);
+    std::vector<bool> done(programs.size(), false);
     for (const auto& range : ranges.ranges()) {
-        std::vector<PerCoordProgram*> in_range;
-        for (const auto& coord : range) {
-            if (const auto it = index_of.find(coord); it != index_of.end()) {
-                in_range.push_back(&programs[it->second]);
+        for (const auto& start : range) {
+            const auto first = index_of.find(start);
+            if (first == index_of.end() || done[first->second]) {
+                continue;
             }
-        }
-        if (in_range.size() < 2 || in_range.size() != range.shape().mesh_size()) {
-            continue;
-        }
-        if (auto merged = merge_range(in_range, range); merged.has_value()) {
-            out.push_back(std::move(*merged));
-            for (const auto& coord : range) {
-                merged_away[index_of.at(coord)] = true;
+            // Grow a block from `start`, last dimension first, while its programs merge with that of `start`.
+            ttnn::MeshCoordinate end = start;
+            for (size_t dim = start.dims(); dim-- > 0;) {
+                while (end[dim] < range.end_coord()[dim]) {
+                    ttnn::MeshCoordinate next = end;
+                    ++next[dim];
+                    const ttnn::MeshCoordinateRange grown(start, next);
+                    const bool merges = std::all_of(grown.begin(), grown.end(), [&](const auto& coord) {
+                        const auto it = index_of.find(coord);
+                        return it != index_of.end() && !done[it->second] && can_merge(first->second, it->second);
+                    });
+                    if (!merges) {
+                        break;
+                    }
+                    end = next;
+                }
             }
+            const ttnn::MeshCoordinateRange block(start, end);
+            std::vector<PerCoordProgram*> in_block;
+            for (const auto& coord : block) {
+                const size_t index = index_of.at(coord);
+                done[index] = true;
+                in_block.push_back(&programs[index]);
+            }
+            out.push_back(in_block.size() == 1 ? std::move(*in_block.front()) : merge_range(in_block, block));
         }
     }
     for (size_t i = 0; i < programs.size(); ++i) {
-        if (!merged_away[i]) {
-            out.push_back(std::move(programs[i]));
-        }
+        TT_FATAL(done[i], "merge_per_device_programs: the program of {} is outside `ranges`", programs[i].range);
     }
     return out;
 }

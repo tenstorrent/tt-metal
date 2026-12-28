@@ -44,9 +44,9 @@ AgmmGroupedNSplit agmm_grouped_n_split(
     uint32_t in0_parallel_axis_cores,
     uint32_t in1_parallel_axis_cores);
 
-// The mesh workload: one program per coordinate range, with the rank and the routes as per-device run args, or one per
-// coordinate where the devices' programs differ in more (a line's ends). A cache hit re-applies the call's tensors,
-// semaphores, row count and ternary scalar, which are the same on every device.
+// The mesh workload: one program per block of devices whose programs differ only in the rank, the routes (per-device
+// run args) and the muxes' targets: a whole ring, or each end and the middle of a line. A cache hit re-applies the
+// call's tensors, semaphores, row count and ternary scalar, which are the same on every device.
 struct AllGatherMinimalMatmulAsyncProgramFactory {
     static constexpr bool uses_per_device_run_args = true;
     static constexpr bool fixed_per_device_run_args = true;

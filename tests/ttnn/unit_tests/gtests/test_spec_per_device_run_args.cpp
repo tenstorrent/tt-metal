@@ -886,6 +886,23 @@ TEST(MergePerDeviceProgramsTest, KeepsProgramsThatDifferInStructure) {
     EXPECT_TRUE(programs[0].per_device_run_params.empty() && programs[1].per_device_run_params.empty());
 }
 
+// Where a range's programs are not all alike, the alike ones merge block by block: on two lines of four, both first
+// ends, the four chips in between, and both last ends.
+TEST(MergePerDeviceProgramsTest, MergesTheMiddleOfALine) {
+    const ttnn::MeshCoordinateRange range(ttnn::MeshCoordinate(0, 0), ttnn::MeshCoordinate(1, 3));
+    std::vector<MeshWorkloadArtifacts::PerCoordProgram> programs;
+    for (const auto& coord : range) {
+        const uint32_t mode = coord[1] == 0 ? 1 : (coord[1] == 3 ? 2 : 0);
+        programs.push_back(program_at(coord, mode, coord[1], {7}));
+    }
+    const auto merged =
+        ttnn::device_operation::merge_per_device_programs(std::move(programs), ttnn::MeshCoordinateRangeSet(range));
+    ASSERT_EQ(merged.size(), 3u);
+    EXPECT_EQ(merged[0].range, ttnn::MeshCoordinateRange(ttnn::MeshCoordinate(0, 0), ttnn::MeshCoordinate(1, 0)));
+    EXPECT_EQ(merged[1].range, ttnn::MeshCoordinateRange(ttnn::MeshCoordinate(0, 1), ttnn::MeshCoordinate(1, 2)));
+    EXPECT_EQ(merged[2].range, ttnn::MeshCoordinateRange(ttnn::MeshCoordinate(0, 3), ttnn::MeshCoordinate(1, 3)));
+}
+
 // Per-device values metal would reject (an array of the wrong length on one device, an arg the kernel does not
 // declare, a kernel listed twice) are rejected before anything changes, so a hit cannot fail part-way on them and
 // leaves no trace: the cached workload still holds the previous call's values, and later calls are unconstrained by the

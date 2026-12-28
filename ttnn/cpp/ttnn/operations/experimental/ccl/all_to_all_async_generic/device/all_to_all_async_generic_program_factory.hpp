@@ -18,7 +18,7 @@ struct AllToAllAsyncGenericProgram {
         bool axis_is_straight;
     };
 
-    // One program per range where the chips' programs differ only in run args (schedules, routes) and fabric targets.
+    // One program per block of chips whose programs differ only in run args (schedules, routes) and fabric targets.
     static constexpr bool uses_per_device_run_args = true;
     static constexpr bool fixed_per_device_run_args = true;
 
