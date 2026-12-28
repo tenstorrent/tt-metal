@@ -727,6 +727,8 @@ ttnn.attach_golden_function(ttnn.ldexp_, golden_function=_make_inplace_golden_fu
 def _golden_function(input_tensor_a, input_tensor_b, *args, **kwargs):
     import torch
 
+    if isinstance(input_tensor_b, (int, float)):
+        input_tensor_b = input_tensor_a.new_tensor(input_tensor_b)
     return torch.logaddexp(input_tensor_a, input_tensor_b)
 
 
@@ -741,6 +743,8 @@ ttnn.attach_golden_function(ttnn.logaddexp_, golden_function=_make_inplace_golde
 def _golden_function(input_tensor_a, input_tensor_b, *args, **kwargs):
     import torch
 
+    if isinstance(input_tensor_b, (int, float)):
+        input_tensor_b = input_tensor_a.new_tensor(input_tensor_b)
     return torch.logaddexp2(input_tensor_a, input_tensor_b)
 
 
