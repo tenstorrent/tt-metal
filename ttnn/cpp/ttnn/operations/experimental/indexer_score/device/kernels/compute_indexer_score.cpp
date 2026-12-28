@@ -3,16 +3,21 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Compute for indexer_score. Per work unit (QC q-rows x KC k-cols), per output plane:
-//   acc = sum_{h in group} act(q[h]@k^T)*w[h], causal -inf mask, then untilize (or block-max-pool).
-//   act = relu when apply_relu, else identity (raw dot). num_out_groups==1 sums all heads -> 1 plane;
-//   >1 keeps the groups separate. All heads stay resident; the gate is folded into a bf16 copy of q once
-//   per group, so every matmul pass packs straight into a sum (see fold_gate_into_q).
+//   acc = sum (or MSA max) over heads of act(q[h]@k^T)*w[h], causal mask, then untilize or pool.
+//   act = relu when apply_relu, else identity (raw dot). Each output plane reduces one head group.
+//   The gate is folded into a resident bf16 copy of q once per group.
 
 #include "indexer_score_runtime_args.hpp"
 
 #include <cstdint>
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/matmul.h"
+#ifdef TRISC_PACK
+#include "ckernel_sfpu_binary_max_min.h"
+#include "llk_math_eltwise_binary_sfpu_macros.h"
+#include "llk_math_eltwise_unary_sfpu_macros.h"
+#include "sfpi.h"
+#endif
 #include "api/compute/bcast.h"
 #include "api/compute/eltwise_binary.h"
 #include "api/compute/pack.h"
@@ -26,7 +31,7 @@
 
 #include "ttnn/cpp/ttnn/kernel_lib/untilize_helpers.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/chain.hpp"
-#include "indexer_score_common.hpp"                             // shared CB indices, compile-time dims, work-unit walk
+#include "indexer_score_common.hpp"  // shared CB indices, compile-time dims, work-unit walk
 #include "block_maxima_pool.hpp"
 #include "pack_row_select.hpp"
 
@@ -39,11 +44,12 @@ constexpr uint32_t shard_physical_sp = get_named_compile_time_arg_val("physical_
 // NoC reads.
 constexpr bool chunk_start_from_metadata = get_named_compile_time_arg_val("metadata_mode") != 0;
 constexpr uint32_t cb_meta_derived = get_named_compile_time_arg_val("cb_meta_derived");
+static_assert(!reduce_max || (!apply_relu && 2 * k_cols_per_pass <= 8));
 
 // ---------------------------------------------------------------------------------------------------
 // Gated q: the gate is folded into a bf16 copy of q once per group (cb_q_gated), so no pass multiplies by w.
-//  - no relu: (w q).k = w (q.k), so each row's heads accumulate in DEST and pack straight into the
-//    accumulator (gated_row_to_acc).
+//  - no relu: (w q).k = w (q.k). Sum heads in the packer (gated_row_to_acc) or keep a running
+//    maximum in DEST.
 //  - relu: the reader stores |w| and each (q tile-row, head)'s negative-w rows; relu(|w| x) = |w| relu(x),
 //    so the packer relu-packs each matmul pass straight into two L1-accumulated sums: positive-w rows into
 //    cb_qk[0, KC), negative-w rows into cb_qk[KC, 2 * KC), the other rows zeroed by row-select packing
@@ -103,19 +109,94 @@ inline void gated_matmul_init(uint32_t pack_cb) {
 }
 
 /** DEST += gated q (row r, head) . k columns [c0, + k_cols_per_pass)^T. */
-inline void gated_matmul_pass(uint32_t r, uint32_t head, uint32_t c0) {
+inline void gated_matmul_pass(uint32_t r, uint32_t head, uint32_t c0, uint32_t dst = 0) {
     matmul_block_k<true /*row_mop*/>(
         cb_q_gated,
         cb_k,
         (r * num_heads + head) * head_dim_tiles,
         k_chunk_tile(c0, 0),
-        0,
+        dst,
         1 /*transpose k*/,
         k_cols_per_pass,
         1,
         head_dim_tiles,
         head_dim_tiles /*k_steps*/,
         k_tiles_per_unit /*in1_k_stride*/);
+}
+
+// Matmul accumulates into DEST. Clear only the scratch tiles after SFPU has read them.
+// On Blackhole CLR_16 selects the bank from the DEST offset. Keep it at the bank base and
+// use bank-relative face indices with zero advance (ADDR_MOD_7) to avoid crossing banks (#53693).
+inline void clear_head_scratch() {
+#ifdef TRISC_MATH
+    using namespace ckernel;
+    math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(0);
+    for (uint32_t face = 4 * k_cols_per_pass; face < 8 * k_cols_per_pass; ++face) {
+        TT_ZEROACC(p_zeroacc::CLR_16, 0, 0, ADDR_MOD_7, face);
+    }
+#endif
+}
+
+// PACK runs the SFPU on the committed half while MATH works on the other.
+// Extend tile_regs_wait to cover the SFPU and its address setup. On intermediate
+// heads return the half without clearing it so the next matmul can reuse scratch.
+inline void max_on_pack(bool last) {
+#ifdef TRISC_PACK
+    using namespace ckernel;
+    TTI_SEMWAIT(p_stall::STALL_THREAD, semaphore::t6_sem(semaphore::MATH_PACK), p_stall::STALL_ON_ZERO);
+    for (uint32_t i = 0; i < k_cols_per_pass; ++i) {
+        SFPU_BINARY_CALL(
+            DST_SYNC_MODE, DST_ACCUM_MODE, calculate_binary_max_min, (true), i, k_cols_per_pass + i, i, VectorMode::RC);
+    }
+    if (last) {
+        TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU);
+    } else {
+        TTI_STALLWAIT(p_stall::STALL_SYNC | p_stall::STALL_TDMA, p_stall::WAIT_SFPU);
+        _llk_pack_dest_section_done_<DST_SYNC_MODE, DST_ACCUM_MODE, false /* clear_dest */>();
+    }
+#endif
+}
+
+// Pair consecutive matmul passes in the output plane. A pair can span two q rows or
+// two strips of one row. Each pass keeps its own DEST half until its last head.
+inline void max_group_to_acc(uint32_t head_base) {
+    constexpr uint32_t passes_per_row = k_tiles_per_unit / k_cols_per_pass;
+    constexpr uint32_t passes = q_tiles_per_unit * passes_per_row;
+    pack_relu_config(ReluConfig::none());
+    gated_matmul_init(cb_acc_strip);
+    PACK(SFPU_BINARY_INIT_FN(max, ckernel::sfpu::binary_max_min_init, (true)));
+    for (uint32_t base = 0; base < passes; base += 2) {
+        for (uint32_t h = 1; h < reduce_heads; ++h) {
+            const bool last = h + 1 == reduce_heads;
+            for (uint32_t pass = base; pass < base + 2; ++pass) {
+                tile_regs_acquire();
+                if (passes % 2 != 0 && pass == passes) {
+                    // Rotate past the unused half so the next head sees the same running max.
+                    tile_regs_commit();
+                    tile_regs_wait();
+                    tile_regs_release();
+                    continue;
+                }
+                const uint32_t row = pass / passes_per_row;
+                const uint32_t col = (pass % passes_per_row) * k_cols_per_pass;
+                if (h == 1) {
+                    gated_matmul_pass(row, head_base, col);  // Seed with head zero, even if all scores are negative.
+                } else {
+                    clear_head_scratch();
+                }
+                gated_matmul_pass(row, head_base + h, col, k_cols_per_pass);
+                tile_regs_commit();
+                max_on_pack(last);
+                if (last) {
+                    for (uint32_t i = 0; i < k_cols_per_pass; ++i) {
+                        pack_tile<true>(i, cb_acc_strip, pass * k_cols_per_pass + i);
+                    }
+                    tile_regs_release();
+                }
+            }
+        }
+    }
+    reconfig_data_format_srca(cb_k, cb_mask);
 }
 
 /** No relu: acc_cb[slot_base + c] = sum over heads [head_base, +reduce_heads) of gated q . k^T (head 0
@@ -235,6 +316,58 @@ inline void stamp_mask_tile(uint32_t slot, uint32_t k_tile, uint32_t partial_til
     pack_tile<true>(0, cb_acc_strip, slot);
     tile_regs_release();
     pack_reconfig_l1_acc(0);
+}
+
+#ifdef TRISC_PACK
+namespace ckernel::sfpu {
+// A face stores each four-row band in two vectors, even then odd columns. First
+// compare adjacent columns, then adjacent pairs. Odd lanes of the even vector
+// (columns 2, 6, 10, 14) now contain independent maxima of four contiguous keys.
+inline void indexer_pool_four() {
+#pragma GCC unroll 16
+    for (uint32_t v = 0; v < 32; v += 2) {
+        const sfpi::vFloat even = sfpi::dst_reg[v];
+        const sfpi::vFloat odd = sfpi::dst_reg[v + 1];
+        const sfpi::vFloat pair = sfpi::max(even, odd);
+        const sfpi::vFloat previous = sfpi::subvec_shflror1(pair);
+        sfpi::dst_reg[v] = sfpi::max(pair, previous);
+    }
+}
+}  // namespace ckernel::sfpu
+#endif
+
+inline void pool_four_keys() {
+    CircularBuffer acc(cb_acc_strip);
+    CircularBuffer out(cb_out_strip);
+    acc.wait_front(q_tiles_per_unit * k_tiles_per_unit);
+    copy_init(cb_acc_strip);
+    pack_reconfig_data_format(cb_out_strip);
+    // Keep both SFPU reductions on PACK. MATH can reach this point while PACK is
+    // still comparing the final heads, so it must not reconfigure the SFPU here.
+    if constexpr (!reduce_max) {
+        PACK(SFPU_UNARY_INIT(unused));
+    }
+    for (uint32_t r = 0; r < q_tiles_per_unit; ++r) {
+        out.reserve_back(k_tiles_per_unit);
+        tile_regs_acquire();
+        for (uint32_t c = 0; c < k_tiles_per_unit; ++c) {
+            copy_tile(cb_acc_strip, r * k_tiles_per_unit + c, c);
+        }
+        tile_regs_commit();
+#ifdef TRISC_PACK
+        using namespace ckernel;
+        TTI_SEMWAIT(p_stall::STALL_THREAD, semaphore::t6_sem(semaphore::MATH_PACK), p_stall::STALL_ON_ZERO);
+        for (uint32_t c = 0; c < k_tiles_per_unit; ++c) {
+            SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(DST_SYNC_MODE, DST_ACCUM_MODE, indexer_pool_four, c, VectorMode::None);
+        }
+        TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU);
+#endif
+        for (uint32_t c = 0; c < k_tiles_per_unit; ++c) {
+            pack_tile(c, cb_out_strip);
+        }
+        tile_regs_release();
+        out.push_back(k_tiles_per_unit);
+    }
 }
 
 /** Row-max reduce each q-row of a masked unit in blocks of `tiles_per_block` k-tiles: block b's 32 row maxima land
@@ -382,7 +515,7 @@ void kernel_main() {
     }
 
     CircularBuffer(cb_mask).wait_front(num_mask_tiles);  // never popped
-    if constexpr (block_pool || block_max_out) {
+    if constexpr (block_tiles || block_max_out) {
         CircularBuffer(cb_scaler).wait_front(1);  // 1.0 reduce-MAX scaler, reused, never popped
     }
 
@@ -422,23 +555,30 @@ void kernel_main() {
                 continue;
             }
             k.wait_front(k_chunk_tiles);
+            if constexpr (pool_four) {
+                if (span.wholly_future(bounds.chunk_start_tiles, bounds.straddle_q_tile, bounds.straddle_jump_tiles)) {
+                    k.pop_front(k_chunk_tiles);
+                    continue;  // Writer fills these blocks without consuming an output strip.
+                }
+            }
             if (!q_gated) {
                 fold_gate_into_q();
                 q_gated = true;
             }
 
-            // One output plane per group (g-major): group g sums only its reduce_heads heads into the
-            // accumulator, then untilizes/pools its own plane. num_out_groups==1 = head-summed (one plane);
-            // >1 = per-group planes. k/q/w resident across all groups.
+            // Each group reduces its own heads, then untilizes or pools its plane. k/q/w stay resident.
             for (uint32_t g = 0; g < num_out_groups; ++g) {
                 const uint32_t head_base = g * reduce_heads;
                 acc.reserve_back(unit_strip);
+                if constexpr (reduce_max) {
+                    max_group_to_acc(head_base);
+                }
                 for (uint32_t r = 0; r < q_tiles_per_unit; ++r) {
                     const uint32_t slot_base = r * k_tiles_per_unit;
                     if constexpr (apply_relu) {
                         packer_gate_row(r, head_base);
                         combine_gate_sums(slot_base);
-                    } else {
+                    } else if constexpr (!reduce_max) {
                         gated_row_to_acc(r, head_base, slot_base);
                     }
                     if constexpr (fused_ring_enabled) {
@@ -449,12 +589,13 @@ void kernel_main() {
                 }
                 acc.push_back(unit_strip);
 
-                // Emit this plane's output. block_size==0: untilize the QC strips in one pack_untilize
-                // bracket. block-pool: row-max over the masked unit, each block folded to one
-                // col-0 tile (writer reads col 0). Future keys are -inf so straddling/future blocks pool
-                // correctly.
+                // Pool the masked scores or untilize all query rows together.
                 if constexpr (block_pool) {
-                    row_block_maxima<cb_acc_strip, cb_scaler, cb_out_strip, block_tiles>();
+                    if constexpr (pool_four) {
+                        pool_four_keys();
+                    } else {
+                        row_block_maxima<cb_acc_strip, cb_scaler, cb_out_strip, block_tiles>();
+                    }
                     acc.pop_front(unit_strip);
                 } else {
                     if constexpr (block_max_out) {

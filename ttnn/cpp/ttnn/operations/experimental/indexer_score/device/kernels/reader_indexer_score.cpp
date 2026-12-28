@@ -85,10 +85,8 @@ FORCE_INLINE constexpr uint32_t tensor_rank_from_transport_rank(uint32_t transpo
         transport_rank, rank_mapping_mesh_rows, rank_mapping_mesh_cols, snake_orientation);
 }
 
-// THE metadata-mode selector for this kernel. One flag, not one per metadata argument: the host
-// validates the metadata tensors as a group (validate_metadata_mode), so inside this mode every
-// metadata read is legal. valid_end stays optional WITHIN the mode via its address (0 = uncapped),
-// which costs one runtime compare instead of a second program variant.
+// The reader publishes chunk geometry to compute and writer when the start is on device.
+// Fused DSA also uses the position to limit reads, optionally capped by valid_end.
 constexpr bool metadata_mode = get_named_compile_time_arg_val("metadata_mode") != 0;
 constexpr uint32_t meta_rt_base = get_named_compile_time_arg_val("meta_rt_base");
 constexpr uint32_t cb_meta_derived = get_named_compile_time_arg_val("cb_meta_derived");
@@ -626,7 +624,7 @@ void kernel_main() {
     // argument reads behind if constexpr, so the regular binary never touches the fused-only tail.
     const auto run = [&](const FusedRingGate* gate) {
         build_mask_tiles(noc);
-        if constexpr (block_pool || block_max_out) {
+        if constexpr (block_tiles || block_max_out) {
             dataflow_kernel_lib::calculate_and_prepare_reduce_scaler<
                 cb_scaler,
                 ckernel::PoolType::MAX,
@@ -702,7 +700,7 @@ void kernel_main() {
         }
     };
 
-    if constexpr (fused_ring_enabled && metadata_mode) {
+    if constexpr (metadata_mode) {
         // Derive causal values before the blocking ring receiver so compute can consume them independently.
         // The factory supplies meta_rt_base to keep this layout coupled to the runtime-argument builder.
         CircularBuffer cb_derived(cb_meta_derived);
@@ -712,22 +710,15 @@ void kernel_main() {
         // one CB serves as both the NoC landing slot and the reader->compute mailbox.
         const uint32_t chunk_start_idx = trace_metadata::read_metadata_scalar_u32(
             noc, meta_args, get_common_arg_val<uint32_t>(meta_rt_base + 0), derived_l1);
-        // Match the SCALAR host contract, which validate_chunk_start states explicitly: the chunk must
-        // START inside the cache, but its causal window MAY end past the valid prefix and past T -- a
-        // chunked prefill runs a fixed chunk size, so a final chunk pads its query window beyond what the
-        // cache holds. Requiring start + sp*chunk_local <= T here was stricter than both that contract and
-        // the AG reader's bounded_kv_actual_isl (start < T, then clamp), so a legitimate padded window
-        // tripped this ASSERT under the watcher while the scalar path accepted it -- and it made the
-        // kv_len_tiles clamp below dead code. Both readers of this word now fall back identically.
-        constexpr uint32_t chunk_global_tiles = bc_sp * bc_chunk_local;
+        // Only the start must lie inside the valid prefix. The final query chunk may include padding.
+        // Fused DSA derives its prefix below, so its start is bounded by the allocated capacity.
         ASSERT(
             chunk_start_idx % iscore::kCausalTileWidth == 0 &&
-            chunk_start_idx / iscore::kCausalTileWidth < k_len_tiles * key_compression_ratio);
+            chunk_start_idx / iscore::kCausalTileWidth <
+                (fused_ring_enabled ? k_len_tiles : kv_len_tiles) * key_compression_ratio);
         // Undo the key-stripe split so this matches device_causal_geometry's (unsplit) arguments exactly.
         // Identity when key_stripe_split == 1, which is every non-dedup path.
-        // Guard the divisor: the non-fused factory zero-fills this block (it rejects the metadata path),
-        // and `bc_sp / 0` is an ill-formed constant expression even in a discarded branch.
-        constexpr uint32_t geom_split = meta_key_stripe_split != 0 ? meta_key_stripe_split : 1;
+        constexpr uint32_t geom_split = meta_key_stripe_split;
         constexpr uint32_t geom_sp = bc_sp / geom_split;
         constexpr uint32_t geom_chunk_local_elems = bc_chunk_local * 32 * geom_split * key_compression_ratio;
         const auto geom = ttnn::operations::experimental::indexer_score::causal_geometry_tiles(
@@ -739,31 +730,19 @@ void kernel_main() {
             get_common_arg_val<uint32_t>(meta_rt_base + 1),  // device_index
             get_common_arg_val<uint32_t>(meta_rt_base + 2),  // tp_index
             meta_Sq);
-        // Derive kv_len from the same position used for causal geometry. Round compressed history up to a
-        // whole K tile; any padded rows in that boundary tile remain future-masked by the exact causal mask.
-        uint32_t derived_kv_len_tiles =
-            (chunk_start_idx + 32 * key_compression_ratio - 1) / (32 * key_compression_ratio) + chunk_global_tiles;
-        // Cap at the REAL token end when the host supplied it. Uncapped, this is the padded-window end, so
-        // on a partial chunk the score covers columns this request never wrote: harmless for real query
-        // rows (those keys sit at s > t and the causal edge masks them) but NOT for pad rows, whose top-k
-        // then differs from the scalar path's. Reading actual_end here reproduces the scalar bound exactly,
-        // and narrows the scored extent at the same time. ceil to the 32-row write grid, matching
-        // write_k's clamp and the scalar path's own rounding. Tokens equal cache rows only at ratio 1,
-        // which validate_chunk_start_metadata enforces on this path.
-        // 0 = no bound supplied (full chunk): the host zeroes this slot rather than compiling a second
-        // variant, so presence costs a compare here instead of a program hash split.
-        const uint32_t valid_end_addr = get_common_arg_val<uint32_t>(vend_rt_base);
-        if (valid_end_addr != 0) {
-            // derived_l1 is reused as the NoC landing slot: chunk_start_idx has already been consumed into
-            // a local above, and the four mailbox words are not written until below, so the page is free.
-            const uint32_t valid_end =
-                trace_metadata::read_metadata_scalar_u32(noc, vend_args, valid_end_addr, derived_l1);
-            const uint32_t valid_end_tiles = (valid_end + 31) / 32;
-            if (valid_end_tiles < derived_kv_len_tiles) {
-                derived_kv_len_tiles = valid_end_tiles;
+        // Fused DSA limits reads to the gathered chunk. MSA writes every block in the supplied
+        // prefix, including -inf for future blocks in a padded bucket, on every trace replay.
+        if constexpr (fused_ring_enabled) {
+            constexpr uint32_t chunk_global_tiles = bc_sp * bc_chunk_local;
+            uint32_t derived_kv_len_tiles = (chunk_start_idx + 31) / 32 + chunk_global_tiles;
+            const uint32_t valid_end_addr = get_common_arg_val<uint32_t>(vend_rt_base);
+            if (valid_end_addr != 0) {
+                const uint32_t valid_end =
+                    trace_metadata::read_metadata_scalar_u32(noc, vend_args, valid_end_addr, derived_l1);
+                derived_kv_len_tiles = std::min(derived_kv_len_tiles, (valid_end + 31) / 32);
             }
+            kv_len_tiles = std::min(derived_kv_len_tiles, k_len_tiles);
         }
-        kv_len_tiles = derived_kv_len_tiles < k_len_tiles ? derived_kv_len_tiles : k_len_tiles;
 
         const IndexerScoreMetadataBounds bounds{
             .kv_len_tiles = kv_len_tiles,

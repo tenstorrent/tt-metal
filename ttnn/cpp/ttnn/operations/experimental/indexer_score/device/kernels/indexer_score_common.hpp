@@ -24,18 +24,19 @@ constexpr uint32_t head_dim_tiles = get_compile_time_arg_val(3);    // head dim,
 constexpr uint32_t q_tiles_per_unit = get_compile_time_arg_val(4);  // q-tile-rows per work unit (q_chunk knob)
 constexpr uint32_t k_tiles_per_unit = get_compile_time_arg_val(5);  // k tiles per work unit (k_chunk knob)
 constexpr uint32_t num_out_groups = get_compile_time_arg_val(6);    // output groups; score [B, num_out_groups, Sq, T]
-constexpr uint32_t block_tiles = get_compile_time_arg_val(7);       // block-max-pool width in k-tiles; 0 = no pooling
+constexpr uint32_t block_keys = get_compile_time_arg_val(7);        // K rows per block, 0 disables pooling
 constexpr uint32_t key_compression_ratio = get_compile_time_arg_val(8);  // query tokens represented by one K row
 constexpr uint32_t num_dim_args = 9;
 
-// Heads summed per output plane. num_out_groups==1 sums all heads into one plane; >1 partitions into
-// num_out_groups groups of reduce_heads each, summed within a group (per-group planes).
+// Each output plane reduces a contiguous group of heads.
 constexpr uint32_t reduce_heads = num_heads / num_out_groups;
 
-// Block-max-pool: each block_tiles consecutive k-tiles max-reduce to ONE block score, so a unit emits
-// blocks_per_unit tiles (col-0 = per-query block max) instead of the full KC strip.
-constexpr bool block_pool = block_tiles != 0;
-constexpr uint32_t blocks_per_unit = block_pool ? (k_tiles_per_unit / block_tiles) : k_tiles_per_unit;
+// Four-key pooling leaves eight maxima per score tile. Larger blocks reduce to one tile each.
+constexpr bool block_pool = block_keys != 0;
+constexpr bool pool_four = block_keys == 4;
+constexpr uint32_t block_tiles = block_keys / 32;
+constexpr uint32_t blocks_per_unit = block_pool ? (k_tiles_per_unit * 32 / block_keys) : k_tiles_per_unit;
+constexpr uint32_t pooled_tiles_per_row = pool_four ? k_tiles_per_unit : blocks_per_unit;
 
 // CB indices, forwarded from the factory in CbArg order after the dim args.
 constexpr uint32_t cb_q = get_compile_time_arg_val(num_dim_args + iscore::cb_q_arg);
@@ -57,10 +58,16 @@ constexpr uint32_t num_common_ct_args = num_dim_args + iscore::num_cb_args;
 // One partial causal tile per compressed-key residue, followed by one all--inf tile.
 constexpr uint32_t num_mask_tiles = key_compression_ratio + 1;
 
-// 1 = sum_h w[h] * relu(q[h].k^T) (DSA), 0 = sum_h w[h] * (q[h].k^T) (MSA).
+// DSA applies ReLU before weighting. MSA reduces raw scaled dots.
 constexpr bool apply_relu = get_named_compile_time_arg_val("apply_relu") != 0;
-// k columns per matmul DEST pass (host: largest divisor of KC <= 8, the half-sync bf16 DEST capacity).
-constexpr uint32_t k_cols_per_pass = get_named_compile_time_arg_val("k_cols_per_pass");
+// A single head needs no comparison and can use the existing sum.
+constexpr bool reduce_max = get_named_compile_time_arg_val("reduce_max") != 0 && reduce_heads > 1;
+// k columns per matmul DEST pass (at most 8 for a sum, 4 for a max).
+constexpr uint32_t k_cols_per_pass = [] {
+    constexpr uint32_t width = get_named_compile_time_arg_val("k_cols_per_pass");
+    // When one query row fits in a single pass, split even K widths to keep both halves busy.
+    return reduce_max && q_tiles_per_unit == 1 && width == k_tiles_per_unit && width % 2 == 0 ? width / 2 : width;
+}();
 
 // The fused ring factory's block maxima output: each k-tile of the unpooled score rows is also row-max reduced, one
 // maximum per 32-key block, for valid lengths from the BlockMaxFrom runtime arg. block_max_row_bytes: the writer's
@@ -143,6 +150,12 @@ struct WorkUnitSpan {
 
     uint32_t q_tile_start() const { return group * q_tiles_per_unit; }  // first q-tile-row of this cell
     uint32_t k_tile_start() const { return band * k_tiles_per_unit; }   // first k-tile of this cell
+    // The logical diagonal increases even across a rotated slab. Compute and writer must
+    // agree on skipped units. The reader still participates in the column's K multicast.
+    bool wholly_future(uint32_t start, uint32_t straddle, uint32_t jump) const {
+        const uint32_t last = q_tile_start() + q_tiles_per_unit - 1;
+        return k_tile_start() > iscore::causal_diag_tile(last, start, straddle, jump) / key_compression_ratio;
+    }
     uint32_t k_tiles() const {  // valid k-tiles in this cell: < full on the edge, 0 entirely past kv_len
         const uint32_t start = k_tile_start();
         const uint32_t left = valid_k_len_tiles > start ? valid_k_len_tiles - start : 0;

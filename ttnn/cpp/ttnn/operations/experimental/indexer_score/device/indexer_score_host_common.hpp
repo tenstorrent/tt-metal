@@ -46,14 +46,18 @@ inline uint64_t l1_bytes_for_cbs(const Tensor& q) {
 }
 
 // k_chunk_size in tiles, capped at the key extent a unit can span (T, or one SP shard on the fused ring).
-inline uint32_t k_chunk_tiles(const IndexerScoreProgramConfig& cfg, uint32_t extent_tiles) {
+inline uint32_t k_chunk_tiles(const IndexerScoreProgramConfig& cfg, uint32_t extent_tiles, uint32_t block_size = 0) {
+    // The writer's row scratch holds 32 scores, or four tiles of four-key blocks.
+    if (block_size == 4) {
+        extent_tiles = std::min(extent_tiles, 4u);
+    }
     return static_cast<uint32_t>(std::min<std::size_t>(cfg.k_chunk_size / tt::constants::TILE_WIDTH, extent_tiles));
 }
 
-// k columns per matmul DEST pass: the largest divisor of KC that fits the 8-tile half-sync bf16 DEST.
-inline uint32_t k_cols_per_pass_for(uint32_t KC) {
+// A head maximum keeps both the running maximum and one matmul result in half-sync bf16 DEST.
+inline uint32_t k_cols_per_pass_for(uint32_t KC, bool reduce_max = false) {
     constexpr uint32_t dest_tiles = 8;
-    return largest_divisor_leq(KC, dest_tiles);
+    return largest_divisor_leq(KC, reduce_max ? dest_tiles / 2 : dest_tiles);
 }
 
 inline tt::DataFormat matmul_input_format(const Tensor& t) { return tt::tt_metal::cb_dataformat_for(t.dtype()); }
@@ -67,7 +71,7 @@ struct IndexerCbShape {
     tt::DataFormat q_fmt;
     tt::DataFormat k_fmt;
     bool apply_relu;
-    uint32_t block_tiles;  // block-max-pool width in tiles; 0 = no pooling
+    uint32_t block_size;  // K rows per block, 0 disables pooling
     uint32_t key_compression_ratio;
 };
 
@@ -88,11 +92,14 @@ void make_indexer_cbs(MakeCb&& make_cb, const IndexerCbShape& s) {
     }
     // cb_out_strip holds the pooled/untilized output: double-buffered rows, or with pooling a whole unit's
     // blocks so the pool and writer decouple.
-    const uint32_t blocks_per_unit = s.block_tiles ? s.KC / s.block_tiles : 0;
-    make_cb(cb_out_strip_arg, s.block_tiles ? std::max(2u, s.QC) * blocks_per_unit : 2 * s.KC, bf16, bf16_tile);
-    if (s.block_tiles) {
-        // One 1.0 reduce-MAX scaler tile and the writer's one-tile row-assembly buffer.
+    const uint32_t block_tiles = s.block_size / tt::constants::TILE_WIDTH;
+    // Four-key pooling keeps eight maxima in each output tile and needs no reduce scaler.
+    const uint32_t out_tiles = block_tiles ? std::max(2u, s.QC) * (s.KC / block_tiles) : 2 * s.KC;
+    make_cb(cb_out_strip_arg, out_tiles, bf16, bf16_tile);
+    if (block_tiles) {
         make_cb(cb_scaler_arg, 1, bf16, bf16_tile);
+    }
+    if (s.block_size) {
         make_cb(cb_pool_scratch_arg, 1, bf16, bf16_tile);
     }
     // cb_acc_strip accumulates a whole unit's QC*KC strip, then untilizes under ONE pack_untilize bracket.
@@ -111,9 +118,9 @@ inline std::vector<uint32_t> common_compile_args(
     uint32_t QC,
     uint32_t KC,
     uint32_t G,
-    uint32_t block_tiles,
+    uint32_t block_size,
     uint32_t key_compression_ratio) {
-    std::vector<uint32_t> ct = {Hi, Sqt, Tt, Dt, QC, KC, G, block_tiles, key_compression_ratio};
+    std::vector<uint32_t> ct = {Hi, Sqt, Tt, Dt, QC, KC, G, block_size, key_compression_ratio};
     ct.insert(ct.end(), cb_id.begin(), cb_id.end());
     return ct;
 }
@@ -130,8 +137,11 @@ inline std::array<uint32_t, 5> block_cyclic_compile_args(const operation_attribu
     return {1, run, sp, (Tt / sp) - run, run * (sp - 1)};
 }
 
-// Named compile-time args shared by the reader, writer and compute kernels. Defaults are the classic
-// (non-fused, no metadata) values; the fused factory fills in the ring, rank-mapping and metadata fields.
+// Each metadata CB uses one page for the scalar read or the derived causal bounds.
+inline constexpr uint32_t metadata_page_bytes = 64;
+
+// Named compile-time args shared by the reader, writer and compute kernels. Both factories
+// can enable device metadata. Only the fused factory fills in the ring and rank mapping.
 struct IndexerKernelArgs {
     // Banded schedule (indexer_schedule.hpp).
     uint32_t schedule_blocks = 1;
@@ -141,6 +151,7 @@ struct IndexerKernelArgs {
     uint32_t schedule_units = 1;
     uint32_t schedule_cols = 1;
     bool apply_relu = true;
+    bool reduce_max = false;
     uint32_t k_cols_per_pass = 1;
     uint32_t out_page_bytes = 0;  // row-major output page = one output row
     // Multicast: on/off per direction (q_mcast covers q and w), then the semaphore ids.
@@ -154,7 +165,7 @@ struct IndexerKernelArgs {
     uint32_t physical_sp = 1;  // physical SP shard count (fused ring)
     uint32_t full_mesh_rank_mapping = 0, snake_orientation = 0, rank_mapping_mesh_rows = 0, rank_mapping_mesh_cols = 0;
     bool partial_readiness = false;
-    // Trace-safe metadata (fused ring only): rt arg bases, mailbox CBs and the geometry the reader derives with.
+    // Trace-safe metadata: rt arg bases, mailbox CBs and the geometry the reader derives with.
     bool metadata_mode = false;
     uint32_t meta_rt_base = 0, cb_meta_derived = 0, cb_meta_writer = 0, meta_sq = 0, meta_rotation_exact = 0;
     uint32_t meta_key_stripe_split = 1;
@@ -173,6 +184,7 @@ struct IndexerKernelArgs {
             {"schedule_units", schedule_units},
             {"schedule_cols", schedule_cols},
             {"apply_relu", apply_relu ? 1u : 0u},
+            {"reduce_max", reduce_max ? 1u : 0u},
             {"k_cols_per_pass", k_cols_per_pass},
             {"out_page_bytes", out_page_bytes},
             {"k_mcast", k_mcast},

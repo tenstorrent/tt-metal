@@ -70,7 +70,7 @@ namespace ttnn::experimental {
 
 // Two public frontends over one shared device op: the lightning indexer's two flavours differ only in
 // fixed knobs, so each gets its own callable. Both share the program factory + 3 kernels (flavour = compile-
-// time args) and produce a row-major bf16 score. Causality: key t is visible to query s iff
+// time args) and produce a row-major bf16 score. Key t is visible to query s iff
 // t < floor((chunk_start + s + 1) / key_compression_ratio).
 //
 // BLOCK-CYCLIC K LAYOUT: the gathered K cache is a per-SP-shard slab (chunked prefill + SP all-gather), so the
@@ -111,12 +111,14 @@ ttnn::Tensor indexer_score_dsa(
     std::optional<uint32_t> block_cyclic_chunk_local = std::nullopt,
     bool block_cyclic_cache_tp_sharded = false);
 
-// MiniMax-M3 MSA (ttnn.experimental.indexer_score_msa):
+// MSA (ttnn.experimental.indexer_score_msa):
 //   score[b, g, s, t] = sum_{h in group g} (q[b,h,s,:] . k[b,t,:]) * scale
-// Raw dot, no learned gates -- only a 1/sqrt(d) `scale` (synthesized as a constant gate, so no weights
-// tensor). q [B,Hi,Sq,D], k [B,1,T,D] -> score [B,num_groups,Sq,T_out].
-// num_groups: G output planes (no cross-group sum); G==1 = TP=4 group-aligned (Hi=1/device), G>1 needs all
-//   heads resident + k_chunk>=64. block_size: 0 = full [B,G,Sq,T]; >0 = block-max-pool -> [B,G,Sq,T/bs].
+// reduce_max: take max_h(scale * (q[h] . k)) within each group instead.
+// block_size counts K rows. With ratio 4 a four-key block spans 16 query tokens.
+// chunk_start_idx_tensor is the device-resident alternative to chunk_start_idx for trace replay.
+// The scale is folded into q as a constant gate. There is no learned weights tensor.
+// num_groups: split the Hi heads into G contiguous groups, one output plane per group.
+// q [B,Hi,Sq,D], k [B,1,T,D] -> [B,G,Sq,T] or [B,G,Sq,T/block_size] with block-max pooling.
 // chunk_start_idx / seq_shard_axes / cache_batch_idx / kv_len: same semantics as indexer_score_dsa (the last
 // two are runtime, hash-excluded pass-throughs -- no recompile when the slot or valid length changes). MSA
 // has no TP sub-shard, so seq_shard_axes takes at most one axis ([sp]).
@@ -137,7 +139,10 @@ ttnn::Tensor indexer_score_msa(
     const std::optional<std::vector<uint32_t>>& seq_shard_axes = std::nullopt,
     std::optional<uint32_t> block_cyclic_sp_axis = std::nullopt,
     std::optional<uint32_t> block_cyclic_chunk_local = std::nullopt,
-    bool block_cyclic_cache_tp_sharded = false);
+    bool block_cyclic_cache_tp_sharded = false,
+    bool reduce_max = false,
+    uint32_t key_compression_ratio = 1,
+    const std::optional<ttnn::Tensor>& chunk_start_idx_tensor = std::nullopt);
 
 // FUSED DSA (ttnn.experimental.ring_indexer_score_dsa): subsumes the SP all-gather. Instead of pre-gathering
 // K, the caller hands this chip's LOCAL K shard `k_local` [B,1,sll,D] (the all-gather input) plus a
