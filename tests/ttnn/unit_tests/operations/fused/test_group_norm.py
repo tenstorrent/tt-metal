@@ -2039,6 +2039,52 @@ def test_group_norm_tile_non_aligned_channels_dram_params(device, N, C, num_grou
     assert (out - expected.float()).abs().max().item() < 0.15
 
 
+@pytest.mark.parametrize("use_welford", [False, True], ids=["tile_reduction", "welford"])
+@pytest.mark.parametrize(
+    "N, C, num_groups, HW, core_grid",
+    [
+        (1, 40, 5, 32, (1, 2)),  # the grid the op picks itself for one tile row
+        (1, 100, 25, 32, (1, 2)),
+        (1, 168, 7, 32, (1, 2)),
+        (1, 40, 5, 64, (1, 2)),
+        (2, 40, 5, 64, (2, 2)),
+        (1, 72, 9, 64, (1, 3)),  # 9 groups divide over 3 columns
+    ],
+)
+def test_group_norm_tile_non_aligned_channels_batch_per_core(device, N, C, num_groups, HW, core_grid, use_welford):
+    # Non-aligned C split across columns when every core holds whole batches (the no-mcast factory).
+    torch.manual_seed(0)
+    x = torch.randn(N, C, HW, 1)
+    group_size = C // num_groups
+    for g in range(num_groups):
+        x[:, g * group_size : (g + 1) * group_size] = x[:, g * group_size : (g + 1) * group_size] * (g + 1) + 2 * g
+    gamma = torch.rand(C) + 0.5
+    beta = torch.randn(C)
+    expected = torch.nn.functional.group_norm(x, num_groups, weight=gamma, bias=beta, eps=1e-5)
+    expected = expected.permute(0, 2, 3, 1).reshape(N, 1, HW, C)
+
+    grid = ttnn.CoreGrid(y=core_grid[0], x=core_grid[1])
+    [gamma_t, beta_t], _ = ttnn.dram_group_norm_params_from_torch([gamma, beta], C, num_groups, device, core_grid=grid)
+    tt_x = ttnn.from_torch(
+        x.permute(0, 2, 3, 1).reshape(N, 1, HW, C),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    out = ttnn.group_norm(
+        tt_x,
+        num_groups=num_groups,
+        weight=gamma_t,
+        bias=beta_t,
+        core_grid=grid,
+        inplace=False,
+        use_welford=use_welford,
+    )
+    out = ttnn.to_torch(ttnn.from_device(out)).float()
+    assert (out - expected.float()).abs().max().item() < 0.15
+
+
 @pytest.mark.parametrize(
     "C, num_groups",
     [
