@@ -158,7 +158,12 @@ def experiments(args):
     with session() as (adapter, cache):
         d.attach(adapter, cache)
         d.trial("control")
-        if args.cluster:
+        if args.depth:
+            for last in (5, 11, 12, 18, 19, 25, 26, 32, 33, 41, 42, 51):
+                kv = tuple(i for i in ATTENTION if i <= last)
+                layers = tuple(i for i in range(last + 1) if d.types[i] == "linear_attention")
+                d.trial(f"history-through-{last}", kv, kv, layers)
+        elif args.cluster:
             # Earlier full-KV runs showed a sharp increase across 14–18.
             # Check separately before and after substituting attention history.
             for name, kv in (("device", ()), ("teacher", ATTENTION)):
@@ -202,6 +207,7 @@ if __name__ == "__main__":
     p.add_argument("captures", type=Path)
     p.add_argument("original", type=Path)
     mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--depth", action="store_true", help="Restore both history types through increasing depths")
     mode.add_argument("--cluster", action="store_true", help="Isolate the states of layers 14, 16 and 18")
     mode.add_argument("--all-recurrent", action="store_true", help="Independent state groups and complete histories")
     mode.add_argument("--early", action="store_true", help="Cumulative controls through layer 33, before L42 is ready")

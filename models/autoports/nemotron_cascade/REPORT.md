@@ -1,4 +1,4 @@
-Current item — verify both ungraded Tau3 turns and repeat the served point | 2026-12-28T13:19:31Z | Next — audit final figures, costs and device ledger | B1 32768 DRAM 63.42%
+Current item — check cumulative history corrections in the device suffix | 2026-12-28T13:21:52Z | Next — reconcile the repeat, device ledger and costs | B1 32768 DRAM 63.42%
 
 ## Release gates
 
@@ -1192,3 +1192,6 @@ Replacing this group without correcting its associated KV histories increased p9
 * The gate rerun took .004 h at 12:59:54 UTC. All seven rows reproduced the opening table from the same archived builds. The committed run spec matches the original byte for byte, SHA256 61b346f9aa2b777f84570145329bd614d0e5a69604421f3cb11a57b9ae489424. The task list SHA256 is f0c805b1c9580a2e0d18d44ed382c5b551a0df2beff7bcfdfc5ce68a47ebf79c. The runtime, adapter, kernels, job wrapper, gate definitions and qualification driver are unchanged since 6b99aafd2d2. The later evaluator's only code change is the explicit option for the two extra complete-list Tau3 runs. There were no tt-metal commits affecting other paths in the tree and the plugin is still at its base commit.
 
 * f569507d9c1 20261228-125937, 1162.18 s (.323 h). The complementary control increased p95 to .1722794 at 786432 and .0445585 at the endpoint. All ten windows per run and the reproduction commands are recorded in [the trajectory table](measurements/6b99aafd2d2-progressive.md). Neither of the two added expert allocations met the original criteria. The paired controls complete the comparison without supplying any reference to the deployed model.
+
+* deb718cadf9 at 20261228-131900, 131.02 s (.036 h) to check the final ungraded turns. At both records, QB2 and FP32 agreed on every top choice, with all 19,398,656 logits identical between cold and restored replays. For record 282 QB2 gave p=.7245531 on the sampled stop vs .7250501 FP32. Record 836 had .0503267 vs .0558704. Neither observed response was outside the FP32 sampling set.
+* Final depth control estimate .02 h preparation and .11 h QB2. The 32-condition history study used 639 s including load. At 14 conditions including two exact controls, estimate 350–420 s. Test through the same boundaries as the CPU study and include each later attention layer and the remaining recurrent group. Restore all history types up to each layer, leaving all subsequent history from QB2. Execute every layer of the current 1,024 rows on the actual device. This determines whether the FP32 suffix result at layer 26 survives device arithmetic.
