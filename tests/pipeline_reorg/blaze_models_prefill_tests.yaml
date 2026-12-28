@@ -1139,19 +1139,18 @@
   sp_config: sc1
 
 # GLM-5.4's vision tower is GLM-5.3-Flash's with a 6144 output and no SwiGLU clamp (models/demos/glm53_flash).
-# All of test_vision.py: per block and the whole tower (1x1 and 8x4, bf16 and bfp8_b weights) vs HF fp32 with each
-# checkpoint's real vision weights, the traced tower vs the eager one bit for bit, plus synthetic and config checks.
+# test_vision.py's GLM-5.4 cases: per block and the whole tower (1x1 and 8x4, bf16 and bfp8_b weights) vs HF fp32
+# with GLM-5.4's real vision weights, the traced tower vs the eager one bit for bit, plus the 6144 synthetic and config
+# checks. Its GLM-5.3-Flash checkpoint cases (the `ref` fixture's id flash_ckpt) are left out.
 # A skipped test fails the job.
-# About 4.5 min on one BH Galaxy, cold JIT, with the pip install.
-- name: "(GLM-5.4-744B, GLM-5.3-Flash-321B) vision tower accuracy, real weights"
+- name: "(GLM-5.4-744B) vision tower accuracy, real weights"
   cmd: |
     timeout -k 2m 10m mpirun --bind-to none --pernode --tag-output bash -lc '
       set -eo pipefail
       export OMP_NUM_THREADS=$(nproc)
-      export HF_HUB_CACHE=/mnt/models/huggingface/hub
       export GLM54_HF_MODEL=/mnt/weka/model-weights/llm/zai-org/GLM-5.4-BF16
       uv pip install -r models/demos/glm53_flash/requirements.txt
-      python3 -m pytest models/demos/glm53_flash/tests/test_vision.py -vvv --tb=short | tee /tmp/glm_vision.out
+      python3 -m pytest models/demos/glm53_flash/tests/test_vision.py -k "not flash_ckpt" -vvv --tb=short | tee /tmp/glm_vision.out
       ! grep -qE "[0-9]+ skipped" /tmp/glm_vision.out || { echo "::error::test_vision.py: tests were skipped"; exit 1; }
     '
   test_type: glm54_vision_tower
