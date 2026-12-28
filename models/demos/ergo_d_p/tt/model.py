@@ -97,6 +97,7 @@ class ErgoModel:
         self.mesh_device = mesh_device
         self.config = config
         self.ccl = ccl_manager
+        self.ring = ccl_manager.topology == ttnn.Topology.Ring
         self.mesh_config = MeshConfig(mesh_device.shape, tp=mesh_device.shape[1])
         self.seq_len_per_chip = chunk_size // self.mesh_config.sp
         # Before any forward: trace capture must not allocate.
@@ -322,7 +323,7 @@ class ErgoModel:
         kinds = len(self._slot(self.moes[0], 0))
         lists, load = torch.zeros(rows, cols, 2, 1 + 4 * kinds * COPIES_PER_LINK, dtype=torch.int64), {}
         for source, target, source_chip, target_chip in copies:
-            direction, hops, links = copy_route(source_chip, target_chip, rows, load)
+            direction, hops, links = copy_route(source_chip, target_chip, rows, load, self.ring)
             for link in links:
                 load[link] = load.get(link, 0) + 1
             words = lists[source_chip % rows, source_chip // rows, direction]

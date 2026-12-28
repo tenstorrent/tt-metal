@@ -55,6 +55,9 @@ void CopyExpertSlotsDeviceOperation::validate_on_program_cache_miss(
 
     const uint32_t rows = mesh_device->get_view().shape()[0];
     TT_FATAL(rows > 1, "copy_expert_slots: a mesh column must hold at least two chips");
+    TT_FATAL(
+        rows > 2 || args.topology != ttnn::ccl::Topology::Ring,
+        "copy_expert_slots: a ring needs more than two chips per column");
     const uint32_t reach = copy_expert_slots_reach(rows, 0, true, args.topology);
     TT_FATAL(
         reach <= sizeof(uint32_t),

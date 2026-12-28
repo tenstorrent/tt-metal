@@ -22,8 +22,8 @@ only), then lowers each layer's busiest chip greedily, up to ``STEPS_PER_LAYER``
 busiest chip from its home slot into a free spare slot of a partner chip that does not hold it yet. Without spare
 slots it is the best swap of a home expert of the busiest chip with a home expert of a partner chip. Steps of all
 layers are admitted by descending gain; a refused step ends its layer's plan. All copies of a boundary run at once
-(``copy_expert_slots``), so the busiest link of a column ring sets their time: ``copy_route`` sends each copy the short
-way round, or the less loaded way when both are as short, and a copy is admitted while its links carry fewer than
+(``copy_expert_slots``), so the busiest link of a column sets their time: on a ring ``copy_route`` sends each copy the
+short way round, or the less loaded way when both are as short, and a copy is admitted while its links carry fewer than
 ``COPIES_PER_LINK``. Copies read home slots and write free spares, so they need no order. Swaps run one after the
 other, and each chip joins at most ``SWAPS_PER_CHIP``.
 
@@ -209,12 +209,16 @@ def _drop_cold(
     return owner, dropped
 
 
-def copy_route(source: int, target: int, rows: int, load: dict[tuple[int, int], int]) -> tuple[int, int, list]:
+def copy_route(
+    source: int, target: int, rows: int, load: dict[tuple[int, int], int], ring: bool
+) -> tuple[int, int, list]:
     """Direction (0 to the next chip, 1 to the previous), hops and links (chip, direction) of a copy between two chips
-    of one column ring, given the copies ``load`` already on each link."""
+    of one column, given the copies ``load`` already on each link; only a ``ring`` links its last chip to its first."""
     first, a, b = source - source % rows, source % rows, target % rows
     routes = []
     for direction, step in enumerate((1, -1)):
+        if not ring and (b - a) * step < 0:
+            continue
         hops = (b - a) * step % rows
         links = [(first + (a + step * hop) % rows, direction) for hop in range(hops)]
         routes.append((hops, max(load.get(link, 0) for link in links), direction, links))
@@ -293,7 +297,7 @@ def _layer_steps(
 
 
 def plan_moves(
-    labels: torch.Tensor, counts: torch.Tensor, mesh_shape: tuple[int, int], experts_per_chip: int
+    labels: torch.Tensor, counts: torch.Tensor, mesh_shape: tuple[int, int], experts_per_chip: int, ring: bool
 ) -> tuple[list[tuple[int, str, int, int]], torch.Tensor, int, int]:
     """Moves [(layer row, kind, label a, label b)] in order, the label table after them, copies on the busiest link (or
     swaps on the busiest chip), replicas freed."""
@@ -312,7 +316,7 @@ def plan_moves(
         _, row = heapq.heappop(heap)
         _, a, b, *used = steps[row][taken[row]]
         if kind == "copy":
-            _, _, used = copy_route(*used, mesh_shape[0], load)
+            _, _, used = copy_route(*used, mesh_shape[0], load, ring)
         if any(load.get(key, 0) >= budget for key in used):
             continue
         for key in used:
@@ -384,6 +388,7 @@ class OnlineExpertSwaps:
             self._counts / self._weight,
             tuple(model.mesh_device.shape),
             model.moes[0].experts_per_chip,
+            model.ring,
         )
         end = time.perf_counter()
         self._plan = {
