@@ -153,10 +153,11 @@ void kernel_main() {
         }
     }
 
-    // When block_size < TILE_HEIGHT, convert cur_pos to padded tile space.
+    // When block_size < TILE_HEIGHT, convert cur_pos and the sliding window to padded tile space.
     // Only for causal mode; non-causal cur_pos is already in padded space.
+    uint32_t window_size = sliding_window_size;
     if constexpr (has_block_padding && is_causal) {
-        cur_pos = (cur_pos / original_block_size) * 32 + (cur_pos % original_block_size);
+        to_block_padded_space(cur_pos, window_size, original_block_size);
     }
 
     auto Sk_chunk_t_dynamic = get_dynamic_Sk_chunk_t<Sk_chunk_t, max_dynamic_chunk_size>(cur_pos);
@@ -169,7 +170,7 @@ void kernel_main() {
             core_num_in_reduce,
             num_cores_per_head,
             k_chunk_size_dynamic,
-            sliding_window_size > 0 ? std::optional<uint32_t>(sliding_window_size) : std::nullopt);
+            window_size > 0 ? std::optional<uint32_t>(window_size) : std::nullopt);
 
     // Check if this core has local data to process
     bool has_local_data = (k_chunk_start != k_chunk_end);

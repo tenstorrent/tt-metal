@@ -17,6 +17,8 @@ from tests.ttnn.unit_tests.operations.sdpa.sdpa_test_utils import (
     nearest_n,
     nearest_pow_2,
     get_chunk_size,
+    comp_pcc,
+    fa_rand,
 )
 
 
@@ -268,6 +270,139 @@ def test_sdpa_decode_paged_attention_regressions(
             sharded_in=True,
             sharded_out=False,
             sliding_window_size=sliding_window_size,
+        )
+
+
+@pytest.mark.parametrize("block_size", (8, 16, 32), ids=["paged_8", "paged_16", "paged_32"])
+@pytest.mark.parametrize(
+    "sliding_window_size, cache_position_modulo, cur_pos",
+    (
+        [128, None, [40, 127, 300, 511]],
+        [128, 256, [40, 200, 300, 1000]],
+    ),
+    ids=["sliding_window", "ring"],
+)
+@pytest.mark.parametrize("k_chunk_size", (32, 128))
+def test_sdpa_decode_paged_sub_tile_block_window(
+    device, block_size, sliding_window_size, cache_position_modulo, cur_pos, k_chunk_size, reset_seeds
+):
+    """Blocks smaller than a tile (#37927) with a sliding window, alone or over a ring cache (cache_position_modulo).
+
+    The kernels move cur_pos into padded tile space, where each block takes a tile row of its own; the window start
+    and the ring capacity have to move with it. block_size=32 is the control.
+    """
+    b, nh, nkv, d = len(cur_pos), 8, 2, 128
+    grid_size = (8, 2)
+    seq_len = 1024
+    ring_len = cache_position_modulo or seq_len
+    max_num_blocks_per_seq = ring_len // block_size
+    max_num_blocks = b * max_num_blocks_per_seq
+
+    torch.manual_seed(1234)
+    K = fa_rand(b, nkv, seq_len, d)
+    V = fa_rand(b, nkv, seq_len, d)
+    Q = fa_rand(1, b, nh, d)
+
+    def to_paged_cache(cache):
+        if cache_position_modulo is not None:
+            # A ring holds the last cache_position_modulo positions of each user, position p in slot p % modulo
+            ring = torch.zeros(b, nkv, ring_len, d)
+            for i, pos in enumerate(cur_pos):
+                for p in range(max(0, pos + 1 - ring_len), pos + 1):
+                    ring[i, :, p % ring_len] = cache[i, :, p]
+            cache = ring
+        return (
+            cache[:, :, :ring_len]
+            .reshape(b, nkv, max_num_blocks_per_seq, block_size, d)
+            .transpose(1, 2)
+            .reshape(max_num_blocks, nkv, block_size, d)
+        )
+
+    permutation = torch.randperm(max_num_blocks)
+    page_table = torch.argsort(permutation).reshape(b, max_num_blocks_per_seq)
+
+    dram_memcfg = ttnn.DRAM_MEMORY_CONFIG
+    tt_K = ttnn.as_tensor(
+        to_paged_cache(K)[permutation],
+        device=device,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        memory_config=dram_memcfg,
+    )
+    tt_V = ttnn.as_tensor(
+        to_paged_cache(V)[permutation],
+        device=device,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        memory_config=dram_memcfg,
+    )
+    tt_Q = ttnn.as_tensor(Q, device=device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, memory_config=dram_memcfg)
+    tt_page_table = ttnn.Tensor(page_table, ttnn.int32).to(device)
+    cur_pos_tt = ttnn.Tensor(torch.tensor(cur_pos), ttnn.int32).to(device)
+
+    scale = d**-0.5
+    program_config = ttnn.SDPAProgramConfig(
+        compute_with_storage_grid_size=grid_size,
+        q_chunk_size=nearest_pow_2(nearest_n(nh, n=32)),
+        k_chunk_size=k_chunk_size,
+        exp_approx_mode=False,
+    )
+    compute_kernel_config = ttnn.WormholeComputeKernelConfig(
+        math_fidelity=ttnn.MathFidelity.HiFi2,
+        math_approx_mode=False,
+        fp32_dest_acc_en=False,
+        packer_l1_acc=False,
+    )
+    modulo_kwargs = {} if cache_position_modulo is None else {"cache_position_modulo": cache_position_modulo}
+    tt_out = ttnn.transformer.paged_scaled_dot_product_attention_decode(
+        tt_Q,
+        tt_K,
+        tt_V,
+        tt_page_table,
+        cur_pos_tensor=cur_pos_tt,
+        scale=scale,
+        sliding_window_size=sliding_window_size,
+        program_config=program_config,
+        compute_kernel_config=compute_kernel_config,
+        memory_config=dram_memcfg,
+        **modulo_kwargs,
+    )
+    tt_out = ttnn.to_torch(tt_out)[:, :, :nh, :]
+
+    failing = []
+    for i, pos in enumerate(cur_pos):
+        start = max(0, pos + 1 - sliding_window_size)
+        k = K[i, :, start : pos + 1].double().repeat_interleave(nh // nkv, dim=0)
+        v = V[i, :, start : pos + 1].double().repeat_interleave(nh // nkv, dim=0)
+        scores = torch.einsum("hd,hsd->hs", Q[0, i].double(), k) * scale
+        expect = torch.einsum("hs,hsd->hd", torch.softmax(scores, dim=-1), v).float()
+        passing, pcc = comp_pcc(expect, tt_out[0, i], 0.99)
+        if not passing:
+            failing.append(f"user {i} (cur_pos {pos}): {pcc}")
+    assert not failing, "; ".join(failing)
+
+
+def test_sdpa_decode_paged_sub_tile_block_ring_must_hold_whole_blocks(device, expect_error):
+    """A ring of sub-tile blocks (cache_position_modulo) must wrap on a block boundary."""
+    b, nh, nkv, d, block_size, modulo = 1, 8, 1, 64, 24, 64
+    num_blocks = 4
+    cache = torch.zeros(num_blocks, nkv, block_size, d)
+    tt_K = ttnn.from_torch(cache, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    tt_V = ttnn.from_torch(cache, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    tt_Q = ttnn.from_torch(torch.zeros(1, b, nh, d), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    tt_page_table = ttnn.Tensor(torch.arange(num_blocks, dtype=torch.int32).reshape(b, num_blocks), ttnn.int32).to(
+        device
+    )
+    cur_pos_tt = ttnn.Tensor(torch.tensor([10], dtype=torch.int32), ttnn.int32).to(device)
+    with expect_error(RuntimeError, "must be a multiple of the cache block size"):
+        ttnn.transformer.paged_scaled_dot_product_attention_decode(
+            tt_Q,
+            tt_K,
+            tt_V,
+            tt_page_table,
+            cur_pos_tensor=cur_pos_tt,
+            sliding_window_size=modulo,
+            cache_position_modulo=modulo,
         )
 
 

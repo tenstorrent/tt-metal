@@ -32,6 +32,19 @@ inline uint8_t nearest_pow_of_2_up_to_8(uint32_t x) {
     return (result > max) ? max : result;
 }
 
+// A paged block smaller than a tile fills the top rows of a tile of its own: logical position p sits at padded position
+// (p / block_size) * TILE_HEIGHT + p % block_size. Moves cur_pos and the sliding window ending there to that space.
+inline void to_block_padded_space(uint32_t& cur_pos, uint32_t& sliding_window_size, uint32_t block_size) {
+    const auto padded = [block_size](uint32_t pos) {
+        return (pos / block_size) * tt::constants::TILE_HEIGHT + pos % block_size;
+    };
+    if (sliding_window_size > 0) {
+        const uint32_t window_start = cur_pos + 1 > sliding_window_size ? cur_pos + 1 - sliding_window_size : 0;
+        sliding_window_size = padded(cur_pos) + 1 - padded(window_start);
+    }
+    cur_pos = padded(cur_pos);
+}
+
 inline std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t> get_workload_for_core(
     int cur_pos,
     int core_num,
