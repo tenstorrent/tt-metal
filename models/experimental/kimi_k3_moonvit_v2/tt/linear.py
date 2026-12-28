@@ -65,6 +65,18 @@ def _fit_2d_blocks(
     )
 
 
+# `model_config` swept the `MatmulBlocks` on a 12x10 worker grid.
+_TUNED_CORES = 12 * 10
+
+
+def _fit_l1_output_blocks(blocks: MatmulBlocks, device_cores: int) -> MatmulBlocks:
+    """`blocks` for an L1 output on a device with `device_cores` workers. Fewer cores than the tuned grid
+    leave a larger share of the output on each core and less L1 for the matmul's circular buffers, so the
+    row block shrinks with the core count, in whole subblocks. The tuned grid keeps the tuned blocks."""
+    m = blocks.m * min(device_cores, _TUNED_CORES) // _TUNED_CORES
+    return blocks._replace(m=max(m // blocks.subblock_h, 1) * blocks.subblock_h)
+
+
 class Linear(Module):
     """`y = x @ W.T`, weight stored transposed as [in, out]; loads a torch `nn.Linear` state.
 
@@ -131,12 +143,15 @@ class Linear(Module):
     def _blocks_config(self) -> ttnn.MinimalMatmulConfig:
         """`blocks` as a `MinimalMatmulConfig` on the device's whole worker grid."""
         grid = self.mesh_device.compute_with_storage_grid_size()
+        blocks = self.blocks
+        if self.memory_config.buffer_type == ttnn.BufferType.L1:
+            blocks = _fit_l1_output_blocks(blocks, grid.x * grid.y)
         return ttnn.MinimalMatmulConfig(
-            M_block_size=self.blocks.m,
-            K_block_size=self.blocks.k,
-            N_block_size=self.blocks.n,
-            subblock_h=self.blocks.subblock_h,
-            subblock_w=self.blocks.subblock_w,
+            M_block_size=blocks.m,
+            K_block_size=blocks.k,
+            N_block_size=blocks.n,
+            subblock_h=blocks.subblock_h,
+            subblock_w=blocks.subblock_w,
             compute_with_storage_grid_size=ttnn.CoreCoord(grid.x, grid.y),
         )
 

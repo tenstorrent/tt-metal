@@ -2,27 +2,29 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""CPU: `_fit_2d_blocks` fits the patch embed `ttnn.linear` blocks to the device's worker grid.
+"""CPU: the linears' tuned blocks fit the device's worker grid.
 
-The blocks were swept on a 12x10 grid. A P150 exposes an 11x10 compute grid, where the tuned
-`grid_x` does not fit and the 2D matmul factory fatals before launch, so the grid is clamped and the
-per-core block sizes are refit. These checks run without a device.
+The blocks were swept on a 12x10 grid. A P150 exposes an 11x10 compute grid, where the patch embed's
+tuned `grid_x` does not fit and the attention output's circular buffers run into its L1 output, so
+`_fit_2d_blocks` and `_fit_l1_output_blocks` refit them. These checks run without a device.
 """
 
 from __future__ import annotations
 
 import pytest
 
-from models.experimental.kimi_k3_moonvit_v2.tt.linear import _fit_2d_blocks
+from models.experimental.kimi_k3_moonvit_v2.tt.linear import _fit_2d_blocks, _fit_l1_output_blocks
 from models.experimental.kimi_k3_moonvit_v2.tt.model_config import (
+    MLP_FC1_BLOCKS,
+    ONE_DEVICE_MAX_PATCHES,
     PATCH_EMBED_BLOCKS,
-    RING_MAX_PATCHES,
-    RING_SIZE,
+    WO_BLOCKS,
     MoonViTConfig,
 )
 
 CONFIG = MoonViTConfig()
-ROW_TILES = RING_MAX_PATCHES // RING_SIZE // 32
+ROW_TILES = ONE_DEVICE_MAX_PATCHES // 32
+SWEPT_ROW_TILES = 16896 // 32  # the per-chip length the blocks were swept at
 OUT_FEATURES_TILES = CONFIG.hidden_size // 32
 IN_FEATURES_TILES = CONFIG.padded_patch_dim // 32
 
@@ -42,7 +44,7 @@ def assert_legal(blocks, grid_x: int, grid_y: int) -> None:
 
 def test_keeps_tuned_blocks_on_tuned_grid():
     assert (
-        _fit_2d_blocks(PATCH_EMBED_BLOCKS, 12, 10, ROW_TILES, OUT_FEATURES_TILES, IN_FEATURES_TILES)
+        _fit_2d_blocks(PATCH_EMBED_BLOCKS, 12, 10, SWEPT_ROW_TILES, OUT_FEATURES_TILES, IN_FEATURES_TILES)
         == PATCH_EMBED_BLOCKS
     )
 
@@ -57,5 +59,15 @@ def test_fits_narrower_grids(grid_x, grid_y):
 
 def test_p150_grid_clamps_only_grid_x():
     """A P150's 11x10 grid: only `grid_x` shrinks, the block sizes stay at their tuned values."""
-    fitted = _fit_2d_blocks(PATCH_EMBED_BLOCKS, 11, 10, ROW_TILES, OUT_FEATURES_TILES, IN_FEATURES_TILES)
+    fitted = _fit_2d_blocks(PATCH_EMBED_BLOCKS, 11, 10, SWEPT_ROW_TILES, OUT_FEATURES_TILES, IN_FEATURES_TILES)
     assert fitted._replace(grid_x=PATCH_EMBED_BLOCKS.grid_x) == PATCH_EMBED_BLOCKS
+
+
+@pytest.mark.parametrize("blocks", [WO_BLOCKS, MLP_FC1_BLOCKS], ids=["wo", "mlp_fc1"])
+def test_l1_output_keeps_tuned_blocks_on_tuned_grid(blocks):
+    assert _fit_l1_output_blocks(blocks, 12 * 10) == blocks
+
+
+def test_l1_output_shrinks_only_the_row_block_on_p150_grid():
+    assert _fit_l1_output_blocks(WO_BLOCKS, 11 * 10) == WO_BLOCKS._replace(m=4)
+    assert _fit_l1_output_blocks(MLP_FC1_BLOCKS, 11 * 10) == MLP_FC1_BLOCKS
