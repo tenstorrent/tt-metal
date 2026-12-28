@@ -88,9 +88,7 @@ __Important note: only tests that use Google Test should be placed in the follow
  - Contains tests for compute Low-Level Kernel (LLK) API
  - Tests don't cover individual compute LLK calls, but cover testing LLK API calls as these are used in compute kernels
 
-### `stl/`
- - Contains tests which test custom data structures and algorithms used in `tt-metal`
- - None of the tests in this directory should run on the device
+Tests for the custom data structures and algorithms in `tt_stl` (host-only, never run on the device) live in [`tt_stl/tests/`](../../../tt_stl/tests/), not in this directory.
 
 The following directories should be reserved for files that support testing but should not contain actual tests themselves.
 
