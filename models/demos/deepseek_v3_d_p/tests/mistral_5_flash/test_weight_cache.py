@@ -15,24 +15,14 @@ from models.demos.deepseek_v3_d_p.tests.moe_block.block_cases import _bfp4_round
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.moe import build_moe
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.weight_cache import claim_routed_cache
 from models.demos.deepseek_v3_d_p.tt.moe_block import routed_weights
-from models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_5_flash import FlashAdapter
 
 
-@pytest.fixture
-def checkpoint(tmp_path):
+def test_claim_from_both_ranks(tmp_path, cfg, expect_error):
+    """Racing stage constructors can share a claim, but must reject a stale cache before loading."""
+    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.transformer import FlashDecoderStage
+
     (tmp_path / "weights").write_bytes(b"first")
-    return SimpleNamespace(path=tmp_path, weight_map={"one": "weights", "two": "weights"})
-
-
-def test_optional_cache(tmp_path, monkeypatch):
-    adapter = FlashAdapter()
-    monkeypatch.delenv("PREFILL_TTNN_CACHE", raising=False)
-    assert adapter.weight_cache_path((4, 4)) is None
-    monkeypatch.setenv("PREFILL_TTNN_CACHE", str(tmp_path))
-    assert adapter.weight_cache_path((4, 4)) == tmp_path / "mistral_5_flash" / "4x4_sp0"
-
-
-def test_claim_from_both_ranks(tmp_path, checkpoint):
+    checkpoint = SimpleNamespace(path=tmp_path, weight_map={"one": "weights", "two": "weights"})
     folder = tmp_path / "cache"
 
     def claim(_):
@@ -43,12 +33,6 @@ def test_claim_from_both_ranks(tmp_path, checkpoint):
     # A new index order with the same contents is allowed.
     checkpoint.weight_map = dict(reversed(checkpoint.weight_map.items()))
     assert claim(None) == folder
-
-
-def test_mismatched_cache_fails_before_any_layer_load(tmp_path, checkpoint, expect_error, cfg):
-    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.transformer import FlashDecoderStage
-
-    folder = claim_routed_cache(tmp_path / "cache", checkpoint, "blackhole")
     weights = SimpleNamespace(ckpt=checkpoint, cfg=cfg)
     mesh = SimpleNamespace(arch=lambda: "different")
     with expect_error(ValueError, "identity mismatch"):

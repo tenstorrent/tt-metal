@@ -189,6 +189,7 @@ def ml4_layer_config_weights(layer, *, case="ml4"):
     return config, indexer_layer_weights(config, layer, seed=100 + layer)[1]
 
 
+CACHE_DIR = "mistral_large_4_bh_16dev/4x4"
 CACHE_ERROR = RuntimeError
 MISSING_MARKER = "Missing or invalid ML4 cache identity"
 
@@ -206,7 +207,7 @@ def claim_cache(source, directory, arch):
 OUTPUT_FIELDS = ("kv",)
 
 
-def worker_probe(monkeypatch, field):
+def worker_probe(monkeypatch, field, extents):
     """Keep the last-layer selection and CI verdict real, simulating only device readback."""
     from types import SimpleNamespace
 
@@ -216,14 +217,15 @@ def worker_probe(monkeypatch, field):
 
     def count(cache, mesh, *, layer, num_layers, **kwargs):
         assert cache is kv and (layer, num_layers) == (5, 6)
-        return int(field is not None), 1
+        assert kwargs["slot_extents"] == extents
+        return int(field is not None), sum(extents.values())
 
     monkeypatch.setattr(output_check, "count_nonfinite_rows", count)
 
     def verify(out):
         assert "cache_layer=5" in out
 
-    return SimpleNamespace(kvpe=kv), STAGE.slots, {STAGE.slots - 1: 1}, verify
+    return SimpleNamespace(kvpe=kv), STAGE.slots, verify
 
 
 def reference_cases():

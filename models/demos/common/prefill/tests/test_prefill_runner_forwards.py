@@ -1002,7 +1002,11 @@ def test_worker_output(model, field, monkeypatch, capsys, expect_error):
     from models.demos.common.prefill.adapter import get_adapter
     from models.demos.deepseek_v3_d_p.tt.runners import output_check
 
-    state, slots, extents, verify = get_case(model).worker_probe(monkeypatch, field)
+    case = get_case(model)
+    extents = {case.STAGE.slots - 1: 1}
+    if field is None:
+        extents[0] = 2561  # A full chunk and a one-token continuation beside the last user slot.
+    state, slots, verify = case.worker_probe(monkeypatch, field, extents)
     error = expect_error(RuntimeError, "are not finite") if field else nullcontext()
     with np.errstate(over="ignore"), error:
         get_adapter(model).check_output_finite(
@@ -1017,4 +1021,5 @@ def test_worker_output(model, field, monkeypatch, capsys, expect_error):
         )
     out = capsys.readouterr().out
     assert f"[pp rank 1] {output_check.VERDICT} {'FAIL' if field else 'ok'}" in out
+    assert f"slots={dict(sorted(extents.items()))} " in out
     verify(out)
