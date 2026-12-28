@@ -1,4 +1,4 @@
-Current item — bound two precision allocations for expert layer 10 | 2026-12-28T09:37:57Z | Next — full-history and progressive replay on QB2 | B1 32768 DRAM 63.42%
+Current item — isolate the layer 10 up projection on the complete prefix | 2026-12-28T09:43:29Z | Next — all 23 verified recurrent states | B1 32768 DRAM 63.42%
 
 ## Release gates
 
@@ -1059,3 +1059,18 @@ The natural arm reproduced the original suffix study. Its first scored set chang
 #### Last expert before layer 12
 
 * Probe two precision changes suggested by the post-5 control. It still had 2,867 rows above 1% error at layer 11. Layers 6 and 8 have paired BF16 operands. Layer 10 does not. The 6b99aafd2d2 suffix run recorded 1,145,360,384 contiguous bytes available per rank after KV allocation. Pairing both layer 10 weights adds 1,341,849,600 bytes, exceeding that budget. Pair its up projection only, or move the layer 8 down-projection pair to layer 10 as well. Both choices add 670,924,800 bytes of storage and replace one read by two, +335,462,400 bytes per fully occupied expert layer per rank. That is +.655 ms read floor per 1,024-token chunk or .671 s at maximum length. The 128-token independent page, projection weights used at decode and all cache formats remain unchanged. Existing measurements at 10 show ~105 ppm expert branch error with matched routes. Check for a reduction of at least 10% in layer 11 median residual error or the number of rows above 1%, and measure propagation through 18. Estimate .05 h implementation, .08 h per million-input post-5 probe. Allow .44 h per full trajectory for promising candidates. These tests are diagnostic, with the same kernel code as the measured build.
+
+#### QB2 cluster sweep
+
+c930581f81d, 20261228-093528, 462.13 s (.128 h). Substitute only the named earlier convolution history and recurrent state pairs at position 1,047,552. Use device or teacher keys and values for all six attention layers, keeping device computations over all 1,024 suffix rows. Both the opening and the restored controls reproduced every one of the 50,462,720 logits. Column groups show matches out of 351, mean and p95 KL and worst bucket p95.
+
+| Teacher states | Device KV top | Mean | p95 | Worst | Teacher KV top | Mean | p95 | Worst |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| None | 343 | .007661 | .040645 | .043202 | 340 | .007747 | .036286 | .047692 |
+| 14 | 339 | .011022 | .051553 | .076210 | 341 | .005910 | .034669 | .054392 |
+| 16 | 338 | .009323 | .050556 | .064748 | 340 | .007948 | .030772 | .043981 |
+| 18 | 341 | .008013 | .042636 | .046846 | 336 | .009601 | .045543 | .046995 |
+| 14 and 16 | 335 | .010859 | .054965 | .062700 | 339 | .006616 | .034165 | .053319 |
+| 14, 16 and 18 | 336 | .010817 | .053746 | .063346 | 338 | .004845 | .022759 | .038624 |
+
+Replacing this group without correcting its associated KV histories increased p95. Replacing the group and all earlier KV together came closest in this sweep but still missed .020. A single history's apparent effect depends on the other histories present. Check all 23 with no unverified states.
