@@ -41,6 +41,7 @@ class LayerReplay:
     read_cache: Callable | None = None
     read_write: Callable | None = None
     slot: int = 0
+    serial_control: tuple[int, StreamBar] | None = None
 
 
 @dataclass(frozen=True)

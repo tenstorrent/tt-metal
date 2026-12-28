@@ -111,7 +111,7 @@ def recorded_layer(mesh, device, request, layer, width, tokens):
                 parts.append(
                     ttnn.zeros_like(parts[0]) if item.is_empty else replay_input(mesh, records[item.actual_start]["in"])
                 )
-            x = parts[0] if width == 1 else ttnn.concat(parts, dim=2)
+            x = parts[0] if len(parts) == 1 else ttnn.concat(parts, dim=2)
             return (x, state), dict(
                 chunks=batch, prefix_lengths={batch[0].slot_id: batch[0].actual_start}, on_write=on_write
             )
@@ -121,7 +121,7 @@ def recorded_layer(mesh, device, request, layer, width, tokens):
                 result, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh, mesh_shape=tuple(mesh.shape), dims=(2, 3))
             )
             # Each SP shard stores all packed lanes contiguously.
-            rows = full.reshape(3, mesh.shape[0], width, CHUNK // mesh.shape[0], -1).transpose(1, 2)
+            rows = full.reshape(3, mesh.shape[0], len(batch), CHUNK // mesh.shape[0], -1).transpose(1, 2)
             return {
                 f"{c.actual_start}/stream{i}": rows[i, lane].reshape(CHUNK, -1).float()
                 for lane, c in enumerate(batch)
@@ -141,6 +141,7 @@ def recorded_layer(mesh, device, request, layer, width, tokens):
             dict.fromkeys(reference, StreamBar(0.99, 0.10)),
             read_write=read_write,
             slot=15,
+            serial_control=(14, StreamBar(0.99, 0.01)),
         )
 
 

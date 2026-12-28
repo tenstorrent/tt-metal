@@ -255,6 +255,59 @@ def test_glm_prefill_block_indexer_teacher_forced(
     )
 
 
+def _replay_layer(mesh_device, case, layer, slot, width, chunk, tokens):
+    writes, streams = [], defaultdict(list)
+    sequence = [PrefillChunk(slot, start, start + chunk) for start in range(0, tokens, chunk)]
+
+    def on_write(index, lane, item):
+        # The next packed lane can overwrite this same user's recurrent state.
+        assert index == layer and item == sequence[len(writes)] and item == batch[lane]
+        writes.append(item)
+        for key, value in case.read_write(item).items():
+            streams[f"{item.actual_start}/{key}"].append(value)
+
+    for first in range(0, len(sequence), width):
+        batch = pad_chunks(sequence[first : first + width], width)
+        args, kwargs = case.inputs(batch, on_write if case.read_write else None)
+        result = case.forward(*args, **kwargs)
+        for key, value in case.read_output(result, batch).items():
+            streams[key].append(value)
+        del result, args, kwargs
+    ttnn.synchronize_device(mesh_device)
+    if case.read_write:
+        assert writes == sequence
+    if case.read_cache:
+        for key, value in case.read_cache().items():
+            streams[key].append(value)
+
+    return {k: parts[0] if len(parts) == 1 else torch.cat(parts) for k, parts in streams.items()}
+
+
+def _check_streams(layer, label, streams, reference, limits):
+    assert streams and streams.keys() == reference.keys() == limits.keys()
+    failures = []
+    for name, bar in limits.items():
+        want = reference[name]
+        got = streams[name]
+        assert want.shape == got.shape, (name, want.shape, got.shape)
+        if isinstance(bar, StreamBar):
+            measured = measure_accuracy(want, got, name=name, pcc_threshold=bar.pcc, nrmse_threshold=bar.nrmse)
+            logger.info("L{} F{} {} PCC {:.7f} NRMSE {:.7f}", layer, label, name, measured.pcc, measured.nrmse)
+            failures.extend(measured.failures)
+        elif bar is None:
+            try:
+                assert_equal(want, got, name=name)
+            except AssertionError as error:
+                failures.append(str(error))
+        else:
+            metric, minimum = bar
+            score = metric(got, want)
+            logger.info("L{} F{} {} {:.7f}", layer, label, name, score)
+            if not score >= minimum:
+                failures.append(f"{name} {score:.7f} < {minimum}")
+    assert not failures, "\n".join(failures)
+
+
 @pytest.mark.parametrize(
     "mesh_device,device_params,build,layer,width",
     [param for name in TWO_STAGE_MODELS for param in get_case(name).reference_cases()],
@@ -265,51 +318,16 @@ def test_layer_vs_trace(mesh_device, device_params, request, build, layer, width
     """Teacher-force three chunks. The block retains its own cache across all forwards."""
     chunk = 2560
     tokens = 3 * chunk
-    writes, streams = [], defaultdict(list)
     with build(mesh_device, device_params, request, layer, width, tokens) as case:
-        sequence = [PrefillChunk(case.slot, start, start + chunk) for start in range(0, tokens, chunk)]
-
-        def on_write(index, lane, item):
-            # The next packed lane can overwrite this same user's recurrent state.
-            assert index == layer and item == sequence[len(writes)] and item == batch[lane]
-            writes.append(item)
-            for key, value in case.read_write(item).items():
-                streams[f"{item.actual_start}/{key}"].append(value)
-
-        for first in range(0, len(sequence), width):
-            batch = pad_chunks(sequence[first : first + width], width)
-            args, kwargs = case.inputs(batch, on_write if case.read_write else None)
-            result = case.forward(*args, **kwargs)
-            for key, value in case.read_output(result, batch).items():
-                streams[key].append(value)
-            del result, args, kwargs
-        ttnn.synchronize_device(mesh_device)
-        if case.read_write:
-            assert writes == sequence
-        if case.read_cache:
-            for key, value in case.read_cache().items():
-                streams[key].append(value)
-
-    assert streams and streams.keys() == case.reference.keys() == case.limits.keys()
-    failures = []
-    for name, bar in case.limits.items():
-        want = case.reference[name]
-        parts = streams[name]
-        got = parts[0] if len(parts) == 1 else torch.cat(parts)
-        assert want.shape == got.shape, (name, want.shape, got.shape)
-        if isinstance(bar, StreamBar):
-            measured = measure_accuracy(want, got, name=name, pcc_threshold=bar.pcc, nrmse_threshold=bar.nrmse)
-            logger.info("L{} F{} {} PCC {:.7f} NRMSE {:.7f}", layer, width, name, measured.pcc, measured.nrmse)
-            failures.extend(measured.failures)
-        elif bar is None:
-            try:
-                assert_equal(want, got, name=name)
-            except AssertionError as error:
-                failures.append(str(error))
-        else:
-            metric, minimum = bar
-            score = metric(got, want)
-            logger.info("L{} F{} {} {:.7f}", layer, width, name, score)
-            if not score >= minimum:
-                failures.append(f"{name} {score:.7f} < {minimum}")
-    assert not failures, "\n".join(failures)
+        result = _replay_layer(mesh_device, case, layer, case.slot, width, chunk, tokens)
+        _check_streams(layer, width, result, case.reference, case.limits)
+        if width > 1:
+            # A checkpoint tolerance can hide a packing error. Reuse the same resident weights at F1.
+            control, bar = case.serial_control
+            assert control != case.slot
+            serial = _replay_layer(mesh_device, case, layer, control, 1, chunk, tokens)
+            _check_streams(layer, f"{width} vs F1", result, serial, dict.fromkeys(serial, bar))
+            if case.read_write:
+                last = PrefillChunk(case.slot, tokens - chunk, tokens)
+                for key, value in case.read_write(last).items():
+                    assert_equal(result[f"{last.actual_start}/{key}"], value, name=f"untouched {key}")
