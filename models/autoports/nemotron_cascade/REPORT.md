@@ -12,7 +12,97 @@ Current item — diagnose maximum-context p95 and replay anomalous Tau3 response
 | SWE-bench Pro V1 | ≥13/30 | 14/30 | Met | 6b99aafd2d2 |
 | Terminal-Bench 2.1 | ≥3/10 | 5/10 | Met | 6b99aafd2d2 |
 
-Tau3 is report-only, 20 tasks. The pinned lists and sampling setup are in [evals](evals/README.md). Model card references and the 60-hour budget are in [run_spec.json](run_spec.json). The shipping limits call for 16 users, at least 131072 positions per request, shared cache of at least 1048576 positions, and service up to 1048576 where accuracy holds. At 6b99aafd2d2 the 32768 comparison passed and the minimum surviving user during prompt admission was 10.752 tokens/s. At maximum context, top-1 343/351 (97.72%) and mean KL .007661 meet bounds. Global p95 .0406445 misses the .020 ceiling. The 1,048,576 context remains enabled with this known accuracy defect.
+**All seven gates in [run_spec.json](run_spec.json) met on 6b99aafd2d2.** The separate million-token accuracy test failed on p95 KL. Tau3 ended with a missing reward. The server keeps the full 1,048,576-token limit enabled. Accuracy at that limit remains a known defect. The gate checker used the committed model and settings with the original four-chip mesh, API suite, full speed sweeps and independently reviewed task results. The work is local. No release action was taken.
+
+### Final measurements
+
+Use [the run instructions](README.md) and [server configuration](serving/README.md). The version above fixes all runtime defaults. Measurements in this section all use it. [Device ledger](DEVICE_JOBS.md) records snapshot times, duration and recovery. [Earlier work](HISTORY.md) and the experiments below explain the selection. Diagnostic runs on other commits have their own labels.
+
+#### Decode
+
+| Prefix | Batch | Routed experts summed over layers | Bytes per chip | DRAM ms | Step ms | Gap ms | DRAM utilization |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 4096 | 1 | 138 | 1703564160 | 3.3273 | 5.2351 | 1.9079 | 63.56% |
+| 4096 | 16 | 1294 | 8234595840 | 16.0832 | 23.5921 | 7.5089 | 68.17% |
+| 32768 | 1 | 138 | 1879724928 | 3.6713 | 5.7890 | 2.1176 | 63.42% |
+| 32768 | 16 | 1216 | 10650613248 | 20.8020 | 29.6796 | 8.8776 | 70.09% |
+| 131072 | 1 | 138 | 2483704704 | 4.8510 | 7.2223 | 2.3713 | 67.17% |
+| 131072 | 16 | 1163 | 20040758784 | 39.1421 | 52.2978 | 13.1557 | 74.84% |
+| 1048576 | 1 | 138 | 8120849280 | 15.8610 | 20.9611 | 5.1001 | 75.67% |
+| 1048576 | 16 | 956 | 109166753280 | 213.2163 | 288.1262 | 74.9099 | 74.00% |
+
+The floor divides the per-chip read count by 512 GB/s, including actual expert unions and the selected formats. Timings are medians of five blocking trace replays after the instrumented route pass, with fixed prefixes and identical outputs checked. All 16 branches share the prefix up to the last page, then take distinct real 128-token pages and following inputs. Each branch reads the full logical history. At 1,048,576 the kernel probe measures a step with that much prior KV. The service limit still counts prompt and generated tokens together.
+
+At the target point, marker time vs floor in ms was recurrent 1.685/.959, attention 1.224/.603, experts 2.605/1.917, vocabulary .212/.193. The .063 ms remainder includes trace and marker differences. At the longest B16 point the step exceeds the read floor by 74.91 ms. See [all block and writer timings with per-stage floors](measurements/6b99aafd2d2-physical.md). The marker runs and elapsed runs are independent. Time attributed to a stage can include waiting on another rank.
+
+#### Prefill
+
+| Tokens | Projection | FPU s | Elapsed s | Gap s | Tokens/s | FPU utilization |
+|---|---:|---:|---:|---:|---:|---:|
+| 128 | single head | 0.001304 | 0.053895 | 0.052590 | 2375.01 | 2.42% |
+| 4096 | single head | 0.041900 | 0.769195 | 0.727295 | 5325.05 | 5.45% |
+| 32768 | single head | 0.410865 | 6.660670 | 6.249805 | 4919.62 | 6.17% |
+| 131072 | single head | 2.684554 | 34.944802 | 32.260248 | 3750.83 | 7.68% |
+| 1048576 | single head | 99.219419 | 998.759932 | 899.540513 | 1049.88 | 9.93% |
+
+Useful FPU work counts causal products at 110 workers per chip, 64 cycles per tile product at 1,350 MHz. Times include readback, with the vocabulary projection on the last chunk. The 128-token prompt uses the real prefix and includes 3.815 ms of readback. Its expert blocks alone took 39.47 ms in the marked run. Prompt processing at short lengths is primarily limited by fetching weights. At maximum length the attention mixer took 631.85 s vs 88.85 s of useful products, the expert programs 133.52 s vs 6.66 s. Actual split operands increase the full-length arithmetic floor to 385.70 s. Neither that figure nor lower observed clocks change the specified utilization. At 1M the four median sampled clocks were 1259, 1281, 1237 and 1181 MHz in the progressive pass, peak 1350 on all four. [Detailed prefill accounting](measurements/6b99aafd2d2-physical.md) covers the extra products, timings without readback, short continuations, all program groups and per-worker stalls.
+
+#### HTTP generation
+
+| Offered wave | TTFT ms | Min ms | Max ms | t/s/user | Min t/s | Total t/s | Active total t/s | Peak live | Host steps |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 128x128 | 48.929 | 48.410 | 49.805 | 190.015 | 189.976 | 190.015 | 190.015 | 1 | 0/635 |
+| B1-P2048 | 379.850 | 379.850 | 379.850 | 188.409 | 188.409 | 188.409 | 188.409 | 1 | 0/127 |
+| B1-P4096 | 760.919 | 760.919 | 760.919 | 187.403 | 187.403 | 187.403 | 187.403 | 1 | 0/127 |
+| B1-P8192 | 1541.920 | 1541.920 | 1541.920 | 184.633 | 184.633 | 184.633 | 184.633 | 1 | 0/127 |
+| B1-P32768 | 6642.841 | 6642.841 | 6642.841 | 174.514 | 174.514 | 174.514 | 174.514 | 1 | 0/127 |
+| B1-P131072 | 34540.922 | 34540.922 | 34540.922 | 144.541 | 144.541 | 144.541 | 144.541 | 1 | 0/127 |
+| B1-P1048448-near-limit | 946269.905 | 946269.905 | 946269.905 | 33.594 | 33.594 | 33.594 | 33.594 | 1 | 0/127 |
+| B1-P1048575-one-output | 990836.363 | 990836.363 | 990836.363 | — | — | — | — | 1 | 0/0 |
+| B16-P128 | 339.255 | 162.709 | 537.838 | 35.841 | 34.727 | 537.672 | 537.672 | 16 | 0/133 |
+| B16-P4096 | 7745.926 | 851.951 | 15010.624 | 17.668 | 12.470 | 128.538 | 128.538 | 11 | 0/307 |
+| B16-P32768 | 62308.631 | 6703.056 | 117929.030 | 45.916 | 43.727 | 18.150 | 45.916 | 1 | 0/2032 |
+| B16-P131072 | 303021.790 | 35019.836 | 571040.413 | 43.549 | 41.476 | 3.785 | 43.549 | 1 | 0/2032 |
+| B16-P1048448-near-limit | 8388384.572 | 991617.897 | 15785226.947 | 34.311 | 33.344 | 0.137 | 34.311 | 1 | 0/2032 |
+
+Every standard request had 128 output tokens. The rows marked near-limit use 1,048,448 input tokens. The combination of 1,048,576 input plus 128 output exceeds the server limit at both offered loads. The one-output control shows admission up to the last usable position. A single token yields no decode interval. The physical measurements above cover true 1,048,576-token inputs.
+
+The 128/128 point pools five independent streams after warmup. Tier COMPLETE, 54.76% of the tier throughput ceiling and 57.62% inverse latency ratio. The measured route mix implies a 22.93 ms prompt read floor, 3.28 ms step floor and 26.21 ms combined first-token floor. The served measurement uses its own random prompts with expert unions averaging 90.50 experts per layer. vLLM TTFT was 47.810 ms, plus 1.119 ms to the client. The separate earlier validation with concurrent CPU work measured 188.805 tokens/s and **56.00305 ms**, missing the TTFT limit on that run. Both runs are retained.
+
+Client decode rates use observed inter-token intervals. Total includes idle time between streams while active total excludes it. Queue time appears in TTFT. Delivered tokens can be coalesced, especially near 1M, where the engine measured 30.57 tokens/s for the single near-limit stream. At B16 near-limit, wall throughput including prefill was .130 tokens/s. The service admits 16 users and provides at least 1,048,576 shared KV positions. Requests queue when the aggregate footprint exceeds capacity. With 16 users already decoding, the minimum active-user rates while admitting another 32768-token input were 11.498 and 10.752 tokens/s in the two arrival schedules, both above 5. The new arrivals waited 27.831 and 18.920 s for their first token. No preemption. [HTTP floors, engine times, queueing and sampling](measurements/6b99aafd2d2-http.md). No host sampling in 7933 measured sweep steps.
+
+[All 22 parameter tests](measurements/6b99aafd2d2-api.md) passed in 388.93 s. There were no final failures to classify or waive. Host sampling covered 8890/13422 API steps including requests beyond device sampler support. Thinking is on by default. Only the parameter suite requested it off. The default prompt IDs matched the original template across all 198 Diamond tasks and the short evaluations. The concurrency and cache probe reproduced 26720 generated IDs in the independent generator.
+
+#### Accuracy
+
+| Input | Matches | Top-1 | KL mean | KL p95 | Bounds |
+|---|---:|---:|---:|---:|---:|
+| short | 127/128 | 99.219% | 0.0005352 | 0.0027939 | Met |
+| agent | 476/479 | 99.374% | 0.0046723 | 0.0024787 | Met |
+| long | 355/358 | 99.162% | 0.0007338 | 0.0001407 | Met |
+| swe-turn | 488/488 | 100.000% | 0.0007793 | 0.0026523 | Diagnostic |
+| swe-full | 485/488 | 99.385% | 0.0000773 | 0.0003984 | Diagnostic |
+
+The CPU teacher uses the original model weights and FP32 operations. The normal adapter and restored cache agreed. The fixed masks exclude tool output and retain every eligible position, including disagreements. At **1,048,576**, 343/351 top choices (97.721%) and mean KL .007661 meet the .96 and .016 limits, respectively. **p95 .0406445 misses .020**. Worst position bucket p95 .043202 vs .085. Cold and restored results were identical. [All position buckets and 260 per-layer comparisons](measurements/6b99aafd2d2-accuracy.md). The served recorded-turn check over 488 positions agreed with the adapter at all 63,963,136 logits. Over both recorded HTTP trajectories, the diagnostic forced 19366/19366 decode steps from the host.
+
+#### Evaluation outcomes and serving measurements
+
+| Suite | Correct | Percent with 95% Wilson interval | Card % | Wall s | TTFT ms | Active t/s/user | Active total t/s | Wall total t/s | Host steps |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| [GPQA short](measurements/6b99aafd2d2-short.md) | 9/10 | 90.00 (59.58–98.21) | 84.8 | 453.76 | 347.61 | 72.779 | 331.101 | 330.514 | 0/34694 |
+| [Pro short](measurements/6b99aafd2d2-short.md) | 2/2 | 100 (34.24–100) | 59.4 | 264.97 | 298.82 | 174.294 | 174.094 | 92.211 | 0/24433 |
+| [Diamond](measurements/6b99aafd2d2-diamond.md) | 161/198 | 81.31 (75.31–86.13) | 84.8 | 9697.75 | 133.73 | 51.880 | 353.904 | 353.126 | 0/511025 |
+| [Pro V1](measurements/6b99aafd2d2-pro.md) | 14/30 | 46.67 (30.23–63.86) | 59.4 | 11932.69 | 863.81 | 42.224 | 213.848 | 196.000 | 0/529217 |
+| [Terminal 2.1](measurements/6b99aafd2d2-terminal.md) | 5/10 | 50.00 (23.66–76.34) | 85.3 | 8314.22 | 951.12 | 146.093 | 146.092 | 100.957 | 0/847850 |
+| [Tau3, incomplete](measurements/6b99aafd2d2-tau.md) | 11/19 graded | 57.89 (36.28–76.86) conditional | 72.9 | 1368.37 | 279.67 | 59.411 | 321.846 | 286.937 | 0/87757 |
+
+[Task lists, sampling, source comparisons, tool audits and remaining differences](evals/README.md). The [card](https://huggingface.co/nvidia/Nemotron-Labs-Cascade-3-30B-A3B/blob/382ac0c782af4bf77e1648df08cbfd219b99dcf1/README.md) figures refer to the full evaluations. All local lists were fixed before running. One trial per task with default thinking and card temperature 1, top-p .95. SWE used mini-swe-agent 2.1.0. Terminal used mini-swe-agent 2.4.6 alone. The card also names Claude Code 2.1.332. Terminal fell outside the local interval. Five agents hit their deadlines and one of those passed. The single-worker run avoids competing agents but cannot reproduce the card's full harness and resources. Judge calls on Tau3 use temperature zero. Cascade on the same endpoint simulated the user. One task received only EOS on an assistant turn in all four attempts and had no reward. Thus 11 positive, 8 negative, 1 missing. The 20-task binary range is 55–60%. This evaluation is report-only. No retry or alternate scoring was used to clear any gate.
+
+#### Fusion and precision choices
+
+Each decode block is one generic Metal program, from input normalization to residual output with TP communication inside. Embedding is folded into the first block. The vocabulary projection runs once at the end to distribute vocabulary columns and expose the required logits. Sampling is a separate terminal operation because it needs the completed distributed scores and request-specific policy, and teacher comparisons need all logits. Prefill keeps each expert block together, including routing and reduction. Recurrent and attention prefill use separate custom projection, mixer and output programs. Their input and output matrices partition work by column, the scan works over recurrent state and the causal mixer partitions heads and KV ranges. The intermediate layouts and reuse of worker L1 require all producer groups to finish before the next mapping consumes their results. The first folded recurrent projection instead uses the precomputed embedding lookup. No chain of stock layer operators is used. [Implementation notes](README.md), [attention](tt/ATTENTION.md), [Mamba](tt/MAMBA.md) and [development experiments](HISTORY.md).
+
+The selected build uses BF16 expert weights, additional BF16 pairs at early expert layers 1, 3, 6 and 8 for bulk prompts, paired dense prompt projections, two BF16 planes each for K and V and FP32 recurrent states, residuals and reductions. Each vocabulary shard stores 2048 columns in BF16 and 30720 in BFP8_B. Early recurrent and attention-output decode pairs improved the maximum-context comparison with a small cost per step. Earlier compressed-expert configurations were faster but failed the accuracy comparison by larger margins. No context, scoring mask or acceptance criterion was reduced.
 
 ### Environment and scope
 
@@ -20,9 +110,9 @@ QB2 host qb2-120-p04t04, Slurm allocation 312892, nodes 0–3, firmware 19.17.0.
 
 <!-- cost begin -->
 
-### Accounting through 2026-12-28 04:23:33 UTC
+### Accounting through 2026-12-28 05:21:46 UTC
 
-$1,577.7651 API-equivalent · 3,010,419,213 tokens
+$1,581.2098 API-equivalent · 3,015,094,128 tokens
 
 Elapsed hours are budget time, with concurrent work charged once. The work item is the status at the time of the usage sample. Its totals include parallel agents. Input includes cache hits and writes. A device replay may finish during a later item. The work log records estimates and measurements by experiment. This table comes from `python bringup/run_cost.py` in the checkout root.
 
@@ -388,8 +478,10 @@ Elapsed hours are budget time, with concurrent work charged once. The work item 
 | run 20 Tau3 tasks with Cascade as simulated user | 3899854 | 3678647 | 0 | 10789 | 3910643 | 3.6727 | 0.4830 |
 | measure HTTP speed across all requested prompt lengths | 6021243 | 5968256 | 0 | 13512 | 6034755 | 3.3517 | 0.9768 |
 | measure 16 near-limit requests and prepare Tau3 FP32 replay | 2148700 | 1904305 | 0 | 4886 | 2153586 | 2.9123 | 4.2194 |
-| measure physical speed and floors on the full grid | 1475983 | 1468715 | 0 | 1990 | 1477973 | 0.7252 | 0.0210 |
-| Total (elapsed) | 3005468683 | 2982170030 | 0 | 4950530 | 3010419213 | 1577.7651 | 50.7270 |
+| measure physical speed and floors on the full grid | 2920600 | 2779790 | 0 | 4252 | 2924852 | 2.4085 | 0.9379 |
+| reconcile per-build release gate evidence | 967876 | 961907 | 0 | 1416 | 969292 | 0.4892 | 0.0185 |
+| diagnose maximum-context p95 and replay anomalous Tau3 responses | 2253225 | 2233454 | 0 | 5519 | 2258744 | 1.2723 | 0.0348 |
+| Total (elapsed) | 3010134401 | 2986676466 | 0 | 4959727 | 3015094128 | 1581.2098 | 51.6972 |
 
 <!-- cost end -->
 
