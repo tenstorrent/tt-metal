@@ -1263,3 +1263,52 @@ def test_group_norm_DRAM_mean_rstd_program_cache(device):
             actual_values = ttnn.to_torch(actual).float().reshape(N, num_groups)
             assert torch.allclose(actual_values, expected[name], rtol=0.05, atol=0.02)
     assert device.num_program_cache_entries() == cache_entries
+
+
+@pytest.mark.parametrize("device_params", DEVICE_PARAMS_L1_SMALL_SIZE, indirect=True)
+def test_group_norm_DRAM_two_pass_bf16_offset_multi_core(device):
+    # The multi-core merge must round the combined mean to bfloat16 (max abs error ~0.11 at an offset of 1000 if not).
+    grid = device.compute_with_storage_grid_size()
+    if grid.x < 8 or grid.y < 8:
+        pytest.skip("needs an 8x8 grid")
+    torch.manual_seed(0)
+    N, C, H, W, num_groups = 1, 256, 32, 32, 32
+    core_grid = ttnn.CoreGrid(y=8, x=8)
+
+    torch_input = (1000 + 128 * (torch.rand((N, C, H, W)) - 0.5)).to(torch.bfloat16)
+    torch_weight = torch.rand((C,), dtype=torch.bfloat16)
+    torch_bias = torch.rand((C,), dtype=torch.bfloat16)
+    expected = torch.nn.functional.group_norm(
+        torch_input.double(), num_groups, weight=torch_weight.double(), bias=torch_bias.double(), eps=1e-12
+    )
+    expected = expected.permute(0, 2, 3, 1).reshape(N, 1, H * W, C)
+
+    input_tensor = ttnn.from_torch(
+        torch_input.permute(0, 2, 3, 1).reshape(N, 1, H * W, C),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    input_tensor = ttnn.tilize_with_zero_padding(input_tensor, use_multicore=True)
+    [gamma, beta], input_mask = ttnn.dram_group_norm_params_from_torch(
+        [torch_weight, torch_bias], C, num_groups, device, core_grid=core_grid, return_mask=True
+    )
+    output = ttnn.group_norm(
+        input_tensor,
+        num_groups=num_groups,
+        input_mask=input_mask,
+        weight=gamma,
+        bias=beta,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        output_layout=ttnn.TILE_LAYOUT,
+        core_grid=core_grid,
+        inplace=False,
+        use_welford=True,
+        compute_kernel_config=ttnn.init_device_compute_kernel_config(
+            device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True
+        ),
+    )
+    output = ttnn.to_torch(ttnn.from_device(output)).double()
+
+    assert (output - expected).abs().max().item() < 0.06
