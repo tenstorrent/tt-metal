@@ -7,7 +7,7 @@
 
 On a MOCK cluster it turns the run into a cache warm:
   sessionstart     ttnn._ttnn.device.BeginDryRun(): programs queue their kernel builds instead of building
-                   (tt-metalium/experimental/dry_run.hpp), and ttnn.from_torch onto the mock skips converting the
+                   (tt_metal/api/internal/dry_run.hpp), and ttnn.from_torch onto the mock skips converting the
                    data (ttnn/core/tensor/py_to_tt_tensor.cpp); torch's random data functions return zeros
                    (_zero_random_inputs) and its heavy math is not computed (_skip_torch_math)
   pyfunc_call      the test function runs inside try/except: KeyboardInterrupt, SystemExit and pytest.exit are raised
