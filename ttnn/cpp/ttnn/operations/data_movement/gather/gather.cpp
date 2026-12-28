@@ -626,8 +626,7 @@ Tensor gather(
         const DataType mx_dtype = input_tensor.dtype();
         const auto output_memory_config = memory_config.value_or(input_tensor.memory_config());
         Tensor as_bf16 = ttnn::typecast(input_tensor, DataType::BFLOAT16, std::nullopt, std::nullopt, sub_core_grids);
-        Tensor gathered =
-            gather(as_bf16, dim, input_index_tensor, sparse_grad, output_memory_config, std::nullopt, sub_core_grids);
+        Tensor gathered = gather(as_bf16, dim, input_index_tensor, output_memory_config, std::nullopt, sub_core_grids);
         return ttnn::typecast(gathered, mx_dtype, output_memory_config, optional_output_tensor, sub_core_grids);
     }
 
