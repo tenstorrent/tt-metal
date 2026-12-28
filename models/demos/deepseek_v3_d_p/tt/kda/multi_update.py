@@ -261,7 +261,6 @@ class TtMultiUpdateKDA:
             mesh,
             cfg.recurrence,
             sequence_parallel_axis=0,
-            sequence_sharded=True,
             local_rows=updates * self.local_rows,
             heads=heads,
             key_dim=key,

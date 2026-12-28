@@ -459,42 +459,6 @@ def test_prepare_chunk_recurrence_unbounded_legacy_call_matches_explicit_bounds(
         ttnn.deallocate(tensor)
 
 
-@pytest.mark.parametrize(
-    "heads,chunks,key_dim,value_dim,scale,mask",
-    [
-        (3, 3, 128, 64, 1.0, 0),
-        (35, 7, 64, 32, -5.0, _PRODUCTION_OUTPUT_BF16_MASK),
-        (12, 60, 128, 128, 1.0, _PRODUCTION_OUTPUT_BF16_MASK),
-    ],
-)
-def test_prepare_chunk_recurrence_scalar_gate(device, heads, chunks, key_dim, value_dim, scale, mask):
-    """Compare the compact head gate against an independent full-width FP64 decay oracle."""
-    q, k, v, g, beta = _host_inputs(heads, chunks, key_dim, value_dim, seed=1934)
-    gate = g[..., ::key_dim].contiguous()
-    if scale != 1:
-        gate = torch.round(gate * -64) / 8
-    # A Flash token decays at its first update only. Eleven -20 updates fit in one tile.
-    gate[..., 1::2] = 0
-    gate[:, ::3, 1::2] = -20 / scale
-    expanded = (gate * scale).repeat_interleave(key_dim, dim=-1)
-    expected = _oracle((q, k, v, expanded, beta), heads, mask)
-    inputs = _device_inputs((q, k, v, gate, beta), device)
-    config = _production_compute_config(device)
-
-    def run():
-        return tuple(
-            ttnn.experimental.kda.prepare_chunk_recurrence(
-                *inputs, heads, gate_scale=scale, output_bf16_mask=mask, compute_kernel_config=config
-            )
-        )
-
-    outputs, actual, mismatch_marker = collect_accuracy_and_determinism_results(device, run)
-    assert_equal(torch.zeros_like(mismatch_marker), mismatch_marker, name="scalar gate determinism")
-    _assert_outputs_accurate(expected, actual, context=f"head gate {heads=} {scale=}")
-    for tensor in (*outputs, *inputs):
-        ttnn.deallocate(tensor)
-
-
 @pytest.mark.parametrize("gate_scale", [-4.0, -5.0], ids=["power-of-two", "kimi-k3-lower-bound"])
 def test_prepare_chunk_recurrence_gate_scale_matches_prescaled_gate(device: ttnn.Device, gate_scale: float) -> None:
     """gate_scale must equal scaling g on the host bit for bit when the host product is exact in BF16."""
@@ -796,8 +760,8 @@ def test_prepare_chunk_recurrence_rejects_host_inputs(
         ("layout", "k must use TILE layout"),
         ("rank", "rank 3 production-flat"),
         ("leading", "leading dimension 1"),
-        ("qkg_shape", "q and k must match and g needs one log gate per key channel or head"),
-        ("scalar_length", "q and k must match"),
+        ("qkg_shape", "q, k, and g must have matching shapes"),
+        ("scalar_gate", "q, k, and g must have matching shapes"),
         ("sequence", "matching sequence lengths"),
         ("sequence_chunk", "sequence length must be positive and divisible by 32"),
         ("head_divisibility", "flat widths must be divisible by num_heads"),
@@ -828,8 +792,8 @@ def test_prepare_chunk_recurrence_rejects_invalid_inputs(
         inputs[1] = _to_device(host_inputs[1].reshape(1, 2, 32, 64), device, ttnn.bfloat16)
     elif case == "leading":
         inputs[0] = _to_device(host_inputs[0].expand(2, -1, -1).clone(), device, ttnn.bfloat16)
-    elif case == "scalar_length":
-        inputs[3] = _to_device(host_inputs[3][:, :32, :2].contiguous(), device, ttnn.bfloat16)
+    elif case == "scalar_gate":
+        inputs[3] = _to_device(host_inputs[3][:, :, :2].contiguous(), device, ttnn.bfloat16)
     elif case == "qkg_shape":
         inputs[3] = _to_device(host_inputs[3][:, :, :32], device, ttnn.bfloat16)
     elif case == "sequence":
@@ -891,7 +855,7 @@ def test_prepare_chunk_recurrence_mixed_l1(device: ttnn.Device) -> None:
     ],
 )
 def test_prepare_chunk_recurrence_multi_update_terms(device, rows, heads, group, updates, key_dim, value_dim):
-    """Compare every live term with expanded KDA, including partial tiles and both scalar faces."""
+    """Compare grouped K/V with a plain per-head layout and independently check the expanded scan."""
     generator = torch.Generator().manual_seed(2945)
 
     def rand(*shape):
@@ -915,9 +879,13 @@ def test_prepare_chunk_recurrence_multi_update_terms(device, rows, heads, group,
         queries, gates = torch.zeros_like(k), torch.zeros_like(beta)
         queries[:, -1], gates[:, 0] = q, decay
         beta = torch.nn.functional.pad(beta, (0, CHUNK_SIZE - heads))
-        expanded = (queries, k, torch.nn.functional.pad(v, (0, key_dim - value_dim)), gates, beta)
-        compact = (q, owner_order(k), owner_order(v), torch.nn.functional.pad(decay, (0, CHUNK_SIZE - heads)), beta)
-        inputs = _device_inputs(tuple(x.reshape(1, rows * updates, -1) for x in expanded), device)
+        # A single KDA gate per key channel uses a different decay factorisation.
+        # Compare like for like bitwise, with a separate, ungrouped projection
+        # layout and explicit zero columns for the unused value channels.
+        gate = torch.nn.functional.pad(decay, (0, CHUNK_SIZE - heads))
+        plain = (q, k.transpose(1, 2), torch.nn.functional.pad(v.transpose(1, 2), (0, key_dim - value_dim)), gate, beta)
+        compact = (q, owner_order(k), owner_order(v), gate, beta)
+        inputs = _device_inputs(tuple(x.reshape(1, rows, -1) for x in plain), device)
         packed = tuple(
             _to_device(x.reshape(1, rows, -1), device, ttnn.bfloat16, memory_config=ttnn.L1_MEMORY_CONFIG)
             for x in compact
@@ -928,7 +896,7 @@ def test_prepare_chunk_recurrence_multi_update_terms(device, rows, heads, group,
             output_bf16_mask=_PRODUCTION_OUTPUT_BF16_MASK,
             compute_kernel_config=_production_compute_config(device),
         )
-        expected = prepare(*inputs, heads, **opts)
+        expected = prepare(*inputs, heads, updates_per_token=updates, heads_per_group=1, **opts)
         actual = prepare(*packed, heads, updates_per_token=updates, heads_per_group=group, **opts)
         if live == rows:
             _check_multi_update_scan(device, actual, queries, k, v, gates, beta, opts)
@@ -982,7 +950,7 @@ def test_prepare_chunk_recurrence_multi_update_contract(device: ttnn.Device, exp
     """Only the explicit compact layout can reinterpret three updates as one row."""
     prepare = ttnn.experimental.kda.prepare_chunk_recurrence
     inputs = _device_inputs(tuple(torch.zeros(1, 64, w) for w in (1536, 4608, 2304, 32, 96)), device)
-    with expect_error(RuntimeError, "q and k must match"):
+    with expect_error(RuntimeError, "q, k, and g must have matching shapes"):
         prepare(*inputs, 12)
     options = dict(updates_per_token=3, heads_per_group=3)
     with expect_error(RuntimeError, "multi-update"):
