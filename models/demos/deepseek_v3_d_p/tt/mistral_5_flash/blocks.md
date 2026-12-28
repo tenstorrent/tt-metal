@@ -11,10 +11,21 @@ the change. For a DSA edit, start with the rotated chunk case on one stage.
 
 ```bash
 python -m pytest "$pkg/tests/mistral_5_flash/test_dsa_reference.py" -q
-M5_RANK=0 bash "$launcher" --half top -- \
+bash "$launcher" --half top -- \
     models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla.py::test_sparse_mla_rotated_chunked \
     -k "mistral_5_flash and 4x4" -q
 ```
+
+For one checkpoint projection, pass
+`"$pkg/tests/sparse_mla/test_sparse_mla.py::test_sparse_mla_accuracy_chunked[blackhole-mistral_5_flash-4x4-L3]"`.
+Select the function with `-k mistral_5_flash` to cover all twelve DSA layers.
+The same driver checks outputs, main KV and index keys on GLM, K3.1 and Flash.
+When a case supplies top-k IDs, the driver reports the effect of selection,
+the math on the selected keys and the combined error. A failed numerical check
+does not suppress cache or slot checks. Use `test_sparse_mla_rotated_chunked`
+with `-k "mistral_5_flash and tail"` for the last sparse layers of both stages.
+These inputs include a 641-token continuation after 2,560 tokens, a rotated
+write after 672 tokens and one-token slot reuse.
 
 Select the affected shared case with the same launcher.
 
@@ -23,39 +34,47 @@ Select the affected shared case with the same launcher.
 | GDP gated normalization and the KDA relay | `kda/components/test_relay_chunk_scan.py` | `galaxy4x4 and raw_output` |
 | MoE real checkpoint and mask replay | `moe_block/test_moe_block_models.py::test_moe_block_accuracy` | `mistral_5_flash and checkpoint` |
 | Routed weight sources and gather | `moe_block/test_flat_gather.py::test_flat_gather_device` | `mistral_5_flash and 4x4` |
-| Three-stream residual read and shortcut | `mistral_5_flash/layers/test_layer.py::test_flash_wide_norm_staging` | `4x4` |
+| Three-stream residual read and shortcut | `mistral_5_flash/test_layer.py::test_flash_wide_norm_staging` | `4x4` |
 | Dense FFN rounding and packed prefixes | `pcc/test_ffn.py::test_ffn_packed_prefix_matches_full` | `flash and 4x4` |
 | F1 and F4 MoE layouts | `moe_block/test_moe_block_models.py::test_head_plan_weight_traffic` | `mistral_5_flash and 4x4` |
 | Grouped and chunk-aligned MoE heads, including compact replay | `moe_block/test_moe_block_models.py::test_moe_block_packed_prefix` | `mistral_5_flash and 4x4` |
-| F1/F4 switching and shared expert lanes | `moe_block/test_moe_block_models.py::test_moe_block_chunk_switch` | `mistral_5_flash and 4x4` |
+| F1/F4 switching, per-lane router IDs and weights, and shared expert inputs | `moe_block/test_moe_block_models.py::test_moe_block_chunk_switch` | `mistral_5_flash and 4x4` |
 
-For recorded layers, run `test_prefill_block_chunked.py::test_layer_vs_trace` with
-`-k "mistral_5_flash and family"` for four representative layers on the selected stage.
-The same suite accepts `mixed-width`, `prefix-F1`, `prefix-F4` or `resident` for longer checks.
-Set `M5_RANK`, `M5_CHECKPOINT` and `M5_GOLDEN` for the selected stage and its recording.
-The Mistral Large 4 cases use the same stream checks with their own per-family limits.
+Use `test_prefill_block_chunked.py::test_layer_vs_trace` with a 7,680-token
+recording in `PREFILL_TRACE_DIR`. Select `-k "mistral_5_flash and stage0 and family"`
+on the top half or `stage1` on the bottom. Each selection covers four representative
+layers. The shared driver feeds three chunks through each layer, one at a time in F1
+and in a single partial pack in F4. It checks the three streams and state after
+each live write. At F4 the same weights also run serially on a second slot.
+Every stream and state field must match F1 at PCC ≥ 0.99 and NRMSE ≤ 0.01,
+in addition to passing the checkpoint limits. Drop `family` for all layers
+or add a layer ID to narrow the run.
+Mistral Large 4 uses this driver with its own per-layer limits at F1.
+Select `mistral_5_flash/test_layer.py::test_embedding_and_readout` for the embedding,
+sampled vocabulary logits and last tile.
 
-For a weight-free allocation check, run `test_kv_cache_table.py::test_two_stage_cache_footprint`
-on a 4×4 stage. It uses each stage's manifest, checks ML4 and Flash with their real slot
-counts, and compares per-bank DRAM usage against the expected slab sizes. The rotated
-sparse MLA migration case also checks the last local DSA layer through the producer's live table.
-It gates each live cache field, index recall, the output effect of selection, and attention
-with matched IDs. The ordinary rotated case gates the combined output against independent CPU IDs.
-At L48 on the seeded 641-token continuation the combined NRMSE was 0.1045, including
-0.0826 from selection and 0.0649 with matched IDs. These errors do not add linearly.
+Use `test_kv_cache_table.py::test_two_stage_cache_footprint` for a weight-free
+check of ML4 and Flash at their configured slot counts. It compares per-bank DRAM
+with the expected slab sizes. Sparse MLA rotated and accuracy cases compare the
+output, main cache and index cache with an independent reference. The shared hybrid
+table test reads all four published caches through the producer on each half. A
+separate host check calculates the expected physical address of each Flash record.
 
 For GDP state changes use `test_kv_cache_table.py::test_hybrid_kv_cache_table -k mistral_5_flash` and the shared KDA `kda/layer/test_dynamic_trace.py::test_multi_update_relay_trace`. The Flash relay case compares
 the projection and exported state with the serial reference before replaying
 the same inputs on the production L1 placement. For the isolated scan run
 `tests/ttnn/integration_tests/kda/test_prepare_chunk_recurrence.py -k multi_update`.
 
-For a quick checkpoint-free check, run `mistral_5_flash/layers/test_layer.py::test_interleaved_split_stage`.
+For a quick checkpoint-free check, run `mistral_5_flash/test_layer.py::test_interleaved_split_stage`.
 It compares serial users on two dense GDP layers with interleaved users across a three-plane boundary.
 For exact replay, run `test_prefill_chunk_traced_vs_eager.py::test_traced_matches_eager -k mistral_5_flash`.
 F1 covers slot reuse. F4 mixes a new user with three lanes that span the dispatch switch.
 Select `F1-interleaved` for the first one-token continuation after five full traces.
-Select `F1-dispatch` to reuse a 1M-token history for both transports, the rotated
-boundary, short tails and slot recycling. The plain `F1` and `F4` cases use four layers.
+Use `test_sparse_mla_dispatch_layers_chunked -k 1M-partial` for the partial last
+chunk at 1,048,576 tokens. It also compares dispatch with gather and repeats
+the dispatch with 64 KiB of additional worker L1 occupied. Both the result and
+the number of cached programs must stay unchanged.
+The plain `F1` and `F4` cases use four layers.
 For the rank-zero packed tail, point `M5_REAL_REPLAY` at a recording of four or
 more full chunks and select `F4-tail`. Both the full fallback and the shorter replay
 must match all 59 output and state digests of a full-loop control with the same MoE grouping.
@@ -93,26 +112,26 @@ input tensors, routing, conversion code and CPU math settings. Device outputs
 and timings are always measured again.
 
 ```bash
-export M5_GOLDEN="$work/golden" M5_BLOCK_INPUTS="$work/blocks-in"
-python -m "$mod.reference.mistral_5_flash.golden" "$M5_CHECKPOINT" "$M5_GOLDEN" \
+export PREFILL_TRACE_DIR="$work/golden" M5_BLOCK_INPUTS="$work/blocks-in"
+python -m "$mod.reference.mistral_5_flash.golden" "$PREFILL_HF_MODEL" "$PREFILL_TRACE_DIR" \
     --token-file "$token_file" --chunk-size 2560 --layer-records-only \
     --block-inputs "$M5_BLOCK_INPUTS" --block-layers 0 2 3 5 41
 moe="$pkg/tests/moe_block/test_moe_block_models.py"
-M5_RANK=0 bash "$launcher" --half top -- \
+bash "$launcher" --half top -- \
     "$pkg/tests/pcc/test_ffn.py::test_ffn_checkpoint_perf" \
     "$pkg/tests/kda/perf/test_layer_perf.py::test_checkpoint_layer_perf" \
-    "$pkg/tests/sparse_mla/test_sparse_mla_perf.py::test_sparse_mla_checkpoint_perf" \
-    "$moe::test_moe_block_checkpoint_perf" -k "not moe41" -s
-M5_RANK=1 bash "$launcher" --half bottom -- "$moe::test_moe_block_checkpoint_perf" -k moe41 -s
+    "$pkg/tests/sparse_mla/test_sparse_mla_perf.py::test_sparse_mla_checkpoint_perf" -k stage0 -s
+bash "$launcher" --half top -- "$moe::test_moe_block_perf" \
+    -k "mistral_5_flash and checkpoint and L5 and not packed" -s
 ```
 
 For an existing compact trace missing inputs, recover the standalone extractor with
 `git show f6b18ad7988:models/demos/deepseek_v3_d_p/tests/mistral_5_flash/block_inputs.py > "$work/block_inputs.py"`.
 Run `python "$work/block_inputs.py" --help` to choose the layer, chunk and optional offline BFP4_B report.
 
-For the full block sweep, select all four test nodes on each half, set `M5_SWEEP_BLOCKS=1`
-and omit the layer filter. Each rank collects 46 blocks and checks 84 start positions.
-Use `M5_MOE_START` and `M5_MOE_CHUNKS` for consecutive complete MoE inputs.
+Set `M5_SWEEP_BLOCKS=1` to enumerate every layer for each isolated test.
+For FFN, KDA and DSA select `stage0` or `stage1`. For MoE select `checkpoint`
+and filter on the layer IDs. Make sure recordings cover those layers.
 
 For a single-chip expert change, test both weight layouts and the isolated activation.
 
@@ -122,19 +141,16 @@ TT_VISIBLE_DEVICES=0 python -m pytest -q \
     tests/ttnn/unit_tests/operations/experimental/moe_block/flat_routed_expert/test_flat_routed_expert.py
 ```
 
-Use `-rs` to see why a checkpoint or replay case skipped. Set `M5_CHECKPOINT` and select
+Use `-rs` to see why a checkpoint or replay case skipped. Set `PREFILL_HF_MODEL` and select
 the shared `moe_block/test_moe_block_models.py::test_moe_block_accuracy` case with
-`-k "mistral_5_flash and checkpoint"`. The branch checks and handoff replay reuse
-the same layer 5 weights and the first eight rows from `M5_BLOCK_INPUTS`.
-Without them, the fixture uses saved replay inputs or runs the small reference prompt.
-When a saved input lacks the projected BFP4_B result, repeated layer measurements
-can reuse its CPU control under `PREFILL_TTNN_CACHE`. The cache key covers the
-checkpoint, layer, routing, inputs, conversion code and CPU math settings. Device
-measurements always run again.
+`-k "mistral_5_flash and checkpoint"`. It checks routing and individual expert
+contributions on the first eight live rows of layer 5. The input comes from
+`M5_BLOCK_INPUTS`, then `PREFILL_TRACE_DIR`, with a short CPU reference prompt
+as the fallback. Use the same input directory and cache when comparing revisions.
 
 Use the [FFN](../../tests/pcc/test_ffn.py) seven-sample device median, the 15-replay trace median for
 [KDA](../../tests/kda/perf/test_layer_perf.py) and [DSA](../../tests/sparse_mla/test_sparse_mla_perf.py),
-and both trace and [per-program limits for MoE](../../tests/mistral_5_flash/moe_reference.py). The F1 MoE ceiling applies to any complete 2,560-token chunk.
+and both trace and [per-program limits for MoE](../../tests/prefill_cases/mistral_5_flash.py). The F1 MoE ceiling applies to any complete 2,560-token chunk.
 Route imbalance can change how many rows the slowest chip processes. Compare against
 both original and stored weights. The [converter](../moe_block/routed_weights.py) uses only
 checkpoint weights and the standard transposed BFP4_B packing groups of 16 outputs.
@@ -142,21 +158,20 @@ The stored-weight result isolates kernel error. Only the checkpoint result quali
 model accuracy. The long-context cases in `test_sparse_mla_checkpoint_perf` use synthetic prefixes.
 
 ### MoE on both stages
-
-Use the same `PREFILL_TTNN_CACHE` for F1 and F4. Set `M5_BLOCK_INPUTS` and
-`M5_GOLDEN` for the first three chunks. Set `M5_MOE_EXTRA_REPLAYS` to a JSON array
-with one object containing `inputs`, `golden` and `start` (53760) for a second prompt.
-Select one routed layer per half to check only those two layers and their eight
-recorded inputs. Omit `M5_MOE_PAIR` for all 18 layers on each half.
+The shared `test_moe_block_perf` path checks both the real recording and the stored
+weights. F1 uses the first 2,560-token chunk. F4 adds the next two chunks of that
+request and the chunk at offset 53,760 from a second prompt. Use `M5_BLOCK_INPUTS`
+and `PREFILL_TRACE_DIR` for the first prompt. Set `M5_LONG_BLOCK_INPUTS` and
+`M5_REAL_REPLAY` to the block inputs and golden trace of the independent prompt.
+Each input must match its manifest. The default cases use layers 5 and 41. Use the
+same `PREFILL_TTNN_CACHE` for both widths.
 
 ```bash
-inputs=M5_CHECKPOINT,M5_GOLDEN,M5_BLOCK_INPUTS,M5_MOE_EXTRA_REPLAYS,M5_MOE_PAIR,PREFILL_TTNN_CACHE
-manifest="$pkg/tt/runners/manifests/mistral_5_flash_4x4.json"
-M5_MOE_PAIR=5,41 bash "$launcher" --both "$manifest" --env "$inputs" -- \
-    python -m pytest "$pkg/tests/moe_block/test_moe_block_models.py::test_serving_moe" -s
+bash "$launcher" --half top -- "$moe::test_moe_block_perf" \
+    -k "mistral_5_flash and checkpoint and L5" -s
+bash "$launcher" --half bottom -- "$moe::test_moe_block_perf" \
+    -k "mistral_5_flash and checkpoint and L41" -s
 ```
-
-Use `mistral_5_flash_4x4_packed.json` to pack the same four inputs into one F4 call per layer.
 
 On a cold network filesystem, you can read just the selected layers into the
 OS page cache before opening the Galaxy. This optional step reuses existing
@@ -258,7 +273,7 @@ capture in `M5_DSA_TRACE` across all 12 layers. Keep token IDs and activations p
 
 ## Roofline and capacity
 
-Each stage owns six DSA and 20 GDP layers. A pair of 1M slots costs 80.51 MiB
+Each stage owns six DSA and 20 GDP layers. Two 1M slots cost 80.51 MiB
 per bank including padding. F4 adds 39.99 MiB once for token scratch. The
 [per-bank calculation](kv_layout.py) rounds each state type to whole pages.
 
