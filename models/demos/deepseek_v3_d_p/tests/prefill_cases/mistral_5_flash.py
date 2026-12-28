@@ -194,7 +194,7 @@ def worker_probe(monkeypatch, field, extents):
             page[704] = 0x7F  # Stale NaN just after the last live V row must not count.
         return [page] + [bytes(len(page))] * (len(positions) - 1)
 
-    monkeypatch.setattr(prefill_producer, "_read_chunks", read)
+    monkeypatch.setattr(prefill_producer, "read_chunks", read)
 
     expected = []
     for slot, length in sorted(extents.items()):
@@ -230,18 +230,18 @@ def _stage_table(mesh, stage, state, cfg, path=None):
 
 def flash_stage_reader(mesh, stage, state, cfg):
     """Decode local live pages through the actual producer UMD path."""
-    from models.demos.common.prefill.runners.migration import _build_device_map
-    from models.demos.common.prefill.runners.prefill_producer import _read_chunks
+    from models.demos.common.prefill.runners.migration import local_device_map
+    from models.demos.common.prefill.runners.prefill_producer import read_chunks
     from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.validation import decode_layer
 
     table = _stage_table(mesh, stage, state, cfg)
-    ids = {(m, c): u for m, c, u in _build_device_map(mesh, tuple(mesh.shape))}
+    ids = local_device_map(mesh)
 
     def read(layer, slot, length, *, start=0):
         ttnn.synchronize_device(mesh)
 
         def pages(cid, positions):
-            return _read_chunks(table, ids, cid, layer, slot, positions)
+            return read_chunks(table, ids, cid, layer, slot, positions)
 
         return decode_layer(layer, length - start, stage.layout.geo, pages, start=start)
 

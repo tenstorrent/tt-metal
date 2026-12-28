@@ -212,8 +212,8 @@ def check_worker_output(rank, state, mesh_device, slot_extents):
     from functools import partial
 
     import ttnn
-    from models.demos.common.prefill.runners.migration import _build_device_map, migration_table_path
-    from models.demos.common.prefill.runners.prefill_producer import _read_chunks
+    from models.demos.common.prefill.runners.migration import local_device_map, migration_table_path
+    from models.demos.common.prefill.runners.prefill_producer import read_chunks
     from models.demos.deepseek_v3_d_p.tt.runners.output_check import report_output_finite
 
     t0 = time.perf_counter()
@@ -223,9 +223,9 @@ def check_worker_output(rank, state, mesh_device, slot_extents):
         raise ValueError("Expected the four Flash cache configurations")
     if any(table.config(i).num_slots != state.kda_states.num_slots for i in range(len(CONFIGS))):
         raise ValueError("Flash table and user slot counts differ")
-    ids = {(m, c): u for m, c, u in _build_device_map(mesh_device, tuple(mesh_device.shape))}
+    ids = local_device_map(mesh_device)
     validation_layers(ids, rank, 2)
-    read = partial(_read_chunks, table, ids)
+    read = partial(read_chunks, table, ids)
     counts = count_worker_output(state, slot_extents, read)
     for name, (bad, total) in counts.items():
         print(f"[pp rank {rank}] Flash output {name} nonfinite_rows={bad} rows={total}", flush=True)
