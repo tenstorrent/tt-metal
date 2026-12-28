@@ -1,9 +1,12 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""GLM-5.4 media module (multimodal/media.py): preprocessing against HF's processor and the stored value on host;
-encode against the 6144 tower on one chip."""
+"""GLM-5.4 media module (multimodal/media.py): preprocessing against HF's processor, the stored value and the tower
+load builds on host; encode against the 6144 tower on one chip, on synthetic weights and, with $GLM54_HF_MODEL, on
+GLM-5.4's checkpoint."""
 
+import json
+import os
 import pickle
 import subprocess
 import sys
@@ -20,6 +23,7 @@ from models.demos.glm53_flash.multimodal.media import MAX_PATCHES, GLM54Media, _
 from models.demos.glm53_flash.tt.mm_inputs import IMAGE_TOKEN_ID, MERGE_TOKENS
 
 HF_CONFIG = {"hidden_size": 6144}
+GLM54_ENV = "GLM54_HF_MODEL"  # GLM-5.4's checkpoint directory
 
 
 def _image(height, width, mode="RGB"):
@@ -41,6 +45,11 @@ def test_prepare_matches_hf(size, mode):
     assert torch.equal(pixel_values, want["pixel_values"]) and torch.equal(grid, want["image_grid_thw"])
     assert item.n_patches <= MAX_PATCHES
     assert media.expansion(item) == [(IMAGE_TOKEN_ID, int(grid.prod()) // 4)]
+
+
+def test_refuses_another_hidden_size(expect_error):
+    with expect_error(ValueError, "hidden_size is 4096"):
+        GLM54Media({"hidden_size": 4096})
 
 
 def test_prepare_imports_no_ttnn():
@@ -74,19 +83,63 @@ def test_a_failed_load_frees_the_tower(monkeypatch, expect_error):
     monkeypatch.setattr(multimodal, "release_vision_tower", released.append)
     media = GLM54Media(HF_CONFIG)
     with expect_error(RuntimeError, "warm-up"):
-        media.load(object(), None, "image", {})
+        media.load(object(), None, "image", {"synthetic_weights": True})
     assert released == ["tower"] and media._tower is None
 
 
+def test_load_builds_the_tower_from_the_checkpoint(monkeypatch, tmp_path, expect_error):
+    """The checkpoint's config.json gives the tower's config, GLM-5.4's with no swiglu_limit (no clamp), and its
+    model.visual.* weights the tower's. A weights_path that is no directory, a config without vision_config, a tower of
+    another width (GLM-5.3-Flash's 4096) and another image token are refused."""
+    from models.demos.glm53_flash.tt import multimodal, vision
+
+    v = dict(depth=24, hidden_size=1024, num_heads=16, intermediate_size=4096, out_hidden_size=6144)
+    v |= dict(projection_intermediate_size=10240, patch_size=14, temporal_patch_size=2, in_channels=3)
+    v |= dict(spatial_merge_size=2, rms_norm_eps=1e-5)
+    ids = dict(image_token_id=IMAGE_TOKEN_ID, image_start_token_id=154830, image_end_token_id=154831)
+    (tmp_path / "config.json").write_text(json.dumps({"vision_config": v, **ids}))
+    built = []
+    monkeypatch.setattr(vision, "load_vision_weights", lambda snapshot: {"from": snapshot})
+    monkeypatch.setattr(
+        vision, "TtVisionTower", lambda mesh_device, cfg, weights: built.append((cfg, weights)) or "tower"
+    )
+    monkeypatch.setattr(multimodal, "_tower_call", Mock())
+    media = GLM54Media(HF_CONFIG)
+    with expect_error(ValueError, "checkpoint directory"):
+        media.load(object(), str(tmp_path / "missing"), "image", {})
+    media.load(object(), str(tmp_path), "image", {})
+    ((cfg, weights),) = built
+    assert (cfg.out_hidden_size, cfg.swiglu_limit, weights) == (6144, None, {"from": str(tmp_path)})
+    assert media._tower == "tower"
+
+    for config, match in (
+        (ids, "not a GLM-5.4 config"),
+        ({"vision_config": v | {"out_hidden_size": 4096}, **ids}, "4096"),
+        ({"vision_config": v, **ids, "image_token_id": IMAGE_TOKEN_ID + 1}, f"image token {IMAGE_TOKEN_ID + 1}"),
+    ):
+        (tmp_path / "config.json").write_text(json.dumps(config))
+        with expect_error(ValueError, match):
+            GLM54Media(HF_CONFIG).load(object(), str(tmp_path), "image", {})
+
+
 @pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
-def test_encode_matches_the_tower(mesh_device):
+@pytest.mark.parametrize("weights", ["synthetic", "glm54"])
+def test_encode_matches_the_tower(mesh_device, weights):
     """encode's stored rows are the 6144 tower's output on the item's pixel_values, bit for bit, and encode compiles
     no program that load did not."""
     from models.demos.glm53_flash.tt.multimodal import _tower_call, release_vision_tower, vision_pad_patches
-    from models.demos.glm53_flash.tt.vision import GLM53VisionConfig, TtVisionTower, synthetic_vision_weights
+    from models.demos.glm53_flash.tt.vision import (
+        GLM53VisionConfig,
+        TtVisionTower,
+        load_vision_weights,
+        synthetic_vision_weights,
+    )
 
+    snapshot = os.environ.get(GLM54_ENV) if weights == "glm54" else None
+    if weights == "glm54" and not snapshot:
+        pytest.skip(f"GLM-5.4's checkpoint: set ${GLM54_ENV}")
     media = GLM54Media(HF_CONFIG)
-    media.load(mesh_device, None, "image", {})
+    media.load(mesh_device, snapshot, "image", {"synthetic_weights": not snapshot})
     programs = mesh_device.num_program_cache_entries()
     item = media.prepare_image(_image(1080, 1920))  # scaled to the cap
     buf = memoryview(bytearray(media.stored_nbytes(item)))
@@ -95,8 +148,12 @@ def test_encode_matches_the_tower(mesh_device):
     media.close()
     assert encoded == programs, "encode compiled a program that load did not"
 
-    cfg = GLM53VisionConfig(out_hidden_size=6144)
-    tower = TtVisionTower(mesh_device, cfg, synthetic_vision_weights(cfg, seed=0))
+    if snapshot:
+        cfg = GLM53VisionConfig.from_snapshot(snapshot)
+        tower = TtVisionTower(mesh_device, cfg, load_vision_weights(snapshot))
+    else:
+        cfg = GLM53VisionConfig(out_hidden_size=6144, swiglu_limit=None)
+        tower = TtVisionTower(mesh_device, cfg, synthetic_vision_weights(cfg, seed=0))
     (want,) = _tower_call(tower, *media.pixel_values(item), pad_to=vision_pad_patches(item.n_patches))
     release_vision_tower(tower)
     want = want.to(torch.bfloat16).view(torch.int16).numpy().view(np.uint16)
