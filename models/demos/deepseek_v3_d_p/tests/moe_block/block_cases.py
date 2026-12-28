@@ -150,6 +150,20 @@ def _bf16_gate(E, hidden, g):
     }
 
 
+def _sum_experts(ids, w, routed, width, run):
+    """[S, width]: every token's picks' outputs, weighted and summed. ids, w: the picks' experts and weights [S, k];
+    run(expert, tok): the expert's output on token rows tok. Experts that are one object (one chip's repeated on every
+    chip) run once, over all their tokens: 12 runs and not one for each of 384 experts on MiniMax-M4."""
+    first = {}
+    distinct = torch.tensor([first.setdefault(id(r), e) for e, r in enumerate(routed)])
+    ids = distinct[ids]
+    acc = torch.zeros(ids.shape[0], width)
+    for e in torch.unique(ids).tolist():
+        tok, kk = (ids == e).nonzero(as_tuple=True)
+        acc.index_add_(0, tok, run(routed[e], tok) * w[tok, kk].unsqueeze(1))
+    return acc
+
+
 def _glm_weights(chips):
     K = GLM53Config
     g = torch.Generator().manual_seed(3)
@@ -219,12 +233,12 @@ def _k3_reference(x, sd):
     w = scores.gather(-1, ids)
     w = w / w.sum(-1, keepdim=True) * K.ROUTE_SCALE
     h = x @ latent["down_proj"].float().T
-    acc = torch.zeros(x.shape[0], h.shape[1])
-    for e in torch.unique(ids).tolist():
-        tok, kk = (ids == e).nonzero(as_tuple=True)
-        r = routed[e]
+
+    def expert(r, tok):
         a = situ(h[tok] @ r["gate_proj"].float().T, h[tok] @ r["up_proj"].float().T)
-        acc.index_add_(0, tok, (a @ r["down_proj"].float().T) * w[tok, kk].unsqueeze(1))
+        return a @ r["down_proj"].float().T
+
+    acc = _sum_experts(ids, w, routed, h.shape[1], expert)
     acc = acc * torch.rsqrt(acc.pow(2).mean(-1, keepdim=True) + K.RMS_NORM_EPS) * latent["norm"].float()
     y = acc @ latent["up_proj"].float().T
     return y + situ(x @ shared["gate_proj"].float().T, x @ shared["up_proj"].float().T) @ shared["down_proj"].float().T
@@ -325,11 +339,7 @@ def _m4_reference(x, sd):
     def glu(p, v):
         return torch.nn.functional.silu(v @ p["gate_proj"].float().T) * (v @ p["up_proj"].float().T)
 
-    acc = torch.zeros_like(x)
-    for e in torch.unique(ids).tolist():
-        tok, kk = (ids == e).nonzero(as_tuple=True)
-        r = routed[e]
-        acc.index_add_(0, tok, (glu(r, x[tok]) @ r["down_proj"].float().T) * w[tok, kk].unsqueeze(1))
+    acc = _sum_experts(ids, w, routed, x.shape[1], lambda r, tok: glu(r, x[tok]) @ r["down_proj"].float().T)
     return acc + glu(shared, x) @ shared["down_proj"].float().T
 
 
@@ -401,11 +411,7 @@ def _ml4_reference(x, sd):
             "down_proj"
         ].float().T
 
-    acc = torch.zeros_like(x)
-    for e in torch.unique(ids).tolist():
-        tok, kk = (ids == e).nonzero(as_tuple=True)
-        acc.index_add_(0, tok, mlp(routed[e], x[tok]) * w[tok, kk, None])
-    return acc + mlp(shared, x)
+    return _sum_experts(ids, w, routed, x.shape[1], lambda r, tok: mlp(r, x[tok])) + mlp(shared, x)
 
 
 # The last seeded state dict built, by (weights function, chips): the cases of one process share it, and so do models with
