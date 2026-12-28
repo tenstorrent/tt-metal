@@ -181,14 +181,24 @@ def test_clear_and_rerecord(device, builder, command_lists, expect_error):
 @skip_for_slow_dispatch()
 def test_legacy_op_is_rejected(device, builder, command_lists, expect_error):
     device_input = allocate_input(device)
-    expert_indices = ttnn.allocate_tensor_on_device(ttnn.Shape([128, 4]), ttnn.uint16, ttnn.TILE_LAYOUT, device)
-    expert_mask = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 128]), ttnn.int32, ttnn.ROW_MAJOR_LAYOUT, device)
+    device_output = allocate_input(device)
+    # generic_op runs a ProgramDescriptor, the legacy program path no ported op uses (as in the LegacyOpIsRejected
+    # gtest). Command lists are Metal 2.0 only.
+    core = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))])
+    program = ttnn.ProgramDescriptor(
+        kernels=[
+            ttnn.KernelDescriptor(
+                kernel_source="void kernel_main() {}",
+                source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
+                core_ranges=core,
+                config=ttnn.ReaderConfigDescriptor(),
+            )
+        ]
+    )
     with builder:
         relu = ttnn.relu(device_input)
-        # masked_bincount stays a legacy (ProgramDescriptor) op on Wormhole and Blackhole: only its Quasar copy is
-        # Metal 2.0, so it won't be ported from under this test. Command lists are Metal 2.0 only.
         with expect_error(RuntimeError, "Command lists only support Metal 2.0 programs") as exc_info:
-            ttnn.experimental.deepseek_prefill.masked_bincount(expert_indices, expert_mask, 128, 4)
+            ttnn.generic_op([relu, device_output], program)
         assert "cannot be recorded into a command list" in str(exc_info.value)
         assert builder.is_recording
 
