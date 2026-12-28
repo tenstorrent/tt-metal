@@ -492,8 +492,17 @@ class WanAttentionBlock(Module):
         if self._masked_linears_source is not self.to_qkv.weight.data:
             self._load_masked_linears()
         padding = self._padding_indicator(h, w, logical_h, logical_w)
-        frames = [self._attend_frame(_frames(x_BTHWC, t, t + 1, runtime_shape=True), padding) for t in range(T)]
-        return _concat_frames(frames, runtime_shape=True)
+        if T == 1:
+            return self._attend_frame(x_BTHWC, padding)
+        # The frames are split and joined in row-major layout: there slice and concat key only on the row
+        # width, while their TILE programs for a frame of [B, T, H, W, C] key on H.
+        x_rm = _to_layout(x_BTHWC, ttnn.ROW_MAJOR_LAYOUT, runtime_shape=True)
+        frames = []
+        for t in range(T):
+            frame = _to_layout(_frames(x_rm, t, t + 1, runtime_shape=True), ttnn.TILE_LAYOUT, runtime_shape=True)
+            frame = self._attend_frame(frame, padding)
+            frames.append(_to_layout(frame, ttnn.ROW_MAJOR_LAYOUT, runtime_shape=True))
+        return _to_layout(_concat_frames(frames, runtime_shape=True), ttnn.TILE_LAYOUT, runtime_shape=True)
 
     def _attend_frame(self, x_BTHWC: ttnn.Tensor, padding: ttnn.Tensor) -> ttnn.Tensor:
         """The attention of `_forward_runtime_shape` for one frame [1, 1, h, w, C]."""
