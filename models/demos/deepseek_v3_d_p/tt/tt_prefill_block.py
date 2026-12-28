@@ -156,7 +156,7 @@ class TtPrefillBlock(LightweightModule):
             ssmax=ssmax,
             owns_kv=owns_kv,
             kv_a_proj_dtype=kv_a_proj_dtype,
-            has_indexer=has_indexer and (not kv_only or key_fold is not None),
+            has_indexer=has_indexer and not kv_only,
             key_fold=key_fold,
         ):
             return False
