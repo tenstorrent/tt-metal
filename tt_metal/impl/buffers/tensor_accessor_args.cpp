@@ -6,9 +6,12 @@
 
 #include <limits>
 
+#include <hostdevcommon/memory_type.hpp>
 #include <tt-metalium/mesh/legacy/device.hpp>
 #include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
 #include <tt-metalium/vocabulary/node_coord.hpp>
+
+#include "hostdev/tensor_accessor_memory_type.hpp"
 
 namespace tt::tt_metal {
 
@@ -162,7 +165,7 @@ TensorAccessorArgs::TensorAccessorArgs(
 
 TensorAccessorArgs TensorAccessorArgs::create_dram_interleaved() {
     TensorAccessorArgs args;
-    args.args_config_ = tensor_accessor::ArgConfig::IsDram;
+    args.args_config_ = tensor_accessor::set_memory_type(args.args_config_, MemoryType::Dram);
     return args;
 }
 
@@ -190,7 +193,8 @@ void TensorAccessorArgs::update_args_config() {
         // An interleaved buffer can take only its page size at runtime.
         args_config_ = args_config_ & tensor_accessor::ArgConfig::RuntimePageSize;
     }
-    args_config_.set(tensor_accessor::ArgConfig::IsDram, buffer_->is_dram());
+    const auto memory_type = buffer_->is_dram() ? MemoryType::Dram : MemoryType::Sram;
+    args_config_ = tensor_accessor::set_memory_type(args_config_, memory_type);
 
     if (args_config_.test(tensor_accessor::ArgConfig::RuntimeRank)) {
         TT_FATAL(

@@ -9,7 +9,9 @@
 #include <utility>
 #include <tuple>
 
+#include <hostdevcommon/memory_type.hpp>
 #include <hostdevcommon/tensor_accessor/arg_config.hpp>
+#include "hostdev/tensor_accessor_memory_type.hpp"
 #include "internal/tensor/const.h"
 #include "api/compile_time_args.h"
 
@@ -23,13 +25,25 @@ struct TensorAccessorArgs {
         static_cast<tensor_accessor::ArgsConfig::Underlying>(get_compile_time_arg_val(CTA_OFFSET)));
 
     static constexpr bool is_sharded = args_config.test(tensor_accessor::ArgConfig::Sharded);
-    static constexpr bool is_dram = args_config.test(tensor_accessor::ArgConfig::IsDram);
+    static constexpr tt::tt_metal::MemoryType memory_type = tensor_accessor::get_memory_type(args_config);
+    static constexpr bool is_dram = memory_type == tt::tt_metal::MemoryType::Dram;
     static constexpr bool rank_is_crta = args_config.test(tensor_accessor::ArgConfig::RuntimeRank);
     static constexpr bool num_banks_is_crta = args_config.test(tensor_accessor::ArgConfig::RuntimeNumBanks);
     static constexpr bool tensor_shape_is_crta = args_config.test(tensor_accessor::ArgConfig::RuntimeTensorShape);
     static constexpr bool shard_shape_is_crta = args_config.test(tensor_accessor::ArgConfig::RuntimeShardShape);
     static constexpr bool bank_coords_is_crta = args_config.test(tensor_accessor::ArgConfig::RuntimeBankCoords);
     static constexpr bool page_size_is_crta = args_config.test(tensor_accessor::ArgConfig::RuntimePageSize);
+
+    static constexpr auto known_config_bits = tensor_accessor::ArgConfig::Sharded |
+                                              tensor_accessor::ArgConfig::Runtime |
+                                              tensor_accessor::ArgConfig::MemoryTypeBits;
+    static_assert(
+        (args_config.raw() & ~known_config_bits.raw()) == 0,
+        "Unknown bits in args_config: CTA_OFFSET doesn't point at TensorAccessorArgs, the word was built by hand, or "
+        "the host library is out of date");
+    static_assert(
+        memory_type == tt::tt_metal::MemoryType::Sram || memory_type == tt::tt_metal::MemoryType::Dram,
+        "Unsupported memory type in args_config");
 
     // Impossible to have runtime rank without runtime tensor and shard shapes since then impossible to calculate CTA
     // offsets in compile time

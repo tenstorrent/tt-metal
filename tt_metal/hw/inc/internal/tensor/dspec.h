@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <variant>
+#include <hostdevcommon/memory_type.hpp>
 #include "internal/tensor/helpers.h"
 #include "internal/tensor/array_wrapper.h"
 #include "internal/tensor/binding_id.h"
@@ -45,8 +46,8 @@ template <
     typename TensorShapeWrapper = ArrayDynamicWrapper,
     typename ShardShapeWrapper = ArrayDynamicWrapper,
     typename BankCoordsWrapper = ArrayDynamicWrapper,
+    tt::tt_metal::MemoryType Memory = tt::tt_metal::MemoryType::Sram,
     bool IsInterleaved = false,
-    bool IsDram = false,
     bool IsShardContiguous = false,
     // Op-to-op R/W inference: the accessor's tensor-binding identity (the binding's base-address CRTA
     // byte offset), threaded in by the TensorAccessor deduction guide so it survives to the NoC call site.
@@ -68,7 +69,8 @@ struct DistributionSpec {
     static constexpr bool shapes_static = has_static_rank && tensor_shape_static && shard_shape_static;
     static constexpr bool is_static = shapes_static && bank_coords_static;
     static constexpr bool is_interleaved = IsInterleaved;
-    static constexpr bool is_dram = IsDram;
+    static constexpr tt::tt_metal::MemoryType memory_type = Memory;
+    static constexpr bool is_dram = memory_type == tt::tt_metal::MemoryType::Dram;
     // Shard-contiguous shard->bank placement (ShardDistributionStrategy::CONTIGUOUS_1D) vs. round-robin.
     static constexpr bool is_shard_contiguous = IsShardContiguous;
 
@@ -526,7 +528,7 @@ private:
     static constexpr size_t shard_volume_ct = precompute_volume_ct(ShardShapeWrapper::elements);
 };
 
-template <bool IsDram>
+template <tt::tt_metal::MemoryType Memory>
 auto make_interleaved_dspec() {
     return DistributionSpec<
         /*RankCT=*/0,
@@ -534,13 +536,19 @@ auto make_interleaved_dspec() {
         /*TensorShapeWrapper=*/ArrayStaticWrapper<uint32_t>,
         /*ShardShapeWrapper=*/ArrayStaticWrapper<uint32_t>,
         /*BankCoordsWrapper=*/ArrayStaticWrapper<uint16_t>,
-        /*IsInterleaved=*/true,
-        IsDram>(
+        Memory,
+        /*IsInterleaved=*/true>(
         /* rank_rt */ 0,
         /* num_banks_rt */ 0,
         /* tensor_shape_ptr */ nullptr,
         /* shard_shape_ptr */ nullptr,
         /* bank_coords_ptr */ nullptr);
+}
+
+/// Legacy: use make_interleaved_dspec<MemoryType>() in new code. A bool can only select SRAM or DRAM.
+template <bool IsDram>
+auto make_interleaved_dspec() {
+    return make_interleaved_dspec<IsDram ? tt::tt_metal::MemoryType::Dram : tt::tt_metal::MemoryType::Sram>();
 }
 
 }  // namespace tensor_accessor

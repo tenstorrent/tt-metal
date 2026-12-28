@@ -38,7 +38,7 @@ using test_helpers::ProgramSpecTestGen1;
 
 TEST_F(ProgramSpecTestGen1, CPU_DifferentTensorSpecProducesDifferentKernelHash) {
     // Same kernel source, same accessor name. The two TensorParameters differ only in BufferType
-    // (DRAM vs L1), which flips the is_dram bit in the binding's args_config CTA word.
+    // (DRAM vs L1), which changes the memory type in the binding's args_config CTA word.
     auto make_spec = [](tt::tt_metal::BufferType buffer_type) {
         ProgramSpec spec = MakeMinimalGen1ValidProgramSpec();
         spec.tensor_parameters = {MakeMinimalTensorParameter("input_tensor", buffer_type)};

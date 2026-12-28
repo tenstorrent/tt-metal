@@ -18,10 +18,12 @@
 #include <tt-metalium/memory/buffer/buffer_distribution_spec.hpp>
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
 #include <tt-metalium/experimental/per_core_allocation/memory_config.hpp>
+#include <hostdevcommon/memory_type.hpp>
 #include <hostdevcommon/tensor_accessor/arg_config.hpp>
 #include <tt_stl/assert.hpp>
 #include <tt_stl/fmt.hpp>
 
+#include "hostdev/tensor_accessor_memory_type.hpp"
 #include "impl/metal2_host_api/llk_metadata.hpp"
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/vocabulary/node_coord.hpp>
@@ -42,7 +44,7 @@ namespace {
 // count for any runtime-resolved fields.
 //
 // CTA layout produced:
-//  - word 0 is the args_config raw byte
+//  - word 0 is the raw args_config
 //  - word 1 is aligned_page_size
 // For sharded tensors only:
 //  - word 2 is rank
@@ -101,9 +103,8 @@ ResolvedTensorParameter ResolveTensorParameterStaticCTAs(
     if (is_sharded) {
         args_config.set(tensor_accessor::ArgConfig::Sharded);
     }
-    if (is_dram) {
-        args_config.set(tensor_accessor::ArgConfig::IsDram);
-    }
+    const auto memory_type = is_dram ? MemoryType::Dram : MemoryType::Sram;
+    args_config = tensor_accessor::set_memory_type(args_config, memory_type);
     if (dyn_shape) {
         args_config.set(tensor_accessor::ArgConfig::RuntimeTensorShape);
     }

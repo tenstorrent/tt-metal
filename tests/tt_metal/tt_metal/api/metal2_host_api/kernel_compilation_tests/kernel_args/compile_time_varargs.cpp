@@ -13,7 +13,9 @@
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
+#include <hostdevcommon/memory_type.hpp>
 #include <hostdevcommon/tensor_accessor/arg_config.hpp>
+#include "hostdev/tensor_accessor_memory_type.hpp"
 
 #include "impl/kernels/kernel.hpp"
 #include "impl/program/program_impl.hpp"
@@ -226,7 +228,7 @@ void kernel_main() {
         ::testing::ElementsAreArray(cta_varargs));
     const auto args_config =
         tensor_accessor::ArgsConfig(static_cast<tensor_accessor::ArgsConfig::Underlying>(compile_args[n]));
-    EXPECT_TRUE(args_config.test(tensor_accessor::ArgConfig::IsDram))
+    EXPECT_EQ(tensor_accessor::get_memory_type(args_config), MemoryType::Dram)
         << "positional compile_args[N] must be the tensor args_config after the CTA-vararg prefix";
 
     EXPECT_NO_THROW(program.impl().compile(mesh_device_.get()));

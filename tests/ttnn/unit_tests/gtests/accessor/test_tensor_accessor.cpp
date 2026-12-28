@@ -70,6 +70,9 @@ namespace noc_address_backend {
 }  // namespace noc_address_backend
 #endif
 
+#include <hostdevcommon/memory_type.hpp>
+#include <hostdevcommon/tensor_accessor/arg_config.hpp>
+#include "hostdev/tensor_accessor_memory_type.hpp"
 #include "api/tensor/tensor_accessor.h"
 
 #undef get_compile_time_arg_val
@@ -432,8 +435,8 @@ TEST(TensorAccessorTests, NumContiguousPagesStopsAtShardEdge) {
         ArrayWrapperU32<4, 4>,
         ArrayWrapperU32<1, 4>,
         ArrayWrapperU16<0, 1>,
+        /*Memory=*/tt::tt_metal::MemoryType::Sram,
         /*IsInterleaved=*/false,
-        /*IsDram=*/false,
         /*IsShardContiguous=*/true>;
     auto accessor = TensorAccessor<dspec_t>(4096, 64);
 
@@ -759,6 +762,21 @@ std::vector<uint32_t> shard_ids_for_thread(const AccessorT& accessor, uint32_t t
     return shards;
 }
 
+TEST(TensorAccessorTests, ArgsConfigMemoryType) {
+    using tensor_accessor::ArgConfig;
+    using tensor_accessor::ArgsConfig;
+    using tt::tt_metal::MemoryType;
+
+    EXPECT_EQ(tensor_accessor::get_memory_type(ArgConfig::None), MemoryType::Sram);
+
+    // Setting the memory type replaces the previous one and keeps the flags.
+    const ArgsConfig flags = ArgConfig::Sharded | ArgConfig::Runtime;
+    const ArgsConfig dram = tensor_accessor::set_memory_type(flags, MemoryType::Dram);
+    EXPECT_EQ(tensor_accessor::get_memory_type(dram), MemoryType::Dram);
+    EXPECT_EQ(dram.raw() & flags.raw(), flags.raw());
+    EXPECT_EQ(tensor_accessor::set_memory_type(dram, MemoryType::Sram).raw(), flags.raw());
+}
+
 // Helpers to create common test accessors
 template <uint32_t N, uint32_t NumBanks>
 auto make_1d_interleaved_accessor(uint32_t /*tensor_size*/) {
@@ -766,7 +784,13 @@ auto make_1d_interleaved_accessor(uint32_t /*tensor_size*/) {
     using ShardShape = ArrayWrapperU32<N>;
     using BankCoords = ArrayWrapperDynamic;
     using dspec_t = tensor_accessor::DistributionSpec<
-        1, NumBanks, TensorShape, ShardShape, BankCoords, /* IsInterleaved */ false>;
+        1,
+        NumBanks,
+        TensorShape,
+        ShardShape,
+        BankCoords,
+        tt::tt_metal::MemoryType::Sram,
+        /* IsInterleaved */ false>;
     std::array<uint16_t, NumBanks> bank_coord_array{};
     auto dspec_val = dspec_t({}, {}, bank_coord_array);
     return TensorAccessor<dspec_t>(std::move(dspec_val), 0, 4096);
