@@ -91,9 +91,12 @@ void kernel_main() {
     auto fused_pkt = PacketHeaderPool::allocate_header(1);
 
     const uint64_t arrival_noc_addr = safe_get_noc_addr(peer_core_x, peer_core_y, arrival_sems[invocation & 1u], 0);
-    // Aliased path: the mirror core's staging shard, the destination's reduce CB.
-    const uint64_t staging_shard_noc_addr =
-        arrivals_in_cb ? ShardView(staging_acc).get_noc_addr(staging_shard_id, 0, 0) : 0u;
+    // Aliased path: the mirror core's staging shard, the destination's reduce CB. An interleaved staging accessor
+    // has no shards, so only the aliased path may instantiate ShardView.
+    uint64_t staging_shard_noc_addr = 0;
+    if constexpr (arrivals_in_cb) {
+        staging_shard_noc_addr = ShardView(staging_acc).get_noc_addr(staging_shard_id, 0, 0);
+    }
 
     // 1D routing takes the distance straight from the packet header's hop count, so a header is ready to
     // send once set_state has stamped num_hops on it. A 2D fabric instead routes by DESTINATION NODE:

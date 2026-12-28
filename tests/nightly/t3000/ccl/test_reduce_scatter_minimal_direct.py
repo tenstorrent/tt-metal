@@ -298,3 +298,55 @@ def test_reduce_scatter_minimal_direct_float32(mesh_device, num_links, rs_input_
         enable_trace=False,
         persistent_mode="none",
     )
+
+
+# Per-device inputs over ~320 KB overflow the per-core staging shard, so staging falls back to interleaved L1 (DRAM past
+# 4 MB of staging) and the writer has no mirror shard to address (#71466).
+@skip_for_blackhole("Requires wormhole_b0 to run")
+@pytest.mark.parametrize("mesh_device", [(1, 8)], indirect=True)
+@pytest.mark.parametrize("num_links", [1], ids=["1link"])
+@pytest.mark.parametrize(
+    "rs_input_shape, dim, staging_buffer_type",
+    [([1, 1, 256, 1024], 3, ttnn.BufferType.L1), ([1, 1, 1024, 1280], 3, ttnn.BufferType.DRAM)],
+    ids=["l1_staging", "dram_staging"],
+)
+@pytest.mark.parametrize(
+    "device_params",
+    [{"fabric_config": ttnn.FabricConfig.FABRIC_1D_RING, "trace_region_size": 1171456}],
+    indirect=True,
+    ids=["fabric_ring"],
+)
+def test_reduce_scatter_minimal_direct_interleaved_staging(
+    mesh_device, num_links, rs_input_shape, dim, staging_buffer_type
+):
+    num_devices = mesh_device.get_num_devices()
+    global_shape = rs_input_shape[:]
+    global_shape[dim] *= num_devices
+    probe = ttnn.from_torch(
+        torch.zeros(global_shape, dtype=torch.bfloat16),
+        device=mesh_device,
+        layout=ttnn.TILE_LAYOUT,
+        dtype=ttnn.bfloat16,
+        memory_config=RS_DIRECT_DRAM_MEM_CONFIG,
+        mesh_mapper=ttnn.ShardTensorToMesh(mesh_device, dim=dim),
+    )
+    staging = ttnn.experimental.reduce_scatter_minimal_direct_create_staging_buffer(probe, dim=dim)
+    assert staging.memory_config().memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
+    assert staging.memory_config().buffer_type == staging_buffer_type
+    ttnn.deallocate(staging)
+    ttnn.deallocate(probe)
+
+    run_reduce_scatter_minimal_direct_impl(
+        mesh_device,
+        num_devices,
+        rs_input_shape,
+        dim,
+        num_links,
+        ttnn.bfloat16,
+        ttnn.TILE_LAYOUT,
+        RS_DIRECT_DRAM_MEM_CONFIG,
+        RS_DIRECT_DRAM_MEM_CONFIG,
+        num_iters=2,
+        enable_trace=False,
+        persistent_mode="none",
+    )
