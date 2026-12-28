@@ -154,6 +154,8 @@ format and the same folds file:
   another model or key format, and a file that lacks the fold of a layer whose
   index keys the run writes, the MTP layer included when MTP is on. It logs the
   file's SHA-256 and stops when the ranks' differ; the paths may.
+  A producer started on its own needs the same value, or it checks folded keys
+  as unfolded ones.
 
 Folded keys are clamped to ±7 and rounded to the nearest BFP4 value in the cache
 write, which stores the 1 in their last value exactly. The weight cache keeps
