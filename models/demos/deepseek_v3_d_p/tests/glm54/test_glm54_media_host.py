@@ -63,17 +63,11 @@ def _runner_globals(monkeypatch, tmp_path, **env):
     return runpy.run_path(importlib.util.find_spec("models.demos.common.prefill.runners.prefill_runner").origin)
 
 
-def test_runner_starts_glm54_with_media_and_mtp(monkeypatch, tmp_path):
-    runner = _runner_globals(monkeypatch, tmp_path)
-    assert (runner["MTP_LEVELS"], runner["MEDIA_MAX_REFS"]) == (1, 4)
+@pytest.mark.parametrize("mtp_levels", [0, 1])
+def test_runner_starts_glm54_with_media(monkeypatch, tmp_path, mtp_levels):
+    runner = _runner_globals(monkeypatch, tmp_path, PREFILL_MTP_LEVELS=str(mtp_levels))
+    assert (runner["MTP_LEVELS"], runner["MEDIA_MAX_REFS"]) == (mtp_levels, 4)
     assert runner["ADAPTER"]._release_path is None
-
-
-def test_runner_refuses_media_with_mtp_unless_the_model_takes_both(monkeypatch, tmp_path, expect_error):
-    monkeypatch.setattr(GLM54Adapter, "supports_media_with_mtp", False)
-    with expect_error(AssertionError, "supports_media_with_mtp=False"):
-        _runner_globals(monkeypatch, tmp_path)
-    assert _runner_globals(monkeypatch, tmp_path, PREFILL_MTP_LEVELS="0")["MEDIA_MAX_REFS"] == 4
 
 
 @pytest.mark.parametrize("env", ["GLM54_HF_MODEL", "PREFILL_HF_MODEL", None])

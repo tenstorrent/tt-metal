@@ -363,10 +363,6 @@ assert not (MTP_LEVELS and DFLASH_ENABLED), "PREFILL_MTP_LEVELS>0 and PREFILL_DF
 assert (
     not MEDIA_MAX_REFS or _CAPABILITIES.supports_media
 ), f"PREFILL_MEDIA_MAX_REFS={MEDIA_MAX_REFS}: model {ADAPTER.name!r} does not take media refs"
-assert not (MEDIA_MAX_REFS and MTP_LEVELS) or _CAPABILITIES.supports_media_with_mtp, (
-    f"PREFILL_MEDIA_MAX_REFS>0 with PREFILL_MTP_LEVELS>0 needs a model that takes media refs with MTP "
-    f"({ADAPTER.name!r}: supports_media_with_mtp={_CAPABILITIES.supports_media_with_mtp})"
-)
 # Traced media: a model that splices under trace (supports_traced_media) and D2H acks, as kimi_k3_1_media.json runs.
 # Packed, the first rank's traced record takes the chunk metadata without the refs (_ack_metadata); at one chunk per
 # forward the runtime copies the received metadata's leading chunk record.

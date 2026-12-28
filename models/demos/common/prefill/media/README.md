@@ -137,12 +137,13 @@ D2H and indices records keep their sizes.
   splices the image rows before the attention reads that feed the drafter. Only the H2D record carries the refs.
   The D2D metadata and layer acknowledgments keep the same layout as text.
 - **Refusals.** The runner refuses K > 0 for an adapter without `supports_media`, above what one H2D socket page holds,
-  with `PREFILL_MTP_LEVELS > 0` for an adapter without `supports_media_with_mtp`, and with a first stage on more than
-  one host (`PREFILL_STAGE_HOSTS`). Traced media requires `supports_traced_media` and `PREFILL_LAYER_ACK_D2H=1`. DFlash
-  requires a traced, single-chunk forward.
+  and with a first stage on more than one host (`PREFILL_STAGE_HOSTS`). Traced media requires `supports_traced_media`
+  and `PREFILL_LAYER_ACK_D2H=1`. DFlash requires a traced, single-chunk forward.
 - **MTP.** The MTP layer uses the token embeddings at media positions, not the image rows. With MTP the first rank's
-  input is already embedded, and on a single rank the MTP layer reads it after the layers, so a model must splice into a
-  new tensor, leave that input unchanged, and declare `supports_media_with_mtp`.
+  input is already embedded, and on a single rank the MTP layer reads it after the layers, so the splice must write a
+  new tensor and leave that input unchanged (not overwrite or free it). The runner does not check this: an adapter
+  with both `supports_media` and `supports_mtp` must test it before serving images with MTP. A splice that overwrites
+  the input fails silently (MTP drafts worse); one that frees it leaves MTP reading a freed tensor.
 
 ## Integration steps
 

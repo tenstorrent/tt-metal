@@ -10,11 +10,11 @@
   read from the same cache files, and of pass 1's KVPE), G3 = L55-78 (+ MTP). A rank holds whole loop passes. G1
   sends G2 the loop handoff (``tt/loop_handoff.py``) after the activation.
 * Loop pass 2 uses separate 128-row histories and one shared two-chunk workspace.
-* Media (``supports_media``, with MTP ``supports_media_with_mtp``): the first rank splices image rows from the media
-  embedding store over the token embeddings (``TtGlm54Transformer.forward``), eagerly. The rows are GLM-5.3-Flash's
-  vision tower at 6144 on synthetic weights (``glm53_flash/multimodal``), and the image token is Flash's, so the
-  released checkpoint (the default) takes no media until GLM-5.4's own vision tower is wired in; media runs on the
-  legacy GLM-5.3 checkpoint (``PREFILL_HF_MODEL``, above).
+* Media (``supports_media``): the first rank splices image rows from the media embedding store over the token embeddings
+  (``TtGlm54Transformer.forward``), eagerly. The rows are GLM-5.3-Flash's vision tower at 6144 on synthetic weights
+  (``glm53_flash/multimodal``), and the image token is Flash's, so the released checkpoint (the default) takes no media
+  until GLM-5.4's own vision tower is wired in; media runs on the legacy GLM-5.3 checkpoint (``PREFILL_HF_MODEL``,
+  above).
 * Not supported yet: a packed forward (the loop runs per chunk) and KV migration (the decode handoff of a looped model
   is deferred, Q2.3; ``prefill_runner`` builds no chunk table for a looped model).
 """
@@ -52,7 +52,6 @@ class GLM54Adapter(GLM53Adapter):
     supports_packed_forward_indexer_indices = False
     supports_packed_forward_mtp = False
     supports_media = True
-    supports_media_with_mtp = True
 
     def __init__(self):
         self._release_path = os.environ.get("GLM54_HF_MODEL")
