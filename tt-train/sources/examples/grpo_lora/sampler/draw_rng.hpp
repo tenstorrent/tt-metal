@@ -40,10 +40,14 @@ inline void generate(Words s, Words out) {
         j = k;
         if (i & 1) {
             const uint32_t word = i >> 1;
-            if (word < 512 && word % 128 < 32) out[(word/128)*32 + word%128] = temper(v);
-            if (word - 512 < 64) out[128 + word - 512] = temper(v);
+            if (word < 512 && word % 128 < 32) {
+                out[(word / 128) * 32 + word % 128] = temper(v);
+            }
+            if (word - 512 < 64) {
+                out[128 + word - 512] = temper(v);
+            }
         }
     }
     s[cursor] = j;
 }
-}
+}  // namespace draw_rng

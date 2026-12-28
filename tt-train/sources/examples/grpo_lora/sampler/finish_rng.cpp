@@ -21,14 +21,20 @@ void kernel_main() {
         auto s = reinterpret_cast<draw_rng::Words>(start);
         noc_async_read(state.get_noc_addr(0), start, draw_rng::page);
         noc_async_read_barrier();
-        if (rows == 0) draw_rng::seed(s, get_arg_val<uint32_t>(7));
+        if (rows == 0) {
+            draw_rng::seed(s, get_arg_val<uint32_t>(7));
+        }
         draw_rng::generate(s, reinterpret_cast<draw_rng::Words>(buf));
         noc_async_write(start, state.get_noc_addr(0), draw_rng::page);
-        for (uint32_t i=0; i<7; ++i) noc_async_write(buf+i*128, next.get_noc_addr(i), 128);
+        for (uint32_t i = 0; i < 7; ++i) {
+            noc_async_write(buf + i * 128, next.get_noc_addr(i), 128);
+        }
         noc_async_write_barrier();
         return;
     }
-    if (row >= rows) return;
+    if (row >= rows) {
+        return;
+    }
     constexpr uint32_t blocks = 128256 / 256;
     const auto summaries = TensorAccessor(a, get_arg_val<uint32_t>(0), 512);
     const auto draws = TensorAccessor(b, get_arg_val<uint32_t>(1), 128);
