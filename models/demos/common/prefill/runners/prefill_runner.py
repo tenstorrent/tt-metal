@@ -1617,7 +1617,7 @@ def _print_config() -> None:
         ("PREFILL_USE_TRACE", f"{USE_TRACE} (trace_region={_TRACE_REGION_SIZE >> 20} MB)"),
         ("PREFILL_TP_SHARD_KV", str(TP_SHARD_KV)),
         ("PREFILL_INDEXER_CACHE_DTYPE", str(INDEXER_CACHE_DTYPE) if INDEXER_CACHE_DTYPE is not None else "default"),
-        ("PREFILL_KV_FOLDS", f"{KV_FOLDS_PATH} (sha256 {KV_FOLDS_SHA256})"),
+        ("PREFILL_KV_FOLDS", f"{KV_FOLDS_PATH} (sha256 {KV_FOLDS_SHA256})" if KV_FOLDS_PATH else "off"),
         ("PREFILL_HYBRID_PAGE_POOL_V2", str(int(HYBRID_PAGE_POOL_V2))),
         ("PREFILL_LAYER_ACK_D2H", os.environ.get("PREFILL_LAYER_ACK_D2H", "0")),
         ("PREFILL_D2D_TIMING", str(int(D2D_TIMING))),
