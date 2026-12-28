@@ -17,7 +17,7 @@ namespace l1 {
 constexpr uint32_t SCRATCH = tt::tt_metal::internal::drisc_service::abi::L1CommandBlockLayout::end_addr;
 constexpr uint32_t SCRATCH_SIZE = PCIE_ALIGNMENT;
 
-// One window per client slot for its CMD_BATCH lists: a ring of two halves, each pulled from the host batch slot with
+// One window per client slot for its lists: a ring of two halves, each pulled from the host batch slot or the bank with
 // one NOC read while the other is carved. A half is a whole number of lines, so its pulls stay aligned like
 // the host slot. The windows sit at the top of the firmware window, above the kernel's text (DriscCore::load).
 constexpr uint32_t WINDOW_HALF_COMMANDS = 8;
