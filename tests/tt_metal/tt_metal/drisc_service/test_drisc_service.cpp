@@ -5,18 +5,24 @@
 // Runs the DRISC service on chip 0, or the chip DRISC_SERVICE_TEST_CHIP names, through a bare UMD cluster, as a client
 // process would, with no metal device in this process (metal would take the seat locks itself). Copies are checked
 // through UMD's own DRAM reads and writes, never through the service, with a pattern unique to each (nonce, bank,
-// address).
+// address). The cross-process tests re-run this binary as DriscServiceChild.Run.
 
 #include <gtest/gtest.h>
+#include <poll.h>
+#include <spawn.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <climits>
+#include <csignal>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <filesystem>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -30,13 +36,16 @@
 #include <fmt/format.h>
 #include <tt_stl/assert.hpp>
 #include <tt-logger/tt-logger.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-umd/system_memory/sysmem_buffer.hpp>
 #include <tt-umd/cluster_descriptor.hpp>
 #include <tt-umd-workload/cluster.hpp>
 
+#include "impl/context/metal_context.hpp"
 #include "impl/drisc_service/drisc_core.hpp"
 #include "impl/drisc_service/service.hpp"
 #include "internal/tt-1xx/blackhole/noc/noc_parameters.h"
+#include "llrt/hal.hpp"
 #include "llrt/metal_soc_descriptor.hpp"
 #include "llrt/rtoptions.hpp"
 #include "llrt/tt_elffile.hpp"
@@ -74,6 +83,8 @@ constexpr std::chrono::milliseconds stop_timeout{2000};
 constexpr std::chrono::milliseconds reply_timeout{2000};
 // Long enough for the kernel to run many slot scans.
 constexpr std::chrono::milliseconds scan_wait{200};
+constexpr std::chrono::seconds child_timeout{180};
+constexpr std::chrono::milliseconds child_poll_interval{20};
 
 enum class Op : uint32_t { h2d, d2h, d2d, local };
 constexpr std::array<Op, 4> all_ops = {Op::h2d, Op::d2h, Op::d2d, Op::local};
@@ -233,6 +244,12 @@ public:
 
     std::string round(uint32_t bank, uint32_t noc, Op op, uint32_t count, bool batch) {
         start(bank, noc, op, count, batch);
+        return finish();
+    }
+
+    std::string random_round() {
+        const auto& banks = client_.banks();
+        start_random(banks[below(banks.size())], static_cast<uint32_t>(below(2)));
         return finish();
     }
 
@@ -397,6 +414,173 @@ void launch(Device& device, const Seat& seat, abi::L1CommandBlock block) {
     block.header.noc2axi_niu_mask = seat.noc2axi_mask;
     core.write_l1(abi::L1CommandBlockLayout::base_addr, &block, sizeof(block));
     core.start();
+}
+
+// ---- Child processes -----------------------------------------------------------------------------------------------
+
+// This binary re-run as DriscServiceChild.Run in `role`, with `env` added to this process's environment. It reports
+// one line through a pipe whose write end it finds in DRISC_SERVICE_CHILD_FD. Killed and reaped when it goes out of
+// scope still running.
+class Child {
+public:
+    Child(const std::string& role, std::vector<std::string> env) {
+        constexpr int read_end = 0;
+        constexpr int write_end = 1;
+        std::array<int, 2> fds{};
+        TT_FATAL(::pipe(fds.data()) == 0, "pipe failed ({})", std::strerror(errno));
+        read_fd_ = fds[read_end];
+        env.push_back("DRISC_SERVICE_CHILD_ROLE=" + role);
+        env.push_back(fmt::format("DRISC_SERVICE_CHILD_FD={}", fds[write_end]));
+        for (char** var = environ; *var != nullptr; var++) {
+            const std::string_view entry(*var);
+            // The parent's gtest settings would clobber its XML report or skip Run, and its metal DRAM core settings
+            // would override what the metal tests ask for.
+            if (entry.starts_with("GTEST_") ||
+                entry.starts_with("TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES=") ||
+                entry.starts_with("TT_METAL_DRAM_KERNEL_SEATS=")) {
+                continue;
+            }
+            env.emplace_back(entry);
+        }
+        std::vector<char*> envp;
+        envp.reserve(env.size() + 1);
+        for (auto& var : env) {
+            envp.push_back(var.data());
+        }
+        envp.push_back(nullptr);
+        std::string exe = std::filesystem::read_symlink("/proc/self/exe").string();
+        std::string filter = "--gtest_filter=DriscServiceChild.Run";
+        std::array argv{exe.data(), filter.data(), static_cast<char*>(nullptr)};
+        const int rc = ::posix_spawn(&pid_, exe.c_str(), nullptr, nullptr, argv.data(), envp.data());
+        ::close(fds[write_end]);
+        TT_FATAL(rc == 0, "posix_spawn {} failed ({})", exe, std::strerror(rc));
+    }
+    ~Child() {
+        if (!reaped_) {
+            ::kill(pid_, SIGKILL);
+            ::waitpid(pid_, nullptr, 0);
+        }
+        ::close(read_fd_);
+    }
+    Child(const Child&) = delete;
+    Child& operator=(const Child&) = delete;
+    Child(Child&&) = delete;
+    Child& operator=(Child&&) = delete;
+
+    // The child's next report, or empty when it exits without one or `timeout` passes first.
+    std::string report(std::chrono::milliseconds timeout) const {
+        pollfd fd{read_fd_, POLLIN, 0};
+        if (::poll(&fd, 1, static_cast<int>(timeout.count())) <= 0) {
+            return {};
+        }
+        // send_report keeps a report to one write under PIPE_BUF, which the pipe hands over whole.
+        std::array<char, PIPE_BUF> buffer{};
+        const ssize_t got = ::read(read_fd_, buffer.data(), buffer.size());
+        if (got <= 0) {
+            return {};
+        }
+        return std::string(buffer.data(), got - 1);
+    }
+
+    void kill() const { ::kill(pid_, SIGKILL); }
+
+    // The child's exit code, or -(signal) when a signal ended it. Throws when it runs past child_timeout.
+    int wait() {
+        const auto deadline = std::chrono::steady_clock::now() + child_timeout;
+        int status = 0;
+        while (true) {
+            const pid_t done = ::waitpid(pid_, &status, WNOHANG);
+            TT_FATAL(done >= 0, "waitpid {} failed ({})", pid_, std::strerror(errno));
+            if (done == pid_) {
+                break;
+            }
+            if (std::chrono::steady_clock::now() >= deadline) {
+                TT_THROW("child {} ran past {} s and was killed", pid_, child_timeout.count());
+            }
+            std::this_thread::sleep_for(child_poll_interval);
+        }
+        reaped_ = true;
+        return WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status);
+    }
+
+private:
+    pid_t pid_ = 0;
+    int read_fd_ = -1;
+    bool reaped_ = false;
+};
+
+// Writes the child's report, on one line.
+void send_report(std::string text) {
+    const char* fd = std::getenv("DRISC_SERVICE_CHILD_FD");
+    TT_FATAL(fd != nullptr, "the child needs DRISC_SERVICE_CHILD_FD");
+    std::replace(text.begin(), text.end(), '\n', ' ');
+    text.resize(std::min<size_t>(text.size(), PIPE_BUF - 1));
+    text += '\n';
+    TT_FATAL(
+        ::write(std::atoi(fd), text.data(), text.size()) == static_cast<ssize_t>(text.size()),
+        "writing the report failed");
+}
+
+// client: attaches to bank 0, fills both seats' queues with slow DRAM to DRAM copies, reports "ready" and waits to be
+// killed, so it dies with copies in flight. Reports "error: <what>" and exits 1 on any failure.
+void run_client_child() {
+    try {
+        Device device;
+        Client client(device.umd, chip_id, {0});
+        constexpr uint32_t big = 64 << 20;
+        const Copy slow{client.dram(0, 3ull << 30), client.dram(0, (3ull << 30) + big), big};
+        for (uint32_t noc = 0; noc < num_nocs; noc++) {
+            for (uint32_t i = 0; i < abi::CLIENT_QUEUE_CAPACITY; i++) {
+                TT_FATAL(client.seat(0, noc).issue(slow), "NoC{}'s queue took only {} slow copies", noc, i);
+            }
+        }
+        send_report("ready");
+        while (true) {
+            ::pause();
+        }
+    } catch (const std::exception& e) {
+        send_report(fmt::format("error: {}", e.what()));
+        std::_Exit(1);
+    }
+}
+
+// metal_cycle: opens and closes a unit mesh on chip 0, then reports whether its DRAM programmable cores were on
+// ("1" or "0"), or "error: <what>" when the open throws.
+void run_metal_cycle_child() {
+    std::shared_ptr<distributed::MeshDevice> mesh;
+    try {
+        mesh = distributed::MeshDevice::create_unit_mesh(chip_id);
+    } catch (const std::exception& e) {
+        send_report(fmt::format("error: {}", e.what()));
+        return;
+    }
+    const bool dram_cores = MetalContext::instance().hal().has_programmable_core_type(HalProgrammableCoreType::DRAM);
+    mesh->close();
+    send_report(dram_cores ? "1" : "0");
+}
+
+TEST(DriscServiceChild, Run) {
+    const char* role = std::getenv("DRISC_SERVICE_CHILD_ROLE");
+    if (role == nullptr) {
+        GTEST_SKIP() << "Runs only as the child of a cross-process DRISC service test";
+    }
+    if (std::string_view(role) == "client") {
+        run_client_child();
+    } else {
+        ASSERT_EQ(std::string_view(role), "metal_cycle");
+        run_metal_cycle_child();
+    }
+}
+
+std::string metal_cycle(std::vector<std::string> env = {}) {
+    Child child("metal_cycle", std::move(env));
+    const std::string line = child.report(child_timeout);
+    if (line.empty()) {
+        child.kill();
+    }
+    const int code = child.wait();
+    TT_FATAL(!line.empty() && code == 0, "the metal open/close child failed (exit code {}, report '{}')", code, line);
+    return line;
 }
 
 // ---- Tests ---------------------------------------------------------------------------------------------------------
@@ -816,6 +1000,77 @@ TEST_F(DriscService, RefusedClientReleasesItsOtherSeats) {
     EXPECT_TRUE(problem.empty()) << problem;
 }
 
+// Another process opens and closes metal while a client holds bank 0. Metal must turn its DRAM programmable cores off
+// rather than take the seats, refuse to open when they are forced on, and leave the client's kernels running.
+TEST_F(DriscService, MetalElsewhereLeavesClientsRunning) {
+    const std::string alone = metal_cycle();
+    if (alone == "0") {
+        GTEST_SKIP() << "Metal leaves its DRAM programmable cores off on this firmware, so it never takes a seat";
+    }
+    ASSERT_EQ(alone, "1");
+    std::optional<Client> client;
+    attach(client, {0});
+    EXPECT_EQ(metal_cycle(), "0") << "metal enabled its DRAM programmable cores while a client held a seat";
+    const std::string forced = metal_cycle({"TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES=1"});
+    EXPECT_TRUE(forced.starts_with("error:") && forced.find("holds the seat of") != std::string::npos)
+        << "metal opened with its DRAM programmable cores forced on while a client held a seat: " << forced;
+    Exerciser exerciser(device(), *client, 0, 5);
+    for (uint32_t noc = 0; noc < num_nocs; noc++) {
+        EXPECT_TRUE(client->seat(0, noc).running()) << "NoC" << noc;
+        EXPECT_TRUE(heartbeat_moves(client->seat(0, noc))) << "NoC" << noc;
+        const std::string mismatch = exerciser.round(0, noc, Op::h2d, 4, true);
+        EXPECT_TRUE(mismatch.empty()) << mismatch;
+    }
+    client.reset();
+    expect_all_stopped({0});
+}
+
+// A client child is killed mid-copy while this process's client shares its seats: the KMD's exit write must free the
+// dead child's slots, and this client must keep working. Then a child dies as the sole client: its kernels must stop.
+TEST_F(DriscService, DeadClientIsDetached) {
+    const std::array<Seat, 2> seats = device().seats(0);
+    for (const bool shared : {true, false}) {
+        SCOPED_TRACE(shared ? "shared seats" : "sole client");
+        std::optional<Client> mine;
+        if (shared) {
+            attach(mine, {0});
+        }
+        // Slots on seat `noc` that a client other than `mine` holds.
+        const auto others = [&](uint32_t noc) {
+            const DriscCore core = device().core(seats[noc]);
+            uint32_t held = 0;
+            for (uint32_t slot = 0; slot < abi::MAX_CLIENTS; slot++) {
+                const bool own = shared && slot == SeatClientAccess::impl(mine->seat(0, noc)).slot();
+                const uint32_t ack = core.read_l1_u32(abi::L1CommandBlockLayout::ack_addr(slot));
+                held += !own && abi::slot_word_type(ack) == abi::SLOT_ATTACH ? 1 : 0;
+            }
+            return held;
+        };
+        Child child("client", {});
+        const std::string ready = child.report(child_timeout);
+        ASSERT_EQ(ready, "ready") << "the child did not start copying";
+        for (uint32_t noc = 0; noc < num_nocs; noc++) {
+            ASSERT_EQ(others(noc), 1u) << "NoC" << noc;
+        }
+        child.kill();
+        EXPECT_EQ(child.wait(), -SIGKILL) << "the child ended before it was killed: " << child.report({});
+        for (uint32_t noc = 0; noc < num_nocs; noc++) {
+            EXPECT_TRUE(wait_until(std::chrono::milliseconds(abi::DETACH_TIMEOUT_MS), [&] { return others(noc) == 0; }))
+                << "NoC" << noc << ": the dead child's slot was not freed";
+        }
+        if (shared) {
+            Exerciser exerciser(device(), *mine, 0, 6);
+            for (uint32_t noc = 0; noc < num_nocs; noc++) {
+                EXPECT_TRUE(mine->seat(0, noc).running()) << "NoC" << noc;
+                const std::string mismatch = exerciser.round(0, noc, Op::d2d, 4, true);
+                EXPECT_TRUE(mismatch.empty()) << mismatch;
+            }
+        }
+        mine.reset();
+        expect_all_stopped({0});
+    }
+}
+
 // Bad arguments throw and change nothing. A bank past the chip's last one fails the client before any seat attaches;
 // seat() rejects a bank the client did not attach and a NoC other than 0 or 1; dram() rejects a bank the chip does not
 // have, and l1() a core that is not a Tensix. issue() and issue_batch() refuse what the kernel would run wrongly,
@@ -1081,6 +1336,86 @@ TEST_F(DriscService, Tickets) {
     }
     EXPECT_EQ(seat.completed(), tickets.back());
     EXPECT_EQ(seat.in_flight(), 0u);
+}
+
+// Host copies of sizes off the 64 B grid write exactly their bytes: the guard bands on both sides of the destination
+// keep their sentinel.
+TEST_F(DriscService, OddSizesWriteExactlyTheirBytes) {
+    constexpr uint32_t chunk = abi::CHUNK_SIZE;
+    constexpr uint32_t guard = 64;
+    constexpr std::array<uint32_t, 6> odd_sizes = {1, 63, 65, chunk - 16, chunk + 16, 3 * chunk + 1};
+    constexpr uint8_t sentinel = 0xA5;
+    const auto round_up = [](uint32_t size) { return (size + 63) / 64 * 64; };
+    // Declared before the client, so it stays pinned until the client has detached.
+    HostMemory host(device(), 2 * guard + round_up(odd_sizes.back()));
+    std::optional<Client> client;
+    attach(client, {0});
+    auto* host_bytes = reinterpret_cast<uint8_t*>(host.at(0));
+    std::mt19937 rng(10);
+    const uint64_t dram = dram_test_offset;
+    const auto random_payload = [&](uint32_t size) {
+        std::vector<uint8_t> payload(round_up(size));
+        std::generate(payload.begin(), payload.end(), [&] { return static_cast<uint8_t>(rng()); });
+        return payload;
+    };
+    const auto expect_guarded =
+        [&](const std::vector<uint8_t>& landed, const std::vector<uint8_t>& payload, uint32_t size) {
+            std::vector<uint8_t> expected(landed.size(), sentinel);
+            std::copy_n(payload.begin(), size, expected.begin() + guard);
+            const auto diff = std::mismatch(landed.begin(), landed.end(), expected.begin());
+            EXPECT_TRUE(diff.first == landed.end())
+                << "byte " << (diff.first - landed.begin()) << " of the span (payload at " << guard << "): got "
+                << static_cast<uint32_t>(*diff.first) << ", expected " << static_cast<uint32_t>(*diff.second);
+        };
+    for (uint32_t noc = 0; noc < num_nocs; noc++) {
+        SeatClient& on = client->seat(0, noc);
+        for (const uint32_t size : odd_sizes) {
+            for (const bool to_host : {false, true}) {
+                SCOPED_TRACE(fmt::format("NoC{} {} B {}", noc, size, to_host ? "DRAM->host" : "host->DRAM"));
+                const uint32_t span = 2 * guard + round_up(size);
+                const std::vector<uint8_t> payload = random_payload(size);
+                std::vector<uint8_t> landed(span, sentinel);
+                if (to_host) {
+                    device().write_dram(0, dram, payload.data(), round_up(size));
+                    std::memset(host_bytes, sentinel, span);
+                } else {
+                    std::memcpy(host_bytes, payload.data(), payload.size());
+                    device().write_dram(0, dram, landed.data(), span);
+                }
+                const Copy copy = to_host
+                                      ? Copy{client->dram(0, dram), client->host(host.device_addr(guard)), size}
+                                      : Copy{client->host(host.device_addr(0)), client->dram(0, dram + guard), size};
+                ASSERT_TRUE(on.issue(copy));
+                on.drain(drain_timeout);
+                if (to_host) {
+                    std::memcpy(landed.data(), host_bytes, span);
+                } else {
+                    device().read_dram(0, dram, landed.data(), span);
+                }
+                expect_guarded(landed, payload, size);
+            }
+        }
+    }
+
+    // CMD_LOCAL sizes on the 16 B grid but off the 64 B one.
+    constexpr std::array<uint32_t, 6> local_sizes = {16, 48, 80, chunk - 16, chunk + 16, 3 * chunk + 16};
+    const uint64_t local_dst = dram + slot_size;
+    for (uint32_t noc = 0; noc < num_nocs; noc++) {
+        for (const uint32_t size : local_sizes) {
+            SCOPED_TRACE(fmt::format("NoC{} {} B DRAM->DRAM local", noc, size));
+            const uint32_t span = 2 * guard + round_up(size);
+            const std::vector<uint8_t> payload = random_payload(size);
+            std::vector<uint8_t> landed(span, sentinel);
+            device().write_dram(0, dram, payload.data(), payload.size());
+            device().write_dram(0, local_dst, landed.data(), span);
+            ASSERT_TRUE(client->seat(0, noc).issue({client->dram(0, dram), client->dram(0, local_dst + guard), size}));
+            client->seat(0, noc).drain(drain_timeout);
+            device().read_dram(0, local_dst, landed.data(), span);
+            expect_guarded(landed, payload, size);
+        }
+    }
+    client.reset();
+    expect_all_stopped({0});
 }
 
 // A DETACH with commands in flight frees the slot only once the kernel is done with them, and after that the kernel
