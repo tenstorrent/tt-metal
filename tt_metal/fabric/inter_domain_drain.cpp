@@ -45,7 +45,7 @@ std::vector<FabricNodeId> local_drain_chips(
     const tt::tt_metal::distributed::MeshDevice& mesh_device, uint32_t peer_domain_id) {
     TT_FATAL(
         mesh_device.is_parent_mesh(),
-        "inter-domain: drain towards domain {} needs a root mesh device, not a submesh of {} chips; nothing was "
+        "inter-domain: cleanup after domain {} needs a root mesh device, not a submesh of {} chips; nothing was "
         "changed",
         peer_domain_id,
         mesh_device.num_devices());
@@ -63,7 +63,7 @@ std::vector<FabricNodeId> local_drain_chips(
 void check_drain_timeout(uint32_t peer_domain_id, std::chrono::milliseconds timeout) {
     TT_FATAL(
         timeout.count() > 0 && timeout.count() <= std::numeric_limits<uint32_t>::max(),
-        "inter-domain: drain towards domain {}: timeout {} ms is not in 1..{} ms; nothing was changed",
+        "inter-domain: cleanup after domain {}: timeout {} ms is not in 1..{} ms; nothing was changed",
         peer_domain_id,
         timeout.count(),
         std::numeric_limits<uint32_t>::max());
@@ -305,7 +305,7 @@ void agree_drain_phase(
     domain.all_gather(ttsl::as_writable_bytes(ttsl::make_span(local)), ttsl::as_writable_bytes(ttsl::Span(all)));
     TT_FATAL(
         std::ranges::all_of(all, [&](const auto& other) { return other == local; }),
-        "inter-domain: healthy ranks disagree on the drain peer, operation or wave (peer {}, phase {})",
+        "inter-domain: healthy ranks disagree on the cleanup's peer, operation or wave (peer {}, phase {})",
         peer,
         static_cast<uint32_t>(phase));
 }
@@ -325,7 +325,7 @@ void drain_collective(const DistributedContext& domain, std::string_view operati
     if (error) {
         std::rethrow_exception(error);
     }
-    TT_FATAL(all_ok, "inter-domain: another rank failed drain {}", operation);
+    TT_FATAL(all_ok, "inter-domain: another rank failed the {}", operation);
 }
 
 // Collective on the healthy domain. Gather counts and padded records, then flatten each rank's actual contribution.
@@ -367,6 +367,38 @@ struct DrainParticipant {
     uint32_t mesh;
     uint32_t chip;
 };
+
+// Collective across the healthy fabric domain. This rank's chips. Throws on every rank unless the ranks' root meshes
+// together hold each of the domain's chips once.
+std::vector<FabricNodeId> agree_drain_membership(
+    const DistributedContext& context, const tt::tt_metal::distributed::MeshDevice& mesh_device, uint32_t peer) {
+    const InterDomainMesh* domain = nullptr;
+    std::vector<FabricNodeId> local_chips;
+    std::vector<DrainParticipant> mine;
+    drain_collective(context, "membership", [&] {
+        domain = &mesh_device.impl().metal_env().get_control_plane().get_fabric_context().get_inter_domain_mesh();
+        local_chips = local_drain_chips(mesh_device, peer);
+        TT_FATAL(
+            !local_chips.empty() && local_chips.size() <= domain->domain_chip.size(),
+            "inter-domain: cleanup after domain {} has {} local chips, expected between 1 and {}",
+            peer,
+            local_chips.size(),
+            domain->domain_chip.size());
+        for (const auto& node : local_chips) {
+            mine.push_back({*node.mesh_id, node.chip_id});
+        }
+    });
+    const auto participants = gather_drain_records<DrainParticipant>(context, mine);
+    drain_collective(context, "membership", [&] {
+        std::vector<FabricNodeId> nodes;
+        nodes.reserve(participants.size());
+        for (const auto& participant : participants) {
+            nodes.emplace_back(MeshId{participant.mesh}, participant.chip);
+        }
+        domain->validate_drain_membership(nodes, peer);
+    });
+    return local_chips;
+}
 
 struct DrainWaveRecord {
     uint32_t mesh;
@@ -471,31 +503,11 @@ const std::vector<InterDomainDrainWave>& InterDomainPeerDrain::begin(std::chrono
         return waves_;
     }
 
-    const InterDomainMesh* domain = nullptr;
-    std::vector<DrainParticipant> mine;
-    drain_collective(context, "membership", [&] {
-        domain = &env.get_control_plane().get_fabric_context().get_inter_domain_mesh();
-        local_chips_ = local_drain_chips(mesh_device_, peer_domain_id_);
-        TT_FATAL(
-            !local_chips_.empty() && local_chips_.size() <= domain->domain_chip.size(),
-            "inter-domain: drain towards domain {} has {} local chips, expected between 1 and {}",
-            peer_domain_id_,
-            local_chips_.size(),
-            domain->domain_chip.size());
-        for (const auto& node : local_chips_) {
-            mine.push_back({*node.mesh_id, node.chip_id});
-        }
-    });
-    const auto participants = gather_drain_records<DrainParticipant>(context, mine);
+    local_chips_ = agree_drain_membership(context, mesh_device_, peer_domain_id_);
     std::vector<LocalDrain> drains;
     drain_collective(context, "preflight", [&] {
-        std::vector<FabricNodeId> nodes;
-        nodes.reserve(participants.size());
-        for (const auto& participant : participants) {
-            nodes.emplace_back(MeshId{participant.mesh}, participant.chip);
-        }
-        domain->validate_drain_membership(nodes, peer_domain_id_);
-        target_ = static_cast<uint32_t>(domain->domain_chip.size());
+        target_ = static_cast<uint32_t>(
+            env.get_control_plane().get_fabric_context().get_inter_domain_mesh().domain_chip.size());
         if (state_ == State::Prepared) {
             drains = resume_local_drains(local_ports_, local_waves_, target_);
         } else {
