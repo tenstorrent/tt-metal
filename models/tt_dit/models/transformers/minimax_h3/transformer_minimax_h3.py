@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import NamedTuple
 
 import torch
 
@@ -164,6 +165,27 @@ class MiniMaxH3AdaLayerNormOut(Module):
 
         shift, scale = gather(tables[0]), gather(tables[1])
         return ttnn.add(ttnn.mul(self.norm(hidden), ttnn.add(scale, 1.0)), shift)
+
+
+class H3Carry(NamedTuple):
+    """What `prologue` hands the later pieces of a forward (the block stack and `epilogue`)."""
+
+    # `run_blocks`' arguments after `hidden`, as `forward` passes them.
+    stack_args: tuple
+    stack_kwargs: dict
+    trace_key: tuple
+    timestep_idx: ttnn.Tensor
+    video_out_indices: ttnn.Tensor
+    audio_out_indices: ttnn.Tensor
+
+    @property
+    def temb(self) -> ttnn.Tensor:
+        return self.stack_args[1]
+
+
+def _as_indices(t: ttnn.Tensor) -> ttnn.Tensor:
+    t = ttnn.reshape(t, (1, t.shape[-1]))
+    return t if t.dtype == ttnn.uint32 else ttnn.typecast(t, ttnn.uint32)
 
 
 class MiniMaxH3Transformer3DModel(Module):
@@ -475,7 +497,7 @@ class MiniMaxH3Transformer3DModel(Module):
                 (1, 1, total_rows, width), dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.mesh_device
             )
 
-    def forward(
+    def prologue(
         self,
         *,
         video_1BVC: ttnn.Tensor,
@@ -495,8 +517,10 @@ class MiniMaxH3Transformer3DModel(Module):
         adaln_tile_map: ttnn.Tensor | None = None,
         adaln_expanded_indices: ttnn.Tensor | None = None,
         modulation_row_indices: ttnn.Tensor | None = None,
-    ) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+    ) -> tuple[ttnn.Tensor, H3Carry]:
         """
+        `forward`'s inputs to the packed hidden state the blocks take, and what the later pieces need (`H3Carry`).
+
         Every stream is a fixed-capacity buffer, true rows leading; `prepare_static_sources` must run first.
 
         video_1BVC: [1, 1, V_cap, in_channels * prod(patch_size)], replicated on SP and TP. Target rows only.
@@ -518,8 +542,6 @@ class MiniMaxH3Transformer3DModel(Module):
             their modulation through the tile-row map. `None` (no map for this request) means the per-token gather.
         modulation_row_indices: [1, 1, 1, num_slots] uint32, this step's rows of `prepare_modulation`'s projection, one
             per slot: the blocks take their adaLN tables from there instead of projecting `temb`.
-
-        Returns `(video_velocity, audio_velocity)` as [1, 1, V_cap, .] / [1, 1, A_cap, .], target rows only.
         """
         tile = ttnn.TILE_SIZE
         alignment = self.sp_factor * tile
@@ -549,10 +571,6 @@ class MiniMaxH3Transformer3DModel(Module):
         if self._static_prefix_rows == 0:
             raise RuntimeError("prepare_static_sources must run before forward: the source-table prefix is unbound")
 
-        def as_indices(t: ttnn.Tensor) -> ttnn.Tensor:
-            t = ttnn.reshape(t, (1, t.shape[-1]))
-            return t if t.dtype == ttnn.uint32 else ttnn.typecast(t, ttnn.uint32)
-
         audio_rows = ttnn.to_layout(self.audio_proj_in(audio_1BAC), ttnn.ROW_MAJOR_LAYOUT)
         video_rows = ttnn.to_layout(self.proj_in(video_1BVC), ttnn.ROW_MAJOR_LAYOUT)
         total_rows = self._static_prefix_rows + audio_rows.shape[2] + video_rows.shape[2]
@@ -571,7 +589,7 @@ class MiniMaxH3Transformer3DModel(Module):
         # `ttnn.embedding` takes the `[1, 1, rows, C]` table as is; indices never reach past
         # `total_rows`, so rows beyond it (a smaller table layout than an earlier request) are inert.
         hidden = ttnn.embedding(
-            as_indices(assembly_indices), self._source_table, layout=ttnn.TILE_LAYOUT, runtime_rows=self.dynamic_length
+            _as_indices(assembly_indices), self._source_table, layout=ttnn.TILE_LAYOUT, runtime_rows=self.dynamic_length
         )
         hidden = ttnn.unsqueeze(hidden, 0)
         if not indices_already_sharded:
@@ -581,17 +599,17 @@ class MiniMaxH3Transformer3DModel(Module):
         self._temb_state.update(temb, traced=traced)
         temb = self._temb_state.value
 
-        adaln_idx = as_indices(adaln_indices)
+        adaln_idx = _as_indices(adaln_indices)
         if traced:
             # `norm_out` reads it eagerly after the traced block loop, but a replay may overwrite any buffer
             # allocated after its capture, so the traced path keeps one persistent copy per length.
             ts_state = self._timestep_idx_state.setdefault(pad_to, StateTensor())
-            ts_state.update(as_indices(timestep_indices), traced=True)
+            ts_state.update(_as_indices(timestep_indices), traced=True)
             timestep_idx = ts_state.value
         else:
             # Eager (every dynamic-length forward): nothing replays, and a per-length copy would pin one
             # buffer per served length.
-            timestep_idx = as_indices(timestep_indices)
+            timestep_idx = _as_indices(timestep_indices)
 
         # Identity table of the one-hot gathers, refreshed from the host every forward like the rest of the
         # per-forward state: a trace captured earlier may overwrite long-lived device buffers on replay.
@@ -603,27 +621,42 @@ class MiniMaxH3Transformer3DModel(Module):
             eye_state.update(torch.eye(rows), traced=traced, dtype=ttnn.bfloat16, device=self.mesh_device)
         eye = eye_state.value
 
-        hidden = self.run_blocks(
-            hidden,
-            logical_n,
-            temb,
-            adaln_idx,
-            rope_cos,
-            rope_sin,
-            eye=eye,
-            adaln_tile_map=adaln_tile_map,
-            adaln_expanded_indices=as_indices(adaln_expanded_indices) if adaln_expanded_indices is not None else None,
-            traced=traced,
-            tracer_trace_key=(pad_to, adaln_tile_map is not None),
-            **(
-                {} if modulation_row_indices is None else {"modulation_row_indices": as_indices(modulation_row_indices)}
-            ),
+        carry = H3Carry(
+            stack_args=(logical_n, temb, adaln_idx, rope_cos, rope_sin),
+            stack_kwargs={
+                "eye": eye,
+                "adaln_tile_map": adaln_tile_map,
+                "adaln_expanded_indices": (
+                    _as_indices(adaln_expanded_indices) if adaln_expanded_indices is not None else None
+                ),
+                **(
+                    {}
+                    if modulation_row_indices is None
+                    else {"modulation_row_indices": _as_indices(modulation_row_indices)}
+                ),
+            },
+            trace_key=(pad_to, adaln_tile_map is not None),
+            timestep_idx=timestep_idx,
+            video_out_indices=video_out_indices,
+            audio_out_indices=audio_out_indices,
         )
+        return hidden, carry
 
+    def forward(self, *, traced: bool = False, **inputs) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+        """`prologue`'s inputs to `(video_velocity, audio_velocity)` as [1, 1, V_cap, .] / [1, 1, A_cap, .], target
+        rows only. The block stack runs as one `run_blocks` call, a trace with `traced`."""
+        hidden, carry = self.prologue(traced=traced, **inputs)
+        hidden = self.run_blocks(
+            hidden, *carry.stack_args, **carry.stack_kwargs, traced=traced, tracer_trace_key=carry.trace_key
+        )
+        return self.epilogue(hidden, carry)
+
+    def epilogue(self, hidden: ttnn.Tensor, carry: H3Carry, /) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+        """The blocks' output to `forward`'s result: the final norm, the two heads and the target-row gathers."""
         hidden = self.norm_out(
             hidden,
-            temb,
-            timestep_idx,
+            carry.temb,
+            carry.timestep_idx,
         )
         ag_kwargs = {"num_workers_per_link": _DYNAMIC_AG_WORKERS_PER_LINK} if self.dynamic_length else {}
         if self.tp_factor > 1:
@@ -646,11 +679,11 @@ class MiniMaxH3Transformer3DModel(Module):
             table = ttnn.reshape(all_rows, (all_rows.shape[2], all_rows.shape[3]))
             # runtime_rows keeps the gather's and the TILE table's untilize's programs free of the request's length.
             gathered = ttnn.embedding(
-                as_indices(indices), table, layout=ttnn.TILE_LAYOUT, runtime_rows=self.dynamic_length
+                _as_indices(indices), table, layout=ttnn.TILE_LAYOUT, runtime_rows=self.dynamic_length
             )
             return ttnn.unsqueeze(gathered, 0)
 
-        return select(video_all, video_out_indices), select(audio_all, audio_out_indices)
+        return select(video_all, carry.video_out_indices), select(audio_all, carry.audio_out_indices)
 
     def _temb(self, timestep: ttnn.Tensor, endpoint_timestep: ttnn.Tensor | None) -> ttnn.Tensor:
         if self.temb_from_host:
@@ -713,10 +746,56 @@ class MiniMaxH3Transformer3DModel(Module):
         adaln_expanded_indices: ttnn.Tensor | None = None,
         modulation_row_indices: ttnn.Tensor | None = None,
     ) -> ttnn.Tensor:
+        """Every block: what `forward` captures as one trace."""
+        return self._block_range(
+            0,
+            self.num_blocks,
+            hidden,
+            logical_n,
+            temb,
+            adaln_indices,
+            rope_cos,
+            rope_sin,
+            eye,
+            adaln_tile_map,
+            adaln_expanded_indices,
+            modulation_row_indices,
+        )
+
+    @property
+    def num_blocks(self) -> int:
+        return len(self.transformer_blocks)
+
+    def block_range(
+        self, hidden: ttnn.Tensor, carry: H3Carry, /, *, start: int, end: int
+    ) -> tuple[ttnn.Tensor, H3Carry]:
+        """Blocks `[start, end)` of `prologue`'s hidden state, untraced. With `prologue` and `epilogue` these are the
+        pieces a step cache runs a forward in (`step_cache_minimax_h3`)."""
+        hidden = self._block_range(start, end, hidden, *carry.stack_args, **carry.stack_kwargs)
+        if end < self.num_blocks:
+            # A block's output may sit in a CCL ping-pong buffer that the later blocks write again.
+            hidden = ttnn.clone(hidden)
+        return hidden, carry
+
+    def _block_range(
+        self,
+        start: int,
+        end: int,
+        hidden: ttnn.Tensor,
+        logical_n: ttnn.Tensor,
+        temb: ttnn.Tensor,
+        adaln_indices: ttnn.Tensor,
+        rope_cos: ttnn.Tensor,
+        rope_sin: ttnn.Tensor,
+        eye: ttnn.Tensor | None = None,
+        adaln_tile_map: ttnn.Tensor | None = None,
+        adaln_expanded_indices: ttnn.Tensor | None = None,
+        modulation_row_indices: ttnn.Tensor | None = None,
+    ) -> ttnn.Tensor:
         onehot = self.transformer_blocks[0].onehot_table(adaln_indices, temb.shape[2], eye)
         tilerow = self.transformer_blocks[0].tilerow_tables(adaln_tile_map, adaln_expanded_indices, temb.shape[2], eye)
-        for block in self.transformer_blocks:
-            hidden = block(
+        for index in range(start, end):
+            hidden = self.transformer_blocks[index](
                 hidden,
                 logical_n,
                 temb=temb if modulation_row_indices is None else None,
