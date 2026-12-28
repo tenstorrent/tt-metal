@@ -370,16 +370,27 @@ def run_compressed_custom_mm(
     ), "Assert against golden failed"
 
 
-# The Dest width and the Dest sync mode are build parameters, so a test has one build per pair of
-# them. Every other axis only changes what is written to L1 and the runtime parameters.
-@pytest.mark.quasar
-@parametrize(
+# The sweeps of the two tests, at module level so that a perf module of the op takes them from here
+# and measures the variants the tests check. The Dest width and the Dest sync mode are build
+# parameters, so a test has one build per pair of them. Every other axis only changes what is written
+# to L1 and the runtime parameters.
+COMPRESSED_CUSTOM_MM_SWEEP = dict(
     dest_acc=DEST_ACC_MODES,
     dest_sync=DEST_SYNC_MODES,
     weight_assignment=runtime(list(WEIGHT_ASSIGNMENTS)),
     ct_kt_rows=runtime(sweep_shapes),
     calls=runtime(lambda ct_kt_rows: call_modes(ct_kt_rows[1])),
 )
+COMPRESSED_CUSTOM_MM_DEEPSEEK_SWEEP = dict(
+    dest_acc=DEST_ACC_MODES,
+    dest_sync=DEST_SYNC_MODES,
+    shape=runtime(DEEPSEEK_SHAPES),
+    calls=runtime(lambda shape: call_modes(shape[1] // TILE_DIM)),
+)
+
+
+@pytest.mark.quasar
+@parametrize(**COMPRESSED_CUSTOM_MM_SWEEP)
 def test_compressed_custom_mm_quasar(
     dest_acc, dest_sync, weight_assignment, ct_kt_rows, calls
 ):
@@ -398,12 +409,7 @@ def test_compressed_custom_mm_quasar(
 
 
 @pytest.mark.quasar
-@parametrize(
-    dest_acc=DEST_ACC_MODES,
-    dest_sync=DEST_SYNC_MODES,
-    shape=runtime(DEEPSEEK_SHAPES),
-    calls=runtime(lambda shape: call_modes(shape[1] // TILE_DIM)),
-)
+@parametrize(**COMPRESSED_CUSTOM_MM_DEEPSEEK_SWEEP)
 def test_compressed_custom_mm_quasar_deepseek(dest_acc, dest_sync, shape, calls):
     M, K, N = shape
     codes = generate_exact_assignment(K, N, DEEPSEEK_T420)
