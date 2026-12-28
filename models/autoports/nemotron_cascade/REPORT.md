@@ -1,4 +1,4 @@
-Current item — predeclare final Tau3 replication during precision measurements | 2026-12-28T10:47:00Z | Next — evaluate depth and position controls | B1 32768 DRAM 63.42%
+Current item — test one correction after the first half of the prompt | 2026-12-28T11:04:34Z | Next — measure periodic correction and the other expert allocation | B1 32768 DRAM 63.42%
 
 ## Release gates
 
@@ -1107,3 +1107,5 @@ Replacing this group without correcting its associated KV histories increased p9
 #### Final report-only trial plan
 
 * Two different tasks failed to produce a reward on different trials. Both stopping events were plausible on the FP32 model, including a top-ranked stop on the second task. This leaves the card comparison incomplete on each trial. I am scheduling a third and final execution of all 20 fixed tasks to measure whether this grading failure recurs and seek complete coverage. Use the next disjoint worker seed block, 20261266–20261285 in task order. Same official simulator, same Cascade model on both sides, same defaults, retries, assertion judge and score checks. Preserve both prior executions and show this one separately whatever its score and coverage. No further reruns, no cross-trial pooling or task substitution. Estimate .02 h setup and .56 h on QB2. The model remains at 6b99aafd2d2.
+
+* adedce72dbc 20261228-104326, 1252.27 s (.348 h). Adding a pair at 10 up regressed the final 351 positions from 343 matches, mean .0076610 and p95 .0406445 to 339, .0116039 and .0468267. At 786432, p95 rose .1183527→.1823768. At 524288 p95 .0248198 now misses .020. Both restores agreed on all 504,627,200 logits across the ten windows. Drop the change on accuracy. The post-5 improvement did not transfer to the full computation. The 16-plane qualified loader remains unchanged. Setup for the additional Tau3 seed block 62aef4e82ef took .010 h including hooks.
