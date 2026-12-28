@@ -17,6 +17,40 @@
 
 namespace d2d_relay {
 
+// Metadata is staged on this core before the master releases the second lane.
+// Keep physical page offsets in all staging buffers. Split the lane's range at
+// plane boundaries only for partial transfers. Even an empty lane must complete
+// its handshake, and only the final span may carry metadata and the flush-inc.
+template <typename Copy>
+FORCE_INLINE void for_each_primary_span(uint32_t start, uint32_t end, uint32_t metadata_addr, Copy copy) {
+    constexpr uint32_t chunks = get_named_compile_time_arg_val("packed_chunks");
+    constexpr uint32_t stride = get_named_compile_time_arg_val("pages_per_plane");
+    if constexpr (chunks > 1) {
+        invalidate_l1_cache();
+        const uint32_t active = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(metadata_addr);
+        if (active > 0 && active < chunks) {
+            const uint32_t live = active * (stride / chunks);
+            // Two lanes normally meet halfway through an odd middle plane.
+            // Move that cut to the middle of its live prefix so both stay busy.
+            const auto cut = [=](uint32_t page) {
+                return page % stride == 0 ? page : (page / stride) * stride + (live + 1) / 2;
+            };
+            const uint32_t limit = cut(end);
+            uint32_t first = cut(start);
+            for (uint32_t plane = (start / stride) * stride;; plane += stride) {
+                const bool final = limit - plane <= stride;
+                const uint32_t stop = limit < plane + live ? limit : plane + live;
+                copy(first, stop, final);
+                if (final) {
+                    return;
+                }
+                first = plane + stride;
+            }
+        }
+    }
+    copy(start, end, true);
+}
+
 // go_slot values that are not slots: at the start and end of a lease window the master tells
 // the sub to open or close its fabric connections.
 constexpr uint32_t kGoOpenConns = 0xFFFFFFFEu;
@@ -289,16 +323,18 @@ FORCE_INLINE void stream_pages_then_inc(
     uint32_t md_size,
     uint64_t inc_addr,
     volatile tt_l1_ptr PACKET_HEADER_TYPE* header) {
-    if (md_size > 0) {
-        stream_pages<PageSize, MaxPayload, SlotBytes, Depth, TridBase>(
-            noc, conn, in_acc, out_acc, cb_l1_addr, page_start, page_end, header);
-        fabric_write_bytes<MaxPayload>(conn, md_dst, md_l1_addr, md_size, header, inc_addr);
-    } else if (page_end > page_start) {
-        stream_pages<PageSize, MaxPayload, SlotBytes, Depth, TridBase>(
-            noc, conn, in_acc, out_acc, cb_l1_addr, page_start, page_end, header, inc_addr);
-    } else {
-        fabric_atomic_inc(conn, inc_addr, true, header);
-    }
+    for_each_primary_span(page_start, page_end, md_l1_addr, [&](uint32_t first, uint32_t last, bool final) {
+        const bool fuse_inc = final && md_size == 0;
+        if (first < last) {
+            stream_pages<PageSize, MaxPayload, SlotBytes, Depth, TridBase>(
+                noc, conn, in_acc, out_acc, cb_l1_addr, first, last, header, fuse_inc ? inc_addr : 0);
+        } else if (fuse_inc) {
+            fabric_atomic_inc(conn, inc_addr, true, header);
+        }
+        if (final && md_size > 0) {
+            fabric_write_bytes<MaxPayload>(conn, md_dst, md_l1_addr, md_size, header, inc_addr);
+        }
+    });
 }
 
 // Master side of the two-lane sync over the go_slot / go_count / done_count L1 words. Each go

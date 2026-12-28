@@ -37,7 +37,6 @@ from models.demos.common.prefill.long_context_accuracy.windowed_errors import (
     WindowedErrors,
     gain,
     nrmse,
-    nrmse_floor,
     quantile,
     rms_err,
     rms_ref,
@@ -45,6 +44,7 @@ from models.demos.common.prefill.long_context_accuracy.windowed_errors import (
     row_sums,
     trend,
 )
+from tt_py_test_utils_common.measure.accuracy import nrmse_floor
 
 HEADLINE = ("moe_nrmse", "recall_mean")  # (as run_<name> in metric tier 0)
 # Window metrics whose trend over the windows is a diagnostic, with the way each gets worse.

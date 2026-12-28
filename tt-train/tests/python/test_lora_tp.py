@@ -148,7 +148,8 @@ def test_column_parallel_lora_A_stays_replicated_over_steps(tp_mesh):
 
 
 # A fused [q; k; v] layer of DIM rows. Each device holds its share of every segment, in order: [q_d; k_d; v_d].
-SEGMENTS = (32, 16, 16)
+NAMED_SEGMENTS = (("q", 32), ("k", 16), ("v", 16))
+SEGMENTS = tuple(rows for _, rows in NAMED_SEGMENTS)
 ADAPTED = (True, False, True)  # an adapter for q and one for v, as PEFT has them; none for k
 
 
@@ -166,7 +167,7 @@ def test_column_parallel_adapters_per_projection_match_reference(tp_mesh, gather
     """``LoraBlocks`` on a fused column-parallel layer: every device lays its rows of ``lora_B`` out block-diagonally,
     so the grads equal those of ``x @ W^T + s * (x @ A^T) @ B_bd^T`` with ``A = [A_q; A_v]`` and ``B_bd`` keeping
     each row's own adapter only, and unadapted rows get no grad."""
-    base = ColumnParallelLinear(DIM, DIM, has_bias=False, gather_output=gather_output, fused_segments=SEGMENTS)
+    base = ColumnParallelLinear(DIM, DIM, has_bias=False, gather_output=gather_output, fused_segments=NAMED_SEGMENTS)
     layer = LoraColumnParallelLinear(base, LoraConfig(rank=rank, alpha=2.0 * rank), LoraBlocks(SEGMENTS, adapted))
     B_init = np.random.default_rng(0).uniform(-0.5, 0.5, (1, 1, DIM, rank)).astype(np.float32)
     layer.lora_B.tensor.set_value(_tensor(B_init, shard_dim=2).get_value())
@@ -204,17 +205,18 @@ def test_column_parallel_adapters_per_projection_need_the_declared_segments(tp_m
         LoraColumnParallelLinear(base, _lora_config(), LoraBlocks(SEGMENTS, ADAPTED))
 
     # Mismatched explicit fused_segments at tp=2 and at tp=1 (axis_name="dp" has size 1 on the [1, 2] mesh).
-    wrong_order = ColumnParallelLinear(DIM, DIM, has_bias=False, fused_segments=(16, 32, 16))
+    k_first = (("k", 16), ("q", 32), ("v", 16))
+    wrong_order = ColumnParallelLinear(DIM, DIM, has_bias=False, fused_segments=k_first)
     with expect_error(ValueError, "fused_segments"):
         LoraColumnParallelLinear(wrong_order, _lora_config(), LoraBlocks(SEGMENTS, ADAPTED))
-    dp_base = ColumnParallelLinear(DIM, DIM, has_bias=False, axis_name="dp", fused_segments=(16, 32, 16))
+    dp_base = ColumnParallelLinear(DIM, DIM, has_bias=False, axis_name="dp", fused_segments=k_first)
     with expect_error(ValueError, "fused_segments"):
         LoraColumnParallelLinear(dp_base, _lora_config(), LoraBlocks(SEGMENTS, ADAPTED))
 
     # Indivisible block rows at tp=2 and wrong total rows.
     odd_segments = (33, 15, 16)
     odd_base = ColumnParallelLinear(DIM, DIM, has_bias=False)
-    odd_base.weight.checkpoint_layout = {"fused": (2, odd_segments)}
+    odd_base.weight.checkpoint_layout = {"fused": (2, tuple(zip(("q", "k", "v"), odd_segments)))}
     with expect_error(ValueError, "split evenly"):
         LoraColumnParallelLinear(odd_base, _lora_config(), LoraBlocks(odd_segments, ADAPTED))
     with expect_error(ValueError, f"layer of {DIM}"):

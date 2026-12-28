@@ -290,16 +290,16 @@ jobs:
     if: ${{ !cancelled() && needs.writer-gate.result == 'success' && needs.writer-gate.outputs.allowed == 'true' }}
     permissions:
       id-token: write
-    uses: tenstorrent/.github/.github/workflows/org-member-check.yml@4f9b59edca537cc449ac62f3aa67b336f26fd455 # org-member-check-v1.1.0
+    uses: tenstorrent/.github/.github/workflows/org-member-check.yml@67d43b17311f35e9580c4d3425db119f1544a669 # org-member-check-v1.1.1
     with:
       role: org-member-check-codeowners
     secrets:
       # Same account as the writer gate: comment author, the account that ticked
       # the box (checkbox-gate checks it is the workflow_run actor), or the actor.
       user-id: >-
-        ${{ github.event_name == 'issue_comment' && github.event.comment.user.id
+        ${{ format('{0}', github.event_name == 'issue_comment' && github.event.comment.user.id
         || github.event_name == 'workflow_run' && github.event.workflow_run.actor.id
-        || github.actor_id }}
+        || github.actor_id) }}
 
   # Parses the request, reads the PR and finds the code owner teams. No id-token.
   find-teams:
@@ -1132,7 +1132,7 @@ jobs:
     if: ${{ !cancelled() && needs.find-teams.result == 'success' && needs.find-teams.outputs.has-teams == 'true' }}
     permissions:
       id-token: write
-    uses: tenstorrent/.github/.github/workflows/team-member-list.yml@a65e188f86b44e6b9cac2f82d3834f2921124d6b # main merge commit, release tag to confirm
+    uses: tenstorrent/.github/.github/workflows/team-member-list.yml@a6624d1f0704f349a63b913c1ae0f3718e6d980b # team-member-list-v1.0.0
     with:
       teams: ${{ needs.find-teams.outputs.teams }}
 
