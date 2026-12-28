@@ -11,9 +11,11 @@ import sys
 import threading
 from multiprocessing.managers import BaseManager
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from ttml.trainers.grpo_trainer import validate_rollout_batch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "sources" / "examples" / "grpo"))
 
@@ -21,6 +23,7 @@ from game_server import client as client_module
 from game_server import lora_sync
 from game_server.client import GameServerClient
 from game_server.lora_sync import LoraSync
+from game_server.rollout_source import GameServerRolloutSource
 from game_server.specs import Game, GameServerSpec, LoraSyncSpec
 
 _PASSWORD = "test-password"
@@ -89,7 +92,7 @@ def _wire_game(**overrides):
         "old_log_probs": _encode([np.nan, 0, -0.5, -0.25, 0, -1], np.float32),
         "advantage": 1.5,
         "model_version": 3,
-        "metrics": {"win": 1.0},
+        "metrics": {"reward_trained": 0.5, "moves": 2},
         **overrides,
     }
 
@@ -117,7 +120,8 @@ def test_client_receives_games_and_returns_tokens(server):
     assert game.token_ids.tolist() == [10, 11, 12, 13, 14, 15]
     assert game.loss_mask.tolist() == [False, False, True, True, False, True]
     assert game.logprobs.tolist() == [0, 0, -0.5, -0.25, 0, -1]
-    assert (game.advantage, game.weight_version, game.metrics) == (1.5, 3, {"win": 1.0})
+    assert (game.reward, game.advantage, game.weight_version) == (0.5, 1.5, 3)
+    assert game.metrics == {"reward_trained": 0.5, "moves": 2}
     assert client.next_game() is None
     assert client.weight_version() == 4
 
@@ -140,10 +144,7 @@ def test_client_says_why_no_game_arrives(server, expect_error):
 
 def test_client_needs_the_right_password(server, monkeypatch, expect_error):
     monkeypatch.setenv("GAME_SERVER_AUTHKEY", "wrong")
-    with expect_error(RuntimeError, "refused the password in GAME_SERVER_AUTHKEY"):
-        _connect(server)
-    monkeypatch.delenv("GAME_SERVER_AUTHKEY")
-    with expect_error(RuntimeError, "Set GAME_SERVER_AUTHKEY"):
+    with expect_error(RuntimeError, "refused the password. Set GAME_SERVER_AUTHKEY"):
         _connect(server)
 
 
@@ -158,6 +159,7 @@ def test_client_gives_up_when_no_server_answers(server, tmp_path, expect_error):
     [
         ({"__kind__": "other"}, "unknown message kind"),
         ({"completion_mask": None}, "without .*completion_mask"),  # None: the field is missing
+        ({"metrics": {}}, "without the metric 'reward_trained'"),
         ({"completion_mask": _encode([0, 1], np.int64)}, "arrays differ in shape"),
         ({"old_log_probs": _encode([0, 0, np.nan, 0, 0, 0], np.float32)}, "NaN or infinite"),
         ({"advantage": float("inf")}, "NaN or infinite"),
@@ -197,3 +199,59 @@ def test_lora_sync_does_not_load_a_lora_it_could_not_copy(server, commands, monk
     with expect_error(RuntimeError, "rsync to user@host:/loras failed: disk full"):
         _publish_lora(server, tmp_path)
     assert server.control.lora is None
+
+
+def _source(server, lora_sync):
+    return GameServerRolloutSource(
+        _connect(server), lora_sync, num_batches=1, batch_size=2, max_game_length=8, max_staleness=1
+    )
+
+
+def _source_at_step_3(server):
+    source = _source(server, SimpleNamespace(publish=lambda model, step: None))  # sends nothing
+    source.update_weights(model=None, step=3)
+    return source
+
+
+def test_source_turns_games_into_a_batch(server):
+    server.games.put(_wire_game())
+    server.games.put(_wire_game(advantage=-1.5, model_version=2, metrics={"reward_trained": 0.0, "moves": 4}))
+    (batch,) = _source_at_step_3(server)
+
+    rollout = batch.rollout
+    validate_rollout_batch(rollout, num_prompts=2, num_generations=1, max_completion_length=8)
+    assert rollout.prompts == [[10, 11]] * 2
+    assert rollout.completions == [[12, 13, 14, 15]] * 2
+    assert rollout.loss_mask[0].tolist() == [1, 1, 0, 1, 0, 0, 0, 0]
+    assert rollout.logprobs[0].tolist() == [-0.5, -0.25, 0, -1, 0, 0, 0, 0]
+    assert rollout.advantages.tolist() == [1.5, -1.5]
+    assert rollout.weight_version == 2
+    assert batch.rewards.tolist() == [0.5, 0.0]
+    assert batch.extra_metrics == {"game/reward_trained": 0.25, "game/moves": 3}
+
+
+def test_source_skips_unusable_games_but_returns_their_tokens(server):
+    too_long = {name: _encode([1] * 9, np.int64) for name in ("input_ids", "completion_mask")}
+    server.games.put(_wire_game(model_version=1))  # too old
+    server.games.put(_wire_game(**too_long, old_log_probs=_encode([0] * 9, np.float32)))
+    server.games.put(7)  # the id of a group the server could not score
+    server.games.put(_wire_game())
+    server.games.put(_wire_game())
+    (batch,) = _source_at_step_3(server)
+    assert batch.rollouts_dropped == 3
+    assert server.control.token_allowance == 3 + 9 + 3 + 3
+
+
+def test_source_rejects_games_from_an_earlier_training(server, expect_error):
+    server.games.put(_wire_game(model_version=50))
+    with expect_error(RuntimeError, "still running from an earlier training"):
+        next(iter(_source_at_step_3(server)))
+
+
+def test_source_sends_the_lora_after_each_step_but_not_before_training(server, commands, tmp_path):
+    spec = LoraSyncSpec(adapter_dir=str(tmp_path), base_model="base")
+    source = _source(server, LoraSync(spec, _connect(server), hf_spec=None))
+    source.update_weights(model=None, step=0)
+    assert server.control.lora is None
+    source.update_weights(model=None, step=1)
+    assert server.control.lora == (1, f"{tmp_path}/v1")

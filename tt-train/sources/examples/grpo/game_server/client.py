@@ -18,6 +18,10 @@ from .specs import Game, GameServerSpec
 
 logger = logging.getLogger(__name__)
 
+# The game server's fixed password, used when the environment variable is not set.
+# TODO: remove it once the server reads its password from the environment too.
+_DEFAULT_PASSWORD = "ttt-rl-poc-bridge"
+
 _RETRY_INTERVAL_S = 0.2
 _POLL_INTERVAL_S = 5.0  # how often a wait for a game checks that the server is still playing
 
@@ -34,7 +38,8 @@ class GameServerClient:
     """Receives finished games, and tells the server how much more it may play and which LoRA to play with.
 
     The connection uses ``multiprocessing.managers``, which unpickles what it receives: whoever knows the password can
-    run code on both ends. Keep the password out of the code, and reach another machine through an SSH tunnel.
+    run code on both ends. The default password is public, so never open the server's port to the network: reach
+    another machine through an SSH tunnel.
     """
 
     def __init__(self, spec: GameServerSpec) -> None:
@@ -45,9 +50,7 @@ class GameServerClient:
 
     def connect(self) -> None:
         """Connect, retrying until ``connect_timeout_s`` while the server is not up yet."""
-        authkey = os.environ.get(self._spec.authkey_env)
-        if not authkey:
-            raise RuntimeError(f"Set {self._spec.authkey_env} to the game server's password.")
+        authkey = os.environ.get(self._spec.authkey_env) or _DEFAULT_PASSWORD
         manager = _ServerObjects(address=self._spec.socket_address, authkey=authkey.encode())
         deadline = time.monotonic() + self._spec.connect_timeout_s
         while True:
@@ -56,7 +59,8 @@ class GameServerClient:
                 break
             except AuthenticationError as e:
                 raise RuntimeError(
-                    f"The game server at {self._spec.address} refused the password in {self._spec.authkey_env}."
+                    f"The game server at {self._spec.address} refused the password. "
+                    f"Set {self._spec.authkey_env} to the right one."
                 ) from e
             except (OSError, EOFError) as e:
                 if time.monotonic() >= deadline:

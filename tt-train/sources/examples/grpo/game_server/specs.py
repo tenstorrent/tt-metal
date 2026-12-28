@@ -20,7 +20,8 @@ class GameServerSpec:
 
     Fields:
         address: ``host:port``, or the absolute path of a Unix socket.
-        authkey_env: Name of the environment variable that holds the server's password.
+        authkey_env: Name of the environment variable with the server's password. If it is not set, the client uses
+            the server's current fixed password.
         connect_timeout_s: How long to keep trying to connect, e.g. while the server starts.
         game_timeout_s: How long to wait for one game before giving up.
         stop_server_on_close: Ask the server to stop when training ends.
@@ -89,6 +90,7 @@ class Game:
         token_ids: [S] int64. The whole game as one sequence: prompts, the model's moves and the replies to them.
         loss_mask: [S] bool. True for the tokens the model generated.
         logprobs: [S] float32. Log-prob of each generated token when it was sampled; 0 for the others.
+        reward: The game's score. The server sends it as the metric ``reward_trained``.
         advantage: How much better the game went than the others in its group.
         weight_version: The LoRA version that played it (0: the base model).
         metrics: Whatever numbers the game reports, by name.
@@ -97,6 +99,7 @@ class Game:
     token_ids: np.ndarray
     loss_mask: np.ndarray
     logprobs: np.ndarray
+    reward: float
     advantage: float
     weight_version: int
     metrics: Dict[str, float]
@@ -116,6 +119,9 @@ class Game:
         missing = [name for name in fields if name not in wire]
         if missing:
             raise ValueError(f"The game server sent a game without {missing}.")
+        metrics = {str(name): float(value) for name, value in wire["metrics"].items()}
+        if "reward_trained" not in metrics:
+            raise ValueError("The game server sent a game without the metric 'reward_trained'.")
 
         token_ids = _decode_array(wire["input_ids"]).astype(np.int64)
         loss_mask = _decode_array(wire["completion_mask"]).astype(bool)
@@ -125,16 +131,17 @@ class Game:
                 "The game server sent a game whose arrays differ in shape: "
                 f"input_ids {token_ids.shape}, completion_mask {loss_mask.shape}, old_log_probs {logprobs.shape}."
             )
-        advantage = float(wire["advantage"])
-        if not math.isfinite(advantage) or not np.isfinite(logprobs[loss_mask]).all():
-            raise ValueError("The game server sent a game with a NaN or infinite advantage or log-prob.")
+        reward, advantage = metrics["reward_trained"], float(wire["advantage"])
+        if not np.isfinite([reward, advantage, *logprobs[loss_mask]]).all():
+            raise ValueError("The game server sent a game with a NaN or infinite reward, advantage or log-prob.")
         return cls(
             token_ids=token_ids,
             loss_mask=loss_mask,
             logprobs=np.where(loss_mask, logprobs, np.float32(0.0)),
+            reward=reward,
             advantage=advantage,
             weight_version=int(wire["model_version"]),
-            metrics={str(name): float(value) for name, value in wire["metrics"].items()},
+            metrics=metrics,
         )
 
 
