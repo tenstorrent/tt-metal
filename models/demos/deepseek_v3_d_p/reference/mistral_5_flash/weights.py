@@ -44,10 +44,10 @@ def e8m0_to_float(scale: torch.Tensor) -> torch.Tensor:
 
 
 def dequantize_mxfp4(packed: torch.Tensor, scale: torch.Tensor, dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
-    """MXFP4 [..., N, K/2] uint8 + E8M0 [..., N, K/32] -> [..., N, K] in ``dtype``.
+    """Decode MXFP4 bytes [..., N, K/2] and E8M0 scales [..., N, K/32] into [..., N, K].
 
-    Bit-identical to the checkpoint's ``dequantize_mxfp4`` (fp32 value x fp32 scale, then cast), about 5x faster:
-    a byte -> bf16-pair table instead of two int64 nibble lookups."""
+    Each byte indexes a pair of BF16 values. Apply the scale in FP32 before casting to the output dtype.
+    """
     if packed.dtype != torch.uint8 or scale.dtype != torch.uint8:
         raise TypeError("MXFP4 requires uint8 codes and uint8 E8M0 scales")
     if packed.ndim < 2 or packed.shape[-1] % 16 or scale.shape != (*packed.shape[:-1], packed.shape[-1] // 16):

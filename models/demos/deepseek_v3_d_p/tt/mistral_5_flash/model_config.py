@@ -10,15 +10,13 @@ class FlashConfig:
     NUM_EXPERTS_PER_TOKEN = 10
     EMB_SIZE = 5632
     INTERMEDIATE_SIZE = 22528
-    # The combine needs 3,104 bytes and router logits need one 4,096-byte tile.
-    # K3.1's 7,232-byte profile gave the shortest 512K DSA trace on both trays.
+    # The payload must fit a 3,104-byte combine token and a 4,096-byte router tile.
     FABRIC_PAYLOAD_SIZE = 7232
     # Both stages dispatch from 174,080 prior tokens. The score kernel
     # uses the populated length, including the current 2,560-token chunk.
     TWO_LEVEL_FROM = 176_640
     MOE_IMPL = "block"
-    # Two MoE word slabs plus DSA and GDP collectives. A mixed 0–3
-    # warm-up needed 8,320 B per bank before sharing DSA gather counters.
+    # Reserve space for the two MoE word slabs and the DSA and GDP collectives.
     L1_SMALL_SIZE = 12288
     MOE_INTERMEDIATE_SIZE = 7168
     ROUTED_EXPERT_HIDDEN_SIZE = 1536

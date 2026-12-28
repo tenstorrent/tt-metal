@@ -1336,8 +1336,7 @@ def test_moe_block_chunk_switch(model, mesh, mesh_device, device_params):
                 assert short is long, "changing row chunks should reuse the prepared head"
                 del short, long
             if first == b and runs[b].shared_tt is not None:
-                # F4 reads each shared input independently. F1 updates the address at each K step.
-                # Compare before the tail, using all four distinct lanes on every SP rank.
+                # Compare the four distinct shared inputs on each SP rank before the tail merges them.
                 k = ffn.dims.top_k
 
                 def head_outputs(c):

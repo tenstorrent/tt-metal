@@ -19,7 +19,7 @@ class SparseKvTransport:
     bounds, top-k grid, gather scratch and compact dispatch planner.
     """
 
-    # Largest sparse_sdpa output (per chip) written to L1 (K3.1 warm: 15 MiB).
+    # Maximum sparse SDPA output per chip in L1.
     _SDPA_OUT_L1_MAX_BYTES = 16 << 20
     _sdpa_out_slot = None
     _beside_manager = None
@@ -104,12 +104,7 @@ class SparseKvTransport:
         past the cache end needs only its real tokens to fit. Omitted, the whole padded slab is written.
         Use full_mesh when the projection already returns one sequence window per cache owner."""
         cluster_axis = None if full_mesh else self.sp_axis
-        # TP-sharded writes used to be scalar-only: the reader derived its 1/tp source window from the
-        # HOST kv_actual_global, which the metadata path leaves at 0. The reader now reads that value
-        # on-device from metadata[1] -- the same tensor the writer reads -- so the two cannot disagree and
-        # the combination is supported. The op still validates that the tensor is present.
-        # Metadata (trace-safe) path: slot_idx (metadata[0]) + kv_actual_global (metadata[1]) read
-        # on-device, each its own 1-element tensor. Scalar path passes host slot/kv_actual_global.
+        # The TP reader and writer use the same on-device chunk start during trace replay.
         rope = None
         if isinstance(values, tuple):
             values, rope = values
@@ -234,9 +229,7 @@ class SparseKvTransport:
         if q_seq_sharded is not q:
             ttnn.deallocate(q_seq_sharded)
 
-        # Indices must match q_rm's sequence sharding. Direct TP sequence shards [1,1,S/(sp*tp),k]
-        # already match after head-to-sequence redistribution. Partition legacy globally replicated
-        # [1,1,S_global,k] or SP-only [1,1,S/sp,k] inputs over SP and TP as needed.
+        # Match the query stripes [1, 1, S/(sp*tp), k] by partitioning replicated or SP-only indices.
         idx = indices
         if sp > 1 and indices.shape[2] == seq_len_local * sp:
             # Replicated full-glob indices → reshard rows onto the SP axis (inverse of all_gather).
@@ -252,9 +245,7 @@ class SparseKvTransport:
             f"indexer indices carry {idx.shape[2]} query rows but q has {q_rm.shape[2]}; "
             "the indexer's output_tp_sequence_sharded must match this layer's reshard decision"
         )
-        # k_chunk_size must be a multiple of 32 that divides TOPK. Each chunk ends in a flash rescale, so scaled-FP8
-        # KV (staged in L1, see kv_stage in sparse_sdpa_common.hpp) takes 256-key chunks: 3-7% faster than 128 on
-        # GLM-5.3.
+        # Use the largest supported tile-aligned divisor of top-k to minimize softmax rescales.
         wide_latent = kv_format == ttnn.transformer.SparseKVFormat.SCALED_FP8 and v_dim >= 512
         chunks = (256, 128, 64, 32) if wide_latent else (128, 64, 32)
         k_chunk = next((c for c in chunks if idx.shape[-1] % c == 0), 32)
@@ -415,28 +406,13 @@ class SparseKvTransport:
         metadata=None,
         overlap_resources=None,
     ) -> MlaKvCache | ttnn.Tensor:
-        """On-device read-back of the chunked KVPE prefix for sparse attention, as ONE full-mesh snake
-        gather. The cache is ND-sharded / block-cyclic across SP*TP in the op's format (BF16 or packed
-        scaled FP8, ROW_MAJOR); sparse_sdpa consumes it replicated and remaps natural-position indices to
-        physical block-cyclic pages in-kernel (invP), so the buffer is LEFT in block-cyclic order -- no
-        host reorder.
+        """Gather the active slot's KV prefix into the shared sparse SDPA buffer.
 
-        Each device holds seq_len/(sp*tp) rows in SP-major (sp_coord*tp + tp_coord) order. The snake ring
-        gathers with sp_axis outermost (full_mesh_outer_axis), so it reassembles that order directly on
-        either SP axis -- no TP-inner stage, no intermediate allocation, and the result lands in the
-        persistent scratch rather than being transient. Same linear chip-major buffer that sparse_sdpa
-        decodes with block_cyclic_cache_tp_sharded=True; each rank's rows start at rank * rows / (sp*tp),
-        rows = the scratch's (_sparse_kv_gather_rows), which bounds the prefix a layer may gather.
-
-        SLOT SELECT IN THE GATHER: the persistent cache's per-chip shape is [B, 1, seq_len_local,
-        row_width], B = num_users*num_layers (user-major slots). The all-gather offsets its input pages to
-        the active (user, layer) cache slot and packs only that slot's valid prefix into the model-owned
-        [1, 1, rows, row_width] output scratch. It never transports the other B-1 slots, avoiding
-        the ~5 GB full-cache gather at 78 layers. The gathered KV is batch-1, so sparse_sdpa needs no
-        cache_batch_idx.
-
-        The prefix is rounded to a whole block-cyclic slab; sparse SDPA only dereferences current top-k
-        indices, so its unwritten suffix is never consumed."""
+        The full-mesh gather orders the SP × TP sequence stripes with SP outermost.
+        Rank r writes at r * rows / (sp * tp) in the single-slot buffer, where rows
+        is the scratch capacity. Sparse SDPA maps its selected indices to these
+        block-cyclic pages, so only the slabs containing the live prefix need to move.
+        """
         raw = isinstance(kvpe_cache, ttnn.Tensor)
         storage = kvpe_cache if raw else kvpe_cache.storage
         slot_lo = cache_batch_idx if storage.shape[0] > 1 else 0
@@ -445,10 +421,7 @@ class SparseKvTransport:
         # Block-cyclic storage is meaningful only in whole global slabs; the slab is sp-wide because
         # block_cyclic_chunk_local is the per-SP-ROW width (each chip holds 1/tp of it).
         slab_global = block_cyclic_chunk_local * self.sp_factor
-        # Trace-safe extent: populated_global GROWS per chunk, so a capture would bake this chunk's value
-        # into the gather's runtime args and every replay would re-gather only the captured prefix, leaving
-        # later chunks attending an unpopulated tail. Hand over the chunk start instead and let the reader
-        # derive the extent (and its own page partition) on-device from the same closed form the host uses.
+        # Derive the growing prefix from the live chunk start on each replay.
         extent_kwargs = (
             {"gathered_prefix_tensor": metadata[1], "gathered_slab_global": slab_global}
             if metadata is not None
@@ -460,12 +433,7 @@ class SparseKvTransport:
             }
         )
         assert metadata is not None or extent_kwargs["gathered_dim_size"] > 0
-        # Trace-safe slot select: hand over the 1-element slot_id (USER id) tensor instead of the host
-        # scalar, and let the reader recompose user_id * layer_num + layer_idx on-device. A host
-        # input_batch_index is re-patched per dispatch and a replay never re-runs that patch, so every
-        # replay would gather the slot that was live at capture time -- while the KV WRITE above, being
-        # metadata-driven, lands in the correct slot. Wrong-slot attention, with no error.
-        # Single-slot caches keep the scalar form: there is no slot to get wrong.
+        # Resolve user_id * layer_num + layer_idx on device so a replay reads the slot it writes.
         slot_meta_kwargs = (
             {
                 "input_batch_index_tensor": metadata[0],
@@ -477,18 +445,12 @@ class SparseKvTransport:
         )
         output = self._sparse_kv_gather_buffer
         assert output is not None
-        # Preconditions of the full-mesh gather -- wrong here means a silently misordered gather.
-        # No assert_full_mesh_stripe_order: the gather below passes full_mesh_outer_axis=sp_axis, so it orders its
-        # ranks by physical coordinates (SP outermost), the stripe order on either SP axis, not by the cache's
-        # row-major label.
-        # A cache still declaring the legacy kv-head-on-TP layout reports too few stripes and would
-        # under-gather. This is the assertion that catches an allocator which forgot tp_axis.
+        # The gather orders ranks by physical coordinates and needs one sequence stripe per chip.
         assert self._declared_seq_shard_factor(storage) == stripes, (
             f"TP-deduped KVPE cache declares {self._declared_seq_shard_factor(storage)} dim-2 stripes, "
             f"expected sp*tp = {stripes} -- allocate the cache with tp_axis set"
         )
-        # One snake across both mesh axes, so only Fabric2D can route it. FABRIC_1D reaches the op and
-        # fails its generic neighbor proof instead, which names the symptom rather than this cause.
+        # A single snake through both mesh axes requires Fabric2D.
         fabric = ttnn.get_fabric_config(self.mesh_device)
         assert fabric in (
             ttnn.FabricConfig.FABRIC_2D,
@@ -506,9 +468,7 @@ class SparseKvTransport:
             **slot_meta_kwargs,
             **extent_kwargs,
         )
-        # Externally scheduled resources (#54740): when the caller is overlapping index selection with
-        # this gather, the gather runs on its own sub-device core grid and signals through the two
-        # semaphores instead of owning the whole compute rectangle. None = the standalone path.
+        # When overlapping index selection, the gather uses its own grid and semaphore pair.
         if overlap_resources is not None:
             gather_kwargs.update(
                 subdevice_id=overlap_resources.gather_subdevice_id,

@@ -40,11 +40,9 @@ EXPERT_PAD = 32  # rows of each expert's token group are zero-padded to a multip
 
 
 def fp8_roundtrip(x: torch.Tensor, amax_floor: float = 0.0) -> torch.Tensor:
-    """Diagnostic E4M3FN quantization with power-of-two scales per 128 channels.
+    """Quantize 128-channel groups to E4M3FN with power-of-two scales.
 
-    Mirrors the group sizes and upward rounding of the indexer and sparse MQA
-    cache in Mistral5-NemoChonk-Preview at 16916ca8d880. This isolates storage
-    loss from GEMM and accumulation differences.
+    Round each scale up to isolate cache storage error from GEMM and accumulation error.
     """
     rounded, scale = scaled_fp8_groups(x, amax_floor=amax_floor)
     return (rounded.float() * scale).reshape_as(x)

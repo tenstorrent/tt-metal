@@ -72,5 +72,4 @@ class HybridKvCaches(MlaKvCaches):
     kda_states: Optional[KdaStates] = None
 
 
-# Existing Kimi callers construct the same object directly.
 KimiK3KvCaches = HybridKvCaches

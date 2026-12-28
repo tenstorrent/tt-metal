@@ -907,7 +907,6 @@ def _mla_case(mesh, chunk, length, sp_axis, *, rotated, request=None, config=Non
         return fields(kv[:end], idx[:end])
 
     def reference(hidden):
-        # Keep existing CPU oracle keys and their input generation (FP32 then BF16 for accuracy).
         name = f"{tag}_rot{len(hidden)}_funcidx" if rotated else f"{tag}_funcidx"
         y, kv, ids = run_cpu_reference(
             config, weights, hidden[None], len(hidden), cpu_ref_cache_dir(variant), cache_tag=name
@@ -1100,7 +1099,6 @@ def test_sparse_mla_rotated_chunked(
     _check_attention(mesh_device, setup, seq_len, batches, rotated=True)
 
 
-# Keep every original cache-format parameter. Each builder receives the same independent inputs.
 @pytest.mark.parametrize(
     "variant, mesh_device, seq_len, device_params, cache_format, build, query_dtype",
     [

@@ -27,8 +27,7 @@ class FlashLayer:
         self.ffn = cfg["ffn_layer_types"][layer]
         eps = cfg["rms_norm_eps"]
 
-        # Like Kimi K3, reserve a single RMSNorm semaphore pair for the maximum
-        # per-chip height before any live-prefix activations enter the trace.
+        # Reserve one RMSNorm semaphore pair at maximum height before tracing any live prefix.
         norm_rows = CHUNK * stage.forward_chunks // mesh.shape[0] if stage.forward_chunks > 1 else None
 
         def read(name):

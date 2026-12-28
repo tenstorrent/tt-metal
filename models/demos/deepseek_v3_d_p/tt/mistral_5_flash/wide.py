@@ -64,8 +64,7 @@ class TtWideRead:
             use_fused=True,
             row_capacity=row_capacity,
         )
-        # As in Kimi / GLM MLA, reserve the persistent semaphore pair
-        # before temporary L1 tensors can fragment space for the GDP relay.
+        # Reserve the semaphore pair before temporary tensors fragment the L1 space needed by the GDP relay.
         norm = self.distributed
         norm.tt_ccl.preallocate_fused_rmsnorm_resources(
             [1, 1, row_capacity or CHUNK // mesh.shape[0], width // mesh.shape[1]],

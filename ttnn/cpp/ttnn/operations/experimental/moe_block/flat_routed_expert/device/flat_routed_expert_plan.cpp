@@ -430,8 +430,7 @@ FlatRoutedExpertPlan make_plan(
     // (I 3072): 64 x 3 units; V4.1-Flash (I 2304): 48 x 3 units (64 cores would leave the slowest with 3 as well);
     // I 640: 40 x 1 unit
     bool found = false;
-    // In a nongated expert the same workers own whole up tiles. No duplicated gate
-    // weights or 16-column gate/up interleave. All h and down scheduling is unchanged.
+    // Nongated workers own whole up tiles without interleaved gate columns.
     p.nongated = cfg.activation.kind == ExpertActivationKind::Relu2Softcap;
     const uint32_t projections = p.nongated ? 1 : 2;
     const uint32_t tiles = projections * p.intermediate_tiles, slots = p.dram_banks;

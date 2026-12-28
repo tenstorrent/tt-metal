@@ -97,9 +97,9 @@ layout options.
 ## Flash two-matrix projection
 
 With `relu2_softcap`, each expert uses two matrices. Its intermediate is
-`relu(16 * tanh((x @ Wu) / 16)) ** 2`. The optional `split_down_k` layout adapts the
-[Flash experiment](https://github.com/tenstorrent/tt-metal/commit/25184ecc2111010f3c737cdbe31ffaf7c7d52d56)
-for the 1,536 × 7,168 BFP4_B weights, BFP8_B x and h, four row tiles, and row-major BF16 output.
+`relu(c * tanh((x @ Wu) / c)) ** 2` with the configured softcap `c` (16 for Flash).
+The optional `split_down_k` layout splits the down projection across eight workers
+for 1,536 × 7,168 BFP4_B weights, BFP8_B x and h, four row tiles and row-major BF16 output.
 
 The 56 up cores feed six teams of eight down cores. Within a team, each core multiplies 28 of the
 224 K tiles by the team's eight output columns. The NCRISC in `ksplit_rs.hpp` exchanges BF16

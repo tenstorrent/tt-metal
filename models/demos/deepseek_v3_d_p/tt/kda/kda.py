@@ -169,8 +169,7 @@ def tp_gather_resources(mesh_device: ttnn.MeshDevice, rows: int, width: int) -> 
 def tp_gather_matmul_kwargs(mesh_device, rows, width, tuned, grid, topology, axis, num_links, *, k_block=None):
     """Persistent TP gather and matmul arguments shared by KDA and Flash projections.
 
-    The ring must divide each local input shard into whole K blocks. Flash's
-    44-tile shard uses 11 per block where its standalone matmul used eight.
+    The ring requires whole K blocks per input shard. Flash partitions 44 tiles into four blocks of 11.
     """
     links = max(1, min(num_links, grid.y // 2))
     return dict(
