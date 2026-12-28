@@ -80,60 +80,18 @@ The [integration guide](blaze.md) covers separate two-rank runs.
    power class. Report end-to-end rates separately for F1 and F4 with real token counts,
    user count, fill and drain, and per-bank memory at 64 slots.
 
-## Preview results and limitations
+## Qualification
 
-### One user, 64 slots allocated
+The [SC1 performance gates](blaze.md#shared-launcher) measure one `code_debug`
+request with 64 slots allocated. After ten warm-up chunks, F1 runs 408 forwards
+and F4 runs 102. Both cover 1,044,480 tokens. Time to first token measures
+prefill through the last acknowledgment. Setup and decode are excluded.
 
-On one 14 kW Galaxy, revision `e1b16f2bb7b` processed the same 1,044,480-token
-`code_debug` request once per width after ten warm-up chunks. F1 ran 408 forwards.
-F4 packed the same user's chunks into 102 forwards. Time to first token (TTFT)
-measures prefill through the last acknowledgment, excluding setup and decode.
-The final window spans four F1 chunks or eight F4 forwards. Replaying these measurements through the
-[performance gates](blaze.md#shared-launcher) passed all 17 checks per width across six probes.
+Test full capacity separately. A 1,048,576-token slot ends with a partial
+1,536-token chunk. Check all four state types before and after retirement,
+then compare a shorter request reusing the slot with a fresh slot.
 
-| Measurement | F1 | F4 |
-| --- | ---: | ---: |
-| Whole request | 36,632 tokens/s | 41,694 tokens/s |
-| TTFT at 1,044,480 tokens | 28.513 s | 25.051 s |
-| Elapsed at 51,200 tokens | 1.174 s | 1.109 s |
-| Final window | 31,997 tokens/s | 36,616 tokens/s |
-| Sum of stage times per chunk in the final window | 158.184 ms | 140.426 ms |
-| Free MiB per bank after capture, top / bottom | 239.6 / 327.6 | 182.1 / 270.2 |
-
-### Earlier capacity and slot reuse checks
-
-These runs preceded the return to full-width KV transport. Short prompt times are
-medians of three warm runs. The 1M run used distinct deterministic tokens per user
-and included native d-gen retirement. Both timers exclude setup, state validation,
-transfer and decode.
-
-| Measurement | F1 | F4 |
-| --- | ---: | ---: |
-| 50,000 tokens, one user | 1.174 s | 1.107 s |
-| 51,200 tokens, one user | 1.178 s | 1.110 s |
-| 2,560 tokens each, 64 users | 45,790 tokens/s | 53,573 tokens/s |
-| 10,240 tokens each, 64 users | 46,268 tokens/s | 55,724 tokens/s |
-| 1,048,576 tokens each, 64 users | 35,373 tokens/s | 39,435 tokens/s |
-| Free MiB per bank after capture, top / bottom | 246.3 / 334.3 | 192.7 / 280.8 |
-
-After retirement all 64 slots accepted fresh prompts. Each width transferred
-84,992,000 bytes from slot 63 to a simulated KV Manager receiver. The 52-layer
-prefix matched the independent device read. All 13,312 field digests matched
-between F1 and F4 for the final 1,536 KV rows, the fresh 2,560-token prefix and
-both complete GDN states at each boundary. Every field had 64 distinct values.
-The final finite scan covers DSA layer 48 and GDP layer 51.
-
-### Open checks
-
-- On 27 December each width missed 152 of 44,086 high-margin predictions. A separate 7,680-token
-  check missed 9 of 116 state fields per width.
-- Of 144 earlier isolated MoE calls, 144 passed against stored weights, 127 against
-  the original checkpoint and 84 met all timing limits. L41 missed three of four
-  checkpoint cases in the two-stage replay, with a peak NRMSE of 0.11185.
-- The L48 sparse attention check missed the 0.10 NRMSE limit on a synthetic
-  641-token continuation after 2,560. The effect of the top-k selection alone
-  measured 0.08249. With matching IDs the device measured 0.06420. The combined
-  error was 0.1035. The three-chunk test on recorded layer inputs passed in F1 and F4.
-- The recorded L23 and L32 DSA replays and the synthetic MoE tail exceeded
-  isolated timing limits. The [block guide](blocks.md) describes the inputs and limits.
-- Three local greedy prompts passed. A live decoder still needs to verify continuation.
+Performance, checkpoint accuracy and decode continuation are independent
+requirements. The checkpoint state, high-margin prediction and isolated
+[block checks](blocks.md) still have open failures. A live decoder must
+also verify continuation.

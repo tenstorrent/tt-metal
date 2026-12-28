@@ -17,8 +17,7 @@ namespace ckernel::sfpu {
 // same vector of all three channels together in FP32 DEST.
 constexpr uint32_t vectors_per_tile = 32;
 
-// Keep the original FP32 rounding after each multiply. Letting the compiler
-// contract a product and the following add changes BF16 ties in the writer.
+// Round each product to FP32. Contracting the multiply and add changes BF16 ties in the writer.
 inline sfpi::vFloat mul_rounded(sfpi::vFloat a, sfpi::vFloat b) {
     return __builtin_rvtt_sfpmul(a.get(), b.get(), SFPMAD_MOD1_OFFSET_NONE);
 }

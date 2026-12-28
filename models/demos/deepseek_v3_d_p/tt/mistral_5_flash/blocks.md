@@ -93,11 +93,9 @@ the full [local checks](README.md#local-checks) for qualification.
 | GDP | Three updates per token. BFP8_B input and output weights with HiFi2 and HiFi3 respectively. The relay stores and transfers only the 128×64 FP32 carry for each head. The convolution keeps three BF16 samples per channel. Preparation and scan use HiFi4, with HiFi3 relay. |
 | MoE | [BF16 router weights](../../../../../ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/head_weights.cpp) with FP32 bias and logits. The [router matmul](../../../../../ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/compute/shared_expert_compute.cpp) uses HiFi3. Shared BFP8_B experts use HiFi2. Routed W1 and W2 use BFP4_B and LoFi. ReLU squared with soft cap 16 is fused into the up pass. |
 
-Expert placement spreads positively correlated router rows across chips. On a held-out
-10,240-token coding prompt, mean MoE time across all 36 layers fell from 1.356 to
-1.306 ms at F1 and 3.580 to 3.400 ms at F4 versus `block_order_perm`. Positive
-cosine similarity needed no exponent. Powers 2, 4 and 8 were all slower. This
-permutation changes weight placement, so a cache from a different order cannot serve it.
+The [expert placement](moe.py) uses positive cosine similarity between router rows
+to separate experts likely to receive the same tokens. The weight cache must match
+this permutation because it determines which chip owns each expert.
 
 ## Feed-forward and attention timings
 
@@ -124,10 +122,6 @@ bash "$launcher" --half top -- \
 bash "$launcher" --half top -- "$moe::test_moe_block_perf" \
     -k "mistral_5_flash and checkpoint and L5 and not packed" -s
 ```
-
-For an existing compact trace missing inputs, recover the standalone extractor with
-`git show f6b18ad7988:models/demos/deepseek_v3_d_p/tests/mistral_5_flash/block_inputs.py > "$work/block_inputs.py"`.
-Run `python "$work/block_inputs.py" --help` to choose the layer, chunk and optional offline BFP4_B report.
 
 Set `M5_SWEEP_BLOCKS=1` to enumerate every layer for each isolated test.
 For FFN, KDA and DSA select `stage0` or `stage1`. For MoE select `checkpoint`
@@ -249,8 +243,8 @@ each filter to long contexts.
 L23 and L32 use captured inputs at 512,000 and the shared synthetic prompt at
 512,000 and 1,044,480 prior tokens. The latter is the last aligned full chunk.
 Only this diagnostic reserves extra rows to force HBAG. Compare dispatch with
-HBAG on the same populated cache. Both versions of Flash already use dispatch
-at these depths, so comparing buffer sizes measures a different effect.
+HBAG on the same populated cache. At these depths the serving
+path uses dispatch. Changing the gather buffer size alone leaves that path unchanged.
 
 The last 32-aligned gather can end at 176,608, rounded to 176,640 rows. Dispatch can
 need 160 × 2,048 distinct rows per chip. One shared scratch buffer holds the larger
@@ -265,11 +259,15 @@ accepts a query padded to \`[0, Q, 0]\`, so only the keys contribute to the
 attention scores. Keep the scale at 1/16 and use the first 256 channels of
 the weighted sum for V. Both transports carry the full 656-byte row.
 
-### Preparing a new capture
+### Capture format
 
-Use the [archived capture tool](https://github.com/tenstorrent/tt-metal/blob/aa380f63b74/models/demos/deepseek_v3_d_p/tests/mistral_5_flash/pipeline/generate.py)
-in its own checkout for a new coding prompt. The block tests consume the saved
-capture in `M5_DSA_TRACE` across all 12 layers. Keep token IDs and activations private.
+The [attention case](../../tests/prefill_cases/mistral_5_flash.py) reads the
+following private artifacts from `M5_DSA_TRACE` for all 12 DSA layers.
+
+- `metadata.json` contains the 517,120 prompt IDs in `token_ids`. The suite
+  checks their count and hash.
+- `decoder_io/attention_input_layer_{layer}/` contains sharded BF16 layer inputs.
+- `selected/{start}-L{layer}.safetensors` stores selected KV row IDs under `ids`.
 
 ## Roofline and capacity
 

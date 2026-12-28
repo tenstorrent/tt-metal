@@ -42,7 +42,7 @@ def moe_forward_kwargs(chunks, metadata_msg=None):
 
 @dataclass(frozen=True)
 class _Expert:
-    """Dequantize only the projections requested by the donor's bounded gather batch."""
+    """Dequantize only the projections requested by the current expert gather batch."""
 
     source: CheckpointExperts
     expert: int

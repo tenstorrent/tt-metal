@@ -101,7 +101,7 @@ def test_flat_gather_layout(mesh):
 
 @pytest.mark.parametrize("nongated,units", [(False, 0), (False, 2), (True, 0)])
 def test_batch_sources(nongated, units):
-    # Two down workers per matrix, one bank each. No K split on the legacy plan.
+    # Two down workers per matrix, one bank each, without a K split.
     layout = dict(
         nongated=nongated,
         units_per_core=units,

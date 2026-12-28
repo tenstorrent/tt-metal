@@ -388,7 +388,7 @@ _LAYOUTS = {
 @pytest.mark.parametrize("width,heads_per_core", [(32, 2), (64, 2), (96, 2), (64, 1)])
 @pytest.mark.parametrize("compact", [False, True], ids=["square", "compact"])
 def test_relay_raw_output(mesh_device, layout, width, compact, heads_per_core):
-    """Compare a narrowed correction and an owner-sharded slab with the original square FP32 relay."""
+    """Compare a narrowed correction and an owner-sharded slab with the square FP32 relay."""
     start, end, actual_start, actual_end = _bounds(mesh_device, "split-bounded")
     # Keep the correction grid constant while varying the number of relay workers.
     extra = _HEADS // 2 if heads_per_core == 1 else 0
@@ -402,8 +402,7 @@ def test_relay_raw_output(mesh_device, layout, width, compact, heads_per_core):
     assert tuple(carry.shape) == (_HEADS, _KEY, _KEY)
     transforms.assert_matches_reference(output, carry, actual_start, start, end)
 
-    # Run the original square correction with the same state and transforms.
-    # Keep the bitwise test independent of the analytical tolerances above.
+    # Check the square correction bitwise with the same state and transforms.
     transforms.norm = RawOutput(_HEADS // 2, _KEY)
     full, full_carry = _run(relay, transforms, actual_start, actual_end)
     for name, expected, actual, columns in (("rows", full, output, width), ("carry", full_carry, carry, _KEY)):

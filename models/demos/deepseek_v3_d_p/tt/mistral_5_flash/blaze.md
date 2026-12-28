@@ -47,15 +47,15 @@ to a recording available on the host.
 | `sc1_4x4` | 7,680-token Flash reference, or the exact whole-chunk prefix set by `PREFILL_REQUEST_LEN` | All four state types on both ranks. Each must reach PCC 0.99 and NRMSE at most 0.10. |
 | `sc1_4x4_perf` | Flash token IDs for 1,044,480 tokens | One request. Drain layer acknowledgements, require a throughput measurement and check finite outputs. |
 
-For a new performance recording, use the [original prompt converter](https://github.com/tenstorrent/tt-metal/blob/f6b18ad7988/models/demos/deepseek_v3_d_p/scripts/mistral_5_flash/retokenize_prompt.py)
-with the GLM 5.3 source trace, its tokenizer, the Flash checkpoint and an empty destination.
-Keep the resulting token IDs and source hashes together.
+For performance, retokenize the GLM 5.3 `code_debug` prompt with the Flash
+tokenizer. Save exactly 1,044,480 Flash IDs in the `token_ids` array of
+`$PREFILL_TRACE_DIR/metadata.json` and keep the source hashes alongside it.
 
 Pass `mistral_5_flash` and the configuration as the two arguments. Append
 `--variant packed` for F4. The performance run uses the Mistral Large 4 probes.
 The [14 kW baselines](../../../common/prefill/runners/ci/perf_baselines.json) gate each width
-at all six probes. Each target is the median of three local Galaxy runs per width at
-`a9c920a9157` with 64 slots. F4 packs four consecutive chunks of one prompt.
+at all six probes. Each target uses the median of three local Galaxy runs
+per width with 64 slots. F4 packs four consecutive chunks of one prompt.
 
 | Probe | Tokens through probe | F1 tok/s | F1 TTFT (s) | F1 ms/chunk | F4 tok/s | F4 TTFT (s) | F4 ms/chunk |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -86,8 +86,6 @@ done
 ```
 
 The local `test_embedding_and_readout` case compares the embedding, sampled vocabulary logits and last tile.
-The standalone prompt, latency and export tools are archived at
-[aa380f63b74](https://github.com/tenstorrent/tt-metal/tree/aa380f63b74/models/demos/deepseek_v3_d_p/tests/mistral_5_flash).
 For worker state comparisons, set `PREFILL_TRACE_DIR` to a [recording](../../reference/mistral_5_flash/golden.py)
 with matching checkpoint, token IDs, layer records and exact length.
 
@@ -143,18 +141,7 @@ PREFILL_LIVE_BOUNDARIES=1 python -m pytest \
     -k "$PREFILL_MODEL" -rs
 ```
 
-Native d-gen cancellation and full-depth qualification are optional external-client
-checks. To repeat them, use the matching archived drivers with the worker and
-producer environments above. Set `M5_RUNTIME_PYTHON` to the interpreter containing
-the d-gen bindings. Start a new worker between the two runs.
-
-```bash
-export M5_LIVE_BOUNDARIES=1 M5_DGEN_BOUNDARY="$work/dgen_boundary.py"
-git show aa380f63b74:models/demos/deepseek_v3_d_p/tests/mistral_5_flash/pipeline/dgen_boundary.py > "$M5_DGEN_BOUNDARY"
-git show f6b18ad7988:models/demos/deepseek_v3_d_p/tests/mistral_5_flash/pipeline/test_handoff.py > "$work/test_handoff.py"
-M5_RUNTIME_CANCEL=1 python -m pytest "$work/test_handoff.py"
-# Restart the worker.
-M5_RUNTIME_FULL_DEPTH=1 python -m pytest "$work/test_handoff.py"
-```
-
-These checks cover prefill through retirement. Decode continuation requires a separate consumer.
+Verify cancellation and full-depth retirement with a native d-gen client.
+Wait for outstanding layer completions to drain before reusing a slot.
+Compare the new prefix with a fresh slot, then verify continuation with the
+decode consumer.
