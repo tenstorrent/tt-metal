@@ -50,7 +50,8 @@ inline void _llk_unpack_reduce_mop_config_(
     const std::uint32_t buf_desc_id_1,
     const TensorShape& tensor_shape,
     const std::uint32_t num_tiles,
-    const bool clear_data_src)
+    const bool clear_data_src,
+    const bool init_clear_src = false)
 {
     constexpr bool swap_operands          = reduce_swaps_operands<POOL_TYPE, REDUCE_DIMENSION>();
     constexpr std::uint32_t data_unpacker   = swap_operands ? p_unpacr::UNP_B : p_unpacr::UNP_A;
@@ -58,7 +59,7 @@ inline void _llk_unpack_reduce_mop_config_(
 
     const std::uint32_t num_faces = tensor_shape.total_num_faces();
     const bool needs_clear        = (tensor_shape.face_r_dim < MAX_FACE_R_DIM || clear_data_src);
-    const bool per_face_clear     = clear_data_src || (needs_clear && !_llk_unpack_reduce_can_init_clear_<POOL_TYPE, REDUCE_DIMENSION>(tensor_shape));
+    const bool per_face_clear     = clear_data_src || (needs_clear && !(init_clear_src && _llk_unpack_reduce_can_init_clear_<POOL_TYPE, REDUCE_DIMENSION>(tensor_shape)));
 
     const auto scaler_fmt = static_cast<DataFormat>((ckernel::trisc::bd_table_word0_shadow[buf_desc_id_1] & BUFFER_DESCRIPTOR_TABLE_REG0_TILE_FORMAT_MASK) >> BUFFER_DESCRIPTOR_TABLE_REG0_TILE_FORMAT_SHAMT);
     const bool scaler_is_float = (scaler_fmt == DataFormat::Float16_b || scaler_fmt == DataFormat::Float16 || scaler_fmt == DataFormat::Float32);
@@ -133,6 +134,7 @@ inline void _llk_unpack_reduce_mop_config_(
  * @param tensor_shape: Input tile shape
  * @param num_tiles: Number of tiles unpacked per execute call (default NUM_TILES)
  * @param clear_data_src: Force per-face data bank clear (required for MxFp4_2x)
+ * @param init_clear_src: Opt-in init-time ALL_BANKS ZEROSRC for partial-row non-2x tiles (default false; safe only when no previous op is still reading SrcA/SrcB)
  * @note Pair with @ref _llk_math_reduce_init_ on TRISC1 and @ref _llk_unpack_reduce_ for execution.
  */
 template <PoolType POOL_TYPE, ReduceDim REDUCE_DIMENSION>
@@ -141,7 +143,8 @@ inline void _llk_unpack_reduce_init_(
     const std::uint32_t buf_desc_id_1,
     const TensorShape tensor_shape,
     const std::uint32_t num_tiles = NUM_TILES,
-    const bool clear_data_src     = false)
+    const bool clear_data_src     = false,
+    const bool init_clear_src     = false)
 {
     // The tiny tile strided reduce init leaves these set, clear them so this unpack writes every row.
     cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_NO_WRITE_RMW, 0);
@@ -164,7 +167,7 @@ inline void _llk_unpack_reduce_init_(
     TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_FACE_ROW_SEL, p_unpacr::UNP_A, 0);
     TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_FACE_ROW_SEL, p_unpacr::UNP_B, 0);
 
-    if (tensor_shape.face_r_dim < MAX_FACE_R_DIM && !clear_data_src)
+    if (init_clear_src && _llk_unpack_reduce_can_init_clear_<POOL_TYPE, REDUCE_DIMENSION>(tensor_shape) && !clear_data_src)
     {
         // Partial-row non-2x tiles only overwrite rows 0..face_r_dim-1; clear both SrcA/SrcB banks once on TRISC0
         // at init so rows outside face_r_dim hold clean padding and no stale 2x-format tags remain before TILE_LOOP.
@@ -186,7 +189,7 @@ inline void _llk_unpack_reduce_init_(
         }
     }
 
-    _llk_unpack_reduce_mop_config_<POOL_TYPE, REDUCE_DIMENSION>(buf_desc_id_0, buf_desc_id_1, tensor_shape, num_tiles, clear_data_src);
+    _llk_unpack_reduce_mop_config_<POOL_TYPE, REDUCE_DIMENSION>(buf_desc_id_0, buf_desc_id_1, tensor_shape, num_tiles, clear_data_src, init_clear_src);
 }
 
 /**
