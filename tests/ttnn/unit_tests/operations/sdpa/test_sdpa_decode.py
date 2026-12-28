@@ -567,17 +567,30 @@ def test_sdpa_decode_head_dim_not_divisible_by_dst_size(device, d, reset_seeds):
 
 
 @pytest.mark.parametrize(
-    "cur_pos_ranges, cur_pos_rows, grid_size, covered",
+    "layout, cur_pos_ranges, cur_pos_rows, row_repeat, grid_size, covered",
     [
-        ([((0, 0), (7, 0))], 8, (8, 1), True),
-        ([((0, 0), (4, 0)), ((0, 1), (2, 1))], 8, (5, 2), True),
-        ([((0, 0), (3, 0))], 4, (8, 1), False),
-        ([((0, 1), (7, 1))], 8, (8, 1), False),
-        ([((0, 0), (7, 0))], 4, (8, 1), False),
+        ("height", [((0, 0), (7, 0))], 8, 1, (8, 1), True),
+        ("height", [((0, 0), (4, 0)), ((0, 1), (2, 1))], 8, 1, (5, 2), True),
+        ("height", [((0, 0), (3, 0))], 4, 1, (8, 1), False),
+        ("height", [((0, 1), (7, 1))], 8, 1, (8, 1), False),
+        ("height", [((0, 0), (7, 0))], 4, 1, (8, 1), False),
+        # Block shards [1, b] of a [2, 4b] tensor sit on the 4x2 grid, of an [8, b] tensor down column 0
+        ("block", [((0, 0), (3, 1))], 2, 4, (4, 2), True),
+        ("block", [((0, 0), (7, 7))], 8, 1, (8, 1), False),
     ],
-    ids=["sdpa_grid", "active_cores_only", "half_of_sdpa_grid", "other_row", "fewer_shards_than_cores"],
+    ids=[
+        "sdpa_grid",
+        "active_cores_only",
+        "half_of_sdpa_grid",
+        "other_row",
+        "fewer_shards_than_cores",
+        "block_on_sdpa_grid",
+        "block_down_one_column",
+    ],
 )
-def test_sdpa_decode_sharded_cur_pos_coverage(device, cur_pos_ranges, cur_pos_rows, grid_size, covered, expect_error):
+def test_sdpa_decode_sharded_cur_pos_coverage(
+    device, layout, cur_pos_ranges, cur_pos_rows, row_repeat, grid_size, covered, expect_error
+):
     """
     A sharded cur_pos is read in place on every active SDPA core, so each of them must hold a copy.
     K is zero and V[t] = t / 256, so user b's output is cur_pos[b] / 512 everywhere.
@@ -585,10 +598,16 @@ def test_sdpa_decode_sharded_cur_pos_coverage(device, cur_pos_ranges, cur_pos_ro
     b, nh, nkv, s, d = 8, 8, 1, 256, 128
     positions = [37, 77, 117, 157, 197, 237, 250, 201]
 
-    def height_sharded(ranges):
-        grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(*start), ttnn.CoreCoord(*end)) for start, end in ranges])
+    def sharded(ranges, layout="height"):
+        grid = ttnn.CoreRangeSet(
+            [ttnn.CoreRange(ttnn.CoreCoord(*start), ttnn.CoreCoord(*end)) for start, end in ranges]
+        )
         shard_spec = ttnn.ShardSpec(grid, [1, b], ttnn.ShardOrientation.ROW_MAJOR)
-        return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard_spec)
+        memory_layout = {
+            "height": ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+            "block": ttnn.TensorMemoryLayout.BLOCK_SHARDED,
+        }
+        return ttnn.MemoryConfig(memory_layout[layout], ttnn.BufferType.L1, shard_spec)
 
     def int32_rows(rows, memory_config):
         return ttnn.from_torch(
@@ -610,9 +629,9 @@ def test_sdpa_decode_sharded_cur_pos_coverage(device, cur_pos_ranges, cur_pos_ro
     # Leave another position in free L1, where a core without a shard would read it.
     device_grid = device.compute_with_storage_grid_size()
     num_cores = device_grid.x * device_grid.y
-    stale = int32_rows([[3] * b] * num_cores, height_sharded([((0, 0), (device_grid.x - 1, device_grid.y - 1))]))
+    stale = int32_rows([[3] * b] * num_cores, sharded([((0, 0), (device_grid.x - 1, device_grid.y - 1))]))
     ttnn.deallocate(stale)
-    cur_pos = int32_rows([positions] * cur_pos_rows, height_sharded(cur_pos_ranges))
+    cur_pos = int32_rows([positions * row_repeat] * cur_pos_rows, sharded(cur_pos_ranges, layout))
 
     def decode():
         return ttnn.transformer.scaled_dot_product_attention_decode(

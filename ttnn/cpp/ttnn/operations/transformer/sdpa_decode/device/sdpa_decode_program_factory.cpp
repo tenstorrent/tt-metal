@@ -383,18 +383,17 @@ ProgramDescriptor SdpaDecodeDeviceOperation::create_descriptor(
     // A sharded cur_pos (read when causal) or page_table is read in place (aliased CB) on every active core, so each
     // active core must hold its own copy; idle cores return before reading them.
     auto check_index_on_active_cores = [&](const auto& t, const char* name) {
-        const auto& spec = t.shard_spec().value();
-        const uint32_t num_shards = tt::div_up(t.physical_volume() / t.padded_shape()[-1], spec.shape[0]);
-        const auto data_cores =
-            corerange_to_cores(spec.grid, num_shards, spec.orientation == tt::tt_metal::ShardOrientation::ROW_MAJOR);
+        // The cores the buffer places shards on: block sharding does not fill the grid in row order.
+        const auto distribution = t.tensor_spec().compute_buffer_sharding_args().buffer_distribution_spec();
+        TT_FATAL(distribution.has_value(), "Sharded {} has no buffer distribution", name);
+        const auto& data_cores = distribution->cores_with_data();
         for (const auto& core : core_group) {
             TT_FATAL(
                 std::find(data_cores.begin(), data_cores.end(), core) != data_cores.end(),
-                "Sharded {} must hold a copy on every active SDPA core, but core {} has none (shard grid {}, {} shards)",
+                "Sharded {} must hold a copy on every active SDPA core; core {} has none ({} cores hold its shards)",
                 name,
                 core,
-                spec.grid,
-                num_shards);
+                data_cores.size());
         }
     };
     if (is_cur_pos_tensor_sharded && is_causal) {

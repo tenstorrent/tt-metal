@@ -317,3 +317,91 @@ def test_paged_fused_update_cache_sharded_update_idxs_coverage(idx_grid, idx_row
         for user in range(num_users):
             expected[user, 0, positions[user]] = row_values[user]
         assert torch.equal(ttnn.to_torch(cache).float(), expected)
+
+
+@pytest.mark.parametrize(
+    "input_grids, covered",
+    [
+        ((((0, 0), (0, 3)), ((0, 4), (0, 7))), True),
+        ((((0, 0), (3, 0)), ((4, 0), (7, 0))), False),
+    ],
+    ids=["block_page_table_on_input_cores", "block_page_table_off_input_cores"],
+)
+def test_paged_fused_update_cache_block_sharded_page_table_coverage(input_grids, covered, device, expect_error):
+    """
+    A sharded page_table is read in place on every input core. Block shards [32, 16] of a [256, 16] page table on an
+    8x8 grid sit down column 0, so input cores in column 0 hold them and input cores on row 0 do not.
+    """
+    num_users, head_dim, block_size, blocks_per_seq = 4, 64, 32, 16
+    num_blocks = num_users * blocks_per_seq
+    positions = [5, 40, 77, 100]
+    torch.manual_seed(0)
+    page_table = torch.randperm(num_blocks).reshape(num_users, blocks_per_seq)
+
+    def sharded(layout, start, end, shard_shape):
+        grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(*start), ttnn.CoreCoord(*end))})
+        shard_spec = ttnn.ShardSpec(grid, list(shard_shape), ttnn.ShardOrientation.ROW_MAJOR)
+        return ttnn.MemoryConfig(layout, ttnn.BufferType.L1, shard_spec)
+
+    def uint16_rows(rows, memory_config):
+        return ttnn.as_tensor(
+            rows, device=device, dtype=ttnn.uint16, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=memory_config
+        )
+
+    # Leave another block id in free L1, where a core without a shard would read it.
+    grid_size = device.compute_with_storage_grid_size()
+    num_cores = grid_size.x * grid_size.y
+    stale = uint16_rows(
+        torch.full((num_cores * 32, blocks_per_seq), num_blocks - 1, dtype=torch.int64),
+        sharded(
+            ttnn.TensorMemoryLayout.HEIGHT_SHARDED, (0, 0), (grid_size.x - 1, grid_size.y - 1), (32, blocks_per_seq)
+        ),
+    )
+    ttnn.deallocate(stale)
+    # Each input core reads the page table from the first rows of its own shard.
+    rows = torch.zeros(256, blocks_per_seq, dtype=torch.int64)
+    for shard in range(8):
+        rows[32 * shard : 32 * shard + num_users] = page_table
+    tt_page_table = uint16_rows(
+        rows, sharded(ttnn.TensorMemoryLayout.BLOCK_SHARDED, (0, 0), (7, 7), (32, blocks_per_seq))
+    )
+
+    values = [[3.0 + user for user in range(num_users)], [10.0 + user for user in range(num_users)]]
+    inputs = [
+        ttnn.from_torch(
+            torch.tensor(row_values).reshape(1, num_users, 1, 1).expand(1, num_users, 32, head_dim).contiguous(),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=device,
+            memory_config=sharded(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, *grid, (32, head_dim)),
+        )
+        for grid, row_values in zip(input_grids, values)
+    ]
+    caches = [
+        ttnn.from_torch(
+            torch.zeros(num_blocks, 1, block_size, head_dim),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=device,
+        )
+        for _ in range(2)
+    ]
+    update_idxs = ttnn.Tensor(torch.tensor(positions), ttnn.int32).to(device)
+
+    def update():
+        ttnn.experimental.paged_fused_update_cache(
+            caches[0], inputs[0], caches[1], inputs[1], update_idxs_tensor=update_idxs, page_table=tt_page_table
+        )
+
+    if not covered:
+        with expect_error(RuntimeError, "must hold a shard on every input core"):
+            update()
+        return
+    update()
+    for cache, row_values in zip(caches, values):
+        expected = torch.zeros(num_blocks, 1, block_size, head_dim)
+        for user in range(num_users):
+            expected[page_table[user, positions[user] // block_size], 0, positions[user] % block_size] = row_values[
+                user
+            ]
+        assert torch.equal(ttnn.to_torch(cache).float(), expected)
