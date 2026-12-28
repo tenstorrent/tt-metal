@@ -291,4 +291,5 @@ def test_multi_update_relay_trace(mesh_device, device_params, request, case):
             torch.testing.assert_close(live(trace.output, start, length), want, atol=0, rtol=0)
             for s, (end, prior) in slots.items():
                 torch.testing.assert_close(read(0, s, end), prior, atol=0, rtol=0)
-    case.check_idle_heads(state.kda_states, ends)
+    for unused in case.idle_heads(state.kda_states, ends):
+        assert not unused.count_nonzero()

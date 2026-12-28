@@ -21,7 +21,7 @@ def _stored(t):
 
 @pytest.mark.parametrize("layer", FlashConfig.DSA_LAYERS)
 def test_qkv_shards_have_identical_weights(layer, request):
-    ref = NemoChonkReference(os.environ["M5_CHECKPOINT"], layers=[layer])
+    ref = NemoChonkReference(os.environ["PREFILL_HF_MODEL"], layers=[layer])
     request.addfinalizer(ref.ckpt.close)
     weights = [ref.w[layer][f"attention.{name}.weight"] for name in ("wq", "wv", "wk")]
     original = torch.cat(weights, dim=0).T
@@ -40,7 +40,7 @@ def test_qkv_shards_have_identical_weights(layer, request):
 def test_sparse_transition(rounded, request):
     """The first native direct-MQA layer retains its raw and rounded state across 2,048 keys."""
     layer = FlashConfig.DSA_LAYERS[0]
-    ref = NemoChonkReference(os.environ["M5_CHECKPOINT"], layers=[layer], fp8_diagnostic=rounded)
+    ref = NemoChonkReference(os.environ["PREFILL_HF_MODEL"], layers=[layer], fp8_diagnostic=rounded)
     request.addfinalizer(ref.ckpt.close)
     x = torch.randn(2050, ref.H, generator=torch.Generator().manual_seed(456)).bfloat16().float()
 

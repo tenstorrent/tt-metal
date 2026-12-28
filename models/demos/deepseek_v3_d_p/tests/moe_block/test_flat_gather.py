@@ -144,10 +144,24 @@ DEVICE_CASES = [
 
 
 @pytest.mark.parametrize("mesh,per,checkpoint", DEVICE_CASES, indirect=["mesh"])
-def test_flat_gather_device(mesh, per, checkpoint, tmp_path, monkeypatch):
+def test_flat_gather_device(mesh, per, checkpoint, tmp_path, monkeypatch, request):
     """Gather whole or batched matrices. Retain round one to exercise fresh addresses on program-cache hits."""
     if checkpoint:
-        real, layout = checkpoint(mesh, tmp_path, monkeypatch)
+        (real, op, source), layout = checkpoint(mesh, tmp_path, request)
+
+        def sources():
+            return [
+                ttnn.to_torch(t).clone()
+                for s in op._host_sources([0], nongated=len(real[0]) == 2)
+                for t in ttnn.get_device_tensors(s)
+            ]
+
+        cold = sources()
+        with monkeypatch.context() as patch:
+            patch.setattr(source, "weight", lambda *_: pytest.fail("warm cache decoded a matrix"))
+            torch.testing.assert_close(sources(), cold, rtol=0, atol=0)
+        op.host_source_cache = None
+        torch.testing.assert_close(sources(), cold, rtol=0, atol=0)
         geometry = (*real[0][0].shape, len(real))
         lay = _lay(mesh, *geometry, **layout)
         rounds = [real]
