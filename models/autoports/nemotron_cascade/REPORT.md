@@ -1,4 +1,4 @@
-Current item — complete | 2026-12-28T13:38:58Z | Next — none | B1 32768 DRAM 63.67% (repeat), 63.42% (gate sweep)
+Current item — closed, runtime 6b99aafd2d2, served checks passed, 1M accuracy missed | 2026-12-28T13:40:22Z | Next — none | B1 32768 DRAM 63.67% (repeat), 63.42% (gate sweep)
 
 ## Release gates
 
@@ -90,6 +90,8 @@ The CPU teacher uses the original model weights and FP32 operations. The normal 
 [Intermediate position checks](measurements/6b99aafd2d2-windows.md) at 65,536, 131,072 and 262,144 met both original sets of bounds. At 393,216 and 524,288 only the maximum-context bounds held. At 655,360, 786,432 and 917,504 both were missed. The worst measured window had **332/354 (93.79%) top-1, mean .02243, p95 .11835** at 786,432. Each cold and restored pair agreed exactly. The text changes between windows, so the measurements do not establish an exact failure threshold.
 
 #### Evaluation outcomes and serving measurements
+
+Every row in this table used server 6b99aafd2d2. The two short suites, three gated long suites and first Tau3 trial used evaluator 6b99aafd2d2. The additional Tau3 trials used evaluators 91c965f6431 and 62aef4e82ef, respectively.
 
 | Suite | Correct | Percent with 95% Wilson interval | Card % | Wall s | TTFT ms | Active t/s/user | Active total t/s | Wall total t/s | Host steps |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -1232,3 +1234,8 @@ Replacing this group without correcting its associated KV histories increased p9
 
 * The final two [CPU history controls](measurements/6b99aafd2d2-depth.md#recurrent-histories-at-layers-28-30-and-32), 0.0344 h, used the same exact post-26 residual. With only the earlier states of 28, 30 and 32 from the device, p95 was 0.0059077. With only the histories after 32 from the device, p95 was 0.0063047. With both groups from the device the earlier CPU control gave .0132898. All are conditional on exact input and FP32 computation of the current rows. The measured model's original p95 remains .0406445.
 * End-of-run audit took about .03 h across the last measurements. Verified the spec, gate table, original logit comparisons, task digest, all local document links, clean scope and the final device ledger. All runtime choices are fixed at 6b99aafd2d2. All work stayed local.
+
+
+### Budget closeout
+
+At 13:40:04 UTC on December 28, no process held any of the four device nodes, no server listened on the run port and no run worker remained. The branch retains the runtime and serving settings of 6b99aafd2d2. No tested serving revision passed both the served checks and all accuracy bounds through 1,048,576, so an accuracy-qualified fallback was unavailable. The remaining accuracy defect and incomplete Tau3 grading are documented above. There are no pending runtime edits or unfinished patches to separate. No new measurements were started at closeout.
