@@ -132,8 +132,7 @@ One pattern per run; it applies to every selected step.
 
 - Crafted steering (GLM-5.3-L6, Kimi-K3.1-L3): hot-chip proven on CPU only; hot-ubb not yet proven on CPU.
 - KV ownership is not expert placement: the chip at SP position `s`, TP position `t` holds KV stripe `s*TP + t` of
-  each chunk. 8x4 and sub-torus (`sp_axis` 0): mesh `(r,c)` -> stripe `r*4 + c`. 4x4 tray half (`sp_axis` 1, SP = mesh
-  col, TP = mesh row): stripe `c*4 + r` (to verify on device).
+  each chunk. Every stage runs `sp_axis` 0: mesh `(r,c)` -> stripe `r*4 + c`.
 
 ```bash
 python $FDC/fdc_model_runner.py --mode smoke --load hot-chip --hot-chip 0,0 2>&1 | tee $LOG
@@ -149,9 +148,8 @@ python $FDC/fdc_model_runner.py --mode smoke --load hot-chip --hot-asic 3,5 2>&1
   ASIC 1-8. Out of range, mesh and physical flags together, a physical target not on the stage's chips, or a flag not
   matching `--load` -> exit 2.
 - Experts per chip (epc): 8x4 GLM-5.3 8, Kimi-K3.1 28; 4x4 and sub-torus GLM-5.3 16, Kimi-K3.1 56.
-- Expert placement (random init): block chip `n = e // epc`. 8x4 and sub-torus (`sp_axis` 0): mesh `(n // 4, n % 4)`,
-  row-major. 4x4 tray half (`sp_axis` 1): mesh `(n % 4, n // 4)`, column-major. The run logs it in `status.json`
-  `load.placement`. Milestone 5 confirms it on device.
+- Expert placement (random init): block chip `n = e // epc`. Every stage runs `sp_axis` 0: mesh `(n // 4, n % 4)`,
+  row-major, checked on device on 8x4, sub-torus and tray half. The run logs it in `status.json` `load.placement`.
 
 | stage | pattern | GLM-5.3 hot experts | Kimi-K3.1 hot experts |
 |---|---|---|---|
@@ -159,7 +157,8 @@ python $FDC/fdc_model_runner.py --mode smoke --load hot-chip --hot-asic 3,5 2>&1
 | 8x4 | hot-ubb U0 | 0-15, 32-47, 64-79, 96-111 | 0-55, 112-167, 224-279, 336-391 |
 | 8x4 | hot-ubb U2 | 16-31, 48-63, 80-95, 112-127 | 56-111, 168-223, 280-335, 392-447 |
 | 4x4 | hot-chip (0,0) | 0-15 | 0-55 |
-| 4x4 | hot-ubb U0 / U1 | 0-127 / 128-255 | 0-447 / 448-895 |
+| 4x4 | hot-ubb U0 | 0-31, 64-95, 128-159, 192-223 | 0-111, 224-335, 448-559, 672-783 |
+| 4x4 | hot-ubb U1 | 32-63, 96-127, 160-191, 224-255 | 112-223, 336-447, 560-671, 784-895 |
 | 4x4 sub-torus | hot-chip (0,0) | 0-15 | 0-55 |
 
 UBB index by mesh block, `u = (row // 4) + (R // 4) * (col // 2)`, R = mesh rows:

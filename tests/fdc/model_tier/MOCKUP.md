@@ -382,11 +382,12 @@ mode     smoke   stage 4x4 half top: 16 chips, chunk 2560, [LINE, RING] mesh
            (gen_pipeline_binding.py --layout 4x4 --out <run dir>; nothing written under models/)
            = dev 0-7 (tray 1, kmd 0-7) + dev 24-31 (tray 3, kmd 16-23)
          TT_MESH_GRAPH_DESC_PATH .../topology_configuration/single_4x4_sp1_mgd.textproto
-load     hot-ubb U1 = 4x4 mesh cols 2-3 (block chips n 8-15), bias 2.0 on its experts
-         placement: e//epc -> mesh (n%4, n//4), sp_axis 1 (column-major, set by the test)
-         KV stripes: mesh (r,c) -> stripe c*4 + r
+load     hot-ubb U1 = 4x4 mesh cols 2-3 (block chips n 2,3,6,7,10,11,14,15), bias 2.0 on its experts
+         placement: e//epc -> mesh (n//4, n%4), sp_axis 0 (row-major)
+         KV stripes: mesh (r,c) -> stripe r*4 + c
          experts per chip: GLM-5.3 16, Kimi-K3.1 56
-         hot experts: GLM-5.3 128-255 (128 of 256); Kimi-K3.1 448-895 (448 of 896)
+         hot experts: GLM-5.3 32-63, 96-127, 160-191, 224-255 (128 of 256);
+                      Kimi-K3.1 112-223, 336-447, 560-671, 784-895 (448 of 896)
 run dir  generated/fdc_model/LOG_2026_12_22_16_20_bh-glx-999-z01u01_d5fc245c609
 chips    32/32 from sysfs
 17:20:37 collect gate 4/4
@@ -593,8 +594,8 @@ The results page (a new page) shows the same cells; a HANG/FAIL/WARN cell links 
 | experts per chip GLM-5.3 / Kimi-K3.1 | 8 / 28 | 16 / 56 |
 | routed rows per chunk GLM-5.3 (x8) / Kimi-K3.1 (x16) | 40,960 / 81,920 | 20,480 / 40,960 |
 | hot-chip mesh (0,0) experts | GLM-5.3 0-7, Kimi-K3.1 0-27 | GLM-5.3 0-15, Kimi-K3.1 0-55 |
-| placement (random init) | `sp_axis` 0: e//epc -> mesh (n//4, n%4), row-major | tray half `sp_axis` 1: e//epc -> mesh (n%4, n//4), column-major; sub-torus `sp_axis` 0, row-major |
-| hot-ubb experts | U2: GLM-5.3 16-31, 48-63, 80-95, 112-127; Kimi-K3.1 56-111, 168-223, 280-335, 392-447 | U1: GLM-5.3 128-255; Kimi-K3.1 448-895 |
+| placement (random init) | `sp_axis` 0: e//epc -> mesh (n//4, n%4), row-major | same: tray half and sub-torus `sp_axis` 0, row-major |
+| hot-ubb experts | U2: GLM-5.3 16-31, 48-63, 80-95, 112-127; Kimi-K3.1 56-111, 168-223, 280-335, 392-447 | U1: GLM-5.3 32-63, 96-127, 160-191, 224-255; Kimi-K3.1 112-223, 336-447, 560-671, 784-895 |
 | chunk start = `prefix_tokens` (synthesized KV prefix) GLM-5.3-L6, GLM-5.3-L7, Kimi-K3.1-L3 | 527,360 = 103 chunks | 527,360 = 206 chunks |
 | KV cache rows (`kv_cache_rows`) | 532,480 | 532,480 |
 | indexer dispatch cutoff GLM-5.3 / Kimi-K3.1 | 168,960 / 256,000 | same |

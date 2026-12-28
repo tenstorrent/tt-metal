@@ -89,8 +89,8 @@ This tier uses random init (state-dict path, `host_sd`). Rule: block chip `n = e
 | Stage | `sp_axis` | TP | Expert `e` sits on mesh | Order |
 |---|---|---|---|---|
 | 8x4 | 0 (SP on axis 0, default) | 4 mesh cols | `(n // 4, n % 4)` | row-major |
-| 4x4 tray half [LINE, RING] | 0 (SP on the axis-0 line, TP on the ring; `runner_utils.SP_AXIS`) | 4 mesh cols | `(n // 4, n % 4)` | row-major (confirmed on the sub-torus, same rule) |
-| 4x4 sub-torus [RING, RING] | 0 (as `models/demos/deepseek_v3_d_p/tests/attn_res/model/harness.py:72` @ `d5fc245c609`) | 4 mesh cols | `(n // 4, n % 4)` | row-major (to verify on device) |
+| 4x4 tray half [LINE, RING] | 0 (SP on the axis-0 line, TP on the ring; `runner_utils.SP_AXIS`) | 4 mesh cols | `(n // 4, n % 4)` | row-major, checked on device |
+| 4x4 sub-torus [RING, RING] | 0 (as `models/demos/deepseek_v3_d_p/tests/attn_res/model/harness.py:72` @ `d5fc245c609`) | 4 mesh cols | `(n // 4, n % 4)` | row-major, checked on device |
 
 - Weights: `models/demos/deepseek_v3_d_p/tt/moe_block/moe_block_ffn.py:234-237,430-448`; `models/demos/deepseek_v3_d_p/tt/moe_block/moe_block.py:382-390` (`to_mesh_order`).
 - Dispatch (paths under `ttnn/cpp/ttnn/operations/experimental/moe_block/`): `moe_head/device/head_router_program.cpp:485-491`
@@ -523,7 +523,7 @@ No open questions. Unverified items are marked `(unverified)` / `(to verify)` an
 
 | # | Deck / earlier notes say | Code says @ `1d91c72bf83` | Plan decision |
 |---|---|---|---|
-| C1 | expert placement `device_idx = e // epc`, column-major | random init: row-major on every stage (`sp_axis` 0, section 3.2). Column-major is the checkpoint path only | follow code; confirmed on device: 8x4 hot (1,0) and sub-torus hot (1,0) put every row on (1,0) |
+| C1 | expert placement `device_idx = e // epc`, column-major | random init: row-major on every stage (`sp_axis` 0, section 3.2). Column-major is the checkpoint path only | follow code; confirmed on device: 8x4, sub-torus and tray half hot (1,0) put every row on (1,0) |
 | C2 | bias via a test adapter overriding `moe_block_nonrouted_weights` | with a state dict the adapter method is not called; bias from `state_dict["gate_weights"]["e_score_correction_bias"]` (`models/demos/deepseek_v3_d_p/tt/moe_block/moe_block_ffn.py:463-470,509,531-535`) | override the state-dict entry before the first MoE head build |
 | C3 | status.json top `load`, step `metrics`, written by `tests/didt/runner/status.py` | `status.write` emits only `HEADER_KEYS` + `current` + `steps`; `_step` has fixed keys (`tests/didt/runner/status.py:15,53-67`) | fork status.py (Q1) |
 | C4 | CI ids `k31-l1-moe-1044480`, `k31-l3-dsa-1044480` as single-layer reuse | component cases: MoE-only and DSA-only, real weights, FP64 golden (`models/demos/deepseek_v3_d_p/tests/long_context_accuracy/kimi_k3_1/cases.py:3-5,58-116`) | reuse the 4x4 launch only |
