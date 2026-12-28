@@ -383,7 +383,8 @@ _LAYOUTS = {
 @_MESH
 @pytest.mark.parametrize("layout", list(_LAYOUTS))
 @pytest.mark.parametrize("width", [32, 64, 96])
-def test_relay_raw_output(mesh_device, layout, width):
+@pytest.mark.parametrize("compact", [False, True], ids=["square", "compact"])
+def test_relay_raw_output(mesh_device, layout, width, compact):
     """Compare a narrowed correction and an owner-sharded slab with the original square FP32 relay."""
     start, end, actual_start, actual_end = _bounds(mesh_device, "split-bounded")
     relay = _relay(mesh_device, max_cores=_LAYOUTS[layout][0])
@@ -415,7 +416,8 @@ def test_relay_raw_output(mesh_device, layout, width):
     # correction. Both leading and trailing inactive slots must be untouched.
     sp_size, _ = _sp_tp(mesh_device)
     per_rank = _HEADS // sp_size
-    entries = torch.stack([transforms.initial + j for j in (-1, 0, 1)])
+    stored = width if compact else _KEY
+    entries = torch.stack([transforms.initial[..., :stored] + j for j in (-1, 0, 1)])
     slab = ttnn.from_torch(
         entries,
         device=mesh_device,
@@ -443,7 +445,7 @@ def test_relay_raw_output(mesh_device, layout, width):
         rank = _rank_tp(mesh_device, i)[0]
         rows = 32 * chunks[rank][0]
         expected = entries[:, rank * per_rank : (rank + 1) * per_rank].clone()
-        expected[1] = ttnn.to_torch(want_state)[rank * per_rank : (rank + 1) * per_rank]
+        expected[1] = ttnn.to_torch(want_state)[rank * per_rank : (rank + 1) * per_rank, :, :stored]
         assert_equal(expected, ttnn.to_torch(got_state), name=f"live slab device={i}", bitwise=True)
         assert_equal(
             ttnn.to_torch(want_y)[:, :rows].contiguous(),
@@ -670,7 +672,7 @@ def test_relay_chunk_scan_adds_the_entry_state_and_b_in_fp32(mesh_device):
 
 @_MESH
 def test_relay_rejects_mismatched_state_width(mesh_device, expect_error):
-    """The slab always stores a square carry, even when the raw output is narrower."""
+    """Only a raw relay can use a rectangular slab, and its output must match the stored width."""
     relay = _relay(mesh_device)
     transforms = _Transforms(mesh_device, relay, seed=172)
     terms, final_e, final_b = transforms.inputs
@@ -684,7 +686,7 @@ def test_relay_rejects_mismatched_state_width(mesh_device, expect_error):
     )
     entry = SlabEntry(slab, make_actual_start(mesh_device, 0))
     start = make_actual_start(mesh_device, 640)
-    for norm in (RawOutput(_HEADS, 32), RawOutput(_HEADS, 64), RawOutput(_HEADS, 96), transforms.norm):
+    for norm in (RawOutput(_HEADS, 32), RawOutput(_HEADS, 96), transforms.norm):
         with expect_error(RuntimeError, "slab must be"):
             relay(transforms.packed, terms, entry, final_e, final_b, norm, start)
 

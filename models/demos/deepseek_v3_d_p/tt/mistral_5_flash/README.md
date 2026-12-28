@@ -24,7 +24,7 @@ F4 uses one additional token-cache slot for scratch. It never exports that slot 
 | Checkpoint semantics | [CPU block graph](../../reference/mistral_5_flash/model.py), [weight loading](../../reference/mistral_5_flash/weights.py), [recording](../../reference/mistral_5_flash/golden.py) |
 | Serving | [Flash adapter](../runners/adapters/mistral_5_flash.py) builds the [runtime](runtime.py) via the [shared MLA adapter](../runners/adapters/mla.py). The [decoder layer](block.py) uses [three-stream residuals](wide.py). |
 | DSA | [Direct attention](../mla/direct_mqa.py) uses the [shared indexer](../mla/indexer.py), [sparse KV transport](../mla/sparse_kv_transport.py) and trace manager |
-| GDP | [Multi-update KDA](../kda/multi_update.py) uses Kimi’s convolution exchange, recurrent scan and relay, with three updates per token. The 128×128 FP32 slab holds 128×64 live values per head |
+| GDP | [Multi-update KDA](../kda/multi_update.py) uses Kimi’s convolution exchange, recurrent scan and relay, with three updates per token. The slab stores one 128×64 FP32 carry per head |
 | Feed-forward | [Shared dense FFN](../tt_ffn.py), [Flash MoE](moe.py) and the shared [MoE block](../moe_block/moe_block_ffn.py) including routing, dispatch, experts, combine and tail |
 | State | [Shared storage](../runners/kv_caches.py), [geometry](kv_layout.py), [migration](migration.py) and [Blaze handoff](blaze.md) |
 
@@ -82,7 +82,7 @@ The [integration guide](blaze.md) covers separate two-rank runs.
 
 ## Preview results and limitations
 
-These measurements precede the return to full-width KV transport and square relay slabs.
+These measurements precede the return to full-width KV transport.
 They used one Blackhole Galaxy with the two manifests above. Prompt timings use the median
 of three warm runs and include fill and drain through the last layer acknowledgment.
 Token counts exclude padding. The 1M run uses a distinct deterministic token

@@ -179,7 +179,9 @@ tt::tt_metal::ProgramDescriptor build_program(
     const uint32_t behind = ring ? sp_size - 1 : sp_size - 1 - ahead;
     const auto [batch_heads, key_dim] = relay_state_geometry(in);
     const uint32_t kt = key_dim / tt::constants::TILE_HEIGHT;
-    const uint32_t state_tiles = kt * kt;
+    const uint32_t vt = in.initial_state.logical_shape()[-1] / tt::constants::TILE_WIDTH;
+    const uint32_t state_tiles = kt * vt;
+    const uint32_t summary_tiles = kt * kt;
     const uint32_t state_tile = tt::constants::TILE_HW * sizeof(float);
     const uint32_t summary_tile = tt::constants::TILE_HW * sizeof(uint16_t);
     const uint32_t heads_per_link = (batch_heads + attrs.num_links - 1) / attrs.num_links;
@@ -484,12 +486,15 @@ tt::tt_metal::ProgramDescriptor build_program(
     const uint32_t sender_slots = relay_chunk_scan_sender_slots(kt, mesh->arch());
     const auto device_props = tt::tt_metal::experimental::get_device_properties(*mesh);
     const uint32_t chron_slot_bytes = std::max(device_props.dram_alignment(), device_props.node_local_mem_alignment());
-    // The landing buffer on each relay core, in place: a K x K entry state per head slot, then a final state per slot.
+    // Retain the square landing reservation. Once all entry states have been consumed,
+    // cb_fe reuses the first half for the full K x K transition across a split.
+    // Both state views pack the K x V heads together at the start of their own half.
     const auto landing_cb = [&](uint32_t index, uint32_t first_slot) {
+        const uint32_t tiles = index == cb_fe ? summary_tiles : state_tiles;
         auto cb = kda_factory_detail::cb_descriptor(
-            index, relay_heads * state_tiles, state_tile, tt::DataFormat::Float32, relay_set);
+            index, relay_heads * tiles, state_tile, tt::DataFormat::Float32, relay_set);
         cb.tensor = &in.landing.mesh_tensor();
-        cb.address_offset = first_slot * state_tiles * state_tile;
+        cb.address_offset = first_slot * summary_tiles * state_tile;
         return cb;
     };
     // A chunk row of F(0) then of F(I). In place, the core's whole terms shard: its chunk rows of F(0), then of F(I).
@@ -521,11 +526,14 @@ tt::tt_metal::ProgramDescriptor build_program(
         // The relay core's heads' [E | B], one head after the other; on the first rank, once the hops are done, the
         // heads' final transitions (FP32): E in the entry states' landing slots, B in cb_b's storage.
         kda_factory_detail::cb_descriptor(
-            cb_e, relay_heads * state_tiles, summary_tile, tt::DataFormat::Float16_b, relay_set),
+            cb_e, relay_heads * summary_tiles, summary_tile, tt::DataFormat::Float16_b, relay_set),
         shared_cb(
             relay_set,
-            {{cb_b, tt::DataFormat::Float16_b, relay_heads * state_tiles * summary_tile, state_tiles * summary_tile},
-             {cb_fb, tt::DataFormat::Float32, relay_heads * state_tiles * state_tile, state_tiles * state_tile}}),
+            {{cb_b,
+              tt::DataFormat::Float16_b,
+              relay_heads * summary_tiles * summary_tile,
+              summary_tiles * summary_tile},
+             {cb_fb, tt::DataFormat::Float32, relay_heads * summary_tiles * state_tile, summary_tiles * state_tile}}),
         landing_cb(cb_fe, 0),
         landing_cb(cb_ein, 0),
         landing_cb(cb_ein_exact, 0),
@@ -849,6 +857,9 @@ tt::tt_metal::ProgramDescriptor build_program(
         std::move(relay_reader),
         std::move(relay_writer),
         std::move(relay_compute)};
+    for (auto& kernel : desc.kernels) {
+        kernel.defines.emplace_back("KDA_STATE_VALUE_TILES", std::to_string(vt));
+    }
     tt::tt_metal::KernelHandle sender_kernel = 3;
 
     desc.kernels[sender_kernel].emplace_common_runtime_args(

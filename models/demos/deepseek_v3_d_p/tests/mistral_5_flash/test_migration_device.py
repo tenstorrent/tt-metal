@@ -84,7 +84,7 @@ def test_state_only(mesh_device, device_params, forward_chunks):
     assert [t.layout for t in caches] == [ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT]
     assert [tuple(t.shape) for t in caches] == [(stage.token_slots() * 6, 1, 66560, w) for w in (656, 128)]
     rec, conv = state.kda_states.recurrent, state.kda_states.convolution
-    assert tuple(rec.shape) == (batches, 3, 128, 128) and rec.dtype == ttnn.float32
+    assert tuple(rec.shape) == (batches, 3, 128, 64) and rec.dtype == ttnn.float32
     assert tuple(conv.shape) == (batches, 33, 192) and conv.dtype == ttnn.bfloat16
     allocations = (*caches, rec, conv)
     addresses = {t.buffer_address() for t in allocations}

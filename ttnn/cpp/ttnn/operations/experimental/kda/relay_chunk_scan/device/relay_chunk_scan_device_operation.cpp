@@ -66,7 +66,11 @@ void RelayChunkScanOperation::validate_on_program_cache_miss(
     kda_factory_detail::check_same_device(in.packed, in.initial_state, operation_name, "initial_state");
     const auto& state = in.initial_state.logical_shape();
     if (in.slab_index) {
-        TT_FATAL(state.rank() == 4 && state[2] == state[3], "{}: slab must be [entries, H, K, K]", operation_name);
+        TT_FATAL(
+            state.rank() == 4 && state[2] > 0 && state[3] > 0 &&
+                (state[3] == state[2] || (state[3] == attrs.raw_output_width && state[3] < state[2])),
+            "{}: slab must be [entries, H, K, K] or [entries, H, K, raw_output_width] for raw output",
+            operation_name);
         kda_factory_detail::check_slab_index(
             in.packed,
             in.initial_state,
@@ -437,13 +441,14 @@ RelayChunkScanOperation::create_op_performance_model(
     const double key_dim = geometry.key_dim;
     const double rows = attrs.local_rows;
     // Per head: one hop S_out = S_in + E S_in + B (E = A - I), then each chunk row's F0 + (FI - F0) @ seed, and the
-    // head's output gate x @ W over its rows. The raw correction keeps all K terms in the
-    // reduction and forms only the requested columns. The hop and FI - F0 still use all K.
+    // head's output gate x @ W over its rows. The hop forms the stored columns, the correction forms
+    // the requested output columns, and both reduce over all K. FI - F0 still spans all K.
+    const double state_dim = in.initial_state.logical_shape()[-1];
     const double output_dim = attrs.raw_output_width ? attrs.raw_output_width : key_dim;
     const double gate_k = in.gate_input ? in.gate_input->logical_shape()[-1] : 0;
     const KdaFpuWork work{
-        .fpu_matrix_flops = heads * 2.0 * key_dim * (key_dim * key_dim + rows * output_dim + rows * gate_k),
-        .fpu_add_ops = heads * (key_dim + rows) * key_dim,
+        .fpu_matrix_flops = heads * 2.0 * key_dim * (key_dim * state_dim + rows * output_dim + rows * gate_k),
+        .fpu_add_ops = heads * (key_dim * state_dim + rows * key_dim),
     };
     std::vector<const Tensor*> inputs = {&in.packed, &in.terms, &in.initial_state};
     if (in.gate_input) {

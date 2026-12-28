@@ -325,7 +325,6 @@ def hybrid_cache(mesh, adapter, params):
         ]
         slabs = state.kda_states
         recurrent = torch.zeros(4, 4, *slabs.recurrent.shape)
-        recurrent[..., 64:] = float("nan")  # a wrong stride must never pass a migration check
         taps = torch.zeros(4, 4, *slabs.convolution.shape, dtype=torch.bfloat16)
         for (slot, layer), (carry, conv) in patterns.items():
             batch = slabs.batch_index(slot, layer)
@@ -335,7 +334,7 @@ def hybrid_cache(mesh, adapter, params):
             by_head = torch.cat([x.reshape(40, -1, 3) for x in conv.T.split((5120, 15360, 7680))], dim=1)
             for head in range(40):
                 r, c, j = layout.head_owner(head)
-                heads[r, c, j, :, :64] = carry[head]
+                heads[r, c, j] = carry[head]
                 history[r, c, j * 11 : (j + 1) * 11] = by_head[head].reshape(11, 64, 3).transpose(1, 2).reshape(11, 192)
             taps[:, :, batch, order] = history
         upload(recurrent, slabs.recurrent)
@@ -513,7 +512,7 @@ def check_idle_heads(slabs, ends):
     carry = torch.stack(_device_shards(slabs.recurrent))
     for slot in ends:
         entry = carry[:, slabs.batch_index(slot, 0)]
-        assert not entry.reshape(4, 4, 3, 128, 128)[2:, :, 2].count_nonzero()
+        assert not entry.reshape(4, 4, 3, 128, 64)[2:, :, 2].count_nonzero()
 
 
 DSA_BOX = "Galaxy 4x4"

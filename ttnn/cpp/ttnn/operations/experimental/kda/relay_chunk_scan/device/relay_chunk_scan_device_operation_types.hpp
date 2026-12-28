@@ -79,8 +79,8 @@ struct RelayChunkScanInputs {
     std::optional<Tensor> slab_index;
 };
 
-// The heads and K of a relay: initial_state is [B*H, K, K], or with slab_index an SP-sharded [entries, H / SP, K, K]
-// slab; the relay's B*H heads are packed's [B*H, K, 2K] rows.
+// The heads and K of a relay. A slab may hold just the V live columns of a raw K x V state.
+// The K x K transition still acts on all K rows. Packed is always [B*H, K, 2K].
 struct RelayStateGeometry {
     uint32_t heads;
     uint32_t key_dim;
@@ -90,7 +90,7 @@ inline RelayStateGeometry relay_state_geometry(const RelayChunkScanInputs& in) {
     if (!in.slab_index) {
         return {state[0], state[1]};
     }
-    const uint32_t key_dim = state[-1];
+    const uint32_t key_dim = state[-2];
     return {static_cast<uint32_t>(in.packed.physical_volume() / (2ull * key_dim * key_dim)), key_dim};
 }
 
