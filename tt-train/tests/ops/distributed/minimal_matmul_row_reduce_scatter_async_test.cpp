@@ -917,8 +917,8 @@ TEST_F(Mesh4x1MinimalMatmulRowReduceScatterAsyncTest, RejectsBadCalls) {
     expect_rejected(c, "input must use the default 32x32 tile");
 
     c = good;
-    c.w = zeros(ttnn::Shape({2, 1, s.K / 2, s.N}));
-    expect_rejected(c, "before the last two must be 1");
+    c.w = zeros(ttnn::Shape({2, 1, 48, s.N}));
+    expect_rejected(c, "batch entries stack along K");
 
     c = good;
     c.x = zeros(ttnn::Shape({2, 1, 48, s.M}));
