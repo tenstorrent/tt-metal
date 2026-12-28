@@ -101,6 +101,8 @@ public:
 
     std::optional<SubDeviceManagerId> sub_device_manager_id_;
     AllocatorImpl* allocator_ = nullptr;
+    // Expires when allocator_ is destroyed, which the buffer can outlive.
+    std::weak_ptr<const void> allocator_lifetime_;
 
     AllocationStatus allocation_status_ = AllocationStatus::ALLOCATION_REQUESTED;
     bool hooked_allocation_ = false;

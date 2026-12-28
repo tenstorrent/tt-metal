@@ -171,6 +171,11 @@ public:
     // this is to ease transition so we keep the pointer-to-allocator semantics.
     const std::unique_ptr<Allocator>& view() const;
 
+    // A handle that expires when this allocator is destroyed, as a device's allocators are when it closes. A Buffer can
+    // outlive its allocator, so it checks this before it frees. That does not cover a device closed by another thread
+    // during the free: the caller keeps the device open until the free returns.
+    std::weak_ptr<const void> lifetime() const { return lifetime_; }
+
 protected:
     // Initializers for mapping banks to DRAM channels / L1 banks
     void init_one_bank_per_channel();
@@ -242,6 +247,9 @@ private:
     std::unordered_map<SubDeviceManagerId, std::unordered_map<distributed::MeshTraceId, std::unordered_set<size_t>>>
         unsafe_tracked_ids_by_manager_and_trace_;
     std::unordered_map<size_t, std::string> unsafe_allocation_contexts_;
+
+    // See lifetime(). The destructor drops it first.
+    std::shared_ptr<const void> lifetime_ = std::make_shared<char>();
 };
 
 // Process-wide and thread-local implementation state used by the trace allocation diagnostics layer.

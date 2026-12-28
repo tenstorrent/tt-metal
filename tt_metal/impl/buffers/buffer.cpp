@@ -140,8 +140,8 @@ bool is_l1_impl(BufferType buffer_type) { return buffer_type == BufferType::L1 o
 // throw would std::terminate. Treat that case as non-emule: the range registry is being torn
 // down anyway, so skipping the removal is harmless (and hardware already returns false here).
 // Latched true the first time an emule device is seen (always via a valid device). A process is
-// emule xor hardware, so deallocate() can read this instead of dereferencing a device_ that may
-// already be dangling at teardown. See Buffer::deallocate().
+// emule xor hardware, so deallocate() can read this instead of looking up the context of a
+// MeshDevice that may be mid-destruction. See Buffer::deallocate().
 std::atomic<bool> emule_device_seen{false};
 
 inline bool is_emule_device(const IDevice* device) {
@@ -525,6 +525,7 @@ BufferImpl::BufferImpl(
     } else {
         this->allocator_ = device->allocator_impl().get();
     }
+    this->allocator_lifetime_ = this->allocator_->lifetime();
     validate_buffer_parameters(
         size,
         page_size,
@@ -759,8 +760,14 @@ void BufferImpl::allocate_impl(Buffer& self) {
 }
 
 void BufferImpl::deallocate(Buffer& self) {
+    // Once the allocator is gone there is nothing to free, and device_ is not read: it may be destroyed, or open again
+    // with another allocator, which device_->is_initialized() does not tell apart.
+    if (allocator_lifetime_.expired()) {
+        allocation_status_ = AllocationStatus::DEALLOCATED;
+        return;
+    }
     if (!owns_data_) {
-        // device_ may be dangling here during teardown, so read the latch instead of touching it.
+        // device_ may be mid-destruction here, so read the latch instead of looking up its context.
         if (emule_device_seen.load(std::memory_order_relaxed)) {
             // Mirror the Buffer::create registration; non-owning buffers skip deallocate_impl().
             // Guard on status: the explicit-call + destructor double-deallocate must remove once.

@@ -9,6 +9,7 @@
 
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/experimental/kernel_config_buffer.hpp>
+#include <tt-metalium/experimental/per_core_allocation/allocator_state.hpp>
 #include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
@@ -71,6 +72,35 @@ TEST_F(CustomKernelConfigBufferTest, CreatesPerCoreBufferForWorkload) {
     EXPECT_GT(blocked_region.size, 0u);
     EXPECT_GT(free_region.size, 0u);
     EXPECT_NE(blocked_region.address, free_region.address);
+}
+
+// A kernel config buffer can outlive its device, as one a Python reference cycle holds does. Dropped once the device is
+// open again, it frees nothing: the L1 it had belongs to the new device.
+TEST_F(CustomKernelConfigBufferTest, DroppedAfterItsDeviceClosedAndReopened) {
+    const auto create = [this] {
+        auto workload = make_workload(*this->devices_[0]);
+        return experimental::CreateKernelConfigBuffer(*this->devices_[0], workload);
+    };
+    auto stale = std::make_unique<experimental::KernelConfigBuffer>(create());
+    const DeviceAddr address = stale->region(kDevice, kFreeCore).address;
+
+    const ChipId device_id = this->id_to_device_.begin()->first;
+    for (const auto& device : this->devices_) {
+        device->close();
+    }
+    this->devices_.clear();
+    this->id_to_device_.clear();
+    this->create_devices({device_id});
+
+    const auto buffer = create();
+    ASSERT_EQ(buffer.region(kDevice, kFreeCore).address, address);
+    const auto occupied = [this] {
+        return experimental::per_core_allocation::get_l1_occupied_ranges(*this->devices_[0], kDevice, kFreeCore);
+    };
+    const auto before = occupied();
+    ASSERT_FALSE(before.empty());
+    stale.reset();
+    EXPECT_EQ(occupied(), before);
 }
 
 // Each core's shard is sized for its own kernel group: kFreeCore also runs a second kernel, so its binaries, and its

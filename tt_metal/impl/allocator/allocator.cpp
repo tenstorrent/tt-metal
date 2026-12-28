@@ -594,6 +594,7 @@ void AllocatorConfig::reset() {
 }
 
 AllocatorImpl::~AllocatorImpl() {
+    lifetime_.reset();
     if (tracking_enabled_) {
         unregister_traceback_allocator(this);
     }
