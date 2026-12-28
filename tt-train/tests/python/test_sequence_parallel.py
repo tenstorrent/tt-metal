@@ -61,7 +61,13 @@ def paired_models(placement=EmbeddingPlacement.VocabParallel, **overrides) -> tu
     models = []
     for strategy in (TP, SP):
         ttml.manual_seed(0)
-        models.append(Llama(config(strategy, placement, **overrides)))
+        model = Llama(config(strategy, placement, **overrides))
+        # This suite checks 2-ULP parity against TP on the same ttnn.linear kernel; fused SP is tested in
+        # test_sequence_parallel_fused.py.
+        for _, layer in model.named_modules():
+            if getattr(layer, "fused_sequence_parallel", False):
+                layer.fused_sequence_parallel = False
+        models.append(model)
     return tuple(models)
 
 

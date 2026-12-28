@@ -185,8 +185,8 @@ def _new_model(*, fsdp: bool, reduce_dtype=None):
         tensor.set_value(_replicated_tensor(weights).get_value())
     if fsdp:
         for block in model.blocks:
-            ttml.fsdp.fully_shard(block, reduce_dtype=reduce_dtype)
-        ttml.fsdp.fully_shard(model, reduce_dtype=reduce_dtype)
+            ttml.fsdp.fully_shard(block, reduce_dtype=reduce_dtype, fused_linear=False)
+        ttml.fsdp.fully_shard(model, reduce_dtype=reduce_dtype, fused_linear=False)
     return model
 
 

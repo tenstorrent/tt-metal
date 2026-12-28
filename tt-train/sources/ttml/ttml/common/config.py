@@ -53,12 +53,12 @@ class DeviceConfig:
         replicate = [] if replicate is None else replicate
         _compile_replicate_patterns(replicate, what="device_config.fsdp_replicate_params")
         self.fsdp_replicate_params = list(replicate)
-        self.fsdp_fused_linear = bool(device_config.get("fsdp_fused_linear", False))
+        self.fsdp_fused_linear = bool(device_config.get("fsdp_fused_linear", self.enable_fsdp))
         if self.fsdp_fused_linear and not self.enable_fsdp:
             raise ValueError("fsdp_fused_linear needs enable_fsdp")
         # The sequence-parallel linear layers run their sequence all-gather / reduce-scatter inside the matmul
         # (``ttml.parallel.fuse_sequence_parallel``).
-        self.sp_fused_linear = bool(device_config.get("sp_fused_linear", False))
+        self.sp_fused_linear = bool(device_config.get("sp_fused_linear", self.enable_sp))
         if self.sp_fused_linear and not self.enable_sp:
             raise ValueError("sp_fused_linear needs enable_sp")
         if self.enable_cp and (self.enable_ddp or self.enable_fsdp or self.enable_sp):

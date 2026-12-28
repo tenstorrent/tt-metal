@@ -90,6 +90,9 @@ def _block(fused: bool, **kwargs) -> _SPBlock:
     model = _SPBlock(**kwargs)
     if fused:
         assert ttml.parallel.fuse_sequence_parallel(model) == ["up", "down"]
+    else:
+        model.up.fused_sequence_parallel = False
+        model.down.fused_sequence_parallel = False
     return model
 
 
@@ -145,7 +148,8 @@ class TestFusedSequenceParallelLinear:
     def test_fuse_sequence_parallel_marks_the_sequence_parallel_layers(self):
         model = _SPBlock()
         model.tp_only = RowParallelLinear(HIDDEN, FEATURES)
-        assert not model.up.fused_sequence_parallel and not model.down.fused_sequence_parallel
+        assert model.up.fused_sequence_parallel and model.down.fused_sequence_parallel
+        assert not model.tp_only.fused_sequence_parallel
         assert ttml.parallel.fuse_sequence_parallel(model) == ["up", "down"]
         assert model.up.fused_sequence_parallel and model.down.fused_sequence_parallel
         assert not model.tp_only.fused_sequence_parallel

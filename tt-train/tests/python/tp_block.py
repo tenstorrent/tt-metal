@@ -114,7 +114,7 @@ def gathered_fsdp_stack(dim: int):
     from ttml.fsdp import _ShardedState
 
     model = Stack(dim)
-    ttml.fsdp.fully_shard(model, reshard_after_forward=False)
+    ttml.fsdp.fully_shard(model, reshard_after_forward=False, fused_linear=False)
     opt = make_adamw(model.parameters())
     train_step(model, opt, dim)
     x = ttml.autograd.Tensor.from_numpy(

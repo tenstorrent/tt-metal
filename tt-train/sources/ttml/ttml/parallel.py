@@ -72,8 +72,10 @@ def fuse_sequence_parallel(model: AbstractModuleBase) -> list[str]:
     separate collective where the fused ops cannot run: on an axis of more than 2 devices that is not a ring, or with
     rows or features that are not whole tiles per device.
 
-    Call it after ``ttml.fsdp.fully_shard``: on a layer where FSDP also marked the weight for ``fused_linear``, SP
-    takes precedence and the weight returns to FSDP's pre-forward gather. Non-SP linears (e.g. ``LinearLayer`` or
+    Eligible ``ColumnParallelLinear`` and ``RowParallelLinear`` layers already enable ``fused_sequence_parallel`` by
+    default at construction; call this helper to re-enable it on a model where it was turned off. If called after
+    ``ttml.fsdp.fully_shard`` on a layer where FSDP marked the weight for ``fused_linear``, SP takes precedence and
+    the weight returns to FSDP's pre-forward gather. Non-SP linears (e.g. ``LinearLayer`` or
     ``replicate_input=False``) stay FSDP-fused.
     """
     from ttml.modules.linear import ColumnParallelLinear, RowParallelLinear

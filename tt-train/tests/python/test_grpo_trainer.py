@@ -2582,7 +2582,12 @@ def test_grpo_gradients_match_across_device_counts(fresh_device_mesh, parallelis
     loss normalization would be off by about 2x.
     """
     one_device = DeviceConfig({"device_config": {"mesh_shape": [1, 1]}})
-    two_devices = DeviceConfig({"device_config": {parallelism: True, "mesh_shape": [1, 2]}})
+    two_devices_cfg = {parallelism: True, "mesh_shape": [1, 2]}
+    if parallelism == "enable_fsdp":
+        # Compare 2-device FSDP against 1-device ttnn.linear on the same matmul kernel; fused FSDP
+        # (minimal_matmul) accumulates bf16 differently across 28 Qwen3 layers.
+        two_devices_cfg["fsdp_fused_linear"] = False
+    two_devices = DeviceConfig({"device_config": two_devices_cfg})
 
     actual, scored = _first_block_grads_after_one_step(fresh_device_mesh, two_devices, 1)
     expected, _ = _first_block_grads_after_one_step(fresh_device_mesh, one_device, 2, scored)
