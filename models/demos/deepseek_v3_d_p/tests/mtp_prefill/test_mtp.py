@@ -286,7 +286,11 @@ def _mtp_device_weights(
         return state_dict, None
     mesh_shape = list(mesh_device.shape)
     if variant.name == "glm_5_4":
-        path = variant.weight_cache_path(mesh_shape, sp_axis) / "mtp"
+        try:
+            path = variant.weight_cache_path(mesh_shape, sp_axis) / "mtp"
+        except FileNotFoundError as e:
+            logger.warning(f"MTP layer {layer_idx} weights: converting the checkpoint's: {e}")
+            return state_dict, None
     else:
         root = os.environ.get(MTP_CACHE_ENV)
         if not root:

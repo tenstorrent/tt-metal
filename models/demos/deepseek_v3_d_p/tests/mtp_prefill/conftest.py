@@ -22,7 +22,9 @@ from models.demos.deepseek_v3_d_p.reference.cpu_deepseek_v32.reference import pr
 from models.demos.deepseek_v3_d_p.reference.cpu_deepseek_v32.weights import _dequant_fp8
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config, glm_5_3_hf_config
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.checkpoint import GLM54Checkpoint
+from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import glm_5_4_hf_config
 from models.demos.deepseek_v3_d_p.tests._reuse import cached_host
+from models.demos.deepseek_v3_d_p.tests.conftest import _resolve_config_only
 from models.demos.deepseek_v3_d_p.tt.mtp_prefill.mtp_config import MTPConfig
 from models.demos.deepseek_v3_d_p.tt.mtp_prefill.utils import MTP_TENSOR_SUFFIXES, load_mtp_state_dict
 from models.tt_transformers.tt.load_checkpoints import load_hf_state_dict_filtered
@@ -91,6 +93,15 @@ def mtp_cfg(variant, use_pretrained) -> MTPConfig:
     if variant.name == "glm_5_4":
         return MTPConfig.from_hf_config(GLM54Checkpoint(path).config)
     return MTPConfig.from_pretrained(path)
+
+
+@pytest.fixture
+def config_only(variant, use_pretrained, mtp_cfg):
+    """The variant's HF config. GLM-5.4's adapter reads its own from the released checkpoint, so the random leg takes
+    the built-in one. Through ``mtp_cfg``, a pretrained case without its checkpoint skips before that read."""
+    if variant.name == "glm_5_4" and not use_pretrained:
+        return glm_5_4_hf_config()
+    return _resolve_config_only(variant.name)
 
 
 @pytest.fixture
