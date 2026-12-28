@@ -175,6 +175,8 @@ class MatmulGolden(Golden):
 
     def build_chain(self, cfg: OpConfig) -> Chain:
         """Output tile ``(r, c)`` is ``sum_k A(r, k) @ B(k, c)``, folded in Dest.
+        With `transpose_srcA` each ``B(k, c)`` is transposed first, in place,
+        since SrcA holds B, so the sum is over ``A(r, k) @ B(k, c).T``.
 
         K tile is the outer loop, as in the kernel, and every Dest write rounds.
         """
