@@ -34,19 +34,20 @@ void SDPAOperation::validate_on_program_cache_miss(const SDPAParams& attrs, cons
             "output_concat_heads is supported for the plain (non-chunked, non-paged) SDPA only");
     }
     if (attrs.runtime_seq_len) {
+        // Bidirectional windows are allowed. The kernels read the window bounds from cu_window_seqlens and all
+        // lengths from the common runtime args.
         TT_FATAL(
             !attrs.is_causal && !use_mla && !attrs.sliding_window_size.has_value() &&
-                attrs.windowed_mode == WindowedMode::None && !attrs.output_concat_heads &&
+                attrs.windowed_mode != WindowedMode::Causal && !attrs.output_concat_heads &&
                 !attrs.output_mem_config.is_sharded(),
-            "runtime_seq_len supports non-causal, non-MLA SDPA without a sliding window, windows, "
+            "runtime_seq_len supports non-causal, non-MLA SDPA without a sliding window, causal windows, "
             "output_concat_heads or a sharded output only");
         TT_FATAL(
             !tensors.attn_mask.has_value() && !tensors.attn_mask_block_map.has_value() &&
                 !tensors.page_table.has_value() && !attrs.chunk_start_idx.has_value() &&
-                !tensors.chunk_start_idx_tensor.has_value() && !tensors.attention_sink.has_value() &&
-                !tensors.cu_window_seqlens.has_value() && !tensors.windowed_q_token_offset_tensor.has_value(),
-            "runtime_seq_len supports SDPA without a mask, a mask block map, paging, chunks, an attention sink or "
-            "window tensors only");
+                !tensors.chunk_start_idx_tensor.has_value() && !tensors.attention_sink.has_value(),
+            "runtime_seq_len supports SDPA without a mask, a mask block map, paging, chunks or an attention sink "
+            "only");
         TT_FATAL(
             ttnn::get_fp32_dest_acc_en(attrs.compute_kernel_config),
             "runtime_seq_len supports the standard compute path only, which fp32_dest_acc_en=True selects");
@@ -625,14 +626,30 @@ ttsl::hash::hash_t SDPAOperation::compute_program_hash(const SDPAParams& attrs, 
                                                        config->compute_with_storage_grid_size.x > 0 &&
                                                        config->compute_with_storage_grid_size.y > 0);
     if (attrs.runtime_seq_len && config_usable) {
+        // With the flag, validate_on_program_cache_miss allows no optional tensors except the window
+        // tensors, so the hash leaves out the others. The window count is a runtime arg, so the window
+        // tensors are hashed without their length.
         using ttnn::operations::common::hash_spec_without_rows;
+        const auto window_tensor_key = [](const std::optional<Tensor>& t) -> ttsl::hash::hash_t {
+            if (!t.has_value()) {
+                return 0;
+            }
+            const auto& layout = t->tensor_spec().tensor_layout();
+            return ttsl::hash::hash_objects_with_default_seed(
+                layout.get_data_type(),
+                layout.get_page_config(),
+                layout.get_memory_config(),
+                t->logical_shape().rank());
+        };
         return tt::tt_metal::operation::hash_operation<SDPAOperation>(
             attrs,
             factory.index(),
             sdpa_q_buffer_factor(attrs, tensors),
             hash_spec_without_rows(tensors.q),
             hash_spec_without_rows(tensors.k),
-            hash_spec_without_rows(tensors.v));
+            hash_spec_without_rows(tensors.v),
+            window_tensor_key(tensors.cu_window_seqlens),
+            window_tensor_key(tensors.windowed_q_token_offset_tensor));
     }
     return tt::tt_metal::operation::hash_operation<SDPAOperation>(attrs, tensors, factory.index());
 }

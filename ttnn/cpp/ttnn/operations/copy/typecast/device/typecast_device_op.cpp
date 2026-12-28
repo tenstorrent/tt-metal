@@ -269,6 +269,16 @@ Tensor TypecastDeviceOperation::create_output_tensors(const TypecastParams& args
 ttsl::hash::hash_t TypecastDeviceOperation::compute_program_hash(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
     const auto& input = tensor_args.input;
+    if (typecast_tile_is_shape_free(args, tensor_args)) {
+        // The kernels read the page counts at run time, and a tile is the same page
+        // for every shape. With fewer pages than cores, the core set depends on the
+        // page count, so the hash keeps it.
+        const auto grid = input.device()->compute_with_storage_grid_size();
+        const uint32_t num_pages = input.mesh_buffer().num_pages();
+        const uint32_t pages_key = num_pages >= grid.x * grid.y ? 0 : num_pages;
+        return tt::tt_metal::operation::hash_operation<TypecastDeviceOperation>(
+            args, input.tensor_spec().tensor_layout(), input.logical_shape().rank(), pages_key);
+    }
     if (!args.runtime_rows) {
         return ttsl::hash::hash_objects_with_default_seed(
             ttsl::hash::type_hash<TypecastDeviceOperation>, args, tensor_args);
@@ -320,7 +330,8 @@ Tensor typecast(
     TypecastInputs inputs{.input = input, .preallocated_output = preallocated_output};
     // The flag takes effect only where the call can run shape-free. Elsewhere it is cleared, so
     // such a call shares the program and cache entry of the same call without it.
-    params.runtime_rows = typecast_rm_chunked_is_shape_free(params, inputs);
+    params.runtime_rows =
+        typecast_rm_chunked_is_shape_free(params, inputs) || typecast_tile_is_shape_free(params, inputs);
     return ttnn::device_operation::launch<TypecastDeviceOperation>(params, inputs);
 }
 }  // namespace ttnn::prim
