@@ -2,16 +2,20 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Smoke tests for ttml.datasets and ttml.trainers (no device required)."""
+"""Smoke tests for ttml.datasets and ttml.trainers (only the checkpoint round trip needs a device)."""
+
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 from sft_test_helpers import FakeTensor, MockOptimizer, NoParamsModel
 
 import ttml
+import ttnn
 
 from ttml.datasets.dataloader import Batch, TTMLDataloader
 from ttml.datasets.hf_dataloader import InMemoryDataloader, sft_collate_fn
+from tp_block import device_slices, fresh_tp
 
 
 # ---------------------------------------------------------------------------
@@ -395,32 +399,16 @@ def test_sft_trainer_deprecated_lr_schedule(monkeypatch, expect_error):
         _stepped_lrs(monkeypatch, lr_lambda=lambda step: 1.0, lr_schedule=lambda step: 1.0)
 
 
-def test_sft_save_checkpoint_custom_return_and_default_round_trip(tmp_path, monkeypatch, expect_error):
-    """Custom ``checkpoint_saver`` return values (``str``/``Path``/``None``) are forwarded to ``on_save``; non-str
-    paths are rejected, and the default pickle saver round-trips through ``load_checkpoint``."""
-    from types import SimpleNamespace
-
+def test_sft_save_checkpoint_custom_return(tmp_path, monkeypatch, expect_error):
+    """Custom ``checkpoint_saver`` return values (``str``/``Path``/``None``) are forwarded to ``on_save``, and
+    non-str paths are rejected."""
     from ttml.trainers import SFTConfig, SFTTrainer, TrainerCallback
-
-    class _FakeParam:
-        def __init__(self, arr: np.ndarray) -> None:
-            self._arr = arr
-
-        def to_numpy(self, _dtype, composer=None) -> np.ndarray:
-            return self._arr
-
-        def shape(self) -> list[int]:
-            return list(self._arr.shape)
 
     def _make_stub(saver):
         stub = object.__new__(SFTTrainer)
         stub.config = SFTConfig(checkpoint_dir=str(tmp_path), checkpoint_prefix="run")
         stub.step = 3
         stub._checkpoint_saver = saver
-        stub._checkpoint_loader = None
-        stub._loss_composer = None
-        arr = np.arange(6, dtype=np.float32).reshape(2, 3)
-        stub.model = SimpleNamespace(parameters=lambda: {"w": _FakeParam(arr)})
         return stub
 
     default_path = str(tmp_path / "run_step_3.pkl")
@@ -450,17 +438,72 @@ def test_sft_save_checkpoint_custom_return_and_default_round_trip(tmp_path, monk
     )
     assert saves == [str(tmp_path / "elsewhere-2"), str(tmp_path / "step_4.pkl")]
 
-    # Default saver writes a checkpoint that SFTTrainer.load_checkpoint restores.
-    written = _make_stub(None)._save_checkpoint()
-    assert written == default_path
 
-    restored: list[tuple[object, np.ndarray]] = []
-    monkeypatch.setattr(ttml.autograd, "assign_numpy", lambda param, arr: restored.append((param, arr)))
-    target = _FakeParam(np.zeros((2, 3), dtype=np.float32))
-    reader = _make_stub(None)
-    reader.step = 0
-    reader.model = SimpleNamespace(parameters=lambda: {"w": target})
-    assert reader.load_checkpoint(written) == 3
-    assert reader.step == 3
-    assert len(restored) == 1 and restored[0][0] is target
-    np.testing.assert_array_equal(restored[0][1], np.arange(6, dtype=np.float32).reshape(2, 3))
+@pytest.mark.requires_device
+def test_checkpoint_round_trip_on_one_device(monkeypatch, tmp_path):
+    """The default saver and loader restore a real parameter's values (needs a device)."""
+    from ttml.trainers import SFTConfig, SFTTrainer
+
+    monkeypatch.undo()  # this test builds a real module, so drop the device-free Tensor stub
+
+    params = ttml.modules.LinearLayer(64, 96).parameters()
+
+    def read():
+        return {name: np.asarray(param.to_numpy(ttnn.DataType.FLOAT32)) for name, param in params.items()}
+
+    trainer = object.__new__(SFTTrainer)
+    trainer.config = SFTConfig(checkpoint_dir=str(tmp_path))
+    trainer._checkpoint_saver = None
+    trainer._checkpoint_loader = None
+    trainer.model = SimpleNamespace(parameters=lambda: params)
+    trainer.step = 2
+    saved = read()
+
+    path = str(tmp_path / "step_2.pkl")
+    assert trainer._save_checkpoint() == path
+    for name, param in params.items():
+        ttml.autograd.assign_numpy(param, np.zeros_like(saved[name]))
+    trainer.step = 0
+    assert trainer.load_checkpoint(path) == 2
+    assert trainer.step == 2
+
+    for name, array in read().items():
+        np.testing.assert_array_equal(array, saved[name])
+
+
+@pytest.mark.requires_device
+def test_checkpoint_round_trip_tensor_parallel(monkeypatch, tmp_path, tp_mesh):
+    """The default saver and loader restore every device's slice of a tensor-parallel block."""
+    from ttml.trainers import SFTConfig, SFTTrainer
+
+    monkeypatch.undo()  # this test builds real modules, so drop the device-free Tensor stub
+
+    def trainer_for(model):
+        trainer = object.__new__(SFTTrainer)
+        trainer.config = SFTConfig(checkpoint_dir=str(tmp_path))
+        trainer._checkpoint_saver = None
+        trainer._checkpoint_loader = None
+        trainer.model = model
+        trainer.step = 0
+        return trainer
+
+    def read(params):
+        return {name: device_slices(p.get_value(ttml.autograd.PreferredPrecision.NATIVE)) for name, p in params.items()}
+
+    model, params, _ = fresh_tp(64)
+    saver = trainer_for(model)
+    saver.step = 2
+    saver._save_checkpoint()
+    saved = read(params)
+
+    restored_model, restored_params, _ = fresh_tp(64)
+    before = read(restored_params)
+    assert any(
+        not np.array_equal(a, b) for name in saved for a, b in zip(saved[name], before[name])
+    ), "the fresh block already equals the saved one"
+
+    assert trainer_for(restored_model).load_checkpoint(str(tmp_path / "step_2.pkl")) == 2
+
+    for name, slices in read(restored_params).items():
+        for device, (got, expected) in enumerate(zip(slices, saved[name], strict=True)):
+            np.testing.assert_array_equal(got, expected, err_msg=f"{name} on device {device}")
