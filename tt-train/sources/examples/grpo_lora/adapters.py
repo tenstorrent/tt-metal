@@ -19,6 +19,8 @@ from ttml.modules.linear import replicate_for_tp
 from ttml.modules.lora import LoraConfig, LoraRowParallelLinear
 from ttml.parallel import mark_partial
 
+from .checkpoint import SETTINGS, moments
+
 # One attention and one MLP projection of each block is row parallel, the other two are fused column projections.
 BRANCHES = [
     ("attention", "qkv_linear", "qkv", ("q", "k", "v")),
@@ -133,14 +135,18 @@ def install(model, weights):
 
 
 def optimizer(model, mapping, checkpoint=None):
-    """AdamW over the installed factors, with the checkpoint's moments when it holds any."""
-    opt = ttml.optimizers.AdamW(model.parameters(), ttml.optimizers.AdamWConfig.make(1.0e-5, 0.9, 0.999, 1.0e-8, 0.0))
+    """AdamW over the installed factors, with the checkpoint's moments when it holds any.
+
+    The moments are read by factor name, never by the order either dictionary iterates in: see ``checkpoint``.
+    """
+    config = ttml.optimizers.AdamWConfig.make(
+        SETTINGS["lr"], *SETTINGS["betas"], SETTINGS["eps"], SETTINGS["weight_decay"]
+    )
+    opt = ttml.optimizers.AdamW(model.parameters(), config)
     if checkpoint is None:
         return opt
-    source = checkpoint["optimizer"]
-    ids = source["param_groups"][0]["params"]
-    states = {key: source["state"][i] for key, i in zip(checkpoint["weights"], ids, strict=True)}
-    assert len(states) == len(mapping) and all(s["step"].item() == checkpoint["step"] for s in states.values())
+    states = moments(checkpoint, list(checkpoint["weights"]))
+    assert len(states) == len(mapping)
     target = opt.get_state_dict()
     target["steps"] = checkpoint["step"]
     for moment in ("exp_avg", "exp_avg_sq"):

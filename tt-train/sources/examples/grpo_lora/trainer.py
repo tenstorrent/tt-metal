@@ -27,7 +27,7 @@ from ttml.models import EmbeddingPlacement, RunnerType
 from ttml.models.llama import Llama, LlamaConfig, load_from_safetensors
 from ttml.parallel import TPStrategy
 
-from . import adapters
+from . import adapters, checkpoint
 from .loss import EPS, SCALE
 from .objective import backward
 from .trajectory import GROUP, MAX_NEW, MAX_PROMPT, VOCAB
@@ -154,7 +154,9 @@ class GRPOLoraTrainer:
         self._log = log
         self._previous = state["weights"]
         self._exported_step = state["step"]
-        self._param_groups = state.get("optimizer", {}).get("param_groups")
+        keys = list(state["weights"])
+        self._param_groups = checkpoint.param_groups(state, keys)
+        self._param_names = checkpoint.factor_names(state, keys, self._param_groups)
         self._open = None
         set_seed(seed)
         ttml.open_device_mesh(ttml.Mesh(MESH, AXES))
@@ -216,8 +218,6 @@ class GRPOLoraTrainer:
             raise ArithmeticError("Unchanged adapter")
         snapshot = dict(step=step, config=self.config, identity=self.identity, weights=weights)
         if optimizer:
-            if self._param_groups is None:
-                raise ValueError("The state the trainer opened holds no optimizer parameter groups")
             moments = self.optimizer.get_state_dict()
             moments = {
                 name: adapters.export(self.model, self.mapping, self._previous, moments[name])
@@ -229,9 +229,11 @@ class GRPOLoraTrainer:
                     exp_avg=moments["exp_avg"][key],
                     exp_avg_sq=moments["exp_avg_sq"][key],
                 )
-                for i, key in zip(self._param_groups[0]["params"], weights, strict=True)
+                for i, key in self._param_names.items()
             }
-            snapshot["optimizer"] = dict(state=saved, param_groups=self._param_groups)
+            snapshot["optimizer"] = dict(
+                state=saved, param_groups=self._param_groups, param_names=dict(self._param_names)
+            )
         self.synchronize()
         self._previous, self._exported_step = weights, step
         self.log("export", step=step, full=optimizer, reused=reuse, seconds=time.monotonic() - started, changed=changed)
