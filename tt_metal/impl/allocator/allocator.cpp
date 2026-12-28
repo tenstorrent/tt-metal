@@ -659,7 +659,7 @@ std::string AllocatorImpl::Occupant::describe() const {
 
 bool AllocatorImpl::Occupant::same_allocation(const Occupant& other) const {
     return *this == other || (buffer_id.has_value() && buffer_id == other.buffer_id && begin == other.begin &&
-                              allocator_id == other.allocator_id && device_id == other.device_id);
+                              device_id == other.device_id && core == other.core);
 }
 
 std::vector<AllocatorImpl::Occupant> AllocatorImpl::get_l1_occupants(
@@ -700,7 +700,7 @@ std::vector<AllocatorImpl::Occupant> AllocatorImpl::own_lockstep_l1_occupants(De
         if (range.second <= begin || end <= range.first) {
             continue;
         }
-        Occupant occupant{.begin = range.first, .end = range.second, .allocator_id = 0};
+        Occupant occupant{.begin = range.first, .end = range.second};
         if (const auto owner = l1_lockstep_owners_.find(range.first); owner != l1_lockstep_owners_.end()) {
             occupant.buffer_id = owner->second;
         } else if (const auto mirror = l1_mirrors_.find(range.first); mirror != l1_mirrors_.end()) {
@@ -749,11 +749,7 @@ std::vector<AllocatorImpl::Occupant> AllocatorImpl::own_core_l1_occupants(
                 continue;
             }
             Occupant occupant{
-                .begin = range.first,
-                .end = range.second,
-                .kind = Occupant::Kind::PerCore,
-                .allocator_id = bank_id + 1,
-                .core = *core};
+                .begin = range.first, .end = range.second, .kind = Occupant::Kind::PerCore, .core = *core};
             if (owners != l1_per_core_owners_.end()) {
                 const auto owner = owners->second.find(range.first);
                 if (owner != owners->second.end()) {
@@ -793,7 +789,7 @@ std::vector<AllocatorImpl::Occupant> AllocatorImpl::own_dram_occupants(DeviceAdd
         if (range.second <= begin || end <= range.first) {
             continue;
         }
-        Occupant occupant{.begin = range.first, .end = range.second, .allocator_id = 0};
+        Occupant occupant{.begin = range.first, .end = range.second};
         if (const auto owner = dram_owners_.find(range.first); owner != dram_owners_.end()) {
             occupant.buffer_id = owner->second;
         }

@@ -11,7 +11,6 @@
 
 #include <tt_stl/assert.hpp>
 
-#include "distributed/mesh_device_impl.hpp"
 #include "impl/addressed_allocation/spanning_meshes.hpp"
 #include "impl/allocator/allocator.hpp"
 #include "impl/buffers/buffer_sharding_args_impl.hpp"
@@ -68,7 +67,7 @@ void append_mesh_tree(
     visit(*root, visit);
 }
 
-// Whether `mesh` has an allocator over `device`. Takes `what` as meshes_spanning_device does.
+// Whether `mesh` has an allocator over `device`. Takes `what` as CrossAllocatorPlacement does.
 bool spans_device(const distributed::MeshDevice& mesh, const IDevice* device, std::optional<std::string_view> what) {
     const auto devices = mesh.get_devices();
     // An uninitialized mesh (e.g. the parent from create_unit_meshes) has no allocator.
@@ -88,37 +87,6 @@ std::mutex& cross_allocator_placement_mutex() {
 }
 
 }  // namespace
-
-std::vector<std::shared_ptr<const distributed::MeshDevice>> meshes_spanning_device(
-    const distributed::MeshDevice& mesh, const IDevice* device, std::optional<std::string_view> what) {
-    std::vector<std::shared_ptr<const distributed::MeshDevice>> meshes;
-    append_mesh_tree(mesh, meshes);
-    std::erase_if(meshes, [&](const auto& node) { return !spans_device(*node, device, what); });
-    return meshes;
-}
-
-AllocatorsOverChip allocators_over_chip(
-    const distributed::MeshDevice& mesh_device,
-    const distributed::MeshCoordinate& device_coord,
-    std::string_view query) {
-    // is_local bounds-checks through a noexcept contains(), which terminates rather than throws on a rank mismatch.
-    TT_FATAL(
-        device_coord.dims() == mesh_device.shape().dims(),
-        "{}: device {} has {} dimensions, but mesh shape {} has {}",
-        query,
-        device_coord,
-        device_coord.dims(),
-        mesh_device.shape(),
-        mesh_device.shape().dims());
-    TT_FATAL(mesh_device.impl().is_local(device_coord), "{}: device {} is not local", query, device_coord);
-    IDevice* device = mesh_device.impl().get_device(device_coord);
-    AllocatorsOverChip over{
-        .meshes = meshes_spanning_device(mesh_device, device, query), .allocators = {device->allocator_impl().get()}};
-    for (const auto& mesh : over.meshes) {
-        over.allocators.push_back(mesh->allocator_impl().get());
-    }
-    return over;
-}
 
 CrossAllocatorPlacement::CrossAllocatorPlacement(
     IDevice& device, const AllocatorImpl* own, std::optional<std::string_view> what) :

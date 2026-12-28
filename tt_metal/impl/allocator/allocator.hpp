@@ -185,8 +185,6 @@ public:
         DeviceAddr begin = 0;
         DeviceAddr end = 0;
         Kind kind = Kind::Lockstep;
-        // The bank manager allocator holding it: 0 for Lockstep and Mirrored, the core's bank id + 1 for PerCore.
-        std::optional<uint32_t> allocator_id;
         // Buffer::unique_id() of the buffer holding it, when this allocator knows the buffer.
         std::optional<size_t> buffer_id;
         // That buffer's device, for a PerCore one.
