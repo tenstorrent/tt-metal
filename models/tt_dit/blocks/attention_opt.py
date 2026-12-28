@@ -525,7 +525,7 @@ class Attention(Module):
 
         Ring callers pass spatial/prompt fractured on TP (fused AG+matmul inside);
         Linear callers must all-gather first. addcmul_*_residual+gate fuse the
-        out projection's residual+gate when both are provided. precomputed_qkv_flat replaces to_qkv's output.
+        out projection's residual+gate when both are provided.
         """
 
         assert len(sequence_1.shape) == 3

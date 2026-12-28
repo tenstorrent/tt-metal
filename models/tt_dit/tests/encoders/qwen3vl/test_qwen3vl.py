@@ -67,7 +67,7 @@ def _reference_lm(weights: str):
     "options",
     [
         pytest.param({}, id="default"),
-        pytest.param({"rank4_hidden_states": True, "fused_rope": True}, id="rank4_fused_rope"),
+        pytest.param({"fused_rope": True}, id="fused_rope"),
     ],
 )
 def test_qwen3vl_text_encoder(
@@ -113,5 +113,5 @@ def test_qwen3vl_text_encoder(
 
     pcc = 0.99 if weights == "real" else 0.98  # random weights over 36 layers accumulate more bf16 error
     for layer_idx, g, tt_t in zip(QWEN3_VL_ACTIVATION_LAYERS, golden, tt_caps):
-        logger.info(f"qwen3vl [{weights}] TP={tp_factor} {options} layer {layer_idx}:")
+        logger.info(f"qwen3vl [{weights}] TP={tp_factor} layer {layer_idx}:")
         assert_quality(g, tensor.to_torch(tt_t, mesh_axes=[None, None, None]), pcc=pcc)

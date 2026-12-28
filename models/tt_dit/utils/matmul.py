@@ -602,8 +602,7 @@ grid_12_8_configs = {
     (128, 6144, 768): (4, 12, 4, (2, 2)),  # 87.4 µs, −2.2% vs 12×9 — attn to_out prompt
 }
 
-agmm_shape_configs: dict[tuple[int, int, int, int], tuple] = {}
-matmul_shape_configs: dict[tuple[int, int, int, int, int], tuple] = {}
+agmm_shape_configs = {}
 
 _grid_config_lookup = {
     (8, 8): grid_88_configs,
@@ -700,9 +699,7 @@ def get_matmul_config(M, K, N, core_grid, default_block_size=None, use_heuristic
     grid_x = getattr(core_grid, "x", None)
     grid_y = getattr(core_grid, "y", None)
     grid_dict = _grid_config_lookup.get((grid_x, grid_y))
-    if (M, K, N, grid_x, grid_y) in matmul_shape_configs:
-        config_tuple = matmul_shape_configs[(M, K, N, grid_x, grid_y)]
-    elif grid_dict is not None:
+    if grid_dict is not None:
         config_tuple = grid_dict.get((M, K, N))
         if config_tuple is None:
             near = _same_m_per_core_match(grid_dict, M, K, N, grid_x)
@@ -831,7 +828,6 @@ def get_agmm_config(
     `all_gather_minimal_matmul_async`.
 
     Precedence -- anything measured or explicit wins, bit-for-bit identical to the legacy path:
-      0. An exact-shape entry in `agmm_shape_configs`, keyed `(M, K, N, cluster_size)`, even over a `core_grid`.
       1. An explicit `core_grid` or `default_block_size` from the caller.
       2. A swept `(M, K, N)` table entry for the legacy grid (`_grid_config_lookup`, i.e.
          `grid_12_9_configs` and entries added via `register_matmul_configs`).
@@ -1202,11 +1198,6 @@ def resolves_fused_mmrs_config(M, K, N, device_core_grid) -> bool:
     silently ran every ff2 on the warned default.
     """
     return _resolve_fused_mmrs_config(M, K, N, device_core_grid, log=False) is not None
-
-
-def register_shape_configs(agmm: dict | None = None, matmul: dict | None = None) -> None:
-    agmm_shape_configs.update(agmm or {})
-    matmul_shape_configs.update(matmul or {})
 
 
 def register_matmul_configs(configs: dict) -> None:

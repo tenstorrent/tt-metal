@@ -11,13 +11,7 @@ import torch
 
 import ttnn
 
-from ...encoders.qwen3vl.model_qwen3vl import (
-    Qwen3VlContext,
-    Qwen3VlTextEncoder,
-    _fused_rope_compute_kernel_config,
-    _MatmulRotateHalf,
-    _rotate_half,
-)
+from ...encoders.qwen3vl.model_qwen3vl import Qwen3VlContext, Qwen3VlTextEncoder, _MatmulRotateHalf, _rotate_half
 from ...utils.tensor import bf16_tensor, to_torch
 
 HEAD_DIM = 128
@@ -66,16 +60,9 @@ def test_context_dynamic_length_is_blackhole_only(expect_error) -> None:
         )
 
 
-@pytest.mark.parametrize(
-    ("option", "message"),
-    [
-        ("rank4_hidden_states", "rank4_hidden_states does not support dynamic_length"),
-        ("fused_rope", "fused_rope does not support dynamic_length"),
-    ],
-)
-def test_context_rank4_and_fused_rope_refuse_dynamic_length(expect_error, option: str, message: str) -> None:
+def test_context_fused_rope_refuses_dynamic_length(expect_error) -> None:
     blackhole = SimpleNamespace(arch=lambda: ttnn.device.Arch.BLACKHOLE)
-    with expect_error(ValueError, message):
+    with expect_error(ValueError, "fused_rope does not support dynamic_length"):
         Qwen3VlContext(
             device=blackhole,
             tp_axis=0,
@@ -83,7 +70,7 @@ def test_context_rank4_and_fused_rope_refuse_dynamic_length(expect_error, option
             sp_axis=1,
             kv_gather_capacity=5120,
             dynamic_length=True,
-            **{option: True},
+            fused_rope=True,
         )
 
 
@@ -92,9 +79,3 @@ def test_fused_rope_tables_take_batch_1(expect_error) -> None:
     encoder._fused_rope, encoder._head_dim = True, HEAD_DIM
     with expect_error(ValueError, "fused_rope takes batch 1"):
         encoder.create_rope_tensors(2, 128, None)
-
-
-@pytest.mark.parametrize(("head_dim", "fp32_dest"), [(128, True), (256, False)])
-def test_fused_rope_fp32_dest_only_up_to_a_128_wide_head(head_dim: int, fp32_dest: bool) -> None:
-    config = _fused_rope_compute_kernel_config(ttnn.device.Arch.BLACKHOLE, head_dim)
-    assert config.fp32_dest_acc_en == fp32_dest
