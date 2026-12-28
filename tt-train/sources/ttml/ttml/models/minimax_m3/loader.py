@@ -18,6 +18,7 @@ import numpy as np
 
 import ttml
 from models.common.quantized_checkpoint import SafetensorsWeights
+from ttml.common.utils import round_up_to_tile
 from ttml.models.deepseek.moe_sparse_ep import SparseMoEEP
 from ttml.models.deepseek.transformer import DeepSeekMLP
 
@@ -166,9 +167,11 @@ def load_hf_checkpoint(
         raise ValueError(f"{len(layers)} checkpoint layers for {len(model.blocks)} blocks")
     read = checkpoint_reader(directory, prefix)
 
-    embedding = model.tok_emb.weight.tensor
+    # The model pads the vocabulary to whole tiles. The padded size comes from the config: the tensor's own shape is
+    # one device's part when the vocabulary is sharded.
     rows = read("model.embed_tokens.weight")
-    _assign(embedding, np.pad(rows, ((0, embedding.shape()[-2] - rows.shape[0]), (0, 0))), "model.embed_tokens.weight")
+    padding = round_up_to_tile(config.vocab_size) - rows.shape[0]
+    _assign(model.tok_emb.weight.tensor, np.pad(rows, ((0, padding), (0, 0))), "model.embed_tokens.weight")
     _load(model.fc.weight.tensor, read, "lm_head.weight")
     _assign(model.ln_fc.weight.tensor, 1.0 + read("model.norm.weight"), "model.norm.weight")
     for block, layer in zip(model.blocks, layers):

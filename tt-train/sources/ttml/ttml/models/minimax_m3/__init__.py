@@ -69,6 +69,16 @@ class MiniMaxM3Config:
     swiglu_limit: float = 7.0
     runner_type: RunnerType = RunnerType.Default
 
+    def __post_init__(self) -> None:
+        # ttml's DeepSeek MoE builds the shared expert n_shared_experts * intermediate_size wide, so another width
+        # would be ignored.
+        if self.shared_intermediate_size != self.n_shared_experts * self.intermediate_size:
+            raise NotImplementedError(
+                f"a shared expert width other than n_shared_experts * intermediate_size: shared_intermediate_size="
+                f"{self.shared_intermediate_size}, n_shared_experts={self.n_shared_experts}, "
+                f"intermediate_size={self.intermediate_size}"
+            )
+
     @property
     def attention_bias(self) -> bool:
         """M3.1's attention projections have no bias."""
@@ -131,10 +141,6 @@ class MiniMaxM3Config:
                 (f"scoring_func={get('scoring_func')!r}", get("scoring_func") == "sigmoid"),
                 ("use_routing_bias false", get("use_routing_bias") is True),
                 ("tie_word_embeddings", not get("tie_word_embeddings")),
-                (
-                    "a shared expert width other than n_shared_experts * intermediate_size",
-                    get("shared_intermediate_size") == get("n_shared_experts") * get("intermediate_size"),
-                ),
             )
             if not ok
         ]

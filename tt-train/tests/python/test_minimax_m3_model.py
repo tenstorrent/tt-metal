@@ -198,6 +198,12 @@ def test_config_refuses_what_the_model_does_not_implement(override, message, exp
         MiniMaxM3Config.from_hf_config({**load_config(M31), **override})
 
 
+def test_config_refuses_a_shared_expert_width_the_model_would_ignore(expect_error):
+    """Built directly, not only from a checkpoint's config."""
+    with expect_error(NotImplementedError, "shared expert width"):
+        MiniMaxM3Config(intermediate_size=32, shared_intermediate_size=64)
+
+
 def test_layers_refuse_sequence_parallelism(expect_error):
     with expect_error(NotImplementedError, "TENSOR_SEQUENCE"):
         MiniMaxM3Block(MiniMaxM3Config(tp_strategy=TPStrategy.TENSOR_SEQUENCE), 0, None)
