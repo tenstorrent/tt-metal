@@ -186,15 +186,22 @@ class Qwen36ModelArgs(ModelArgs):
         # ~100 µs floor at short S); 0 = off
         self.prefill_small_m_max = 0
         self.prefill_options = Qwen36PrefillOptions()
-        # Dense-MLP precision (tt/mlp.py); None = BFP4 gate/up and LoFi. QWEN36_MLP_GATEUP_DTYPE (bfp4 | bfp8 | bf16)
-        # sets the gate/up dtype; down stays bfp8. The tensor cache keys files on dtype, so switching never reuses them.
+        # Dense-MLP precision (tt/mlp.py). QWEN36_MLP_GATEUP_DTYPE unset: BFP8 gate/up + HiFi2 (this branch's default;
+        # Qwen3.8-27B accuracy_512 top-1 83.40 -> 95.90 vs BFP4 + LoFi, decode ~4% slower at TP=8). Set (bfp4 | bfp8 |
+        # bf16): that gate/up dtype and math fidelity None (LoFi), as on main (strands_agent sets "bfp8", validated with
+        # LoFi). Down stays bfp8. None = BFP4 gate/up and LoFi. The tensor cache keys files on dtype, so switching never
+        # reuses them. The MoE shared expert always keeps BFP4 + LoFi.
         _gu = os.environ.get("QWEN36_MLP_GATEUP_DTYPE")
         if _gu is not None and _gu not in ("bfp4", "bfp8", "bf16"):
             raise ValueError(f"QWEN36_MLP_GATEUP_DTYPE={_gu!r}: expected one of bfp4, bfp8, bf16")
         self.mlp_gateup_dtype = None
-        if _gu is not None and mesh_device is not None:  # ttnn is imported above only with a device (CPU-only tests)
-            self.mlp_gateup_dtype = {"bfp4": ttnn.bfloat4_b, "bfp8": ttnn.bfloat8_b, "bf16": ttnn.bfloat16}[_gu]
         self.mlp_math_fidelity = None
+        if mesh_device is not None:  # ttnn is imported above only with a device (CPU-only tests)
+            if _gu is None:
+                self.mlp_gateup_dtype = ttnn.bfloat8_b
+                self.mlp_math_fidelity = ttnn.MathFidelity.HiFi2
+            else:
+                self.mlp_gateup_dtype = {"bfp4": ttnn.bfloat4_b, "bfp8": ttnn.bfloat8_b, "bf16": ttnn.bfloat16}[_gu]
         # cap (channels) for the GDN prefill conv's channel_chunk_size (gdn/tp.py kda_channel_chunk_size); smaller chunks
         # spread work over more cores (bit-exact)
         self.kda_conv_chunk_cap = 512

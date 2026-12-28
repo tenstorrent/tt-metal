@@ -14,6 +14,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+import ttnn
+from models.demos.common.prefill.prefill_chunk import PrefillChunk
 from models.demos.deepseek_v3_d_p.tt.moe_block import moe_block_ffn as mbf
 
 H, IS, E, LAT = 64, 32, 32, 48  # (small dims: the fakes only read them)
@@ -54,8 +56,11 @@ class _FakeOps:
     """The adapter's moe_block calls: the head's plan is the block's (resources.head_lay); each prepared part records
     the layout it was packed for."""
 
+    RouterScoreFunc = SimpleNamespace(Sigmoid="Sigmoid", Softmax="Softmax")
+
     def __init__(self):
         self.heads, self.tails, self.routed, self.plans = [], 0, [], 0
+        self.router_biases = []  # (the router bias each prepared head was given)
 
     def plan_moe_head(self, resources, dtypes, accumulators, l1_free=None):
         self.plans += 1
@@ -74,14 +79,12 @@ class _FakeOps:
             round(float(gate.sum()), 3),
         )
         self.heads.append(packed)
+        self.router_biases.append(rb)
         return packed
 
     def prepare_moe_tail_weights(self, latent_up, latent_norm, *, resources, row_blocks=1):
         self.tails += 1
         return ("w_up", round(float(latent_up.sum()), 3))
-
-    def flat_routed_expert_plan(self, mesh, Hr, I, epc, E, m, *, weights_bf8, pin, layout):
-        return SimpleNamespace(as_dict=lambda: dict(layout))
 
 
 @pytest.fixture
@@ -101,13 +104,14 @@ def ops(monkeypatch):
     return fake
 
 
-def _cfg(latent: bool):
+def _cfg(latent: bool, score: str = "Sigmoid"):
     dims = SimpleNamespace(
         num_experts=E,
         emb_dim=H,
         latent_dim=LAT if latent else None,
         routed_width=LAT if latent else H,
         routed_expert_hidden_dim=IS,
+        router=SimpleNamespace(score_func=score),
     )
     return SimpleNamespace(__name__="fake", dims=dims)  # (no adapter: its dims are the fake's, _fake_dims)
 
@@ -131,19 +135,28 @@ def _sd(latent: bool):
     return sd
 
 
-def _block(head_lay, flat=None, accumulators=16):
+def _block(head_lay, flat=None, accumulators=16, chunk_aligned=False):
     return SimpleNamespace(
         resources=SimpleNamespace(head_lay=head_lay),
         dtypes=SimpleNamespace(shared_weights="WeightDtype.Bf8"),
         accumulators=accumulators,
         row_blocks=1,
-        expert_kw={"max_tokens_per_expert": 5120, "layout": dict(flat or FLAT)},
+        plan=SimpleNamespace(flat_plan=SimpleNamespace(as_dict=lambda: dict(flat or FLAT))),
+        chunk_aligned=chunk_aligned,
     )
 
 
 def _ffn(latent: bool):
     mesh = SimpleNamespace(shape=(8, 4))
     return mbf.TtMoEBlockFfn(mesh, _cfg(latent), layer_idx=1, state_dict=_sd(latent))
+
+
+def _ffn_scored(score: str, bias: bool):
+    """An adapter of a model whose router scores with `score`, its state dict with or without a correction bias."""
+    sd = _sd(False)
+    if not bias:
+        del sd["gate_weights"]["e_score_correction_bias"]
+    return mbf.TtMoEBlockFfn(SimpleNamespace(shape=(8, 4)), _cfg(False, score), layer_idx=1, state_dict=sd), sd
 
 
 def _same(a, b):
@@ -167,13 +180,15 @@ def test_two_head_plans_one_adapter_vs_fresh(ops, latent):
         assert wb.w_up is wa.w_up, "the tail's W' (chunk-independent) was prepared again"
 
 
-def test_same_packing_reused(ops):
-    """Blocks whose plans differ only where the packing does not (row chunks, router iterations, accumulators) share
-    one prepared head."""
-    ffn = _ffn(False)
-    w1 = ffn._weights(_block(_lay(NCH=1, NIT=1), accumulators=16))
-    w2 = ffn._weights(_block(_lay(NCH=5, NIT=5), accumulators=12))
-    assert w2.head is w1.head and w2.gate_up is w1.gate_up
+@pytest.mark.parametrize("latent", [False, True], ids=["glm", "k3-latent"])
+def test_same_packing_reused(ops, latent):
+    """Full, prefix and single-chunk schedules with the same weight layout share one pack."""
+    ffn = _ffn(latent)
+    full = ffn._weights(_block(_lay(NCH=2, NIT=2), accumulators=16))
+    prefix = ffn._weights(_block(_lay(NCH=1, NIT=1), chunk_aligned=True))
+    single = ffn._weights(_block(_lay(NCH=1, NIT=1), accumulators=12))
+    assert prefix.head is single.head is full.head
+    assert prefix.gate_up is single.gate_up is full.gate_up
     assert len(ops.heads) == 1 and len(ops.routed) == 1
 
 
@@ -191,3 +206,55 @@ def test_routed_layout_change(ops):
     assert w3 is w1
     assert w4.gate_up is not w1.gate_up and w4.head is w1.head, "a new down bank layout reused the old routed weights"
     assert len(ops.routed) == 3 and len(ops.heads) == 1 and ops.tails == 1
+
+
+def test_router_bias_given_is_passed_on(ops):
+    """A model with a score correction bias: the head gets it as it is."""
+    ffn, sd = _ffn_scored("Sigmoid", bias=True)
+    ffn._weights(_block(_lay()))
+    assert torch.equal(ops.router_biases[0], sd["gate_weights"]["e_score_correction_bias"])
+
+
+@pytest.mark.parametrize("score", ["Sigmoid", "Softmax"])
+def test_router_without_bias_gets_zeros(ops, score):
+    """A router without a correction bias (Mistral Large 4's softmax router): the head gets a zero bias an expert."""
+    ffn, _ = _ffn_scored(score, bias=False)
+    ffn._weights(_block(_lay()))
+    (bias,) = ops.router_biases
+    assert bias.shape == (E,) and bias.dtype == torch.float32 and not bias.any()
+
+
+def test_softmax_router_refuses_a_bias(ops, expect_error):
+    """A softmax router's scores take no bias (it would move the selection but not the weights): refused, not applied."""
+    ffn, _ = _ffn_scored("Softmax", bias=True)
+    with expect_error(AssertionError, "softmax router takes no score correction bias"):
+        ffn._weights(_block(_lay()))
+    assert not ops.heads
+
+
+def test_reject_oversized_pack_before_device_setup(expect_error):
+    ffn = object.__new__(mbf.TtMoEBlockFfn)
+    with expect_error(ValueError, "1..8 chunks"):
+        ffn._block(9 * 2560, forward_chunks=9)
+
+
+@pytest.mark.parametrize("rows, aligned", [(640, True), (480, False)])
+@pytest.mark.parametrize("record", [PrefillChunk, lambda *args: args], ids=["chunk", "tuple"])
+def test_compact_input_must_cover_host_chunks(rows, aligned, record, monkeypatch, expect_error):
+    ffn = _ffn(False)
+    block = object.__new__(mbf.MoEBlock)
+    block.resources = SimpleNamespace(config=SimpleNamespace(forward_chunks=4))
+    block.chunk_aligned, block.chunks_per_split, block.split_rows = aligned, 4, 4 * rows
+    monkeypatch.setattr(ffn, "_block", lambda *args: block)
+    monkeypatch.setattr(ffn, "_weights", lambda block: None)
+    monkeypatch.setattr(mbf, "pad_activation", lambda x, rows, consume: x)
+    x = SimpleNamespace(shape=(1, 1, rows, H), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+    chunks = [record(i, 0, rows * 8) for i in range(3)] + [record(0, 0, 0)]
+    with expect_error(ValueError, "active prefix must cover every live chunk"):
+        ffn(x, chunks=chunks, active_chunks=1, residual_chunks=1)
+
+
+def test_reject_conflicting_packed_metadata(expect_error):
+    ffn = _ffn(False)
+    with expect_error(ValueError, "either chunks or forward_metadata"):
+        ffn(None, chunks=[(0, 0, 2560)], forward_metadata=object())

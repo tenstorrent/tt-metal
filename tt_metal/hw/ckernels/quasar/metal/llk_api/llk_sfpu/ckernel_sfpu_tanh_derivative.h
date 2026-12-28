@@ -74,7 +74,7 @@ sfpi_inline sfpi::vFloat inline_exp_sech2_tail(sfpi::vFloat a) {
     // FTZ: if exponent underflows, result is 0 (natural zero saturation)
     sfpi::vFloat result = 0.0f;
     v_if(new_exp > 0) { result = sfpi::setexp(poly, new_exp); }
-    v_endif;
+    v_endif
 
     return result;
 }
@@ -165,7 +165,7 @@ inline void calculate_tanh_derivative_sech2() {
             // Beyond TAIL_REGION_LIMIT, result stays 0 (sech²(45) ≈ 5.5e-39 < BF16 min normal).
             result = inline_exp_sech2_tail(a);
         }
-        v_endif;
+        v_endif
 
         // Explicit RNE rounding for BF16 output — SFPSTORE truncates toward zero by default.
         if constexpr (!is_fp32_dest_acc_en) {

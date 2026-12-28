@@ -1112,12 +1112,47 @@ def test_unary_chain_checks_ops_before_typecast(device, expect_error):
 
 
 @pytest.mark.parametrize(
+    "value, expected_params",
+    [
+        (2.5, [2.5]),
+        (123456789, [123456789]),  # int32, exact
+        (-(2**31), [-(2**31)]),
+        (2**32 - 1, [2**32 - 1]),  # beyond int32: uint32, exact
+        (2**32, [float(2**32)]),  # beyond uint32: float
+        (True, [1.0]),
+    ],
+)
+def test_unary_with_param_stores_python_scalars(value, expected_params):
+    # The tuple form and a copy must store the value as the constructor does: ints within int32 / uint32 exactly.
+    op = ttnn.UnaryOpType.MUL_UNARY_SFPU
+    for built in (
+        ttnn.UnaryWithParam(op, value),
+        ttnn.UnaryWithParam((op, value)),
+        ttnn.UnaryWithParam(ttnn.UnaryWithParam(op, value)),
+    ):
+        assert built.params == expected_params, f"{value!r} stored as {built.params}"
+        assert [type(p) for p in built.params] == [type(p) for p in expected_params], f"{value!r}: {built.params}"
+        assert built.op_type == op
+        assert repr(built).startswith("UnaryWithParam(op_type=UnaryOpType::MUL_UNARY_SFPU, params=[")
+    # Float-only ops (matmul, conv) take the activation with its parameters converted to float.
+    config = ttnn.Conv2dConfig(activation=ttnn.UnaryWithParam(op, value))
+    assert config.activation.params == torch.tensor(expected_params, dtype=torch.float64).float().tolist()
+    config.activation = ttnn.UnaryWithParam(op, value, value)
+    assert config.activation.params == 2 * torch.tensor(expected_params, dtype=torch.float64).float().tolist()
+    # The sweeps replay traced activations by type name, read-back ones included.
+    from tests.sweep_framework.sweep_utils.op_kwargs_utils import _parse_unary_with_param
+
+    traced = {"type": type(config.activation).__name__, "value": repr(config.activation)}
+    assert _parse_unary_with_param(traced).op_type == op, f"traced read-back activation not replayed: {traced}"
+
+
+@pytest.mark.parametrize(
     "typecast_param",
     [
-        # UnaryWithParam holds float parameters; EltwiseUnaryWithParam given Python ints holds int32 parameters.
+        # Given Python ints, UnaryWithParam holds int32 parameters; given floats, float ones.
         # The cast's target dtype must be read from whichever type backs the TYPECAST.
-        pytest.param(ttnn.UnaryWithParam, id="float_params"),
-        pytest.param(ttnn._ttnn.activation.EltwiseUnaryWithParam, id="int_params"),
+        pytest.param(lambda op, *ps: ttnn.UnaryWithParam(op, *map(float, ps)), id="float_params"),
+        pytest.param(ttnn.UnaryWithParam, id="int_params"),
     ],
 )
 @pytest.mark.parametrize(
@@ -1168,6 +1203,26 @@ def test_unary_rejects_int8_input(ttnn_op, extra_kwargs, device, expect_error):
     input_tensor = ttnn.from_torch(input_data, dtype=ttnn.int8, layout=ttnn.TILE_LAYOUT, device=device)
     with expect_error(RuntimeError, "does not support integer input dtype"):
         ttnn_op(input_tensor, **extra_kwargs)
+
+
+@pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.float32])
+@pytest.mark.parametrize(
+    "op",
+    [
+        lambda x: ttnn.bitwise_not(x),
+        lambda x: ttnn.bitwise_and(x, 3),
+        lambda x: ttnn.bitwise_or(x, 3),
+        lambda x: ttnn.bitwise_xor(x, 3),
+        lambda x: ttnn.bitwise_left_shift(x, 1),
+        lambda x: ttnn.bitwise_right_shift(x, 1),
+    ],
+    ids=["bitwise_not", "bitwise_and", "bitwise_or", "bitwise_xor", "bitwise_left_shift", "bitwise_right_shift"],
+)
+def test_unary_integer_only_ops_reject_float_input(dtype, op, device, expect_error):
+    input_data = torch.randn((32, 32))
+    input_tensor = ttnn.from_torch(input_data, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    with expect_error(RuntimeError, "requires an integer input dtype"):
+        op(input_tensor)
 
 
 @pytest.mark.parametrize(

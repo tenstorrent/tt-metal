@@ -39,7 +39,7 @@
 
 constexpr uint32_t q_tile_bytes = get_tile_size(cb_q);     // q: bf16 or bfp8_b (smaller tile)
 constexpr uint32_t bf16_tile_bytes = get_tile_size(cb_w);  // w / mask: always bf16
-constexpr uint32_t k_tile_bytes = get_tile_size(cb_k);     // k: bf16 or bfp8_b (smaller tile)
+constexpr uint32_t k_tile_bytes = get_tile_size(cb_k);     // k: bf16, bfp8_b or bfp4_b
 
 // Positional compile-time args after the common ones are the TensorAccessors: q, k, w, the fused ring's local K
 // shard (a q placeholder on the classic path), then the chunk-start metadata, cache-slot metadata and
@@ -811,4 +811,7 @@ void kernel_main() {
     } else {
         run(nullptr);
     }
+    // The multicast senders end on async_writes_flushed (issued, acks still in flight). Wait for every ack before
+    // the next program's kernel on this RISC samples the NoC counters, or its write barrier can wait forever.
+    noc.async_full_barrier();
 }

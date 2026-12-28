@@ -18,7 +18,13 @@ MemoryConfig::MemoryConfig() : impl_(std::make_unique<MemoryConfigImpl>()) {}
 MemoryConfig::MemoryConfig(
     TensorMemoryLayout memory_layout, BufferType buffer_type, std::optional<ShardSpec> shard_spec) :
     impl_(std::make_unique<MemoryConfigImpl>(
-        memory_layout, buffer_type, std::move(shard_spec), std::nullopt, /*created_with_nd_shard_spec=*/false)) {}
+        memory_layout, buffer_type, std::move(shard_spec), std::nullopt, /*created_with_nd_shard_spec=*/false)) {
+    // Allocation (TensorSpec::compute_buffer_sharding_args) ignores the shard spec of an INTERLEAVED config, so
+    // accepting one would silently drop it.
+    TT_FATAL(
+        memory_layout != TensorMemoryLayout::INTERLEAVED || !impl().shard_spec_.has_value(),
+        "An INTERLEAVED MemoryConfig can't have a shard_spec; use a sharded memory_layout to shard the tensor");
+}
 
 MemoryConfig::MemoryConfig(BufferType buffer_type, std::optional<NdShardSpec> nd_shard_spec) {
     const bool created_with_nd_shard_spec = nd_shard_spec.has_value();
@@ -243,7 +249,9 @@ tt::tt_metal::MemoryConfig ttsl::json::from_json_t<tt::tt_metal::MemoryConfig>::
         return memory_config;
     }
     std::optional<tt::tt_metal::ShardSpec> shard_spec;
-    if (json_object.contains("shard_spec")) {
+    // JSON written before the constructor rejected it can hold an INTERLEAVED config with a shard spec, as saved weight
+    // configs may. Allocation ignores that spec, so leave it out rather than throw.
+    if (json_object.contains("shard_spec") && memory_layout != tt::tt_metal::TensorMemoryLayout::INTERLEAVED) {
         shard_spec = ttsl::json::from_json<tt::tt_metal::ShardSpec>(json_object["shard_spec"]);
     }
     auto memory_config = tt::tt_metal::MemoryConfig(memory_layout, buffer_type, std::move(shard_spec));

@@ -9,87 +9,87 @@
 inline __attribute__((always_inline)) unsigned int mulsi3(unsigned int a, unsigned int b) { return a * b; }
 
 inline __attribute__((always_inline)) uint32_t fast_udiv_7(uint32_t n) {
-    return (((uint64_t)n * 0x92492493) >> 32) >> 2;
+    return (((uint64_t)n * 0x92492493U) >> 32) >> 2;
 }
 
 inline __attribute__((always_inline)) uint32_t fast_udiv_12(uint32_t n) {
-    return (((uint64_t)n * 0xAAAAAAAB) >> 32) >> 3;
+    return (((uint64_t)n * 0xAAAAAAABU) >> 32) >> 3;
 }
 
 inline __attribute__((always_inline)) uint32_t fast_udiv_20(uint32_t n) {
-    return (((uint64_t)n * 0xCCCCCCCD) >> 32) >> 4;
+    return (((uint64_t)n * 0xCCCCCCCDU) >> 32) >> 4;
 }
 
 inline __attribute__((always_inline)) uint32_t fast_udiv_28(uint32_t n) {
-    return (((uint64_t)n * 0x92492493) >> 32) >> 4;
+    return (((uint64_t)n * 0x92492493U) >> 32) >> 4;
 }
 
 inline __attribute__((always_inline)) uint32_t fast_udiv_48(uint32_t n) {
-    return (((uint64_t)n * 0xAAAAAAAB) >> 32) >> 5;
+    return (((uint64_t)n * 0xAAAAAAABU) >> 32) >> 5;
 }
 
 inline __attribute__((always_inline)) uint32_t fast_udiv_56(uint32_t n) {
-    return (((uint64_t)n * 0x24924925) >> 32) >> 3;
+    return (((uint64_t)n * 0x24924925U) >> 32) >> 3;
 }
 
 inline __attribute__((always_inline)) uint32_t fast_udiv_63(uint32_t n) {
-    return (((uint64_t)n * 0x82082083) >> 32) >> 5;
+    return (((uint64_t)n * 0x82082083U) >> 32) >> 5;
 }
 
 inline __attribute__((always_inline)) uint32_t fast_udiv_70(uint32_t n) {
-    return (((uint64_t)n * 0xEA0EA0EB) >> 32) >> 6;
+    return (((uint64_t)n * 0xEA0EA0EBU) >> 32) >> 6;
 }
 
 inline __attribute__((always_inline)) uint32_t fast_udiv_72(uint32_t n) {
-    return (((uint64_t)n * 0x38E38E39) >> 32) >> 4;
+    return (((uint64_t)n * 0x38E38E39U) >> 32) >> 4;
 }
 
 inline __attribute__((always_inline)) uint32_t fast_udiv_80(uint32_t n) {
-    return (((uint64_t)n * 0xCCCCCCCD) >> 32) >> 6;
+    return (((uint64_t)n * 0xCCCCCCCDU) >> 32) >> 6;
 }
 
 inline __attribute__((always_inline)) uint32_t fast_udiv_84(uint32_t n) {
-    return (((uint64_t)n * 0xC30C30C4) >> 32) >> 6;
+    return (((uint64_t)n * 0xC30C30C4U) >> 32) >> 6;
 }
 
 inline __attribute__((always_inline)) uint32_t fast_udiv_94(uint32_t n) {
-    return (((uint64_t)n * 0xAE4C415D) >> 32) >> 6;
+    return (((uint64_t)n * 0xAE4C415DU) >> 32) >> 6;
 }
 
 inline __attribute__((always_inline)) uint32_t fast_udiv_96(uint32_t n) {
-    return (((uint64_t)n * 0xAAAAAAAB) >> 32) >> 6;
+    return (((uint64_t)n * 0xAAAAAAABU) >> 32) >> 6;
 }
 
 inline __attribute__((always_inline)) uint32_t fast_udiv_108(uint32_t n) {
-    return (((uint64_t)n * 0x4BDA12F7) >> 32) >> 5;
+    return (((uint64_t)n * 0x4BDA12F7U) >> 32) >> 5;
 }
 
 inline __attribute__((always_inline)) uint32_t fast_udiv_110(uint32_t n) {
-    return (((uint64_t)n * 0x094F2095) >> 32) >> 2;
+    return (((uint64_t)n * 0x094F2095U) >> 32) >> 2;
 }
 
 inline __attribute__((always_inline)) uint32_t fast_udiv_117(uint32_t n) {
-    return (((uint64_t)n * 0x8C08C08D) >> 32) >> 6;
+    return (((uint64_t)n * 0x8C08C08DU) >> 32) >> 6;
 }
 
 inline __attribute__((always_inline)) uint32_t fast_udiv_120(uint32_t n) {
-    return (((uint64_t)n * 0x88888889) >> 32) >> 6;
+    return (((uint64_t)n * 0x88888889U) >> 32) >> 6;
 }
 
 inline __attribute__((always_inline)) uint32_t fast_udiv_124(uint32_t n) {
-    return (((uint64_t)n * 0x84210843) >> 32) >> 6;
+    return (((uint64_t)n * 0x84210843U) >> 32) >> 6;
 }
 
 inline __attribute__((always_inline)) uint32_t fast_udiv_126(uint32_t n) {
-    return (((uint64_t)n * 0x82082083) >> 32) >> 6;
+    return (((uint64_t)n * 0x82082083U) >> 32) >> 6;
 }
 
 inline __attribute__((always_inline)) uint32_t fast_udiv_130(uint32_t n) {
-    return (((uint64_t)n * 0xFC0FC0FD) >> 32) >> 7;
+    return (((uint64_t)n * 0xFC0FC0FDU) >> 32) >> 7;
 }
 
 inline __attribute__((always_inline)) uint32_t fast_udiv_140(uint32_t n) {
-    return (((uint64_t)n * 0xEA0EA0EB) >> 32) >> 7;
+    return (((uint64_t)n * 0xEA0EA0EBU) >> 32) >> 7;
 }
 
 template <uint32_t d>

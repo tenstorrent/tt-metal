@@ -1162,7 +1162,7 @@ class RoutedPrefillExperts:
         hist = ttnn.experimental.deepseek_prefill.masked_bincount(
             indices, self.count_table, self.num_experts, self.top_k
         )
-        offsets, counts, region_offsets, all_offsets = ttnn.experimental.deepseek_prefill.offset_cumsum(
+        offsets, counts, region_offsets = ttnn.experimental.deepseek_prefill.offset_cumsum(
             hist,
             cluster_axis=1,
             num_links=self.num_links,
@@ -1170,7 +1170,6 @@ class RoutedPrefillExperts:
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
         ttnn.deallocate(hist)
-        ttnn.deallocate(all_offsets)
         return offsets, counts, region_offsets
 
     def _chunk_constants(self, C):

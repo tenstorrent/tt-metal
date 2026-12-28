@@ -1,14 +1,14 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Splice stored image embeddings into Kimi-K3.1's token embeddings (Kimi-K3 shares the code).
+"""Splice stored media embeddings into Kimi-K3.1's token embeddings (Kimi-K3 shares the code).
 
 Kimi's first rank embeds with DeepSeek's 1D ``TtParallelEmbedding``: the full vocabulary is on every
 SP rank, each rank looks up only its own positions, and there is no vocab reduce-scatter. That is the
-``by_position=True`` layout of ``models/demos/common/prefill/media/splice.py``. The image rows are the
-MoonViT-V2 encoder service's stored value (``kimi_k3_moonvit_v2/service/format.py``: a 16-byte header,
-then ``n`` bf16 rows of width ``hidden``). Image is the only kind. The Mooncake reader, or the stub reader
-(``PREFILL_MEDIA_STUB_EMBEDDINGS=1``), supplies them. Nothing here runs the vision encoder.
+``by_position=True`` layout of ``models/demos/common/prefill/media/splice.py``. Each ref names one whole
+MoonViT-V2 value: an image or a video block, with a 16-byte kind header and ``n`` bf16 rows of width
+``hidden``. A video's timestamp-separated blocks have separate keys; timestamp tokens keep their text
+embeddings. Nothing here runs the vision encoder.
 
 The runtime trusts the refs' positions, as MiniMax-M3's does: the runner checks each ref against its chunk's
 bounds (``validate_media_refs``), and the engine that tokenized the prompt placed the placeholders. The token
@@ -18,7 +18,7 @@ ids reach the device over H2D, so the first rank has no host copy to check them 
 from __future__ import annotations
 
 import ttnn
-from models.demos.common.prefill.media.fetch import fetch_media, image_rows
+from models.demos.common.prefill.media.fetch import fetch_media, media_rows
 from models.demos.common.prefill.media.plan import SplicePlan, plan_media_splice
 from models.demos.common.prefill.media.splice import MediaSpliceBuffers, splice_media
 from models.experimental.kimi_k3_moonvit_v2.service import format as media_format
@@ -79,7 +79,7 @@ class KimiMediaSplice:
         if rows_of is None:
             if self.reader is None:
                 raise ValueError("media refs need a media_embedding_reader")
-            refs, rows_of, _ = fetch_media(self.reader, refs, image_rows(media_format, self.hidden))
+            refs, rows_of, _ = fetch_media(self.reader, refs, media_rows(media_format, self.hidden))
         chunk_local = self._s_local // len(chunks)
         plan = plan_media_splice(list(refs), list(chunks), rows_of, self.sp, chunk_local, by_position=True)
         if plan.lookup.shape != (self.sp, self._s_local):
@@ -100,7 +100,7 @@ class KimiMediaSplice:
         self.buffers.refill(self.plan(chunks, refs, rows_of))
 
     def apply(self, emb: ttnn.Tensor, chunks, refs, rows_of=None) -> ttnn.Tensor:
-        """Eager: ``emb`` [1, 1, n * chunk_local, hidden/tp] with ``refs``' image rows written over the image
+        """Eager: ``emb`` [1, 1, n * chunk_local, hidden/tp] with ``refs``' media rows written over the pad
         positions. ``rows_of(ref)`` gives a ref's rows; by default they are read from ``reader`` (the warm-up passes
         zeros)."""
         if not refs:

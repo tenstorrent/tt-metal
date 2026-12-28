@@ -122,6 +122,8 @@ void bind_experimental_sparse_kv_dispatch_operations(nb::module_& mod) {
                     ``batch_index``, or read from ``batch_index_tensor`` (a 1-element uint32) as
                     ``batch_slot_num_layers`` x value + ``batch_slot_layer_idx``.
                 part: 0 ALL, 1 PREFIX, 2 REST (``SparseKvDispatchPart``): which of each requester's rows this call sends.
+                    ALL and PREFIX minimize NoC hops. REST groups TX cores on an edge row when possible to reduce
+                    launch overhead. Use a separate set of semaphores for REST.
                 skip_exchange: The inbox already holds this plan build's slices (an earlier call exchanged them).
                 sp_axis: The mesh axis the cache's blocks stripe along first (0 or 1), as the plan's.
                 replay, replay_buffer: Plan once, dispatch many: 1 records the routing of this chip's own rows (every
@@ -129,9 +131,8 @@ void bind_experimental_sparse_kv_dispatch_operations(nb::module_& mod) {
                     ``skip_exchange``): no slice reads and no routing. 0: off. replay_generation: the plan build's
                     number: replay=1 records it, replay=2 routes instead (exact) when the record's differs. Give each
                     plan build sharing a record buffer its own number, after its slices are exchanged.
-                single_program: one program for the mesh (the same cores on every chip) rather than a program per
-                    chip: less host time on a large mesh, slower ports on some chips; a program per chip when the
-                    chips' cores do not fit one placement.
+                workspace: optional batch-zero suffix. The input row capacity defines the slab-aligned split.
+                    Plan over both capacities and set chunk_start to the split for PREFIX/REST.
                 core_grid: At least 2 cores a port (8 ports on a 2-link torus); 4 a port (32) for the default 3
                     workers a port.
         )doc",
@@ -160,7 +161,7 @@ void bind_experimental_sparse_kv_dispatch_operations(nb::module_& mod) {
         nb::arg("replay") = 0,
         nb::arg("replay_buffer") = nb::none(),
         nb::arg("replay_generation") = 0,
-        nb::arg("single_program") = false);
+        nb::arg("workspace") = nb::none());
 
     ttnn::bind_function<"is_sparse_kv_dispatch_supported", "ttnn.experimental.">(
         mod,

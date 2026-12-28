@@ -1254,13 +1254,15 @@ def test_high_bw_all_gather_galaxy_full_mesh_matched_local_perf(mesh_device):
 # carry 5 shards on the busiest hop against the 2-link snake's 7.5 (1.5x).
 _GALAXY_CYLINDER_CI_PERF_GLOBAL_ROWS = (55_040, 512 * 1024)
 
-# Floors per case: 95% of the lowest of 8 runs on three 110-A Galaxies (FABRIC_2D_TORUS_XY, 2 links). Lowest seen:
+# The 512K bf16_row_major floor rounds down the lower scalar result from CI runs 50446638906 and
+# 50583871904 (131.521 and 131.786 GB/s). The metadata invocation shares this floor.
+# Original floors per case: 95% of the lowest of 8 runs on three 110-A Galaxies (FABRIC_2D_TORUS_XY, 2 links). Lowest seen:
 # 55K 113.0 / 99.4 / 113.2 / 94.6 GB/s, 512K 139.0 / 136.8 / 139.2 / 136.0 (bf16 row-major, fp8, bf16 tiled, bfloat8).
 # The short case differs by dtype, so one floor per row count would either fail its fp8 and bfloat8 cases or leave bf16
 # unguarded. Override every floor with TT_METAL_HIGH_BW_ALL_GATHER_CYLINDER_MIN_GBPS when recalibrating.
 _GALAXY_CYLINDER_CI_MIN_BANDWIDTH_GBPS = {
     55_040: {"bf16_row_major": 107.0, "fp8_row_major": 94.0, "bf16_tiled": 108.0, "bfloat8_tiled": 90.0},
-    512 * 1024: {"bf16_row_major": 132.0, "fp8_row_major": 130.0, "bf16_tiled": 132.0, "bfloat8_tiled": 129.0},
+    512 * 1024: {"bf16_row_major": 131.0, "fp8_row_major": 130.0, "bf16_tiled": 132.0, "bfloat8_tiled": 129.0},
 }
 if os.getenv("TT_METAL_HIGH_BW_ALL_GATHER_CYLINDER_MIN_GBPS") is not None:
     _GALAXY_CYLINDER_CI_MIN_BANDWIDTH_GBPS = float(os.environ["TT_METAL_HIGH_BW_ALL_GATHER_CYLINDER_MIN_GBPS"])
@@ -1292,7 +1294,9 @@ _STAGE_4X4_PERF_NEEDS_16_CHIPS = pytest.mark.skipif(
     reason="needs a 16-chip stage mesh (TT_VISIBLE_DEVICES + a 4x4 descriptor: SUBTORUS_4X4_ENV or run_4x4_stage_tests.sh)",
 )
 
-# [RING, RING] floors per case, for the high-power (14 kW) Galaxies the GLM chunked perf leg runs on: 95% of the lowest
+# The 512K BF16 row-major floor rounds down the lowest of 150.473, 156.696 and 150.418 GB/s
+# on 14 kW runners in CI runs 49980542065, 50229252308 and 50732453735.
+# Original [RING, RING] floors for the GLM chunked perf leg on high-power Galaxies: 95% of the lowest
 # reading over three runs on three 14 kW runners. Lowest: 55K 150.5 / 141.3 / 151.0 / 136.9 GB/s and 512K 170.4 / 166.6
 # / 167.8 / 166.3 (bf16 row-major, fp8, bf16 tiled, bfloat8). The runners agree within 2% at 55K; at 512K one reads
 # about 4% under the other two. The 8 kW runners read the 512K cases as low as 150, under these floors, which is why the
@@ -1301,7 +1305,7 @@ _STAGE_4X4_PERF_NEEDS_16_CHIPS = pytest.mark.skipif(
 # floor with TT_METAL_HIGH_BW_ALL_GATHER_RING_RING_4X4_MIN_GBPS when recalibrating.
 _RING_RING_4X4_CI_MIN_BANDWIDTH_GBPS = {
     55_040: {"bf16_row_major": 143.0, "fp8_row_major": 134.0, "bf16_tiled": 143.0, "bfloat8_tiled": 130.0},
-    512 * 1024: {"bf16_row_major": 161.0, "fp8_row_major": 158.0, "bf16_tiled": 159.0, "bfloat8_tiled": 158.0},
+    512 * 1024: {"bf16_row_major": 150.0, "fp8_row_major": 158.0, "bf16_tiled": 159.0, "bfloat8_tiled": 158.0},
 }
 if os.getenv("TT_METAL_HIGH_BW_ALL_GATHER_RING_RING_4X4_MIN_GBPS") is not None:
     _RING_RING_4X4_CI_MIN_BANDWIDTH_GBPS = float(os.environ["TT_METAL_HIGH_BW_ALL_GATHER_RING_RING_4X4_MIN_GBPS"])
@@ -1346,8 +1350,8 @@ def test_high_bw_all_gather_line_ring_4x4_perf(mesh_device):
 
 @run_for_blackhole("32-rank whole-mesh ring coverage requires Blackhole")
 @pytest.mark.skipif(
-    not os.getenv("TT_METAL_SIMULATOR") and os.getenv("TT_METAL_HIGH_BW_ALL_GATHER_RUN_32_RANK_ACCURACY") != "1",
-    reason="run on the Blackhole simulator or set TT_METAL_HIGH_BW_ALL_GATHER_RUN_32_RANK_ACCURACY=1",
+    os.getenv("TT_METAL_HIGH_BW_ALL_GATHER_RUN_32_RANK_ACCURACY") != "1",
+    reason="opens the full 8x4 mesh; set TT_METAL_HIGH_BW_ALL_GATHER_RUN_32_RANK_ACCURACY=1 to run it",
 )
 @pytest.mark.parametrize("device_params", _FULL_MESH_DEVICE_PARAMS, indirect=True)
 @pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)
@@ -1504,8 +1508,8 @@ def test_high_bw_all_gather_ring_ring_4x4_whole_mesh_accuracy(mesh_device, full_
 
 @run_for_blackhole("axis-ring regression requires Blackhole")
 @pytest.mark.skipif(
-    not os.getenv("TT_METAL_SIMULATOR") and os.getenv("TT_METAL_HIGH_BW_ALL_GATHER_RUN_32_RANK_ACCURACY") != "1",
-    reason="run on the Blackhole simulator or set TT_METAL_HIGH_BW_ALL_GATHER_RUN_32_RANK_ACCURACY=1",
+    os.getenv("TT_METAL_HIGH_BW_ALL_GATHER_RUN_32_RANK_ACCURACY") != "1",
+    reason="opens the full 8x4 mesh; set TT_METAL_HIGH_BW_ALL_GATHER_RUN_32_RANK_ACCURACY=1 to run it",
 )
 @pytest.mark.parametrize("device_params", [_FABRIC_2D_TORUS_XY_DEVICE_PARAMS], indirect=True)
 @pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)

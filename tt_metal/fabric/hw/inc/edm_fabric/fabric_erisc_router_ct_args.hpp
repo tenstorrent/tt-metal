@@ -11,6 +11,7 @@
 
 #include "tt_metal/fabric/hw/inc/named_compile_time_args.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_trimming.hpp"
+#include "tt_metal/fabric/hw/inc/edm_fabric/fabric_channel_progress_log_types.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/telemetry/fabric_bandwidth_telemetry.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/telemetry/fabric_code_profiling.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_static_channels_ct_args.hpp"
@@ -63,8 +64,7 @@ constexpr size_t MAX_NUM_SENDER_CHANNELS_VC2 = ACTUAL_VC2_SENDER_CHANNELS;
 constexpr size_t VC1_LOCAL_CHANNEL_START = ACTUAL_VC0_SENDER_CHANNELS;
 constexpr size_t VC2_LOCAL_CHANNEL_START = ACTUAL_VC0_SENDER_CHANNELS + ACTUAL_VC1_SENDER_CHANNELS;
 // The sender channels this router has: the compact indices [0, OWN_SENDER_CHANNELS) are valid, and
-// fabric_position_for_compact_sender is only meaningful for them. NUM_SENDER_CHANNELS can be larger: it is the fabric's
-// configured width for this router family, which a narrower router does not fill.
+// fabric_position_for_compact_sender is only meaningful for them.
 constexpr size_t OWN_SENDER_CHANNELS =
     ACTUAL_VC0_SENDER_CHANNELS + ACTUAL_VC1_SENDER_CHANNELS + ACTUAL_VC2_SENDER_CHANNELS;
 
@@ -564,18 +564,14 @@ constexpr std::array<uint8_t, NUM_RECEIVER_CHANNELS> receiver_channel_local_writ
 constexpr bool ENABLE_FABRIC_TELEMETRY = static_cast<bool>(NAMED_CT_ARG("ENABLE_FABRIC_TELEMETRY"));
 
 constexpr uint8_t FABRIC_TELEMETRY_STATS_MASK = static_cast<uint8_t>(NAMED_CT_ARG("FABRIC_TELEMETRY_STATS_MASK"));
-constexpr bool FABRIC_TELEMETRY_ROUTER_STATE =
-    ENABLE_FABRIC_TELEMETRY &&
-    ((FABRIC_TELEMETRY_STATS_MASK & static_cast<uint8_t>(DynamicStatistics::ROUTER_STATE)) != 0);
-constexpr bool FABRIC_TELEMETRY_BANDWIDTH =
-    ENABLE_FABRIC_TELEMETRY &&
-    ((FABRIC_TELEMETRY_STATS_MASK & static_cast<uint8_t>(DynamicStatistics::BANDWIDTH)) != 0);
-constexpr bool FABRIC_TELEMETRY_HEARTBEAT_TX =
-    ENABLE_FABRIC_TELEMETRY &&
-    ((FABRIC_TELEMETRY_STATS_MASK & static_cast<uint8_t>(DynamicStatistics::HEARTBEAT_TX)) != 0);
-constexpr bool FABRIC_TELEMETRY_HEARTBEAT_RX =
-    ENABLE_FABRIC_TELEMETRY &&
-    ((FABRIC_TELEMETRY_STATS_MASK & static_cast<uint8_t>(DynamicStatistics::HEARTBEAT_RX)) != 0);
+constexpr bool FABRIC_TELEMETRY_ROUTER_STATE = tt::tt_fabric::is_telemetry_statistic_written(
+    ENABLE_FABRIC_TELEMETRY, FABRIC_TELEMETRY_STATS_MASK, DynamicStatistics::ROUTER_STATE);
+constexpr bool FABRIC_TELEMETRY_BANDWIDTH = tt::tt_fabric::is_telemetry_statistic_written(
+    ENABLE_FABRIC_TELEMETRY, FABRIC_TELEMETRY_STATS_MASK, DynamicStatistics::BANDWIDTH);
+constexpr bool FABRIC_TELEMETRY_HEARTBEAT_TX = tt::tt_fabric::is_telemetry_statistic_written(
+    ENABLE_FABRIC_TELEMETRY, FABRIC_TELEMETRY_STATS_MASK, DynamicStatistics::HEARTBEAT_TX);
+constexpr bool FABRIC_TELEMETRY_HEARTBEAT_RX = tt::tt_fabric::is_telemetry_statistic_written(
+    ENABLE_FABRIC_TELEMETRY, FABRIC_TELEMETRY_STATS_MASK, DynamicStatistics::HEARTBEAT_RX);
 constexpr bool FABRIC_TELEMETRY_ANY_DYNAMIC_STAT = FABRIC_TELEMETRY_ROUTER_STATE || FABRIC_TELEMETRY_BANDWIDTH ||
                                                    FABRIC_TELEMETRY_HEARTBEAT_TX || FABRIC_TELEMETRY_HEARTBEAT_RX;
 
@@ -814,6 +810,21 @@ using ChannelTrimmingUsagePtr = tt::tt_fabric::FabricDatapathUsageL1Ptr<
     MAX_NUM_VCS,
     MAX_NUM_SENDER_CHANNELS>;
 constexpr ChannelTrimmingUsagePtr channel_trimming_usage_recorder{};
+
+//-------------------------------- Channel Progress Log --------------------------------//
+
+// The channel progress log: with it on, the router copies each channel's progress into a block of its L1 every time it
+// changes (TT_METAL_FABRIC_ENABLE_CHANNEL_PROGRESS_LOG). The host feeds the address only with the log on.
+constexpr bool ENABLE_CHANNEL_PROGRESS_LOG = get_named_compile_time_arg_val("ENABLE_CHANNEL_PROGRESS_LOG") != 0;
+constexpr size_t CHANNEL_PROGRESS_LOG_L1_ADDRESS =
+    ENABLE_CHANNEL_PROGRESS_LOG ? get_named_compile_time_arg_val("CHANNEL_PROGRESS_LOG_L1_ADDRESS") : 0;
+// The block's layout: one for every router on every fabric, whatever this router's maximums, which must fit it.
+using RouterChannelProgressLog = tt::tt_fabric::RouterChannelProgressLog;
+static_assert(
+    MAX_NUM_SENDER_CHANNELS <= tt::tt_fabric::k_channel_progress_log_sender_channels &&
+        MAX_NUM_RECEIVER_CHANNELS <= tt::tt_fabric::k_channel_progress_log_receiver_channels &&
+        MAX_NUM_VCS <= tt::tt_fabric::k_channel_progress_log_vcs,
+    "the channel progress log has a record for each of the router's channels and VCs");
 
 //-------------------------------- Credit Amortization --------------------------------//
 constexpr uint32_t SENDER_CREDIT_AMORTIZATION_FREQUENCY =

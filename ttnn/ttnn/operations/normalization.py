@@ -458,8 +458,8 @@ def dram_group_norm_params_from_torch(
 
     assert core_grid or device, "Either core_grid or device must be provided to determine virtual columns"
     assert (
-        channels_per_device % 32 == 0 == channels_per_device % groups_per_device
-    ), f"channels_per_device {channels_per_device} must be divisible by 32 and groups_per_device {groups_per_device}"
+        channels_per_device % groups_per_device == 0
+    ), f"channels_per_device {channels_per_device} must be divisible by groups_per_device {groups_per_device}"
 
     num_devices = 1
     mapper_dims = [None, None]
@@ -480,7 +480,10 @@ def dram_group_norm_params_from_torch(
             computed_channels_per_device == channels_per_device
         ), f"Computed number of channels per device: {computed_channels_per_device} not equal to provided number of channels per device: {channels_per_device}"
         torch_sharded_lst = [
-            ttnn.create_group_norm_weight_bias_rm(t, channels_per_device, num_virtual_cols)
+            # Non-aligned C: gamma/beta are one chunk padded to a multiple of 32, matching the padded input.
+            ttnn.create_group_norm_weight_bias_rm(
+                t, channels_per_device, num_virtual_cols if channels_per_device % 32 == 0 else 1
+            )
             for t in torch_param.chunk(num_devices)
         ]
         tensor_to_shard = torch.cat(torch_sharded_lst, dim=0)

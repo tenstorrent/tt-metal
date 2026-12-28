@@ -459,16 +459,17 @@ void py_module(nb::module_& mod) {
         nb::arg("cq_id") = nb::none(),
         nb::call_guard<nb::gil_scoped_release>(),
         R"doc(
-        Copies host buffers into page-aligned regions of an interleaved device tensor, per device. Fast dispatch only.
+        Copies host buffers into page-aligned regions of an interleaved device tensor, per device.
 
         Each write's bytes go, as they are, to one device's part of the mesh tensor at ``byte_offset``. A 2-D buffer
         whose rows are apart in memory, like a column slice ``rows[:, a:b]``, goes one row per page, the rows
         consecutive on the device. Offset and size must be whole pages (for the ROW_MAJOR tensors it is tested with,
         one row), the region must fit inside that device's part, and the coordinate must be one of the tensor's
         devices. An empty write is skipped; on a multi-host mesh, writes to another host's devices are skipped. The
-        buffers are copied into the command queue before this returns, so they can be released right after. With
-        ``blocking`` false it never waits for queued device work, unless one device's writes do not fit in its command
-        queue's free space: then it waits until the device frees enough of it.
+        buffers can be released when this returns. Fast dispatch copies them into the command queue and, with
+        ``blocking`` false, never waits for queued device work, unless one device's writes do not fit in its command
+        queue's free space: then it waits until the device frees enough of it. Slow dispatch waits for the device to go
+        idle and writes them directly.
 
         Args:
             device_tensor (ttnn.Tensor): the interleaved device tensor to write into.

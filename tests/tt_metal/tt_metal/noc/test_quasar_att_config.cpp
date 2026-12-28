@@ -261,25 +261,25 @@ TEST(QuasarAttAetherConfig, WindowsAreDisjoint) {
 }
 
 // ---------------------------------------------------------------------------
-// Aether 2x3 uncapped variant: the base map plus a 1 GiB DRAM window
+// Aether 2x3 uncapped variant: the base map plus a 2 GiB DRAM window
 // ---------------------------------------------------------------------------
 
-TEST(QuasarAttAetherUncappedConfig, DramWindowCarriesTheDescriptorsGigabyte) {
+TEST(QuasarAttAetherUncappedConfig, DramWindowCarriesTheFullDramTile) {
     constexpr const Window& w = quasar_aether_2x3_uncapped_att_config::DRAM_WINDOW;
     EXPECT_EQ(w.compare, 0x1400000000ull);
-    EXPECT_EQ(w.mask_bits, 31);
-    EXPECT_EQ(w.endpoint_shift, 30);
+    EXPECT_EQ(w.mask_bits, 32);
+    EXPECT_EQ(w.endpoint_shift, 31);
     EXPECT_EQ(w.endpoint_size, 1);
     EXPECT_EQ(w.endpoint_table_offset, 7);
     EXPECT_TRUE(w.translate_address);
-    // Two banks of 1 GiB: the DRAM the 2x3 soc descriptor declares per channel.
-    EXPECT_EQ(w.local_address_limit(), 1ull << 30);
+    // Two banks of 2 GiB: the full DRAM tile of 2x3 emulator models.
+    EXPECT_EQ(w.local_address_limit(), 2ull << 30);
     EXPECT_EQ(w.selector_limit(), 2u);
-    static_assert(quasar_aether_2x3_uncapped_att_config::DRAM_WINDOW.make_address(1, 0x3FFFFFFCull) == 0x147FFFFFFCull);
-    static_assert(quasar_aether_2x3_uncapped_att_config::DRAM_WINDOW.selector(0x147FFFFFFCull) == 1);
-    static_assert(quasar_aether_2x3_uncapped_att_config::DRAM_WINDOW.local_address(0x147FFFFFFCull) == 0x3FFFFFFCull);
-    static_assert(quasar_aether_2x3_uncapped_att_config::DRAM_WINDOW.endpoint_index(0x147FFFFFFCull) == 8);
-    static_assert((0x1400000000ull & noc_att::low_mask(31)) == 0);
+    static_assert(quasar_aether_2x3_uncapped_att_config::DRAM_WINDOW.make_address(1, 0x7FFFFFFCull) == 0x14FFFFFFFCull);
+    static_assert(quasar_aether_2x3_uncapped_att_config::DRAM_WINDOW.selector(0x14FFFFFFFCull) == 1);
+    static_assert(quasar_aether_2x3_uncapped_att_config::DRAM_WINDOW.local_address(0x14FFFFFFFCull) == 0x7FFFFFFCull);
+    static_assert(quasar_aether_2x3_uncapped_att_config::DRAM_WINDOW.endpoint_index(0x14FFFFFFFCull) == 8);
+    static_assert((0x1400000000ull & noc_att::low_mask(32)) == 0);
 }
 
 TEST(QuasarAttAetherUncappedConfig, WindowsAreDisjoint) {
@@ -555,10 +555,10 @@ TEST(QuasarAttTtsim8x4Config, OperandsAreQsr1sAndTilesResolveInTheDescriptorsFra
     EXPECT_EQ(noc_att::resolve_current(map, 9, 5).window, WindowClass::Worker);
     EXPECT_EQ(noc_att::resolve_current(map, 10, 6).selector, 56u);
     EXPECT_EQ(noc_att::resolve_current(map, 10, 6).window, WindowClass::FullTile);
-    EXPECT_EQ(noc_att::resolve_current(map, 2, 7).selector, 0u);
-    EXPECT_EQ(noc_att::resolve_current(map, 2, 7).window, WindowClass::Dram);
-    EXPECT_EQ(noc_att::resolve_current(map, 4, 0).selector, 1u);
-    EXPECT_EQ(noc_att::resolve_current(map, 4, 0).window, WindowClass::Dram);
+    EXPECT_EQ(noc_att::resolve_current(map, 9, 7).selector, 0u);
+    EXPECT_EQ(noc_att::resolve_current(map, 9, 7).window, WindowClass::Dram);
+    EXPECT_EQ(noc_att::resolve_current(map, 7, 0).selector, 1u);
+    EXPECT_EQ(noc_att::resolve_current(map, 7, 0).window, WindowClass::Dram);
     EXPECT_FALSE(noc_att::resolve_current(map, 0, 0).valid);
 }
 
