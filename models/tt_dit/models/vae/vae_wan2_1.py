@@ -1391,9 +1391,9 @@ class WanResample(Module):
                 # Without this branch the temporal conv never ran and latent T stayed at pixel T.
                 T_conv = x_conv_BTHWC.shape[1]
                 if T_conv > 2:
-                    x_first_BTHWC = x_conv_BTHWC[:, :1, :, :, :]
+                    x_first_BTHWC = _frames(x_conv_BTHWC, 0, 1, runtime_shape=runtime_shape)
                     x_time_BTHWC = self.time_conv(x_conv_BTHWC, logical_h, logical_w=logical_w)
-                    x_conv_BTHWC = ttnn.concat([x_first_BTHWC, x_time_BTHWC], dim=1)
+                    x_conv_BTHWC = ttnn.concat([x_first_BTHWC, x_time_BTHWC], dim=1, runtime_rows=runtime_shape)
 
         return x_conv_BTHWC, logical_h, logical_w
 
