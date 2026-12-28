@@ -129,7 +129,7 @@ inline void _llk_math_reduce_row_sum_partial_(
     const std::uint32_t dest_row_pitch = DENSE_TILES ? FACE_R_DIM : _reduce_dest_face_rows_(tensor_shape) * tensor_shape.num_faces_c_dim;
     const std::uint32_t row_groups     = std::max<std::uint32_t>(tensor_shape.face_r_dim / ELTWISE_MATH_ROWS, 1u);
     const std::uint32_t num_faces      = tensor_shape.total_num_faces();
-    const bool wait_srcb               = (tensor_shape.face_r_dim < MAX_FACE_R_DIM);
+    const bool wait_srcb               = false;
 
     addr_mod_t {.srcb = {.incr = ELTWISE_MATH_ROWS}}.set(ADDR_MOD_0);
     addr_mod_t {.srcb = {.clr = 1}, .fidelity = {.incr = fidelity.phase_increment}}.set(ADDR_MOD_1);
@@ -412,6 +412,32 @@ inline void _llk_math_reduce_col_full_tile_(
 }
 
 template <PoolType POOL_TYPE, bool DENSE_TILES>
+inline void _llk_math_reduce_col_full_tile_2x_(const std::uint32_t tile_row_stride, const bool auto_inc_dest)
+{
+    // Full 32x32 MxFp4_2x tile unpacked into one SrcA bank: rows 0..15 hold f0 (lo) + f2 (hi) and
+    // rows 16..31 hold f1 (lo) + f3 (hi). Each 2x GAPOOL reduces 32 rows (2 faces) in one instruction,
+    // so the entire 32x32 tile finishes in 2 GAPOOLs (single LoFi phase) with inline SrcA/SrcB clear.
+    constexpr std::uint8_t dest_face_incr = DENSE_TILES ? MAX_FPU_ROWS : FACE_R_DIM;
+
+    addr_mod_t {.srca = {.incr = FACE_R_DIM}}.set(ADDR_MOD_0);
+    addr_mod_t {.srca = {.clr = 1}, .dest = {.incr = static_cast<std::uint16_t>(auto_inc_dest ? tile_row_stride : 0u)}, .fidelity = {.clr = 1}}.set(ADDR_MOD_3);
+
+    load_replay_buf(
+        0,
+        2,
+        false,
+        0,
+        0,
+        []
+        {
+            tti_pool_instr_func<POOL_TYPE, p_gpool::CLR_NONE, p_gpool::DIM_16X16, ADDR_MOD_0, p_gpool::INDEX_DIS, 0>();
+            tti_pool_instr_func<POOL_TYPE, (p_gpool::CLR_SRCA_VLD | p_gpool::CLR_SRCB_VLD), p_gpool::DIM_16X16, ADDR_MOD_3, p_gpool::INDEX_DIS, dest_face_incr>();
+        });
+    ckernel_template temp(1u, 1u, TT_OP_REPLAY(0, 2, 0, 0, 0, 0));
+    temp.program_bank0_sw_cntl(instrn_buffer);
+}
+
+template <PoolType POOL_TYPE, bool DENSE_TILES>
 inline void _llk_math_reduce_col_partial_(
     const MathFidelitySchedule fidelity, const TensorShape& tensor_shape, const std::uint32_t tile_row_stride, const bool auto_inc_dest)
 {
@@ -509,7 +535,7 @@ inline void _llk_math_reduce_scalar_config_(
             {
                 for (std::uint32_t face = 0; face < 4u; ++face)
                 {
-                    const std::uint32_t dst_row = (face < 2u) ? scratch0 : scratch1;
+                    const std::uint32_t dst_row = (face & 1u) ? scratch1 : scratch0;
                     const bool is_last_face     = (face == 3u);
                     for (std::uint32_t p = 0; p < NUM_FIDELITY_PHASES; ++p)
                     {
@@ -661,6 +687,8 @@ inline void _llk_math_reduce_init_(
         src_a_format != DataFormat::Int8 || REDUCE_DIMENSION != ReduceDim::REDUCE_SCALAR || POOL_TYPE == PoolType::MAX,
         "Int8 scalar SUM is not supported, partials do not fit back into source registers");
     [[maybe_unused]] const auto fidelity = math_fidelity_schedule<FIDELITY>(src_a_format, src_b_format);
+    // Zero-increment address modifier used by the section-start dest-dvalid probe before ZEROACC.
+    addr_mod_t {.fidelity = {.clr = 1}}.set(ADDR_MOD_7);
 
     const std::uint32_t tile_row_stride = _reduce_tile_row_stride_<REDUCE_DIMENSION, DENSE_TILES>(tensor_shape);
     _set_tile_shape_idx_gpr_(tile_row_stride);
@@ -695,6 +723,10 @@ inline void _llk_math_reduce_init_(
         if (is_full_tile)
         {
             _llk_math_reduce_col_full_tile_<POOL_TYPE, DENSE_TILES>(fidelity, tile_row_stride, auto_inc_dest);
+        }
+        else if (data_is_2x && POOL_TYPE != PoolType::MAX && tensor_shape.total_num_faces() == NUM_FACES && tensor_shape.face_r_dim == MAX_FACE_R_DIM)
+        {
+            _llk_math_reduce_col_full_tile_2x_<POOL_TYPE, DENSE_TILES>(tile_row_stride, auto_inc_dest);
         }
         else
         {
