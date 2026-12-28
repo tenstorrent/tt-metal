@@ -48,7 +48,7 @@ Complete set of PCC tests to debug where lower PCC values are coming from. Each 
 8. **`test_ttnn_bge_encoder.py`** - Tests all 24 encoder layers
    - Input: `[8, 384, 1024]`
    - Grid: (8, 8)
-   - PCC Target: 0.98 (lower due to 24 layers)
+   - PCC Target: 0.95 (lower due to 24 layers)
 
 9. **`test_ttnn_bge_pooler.py`** - Tests pooler layer
    - Input: `[8, 384, 1024]`
@@ -58,7 +58,7 @@ Complete set of PCC tests to debug where lower PCC values are coming from. Each 
 10. **`test_ttnn_bge_model.py`** - Tests full model end-to-end
     - Input: `[8, 384]` (input_ids)
     - Output: Mean pooled embeddings `[8, 1024]`
-    - PCC Target: 0.95 (as set in test)
+    - PCC Target: 0.94 (as set in test)
 
 ## 🚀 Running Tests
 
@@ -125,13 +125,13 @@ Run tests in order to identify where PCC drops:
 7. **Test layer** - Should be 0.99+
    - If low: Check integration of attention + FFN
 
-8. **Test encoder** - Should be 0.98+
+8. **Test encoder** - Should be 0.95+
    - If low: Check error accumulation across 24 layers
 
 9. **Test pooler** - Should be 0.99+
    - If low: Check pooler layer (usually fine, uses interleaved memory)
 
-10. **Test full model** - Should be 0.95+
+10. **Test full model** - Should be 0.94+
     - If low: Check mean pooling, end-to-end integration
 
 ## 📊 Expected PCC Values
@@ -145,9 +145,9 @@ Run tests in order to identify where PCC drops:
 | Intermediate | 0.99+ | FFN first part |
 | Output | 0.99+ | FFN second part |
 | Layer | 0.99+ | Single transformer layer |
-| Encoder | 0.98+ | 24 layers, may accumulate error |
+| Encoder | 0.95+ | 24 layers, may accumulate error |
 | Pooler | 0.99+ | Usually fine |
-| Full Model | 0.95+ | End-to-end with mean pooling |
+| Full Model | 0.94+ | End-to-end with mean pooling |
 
 ## 🔧 Key Differences from SentenceBERT
 
