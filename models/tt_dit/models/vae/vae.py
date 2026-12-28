@@ -207,7 +207,10 @@ def warm_attention_reshapes(ctx: VaeContext, channels: int) -> None:
 
     With a width of whole tiles they are views and run no program, so a model warmed at such a size, as
     1024x1024, would compile the data-moving reshape at the first size whose width per chip is not. With
-    RUNTIME_ROWS one program serves every such size."""
+    RUNTIME_ROWS one program serves every such size. `channels` is the attention's channel count; with
+    a TP axis its input holds the chip's part of it."""
+    if ctx.tp_axis is not None:
+        channels //= tuple(ctx.device.shape)[ctx.tp_axis]
     rows = ttnn.TileReshapeMapMode.RUNTIME_ROWS
     image = ttnn.from_torch(
         torch.zeros(1, 2, ttnn.TILE_SIZE + 1, channels),
