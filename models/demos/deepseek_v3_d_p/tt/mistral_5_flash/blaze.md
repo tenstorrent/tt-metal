@@ -53,17 +53,25 @@ Keep the resulting token IDs and source hashes together.
 
 Pass `mistral_5_flash` and the configuration as the two arguments. Append
 `--variant packed` for F4. The performance run uses the Mistral Large 4 probes.
-The final @1020k probe requires a [14 kW baseline](../../../common/prefill/runners/ci/perf_baselines.json)
-for each width. Three independent local launches per width on one Galaxy gave these medians.
+The [14 kW baselines](../../../common/prefill/runners/ci/perf_baselines.json) gate each width
+at all six probes. Each target is the median of three local Galaxy runs per width at
+`a9c920a9157` with 64 slots. F4 packs four consecutive chunks of one prompt.
 
-| Width | Final window (tok/s) | TTFT (s) | Sum of stage times per chunk (ms) |
-| --- | ---: | ---: | ---: |
-| F1 | 32,259 | 28.343949 | 157.040 |
-| F4 | 36,550 | 24.974951 | 139.932 |
+| Probe | Tokens through probe | F1 tok/s | F1 TTFT (s) | F1 ms/chunk | F4 tok/s | F4 TTFT (s) | F4 ms/chunk |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| @2k | 2,560 | 46,365 | — | 105.144 | 53,941 | — | 89.310 |
+| @50k | 51,200 | 44,897 | 1.174215 | 108.368 | 53,423 | 1.106620 | 91.702 |
+| @100k | 102,400 | 43,612 | 2.340561 | 113.048 | 51,011 | 2.088436 | 97.448 |
+| @252k | 258,560 | 38,978 | 6.166037 | 127.296 | 45,173 | 5.518035 | 109.148 |
+| @510k | 522,240 | 36,081 | 13.185895 | 136.656 | 41,173 | 11.434750 | 120.848 |
+| @1020k | 1,044,480 | 32,259 | 28.343949 | 157.040 | 36,550 | 24.974951 | 139.932 |
 
-The two-sided tolerances are 1.5% for throughput and TTFT and 10% for chunk time.
-Throughput at the probe measures the final window. Whole-request throughput uses the full
-1,044,480 tokens divided by TTFT. F4 has four consecutive chunks of the same prompt here.
+Each width has 17 checks. The runner measures window throughput and summed stage time
+per chunk at every probe. It reports cumulative TTFT from the first layer acknowledgment
+at the five probes after the first chunk. All checks use K3.1's two-sided 5% tolerance
+except for throughput and TTFT at @1020k, which retain the tighter 1.5% tolerance.
+A missing or nonfinite measurement fails the gate. Whole-request throughput is
+1,044,480 tokens divided by final TTFT.
 
 ## Local two-rank checks
 

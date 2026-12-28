@@ -1753,6 +1753,22 @@ class PerfGateTableTests(unittest.TestCase):
         },
     }
 
+    def test_sc1_serial_and_packed_gate_every_reported_metric(self):
+        table = json.loads(HARNESS.with_name("perf_baselines.json").read_text())
+        for model, config, midpoint, tail in (
+            ("kimi_k3_1", "sc1", "@512k", "@1M"),
+            ("mistral_5_flash", "sc1_4x4_perf", "@510k", "@1020k"),
+        ):
+            for leg in (config, f"{config}_packed"):
+                with self.subTest(model=model, config=leg):
+                    gates = dict(self.perf_gate.lookup(table, model, leg, "14kw"))
+                    self.assertEqual(set(gates), {"@2k", "@50k", "@100k", "@252k", midpoint, tail})
+                    for label, metrics in gates.items():
+                        expected = {"throughput_tok_s", "chunk_time_ms"}
+                        if label != "@2k":  # The runner reports TTFT only after the first chunk.
+                            expected.add("ttft_s")
+                        self.assertEqual(set(metrics), expected, label)
+
     def gate(self, model, throughput, power="14kw", extra_args=(), env=None):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
