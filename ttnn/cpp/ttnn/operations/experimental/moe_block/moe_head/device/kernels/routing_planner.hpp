@@ -385,8 +385,8 @@ inline void step6_range(
     const uint32_t* expert_regions,
     uint32_t range_first,
     uint32_t range_end,
-    uint32_t slices,
-    bool reverse,
+    bool split_by_token,
+    bool helper,
     uint32_t* injections_by_port,
     uint16_t* local_counters) {
     if (range_first >= range_end) {
@@ -414,10 +414,16 @@ inline void step6_range(
     }
     // Every source partitions tokens identically. Only the cursors for the current
     // token slice are live. Keep the rest of each expert's prefix in next[].
+    const bool reverse = helper && split_by_token;
+    const uint32_t slices = split_by_token ? (instances + 1) / 2 : instances;
     for (uint32_t part = 0; part < slices; ++part) {
         const uint32_t slice = reverse ? instances - 1 - part : part;
-        const uint32_t first_token = slice * layout.tokens / instances;
-        const uint32_t width = (slice + 1) * layout.tokens / instances - first_token;
+        // With an odd number of slices both RISCs see the middle run. Split
+        // its tokens, keeping all sources for each token on the same RISC.
+        const bool middle = split_by_token && instances % 2 && slice == instances / 2;
+        const uint32_t first_token = middle && reverse ? layout.tokens / 2 : slice * layout.tokens / instances;
+        const uint32_t end_token = middle && !reverse ? layout.tokens / 2 : (slice + 1) * layout.tokens / instances;
+        const uint32_t width = end_token - first_token;
         const uint32_t cells = range_experts * width;
         uint16_t* rows_cursor =
             cells <= local_counter_words
@@ -437,19 +443,32 @@ inline void step6_range(
                 const uint16_t* prefix = reinterpret_cast<const uint16_t*>(
                     header + 64 + expert_count_block_bytes + slice * instance_block_bytes);
                 const auto* run_entries = reinterpret_cast<const uint32_t*>(base);
-                const uint32_t end_entry = prefix[range_end];
-                for (uint32_t entry = prefix[range_first]; entry < end_entry; ++entry) {
-                    visit(source, run_entries[entry]);
+                namespace words = moe_head_routing_words;
+                const uint32_t first = prefix[range_first], end = prefix[range_end];
+                if (range_experts == 1) {
+                    // For one busy expert the low (expert, token) bits form a
+                    // contiguous interval. Its offset is the cursor index.
+                    constexpr uint32_t mask = (1u << words::kEntryWeight.shift) - 1;
+                    const uint32_t begin = words::kEntryExpert.pack(range_first) | first_token;
+                    for (uint32_t j = first; j < end; ++j) {
+                        const uint32_t packed = run_entries[j], i = (packed & mask) - begin;
+                        if (i < width) {
+                            visit(source, packed, range_first, i);
+                        }
+                    }
+                } else {
+                    for (uint32_t j = first; j < end; ++j) {
+                        const uint32_t packed = run_entries[j], expert = words::kEntryExpert.get(packed);
+                        const uint32_t token = words::kEntryToken.get(packed) - first_token;
+                        if (expert - range_first < range_experts && token < width) {
+                            visit(source, packed, expert, (expert - range_first) * width + token);
+                        }
+                    }
                 }
             }
         };
-        for_each_entry([&](uint32_t, uint32_t packed) __attribute__((always_inline)) {
-            const uint32_t expert = moe_head_routing_words::kEntryExpert.get(packed) - range_first;
-            const uint32_t local_token = moe_head_routing_words::kEntryToken.get(packed) - first_token;
-            if (expert < range_experts && local_token < width) {
-                ++rows_cursor[expert * width + local_token];
-            }
-        });
+        for_each_entry([&](uint32_t, uint32_t, uint32_t, uint32_t i)
+                           __attribute__((always_inline)) { ++rows_cursor[i]; });
         for (uint32_t expert = 0; expert < range_experts; ++expert) {
             uint16_t* cursor = rows_cursor + expert * width;
             uint32_t row = next[expert];
@@ -467,13 +486,10 @@ inline void step6_range(
             }
             next[expert] = row;
         }
-        for_each_entry([&](uint32_t source, uint32_t packed) __attribute__((always_inline)) {
+        auto emit = [&](uint32_t source, uint32_t packed, uint32_t expert, uint32_t i) __attribute__((always_inline)) {
             namespace words = moe_head_routing_words;
-            const uint32_t token = words::kEntryToken.get(packed), expert = words::kEntryExpert.get(packed);
-            if (expert - range_first >= range_experts || token - first_token >= width) {
-                return;  // (as the count above)
-            }
-            const uint32_t row = rows_cursor[(expert - range_first) * width + token - first_token]++;
+            const uint32_t token = words::kEntryToken.get(packed);
+            const uint32_t row = rows_cursor[i]++;
             if (row >= layout.instance_rows || first_row + row >= layout.rows_capacity) {
                 return;  // (past the worst case only: never)
             }
@@ -490,7 +506,8 @@ inline void step6_range(
                 words::kRowDestination.pack(destination) | words::kRowWeight.pack(words::kEntryWeight.get(packed));
             table_rows[2 * row + 1] =
                 words::kRowSource.pack(source) | words::kRowToken.pack(token) | words::kRowExpert.pack(expert);
-        });
+        };
+        for_each_entry(emit);
     }
 }
 
@@ -534,8 +551,8 @@ inline void planner_helper(uint32_t word_address) {
             expert_regions,
             block->range_first,
             block->range_end,
-            block->split_by_token ? instances / 2 : instances,
             block->split_by_token,
+            true,
             injections,
             local_counters);
         for (uint32_t i = 0; i < 8; ++i) {
@@ -1068,7 +1085,7 @@ FORCE_INLINE void plan_instance(const InstanceArgs& args, uint32_t region_base) 
         expert_regions,
         first_expert,
         split_expert,
-        split_by_token ? (instances + 1) / 2 : instances,
+        split_by_token,
         false,
         injections_by_port,
         local_counters);
