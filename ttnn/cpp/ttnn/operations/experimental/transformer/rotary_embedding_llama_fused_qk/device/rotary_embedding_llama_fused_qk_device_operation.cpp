@@ -6,6 +6,7 @@
 #include "ttnn/tensor/tensor_ops.hpp"
 
 #include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
 #include "ttnn/device_operation.hpp"
 
 using namespace tt::tt_metal;
@@ -111,6 +112,33 @@ void RotaryEmbeddingLlamaFusedQKDeviceOperation::validate_on_program_cache_miss(
     TT_FATAL(
         trans_mat.shard_spec()->shape[0] == TILE_HEIGHT && trans_mat.shard_spec()->shape[1] == TILE_WIDTH,
         "Transformation matrix must be sharded to single tile of shape (32, 32)");
+
+    // cos, sin and trans_mat are read in place on the Q and K cores (the factory is compute-only), so shard i must
+    // sit on the i-th Q core and shard q_num_cores + i on the i-th K core, both in row-major order.
+    auto qk_cores = tt::tt_metal::corerange_to_cores(q_input_tensor.shard_spec()->grid, std::nullopt, true);
+    const auto k_cores = tt::tt_metal::corerange_to_cores(k_input_tensor.shard_spec()->grid, std::nullopt, true);
+    qk_cores.insert(qk_cores.end(), k_cores.begin(), k_cores.end());
+    const auto require_qk_placement = [&](const Tensor& t, const char* name) {
+        const auto& spec = t.shard_spec().value();
+        const uint32_t num_shards = t.physical_volume() / t.padded_shape()[-1] / spec.shape[0];
+        const auto shard_cores = tt::tt_metal::corerange_to_cores(
+            spec.grid,
+            static_cast<uint32_t>(qk_cores.size()),
+            spec.orientation == tt::tt_metal::ShardOrientation::ROW_MAJOR);
+        TT_FATAL(
+            num_shards >= qk_cores.size() && shard_cores == qk_cores,
+            "{} must hold one shard per Q and K core, placed on the Q cores and then the K cores in row-major order "
+            "(Q grid {}, K grid {}, {} grid {}, {} shards)",
+            name,
+            q_input_tensor.shard_spec()->grid,
+            k_input_tensor.shard_spec()->grid,
+            name,
+            spec.grid,
+            num_shards);
+    };
+    require_qk_placement(cos, "Cos");
+    require_qk_placement(sin, "Sin");
+    require_qk_placement(trans_mat, "Transformation matrix");
 }
 
 RotaryEmbeddingLlamaFusedQkResultSpec RotaryEmbeddingLlamaFusedQKDeviceOperation::compute_output_specs(
