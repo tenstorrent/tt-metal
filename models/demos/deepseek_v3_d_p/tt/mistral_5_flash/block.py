@@ -155,15 +155,14 @@ class FlashLayer:
         if state_only:
             return None
         attn = pieces[0] if len(pieces) == 1 else ttnn.concat(pieces, dim=2, memory_config=ttnn.L1_MEMORY_CONFIG)
-        mid = self.after(streams, attn, keep_in_l1=keep_output_in_l1 and self.ffn == "none")
+        if self.ffn == "none":
+            return self.after(streams, attn, keep_in_l1=keep_output_in_l1)
+        mid, shared = self.ffn_read.update_and_read(self.after, streams, attn)
         # Finish the read before releasing the stage's private residual. MoE
         # needs the entire contiguous L1 arena, including the packed join.
         if release_input:
             ttnn.deallocate(streams)
         del attn
-        if self.ffn == "none":
-            return mid
-        shared = self.ffn_read(mid)
         if self.ffn == "moe":
             # The shortcut is the layer input, before the attention writer.
             if moe_kwargs is None:

@@ -28,7 +28,7 @@ class WideMix:
         retention = 1.0 - max_forget * torch.sigmoid(-retention_logit.float())
         return cls(mesh, retention.tolist(), write.tolist())
 
-    def __call__(self, h, u=None, *, shortcut=None, keep_in_l1=False):
+    def __call__(self, h, u=None, *, shortcut=None, keep_in_l1=False, read_after=None):
         if shortcut is not None and (self.write or shortcut.write or shortcut.mesh is not self.mesh):
             raise ValueError("A shared stream read needs two readers on the same mesh")
         if (u is not None) != self.write:
@@ -38,9 +38,10 @@ class WideMix:
             self.coefficients,
             second_coefficients=shortcut.coefficients if shortcut else self.update_factors,
             update=u,
+            read_coefficients=read_after.coefficients if read_after else None,
             memory_config=ttnn.L1_MEMORY_CONFIG if keep_in_l1 or not self.write else ttnn.DRAM_MEMORY_CONFIG,
         )
-        return outputs[0] if shortcut is None else tuple(outputs)
+        return outputs[0] if len(outputs) == 1 else tuple(outputs)
 
 
 def reader_mix(mesh, read_logit):
@@ -79,6 +80,11 @@ class TtWideRead:
         out = self.distributed(xb)
         ttnn.deallocate(xb)
         return out
+
+    def update_and_read(self, writer, h, update):
+        """Read the rounded streams in the writer, before the residual goes back to DRAM."""
+        streams, mixture = writer(h, update, read_after=self.mix)
+        return streams, self._normalize_shard(mixture)
 
     def read_with_shortcut(self, h: ttnn.Tensor, shortcut):
         """Read a single TP shard once, then apply each reader's own distributed RMSNorm."""

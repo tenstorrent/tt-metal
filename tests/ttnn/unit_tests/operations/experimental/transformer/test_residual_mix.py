@@ -43,12 +43,14 @@ def test_residual_mix(device, device_params, expect_error):
             want_read = sum(a * s for a, s in zip(f, streams)).bfloat16()
             want_write = torch.cat([a * s + b * update.float() for a, b, s in zip(r, w, streams)], dim=1).bfloat16()
 
+            want_fused = sum(a * s.float() for a, s in zip(f, want_write.chunk(3, dim=1))).bfloat16()
+
             def step():
                 read = mix(h, f, memory_config=ttnn.L1_MEMORY_CONFIG)[0]
-                written = mix(h, r, second_coefficients=w, update=u)[0]
+                written, fused = mix(h, r, second_coefficients=w, update=u, read_coefficients=f)
                 # The last writer feeds the next read from L1. A packed update also arrives in L1.
                 local = mix(h, r, second_coefficients=w, update=read, memory_config=ttnn.L1_MEMORY_CONFIG)[0]
-                return read, written, mix(local, f)[0]
+                return read, written, mix(local, f)[0], fused
 
             local = [a * s + b * want_read.float() for a, b, s in zip(r, w, streams)]
             want_next = sum(a * s.bfloat16().float() for a, s in zip(f, local)).bfloat16()
@@ -56,10 +58,20 @@ def test_residual_mix(device, device_params, expect_error):
             if not variant and rows == 32:
                 with expect_error(RuntimeError, "second_coefficients required"):
                     mix(h, f, update=u)
+                with expect_error(RuntimeError, "read_coefficients requires"):
+                    mix(h, r, second_coefficients=w, read_coefficients=f)
                 with expect_error(RuntimeError, "expected unpadded"):
                     mix(u, f)
 
-            result, updated, next_read = step()
+            result, updated, next_read, fused = step()
+            assert fused.memory_config() == ttnn.L1_MEMORY_CONFIG
+            check(fused, want_fused)
+            # Same operands and placement, but no extra read on this program.
+            written = mix(h, r, second_coefficients=w, update=u)[0]
+            check(written, want_write)
+            check(mix(written, f)[0], want_fused)
+            ttnn.deallocate(written)
+            ttnn.deallocate(fused)
             check(next_read, want_next)
             ttnn.deallocate(next_read)
             check(result, want_read)
@@ -89,3 +101,4 @@ def test_residual_mix(device, device_params, expect_error):
                     check(trace.output[0], want_read)
                     check(trace.output[1], want_write)
                     check(trace.output[2], want_next)
+                    check(trace.output[3], want_fused)

@@ -167,7 +167,9 @@ Keep the result of the original gate, including a faster-than-expected failure.
 Run the relevant [MoE accuracy and per-program gates](../../tests/moe_block/test_moe_block_models.py)
 and [sparse MLA timing cases](../../tests/sparse_mla/test_sparse_mla_perf.py). GLM 5.4 has a
 [separate two-bank block benchmark](../../tests/glm54/test_glm54_two_bank_transformer_block_perf.py).
-The three-stream residual mixer is specific to Flash. Test it directly in
+The Flash attention writer also computes the FFN input from the rounded BF16
+streams before sending them to DRAM. The block test checks the fused read
+against a separate read with the same coefficients. Run it directly in
 `tests/ttnn/unit_tests/operations/experimental/transformer/test_residual_mix.py`.
 
 ## Sparse MLA on InfiniteBench code_debug
