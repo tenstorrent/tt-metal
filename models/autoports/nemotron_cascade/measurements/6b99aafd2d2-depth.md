@@ -36,3 +36,45 @@ cascade_suffix_history --after 18
 cascade_suffix_history --after 19
 cascade_suffix_history --after 11 --exact-kv 12 19 26 33 42 --exact-state 14 16 18 21 23 25 28 30 32 35 37 39 41 44 46 48 50
 ```
+
+## Sensitivity to smaller stored errors
+
+For each of the six attention histories, 23 convolution histories and 23 recurrent states, let D be the value from the QB2 capture and T be the teacher value. Up through the indicated layer I use T + f (D − T). The fraction f is in the second column. I use the exact D and T tensors for f = 1 and f = 0 respectively. For attention the substitution stops immediately before position 1,047,552. The suffix starts with the embedding, recomputes every layer in FP32 on 1,024 tokens and uses the actual expert choices for the perturbed inputs. Scored route changes count the times a set of six expert IDs differs from the teacher over 351 positions across all expert layers. Affected counts distinct positions with such a change. Earlier layer errors can be amplified by later discrete choices.
+
+These trials use the same eight CPU threads as the depth study above. They measure sensitivity to a specific direction of error. A different arithmetic format could change both magnitude and direction. These are conditional estimates, with no claim that a change of a given number of bits would achieve any row.
+
+| Through | f | Seconds | Changed sets | Affected | Matches | Mean KL | p95 KL | Largest bucket p95 | Rows above .020 |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 51 | 1 | 245.20 | 988 | 250 | 341 | 0.009927889 | 0.05175746 | 0.05839591 | 41 |
+| 51 | 0.75 | 326.78 | 882 | 231 | 341 | 0.008050981 | 0.04004389 | 0.04175178 | 31 |
+| 51 | 0.5 | 258.82 | 740 | 196 | 339 | 0.006286926 | 0.04042722 | 0.04436875 | 26 |
+| 51 | 0.25 | 300.13 | 562 | 164 | 345 | 0.004572297 | 0.02322013 | 0.04363943 | 19 |
+| 51 | 0.125 | 239.00 | 462 | 133 | 345 | 0.00331534 | 0.01505811 | 0.02592235 | 15 |
+| 51 | 0 | 270.20 | 0 | 0 | 351 | 1.618182e-09 | 5.151073e-09 | 9.560806e-09 | 0 |
+| 18 | 0.25 | 241.60 | 783 | 227 | 337 | 0.01069466 | 0.04397345 | 0.05345318 | 36 |
+| 18 | 0 | 260.63 | 638 | 200 | 336 | 0.008756592 | 0.04012278 | 0.076487 | 32 |
+| 19 | 0.25 | 243.41 | 725 | 221 | 337 | 0.01007416 | 0.03869775 | 0.06308116 | 30 |
+| 19 | 0 | 242.60 | 504 | 190 | 339 | 0.006838664 | 0.02990163 | 0.04105689 | 20 |
+| 25 | 0.25 | 244.53 | 721 | 223 | 340 | 0.007584186 | 0.04154551 | 0.05677126 | 33 |
+| 25 | 0 | 238.42 | 443 | 173 | 339 | 0.005841255 | 0.03765442 | 0.0537094 | 24 |
+| 26 | 0.25 | 231.69 | 649 | 194 | 343 | 0.006656207 | 0.02952451 | 0.04379968 | 25 |
+| 26 | 0 | 222.07 | 272 | 123 | 345 | 0.003355664 | 0.01328965 | 0.01473193 | 11 |
+
+Repeat under commit 5bc95f7782b with the same captures and environment as above.
+
+```bash
+cascade_scale_history() {
+    nice -n 18 python -u -m "$R.max_history_scale" "$W" "$D" "$P" "$Y" "$B" --threads 8 --through "$1" --retain "$2"
+}
+for f in 1 0 0.5 0.25 0.125 0.75
+do
+    cascade_scale_history 51 "$f"
+done
+for f in 0 0.25
+do
+    for end in 18 19 25 26
+    do
+        cascade_scale_history "$end" "$f"
+    done
+done
+```
