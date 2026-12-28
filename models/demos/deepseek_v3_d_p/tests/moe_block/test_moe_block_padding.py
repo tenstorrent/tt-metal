@@ -32,6 +32,7 @@ import torch
 from loguru import logger
 
 import ttnn
+from models.demos.deepseek_v3_d_p.tests.moe_block.checkpoint import owner_rows, routing_counts
 from models.demos.deepseek_v3_d_p.tt.moe_block.flat_gather import flat_weights_module
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block import MoEBlock, MoEBlockWeights
 from tt_py_test_utils_common.moe_block_op_checks import PERF_RUNS, assert_no_perf_failures, perf_failure
@@ -239,25 +240,7 @@ def _padded(s, mask):
 
 
 def _owner_rows(t, k, width=None, pad_rows=0):
-    """per-chip [1, 1, S, W] owner rows (row-major chips; with k row blocks loop-major: loop i's S/k rows, then the
-    next's) -> [CHUNK, W] in the chunk's token order: chip (r, p)'s row i S/k + t is SP row r's row i tpc/k + p S/k + t
-    (tpc: an SP row's rows with the block's padding rows - pad_rows at its end, dropped)"""
-    tpc = CHUNK // R
-    tpp = tpc + pad_rows
-    sub = tpp // k
-    Sk = sub // C
-    out = None
-    for n, d in enumerate(ttnn.get_device_tensors(t)):
-        rows = ttnn.to_torch(d).reshape(-1, width or d.shape[-1])
-        if out is None:
-            out = torch.zeros(CHUNK, rows.shape[-1], dtype=rows.dtype)
-        r, p = divmod(n, C)
-        for i in range(k):
-            for t_ in range(Sk):
-                pos = i * sub + p * Sk + t_
-                if pos < tpc:
-                    out[r * tpc + pos] = rows[i * Sk + t_]
-    return out
+    return owner_rows(t, (R, C), k, CHUNK, width, pad_rows)
 
 
 def _residual(mesh, t):
@@ -269,10 +252,7 @@ def _residual(mesh, t):
 
 def _counts(s):
     """each chip's experts' counts from the planner (counts [.., NG] a chip: its EPC experts) -> [E]"""
-    EPC, out = s["EPC"], []
-    for i, d in enumerate(ttnn.get_device_tensors(s["block"].last_head.counts)):
-        out.append(ttnn.to_torch(d).reshape(-1)[i * EPC : (i + 1) * EPC].to(torch.int64))
-    return torch.cat(out)
+    return routing_counts(s["block"].last_head, E, R * C).flatten()
 
 
 def _rows_words(s):

@@ -83,12 +83,6 @@ def inputs(monkeypatch):
     }
 
 
-@pytest.mark.parametrize("layer", [5, 41])
-def test_both_stages_use_shared_combine_planner(inputs, layer):
-    moe = build_moe(SimpleNamespace(shape=(4, 4)), layer, inputs)
-    assert moe.options.combine_landing is None
-
-
 def test_checkpoint_projection_is_order_independent(inputs):
     source = routed_weights.CheckpointExperts(inputs["experts"], inputs["routed_expert_down_proj.weight"])
     for expert in (511, 0):
@@ -148,51 +142,17 @@ def router_weights(inputs):
     return {**inputs, "gate.weight": ids[:, None].bfloat16(), "router_biases": ids.float() * 0.125}
 
 
-def test_program_cache_separates_models_but_shares_layers(monkeypatch, router_weights):
-    from models.demos.deepseek_v3_d_p.tt.moe_block import moe_block_ffn as ffn
-
-    mesh = SimpleNamespace(shape=(4, 4))
-    weights = router_weights
-    released = []
-
-    def fake_block(mesh, resources, **options):
-        spec = SimpleNamespace(memory_config=SimpleNamespace(shard_spec=SimpleNamespace(shape=(1,))))
-        return SimpleNamespace(arena_spec=spec, expert_kw=options, accumulators=16)
-
-    monkeypatch.setattr(ffn, "MoEBlock", fake_block)
-    monkeypatch.setattr(
-        ffn.moe_block_utils,
-        "MoEBlockResources",
-        lambda *args: SimpleNamespace(release=lambda: released.append(True)),
-    )
-    monkeypatch.setattr(ffn.moe_block_utils, "plan_moe_head", lambda *args: SimpleNamespace(ok=False))
-
-    first, other = (build_moe(mesh, i, weights) for i in (0, 2))
-    second = build_moe(mesh, 1, {**weights, "gate.weight": weights["gate.weight"].flip(0)})
-    assert not torch.equal(checkpoint_ids(first), checkpoint_ids(second))
-    # A different adapter can share mesh and options but need another layout.
-    other.model_config = type("OtherConfig", (first.model_config,), {})
-    try:
-        for width in (1, 4):
-            args = (width * 2560, width)
-            block = first._block(*args)
-            assert second._block(*args) is block
-            assert other._block(*args) is not block
-            assert block.expert_kw["layout"].split_down_k
-    finally:
-        ffn.release_blocks(mesh)
-    assert len(released) == 4
-
-
-def test_checkpoint_router_and_flat_sources_share_one_order(router_weights, tmp_path):
+@pytest.mark.parametrize("layer", [5, 41])
+def test_checkpoint_router_and_flat_sources_share_one_order(router_weights, tmp_path, layer):
     mesh = SimpleNamespace(shape=(4, 4))
     original = torch.arange(512)
     w = router_weights
-    op = build_moe(mesh, 5, w, cache_path=tmp_path)
+    op = build_moe(mesh, layer, w, cache_path=tmp_path)
+    assert op.options.combine_landing is None
     checkpoint = checkpoint_ids(op)
     assert torch.equal(checkpoint.sort().values, original)
-    assert torch.equal(checkpoint_ids(build_moe(mesh, 5, w)), checkpoint)
-    other = build_moe(mesh, 5, {**w, "gate.weight": w["gate.weight"].flip(0)}, cache_path=tmp_path)
+    assert torch.equal(checkpoint_ids(build_moe(mesh, layer, w)), checkpoint)
+    other = build_moe(mesh, layer, {**w, "gate.weight": w["gate.weight"].flip(0)}, cache_path=tmp_path)
     assert not torch.equal(checkpoint, checkpoint_ids(other))
     assert other.host_source_cache != op.host_source_cache
     gate = op.host_sd["gate_weights"]

@@ -1008,6 +1008,43 @@ def _landing_params(stages=None):
     return out
 
 
+def test_program_cache_separates_models_but_shares_layers(monkeypatch):
+    from types import SimpleNamespace
+
+    from models.demos.deepseek_v3_d_p.tt.moe_block import moe_block_ffn as ffn
+
+    mesh = SimpleNamespace(shape=(4, 4))
+    released = []
+
+    def fake_block(mesh, resources, **options):
+        spec = SimpleNamespace(memory_config=SimpleNamespace(shard_spec=SimpleNamespace(shape=(1,))))
+        return SimpleNamespace(arena_spec=spec, expert_kw=options, accumulators=16)
+
+    monkeypatch.setattr(ffn, "MoEBlock", fake_block)
+    monkeypatch.setattr(
+        ffn.moe_block_utils,
+        "MoEBlockResources",
+        lambda *args: SimpleNamespace(release=lambda: released.append(True)),
+    )
+    monkeypatch.setattr(ffn.moe_block_utils, "plan_moe_head", lambda *args: SimpleNamespace(ok=False))
+
+    def layers(name):
+        return [ffn.TtMoEBlockFfn(mesh, MODELS[name].cfg, i) for i in (0, 1)]
+
+    pairs = [layers(name) for name in ("kimi_k3_1", flash.NAME)]
+    try:
+        for width in (1, 4):
+            args = (width * 2560, width)
+            blocks = [first._block(*args) for first, _ in pairs]
+            assert blocks[0] is not blocks[1]
+            assert [block.expert_kw["layout"].split_down_k for block in blocks] == [False, True]
+            for block, (first, second) in zip(blocks, pairs, strict=True):
+                assert second._block(*args) is block
+    finally:
+        ffn.release_blocks(mesh)
+    assert len(released) == 4
+
+
 @_parametrize(
     [BlockCase(m, "4x4", 2560) for m in ("glm53", "kimi_k3_1", "mistral_large_4_stage")]
     + [c for c in CASES if MODELS[c.model].check_plan and c.pad is None]
