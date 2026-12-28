@@ -1,4 +1,4 @@
-Current item — match the independent HTTP trial with its own physical profile | 2026-12-28T13:28:06Z | Next — verify both history controls, final tables, costs and ledger | B1 32768 DRAM 63.42%
+Current item — compare the FP32 cuts within layers 28–32 | 2026-12-28T13:33:16Z | Next — reconcile all ledgers and close the report | B1 32768 DRAM 63.67% (repeat), 63.42% (gate sweep)
 
 ## Release gates
 
@@ -1206,3 +1206,6 @@ Replacing this group without correcting its associated KV histories increased p9
 * Plan .095 h for a matching physical replay of the independent point. The earlier source TTFT mismatch requires this new measurement to associate the selected expert traffic with the new prompt times. Use the same original physical token fixture at both batches through 32768, with all decode markers and five repeats at each point. This is a separate truncated grid to verify repeatability. Keep the entire original grid as the acceptance result. No new engine settings.
 
 * 56e18aebb6a, .014 h setup and 20261228-132444 323.05 s (.090 h) device time. [All 14 depth comparisons](measurements/6b99aafd2d2-history.md#complete-device-suffix-by-history-depth) used the actual device to recompute the final suffix, with teacher histories only at the prescribed layers. Through 26 p95 .0289937 still missed. Through 32 it reached .0172518. All earlier histories corrected reproduced the independent .0122031, and before and after the test every original logit matched on the unmodified history. This result narrows the gap to the model but requires FP32 teacher states and does not repair the accuracy miss in the deployed runtime.
+
+* 6b99aafd2d2 20261228-133007, 170.03 s (.047 h). The fresh physical replay matched the five requests and original client timing in the 132111 snapshot. The 128-token route floor is again 26.20943 ms including the first step. At the DRAM target the median was 5.7664 ms, 63.67%. The primary full sweep remains 5.7890 ms, 63.419%. No further board jobs.
+* Additional CPU cut comparisons estimate .070 h, based on 82 s after 26 for a replay that includes two attention blocks. Compute the exact post-28, post-30 and post-32 cuts with all subsequent histories from the measured model to check the sensitivity within that recurrent group. The independent device controls through 26 and 32 already measured a p95 shift from .02899 to .01725.
