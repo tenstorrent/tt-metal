@@ -62,7 +62,7 @@ inline constexpr std::uint32_t _typecast_store_sfpmem_() {
 
 #ifndef DISABLE_SFPLOADMACRO
 enum class TypecastMacroKind {
-    None,        // SFPI fallback (Float32/Tf32 -> Int32: |x| < 32767.5 branch)
+    None,        // SFPI fallback (Float32/Tf32/Float16 -> Int32: |x| < 32767.5 branch)
     Pipe1Cycle,  // 1 cycle/row: Load + optional Simple + optional Round + Store
     Pipe2Cycle,  // 2 cycles/row: Load + Macro Simple + Thread Simple + optional Round + Store
 };
@@ -158,7 +158,7 @@ inline constexpr TypecastMacroPlan _typecast_macro_plan_() {
                     TypecastSimpleOp::CastSm32To2sc,
                     TypecastRoundOp::None};
             } else {
-                // Float32/Tf32 -> Int32 branches on |x| < 32767.5; stay on the SFPI loop.
+                // Float32/Tf32/Float16 -> Int32 branches on |x| < 32767.5; stay on the SFPI loop.
                 return {
                     TypecastMacroKind::None,
                     load_mode,
@@ -322,13 +322,14 @@ inline constexpr std::uint32_t _typecast_macro_seq0_word_(
             store_bits = loadmacro_slot(LOADMACRO_SLOT_STG, 2, LOADMACRO_SLOT_SFPSTORE_TEMPLATE);
         }
     } else if constexpr (KIND == TypecastMacroKind::Pipe2Cycle) {
-        // One load every 2 cycles. Even cycles run Load, Macro Simple (delay 1), and Macro Round/Store (delay 3);
-        // odd cycles run Thread Simple (at t+3) and, when HAS_ROUND, Macro Store (delay 4, at t+5).
+        // One load every 2 cycles: Macro Simple at delay 1 (even cycles), Thread Simple at t+3 (odd cycles).
         simple_bits = loadmacro_slot(0, 1, simple_template_id);
         if constexpr (HAS_ROUND) {
+            // Macro Round (delay 3, -> STG, even cycles) -> Macro Store (delay 4, <- STG, odd cycles).
             round_bits = loadmacro_slot(LOADMACRO_SLOT_STG, 3, round_template_id);
             store_bits = loadmacro_slot(LOADMACRO_SLOT_STG, 4, LOADMACRO_SLOT_SFPSTORE_TEMPLATE);
         } else {
+            // Macro Store directly from VD (delay 3, even cycles).
             store_bits = loadmacro_slot(0, 3, LOADMACRO_SLOT_SFPSTORE_TEMPLATE);
         }
     }
@@ -385,7 +386,7 @@ inline void _init_typecast_loadmacro_() {
  * @tparam SRC_FMT: Source data format (the format currently in Dest).
  * @tparam DST_FMT: Destination data format to convert each element to.
  * @tparam EN_32BIT_DEST: Set when Dest is in 32-bit mode.
- * @note Owns ADDR_MOD_6, vConstFloatPrgm0 (for Float32/Tf32 -> Int32), and — when not built with
+ * @note Owns ADDR_MOD_6, vConstFloatPrgm0 (for Float32/Tf32/Float16 -> Int32), and — when not built with
  *       -DDISABLE_SFPLOADMACRO — MACRO_CAPTURE_INSTR4/5, MACRO_SEQ0, and MACRO_CTRL (clobbering LREG0).
  *       Call before @ref calculate_typecast with the matching template parameters, and call again after any
  *       other SFPLOADMACRO-programming init (e.g. signbit, sigmoid/silu, exp, add, topk_xl). Likewise,
@@ -513,7 +514,8 @@ inline auto _typecast_narrow_to_int8_(sfpi::vInt value) {
 //                  that range uses the int16 convert. From 32767.5 up a float32 has no finer bit.
 //                  Float16_b already has only those 8 bits, so it stays on SFPCAST.
 //   int->float   : convert<vFloat> int32 -> fp32, then narrow via convert<fp16> for an fp16 dst.
-//   int->int     : unsigned destinations clamp negatives to 0, then narrow to 8-bit if needed.
+//   int->int     : signed->unsigned casts to fp32, ReLUs negatives to 0, and RNE-saturates to
+//                  0..255 / 0..65535; other pairs narrow to 8-bit via INT32_TO_(U)INT8 or via store mode.
 template <DataFormat SRC_FMT, DataFormat DST_FMT, bool EN_32BIT_DEST>
 inline void _calculate_typecast_arith_sfp_rows_() {
     constexpr bool src_float = _typecast_is_float_<SRC_FMT>();
@@ -604,7 +606,8 @@ inline void _calculate_typecast_loadmacro_() {
     constexpr std::uint32_t kLoadMacroLregRingMask = 3u;
 
     if constexpr (plan.kind == TypecastMacroKind::Pipe1Cycle) {
-        constexpr int drain_nops = (has_simple && has_round) ? 3 : (has_simple || has_round) ? 2 : 1;
+        // Drain the macro stages still in flight after the last SFPLOADMACRO (last store delay + 1).
+        constexpr int drain_nops = 1 + static_cast<int>(has_simple) + static_cast<int>(has_round);
 #pragma GCC unroll 8
         for (int d = 0; d < ITERATIONS; d++) {
             TT_SFPLOADMACRO(
