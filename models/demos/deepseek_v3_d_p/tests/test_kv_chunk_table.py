@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 import ttnn
+from models.demos.deepseek_v3_d_p.tests.prefill_cases import get_case
 from models.demos.deepseek_v3_d_p.tt.runners import kv_chunk_table
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import assert_full_mesh_stripe_order
 
@@ -45,7 +46,11 @@ def test_glm_merged_table_config_names_survive_protobuf_round_trip(tmp_path, mon
     assert [table.config_name(i) for i in range(table.num_configs())] == ["00", "01"]
 
 
-def check_hybrid_table(table, model, token_layers, state_layers, *, kv_bytes, indexed, window, users=1):
+@pytest.mark.parametrize(
+    "model,profile",
+    [p for model in ("kimi_k3", "kimi_k3_1", "mistral_5_flash") for p in get_case(model).table_cases(model)],
+)
+def test_adapter_answers_match_the_published_table(tmp_path, monkeypatch, model, profile):
     """Compare the published rows, adapter and migration driver against the model's independent layer schedule."""
     from unittest.mock import patch
 
@@ -53,11 +58,13 @@ def check_hybrid_table(table, model, token_layers, state_layers, *, kv_bytes, in
     from models.demos.common.prefill.runners import prefill_producer
     from models.demos.common.prefill.runners.migration_driver import _cache_plan
 
+    case = get_case(model)
+    table, token_layers, state_layers = case.published_table(tmp_path, monkeypatch, model, **profile)
     adapter = get_adapter(model)
     layers = table.config(0).num_layers
     tensor_type = ttnn.experimental.disaggregation.KvChunkTensorType
-    expected = [("kvpe", 576, kv_bytes)]
-    if indexed:
+    expected = [("kvpe", 576, case.KV_RECORD_BYTES)]
+    if case.INDEXED:
         expected.append(("index", 128, 4 * 1088))
     expected.extend([("kda_recurrent", None, 16384), ("kda_convolution", None, 384)])
     with patch.multiple(prefill_producer, ADAPTER=adapter, NUM_LAYERS=layers):
@@ -65,7 +72,9 @@ def check_hybrid_table(table, model, token_layers, state_layers, *, kv_bytes, in
     assert len(plan) == table.num_configs() == len(expected)
     for cid, (kind, dim, size) in enumerate(expected):
         cfg, entry = table.config(cid), plan[cid]
-        assert cfg.num_slots == users  # Never expose the private packed scratch slot.
+        assert table.config_name(cid) == f"{cid:02d}"
+        assert cfg.num_layers == layers
+        assert cfg.num_slots == profile["users"]  # Never expose the private packed scratch slot.
         assert cfg.tensor_type == (tensor_type.Kv if dim else tensor_type.Snapshot)
         assert cfg.chunk_size_bytes == size
         assert entry["config_id"] == cid and entry["kind"] == adapter.cache_kind(cid) == kind
@@ -76,9 +85,11 @@ def check_hybrid_table(table, model, token_layers, state_layers, *, kv_bytes, in
         assert entry["rows"] == adapter.cache_layer_rows(cid, layers) == rows
         assert {i for i in range(cfg.num_layers) if table.lookup(i, 0, 0, cid).size_bytes} == set(rows)
         if not dim:
-            assert cfg.max_sequence_length == window
+            assert cfg.max_sequence_length == case.STATE_WINDOW
         for length in (1, 32, 100, 56320):
-            assert all(adapter.layer_position_range(i, length) == (0, length if dim else window) for i in rows)
+            assert all(
+                adapter.layer_position_range(i, length) == (0, length if dim else case.STATE_WINDOW) for i in rows
+            )
 
 
 @pytest.mark.parametrize("kv_row, snapshot_row", [(1, 0), (0, 1)], ids=["attention-last", "recurrent-last"])
@@ -148,8 +159,9 @@ _K31_LAYOUTS = [
 ]
 
 
-def _k31_stage(layout, rank, first_layer, count, base_addr):
-    rows, cols = layout.mesh
+def gathered_stage(mesh, rank, first_layer, count, base_addr):
+    """Simulate the stage metadata gathered by the migration driver."""
+    rows, cols = mesh
     return {
         "rank": rank,
         "first_layer": first_layer,
@@ -190,7 +202,9 @@ def _k31_table(
         buffer_aligned_page_size=lambda: 704,
         buffer_address=lambda: 0x1000_0000,
     )
-    stage_layouts = [[_k31_stage(layout, 0, 0, 1, 0x1000_0000), _k31_stage(layout, 1, 1, 1, 0x1800_0000)]]
+    stage_layouts = [
+        [gathered_stage(layout.mesh, 0, 0, 1, 0x1000_0000), gathered_stage(layout.mesh, 1, 1, 1, 0x1800_0000)]
+    ]
     index_kwargs = {}
     if index:
         index_kwargs = dict(
@@ -199,7 +213,9 @@ def _k31_table(
             ),
             index_layer_ids=_K31_MLA_ROWS,  # every MLA layer owns its indexer
         )
-        stage_layouts.append([_k31_stage(layout, 0, 0, 1, 0x2000_0000), _k31_stage(layout, 1, 1, 1, 0x2800_0000)])
+        stage_layouts.append(
+            [gathered_stage(layout.mesh, 0, 0, 1, 0x2000_0000), gathered_stage(layout.mesh, 1, 1, 1, 0x2800_0000)]
+        )
     kda_spec = None
     if kda:
         kda_spec = kv_chunk_table.KdaTableSpec(
@@ -209,12 +225,12 @@ def _k31_table(
             recurrent=None,
             convolution=None,
             recurrent_layout=[
-                _k31_stage(layout, 0, 0, 3, 0x3000_0000),
-                _k31_stage(layout, 1, 3, len(kda_rows) - 3, 0x3800_0000),
+                gathered_stage(layout.mesh, 0, 0, 3, 0x3000_0000),
+                gathered_stage(layout.mesh, 1, 3, len(kda_rows) - 3, 0x3800_0000),
             ],
             convolution_layout=[
-                _k31_stage(layout, 0, 0, 3, 0x4000_0000),
-                _k31_stage(layout, 1, 3, len(kda_rows) - 3, 0x4800_0000),
+                gathered_stage(layout.mesh, 0, 0, 3, 0x4000_0000),
+                gathered_stage(layout.mesh, 1, 3, len(kda_rows) - 3, 0x4800_0000),
             ],
             layer_rows=kda_rows,
         )
@@ -236,7 +252,7 @@ def _k31_table(
         dflash_spec=kv_chunk_table.dflash_mla_spec(
             num_layers=5,
             latent_dim=576,
-            stage_layout=[_k31_stage(layout, 1, 7, 5, 0x5000_0000)],
+            stage_layout=[gathered_stage(layout.mesh, 1, 7, 5, 0x5000_0000)],
             tp_deduped=layout.tp_deduped,
             sliding_window=1024,
         )
@@ -658,10 +674,10 @@ def test_mistral_large_4_table_publishes_72_kv_rows_as_stored(tmp_path, monkeypa
 
     full = [full_indexer_rank(hf_config, layer) for layer in (0, cut, 72)]
     stage_layouts = [
-        [_k31_stage(stage, 0, 0, cut, kvpe_base), _k31_stage(stage, 1, cut, 72 - cut, 0x1800_0000)],
+        [gathered_stage(stage.mesh, 0, 0, cut, kvpe_base), gathered_stage(stage.mesh, 1, cut, 72 - cut, 0x1800_0000)],
         [
-            _k31_stage(stage, 0, full[0], full[1] - full[0], index_base),
-            _k31_stage(stage, 1, full[1], full[2] - full[1], 0x2800_0000),
+            gathered_stage(stage.mesh, 0, full[0], full[1] - full[0], index_base),
+            gathered_stage(stage.mesh, 1, full[1], full[2] - full[1], 0x2800_0000),
         ],
     ]
     runtime = SimpleNamespace(

@@ -245,5 +245,5 @@ These figures exclude weights, shared workspaces and traces. Verify allocation,
 last-slot retirement and reuse on both stages before increasing the slot limit.
 
 For a full host address audit run
-`M5_FULL_TABLE=1 python -m pytest "$pkg/tests/mistral_5_flash/test_migration.py::test_table" -k full`.
+`M5_FULL_TABLE=1 python -m pytest "$pkg/tests/test_kv_chunk_table.py::test_adapter_answers_match_the_published_table" -k full`.
 Both widths use all 64 slots at 1M. The smaller table case runs with the ordinary host tests.

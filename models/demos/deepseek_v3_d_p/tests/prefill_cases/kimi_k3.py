@@ -7,8 +7,30 @@ from types import SimpleNamespace
 
 from models.demos.deepseek_v3_d_p.tests.prefill_cases.execution import packed_schedule
 
+KV_RECORD_BYTES = 18 * 1088
+STATE_WINDOW = 36_864
 INDEXED = False
 TABLE_LAYERS = 8
+
+
+def table_cases(model):
+    import pytest
+
+    for num_layers, tail in ((24, "mla-last"), (22, "kda-last")):
+        yield pytest.param(model, dict(users=1, num_layers=num_layers), id=f"{model}-{tail}")
+
+
+def published_table(tmp_path, monkeypatch, model, users, num_layers):
+    import ttnn
+    from models.demos.common.prefill.adapter import get_adapter
+    from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config
+    from models.demos.deepseek_v3_d_p.tests.kimi_k3.test_kda_migration_stages import published_table_path
+
+    path = published_table_path(model, tmp_path, monkeypatch, users, num_layers)
+    table = ttnn.experimental.disaggregation.import_from_protobuf_file(path)
+    assert all(table.config(i).num_layers == num_layers for i in range(table.num_configs()))
+    assert get_adapter(model).cache_kind(table.num_configs()) == "other"
+    return table, KimiK3Config.mla_layer_ids(), KimiK3Config.kda_layer_ids()
 
 
 def hybrid_cache(mesh_device, adapter, params):

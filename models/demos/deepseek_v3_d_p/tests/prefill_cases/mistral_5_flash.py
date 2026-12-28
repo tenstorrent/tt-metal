@@ -288,6 +288,8 @@ def flash_stage_reader(mesh, stage, state, cfg, *, table=None):
     return read
 
 
+KV_RECORD_BYTES = 32 * 704
+STATE_WINDOW = 28_160
 INDEXED = True
 TABLE_LAYERS = STAGE.layers[0]
 CACHE_PARAMS = pytest.param(
@@ -299,6 +301,26 @@ CACHE_PARAMS = pytest.param(
     id="torus-x-4x4-" + NAME,
     marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
 )
+
+
+def table_cases(model):
+    for width in STAGE.widths:
+        yield pytest.param(model, dict(users=2, depth=2560 + 32, width=width), id=f"{model}-f{width}")
+    if os.getenv("M5_FULL_TABLE") == "1":
+        for width in STAGE.widths:
+            yield pytest.param(
+                model,
+                dict(users=STAGE.slots, depth=1048576, width=width),
+                marks=pytest.mark.timeout(1200),
+                id=f"{model}-full-f{width}",
+            )
+
+
+def published_table(tmp_path, monkeypatch, model, **profile):
+    from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.layer_state import verify_table
+
+    monkeypatch.setenv("PREFILL_HF_MODEL", str(CONFIG))
+    return verify_table(tmp_path, CONFIG, **profile)
 
 
 def hybrid_cache(mesh, adapter, params):

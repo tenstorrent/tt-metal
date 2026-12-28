@@ -1,67 +1,16 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-import os
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
 
-from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.layer_state import (
-    audit_table,
-    build_table,
-    stages,
-    verify_table,
-)
+from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.layer_state import build_table, stages
 from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_5_flash import worker_state
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.kv_layout import CONFIGS, KvLayout
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.migration import stage_counts, validate_slab_ranges
-from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.model_config import FlashConfig
-from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import DEPTH
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.validation import check_worker_output, count_worker_output
-
-
-@pytest.mark.parametrize(
-    "users,depth,width",
-    [(2, 2560 + 32, 1)]
-    + (
-        [
-            pytest.param(FlashConfig.MAX_USERS, DEPTH, width, marks=pytest.mark.timeout(1200), id=f"full-f{width}")
-            for width in (1, 4)
-        ]
-        if os.getenv("M5_FULL_TABLE") == "1"
-        else []
-    ),
-)
-def test_table(tmp_path, cfg, monkeypatch, users, depth, width):
-    from models.demos.deepseek_v3_d_p.tests.test_kv_chunk_table import check_hybrid_table
-
-    monkeypatch.setenv("PREFILL_HF_MODEL", str(Path(__file__).resolve().parent / "fixtures"))
-    table, records = verify_table(tmp_path, users=users, depth=depth, width=width)
-    if depth == DEPTH:
-        assert sum(r["entries"] for r in records) == 807_232 * users
-        assert all(r["owners"] == 16 for r in records)
-    layout = KvLayout(cfg, range(52), 1048576, 16)
-    check_hybrid_table(
-        table, "mistral_5_flash", layout.dsa, layout.gdp, kv_bytes=32 * 704, indexed=True, window=28160, users=users
-    )
-    assert [layout.tokens(i) for i in range(4)] == [32, 32, 352, 64]
-    assert [layout.extent(i) for i in range(4)] == [1048576] * 2 + [28160, 28160]
-    assert [layout.segments(i) for i in (2, 3)] == [80, 440]
-
-
-def test_export_rejects_foreign_stage_or_base(expect_error, cfg):
-    metadata = stages()
-    lay = KvLayout(cfg, range(52), 2560, 1)
-    table = build_table(cfg, metadata, users=1, depth=2560)
-    nodes = [[(r, c) for c in range(16)] for r in range(2)]
-    with expect_error(ValueError, "Wrong owner or address"):
-        audit_table(table, lay, nodes[::-1])
-    with expect_error(ValueError, "differ from the supplied stage"):
-        audit_table(table, lay, nodes, bases=[[0] * 4] * 2)
-    with expect_error(ValueError, "Expected two disjoint"):
-        audit_table(table, lay, nodes[:1] * 2)
 
 
 @pytest.mark.parametrize("users", [1, 3, 16, 31, 32, 63, 64])
@@ -109,6 +58,12 @@ def test_bad_layout(expect_error, cfg):
     uneven[3], uneven[26] = uneven[26], uneven[3]
     with expect_error(ValueError, "equal compact slab counts"):
         build_table(dict(cfg, layer_types=uneven), stages(), users=1, depth=2560)
+
+    metadata = stages()
+    for slabs in metadata:
+        slabs[1]["fnids"] = slabs[0]["fnids"]
+    with expect_error(ValueError, "disjoint 4x4 meshes"):
+        build_table(cfg, metadata, users=1, depth=2560)
 
     for key, value in (("count", 7), ("num_banks", 7), ("first_layer", 1), ("base_addr", 0), ("host_tag", 43)):
         metadata = stages()

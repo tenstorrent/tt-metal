@@ -259,20 +259,20 @@ def _gathered(stage):
     ]
 
 
-def _published_table(model, tmp_path, monkeypatch, num_layers=24) -> str:
-    """The table `build_kv_chunk_table` publishes for a single-galaxy rank of `num_layers`, host-only (the real
+def published_table_path(model, tmp_path, monkeypatch, users=1, num_layers=24) -> str:
+    """The table `build_kv_chunk_table` publishes for a single-galaxy rank, host-only (the real
     populate walks over gathered stage layouts)."""
     from models.demos.deepseek_v3_d_p.tt.runners import kv_chunk_table
     from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import PREFILL_CHUNK_TOKENS
 
     monkeypatch.setattr(kv_chunk_table, "is_tp_deduped_kv_cache", lambda *_: False)
     monkeypatch.setattr(ttnn, "distributed_context_get_rank", lambda: 0)
-    runtime = _runtime(0, num_layers, model=model)
+    runtime = _runtime(0, num_layers, num_users=users, model=model)
     runtime.mesh_device = None
     runtime.config.__dict__.update(
         max_seq_len=PREFILL_CHUNK_TOKENS, mesh_shape=_MESH, sp_axis=0, tp_axis=1, chunk_size=PREFILL_CHUNK_TOKENS
     )
-    caches = _caches(0, num_layers, index=model == "kimi_k3_1")
+    caches = _caches(0, num_layers, num_users=users, index=model == "kimi_k3_1")
     layouts = [_gathered(stage) for stage in runtime.kv_migration_stages(caches)]
     # Then the physical row of each token cache (the chunk sizing reads only the last dim and the encoding).
     caches.kvpe.storage.__dict__.update(_KVPE_STORAGE[model])
@@ -280,25 +280,6 @@ def _published_table(model, tmp_path, monkeypatch, num_layers=24) -> str:
         caches.index.__dict__.update(shape=(1, 1, 32, 128), dtype=ttnn.bfloat8_b)
     caches.kda_states = None  # the KDA configs are described by the gathered layouts alone
     return runtime.build_kv_chunk_table(caches, str(tmp_path / f"{model}.pb"), stage_layouts=layouts)
-
-
-@pytest.mark.parametrize("num_layers", [24, 22], ids=["mla-last", "kda-last"])
-@pytest.mark.parametrize("model,kv_bytes,indexed", [("kimi_k3", 18 * 1088, False), ("kimi_k3_1", 32 * 704, True)])
-def test_adapter_answers_match_the_published_table(model, kv_bytes, indexed, num_layers, tmp_path, monkeypatch):
-    from models.demos.deepseek_v3_d_p.tests.test_kv_chunk_table import check_hybrid_table
-
-    table = ttnn.experimental.disaggregation.import_from_protobuf_file(_published_table(model, tmp_path, monkeypatch, num_layers))
-    assert all(table.config(i).num_layers == num_layers for i in range(table.num_configs()))
-    assert get_adapter(model).cache_kind(table.num_configs()) == "other"
-    check_hybrid_table(
-        table,
-        model,
-        KimiK3Config.mla_layer_ids(),
-        KimiK3Config.kda_layer_ids(),
-        kv_bytes=kv_bytes,
-        indexed=indexed,
-        window=36_864,
-    )
 
 
 @pytest.mark.parametrize("model", ["kimi_k3", "kimi_k3_1"])
@@ -309,7 +290,7 @@ def test_kda_state_readback_walks_the_model_kda_configs(model, tmp_path, monkeyp
 
     from models.demos.deepseek_v3_d_p.tt.runners.kda_state_readback import main
 
-    table = _published_table(model, tmp_path, monkeypatch)
+    table = published_table_path(model, tmp_path, monkeypatch)
     (tmp_path / "device_map.json").write_text("{}")
     out = tmp_path / "readback.json"
     argv = ["--table", table, "--device-map", str(tmp_path / "device_map.json"), "--real-len", "1024"]
@@ -336,7 +317,7 @@ def test_producer_scores_the_k31_index_cache_against_the_trace(tmp_path, monkeyp
     real_len = 64
     adapter = get_adapter("kimi_k3_1")
     table = ttnn.experimental.disaggregation.import_from_protobuf_file(
-        _published_table("kimi_k3_1", tmp_path, monkeypatch)
+        published_table_path("kimi_k3_1", tmp_path, monkeypatch)
     )
     monkeypatch.setattr(prefill_producer, "ADAPTER", adapter)
     monkeypatch.setattr(prefill_producer, "NUM_LAYERS", 24)

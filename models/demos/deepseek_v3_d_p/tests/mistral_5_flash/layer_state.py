@@ -1,36 +1,27 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Read the live logical state of one Flash layer outside timing."""
+"""Independent owner and page checks for the 6 DSA / 20 three-update layers on each Flash stage."""
 
-from collections import Counter
-from pathlib import Path
-from time import perf_counter
+from functools import cache
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import ttnn
 from models.demos.common.prefill.runners.migration import serialize_prebuilt_kv_chunk_table
 from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.config import load_config
-from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.kv_layout import CONFIGS, KINDS, KvLayout
+from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.kv_layout import KvLayout
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.migration import build_table as build_cache_table
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.migration import stage_counts, validate_slab_ranges
 
 
 def stages():
-    def stage(i, rank, count):
-        return dict(
-            rank=rank,
-            first_layer=rank * count,
-            count=count,
-            host_tag=42,
-            num_banks=8,
-            # Space for the small fixture and its private scratch. Full-depth cases use the actual pitches.
-            base_addr=(1, 4, 5, 6)[i] * 0x10000000 + rank * 0x08000000,
-            fnids=[[ttnn.FabricNodeId(ttnn.MeshId(rank), 4 * r + c) for c in range(4)] for r in range(4)],
-        )
+    from models.demos.deepseek_v3_d_p.tests.test_kv_chunk_table import gathered_stage
 
-    return [[stage(i, r, n) for r in range(2)] for i, n in enumerate((6, 6, 20, 20))]
+    return [
+        [gathered_stage((4, 4), r, r * n, n, base * 0x10000000 + r * 0x08000000) for r in (0, 1)]
+        for base, n in zip((1, 4, 5, 6), (6, 6, 20, 20), strict=True)
+    ]
 
 
 def build_table(cfg, layouts, *, users, depth=1048576):
@@ -83,102 +74,64 @@ def _pattern(lay, cid):
             yield row * 4 + col, page
 
 
-def audit_table(table, lay, nodes, *, forward_chunks=1, bases=None):
-    """Check all live records and require zero bytes in the unused layer/config pairs."""
-    d = ttnn.experimental.disaggregation
-    if forward_chunks not in (1, 4) or table.num_configs() != 4:
-        raise ValueError("Expected Flash F1 or F4 with four configs")
-    if [len(row) for row in nodes] != [16, 16] or len(set(nodes[0] + nodes[1])) != 32:
-        raise ValueError("Expected two disjoint 4x4 stages")
-    by_chip = {chip: i for i, chip in enumerate(nodes[0] + nodes[1])}
-    groups = {}
-
-    def owner(group):
-        if group not in groups:
-            ids = list(table.get_device_group(group).fabric_node_ids)
-            if len(ids) != 1:
-                raise ValueError("State records must have one physical owner")
-            groups[group] = by_chip[(int(ids[0].mesh_id), int(ids[0].chip_id))]
-        return groups[group]
-
-    result = []
-    for rank in range(2):
-        layers = range(26 * rank, 26 * (rank + 1))
-        live = [[i for i in layers if i in lay.config_layers(cid)] for cid in range(4)]
-        if tuple(map(len, live)) != stage_counts(lay):
-            raise ValueError("Unexpected model layout")
-        origins = [table.lookup(ids[0], 0, 0, cid).noc_addr for cid, ids in enumerate(live)]
-        if bases is not None and list(bases[rank]) != origins:
-            raise ValueError("Table addresses differ from the supplied stage allocation")
-        validate_slab_ranges(lay, origins, token_slots=lay.slots + (forward_chunks == 4))
-        for cid, name in enumerate(CONFIGS):
-            c, size = table.config(cid), lay.record_bytes(cid)
-            kind = d.KvChunkTensorType.Kv if cid < 2 else d.KvChunkTensorType.Snapshot
-            actual = (
-                table.config_name(cid),
-                c.num_layers,
-                c.num_slots,
-                c.tensor_type,
-                c.chunk_n_tokens,
-                c.chunk_size_bytes,
-                c.max_sequence_length,
-            )
-            if actual != (name, 52, lay.slots, kind, lay.tokens(cid), size, lay.extent(cid)):
-                raise ValueError(f"Wrong table configuration for {KINDS[cid]}")
-            pattern = list(_pattern(lay, cid))
-            stride = lay.rows // 32 if cid < 2 else (6 if cid == 2 else 33)
-            hits = Counter()
-            for layer in layers:
-                for slot in range(lay.slots):
-                    rows = table.lookup_range(layer, 0, lay.extent(cid), slot, cid)
-                    if layer not in live[cid]:
-                        if any(x.size_bytes for x in rows):
-                            raise ValueError(f"Unexpected bytes for inactive layer {layer} config {name}")
-                        continue
-                    offset = (slot * len(live[cid]) + live[cid].index(layer)) * stride
-                    for i, (row, (chip, page)) in enumerate(zip(rows, pattern, strict=True)):
-                        address, bank = divmod(offset + page, 8)
-                        address = (bank << 32) + origins[cid] + address * size
-                        if (
-                            row.noc_addr != address
-                            or row.size_bytes != size
-                            or owner(row.device_group_index) != 16 * rank + chip
-                        ):
-                            raise ValueError(f"Wrong owner or address at {rank=} {cid=} {layer=} {slot=} record={i}")
-                        hits[chip] += 1
-            result.append(dict(rank=rank, entries=sum(hits.values()), owners=len(hits)))
-    return result
-
-
-def verify_table(tmp_path, *, users, depth, width=1):
-    start = perf_counter()
-    cfg = load_config(Path(__file__).resolve().parent / "fixtures")
-    metadata = stages()
+def verify_table(tmp_path, config, *, users, depth, width):
+    cfg = load_config(config)
     lay = KvLayout(cfg, range(52), depth, users)
-    # Pack disjoint slabs from their real pitches and account for the F4 scratch slot.
-    for rank in range(2):
+    assert [lay.tokens(i) for i in range(4)] == [32, 32, 352, 64]
+    assert [lay.extent(i) for i in range(4)] == [depth, depth, 28160, 28160]
+    assert [lay.segments(i) for i in (2, 3)] == [80, 440]
+    metadata = stages()
+    slots = users + (width == 4)
+    for rank in (0, 1):
         base = (64 + rank) << 20
         for cid, count in enumerate(stage_counts(lay)):
             metadata[cid][rank]["base_addr"] = base
-            base += lay.slab_bank_bytes(cid, count, token_slots=users + (width == 4))
+            base += lay.slab_bank_bytes(cid, count, token_slots=slots)
+        validate_slab_ranges(lay, [slabs[rank]["base_addr"] for slabs in metadata], token_slots=slots)
+
     table = build_table(cfg, metadata, users=users, depth=depth)
-    built = perf_counter()
-    path = serialize_prebuilt_kv_chunk_table(table=table, path=str(tmp_path / "table.pb"))
-    encoded = perf_counter()
     entries = table.total_entries()
+    path = serialize_prebuilt_kv_chunk_table(table=table, path=str(tmp_path / "table.pb"))
     del table
     table = ttnn.experimental.disaggregation.import_from_protobuf_file(path)
-    print(
-        f"Flash table entries={entries} bytes={Path(path).stat().st_size} build={built-start:.3f} encode={encoded-built:.3f} decode={perf_counter()-encoded:.3f}"
-    )
-    assert table.total_entries() == entries
-    assert [table.config(i).num_layers for i in range(4)] == [len(cfg["layer_types"])] * 4
-    nodes = [[(int(fid.mesh_id), int(fid.chip_id)) for row in stage["fnids"] for fid in row] for stage in metadata[0]]
-    bases = [[slabs[rank]["base_addr"] for slabs in metadata] for rank in (0, 1)]
-    report = audit_table(table, lay, nodes, bases=bases, forward_chunks=width)
-    assert len(report) == 8
-    for rank in (0, 1):
-        assert [r["entries"] for r in report if r["rank"] == rank] == [
-            users * count * lay.segments(cid) for cid, count in enumerate(stage_counts(lay))
-        ]
-    return table, report
+    assert table.total_entries() == entries and table.num_configs() == 4
+
+    @cache
+    def owner(group):
+        (node,) = table.get_device_group(group).fabric_node_ids
+        return int(node.mesh_id), int(node.chip_id)
+
+    total = 0
+    for cid, slabs in enumerate(metadata):
+        desc = table.config(cid)
+        size = lay.record_bytes(cid)
+        assert (desc.num_layers, desc.chunk_n_tokens, desc.max_sequence_length) == (
+            52,
+            lay.tokens(cid),
+            lay.extent(cid),
+        )
+        pattern = list(_pattern(lay, cid))
+        stride = lay.rows // 32 if cid < 2 else (6 if cid == 2 else 33)
+        for rank, slab in enumerate(slabs):
+            layers = range(26 * rank, 26 * (rank + 1))
+            live = [i for i in layers if i in lay.config_layers(cid)]
+            assert len(live) == slab["count"]
+            owners = set()
+            for layer in layers:
+                for slot in range(users):
+                    rows = table.lookup_range(layer, 0, lay.extent(cid), slot, cid)
+                    if layer not in live:
+                        assert not any(row.size_bytes for row in rows)
+                        continue
+                    offset = (slot * len(live) + live.index(layer)) * stride
+                    for row, (chip, page) in zip(rows, pattern, strict=True):
+                        address, bank = divmod(offset + page, 8)
+                        assert row.noc_addr == (bank << 32) + slab["base_addr"] + address * size
+                        assert row.size_bytes == size and owner(row.device_group_index) == (rank, chip)
+                        owners.add(chip)
+                    total += len(rows)
+            if depth == 1048576:
+                assert owners == set(range(16))
+    if depth == 1048576:
+        assert total == 807_232 * users
+    return table, lay.dsa, lay.gdp
