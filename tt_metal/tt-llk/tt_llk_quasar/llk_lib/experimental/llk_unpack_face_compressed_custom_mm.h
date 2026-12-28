@@ -176,7 +176,8 @@ TT_ALWAYS_INLINE std::uint32_t _llk_unpack_face_compressed_custom_mm_tail_tile_(
  *        the RISC-V reads it.
  * @param kt_dim: Number of tiles in the common dimension, values >= 1.
  * @param ct_dim: Number of tiles in the column dimension of Input 1, values >= 1. The output must fit one Dest section.
- * @param start_l1_tile_idx_0: Start software-tile index into the Input 0/SrcB L1 buffer.
+ * @param start_l1_tile_idx_0: Start software-tile index into the Input 0/SrcB L1 buffer. Scaled by the faces of an
+ *        Input 0 tile it must stay below 2^18.
  * @param src_b_shape: Input 0/SrcB tile shape, [{1, 2, 4, 8}, 32]: the one the init was called with.
  * @note Call @ref _llk_unpack_face_compressed_custom_mm_init_ before this function. Until
  *       @ref _llk_unpack_face_compressed_custom_mm_uninit_ only this function may issue unpack instructions.
