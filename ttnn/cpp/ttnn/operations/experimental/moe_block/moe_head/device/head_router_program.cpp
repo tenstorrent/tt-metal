@@ -328,9 +328,8 @@ std::vector<KernelDescriptor> ChipProgram::router(std::vector<CBDescriptor>& cbs
             define(router_compute, "INP_FLOAT32", "1");
         } else if (model.config.score_func == RouterScoreFunc::Softmax) {
             define(router_compute, "ROUTER_SOFTMAX");
-        } else if (model.config.score_func == RouterScoreFunc::SigmoidLogitBias) {
-            define(router_compute, "ROUTER_LOGIT_BIAS");
         }
+        named_arg(router_compute, names::kLogitBias, model.config.score_func == RouterScoreFunc::SigmoidLogitBias);
         // (padded: its row tiles of padding only: no sums, top-K, rows or route words - router_compute.cpp)
         padded_chunk_args(router_compute, padded);
         named_arg(router_compute, names::kSpRows, model.mesh_rows);

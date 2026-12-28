@@ -11,7 +11,7 @@
 constexpr uint32_t cb_eout = get_compile_time_arg_val(0);
 constexpr uint32_t cb_chron = get_compile_time_arg_val(1);
 constexpr uint32_t kt = get_compile_time_arg_val(2);
-constexpr uint32_t vt = KDA_STATE_VALUE_TILES;
+constexpr uint32_t vt = get_named_compile_time_arg_val("state_value_tiles");
 using State = kda_relay::StateLayout<kt, vt>;
 // Per head slot, the senders' releases of the head.
 constexpr uint32_t first_ack_semaphore_id = get_compile_time_arg_val(3);

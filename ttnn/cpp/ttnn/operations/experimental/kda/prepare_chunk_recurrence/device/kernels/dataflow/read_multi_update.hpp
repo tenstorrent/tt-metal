@@ -6,6 +6,7 @@
 #include "ttnn/cpp/ttnn/operations/experimental/kda/prepare_chunk_recurrence/device/kernels/dataflow/multi_update_rows.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/kda/prepare_chunk_recurrence/device/kernels/work_batches.hpp"
 #include "api/dataflow/dataflow_api.h"
+#include "ttnn/cpp/ttnn/kernel_lib/l1_helpers.hpp"
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/noc.h"
 #include "api/scratchpad.h"
@@ -48,7 +49,7 @@ struct Input {
         Scratchpad<volatile uint32_t> staging(*scratch::get_token_if_present<"multi_update">());
         constexpr uint32_t words = tile_bytes / sizeof(uint32_t);
         buffer.reserve_back(work.size * dst_tiles);
-        auto* out = reinterpret_cast<volatile uint32_t*>(buffer.get_write_ptr());
+        auto* out = dataflow_kernel_lib::addr_to_l1_ptr(buffer.get_write_ptr());
         for (uint32_t i = 0; i < work.size; ++i) {
             const uint32_t item = work.items[i];
             const uint32_t head = item / work.num_chunks;

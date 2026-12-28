@@ -738,10 +738,8 @@ tt::tt_metal::ProgramDescriptor build_program(
              static_cast<uint32_t>(attrs.gate_math_fidelity)},
         .config = std::move(compute_config),
     };
-    if (raw) {
-        for (auto* kernel : {&reader, &writer, &compute}) {
-            kernel->defines.emplace_back("KDA_RAW_OUTPUT_TILES", std::to_string(output_tiles));
-        }
+    for (auto* kernel : {&reader, &writer, &compute}) {
+        kernel->named_compile_time_args.emplace_back("raw_output_tiles", raw ? output_tiles : 0u);
     }
     tt::tt_metal::KernelDescriptor relay_reader{
         .kernel_source = std::string(kernel_dir) + "dataflow/reader_relay_core.cpp",
@@ -856,7 +854,7 @@ tt::tt_metal::ProgramDescriptor build_program(
         std::move(relay_writer),
         std::move(relay_compute)};
     for (auto& kernel : desc.kernels) {
-        kernel.defines.emplace_back("KDA_STATE_VALUE_TILES", std::to_string(vt));
+        kernel.named_compile_time_args.emplace_back("state_value_tiles", vt);
     }
     tt::tt_metal::KernelHandle sender_kernel = 3;
 

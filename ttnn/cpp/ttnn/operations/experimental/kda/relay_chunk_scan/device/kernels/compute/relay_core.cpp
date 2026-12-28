@@ -20,7 +20,7 @@ constexpr uint32_t cb_b = get_compile_time_arg_val(1);
 constexpr uint32_t cb_ein = get_compile_time_arg_val(2);
 constexpr uint32_t cb_eout = get_compile_time_arg_val(3);
 constexpr uint32_t kt = get_compile_time_arg_val(4);
-constexpr uint32_t vt = KDA_STATE_VALUE_TILES;
+constexpr uint32_t vt = get_named_compile_time_arg_val("state_value_tiles");
 using State = kda_relay::StateLayout<kt, vt>;
 // The same landed entry state as cb_ein, unpacked straight to DST (FP32, exact).
 constexpr uint32_t cb_ein_exact = get_compile_time_arg_val(5);

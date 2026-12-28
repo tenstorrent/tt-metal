@@ -15,7 +15,7 @@
 using Chronology = kda_relay::Chronology<0, 0>;
 constexpr uint32_t relay_ct = Chronology::next_ct;
 constexpr uint32_t kt = get_compile_time_arg_val(relay_ct);  // key tiles
-constexpr uint32_t vt = KDA_STATE_VALUE_TILES;
+constexpr uint32_t vt = get_named_compile_time_arg_val("state_value_tiles");
 using State = kda_relay::StateLayout<kt, vt>;
 constexpr uint32_t cb_e = get_compile_time_arg_val(relay_ct + 1);
 constexpr uint32_t cb_b = get_compile_time_arg_val(relay_ct + 2);
