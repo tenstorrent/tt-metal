@@ -57,3 +57,14 @@ Prefill share uses observed prefill and decode intervals. Idle is time outside e
 | tau replication (incomplete) | 110158 | 392075 | 15817.2 | 17.68 | 6.7251 | 11.6999 | 57.480% | 529.24 |
 
 KV length is weighted by live rows. Expert count averages distinct routed experts per layer and step. The ceiling counts all dispatched live rows, including asynchronous steps whose output is discarded. Read floors use the loaded projection formats. Only fully observed periods get a DRAM percentage.
+
+## Replication stop control
+
+Use the same two replay commands as the primary study in REPORT.md with the 20261228-074311 snapshot, records 131 and 126 and device diagnostic revision d8628b8bd25. The replay at 20261228-090458 exited 0. The independent restored calls recovered all 18,612,224 cold logits exactly, including the actual sampled stop. The 131 label occurs separately in each run's log, with different tasks and different inputs.
+
+| Record | Input | Reused | Output | FP32 first EOS probability | QB2 first EOS probability | Top-1 agreement | Mean KL | p95 KL |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 131 | 5938 | 5632 | 1 | .7853403 | .7809818 | 1/1 | .0001491 | .0001491 |
+| 126 | 5723 | 5504 | 141 | .0000740 | .0000682 | 140/141 | .0000657 | .0003981 |
+
+Both implementations ranked the end token ID 11 first on 131 and ID 13 first on 126. These results point to an empty response permitted by the distribution and rejected by the stock harness. Neither trial receives an imputed reward.
