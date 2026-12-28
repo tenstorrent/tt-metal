@@ -854,7 +854,7 @@ def test_incompatible_sampler_disables_grammar(sampling, sampling_dp):
     from models.tt_transformers.tt.generator import Generator
 
     class GrammarGenerator(Generator):
-        model_capabilities = {"supports_device_grammar": True}
+        model_capabilities = {"supports_device_grammar": True, "supports_sample_on_device": True}
 
     generator = GrammarGenerator(
         model=[SimpleNamespace(sampling=sampling, sampling_dp=sampling_dp)],
@@ -874,7 +874,7 @@ def test_grammar_activation_is_lazy():
     events = []
 
     class GrammarGenerator(Generator):
-        model_capabilities = {"supports_device_grammar": True}
+        model_capabilities = {"supports_device_grammar": True, "supports_sample_on_device": True}
 
     generator = GrammarGenerator(
         model=[
@@ -903,7 +903,7 @@ def test_grammar_activation_requires_no_traces(expect_error):
     events = []
 
     class GrammarGenerator(Generator):
-        model_capabilities = {"supports_device_grammar": True}
+        model_capabilities = {"supports_device_grammar": True, "supports_sample_on_device": True}
 
     generator = GrammarGenerator(
         model=[
