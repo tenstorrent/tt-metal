@@ -49,6 +49,7 @@ from tests.ttnn.unit_tests.operations.experimental.indexer_fused.indexer_fused_t
     check_cache,
     create_ready_semaphore,
     create_ttnn_input_tensor,
+    create_ttnn_replicated,
     cell_feasible,
     system_mesh_shape,
     tp_axis_of,
@@ -803,6 +804,10 @@ def _refusals():
     def key_limit_without_rope(case):
         return {"key_limit": 7.0}
 
+    def query_rotation_without_rope(case):
+        rotation = torch.eye(D).reshape(1, 1, D, D)
+        return {"query_rotation": create_ttnn_replicated(rotation, case.mesh, dtype=ttnn.bfloat16)}
+
     def hidden_on_host(case):
         case.tt_hidden = ttnn.from_device(case.tt_hidden)
         return {}
@@ -843,6 +848,9 @@ def _refusals():
         pytest.param(output_wrong_shape, ValueError, "output_tensor \\(q\\) shape", id="output_wrong_shape"),
         pytest.param(key_limit_zero, ValueError, "key_limit must be positive", id="key_limit_zero"),
         pytest.param(key_limit_without_rope, ValueError, "key_limit requires rope_tensors", id="key_limit_no_rope"),
+        pytest.param(
+            query_rotation_without_rope, ValueError, "query_rotation requires rope_tensors", id="query_rotation_no_rope"
+        ),
         pytest.param(hidden_on_host, ValueError, "hidden_states must be an allocated device", id="hidden_on_host"),
         pytest.param(cache_dim1_two, ValueError, "index_kv_cache must be \\(U\\*L, 1", id="cache_dim1_two"),
         pytest.param(ready_off_port_row, ValueError, "ready_semaphore must be", id="ready_off_port_row"),
