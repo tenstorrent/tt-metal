@@ -25,6 +25,8 @@
 #include "ttnn/operations/conv/conv2d/conv2d_utils.hpp"
 #include "ttnn/operations/conv/conv2d/prepare_conv2d_weights.hpp"
 #include "ttnn/operations/data_movement/move/move.hpp"
+#include "ttnn/operations/data_movement/untilize/untilize.hpp"
+#include "ttnn/operations/eltwise/unary/unary.hpp"
 #include "ttnn/operations/matmul/matmul.hpp"
 #include "ttnn/operations/sliding_window/halo/halo.hpp"
 #include "ttnn/operations/sliding_window/sliding_window.hpp"
@@ -312,6 +314,15 @@ Result conv2d_L1(
             in_channels,
         };
 
+        // The 1D depthwise kernel writes tiles and has no activation stage, so both are applied after it.
+        const bool untilize_out = conv_config.output_layout == Layout::ROW_MAJOR;
+        if (conv_is_1d_depthwise && untilize_out) {
+            TT_FATAL(
+                output_dtype == DataType::BFLOAT16 || output_dtype == DataType::FLOAT32,
+                "Untilize output requires BFLOAT16 or FLOAT32 data type but got {}",
+                output_dtype);
+        }
+
         // call conv micro op
         auto conv_output = ttnn::prim::conv2d(
             input_tensor_post_tm,
@@ -320,8 +331,8 @@ Result conv2d_L1(
             sliding_window_config,
             out_channels,
             groups,
-            conv_config.output_layout == Layout::ROW_MAJOR,
-            conv_config.activation,
+            untilize_out && !conv_is_1d_depthwise,
+            conv_is_1d_depthwise ? std::nullopt : conv_config.activation,
             opt_conv_op_parallel_config,
             opt_conv_op_block_config,
             conv_out_memory_config,
@@ -334,6 +345,13 @@ Result conv2d_L1(
             conv_config.enable_activation_reuse,
             conv_config.config_tensors_in_dram,
             conv_config.force_split_reader);
+
+        if (conv_is_1d_depthwise && conv_config.activation.has_value()) {
+            conv_output = ttnn::unary_chain(conv_output, {conv_config.activation.value()}, conv_output.memory_config());
+        }
+        if (conv_is_1d_depthwise && untilize_out) {
+            conv_output = ttnn::untilize(conv_output, memory_config.value_or(conv_output.memory_config()));
+        }
 
         if (memory_config.has_value() && memory_config.value() != conv_output.memory_config()) {
             conv_output = ttnn::to_memory_config(conv_output, memory_config.value(), std::nullopt);

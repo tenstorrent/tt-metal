@@ -1154,3 +1154,83 @@ def test_conv1d_depthwise_bf16_with_fp32_accum_unchanged(device):
         packer_l1_acc=True,
         pcc=0.999,
     )
+
+
+# The 1D depthwise kernel writes tiles and fuses no activation; conv2d applies both after it. The input is in L1, so
+# conv1d keeps the conv in L1 instead of slicing it through DRAM.
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 16384}], indirect=True)
+@pytest.mark.parametrize("output_dtype", [ttnn.bfloat16, ttnn.float32], ids=["bf16", "fp32"])
+@pytest.mark.parametrize("activation", [None, "relu", "silu"])
+@pytest.mark.parametrize("output_layout", [ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT], ids=["row_major", "tile"])
+def test_conv1d_depthwise_output_layout_and_activation(device, output_layout, activation, output_dtype):
+    torch.manual_seed(0)
+    batch_size, channels, input_length, kernel_size = 2, 64, 128, 3
+    x = torch.randn(batch_size, channels, input_length, dtype=torch.bfloat16).float()
+    w = torch.randn(channels, 1, kernel_size, dtype=torch.bfloat16).float()
+    golden = torch.nn.functional.conv1d(x, w, padding=1, groups=channels)
+    fused_activation = None
+    if activation is not None:
+        golden = getattr(torch.nn.functional, activation)(golden)
+        fused_activation = ttnn.UnaryWithParam(getattr(ttnn.UnaryOpType, activation.upper()))
+
+    tt_out, out_length = ttnn.conv1d(
+        input_tensor=ttnn.from_torch(
+            x.permute(0, 2, 1),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=device,
+            memory_config=ttnn.L1_MEMORY_CONFIG,
+        ),
+        weight_tensor=ttnn.from_torch(w, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT),
+        device=device,
+        in_channels=channels,
+        out_channels=channels,
+        batch_size=batch_size,
+        input_length=input_length,
+        kernel_size=kernel_size,
+        stride=1,
+        padding=1,
+        groups=channels,
+        conv_config=ttnn.Conv1dConfig(
+            weights_dtype=ttnn.bfloat16,
+            shard_layout=ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+            output_layout=output_layout,
+            activation=fused_activation,
+        ),
+        dtype=output_dtype,
+        return_output_dim=True,
+    )
+    assert tt_out.layout == output_layout
+    out = ttnn.to_torch(tt_out).float().reshape(batch_size, out_length, channels).permute(0, 2, 1)
+    assert_with_pcc(golden, out, 0.999)
+
+
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 16384}], indirect=True)
+def test_conv1d_depthwise_row_major_bfloat8_b_rejected(device):
+    channels, input_length = 64, 128
+    with pytest.raises(RuntimeError, match="BFLOAT16 or FLOAT32"):
+        ttnn.conv1d(
+            input_tensor=ttnn.from_torch(
+                torch.randn(1, input_length, channels),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=device,
+                memory_config=ttnn.L1_MEMORY_CONFIG,
+            ),
+            weight_tensor=ttnn.from_torch(torch.randn(channels, 1, 3), dtype=ttnn.bfloat16),
+            device=device,
+            in_channels=channels,
+            out_channels=channels,
+            batch_size=1,
+            input_length=input_length,
+            kernel_size=3,
+            stride=1,
+            padding=1,
+            groups=channels,
+            conv_config=ttnn.Conv1dConfig(
+                weights_dtype=ttnn.bfloat16,
+                shard_layout=ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+                output_layout=ttnn.ROW_MAJOR_LAYOUT,
+            ),
+            dtype=ttnn.bfloat8_b,
+        )
