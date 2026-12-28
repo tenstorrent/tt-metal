@@ -28,6 +28,7 @@ from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     torus_x_device_params,
     torus_xy_device_params,
 )
+from models.demos.deepseek_v3_d_p.tests.measure.trace import assert_l1_invariant
 from models.demos.deepseek_v3_d_p.tests.prefill_cases import mistral_5_flash as flash
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.indexer_accuracy import assert_index_selection, measure_index_keys
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.kv_dispatch_test_data import global_ids, selected_rows
@@ -57,7 +58,7 @@ from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
     striped_cache_to_host,
 )
 from models.demos.deepseek_v3_d_p.utils.test_utils import WH_WORKER_L1_SIZE
-from tt_py_test_utils_common.measure.accuracy import assert_accurate
+from tt_py_test_utils_common.measure.accuracy import assert_accurate, measure_accuracy, nrmse
 from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 
 SPARSE_OUTPUT_PCC = 0.98
@@ -930,13 +931,9 @@ def _mla_case(mesh, chunk, length, sp_axis, *, rotated, request=None, config=Non
         reference,
         read,
         limits,
+        length_multiple=ttnn.TILE_SIZE,
         storage=((cache.storage, fmt.storage_dtype, fmt.storage_layout), (index, ttnn.bfloat8_b, ttnn.TILE_LAYOUT)),
     )
-
-
-def _compare_attention(case, name, expected, actual):
-    pcc, error = case.limits[name]
-    assert_accurate(expected.float(), actual.float(), name=name, pcc_threshold=pcc, nrmse_threshold=error)
 
 
 def _check_projection(case, mesh, x, ordered):
@@ -946,8 +943,11 @@ def _check_projection(case, mesh, x, ordered):
         assert plan["kb"] == case.k_block
     chips = mesh.shape[0] * mesh.shape[1]
     compose = ttnn.ConcatMesh2dToTensor(mesh, mesh_shape=mesh.shape, dims=(0, 1))
-    query, vk = [ttnn.to_torch(t, mesh_composer=compose).reshape(chips, len(ordered) // chips, -1) for t in (q, kv)]
-    for (key, w), y in zip(case.projection, (query, *vk.chunk(2, dim=-1)), strict=True):
+    query, combined = [
+        ttnn.to_torch(t, mesh_composer=compose).reshape(chips, len(ordered) // chips, -1) for t in (q, kv)
+    ]
+    widths = [w.shape[0] for _, w in case.projection[1:]]
+    for (key, w), y in zip(case.projection, (query, *combined.split(widths, dim=-1)), strict=True):
         expected = ordered.float() @ w.T.float()
         pcc, error = case.limits["projection"]
         assert_accurate(expected.view_as(y), y.float(), name=key, pcc_threshold=pcc, nrmse_threshold=error, slice_dim=0)
@@ -957,7 +957,7 @@ def _check_projection(case, mesh, x, ordered):
 
 def _check_attention(mesh, build, chunk, runs, *, sp_axis=0, rotated=False):
     # One physical stripe per chip. Only the last live length may end off tile.
-    assert (chunk // (mesh.shape[0] * mesh.shape[1])) % ttnn.TILE_SIZE == 0
+    assert chunk % (mesh.shape[0] * mesh.shape[1] * ttnn.TILE_SIZE) == 0
     size = max(sum(seq[:-1]) + chunk for _, seq in runs)
     extent = ((size + chunk - 1) // chunk) * chunk
     case = build(mesh, chunk, extent, sp_axis, rotated=rotated)
@@ -969,7 +969,24 @@ def _check_attention(mesh, build, chunk, runs, *, sp_axis=0, rotated=False):
     def natural(t, slot, **kw):
         return _cache_natural(t, mesh, chunk, slot, sp_axis, **kw)
 
-    saved = {}
+    # Complete cache and slot checks even when selection plus attention misses a numerical limit.
+    failures = []
+
+    def compare(name, expected, actual, detail=""):
+        pcc, error = case.limits[name]
+        where = f"slot {slot} through {end} {name}{detail}"
+        result = measure_accuracy(
+            expected.float(), actual.float(), name=where, pcc_threshold=pcc, nrmse_threshold=error
+        )
+        failures.extend(result.failures)
+        if name == "index_key" and error is not None:
+            # A single corrupt row can evade a whole-cache PCC and change causal top-k.
+            worst = nrmse(expected, actual, slice_dim=0, floor=1e-12).max()
+            if not worst <= error:
+                failures.append(f"{where} worst row NRMSE {worst} > {error}")
+
+    # Snapshot every user before the first write, including slots that start later.
+    saved = {slot: case.read_cache(slot, extent, natural) for slot in {s for s, _ in runs}}
     for run, (slot, seq) in enumerate(runs):
         torch.manual_seed(42 + run)
         hidden = torch.randn(
@@ -980,7 +997,7 @@ def _check_attention(mesh, build, chunk, runs, *, sp_axis=0, rotated=False):
         start = 0
         for live in seq:
             end = start + live
-            assert start % ttnn.TILE_SIZE == 0 and 0 < live <= chunk
+            assert start % ttnn.TILE_SIZE == 0 and 0 < live <= chunk and live % case.length_multiple == 0
             pos = torch.tensor(
                 rotated_chip_positions(start, mesh.shape[sp_axis], chunk // mesh.shape[sp_axis])
             ).flatten()
@@ -1005,21 +1022,27 @@ def _check_attention(mesh, build, chunk, runs, *, sp_axis=0, rotated=False):
                     mean, minimum = case.recall
                     recall = assert_index_selection(ids, chosen, start_pos=start, recall_threshold=mean)
                     assert recall.min() >= minimum
+                    # Isolate selection error from attention on the device's actual choices.
                     matched, _, _ = reference(start, end, chosen)
-                    _compare_attention(case, "output", y, matched)
-                _compare_attention(case, "output", y, actual[-1])
+                    compare("output", y, matched, " selection")
+                    compare("output", matched, actual[-1], " matched selections")
+                compare("output", y, actual[-1])
             expected.append(y)
-            values = case.read_cache(slot, end, natural)
+            values = case.read_cache(slot, extent, natural)
             assert values.keys() == target.keys()
             for key, ref in target.items():
-                _compare_attention(case, key, ref, values[key])
-            for other, (n, prev) in saved.items():
+                compare(key, ref, values[key][:end])
+                # Padding within the current physical window is unspecified. Other windows are not.
+                tail = slice(start + chunk, None)
+                torch.testing.assert_close(values[key][tail], saved[slot][key][tail], rtol=0, atol=0)
+            for other, prev in saved.items():
                 if slot != other:
-                    torch.testing.assert_close(case.read_cache(other, n, natural), prev, rtol=0, atol=0)
-            saved[slot] = end, values
+                    torch.testing.assert_close(case.read_cache(other, extent, natural), prev, rtol=0, atol=0)
+            saved[slot] = values
             start = end
-        _compare_attention(case, "output", torch.cat(expected), torch.cat(actual))
+        compare("output", torch.cat(expected), torch.cat(actual), " all chunks")
     ttnn.synchronize_device(mesh)
+    assert not failures, "\n".join(failures)
 
 
 def run_sparse_mla_rotated_case(
@@ -1047,7 +1070,7 @@ def _rotated_cases():
         yield pytest.param(
             *case.values, [(0, [2560, 1600, 5120])], _mla_case, marks=case.marks, id=f"maxedge-{case.id}"
         )
-    yield flash.dsa_case(flash.ROTATED_BATCHES, flash.attention_case)
+    yield from flash.dsa_rotated_cases()
 
 
 @pytest.mark.parametrize(
@@ -1084,7 +1107,7 @@ def test_sparse_mla_rotated_chunked(
         pytest.param(*case.values, _mla_case, ttnn.bfloat8_b, id=case.id, marks=case.marks)
         for case in SPARSE_ACCURACY_CASES
     ]
-    + [flash.dsa_case(MlaKvCacheFormat.SCALED_FP8, flash.attention_case, flash.INDEX_QUERY_DTYPE)],
+    + list(flash.dsa_accuracy_cases(MlaKvCacheFormat.SCALED_FP8)),
     indirect=["variant", "mesh_device", "device_params"],
 )
 @pytest.mark.skipif(not is_blackhole(), reason="DSA ops (indexer / sparse SDPA) are Blackhole-only")
@@ -1309,25 +1332,6 @@ def _mla_dispatch_layers(
     )
 
 
-def _pressure_check(mesh, run, expected):
-    # Cross an automatic dispatch budget bucket while leaving the pinned reduction tree enough L1.
-    grid = mesh.compute_with_storage_grid_size()
-    programs = mesh.num_program_cache_entries()
-    extra = ttnn.empty(
-        (1, 1, grid.x * grid.y * 32, 1024),
-        device=mesh,
-        dtype=ttnn.bfloat16,
-        layout=ttnn.TILE_LAYOUT,
-        memory_config=ttnn.L1_MEMORY_CONFIG,
-    )
-    try:
-        actual = run()
-        assert mesh.num_program_cache_entries() == programs
-        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-    finally:
-        ttnn.deallocate(extra)
-
-
 def _check_partial_chunk(att, cache, slot, tail, depth, trim, expect_error):
     # Different poison values after the live prefix must not change valid selections or output.
     mesh, chunk = att.mesh, att.active_seq_len
@@ -1409,7 +1413,7 @@ def test_sparse_mla_dispatch_layers_chunked(
                 if dispatch:
                     results[start, i] = y
                     if spec.prefix is not None:
-                        _pressure_check(mesh_device, run, y)
+                        assert_l1_invariant(mesh_device, run, y)
                 else:
                     torch.testing.assert_close(y, results[start, i], atol=0, rtol=0)
                 ttnn.deallocate(x)

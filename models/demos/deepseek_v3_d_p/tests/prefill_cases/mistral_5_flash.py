@@ -469,7 +469,6 @@ def dsa_prefix(mesh, request, layer):
     return att, cache, stage.token_slots() - 1, stage.layout.dsa.index(layer)
 
 
-INDEX_QUERY_DTYPE = ttnn.bfloat16
 ROTATED_BATCHES = ((1, (2560, 2560)), (1, (672, 2560, 641)), (0, (2560,)), (0, (641,)), (1, (1,)))
 
 
@@ -501,10 +500,22 @@ def dsa_layer(mesh, request, layer, extent=None, slots=1):
     return ref, block, stage.allocate_caches(mesh, attention_only=True), stage
 
 
-def attention_case(mesh, chunk, extent, sp_axis, *, request, **_):
+def dsa_rotated_cases():
+    yield dsa_case(ROTATED_BATCHES, attention_case)
+    # Cover the last sparse layer of each stage after one full chunk and a rotated write.
+    tail = ((1, (2560, 641)), (0, (672, 2560)), (0, (1,)))
+    for layer in (23, 48):
+        yield dsa_case(tail, partial(attention_case, layer=layer), suffix=f"-L{layer}-tail")
+
+
+def dsa_accuracy_cases(fmt):
+    for layer in FlashConfig.DSA_LAYERS:
+        yield dsa_case(fmt, partial(attention_case, layer=layer), ttnn.bfloat16, suffix=f"-L{layer}")
+
+
+def attention_case(mesh, chunk, extent, sp_axis, *, request, layer=FlashConfig.DSA_LAYERS[0], **_):
     from models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_reference import AttentionCase
 
-    layer = FlashConfig.DSA_LAYERS[0]
     ref, block, cache, _ = dsa_layer(mesh, request, layer, extent, 2)
 
     def read(slot, end, natural):

@@ -1,39 +1,15 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Real checkpoint projections and the change from dense to sparse attention."""
+"""Native reference behavior at the change from dense to sparse attention."""
 
 import os
 
 import pytest
 import torch
 
-import ttnn
 from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.model import NemoChonkReference
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.model_config import FlashConfig
-
-
-def _stored(t):
-    packed = ttnn.from_torch(t.contiguous(), layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat8_b)
-    assert packed.storage_type() == ttnn.StorageType.HOST
-    return ttnn.to_torch(packed).float().as_subclass(torch.Tensor)
-
-
-@pytest.mark.parametrize("layer", FlashConfig.DSA_LAYERS)
-def test_qkv_shards_have_identical_weights(layer, request):
-    ref = NemoChonkReference(os.environ["PREFILL_HF_MODEL"], layers=[layer])
-    request.addfinalizer(ref.ckpt.close)
-    weights = [ref.w[layer][f"attention.{name}.weight"] for name in ("wq", "wv", "wk")]
-    original = torch.cat(weights, dim=0).T
-    rows = torch.cat([_stored(shard) for shard in original.chunk(4, dim=0)], dim=0)
-    # Each local TP slice contains whole groups of 16 output channels.
-    # Its BFP8_B weights must be identical to packing the full Q,V,K projection.
-    assert torch.equal(rows, _stored(original))
-    x = torch.randn(32, 5632, generator=torch.Generator().manual_seed(612 + layer), dtype=torch.bfloat16).float()
-    projected = x @ rows
-    for actual, expected in zip(projected.split([8192, 256, 256], dim=1), weights, strict=True):
-        reference = x @ expected.T.float()
-        assert (actual - reference).norm() / reference.norm() <= 0.10
 
 
 @pytest.mark.parametrize("rounded", [False, True])

@@ -236,6 +236,7 @@ class AttentionCase(NamedTuple):
     projection: tuple = ()
     recall: tuple = ()
     k_block: int | None = None
+    length_multiple: int = 1
     storage: tuple = ()
 
 
