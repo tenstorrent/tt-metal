@@ -909,18 +909,19 @@ def run_sparse_mla_kv_only_case(
     ttnn.synchronize_device(mesh_device)
 
 
-def _rotated_chunks(mesh, hidden, lengths, chunk, forward, *, sp_axis=0, pad=0):
+def _rotated_chunks(mesh, hidden, lengths, chunk, forward, *, sp_axis=0, pad=0, offset=0):
     """Run aligned and rotated chunks through the same SP/TP sharding and undo rotation on live rows."""
     sp = mesh.shape[sp_axis]
     dims = (-2, -1) if sp_axis == 0 else (-1, -2)
     composer = ttnn.ConcatMesh2dToTensor(mesh, dims=dims, mesh_shape=mesh.shape)
-    start = 0
+    start = offset
     for length in lengths:
         end = start + length
         assert start % ttnn.TILE_SIZE == 0 and 0 < length <= chunk
         positions = torch.tensor(rotated_chip_positions(start, sp, chunk // sp)).flatten()
-        x = hidden[positions.clamp_max(len(hidden) - 1)]
-        x[positions >= end] = pad
+        x = hidden[(positions - offset).clamp_max(len(hidden) - 1)]
+        if pad is not None:
+            x[positions >= end] = pad
         dev = chunk_to_device(mesh, x[None, None], dims)
         out, expected = forward(dev, x, start, end)
         rows = ttnn.to_torch(out, mesh_composer=composer)[0, 0]
@@ -1056,7 +1057,7 @@ def run_sparse_mla_rotated_case(
 def _rotated_cases():
     for case in _only(SPARSE_ANCHOR_CASES, "glm_5_3"):
         yield pytest.param(*case.values, [2560, 1600, 5120], None, marks=case.marks, id=f"maxedge-{case.id}")
-    yield flash.rotated_case()
+    yield from flash.rotated_cases()
 
 
 @pytest.mark.parametrize(
@@ -1078,8 +1079,8 @@ def test_sparse_mla_rotated_chunked(
     if inputs:
         from tt_py_test_utils_common.measure.accuracy import assert_accurate
 
-        for hidden, lengths, forward in inputs(mesh_device, request, iters_isl):
-            for start, end, output, expected in _rotated_chunks(mesh_device, hidden, lengths, seq_len, forward, pad=1):
+        for step in inputs(mesh_device, request, iters_isl):
+            for start, end, output, expected in _rotated_chunks(mesh_device, chunk=seq_len, **step):
                 assert_accurate(
                     expected.float(), output.float(), name=f"DSA at {start}", pcc_threshold=0.99, nrmse_threshold=0.10
                 )

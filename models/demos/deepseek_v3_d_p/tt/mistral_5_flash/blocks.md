@@ -35,6 +35,15 @@ The same suite accepts `mixed-width`, `prefix-F1`, `prefix-F4` or `resident` for
 Set `M5_RANK`, `M5_CHECKPOINT` and `M5_GOLDEN` for the selected stage and its recording.
 The Mistral Large 4 cases use the same stream checks with their own per-family limits.
 
+For a weight-free allocation check, run `test_kv_cache_table.py::test_two_stage_cache_footprint`
+on a 4×4 stage. It uses each stage's manifest, checks ML4 and Flash with their real slot
+counts, and compares per-bank DRAM usage against the expected slab sizes. The rotated
+sparse MLA migration case also checks the last local DSA layer through the producer's live table.
+It gates each live cache field, index recall, the output effect of selection, and attention
+with matched IDs. The ordinary rotated case gates the combined output against independent CPU IDs.
+At L48 on the seeded 641-token continuation the combined NRMSE was 0.1045, including
+0.0826 from selection and 0.0649 with matched IDs. These errors do not add linearly.
+
 For GDP state changes use `test_kv_cache_table.py::test_hybrid_kv_cache_table -k mistral_5_flash` and the shared KDA `kda/layer/test_dynamic_trace.py::test_multi_update_relay_trace`. The Flash relay case compares
 the projection and exported state with the serial reference before replaying
 the same inputs on the production L1 placement. For the isolated scan run

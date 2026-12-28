@@ -44,6 +44,15 @@ def check_stage(adapter, hf, params, expect_error):
         adapter.check_binding(replace(params, sp_axis=1, tp_axis=0), hf)
 
 
+def stage_cache_layout(adapter, hf, p, state):
+    from models.demos.deepseek_v3_d_p.tt.mla.indexer import full_indexer_rank
+
+    start, end = p.first_layer_idx, p.first_layer_idx + p.num_layers
+    kv = p.num_users * p.num_layers
+    index = p.num_users * (full_indexer_rank(hf, end) - full_indexer_rank(hf, start))
+    return kv, index, (kv * 704 + index * 4 * 1088 // 32) * (p.max_seq_len // 16 // 8)
+
+
 def build_runtime(adapter, params, monkeypatch):
     """The startup suite checks the checkpoint and cache. Here exercise the runner configuration only."""
     from models.demos.deepseek_v3_d_p.tt.runners.adapters.mla import MLAPrefillAdapter

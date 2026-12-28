@@ -19,7 +19,7 @@ from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     torus_x_device_params,
     torus_xy_device_params,
 )
-from models.demos.deepseek_v3_d_p.tests.prefill_cases import get_case
+from models.demos.deepseek_v3_d_p.tests.prefill_cases import get_case, stage_widths
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_reference import build_weights
 from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup
@@ -256,6 +256,42 @@ def test_dense_mla_runner_kv_cache_table(
         f"[kimi] runner KV table (TP-deduped) readback verified over "
         f"{num_users} user(s) x {num_layers} layer(s) x {seq_len} tokens"
     )
+
+
+@pytest.mark.parametrize(
+    "mesh_device, device_params, model, width",
+    [get_case(name).STAGE.device_case(name, width, id=f"allocation-f{width}") for name, width in stage_widths()],
+    indirect=["mesh_device", "device_params"],
+)
+@pytest.mark.parametrize("rank", [0, 1])
+@pytest.mark.skipif(not is_blackhole(), reason="Two-stage Galaxy manifests require Blackhole")
+def test_two_stage_cache_footprint(mesh_device, device_params, model, width, rank, monkeypatch):
+    """Allocate one manifest stage, including any private packed slot. No weights or trace needed."""
+    from models.demos.common.prefill.adapter import get_adapter
+
+    case = get_case(model)
+    p = case.STAGE.params(rank, width)
+    if config := getattr(case, "CONFIG", None):
+        monkeypatch.setenv("PREFILL_HF_MODEL", str(config))
+    adapter = get_adapter(model)
+    hf = adapter.load_hf_config()
+
+    def usage():
+        ttnn.synchronize_device(mesh_device)
+        return ttnn.get_memory_view(mesh_device, ttnn.BufferType.DRAM).total_bytes_allocated_per_bank
+
+    before = usage()
+    state = adapter.allocate_kv_cache(mesh_device=mesh_device, hf_config=hf, params=p)
+    allocated = usage() - before
+    kv_batch, idx_batch, estimate = case.stage_cache_layout(adapter, hf, p, state)
+    kv, index = state.kvpe.storage, state.index
+    assert (kv.dtype, kv.layout, kv.buffer_aligned_page_size()) == (ttnn.fp8_e4m3, ttnn.ROW_MAJOR_LAYOUT, 704)
+    assert (index.dtype, index.layout, index.buffer_aligned_page_size()) == (ttnn.bfloat8_b, ttnn.TILE_LAYOUT, 1088)
+    assert kv.buffer_address() != index.buffer_address()
+    assert tuple(kv.shape) == (kv_batch, 1, 66560, 656)
+    assert tuple(index.shape) == (idx_batch, 1, 66560, 128)
+    logger.info(f"{model} rank={rank} F{width} slots={p.num_users} bank_bytes={allocated} estimated={estimate}")
+    assert estimate <= allocated < estimate + (64 << 10)
 
 
 # Hybrid state readback across SP and TP. Publish with the runner, then read every config by kind.
