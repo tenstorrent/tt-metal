@@ -1,4 +1,4 @@
-Current item — bound the required reduction in accumulated context error | 2026-12-28T11:05:28Z | Next — compare periodic corrections and actual alternative weights | B1 32768 DRAM 63.42%
+Current item — measure drift between periodic cache replacements | 2026-12-28T11:25:31Z | Next — finish the other precision test and run the last Tau3 trial | B1 32768 DRAM 63.42%
 
 ## Release gates
 
@@ -1114,3 +1114,6 @@ Replacing this group without correcting its associated KV histories increased p9
 
 * 670b9baad37 10:45:47–11:11:10 UTC (.423 h CPU wall including process starts). [Ten suffix tests](measurements/6b99aafd2d2-depth.md) confirmed layer 12 K by itself gives p95 .041768, V .001465 and both .041043. For layer 19 KV .026656. For 26 KV .016224, down from .021228 on the earlier build. Starting from the original teacher through 18/19/25/26 and retaining all later device histories yielded p95 .035149/.029908/.037653/.013290. The boundary after 26 was the first tested cut in this series to meet .020. With every history correct after 11 the checks gave 351/351, p95 4.38e−11. A single local error magnitude does not predict the combined effect of all later histories.
 * 5bc95f7782b setup took .017 h. Use eight CPU threads at low priority with an independent process for each condition, the same teacher and suffix as above, and the original layer-0 embedding.
+
+* a70e40a46cf 20261228-110418, 1255.30 s (.349 h). The half-prefix KV control matched the uncorrected outputs through the first six windows, then endpoint p95 fell from .0406445 to .0174648. After changing history, every earlier window still missed .020, with .0602821 at 655360, .0408984 at 786432, .0522586 at 917504. No intervention is in the server. The CPU perturbation experiment at eight threads with unmodified prior histories gave .0099279 mean and .0517575 p95 vs .0100506 and .0517571 at four threads in the independent earlier diagnostic. Both have 341 top-1 matches. Retain both results, use one thread count throughout the new series and compare it to its own controls.
+* The final Tau3 trial follows the alternate expert experiment in the serial device queue, with evaluator 62aef4e82ef and server 6b99aafd2d2. The immutable task manifest is unchanged.
