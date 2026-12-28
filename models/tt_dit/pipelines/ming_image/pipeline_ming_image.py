@@ -20,7 +20,6 @@ not implemented here.
 
 from __future__ import annotations
 
-import gc
 import json
 import os
 import time
@@ -39,7 +38,6 @@ from ...encoders.ming_image.connector import MingConnector, MingConnectorConfig,
 from ...encoders.ming_image.mllm import MingMllm
 from ...models.transformers.ming_image.transformer_ming_image import (
     MingImageTransformer,
-    MingPrecision,
     load_ming_dit_state_dict,
 )
 from ...models.vae.vae_ming_image import MingVaeDecoderAdapter
@@ -157,7 +155,6 @@ class MingImagePipeline(PipelineAPIMixin):
         *,
         mesh_device: ttnn.MeshDevice,
         weights_dir: str | os.PathLike | None = None,
-        precision: str | MingPrecision = "lossless",
         num_links: int | None = None,
         resolutions: Sequence[tuple[int, int]] | None = None,
         run_warmup: bool = True,
@@ -175,7 +172,6 @@ class MingImagePipeline(PipelineAPIMixin):
             sp_axis=preset["sp_axis"],
             tp_axis=preset["tp_axis"],
             num_links=num_links if num_links is not None else preset["num_links"],
-            precision=precision,
         )
         if run_warmup:
             pipe.warmup(sizes=resolutions)
@@ -189,9 +185,7 @@ class MingImagePipeline(PipelineAPIMixin):
         sp_axis: int = 0,
         tp_axis: int = 1,
         num_links: int = 2,
-        precision: str | MingPrecision = "lossless",
     ) -> None:
-        """`precision`: the DiT precision, "lossless" (default), "low" (`MingPrecision.low`) or a `MingPrecision`."""
         from tokenizers import Tokenizer
 
         self.mesh_device = mesh_device
@@ -215,13 +209,17 @@ class MingImagePipeline(PipelineAPIMixin):
 
         t = time.time()
         self.dit_ccl = CCLManager(mesh_device=mesh_device, num_links=num_links, topology=ttnn.Topology.Ring)
-        self._dit_parallel = DiTParallelConfig(
+        dit_parallel = DiTParallelConfig(
             cfg_parallel=ParallelFactor(factor=1, mesh_axis=0),
             tensor_parallel=ParallelFactor(factor=shape[tp_axis], mesh_axis=tp_axis),
             sequence_parallel=ParallelFactor(factor=shape[sp_axis], mesh_axis=sp_axis),
         )
-        self.dit: MingImageTransformer | None = None
-        self.set_precision(precision)
+        config, state = load_ming_dit_state_dict(self.weights_dir / "transformer")
+        self.dit = MingImageTransformer.from_config(
+            config, mesh_device=mesh_device, ccl_manager=self.dit_ccl, parallel_config=dit_parallel
+        )
+        self.dit.load_torch_state_dict(state)
+        del state
         self.load_timings["dit"] = time.time() - t
 
         # VAE: the Qwen-Image layout on 4x8 (H over the TP axis, W over the SP axis).
@@ -237,24 +235,6 @@ class MingImagePipeline(PipelineAPIMixin):
 
         self.last_timings: MingImageTimings | None = None
         self.last_latents: torch.Tensor | None = None
-
-    def set_precision(self, precision: str | MingPrecision) -> None:
-        """Build the DiT at `precision` ("lossless", "low" or a `MingPrecision`), replacing the current one."""
-        if not isinstance(precision, MingPrecision):
-            precision = MingPrecision.from_name(precision)
-        self.dit = None
-        gc.collect()  # free the old DiT's device weights before the new ones load
-        config, state = load_ming_dit_state_dict(self.weights_dir / "transformer")
-        self.dit = MingImageTransformer.from_config(
-            config,
-            mesh_device=self.mesh_device,
-            ccl_manager=self.dit_ccl,
-            parallel_config=self._dit_parallel,
-            precision=precision,
-        )
-        self.dit.load_torch_state_dict(state)
-        self.precision = precision
-        logger.info(f"DiT precision: {precision}")
 
     # ------------------------------------------------------------------------------------------------------------
     # host helpers

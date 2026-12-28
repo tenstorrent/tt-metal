@@ -43,13 +43,13 @@ import ttnn
 
 from ....layers.linear import ColParallelLinear, Linear, RowParallelLinear
 from ....layers.module import Module, ModuleList
-from ....layers.normalization import DistributedRMSNorm, LayerNorm, RMSNorm
+from ....layers.normalization import LayerNorm, RMSNorm
 from ....parallel.config import DiTParallelConfig
 from ....parallel.manager import CCLManager
 from ....utils import tensor as tensor_utils
-from ....utils.mochi import get_rot_transformation_mat
-from ....utils.padding import PaddingConfig, pad_weight_tensor
-from ....utils.substate import pop_substate, rename_substate
+from ....utils.padding import PaddingConfig
+from ....utils.substate import rename_substate
+from ..transformer_ideogram4 import Ideogram4TransformerBlock, rope_halfsplit_to_interleaved_perm
 from .ops import key_padding_bias_torch, unified_padded_length
 
 ADALN_EMBED_DIM = 256
@@ -59,50 +59,21 @@ RING_Q_CHUNK = 160
 RING_K_CHUNK = 384
 
 
-def _ckc(mesh_device, fidelity: ttnn.MathFidelity, fp32_acc: bool = True, packer_l1_acc: bool = True):
+def _hifi4(mesh_device: ttnn.MeshDevice) -> ttnn.DeviceComputeKernelConfig:
     return ttnn.init_device_compute_kernel_config(
         mesh_device.arch(),
-        math_fidelity=fidelity,
+        math_fidelity=ttnn.MathFidelity.HiFi4,
         math_approx_mode=False,
-        fp32_dest_acc_en=fp32_acc,
-        packer_l1_acc=packer_l1_acc,
+        fp32_dest_acc_en=True,
+        packer_l1_acc=True,
     )
 
 
-@dataclass(frozen=True)
-class MingPrecision:
-    """Precision of the DiT's refiner and main blocks.
+class MingImageTransformerBlock(Ideogram4TransformerBlock):
+    """One Ming DiT block: Ideogram 4's layers, weight loading and precision, with Ming's own forward.
 
-    The default is lossless against the bf16 reference: HiFi4 block matmuls, ring SDPA with fp32 accumulation and the
-    residual stream between blocks in fp32 (the block's own ops read bf16). `MingPrecision.low()` runs the ring SDPA
-    without fp32 accumulation, the block matmuls at HiFi2 with bfloat8_b weights and a bf16 residual stream: about
-    1.6x faster per forward, CLIP within 0.6 points of lossless on the two reference prompts at 2048x2048.
-    """
-
-    matmul: ttnn.MathFidelity = ttnn.MathFidelity.HiFi4
-    sdpa_fp32_acc: bool = True
-    residual_fp32: bool = True
-    weight_dtype: ttnn.DataType = ttnn.bfloat16
-
-    @classmethod
-    def low(cls) -> MingPrecision:
-        return cls(
-            matmul=ttnn.MathFidelity.HiFi2, sdpa_fp32_acc=False, residual_fp32=False, weight_dtype=ttnn.bfloat8_b
-        )
-
-    @classmethod
-    def from_name(cls, name: str) -> MingPrecision:
-        """ "lossless" or "low"."""
-        presets = {"lossless": cls, "low": cls.low}
-        if name not in presets:
-            msg = f"unknown precision {name!r}; expected one of {sorted(presets)}"
-            raise ValueError(msg)
-        return presets[name]()
-
-
-class MingImageTransformerBlock(Module):
-    """One Ming DiT block. `ring=True`: sequence sharded on the SP axis, ring SDPA masked by `logical_n`.
-    `ring=False`: sequence replicated on the SP axis, plain SDPA with an additive key bias (context refiner)."""
+    `ring=True`: sequence sharded on the SP axis, ring SDPA masked by `logical_n`. `ring=False`: sequence replicated on
+    the SP axis, plain SDPA with an additive key bias (context refiner)."""
 
     def __init__(
         self,
@@ -117,131 +88,58 @@ class MingImageTransformerBlock(Module):
         ccl_manager: CCLManager,
         parallel_config: DiTParallelConfig,
         padding_config: PaddingConfig | None,
-        precision: MingPrecision = MingPrecision(),
     ) -> None:
-        super().__init__()
-        self.dim = dim
-        self.num_heads = num_heads
-        self.head_dim = dim // num_heads
+        super().__init__(
+            hidden_size=dim,
+            intermediate_size=ffn_dim,
+            num_heads=num_heads,
+            norm_eps=norm_eps,
+            adaln_dim=min(dim, ADALN_EMBED_DIM),
+            mesh_device=mesh_device,
+            ccl_manager=ccl_manager,
+            parallel_config=parallel_config,
+            padding_config=padding_config,
+        )
         self.modulation = modulation
         self.ring = ring
-        self.mesh_device = mesh_device
-        self.ccl_manager = ccl_manager
-        self.parallel_config = parallel_config
-        self.padding_config = padding_config
-
-        self.tp_factor = parallel_config.tensor_parallel.factor
-        self.tp_axis = parallel_config.tensor_parallel.mesh_axis
-        self.sp_factor = parallel_config.sequence_parallel.factor
-        self.sp_axis = parallel_config.sequence_parallel.mesh_axis
-
-        self.padded_heads = padding_config.target_heads if padding_config is not None else num_heads
-        assert self.padded_heads % self.tp_factor == 0
-        self.n_local_heads = self.padded_heads // self.tp_factor
-        padded_inner = self.head_dim * self.padded_heads
-
-        tp = dict(mesh_device=mesh_device, mesh_axis=self.tp_axis, ccl_manager=ccl_manager)
-        wdt = precision.weight_dtype
-        self.qkv = ColParallelLinear(dim, 3 * padded_inner, bias=False, chunks=3, dtype=wdt, **tp)
-        # Row-parallel o (local heads + reduce-scatter, as ff2) measured slower on the ring at the production shape.
-        self.o = ColParallelLinear(padded_inner, dim, bias=False, dtype=wdt, **tp)
-
-        qk = dict(embedding_dim=padded_inner, norm_eps=1e-5, norm_elementwise_affine=True, bias=False, **tp)
-        self.norm_q = DistributedRMSNorm(**qk)
-        self.norm_k = DistributedRMSNorm(**qk)
-
-        def block_norm():
-            return DistributedRMSNorm(
-                embedding_dim=dim, norm_eps=norm_eps, norm_elementwise_affine=True, bias=False, **tp
-            )
-
-        self.attention_norm1 = block_norm()
-        self.attention_norm2 = block_norm()
-        self.ffn_norm1 = block_norm()
-        self.ffn_norm2 = block_norm()
-
-        self.ff1 = ColParallelLinear(dim, ffn_dim, bias=False, activation_fn="swiglu", dtype=wdt, **tp)
+        if not modulation:
+            self.adaln_modulation = None
         # Row-parallel: the 10240-wide intermediate stays sharded and the [N, 3840] partial sums are reduce-scattered.
-        self.ff2 = RowParallelLinear(ffn_dim, dim, bias=False, dtype=wdt, **tp)
-
-        self.adaln_modulation = (
-            ColParallelLinear(min(dim, ADALN_EMBED_DIM), 4 * dim, bias=True, **tp) if modulation else None
+        # (Row-parallel o measured slower on the ring at the production shape.)
+        self.ff2 = RowParallelLinear(
+            ffn_dim, dim, bias=False, mesh_device=mesh_device, mesh_axis=self.tp_axis, ccl_manager=ccl_manager
         )
 
         grid = mesh_device.compute_with_storage_grid_size()
         if ring:
             # the ring SDPA's K/V all-gather runs on the last core column
             self.sdpa_worker_grid = (grid.x - 1, grid.y)
-            self.q_chunk_size, self.k_chunk_size = RING_Q_CHUNK, RING_K_CHUNK
+            self.sdpa_q_chunk_size, self.sdpa_k_chunk_size = RING_Q_CHUNK, RING_K_CHUNK
         else:
             self.sdpa_worker_grid = (grid.x, grid.y)
-            self.q_chunk_size = self.k_chunk_size = 128
+            self.sdpa_q_chunk_size = self.sdpa_k_chunk_size = 128
         self._sdpa_program_configs = {}
-        # The context refiner's plain SDPA runs once per image and keeps fp32 accumulation at any precision.
-        sdpa_fp32_acc = precision.sdpa_fp32_acc if ring else True
-        self.sdpa_compute_kernel_config = _ckc(mesh_device, ttnn.MathFidelity.HiFi4, sdpa_fp32_acc, False)
-        self.matmul_compute_kernel_config = _ckc(mesh_device, precision.matmul)
-        self.adaln_compute_kernel_config = _ckc(mesh_device, ttnn.MathFidelity.HiFi4)
-
-        self.rope_trans_mat = tensor_utils.bf16_tensor(get_rot_transformation_mat(), device=mesh_device)
-        self.empty_joint = tensor_utils.bf16_tensor(
-            torch.zeros(1, self.n_local_heads, 0, self.head_dim), device=mesh_device
-        )
         self._mmrs_identity: dict[int, tuple[ttnn.Tensor, ttnn.Tensor]] = {}
 
-    # ------------------------------------------------------------------------------------------------------
-    # weights
-    # ------------------------------------------------------------------------------------------------------
-
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
-        attn = pop_substate(state, "attention")
-        if "to_q.weight" in attn:
-            state["qkv.weight"] = self._merge_qkv(attn["to_q.weight"], attn["to_k.weight"], attn["to_v.weight"])
-        if "to_out.0.weight" in attn:
-            w = attn["to_out.0.weight"]  # [dim, inner]
-            if self.padding_config is not None:
-                w = pad_weight_tensor(w, self.padding_config, pad_input_dim=False, pad_output_dim=True)
-            state["o.weight"] = w
-        for n in ("norm_q", "norm_k"):
-            if f"{n}.weight" in attn:
-                state[f"{n}.weight"] = attn[f"{n}.weight"].repeat(self.padded_heads)
-
-        ff = pop_substate(state, "feed_forward")
-        if "w1.weight" in ff:
-            # ColParallelLinear swiglu: [up | gate], out = up * silu(gate); Ming: w2(silu(w1 x) * w3 x)
-            state["ff1.weight"] = torch.cat([ff["w3.weight"], ff["w1.weight"]], dim=0)
-        if "w2.weight" in ff:
-            state["ff2.weight"] = ff["w2.weight"]
-
+        """Rename Ming's keys to Ideogram 4's. Its loader permutes the q/k head dims from half-split to interleaved
+        RoPE; Ming's are already interleaved, so the inverse permutation is applied first and the two cancel."""
+        to_halfsplit = torch.argsort(rope_halfsplit_to_interleaved_perm(self.head_dim))
+        qkv = [state.pop(f"attention.to_{n}.weight", None) for n in "qkv"]
+        if all(w is not None for w in qkv):
+            q, k, v = (w.unflatten(0, (self.num_heads, self.head_dim)) for w in qkv)
+            qkv = torch.cat([q[:, to_halfsplit], k[:, to_halfsplit], v])
+            state["attention.qkv.weight"] = qkv.flatten(0, 1)
+        for name in ("attention.norm_q.weight", "attention.norm_k.weight"):
+            if name in state:
+                state[name] = state[name][to_halfsplit]
+        rename_substate(state, "attention.to_out.0", "attention.o")
         rename_substate(state, "adaLN_modulation.0", "adaln_modulation")
-        if self.modulation and self.tp_factor > 1 and "adaln_modulation.weight" in state:
-            # device-outer / branch-inner so chunk(4) of each device's slice gives its shard of each branch
-            n, hs = self.tp_factor, self.dim
-            w = state["adaln_modulation.weight"]
-            state["adaln_modulation.weight"] = w.reshape(4, n, hs // n, -1).permute(1, 0, 2, 3).reshape(4 * hs, -1)
-            b = state["adaln_modulation.bias"]
-            state["adaln_modulation.bias"] = b.reshape(4, n, hs // n).permute(1, 0, 2).reshape(4 * hs)
-
-    def _merge_qkv(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
-        """[3 * padded_inner, dim] laid out so device d's output slice is [q_d | k_d | v_d] (its local heads)."""
-        hidden = q.shape[1]
-
-        def shape(w):
-            w = w.T
-            if self.padding_config is not None:
-                w = pad_weight_tensor(w, self.padding_config, pad_output_dim=True)
-            return w.reshape(hidden, self.tp_factor, self.n_local_heads, self.head_dim)
-
-        qkv = torch.cat([shape(q), shape(k), shape(v)], dim=2)
-        return qkv.reshape(hidden, 3 * self.padded_heads * self.head_dim).T
+        super()._prepare_torch_state(state)
 
     # ------------------------------------------------------------------------------------------------------
     # forward
     # ------------------------------------------------------------------------------------------------------
-
-    @staticmethod
-    def _norm(norm, x: ttnn.Tensor, dynamic_weight: ttnn.Tensor | None, dtype) -> ttnn.Tensor:
-        return ttnn.squeeze(norm(ttnn.unsqueeze(x, 0), dynamic_weight=dynamic_weight, dtype=dtype), 0)
 
     def forward(
         self,
@@ -264,23 +162,22 @@ class MingImageTransformerBlock(Module):
         else:
             scale_msa = scale_mlp = gate_msa = gate_mlp = None
 
-        # pre-norms read the residual stream in its own dtype and write bf16; post-norms fold in the gate and write
-        # the residual dtype, so each residual update is a single add
-        h = self._norm(self.attention_norm1, x, scale_msa, ttnn.bfloat16)
+        # the post-norms fold in the gate, so each residual update is a single add
+        h = self._block_norm(self.attention_norm1, x, scale_msa)
         h = self._attention(h, cos=cos, sin=sin, logical_n=logical_n, attn_bias=attn_bias)
-        x = ttnn.add(x, self._norm(self.attention_norm2, h, gate_msa, x.dtype))
+        x = ttnn.add(x, self._block_norm(self.attention_norm2, h, gate_msa))
 
-        h = self._norm(self.ffn_norm1, x, scale_mlp, ttnn.bfloat16)
+        h = self._block_norm(self.ffn_norm1, x, scale_mlp)
         h = self._tp_linear(self.ff1, h)
         h = self._row_linear(self.ff2, h)
-        return ttnn.add(x, self._norm(self.ffn_norm2, h, gate_mlp, x.dtype))
+        return ttnn.add(x, self._block_norm(self.ffn_norm2, h, gate_mlp))
 
     def prepare_rows(self, rows: int) -> None:
         """Upload the identity addcmul operands (zeros [1, 1, rows, dim / tp], ones [1, 1, 1, dim / tp]) of the fused
         ff2 matmul + reduce-scatter for a local sequence length, ahead of the forward."""
         if rows in self._mmrs_identity:
             return
-        width = self.dim // self.tp_factor
+        width = self.hidden_size // self.tp_factor
         self._mmrs_identity[rows] = (
             tensor_utils.from_torch(torch.zeros(1, 1, rows, width), device=self.mesh_device),
             tensor_utils.from_torch(torch.ones(1, 1, 1, width), device=self.mesh_device),
@@ -297,8 +194,8 @@ class MingImageTransformerBlock(Module):
 
     def _sdpa_program_config(self, local_len: int) -> ttnn.SDPAProgramConfig:
         """The block's q/k chunks, shrunk for short local sequences (small test sizes)."""
-        qc = self.q_chunk_size if local_len >= self.q_chunk_size else 32
-        kc = self.k_chunk_size if local_len >= self.k_chunk_size else 128
+        qc = self.sdpa_q_chunk_size if local_len >= self.sdpa_q_chunk_size else 32
+        kc = self.sdpa_k_chunk_size if local_len >= self.sdpa_k_chunk_size else 128
         key = (qc, kc)
         if key not in self._sdpa_program_configs:
             self._sdpa_program_configs[key] = ttnn.SDPAProgramConfig(
@@ -326,9 +223,9 @@ class MingImageTransformerBlock(Module):
                 q,
                 k,
                 v,
-                self.empty_joint,
-                self.empty_joint,
-                self.empty_joint,
+                self.dummy_joint,
+                self.dummy_joint,
+                self.dummy_joint,
                 persistent_output_buffer_k=ccl.get_ag_ping_pong_buffer(k.shape, 2, self.sp_axis, dtype=k.dtype),
                 persistent_output_buffer_v=ccl.get_ag_ping_pong_buffer(v.shape, 2, self.sp_axis, dtype=v.dtype),
                 joint_strategy="rear",
@@ -372,7 +269,7 @@ class _FinalLayer(Module):
         self.norm_final = LayerNorm(dim, norm_eps=1e-6, norm_elementwise_affine=False, mesh_device=mesh_device)
         self.linear = Linear(dim, out_channels, bias=True, mesh_device=mesh_device)
         self.adaln = Linear(ADALN_EMBED_DIM, dim, bias=True, mesh_device=mesh_device)
-        self.ckc = _ckc(mesh_device, ttnn.MathFidelity.HiFi4)
+        self.ckc = _hifi4(mesh_device)
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         rename_substate(state, "adaLN_modulation.1", "adaln")
@@ -409,7 +306,6 @@ class MingImageTransformer(Module):
         mesh_device: ttnn.MeshDevice,
         ccl_manager: CCLManager,
         parallel_config: DiTParallelConfig,
-        precision: MingPrecision = MingPrecision(),
     ) -> None:
         super().__init__()
         self.dim = dim
@@ -454,15 +350,13 @@ class MingImageTransformer(Module):
                 ccl_manager=ccl_manager,
                 parallel_config=parallel_config,
                 padding_config=padding_config,
-                precision=precision,
             )
 
         self.noise_refiner = ModuleList(block(True, True) for _ in range(num_refiner_layers))
         self.context_refiner = ModuleList(block(False, False) for _ in range(num_refiner_layers))
         self.layers = ModuleList(block(True, True) for _ in range(num_layers))
         self.final_layer = _FinalLayer(dim, patch_size * patch_size * in_channels, mesh_device=mesh_device)
-        self.ckc = _ckc(mesh_device, ttnn.MathFidelity.HiFi4)
-        self.residual_dtype = ttnn.float32 if precision.residual_fp32 else ttnn.bfloat16
+        self.ckc = _hifi4(mesh_device)
 
     @classmethod
     def from_config(cls, config: dict, **kwargs) -> MingImageTransformer:
@@ -622,7 +516,7 @@ class MingImageTransformer(Module):
     def prepare_caption(self, cap_feats: torch.Tensor, cap_feats_2: torch.Tensor, geometry: dict) -> MingCaption:
         """Caption embedding + context refiner (once per image) -> rows appended to the image in the unified
         sequence, padded to `unified_padded - image_len` rows."""
-        cap = self._residual_dtype(self.embed_caption(cap_feats, cap_feats_2, geometry))
+        cap = self.embed_caption(cap_feats, cap_feats_2, geometry)
         cap = self.run_context_refiner(cap, geometry)
         rows = geometry["unified_padded"] - geometry["image_len"]
         if rows > geometry["caption_rows"]:
@@ -637,12 +531,9 @@ class MingImageTransformer(Module):
             cap = blk(cap, cos=cos, sin=sin, attn_bias=geometry["caption_bias"])
         return cap
 
-    def _residual_dtype(self, t: ttnn.Tensor) -> ttnn.Tensor:
-        return ttnn.typecast(t, self.residual_dtype) if t.dtype != self.residual_dtype else t
-
     def embed_image(self, x_patches: ttnn.Tensor) -> ttnn.Tensor:
         """[1, image_len / sp, 64] -> residual stream [1, image_len / sp, dim / tp]."""
-        return self._residual_dtype(self.x_embedder(x_patches, compute_kernel_config=self.ckc))
+        return self.x_embedder(x_patches, compute_kernel_config=self.ckc)
 
     def time_embed(self, t_freq: ttnn.Tensor) -> ttnn.Tensor:
         """[1, 1, 256] -> adaln_input [1, 1, 256] (t_embedder MLP)."""
@@ -673,8 +564,6 @@ class MingImageTransformer(Module):
         return u
 
     def epilogue(self, u: ttnn.Tensor, adaln: ttnn.Tensor) -> ttnn.Tensor:
-        if u.dtype != ttnn.bfloat16:
-            u = ttnn.typecast(u, ttnn.bfloat16)
         return self.final_layer(self._gather_tp(u), adaln)
 
     def forward(self, x_patches: ttnn.Tensor, t_freq: ttnn.Tensor, caption: MingCaption, geometry: dict) -> ttnn.Tensor:

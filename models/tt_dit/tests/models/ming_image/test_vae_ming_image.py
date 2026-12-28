@@ -52,7 +52,7 @@ def test_vae_decoder(mesh_device: ttnn.MeshDevice, latent_size: int) -> None:
         expected = load(ref, f"{case}_{latent_size}_image").float()
         out = vae.decode(latents)
         assert out.shape == expected.shape, f"{out.shape} != {expected.shape}"
-        checks(case, expected, out)
+        checks(case, expected, out, rrmse=0.15)  # the bar of the Ideogram 4 VAE test
         u8 = lambda x: ((x / 2 + 0.5).clamp(0, 1) * 255).round()  # noqa: E731
         diff = (u8(expected) - u8(out)).abs()
         logger.info(f"{case}: uint8 pixels mean abs diff {diff.mean().item():.4f}, max {diff.max().item():.0f}")

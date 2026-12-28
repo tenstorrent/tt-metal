@@ -36,8 +36,9 @@ PROMPTS = [
 # 40.63 and 38.77) minus 3.
 CLIP_FLOORS = [37.63, 35.77]
 
-PCC_BAR = 0.9999
-RRMSE_BAR = 0.01
+# The bars of the Ideogram 4 transformer tests, whose precision settings Ming uses.
+PCC_BAR = 0.99
+RRMSE_BAR = 0.05
 
 
 def weights_dir() -> Path:

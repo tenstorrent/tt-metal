@@ -15,11 +15,9 @@ modeling_bailingmm2.py). `connector_norm` is false for 0.2-Design (no L2 normali
 ConditionedTransformer mlp is Identity, so proj_out's output goes to the DiT as is.
 
 The connector is small (1.3B parameters, 256 tokens), so every device of the mesh holds the whole model and
-runs it redundantly: no collectives, and the output is replicated, ready for any DiT layout. Its attention
-logits reach |logit| ~ 7400 (no qk-norm), beyond what the SDPA kernels hold in their bf16 score stage, so it
-uses the dense fp32 composite `dense_attention_fp32`. The residual stream is fp32 (adds and the o / down
-projections' outputs): against an fp32 reference that halves the error at the connector output (0.53% -> 0.33%
-RMSE/std over 28 layers) for ~2 ms.
+runs it redundantly: no collectives, and the output is replicated, ready for any DiT layout. Precision follows the
+other tt_dit text encoders: ttnn SDPA, the default linears and a bf16 residual stream. The attention logits are large
+here (|logit| ~ 7400, no qk-norm), so this path is the first to check if image quality drops.
 """
 
 from __future__ import annotations
@@ -35,7 +33,7 @@ import ttnn
 from ...layers.linear import Linear
 from ...layers.module import Module, ModuleList
 from ...layers.normalization import RMSNorm
-from ...models.transformers.ming_image.ops import dense_attention_fp32
+from .ops import _hifi4_config as _hifi4
 from .ops import rope_tables_to_device
 
 
@@ -89,34 +87,32 @@ def connector_rope_cos_sin(seq_len: int, head_dim: int, theta: float) -> tuple[t
 
 
 class _RmsNorm(RMSNorm):
-    """RMSNorm (no bias) that accepts a bf16 or fp32 input and returns bf16."""
+    """RMSNorm (no bias) at HiFi4, as in the other text encoders."""
 
     def __init__(self, dim: int, *, eps: float, mesh_device: ttnn.MeshDevice) -> None:
         super().__init__(dim, norm_eps=eps, bias=False, mesh_device=mesh_device)
-        self._ckc = ttnn.init_device_compute_kernel_config(
-            mesh_device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True
-        )
+        self._ckc = _hifi4(mesh_device)
 
     def forward(self, x: ttnn.Tensor) -> ttnn.Tensor:
-        out = ttnn.rms_norm(x, epsilon=self.norm_eps, weight=self.weight.data, compute_kernel_config=self._ckc)
-        return out if out.dtype == ttnn.bfloat16 else ttnn.typecast(out, ttnn.bfloat16)
+        return super().forward(x, compute_kernel_config=self._ckc)
 
 
 class ConnectorAttention(Module):
-    def __init__(self, config: MingConnectorConfig, *, mesh_device: ttnn.MeshDevice, ckc) -> None:
+    def __init__(self, config: MingConnectorConfig, *, mesh_device: ttnn.MeshDevice) -> None:
         super().__init__()
         self._heads = config.num_heads
         self._kv_heads = config.num_kv_heads
         qkv_size = (config.num_heads + 2 * config.num_kv_heads) * config.head_dim
-        self.qkv_proj = Linear(
-            config.hidden_size, qkv_size, bias=True, mesh_device=mesh_device, compute_kernel_config=ckc
-        )
+        self.qkv_proj = Linear(config.hidden_size, qkv_size, bias=True, mesh_device=mesh_device)
         self.o_proj = Linear(
-            config.num_heads * config.head_dim,
-            config.hidden_size,
-            bias=False,
-            mesh_device=mesh_device,
-            compute_kernel_config=ckc,
+            config.num_heads * config.head_dim, config.hidden_size, bias=False, mesh_device=mesh_device
+        )
+        self._sdpa_compute_kernel_config = _hifi4(mesh_device)
+        self._sdpa_program_config = ttnn.SDPAProgramConfig(
+            compute_with_storage_grid_size=mesh_device.compute_with_storage_grid_size(),
+            q_chunk_size=128,
+            k_chunk_size=128,
+            exp_approx_mode=False,
         )
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
@@ -138,36 +134,43 @@ class ConnectorAttention(Module):
         ttnn.deallocate(qkv)
         q = ttnn.experimental.rotary_embedding_hf(q, cos, sin, is_decode_mode=False)
         k = ttnn.experimental.rotary_embedding_hf(k, cos, sin, is_decode_mode=False)
-        out = dense_attention_fp32(q, k, v)  # bidirectional: no mask
+        out = ttnn.transformer.scaled_dot_product_attention(
+            q,
+            k,
+            v,
+            is_causal=False,  # bidirectional: no mask
+            program_config=self._sdpa_program_config,
+            compute_kernel_config=self._sdpa_compute_kernel_config,
+        )
         out = ttnn.transformer.concatenate_heads(out)  # [1, S, 12 * 128]
-        return self.o_proj.forward(out, dtype=ttnn.float32)
+        return self.o_proj.forward(out)
 
 
 class ConnectorMlp(Module):
-    def __init__(self, config: MingConnectorConfig, *, mesh_device: ttnn.MeshDevice, ckc) -> None:
+    def __init__(self, config: MingConnectorConfig, *, mesh_device: ttnn.MeshDevice) -> None:
         super().__init__()
         d, f = config.hidden_size, config.intermediate_size
-        self.gate_proj = Linear(d, f, bias=False, mesh_device=mesh_device, compute_kernel_config=ckc)
-        self.up_proj = Linear(d, f, bias=False, mesh_device=mesh_device, compute_kernel_config=ckc)
-        self.down_proj = Linear(f, d, bias=False, mesh_device=mesh_device, compute_kernel_config=ckc)
+        self.gate_proj = Linear(d, f, bias=False, mesh_device=mesh_device)
+        self.up_proj = Linear(d, f, bias=False, mesh_device=mesh_device)
+        self.down_proj = Linear(f, d, bias=False, mesh_device=mesh_device)
 
     def forward(self, x: ttnn.Tensor) -> ttnn.Tensor:
         h = ttnn.multiply(ttnn.silu(self.gate_proj.forward(x)), self.up_proj.forward(x))
-        return self.down_proj.forward(h, dtype=ttnn.float32)
+        return self.down_proj.forward(h)
 
 
 class ConnectorLayer(Module):
     """Qwen2DecoderLayer with bidirectional attention."""
 
-    def __init__(self, config: MingConnectorConfig, *, mesh_device: ttnn.MeshDevice, ckc) -> None:
+    def __init__(self, config: MingConnectorConfig, *, mesh_device: ttnn.MeshDevice) -> None:
         super().__init__()
         self.input_layernorm = _RmsNorm(config.hidden_size, eps=config.norm_eps, mesh_device=mesh_device)
-        self.self_attn = ConnectorAttention(config, mesh_device=mesh_device, ckc=ckc)
+        self.self_attn = ConnectorAttention(config, mesh_device=mesh_device)
         self.post_attention_layernorm = _RmsNorm(config.hidden_size, eps=config.norm_eps, mesh_device=mesh_device)
-        self.mlp = ConnectorMlp(config, mesh_device=mesh_device, ckc=ckc)
+        self.mlp = ConnectorMlp(config, mesh_device=mesh_device)
 
     def forward(self, x: ttnn.Tensor, *, cos: ttnn.Tensor, sin: ttnn.Tensor) -> ttnn.Tensor:
-        """x [1, S, hidden] fp32."""
+        """x [1, S, hidden]."""
         h = self.self_attn.forward(self.input_layernorm.forward(x), cos=cos, sin=sin)
         x = ttnn.add(x, h)
         ttnn.deallocate(h)
@@ -187,23 +190,10 @@ class MingConnector(Module):
         super().__init__()
         self.config = config
         self._device = mesh_device
-        ckc = ttnn.init_device_compute_kernel_config(
-            mesh_device.arch(),
-            math_fidelity=ttnn.MathFidelity.HiFi4,
-            math_approx_mode=False,
-            fp32_dest_acc_en=True,
-            packer_l1_acc=True,
-        )
-        self.proj_in = Linear(
-            config.llm_hidden_size, config.hidden_size, bias=True, mesh_device=mesh_device, compute_kernel_config=ckc
-        )
-        self.layers = ModuleList(
-            ConnectorLayer(config, mesh_device=mesh_device, ckc=ckc) for _ in range(config.num_layers)
-        )
+        self.proj_in = Linear(config.llm_hidden_size, config.hidden_size, bias=True, mesh_device=mesh_device)
+        self.layers = ModuleList(ConnectorLayer(config, mesh_device=mesh_device) for _ in range(config.num_layers))
         self.norm = _RmsNorm(config.hidden_size, eps=config.norm_eps, mesh_device=mesh_device)
-        self.proj_out = Linear(
-            config.hidden_size, config.out_size, bias=True, mesh_device=mesh_device, compute_kernel_config=ckc
-        )
+        self.proj_out = Linear(config.hidden_size, config.out_size, bias=True, mesh_device=mesh_device)
         self._rope_cache: dict[int, tuple[ttnn.Tensor, ttnn.Tensor]] = {}
 
     def _rope(self, seq_len: int) -> tuple[ttnn.Tensor, ttnn.Tensor]:
@@ -218,7 +208,7 @@ class MingConnector(Module):
         _, seq_len, _ = query_states.shape
         cos, sin = self._rope(seq_len)
         proj_in_out = self.proj_in.forward(query_states)
-        x = ttnn.typecast(proj_in_out, ttnn.float32)
+        x = proj_in_out
         for layer in self.layers:
             x = layer.forward(x, cos=cos, sin=sin)
         connector_out = self.norm.forward(x)  # hidden_states[-1] = final norm output
@@ -228,10 +218,9 @@ class MingConnector(Module):
         return out
 
     def forward_layer(self, index: int, x: ttnn.Tensor) -> ttnn.Tensor:
-        """One decoder layer on x [1, S, hidden] bf16 (for tests); returns bf16."""
+        """One decoder layer on x [1, S, hidden] (for tests)."""
         cos, sin = self._rope(x.shape[1])
-        out = self.layers[index].forward(ttnn.typecast(x, ttnn.float32), cos=cos, sin=sin)
-        return ttnn.typecast(out, ttnn.bfloat16)
+        return self.layers[index].forward(x, cos=cos, sin=sin)
 
 
 def load_connector_state_dict(weights_dir: str | Path) -> dict[str, torch.Tensor]:

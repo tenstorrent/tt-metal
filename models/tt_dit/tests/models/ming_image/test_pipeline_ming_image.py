@@ -8,8 +8,6 @@
 - test_ming_image_pipeline: the host token ids and schedule match the reference processor and scheduler; each image
   clears its CLIP floor (the CPU reference's own score minus 3) and is not flat. The PSNR against the CPU reference
   image is reported (12 bf16 steps amplify small differences, so it is not expected to be high).
-- test_ming_image_pipeline_low_precision: the same images with the DiT at `precision="low"`, each within 1 CLIP point
-  of the lossless image and above the floor.
 
 Images go to MING_OUT. Reference (optional): MING_REFERENCE/{cpu, cpu-pipeline2048}.
 """
@@ -39,7 +37,6 @@ from models.tt_dit.tests.models.ming_image.common import (
 
 MING_OUT = Path(os.environ.get("MING_OUT", "ming_image_out"))
 KWARGS = dict(width=2048, height=2048, num_inference_steps=12, guidance_scale=1.0, seed=0)
-LOW_PRECISION_MAX_CLIP_DROP = 1.0
 
 MESH_PARAMS = pytest.mark.parametrize(
     ("mesh_device", "device_params"), [(MESH_SHAPE, DEVICE_PARAMS)], indirect=True, ids=["4x8sp4tp8"]
@@ -90,23 +87,5 @@ def test_ming_image_pipeline(mesh_device: ttnn.MeshDevice) -> None:
             ok = torch.equal(pipe.tokenize(prompt), torch.load(ref / f"p{i}_text_input_ids.pt")[0].long())
             checks.expect(f"p{i} token ids vs reference", ok)
 
-    _generate(pipe, CLIPEncoder(), checks, "lossless")
-    checks.finish()
-
-
-@MESH_PARAMS
-def test_ming_image_pipeline_low_precision(mesh_device: ttnn.MeshDevice) -> None:
-    from models.tt_dit.tests.dataset_eval.clip_encoder import CLIPEncoder
-
-    MING_OUT.mkdir(parents=True, exist_ok=True)
-    checks = Checks("pipeline_low_precision")
-    clip = CLIPEncoder()
-    pipe = MingImagePipeline(mesh_device=mesh_device, weights_dir=weights_dir())
-    lossless = _generate(pipe, clip, checks, "lossless")
-    pipe.set_precision("low")
-    low = _generate(pipe, clip, checks, "low")
-    for i, (a, b) in enumerate(zip(lossless, low)):
-        checks.expect(
-            f"p{i} low vs lossless CLIP", b >= a - LOW_PRECISION_MAX_CLIP_DROP, f"{b:.2f} vs {a:.2f} ({b - a:+.2f})"
-        )
+    _generate(pipe, CLIPEncoder(), checks, "image")
     checks.finish()

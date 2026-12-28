@@ -39,10 +39,6 @@ from models.tt_dit.utils import tensor as tensor_utils
 
 LAYERS = (0, 13, 27)
 PROMPTS = (0, 1)
-# Layer 0's update is dominated by attention logits of |x| ~ 7400, where the fp32 composite attention is ~1.8 % off;
-# the bf16 reference is 4.8 % off fp32 there, so layer 0 is gated against fp32 with these bars.
-LAYER0_BARS = dict(pcc=0.9998, rrmse=0.02)
-
 MESH_PARAMS = pytest.mark.parametrize(
     ("mesh_device", "device_params"), [(MESH_SHAPE, DEVICE_PARAMS)], indirect=True, ids=["4x8"]
 )
@@ -129,12 +125,8 @@ def test_connector_layers(mesh_device) -> None:
             ref32 = cpu.layers(x.float(), torch.float32, index, index + 1)[-1]
             out = tensor_utils.to_torch(model.forward_layer(i, _to_device(x, mesh_device))).float()
             tag = f"p{p} layer {index}"
-            if index == 0:
-                checks(f"{tag} vs fp32", ref32, out, **LAYER0_BARS)
-                checks(f"{tag} vs bf16", ref16, out, gate=False)
-            else:
-                checks(f"{tag} vs fp32", ref32, out)
-                checks(f"{tag} vs bf16", ref16, out)
+            checks(f"{tag} vs fp32", ref32, out)
+            checks(f"{tag} vs bf16", ref16, out)
             # the layer's update alone, which a residual-dominated metric would hide
             checks(f"{tag} update vs fp32", ref32 - x.float(), out - x.float(), gate=False)
     checks.finish()

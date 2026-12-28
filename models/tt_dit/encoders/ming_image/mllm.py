@@ -19,9 +19,10 @@ than they save); the 256 routed experts of each MoE layer are sharded 8 per devi
 one all-reduce per MoE layer. The routing stays on the device, so a prefill has no host round trip and no shape that
 depends on the routing or on the prompt length within a tile bucket.
 
-Precision follows the reference: bf16 weights and activations, fp32 router (`ops.MingMoeGate`), HiFi4 matmuls
-with fp32 accumulation. Partial rotary (first 64 of 128 head dims) is applied as full-width rotate_half under a
-head-dim permutation folded into the q/k projection and q/k-norm weights (`ops.partial_rope_head_permutation`).
+Attention, norms and linears run at the precision of the other tt_dit text encoders; only the MoE (`ops.MingMoeGate`,
+`ops.MingSparseExperts`) keeps fp32, because in bf16 the router picks other experts. Partial rotary (first 64 of 128
+head dims) is applied as full-width rotate_half under a head-dim permutation folded into the q/k projection and
+q/k-norm weights (`ops.partial_rope_head_permutation`).
 """
 
 from __future__ import annotations
@@ -183,7 +184,6 @@ class MingMllmAttention(Module):
             qkv_out,
             bias=False,
             mesh_device=mesh_device,
-            compute_kernel_config=self.compute_kernel_config,
         )
         self.q_norm = RMSNorm(cfg.head_dim, norm_eps=cfg.rms_norm_eps, bias=False, mesh_device=mesh_device)
         self.k_norm = RMSNorm(cfg.head_dim, norm_eps=cfg.rms_norm_eps, bias=False, mesh_device=mesh_device)
@@ -192,7 +192,6 @@ class MingMllmAttention(Module):
             cfg.hidden_size,
             bias=False,
             mesh_device=mesh_device,
-            compute_kernel_config=self.compute_kernel_config,
         )
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
@@ -250,11 +249,10 @@ class MingMllmDenseMlp(Module):
 
     def __init__(self, cfg: MingMllmConfig, *, mesh_device: ttnn.MeshDevice) -> None:
         super().__init__()
-        ckc = _hifi4(mesh_device)
         h, i = cfg.hidden_size, cfg.intermediate_size
-        self.gate_proj = Linear(h, i, bias=False, mesh_device=mesh_device, compute_kernel_config=ckc)
-        self.up_proj = Linear(h, i, bias=False, mesh_device=mesh_device, compute_kernel_config=ckc)
-        self.down_proj = Linear(i, h, bias=False, mesh_device=mesh_device, compute_kernel_config=ckc)
+        self.gate_proj = Linear(h, i, bias=False, mesh_device=mesh_device)
+        self.up_proj = Linear(h, i, bias=False, mesh_device=mesh_device)
+        self.down_proj = Linear(i, h, bias=False, mesh_device=mesh_device)
 
     def forward(self, x: ttnn.Tensor) -> ttnn.Tensor:
         return self.down_proj.forward(ttnn.mul(ttnn.silu(self.gate_proj.forward(x)), self.up_proj.forward(x)))
@@ -338,9 +336,7 @@ class MingDirectVlmProjection(Module):
         super().__init__()
         self.compute_kernel_config = _hifi4(mesh_device)
         self.norm = RMSNorm(in_dim, norm_eps=eps, bias=False, mesh_device=mesh_device)
-        self.linear = Linear(
-            in_dim, out_dim, bias=True, mesh_device=mesh_device, compute_kernel_config=self.compute_kernel_config
-        )
+        self.linear = Linear(in_dim, out_dim, bias=True, mesh_device=mesh_device)
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         # nn.Sequential(RMSNorm, Linear) keys; the reference casts the fp32 checkpoint to bf16
