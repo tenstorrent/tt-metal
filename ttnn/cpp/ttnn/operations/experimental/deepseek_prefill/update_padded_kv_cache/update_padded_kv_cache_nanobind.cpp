@@ -93,6 +93,9 @@ void bind_update_padded_kv_cache(nb::module_& mod) {
                 input_rows (int, optional, tensor form): rows in the window (multiple of 32).
                 sub_core_grids (ttnn.CoreRangeSet, optional): the cores the program may run on, e.g. one sub-device's
                     (default: every worker core).
+                key_limit (float, optional): write index keys: ``input`` is TILE bfloat16 and ``cache`` TILE bfloat4_b
+                    of the same width. Each value is clamped to +-key_limit and rounded to the nearest bfloat4_b
+                    value (ties to even) inside the write, where a typecast truncates.
 
             Returns:
                 ttnn.Tensor: handle to `cache` with the new slab written in place.
@@ -110,7 +113,8 @@ void bind_update_padded_kv_cache(nb::module_& mod) {
                 std::optional<uint32_t>,
                 std::optional<uint32_t>,
                 const std::optional<Tensor>&,
-                const std::optional<tt::tt_metal::CoreRangeSet>&>(&update_padded_kv_cache),
+                const std::optional<tt::tt_metal::CoreRangeSet>&,
+                std::optional<float>>(&update_padded_kv_cache),
             nb::arg("cache").noconvert(),
             nb::arg("input").noconvert(),
             nb::arg("slot_idx"),
@@ -121,7 +125,8 @@ void bind_update_padded_kv_cache(nb::module_& mod) {
             nb::arg("valid_global") = nb::none(),
             nb::arg("tp_axis") = nb::none(),
             nb::arg("rope").noconvert() = nb::none(),
-            nb::arg("sub_core_grids") = nb::none()),
+            nb::arg("sub_core_grids") = nb::none(),
+            nb::arg("key_limit") = nb::none()),
         // Per-element-tensor form (traceable).
         ttnn::overload_t(
             nb::overload_cast<
@@ -137,7 +142,8 @@ void bind_update_padded_kv_cache(nb::module_& mod) {
                 const std::optional<Tensor>&,
                 uint32_t,
                 std::optional<uint32_t>,
-                const std::optional<tt::tt_metal::CoreRangeSet>&>(&update_padded_kv_cache),
+                const std::optional<tt::tt_metal::CoreRangeSet>&,
+                std::optional<float>>(&update_padded_kv_cache),
             nb::arg("cache").noconvert(),
             nb::arg("input").noconvert(),
             nb::arg("slot_idx").noconvert(),
@@ -150,7 +156,8 @@ void bind_update_padded_kv_cache(nb::module_& mod) {
             nb::arg("rope").noconvert() = nb::none(),
             nb::arg("input_row_offset") = 0,
             nb::arg("input_rows") = nb::none(),
-            nb::arg("sub_core_grids") = nb::none()));
+            nb::arg("sub_core_grids") = nb::none(),
+            nb::arg("key_limit") = nb::none()));
 }
 
 void bind_read_padded_kv_cache(nb::module_& mod) {

@@ -136,12 +136,32 @@ Set only what is specific to the deployment:
 For BFP4 keys, set `PREFILL_INDEXER_CACHE_DTYPE: "bfloat4_b"` in the rank
 binding's `global_env` and configure the same indexer key format on decode.
 The default is `bfloat8_b`. This setting is independent of the main KV cache.
+Plain BFP4 keys choose noticeably different tokens than BFP8 ones; fold them
+(next section) to keep the accuracy.
 
 Both live publication (`PREFILL_ENABLE_MIGRATION=1`) and file export
 (`PREFILL_MIGRATION_EXPORT_TO_FILE=1`, takes precedence) describe the native
 key bytes in table config 1. Each 32-token chunk of 128-wide keys occupies
 2,304 bytes for BFP4 or 4,352 bytes for BFP8. Migration copies those bytes
 without conversion. Regenerate the table when changing formats.
+
+### GLM-5.3 folded BFP4 index keys
+
+Set both in the rank binding's `global_env`, and give decode the same key
+format and the same folds file:
+
+- `PREFILL_INDEXER_CACHE_DTYPE: "bfloat4_b"`
+- `PREFILL_KV_FOLDS`: path of the safetensors file of per-layer weight folds
+  (`models/demos/deepseek_v3_d_p/utils/kv_folds.py`). The runner refuses it for
+  another model or key format, and a file that lacks the fold of a layer whose
+  index keys the run writes, the MTP layer included when MTP is on. It logs the
+  file's SHA-256 and stops when the ranks' differ; the paths may.
+  A producer started on its own needs the same value, or it checks folded keys
+  as unfolded ones.
+
+Folded keys are clamped to ±7 and rounded to the nearest BFP4 value in the cache
+write, which stores the 1 in their last value exactly. The weight cache keeps
+folded weights under names derived from the folds, beside the unfolded ones.
 
 ### Missing weight-cache pieces
 

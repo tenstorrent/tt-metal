@@ -3,11 +3,13 @@
 
 // The matmul block helper of the llk_helper_library kernel_lib (matmul_block_helpers.hpp / .inl and the two headers
 // it needs: buffer_compat, matmul_block_constraints), trimmed to what indexer_fused uses until it reaches main: no
-// fused activation, no hooks, and only the modes the op sets (LastBlockTarget Out / Interm, InputPolicy
-// WaitAndPopPerKBlock / WaitAndRetainOnLastBlock, InitMode Short). Namespace indexer_fused_ckl, which also sees main's
-// compute_kernel_lib.
+// fused activation, only the PostCompute hook, and only the modes the op sets (LastBlockTarget Out / Interm,
+// InputPolicy WaitAndPopPerKBlock / WaitAndRetainOnLastBlock, InitMode Short). Namespace indexer_fused_ckl, which also
+// sees main's compute_kernel_lib.
 
 #pragma once
+
+#include <type_traits>
 
 #include "api/dataflow/circular_buffer.h"
 #include "api/dataflow/dataflow_buffer.h"
@@ -207,6 +209,11 @@ struct MatmulBlockShape {
     }
 };
 
+// The default PostCompute: the sums are packed as they are.
+struct NoPostCompute {
+    ALWI void operator()(uint32_t) const {}
+};
+
 /**
  * matmul_block: sub-blocked tiled matmul C = A × B with K-blocking. One helper for all
  * matmul callers; behavior is selected by the template parameters below.
@@ -265,6 +272,9 @@ struct MatmulBlockShape {
  *                            skips its own reserve/push/drain. Pairs with TileRowMajor +
  *                            packer_l1_acc + Interm.
  *   reconfig           which data-format reconfigs to issue — see DataFormatReconfig.
+ *   PostCompute        functor called with the subblock's tile count on the finished sums in DEST,
+ *                      before the last K-block's pack. The helper re-inits the matmul after it: SFPU
+ *                      code may record over the replay slots the matmul runs from.
  *
  * ── Runtime parameters ───────────────────────────────────────────────────────
  *
@@ -311,6 +321,7 @@ template <
     InputPolicy in1_policy = InputPolicy::WaitAndPopPerKBlock,
     bool caller_owns_pack_target = false,
     matmul_config::DataFormatReconfig reconfig = matmul_config::DataFormatReconfig::INPUT_AND_OUTPUT,
+    typename PostCompute = NoPostCompute,
     typename Buf = ::CircularBuffer>
 ALWI void matmul_block(
     Buf& in0_buf,
@@ -388,6 +399,7 @@ template <
     InputPolicy in1_policy,
     bool caller_owns_pack_target,
     matmul_config::DataFormatReconfig reconfig,
+    typename PostCompute,
     typename Buf>
 ALWI void matmul_block(
     Buf& in0_buf,
@@ -598,7 +610,17 @@ ALWI void matmul_block(
                     }
 
                     if (last_out) {
+                        PostCompute{}(out_num_tiles);
                         tile_regs_commit();
+                        if constexpr (!std::is_same_v<PostCompute, NoPostCompute>) {
+                            ckernel::matmul_block_init(
+                                in0_cb_id,
+                                in1_cb_id,
+                                transpose,
+                                shape.out_subblock_w,
+                                shape.out_subblock_h,
+                                shape.in0_block_k);
+                        }
                         if constexpr (tile_order == OutputCBLayout::SubblockMajor && !caller_owns_pack_target) {
                             pack_target_buf.reserve_back(out_num_tiles);
                         }

@@ -4,6 +4,7 @@
 #include "indexer_fused.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -276,7 +277,9 @@ Resolved resolve(
     const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config,
     std::optional<int32_t> row_blocks,
     const tt::tt_metal::GlobalSemaphore& ready_semaphore,
-    const std::optional<Tensor>& projected_q) {
+    const std::optional<Tensor>& projected_q,
+    const std::optional<Tensor>& query_rotation,
+    std::optional<float> key_limit) {
     if ((sp_axis != 0 && sp_axis != 1) || tp_axis != 1 - sp_axis) {
         value_error(
             fmt::format("indexer_fused: tp_axis must be 1 - sp_axis, got sp_axis={}, tp_axis={}", sp_axis, tp_axis));
@@ -286,6 +289,17 @@ Resolved resolve(
     }
     if (!projected_q && rope_tensors.has_value() != rotation.has_value()) {
         value_error("indexer_fused: rope_tensors and rotation must be given together");
+    }
+    if (query_rotation && !rope_tensors) {
+        value_error("indexer_fused: query_rotation requires rope_tensors");
+    }
+    if (key_limit) {
+        if (!std::isfinite(*key_limit) || *key_limit <= 0.0f) {
+            value_error(fmt::format("indexer_fused: key_limit must be positive and finite, got {}", *key_limit));
+        }
+        if (!rope_tensors || index_kv_cache.dtype() != DataType::BFLOAT4_B) {
+            value_error("indexer_fused: key_limit requires rope_tensors and a bfloat4_b index_kv_cache");
+        }
     }
     const bool rope = rope_tensors.has_value();
 
@@ -414,6 +428,9 @@ Resolved resolve(
     }
     if (rotation) {
         expect.push_back({"rotation", &*rotation, {D, D}});
+        if (query_rotation) {
+            expect.push_back({"query_rotation", &*query_rotation, {D, D}});
+        }
         for (size_t i = 3; i < expect.size(); ++i) {
             const Tensor& t = *expect[i].tensor;
             if (t.dtype() != DataType::BFLOAT16 || t.layout() != Layout::TILE || !dram_interleaved(t)) {
@@ -524,6 +541,7 @@ Resolved resolve(
         .sp_axis = static_cast<uint32_t>(sp_axis),
         .tp_axis = static_cast<uint32_t>(tp_axis),
         .epsilon = epsilon,
+        .key_limit = key_limit,
         .rope = rope,
         .ssmax = projected_q.has_value(),
         .ring = ring,
@@ -576,7 +594,9 @@ std::tuple<Tensor, Tensor> indexer_fused(
     const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config,
     const std::optional<std::vector<std::optional<Tensor>>>& output_tensors,
     std::optional<int32_t> row_blocks,
-    const std::optional<Tensor>& projected_q) {
+    const std::optional<Tensor>& projected_q,
+    const std::optional<Tensor>& query_rotation,
+    std::optional<float> key_limit) {
     const Resolved r = resolve(
         hidden_states,
         qr,
@@ -600,7 +620,9 @@ std::tuple<Tensor, Tensor> indexer_fused(
         compute_kernel_config,
         row_blocks,
         ready_semaphore,
-        projected_q);
+        projected_q,
+        query_rotation,
+        key_limit);
     std::optional<Tensor> q_output;
     std::optional<Tensor> weights_output;
     if (output_tensors.has_value()) {
@@ -645,6 +667,7 @@ std::tuple<Tensor, Tensor> indexer_fused(
         .sin_matrix = r.sin,
         .trans_matrix = r.trans,
         .rotation = rotation,
+        .query_rotation = query_rotation,
         .projected_q = projected_q,
         .q_output = q_output,
         .weights_output = weights_output,

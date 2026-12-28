@@ -14,7 +14,8 @@
 //   combine(k)      FIN rows, one DEST window per row: the fp32 partial (unpack-to-dest), each arrival added in DEST
 //                   as I @ arrival as soon as it lands (fewer hops first), the key LayerNorm in place (SFPU, then
 //                   * gamma + beta on the FPU) -> cb_k_cache; rope_hadamard: -> cb_k_norm (fp32), RoPE at the
-//                   rows' positions + rotation (indexer_fused_rope.hpp) -> cb_k_cache
+//                   rows' positions + rotation (indexer_fused_rope.hpp) -> cb_k_cache, with key_limit clamped and
+//                   rounded to BFP4 in DEST first
 //   combine(w)      RELAY rows FWD then BWD; FIN rows -> cb_weights_out (bf16)
 //   then, before the next block, cb_kw_send is padded to its end, so every block's entries start at its base (where
 //   the ports read them).
@@ -22,6 +23,7 @@
 // packer's fp32 L1 accumulation (k relays) or by an fp32 DEST-accumulating identity matmul (k FIN), so no cross-device
 // sum passes through a SrcA/SrcB register.
 #include <cstdint>
+#include <type_traits>
 
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/debug/kernel_profiler.hpp"
@@ -88,6 +90,7 @@ constexpr uint32_t cb_rope_in = get_compile_time_arg_val(ct::CB_ROPE_IN);
 constexpr uint32_t cb_k_norm = get_compile_time_arg_val(ct::CB_K_NORM);
 constexpr uint32_t cb_relay_acc = get_compile_time_arg_val(ct::CB_RELAY_ACC);
 constexpr uint32_t row_blocks = get_compile_time_arg_val(ct::ROW_BLOCKS);
+constexpr uint32_t key_limit_bits = get_compile_time_arg_val(ct::KEY_LIMIT_BITS);
 constexpr uint32_t num_k_blocks = Kt_a / kb_a;
 constexpr uint32_t Rp = rows_per_block(R, row_blocks);
 using ckl::Dst;
@@ -424,7 +427,9 @@ void kernel_main() {
                     cb_wait_front(cb_k_norm, n_fin * kTileRowTiles);
                     cb_wait_front(cb_rope_cs, n_fin * kRopeCsTiles);
                     // cb_rope_cs holds the rows' cos, then their sin.
-                    rope_rotate_block<cb_k_norm, cb_rope_cs, cb_rope_in, cb_rot_ext, cb_k_cache>(
+                    using EncodeKeys = std::
+                        conditional_t<key_limit_bits != 0, rope_detail::LimitKeys<key_limit_bits>, ckl::NoPostCompute>;
+                    rope_rotate_block<cb_k_norm, cb_rope_cs, cb_rope_in, cb_rot_ext, cb_k_cache, EncodeKeys>(
                         knorm, cs, rin, ext, kcache, n_fin, 1, 0, kTileRowTiles, 0, kRopeRotTiles * n_fin);
                     cb_pop_front(cb_k_norm, n_fin * kTileRowTiles);
                     cb_pop_front(cb_rope_cs, n_fin * kRopeCsTiles);

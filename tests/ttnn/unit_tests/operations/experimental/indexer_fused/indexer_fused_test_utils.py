@@ -274,6 +274,7 @@ def pytorch_indexer_fused(
     epsilon,
     rope=None,
     rotation=None,
+    query_rotation=None,
     projected_q=None,
 ):
     """Reference of one chunk.
@@ -301,6 +302,7 @@ def pytorch_indexer_fused(
     gamma, beta = k_norm_weight.float(), k_norm_bias.float()
     wq = wq_b.float()
     rot = None if rotation is None else rotation.float()
+    query_rot = rot if query_rotation is None else query_rotation.float()
     q_out = torch.empty((R, C, 1, H, r, D), dtype=torch.float32)
     w_out = torch.empty((R, C, 1, 1, r, H), dtype=torch.float32)
     keys = {}
@@ -324,7 +326,7 @@ def pytorch_indexer_fused(
             if rope is not None:
                 q = apply_rope(q, positions[s][rows], *rope)
             if rot is not None and (rope is not None or projected_q is None):
-                q = q @ rot
+                q = q @ query_rot
             q_out[d][0] = q
     return q_out, w_out, keys
 
@@ -443,11 +445,11 @@ def index_cache_memory_config(mesh_device):
     return ttnn.MemoryConfig(buffer_type=ttnn.BufferType.DRAM, nd_shard_spec=spec)
 
 
-def create_index_cache(stacked, mesh_device):
-    """A TP-deduplicated index cache holding `stacked` (R, C, NUM_USERS*NUM_LAYERS, 1, rows, D), bfloat8_b TILE,
+def create_index_cache(stacked, mesh_device, dtype=ttnn.bfloat8_b):
+    """A TP-deduplicated index cache holding `stacked` (R, C, NUM_USERS*NUM_LAYERS, 1, rows, D), block-float TILE,
     placed and labelled as init_kvpe_cache(tp_axis=...) does: dim 2 sharded across both mesh axes."""
     cache = create_ttnn_input_tensor(
-        stacked, mesh_device, dtype=ttnn.bfloat8_b, memory_config=index_cache_memory_config(mesh_device)
+        stacked, mesh_device, dtype=dtype, memory_config=index_cache_memory_config(mesh_device)
     )
     dist = ttnn.MeshShape(*tuple(mesh_device.shape))
     coords = [ttnn.MeshCoordinate([c[i] for i in range(c.dims())]) for c in ttnn.MeshCoordinateRange(dist)]
@@ -491,7 +493,7 @@ def create_ready_semaphore(mesh_device, cores=None):
 def quantize_like_device(t, dtype):
     """The tensor as the device will hold it (block-float rounding), so the reference measures the op, not the input
     format."""
-    if dtype == ttnn.bfloat8_b:
+    if dtype in (ttnn.bfloat8_b, ttnn.bfloat4_b):
         flat = t.reshape(-1, t.shape[-1])
         return (
             ttnn.to_torch(ttnn.from_torch(flat, dtype=dtype, layout=ttnn.TILE_LAYOUT))
@@ -648,13 +650,13 @@ def check_outputs(output, q_expected, w_expected, *, shapes, mesh_shape, fp32_de
         worst.raise_if_failed()
 
 
-def check_cache(after, before, writes, *, slot, layer, fp32_dest_acc_en, extras, chunk):
+def check_cache(after, before, writes, *, slot, layer, fp32_dest_acc_en, extras, chunk, exact=False):
     """Validate one chunk's cache write on every device.
 
     after / before: {(r, c): (NUM_USERS*NUM_LAYERS, 1, rows, D)} read back after and before the call. Rows the chunk
-    writes (writes[(r, c)], cache batch slot * NUM_LAYERS + layer) are graded against the reference keys; every other
-    element on the device — other slots and layers, positions before kv_actual_global, the pad tail past
-    ceil32(valid_global) — must be bit-identical to what it held before the call."""
+    writes (writes[(r, c)], cache batch slot * NUM_LAYERS + layer) are graded against the reference keys, to which they
+    must be equal if `exact`; every other element on the device — other slots and layers, positions before
+    kv_actual_global, the pad tail past ceil32(valid_global) — must be bit-identical to what it held before the call."""
     b = slot * NUM_LAYERS + layer
     worst = _Worst(_tolerance_for(ttnn.bfloat8_b, fp32_dest_acc_en), extras)
     for dev, cur in after.items():
@@ -670,7 +672,14 @@ def check_cache(after, before, writes, *, slot, layer, fp32_dest_acc_en, extras,
                 f"chunk={chunk} stray_write: {n} cache rows outside the written window changed on "
                 f"device {dev}, first at (slot*layers+layer, 0, row) = {first}"
             )
-        if rows.numel():
+        if exact:
+            wrong = (cur[b, 0, rows] != vals).nonzero()
+            if wrong.numel():
+                raise _contract_bug(
+                    f"chunk={chunk} output=cache device={dev}: {len(wrong)} of {vals.numel()} values differ, first at "
+                    f"(written row, column) = {tuple(wrong[0].tolist())}"
+                )
+        elif rows.numel():
             worst.add(cur[b, 0, rows].float(), vals, f"chunk={chunk} output=cache worst_device={dev}")
     worst.raise_if_failed()
 
@@ -723,6 +732,8 @@ class IndexerCase:
         self.seed = self.extras.get("seed", 0)
         self.slot = self.extras.get("slot", SLOT)
         self.layer = self.extras.get("layer", LAYER)
+        self.key_limit = self.extras.get("key_limit")
+        cache_dtype = self.extras.get("cache_dtype", ttnn.bfloat8_b)
         # NoPE (Kimi K3.1) normalizes keys with its rms_norm_eps; GLM-5.3 / DeepSeek-V3.2 with 1e-6.
         self.epsilon = self.extras.get("epsilon", 1e-5 if variant == "nope" else 1e-6)
 
@@ -745,11 +756,14 @@ class IndexerCase:
 
         self.rope = None
         self.rotation = None
+        self.query_rotation = None
         if variant == "rope_hadamard":
             self.rope = rope_tables(ROPE_CHUNKS * self.chunk_global)
             self.rotation = (
                 random_orthogonal(seed=self.seed + 600) if self.extras.get("rotation") == "orthogonal" else hadamard()
             )
+            if self.extras.get("query_rotation") == "orthogonal":
+                self.query_rotation = random_orthogonal(seed=self.seed + 601)
         elif variant == "nope_hadamard":
             self.rotation = hadamard()
         elif variant != "nope":
@@ -757,7 +771,7 @@ class IndexerCase:
 
         rows_local = CACHE_CHUNKS * self.chunk_global // (self.sp * self.G)
         cache_init = quantize_like_device(
-            _randn((R, C, NUM_USERS * NUM_LAYERS, 1, rows_local, D), self.seed + 500), ttnn.bfloat8_b
+            _randn((R, C, NUM_USERS * NUM_LAYERS, 1, rows_local, D), self.seed + 500), cache_dtype
         )
 
         self.ready_semaphore = create_ready_semaphore(mesh_device)
@@ -775,13 +789,16 @@ class IndexerCase:
             self.tt_k_norm_bias = create_ttnn_replicated(self.k_norm_bias, mesh_device, dtype=ttnn.bfloat16)
             self.tt_rope = None
             self.tt_rotation = None
+            self.tt_query_rotation = None
             if self.rope is not None:
-                self.tt_rope = create_rope_tables(*self.rope, mesh_device, sp_axis=sp_axis, chunk_local=S)
+                self._load_rope()
             if self.rotation is not None:
-                self.tt_rotation = create_ttnn_replicated(
-                    self.rotation.reshape(1, 1, D, D), mesh_device, dtype=ttnn.bfloat16
+                self._load_rotation()
+            if self.query_rotation is not None:
+                self.tt_query_rotation = create_ttnn_replicated(
+                    self.query_rotation.reshape(1, 1, D, D), mesh_device, dtype=ttnn.bfloat16
                 )
-            self.tt_cache = create_index_cache(cache_init, mesh_device)
+            self.tt_cache = create_index_cache(cache_init, mesh_device, cache_dtype)
             kv, valid = self.schedule[0]
             self.tt_slot = create_position(self.slot, mesh_device)
             self.tt_kv_actual = create_position(kv, mesh_device)
@@ -794,6 +811,12 @@ class IndexerCase:
             fp32_dest_acc_en=fp32_dest_acc_en,
         )
         self.num_links = num_links
+
+    def _load_rope(self):
+        self.tt_rope = create_rope_tables(*self.rope, self.mesh, sp_axis=self.sp_axis, chunk_local=self.S)
+
+    def _load_rotation(self):
+        self.tt_rotation = create_ttnn_replicated(self.rotation.reshape(1, 1, D, D), self.mesh, dtype=ttnn.bfloat16)
 
     def _hidden(self, chunk):
         R, C = self.mesh_shape
@@ -823,9 +846,9 @@ class IndexerCase:
             set_position(self.tt_valid, valid, self.mesh)
             self.chunk = chunk
 
-    def set_data(self, *, hidden=None, qr=None, weights_proj=None, wq_b=None):
+    def set_data(self, *, hidden=None, qr=None, weights_proj=None, wq_b=None, k_norm=None, rope=None, rotation=None):
         """Replace operands with hand-built data (test_regression.py's exact-integer probes). Stacked shapes as built
-        in __init__; wq_b logical (Q, H*D)."""
+        in __init__; wq_b logical (Q, H*D); k_norm the (weight, bias) and rope the (cos, sin) pair."""
         if hidden is not None:
             self.hidden = hidden.to(torch.bfloat16)
             ttnn.copy_host_to_device_tensor(
@@ -844,6 +867,16 @@ class IndexerCase:
         if wq_b is not None:
             self.wq_b = quantize_like_device(wq_b, self.weight_dtype)
             self.tt_wq_b = create_ttnn_replicated(self.wq_b, self.mesh, dtype=self.weight_dtype, layout=self.layout)
+        if k_norm is not None:
+            self.k_norm_weight, self.k_norm_bias = (t.to(torch.bfloat16) for t in k_norm)
+            self.tt_k_norm_weight = create_ttnn_replicated(self.k_norm_weight, self.mesh, dtype=ttnn.bfloat16)
+            self.tt_k_norm_bias = create_ttnn_replicated(self.k_norm_bias, self.mesh, dtype=ttnn.bfloat16)
+        if rope is not None:
+            self.rope = tuple(t.to(torch.bfloat16) for t in rope)
+            self._load_rope()
+        if rotation is not None:
+            self.rotation = rotation.to(torch.bfloat16)
+            self._load_rotation()
 
     def _weights(self):
         return (
@@ -866,6 +899,8 @@ class IndexerCase:
             epsilon=self.epsilon,
             rope_tensors=self.tt_rope,
             rotation=self.tt_rotation,
+            query_rotation=self.tt_query_rotation,
+            key_limit=self.key_limit,
             num_links=self.num_links,
             compute_kernel_config=self.compute_kernel_config,
         )
@@ -902,6 +937,7 @@ class IndexerCase:
             epsilon=self.epsilon,
             rope=self.rope,
             rotation=self.rotation,
+            query_rotation=self.query_rotation,
             projected_q=projected_q,
         )
         writes = cache_writes(keys, sp_axis=self.sp_axis, mesh_shape=self.mesh_shape, kv_actual=kv, valid_global=valid)

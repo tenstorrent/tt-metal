@@ -543,6 +543,11 @@ if [[ -v PREFILL_INDEXER_CACHE_DTYPE ]]; then
     { echo "PREFILL_INDEXER_CACHE_DTYPE must be bfloat4_b or bfloat8_b" >&2; exit 2; }
   RUNNER_OVERRIDES+=" export PREFILL_INDEXER_CACHE_DTYPE=${PREFILL_INDEXER_CACHE_DTYPE};"
 fi
+if [ -n "${PREFILL_KV_FOLDS:-}" ]; then
+  KV_FOLDS_ENV=" export PREFILL_KV_FOLDS=$(printf %q "${PREFILL_KV_FOLDS}");"
+  RUNNER_OVERRIDES+="${KV_FOLDS_ENV}"
+  PRODUCER_ENV+="${KV_FOLDS_ENV}"
+fi
 # Stage balancing: a stage split (PREFILL_PP_LAYER_COUNTS, one TRUNK count per stage, e.g. 8,10,10,10,10,10,10,10 for
 # GLM-5.3's 8 stages) and an eager run of a traced config (PREFILL_USE_TRACE=0). Every other setting stays the
 # config's; only the runner reads either knob (the producer takes the split from the runner's published layout).

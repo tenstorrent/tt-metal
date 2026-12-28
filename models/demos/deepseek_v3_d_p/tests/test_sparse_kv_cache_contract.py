@@ -5,8 +5,12 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from safetensors.torch import save_file
 
 import ttnn
+from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config, glm_5_3_hf_config
+from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_3 import GLM53Adapter
+from models.demos.deepseek_v3_d_p.tt.runners.adapters.mla import MLAPrefillAdapter
 from models.demos.deepseek_v3_d_p.utils import kv_cache_utils
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
     MlaKvCache,
@@ -16,6 +20,7 @@ from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
     reconstruct_scaled_fp8_kv_cache,
     unpack_scaled_fp8_kv_cache,
 )
+from models.demos.deepseek_v3_d_p.utils.kv_folds import INDEX_KEY_DIM, spreading_matrix
 
 
 def _tensor(shape, dtype, layout=ttnn.ROW_MAJOR_LAYOUT):
@@ -131,6 +136,74 @@ def test_scaled_fp8_sparse_kv_contract_owns_one_mixed_format_cache():
     assert cache.storage is packed
     assert cache.geometry.packed_row_bytes == 656
     assert cache.geometry.packed_row_bytes < 0.59 * cache.geometry.logical_width * 2
+
+
+@pytest.fixture
+def folded_config(monkeypatch, tmp_path):
+    """GLM-5.3's config as its runtime gets it, over a folds file with the given layers' entries."""
+    monkeypatch.setattr(MLAPrefillAdapter, "build_runtime", lambda self, *, hf_config, **_: hf_config)
+    path = tmp_path / "folds.safetensors"
+    keep = torch.ones(INDEX_KEY_DIM)
+    keep[-1] = 0
+    fold = {
+        "order": torch.arange(INDEX_KEY_DIM),
+        "offset": torch.zeros(INDEX_KEY_DIM),
+        "key_matrix": spreading_matrix().float(),
+        "query_map": keep.diag(),
+    }
+
+    def config(
+        layers,
+        *,
+        dropped=(),
+        changed={},
+        index_dtype=ttnn.bfloat4_b,
+        folds=path,
+        first=0,
+        count=GLM53Config.NUM_LAYERS,
+        last=True,
+        mtp=1,
+    ):
+        entries = {f"layers.{layer}.key_{name}": value for layer in layers for name, value in fold.items()} | changed
+        save_file({name: value.clone() for name, value in entries.items() if name not in dropped}, path)
+        params = SimpleNamespace(
+            indexer_cache_dtype=index_dtype,
+            kv_folds_path=folds,
+            first_layer_idx=first,
+            num_layers=count,
+            is_last_rank=last,
+            mtp_levels=mtp,
+        )
+        return GLM53Adapter().build_runtime(mesh_device=None, hf_config=glm_5_3_hf_config(), params=params)
+
+    return config
+
+
+GLM_INDEXERS = [layer for layer, kind in enumerate(GLM53Config.indexer_types()) if kind == "full"]
+GLM_MTP_LAYER = GLM53Config.NUM_LAYERS
+
+
+def test_glm_folds_only_bfp4_index_keys(folded_config, expect_error, tmp_path):
+    folds = [*GLM_INDEXERS, GLM_MTP_LAYER]
+    assert folded_config(folds).index_key_folds == tmp_path / "folds.safetensors"
+    assert not hasattr(folded_config(folds, folds=None), "index_key_folds")
+    for index_dtype in (ttnn.bfloat8_b, None):
+        with expect_error(ValueError, "folds only a bfloat4_b index cache"):
+            folded_config(folds, index_dtype=index_dtype)
+
+
+def test_glm_needs_a_fold_for_every_indexer_it_builds(folded_config, expect_error):
+    with expect_error(ValueError, rf"lacks the index key folds of layers \[{GLM_MTP_LAYER}\]"):
+        folded_config(GLM_INDEXERS)
+    folded_config(GLM_INDEXERS, mtp=0)
+    # Only the last rank builds the MTP layer.
+    folded_config([6, 10], first=3, count=10, last=False)
+    with expect_error(ValueError, r"layers \[10\]"):
+        folded_config([6], first=3, count=10, last=False)
+    with expect_error(ValueError, r"layers \[6\]"):
+        folded_config([6, 10], dropped=["layers.6.key_offset"], first=3, count=10, last=False)
+    with expect_error(ValueError, "offset must be finite"):
+        folded_config([6, 10], changed={"layers.6.key_offset": torch.zeros(1)}, first=3, count=10, last=False)
 
 
 def test_scaled_fp8_packed_host_codec_preserves_mixed_fields():

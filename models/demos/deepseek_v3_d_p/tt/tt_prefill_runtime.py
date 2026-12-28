@@ -519,6 +519,7 @@ class TtPrefillRuntime:
                 kv_only=k == 1 and self.config.kv_only_last_mtp_level,
                 owns_indexer=resolve_has_indexer(self.hf_config)
                 and not indexer_layer_is_reused(self.hf_config, mtp_cfg.mtp_layer_idx),
+                hf_config=self.hf_config,
             )
             init_checker(eff)
         mtp_state_dict = {"mtp": {}, "layer": {}}

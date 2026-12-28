@@ -327,6 +327,7 @@ enum : uint32_t {
     CB_RELAY_ACC,
     KEY_ROTATION_ONLY,
     ROW_BLOCKS,
+    KEY_LIMIT_BITS,  // float bits of key_limit, 0 = none
     COUNT
 };
 }

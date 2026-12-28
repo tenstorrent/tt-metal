@@ -23,8 +23,8 @@ namespace ttnn::operations::experimental::deepseek_prefill::update_padded_kv_cac
 // tile-aligned) stay out of the program hash either way, so successive users/chunks reuse one cached
 // program (per layer).
 //
-// Supports TILE and ROW_MAJOR layouts (the op is a pure page copy; the per-chip offset math is
-// expressed in 32-row-aligned page units, identical for both). `cache` and `input` must share
+// Supports TILE and ROW_MAJOR layouts (without `rope` or `key_limit` the op is a pure page copy; the per-chip
+// offset math is expressed in 32-row-aligned page units, identical for both). `cache` and `input` must then share
 // layout and dtype: block-float (bfloat8_b/bfloat4_b) is TILE-only; FP8_E4M3 is ROW_MAJOR-only.
 // A plain copy into an FP8_E4M3 cache also accepts UINT8 rows of the same width (the FP8 bytes, as
 // read_padded_kv_cache returns them).
@@ -49,6 +49,10 @@ namespace ttnn::operations::experimental::deepseek_prefill::update_padded_kv_cac
 // `sub_core_grids` (optional, both forms): keeps the program on those cores (every worker core by default),
 // e.g. one sub-device's.
 //
+// `key_limit` (optional, both forms): index keys into a TILE BFLOAT4_B cache. The input is TILE BF16 of the cache's
+// width; each value is clamped to +-key_limit and rounded to the nearest BFP4 value (ties to even) inside the write,
+// where a pack to BFP4 truncates. A group of 16 values shares its largest exponent, so a limit of 7 keeps every 1.
+//
 // (1) Scalar form (original): per-call `slot_idx`/`kv_actual_global` are host values, passed as
 //     common runtime args and patched on cache hits.
 ttnn::Tensor update_padded_kv_cache(
@@ -62,7 +66,8 @@ ttnn::Tensor update_padded_kv_cache(
     std::optional<uint32_t> valid_global = std::nullopt,
     std::optional<uint32_t> tp_axis = std::nullopt,
     const std::optional<ttnn::Tensor>& rope = std::nullopt,
-    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids = std::nullopt);
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids = std::nullopt,
+    std::optional<float> key_limit = std::nullopt);
 
 // (2) Per-element-tensor form (traceable): `slot_idx`/`kv_actual_global` are read on-device by the
 //     writer kernel from two 1-element uint32 DRAM tensors ([1,1,1,1], ROW_MAJOR, replicated across
@@ -83,7 +88,8 @@ ttnn::Tensor update_padded_kv_cache(
     const std::optional<ttnn::Tensor>& rope = std::nullopt,
     uint32_t input_row_offset = 0,
     std::optional<uint32_t> input_rows = std::nullopt,
-    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids = std::nullopt);
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids = std::nullopt,
+    std::optional<float> key_limit = std::nullopt);
 
 // Writes the trailing tokens [max(kv_actual_global, valid_global - ring_size), valid_global) of
 // a replicated TILE bfloat8_b input chunk into a circular ring cache of height ring_size (=

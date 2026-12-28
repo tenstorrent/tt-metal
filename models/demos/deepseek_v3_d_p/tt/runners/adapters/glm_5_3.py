@@ -62,6 +62,7 @@ class GLM53Adapter(MLAPrefillAdapter):
     routing_use_l1_small_for_semaphores = True
 
     supports_mtp = True
+    supports_index_key_folds = True
     # The deployed mode: on SC4 it cuts TTFT by about 3% against VC1 with one fabric route per chip.
     d2d_relay_default = True
     # Sparse (DSA) MLA always TP-dedups its KVPE and index caches (allocate_kv_cache), so
@@ -120,6 +121,26 @@ class GLM53Adapter(MLAPrefillAdapter):
         """The DSA caches (MLAPrefillAdapter.allocate_dsa_kv_caches): the scaled-FP8 (or bf16) KVPE cache and the
         indexer-key cache sized to the stage's full-indexer layers (GLM-5.3 cross-layer reuse)."""
         return self.allocate_dsa_kv_caches(mesh_device=mesh_device, hf_config=hf_config, params=params)
+
+    def build_runtime(self, *, mesh_device, hf_config, params):
+        """The runtime; a folds file (utils/kv_folds.py) folds the weights around its BFP4 index keys. It must hold a
+        fold for every indexer this rank builds."""
+        import ttnn
+        from models.demos.deepseek_v3_d_p.tt.mla.indexer import indexer_layer_is_reused
+        from models.demos.deepseek_v3_d_p.tt.mtp_prefill.mtp_config import MTPConfig
+        from models.demos.deepseek_v3_d_p.utils.kv_folds import folded_layers
+
+        if params.kv_folds_path:
+            if params.indexer_cache_dtype != ttnn.bfloat4_b:
+                raise ValueError(f"{self.name}: kv_folds_path folds only a bfloat4_b index cache")
+            layers = list(range(params.first_layer_idx, params.first_layer_idx + params.num_layers))
+            if params.mtp_levels and params.is_last_rank:
+                layers.append(MTPConfig.from_hf_config(hf_config).mtp_layer_idx)
+            indexers = {layer for layer in layers if not indexer_layer_is_reused(hf_config, layer)}
+            if missing := sorted(indexers - folded_layers(params.kv_folds_path)):
+                raise ValueError(f"{self.name}: {params.kv_folds_path} lacks the index key folds of layers {missing}")
+            hf_config.index_key_folds = params.kv_folds_path
+        return super().build_runtime(mesh_device=mesh_device, hf_config=hf_config, params=params)
 
     @property
     def default_sparse_kv_cache_format(self):

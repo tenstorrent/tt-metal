@@ -21,6 +21,17 @@ def test_update_padded_kv_cache_quantizing_write_matches_cast():
     pass
 
 
+# Shadow the imported tests: this copy has no key_limit.
+@pytest.mark.skip(reason="quasar copy has no key_limit")
+def test_update_padded_kv_cache_key_limit_matches_host_encoding():
+    pass
+
+
+@pytest.mark.skip(reason="quasar copy has no key_limit")
+def test_update_padded_kv_cache_key_limit_rejects():
+    pass
+
+
 # The program hash keys padded shapes only, so a chunk with fewer logical rows that pads to the same size is a cache hit.
 @pytest.mark.parametrize(
     "mesh_device",

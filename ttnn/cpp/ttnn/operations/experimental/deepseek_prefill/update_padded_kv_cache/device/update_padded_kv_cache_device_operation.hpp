@@ -54,6 +54,8 @@ struct UpdatePaddedKvCacheDeviceOperation {
         std::optional<uint32_t> input_rows;
         // The cores the program may run on (every worker core when unset): a sub-device's, beside other work.
         std::optional<tt::tt_metal::CoreRangeSet> sub_core_grids;
+        // BF16 keys clamped and rounded to BFP4 (hashed).
+        std::optional<float> key_limit;
     };
 
     struct tensor_args_t {
@@ -215,7 +217,8 @@ ttnn::Tensor update_padded_kv_cache(
     const std::optional<ttnn::Tensor>& rope = std::nullopt,
     uint32_t input_row_offset = 0,
     std::optional<uint32_t> input_rows = std::nullopt,
-    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids = std::nullopt);
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids = std::nullopt,
+    std::optional<float> key_limit = std::nullopt);
 
 ttnn::Tensor write_sliding_window_kv_cache(
     const ttnn::Tensor& cache,

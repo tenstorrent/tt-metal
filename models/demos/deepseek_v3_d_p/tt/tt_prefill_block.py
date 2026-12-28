@@ -111,9 +111,9 @@ class TtPrefillBlock(LightweightModule):
         another layer's KV (``ttMLA.owns_kv``), and the indexer tensorbins of a sparse layer whose indexer queries come
         from the hidden state (``TtIndexer.queries_from_hidden``) and that owns an indexer (``full``, not a ``shared``
         layer that reuses another's top-k). Without it only the output gate comes from ``model_cfg``: the q_lora
-        layout with a KV branch and no SSMax is assumed, and neither KV ownership nor the indexer is checked, as before. (The indexer check is limited to direct-Q
-        indexers: the q-latent models' start-up check is left as it was, since DeepSeek-V3.2 has no real cache to prove
-        a stricter check on.)
+        layout with a KV branch and no SSMax is assumed, and neither KV ownership nor the indexer is checked, as before.
+        (The indexer check is limited to direct-Q indexers and folded index keys: the q-latent models' start-up check is
+        left as it was, since DeepSeek-V3.2 has no real cache to prove a stricter check on.)
 
         A model whose MoE is the MoE block alone (``MOE_BLOCK_ONLY``) needs only its routed experts in the cache:
         the block reads the router and the shared expert from the checkpoint.
@@ -126,17 +126,16 @@ class TtPrefillBlock(LightweightModule):
                 resolve_has_indexer,
             )
             from models.demos.deepseek_v3_d_p.tt.mla.rope import has_ssmax
+            from models.demos.deepseek_v3_d_p.utils.kv_folds import IndexerKeyFold
 
             has_output_gate = bool(getattr(hf_config, "mla_use_output_gate", False))
             direct_q = hf_config.q_lora_rank is None
             ssmax = has_ssmax(hf_config)
             owns_kv = ttMLA.owns_kv(hf_config, layer_idx)
             kv_a_proj_dtype = ttMLA.kv_a_proj_dtype(hf_config)
-            has_indexer = (
-                TtIndexer.queries_from_hidden(hf_config)
-                and resolve_has_indexer(hf_config)
-                and not indexer_layer_is_reused(hf_config, layer_idx)
-            )
+            owns_indexer = resolve_has_indexer(hf_config) and not indexer_layer_is_reused(hf_config, layer_idx)
+            key_fold = IndexerKeyFold.of_layer(hf_config, layer_idx) if owns_indexer else None
+            has_indexer = owns_indexer and (TtIndexer.queries_from_hidden(hf_config) or key_fold is not None)
         else:
             # #54836: a cache missing the MLA output gate reported complete, and `ttnn.as_tensor` then loaded a
             # `torch.empty` placeholder as the weights. Only Kimi-K3 sets USE_OUTPUT_GATE.
@@ -144,6 +143,7 @@ class TtPrefillBlock(LightweightModule):
             # Without the config, the q_lora layout with a KV branch and no SSMax (the runtime passes it; GLM-5.3's MTP
             # check does not, and is that layout).
             direct_q, ssmax, owns_kv, has_indexer, kv_a_proj_dtype = False, False, True, False, ttnn.bfloat8_b
+            key_fold = None
 
         if not TtDistributedRmsNorm.check_cache_complete(cache_path, f"{prefix}.attn_norm"):
             return False
@@ -157,6 +157,7 @@ class TtPrefillBlock(LightweightModule):
             owns_kv=owns_kv,
             kv_a_proj_dtype=kv_a_proj_dtype,
             has_indexer=has_indexer and not kv_only,
+            key_fold=key_fold,
         ):
             return False
         if kv_only:  # a kv_only block loads no FFN norm and no FFN/MoE

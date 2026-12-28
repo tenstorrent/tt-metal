@@ -60,6 +60,7 @@ from models.demos.common.prefill.runners.runner_utils import (
 from models.demos.common.prefill.runners.stage_layout import has_multi_host_stage, host_name_of_tag
 from models.demos.deepseek_v3_d_p.tt.mla.utils import mtp_lookahead_positions
 from models.demos.deepseek_v3_d_p.utils.chunk_config import prefill_chunk_tokens
+from models.demos.deepseek_v3_d_p.utils.kv_folds import IndexerKeyFold
 
 
 def _apply_manifest_env(manifest_path: str) -> dict:
@@ -1678,6 +1679,12 @@ def _read_slot_kv_and_check_pcc_mla(table, device_map: dict, slot_id: int, real_
                     f"{NUM_LAYERS}; the MTP index cache is NOT checked."
                 )
 
+        # Folded keys: score in the cache's basis.
+        bfp4_keys = table.config(1).chunk_size_bytes == index_head_dim // 32 * _BFP4_TILE_BYTES
+        key_folds = os.environ.get("PREFILL_KV_FOLDS")
+        if key_folds and not bfp4_keys:
+            raise ValueError(f"PREFILL_KV_FOLDS={key_folds} needs BFP4 index keys, and the table's are not")
+
         min_index = 1.0
         checked_index = 0
         mtp_index_pcc = None
@@ -1706,14 +1713,23 @@ def _read_slot_kv_and_check_pcc_mla(table, device_map: dict, slot_id: int, real_
                 rope_layout=mtp_index_layout if is_mtp_row else "interleaved",
                 position0=first_pos + skip_rows,
             )
-            dev_ik = rotate_index_keys(hf_config, dev_ik.float()).to(torch.bfloat16)  # the golden's natural basis
+            key_fold = IndexerKeyFold.load(key_folds, layer) if key_folds else None
+            if key_fold:
+                golden_ik = key_fold.stored_keys(golden_ik).to(torch.bfloat16)
+            else:
+                dev_ik = rotate_index_keys(hf_config, dev_ik.float()).to(torch.bfloat16)  # the golden's natural basis
             visible = _visible_mask(dev_ik, available, f"layer {layer} index")
             dev_ik, golden_ik = dev_ik[visible], golden_ik[visible]
+            if key_fold:
+                lost = int((dev_ik[:, -1] != 1).sum())
+                assert lost == 0, f"slot {slot_id} layer {layer}: {lost} folded index keys do not end in exactly 1"
             _, pcc_index = comp_pcc(golden_ik, dev_ik)
             if is_mtp_row:
                 mtp_index_pcc = pcc_index
                 if mtp_index_layout != "interleaved":
                     stored_ik = _load_golden_index_k(golden_dir, layer, cmp_len, start=golden_offset)
+                    if key_fold:
+                        stored_ik = key_fold.stored_keys(stored_ik)
                     _, pcc_stored = comp_pcc(stored_ik[visible], dev_ik)
                     logger.info(
                         f"[producer]   mtp_index golden as-stored ({mtp_index_layout}) {pcc_stored:.6f} -> "
