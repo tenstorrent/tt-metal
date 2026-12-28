@@ -91,6 +91,8 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, TensixDataMovementMulticastAcrossDiesL
     run_column_multicast(this->device(), true, false);
 }
 
+// The linked variants run the split path with linked set. The simulator delivers in order either way, so they
+// don't check that the flag can't overtake the data.
 TEST_F(QuasarMeshDeviceSingleCardFixture, TensixDataMovementMulticastAcrossDiesLinked) {
     run_column_multicast(this->device(), false, true);
 }
