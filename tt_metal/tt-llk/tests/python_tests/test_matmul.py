@@ -827,7 +827,50 @@ def test_matmul_unpack_kernel_broadcast(
     kb_a, kb_b, ct_dim, rt_dim, kt_dim, in0_tile, in1_tile, dest_sync
 ):
     """Exercise kernel_broadcast_<a,b>=1 shortened replay buffers across full/partial faces and both contexts."""
-    formats = input_output_formats([DataFormat.Float16_b])[0]
+    _run_matmul_unpack_cfgshiftmask(
+        kb_a,
+        kb_b,
+        ct_dim,
+        rt_dim,
+        kt_dim,
+        in0_tile,
+        in1_tile,
+        dest_sync,
+        DataFormat.Float16_b,
+    )
+
+
+@blackhole_only
+@pytest.mark.parametrize(
+    "in0_tile,data_format",
+    [
+        pytest.param((32, 32), DataFormat.Bfp8_b, id="full-Bfp8_b"),
+        pytest.param((16, 32), DataFormat.Float16_b, id="partial-Float16_b"),
+    ],
+)
+@pytest.mark.parametrize("dest_sync", [DestSync.Half, DestSync.Full])
+def test_matmul_unpack_in1_column_stride_non_reuse_a(in0_tile, data_format, dest_sync):
+    """The in1 column stride set after the init must not change the in0 step of a !reuse_a matmul.
+
+    Both cases stream in0 with CFGSHIFTMASK on SyncFull; the source sets a stride of KT_DIM + 1 tiles.
+    """
+    _run_matmul_unpack_cfgshiftmask(
+        0, 0, 2, 3, 2, in0_tile, (32, 32), dest_sync, data_format
+    )
+
+
+def _run_matmul_unpack_cfgshiftmask(
+    kb_a,
+    kb_b,
+    ct_dim,
+    rt_dim,
+    kt_dim,
+    in0_tile,
+    in1_tile,
+    dest_sync,
+    data_format,
+):
+    formats = input_output_formats([data_format])[0]
     in0_tile_r_dim, in0_tile_c_dim = in0_tile
     in1_tile_r_dim, in1_tile_c_dim = in1_tile
     num_faces_in0 = (in0_tile_r_dim // FACE_DIM) * (in0_tile_c_dim // FACE_DIM)
@@ -871,17 +914,21 @@ def test_matmul_unpack_kernel_broadcast(
         input_B_format=formats.input_format,
     )
 
+    # The golden takes Bfp8_b inputs as they are laid out in L1, so they are not tilized.
+    def to_l1_layout(tensor, dimensions):
+        if formats.input_format == DataFormat.Bfp8_b:
+            return tensor
+        return tilize_block(
+            tensor, dimensions=dimensions, stimuli_format=formats.input_format
+        )
+
     tilized_in0_l1_view = convert_to_l1_view(
-        tilize_block(
-            in0, dimensions=in0_dimensions, stimuli_format=formats.input_format
-        ),
+        to_l1_layout(in0, in0_dimensions),
         in0_dimensions,
         tile_dimensions=[in0_tile_r_dim, in0_tile_c_dim],
     )
     tilized_in1_l1_view = convert_to_l1_view(
-        tilize_block(
-            in1, dimensions=in1_dimensions, stimuli_format=formats.input_format
-        ),
+        to_l1_layout(in1, in1_dimensions),
         in1_dimensions,
         tile_dimensions=[in1_tile_r_dim, in1_tile_c_dim],
     )
@@ -941,8 +988,8 @@ def test_matmul_unpack_kernel_broadcast(
                 golden_tensor[start : start + num_elements_per_tile],
                 res_tensor[start : start + num_elements_per_tile],
                 formats.output_format,
-            ), f"Kernel broadcast matmul mismatch on tile {i}/{tile_cnt}"
+            ), f"Matmul mismatch on tile {i}/{tile_cnt}"
     else:
         assert passed_test(
             golden_tensor, res_tensor, formats.output_format
-        ), "Kernel broadcast matmul mismatch against golden"
+        ), "Matmul mismatch against golden"

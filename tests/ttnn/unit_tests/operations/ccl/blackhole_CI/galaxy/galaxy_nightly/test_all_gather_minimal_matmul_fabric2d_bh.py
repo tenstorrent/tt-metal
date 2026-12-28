@@ -367,6 +367,8 @@ def _run_gather_in1(
     subblock_h,
     subblock_w,
     transpose_b,
+    in0_dtype=ttnn.bfloat16,
+    dst_full_sync=False,
     **op_arguments,
 ):
     """in0 [rows, K], whole on every device, times in1 [K, n] gathered along K (gather_in1). in1 is held as it is,
@@ -377,15 +379,13 @@ def _run_gather_in1(
     dims = [None, None]
     dims[gather_axis] = 1 if transpose_b else 0
 
-    def to_device(tensor, mapper):
-        return ttnn.from_torch(
-            tensor, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh_device, mesh_mapper=mapper
-        )
+    def to_device(tensor, mapper, dtype=ttnn.bfloat16):
+        return ttnn.from_torch(tensor, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=mesh_device, mesh_mapper=mapper)
 
     torch.manual_seed(0)
     torch_inputs = [torch.randn(rows, K) for _ in range(NUM_CALLS)]
     torch_in1 = torch.randn(K, n)
-    tt_inputs = [to_device(x, ttnn.ReplicateTensorToMesh(mesh_device)) for x in torch_inputs]
+    tt_inputs = [to_device(x, ttnn.ReplicateTensorToMesh(mesh_device), in0_dtype) for x in torch_inputs]
     arguments = dict(
         weight_tensor=to_device(
             torch_in1.T.contiguous() if transpose_b else torch_in1,
@@ -405,6 +405,7 @@ def _run_gather_in1(
             math_approx_mode=False,
             fp32_dest_acc_en=True,
             packer_l1_acc=True,
+            dst_full_sync_en=dst_full_sync,
         ),
         multi_device_global_semaphore=[ttnn.create_global_semaphore(mesh_device, matmul_cores, 0) for _ in range(2)],
         barrier_semaphore=ttnn.create_global_semaphore(mesh_device, matmul_cores, 0),
@@ -427,7 +428,9 @@ def _run_gather_in1(
     ttnn.synchronize_device(mesh_device)
 
     for call, (torch_input, tt_output) in enumerate(zip(torch_inputs, outputs)):
-        expected = torch_input.to(torch.bfloat16).float() @ torch_in1.to(torch.bfloat16).float()
+        # The activation as the device holds it.
+        in0 = ttnn.to_torch(ttnn.from_torch(torch_input, dtype=in0_dtype, layout=ttnn.TILE_LAYOUT), dtype=torch.float32)
+        expected = in0 @ torch_in1.to(torch.bfloat16).float()
         for index, device_output in enumerate(ttnn.get_device_tensors(tt_output)):
             actual = ttnn.to_torch(device_output).float()
             assert actual.shape == expected.shape, (call, index, actual.shape, expected.shape)
@@ -597,6 +600,16 @@ def test_all_gather_minimal_matmul_fabric2d_gather_in1(mesh_device, case, transp
 )
 def test_all_gather_minimal_matmul_fabric2d_gather_in1_blocks(mesh_device, case, transpose_b):
     assert _run_gather_in1(mesh_device, **case, transpose_b=transpose_b) == 1
+
+
+@pytest.mark.parametrize(
+    "mesh_device, device_params", [_galaxy(ttnn.FabricConfig.FABRIC_2D_TORUS_XY, "SP8xTP4-torus-xy")], indirect=True
+)
+def test_all_gather_minimal_matmul_fabric2d_gather_in1_full_sync_bf8_activation(mesh_device):
+    # 1 x 4 subblocks stream the activation, not the gathered in1. The gathered operand's column stride must not change
+    # the activation's tile step.
+    case = dict(_GATHER_IN1, subblock_h=1, subblock_w=4)
+    assert _run_gather_in1(mesh_device, **case, transpose_b=False, in0_dtype=ttnn.bfloat8_b, dst_full_sync=True) == 1
 
 
 @pytest.mark.parametrize(
