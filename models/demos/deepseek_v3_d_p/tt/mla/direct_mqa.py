@@ -67,10 +67,26 @@ class TtDirectMQA(SparseKvTransport):
     _early_q_reshard = True
     _direct_kv_write = True
 
-    def __init__(self, mesh, cfg, w, layer, *, layout, token_slots, dispatch_from=None, num_links=2, cache_path=None):
+    def __init__(
+        self,
+        mesh,
+        cfg,
+        w,
+        layer,
+        *,
+        layout,
+        token_slots,
+        qkv_k_block=None,
+        sparse_l1_budget=None,
+        dispatch_from=None,
+        num_links=2,
+        cache_path=None,
+    ):
         self.heads, self.head_dim = cfg["num_attention_heads"], cfg["head_dim"]
         self.hidden_size = cfg["hidden_size"]
         self.q_width = self.heads * self.head_dim
+        self.qkv_k_block = qkv_k_block
+        self.sparse_l1_budget = sparse_l1_budget
         if cfg["num_key_value_heads"] != 1 or cfg["v_head_dim"] != self.head_dim:
             raise ValueError("Direct MQA requires one KV head with equal key and value widths")
         if layout.cache_format != MlaKvCacheFormat.SCALED_FP8 or layout.geometry.latent_dim != self.head_dim * 2:
@@ -165,6 +181,7 @@ class TtDirectMQA(SparseKvTransport):
             compute_kernel_config=ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4),
             memory_config=ttnn.L1_MEMORY_CONFIG,
             split_memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            k_block=self.qkv_k_block,
         )
 
     def write_kv(self, x, cache, slot, start, end, metadata=None):
@@ -248,6 +265,7 @@ class TtDirectMQA(SparseKvTransport):
                 plan,
                 SparseKvDispatchPart.ALL,
                 self._sparse_dispatch_slot_kwargs(vk, batch, metadata),
+                l1_budget=self.sparse_l1_budget,
             )
             indices = plan.compact_indices
             # This layer owns its selections. Release its plan after the only
@@ -280,6 +298,7 @@ class TtDirectMQA(SparseKvTransport):
             scale=self.head_dim**-0.5,
             block_cyclic_chunk_local=self.local_rows,
             compact=compact,
+            l1_budget=self.sparse_l1_budget,
         )
         head_sharded = self._restore_head_shards(att[..., : self.head_dim], ttnn.L1_MEMORY_CONFIG)
         rows = ttnn.experimental.nlp_concat_heads(head_sharded)

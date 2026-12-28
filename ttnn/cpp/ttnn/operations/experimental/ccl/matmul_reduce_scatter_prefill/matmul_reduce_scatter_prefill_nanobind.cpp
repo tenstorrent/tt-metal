@@ -138,6 +138,8 @@ void bind_matmul_reduce_scatter_prefill(nb::module_& mod) {
             output.
             split_memory_config (ttnn.MemoryConfig, optional): DRAM or L1 interleaved placement of the second output.
                 Defaults to ``memory_config``.
+            k_block (int, optional): fixed reduction block in tiles, a divisor of K / 32. Plans against the
+                specified L1 headroom and fails if live allocations leave too little space for this program.
 
         Returns:
             list[ttnn.Tensor]: the two bfloat16 TILE outputs.
@@ -155,7 +157,8 @@ void bind_matmul_reduce_scatter_prefill(nb::module_& mod) {
         nb::arg("memory_config") = nb::none(),
         nb::arg("split_memory_config") = nb::none(),
         nb::arg("l1_headroom") = nb::none(),
-        nb::arg("use_column_major_ccl") = false);
+        nb::arg("use_column_major_ccl") = false,
+        nb::arg("k_block") = nb::none());
 
     mod.def(
         "_matmul_reduce_scatter_prefill_last_plan",

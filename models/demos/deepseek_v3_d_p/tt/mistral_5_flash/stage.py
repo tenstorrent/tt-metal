@@ -50,6 +50,10 @@ class FlashStage:
             layout=self.layout,
             token_slots=self.token_slots(),
             dispatch_from=SPARSE_DISPATCH_FROM,
+            # One reduction tree for all pack widths. Size dispatch for the live packed layer,
+            # including both residual reads, also during isolated warm-up.
+            qkv_k_block=11,
+            sparse_l1_budget=1152 * 1024,
             cache_path=cache_path,
         )
 

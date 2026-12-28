@@ -135,6 +135,8 @@ void bind_experimental_sparse_kv_dispatch_operations(nb::module_& mod) {
                     number: replay=1 records it, replay=2 routes instead (exact) when the record's differs. Give each
                     plan build sharing a record buffer its own number, after its slices are exchanged.
                 workspace: optional batch-zero suffix. The input row capacity defines the slab-aligned split.
+                l1_budget: optional fixed per-core CB budget in bytes. Must fit available L1 after the safety
+                    margin. By default, size the program for current free L1 in 64 KiB steps.
                     Plan over both capacities and set chunk_start to the split for PREFIX/REST.
                 core_grid: At least 2 cores a port (8 ports on a 2-link torus); 4 a port (32) for the default 3
                     workers a port.
@@ -164,7 +166,8 @@ void bind_experimental_sparse_kv_dispatch_operations(nb::module_& mod) {
         nb::arg("replay") = 0,
         nb::arg("replay_buffer") = nb::none(),
         nb::arg("replay_generation") = 0,
-        nb::arg("workspace") = nb::none());
+        nb::arg("workspace") = nb::none(),
+        nb::arg("l1_budget") = nb::none());
 
     ttnn::bind_function<"is_sparse_kv_dispatch_supported", "ttnn.experimental.">(
         mod,

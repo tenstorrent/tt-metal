@@ -738,7 +738,6 @@ tt::tt_metal::ProgramDescriptor create_descriptor(
             {kRow, DispatchBuffer::Worker, uint64_t{std::max(row_bytes, 64u)} * kCopyBatchRows},
         }};
     };
-    const uint64_t l1_budget = sparse_kv_dispatch_l1_budget(mesh_device);
     const auto fit_units = units_of(P_fit);
     for (;;) {
         std::array<uint64_t, 4> bytes{};
@@ -749,7 +748,7 @@ tt::tt_metal::ProgramDescriptor create_descriptor(
         }
         const auto needed = bytes[DispatchBuffer::Grid] + bytes[DispatchBuffer::Active] +
                             std::max(bytes[DispatchBuffer::Port], bytes[DispatchBuffer::Worker]);
-        if (needed <= l1_budget) {
+        if (needed <= p.l1_budget) {
             break;
         }
         // Preserve overlap as long as possible: reduce landing depth, then rows per packet, then staging depth.
@@ -759,7 +758,11 @@ tt::tt_metal::ProgramDescriptor create_descriptor(
             B = (B + 1) / 2;
         } else {
             TT_FATAL(
-                stage > 1, "sparse_kv_dispatch: {} classes need {} B of L1, its budget is {} B", G, needed, l1_budget);
+                stage > 1,
+                "sparse_kv_dispatch: {} classes need {} B of L1, its budget is {} B",
+                G,
+                needed,
+                p.l1_budget);
             --stage;
         }
     }

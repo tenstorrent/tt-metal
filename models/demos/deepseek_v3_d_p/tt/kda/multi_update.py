@@ -241,13 +241,11 @@ class TtMultiUpdateKDA:
         )
         self.conv_cfg = hifi4_fp32_config(mesh)
         self.exchange = _HistoryExchange.shared(mesh, sum(self.conv_widths))
-        # The recurrence pads V to K for square transitions. Spill final_decay and
-        # reserve only the L1 bytes the input projection will not release.
+        # The recurrence pads V to K for square transitions. Keep final_decay in DRAM.
         on_chip = preparation_bytes(
             heads, updates * self.local_rows // KDA_CHUNK_SIZE, key, key, output_mask=PREPARATION_L1_MASK
         )
         keep_terms = (grid.x, grid.y) == (12, 10) and on_chip <= grid.x * grid.y * 336 * 1024
-        self.reserve_tiles = max(0, on_chip // (2 * _TILE * _TILE) - self.local_rows * projected // (_TILE * _TILE))
         self.scan = KDARecurrence(
             mesh,
             cfg.recurrence,
@@ -310,15 +308,6 @@ class TtMultiUpdateKDA:
         main = tp_gather_projection(
             ttnn.reshape(x, (1, self.local_rows, self.local_hidden)), self.main, self.main_cfg, self._tp_gather_kwargs
         )
-        reservation = None
-        if self.scan.preparation_l1_mask and self.reserve_tiles:
-            reservation = ttnn.empty(
-                (1, 1, _TILE, _TILE * self.reserve_tiles),
-                layout=ttnn.TILE_LAYOUT,
-                device=self.mesh,
-                dtype=ttnn.bfloat16,
-                memory_config=ttnn.L1_MEMORY_CONFIG,
-            )
         q, k, v, _ = ttnn.experimental.kda.qkv_causal_conv1d_silu_with_carry(
             main,
             entry.convolution.slab,
@@ -336,13 +325,12 @@ class TtMultiUpdateKDA:
             program_config=self.conv_program,
         )
         inputs = self.prepare(q, k, v, main)
-        extract = reservation is not None or self.gate_groups is not None
+        # Release the L1 projection before materializing the selected chunk terms.
+        extract = bool(self.scan.preparation_l1_mask) or self.gate_groups is not None
         if not state_only:
             gate = self._extract_gate(main) if extract else main
         if extract:
             ttnn.deallocate(main)
-        if reservation is not None:
-            ttnn.deallocate(reservation)
         result = self.scan(
             **inputs,
             actual_start=scan_start,

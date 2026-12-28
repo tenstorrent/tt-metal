@@ -225,8 +225,11 @@ struct KBlock {
     uint32_t depth = 0;  // resident only
 };
 
-KBlock choose_k_block(uint32_t Kt, uint64_t budget, uint32_t kb_max, const Geo& geo) {
-    auto divisors = [Kt](uint32_t cap) {
+KBlock choose_k_block(uint32_t Kt, uint64_t budget, uint32_t kb_max, const Geo& geo, uint32_t k_block) {
+    auto divisors = [Kt, k_block](uint32_t cap) {
+        if (k_block != 0) {
+            return std::vector<uint32_t>{k_block};
+        }
         std::vector<uint32_t> out;
         for (uint32_t d = std::min(Kt, cap); d >= 1; --d) {
             if (Kt % d == 0) {
@@ -255,7 +258,8 @@ KBlock choose_k_block(uint32_t Kt, uint64_t budget, uint32_t kb_max, const Geo& 
             return {false, kb, 0};
         }
     }
-    throw L1Miss("matmul_reduce_scatter_prefill: even kb=1 exceeds the L1 budget (regime DRAM-landing is deferred)");
+    throw L1Miss(
+        "matmul_reduce_scatter_prefill: no allowed K block fits the L1 budget (regime DRAM-landing is deferred)");
 }
 
 GridChoice choose_grid(uint32_t gx, uint32_t gy, uint32_t block_m, uint32_t block_n, uint32_t L, bool column_major) {
@@ -363,9 +367,9 @@ Plan plan_chunk_geometry(uint32_t n_m_req, uint32_t n_n_req, const PlanInputs& i
         geo.slots[r] = sched_of[r].slots;
     }
     const uint32_t kb_cap = chunks == 1 ? kKbMax : kKbMaxChunked;
-    KBlock kblk = choose_k_block(in.Kt, in.budget, kb_cap, geo);
-    if (chunks == 1 && kblk.resident && gd.core_m * gd.core_n >= kComputeBoundCoreTiles) {
-        const KBlock small = choose_k_block(in.Kt, in.budget, kKbMaxSmall, geo);
+    KBlock kblk = choose_k_block(in.Kt, in.budget, kb_cap, geo, in.k_block);
+    if (in.k_block == 0 && chunks == 1 && kblk.resident && gd.core_m * gd.core_n >= kComputeBoundCoreTiles) {
+        const KBlock small = choose_k_block(in.Kt, in.budget, kKbMaxSmall, geo, 0);
         if (small.resident) {
             kblk = small;
         }
@@ -634,7 +638,8 @@ const Plan& solve_plan(const PlanInputs& in) {
         in.tW,
         in.scatter_dim,
         in.budget,
-        in.column_major_ccl);
+        in.column_major_ccl,
+        in.k_block);
     static std::mutex solved_mutex;
     static std::map<std::remove_const_t<decltype(key)>, Plan> solved;
     const std::lock_guard<std::mutex> lock(solved_mutex);

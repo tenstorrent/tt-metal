@@ -111,9 +111,10 @@ struct PlanInputs {
     uint32_t gy = 0;
     uint32_t tA = 0;  // A / W buffer aligned page sizes
     uint32_t tW = 0;
-    int32_t scatter_dim = -2;  // canonical: -1 or -2
-    uint64_t budget = 0;       // free L1 below the live tensors, at most the bank - l1_headroom
+    int32_t scatter_dim = -2;       // canonical: -1 or -2
+    uint64_t budget = 0;            // plan budget per bank, excluding the configured headroom
     bool column_major_ccl = false;  // ports in the last column (the column strip) instead of logical row 0
+    uint32_t k_block = 0;           // fixed K divisor in tiles, or 0 to search
 };
 
 // Planner constants the factory needs too.

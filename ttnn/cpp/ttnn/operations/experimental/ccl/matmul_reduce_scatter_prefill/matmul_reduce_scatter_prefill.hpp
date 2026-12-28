@@ -47,6 +47,8 @@ Tensor matmul_reduce_scatter_prefill(
 
 // The same op with each device's output split by columns into two tensors: columns [0, split_width) in memory_config
 // and the rest in split_memory_config (defaults to memory_config).
+// k_block fixes the K reduction in tiles. Plan against the configured headroom and reject insufficient
+// live L1 instead of changing the reduction tree when allocations change.
 std::vector<Tensor> matmul_reduce_scatter_prefill_split(
     const Tensor& input_tensor,
     const Tensor& weight,
@@ -59,6 +61,7 @@ std::vector<Tensor> matmul_reduce_scatter_prefill_split(
     const std::optional<MemoryConfig>& memory_config = std::nullopt,
     const std::optional<MemoryConfig>& split_memory_config = std::nullopt,
     const std::optional<uint32_t>& l1_headroom = std::nullopt,
-    bool use_column_major_ccl = false);
+    bool use_column_major_ccl = false,
+    const std::optional<uint32_t>& k_block = std::nullopt);
 
 }  // namespace ttnn::experimental
