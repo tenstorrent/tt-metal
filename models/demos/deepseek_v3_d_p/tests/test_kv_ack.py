@@ -180,46 +180,30 @@ def test_d2h_without_metadata_msg_is_rejected(expect_error):
 def _mla_layer(rt, state, log):
     from models.demos.deepseek_v3_d_p.tt.kv_ack import send_layer_ack
 
-    def forward(
-        x,
-        kvpe,
-        *args,
-        metadata=None,
-        metadata_msg=None,
-        chunks=None,
-        padding_config=None,
-        active_chunks=None,
-        d2h_service=None,
-        ack_records=None,
-        on_layer_complete=None,
-        **kw,
-    ):
+    def forward(x, *args, chunks=None, on_layer_complete=None, metadata=None, **kw):
         width = rt.config.forward_chunks
-        records = [metadata_msg] if width == 1 else ack_records
+        records = [kw.get("metadata_msg")] if width == 1 else kw.get("ack_records")
         if metadata is not None and records:
             fields = [metadata] if width == 1 else metadata
-            log.metadata = (
-                [(m.scalars, r) for m, r in zip(fields, records, strict=True)],
-                metadata_msg if width == 1 else padding_config.forward_metadata,
-            )
-        for lane in range(active_chunks or width):
+            padding = records[0] if width == 1 else kw["padding_config"].forward_metadata
+            log.metadata = ([(m.scalars, r) for m, r in zip(fields, records, strict=True)], padding)
+        for lane in range(kw.get("active_chunks") or width):
             if chunks and chunks[lane].is_empty:
                 continue
             log.events.append(("write", lane))
-            if d2h_service is not None or on_layer_complete:
-                cb = (
-                    on_layer_complete
-                    if width == 1 or not on_layer_complete
-                    else lambda i: on_layer_complete(i, chunks[lane])
-                )
-                send_layer_ack(
-                    mesh_device=rt.mesh_device,
-                    global_layer_idx=3,
-                    d2h_service=d2h_service,
-                    metadata_msg=records[lane] if records else None,
-                    on_layer_complete=cb,
-                    trace_controller=None,
-                )
+            if kw.get("d2h_service") is None and on_layer_complete is None:
+                continue
+            complete = on_layer_complete
+            if complete and width > 1:
+                complete = lambda i, c=chunks[lane]: on_layer_complete(i, c)
+            send_layer_ack(
+                mesh_device=rt.mesh_device,
+                global_layer_idx=3,
+                d2h_service=kw.get("d2h_service"),
+                metadata_msg=records[lane] if records else None,
+                on_layer_complete=complete,
+                trace_controller=None,
+            )
         return x
 
     return SimpleNamespace(forward=forward, forward_packed=forward)
