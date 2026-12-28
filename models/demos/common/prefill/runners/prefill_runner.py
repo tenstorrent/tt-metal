@@ -4,6 +4,7 @@
 
 
 import contextlib
+import hashlib
 import json
 import os
 import signal
@@ -342,10 +343,11 @@ if ADAPTER and "PREFILL_INDEXER_CACHE_DTYPE" in os.environ:
             f"Supported overrides: {list(ADAPTER.indexer_cache_dtypes)}"
         )
 
-# Decode must use the same folds file.
+# Every rank and decode must use the same folds.
 KV_FOLDS_PATH = Path(os.environ["PREFILL_KV_FOLDS"]) if os.environ.get("PREFILL_KV_FOLDS") else None
 if ADAPTER and KV_FOLDS_PATH and not ADAPTER.supports_index_key_folds:
     raise ValueError(f"{ADAPTER.name} does not support PREFILL_KV_FOLDS={KV_FOLDS_PATH}")
+KV_FOLDS_SHA256 = hashlib.sha256(KV_FOLDS_PATH.read_bytes()).hexdigest() if KV_FOLDS_PATH else None
 
 # PREFILL_D2D_TIMING=1: every pipeline rank logs one D2D_TIMING line per chunk (run_request_loop) with the host clock's
 # view of three device points: its previous chunk's work done (post), this chunk's receive done (recv), and its
@@ -1615,7 +1617,7 @@ def _print_config() -> None:
         ("PREFILL_USE_TRACE", f"{USE_TRACE} (trace_region={_TRACE_REGION_SIZE >> 20} MB)"),
         ("PREFILL_TP_SHARD_KV", str(TP_SHARD_KV)),
         ("PREFILL_INDEXER_CACHE_DTYPE", str(INDEXER_CACHE_DTYPE) if INDEXER_CACHE_DTYPE is not None else "default"),
-        ("PREFILL_KV_FOLDS", str(KV_FOLDS_PATH)),
+        ("PREFILL_KV_FOLDS", f"{KV_FOLDS_PATH} (sha256 {KV_FOLDS_SHA256})"),
         ("PREFILL_HYBRID_PAGE_POOL_V2", str(int(HYBRID_PAGE_POOL_V2))),
         ("PREFILL_LAYER_ACK_D2H", os.environ.get("PREFILL_LAYER_ACK_D2H", "0")),
         ("PREFILL_D2D_TIMING", str(int(D2D_TIMING))),
@@ -1685,7 +1687,7 @@ def _assert_ranks_agree_on_config(rank: int, num_ranks: int) -> None:
         "mtp_decode_levels": MTP_DECODE_LEVELS,
         "sparse_kv_cache_format": _sparse_kv_cache_format(),
         "indexer_cache_dtype": INDEXER_CACHE_DTYPE,
-        "PREFILL_KV_FOLDS": KV_FOLDS_PATH,
+        "PREFILL_KV_FOLDS sha256": KV_FOLDS_SHA256,
         "PREFILL_ENABLE_MIGRATION": migration_publish_enabled(),
         "PREFILL_MIGRATION_EXPORT_TO_FILE": migration_file_export_enabled(),
         "PREFILL_HYBRID_PAGE_POOL_V2": HYBRID_PAGE_POOL_V2,

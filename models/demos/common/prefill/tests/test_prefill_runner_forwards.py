@@ -3,6 +3,7 @@
 
 """Host-only: the runner's request loop over packed forwards, with the socket and runtime faked."""
 
+import hashlib
 import os
 import runpy
 from contextlib import nullcontext
@@ -32,7 +33,7 @@ C, SP, F = 1024, 8, 4
 
 
 @pytest.mark.parametrize("transport", ["PREFILL_ENABLE_MIGRATION", "PREFILL_MIGRATION_EXPORT_TO_FILE"])
-def test_glm53_bfp4_migration_startup(monkeypatch, transport):
+def test_glm53_bfp4_migration_startup(monkeypatch, tmp_path, transport):
     # The runner resolves the adapter and cache dtype once at startup. Leave the shared module untouched.
     monkeypatch.delenv("PREFILL_MANIFEST", raising=False)
     monkeypatch.setenv("PREFILL_MODEL", "glm_5_3")
@@ -40,10 +41,13 @@ def test_glm53_bfp4_migration_startup(monkeypatch, transport):
     monkeypatch.setenv("PREFILL_MIGRATION_EXPORT_TO_FILE", "0")
     monkeypatch.setenv(transport, "1")
     monkeypatch.setenv("PREFILL_INDEXER_CACHE_DTYPE", "bfloat4_b")
-    monkeypatch.setenv("PREFILL_KV_FOLDS", "/folds/glm53.safetensors")
+    folds = tmp_path / "folds.safetensors"
+    folds.write_bytes(b"folds")
+    monkeypatch.setenv("PREFILL_KV_FOLDS", str(folds))
     settings = runpy.run_path(runner.__file__)
     assert settings["INDEXER_CACHE_DTYPE"] == runner.ttnn.bfloat4_b
-    assert settings["KV_FOLDS_PATH"] == Path("/folds/glm53.safetensors")
+    assert settings["KV_FOLDS_PATH"] == folds
+    assert settings["KV_FOLDS_SHA256"] == hashlib.sha256(b"folds").hexdigest()
 
 
 @pytest.mark.parametrize("model", ["glm_5_4", "kimi_k3_1", "minimax_m3"])
@@ -856,6 +860,22 @@ def test_ranks_with_different_media_max_refs_stop_the_run(monkeypatch, expect_er
     runner._assert_ranks_agree_on_config(0, 2)
     monkeypatch.setattr(runner, "MEDIA_MAX_REFS", 0)
     monkeypatch.setattr(runner.ttnn, "distributed_context_allgather_int", lambda d: [rank0[0], d])
+    with expect_error(RuntimeError, "DIFFERENT prefill configs"):
+        runner._assert_ranks_agree_on_config(1, 2)
+
+
+def test_ranks_with_different_folds_stop_the_run(monkeypatch, expect_error):
+    """The folds' content must agree; where each rank reads them from may differ."""
+    monkeypatch.setattr(runner, "ADAPTER", SimpleNamespace(name="glm_5_3", default_sparse_kv_cache_format=None))
+    monkeypatch.setattr(runner, "KV_FOLDS_PATH", Path("/rank0/folds.safetensors"))
+    monkeypatch.setattr(runner, "KV_FOLDS_SHA256", hashlib.sha256(b"folds").hexdigest())
+    rank0 = []
+    monkeypatch.setattr(runner.ttnn, "distributed_context_allgather_int", lambda d: rank0.append(d) or [d, d])
+    runner._assert_ranks_agree_on_config(0, 2)
+    monkeypatch.setattr(runner.ttnn, "distributed_context_allgather_int", lambda d: [rank0[0], d])
+    monkeypatch.setattr(runner, "KV_FOLDS_PATH", Path("/rank1/folds.safetensors"))
+    runner._assert_ranks_agree_on_config(1, 2)
+    monkeypatch.setattr(runner, "KV_FOLDS_SHA256", hashlib.sha256(b"other folds").hexdigest())
     with expect_error(RuntimeError, "DIFFERENT prefill configs"):
         runner._assert_ranks_agree_on_config(1, 2)
 
