@@ -632,6 +632,9 @@ def reference_cases():
         label = "family" if i in layer_sample() else "layer"
         yield STAGE.device_case(replay_reference, i, id=f"{label}{i:02d}", marks=marks)
 
+    for i in layer_sample():
+        yield STAGE.device_case(replay_reference, ("packed", i), id=f"packed-F4-L{i:02d}", marks=marks)
+
     yield STAGE.device_case(replay_reference, "warmup", id="mixed-width", marks=(*marks, pytest.mark.timeout(600)))
     slow = (*marks, pytest.mark.timeout(5400))
     yield STAGE.device_case(replay_reference, "resident", id="resident", marks=slow)
@@ -646,6 +649,8 @@ def replay_reference(mesh, device, request, layer, compare):
 
     if isinstance(layer, int):
         replay.isolated_layer(mesh, layer, compare)
+    elif isinstance(layer, tuple) and layer[0] == "packed":
+        replay.packed_layer(mesh, layer[1], compare)
     elif layer == "warmup":
         replay.mixed_width_warmup(mesh, compare)
     elif layer == "resident":
