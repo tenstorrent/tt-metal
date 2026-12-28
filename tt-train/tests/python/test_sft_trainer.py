@@ -6,6 +6,7 @@
 
 import numpy as np
 import pytest
+from sft_test_helpers import FakeTensor, MockOptimizer, NoParamsModel
 
 import ttml
 
@@ -19,33 +20,10 @@ from ttml.datasets.hf_dataloader import InMemoryDataloader, sft_collate_fn
 # ---------------------------------------------------------------------------
 
 
-class _FakeTensor:
-    """Minimal stand-in for ttml.autograd.Tensor used in dataloader and trainer tests."""
-
-    def __init__(self, arr):
-        self._arr = np.asarray(arr, dtype=np.float32)
-
-    @staticmethod
-    def from_numpy(arr, layout, dtype):
-        return _FakeTensor(arr)
-
-    def to_numpy(self, dtype=None, composer=None):
-        return self._arr
-
-    def __mul__(self, other):
-        v = other._arr if isinstance(other, _FakeTensor) else other
-        return _FakeTensor(self._arr * v)
-
-    __rmul__ = __mul__
-
-    def backward(self, retain_graph):
-        pass
-
-
 @pytest.fixture(autouse=True)
 def patch_tensor(monkeypatch):
     """Replace Tensor.from_numpy with a device-free stub for every test."""
-    monkeypatch.setattr(ttml.autograd.Tensor, "from_numpy", staticmethod(_FakeTensor.from_numpy))
+    monkeypatch.setattr(ttml.autograd.Tensor, "from_numpy", staticmethod(FakeTensor.from_numpy))
 
 
 # ---------------------------------------------------------------------------
@@ -215,6 +193,33 @@ def test_dataloader_state_dict_roundtrip():
     assert restored.get_state_dict() == state
 
 
+def test_in_memory_dataloader_epoch_property():
+    """``epoch`` starts at 0, stays at 0 on the last yielded batch, advances only on exhaustion, and restores via
+    ``set_state_dict``."""
+    loader = InMemoryDataloader(_sft_examples(4), lambda x: x, batch_size=2, shuffle=False)
+    assert loader.epoch == 0
+    it = iter(loader)
+    next(it)
+    assert loader.epoch == 0
+    next(it)
+    assert loader.epoch == 0  # still epoch 0 on the last batch before exhaustion
+    assert next(it, None) is None
+    assert loader.epoch == 1
+
+    restored = InMemoryDataloader(_sft_examples(4), lambda x: x, batch_size=2, shuffle=False)
+    restored.set_state_dict({"seed": 0, "epoch": 3, "position": 1})
+    assert restored.epoch == 3
+
+    # Resuming from the last batch of an epoch leaves epoch at 0 until exhaustion advances it to 1.
+    at_boundary = InMemoryDataloader(_sft_examples(4), lambda x: x, batch_size=2, shuffle=False)
+    at_boundary.set_state_dict({"seed": 0, "epoch": 0, "position": 2})
+    assert at_boundary.epoch == 0
+    assert next(iter(at_boundary), None) is None
+    assert at_boundary.epoch == 1
+    assert next(iter(at_boundary)) is not None
+    assert at_boundary.epoch == 1
+
+
 # ---------------------------------------------------------------------------
 # LoraConfig re-export
 # ---------------------------------------------------------------------------
@@ -263,6 +268,9 @@ def test_sft_config_defaults():
     assert cfg.max_steps == 1000
     assert cfg.learning_rate == 2e-5
     assert cfg.warmup_steps == 0
+    assert cfg.eval_on_start is False
+    assert cfg.eval_on_end is False
+    assert cfg.save_on_end is False
 
 
 def test_sft_config_custom_values():
@@ -281,34 +289,10 @@ def test_sft_config_custom_values():
 
 def _run_fake_trainer(monkeypatch, *, start_step=0, lr=1.0, config=None, **trainer_kwargs):
     """Run ``SFTTrainer`` on a zero-parameter stub model and mock optimizer; returns ``(trainer, optimizer)``."""
-    from ttml.modules import AbstractModuleBase
     from ttml.trainers import SFTConfig, SFTTrainer
 
-    class NoParamsModel(AbstractModuleBase):
-        def forward(self, input_ids, attention_mask):
-            return None
-
-    class MockOptimizer(ttml.optimizers.OptimizerBase):
-        """One param group; records the LR of every step()."""
-
-        def __init__(self):
-            super().__init__(ttml.NamedParameters())
-            self.lr, self.stepped_lrs = lr, []
-
-        def zero_grad(self):
-            pass
-
-        def step(self):
-            self.stepped_lrs.append(self.lr)
-
-        def get_group_lrs(self):
-            return [self.lr]
-
-        def set_group_lrs(self, lrs):
-            (self.lr,) = lrs
-
     monkeypatch.setattr("ttml.trainers.sft_trainer.profiler_marker", lambda *args, **kwargs: None)
-    optimizer = MockOptimizer()
+    optimizer = MockOptimizer(lr=lr)
     cfg = config or SFTConfig(max_steps=4, eval_interval=0, save_interval=0, disable_progress_bar=True)
     trainer = SFTTrainer(
         NoParamsModel(),
@@ -316,7 +300,7 @@ def _run_fake_trainer(monkeypatch, *, start_step=0, lr=1.0, config=None, **train
         None,
         cfg,
         optimizer=optimizer,
-        compute_loss_func=lambda logits, batch: _FakeTensor(1.0),
+        compute_loss_func=lambda logits, batch: FakeTensor(1.0),
         loss_composer=object(),
         **trainer_kwargs,
     )
