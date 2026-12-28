@@ -101,7 +101,7 @@ class ReluSquaredMLP:
         self.down_compute = ttnn.ComputeConfigDescriptor(math_fidelity=self.compute.math_fidelity)
 
     def _linear(self, x: ttnn.Tensor, w: ttnn.Tensor) -> ttnn.Tensor:
-        """``x @ w`` in bf16 on this MLP's grid, left in L1 for the next op."""
+        """``x @ w`` in bf16 on this MLP's grid, in DRAM: an L1 output could land on running dispatch CBs."""
         m_tiles = x.padded_shape[-2] // ttnn.TILE_SIZE
         k_tiles = w.padded_shape[-2] // ttnn.TILE_SIZE
         n_tiles = w.padded_shape[-1] // ttnn.TILE_SIZE
@@ -111,7 +111,6 @@ class ReluSquaredMLP:
             dtype=ttnn.bfloat16,
             program_config=_program_config(self.grid, m_tiles, k_tiles, n_tiles),
             compute_kernel_config=self.compute,
-            memory_config=ttnn.L1_MEMORY_CONFIG,
             sub_device_id=self.sub_device_id,
         )
 
