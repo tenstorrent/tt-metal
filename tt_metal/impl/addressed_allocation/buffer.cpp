@@ -6,12 +6,11 @@
 
 #include <algorithm>
 #include <mutex>
-#include <string_view>
 #include <utility>
 
 #include <tt_stl/assert.hpp>
 
-#include "impl/addressed_allocation/spanning_meshes.hpp"
+#include "impl/addressed_allocation/cross_allocator_placement.hpp"
 #include "impl/allocator/allocator.hpp"
 #include "impl/buffers/buffer_sharding_args_impl.hpp"
 
@@ -67,17 +66,16 @@ void append_mesh_tree(
     visit(*root, visit);
 }
 
-// Whether `mesh` has an allocator over `device`. Takes `what` as CrossAllocatorPlacement does.
-bool spans_device(const distributed::MeshDevice& mesh, const IDevice* device, std::optional<std::string_view> what) {
+// Whether `mesh` has an allocator over `device`. Throws when it does and has a sub-device manager loaded.
+bool spans_device(const distributed::MeshDevice& mesh, const IDevice* device) {
     const auto devices = mesh.get_devices();
     // An uninitialized mesh (e.g. the parent from create_unit_meshes) has no allocator.
     if (!mesh.is_initialized() || std::find(devices.begin(), devices.end(), device) == devices.end()) {
         return false;
     }
     TT_FATAL(
-        !what.has_value() || mesh.get_active_sub_device_manager_id() == mesh.get_default_sub_device_manager_id(),
-        "{} does not support a loaded sub-device manager",
-        what.value_or(""));
+        mesh.get_active_sub_device_manager_id() == mesh.get_default_sub_device_manager_id(),
+        "Allocation at a given address does not support a loaded sub-device manager");
     return true;
 }
 
@@ -88,8 +86,7 @@ std::mutex& cross_allocator_placement_mutex() {
 
 }  // namespace
 
-CrossAllocatorPlacement::CrossAllocatorPlacement(
-    IDevice& device, const AllocatorImpl* own, std::optional<std::string_view> what) :
+CrossAllocatorPlacement::CrossAllocatorPlacement(IDevice& device, const AllocatorImpl* own) :
     lock_(cross_allocator_placement_mutex()) {
     std::vector<IDevice*> chips{&device};
     if (const auto* mesh = dynamic_cast<const distributed::MeshDevice*>(&device)) {
@@ -107,7 +104,7 @@ CrossAllocatorPlacement::CrossAllocatorPlacement(
     for (IDevice* chip : chips) {
         add(chip->allocator_impl().get(), std::nullopt);
         for (const auto& mesh : meshes_) {
-            if (spans_device(*mesh, chip, what)) {
+            if (spans_device(*mesh, chip)) {
                 add(mesh->allocator_impl().get(), mesh->id());
             }
         }

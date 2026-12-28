@@ -499,8 +499,7 @@ std::vector<AllocatorImpl::RequestedRange> AllocatorImpl::requested_ranges(
                 other,
                 buffer_type == BufferType::DRAM
                     ? other.allocator->get_dram_occupants(range.request.begin, range.request.end)
-                    : other.allocator->get_l1_occupants(
-                          range.request.begin, range.request.end, cores, /*persistent_on_every_core=*/true));
+                    : other.allocator->get_l1_occupants(range.request.begin, range.request.end, cores));
         }
         return ranges;
     }
@@ -663,12 +662,9 @@ bool AllocatorImpl::Occupant::same_allocation(const Occupant& other) const {
 }
 
 std::vector<AllocatorImpl::Occupant> AllocatorImpl::get_l1_occupants(
-    DeviceAddr begin,
-    DeviceAddr end,
-    const std::optional<std::vector<CoreCoord>>& cores,
-    bool persistent_on_every_core) const {
+    DeviceAddr begin, DeviceAddr end, const std::optional<std::vector<CoreCoord>>& cores) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return this->own_l1_occupants(begin, end, cores, persistent_on_every_core);
+    return this->own_l1_occupants(begin, end, cores, /*persistent_on_every_core=*/true);
 }
 
 std::vector<AllocatorImpl::Occupant> AllocatorImpl::get_lockstep_l1_occupants(DeviceAddr begin, DeviceAddr end) const {

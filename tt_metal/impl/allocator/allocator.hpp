@@ -200,15 +200,11 @@ public:
         bool same_allocation(const Occupant& other) const;
         bool operator==(const Occupant&) const = default;
     };
-    // The L1 allocations this allocator holds overlapping [begin, end): the lockstep ones, and the per-core ones and
-    // persistent L1 on `cores` (on every core when nullopt). With `persistent_on_every_core`, persistent L1 on every
-    // core, as a lockstep placement checks it.
+    // The L1 allocations this allocator holds overlapping [begin, end) that a lockstep placement on `cores` (on every
+    // core when nullopt) must avoid: the lockstep ones, the per-core ones on `cores`, and persistent L1 on every core.
     std::vector<Occupant> get_l1_occupants(
-        DeviceAddr begin,
-        DeviceAddr end,
-        const std::optional<std::vector<CoreCoord>>& cores,
-        bool persistent_on_every_core = false) const;
-    // The two parts of get_l1_occupants, for a caller that asks core by core.
+        DeviceAddr begin, DeviceAddr end, const std::optional<std::vector<CoreCoord>>& cores) const;
+    // The lockstep ones, and the per-core ones and persistent L1 on `core`, for a per-core placement.
     std::vector<Occupant> get_lockstep_l1_occupants(DeviceAddr begin, DeviceAddr end) const;
     std::vector<Occupant> get_core_l1_occupants(DeviceAddr begin, DeviceAddr end, const CoreCoord& core) const;
     // The DRAM allocations this allocator holds overlapping [begin, end).
@@ -282,7 +278,8 @@ private:
         const std::optional<std::unordered_set<uint32_t>>& scoped_dependent_allocators);
     void allocate_per_core_l1_at(const Buffer& buffer, const std::vector<RequestedRange>& ranges);
     DeviceAddr allocate_dram_at(const Buffer& buffer, const RequestedRange& range);
-    // get_l1_occupants, its two parts and get_dram_occupants with mutex_ held.
+    // The occupants above with mutex_ held. Persistent L1 is that on `cores` (on every core when nullopt), or, with
+    // `persistent_on_every_core`, on every core, as a lockstep placement checks it.
     std::vector<Occupant> own_l1_occupants(
         DeviceAddr begin,
         DeviceAddr end,

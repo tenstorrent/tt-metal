@@ -21,8 +21,8 @@
 // allocation throws, naming what holds the range, and allocates nothing.
 //
 // Each range is checked and taken in one step, so threads that place at the same time through different MeshDevices
-// over the same chips never get overlapping ones. A buffer without an address is not covered: first fit can still put
-// it, then or later, over a range taken here through another allocator.
+// over the same chips never get overlapping ones. A buffer without an address and a PrefetcherPipeSpace are not
+// covered: either can still be put, then or later, over a range taken here through another allocator.
 //
 // DRAM: interleaved or sharded, one address on every bank. The DRAM allocator keeps one range for all of a chip's
 // banks, so the range is taken on every bank.

@@ -35,7 +35,7 @@
 #include "impl/buffers/buffer_sharding_args_impl.hpp"
 #include "impl/buffers/generate_buffer_page_mapping.hpp"
 #include <tt-metalium/experimental/addressed_allocation/buffer.hpp>
-#include "impl/addressed_allocation/spanning_meshes.hpp"
+#include "impl/addressed_allocation/cross_allocator_placement.hpp"
 #include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
 #include <tt-metalium/experimental/range_lockstep_allocation/buffer.hpp>
 
@@ -770,7 +770,7 @@ void BufferImpl::allocate_impl(Buffer& self) {
             TT_FATAL(
                 device_->get_active_sub_device_manager_id() == device_->get_default_sub_device_manager_id(),
                 "Allocation at a given address does not support a loaded sub-device manager");
-            const CrossAllocatorPlacement placement(*device_, allocator_, "Allocation at a given address");
+            const CrossAllocatorPlacement placement(*device_, allocator_);
             address_ = allocator_->allocate_buffer(&self, placement.others());
             requested_address_.reset();
         } else {

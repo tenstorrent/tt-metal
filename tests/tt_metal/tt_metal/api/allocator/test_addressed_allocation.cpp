@@ -152,13 +152,6 @@ experimental::PrefetcherPipeSpace pipe_space_on(distributed::MeshDevice& mesh) {
         });
 }
 
-// An address inside the persistent L1 pipe_space_on takes, which is free again.
-DeviceAddr pipe_space_l1(distributed::MeshDevice& mesh) {
-    const DeviceAddr alignment =
-        std::max(mesh.allocator()->get_alignment(BufferType::L1), mesh.allocator()->get_alignment(BufferType::DRAM));
-    return tt::align(DeviceAddr{pipe_space_on(mesh).buffer_address()}, alignment);
-}
-
 // One page on each of DRAM banks 0 and 1.
 BufferShardingArgs two_bank_args() {
     return BufferShardingArgs(
@@ -220,8 +213,7 @@ std::array<int, 3> place_concurrently(const First& first, const Second& second) 
             if (held.has_value()) {
                 placed[round]++;
             } else {
-                EXPECT_TRUE(contains(error, "is not free") || contains(error, "overlaps an existing L1 allocation"))
-                    << error;
+                EXPECT_TRUE(contains(error, "is not free")) << error;
             }
             meet(2 * round + 2);
         }
@@ -732,8 +724,7 @@ TEST_F(AddressedAllocationTest, PerCoreRefusesAnEmptyAddressMap) {
 
 // A pipe reserves persistent L1 on the mesh it is made on. A placement on the chip through any other allocator (the
 // chip's own, or another mesh's) is refused on the pipe's cores, allowed on a core the pipe does not use, and allowed
-// on the pipe's cores once the pipe is gone. The same holds the other way round, for a pipe made after the placement,
-// and for a pipe made on another mesh.
+// on the pipe's cores once the pipe is gone.
 TEST_F(AddressedAllocationTest, PlacementAvoidsAnotherAllocatorsPersistentL1) {
     auto parent = this->devices_[0];
     auto submesh = parent->create_submesh(distributed::MeshShape(1, 1));
@@ -744,37 +735,18 @@ TEST_F(AddressedAllocationTest, PlacementAvoidsAnotherAllocatorsPersistentL1) {
         device->allocator()->get_alignment(BufferType::L1), device->allocator()->get_alignment(BufferType::DRAM));
 
     DeviceAddr ring = 0;
-    uint32_t space_address = 0;
     {
         auto space = pipe_space_on(*parent);
-        space_address = space.buffer_address();
         auto pipe = space.create_pipe(kCore0, CoreRangeSet(CoreRange(kCore1)));
         ring = tt::align(pipe.buffer_address(), alignment);
         ASSERT_LT(ring + kPage, pipe.buffer_address() + pipe.ring_size());
 
         EXPECT_ANY_THROW(per_core_l1_at(device, kCore0, ring));
         EXPECT_ANY_THROW(l1_at(*submesh, ring));
-        const std::string error = error_of([&] { pipe_space_on(*submesh); });
-        EXPECT_TRUE(contains(error, "overlaps an existing L1 allocation")) << error;
         EXPECT_EQ(per_core::get_per_core_address(*per_core_l1_at(device, unused, ring), unused), ring);
     }
-    {
-        auto held = per_core_l1_at(device, kCore0, ring);
-        EXPECT_EQ(per_core::get_per_core_address(*held, kCore0), ring);
-        const std::string error = error_of([&] { pipe_space_on(*parent); });
-        EXPECT_TRUE(contains(error, "overlaps an existing L1 allocation")) << error;
-    }
-    {
-        auto held = l1_at(*submesh, ring);
-        EXPECT_EQ(held->address(), ring);
-        const std::string error = error_of([&] { pipe_space_on(*parent); });
-        EXPECT_TRUE(contains(error, "overlaps an existing L1 allocation")) << error;
-    }
-    {
-        auto held = per_core_l1_at(device, unused, ring);
-        EXPECT_EQ(pipe_space_on(*parent).buffer_address(), space_address);
-    }
-    EXPECT_EQ(pipe_space_on(*parent).buffer_address(), space_address);
+    EXPECT_EQ(per_core::get_per_core_address(*per_core_l1_at(device, kCore0, ring), kCore0), ring);
+    EXPECT_EQ(l1_at(*submesh, ring)->address(), ring);
 }
 
 // A chip mirrors the MeshBuffers of the meshes over it, but not what a mesh's allocator holds otherwise: a range taken
@@ -784,7 +756,7 @@ TEST_F(AddressedAllocationTest, PlacementAvoidsAMeshRangeNotMirroredOnTheChip) {
     auto& mesh = *this->devices_[0];
     auto submesh = mesh.create_submesh(distributed::MeshShape(1, 1));
     auto* device = mesh.impl().get_devices()[0];
-    const DeviceAddr base = pipe_space_l1(mesh);
+    const DeviceAddr base = free_l1(device, 1);
     auto expect_refused = [&](const std::string& holder) {
         const std::string per_core_error = error_of([&] { per_core_l1_at(device, kCore1, base); });
         EXPECT_TRUE(contains(per_core_error, holder)) << per_core_error;
@@ -792,8 +764,6 @@ TEST_F(AddressedAllocationTest, PlacementAvoidsAMeshRangeNotMirroredOnTheChip) {
         EXPECT_TRUE(contains(device_error, holder)) << device_error;
         const std::string submesh_error = error_of([&] { l1_at(*submesh, base); });
         EXPECT_TRUE(contains(submesh_error, holder)) << submesh_error;
-        const std::string space_error = error_of([&] { pipe_space_on(*submesh); });
-        EXPECT_TRUE(contains(space_error, "overlaps an existing L1 allocation")) << space_error;
     };
 
     {
@@ -816,7 +786,6 @@ TEST_F(AddressedAllocationTest, PlacementAvoidsAMeshRangeNotMirroredOnTheChip) {
     EXPECT_EQ(per_core::get_per_core_address(*per_core_l1_at(device, kCore1, base), kCore1), base);
     EXPECT_EQ(l1_at(device, base)->address(), base);
     EXPECT_EQ(l1_at(*submesh, base)->address(), base);
-    EXPECT_NO_THROW(pipe_space_on(*submesh));
 }
 
 // Of two threads that place over the same L1 through different allocators over a chip at the same time, one is placed
@@ -825,19 +794,15 @@ TEST_F(AddressedAllocationTest, ConcurrentPlacementsTakeARangeOnce) {
     auto& mesh = *this->devices_[0];
     auto submesh = mesh.create_submesh(distributed::MeshShape(1, 1));
     auto* device = mesh.impl().get_devices()[0];
-    const DeviceAddr base = pipe_space_l1(mesh);
     const auto crowded = crowded_mesh_over(
         mesh, [](IDevice* on) { return create(on, two_core_args(/*per_core_allocation=*/false), 2); });
+    const DeviceAddr base = free_l1(crowded.mesh.get(), 1);
 
     const auto on_mesh = [&] { return l1_at(static_cast<IDevice*>(&mesh), base); };
     const auto on_submesh = [&] { return l1_at(static_cast<IDevice*>(submesh.get()), base); };
     const auto on_core = [&] { return per_core_l1_at(device, kCore1, base); };
-    const auto pipe_on_mesh = [&] { return pipe_space_on(mesh); };
-    const auto pipe_on_submesh = [&] { return pipe_space_on(*submesh); };
     EXPECT_EQ(place_concurrently(on_mesh, on_submesh), kOneEachRound);
     EXPECT_EQ(place_concurrently(on_mesh, on_core), kOneEachRound);
-    EXPECT_EQ(place_concurrently(pipe_on_mesh, on_submesh), kOneEachRound);
-    EXPECT_EQ(place_concurrently(pipe_on_mesh, pipe_on_submesh), kOneEachRound);
 }
 
 namespace {
@@ -1063,7 +1028,7 @@ TEST_F(AddressedAllocationLockstepModeTest, PlacementAvoidsAnotherAllocatorsL1) 
     auto& mesh = *this->devices_[0];
     auto submesh = mesh.create_submesh(distributed::MeshShape(1, 1));
     auto* device = mesh.impl().get_devices()[0];
-    const DeviceAddr base = pipe_space_l1(mesh);
+    const DeviceAddr base = free_l1(device, 1);
 
     {
         auto held = l1_at(device, base);
@@ -1093,32 +1058,12 @@ TEST_F(AddressedAllocationLockstepModeTest, PlacementAvoidsAnotherAllocatorsL1) 
     EXPECT_EQ(l1_at(mesh, base)->address(), base);
 }
 
-// The same for a pipe's persistent L1, which is placed after the others.
-TEST_F(AddressedAllocationLockstepModeTest, PipeSpaceAvoidsAnotherAllocatorsL1) {
-    auto& mesh = *this->devices_[0];
-    auto submesh = mesh.create_submesh(distributed::MeshShape(1, 1));
-    auto* device = mesh.impl().get_devices()[0];
-    const DeviceAddr base = pipe_space_l1(mesh);
-
-    {
-        auto held = l1_at(device, base);
-        const std::string error = error_of([&] { pipe_space_on(mesh); });
-        EXPECT_TRUE(contains(error, "overlaps an existing L1 allocation")) << error;
-    }
-    {
-        auto held = l1_at(*submesh, base);
-        const std::string error = error_of([&] { pipe_space_on(mesh); });
-        EXPECT_TRUE(contains(error, "overlaps an existing L1 allocation")) << error;
-    }
-    EXPECT_NO_THROW(pipe_space_on(mesh));
-}
-
 TEST_F(AddressedAllocationLockstepModeTest, ConcurrentPlacementsTakeARangeOnce) {
     auto& mesh = *this->devices_[0];
     auto submesh = mesh.create_submesh(distributed::MeshShape(1, 1));
-    const DeviceAddr base = pipe_space_l1(mesh);
     const auto crowded = crowded_mesh_over(
         mesh, [](IDevice* on) { return create(on, two_core_args(/*per_core_allocation=*/false), 2); });
+    const DeviceAddr base = free_l1(crowded.mesh.get(), 1);
 
     const auto on_mesh = [&] { return l1_at(static_cast<IDevice*>(&mesh), base); };
     const auto on_submesh = [&] { return l1_at(static_cast<IDevice*>(submesh.get()), base); };

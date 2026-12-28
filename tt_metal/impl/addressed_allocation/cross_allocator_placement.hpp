@@ -6,8 +6,6 @@
 
 #include <memory>
 #include <mutex>
-#include <optional>
-#include <string_view>
 #include <vector>
 
 #include <tt-metalium/mesh/mesh_device.hpp>
@@ -26,9 +24,9 @@ namespace tt::tt_metal {
 // MeshDevice's API lock.
 class CrossAllocatorPlacement {
 public:
-    // Given `what`, throws, naming it, when a mesh over one of the chips has a sub-device manager loaded, whose
-    // allocators own L1 that none of the others reports.
-    CrossAllocatorPlacement(IDevice& device, const AllocatorImpl* own, std::optional<std::string_view> what);
+    // Throws when a mesh over one of the chips has a sub-device manager loaded, whose allocators own L1 that none of
+    // the others reports.
+    CrossAllocatorPlacement(IDevice& device, const AllocatorImpl* own);
 
     // The chips' own allocators and those of the meshes over each chip (every initialized mesh of the tree that spans
     // it: the root and its submeshes, recursively), without `own`. A mesh's allocator holds the mesh's persistent L1
