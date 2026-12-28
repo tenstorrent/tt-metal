@@ -38,7 +38,7 @@ from models.demos.ergo_d_p.tests.common import (
 )
 from models.demos.ergo_d_p.tt.checkpoint import ErgoCheckpoint
 from models.demos.ergo_d_p.tt.config import ErgoConfig
-from models.demos.ergo_d_p.tt.expert_placement import OnlineExpertSwaps, expert_counts, label_rows, owners
+from models.demos.ergo_d_p.tt.expert_placement import OnlineExpertSwaps, even_slices, expert_counts, label_rows, owners
 from models.demos.ergo_d_p.tt.kv_export import read_layer_kv
 from models.demos.ergo_d_p.tt.model import LABEL_SLICES, ErgoModel
 from models.demos.ergo_d_p.tt.moe import label_slot
@@ -88,7 +88,8 @@ def force_replicas(model, counts) -> list[int]:
         spares.append(target * moe.experts_per_chip + moe.homes_per_chip)
         owner[row, spares[-1]] = expert
         moves.append((layer_id, "copy", home, spares[-1]))
-    model.move_experts(moves, label_rows(owner, counts.shape[-1], moe.experts_per_chip, LABEL_SLICES))
+    taken = even_slices(owner, counts.shape[-1], moe.experts_per_chip, LABEL_SLICES)
+    model.move_experts(moves, label_rows(owner, taken, counts.shape[-1]))
     return spares
 
 
