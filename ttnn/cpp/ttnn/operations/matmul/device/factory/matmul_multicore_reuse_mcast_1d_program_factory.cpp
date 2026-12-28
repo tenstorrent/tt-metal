@@ -674,7 +674,7 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in0_
     if (fused_activation.has_value() && fused_activation.value().op_type != UnaryOpType::RELU) {
         using ttnn::operations::matmul::utilities::get_activation_params;
         const auto& activation = fused_activation.value();
-        const auto params = get_activation_params(activation);
+        const auto params = get_activation_params(activation, output_data_format);
         compute_named_compile_args["activation_type"] = static_cast<uint32_t>(params.type);
         compute_named_compile_args["activation_param0"] = params.param0;
         compute_named_compile_args["activation_param1"] = params.param1;
@@ -1629,7 +1629,7 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in1_
     if (fused_activation.has_value() && fused_activation.value().op_type != UnaryOpType::RELU) {
         using ttnn::operations::matmul::utilities::get_activation_params;
         const auto& activation = fused_activation.value();
-        const auto params = get_activation_params(activation);
+        const auto params = get_activation_params(activation, output_data_format);
         compute_named_compile_args["activation_type"] = static_cast<uint32_t>(params.type);
         compute_named_compile_args["activation_param0"] = params.param0;
         compute_named_compile_args["activation_param1"] = params.param1;
@@ -2470,7 +2470,7 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_gather_in0
         } else {
             mm_kernel_defines["SFPU_ACTIVATION"] = "1";
             using ttnn::operations::matmul::utilities::get_activation_params;
-            const auto params = get_activation_params(activation);
+            const auto params = get_activation_params(activation, output_data_format);
             compute_named_compile_args["activation_type"] = static_cast<uint32_t>(params.type);
             compute_named_compile_args["activation_param0"] = params.param0;
             compute_named_compile_args["activation_param1"] = params.param1;
@@ -4369,7 +4369,7 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifac
         }
         if (fused_activation.has_value() && fused_activation.value().op_type != UnaryOpType::RELU) {
             using ttnn::operations::matmul::utilities::get_activation_params;
-            const auto params = get_activation_params(fused_activation.value());
+            const auto params = get_activation_params(fused_activation.value(), output_data_format);
             compute_cta.insert({"activation_type", static_cast<uint32_t>(params.type)});
             compute_cta.insert({"activation_param0", params.param0});
             compute_cta.insert({"activation_param1", params.param1});
@@ -5046,7 +5046,7 @@ static ttnn::device_operation::ProgramArtifacts create_program_gather_in0_artifa
             } else {
                 mm_kernel_defines["SFPU_ACTIVATION"] = "1";
                 using ttnn::operations::matmul::utilities::get_activation_params;
-                const auto params = get_activation_params(fused_activation.value());
+                const auto params = get_activation_params(fused_activation.value(), output_data_format);
                 compute_cta.insert({"activation_type", static_cast<uint32_t>(params.type)});
                 compute_cta.insert({"activation_param0", params.param0});
                 compute_cta.insert({"activation_param1", params.param1});
@@ -6239,7 +6239,7 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifac
         }
         if (fused_activation.has_value() && fused_activation.value().op_type != UnaryOpType::RELU) {
             using ttnn::operations::matmul::utilities::get_activation_params;
-            const auto params = get_activation_params(fused_activation.value());
+            const auto params = get_activation_params(fused_activation.value(), output_data_format);
             compute_cta.insert({"activation_type", static_cast<uint32_t>(params.type)});
             compute_cta.insert({"activation_param0", params.param0});
             compute_cta.insert({"activation_param1", params.param1});

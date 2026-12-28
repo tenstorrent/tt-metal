@@ -1642,7 +1642,7 @@ static ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_in1_spe
     }
     if (fused_activation.has_value() && fused_activation.value().op_type != UnaryOpType::RELU) {
         using ttnn::operations::matmul::utilities::get_activation_params;
-        const auto params = get_activation_params(fused_activation.value());
+        const auto params = get_activation_params(fused_activation.value(), output_data_format);
         compute.compile_time_args.insert({"activation_type", static_cast<uint32_t>(params.type)});
         compute.compile_time_args.insert({"activation_param0", params.param0});
         compute.compile_time_args.insert({"activation_param1", params.param1});

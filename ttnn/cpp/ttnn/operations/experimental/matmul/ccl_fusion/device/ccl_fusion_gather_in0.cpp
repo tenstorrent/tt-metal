@@ -505,7 +505,7 @@ void create_program_gather_in0_descriptor(
         } else {
             mm_kernel_defines["SFPU_ACTIVATION"] = "1";
             using ttnn::operations::matmul::utilities::get_activation_params;
-            const auto params = get_activation_params(activation);
+            const auto params = get_activation_params(activation, output_data_format);
             compute_named_compile_args["activation_type"] = static_cast<uint32_t>(params.type);
             compute_named_compile_args["activation_param0"] = params.param0;
             compute_named_compile_args["activation_param1"] = params.param1;

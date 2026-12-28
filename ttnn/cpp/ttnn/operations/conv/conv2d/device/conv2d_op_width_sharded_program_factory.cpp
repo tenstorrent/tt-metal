@@ -392,8 +392,10 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor(
 
     bool pack_relu = fused_activation.has_value() && fused_activation.value().op_type == unary::UnaryOpType::RELU;
     if (fused_activation.has_value() && !pack_relu) {
+        // With fp32 DEST the activation reads float32 data, for which ckernel_sfpu_hardshrink.h takes an fp32 lambda.
+        const auto activation_dtype = fp32_dest_acc_en ? tt::tt_metal::DataType::FLOAT32 : output.dtype();
         compute_defines.merge(ttnn::operations::unary::utils::get_defines(
-            fused_activation.value().op_type, fused_activation.value().params, "ACTIVATION", "i"));
+            fused_activation.value().op_type, fused_activation.value().params, "ACTIVATION", "i", activation_dtype));
     }
 
     ttnn::operations::compute_throttle_utils::throttle_mm_perf(
