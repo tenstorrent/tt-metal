@@ -82,7 +82,7 @@ class DataTransferBlocks:
         l1_format: DataFormat,
         src_format: Optional[DataFormat] = None,
         *,
-        transpose: Transpose = Transpose.No,
+        transpose: Union[bool, Transpose] = Transpose.No,
         geometry: Geometry = Geometry(),
     ) -> torch.Tensor:
         """Values visible in SrcA after unpacking `l1_bytes` from L1."""
@@ -96,7 +96,7 @@ class DataTransferBlocks:
         l1_format: DataFormat,
         src_format: Optional[DataFormat] = None,
         *,
-        transpose: Transpose = Transpose.No,
+        transpose: Union[bool, Transpose] = Transpose.No,
         geometry: Geometry = Geometry(),
     ) -> torch.Tensor:
         """Values visible in SrcB. SrcA and SrcB share the datum layout."""

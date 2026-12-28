@@ -227,6 +227,14 @@ def test_unpack_transpose_no_leaves_the_tile_alone():
     assert torch.equal(got, values)
 
 
+def test_unpack_transpose_takes_a_bool_as_the_enum_it_stands_for():
+    """True is Transpose.Yes and False is Transpose.No, not an untransposed
+    tile for both because neither equals the enum."""
+    for flag, enum in ((True, Transpose.Yes), (False, Transpose.No)):
+        assert torch.equal(_unpack_with(flag)[1], _unpack_with(enum)[1])
+    assert not torch.equal(_unpack_with(True)[1], _unpack_with(False)[1])
+
+
 def test_unpack_transpose_refuses_a_partial_tile():
     l1 = QUASAR.pack_to_l1(
         torch.arange(512.0), DataFormat.Float16, geometry=Geometry(num_faces=2)

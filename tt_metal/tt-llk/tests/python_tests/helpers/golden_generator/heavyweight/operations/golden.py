@@ -238,9 +238,10 @@ class Golden:
         into: Slot,
         index: int,
         src_format: Optional[DataFormat],
-        transpose: Transpose,
+        transpose: Union[bool, Transpose],
     ) -> Step:
         """One unpack step, L1 -> `register`."""
+        transpose = Transpose(transpose)
         l1_format = cfg.in_formats[index]
         fmt = src_format or self._default_src_format(cfg, index)
         # Attribute references, not string names, so a rename fails at lint time.
@@ -289,7 +290,7 @@ class Golden:
         into: Slot = Reg.SRC_A,
         index: int = 0,
         src_format: Optional[DataFormat] = None,
-        transpose: Transpose = Transpose.No,
+        transpose: Union[bool, Transpose] = Transpose.No,
     ) -> Step:
         """Unpack the L1 buffer in `source` into srcA."""
         return self._l1_to_register(
@@ -303,7 +304,7 @@ class Golden:
         into: Slot = Reg.SRC_B,
         index: int = 1,
         src_format: Optional[DataFormat] = None,
-        transpose: Transpose = Transpose.No,
+        transpose: Union[bool, Transpose] = Transpose.No,
     ) -> Step:
         """Unpack the L1 buffer in `source` into srcB."""
         return self._l1_to_register(

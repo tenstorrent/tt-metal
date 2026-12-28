@@ -198,7 +198,7 @@ class Unpack:
         l1_format: DataFormat,
         src_format: Optional[DataFormat] = None,
         geometry: Geometry = Geometry(),
-        transpose: Transpose = Transpose.No,
+        transpose: Union[bool, Transpose] = Transpose.No,
     ) -> torch.Tensor:
         """Read L1, then apply src-register storage precision.
 
@@ -268,8 +268,9 @@ class Unpack:
                 )
             )
         values = self.l1.read(l1_bytes, l1_format, geometry)
-        # Compared as the enum, since Transpose.No is truthy.
-        if transpose == Transpose.Yes:
+        # A bool becomes the enum, which is then compared, since Transpose.No
+        # is truthy.
+        if Transpose(transpose) == Transpose.Yes:
             if (geometry.num_faces, geometry.face_r_dim) != (
                 MAX_NUM_FACES,
                 MAX_FACE_R_DIM,

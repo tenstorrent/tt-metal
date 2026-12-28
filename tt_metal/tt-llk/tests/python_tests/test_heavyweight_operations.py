@@ -822,6 +822,23 @@ def test_a_transposed_srcA_matmul_transposes_each_b_tile_in_place():
     assert not torch.equal(got, a @ b)
 
 
+def test_a_matmul_spec_takes_a_bool_transpose_as_the_enum():
+    """MatmulSpec(fidelity, True) transposes SrcA as Transpose.Yes does."""
+    a = torch.arange(1.0, 32 * 32 + 1).reshape(32, 32) % 7 - 3
+    b = torch.arange(1.0, 32 * 32 + 1).reshape(32, 32) % 5 - 2
+    outs = [
+        get_golden(MatmulSpec(MathFidelity.HiFi4, transpose), QUASAR).run(
+            [_tilize(a), _tilize(b)],
+            DataFormat.Float32,
+            DataFormat.Float32,
+            dest_acc=True,
+        )
+        for transpose in (True, Transpose.Yes)
+    ]
+    assert torch.equal(outs[0], outs[1])
+    assert torch.equal(_untilize(outs[0].flatten()), a @ b.T)
+
+
 def test_matmul_transpose_takes_the_enum_not_its_truthiness():
     """Transpose.No is truthy, so a plain ``if`` would transpose it too."""
     a = torch.arange(1.0, 32 * 32 + 1).reshape(32, 32) % 7 - 3

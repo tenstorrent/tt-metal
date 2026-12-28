@@ -5,7 +5,7 @@
 
 from dataclasses import dataclass
 from functools import lru_cache, partial
-from typing import TYPE_CHECKING, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Optional, Sequence, Tuple, Union
 
 import torch
 from helpers.format_config import DataFormat
@@ -119,14 +119,15 @@ class MatmulGolden(Golden):
     def __init__(
         self,
         math_fidelity: MathFidelity = MathFidelity.HiFi4,
-        transpose_srcA: Transpose = Transpose.No,
+        transpose_srcA: Union[bool, Transpose] = Transpose.No,
         arch: Optional["Arch"] = None,
         blocks=None,
     ):
-        """`transpose_srcA` transposes every tile unpacked into SrcA, so B."""
+        """`transpose_srcA` transposes every tile unpacked into SrcA, so B. A
+        bool is taken as the `Transpose` it stands for."""
         super().__init__(arch, blocks)
         self.math_fidelity = math_fidelity
-        self.transpose_srcA = transpose_srcA
+        self.transpose_srcA = Transpose(transpose_srcA)
 
     def src_formats(self, cfg: OpConfig) -> Tuple[DataFormat, DataFormat]:
         """The src format each register holds, as ``(srcA, srcB)``.
