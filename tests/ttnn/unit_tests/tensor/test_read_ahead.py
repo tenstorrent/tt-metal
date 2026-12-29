@@ -77,6 +77,52 @@ def test_read_ahead_stops_reads_in_flight_on_early_exit(tmp_path, monkeypatch):
     assert bytes_read < size + size // 2
 
 
+def test_read_ahead_early_exit_waits_only_for_the_read_in_flight(tmp_path, monkeypatch):
+    # File 1's first chunk is held in storage while the caller leaves after file 0. The exit blocks until
+    # that one chunk returns, then finishes without reading any more of file 1 and leaves no threads.
+    chunk = 4096
+    monkeypatch.setattr(ttnn.operations.core, "_READ_AHEAD_CHUNK_BYTES", chunk)
+    paths = _write_files(tmp_path, 3, size=4 * chunk)
+    held = os.path.realpath(paths[1])
+
+    entered = threading.Event()
+    gate = threading.Event()
+    lock = threading.Lock()
+    held_offsets = []
+    real_preadv = os.preadv
+
+    def gated_preadv(fd, buffers, offset, *args):
+        if os.readlink(f"/proc/self/fd/{fd}") == held:
+            with lock:
+                held_offsets.append(offset)
+            if offset == 0:
+                entered.set()
+                assert gate.wait(timeout=30), "the held read was never released"
+        return real_preadv(fd, buffers, offset, *args)
+
+    monkeypatch.setattr(os, "preadv", gated_preadv)
+    exited = threading.Event()
+
+    def caller():
+        with ttnn.operations.core._read_ahead(paths, depth=2) as files:
+            next(files)
+            entered.wait(timeout=30)
+        exited.set()
+
+    thread = threading.Thread(target=caller)
+    thread.start()
+    try:
+        assert entered.wait(timeout=30)
+        assert not exited.wait(timeout=0.2), "the exit did not wait for the read in flight"
+    finally:
+        gate.set()
+    assert exited.wait(timeout=5), "the exit kept waiting after the read in flight returned"
+    thread.join()
+
+    assert held_offsets == [0]
+    assert not _read_ahead_threads()
+
+
 def test_read_ahead_rejects_zero_depth(tmp_path, expect_error):
     with expect_error(ValueError, "depth must be at least 1"):
         with ttnn.operations.core._read_ahead(_write_files(tmp_path, 1), depth=0):

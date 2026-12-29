@@ -830,7 +830,13 @@ def _read_ahead(file_names, *, depth: int = 8):
 
     The data lives in the kernel's page cache rather than in buffers held here, so it costs no
     memory the kernel cannot reclaim. A file that fails to read or is evicted before use is simply
-    read again by the caller's load.
+    read again by the caller's load. Files are copied with preadv because ``posix_fadvise`` with
+    ``POSIX_FADV_WILLNEED`` barely filled the cache from cold local NVMe or weka when measured.
+
+    Leaving the context early starts no further reads but waits for each read already in flight to
+    return, so no reader thread outlives the context. Each read in flight is one chunk of at most
+    8 MiB. A read that stalls in storage delays the exit until it returns, as it would delay the
+    caller's own load of that file.
 
     Args:
         file_names (Sequence[str | pathlib.Path]): the files, in the order they will be loaded. The list is
