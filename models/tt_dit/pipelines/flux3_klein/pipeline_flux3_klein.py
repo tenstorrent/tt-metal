@@ -236,7 +236,6 @@ class Flux3KleinPipeline:
         )
         self._null_text = self._prompt_encoder.encode("") if "base" in snapshots else None
         self._upsampler = Flux3KleinSharedUpsampler(mesh_device) if upsample else None
-        self._last_size = None
 
     @classmethod
     def create(cls, mesh_device: ttnn.MeshDevice, *, models: tuple[str, ...] = ("distilled",), **kwargs):
@@ -279,13 +278,13 @@ class Flux3KleinPipeline:
             if not isinstance(reference, Image.Image):
                 reference = Image.open(reference)
         timings = {}
-        # Wormhole DRAM does not hold every size's DiT and VAE ping-pong buffers at once: after 1024 and 2048 with
-        # references, a 4096 decode no longer finds a contiguous block. Both caches are untraced, so a size change
-        # drops them and the new size allocates its own.
-        if not is_blackhole() and size != self._last_size:
+        # Wormhole DRAM does not hold the ping-pong buffers of earlier requests through a 4096 denoise: they are keyed
+        # by shape (size, reference canvas, token count), so the 4096 decode's (160 MiB a bank) and the previous
+        # request's DiT buffers stay allocated, and with 4096 step caching the denoise of a 4096 request with a
+        # reference no longer finds a contiguous block. Both caches are untraced, so every request starts without them.
+        if not is_blackhole():
             self._ccl.release_ping_pong_buffers()
             self._vae.release_ping_pong_buffers()
-        self._last_size = size
 
         t0 = time.time()
         prompt = request.prompt if self._upsampler is None else self._upsampler(request.prompt, reference)
@@ -315,6 +314,9 @@ class Flux3KleinPipeline:
             canvas = prepare_reference(reference)
             h, w = latent_shape(canvas.height, canvas.width)
             image_cond = (self._vae.encode(canvas), reference_ids(h, w, 0))
+            # the encoder's ping-pong buffers are sized by the reference canvas and would stay through the denoise
+            if not is_blackhole():
+                self._vae.release_ping_pong_buffers()
         self._sync_stage()
         timings["encode_reference"] = time.time() - t0
 
