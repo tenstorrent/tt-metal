@@ -402,7 +402,7 @@ PERF_TEST_SCHEMAS = {
         },
     },
     "perf_eltwise_binary_sfpu": {
-        "version": 8,
+        "version": 9,
         "columns": [
             "approx_mode",
             "block_ct_dim",
@@ -434,13 +434,17 @@ PERF_TEST_SCHEMAS = {
             "output_num_blocks",
             "output_num_tiles_in_block",
             "sfpu_bcast_dim",
+            "sfpu_bcast_normalize",
             "sign_magnitude",
             "tile_cnt",
             "unpack_to_dest",
+            "vector_mode",
             "zero_point_bits",
         ],
         "aliases": {"formats.sfpu_math": "formats.sfpu_src"},
         "test_name_aliases": {"perf_eltwise_binary_sfpu": "perf_eltwise_binary_sfpu"},
+        # A baseline without vector_mode ran VectorMode.RC, so the perf gate matches it there.
+        "column_defaults": {"vector_mode": "VectorMode.RC"},
     },
     "perf_eltwise_mul_scalar_block": {
         "version": 1,
@@ -3358,10 +3362,11 @@ PERF_TEST_SCHEMAS_QSR = {
         "test_name_aliases": {"perf_pack_untilize_quasar": "perf_pack_untilize_quasar"},
     },
     "perf_reduce_quasar": {
-        "version": 7,
+        "version": 8,
         "columns": [
             "block_ct_dim",
             "block_rt_dim",
+            "dense_tiles",
             "dest_acc",
             "dest_sync",
             "face_c_dim",

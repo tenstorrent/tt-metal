@@ -147,7 +147,7 @@ static_assert(
 
 // True when ACTIVITY_BASED_PLL_DROOP_CTRL_1 reads 0 on all four NEOs. Reads NEO MMIO: DM0 calls it at boot.
 inline bool droop_ctrl_at_reset() {
-    constexpr uintptr_t droop_ctrl_1_regs[] = {
+    static constexpr uintptr_t droop_ctrl_1_regs[] = {
         NEO_REGS_0__LOCAL_REGS_DEBUG_REGS_ACTIVITY_BASED_PLL_DROOP_CTRL_1_REG_ADDR,
         NEO_REGS_1__LOCAL_REGS_DEBUG_REGS_ACTIVITY_BASED_PLL_DROOP_CTRL_1_REG_ADDR,
         NEO_REGS_2__LOCAL_REGS_DEBUG_REGS_ACTIVITY_BASED_PLL_DROOP_CTRL_1_REG_ADDR,

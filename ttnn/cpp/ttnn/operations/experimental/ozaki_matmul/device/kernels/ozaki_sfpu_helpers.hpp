@@ -58,6 +58,62 @@ inline void set_binop_addr_mods() {
     addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
 }
 
+#ifdef DISABLE_SFPLOADMACRO
+// Non-macro fallback used when TT_METAL_DISABLE_SFPLOADMACRO=1 (e.g. ttsim).
+// Mirrors the SFPLOADMACRO path's op-selection and replay-buffer APIs using plain
+// SFPLOAD / SFPMAD|SFPADD|SFPMUL / SFPSTORE instructions.
+inline std::uint32_t g_binop_op = 0u;
+
+inline void cfg_binop_macro(const std::uint32_t op) {
+    set_binop_addr_mods();
+    g_binop_op = op;
+}
+
+template <int TILE_STRIDE, bool REVERSE>
+inline void binop_emit_one_vec(const std::uint32_t op) {
+    constexpr std::uint32_t kStrideRows = TILE_STRIDE * kDestRowsPerFp32Tile;
+    constexpr std::uint32_t kSrcOperandOffset = REVERSE ? 0u : kStrideRows;
+    constexpr std::uint32_t kDstOperandOffset = REVERSE ? kStrideRows : 0u;
+
+    TTI_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::DEFAULT, ADDR_MOD_7, kDstOperandOffset);
+    TTI_SFPLOAD(p_sfpu::LREG1, InstrModLoadStore::DEFAULT, ADDR_MOD_7, kSrcOperandOffset);
+    if (op == 0u) {
+        TTI_SFPMAD(p_sfpu::LREG1, p_sfpu::LCONST_neg1, p_sfpu::LREG0, p_sfpu::LREG0, 0);
+    } else if (op == 1u) {
+        TTI_SFPADD(p_sfpu::LREG1, p_sfpu::LCONST_1, p_sfpu::LREG0, p_sfpu::LREG0, 0);
+    } else {
+        TTI_SFPMUL(p_sfpu::LREG1, p_sfpu::LREG0, p_sfpu::LCONST_0, p_sfpu::LREG0, 0);
+    }
+    TTI_SFPNOP;
+    TTI_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::DEFAULT, ADDR_MOD_6, kDstOperandOffset);
+}
+
+template <int TILE_STRIDE, bool REVERSE>
+inline void binop_macro_d() {
+    const std::uint32_t op = g_binop_op;
+    set_binop_addr_mods();
+    load_replay_buf<Exec>(0, 5, [op] { binop_emit_one_vec<TILE_STRIDE, REVERSE>(op); });
+    for (std::uint32_t i = 1u; i < kSfpiVectorsPerFp32Tile; ++i) {
+        TTI_REPLAY(0, 5, 0, 0);
+    }
+    TTI_SFPNOP;
+}
+
+template <int TILE_STRIDE, bool REVERSE>
+inline void load_binop_macro_replay() {
+    const std::uint32_t op = g_binop_op;
+    set_binop_addr_mods();
+    load_replay_buf<NoExec>(0, 5, [op] { binop_emit_one_vec<TILE_STRIDE, REVERSE>(op); });
+}
+
+template <int DUMMY = 0>
+inline void binop_macro_d_fast() {
+    for (std::uint32_t i = 0u; i < kSfpiVectorsPerFp32Tile; ++i) {
+        TTI_REPLAY(0, 5, 0, 0);
+    }
+    TTI_SFPNOP;
+}
+#else
 // Programs Blackhole SFPLOADMACRO sequences 2 & 3 for fast 2-cycle/vector binary ops on FP32 DEST:
 //   op == 0: dst_a -= dst_b  (SUB, via SFPMAD: LREG3/4 * -1 + LREG0)
 //   op == 1: dst_a += dst_b  (ADD, via SFPADD: LREG3/4 *  1 + LREG0)
@@ -197,6 +253,7 @@ inline void binop_macro_d_fast() {
     TTI_SFPNOP;
     TTI_SFPNOP;
 }
+#endif  // DISABLE_SFPLOADMACRO
 
 // Computes per-column `max(|x|)` across all 32 rows of DEST[0] and broadcasts the result
 // back to all 32 rows of DEST[0].

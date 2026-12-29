@@ -121,7 +121,17 @@ struct MoEBlockConfig {
     // back to back, each chunk in main's rotated layout with its own actual_start / actual_end (the forward's metadata
     // words).
     uint32_t forward_chunks = 1;
+    // Prefer a whole number of row blocks per chunk to support every packed prefix.
+    bool chunk_aligned = false;
     uint32_t splits() const { return chunk_splits == 0 ? 1u : chunk_splits; }
+    // Only a split holding whole chunks can have a local live-chunk count.
+    uint32_t chunks_per_split() const {
+        return chunk_aligned && !pad_tokens && forward_chunks % splits() == 0 ? forward_chunks / splits() : 0;
+    }
+    bool aligns_chunks(uint32_t blocks) const {
+        const auto chunks = chunks_per_split();
+        return chunks && blocks % chunks == 0;
+    }
     // the tokens the ops run: the chunk and its padding rows
     uint32_t plan_tokens() const { return chunk_tokens + pad_tokens; }
     // the tokens every op is planned for: one split's

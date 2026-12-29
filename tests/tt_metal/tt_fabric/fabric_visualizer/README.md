@@ -42,8 +42,8 @@ fabric_visualizer/
 | `fabric_visualizer_common_unit_tests` | `common/unit/` | The serializer's generic rules, TypeScript emitter, and enum/kind spellings. Links no `tt_metal`. |
 | `fabric_manifest_unit_tests` | `manifest/unit/`, `manifest/support/` | The manifest's model, writer, reader, and validators, on hand-built facts. |
 | `fabric_capture_unit_tests` | `capture/unit/` | Matching a plan to the chips, the capture's files, and its record. |
-| `fabric_decode_unit_tests` | `decode/unit/` | Typed read, value interpreters and `DecodedFile` / `.d.ts` emission (including exact match against `ui/js/decoded_types.d.ts`), stream registers and `uncredited_at_peer`, and mesh geometry. |
-| `ui/run_ui_checks.sh` | `ui/test_capture_model.mjs` | `tsc --noEmit` across all UI JS modules and tests, plus Node unit tests for `describeDecodedFile`, variant narrowing, multi-rank `buildCaptureModel`, and `loadCapture`. Runs via the `fabric-visualizer-ui-checks` pre-commit hook. |
+| `fabric_decode_unit_tests` | `decode/unit/` | Typed read, value interpreters and `DecodedFile` / `.d.ts` emission, stream registers and `uncredited_at_peer`, and mesh geometry. |
+| `ui/run_ui_checks.sh` | `ui/test_capture_model.mjs` | `tsc --noEmit` across all UI JS modules and tests, plus Node unit tests for `describeDecodedFile`, variant narrowing, multi-rank `buildCaptureModel`, and `loadCapture`. Runs via the `fabric-visualizer-ui-checks` pre-commit hook. Set `BUILD_DIR` to a configured tree to [check freshly generated declarations](../../../../tt_metal/fabric/debug/visualizer/ui/docs/MODEL.md#compile-time-contract-sync). |
 
 ## Device tests
 

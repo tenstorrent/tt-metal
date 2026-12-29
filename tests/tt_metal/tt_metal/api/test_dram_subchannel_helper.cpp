@@ -196,7 +196,7 @@ constexpr EndpointTable kRelocatedEndpoints = {{{0, 2}, {1, 2}, {1, 2}, {1, 2}, 
 tt::umd::SocDescriptor with_dram_harvesting_mask(const metal_SocDescriptor& live, size_t dram_harvesting_mask) {
     tt::ChipInfo chip_info;
     chip_info.noc_translation_enabled = true;
-    chip_info.harvesting_masks = live.harvesting_masks;
+    chip_info.harvesting_masks = live.get_harvesting_masks();
     chip_info.harvesting_masks.dram_harvesting_mask = dram_harvesting_mask;
     return tt::umd::SocDescriptor(
         std::make_shared<const tt::umd::SocArchDescriptor>(live.get_dram_metadata_yaml_path()), chip_info);
@@ -283,8 +283,8 @@ TEST(BlackholeGddrMpfePort, MirroredOnChannelsFourToSeven) {
 TEST_F(DramSubchannelHelperFixture, MpfePortFollowsPhysicalChannelWhenDramIsHarvested) {
     const auto& soc_desc = MetalContext::instance().get_cluster().get_soc_desc(this->device().get_device_ids()[0]);
     tt::ChipInfo chip_info{};
-    chip_info.noc_translation_enabled = soc_desc.noc_translation_enabled;
-    chip_info.harvesting_masks = soc_desc.harvesting_masks;
+    chip_info.noc_translation_enabled = soc_desc.get_noc_translation_enabled();
+    chip_info.harvesting_masks = soc_desc.get_harvesting_masks();
     chip_info.harvesting_masks.dram_harvesting_mask = 0x2;
     const tt::umd::SocDescriptor harvested_umd(
         std::make_shared<tt::umd::SocArchDescriptor>(soc_desc.get_dram_metadata_yaml_path()), chip_info);

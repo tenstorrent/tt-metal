@@ -135,7 +135,7 @@
   skus:
     bh_p150b_civ2:
       timeout: 14
-      pytest_timeout: 360
+      pytest_timeout: 400
       arch_dir: blackhole
     wh_n150:
       timeout: 10

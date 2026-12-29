@@ -69,11 +69,11 @@ bool is_in_core_memory(
     uint64_t memory_size = 0;
     switch (core.core_type) {
         case tt::CoreType::TENSIX:
-        case tt::CoreType::WORKER: memory_size = soc_desc.worker_l1_size; break;
+        case tt::CoreType::WORKER: memory_size = soc_desc.get_worker_l1_size(); break;
         case tt::CoreType::ETH:
         case tt::CoreType::ACTIVE_ETH:
-        case tt::CoreType::IDLE_ETH: memory_size = soc_desc.eth_l1_size; break;
-        case tt::CoreType::DRAM: memory_size = soc_desc.dram_bank_size; break;
+        case tt::CoreType::IDLE_ETH: memory_size = soc_desc.get_eth_l1_size(); break;
+        case tt::CoreType::DRAM: memory_size = soc_desc.get_dram_bank_size(); break;
         default: return false;
     }
     return (addr < memory_size) && (size <= (memory_size - addr));
@@ -334,7 +334,7 @@ void Cluster::validate_harvesting_masks() const {
     // Metal expects all chips to have same number of harvested cores for a given core type
     std::optional<HarvestingMasks> harvesting_mask_tracker = std::nullopt;
     for (const auto device_id : this->user_exposed_chip_ids()) {
-        HarvestingMasks masks = sdesc_per_chip_.at(device_id).harvesting_masks;
+        HarvestingMasks masks = sdesc_per_chip_.at(device_id).get_harvesting_masks();
         if (!harvesting_mask_tracker.has_value()) {
             harvesting_mask_tracker = masks;
         } else {
@@ -479,7 +479,7 @@ void Cluster::get_metal_desc_from_tt_desc() {
             dram_metadata_yaml_path = default_dram_metadata_yaml;
         }
         const bool fully_backed =
-            emulator_model != nullptr && tt_metal::quasar_emu::backs_declared_dram(umd_soc.dram_bank_size);
+            emulator_model != nullptr && tt_metal::quasar_emu::backs_declared_dram(umd_soc.get_dram_bank_size());
         std::optional<uint64_t> dram_view_size_limit;
         if (emulator_model != nullptr && !fully_backed && !dram_uncapped) {
             dram_view_size_limit = emulator_model->dram_size_per_channel;

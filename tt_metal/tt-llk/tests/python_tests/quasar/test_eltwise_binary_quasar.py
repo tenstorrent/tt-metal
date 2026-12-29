@@ -6,7 +6,8 @@ from helpers.constraints import get_valid_math_fidelities
 from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generator.heavyweight.operations import (
     QUASAR,
-    Op,
+    EltwiseBinarySpec,
+    FoldLayout,
     get_golden,
 )
 from helpers.llk_params import (
@@ -63,7 +64,11 @@ from helpers.test_variant_parameters import (
     UNPACK_TRANS_WITHIN_FACE,
     generate_input_dim,
 )
-from helpers.tile_constants import SUPPORTED_TILE_SIZES, is_mx_unsupported_tile_dims
+from helpers.tile_constants import (
+    SUPPORTED_TILE_SIZES,
+    TINY_NX16_TILE_SIZES,
+    is_mx_unsupported_tile_dims,
+)
 from helpers.tile_shape import construct_tile_shape
 from helpers.utils import passed_test, result_tensor
 
@@ -337,7 +342,7 @@ def test_eltwise_binary(
     if not is_perf:
         skip_if_direct_golden_unsupported("the heavyweight eltwise golden")
     if not is_perf and should_compute_direct_golden():
-        generate_golden = get_golden(Op.EltwiseBinary, QUASAR, mathop, math_fidelity)
+        generate_golden = get_golden(EltwiseBinarySpec(mathop, math_fidelity), QUASAR)
         # Packed once and shared. The golden reads these images and the
         # StimuliConfig writes the same bytes to L1 verbatim, so the device sees
         # exactly what the golden saw and nothing is packed twice.
@@ -354,7 +359,7 @@ def test_eltwise_binary(
             dest_acc=(dest_acc == DestAccumulation.Yes),
             num_faces=num_faces,
             face_r_dim=tile_shape.face_r_dim,
-            num_tiles_per_output=num_tiles_per_accumulation,
+            layout=FoldLayout(num_tiles_per_output=num_tiles_per_accumulation),
             # No dense_layout: L1 images state their own layout.
         )
 
@@ -533,6 +538,37 @@ def test_eltwise_binary_dest_depth_quasar(
         False,
         (32, 32),
         False,
+        [PerfRunType.L1_TO_L1],
+        1,
+    )
+
+
+@pytest.mark.quasar
+@parametrize(
+    formats=input_output_formats([DataFormat.Float16_b]),
+    mathop=[MathOperation.Elwadd, MathOperation.Elwsub, MathOperation.Elwmul],
+    dest_sync=lambda: quasar_dest_sync_modes(),
+    tile_dimensions=TINY_NX16_TILE_SIZES,
+    input_dimensions=runtime(
+        lambda dest_sync, tile_dimensions: generate_reduced_input_dimensions(
+            DestAccumulation.No, dest_sync, construct_tile_shape(tile_dimensions)
+        )
+    ),
+)
+def test_eltwise_binary_nx16_quasar(
+    formats, mathop, dest_sync, tile_dimensions, input_dimensions
+):
+    """Functional-only regression for the Nx16 Dest tile stride."""
+    test_eltwise_binary(
+        formats,
+        mathop,
+        MathFidelity.LoFi,
+        dest_sync,
+        DestAccumulation.No,
+        input_dimensions,
+        False,  # acc_to_dest
+        tile_dimensions,
+        False,  # enable_direct_indexing
         [PerfRunType.L1_TO_L1],
         1,
     )

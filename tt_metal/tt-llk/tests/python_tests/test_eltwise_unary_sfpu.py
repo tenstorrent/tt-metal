@@ -2692,9 +2692,6 @@ def build_eltwise_unary_sfpu_config(
     )
 
 
-# Inputs at or below this one store 0: the exp leaf's biased exponent 127 - |z| log2(e) drops below 1, so
-# e^-|z| is 0, as in stock's sigmoid. The exact result there is a tiny normal; it is not scored.
-_QUICK_GELU_LOGISTIC_FLUSH_INPUT = -51.5
 # An exact result this close (relative) above the smallest normal may be stored as 0 by the last multiply.
 _QUICK_GELU_BOUNDARY_BAND = 2.0**-12
 
@@ -2721,16 +2718,13 @@ def test_eltwise_unary_sfpu_quick_gelu_every_bf16_input(dest_acc):
     )
     values = (torch.arange(65536, dtype=torch.int32) << 16).view(torch.float32)
     values = torch.sort(values[torch.isfinite(values)]).values
-    inputs = torch.cat([values, torch.zeros(65536 - values.numel())])
     golden, result = golden.flatten().to(torch.bfloat16), result.flatten().to(
         torch.bfloat16
     )
     tiny = torch.finfo(torch.float32).tiny
     magnitude = golden.float().abs()
-    scored = (
-        (magnitude >= tiny * (1 + _QUICK_GELU_BOUNDARY_BAND))
-        & (inputs > _QUICK_GELU_LOGISTIC_FLUSH_INPUT)
-        & torch.isfinite(golden.float())
+    scored = (magnitude >= tiny * (1 + _QUICK_GELU_BOUNDARY_BAND)) & torch.isfinite(
+        golden.float()
     )
     scored[values.numel() :] = False
     steps = ulp_distance(golden, result)[scored]

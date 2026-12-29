@@ -10,7 +10,8 @@ Orchestrates: tt-smi snapshot validation, direct FW-telemetry-table reads,
 reset stability loop, tt-metal deployment-test gtest invocation, the kmd_triage
 first-step tools, the tt-triage ETH status read, the QSFP tests and the
 sys-triage bundle where the host has the package, and the ERISC debug dump.
- Emits a single JSON pass/fail report.
+ Emits a single JSON pass/fail report, and records tt-telemetry for the length
+of the run (diag/telemetry_record.py).
 
 This file holds the CLI and the order the phases run in. What each tier runs is
 in tiers.py; the phases themselves are in diag/.
@@ -32,7 +33,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Sequence
 
 # Run as a script this directory is already sys.path[0], but run_diag() is also a
 # programmatic entry point, and a caller that loads this file by path need not
@@ -41,6 +42,7 @@ _SUITE_DIR = str(Path(__file__).resolve().parent)
 if _SUITE_DIR not in sys.path:
     sys.path.insert(0, _SUITE_DIR)
 
+from diag import telemetry_lease, telemetry_record  # noqa: E402
 from diag.aer import AerWindow, check_aer, read_aer  # noqa: E402
 from diag.busbar import BUSBAR_HANG, BUSBAR_LINK_FAULT, run_busbar, sel_power, sel_power_lines  # noqa: E402
 from diag.captures import (  # noqa: E402
@@ -101,6 +103,21 @@ def _positive_int(value: str) -> int:
     if n <= 0:
         raise argparse.ArgumentTypeError(f"must be > 0, got {value}")
     return n
+
+
+def _lease_ms(value: str) -> int:
+    n = int(value)
+    if n != 0 and n < telemetry_lease.MIN_MS:
+        raise argparse.ArgumentTypeError(f"must be 0 or at least {telemetry_lease.MIN_MS}, got {value}")
+    return n
+
+
+def _telemetry_source(value: str) -> str:
+    try:
+        telemetry_record.Source.parse(value)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e)) from None
+    return value
 
 
 def build_diag_arg_parser() -> argparse.ArgumentParser:
@@ -263,6 +280,28 @@ def build_diag_arg_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--output", type=Path, default=Path("diag_report.json"))
     ap.add_argument("--snapshot-out", type=Path, default=SNAPSHOT_OUT)
+    ap.add_argument(
+        "--no-telemetry-record",
+        action="store_true",
+        help="Do not record tt-telemetry into <output dir>/telemetry/. Recording is on by default and never gates.",
+    )
+    ap.add_argument(
+        "--telemetry-source",
+        action="append",
+        type=_telemetry_source,
+        metavar="NAME=HOST:PORT",
+        help=f"A tt-telemetry collector to record; repeatable. Default: {', '.join(telemetry_record.DEFAULT_SOURCES)}.",
+    )
+    ap.add_argument(
+        "--telemetry-lease",
+        type=_lease_ms,
+        default=telemetry_lease.DEFAULT_MS,
+        metavar="MS",
+        help=(
+            "Collection interval to lease from each source for the run (tt-telemetry 0.9.0 and later); 0 for none. "
+            f"Default: %(default)s; at least {telemetry_lease.MIN_MS}."
+        ),
+    )
     return ap
 
 
@@ -302,6 +341,11 @@ def recount_after_tests(snapshot: Callable[[], dict]) -> Check:
     return pcie_enum_check(snap.get("device_info") or [], name)
 
 
+def _begin(name: str) -> float:
+    telemetry_record.mark("phase", name, edge="start")
+    return time.time()
+
+
 def _finish(report: dict, phase: Phase, t0: float, *, summary: bool) -> None:
     """Time, roll up, record and print a phase.
 
@@ -310,6 +354,7 @@ def _finish(report: dict, phase: Phase, t0: float, *, summary: bool) -> None:
     """
     phase.duration_s = time.time() - t0
     phase.rollup()
+    telemetry_record.mark("phase", phase.name, edge="end", status=phase.status)
     report["phases"][phase.name] = asdict(phase)
     if summary:
         print_phase_summary(phase.name, report["phases"][phase.name])
@@ -385,7 +430,24 @@ def overall_status(report: dict, known_dropped=()) -> str:
     return FAIL if crashed or final.startswith("FAIL") else PASS if final == "PASS" else WARN
 
 
+def _stops_its_recording(run: Callable[..., tuple[int, dict]]) -> Callable[..., tuple[int, dict]]:
+    """However the pipeline ends, the recording it started stops: a caller that
+    catches its exception is not left polling and leasing."""
+
+    @functools.wraps(run)
+    def wrapper(*args, **kwargs) -> tuple[int, dict]:
+        before = telemetry_record.active()
+        try:
+            return run(*args, **kwargs)
+        finally:
+            if telemetry_record.active() is not before:
+                telemetry_record.stop()
+
+    return wrapper
+
+
 @_clears_capture
+@_stops_its_recording
 def run_diag(
     tier: str,
     *,
@@ -418,6 +480,9 @@ def run_diag(
     erisc_elf_dir: Path = DEFAULT_ERISC_ELF_DIR,
     output: Path = Path("diag_report.json"),
     snapshot_out: Path = SNAPSHOT_OUT,
+    record_telemetry: bool = False,
+    telemetry_sources: Sequence[str] | None = None,
+    telemetry_lease_ms: int = telemetry_lease.DEFAULT_MS,
 ) -> tuple[int, dict]:
     """Run the full pipeline (snapshot → resets → tests → retest → bus-bar → links → triage → ETH status → QSFP tests
     → sys-triage → ERISC debug → AER).
@@ -425,7 +490,8 @@ def run_diag(
     Programmatic entry point equivalent to the CLI: writes the JSON report to
     *output* (gtest logs to ``<output_dir>/logs/``) and returns
     ``(exit_code, report_dict)``. ``exit_code`` is ``1`` on FAIL, else ``0`` —
-    identical to the process exit code produced by ``main()``.
+    identical to the process exit code produced by ``main()``. Unlike the CLI it
+    records telemetry only when ``record_telemetry`` asks for it.
     """
     if tier in DEPRECATED_TIER_ALIASES:
         log(f"WARNING: tier '{tier}' is deprecated, running '{DEPRECATED_TIER_ALIASES[tier]}' instead")
@@ -483,9 +549,24 @@ def run_diag(
         "phases": {},
     }
 
+    # Started before the first phase so that every phase is recorded.
+    recording_phase = None
+    if record_telemetry:
+        recording_phase = Phase(name="telemetry_recording", gates=False)
+        recording_t0 = time.time()
+        telemetry_dir = output.resolve().parent / "telemetry"
+        _guarded(
+            recording_phase,
+            "telemetry_recording",
+            WARN,
+            lambda: telemetry_record.start(
+                telemetry_dir, telemetry_record.resolve_sources(telemetry_sources), telemetry_lease_ms
+            ),
+        )
+
     # Phase 1: snapshot
     snap_phase = Phase(name="snapshot")
-    t0 = time.time()
+    t0 = _begin("snapshot")
     try:
         if input_snapshot:
             log(f"using input snapshot: {input_snapshot}")
@@ -564,7 +645,7 @@ def run_diag(
 
     # Only revalidate via fresh snapshots when running live (not --input-snapshot).
     snap_out_for_resets = None if input_snapshot else snapshot_out
-    t0 = time.time()
+    t0 = _begin("reset_loop")
     if skip_reset:
         reset_phase.add(Check(name="reset_loop", status=SKIP, details="--skip-reset"))
     elif not plan.resets:
@@ -614,7 +695,7 @@ def run_diag(
     # Phase 3: the tests, in the tier's order: gtests and pytests, then the DIDT runner. Inside the AER window.
     test_phase = Phase(name="tests")
 
-    t0 = time.time()
+    t0 = _begin("tests")
     if plan.firmware_reads and not skip_tests and not dry_run:  # reads only, before the load
         _guarded(test_phase, "firmware_reads", WARN, lambda: test_phase.add(firmware_check(logs_dir / "firmware")))
     if skip_tests:
@@ -660,7 +741,7 @@ def run_diag(
     # Phase 3b: retest (test -> reset -> test) for boot-dependent faults.
     if plan.retest:
         retest_phase = Phase(name="retest")
-        t0 = time.time()
+        t0 = _begin("retest")
         if skip_tests or skip_reset:
             retest_phase.add(
                 Check(name="retest", status=SKIP, details="--skip-tests" if skip_tests else "--skip-reset", ip="other")
@@ -695,7 +776,7 @@ def run_diag(
     busbar_phase = None
     if plan.load_mode:
         busbar_phase = Phase(name="busbar")
-        t0 = time.time()
+        t0 = _begin("busbar")
         if skip_tests:
             busbar_phase.add(Check(name="busbar", status=SKIP, details="--skip-tests"))
         else:
@@ -723,7 +804,7 @@ def run_diag(
     # Phase 3b'': the links stage (diag/links.py): the pair test, and the sweep after a link fault.
     if plan.links:
         links_phase = Phase(name="links")
-        t0 = time.time()
+        t0 = _begin("links")
         if skip_tests:
             links_phase.add(Check(name="links", status=SKIP, details="--skip-tests"))
         else:
@@ -796,7 +877,7 @@ def run_diag(
     post_test_plan = () if skip_reset or (skip_triage and stage_order is None) else plan.post_test_resets
     if plan.post_test_resets:
         post_reset_phase = Phase(name="post_test_reset")
-        t0 = time.time()
+        t0 = _begin("post_test_reset")
         _start("end")
         if post_test_plan:
             aer_reset(
@@ -826,7 +907,7 @@ def run_diag(
     # reads before them; its causes name why a chip went missing. The latches are
     # cleared only with --hsc-clear after a run that loaded the chips.
     power_phase = Phase(name="tray_power")
-    t0 = time.time()
+    t0 = _begin("tray_power")
     loaded = bool(plan.tests or plan.load_mode) and not skip_tests
     keep = latch_keep(hsc_clear, loaded)
     power_causes: dict = {}
@@ -843,7 +924,7 @@ def run_diag(
 
     # Phase 5: triage tools, from tools/scaleout/kmd_triage in this repo.
     triage_phase = Phase(name="triage")
-    t0 = time.time()
+    t0 = _begin("triage")
     if skip_triage:
         triage_phase.add(Check(name="triage", status=SKIP, details="--skip-triage", ip="other"))
     elif not plan.triage:
@@ -865,7 +946,7 @@ def run_diag(
     # tier with no resets the state it reads is the one the unit was left in.
     # Unlike the triage and QSFP phases it gates: it is the flash tier's verdict.
     eth_phase = Phase(name="eth_status")
-    t0 = time.time()
+    t0 = _begin("eth_status")
     if skip_eth_status:
         eth_phase.add(Check(name="eth_status_read", status=SKIP, details="--skip-eth-status", ip="other"))
     elif not plan.eth_status:
@@ -894,7 +975,7 @@ def run_diag(
     # recorded at their real severity but do not vote: --qsfp-gating is what
     # lets them, once the fleet data says they can be trusted.
     qsfp_phase = Phase(name="qsfp_tests", gates=qsfp_gating)
-    t0 = time.time()
+    t0 = _begin("qsfp_tests")
     if skip_qsfp_tests:
         qsfp_phase.add(Check(name="qsfp_collect", status=SKIP, details="--skip-qsfp-tests", ip="other"))
     elif not plan.qsfp_tests:
@@ -922,7 +1003,7 @@ def run_diag(
     # The stage captures' findings, the SEL and the kernel log since the run began:
     # evidence for the verdict rather than findings, so the phase never votes.
     captures_phase = Phase(name="captures", gates=False)
-    t0 = time.time()
+    t0 = _begin("captures")
     for line in capture_lines:
         captures_phase.add(Check(name=CAPTURE_FINDING, status=WARN, details=line, ip="other"))
     _guarded(
@@ -934,6 +1015,7 @@ def run_diag(
     _finish(report, captures_phase, t0, summary=True)
     # A PSU that lost AC during the run gates: the run's loads ran on a short feed.
     psu_phase = Phase(name="psu_ac")
+    t0 = _begin("psu_ac")
     _guarded(
         psu_phase,
         PSU_AC_LOST,
@@ -941,7 +1023,7 @@ def run_diag(
         lambda: check_psu_ac(psu_phase, sel_power(sel_read.result()), sel_power_lines(dry_run)),
     )
     _guarded(psu_phase, SEL_THERMAL, SKIP, lambda: check_sel_thermal(psu_phase, started, dry_run, sel_read.result()))
-    _finish(report, psu_phase, time.time(), summary=True)
+    _finish(report, psu_phase, t0, summary=True)
 
     # Phase 8: the sys-triage bundle, when the host has the package. After the
     # QSFP tests for the same reason they follow triage: it opens every chip
@@ -949,7 +1031,7 @@ def run_diag(
     # run beside it. Forensics for a person rather than findings, so it never
     # votes.
     sys_triage_phase = Phase(name="sys_triage", gates=False)
-    t0 = time.time()
+    t0 = _begin("sys_triage")
     if skip_sys_triage:
         sys_triage_phase.add(Check(name="sys_triage", status=SKIP, details="--skip-sys-triage", ip="other"))
     elif not plan.sys_triage:
@@ -978,7 +1060,7 @@ def run_diag(
     # everything above left, failed tests included. It reads and never halts the
     # cores. Forensics, so it never votes.
     erisc_phase = Phase(name="erisc_debug", gates=False)
-    t0 = time.time()
+    t0 = _begin("erisc_debug")
     if skip_erisc_debug:
         erisc_phase.add(Check(name="erisc_debug", status=SKIP, details="--skip-erisc-debug", ip="other"))
     elif not plan.erisc_debug:
@@ -998,9 +1080,20 @@ def run_diag(
     # opens the chips, the ERISC debug dump included, and whatever was skipped. It reads only host sysfs. Left out
     # of the report when there is no window (dry run). Holds pcie_aer_diff as well (Phase 3c).
     if aer and aer_phase:  # the same phase as pcie_aer_diff above, which was read before the post-test reset
-        t0 = time.time()
+        t0 = _begin("pcie_aer")
         _guarded(aer_phase, "pcie_aer_delta", WARN, lambda: aer_phase.add(aer.check()))
         _finish(report, aer_phase, t0, summary=True)
+
+    if recording_phase is not None:
+
+        def _stop_recording() -> None:
+            summary = telemetry_record.stop()
+            if summary is not None:
+                telemetry_record.add_source_checks(recording_phase, summary)
+                telemetry_lease.add_check(recording_phase, summary)
+
+        _guarded(recording_phase, "telemetry_recording", WARN, _stop_recording)
+        _finish(report, recording_phase, recording_t0, summary=True)
 
     ended = datetime.now(timezone.utc)
     report["ended_utc"] = ended.isoformat()
@@ -1093,6 +1186,9 @@ def main() -> int:
         erisc_elf_dir=args.erisc_elf_dir,
         output=args.output,
         snapshot_out=args.snapshot_out,
+        record_telemetry=not args.no_telemetry_record,
+        telemetry_sources=args.telemetry_source,
+        telemetry_lease_ms=args.telemetry_lease,
     )
     return rc
 

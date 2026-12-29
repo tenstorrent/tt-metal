@@ -79,6 +79,9 @@ BMC_IP=... BMC_USER=... BMC_PASSWORD=... \
   names the ELF each chip needs and reads nothing.
 - Tokens and credentials reach the container through a 0600 `--env-file`, never
   a command line.
+- While [recording telemetry](#telemetry-recording), the host's `/dev/shm` is
+  mounted so the host's collector sees the suite holding a chip. An image whose
+  suite predates the recording runs without its flags.
 - `--output` is not forwardable — the wrapper owns the bind mount. Use
   `--output-dir`. Most flags in [Flags](#flags) are forwarded directly; pass
   `--tt-metal-path` after a `--` separator, using an in-container repo path.
@@ -95,7 +98,7 @@ BMC_IP=... BMC_USER=... BMC_PASSWORD=... \
 |---|---|---|---|---|---|---|---|---|
 | `flash` | none | — | — | 2 reads, 30 s apart | — | yes, if installed and BMC credentials set | snapshot + 2 triage reads + 30 s + sys-triage | Quick ETH link health, the unit read as found |
 | `daily` | `tt-smi -glx_reset` × 2, then `-glx_reset` after the tests | eth_link_up + eth_bandwidth + gddr_fast (DRAM_TEST_FAST=1) + pcie_read + pcie_write + didt_runner_daily (~7 min) + the [galaxy load](#the-galaxy-load) at `daily`: `busbar` (two quiet bursts, CCL-mix chunks of 1, 2 and 3 min with math checks, the step load and the heavy chunk, about 14 min planned) + `links` (pair link test, sweep on a fault, fabric open/close) + HSC input-voltage and chip recount around the tests; ETH status after each reset | host_side + device_side, then the AER diff over the whole run (`pcie_aer`, the last phase) | — | yes, if installed | — | ~12 min + galaxy load (~24 min at `daily`, estimated) + triage + ~7 min (more when the DIDT screen fails; tier limit 120 min); over the 30-minute fleet wall | The scheduled fleet run |
-| `weekly` | `tt-smi -glx_reset` × 3, then `-glx_reset` after the tests | eth_link_up + eth_bandwidth + eth_data_integrity + noc_integrity + pcie_read + pcie_write + full gddr matrix (3 DramDeployment tests) + gddr_retention (pytest, ~42 s) + gddr_act_c3 (pytest, ~10.3 min) + fabric_all_gather_matmul_galaxy (pytest, ~1 min measured) + didt_runner_weekly (~18-28 min, up to its 120 min step timeout when ND chips get a VF sweep) + the galaxy load at `weekly` (~36 min planned) + HSC input-voltage and chip recount around the tests; ETH status after each reset; then `tt-smi -glx_reset`, a snapshot and the GDDR and eth tests that passed, again, then 3 more rounds of `tt-smi -glx_reset`, a snapshot and gddr_retention (~1.4 min each), so gddr_retention sees 5 boots | host_side + device_side, then the AER diff over the whole run (`pcie_aer`, the last phase) | — | yes, if installed | — | ~65 min + galaxy load (~46 min at `weekly`, estimated) + triage + ~7 min (up to ~3.5 h when DIDT screens fail; tier limit 240 min); over the 30-minute fleet wall | Every test, less often |
+| `weekly` | `tt-smi -glx_reset` × 3, then `-glx_reset` after the tests | eth_link_up + eth_bandwidth + eth_data_integrity + pcie_read + pcie_write + full gddr matrix (3 DramDeployment tests) + gddr_retention (pytest, ~42 s) + gddr_act_c3 (pytest, ~10.3 min) + fabric_all_gather_matmul_galaxy (pytest, ~1 min measured) + didt_runner_weekly (~49-50 min, up to its 120 min step timeout when ND chips get a VF sweep) + the galaxy load at `weekly` (~36 min planned) + HSC input-voltage and chip recount around the tests; ETH status after each reset; then `tt-smi -glx_reset`, a snapshot and the GDDR and eth tests that passed, again, then 3 more rounds of `tt-smi -glx_reset`, a snapshot and gddr_retention (~1.4 min each), so gddr_retention sees 5 boots | host_side + device_side, then the AER diff over the whole run (`pcie_aer`, the last phase) | — | yes, if installed | — | ~90 min + galaxy load (~46 min at `weekly`, estimated) + triage + ~7 min (up to ~3.5 h when DIDT screens fail; tier limit 240 min); over the 30-minute fleet wall | Every test, less often |
 | `full` | as `weekly` | as `weekly`, with gddr_act_all (pytest, ~25.5 min) in place of gddr_act_c3, which the retest after the reset runs again too, and the galaxy load at `full` (~104 min planned) | host_side + device_side, then the AER diff over the whole run (`pcie_aer`, the last phase) | yes | yes, if installed | yes, if installed and BMC credentials set | `weekly`'s other tests + ~30 min + galaxy load (~114 min at `full`, estimated) + triage + ~7 min + ETH status + sys-triage | A unit with an issue: everything, for the logs on its bug report |
 | `pre_bmc_reboot` | none | — | host_side + device_side | — | yes, if installed | yes, if installed and BMC credentials set | snapshot + triage + ~7 min + sys-triage | Collect data before a BMC reboot |
 | `post_bmc_reboot` | none | — | host_side + device_side | — | yes, if installed | yes, if installed and BMC credentials set | snapshot + triage + ~7 min + sys-triage | Collect data after a BMC reboot; for now the same as `pre_bmc_reboot` |
@@ -103,7 +106,9 @@ BMC_IP=... BMC_USER=... BMC_PASSWORD=... \
 The [sys-triage phase](#sys-triage-phase) runs last on `flash`, `full`,
 `pre_bmc_reboot` and `post_bmc_reboot` only; it collects a bundle for the ticket
 and never gates the run. The [ERISC debug phase](#erisc-debug-phase) follows it on
-every tier, whatever the steps before it found, and never gates either.
+every tier, whatever the steps before it found, and never gates either. Every
+tier also [records tt-telemetry](#telemetry-recording) for the length of the
+run, which never gates either.
 
 The old names still run, with a deprecation warning: `light` and
 `medium` as `daily`, `deploy` as `weekly`, `pre_reboot` as `pre_bmc_reboot`. The
@@ -269,7 +274,7 @@ setup or conftest failed) is `not run: <reason>` with the counts, a FAIL (nothin
 A test that started and never ended counts as failed.
 
 `weekly`/`full` add `eth_data_integrity` (DRAM data sent over every link, compared
-on the far side) and `noc_integrity` (the same over each chip's NOC). `pcie_read` /
+on the far side); NOC data integrity is the DIDT runner's `nd:noc-from-*` screens (below). `pcie_read` /
 `pcie_write` run `mem_bench` and record GB/s in `data.gbps` (an error or a missing
 binary FAILs; the rate is not judged). Failed eth tests name each link end (BDF,
 UBB/ASIC, channel, port) in `details` and `data.links`, and the chips in `parts`.
@@ -296,9 +301,12 @@ recorded as FAIL, the same trap as the zero-match gtest filters above.
 **The DIDT runner.** `daily` then runs `didt_runner_daily`, and `weekly` and `full` `didt_runner_weekly`, the last device test before
 the galaxy load: each runs [`tests/didt/didt_runner.py`](../../../../tests/didt/README.md) with that tier's config
 from `tests/didt/runner_configs/`. `daily` is the minimal matmul screen (1000 iterations on the full galaxy mesh,
-determinism checked every 50); `weekly` is every DIDT ND/hang screen. A failing screen gets its fallbacks: a rerun
+determinism checked every 50); `weekly` is every DIDT ND/hang screen, then the NOC data integrity screens
+(`nd:noc-from-*`, the gtests of the C++ tool `tools/diagnostics/noc_integrity`). A failing screen gets its
+fallbacks: a rerun
 at `TT_MM_THROTTLE_PERF=5`, and a rerun of each failing chip alone (or, for the per-chip multicast screens, a
-throttled rerun after a hang). A chip-alone rerun after a hang resets with `tt-smi -glx_reset`: the shipped daily
+throttled rerun after a hang; for the NOC screens only the VF sweep, which sweeps their non-determinism, while
+a NOC hang is reported as HANG and not swept). A chip-alone rerun after a hang resets with `tt-smi -glx_reset`: the shipped daily
 config says `tt-smi -r` (right on other systems), so the runner gets a copy of it in the logs dir with that one
 command changed; the runner recounts the chips after every reset. The runner resets the galaxy before each of its
 attempts, which is why it runs after the gtests and pytests, and why `--skip-reset` skips it (SKIP). Its output is
@@ -308,8 +316,9 @@ runner exits 0, its `status.json` exists, at least one screen passed and none fa
 `status.json` or ran nothing is a FAIL. `passed` / `failed` count screens. The step has its own timeout (45 min
 daily, 120 min weekly): the runner gets SIGTERM, which stops its workloads, then SIGKILL.
 
-**Time.** Measured on BH galaxies: `didt_runner_daily` ~7 min when it passes; `didt_runner_weekly` ~28 min when
-every screen passes, plus one full-mesh VF sweep per step with new ND chips (each chip is swept once per run, and all
+**Time.** Measured on BH galaxies: `didt_runner_daily` ~7 min when it passes; `didt_runner_weekly` ~49-50 min when
+every screen passes, 22.6-23.3 min of it the 5 NOC screens with their resets (a Prefill galaxy, 18 Dec: `nd:noc-from-eth-unicast` ~2 min, `nd:noc-from-tensix-unicast` ~8.5 min, `nd:noc-from-tensix-multicast` ~6 min, `nd:noc-from-eth-multicast` ~1.8 min, `nd:noc-from-host-multicast` ~4.9 min). A NOC
+hang adds up to ~5 min (the test's launch wait, or less when the chip stops answering MMIO), plus one full-mesh VF sweep per step with new ND chips (each chip is swept once per run, and all
 sweeping in the run stops at 45 min, `budget_s`). `run_health_check.py`'s tier limits (`TIER_TIMEOUT_MINUTES`:
 daily 120 min, weekly and deploy 270, full 360) cover the runner's whole step timeout and the galaxy load after it.
 The fleet's 30-minute wall does not cover either: the fleet caller must raise its timeout, or a failing unit's
@@ -934,7 +943,7 @@ A lost chip or tray gets its cause from its tray's HSC reads, else PCIE/LINK (a 
 of the same chips say `dropped N times`, a loss beside a tray's HSC trip takes that feed's repair, and the final line counts the FAILs per cause.
 A check from outside the suite may carry its own `repair`. A SEL temperature trip since the run began is F33 (a WARN for every part, a power brick included). A bus-bar hang with no chip named (the whole box stalled together) is F34. A chip that read all ones over PCIe at the first snapshot and answered in every post-reset snapshot is F35 (cause PCIE/LINK, UNKNOWN when the error names no chip), not F06: F06 is a chip that answered before the reset and not after.
 
-Not detected yet, so no row: F17 (numeric errors at a marginal Vmin; graded as F19) and F23 (GDDR address alias; graded as F21).
+Not detected yet, so no row: F17 (numeric errors at a marginal Vmin; graded as F19), F23 (GDDR address alias; graded as F21) and F29 (NOC data errors; the DIDT runner's NOC screens find them, graded as F19).
 
 ## sys-triage phase
 
@@ -1056,6 +1065,48 @@ read, and a tally of the postcode names. The dump itself lands in
 per core) and `erisc_debug.log` (command, exit code and stderr), so
 `collect_run_artifacts()` attaches them to the JIRA ticket with no extra wiring.
 
+## Telemetry recording
+
+Unless `--no-telemetry-record` is given, every run records tt-telemetry into
+`<output_dir>/telemetry/` from just before the first phase to just after the last
+(`diag/telemetry_record.py`). The source is the deployed collector,
+`deployed=localhost:18080`, unless `--telemetry-source` names others;
+`run_health_check.py` passes its deployment's port.
+
+- **Lease.** Each source is leased a 100 ms collection interval
+  (`--telemetry-lease`) through tt-telemetry 0.9.0's `/api/collection-rate`,
+  renewed every 20 s for 60 s at a time, so a run that dies leaves the collector
+  at 100 ms for at most a minute.
+- **Polling.** `/metrics` is polled once per collection cycle, half a cycle after
+  the collector says the last one ended, and only what changed is kept.
+- **Markers.** Phase, reset, snapshot and test boundaries go to `markers.jsonl`.
+- **Chip locks.** UMD coordinates the processes on a host that open its chips
+  through `/dev/shm`. `run_diag_docker.sh` mounts the host's while recording, so
+  the collector sees the suite holding a chip; a launcher that gives the suite a
+  private `/dev/shm` leaves the collector reading chips the suite holds, at the
+  leased interval.
+
+Only the raw recording is kept, about 60 MB an hour at 100 ms.
+`run_health_check.py` keeps it off the JIRA ticket. It stays with the rest of the
+results, which `--cleanup` deletes only when they are inside the log directory.
+The CSVs, per-phase summaries and reset gaps are built on demand, with a
+`README.md` describing each file:
+
+```bash
+cd tools/scaleout/exabox/health_check_test_suite
+python3 -m diag.telemetry_files <output_dir>/telemetry
+```
+
+The `telemetry_recording` phase never gates the run:
+
+| Check | PASS | WARN | SKIP |
+|---|---|---|---|
+| `telemetry_<source>` | Polled for the whole run | Polls failed, or the recording stopped | The collector never answered |
+| `telemetry_lease_<source>` | Held from start to end, then ended | Refused, lost, failing, or left to run out | No collector answered, or it predates 0.9.0 |
+
+Stalls (more than 3 intervals between collector cycles) are counted in `details`
+but never WARN: at 100 ms the collector's own CPU limit causes dozens a run.
+
 ## Flags
 
 | Flag | Default | Purpose |
@@ -1086,6 +1137,9 @@ per core) and `erisc_debug.log` (command, exit code and stderr), so
 | `--hsc-clear` | off | After a loaded run, PMBus CLEAR_FAULTS once per HSC, none when any reads OFF |
 | `--output PATH` | `./diag_report.json` | Where to write the JSON report. Gtest logs go to `<output_dir>/logs/`. |
 | `--snapshot-out PATH` | `$TMPDIR/diag_snapshot.json`, else `/tmp/diag_snapshot.json` | Where `tt-smi -f` writes the raw snapshot |
+| `--no-telemetry-record` | off (recording on) | Do not [record tt-telemetry](#telemetry-recording) |
+| `--telemetry-source NAME=HOST:PORT` | `deployed=localhost:18080` | A collector to record; repeatable |
+| `--telemetry-lease MS` | `100` | Collection interval leased from each source for the run; `0` records at the collector's own interval. At least 20. |
 
 ## Checks (grouped by IP)
 
@@ -1372,7 +1426,11 @@ tools/scaleout/exabox/health_check_test_suite/
 │   ├── qsfp_ingest.py      # phase 7: cluster-debug JSONL dump -> checks. No hardware in it: a stored
 │   │                       #   dump is all it needs, so it is tested at a desk. Runnable standalone.
 │   ├── sys_triage.py       # phase 8: sys-triage bundle
-│   └── erisc_debug.py      # phase 9: ERISC debug dump; the dump itself runs as `python -m diag.erisc_debug`
+│   ├── erisc_debug.py      # phase 9: ERISC debug dump; the dump itself runs as `python -m diag.erisc_debug`
+│   ├── telemetry_record.py # the run's tt-telemetry recording: /metrics pollers, markers, checks
+│   ├── telemetry_prom.py   # Prometheus text -> what changed between two polls
+│   ├── telemetry_lease.py  # the collection-rate lease held for the run
+│   └── telemetry_files.py  # a recording -> CSVs and summaries, run as `python -m diag.telemetry_files`
 ├── galaxy/             # the device programs the galaxy load runs (see below)
 ├── HEALTH_CHECK.md     # this file
 └── test_infrastructure/  # scheduled/CI harness around the diag suite
@@ -1395,7 +1453,7 @@ tools/scaleout/exabox/health_check_test_suite/
 
 The unit tests for the parsers and the harness live outside this directory, in
 `tools/scaleout/exabox/tests/` (e.g. `test_diag_runner_parsers.py`, `test_diag_tiers.py`,
-`test_diag_eth_status.py`, `test_diag_erisc_debug.py`).
+`test_diag_eth_status.py`, `test_diag_erisc_debug.py`, `test_diag_telemetry_record.py`).
 
 The `test_infrastructure/` harness previously lived in the `exabox-infra` repo and
 spun up a nested Docker container to run the diag suite. Now that the harness ships
