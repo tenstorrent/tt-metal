@@ -52,7 +52,10 @@ DispatchCoreConfig resolve_board_dispatch_core_config(
     const bool eth_board =
         cluster_type == ClusterType::N300 || cluster_type == ClusterType::T3K || cluster_type == ClusterType::N300_2x2;
     const auto resolved_type = type.value_or(
-        (eth_board && resolved_axis == DispatchCoreAxis::ROW) ? DispatchCoreType::ETH : DispatchCoreType::WORKER);
+        (eth_board && resolved_axis == DispatchCoreAxis::ROW &&
+         fabric_tensix_config == tt_fabric::FabricTensixConfig::DISABLED)
+            ? DispatchCoreType::ETH
+            : DispatchCoreType::WORKER);
     return DispatchCoreConfig{resolved_type, resolved_axis};
 }
 
