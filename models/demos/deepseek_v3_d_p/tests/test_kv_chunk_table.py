@@ -102,6 +102,7 @@ def test_kimi_k3_kda_config_names_match_decode(tmp_path, monkeypatch, kv_row, sn
 # 7 model layers: MLA (kvpe + DSA index) at 2 and 6, KDA elsewhere; split over two pipeline stages.
 _K31_MLA_ROWS = [2, 6]
 _K31_KDA_ROWS = [0, 1, 3, 4, 5]
+_K31_KDA_LAST_ROWS = [*_K31_KDA_ROWS, 7]  # an 8-layer model that ends in KDA
 # The stage layouts K3.1 runs: one 8x4 stage per galaxy (SP on axis 0, 5120-token chunks, TP-replicated table) and
 # the manifest's 4x4 stage (SP on the axis-0 line, 2560-token chunks, KV TP-deduped over all 16 chips, as the
 # runner allocates it).
@@ -125,7 +126,17 @@ def _k31_stage(layout, rank, first_layer, count, base_addr):
 
 
 def _k31_table(
-    tmp_path, monkeypatch, layout, name, *, index, kda, snapshot=False, kda_rows=_K31_KDA_ROWS, alias_rows=None
+    tmp_path,
+    monkeypatch,
+    layout,
+    name,
+    *,
+    index,
+    kda,
+    snapshot=False,
+    kda_rows=_K31_KDA_ROWS,
+    mla_rows=_K31_MLA_ROWS,
+    alias_rows=None,
 ):
     """Build and round-trip a merged table over kvpe (+ the DSA index cache) (+ the KDA slabs) (+ DFlash2)."""
     from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import kimi_k3_kda_config
@@ -163,11 +174,11 @@ def _k31_table(
             convolution=None,
             recurrent_layout=[
                 _k31_stage(layout, 0, 0, 3, 0x3000_0000),
-                _k31_stage(layout, 1, 3, 2, 0x3800_0000),
+                _k31_stage(layout, 1, 3, len(kda_rows) - 3, 0x3800_0000),
             ],
             convolution_layout=[
                 _k31_stage(layout, 0, 0, 3, 0x4000_0000),
-                _k31_stage(layout, 1, 3, 2, 0x4800_0000),
+                _k31_stage(layout, 1, 3, len(kda_rows) - 3, 0x4800_0000),
             ],
             layer_rows=kda_rows,
         )
@@ -183,7 +194,7 @@ def _k31_table(
         chunk_size_global=layout.chunk,
         path=str(tmp_path / f"{name}.pb"),
         stage_layouts=stage_layouts,
-        layer_rows=_K31_MLA_ROWS,
+        layer_rows=mla_rows,
         kda=kda_spec,
         kvpe_alias_rows=alias_rows,
         dflash_spec=kv_chunk_table.dflash_mla_spec(
@@ -289,7 +300,7 @@ def test_kimi_k31_index_and_kda_share_one_table(tmp_path, monkeypatch, layout):
 def test_hybrid_table_ending_in_kda_spans_every_layer(tmp_path, monkeypatch, layout):
     """MLA at 2 and 6, KDA at 7: every config spans 8 layers. Layer 7 has no token chunks, and the MLA rows keep
     the addresses they have in a table without KDA."""
-    kda_rows = [0, 1, 3, 4, 7]
+    kda_rows = _K31_KDA_LAST_ROWS
     table = _k31_table(tmp_path, monkeypatch, layout, "kda_last", index=True, kda=True, kda_rows=kda_rows)
     tokens_only = _k31_table(tmp_path, monkeypatch, layout, "tokens", index=True, kda=False)
 
@@ -302,17 +313,51 @@ def test_hybrid_table_ending_in_kda_spans_every_layer(tmp_path, monkeypatch, lay
             assert {key: rows[key] for key in expected} == expected
 
 
-def test_alias_rows_cannot_overlap_trailing_kda_layers(tmp_path, monkeypatch, expect_error):
-    with expect_error(AssertionError, "must add rows past config 0's 8 written rows"):
+def test_alias_past_a_trailing_kda_layer(tmp_path, monkeypatch):
+    layout = _K31_LAYOUTS[0].values[0]
+    table = _k31_table(
+        tmp_path, monkeypatch, layout, "alias", index=True, kda=True, kda_rows=_K31_KDA_LAST_ROWS, alias_rows={8: 6}
+    )
+    assert [table.config(i).num_layers for i in range(4)] == [9, 9, 9, 9]
+    _, rows = _config_contents(table, 0)
+    for slot in range(2):
+        assert rows[8, slot] == rows[6, slot]
+        assert not any(loc[1] for loc in rows[7, slot])
+
+
+@pytest.mark.parametrize(
+    "alias_rows", [{7: 6}, {8: 7}, {8: 3}], ids=["onto-kda-layer", "from-trailing-kda-layer", "from-inner-kda-layer"]
+)
+def test_alias_rows_must_not_use_kda_layers(tmp_path, monkeypatch, expect_error, alias_rows):
+    layout = _K31_LAYOUTS[0].values[0]
+    with expect_error(AssertionError, "past config 0's 8 layers and point at layers that hold KV"):
         _k31_table(
             tmp_path,
             monkeypatch,
-            _K31_LAYOUTS[0].values[0],
+            layout,
             "alias",
             index=True,
             kda=True,
-            kda_rows=[0, 1, 3, 4, 7],
-            alias_rows={7: 6},
+            kda_rows=_K31_KDA_LAST_ROWS,
+            alias_rows=alias_rows,
+        )
+
+
+@pytest.mark.parametrize("alias_rows", [None, {7: 1}], ids=["no-alias", "alias-over-kda-layer"])
+def test_kda_layers_need_the_kvpe_layer_map(tmp_path, monkeypatch, expect_error, alias_rows):
+    """Without the map config 0 spans its 2 dense rows; an alias that extends it must not hide that."""
+    layout = _K31_LAYOUTS[0].values[0]
+    with expect_error(AssertionError, "reaches layer 7 but config 0 spans 2 layers"):
+        _k31_table(
+            tmp_path,
+            monkeypatch,
+            layout,
+            "no_map",
+            index=False,
+            kda=True,
+            kda_rows=_K31_KDA_LAST_ROWS,
+            mla_rows=None,
+            alias_rows=alias_rows,
         )
 
 
