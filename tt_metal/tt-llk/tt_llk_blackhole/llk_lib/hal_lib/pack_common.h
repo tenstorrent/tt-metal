@@ -394,7 +394,7 @@ inline __attribute__((noinline)) bool is_pack_reads_per_xy_plane(const std::uint
     return cfg::read<cfg::Access::MMIO, cfg::PackCounters::pack_reads_per_xy_plane, cfg::Sec::S0>() == expected;
 }
 
-template <bool is_fp32_dest_acc_en>
+template <bool is_fp32_dest_acc_en, std::uint32_t src_formats = ANY_DATA_FORMAT, std::uint32_t dst_formats = ANY_DATA_FORMAT>
 __attribute__((noinline)) inline void reconfig_packer_data_format(
     const std::uint32_t pack_src_format,
     const std::uint32_t pack_dst_format,
@@ -404,13 +404,25 @@ __attribute__((noinline)) inline void reconfig_packer_data_format(
     const bool partial_face)
 {
     LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
-    constexpr auto R1 = cfg::Thcon[cfg::Reg1];
+    constexpr bool may_be_fp8         = may_contain_format(dst_formats, DataFormat::Fp8_e4m3);
+    constexpr bool may_be_lf8_or_int8 = may_contain_format(
+        dst_formats,
+        [](const std::uint32_t format)
+        { return masked_data_format(format) == to_underlying(DataFormat::Lf8) || masked_data_format(format) == to_underlying(DataFormat::Int8); });
+    constexpr bool may_be_32b = may_contain_format(src_formats, DataFormat::Int32) || may_contain_format(src_formats, DataFormat::UInt32) ||
+                                may_contain_format(src_formats, DataFormat::Float32);
+    constexpr bool may_be_int8     = may_contain_format(src_formats, DataFormat::Int8) || may_contain_format(src_formats, DataFormat::UInt8);
+    constexpr bool may_be_unsigned = may_contain_format(dst_formats, DataFormat::UInt8);
+    constexpr bool may_be_float16  = may_contain_format(src_formats, DataFormat::Float16);
+    constexpr bool may_be_bfp      = may_contain_format(dst_formats, IS_BFP_FORMAT);
+    constexpr bool may_be_bfp_a    = may_contain_format(dst_formats, IS_BFP_A_FORMAT);
+    constexpr auto R1              = cfg::Thcon[cfg::Reg1];
 
     const std::uint32_t pack_output_src_format = masked_data_format(pack_src_format);
     const std::uint32_t pack_output_dst_format = masked_data_format(pack_dst_format);
+    const bool is_fp8_e4m3                     = may_be_fp8 && (pack_dst_format & DATA_FORMAT_ENCODING_MASK) == to_underlying(DataFormat::Fp8_e4m3);
     // Gasket converts Float16_b -> Float16 before the packer, so hardware in_data_format must be Float16 for Fp8 output.
-    const std::uint32_t pack_hw_src_format =
-        ((pack_dst_format & 0x1F) == to_underlying(DataFormat::Fp8_e4m3)) ? to_underlying(DataFormat::Float16) : pack_output_src_format;
+    const std::uint32_t pack_hw_src_format = is_fp8_e4m3 ? to_underlying(DataFormat::Float16) : pack_output_src_format;
 
     LLK_ASSERT(
         is_packer_to_L1_conversion_supported(static_cast<DataFormat>(pack_output_src_format), static_cast<DataFormat>(pack_output_dst_format)),
@@ -430,16 +442,16 @@ __attribute__((noinline)) inline void reconfig_packer_data_format(
         "(invariant violated; reduce mask should have been cleared via _llk_pack_reduce_mask_clear_). Please uncomment "
         "DEVICE_PRINT #2111 for debugging.");
 
-    const bool is_32b_format = pack_src_format == to_underlying(DataFormat::Int32) || pack_src_format == to_underlying(DataFormat::UInt32) ||
-                               pack_src_format == to_underlying(DataFormat::Float32);
-    const bool is_int8_format = pack_src_format == to_underlying(DataFormat::Int8) || pack_src_format == to_underlying(DataFormat::UInt8);
+    const bool is_32b_format  = may_be_32b && (pack_src_format == to_underlying(DataFormat::Int32) || pack_src_format == to_underlying(DataFormat::UInt32) ||
+                                              pack_src_format == to_underlying(DataFormat::Float32));
+    const bool is_int8_format = may_be_int8 && (pack_src_format == to_underlying(DataFormat::Int8) || pack_src_format == to_underlying(DataFormat::UInt8));
 
     const bool read_32b_data = is_32b_format || is_fp32_dest_acc_en;
     const bool read_int8     = !(is_fp32_dest_acc_en || is_32b_format) && is_int8_format;
-    const bool read_unsigned = pack_dst_format == to_underlying(DataFormat::UInt8);
+    const bool read_unsigned = may_be_unsigned && pack_dst_format == to_underlying(DataFormat::UInt8);
     // Round to 10 bit mantissa from fp32 dest
-    const bool round_10b_mant = (is_fp32_dest_acc_en && (pack_src_format == to_underlying(DataFormat::Float16))) ||
-                                (!IS_A_FORMAT(pack_src_format) && (pack_dst_format & 0x1F) == to_underlying(DataFormat::Fp8_e4m3));
+    const bool round_10b_mant =
+        (is_fp32_dest_acc_en && may_be_float16 && (pack_src_format == to_underlying(DataFormat::Float16))) || (!IS_A_FORMAT(pack_src_format) && is_fp8_e4m3);
 
     // Read_int8 is what makes an Int8/UInt8 pack read 16-bit Dest datums as 8-bit integers, so a
     // reconfig onto or away from Int8/UInt8 must write it like the full configure does: the RMW
@@ -450,22 +462,22 @@ __attribute__((noinline)) inline void reconfig_packer_data_format(
         cfg::set<cfg::PckDestRdCtrl::Read_int8, cfg::Sec::S0>(read_int8),
         cfg::set<cfg::PckDestRdCtrl::Round_10b_mant, cfg::Sec::S0>(round_10b_mant));
 
-    if (IS_BFP_FORMAT(pack_output_dst_format))
+    if (may_be_bfp && IS_BFP_FORMAT(pack_output_dst_format))
     {
         cfg::write<cfg::Access::TensixCfgUnit, R1.Exp_section_size, cfg::Sec::S0>(partial_face ? 1 : num_faces);
     }
-    else if ((pack_output_dst_format == to_underlying(DataFormat::Lf8)) || (pack_output_dst_format == to_underlying(DataFormat::Int8)))
+    else if (may_be_lf8_or_int8 && ((pack_output_dst_format == to_underlying(DataFormat::Lf8)) || (pack_output_dst_format == to_underlying(DataFormat::Int8))))
     {
         cfg::write<cfg::Access::TensixCfgUnit, R1.Row_start_section_size, cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(
             hal::gpr<p_gpr::ZERO>());
     }
 
-    const bool is_fp8_e4m3 = (pack_dst_format & 0x1F) == static_cast<DataFormatType>(DataFormat::Fp8_e4m3);
     cfg::write<cfg::Access::TensixCfgUnit, R1.Pac_LF8_4b_exp, cfg::Sec::S0>(is_fp8_e4m3 ? 1 : 0);
 
     hal::scalar::set_low(hal::gpr<p_gpr_pack::TILE_HEADER>(), LOWER_HALFWORD(tile_size));
 
-    reconfigure_exp_threshold<is_fp32_dest_acc_en>(pack_output_dst_format);
+    // Every output other than BFP-A clears the threshold and its enable, so Float16_b stands in for them.
+    reconfigure_exp_threshold<is_fp32_dest_acc_en>(may_be_bfp_a ? pack_output_dst_format : to_underlying(DataFormat::Float16_b));
 
     cfg::write<cfg::Access::TensixCfgUnit, cfg::AluFormatSpecReg2::Dstacc, cfg::Sec::S0>(
         is_fp8_e4m3 ? to_underlying(DataFormat::Float16) : pack_output_src_format);

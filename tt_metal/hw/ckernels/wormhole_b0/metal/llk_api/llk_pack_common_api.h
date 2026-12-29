@@ -192,7 +192,10 @@ LLK_ASSERT_NOINLINE inline void llk_pack_reconfig_data_format(const std::uint32_
         StateVal<Operand<Exu::Pack>::PartialFace>(partial_face),
         StateVal<Operand<Exu::Pack>::NarrowTile>(tensor_shape.num_faces_c_dim == 1),
         StateDiscard<std::uint32_t>(get_local_cb_interface(output_id).fifo_page_size)));
-    _llk_pack_reconfig_data_format_<is_fp32_dest_acc_en>(
+    _llk_pack_reconfig_data_format_<
+        is_fp32_dest_acc_en,
+        ckernel::data_format_set(pack_src_format),
+        ckernel::data_format_set(pack_dst_format)>(
         pack_src_format[output_id],
         pack_dst_format[output_id],
         get_local_cb_interface(output_id).fifo_page_size,
@@ -210,7 +213,7 @@ LLK_ASSERT_NOINLINE inline void llk_pack_reconfig_data_format(const std::uint32_
  */
 // TODO NC: Clean up as the part of tt-metal#34499
 template <bool is_fp32_dest_acc_en>
-inline void llk_pack_reconfig_data_format(const std::uint32_t old_output, const std::uint32_t new_output) {
+TT_ALWAYS_INLINE void llk_pack_reconfig_data_format(const std::uint32_t old_output, const std::uint32_t new_output) {
     std::uint32_t old_output_id = get_output_id(old_output);
     std::uint32_t new_output_id = get_output_id(new_output);
 
