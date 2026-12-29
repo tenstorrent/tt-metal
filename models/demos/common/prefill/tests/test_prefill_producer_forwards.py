@@ -264,6 +264,18 @@ def test_payload_lists_media(env, monkeypatch, forward_chunks):
         assert decode_media_refs(metadata, forward_chunks, 2) == refs
 
 
+def test_payload_sends_the_engines_rope_offset(env, monkeypatch):
+    """Each chunk's offset sums max(h, w) - h*w over the request's images ended before it, with the stub's grids."""
+    env()
+    monkeypatch.setattr(producer, "ROPE_OFFSET", True)
+    monkeypatch.setattr(producer, "MEDIA_MAX_REFS", 2)
+    monkeypatch.setattr(producer, "MEDIA", [(C - 576, 576), (C + 100, 10)])  # 24x24 ending where chunk 2 starts; 2x5
+    pool = list(range(3 * C))
+    pushes = [producer.ChunkPush(0, k, k * C, (k + 1) * C, 3 * C) for k in range(3)]
+    metadata = [producer._forward_payload([p], lambda slot_id: pool)[2] for p in pushes]
+    assert [struct.unpack_from("<4i", m)[3] for m in metadata] == [0, 24 - 576, 24 - 576 + 5 - 10]
+
+
 def test_payload_refuses_overlapping_media(env, monkeypatch, expect_error):
     env()
     monkeypatch.setattr(producer, "MEDIA_MAX_REFS", 2)

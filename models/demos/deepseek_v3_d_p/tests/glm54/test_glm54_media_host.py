@@ -408,8 +408,8 @@ def test_fetch_images_takes_each_grid_from_its_stored_value():
         )
 
     stub = StubEmbeddingReader(media_format, 8, token_grid=True).fetch(stub_media_key(6, 0))
-    kept, _, grids = model(_stored((2, 3)), stub).fetch_images(chunks, refs, with_grids=True)
-    assert kept == refs and grids == ((4, 2, 3), (20, 1, 6))
+    kept, _, grids = model(_stored((3, 2)), stub).fetch_images(chunks, refs, with_grids=True)
+    assert kept == refs and grids == ((4, 3, 2), (20, 2, 3))
     assert model(_stored(None), _stored(None)).fetch_images(chunks, refs)[::2] == (refs, ())
     for values in [(_stored((2, 3)), _stored(None)), (_stored((2, 2)), stub)]:  # no grid; a 2x2 grid for 6 tokens
         bad = model(*values)

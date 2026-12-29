@@ -23,7 +23,7 @@ from loguru import logger
 import ttnn
 from models.demos.common.prefill.adapter import selected_adapter, validate_manifest_model
 from models.demos.common.prefill.chunk_layout import pack_forward_tokens, rotate_chunk_tokens
-from models.demos.common.prefill.media.stub_keys import stub_media_key
+from models.demos.common.prefill.media.stub_keys import stub_media_key, stub_token_grid
 from models.demos.common.prefill.prefill_chunk import (
     SHUTDOWN_WORD,
     MediaRef,
@@ -154,7 +154,8 @@ def _load_env_config(check_budget: bool = True) -> None:
     # positions of every request; the runner reads them from the metadata as the engine would send them.
     MEDIA_MAX_REFS = int(os.environ.get("PREFILL_MEDIA_MAX_REFS", 0))
     assert MEDIA_MAX_REFS >= 0, f"PREFILL_MEDIA_MAX_REFS={MEDIA_MAX_REFS} must be >= 0"
-    # The stub reader's images are one row of tokens, which shifts no position: every chunk's rope_offset is 0.
+    # Each chunk's rope_offset is the engine's: the shift of its request's images ended before it, with the grids the
+    # stub reader stores (stub_token_grid).
     ROPE_OFFSET = os.environ.get("PREFILL_ROPE_OFFSET", "0") == "1"
     H2D_METADATA_SIZE_BYTES = metadata_size_bytes(FORWARD_CHUNKS, MEDIA_MAX_REFS, ROPE_OFFSET)
     MEDIA = _parse_media(os.environ.get("PREFILL_PRODUCER_MEDIA", ""))
@@ -201,9 +202,17 @@ def _media_refs(chunks, prompt_lens) -> list:
     ]
 
 
+def _rope_offset(chunk) -> int:
+    """The engine's M-RoPE offset of ``chunk``: max(h, w) - h*w summed over the images (MEDIA) that end at or before
+    the chunk."""
+    grids = [stub_token_grid(n) for start, n in MEDIA if start + n <= chunk.actual_start]
+    return sum(max(h, w) - h * w for h, w in grids)
+
+
 def _pack_metadata(chunks, refs=()) -> bytes:
     validate_media_refs(refs, chunks)
-    return pack_forward_metadata(chunks, FORWARD_CHUNKS, refs, MEDIA_MAX_REFS, 0 if ROPE_OFFSET else None)
+    rope_offset = _rope_offset(chunks[0]) if ROPE_OFFSET else None
+    return pack_forward_metadata(chunks, FORWARD_CHUNKS, refs, MEDIA_MAX_REFS, rope_offset)
 
 
 def _push(service, expect_bytes: int, tokens, mtp_tokens, metadata: bytes) -> None:

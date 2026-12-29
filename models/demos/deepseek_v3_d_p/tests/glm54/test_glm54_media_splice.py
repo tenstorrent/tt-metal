@@ -12,7 +12,11 @@ layers ran, including the second chunk's lookahead, which falls on two images.
 
 Traced, the runtime stages each chunk's rows before its replay: layer 0's output must equal the eager runtime's, bit for
 bit, for the three chunks and for a text-only chunk after them, which must not get the last chunk's rows; with MTP the
-union must still hold the token embeddings after each replay."""
+union must still hold the token embeddings after each replay.
+
+Both runs also take M-RoPE positions: each chunk's offset as the engine computes it, and the images' grids (8x32, 16x16,
+32x8) from their stored values. After each chunk the layer's rotary tables must hold HF's positions, and HF's text
+positions again for the text-only chunk."""
 
 import numpy as np
 import pytest
@@ -22,11 +26,13 @@ import ttnn
 from models.common.utility_functions import is_blackhole
 from models.demos.common.prefill.prefill_chunk import MediaRef
 from models.demos.common.prefill.runners.runner_utils import MTP_PAD_TOKEN_ID, SP_AXIS, TP_AXIS, num_mtp_tokens
+from models.demos.deepseek_v3_d_p.reference.glm_5_4.mrope import MediaSpan, frequencies, position_ids
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import pass_schedule
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.synthetic_gates import synthetic_gates
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import fabric2d_device_params, model_fabric_payload
 from models.demos.deepseek_v3_d_p.tests.glm54_weights import GLM54ReducedConfig, glm54_moe_impl, glm54_reduced_config
 from models.demos.deepseek_v3_d_p.tests.glm_synthetic_weights import glm_random_transformer_state_dict
+from models.demos.deepseek_v3_d_p.tt.glm54.mrope import MediaGrid
 from models.demos.deepseek_v3_d_p.tt.glm54.runtime import TtGlm54Runtime, TtGlm54RuntimeConfig
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeMode
 from models.demos.deepseek_v3_d_p.tt.mtp_prefill.device_windows import MTPUnionEmbedding
@@ -45,6 +51,7 @@ CHUNK = PREFILL_CHUNK_TOKENS_PER_CHIP * SP
 SEQ = 32 * CHUNK  # a multiple of the chunk and of 8192 (KV slots start on DRAM bank 0)
 FORMAT = MlaKvCacheFormat.SCALED_FP8
 KEYS = tuple(bytes([k]) * 32 for k in (1, 2, 3))
+GRIDS = ((8, 32), (16, 16), (32, 8))
 N = 256  # image tokens: a 448x448 image's
 END = 2 * CHUNK + N // 2
 STARTS = (0, CHUNK, 2 * CHUNK)
@@ -120,10 +127,10 @@ def _runtime(mesh_device, device_params, config, state_dict, reader, mtp_levels,
 def _request(hidden):
     """The three images' rows, their values as the media module stores them, the refs and the request's token ids."""
     values, rows = {}, {}
-    for seed, key in enumerate(KEYS, 1):
+    for seed, (key, grid) in enumerate(zip(KEYS, GRIDS), 1):
         rows[key] = torch.randn(N, hidden, generator=torch.Generator().manual_seed(seed)).to(torch.bfloat16)
         values[key] = memoryview(bytearray(media_format.stored_nbytes(N, hidden)))
-        media_format.Header(media_format.MediaKind.IMAGE).write(values[key])
+        media_format.Header(media_format.MediaKind.IMAGE, grid).write(values[key])
         media_format.embeddings(values[key], hidden)[:] = rows[key].view(torch.int16).numpy().view(np.uint16)
     refs = [
         MediaRef(0, 0, N, KEYS[0]),
@@ -258,8 +265,10 @@ def test_glm54_traced_splice_matches_eager(mesh_device, device_params, monkeypat
         pytest.skip("GLM DSA ops (indexer / sparse SDPA) are Blackhole-only")
     config = glm54_reduced_config(SEQ)
     _, values, refs, ids = _request(config.hidden_size)
+    grids = [MediaGrid(r.start_pos, *g) for r, g in zip(refs, GRIDS)]
+    media = frequencies(position_ids(END, [MediaSpan(g.start, g.end, g.height, g.width) for g in grids])[0])
     text = _text_ids(seed=1)
-    schedule = [(ids, start, refs) for start in STARTS] + [(text, 0, [])]
+    schedule = [(ids, start, refs, media) for start in STARTS] + [(text, 0, [], frequencies(position_ids(END, [])[0]))]
     state_dict = glm_random_transformer_state_dict(config, GLM54ReducedConfig, 1, seed=0)
     rows_of = _rows_of(mesh_device)
     unions = []
@@ -276,9 +285,10 @@ def test_glm54_traced_splice_matches_eager(mesh_device, device_params, monkeypat
         programs = mesh_device.num_program_cache_entries()
         out[use_trace], mtp_rows, h = [], [], None
         try:
-            for tokens, start, request_refs in schedule:
+            for tokens, start, request_refs, phases in schedule:
                 end = min(start + CHUNK, END)
                 chunk_refs = [r for r in request_refs if r.start_pos < end and r.end_pos > start]
+                offset = sum(g.offset for g in grids if g.end <= start) if request_refs else 0
                 record = {"metadata_msg": rt._warm_metadata_msg((0, start, end))} if use_trace else {}
                 h = rt.prefill_chunk(
                     rt.make_chunk_input(tokens[start : start + CHUNK].tolist()),
@@ -287,11 +297,15 @@ def test_glm54_traced_splice_matches_eager(mesh_device, device_params, monkeypat
                     start,
                     end,
                     media_refs=chunk_refs,
+                    rope_offset=offset,
                     **_mtp_input(rt, tokens, mtp_levels, start),
                     **record,
                 )
                 if use_trace:
                     ttnn.deallocate(record["metadata_msg"])
+                for got, want in zip(_rotations(rt, start, end), (phases.real, phases.imag)):
+                    want = want[start:end].repeat_interleave(2, dim=-1)
+                    torch.testing.assert_close(got, want.expand_as(got), atol=0.004, rtol=0, msg=f"chunk at {start}")
                 out[use_trace].append(rows_of(h[0] if isinstance(h, list) else h)[: end - start])
                 if unions:
                     mtp_rows.append([rows_of(part) for part in unions[-1].parts])
@@ -308,3 +322,15 @@ def test_glm54_traced_splice_matches_eager(mesh_device, device_params, monkeypat
         assert torch.equal(traced, eager), f"chunk {k}: traced layer 0 output differs from eager"
     if mtp_levels:
         _check_mtp_unions(mtp_rows[:3], ids, state_dict["embed_weight"].float(), mtp_levels)
+
+
+def _rotations(rt, start, end):
+    """The layer's rotary rows of the chunk [start, end), each TP replica's in token order (test_glm54_stage_device)."""
+    local, out = CHUNK // SP, []
+    for key in ("cos_matrix", "sin_matrix"):
+        t = rt.model.indexed_rope[key]
+        whole = ttnn.to_torch(t, mesh_composer=ttnn.ConcatMeshToTensor(t.device(), dim=0))
+        chips = torch.chunk(whole, t.device().get_num_devices(), dim=0)
+        rows = torch.stack([x.reshape(-1, 64)[start // SP : start // SP + local] for x in chips])
+        out.append(rows.view(SP, -1, local, 64).transpose(0, 1).flatten(1, 2)[:, : end - start].float())
+    return out
