@@ -552,7 +552,7 @@ SOFTPLUS_FP32_MAX_ULP = 16
 SOFTPLUS_FP32_FTZ_INPUTS = (-87.5, -100.0, -1000.0)
 
 
-# Softsign inputs at and above 2^126, where SFPARECIP of 1 + |x| returns 0 (#71424). Float16
+# Softsign inputs at and above 2^126, where SFPARECIP of 1 + |x| returns 0. Float16
 # can't hold them, so it gets its largest values instead.
 def _softsign_large_inputs(torch_format) -> tuple:
     big = torch.finfo(torch_format).max
