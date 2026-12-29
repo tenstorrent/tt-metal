@@ -702,8 +702,8 @@ import ttnn.graph
 
 
 def __getattr__(name):
-    if name == "tracer":
-        return importlib.import_module(".tracer", __name__)
+    if name in ("tracer", "torch_tracer"):
+        return importlib.import_module(f".{name}", __name__)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
