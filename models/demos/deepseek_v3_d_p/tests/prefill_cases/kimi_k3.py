@@ -28,9 +28,14 @@ def published_table(tmp_path, monkeypatch, model, users, num_layers):
 
     path = published_table_path(model, tmp_path, monkeypatch, users, num_layers)
     table = ttnn.experimental.disaggregation.import_from_protobuf_file(path)
-    assert all(table.config(i).num_layers == num_layers for i in range(table.num_configs()))
     assert get_adapter(model).cache_kind(table.num_configs()) == "other"
-    return table, KimiK3Config.mla_layer_ids(), KimiK3Config.kda_layer_ids()
+    return SimpleNamespace(
+        table=table,
+        num_layers=num_layers,
+        token_layers=KimiK3Config.mla_layer_ids(),
+        state_layers=KimiK3Config.kda_layer_ids(),
+        slabs=(),
+    )
 
 
 def hybrid_cache(mesh_device, adapter, params):

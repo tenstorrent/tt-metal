@@ -5,7 +5,6 @@
 
 import os
 from functools import partial
-from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -209,45 +208,6 @@ def worker_probe(monkeypatch, field, extents):
     return state, STAGE.slots + 1, seen, expected, messages
 
 
-def _stage_table(mesh, stage, state, cfg, path=None):
-    from models.demos.common.prefill.runners.migration import allgather_kv_stage_layouts
-    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.migration import build_table, migration_stages
-    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import LAYERS_PER_STAGE
-
-    layouts = allgather_kv_stage_layouts(mesh, migration_stages(stage, state), tuple(mesh.shape))
-    if len(layouts[0]) == 1:
-        # Standalone 4x4 runs need disjoint peer IDs to build a complete table. Only local pages are read.
-        rank = stage.layout.layers[0] // LAYERS_PER_STAGE
-        peer = 1 - rank
-        peer_id = ttnn.MeshId(1 + int(layouts[0][0]["fnids"][0][0].mesh_id))
-        for stages in layouts:
-            (local,) = stages
-            local["rank"] = rank
-            nodes = [[ttnn.FabricNodeId(peer_id, int(fid.chip_id)) for fid in row] for row in local["fnids"]]
-            stages.insert(peer, dict(local, rank=peer, first_layer=peer * local["count"], fnids=nodes))
-    return build_table(cfg, layouts, state=state, users=stage.layout.slots, depth=stage.layout.max_seq, path=path)
-
-
-def flash_stage_reader(mesh, stage, state, cfg):
-    """Decode local live pages through the actual producer UMD path."""
-    from models.demos.common.prefill.runners.migration import local_device_map
-    from models.demos.common.prefill.runners.prefill_producer import read_chunks
-    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.validation import decode_layer
-
-    table = _stage_table(mesh, stage, state, cfg)
-    ids = local_device_map(mesh)
-
-    def read(layer, slot, length, *, start=0):
-        ttnn.synchronize_device(mesh)
-
-        def pages(cid, positions):
-            return read_chunks(table, ids, cid, layer, slot, positions)
-
-        return decode_layer(layer, length - start, stage.layout.geo, pages, start=start)
-
-    return read
-
-
 KV_RECORD_BYTES = 32 * 704
 STATE_WINDOW = 28_160
 INDEXED = True
@@ -265,11 +225,10 @@ def table_cases(model):
 
 def published_table(tmp_path, monkeypatch, model, **profile):
     from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.config import load_config
-    from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.test_migration import host_table
+    from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.state import host_table
 
     monkeypatch.setenv("PREFILL_HF_MODEL", str(CONFIG))
-    table, layout, _, _ = host_table(tmp_path, load_config(CONFIG), **profile)
-    return table, layout.dsa, layout.gdp
+    return host_table(tmp_path, load_config(CONFIG), **profile)
 
 
 def stage_cache_layout(adapter, hf, p, state):
@@ -289,6 +248,7 @@ def stage_cache_layout(adapter, hf, p, state):
 
 def hybrid_cache(mesh, adapter, params):
     from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.config import load_config
+    from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.state import address_pattern, stage_table
     from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.kv_layout import KvLayout
     from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import FlashStage
 
@@ -306,8 +266,6 @@ def hybrid_cache(mesh, adapter, params):
 
     def write_state(patterns):
         # Seed native pages from the independent address map, without asking the table where to write.
-        from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.test_migration import address_pattern
-
         slabs = state.kda_states
         rec = torch.zeros(16, *slabs.recurrent.shape)
         taps = torch.zeros(16, *slabs.convolution.shape, dtype=torch.bfloat16)
@@ -323,7 +281,7 @@ def hybrid_cache(mesh, adapter, params):
         upload(slabs.convolution, taps)
 
     def publish(table_path):
-        path = _stage_table(mesh, stage, state, cfg, str(table_path))
+        path = stage_table(mesh, stage, state, cfg, str(table_path))
         return ttnn.experimental.disaggregation.import_from_protobuf_file(str(path))
 
     return SimpleNamespace(
@@ -413,6 +371,7 @@ def ffn_activation(x, clamp):
 
 def relay_case(mesh, request):
     from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.model import NemoChonkReference
+    from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.state import stage_reader
     from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.block import FlashLayer
     from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import CHUNK, FlashStage
 
@@ -425,7 +384,7 @@ def relay_case(mesh, request):
     chunks = [(0, 0, 1600), (1, 0, CHUNK), (0, 1600, CHUNK), (1, CHUNK, 1), (0, 4160, 2)]
     chunks += [(1, 0, CHUNK), (0, 0, CHUNK), (1, CHUNK, CHUNK), (1, 2 * CHUNK, 672)]
     chunks += [(1, 5792, CHUNK), (1, 8352, 1), (1, 0, 2)]
-    return ref, block, state, flash_stage_reader(mesh, stage, state, ref.cfg), CHUNK, chunks
+    return ref, block, state, stage_reader(mesh, stage, state, ref.cfg), CHUNK, chunks
 
 
 def idle_heads(slabs, ends):
@@ -608,17 +567,14 @@ def crossover_cases():
         yield probe(i, [512000, max(DSA_US)], "long-synthetic-512k-1m", synthetic=True)
 
 
-def _replay(factory, *args, **kwargs):
-    # Case enumeration must not import device code or the checkpoint reader.
-    return getattr(import_module("models.demos.deepseek_v3_d_p.tests.mistral_5_flash.replay"), factory)(*args, **kwargs)
-
-
 def reference_cases():
+    from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.replay import recorded_layer
+
     for i in range(sum(STAGE.layers)):
         label = "family" if i in (0, 2, 3, 4, 26, 27, 28, 50) else "layer"
         for width in STAGE.widths:
             yield STAGE.device_case(
-                partial(_replay, "recorded_layer"),
+                recorded_layer,
                 i,
                 width,
                 id=f"stage{i//STAGE.layers[0]}-{label}{i:02d}-F{width}-chunks3",
@@ -627,13 +583,15 @@ def reference_cases():
 
 
 def trace_cases():
+    from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.replay import trace_stage
+
     for scenario in (1, 4, "F1-interleaved", "F4-tail"):
         label = f"F{scenario}" if isinstance(scenario, int) else scenario
         tail = scenario == "F4-tail"
         data = requires_checkpoint("M5_REAL_REPLAY") if tail else requires_checkpoint()
         marks = (pytest.mark.timeout(2700 if tail else 1800), data)
         yield STAGE.device_case(
-            [partial(_replay, "trace_stage", scenario=scenario)], id=label, marks=marks, trace_region_size=256 << 20
+            [partial(trace_stage, profile=STAGE, scenario=scenario)], id=label, marks=marks, trace_region_size=256 << 20
         )
 
 
@@ -663,6 +621,7 @@ def completion_layer(rt, state, log):
         return x, updates
 
     # F1 may register the socket before compile. The masked warm-up must still emit no records.
+    log.wrong_service = (ValueError, "pre-registered completion transport")
     log.register_early = rt.config.forward_chunks == 1
     log.placeholder = PrefillChunk(0, 0, rt.config.chunk_size - 1)
     return SimpleNamespace(stage=stage, forward=forward)

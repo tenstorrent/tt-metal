@@ -4,8 +4,9 @@
 """Run equivalent prefill schedules against independent user slots on the same mesh."""
 
 from collections.abc import Callable, Iterable
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+from functools import partial
 
 import torch
 from loguru import logger
@@ -65,10 +66,62 @@ class TraceSchedule:
     sequences: Iterable[TraceSequence] = ()
     completion_layers: tuple[int, ...] = ()
     dispatch_from: int | None = None
+    trace_alignment: int = 1
     wire_words: tuple[torch.Tensor, ...] = ()
     resources: dict | None = None
     state_fields: int | None = None
     full_loop_batches: list[list[PrefillChunk]] | None = None
+
+
+@contextmanager
+def compiled_stage(adapter, mesh, hf_config, params, release):
+    """Build the same stage for every replay. Traces must close before their backing storage."""
+    args = dict(mesh_device=mesh, hf_config=hf_config, params=params)
+    rt = adapter.build_runtime(**args)
+    state = None
+    with ExitStack() as stack:
+        stack.callback(lambda: release(rt, state))
+        stack.callback(rt.release_trace)
+        state = adapter.allocate_kv_cache(**args)
+        rt.compile(state)
+        yield rt, state, stack
+
+
+def record_replays(rt, *, full_only=False):
+    """Record the actual controller and prefix width in serving order, including fallbacks."""
+    width = rt.config.forward_chunks
+    partials = set() if full_only else set(range(1, width))
+    if partials:
+        assert type(rt.model).packed_trace_skips_empty_positions
+        assert rt.capture_new_programs == dict.fromkeys(range(1, width + 1), 0)
+    calls = []
+
+    def record(replay, key, *args, **kwargs):
+        calls.append(key)
+        return replay(*args, **kwargs)
+
+    def watch(path, full, by_count):
+        assert set(by_count) == partials, (path, by_count)
+        for count, controller in {width: full, **by_count}.items():
+            controller.replay = partial(record, controller.replay, (path, count))
+
+    watch("gather", rt._controller, rt._controllers_by_real_count)
+    if rt._dispatch_captures is not None:
+        assert rt.dispatch_capture_new_programs == dict.fromkeys(partials | {width}, 0)
+        watch("dispatch", *rt._dispatch_captures)
+    return calls
+
+
+def expected_replays(forwards, *, dispatch_from=None, alignment=1, full_only=False):
+    """The deepest live lane selects the trace. Unaligned restarts use the eager path."""
+    calls = []
+    for chunks in forwards:
+        starts = [c.actual_start for c in chunks if not c.is_empty]
+        if any(start % alignment for start in starts):
+            continue
+        path = "dispatch" if dispatch_from is not None and max(starts) >= dispatch_from else "gather"
+        calls.append((path, len(chunks) if full_only else len(starts)))
+    return calls
 
 
 def paired_forwards(rows, chunk, width, *, state_from=0):

@@ -9,6 +9,7 @@ import os
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -20,6 +21,24 @@ from models.demos.deepseek_v3_d_p.tests.prefill_cases import get_case
 
 # One 16-slot wave across tile, owner, chunk and continuation boundaries.
 STAGE_LENGTHS = (1, 31, 32, 33, 127, 128, 129, 639, 640, 641, 2559, 2560, 2561, 5119, 5120, 7680)
+
+
+def resident_slot(monkeypatch, table, devices, trace, length, *, slot=0, rank=0, num_ranks=1):
+    """Score a single resident slot, including the producer's rank-local result file."""
+    monkeypatch.setattr(producer, "_read_device_map", lambda *args, **kwargs: devices)
+    summary = trace / "verdicts"
+    monkeypatch.setenv("PREFILL_PCC_SUMMARY_DIR", str(summary))
+    for knob in ("PREFILL_PCC_GOLDEN_LEN", "PREFILL_KV_ERROR_BARS", "PREFILL_DUMP_KV_DIR"):
+        monkeypatch.delenv(knob, raising=False)
+
+    def verify():
+        stats = SimpleNamespace(resident={slot: SimpleNamespace(real_len=length)})
+        ok = producer._verify_resident_slots(table, stats, 0.99, {slot: trace}, rank=rank, num_ranks=num_ranks)
+        verdict = json.loads((summary / f"rank{rank}.json").read_text())
+        assert verdict["ok"] is ok and verdict["slots_checked"] == 1 and verdict["rank"] == rank
+        return ok, verdict
+
+    return verify
 
 
 @contextmanager

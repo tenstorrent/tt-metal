@@ -8,7 +8,6 @@ from dataclasses import dataclass, replace
 from importlib import import_module
 from pathlib import Path
 
-
 TWO_STAGE_MODELS = ("mistral_large_4", "mistral_5_flash")
 
 
@@ -87,3 +86,19 @@ class StageProfile:
 
 def stage_widths():
     return [(name, width) for name in TWO_STAGE_MODELS for width in get_case(name).STAGE.widths]
+
+
+def gathered_stage(mesh, rank, first_layer, count, base_addr):
+    """Simulate the stage metadata gathered by the migration driver."""
+    import ttnn
+
+    rows, cols = mesh
+    return {
+        "rank": rank,
+        "first_layer": first_layer,
+        "count": count,
+        "base_addr": base_addr,
+        "num_banks": 8,
+        "host_tag": 0xABC0000 + rank,
+        "fnids": [[ttnn.FabricNodeId(ttnn.MeshId(rank), r * cols + c) for c in range(cols)] for r in range(rows)],
+    }

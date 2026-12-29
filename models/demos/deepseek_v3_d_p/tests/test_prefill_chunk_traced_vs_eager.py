@@ -18,7 +18,13 @@ from models.common.utility_functions import is_blackhole
 from models.demos.common.prefill.prefill_chunk import PrefillChunk, forward_metadata_words
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import stage_mesh_4x4
 from models.demos.deepseek_v3_d_p.tests.prefill_cases import mistral_5_flash, mistral_large_4
-from models.demos.deepseek_v3_d_p.tests.prefill_cases.execution import TraceSchedule, full_moe_loop, metadata_msg
+from models.demos.deepseek_v3_d_p.tests.prefill_cases.execution import (
+    TraceSchedule,
+    expected_replays,
+    full_moe_loop,
+    metadata_msg,
+    record_replays,
+)
 
 ML4_CHUNK = 2560
 
@@ -139,15 +145,12 @@ class _TraceDriver:
         assert not self.events
         if self.schedule.dispatch_from is not None:
             assert rt._full_layers_from == self.schedule.dispatch_from and rt._dispatch_captures is not None
+        self.replays = record_replays(rt)
         if self.width > 1:
-            counts = set(range(1, self.width))
-            assert set(rt._controllers_by_real_count) == counts
-            assert rt.capture_new_programs == dict.fromkeys(range(1, self.width + 1), 0)
             assert len({r.buffer_address() for r in rt._packed_ack_records}) == self.width
-            if rt._dispatch_captures is not None:
-                assert set(rt._dispatch_captures[1]) == counts
 
-    def _forward(self, chunks, x, msg, *, eager=False, request_id=0):
+    def _forward(self, chunks, x, msg, *, eager=False, request_id=0, full_only=False):
+        self.replays.clear()
         self.events.clear()
         rt = self.rt
         # Eager controls after the last replay may compile. Nothing may allocate a new program
@@ -174,6 +177,13 @@ class _TraceDriver:
                 out = rt.prefill_forward(x, self.state, chunks, request_id=request_id, metadata_msg=msg)
         if not eager:
             assert self.mesh.num_program_cache_entries() == self.programs, chunks
+        expected = expected_replays(
+            [] if eager else [chunks],
+            dispatch_from=self.schedule.dispatch_from,
+            alignment=self.schedule.trace_alignment,
+            full_only=full_only,
+        )
+        assert self.replays == expected, (chunks, self.replays, expected)
         if hasattr(rt, "live_prefixes"):
             self.ends.update((c.slot_id, c.actual_end) for c in chunks if not c.is_empty)
             assert rt.live_prefixes == self.ends
@@ -209,13 +219,7 @@ class _TraceDriver:
                     ttnn.copy(self._message(chunks), msg)
                     x = make_inputs[i]()
                 sample = seq.samples is None or i in seq.samples
-                if sample and not eager and self.schedule.dispatch_from is not None:
-                    dispatch = self.rt._dispatch_captures[0]
-                    with patch.object(dispatch, "replay", wraps=dispatch.replay) as replay:
-                        out = self._forward(chunks, x, msg, request_id=i)
-                    assert replay.call_count == int(chunks[0].actual_start >= self.schedule.dispatch_from)
-                else:
-                    out = self._forward(chunks, x, msg, eager=eager, request_id=i)
+                out = self._forward(chunks, x, msg, eager=eager, request_id=i)
                 if sample:
                     live = sum(not c.is_empty for c in chunks)
                     host = _activation(out, live * self.rows)
@@ -280,7 +284,7 @@ class _TraceDriver:
             chunks, x, msg = requests[live]
             with patch.object(rt, "_controllers_by_real_count", choices if bounded else {}):
                 ttnn.copy(x, received)
-                return self._forward(chunks, received, msg)
+                return self._forward(chunks, received, msg, full_only=not bounded)
 
         for live, bounded in controls:
             self._check(f"live={live} prefix={bounded}", controls[live, bounded], snapshot(live, replay(live, bounded)))

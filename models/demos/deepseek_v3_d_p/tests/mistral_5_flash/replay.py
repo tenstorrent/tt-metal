@@ -3,7 +3,6 @@
 
 """Inputs, stage construction and state readers for the common replay tests."""
 
-
 import json
 import os
 from contextlib import ExitStack, contextmanager
@@ -16,37 +15,26 @@ from safetensors.torch import load_file
 import ttnn
 from models.demos.common.prefill.adapter import get_adapter
 from models.demos.common.prefill.prefill_chunk import PrefillChunk, pad_chunks
-from models.demos.common.prefill.tests.producer_inputs import STAGE_LENGTHS, boundary_forwards, input_row, stage_wire
-from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.golden import (
-    ORIGINAL_PROFILE,
-    check_checkpoint,
-    checked_record,
-)
-from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.weights import FlashWeights
-from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.moe_reference import routed_cache
 from models.demos.deepseek_v3_d_p.tests.prefill_cases.execution import (
     LayerReplay,
     StreamBar,
     TraceSchedule,
     TraceSequence,
+    compiled_stage,
     paired_forwards,
     traced_norm_resources,
 )
-from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_5_flash import NAME, STAGE, flash_stage_reader
-from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import chunk_to_device
-from models.demos.deepseek_v3_d_p.tt.mistral_5_flash import transformer
-from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.block import FlashLayer
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import (
     CHUNK,
     LAYERS_PER_STAGE,
     SPARSE_DISPATCH_FROM,
     FlashStage,
 )
-from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import release_blocks
-from models.demos.deepseek_v3_d_p.tt.runners.input_prep import _upload_ids
 
 
 def replay_input(mesh, rows):
+    from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import chunk_to_device
+
     rows = rows.reshape(-1, 3, 5632)
     if len(rows) < CHUNK:
         # A causal layer cannot use the suffix outside the scored prefix.
@@ -60,19 +48,26 @@ def read(t):
 
 def load_only(monkeypatch, ids):
     """Limit checkpoint reads without changing stage numbering or state strides."""
-    load = transformer.FlashDecoderStage._load_layers
+    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.transformer import FlashDecoderStage
+
+    load = FlashDecoderStage._load_layers
 
     def subset(model, weights, layers, cache):
         if not set(ids) <= set(layers):
             raise ValueError(f"Requested layers {ids} outside stage {layers}")
         return load(model, weights, ids, cache)
 
-    monkeypatch.setattr(transformer.FlashDecoderStage, "_load_layers", subset)
+    monkeypatch.setattr(FlashDecoderStage, "_load_layers", subset)
 
 
 @contextmanager
 def checkpoint_block(mesh, layer, width=1):
     """Share the stage, checkpoint lifetime and program teardown across block and layer cases."""
+    from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.weights import FlashWeights
+    from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.moe_reference import routed_cache
+    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.block import FlashLayer
+    from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import release_blocks
+
     with ExitStack() as stack:
         weights = FlashWeights(os.environ["PREFILL_HF_MODEL"])
         stack.callback(weights.ckpt.close)
@@ -89,9 +84,11 @@ def checkpoint_block(mesh, layer, width=1):
 @contextmanager
 def recorded_layer(mesh, device, request, layer, width, tokens):
     """Supply all three residual streams and the post-write state from the unrounded reference."""
+    from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.golden import ORIGINAL_PROFILE, checked_record
+    from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.state import stage_reader
+
     root = Path(os.environ["PREFILL_TRACE_DIR"])
-    manifest = json.loads((root / "manifest.json").read_text())
-    check_checkpoint(Path(os.environ["PREFILL_HF_MODEL"]), manifest["inputs"])
+    manifest = _recording(root)
     if (manifest["profile"], manifest["chunk_size"], len(manifest["tokens"])) != (ORIGINAL_PROFILE, CHUNK, tokens):
         raise ValueError(f"Expected a {tokens}-token {ORIGINAL_PROFILE} trace with {CHUNK}-token chunks")
     records = {s: load_file(checked_record(root, manifest, f"{s}-L{layer}")) for s in range(0, tokens, CHUNK)}
@@ -103,7 +100,7 @@ def recorded_layer(mesh, device, request, layer, width, tokens):
 
     with checkpoint_block(mesh, layer, width) as (stage, block, cfg):
         state = stage.allocate_caches(mesh)
-        read = flash_stage_reader(mesh, stage, state, cfg)
+        read = stage_reader(mesh, stage, state, cfg)
 
         def inputs(batch, on_write):
             parts = []
@@ -159,61 +156,76 @@ def _paired_rows(width, before):
             # Recycle a longer history and compare the new prompt plus one decode token with a fresh slot.
             (0, 4, 0, CHUNK),
             (0, 4, CHUNK, 1),
-            (0, 2, 0, 1),
-            (0, 2, 0, 159),
-            (0, 2, 0, 128),
-            (0, 2, 0, 193),
-            (0, 2, 0, 1360),
+            *((0, 2, 0, n) for n in (1, 159, 128, 193, 1360)),
             (1, 3, 0, CHUNK),
             (0, 2, 0, CHUNK),
         ]:
             yield [slot], start, length, control_slot - slot, True
-        return
-    for slots, start, tail in (
-        ([0, 1, 2, 3], 0, CHUNK),
-        ([0, 0, 1], CHUNK, CHUNK),
-        ([3], CHUNK, CHUNK),
-        ([1, 1, 1, 1], 0, CHUNK),
-        ([0, 0, 2, 2], 0, CHUNK),
-        ([0, 2], 2 * CHUNK, 32),
-        ([2], 2 * CHUNK + 32, CHUNK),
-        ([0], 3 * CHUNK, 1),
-        ([2, 3, 0, 1], 0, CHUNK),
-        ([3, 3, 3, 3], 0, CHUNK - 1),
-        ([1, 1, 1, 1], 0, 1360),
-        ([1, 1, 1], 0, 159),
-        ([0, 1], 0, 128),
-        ([0], 0, 1360),
-        ([3, 3, 3, 1], 0, CHUNK),
-        ([0, 0, 2, 3], 0, CHUNK),
-        # Fill one slot to the chunk before the cutoff. A cold first lane then
-        # shares a dispatch replay with three lanes spanning the switch.
-        *(([1] * min(4, (before - p) // CHUNK), p, CHUNK) for p in range(0, before, 4 * CHUNK)),
-        ([0, 1, 1, 1], {0: 0, 1: before}, CHUNK),
-        # One live lane must reuse the dispatch program on a rotated restart.
-        ([1], before + 3 * CHUNK, 32),
-        ([1], before + 3 * CHUNK + 32, 1),
-    ):
-        yield slots, start, tail, 4, not (isinstance(start, int) and 4 * CHUNK <= start < before)
+    else:
+        for slots, start, tail in (
+            ([0, 1, 2, 3], 0, CHUNK),
+            ([0, 0, 1], CHUNK, CHUNK),
+            ([3], CHUNK, CHUNK),
+            ([1, 1, 1, 1], 0, CHUNK),
+            ([0, 0, 2, 2], 0, CHUNK),
+            ([0, 2], 2 * CHUNK, 32),
+            ([2], 2 * CHUNK + 32, CHUNK),
+            ([0], 3 * CHUNK, 1),
+            ([2, 3, 0, 1], 0, CHUNK),
+            ([3, 3, 3, 3], 0, CHUNK - 1),
+            ([1, 1, 1, 1], 0, 1360),
+            ([1, 1, 1], 0, 159),
+            ([0, 1], 0, 128),
+            ([0], 0, 1360),
+            ([3, 3, 3, 1], 0, CHUNK),
+            ([0, 0, 2, 3], 0, CHUNK),
+        ):
+            yield slots, start, tail, width, True
+    # Cross the single cutoff in both modes, then resume a short dispatch at a rotated offset.
+    offset = max(2, width)
+    for start in range(0, before, width * CHUNK):
+        yield [1] * min(width, (before - start) // CHUNK), start, CHUNK, offset, start == 0
+    if width == 1:
+        yield [1], before, CHUNK, offset, True
+    else:
+        # Only later lanes cross the cutoff.
+        yield [0, 1, 1, 1], {0: 0, 1: before}, CHUNK, offset, True
+    start = before + (1 if width == 1 else 3) * CHUNK
+    yield [1], start, 32, offset, True
+    yield [1], start + 32, 1, offset, True
 
 
-def _random_inputs(rt, seed):
-    rng = torch.Generator().manual_seed(seed)
+def _recording(root):
+    from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.golden import check_checkpoint
+
+    manifest = json.loads((root / "manifest.json").read_text())
+    check_checkpoint(Path(os.environ["PREFILL_HF_MODEL"]), manifest["inputs"])
+    return manifest
+
+
+def _token_inputs(rt, tokens=None):
+    """Draw once per batch so the control and replay receive identical producer words."""
+    from models.demos.common.prefill.tests.producer_inputs import input_row
+
+    rng = torch.Generator().manual_seed(37880 + rt.config.forward_chunks)
+
+    def row(c):
+        if tokens is not None:
+            return [] if c.is_empty else tokens[c.actual_start : c.actual_end]
+        return torch.randint(2, rt.weights.cfg["vocab_size"], (c.actual_end - c.actual_start,), generator=rng).tolist()
 
     def inputs(i, chunks):
-        rows = [
-            input_row(
-                torch.randint(2, rt.weights.cfg["vocab_size"], (c.actual_end - c.actual_start,), generator=rng).tolist()
-            )
-            for c in chunks
-        ]
+        rows = [input_row(row(c)) for c in chunks]
         return lambda: rt.make_forward_input(rows, [c.actual_start for c in chunks])
 
     return inputs
 
 
-def _interleaved(mesh):
-    with stage_wire(NAME, 1, len(STAGE_LENGTHS)) as wire:
+def _interleaved(mesh, name):
+    from models.demos.common.prefill.tests.producer_inputs import STAGE_LENGTHS, boundary_forwards, stage_wire
+    from models.demos.deepseek_v3_d_p.tt.runners.input_prep import _upload_ids
+
+    with stage_wire(name, 1, len(STAGE_LENGTHS)) as wire:
         batches = list(boundary_forwards(wire, STAGE_LENGTHS, os.getenv("PREFILL_PRODUCER_SLOT_TRACES")))
     chunks = [list(batch) for batch, _ in batches]
     words = tuple(torch.from_numpy(rows.view("int32")) for _, rows in batches)
@@ -226,40 +238,36 @@ def _interleaved(mesh):
 
 
 def _tail_inputs(rt):
-    manifest = json.loads((Path(os.environ["M5_REAL_REPLAY"]) / "manifest.json").read_text())
-    check_checkpoint(Path(os.environ["PREFILL_HF_MODEL"]), manifest["inputs"])
-    if len(manifest["tokens"]) < 4 * CHUNK:
+    tokens = _recording(Path(os.environ["M5_REAL_REPLAY"]))["tokens"]
+    if len(tokens) < 4 * CHUNK:
         raise ValueError("Packed replay requires at least four full chunks")
-
-    def inputs(i, chunks):
-        rows = [manifest["tokens"][c.actual_start : c.actual_end] if not c.is_empty else input_row([]) for c in chunks]
-        return lambda: rt.make_forward_input(rows, [c.actual_start for c in chunks])
-
     chunks = [PrefillChunk(3, i * CHUNK, (i + 1) * CHUNK) for i in range(4)]
     batches = [pad_chunks(chunks[:n], 4) for n in range(1, 5)]
-    return inputs, TraceSchedule(full_loop_batches=batches, dispatch_from=SPARSE_DISPATCH_FROM, state_fields=58)
+    return _token_inputs(rt, tokens), TraceSchedule(full_loop_batches=batches, state_fields=58)
 
 
 @contextmanager
-def trace_stage(mesh, request, *, scenario):
+def trace_stage(mesh, request, *, profile, scenario):
     """Provide stage state and input schedules to the shared trace driver."""
+    from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.state import stage_reader
+    from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import release_blocks
+
     monkeypatch = request.getfixturevalue("monkeypatch")
     width, users = {1: (1, 5), 4: (4, 8), "F1-interleaved": (1, 16), "F4-tail": (4, 16)}[scenario]
-    adapter = get_adapter(NAME)
+    adapter = get_adapter(profile.name)
     cfg = adapter.load_hf_config()
-    params = STAGE.params(
+    params = profile.params(
         0, width, use_trace=True, num_users=users, weight_cache_path=adapter.weight_cache_path(tuple(mesh.shape))
     )
     if scenario != "F4-tail":
         load_only(monkeypatch, range(4))
-    rt = adapter.build_runtime(mesh_device=mesh, hf_config=cfg, params=params)
-    with ExitStack() as stack:
-        stack.callback(rt.weights.ckpt.close)
-        stack.callback(release_blocks, mesh)
-        stack.callback(rt.release_trace)
-        state = adapter.allocate_kv_cache(mesh_device=mesh, hf_config=cfg, params=params)
-        read_state = flash_stage_reader(mesh, rt.model.stage, state, rt.weights.cfg)
-        rt.compile(state)
+
+    def release(rt, state):
+        release_blocks(mesh)
+        rt.weights.ckpt.close()
+
+    with compiled_stage(adapter, mesh, cfg, params, release) as (rt, state, stack):
+        read_state = stage_reader(mesh, rt.model.stage, state, rt.weights.cfg)
         layers = rt.model.layers
         sparse = [layer.attention for layer in layers if layer.dsa]
         scans = [layer.attention.scan for layer in layers if not layer.dsa]
@@ -282,14 +290,16 @@ def trace_stage(mesh, request, *, scenario):
         if scenario == "F4-tail":
             inputs, schedule = _tail_inputs(rt)
         elif scenario == "F1-interleaved":
-            inputs, schedule = _interleaved(mesh)
+            inputs, schedule = _interleaved(mesh, profile.name)
         else:
             if width > 1:
                 ccl = rt.model.layers[0].before.distributed.tt_ccl
                 stack.enter_context(traced_norm_resources(rt, ccl, CHUNK // mesh.shape[0], monkeypatch))
             before = SPARSE_DISPATCH_FROM - CHUNK
-            inputs = _random_inputs(rt, 37880 + width)
+            inputs = _token_inputs(rt)
             groups = paired_forwards(_paired_rows(width, before), CHUNK, width, state_from=before)
             schedule = TraceSchedule(groups, completion_layers=tuple(range(4)) if width == 1 else ())
 
-        yield rt, state, inputs, snapshot, replace(schedule, resources=resources)
+        yield rt, state, inputs, snapshot, replace(
+            schedule, resources=resources, dispatch_from=SPARSE_DISPATCH_FROM, trace_alignment=CHUNK
+        )
