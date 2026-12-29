@@ -131,9 +131,9 @@ void carry_pass(bool split) {
 void kernel_main() {
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_e, cb_ein, cb_eout);
     cb_wait_front(cb_ctl, 1);
-    const uint32_t holder = read_tile_value(cb_ctl, 0, 0);
-    const uint32_t split = read_tile_value(cb_ctl, 0, 1);
-    const uint32_t heads = read_tile_value(cb_ctl, 0, 2);
+    const uint32_t holder = read_tile_value(cb_ctl, 0, RelayControl::holder);
+    const uint32_t split = read_tile_value(cb_ctl, 0, RelayControl::split);
+    const uint32_t heads = read_tile_value(cb_ctl, 0, RelayControl::heads);
     cb_pop_front(cb_ctl, 1);
     // cb_eout holds a state per head slot: a core with fewer heads fills the rest, which the writer releases with the
     // heads' states.

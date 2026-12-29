@@ -12,6 +12,7 @@
 
 #include "ttnn/distributed/types.hpp"
 
+#include "kernels/relay_config.hpp"
 #include "relay_chunk_scan_device_operation_types.hpp"
 
 namespace ttnn::experimental::prim {
@@ -21,7 +22,9 @@ namespace ttnn::experimental::prim {
 inline uint32_t relay_chunk_scan_packet_bytes() {
     constexpr uint32_t state_tile = tt::constants::TILE_HW * sizeof(float);
     const uint32_t payload = tt::tt_fabric::get_tt_fabric_max_payload_size_bytes();
-    return std::min(3 * state_tile, payload / 16 * 16);
+    constexpr uint32_t max_packet_tiles = 3;
+    constexpr uint32_t payload_alignment = 16;
+    return std::min(max_packet_tiles * state_tile, payload - payload % payload_alignment);
 }
 
 // The packets of one tile column of a head's state.
@@ -38,17 +41,9 @@ inline uint32_t fabric_packet_headers_per_risc(tt::ARCH arch) { return arch == t
 // Tile-column buffers per sender, each holding one packet header per packet of its column: later columns are read out
 // of their relay cores while earlier ones are on the link. Up to four, as many as the header pool holds.
 inline uint32_t relay_chunk_scan_sender_slots(uint32_t key_tiles, tt::ARCH arch) {
-    return std::min(4u, fabric_packet_headers_per_risc(arch) / relay_chunk_scan_column_packets(key_tiles));
+    constexpr uint32_t max_slots = 4;
+    return std::min(max_slots, fabric_packet_headers_per_risc(arch) / relay_chunk_scan_column_packets(key_tiles));
 }
-
-// Heads one sender serves: each needs its own count semaphore on the sender core, and the fabric connection takes
-// two more of the core's 16 (tt::tt_metal::NUM_SEMAPHORES, which no public header exposes).
-inline constexpr uint32_t relay_chunk_scan_sender_semaphores = 16;
-inline constexpr uint32_t relay_chunk_scan_connection_semaphores = 2;
-inline constexpr uint32_t relay_chunk_scan_max_heads_per_link =
-    relay_chunk_scan_sender_semaphores - relay_chunk_scan_connection_semaphores;
-// The fabric connections a sender may open (the fewest RoutingPlaneConnectionManager::MaxConnections allows).
-inline constexpr uint32_t relay_chunk_scan_max_connections = 4;
 
 // A relay core handles one link's heads. The caller reserves one entry and one final
 // state per head slot in its landing shard. The shard shape uniquely identifies the
@@ -86,7 +81,9 @@ struct RelayPlacement {
     }
 
     // The correction cores come first, then two senders per link and the relay cores.
-    uint32_t cores_per_head(size_t cores) const { return (cores - 2 * links - relay_cores()) / heads; }
+    uint32_t cores_per_head(size_t cores) const {
+        return (cores - kda_relay::config::senders_per_link * links - relay_cores()) / heads;
+    }
 };
 
 // Heads whose correction cores share a grid column (kernels/correction_core.hpp).

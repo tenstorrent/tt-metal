@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "ttnn/operations/experimental/kda/relay_chunk_scan/device/relay_chunk_scan_program_factory.hpp"
-#include "kernels/relay_config.hpp"
 
 #include <algorithm>
 #include <array>
@@ -10,6 +9,7 @@
 #include <numeric>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include <tt-metalium/data_formats/tile_constants.hpp>
@@ -29,8 +29,14 @@ using namespace kda_relay::config;
 
 constexpr const char* kernel_dir = "ttnn/cpp/ttnn/operations/experimental/kda/relay_chunk_scan/device/kernels/";
 
-uint32_t xy(const tt::tt_metal::CoreCoord& noc) {
-    return static_cast<uint32_t>(noc.x) | (static_cast<uint32_t>(noc.y) << 16);
+NocXY xy(const tt::tt_metal::CoreCoord& noc) { return {static_cast<uint16_t>(noc.x), static_cast<uint16_t>(noc.y)}; }
+
+template <typename Record>
+void append_record(auto& args, const Record& record) {
+    static_assert(std::has_unique_object_representations_v<Record>);
+    for (uint32_t word : std::bit_cast<std::array<uint32_t, words<Record>>>(record)) {
+        args.push_back(word);
+    }
 }
 
 // Cores as runs along a row or a column, whichever gives fewer.
@@ -72,13 +78,13 @@ std::vector<uint32_t> gate_set_table(
         table.push_back(groups[g].size());
         for (const auto& set : groups[g]) {
             const auto rectangles = core_runs(set.receivers);
-            table.insert(table.end(), {noc(set.leader), uint32_t(set.receivers.size()), uint32_t(rectangles.size())});
+            append_record(
+                table, GateGroup{noc(set.leader), uint32_t(set.receivers.size()), uint32_t(rectangles.size())});
             uint32_t nodes = 0;
             for (const auto& run : rectangles) {
-                const uint32_t low = noc(run.front());
-                const uint32_t high = noc(run.back());
-                table.insert(table.end(), {low, high, uint32_t(run.size())});
-                nodes += ((high & 0xFFFF) - (low & 0xFFFF) + 1) * ((high >> 16) - (low >> 16) + 1);
+                const GateRectangle rect{noc(run.front()), noc(run.back()), uint32_t(run.size())};
+                append_record(table, rect);
+                nodes += rect.nodes();
             }
             TT_FATAL(
                 nodes <= gate_progress_words,
@@ -157,11 +163,9 @@ tt::tt_metal::ProgramDescriptor build_program(
     const bool unicast_peers = fabric_2d && !ttnn::ccl::is_axis_straight(*mesh, axis);
     struct CarrySender {
         std::vector<tt::tt_fabric::FabricNodeId> connections;  // the node each connection is opened towards
-        // Per rank, the sender's route table (see `routes` below): its step, connection, chip, mesh and 1D hops.
-        std::vector<uint32_t> routes;
-        uint32_t peers = 0;
+        std::vector<Route> routes;
     };
-    std::array<CarrySender, 2> carry_senders;  // the relay's sender, then the second
+    std::array<CarrySender, senders_per_link> carry_senders;
     if (unicast_peers) {
         // A connection takes two of a sender core's semaphores, beside one per head the sender serves.
         const uint32_t max_connections = std::min(
@@ -204,17 +208,15 @@ tt::tt_metal::ProgramDescriptor build_program(
                 found = {s, static_cast<uint32_t>(carry_senders[s].connections.size() - 1)};
             }
             auto& sender = carry_senders[found->first];
-            sender.routes.insert(
-                sender.routes.end(),
+            sender.routes.push_back(
                 {step, found->second, static_cast<uint32_t>(peer.chip_id), static_cast<uint32_t>(*peer.mesh_id), 1u});
-            ++sender.peers;
         }
     }
     // The relay's sender sends the carry along its connection; a second sender per link covers the ranks behind when
     // that connection heads forward (unicast: the ranks the relay's connection does not lead to).
-    const uint32_t relay_range = unicast_peers ? carry_senders[0].peers : successor_forward ? ahead : behind;
-    const bool back_sender = unicast_peers ? carry_senders[1].peers != 0 : successor_forward && behind != 0;
-    const uint32_t back_range = unicast_peers ? carry_senders[1].peers : back_sender ? behind : 0;
+    const uint32_t relay_range = unicast_peers ? carry_senders[0].routes.size() : successor_forward ? ahead : behind;
+    const bool back_sender = unicast_peers ? !carry_senders[1].routes.empty() : successor_forward && behind != 0;
+    const uint32_t back_range = unicast_peers ? carry_senders[1].routes.size() : back_sender ? behind : 0;
     // The senders that carry head h's final carry (bit 0 the relay's, bit 1 the second): on a ring each reaches every
     // rank, so they alternate a link's relay cores between them and each streams about half (a relay core's heads share
     // one: its writer counts both slots' columns in one semaphore, in slot order); else both, each to its own ranks.
@@ -225,20 +227,14 @@ tt::tt_metal::ProgramDescriptor build_program(
     // sender the rest behind, on a line each the ranks on its side, with unicast_peers each its peers.
     const bool slab = in.slab_index.has_value();
     const uint32_t stored_heads = slab ? in.initial_state.logical_shape()[1] : batch_heads;
-    // Per sender (the relay's, then the second), every rank it reaches as a unicast: its step (rank - sp_rank) mod
-    // sp_size, connection, chip, mesh and 1D hops.
-    std::array<std::vector<uint32_t>, 2> routes;
     const auto add_route = [&](uint32_t sender, uint32_t step, uint32_t hops) {
         auto peer_coord = coord;
         peer_coord[axis] = (sp_rank + step) % sp_size;
         const auto peer = mesh->get_fabric_node_id(peer_coord);
-        routes[sender].insert(
-            routes[sender].end(),
+        carry_senders[sender].routes.push_back(
             {step, 0u, static_cast<uint32_t>(peer.chip_id), static_cast<uint32_t>(*peer.mesh_id), hops});
     };
-    if (unicast_peers) {
-        routes = {carry_senders[0].routes, carry_senders[1].routes};
-    } else if (slab) {
+    if (slab && !unicast_peers) {
         // The relay's connection: forward to the ranks ahead, or (a line's last rank) back to the rest.
         const uint32_t forward = ring ? sp_size / 2 : relay_range;
         for (uint32_t k = 1; k <= forward; ++k) {
@@ -251,9 +247,9 @@ tt::tt_metal::ProgramDescriptor build_program(
     // The senders that reach the rank `step` ranks on (bit 0 the relay's, bit 1 the second).
     const auto reaching = [&](uint32_t step) {
         uint32_t mask = 0;
-        for (uint32_t sender = 0; sender < routes.size(); ++sender) {
-            for (size_t r = 0; r < routes[sender].size(); r += 5) {
-                mask |= uint32_t(routes[sender][r] == step) << sender;
+        for (uint32_t sender = 0; sender < carry_senders.size(); ++sender) {
+            for (const auto& route : carry_senders[sender].routes) {
+                mask |= uint32_t(route.step == step) << sender;
             }
         }
         return mask;
@@ -284,7 +280,7 @@ tt::tt_metal::ProgramDescriptor build_program(
     // Every chip places both (the programs of a range merge), and a second sender without ranks behind its rank idles.
     const std::vector<CoreCoord> sender_cores(
         attrs.cores.begin() + correction_cores.size(),
-        attrs.cores.begin() + correction_cores.size() + 2 * attrs.num_links);
+        attrs.cores.begin() + correction_cores.size() + senders_per_link * attrs.num_links);
     const std::vector<CoreCoord> relay_cores(attrs.cores.end() - placement.relay_cores(), attrs.cores.end());
     std::vector<std::vector<uint32_t>> relay_core_heads(relay_cores.size());
     for (uint32_t h = 0; h < batch_heads; ++h) {
@@ -524,13 +520,12 @@ tt::tt_metal::ProgramDescriptor build_program(
         tt::tt_metal::TensorAccessorArgs(in.gate_weight->mesh_tensor()).append_to(ct);
     };
     // Tensor accessors follow dataflow order. Only the relay reader consumes a slab entry.
-    const auto& slab_index = slab ? *in.slab_index : in.actual_start;
     std::vector<uint32_t> reader_ct;
     tt::tt_metal::TensorAccessorArgs(in.actual_start.mesh_tensor()).append_to(reader_ct);
     tt::tt_metal::TensorAccessorArgs(actual_end.mesh_tensor()).append_to(reader_ct);
     auto relay_reader_ct = reader_ct;
     if (slab) {
-        tt::tt_metal::TensorAccessorArgs(slab_index.mesh_tensor()).append_to(relay_reader_ct);
+        tt::tt_metal::TensorAccessorArgs(in.slab_index->mesh_tensor()).append_to(relay_reader_ct);
     }
     tt::tt_metal::TensorAccessorArgs(in.terms.mesh_tensor()).append_to(reader_ct);
     if (gate) {
@@ -550,8 +545,10 @@ tt::tt_metal::ProgramDescriptor build_program(
     std::vector<uint32_t> relay_writer_ct;
     tt::tt_metal::TensorAccessorArgs(carry.mesh_tensor()).append_to(relay_writer_ct);
     std::vector<uint32_t> sender_ct;
-    for (const auto* tensor : {&in.actual_start, &slab_index, &in.initial_state}) {
-        tt::tt_metal::TensorAccessorArgs(tensor->mesh_tensor()).append_to(sender_ct);
+    tt::tt_metal::TensorAccessorArgs(in.actual_start.mesh_tensor()).append_to(sender_ct);
+    if (slab) {
+        tt::tt_metal::TensorAccessorArgs(in.slab_index->mesh_tensor()).append_to(sender_ct);
+        tt::tt_metal::TensorAccessorArgs(in.initial_state.mesh_tensor()).append_to(sender_ct);
     }
 
     tt::tt_metal::KernelDescriptor reader{
@@ -708,7 +705,7 @@ tt::tt_metal::ProgramDescriptor build_program(
     tt::tt_metal::KernelDescriptor::RTArgList relay_reader_args;
     append_chronology_args(relay_reader_args);
     if (slab) {
-        relay_reader_args.push_back(slab_index.mesh_tensor());
+        relay_reader_args.push_back(in.slab_index->mesh_tensor());
     }
     for (const auto* tensor : {&in.packed, &in.initial_state, &in.final_e, &in.final_b, &in.landing}) {
         relay_reader_args.push_back(tensor->mesh_tensor());
@@ -720,43 +717,48 @@ tt::tt_metal::ProgramDescriptor build_program(
     for (uint32_t r = 0; r < relay_cores.size(); ++r) {
         const auto& heads = relay_core_heads[r];
         tt::tt_metal::KernelDescriptor::RTArgList reader_rt, writer_rt;
-        reader_rt.push_back(static_cast<uint32_t>(heads.size()));
-        writer_rt.push_back(static_cast<uint32_t>(heads.size()));
+        const HeadList list{static_cast<uint32_t>(heads.size())};
+        append_record(reader_rt, list);
+        append_record(writer_rt, list);
         for (const uint32_t h : heads) {
+            // ReaderHead has a runtime number of correction cores on the host.
             reader_rt.push_back(h);
             for (uint32_t place = 0; place < cores_per_head; ++place) {
-                reader_rt.push_back(
-                    xy(mesh->worker_core_from_logical_core(correction_cores[h * cores_per_head + place])));
+                append_record(
+                    reader_rt, xy(mesh->worker_core_from_logical_core(correction_cores[h * cores_per_head + place])));
             }
             const uint32_t link = h % attrs.num_links;
-            writer_rt.push_back(h);
-            writer_rt.push_back(first_notify_semaphore_id + h / attrs.num_links);
-            writer_rt.push_back(xy(mesh->worker_core_from_logical_core(sender_cores[link])));
-            writer_rt.push_back(xy(mesh->worker_core_from_logical_core(sender_cores[attrs.num_links + link])));
-            writer_rt.push_back(carry_mask(h));
+            append_record(
+                writer_rt,
+                WriterHead{
+                    h,
+                    first_notify_semaphore_id + h / attrs.num_links,
+                    {xy(mesh->worker_core_from_logical_core(sender_cores[link])),
+                     xy(mesh->worker_core_from_logical_core(sender_cores[attrs.num_links + link]))},
+                    carry_mask(h)});
         }
         relay_reader.emplace_runtime_args(relay_cores[r], reader_rt);
         relay_writer.emplace_runtime_args(relay_cores[r], writer_rt);
     }
-    desc.kernels = {
-        std::move(reader),
-        std::move(writer),
-        std::move(compute),
-        std::move(sender),
-        std::move(relay_reader),
-        std::move(relay_writer),
-        std::move(relay_compute)};
+    tt::tt_metal::KernelDescriptor::RTArgList sender_common;
+    sender_common.push_back(in.actual_start.mesh_tensor());
+    sender_common.push_back(in.landing.mesh_tensor());
+    if (slab) {
+        sender_common.push_back(in.slab_index->mesh_tensor());
+        sender_common.push_back(in.initial_state.mesh_tensor());
+    }
+    sender.emplace_common_runtime_args(sender_common);
+
+    desc.kernels = {std::move(reader), std::move(writer), std::move(compute)};
+    tt::tt_metal::KernelHandle sender_kernel = desc.kernels.size();
+    desc.kernels.push_back(std::move(sender));
+    desc.kernels.push_back(std::move(relay_reader));
+    desc.kernels.push_back(std::move(relay_writer));
+    desc.kernels.push_back(std::move(relay_compute));
     for (auto& kernel : desc.kernels) {
         kernel.named_compile_time_args.emplace_back("key_tiles", kt);
         kernel.named_compile_time_args.emplace_back("state_value_tiles", vt);
     }
-    tt::tt_metal::KernelHandle sender_kernel = 3;
-
-    desc.kernels[sender_kernel].emplace_common_runtime_args(
-        {in.actual_start.mesh_tensor(),
-         in.landing.mesh_tensor(),
-         slab_index.mesh_tensor(),
-         in.initial_state.mesh_tensor()});
     // The second carry senders connect to the predecessor where they carry; an idle one is given the relay's
     // connection, which it never opens, so every chip's runtime args keep one layout.
     const auto back_node = !back_sender    ? connection_node
@@ -770,37 +772,15 @@ tt::tt_metal::ProgramDescriptor build_program(
         links.size(),
         back_links.size());
     for (uint32_t link = 0; link < attrs.num_links; ++link) {
-        std::vector<uint32_t> heads, notify, head_slots, masks, head_indices;
+        std::vector<SenderHead> heads;
+        heads.reserve(heads_per_link);
         for (uint32_t h = link; h < batch_heads; h += attrs.num_links) {
             const auto [relay_core, slot] = placement.slot(h);
-            heads.push_back(xy(mesh->worker_core_from_logical_core(relay_cores[relay_core])));
-            notify.push_back(first_notify_semaphore_id + h / attrs.num_links);
-            head_slots.push_back(slot);
-            masks.push_back(carry_mask(h));
-            head_indices.push_back(h);
+            heads.push_back({xy(mesh->worker_core_from_logical_core(relay_cores[relay_core])), slot, h, carry_mask(h)});
         }
-        for (uint32_t direction = 0; direction < 2; ++direction) {
+        for (uint32_t direction = 0; direction < carry_senders.size(); ++direction) {
             const bool backward = direction == 1;
             const auto& core = sender_cores[direction * attrs.num_links + link];
-            const auto& peer = backward ? back_node : destination_node;
-            tt::tt_metal::KernelDescriptor::RTArgList sender_rt;
-            sender_rt.push_back(static_cast<uint32_t>(*peer.mesh_id));
-            sender_rt.push_back(static_cast<uint32_t>(peer.chip_id));
-            sender_rt.push_back(arrival_address);
-            sender_rt.push_back(final_address);
-            sender_rt.push_back(sp_rank);
-            sender_rt.push_back(successor_hops);
-            sender_rt.push_back(static_cast<uint32_t>(heads.size()));
-            sender_rt.append(heads);
-            sender_rt.append(notify);
-            sender_rt.append(head_slots);
-            // Whether this sender carries each head's final carry.
-            for (const uint32_t mask : masks) {
-                sender_rt.push_back(mask >> direction & 1);
-            }
-            sender_rt.append(head_indices);
-            sender_rt.push_back(uint32_t(!backward));
-            sender_rt.push_back(backward ? back_range : relay_range);
             // An idle second sender is given the relay's connection, which it never opens.
             const bool connected = !backward || back_sender;
             std::vector<tt::tt_fabric::FabricNodeId> nodes = {backward ? back_node : connection_node};
@@ -822,12 +802,27 @@ tt::tt_metal::ProgramDescriptor build_program(
                     node_links.push_back(extra_links[link]);
                 }
             }
-            sender_rt.push_back(connected ? static_cast<uint32_t>(nodes.size()) : 0u);
-            // The route table, before the connection args (which the kernel consumes only for the connections it
-            // opens).
-            const auto& sender_routes = connected ? routes[direction] : std::vector<uint32_t>{};
-            sender_rt.push_back(static_cast<uint32_t>(sender_routes.size() / 5));
-            sender_rt.append(sender_routes);
+            const auto& routes = carry_sender.routes;
+            const SenderArgs header{
+                .mesh = static_cast<uint32_t>(*destination_node.mesh_id),
+                .chip = static_cast<uint32_t>(destination_node.chip_id),
+                .arrival_semaphore = arrival_address,
+                .final_semaphore = final_address,
+                .sp_rank = sp_rank,
+                .successor_hops = successor_hops,
+                .num_heads = static_cast<uint32_t>(heads.size()),
+                .direction = direction,
+                .carry_range = backward ? back_range : relay_range,
+                .connections = connected ? static_cast<uint32_t>(nodes.size()) : 0u,
+                .routes = static_cast<uint32_t>(routes.size())};
+            tt::tt_metal::KernelDescriptor::RTArgList sender_rt;
+            append_record(sender_rt, header);
+            for (const auto& head : heads) {
+                append_record(sender_rt, head);
+            }
+            for (const auto& route : routes) {
+                append_record(sender_rt, route);
+            }
             std::vector<uint32_t> fabric_args;
             tt::tt_fabric::append_routing_plane_connection_manager_rt_args(
                 *mesh, source_node, nodes, node_links, desc, sender_kernel, core, fabric_args);

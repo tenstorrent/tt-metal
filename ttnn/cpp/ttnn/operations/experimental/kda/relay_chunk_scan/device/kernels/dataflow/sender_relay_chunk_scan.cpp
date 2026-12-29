@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <cstdint>
+#include <type_traits>
 
+#include "api/core_local_mem.h"
 #include "api/dataflow/dataflow_api.h"
 #include "api/debug/assert.h"
 #include "api/tile_constants.h"
@@ -28,13 +30,21 @@ constexpr uint32_t relay_heads = get_named_compile_time_arg_val("relay_heads");
 // A multicast cannot follow an SP axis that turns. Send a unicast to each peer on its own route.
 constexpr bool unicast_peers = get_named_compile_time_arg_val("unicast_peers");
 constexpr auto start_args = TensorAccessorArgs<0>();
-constexpr auto slab_index_args = TensorAccessorArgs<start_args.next_compile_time_args_offset()>();
-constexpr auto entry_args = TensorAccessorArgs<slab_index_args.next_compile_time_args_offset()>();
+constexpr auto slab_index_args = TensorAccessorArgs<Slab::enabled ? start_args.next_compile_time_args_offset() : 0>();
+constexpr auto entry_args = TensorAccessorArgs<Slab::enabled ? slab_index_args.next_compile_time_args_offset() : 0>();
 constexpr uint32_t chunks = (unit_bytes + chunk_bytes - 1) / chunk_bytes;
 // One packet header per packet of each slot, out of this RISC's share of the pool.
 static_assert(
     slots * chunks <= MEM_PACKET_HEADER_POOL_SIZE / MaxDMProcessorsPerCoreType / PACKET_HEADER_MAX_SIZE,
     "the sender's packet headers exceed the packet header pool");
+
+// On a line the send call encodes the hop count. Hybrid packets need the destination programmed first.
+template <typename Header>
+FORCE_INLINE void set_destination(volatile tt_l1_ptr Header* header, uint16_t chip, uint16_t mesh) {
+    if constexpr (std::is_same_v<Header, HybridMeshPacketHeader>) {
+        (void)fabric_set_unicast_route(header, chip, mesh);
+    }
+}
 
 // Sender core: the relay's sender of a link reads each finished tile column out of its heads' relay cores and forwards
 // it into the head's slot of the successor's landing buffer (the first rank's final-state slot, from the last rank)
@@ -44,42 +54,24 @@ static_assert(
 // SP-sharded slab the sender first sends the first rank this rank's heads of the entry state (unless it is the first
 // rank), and the first rank's senders carry each head only to its rank.
 void kernel_main() {
-    size_t arg = 0;
-    const uint32_t start_address = get_common_arg_val<uint32_t>(0);
+    enum Common : uint32_t { start_arg, landing_arg, index_arg, entry_arg };
+    const uint32_t start_address = get_common_arg_val<uint32_t>(start_arg);
     // The landing buffer (same on every relay core): a slot per head of the successor's entry states, then of the
     // final states (the first rank's relayed final state, every other rank's carry).
-    const uint32_t ein_landing = get_common_arg_val<uint32_t>(1);
+    const uint32_t ein_landing = get_common_arg_val<uint32_t>(landing_arg);
     const uint32_t final_landing = ein_landing + State::final_begin(relay_heads) * unit_bytes;
     const uint32_t eout_address = get_write_ptr(cb_eout);
-    const uint16_t dst_mesh_id = static_cast<uint16_t>(get_arg_val<uint32_t>(arg++));
-    const uint16_t dst_chip_id = static_cast<uint16_t>(get_arg_val<uint32_t>(arg++));
-    const uint32_t arrival_semaphore = get_arg_val<uint32_t>(arg++);
-    const uint32_t final_semaphore = get_arg_val<uint32_t>(arg++);
-    const uint32_t sp_rank = get_arg_val<uint32_t>(arg++);
-    // 1D routing: hops to the successor, 1 forward, or sp_size - 1 backward from the last rank of a line.
-    const uint32_t successor_hops = get_arg_val<uint32_t>(arg++);
-    const uint32_t num_heads = get_arg_val<uint32_t>(arg++);  // entries: the head's relay core NoC x | y << 16
-    const size_t head_args = arg;
-    arg += num_heads;
-    const size_t notify_args = arg;  // then each head's count semaphore id on this core
-    arg += num_heads;
-    const size_t slot_args = arg;  // then each head's slot on its relay core
-    arg += num_heads;
-    const size_t carries_args = arg;  // then whether this sender carries each head's final carry
-    arg += num_heads;
-    const size_t index_args = arg;  // then each head's index
-    arg += num_heads;
-    // The relay's own sender, else the link's second carry sender, which sends towards the predecessor.
-    const bool relay = get_arg_val<uint32_t>(arg++);
-    const uint8_t carry_range = get_arg_val<uint32_t>(arg++);
-    // A second carry sender without ranks behind its rank holds no connection.
-    const uint32_t connections = get_arg_val<uint32_t>(arg++);
-    // Per rank this sender reaches as a unicast (a turning SP axis, or the slab): its step (rank - sp_rank) mod
-    // sp_size, connection, chip, mesh and 1D hops; before the connection args, so no offset depends on how many
-    // connections are opened. None on a sender without connections.
-    const uint32_t routes = get_arg_val<uint32_t>(arg++);
-    const size_t route_args = arg;
-    arg += 5 * routes;
+    const CoreLocalMem<const SenderArgs> args(get_arg_addr(0));
+    const uint32_t sp_rank = args->sp_rank;
+    const uint32_t num_heads = args->num_heads;
+    ASSERT(num_heads <= relay_chunk_scan_max_heads_per_link);
+    const uint32_t routes = args->routes;
+    const uint8_t carry_range = args->carry_range;
+    const bool relay = args->direction == 0;
+    const CoreLocalMem<const SenderHead> heads(get_arg_addr(words<SenderArgs>));
+    const uint32_t routes_begin = words<SenderArgs> + words<SenderHead> * num_heads;
+    const CoreLocalMem<const Route> table(get_arg_addr(routes_begin));
+    size_t arg = routes_begin + words<Route> * routes;
 
     cb_reserve_back(cb_stage, 1);
     const uint32_t stage = get_write_ptr(cb_stage);
@@ -87,7 +79,7 @@ void kernel_main() {
     noc_async_read(TensorAccessor(start_args, start_address).get_noc_addr(0), stage, sizeof(uint32_t));
     if constexpr (Slab::enabled) {
         noc_async_read(
-            TensorAccessor(slab_index_args, get_common_arg_val<uint32_t>(2)).get_noc_addr(0),
+            TensorAccessor(slab_index_args, get_common_arg_val<uint32_t>(index_arg)).get_noc_addr(0),
             stage + Slab::index_word * sizeof(uint32_t),
             sizeof(uint32_t));
     }
@@ -101,33 +93,24 @@ void kernel_main() {
     const bool zero_entry = Slab::zero_entry(actual_start, index);
 
     RoutingPlaneConnectionManager fabric;
-    open_connections(fabric, connections, arg);
-    const auto route_word = [&](uint32_t route, uint32_t word) {
-        return get_arg_val<uint32_t>(route_args + 5 * route + word);
-    };
+    open_connections(fabric, args->connections, arg);
     // The route table (watcher builds only): fewer routes than ranks, none without a connection, and each route a step
     // of 1..sp_size-1 on an opened connection.
-    ASSERT(routes < sp_size && (connections != 0 || routes == 0));
+    ASSERT(routes < sp_size && (args->connections != 0 || routes == 0));
     for (uint32_t route = 0; route < routes; ++route) {
-        ASSERT(route_word(route, 0) - 1 < sp_size - 1 && route_word(route, 1) < connections);
+        ASSERT(table[route].step - 1 < sp_size - 1 && table[route].connection < args->connections);
     }
     // The route to the rank `step` ranks on, or `routes` if this sender does not reach it.
     const auto find_route = [&](uint32_t step) {
         uint32_t route = 0;
-        while (route < routes && route_word(route, 0) != step) {
+        while (route < routes && table[route].step != step) {
             ++route;
         }
         return route;
     };
-    const auto route_sender = [&](uint32_t route) { return &fabric.get(route_word(route, 1)).sender; };
+    const auto route_sender = [&](uint32_t route) { return &fabric.get(table[route].connection).sender; };
     const auto set_route = [&](volatile tt_l1_ptr PACKET_HEADER_TYPE* hdr, uint32_t route) {
-#if defined(FABRIC_2D)
-        fabric_set_unicast_route(
-            hdr, static_cast<uint16_t>(route_word(route, 2)), static_cast<uint16_t>(route_word(route, 3)));
-#else
-        (void)hdr;
-        (void)route;
-#endif
+        set_destination(hdr, table[route].chip, table[route].mesh);
     };
     // A unit is one tile column of a head's state (column-major storage): a relay core computes that column of the
     // next state as soon as it lands. Units go through `slots` buffers: unit u + slots - 1 is read out of its relay
@@ -139,20 +122,20 @@ void kernel_main() {
             hdrs[b][c] = PacketHeaderPool::allocate_header();
         }
     }
-    const auto head_xy = [&](uint32_t u) { return get_arg_val<uint32_t>(head_args + u / vt); };
-    const auto head_slot = [&](uint32_t u) { return get_arg_val<uint32_t>(slot_args + u / vt); };
+    const auto head_xy = [&](uint32_t u) { return heads[u / vt].relay; };
+    const auto head_slot = [&](uint32_t u) { return heads[u / vt].slot; };
     // Unit u's column in its head's slot (of cb_eout, and of a landing buffer's states).
     const auto column_offset = [&](uint32_t u) { return State::column_offset(head_slot(u), u % vt) * unit_bytes; };
     const auto release = [&](uint32_t u) {
-        const uint32_t xy = head_xy(u);
-        noc_semaphore_inc(get_noc_addr(xy & 0xFFFF, xy >> 16, get_semaphore(first_ack_semaphore_id + head_slot(u))), 1);
+        const auto xy = head_xy(u);
+        noc_semaphore_inc(get_noc_addr(xy.x, xy.y, get_semaphore(first_ack_semaphore_id + head_slot(u))), 1);
     };
     // Streams the units of the heads `selected` picks through the slots: each once its relay core's writer has counted
     // it (its column, after `counted` earlier ones, in the head's count semaphore on this core), read under its slot's
     // transaction id so a unit waits only for its own read; send(u, buffer) puts it on the fabric. A head's slot is
     // released once its last column has been read.
     const auto stream = [&](uint32_t counted, const auto& selected, const auto& send) {
-        uint32_t picked[16];  // a sender serves at most relay_chunk_scan_max_heads_per_link heads
+        uint32_t picked[relay_chunk_scan_max_heads_per_link];
         uint32_t picks = 0;
         for (uint32_t h = 0; h < num_heads; ++h) {
             if (selected(h)) {
@@ -165,7 +148,7 @@ void kernel_main() {
         // Blackhole's data-movement RISCs cache L1: invalidate before each poll, as noc_semaphore_wait_min does.
         const auto ready = [&](uint32_t u) {
             invalidate_l1_cache();
-            return dataflow_kernel_lib::addr_to_l1_ptr(get_semaphore(get_arg_val<uint32_t>(notify_args + u / vt)))[0] >=
+            return dataflow_kernel_lib::addr_to_l1_ptr(get_semaphore(first_notify_semaphore_id + u / vt))[0] >=
                    counted + u % vt + 1;
         };
         uint32_t fetched = 0;
@@ -179,10 +162,10 @@ void kernel_main() {
                     noc_async_writes_flushed();
                 }
                 const uint32_t u = unit(fetched);
-                const uint32_t xy = head_xy(u);
+                const auto xy = head_xy(u);
                 noc_async_read_set_trid(1 + fetched % slots);
                 noc_async_read(
-                    get_noc_addr(xy & 0xFFFF, xy >> 16, eout_address + column_offset(u)),
+                    get_noc_addr(xy.x, xy.y, eout_address + column_offset(u)),
                     stage + (fetched % slots) * unit_bytes,
                     unit_bytes);
                 ++fetched;
@@ -203,17 +186,16 @@ void kernel_main() {
     // headers), along `to` (1D: `hops` hops); the last packet increments `semaphore` there once the column has landed.
     const auto send_column =
         [&](auto* to, uint32_t u, uint32_t slot, uint32_t buffer, uint32_t column, uint32_t semaphore, uint32_t hops) {
-            const uint32_t xy = head_xy(u);
+            const auto xy = head_xy(u);
             for (uint32_t c = 0; c < chunks; ++c) {
-                const uint64_t dst = get_noc_addr(xy & 0xFFFF, xy >> 16, column + c * chunk_bytes);
+                const uint64_t dst = get_noc_addr(xy.x, xy.y, column + c * chunk_bytes);
                 if (c + 1 == chunks) {
                     fabric_unicast_noc_fused_unicast_with_atomic_inc(
                         to,
                         hdrs[slot][c],
                         buffer + c * chunk_bytes,
                         chunk_size(c),
-                        NocUnicastAtomicIncFusedCommandHeader{
-                            dst, get_noc_addr(xy & 0xFFFF, xy >> 16, semaphore), 1, true},
+                        NocUnicastAtomicIncFusedCommandHeader{dst, get_noc_addr(xy.x, xy.y, semaphore), 1, true},
                         hops);
                 } else {
                     fabric_unicast_noc_unicast_write(
@@ -221,7 +203,7 @@ void kernel_main() {
                 }
             }
         };
-    const auto head_index = [&](uint32_t u) { return get_arg_val<uint32_t>(index_args + u / vt); };
+    const auto head_index = [&](uint32_t u) { return heads[u / vt].index; };
 
     if constexpr (Slab::enabled) {
         // This rank's heads of the slot's entry state, straight from the slab into their slots of the first rank's
@@ -230,7 +212,7 @@ void kernel_main() {
         // one sender of a link with a route to the first rank sends them.
         const uint32_t route = position != 0 && !zero_entry ? find_route(sp_size - position) : routes;
         if (route < routes) {
-            const auto entry = TensorAccessor(entry_args, get_common_arg_val<uint32_t>(3));
+            const auto entry = TensorAccessor(entry_args, get_common_arg_val<uint32_t>(entry_arg));
             const uint32_t entry_base = Slab::entry_base(index);
             constexpr uint32_t tile_bytes = unit_bytes / kt;
             uint32_t sent = 0;
@@ -259,8 +241,8 @@ void kernel_main() {
                     slot,
                     buffer,
                     ein_landing + column_offset(u),
-                    arrival_semaphore,
-                    route_word(route, 4));
+                    args->arrival_semaphore,
+                    table[route].hops);
                 ++sent;
             }
             noc_async_writes_flushed();
@@ -271,38 +253,31 @@ void kernel_main() {
         auto* to_successor = &fabric.get(0).sender;
         for (uint32_t b = 0; b < slots; ++b) {
             for (uint32_t c = 0; c < chunks; ++c) {
-#if defined(FABRIC_2D)
-                // 2D routing: the hand-off from the last rank to the first crosses the mesh when the fabric does not
-                // wrap the SP axis.
-                (void)fabric_set_unicast_route(hdrs[b][c], dst_chip_id, dst_mesh_id);
-#else
-                (void)dst_chip_id;
-                (void)dst_mesh_id;
-#endif
+                set_destination(hdrs[b][c], args->chip, args->mesh);
             }
         }
         const uint32_t landing = last ? final_landing : ein_landing;
-        const uint32_t landed_semaphore = last ? final_semaphore : arrival_semaphore;
+        const uint32_t landed_semaphore = last ? args->final_semaphore : args->arrival_semaphore;
         // 1D routing: the connection leaves towards the successor's side of the line (2D ignores the hops).
         stream(
             0,
             [](uint32_t) { return true; },
             [&](uint32_t u, uint32_t slot, uint32_t buffer) {
                 send_column(
-                    to_successor, u, slot, buffer, landing + column_offset(u), landed_semaphore, successor_hops);
+                    to_successor, u, slot, buffer, landing + column_offset(u), landed_semaphore, args->successor_hops);
             });
     }
 
-    const auto carries = [&](uint32_t h) { return get_arg_val<uint32_t>(carries_args + h) != 0; };
+    const auto carries = [&](uint32_t h) { return (heads[h].carry_mask & (1u << args->direction)) != 0; };
     if (position == 0 && (Slab::enabled ? routes != 0 : carry_range != 0)) {
         // The final carry, a head's columns after its relay's on the relay's sender: each column into the head's
         // final-state slot of its relay core on every rank this sender reaches (the same core everywhere), counted
         // there in the final semaphore with the column's last packet.
         const auto destination = [&](uint32_t u, uint32_t c) {
-            const uint32_t xy = head_xy(u);
+            const auto xy = head_xy(u);
             return NocUnicastAtomicIncFusedCommandHeader{
-                get_noc_addr(xy & 0xFFFF, xy >> 16, final_landing + column_offset(u) + c * chunk_bytes),
-                get_noc_addr(xy & 0xFFFF, xy >> 16, final_semaphore),
+                get_noc_addr(xy.x, xy.y, final_landing + column_offset(u) + c * chunk_bytes),
+                get_noc_addr(xy.x, xy.y, args->final_semaphore),
                 1,
                 true};
         };
@@ -321,8 +296,8 @@ void kernel_main() {
                     slot,
                     buffer,
                     final_landing + column_offset(u),
-                    final_semaphore,
-                    route_word(route, 4));
+                    args->final_semaphore,
+                    table[route].hops);
             });
         } else if constexpr (unicast_peers) {
             // Unicast: a slot's headers per unit and rank in flight, rerouted to the next rank once flushed.
