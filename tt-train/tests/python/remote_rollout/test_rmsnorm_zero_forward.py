@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 #
 # SPDX-License-Identifier: Apache-2.0
-"""Zero-weights forward test for ``RMSNorm.update`` (dummy weights).
+"""Zero-weights forward test for ``RMSNorm.update``.
 
 Zeroing gamma collapses ``y = (x / sqrt(mean(x^2) + eps)) * gamma`` to 0. Goes
 through ``DistributedNorm.update`` (the passthrough the model calls) to cover it.
@@ -22,7 +22,7 @@ SMALL_EPS = 1e-12
 
 @pytest.fixture(scope="module")
 def sampler_and_norm():
-    with open_sampler(dummy_weights=True) as sampler:
+    with open_sampler(dummy_weights=False) as sampler:
         model = sampler.models[0]
         dn = model.layers[0].attention_norm
         yield sampler, dn, dn.norm

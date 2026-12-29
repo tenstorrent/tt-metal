@@ -106,8 +106,10 @@ def build_sampler(
 ):
     """Build a :class:`TTTRolloutSampler` wrapped in :class:`_TttSampler`.
 
-    Heavy when ``dummy_weights=False`` (loads real HF weights); call from a
-    module-scoped fixture so the cost is paid once per file.
+    Prefer ``dummy_weights=False``: dummy weights are random-initialized and
+    converted on the host at every build, while real weights are read from the
+    on-disk cache after the first build. Call from a module-scoped fixture so
+    the cost is paid once per file.
     """
     if dummy_weights:
         # Skip the HF tokenizer; stop/pad IDs are immaterial here.

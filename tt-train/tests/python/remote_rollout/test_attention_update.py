@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 #
 # SPDX-License-Identifier: Apache-2.0
-"""Mechanical tests for ``Attention.update`` (no forward pass); dummy weights."""
+"""Mechanical tests for ``Attention.update`` (no forward pass)."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ WO_CONST_2 = 0.0625
 
 @pytest.fixture(scope="module")
 def attn():
-    with open_sampler(dummy_weights=True) as sampler:
+    with open_sampler(dummy_weights=False) as sampler:
         model = sampler.models[0]
         yield model.layers[0].attention
 

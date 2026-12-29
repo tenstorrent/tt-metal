@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 #
 # SPDX-License-Identifier: Apache-2.0
-"""Zero-weights tests for ``LMHead.update`` (dummy weights).
+"""Zero-weights tests for ``LMHead.update``.
 
 Zeroing the LM head gives ``logits = 0`` -> uniform softmax. Checks (1) forward
 logits are elementwise zero and (2) greedy decoding collapses to one token.
@@ -21,7 +21,7 @@ MAX_NEW_TOKENS = 8
 @pytest.fixture(scope="module")
 def sampler():
     """Module-scoped: build once, zero the LM head once, run both tests."""
-    with open_sampler(dummy_weights=True) as c:
+    with open_sampler(dummy_weights=False) as c:
         model = c.models[0]
         V = model.lm_head.vocab_size
         H = model.lm_head.args.dim
