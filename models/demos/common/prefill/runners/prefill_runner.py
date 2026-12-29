@@ -946,34 +946,15 @@ def _d2d_send(
     logger.info(f"[pp rank {rank}] SEND-d2d {where} [xfer] push={(time.perf_counter() - t0) * 1000.0:.2f}ms")
 
 
-def _forward_shutdown(
-    outbound: D2DBoundary,
-    rank: int,
-    d2d_rows: int,
-    d2d_width: int,
-    planes: int = 1,
-) -> None:
-    # `planes` must match this rank's OUTBOUND spec, not its inbound one.
+def _forward_shutdown(outbound: D2DBoundary, rank: int) -> None:
     d2d_out = outbound.activation
-    dev = d2d_out.get_backing_tensor().device()
-    if _MULTI_HOST_STAGE:
-        # A host tensor cannot be distributed onto a mesh two hosts share; the sentinel's payload is never read.
-        dummy = ttnn.zeros_like(d2d_out.get_backing_tensor())
-    else:
-        dummy = ttnn.from_torch(
-            torch.zeros(1, planes, d2d_rows, d2d_width),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=dev,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            mesh_mapper=ttnn.create_mesh_mapper(dev, D2D_MAPPER_CONFIG),
-        )
-    extras = [ttnn.zeros_like(b) for b in d2d_out.get_backing_tensors()[1:]]
+    # Match each outbound segment's shape and placement directly on the device.
+    segments = [ttnn.zeros_like(backing) for backing in d2d_out.get_backing_tensors()]
     sentinel = {
         **_meta_from_words(sentinel_words(SHUTDOWN_METADATA_WORD, FORWARD_CHUNKS)),
         "provided_levels": _no_provided_levels(),
     }
-    _d2d_send(d2d_out, [dummy, *extras], rank, sentinel)
+    _d2d_send(d2d_out, segments, rank, sentinel)
     d2d_out.release_fabric_links()
     logger.info(f"[pp rank {rank}] forwarded SHUTDOWN sentinel to rank {rank + 1}")
 
@@ -1403,9 +1384,6 @@ def run_request_loop(
     rank: int,
     num_ranks: int,
     *,
-    d2d_rows: int,
-    d2d_width: int,
-    outbound_planes: int = 1,
     h2d_service=None,
     inbound: Optional[D2DBoundary] = None,
     outbound: Optional[D2DBoundary] = None,
@@ -1441,7 +1419,7 @@ def run_request_loop(
 
     def forward_shutdown():
         if outbound.activation is not None:
-            _forward_shutdown(outbound, rank, d2d_rows, d2d_width, outbound_planes)
+            _forward_shutdown(outbound, rank)
 
     clock = _D2DStageClock(runtime.mesh_device) if D2D_TIMING and num_ranks > 1 else None
     _lease_grant_receive(inbound)  # fill: grant the first receive
@@ -2276,9 +2254,6 @@ def _serve_request(
             kv_caches,
             stage,
             num_stages,
-            d2d_rows=d2d_activation_rows,
-            d2d_width=d2d_activation_width,
-            outbound_planes=d2d_out_planes,
             h2d_service=h2d_service,
             inbound=inbound,
             outbound=outbound,

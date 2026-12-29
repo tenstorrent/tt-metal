@@ -89,8 +89,6 @@ def loop(monkeypatch):
             None,
             0,
             num_ranks,
-            d2d_rows=0,
-            d2d_width=0,
             h2d_service=object(),
             outbound=runner.D2DBoundary(activation=d2d_out),
             sockets=runner.SocketBuffers(metadata=None),
@@ -174,8 +172,6 @@ def _run_media_loop(
         None,
         0,
         1,
-        d2d_rows=0,
-        d2d_width=0,
         h2d_service=object(),
         d2h_service=d2h_service,
         sockets=runner.SocketBuffers(metadata=None),
@@ -358,8 +354,6 @@ def test_d2d_timing_stamps_bracket_the_read_the_fence_and_the_forward(monkeypatc
             None,
             0,
             2,
-            d2d_rows=0,
-            d2d_width=0,
             h2d_service=object(),
             sockets=runner.SocketBuffers(metadata=None),
         )
@@ -569,6 +563,41 @@ class _D2D:
         pass
 
 
+@pytest.mark.parametrize("multi_host_stage", [False, True], ids=["single_host", "multi_host"])
+def test_shutdown_allocates_all_payload_segments_on_device(loop, monkeypatch, multi_host_stage):
+    activation = _Act([1, 7, 5120, 7168])
+    extra = _Act([1, 1, 5120, 32])
+    events = []
+    d2d_out = SimpleNamespace(
+        get_backing_tensor=lambda: activation,
+        get_backing_tensors=lambda: [activation, extra],
+        wait_for_fabric_links=lambda: None,
+        release_fabric_links=lambda: events.append("release"),
+    )
+
+    def reject_host_allocation(*args, **kwargs):
+        pytest.fail("Shutdown payload must not allocate a host tensor")
+
+    def send(service, segments, rank, metadata):
+        assert service is d2d_out
+        assert rank == 0
+        assert [segment.shape for segment in segments] == [activation.shape, extra.shape]
+        assert [segment.origin for segment in segments] == [activation, extra]
+        assert forward_metadata_words(metadata["chunks"], F) == sentinel_words(SHUTDOWN_WORD, F)
+        events.append("send")
+
+    monkeypatch.setattr(runner, "_MULTI_HOST_STAGE", multi_host_stage)
+    monkeypatch.setattr(runner, "_d2d_send", send)
+    monkeypatch.setattr(runner.torch, "zeros", reject_host_allocation)
+    monkeypatch.setattr(runner.ttnn, "zeros_like", lambda backing: _Act(backing.shape, backing))
+    runtime = _PackedRuntime()
+    runtime.config.is_last_rank = False
+
+    loop(runtime, [], supports_packed_forward=True, num_ranks=2, d2d_out=d2d_out)
+
+    assert events == ["send", "release"]
+
+
 class _EchoRuntime(_PackedRuntime):
     def __init__(self):
         super().__init__()
@@ -610,6 +639,7 @@ def test_downstream_rank_writes_chunks_into_one_buffer_and_forwards_the_metadata
         runner.ttnn, "slice", lambda t, s, e, memory_config=None: _Act([1, 1, e[2] - s[2], hidden], s[2])
     )
     monkeypatch.setattr(runner.ttnn, "zeros", make_zeros)
+    monkeypatch.setattr(runner.ttnn, "zeros_like", lambda t: _Act(t.shape))
     monkeypatch.setattr(runner.ttnn, "fill_cache", fill_cache)
     monkeypatch.setattr(runner.ttnn, "from_torch", lambda t, **kw: _Act(t.shape, t))
     monkeypatch.setattr(runner.ttnn, "copy_host_to_device_tensor", copy_host_to_device_tensor)
@@ -635,8 +665,6 @@ def test_downstream_rank_writes_chunks_into_one_buffer_and_forwards_the_metadata
         None,
         1,
         3,
-        d2d_rows=0,
-        d2d_width=0,
         inbound=runner.D2DBoundary(activation=_D2D()),
         outbound=runner.D2DBoundary(activation=_D2D()),
         sockets=sockets,
@@ -709,7 +737,6 @@ def test_mtp_record_carries_one_provided_levels_word_per_chunk(monkeypatch, forw
 def test_chunk_provided_levels_reads_each_chunks_own_block(monkeypatch):
     """Each chunk's provided levels come from its own lookahead block on the chip holding its last position."""
     import torch
-
     from models.demos.deepseek_v3_d_p.tt.mla.utils import mtp_lookahead_positions
 
     levels = 2
@@ -758,8 +785,6 @@ def test_packed_forward_passes_each_chunks_mtp_input(loop, monkeypatch):
         None,
         0,
         1,
-        d2d_rows=0,
-        d2d_width=0,
         h2d_service=object(),
         outbound=runner.D2DBoundary(),
         sockets=runner.SocketBuffers(metadata=None),
