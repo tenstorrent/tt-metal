@@ -543,7 +543,7 @@ def read_config(yaml_config: Mapping[str, Any], *, has_dataset: bool = False, _l
     yaml_config = dict(yaml_config)
     _check_top_level_keys(yaml_config)
     block = training_block(yaml_config)
-    if block and _load_plugins:
+    if _load_plugins:
         load_plugins()
     if "grpo_config" in block and "grpo_config" not in strategy_config_keys():
         raise ValueError("ttml.jobs doesn't run GRPO yet: its examples run it (tt-train/sources/examples/grpo)")

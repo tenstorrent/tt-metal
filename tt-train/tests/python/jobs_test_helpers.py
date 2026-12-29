@@ -132,7 +132,7 @@ def refused_before_device(
     return record
 
 
-def snapshot_registries(*, include_plugins: bool = False) -> list[tuple[dict, dict]]:
+def snapshot_registries(*, include_plugins: bool = True) -> list[tuple[dict, dict]]:
     model = importlib.import_module("ttml.jobs.model")
     data = importlib.import_module("ttml.jobs.data")
     sft = importlib.import_module("ttml.jobs.strategies.sft")

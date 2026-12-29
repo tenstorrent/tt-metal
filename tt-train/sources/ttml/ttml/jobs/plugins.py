@@ -45,8 +45,8 @@ ENTRY_POINT_GROUP = "ttml.jobs.plugins"
 ENVIRONMENT_VARIABLE = "TTML_JOBS_PLUGINS"
 
 _loaded: dict[str, str] = {}  # plug-in -> where it was named
-_in_progress: set[str] = set()  # guards against re-entrant module:function registration
-_lock = threading.RLock()
+_in_progress: dict[str, tuple[int, threading.Event]] = {}  # spec -> (owner_tid, done_event)
+_lock = threading.Lock()
 
 
 class PluginError(ImportError):
@@ -85,7 +85,7 @@ def _import(spec: str) -> Callable[[], object]:
 
 
 def _entry_point_spec(entry_point: Any) -> str:
-    """Normalize an entry point's spec from ``(module, attr)`` when available (stripping PEP 508 ``[extras]``)."""
+    """Normalize an entry point's ``value`` spec, stripping any PEP 508 ``[extras]`` suffix."""
     raw = entry_point.value
     if isinstance(raw, str) and "[" in raw and raw.rstrip().endswith("]"):
         raw = raw.split("[", 1)[0]
@@ -101,7 +101,8 @@ def _named(modules: Iterable[str]) -> Iterator[tuple[str, str, Callable]]:
     )
     for entry_point in entry_points:
         dist = getattr(entry_point, "dist", None)
-        source = f"entry point {entry_point.name!r}" + (f" of {dist.name}" if dist is not None else "")
+        dist_name = getattr(dist, "name", None)
+        source = f"entry point {entry_point.name!r}" + (f" of {dist_name}" if dist_name else "")
         try:
             spec = _entry_point_spec(entry_point)
         except (TypeError, ValueError) as error:
@@ -130,23 +131,45 @@ def load_plugins(modules: Iterable[str] = ()) -> list[str]:
     """Load the plug-ins not loaded yet: the installed packages' entry points, ``$TTML_JOBS_PLUGINS``, and
     *modules* (``module`` or ``module:function``). A module registers its components when imported; a function is
     called with no arguments. Returns every plug-in loaded so far. Raises ``PluginError`` naming the plug-in that
-    failed; the ones before it stay loaded."""
+    failed; the ones before it stay loaded (and partial side effects inside a failing plug-in are not rolled back)."""
+    for spec, source, load in _named(modules):
+        me = threading.get_ident()
+        done: threading.Event | None = None
+        should_load = False
+        while True:
+            with _lock:
+                if spec in _loaded:
+                    break
+                inflight = _in_progress.get(spec)
+                if inflight is None:
+                    done = threading.Event()
+                    _in_progress[spec] = (me, done)
+                    should_load = True
+                    break
+                owner_tid, wait_event = inflight
+                if owner_tid == me:
+                    break
+            wait_event.wait()
+        if not should_load:
+            continue
+        succeeded = False
+        try:
+            target = load()
+            if not inspect.ismodule(target):
+                if not callable(target):
+                    raise TypeError(f"it names a {type(target).__name__}, neither a module nor a function")
+                target()
+            succeeded = True
+        except Exception as error:
+            raise PluginError(f"the ttml.jobs plug-in {spec!r} ({source}) failed to load: {error}") from error
+        finally:
+            with _lock:
+                _in_progress.pop(spec, None)
+                if succeeded:
+                    _loaded[spec] = source
+            assert done is not None
+            done.set()
     with _lock:
-        for spec, source, load in _named(modules):
-            if spec in _loaded or spec in _in_progress:
-                continue
-            _in_progress.add(spec)
-            try:
-                target = load()
-                if not inspect.ismodule(target):
-                    if not callable(target):
-                        raise TypeError(f"it names a {type(target).__name__}, neither a module nor a function")
-                    target()
-            except Exception as error:
-                raise PluginError(f"the ttml.jobs plug-in {spec!r} ({source}) failed to load: {error}") from error
-            finally:
-                _in_progress.discard(spec)
-            _loaded[spec] = source
         return list(_loaded)
 
 
