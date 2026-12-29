@@ -89,9 +89,11 @@ public:
     // Every chip's counters for the writes from `source` (a domain it counts, see HostRdmaChipService::sources), one
     // per flow, in chips() order.
     std::vector<std::array<uint32_t, HostRdmaChipService::FLOWS>> read_completions(uint32_t source) const;
-    // Zeroes every chip's counters for transfers (HostRdmaClient::write_transfer). A client counts its transfers from
-    // 0, so call this in every process of the domain before a new client takes over from another, with no transfer
-    // outstanding: old counts would report the new client's transfers landed too early.
+    // Zeroes every local chip's counters for transfers (HostRdmaClient::write_transfer). Clients count their transfers
+    // from 0, and old counts would report new ones landed too early. So call this in every process of the domain, with
+    // no transfer on its way, before a client takes over from another and after any process has restarted its services
+    // or a client's write_transfer has timed out. Clients that go on must restart theirs. See
+    // host_rdma::HostRdmaService::clear_transfers.
     void clear_transfers();
     // Stops every service; idempotent. Does not wait for posted requests.
     void stop();

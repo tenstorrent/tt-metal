@@ -317,6 +317,8 @@ TEST_F(HostRdmaServicesFixture, NewClientTransfersAfterClear) {
 
         HostRdmaClient sender = attach(umd, src);
         const auto fences = sender.write_transfer(std::vector<WriteRequest>(8, write));
+        EXPECT_ANY_THROW(attach(umd, src).write_transfer(std::vector<WriteRequest>(1, write)))
+            << "a second client before a clear";
         uint32_t counted = 0;
         for (const LinkFence& fence : fences) {
             counted += fence.target;

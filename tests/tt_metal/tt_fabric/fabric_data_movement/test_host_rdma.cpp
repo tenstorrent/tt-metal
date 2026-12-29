@@ -469,8 +469,11 @@ protected:
                     .dst_at = {dst.core, l1_base_ + kDataOffset + at},
                     .size = std::min<uint32_t>(1024, words * sizeof(uint32_t) - at)});
             }
-            const auto fences = client.write_transfer(transfer);
-            EXPECT_EQ(fences.size(), info.channels_toward.at(dst.node).size());
+            std::vector<LinkFence> fences;
+            EXPECT_EQ(client.try_write_transfer(transfer, fences), transfer.size());
+            EXPECT_EQ(
+                fences.size(),
+                std::min<size_t>({info.channels_toward.at(dst.node).size(), sabi::TRANSFER_LINKS, transfer.size()}));
             wait_for_fences(fences);
             if (HasFatalFailure()) {
                 return;
@@ -479,6 +482,28 @@ protected:
             writes += transfer.size();
         }
         client.drain();
+
+        // The owner takes over: its client must see what the other posted, or its first write goes unnoticed.
+        for (const auto& chip : chips_) {
+            service(chip).clear_transfers();
+        }
+        const Chip& dst = chips_.at(1);
+        reset_destination(dst, words);
+        const auto data = pattern(words, seed++);
+        write_l1(src, l1_base_ + kSrcOffset, data);
+        const WriteRequest request{
+            .src = {src.core, l1_base_ + kSrcOffset},
+            .dst = dst.node,
+            .dst_at = {dst.core, l1_base_ + kDataOffset},
+            .size = static_cast<uint32_t>(words * sizeof(uint32_t))};
+        for (uint32_t link = 0; link < sabi::TRANSFER_LINKS; ++link) {
+            wait_for_fences(owner.write_transfer(std::span<const WriteRequest>(&request, 1)));
+            if (HasFatalFailure()) {
+                return;
+            }
+            writes++;
+        }
+        EXPECT_EQ(read_l1(dst, l1_base_ + kDataOffset, words), data) << "after the owner took over";
         log_info(tt::LogTest, "host_rdma attached client: {} writes", writes);
         EXPECT_GT(writes, 0u);
     }
@@ -837,6 +862,7 @@ public:
     void set_link_counter(uint32_t counter, uint32_t value) {
         layout_->link_completions[counter / sabi::TRANSFER_LINKS][counter % sabi::TRANSFER_LINKS] = value;
     }
+    void set_transfers_begun(uint32_t value) { layout_->header.transfers_begun = value; }
     // Plays the service: `channel` has taken `requests` more.
     void take(uint32_t channel, uint32_t requests) { layout_->channels[channel].consumed += requests; }
 
@@ -850,6 +876,18 @@ private:
 };
 
 constexpr uint32_t kHostMemoryLayout = 0x1000;
+
+// The same memory, for a second client of the service.
+class SharedServiceL1 final : public tt::tt_fabric::host_rdma::ServiceL1 {
+public:
+    explicit SharedServiceL1(HostMemoryServiceL1& l1) : l1_(l1) {}
+    void write(uint32_t addr, const void* src, size_t bytes) override { l1_.write(addr, src, bytes); }
+    void read(uint32_t addr, void* dst, size_t bytes) const override { l1_.read(addr, dst, bytes); }
+    void fence() override {}
+
+private:
+    HostMemoryServiceL1& l1_;
+};
 
 // What a client is told of a service in host memory.
 ServiceInfo host_memory_service(std::unordered_map<FabricNodeId, std::vector<uint32_t>> channels_toward) {
@@ -1071,7 +1109,8 @@ TEST_F(HostRdmaClientLinks, TransferBalancesBytesAndCountsPerLink) {
         } else {
             fences = client->write_transfer(transfer);
         }
-        EXPECT_EQ(memory->writes() - writes, 4u) << "one queue write and one posted count per link";
+        // The first transfer also marks the service.
+        EXPECT_EQ(memory->writes() - writes, try_once ? 4u : 5u) << "one queue write and one posted count per link";
         const std::array share{posted(2, from_a), posted(5, from_b)};
         ASSERT_EQ(share[0].size() + share[1].size(), transfer.size());
         EXPECT_LE(std::max(bytes(share[0]), bytes(share[1])) - std::min(bytes(share[0]), bytes(share[1])), large);
@@ -1229,9 +1268,71 @@ TEST_F(HostRdmaClientLinks, TransferRefusesFlowsOtherDomainsAndChipsWithoutARow)
     }
 
     auto info = client->info();
-    info.link_row = std::nullopt;
-    HostRdmaClient without_row(std::make_unique<HostMemoryServiceL1>(kHostMemoryLayout), info);
-    EXPECT_ANY_THROW(without_row.write_transfer(std::span<const WriteRequest>(transfer).first(1)));
+    for (const std::optional<uint32_t> no_row : {std::optional<uint32_t>(), std::optional(sabi::MAX_LINK_ROWS)}) {
+        info.link_row = no_row;
+        auto l1 = std::make_unique<HostMemoryServiceL1>(kHostMemoryLayout);
+        const HostMemoryServiceL1& its_memory = *l1;
+        HostRdmaClient without_row(std::move(l1), info);
+        std::vector<LinkFence> none;
+        EXPECT_ANY_THROW(without_row.write_transfer(transfer));
+        EXPECT_ANY_THROW(without_row.try_write_transfer(transfer, none));
+        EXPECT_TRUE(none.empty());
+        EXPECT_EQ(its_memory.writes(), 0u);
+        without_row.write_batch(transfer);  // on a flow
+        EXPECT_GT(its_memory.writes(), 0u);
+    }
+}
+
+// Clients take turns at one service. A second one is refused until the counters are cleared, since it would count from
+// 0 again. The first, going on after the second, posts behind what that has posted.
+TEST_F(HostRdmaClientLinks, ClientsTakeOverOnlyAfterAClear) {
+    const std::vector<WriteRequest> one{write(near, 1024)};
+    client->write_transfer(one);
+    memory->take(3, 1);
+    HostRdmaClient second(std::make_unique<SharedServiceL1>(*memory), client->info());
+    std::vector<LinkFence> fences;
+    EXPECT_ANY_THROW(second.write_transfer(one));
+    EXPECT_ANY_THROW(second.try_write_transfer(one, fences));
+    EXPECT_TRUE(fences.empty());
+    EXPECT_EQ(memory->posted(3), 1u) << "a refused transfer posts nothing";
+
+    memory->set_transfers_begun(0);
+    client->restart_transfers();
+    for (uint32_t i = 0; i < 2; ++i) {
+        EXPECT_EQ(second.write_transfer(one).front().target, i + 1);
+    }
+    EXPECT_ANY_THROW(client->write_transfer(one));
+    memory->take(3, 2);
+
+    memory->set_transfers_begun(0);
+    client->restart_transfers();
+    const std::vector<WriteRequest> larger{write(near, 2048)};
+    EXPECT_EQ(client->write_transfer(larger).front().target, 1u);
+    ASSERT_EQ(memory->posted(3), 4u);
+    EXPECT_EQ(posted(3).back().source.size, 2048u);
+    EXPECT_FALSE(client->drained());
+}
+
+// Every chip of a fabric has a row of its own, whichever mesh it is in, up to the last row.
+TEST(HostRdmaClient, LinkRowsAreUniqueAcrossMeshes) {
+    const MeshGraph graph(
+        tt::tt_metal::ClusterType::BLACKHOLE_GALAXY,
+        tt::tt_metal::MetalContext::instance().rtoptions().get_root_dir() +
+            "tt_metal/fabric/mesh_graph_descriptors/3_quad_bh_galaxy_3x32x4_torus_graph_descriptor.textproto");
+    std::set<uint32_t> rows;
+    uint32_t without_row = 0;
+    for (const MeshId mesh : graph.get_mesh_ids()) {
+        for (uint32_t chip = 0; chip < graph.get_mesh_shape(mesh).mesh_size(); ++chip) {
+            if (const auto row = tt::tt_fabric::host_rdma::link_row(graph, FabricNodeId{mesh, chip})) {
+                EXPECT_LT(*row, sabi::MAX_LINK_ROWS);
+                EXPECT_TRUE(rows.insert(*row).second) << "mesh " << *mesh << " chip " << chip << " shares row " << *row;
+            } else {
+                ++without_row;
+            }
+        }
+    }
+    EXPECT_EQ(rows.size(), sabi::MAX_LINK_ROWS);
+    EXPECT_EQ(without_row, 128u);
 }
 
 // A share that goes past the end of the queue continues at its start, every request in its place.
@@ -1468,7 +1569,9 @@ TEST_F(HostRdmaFabric2DFixture, LargeWriteIsNotReportedByLaterSmallOnes) {
     constexpr uint32_t large_bytes = 4 * 1024 * 1024;
     constexpr uint32_t small_bytes = 64;
     constexpr uint32_t all_bytes = large_bytes + 2 * small_bytes;
-    ASSERT_GE(chips_.size(), 3u);
+    if (chips_.size() < 3) {
+        GTEST_SKIP() << "Needs two chips that write to a third";
+    }
     const auto& dst = chips_[0];
     const auto& src = chips_[1];
     const auto& other = chips_[2];
@@ -1884,7 +1987,7 @@ TEST_F(HostRdmaSmallestPackets2DFixture, WritesLand) {
 }
 TEST_F(HostRdmaTooSmallPackets2DFixture, ServiceIsRejected) { EXPECT_ANY_THROW(service(chips_.at(0))); }
 
-// A benchmark: --gtest_also_run_disabled_tests --gtest_filter=*HostRdma*Bandwidth*
+// A benchmark: --gtest_also_run_disabled_tests --gtest_filter=*HostRdma*.DISABLED_Bandwidth
 TEST_F(HostRdmaFabric2DFixture, DISABLED_Bandwidth) {
     auto& src = chips_[0];
     const Chip* dst = nullptr;
@@ -1957,71 +2060,32 @@ TEST_F(HostRdmaFabric2DFixture, DISABLED_Bandwidth) {
     }
 }
 
-// A benchmark: one transfer to a neighbour over one link against two (or as many as reach it), through real routers.
-// "two" and "mixed" pick the link by flow, for each batch and for each request; "transfer" and "try" leave it to the
-// client.
+// A benchmark: writes to a neighbour from DRAM to DRAM through real routers, on one flow, so over one link, and as
+// transfers, over both.
 // --gtest_also_run_disabled_tests --gtest_filter=*HostRdma*LinkBandwidth*, packet size from HOST_RDMA_PACKET_PAYLOAD.
 TEST_F(HostRdmaFabric2DFixture, DISABLED_LinkBandwidth) {
     constexpr uint32_t batch_size = 32;
     constexpr uint32_t window_bytes = 360 * 1024;
     constexpr uint64_t sample_bytes = 512ull * 1024 * 1024;
-    constexpr int samples_per_arm = 6;
-    enum class Arm { OneLink, EachBatchOnOneLink, EachRequestOnNextLink, Transfer, TryTransfer };
-    enum class Path { L1ToL1, DramToL1, DramToDram };
-    constexpr std::array arm_names{"one", "two", "mixed", "transfer", "try"};
-    constexpr std::array path_names{"l1-l1", "dram-l1", "dram-dram"};
-
+    constexpr int samples = 6;
     auto& src = chips_[0];
     const auto dst = std::find_if(
         chips_.begin(), chips_.end(), [&](const Chip& c) { return c.chip != src.chip && neighbours(src, c); });
     ASSERT_NE(dst, chips_.end());
-    auto& context = tt::tt_metal::MetalContext::instance();
-    auto& cluster = context.get_cluster();
+    auto& cluster = tt::tt_metal::MetalContext::instance().get_cluster();
     auto& svc = service(src);
     svc.open_channels_toward(std::span<const FabricNodeId>(&dst->node, 1));
-    if (std::getenv("HOST_RDMA_OPEN_ALL_CHANNELS")) {
-        // As on a chip that sends to every other one: idle channels can cost the service time.
-        std::vector<FabricNodeId> others;
-        for (const Chip& c : chips_) {
-            if (c.chip != src.chip && c.chip != dst->chip) {
-                others.push_back(c.node);
-            }
-        }
-        svc.open_channels_toward(others);
-    }
-    std::set<uint32_t> open;
-    for (const auto& [_, entries] : svc.info().channels_toward) {
-        open.insert(entries.begin(), entries.end());
-    }
-    log_info(tt::LogTest, "host_rdma links: {} channels open", open.size());
-    const auto links = static_cast<uint32_t>(svc.info().channels_toward.at(dst->node).size());
-    ASSERT_GE(links, 2u) << "one link toward the neighbour: nothing to compare";
-    const auto& control_plane = context.get_control_plane();
-    log_info(
-        tt::LogTest,
-        "host_rdma links: chip {} -> {}, {} links, {} B packets, {} router slots",
-        src.chip,
-        dst->chip,
-        links,
-        control_plane.get_fabric_context().get_fabric_max_payload_size_bytes(),
-        control_plane
-            .get_host_rdma_connection_info(
-                src.node, control_plane.get_forwarding_eth_chans_to_chip(src.node, dst->node).front())
-            .num_buffers_per_channel);
+    ASSERT_GE(svc.info().channels_toward.at(dst->node).size(), 2u) << "one link toward the neighbour";
 
     const auto data = pattern(window_bytes / sizeof(uint32_t), 12);
     const DeviceSource src_dram = dram_source(src);
     const DeviceSource dst_dram = dram_source(*dst);
-    write_l1(src, l1_base_ + kSrcOffset, data);
     cluster.write_dram_vec(data.data(), window_bytes, src.chip, 0, src_dram.view_addr);
     cluster.dram_barrier(src.chip);
 
-    std::vector<uint32_t> landed(links);
-    for (uint32_t flow = 0; flow < links; ++flow) {
-        landed[flow] = counter(*dst, flow);
-    }
+    uint32_t landed = counter(*dst, 0);
     // Posts one sample and returns its rate in GB/s, or 0 after a failure.
-    const auto sample = [&](Path path, uint32_t request_bytes, Arm arm) -> double {
+    const auto sample = [&](uint32_t request_bytes, bool as_transfers) -> double {
         const uint32_t regions = window_bytes / request_bytes;
         const auto batches = static_cast<uint32_t>(sample_bytes / request_bytes / batch_size);
         std::vector<WriteRequest> batch(batch_size);
@@ -2029,110 +2093,61 @@ TEST_F(HostRdmaFabric2DFixture, DISABLED_LinkBandwidth) {
         const auto start = std::chrono::steady_clock::now();
         for (uint32_t b = 0, i = 0; b < batches; ++b) {
             for (auto& request : batch) {
-                const uint32_t offset = (i % regions) * request_bytes;
-                uint32_t flow = 0;
-                if (arm == Arm::EachBatchOnOneLink) {
-                    flow = b % links;
-                } else if (arm == Arm::EachRequestOnNextLink) {
-                    flow = i % links;
-                }
+                const uint32_t offset = (i++ % regions) * request_bytes;
                 request = WriteRequest{
-                    .src = {src.core, l1_base_ + kSrcOffset + offset},
+                    .src = {src_dram.core, src_dram.noc_addr + offset},
                     .dst = dst->node,
-                    .dst_at = {dst->core, l1_base_ + kDataOffset + offset},
-                    .size = request_bytes,
-                    .flow = flow};
-                if (path != Path::L1ToL1) {
-                    request.src = {src_dram.core, src_dram.noc_addr + offset};
-                }
-                if (path == Path::DramToDram) {
-                    request.dst_at = {dst_dram.core, dst_dram.noc_addr + offset};
-                }
-                landed[flow] += arm == Arm::Transfer || arm == Arm::TryTransfer ? 0 : 1;
-                ++i;
+                    .dst_at = {dst_dram.core, dst_dram.noc_addr + offset},
+                    .size = request_bytes};
             }
-            if (arm == Arm::Transfer) {
-                // Targets only grow, so each link's last fence covers the earlier ones.
-                for (const auto& fence : svc.write_transfer(batch)) {
-                    const auto same = std::find_if(
-                        fences.begin(), fences.end(), [&](const auto& f) { return f.counter == fence.counter; });
-                    (same != fences.end() ? *same : fences.emplace_back()) = fence;
-                }
-            } else if (arm == Arm::TryTransfer) {
-                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-                for (size_t posted = 0; posted < batch.size();) {
-                    posted += svc.try_write_transfer(std::span<const WriteRequest>(batch).subspan(posted), fences);
-                    if (std::chrono::steady_clock::now() > deadline) {
-                        ADD_FAILURE() << "the service took no requests\n" << svc.describe();
-                        return 0;
-                    }
-                }
+            if (as_transfers) {
+                fences = svc.write_transfer(batch);  // each uses both links, so the last one's fences cover them all
             } else {
                 svc.write_batch(batch);
+                landed += batch_size;
             }
         }
         wait_for_fences(fences);
-        if (HasFatalFailure()) {
-            return 0;
-        }
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-        for (uint32_t flow = 0; flow < links; ++flow) {
-            while (counter(*dst, flow) != landed[flow]) {
-                if (std::chrono::steady_clock::now() > deadline) {
-                    ADD_FAILURE() << "flow " << flow << " counted " << counter(*dst, flow) << " of " << landed[flow]
-                                  << "\n"
-                                  << svc.describe();
-                    return 0;
-                }
-            }
-        }
+        wait_for_counter(*dst, landed);
         const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
-        return static_cast<double>(uint64_t{batches} * batch_size * request_bytes) / elapsed.count() / 1e9;
+        return HasFailure()
+                   ? 0
+                   : static_cast<double>(uint64_t{batches} * batch_size * request_bytes) / elapsed.count() / 1e9;
     };
 
-    for (const Path path : {Path::L1ToL1, Path::DramToL1, Path::DramToDram}) {
-        for (const uint32_t request_bytes : {4352u, 20u * 1024, 36u * 1024}) {
-            const uint32_t covered_words = window_bytes / request_bytes * request_bytes / sizeof(uint32_t);
-            const std::vector<uint32_t> stale(covered_words, 0xDEADBEEF);
-            write_l1(*dst, l1_base_ + kDataOffset, stale);
-            cluster.write_dram_vec(stale.data(), covered_words * sizeof(uint32_t), dst->chip, 0, dst_dram.view_addr);
-            cluster.dram_barrier(dst->chip);
-            sample(path, request_bytes, Arm::EachBatchOnOneLink);  // warm-up
-            std::array<std::vector<double>, arm_names.size()> rates;
-            for (int round = 0; round < samples_per_arm; ++round) {
-                for (size_t k = 0; k < rates.size(); ++k) {
-                    // Every other round runs the arms backwards, so a drift does not favour one.
-                    const size_t arm = round % 2 == 0 ? k : rates.size() - 1 - k;
-                    rates[arm].push_back(sample(path, request_bytes, static_cast<Arm>(arm)));
-                    ASSERT_FALSE(HasFailure());
-                }
-            }
-            std::vector<uint32_t> arrived(covered_words);
-            if (path == Path::DramToDram) {
-                cluster.read_dram_vec(
-                    arrived.data(), covered_words * sizeof(uint32_t), dst->chip, 0, dst_dram.view_addr);
-            } else {
-                arrived = read_l1(*dst, l1_base_ + kDataOffset, covered_words);
-            }
-            ASSERT_TRUE(std::equal(arrived.begin(), arrived.end(), data.begin())) << "wrong bytes at the destination";
-            double one_link = 0;
-            for (size_t arm = 0; arm < rates.size(); ++arm) {
-                auto& r = rates[arm];
-                std::sort(r.begin(), r.end());
-                const double median = (r[r.size() / 2 - 1] + r[r.size() / 2]) / 2;
-                one_link = arm == 0 ? median : one_link;
-                log_info(
-                    tt::LogTest,
-                    "host_rdma links: {:9} request {:6} B {:8}: {:6.2f} GB/s [{:6.2f}, {:6.2f}] {:5.2f}x",
-                    path_names[static_cast<size_t>(path)],
-                    request_bytes,
-                    arm_names[arm],
-                    median,
-                    r.front(),
-                    r.back(),
-                    median / one_link);
+    for (const uint32_t request_bytes : {4352u, 20u * 1024, 36u * 1024}) {
+        const uint32_t covered_words = window_bytes / request_bytes * request_bytes / sizeof(uint32_t);
+        const std::vector<uint32_t> stale(covered_words, 0xDEADBEEF);
+        cluster.write_dram_vec(stale.data(), covered_words * sizeof(uint32_t), dst->chip, 0, dst_dram.view_addr);
+        cluster.dram_barrier(dst->chip);
+        sample(request_bytes, false);  // warm-up
+        std::array<std::vector<double>, 2> rates;
+        for (int round = 0; round < samples; ++round) {
+            // Every other round in the other order, so a drift does not favour one.
+            for (const bool as_transfers : {round % 2 != 0, round % 2 == 0}) {
+                rates[as_transfers].push_back(sample(request_bytes, as_transfers));
+                ASSERT_FALSE(HasFailure());
             }
         }
+        std::vector<uint32_t> arrived(covered_words);
+        cluster.read_dram_vec(arrived.data(), covered_words * sizeof(uint32_t), dst->chip, 0, dst_dram.view_addr);
+        ASSERT_TRUE(std::equal(arrived.begin(), arrived.end(), data.begin())) << "wrong bytes at the destination";
+        for (auto& r : rates) {
+            std::sort(r.begin(), r.end());
+        }
+        const auto median = [](const std::vector<double>& r) { return (r[r.size() / 2 - 1] + r[r.size() / 2]) / 2; };
+        log_info(
+            tt::LogTest,
+            "host_rdma links: request {:6} B: one link {:6.2f} GB/s [{:6.2f}, {:6.2f}], both {:6.2f} GB/s [{:6.2f}, "
+            "{:6.2f}], {:5.2f}x",
+            request_bytes,
+            median(rates[0]),
+            rates[0].front(),
+            rates[0].back(),
+            median(rates[1]),
+            rates[1].front(),
+            rates[1].back(),
+            median(rates[1]) / median(rates[0]));
     }
 }
 

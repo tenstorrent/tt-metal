@@ -80,7 +80,8 @@ struct Header {
     // a single byte: other posters write the bytes beside it. (Not with noc_inline_dw_write, which on Blackhole always
     // writes four bytes to L1.)
     uint8_t posted[MAX_CHANNELS];
-    uint32_t pad[4];
+    uint32_t transfers_begun;  // for hosts: 1 once a client has posted transfers, until the counters are cleared
+    uint32_t pad[3];
 };
 static_assert(QUEUE_DEPTH < 256, "a posted byte tells every number of outstanding requests apart");
 static_assert(MAX_CHANNELS % sizeof(uint32_t) == 0 && offsetof(Header, posted) % sizeof(uint32_t) == 0);

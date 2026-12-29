@@ -138,17 +138,6 @@ tt_metal::CoreCoord dram_service_core(tt::tt_metal::MetalContext& context, ChipI
         credit_noc);
 }
 
-// The chip's place among the mesh graph's chips, which every process of the domain counts the same.
-std::optional<uint32_t> link_row(const MeshGraph& mesh_graph, FabricNodeId node) {
-    uint32_t row = node.chip_id;
-    for (const MeshId mesh : mesh_graph.get_mesh_ids()) {
-        if (*mesh < *node.mesh_id) {
-            row += static_cast<uint32_t>(mesh_graph.get_mesh_shape(mesh).mesh_size());
-        }
-    }
-    return row < sabi::MAX_LINK_ROWS ? std::optional(row) : std::nullopt;
-}
-
 std::vector<tt_metal::CoreCoord> dram_cores(const tt::Cluster& cluster, ChipId chip) {
     std::vector<tt_metal::CoreCoord> cores;
     for (const tt::umd::CoreCoord& core :
@@ -200,6 +189,16 @@ private:
 };
 
 }  // namespace
+
+std::optional<uint32_t> link_row(const MeshGraph& mesh_graph, FabricNodeId node) {
+    uint32_t row = node.chip_id;
+    for (const MeshId mesh : mesh_graph.get_mesh_ids()) {
+        if (*mesh < *node.mesh_id) {
+            row += static_cast<uint32_t>(mesh_graph.get_mesh_shape(mesh).mesh_size());
+        }
+    }
+    return row < sabi::MAX_LINK_ROWS ? std::optional(row) : std::nullopt;
+}
 
 std::map<ChipId, std::shared_ptr<HostRdmaService>> HostRdmaService::create(
     const std::shared_ptr<tt_metal::distributed::MeshDevice>& mesh_device,
@@ -430,6 +429,7 @@ void HostRdmaService::clear_completions(uint32_t slot) {
 
 void HostRdmaService::clear_transfers() {
     zero_counters(client_->info().link_completions().addr, sizeof(sabi::Layout::link_completions));
+    publish_word(layout_addr_ + offsetof(sabi::Layout, header) + offsetof(sabi::Header, transfers_begun), 0);
     client_->restart_transfers();
 }
 
@@ -453,7 +453,7 @@ void HostRdmaService::publish_word(uint32_t addr, uint32_t value) {
     tt_driver_atomics::sfence();
 }
 
-void HostRdmaService::channels_toward(FabricNodeId dst) {
+void HostRdmaService::ensure_channels_toward(FabricNodeId dst) {
     if (client_->info().channels_toward.contains(dst)) {
         return;
     }
@@ -525,7 +525,7 @@ void HostRdmaService::write_batch(std::span<const WriteRequest> requests) {
     for (const auto& request : requests) {
         // A peer domain's fabric nodes can reuse this domain's numbers: only the service's own domain checks them.
         if (request.dst_domain.value_or(client_->info().domain) == client_->info().domain) {
-            channels_toward(request.dst);
+            ensure_channels_toward(request.dst);
         }
     }
     client_->write_batch(requests);
@@ -533,16 +533,9 @@ void HostRdmaService::write_batch(std::span<const WriteRequest> requests) {
 
 std::vector<LinkFence> HostRdmaService::write_transfer(std::span<const WriteRequest> writes) {
     for (const auto& write : writes) {
-        channels_toward(write.dst);
+        ensure_channels_toward(write.dst);
     }
     return client_->write_transfer(writes);
-}
-
-size_t HostRdmaService::try_write_transfer(std::span<const WriteRequest> writes, std::vector<LinkFence>& fences) {
-    for (const auto& write : writes) {
-        channels_toward(write.dst);
-    }
-    return client_->try_write_transfer(writes, fences);
 }
 
 void HostRdmaService::drain() { client_->drain(); }

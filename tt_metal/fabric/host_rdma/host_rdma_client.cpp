@@ -105,7 +105,6 @@ HostRdmaClient::Channel& HostRdmaClient::channel(uint32_t entry) {
         entry < sabi::MAX_CHANNELS, "host_rdma channel entry {} is past the service's {}", entry, sabi::MAX_CHANNELS);
     auto [it, inserted] = channels_.try_emplace(entry);
     if (inserted) {
-        const uint32_t base = channel_addr(entry);
         uint32_t active = 0;
         l1_->read(
             info_.layout_addr + offsetof(sabi::Layout, header) + offsetof(sabi::Header, active_channels),
@@ -113,13 +112,24 @@ HostRdmaClient::Channel& HostRdmaClient::channel(uint32_t entry) {
             sizeof(active));
         TT_FATAL(
             ((active >> entry) & 1u) != 0, "host_rdma channel {} of the service on {} is not open", entry, info_.node);
-        // `consumed` first: with at most QUEUE_DEPTH outstanding, the posted byte then gives the whole count.
-        l1_->read(base + offsetof(sabi::ChannelEntry, consumed), &it->second.consumed, sizeof(uint32_t));
-        uint8_t posted = 0;
-        l1_->read(posted_addr(entry), &posted, sizeof(posted));
-        it->second.produced = it->second.consumed + static_cast<uint8_t>(posted - it->second.consumed);
+        read_positions(entry, it->second);
     }
     return it->second;
+}
+
+void HostRdmaClient::read_positions(uint32_t entry, Channel& ch) const {
+    // `consumed` first: with at most QUEUE_DEPTH outstanding, the posted byte then gives the whole count.
+    read_consumed(entry, ch);
+    uint8_t posted = 0;
+    l1_->read(posted_addr(entry), &posted, sizeof(posted));
+    ch.produced = ch.consumed + static_cast<uint8_t>(posted - ch.consumed);
+}
+
+void HostRdmaClient::restart_transfers() {
+    transfer_writes_.clear();
+    for (auto& [entry, ch] : channels_) {
+        read_positions(entry, ch);
+    }
 }
 
 DomainCompletions HostRdmaClient::domain_completions(const WriteRequest& request) const {
@@ -151,7 +161,7 @@ CompletionRegion HostRdmaClient::flow_counter(const WriteRequest& request) const
 
 CompletionRegion HostRdmaClient::link_counter(const WriteRequest& write, uint32_t link) const {
     TT_FATAL(
-        info_.link_row.has_value(),
+        info_.link_row.has_value() && *info_.link_row < sabi::MAX_LINK_ROWS,
         "The chips of a domain have {} rows for its transfers, none for {}",
         sabi::MAX_LINK_ROWS,
         info_.node);
@@ -415,6 +425,23 @@ size_t HostRdmaClient::try_write_batch(std::span<const WriteRequest> requests) {
 }
 
 void HostRdmaClient::add_to_fences(std::span<const LinkFence> posting, std::vector<LinkFence>& fences) {
+    if (posting.empty()) {
+        return;
+    }
+    if (transfer_writes_.empty()) {
+        // The first since this client counts from 0: so must the counters.
+        const uint32_t begun_addr =
+            info_.layout_addr + offsetof(sabi::Layout, header) + offsetof(sabi::Header, transfers_begun);
+        uint32_t begun = 0;
+        l1_->read(begun_addr, &begun, sizeof(begun));
+        TT_FATAL(
+            begun == 0,
+            "Another client has posted transfers through the host_rdma service on {}: clear the counters first, on "
+            "every chip (clear_transfers)",
+            info_.node);
+        begun = 1;
+        l1_->write(begun_addr, &begun, sizeof(begun));
+    }
     for (const LinkFence& link : posting) {
         uint32_t& total = transfer_writes_[link.dst][link.counter % sabi::TRANSFER_LINKS];
         total += link.target;
@@ -452,7 +479,7 @@ bool HostRdmaClient::landed(const LinkFence& fence) const {
     uint32_t count = 0;
     l1_->read(
         info_.link_completions().addr + fence.counter * static_cast<uint32_t>(sizeof(uint32_t)), &count, sizeof(count));
-    // The counters wrap; far fewer than 2^31 writes are ever outstanding.
+    // The counters wrap: a fence holds until 2^31 later writes have landed over its link.
     return static_cast<int32_t>(count - fence.target) >= 0;
 }
 

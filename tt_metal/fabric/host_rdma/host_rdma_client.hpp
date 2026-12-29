@@ -154,19 +154,22 @@ public:
     void write_batch(std::span<const WriteRequest> requests);
 
     // Posts a transfer's writes, to chips of the service's own domain, over the links toward each destination (the
-    // first TRANSFER_LINKS of them): a write takes the link with the fewest bytes of the call. Leave the writes' flow
-    // and dst_domain alone. The transfer has landed once every fence returned has, in any order. Transfers may overlap
-    // freely, but only one client at a time may post them through a service: it alone keeps the counts behind the
-    // fences, from 0. Before another does, clear the counters (HostRdmaService::clear_transfers).
-    // Waits for room, and throws once the service has taken no request for 10 s; no later transfer can land then.
+    // first TRANSFER_LINKS of them). Each write goes whole over one link, the one with the fewest bytes of this call;
+    // from call to call the links take turns, whatever the sizes. Leave the writes' flow and dst_domain alone. The
+    // transfer has landed once every fence returned has, in any order. Transfers may overlap freely.
+    // The client counts its transfers itself, from 0, so only one at a time may post them through a service: another
+    // throws until the counters are cleared (HostRdmaService::clear_transfers).
+    // Waits for room. Throws once the service has taken no request for 10 s, and no transfer after that lands until the
+    // counters are cleared.
     std::vector<LinkFence> write_transfer(std::span<const WriteRequest> writes);
     // Posts the transfer's writes up to the first that finds no link with room, without waiting; returns how many.
     // `fences` then covers what it covered before and these: pass the same ones to post the rest of a transfer.
     size_t try_write_transfer(std::span<const WriteRequest> writes, std::vector<LinkFence>& fences);
     // Whether the writes behind `fence` have landed on this chip, its destination. Touches nothing posting changes.
     bool landed(const LinkFence& fence) const;
-    // Counts this client's transfers from 0 again. The counters must too: see HostRdmaService::clear_transfers.
-    void restart_transfers() { transfer_writes_.clear(); }
+    // Counts this client's transfers from 0 again and catches up with what other clients have posted meanwhile. Only
+    // after the counters were cleared: see HostRdmaService::clear_transfers.
+    void restart_transfers();
 
     // Whether the service has taken every posted request.
     bool drained();
@@ -191,6 +194,8 @@ private:
         uint32_t room() const { return service_abi::QUEUE_DEPTH - (produced - consumed); }
     };
     Channel& channel(uint32_t entry);
+    // Reads where the channel's queue stands.
+    void read_positions(uint32_t entry, Channel& ch) const;
     bool is_dram_core(const tt_metal::CoreCoord& core) const;
     DomainCompletions domain_completions(const WriteRequest& request) const;
     // Where a write on a flow, or a transfer's write on the `link`th channel toward its destination, is counted.

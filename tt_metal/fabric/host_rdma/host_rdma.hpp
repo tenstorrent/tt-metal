@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <unordered_map>
@@ -46,6 +47,10 @@ enum class ServiceCore { Tensix, Dram };
 // The running service kernel, as launched on either kind of core.
 struct ServiceKernel;
 
+// The row that counts the transfers from `node` on every chip: its place among the mesh graph's chips, which every
+// process of the domain counts the same. None past the last row.
+std::optional<uint32_t> link_row(const MeshGraph& mesh_graph, FabricNodeId node);
+
 // The service on one core of a chip, with its channels; owns that core's L1 from the unreserved base. Posting goes
 // through a HostRdmaClient, its own (write, drain) or one another process attaches with info(). Not thread safe.
 class HostRdmaService : public std::enable_shared_from_this<HostRdmaService> {
@@ -71,14 +76,18 @@ public:
     void write(const WriteRequest& request);
     void write_batch(std::span<const WriteRequest> requests);
     void drain();
-    // A transfer over every link toward each destination, and whether one of its fences has been met on this chip: see
+    // A transfer over both links toward each destination, and whether one of its fences has been met on this chip: see
     // HostRdmaClient.
     std::vector<LinkFence> write_transfer(std::span<const WriteRequest> writes);
-    size_t try_write_transfer(std::span<const WriteRequest> writes, std::vector<LinkFence>& fences);
     bool landed(const LinkFence& fence) const { return client_->landed(fence); }
-    // Zeroes this chip's link counters. A client counts its transfers from 0, so before a new one posts transfers
-    // through a service that another has, do this on every chip of the domain, with no transfer outstanding: old counts
-    // would report the new client's transfers landed too early.
+    // Zeroes this chip's link counters. Clients count their transfers from 0, while the counts are kept on the chips
+    // they write to: old counts there would report new transfers landed too early. So clear every chip of the domain
+    // - before another client posts transfers through a service,
+    // - after any service of the domain has restarted: it zeroed its own chip's counters only,
+    // - after write_transfer has thrown because the service took no request.
+    // Then every client that goes on must restart_transfers(); the services' own do so here. No transfer may still be
+    // on its way: every fence has been met. If a client died with its fences, attach another, drain(), and post a write
+    // on a flow over each link to each chip: once these are counted, all before them have landed.
     void clear_transfers();
 
     // Opens a channel on every router that forwards toward each of `destinations`. A client attached afterwards
@@ -120,7 +129,7 @@ private:
         DomainId domain);
     void barrier_service_core() const;
     // Opens every channel toward `dst` on the first write there.
-    void channels_toward(FabricNodeId dst);
+    void ensure_channels_toward(FabricNodeId dst);
     uint32_t channel_on(chan_id_t eth_chan);
     uint32_t channel_addr(uint32_t entry) const;
     void clear_completions(uint32_t slot);
