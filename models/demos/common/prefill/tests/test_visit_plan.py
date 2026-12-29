@@ -3,11 +3,13 @@
 """The record order, ownership and credits used by the GLM-5.4 visit runner."""
 
 import gc
+import subprocess
+import sys
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from queue import Queue
-from threading import Barrier, Event, local
+from threading import Barrier, BrokenBarrierError, Event, local
 from types import SimpleNamespace
 
 import numpy as np
@@ -19,7 +21,7 @@ from models.demos.common.prefill.runners import host_return
 from models.demos.common.prefill.runners import prefill_runner as runner
 from models.demos.common.prefill.runners.layer_completion_layout import layer_completion_layout
 from models.demos.common.prefill.runners.stage_layout import BoundaryPair, StageLayout
-from models.demos.common.prefill.runners.visit_plan import configured_plan, streamed
+from models.demos.common.prefill.runners.visit_plan import Visit, VisitPlan, configured_plan, streamed
 from models.demos.deepseek_v3_d_p.tt.runners import output_check
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_4 import GLM54Adapter
 
@@ -158,7 +160,9 @@ def _recv(service, into, **kwargs):
 
 def _visit_io(plan, stage, **fields):
     io = runner._VisitIO.__new__(runner._VisitIO)
-    defaults = dict(h2d=None, host=None, returns=None, rx={}, tx={}, inbox={}, sends={}, drains={}, epoch=0)
+    defaults = dict(
+        h2d=None, host=None, returns=None, rx={}, tx={}, inbox={}, sends={}, drains={}, epoch=0, shared_mesh=False
+    )
     vars(io).update(defaults, plan=plan, stage=stage, rank=stage, mesh=None, **fields)
     return io
 
@@ -342,6 +346,90 @@ def test_stages_serve_in_order_without_agreement(monkeypatch, host_only, fault, 
     assert not any(link.leased for link in links.values())
     for end in returns.values():
         end.close()
+
+
+def test_a_failure_on_one_host_of_a_shared_mesh_ends_that_host(monkeypatch, host_only):
+    """One of stage 1's two hosts loses its return socket. It must not skip a visit that the other one enters."""
+    plan = streamed(VisitPlan(None, (Visit(0, 0, 1), Visit(1, 1, 2), Visit(0, 2, 3))), 2, (0, 1, 3))
+    ends = _host_returns(monkeypatch, plan, (1, 2))
+    link = SimpleNamespace(release_fabric_links=lambda: None, wait_for_fabric_links=lambda: None)
+    collective = Barrier(2, timeout=5)
+    arrivals, entered, exited = {1: Queue(), 2: Queue()}, {1: [], 2: []}, []
+    rank_of = local()
+
+    def exit_rank():
+        exited.append((rank_of.rank, sys.exc_info()[0]))
+        collective.abort()  # The launcher stops the other ranks.
+        raise SystemExit
+
+    def visit(i, lane, inputs, caches, slot, start, end, provided_levels):
+        chunk = start // 32
+        entered[rank_of.rank].append(chunk)
+        collective.wait()
+        if (rank_of.rank, chunk) == (2, 1):
+            ends[2].sender._sock.shutdown(host_return.socket.SHUT_RDWR)
+        return [[chunk + 1]]
+
+    monkeypatch.setattr(runner, "exit_rank", exit_rank)
+
+    def serve(rank):
+        rank_of.rank = rank
+        io = _visit_io(plan, 1, returns=ends[rank], rx={(0, 1): (link, None)}, inbox={1: [[0]]}, shared_mesh=True)
+        io._receive = lambda _: arrivals[rank].get(timeout=5)
+        io._stream_epoch(SimpleNamespace(run_visit=visit), None, {})
+
+    with ThreadPoolExecutor(2) as pool:
+        jobs = [pool.submit(serve, rank) for rank in (1, 2)]
+        for chunk in range(6):
+            key = dict(slot_id=0, actual_start=32 * chunk, actual_end=32 * chunk + 32, provided_levels=0)
+            for queue in arrivals.values():
+                queue.put(dict(key, visit=1, lane=chunk % plan.depth, status=0))
+        assert [type(job.exception(timeout=10)) for job in jobs] == [SystemExit] * 2
+    assert exited == [(2, host_return.HostReturnError), (1, BrokenBarrierError)]
+    assert entered[2] == list(range(len(entered[2])))
+    for end in ends.values():
+        end.close()
+
+
+def test_exit_rank_reports_the_failure_and_skips_teardown():
+    code = """
+from models.demos.common.prefill.runners.runner_utils import exit_rank, install_crash_diagnostics
+install_crash_diagnostics()
+try:
+    raise ValueError("bad visit")
+except ValueError:
+    exit_rank()
+finally:
+    print("teardown")
+"""
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
+    assert done.returncode == 1 and "teardown" not in done.stdout
+    assert "ValueError: bad visit" in done.stderr and "PREFILL_UNCAUGHT_EXCEPTION: ValueError" in done.stderr
+
+
+def test_a_receiver_that_cannot_listen_fails_the_senders(monkeypatch, host_only):
+    real, raised = runner._HostReturn, {}
+
+    def connect(*args):
+        monkeypatch.setenv("PREFILL_LOOP_RETURN_INTERFACE", "no-such-link")
+        try:
+            real(*args)
+        except Exception as error:
+            raised[args[2]] = type(error)
+
+    monkeypatch.setattr(runner, "_HostReturn", connect)
+    _host_returns(monkeypatch, pp8(), (1, 1, 1, 1, 1, 2, 1, 1))
+    assert raised == {2: OSError, 5: host_return.HostReturnError, 6: host_return.HostReturnError}
+
+
+@pytest.mark.parametrize("levels", [0, 1])
+def test_visit_words_are_read_at_their_own_offset(monkeypatch, levels):
+    for name, value in dict(FORWARD_CHUNKS=1, MTP_LEVELS=levels, MTP_LEVEL_WORDS=levels, REVISITS=True).items():
+        monkeypatch.setattr(runner, name, value)
+    monkeypatch.setattr(runner, "_first_local_shard", lambda record: record)
+    sent = dict(runner._meta_from_words([3, 64, 96]), provided_levels=levels, visit=7, lane=2, status=4)
+    record = torch.cat([runner._metadata_record_words(sent).flatten(), torch.tensor([11, 12], dtype=torch.int32)])
+    assert runner._decode_metadata(record, with_provided_levels=bool(levels), with_visit=True) == sent
 
 
 def test_failed_epoch_keeps_no_reference_to_the_links(host_only):

@@ -48,12 +48,7 @@ from models.demos.common.prefill.prefill_chunk import (
     validate_media_refs,
 )
 from models.demos.common.prefill.runners import host_return, model_descriptor
-from models.demos.common.prefill.runners.hang_detector import (
-    DEFAULT_TIMEOUT_S,
-    TIMEOUT_ENV,
-    arm_hang_detector,
-    watch_visit,
-)
+from models.demos.common.prefill.runners.hang_detector import arm_hang_detector, watch_visit
 from models.demos.common.prefill.runners.layer_completion_layout import layer_completion_layout
 from models.demos.common.prefill.runners.layer_completion_ring_reader import scheduler_shm_name
 from models.demos.common.prefill.runners.layer_completion_ring_writer import (
@@ -78,6 +73,7 @@ from models.demos.common.prefill.runners.runner_utils import (
 )
 from models.demos.common.prefill.runners.runner_utils import d2d_activation_width as d2d_width
 from models.demos.common.prefill.runners.runner_utils import (
+    exit_rank,
     export_d2d_pipeline_descriptor,
     indexer_indices_global_spec,
     install_crash_diagnostics,
@@ -515,7 +511,7 @@ def _decode_metadata(
         g = n + MTP_LEVEL_WORDS
         meta["media_grids"] = decode_media_grids(m[g : g + MEDIA_GRID_WORDS].tolist())
     if with_visit:
-        meta["visit"], meta["lane"], meta["status"] = m[-VISIT_WORDS:].tolist()
+        meta["visit"], meta["lane"], meta["status"] = m[n + MTP_LEVEL_WORDS :][:VISIT_WORDS].tolist()
         meta.setdefault("provided_levels", 0)  # The record has no word for it with MTP off.
     return meta
 
@@ -1133,8 +1129,8 @@ class _HostReturn:
         self.chips = ttnn.MeshCoordinateRange(
             ttnn.MeshCoordinate(rows[0], 0), ttnn.MeshCoordinate(rows[1] - 1, GLOBAL_MESH_SHAPE[1] - 1)
         )
-        # Shorter than the visit watch, so a lost link fails the visit and the epoch still drains.
-        self.timeout = 0.8 * float(os.environ.get(TIMEOUT_ENV, DEFAULT_TIMEOUT_S))
+        # The default is shorter than the visit watch's, so a silent peer fails the visit before the watch reports it.
+        self.timeout = float(os.environ.get("TT_PREFILL_LOOP_RETURN_TIMEOUT_SECONDS", 8))
 
         def shard(t):
             # Writing the bytes here maps their pages before a chunk needs them.
@@ -1158,8 +1154,14 @@ class _HostReturn:
         self.sender = self.receiver = None
         if rank == receiver:
             token = secrets.token_bytes(host_return.TOKEN_BYTES)
-            address = host_return.interface_address(os.environ["PREFILL_LOOP_RETURN_INTERFACE"])
-            with contextlib.closing(host_return.listen(address)) as server:
+            try:
+                server = host_return.listen(host_return.interface_address(os.environ["PREFILL_LOOP_RETURN_INTERFACE"]))
+            except Exception:
+                # The senders wait for an address without a deadline.
+                for p in pairs:
+                    ttnn.distributed_context_send_bytes(bytes(host_return.ADDRESS_BYTES), p.sender_rank, _RETURN_TAG)
+                raise
+            with contextlib.closing(server):
                 for p in pairs:
                     packed = host_return.pack_address(server.getsockname(), token)
                     ttnn.distributed_context_send_bytes(packed, p.sender_rank, _RETURN_TAG)
@@ -1171,6 +1173,8 @@ class _HostReturn:
             self.receiver = host_return.ReturnReceiver(links, lanes)
         else:
             packed = ttnn.distributed_context_recv_bytes(host_return.ADDRESS_BYTES, receiver, _RETURN_TAG)
+            if not any(packed):
+                raise host_return.HostReturnError(f"rank {receiver} cannot listen for the loop return, see its log")
             link = host_return.connect(*host_return.unpack_address(packed), rows, 60)
             link.settimeout(self.timeout)
             lanes = [[buf for seg in lane for buf in seg.values()] for lane in raw]
@@ -1215,6 +1219,7 @@ class _VisitIO:
     def __init__(self, plan: VisitPlan, layout, rank, runtime, h2d, rows, width):
         self.plan, self.stage, self.rank = plan, layout.stage_of(rank), rank
         self.mesh, self.h2d = runtime.mesh_device, h2d
+        self.shared_mesh = layout.hosts_per_stage[self.stage] > 1
         self.rx, self.tx = {}, {}
         # Traced transfers on a visit's own buffers, by visit.
         self.sends, self.drains = {}, {}
@@ -1345,7 +1350,8 @@ class _VisitIO:
         """Run chunks in the plan's fixed order until the end record has crossed every visit. Returns whether to serve on.
 
         The end record takes a chunk's place in the order, so a stage sees it before any step of a later chunk. After a
-        failed visit the ranks compute no more but keep every link moving, and all raise once the epoch is drained.
+        failed visit the ranks compute no more but keep every link moving, and all raise once the epoch is drained. Only
+        a stage on one host can start that: a failure on one host of a shared mesh ends its process at once.
         """
         visits, lanes = self.plan.visits, self.plan.depth
         own = [i for i, v in enumerate(visits) if v.stage == self.stage]
@@ -1378,6 +1384,9 @@ class _VisitIO:
                                 extents[key[0]] = key[2]
                         send = self._forward(i, chunk, meta, out, fault)
                     except Exception as exc:
+                        if self.shared_mesh:
+                            # The other host may not have failed, and would wait in its next collective for this one.
+                            exit_rank()
                         # Keep and log text only. The exception's frames would keep this rank's D2D services alive
                         # past the point where its stage peer frees them, and that shutdown is collective.
                         logger.error(

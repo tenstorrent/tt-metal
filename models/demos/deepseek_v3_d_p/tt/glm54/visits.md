@@ -29,6 +29,8 @@ Over the fabric the return would cross two busy stages, so stage 5's hosts read 
 ## Failures
 
 * A failed visit marks the records behind it. The ranks stop computing, keep every link moving, and all raise at the end of the epoch.
+* On a stage with two hosts, a host whose visit fails exits at once, and the launcher stops the other ranks. Its peer would otherwise wait for it in the next collective.
+* The return to the first loop stage waits at most `TT_PREFILL_LOOP_RETURN_TIMEOUT_SECONDS` (8) for a peer.
 * A stopped device or a driver that never closes its stream is left to the launcher's stall watchdog. `TT_PREFILL_STAGE_HANG_DETECTION_ENABLED=1` also prints the stacks of a visit that takes too long.
 
 ## Differences from GLM-5.3 on 4×4 stages

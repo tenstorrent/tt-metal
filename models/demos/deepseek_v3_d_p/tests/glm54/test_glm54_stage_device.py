@@ -36,7 +36,6 @@ This is the looped stack's owner of determinism and trace replay; pass 2 across 
 
 import gc
 import time
-from dataclasses import replace
 
 import pytest
 import torch
@@ -786,7 +785,7 @@ def _mtp_planes(rig, name, chunks) -> list[torch.Tensor]:
 @pytest.mark.timeout(0)
 def test_glm54_visits_on_device(mesh_device, device_params, num_links, monkeypatch, tmp_path):
     """Every eager block and MTP's KV match U. Replay both visits on one model after another lane used the same scratch."""
-    from models.demos.common.prefill.runners.visit_plan import owner_visits
+    from models.demos.common.prefill.runners.visit_plan import owner_visits, streamed
     from models.demos.deepseek_v3_d_p.tests.glm54_weights import Glm54Weights
     from models.demos.deepseek_v3_d_p.tests.glm_synthetic_weights import glm_random_transformer_state_dict
 
@@ -799,7 +798,9 @@ def test_glm54_visits_on_device(mesh_device, device_params, num_links, monkeypat
     config.num_hidden_layers = cfg.NUM_LAYERS
     config.loop_first_layer, config.loop_last_layer = cfg.LOOP_FIRST_LAYER, cfg.LOOP_LAST_LAYER
     config.indexer_types = cfg.indexer_types()
-    plan = replace(owner_visits(pass_schedule(config), config.indexer_types, (2, 4, 6)), depth=2)
+    # As in glm54_pp8, a chunk every two rounds returns to a loop stage five rounds later, so three share the loop.
+    plan = streamed(owner_visits(pass_schedule(config), config.indexer_types, (2, 4, 6)), 2, (0, 1, 2, 6, 7, 8))
+    assert plan.depth == 3
     stages = plan.num_stages
     weights = Glm54Weights(
         glm_random_transformer_state_dict(config, cfg, 8, seed=TOKEN_SEED, share_experts=True),
@@ -824,12 +825,14 @@ def test_glm54_visits_on_device(mesh_device, device_params, num_links, monkeypat
         )
         for provided in levels
     ]
-    # Two chunks at a time take turns at every visit.
+    # The visits in the order of their rounds. The last chunk reuses slot 0, so it waits for the others in a new epoch.
+    epochs = [range(0, 4), range(4, 5)]
     operations = [
-        (i, c % 2, c)
-        for base in range(0, len(chunks), 2)
-        for i in range(len(plan.visits))
-        for c in range(base, min(base + 2, len(chunks)))
+        (i, n % plan.depth, epoch[n])
+        for epoch in epochs
+        for _, i, n in sorted(
+            (n * plan.interval + t, i, n) for n in range(len(epoch)) for i, t in enumerate(plan.starts)
+        )
     ]
     args = (mesh_device, device_params, num_links, config, weights)
     opts = dict(plan=plan, num_users=2, model_cfg=cfg, mtp_levels=1)
