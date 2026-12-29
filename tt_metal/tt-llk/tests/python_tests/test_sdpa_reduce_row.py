@@ -27,7 +27,7 @@ op and are not asserted.
 
 import pytest
 import torch
-from conftest import blackhole_only, skip_for_coverage
+from conftest import skip_for_coverage, skip_for_quasar
 from helpers.format_config import DataFormat
 from helpers.golden_generators import TILE_DIM
 from helpers.llk_params import (
@@ -53,7 +53,7 @@ from helpers.utils import passed_test, result_tensor
 # spans 32 columns.
 # Blackhole-only: sources include experimental/llk_sfpu/ckernel_sfpu_sdpa_reduce_row.h,
 # which exists only in the Blackhole tree, so WH/Quasar cannot even build it.
-pytestmark = blackhole_only
+pytestmark = [skip_for_quasar]
 
 ROW_WIDTH = 32
 

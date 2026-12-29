@@ -140,7 +140,10 @@ std::vector<float> run_softmax_k(
 
 }  // namespace
 
-TEST_F(LLKBlackholeSingleCardFixture, SoftmaxKTileComputeApi) {
+TEST_F(LLKMeshDeviceSingleCardFixture, SoftmaxKTileComputeApi) {
+    if (arch_ == tt::ARCH::QUASAR) {
+        GTEST_SKIP() << "Not supported on Quasar";
+    }
     auto& mesh = *devices_.at(0);
     for (const bool fp32_dest : {false, true}) {
         for (const std::uint32_t num_rows : {1u, 4u, 8u}) {
@@ -188,7 +191,10 @@ TEST_F(LLKBlackholeSingleCardFixture, SoftmaxKTileComputeApi) {
     }
 }
 
-TEST_F(LLKBlackholeSingleCardFixture, SoftmaxKTileFp32MinFiniteSingleton) {
+TEST_F(LLKMeshDeviceSingleCardFixture, SoftmaxKTileFp32MinFiniteSingleton) {
+    if (arch_ == tt::ARCH::QUASAR) {
+        GTEST_SKIP() << "Not supported on Quasar";
+    }
     auto& mesh = *devices_.at(0);
     std::vector<float> input(tile_elements, 0.0f);
     input[0] = -std::numeric_limits<float>::max();

@@ -19,7 +19,7 @@ supports odd/even ``k`` across BF16 and FP32 DEST for 1, 2, 4, or 8 rows.
 
 import pytest
 import torch
-from conftest import skip_for_quasar, skip_for_wormhole
+from conftest import skip_for_quasar
 from helpers.constraints import skip_if_32bit_input_without_dest_acc
 from helpers.format_config import DataFormat
 from helpers.golden_generators import (
@@ -41,7 +41,7 @@ from helpers.test_variant_parameters import (
 from helpers.tilize_untilize import tilize_block, untilize_block
 from helpers.utils import passed_test, result_tensor
 
-pytestmark = [skip_for_wormhole, skip_for_quasar]
+pytestmark = [skip_for_quasar]
 
 FORMATS = input_output_formats([DataFormat.Float16_b, DataFormat.Float32], same=True)
 DEST_SYNCS = [DestSync.Half]

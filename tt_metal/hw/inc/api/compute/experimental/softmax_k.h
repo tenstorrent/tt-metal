@@ -9,14 +9,14 @@
 
 #include "api/compute/common.h"
 #include "api/compute/compute_kernel_api.h"
-#if defined(TRISC_MATH) && defined(ARCH_BLACKHOLE)
+#if defined(TRISC_MATH) && (defined(ARCH_BLACKHOLE) || defined(ARCH_WORMHOLE))
 #include "experimental/llk_sfpu/ckernel_sfpu_softmax_k.h"
 #include "llk_math_eltwise_unary_sfpu_macros.h"
 #endif
 
 namespace ckernel {
 
-#if defined(ARCH_BLACKHOLE)
+#if defined(ARCH_BLACKHOLE) || defined(ARCH_WORMHOLE)
 
 /**
  * @brief Initialize SFPU state for `softmax_k_tile` (pure SFPI exp needs no `exp_init`).
@@ -42,6 +42,6 @@ ALWI void softmax_k_tile(std::uint32_t idst, std::uint32_t k) {
         k));
 }
 
-#endif  // ARCH_BLACKHOLE
+#endif  // ARCH_BLACKHOLE || ARCH_WORMHOLE
 
 }  // namespace ckernel
