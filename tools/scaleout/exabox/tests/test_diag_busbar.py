@@ -341,6 +341,18 @@ class TestLinkFault(PartCase):
         self.assertEqual(by["busbar_hang"].status, FAIL)
         self.assertNotIn("busbar_p2", by)
 
+    def test_past_its_time_a_part_is_hung_only_when_its_beat_stands_still(self):
+        beat = "import pathlib, sys, time\nb = pathlib.Path(sys.argv[2]).with_name('beat')\n"
+        slow = beat + "for i in range(25): b.write_text(str(i)); time.sleep(0.1)"
+        still = beat + "b.write_text('0'); time.sleep(60)"
+        for body, name, status in ((slow, "busbar_p1", PASS), (still, "busbar_hang", FAIL)):
+            with self.subTest(name), mock.patch.multiple(
+                busbar, BRINGUP_S=0, HANG_GRACE_S=0, BEAT_S=1, capture_events=lambda *a: None
+            ):
+                _, by = self.run_stage((self.prog("prog.py", body),))
+                self.assertEqual(by[name].status, status)
+                self.assertEqual("busbar_hang" in by, status == FAIL)
+
     def test_a_logged_line_or_a_plain_error_is_not(self):
         for say in ("2026 | info | Timed out while waiting for active ethernet core", "ValueError: bad shape"):
             with self.subTest(say):

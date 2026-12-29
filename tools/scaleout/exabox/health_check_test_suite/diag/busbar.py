@@ -51,6 +51,7 @@ VMIN_RAISED_MV = 760  # a stored vdd_min at or over this is already raised
 QUIET_CAP_S = 300
 BRINGUP_S = 600  # a load's bring-up and compile, on top of its step length
 HANG_GRACE_S = 60  # past the load's own --timeout: only a chip that never answers is a hang
+BEAT_S = 300  # a beat file this fresh: the part still moves; the longest step between beats is a first kernel compile
 VOUT_LOW_V = 12.1  # a brick still at its 12.00 V default
 LEG_FILE = Path(
     os.environ.get("HC_BUSBAR_LEG_FILE")
@@ -181,6 +182,14 @@ def part_cmd(tt_metal: Path, argv: tuple[str, ...], out: Path, gdir: Path | None
     out.mkdir(parents=True, exist_ok=True)
     args = [a.replace("{out}", str(out)) for a in argv[1:]]
     return [resolve_triage_python(tt_metal), str(Path(gdir or GALAXY_DIR) / argv[0]), *args], {}
+
+
+def beating(out: Path) -> bool:
+    """True while the part in *out* renews its beat file: past its time it is slow, not hung. A load ends by itself."""
+    try:
+        return time.time() - (out / "beat").stat().st_mtime < BEAT_S
+    except OSError:  # a part that writes none has its time bound only
+        return False
 
 
 def ccl_error(lines: list[str]) -> bool:
@@ -485,9 +494,9 @@ def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root, gdi
             tick = lambda: peak.update({b: max(m, peak.get(b, 0)) for b, m in chip_clocks(sys_root).items()})
             # a part runs from its program's dir: from a tt-metal tree its JIT takes that tree's kernel sources over the runtime's
             cwd = Path(cmd[1]).parent if st.argv else tt_metal
-            status, proc = run_group(
-                cmd, env, st.load_s + BRINGUP_S + HANG_GRACE_S, log_path, stop, cwd, STOP_GRACE_S, tick
-            )
+            limit_s = st.load_s + BRINGUP_S + HANG_GRACE_S
+            moving = lambda: beating(logs_dir / st.name)
+            status, proc = run_group(cmd, env, limit_s, log_path, stop, cwd, STOP_GRACE_S, tick, moving)
         text = log_path.read_text(errors="replace") if log_path.exists() else ""
         part_fails, part_warns, tail = [], [], text.splitlines()[-TAIL_LINES:]
         if st.argv and status not in ("hang", "stopped") and "\nHANG EXIT " in "\n" + text:

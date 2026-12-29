@@ -49,7 +49,7 @@ VIN_LOW_V = 11.0  # under this, the tray's 12 V is not good, latch or not
 BRICK_BUS, BRICK_MUX = 0x09, 0xEC
 BRICKS = {f"U{n}": ((n - 1) // 2, 0xC0 if n % 2 else 0xC2) for n in range(1, 9)}
 
-READ_TIMEOUT_S, LOCK_WAIT_S = 5, 10
+READ_TIMEOUT_S, LOCK_WAIT_S = 8, 10  # a healthy BMC takes up to 5.4 s for a read now and then
 LOCK_YIELD_S = 0.02  # after a release: a waiter spin-polls every 5 ms, so a holder that re-locks at once always wins
 BRICK_TRIES = 6  # tries of each brick register read whose mux read-back is not our channel
 
