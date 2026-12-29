@@ -86,12 +86,13 @@ class TrainingJob:
         return self.built.model if self.built is not None else None
 
     def _fire(self, hook: str, *args: Any) -> None:
-        """An error hook on every ``JobCallback``: one that raises is logged, and the others still run."""
+        """An error hook on every ``JobCallback``: one that raises (including ``SystemExit``) is logged, and the
+        others still run so the original failure is never masked; ``KeyboardInterrupt`` still propagates."""
         for cb in list(self.callbacks):
             if isinstance(cb, JobCallback):
                 try:
                     getattr(cb, hook)(*args)
-                except Exception:  # noqa: BLE001 -- the original failure is what the caller must see
+                except (Exception, SystemExit):  # noqa: BLE001 -- the original failure is what the caller must see
                     logger.error("%s.%s failed\n%s", type(cb).__name__, hook, traceback.format_exc().rstrip())
 
     # ── setup ──

@@ -114,7 +114,7 @@ def _is_indexable(obj: Any) -> bool:
     return hasattr(obj, "__len__") and hasattr(obj, "__getitem__")
 
 
-def _validate_token_seq(seq: Any, label: str, *, allow_ignore: bool) -> int:
+def _validate_token_seq(seq: Any, label: str, *, allow_ignore: bool, max_token_id: int = UINT32_MAX) -> int:
     if isinstance(seq, np.ndarray):
         if seq.ndim != 1 or not np.issubdtype(seq.dtype, np.integer):
             raise TypeError(
@@ -123,14 +123,14 @@ def _validate_token_seq(seq: Any, label: str, *, allow_ignore: bool) -> int:
         if seq.size == 0:
             raise ValueError(f"{label} must be non-empty")
         if allow_ignore and np.issubdtype(seq.dtype, np.signedinteger):
-            valid = (seq <= UINT32_MAX) & ((seq >= 0) | (seq == -100))
+            valid = (seq <= max_token_id) & ((seq >= 0) | (seq == -100))
         else:
-            valid = (seq >= 0) & (seq <= UINT32_MAX)
+            valid = (seq >= 0) & (seq <= max_token_id)
         if not bool(valid.all()):
             bad = seq[~valid][0].item()
             if allow_ignore:
-                raise ValueError(f"{label} must contain -100 or ints in [0, {UINT32_MAX}], got {bad!r}")
-            raise ValueError(f"{label} must contain ints in [0, {UINT32_MAX}], got {bad!r}")
+                raise ValueError(f"{label} must contain -100 or ints in [0, {max_token_id}], got {bad!r}")
+            raise ValueError(f"{label} must contain ints in [0, {max_token_id}], got {bad!r}")
         return int(seq.size)
     if isinstance(seq, NON_SEQ_ITERABLES) or not isinstance(seq, Sequence):
         raise TypeError(f"{label} must be a sequence of ints, got {type(seq).__name__}")
@@ -144,16 +144,16 @@ def _validate_token_seq(seq: Any, label: str, *, allow_ignore: bool) -> int:
                 num = validate_int_arg(tok, label)
             except TypeError:
                 if allow_ignore:
-                    raise ValueError(f"{label} must contain -100 or ints in [0, {UINT32_MAX}], got {tok!r}") from None
-                raise ValueError(f"{label} must contain ints in [0, {UINT32_MAX}], got {tok!r}") from None
-        if num > UINT32_MAX or (num < 0 and not (allow_ignore and num == -100)):
+                    raise ValueError(f"{label} must contain -100 or ints in [0, {max_token_id}], got {tok!r}") from None
+                raise ValueError(f"{label} must contain ints in [0, {max_token_id}], got {tok!r}") from None
+        if num > max_token_id or (num < 0 and not (allow_ignore and num == -100)):
             if allow_ignore:
-                raise ValueError(f"{label} must contain -100 or ints in [0, {UINT32_MAX}], got {tok!r}")
-            raise ValueError(f"{label} must contain ints in [0, {UINT32_MAX}], got {tok!r}")
+                raise ValueError(f"{label} must contain -100 or ints in [0, {max_token_id}], got {tok!r}")
+            raise ValueError(f"{label} must contain ints in [0, {max_token_id}], got {tok!r}")
     return len(seq)
 
 
-def _validate_example_split(examples: Any, split: str) -> Sequence[Example]:
+def _validate_example_split(examples: Any, split: str, *, max_token_id: int = UINT32_MAX) -> Sequence[Example]:
     if not _is_indexable(examples):
         raise TypeError(f"{split} examples must be a sequence of mappings, got {type(examples).__name__}")
     for i in range(len(examples)):
@@ -163,19 +163,28 @@ def _validate_example_split(examples: Any, split: str) -> Sequence[Example]:
         for key in ("input_ids", "labels"):
             if key not in ex:
                 raise ValueError(f"{split} example[{i}] is missing required key {key!r}")
-        n_ids = _validate_token_seq(ex["input_ids"], f"{split} example[{i}].input_ids", allow_ignore=False)
-        n_lbs = _validate_token_seq(ex["labels"], f"{split} example[{i}].labels", allow_ignore=True)
+        n_ids = _validate_token_seq(
+            ex["input_ids"], f"{split} example[{i}].input_ids", allow_ignore=False, max_token_id=max_token_id
+        )
+        n_lbs = _validate_token_seq(
+            ex["labels"], f"{split} example[{i}].labels", allow_ignore=True, max_token_id=max_token_id
+        )
         if n_ids != n_lbs:
             raise ValueError(f"{split} example[{i}] has {n_ids} input_ids and {n_lbs} labels")
     return examples
 
 
-def load_examples(provider: DatasetProvider, settings: DataSettings) -> Examples:
-    """The provider's examples; validates structure and refuses training examples that don't fill one batch."""
+def load_examples(provider: DatasetProvider, settings: DataSettings, *, vocab_size: Optional[int] = None) -> Examples:
+    """The provider's examples; validates structure, token bounds (against *vocab_size* when known), and batch count."""
     batch_size = validate_positive_int(settings.batch_size, what="training_config.batch_size")
-    train = _validate_example_split(provider.train_examples(), "training")
+    max_token_id = UINT32_MAX
+    if vocab_size is not None:
+        max_token_id = min(UINT32_MAX, validate_positive_int(vocab_size, what="vocab_size") - 1)
+    train = _validate_example_split(provider.train_examples(), "training", max_token_id=max_token_id)
     raw_val = provider.validation_examples()
-    validation = _validate_example_split(raw_val, "validation") if raw_val is not None else None
+    validation = (
+        _validate_example_split(raw_val, "validation", max_token_id=max_token_id) if raw_val is not None else None
+    )
     batches = len(train) // batch_size
     if batches == 0:
         raise ValueError(

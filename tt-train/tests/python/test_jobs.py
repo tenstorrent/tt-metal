@@ -497,6 +497,29 @@ def test_registry_strict_options_and_strategy_registration_guards(hf_dir, regist
     sft_block(cfg_bad_tok)["model"] = {"provider": "bad_tok"}
     refused_before_device(cfg_bad_tok, ValueError, r"pad/eos token id", expect_error)
 
+    # Out-of-vocabulary token IDs and pad_token_id >= vocab_size are rejected pre-device (while -100 labels stay valid).
+    oob_data = InMemoryProvider([{"input_ids": [1, 128], "labels": [-100, 128]}] * 2)
+    refused_before_device(
+        job_config(hf_dir), ValueError, r"ints in \[0, 127\], got 128", expect_error, dataset=oob_data
+    )
+    oob_val = InMemoryProvider(examples(4, seed=0), [{"input_ids": [1, 2], "labels": [-100, 128]}])
+    refused_before_device(job_config(hf_dir), ValueError, r"ints in \[0, 127\], got 128", expect_error, dataset=oob_val)
+
+    class _OobPadProvider:
+        Options = EmptyOptions
+        exports_hf = False
+        base_model = None
+        vocab_size = 64
+        tokenizer = SimpleNamespace(pad_token_id=64, eos_token_id=None)
+
+        def __init__(self, settings, mesh):
+            pass
+
+    register_model_provider("oob_pad", _OobPadProvider)
+    cfg_oob_pad = job_config(model_source=None, lora=False)
+    sft_block(cfg_oob_pad)["model"] = {"provider": "oob_pad"}
+    refused_before_device(cfg_oob_pad, ValueError, r"pad/eos token id must be in \[0, 63\]", expect_error)
+
     # Built-in cross_entropy refuses extra options, and a loss factory returning None raises TypeError.
     cfg_bad_ce = job_config(hf_dir)
     sft_block(cfg_bad_ce)["loss"] = {"type": "cross_entropy", "options": {"extra": 1}}
@@ -676,7 +699,7 @@ def test_load_examples_and_job_lifecycle_with_parsed_settings(registries, expect
     class _BrokenCb(JobCallback):
         def on_setup_error(self, job, exc):
             events.append("broken_cb")
-            raise RuntimeError("broken cb")
+            raise SystemExit(1)
 
     class _PlainCb(TrainerCallback):
         pass

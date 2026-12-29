@@ -245,6 +245,7 @@ class HfModelProvider:
         )
         self.tokenizer = _hf_tokenizer(self.directory)
         self.base_model = settings.name.strip()
+        self.vocab_size: Optional[int] = getattr(self.spec.config, "vocab_size", None)
 
     def build(self) -> BuiltModel:
         from ttml.models import from_hf

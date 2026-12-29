@@ -239,7 +239,7 @@ def check(config: SFTSettings) -> None:
         _LOSSES.validate_options(config.loss.type, config.loss.options, f"{BLOCK}.loss.options")
 
 
-def _pad_token_id(tokenizer: Any) -> int:
+def _pad_token_id(tokenizer: Any, *, vocab_size: Optional[int] = None) -> int:
     if tokenizer is None:
         return 0
     pad = getattr(tokenizer, "pad_token_id", None)
@@ -247,11 +247,16 @@ def _pad_token_id(tokenizer: Any) -> int:
         pad = getattr(tokenizer, "eos_token_id", None)
     if pad is None:
         return 0
-    from ttml.common.utils import validate_int_arg
+    from ttml.common.utils import validate_int_arg, validate_positive_int
 
     pad_int = validate_int_arg(pad, "pad_token_id")
-    if pad_int < 0 or pad_int > UINT32_MAX:
-        raise ValueError(f"tokenizer pad/eos token id must be in [0, {UINT32_MAX}], got {pad_int}")
+    upper = (
+        min(UINT32_MAX, validate_positive_int(vocab_size, what="vocab_size") - 1)
+        if vocab_size is not None
+        else UINT32_MAX
+    )
+    if pad_int < 0 or pad_int > upper:
+        raise ValueError(f"tokenizer pad/eos token id must be in [0, {upper}], got {pad_int}")
     return pad_int
 
 
@@ -342,13 +347,14 @@ class SFTStrategy:
         # Resolve model and data (still with no device open).
         model = build_model_provider(config.model, mesh)
         tokenizer = getattr(model, "tokenizer", None)
-        _pad_token_id(tokenizer)
+        vocab_size = getattr(model, "vocab_size", None)
+        _pad_token_id(tokenizer, vocab_size=vocab_size)
         data_provider = (
             dataset
             if dataset is not None
             else build_dataset_provider(config.data, tokenizer, config.model.max_sequence_length)
         )
-        examples = load_examples(data_provider, config.data)
+        examples = load_examples(data_provider, config.data, vocab_size=vocab_size)
         if examples.validation is not None and len(examples.validation) > 0:
             mesh.check_batch(
                 config.data.validation_batch_size,
