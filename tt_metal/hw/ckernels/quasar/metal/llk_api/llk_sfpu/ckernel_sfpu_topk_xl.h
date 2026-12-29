@@ -603,13 +603,6 @@ constexpr std::uint32_t LEN32_STORE_LEN = 8;
 constexpr std::uint32_t LEN32_REPLAY_TOTAL = LEN32_STORE_SLOT + LEN32_STORE_LEN;
 static_assert(LEN32_REPLAY_TOTAL <= REPLAY_BANK_DEPTH, "len32 macro replay body must fit the 32-slot replay bank");
 
-// Per-Neo Replay Bank 0 readiness flag (Bank 0 is private to each Neo).
-#ifdef ENV_LLK_INFRA
-inline bool len32_replay_ready = false;
-#else
-inline thread_local bool len32_replay_ready = false;
-#endif
-
 // sort_32_rows issued by this thread; out of line, so its 2 * K / 512 calls share one copy.
 inline TOPK_XL_NOINLINE void sort_32_rows_inline(const bool ascending, const bool dir) {
     load16_rows_x2<FACE_INC>();
@@ -656,7 +649,6 @@ inline TOPK_XL_NOINLINE void sort_32_rows_replayed(const bool ascending, const b
     window_sort<WindowSize::TWO, Stride::ONE, Stride::ONE, Order::DESCENDING, Transposes::NO_TRAILING>();
     window_sort<WindowSize::FOUR, Stride::TWO, Stride::ONE, Transposes::NO_LEADING>(ascending);
     if (record) {
-        len32_replay_ready = false;
         load_replay_buf<0, total_len>([ascending] {
             window_sort<WindowSize::EIGHT, Stride::FOUR, Stride::ONE>(ascending);
             window_sort<WindowSize::SIXTEEN, Stride::EIGHT, Stride::FOUR, Order::DESCENDING>();
@@ -709,7 +701,6 @@ inline void window_sort_replay_loop(const std::uint32_t iterations, const bool d
     constexpr std::uint32_t whole = LOAD_LEN + window_sort_len<WINDOW, FROM, TO, Transposes::BOTH, FUSED>() + STORE_LEN;
     if constexpr (whole <= REPLAY_BANK_DEPTH) {
         if constexpr (MODE == ReplayMode::RECORD) {
-            len32_replay_ready = false;
             load_replay_buf<0, whole>([&] {
                 load();
                 window_sort<WINDOW, FROM, TO, Transposes::BOTH, FUSED>(dir);
@@ -729,7 +720,6 @@ inline void window_sort_replay_loop(const std::uint32_t iterations, const bool d
         static_assert(
             first + STORE_LEN <= REPLAY_BANK_DEPTH, "load, the sort up to its first half and store must fit 32 slots");
         if constexpr (MODE == ReplayMode::RECORD) {
-            len32_replay_ready = false;
             load_replay_buf<0, first>([&] {
                 load();
                 window_sort<WINDOW, FROM, Stride::FOUR, Transposes::BOTH, FUSED>(dir);
@@ -831,7 +821,6 @@ inline void unfused_step_groups(const std::uint32_t groups, const bool dir) {
         store8_rows_x2_unfused_len<HALF_FACE_INC>();
     static_assert(body_len <= REPLAY_BANK_DEPTH, "the body must fit 32 slots");
 
-    len32_replay_ready = false;
     load_replay_buf<0, body_len>([dir] {
         load8_rows_x2_unfused<idx, group>();
         sort_len_k<Fused::No>(dir);
@@ -888,9 +877,8 @@ inline void fused_step_group(const bool ascending) {
 // before the next group reloads them, with zero SFPNOP bubble before SFPSWAP(3, 7).
 
 // _topk_xl_init_ programs the requested step-group macro layout (fused or unfused) for every K when STEP_GROUP_MACROS
-// is enabled; _topk_xl_reinit_macros_ switches to the other layout on a mode change. When fused, _topk_xl_init_ also
-// records the 26-slot len32 macro body into Replay Bank 0 so even K = 512 avoids per-tile replay recording overhead
-// across sort_32_rows, ODD_COLUMNS, W8/W16, len32, and merge.
+// is enabled. When fused, _topk_xl_init_ also records the 26-slot len32 macro body into Replay Bank 0 so even K = 512
+// avoids per-tile replay recording overhead across sort_32_rows, ODD_COLUMNS, W8/W16, len32, and merge.
 
 namespace macro {
 
@@ -969,22 +957,6 @@ constexpr std::uint32_t unfused_sequence_word(const std::uint32_t seq) {
 // instructions [11:8], so a bubble in the stream cannot move a store ahead of its swap.
 constexpr std::uint32_t CTRL_WORD = 0x9F0;
 
-// Shadow of the SFPLOADMACRO layout last programmed by _topk_xl_init_ / _topk_xl_reinit_macros_.
-// _topk_xl_init_ always reprograms unconditionally (for callers returning from an unrelated SFPLOADMACRO user);
-// _topk_xl_reinit_macros_ skips reprogramming when the requested layout is already active.
-enum class Mode : std::uint8_t {
-    NONE = 0,
-    FUSED = 1,
-    UNFUSED = 2,
-};
-
-// Per-Neo shadow (SFPLOADMACRO SEQ/INSTR registers are private to each Neo).
-#ifdef ENV_LLK_INFRA
-inline Mode programmed_mode = Mode::NONE;
-#else
-inline thread_local Mode programmed_mode = Mode::NONE;
-#endif
-
 // Stamp macro sequence (SEQ0 + INSTR4): SFPCAST(SM32_TO_2SC) on Simple at delay 1 -> staging register,
 // SELECT_STORE from staging register at delay 2. Lets stamp_block overlap all 4 casts and all 4 stores with
 // loads and ORs (13 cycles/block instead of 20).
@@ -1005,29 +977,9 @@ inline void program_swap_macro_seq() {
     TTI_SFPCONFIG(0 /*imm16_math*/, SEQ, SFPCFG_FROM_LREG0);
 }
 
-// Restore MACRO_SEQ0 and INSTR4 after stamp() temporarily reuses SEQ0 for SFPLOADMACRO.
-inline void restore_macro_seq0_if_active() {
-    if constexpr (STEP_GROUP_MACROS) {
-        if (macro::programmed_mode == macro::Mode::FUSED) {
-            program_swap_macro_seq<
-                p_sfpconfig::MACRO_SEQ0,
-                macro::sequence_word(0),
-                p_sfpu::LREG0,
-                p_sfpu::MACRO_CAPTURE_INSTR4,
-                Fused::Yes>();
-        } else if (macro::programmed_mode == macro::Mode::UNFUSED) {
-            program_swap_macro_seq<
-                p_sfpconfig::MACRO_SEQ0,
-                macro::unfused_sequence_word(0),
-                p_sfpu::LREG0,
-                p_sfpu::MACRO_CAPTURE_INSTR4,
-                Fused::No>();
-        }
-    }
-}
-
 // Program the fused step-group macros (and template 3 for fused merge). Clobbers LREG0.
-template <bool TRAILING_NOPS = true>
+// _topk_xl_init_<true>() immediately follows this with record_len32_macro_replay() (26 non-executing recording cycles),
+// so no trailing SFPNOPs are needed after the final SFPCONFIG.
 inline TOPK_XL_NOINLINE void configure_step_group_macros() {
     set_sfpu_ctrl<sort_sfpu_ctrl<Fused::Yes>()>();  // template capture needs the backdoor load enabled
     program_swap_macro_seq<
@@ -1056,11 +1008,6 @@ inline TOPK_XL_NOINLINE void configure_step_group_macros() {
         Fused::Yes>();
 
     TTI_SFPCONFIG(macro::CTRL_WORD, p_sfpconfig::MACRO_CTRL, SFPCFG_IMM16);
-    if constexpr (TRAILING_NOPS) {
-        // An SFPLOADMACRO issued right after the last SFPCONFIG could read the old sequence or control word.
-        TTI_SFPNOP(0 /*srcs_wr_done*/, 0 /*srcs_rd_done*/, 0 /*dest_done*/);
-        TTI_SFPNOP(0 /*srcs_wr_done*/, 0 /*srcs_rd_done*/, 0 /*dest_done*/);
-    }
 }
 
 // Program the unfused step-group macros (FP32 compare, index tracking enabled at run time via SFPU_CTRL). Clobbers
@@ -1249,7 +1196,6 @@ inline TOPK_XL_NOINLINE void record_len32_macro_replay() {
         // Slots 18..25: store low face (0..12), then high face (16..28), folding both +16 advances into ADDR_MOD_6.
         store16_rows_x2_adv_two_faces();
     });
-    len32_replay_ready = true;
 }
 
 // Fused W32 Stride::SIXTEEN -> Stride::ONE body using the already-programmed step-group macros (SEQ0-2, INSTR4-6) and
@@ -1352,7 +1298,6 @@ inline TOPK_XL_NOINLINE void unfused_len16_macro_rows_columns(const std::uint32_
         store8_rows_x2_unfused_len<FACE_INC>();
     static_assert(body_len <= REPLAY_BANK_DEPTH, "unfused len16 body must fit the 32-slot replay bank");
     if constexpr (MODE == ReplayMode::RECORD) {
-        len32_replay_ready = false;
         load_replay_buf<0, body_len>([] {
             TTI_SFPLOAD(p_sfpu::LREG4, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0 /*done*/, IDX + 0 /*dest_reg_addr*/);
             TTI_SFPLOAD(p_sfpu::LREG6, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0 /*done*/, IDX + 8 /*dest_reg_addr*/);
@@ -1820,7 +1765,14 @@ inline void stamp(LoadId load_id) {
     stamp_from_lreg0<K, ROW_MAJOR>();
 
     if constexpr (STEP_GROUP_MACROS) {
-        restore_macro_seq0_if_active();
+        // Restore fused SEQ0 + INSTR4 after stamp() temporarily reused them (4 cycles), keeping fused
+        // step-group macros valid if a fused phase runs directly after add_lsb_indices without a reinit.
+        program_swap_macro_seq<
+            p_sfpconfig::MACRO_SEQ0,
+            macro::sequence_word(0),
+            p_sfpu::LREG0,
+            p_sfpu::MACRO_CAPTURE_INSTR4,
+            Fused::Yes>();
     }
 }
 
@@ -1901,7 +1853,6 @@ inline void separate_indices_global() {
     using geometry = Geometry<K>;
     set_addr_mod6<EIGHTH_FACE_INC>();
     set_dest_rwc<0>();
-    len32_replay_ready = false;
     if constexpr (K == 512) {
         // At K = 512, chunk_id [15:11] -> [13:9] and col_hi [10] -> [8] share the exact same >> 2 shift; extract both
         // together via (LREG0 >> 2) & 0x3F00.
@@ -1974,43 +1925,14 @@ inline void separate_indices_global() {
 // =============================================================================
 
 template <bool fused>
-inline void _topk_xl_reinit_macros_() {
-    using namespace topk_xl;
-    if constexpr (fused) {
-        if constexpr (STEP_GROUP_MACROS) {
-            if (macro::programmed_mode != macro::Mode::FUSED) {
-                configure_step_group_macros();
-                macro::programmed_mode = macro::Mode::FUSED;
-            }
-            if (!len32_replay_ready) {
-                record_len32_macro_replay();
-            }
-        }
-    } else {
-        if constexpr (STEP_GROUP_MACROS) {
-            if (macro::programmed_mode != macro::Mode::UNFUSED) {
-                configure_unfused_step_group_macros();
-                macro::programmed_mode = macro::Mode::UNFUSED;
-            }
-        }
-    }
-}
-
-template <bool fused>
 inline void _topk_xl_init_() {
     using namespace topk_xl;
-    len32_replay_ready = false;
-    if constexpr (fused) {
-        if constexpr (STEP_GROUP_MACROS) {
-            // record_len32_macro_replay immediately follows (26 non-executing recording cycles), so no trailing NOPs.
-            configure_step_group_macros<false /*TRAILING_NOPS*/>();
-            macro::programmed_mode = macro::Mode::FUSED;
+    if constexpr (STEP_GROUP_MACROS) {
+        if constexpr (fused) {
+            configure_step_group_macros();
             record_len32_macro_replay();
-        }
-    } else {
-        if constexpr (STEP_GROUP_MACROS) {
+        } else {
             configure_unfused_step_group_macros();
-            macro::programmed_mode = macro::Mode::UNFUSED;
         }
     }
 }
@@ -2021,7 +1943,6 @@ inline void local_sort_generic_impl(const bool ascending) {
     static_assert(!early_exit_K64 || K >= 1024, "the early exit needs K >= 1024");
     constexpr EarlyExit EARLY_EXIT = early_exit_K64 ? EarlyExit::Yes : EarlyExit::No;
     constexpr std::uint32_t rsf = Geometry<K>::rsf;
-    _topk_xl_reinit_macros_<true>();
     set_addr_mod6<SORT_ADDR_MOD6_INC>();
     set_sfpu_ctrl<sort_sfpu_ctrl<Fused::Yes>()>();
     set_dest_rwc<0>();
@@ -2086,10 +2007,9 @@ inline void merge_impl() {
     constexpr std::uint32_t n_iters = (fused ? 2 : 4) * geometry::rsf;
     constexpr std::uint32_t fold = fused ? FACE_INC : HALF_FACE_INC;
 
-    _topk_xl_reinit_macros_<fused>();
     set_addr_mod6<fold>();
     if constexpr (fused && STEP_GROUP_MACROS) {
-        // Reprogram only SEQ3 for the 4th swap (templates 0-3 and SEQ0-2 are guaranteed in fused mode above);
+        // Reprogram only SEQ3 for the 4th swap (templates 0-3 and SEQ0-2 were programmed by _topk_xl_init_<true>());
         // SWAP_INVERT puts max(far, near) into LREG4-7 (near) so only the winning half is stored.
         // SEQ3 is not read until slot 7 of the first group (and swap 0 is at slot 2), so no SFPNOPs are needed.
         load_config32<p_sfpconfig::MACRO_SEQ3, (macro::MERGE_SEQ3_WORD >> 16), (macro::MERGE_SEQ3_WORD & 0xFFFF)>();
@@ -2163,7 +2083,6 @@ inline void merge_impl() {
                 }
             }
         } else {
-            len32_replay_ready = false;
             set_dest_rwc<0>();
             load_replay_buf<0, body_len>(body);
             for (std::uint32_t col = 0; col < 2; col++) {
@@ -2199,7 +2118,6 @@ inline void rebuild_impl(const bool ascending) {
     using geometry = Geometry<K>;
     constexpr std::uint32_t rsf = geometry::rsf;
     constexpr std::uint32_t n_iters_column_pairs = 2 * rsf;
-    _topk_xl_reinit_macros_<fused>();
     set_addr_mod6<SORT_ADDR_MOD6_INC>();
     set_sfpu_ctrl<sort_sfpu_ctrl<FUSED>()>();
     set_dest_rwc<0>();
@@ -2327,7 +2245,6 @@ template <std::uint32_t K>
 inline void _topk_xl_rebuild_columns_(const bool ascending) {
     using namespace topk_xl;
     static_assert(K == 1024, "the column rebuild sorts the 64-row columns of one K = 1024 tile");
-    _topk_xl_reinit_macros_<true>();
     set_addr_mod6<SORT_ADDR_MOD6_INC>();
     set_swap_invert(ascending);
     canonical_big_block_columns<Geometry<K>::rsf>();
@@ -2411,7 +2328,6 @@ inline TOPK_XL_NOINLINE void _topk_xl_separate_indices_row_major_() {
     static_assert(body_len <= REPLAY_BANK_DEPTH, "the row-major split body must fit the replay bank");
     set_addr_mod6<EIGHTH_FACE_INC>();
     set_dest_rwc<0>();
-    len32_replay_ready = false;
     load_row_decode_loop_masks<K>();
     load_replay_buf<0, body_len>([] {
         split_fused_word();
@@ -2493,7 +2409,6 @@ inline void _topk_large_indices_mark_neginf_indices_() {
     constexpr std::uint32_t body_len = 5;
     set_addr_mod6<EIGHTH_FACE_INC>();
     set_dest_rwc<0>();
-    len32_replay_ready = false;
     TTI_SFPLOADI(p_sfpu::LREG2, sfpi::SFPLOADI_MOD0_LOWER, FP32_NEG_INF_LO16);
     TTI_SFPLOADI(p_sfpu::LREG2, sfpi::SFPLOADI_MOD0_UPPER, FP32_NEG_INF_HI16);
     TTI_SFPLOADI(p_sfpu::LREG3, sfpi::SFPLOADI_MOD0_LOWER, TOPK_INVALID_INDEX_HALF);
