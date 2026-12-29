@@ -60,9 +60,8 @@ def checkpoint_block(mesh, layer, width=1):
         stack.callback(weights.ckpt.close)
         stage = FlashStage.build(weights.cfg, layer // LAYERS_PER_STAGE, forward_chunks=width, users=16)
         stack.callback(release_blocks, mesh)
-        block = FlashLayer(
-            mesh, weights.cfg, stage, layer, weights.layer(layer), cache_path=routed_cache(mesh, weights.ckpt)
-        )
+        with routed_cache(mesh, weights.ckpt) as cache:
+            block = FlashLayer(mesh, weights.cfg, stage, layer, weights.layer(layer), cache_path=cache)
         if block.dsa:
             stack.callback(block.attention.release_sparse_mla_overlap_manager)
         yield stage, block, weights.cfg

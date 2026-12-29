@@ -13,6 +13,7 @@ from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.kv_layout import CONFIGS, K
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.model_config import FlashConfig
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import CHUNK, DEPTH, LAYERS_PER_STAGE, FlashStage
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.validation import FlashStateChecks, check_slot
+from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.weight_cache import SHARED_ROOT
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.mla import MLAPrefillAdapter
 
 
@@ -24,9 +25,8 @@ class FlashAdapter(MLAPrefillAdapter):
         "/mnt/models/huggingface/hub/models--mistralai--NemoChonk-Flash-422B-A24B-Preview"
         "/snapshots/9f04c09b0444936bcae65aff4709310582a5650a"
     )
-    _root = "/mnt/weka/model-cache/scratch/mistralai/Mistral-5-Flash-Cache"
-    ttnn_cache_default = f"{_root}/prefill"
-    prefill_trace_default = f"{_root}/golden_traces/code_debug_7680"
+    ttnn_cache_default = str(SHARED_ROOT / "prefill")
+    prefill_trace_default = str(SHARED_ROOT / "golden_traces/book_model_card_7680")
     moe_impl = FlashConfig.MOE_IMPL
     l1_small_size = FlashConfig.L1_SMALL_SIZE
     supports_tp_shard_kv = True

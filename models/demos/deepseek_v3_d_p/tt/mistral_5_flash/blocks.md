@@ -134,8 +134,8 @@ existing records when available. The offline recorder can save block inputs duri
 verified pass as the golden trace. Keep the output directories separate. It writes full retained
 chunks only. Omit `--block-layers` for every layer or combine it with `--layer-tail-chunks`
 to bound disk usage on long prompts.
-If a fixture lacks the projected BFP4_B reference, the tests reuse it in the
-checkpoint's TTNN cache after the first evaluation. The key includes the layer,
+If a fixture lacks the projected BFP4_B reference, the tests store the CPU result under
+`ttnn.CONFIG.cache_path/mistral_5_flash/reference` after the first evaluation. The key includes the layer,
 input tensors, routing, conversion code and CPU math settings. Device outputs
 and timings are always measured again.
 
@@ -187,8 +187,8 @@ weights. F1 uses the first 2,560-token chunk. F4 adds the next two chunks of tha
 request and the chunk at offset 53,760 from a second prompt. Use `M5_BLOCK_INPUTS`
 and `PREFILL_TRACE_DIR` for the first prompt. Set `M5_LONG_BLOCK_INPUTS` and
 `M5_REAL_REPLAY` to the block inputs and golden trace of the independent prompt.
-Each input must match its manifest. The default cases use layers 5 and 41. Use the
-same `PREFILL_TTNN_CACHE` for both widths.
+Each input must match its manifest. The default cases use layers 5 and 41. Both widths
+read the same [shared TTNN weights](README.md#shared-weights-and-golden-traces).
 
 ```bash
 bash "$launcher" --half top -- "$moe::test_moe_block_perf" \
@@ -199,10 +199,11 @@ bash "$launcher" --half bottom -- "$moe::test_moe_block_perf" \
 
 On a cold network filesystem, you can read just the selected layers into the
 OS page cache before opening the Galaxy. This optional step reuses existing
-shards. The loader still checks checkpoint identity and converts missing weights.
+shards. The shared cache must be complete and match the checkpoint.
 
 ```bash
-find "${PREFILL_TTNN_CACHE:?}/mistral_5_flash/4x4_sp0" -type f \
+cache=${PREFILL_TTNN_CACHE:-/mnt/weka/model-cache/scratch/mistralai/Mistral-5-Flash-Cache/prefill}
+find "$cache/mistral_5_flash/4x4_sp0" -type f \
     \( -path '*/projected-v1/layer_5.local_*.tensorbin' -o -path '*/projected-v1/layer_41.local_*.tensorbin' \) \
     -print0 | xargs -0 -r -n1 -P4 cat -- >/dev/null
 ```

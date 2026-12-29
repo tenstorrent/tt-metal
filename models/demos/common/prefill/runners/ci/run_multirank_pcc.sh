@@ -443,7 +443,9 @@ mrope [5120, 10240) offset -360 grids [(4864, 16, 32), (6144, 24, 25)]"
     FLASH_ROOT=/mnt/weka/model-cache/scratch/mistralai/Mistral-5-Flash-Cache
     FLASH_CACHE="${PREFILL_TTNN_CACHE:-$FLASH_ROOT/prefill}"
     FLASH_CHECKPOINT="${PREFILL_HF_MODEL:-/mnt/models/huggingface/hub/models--mistralai--NemoChonk-Flash-422B-A24B-Preview/snapshots/9f04c09b0444936bcae65aff4709310582a5650a}"
-    FLASH_TRACE="${PREFILL_TRACE_DIR:-$FLASH_ROOT/golden_traces/code_debug_$REQUEST_LEN}"
+    FLASH_RECORDING=book_model_card_7680
+    if [ "$PERF_ONLY" = 1 ]; then FLASH_RECORDING=code_debug_1044480; fi
+    FLASH_TRACE="${PREFILL_TRACE_DIR:-$FLASH_ROOT/golden_traces/$FLASH_RECORDING}"
     PP_CACHE_DIR="$FLASH_CACHE/$MODEL/4x4_sp0"
     PP_REQUIRED_INPUTS=("$FLASH_CHECKPOINT/params.json" "$PP_CACHE_DIR/identity.json" "$FLASH_TRACE/metadata.json")
     PRODUCER_ENV="export PREFILL_HF_MODEL=$(printf %q "$FLASH_CHECKPOINT");"

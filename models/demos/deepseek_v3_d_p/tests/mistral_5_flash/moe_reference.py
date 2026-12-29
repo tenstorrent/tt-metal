@@ -11,6 +11,7 @@ from pathlib import Path
 
 import torch
 
+import ttnn
 from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.cache import cached_reference
 from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.golden import ORIGINAL_PROFILE, load_inputs
 from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.model import NemoChonkReference
@@ -18,7 +19,7 @@ from models.demos.deepseek_v3_d_p.tests.moe_block.block_cases import _bfp4_round
 from models.demos.deepseek_v3_d_p.tests.moe_block.checkpoint import Recording
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.moe import build_moe
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import CHUNK
-from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.weight_cache import claim_routed_cache
+from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.weight_cache import open_weight_cache
 from models.demos.deepseek_v3_d_p.tt.moe_block.routed_weights import ROUTED_CONVERSION, CheckpointExperts
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_5_flash import FlashAdapter
 
@@ -53,12 +54,14 @@ def stored_routed(ref, layer, shortcut, routes, *, cache=None):
     # Changes to routing probes and replay tests do not invalidate the CPU weight projection.
     for fn in (stored_routed, StoredExperts, _bfp4_round_trip):
         base.update(inspect.getsource(fn).encode())
-    return cached_reference(cache / "reference", base, (shortcut, routes), ("routed",), project)[0]
+    # CPU reference results are disposable test data, separate from the shared TTNN weights.
+    folder = Path(ttnn.CONFIG.cache_path) / "mistral_5_flash" / "reference"
+    return cached_reference(folder, base, (shortcut, routes), ("routed",), project)[0]
 
 
 def routed_cache(mesh, checkpoint):
     folder = FlashAdapter().weight_cache_path(tuple(mesh.shape))
-    return None if folder is None else claim_routed_cache(folder, checkpoint, mesh.arch())
+    return open_weight_cache(folder, checkpoint, mesh.arch())
 
 
 def _checkpoint_inputs(layer, live):
@@ -92,8 +95,8 @@ def recording(mesh, case, request):
     root = Path(os.environ["PREFILL_HF_MODEL"])
     ref = NemoChonkReference(root, layers=[layer])
     request.addfinalizer(ref.ckpt.close)
-    cache = routed_cache(mesh, ref.ckpt)
-    op = build_moe(mesh, layer, ref.w[layer], cache_path=cache)
+    with routed_cache(mesh, ref.ckpt) as cache:
+        op = build_moe(mesh, layer, ref.w[layer], cache_path=cache)
 
     if case.pad:
         # Eight independent native rows suffice for isolated component and routing checks.
@@ -159,7 +162,8 @@ def gather_weights(mesh, tmp_path, request):
     ref = NemoChonkReference(os.environ["PREFILL_HF_MODEL"], layers=[5])
     request.addfinalizer(ref.ckpt.close)
     w = ref.w[5]
-    op = build_moe(mesh, 5, w, cache_path=claim_routed_cache(tmp_path, ref.ckpt, mesh.arch()))
+    with open_weight_cache(tmp_path, ref.ckpt, mesh.arch()) as cache:
+        op = build_moe(mesh, 5, w, cache_path=cache)
     expert = w["experts"]
     pair = [tuple(expert.weight(i, k).T.contiguous() for k in ("w1", "w2")) for i in (0, 511)]
     return pair, op, expert

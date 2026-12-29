@@ -7,8 +7,13 @@ import hashlib
 import json
 import os
 import re
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+
+import ttnn
+
+SHARED_ROOT = Path("/mnt/weka/model-cache/scratch/mistralai/Mistral-5-Flash-Cache")
 
 
 def _shard_digest(path):
@@ -40,22 +45,37 @@ def _identity(checkpoint, arch):
     }
 
 
-def claim_routed_cache(folder, checkpoint, arch):
-    """Create one identity for both ranks before writing any tensorbins."""
+def claim_routed_cache(folder, checkpoint, arch, *, initialize=True):
+    """Validate the identity shared by both ranks, claiming an empty build directory if requested."""
     folder = Path(folder)
-    folder.mkdir(parents=True, exist_ok=True)
-    identity = _identity(checkpoint, arch)
     marker = folder / "identity.json"
-    if not marker.exists():
+    identity = _identity(checkpoint, arch)
+    if initialize and not marker.exists():
+        folder.mkdir(parents=True, exist_ok=True)
         if any(folder.glob("**/*.tensorbin")) and not marker.exists():
             raise ValueError("Flash routed cache has weights without a checkpoint identity")
         with NamedTemporaryFile(mode="w", dir=folder) as tmp:
             json.dump(identity, tmp, sort_keys=True)
             tmp.flush()
+            # NamedTemporaryFile is owner-only. Publish a readable inode before either rank can link it.
+            os.fchmod(tmp.fileno(), 0o644)
             try:
                 os.link(tmp.name, marker)
             except FileExistsError:
                 pass
     if json.loads(marker.read_text()) != identity:
-        raise ValueError("Flash routed cache identity mismatch")
+        raise ValueError(f"Flash routed cache identity mismatch at {marker}")
     return folder
+
+
+@contextmanager
+def open_weight_cache(folder, checkpoint, arch):
+    """Load published weights without repair or conversion. Writable overrides can build a new cache."""
+    if folder is None:
+        yield None
+        return
+    folder = Path(folder)
+    read_only = folder.resolve().is_relative_to(SHARED_ROOT) or (folder.is_dir() and not os.access(folder, os.W_OK))
+    claim_routed_cache(folder, checkpoint, arch, initialize=not read_only)
+    with ttnn.as_tensor_cache_repair(False, allow_create=False) if read_only else nullcontext():
+        yield folder

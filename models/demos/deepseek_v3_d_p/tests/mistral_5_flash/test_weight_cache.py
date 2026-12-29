@@ -31,6 +31,7 @@ def test_claim_from_both_ranks(tmp_path, cfg, expect_error):
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         assert list(pool.map(claim, range(2))) == [folder, folder]
+    assert (folder / "identity.json").stat().st_mode & 0o777 == 0o644
     # A new index order with the same contents is allowed.
     checkpoint.weight_map = dict(reversed(checkpoint.weight_map.items()))
     assert claim(None) == folder
@@ -38,6 +39,38 @@ def test_claim_from_both_ranks(tmp_path, cfg, expect_error):
     mesh = SimpleNamespace(arch=lambda: "different")
     with expect_error(ValueError, "identity mismatch"):
         FlashDecoderStage(mesh, weights, 0, users=4, forward_chunks=1, cache_path=folder)
+
+
+def test_published_cache_is_read_only(tmp_path, monkeypatch, expect_error):
+    """Even the publisher must never populate a missing marker or tensor during startup."""
+    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash import weight_cache
+    from models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_5_flash import FlashAdapter
+
+    adapter = FlashAdapter()
+    assert adapter.ttnn_cache_default == str(weight_cache.SHARED_ROOT / "prefill")
+    monkeypatch.setattr(weight_cache, "SHARED_ROOT", tmp_path / "shared")
+    checkpoint = SimpleNamespace(path=tmp_path, weight_map={})
+    folder = weight_cache.SHARED_ROOT / "prefill/mistral_5_flash/4x4_sp0"
+    with expect_error(FileNotFoundError, "identity.json"):
+        with weight_cache.open_weight_cache(folder, checkpoint, "blackhole"):
+            pytest.fail("Missing published identity was accepted")
+    assert not folder.exists()
+
+    def load(cache):
+        return ttnn.as_tensor(torch.ones(1, 32), dtype=ttnn.bfloat16, cache_file_name=cache / "weight")
+
+    private = tmp_path / "override"
+    with weight_cache.open_weight_cache(private, checkpoint, "blackhole") as cache:
+        load(cache)
+    folder.parent.mkdir(parents=True)
+    private.rename(folder)
+    with weight_cache.open_weight_cache(folder, checkpoint, "blackhole") as cache:
+        assert torch.equal(ttnn.to_torch(load(cache)), torch.ones(1, 32))
+        (tensor,) = cache.glob("*.tensorbin")
+        tensor.unlink()
+        with expect_error(FileNotFoundError, "Missing TTNN cache file"):
+            load(cache)
+        assert not tensor.exists()
 
 
 @pytest.fixture
