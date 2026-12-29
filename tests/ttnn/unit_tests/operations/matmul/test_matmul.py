@@ -9,7 +9,7 @@ import pytest
 import torch
 import math
 import ttnn
-from conftest import get_num_pcie_devices
+from tt_py_test_utils_common.metal_env_provider import get_num_pcie_devices
 
 from tt_py_test_utils_common.utility_functions import (
     comp_pcc,

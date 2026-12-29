@@ -156,9 +156,8 @@ class MetalEnvProvider:
         env = ttnn.MetalEnv(mock_cluster_desc_path=self._mock_cluster_desc_path)
         if fabric is not None:
             fabric.apply(env)
-        # Reading the system mesh before any mesh opens makes the env own its MetalContext for its whole life. A mesh
-        # opened first owns a context of its own instead, and the system mesh cannot be read while it is open, so
-        # without this a test could read it or not depending on which tests ran before it in the same env.
+        # Reading the system mesh before any mesh opens makes the env own its MetalContext for its whole life,
+        # avoiding tearing down and recreating the MetalContext between consecutive meshes in the same env.
         ttnn._ttnn.multi_device.SystemMeshDescriptor(env)
         self._env, self._fabric, self._hybrid_allocator = env, fabric, hybrid_allocator
         return env
@@ -198,3 +197,53 @@ def shared_provider() -> MetalEnvProvider:
     if _shared_provider is None:
         _shared_provider = MetalEnvProvider()
     return _shared_provider
+
+
+def get_num_pcie_devices(env=None):
+    import ttnn
+
+    return ttnn.get_num_pcie_devices() if env is None else env.get_num_pcie_devices()
+
+
+def get_cluster_type(env=None):
+    import ttnn
+
+    return ttnn.cluster.get_cluster_type() if env is None else env.cluster_type
+
+
+# TODO: Remove this when TG clusters are deprecated.
+def is_tg_cluster(env=None):
+    import ttnn
+
+    return get_cluster_type(env) == ttnn.cluster.ClusterType.TG
+
+
+def first_available_tg_device(env=None):
+    assert is_tg_cluster(env)
+    # The id of the first user exposed device for a TG cluster is 4
+    return 4
+
+
+def open_single_device(metal_env_provider, device_id, device_params):
+    """Opens the device of the device fixtures. Returns it with the PCIe device ids to reset if the test fails."""
+    import ttnn
+    from tt_py_test_utils_common.device_params import get_updated_device_params
+
+    env = None if metal_env_provider is None else metal_env_provider.env()
+    # On a TG system, target the first user exposed device, not device 0 (one of the 4 gateway devices).
+    if is_tg_cluster(env) and not device_id:
+        device_id = first_available_tg_device(env)
+
+    updated_device_params = get_updated_device_params(device_params, env)
+    if env is None:
+        pci_ids = [ttnn.GetPCIeDeviceID(device_id)]
+        return ttnn.CreateDevice(device_id=device_id, **updated_device_params), pci_ids
+
+    device = ttnn.open_mesh_device(
+        mesh_shape=ttnn.MeshShape(1, 1), physical_device_ids=[device_id], env=env, **updated_device_params
+    )
+    # MetalEnv has no query for the PCIe device behind a remote chip, so a remote chip resets every PCIe device.
+    # Assumes UMD numbers PCIe-attached chips 0..num_pcie - 1.
+    num_pcie = env.get_num_pcie_devices()
+    pci_ids = [device_id] if device_id < num_pcie else list(range(num_pcie))
+    return device, pci_ids

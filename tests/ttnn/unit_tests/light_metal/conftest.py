@@ -8,7 +8,7 @@ from loguru import logger
 import pytest
 import ttnn
 
-from conftest import open_single_device
+from tt_py_test_utils_common.metal_env_provider import open_single_device
 
 
 # A fixture for device reset. Borrows same logic to close and open device from device fixture.

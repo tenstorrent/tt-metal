@@ -11,8 +11,7 @@ restored on teardown.
 import pytest
 import ttnn
 
-from conftest import open_single_device
-from tt_py_test_utils_common.metal_env_provider import HYBRID_ALLOCATOR_ENV
+from tt_py_test_utils_common.metal_env_provider import HYBRID_ALLOCATOR_ENV, open_single_device
 
 
 @pytest.fixture(scope="module")

@@ -23,7 +23,14 @@ from models.demos.utils.trace_region_sizes import TRACE_MODEL_KEY_PARAM, resolve
 from models.ttt_compat.demo.trace_region_config import get_logical_sku, get_supported_trace_region_size
 from tests.scripts.common import run_process_and_get_result
 from tt_py_test_utils_common.device_params import get_updated_device_params
-from tt_py_test_utils_common.metal_env_provider import fabric_request
+from tt_py_test_utils_common.metal_env_provider import (
+    fabric_request,
+    first_available_tg_device,
+    get_cluster_type,
+    get_num_pcie_devices,
+    is_tg_cluster,
+    open_single_device,
+)
 
 # Constants for device configurations
 SIX_U_NUM_PCIE_DEVICES = 32
@@ -96,12 +103,6 @@ def get_num_devices(env=None):
     return ttnn.get_num_devices() if env is None else env.get_num_available_devices()
 
 
-def get_num_pcie_devices(env=None):
-    import ttnn
-
-    return ttnn.get_num_pcie_devices() if env is None else env.get_num_pcie_devices()
-
-
 def get_system_mesh_shape(env=None):
     import ttnn
 
@@ -111,12 +112,6 @@ def get_system_mesh_shape(env=None):
         else ttnn._ttnn.multi_device.SystemMeshDescriptor(env)
     )
     return descriptor.shape()
-
-
-def get_cluster_type(env=None):
-    import ttnn
-
-    return ttnn.cluster.get_cluster_type() if env is None else env.cluster_type
 
 
 @pytest.fixture(scope="function")
@@ -153,19 +148,6 @@ def is_6u(env=None):
     import ttnn
 
     return get_cluster_type(env) == ttnn.cluster.ClusterType.GALAXY
-
-
-# TODO: Remove this when TG clusters are deprecated.
-def is_tg_cluster(env=None):
-    import ttnn
-
-    return get_cluster_type(env) == ttnn.cluster.ClusterType.TG
-
-
-def first_available_tg_device(env=None):
-    assert is_tg_cluster(env)
-    # The id of the first user exposed device for a TG cluster is 4
-    return 4
 
 
 @pytest.fixture(scope="session")
@@ -382,30 +364,6 @@ def device_params(request):
     # Return a copy so the mesh_device fixture can resolve/pop TRACE_MODEL_KEY_PARAM
     # (using the logical submesh SKU) without mutating the shared parametrize dict.
     return dict(getattr(request, "param", {}))
-
-
-def open_single_device(metal_env_provider, device_id, device_params):
-    """Opens the device of the device fixtures. Returns it with the PCIe device ids to reset if the test fails."""
-    import ttnn
-
-    env = None if metal_env_provider is None else metal_env_provider.env()
-    # On a TG system, target the first user exposed device, not device 0 (one of the 4 gateway devices).
-    if is_tg_cluster(env) and not device_id:
-        device_id = first_available_tg_device(env)
-
-    updated_device_params = get_updated_device_params(device_params, env)
-    if env is None:
-        pci_ids = [ttnn.GetPCIeDeviceID(device_id)]
-        return ttnn.CreateDevice(device_id=device_id, **updated_device_params), pci_ids
-
-    device = ttnn.open_mesh_device(
-        mesh_shape=ttnn.MeshShape(1, 1), physical_device_ids=[device_id], env=env, **updated_device_params
-    )
-    # MetalEnv has no query for the PCIe device behind a remote chip, so a remote chip resets every PCIe device.
-    # Assumes UMD numbers PCIe-attached chips 0..num_pcie - 1.
-    num_pcie = env.get_num_pcie_devices()
-    pci_ids = [device_id] if device_id < num_pcie else list(range(num_pcie))
-    return device, pci_ids
 
 
 @pytest.fixture(scope="module")

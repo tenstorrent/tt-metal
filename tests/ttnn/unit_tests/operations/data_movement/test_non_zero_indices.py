@@ -459,7 +459,7 @@ def test_nonzero_l1_check_counts_every_buffer(device, expect_error):
     total past what is free. The op must reject the input itself rather than fail later when the
     buffers are allocated.
     """
-    l1_unreserved = ttnn.get_max_worker_l1_unreserved_size()
+    l1_unreserved = ttnn.get_max_worker_l1_unreserved_size(device)
     volume = int(l1_unreserved * 0.9) // 16
     torch_input = torch.ones([1, 1, 1, volume], dtype=torch.bfloat16)
     ttnn_input = ttnn.from_torch(torch_input, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
@@ -482,7 +482,7 @@ def test_nonzero_l1_output_near_limit_is_accepted(device):
     bytes per element) plus the L1 indices output (16 bytes per element) fit, but would not fit if
     the output were subtracted a second time (16 + 16 + 18 = 50 bytes per element).
     """
-    l1_unreserved = ttnn.get_max_worker_l1_unreserved_size()
+    l1_unreserved = ttnn.get_max_worker_l1_unreserved_size(device)
     volume = (l1_unreserved // 40) // 32 * 32
     torch_input = torch.ones([1, 1, 1, volume], dtype=torch.bfloat16)
     ttnn_input = ttnn.from_torch(torch_input, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)

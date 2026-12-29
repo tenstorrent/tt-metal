@@ -116,8 +116,12 @@ LLK_ASSERT_KERNEL_CONFIG_SIZE = 100 * 1024
 def llk_assert_device_params():
     if not is_llk_assert_enabled():
         return {}
-    # These size the device that is about to open, so there is no device to ask yet.
-    return {"worker_l1_size": ttnn.device.get_max_worker_l1_unreserved_size() - LLK_ASSERT_KERNEL_CONFIG_SIZE}
+    # These size the device that is about to open, so there is no device to ask yet. Query the shared MetalEnv
+    # directly so collection does not initialize the process-default context and claim the physical chips.
+    from tt_py_test_utils_common.metal_env_provider import shared_provider
+
+    max_l1 = shared_provider().current().get_device_properties().max_worker_node_local_mem_unreserved_size
+    return {"worker_l1_size": max_l1 - LLK_ASSERT_KERNEL_CONFIG_SIZE}
 
 
 # UINT32 only wraps-tested at exponents 0 and 1, where results stay below 2^31 and round-trip through torch.int32;

@@ -6,7 +6,7 @@ import pytest
 import torch
 
 import ttnn
-from conftest import get_num_pcie_devices
+from tt_py_test_utils_common.metal_env_provider import get_num_pcie_devices
 from ttnn.device import is_blackhole, is_wormhole_b0
 
 NUM_REPEATS = 5
