@@ -148,11 +148,11 @@ ALWI void sub_init(LLKOperand<AFormat, AShape> a, LLKOperand<BFormat, BShape> b,
  * |------------|-------------|--------------------------------|------------|-------------|----------|
  * | Function   | a           | Operand A (drives geometry)    | LLKOperand | N/A         | True     |
  * | Function   | b           | Operand B (Blackhole: its format only)    | LLKOperand | N/A         | True     |
- * | Function   | acc_to_dest | Ignored for mul on Blackhole (ELWMUL never accumulates); Quasar accumulates | bool | N/A | False |
+ * | Function   | acc_to_dest | Quasar: true adds A * B onto what the section already put in that DST tile, false overwrites it. Blackhole: not used, the multiply always adds onto DST. Default true, as legacy mul_init | bool | N/A | False |
  */
 // clang-format on
 template <DataFormat AFormat, TensorShape AShape, DataFormat BFormat, TensorShape BShape>
-ALWI void mul_init(LLKOperand<AFormat, AShape> a, LLKOperand<BFormat, BShape> b, bool acc_to_dest = false) {
+ALWI void mul_init(LLKOperand<AFormat, AShape> a, LLKOperand<BFormat, BShape> b, bool acc_to_dest = true) {
     detail::binary_init<EltwiseBinaryType::ELWMUL>(a, b, acc_to_dest);
 }
 

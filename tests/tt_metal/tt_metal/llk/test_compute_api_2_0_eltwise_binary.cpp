@@ -27,7 +27,7 @@ using namespace compute_api_2_0;
 
 struct BinaryCase {
     std::uint32_t s;   // sync case S1..S8
-    std::uint32_t op;  // 0 add, 1 sub, 2 mul, 3 / 4 add with Dest reuse as SrcA / SrcB (Blackhole)
+    std::uint32_t op;  // 0 add, 1 sub, 2 mul, 3 / 4 add with Dest reuse as SrcA / SrcB (Blackhole), 5 mul twice
     bool full_sync;
     bool fp32;
     tt::DataFormat fmt = tt::DataFormat::Float16_b;  // A and B L1 format
@@ -36,8 +36,8 @@ struct BinaryCase {
     bool reconfig = false;                           // Blackhole: reconfig both Src formats after the init
 };
 
-constexpr const char* OP_NAMES[] = {"add", "sub", "mul", "add_reuse_dest", "add_reuse_dest_srcb"};
-constexpr std::uint32_t KERNEL_OPS[] = {0, 1, 2, 9, 10};  // op in eltwise_binary_compute_api_2_0.cpp
+constexpr const char* OP_NAMES[] = {"add", "sub", "mul", "add_reuse_dest", "add_reuse_dest_srcb", "mul_twice"};
+constexpr std::uint32_t KERNEL_OPS[] = {0, 1, 2, 9, 10, 14};  // op in eltwise_binary_compute_api_2_0.cpp
 
 std::string binary_case_name(const ::testing::TestParamInfo<BinaryCase>& info) {
     const BinaryCase& c = info.param;
@@ -74,6 +74,9 @@ std::vector<BinaryCase> binary_cases() {
     for (std::uint32_t op = 0; op < 3; ++op) {
         cases.push_back({.s = 2, .op = op, .full_sync = false, .fp32 = false, .tile = true});
     }
+    // Two mul_tiles into one Dest tile in one section after a default mul_init: the products add up, as with the
+    // legacy default.
+    cases.push_back({1, 5, false, false});
     return cases;
 }
 
@@ -101,6 +104,7 @@ float binary_ref(std::uint32_t op, float a, float b) {
     switch (op) {
         case 1: return a - b;
         case 2: return a * b;
+        case 5: return 2 * a * b;
         default: return a + b;  // add, add with Dest reuse
     }
 }
