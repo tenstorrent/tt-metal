@@ -403,7 +403,9 @@ inline void _llk_unpack_AB_(
 
     // Contexts in use. The load takes several cycles to return, so issue it before work that does not depend on it. Only
     // this thread acquires contexts, so by the time the count is used it can only be too high.
-    const std::uint32_t contexts_in_use = sync::semaphore::read<hal_lib::UNPACK_SYNC_SEM>();
+    // Do not add another semaphore read before the wait below uses this value: a TRISC that starts a second semaphore
+    // load while one is pending can hang.
+    std::uint32_t contexts_in_use = sync::semaphore::read<hal_lib::UNPACK_SYNC_SEM>();
 
     // Reset Z and W of both unpackers, channels 0 and 1
     hal::counters::adc::set<hal::counters::adc::AddrCounter {.channel0 = {.z = 0, .w = 0}, .channel1 = {.z = 0, .w = 0}}
@@ -441,9 +443,9 @@ inline void _llk_unpack_AB_(
 
     const hal::cfg::StateBank bank = hal::cfg::state_bank();
     // Wait for free context
-    if (contexts_in_use >= 2)
+    while (contexts_in_use >= 2)
     {
-        hal_lib::wait_for_next_context(2);
+        contexts_in_use = sync::semaphore::read<hal_lib::UNPACK_SYNC_SEM>();
     }
 
     // Validate and configure addresses

@@ -583,8 +583,11 @@ inline void eltwise_binary_run_with_dest_reuse(
         // Note this keys off is_fp32_dest_acc_en, not clear_fp32: with clear_fp32_dst_acc false (the
         // LLK-level default) clear_fp32 is 0 even in FP32 mode, so it says nothing about DEST geometry.
         constexpr bool bank_is_16bit        = !is_fp32_dest_acc_en;
-        const std::uint32_t dest_row_offset = (local_tile * DEST_ROWS_PER_TILE) + ((face_offset + n) * DEST_ROWS_PER_FACE);
-        const bool crosses_bank             = bank_is_16bit && (dest_row_offset + face_index >= DEST_ROWS_PER_BANK);
+        // face_index is 4*local_tile + face, so the row offset is DEST_ROWS_PER_FACE * face_index and the sum is
+        // (DEST_ROWS_PER_FACE + 1) * face_index. Comparing the index keeps that product out of the loop.
+        constexpr std::uint32_t FIRST_CROSSING_FACE = (DEST_ROWS_PER_BANK + DEST_ROWS_PER_FACE) / (DEST_ROWS_PER_FACE + 1);
+        static_assert(FIRST_CROSSING_FACE == 31, "only the last face of a 16-bit bank crosses it");
+        const bool crosses_bank = bank_is_16bit && face_index >= FIRST_CROSSING_FACE;
 
         if (crosses_bank)
         {
