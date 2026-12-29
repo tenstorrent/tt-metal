@@ -2233,29 +2233,37 @@ def _serve_request(
         _write_model_descriptor(service_id, ack_shm_name)
 
     weight_control_handle = None
-    if os.environ.get("PREFILL_WEIGHT_CONTROL_PORT", "").strip() and ADAPTER.name == "llama_3p1_8b":
-        from ttml.trainers.grpo_trainer.remote_rollout.llama_pd_disagg import (
-            maybe_start_prefill_weight_control_from_env,
-        )
+    weight_control_hook = os.environ.get("PREFILL_WEIGHT_CONTROL_HOOK", "").strip()
+    if os.environ.get("PREFILL_WEIGHT_CONTROL_PORT", "").strip() and weight_control_hook:
+        import importlib
 
-        weight_control_handle = maybe_start_prefill_weight_control_from_env(runtime, kv_caches, mesh_device)
+        module_name, _, qualname = weight_control_hook.partition(":")
+        if not module_name or not qualname:
+            raise RuntimeError(
+                f"PREFILL_WEIGHT_CONTROL_HOOK must be 'module:function', got {weight_control_hook!r}"
+            )
+        hook = importlib.import_module(module_name)
+        for part in qualname.split("."):
+            hook = getattr(hook, part)
+        weight_control_handle = hook(runtime, kv_caches, mesh_device)
 
     logger.info(f"[pp rank {rank}] setup complete, entering request loop")
 
-    hang_detector = arm_hang_detector(
-        mesh_device,
-        rank,
-        h2d=h2d_service,
-        d2d_in=inbound.activation,
-        d2d_out=outbound.activation,
-        d2h=d2h_service,
-        acks_per_chunk=ack_layout.rank_record_count,
-        # What _capture_trace will do before the first real chunk.
-        sends_warmup=traced and hasattr(runtime, "send_warmup_inputs"),
-        warmup_acks=getattr(runtime, "warmup_ack_count", lambda: 0)(),
-        layers=f"{first_layer_idx}-{first_layer_idx + num_my_layers - 1}",
-    )
+    hang_detector = None
     try:
+        hang_detector = arm_hang_detector(
+            mesh_device,
+            rank,
+            h2d=h2d_service,
+            d2d_in=inbound.activation,
+            d2d_out=outbound.activation,
+            d2h=d2h_service,
+            acks_per_chunk=ack_layout.rank_record_count,
+            # What _capture_trace will do before the first real chunk.
+            sends_warmup=traced and hasattr(runtime, "send_warmup_inputs"),
+            warmup_acks=getattr(runtime, "warmup_ack_count", lambda: 0)(),
+            layers=f"{first_layer_idx}-{first_layer_idx + num_my_layers - 1}",
+        )
         extents = run_request_loop(
             runtime,
             kv_caches,

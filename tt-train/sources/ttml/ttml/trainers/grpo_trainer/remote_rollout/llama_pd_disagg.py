@@ -147,10 +147,14 @@ def build_llama31_prefill_runner_env(
         "PREFILL_MAX_SEQ_LEN": str(spec.max_seq_len),
         "PREFILL_NUM_USERS": str(spec.n_slots if num_users is None else int(num_users)),
         "PREFILL_LAYER_ACK_D2H": "1" if spec.prefill_layer_ack_d2h else "0",
-        "LLAMA31_8B_CHECKPOINT_PATH": str(checkpoint_path),
-        "TT_MIGRATION_EXPORT_TO_FILE": "1",
-        "TT_MIGRATION_TABLE_PATH": str(kv_table_path),
-        "TT_MIGRATION_DEVICE_MAP_PATH": str(device_map_path),
+        "PREFILL_HF_MODEL": str(checkpoint_path),
+        "PREFILL_ENABLE_MIGRATION": "1",
+        "PREFILL_MIGRATION_EXPORT_TO_FILE": "1",
+        "PREFILL_MIGRATION_TABLE_PATH": str(kv_table_path),
+        "PREFILL_MIGRATION_DEVICE_MAP_PATH": str(device_map_path),
+        "PREFILL_WEIGHT_CONTROL_HOOK": (
+            "ttml.trainers.grpo_trainer.remote_rollout.llama_pd_disagg:maybe_start_prefill_weight_control_from_env"
+        ),
         "TT_METAL_SOCKET_DESCRIPTOR_DIR": str(socket_dir),
     }
     if model_descriptor_path is not None:
@@ -489,7 +493,14 @@ class LlamaPrefillWeightControlRuntime:
         self._cond = threading.Condition()
         self._pause_requested: bool = False
         self._paused: bool = False
+        self._closed: bool = False
         self._active_chunks: int = 0
+
+    def close(self) -> None:
+        """Mark runtime closed and wake any threads waiting in :meth:`chunk_execution_guard`."""
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
 
     @contextlib.contextmanager
     def chunk_execution_guard(self) -> Iterator[None]:
@@ -499,8 +510,10 @@ class LlamaPrefillWeightControlRuntime:
         and notifies :meth:`pause_generation` once the last in-flight chunk exits.
         """
         with self._cond:
-            while self._pause_requested or self._paused:
+            while (self._pause_requested or self._paused) and not self._closed:
                 self._cond.wait()
+            if self._closed:
+                raise RuntimeError("LlamaPrefillWeightControlRuntime has been closed")
             self._active_chunks += 1
         try:
             yield
@@ -559,6 +572,7 @@ class LlamaPrefillWeightControlRuntime:
             if not getattr(self.receiver, "direct_dram", False):
                 landed_per_submesh = self.receiver.slot_weight_dicts(int(slot))
                 landed = landed_per_submesh[0]
+                converted_bufs = []
                 for key in self.receiver.summary.keys:
                     src_t = landed[key]
                     dst_t = self.live_weights[key]
@@ -566,12 +580,12 @@ class LlamaPrefillWeightControlRuntime:
                         ttnn.copy(src_t, dst_t)
                     else:
                         converted = ttnn.to_layout(src_t, dst_t.layout, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-                        try:
-                            ttnn.copy(converted, dst_t)
-                        finally:
-                            ttnn.deallocate(converted)
+                        ttnn.copy(converted, dst_t)
+                        converted_bufs.append(converted)
                 for sm in self.receiver.submeshes:
                     ttnn.synchronize_device(sm)
+                for converted in converted_bufs:
+                    ttnn.deallocate(converted)
             self.receiver.active_slot = int(slot)
             self.active_version = int(weight_version)
             return {
@@ -692,6 +706,7 @@ class PrefillWeightControlHandle:
     url: str
 
     def close(self) -> None:
+        self.runtime.close()
         try:
             self.server.shutdown()
             self.server.server_close()
@@ -715,7 +730,7 @@ def maybe_start_prefill_weight_control_from_env(
         (default ``/tmp/prefill_weights.pb``).
       * ``PREFILL_WEIGHT_MANIFEST_PATH``: Optional JSON manifest output path for trainer sender parity.
       * ``PREFILL_WEIGHT_HOST_NAME``: KVM host name registered in the weight table (default ``prefill-0``).
-      * ``PREFILL_WEIGHT_MESH_ID``: Optional mesh ID override (default ``1``; set empty to disable).
+      * ``PREFILL_WEIGHT_MESH_ID``: Optional mesh ID override (default ``0``; set empty to disable).
       * ``PREFILL_WEIGHT_NUM_SLOTS``: Number of DRAM staging slots (default ``1``).
     """
     port_raw = os.environ.get("PREFILL_WEIGHT_CONTROL_PORT", "").strip()
@@ -726,7 +741,7 @@ def maybe_start_prefill_weight_control_from_env(
     pb_path = os.environ.get("PREFILL_WEIGHT_TABLE_PATH", "/tmp/prefill_weights.pb").strip()
     manifest_path = os.environ.get("PREFILL_WEIGHT_MANIFEST_PATH", "").strip() or None
     host_name = os.environ.get("PREFILL_WEIGHT_HOST_NAME", "prefill-0").strip() or "prefill-0"
-    mesh_id_raw = os.environ.get("PREFILL_WEIGHT_MESH_ID", "1").strip()
+    mesh_id_raw = os.environ.get("PREFILL_WEIGHT_MESH_ID", "0").strip()
     mesh_id_override: Optional[int] = int(mesh_id_raw) if mesh_id_raw else None
     num_slots = int(os.environ.get("PREFILL_WEIGHT_NUM_SLOTS", "1").strip() or "1")
 

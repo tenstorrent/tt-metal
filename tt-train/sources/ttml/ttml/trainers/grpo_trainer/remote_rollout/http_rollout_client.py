@@ -327,9 +327,14 @@ class HttpRolloutClient:
         t0 = time.perf_counter()
         episodes_paused = False
         generation_paused = False
+        live_dram_write_started = False
         commit_attempted = False
         pre_commit_result: Any = None
+        landing_slot = 0
         wire_version = version
+        pause_s = 0.0
+        commit_s = 0.0
+        flush_s = 0.0
         try:
             if self.agent_orchestrator_url is not None:
                 http_json(
@@ -378,6 +383,8 @@ class HttpRolloutClient:
             wire_version = version + pending_offset
 
             if pre_commit_fn is not None:
+                if bool(getattr(self.weight_sender, "requires_pause_before_migrate", False)):
+                    live_dram_write_started = True
                 pre_commit_result = pre_commit_fn(landing_slot, pd_targets)
 
             t0 = time.perf_counter()
@@ -410,7 +417,7 @@ class HttpRolloutClient:
                 raise RuntimeError(f"/flush_cache reported failure: {flush_resp!r}")
             flush_s = time.perf_counter() - t0
         except BaseException:
-            if not commit_attempted:
+            if not commit_attempted and not live_dram_write_started:
                 recovery_timeout = min(_RECOVERY_RESUME_TIMEOUT_S, self._request_timeout_s)
                 if generation_paused:
                     try:
@@ -438,29 +445,37 @@ class HttpRolloutClient:
                         )
             else:
                 logger.error(
-                    "Weight version %d (wire=%d) commit was attempted before failure; "
-                    "leaving rollout worker paused to avoid serving new or partially committed weights "
-                    "against a stale KV cache.",
+                    "Weight version %d (wire=%d) failed after live DRAM write or commit started; "
+                    "leaving rollout worker paused to avoid serving torn weights or stale KV cache.",
                     version,
                     wire_version,
                 )
             raise
 
+        resume_errors: List[BaseException] = []
         t0 = time.perf_counter()
-        http_json(
-            f"{self.control_url}/resume_generation",
-            {},
-            method="POST",
-            timeout_s=self._request_timeout_s,
-        )
-        if self.agent_orchestrator_url is not None:
+        try:
             http_json(
-                f"{self.agent_orchestrator_url}/resume_episodes",
+                f"{self.control_url}/resume_generation",
                 {},
                 method="POST",
                 timeout_s=self._request_timeout_s,
             )
+        except BaseException as exc:
+            resume_errors.append(exc)
+        if episodes_paused and self.agent_orchestrator_url is not None:
+            try:
+                http_json(
+                    f"{self.agent_orchestrator_url}/resume_episodes",
+                    {},
+                    method="POST",
+                    timeout_s=self._request_timeout_s,
+                )
+            except BaseException as exc:
+                resume_errors.append(exc)
         resume_s = time.perf_counter() - t0
+        if resume_errors:
+            raise resume_errors[0]
         return landing_slot, wire_version, pause_s, commit_s, flush_s, resume_s, pre_commit_result
 
     def send_weights(self, hf_dict: Mapping[str, Any], *, version: int) -> HttpSyncStats:

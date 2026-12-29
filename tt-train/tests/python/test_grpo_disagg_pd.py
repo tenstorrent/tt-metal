@@ -372,6 +372,7 @@ def test_multi_pool_sender_deduplicates_shared_targets():
     assert prefill.closed and decode.closed
 
 
+@pytest.mark.requires_device
 def test_async_http_pd_mode_fails_fast_when_landing_slot_errors(tmp_path, expect_error):
     device = _device()
     model = _make_tiny_llama()
@@ -494,6 +495,7 @@ def test_async_http_pd_mode_fails_fast_when_landing_slot_errors(tmp_path, expect
             th.join(timeout=5.0)
 
 
+@pytest.mark.requires_device
 def test_async_http_with_disaggregated_pd_coordinator_and_dynamo_frontend_on_device(tmp_path):
     device = _device()
     model = _make_tiny_llama()
@@ -710,7 +712,11 @@ def test_llama31_pd_cluster_spec_matches_tt_metal_prefill_kv_contract(expect_err
     assert prefill_env["PREFILL_MODEL"] == "llama_3p1_8b"
     assert prefill_env["PREFILL_H2D_SERVICE_ID"] == "llama31_prefill"
     assert prefill_env["PREFILL_LAYER_ACK_D2H"] == "0"
-    assert prefill_env["TT_MIGRATION_EXPORT_TO_FILE"] == "1"
+    assert prefill_env["PREFILL_HF_MODEL"] == "/mnt/models/Llama-3.1-8B-Instruct"
+    assert prefill_env["PREFILL_ENABLE_MIGRATION"] == "1"
+    assert prefill_env["PREFILL_MIGRATION_EXPORT_TO_FILE"] == "1"
+    assert prefill_env["PREFILL_MIGRATION_TABLE_PATH"] == "/tmp/prefill_kv.pb"
+    assert "maybe_start_prefill_weight_control_from_env" in prefill_env["PREFILL_WEIGHT_CONTROL_HOOK"]
 
     decode_cmd = llama_pd_disagg.build_llama31_blaze_decode_cmd(
         spec,
@@ -805,6 +811,7 @@ def test_pack_hf_weights_for_llama_prefill_matches_tt_metal_qkv_packer():
     assert torch.equal(packed["layers.0.mlp.down_weight"], down_w.transpose(-2, -1))
 
 
+@pytest.mark.requires_device
 def test_llama_prefill_weight_control_runtime_and_pd_coordinator_on_device(tmp_path):
     device = _device()
 
@@ -1014,6 +1021,136 @@ def test_llama_prefill_weight_control_runtime_and_pd_coordinator_on_device(tmp_p
         for t in list(live_weights.values()) + list(new_weights.values()):
             ttnn.deallocate(t)
         for srv, th in ((prefill_srv, prefill_th), (decode_srv, decode_th), (tr_srv, tr_th)):
+            srv.shutdown()
+            srv.server_close()
+            th.join(timeout=5.0)
+
+
+def test_direct_dram_migrate_failure_leaves_worker_paused_and_pd_coord_safety(expect_error):
+    # 1. requires_pause_before_migrate=True failing during migrate must NOT resume serving torn weights.
+    events: List[str] = []
+
+    class _CtrlHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length", "0") or "0")
+            if n:
+                self.rfile.read(n)
+            events.append(self.path)
+            raw = json.dumps({"status": "ok", "landing_slot": 0, "weight_version": 0}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    ctrl_srv, ctrl_th, ctrl_url = _serve_http(_CtrlHandler)
+
+    class _FailingDirectSender:
+        requires_pause_before_migrate = True
+
+        def send_weights(self, *args, **kwargs):
+            raise RuntimeError("partial live DRAM write failed")
+
+        def close(self):
+            pass
+
+    client = http_rollout_client.HttpRolloutClient(
+        worker_url=ctrl_url,
+        weight_sender=_FailingDirectSender(),
+        num_generations=1,
+        max_completion_length=4,
+    )
+    try:
+        with expect_error(RuntimeError, "partial live DRAM write failed"):
+            client.send_weights({}, version=1)
+        assert events == ["/pause_generation"]
+    finally:
+        ctrl_srv.shutdown()
+        ctrl_srv.server_close()
+        ctrl_th.join(timeout=5.0)
+
+    # 2. PDWeightCoordinator rejects duplicate worker_ids.
+    with expect_error(ValueError, "Duplicate PD member"):
+        pd_weight_coordinator.PDWeightCoordinator(
+            [
+                pd_weight_coordinator.PDPoolMember("dup", "prefill", "http://127.0.0.1:1", "k1"),
+                pd_weight_coordinator.PDPoolMember("dup", "decode", "http://127.0.0.1:2", "k2"),
+            ]
+        )
+
+    # 3. PDWeightCoordinator rolls back prefill pause if decode pause fails, and returns 503 on /health when dirty.
+    prefill_events: List[str] = []
+
+    class _PrefillOk(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_GET(self):
+            raw = json.dumps({"status": "ok"}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length", "0") or "0")
+            if n:
+                self.rfile.read(n)
+            prefill_events.append(self.path)
+            raw = json.dumps({"status": "ok", "landing_slot": 0, "weight_version": 0}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    class _DecodeFailPause(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_GET(self):
+            raw = json.dumps({"status": "ok"}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length", "0") or "0")
+            if n:
+                self.rfile.read(n)
+            raw = b"decode pause failed"
+            self.send_response(500)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    p_srv, p_th, p_url = _serve_http(_PrefillOk)
+    d_srv, d_th, d_url = _serve_http(_DecodeFailPause)
+    coord_srv, coord = pd_weight_coordinator.start_pd_coordinator_server(
+        [
+            pd_weight_coordinator.PDPoolMember("p0", "prefill", p_url, "k-p0"),
+            pd_weight_coordinator.PDPoolMember("d0", "decode", d_url, "k-d0"),
+        ],
+        host="127.0.0.1",
+        port=0,
+    )
+    c_th = threading.Thread(target=coord_srv.serve_forever, daemon=True)
+    c_th.start()
+    c_url = f"http://127.0.0.1:{coord_srv.server_address[1]}"
+    try:
+        with expect_error(RuntimeError, "fanout failed on /pause_generation"):
+            coord.pause_generation()
+        assert prefill_events == ["/pause_generation", "/resume_generation"]
+
+        with expect_error(RuntimeError, "commit_weights failed"):
+            coord.commit_weights(1)
+        with expect_error(RuntimeError, "HTTP 503"):
+            http_client.http_json(f"{c_url}/health", method="GET")
+    finally:
+        coord.close()
+        for srv, th in ((coord_srv, c_th), (p_srv, p_th), (d_srv, d_th)):
             srv.shutdown()
             srv.server_close()
             th.join(timeout=5.0)

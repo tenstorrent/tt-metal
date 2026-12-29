@@ -1609,6 +1609,11 @@ class GRPOTrainer:
                 if sender_factory is not None:
                     sender = sender_factory(self.model, mesh_device)
                 else:
+                    if getattr(self._device_config, "enable_fsdp", False):
+                        raise ValueError(
+                            f"GRPOTrainer: rollout_backend={cfg.rollout_backend!r} with the default "
+                            "DisaggregatedWeightSender does not support FSDP; supply a custom weight_sender_factory."
+                        )
                     os.makedirs(os.path.dirname(os.path.abspath(hc.weight_table_path)), exist_ok=True)
                     template_weights = weights_ref_hf_dict(self.model)
                     try:

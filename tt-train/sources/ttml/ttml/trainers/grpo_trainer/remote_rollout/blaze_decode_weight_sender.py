@@ -385,19 +385,16 @@ class LlamaBlazeDecodeWeightSender:
         prepared_cache.clear()
         # Reshape to [num_chips * num_banks, arena_words] and shard dim=0 across all chips in row-major order!
         flat_host = torch.from_numpy(host_arena.reshape(self._num_chips * self._num_banks, self._arena_words))
-        tmp = ttnn.from_torch(
+        # from_torch + ttnn.copy on Tile([1, 32]) only writes 32x32 tiles and corrupts the arena.
+        host_t = ttnn.from_torch(
             flat_host,
             dtype=ttnn.uint32,
             layout=ttnn.TILE_LAYOUT,
-            device=self.mesh_device,
-            memory_config=self.send_arena.memory_config(),
+            device=None,
             tile=ttnn.Tile([1, 32]),
             mesh_mapper=ttnn.ShardTensorToMesh(self.mesh_device, dim=0),
         )
-        try:
-            ttnn.copy(tmp, self.send_arena)
-        finally:
-            ttnn.deallocate(tmp)
+        ttnn.copy_host_to_device_tensor(host_t, self.send_arena)
         ttnn.synchronize_device(self.mesh_device)
         return time.perf_counter() - t0
 

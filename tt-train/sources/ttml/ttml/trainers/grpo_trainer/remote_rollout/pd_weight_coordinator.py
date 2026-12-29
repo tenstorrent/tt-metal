@@ -188,6 +188,11 @@ class PDWeightCoordinator:
     ) -> None:
         if not members:
             raise ValueError("PDWeightCoordinator requires at least one PDPoolMember")
+        seen_ids = set()
+        for m in members:
+            if m.worker_id in seen_ids:
+                raise ValueError(f"Duplicate PD member worker_id={m.worker_id!r}")
+            seen_ids.add(m.worker_id)
         if prefill_kv_contract is not None and decode_kv_contract is not None:
             validate_kv_migration_contract(prefill_kv_contract, decode_kv_contract)
         self.members: List[PDPoolMember] = list(members)
@@ -242,15 +247,20 @@ class PDWeightCoordinator:
         per_member = self._fanout("/health", method="GET")
         prefill_count = sum(1 for m in self.members if m.role == "prefill")
         decode_count = sum(1 for m in self.members if m.role == "decode")
+        with self._lock:
+            paused = self._paused
+            active_version = self._active_version
+            dirty_reason = self._dirty_commit_reason
         resp: Dict[str, Any] = {
-            "status": "ok",
+            "status": "dirty" if dirty_reason is not None else "ok",
             "mode": "disaggregated_pd",
             "prefill_workers": prefill_count,
             "decode_workers": decode_count,
             "prefill_backends": sorted({m.backend for m in self.members if m.role == "prefill"}),
             "decode_backends": sorted({m.backend for m in self.members if m.role == "decode"}),
-            "paused": self._paused,
-            "active_version": self._active_version,
+            "paused": paused,
+            "active_version": active_version,
+            "dirty_commit_reason": dirty_reason,
             "members": {
                 m.worker_id: {
                     "role": m.role,
@@ -272,25 +282,26 @@ class PDWeightCoordinator:
         targets = []
         slots = set()
         versions = set()
-        for m in self.members:
-            info = per_member[m.worker_id]
-            slot = int(info["landing_slot"])
-            self._member_landing_slots[m.worker_id] = slot
-            slots.add(slot)
-            if "active_version" in info:
-                versions.add(int(info["active_version"]))
-            targets.append(
-                {
-                    "worker_id": m.worker_id,
-                    "role": m.role,
-                    "backend": m.backend,
-                    "receiver_id": m.kvm_id,
-                    "kvm_id": m.kvm_id,
-                    "landing_slot": slot,
-                }
-            )
-        common_slot = next(iter(slots)) if len(slots) == 1 else targets[0]["landing_slot"]
-        active_ver = next(iter(versions)) if len(versions) == 1 else self._active_version
+        with self._lock:
+            for m in self.members:
+                info = per_member[m.worker_id]
+                slot = int(info["landing_slot"])
+                self._member_landing_slots[m.worker_id] = slot
+                slots.add(slot)
+                if "active_version" in info:
+                    versions.add(int(info["active_version"]))
+                targets.append(
+                    {
+                        "worker_id": m.worker_id,
+                        "role": m.role,
+                        "backend": m.backend,
+                        "receiver_id": m.kvm_id,
+                        "kvm_id": m.kvm_id,
+                        "landing_slot": slot,
+                    }
+                )
+            common_slot = next(iter(slots)) if len(slots) == 1 else targets[0]["landing_slot"]
+            active_ver = next(iter(versions)) if len(versions) == 1 else self._active_version
         return {
             "status": "ok",
             "landing_slot": common_slot,
@@ -302,13 +313,25 @@ class PDWeightCoordinator:
         with self._lock:
             t0 = time.perf_counter()
             prefill_res = self._fanout("/pause_generation", {}, method="POST", roles=("prefill",))
-            decode_res = self._fanout("/pause_generation", {}, method="POST", roles=("decode",))
+            try:
+                decode_res = self._fanout("/pause_generation", {}, method="POST", roles=("decode",))
+            except BaseException:
+                if prefill_res:
+                    try:
+                        self._fanout("/resume_generation", {}, method="POST", roles=("prefill",))
+                    except BaseException:  # noqa: BLE001
+                        pass
+                raise
             merged = {**prefill_res, **decode_res}
             targets = []
+            versions = set()
             for m in self.members:
                 info = merged[m.worker_id]
                 slot = int(info["landing_slot"])
                 self._member_landing_slots[m.worker_id] = slot
+                ver = info.get("weight_version", info.get("active_version"))
+                if ver is not None and not isinstance(ver, bool):
+                    versions.add(int(ver))
                 targets.append(
                     {
                         "worker_id": m.worker_id,
@@ -320,19 +343,30 @@ class PDWeightCoordinator:
                     }
                 )
             self._paused = True
-            return {
+            resp: Dict[str, Any] = {
                 "status": "ok",
                 "landing_slot": targets[0]["landing_slot"],
                 "targets": targets,
                 "pause_barrier_s": time.perf_counter() - t0,
             }
+            if len(versions) == 1:
+                ver_val = next(iter(versions))
+                resp["weight_version"] = ver_val
+                resp["active_version"] = ver_val
+            elif self._active_version >= 0:
+                resp["weight_version"] = self._active_version
+                resp["active_version"] = self._active_version
+            return resp
 
     def commit_weights(self, version: int, *, slot: Optional[int] = None) -> Dict[str, Any]:
         with self._lock:
             t0 = time.perf_counter()
             futures = {}
             for m in self.members:
-                member_slot = int(self._member_landing_slots.get(m.worker_id, 0 if slot is None else slot))
+                if slot is not None:
+                    member_slot = int(slot)
+                else:
+                    member_slot = int(self._member_landing_slots.get(m.worker_id, 0))
                 payload = {"slot": member_slot, "weight_version": int(version), "version": int(version)}
                 futures[
                     self._pool.submit(
@@ -435,7 +469,9 @@ def _make_handler(coord: PDWeightCoordinator):
         def do_GET(self) -> None:
             try:
                 if self.path == "/health":
-                    self._send_json(200, coord.health())
+                    info = coord.health()
+                    code = 200 if info.get("status") == "ok" else 503
+                    self._send_json(code, info)
                 elif self.path == "/landing_slot":
                     self._send_json(200, coord.landing_slot())
                 else:
@@ -450,8 +486,8 @@ def _make_handler(coord: PDWeightCoordinator):
                     self._send_json(200, coord.pause_generation())
                 elif self.path == "/commit_weights":
                     ver = body.get("weight_version", body.get("version"))
-                    if ver is None:
-                        self._send_json(400, {"error": "commit_weights requires 'weight_version' or 'version'"})
+                    if ver is None or isinstance(ver, bool) or not isinstance(ver, int):
+                        self._send_json(400, {"error": "commit_weights requires integer 'weight_version' or 'version'"})
                         return
                     slot = body.get("slot")
                     self._send_json(

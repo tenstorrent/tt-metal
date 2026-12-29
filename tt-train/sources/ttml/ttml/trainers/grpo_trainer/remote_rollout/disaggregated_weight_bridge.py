@@ -468,7 +468,10 @@ class MultiPoolDisaggregatedWeightSender:
                 seen_ids.add(id(sender))
                 self._unique_senders.append(sender)
         self._extract_fn = extract_fn
-        self.requires_pause_before_migrate = bool(requires_pause_before_migrate)
+        child_needs_pause = any(
+            bool(getattr(sender, "requires_pause_before_migrate", False)) for sender in self._unique_senders
+        )
+        self.requires_pause_before_migrate = bool(requires_pause_before_migrate) or child_needs_pause
         self.manifest: List[Dict[str, Any]] = []
         self.summary = WeightTableSummary(
             num_tensors=sum(int(s.summary.num_tensors) for s in self._unique_senders),
