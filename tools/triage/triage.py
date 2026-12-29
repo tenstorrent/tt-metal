@@ -1015,6 +1015,30 @@ def _patch_risc_debug() -> None:
     BabyRiscDebugHardware.halt = patched_halt  # type: ignore[method-assign]
 
 
+# Blackhole TRISC clock gaters: bits 10-12 of RISCV_DEBUG_REG_CG_CTRL_EN, which the chip's firmware sets along with
+# every other gater (0xFFFFFFFF). tt-metal's firmware parks idle TRISC1 and TRISC2 on their PC buffers, so these
+# gaters stop their clocks, and the debug interface never completes a request to a core whose clock is stopped
+# (tt-isa-documentation Blackhole DebugInterface.md, "Clock gating").
+_CG_CTRL_EN_ALL_GATERS = 0xFFFFFFFF
+_CG_CTRL_EN_TRISC_GATERS = 0b111 << 10
+
+
+def _ungate_trisc_clocks(context: Context) -> None:
+    """
+    Turns the TRISC clock gaters off on every Blackhole Tensix tile, so the debug interface reaches parked TRISCs for
+    the rest of triage. A plain write of the firmware's value without those bits, not a read-modify-write. The gaters
+    stay off until the chip is reset, which costs only power on a device being triaged.
+    """
+    for device in context.devices.values():
+        if not device.is_blackhole():
+            continue
+        for location in device.get_block_locations("functional_workers"):
+            register_store = device.get_block(location).get_register_store()
+            address = register_store.get_register_noc_address("RISCV_DEBUG_REG_CG_CTRL_EN")
+            assert address is not None, "RISCV_DEBUG_REG_CG_CTRL_EN has no NOC address"
+            location.noc_write32(address, _CG_CTRL_EN_ALL_GATERS & ~_CG_CTRL_EN_TRISC_GATERS)
+
+
 def _init_ttexalens(args: ScriptArguments) -> Context:
     """Initialize the ttexalens context."""
     if args["--remote-exalens"]:
@@ -1026,6 +1050,7 @@ def _init_ttexalens(args: ScriptArguments) -> Context:
             context = init_ttexalens()
 
     _patch_risc_debug()
+    _ungate_trisc_clocks(context)
     return context
 
 

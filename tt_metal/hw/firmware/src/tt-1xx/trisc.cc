@@ -119,7 +119,7 @@ inline __attribute__((always_inline)) void park_on_pc_buf() {
 inline __attribute__((always_inline)) void invalidate_own_icache() {
     volatile tt_reg_ptr uint32_t* const ic_invalidate =
         reinterpret_cast<volatile tt_reg_ptr uint32_t*>(TENSIX_CFG_BASE) + RISCV_IC_INVALIDATE_InvalidateAll_ADDR32;
-    *ic_invalidate = 1u << (COMPILE_FOR_TRISC + 1);  // bit 0 is BRISC, bits 1-3 TRISC0-2
+    *ic_invalidate = 1u << (COMPILE_FOR_TRISC + 1);  // RISCV_IC_TRISC{0,1,2}_MASK in brisc.cc
     uint32_t landed;
     asm volatile("lw %[landed], 0(%[reg])\n\tand x0, x0, %[landed]"
                  : [landed] "=r"(landed)
@@ -196,8 +196,9 @@ int main(int argc, char* argv[]) {
                     invalidate_own_icache();
                     break;
                 }
-                // Not reached on hardware. Where the park doesn't block (a simulator that doesn't model it), this
-                // loop polls, and the pause (Zihintpause) lets ttsim stop stepping the core.
+                // Rare on hardware (an extra push, e.g. one left queued across a soft reset); every pass where the
+                // park doesn't block (a simulator that doesn't model it), and the pause (Zihintpause) then lets ttsim
+                // stop stepping the core.
                 __builtin_riscv_pause();
             }
         }
