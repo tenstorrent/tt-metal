@@ -77,8 +77,9 @@ from models.demos.deepseek_v3_d_p.tests.kimi_k3.synthetic import (
     window,
 )
 from models.demos.deepseek_v3_d_p.tests.kimi_k3.test_k3_prefill_multiuser import _PlainK3Runtime, _read_d2h_records
-from models.demos.deepseek_v3_d_p.tests.prefill_cases.execution import chunk_tokens, full_moe_loop
+from models.demos.deepseek_v3_d_p.tests.prefill_cases.execution import chunk_tokens, expected_replays, full_moe_loop
 from models.demos.deepseek_v3_d_p.tests.prefill_cases.execution import pcc as _pcc
+from models.demos.deepseek_v3_d_p.tests.prefill_cases.execution import record_replays
 from models.demos.deepseek_v3_d_p.tests.prefill_cases.kimi_k3_1 import packed_forward, packed_four, single_forward
 from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import deallocate_state
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.residual import PlainResidualStream
@@ -523,43 +524,6 @@ def _release_runtimes(pairs):
             caches.kda_states.deallocate()
 
 
-def _count_replays(rt):
-    """Wrap every capture's replay with a counter: {real-chunk count (F for the full capture): replays}."""
-    counts = {}
-
-    def counting(controller, real):
-        replay = controller.replay
-
-        def wrapped(*args, **kwargs):
-            counts[real] = counts.get(real, 0) + 1
-            return replay(*args, **kwargs)
-
-        controller.replay = wrapped
-
-    counting(rt._controller, rt.config.forward_chunks)
-    for real, controller in rt._controllers_by_real_count.items():
-        counting(controller, real)
-    return counts
-
-
-def _expected_replays(forwards):
-    want = {}
-    for chunks in forwards:
-        real = sum(not c.is_empty for c in chunks)
-        want[real] = want.get(real, 0) + 1
-    return want
-
-
-def _assert_skip_captures(rt):
-    """K3.1 declares packed_trace_skips_empty_positions: one capture per real-chunk count 1..F-1 beside the full one,
-    none of which compiled a program (compile() warmed each)."""
-    full = rt.config.forward_chunks
-    assert type(rt.model).packed_trace_skips_empty_positions
-    assert sorted(rt._controllers_by_real_count) == list(range(1, full)), rt._controllers_by_real_count
-    assert sorted(rt.capture_new_programs) == list(range(1, full + 1)), f"captures: {rt.capture_new_programs}"
-    assert all(n == 0 for n in rt.capture_new_programs.values()), f"captures compiled: {rt.capture_new_programs}"
-
-
 def _count_moe_picks(monkeypatch):
     """Wrap the MoE block FFN to read, after every eager packed MoE call, how many (row, expert) picks its planner
     counted: each chip's own experts' slice of the head's per-expert counts, summed over the mesh. A list of (chunks, picks)
@@ -732,8 +696,7 @@ def _traced_matches_eager(
             assert model.traced_media is not None, "compile() allocated no traced media buffers"
         rt.capture_trace(caches)
         if packed:
-            _assert_skip_captures(rt)
-            replays = _count_replays(rt)
+            replays = record_replays(rt)
         programs = mesh_device.num_program_cache_entries()
 
         def forward_input(chunks, user_of):
@@ -776,7 +739,7 @@ def _traced_matches_eager(
                 )
         ttnn.synchronize_device(mesh_device)
         if packed:
-            assert replays == _expected_replays(forwards), f"replays by real-chunk count {replays}"
+            assert replays == expected_replays(forwards)
         assert mesh_device.num_program_cache_entries() == programs, "a traced forward compiled a program"
 
         picks = _count_moe_picks(monkeypatch) if real_moe else []
@@ -1069,13 +1032,10 @@ def test_k31_packed_pipeline_matches_one_rank(
         acks_per_chunk = ranks[0][0]._packed_ack_count()
         if traced:
             ranks[0][0].set_d2h_ack_service(d2h)
+            replays = []
             for rt, caches in ranks:
                 rt.capture_trace(caches)
-                if force_fallback and rt is ranks[1][0]:
-                    assert not rt._controllers_by_real_count
-                else:
-                    _assert_skip_captures(rt)
-            replays = [_count_replays(rt) for rt, _ in ranks]
+                replays.append(record_replays(rt, full_only=force_fallback and rt is ranks[1][0]))
             warm = _read_d2h_records(d2h, ranks[0][0].warmup_ack_count())
             logger.info(f"[pipeline] drained {len(warm)} warm-up D2H records")
             assert set(warm) == {(INVALID_SLOT, 0, 0)}, f"warm-up D2H records name a chunk: {set(warm)}"
@@ -1114,9 +1074,7 @@ def test_k31_packed_pipeline_matches_one_rank(
             assert got == want, f"forward {f}: D2H records {got} != {want}"
 
         if traced:
-            expected = _expected_replays(forwards)
-            receiver = {forward_chunks: len(forwards)} if force_fallback else expected
-            assert replays == [expected, receiver], f"replays by real-chunk count per rank {replays}"
+            assert replays == [expected_replays(forwards), expected_replays(forwards, full_only=force_fallback)]
             assert compiled == [0, 0], f"traced forwards compiled programs, per rank: {compiled}"
             for f, chunks in enumerate(forwards):
                 shifted = [

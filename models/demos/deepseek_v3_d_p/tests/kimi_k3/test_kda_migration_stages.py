@@ -14,6 +14,7 @@ import pytest
 import ttnn
 from models.demos.common.prefill.adapter import get_adapter
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config
+from models.demos.deepseek_v3_d_p.tests.prefill_cases import gathered_stage
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.layer_schedule import KimiK3LayerSchedule
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.runtime import TtKimiK3Runtime
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.kimi_k3 import KimiK3Adapter
@@ -243,22 +244,6 @@ _KVPE_STORAGE = {
 }
 
 
-def _gathered(stage):
-    """One rank's stage as `allgather_kv_stage_layout` reports it."""
-    rows, cols = _MESH
-    return [
-        {
-            "rank": 0,
-            "first_layer": stage.first_layer,
-            "count": stage.count,
-            "base_addr": stage.base_addr,
-            "num_banks": 8,
-            "host_tag": 0xABC0000,
-            "fnids": [[ttnn.FabricNodeId(ttnn.MeshId(0), r * cols + c) for c in range(cols)] for r in range(rows)],
-        }
-    ]
-
-
 def published_table_path(model, tmp_path, monkeypatch, users=1, num_layers=24) -> str:
     """The table `build_kv_chunk_table` publishes for a single-galaxy rank, host-only (the real
     populate walks over gathered stage layouts)."""
@@ -273,7 +258,9 @@ def published_table_path(model, tmp_path, monkeypatch, users=1, num_layers=24) -
         max_seq_len=PREFILL_CHUNK_TOKENS, mesh_shape=_MESH, sp_axis=0, tp_axis=1, chunk_size=PREFILL_CHUNK_TOKENS
     )
     caches = _caches(0, num_layers, num_users=users, index=model == "kimi_k3_1")
-    layouts = [_gathered(stage) for stage in runtime.kv_migration_stages(caches)]
+    layouts = [
+        [gathered_stage(_MESH, 0, s.first_layer, s.count, s.base_addr)] for s in runtime.kv_migration_stages(caches)
+    ]
     # Then the physical row of each token cache (the chunk sizing reads only the last dim and the encoding).
     caches.kvpe.storage.__dict__.update(_KVPE_STORAGE[model])
     if caches.index is not None:

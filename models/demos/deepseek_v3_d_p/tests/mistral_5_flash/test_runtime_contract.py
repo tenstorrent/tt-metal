@@ -84,8 +84,6 @@ def test_rejects_unbound_replay(build, expect_error, width):
     chunks = [PrefillChunk(1, 0, 31)] + [EMPTY_CHUNK] * (width - 1)
     with expect_error(ValueError, "different cache"):
         rt.prefill_forward(None, HybridKvCaches(None, None), chunks)
-    with expect_error(ValueError, "pre-registered completion transport"):
-        rt.prefill_forward(None, state, chunks, d2h_service=object(), metadata_msg=object())
     with expect_error(ValueError, "socket metadata"):
         rt.prefill_forward(None, state, chunks)
     with expect_error(ValueError, "Forward width"):

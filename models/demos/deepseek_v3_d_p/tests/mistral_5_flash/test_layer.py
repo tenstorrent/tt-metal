@@ -13,12 +13,9 @@ import torch
 import ttnn
 from models.demos.common.prefill.prefill_chunk import EMPTY_CHUNK, PrefillChunk
 from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.replay import load_only, read, replay_input
+from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.state import stage_reader
 from models.demos.deepseek_v3_d_p.tests.prefill_cases.execution import interleaved_errors
-from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_5_flash import (
-    flash_stage_mesh,
-    flash_stage_reader,
-    requires_checkpoint,
-)
+from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_5_flash import flash_stage_mesh, requires_checkpoint
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import CHUNK
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.transformer import FlashDecoderStage
 
@@ -29,9 +26,7 @@ def _dense_tail(mesh, cfg, monkeypatch, *, layers, users, width):
     weights = SimpleNamespace(cfg=cfg, layer=lambda i: _dense_weights(cfg, i))
     decoder = FlashDecoderStage(mesh, weights, 1, users=users, forward_chunks=width, kv_only_last_layer=layers == 1)
     state = decoder.stage.allocate_caches(mesh)
-    read_state = (
-        None if os.getenv("TT_METAL_MOCK_CLUSTER_DESC_PATH") else flash_stage_reader(mesh, decoder.stage, state, cfg)
-    )
+    read_state = None if os.getenv("TT_METAL_MOCK_CLUSTER_DESC_PATH") else stage_reader(mesh, decoder.stage, state, cfg)
     return decoder, state, read_state
 
 

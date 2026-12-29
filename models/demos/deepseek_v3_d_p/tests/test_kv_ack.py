@@ -236,6 +236,7 @@ def _completion_stage(name, width, monkeypatch, *, trace):
     log = SimpleNamespace(events=[], placeholder=None, chunks=None, register_early=False)
     rt.model = getattr(case, "completion_layer", _mla_layer)(rt, state, log)
     rt.model_built = True
+    rt.model.traced_media = None
     rt.model.packed_trace_skips_empty_positions = getattr(cls.MODEL_CLS, "packed_trace_skips_empty_positions", False)
     monkeypatch.setattr(ttnn, "synchronize_device", lambda _: log.events.append("sync"))
     monkeypatch.setattr(ttnn, "deallocate", lambda _: None)
@@ -250,6 +251,15 @@ def _completion_stage(name, width, monkeypatch, *, trace):
 _ACK_CASES = [("mistral_large_4", 1), ("kimi_k3_1", 4), ("mistral_5_flash", 1), ("mistral_5_flash", 4)]
 
 
+def _submit(rt, state, chunks, **kwargs):
+    if len(chunks) > 1:
+        return rt.prefill_forward(None, state, chunks, **kwargs)
+    (c,) = chunks
+    return rt.prefill_chunk(
+        None, state, slot_id=c.slot_id, actual_start=c.actual_start, actual_end=c.actual_end, **kwargs
+    )
+
+
 @pytest.mark.parametrize("model,width", _ACK_CASES)
 def test_eager_ack_records(model, width, monkeypatch):
     from models.demos.common.prefill.prefill_chunk import EMPTY_CHUNK
@@ -260,16 +270,8 @@ def test_eager_ack_records(model, width, monkeypatch):
     chunks = (mixed_continuation(rt.config.chunk_size) + [EMPTY_CHUNK])[:width]
     live = [c for c in chunks if not c.is_empty]
 
-    def submit(**kwargs):
-        if width > 1:
-            return rt.prefill_forward(None, state, chunks, **kwargs)
-        c = live[0]
-        return rt.prefill_chunk(
-            None, state, slot_id=c.slot_id, actual_start=c.actual_start, actual_end=c.actual_end, **kwargs
-        )
-
     rt.set_layer_completion_sink(SimpleNamespace(layers_completed=lambda *args: log.events.append(args)))
-    submit()
+    _submit(rt, state, chunks)
     assert log.events == [
         event
         for i, c in enumerate(live)
@@ -282,12 +284,14 @@ def test_eager_ack_records(model, width, monkeypatch):
     log.events.clear()
     monkeypatch.setattr(rt, "_ensure_packed_ack_records", lambda: None)
     monkeypatch.setattr(rt, "_write_packed_ack_records", lambda batch: setattr(rt, "_packed_ack_records", batch))
-    submit(d2h_service=service, metadata_msg=live[0])
+    _submit(rt, state, chunks, d2h_service=service, metadata_msg=live[0])
     assert log.events == [event for i, c in enumerate(live) for event in (("write", i), (service, c))]
 
 
 @pytest.mark.parametrize("model,width", _ACK_CASES)
 def test_capture_uses_same_lane_for_state_and_completion(model, width, monkeypatch, expect_error):
+    from models.demos.common.prefill.prefill_chunk import PrefillChunk
+
     rt, state, log = _completion_stage(model, width, monkeypatch, trace=True)
     rt._trace_input = object()
     service = object()
@@ -323,3 +327,11 @@ def test_capture_uses_same_lane_for_state_and_completion(model, width, monkeypat
             assert [c.is_empty for c in log.chunks] == [i >= live for i in range(width)]
             if width == 1:
                 assert log.chunks == [log.placeholder]
+
+    # Replay can only notify the service recorded at capture. Reject a replacement before the first write.
+    rt._trace_captured = True
+    log.events.clear()
+    error = getattr(log, "wrong_service", (AssertionError, "pass the D2H layer-ack service"))
+    with expect_error(*error):
+        _submit(rt, state, [PrefillChunk(i, 0, 31) for i in range(width)], d2h_service=object(), metadata_msg=object())
+    assert not log.events

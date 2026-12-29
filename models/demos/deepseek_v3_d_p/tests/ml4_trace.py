@@ -49,16 +49,11 @@ def trace_reader():
 
 def rows_to_mesh(mesh_device, rows: torch.Tensor):
     """Host rows ``[chunk, hidden]`` as the block's input: rows over SP, hidden over TP, bf16 tiles in DRAM."""
+    from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import chunk_to_device
+
     dims = [None, None]
     dims[SP_AXIS], dims[TP_AXIS] = -2, -1
-    return ttnn.from_torch(
-        rows.to(torch.bfloat16).reshape(1, 1, *rows.shape),
-        device=mesh_device,
-        dtype=ttnn.bfloat16,
-        layout=ttnn.TILE_LAYOUT,
-        memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=tuple(dims)),
-    )
+    return chunk_to_device(mesh_device, rows.to(torch.bfloat16).reshape(1, 1, *rows.shape), tuple(dims))
 
 
 # Shift only the resumed suffix. Stale KV left by the first request must fail the comparison.
@@ -103,8 +98,8 @@ def _slot_reader(rt, caches):
                     assert host.shape[0] % slots == 0
                     pages[name] = host.unflatten(0, (slots, -1))
         result = {}
-        for name, cache in pages.items():
-            for layer, data in enumerate(cache[slot]):
+        for name, table in pages.items():
+            for layer, data in enumerate(table[slot]):
                 raw = data.contiguous().reshape(-1).view(torch.uint8)
                 assert raw.any(), f"Empty {name} slot {slot} layer {layer}"
                 result[name, layer] = raw
@@ -116,7 +111,7 @@ def _slot_reader(rt, caches):
 @contextmanager
 def trace_stage(mesh, request, *, first, count, cache_format):
     from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import mistral_large_4_hf_config
-    from models.demos.deepseek_v3_d_p.tests.prefill_cases.execution import TraceSchedule, TraceSequence
+    from models.demos.deepseek_v3_d_p.tests.prefill_cases.execution import TraceSchedule, TraceSequence, compiled_stage
     from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_large_4 import stage_params
     from models.demos.deepseek_v3_d_p.tt.runners import mistral_large_4_weights as W
     from models.demos.deepseek_v3_d_p.tt.runners.adapters import mistral_large_4
@@ -128,30 +123,29 @@ def trace_stage(mesh, request, *, first, count, cache_format):
         pytest.skip(f"no golden trace at {TRACE_DIR}")
     # This window starts each TP-deduplicated slot on bank zero.
     hf = mistral_large_4_hf_config(max_seq=20480)
-    cache = request.getfixturevalue("ml4_prepared_cache")
+    cache_path = request.getfixturevalue("ml4_prepared_cache")
     for layer in range(first, first + count):
-        if not W.layer_cache_complete(cache, layer, mesh, hf):
-            pytest.skip(f"layer {layer} is not in the weight cache {cache}")
+        if not W.layer_cache_complete(cache_path, layer, mesh, hf):
+            pytest.skip(f"layer {layer} is not in the weight cache {cache_path}")
     params = stage_params(
         first,
         count,
         num_links=NUM_LINKS,
         max_seq_len=20480,
-        weight_cache_path=cache,
+        weight_cache_path=cache_path,
         sparse_kv_cache_format=cache_format,
     )
-    rt = ADAPTER.build_runtime(mesh_device=mesh, hf_config=hf, params=params)
-    caches = ADAPTER.allocate_kv_cache(mesh_device=mesh, hf_config=hf, params=params)
-    try:
-        rt.compile(caches)
+
+    def release(rt, caches):
+        if caches is not None:
+            ttnn.deallocate(caches.kvpe.storage)
+            if caches.index is not None:
+                ttnn.deallocate(caches.index)
+
+    with compiled_stage(ADAPTER, mesh, hf, params, release) as (rt, caches, _):
         # Slot zero belongs to warm-up. Repeat the whole request twice in each mode.
         batches = [[PrefillChunk(0, start, end)] for start, end, _ in _CHUNKS]
         passes = (("trace", 1), ("trace", 2), ("eager", 3), ("eager", 4))
         yield rt, caches, _trace_inputs(rt, first), _slot_reader(rt, caches), TraceSchedule(
             [TraceSequence(batches, passes)]
         )
-    finally:
-        rt.release_trace()
-        ttnn.deallocate(caches.kvpe.storage)
-        if caches.index is not None:
-            ttnn.deallocate(caches.index)
