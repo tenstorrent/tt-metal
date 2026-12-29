@@ -163,13 +163,15 @@ std::optional<Tensor> native_affine(std::string_view name, const std::optional<T
 
 // Which op ttnn::group_norm runs while the native one still exists: TTNN_GROUP_NORM_IMPL=new or native, unset or empty
 // for the default. Internal and temporary: it lets tests pin either op. Read on every call rather than once, so a
-// test can pin an op with monkeypatch.setenv in a process that runs both suites.
+// test can pin an op with monkeypatch.setenv in a process that runs both suites. Quasar defaults to native: the planned
+// op's kernels do not support it.
 constexpr bool kNewGroupNormIsDefault = true;
 
-bool use_new_group_norm() {
+bool use_new_group_norm(const Tensor& input) {
     const char* impl = std::getenv("TTNN_GROUP_NORM_IMPL");
     if (impl == nullptr || *impl == '\0') {
-        return kNewGroupNormIsDefault;
+        const bool on_quasar = is_device_tensor(input) && input.device()->arch() == tt::ARCH::QUASAR;
+        return kNewGroupNormIsDefault && !on_quasar;
     }
     const std::string_view value(impl);
     TT_FATAL(value == "new" || value == "native", "TTNN_GROUP_NORM_IMPL must be 'new' or 'native', got '{}'", value);
@@ -198,7 +200,7 @@ Tensor group_norm_impl(
     const std::optional<Tensor>& mean,
     const std::optional<Tensor>& rstd,
     const std::optional<Tensor>& output_tensor) {
-    if (!use_new_group_norm()) {
+    if (!use_new_group_norm(input_tensor)) {
         TT_FATAL(!output_tensor.has_value(), "group_norm: output_tensor needs TTNN_GROUP_NORM_IMPL=new");
         // An unset inplace from Python is the native binding's default, true.
         return group_norm_native(
