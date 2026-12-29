@@ -499,6 +499,7 @@ if [[ "$SIM_MODE" == false ]]; then
         fi
     done
     tt_device_lock_chips || { echo "SAFE_PYTEST_ERROR: could not lock chips ${TT_DEVICE_CHIPS[*]}"; exit 3; }
+    DIRTY_FLAG="$TT_DEVICE_DIRTY_FLAG"  # another name if another user took this one during the wait
     TT_TIMING_LOCK_ACQUIRED_MS=$(date +%s%3N)
     echo "SAFE_PYTEST: Device lock acquired"
 

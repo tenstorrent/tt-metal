@@ -224,6 +224,7 @@ if [[ "$SIM_MODE" == false ]]; then
     echo "TT_PROBE: Waiting for device lock..."
     flock "$TT_DEVICE_LOCK_MODE" 9
     tt_device_lock_chips || { echo "TT_PROBE_ERROR: could not lock chips ${TT_DEVICE_CHIPS[*]}"; exit 3; }
+    DIRTY_FLAG="$TT_DEVICE_DIRTY_FLAG"  # another name if another user took this one during the wait
     TT_TIMING_LOCK_ACQUIRED_MS=$(date +%s%3N)
     echo "TT_PROBE: Device lock acquired"
 
@@ -295,9 +296,23 @@ if [[ $EXIT_CODE -ne 0 ]]; then
     done
 fi
 
-# --- Reset device (hardware only) ---
-if [[ "$SIM_MODE" == false ]]; then
-    echo "TT_PROBE: Resetting device..."
+# --- Reset device when the probe may have left it dirty (hardware only) ---
+# A probe that is killed leaves the dirty flag, so the next run resets. Stuck Ethernet cores as in run_safe_pytest.sh:
+# a process built with kernel asserts (--dev) can exit 0 and leave them halted until a board reset.
+RESET_WHY=""
+if [[ -s "$TRIAGE_LOG" ]]; then
+    RESET_WHY="the probe hung"
+elif [[ $EXIT_CODE -ne 0 ]]; then
+    RESET_WHY="the probe failed"
+elif grep -aqE \
+    "Skipping RISC reset on device [0-9]+ during teardown|Timed out while waiting for active ethernet core" \
+    "$PROBE_STDOUT_LOG" 2>/dev/null; then
+    RESET_WHY="active Ethernet cores stuck after the run"
+fi
+if [[ "$SIM_MODE" == false && -z "$RESET_WHY" ]]; then
+    rm -f "$DIRTY_FLAG"
+elif [[ "$SIM_MODE" == false ]]; then
+    echo "TT_PROBE: Resetting device (${RESET_WHY})..."
     if tt_device_reset; then
         sleep 2
         rm -f "$DIRTY_FLAG"

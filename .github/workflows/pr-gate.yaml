@@ -193,6 +193,20 @@ jobs:
       - id: find-changes
         uses: ./.github/actions/find-changed-files
 
+  # scripts/tt-device-lock.sh decides which boards a run may reset on a shared box. Fake devices, no build.
+  device-lock-tests:
+    if: github.event.action != 'destroyed' && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
+        timeout-minutes: 5
+        with:
+          fetch-depth: 1
+          sparse-checkout: scripts
+      - name: Test the device lock scripts
+        run: python3 -m unittest -v scripts/tests/test_tt_device_lock.py
+
   # The ONE place team time budgets are enforced. It has to see every tests yaml
   # at once: several yamls charge the same (team, budget_type, sku) budget, so the
   # allowance is the sum across all of them. The per-pipeline checks this replaced
@@ -740,6 +754,7 @@ jobs:
       - llk-smoke-tests
       - llk-quasar-tests
       - llk-hardware-free-tests
+      - device-lock-tests
       - verify-time-budgets
     runs-on: ubuntu-slim
     steps:
@@ -758,6 +773,6 @@ jobs:
             runtime-smoke-tests, ttnn-smoke-tests, runtime-examples, ttnn-examples,
             model-charts-sync, build-docs,
             llk-smoke-tests, llk-quasar-tests, llk-hardware-free-tests,
-            train-smoke-tests
+            train-smoke-tests, device-lock-tests
         env:
           NEEDS_CONTEXT: "${{ toJSON(needs) }}"
