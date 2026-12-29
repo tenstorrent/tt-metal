@@ -257,6 +257,8 @@ constexpr uint32_t device_h_offset = 9;
 constexpr uint32_t t_front_pad_stick_offset = 10;
 }  // namespace local_writer_crta
 namespace w_reader_arg {
+constexpr uint32_t t_count = 0;
+constexpr uint32_t t_start = 1;
 constexpr uint32_t output_row_width = 4;
 constexpr uint32_t num_interior_sticks = 6;
 constexpr uint32_t h_in = 11;
@@ -269,6 +271,8 @@ namespace w_writer_arg {
 constexpr uint32_t input_halo_dim_size = 2;
 constexpr uint32_t output_halo_dim_size = 3;  // W'
 constexpr uint32_t outer_dim_size = 4;
+constexpr uint32_t w2_t_start_from_end = 6;
+constexpr uint32_t w2_t_count_from_end = 5;
 constexpr uint32_t w2_h_in_from_end = 3;
 constexpr uint32_t w2_h_out_from_end = 1;
 }  // namespace w_writer_arg
@@ -331,8 +335,10 @@ std::array<uint32_t, 4> local_copy_work(const NeighborPadShapeRuntimeArgs& v, ui
 }
 
 template <typename Args>
-void set_w_reader_shape_args(Args& args, const NeighborPadShapeRuntimeArgs& v) {
+void set_w_reader_shape_args(Args& args, const NeighborPadShapeRuntimeArgs& v, uint32_t w_t_start, uint32_t w_t_count) {
     namespace a = w_reader_arg;
+    args[a::t_count] = w_t_count;
+    args[a::t_start] = w_t_start;
     args[a::output_row_width] = v.output_num_sticks_per_halo_dim;
     args[a::num_interior_sticks] = v.num_sticks_per_halo_dim;
     args[a::h_in] = v.input_halo_dim_size;
@@ -341,11 +347,13 @@ void set_w_reader_shape_args(Args& args, const NeighborPadShapeRuntimeArgs& v) {
 }
 
 template <typename Args>
-void set_w_writer_shape_args(Args& args, const NeighborPadShapeRuntimeArgs& v, uint32_t w_t_count) {
+void set_w_writer_shape_args(Args& args, const NeighborPadShapeRuntimeArgs& v, uint32_t w_t_start, uint32_t w_t_count) {
     namespace a = w_writer_arg;
     args[a::input_halo_dim_size] = v.input_halo_dim_size;
     args[a::output_halo_dim_size] = v.output_num_sticks_per_halo_dim;
     args[a::outer_dim_size] = w_t_count * v.output_halo_dim_size;
+    args[args.size() - a::w2_t_start_from_end] = w_t_start;
+    args[args.size() - a::w2_t_count_from_end] = w_t_count;
     args[args.size() - a::w2_h_in_from_end] = v.input_halo_dim_size;
     args[args.size() - a::w2_h_out_from_end] = v.output_halo_dim_size;
 }
@@ -465,11 +473,12 @@ void NeighborPadAsyncMeshWorkloadFactory::override_runtime_arguments(
             const uint32_t reader_id = kernel_id++;
             const uint32_t writer_id = kernel_id++;
             for (uint32_t w_link = 0; w_link < cores.num_w_links; w_link++) {
-                const uint32_t w_t_count = w_link_t_range(operation_attributes, cores, w_link).second;
+                const auto [w_t_start, w_t_count] = w_link_t_range(operation_attributes, cores, w_link);
                 for (uint32_t w_direction = 0; w_direction < 2; w_direction++) {
                     const CoreCoord core = {cores.num_h_fabric_cores + (w_link * 2) + w_direction, 0};
-                    set_w_reader_shape_args(GetRuntimeArgs(program, reader_id, core), values);
-                    set_w_writer_shape_args(GetRuntimeArgs(program, writer_id, core), values, w_t_count);
+                    set_w_reader_shape_args(GetRuntimeArgs(program, reader_id, core), values, w_t_start, w_t_count);
+                    set_w_writer_shape_args(
+                        GetRuntimeArgs(program, writer_id, core), values, w_t_start, w_t_count);
                 }
             }
         }
@@ -1201,7 +1210,7 @@ ProgramDescriptor build_program_descriptor_at(
                     t_front_pad,                                         // t_front_pad
                     operation_attributes.logical_h,                      // logical_h (0 = no masking)
                     w_reader_device_h_offset};                           // device_h_offset = device_index * h_in
-                set_w_reader_shape_args(w_reader_rt_args, shape_values);
+                set_w_reader_shape_args(w_reader_rt_args, shape_values, w_t_start, w_t_count);
                 emplace_u32_runtime_args(w_reader_kernel, w_core, w_reader_rt_args);
 
                 // W writer runtime args (addresses in CRTAs, not here)
@@ -1277,7 +1286,7 @@ ProgramDescriptor build_program_descriptor_at(
                 w_writer_rt_args.push_back(input_halo_dim_size);                 // w2_h_in
                 w_writer_rt_args.push_back(operation_attributes.padding_right);  // w2_h_pad_bot
                 w_writer_rt_args.push_back(output_halo_dim_size);                // w2_h_out
-                set_w_writer_shape_args(w_writer_rt_args, shape_values, w_t_count);
+                set_w_writer_shape_args(w_writer_rt_args, shape_values, w_t_start, w_t_count);
                 emplace_u32_runtime_args(w_writer_kernel, w_core, w_writer_rt_args);
             }
         }
