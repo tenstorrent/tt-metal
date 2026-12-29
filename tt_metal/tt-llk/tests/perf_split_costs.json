@@ -75,7 +75,7 @@
   "perf_pack_rows_to_addr": 122.0,
   "perf_pack_tiny_tile_block": 583.2,
   "perf_pack_tiny_tile_reconfig": 63.6,
-  "perf_pack_untilize": 269.1,
+  "perf_pack_untilize": 272.1,
   "perf_reduce": 9.0,
   "perf_reduce_block_max": 112.1,
   "perf_rope": 192.3,
