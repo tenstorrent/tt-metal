@@ -296,7 +296,7 @@ def check_optimizer(optimizer: Mapping[str, Any]) -> None:
 
 
 def _check_top_level_keys(yaml_config: Mapping[str, Any]) -> None:
-    if unknown := sorted(set(yaml_config) - _TOP_LEVEL_KEYS):
+    if unknown := sorted(set(yaml_config) - _TOP_LEVEL_KEYS, key=str):
         raise ValueError(f"unknown top-level config key(s): {unknown}; expected subset of {sorted(_TOP_LEVEL_KEYS)}")
 
 
@@ -375,7 +375,9 @@ def read_transformer(yaml_config: Mapping[str, Any]) -> TransformerSettings:
             validate_non_empty_str(path, name="training_config.model_config")
         except (TypeError, ValueError):
             raise ValueError(f"training_config.model_config must be a file path, got {path!r}") from None
-        loaded = _load_yaml_file(path) or {}
+        loaded = _load_yaml_file(path)
+        if loaded is None:
+            loaded = {}
         if not isinstance(loaded, Mapping):
             raise ValueError(f"{path} must contain a YAML mapping, got {type(loaded).__name__}")
         raw_block = loaded.get("transformer_config")
@@ -396,7 +398,9 @@ def _parse_multihost_entry(value: Any, where: str) -> bool:
     if isinstance(value, Mapping):
         mh_dict: Mapping[str, Any] = value
     elif isinstance(value, str) and value.strip():
-        loaded = _load_yaml_file(value) or {}
+        loaded = _load_yaml_file(value)
+        if loaded is None:
+            loaded = {}
         if not isinstance(loaded, Mapping):
             raise ValueError(f"{where} file {value!r} must contain a YAML mapping, got {type(loaded).__name__}")
         raw_mh = loaded.get("multihost_config")

@@ -229,9 +229,10 @@ class HfModelProvider:
             read_block(EmptyOptions, settings.options, "model.options")
         if settings.embedding_placement is not None:
             _validate_placement(settings.embedding_placement, settings.model_type, mesh)
+        runner_overrides = _runner_overrides(settings)
         self.settings, self.mesh = settings, mesh
         self.directory = resolve_hf_dir(settings.name, settings.revision)
-        self.overrides = {**_runner_overrides(settings), **_placement_overrides(settings, mesh, self.directory)}
+        self.overrides = {**runner_overrides, **_placement_overrides(settings, mesh, self.directory)}
         self.lora = settings.lora
         self.spec = check_hf(
             self.directory,

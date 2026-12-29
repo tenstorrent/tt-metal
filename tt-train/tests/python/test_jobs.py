@@ -241,6 +241,18 @@ def test_training_config_defaults_and_model_config_file(tmp_path, expect_error):
     with expect_error(ValueError, "not both"):
         read_config(job_config(model_config=str(model_yaml)))
 
+    # Falsy non-mapping YAML files (e.g. []) are refused rather than coerced to {}, and mixed top-level keys raise ValueError.
+    empty_list_yaml = tmp_path / "list.yaml"
+    empty_list_yaml.write_text("[]\n")
+    bad_file_cfg = job_config(model_config=str(empty_list_yaml))
+    del bad_file_cfg["transformer_config"]
+    with expect_error(ValueError, "must contain a YAML mapping"):
+        read_config(bad_file_cfg)
+    with expect_error(ValueError, "must contain a YAML mapping"):
+        read_config({**job_config(), "multihost_config": str(empty_list_yaml)})
+    with expect_error(ValueError, "unknown top-level config key"):
+        read_config({**job_config(), 1: "a", "bad_key": "b"})
+
 
 def test_run_length_and_lr_lambda_use_shared_common_helpers(expect_error):
     """run_length uses exact integer ceiling (no float overshoot) and lr_lambda delegates to ttml.common.schedulers."""
@@ -470,6 +482,21 @@ def test_registry_strict_options_and_strategy_registration_guards(hf_dir, regist
     with expect_error(ValueError, "must be 'default' or 'memory_efficient'"):
         _runner_overrides(ModelSettings(provider="hf", name=str(hf_dir), max_sequence_length=32, runner_type="fast"))
 
+    # Pre-device _pad_token_id check refuses invalid tokenizer pad/eos ids before opening a device.
+    class _BadTokProvider:
+        Options = EmptyOptions
+        exports_hf = False
+        base_model = None
+        tokenizer = SimpleNamespace(pad_token_id=-1, eos_token_id=None)
+
+        def __init__(self, settings, mesh):
+            pass
+
+    register_model_provider("bad_tok", _BadTokProvider)
+    cfg_bad_tok = job_config(model_source=None, lora=False)
+    sft_block(cfg_bad_tok)["model"] = {"provider": "bad_tok"}
+    refused_before_device(cfg_bad_tok, ValueError, r"pad/eos token id", expect_error)
+
     # Built-in cross_entropy refuses extra options, and a loss factory returning None raises TypeError.
     cfg_bad_ce = job_config(hf_dir)
     sft_block(cfg_bad_ce)["loss"] = {"type": "cross_entropy", "options": {"extra": 1}}
@@ -592,8 +619,14 @@ def test_load_examples_and_job_lifecycle_with_parsed_settings(registries, expect
             load_examples(arr_provider, DataSettings("p", bad_bs, 1))
     with expect_error(TypeError, "sequence of examples"):
         InMemoryProvider(set())  # type: ignore[arg-type]
+    with expect_error(TypeError, "sequence of examples or None"):
+        InMemoryProvider([{"input_ids": [1], "labels": [1]}], validation=set())  # type: ignore[arg-type]
     with expect_error(TypeError, "sequence of mappings"):
         load_examples(SimpleNamespace(train_examples=lambda: list, validation_examples=lambda: None), ds)
+    with expect_error(TypeError, "sequence of mappings"):
+        load_examples(
+            SimpleNamespace(train_examples=lambda: np.empty((2, 1), dtype=object), validation_examples=lambda: None), ds
+        )
     with expect_error(ValueError, "do not fill one batch"):
         load_examples(InMemoryProvider([{"input_ids": [1, 2], "labels": [1, 2]}]), ds)
     with expect_error(ValueError, r"must contain -100 or ints in \[0,"):
