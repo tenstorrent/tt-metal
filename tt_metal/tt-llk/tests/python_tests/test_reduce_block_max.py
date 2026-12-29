@@ -486,8 +486,8 @@ def test_reduce_block_max_reinit_runtime(formats, block_ct_dim, reinit):
     clobber=["addrmod_all", "addrmod_3"],
 )
 def test_reduce_block_max_reinit_negative_control(block_ct_dim, clobber):
-    """Negative control for the `addrmod_all` clobber, so the reinit cases above
-    cannot silently go vacuous.
+    """Negative control for the `addrmod_all` and `addrmod_3` clobbers, so the reinit
+    cases above cannot silently go vacuous.
 
     A clobber with no re-arm at all must diverge from golden: with ADDR_MOD_1/2/3 zeroed, and
     with ADDR_MOD_3 alone, the slot only the matmul overwrites and the reinits must restore.
