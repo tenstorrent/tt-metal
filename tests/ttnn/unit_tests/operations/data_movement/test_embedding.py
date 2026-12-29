@@ -1352,3 +1352,18 @@ def test_embedding_narrow_dram_rows_do_not_fit_height_sharded_output(
         return
     with expect_error(RuntimeError, "do not fit in the"):
         _narrow_height_sharded_embedding(device, embeddings_type, embedding_dim)
+
+
+@pytest.mark.parametrize(
+    "indices_memory", [ttnn.L1_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG], ids=["l1_indices", "dram_indices"]
+)
+@pytest.mark.parametrize("embedding_dim", [262145, 262160, 524289])
+def test_embedding_row_major_chunked_partial_last_chunk(device, indices_memory, embedding_dim):
+    # Rows over the staging budget are copied in chunks; the last one is just the rest of the row, not aligned.
+    torch.manual_seed(0)
+    torch_indices = torch.randint(0, 4, (2, 96))
+    torch_weights = torch.rand(4, embedding_dim, dtype=torch.bfloat16)
+    indices = ttnn.from_torch(torch_indices, dtype=ttnn.uint32, device=device, memory_config=indices_memory)
+    weights = ttnn.from_torch(torch_weights, dtype=ttnn.bfloat16, device=device)
+    output = ttnn.embedding(indices, weights, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    assert_equal(torch.nn.functional.embedding(torch_indices, torch_weights), ttnn.to_torch(output))

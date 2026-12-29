@@ -115,7 +115,9 @@ ttnn::device_operation::ProgramArtifacts EmbeddingsRMProgramFactory::create_prog
         chunk_size = ((max_l1_budget_bytes / buffering_size) / weight_row_alignment) * weight_row_alignment;
         chunk_size = std::max(chunk_size, weight_row_alignment);
         num_chunks = (rounded_weight_page_size + chunk_size - 1) / chunk_size;
-        last_chunk_size = rounded_weight_page_size - (num_chunks - 1) * chunk_size;
+        // The row's own bytes, without the rounding: the writer writes this much to the output, whose rows can be less
+        // aligned. It is never 0, as chunk_size is a multiple of the alignment that the row is rounded up to.
+        last_chunk_size = weight_page_size - ((num_chunks - 1) * chunk_size);
     } else {
         chunk_size = rounded_weight_page_size;
         num_chunks = 1;
