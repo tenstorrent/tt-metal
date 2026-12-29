@@ -197,7 +197,6 @@ void MetalContext::initialize(
         } else {
             // Re-init request with the same parameters, do nothing unless force re-init requested.
             if (force_reinit_) {
-                force_reinit_ = false;
                 log_debug(
                     tt::LogAlways,
                     "Closing and re-initializing MetalContext with same parameters due to force_reinit flag.");
@@ -211,6 +210,8 @@ void MetalContext::initialize(
     clear_device_error();
 
     initialized_ = true;
+    // Consumed by this init too when it isn't a re-init, e.g. the first one after a power release.
+    force_reinit_ = false;
 
     // Store the resolved config
     dispatch_core_config_ = resolved_config;

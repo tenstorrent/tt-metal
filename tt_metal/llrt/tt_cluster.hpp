@@ -430,7 +430,8 @@ public:
     // handles' votes, so a chip another process holds stays on. The Tensix cores must be in reset first: a read of a
     // gated tile hangs the NoC. Silicon only; a no-op elsewhere.
     void release_device_power();
-    // Claims back what release_device_power() released, with AICLK at its maximum. A no-op unless power is released.
+    // Claims back what release_device_power() released, waits for DRAM to train, and raises AICLK to its maximum. A
+    // no-op unless power is released.
     void claim_device_power();
     bool is_device_power_released() const { return device_power_released_; }
 
@@ -450,9 +451,6 @@ private:
 
     // Apply the TT_METAL_TDP_LIMIT_WATTS override to every local ASIC. No-op when it is unset.
     void apply_tdp_limit_override();
-
-    // Votes all power domains and AICLK of every PCIe chip up (full_power) or down.
-    void vote_device_power(bool full_power) const;
     // Kept here rather than in MetalContext: the cluster outlives a MetalEnv's contexts, and the next one to open a
     // device has to claim the power back.
     bool device_power_released_ = false;

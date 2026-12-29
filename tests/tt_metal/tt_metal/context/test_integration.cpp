@@ -53,6 +53,7 @@
 #include <ttnn/tensor/types.hpp>
 #include <ttnn/types.hpp>
 
+#include <functional>
 #include <optional>
 #include <string>
 
@@ -460,6 +461,48 @@ void RunCoexistingSiliconAndMockDevice(bool expect_profiler) {
     RunNoOpProgram(*mesh_device, "silicon_mesh_device");
 }
 
+// Why the TT_METAL_RELEASE_POWER_ON_CLOSE tests can't run here, or nullopt if they can: the release applies to
+// non-Galaxy Blackhole silicon with no debug or profiling tool on.
+std::optional<std::string> ReleasePowerSkipReason(const tt::Cluster& cluster, const llrt::RunTimeOptions& rtoptions) {
+    if (cluster.get_target_device_type() != tt::TargetDevice::Silicon || cluster.arch() != tt::ARCH::BLACKHOLE ||
+        cluster.is_galaxy_cluster()) {
+        return "The power release is implemented for non-Galaxy Blackhole silicon only.";
+    }
+    if (rtoptions.get_watcher_enabled() || rtoptions.get_feature_enabled(tt::llrt::RunTimeDebugFeatureDprint) ||
+        rtoptions.get_profiler_enabled() || rtoptions.get_experimental_noc_debug_dump_enabled()) {
+        return "The power release is skipped while debug or profiling tools are on.";
+    }
+    return std::nullopt;
+}
+
+// Turns TT_METAL_RELEASE_POWER_ON_CLOSE on for one test, and back off when it ends, so later tests sharing the
+// options keep the default.
+class ReleasePowerOnCloseScope {
+public:
+    explicit ReleasePowerOnCloseScope(llrt::RunTimeOptions& rtoptions) : rtoptions_(rtoptions) {
+        rtoptions_.set_release_power_on_close(true);
+    }
+    ~ReleasePowerOnCloseScope() { rtoptions_.set_release_power_on_close(false); }
+    ReleasePowerOnCloseScope(const ReleasePowerOnCloseScope&) = delete;
+    ReleasePowerOnCloseScope& operator=(const ReleasePowerOnCloseScope&) = delete;
+
+private:
+    llrt::RunTimeOptions& rtoptions_;
+};
+
+// Two cycles of open, DRAM write and read-back, program, close: each close must release the chips' power and each
+// open claim it back, with DRAM trained again before the write.
+void RunReleasePowerCycles(
+    const tt::Cluster& cluster, const std::function<std::shared_ptr<distributed::MeshDevice>()>& open_mesh_device) {
+    for (uint32_t cycle = 0; cycle < 2; cycle++) {
+        auto mesh_device = open_mesh_device();
+        EXPECT_FALSE(cluster.is_device_power_released()) << "cycle " << cycle;
+        PerformDeviceWork(mesh_device, 1000 * (cycle + 1), "release_power", "cycle " + std::to_string(cycle));
+        mesh_device->close();
+        EXPECT_TRUE(cluster.is_device_power_released()) << "cycle " << cycle;
+    }
+}
+
 }  // namespace
 
 TEST(MetalContextIntegrationTest, Legacy) {
@@ -517,34 +560,47 @@ TEST(MetalContextIntegrationTest, HelloWorldQueryThenCreate) {
     }
 }
 
-// With TT_METAL_RELEASE_POWER_ON_CLOSE, closing the last device releases the chips' power while the MetalEnv keeps the
-// cluster open, and the next open on the same env claims it back and runs work again.
-TEST(MetalContextIntegrationTest, ReleasePowerOnCloseThenReopen) {
-    if (std::getenv("TT_METAL_SIMULATOR") != nullptr) {
-        GTEST_SKIP() << "The power release applies to silicon only.";
-    }
+// The MetalEnv already holds its context (get_system_mesh() registers it), so the context survives each close.
+TEST(MetalContextIntegrationTest, ReleasePowerOnCloseEnvHoldsContext) {
     MetalEnv env;
     auto& env_impl = MetalEnvAccessor(env).impl();
-    const auto& cluster = env_impl.get_cluster();
-    if (cluster.get_target_device_type() != tt::TargetDevice::Silicon || cluster.arch() != tt::ARCH::BLACKHOLE ||
-        cluster.is_galaxy_cluster()) {
-        GTEST_SKIP() << "The power release is implemented for non-Galaxy Blackhole silicon only.";
+    if (auto reason = ReleasePowerSkipReason(env_impl.get_cluster(), env_impl.get_rtoptions())) {
+        GTEST_SKIP() << *reason;
     }
-    auto& rtoptions = env_impl.get_rtoptions();
-    if (rtoptions.get_watcher_enabled() || rtoptions.get_feature_enabled(tt::llrt::RunTimeDebugFeatureDprint) ||
-        rtoptions.get_profiler_enabled() || rtoptions.get_experimental_noc_debug_dump_enabled()) {
-        GTEST_SKIP() << "The power release is skipped while debug or profiling tools are on.";
-    }
-    rtoptions.set_release_power_on_close(true);
-
+    ReleasePowerOnCloseScope release_power(env_impl.get_rtoptions());
     const distributed::MeshDeviceConfig mesh_device_config(env.get_system_mesh().shape());
-    for (int cycle = 0; cycle < 2; cycle++) {
-        auto mesh_device = distributed::MeshDevice::open_mesh_device(env, mesh_device_config);
-        EXPECT_FALSE(cluster.is_device_power_released()) << "cycle " << cycle;
-        RunNoOpProgram(*mesh_device, "mesh_device after " + std::to_string(cycle) + " releases");
-        mesh_device->close();
-        EXPECT_TRUE(cluster.is_device_power_released()) << "cycle " << cycle;
+    RunReleasePowerCycles(
+        env_impl.get_cluster(), [&] { return distributed::MeshDevice::open_mesh_device(env, mesh_device_config); });
+}
+
+// Each open creates the context and each close destroys it; the cluster, owned by the MetalEnv, carries the release.
+TEST(MetalContextIntegrationTest, ReleasePowerOnCloseContextPerOpen) {
+    MetalEnv env;
+    auto& env_impl = MetalEnvAccessor(env).impl();
+    if (auto reason = ReleasePowerSkipReason(env_impl.get_cluster(), env_impl.get_rtoptions())) {
+        GTEST_SKIP() << *reason;
     }
+    ReleasePowerOnCloseScope release_power(env_impl.get_rtoptions());
+    const distributed::MeshDeviceConfig mesh_device_config(distributed::MeshShape(1, 1));
+    RunReleasePowerCycles(
+        env_impl.get_cluster(), [&] { return distributed::MeshDevice::open_mesh_device(env, mesh_device_config); });
+}
+
+// The legacy default context (MeshDevice::create, as ttnn uses it) stays alive across the closes.
+TEST(MetalContextIntegrationTest, ReleasePowerOnCloseLegacyContext) {
+    {
+        auto& context = MetalContext::instance();
+        if (auto reason = ReleasePowerSkipReason(context.get_cluster(), context.rtoptions())) {
+            tt::tt_metal::detail::ReleaseOwnership();
+            GTEST_SKIP() << *reason;
+        }
+        ReleasePowerOnCloseScope release_power(context.rtoptions());
+        const distributed::MeshDeviceConfig mesh_device_config(distributed::SystemMesh::instance().shape());
+        RunReleasePowerCycles(
+            context.get_cluster(), [&] { return distributed::MeshDevice::create(mesh_device_config); });
+    }
+    // As in Legacy: release the implicit context so the remaining tests can open their own.
+    tt::tt_metal::detail::ReleaseOwnership();
 }
 
 TEST(MetalContextIntegrationTest, MockDeviceOnly) {

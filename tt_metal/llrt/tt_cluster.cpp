@@ -394,31 +394,41 @@ void Cluster::release_device_power() {
     if (this->target_type_ != TargetDevice::Silicon || device_power_released_) {
         return;
     }
-    vote_device_power(false);
+    // Set first: if a vote throws part way, some chips are already released, and the next claim must still run (the
+    // up votes are idempotent).
     device_power_released_ = true;
+    for (const ChipId mmio_device_id : this->driver_->get_target_mmio_device_ids()) {
+        umd::TTDevice* tt_device = this->driver_->get_chip(mmio_device_id)->get_tt_device();
+        // The clock before the domains, so the clock is never at its maximum with the domains released.
+        tt_device->set_clock_state(umd::ClockState::IDLE);
+        tt_device->set_power_state(umd::PowerState::LOW);
+    }
 }
 
 void Cluster::claim_device_power() {
     if (!device_power_released_) {
         return;
     }
-    vote_device_power(true);
-    device_power_released_ = false;
-}
-
-void Cluster::vote_device_power(bool full_power) const {
     for (const ChipId mmio_device_id : this->driver_->get_target_mmio_device_ids()) {
-        umd::TTDevice* tt_device = this->driver_->get_chip(mmio_device_id)->get_tt_device();
-        // Domains before the clock on the way up, and the clock before the domains on the way down, so the clock is
-        // never at its maximum with the domains released.
-        if (full_power) {
-            tt_device->set_power_state(umd::PowerState::HIGH);
-            tt_device->set_clock_state(umd::ClockState::BUSY);
-        } else {
-            tt_device->set_clock_state(umd::ClockState::IDLE);
-            tt_device->set_power_state(umd::PowerState::LOW);
+        umd::Chip* chip = this->driver_->get_chip(mmio_device_id);
+        umd::TTDevice* tt_device = chip->get_tt_device();
+        tt_device->set_power_state(umd::PowerState::HIGH);
+        // The release powered the GDDR PHY down, so wait for DRAM to train again before anything reaches it, as UMD
+        // does when it first powers a chip up.
+        const umd::SocDescriptor& soc_desc = chip->get_soc_descriptor();
+        const size_t dram_harvesting_mask = soc_desc.get_harvesting_masks().dram_harvesting_mask;
+        const size_t num_dram_channels = std::min(
+            static_cast<size_t>(tt_device->get_architecture_implementation()->get_dram_banks_number()),
+            soc_desc.get_dram_cores().size());
+        for (size_t dram_channel = 0; dram_channel < num_dram_channels; dram_channel++) {
+            if (dram_harvesting_mask & (size_t{1} << dram_channel)) {
+                continue;
+            }
+            tt_device->wait_dram_channel_training(static_cast<uint32_t>(dram_channel));
         }
+        tt_device->set_clock_state(umd::ClockState::BUSY);
     }
+    device_power_released_ = false;
 }
 
 void Cluster::apply_tdp_limit_override() {
@@ -663,6 +673,14 @@ void Cluster::start_driver(umd::DeviceParams& device_params) const {
 
 Cluster::~Cluster() {
     log_info(tt::LogDevice, "Closing user mode device drivers");
+    if (device_power_released_) {
+        // UMD's close resets the Tensix cores unless AICLK is at its minimum, and a write to a gated tile hangs the
+        // chip. The release left AICLK at the minimum, so the reset is skipped; powering the domains back up (but not
+        // the clock) keeps those writes safe even if AICLK didn't settle there. UMD's close then votes them down.
+        for (const ChipId mmio_device_id : this->driver_->get_target_mmio_device_ids()) {
+            this->driver_->get_chip(mmio_device_id)->get_tt_device()->set_power_state(umd::PowerState::HIGH);
+        }
+    }
     this->driver_->close_device();
 
     this->sdesc_per_chip_.clear();
