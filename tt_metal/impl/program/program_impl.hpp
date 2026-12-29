@@ -227,19 +227,41 @@ struct PerCoreTensorRange {
     DeviceAddr address = 0;
 };
 
+// Lightweight bind-time record captured on ProgramImpl without allocator locks or heap allocations.
+// Promoted to a full BoundTensorFootprint only when recorded into a command list.
+struct BoundTensorBinding {
+    BufferType buffer_type = BufferType::DRAM;
+    DeviceAddr address = 0;
+    DeviceAddr size_per_bank = 0;
+    std::optional<size_t> buffer_id;
+    std::optional<SubDeviceId> sub_device_id;
+    bool per_core_allocation = false;
+    bool range_lockstep_allocation = false;
+    // Populated only for per-core or range-lockstep L1/L1_SMALL buffers so command-list capture can extract core
+    // scopes and per-core addresses without paying for heap allocations on every eager Program bind.
+    std::weak_ptr<const distributed::MeshBuffer> mesh_buffer;
+};
+
+// Lightweight bind-time record for a bound SRAMArenaParameter (zero heap allocations, zero allocator locks).
+struct BoundSRAMArenaBinding {
+    DeviceAddr address = 0;
+    DeviceAddr size_per_bank = 0;
+    std::optional<size_t> buffer_id;
+};
+
 // The device memory a bound TensorParameter or program buffer occupies, whether or not an allocation backs it.
 struct BoundTensorFootprint {
     BufferType buffer_type = BufferType::DRAM;
     DeviceAddr address = 0;
     DeviceAddr size_per_bank = 0;
-    // Allocator-reserved block size per bank (may exceed size_per_bank due to DRAM-alignment padding). When unset,
-    // verification rounds size_per_bank up to the allocator's dram_alignment.
-    std::optional<DeviceAddr> allocated_size_per_bank;
     // MeshBuffer::unique_id() of the tensor's allocation when it was bound. Empty when the tensor does not own its
     // allocation.
     std::optional<size_t> buffer_id;
     // Sub-device whose local allocator owns this buffer, when allocated on a sub-device local allocator.
     std::optional<SubDeviceId> sub_device_id;
+    // Physical device ID when this footprint is owned directly by a physical IDevice allocator (e.g., a borrowed
+    // CrossNodeDFB data buffer), rather than a MeshDevice allocator.
+    std::optional<ChipId> owner_device_id;
     // Narrowed L1/L1_SMALL core scope for per-core or range-lockstep allocations (nullopt for full-lockstep /
     // interleaved access).
     std::optional<CoreRangeSet> cores;
@@ -252,8 +274,15 @@ struct BoundTensorFootprint {
     std::vector<PerCoreTensorRange> per_core_ranges;
 };
 
+BoundTensorBinding make_bound_tensor_binding(const MeshTensor& tensor);
+BoundTensorFootprint make_bound_buffer_footprint(
+    const distributed::MeshBuffer& mesh_buffer,
+    const std::optional<distributed::MeshCoordinateRangeSet>& device_ranges = std::nullopt);
 BoundTensorFootprint make_bound_tensor_footprint(
     const MeshTensor& tensor, const std::optional<distributed::MeshCoordinateRangeSet>& device_ranges = std::nullopt);
+BoundTensorFootprint make_bound_tensor_footprint(
+    const BoundTensorBinding& binding,
+    const std::optional<distributed::MeshCoordinateRangeSet>& device_ranges = std::nullopt);
 
 // The internal implementation of the Program class. Program is a view of this class that's usable by API clients.
 class ProgramImpl : public std::enable_shared_from_this<ProgramImpl> {
@@ -482,8 +511,6 @@ public:
         experimental::PrefetcherPipeIdentity pipe_identity{0};
         // The bound pipe's num_credit_lanes(). On a sender-only slot it can differ from the slot's.
         uint32_t num_credit_lanes = 1;
-        // Non-owning liveness record captured when the pipe binds, used by checked command-list replay.
-        std::optional<experimental::PrefetcherPipeLivenessRecord> liveness_record;
         bool is_bound() const { return pipe_identity != experimental::PrefetcherPipeIdentity{0}; }
     };
 
@@ -648,6 +675,8 @@ public:
         // may replace it only with a pipe of the same bound_pipe_key.
         experimental::PrefetcherPipeIdentity bound_pipe_identity{0};
         PrefetcherPipeBindingKey bound_pipe_key;
+        // Non-owning liveness record captured once when the pipe binds, used by checked command-list replay.
+        std::optional<experimental::PrefetcherPipeLivenessRecord> liveness_record;
         bool is_bound() const { return bound_pipe_identity != experimental::PrefetcherPipeIdentity{0}; }
         // Whether `pipe` may be bound: nothing is bound yet, it is the bound pipe, or it matches the
         // bound pipe's key.
@@ -762,6 +791,7 @@ public:
         experimental::SRAMArenaProperties properties;
         // invariant: The device outlives the program.
         std::reference_wrapper<const distributed::MeshDevice> device;
+        std::optional<BoundSRAMArenaBinding> bound;
     };
 
     // Declare the required properties and device for a named allocation argument.
@@ -771,6 +801,9 @@ public:
         const std::string& name,
         const experimental::SRAMArenaProperties& properties,
         const distributed::MeshDevice& device);
+
+    // Record the most recently bound SRAMArena for a registered parameter. Ignores unregistered names.
+    void set_bound_sram_arena(const std::string& name, const BoundSRAMArenaBinding& binding);
 
     // Return the program's SRAMArena parameter declarations.
     const std::unordered_map<std::string, RegisteredSRAMArenaParameter>& get_sram_arena_parameters() const;
@@ -807,10 +840,10 @@ public:
     // Returns nullptr if name is not registered (caller validates).
     const RegisteredMeshSocketParameter* get_mesh_socket_parameter(const std::string& name) const;
     std::vector<std::string> get_registered_mesh_socket_parameter_names() const;
-    // Footprint of the tensor most recently bound to a registered parameter. The setter ignores unregistered names;
-    // the getter returns nullptr if no tensor has been bound.
-    void set_bound_tensor_footprint(const std::string& name, const BoundTensorFootprint& footprint);
-    const BoundTensorFootprint* get_bound_tensor_footprint(const std::string& name) const;
+    // Lightweight binding of the tensor most recently bound to a registered parameter. The setter ignores unregistered
+    // names; the getter returns nullptr if no tensor has been bound.
+    void set_bound_tensor_binding(const std::string& name, BoundTensorBinding binding);
+    const BoundTensorBinding* get_bound_tensor_binding(const std::string& name) const;
 
     // Identifies the tensor storage or SRAM arena allocation used by a DFB.
     struct DFBStorageBinding {
@@ -1044,7 +1077,7 @@ private:
         struct RegisteredTensorParameter {
             TensorSpec spec;
             TensorSpecRelaxations relaxations;
-            std::optional<BoundTensorFootprint> bound;
+            std::optional<BoundTensorBinding> bound;
         };
         std::unordered_map<std::string, RegisteredTensorParameter> tensor_parameter_layouts;
         std::unordered_map<std::string, RegisteredSRAMArenaParameter> sram_arena_parameters;

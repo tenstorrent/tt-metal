@@ -789,10 +789,10 @@ CommandList::~CommandList() {
     [[maybe_unused]] const auto drained = std::move(metal_list_);
 }
 
-void CommandList::enqueue(bool blocking, bool check_dram_overlap) {
+void CommandList::enqueue(bool blocking, bool check_memory_hazards) {
     ZoneScoped;
     device_operation::detail::throw_if_recording_command_list("CommandList::enqueue");
-    metal::EnqueueCommandList(command_queue(), metal_list_, blocking, check_dram_overlap);
+    metal::EnqueueCommandList(command_queue(), metal_list_, blocking, check_memory_hazards);
 }
 
 void CommandList::update_args(const std::unordered_map<std::string, CmdListValue>& values, bool blocking) {

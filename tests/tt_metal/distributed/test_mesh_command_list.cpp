@@ -1525,7 +1525,7 @@ TEST_F(CommandListTest, AllowsTemporaryTensorLifetimeDuringBuild) {
     // Checked replay accepts this: nothing occupies the input's freed range, and the live output exactly fills its own.
     auto& cq = mesh_device_->mesh_command_queue(0);
     auto command_list = builder.build(cq);
-    EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true);
+    EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_memory_hazards=*/true);
 
     std::vector<uint32_t> result(total_bytes / sizeof(uint32_t));
     ::tt::tt_metal::enqueue_read_tensor(cq, output, reinterpret_cast<std::byte*>(result.data()));
@@ -1566,8 +1566,8 @@ TEST_F(CommandListTest, CheckedReplayAcceptsOnlyFreeOrExactRanges) {
     CommandListBuilder builder(*mesh_device_);
     builder.add(cq, workload, patchable_input(workload.get_programs().begin()->second, input_param));
     auto command_list = builder.build(cq);
-    auto replay = [&](bool check_dram_overlap) {
-        EnqueueCommandList(cq, command_list, /*blocking=*/true, check_dram_overlap);
+    auto replay = [&](bool check_memory_hazards) {
+        EnqueueCommandList(cq, command_list, /*blocking=*/true, check_memory_hazards);
     };
     auto make_data = [&](uint32_t first) {
         std::vector<uint32_t> data(input_spec.logical_shape()[0] * kPageSize / sizeof(uint32_t));
@@ -1582,7 +1582,7 @@ TEST_F(CommandListTest, CheckedReplayAcceptsOnlyFreeOrExactRanges) {
         {
             testing::internal::CaptureStdout();
             auto restore_stdout = ttsl::make_cleanup([&] { warnings = testing::internal::GetCapturedStdout(); });
-            replay(/*check_dram_overlap=*/true);
+            replay(/*check_memory_hazards=*/true);
         }
         return warnings;
     };
@@ -1598,7 +1598,7 @@ TEST_F(CommandListTest, CheckedReplayAcceptsOnlyFreeOrExactRanges) {
     // An allocation outside every recorded range never matters.
     {
         const auto unrelated = allocate_dram(*mesh_device_, 2);
-        replay(/*check_dram_overlap=*/true);
+        replay(/*check_memory_hazards=*/true);
     }
 
     // Free the input and fill its slot exactly with other allocations. The check identifies a slot by its address and
@@ -1689,7 +1689,7 @@ TEST_F(CommandListTest, CheckedReplayAcceptsOnlyFreeOrExactRanges) {
             intruders[i].reset();
         }
         EXPECT_THAT(
-            [&] { replay(/*check_dram_overlap=*/true); },
+            [&] { replay(/*check_memory_hazards=*/true); },
             ThrowsMessage<std::runtime_error>(HasSubstr("does not exactly match")));
         intruders.clear();
         for (const auto slot : overlap.freed) {
@@ -1704,7 +1704,7 @@ TEST_F(CommandListTest, CheckedReplayAcceptsOnlyFreeOrExactRanges) {
     {
         const auto intruder = allocate_dram(*mesh_device_, 2);
         ASSERT_EQ(offset_of(intruder->address()), 2u);
-        EXPECT_NO_THROW(replay(/*check_dram_overlap=*/false));
+        EXPECT_NO_THROW(replay(/*check_memory_hazards=*/false));
     }
     restore_slot(Slot::T);
 
@@ -2176,7 +2176,7 @@ TEST_F(CommandListTest, CheckedReplayChecksL1TensorOverlaps) {
     auto command_list = builder.build(cq);
 
     // Original L1 allocations are exact matches: checked replay passes.
-    EXPECT_NO_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true));
+    EXPECT_NO_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_memory_hazards=*/true));
 
     // Free input, then allocate a smaller L1 buffer (1 page/bank vs 2 pages/bank) that lands inside the freed range.
     input.reset();
@@ -2193,7 +2193,7 @@ TEST_F(CommandListTest, CheckedReplayChecksL1TensorOverlaps) {
     ASSERT_LT(partial_addr, orig_input_addr + orig_input_size);
     ASSERT_GT(partial_addr + partial_size, orig_input_addr);
     EXPECT_THAT(
-        [&] { EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true); },
+        [&] { EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_memory_hazards=*/true); },
         ThrowsMessage<std::runtime_error>(HasSubstr("L1 range")));
 
     // Patching the parameter to a fresh live L1 tensor updates the tracked footprint and passes again.
@@ -2201,7 +2201,7 @@ TEST_F(CommandListTest, CheckedReplayChecksL1TensorOverlaps) {
     CmdListArgPatch patch;
     patch.tensor_args.emplace(CmdListTensorArgName{"in"}, std::cref(replacement));
     command_list.update_args(patch, /*blocking=*/true);
-    EXPECT_NO_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true));
+    EXPECT_NO_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_memory_hazards=*/true));
 }
 
 TEST_F(CommandListL1SmallTest, CheckedReplayChecksL1SmallTensorOverlaps) {
@@ -2229,7 +2229,7 @@ TEST_F(CommandListL1SmallTest, CheckedReplayChecksL1SmallTensorOverlaps) {
     CommandListBuilder builder(*mesh_device_);
     builder.add(cq, small_workload);
     auto small_list = builder.build(cq);
-    EXPECT_NO_THROW(EnqueueCommandList(cq, small_list, /*blocking=*/true, /*check_dram_overlap=*/true));
+    EXPECT_NO_THROW(EnqueueCommandList(cq, small_list, /*blocking=*/true, /*check_memory_hazards=*/true));
 
     small_in.reset();
     const auto half_small_spec = TensorSpec(
@@ -2248,7 +2248,7 @@ TEST_F(CommandListL1SmallTest, CheckedReplayChecksL1SmallTensorOverlaps) {
     ASSERT_LT(partial_addr, orig_addr + orig_size);
     ASSERT_GT(partial_addr + partial_size, orig_addr);
     EXPECT_THAT(
-        [&] { EnqueueCommandList(cq, small_list, /*blocking=*/true, /*check_dram_overlap=*/true); },
+        [&] { EnqueueCommandList(cq, small_list, /*blocking=*/true, /*check_memory_hazards=*/true); },
         ThrowsMessage<std::runtime_error>(HasSubstr("L1_SMALL range")));
 }
 
@@ -2376,7 +2376,7 @@ TEST_F(CommandListTest, CheckedReplayRejectsEphemeralL1CollisionWithPersistentAr
         return builder.build(cq);
     }();
 
-    EXPECT_NO_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true));
+    EXPECT_NO_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_memory_hazards=*/true));
 
     // Allocate persistent L1 on kNode after ~ProgramImpl unsealed it: it lands inside the recorded DFB region.
     auto& persistent_l1 = mesh_device_->allocator_impl()->persistent_l1();
@@ -2385,10 +2385,10 @@ TEST_F(CommandListTest, CheckedReplayRejectsEphemeralL1CollisionWithPersistentAr
         const auto persistent_alloc = persistent_l1.allocate(CoreRangeSet(CoreRange(kNode)), alignment, alignment);
         auto release_alloc = ttsl::make_cleanup([&] { persistent_l1.deallocate(persistent_alloc.id); });
         EXPECT_THAT(
-            [&] { EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true); },
+            [&] { EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_memory_hazards=*/true); },
             ThrowsMessage<std::runtime_error>(HasSubstr("PersistentL1Arena")));
     }
-    EXPECT_NO_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true));
+    EXPECT_NO_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_memory_hazards=*/true));
 }
 
 TEST_F(CommandListTest, CheckedReplayRejectsReleasedPersistentPipeRingAndConfig) {
@@ -2477,7 +2477,7 @@ TEST_F(CommandListTest, CheckedReplayRejectsCrossNodeDfbBufferOverlapAfterProgra
     }();
 
     // After workload destruction, CrossNodeDFB's L1 buffers are freed; a free range passes checked replay.
-    EXPECT_NO_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true));
+    EXPECT_NO_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_memory_hazards=*/true));
 
     // Allocate a smaller L1 buffer that lands inside the freed CrossNodeDFB region.
     const uint32_t half_size = entry_size;
@@ -2495,10 +2495,10 @@ TEST_F(CommandListTest, CheckedReplayRejectsCrossNodeDfbBufferOverlapAfterProgra
     ASSERT_LT(intruder->address(), owned_data_addr + owned_data_size);
     ASSERT_GT(intruder->address() + intruder->aligned_size_per_bank(), owned_data_addr);
     EXPECT_THAT(
-        [&] { EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true); },
+        [&] { EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_memory_hazards=*/true); },
         ThrowsMessage<std::runtime_error>(HasSubstr("L1 range")));
     intruder.reset();
-    EXPECT_NO_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true));
+    EXPECT_NO_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_memory_hazards=*/true));
 }
 
 TEST_F(CommandListTest, CheckedReplayRejectsServiceCoreClaimedAfterBuild) {
@@ -2525,10 +2525,10 @@ TEST_F(CommandListTest, CheckedReplayRejectsServiceCoreClaimedAfterBuild) {
         svc.claim(device(mesh_device_), {*target_core});
         auto release_core = ttsl::make_cleanup([&] { svc.release(device(mesh_device_), {*target_core}); });
         EXPECT_THAT(
-            [&] { EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true); },
+            [&] { EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_memory_hazards=*/true); },
             ThrowsMessage<std::runtime_error>(HasSubstr("claimed as a service core")));
     }
-    EXPECT_NO_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true));
+    EXPECT_NO_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_memory_hazards=*/true));
 }
 
 TEST_F(CommandListTest, NestedCrossCorePersistentL1ArenaRangesAreDetected) {
@@ -2804,7 +2804,7 @@ TEST_F(CommandListMultiDeviceTest, CheckedReplayHybridIgnoresUnrelatedDeviceAndP
     EXPECT_EQ(partial_footprint.per_core_ranges.size(), 1u);
 
     // Checked replay on device (0, 0) must not be rejected due to per-core L1 on unrelated device (0, 1).
-    EXPECT_NO_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true));
+    EXPECT_NO_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_memory_hazards=*/true));
 }
 
 TEST_F(CommandListTest, CheckedReplayAcceptsLiveNonDramAlignedL1AndCrossNodeDfbConfig) {
@@ -2833,7 +2833,7 @@ TEST_F(CommandListTest, CheckedReplayAcceptsLiveNonDramAlignedL1AndCrossNodeDfbC
     CommandListBuilder builder(*mesh_device_);
     builder.add(cq, workload);
     auto command_list = builder.build(cq);
-    EXPECT_NO_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true));
+    EXPECT_NO_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_memory_hazards=*/true));
 
     // Also verify a non-dram_alignment-multiple L1 buffer directly: live exact match and same-size replacement pass,
     // while a smaller intruder fails.
@@ -2916,7 +2916,7 @@ TEST_F(CommandListL1SmallTest, CheckedReplayTracksRetargetedCrossNodeDfbPoolAndO
     auto command_list = builder.build(cq);
 
     // Live retargeted L1_SMALL ring passes checked replay.
-    EXPECT_NO_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true));
+    EXPECT_NO_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_memory_hazards=*/true));
 
     // Free the L1_SMALL ring and allocate a smaller L1_SMALL intruder at its address: checked replay must inspect
     // L1_SMALL (not config_buffer()'s L1 pool) and reject the overlap.
@@ -2929,7 +2929,7 @@ TEST_F(CommandListL1SmallTest, CheckedReplayTracksRetargetedCrossNodeDfbPoolAndO
             .sharding_args = BufferShardingArgs(ring_shard, TensorMemoryLayout::HEIGHT_SHARDED)},
         mesh_device_.get());
     EXPECT_THAT(
-        [&] { EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true); },
+        [&] { EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_memory_hazards=*/true); },
         ThrowsMessage<std::runtime_error>(HasSubstr("L1_SMALL range")));
 }
 
@@ -3014,7 +3014,7 @@ TEST_F(CommandListMultiDeviceTest, CheckedReplayHybridScopesBoundLockstepL1ToPro
         mesh_device_.get(),
         dev1);
 
-    EXPECT_NO_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true));
+    EXPECT_NO_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_memory_hazards=*/true));
 
     // Patching "in" via update_args() must preserve the slot's device_range scoping.
     unrelated_dev1_buf.reset();
@@ -3028,7 +3028,7 @@ TEST_F(CommandListMultiDeviceTest, CheckedReplayHybridScopesBoundLockstepL1ToPro
         DeviceLocalBufferConfig{.page_size = kPageSize, .buffer_type = BufferType::L1, .sharding_args = per_core_args},
         mesh_device_.get(),
         dev1);
-    EXPECT_NO_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true));
+    EXPECT_NO_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_memory_hazards=*/true));
 }
 
 TEST_F(CommandListTest, CheckedReplayReportsSubDeviceManagerMismatchBeforeOverlapCheck) {
@@ -3062,7 +3062,7 @@ TEST_F(CommandListTest, CheckedReplayReportsSubDeviceManagerMismatchBeforeOverla
     // rather than inspecting the wrong manager's allocators first.
     mesh_device_->load_sub_device_manager(manager_b);
     EXPECT_THAT(
-        [&] { EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true); },
+        [&] { EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_memory_hazards=*/true); },
         ThrowsMessage<std::runtime_error>(HasSubstr("active sub-device manager changed")));
 }
 
@@ -3099,7 +3099,7 @@ TEST_F(CommandListTest, CheckedReplayHandlesSubDeviceManagerWithZeroLocalL1) {
     auto command_list = builder.build(cq);
 
     // Sub-device 0 has no local L1 allocator (local_l1_size == 0); checked replay must skip it instead of throwing.
-    EXPECT_NO_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true));
+    EXPECT_NO_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_memory_hazards=*/true));
 }
 
 TEST_F(CommandListTest, CheckedReplayNonOwningL1ViewUsesViewSizeNotParentSize) {
@@ -3133,7 +3133,6 @@ TEST_F(CommandListTest, CheckedReplayNonOwningL1ViewUsesViewSizeNotParentSize) {
 
     const auto view_footprint = ::tt::tt_metal::detail::make_bound_buffer_footprint(*view);
     EXPECT_FALSE(view_footprint.buffer_id.has_value());
-    EXPECT_TRUE(view_footprint.allocated_size_per_bank.has_value());
     // While the larger parent is live at base_addr, the smaller view footprint must reject the size mismatch.
     EXPECT_THAT(
         [&] {
@@ -3141,7 +3140,7 @@ TEST_F(CommandListTest, CheckedReplayNonOwningL1ViewUsesViewSizeNotParentSize) {
         },
         ThrowsMessage<std::runtime_error>(HasSubstr("L1 range")));
 
-    // CrossNodeDFB retargeted onto a non-owning view must also leave data_allocated_size_per_bank() unset.
+    // CrossNodeDFB retargeted onto a non-owning view must leave data_buffer_id() unset.
     const MeshCoordinateRange device_range(mesh_device_->shape());
     auto program = m2::BuildProgramFromSpec(*mesh_device_, device_range, make_l1_write_spec("non_owning_cross_node"));
     const uint8_t slot =
@@ -3149,7 +3148,6 @@ TEST_F(CommandListTest, CheckedReplayNonOwningL1ViewUsesViewSizeNotParentSize) {
     UpdateDynamicCrossNodeDFBAddress(program, slot, *view->get_reference_buffer());
     const auto& gdfb = program.impl().get_cross_node_dfb(slot);
     EXPECT_FALSE(gdfb.data_buffer_id().has_value());
-    EXPECT_FALSE(gdfb.data_allocated_size_per_bank().has_value());
 
     m2::ProgramRunArgs args;
     args.kernel_run_args = {m2::ProgramRunArgs::KernelRunArgs{
@@ -3167,7 +3165,7 @@ TEST_F(CommandListTest, CheckedReplayNonOwningL1ViewUsesViewSizeNotParentSize) {
 
     // Larger live parent at base_addr is rejected; freeing parent and allocating a view-sized replacement passes.
     EXPECT_THAT(
-        [&] { EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true); },
+        [&] { EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_memory_hazards=*/true); },
         ThrowsMessage<std::runtime_error>(HasSubstr("L1 range")));
 
     parent.reset();
@@ -3182,7 +3180,7 @@ TEST_F(CommandListTest, CheckedReplayNonOwningL1ViewUsesViewSizeNotParentSize) {
     auto view_sized_replacement =
         MeshBuffer::create(ReplicatedBufferConfig{.size = view_ring_size * 2}, view_sized_config, mesh_device_.get());
     ASSERT_EQ(view_sized_replacement->address(), base_addr);
-    EXPECT_NO_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true));
+    EXPECT_NO_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_memory_hazards=*/true));
     view_sized_replacement.reset();
     upper_half_filler.reset();
 
@@ -3207,7 +3205,7 @@ TEST_F(CommandListTest, CheckedReplayNonOwningL1ViewUsesViewSizeNotParentSize) {
         mesh_device_.get(),
         owned_l1->address());
     const auto non_owning_fp = ::tt::tt_metal::detail::make_bound_buffer_footprint(*non_owning_l1);
-    EXPECT_TRUE(non_owning_fp.allocated_size_per_bank.has_value());
+    EXPECT_FALSE(non_owning_fp.buffer_id.has_value());
     EXPECT_NO_THROW(
         ::tt::tt_metal::detail::verify_bound_tensor_footprints(*mesh_device_, {non_owning_fp}, "Command-list"));
 }
@@ -3519,7 +3517,6 @@ TEST_F(CommandListTest, CheckedReplayHybridNonOwningMultiPageViewUsesAggregateDr
     const DeviceAddr expected_hybrid_reservation = tt::align(num_pages * page_size, alloc_cfg.dram_alignment);
     ASSERT_LT(expected_hybrid_reservation, num_pages * tt::align(page_size, alloc_cfg.dram_alignment));
     EXPECT_FALSE(view_fp.buffer_id.has_value());
-    EXPECT_EQ(view_fp.allocated_size_per_bank, expected_hybrid_reservation);
     EXPECT_NO_THROW(::tt::tt_metal::detail::verify_bound_tensor_footprints(*mesh_device_, {view_fp}, "Command-list"));
 }
 
@@ -3681,6 +3678,108 @@ TEST_F(CommandListMultiDeviceTest, CheckedReplayHybridOutOfRangePerCoreFootprint
     ASSERT_LT(smaller_lockstep->address(), scoped_fp.address + scoped_fp.size_per_bank);
     ASSERT_GT(smaller_lockstep->address() + smaller_lockstep->aligned_size_per_bank(), scoped_fp.address);
     EXPECT_NO_THROW(::tt::tt_metal::detail::verify_bound_tensor_footprints(*mesh_device_, {scoped_fp}, "Command-list"));
+}
+
+TEST_F(CommandListTest, CheckedReplayDetectsSRAMArenaParameterOverlap) {
+    auto& cq = mesh_device_->mesh_command_queue(0);
+    const MeshCoordinateRange device_range(mesh_device_->shape());
+
+    auto program = m2::BuildProgramFromSpec(*mesh_device_, device_range, make_arena_scratchpad_spec("arena_hazard"));
+    auto arena = std::make_optional(SRAMArena::allocate(*mesh_device_, LockstepSRAMArenaProperties{4096}));
+    m2::ProgramRunArgs run_args;
+    run_args.advanced_options.sram_arena_args = {{SRAMArenaParamName{"arena"}, *arena}};
+    program.set_program_run_args(run_args);
+
+    MeshWorkload workload;
+    workload.add_program(device_range, std::move(program));
+
+    CommandListBuilder builder(*mesh_device_);
+    builder.add(cq, workload);
+    auto command_list = builder.build(cq);
+
+    // Live arena passes checked replay cleanly.
+    EXPECT_NO_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_memory_hazards=*/true));
+
+    // Releasing the arena leaves the range free, which passes checked replay.
+    arena.reset();
+    EXPECT_NO_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_memory_hazards=*/true));
+
+    // Allocating a smaller L1 buffer overlapping the freed arena's range must fail checked replay.
+    const CoreRangeSet single_core(CoreRange(kNode, kNode));
+    const ShardSpecBuffer shard(single_core, {1, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {1, 1});
+    auto smaller_l1 = MeshBuffer::create(
+        ReplicatedBufferConfig{.size = 2048},
+        DeviceLocalBufferConfig{
+            .page_size = 2048,
+            .buffer_type = BufferType::L1,
+            .sharding_args = BufferShardingArgs(shard, TensorMemoryLayout::HEIGHT_SHARDED)},
+        mesh_device_.get());
+    EXPECT_THAT(
+        [&] { EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_memory_hazards=*/true); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("L1 range")));
+}
+
+TEST_F(CommandListTest, CheckedReplayBorrowedPhysicalDeviceCrossNodeDfbTracksOwnerDeviceId) {
+    const auto grid = mesh_device_->compute_with_storage_grid_size();
+    if (grid.x < 2) {
+        GTEST_SKIP() << "Requires at least 2 worker cores";
+    }
+    auto& cq = mesh_device_->mesh_command_queue(0);
+    const MeshCoordinateRange device_range(mesh_device_->shape());
+    const CoreCoord sender{0, 0};
+    const CoreRangeSet receivers(CoreRange({1, 0}, {1, 0}));
+    const CoreRangeSet all_cores = CoreRangeSet(CoreRange(sender, sender)).merge(receivers);
+    constexpr uint32_t entry_size = 1024;
+    constexpr uint32_t num_entries = 2;
+    constexpr uint32_t ring_size = entry_size * num_entries;
+
+    IDevice* phys_dev = mesh_device_->impl().get_device(MeshCoordinate{0, 0});
+    ASSERT_NE(phys_dev, nullptr);
+    const ShardSpecBuffer ring_shard(all_cores, {1, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {2, 1});
+    auto phys_data_buf = Buffer::create(
+        phys_dev,
+        ring_size * 2,
+        ring_size,
+        BufferType::L1,
+        BufferShardingArgs(ring_shard, TensorMemoryLayout::HEIGHT_SHARDED));
+
+    auto program =
+        m2::BuildProgramFromSpec(*mesh_device_, device_range, make_l1_write_spec("borrowed_phys_cross_node"));
+    const uint8_t slot =
+        CreateCrossNodeDFB(program, *mesh_device_, sender, receivers, entry_size, num_entries, *phys_data_buf);
+    const auto& gdfb = program.impl().get_cross_node_dfb(slot);
+    EXPECT_EQ(gdfb.data_owner_device_id(), phys_dev->id());
+    EXPECT_EQ(gdfb.data_buffer_id(), phys_data_buf->unique_id());
+
+    m2::ProgramRunArgs args;
+    args.kernel_run_args = {m2::ProgramRunArgs::KernelRunArgs{
+        .kernel = m2::KernelSpecName{kKernelName},
+        .runtime_arg_values = m2::MakeRuntimeArgsForSingleNode(kNode, {{"address", kAddressA}}),
+        .common_runtime_arg_values = {{"value", kValueA}},
+    }};
+    program.set_program_run_args(args);
+
+    MeshWorkload workload;
+    workload.add_program(device_range, std::move(program));
+
+    CommandListBuilder builder(*mesh_device_);
+    builder.add(cq, workload);
+    auto command_list = builder.build(cq);
+
+    // Live physical-device data buffer passes checked replay cleanly.
+    EXPECT_NO_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_memory_hazards=*/true));
+
+    // Freeing and allocating a smaller physical-device L1 buffer overlapping the ring must fail checked replay.
+    phys_data_buf.reset();
+    auto smaller_phys_buf = Buffer::create(
+        phys_dev,
+        entry_size * 2,
+        entry_size,
+        BufferType::L1,
+        BufferShardingArgs(ring_shard, TensorMemoryLayout::HEIGHT_SHARDED));
+    EXPECT_THAT(
+        [&] { EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_memory_hazards=*/true); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("L1 range")));
 }
 
 }  // namespace

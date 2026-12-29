@@ -112,6 +112,7 @@ PersistentL1Arena::Allocation PersistentL1Arena::allocate(
         regions.insert(pos, region);
     }
     allocations_.emplace(allocation_id, AllocationRecord{cores, candidate, size});
+    allocation_count_.store(allocations_.size(), std::memory_order_release);
     return Allocation{allocation_id, candidate, size};
 }
 
@@ -137,6 +138,7 @@ void PersistentL1Arena::deallocate(uint64_t allocation_id) {
         }
     }
     allocations_.erase(allocation_it);
+    allocation_count_.store(allocations_.size(), std::memory_order_release);
 }
 
 DeviceAddr PersistentL1Arena::high_water_mark(const CoreRangeSet& cores) const {

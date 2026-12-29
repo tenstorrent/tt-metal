@@ -3984,7 +3984,7 @@ TEST_F(PrefetcherPipeFixture, PrefetcherPipe_CommandList_PatchesPipeAndRelayAddr
         for (const auto& pipe : unused) {
             prefetcher_pipe_test::zero_receiver_rings(device, pipe);
         }
-        EnqueueCommandList(cq, list, /*blocking=*/true, /*check_dram_overlap=*/true);
+        EnqueueCommandList(cq, list, /*blocking=*/true, /*check_memory_hazards=*/true);
         EXPECT_EQ(
             verify_relay_results(
                 device, receivers, result_addr, 1, m2::DFBAccessPattern::STRIDED, total_entries, total_entries),
@@ -4045,7 +4045,7 @@ TEST_F(PrefetcherPipeFixture, PrefetcherPipe_CommandList_PatchesPipeAndRelayAddr
 
     EXPECT_NO_THROW(expect_replay_uses(list, moved, pipes));
     try {
-        EnqueueCommandList(cq, unpatched, /*blocking=*/true, /*check_dram_overlap=*/true);
+        EnqueueCommandList(cq, unpatched, /*blocking=*/true, /*check_memory_hazards=*/true);
         FAIL() << "Checked replay accepted destroyed pipes";
     } catch (const std::exception& e) {
         EXPECT_NE(std::string(e.what()).find("destroyed or detached"), std::string::npos) << e.what();

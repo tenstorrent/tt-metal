@@ -33,8 +33,6 @@ struct EphemeralL1Region {
 // Aggregated ephemeral L1 regions across all recorded programs in a command list or trace.
 struct EphemeralL1Footprints {
     std::vector<EphemeralL1Region> regions;
-    // Deduplicated sub-device IDs covered by `regions`, for O(1) lockstep frontier queries.
-    std::vector<SubDeviceId> sub_device_ids;
     DeviceAddr max_end = 0;
 
     bool empty() const { return regions.empty(); }
@@ -55,8 +53,12 @@ RecordedCoreUsage make_recorded_core_usage(
 
 // Fails if any recorded ephemeral L1 region (static CB, DFB, or scratchpad) overlaps a live L1 allocation (global,
 // sub-device local, or per-core HYBRID), L1_SMALL allocation, or PersistentL1Arena allocation.
+// When ignore_corruptible is true (trace replay), live buffers explicitly acknowledged as corruptible are skipped.
 void verify_ephemeral_l1_footprints(
-    const distributed::MeshDevice& mesh_device, const EphemeralL1Footprints& footprints, std::string_view caller);
+    const distributed::MeshDevice& mesh_device,
+    const EphemeralL1Footprints& footprints,
+    std::string_view caller,
+    bool ignore_corruptible = false);
 
 // Fails if any recorded (device, core) has been claimed as a service core since build/capture.
 void verify_no_service_cores_claimed(

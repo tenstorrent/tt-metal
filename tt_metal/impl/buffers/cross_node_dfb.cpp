@@ -228,7 +228,7 @@ void CrossNodeDFB::setup_buffers(BufferType buffer_type) {
     data_buffer_type_ = buffer_type;
     data_sub_device_id_ = std::nullopt;
     data_buffer_id_ = owned_dfb_buffer_->unique_id();
-    data_allocated_size_per_bank_ = device_->allocator_impl()->get_allocation_size(buffer_type, data_address_);
+    data_owner_device_id_.reset();
     allocate_config_buffer(buffer_type);
     build_config_pages();
 }
@@ -284,12 +284,10 @@ void CrossNodeDFB::record_borrowed_data_metadata(const Buffer& data_buffer) {
     data_buffer_type_ = data_buffer.buffer_type();
     data_sub_device_id_ = data_buffer.impl().owner_sub_device_id();
     data_buffer_id_ = data_buffer.impl().owner_buffer_id();
-    if (data_buffer_id_.has_value()) {
-        const auto& target_allocator =
-            data_sub_device_id_.has_value() ? device_->allocator_impl(*data_sub_device_id_) : device_->allocator_impl();
-        data_allocated_size_per_bank_ = target_allocator->get_allocation_size(data_buffer_type_, data_address_);
-    } else {
-        data_allocated_size_per_bank_ = std::nullopt;
+    data_owner_device_id_.reset();
+    if (data_buffer.device() != nullptr && data_buffer.device() != device_ &&
+        data_buffer.impl().allocator_ == data_buffer.device()->allocator_impl().get()) {
+        data_owner_device_id_ = data_buffer.device()->id();
     }
 }
 

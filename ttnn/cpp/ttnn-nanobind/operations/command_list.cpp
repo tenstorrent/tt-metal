@@ -166,14 +166,14 @@ void py_module_types(nb::module_& mod) {
             &CommandList::enqueue,
             nb::kw_only(),
             nb::arg("blocking") = true,
-            nb::arg("check_dram_overlap") = false,
+            nb::arg("check_memory_hazards") = false,
             nb::call_guard<nb::gil_scoped_release>(),
             R"doc(
                 Replays the command list on the command queue it was built for.
 
                 Keyword Args:
                     blocking (bool): Whether to wait for the replay to complete. Defaults to ``True``.
-                    check_dram_overlap (bool): Before enqueueing, check all recorded memory hazards (DRAM, L1, and
+                    check_memory_hazards (bool): Before enqueueing, check all recorded memory hazards (DRAM, L1, and
                         L1_SMALL tensor ranges, CrossNodeDFB buffers, static CB/DFB/scratchpad regions, service-core
                         claims, and PrefetcherPipe liveness). For tensor/buffer ranges, a free range passes; an exact
                         match to one live allocation passes (with a warning unless it is the bound buffer's own

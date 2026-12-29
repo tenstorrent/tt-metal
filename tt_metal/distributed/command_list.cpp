@@ -579,31 +579,6 @@ FDMeshCommandQueue& as_fd_queue(MeshCommandQueue& cq) {
     return *fd_cq;
 }
 
-void validate_no_service_cores(MeshWorkload& workload, MeshDevice& mesh_device) {
-    auto& service_core_manager = mesh_device.impl().metal_context().get_service_core_manager();
-    if (!service_core_manager.impl().has_any_claims()) {
-        return;
-    }
-    for (auto& [device_range, program] : workload.get_programs()) {
-        const auto logical_cores = program.impl().logical_cores();
-        for (const auto& coord : device_range) {
-            auto* device = mesh_device.impl().get_device(coord);
-            if (device == nullptr) {
-                continue;
-            }
-            for (const auto& per_type : logical_cores) {
-                for (const auto& core : per_type) {
-                    TT_FATAL(
-                        !service_core_manager.impl().is_service_core(device->id(), core),
-                        "Command lists do not support workloads targeting service core {} on device {}",
-                        core,
-                        device->id());
-                }
-            }
-        }
-    }
-}
-
 }  // namespace
 
 namespace detail {
@@ -696,7 +671,7 @@ public:
     ~Impl();
 
     void deallocate();
-    void replay(bool blocking, bool check_dram_overlap) const;
+    void replay(bool blocking, bool check_memory_hazards) const;
     void update_args(const CmdListArgPatch& patch, bool blocking);
     MeshDevice& get_device() const;
     MeshCommandQueue& get_command_queue() const;
@@ -784,15 +759,15 @@ void CommandList::Impl::verify_no_dram_overlap() const {
     detail::verify_prefetcher_pipe_liveness(*mesh_device, registry.prefetcher_pipe_records, "Command-list replay");
 }
 
-void CommandList::Impl::replay(bool blocking, bool check_dram_overlap) const {
+void CommandList::Impl::replay(bool blocking, bool check_memory_hazards) const {
     validate();
     // Run overlap validation and prefetcher replay under the CQ API lock, after trace-capture and active
     // sub-device-manager checks pass, and ahead of command submission so a rejected list queues nothing and concurrent
     // replays reach the pipes in the order their consumers run.
     std::function<void()> before_submit;
-    if (check_dram_overlap || !tensor_prefetcher_requests.requests.empty()) {
-        before_submit = [this, check_dram_overlap] {
-            if (check_dram_overlap) {
+    if (check_memory_hazards || !tensor_prefetcher_requests.requests.empty()) {
+        before_submit = [this, check_memory_hazards] {
+            if (check_memory_hazards) {
                 verify_no_dram_overlap();
             }
             if (!tensor_prefetcher_requests.requests.empty()) {
@@ -865,11 +840,22 @@ void CommandList::Impl::update_args(const CmdListArgPatch& patch, bool blocking)
             TT_FATAL(tensor_words.size() == target.num_words, "Command-list tensor parameter '{}' changed size", *name);
             stage(target, tensor_words);
         }
-        for (const size_t slot : registry.tensor_region_slots.at(name)) {
-            staged_regions.emplace_back(
-                slot,
-                ::tt::tt_metal::detail::make_bound_tensor_footprint(
-                    tensor, registry.tensor_regions[slot].device_ranges));
+        const auto& slots = registry.tensor_region_slots.at(name);
+        if (!slots.empty()) {
+            const auto base_footprint = ::tt::tt_metal::detail::make_bound_tensor_footprint(tensor);
+            for (const size_t slot : slots) {
+                auto scoped = base_footprint;
+                scoped.device_ranges = registry.tensor_regions[slot].device_ranges;
+                if (scoped.device_ranges.has_value() && !scoped.per_core_ranges.empty()) {
+                    const auto& ranges = scoped.device_ranges->ranges();
+                    std::erase_if(scoped.per_core_ranges, [&](const auto& entry) {
+                        return std::none_of(ranges.begin(), ranges.end(), [&](const auto& range) {
+                            return range.contains(entry.device_coord);
+                        });
+                    });
+                }
+                staged_regions.emplace_back(slot, std::move(scoped));
+            }
         }
     }
 
@@ -1554,7 +1540,12 @@ void CommandListBuilderImpl::add(
     TT_FATAL(
         mesh_device.get_active_sub_device_manager_id() == sub_device_manager_id,
         "The active sub-device manager changed while recording a command list");
-    validate_no_service_cores(workload, mesh_device);
+    std::vector<RecordedCoreUsage> new_recorded_cores;
+    new_recorded_cores.reserve(workload.get_programs().size());
+    for (auto& [device_range, program] : workload.get_programs()) {
+        new_recorded_cores.push_back(make_recorded_core_usage(device_range, program.impl()));
+    }
+    verify_no_service_cores_claimed(mesh_device, new_recorded_cores, "Command list build");
 
     auto binary_buffer = workload.impl().prepare_for_command_list(binary_upload_cq);
 
@@ -1607,7 +1598,6 @@ void CommandListBuilderImpl::add(
 
     std::vector<BoundTensorFootprint> new_regions;
     std::vector<BoundTensorFootprint> new_auxiliary_regions;
-    std::vector<RecordedCoreUsage> new_recorded_cores;
     std::vector<experimental::PrefetcherPipeLivenessRecord> new_fixed_pipe_records;
     std::unordered_set<uint64_t> new_fixed_pipe_ids;
     std::map<std::pair<const ::tt::tt_metal::detail::ProgramImpl*, std::string>, size_t> region_slot_of;
@@ -1615,21 +1605,33 @@ void CommandListBuilderImpl::add(
         const auto& program_impl = program.impl();
         const distributed::MeshCoordinateRangeSet program_device_ranges(device_range);
         for (const auto& param_name : program_impl.get_registered_tensor_parameter_names()) {
-            const auto* footprint = program_impl.get_bound_tensor_footprint(param_name);
+            const auto* binding = program_impl.get_bound_tensor_binding(param_name);
             TT_FATAL(
-                footprint != nullptr,
+                binding != nullptr,
                 "TensorParameter '{}' has no bound tensor. Call Program::set_program_run_args before recording "
                 "the workload",
                 param_name);
-            BoundTensorFootprint scoped_footprint = *footprint;
-            scoped_footprint.device_ranges = program_device_ranges;
-            std::erase_if(scoped_footprint.per_core_ranges, [&](const auto& entry) {
-                return !device_range.contains(entry.device_coord);
-            });
             region_slot_of.emplace(std::pair{&program_impl, param_name}, tensor_regions.size() + new_regions.size());
-            new_regions.push_back(std::move(scoped_footprint));
+            new_regions.push_back(make_bound_tensor_footprint(*binding, program_device_ranges));
         }
-        new_recorded_cores.push_back(make_recorded_core_usage(device_range, program_impl));
+        for (const auto& [arena_name, arena_param] : program_impl.get_sram_arena_parameters()) {
+            (void)arena_name;
+            if (!arena_param.bound.has_value()) {
+                continue;
+            }
+            std::optional<CoreRangeSet> arena_cores;
+            if (const auto* range_props =
+                    std::get_if<experimental::RangeLockstepSRAMArenaProperties>(&arena_param.properties)) {
+                arena_cores = range_props->allocation_node_set;
+            }
+            new_auxiliary_regions.push_back(BoundTensorFootprint{
+                .buffer_type = BufferType::L1,
+                .address = arena_param.bound->address,
+                .size_per_bank = arena_param.bound->size_per_bank,
+                .buffer_id = arena_param.bound->buffer_id,
+                .cores = std::move(arena_cores),
+                .device_ranges = program_device_ranges});
+        }
         for (const auto& [slot_id, gdfb] : program_impl.cross_node_dfbs()) {
             (void)slot_id;
             if (const auto& cfg_buf = gdfb.config_mesh_buffer(); cfg_buf != nullptr) {
@@ -1642,46 +1644,25 @@ void CommandListBuilderImpl::add(
                     .buffer_type = gdfb.data_buffer_type(),
                     .address = gdfb.buffer_address(),
                     .size_per_bank = gdfb.ring_size(),
-                    .allocated_size_per_bank = gdfb.data_allocated_size_per_bank(),
                     .buffer_id = gdfb.data_buffer_id(),
                     .sub_device_id = gdfb.data_sub_device_id(),
+                    .owner_device_id = gdfb.data_owner_device_id(),
                     .cores = gdfb.all_cores(),
                     .device_ranges = program_device_ranges});
             }
         }
-        std::map<std::pair<uint8_t, uint64_t>, std::vector<size_t>> listed_slot_bindings;
         for (const auto& param_name : program_impl.get_registered_prefetcher_pipe_parameter_names()) {
-            const auto listed = listed_pipe_parameters.find({&program_impl, param_name});
-            if (listed == listed_pipe_parameters.end()) {
-                continue;
-            }
             const auto* param = program_impl.get_prefetcher_pipe_parameter(param_name);
-            if (param == nullptr || !param->is_bound()) {
+            if (param == nullptr || !param->is_bound() || !param->liveness_record.has_value()) {
                 continue;
             }
-            for (const auto& slot : param->slots) {
-                listed_slot_bindings[{slot.prefetcher_pipe_id, *param->bound_pipe_identity}].push_back(listed->second);
-            }
-        }
-        for (const auto& [core, participants] : program_impl.get_per_core_prefetcher_pipes()) {
-            (void)core;
-            for (const auto& participant : participants) {
-                if (!participant.liveness_record.has_value()) {
-                    continue;
-                }
-                if (const auto it =
-                        listed_slot_bindings.find({participant.prefetcher_pipe_id, *participant.pipe_identity});
-                    it != listed_slot_bindings.end()) {
-                    for (const size_t local_idx : it->second) {
-                        if (!new_pipe_bindings[local_idx].liveness_record.has_value()) {
-                            new_pipe_bindings[local_idx].liveness_record = *participant.liveness_record;
-                        }
-                    }
-                } else if (
-                    !seen_fixed_pipe_ids.contains(*participant.pipe_identity) &&
-                    new_fixed_pipe_ids.insert(*participant.pipe_identity).second) {
-                    new_fixed_pipe_records.push_back(*participant.liveness_record);
-                }
+            if (const auto listed = listed_pipe_parameters.find({&program_impl, param_name});
+                listed != listed_pipe_parameters.end()) {
+                new_pipe_bindings[listed->second].liveness_record = *param->liveness_record;
+            } else if (
+                !seen_fixed_pipe_ids.contains(*param->bound_pipe_identity) &&
+                new_fixed_pipe_ids.insert(*param->bound_pipe_identity).second) {
+                new_fixed_pipe_records.push_back(*param->liveness_record);
             }
         }
     }
@@ -1844,9 +1825,9 @@ CommandList::CommandList(CommandList&&) noexcept = default;
 CommandList& CommandList::operator=(CommandList&&) noexcept = default;
 CommandList::~CommandList() = default;
 
-void CommandList::replay(bool blocking, bool check_dram_overlap) const {
+void CommandList::replay(bool blocking, bool check_memory_hazards) const {
     TT_FATAL(impl_ != nullptr, "CommandList has been moved from");
-    impl_->replay(blocking, check_dram_overlap);
+    impl_->replay(blocking, check_memory_hazards);
 }
 
 void CommandList::update_args(const CmdListArgPatch& patch, bool blocking) {
@@ -1864,10 +1845,10 @@ MeshCommandQueue& CommandList::command_queue() const {
     return impl_->get_command_queue();
 }
 
-void EnqueueCommandList(MeshCommandQueue& cq, CommandList& command_list, bool blocking, bool check_dram_overlap) {
+void EnqueueCommandList(MeshCommandQueue& cq, CommandList& command_list, bool blocking, bool check_memory_hazards) {
     TT_FATAL(&command_list.device() == cq.device(), "CommandList belongs to a different MeshDevice");
     TT_FATAL(&command_list.command_queue() == &cq, "CommandList was built for a different command queue");
-    command_list.replay(blocking, check_dram_overlap);
+    command_list.replay(blocking, check_memory_hazards);
 }
 
 }  // namespace tt::tt_metal

@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -81,6 +82,7 @@ public:
     void deallocate(uint64_t allocation_id);
 
     DeviceAddr high_water_mark(const CoreRangeSet& cores) const;
+    bool empty() const { return allocation_count_.load(std::memory_order_acquire) == 0; }
     std::vector<std::pair<DeviceAddr, DeviceAddr>> occupied_ranges() const;
     std::vector<std::pair<DeviceAddr, DeviceAddr>> occupied_ranges(const CoreCoord& core) const;
     bool is_allocation_live(uint64_t allocation_id, DeviceAddr address, DeviceAddr size) const;
@@ -118,6 +120,7 @@ private:
     mutable std::mutex mutex_;
     std::unordered_map<CoreCoord, std::vector<Region>> regions_by_core_;
     std::unordered_map<uint64_t, AllocationRecord> allocations_;
+    std::atomic<size_t> allocation_count_{0};
     std::vector<uint32_t> seal_refcounts_;
 };
 

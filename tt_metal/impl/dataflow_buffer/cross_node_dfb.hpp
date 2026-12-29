@@ -15,6 +15,7 @@
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
 #include <tt-metalium/mesh/sub_device_types.hpp>
 #include <tt-metalium/execution/distributed.hpp>
+#include <umd/device/types/cluster_descriptor_types.hpp>
 #include "impl/dataflow_buffer/dataflow_buffer.hpp"
 
 namespace tt::tt_metal {
@@ -63,7 +64,7 @@ public:
     BufferType data_buffer_type() const { return data_buffer_type_; }
     const std::optional<SubDeviceId>& data_sub_device_id() const { return data_sub_device_id_; }
     const std::optional<size_t>& data_buffer_id() const { return data_buffer_id_; }
-    const std::optional<DeviceAddr>& data_allocated_size_per_bank() const { return data_allocated_size_per_bank_; }
+    const std::optional<ChipId>& data_owner_device_id() const { return data_owner_device_id_; }
     uint32_t config_address() const;
     uint32_t entry_size() const;
     uint32_t num_entries() const;
@@ -110,7 +111,7 @@ private:
     BufferType data_buffer_type_ = BufferType::L1;
     std::optional<SubDeviceId> data_sub_device_id_;
     std::optional<size_t> data_buffer_id_;
-    std::optional<DeviceAddr> data_allocated_size_per_bank_;
+    std::optional<ChipId> data_owner_device_id_;
     distributed::MeshDevice* device_ = nullptr;
     CoreCoord sender_core_;
     CoreRangeSet sender_cores_;

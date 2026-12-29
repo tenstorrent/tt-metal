@@ -1836,7 +1836,7 @@ void FDMeshCommandQueue::enqueue_trace(const MeshTraceId& trace_id, bool blockin
         ::tt::tt_metal::detail::verify_no_service_cores_claimed(
             *mesh_device_, trace_inst->desc->recorded_cores, "Trace replay");
         ::tt::tt_metal::detail::verify_ephemeral_l1_footprints(
-            *mesh_device_, trace_inst->desc->ephemeral_l1_footprints, "Trace replay");
+            *mesh_device_, trace_inst->desc->ephemeral_l1_footprints, "Trace replay", /*ignore_corruptible=*/true);
     }
     // Re-send any Tensor prefetcher requests captured during this trace's capture, after validation
     // succeeds under the API lock so a rejected trace never queues requests without its consumers.

@@ -92,25 +92,30 @@ public:
     std::unordered_set<Buffer*> get_allocated_buffers() const;
     size_t get_num_allocated_buffers() const;
     // Live lockstep allocations for buffer_type (DRAM, L1, or L1_SMALL) as disjoint per-bank [begin, end) ranges
-    // in address order. Scans every allocation.
-    std::vector<std::pair<DeviceAddr, DeviceAddr>> get_allocated_ranges(BufferType buffer_type) const;
+    // in address order. Scans every allocation. When exclude_corruptible is true, omits ranges owned by buffers
+    // acknowledged as corruptible for trace allocation tracking.
+    std::vector<std::pair<DeviceAddr, DeviceAddr>> get_allocated_ranges(
+        BufferType buffer_type, bool exclude_corruptible = false) const;
     // Live lockstep L1 allocations in address order with core scopes (nullopt for full-lockstep; populated for
     // range-lockstep allocations). When include_unowned is false, omits ranges not backed by a lockstep L1 Buffer in
-    // this allocator (such as HYBRID mirrored reservations from a mesh or sub-device allocator).
-    std::vector<ScopedL1Allocation> get_lockstep_l1_allocations(bool include_unowned = true) const;
-    // Whether this allocator directly owns any live lockstep L1 Buffer (excluding per-core and mirrored reservations).
-    bool has_owned_lockstep_l1_allocations() const;
+    // this allocator (such as HYBRID mirrored reservations from a mesh or sub-device allocator). When
+    // exclude_corruptible is true, omits ranges owned by buffers acknowledged as corruptible.
+    std::vector<ScopedL1Allocation> get_lockstep_l1_allocations(
+        bool include_unowned = true, bool exclude_corruptible = false) const;
+    // Lock-free O(1) check whether this allocator directly owns any live lockstep L1 Buffer (excluding per-core and
+    // mirrored reservations).
+    bool has_owned_lockstep_l1_allocations() const {
+        return owned_lockstep_l1_count_.load(std::memory_order_acquire) != 0;
+    }
+    // Lock-free O(1) check whether this allocator has any live L1_SMALL allocations.
+    bool has_l1_small_allocations() const { return l1_small_allocation_count_.load(std::memory_order_acquire) != 0; }
     // Live DRAM allocations as disjoint per-bank [begin, end) ranges in address order. Scans every allocation.
     std::vector<std::pair<DeviceAddr, DeviceAddr>> get_dram_allocations() const;
     // Live per-core L1 allocations on bank_id (HYBRID mode) as uncoalesced disjoint [begin, end) ranges in address
-    // order. Scans every allocation on that bank.
-    std::vector<std::pair<DeviceAddr, DeviceAddr>> get_l1_per_core_allocations(uint32_t bank_id) const;
-    // Reserved block size in bytes for a live lockstep allocation of buffer_type starting at address, or nullopt if
-    // not found.
-    std::optional<DeviceAddr> get_allocation_size(BufferType buffer_type, DeviceAddr address) const;
-    // Reserved block size in bytes for a live per-core L1 allocation on bank_id starting at address (HYBRID mode), or
-    // nullopt if not found.
-    std::optional<DeviceAddr> get_l1_per_core_allocation_size(uint32_t bank_id, DeviceAddr address) const;
+    // order. Scans every allocation on that bank. When exclude_corruptible is true, omits ranges owned by buffers
+    // acknowledged as corruptible.
+    std::vector<std::pair<DeviceAddr, DeviceAddr>> get_l1_per_core_allocations(
+        uint32_t bank_id, bool exclude_corruptible = false) const;
     // Whether the buffer with this Buffer::unique_id() is allocated at address. Scans every allocated buffer.
     bool is_buffer_allocated_at(size_t unique_id, DeviceAddr address) const;
     // Per-core variant: whether the buffer with unique_id is allocated at address on core (checks per_core_addresses_
@@ -238,6 +243,8 @@ private:
     // buffer type without a region, such as SYSTEM_MEMORY, has no manager.
     std::array<BankedRegion, enchantum::count<BufferType>> regions_;
     std::unordered_set<Buffer*> allocated_buffers_;
+    std::atomic<size_t> l1_small_allocation_count_{0};
+    std::atomic<size_t> owned_lockstep_l1_count_{0};
 
     // HYBRID mode: device allocators to query per-bank ranges during lockstep allocation.
     std::vector<AllocatorImpl*> hybrid_device_allocators_;
@@ -271,6 +278,7 @@ private:
     std::unordered_map<SubDeviceManagerId, std::unordered_map<distributed::MeshTraceId, std::unordered_set<size_t>>>
         unsafe_tracked_ids_by_manager_and_trace_;
     std::unordered_map<size_t, std::string> unsafe_allocation_contexts_;
+    std::unordered_set<size_t> corruptible_buffer_ids_;
 };
 
 // Process-wide and thread-local implementation state used by the trace allocation diagnostics layer.

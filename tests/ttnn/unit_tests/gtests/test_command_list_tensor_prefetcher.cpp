@@ -257,12 +257,12 @@ TEST_F(CommandListTensorPrefetcherFixture, CheckedReplayRejectsDestroyedPrefetch
 
         // While pipes and weight are live, checked replay succeeds.
         EnqueueCommandList(
-            device_->mesh_command_queue(0), command_list, /*blocking=*/true, /*check_dram_overlap=*/true);
+            device_->mesh_command_queue(0), command_list, /*blocking=*/true, /*check_memory_hazards=*/true);
 
         // Destroying the pipes (even while the space or prefetcher stays active) must fail checked replay.
         prefetch->pipes.clear();
         EXPECT_ANY_THROW(EnqueueCommandList(
-            device_->mesh_command_queue(0), command_list, /*blocking=*/true, /*check_dram_overlap=*/true));
+            device_->mesh_command_queue(0), command_list, /*blocking=*/true, /*check_memory_hazards=*/true));
     }
     metal_exp::StopTensorPrefetcher(*device_);
 }
@@ -355,7 +355,7 @@ TEST_F(CommandListTensorPrefetcherFixture, CheckedReplayRejectsAuxiliaryPrefetch
         EXPECT_THAT(
             [&] {
                 EnqueueCommandList(
-                    device_->mesh_command_queue(0), command_list, /*blocking=*/true, /*check_dram_overlap=*/true);
+                    device_->mesh_command_queue(0), command_list, /*blocking=*/true, /*check_memory_hazards=*/true);
             },
             ThrowsMessage<std::runtime_error>(HasSubstr("Command-list DRAM range")));
         weight_intruder.reset();
@@ -384,7 +384,7 @@ TEST_F(CommandListTensorPrefetcherFixture, CheckedReplayRejectsAuxiliaryPrefetch
         EXPECT_THAT(
             [&] {
                 EnqueueCommandList(
-                    device_->mesh_command_queue(0), command_list, /*blocking=*/true, /*check_dram_overlap=*/true);
+                    device_->mesh_command_queue(0), command_list, /*blocking=*/true, /*check_memory_hazards=*/true);
             },
             ThrowsMessage<std::runtime_error>(HasSubstr("Command-list DRAM range")));
     }
@@ -411,12 +411,12 @@ TEST_F(CommandListTensorPrefetcherFixture, CheckedReplayRejectsProgramDerivedDes
         metal_exp::QueueTensorPrefetcherRequest(
             *device_, prefetch->pipe_refs(), std::nullopt, prefetch->inputs(), &device_->mesh_command_queue(0));
         EnqueueCommandList(
-            device_->mesh_command_queue(0), command_list, /*blocking=*/true, /*check_dram_overlap=*/true);
+            device_->mesh_command_queue(0), command_list, /*blocking=*/true, /*check_memory_hazards=*/true);
 
         // Destroying the pipes must cause checked replay to fail via the program-derived liveness record.
         prefetch->pipes.clear();
         EXPECT_ANY_THROW(EnqueueCommandList(
-            device_->mesh_command_queue(0), command_list, /*blocking=*/true, /*check_dram_overlap=*/true));
+            device_->mesh_command_queue(0), command_list, /*blocking=*/true, /*check_memory_hazards=*/true));
     }
     metal_exp::StopTensorPrefetcher(*device_);
 }
@@ -506,11 +506,11 @@ TEST_F(CommandListTensorPrefetcherFixture, CheckedReplayTracksPatchedPrefetcherP
 
         // Destroying the original (now unused) pipes must not fail checked replay.
         original->pipes.clear();
-        EXPECT_NO_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true));
+        EXPECT_NO_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_memory_hazards=*/true));
 
         // Destroying the active replacement pipes must fail checked replay.
         replacement->pipes.clear();
-        EXPECT_ANY_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true));
+        EXPECT_ANY_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_memory_hazards=*/true));
     }
     metal_exp::StopTensorPrefetcher(*device_);
 }
@@ -551,7 +551,7 @@ TEST_F(CommandListTensorPrefetcherFixture, CheckedReplayRejectsDestroyedPatchedP
 
         // Keep original pipes alive and destroy only the active replacement pipes -> checked replay must fail.
         replacement->pipes.clear();
-        EXPECT_ANY_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true));
+        EXPECT_ANY_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_memory_hazards=*/true));
     }
     metal_exp::StopTensorPrefetcher(*device_);
 }

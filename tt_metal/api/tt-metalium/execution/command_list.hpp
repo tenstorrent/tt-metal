@@ -188,7 +188,7 @@ public:
 private:
     friend class detail::CommandListBuilderImpl;
     friend void EnqueueCommandList(
-        distributed::MeshCommandQueue& cq, CommandList& command_list, bool blocking, bool check_dram_overlap);
+        distributed::MeshCommandQueue& cq, CommandList& command_list, bool blocking, bool check_memory_hazards);
 
     /**
      * @brief Replays on the command queue used by build().
@@ -196,11 +196,11 @@ private:
      * The recorded sub-device manager must be active.
      *
      * @param blocking              If true, waits for completion.
-     * @param check_dram_overlap    If true, checks recorded memory footprints against live allocations, arenas,
+     * @param check_memory_hazards  If true, checks recorded memory footprints against live allocations, arenas,
      *                              service-core claims, and PrefetcherPipe liveness before enqueueing.
      *                              See EnqueueCommandList().
      */
-    void replay(bool blocking, bool check_dram_overlap) const;
+    void replay(bool blocking, bool check_memory_hazards) const;
 
     class Impl;
     explicit CommandList(std::unique_ptr<Impl> impl);
@@ -218,11 +218,12 @@ private:
  * @param cq                    Command queue to replay on.
  * @param command_list          Command list to replay.
  * @param blocking              If true, waits for completion.
- * @param check_dram_overlap    If true, checks all recorded memory hazards before enqueueing:
+ * @param check_memory_hazards  If true, checks all recorded memory hazards before enqueueing:
  *                              - Bound tensor ranges (DRAM, L1, L1_SMALL, including per-core HYBRID and sub-device
- *                                local allocations), TensorPrefetcherInput tensors, and CrossNodeDFB config/data
- *                                buffers: a free range passes; a range exactly filled by one live allocation passes
- *                                (warning unless it is the bound buffer's own allocation); any other overlap fails.
+ *                                local allocations), SRAMArenaParameter buffers, TensorPrefetcherInput tensors, and
+ *                                CrossNodeDFB config/data buffers: a free range passes; a range exactly filled by one
+ *                                live allocation passes (warning unless it is the bound buffer's own allocation); any
+ *                                other overlap fails.
  *                              - Static CB, DFB, and scratchpad L1 regions: any overlap with a live L1 buffer or
  *                                PersistentL1Arena allocation fails.
  *                              - Service cores: fails if any recorded core was claimed as a service core after build.
@@ -233,6 +234,6 @@ private:
  *                              allocations on each replay.
  */
 void EnqueueCommandList(
-    distributed::MeshCommandQueue& cq, CommandList& command_list, bool blocking, bool check_dram_overlap = false);
+    distributed::MeshCommandQueue& cq, CommandList& command_list, bool blocking, bool check_memory_hazards = false);
 
 }  // namespace tt::tt_metal
