@@ -1729,36 +1729,6 @@ protected:
     }
 };
 
-TEST_F(InterDomainSourceDrop, DropsUntilEnded) {
-    ASSERT_NO_FATAL_FAILURE(connect_forwarded(3));
-    if (IsSkipped()) {
-        return;
-    }
-    const uint32_t before = send_batch(0, 0);
-    if (!d.is_failed()) {
-        d.expect_batch(0, 0, before);
-        drop_inter_domain_source(*d.mesh, d.peer);
-    }
-    d.step("dropping");
-    const uint32_t refused = d.is_failed() ? 0 : d.refused();
-    const uint32_t dropped = send_batch(1, 1);
-    if (!d.is_failed()) {
-        expect_all_accounted(dropped, 0, refused);
-        EXPECT_EQ(d.arrivals(1), 0u);
-        EXPECT_EQ(d.landed(1, 1), 0u);
-        end_inter_domain_source_drop(*d.mesh, d.peer);
-    }
-    d.step("ended");
-    const uint32_t after = send_batch(2, 2);
-    if (!d.is_failed()) {
-        d.expect_batch(2, 2, after);
-        EXPECT_EQ(d.refused() - refused, dropped) << "a packet was dropped after the drop ended";
-        EXPECT_EQ(d.arrivals(1), 0u) << "a dropped packet was delivered later";
-    }
-    d.step("verified");
-    d.done(connected);
-}
-
 // While the peer streams through the same hops, a drop of a domain that sends nothing returns, again and again, and
 // the stream loses nothing.
 TEST_F(InterDomainSourceDrop, SteadyTrafficFromAnotherDomainNeitherWaitsNorDelays) {
@@ -1826,6 +1796,7 @@ TEST_F(InterDomainSourceDrop, StartsMidStream) {
     const uint32_t after = send_batch(1, 1);
     if (!d.is_failed()) {
         d.expect_batch(1, 1, after);
+        EXPECT_EQ(d.arrivals(0), arrived) << "a dropped packet was delivered after the drop ended";
     }
     d.step("verified");
     d.done(connected);

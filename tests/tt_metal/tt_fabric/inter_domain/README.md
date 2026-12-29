@@ -200,9 +200,8 @@ TEST=InterDomainSourceDrop.StartsMidStream tests/tt_metal/tt_fabric/inter_domain
 
 | Case | What it proves | Layout |
 | --- | --- | --- |
-| `DropsUntilEnded` | A batch sent during the drop finishes at its senders and none of it lands. The batches before and after it land whole. | Forwarding |
 | `SteadyTrafficFromAnotherDomainNeitherWaitsNorDelays` | Drops of a domain that sends nothing return repeatedly while the peer streams over the same hops. Every packet of the stream lands. | Forwarding |
-| `StartsMidStream` | After a drop that starts during a stream has returned, nothing lands and no router inside the domain has a packet left to refuse. Arrivals and refusals add up to the packets sent. | Forwarding |
+| `StartsMidStream` | After a drop that starts during a stream has returned, nothing lands and no router inside the domain has a packet left to refuse. Arrivals and refusals add up to the packets sent. After the end, on the same connection, a new batch lands whole. | Forwarding |
 | `WaitsForPacketsHeldInside` | The landing router does not answer while the next router holds its packets. | Forwarding |
 | `WaitsForPacketsHeldPastTheFirstHop` | Nor does a router without an inter-domain link that forwarded them on. | A cable two VC2 hops from the healthy domain's first chip: a 1x3, or a 2x2 with a cable at the far corner |
 | `WaitsForPacketsHeldInTheReceiveRelay` | Nor does an auxiliary router while the owner of its plane holds what it relayed. | Two chips or more, `TT_INTER_DOMAIN_ROUTING_PLANES_<healthy domain>` below the cables on a side |
