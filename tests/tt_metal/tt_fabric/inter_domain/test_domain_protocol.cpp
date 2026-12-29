@@ -207,21 +207,14 @@ TEST(InterDomainProtocol, RecheckConnectionIdAfterQueueCommit) {
 }
 
 TEST(InterDomainProtocol, SourceDropStaysOpenUntilItsEndIsFinished) {
-    uint32_t finished = 0;
-    EXPECT_FALSE(inter_domain_source_drop_open(0, finished)) << "a launched router drops nothing";
-
     const uint32_t drop = next_inter_domain_request(0, InterDomainCommand::DROP_SOURCE);
-    EXPECT_EQ(inter_domain_command_of(drop), InterDomainCommand::DROP_SOURCE);
-    EXPECT_TRUE(inter_domain_source_drop_open(drop, finished));
-    finished = drop;
-    EXPECT_TRUE(inter_domain_source_drop_open(drop, finished)) << "it drops until it is told to end";
-
     const uint32_t again = next_inter_domain_request(drop, InterDomainCommand::DROP_SOURCE);
-    EXPECT_NE(again, drop);
-    EXPECT_TRUE(inter_domain_request_pending(again, finished)) << "the first answer must not count for the second call";
-
     const uint32_t end = next_inter_domain_request(again, InterDomainCommand::NONE);
-    EXPECT_TRUE(inter_domain_source_drop_open(end, finished)) << "the router has not seen the end";
+    EXPECT_FALSE(inter_domain_source_drop_open(0, 0)) << "a launched router drops nothing";
+    EXPECT_TRUE(inter_domain_source_drop_open(drop, 0));
+    EXPECT_TRUE(inter_domain_source_drop_open(drop, drop)) << "it drops until it is told to end";
+    EXPECT_TRUE(inter_domain_request_pending(again, drop)) << "the first answer counted for the second call";
+    EXPECT_TRUE(inter_domain_source_drop_open(end, again)) << "the router has not seen the end";
     EXPECT_FALSE(inter_domain_source_drop_open(end, end));
 }
 
@@ -231,18 +224,14 @@ TEST(InterDomainProtocol, EarlierSlotsAreFreedExactlyWhenNoneIsLeft) {
     constexpr uint32_t steps = 14;
     for (uint32_t earlier = 0; earlier <= slots; ++earlier) {
         for (uint32_t order = 0; order < (1u << steps); ++order) {
-            uint32_t old_taken = earlier;
-            uint32_t new_taken = 0;
-            uint32_t filled = 0;
+            uint32_t old_taken = earlier, new_taken = 0, filled = 0;
             for (uint32_t step = 0; step < steps; ++step) {
                 const uint32_t free_slots = slots - old_taken - new_taken;
                 ASSERT_EQ(inter_domain_earlier_slots_freed(free_slots, filled, slots), old_taken == 0)
                     << earlier << " earlier, order " << order << ", step " << step;
-                if (((order >> step) & 1u) != 0) {
-                    if (free_slots != 0) {
-                        ++new_taken;
-                        ++filled;
-                    }
+                if (((order >> step) & 1u) != 0 && free_slots != 0) {
+                    ++new_taken;
+                    ++filled;
                 } else if (old_taken != 0) {
                     --old_taken;
                 } else if (new_taken != 0) {

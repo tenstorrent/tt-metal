@@ -103,7 +103,7 @@ knobs below is set.
 | `PeerDropsAMalformedPacket` | Each exit sends an unsupported send type and a scatter write whose first chunk exceeds its payload. |
 | `ConnectTimeoutRestoresPeer` | Zero is rejected without changing the port. After an idle disconnect, each host tries to connect while its peer waits. The failed request is acknowledged, the old peer ID survives and a fresh round succeeds. |
 | `DropsAFailedSource` | Between two connections that deliver everything, each domain drops all the other sends (`drop_inter_domain_source`): its senders finish, nothing lands, and `refused_packets` rises by the exact number of packets or pieces. Every rank of a domain takes part. Run it with several meshes (`0:1 2:3`), several host ranks (`0/1 2/3`) and unequal packet sizes (`PAYLOAD_B=1088`). |
-| `RelayingPlanes` | Routing plane mismatch: every routed port, live or relaying into a live one, carries streams into the peer domain intact. In a first round each domain drops the other's streams, and in the others every router answers a drop of a third domain after relaying, splitting or scattering. With bandwidth telemetry, a last round of single probes checks which plane each lands on. |
+| `RelayingPlanes` | Routing plane mismatch: every routed port, live or relaying into a live one, carries streams into the peer domain intact; with bandwidth telemetry, a last round of single probes checks which plane each lands on. |
 
 Append `Reverse` to each asymmetric case name to swap the roles, for example `TEST=LateJoinReverse`.
 Each `PeerDrops*` case sends 64 packets per cable, invalid header and destination mesh in both directions.
@@ -187,26 +187,22 @@ done
 
 ### InterDomainSourceDrop
 
-Same file, setup and `TT_INTER_DOMAIN_FAILED_ID`: the healthy domain drops what the failed one sends. Run one case at a
-time, as `TEST=InterDomainSourceDrop.StartsMidStream`; a case skips, saying why, on a layout without its path, and the
-launcher rejects a skip. "Forwarding": a healthy domain of 2+ chips with a cable into a chip other than its first.
+The healthy domain drops what the failed one (`TT_INTER_DOMAIN_FAILED_ID`) sends. Run one case at a time, as
+`TEST=InterDomainSourceDrop.StartsMidStream`: a case skips on a layout without its path, and the launcher rejects a
+skip. The `WaitsForPacketsHeld*` cases pause the routers past the held slots, so they do not depend on timing.
+"Forwarding": a healthy domain of 2+ chips with a cable into a chip other than its first.
 
 | Case | What it proves | Layout |
 | --- | --- | --- |
-| `SteadyTrafficFromAnotherDomainNeitherWaitsNorDelays` | Drops of a silent domain return while the peer streams over the same hops; the stream loses nothing. | Forwarding |
-| `StartsMidStream` | After a mid-stream drop returns, nothing lands or stays between routers; arrivals plus refusals equal the packets sent. | Forwarding |
-| `WaitsForPacketsHeldInside` | The landing router does not answer while the next router holds its packets. | Forwarding |
-| `WaitsForPacketsHeldPastTheFirstHop` | Nor does a router without an inter-domain link that forwarded them on. | 1x3, or 2x2 with a far-corner cable |
-| `WaitsForPacketsHeldInTheReceiveRelay` | Nor does an aux router while its plane's owner holds what it relayed. | 2+ chips, `TT_INTER_DOMAIN_ROUTING_PLANES_<healthy domain>` below the cables a side |
-| `WaitsForPacketsHeldInTheScatterBank` | Nor does a landing router while its partner plane holds what it scattered. | 2+ chips, `TT_METAL_FABRIC_INTER_DOMAIN_DOWN_PLANES` leaving a live cable |
-| `ReplacesAFailedDomain` | A landing router in `DRAIN` waits for held packets too; the ID is refused until the drop ends, then reconnects without loss. | Forwarding |
-| `SparesAnotherDomain` | A second domain ID's packets all land; a second drop is refused. | Two forwarding cables |
-| `ConnectRefusesWhileAnotherRouterDrops` | A port refuses the ID while another router, whose end did not finish, drops it. | 2+ chips |
-
-The `WaitsForPacketsHeld*` cases do not depend on timing: routers past the held slots are paused. The call must throw,
-naming a running router before them that refuses packets and has not answered; a retry, and an end, take no answer to
-it. Refusals count on the router that dropped, and are read at the return; arrivals 1 ms later, as an already issued
-NoC write can still land.
+| `SteadyTrafficFromAnotherDomainNeitherWaitsNorDelays` | Another domain's stream does not delay a drop or lose a packet. | Forwarding |
+| `StartsMidStream` | Nothing lands or stays between routers after the return; no packet is lost or counted twice. | Forwarding |
+| `WaitsForPacketsHeldInside` | The landing router waits for the next router. | Forwarding |
+| `WaitsForPacketsHeldPastTheFirstHop` | So does a router without an inter-domain link. | 1x3, or 2x2 with a far-corner cable |
+| `WaitsForPacketsHeldInTheReceiveRelay` | So does an aux router, for its plane's owner. | 2+ chips, `TT_INTER_DOMAIN_ROUTING_PLANES_<n>` below the cables a side |
+| `WaitsForPacketsHeldInTheScatterBank` | So does a scattering router, for its partner plane. | 2+ chips, `TT_METAL_FABRIC_INTER_DOMAIN_DOWN_PLANES` leaving a live cable |
+| `ReplacesAFailedDomain` | A port in `DRAIN` waits too, refuses the ID until the drop ends, then reconnects without loss. | Forwarding |
+| `SparesAnotherDomain` | A second domain ID loses nothing, and its drop is refused. | Two forwarding cables |
+| `ConnectRefusesWhileAnotherRouterDrops` | A connect sees another router's unfinished end. | 2+ chips |
 
 ### Drains and faults
 
@@ -225,15 +221,8 @@ count on the same NoC and static VC as earlier forwards to that port. Only after
 it deliver the marker, with the sampled count in the first payload word. The read orders both posted data
 and stream doorbells before the increment. The exit router can still be consuming the committed slots.
 
-Drain confirmation covers outbound traffic. `drop_inter_domain_source` covers the packets the failed domain sent: once
-it has returned on every rank, none is moving between two routers. Writes and increments a router had already issued to
-its own chip can still land. Wait for separate evidence of completion before reusing those buffers or completion
-counters. For a failed domain, force its ports, drop and drain its packets, end the drop on every rank, then reconnect.
-A rank that still drops the ID loses the new peer's packets with no error, and a connect sees only its own rank's
-routers.
-
-A router in `DRAIN` that takes an auxiliary router's packets still lands and forwards them. They do not wait for its
-next connection.
+Drain confirmation covers outbound traffic; `drop_inter_domain_source` covers what the failed domain sent. Wait for
+separate evidence of completion before reusing incoming buffers or completion counters.
 
 ### Environment
 

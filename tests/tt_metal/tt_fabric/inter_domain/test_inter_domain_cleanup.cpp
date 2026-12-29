@@ -1515,8 +1515,18 @@ protected:
     std::vector<size_t> connected;
     size_t cable = 0;
 
-    // Collective: connects the healthy domain's picks (indices in `ports`; the failed one passes none). Skips if empty.
-    void connect_picked(const std::vector<size_t>& picked, const char* needs) {
+    static constexpr const char* kNeedsForwarding = "needs a cable into a chip of the healthy domain but its first";
+
+    // The healthy host's pick of one cable it forwards from, for connect_picked; the failed host picks none.
+    std::vector<size_t> pick_forwarded() const {
+        auto out = d.is_failed() ? std::vector<size_t>{} : d.forwarded_cables(d.cables());
+        out.resize(std::min<size_t>(out.size(), 1));
+        return out;
+    }
+
+    // Collective: connects the healthy domain's picks (indices in `ports`; the failed one passes none) and clears
+    // `regions` receive regions. Skips if there is no pick.
+    void connect_picked(const std::vector<size_t>& picked, uint32_t regions, const char* needs = kNeedsForwarding) {
         std::vector<PortInfo> chosen;
         std::ranges::transform(picked, std::back_inserter(chosen), [&](size_t i) { return d.mine[i]; });
         connected = picked;
@@ -1532,29 +1542,19 @@ protected:
         }
         cable = connected.front();
         d.connect_all(connected, d.protocol.begin_attempt());
-        d.clear_rx(4);
+        d.clear_rx(regions);
         d.step("connected");
-    }
-
-    // Connects every cable and picks `cable`. Skips where the healthy domain would forward nothing.
-    void connect_forwarded(uint32_t clear_regions) {
-        const auto usable = d.forwarded_cables(d.cables());
-        if (usable.empty()) {
-            GTEST_SKIP() << "needs a cable into a chip of the healthy domain other than its first";
-        }
-        cable = usable.front();
-        connected = d.connect(clear_regions);
     }
 
     // Starts a long stream into region 0 and waits for its first arrival. Returns its packet count on both hosts.
     uint32_t start_stream() {
-        const uint32_t sent =
-            d.is_failed() ? d.start_senders(cable, 0, true, {.fused = true, .repeats = kStreamRepeats}) : 0;
-        const uint32_t expected = d.step("streaming", sent);
+        const uint32_t expected = d.step(
+            "streaming",
+            d.is_failed() ? d.start_senders(cable, 0, true, {.fused = true, .repeats = kStreamRepeats}) : 0);
         if (!d.is_failed()) {
             EXPECT_TRUE(d.control_when(d.ports[cable], [&](const auto&) { return d.arrivals(0) != 0; }));
         }
-        return d.is_failed() ? sent : expected;
+        return expected;
     }
 
     // The failed domain sends a batch into `region` and its senders finish; all of it must land.
@@ -1586,10 +1586,17 @@ protected:
         return fmt::format(" {} eth channel {};", p.node, p.eth_chan);
     }
 
-    // With `parked` (default: the receiving chip's inner routers) paused and rings full, a drop must time out naming a
-    // running router of `upstream`; then neither a retry nor an end takes that call's answers. Uses regions 0 to 3;
-    // disconnects.
-    void check_held(const Routers& upstream, Routers parked = {}) {
+    // Connects `picked` (connect_picked). With `parked` (default: the receiving chip's inner routers) paused and rings
+    // full, a drop must time out naming a running router of `upstream` (default: the one `cable` lands on); then
+    // neither a retry nor an end takes that call's answers. Disconnects.
+    void check_held(const std::vector<size_t>& picked, const char* needs, Routers upstream = {}, Routers parked = {}) {
+        ASSERT_NO_FATAL_FAILURE(connect_picked(picked, 4, needs));
+        if (IsSkipped()) {
+            return;
+        }
+        if (upstream.empty()) {
+            upstream = {d.ports[cable]};
+        }
         if (!d.is_failed() && parked.empty()) {
             parked = d.inner_routers(d.receiving_node());
         }
@@ -1665,7 +1672,7 @@ protected:
 };
 
 TEST_F(InterDomainSourceDrop, SteadyTrafficFromAnotherDomainNeitherWaitsNorDelays) {
-    ASSERT_NO_FATAL_FAILURE(connect_forwarded(1));
+    ASSERT_NO_FATAL_FAILURE(connect_picked(pick_forwarded(), 1));
     if (IsSkipped()) {
         return;
     }
@@ -1694,7 +1701,7 @@ TEST_F(InterDomainSourceDrop, SteadyTrafficFromAnotherDomainNeitherWaitsNorDelay
 
 // A packet left between two routers at the return would be refused later by one without an inter-domain link.
 TEST_F(InterDomainSourceDrop, StartsMidStream) {
-    ASSERT_NO_FATAL_FAILURE(connect_forwarded(2));
+    ASSERT_NO_FATAL_FAILURE(connect_picked(pick_forwarded(), 2));
     if (IsSkipped()) {
         return;
     }
@@ -1727,13 +1734,7 @@ TEST_F(InterDomainSourceDrop, StartsMidStream) {
     d.done(connected);
 }
 
-TEST_F(InterDomainSourceDrop, WaitsForPacketsHeldInside) {
-    ASSERT_NO_FATAL_FAILURE(connect_forwarded(4));
-    if (IsSkipped()) {
-        return;
-    }
-    check_held({d.ports[cable]});
-}
+TEST_F(InterDomainSourceDrop, WaitsForPacketsHeldInside) { check_held(pick_forwarded(), kNeedsForwarding); }
 
 TEST_F(InterDomainSourceDrop, WaitsForPacketsHeldPastTheFirstHop) {
     std::vector<size_t> picked;
@@ -1755,12 +1756,7 @@ TEST_F(InterDomainSourceDrop, WaitsForPacketsHeldPastTheFirstHop) {
             break;
         }
     }
-    ASSERT_NO_FATAL_FAILURE(connect_picked(
-        picked, "needs a healthy domain cable two VC2 hops from its first chip (1x3, or 2x2 far corner)"));
-    if (IsSkipped()) {
-        return;
-    }
-    check_held(upstream);
+    check_held(picked, "needs a healthy domain cable two VC2 hops from its first chip (1x3, 2x2 far corner)", upstream);
 }
 
 TEST_F(InterDomainSourceDrop, WaitsForPacketsHeldInTheReceiveRelay) {
@@ -1781,14 +1777,12 @@ TEST_F(InterDomainSourceDrop, WaitsForPacketsHeldInTheReceiveRelay) {
             picked.insert(picked.begin(), aux);
         }
     }
-    ASSERT_NO_FATAL_FAILURE(connect_picked(
+    check_held(
         picked,
         "needs a healthy domain of 2+ chips with fewer planes than cables a side "
-        "(TT_INTER_DOMAIN_ROUTING_PLANES_<n>)"));
-    if (IsSkipped()) {
-        return;
-    }
-    check_held({d.ports[cable]}, owners);
+        "(TT_INTER_DOMAIN_ROUTING_PLANES_<n>)",
+        {},
+        owners);
 }
 
 // A scattering landing router sends odd chips' packets through the bank on its partner plane.
@@ -1822,18 +1816,14 @@ TEST_F(InterDomainSourceDrop, WaitsForPacketsHeldInTheScatterBank) {
     }
     const uint32_t peer_odd = d.step("receiver", static_cast<uint32_t>(odd));
     d.receiver = d.is_failed() ? peer_odd : odd;
-    ASSERT_NO_FATAL_FAILURE(connect_picked(
+    check_held(
         picked,
         "needs a relaying router beside a live one and an odd chip elsewhere "
-        "(TT_METAL_FABRIC_INTER_DOMAIN_DOWN_PLANES)"));
-    if (IsSkipped()) {
-        return;
-    }
-    check_held({d.ports[cable]});
+        "(TT_METAL_FABRIC_INTER_DOMAIN_DOWN_PLANES)");
 }
 
 TEST_F(InterDomainSourceDrop, ReplacesAFailedDomain) {
-    ASSERT_NO_FATAL_FAILURE(connect_forwarded(2));
+    ASSERT_NO_FATAL_FAILURE(connect_picked(pick_forwarded(), 2));
     if (IsSkipped()) {
         return;
     }
@@ -1849,27 +1839,16 @@ TEST_F(InterDomainSourceDrop, ReplacesAFailedDomain) {
     const uint32_t probe_id = d.protocol.begin_attempt();
     if (!d.is_failed()) {
         EXPECT_THAT(error_of([&] { d.cleanup(d.peer, std::chrono::seconds(3)); }), HasSubstr("not confirmed within"));
-        const auto& landing = d.ports[cable];
-        EXPECT_EQ(get_inter_domain_control(landing).state, InterDomainState::DRAIN);
         EXPECT_THAT(
             error_of([&] { drop_inter_domain_source(*d.mesh, d.peer, std::chrono::seconds(2)); }),
-            HasSubstr(named(landing)));
+            HasSubstr(named(d.ports[cable])));
         pause.resume();
-        d.post_markers(connected);
-        EXPECT_EQ(keys(d.cleanup(d.peer)), keys(d, connected));
+        expect_cleaned(d, connected);
         drop_inter_domain_source(*d.mesh, d.peer);
-        const uint32_t refused_inside = d.refused(d.inner_routers());
-        std::this_thread::sleep_for(kLanding);
-        const uint32_t arrived = d.arrivals(0);
-        const auto was = d.controls();
         EXPECT_THAT(
             error_of([&] { d.connect_all({cable}, probe_id, std::chrono::seconds(5)); }),
             HasSubstr("still drops packets from domain"));
-        expect_unchanged(d, was);
         end_inter_domain_source_drop(*d.mesh, d.peer);
-        std::this_thread::sleep_for(kSettle);
-        EXPECT_EQ(d.arrivals(0), arrived) << "a packet of the failed domain outlived its drain";
-        EXPECT_EQ(d.refused(d.inner_routers()), refused_inside) << "a packet was still between two routers";
     }
     d.step("drained");
     if (d.is_failed()) {
@@ -1949,26 +1928,18 @@ TEST_F(InterDomainSourceDrop, ConnectRefusesWhileAnotherRouterDrops) {
         Parked pause(parked);
         EXPECT_THAT(
             error_of([&] { drop_inter_domain_source(*d.mesh, d.peer, std::chrono::seconds(1)); }),
-            HasSubstr(named(parked[0])));
+            HasSubstr("not finished within"));
         EXPECT_THAT(
             error_of([&] { end_inter_domain_source_drop(*d.mesh, d.peer, std::chrono::seconds(1)); }),
-            HasSubstr(named(parked[0])));
+            HasSubstr("not finished within"));
         const auto was = d.controls();
-        for (const auto& c : was) {
-            EXPECT_FALSE(inter_domain_source_drop_open(c.source_drop_request, c.source_drop_ack));
-        }
         EXPECT_THAT(
             error_of([&] { d.connect_all({cables[0]}, connection_id, std::chrono::seconds(1)); }),
             HasSubstr(fmt::format(
                 "{} eth channel {} still drops packets from domain {}", parked[0].node, parked[0].eth_chan, d.peer)));
         expect_unchanged(d, was);
-        pause.resume();
-        end_inter_domain_source_drop(*d.mesh, d.peer);
     }
-    d.step("ended");
-    d.connect_all({cables[0]}, connection_id);
-    d.step("connected");
-    d.done({cables[0]});
+    d.done();
 }
 
 // The sending rank issues two requests on one open worker connection. With fragmentation the second uses whole

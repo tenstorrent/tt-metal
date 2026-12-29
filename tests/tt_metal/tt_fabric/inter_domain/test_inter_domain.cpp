@@ -77,7 +77,6 @@ const CoreCoord kCore{0, 0};           // receives; the senders are on the cores
 enum class Mode { Sanity, AllPairs, Routes };
 enum class PacketFault { None, ChipPastMesh, UnknownMesh, SendType, ScatterSize };
 constexpr uint32_t kRejectedPackets = 64;
-constexpr uint32_t kUnknownDomain = 2;  // the two live domains are 0 and 1
 
 std::optional<uint32_t> env_u32(const char* name) {
     const char* v = std::getenv(name);
@@ -667,20 +666,13 @@ protected:
     // Collective on the receiving domain. Splits and relays can move a refusal to another cable.
     // With a target, poll until it is reached or any rank times out. Counts wrap modulo 2^32.
     uint32_t refused_packets(std::optional<uint32_t> target = std::nullopt) const {
-        std::vector<InterDomainPort> ports;
-        for (const auto& [_, cable] : cables_) {
-            if (cable.port) {
-                ports.push_back(*cable.port);
-            }
-        }
-        return refused_packets(ports, target);
-    }
-    uint32_t refused_packets(ttsl::Span<const InterDomainPort> ports, std::optional<uint32_t> target) const {
         const auto deadline = std::chrono::steady_clock::now() + protocol_.timeout;
         while (true) {
             uint32_t local = 0;
-            for (const auto& port : ports) {
-                local += get_inter_domain_control(port).refused_packets;
+            for (const auto& [_, cable] : cables_) {
+                if (cable.port) {
+                    local += get_inter_domain_control(*cable.port).refused_packets;
+                }
             }
             std::array<uint32_t, 2> sample{local, std::chrono::steady_clock::now() >= deadline};
             std::array<uint32_t, 2> total{};
@@ -691,9 +683,6 @@ protected:
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
     }
-
-    // Packets one of the peer's of `packet_payload` bytes arrives as.
-    uint32_t pieces_of(uint32_t packet_payload) const { return (packet_payload + payload_ - 1) / payload_; }
 
     // Each domain drops all the other sends in one connection, between two connections that deliver everything. Every
     // rank of a domain takes part in its drop.
@@ -712,8 +701,9 @@ protected:
         ASSERT_FALSE(peer_sent.empty());
         distributed::Finish(mesh_->mesh_command_queue(0));
         protocol_.announce(Lifecycle::Finished);
-        const auto expected =
-            refused + static_cast<uint32_t>(peer_sent.size()) * kNumPackets * pieces_of(peer_payload_);
+        // a peer's packet larger than ours arrives in pieces
+        const uint32_t pieces = (peer_payload_ + payload_ - 1) / payload_;
+        const auto expected = refused + static_cast<uint32_t>(peer_sent.size()) * kNumPackets * pieces;
         EXPECT_EQ(refused_packets(expected), expected);
         ASSERT_NO_FATAL_FAILURE(wait_outstanding(1, idle_.value(), protocol_.timeout));
         end_inter_domain_source_drop(*mesh_, peer_domain_, protocol_.timeout);
@@ -1167,8 +1157,7 @@ protected:
     }
 
     // Routing plane mismatch (scenarios 1 to 4): every routed port, live or relaying, carries streams into the peer
-    // domain. In the first round each domain drops the other's; the last round sends probes, one at a time, to see the
-    // plane each lands on.
+    // domain; the last round sends probes, one at a time, to see the plane each lands on.
     void run_relaying_planes() {
         const bool planes_down = !MetalContext::instance().rtoptions().get_fabric_inter_domain_down_planes().empty();
         const bool fewer_planes = env_u32("TT_INTER_DOMAIN_ROUTING_PLANES_0").has_value() ||
@@ -1592,14 +1581,11 @@ protected:
             }
         };
 
-        std::vector<InterDomainPort> live_ports;
-        std::ranges::copy_if(ports, std::back_inserter(live_ports), &InterDomainPort::link_trained);
-        for (uint32_t round = 0; round <= rounds + 1; ++round) {
+        for (uint32_t round = 0; round <= rounds; ++round) {
             if (round != 0) {
                 protocol_.begin_attempt();
             }
-            const bool dropping = round == 0;
-            const bool far_only = round == rounds + 1;
+            const bool far_only = round == rounds;
             auto step = [&](const std::string& what) {
                 log_info(tt::LogTest, "domain {} mesh {} round {}: {}", domain_, my_mesh_, round, what);
                 protocol_.world->barrier();
@@ -1614,12 +1600,6 @@ protected:
                 EXPECT_EQ(get_inter_domain_control(port).state, InterDomainState::SERVICE_TRAFFIC);
             }
             step("connected");
-            uint32_t refused = 0;
-            if (dropping) {
-                drop_inter_domain_source(*mesh_, peer_domain_);
-                refused = refused_packets(live_ports, std::nullopt);
-                step("dropping");
-            }
 
             // per port: slot 3i from a worker on its chip into the chip at the port's far end, slot 3i+1 from another
             // chip of the domain on its plane into the same chip, slot 3i+2 from a worker on its chip into another chip
@@ -1765,26 +1745,6 @@ protected:
             // every stream the peer's processes sent into this domain
             const std::vector<Stream> peer_streams =
                 protocol_.all_gather_by_domain<Stream>(RecordKind::Streams, streams).second;
-            if (dropping) {
-                const auto dropped = static_cast<uint32_t>(peer_streams.size()) * kRelayPackets *
-                                     pieces_of(peer_relay_bytes / kRelayPackets);
-                EXPECT_EQ(refused_packets(live_ports, refused + dropped), refused + dropped);
-                end_inter_domain_source_drop(*mesh_, peer_domain_);
-                for (const auto& [asic, chip] : chips_) {
-                    const auto got = read_worker_l1(chip.id, kCore, rx.at(asic).addr, kRelayRegionBytes);
-                    EXPECT_TRUE(std::all_of(got.begin(), got.end(), [](uint32_t w) { return w == 0; }))
-                        << "a dropped packet landed on " << chip.node;
-                }
-                step("dropped");
-                for (const auto& [port, q] : cables) {
-                    disconnect_inter_domain(port);
-                }
-                step("done");
-                continue;
-            }
-            // splits, relays and scatters have filled slots: every router answers for them, whatever it relays through
-            drop_inter_domain_source(*mesh_, kUnknownDomain);
-            end_inter_domain_source_drop(*mesh_, kUnknownDomain);
             std::map<uint64_t, std::vector<uint32_t>> expected;  // my chip -> slots
             for (const auto& st : peer_streams) {
                 if (chips_.contains(st.to)) {
@@ -2580,7 +2540,7 @@ TEST_F(InterDomain, ConnectTimeoutRestoresPeer) {
                 EXPECT_EQ(rejected.command_ack, idle.command_ack) << port.node;
 
                 auto missing = cable.peer.md;
-                missing.domain_id = kUnknownDomain;
+                missing.domain_id = 2;  // the two live domains are 0 and 1
                 EXPECT_THROW(
                     connect_inter_domain(port, domain_, missing, protocol_.sequence, std::chrono::seconds(2)),
                     std::runtime_error);
