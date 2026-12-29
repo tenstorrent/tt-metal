@@ -407,9 +407,13 @@ inline void _llk_unpack_AB_(
     // load while one is pending can hang.
     std::uint32_t contexts_in_use = sync::semaphore::read<hal_lib::UNPACK_SYNC_SEM>();
 
-    // Reset Z and W of both unpackers, channels 0 and 1
-    hal::counters::adc::set<hal::counters::adc::AddrCounter {.channel0 = {.z = 0, .w = 0}, .channel1 = {.z = 0, .w = 0}}
-                                .for_clients<hal::counters::adc::Client::Unpacker0, hal::counters::adc::Client::Unpacker1>()>();
+    // Reset Z and W of both unpackers, channels 0 and 1. Scalar broadcast does it after the wait, which is
+    // faster for it when the packer is nearly the limit; for column and row broadcast that position is slower.
+    if constexpr (BType != BroadcastType::SCALAR)
+    {
+        hal::counters::adc::set<hal::counters::adc::AddrCounter {.channel0 = {.z = 0, .w = 0}, .channel1 = {.z = 0, .w = 0}}
+                                    .for_clients<hal::counters::adc::Client::Unpacker0, hal::counters::adc::Client::Unpacker1>()>();
+    }
 
     if constexpr (BType == BroadcastType::ROW)
     {
@@ -446,6 +450,12 @@ inline void _llk_unpack_AB_(
     while (contexts_in_use >= 2)
     {
         contexts_in_use = sync::semaphore::read<hal_lib::UNPACK_SYNC_SEM>();
+    }
+
+    if constexpr (BType == BroadcastType::SCALAR)
+    {
+        hal::counters::adc::set<hal::counters::adc::AddrCounter {.channel0 = {.z = 0, .w = 0}, .channel1 = {.z = 0, .w = 0}}
+                                    .for_clients<hal::counters::adc::Client::Unpacker0, hal::counters::adc::Client::Unpacker1>()>();
     }
 
     // Validate and configure addresses
