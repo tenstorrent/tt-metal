@@ -181,6 +181,7 @@ int main(int argc, char* argv[]) {
     while (1) {
         WAYPOINT("W");
         if constexpr (COMPILE_FOR_TRISC == 0 && !TRISC0_PARKS_WHEN_IDLE) {
+            // TRISC0 polls (see TRISC0_PARKS_WHEN_IDLE); it also clears the sync registers after every launch.
             while (*trisc_run != RUN_SYNC_MSG_GO) {
                 if (*trisc_run == RUN_SYNC_MSG_INIT_SYNC_REGISTERS) {
                     init_sync_registers();

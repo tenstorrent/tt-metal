@@ -518,7 +518,7 @@ inline void run_triscs(uint32_t enables) {
     // request, having set trisc0_parked first, so after a wait far longer than the request takes, wake it. Checking
     // here rather than with the request keeps the load-back off the end of every launch (+45 ns per traced
     // single-core launch on Blackhole), and only after the wait keeps it off launches that find TRISC0 still busy
-    // (+11 ns on Wormhole).
+    // (checking at once cost +11 ns per traced single-core launch, measured on Wormhole).
     [[maybe_unused]] uint32_t wait_polls = 0;
     while (subordinate_sync->trisc0 != RUN_SYNC_MSG_DONE) {
         if constexpr (TRISC0_PARKS_WHEN_IDLE) {
