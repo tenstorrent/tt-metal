@@ -194,6 +194,7 @@ grep -a -E "FAILED_TO_MAP|already filled" $(ls -t /tmp/mig_logs_$(id -u)/launch_
 
 For endpoint 1, `/data/philei/tt-metal/m3_gate2_endpoint.sh` wraps the launch with a 2-rank
 placement preflight and `/data/philei/tt-metal/m3_gate2_check.sh` runs the readiness checks above.
+Both are local helper scripts in that checkout; they are not in this repo.
 
 **One endpoint launch per runner launch.** A worker exits on a second `SET_TABLE`, and the runner
 publishes a table at startup, so a second runner against a live endpoint kills both workers.
