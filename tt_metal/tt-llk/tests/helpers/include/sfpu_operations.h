@@ -62,7 +62,6 @@
 #include "llk_sfpu/ckernel_sfpu_gelu.h"
 #include "llk_sfpu/ckernel_sfpu_hardmish.h"
 #include "llk_sfpu/ckernel_sfpu_hardshrink.h"
-#include "llk_sfpu/ckernel_sfpu_hardtanh.h"
 #include "llk_sfpu/ckernel_sfpu_heaviside.h"
 #include "llk_sfpu/ckernel_sfpu_i0.h"
 #include "llk_sfpu/ckernel_sfpu_i1.h"
@@ -139,6 +138,7 @@
 #include "llk_sfpu/ckernel_sfpu_unary_shift.h"
 #include "llk_sfpu/ckernel_sfpu_where.h"
 #include "llk_sfpu/ckernel_sfpu_xielu.h"
+#include "sfpu/macro/hardtanh.h"
 #include "sfpu/macro/prelu.h"
 
 // rand defaults (as sfpu_operations_quasar.h); RAND_RANGE / RAND_SEED override them, and
@@ -724,6 +724,10 @@ void call_unary_sfpu_operation_init(std::uint32_t math_format)
     {
         llk::sfpu::Prelu::init();
     }
+    else if constexpr (OPERATION == SfpuType::hardtanh)
+    {
+        llk::sfpu::Hardtanh::init();
+    }
     else if constexpr (OPERATION == SfpuType::xielu)
     {
         llk_math_eltwise_unary_sfpu_init<OPERATION>(xielu_init<APPROX_MODE>);
@@ -853,13 +857,13 @@ void call_unary_sfpu_operation_init(std::uint32_t math_format)
     else if constexpr (
         OPERATION == SfpuType::floor || OPERATION == SfpuType::ceil || OPERATION == SfpuType::trunc || OPERATION == SfpuType::frac ||
         OPERATION == SfpuType::round || OPERATION == SfpuType::add1 || OPERATION == SfpuType::relu_max || OPERATION == SfpuType::relu_min ||
-        OPERATION == SfpuType::hardtanh || OPERATION == SfpuType::clamp || OPERATION == SfpuType::identity || OPERATION == SfpuType::cast_fp32_to_fp16a ||
-        OPERATION == SfpuType::sqrt_custom || OPERATION == SfpuType::expm1_cw)
+        OPERATION == SfpuType::clamp || OPERATION == SfpuType::identity || OPERATION == SfpuType::cast_fp32_to_fp16a || OPERATION == SfpuType::sqrt_custom ||
+        OPERATION == SfpuType::expm1_cw)
     {
         // These ops need only the generic per-op init (SFPU config reg from
         // llk_math_sfpu_init_once() above, plus a dest RWC counter reset), so route them through
         // the bare `unused` init. The reason each op is safe to route this way varies:
-        //   - floor/ceil/trunc/frac/round/relu_max/relu_min/hardtanh/clamp: their production/metal
+        //   - floor/ceil/trunc/frac/round/relu_max/relu_min/clamp: their production/metal
         //     <op>_init() genuinely reduces to math::reset_counters, so the bare init here
         //     matches production behavior.
         //   - add1/identity/cast_fp32_to_fp16a/sqrt_custom/expm1_cw: the
@@ -1537,7 +1541,12 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
     }
     else if constexpr (OPERATION == SfpuType::hardtanh)
     {
-        SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_hardtanh, (APPROX_MODE, ITERATIONS), dst_index, vector_mode, CLAMP_MIN_FP32, CLAMP_MAX_FP32);
+        // 32 iterations cover the whole tile in one call, which is RC at 8 per face.
+        constexpr bool WHOLE_TILE = ITERATIONS == 32;
+        llk::sfpu::detail::with_legacy_shape<WHOLE_TILE ? 8 : ITERATIONS>(
+            WHOLE_TILE ? VectorMode::RC : vector_mode,
+            [&](auto shape) __attribute__((always_inline))
+            { llk::sfpu::Hardtanh::execute<DST_SYNC_MODE, decltype(shape)::value>(dst_index, dst_index + SFPU_INPUT_OFFSET, CLAMP_MIN_FP32, CLAMP_MAX_FP32); });
     }
     else if constexpr (
         OPERATION == SfpuType::equal_zero || OPERATION == SfpuType::not_equal_zero || OPERATION == SfpuType::less_than_zero ||

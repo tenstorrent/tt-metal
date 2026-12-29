@@ -2362,7 +2362,11 @@ def test_eltwise_unary_sfpu_vector_mode(
 
 
 # The ops that run on llk::sfpu op classes, which can read one Dest tile and write another.
-_OUT_OF_PLACE_OPS = [MathOperation.Lrelu, MathOperation.Prelu]
+_OUT_OF_PLACE_OPS = [
+    MathOperation.Hardtanh,
+    MathOperation.Lrelu,
+    MathOperation.Prelu,
+]
 
 # As in sources/eltwise_unary_sfpu_test.cpp.
 _OUT_OF_PLACE_TILE = 2
