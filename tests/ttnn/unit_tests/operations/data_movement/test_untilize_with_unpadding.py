@@ -1998,3 +1998,25 @@ def test_untilize_with_unpadding_sharded_grid_has_cores_without_output_shard(
     untilized = ttnn.untilize_with_unpadding(tilized, output_tensor_end=output_end, memory_config=memory_config)
 
     assert_equal(torch_input[..., : output_end[-2] + 1, : output_end[-1] + 1], ttnn.to_torch(untilized))
+
+
+@pytest.mark.parametrize(
+    "shape, output_end",
+    [
+        # Two 64-row matrices, one per 64-row shard, cropped to 32 rows each.
+        ([2, 1, 64, 64], [1, 0, 31, 63]),
+        # The same with an output width of 16.
+        ([2, 1, 64, 32], [1, 0, 31, 15]),
+    ],
+    ids=["width_64", "width_16"],
+)
+def test_untilize_with_unpadding_height_sharded_one_matrix_per_shard_crop(device, shape, output_end):
+    """A height crop of height-sharded matrices, one matrix per shard, keeps each matrix's first rows."""
+    torch.manual_seed(0)
+    torch_input = torch.rand(shape, dtype=torch.bfloat16)
+    memory_config = _l1_sharded_config(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, (64, shape[-1]), last_core=(0, 1))
+    tilized = _tilized_bfloat16_on_device(torch_input, device, memory_config)
+
+    untilized = ttnn.untilize_with_unpadding(tilized, output_tensor_end=output_end, memory_config=memory_config)
+
+    assert_equal(torch_input[..., : output_end[-2] + 1, : output_end[-1] + 1], ttnn.to_torch(untilized))

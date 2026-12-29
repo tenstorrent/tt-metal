@@ -15,6 +15,8 @@
 // Skip untilize and just copy f0 and f2 from input tiles to output tiles
 void kernel_main() {
     auto num_padded_tiles_per_core = get_arg(args::num_padded_tiles_per_core);
+    // Leading tiles whose rows hold tensor data in this core's output shard; the other tiles are not written.
+    auto num_unpadded_tiles_per_core = get_arg(args::num_unpadded_tiles_per_core);
 
     // Must stay a constant expression: it feeds a static_assert and the NOC_MAX_BURST_SIZE template
     // arguments below, so the free-function form with the binding token is used rather than the
@@ -62,13 +64,17 @@ void kernel_main() {
         write_offset += quarter_tile_size_in_bytes;
     };
 
+    uint32_t tile_index = 0;
     for (uint32_t i = 0; i < batches_of_8; i++) {
         dfb_untilize_out.wait_front(8);
         uint32_t src_addr = dfb_untilize_out.get_read_ptr();
 
         for (uint32_t j = 0; j < 8; j++) {
-            copy_faces_0_and_2(src_addr);
+            if (tile_index < num_unpadded_tiles_per_core) {
+                copy_faces_0_and_2(src_addr);
+            }
             src_addr += 4 * quarter_tile_size_in_bytes;
+            ++tile_index;
         }
 
         noc.async_read_barrier();
@@ -78,8 +84,11 @@ void kernel_main() {
     dfb_untilize_out.wait_front(remaining_tiles);
     uint32_t src_addr = dfb_untilize_out.get_read_ptr();
     for (uint32_t i = 0; i < remaining_tiles; i++) {
-        copy_faces_0_and_2(src_addr);
+        if (tile_index < num_unpadded_tiles_per_core) {
+            copy_faces_0_and_2(src_addr);
+        }
         src_addr += 4 * quarter_tile_size_in_bytes;
+        ++tile_index;
     }
     noc.async_read_barrier();
     dfb_untilize_out.pop_front(remaining_tiles);

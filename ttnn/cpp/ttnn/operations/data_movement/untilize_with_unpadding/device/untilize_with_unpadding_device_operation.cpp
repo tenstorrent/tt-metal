@@ -185,11 +185,12 @@ void UntilizeWithUnpaddingDeviceOperation::validate_on_program_cache_miss(
                     if (same_type) {
                         // With same-shard-type sharded output, each core writes its own output shard
                         // in place, so that shard must be in the core's own SRAM (BufferType::L1);
-                        // DRAM is rejected here. The same-shard-type writer also copies each input
-                        // core's data straight into the same physical output core, with no cross-core
-                        // row remapping, so a batch whose matrices straddle input shard boundaries
-                        // after height-unpadding would land on the wrong output core; unbatched-only
-                        // until that's implemented (matches the interleaved-output restriction below).
+                        // DRAM is rejected here. When the output shards are smaller than the input
+                        // shards, each core instead sends its rows to their output core by page id
+                        // (writer_unary_unpad_cross_sharded.cpp). Neither writer remaps rows across
+                        // matrices, so a batch whose matrices straddle input shard boundaries after
+                        // height-unpadding would land on the wrong rows; unbatched-only until that's
+                        // implemented (matches the interleaved-output restriction below).
                         TT_FATAL(
                             operation_attributes.output_mem_config.buffer_type() == tt::tt_metal::BufferType::L1,
                             "BLOCK_SHARDED -> BLOCK_SHARDED output must be in L1; got buffer_type={}",
@@ -566,9 +567,9 @@ tt::tt_metal::TensorSpec UntilizeWithUnpaddingDeviceOperation::compute_output_sp
                 // yield the wrong per-matrix row count and corrupt every matrix past the first.
                 shard_idx0 = batch * output_shape[-2];
             } else {
-                // A single matrix split across cores: no interior padding, untilize copies each
-                // core's shard 1:1, so the output shard height must equal the (tile-aligned) input
-                // shard height. See issue #16620.
+                // A single matrix split across cores, or one whole padded matrix per shard: the
+                // output shard height is the tile-aligned share of the output rows per core. See
+                // issue #16620.
                 shard_idx0 = per_core_extent(fused_height, num_cores, tile_height);
             }
             shard_shape = {

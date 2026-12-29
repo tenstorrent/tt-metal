@@ -17,6 +17,8 @@ void kernel_main() {
     auto padded_block_row_size_bytes = get_arg(args::padded_block_row_size_bytes);
     auto unpadded_block_row_size_bytes = get_arg(args::unpadded_block_row_size_bytes);
     auto batch = get_arg(args::batch);
+    // Rows of this core's output shard that hold tensor data; the shard's other rows are not written.
+    auto num_unpadded_rows_per_core = get_arg(args::num_unpadded_rows_per_core);
 
     constexpr auto aligned_page_size = get_arg(args::aligned_page_size);
 
@@ -28,12 +30,15 @@ void kernel_main() {
 
     // Byte offset of the next output row within the shard.
     uint32_t write_offset = 0;
+    uint32_t rows_left = num_unpadded_rows_per_core;
 
     for (uint32_t b = 0; b < batch; ++b) {
         dfb_untilize_out.wait_front(num_padded_tiles_per_batch);
         uint32_t src_addr = dfb_untilize_out.get_read_ptr();
 
-        for (uint32_t row = 0; row < num_unpadded_rows_per_batch; ++row) {
+        const uint32_t num_rows = rows_left < num_unpadded_rows_per_batch ? rows_left : num_unpadded_rows_per_batch;
+        rows_left -= num_rows;
+        for (uint32_t row = 0; row < num_rows; ++row) {
             noc.async_read(
                 UnicastEndpoint{},
                 out_shard,
