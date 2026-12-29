@@ -753,7 +753,8 @@ ProgramArtifacts create_native_artifacts(
          .output = !c_borrowed,
          .dst_slots_per_tile = dst_slots_per_tile,
          .dst_32bit = fp32_dest_acc_en,
-         .srcs = sfpu_route == SfpuRoute::kSrcS});
+         .srcs = sfpu_route == SfpuRoute::kSrcS,
+         .mixed = sfpu_route == SfpuRoute::kMixed});
     const uint32_t reader_threads = cfg.reader_threads;
     // A held or VALUE operand needs each compute thread to own one tile counter of its input ring, as the gate checks.
     TT_FATAL(

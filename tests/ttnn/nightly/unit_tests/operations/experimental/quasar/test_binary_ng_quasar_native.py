@@ -4267,8 +4267,8 @@ def test_native_mixed_dtype_refused(device, expect_error, name):
 # --- bf16 and fp32 output formats -------------------------------------------------------------------------------------
 #
 # The native factory writes fp32 operands' result as bf16, and bf16 operands' result as fp32, where the chain allows it.
-# A narrowing output (fp32 in, bf16 out) runs the fp32 program, then a TYPECAST post activation on the SFPU, which
-# rounds to nearest even; plain add on SrcS or mixed has no TYPECAST, and packer 1 narrows its result.
+# A narrowing output (fp32 in, bf16 out) runs the fp32 program, and the packer narrows its result: packer 0 on the Dest
+# route, packer 1 on SrcS and mixed. The Dest route's TYPECAST post activation issues no SFPU instruction on Quasar.
 # A widening output (bf16 in, fp32 out) runs the whole program with a 32-bit DST: the FPU then
 # keeps its aligned sum unrounded, and the SFPU keeps its fp32 result. A widening output is admitted only where the
 # chain has no approximate SFPU step, so not for logaddexp, logaddexp2, bias_gelu, hypot or pow;
@@ -4442,7 +4442,7 @@ def test_native_output_formats_match_the_model(device, op, in_dtype, out_dtype, 
 
 
 # Special values through each conversion, written as raw bits where a float cannot be typed. Narrowing: add(a, 0) with
-# fp32 a, so the TYPECAST rounds a itself: Inf, NaN, the largest fp32 value (it rounds up to the bf16 Inf), exact bf16
+# fp32 a, so packer 1 narrows a itself: Inf, NaN, the largest fp32 value (it rounds up to the bf16 Inf), exact bf16
 # ties to even down and up, values just above and below a tie, fp32 subnormals and the zeros. Widening: bf16 a and b
 # with Inf, NaN and zeros beside finite values, through the FPU's aligned sum in a 32-bit DST.
 _F32_BITS = [

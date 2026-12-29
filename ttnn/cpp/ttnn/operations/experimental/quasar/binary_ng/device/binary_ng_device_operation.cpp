@@ -892,7 +892,7 @@ bool BinaryNgDeviceOperation::matches_quasar_native_slice(
 
     // is_binary_sfpu_op sees only the INPUT dtypes, so add(bf16, bf16, dtype=float32) reaches here with
     // is_sfpu false. data_type(), not dtype(), on TensorSpec.
-    // A narrowing output (fp32 in, bf16 out) runs the fp32 program, then a TYPECAST post activation rounds it to bf16.
+    // A narrowing output (fp32 in, bf16 out) runs the fp32 program, and the packer narrows its result to bf16.
     // A widening output (bf16 in, fp32 out) runs with a 32-bit DST, where no bf16 rounding hides an error of the chain,
     // so it takes only the ops validated with it, multiply and divide only on the SFPU kernel, and no user activation.
     // A compare writes 0 or 1, which each format holds exactly.
