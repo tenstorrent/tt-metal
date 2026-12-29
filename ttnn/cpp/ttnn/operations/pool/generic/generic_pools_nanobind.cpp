@@ -158,6 +158,7 @@ void bind_avg_pool2d_operation(nb::module_& mod) {
             reallocate_halo_output (bool, optional): whether to reallocate the halo output tensor after the operation, ideally used with deallocate_activation = true. Defaults to `True`.
             dtype (ttnn.DataType, optional): the data format for the output tensor. Defaults to `ttnn.bfloat16`.
             output_layout (ttnn.Layout, optional): the layout for the output tensor. Defaults to `ttnn.ROW_MAJOR_LAYOUT`.
+            config_tensor_in_dram (bool, optional): store the config tensors in DRAM instead of L1_SMALL. Defaults to `False`.
             compute_kernel_config (DeviceComputeKernelConfig, optional): the device compute kernel configuration. Defaults to `None`.
             config_tensor_in_dram (bool, optional): whether to place the operation's config tensor (per-core reader indices and kernel configuration scalars) in DRAM instead of L1, trading DRAM reads for L1 space. Defaults to `False`.
 
