@@ -139,7 +139,8 @@ def _register_wh_text_only_blockings() -> None:
 # Wormhole reference-image blockings per (output side, reference token bucket): (to_qkv, proj_mlp, proj_out), measured
 # with 4096 text rows (proj_mlp and proj_out swept in-model, test_matmul_sweep_flux3_klein.py with KLEIN_COND_ROWS),
 # applied to every text bucket so a short prompt with a reference keeps an M block that fits L1. 2048 + 4096 has the
-# M of 1024 + 16384; 4096 + 16384 does not fit WH DRAM and keeps its unswept entry.
+# M of 1024 + 16384. 4096 + 16384 was not swept (it did not fit WH DRAM then); its proj_out takes the large blocking,
+# as the generic default (subblock 1x1) froze there in the copy of an output block.
 _WH_PROJ_OUT_REFERENCE_SMALL = FusedMMRSConfig(ttnn.CoreCoord(8, 7), 4, 8, 8, 2, 2, None, 1)
 _WH_REFERENCE_BLOCKINGS = {
     (1024, 4096): ((6, 8, 12, (2, 2)), (6, 4, 18, (2, 2)), _WH_PROJ_OUT_REFERENCE_SMALL),
@@ -147,7 +148,7 @@ _WH_REFERENCE_BLOCKINGS = {
     (2048, 4096): ((6, 8, 12, (2, 2)), (6, 4, 18, (2, 2)), _WH_PROJ_OUT_LARGE),
     (2048, 16384): ((6, 8, 12, (2, 2)), (6, 4, 18, (2, 2)), _WH_PROJ_OUT_LARGE),
     (4096, 4096): ((6, 8, 12, (2, 2)), (6, 4, 18, (2, 2)), _WH_PROJ_OUT_LARGE),
-    (4096, 16384): ((6, 8, 12, (2, 2)), (2, 8, 16, (2, 2)), None),
+    (4096, 16384): ((6, 8, 12, (2, 2)), (2, 8, 16, (2, 2)), _WH_PROJ_OUT_LARGE),
 }
 
 
