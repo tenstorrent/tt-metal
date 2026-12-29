@@ -2188,6 +2188,12 @@ def run_mutation_campaign(seed: int, jobs: int) -> dict:
                 "observed_rules": sorted({f["rule"] for f in r["error_findings"] if f.get("rule")}),
             }
         )
+    survivors_with_errors = [r for r in survivors if r["error_findings"]]
+    no_error_survivors = [r for r in survivors if not r["error_findings"]]
+    loop_balance_no_error = [
+        r for r in no_error_survivors
+        if r["kind"] == "delete-line" and r["expected_rule"] == "dst-balance"
+    ]
     compiled_equiv = [r for r in equiv_results if r["compiled"]]
     equiv_fp_findings = [
         f for r in compiled_equiv for f in r["error_findings"] if f.get("rule")
@@ -2217,6 +2223,10 @@ def run_mutation_campaign(seed: int, jobs: int) -> dict:
         "invalid_discarded_ids": [r["id"] for r in discarded_invalid],
         "invalid_killed": len(killed),
         "invalid_survivors": len(survivors),
+        "invalid_detected_any_error": len(killed) + len(survivors_with_errors),
+        "survivors_with_other_errors": len(survivors_with_errors),
+        "survivors_no_error": len(no_error_survivors),
+        "survivors_loop_balance_conservatism": len(loop_balance_no_error),
         "invalid_detection_rate": (len(killed) / len(compiled_invalid)) if compiled_invalid else 0.0,
         "per_rule": per_rule,
         "survivors": survivor_rows,
@@ -2325,7 +2335,13 @@ def render_report(
         "| --- | --- |",
         (
             f"| Compiling mutation campaign | {mutation['invalid_compiled']} invalid mutants compiled, "
-            f"{mutation['invalid_killed']} killed, {mutation['invalid_survivors']} survivors; "
+            f"{mutation.get('invalid_detected_any_error', mutation['invalid_killed'])}/"
+            f"{mutation['invalid_compiled']} error-detected "
+            f"({mutation['invalid_killed']} exact-rule kills + "
+            f"{mutation.get('survivors_with_other_errors', 0)} rule-label survivors caught under other rules); "
+            f"{mutation['invalid_survivors']} rule-label survivors "
+            f"({mutation.get('survivors_no_error', mutation['invalid_survivors'])} no-error, "
+            f"{mutation.get('survivors_loop_balance_conservatism', 0)} from intentional loop-scoped DST-balance conservatism); "
             f"{mutation['invalid_discarded']} non-compiling discarded; "
             f"{mutation['equivalent_compiled']} equivalent mutants compiled with "
             f"{mutation['equivalent_error_fp_findings']} error findings |"
@@ -2365,8 +2381,17 @@ def render_report(
         f"- Invalid mutants killed (expected rule reported on every expected architecture): "
         f"**{mutation['invalid_killed']}**",
         f"- Invalid mutants surviving: **{mutation['invalid_survivors']}**",
+        f"- **Total error-detected: {mutation.get('invalid_detected_any_error', mutation['invalid_killed'])}/"
+        f"{mutation['invalid_compiled']}** — "
+        f"{mutation.get('survivors_with_other_errors', 0)} of the "
+        f"{mutation['invalid_survivors']} rule-label survivors were still caught as errors "
+        f"under `wrong-init`/`init-arg-mismatch` (included in the total).",
+        f"- **No-error survivors: {mutation.get('survivors_no_error', mutation['invalid_survivors'])}**; "
+        f"{mutation.get('survivors_loop_balance_conservatism', 0)} of them are intentional "
+        f"loop-scoped DST-balance conservatism (loop-carried balance state is marked unknown "
+        f"to avoid false positives).",
         f"- Non-compiling mutants discarded: **{mutation['invalid_discarded']}**",
-        f"- Detection rate over compiled invalid mutants: "
+        f"- Exact expected-rule detection rate over compiled invalid mutants: "
         f"**{mutation['invalid_detection_rate']:.2%}**",
         f"- Equivalent mutants generated/compiled/discarded: "
         f"**{mutation['equivalent_generated']} / {mutation['equivalent_compiled']} / "

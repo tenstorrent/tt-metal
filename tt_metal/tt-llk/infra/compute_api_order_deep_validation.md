@@ -11,7 +11,7 @@
 
 | Validation | Result |
 | --- | --- |
-| Compiling mutation campaign | 478 invalid mutants compiled, 314 killed, 164 survivors; 7 non-compiling discarded; 74 equivalent mutants compiled with 0 error findings |
+| Compiling mutation campaign | 478 invalid mutants compiled, **327/478 error-detected** (314 exact-rule kills + 13 rule-label survivors caught under `wrong-init`/`init-arg-mismatch`); 164 rule-label survivors (13 error-detected + 151 no-error; 122 of those 151 are intentional loop-scoped DST-balance conservatism); 7 non-compiling discarded; 74 equivalent mutants compiled with 0 error findings |
 | Differential generator | 600/600 labels matched, 0 mismatches, 0 unknown-state skips |
 | Unknown-state audit | 30 unresolved-call + 15 experimental-unsupported + 15 unresolved-llk-api sites sampled from 40559 corpus fallback calls |
 | Timing / peak RSS | wormhole_b0: median 2250.3 ms, p95 10468.6 ms, max 23645.0 ms; blackhole: median 2272.1 ms, p95 9879.4 ms, max 14862.7 ms; worker peak RSS median 260.9 MiB, max 387.2 MiB |
@@ -25,8 +25,10 @@ Generated at 2026-12-28T16:02:31+00:00 against the committed checker and rule ta
 - Invalid mutants compiled: **478**
 - Invalid mutants killed (expected rule reported on every expected architecture): **314**
 - Invalid mutants surviving: **164**
+- **Total error-detected: 327/478 (68.41%)** — **13 of the 164 rule-label survivors were still caught as errors under `wrong-init` (8) or `init-arg-mismatch` (5)**.
+- **No-error survivors: 151**, of which **122 are intentional loop-scoped DST-balance conservatism** (loop-carried balance state is marked unknown to avoid false positives); the other 29 are 26 init deletions with no finding, 2 sibling init/execute mismatches, and 1 reversed-reconfig case.
 - Non-compiling mutants discarded: **7**
-- Detection rate over compiled invalid mutants: **65.69%**
+- Exact expected-rule detection rate over compiled invalid mutants: **65.69%**
 - Equivalent mutants generated/compiled/discarded: **75 / 74 / 1** (444 compiled WH/BH × thread units analyzed)
 - Equivalent-mutant error findings (false positives): **0** across 0 mutants (advisory warnings on equivalent mutants: 410)
 

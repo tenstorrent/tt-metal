@@ -218,87 +218,104 @@ def _find_sfpi():
     return cc._find_sfpi(os.environ.get("TT_METAL_SFPI_ROOT") or os.environ.get("SFPI_ROOT"))
 
 
-def _compiler_flags(cc, sfpi: Path, arch: str, thread: str, output: Path, source: Path) -> list[str]:
-    compiler = sfpi / "compiler" / "bin" / "riscv-tt-elf-g++"
-    per_thread = {
-        "UNPACK": (
+def compile_source(
+    cc, sfpi: Path, source_text: str, arch: str, thread: str, workdir: Path, stem: str
+) -> tuple[bool, str]:
+    sfpi = Path(sfpi).resolve()
+    workdir = Path(workdir).resolve()
+    arch = str(arch)
+    thread = str(thread)
+    if arch not in frozenset(ARCHES):
+        return False, f"unsupported architecture: {arch!r}"
+    if thread not in frozenset(THREADS):
+        return False, f"unsupported thread: {thread!r}"
+    if not sfpi.is_dir():
+        return False, "SFPI root is not a directory"
+    compiler = (sfpi / "compiler" / "bin" / "riscv-tt-elf-g++").resolve()
+    if not compiler.is_file():
+        return False, "riscv-tt-elf-g++ not present"
+    src = (workdir / f"{stem}_{arch}_{thread}.cpp").resolve()
+    obj = (workdir / f"{stem}_{arch}_{thread}.o").resolve()
+    if src.parent != workdir or obj.parent != workdir:
+        return False, "source/output path escapes workdir"
+    # Allowlisted architecture/thread select only fixed constants; all paths
+    # crossing into subprocess.run are resolved Path objects above.
+    if arch == "wormhole_b0":
+        cpu, arch_define, dram, l1 = "tt-wh-tensix", "ARCH_WORMHOLE", 12, 64
+    else:
+        cpu, arch_define, dram, l1 = "tt-bh-tensix", "ARCH_BLACKHOLE", 8, 140
+    if thread == "UNPACK":
+        thread_flags = (
             "-DTRISC_UNPACK=1",
             "-DUCK_CHLKC_UNPACK",
             "-DCOMPILE_FOR_TRISC=0",
             "-DPROCESSOR_INDEX=2",
             "-DNAMESPACE=chlkc_unpack",
-        ),
-        "MATH": (
+        )
+    elif thread == "MATH":
+        thread_flags = (
             "-DTRISC_MATH=1",
             "-DUCK_CHLKC_MATH",
             "-DCOMPILE_FOR_TRISC=1",
             "-DPROCESSOR_INDEX=3",
             "-DNAMESPACE=chlkc_math",
-        ),
-        "PACK": (
+        )
+    else:
+        thread_flags = (
             "-DTRISC_PACK=1",
             "-DUCK_CHLKC_PACK",
             "-DCOMPILE_FOR_TRISC=2",
             "-DPROCESSOR_INDEX=4",
             "-DNAMESPACE=chlkc_pack",
-        ),
-    }[thread]
-    if arch == "wormhole_b0":
-        cpu, arch_define, dram, l1 = "tt-wh-tensix", "ARCH_WORMHOLE", 12, 64
-    else:
-        cpu, arch_define, dram, l1 = "tt-bh-tensix", "ARCH_BLACKHOLE", 8, 140
-    return [
-        str(compiler),
-        "-O3",
-        "-std=c++17",
-        "-ftt-nttp",
-        "-ftt-constinit",
-        "-ftt-consteval",
-        "-ftt-no-dyninit",
-        "-flto=1",
-        "-flto-partition=one",
-        "-ffast-math",
-        "-fno-exceptions",
-        "-fno-rtti",
-        "-g",
-        "-c",
-        "-o",
-        str(output),
-        *per_thread,
-        "-mcpu=" + cpu,
-        "-DTENSIX_FIRMWARE",
-        "-DLOCAL_MEM_EN=0",
-        "-DROUTING_FW_ENABLED",
-        "-DDISABLE_SFPLOADMACRO",
-        "-D" + arch_define,
-        "-DPROGRAMMABLE_CORE_TYPE=0",
-        "-DKERNEL_BUILD",
-        "-DDATA_FORMATS_DEFINED=1",
-        f"-DNUM_DRAM_BANKS={dram}",
-        f"-DNUM_L1_BANKS={l1}",
-        "-DPCIE_NOC_X=0",
-        "-DPCIE_NOC_Y=3",
-        "-DKERNEL_COMPILE_TIME_ARGS=1,1,1,1,1,1,1,1",
-        "-DCOMPUTE_API_ORDER_SYNTHETIC_CT_ARGS=1",
-        "-include",
-        str(PRELUDE),
-        *cc._arch_include_flags(arch),
-        f"-I{sfpi / 'include'}",
-        str(source),
-    ]
-
-
-def compile_source(cc, sfpi: Path, source_text: str, arch: str, thread: str, workdir: Path, stem: str) -> tuple[bool, str]:
-    src = workdir / f"{stem}_{arch}_{thread}.cpp"
-    obj = workdir / f"{stem}_{arch}_{thread}.o"
+        )
     src.write_text(source_text)
-    compiler = sfpi / "compiler" / "bin" / "riscv-tt-elf-g++"
-    if not compiler.is_file():
-        return False, "riscv-tt-elf-g++ not present"
-    argv = _compiler_flags(cc, sfpi, arch, thread, obj, src)
-    proc = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    proc = subprocess.run(
+        [
+            str(compiler),
+            "-O3",
+            "-std=c++17",
+            "-ftt-nttp",
+            "-ftt-constinit",
+            "-ftt-consteval",
+            "-ftt-no-dyninit",
+            "-flto=1",
+            "-flto-partition=one",
+            "-ffast-math",
+            "-fno-exceptions",
+            "-fno-rtti",
+            "-g",
+            "-c",
+            "-o",
+            str(obj),
+            *thread_flags,
+            "-mcpu=" + cpu,
+            "-DTENSIX_FIRMWARE",
+            "-DLOCAL_MEM_EN=0",
+            "-DROUTING_FW_ENABLED",
+            "-DDISABLE_SFPLOADMACRO",
+            "-D" + arch_define,
+            "-DPROGRAMMABLE_CORE_TYPE=0",
+            "-DKERNEL_BUILD",
+            "-DDATA_FORMATS_DEFINED=1",
+            f"-DNUM_DRAM_BANKS={dram}",
+            f"-DNUM_L1_BANKS={l1}",
+            "-DPCIE_NOC_X=0",
+            "-DPCIE_NOC_Y=3",
+            "-DKERNEL_COMPILE_TIME_ARGS=1,1,1,1,1,1,1,1",
+            "-DCOMPUTE_API_ORDER_SYNTHETIC_CT_ARGS=1",
+            "-include",
+            str(PRELUDE.resolve()),
+            *cc._arch_include_flags(arch),
+            f"-I{sfpi / 'include'}",
+            str(src),
+        ],
+        shell=False,
+        check=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
     return proc.returncode == 0, (proc.stderr or "")[-800:]
-
 
 def analyze_source(cc, sfpi: Path, source_text: str, arch: str, thread: str, workdir: Path, stem: str) -> list[dict]:
     src = workdir / f"{stem}_{arch}_{thread}.cpp"
