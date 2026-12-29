@@ -7,7 +7,7 @@
 #include <cstdint>
 #include "llk_unpack_AB_api.h"  // legacy CB-id API + unified llk_unpack_AB_init_impl / llk_unpack_AB_impl
 #include "data_format_derive.h"
-#include "experimental/2_0/llk_unpack_A.h"  // llk_unpack_float32_format_srca
+#include "experimental/2_0/llk_unpack_A.h"  // llk_unpack_AB_float32_format_srca
 #include "api/compute/experimental/2_0/internal/llk_descriptor.h"
 #include "sanitizer/api.h"
 
@@ -36,33 +36,8 @@ inline void llk_unpack_AB_init(
     [[maybe_unused]] const std::uint32_t l1_base_a = 0,
     [[maybe_unused]] const std::uint32_t l1_base_b = 0) {
     SAN_HOOK(unsupported());
-    if constexpr (DESC_A.format == DataFormat::Float32) {
-        constexpr DataFormat A = DESC_A.format;
-        constexpr DataFormat B = DESC_B.format;
-        llk_unpack_float32_format_srca<
-            DESC_A,
-            DST_ACCUM_MODE,
-            static_cast<std::uint8_t>(ckernel::infer_unpack_dst_format_2op<A, B>(DST_ACCUM_MODE))>();
-    }
+    llk_unpack_AB_float32_format_srca<DESC_A, DESC_B>();
     llk_unpack_AB_init_impl<BType>(DESC_A.shape, transpose);
-}
-
-// Operand B with its own geometry, e.g. a [1,32] ROW/SCALAR broadcast operand.
-template <
-    ckernel::experimental::LLKMemDescriptor DESC_A,
-    ckernel::experimental::LLKMemDescriptor DESC_B,
-    BroadcastType BType = BroadcastType::NONE>
-inline void llk_unpack_AB_init(const ckernel::Transpose transpose = ckernel::Transpose::None) {
-    SAN_HOOK(unsupported());
-    if constexpr (DESC_A.format == DataFormat::Float32) {
-        constexpr DataFormat A = DESC_A.format;
-        constexpr DataFormat B = DESC_B.format;
-        llk_unpack_float32_format_srca<
-            DESC_A,
-            DST_ACCUM_MODE,
-            static_cast<std::uint8_t>(ckernel::infer_unpack_dst_format_2op<A, B>(DST_ACCUM_MODE))>();
-    }
-    llk_unpack_AB_init_impl<BType>(DESC_A.shape, DESC_B.shape, transpose);
 }
 
 template <

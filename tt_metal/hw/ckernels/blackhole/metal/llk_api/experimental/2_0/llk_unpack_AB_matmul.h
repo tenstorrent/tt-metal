@@ -7,7 +7,7 @@
 #include <cstdint>
 #include "llk_unpack_AB_matmul_api.h"  // legacy CB-id API + unified llk_unpack_AB_matmul_{init_,}impl
 #include "data_format_derive.h"
-#include "experimental/2_0/llk_unpack_A.h"  // llk_unpack_float32_format_srca
+#include "experimental/2_0/llk_unpack_A.h"  // llk_unpack_AB_float32_format_srca
 #include "api/compute/experimental/2_0/internal/llk_descriptor.h"
 #include "sanitizer/api.h"
 
@@ -47,14 +47,7 @@ inline void llk_unpack_AB_matmul_init(
     [[maybe_unused]] const std::uint32_t l1_base_in0 = 0,  // Quasar's buffer-descriptor bases; unused here
     [[maybe_unused]] const std::uint32_t l1_base_in1 = 0) {
     SAN_HOOK(unsupported());
-    if constexpr (IN1_DESC.format == DataFormat::Float32) {
-        constexpr DataFormat F0 = IN0_DESC.format;
-        constexpr DataFormat F1 = IN1_DESC.format;
-        llk_unpack_float32_format_srca<
-            IN1_DESC,
-            DST_ACCUM_MODE,
-            static_cast<std::uint8_t>(ckernel::infer_unpack_dst_format_2op<F1, F0>(DST_ACCUM_MODE))>();
-    }
+    llk_unpack_AB_float32_format_srca<IN1_DESC, IN0_DESC>();  // unpacker A reads IN1
     // unpA(SrcA) <- IN1, unpB(SrcB) <- IN0.
     llk_unpack_AB_matmul_init_impl(
         transpose,

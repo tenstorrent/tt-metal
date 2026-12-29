@@ -62,6 +62,27 @@ inline void llk_unpack_float32_format_srca() {
     }
 }
 
+/**
+ * @brief Two-operand form of @ref llk_unpack_float32_format_srca: program unpacker A for a Float32 operand A at a
+ * 32-bit Dest, with the Src register format the pair (A, B) unpacks to.
+ *
+ * Called by the two-operand inits (eltwise binary, matmul). Compiles to nothing when operand A is not Float32.
+ *
+ * @tparam DESC_A: The operand unpacker A reads (format and tile shape).
+ * @tparam DESC_B: The operand unpacker B reads; only its format is used, to pick the pair's Src format.
+ */
+template <ckernel::experimental::LLKMemDescriptor DESC_A, ckernel::experimental::LLKMemDescriptor DESC_B>
+inline void llk_unpack_AB_float32_format_srca() {
+    if constexpr (DESC_A.format == DataFormat::Float32) {
+        constexpr DataFormat A = DESC_A.format;
+        constexpr DataFormat B = DESC_B.format;
+        llk_unpack_float32_format_srca<
+            DESC_A,
+            DST_ACCUM_MODE,
+            static_cast<std::uint8_t>(ckernel::infer_unpack_dst_format_2op<A, B>(DST_ACCUM_MODE))>();
+    }
+}
+
 template <
     ckernel::experimental::LLKMemDescriptor DESC,
     bool is_fp32_dest_acc_en = false,
