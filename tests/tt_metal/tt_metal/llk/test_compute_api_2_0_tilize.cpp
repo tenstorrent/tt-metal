@@ -15,6 +15,9 @@
 // _relu: the untilize init's packer ReLU, Relu::MaxThreshold at 0.5 (clamp to [0, 0.5]).
 // _r<n>: untilize to out tiles of n rows x 32 (a tile row of the output is n rows): the first n rows of each Dest tile.
 // The input tiles, and so the Dest tiles, have the same shape.
+// _mxint8: Quasar only, untilize to an MX output (Float16_b in): the output is read back as MX tiles whose blocks of
+// 32 elements, in storage order, are the row-major rows one tile wide. Checked within the MX element step. An odd
+// block makes the untilize pack its last tile twice (the LLK's packer workaround), and the next block follows it.
 
 #include "compute_api_2_0_test_common.hpp"
 
@@ -37,6 +40,7 @@ struct TilizeCase {
     bool at_once = false;  // untilize only: one reserve (src: and one wait) for all rows; tile indices pick the block
     bool relu = false;     // untilize only: the init's Relu::MaxThreshold at 0.5
     std::uint32_t out_rows = 32;  // untilize only: rows of an out tile
+    tt::DataFormat out_fmt = tt::DataFormat::Float16_b;  // untilize only, Quasar: an MX output (Float16_b in)
 };
 
 std::string tilize_case_name(const ::testing::TestParamInfo<TilizeCase>& info) {
@@ -54,7 +58,8 @@ std::string tilize_case_name(const ::testing::TestParamInfo<TilizeCase>& info) {
     return std::string(op) + "_b" + std::to_string(c.block) + (c.untilize ? "_f" + std::to_string(c.full) : "") +
            format + (c.entry > 1 ? "_e" + std::to_string(c.entry) : "") +
            (c.rt > 1 ? "_rt" + std::to_string(c.rt) + "_off" + std::to_string(c.off) : "") + (c.at_once ? "_idx" : "") +
-           (c.relu ? "_relu" : "") + (c.out_rows != 32 ? "_r" + std::to_string(c.out_rows) : "");
+           (c.relu ? "_relu" : "") + (c.out_rows != 32 ? "_r" + std::to_string(c.out_rows) : "") +
+           fmt_suffix(c.out_fmt);
 }
 
 constexpr std::uint32_t ROWS = 2;  // tile rows
@@ -76,6 +81,11 @@ void run_tilize_case(distributed::MeshDevice& device, const TilizeCase& c) {
     io.compute_kernel = "tests/tt_metal/tt_metal/test_kernels/compute/tilize_untilize_compute_api_2_0.cpp";
     io.fp32_dest = c.fp32;
     io.fp32_l1 = c.fp32_l1;
+    const bool mx_out = c.out_fmt != tt::DataFormat::Float16_b;
+    if (mx_out) {
+        io.l1_format = c.out_fmt;  // the output DFB
+        io.in_formats = {tt::DataFormat::Float16_b};
+    }
     const std::uint32_t h = c.fp32_l1 ? 2 : 1;  // uint16 halves per element
     io.entry_tiles = c.entry;
     std::uint32_t op = 0;  // kernel op: 0 tilize, 1 untilize, 2 untilize from L1; + 4: all rows at once; + 8: ReLU
@@ -135,6 +145,22 @@ void run_tilize_case(distributed::MeshDevice& device, const TilizeCase& c) {
             }
         }
     }
+    if (mx_out) {
+        std::vector<std::uint32_t> words;
+        for (std::size_t i = 0; i + 1 < outs[0].size(); i += 2) {
+            words.push_back(outs[0][i] | (static_cast<std::uint32_t>(outs[0][i + 1]) << 16));
+        }
+        Tiles got;
+        for (float v : tt::test_utils::mx_to_floats(c.out_fmt, words)) {
+            got.push_back(float_to_bf16(v));
+        }
+        std::vector<float> want_vals;
+        for (std::uint16_t v : want) {
+            want_vals.push_back(bf16_to_float(v));
+        }
+        EXPECT_TRUE(tiles_close(got, want_vals, 0.0f, 1.0f / 64));  // inputs are in [-1, 1): one MxInt8 step
+        return;
+    }
     EXPECT_TRUE(tiles_equal(outs[0], want));
 }
 
@@ -162,7 +188,17 @@ class Quasar2_0Tilize : public LLKQuasarMeshDeviceSingleCardFixture,
 
 TEST_P(Quasar2_0Tilize, Run) { run_tilize_case(*this->devices_.at(0), GetParam()); }
 
-INSTANTIATE_TEST_SUITE_P(Quasar2_0, Quasar2_0Tilize, ::testing::ValuesIn(tilize_cases()), tilize_case_name);
+std::vector<TilizeCase> quasar_tilize_cases() {
+    std::vector<TilizeCase> cases = tilize_cases();
+    // MX output, 32x32 tiles: an odd and an even block width.
+    for (const auto& [block, full] : {std::pair{3u, 3u}, {2u, 4u}}) {
+        cases.push_back(
+            {.untilize = true, .block = block, .full = full, .fp32 = false, .out_fmt = tt::DataFormat::MxInt8});
+    }
+    return cases;
+}
+
+INSTANTIATE_TEST_SUITE_P(Quasar2_0, Quasar2_0Tilize, ::testing::ValuesIn(quasar_tilize_cases()), tilize_case_name);
 
 class Blackhole2_0Tilize : public LLKBlackholeSingleCardFixture, public ::testing::WithParamInterface<TilizeCase> {};
 
