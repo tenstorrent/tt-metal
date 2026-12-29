@@ -157,8 +157,8 @@ A missing peer times out after five minutes per cleanup exchange. The overall jo
 For delivery checks, the worker tests wait for the expected fused arrival count and verify the payloads.
 Requests across a reset use separate regions. A pause in incoming traffic alone cannot establish completion.
 
-`BlockedWorkerWithFragmentedWrites` sets both payload limits itself. The smaller limit follows
-`TT_INTER_DOMAIN_FAILED_ID`. Run both directions with one chip or two chips per domain.
+`BlockedWorkerWithFragmentedWrites` and `InvalidSourceInALaterPieceStopsLink` set both payload limits themselves.
+The smaller limit follows `TT_INTER_DOMAIN_FAILED_ID`. Run both directions with one chip or two chips per domain.
 
 ```bash
 for failed in 1 2; do
@@ -177,6 +177,7 @@ done
 | `CleanupIdle` | Idle cleanup preserves drop counts. A coordinated drain checks the full target, rejects stale or foreign claims and preserves issued claims across a retry. |
 | `CleanupRefusesASubmesh` | Passing a submesh fails before any port changes. |
 | `InvalidSourceStopsLink` | The host edits announced slots on a paused receiver. It checks the first invalid ID, 255 and the highest valid ID, credits, fused writes, termination and traffic after recovery. Two chips on the sending side exercise two outstanding channels and an idle channel zero. |
+| `InvalidSourceInALaterPieceStopsLink` | The host corrupts the source of a later piece of a 1,024-byte fused write split across three 352-byte slots of a paused receiver, once at the start of the ring and once in a packet that wraps it. The link must stop with every header as sent and nothing delivered or credited. |
 | `DisconnectTimeoutNotifiesTheHost` | A missing peer marker puts the router in `NOTIFY_HOST`. A late marker cannot release it. |
 | `CleanupConfirmsWithMarkers` | Reconnect stays blocked until all markers arrive and the host records the drain. A marker sent with a zero payload returns the count read before its increment. The healthy side needs at least two chips. |
 | `CleanupCountsPacketsFromTheFailedDomain` | Incoming traffic in `DRAIN` raises the receiver drop count and blocks reconnect. The failed side needs at least two chips. |

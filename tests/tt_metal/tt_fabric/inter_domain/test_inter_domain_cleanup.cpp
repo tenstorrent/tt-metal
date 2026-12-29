@@ -61,6 +61,10 @@ using ::testing::Not;
 using Clock = std::chrono::steady_clock;
 
 constexpr uint32_t kPacketSize = 1024;
+// Slots of kSplitPayload bytes take a kPacketSize packet in kPieces pieces: odd, so that in an even ring some wrap.
+constexpr uint32_t kSplitPayload = 352;
+constexpr uint32_t kPieces = 3;
+static_assert((kPacketSize + kSplitPayload - 1) / kSplitPayload == kPieces);
 constexpr uint32_t kPacketsPerSender = 64;
 constexpr uint32_t kSenderBytes = kPacketsPerSender * kPacketSize;
 constexpr uint32_t kHeaderOffset = 0;
@@ -578,6 +582,17 @@ public:
         return n;
     }
 
+    // Whether region 0 holds only the zeros clear_rx wrote.
+    bool rx_untouched() const {
+        const RxInfo& rx = my_rx.front();
+        std::vector<uint32_t> got;
+        if (!tt::tt_metal::detail::ReadFromDeviceL1(
+                device_of.at(rx.asic), kRxCore, rx.addr, peer_rx.size() * kSenderBytes, got)) {
+            throw std::runtime_error(fmt::format("domain {}: cannot read the receive region", id));
+        }
+        return std::all_of(got.begin(), got.end(), [](uint32_t word) { return word == 0; });
+    }
+
     // Zeroes `regions` regions (Requests) and their counters. Throws when they do not fit the core's L1.
     void clear_rx(uint32_t regions = 1) const {
         const RxInfo& rx = my_rx.front();
@@ -642,8 +657,11 @@ protected:
         ASSERT_EQ(peer_failed, d.failed) << "TT_INTER_DOMAIN_FAILED_ID must agree on both hosts";
 
         FabricRouterConfig router_config{};
-        if (std::string_view(test->name()) == "BlockedWorkerWithFragmentedWrites") {
+        const std::string_view name = test->name();
+        if (name == "BlockedWorkerWithFragmentedWrites") {
             router_config.max_packet_payload_size_bytes = d.is_failed() ? kPacketSize / 2 : kPacketSize;
+        } else if (name == "InvalidSourceInALaterPieceStopsLink") {
+            router_config.max_packet_payload_size_bytes = d.is_failed() ? kSplitPayload : kPacketSize;
         }
         const bool ready = d.open(router_config);
         const bool peer_ready = d.step("domain-ready", ready) != 0;
@@ -945,36 +963,91 @@ TEST_F(InterDomainCleanup, CallsInDrainChangeNothing) {
     d.done(cables);
 }
 
+// The VC2 receiver at this host's end of a cable, read and edited in its router's L1. `slot` counts from the connect
+// and wraps in the ring.
+struct ReceiverProbe {
+    using Header = PacketHeaderBase<HybridMeshPacketHeader>;
+
+    const Cluster& cluster = MetalContext::instance().get_cluster();
+    const FabricContext& fabric = MetalContext::instance().get_control_plane().get_fabric_context();
+    const FabricEriscDatamoverConfig& config = fabric.get_builder_context().get_fabric_router_config();
+    InterDomainPort port;
+    InterDomainMetadata md;
+    tt_cxy_pair router;
+
+    ReceiverProbe(const Domain& d, size_t cable) : port(d.ports[cable]), md(d.mine[cable].md) {
+        const auto chip =
+            MetalContext::instance().get_control_plane().get_physical_chip_id_from_fabric_node_id(port.node);
+        router = tt_cxy_pair(chip, cluster.get_virtual_eth_core_from_channel(chip, port.eth_chan));
+    }
+
+    // The peer's sender channels, all the valid source channels.
+    size_t channels() const { return config.num_used_sender_channels; }
+
+    // Completed slots and first-level acks by source channel since the connect.
+    std::vector<uint32_t> completions() const {
+        return counters(config.receiver_channel_remote_completion_counters_base_addr);
+    }
+    std::vector<uint32_t> acks() const { return counters(config.receiver_channel_remote_ack_counters_base_addr); }
+
+    // Slots the peer has announced and the receiver has not retired.
+    uint32_t announced() const {
+        const auto& hal = MetalContext::instance().hal();
+        const auto& builder = fabric.get_builder_context();
+        const auto& layout = builder.get_router_channel_layout(port.node, port.eth_chan);
+        const auto stream = builder.get_stream_assignment(port.node.mesh_id)
+                                .id(StreamRole::RECEIVER_PKTS_SENT, layout.senders[1].empty() ? 1 : 2, 0);
+        const auto addr = hal.get_noc_overlay_start_addr() + stream * hal.get_noc_stream_reg_space_size() +
+                          sizeof(uint32_t) * hal.get_noc_stream_remote_dest_buf_space_available_reg_index();
+        uint32_t count = 0;
+        cluster.read_reg(&count, router, addr);
+        return count & ((1u << hal.get_noc_stream_remote_dest_words_free_width()) - 1);
+    }
+
+    std::vector<uint32_t> header(uint32_t slot) const {
+        return cluster.read_core(
+            router.chip, router, slot_addr(slot), static_cast<uint32_t>(fabric.get_fabric_packet_header_size_bytes()));
+    }
+
+    // Replaces the source channel in an announced slot's header. Call while the router is paused. Returns the header
+    // fields as the peer sent them.
+    auto set_source(uint32_t slot, uint32_t source) const {
+        const auto addr = slot_addr(slot) + offsetof(Header, payload_size_bytes);
+        uint32_t word = 0;
+        cluster.read_core(&word, sizeof(word), router, addr);
+        const auto sent = Header::PackedPayloadAndSendType::unpack(word);
+        word = (word & 0x00ffffffu) | (source << 24);
+        cluster.write_core(&word, sizeof(word), router, addr);
+        cluster.l1_barrier(router.chip, {router});
+        return sent;
+    }
+
+private:
+    std::vector<uint32_t> counters(size_t addr) const {
+        return cluster.read_core(router.chip, router, addr, channels() * sizeof(uint32_t));
+    }
+    uint32_t slot_addr(uint32_t slot) const {
+        return md.vc2_receiver_channel_addr + (slot % md.vc2_receiver_channel_slots) * md.max_packet_size_bytes;
+    }
+};
+
 TEST_F(InterDomainCleanup, InvalidSourceStopsLink) {
     const auto cables = d.cables();
     ASSERT_FALSE(cables.empty());
     const size_t cable = cables.front();
     const auto& port = d.ports[cable];
-    const auto& md = d.mine[cable].md;
-    auto& context = MetalContext::instance();
-    const auto& cluster = context.get_cluster();
-    const auto& plane = context.get_control_plane();
-    const auto& builder = plane.get_fabric_context().get_builder_context();
-    const auto& config = builder.get_fabric_router_config();
-    const auto chip = plane.get_physical_chip_id_from_fabric_node_id(port.node);
-    const auto eth = cluster.get_virtual_eth_core_from_channel(chip, port.eth_chan);
-    const tt_cxy_pair router(chip, eth);
-    const size_t channels = config.num_used_sender_channels;
+    const ReceiverProbe receiver(d, cable);
+    const size_t channels = receiver.channels();
     ASSERT_GT(channels, 1u);
     ASSERT_LT(channels, 255u);
-    ASSERT_GT(md.vc2_receiver_channel_slots, 0u);
-    const auto counters = [&](size_t addr) { return cluster.read_core(chip, eth, addr, channels * sizeof(uint32_t)); };
-    const auto completions = [&] { return counters(config.receiver_channel_remote_completion_counters_base_addr); };
-    const auto acks = [&] { return counters(config.receiver_channel_remote_ack_counters_base_addr); };
-    const auto& rx = d.my_rx.front();
-    IDevice* dev = d.device_of.at(rx.asic);
+    ASSERT_GT(receiver.md.vc2_receiver_channel_slots, 0u);
     enum class Action { Disconnect, Force, HighestValid, Terminate };
     for (Action action : {Action::Disconnect, Action::Force, Action::HighestValid, Action::Terminate}) {
         SCOPED_TRACE(::testing::Message() << "action " << static_cast<int>(action));
         const bool two_channels = action == Action::Disconnect && d.healthy_chips() == 2;
         const bool idle_zero = action == Action::Force && d.healthy_chips() == 2;
         const bool valid = action == Action::HighestValid;
-        const uint32_t bad_id = action == Action::Disconnect ? config.num_used_sender_channels : 255u;
+        const uint32_t bad_id = action == Action::Disconnect ? channels : 255u;
         const uint32_t source = valid ? channels - 1 : bad_id;
         const uint32_t warmup = two_channels ? 6 : 0;
         d.connect(2, /*first_only=*/true);
@@ -986,7 +1059,7 @@ TEST_F(InterDomainCleanup, InvalidSourceStopsLink) {
         d.step("warmup");
         if (two_channels && d.is_failed()) {
             ASSERT_TRUE(d.control_when(port, [&](const auto&) {
-                const auto c = completions();
+                const auto c = receiver.completions();
                 return d.arrivals(0) == warmup && c.front() == 3 && std::count(c.begin(), c.end(), 3u) == 2;
             }));
             d.clear_rx();
@@ -996,45 +1069,26 @@ TEST_F(InterDomainCleanup, InvalidSourceStopsLink) {
         if (!d.is_failed()) {
             d.start_senders(cable, 2, !idle_zero, {.every_chip = two_channels, .fused = true, .packets = 1});
         } else {
-            const auto& hal = context.hal();
-            const auto& streams = builder.get_stream_assignment(port.node.mesh_id);
-            const auto& layout = builder.get_router_channel_layout(port.node, port.eth_chan);
-            const auto stream = streams.id(StreamRole::RECEIVER_PKTS_SENT, layout.senders[1].empty() ? 1 : 2, 0);
-            const auto count_addr = hal.get_noc_overlay_start_addr() + stream * hal.get_noc_stream_reg_space_size() +
-                                    sizeof(uint32_t) * hal.get_noc_stream_remote_dest_buf_space_available_reg_index();
-            const auto announced = [&] {
-                uint32_t count = 0;
-                cluster.read_reg(&count, router, count_addr);
-                return count & ((1u << hal.get_noc_stream_remote_dest_words_free_width()) - 1);
-            };
             const uint32_t sent = two_channels ? 2 : 1;
-            ASSERT_TRUE(d.control_when(port, [&](const auto&) { return announced() == sent; }));
+            ASSERT_TRUE(d.control_when(port, [&](const auto&) { return receiver.announced() == sent; }));
             const auto before = get_inter_domain_control(port);
-            auto expected = completions();
-            const auto acknowledgments = acks();
+            auto expected = receiver.completions();
+            const auto acknowledgments = receiver.acks();
             // The sender has stamped and announced every slot. Corrupt the oldest while the receiver is parked.
-            using Header = PacketHeaderBase<HybridMeshPacketHeader>;
-            const auto addr = md.vc2_receiver_channel_addr +
-                              (warmup % md.vc2_receiver_channel_slots) * md.max_packet_size_bytes +
-                              offsetof(Header, payload_size_bytes);
-            uint32_t word = 0;
-            cluster.read_core(&word, sizeof(word), router, addr);
-            const auto header = Header::PackedPayloadAndSendType::unpack(word);
+            const auto header = receiver.set_source(warmup, source);
             ASSERT_EQ(header.noc_send_type, NOC_FUSED_UNICAST_ATOMIC_INC);
             ASSERT_LT(header.src_ch_id, channels);
             if (idle_zero) {
                 ASSERT_NE(header.src_ch_id, 0u);
                 ASSERT_EQ(expected.front(), 0u);
             }
-            word = (word & 0x00ffffffu) | (source << 24);
-            cluster.write_core(&word, sizeof(word), router, addr);
-            cluster.l1_barrier(chip, {eth});
-            FabricCommandInterface(plane).issue_command_to_router(port.node, port.eth_chan, RouterCommand::RUN);
+            FabricCommandInterface(MetalContext::instance().get_control_plane())
+                .issue_command_to_router(port.node, port.eth_chan, RouterCommand::RUN);
 
             if (valid) {
                 expected.back()++;
-                ASSERT_TRUE(
-                    d.control_when(port, [&](const auto&) { return completions() == expected && d.arrivals(0) == 1; }));
+                ASSERT_TRUE(d.control_when(
+                    port, [&](const auto&) { return receiver.completions() == expected && d.arrivals(0) == 1; }));
                 EXPECT_EQ(get_inter_domain_control(port).state, InterDomainState::SERVICE_TRAFFIC);
             } else {
                 const auto fault = d.control_when(port, [](const auto& c) { return c.invalid_source_fault != 0; });
@@ -1058,15 +1112,12 @@ TEST_F(InterDomainCleanup, InvalidSourceStopsLink) {
                     EXPECT_THAT(
                         error_of([&] { d.connect_all({cable}, probe_id); }), HasSubstr("NOTIFY_HOST, not DRAIN"));
                 }
-                EXPECT_EQ(announced(), sent);
+                EXPECT_EQ(receiver.announced(), sent);
                 EXPECT_EQ(d.arrivals(0), 0u);
-                std::vector<uint32_t> data;
-                ASSERT_TRUE(tt::tt_metal::detail::ReadFromDeviceL1(
-                    dev, kRxCore, rx.addr, d.peer_rx.size() * kSenderBytes, data));
-                EXPECT_TRUE(std::all_of(data.begin(), data.end(), [](auto word) { return word == 0; }));
+                EXPECT_TRUE(d.rx_untouched());
             }
-            EXPECT_EQ(acks(), acknowledgments);
-            EXPECT_EQ(completions(), expected);
+            EXPECT_EQ(receiver.acks(), acknowledgments);
+            EXPECT_EQ(receiver.completions(), expected);
         }
         d.step("checked");
         if (!d.is_failed() || action != Action::Terminate) {
@@ -1096,11 +1147,85 @@ TEST_F(InterDomainCleanup, InvalidSourceStopsLink) {
             EXPECT_EQ(d.arrivals(0), valid ? 1u : 0u);
             std::vector<uint32_t> fresh(channels);
             fresh.front() = kPacketsPerSender;
-            EXPECT_EQ(completions(), fresh);
+            EXPECT_EQ(receiver.completions(), fresh);
         }
         d.step("verified");
         d.disconnect_all({cable});
     }
+}
+
+// A split packet with an invalid source in a later piece stops the link before any of its headers is rewritten: first
+// a packet at the start of the ring with its middle piece corrupted, then one that wraps the ring with its last.
+TEST_F(InterDomainCleanup, InvalidSourceInALaterPieceStopsLink) {
+    const auto cables = d.cables();
+    ASSERT_FALSE(cables.empty());
+    const size_t cable = cables.front();
+    const auto& port = d.ports[cable];
+    const uint32_t slots = (d.is_failed() ? d.mine[cable] : *d.peer_end(cable)).md.vc2_receiver_channel_slots;
+    ASSERT_GE(slots, kPieces);
+    ASSERT_NE(slots % kPieces, 0u) << "no packet would wrap the ring";
+    uint32_t packets_before_wrap = 0;
+    while (packets_before_wrap * kPieces % slots + kPieces <= slots) {
+        ++packets_before_wrap;
+    }
+    struct Fault {
+        uint32_t warmup;  // packets delivered before the corrupted one
+        uint32_t piece;
+    };
+    for (const auto& [warmup, piece] : {Fault{0, 1}, Fault{packets_before_wrap, kPieces - 1}}) {
+        SCOPED_TRACE(::testing::Message() << "piece " << piece << " after " << warmup << " packets");
+        const ReceiverProbe receiver(d, cable);
+        d.connect(1, /*first_only=*/true);
+        if (warmup != 0 && !d.is_failed()) {
+            d.start_senders(cable, 1, true, {.fused = true, .packets = warmup});
+            d.wait_for_senders();
+        }
+        d.step("warmup");
+        if (warmup != 0 && d.is_failed()) {
+            ASSERT_TRUE(d.control_when(port, [&, warmup = warmup](const auto&) {
+                return d.arrivals(0) == warmup && receiver.completions().front() == warmup * kPieces;
+            }));
+            d.clear_rx();
+        }
+        d.hang({cable});
+        if (!d.is_failed()) {
+            d.start_senders(cable, 2, true, {.fused = true, .packets = 1});
+        } else {
+            ASSERT_TRUE(d.control_when(port, [&](const auto&) { return receiver.announced() == kPieces; }));
+            const auto completions = receiver.completions();
+            const auto acknowledgments = receiver.acks();
+            const uint32_t first = warmup * kPieces;
+            const uint32_t source = receiver.channels();
+            const auto sent = receiver.set_source(first + piece, source);
+            ASSERT_EQ(sent.noc_send_type, NOC_FUSED_UNICAST_ATOMIC_INC);
+            ASSERT_EQ(sent.payload_size_bytes, kPacketSize) << "the packet did not come split";
+            const auto headers = [&] {
+                std::vector<std::vector<uint32_t>> out;
+                for (uint32_t p = 0; p < kPieces; ++p) {
+                    out.push_back(receiver.header(first + p));
+                }
+                return out;
+            };
+            const auto before = headers();
+            FabricCommandInterface(MetalContext::instance().get_control_plane())
+                .issue_command_to_router(port.node, port.eth_chan, RouterCommand::RUN);
+
+            const auto stopped =
+                d.control_when(port, [](const auto& c) { return c.state == InterDomainState::NOTIFY_HOST; });
+            ASSERT_TRUE(stopped);
+            EXPECT_EQ(stopped->invalid_source_fault, source);
+            EXPECT_EQ(headers(), before) << "a header was rewritten";
+            EXPECT_EQ(receiver.announced(), kPieces);
+            EXPECT_EQ(d.arrivals(0), 0u);
+            EXPECT_TRUE(d.rx_untouched());
+            EXPECT_EQ(receiver.acks(), acknowledgments);
+            EXPECT_EQ(receiver.completions(), completions);
+        }
+        d.step("checked");
+        expect_cleaned(d, {cable});
+        d.step("cleaned");
+    }
+    d.done();
 }
 
 // The router waits at least the marker timeout and stays in NOTIFY_HOST even if the marker arrives later.
