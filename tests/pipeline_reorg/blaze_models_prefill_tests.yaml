@@ -93,7 +93,7 @@
       python3 -m pytest models/demos/deepseek_v3_d_p/tests/test_kv_cache_table.py::test_dflash_kv_cache_mock -k "seq5k and 1user and 2layers" -vvv --tb=short
       T=models/demos/deepseek_v3_d_p/tests
       python3 -m pytest "$T/test_kv_cache_table.py::test_hybrid_kv_cache_table" -k "torus-xy-8x4" -vvv --tb=short
-      "$T/run_4x4_stage_tests.sh" --half top -- "$T/test_kv_cache_table.py::test_hybrid_kv_cache_table" -k "torus-x-4x4" -vvv --tb=short
+      "$T/run_4x4_stage_tests.sh" --half top -- "$T/test_kv_cache_table.py::test_hybrid_kv_cache_table" -k "4x4" -vvv --tb=short
     '
   test_type: kv_cache_table
   test_tags: [kimi_k3, kimi_k3_1, glm_5_3, mistral_5_flash, kv_cache]
