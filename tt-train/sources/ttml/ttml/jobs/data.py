@@ -12,6 +12,7 @@ can also be handed a provider object (a test, or a service with its own data).
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping, Optional, Protocol, Sequence
@@ -22,6 +23,7 @@ from ttml.common.utils import NON_SEQ_ITERABLES, UINT32_MAX, validate_int_arg, v
 
 from ._registry import Registry
 
+logger = logging.getLogger(__name__)
 Example = dict  # {"input_ids": [...], "labels": [...]}
 DATA_OPTIONS = "training_config.sft_config.data.options"
 
@@ -53,8 +55,8 @@ _DATASET_PROVIDERS: Registry = Registry("dataset provider", "data.provider")
 
 
 def register_dataset_provider(name: str, factory: Callable[..., DatasetProvider]) -> None:
-    """Make ``sft_config.data.provider: <name>`` take its examples from ``factory(options, tokenizer,
-    max_sequence_length)``."""
+    """Provisional (see #71312): make ``sft_config.data.provider: <name>`` take its examples from
+    ``factory(options, tokenizer, max_sequence_length)``, where *options* is the parsed ``factory.Options`` block."""
     _DATASET_PROVIDERS.register(name, factory)
 
 
@@ -62,15 +64,16 @@ def dataset_provider_names() -> list[str]:
     return _DATASET_PROVIDERS.names()
 
 
-def check_dataset_options(settings: DataSettings, where: str = DATA_OPTIONS) -> None:
-    """Before anything is downloaded: verify ``settings.provider`` is registered and check ``settings.options``
-    against its ``Options`` Pydantic schema when declared."""
-    _DATASET_PROVIDERS.validate_options(settings.provider, settings.options, where)
+def check_dataset_options(settings: DataSettings, where: str = DATA_OPTIONS) -> Any:
+    """Before anything is downloaded: verify ``settings.provider`` is registered and parse ``settings.options``
+    against its required ``Options`` Pydantic schema, returning the parsed block."""
+    return _DATASET_PROVIDERS.validate_options(settings.provider, settings.options, where)
 
 
 def build_dataset_provider(settings: DataSettings, tokenizer: Any, max_sequence_length: int) -> DatasetProvider:
-    """The provider ``settings.provider`` names, given its options."""
-    return _DATASET_PROVIDERS.get(settings.provider)(dict(settings.options), tokenizer, max_sequence_length)
+    """The provider ``settings.provider`` names, given its parsed ``Options`` block."""
+    parsed_options = _DATASET_PROVIDERS.validate_options(settings.provider, settings.options, DATA_OPTIONS)
+    return _DATASET_PROVIDERS.get(settings.provider)(parsed_options, tokenizer, max_sequence_length)
 
 
 class InMemoryProvider:
@@ -153,9 +156,17 @@ def _validate_token_seq(seq: Any, label: str, *, allow_ignore: bool, max_token_i
     return len(seq)
 
 
-def _validate_example_split(examples: Any, split: str, *, max_token_id: int = UINT32_MAX) -> Sequence[Example]:
+def _validate_example_split(
+    examples: Any,
+    split: str,
+    *,
+    max_token_id: int = UINT32_MAX,
+    max_sequence_length: Optional[int] = None,
+) -> Sequence[Example]:
     if not _is_indexable(examples):
         raise TypeError(f"{split} examples must be a sequence of mappings, got {type(examples).__name__}")
+    truncated = 0
+    no_labels = 0
     for i in range(len(examples)):
         ex = examples[i]
         if not isinstance(ex, Mapping):
@@ -171,19 +182,49 @@ def _validate_example_split(examples: Any, split: str, *, max_token_id: int = UI
         )
         if n_ids != n_lbs:
             raise ValueError(f"{split} example[{i}] has {n_ids} input_ids and {n_lbs} labels")
+        if max_sequence_length is not None:
+            if n_ids > max_sequence_length:
+                truncated += 1
+            kept = ex["labels"][:max_sequence_length]
+            has_label = bool((kept != -100).any()) if isinstance(kept, np.ndarray) else any(x != -100 for x in kept)
+            if not has_label:
+                no_labels += 1
+    if max_sequence_length is not None and (truncated or no_labels):
+        logger.warning(
+            "%s split: %d of %d examples exceed transformer_config.max_sequence_length (%d) and will be truncated "
+            "(%d keep no scored labels after truncation)",
+            split,
+            truncated,
+            len(examples),
+            max_sequence_length,
+            no_labels,
+        )
     return examples
 
 
-def load_examples(provider: DatasetProvider, settings: DataSettings, *, vocab_size: Optional[int] = None) -> Examples:
-    """The provider's examples; validates structure, token bounds (against *vocab_size* when known), and batch count."""
-    batch_size = validate_positive_int(settings.batch_size, what="training_config.batch_size")
+def load_examples(
+    provider: DatasetProvider,
+    settings: DataSettings,
+    *,
+    vocab_size: Optional[int] = None,
+    max_sequence_length: Optional[int] = None,
+) -> Examples:
+    """The provider's examples; validates structure, token bounds (against *vocab_size* when known), batch count, and
+    warns when examples exceed *max_sequence_length* or keep no scored labels."""
+    batch_size = settings.batch_size
     max_token_id = UINT32_MAX
     if vocab_size is not None:
         max_token_id = min(UINT32_MAX, validate_positive_int(vocab_size, what="vocab_size") - 1)
-    train = _validate_example_split(provider.train_examples(), "training", max_token_id=max_token_id)
+    train = _validate_example_split(
+        provider.train_examples(), "training", max_token_id=max_token_id, max_sequence_length=max_sequence_length
+    )
     raw_val = provider.validation_examples()
     validation = (
-        _validate_example_split(raw_val, "validation", max_token_id=max_token_id) if raw_val is not None else None
+        _validate_example_split(
+            raw_val, "validation", max_token_id=max_token_id, max_sequence_length=max_sequence_length
+        )
+        if raw_val is not None
+        else None
     )
     batches = len(train) // batch_size
     if batches == 0:
@@ -191,6 +232,4 @@ def load_examples(provider: DatasetProvider, settings: DataSettings, *, vocab_si
             f"{len(train)} training examples do not fill one batch of {batch_size} (training_config.batch_size)"
         )
     val = validation if validation is not None and len(validation) > 0 else None
-    if val is not None:
-        validate_positive_int(settings.validation_batch_size, what="training_config.validation_batch_size")
     return Examples(train, val, batches)

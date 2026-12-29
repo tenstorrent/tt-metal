@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""A run's config: the YAML ``train.py`` and the GRPO examples read, with the strategy's own block.
+"""A run's config: ``train.py``'s YAML layout with a subset of its keys, plus the strategy's own block.
 
     training_config:              # same keys train.py and GRPO read, with TrainingConfig's defaults
       model_source: meta-llama/Llama-3.2-1B   # the model: a HuggingFace directory or hub id (GRPO's key)
@@ -61,7 +61,7 @@ from ._block import (
     read_block,
 )
 
-_TOP_LEVEL_KEYS = frozenset({"training_config", "transformer_config", "device_config", "multihost_config"})
+_TOP_LEVEL_KEYS = frozenset({"training_config", "transformer_config", "device_config"})
 
 # Defaults matching ttml.common.config.TrainingConfig.
 DEFAULT_SEED = 42
@@ -103,7 +103,6 @@ class TrainingConfigBlock(DefaultedBlock):
 
     model_source: OptionalNonEmptyStr = None
     model_config_path: OptionalNonEmptyStr = Field(default=None, alias="model_config")
-    multihost_config: Any = None
     seed: StrictInt = Field(default=DEFAULT_SEED, ge=0, le=UINT32_MAX)
     batch_size: StrictInt = Field(default=DEFAULT_BATCH_SIZE, ge=1)
     validation_batch_size: Optional[StrictInt] = Field(default=None, ge=1)
@@ -281,8 +280,8 @@ def lr_lambda(run: RunSettings, total_steps: int) -> Callable[[int], float]:
 
 
 def check_optimizer(optimizer: Mapping[str, Any]) -> None:
-    """Refuse an optimizer ``type`` ttml has no optimizer registered for (built-in or via
-    ``ttml.optimizers.register_optimizer``), with no device. Its other keys are the optimizer's own and not checked."""
+    """Refuse an unknown optimizer ``type`` and, for built-in C++ optimizers, validate its top-level keys and
+    ``param_groups`` with no device open."""
     import ttml
 
     kind = optimizer.get("type")
@@ -291,6 +290,12 @@ def check_optimizer(optimizer: Mapping[str, Any]) -> None:
             f"training_config.optimizer.type {kind!r} is not an optimizer ttml has; it has {registered} "
             "(add one with ttml.optimizers.register_optimizer)"
         )
+    py_registry = getattr(ttml.optimizers, "_py_optimizer_registry", {})
+    if kind not in py_registry:
+        try:
+            ttml.optimizers.create_optimizer(dict(optimizer), ttml.NamedParameters())
+        except (ValueError, RuntimeError) as error:
+            raise ValueError(f"training_config.optimizer: {error}") from None
 
 
 # ── Reading the shared blocks ──
@@ -341,18 +346,6 @@ def run_settings_from_block(tc: TrainingConfigBlock, eval_on_start: bool, eval_o
     )
 
 
-def read_precision(yaml_config: Mapping[str, Any]) -> Optional[dict]:
-    """``training_config.precision``, checked once with ``validate_precision``, for the trainer to apply."""
-    from ttml.common.utils import validate_precision
-
-    precision = training_block(yaml_config).get("precision")
-    try:
-        validate_precision(precision)
-    except (TypeError, RuntimeError, ValueError) as error:
-        raise ValueError(str(error)) from None
-    return dict(precision) if isinstance(precision, Mapping) else precision
-
-
 @dataclass(frozen=True)
 class TransformerSettings:
     """What ``transformer_config`` picks: the implementation (None: the checkpoint's own ``model_type``), the runner
@@ -394,39 +387,6 @@ def read_transformer(yaml_config: Mapping[str, Any]) -> TransformerSettings:
     )
 
 
-def _parse_multihost_entry(value: Any, where: str) -> bool:
-    if isinstance(value, Mapping):
-        mh_dict: Mapping[str, Any] = value
-    elif isinstance(value, str) and value.strip():
-        loaded = _load_yaml_file(value)
-        if loaded is None:
-            loaded = {}
-        if not isinstance(loaded, Mapping):
-            raise ValueError(f"{where} file {value!r} must contain a YAML mapping, got {type(loaded).__name__}")
-        raw_mh = loaded.get("multihost_config")
-        if raw_mh is None:
-            return False
-        if not isinstance(raw_mh, Mapping):
-            raise ValueError(f"{where} file {value!r} multihost_config must be a mapping, got {raw_mh!r}")
-        mh_dict = raw_mh
-    else:
-        raise ValueError(f"{where} must be a mapping or file path, got {value!r}")
-    if "enabled" in mh_dict and not isinstance(mh_dict["enabled"], bool):
-        raise ValueError(f"{where}.enabled must be true or false, got {mh_dict['enabled']!r}")
-    return bool(mh_dict.get("enabled", False))
-
-
-def _multihost_enabled(yaml_config: Mapping[str, Any]) -> bool:
-    top = yaml_config.get("multihost_config")
-    if top is not None and _parse_multihost_entry(top, "multihost_config"):
-        return True
-    tc = yaml_config.get("training_config")
-    mh = tc.get("multihost_config") if isinstance(tc, Mapping) else None
-    if mh is not None and _parse_multihost_entry(mh, "training_config.multihost_config"):
-        return True
-    return False
-
-
 def _multi_rank_active() -> bool:
     import ttnn
 
@@ -456,7 +416,6 @@ def read_device(yaml_config: Mapping[str, Any]) -> Any:
         "device_config.enable_cp": parsed.enable_cp or parsed.cp_sharding is not None or parsed.cp_reuse_forward_kv,
         "device_config.enable_sp": parsed.enable_sp,
         "device_config.moe_axis": parsed.moe_axis >= 0,
-        "multihost_config": _multihost_enabled(yaml_config),
         "multi-rank distributed context": _multi_rank_active(),
     }
     if on := [key for key, value in refused.items() if value]:

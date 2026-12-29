@@ -2,16 +2,20 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Components a config picks by name: the model providers, the dataset providers and the losses.
+"""Provisional component registry for ``ttml.jobs``: model providers, dataset providers, and losses.
 
-Each kind has a ``Registry``: components register by name, a config names one, and ``TrainingJob`` looks every name up
-(and validates any declared strict Pydantic ``Options`` schema) before downloading models or opening a device.
+Each kind has a ``Registry``: every registered factory must declare a strict Pydantic ``Options`` schema
+(:class:`~ttml.jobs.Block` subclass, or :class:`~ttml.jobs.EmptyOptions` when it takes no options). ``TrainingJob``
+validates options before downloading models or opening a device and passes the parsed ``Options`` instance to the
+factory.
+
+Note: Provisional until layer-level registries (#71311, #71312, #71313) finalize the public contract.
 """
 
 from __future__ import annotations
 
 import threading
-from typing import Any, Callable, Generic, Mapping, Optional, TypeVar
+from typing import Any, Callable, Generic, Mapping, TypeVar
 
 from pydantic import BaseModel
 
@@ -20,12 +24,15 @@ from ._block import read_block
 Factory = TypeVar("Factory", bound=Callable)
 
 
-def _check_options_schema(kind: str, name: str, factory: Any) -> Optional[type[BaseModel]]:
+def _check_options_schema(kind: str, name: str, factory: Any) -> type[BaseModel]:
     schema = getattr(factory, "Options", None)
     if schema is None:
-        return None
+        raise TypeError(
+            f"{kind} {name!r} must declare an Options schema (a ttml.jobs.Block subclass, or "
+            "ttml.jobs.EmptyOptions when it takes no options)"
+        )
     if not (isinstance(schema, type) and issubclass(schema, BaseModel)):
-        raise TypeError(f"{kind} {name!r} defines Options={schema!r}, expected a pydantic BaseModel subclass or None")
+        raise TypeError(f"{kind} {name!r} defines Options={schema!r}, expected a ttml.jobs.Block subclass")
     if schema.model_config.get("extra") != "forbid" or schema.model_config.get("allow_inf_nan") is not False:
         raise TypeError(
             f"{kind} {name!r} Options schema {schema.__name__} must subclass ttml.jobs.Block "
@@ -72,14 +79,15 @@ class Registry(Generic[Factory]):
             registered = sorted(self._factories)
         raise ValueError(f"no {self.kind} named {name!r}; registered: {registered} ({self.key})")
 
-    def options_schema(self, name: str) -> Optional[type[BaseModel]]:
-        """The Pydantic ``Options`` model declared by *name*'s factory, or ``None``."""
+    def options_schema(self, name: str) -> type[BaseModel]:
+        """The strict Pydantic ``Options`` model declared by *name*'s factory."""
         return _check_options_schema(self.kind, name, self.get(name))
 
-    def validate_options(self, name: str, options: Any, where: str) -> None:
-        """Verify *name* is registered, *options* is a mapping, and *options* matches its ``Options`` schema."""
+    def validate_options(self, name: str, options: Any, where: str) -> BaseModel:
+        """Verify *name* is registered and parse *options* with its ``Options`` schema, returning the parsed model."""
         schema = self.options_schema(name)
+        if isinstance(options, schema):
+            return options
         if not isinstance(options, Mapping):
             raise ValueError(f"{where} must be a mapping, got {options!r}")
-        if schema is not None:
-            read_block(schema, options, where)
+        return read_block(schema, options, where)

@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Strategy contract for ``TrainingJob``: how a training method (SFT, GRPO, ...) plugs in.
+"""Provisional strategy contract for ``TrainingJob``: how a training method (SFT, ...) plugs in.
 
 ``TrainingJob`` owns only the run lifecycle (device mesh open/close, seeding, model build, ``train()``, error hooks,
 cleanup). Everything specific to a training method lives behind a :class:`JobStrategy`:
@@ -11,6 +11,9 @@ cleanup). Everything specific to a training method lives behind a :class:`JobStr
   ``.strategy == self.name``;
 - ``prepare(config, dataset=...)`` runs all pre-device checks and returns a :class:`PreparedRun`;
 - ``build_trainer(prepared, built, callbacks)`` builds the trainer on the open device.
+
+Note: Provisional until ``register_strategy`` is reconciled with ``register_trainer`` (#71316). ``GRPOTrainer``
+cannot be returned from ``build_trainer`` today because its constructor opens the device and builds the model.
 """
 
 from __future__ import annotations

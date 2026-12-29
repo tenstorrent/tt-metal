@@ -37,10 +37,20 @@ from .strategies import get_strategy
 logger = logging.getLogger(__name__)
 
 
-def _clear_exception_frames(exc: Optional[BaseException]) -> None:
-    """Release local references pinned by exited frames of *exc* (cause, context, and exception groups)."""
-    seen: set[int] = set()
-    stack: list[BaseException] = [exc] if exc is not None else []
+def _clear_exception_frames(inner_tb: Any, exc: Optional[BaseException]) -> None:
+    """Release local references pinned by frames inside the job (leaving caller frames untouched, so e.g. an
+    ``asyncio.to_thread(job.cleanup)`` caller's coroutine frame stays intact)."""
+    if inner_tb is not None:
+        traceback.clear_frames(inner_tb)
+    if exc is None:
+        return
+    seen: set[int] = {id(exc)}
+    stack: list[BaseException] = []
+    sub = getattr(exc, "exceptions", None)
+    children = sub if isinstance(sub, tuple) else ()
+    for nxt in (exc.__cause__, exc.__context__, *children):
+        if isinstance(nxt, BaseException):
+            stack.append(nxt)
     while stack:
         cur = stack.pop()
         if id(cur) in seen:
@@ -74,6 +84,7 @@ class TrainingJob:
         self.strategy: Any = None
         self.trainer: Any = None
         self._failed_exc: Optional[BaseException] = None
+        self._failed_tb: Any = None
         self.built: Any = None
         self.tokenizer: Any = None
         self.total_steps: Optional[int] = None
@@ -99,19 +110,22 @@ class TrainingJob:
 
     # ── setup ──
 
-    def setup(self, config: Any) -> None:
-        """Check *config*, then open the device and build the run. A config is a YAML mapping or an already-parsed
-        strategy settings object. Any failure goes to ``on_setup_error`` and is re-raised."""
+    def setup(self, config: Mapping[str, Any]) -> None:
+        """Check *config* (a YAML config mapping), then open the device and build the run. Any failure goes to
+        ``on_setup_error`` and is re-raised."""
         try:
             if self.config is not None:
                 self._cleanup(suppress_close_error=False)
             self._failed_exc = None
-            if isinstance(config, Mapping):
-                config = read_config(config)
-            self.config = config
-            self._build(config)
+            self._failed_tb = None
+            if not isinstance(config, Mapping):
+                raise ValueError(f"the config must be a mapping, got {config!r}")
+            parsed = read_config(config)
+            self.config = parsed
+            self._build(parsed)
         except BaseException as exception:
             self._failed_exc = exception
+            self._failed_tb = exception.__traceback__.tb_next if exception.__traceback__ is not None else None
             self._fire("on_setup_error", self, exception)
             raise
 
@@ -148,6 +162,7 @@ class TrainingJob:
             self.trainer.train()
         except BaseException as exception:
             self._failed_exc = exception
+            self._failed_tb = exception.__traceback__.tb_next if exception.__traceback__ is not None else None
             self._fire("on_train_error", self.trainer, exception)
             raise
 
@@ -160,7 +175,7 @@ class TrainingJob:
 
     def _cleanup(self, *, suppress_close_error: bool) -> None:
         mesh, mesh_open = self._mesh, self._mesh_open
-        failed_exc = self._failed_exc
+        failed_exc, failed_tb = self._failed_exc, self._failed_tb
         prev_grad_mode = self._prev_grad_mode
         if mesh_open:
             ctx = ttml.autograd.AutoContext.get_instance()
@@ -175,9 +190,10 @@ class TrainingJob:
                     pass
         self._reset()
         try:
-            if failed_exc is not None:
-                _clear_exception_frames(failed_exc)
+            if failed_exc is not None or failed_tb is not None:
+                _clear_exception_frames(failed_tb, failed_exc)
                 failed_exc = None
+                failed_tb = None
             gc.collect()
         finally:
             if mesh_open:

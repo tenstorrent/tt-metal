@@ -68,20 +68,30 @@ PINNED_REVISIONS = {
 }
 
 
-def _download_hf_repo(model_source: str) -> str:
+def _download_hf_repo(model_source: str, revision: Optional[str] = None) -> str:
     """Download the safetensors / config / tokenizer files of HF repo ``model_source``; return the local path."""
     from huggingface_hub import snapshot_download
+    from ttml.formats.hf._reader import DEFAULT_HF_ALLOW_PATTERNS
 
     return snapshot_download(
         repo_id=model_source,
-        revision=PINNED_REVISIONS.get(model_source),
-        allow_patterns=["*.safetensors", "*.json", "*.model", "*.txt"],
+        revision=revision if revision is not None else PINNED_REVISIONS.get(model_source),
+        allow_patterns=list(DEFAULT_HF_ALLOW_PATTERNS),
     )
 
 
-def resolve_model_source(model_source: str) -> str:
-    """Return ``model_source`` if it is a local directory, else download the HF repo (at its pin, if any)."""
-    return model_source if os.path.isdir(model_source) else _download_hf_repo(model_source)
+def resolve_model_source(model_source: str, revision: Optional[str] = None) -> str:
+    """Return ``model_source`` if it is a local directory, else download the HF repo (at *revision* or its pin)."""
+    from ttml.formats.hf import resolve_hf_dir
+
+    resolved_rev = revision if revision is not None else PINNED_REVISIONS.get(model_source)
+    return resolve_hf_dir(
+        model_source,
+        revision=resolved_rev,
+        downloader=lambda repo_id, rev: (
+            _download_hf_repo(repo_id) if revision is None else _download_hf_repo(repo_id, rev)
+        ),
+    )
 
 
 def _reject_old_checkpoint_format(model_source: str) -> None:

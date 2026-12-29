@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <sstream>
+#include <stdexcept>
 #include <unordered_set>
 #include <vector>
 
@@ -89,10 +90,54 @@ std::vector<ParamGroup> resolve_param_groups(const YAML::Node& config, const ser
     return groups;
 }
 
+// Reject unknown top-level keys in built-in optimizer configs so typos like `learning_rate` fail instead of silently
+// training with defaults.
+void reject_unknown_keys(
+    const YAML::Node& config, const std::unordered_set<std::string>& allowed, const std::string& optimizer_name) {
+    if (!config.IsMap()) {
+        return;
+    }
+    std::vector<std::string> unknown;
+    for (const auto& entry : config) {
+        const auto key = entry.first.as<std::string>();
+        if (!allowed.contains(key)) {
+            unknown.push_back(key);
+        }
+    }
+    if (!unknown.empty()) {
+        std::ranges::sort(unknown);
+        std::vector<std::string> sorted_allowed(allowed.begin(), allowed.end());
+        std::ranges::sort(sorted_allowed);
+        throw std::invalid_argument(fmt::format(
+            "Unknown {} optimizer option(s): {}; allowed keys: {}",
+            optimizer_name,
+            fmt::join(unknown, ", "),
+            fmt::join(sorted_allowed, ", ")));
+    }
+}
+
 // The options every AdamW variant has. Keys missing from the YAML keep the config struct's own defaults.
 template <typename Config>
 Config parse_adamw_config(const YAML::Node& config) {
+    std::unordered_set<std::string> allowed = {
+        "type",
+        "lr",
+        "beta1",
+        "beta2",
+        "epsilon",
+        "weight_decay",
+        "amsgrad",
+        "param_groups",
+        "allow_empty_param_groups",
+    };
     Config adamw_config;
+    if constexpr (requires { adamw_config.stochastic_rounding; }) {
+        allowed.insert("stochastic_rounding");
+    }
+    if constexpr (requires { adamw_config.kahan_summation; }) {
+        allowed.insert("kahan_summation");
+    }
+    reject_unknown_keys(config, allowed, config["type"].as<std::string>("AdamW"));
     adamw_config.lr = config["lr"].as<float>(adamw_config.lr);
     adamw_config.beta1 = config["beta1"].as<float>(adamw_config.beta1);
     adamw_config.beta2 = config["beta2"].as<float>(adamw_config.beta2);
@@ -111,6 +156,17 @@ Config parse_adamw_config(const YAML::Node& config) {
 // The options SGD and SGDComposite share. Keys missing from the YAML keep the config struct's own defaults.
 template <typename Config>
 Config parse_sgd_config(const YAML::Node& config) {
+    static const std::unordered_set<std::string> allowed = {
+        "type",
+        "lr",
+        "momentum",
+        "dampening",
+        "weight_decay",
+        "nesterov",
+        "param_groups",
+        "allow_empty_param_groups",
+    };
+    reject_unknown_keys(config, allowed, config["type"].as<std::string>("SGD"));
     Config sgd_config;
     sgd_config.lr = config["lr"].as<float>(sgd_config.lr);
     sgd_config.momentum = config["momentum"].as<float>(sgd_config.momentum);
@@ -121,6 +177,15 @@ Config parse_sgd_config(const YAML::Node& config) {
 }
 
 MuonConfig parse_muon_config(const YAML::Node& config) {
+    static const std::unordered_set<std::string> allowed = {
+        "type",
+        "lr",
+        "momentum",
+        "ns_steps",
+        "param_groups",
+        "allow_empty_param_groups",
+    };
+    reject_unknown_keys(config, allowed, config["type"].as<std::string>("MuonComposite"));
     MuonConfig muon_config;
     muon_config.lr = config["lr"].as<float>(muon_config.lr);
     muon_config.momentum = config["momentum"].as<float>(muon_config.momentum);

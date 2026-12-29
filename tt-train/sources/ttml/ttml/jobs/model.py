@@ -18,9 +18,9 @@ A model provider makes the model in two steps, so a bad request fails before a d
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Mapping, Optional, Protocol
+from typing import TYPE_CHECKING, Any, Optional, Protocol
 
 from ._block import EmptyOptions, read_block
 from ._registry import Registry
@@ -41,7 +41,7 @@ class ModelSettings:
     name: Optional[str]
     max_sequence_length: int
     revision: Optional[str] = None
-    options: Mapping[str, Any] = field(default_factory=dict)
+    options: Any = field(default_factory=dict)
     model_type: Optional[str] = None
     runner_type: Optional[str] = None
     lora: Optional["LoraConfig"] = None
@@ -89,7 +89,8 @@ _MODEL_PROVIDERS: Registry = Registry("model provider", "model.provider")
 
 
 def register_model_provider(name: str, factory: Any) -> None:
-    """Make ``model.provider: <name>`` build the model with ``factory(settings, mesh)``, a ``ModelProvider``."""
+    """Provisional (see #71313): make ``model.provider: <name>`` build the model with ``factory(settings, mesh)``,
+    where ``settings.options`` is the parsed ``factory.Options`` block."""
     _MODEL_PROVIDERS.register(name, factory)
 
 
@@ -97,46 +98,25 @@ def model_provider_names() -> list[str]:
     return _MODEL_PROVIDERS.names()
 
 
-def check_model_options(settings: ModelSettings, where: str = "training_config.sft_config.model.options") -> None:
-    """Verify ``settings.provider`` is registered and check ``settings.options`` against its ``Options`` schema."""
-    _MODEL_PROVIDERS.validate_options(settings.provider, settings.options, where)
+def check_model_options(settings: ModelSettings, where: str = "training_config.sft_config.model.options") -> Any:
+    """Verify ``settings.provider`` is registered and parse ``settings.options`` against its required ``Options``
+    schema, returning the parsed block."""
+    return _MODEL_PROVIDERS.validate_options(settings.provider, settings.options, where)
 
 
 def build_model_provider(settings: ModelSettings, mesh: MeshPlan) -> ModelProvider:
-    """The provider ``settings.provider`` names, made with no device open."""
-    return _MODEL_PROVIDERS.get(settings.provider)(settings, mesh)
+    """The provider ``settings.provider`` names, made with no device open and parsed ``settings.options``."""
+    parsed_options = _MODEL_PROVIDERS.validate_options(
+        settings.provider, settings.options, "training_config.sft_config.model.options"
+    )
+    return _MODEL_PROVIDERS.get(settings.provider)(replace(settings, options=parsed_options), mesh)
 
 
 def resolve_hf_dir(name: str, revision: Optional[str] = None) -> str:
-    """A local HuggingFace directory as is (expanding ``~``); a hub id (``org/name``) downloaded at *revision*
-    (weights, config and tokenizer files only). A name that is a path (or an existing local file) rather than a
-    directory is refused instead of looked up on the hub, and so is a revision of a local directory."""
-    if not isinstance(name, str) or not name.strip():
-        raise ValueError("training_config.model_source must be a non-empty directory path or hub id")
-    stripped = name.strip()
-    expanded = Path(stripped).expanduser()
-    if expanded.is_dir():
-        if revision is not None:
-            raise ValueError(
-                f"model.revision ({revision!r}) picks a version of a hub model, but "
-                f"training_config.model_source {name!r} is a local directory"
-            )
-        return str(expanded)
-    if (
-        expanded.exists()
-        or expanded.is_symlink()
-        or stripped.startswith(("/", ".", "~"))
-        or stripped.endswith("/")
-        or stripped.count("/") > 1
-    ):
-        raise FileNotFoundError(f"training_config.model_source {name!r} is not a directory (nor a hub id: org/name)")
-    from huggingface_hub import snapshot_download
+    """Delegate to :func:`ttml.formats.hf.resolve_hf_dir`."""
+    from ttml.formats.hf import resolve_hf_dir as _resolve_hf_dir
 
-    return snapshot_download(
-        repo_id=stripped,
-        revision=revision,
-        allow_patterns=["*.json", "*.safetensors", "*.model", "*.txt", "*.jinja"],
-    )
+    return _resolve_hf_dir(name, revision)
 
 
 def _hf_tokenizer(directory: str) -> Any:
@@ -156,25 +136,16 @@ def _runner_overrides(settings: ModelSettings) -> dict:
     import ttml
 
     runner = ttml.models.RunnerType
-    if settings.runner_type == "memory_efficient":
-        return {"runner_type": runner.MemoryEfficient}
-    if settings.runner_type == "default":
-        return {"runner_type": runner.Default}
-    raise ValueError(
-        f"transformer_config.runner_type must be 'default' or 'memory_efficient', got {settings.runner_type!r}"
-    )
+    return {
+        "runner_type": {"default": runner.Default, "memory_efficient": runner.MemoryEfficient}[settings.runner_type]
+    }
 
 
-def _validate_placement(raw_placement: Any, resolved_type: Optional[str], mesh: MeshPlan) -> Any:
+def _validate_placement(raw_placement: str, resolved_type: Optional[str], mesh: MeshPlan) -> Any:
     """Parse and validate an explicit ``embedding_placement`` against *resolved_type* and *mesh*."""
     from ttml.models import EmbeddingPlacement
 
-    if isinstance(raw_placement, EmbeddingPlacement):
-        placement = raw_placement
-    elif isinstance(raw_placement, str):
-        placement = EmbeddingPlacement.from_string(raw_placement)
-    else:
-        raise ValueError(f"transformer_config.embedding_placement must be a placement name, got {raw_placement!r}")
+    placement = EmbeddingPlacement.from_string(raw_placement)
     if resolved_type is not None and resolved_type != "llama":
         raise ValueError(
             f"transformer_config.embedding_placement is only supported for 'llama' models, not {resolved_type!r}"
@@ -225,7 +196,7 @@ class HfModelProvider:
 
         if not isinstance(settings.name, str) or not settings.name.strip():
             raise ValueError("training_config.model_source must name the model: a HuggingFace directory or hub id")
-        if type(self) is HfModelProvider:
+        if type(self) is HfModelProvider and not isinstance(settings.options, EmptyOptions):
             read_block(EmptyOptions, settings.options, "model.options")
         if settings.embedding_placement is not None:
             _validate_placement(settings.embedding_placement, settings.model_type, mesh)

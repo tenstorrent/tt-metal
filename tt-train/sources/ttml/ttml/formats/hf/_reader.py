@@ -51,6 +51,49 @@ from ._spec import (
 
 SliceKey = slice | int | tuple[slice | int, ...]
 
+DEFAULT_HF_ALLOW_PATTERNS: tuple[str, ...] = ("*.json", "*.safetensors", "*.model", "*.txt", "*.jinja")
+
+
+def resolve_hf_dir(
+    name: str,
+    revision: str | None = None,
+    *,
+    allow_patterns: Sequence[str] | None = None,
+    downloader: Callable[[str, str | None], str] | None = None,
+) -> str:
+    """Resolve a HuggingFace model source: a local directory as is (expanding ``~``), or a hub id (``org/name``)
+    downloaded at *revision* (weights, config and tokenizer files only). A local path or file that is not a directory
+    is refused rather than looked up on the hub, and so is a *revision* paired with a local directory."""
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("training_config.model_source must be a non-empty directory path or hub id")
+    stripped = name.strip()
+    expanded = Path(stripped).expanduser()
+    if expanded.is_dir():
+        if revision is not None:
+            raise ValueError(
+                f"model.revision ({revision!r}) picks a version of a hub model, but "
+                f"training_config.model_source {name!r} is a local directory"
+            )
+        return str(expanded)
+    if (
+        expanded.exists()
+        or expanded.is_symlink()
+        or stripped.startswith(("/", ".", "~"))
+        or stripped.endswith("/")
+        or stripped.count("/") > 1
+    ):
+        raise FileNotFoundError(f"training_config.model_source {name!r} is not a directory (nor a hub id: org/name)")
+    if downloader is not None:
+        return downloader(stripped, revision)
+    from huggingface_hub import snapshot_download
+
+    return snapshot_download(
+        repo_id=stripped,
+        revision=revision,
+        allow_patterns=list(allow_patterns) if allow_patterns is not None else list(DEFAULT_HF_ALLOW_PATTERNS),
+    )
+
+
 _TIED_CHECK_CHUNK_ROWS = 4096
 _DEFAULT_ALLOWED_DTYPES = tuple(HF_FLOAT_DTYPES)
 _UINT_BY_ITEMSIZE = {2: np.uint16, 4: np.uint32}

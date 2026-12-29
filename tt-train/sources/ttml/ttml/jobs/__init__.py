@@ -13,9 +13,13 @@
     finally:
         job.cleanup()
 
-A run's config is the YAML ``train.py`` and the GRPO examples read (``training_config``, ``device_config``,
-``transformer_config``), with a registered strategy block in ``training_config`` (``sft_config`` is built in).
+A run's config uses ``train.py``'s layout with a subset of its keys (``training_config``, ``device_config``,
+``transformer_config``), plus a registered strategy block in ``training_config`` (``sft_config`` is built in).
 ``ttml.jobs.config`` describes it; ``read_config`` validates every block with strict Pydantic schemas and no device.
+
+Note: The component and strategy registries exported here (``register_model_provider``, ``register_dataset_provider``,
+``register_loss``, ``register_strategy``) are provisional while the layer-level registries (#71311, #71312, #71313)
+and trainer-registration contract (#71316) are finalized.
 """
 
 from ._block import Block, EmptyOptions

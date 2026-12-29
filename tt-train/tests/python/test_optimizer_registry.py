@@ -128,6 +128,32 @@ def test_param_groups_reject_unsupported_keys(expect_error):
         )
 
 
+@pytest.mark.parametrize(
+    "config, bad_key",
+    [
+        ({"type": "AdamW", "learning_rate": 2.0e-5}, "learning_rate"),
+        ({"type": "AdamW", "kahan_summation": True}, "kahan_summation"),
+        ({"type": "MorehAdamW", "stochastic_rounding": True}, "stochastic_rounding"),
+        ({"type": "AdamWComposite", "learning_rate": 1e-4}, "learning_rate"),
+        ({"type": "SGD", "learning_rate": 1e-2}, "learning_rate"),
+        ({"type": "SGDComposite", "beta1": 0.9}, "beta1"),
+        ({"type": "MuonComposite", "weight_decay": 0.01}, "weight_decay"),
+    ],
+    ids=[
+        "adamw_typo",
+        "adamw_kahan",
+        "moreh_sr",
+        "adamw_composite_typo",
+        "sgd_typo",
+        "sgd_composite_beta1",
+        "muon_wd",
+    ],
+)
+def test_builtin_optimizers_reject_unknown_top_level_keys(config, bad_key, expect_error):
+    with expect_error(ValueError, rf"Unknown .* optimizer option\(s\):.*{bad_key}"):
+        ttml.optimizers.create_optimizer(config, ttml.NamedParameters())
+
+
 def test_param_groups_reject_non_numeric_options(expect_error):
     params = ttml.NamedParameters()
     with expect_error(RuntimeError, "Param group option 'amsgrad' must be a number"):

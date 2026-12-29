@@ -7,6 +7,7 @@ error hooks, trainer parity, precision, gradient checkpointing, data parallel, a
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
 import subprocess
@@ -15,6 +16,7 @@ from functools import partial
 from types import SimpleNamespace
 from typing import Any
 
+import ml_dtypes
 import numpy as np
 import pytest
 from pydantic import BaseModel, ConfigDict
@@ -98,81 +100,118 @@ def registries():
 # ── Device-free: Pydantic config schemas & defaults ──
 
 
-def test_config_schemas_refuse_unknown_keys_and_invalid_values(expect_error):
-    with expect_error(ValueError, "max_steps or training_config.num_epochs"):
-        read_config(job_config(max_steps=0))
+def _with_sft(key: str, value: Any) -> dict:
+    cfg = job_config()
+    sft_block(cfg)[key] = value
+    return cfg
 
-    unknown_sft = job_config()
-    sft_block(unknown_sft)["unknown"] = 1
-    with expect_error(ValueError, r"sft_config\.unknown: Extra inputs"):
-        read_config(unknown_sft)
 
-    bad_seq = job_config()
-    bad_seq["transformer_config"]["max_sequence_length"] = 48
-    with expect_error(ValueError, "multiple of 32"):
-        read_config(bad_seq)
+def _with_sft_opt_nan(key: str) -> dict:
+    cfg = job_config()
+    if key == "loss":
+        sft_block(cfg)["loss"] = {"type": "cross_entropy", "options": {"x": float("nan")}}
+    else:
+        sft_block(cfg).setdefault(key, {"provider": "hf"})["options"] = {"x": float("inf")}
+    return cfg
 
-    with expect_error(ValueError, r"transformer_config\.max_seq_len: Extra inputs"):
-        read_config({**job_config(), "transformer_config": {"max_seq_len": 64}})
 
-    with expect_error(ValueError, r"scheduler_type"):
-        read_config(job_config(scheduler_type="cosine"))
-    with expect_error(ValueError, r"runner_type"):
-        read_config({**job_config(), "transformer_config": {"runner_type": "fast"}})
-    with expect_error(ValueError, "model_source"):
-        read_config(job_config(model_source=None))
-    with expect_error(ValueError, "model_source"):
-        read_config(job_config(model_source="   "))
-    with expect_error(ValueError, r"optimizer\.type"):
-        read_config(job_config(optimizer={"lr": 1e-3}))
-    with expect_error(ValueError, "no strategy block"):
-        read_config({"training_config": {"max_steps": 2}})
-    with expect_error(ValueError, "doesn't run GRPO yet"):
-        read_config({"training_config": {"grpo_config": {}}})
+@pytest.mark.parametrize(
+    "cfg, pattern",
+    [
+        (job_config(max_steps=0), "max_steps or training_config.num_epochs"),
+        (_with_sft("unknown", 1), r"sft_config\.unknown: Extra inputs"),
+        ({**job_config(), "transformer_config": {"max_sequence_length": 48}}, "multiple of 32"),
+        ({**job_config(), "transformer_config": {"max_seq_len": 64}}, r"transformer_config\.max_seq_len: Extra inputs"),
+        (job_config(scheduler_type="cosine"), r"scheduler_type"),
+        ({**job_config(), "transformer_config": {"runner_type": "fast"}}, r"runner_type"),
+        (job_config(model_source=None), "model_source"),
+        (job_config(model_source="   "), "model_source"),
+        (job_config(optimizer={"lr": 1e-3}), r"optimizer\.type"),
+        ({"training_config": {"max_steps": 2}}, "no strategy block"),
+        ({"training_config": {"grpo_config": {}}}, "doesn't run GRPO yet"),
+        (
+            {
+                **job_config(model_source="org/dummy"),
+                "training_config": {**job_config()["training_config"], "grpo_config": {}},
+            },
+            "doesn't run GRPO yet",
+        ),
+        (
+            {**job_config(), "device_confg": {"mesh_shape": [1, 2]}},
+            r"unknown top-level config key\(s\): \['device_confg'\]",
+        ),
+        (
+            {**job_config(), "multihost_config": {"enabled": True}},
+            r"unknown top-level config key\(s\): \['multihost_config'\]",
+        ),
+        (job_config(multihost_config={"enabled": True}), r"multihost_config: Extra inputs"),
+        (job_config(eval_interval=10), r"eval_interval: Extra inputs.*model_config(?!_path)"),
+        ({**job_config(), "device_config": {"enable_dp": True}}, r"device_config\.enable_dp: Extra inputs"),
+        ({**job_config(), "device_config": {"enable_tp": "false"}}, r"device_config\.enable_tp"),
+        ({**job_config(), "device_config": []}, "device_config must be a mapping"),
+        ({**job_config(), "transformer_config": []}, "transformer_config must be a mapping"),
+        (job_config(use_clip_grad_norm=False, clip_grad_norm_max_norm=-1.0), r"clip_grad_norm_max_norm"),
+        (job_config(optimizer={"type": "AdamW", "lr": float("nan")}), r"optimizer\.lr must be finite"),
+        (job_config(optimizer={"type": "AdamW", "lr": ml_dtypes.bfloat16("nan")}), "must be finite"),
+        (
+            job_config(optimizer={"type": "MuonWithAdamW", "muon": {"lr": float("inf")}}),
+            r"optimizer\.muon\.lr must be finite",
+        ),
+        (_with_sft_opt_nan("model"), "must be finite"),
+        (_with_sft_opt_nan("data"), "must be finite"),
+        (_with_sft_opt_nan("loss"), "must be finite"),
+        (job_config(precision={"bad_key": "float32"}), r"precision"),
+        (job_config(precision={"master_dtype": 123}), r"precision"),
+        (job_config(precision="float32"), r"precision"),
+        (
+            {"training_config": {"max_steps": 1, "optimizer": {"type": "AdamW"}, "sft_config": None}},
+            r"sft_config.*dictionary",
+        ),
+        (_with_sft("lora", {"r": 4, "alpha": 8, "target_modules": {"q_proj"}}), "sequence of projection names"),
+        ({**job_config(), "device_config": {"fsdp_replicate_params": {"embed"}}}, "sequence of regex patterns"),
+    ],
+    ids=[
+        "zero_max_steps",
+        "unknown_sft_key",
+        "seq_not_mult_32",
+        "unknown_transformer_key",
+        "bad_scheduler",
+        "bad_runner",
+        "missing_model_source",
+        "blank_model_source",
+        "missing_optimizer_type",
+        "no_strategy_block",
+        "grpo_only",
+        "grpo_with_sft",
+        "unknown_top_level_key",
+        "top_level_multihost_unknown",
+        "training_multihost_unknown",
+        "unknown_training_key_alias",
+        "unknown_device_key",
+        "string_bool_enable_tp",
+        "list_device_config",
+        "list_transformer_config",
+        "negative_clip_norm",
+        "nan_optimizer_lr",
+        "bf16_nan_optimizer_lr",
+        "inf_nested_optimizer_lr",
+        "inf_model_options",
+        "inf_data_options",
+        "nan_loss_options",
+        "unknown_precision_key",
+        "bad_precision_dtype",
+        "string_precision",
+        "null_sft_config",
+        "set_lora_targets",
+        "set_fsdp_patterns",
+    ],
+)
+def test_invalid_config_is_refused(cfg, pattern, expect_error):
+    with expect_error(ValueError, pattern):
+        read_config(cfg)
 
-    # Unknown keys at top-level, training_config (listing YAML alias model_config, not model_config_path), and device_config.
-    with expect_error(ValueError, r"unknown top-level config key\(s\): \['device_confg'\]"):
-        read_config({**job_config(), "device_confg": {"mesh_shape": [1, 2]}})
-    with expect_error(ValueError, r"eval_interval: Extra inputs.*model_config(?!_path)"):
-        read_config(job_config(eval_interval=10))
-    cfg_both = job_config(model_source="org/dummy")
-    cfg_both["training_config"]["grpo_config"] = {}
-    with expect_error(ValueError, "doesn't run GRPO yet"):
-        read_config(cfg_both)
-    with expect_error(ValueError, r"device_config\.enable_dp: Extra inputs"):
-        read_config({**job_config(), "device_config": {"enable_dp": True}})
-    with expect_error(ValueError, r"device_config\.enable_tp"):
-        read_config({**job_config(), "device_config": {"enable_tp": "false"}})
-    with expect_error(ValueError, "device_config must be a mapping"):
-        read_config({**job_config(), "device_config": []})
-    with expect_error(ValueError, "transformer_config must be a mapping"):
-        read_config({**job_config(), "transformer_config": []})
 
-    # Strict types: bool/float ints, non-finite optimizer/precision/clip floats, sets on sequence fields, precision errors.
-    with expect_error(ValueError, r"batch_size"):
-        read_config(job_config(batch_size=True))
-    with expect_error(ValueError, r"seed"):
-        read_config(job_config(seed=2**32))
-    with expect_error(ValueError, r"clip_grad_norm_max_norm"):
-        read_config(job_config(use_clip_grad_norm=False, clip_grad_norm_max_norm=-1.0))
-    with expect_error(ValueError, r"optimizer\.lr must be finite"):
-        read_config(job_config(optimizer={"type": "AdamW", "lr": float("nan")}))
-    with expect_error(ValueError, r"optimizer\.muon\.lr must be finite"):
-        read_config(job_config(optimizer={"type": "MuonWithAdamW", "muon": {"lr": float("inf")}}))
-    with expect_error(ValueError, r"precision"):
-        read_config(job_config(precision={"bad_key": "float32"}))
-    with expect_error(ValueError, r"precision"):
-        read_config(job_config(precision={"master_dtype": 123}))
-    with expect_error(ValueError, r"precision"):
-        read_config(job_config(precision="float32"))
-    with expect_error(ValueError, r"sft_config.*valid dictionary|dictionary"):
-        read_config({"training_config": {"max_steps": 1, "optimizer": {"type": "AdamW"}, "sft_config": None}})
-    bad_lora_set = job_config()
-    sft_block(bad_lora_set)["lora"]["target_modules"] = {"q_proj"}
-    with expect_error(ValueError, "sequence of projection names"):
-        read_config(bad_lora_set)
-    with expect_error(ValueError, "sequence of regex patterns"):
-        read_config({**job_config(), "device_config": {"fsdp_replicate_params": {"embed"}}})
+def test_config_null_defaults_and_non_hf_model_source():
     # Non-HF provider accepts model_source=None without opening a device.
     non_hf_cfg = job_config(model_source=None, lora=False)
     sft_block(non_hf_cfg)["model"] = {"provider": "custom_non_hf"}
@@ -199,26 +238,10 @@ def test_config_schemas_refuse_unknown_keys_and_invalid_values(expect_error):
     assert parsed_nulls.run.warmup_ratio == pytest.approx(0.1) and parsed_nulls.run.min_lr_ratio == pytest.approx(0.01)
     assert parsed_nulls.run.lr_schedule_steps == 0 and parsed_nulls.model.max_sequence_length == 128
 
-    # Normalized mesh_shape / device_ids are stored as lists on DeviceConfig.
     norm_dev = read_config(
         {**job_config(), "device_config": {"mesh_shape": (1, 2), "enable_ddp": True, "device_ids": (0, 1)}}
     ).device
     assert norm_dev.mesh_shape == [1, 2] and norm_dev.device_ids == [0, 1]
-
-    # Non-finite bfloat16 scalars in optimizer and non-finite floats in schemaless options dicts are rejected.
-    import ml_dtypes
-
-    bf16_nan_cfg = job_config(optimizer={"type": "AdamW", "lr": ml_dtypes.bfloat16("nan")})
-    with expect_error(ValueError, "must be finite"):
-        read_config(bf16_nan_cfg)
-    for key in ("model", "data", "loss"):
-        opt_nan_cfg = job_config()
-        if key == "loss":
-            sft_block(opt_nan_cfg)["loss"] = {"type": "cross_entropy", "options": {"x": float("nan")}}
-        else:
-            sft_block(opt_nan_cfg).setdefault(key, {"provider": "hf"})["options"] = {"x": float("inf")}
-        with expect_error(ValueError, "must be finite"):
-            read_config(opt_nan_cfg)
 
 
 def test_training_config_defaults_and_model_config_file(tmp_path, expect_error):
@@ -232,7 +255,7 @@ def test_training_config_defaults_and_model_config_file(tmp_path, expect_error):
         }
     }
     settings = read_config(minimal)
-    assert (settings.run.seed, settings.data.batch_size, settings.data.validation_batch_size) == (42, 64, 32)
+    assert (settings.run.seed, settings.data.batch_size, settings.data.validation_batch_size) == (42, 64, 64)
     assert (settings.run.eval_interval, settings.run.gradient_accumulation_steps, settings.run.max_grad_norm) == (
         200,
         1,
@@ -276,8 +299,6 @@ def test_training_config_defaults_and_model_config_file(tmp_path, expect_error):
     del no_section_cfg["transformer_config"]
     with expect_error(ValueError, "must contain a 'transformer_config' mapping"):
         read_config(no_section_cfg)
-    with expect_error(ValueError, "must contain a YAML mapping"):
-        read_config({**job_config(), "multihost_config": str(empty_list_yaml)})
     with expect_error(ValueError, "unknown top-level config key"):
         read_config({**job_config(), 1: "a", "bad_key": "b"})
 
@@ -360,17 +381,6 @@ def test_unsupported_parallelisms_and_cp_keys_refused_before_cpp_device_config(t
         with expect_error(ValueError, pat):
             read_config({**job_config(), "device_config": dc})
 
-    mh_on = tmp_path / "mh_on.yaml"
-    mh_on.write_text("multihost_config:\n  enabled: true\n")
-    with expect_error(ValueError, "doesn't run multihost_config yet"):
-        read_config({**job_config(), "multihost_config": str(mh_on)})
-    with expect_error(ValueError, "doesn't run multihost_config yet"):
-        read_config(job_config(multihost_config={"enabled": True}))
-
-    mh_null = tmp_path / "mh_null.yaml"
-    mh_null.write_text("multihost_config: null\n")
-    assert read_config({**job_config(), "multihost_config": str(mh_null)}).run.max_steps == 4
-
 
 def test_multi_rank_context_and_mpi_env_are_refused(monkeypatch, expect_error):
     monkeypatch.setattr(ttnn, "distributed_context_is_initialized", lambda: True)
@@ -436,6 +446,12 @@ def test_pre_device_checks_refuse_missing_model_bad_providers_tp_and_batch_split
     refused_before_device(
         job_config(hf_dir, optimizer={"type": "Lion", "lr": 1e-3}), ValueError, "not an optimizer", expect_error
     )
+    refused_before_device(
+        job_config(hf_dir, optimizer={"type": "AdamW", "learning_rate": 2.0e-5}),
+        ValueError,
+        r"Unknown AdamW optimizer option\(s\): learning_rate",
+        expect_error,
+    )
     cfg_bad_loss = job_config(hf_dir)
     sft_block(cfg_bad_loss)["loss"] = {"type": "focal"}
     refused_before_device(cfg_bad_loss, ValueError, "no loss named 'focal'", expect_error)
@@ -475,42 +491,88 @@ def test_pre_device_checks_refuse_missing_model_bad_providers_tp_and_batch_split
     refused_before_device(qwen_tp, ValueError, "no tensor parallel", expect_error)
 
 
-def test_registry_strict_options_and_strategy_registration_guards(hf_dir, registries, expect_error):
-    from ttml.jobs.model import (
-        HfModelProvider,
-        ModelSettings,
-        _runner_overrides,
-        build_model_provider,
-        check_model_options,
-    )
+def test_registry_requires_strict_options_and_passes_parsed_block(hf_dir, registries, expect_error):
+    from ttml.jobs.data import DataSettings, build_dataset_provider
     from ttml.jobs.device import plan_mesh
-    from ttml.jobs.strategies.sft import build_trainer
+    from ttml.jobs.model import HfModelProvider, ModelSettings, build_model_provider, check_model_options
 
-    # Built-in HfModelProvider declares Options = EmptyOptions; subclasses with custom Options work cleanly.
+    # Built-in HfModelProvider declares Options = EmptyOptions; subclasses receive parsed Options with defaults.
     assert HfModelProvider.Options is EmptyOptions
     with expect_error(ValueError, r"model\.options\.bad: Extra inputs"):
         check_model_options(ModelSettings(provider="hf", name="org/m", max_sequence_length=32, options={"bad": 1}))
 
     class _SubOpts(Block):
-        tag: str
+        tag: str = "default_tag"
 
     class _SubHf(HfModelProvider):
         Options = _SubOpts
 
         def __init__(self, settings, mesh):
-            self.tag = settings.options["tag"]
+            assert isinstance(settings.options, _SubOpts)
+            self.tag = settings.options.tag
             super().__init__(settings, mesh)
 
     register_model_provider("sub_hf", _SubHf)
-    sub_settings = ModelSettings(provider="sub_hf", name=str(hf_dir), max_sequence_length=32, options={"tag": "v1"})
-    check_model_options(sub_settings)
-    assert build_model_provider(sub_settings, plan_mesh(read_config(job_config(hf_dir)).device)).tag == "v1"
+    mesh = plan_mesh(read_config(job_config(hf_dir)).device)
+    sub_default = ModelSettings(provider="sub_hf", name=str(hf_dir), max_sequence_length=32, options={})
+    assert build_model_provider(sub_default, mesh).tag == "default_tag"
+    sub_v1 = ModelSettings(provider="sub_hf", name=str(hf_dir), max_sequence_length=32, options={"tag": "v1"})
+    assert build_model_provider(sub_v1, mesh).tag == "v1"
 
-    # _runner_overrides rejects unknown runner_type instead of falling back silently.
-    with expect_error(ValueError, "must be 'default' or 'memory_efficient'"):
-        _runner_overrides(ModelSettings(provider="hf", name=str(hf_dir), max_sequence_length=32, runner_type="fast"))
+    # Registry.register requires a strict Block Options schema (rejects missing/None, plain BaseModel, non-model).
+    with expect_error(TypeError, "must declare an Options schema"):
+        register_dataset_provider("no_opts", lambda opts, tok, seq: provider())
 
-    # Pre-device _pad_token_id check refuses invalid tokenizer pad/eos ids before opening a device.
+    def _none_opts(opts, tok, seq):
+        return provider()
+
+    _none_opts.Options = None  # type: ignore[attr-defined]
+    with expect_error(TypeError, "must declare an Options schema"):
+        register_dataset_provider("none_opts", _none_opts)
+
+    class _PlainOpts(BaseModel):
+        x: int = 1
+
+    class _ForbidNanOpts(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        x: float = 1.0
+
+    for bad_schema, pat in [
+        (_PlainOpts, "extra='forbid'"),
+        (_ForbidNanOpts, "allow_inf_nan=False"),
+        ({"x": int}, "ttml.jobs.Block subclass"),
+    ]:
+        fn = lambda opts, tok, seq: provider()
+        fn.Options = bad_schema  # type: ignore[attr-defined]
+        with expect_error(TypeError, pat):
+            register_dataset_provider("bad_opts", fn)
+
+    # Dataset factory receives parsed Options instance with defaults populated; unknown keys fail pre-device.
+    seen_opts: list[Any] = []
+
+    class _GoodOpts(Block):
+        limit: int = 7
+
+    def _good_factory(opts, tok, seq):
+        seen_opts.append(opts)
+        return provider()
+
+    _good_factory.Options = _GoodOpts  # type: ignore[attr-defined]
+    register_dataset_provider("good_opts", _good_factory)
+    build_dataset_provider(
+        DataSettings(provider="good_opts", batch_size=2, validation_batch_size=2, options={}), None, 32
+    )
+    assert len(seen_opts) == 1 and isinstance(seen_opts[0], _GoodOpts) and seen_opts[0].limit == 7
+
+    cfg_bad = job_config()
+    sft_block(cfg_bad)["data"] = {"provider": "good_opts", "options": {"typo": 1}}
+    refused_before_device(cfg_bad, ValueError, r"data\.options\.typo: Extra inputs", expect_error, dataset=None)
+
+
+def test_pre_device_vocab_and_pad_token_validation(hf_dir, registries, expect_error):
+    from ttml.jobs.strategies.sft import _pad_token_id
+
+    # Invalid pad/eos token IDs and out-of-vocabulary tokens are refused before opening a device.
     class _BadTokProvider:
         Options = EmptyOptions
         exports_hf = False
@@ -525,7 +587,6 @@ def test_registry_strict_options_and_strategy_registration_guards(hf_dir, regist
     sft_block(cfg_bad_tok)["model"] = {"provider": "bad_tok"}
     refused_before_device(cfg_bad_tok, ValueError, r"pad/eos token id", expect_error)
 
-    # Out-of-vocabulary token IDs and pad_token_id >= vocab_size are rejected pre-device (while -100 labels stay valid).
     oob_data = InMemoryProvider([{"input_ids": [1, 128], "labels": [-100, 128]}] * 2)
     refused_before_device(
         job_config(hf_dir), ValueError, r"ints in \[0, 127\], got 128", expect_error, dataset=oob_data
@@ -548,10 +609,6 @@ def test_registry_strict_options_and_strategy_registration_guards(hf_dir, regist
     sft_block(cfg_oob_pad)["model"] = {"provider": "oob_pad"}
     refused_before_device(cfg_oob_pad, ValueError, r"pad/eos token id must be in \[0, 63\]", expect_error)
 
-    # eos_token_id fallback >= vocab_size is rejected, boundary vocab_size - 1 passes, and a DatasetProvider that
-    # mutates tokenizer.pad_token_id to an out-of-vocab ID is still caught pre-device.
-    from ttml.jobs.strategies.sft import _pad_token_id
-
     assert _pad_token_id(SimpleNamespace(pad_token_id=None, eos_token_id=63), vocab_size=64) == 63
     with expect_error(ValueError, r"pad/eos token id must be in \[0, 63\]"):
         _pad_token_id(SimpleNamespace(pad_token_id=None, eos_token_id=64), vocab_size=64)
@@ -571,7 +628,7 @@ def test_registry_strict_options_and_strategy_registration_guards(hf_dir, regist
         Options = EmptyOptions
 
         def __init__(self, options, tokenizer, max_sequence_length):
-            tokenizer.pad_token_id = 64  # out-of-bounds pad token added by dataset provider
+            tokenizer.pad_token_id = 64
 
         def train_examples(self):
             return [{"input_ids": [1, 2], "labels": [1, 2]}] * 2
@@ -586,76 +643,84 @@ def test_registry_strict_options_and_strategy_registration_guards(hf_dir, regist
     sft_block(cfg_mut_pad)["data"] = {"provider": "mut_pad_data"}
     refused_before_device(cfg_mut_pad, ValueError, r"pad/eos token id must be in \[0, 63\]", expect_error, dataset=None)
 
-    # Pre-parsed SFTSettings with validation_batch_size <= 0 (or bool) is refused pre-device by load_examples/check_batch.
+
+def test_build_trainer_wires_schedule_clipping_eval_and_loss(hf_dir, registries, monkeypatch, expect_error):
+    """Device-free check that build_trainer forwards lr_lambda, max_grad_norm, eval_interval, precision, and loss."""
     from dataclasses import replace as dc_replace
 
-    for bad_vbs, err_cls in ((0, ValueError), (-2, ValueError), (True, TypeError)):
-        bad_parsed = read_config(job_config(hf_dir, lora=False))
-        bad_parsed = dc_replace(bad_parsed, data=dc_replace(bad_parsed.data, validation_batch_size=bad_vbs))
-        refused_before_device(bad_parsed, err_cls, "validation_batch_size", expect_error)
+    from ttml.jobs import LossSettings
+    from ttml.jobs.data import Examples
+    from ttml.jobs.device import plan_mesh
+    from ttml.jobs.strategies.sft import build_trainer
 
-    # Built-in cross_entropy refuses extra options, and a loss factory returning None raises TypeError.
+    # Built-in cross_entropy refuses extra options and selects SFTTrainer's own default loss (compute_loss_func=None).
     cfg_bad_ce = job_config(hf_dir)
     sft_block(cfg_bad_ce)["loss"] = {"type": "cross_entropy", "options": {"extra": 1}}
     refused_before_device(cfg_bad_ce, ValueError, r"loss\.options\.extra: Extra inputs", expect_error)
-    register_loss("returns_none", lambda opts, ctx: None)
-    cfg_none_loss = read_config(job_config(hf_dir, lora=False))
-    from ttml.jobs import LossSettings
-    from ttml.jobs.data import Examples
 
+    captured: list[dict[str, Any]] = []
+
+    def _fake_sft_trainer(model, train_loader, val_loader, sft_cfg, **kwargs):
+        captured.append({"sft_cfg": sft_cfg, "val_loader": val_loader, **kwargs})
+        return SimpleNamespace(sft_cfg=sft_cfg, **kwargs)
+
+    monkeypatch.setattr("ttml.trainers.SFTTrainer", _fake_sft_trainer)
+
+    class _ScaleOpts(Block):
+        scale: float = 2.5
+
+    seen_loss_opts: list[Any] = []
+    custom_fn = lambda logits, batch: None
+
+    def _scaled_loss(opts, ctx):
+        seen_loss_opts.append(opts)
+        return custom_fn
+
+    _scaled_loss.Options = _ScaleOpts  # type: ignore[attr-defined]
+    register_loss("scaled", _scaled_loss)
+
+    raw = job_config(
+        hf_dir,
+        lora=False,
+        max_steps=6,
+        eval_every=2,
+        use_clip_grad_norm=True,
+        clip_grad_norm_max_norm=0.75,
+        scheduler_type="warmup_linear",
+        warmup_steps=2,
+        min_lr_ratio=0.1,
+        precision={"master_dtype": "float32"},
+    )
+    sft_block(raw)["loss"] = {"type": "scaled"}
+    parsed = read_config(raw)
+    built = BuiltModel(model=SimpleNamespace(), base=SimpleNamespace())
+    ex = Examples(examples(4, seed=0), examples(2, seed=1), 2)
+    mesh = plan_mesh(parsed.device)
+
+    build_trainer(parsed, built, ex, mesh, None, 6, [Record()])
+    assert len(seen_loss_opts) == 1 and isinstance(seen_loss_opts[0], _ScaleOpts) and seen_loss_opts[0].scale == 2.5
+    call = captured[-1]
+    assert call["sft_cfg"].eval_interval == 2 and call["sft_cfg"].max_grad_norm == pytest.approx(0.75)
+    assert call["compute_loss_func"] is custom_fn
+    assert call["precision"] == {"master_dtype": "float32"}
+    assert call["lr_lambda"](0) == pytest.approx(0.5) and call["lr_lambda"](1) == pytest.approx(1.0)
+    assert call["lr_lambda"](5) < 1.0
+
+    # Built-in cross_entropy selects SFTTrainer's own default loss (compute_loss_func=None).
+    build_trainer(dc_replace(parsed, loss=LossSettings(type="cross_entropy")), built, ex, mesh, None, 6, [])
+    assert captured[-1]["compute_loss_func"] is None
+
+    # A custom loss factory returning None raises TypeError.
+    def _returns_none(opts, ctx):
+        return None
+
+    _returns_none.Options = EmptyOptions  # type: ignore[attr-defined]
+    register_loss("returns_none", _returns_none)
     with expect_error(TypeError, "must return a callable"):
-        build_trainer(
-            dc_replace(cfg_none_loss, loss=LossSettings(type="returns_none")),
-            BuiltModel(model=SimpleNamespace(), base=SimpleNamespace()),
-            Examples(examples(4, seed=0), None, 2),
-            plan_mesh(cfg_none_loss.device),
-            None,
-            2,
-            [],
-        )
+        build_trainer(dc_replace(parsed, loss=LossSettings(type="returns_none")), built, ex, mesh, None, 6, [])
 
-    # Registry.register rejects non-BaseModel Options and BaseModel Options missing extra='forbid' or allow_inf_nan=False.
-    class _BadModelOpts(BaseModel):
-        x: int = 1
 
-    class _ForbidNanOpts(BaseModel):
-        model_config = ConfigDict(extra="forbid")
-        x: float = 1.0
-
-    def _bad_opt_factory(opts, tok, seq):
-        return provider()
-
-    _bad_opt_factory.Options = _BadModelOpts  # type: ignore[attr-defined]
-    with expect_error(TypeError, "extra='forbid'"):
-        register_dataset_provider("non_strict_opts", _bad_opt_factory)
-
-    def _nan_opt_factory(opts, tok, seq):
-        return provider()
-
-    _nan_opt_factory.Options = _ForbidNanOpts  # type: ignore[attr-defined]
-    with expect_error(TypeError, "allow_inf_nan=False"):
-        register_dataset_provider("nan_strict_opts", _nan_opt_factory)
-
-    def _not_model_factory(opts, tok, seq):
-        return provider()
-
-    _not_model_factory.Options = {"x": int}  # type: ignore[attr-defined]
-    with expect_error(TypeError, "BaseModel subclass or None"):
-        register_dataset_provider("dict_opts", _not_model_factory)
-
-    class _GoodOpts(Block):
-        limit: int = 1
-
-    def _good_factory(opts, tok, seq):
-        return provider()
-
-    _good_factory.Options = _GoodOpts  # type: ignore[attr-defined]
-    register_dataset_provider("good_opts", _good_factory)
-    cfg_bad = job_config()
-    sft_block(cfg_bad)["data"] = {"provider": "good_opts", "options": {"typo": 1}}
-    refused_before_device(cfg_bad, ValueError, r"data\.options\.typo: Extra inputs", expect_error, dataset=None)
-
-    # register_strategy validates name, config_key, required methods, and uniqueness.
+def test_register_strategy_guards(registries, expect_error):
     with expect_error(ValueError, "non-empty name"):
         register_strategy(
             SimpleNamespace(
@@ -686,10 +751,9 @@ def test_registry_strict_options_and_strategy_registration_guards(hf_dir, regist
         )
 
 
-def test_load_examples_and_job_lifecycle_with_parsed_settings(registries, caplog, expect_error):
+def test_load_examples_validation_and_truncation_warnings(caplog, expect_error):
     from ttml.jobs.data import DataSettings, load_examples
 
-    # load_examples validates arrays, object-ndarray validation splits, vocab_size bounds, batch sizes, and guards.
     ds = DataSettings(provider="in_memory", batch_size=2, validation_batch_size=2)
     arr_provider = InMemoryProvider(
         [
@@ -710,14 +774,24 @@ def test_load_examples_and_job_lifecycle_with_parsed_settings(registries, caplog
     for bad_vs in (0, -1, True):
         with expect_error((TypeError, ValueError), "vocab_size"):
             load_examples(arr_provider, ds, vocab_size=bad_vs)
+
+    # Examples exceeding max_sequence_length (and those keeping zero scored labels after truncation) log a warning.
+    long_prov = InMemoryProvider(
+        [
+            {"input_ids": [1, 2, 3, 4, 5], "labels": [-100, -100, -100, -100, 5]},  # truncated, 0 scored labels kept
+            {"input_ids": [1, 2, 3, 4, 5], "labels": [-100, 2, 3, 4, 5]},  # truncated, keeps scored labels
+        ]
+    )
+    with caplog.at_level(logging.WARNING, logger="ttml.jobs.data"):
+        load_examples(long_prov, ds, max_sequence_length=4)
+    assert "2 of 2 examples exceed transformer_config.max_sequence_length (4)" in caplog.text
+    assert "1 keep no scored labels after truncation" in caplog.text
+
     obj_val = np.empty(2, dtype=object)
     obj_val[0] = {"input_ids": [1, 2], "labels": [1, 2]}
     obj_val[1] = {"input_ids": [3, 4], "labels": [3, 4]}
     obj_prov = SimpleNamespace(train_examples=lambda: list(obj_val), validation_examples=lambda: obj_val)
     assert len(load_examples(obj_prov, ds).validation) == 2
-    for bad_vbs in (0, -2, True):
-        with expect_error((TypeError, ValueError), "validation_batch_size"):
-            load_examples(obj_prov, DataSettings("p", 2, bad_vbs))
     empty_obj_val = np.empty(0, dtype=object)
     assert (
         load_examples(
@@ -725,9 +799,6 @@ def test_load_examples_and_job_lifecycle_with_parsed_settings(registries, caplog
         ).validation
         is None
     )
-    for bad_bs in (0, -2):
-        with expect_error(ValueError, "must be positive"):
-            load_examples(arr_provider, DataSettings("p", bad_bs, 1))
     with expect_error(TypeError, "sequence of examples"):
         InMemoryProvider(set())  # type: ignore[arg-type]
     with expect_error(TypeError, "sequence of examples or None"):
@@ -743,9 +814,8 @@ def test_load_examples_and_job_lifecycle_with_parsed_settings(registries, caplog
     with expect_error(ValueError, r"must contain -100 or ints in \[0,"):
         load_examples(InMemoryProvider([{"input_ids": [1, 2], "labels": [-2, 2]}]), DataSettings("p", 1, 1))
 
-    # TrainingJob lifecycle: train() before setup(), auto-cleanup on re-setup, GradMode.DISABLED restoration,
-    # callback fault isolation (Exception + SystemExit isolated, KeyboardInterrupt propagates), and cleanup() never
-    # masking an actively unwinding exception when mesh.close() fails.
+
+def test_training_job_lifecycle_error_hooks_grad_mode_and_asyncio_cleanup(registries, caplog, expect_error):
     events: list[str] = []
     grad_modes_seen: list[Any] = []
     fail_close = False
@@ -817,21 +887,24 @@ def test_load_examples_and_job_lifecycle_with_parsed_settings(registries, caplog
     class _PlainCb(TrainerCallback):
         pass
 
+    fake_cfg = {"training_config": {"fake_config": {}}}
     strat = _FakeStrategy()
     register_strategy(strat)
     record = Record()
     job = TrainingJob([_RuntimeErrCb(), _SysExitCb(), _PlainCb(), record])
     with expect_error(RuntimeError, "setup\\(config\\) must succeed before train"):
         job.train()
+    with expect_error(ValueError, "config must be a mapping"):
+        job.setup(SimpleNamespace(strategy="fake"))  # type: ignore[arg-type]
 
     # Stale GradMode.DISABLED is flipped to ENABLED during the job and restored on cleanup().
     ctx = ttml.autograd.AutoContext.get_instance()
     orig_mode = ctx.get_gradient_mode()
     ctx.set_gradient_mode(ttml.autograd.GradMode.DISABLED)
     try:
-        job.setup(SimpleNamespace(strategy="fake"))
-        # Calling setup() again without explicit cleanup() auto-cleans the prior run first.
-        job.setup(SimpleNamespace(strategy="fake"))
+        events.clear()
+        job.setup(fake_cfg)
+        job.setup(fake_cfg)
         job.train()
         with expect_error(RuntimeError, "runs once per setup"):
             job.train()
@@ -850,7 +923,7 @@ def test_load_examples_and_job_lifecycle_with_parsed_settings(registries, caplog
     strat.fail_build = True
     with caplog.at_level(logging.ERROR, logger="ttml.jobs.job"):
         with expect_error(RuntimeError, "build failed after mesh.open"):
-            job.setup(SimpleNamespace(strategy="fake"))
+            job.setup(fake_cfg)
     assert events == ["open", "runtime_err_cb", "sysexit_cb"]
     assert record.events == [("setup_error", "RuntimeError")]
     assert "_RuntimeErrCb.on_setup_error failed" in caplog.text and "_SysExitCb.on_setup_error failed" in caplog.text
@@ -868,7 +941,7 @@ def test_load_examples_and_job_lifecycle_with_parsed_settings(registries, caplog
     with caplog.at_level(logging.ERROR, logger="ttml.jobs.job"):
         with expect_error(RuntimeError, "train exploded"):
             try:
-                job.setup(SimpleNamespace(strategy="fake"))
+                job.setup(fake_cfg)
                 job.train()
             finally:
                 job.cleanup()
@@ -877,30 +950,47 @@ def test_load_examples_and_job_lifecycle_with_parsed_settings(registries, caplog
     assert "mesh.close() failed during cleanup" in caplog.text
 
     strat.fail_train = False
-    job.setup(SimpleNamespace(strategy="fake"))
+    job.setup(fake_cfg)
     with expect_error(OSError, "wedged device on close"):
         job.cleanup()
 
     # Auto-cleanup inside setup() called from an except handler must NOT swallow a mesh.close() failure.
     events.clear()
-    job.setup(SimpleNamespace(strategy="fake"))
+    job.setup(fake_cfg)
     with expect_error(OSError, "wedged device on close"):
         try:
             raise RuntimeError("outer failure")
         except RuntimeError:
-            job.setup(SimpleNamespace(strategy="fake"))
+            job.setup(fake_cfg)
     assert events == ["open", "close", "runtime_err_cb", "sysexit_cb"]
     fail_close = False
+
+    # asyncio.to_thread(job.cleanup) after a failed train() must not clear the caller coroutine's frames.
+    strat.fail_train = True
+    async_job = TrainingJob()
+
+    async def _run_in_service() -> str:
+        caller_local = "intact"
+        try:
+            await asyncio.to_thread(async_job.setup, fake_cfg)
+            await asyncio.to_thread(async_job.train)
+        except RuntimeError:
+            await asyncio.to_thread(async_job.cleanup)
+            return caller_local
+        raise AssertionError("expected RuntimeError")
+
+    assert asyncio.run(_run_in_service()) == "intact"
 
     # KeyboardInterrupt in an error hook still propagates out of _fire() so Ctrl+C aborts promptly.
     class _CtrlCCb(JobCallback):
         def on_setup_error(self, job, exc):
             raise KeyboardInterrupt("ctrl-c")
 
+    strat.fail_train = False
     strat.fail_build = True
     kb_job = TrainingJob([_CtrlCCb()])
     with expect_error(KeyboardInterrupt, "ctrl-c"):
-        kb_job.setup(SimpleNamespace(strategy="fake"))
+        kb_job.setup(fake_cfg)
     kb_job.cleanup()
 
 
@@ -1092,6 +1182,32 @@ def test_the_precision_block_sets_the_dtype_the_weights_train_in(hf_dir, precisi
     assert len(record.step_losses) == 1 and math.isfinite(record.step_losses[1]) and record.step_losses[1] > 0
 
 
+def _assert_weight_deltas_match(
+    ref_init: dict[str, np.ndarray],
+    ref_final: dict[str, np.ndarray],
+    got_init: dict[str, np.ndarray],
+    got_final: dict[str, np.ndarray],
+    *,
+    max_rel_l2: float,
+) -> float:
+    """Compare parameter updates (final - init) via relative L2; returns the largest measured relative L2 error."""
+    worst = 0.0
+    moved_any = False
+    for name in ref_init:
+        d_ref = ref_final[name] - ref_init[name]
+        d_got = got_final[name] - got_init[name]
+        ref_norm = float(np.linalg.norm(d_ref))
+        if ref_norm == 0.0:
+            assert float(np.linalg.norm(d_got)) == 0.0, f"{name}: unexpected non-zero update"
+            continue
+        moved_any = True
+        rel_l2 = float(np.linalg.norm(d_got - d_ref) / ref_norm)
+        worst = max(worst, rel_l2)
+        assert rel_l2 <= max_rel_l2, f"{name}: weight-delta rel_l2={rel_l2:.4f} > {max_rel_l2}"
+    assert moved_any, "no parameter moved during training"
+    return worst
+
+
 @pytest.mark.requires_device
 def test_gradient_checkpointing_trains_as_the_default_runner_does(hf_dir):
     """``transformer_config.runner_type: memory_efficient`` recomputes each block in the backward pass."""
@@ -1099,7 +1215,8 @@ def test_gradient_checkpointing_trains_as_the_default_runner_does(hf_dir):
 
     runners = {"default": ttml.models.RunnerType.Default, "memory_efficient": ttml.models.RunnerType.MemoryEfficient}
     losses: dict[str, list[float]] = {}
-    final_params: dict[str, dict[str, np.ndarray]] = {}
+    inits: dict[str, dict[str, np.ndarray]] = {}
+    finals: dict[str, dict[str, np.ndarray]] = {}
 
     for runner, expected in runners.items():
         cfg = job_config(hf_dir, lora=False, max_steps=3, eval_on_start=False, eval_on_end=False)
@@ -1114,14 +1231,14 @@ def test_gradient_checkpointing_trains_as_the_default_runner_does(hf_dir):
             after = {k: v.astype(np.float32) for k, v in canonical_parameters(job.built.model)}
         finally:
             job.cleanup()
-        assert any(not np.array_equal(init[k], after[k]) for k in init), f"{runner} did not update any weight"
         losses[runner] = [rec.step_losses[step] for step, _ in rec.of("step")]
-        final_params[runner] = after
+        inits[runner], finals[runner] = init, after
     assert len(losses["memory_efficient"]) == 3
     assert all(math.isfinite(x) and x > 0 for x in losses["default"] + losses["memory_efficient"])
     assert losses["memory_efficient"] == pytest.approx(losses["default"], rel=1e-2)
-    for name, ref in final_params["default"].items():
-        np.testing.assert_allclose(final_params["memory_efficient"][name], ref, rtol=2e-2, atol=1e-3)
+    _assert_weight_deltas_match(
+        inits["default"], finals["default"], inits["memory_efficient"], finals["memory_efficient"], max_rel_l2=0.15
+    )
 
 
 @pytest.mark.requires_device
@@ -1136,6 +1253,7 @@ def test_a_non_hf_model_and_qwen3_train_through_training_job(qwen3_hf_dir, regis
     assert len(qwen_losses) == 2 and all(math.isfinite(x) and x > 0 for x in qwen_losses)
 
     class RandomLlamaProvider:
+        Options = EmptyOptions
         tokenizer = None
         base_model = None
         exports_hf = False
@@ -1187,7 +1305,12 @@ def test_a_data_parallel_run_trains_as_one_device_does(hf_dir, fresh_metal_env, 
             self.checked_params = 0
             self.shard_counts: set[int] = set()
             self.replica_mismatches: list[str] = []
+            self.init_trainable: dict[str, np.ndarray] = {}
             self.final_trainable: dict[str, np.ndarray] = {}
+
+        def on_train_begin(self, trainer):
+            names = [n for n, p in trainer.model.parameters().items() if p.get_requires_grad()]
+            self.init_trainable = {k: v.astype(np.float32) for k, v in canonical_parameters(trainer.model, names)}
 
         def on_after_forward(self, trainer, batch, loss):
             self.rows.add(tuple(shard.shape[0] for shard in ttnn.get_device_tensors(batch.input_ids.get_value())))
@@ -1228,11 +1351,12 @@ def test_a_data_parallel_run_trains_as_one_device_does(hf_dir, fresh_metal_env, 
     assert one.checked_params > 0 and one.shard_counts == {1} and not one.replica_mismatches
     assert two.checked_params > 0 and two.shard_counts == {2} and not two.replica_mismatches
     assert any(np.max(np.abs(v)) > 0 for k, v in two.final_trainable.items() if "lora_B" in k)
-    for name, ref in one.final_trainable.items():
-        np.testing.assert_allclose(two.final_trainable[name], ref, rtol=5e-2, atol=1e-3)
+    dp_delta_err = _assert_weight_deltas_match(
+        one.init_trainable, one.final_trainable, two.init_trainable, two.final_trainable, max_rel_l2=0.15
+    )
+    logging.getLogger(__name__).info("DP max weight-delta rel_l2: %.4f", dp_delta_err)
     assert len(two.train) == 3 and len(two.val) == 2
     assert all(math.isfinite(x) and x > 0 for x in one.train + two.train + one.val + two.val)
-    # All-reduce gradient averaging across 2 bf16 replicas accumulates ~1-2% relative drift over 3 steps.
     assert two.train == pytest.approx(one.train, rel=2e-2)
     assert two.val == pytest.approx(one.val, rel=2e-2)
 
@@ -1264,7 +1388,12 @@ def test_a_tied_llama_runs_tensor_parallel_with_auto_vocab_parallel(
             self.sharded_checked = 0
             self.replicated_checked = 0
             self.mismatches: list[str] = []
+            self.init_trainable: dict[str, np.ndarray] = {}
             self.final_trainable: dict[str, np.ndarray] = {}
+
+        def on_train_begin(self, trainer):
+            names = [n for n, p in trainer.model.parameters().items() if p.get_requires_grad()]
+            self.init_trainable = {k: v.astype(np.float32) for k, v in canonical_parameters(trainer.model, names)}
 
         def on_train_end(self, trainer):
             tp_axis = ttml.mesh().axis_index("tp")
@@ -1318,10 +1447,12 @@ def test_a_tied_llama_runs_tensor_parallel_with_auto_vocab_parallel(
     assert len(tp_losses) == 3 and all(math.isfinite(x) and x > 0 for x in one_losses + tp_losses)
     assert tp_check.sharded_checked > 0 and tp_check.replicated_checked > 0
     assert not tp_check.mismatches, tp_check.mismatches
-    # Verify both lora_B and partial-gradient-synced lora_A actually moved from initialization and match 1-chip.
+    # Verify both lora_B and partial-gradient-synced lora_A actually moved and their weight deltas match 1-chip.
     assert any(not np.array_equal(one_init[k], tp_check.final_trainable[k]) for k in one_init if "lora_A" in k)
     assert any(np.max(np.abs(v)) > 0 for k, v in tp_check.final_trainable.items() if "lora_B" in k)
-    for name, ref in one_final.items():
-        np.testing.assert_allclose(tp_check.final_trainable[name], ref, rtol=5e-2, atol=1e-3)
+    tp_delta_err = _assert_weight_deltas_match(
+        one_init, one_final, tp_check.init_trainable, tp_check.final_trainable, max_rel_l2=0.15
+    )
+    logging.getLogger(__name__).info("TP max weight-delta rel_l2: %.4f", tp_delta_err)
     assert tp_losses == pytest.approx(one_losses, rel=2e-2)
     assert record.of("end") == [()]

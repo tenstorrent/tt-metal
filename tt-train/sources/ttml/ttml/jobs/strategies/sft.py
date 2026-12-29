@@ -170,9 +170,7 @@ def read_sft(yaml_config: Mapping[str, Any]) -> SFTSettings:
     if block.model.provider == "hf" and tc.model_source is None:
         raise ValueError("training_config.model_source must name the model: a HuggingFace directory or hub id")
 
-    validation_batch_size = (
-        tc.validation_batch_size if tc.validation_batch_size is not None else max(tc.batch_size // 2, 1)
-    )
+    validation_batch_size = tc.validation_batch_size if tc.validation_batch_size is not None else tc.batch_size
     transformer = read_transformer(yaml_config)
 
     lora_cfg: Optional[LoraConfig] = None
@@ -223,25 +221,19 @@ class LossContext:
 
 
 _LOSSES: Registry = Registry("loss", "loss.type")
+_TRAINER_DEFAULT_LOSS = object()
 
 
-def register_loss(name: str, factory: Callable[[dict, LossContext], Callable]) -> None:
-    """Make ``loss: {type: <name>, options: {...}}`` train with ``factory(options, context)``, a callable
-    ``(logits, batch) -> loss``: ``SFTTrainer``'s ``compute_loss_func``. The loss is a scalar ``ttml.autograd.Tensor``,
-    and applying ``batch.loss_mask`` is up to it. The factory runs once the model is on the device; the name is looked
-    up before a device opens."""
+def register_loss(name: str, factory: Callable[[Any, LossContext], Callable]) -> None:
+    """Provisional (see #71311): make ``loss: {type: <name>, options: {...}}`` train with
+    ``factory(options, context)``, where *options* is the parsed ``factory.Options`` block and the return value is
+    ``SFTTrainer``'s ``compute_loss_func`` ``(logits, batch) -> loss``."""
     _LOSSES.register(name, factory)
 
 
-def _builtin_cross_entropy(options: dict, context: LossContext) -> Callable:
-    """Built-in masked cross-entropy matching ``SFTTrainer``'s default loss (TP placement-aware)."""
-    import ttml
-
-    def loss(logits, batch):
-        per_token = ttml.parallel.cross_entropy_loss(logits, batch.labels, ttml.ops.ReduceType.NONE)
-        return ttml.ops.unary.mean(ttml.ops.binary.mul(per_token, batch.loss_mask))
-
-    return loss
+def _builtin_cross_entropy(options: EmptyOptions, context: LossContext) -> Any:
+    """Select ``SFTTrainer``'s own default masked cross-entropy loss (no duplicate implementation)."""
+    return _TRAINER_DEFAULT_LOSS
 
 
 _builtin_cross_entropy.Options = EmptyOptions  # type: ignore[attr-defined]
@@ -318,9 +310,12 @@ def build_trainer(
         )
     loss = None
     if config.loss is not None:
+        parsed_loss_options = _LOSSES.validate_options(config.loss.type, config.loss.options, f"{BLOCK}.loss.options")
         context = LossContext(model=built.model, tokenizer=tokenizer, config=config)
-        loss = _LOSSES.get(config.loss.type)(dict(config.loss.options), context)
-        if not callable(loss):
+        loss = _LOSSES.get(config.loss.type)(parsed_loss_options, context)
+        if loss is _TRAINER_DEFAULT_LOSS:
+            loss = None
+        elif not callable(loss):
             raise TypeError(f"loss factory {config.loss.type!r} must return a callable, got {type(loss).__name__}")
     return SFTTrainer(
         built.model,
@@ -377,11 +372,16 @@ class SFTStrategy:
         )
         # Re-check after building the dataset provider in case it mutated tokenizer.pad_token_id.
         _pad_token_id(tokenizer, vocab_size=vocab_size)
-        examples = load_examples(data_provider, config.data, vocab_size=vocab_size)
+        examples = load_examples(
+            data_provider,
+            config.data,
+            vocab_size=vocab_size,
+            max_sequence_length=config.model.max_sequence_length,
+        )
         if examples.validation is not None and len(examples.validation) > 0:
             mesh.check_batch(
                 config.data.validation_batch_size,
-                "training_config.validation_batch_size (by default half of training_config.batch_size)",
+                "training_config.validation_batch_size (defaults to training_config.batch_size)",
             )
         elif config.run.eval_interval:
             logger.warning(
