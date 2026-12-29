@@ -516,10 +516,12 @@ protected:
         const size_t n = chips_.size();
         ASSERT_GE(n, 2u);
         std::vector<std::array<tt::tt_metal::CoreCoord, 2>> dst_cores;
+        dst_cores.reserve(n);
         for (const auto& chip : chips_) {
             dst_cores.push_back({chip.core, devices_map_.at(chip.chip)->worker_core_from_logical_core({1, 0})});
         }
         std::vector<DeviceSource> drams;
+        drams.reserve(n);
         for (const auto& chip : chips_) {
             drams.push_back(dram_source(chip));
         }
@@ -1015,6 +1017,7 @@ TEST_F(HostRdmaFabric2DFixture, RunCountsOnceWhenLanded) {
             const auto data = pattern(region / sizeof(uint32_t), 100 + round);
             write_l1(src, l1_base_ + kSrcOffset, data);
             std::vector<WriteRequest> run;
+            run.reserve(run_writes);
             for (uint32_t i = 0; i < run_writes; ++i) {
                 run.push_back(WriteRequest{
                     .src = {src.core, l1_base_ + kSrcOffset + i * big},
@@ -1299,6 +1302,7 @@ TEST_F(HostRdmaSmallPackets2DFixture, EveryBusyLinkIsServed) {
     for (const auto& chip : chips_) {
         const auto near = neighbours_of(chip);
         std::vector<FabricNodeId> nodes;
+        nodes.reserve(near.size());
         for (const Chip* c : near) {
             nodes.push_back(c->node);
         }
