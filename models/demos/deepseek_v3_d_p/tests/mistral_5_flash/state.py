@@ -3,18 +3,18 @@
 
 """Physical Flash state fixtures shared by host tables, device readback and layer replay."""
 
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import ttnn
 from models.demos.common.prefill.runners.migration import serialize_prebuilt_kv_chunk_table
+from models.demos.deepseek_v3_d_p.tests.prefill_cases import gathered_stage, token_slab
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash import migration
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.kv_layout import KvLayout
 
 
 def stages():
-    from models.demos.deepseek_v3_d_p.tests.prefill_cases import gathered_stage
-
     return [
         [gathered_stage((4, 4), r, r * n, n, base * 0x10000000 + r * 0x08000000) for r in (0, 1)]
         for base, n in zip((1, 4, 5, 6), (6, 6, 20, 20), strict=True)
@@ -23,24 +23,11 @@ def stages():
 
 def build_table(cfg, layouts, *, users, depth=1048576):
     """Supply the same tensor metadata to the production builder without allocating a Galaxy."""
-    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.kv_layout import KV_PITCH
-
-    def cache(i, width, dtype):
-        return SimpleNamespace(
-            shape=(1, 1, 32, width),
-            dtype=dtype,
-            layout=ttnn.ROW_MAJOR_LAYOUT if not i else ttnn.TILE_LAYOUT,
-            device=lambda: None,
-            buffer_aligned_page_size=lambda: KV_PITCH,
-            buffer_address=lambda: layouts[i][0]["base_addr"],
-            tensor_topology=lambda: SimpleNamespace(
-                distribution_shape=lambda: (4, 4), placements=lambda: [ttnn.PlacementShard(2)] * 2
-            ),
-        )
-
+    slab = partial(token_slab, (4, 4), tp_deduped=True)
+    main = slab(layouts[0][0]["base_addr"], 656, dtype=ttnn.fp8_e4m3, layout=ttnn.ROW_MAJOR_LAYOUT)
     state = SimpleNamespace(
-        kvpe=SimpleNamespace(storage=cache(0, 656, ttnn.fp8_e4m3)),
-        index=cache(1, 128, ttnn.bfloat8_b),
+        kvpe=SimpleNamespace(storage=main),
+        index=slab(layouts[1][0]["base_addr"], 128),
         kda_states=SimpleNamespace(recurrent=None, convolution=None),
     )
     with patch.object(ttnn, "distributed_context_get_rank", return_value=0):
@@ -88,15 +75,19 @@ def host_table(tmp_path, cfg, *, users, depth, width):
     table = build_table(cfg, metadata, users=users, depth=depth)
     entries = table.total_entries()
     path = serialize_prebuilt_kv_chunk_table(table=table, path=str(tmp_path / "table.pb"))
-    del table
-    table = ttnn.experimental.disaggregation.import_from_protobuf_file(path)
     slabs = []
     for cid, pair in enumerate(metadata):
         stride = lay.rows // 32 if cid < 2 else (6 if cid == 2 else 33)
         stages_by_layer = [(range(rank * 26, (rank + 1) * 26), slab) for rank, slab in enumerate(pair)]
         slabs.append((lay.tokens(cid), lay.extent(cid), stride, list(address_pattern(lay, cid)), stages_by_layer))
     return SimpleNamespace(
-        table=table, num_layers=52, token_layers=lay.dsa, state_layers=lay.gdp, slabs=slabs, entries=entries
+        path=path,
+        unknown_kind=None,
+        num_layers=52,
+        token_layers=lay.dsa,
+        state_layers=lay.gdp,
+        slabs=slabs,
+        entries=entries,
     )
 
 
@@ -122,19 +113,14 @@ def stage_table(mesh, stage, state, cfg, path=None):
 
 def stage_reader(mesh, stage, state, cfg):
     """Decode local live pages through the actual producer UMD path."""
-    from models.demos.common.prefill.runners.migration import local_device_map
-    from models.demos.common.prefill.runners.prefill_producer import read_chunks
+    from models.demos.common.prefill.tests.producer_inputs import local_pages
     from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.validation import decode_layer
 
-    table = stage_table(mesh, stage, state, cfg)
-    ids = local_device_map(mesh)
+    pages = local_pages(mesh, stage_table(mesh, stage, state, cfg))
 
     def read(layer, slot, length, *, start=0):
         ttnn.synchronize_device(mesh)
 
-        def pages(cid, positions):
-            return read_chunks(table, ids, cid, layer, slot, positions)
-
-        return decode_layer(layer, length - start, stage.layout.geo, pages, start=start)
+        return decode_layer(layer, length - start, stage.layout.geo, partial(pages, layer, slot), start=start)
 
     return read

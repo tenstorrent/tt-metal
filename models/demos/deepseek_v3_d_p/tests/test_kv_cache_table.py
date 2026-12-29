@@ -433,7 +433,19 @@ def test_hybrid_kv_cache_table(mesh_device, device_params, sp_axis, chunk, model
     monkeypatch.setenv("PREFILL_MIGRATION_EXPORT_TO_FILE", "0")
     monkeypatch.setenv("PREFILL_MIGRATION_TABLE_PATH", str(table_path))
     monkeypatch.setenv("PREFILL_MIGRATION_DEVICE_MAP_PATH", str(tmp_path / "device_map.json"))
-    table = fixture.publish(table_path)
+    from models.demos.common.prefill.tests.producer_inputs import local_pages
+
+    fixture.publish(table_path)
+    table = ttnn.experimental.disaggregation.import_from_protobuf_file(str(table_path))
+    read = local_pages(mesh_device, table)
+
+    def checked_pages(layer, slot, config_id, positions):
+        # Compare the producer's batched UMD reads against the independent direct device reader.
+        pages = read(layer, slot, config_id, positions)
+        for position, page in zip(positions, pages, strict=True):
+            direct = table.read_device_chunk(layer, position, slot, config_id)
+            assert page == direct, (layer, slot, config_id, position)
+            yield page
 
     kinds = [adapter.cache_kind(config_id) for config_id in range(table.num_configs())]
     token_kinds = list(token_caches)
@@ -457,8 +469,8 @@ def test_hybrid_kv_cache_table(mesh_device, device_params, sp_axis, chunk, model
                 expected = unrotate_cache_layer(
                     shard_major[slot * len(layers) + slab], natural_positions, _TABLE_SEQ_LEN
                 ).to(torch.bfloat16)
-                for position in range(0, _TABLE_SEQ_LEN, NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK):
-                    raw = table.read_device_chunk(layer=layer, position=position, slot=slot, config_id=config_id)
+                positions = range(0, _TABLE_SEQ_LEN, NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK)
+                for position, raw in zip(positions, checked_pages(layer, slot, config_id, positions), strict=True):
                     assert_equal(
                         _decode_kv_chunk(raw, head_dim).to(torch.bfloat16),
                         expected[position : position + NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK],
@@ -475,11 +487,12 @@ def test_hybrid_kv_cache_table(mesh_device, device_params, sp_axis, chunk, model
             set(adapter.cache_layer_rows(config_id, table.config(0).num_layers)).intersection(fixture.layers)
         ) == list(kda.layer_ids), kind
         for (slot, layer), pattern in patterns.items():
+            positions = [
+                kda_position(geometry, kind, segment) for segment in range(kda_segments_per_layer(geometry, kind))
+            ]
             segments = {
-                segment: segment_to_torch(
-                    table.read_device_chunk(layer, kda_position(geometry, kind, segment), slot, config_id), geometry
-                )
-                for segment in range(kda_segments_per_layer(geometry, kind))
+                i: segment_to_torch(raw, geometry)
+                for i, raw in enumerate(checked_pages(layer, slot, config_id, positions))
             }
             accuracy.assert_equal(
                 pattern[part], assemble(segments, geometry), name=f"{kind} slot{slot} L{layer}", bitwise=True

@@ -88,6 +88,27 @@ def stage_widths():
     return [(name, width) for name in TWO_STAGE_MODELS for width in get_case(name).STAGE.widths]
 
 
+def token_slab(mesh, base, width, *, tp_deduped=False, dtype=None, layout=None):
+    """Physical metadata for one SP-first KV or index page, including Blackhole DRAM alignment."""
+    from types import SimpleNamespace
+
+    import ttnn
+
+    placements = [ttnn.PlacementShard(2), ttnn.PlacementShard(2) if tp_deduped else ttnn.PlacementReplicate()]
+    slab = SimpleNamespace(
+        shape=(1, 1, 32, width),
+        dtype=dtype if dtype is not None else ttnn.bfloat8_b,
+        layout=layout if layout is not None else ttnn.TILE_LAYOUT,
+        device=lambda: None,
+        buffer_address=lambda: base,
+        tensor_topology=lambda: SimpleNamespace(distribution_shape=lambda: mesh, placements=lambda: placements),
+    )
+    if slab.layout == ttnn.ROW_MAJOR_LAYOUT:
+        row_bytes = width * {ttnn.fp8_e4m3: 1, ttnn.bfloat16: 2}[slab.dtype]
+        slab.buffer_aligned_page_size = lambda: -(-row_bytes // 64) * 64
+    return slab
+
+
 def gathered_stage(mesh, rank, first_layer, count, base_addr):
     """Simulate the stage metadata gathered by the migration driver."""
     import ttnn

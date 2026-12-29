@@ -23,6 +23,18 @@ from models.demos.deepseek_v3_d_p.tests.prefill_cases import get_case
 STAGE_LENGTHS = (1, 31, 32, 33, 127, 128, 129, 639, 640, 641, 2559, 2560, 2561, 5119, 5120, 7680)
 
 
+def local_pages(mesh, table):
+    """Use the serving reader and the actual local device identities for a published table."""
+    from models.demos.common.prefill.runners.migration import local_device_map
+
+    devices = local_device_map(mesh)
+
+    def read(layer, slot, config_id, positions):
+        return producer.read_chunks(table, devices, config_id, layer, slot, positions)
+
+    return read
+
+
 def resident_slot(monkeypatch, table, devices, trace, length, *, slot=0, rank=0, num_ranks=1):
     """Score a single resident slot, including the producer's rank-local result file."""
     monkeypatch.setattr(producer, "_read_device_map", lambda *args, **kwargs: devices)

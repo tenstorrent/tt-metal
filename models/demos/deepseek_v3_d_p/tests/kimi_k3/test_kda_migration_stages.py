@@ -14,7 +14,7 @@ import pytest
 import ttnn
 from models.demos.common.prefill.adapter import get_adapter
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config
-from models.demos.deepseek_v3_d_p.tests.prefill_cases import gathered_stage
+from models.demos.deepseek_v3_d_p.tests.prefill_cases import gathered_stage, token_slab
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.layer_schedule import KimiK3LayerSchedule
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.runtime import TtKimiK3Runtime
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.kimi_k3 import KimiK3Adapter
@@ -235,22 +235,13 @@ def test_index_cache_must_match_the_config(expect_error):
 
 # ---- adapter answers vs the table the runtime publishes ------------------------------------------------
 _MESH = (8, 4)
-# Physical kvpe rows: K3's bf8 TILE (512 + 64 wide), K3.1's scaled FP8 (656 B row on a 704 B page).
-_KVPE_STORAGE = {
-    "kimi_k3": dict(shape=(1, 1, 32, 576), dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT),
-    "kimi_k3_1": dict(
-        shape=(1, 1, 32, 656), dtype=ttnn.fp8_e4m3, layout=ttnn.ROW_MAJOR_LAYOUT, buffer_aligned_page_size=lambda: 704
-    ),
-}
 
 
 def published_table_path(model, tmp_path, monkeypatch, users=1, num_layers=24) -> str:
     """The table `build_kv_chunk_table` publishes for a single-galaxy rank, host-only (the real
     populate walks over gathered stage layouts)."""
-    from models.demos.deepseek_v3_d_p.tt.runners import kv_chunk_table
     from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import PREFILL_CHUNK_TOKENS
 
-    monkeypatch.setattr(kv_chunk_table, "is_tp_deduped_kv_cache", lambda *_: False)
     monkeypatch.setattr(ttnn, "distributed_context_get_rank", lambda: 0)
     runtime = _runtime(0, num_layers, num_users=users, model=model)
     runtime.mesh_device = None
@@ -261,10 +252,13 @@ def published_table_path(model, tmp_path, monkeypatch, users=1, num_layers=24) -
     layouts = [
         [gathered_stage(_MESH, 0, s.first_layer, s.count, s.base_addr)] for s in runtime.kv_migration_stages(caches)
     ]
-    # Then the physical row of each token cache (the chunk sizing reads only the last dim and the encoding).
-    caches.kvpe.storage.__dict__.update(_KVPE_STORAGE[model])
-    if caches.index is not None:
-        caches.index.__dict__.update(shape=(1, 1, 32, 128), dtype=ttnn.bfloat8_b)
+    # K3 uses tiled KV. K3.1 also publishes an index and stores scaled FP8 rows on 704-byte pages.
+    base = caches.kvpe.storage.buffer_address()
+    if caches.index is None:
+        caches.kvpe.storage = token_slab(_MESH, base, 576)
+    else:
+        caches.kvpe.storage = token_slab(_MESH, base, 656, dtype=ttnn.fp8_e4m3, layout=ttnn.ROW_MAJOR_LAYOUT)
+        caches.index = token_slab(_MESH, caches.index.buffer_address(), 128)
     caches.kda_states = None  # the KDA configs are described by the gathered layouts alone
     return runtime.build_kv_chunk_table(caches, str(tmp_path / f"{model}.pb"), stage_layouts=layouts)
 

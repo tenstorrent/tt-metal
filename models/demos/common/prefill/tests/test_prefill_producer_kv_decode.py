@@ -66,12 +66,52 @@ def _bfp8_page(values):
     return torch.cat((torch.full((4, 64), 133, dtype=torch.uint8), mantissas), dim=1).numpy().tobytes()
 
 
+@pytest.mark.parametrize("model", ["kimi_k3_1", "mistral_5_flash"])
+@pytest.mark.parametrize("length", [1, 16, 31, 32, 33, 127, 128, 129, 159, 160, 161, 639, 640, 641, 1360, 2559, 2560])
+def test_migration_live_rows(model, length, monkeypatch):
+    """Stale main and index rows after a live prefix must affect neither decoder."""
+    from models.demos.deepseek_v3_d_p.tests.prefill_cases import get_case
+
+    case = get_case(model)
+    start, page_rows = 19 * 2560, 32
+    positions = range(start, start + length, page_rows)
+    pitch = case.KV_RECORD_BYTES // page_rows
+    main = torch.zeros(len(positions), page_rows, pitch, dtype=torch.uint8)
+    index = torch.zeros(len(positions), page_rows, 128)
+    page, last = divmod(length - 1, page_rows)
+    main[page, last, 0] = 0x38  # E4M3 1.0
+    main[page, last, 512:516] = torch.ones(1).view(torch.uint8)
+    index[page, last, 0] = 1
+
+    table = _Table(layers=4, heads=1)
+    table.sizes[0] = case.KV_RECORD_BYTES
+    monkeypatch.setattr(producer.ttnn.experimental.disaggregation, "read_dram_umd_batch", table.read_batch)
+
+    def decode():
+        for position, kv, keys in zip(positions, main, index, strict=True):
+            table.pages[3, 0, position] = kv.numpy().tobytes()
+            table.pages[3, 1, position] = _bfp8_page(keys)
+        table.reads.clear()
+        tensors = case.migration_window(table, {(0, 0): 0}, start, length)
+        assert sorted(table.reads) == sorted(table.pages)
+        return tensors
+
+    result = decode()
+    assert {t.shape[0] for t in result} == {length}
+    assert result[0][-1, 0] == result[1][-1, 0] == 1
+    if last + 1 < page_rows:
+        main[page, last + 1, 0] = 0x7F  # E4M3 NaN
+        index[page, last + 1, 0] = 1
+        torch.testing.assert_close(decode(), result, atol=0, rtol=0)
+
+
 class _Table:
     def __init__(self, layers, heads):
         self.names = [f"{kind}_h{head}" for kind in ("k", "v") for head in range(heads)]
         self.geometry = SimpleNamespace(
             num_layers=layers, num_slots=2, chunk_n_tokens=32, chunk_size_bytes=4352, max_sequence_length=64
         )
+        self.sizes = [self.geometry.chunk_size_bytes] * len(self.names)
         self.foreign = set()
         self.pages = {}
         self.reads = []
@@ -88,14 +128,16 @@ class _Table:
     def lookup(self, layer, position, slot, config_id):
         assert slot == 1
         group = 99 if (layer, config_id) in self.foreign else config_id % (len(self.names) // 2)
-        return SimpleNamespace(device_group_index=group, noc_addr=(layer, config_id, position), size_bytes=4352)
+        return SimpleNamespace(
+            device_group_index=group, noc_addr=(layer, config_id, position), size_bytes=self.sizes[config_id]
+        )
 
     def get_device_group(self, index):
         return SimpleNamespace(fabric_node_ids=[SimpleNamespace(mesh_id=0, chip_id=index)])
 
     def read(self, unique_id, address, size):
         self.reads.append(address)
-        assert size == 4352
+        assert size == self.sizes[address[1]] == len(self.pages[address])
         return self.pages[address]
 
     def read_batch(self, unique_ids, addresses, sizes):

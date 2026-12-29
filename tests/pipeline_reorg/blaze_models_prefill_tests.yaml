@@ -140,6 +140,7 @@
         "$C/test_prefill_chunk.py::test_packed_pipeline" \
         "$C/test_prefill_runner_forwards.py::test_worker_output" \
         "$C/test_prefill_runner_forwards.py::test_request_loop_returns_each_slots_served_extent" \
+        "$C/test_prefill_producer_kv_decode.py::test_migration_live_rows" \
         "$C/test_prefill_producer_kv_error_bars.py::test_a_model_off_the_mla_path_rejects_bars" \
         -q --tb=short -rs | tee /tmp/flash_contracts.out
       grep -qE "[0-9]+ passed" /tmp/flash_contracts.out && ! grep -qE "[0-9]+ (skipped|failed|errors?)" /tmp/flash_contracts.out

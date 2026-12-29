@@ -162,44 +162,6 @@ def test_flash_state_verdict(tmp_path, monkeypatch, expect_error, rank, ranks, s
         validation.validation_layers(devices, 0, 3)
 
 
-@pytest.mark.parametrize("length", [1, 16, 31, 32, 33, 127, 128, 129, 159, 160, 161, 639, 640, 641, 1360, 2559, 2560])
-def test_migration_live_rows(length):
-    """A partial record can contain a previous request. Only the live rows belong to this slot."""
-    import struct
-
-    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.kv_layout import BFP8_TILE_BYTES, KV_PITCH, RECORD
-    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.validation import decode_layer
-
-    start = 19 * 2560
-    expected = list(range(start, start + length, RECORD))
-    records = [[bytearray(size) for _ in expected] for size in (RECORD * KV_PITCH, 4 * BFP8_TILE_BYTES)]
-
-    def read(cid, positions):
-        assert list(positions) == expected
-        return [memoryview(page) for page in records[cid]]
-
-    def mark_index(token):
-        page, row = divmod(token, RECORD)
-        face, r = 2 * (row // 16), row % 16
-        buf = records[1][page]
-        buf[face * 16 + r] = 127
-        buf[64 + face * 256 + r * 16] = 64
-
-    # The last real V and index key must survive, even when they share the padded record.
-    page, row = divmod(length - 1, RECORD)
-    records[0][page][row * KV_PITCH] = 0x38
-    struct.pack_into("<f", records[0][page], row * KV_PITCH + 512, 1.0)
-    mark_index(length - 1)
-    result = decode_layer(3, length, None, read, start=start)
-    assert {t.shape[0] for t in result.values()} == {length}
-    assert result["value"][-1, 0] == result["index_key"][-1, 0] == 1
-
-    if length % RECORD:
-        records[0][-1][(length % RECORD) * KV_PITCH] = 0x7F
-        mark_index(length)
-        torch.testing.assert_close(decode_layer(3, length, None, read, start=start), result, atol=0, rtol=0)
-
-
 def test_incomplete_migration_window(expect_error):
     from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.validation import decode_layer
 
