@@ -34,6 +34,9 @@ std::unique_ptr<tt::umd::IoWindow> create_posted_window(
  *
  * A single `tt::umd::Cluster` is shared across all PCIeCoreWriters in this process to
  * avoid the file-descriptor exhaustion of building one cluster per chip.
+ *
+ * Keeps its chip at full power while it is alive, so that it can write to the core even if the
+ * process that owns the device has closed it.
  */
 class PCIeCoreWriter {
 public:
@@ -58,6 +61,9 @@ public:
 
 private:
     static std::shared_ptr<tt::umd::Cluster> get_or_create_cluster();
+
+    void acquire_power_vote();
+    void release_power_vote() noexcept;
 
     static std::mutex cluster_mutex_;
     static std::shared_ptr<tt::umd::Cluster> shared_cluster_;

@@ -4,12 +4,15 @@
 
 #include "tt_metal/distributed/pcie_core_writer.hpp"
 
+#include <exception>
 #include <optional>
 #include <stdexcept>
+#include <unordered_map>
 
 #include <tt-logger/tt-logger.hpp>
 #include <tt-umd-workload/cluster.hpp>
 #include <tt-umd/io_window/io_window.hpp>
+#include <tt-umd/tt_device/tt_device.hpp>
 #include <tt-umd/tt_device/tt_device_factory.hpp>
 #include <tt-umd/types/core_coordinates.hpp>
 #include <tt-umd/types/io_window_config.hpp>
@@ -19,6 +22,22 @@ namespace tt::tt_metal::distributed {
 
 std::mutex PCIeCoreWriter::cluster_mutex_;
 std::shared_ptr<tt::umd::Cluster> PCIeCoreWriter::shared_cluster_;
+
+namespace {
+
+// Live PCIeCoreWriters per chip, and the lock for them. Never freed, so a writer destroyed during static destruction
+// can still drop its chip's vote.
+std::mutex& power_vote_mutex() {
+    static auto* mutex = new std::mutex();
+    return *mutex;
+}
+std::unordered_map<int, uint32_t>& writers_per_chip() {
+    static auto* counts = new std::unordered_map<int, uint32_t>();
+    return *counts;
+}
+
+}  // namespace
+
 // The descriptor carries the *physical* PCIe device number (/dev/tenstorrent/N), which is
 // stable across processes regardless of TT_VISIBLE_DEVICES. UMD's Cluster, however, addresses
 // chips by *logical* id (the index into this process's device enumeration). Translate the
@@ -69,7 +88,12 @@ std::shared_ptr<tt::umd::Cluster> PCIeCoreWriter::get_or_create_cluster() {
     std::lock_guard lock(cluster_mutex_);
     if (!shared_cluster_) {
         // No target_devices: it's a no-op for SILICON, so the ctor discovers all visible PCIe chips.
-        shared_cluster_ = std::make_shared<tt::umd::Cluster>(tt::umd::ClusterOptions{});
+        tt::umd::ClusterOptions options;
+        // Discovery would otherwise claim full power on every chip for as long as this process lives, and the KMD
+        // keeps a chip powered while any handle claims it: a connector left open would hold every chip on after the
+        // owner has released them. Each writer claims its own chip instead (acquire_power_vote()).
+        options.topology_discovery_options.low_power = true;
+        shared_cluster_ = std::make_shared<tt::umd::Cluster>(options);
     }
     return shared_cluster_;
 }
@@ -79,11 +103,52 @@ PCIeCoreWriter::PCIeCoreWriter(uint32_t device_id, uint32_t virtual_core_x, uint
     cluster_(get_or_create_cluster()),
     device_id_(physical_to_local_logical_id(device_id)),
     virtual_core_x_(virtual_core_x),
-    virtual_core_y_(virtual_core_y) {}
+    virtual_core_y_(virtual_core_y) {
+    acquire_power_vote();
+}
 
-PCIeCoreWriter::~PCIeCoreWriter() = default;
+PCIeCoreWriter::~PCIeCoreWriter() { release_power_vote(); }
 PCIeCoreWriter::PCIeCoreWriter(PCIeCoreWriter&&) noexcept = default;
-PCIeCoreWriter& PCIeCoreWriter::operator=(PCIeCoreWriter&&) noexcept = default;
+
+PCIeCoreWriter& PCIeCoreWriter::operator=(PCIeCoreWriter&& other) noexcept {
+    if (this != &other) {
+        release_power_vote();
+        window_ = std::move(other.window_);
+        cluster_ = std::move(other.cluster_);
+        device_id_ = other.device_id_;
+        virtual_core_x_ = other.virtual_core_x_;
+        virtual_core_y_ = other.virtual_core_y_;
+    }
+    return *this;
+}
+
+// The writer's chip stays at full power while any writer to it is alive. The owner process claims it too while its
+// device is open, so the vote matters when the owner has closed or released its chips first.
+void PCIeCoreWriter::acquire_power_vote() {
+    const auto chip_id = static_cast<int>(device_id_);
+    std::lock_guard lock(power_vote_mutex());
+    uint32_t& writers = writers_per_chip()[chip_id];
+    if (writers == 0) {
+        cluster_->get_tt_device(chip_id)->set_power_state(tt::umd::PowerState::HIGH);
+    }
+    writers++;  // only once the vote is in, so a constructor that throws here leaves the count as it was
+}
+
+void PCIeCoreWriter::release_power_vote() noexcept {
+    if (cluster_ == nullptr) {
+        return;  // moved from
+    }
+    const auto chip_id = static_cast<int>(device_id_);
+    std::lock_guard lock(power_vote_mutex());
+    if (--writers_per_chip()[chip_id] != 0) {
+        return;
+    }
+    try {
+        cluster_->get_tt_device(chip_id)->set_power_state(tt::umd::PowerState::LOW);
+    } catch (const std::exception& e) {
+        log_warning(tt::LogMetal, "PCIeCoreWriter: releasing chip {}'s power vote failed: {}", chip_id, e.what());
+    }
+}
 
 std::function<void(void*, uint32_t, uint64_t)> PCIeCoreWriter::get_pcie_writer() const {
     auto* cluster = cluster_.get();
