@@ -675,7 +675,7 @@ FORCE_INLINE void noc_async_read_set_state(uint64_t src_noc_addr, uint8_t noc = 
  * | size                              | Size of data transfer in bytes                     | uint32_t  | 0..1MB              | True     |
  * | noc                               | Which NOC to use for the transaction               | uint8_t   | 0 to NUM_NOCS - 1   | False    |
  * | inc_num_issued (template argument)| Whether issued read counter should be increment    | uint32_t  | Any uint32_t number | False    |
- * | skip_cmdbuf_chk (template arg)    | Skip the cmd buf ready poll on the first burst     | bool      | true or false       | False    |
+ * | skip_cmdbuf_chk (template arg)    | Skip the cmd buf ready poll on the first burst (Blackhole only) | bool | true or false | False |
  *
  * Set skip_cmdbuf_chk only when read_cmd_buf is known to be ready: on the first call after
  * \a noc_async_read_set_state or \a noc_async_read_set_pcie_state (those wait for read_cmd_buf and then write
@@ -812,7 +812,10 @@ inline void noc_async_read_pcie(
 
 // clang-format off
 /**
- * Increments the number of issued reads counter. This is used to manually increment the number of issued reads counter.
+ * Adds \a num_issued_reads_inc to the issued-read count of \a noc. Call it after issuing reads with
+ * \a inc_num_issued = false (or \a skip_ptr_update = true), so that \a noc_async_read_barrier waits for them. On
+ * Wormhole and Blackhole, the watcher's end-of-kernel check compares against this count too. With Quasar NoC API v2
+ * (the default) or v3, \a noc_async_read_barrier does not use this count.
  *
  * Return value: None
  *
@@ -899,6 +902,18 @@ inline void noc_async_write(
 /**
  * Initiates an asynchronous multicast write for a single packet with size <= NOC_MAX_BURST_SIZE (i.e. maximum packet size).
  * Refer to \a noc_async_write_multicast for more details.
+ *
+ * Return value: None
+ *
+ * | Argument                               | Description                                                              | Type     | Valid Range                                | Required |
+ * |----------------------------------------|--------------------------------------------------------------------------|----------|--------------------------------------------|----------|
+ * | src_local_l1_addr                      | Source address in local L1 memory                                        | uint32_t | 0..L1 size                                 | True     |
+ * | dst_noc_addr_multicast                 | Encoding of the destinations nodes (x_start,y_start,x_end,y_end)+address | uint64_t | Results of \a get_noc_multicast_addr calls | True     |
+ * | size                                   | Size of data transfer in bytes                                           | uint32_t | 0..NOC_MAX_BURST_SIZE                      | True     |
+ * | num_dests                              | Number of destinations that the multicast source is targeting            | uint32_t | 1..(number of cores - 1)                   | True     |
+ * | linked                                 | Whether the transaction is linked                                        | bool     | true or false                              | False    |
+ * | noc                                    | Which NOC to use for the transaction                                     | uint8_t  | 0 to NUM_NOCS - 1                          | False    |
+ * | enable_noc_tracing (template argument) | NOC tracing enable                                                       | bool     | true or false                              | False    |
  */
 // clang-format on
 template <bool enable_noc_tracing = true>
@@ -1092,7 +1107,7 @@ FORCE_INLINE void noc_async_write_set_state(
  * | noc                                 | Which NOC to use for the transaction               | uint8_t   | 0 to NUM_NOCS - 1   | False    |
  * | posted (template argument)          | Whether the write is posted (i.e. no ack required) | bool      | true or false       | False    |
  * | update_counter (template argument)  | Whether to increment write counters                | bool      | true or false       | False    |
- * | skip_cmdbuf_chk (template argument) | Skip the cmd buf ready poll on the first burst     | bool      | true or false       | False    |
+ * | skip_cmdbuf_chk (template argument) | Skip the cmd buf ready poll on the first burst (Blackhole only) | bool | true or false | False |
  *
  * Set skip_cmdbuf_chk only when write_cmd_buf is known to be ready: on the first call after
  * \a noc_async_write_set_state or \a noc_async_write_set_pcie_state (those wait for write_cmd_buf and then write
@@ -1254,6 +1269,7 @@ inline void noc_async_write_pcie(
  * | offset                       | Custom address offset                | uint32_t  | 0..1MB                                         | False    |
  * | noc                          | Which NOC to use for the transaction | uint8_t   | 0 to NUM_NOCS - 1                              | False    |
  * | AddrGen (template parameter) | Address generator class              | typename  | Any AddrGen class in \a dataflow_api_addrgen.h | True     |
+ * | enable_noc_tracing (template parameter) | NOC tracing enable        | bool      | true or false                                  | False    |
  */
 // clang-format on
 template <typename AddrGen, bool enable_noc_tracing = true>
@@ -2080,6 +2096,10 @@ void noc_async_atomic_barrier(uint8_t noc_idx = noc_index) {
  * core.
  *
  * Return value: None
+ *
+ * | Argument | Description                          | Type     | Valid Range        | Required |
+ * |----------|--------------------------------------|----------|--------------------|----------|
+ * | noc_idx  | Which NOC to query on                | uint8_t  | 0 to NUM_NOCS - 1 | False    |
  */
 FORCE_INLINE
 void noc_async_full_barrier(uint8_t noc_idx = noc_index) {
@@ -2895,7 +2915,7 @@ void noc_async_write_flushed_with_trid(uint32_t trid, uint8_t noc = noc_index) {
  * | Argument | Description                               | Type     | Valid Range      | Required |
  * |----------|-------------------------------------------|----------|------------------|----------|
  * | id_mask  | Transaction id mask for the transaction   | uint32_t | 0x0 - 0xFFFFFFFF | False    |
- * | noc      | Which NOC to use for the transaction      | uint8_t  | 0 to NUM_NOCS - 1 | False    |
+ * | noc      | Which NOC to use for the transaction      | uint32_t | 0 to NUM_NOCS - 1 | False    |
  */
 // clang-format on
 FORCE_INLINE

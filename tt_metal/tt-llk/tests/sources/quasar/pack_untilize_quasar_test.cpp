@@ -303,7 +303,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
 
         _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.pack_src), ckernel::ReluConfig::none());
-        _llk_pack_untilize_init_<FULL_CT_DIM, BLOCK_CT_DIM>(bfd_pack, tensor_shape);
+        _llk_pack_untilize_init_<FULL_CT_DIM, BLOCK_CT_DIM>(bfd_pack, tensor_shape, static_cast<DataFormat>(formats.pack_dst));
         PROFILER_SYNC();
     }
     {

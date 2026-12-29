@@ -10,11 +10,9 @@
   read from the same cache files, and of pass 1's KVPE), G3 = L55-78 (+ MTP). A rank holds whole loop passes. G1
   sends G2 the loop handoff (``tt/loop_handoff.py``) after the activation.
 * Loop pass 2 uses separate 128-row histories and one shared two-chunk workspace.
-* Media (``supports_media``): the first rank splices image rows from the media embedding store over the token
-  embeddings (``TtGlm54Transformer.forward``), eager and without MTP. The rows are GLM-5.3-Flash's vision tower at 6144
-  on synthetic weights (``glm53_flash/multimodal``), and the image token is Flash's, so the released checkpoint (the
-  default) takes no media until GLM-5.4's own vision tower is wired in; media runs on the legacy GLM-5.3 checkpoint
-  (``PREFILL_HF_MODEL``, above).
+* Media (``supports_media``, traced ``supports_traced_media``): the first rank splices image rows from the media
+  embedding store over the token embeddings (``TtGlm54Transformer.forward``). The rows are GLM-5.4's vision tower's
+  (``glm53_flash/multimodal/media.py``).
 * Not supported yet: a packed forward (the loop runs per chunk) and KV migration (the decode handoff of a looped model
   is deferred, Q2.3; ``prefill_runner`` builds no chunk table for a looped model).
 """
@@ -40,11 +38,6 @@ class GLM54Adapter(GLM53Adapter):
     # The original performance baseline uses GLM-5.3's reader and cache.
     weight_cache_model = "glm_5_3"
     builds_missing_weight_cache = False
-    # GLM-5.3's budget plus the damp gate's two collectives (its norm's stats all_gather and its own all_gather of the
-    # normed input), each an all_gather multicast program at two 16 B/bank semaphores; both gates share the programs.
-    # On the MoE block, one runtime holding every GLM-5.4 layer role (dense, MoE block, both gates, pass 2) compiles
-    # and runs in it on one 8x4 mesh (test_glm54_stack_free_running_on_device, 2026-12-09).
-    l1_small_size = GLM53Adapter.l1_small_size + 2 * 2 * 16
     # The loop runs per chunk: TtGlm54Transformer runs no packed forward.
     supports_packed_forward = False
     supports_packed_forward_trace = False
@@ -52,6 +45,7 @@ class GLM54Adapter(GLM53Adapter):
     supports_packed_forward_indexer_indices = False
     supports_packed_forward_mtp = False
     supports_media = True
+    supports_traced_media = True
 
     def __init__(self):
         self._release_path = os.environ.get("GLM54_HF_MODEL")
@@ -122,6 +116,7 @@ class GLM54Adapter(GLM53Adapter):
         config.loop_last_layer = config.loop_first_layer + text["loop_layers"] - 1
         config.loop_count = text["loop_cycles"]
         config.loop_window_size = text["loop_swa_window"]
+        config.mrope_section = tuple(text["rope_parameters"]["mrope_section"])
         config.indexer_types = list(text["indexer_types"])
         config.quantization_config = self._checkpoint.quantization_config
         return config
@@ -159,11 +154,6 @@ class GLM54Adapter(GLM53Adapter):
 
     def _new_runtime(self, *, mesh_device, hf_config, params, runtime_config):
         """TtGlm54Runtime over GLM-5.3's runtime config plus the stage's loop passes and the damp gates."""
-        if self._release_path and params.media_max_refs:
-            raise ValueError(
-                "GLM-5.4's released checkpoint takes no media until its own vision tower is wired in; this run loads "
-                f"{self._release_path}"
-            )
         from models.demos.deepseek_v3_d_p.tt.glm54.runtime import TtGlm54Runtime, TtGlm54RuntimeConfig
 
         config = TtGlm54RuntimeConfig.extend(
