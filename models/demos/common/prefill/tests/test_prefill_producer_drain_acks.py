@@ -6,6 +6,7 @@ producer drains the layer-completion channel and fails unless one ack per layer 
 still sending the SHUTDOWN sentinel; without it and without PCC it is a pure token feeder that never touches the
 channel."""
 
+import struct
 import types
 from unittest import mock
 
@@ -36,7 +37,7 @@ def run_main(monkeypatch):
         "MEDIA_MAX_REFS": 0,
         "MEDIA": [],
         "PASS_SCHEDULE": None,
-        "ADAPTER": types.SimpleNamespace(verify_layer_completions=False),
+        "ADAPTER": types.SimpleNamespace(name="glm_5_4", verify_layer_completions=False),
     }.items():
         monkeypatch.setattr(producer, name, value)  # raising: a renamed global fails here
     monkeypatch.setattr(producer, "_load_env_config", lambda: None)
@@ -50,13 +51,24 @@ def run_main(monkeypatch):
     monkeypatch.setenv("PREFILL_PRODUCER_CHUNKS", str(CHUNKS))
     monkeypatch.setenv("PREFILL_SEND_SHUTDOWN", "1")
 
-    def run(*, drain_acks, channel=True, received=None, failed_chunks=0):
+    def run(*, drain_acks, channel=True, received=None, failed_chunks=0, chunks=(), waits=None, pushes=None):
         monkeypatch.setenv("PREFILL_PRODUCER_CHECK_PCC", "0")
         monkeypatch.setenv("PREFILL_PRODUCER_DRAIN_ACKS", "1" if drain_acks else "0")
-        pushes = []
+        pushes = [] if pushes is None else pushes
         stats = types.SimpleNamespace(
             total_chunks=CHUNKS, total_pushes=CHUNKS, completed=1, wall_s=1.0, push_ms=[1.0], resident={}
         )
+
+        def drive(cfg, push_fn):
+            for chunk in chunks:
+                push_fn([chunk])
+            return stats
+
+        def wait(drain, expected):
+            if waits is not None:
+                waits.append((len(pushes), expected))
+            return 0 if drain is None else (expected if received is None else received)
+
         with mock.patch.object(producer.ttnn, "H2DStreamService") as service, mock.patch.object(
             producer, "connect_layer_completion_channel", return_value=object() if channel else None
         ) as connect, mock.patch.object(
@@ -68,11 +80,11 @@ def run_main(monkeypatch):
         ), mock.patch.object(
             producer,
             "wait_for_layer_completions",
-            side_effect=lambda drain, expected: 0 if drain is None else (expected if received is None else received),
+            side_effect=wait,
         ), mock.patch.object(
-            producer, "_resolve_slot_prompts", return_value=({0: "trace"}, None, {"trace": None})
+            producer, "_resolve_slot_prompts", return_value=({0: "trace"}, None, {"trace": range(CHUNKS * 1024)})
         ), mock.patch.object(
-            producer, "run_schedule", return_value=stats
+            producer, "run_schedule", side_effect=drive
         ), mock.patch.object(
             producer, "_push", side_effect=lambda *args: pushes.append(args)
         ), mock.patch.object(
@@ -93,6 +105,33 @@ def test_drain_acks_passes_when_every_ack_arrives(run_main):
     rc, connected, pushes = run_main(drain_acks=True)
     assert (rc, connected) == (0, True)
     assert [p[-1] for p in pushes] == [b"\0" * METADATA_BYTES]  # the SHUTDOWN sentinel
+
+
+@pytest.fixture
+def visits(monkeypatch):
+    monkeypatch.setenv("PREFILL_VISIT_PLAN", "glm54_pp2")
+    monkeypatch.setenv("PREFILL_PRODUCER_WARMUP_CHUNKS", "1")
+    for name, value in (("MTP_LEVELS", 1), ("MTP_DECODE_LEVELS", 4), ("NUM_LAYERS", 106), ("NUM_ACK_LAYERS", 106)):
+        monkeypatch.setattr(producer, name, value)
+
+
+def test_visits_close_the_stream_before_a_wait(run_main, visits):
+    first, last, end = struct.pack("iii", 0, 0, 1024), struct.pack("iii", 0, 1024, 1500), bytes(12)
+    pushes = [producer.ChunkPush(0, i, i * 1024, end, 1500) for i, end in enumerate((1024, 1500))] * 2
+    waits = []
+    rc, connected, records = run_main(drain_acks=True, chunks=pushes, waits=waits)
+    assert (rc, connected) == (0, True)
+    # The warm-up, the rewind to the slot's start and the end of the run.
+    assert waits == [(2, 110), (2, 110), (5, 330), (8, 550)]
+    assert [r[-1] for r in records[:-1]] == [first, end, first, last, end, first, last, end]
+
+
+def test_visits_need_every_completion_before_reusing_a_slot(run_main, visits, expect_error):
+    with expect_error(ValueError, "DRAIN_ACKS"):
+        run_main(drain_acks=False)
+    with expect_error(RuntimeError, "received 109/110"):
+        run_main(drain_acks=True, received=109, pushes=(pushes := []))
+    assert pushes[-1][-1] == b"\0" * METADATA_BYTES  # the SHUTDOWN sentinel, or the runner would serve on
 
 
 def test_drain_acks_fails_on_a_missing_ack_and_still_shuts_the_runner_down(run_main):

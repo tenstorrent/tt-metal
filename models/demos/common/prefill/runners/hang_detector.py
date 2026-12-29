@@ -6,6 +6,8 @@ watcher and with settings from TT_PREFILL_STAGE_HANG_* environment variables."""
 
 from __future__ import annotations
 
+import contextlib
+import faulthandler
 import os
 
 from ttnn.stream_hang_detection import AckStream, HangSettings, Stream, StreamHangDetector, describe_devices
@@ -73,3 +75,25 @@ def arm_hang_detector(
         warmup_in=int(sends_warmup and rank > 0),
     )
     return StreamHangDetector(watcher)
+
+
+@contextlib.contextmanager
+def watch_visit(rank: int, operations, *, warmup: bool = False):
+    """Bound one round of a visit plan, whose links may idle for whole rounds where the detector would see a hang.
+
+    On timeout dump all stacks and exit, even if a device call holds the GIL. tt-run then stops the other ranks.
+    """
+    if os.environ.get(ENABLED_ENV, "0") != "1":
+        yield
+        return
+    timeout = float(
+        os.environ.get(FIRST_CHUNK_TIMEOUT_ENV, DEFAULT_FIRST_CHUNK_TIMEOUT_S)
+        if warmup
+        else os.environ.get(TIMEOUT_ENV, DEFAULT_TIMEOUT_S)
+    )
+    print(f"[pp rank {rank}] watchdog {timeout}s for visits {operations}", flush=True)
+    faulthandler.dump_traceback_later(timeout, exit=True)
+    try:
+        yield
+    finally:
+        faulthandler.cancel_dump_traceback_later()

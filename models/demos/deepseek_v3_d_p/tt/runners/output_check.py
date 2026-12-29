@@ -59,11 +59,12 @@ def count_nonfinite_rows(
     chunk_size: int,
     sp_axis: int,
     tp_axis: int,
+    host_rows: tuple[int, int] | None = None,
 ) -> tuple[int, int]:
     """(non-finite rows, rows read) of cache ``layer`` (of ``num_layers`` per slot) over positions
     [0, extent) of each slot in ``slot_extents``, read chunk by chunk. A row is non-finite if any of its logical
     values is NaN or Inf. The cache must be row-major (scaled FP8 or BF16), SP-striped on ``sp_axis`` and TP-deduped
-    on ``tp_axis``, as the GLM caches are."""
+    on ``tp_axis``, as the GLM caches are. ``host_rows``: the mesh rows whose chips this host reads (None: all)."""
     if kv.format == MlaKvCacheFormat.BFP8_TILE:
         raise ValueError("the output check reads row-major caches (scaled FP8 or BF16), not the BFP8 tile cache")
     if not 0 <= layer < num_layers:
@@ -84,7 +85,12 @@ def count_nonfinite_rows(
                 cluster_axis=sp_axis,
                 tp_axis=tp_axis,
             )
-            for device_rows in ttnn.get_device_tensors(rows):
+            chips = ttnn.get_device_tensors(rows)
+            first, stop = 0, len(chips)
+            if host_rows is not None:
+                cols = int(mesh_device.shape[1])
+                first, stop = host_rows[0] * cols, host_rows[1] * cols
+            for device_rows in chips[first:stop]:
                 values = _decode(kv, ttnn.to_torch(device_rows)).reshape(-1, kv.geometry.logical_width)
                 bad += int((~torch.isfinite(values.float())).any(dim=-1).sum())
                 total += values.shape[0]
