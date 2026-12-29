@@ -50,6 +50,7 @@ class TtDampGate(LightweightModule):
                 f"{tuple(norm_weight.shape)}, {tuple(proj_weight.shape)} and {tuple(proj_bias.shape)}"
             )
         self.tp_axis = tp_axis
+        self.tp = mesh_device.shape[tp_axis]
         self.tt_ccl = get_tt_ccl(mesh_device)
         # The norm runs on the TP-sharded input, as the blocks' norms do (a full-width rms_norm does not fit L1).
         self.norm = TtDistributedRmsNorm(
@@ -91,7 +92,10 @@ class TtDampGate(LightweightModule):
             compute_kernel_config=GATE_COMPUTE_CONFIG,
             core_grid=ttnn.CoreGrid(y=10, x=2),  # one core per tile row of a 640-token chunk
         )
-        gathered = self.tt_ccl.high_bw_all_gather_borrowed(partial, name="damp_gate", dim=3, cluster_axis=self.tp_axis)
-        logits = ttnn.sum(gathered, dim=-1, keepdim=True, compute_kernel_config=GATE_COMPUTE_CONFIG)
+        if self.tp > 1:
+            partial = self.tt_ccl.high_bw_all_gather_borrowed(
+                partial, name="damp_gate", dim=3, cluster_axis=self.tp_axis
+            )
+        logits = ttnn.sum(partial, dim=-1, keepdim=True, compute_kernel_config=GATE_COMPUTE_CONFIG)
         beta = ttnn.add(logits, self.proj_bias, activations=[ttnn.UnaryWithParam(ttnn.UnaryOpType.SIGMOID)])
         return ttnn.lerp(x_prev, h, beta, memory_config=ttnn.DRAM_MEMORY_CONFIG)

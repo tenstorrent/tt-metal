@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """GLM-5.4 damp gate on device (``tt.glm54.damp_gate.TtDampGate``) against the reference op
-``damp_gate_reference`` (FP32) on the device's own bf16 inputs, on the 8x4 mesh (SP 8 rows, TP 4 hidden).
+``damp_gate_reference`` (FP32) on the device's own bf16 inputs, on 8x1 and 8x4 meshes (SP 8, TP 1 or 4).
 
 Checks beta, x_k and the update x_k - x_{k-1} = beta * (h - x_{k-1}) under their bars (``accuracy.BARS``:
 the approved PCC 0.999, NRMSE, and the update's fitted gain, a scale check PCC cannot make), beta's largest absolute
@@ -21,7 +21,7 @@ from models.demos.common.prefill.runners.runner_utils import TP_AXIS
 from models.demos.deepseek_v3_d_p.reference.glm_5_4 import damp_gate_reference
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.synthetic_gates import GLM54_SYNTHETIC_SEED, synthetic_gates
 from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import glm_5_4_hf_config
-from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_xy_device_params
+from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_xy_device_params, torus_y_device_params
 from models.demos.deepseek_v3_d_p.tests.glm54.accuracy import BARS, check
 from models.demos.deepseek_v3_d_p.tt.glm54.damp_gate import TtDampGate
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
@@ -72,11 +72,17 @@ def _beta_to_host(mesh_device, t, tp):
     "mesh_device, device_params",
     [
         pytest.param(
+            (8, 1),
+            torus_y_device_params(),
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 1), topology="ring"),
+            id="torus-y-8x1",
+        ),
+        pytest.param(
             (8, 4),
             torus_xy_device_params(),
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
             id="torus-xy-8x4",
-        )
+        ),
     ],
     indirect=["mesh_device", "device_params"],
 )
