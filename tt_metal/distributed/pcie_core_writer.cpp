@@ -10,7 +10,7 @@
 #include <tt-logger/tt-logger.hpp>
 #include <tt-umd-workload/cluster.hpp>
 #include <tt-umd/io_window/io_window.hpp>
-#include <tt-umd/pcie/pci_device.hpp>
+#include <tt-umd/tt_device/tt_device_factory.hpp>
 #include <tt-umd/types/core_coordinates.hpp>
 #include <tt-umd/types/io_window_config.hpp>
 #include <tt_stl/assert.hpp>
@@ -24,7 +24,7 @@ std::shared_ptr<tt::umd::Cluster> PCIeCoreWriter::shared_cluster_;
 // chips by *logical* id (the index into this process's device enumeration). Translate the
 // physical device number into this process's local logical chip id.
 static uint32_t physical_to_local_logical_id(uint32_t physical_device_num) {
-    const auto enumerated = tt::umd::PCIDevice::enumerate_devices();
+    const auto enumerated = tt::umd::enumerate_tt_devices();
     for (size_t i = 0; i < enumerated.size(); ++i) {
         if (enumerated[i] == static_cast<int>(physical_device_num)) {
             return static_cast<uint32_t>(i);
@@ -99,7 +99,7 @@ std::function<void(void*, uint32_t, uint64_t)> PCIeCoreWriter::get_pcie_writer()
 std::function<void(void*, uint32_t, uint64_t)> PCIeCoreWriter::get_posted_pcie_writer(uint64_t window_end) {
     const auto chip_id = static_cast<int>(device_id_);
     // The owner's receiver window (CoreWriter), anchored at the start of the core's L1.
-    if (window_ == nullptr && cluster_->get_soc_descriptor(chip_id).arch == tt::ARCH::BLACKHOLE) {
+    if (window_ == nullptr && cluster_->get_soc_descriptor(chip_id).get_arch() == tt::ARCH::BLACKHOLE) {
         tt::umd::CoreCoord core(virtual_core_x_, virtual_core_y_, CoreType::TENSIX, CoordSystem::TRANSLATED);
         window_ = create_posted_window(*cluster_, chip_id, core, /*addr=*/0, window_end);
     }

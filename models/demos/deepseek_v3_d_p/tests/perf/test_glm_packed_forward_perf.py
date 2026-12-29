@@ -27,11 +27,7 @@ import ttnn
 from models.common.utility_functions import is_blackhole
 from models.demos.common.prefill.prefill_chunk import PrefillChunk
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
-from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
-    fabric2d_device_params,
-    moe_fabric_payload,
-    torus_xy_device_params,
-)
+from models.demos.deepseek_v3_d_p.tests.fabric_profiles import fabric2d_device_params, torus_xy_device_params
 from models.demos.deepseek_v3_d_p.tests.glm_synthetic_weights import glm_random_transformer_state_dict
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import full_indexer_rank
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeMode
@@ -46,7 +42,7 @@ from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat, 
 _REPLAYS = int(os.environ.get("GLM_PACKED_PERF_REPLAYS", "5"))
 _TRACE_REGION_SIZE = 512 * 1024 * 1024
 # GLM-5.3's MoE is the MoE block (the runtime's default, tt/moe_impl.py): the payload the runner opens with.
-_GLM_FABRIC_PAYLOAD = moe_block_fabric_payload_size(GLM53Config, moe_fabric_payload(GLM53Config))
+_GLM_FABRIC_PAYLOAD = moe_block_fabric_payload_size(GLM53Config, GLM53Config.FABRIC_PAYLOAD_SIZE)
 _DEPTH_CHUNKS = 1  # KV prefix each timed chunk attends to, in chunks
 # Profile only: the prefix each profiled chunk attends to, in tokens (default one chunk). Timing does not depend
 # on the prefix's values, so it is left unwritten: 40960 profiles the workload test's depth without 20 fills.

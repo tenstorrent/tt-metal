@@ -36,6 +36,7 @@ namespace ttnn {
  * Returns:
  *     Tensor: Total norm of the gradients before clipping
  */
+[[deprecated("moreh_clip_grad_norm is deprecated and will be removed. Use ttml::core::clip_grad_norm from tt-train.")]]
 Tensor moreh_clip_grad_norm(
     const std::vector<Tensor>& inputs,
     float max_norm,
