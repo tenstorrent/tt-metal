@@ -102,7 +102,8 @@ CreditTransportPlan FabricBuilderContext::get_credit_transport_plan() const {
         .vc1_uses_counters = true,
         // VC2 has no completion register to fall back on -- the completed table stops at flat
         // position 8 and VC2's sender is position 9 -- so it rides counters wherever it exists.
-        .vc2_uses_counters = intermesh_vc_config_.requires_vc2};
+        .vc2_uses_counters = intermesh_vc_config_.requires_vc2,
+        .stream_registers_available = fabric_context_.get_hal().has_stream_registers()};
 }
 
 StreamAssignment FabricBuilderContext::compute_stream_assignment([[maybe_unused]] MeshId mesh_id) const {
@@ -393,6 +394,9 @@ manifest::PublishedChips& FabricBuilderContext::get_manifest_chips() { return *m
 const manifest::PublishedChips& FabricBuilderContext::get_manifest_chips() const { return *manifest_chips_; }
 
 std::vector<size_t> FabricBuilderContext::get_fabric_router_addresses_to_clear() const {
+    if (router_config_->router_block_clear_address) {
+        return {*router_config_->router_block_clear_address};
+    }
     std::vector<size_t> addresses_to_clear = {
         router_config_->edm_local_sync_address,
         router_config_->edm_local_tensix_sync_address,

@@ -550,6 +550,7 @@ function makeDecodedFile({
                     vc0_uses_counters: true,
                     vc1_uses_counters: false,
                     vc2_uses_counters: false,
+                    stream_registers_available: true,
                 },
             },
             arch: {

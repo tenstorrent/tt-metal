@@ -169,6 +169,7 @@ export interface CreditTransportPlan {
     vc0_uses_counters: boolean;
     vc1_uses_counters: boolean;
     vc2_uses_counters: boolean;
+    stream_registers_available: boolean;
 }
 
 export interface Arch {

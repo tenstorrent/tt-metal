@@ -984,6 +984,9 @@ inline constexpr std::string_view k_link_sync =
     "The streaming profiler's link sync, fed on Blackhole when the profiler is on "
     "(link_sync::add_router_compile_args). Not yet described.";
 
+inline constexpr std::string_view k_software_credits =
+    "A counter block of a router without stream registers, 0 on every router the manifest describes.";
+
 inline constexpr auto k_unrecorded_compile_time_args = std::to_array<Unrecorded>({
     // Recorded elsewhere
     {"LOCAL_HANDSHAKE_MASTER_ETH_CHAN", "The local sync master's Ethernet channel, from KernelCreationContext."},
@@ -1029,6 +1032,11 @@ inline constexpr auto k_unrecorded_compile_time_args = std::to_array<Unrecorded>
     {"FUSE_RECEIVER_FLUSH_AND_COMPLETION_PTR",
      "Not read by the router beyond a static_assert that it is 1 (fabric_erisc_router_ct_args.hpp)."},
     {"NUM_ETH_PORTS", k_not_read_by_router},
+
+    // Without stream registers only
+    {"TO_RECEIVER_PACKETS_SENT_COUNTERS_BASE_ADDR", k_software_credits},
+    {"LOCAL_SENDER_PACKETS_SENT_COUNTERS_BASE_ADDR", k_software_credits},
+    {"LOCAL_DOWNSTREAM_READ_COUNTERS_BASE_ADDR", k_software_credits},
 
     // Not yet described
     {"MY_ETH_CHANNEL", k_not_yet_described},

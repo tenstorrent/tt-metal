@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <string_view>
 
+#include "tt_metal/fabric/hw/inc/edm_fabric/router_data_cache.hpp"
 #include "api/compile_time_args.h"
 #include "tt_metal/fabric/hw/inc/named_compile_time_args.hpp"
 
@@ -48,7 +49,7 @@ struct ChannelAllocations {
     template <size_t EntryIdx>
     struct Entry {
         static_assert(EntryIdx < num_entries, "Channel allocation entry index out of range");
-        static constexpr size_t base_address = base_addresses[EntryIdx];
+        static constexpr size_t base_address = router_l1(base_addresses[EntryIdx]);
         static constexpr size_t num_slots = slot_counts[EntryIdx];
     };
 

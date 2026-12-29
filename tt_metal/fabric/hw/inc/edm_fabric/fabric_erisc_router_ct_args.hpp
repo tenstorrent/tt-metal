@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "tt_metal/fabric/hw/inc/edm_fabric/router_data_cache.hpp"
 #include "api/compile_time_args.h"
 #include "api/dataflow/dataflow_api.h"
 #include "hostdevcommon/fabric_common.h"
@@ -147,7 +148,7 @@ constexpr bool enable_deadlock_avoidance = NAMED_CT_ARG("ENABLE_DEADLOCK_AVOIDAN
 constexpr bool enable_speedy_vc0 = NAMED_CT_ARG("ENABLE_SPEEDY_VC0") != 0;
 constexpr bool is_intermesh_router = NAMED_CT_ARG("IS_INTERMESH_ROUTER");
 constexpr bool is_handshake_sender = NAMED_CT_ARG("IS_HANDSHAKE_SENDER") != 0;
-constexpr size_t handshake_addr = NAMED_CT_ARG("HANDSHAKE_ADDR");
+constexpr size_t handshake_addr = router_l1(NAMED_CT_ARG("HANDSHAKE_ADDR"));
 
 static_assert(fuse_receiver_flush_and_completion_ptr == 1, "fuse_receiver_flush_and_completion_ptr must be 0");
 
@@ -289,28 +290,29 @@ constexpr std::array<size_t, MAX_NUM_RECEIVER_CHANNELS> DOWNSTREAM_SENDER_NUM_BU
 // ============================================================================
 // Each sender channel's connection info (its worker's location, the read counter a disconnected worker's credits go
 // to), in L1 at compile-time addresses (LOCAL_SENDER_CH_<c>_CONN_INFO_ADDR).
-constexpr std::array<size_t, MAX_NUM_SENDER_CHANNELS> sender_connection_info_addrs =
-    tt::tt_fabric::named_ct_arg_array<size_t, MAX_NUM_SENDER_CHANNELS>("LOCAL_SENDER_CH_", "_CONN_INFO_ADDR");
+constexpr std::array<size_t, MAX_NUM_SENDER_CHANNELS> sender_connection_info_addrs = router_l1(
+    tt::tt_fabric::named_ct_arg_array<size_t, MAX_NUM_SENDER_CHANNELS>("LOCAL_SENDER_CH_", "_CONN_INFO_ADDR"));
 // Each worker channel's connection semaphore (0 for any other channel), at a compile-time address: the router reads it
 // every pass (SENDER_CH_<c>_WORKER_CONNECTION_SEMAPHORE_ADDR).
 constexpr std::array<size_t, MAX_NUM_SENDER_CHANNELS> worker_connection_semaphore_addrs =
-    tt::tt_fabric::named_ct_arg_array<size_t, MAX_NUM_SENDER_CHANNELS>(
-        "SENDER_CH_", "_WORKER_CONNECTION_SEMAPHORE_ADDR");
+    router_l1(tt::tt_fabric::named_ct_arg_array<size_t, MAX_NUM_SENDER_CHANNELS>(
+        "SENDER_CH_", "_WORKER_CONNECTION_SEMAPHORE_ADDR"));
 
 // ============================================================================
 // Status pointers
 // ============================================================================
 // TODO: CONVERT TO SEMAPHORE
-constexpr uint32_t termination_signal_addr = NAMED_CT_ARG("TERMINATION_SIGNAL_ADDR");
-constexpr uint32_t edm_local_sync_ptr_addr = wait_for_host_signal ? NAMED_CT_ARG("EDM_LOCAL_SYNC_PTR_ADDR") : 0;
-constexpr uint32_t edm_local_tensix_sync_ptr_addr = NAMED_CT_ARG("EDM_LOCAL_TENSIX_SYNC_PTR_ADDR");
-constexpr uint32_t edm_status_ptr_addr = NAMED_CT_ARG("EDM_STATUS_PTR_ADDR");
+constexpr uint32_t termination_signal_addr = router_l1(NAMED_CT_ARG("TERMINATION_SIGNAL_ADDR"));
+constexpr uint32_t edm_local_sync_ptr_addr =
+    wait_for_host_signal ? router_l1(NAMED_CT_ARG("EDM_LOCAL_SYNC_PTR_ADDR")) : 0;
+constexpr uint32_t edm_local_tensix_sync_ptr_addr = router_l1(NAMED_CT_ARG("EDM_LOCAL_TENSIX_SYNC_PTR_ADDR"));
+constexpr uint32_t edm_status_ptr_addr = router_l1(NAMED_CT_ARG("EDM_STATUS_PTR_ADDR"));
 
 // for blackhole we need to disable the noc flush in inline writes to L1 for better perf. For wormhole this flag is not
 // used.
 constexpr bool enable_read_counter_update_noc_flush = false;
 constexpr uint32_t notify_worker_of_read_counter_update_src_address =
-    NAMED_CT_ARG("NOTIFY_WORKER_OF_READ_COUNTER_UPDATE_SRC_ADDR");
+    router_l1(NAMED_CT_ARG("NOTIFY_WORKER_OF_READ_COUNTER_UPDATE_SRC_ADDR"));
 
 // ============================================================================
 // Channel servicing flags
@@ -377,8 +379,14 @@ constexpr bool multi_txq_enabled = sender_txq_id != receiver_txq_id;
 constexpr bool vc0_uses_counter_credits = NAMED_CT_ARG("VC0_USES_COUNTER_CREDITS") != 0;
 constexpr bool vc1_uses_counter_credits = NAMED_CT_ARG("VC1_USES_COUNTER_CREDITS") != 0;
 constexpr bool vc2_uses_counter_credits = NAMED_CT_ARG("VC2_USES_COUNTER_CREDITS") != 0;
+
+// 0 on hardware without stream registers (the Keraunos CCE): every credit is a single-writer
+// free-running total in the consumer's L1 plus a processed count the consumer keeps privately, on
+// every VC, whatever VCn_USES_COUNTER_CREDITS say.
+constexpr bool stream_registers_available = NAMED_CT_ARG("STREAM_REGISTERS_AVAILABLE") != 0;
+
 constexpr bool any_vc_uses_counter_credits =
-    vc0_uses_counter_credits || vc1_uses_counter_credits || vc2_uses_counter_credits;
+    !stream_registers_available || vc0_uses_counter_credits || vc1_uses_counter_credits || vc2_uses_counter_credits;
 
 // Flat sender channels are laid out VC0, then VC1, then VC2.
 constexpr size_t vc_of_sender_channel(size_t sender_channel) {
@@ -392,6 +400,9 @@ constexpr size_t vc_of_sender_channel(size_t sender_channel) {
 }
 
 constexpr bool sender_channel_uses_counter_credits(size_t sender_channel) {
+    if (!stream_registers_available) {
+        return true;
+    }
     switch (vc_of_sender_channel(sender_channel)) {
         case 0: return vc0_uses_counter_credits;
         case 1: return vc1_uses_counter_credits;
@@ -411,6 +422,9 @@ constexpr size_t vc_of_receiver_channel(size_t receiver_channel) {
 }
 
 constexpr bool receiver_channel_uses_counter_credits(size_t receiver_channel) {
+    if (!stream_registers_available) {
+        return true;
+    }
     switch (vc_of_receiver_channel(receiver_channel)) {
         case 0: return vc0_uses_counter_credits;
         case 1: return vc1_uses_counter_credits;
@@ -578,20 +592,22 @@ constexpr bool FABRIC_TELEMETRY_ANY_DYNAMIC_STAT = FABRIC_TELEMETRY_ROUTER_STATE
 constexpr PerfTelemetryRecorderType perf_telemetry_mode =
     static_cast<PerfTelemetryRecorderType>(NAMED_CT_ARG("PERF_TELEMETRY_MODE"));
 
-constexpr size_t perf_telemetry_buffer_addr = NAMED_CT_ARG("PERF_TELEMETRY_BUFFER_ADDR");
+constexpr size_t perf_telemetry_buffer_addr = router_l1(NAMED_CT_ARG("PERF_TELEMETRY_BUFFER_ADDR"));
 
 // ============================================================================
 // Code Profiling
 // ============================================================================
 constexpr uint32_t code_profiling_enabled_timers_bitfield = NAMED_CT_ARG("CODE_PROFILING_ENABLED_TIMERS");
-constexpr size_t code_profiling_buffer_base_addr = NAMED_CT_ARG("CODE_PROFILING_BUFFER_ADDR");
+constexpr size_t code_profiling_buffer_base_addr = router_l1(NAMED_CT_ARG("CODE_PROFILING_BUFFER_ADDR"));
 
 // ============================================================================
-// Multi-TXQ credit counters (always available; 0 when inactive)
+// Receiver-to-sender credit counters: multi-TXQ, express VC1, or no stream registers (always available; 0 when
+// inactive)
 // ============================================================================
-constexpr size_t to_sender_remote_ack_counters_base_address = NAMED_CT_ARG("TO_SENDER_REMOTE_ACK_COUNTERS_BASE_ADDR");
+constexpr size_t to_sender_remote_ack_counters_base_address =
+    router_l1(NAMED_CT_ARG("TO_SENDER_REMOTE_ACK_COUNTERS_BASE_ADDR"));
 constexpr size_t to_sender_remote_completion_counters_base_address =
-    NAMED_CT_ARG("TO_SENDER_REMOTE_COMPLETION_COUNTERS_BASE_ADDR");
+    router_l1(NAMED_CT_ARG("TO_SENDER_REMOTE_COMPLETION_COUNTERS_BASE_ADDR"));
 
 // To optimize for CPU bottleneck instructions, instead of sending acks individually, based on the specific credit
 // addresses, the router instead will send all credits at once. This eliminates a handful of instructions per ack. This
@@ -600,9 +616,10 @@ constexpr size_t to_sender_remote_completion_counters_base_address =
 constexpr size_t to_senders_credits_base_address =
     std::min(to_sender_remote_ack_counters_base_address, to_sender_remote_completion_counters_base_address);
 
-constexpr size_t local_receiver_ack_counters_base_address = NAMED_CT_ARG("LOCAL_RECEIVER_ACK_COUNTERS_BASE_ADDR");
+constexpr size_t local_receiver_ack_counters_base_address =
+    router_l1(NAMED_CT_ARG("LOCAL_RECEIVER_ACK_COUNTERS_BASE_ADDR"));
 constexpr size_t local_receiver_completion_counters_base_address =
-    NAMED_CT_ARG("LOCAL_RECEIVER_COMPLETION_COUNTERS_BASE_ADDR");
+    router_l1(NAMED_CT_ARG("LOCAL_RECEIVER_COMPLETION_COUNTERS_BASE_ADDR"));
 
 constexpr size_t local_receiver_credits_base_address =
     std::min(local_receiver_ack_counters_base_address, local_receiver_completion_counters_base_address);
@@ -628,6 +645,27 @@ static_assert(
 static_assert(
     !any_vc_uses_counter_credits || local_receiver_completion_counters_base_address != 0,
     "local_receiver_completion_counters_base_address must be valid");
+
+// Packets-sent credits without stream registers: one 16-byte slot per receiver channel. The sender's
+// total is the source of each update (local) and lands in the receiver's slot at the same address.
+constexpr size_t to_receiver_packets_sent_counters_base_address =
+    router_l1(NAMED_CT_ARG("TO_RECEIVER_PACKETS_SENT_COUNTERS_BASE_ADDR"));
+constexpr size_t local_sender_packets_sent_counters_base_address =
+    router_l1(NAMED_CT_ARG("LOCAL_SENDER_PACKETS_SENT_COUNTERS_BASE_ADDR"));
+// Every software-counter slot another agent writes: one Ethernet word.
+constexpr size_t software_counter_slot_bytes = ETH_WORD_SIZE_BYTES;
+static_assert(
+    stream_registers_available ||
+        (to_receiver_packets_sent_counters_base_address != 0 && local_sender_packets_sent_counters_base_address != 0),
+    "packets-sent counter addresses must be valid when STREAM_REGISTERS_AVAILABLE is 0");
+
+// Downstream free slots without stream registers: one 16-byte slot per downstream router, VC0's
+// VC0_DOWNSTREAM_EDM_SIZE first, then VC1's. The downstream router writes its read count there.
+constexpr size_t local_downstream_read_counters_base_address =
+    router_l1(NAMED_CT_ARG("LOCAL_DOWNSTREAM_READ_COUNTERS_BASE_ADDR"));
+static_assert(
+    stream_registers_available || local_downstream_read_counters_base_address != 0,
+    "downstream read counter address must be valid when STREAM_REGISTERS_AVAILABLE is 0");
 
 // ============================================================================
 // Host signal args (named; always available, 0 when wait_for_host_signal is false)

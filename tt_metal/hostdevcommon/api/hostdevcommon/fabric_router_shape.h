@@ -37,6 +37,9 @@ struct RouterShape {
     // An inter-domain router in a receive relay (scenario 4), and so the inter-domain receive relay block: an aux router
     // (a live link on no routing plane) hands what it receives to a same-side router owning a plane, which credits it.
     bool inter_domain_receive_relay;
+    // The router has no stream registers, and so each downstream block has the downstream sender channels'
+    // producer-cursor blocks, where this router publishes what it has written.
+    bool software_credits;
 };
 
 // The shape, read from the router's named compile-time args. `read(name)` returns an arg's value and `has(name)`
@@ -58,6 +61,8 @@ constexpr RouterShape read_router_shape(const ReadArg& read, const HasArg& has) 
     // only an aux router is given INTER_DOMAIN_RX_RELAY, and only its owner INTER_DOMAIN_RX_RELAYED
     shape.inter_domain_receive_relay = (has("INTER_DOMAIN_RX_RELAY") && read("INTER_DOMAIN_RX_RELAY") != 0) ||
                                        (has("INTER_DOMAIN_RX_RELAYED") && read("INTER_DOMAIN_RX_RELAYED") != 0);
+    // only a router with stream registers may leave STREAM_REGISTERS_AVAILABLE out
+    shape.software_credits = has("STREAM_REGISTERS_AVAILABLE") && read("STREAM_REGISTERS_AVAILABLE") == 0;
     return shape;
 }
 
