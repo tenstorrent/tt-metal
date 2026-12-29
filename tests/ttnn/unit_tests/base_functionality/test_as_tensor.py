@@ -256,6 +256,26 @@ def test_as_tensor_cache_load_failure_raises_and_keeps_file_without_repair(cache
     assert cache_path.read_bytes() == good_bytes
 
 
+def test_as_tensor_read_only_cache(tmp_path, expect_error):
+    source = torch.rand((7, 3), dtype=torch.float32)
+    args = dict(dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, cache_file_name=tmp_path / "weight")
+
+    def unexpected_conversion(_):
+        raise AssertionError("A read-only cache must never convert weights")
+
+    with ttnn.as_tensor_cache_repair(False, allow_create=False):
+        with expect_error(FileNotFoundError, "weight_dtype_FLOAT32_layout_TILE"):
+            ttnn.as_tensor(None, preprocess=unexpected_conversion, **args)
+    assert not list(tmp_path.iterdir())
+
+    # Creation is still allowed in the original no-repair mode.
+    with ttnn.as_tensor_cache_repair(False):
+        ttnn.as_tensor(source, **args)
+    with ttnn.as_tensor_cache_repair(False, allow_create=False):
+        loaded = ttnn.as_tensor(None, preprocess=unexpected_conversion, **args)
+    assert torch.equal(ttnn.to_torch(loaded), source)
+
+
 def test_as_tensor_cache_repair_scope_restores_previous_setting(expect_error):
     with ttnn.as_tensor_cache_repair(False):
         with ttnn.as_tensor_cache_repair(True):
