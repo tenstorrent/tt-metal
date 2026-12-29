@@ -15,13 +15,13 @@ from types import ModuleType
 import torch
 
 from models.common.multimedia_store.reader import FetchRequest, Missing, StoreUnavailable
-from models.demos.common.prefill.media.stub_keys import stub_key_tokens
+from models.demos.common.prefill.media.stub_keys import stub_key_tokens, stub_token_grid
 
 
 class StubEmbeddingReader:
     """``media_format`` is the model's stored-value module (``Header``, ``stored_nbytes``, ``embeddings``); ``kind``
-    is the media kind every value's header names. With ``token_grid`` each header also records a grid of one row of
-    the value's tokens, for a format whose Header takes one.
+    is the media kind every value's header names. With ``token_grid`` each header also records the image's grid
+    (stub_token_grid), for a format whose Header takes one.
 
     Values are kept, least recently used dropped first beyond ``max_bytes``, so a repeated fetch costs a lookup rather
     than a fresh randn of the whole value. A view points into the cached buffer and stays valid until that key is
@@ -92,7 +92,7 @@ class StubEmbeddingReader:
             return cached
         fmt, n = self.media_format, self._tokens(media_key)
         buf = memoryview(bytearray(fmt.stored_nbytes(n, self.hidden)))
-        (fmt.Header(self.kind, (1, n)) if self.token_grid else fmt.Header(self.kind)).write(buf)
+        (fmt.Header(self.kind, stub_token_grid(n)) if self.token_grid else fmt.Header(self.kind)).write(buf)
         rows = fmt.embeddings(buf, self.hidden)
         gen = torch.Generator().manual_seed(int.from_bytes(hashlib.sha256(media_key).digest()[:7], "little"))
         rows[:] = (torch.randn(rows.shape, generator=gen) * 0.02).to(torch.bfloat16).view(torch.int16).numpy()
