@@ -89,11 +89,15 @@ std::shared_ptr<tt::umd::Cluster> PCIeCoreWriter::get_or_create_cluster() {
     if (!shared_cluster_) {
         // No target_devices: it's a no-op for SILICON, so the ctor discovers all visible PCIe chips.
         tt::umd::ClusterOptions options;
-        // Discovery would otherwise claim full power on every chip for as long as this process lives, and the KMD
-        // keeps a chip powered while any handle claims it: a connector left open would hold every chip on after the
-        // owner has released them. Each writer claims its own chip instead (acquire_power_vote()).
+        // The KMD keeps a chip powered while any open handle claims it, so a claim on every chip for the life of
+        // this process would hold them all on after the owner has released them. Each writer claims its own chip
+        // instead (acquire_power_vote()). low_power skips discovery's claim; building the cluster's chips still
+        // claims each one, so drop those claims before any writer exists.
         options.topology_discovery_options.low_power = true;
         shared_cluster_ = std::make_shared<tt::umd::Cluster>(options);
+        for (const auto chip_id : shared_cluster_->get_target_mmio_device_ids()) {
+            shared_cluster_->get_tt_device(chip_id)->set_power_state(tt::umd::PowerState::LOW);
+        }
     }
     return shared_cluster_;
 }
@@ -107,11 +111,15 @@ PCIeCoreWriter::PCIeCoreWriter(uint32_t device_id, uint32_t virtual_core_x, uint
     acquire_power_vote();
 }
 
-PCIeCoreWriter::~PCIeCoreWriter() { release_power_vote(); }
+PCIeCoreWriter::~PCIeCoreWriter() {
+    window_.reset();
+    release_power_vote();
+}
 PCIeCoreWriter::PCIeCoreWriter(PCIeCoreWriter&&) noexcept = default;
 
 PCIeCoreWriter& PCIeCoreWriter::operator=(PCIeCoreWriter&& other) noexcept {
     if (this != &other) {
+        window_.reset();
         release_power_vote();
         window_ = std::move(other.window_);
         cluster_ = std::move(other.cluster_);
@@ -122,7 +130,8 @@ PCIeCoreWriter& PCIeCoreWriter::operator=(PCIeCoreWriter&& other) noexcept {
     return *this;
 }
 
-// The writer's chip stays at full power while any writer to it is alive. The owner process claims it too while its
+// The writer's chip stays at full power while any writer to it is alive. A claim belongs to this process's handle to
+// the chip, so it is one per chip whatever the number of writers. The owner process claims the chip too while its
 // device is open, so the vote matters when the owner has closed or released its chips first.
 void PCIeCoreWriter::acquire_power_vote() {
     const auto chip_id = static_cast<int>(device_id_);
@@ -140,7 +149,12 @@ void PCIeCoreWriter::release_power_vote() noexcept {
     }
     const auto chip_id = static_cast<int>(device_id_);
     std::lock_guard lock(power_vote_mutex());
-    if (--writers_per_chip()[chip_id] != 0) {
+    uint32_t& writers = writers_per_chip()[chip_id];
+    if (writers == 0) {
+        log_warning(tt::LogMetal, "PCIeCoreWriter: chip {} has no power vote to release", chip_id);
+        return;
+    }
+    if (--writers != 0) {
         return;
     }
     try {
