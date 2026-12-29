@@ -5131,7 +5131,7 @@ RING_JOINT_TRACE_REGION_SIZE = 32 * 1024 * 1024
     ],
 )
 @pytest.mark.parametrize("k_splits", [1, 3], ids=["unsplit", "ksplit"])
-def test_ring_joint_metadata_trace_replay_mixed_sliding_dense_three_semaphores(
+def test_ring_joint_metadata_trace_replay_mixed_sliding_dense(
     prefix_kind, halo_slots, sliding_window_size, k_splits
 ):
     """Replay changing prefixes and slots; undersized halos use the bounded fallback. The dense layer's 32 units
