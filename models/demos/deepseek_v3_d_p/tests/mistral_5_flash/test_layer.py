@@ -12,9 +12,14 @@ import torch
 
 import ttnn
 from models.demos.common.prefill.prefill_chunk import EMPTY_CHUNK, PrefillChunk
-from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.replay import load_only, read, replay_input
+from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.replay import load_only
 from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.state import stage_reader
-from models.demos.deepseek_v3_d_p.tests.prefill_cases.execution import interleaved_errors
+from models.demos.deepseek_v3_d_p.tests.prefill_cases.execution import (
+    interleaved_errors,
+    offset_slots,
+    read_shards,
+    rows_to_mesh,
+)
 from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_5_flash import flash_stage_mesh, requires_checkpoint
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import CHUNK
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.transformer import FlashDecoderStage
@@ -39,7 +44,12 @@ def test_terminal_state_matches_full_layer(mesh_device, device_params, monkeypat
     decoder, state, read_state = _dense_tail(mesh, cfg, monkeypatch, layers=1, users=8, width=4)
     (last,) = decoder.layers
     rng = torch.Generator().manual_seed(516)
-    parts = [replay_input(mesh, torch.randn((3 * 97, 5632), generator=rng)) for _ in range(4)]
+
+    def part():
+        rows = torch.randn(97, cfg["num_residual_streams"], cfg["hidden_size"], generator=rng)
+        return rows_to_mesh(mesh, rows.repeat(-(-CHUNK // len(rows)), 1, 1)[:CHUNK], 0)
+
+    parts = [part() for _ in range(4)]
     packed = ttnn.concat(parts, dim=2)
     cases = [
         [PrefillChunk(0, 0, CHUNK)],
@@ -62,10 +72,7 @@ def test_terminal_state_matches_full_layer(mesh_device, device_params, monkeypat
     for request in cases:
         expected = {c.slot_id: c.actual_end for c in request if not c.is_empty}
         for only in (False, True):
-            chunks = [
-                PrefillChunk(c.slot_id + 4, c.actual_start, c.actual_end) if only and not c.is_empty else c
-                for c in request
-            ]
+            chunks = offset_slots(request, 4) if only else request
             prefixes = {c.slot_id: c.actual_start for c in reversed(chunks) if not c.is_empty}
             acks = []
             with monkeypatch.context() as patch:
@@ -197,9 +204,8 @@ def test_interleaved_split_stage(mesh_device, device_params, monkeypatch, cfg):
 
     def run(slot, step):
         rng = torch.Generator().manual_seed(321 + step + 2 * (slot % 2))
-        hidden = replay_input(
-            mesh_device, torch.randn((CHUNK, cfg["num_residual_streams"], cfg["hidden_size"]), generator=rng)
-        )
+        rows = torch.randn(CHUNK, cfg["num_residual_streams"], cfg["hidden_size"], generator=rng)
+        hidden = rows_to_mesh(mesh_device, rows, 0)
         start = step * CHUNK
         chunks = [PrefillChunk(slot, start, start + CHUNK)]
         for part in (full,) if slot < 2 else (left, right):
@@ -207,7 +213,7 @@ def test_interleaved_split_stage(mesh_device, device_params, monkeypatch, cfg):
             assert updated == {slot: start + CHUNK}
             if part is left:
                 hidden = ttnn.clone(hidden)
-        return read(hidden)
+        return read_shards(hidden)
 
     failures = interleaved_errors(run, 2, 2, 0.9999, 0.99)
     assert not failures, failures

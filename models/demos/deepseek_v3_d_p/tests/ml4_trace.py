@@ -17,8 +17,9 @@ import torch
 import ttnn
 from models.demos.common.prefill.chunk_layout import rotated_chunk_positions
 from models.demos.common.prefill.prefill_chunk import PrefillChunk
-from models.demos.common.prefill.runners.runner_utils import SP_AXIS, TP_AXIS
+from models.demos.common.prefill.runners.runner_utils import SP_AXIS
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4.checkpoint import INDEX_FILE
+from models.demos.deepseek_v3_d_p.tests.prefill_cases.execution import rows_to_mesh, trace_tokens
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_large_4 import MistralLarge4Adapter
 
 ADAPTER = MistralLarge4Adapter()
@@ -47,15 +48,6 @@ def trace_reader():
     return module.ChunkedTraceReader(TRACE_DIR)
 
 
-def rows_to_mesh(mesh_device, rows: torch.Tensor):
-    """Host rows ``[chunk, hidden]`` as the block's input: rows over SP, hidden over TP, bf16 tiles in DRAM."""
-    from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import chunk_to_device
-
-    dims = [None, None]
-    dims[SP_AXIS], dims[TP_AXIS] = -2, -1
-    return chunk_to_device(mesh_device, rows.to(torch.bfloat16).reshape(1, 1, *rows.shape), tuple(dims))
-
-
 # Shift only the resumed suffix. Stale KV left by the first request must fail the comparison.
 _CHUNKS = [(0, 2560, 0), (2560, 5120, 0), (5120, 7680, 0), (3616, 6176, 1), (6176, 6487, 1)]
 
@@ -66,8 +58,14 @@ def _trace_inputs(rt, first):
         md = json.loads((TRACE_DIR / "metadata.json").read_text())
         token_ids = (md["token_ids"] + md["completion_token_ids"])[:tokens]
         assert len(token_ids) == tokens
-    else:
-        hidden = trace_reader().get_decoder_input(first, rows=slice(0, tokens)).float()
+
+        def ids_for(i, c):
+            start, end, shift = _CHUNKS[i]
+            assert (c.actual_start, c.actual_end) == (start, end)
+            return token_ids[start + shift : end + shift]
+
+        return trace_tokens(rt, ids_for)
+    hidden = trace_reader().get_decoder_input(first, rows=slice(0, tokens)).float()
 
     def inputs(i, chunks):
         (c,) = chunks
@@ -75,12 +73,9 @@ def _trace_inputs(rt, first):
         assert (c.actual_start, c.actual_end) == (start, end)
         sp = rt.config.sp_factor
         positions = torch.tensor(rotated_chunk_positions(start, sp, rt.config.chunk_size // sp)).flatten()
-        if first == 0:
-            ids = [token_ids[p + shift] if p < end else 0 for p in positions.tolist()]
-            return lambda: rt.make_chunk_input(ids)
         rows = torch.zeros(rt.config.chunk_size, hidden.shape[-1])
         rows[positions < end] = hidden[positions[positions < end] + shift]
-        return lambda: rows_to_mesh(rt.mesh_device, rows)
+        return lambda: rows_to_mesh(rt.mesh_device, rows, SP_AXIS)
 
     return inputs
 
