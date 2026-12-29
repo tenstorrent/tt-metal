@@ -53,7 +53,7 @@ Shipped configs, in `tests/didt/runner_configs/`:
 |---|---|---|
 | `daily` | `nd:minimal` with `throttle` and `pin_core` | exabox health check `daily` |
 | `weekly` | every step; last the NOC data integrity steps `nd:noc-from-*` (all five in the C++ tool `tools/diagnostics/noc_integrity`; `vf_sweep` sweeps ND, a hang is reported as HANG) | exabox health check `weekly` and `full`; the default |
-| `install` | a copy of `weekly` (a test keeps them equal); kept apart because the two may diverge | deployment tests `test_runner.sh` (all steps, NOC integrity included) |
+| `install` | a copy of `weekly` (a test keeps them equal); kept apart because the two may diverge | exabox health check `install`, which the deployment test suite `test_runner.sh` runs (all steps, NOC integrity included) |
 
 ### Results
 

@@ -531,7 +531,7 @@ struct QuantMath {
     }
 };
 
-// Math of op::Quant<TO>: F32 operand and scale, Int32 result in TO; a SrcS use must state SM32.
+// Math of op::Quant<TO>: F32 operand and scale, Int32 result in TO; a SrcS use must state I32.
 // Call QuantMath::init first: init() takes no values, so it cannot program the zero point.
 template <sfpi::DataLayout TO, sfpi::DataLayout LAYOUT>
 struct math_for<op::Quant<TO>, LAYOUT> {

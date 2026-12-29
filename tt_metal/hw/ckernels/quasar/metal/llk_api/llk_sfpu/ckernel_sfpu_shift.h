@@ -78,7 +78,7 @@ struct BinaryLeftShiftMath {
     }
 };
 
-/** @brief Math of op::BinaryLeftShift: I32 and U16 two's complement, SM32 sign-magnitude (SrcS Int32). */
+/** @brief Math of op::BinaryLeftShift: I32 and U16 two's complement, SM32 sign-magnitude (Dest after the FPU). */
 template <sfpi::DataLayout LAYOUT>
 struct math_for<op::BinaryLeftShift, LAYOUT> {
     using type = std::conditional_t<
@@ -158,7 +158,7 @@ struct BinaryRightShiftMath {
     }
 };
 
-/** @brief Math of op::BinaryRightShift: I32 and U16 two's complement, SM32 sign-magnitude (SrcS Int32). */
+/** @brief Math of op::BinaryRightShift: I32 and U16 two's complement, SM32 sign-magnitude (Dest after the FPU). */
 template <sfpi::DataLayout LAYOUT>
 struct math_for<op::BinaryRightShift, LAYOUT> {
     using type = std::conditional_t<
@@ -242,7 +242,7 @@ struct LogicalRightShiftMath {
     }
 };
 
-/** @brief Math of op::LogicalRightShift: I32 and U16 two's complement, SM32 sign-magnitude (SrcS Int32). */
+/** @brief Math of op::LogicalRightShift: I32 and U16 two's complement, SM32 sign-magnitude (Dest after the FPU). */
 template <sfpi::DataLayout LAYOUT>
 struct math_for<op::LogicalRightShift, LAYOUT> {
     using type = std::conditional_t<
@@ -316,7 +316,7 @@ struct ClampedLogicalRightShiftMath {
     }
 };
 
-/** @brief Math of op::ClampedLogicalRightShift: I32 two's complement, SM32 sign-magnitude (SrcS Int32). */
+/** @brief Math of op::ClampedLogicalRightShift: I32 two's complement, SM32 sign-magnitude (Dest after the FPU). */
 template <sfpi::DataLayout LAYOUT>
 struct math_for<op::ClampedLogicalRightShift, LAYOUT> {
     using type = std::conditional_t<

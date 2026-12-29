@@ -35,7 +35,7 @@ struct RsubIntMath {
     }
 };
 
-/** @brief Math of op::RsubInt: I32 and U16 two's complement, SM32 sign-magnitude (SrcS Int32). */
+/** @brief Math of op::RsubInt: I32 and U16 two's complement, SM32 sign-magnitude (Dest after the FPU). */
 template <sfpi::DataLayout LAYOUT>
 struct math_for<op::RsubInt, LAYOUT> {
     using type = std::conditional_t<
@@ -98,7 +98,7 @@ struct RsubScalarIntMath {
     }
 };
 
-/** @brief Math of op::RsubScalarInt: I32 two's complement, SM32 sign-magnitude (SrcS Int32); value: the scalar. */
+/** @brief Math of op::RsubScalarInt: I32 two's complement, SM32 sign-magnitude (FPU Dest); value: the scalar. */
 template <sfpi::DataLayout LAYOUT>
 struct math_for<op::RsubScalarInt, LAYOUT> {
     using type = std::conditional_t<

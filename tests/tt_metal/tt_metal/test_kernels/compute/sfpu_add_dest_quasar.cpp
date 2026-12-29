@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Two-input SFPU op on Dest: copy two tiles to Dest, add them into a third Dest tile, pack. out = in + in1.
+// MATH lends the Dest section to the SFPU TRISC for the add.
 // Bindings: dfb::in CONSUMER; dfb::in1 CONSUMER; dfb::out PRODUCER.
 
 #include <cstdint>
@@ -39,7 +40,9 @@ void kernel_main() {
         copy_init(in1_id);
         copy_tile(in1_id, /*in_tile_index=*/0, /*dst_tile_index=*/1);
         tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
+        tile_regs_borrow<DstClient::MATH, DstClient::SFPU>();
         AddOp::tile(/*idst0=*/0, /*idst1=*/1, /*odst=*/2);  // Dest[2] = Dest[0] + Dest[1]
+        tile_regs_return<DstClient::MATH, DstClient::SFPU>();
         tile_regs_commit();
         tile_regs_wait();
         pack_tile(/*ifrom_dst=*/2, out_id);
