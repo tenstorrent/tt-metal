@@ -710,7 +710,9 @@ def method_of(config: Mapping[str, Any]) -> str:
 
 def _validate_model_component(model: Any, device: Any, source: str) -> dict[str, Any]:
     """Validate ``components.model``: built-in or external provider, runner/placement, ``reduce_dtype``, and options."""
-    from .config import read_precision, read_transformer
+    from ttml.common.utils import validate_precision
+
+    from .config import read_transformer
 
     if not isinstance(model, Mapping) or not model:
         raise ValueError(f"{source}: components.model must be a non-empty mapping")
@@ -757,7 +759,7 @@ def _validate_model_component(model: Any, device: Any, source: str) -> dict[str,
             raise ValueError(f"{source}: components.model.reduce_dtype must be a non-empty string")
         reduce_dtype = raw_reduce.strip()
         try:
-            read_precision({"training_config": {"precision": {"reduce_dtype": reduce_dtype}}})
+            validate_precision({"reduce_dtype": reduce_dtype})
         except (TypeError, ValueError, RuntimeError) as error:
             raise ValueError(f"{source}: components.model.reduce_dtype: {error}") from None
         normalized["reduce_dtype"] = reduce_dtype
@@ -766,7 +768,7 @@ def _validate_model_component(model: Any, device: Any, source: str) -> dict[str,
 
 def _validate_optimizer_component(opt: Any, source: str) -> dict[str, Any]:
     """Validate ``components.optimizer``: built-in or external ``type``, ``master_dtype``, and ``options``."""
-    from .config import read_precision
+    from ttml.common.utils import validate_precision
 
     if not isinstance(opt, Mapping) or not opt:
         raise ValueError(f"{source}: components.optimizer must be a non-empty mapping")
@@ -785,7 +787,7 @@ def _validate_optimizer_component(opt: Any, source: str) -> dict[str, Any]:
             raise ValueError(f"{source}: components.optimizer.master_dtype must be a non-empty string")
         master_dtype = raw_master.strip()
         try:
-            read_precision({"training_config": {"precision": {"master_dtype": master_dtype}}})
+            validate_precision({"master_dtype": master_dtype})
         except (TypeError, ValueError, RuntimeError) as error:
             raise ValueError(f"{source}: components.optimizer.master_dtype: {error}") from None
         normalized["master_dtype"] = master_dtype
