@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cstdint>
+#include <utility>
 
 #include "ckernel_sfpu.h"
 #include "llk_sfpu/ckernel_sfpu_add_top_row.h"
@@ -903,6 +904,23 @@ void call_unary_sfpu_operation_init(std::uint32_t math_format)
 }
 
 /**
+ * Calls functor with the TensorShape an llk::sfpu op class walks for this test's ITERATIONS and vector_mode.
+ * A test that covers the whole tile in one call passes DEST_TILE_SIZE_VECTORS iterations, which for an op class is
+ * VectorMode::RC at MAX_FACE_VECTORS per face. Any other count is per face and keeps vector_mode.
+ *
+ * @tparam ITERATIONS Number of SFPU iterations, as passed to call_unary_sfpu_operation()
+ * @param vector_mode Faces to walk; ignored when ITERATIONS covers the whole tile
+ * @param functor Reads the shape as decltype(shape)::value
+ */
+template <int ITERATIONS, typename Functor>
+inline __attribute__((always_inline)) void with_op_class_shape(const VectorMode vector_mode, Functor&& functor)
+{
+    constexpr bool WHOLE_TILE         = ITERATIONS == static_cast<int>(llk::sfpu::DEST_TILE_SIZE_VECTORS);
+    constexpr int ITERATIONS_PER_FACE = WHOLE_TILE ? static_cast<int>(llk::sfpu::MAX_FACE_VECTORS) : ITERATIONS;
+    llk::sfpu::detail::with_legacy_shape<ITERATIONS_PER_FACE>(WHOLE_TILE ? VectorMode::RC : vector_mode, std::forward<Functor>(functor));
+}
+
+/**
  * Calls only the calculate portion of a unary SFPU operation.
  * Must be preceded by a call to call_unary_sfpu_operation_init() for the same operation.
  * Delegates to SFPU_UNARY_CALL from llk_math_eltwise_unary_sfpu_macros.h,
@@ -1541,10 +1559,8 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
     }
     else if constexpr (OPERATION == SfpuType::hardtanh)
     {
-        // 32 iterations cover the whole tile in one call, which is RC at 8 per face.
-        constexpr bool WHOLE_TILE = ITERATIONS == 32;
-        llk::sfpu::detail::with_legacy_shape<WHOLE_TILE ? 8 : ITERATIONS>(
-            WHOLE_TILE ? VectorMode::RC : vector_mode,
+        with_op_class_shape<ITERATIONS>(
+            vector_mode,
             [&](auto shape) __attribute__((always_inline))
             { llk::sfpu::Hardtanh::execute<DST_SYNC_MODE, decltype(shape)::value>(dst_index, dst_index + SFPU_INPUT_OFFSET, CLAMP_MIN_FP32, CLAMP_MAX_FP32); });
     }
@@ -1676,10 +1692,8 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
     {
         // leaky_relu_tile runs on the Prelu op class.
         constexpr std::uint32_t slope = OPERATION == SfpuType::prelu ? 0x3e800000u /* 0.25f */ : 0x3dcccccdu /* 0.1f */;
-        // 32 iterations cover the whole tile in one call, which is RC at 8 per face.
-        constexpr bool WHOLE_TILE = ITERATIONS == 32;
-        llk::sfpu::detail::with_legacy_shape<WHOLE_TILE ? 8 : ITERATIONS>(
-            WHOLE_TILE ? VectorMode::RC : vector_mode,
+        with_op_class_shape<ITERATIONS>(
+            vector_mode,
             [&](auto shape) __attribute__((always_inline))
             { llk::sfpu::Prelu::execute<DST_SYNC_MODE, decltype(shape)::value>(dst_index, dst_index + SFPU_INPUT_OFFSET, slope); });
     }

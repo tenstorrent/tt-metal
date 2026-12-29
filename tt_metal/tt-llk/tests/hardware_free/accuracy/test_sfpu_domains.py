@@ -583,7 +583,7 @@ def test_hardtanh_golden_matches_the_clamp_golden():
     """Hardtanh's golden must stay Clamp's golden -- pin the identity.
 
     Both ops bind metal kernels that are the same SFPSWAP max-then-min composition
-    (calculate_clamp's unary_max_min chain; calculate_hardtanh's sfpi::clamp), so one
+    (calculate_clamp's unary_max_min chain; the hardtanh kernel's sfpi::clamp), so one
     golden -- sfpu_clamp -- models both. If either golden is ever remodelled
     independently, the divergence surfaces here.
     """
