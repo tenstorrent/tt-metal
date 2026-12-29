@@ -157,6 +157,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t num_faces       = params.num_faces;
     const std::uint32_t DST_INDEX       = params.DST_INDEX;
 #endif
+    const ckernel::TensorShape tensor_shape = ckernel::tensor_shape_from_num_faces(TEST_FACE_R_DIM, num_faces);
     DataFormat src_format = static_cast<DataFormat>(formats.math);
 
     // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
@@ -171,7 +172,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
         if constexpr (!unpack_to_dest)
         {
-            _llk_math_eltwise_unary_datacopy_init_<DATA_COPY_TYPE, is_fp32_dest_acc_en>(num_faces * TEST_FACE_R_DIM, 1 /*num_matrices*/);
+            _llk_math_eltwise_unary_datacopy_init_<DATA_COPY_TYPE, is_fp32_dest_acc_en>(tensor_shape);
         }
         // SFPU uses ADDR_MOD_7 and does not overwrite the datacopy MOP's
         // ADDR_MOD_0/1 or bank-0 programming, so both initializers can remain in

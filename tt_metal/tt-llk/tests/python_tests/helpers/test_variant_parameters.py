@@ -233,8 +233,9 @@ class SFPU_BCAST_DIM(TemplateParameter):
     ``quasar/eltwise_binary_sfpu_quasar_test.cpp``.
 
     Distinct from :class:`BROADCAST_TYPE`, which selects unpack-A broadcast on
-    the pairing kernel. ``None_`` is unused by the 3-tile kernel; pairing and
-    add_top_row pass it so every binary-SFPU variant emits the same CSV column.
+    the pairing kernel. ``None_`` is unused by the bcast kernel (whose 3 to 5 tile
+    layout follows ``SFPU_BCAST_NORMALIZE``); pairing and add_top_row pass it so every
+    binary-SFPU variant emits the same CSV column.
     """
 
     sfpu_bcast_dim: BroadcastType = BroadcastType.None_
@@ -280,6 +281,31 @@ class SFPU_BCAST_KERNEL(TemplateParameter):
                 f"constexpr std::uint32_t SFPU_BCAST_KERNEL = {int(self.kernel)};",
                 f"constexpr std::uint32_t SFPU_BCAST_DATA_BAND = {self.data_band};",
                 f"constexpr std::uint32_t SFPU_BCAST_BCAST_BAND = {self.bcast_band};",
+            ]
+        )
+
+
+@dataclass
+class SFPU_BCAST_SCALAR(TemplateParameter):
+    """``sfpu_mul_bcast_scalar`` arguments for ``quasar/sfpu_binary_bcast_forms_quasar_test.cpp``.
+
+    ``sfpu_bcast_tiles`` are the Dest operand tiles T0..T2 (data, scalar, data; see the C++ header comment)
+    plus a filler fourth tile; the iterations and vector mode are the ``sfpu_mul_bcast_scalar`` arguments.
+    """
+
+    sfpu_bcast_tiles: tuple = (0, 1, 2, 3)
+    sfpu_bcast_scalar_iterations: int = 8
+    sfpu_bcast_vector_mode: VectorMode = VectorMode.RC
+
+    def convert_to_cpp(self) -> str:
+        t0, t1, t2, _ = self.sfpu_bcast_tiles
+        return "\n".join(
+            [
+                f"constexpr std::uint32_t SFPU_BCAST_T0 = {t0};",
+                f"constexpr std::uint32_t SFPU_BCAST_T1 = {t1};",
+                f"constexpr std::uint32_t SFPU_BCAST_T2 = {t2};",
+                f"constexpr int SFPU_BCAST_SCALAR_ITERATIONS = {self.sfpu_bcast_scalar_iterations};",
+                f"constexpr auto SFPU_BCAST_VECTOR_MODE = {self.sfpu_bcast_vector_mode.cpp_enum_value};",
             ]
         )
 
@@ -658,12 +684,20 @@ class RAND_RANGE(TemplateParameter):
 
 @dataclass
 class RAND_SEED(TemplateParameter):
-    """rand PRNG seed; emitted as a macro over the dispatcher default."""
+    """rand seed; emitted as a macro over the dispatcher default."""
 
     rand_seed: int = 0x12345678
 
     def convert_to_cpp(self) -> str:
         return f"#define RAND_SEED {self.rand_seed:#010x}u"
+
+
+@dataclass
+class RAND_NO_INIT(TemplateParameter):
+    """Skip init_rand: rand continues the persistent (GPR) stream, as after ttnn.manual_seed."""
+
+    def convert_to_cpp(self) -> str:
+        return "#define RAND_NO_INIT"
 
 
 @dataclass
@@ -868,6 +902,21 @@ class SFPU_CUMSUM_COMPENSATED(TemplateParameter):
 
     def convert_to_cpp(self) -> str:
         return f"#define SFPU_CUMSUM_COMPENSATED {int(self.cumsum_compensated)}"
+
+
+@dataclass
+class SFPU_INPUT_OFFSET(TemplateParameter):
+    """Dest tile the unary op reads, relative to the one it writes.
+
+    0: in place, on every tile. Otherwise the op runs once per Dest block and writes tile 2
+    (OUT_OF_PLACE_TILE in eltwise_unary_sfpu_test.cpp), which only the llk::sfpu op classes
+    support. A macro for the same reason as :class:`SFPU_SCAN_CHAIN`.
+    """
+
+    input_offset: int = 0
+
+    def convert_to_cpp(self) -> str:
+        return f"#define SFPU_INPUT_OFFSET ({self.input_offset})"
 
 
 @dataclass
@@ -1417,8 +1466,7 @@ class REINIT_MODE(TemplateParameter):
 class CLOBBER_OP(TemplateParameter):
     """Op run between reduce init and reinit to overwrite the reduce MOP/addrmods
     (reconfig-escape guard for the reinit paths):
-    0=none, 1=eltwise binary (all addrmods + MOP), 2=minimal_safe (ADDR_MOD_1/2/6 only),
-    3=addrmod_all (ADDR_MOD_1/2/3/6).
+    0=none, 1=eltwise binary (all addrmods + MOP), 2=addrmod_3 (ADDR_MOD_3 only), 3=addrmod_all (ADDR_MOD_1/2/3).
     """
 
     clobber_op: int = 0
@@ -1559,6 +1607,16 @@ class UNPACKER_ENGINE_SEL(TemplateParameter):
 
     def convert_to_cpp(self) -> str:
         return f"constexpr std::uint32_t UNPACKER_ENGINE_SEL = p_unpacr::{self.unpacker_engine_sel.value};"
+
+
+@dataclass
+class DENSE_TILES(TemplateParameter):
+    """Reduce writes its result in the compact Dest layout of the tiny output tile."""
+
+    dense_tiles: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return f"constexpr bool DENSE_TILES = {str(self.dense_tiles).lower()};"
 
 
 @dataclass
@@ -1909,6 +1967,15 @@ class TOPK_XL_COPY(TemplateParameter):
 
     def convert_to_cpp(self) -> str:
         return "#define TOPK_XL_COPY_ONLY 1" if self.copy_only else ""
+
+
+@dataclass
+class TOPK_XL_CHECK_COPY_HANDOFF(TemplateParameter):
+    """Makes a copy-only ``topk_xl_test.cpp`` hold back a partial 32-bit tile's padding sources
+    and assert that math has not finished the tile's copy yet."""
+
+    def convert_to_cpp(self) -> str:
+        return "#define TOPK_XL_CHECK_COPY_HANDOFF 1"
 
 
 @dataclass

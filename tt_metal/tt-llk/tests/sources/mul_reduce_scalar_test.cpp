@@ -84,10 +84,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
             formats.unpack_B_src,
             formats.unpack_A_dst,
             formats.unpack_B_dst,
-            FACE_R_DIM,
-            FACE_R_DIM,
-            DEFAULT_TENSOR_SHAPE.total_num_faces(),
-            DEFAULT_TENSOR_SHAPE.total_num_faces());
+            ckernel::DEFAULT_TENSOR_SHAPE,
+            ckernel::DEFAULT_TENSOR_SHAPE);
 
         // Poison op (see the file header).
         const std::uint32_t poison_tile_bytes = SCALE_DATUM_SIZE(formats.unpack_A_src, DEFAULT_TENSOR_SHAPE.total_tensor_size());
@@ -98,8 +96,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
             const std::uint32_t poison_b = L1_ADDRESS(buffer_A[tile_cnt] + (POISON_TILES + i) * poison_tile_bytes);
             _llk_unpack_AB_<BroadcastType::NONE>(poison_a, poison_b);
         }
-        _llk_unpack_reconfig_tile_shape_srca_(0 /*tile_size*/, tensor_shape.face_r_dim, tensor_shape.total_num_faces());
-        _llk_unpack_reconfig_tile_shape_srcb_(0 /*tile_size*/, tensor_shape.face_r_dim, tensor_shape.total_num_faces());
+        _llk_unpack_reconfig_tile_shape_srca_(0 /*tile_size*/, tensor_shape);
+        _llk_unpack_reconfig_tile_shape_srcb_(0 /*tile_size*/, tensor_shape);
 
         // mul_reduce_scalar_init: unpack A and B, no broadcast/transpose.
         _llk_unpack_AB_init_<BroadcastType::NONE>(tensor_shape, ckernel::Transpose::None);
@@ -319,8 +317,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         // Blackhole-only test: call the pack LLKs directly (the _wrapper_ helpers exist
         // only to paper over the WH/BH signature split for dual-arch tests).
         // compute_kernel_hw_startup
-        _llk_pack_hw_configure_<is_fp32_dest_acc_en, PackMode::Default>(
-            formats.pack_src, formats.pack_dst, tile_size, tensor_shape.face_r_dim, tensor_shape.total_col_dim(), num_faces, partial_face);
+        _llk_pack_hw_configure_<is_fp32_dest_acc_en, PackMode::Default>(formats.pack_src, formats.pack_dst, tile_size, tensor_shape, partial_face);
 
         // No-src init: packer strides are owned by the hw-configure above, so skip re-programming them here.
         _llk_pack_init_<PackMode::Default, false /* zero_output */, false /* skip_addrmod_config */, true /* skip_packer_strides */>(

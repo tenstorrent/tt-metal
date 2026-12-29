@@ -103,11 +103,14 @@ for (size_t i = 0; i < n_elements_per_tile; ++i) {
     src1_vec[i] = bfloat16(dist2(rng));
 }
 
-EnqueueWriteMeshBuffer(cq, src0_dram_buffer, src0_vec, false);
-EnqueueWriteMeshBuffer(cq, src1_dram_buffer, src1_vec, false);
+std::vector<bfloat16> src0_tiled = tilize_nfaces(src0_vec, tt::constants::TILE_HEIGHT, tt::constants::TILE_WIDTH);
+std::vector<bfloat16> src1_tiled = tilize_nfaces(src1_vec, tt::constants::TILE_HEIGHT, tt::constants::TILE_WIDTH);
+
+EnqueueWriteMeshBuffer(cq, src0_dram_buffer, src0_tiled, false);
+EnqueueWriteMeshBuffer(cq, src1_dram_buffer, src1_tiled, false);
 ```
 
-Next, we create two source vectors, each loaded with a constant value, before queueing the command to feed it to the corresponding DRAM buffers using `EnqueueWriteMeshBuffer`.
+Next, we fill two source vectors with random values. Each holds one 32x32 tile in row-major order, but the device stores a tile as four 16x16 faces, so `tilize_nfaces` (from `tt-metalium/data_formats/tilize_utils.hpp`) converts each to that tiled layout. We then queue the commands that feed the tiled copies to the corresponding DRAM buffers using `EnqueueWriteMeshBuffer`. The row-major vectors are kept for checking the result.
 
 ``` cpp
 SetRuntimeArgs(program, binary_reader_kernel_id, core, {src0_dram_buffer->address(), src1_dram_buffer->address()});
@@ -190,8 +193,9 @@ At this point, the results of the addition are computed and stored in the circul
 
 ``` cpp
 std::vector<bfloat16> result_vec;
-distributed::ReadShard(cq, result_vec, dst_dram_buffer, distributed::MeshCoordinate(0, 0), true);
+distributed::EnqueueReadMeshBuffer(cq, result_vec, dst_dram_buffer, true);
+result_vec = untilize_nfaces(result_vec, tt::constants::TILE_HEIGHT, tt::constants::TILE_WIDTH);
 mesh_device->close();
 ```
 
-When the program is finished with execution, the output data is stored in the DRAM and must be read from the device using `ReadShard`.
+When the program is finished with execution, the output data is stored in the DRAM and must be read from the device using `EnqueueReadMeshBuffer`, which resizes `result_vec` to hold the whole buffer; its last argument makes the read blocking. The result comes back in the tiled layout, so `untilize_nfaces` converts it back to row-major before it is compared with the source vectors.

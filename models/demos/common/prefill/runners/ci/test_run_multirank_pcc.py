@@ -50,7 +50,7 @@ def record(kind):
     prefix = f"{time.monotonic_ns():020d}-"
     with tempfile.NamedTemporaryFile(mode="w", prefix=prefix, suffix=".json", dir=root / "records", delete=False) as f:
         selected_env = {key: value for key, value in os.environ.items()
-                        if key.startswith(("PREFILL_", "DFLASH_", "TEST_", "TT_MESH_", "TT_METAL_OPERATION_", "OMPI_COMM_WORLD_RANK"))}
+                        if key.startswith(("PREFILL_", "GLM54_", "DFLASH_", "TEST_", "TT_MESH_", "TT_METAL_OPERATION_", "OMPI_COMM_WORLD_RANK"))}
         json.dump({"kind": kind, "args": args, "env": selected_env}, f)
 
 def shell_command():
@@ -334,12 +334,15 @@ class MultirankPccHarnessTests(unittest.TestCase):
             "kimi_k3_1.json",
             "kimi_k3_1_packed.json",
             "kimi_k3_1_dflash.json",
+            "kimi_k3_1_dflash_packed.json",
+            "kimi_k3_1_dflash_packed4.json",
             "glm53.json",
             "glm53_4x4.json",
             "glm53_4x4_packed.json",
             "glm53_mtp_kv_share.json",
             "glm53_mtp_kv_share_packed.json",
             "glm54.json",
+            "glm54_mtp_kv_share.json",
             "mistral_large_4_4x4.json",
         ):
             shutil.copyfile(REPO / MANIFESTS / name, manifest_dir / name)
@@ -869,7 +872,6 @@ class MultirankPccHarnessTests(unittest.TestCase):
                 self.assertTrue(runner["PREFILL_MANIFEST"].endswith(f"manifests/{manifest}"))
                 self.assertEqual(runner["PREFILL_STAGE_HOSTS"], "1,2,1,2,1,2,1,2")
                 self.assertEqual(runner["PREFILL_FABRIC_MODE"], "2d_torus_xy")
-                self.assertEqual(runner["PREFILL_FUSED_RMSNORM"], "0")
                 self.assertNotIn("PREFILL_LAYER_ACK_D2H", runner)
                 self.assert_kimi_4x4_cache_check(result, records, "kimi_k3_1")
                 producer_mpi = [r for r in records if r["kind"] == "mpi" and "prefill_producer" in r["args"][-1]]
@@ -891,6 +893,33 @@ class MultirankPccHarnessTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
                 self.assertIn("--variant packed runs the 4x4 configs", result.stderr)
                 self.assertFalse([r for r in records if r["kind"] in ("runner", "producer")])
+
+    def test_kimi_k3_1_dflash_packed_sc4_rr(self):
+        for variant, n, users, probes in (
+            ("dflash_packed", 2, 97, "5632,8192"),
+            ("dflash_packed4", 4, 94, "5632,1024,1536,8192"),
+        ):
+            with self.subTest(variant=variant):
+                result, records = self.run_harness(
+                    "kimi_k3_1",
+                    config="sc4_rr",
+                    hosts=self.SC4_HOSTS,
+                    args=["--variant", variant],
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                runner = self.one_record(records, "runner")["env"]
+                producer = self.one_record(records, "producer")["env"]
+                manifest = runner["PREFILL_MANIFEST"]
+                self.assertTrue(manifest.endswith(f"manifests/kimi_k3_1_{variant}.json"))
+                self.assertEqual(manifest, producer["PREFILL_PRODUCER_MANIFEST"])
+                env = json.loads(Path(manifest).read_text())["env"]
+                self.assertEqual(int(env["PREFILL_NUM_USERS"]), users)
+                self.assertEqual(int(env["PREFILL_FORWARD_TOKENS_BUDGET"]), n * int(env["PREFILL_CHUNK_SIZE"]))
+                self.assertEqual(producer["PREFILL_DFLASH_PCC_TOKENS"], probes)
+                self.assertEqual(producer["PREFILL_DFLASH_PCC"], "0.85")
+                self.assertEqual(runner["DFLASH_HF_MODEL"], producer["DFLASH_HF_MODEL"])
+                self.assertEqual(len([r for r in records if r["kind"] == "dflash_table_check"]), 1)
+                self.assertIn("PCC GATE PASS", result.stdout)
 
     def test_kimi_k3_1_dflash_sc4_rr_and_refusals(self):
         """Only the calibrated sc4_rr layout may launch the K3.1 DFlash2 CI leg."""
@@ -1302,19 +1331,23 @@ class MultirankPccHarnessTests(unittest.TestCase):
         self.assertEqual(probes, glm[glm.index("--probe-chunks") + 1])
 
     def test_glm54_sc4_is_a_perf_only_run_of_four_8x4_stages_with_mtp(self):
-        result, records = self.run_harness("glm54")
+        source = "/weka/released checkpoint"
+        cache = "/weka/released cache"
+        result, records = self.run_harness("glm54", extra_env={"GLM54_HF_MODEL": source, "PREFILL_TTNN_CACHE": cache})
         output = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, output)
         launch = self.one_record(records, "runner_launch")["args"]
         self.assertTrue(launch[launch.index("--mesh-graph-descriptor") + 1].endswith("ci/sc4_mgd.textproto"))
         runner = self.one_record(records, "runner")["env"]
-        self.assertTrue(runner["PREFILL_MANIFEST"].endswith("manifests/glm54.json"))
+        self.assertTrue(runner["PREFILL_MANIFEST"].endswith("manifests/glm54_mtp_kv_share.json"))
         # The production split is the runner's default over the 106 passes: no layer counts, no 4x4 layout.
         for key in ("PREFILL_SP", "PREFILL_TP", "PREFILL_PP_LAYER_COUNTS", "PREFILL_NUM_LAYERS"):
             self.assertNotIn(key, runner, key)
         self.assertEqual(runner["PREFILL_D2D_TIMING"], "1")
-        # Slots are the manifest's, as GLM-5.3's are glm53.json's: the launcher does not override them.
+        # SC4 takes its slot count directly from the manifest.
         self.assertNotIn("PREFILL_NUM_USERS", runner)
+        manifest = json.loads(Path(runner["PREFILL_MANIFEST"]).read_text())["env"]
+        self.assertEqual(manifest["PREFILL_NUM_USERS"], "36")
         # One stock producer process on runner rank 0's host: it feeds and drains acks, no PCC, no validators.
         producer_mpi = [r for r in records if r["kind"] == "mpi" and "prefill_producer" in r["args"][-1]]
         self.assertEqual(len(producer_mpi), 1)
@@ -1326,11 +1359,13 @@ class MultirankPccHarnessTests(unittest.TestCase):
         self.assertEqual(producer["PREFILL_PRODUCER_CHUNKS"], str(1044480 // 5120))
         self.assertEqual(producer["PREFILL_NUM_USERS"], "1")
         self.assertTrue(producer["PREFILL_TRACE_DIR"].endswith("golden_traces/glm53-1020k-last5120"))
-        # GLM-5.3's production MTP settings, on both sides.
+        for command in (launch[-1], producer_mpi[0]["args"][-1]):
+            self.assertIn(r"export GLM54_HF_MODEL=/weka/released\ checkpoint;", command)
+            self.assertIn(r"export PREFILL_TTNN_CACHE=/weka/released\ cache;", command)
+            self.assertNotIn("TT_GLM53_MTP_TTNN_CACHE", command)
+        # One computed MTP level and seven decode levels, on both sides.
         for env in (runner, producer):
-            self.assertEqual((env["PREFILL_MTP_LEVELS"], env["PREFILL_MTP_DECODE_LEVELS"]), ("1", "4"))
-        # GLM-5.3's MTP cache tree, read only (the stub records no TT_GLM53_* env, so read the rank's command).
-        self.assertIn("export TT_GLM53_MTP_TTNN_CACHE=/mnt/weka/model-cache/scratch/zai-org/GLM-5.3-Cache/", launch[-1])
+            self.assertEqual((env["PREFILL_MTP_LEVELS"], env["PREFILL_MTP_DECODE_LEVELS"]), ("1", "7"))
         summary = self.one_record(records, "summary")["args"]
         # 5k, 50k, 100k, 255k, 510k and 1020k into the 204-chunk request.
         self.assertEqual(summary[summary.index("--probe-chunks") + 1], "0,9,19,50,101,203")
@@ -1338,29 +1373,36 @@ class MultirankPccHarnessTests(unittest.TestCase):
         self.assertIn("PCC GATE SKIPPED", result.stdout)
         self.assertNotIn("PCC GATE PASS", result.stdout)
 
-    def test_glm54_sc1_is_the_sc4_run_on_one_rank_with_five_slots(self):
+    def test_glm54_sc1_is_the_sc4_run_on_one_rank_with_six_slots(self):
         result, records = self.run_harness(
             "glm54",
             config="sc1",
             hosts=self.SC4_HOSTS[:1],
-            extra_env={"TEST_READY_RANKS": "1", "TEST_DISCOVERY_RANKS": "1"},
+            extra_env={
+                "TEST_READY_RANKS": "1",
+                "TEST_DISCOVERY_RANKS": "1",
+                "PREFILL_HF_MODEL": None,
+                "PREFILL_TTNN_CACHE": None,
+            },
         )
         output = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, output)
         runner = self.one_record(records, "runner")["env"]
-        self.assertTrue(runner["PREFILL_MANIFEST"].endswith("manifests/glm54.json"))
+        self.assertTrue(runner["PREFILL_MANIFEST"].endswith("manifests/glm54_mtp_kv_share.json"))
         # One 8x4 stage over all 106 passes: the runner's default, so no layout, layer count or depth override.
         for key in ("PREFILL_SP", "PREFILL_TP", "PREFILL_PP_LAYER_COUNTS", "PREFILL_NUM_LAYERS"):
             self.assertNotIn(key, runner, key)
-        # The manifest's 1M context, at the 5 slots one galaxy holds.
-        self.assertEqual((runner["PREFILL_MAX_SEQ_LEN"], runner["PREFILL_NUM_USERS"]), ("1064960", "5"))
+        # SC1 keeps the manifest's 1M context and overrides its slot count.
+        self.assertEqual((runner["PREFILL_MAX_SEQ_LEN"], runner["PREFILL_NUM_USERS"]), ("1064960", "6"))
         # As on sc4: one producer user sends the 1M request, perf only, with GLM-5.3's production MTP settings.
         producer = self.one_record(records, "producer")["env"]
         self.assertEqual(producer["PREFILL_NUM_USERS"], "1")
         self.assertEqual(producer["PREFILL_PRODUCER_CHECK_PCC"], "0")
         self.assertEqual(producer["PREFILL_PRODUCER_CHUNKS"], str(1044480 // 5120))
         for env in (runner, producer):
-            self.assertEqual((env["PREFILL_MTP_LEVELS"], env["PREFILL_MTP_DECODE_LEVELS"]), ("1", "4"))
+            self.assertEqual(env["GLM54_HF_MODEL"], "/mnt/weka/model-weights/llm/zai-org/GLM-5.4-BF16")
+            self.assertNotIn("PREFILL_TTNN_CACHE", env)
+            self.assertEqual((env["PREFILL_MTP_LEVELS"], env["PREFILL_MTP_DECODE_LEVELS"]), ("1", "7"))
         summary = self.one_record(records, "summary")["args"]
         self.assertEqual(summary[summary.index("--probe-chunks") + 1], "0,9,19,50,101,203")
         self.assertEqual(summary[summary.index("--summary-name") + 1], "glm54_sc1")

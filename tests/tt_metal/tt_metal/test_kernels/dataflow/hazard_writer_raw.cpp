@@ -29,7 +29,11 @@ void kernel_main() {
             pad[i] = pattern;
         }
     }
-    asm("fence");  // ensure the L1 writes land before the NoC reads them
+    // The stores must reach L1 before the NoC reads the scratchpad. A fence doesn't ensure that (it is a no-op on
+    // Wormhole, and on Blackhole it only drains the store queue). Read back the last stored word and use the value:
+    // the load is answered only after the store lands, and the next instruction waits for the load.
+    const uint32_t last = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(&pad[n - 1]);
+    asm volatile("addi x0, %0, 0" ::"r"(last) : "memory");
 
     if (stall_cycles) {
         riscv_wait(stall_cycles);

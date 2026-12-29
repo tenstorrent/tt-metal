@@ -213,6 +213,42 @@ def validate_media_refs(refs, chunks) -> None:
         prev = r
 
 
+def max_live_chunks(cfg) -> int:
+    """Each user can supply at most one contiguous run fitting in its KV slot."""
+    return min(cfg.forward_chunks, cfg.num_users * (cfg.max_seq_len // cfg.chunk_size))
+
+
+def partial_chunk_counts(cfg) -> range:
+    """Reachable occupancies needing a shape in addition to the full-capacity fallback."""
+    return range(1, min(cfg.forward_chunks, max_live_chunks(cfg) + 1))
+
+
+def packed_warmup_plan(cfg, *, specialize: bool) -> list:
+    """Warm initial fill, cache read, ragged end and each other reachable specialized height."""
+    chunk, capacity = cfg.chunk_size, cfg.forward_chunks
+    per_slot = cfg.max_seq_len // chunk
+    top = max_live_chunks(cfg)
+    if top < 1:
+        raise ValueError("Packed prefill requires space for at least one chunk")
+
+    def fill(count):
+        chunks = []
+        for k in range(count):
+            slot, offset = divmod(k, per_slot)
+            chunks.append(PrefillChunk(slot, offset * chunk, (offset + 1) * chunk))
+        return chunks + [EMPTY_CHUNK] * (capacity - count)
+
+    plan = [fill(top)]
+    start = chunk if per_slot >= 2 else 0
+    for length in (chunk, chunk // 2):
+        single = [PrefillChunk(0, start, start + length)] + [EMPTY_CHUNK] * (capacity - 1)
+        if single not in plan:
+            plan.append(single)
+    if specialize:
+        plan.extend(fill(count) for count in range(2, top))
+    return plan
+
+
 def validate_chunks(chunks, *, chunk_size: int, forward_chunks: int, num_users: int, max_seq_len: int) -> None:
     """The order contract of one forward.
 
@@ -266,6 +302,7 @@ def packed_forward_refusals(
     forward_d2h_acks: bool = False,
     forward_indexer_indices: bool = False,
     forward_mtp: bool = False,
+    forward_dflash: bool = False,
 ) -> list:
     """Why a configuration cannot run ``forward_chunks`` chunks per forward (empty list: it can).
 
@@ -279,13 +316,16 @@ def packed_forward_refusals(
       boundary's indexer indices for every chunk of the forward, packed in one tensor of the runtime's
       indexer_indices_shape().
     - ``forward_mtp`` (supports_packed_forward_mtp): its prefill_forward takes one MTP lookahead block and one
-      provided-levels word per chunk (ADDING_A_PREFILL_MODEL.md), eager or traced (with ``traced_forward``)."""
+      provided-levels word per chunk (ADDING_A_PREFILL_MODEL.md), eager or traced (with ``traced_forward``).
+    - ``forward_dflash`` (supports_packed_forward_dflash): a traced forward passes a packed FC partial
+      between pipeline ranks and writes the drafter cache with per-chunk metadata."""
     if forward_chunks == 1:
         return []
     reasons = []
     if mtp_levels and not (supports_packed_forward and forward_mtp):
         reasons.append("PREFILL_MTP_LEVELS > 0 (MTP lookahead is per chunk)")
-    if dflash:
+    can_pack_dflash = supports_packed_forward and forward_dflash and use_trace and mtp_levels == 0
+    if dflash and not can_pack_dflash:
         reasons.append("PREFILL_DFLASH=1")
     if use_trace and not (supports_packed_forward and traced_forward):
         reasons.append("PREFILL_USE_TRACE=1 (per-chunk arguments are not trace inputs)")
@@ -308,6 +348,7 @@ def packed_forward_capabilities(adapter) -> dict:
         "forward_d2h_acks": adapter.supports_packed_forward_d2h_acks,
         "forward_indexer_indices": adapter.supports_packed_forward_indexer_indices,
         "forward_mtp": adapter.supports_packed_forward_mtp,
+        "forward_dflash": getattr(adapter, "supports_packed_forward_dflash", False),
     }
 
 

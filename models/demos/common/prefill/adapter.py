@@ -181,6 +181,8 @@ class PrefillModelAdapter(ABC):
     # Whether prefill_forward runs MTP over a packed forward (one lookahead block and one provided-levels count per
     # chunk). Otherwise the runner refuses PREFILL_MTP_LEVELS > 0 at F > 1.
     supports_packed_forward_mtp: bool = False
+    # A traced packed forward carries the DFlash FC partial as a separate segment and writes each chunk by slot.
+    supports_packed_forward_dflash: bool = False
     # Whether a pipeline split can hand indexer indices from one rank to the next (cross-layer indexer reuse).
     passes_indexer_indices: bool = False
     # Fail PCC verification unless the producer drained exactly one completion per layer per chunk.
@@ -406,7 +408,8 @@ class PrefillModelAdapter(ABC):
 ADAPTER_PATHS = {
     "llama_3p1_8b": "models.demos.llama_3p1_8b_d_p.tt.runners.adapters.llama_3p1_8b:Llama31PrefillAdapter",
     "glm_5_3": "models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_3:GLM53Adapter",
-    # GLM-5.4: GLM-5.3 with L27-54 looped twice (damp gates, two-bank pass 2); reads GLM-5.3's weights and cache.
+    # GLM-5.4 runs layers 27-54 twice (damp gates, two-bank attention on pass 2).
+    # It defaults to GLM-5.4 BF16. An explicit GLM-5.3 checkpoint selects the legacy benchmark.
     "glm_5_4": "models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_4:GLM54Adapter",
     # GPT-OSS-120B: GQA (not MLA) + attention sinks + sliding/full alternation + EP MoE.
     "gpt_oss_d_p": "models.demos.gpt_oss_d_p.tt.runners.adapters.gpt_oss:GptOssPrefillAdapter",
