@@ -405,6 +405,23 @@ def test_conditional_zones():
         assert {"BRISC", "NCRISC"} <= riscs and any(r.startswith("TRISC") for r in riscs), f"{name} on {sorted(riscs)}"
 
 
+def test_non_ascii_zone_name():
+    """A zone name with a byte >= 0x80 resolves to its name: the host hashes it as the kernel does."""
+    LOOP_COUNT = 10  # test_non_ascii_zone_name.cpp
+    NAME = "TEST-ZONÉ"
+
+    run_device_profiler_test(testName="build/test/tt_metal/tools/profiler/test_non_ascii_zone_name", noPostProcess=True)
+
+    csv_path = PROFILER_LOGS_DIR / "profile_log_device.csv"
+    assert os.path.isfile(csv_path), f"no device log at {csv_path}"
+    df = pd.read_csv(csv_path, skiprows=1, header=0, na_filter=False, encoding="utf-8")
+    zone_col, type_col = df.columns[10], df.columns[11]
+    zones = df[df[type_col].str.strip().isin(["ZONE_START", "ZONE_END"])]
+    names = zones[zone_col].str.strip()
+    count = (names == NAME).sum()
+    assert count == 2 * LOOP_COUNT, f"{NAME}: {count} markers; zone names {sorted(set(names))}"
+
+
 @pytest.mark.skipif(
     os.environ.get("ARCH_NAME", "") != "blackhole", reason="the RISC-V performance counters exist on Blackhole here"
 )
