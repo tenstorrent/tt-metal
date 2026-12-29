@@ -529,15 +529,13 @@ class TT_CCL:
         reserved for it (reserve_mla_sparse_kv_gather_rows).
 
         Each layer gathers one selected cache slot's prefix into this replicated batch-1 scratch (or dispatches
-        compact rows into it), overwriting it before sparse SDPA consumes it. Layers run serially, so one
-        stable-address buffer per cache representation is sufficient for the model.
+        compact rows into it). Both paths populate every row selected by sparse SDPA, so the buffer needs
+        no initial fill. Layers run serially and share one stable buffer per cache representation.
         """
         key = self.sparse_kv_gather_key(seq_len=seq_len, row_width=row_width, dtype=dtype, layout=layout)
         if key not in self.mla_sparse_kv_gather_buffers:
             rows = self.mla_sparse_kv_gather_rows.get(key)
             assert rows is not None, f"no layer reserved a sparse KV gather buffer for {key}"
-            # Both transports overwrite every row read by sparse SDPA. Allocate
-            # directly on device to avoid staging the entire scratch in FP32.
             self.mla_sparse_kv_gather_buffers[key] = ttnn.empty(
                 (1, 1, rows, row_width),
                 device=self.mesh_device,
