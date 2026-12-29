@@ -478,10 +478,6 @@ class TtPrefillRuntime:
         """Construct ``MODEL_CLS`` from the shared build's arguments; a model variant adds its own."""
         return self.MODEL_CLS(**kwargs)
 
-    def _kv_cache_seq_len(self) -> int:
-        """KVPE positions per cache slot as this rank's blocks address them (the model's ``kv_cache_seq_len``)."""
-        return self.config.max_seq_len
-
     def _mtp_config_and_cache(self, k: int):
         """Resolve this model's MTP geometry and mesh-specific tensorbin directory."""
         path = os.environ.get("GLM53_HF_MODEL") or os.environ.get("PREFILL_HF_MODEL")
@@ -577,7 +573,7 @@ class TtPrefillRuntime:
             first_layer_idx=self.config.first_layer_idx,
             is_chunked=True,
             # The stage's KVPE slot length, as the trunk blocks address it.
-            max_seq_len=self._kv_cache_seq_len(),
+            max_seq_len=self.config.max_seq_len,
             # The trunk's slots: a traced packed forward also runs the MTP layer of an empty chunk position, in the
             # scratch slot.
             slot_num=self.config.cache_num_users,
@@ -2427,6 +2423,32 @@ class TtPrefillRuntime:
             return None
         return [out, *mtp_ids_fwd] if mtp_ids_fwd is not None else out
 
+    def _check_chunk_bounds(
+        self, slot_id: Optional[int], actual_start: Optional[int], actual_end: Optional[int]
+    ) -> None:
+        """Refuse a chunk outside the configured cache. The host bounds are None on the traced serving path."""
+        assert (
+            self.config.forward_chunks == 1
+        ), "a packed runtime (forward_tokens_budget > chunk_size) takes prefill_forward"
+        # Host-side scalars are validated only when supplied. On the traced serving path they arrive
+        # None: the per-chunk (slot_id, actual_start, actual_end) live on-device in metadata_msg and are
+        # copied into the persistent buffers below, so there are no host ints to range-check.
+        if slot_id is not None:
+            assert 0 <= slot_id < self.config.num_users, f"slot_id {slot_id} out of range [0, {self.config.num_users})"
+        if actual_start is not None:
+            assert (
+                actual_start <= actual_end <= actual_start + self.config.chunk_size
+            ), f"[actual_start={actual_start}, actual_end={actual_end}) not within one chunk of {self.config.chunk_size}"
+            # The cache holds the chunk's real tokens on the 32-row write grid; the padded tail is skipped.
+            write_end = -(-actual_end // ttnn.TILE_SIZE) * ttnn.TILE_SIZE
+            assert write_end <= self.config.max_seq_len, (
+                f"chunk [{actual_start}, {actual_end}) writes up to {write_end} (32-row grid), past the "
+                f"per-user cache {self.config.max_seq_len}"
+            )
+            # Sparse/DSA has the SAME bound as dense: indexer_score now allows a causal window ending past the
+            # valid prefix, and the indexer bounds kv_len / top-k by the populated prefix instead. That uniformity
+            # matters — the inference server sizes the cache without knowing which model it is talking to.
+
     def prefill_chunk(
         self,
         input_tensor: ttnn.Tensor,
@@ -2508,27 +2530,7 @@ class TtPrefillRuntime:
         # Not gated on self.compiled: compile() warms up by calling prefill_chunk() once before
         # marking the runtime compiled. The model must exist, though.
         assert self.model_built, "build the model before prefill_chunk()"
-        assert (
-            self.config.forward_chunks == 1
-        ), "a packed runtime (forward_tokens_budget > chunk_size) takes prefill_forward"
-        # Host-side scalars are validated only when supplied. On the traced serving path they arrive
-        # None: the per-chunk (slot_id, actual_start, actual_end) live on-device in metadata_msg and are
-        # copied into the persistent buffers below, so there are no host ints to range-check.
-        if slot_id is not None:
-            assert 0 <= slot_id < self.config.num_users, f"slot_id {slot_id} out of range [0, {self.config.num_users})"
-        if actual_start is not None:
-            assert (
-                actual_start <= actual_end <= actual_start + self.config.chunk_size
-            ), f"[actual_start={actual_start}, actual_end={actual_end}) not within one chunk of {self.config.chunk_size}"
-            # The cache holds the chunk's real tokens on the 32-row write grid; the padded tail is skipped.
-            write_end = -(-actual_end // ttnn.TILE_SIZE) * ttnn.TILE_SIZE
-            assert write_end <= self.config.max_seq_len, (
-                f"chunk [{actual_start}, {actual_end}) writes up to {write_end} (32-row grid), past the "
-                f"per-user cache {self.config.max_seq_len}"
-            )
-            # Sparse/DSA has the SAME bound as dense: indexer_score now allows a causal window ending past the
-            # valid prefix, and the indexer bounds kv_len / top-k by the populated prefix instead. That uniformity
-            # matters — the inference server sizes the cache without knowing which model it is talking to.
+        self._check_chunk_bounds(slot_id, actual_start, actual_end)
 
         assert (indexer_indices is not None) == self.receives_indexer_indices, (
             f"indexer_indices must be passed exactly when this rank starts on a shared indexer layer "

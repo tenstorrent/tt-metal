@@ -283,6 +283,14 @@ class TtKimiK3Transformer(LightweightModule):
         self.kda_states: KdaStates | None = None
         self.has_kda_layers = bool(self.schedule.rank_kda_layer_ids())
 
+        # The compact stream must end on a tile boundary on every SP chip.
+        self._compact_attn_res = (
+            forward_chunks > 1
+            and self._attn_res is not None
+            and tile_aligned_chunks(seq_len, mesh_device.shape[sp_axis])
+        )
+        # Separate RMSNorm semaphore pairs for each live height crowd out ring_mla in packed K3.
+        norm_row_capacity = seq_len * forward_chunks // mesh_device.shape[sp_axis] if self._compact_attn_res else None
         self.layers = []
         for local_idx in range(num_layers):
             layer_idx = first_layer_idx + local_idx
@@ -329,6 +337,7 @@ class TtKimiK3Transformer(LightweightModule):
                     weight_cache_path=weight_cache_path,
                     kv_only=kv_only_last_layer and is_last,
                     forward_chunks=forward_chunks,
+                    norm_row_capacity=norm_row_capacity,
                     moe_impl=moe_impl,
                     **block_kwargs,
                 )
@@ -350,12 +359,6 @@ class TtKimiK3Transformer(LightweightModule):
             if layer_state and not (kv_only_last_layer and is_last):
                 mark_layer_cached(weight_cache_path, layer_idx)
 
-        # The compact stream must end on a tile boundary on every SP chip.
-        self._compact_attn_res = (
-            forward_chunks > 1
-            and self._attn_res is not None
-            and tile_aligned_chunks(seq_len, mesh_device.shape[sp_axis])
-        )
         if self._compact_attn_res:
             counts = range(1, forward_chunks) if partial_counts is None else partial_counts
             self._attn_res.prepare_packed_exchange(seq_len // mesh_device.shape[sp_axis], counts)
