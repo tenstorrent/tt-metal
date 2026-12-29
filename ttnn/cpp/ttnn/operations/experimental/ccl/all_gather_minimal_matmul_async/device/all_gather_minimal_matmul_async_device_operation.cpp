@@ -425,6 +425,7 @@ void AllGatherMinimalMatmulAsyncOp::validate_on_program_cache_miss(
     const int32_t chunks = attributes.chunks;
     const int32_t dim = attributes.dim;
     TT_FATAL(chunks >= 1, "minimal_matmul requires chunks >= 1, got chunks={}", chunks);
+    TT_FATAL(attributes.num_workers_per_link > 0, "num_workers_per_link must be greater than 0");
     TT_FATAL(dim == -1, "minimal_matmul currently only supports dim=-1, got dim={}", dim);
 
     const auto& explicit_chunk_sizes = attributes.chunk_sizes;
@@ -630,6 +631,7 @@ AllGatherMinimalMatmulAsyncOp::spec_return_value_t AllGatherMinimalMatmulAsyncOp
     // Create specs for output tensors
     // Layout: [activation_gather_intermediate, (optional: weight_gather_intermediate), chunks...]
     std::vector<tt::tt_metal::TensorSpec> output_specs;
+    TT_FATAL(chunks >= 1, "minimal_matmul requires chunks >= 1, got chunks={}", chunks);
     output_specs.reserve(chunks + 1 + (fsdp_fused ? 1 : 0));
 
     output_specs.push_back(tt::tt_metal::TensorSpec(

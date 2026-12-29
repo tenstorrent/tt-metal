@@ -45,7 +45,8 @@ def test_glm_merged_table_config_names_survive_protobuf_round_trip(tmp_path, mon
     assert [table.config_name(i) for i in range(table.num_configs())] == ["00", "01"]
 
 
-def test_kimi_k3_kda_config_names_match_decode(tmp_path, monkeypatch):
+@pytest.mark.parametrize("kv_row, snapshot_row", [(1, 0), (0, 1)], ids=["attention-last", "recurrent-last"])
+def test_kimi_k3_kda_config_names_match_decode(tmp_path, monkeypatch, kv_row, snapshot_row):
     """KV Manager pairs configs by name; decode publishes K3 as "00"/"01"/"02"."""
     from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import kimi_k3_kda_config
     from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import KdaContractGeometry
@@ -59,7 +60,7 @@ def test_kimi_k3_kda_config_names_match_decode(tmp_path, monkeypatch):
         convolution=None,
         recurrent_layout=kda_layout,
         convolution_layout=kda_layout,
-        layer_rows=[0],
+        layer_rows=[snapshot_row],
     )
     monkeypatch.setattr(kv_chunk_table, "populate_kv_chunk_address_table_block_cyclic", lambda **kwargs: None)
     monkeypatch.setattr(kv_chunk_table, "populate_kv_chunk_address_table_kda", lambda **kwargs: None)
@@ -78,12 +79,13 @@ def test_kimi_k3_kda_config_names_match_decode(tmp_path, monkeypatch):
         num_users=1,
         path=str(tmp_path / "k3_merge_table.pb"),
         stage_layouts=[[{"rank": 0, "first_layer": 0, "count": 1, "base_addr": 0x10000}]],
-        kvpe_layer_rows=[1],
+        kvpe_layer_rows=[kv_row],
     )
     table = ttnn.experimental.disaggregation.import_from_protobuf_file(path)
 
     assert [table.config_name(i) for i in range(table.num_configs())] == ["00", "01", "02"]
-    assert table.config(0).num_layers == 2
+    # All configs share model layer numbers, including an empty KV row at the end of a hybrid stack.
+    assert [table.config(i).num_layers for i in range(3)] == [2, 2, 2]
     # The KDA configs reach the KV Manager as one Snapshot window each; kvpe stays a token cache.
     tensor_type = ttnn.experimental.disaggregation.KvChunkTensorType
     assert [table.config(i).tensor_type for i in range(3)] == [
@@ -100,6 +102,7 @@ def test_kimi_k3_kda_config_names_match_decode(tmp_path, monkeypatch):
 # 7 model layers: MLA (kvpe + DSA index) at 2 and 6, KDA elsewhere; split over two pipeline stages.
 _K31_MLA_ROWS = [2, 6]
 _K31_KDA_ROWS = [0, 1, 3, 4, 5]
+_K31_KDA_LAST_ROWS = [*_K31_KDA_ROWS, 7]  # an 8-layer model that ends in KDA
 # The stage layouts K3.1 runs: one 8x4 stage per galaxy (SP on axis 0, 5120-token chunks, TP-replicated table) and
 # the manifest's 4x4 stage (SP on the axis-0 line, 2560-token chunks, KV TP-deduped over all 16 chips, as the
 # runner allocates it).
@@ -122,7 +125,19 @@ def _k31_stage(layout, rank, first_layer, count, base_addr):
     }
 
 
-def _k31_table(tmp_path, monkeypatch, layout, name, *, index, kda, snapshot=False):
+def _k31_table(
+    tmp_path,
+    monkeypatch,
+    layout,
+    name,
+    *,
+    index,
+    kda,
+    snapshot=False,
+    kda_rows=_K31_KDA_ROWS,
+    mla_rows=_K31_MLA_ROWS,
+    alias_rows=None,
+):
     """Build and round-trip a merged table over kvpe (+ the DSA index cache) (+ the KDA slabs) (+ DFlash2)."""
     from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import kimi_k3_kda_config
     from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import KdaContractGeometry
@@ -159,13 +174,13 @@ def _k31_table(tmp_path, monkeypatch, layout, name, *, index, kda, snapshot=Fals
             convolution=None,
             recurrent_layout=[
                 _k31_stage(layout, 0, 0, 3, 0x3000_0000),
-                _k31_stage(layout, 1, 3, 2, 0x3800_0000),
+                _k31_stage(layout, 1, 3, len(kda_rows) - 3, 0x3800_0000),
             ],
             convolution_layout=[
                 _k31_stage(layout, 0, 0, 3, 0x4000_0000),
-                _k31_stage(layout, 1, 3, 2, 0x4800_0000),
+                _k31_stage(layout, 1, 3, len(kda_rows) - 3, 0x4800_0000),
             ],
-            layer_rows=_K31_KDA_ROWS,
+            layer_rows=kda_rows,
         )
     path = kv_chunk_table.build_and_serialize_kv_chunk_table(
         mesh_device=None,
@@ -179,8 +194,9 @@ def _k31_table(tmp_path, monkeypatch, layout, name, *, index, kda, snapshot=Fals
         chunk_size_global=layout.chunk,
         path=str(tmp_path / f"{name}.pb"),
         stage_layouts=stage_layouts,
-        layer_rows=_K31_MLA_ROWS,
+        layer_rows=mla_rows,
         kda=kda_spec,
+        kvpe_alias_rows=alias_rows,
         dflash_spec=kv_chunk_table.dflash_mla_spec(
             num_layers=5,
             latent_dim=576,
@@ -278,6 +294,71 @@ def test_kimi_k31_index_and_kda_share_one_table(tmp_path, monkeypatch, layout):
     for k31_id, (reference, ref_id) in enumerate([(dsa, 0), (dsa, 1), (k3, 1), (k3, 2)]):
         assert _config_contents(k31, k31_id) == _config_contents(reference, ref_id), f"config {k31_id:02d}"
     _assert_token_runs_on_their_sp_tp_chips(k31, layout)
+
+
+@pytest.mark.parametrize("layout", _K31_LAYOUTS)
+def test_hybrid_table_ending_in_kda_spans_every_layer(tmp_path, monkeypatch, layout):
+    """MLA at 2 and 6, KDA at 7: every config spans 8 layers. Layer 7 has no token chunks, and the MLA rows keep
+    the addresses they have in a table without KDA."""
+    kda_rows = _K31_KDA_LAST_ROWS
+    table = _k31_table(tmp_path, monkeypatch, layout, "kda_last", index=True, kda=True, kda_rows=kda_rows)
+    tokens_only = _k31_table(tmp_path, monkeypatch, layout, "tokens", index=True, kda=False)
+
+    assert [table.config(i).num_layers for i in range(4)] == [8, 8, 8, 8]
+    for config_id, layers in enumerate([_K31_MLA_ROWS, _K31_MLA_ROWS, kda_rows, kda_rows]):
+        _, rows = _config_contents(table, config_id)
+        assert sorted({layer for (layer, _), locs in rows.items() if any(loc[1] for loc in locs)}) == layers
+        if config_id < 2:
+            _, expected = _config_contents(tokens_only, config_id)
+            assert {key: rows[key] for key in expected} == expected
+
+
+def test_alias_past_a_trailing_kda_layer(tmp_path, monkeypatch):
+    layout = _K31_LAYOUTS[0].values[0]
+    table = _k31_table(
+        tmp_path, monkeypatch, layout, "alias", index=True, kda=True, kda_rows=_K31_KDA_LAST_ROWS, alias_rows={8: 6}
+    )
+    assert [table.config(i).num_layers for i in range(4)] == [9, 9, 9, 9]
+    _, rows = _config_contents(table, 0)
+    for slot in range(2):
+        assert rows[8, slot] == rows[6, slot]
+        assert not any(loc[1] for loc in rows[7, slot])
+
+
+@pytest.mark.parametrize(
+    "alias_rows", [{7: 6}, {8: 7}, {8: 3}], ids=["onto-kda-layer", "from-trailing-kda-layer", "from-inner-kda-layer"]
+)
+def test_alias_rows_must_not_use_kda_layers(tmp_path, monkeypatch, expect_error, alias_rows):
+    layout = _K31_LAYOUTS[0].values[0]
+    with expect_error(AssertionError, "past config 0's 8 layers and point at layers that hold KV"):
+        _k31_table(
+            tmp_path,
+            monkeypatch,
+            layout,
+            "alias",
+            index=True,
+            kda=True,
+            kda_rows=_K31_KDA_LAST_ROWS,
+            alias_rows=alias_rows,
+        )
+
+
+@pytest.mark.parametrize("alias_rows", [None, {7: 1}], ids=["no-alias", "alias-over-kda-layer"])
+def test_kda_layers_need_the_kvpe_layer_map(tmp_path, monkeypatch, expect_error, alias_rows):
+    """Without the map config 0 spans its 2 dense rows; an alias that extends it must not hide that."""
+    layout = _K31_LAYOUTS[0].values[0]
+    with expect_error(AssertionError, "reaches layer 7 but config 0 spans 2 layers"):
+        _k31_table(
+            tmp_path,
+            monkeypatch,
+            layout,
+            "no_map",
+            index=False,
+            kda=True,
+            kda_rows=_K31_KDA_LAST_ROWS,
+            mla_rows=None,
+            alias_rows=alias_rows,
+        )
 
 
 def _assert_token_runs_on_their_sp_tp_chips(table, layout):

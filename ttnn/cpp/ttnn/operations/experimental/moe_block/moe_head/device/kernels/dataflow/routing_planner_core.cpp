@@ -3,18 +3,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // routing_planner_core: the routing planner on a planner-only core (row blocks)
-// Runs on: planner-only cores, RISCV_0 (BRISC), NoC 1; or RISCV_1 (NCRISC), NoC 0 (the core's second planner instance)
+// Runs on: planner-only cores, RISCV_0 (BRISC), NoC 1
 // Responsibilities:
 //  - waits for every router core's rows (routing_exchange_router_row_tiles increments of its rows word by
 //    router_output_writer), then re-arms the word
 //  - with an instance here (its region arg non-zero): routing_planner::plan - reads the routing rows and the
 //    exchange's DRAM slots, writes counts / regions / token index / table / plan to DRAM
-// Note: fabric-written DRAM is read on NoC 1, the fabric routers' NoC (a read through the other NoC's DRAM endpoint
-//  can return stale data); planner_slot currently gives the NCRISC (NoC 0) instance no region: it only waits
-
-// A planner-only core's kernel (row blocks: the routing planner's instances past the router cores, BRISC and NCRISC):
-// once every router core's rows are written (routing_exchange_router_row_tiles increments of my rows word),
-// routing_planner::plan.
+// Read through the same NoC 1 DRAM endpoint used for the fabric writes.
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/row_block.hpp"
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
@@ -50,7 +45,7 @@ void kernel_main() {
         args.planner =
             routing_planner::read_planner_args(moe_block_args::arg_pointer(2), moe_block_args::common_pointer(2));
     }
-    for (uint32_t block = 0; block < row_block::BLOCKS; ++block) {
+    for (uint32_t block = 0; block < row_block::ACTIVE_BLOCKS; ++block) {
         row_block::begin(block);
         process_row_block(args);
         row_block::end(block);

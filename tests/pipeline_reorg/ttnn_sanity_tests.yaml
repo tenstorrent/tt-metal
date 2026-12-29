@@ -217,23 +217,67 @@
   owner_id: U084B1CES7M # Borys Bradel
 
 - name: "ttnn fused group 1"
-  cmd: 'pytest --timeout 300 tests/ttnn/unit_tests/operations/fused -xv --splits 2 --group 1 --splitting-algorithm least_duration -m "not disable_fast_runtime_mode"'
+  cmd: 'pytest --timeout 300 tests/ttnn/unit_tests/operations/fused -xv --splits 6 --group 1 --splitting-algorithm least_duration -m "not disable_fast_runtime_mode"'
   skus:
     bh_p100:
-      timeout: 50
+      timeout: 25
     bh_p150b_civ2:
-      timeout: 50
+      timeout: 25
   team: ttnn
   budget_type: sanity
   owner_id: U084B1CES7M # Borys Bradel
 
 - name: "ttnn fused group 2"
-  cmd: 'pytest --timeout 300 tests/ttnn/unit_tests/operations/fused -xv --splits 2 --group 2 --splitting-algorithm least_duration -m "not disable_fast_runtime_mode"'
+  cmd: 'pytest --timeout 300 tests/ttnn/unit_tests/operations/fused -xv --splits 6 --group 2 --splitting-algorithm least_duration -m "not disable_fast_runtime_mode"'
   skus:
     bh_p100:
-      timeout: 50
+      timeout: 25
     bh_p150b_civ2:
-      timeout: 53
+      timeout: 25
+  team: ttnn
+  budget_type: sanity
+  owner_id: U084B1CES7M # Borys Bradel
+
+- name: "ttnn fused group 3"
+  cmd: 'pytest --timeout 300 tests/ttnn/unit_tests/operations/fused -xv --splits 6 --group 3 --splitting-algorithm least_duration -m "not disable_fast_runtime_mode"'
+  skus:
+    bh_p100:
+      timeout: 25
+    bh_p150b_civ2:
+      timeout: 25
+  team: ttnn
+  budget_type: sanity
+  owner_id: U084B1CES7M # Borys Bradel
+
+- name: "ttnn fused group 4"
+  cmd: 'pytest --timeout 300 tests/ttnn/unit_tests/operations/fused -xv --splits 6 --group 4 --splitting-algorithm least_duration -m "not disable_fast_runtime_mode"'
+  skus:
+    bh_p100:
+      timeout: 25
+    bh_p150b_civ2:
+      timeout: 25
+  team: ttnn
+  budget_type: sanity
+  owner_id: U084B1CES7M # Borys Bradel
+
+- name: "ttnn fused group 5"
+  cmd: 'pytest --timeout 300 tests/ttnn/unit_tests/operations/fused -xv --splits 6 --group 5 --splitting-algorithm least_duration -m "not disable_fast_runtime_mode"'
+  skus:
+    bh_p100:
+      timeout: 25
+    bh_p150b_civ2:
+      timeout: 25
+  team: ttnn
+  budget_type: sanity
+  owner_id: U084B1CES7M # Borys Bradel
+
+- name: "ttnn fused group 6"
+  cmd: 'pytest --timeout 300 tests/ttnn/unit_tests/operations/fused -xv --splits 6 --group 6 --splitting-algorithm least_duration -m "not disable_fast_runtime_mode"'
+  skus:
+    bh_p100:
+      timeout: 25
+    bh_p150b_civ2:
+      timeout: 25
   team: ttnn
   budget_type: sanity
   owner_id: U084B1CES7M # Borys Bradel
@@ -284,7 +328,7 @@
   owner_id: U084B1CES7M # Borys Bradel
 
 - name: "ttnn misc ops group"
-  cmd: 'pytest --timeout 300 tests/ttnn/unit_tests/operations/debug tests/ttnn/unit_tests/operations/point_to_point tests/ttnn/unit_tests/operations/transformers tests/ttnn/unit_tests/operations/experimental/test_isin.py tests/ttnn/integration_tests/prefetcher/test_prefetcher_BH.py -xv -m "not disable_fast_runtime_mode"'
+  cmd: 'pytest --timeout 300 tests/ttnn/unit_tests/operations/debug tests/ttnn/unit_tests/operations/point_to_point tests/ttnn/unit_tests/operations/transformers tests/ttnn/unit_tests/operations/experimental/test_isin.py tests/ttnn/unit_tests/operations/experimental/test_tile_hash.py tests/ttnn/integration_tests/prefetcher/test_prefetcher_BH.py -xv -m "not disable_fast_runtime_mode"'
   skus:
     wh_n300_civ2:
       timeout: 40
@@ -304,7 +348,8 @@
   cmd: 'pytest --timeout 300 tests/ttnn/unit_tests/operations/sdpa -xv -m "not disable_fast_runtime_mode"'
   skus:
     bh_p100:
-      timeout: 15
+      # 280 of 364 tests took 886s in L2 nightly on 2026-12-25; the full suite is estimated at 20-21 min.
+      timeout: 25
     bh_p150b_civ2:
       # LLK asserts took 846s on Ubuntu 24.04 and hit 900s on 22.04 in Sanity Debug #1082.
       timeout: 20
@@ -379,7 +424,7 @@
   # test_run_from_kernel_config_buffer needs slow dispatch as well as HYBRID, so it runs in its own process too. The
   # rest of test_compiled_program.py runs in fast dispatch with "ttnn misc ops group".
   # test_copy_host_to_device_tensor_regions.py also runs in a slow dispatch process, as region writes support both.
-  cmd: 'pytest --timeout 300 tests/ttnn/unit_tests/base_functionality tests/ttnn/unit_tests/benchmarks tests/ttnn/unit_tests/tensor tests/ttnn/unit_tests/test_comparison_funcs.py tests/ttnn/integration_tests/bert/test_tracer_bert.py tests/ttnn/integration_tests/prefill -xv -m "not disable_fast_runtime_mode" && TT_METAL_ALLOCATOR_MODE_HYBRID=1 pytest --timeout 300 tests/ttnn/unit_tests/per_core_allocation -xv && TT_METAL_ALLOCATOR_MODE_HYBRID=1 pytest --timeout 300 tests/ttnn/unit_tests/range_lockstep_allocation -xv && TT_METAL_SLOW_DISPATCH_MODE=1 TT_METAL_ALLOCATOR_MODE_HYBRID=1 pytest --timeout 300 tests/ttnn/unit_tests/operations/debug/test_compiled_program.py -k test_run_from_kernel_config_buffer -xv && TT_METAL_SLOW_DISPATCH_MODE=1 pytest --timeout 300 tests/ttnn/unit_tests/tensor/test_copy_host_to_device_tensor_regions.py -xv'
+  cmd: 'pytest --timeout 300 tests/ttnn/unit_tests/base_functionality tests/ttnn/unit_tests/benchmarks tests/ttnn/unit_tests/tensor tests/ttnn/unit_tests/test_comparison_funcs.py tt_py_test_utils_common/measure/tests/test_accuracy.py tests/ttnn/integration_tests/bert/test_tracer_bert.py tests/ttnn/integration_tests/prefill -xv -m "not disable_fast_runtime_mode" && TT_METAL_ALLOCATOR_MODE_HYBRID=1 pytest --timeout 300 tests/ttnn/unit_tests/per_core_allocation -xv && TT_METAL_ALLOCATOR_MODE_HYBRID=1 pytest --timeout 300 tests/ttnn/unit_tests/range_lockstep_allocation -xv && TT_METAL_SLOW_DISPATCH_MODE=1 TT_METAL_ALLOCATOR_MODE_HYBRID=1 pytest --timeout 300 tests/ttnn/unit_tests/operations/debug/test_compiled_program.py -k test_run_from_kernel_config_buffer -xv && TT_METAL_SLOW_DISPATCH_MODE=1 pytest --timeout 300 tests/ttnn/unit_tests/tensor/test_copy_host_to_device_tensor_regions.py -xv'
   ai_summary:
     authoritative_job_status: true
   skus:
