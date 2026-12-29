@@ -87,7 +87,7 @@ ARCH_FLAGS = {
 def include_flags(arch):
     chip = {"wormhole": "wormhole_b0", "blackhole": "blackhole"}[arch]
     tt_1xx = "tt_metal/hw/inc/internal/tt-1xx"
-    directories = f""". ttnn ttnn/cpp tt_metal/hw/inc tt_metal/tt-llk/common tt_metal/tt-llk/tools/include
+    directories = f""". tt_metal/hw/inc tt_metal/tt-llk/common tt_metal/tt-llk/tools/include
         tt_metal/hostdevcommon/api tt_metal/api tt_metal/hw/ckernels/{chip}/metal/common
         tt_metal/hw/ckernels/{chip}/metal/llk_io {tt_1xx} {tt_1xx}/{arch} {tt_1xx}/{arch}/{chip}_defines
         {tt_1xx}/{arch}/noc tt_metal/tt-llk/tt_llk_{chip}/common/inc tt_metal/tt-llk/tt_llk_{chip}/llk_lib
