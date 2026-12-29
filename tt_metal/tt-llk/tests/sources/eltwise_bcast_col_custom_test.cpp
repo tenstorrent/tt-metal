@@ -39,7 +39,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t loop_factor = params.LOOP_FACTOR;
+    constexpr std::uint32_t loop_factor    = LOOP_FACTOR;
     const std::uint32_t num_blocks         = params.NUM_BLOCKS;
     const std::uint32_t num_tiles_in_block = params.NUM_TILES_IN_BLOCK;
     const std::uint32_t test_face_r_dim    = params.TEST_FACE_R_DIM;
@@ -68,6 +68,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             test_num_faces,
             test_num_faces);
         _llk_unpack_AB_sub_bcast_col_init_custom_(tensor_shape);
+        LLK_ASSERT(!IS_BFP_FORMAT(formats.unpack_A_src), "The unpack below steps SrcA tiles as a non block float format");
         PROFILER_SYNC();
     }
     {
@@ -106,7 +107,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     }
                     for (std::uint32_t row = 0; row < BLOCK_RT_DIM; ++row)
                     {
-                        _llk_unpack_AB_sub_bcast_col_custom_(
+                        _llk_unpack_AB_sub_bcast_col_custom_<false /* is_block_float_a */>(
                             L1_ADDRESS(buffer_A[block * num_tiles_in_block + row * ct_dim]), L1_ADDRESS(buffer_B[row]), ct_dim);
                     }
                 }
@@ -154,7 +155,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t loop_factor = params.LOOP_FACTOR;
+    constexpr std::uint32_t loop_factor    = LOOP_FACTOR;
     const std::uint32_t num_blocks         = params.NUM_BLOCKS;
     const std::uint32_t num_tiles_in_block = params.NUM_TILES_IN_BLOCK;
     const std::uint32_t test_face_r_dim    = params.TEST_FACE_R_DIM;
@@ -251,7 +252,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t loop_factor = params.LOOP_FACTOR;
+    constexpr std::uint32_t loop_factor    = LOOP_FACTOR;
     const std::uint32_t num_blocks         = params.NUM_BLOCKS;
     const std::uint32_t num_tiles_in_block = params.NUM_TILES_IN_BLOCK;
     const std::uint32_t test_face_r_dim    = params.TEST_FACE_R_DIM;

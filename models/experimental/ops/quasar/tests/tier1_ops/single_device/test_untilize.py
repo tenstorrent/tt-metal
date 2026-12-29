@@ -239,7 +239,7 @@ CASES = [
         "args": [
             {
                 "k": "t",
-                "shape": [1, 1, 64, 32],
+                "shape": [1, 1, 32, 32],
                 "dtype": "MXFP8_E4M3",
                 "layout": "TILE",
                 "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
@@ -256,7 +256,7 @@ CASES = [
             "hrink: shapes reduced, key-preserving (outs dropped; recompute) | shrink: block-"
             "float -> MXFP8_E4M3"
         ),
-        "id": "06_1x1x64x32_mxfp8_i-dram_a5699d",
+        "id": "06_1x1x32x32_mxfp8_i-dram_a5699d",
         "kernel_key": ["ttnn.untilize", "UntilizeSubCoreGrids", "I", "I", "bf16acc", ""],
         "covers": {
             "models": ["llama3.1-8b", "qwen3-32b-galaxy"],
@@ -273,7 +273,7 @@ CASES = [
         "args": [
             {
                 "k": "t",
-                "shape": [1, 1, 64, 32],
+                "shape": [1, 1, 32, 32],
                 "dtype": "UINT32",
                 "layout": "TILE",
                 "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
@@ -282,7 +282,7 @@ CASES = [
         "kwargs": {"use_multicore": {"k": "lit", "v": True}, "sub_core_grids": {"k": "lit", "v": [[0, 0, 1, 0]]}},
         "outs": [],
         "notes": " | shrink: shapes reduced, key-preserving (outs dropped; recompute)",
-        "id": "07_1x1x64x32_u32_i-dram_a39f4f",
+        "id": "07_1x1x32x32_u32_i-dram_a39f4f",
         "kernel_key": ["ttnn.untilize", "UntilizeSubCoreGrids", "I", "I", "fp32acc", ""],
         "covers": {
             "models": ["llama3.3-70b-galaxy", "qwen3-32b-galaxy", "tt-transformers-common"],

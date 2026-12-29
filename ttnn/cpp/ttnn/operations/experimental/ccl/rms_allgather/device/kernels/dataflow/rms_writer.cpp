@@ -5,7 +5,7 @@
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/noc_semaphore.h"
 #include "api/core_local_mem.h"
 #include "hostdevcommon/common_values.hpp"
@@ -15,9 +15,10 @@
 #include "cpp/ttnn/operations/ccl/shared_with_host/hetergeneous_data_structs.hpp"
 #include "cpp/ttnn/operations/ccl/common/kernels/minimal_ccl_common.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_dataflow.hpp"
-#include "cpp/ttnn/kernel/dataflow/generate_bcast_scalar.hpp"
+#include "cpp/ttnn/kernel/dataflow/generate_bcast_scalar_metal2.hpp"
 #include "reshard_writer.hpp"
 #include <cstdint>
+#include <optional>
 #include <utility>
 #include "api/tensor/noc_traits.h"
 void kernel_main() {
@@ -60,10 +61,18 @@ void kernel_main() {
     constexpr auto gamma_args = TensorAccessorArgs<25>();
 
     Noc noc_obj;
-    CircularBuffer cb_packet_header(reserved_packet_header_cb_id);
-    CircularBuffer cb_to_allgather_writer_obj(cb_to_allgather_writer);
-    CircularBuffer cb_signaling(signaling_cb);
-    CircularBuffer cb_gamma_obj(cb_gamma);
+    DataflowBuffer cb_packet_header(reserved_packet_header_cb_id);
+    DataflowBuffer cb_to_allgather_writer_obj(cb_to_allgather_writer);
+    DataflowBuffer cb_signaling(signaling_cb);
+    DataflowBuffer cb_gamma_obj(cb_gamma);
+    DataflowBuffer cb_eps_obj(eps_cb_id);
+    DataflowBuffer cb_in_2_obj(cb_in_2);
+#ifndef SKIP_WRITE_BACK
+    DataflowBuffer cb_out_obj(cb_out);
+    DataflowBuffer cb_out_resharded_obj(cb_out_resharded);
+#endif
+    std::optional<DataflowBufferAnyPattern> cb_in_4_obj;
+    std::optional<DataflowBufferAnyPattern> post_cb_in_4_obj;
 
     Semaphore<> stats_set_sem(stats_set_semaphore_id);
 
@@ -78,18 +87,20 @@ void kernel_main() {
         cb_in_2,
         ckernel::PoolType::AVG,
         ckernel::ReduceDim::REDUCE_ROW,
-        block_w * tt::constants::TILE_WIDTH>();
+        block_w * tt::constants::TILE_WIDTH>(cb_in_2_obj);
 
     if constexpr (is_all_to_all_worker) {
+        cb_in_4_obj.emplace(cb_in_4);
+        post_cb_in_4_obj.emplace(post_cb_in_4);
         const uint32_t scalar_c_bits = get_arg_val<uint32_t>(arg_idx++);
         float scalar_c_f = __builtin_bit_cast(float, scalar_c_bits);
         dataflow_kernel_lib::prepare_reduce_scaler<cb_in_4, ckernel::PoolType::AVG, ckernel::ReduceDim::REDUCE_ROW>(
-            scalar_c_f);
+            *cb_in_4_obj, scalar_c_f);
         const uint32_t post_scalar_c_bits = get_arg_val<uint32_t>(base_post_rt + 0);
         float post_scalar_c_f = __builtin_bit_cast(float, post_scalar_c_bits);
         dataflow_kernel_lib::
             prepare_reduce_scaler<post_cb_in_4, ckernel::PoolType::AVG, ckernel::ReduceDim::REDUCE_ROW>(
-                post_scalar_c_f);
+                *post_cb_in_4_obj, post_scalar_c_f);
     } else {
         arg_idx++;
     }
@@ -105,7 +116,7 @@ void kernel_main() {
 
     const uint32_t out_single_tile_size_bytes = get_tile_size(cb_out);
     const uint32_t eps = get_arg_val<uint32_t>(base_post_rt + 1);
-    generate_bcast_col_scalar(CircularBuffer(eps_cb_id), eps);
+    generate_bcast_col_scalar(cb_eps_obj, eps);
     const uint32_t iteration_number = get_arg_val<uint32_t>(arg_idx++);
     const size_t out_ready_sem_bank_addr = get_arg_val<uint32_t>(arg_idx++);
     uint32_t out_ready_sem_wait_value = get_arg_val<uint32_t>(arg_idx++);
@@ -238,6 +249,6 @@ void kernel_main() {
 
 #ifndef SKIP_WRITE_BACK
     write_minimal_resharded_data<cb_out, cb_out_resharded, worker_core_stride_w_bytes, storage_core_stride_w_bytes>(
-        noc_obj, num_segments_to_write_back, storage_core_start_offset, segment_args);
+        noc_obj, cb_out_obj, cb_out_resharded_obj, num_segments_to_write_back, storage_core_start_offset, segment_args);
 #endif
 }

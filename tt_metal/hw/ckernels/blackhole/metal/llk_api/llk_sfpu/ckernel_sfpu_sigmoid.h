@@ -92,7 +92,7 @@ inline void calculate_sigmoid() {
 }
 
 // The exact path's init contract for calculate_sigmoid, and for calculate_silu (silu_init forwards here):
-//   Prgm0 = 2.0f    (sfpu_reciprocal_init; the Newton step in sfpu_reciprocal_iter)
+//   Prgm0 = 2.0f    (sfpu_reciprocal_init; the Newton step in sfpu_reciprocal_iter and in both arms of calculate_silu)
 //   Prgm1 = 1/ln2   (both exps read it; 0x3FB8AA3B)
 // Both must survive from this init to the calculate_* call. (clamped_silu_glu_init also forwards here, but
 // calculate_clamped_silu_glu uses the literal _sfpu_sigmoid_(x) and reads only Prgm0.)

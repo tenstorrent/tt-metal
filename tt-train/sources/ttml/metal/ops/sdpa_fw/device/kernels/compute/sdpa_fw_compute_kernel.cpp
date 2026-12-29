@@ -36,7 +36,7 @@ constexpr uint32_t block_size =
     get_compile_time_arg_val(0);  // output tiles per DST pass, element-wise loops (rescale, finalize)
 constexpr uint32_t qWt = get_compile_time_arg_val(1);               // num tile in inner dim in query/key (d_qk/TILE_W)
 constexpr uint32_t vWt = get_compile_time_arg_val(2);               // num tile in inner dim in value (d_v/TILE_W)
-constexpr uint32_t Ht = get_compile_time_arg_val(3);                // num_seq_len / TILE_H
+constexpr uint32_t Ht = get_compile_time_arg_val(3);                // query seq len / TILE_H
 constexpr uint32_t scaler_bits = get_compile_time_arg_val(4);       // 1/sqrt(d) softmax scale, fp32 bits
 constexpr uint32_t scaler_bf16_bits = get_compile_time_arg_val(5);  // host-side RNE BF16 of it, WH fused scale+exp
 constexpr uint32_t minus_one_bits = get_compile_time_arg_val(6);    // used to transform mask from 1/0 to 0/-1
@@ -49,6 +49,7 @@ constexpr uint32_t pv_block_h = get_compile_time_arg_val(12);       // Q rows pe
 constexpr uint32_t pv_block_w = get_compile_time_arg_val(13);       // V feature tiles per PV matmul_block call
 constexpr uint32_t sm_block_size = get_compile_time_arg_val(14);    // score tiles per DST pass, exp step
 constexpr uint32_t heads_per_item = get_compile_time_arg_val(15);   // Q heads stacked in one item
+constexpr uint32_t Kt = get_compile_time_arg_val(16);               // key/value seq len / TILE_H; Ht when causal
 
 constexpr uint32_t q_num_chunks = Ht / Sq_chunk_t;
 constexpr uint32_t rows = Sq_chunk_t * heads_per_item;    // tile-rows of one item, stacked head after head
@@ -437,7 +438,7 @@ void kernel_main() {
 
     for_each_work_item(/* arg_idx */ 0, [](uint32_t item) {
         const uint32_t first_row_tile = sdpa_items::first_row_tile_of(item, q_num_chunks, Sq_chunk_t);
-        process_q_chunk(item, num_kv_steps_of_chunk<Ht, Sq_chunk_t, Sk_chunk_t>(first_row_tile));
+        process_q_chunk(item, num_kv_steps_of_chunk<Kt, Sq_chunk_t, Sk_chunk_t>(first_row_tile));
     });
 
 #ifdef CAUSAL_MASK

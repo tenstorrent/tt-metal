@@ -52,7 +52,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t num_faces          = params.num_faces;
     const std::uint32_t num_tiles_in_block = params.NUM_TILES_IN_BLOCK;
     const std::uint32_t num_blocks         = params.NUM_BLOCKS;
-    const std::uint32_t loop_factor        = params.LOOP_FACTOR;
+    constexpr std::uint32_t loop_factor    = LOOP_FACTOR;
     const Operand& buffer_A                = params.buffer_A;
 #else
     constexpr std::uint32_t face_r_dim         = TEST_FACE_R_DIM;
@@ -128,7 +128,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t num_faces          = params.num_faces;
     const std::uint32_t num_tiles_in_block = params.NUM_TILES_IN_BLOCK;
     const std::uint32_t num_blocks         = params.NUM_BLOCKS;
-    const std::uint32_t loop_factor        = params.LOOP_FACTOR;
+    constexpr std::uint32_t loop_factor    = LOOP_FACTOR;
 #else
     constexpr std::uint32_t face_r_dim         = TEST_FACE_R_DIM;
     constexpr std::uint32_t num_tiles_in_block = NUM_TILES_IN_BLOCK;
@@ -197,10 +197,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 #include "params.h"
 
+template <bool bfp_output>
 inline void pack_block(const Operand& buffer_Res, std::uint32_t block, std::uint32_t num_tiles_in_block)
 {
 #ifdef ARCH_BLACKHOLE
-    _llk_pack_block_contiguous_<DstSync::SyncHalf, is_fp32_dest_acc_en>(0, L1_ADDRESS(buffer_Res[block * num_tiles_in_block]), num_tiles_in_block);
+    _llk_pack_block_contiguous_<DstSync::SyncHalf, is_fp32_dest_acc_en, bfp_output>(
+        0 /* tile_index */, L1_ADDRESS(buffer_Res[block * num_tiles_in_block]), num_tiles_in_block, L1_ADDRESS(buffer_Res[1]) - L1_ADDRESS(buffer_Res[0]));
 #else
     for (std::uint32_t tile = 0; tile < num_tiles_in_block; ++tile)
     {
@@ -208,6 +210,32 @@ inline void pack_block(const Operand& buffer_Res, std::uint32_t block, std::uint
         _llk_pack_<DstSync::SyncHalf, is_fp32_dest_acc_en, ckernel::PackMode::Default>(tile, L1_ADDRESS(buffer_Res[res_idx]));
     }
 #endif
+}
+
+template <bool bfp_output>
+inline void pack_blocks(const Operand& buffer_Res, std::uint32_t loop_factor, std::uint32_t num_blocks, std::uint32_t num_tiles_in_block)
+{
+    if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE || PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
+    {
+    }
+    else
+    {
+        for (std::uint32_t loop = 0; loop < loop_factor; ++loop)
+        {
+            for (std::uint32_t block = 0; block < num_blocks; ++block)
+            {
+                if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+                {
+                    _llk_packer_wait_for_math_done_();
+                }
+                pack_block<bfp_output>(buffer_Res, block, num_tiles_in_block);
+                if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+                {
+                    _llk_pack_dest_section_done_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
+                }
+            }
+        }
+    }
 }
 
 void run_kernel(RUNTIME_PARAMETERS params)
@@ -221,7 +249,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t num_faces          = params.num_faces;
     const std::uint32_t num_tiles_in_block = params.NUM_TILES_IN_BLOCK;
     const std::uint32_t num_blocks         = params.NUM_BLOCKS;
-    const std::uint32_t loop_factor        = params.LOOP_FACTOR;
+    constexpr std::uint32_t loop_factor    = LOOP_FACTOR;
     const int l1_acc                       = params.L1_ACC;
     const Operand& buffer_Res              = params.buffer_Res;
 #else
@@ -254,7 +282,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             formats.pack_src, formats.pack_dst, 16 * 16 * 4, face_r_dim, tile_c_dim, num_faces);
         _llk_pack_init_<ckernel::PackMode::Default, false /* zero_output */, false /* skip_addrmod_config */, false /* skip_packer_strides */>(
             formats.pack_src, face_r_dim, tile_c_dim, num_faces, 1 /* num_tiles */, false /* skip_bh_tilize_workaround */);
-        _llk_pack_block_contiguous_mop_config_<>(face_r_dim, num_faces);
+        _llk_pack_block_contiguous_mop_config_<false /* zero_output */, BFP_OUTPUT>(face_r_dim, num_faces);
 #else
         _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, PackMode::Default>(
             formats.pack_src, formats.pack_dst, 16 * 16 * 4, face_r_dim, TILE_C_DIM, num_faces);
@@ -265,27 +293,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     }
     {
         START_PERF_MEASURE("TILE_LOOP")
-        if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE || PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
-        {
-        }
-        else
-        {
-            for (std::uint32_t loop = 0; loop < loop_factor; ++loop)
-            {
-                for (std::uint32_t block = 0; block < num_blocks; ++block)
-                {
-                    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
-                    {
-                        _llk_packer_wait_for_math_done_();
-                    }
-                    pack_block(buffer_Res, block, num_tiles_in_block);
-                    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
-                    {
-                        _llk_pack_dest_section_done_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
-                    }
-                }
-            }
-        }
+        pack_blocks<BFP_OUTPUT>(buffer_Res, loop_factor, num_blocks, num_tiles_in_block);
         PROFILER_SYNC();
     }
 }

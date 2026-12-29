@@ -51,6 +51,11 @@
 #include <tt-metalium/data_formats/mxfp4.hpp>
 #include <tt-metalium/data_formats/tile.hpp>
 #include "single_core_compute_runners.hpp"
+#include "single_node_dfb_program.hpp"
+#include "tt_metal/test_utils/float8_utils.hpp"
+#include "tt_metal/test_utils/int8.hpp"
+#include "tt_metal/test_utils/packing.hpp"
+#include <random>
 
 namespace tt::tt_metal {
 
@@ -812,6 +817,94 @@ void run_single_core_reduce_h_mxfp4_2x_then_add(distributed::MeshDevice& mesh_de
                           << ": reduce_uninit did not restore the unpacker/ALU formats";
 }
 
+// Quasar, 32-bit Dest, in a kernel that unpacks to Dest: an Int8 row SUM reduce, a Float16_b copy on the SrcA route,
+// then the same reduce again (see the kernel). The row SUM reduce feeds the data to SrcB through unpacker 1, and the
+// copy init sets unpacker 1 to Float16_b, so the second reduce init must give unpacker 1 the data's Int8 format.
+// Expected: both reduces give the exact Int32 row sums at column 0, and zero elsewhere (the reduce's packer mask).
+bool single_tile_reduce_row_int8_around_bf16_copy_quasar(distributed::MeshDevice& mesh_device) {
+    constexpr int tile_dim = 32;
+    std::mt19937 gen(0 /*seed*/);
+    std::uniform_int_distribution<int> distrib(-5, 5);
+    std::vector<int8_t> data(TILE_HW);
+    for (int8_t& value : data) {
+        value = static_cast<int8_t>(distrib(gen));
+    }
+    // The SUM scaler (1) in the first row of each face, 0 elsewhere, as the other reduce readers lay it out.
+    std::vector<int8_t> scaler(TILE_HW, 0);
+    for (std::uint32_t face = 0; face < TILE_HW / FACE_HW; face++) {
+        for (std::uint32_t col = 0; col < FACE_WIDTH; col++) {
+            scaler[(face * FACE_HW) + col] = 1;
+        }
+    }
+    // Each row's sum at column 0 of that row, zero elsewhere; data and output share the face-major order.
+    std::vector<std::uint32_t> golden_one(TILE_HW, 0);
+    for (int row = 0; row < tile_dim; row++) {
+        int32_t sum = 0;
+        for (int col = 0; col < tile_dim; col++) {
+            sum += data[byte_tile_face_major_index(col, row)];
+        }
+        golden_one[byte_tile_face_major_index(0, row)] = int32_to_sign_mag_word(sum);
+    }
+    std::vector<std::uint32_t> golden_output = golden_one;  // DST[0], then DST[2]
+    golden_output.insert(golden_output.end(), golden_one.begin(), golden_one.end());
+
+    auto int8_input = [](std::vector<int8_t> values, const char* accessor) {
+        for (int8_t& value : values) {  // Int8 is sign-magnitude in L1
+            if (value < 0) {
+                value = static_cast<int8_t>(0x80 | -value);
+            }
+        }
+        return llk::single_node_dfb::Input{
+            .data = pack_vector<std::uint32_t>(values),
+            .format = tt::DataFormat::Int8,
+            .num_tiles = 1,
+            .accessor = accessor,
+            .num_entries = 1};
+    };
+    // The copied tile is not packed; any Float16_b values do.
+    std::vector<std::uint32_t> bf16_tile(TILE_HW / 2, pack_two_bfloat16_into_uint32({bfloat16(1.5f), bfloat16(-2.0f)}));
+
+    // The harness names the DFB of input i "in<i>_dfb". The Float16_b input (in2) is in the to-Dest mode, so the
+    // kernel unpacks to Dest (UnpackToDestEn); on a 32-bit Dest it still takes the SrcA route.
+    ComputeHardwareConfig::ComputeUnpackModes unpack_modes = {
+        {DFBSpecName{"in2_dfb"}, tt::tt_metal::UnpackMode::UnpackToDest}};
+    std::vector<std::uint32_t> dest_buffer_data = llk::single_node_dfb::run(
+        mesh_device,
+        {.name = "reduce_row_int8_around_bf16_copy",
+         .inputs =
+             {int8_input(data, "in0"),
+              int8_input(scaler, "in1"),
+              {.data = bf16_tile,
+               .format = tt::DataFormat::Float16_b,
+               .num_tiles = 1,
+               .accessor = "bf16_in",
+               .num_entries = 1}},
+         .output = {.format = tt::DataFormat::Int32, .num_tiles = 2, .accessor = "out", .num_entries = 2},
+         .compute_kernel = "tests/tt_metal/tt_metal/test_kernels/compute/reduce_row_int8_around_bf16_copy_quasar.cpp",
+         .hw_config = ComputeHardwareConfig{.enable_32_bit_dest = true, .unpack_modes = unpack_modes}});
+
+    if (dest_buffer_data.size() != golden_output.size()) {
+        log_error(tt::LogTest, "size mismatch: device {} vs. golden {}", dest_buffer_data.size(), golden_output.size());
+        return false;
+    }
+    size_t mismatches = 0;
+    for (size_t i = 0; i < golden_output.size(); i++) {
+        if (dest_buffer_data[i] != golden_output[i] && mismatches++ < 8) {
+            log_info(
+                tt::LogTest,
+                "DST[{}] element {}: {} vs. golden {}",
+                i < TILE_HW ? 0 : 2,
+                i % TILE_HW,
+                dest_buffer_data[i],
+                golden_output[i]);
+        }
+    }
+    if (mismatches != 0) {
+        log_error(tt::LogTest, "Total mismatches: {}/{}", mismatches, golden_output.size());
+    }
+    return mismatches == 0;
+}
+
 }  // namespace unit_tests::compute::reduce
 
 using namespace unit_tests::compute::reduce;
@@ -1098,20 +1191,26 @@ TEST_F(LLKMeshDeviceSingleCardFixture, TensixComputeReduceWTinyTiles) {
     tt_metal::Tile tile_shape = tt_metal::Tile({TILE_HEIGHT / 2, TILE_WIDTH});
     std::vector<std::uint32_t> shape = {1, 1, 1 * tile_shape.get_tile_shape()[0], 13 * tile_shape.get_tile_shape()[1]};
     std::vector<std::uint32_t> result_shape = {shape[0], shape[1], shape[2], tile_shape.get_tile_shape()[1]};
-    if (this->arch_ == tt::ARCH::QUASAR) {
-        // Tiny tiles not yet supported on Quasar
-        GTEST_SKIP();
-    }
     for (std::uint8_t math_fid = std::uint8_t(MathFidelity::LoFi); math_fid <= std::uint8_t(MathFidelity::HiFi4);
          math_fid++) {
         // MathFidelity : {0, 2, 3, 4}; so skip value 1
         if (math_fid == 1) {
             continue;
         }
+        // Quasar's first fidelity phase covers Float16_b in full
+        if (this->arch_ == tt::ARCH::QUASAR && math_fid != std::uint8_t(MathFidelity::LoFi)) {
+            continue;
+        }
         for (std::uint8_t reduce_type = std::uint8_t(ReduceType::SUM); reduce_type <= std::uint8_t(ReduceType::MAX);
              reduce_type++) {
             for (bool fp32_dest_acc_en : {true, false}) {
                 for (bool dst_full_sync_en : {true, false}) {
+                    if (this->arch_ == tt::ARCH::QUASAR &&
+                        !(!fp32_dest_acc_en && !dst_full_sync_en && reduce_type == ReduceType::AVG &&
+                          math_fid == std::uint8_t(MathFidelity::LoFi))) {
+                        // TODO (#38092): Remove when we can run back to back tests on Quasar
+                        continue;
+                    }
                     ReduceConfig test_config = {
                         .tile_shape = tile_shape,
                         .shape = shape,
@@ -1314,6 +1413,11 @@ TEST_F(LLKBlackholeSingleCardFixture, TensixReduceBlockIdFreeGolden) {
         /*out_tiles=*/num_tiles);
     expect_reduce_matches_golden(
         result, data, ::unit_tests::compute::gold_reduce_hw, /*red_type=*/0, /*shape=*/{1, num_tiles, 32, 32});
+}
+
+TEST_F(LLKQuasarMeshDeviceSingleCardFixture, TensixComputeReduceRowInt8AroundBf16CopyOn32BitDest) {
+    ASSERT_TRUE(
+        unit_tests::compute::reduce::single_tile_reduce_row_int8_around_bf16_copy_quasar(*this->devices_.at(0)));
 }
 
 }  // namespace tt::tt_metal

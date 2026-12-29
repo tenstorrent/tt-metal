@@ -70,7 +70,7 @@ on:
           Filter by test name. Composes on top of the per-SKU checkboxes above.
           WH N300 scaleout unit tests , t3k fabric tests , t3k UDM tests ,
           6U fabric quick , 6U multi-process ,
-          BH fabric 1D unit tests , BH fabric 2D fixture unit tests ,
+          BH fabric 1D unit tests , BH fabric 2D fixture unit tests , BH host RDMA Python binding tests ,
           BH fabric mux v2 unit tests , BH fabric UDM mode unit tests ,
           BH fabric channel trimming tests ,
           BH ttnn UDM unit tests , BH fabric system health tests ,
@@ -94,6 +94,7 @@ on:
         description: >
           Filter by test name.
           T3K ubench - Fabric BW && Latency ,
+          BH ubench - Fabric BW && Latency ,
           T3K ubench - Fabric Mux BW ,
           Fabric ubench - Mux V2 Throughput ,
           Fabric Collectives ubench - Point to Point

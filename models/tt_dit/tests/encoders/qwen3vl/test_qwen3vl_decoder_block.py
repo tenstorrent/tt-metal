@@ -24,7 +24,7 @@ from ....encoders.qwen3vl.model_qwen3vl import (
     Qwen3VlMlp,
     create_rope_tensors,
 )
-from ....parallel.manager import CCLManager
+from ....parallel.manager import CCLManager, CCLOp
 from ....utils import tensor
 from ....utils.check import assert_quality
 from ....utils.tensor import bf16_tensor
@@ -400,9 +400,8 @@ def test_decoder_block_dynamic_length(mesh_device, capacity, expect_error):
         block.load_torch_state_dict(state)
         return block
 
-    line_rs = CCLManager(
-        mesh_device, num_links=2, topology=ttnn.Topology.Ring, reduce_scatter_topology=ttnn.Topology.Linear
-    )
+    line_rs = CCLManager(mesh_device, num_links=2, topology=ttnn.Topology.Ring)
+    line_rs.set_topology(CCLOp.REDUCE_SCATTER, ttnn.Topology.Linear, tp_axis)
     default, dynamic = build(ctx), build(dataclasses.replace(ctx, ccl_manager=line_rs, dynamic_length=True))
     added = []
     # Rows per chip: long, short (the K rotation's second program: its rows no longer exceed head_dim), then both

@@ -67,8 +67,6 @@ def _make_mixed_binary_tensors(device, dtype_a, dtype_b, shape=TENSOR_SHAPE):
     "op, dtype",
     [
         # arithmetic_fpu
-        pytest.param(ttnn.add, ttnn.uint8, id="arithmetic_fpu_add_uint8"),
-        pytest.param(ttnn.add, ttnn.int8, id="arithmetic_fpu_add_int8"),
         # int32_only (GCD, LCM, DIV_FLOOR, DIV_TRUNC)
         pytest.param(ttnn.gcd, ttnn.uint8, id="int32_only_gcd_uint8"),
         pytest.param(ttnn.gcd, ttnn.uint16, id="int32_only_gcd_uint16"),

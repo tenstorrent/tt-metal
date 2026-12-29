@@ -18,7 +18,7 @@
 //     table (head_program.cpp chip_values), so that the mesh runs one program - a compile-time value would give every
 //     chip its own;
 //   * the list-valued ROUTE_WORDS_*_INIT defines (router_common.hpp); ROUTER_SQRTSOFTPLUS (it selects the SFPU headers
-//     router_compute includes) with the LLK's INP_FLOAT32; the tt-metal build macros.
+//     router_compute includes) with the LLK's INP_FLOAT32, and ROUTER_SOFTMAX (the same); the tt-metal build macros.
 #pragma once
 
 namespace moe_head_named_args {
@@ -184,6 +184,7 @@ inline constexpr const char* kWAcknowledgeFlagId = "w_acknowledge_flag_id";
 inline constexpr const char* kRouterXReadyFlagId = "router_x_ready_flag_id";
 inline constexpr const char* kRouterWReadyFlagId = "router_w_ready_flag_id";
 inline constexpr const char* kRouterXSentFlagId = "router_x_sent_flag_id";
+inline constexpr const char* kXLoadedFlagId = "x_loaded_flag_id";
 inline constexpr const char* kXReadLocalFlagId = "x_read_local_flag_id";
 inline constexpr const char* kDispatchPrepUnitCb = "dispatch_prep_unit_cb";
 inline constexpr const char* kDispatchPrepOutCb = "dispatch_prep_out_cb";

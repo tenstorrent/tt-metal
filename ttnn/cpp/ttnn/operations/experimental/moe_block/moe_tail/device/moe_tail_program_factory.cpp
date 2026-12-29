@@ -219,8 +219,9 @@ TailEngineFactory::cached_mesh_workload_t to_cached(
     for (size_t i = 0; i < descriptors.workload.programs.size(); ++i) {
         const auto& [range, program_descriptor] = descriptors.workload.programs[i];
         // (no arena: every CB is the program's own)
-        addresses.arena_cbs = arena_backed_cbs(program_descriptor, nullptr);
-        add_chip_program(workload, descriptors, i, tt::tt_metal::Program(mesh_device, program_descriptor));
+        tt::tt_metal::Program program(mesh_device, program_descriptor);
+        addresses.arena_cbs = arena_backed_cbs(program, program_descriptor, nullptr);
+        add_chip_program(workload, descriptors, i, std::move(program));
         shared.emplace(range, TailEngineFactory::shared_variables_t{.addresses = addresses});
     }
     return {std::move(workload), std::move(shared)};

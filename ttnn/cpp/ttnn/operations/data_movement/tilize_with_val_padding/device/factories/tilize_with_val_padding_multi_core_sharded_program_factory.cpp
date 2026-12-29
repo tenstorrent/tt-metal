@@ -12,6 +12,7 @@
 #include <tt-metalium/utils/work_split.hpp>
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 #include "ttnn/operations/data_movement/tilize_with_val_padding/device/factories/tilize_with_val_padding_factory_helper.hpp"
+#include "ttnn/operations/data_movement/common/common.hpp"
 
 using namespace tt::constants;
 using namespace tt::tt_metal;
@@ -171,9 +172,11 @@ ttnn::device_operation::ProgramArtifacts TilizeWithValPaddingMultiCoreShardedFac
         ComputeHardwareConfig compute_gen2;
         compute_gen2.enable_32_bit_dest = compute_gen1.enable_32_bit_dest;
         compute_gen2.unpack_modes = compute_gen1.unpack_modes;  // TODO(#52269): copied from WH/BH
+        if (ttnn::operations::data_movement::quasar_tilize_needs_32_bit_dest(a.dtype(), output.dtype())) {
+            compute_gen2.enable_32_bit_dest = true;
+        }
         // Quasar unpacks Int32 only into DEST.
         if (a.dtype() == DataType::INT32) {
-            compute_gen2.enable_32_bit_dest = true;
             compute_gen2.unpack_modes.insert({STAGE, UnpackMode::UnpackToDest});
         }
         compute_hw = compute_gen2;

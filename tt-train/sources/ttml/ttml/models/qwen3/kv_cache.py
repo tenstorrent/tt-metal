@@ -5,9 +5,9 @@
 """Qwen3 KV cache and attention-mask helpers for autoregressive inference.
 
 Wraps the C++ ``ttml.models.KvCache`` for cache storage/updates while exposing
-the Python interface consumed by the Qwen3 attention layers. This is the single
-source of truth shared by the ``examples/qwen3`` and ``examples/grpo`` examples;
-it lives beside the Qwen3 model implementation (``ttml.models.qwen3``).
+the Python interface consumed by the Qwen3 attention layers. The GRPO rollout
+sampler uses it; it lives beside the Qwen3 model implementation
+(``ttml.models.qwen3``).
 
 Imported lazily (not from ``ttml.models.qwen3.__init__``) so the heavy
 ``torch`` / ``ttnn`` module-level imports only happen when the cache is used.

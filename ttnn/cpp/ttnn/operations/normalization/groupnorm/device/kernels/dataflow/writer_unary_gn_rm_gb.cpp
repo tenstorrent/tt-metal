@@ -46,17 +46,14 @@ void copy_row_half_to_face1(const Noc& noc, uint32_t l1_dst_addr, uint32_t eleme
 
 // Writes the scalar at element 0 of the front tile into one element of an output tile. Moving it to the
 // same in-tile offset keeps source and destination aligned alike; other cores' elements stay untouched.
-template <typename AccessorType>
+// The DFB type is a template parameter: on Quasar DataflowBuffer is a class template.
+template <typename AccessorType, typename Dfb>
 void write_stat_element(
-    const Noc& noc,
-    DataflowBuffer& dfb,
-    const AccessorType& accessor,
-    uint32_t page_id,
-    uint32_t idx_in_tile,
-    bool owner) {
+    const Noc& noc, Dfb& dfb, const AccessorType& accessor, uint32_t page_id, uint32_t idx_in_tile, bool owner) {
     dfb.wait_front(1);
     if (owner) {
-        const uint32_t element_bytes = dfb.get_tile_size() / tt::constants::TILE_HW;
+        // get_entry_size(), not get_tile_size(): the JIT descriptor get_tile_size() reads is stale on Quasar DM.
+        const uint32_t element_bytes = dfb.get_entry_size() / tt::constants::TILE_HW;
         const uint32_t offset_bytes = idx_in_tile * element_bytes;
         CoreLocalMem<uint16_t> tile(dfb.get_read_ptr());
         for (uint32_t k = 0; k < element_bytes / sizeof(uint16_t); ++k) {
@@ -124,9 +121,11 @@ void kernel_main() {
     constexpr uint32_t mask_tiles_per_group = has_row_mask ? 2 * block_w : block_w;
 
     constexpr uint32_t block_w_minus_one = block_w - 1;
-    constexpr uint32_t block_w_minus_two = block_w - 2;
     constexpr uint32_t tile_width = get_arg(args::tile_width);
     constexpr uint32_t tile_w_minux_group_size = tile_width - num_cols_per_group;
+    // Rebuild group_size; the host sent group_row_offset = group_size - (block_w - 1) * tile_width (may be negative).
+    constexpr uint32_t full_group_size = (block_w_minus_one * tile_width) + group_row_offset;
+    constexpr uint32_t full_tiles_per_group = full_group_size / tile_width;
     uint32_t row_offset = num_cols_per_group;
     uint32_t index_g_offset = 0;
     uint32_t index_b_offset = 0;
@@ -192,8 +191,8 @@ void kernel_main() {
     DataflowBuffer dfb_scaler_c(dfb_in_4);
     DataflowBuffer dfb_eps(dfb::eps);
 
-    const uint32_t single_tile_size_bytes = dfb_out.get_tile_size();
-    const uint32_t input_mask_single_tile_size_bytes = dfb_input_mask.get_tile_size();
+    const uint32_t single_tile_size_bytes = dfb_out.get_entry_size();
+    const uint32_t input_mask_single_tile_size_bytes = dfb_input_mask.get_entry_size();
 #ifdef UNTILIZE_OUT
     constexpr uint32_t tile_hw = get_arg(args::tile_hw);
     constexpr uint32_t tile_height = tile_hw / tile_width;
@@ -345,7 +344,7 @@ void kernel_main() {
 
 #ifdef FUSE_GAMMA
                 if constexpr (fuse_gamma) {
-                    const uint32_t gamma_tile_bytes = dfb_gamma.get_tile_size();
+                    const uint32_t gamma_tile_bytes = dfb_gamma.get_entry_size();
                     const uint32_t gamma_element_bytes = gamma_tile_bytes / tt::constants::TILE_HW;
                     const auto gamma = TensorAccessor(tensor::gamma);
 
@@ -372,7 +371,7 @@ void kernel_main() {
 
 #ifdef FUSE_BETA
                 if constexpr (fuse_beta) {
-                    const uint32_t beta_tile_bytes = dfb_beta.get_tile_size();
+                    const uint32_t beta_tile_bytes = dfb_beta.get_entry_size();
                     const uint32_t beta_element_bytes = beta_tile_bytes / tt::constants::TILE_HW;
                     const auto beta = TensorAccessor(tensor::beta);
 
@@ -505,12 +504,12 @@ void kernel_main() {
                     row_offset += num_cols_per_group;
                 }
             } else {
-                if (row_offset > tile_width) {
-                    index_g_offset += block_w_minus_one;
+                if (row_offset >= tile_width) {
+                    index_g_offset += full_tiles_per_group + 1;
                     row_offset = row_offset - tile_w_minux_group_size;
                 } else {
                     row_offset += num_cols_per_group;
-                    index_g_offset += block_w_minus_two;
+                    index_g_offset += full_tiles_per_group;
                 }
             }
         }

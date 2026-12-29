@@ -81,6 +81,10 @@ DB_SCHEMA = [
     Column("unpack_to_dest", "string", True, "flags"),
     # key
     Column("loop_factor", "int64", True, "key"),
+    # tile_cnt counts tiles, not calls. perf_pack_quasar (pack_quasar_test.cpp) packs and unpacks a block per
+    # _llk_pack_ / _llk_unpack_unary_operand_ call, while WH/BH perf_pack and the other Quasar perf kernels issue
+    # one call per tile, so per-call overhead is spread over a block in perf_pack_quasar rows. Stored cycles are
+    # raw loop totals; the per-tile divisor is loop_factor * tile_cnt.
     Column("tile_cnt", "int64", True, "key"),
     # configuration
     Column("acc_to_dest", "bool", True, "configuration"),
@@ -168,6 +172,7 @@ DB_SCHEMA = [
     Column("output_num_tiles_in_block", "int64", True, "configuration"),
     Column("output_tile_cnt", "int64", True, "configuration"),
     Column("overlap_first_half", "bool", True, "configuration"),
+    Column("pack_block_method", "string", True, "configuration"),
     Column("pack_reconfig", "string", True, "configuration"),
     Column("pack_k", "int64", True, "configuration"),
     Column("pack_untilize_benchmark", "string", True, "configuration"),
@@ -175,6 +180,7 @@ DB_SCHEMA = [
     Column("partial_b", "bool", True, "configuration"),
     Column("partial_face_math", "bool", True, "configuration"),
     Column("partial_face_pack", "bool", True, "configuration"),
+    Column("per_tile_reconfig", "bool", True, "configuration"),
     Column("pool_type", "string", True, "configuration"),
     Column("preserve_src_zero_flag", "bool", True, "configuration"),
     Column("r_dimm", "int64", True, "configuration"),
@@ -183,6 +189,7 @@ DB_SCHEMA = [
     Column("reduce_pool", "string", True, "configuration"),
     Column("reduce_rows_per_dest", "int64", True, "configuration"),
     Column("reinit_mode", "int64", True, "configuration"),
+    Column("reinit_per_row", "bool", True, "configuration"),
     Column("reinit_per_tile", "bool", True, "configuration"),
     Column("relu_config", "int64", True, "configuration"),
     Column("relu_type", "string", True, "configuration"),
@@ -207,6 +214,7 @@ DB_SCHEMA = [
     Column("srca_reuse_count", "int64", True, "configuration"),
     Column("sfploadmacro", "string", True, "configuration"),
     Column("stable_sort", "string", True, "configuration"),
+    Column("stochastic_rounding", "string", True, "configuration"),
     Column("ternary_scalar_bits", "int64", True, "configuration"),
     Column("throttle_level", "int64", True, "configuration"),
     Column("tilize", "string", True, "configuration"),
@@ -218,7 +226,9 @@ DB_SCHEMA = [
     Column("blaze_compat", "bool", True, "configuration"),
     Column("chunk_base", "int64", True, "configuration"),
     Column("chunk_base_mode", "string", True, "configuration"),
+    Column("copy_only", "bool", True, "configuration"),
     Column("core_id", "int64", True, "configuration"),
+    Column("cumsum_compensated", "bool", True, "configuration"),
     Column("first_chunk", "int64", True, "configuration"),
     Column("fused_e2e", "bool", True, "configuration"),
     Column("fused_reduce", "bool", True, "configuration"),
@@ -236,7 +246,9 @@ DB_SCHEMA = [
     Column("num_chunks", "int64", True, "configuration"),
     Column("num_rows", "int64", True, "configuration"),
     Column("reinit_after_copy", "bool", True, "configuration"),
+    Column("reinit_per_block", "bool", True, "configuration"),
     Column("scale_flags", "string", True, "configuration"),
+    Column("scan_chain", "bool", True, "configuration"),
     Column("seg_base", "int64", True, "configuration"),
     Column("sort_direction", "string", True, "configuration"),
     Column("sort_mode", "string", True, "configuration"),

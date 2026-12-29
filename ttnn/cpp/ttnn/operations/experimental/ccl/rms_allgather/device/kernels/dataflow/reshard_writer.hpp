@@ -7,7 +7,7 @@
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/endpoints.h"
 #include "api/core_local_mem.h"
 
@@ -15,14 +15,18 @@ template <
     uint32_t cb_out,
     uint32_t cb_out_resharded,
     uint32_t worker_core_stride_w_bytes,
-    uint32_t storage_core_stride_w_bytes>
+    uint32_t storage_core_stride_w_bytes,
+    typename OutDFB,
+    typename OutReshardedDFB>
 inline void write_minimal_resharded_data(
     Noc& noc,
+    OutDFB& cb_out_obj,
+    OutReshardedDFB& cb_out_resharded_obj,
     uint32_t num_segments_to_write_back,
     uint32_t storage_core_start_offset,
     tt_l1_ptr uint32_t* segment_args) {
-    CircularBuffer cb_out_obj(cb_out);
-    CircularBuffer cb_out_resharded_obj(cb_out_resharded);
+    ASSERT(cb_out_obj.get_id() == cb_out);
+    ASSERT(cb_out_resharded_obj.get_id() == cb_out_resharded);
     const uint32_t out_single_tile_size_bytes = get_tile_size(cb_out);
     uint32_t args_idx = 0;
     uint32_t worker_core_read_offset = 0;

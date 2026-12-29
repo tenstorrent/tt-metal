@@ -142,14 +142,13 @@ def get_valid_math_fidelities(format, operation=None, PERF_RUN: bool = False):
 
     else:
         # Wormhole/Blackhole: the SrcA layout is narrower than Quasar's, so the caps differ.
-        # Integer and block-float inputs are already exact at LoFi, Float16_b reaches full
-        # precision at HiFi2, and Float32 needs the high phases (HiFi3/HiFi4).
+        # Integer and block-float inputs are already exact at LoFi and Float16_b reaches full
+        # precision at HiFi2. Float32 needs all four phases for full precision, but a compute
+        # config may pick fewer to trade precision for speed, so it sweeps all four, as Quasar does.
         if format.input == DataFormat.Int8 or format.input.is_block_float():
             return [MathFidelity.LoFi]
         if format.input == DataFormat.Float16_b:
             return [MathFidelity.LoFi, MathFidelity.HiFi2]
-        if format.input == DataFormat.Float32:
-            return [MathFidelity.HiFi3, MathFidelity.HiFi4]
 
     # HiFi2 will multiply BFP8 and BFP8_b in full precision, skip HiFi3 and HiFi4
     if PERF_RUN and format.input in [DataFormat.Bfp8_b, DataFormat.Bfp8]:

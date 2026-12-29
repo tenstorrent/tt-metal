@@ -108,9 +108,12 @@ def _run(
         test_config_kwargs=dict(
             test_name="sources/sfpu_gated_reduce_test.cpp",
             formats=formats,
-            templates=[GATED_REDUCE_PARAMS(gate, up, flags, rows), DEST_SYNC(sync)],
-            runtimes=[
+            templates=[
                 LOOP_FACTOR(1),
+                GATED_REDUCE_PARAMS(gate, up, flags, rows),
+                DEST_SYNC(sync),
+            ],
+            runtimes=[
                 TILE_COUNT(TILES),
                 GATED_REDUCE_SCALARS(*map(fp32_bits, (scale, out_scale, limit, alpha))),
             ],

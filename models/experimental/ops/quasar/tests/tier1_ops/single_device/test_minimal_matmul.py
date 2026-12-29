@@ -1072,7 +1072,7 @@ CASES = [
                 "fields": {
                     "M_block_size": 1,
                     "K_block_size": 1,
-                    "N_block_size": 1,
+                    "N_block_size": 2,
                     "subblock_h": 1,
                     "subblock_w": 1,
                     "compute_with_storage_grid_size": [2, 2],
@@ -1150,7 +1150,7 @@ CASES = [
                 "fields": {
                     "M_block_size": 1,
                     "K_block_size": 1,
-                    "N_block_size": 1,
+                    "N_block_size": 2,
                     "subblock_h": 1,
                     "subblock_w": 1,
                     "compute_with_storage_grid_size": [2, 2],
@@ -1220,7 +1220,7 @@ CASES = [
             },
             "bias_tensor": {
                 "k": "t",
-                "shape": [1, 32],
+                "shape": [1, 64],
                 "dtype": "BFLOAT16",
                 "layout": "TILE",
                 "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
@@ -1231,7 +1231,7 @@ CASES = [
                 "fields": {
                     "M_block_size": 1,
                     "K_block_size": 1,
-                    "N_block_size": 1,
+                    "N_block_size": 2,
                     "subblock_h": 1,
                     "subblock_w": 1,
                     "compute_with_storage_grid_size": [2, 2],

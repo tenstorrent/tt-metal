@@ -36,6 +36,11 @@ void kernel_main() {
     const auto start_tensor_accessor = TensorAccessor(tensor::start);
     const auto end_tensor_accessor = TensorAccessor(tensor::end);
 
+    // Each index tensor holds num_dims values at the start of its page 0: read only those (rounded up to the 16 B NoC
+    // alignment), not a whole input tile, which runs past the end of a small index buffer (and of L1 when the buffer
+    // sits at the top of an L1 bank).
+    constexpr uint32_t index_bytes = (num_dims * sizeof(uint32_t) + 15) & ~15u;
+
     // Read start and end indices from tensors using TensorAccessor
     uint32_t start_indices[num_dims];
     [[maybe_unused]] uint32_t end_indices[num_dims];
@@ -44,7 +49,7 @@ void kernel_main() {
     Scratchpad<volatile uint32_t> staging(scratch::tensor);
 
     // Read start tensor data into the staging region
-    noc.async_read(start_tensor_accessor, staging, tile_size, {.page_id = 0}, {.offset_bytes = 0});
+    noc.async_read(start_tensor_accessor, staging, index_bytes, {.page_id = 0}, {.offset_bytes = 0});
     noc.async_read_barrier();
     {
         // Read the indices under a lock, which discards any cached copy, so the reads see what the NoC just wrote.
@@ -55,7 +60,7 @@ void kernel_main() {
     }
 
     // Read end tensor data into the staging region
-    noc.async_read(end_tensor_accessor, staging, tile_size, {.page_id = 0}, {.offset_bytes = 0});
+    noc.async_read(end_tensor_accessor, staging, index_bytes, {.page_id = 0}, {.offset_bytes = 0});
     noc.async_read_barrier();
     {
         auto staging_lock = staging.scoped_lock(0, num_dims);

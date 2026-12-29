@@ -28,6 +28,7 @@ namespace ttnn::operations::experimental::moe_block::flat_routed_expert {
 inline constexpr uint32_t kKBlk = 8;      // K tiles per gate/up weight / x block
 inline constexpr uint32_t kRmChunks = 4;  // x relay: row-major chunks (32 rows x SBT tiles) buffered
 inline constexpr uint32_t kSbSlots = 3;   // x relay: tilized super-blocks buffered
+inline constexpr uint32_t kRelayLandingSlots = 2;  // slots in each helper's ring on a primary relay
 // the tiles' bytes in the formats the op moves (x / h / weights / y)
 inline constexpr uint32_t kBf16TileBytes = tt::tile_size(tt::DataFormat::Float16_b);
 inline constexpr uint32_t kBfp8TileBytes = tt::tile_size(tt::DataFormat::Bfp8_b);
@@ -72,11 +73,9 @@ struct FlatRoutedExpertPlan {
     uint32_t row_tiles_per_sub_block = 1;  // row tiles (32 rows) a gate/up sub-block
     uint32_t x_ring_blocks = 24;           // the gate/up cores' x ring: K-blocks of row_tiles_per_sub_block row tiles
     uint32_t gate_up_dst_tiles = 8;        // DST tiles a gate/up sub-block may use
-    bool gate_up_row_passes = false;     // gate/up runs a sub-block's K-blocks once a row tile (the x ring holds them)
-    uint32_t sub_blocks_per_expert = 1;  // the capacity's sub-blocks (m rounded up to whole sub-blocks)
-    uint32_t sub_blocks_per_chip = 1;    // experts_per_chip x sub_blocks_per_expert
-    uint32_t gate_up_k_blocks = 1;       // K-blocks (kKBlk tiles) over H
-    uint32_t weight_block_tiles = 1;     // a gate/up weight block: kKBlk x gate_up_weight_tiles_per_row
+    bool gate_up_row_passes = false;  // gate/up runs a sub-block's K-blocks once a row tile (the x ring holds them)
+    uint32_t gate_up_k_blocks = 1;    // K-blocks (kKBlk tiles) over H
+    uint32_t weight_block_tiles = 1;  // a gate/up weight block: kKBlk x gate_up_weight_tiles_per_row
     uint32_t column_groups_per_weight_slot = 1;  // gate/up column groups a weight slot holds
     uint32_t gate_up_cores_per_weight_slot = 1;  // gate/up cores reading a weight slot (as many as its column groups)
     // the gate/up weight ring in K-blocks: 2 expert slices where they fit, else the largest of 1.75 / 1.5 / 1.25 / 1
@@ -102,9 +101,6 @@ struct FlatRoutedExpertPlan {
     uint32_t gate_up_core_index(uint32_t r, uint32_t j) const { return r * gate_up_cores_per_weight_slot + j; }
 
     // ---- the x relays
-    uint32_t helper_relays_per_primary = 1;
-    uint32_t relay_landing_slots = 3;   // super-block slots in a primary relay's landing rings
-    uint32_t relay_stride = 2;          // super-blocks rotate over the relays: 1 + helper_relays_per_primary
     uint32_t super_block_tiles = 32;    // x tiles (K) a super-block
     uint32_t row_segment_bytes = 2048;  // a row-major row's slice of a super-block (super_block_tiles x 64 B)
     uint32_t super_blocks = 1;          // super-blocks over H
@@ -138,6 +134,13 @@ struct FlatRoutedExpertPlan {
     // of them, as the static CBs had)
     uint32_t x_ring_offset = 0, h_local_offset = 0, pack_cb_offset = 0;
     uint32_t down_h_offset = 0, down_output_offset = 0;
+    // Gather 64 tiles per read barrier, with two batches in flight. Each
+    // 32-row plane has full 1,024-value row strides even for 512-value segments.
+    uint32_t gather_batch() const { return 2 * tt::constants::TILE_WIDTH / super_block_tiles; }
+    uint32_t relay_input_bytes(bool packed) const {
+        return tt::constants::TILE_HEIGHT *
+               (packed ? 2 * gather_batch() * kBfp8TileBytes : kRmChunks * row_segment_bytes);
+    }
     uint32_t super_block_offset = 0, relay_landing_offset = 0;
     uint32_t arena_tiles = 0;  // the arena's bytes a core in kArenaUnitBytes units
     uint32_t schedule_page_offset = 0, dynamic_counts_offset = 0;

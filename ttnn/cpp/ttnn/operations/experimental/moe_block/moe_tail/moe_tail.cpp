@@ -38,6 +38,9 @@ uint32_t w_up_tile_bytes(DataType dtype) {
 // A row block's tokens of a mesh row: a call's (one split's) / SP / the head's row blocks.
 uint32_t rows_of(const MoEBlockResources& resources, uint32_t row_blocks) {
     TT_FATAL(resources.config().chunk_tokens != 0, "moe_tail: MoEBlockConfig.chunk_tokens is not set");
+    TT_FATAL(
+        !resources.config().sp_traffic_only,
+        "moe_tail: MoEBlockConfig.sp_traffic_only - the tail's TP all-to-all needs the TP axis's ports");
     TT_FATAL(row_blocks >= 1, "moe_tail: row_blocks {} (at least 1)", row_blocks);
     const uint32_t rows = resources.config().split_tokens() / resources.topology().R;
     TT_FATAL(rows % row_blocks == 0, "moe_tail: a mesh row's {} rows over {} row blocks", rows, row_blocks);

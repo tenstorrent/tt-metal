@@ -873,6 +873,7 @@ class Attention(LightweightModule):
         # QKV matmuls
         # Use HiFi2 for DRAM-sharded matmuls as they are otherwise flop-bound. Loses 1 bit of activation precision.
         ###
+        qkv_bias_fused = False
         if self.TG and self.prefetcher is None:
             x_interleaved = ttnn.to_memory_config(x, ttnn.DRAM_MEMORY_CONFIG)
             xqkv_fused_sharded = ttnn.linear(
@@ -885,18 +886,28 @@ class Attention(LightweightModule):
             )
             ttnn.deallocate(x_interleaved)
         else:
+            qkv_program_config = self.args.get_attn_qkv_program_config(Mode.DECODE, 1, self.prefetcher)
+            # The DRAM-sharded decode matmul adds the QKV bias itself: the [1, N] row that prefill broadcasts,
+            # read from interleaved DRAM and broadcast over the batch rows. The separate add below stays for
+            # Galaxy (the branch above), the prefetcher's ring matmul, and the multi-core pipeline, which takes
+            # no bias (given one, the matmul would run as the single-reader program instead).
+            qkv_bias_fused = (
+                self.wqkv_bias_prefill is not None
+                and self.prefetcher is None
+                and not getattr(qkv_program_config, "use_multicore_pipeline", False)
+            )
             xqkv_fused_sharded = ttnn.linear(
                 x,
                 self.wqkv,
+                bias=self.wqkv_bias_prefill if qkv_bias_fused else None,
                 memory_config=self.args.get_attn_qkv_mm_mem_config(Mode.DECODE, self.prefetcher),
-                program_config=self.args.get_attn_qkv_program_config(Mode.DECODE, 1, self.prefetcher),
+                program_config=qkv_program_config,
                 compute_kernel_config=self.li_qkv_decode_compute_kernel_cfg,
                 dtype=self.ccl_dtype if self.TG else self.activation_dtype or ttnn.bfloat16,
                 global_cb=self.prefetcher.global_cb if self.prefetcher is not None else None,
                 sub_device_id=self.prefetcher.worker_sub_device_id if self.prefetcher is not None else None,
             )
-        # FIXME: File bug against dram-sharded matmuls with bias
-        if self.wqkv_bias_decode:
+        if self.wqkv_bias_decode and not qkv_bias_fused:
             # select the bias tensor based on the number of tiles in the rows
             # WARNING: must not change the batch size between compiling and executing a trace
             num_tiles = int(math.ceil(xqkv_fused_sharded.shape[-2] / self.tile_size))

@@ -51,7 +51,7 @@ struct MoEHeadOutputs {
     Tensor shared_expert_output;  // the shared expert's reduced output: [rows / TP, H] (the owners' rows) or, with a
                                   // latent, [rows, H / TP]
     Tensor routing_rows;          // the owners' joint routing rows [RB, 64 K] uint16
-    Tensor dispatch_buffer;       // the dispatch buffer [N rows / TP, H or latent] (this chip's owned slots written)
+    Tensor dispatch_buffer;       // local BF16 rows [1, 1, S, H or latent] for dispatch
     Tensor route_words;           // the owned tokens' route words
     // the combine plan the routing planner writes (the routed experts' combine reads it)
     Tensor counts, regions, token_index, table, plan;
@@ -105,7 +105,7 @@ const MoEHeadSetup& setup_moe_head(
 // e.g. one the block shares between its ops; default one the resources keep. actual_start / actual_end: a padded chunk
 // - main's chunked-prefill metadata scalars (the chunk's first real token's absolute position, one past its last; one
 // uint32 each in DRAM, replicated), read on device each call (traceable: replays take the values of the moment). The
-// chunk is in main's KV-pad-aware rotated layout over the SP rows (moe_padding_config): a row's real rows are a prefix,
+// chunk is in main's KV-pad-aware rotated layout over the SP rows: a row's real rows are a prefix,
 // TP chip p owns its rows p S ..; padding tokens get no routes, so the dispatch, the routed experts and the combine
 // never see them (their combined rows are zero). Absent: every row is real (the programs are the unpadded ones). split:
 // the piece of the chunk this call runs when MoEBlock runs it as MoEBlockConfig.chunk_splits pieces (x: the piece's

@@ -326,6 +326,7 @@ def run_topk_quasar_case(
             test_name="sources/quasar/sfpu_topk_quasar_test.cpp",
             formats=formats,
             templates=[
+                LOOP_FACTOR(loop_factor),
                 DEST_SYNC(),
                 TOPK(
                     topk_k=K,
@@ -338,7 +339,6 @@ def run_topk_quasar_case(
             runtimes=[
                 INPUT_DIMENSIONS(input_dimensions[0] // 32, input_dimensions[1] // 32),
                 TILE_COUNT(tile_cnt_A),
-                LOOP_FACTOR(loop_factor),
             ],
             variant_stimuli=StimuliConfig(
                 src_A,

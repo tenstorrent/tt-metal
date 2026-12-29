@@ -19,15 +19,17 @@ from models.demos.common.prefill.media.stub_keys import stub_key_tokens
 
 
 class StubEmbeddingReader:
-    """``media_format`` is the model's stored-value module (``Header``, ``stored_nbytes``, ``embeddings``).
+    """``media_format`` is the model's stored-value module (``Header``, ``stored_nbytes``, ``embeddings``); ``kind``
+    is the media kind every value's header names.
 
     Values are kept, least recently used dropped first beyond ``max_bytes``, so a repeated fetch costs a lookup rather
     than a fresh randn of the whole value. A view points into the cached buffer and stays valid until that key is
     evicted or ``close``.
     """
 
-    def __init__(self, media_format: ModuleType, hidden: int, max_bytes: int = 1 << 30):
+    def __init__(self, media_format: ModuleType, hidden: int, max_bytes: int = 1 << 30, kind: str = "image"):
         self.media_format = media_format
+        self.kind = kind
         self.hidden = hidden
         self.max_bytes = max_bytes
         self._values: OrderedDict[bytes, memoryview] = OrderedDict()
@@ -81,7 +83,7 @@ class StubEmbeddingReader:
             return cached
         fmt = self.media_format
         buf = memoryview(bytearray(fmt.stored_nbytes(self._tokens(media_key), self.hidden)))
-        fmt.Header("image").write(buf)
+        fmt.Header(self.kind).write(buf)
         rows = fmt.embeddings(buf, self.hidden)
         gen = torch.Generator().manual_seed(int.from_bytes(hashlib.sha256(media_key).digest()[:7], "little"))
         rows[:] = (torch.randn(rows.shape, generator=gen) * 0.02).to(torch.bfloat16).view(torch.int16).numpy()

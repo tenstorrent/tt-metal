@@ -26,9 +26,9 @@ CASES = [
         "op": "ttnn.experimental.dit_fused_distributed_groupnorm",
         "models": ["dit-common"],
         "phase": "unit",
-        "mesh": {"shape": [1, 4], "skus": ["bh_quietbox_2"]},
+        "mesh": {"shape": [1, 2], "skus": ["bh_quietbox_2"]},
         "multi_device": True,
-        "ccl": {"cluster_axis": 1, "topology": "Linear", "num_links": 1, "dim": 3, "ring_size": 4},
+        "ccl": {"cluster_axis": 1, "topology": "Linear", "num_links": 1, "dim": 3, "ring_size": 2, "wraps": False},
         "args": [
             {
                 "k": "t",
@@ -78,13 +78,14 @@ CASES = [
         ],
         "notes": (
             "DistributedGroupNorm fused path (H sharded on cluster_axis); eps assumed torch d"
-            "efault 1e-5 | QUASAR RISK: reuses stock welford_groupnorm.cpp (ttnn.group_norm w"
-            "elford TT_FATALs on Quasar, groupnorm_device_operation.cpp:191); this op has no "
-            "Quasar guard. fp32_dest_acc_en=true is required (factory :188) | multi-device: s"
-            "tats all-gather over fabric (ring>1); needs persistent_output_buffer from create"
-            "_stats_buffer"
+            "efault 1e-5 | shrink: mesh [1, 4] -> [1, 2], ring 4 -> 2 (ring size is a numeric"
+            " CT arg) | QUASAR RISK: reuses stock welford_groupnorm.cpp (ttnn.group_norm welf"
+            "ord TT_FATALs on Quasar, groupnorm_device_operation.cpp:191); this op has no Qua"
+            "sar guard. fp32_dest_acc_en=true is required (factory :188) | multi-device: stat"
+            "s all-gather over fabric (ring>1); needs persistent_output_buffer from create_st"
+            "ats_buffer"
         ),
-        "id": "00_1x1x64x32_bf16_i-dram_mesh1x4_bb6b70",
+        "id": "00_1x1x64x32_bf16_i-dram_mesh1x2_bb6b70",
         "kernel_key": ["DitFusedDistributedGroupnormProgramFactory", True, True, True, True, True, True, False, "silu"],
         "covers": {
             "models": ["dit-common", "flux.2-dev"],
@@ -99,9 +100,9 @@ CASES = [
         "op": "ttnn.experimental.dit_fused_distributed_groupnorm",
         "models": ["dit-common"],
         "phase": "unit",
-        "mesh": {"shape": [1, 4], "skus": ["bh_quietbox_2"]},
+        "mesh": {"shape": [1, 2], "skus": ["bh_quietbox_2"]},
         "multi_device": True,
-        "ccl": {"cluster_axis": 1, "topology": "Linear", "num_links": 1, "dim": 3, "ring_size": 4},
+        "ccl": {"cluster_axis": 1, "topology": "Linear", "num_links": 1, "dim": 3, "ring_size": 2, "wraps": False},
         "args": [
             {
                 "k": "t",
@@ -150,13 +151,14 @@ CASES = [
         ],
         "notes": (
             "DistributedGroupNorm fused path (H sharded on cluster_axis); eps assumed torch d"
-            "efault 1e-5 | QUASAR RISK: reuses stock welford_groupnorm.cpp (ttnn.group_norm w"
-            "elford TT_FATALs on Quasar, groupnorm_device_operation.cpp:191); this op has no "
-            "Quasar guard. fp32_dest_acc_en=true is required (factory :188) | multi-device: s"
-            "tats all-gather over fabric (ring>1); needs persistent_output_buffer from create"
-            "_stats_buffer"
+            "efault 1e-5 | shrink: mesh [1, 4] -> [1, 2], ring 4 -> 2 (ring size is a numeric"
+            " CT arg) | QUASAR RISK: reuses stock welford_groupnorm.cpp (ttnn.group_norm welf"
+            "ord TT_FATALs on Quasar, groupnorm_device_operation.cpp:191); this op has no Qua"
+            "sar guard. fp32_dest_acc_en=true is required (factory :188) | multi-device: stat"
+            "s all-gather over fabric (ring>1); needs persistent_output_buffer from create_st"
+            "ats_buffer"
         ),
-        "id": "01_1x1x64x32_bf16_i-dram_mesh1x4_02aade",
+        "id": "01_1x1x64x32_bf16_i-dram_mesh1x2_02aade",
         "kernel_key": ["DitFusedDistributedGroupnormProgramFactory", True, True, True, True, True, True, False, None],
         "covers": {
             "models": ["dit-common"],

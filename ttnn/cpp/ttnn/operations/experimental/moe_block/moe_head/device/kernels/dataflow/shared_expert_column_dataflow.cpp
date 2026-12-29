@@ -55,6 +55,7 @@ constexpr uint32_t router_w_cb = get_named_compile_time_arg_val(names::kRouterWC
 constexpr uint32_t router_out_cb = get_named_compile_time_arg_val(names::kRouterOutCb);
 constexpr uint32_t x_acknowledge_flag_id = get_named_compile_time_arg_val(names::kXAcknowledgeFlagId);
 constexpr uint32_t w_acknowledge_flag_id = get_named_compile_time_arg_val(names::kWAcknowledgeFlagId);
+constexpr uint32_t x_loaded_flag_id = get_named_compile_time_arg_val(names::kXLoadedFlagId);
 constexpr uint32_t router_x_ready_flag_id = get_named_compile_time_arg_val(names::kRouterXReadyFlagId);
 constexpr uint32_t router_w_ready_flag_id = get_named_compile_time_arg_val(names::kRouterWReadyFlagId);
 // 1: the router's buffers overlay the arrival zones: this core's "router done" count goes to the ports
@@ -149,11 +150,9 @@ struct ColumnDataflowArgs {
     uint32_t steps_per_shard;      // K steps a shard, the shards, the shard order (own, then arrival) [shards]
     uint32_t shards;
     ArgTable shard_order_table;
-    // then the gather's ports: their count, (their "x loaded" word: not read here), (NoC x, y) a port, my x-loaded
-    // semaphore id, the "router done" word
+    // The gather ports: count, X-loaded counter (unused here), (NoC x, y) per port, then the router-done word.
     uint32_t ports;
     ArgTable port_table;
-    uint32_t x_loaded_semaphore_id;
     uint32_t router_done_word;  // (router_done_credit only)
     // the reduce-scatter's arrivals per direction in zone-slot order (a slot's word: its counter threshold | its zone
     // pages << 16), then the final sub-block to y: its tiles, its first y tile (chunk 0's), its y row stride, its
@@ -253,11 +252,10 @@ ColumnDataflowArgs read_column_dataflow_args() {
     const uint32_t ports_at = row_noc_y_at + engine_rows + 2 + args.shards;  // (past the shard order: the tail)
     args.ports = moe_block_args::arg(ports_at);
     args.port_table = moe_block_args::arg_pointer(ports_at + 2);
-    args.x_loaded_semaphore_id = moe_block_args::arg(ports_at + 2 + 2 * args.ports);
     if constexpr (router_done_credit) {
-        args.router_done_word = moe_block_args::arg(ports_at + 3 + 2 * args.ports);
+        args.router_done_word = moe_block_args::arg(ports_at + 2 + 2 * args.ports);
     }
-    const uint32_t forward_arrivals_at = ports_at + 4 + 2 * args.ports;  // (past the tail)
+    const uint32_t forward_arrivals_at = ports_at + 3 + 2 * args.ports;  // (past the tail)
     args.forward_arrival_slots = moe_block_args::arg(forward_arrivals_at);
     args.forward_arrival_table = moe_block_args::arg_pointer(forward_arrivals_at + 1);
     const uint32_t backward_arrivals_at = forward_arrivals_at + 1 + args.forward_arrival_slots;
@@ -525,9 +523,12 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
         finish_router_phase();
     }
     {  // (after my core's x load: the DRAM serves the x first - the gather is waiting on it)
-        while (*semaphore_word(args.x_loaded_semaphore_id) == 0) {
+        auto* x_loaded = args.phase_word(x_loaded_flag_id);
+        while (*x_loaded == 0) {
             invalidate_l1_cache();
         }
+        // BRISC sets this once per block and cannot start the next block until our barrier.
+        *x_loaded = 0;  // Also re-arm the last block for the next launch.
     }
     uint32_t live_chunks = row_chunks;
     if constexpr (skip_padding_chunks) {

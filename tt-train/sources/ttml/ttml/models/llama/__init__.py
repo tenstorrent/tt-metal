@@ -6,11 +6,14 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from math import sqrt
 from pathlib import Path
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
+
+if TYPE_CHECKING:
+    from ttml.formats.hf import HfSpec
 
 import numpy as np
 import ttnn
@@ -29,7 +32,6 @@ from ttml.modules import (
 from ttml.common.utils import round_up_to_tile
 
 from .. import EmbeddingPlacement, RunnerType, WeightTyingType, memory_efficient_runner
-from .autograd_ops import SliceLastDim
 from ttml.parallel import SEQUENCE_DIM, TPStrategy, mark_partial
 from .transformer import LlamaBlock, RMSNormLayer, compute_swiglu_intermediate_size
 
@@ -406,7 +408,7 @@ class Llama(AbstractModuleBase):
                     logits, self._vocab_pad_bias(logits.get_value(ttml.autograd.PreferredPrecision.NATIVE).dtype)
                 )
             else:
-                logits = SliceLastDim.apply(logits, self.config.vocab_size)
+                logits = ttml.ops.reshape.slice(logits, -1, 0, self.config.vocab_size)
         return logits
 
     def _vocab_pad_bias(self, dtype: ttnn.DataType) -> ttml.autograd.Tensor:
@@ -420,8 +422,18 @@ class Llama(AbstractModuleBase):
             )
         return ttml.autograd.create_tensor(self._tp_vocab_pad_bias, requires_grad=False)
 
+    @classmethod
+    def hf_spec(
+        cls,
+        config: LlamaConfig,
+        parameter_names: Optional[Iterable[str]] = None,
+        root: Optional[str] = None,
+    ) -> HfSpec:
+        """The HuggingFace conversion spec for a Llama built from *config*."""
+        return _build_hf_spec(config, parameter_names, root=root)
 
-from .safetensors_loader import load_from_safetensors
+
+from .safetensors_loader import _build_hf_spec, load_from_safetensors, patch_hf_config
 from .flops import calculate_flops_per_token
 
 __all__ = [
@@ -430,4 +442,5 @@ __all__ = [
     "LlamaRopeScalingConfig",
     "calculate_flops_per_token",
     "load_from_safetensors",
+    "patch_hf_config",
 ]

@@ -447,6 +447,16 @@ def test_unreadable_index_or_header_is_incomplete(tmp_path, expect_error):
         json.dump(value, f)  # the checksum column too: no chunk is read unchecked
     with expect_error(IncompleteCheckpointError, r"not a readable index \(KeyError: 'crc32'\)"):
         read_index(final)
+    for size, refusal in ((None, r"KeyError: 'group_size'"), (0, r"ValueError: the saving group's size is 0")):
+        value = json.loads(text)
+        if size is None:
+            del value["world"]["group_size"]  # load reads it, to warn a group of another size
+        else:
+            value["world"]["group_size"] = size
+        with open(index_path, "w") as f:
+            json.dump(value, f)
+        with expect_error(IncompleteCheckpointError, rf"not a readable index \({refusal}"):
+            read_index(final)
     with open(os.path.join(final, "header.json"), "w") as f:
         f.write("{")
     with expect_error(IncompleteCheckpointError, "not readable JSON"):

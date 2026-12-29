@@ -34,8 +34,8 @@ uint32_t buffer_address() {
 struct L2FlushTestConfig {
     uint32_t num_words;
     uint32_t value;
-    uint32_t test_mode;  // 0=flush_line, 1=flush_range, 2=flush_full, 3=invalidate_line
-    bool expect_new_values = true;  // true for flush tests, false for invalidate tests
+    uint32_t test_mode;  // 0=flush_line, 1=flush_range, 2=flush_full, 3=invalidate_line, 4=invalidate_fresh_read,
+                         // 5=invalidate_dirty_line
 };
 
 bool run_l2_flush_test(distributed::MeshDevice& mesh_device, const L2FlushTestConfig& config) {
@@ -43,10 +43,9 @@ bool run_l2_flush_test(distributed::MeshDevice& mesh_device, const L2FlushTestCo
     constexpr CoreCoord core = {0, 0};
     const NodeCoord node{0, 0};
 
-    // For invalidate tests, pre-populate with known "old" values
-    // that should persist after invalidation (since invalidate doesn't write back)
+    // Pre-populate with known "old" values; every mode must leave the kernel's new values in TL1
     uint32_t old_value = 0xDEADBEEF;
-    std::vector<uint32_t> init_data(config.num_words, config.expect_new_values ? 0 : old_value);
+    std::vector<uint32_t> init_data(config.num_words, old_value);
     slow_dispatch::WriteToL1(mesh_device, core, base_addr, init_data);
 
     const KernelSpecName DM_KERNEL{"l2_flush"};
@@ -98,7 +97,7 @@ bool run_l2_flush_test(distributed::MeshDevice& mesh_device, const L2FlushTestCo
 
     bool pass = true;
     for (uint32_t i = 0; i < config.num_words; i++) {
-        uint32_t expected = config.expect_new_values ? (config.value + i) : old_value;
+        uint32_t expected = config.value + i;
         if (output_data[i] != expected) {
             log_error(tt::LogTest, "Mismatch at index {}: expected 0x{:08x}, got 0x{:08x}",
                       i, expected, output_data[i]);
@@ -227,11 +226,13 @@ TEST_F(QuasarL2CacheOps, FlushFull) {
 }
 
 TEST_F(QuasarL2CacheOps, InvalidateLine) {
+    // Test that a cached read after invalidation sees new data written behind the cache:
+    // Kernel reads (caches), writes new value via uncached path, invalidates, reads again through the cache and
+    // stores what it read via the uncached path, host verifies new value
     unit_tests::dm::quasar_cache::L2FlushTestConfig config = {
         .num_words = 16,
         .value = 0x99990000,
-        .test_mode = 3,             // invalidate line
-        .expect_new_values = false  // Invalidate doesn't write back, so old values should remain
+        .test_mode = 3  // invalidate line
     };
     EXPECT_TRUE(unit_tests::dm::quasar_cache::run_l2_flush_test(this->device(), config));
 }
@@ -242,8 +243,18 @@ TEST_F(QuasarL2CacheOps, InvalidateFreshRead) {
     unit_tests::dm::quasar_cache::L2FlushTestConfig config = {
         .num_words = 16,
         .value = 0xFE5A0000,
-        .test_mode = 4,            // invalidate fresh read
-        .expect_new_values = true  // After invalidation, new values written via uncached path should be visible
+        .test_mode = 4  // invalidate fresh read
+    };
+    EXPECT_TRUE(unit_tests::dm::quasar_cache::run_l2_flush_test(this->device(), config));
+}
+
+TEST_F(QuasarL2CacheOps, InvalidateDirtyLine) {
+    // Test that invalidating a dirty line writes it back instead of dropping it:
+    // Kernel writes via cacheable path, invalidates each line, host verifies new value
+    unit_tests::dm::quasar_cache::L2FlushTestConfig config = {
+        .num_words = 16,
+        .value = 0xD1270000,
+        .test_mode = 5  // invalidate dirty line
     };
     EXPECT_TRUE(unit_tests::dm::quasar_cache::run_l2_flush_test(this->device(), config));
 }

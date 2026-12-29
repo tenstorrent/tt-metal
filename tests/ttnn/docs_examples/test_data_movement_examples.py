@@ -143,7 +143,7 @@ def test_scatter(device):
 
 
 def test_fill_implicit_tile_padding(device):
-    # Create a TILE tensor of shape [1, 1, 40, 20]: its 32x32 tiles span [1, 1, 64, 32], and the rest is tile padding
+    # Create a TILE tensor of shape [1, 1, 40, 20]. Its 32x32 tiles span [1, 1, 64, 32], and the rest is tile padding
     input_tensor = ttnn.rand((1, 1, 40, 20), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
 
     # Write -inf into the tile padding; the values inside the shape are unchanged
@@ -301,6 +301,16 @@ def test_tilize_with_val_padding(device):
     tilized_tensor = ttnn.tilize_with_val_padding(input_tensor, output_tensor_shape=[1, 1, 64, 64], pad_value=0.0)
     logger.debug(f"Tilized Tensor Shape: {tilized_tensor.shape}")  # Shape([1, 1, 64, 32])
     logger.debug(f"Tilized Tensor Padded Shape: {tilized_tensor.padded_shape}")  # Shape([1, 1, 64, 64])
+
+
+def test_tilize_with_zero_padding(device):
+    # Create a ROW_MAJOR tensor whose last two dimensions are not multiples of 32
+    input_tensor = ttnn.rand((1, 1, 50, 70), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+
+    # Tilize the tensor, padding its last two dimensions with zeros up to multiples of 32
+    tilized_tensor = ttnn.tilize_with_zero_padding(input_tensor)
+    logger.debug(f"Tilized Tensor Shape: {tilized_tensor.shape}")  # Shape([1, 1, 50, 70])
+    logger.debug(f"Tilized Tensor Padded Shape: {tilized_tensor.padded_shape}")  # Shape([1, 1, 64, 96])
 
 
 def test_fill_rm(device):

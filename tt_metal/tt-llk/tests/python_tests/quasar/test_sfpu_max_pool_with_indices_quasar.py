@@ -229,6 +229,7 @@ def test_sfpu_max_pool_with_indices_quasar(format_variant, variant):
             "test_name": _CPP_SOURCE,
             "formats": formats,
             "templates": [
+                LOOP_FACTOR(1),
                 MAX_POOL_WITH_INDICES(
                     build.num_rows, build.row_major, build.accumulate
                 ),
@@ -242,7 +243,6 @@ def test_sfpu_max_pool_with_indices_quasar(format_variant, variant):
                 TEST_FACE_DIMS(),
                 SFPU_TILE_INDICES(values_idx, indices_idx, checked_idx),
                 MAX_POOL_CHUNK(chunk),
-                LOOP_FACTOR(1),
             ],
             "variant_stimuli": StimuliConfig(
                 buffer_A,

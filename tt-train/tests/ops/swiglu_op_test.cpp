@@ -575,7 +575,12 @@ ElemwiseBwLaunch launch_elemwise_bw(
 
     const auto entries_before = device->num_program_cache_entries();
     launch.result = metal::swiglu_elemwise_bw(
-        launch.linear1, launch.gate, launch.dL_dprod, preallocated_dL_dlinear1, preallocated_dL_dgate);
+        launch.linear1,
+        launch.gate,
+        launch.dL_dprod,
+        /*activation=*/{},
+        preallocated_dL_dlinear1,
+        preallocated_dL_dgate);
     launch.entries_added = device->num_program_cache_entries() - entries_before;
 
     if (preallocated_dL_dlinear1.has_value()) {

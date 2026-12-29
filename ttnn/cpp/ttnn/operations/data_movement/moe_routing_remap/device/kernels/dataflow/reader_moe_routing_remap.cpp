@@ -5,31 +5,27 @@
 #include "api/dataflow/noc.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 
 #include "ttnn/operations/ccl/common/kernels/moe_utils.hpp"
 #include "ttnn/operations/data_movement/common/kernels/common.hpp"
 
 void kernel_main() {
-    constexpr uint32_t routing_weights_dfb_id = get_compile_time_arg_val(0);
-    constexpr uint32_t local_weights_idxs_dfb_id = get_compile_time_arg_val(1);
-    constexpr uint32_t num_cluster_experts = get_compile_time_arg_val(2);
-    constexpr uint32_t num_non_zero_per_device = get_compile_time_arg_val(3);
-    constexpr uint32_t weight_datum_size_bytes = get_compile_time_arg_val(4);
+    constexpr uint32_t num_cluster_experts = get_arg(args::num_cluster_experts);
+    constexpr uint32_t num_non_zero_per_device = get_arg(args::num_non_zero_per_device);
+    constexpr uint32_t weight_datum_size_bytes = get_arg(args::weight_datum_size_bytes);
 
     constexpr uint32_t routing_weights_page_size_bytes = weight_datum_size_bytes * num_cluster_experts;
 
-    constexpr auto routing_weights_args = TensorAccessorArgs<5>();
-
     using weight_addr_t = tt::data_movement::common::ByteSizeAddressType<weight_datum_size_bytes>::type;
 
-    const auto routing_weights_base_address = get_arg_val<uint32_t>(0);
-    const auto device_weights_count_offset = get_arg_val<uint32_t>(1);
+    const auto device_weights_count_offset = get_arg(args::device_weights_count_offset);
 
-    const auto routing_weights_addrgen = TensorAccessor(routing_weights_args, routing_weights_base_address);
+    const auto routing_weights_addrgen = TensorAccessor(tensor::routing_weights);
 
     Noc noc;
-    DataflowBuffer routing_weights_dfb(routing_weights_dfb_id);
-    DataflowBuffer local_weights_idxs_dfb(local_weights_idxs_dfb_id);
+    DataflowBuffer routing_weights_dfb(dfb::routing_weights);
+    DataflowBuffer local_weights_idxs_dfb(dfb::local_weights_idxs);
 
     routing_weights_dfb.reserve_back(1);
     const uint32_t routing_weights_l1_addr = routing_weights_dfb.get_write_ptr();

@@ -17,14 +17,14 @@ namespace ttnn::operations::experimental::quasar::detail {
 
 void bind_softmax(nb::module_& mod) {
     const auto* doc = R"doc(
-        Softmax over the last dimension of :attr:`input_tensor` (Quasar / Metal 2.0).
-        Same contract as :func:`ttnn.softmax` with ``dim=-1``; see that op for the full description.
+        Softmax over the last or second-to-last dimension of :attr:`input_tensor` (Quasar / Metal 2.0).
+        Same contract as :func:`ttnn.softmax` with ``dim=-1`` or ``dim=-2``; see that op for the full description.
 
         Args:
             input_tensor (ttnn.Tensor): the input tensor (TILE layout, interleaved, bfloat16 or an MX data type (any of ``ttnn.MX_DTYPES``: ``ttnn.mxfp8_e4m3``, ``ttnn.mxfp8_e5m2``, ``ttnn.mxfp6_e2m3``, ``ttnn.mxfp6_e3m2``, ``ttnn.mxfp4``, ``ttnn.mxint8``, ``ttnn.mxint4``, ``ttnn.mxint2``)).
 
         Keyword args:
-            dim (int): must resolve to the last dimension. Defaults to `-1`.
+            dim (int): must resolve to the last or second-to-last dimension. Defaults to `-1`.
             memory_config (ttnn.MemoryConfig, optional): Defaults to `None`.
             compute_kernel_config (ttnn.DeviceComputeKernelConfig, optional): Defaults to `None`.
             numeric_stable (bool): subtract the row max before the exponent. Defaults to `True`.

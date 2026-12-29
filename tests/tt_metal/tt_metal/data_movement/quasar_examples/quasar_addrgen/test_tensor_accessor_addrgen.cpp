@@ -42,6 +42,7 @@
 #include <gtest/gtest.h>
 
 #include "device_fixture.hpp"
+#include "impl/context/metal_context.hpp"
 #include "impl/kernels/kernel.hpp"
 #include "impl/program/program_impl.hpp"
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
@@ -114,6 +115,15 @@ std::string iter_mode_name(IterMode m) {
 // The HW AddrGen transfer path is compiled in only for ATT builds (qa_hal.cpp defines NOC_ATT_ENABLED iff
 // TT_METAL_NOC_ATT is set); without it every transfer address is software.
 bool att_enabled() { return std::getenv("TT_METAL_NOC_ATT") != nullptr; }
+
+// Whether the active ATT map (MetalEnvImpl may switch the one TT_METAL_NOC_ATT names) gives DRAM the workers' bank
+// shift. Only then can an L1 tensor and a DRAM tensor share an address generator.
+bool dram_shares_worker_shift() {
+    const auto map_name = MetalContext::instance().rtoptions().get_noc_att_map();
+    const quasar_att::MapInfo* map_info = map_name.has_value() ? quasar_att::find_map(*map_name) : nullptr;
+    return map_info == nullptr || noc_att::map_window(map_info->map, noc_att::WindowClass::Dram).endpoint_shift ==
+                                      noc_att::map_window(map_info->map, noc_att::WindowClass::Worker).endpoint_shift;
+}
 
 // Host check: does the HW AddrGen serve this device's interleaved `type` banks? Needs no per-bank offset, and for L1
 // bank i's ATT selector == bank 0's + i (the same check the JIT build makes;
@@ -1487,8 +1497,9 @@ INSTANTIATE_TEST_SUITE_P(
 //     a parked sequence (spilling the least recently used one);
 //   - the write sequence has a destination side to itself: seeked once and never spilled, however the reads behave.
 // Sources and destinations may have different layouts (even different memories: an L1-sharded source with a DRAM
-// destination walks two different ATT windows on the two sides of one address generator). The copied page size and
-// page count must match.
+// destination walks two different ATT windows on the two sides of one address generator). On a map whose DRAM bank
+// shift differs from the workers', an L1 and a DRAM tensor cannot share a generator, so the reads hold
+// both generators and every write goes to software. The copied page size and page count must match.
 struct MixedParam {
     std::string src_layout;
     std::string dst_layout;
@@ -1611,13 +1622,16 @@ TEST_P(TensorAccessorAddrgenMixed, ReadsAndWritesDoNotCompete) {
     std::vector<uint32_t> stats;
     slow_dispatch::ReadFromL1(device, node, stats_region->address(), kNumStatsWords * sizeof(uint32_t), stats);
     const uint32_t transfers = (kNumSrc + kNumDst) * pages;
+    // Several tensors per direction: the reads share their sides by reloading. When L1 and DRAM bank shifts
+    // differ, the reads hold both generators and every write goes to software.
+    const bool shifts_differ = lc.buffer_type != lc_dst.buffer_type && !dram_shares_worker_shift();
     expect_transfer_stats(
         "mixed",
         stats,
         transfers,
         IterMode::PageIdLoop,
         /*addrgen_allowed=*/true,
-        /*expected_sw=*/0u);  // several tensors per direction: the reads share their sides by reloading
+        /*expected_sw=*/shifts_differ ? kNumDst * pages : 0u);
 
     // Every tensor is a distinct record, reads and writes separate (dst0/dst1 never appear as read).
     const ll_api::BufRwInfo rw = query_buf_rw(workload, device, "mixed");

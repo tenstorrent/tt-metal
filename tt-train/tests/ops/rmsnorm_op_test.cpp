@@ -30,6 +30,7 @@
 #include "metal/ops/rmsnorm_fw/device/rmsnorm_fw_device_operation.hpp"
 #include "metal/ops/rmsnorm_fw/rmsnorm_fw.hpp"
 #include "ops/losses.hpp"
+#include "test_utils/device_tensors.hpp"
 #include "test_utils/program_cache.hpp"
 #include "test_utils/random_data.hpp"
 
@@ -617,11 +618,7 @@ struct Reference {
     xt::xarray<double> dgamma;
 };
 
-ttnn::Tensor to_device(const xt::xarray<float>& a, const ttnn::DataType dtype = ttnn::DataType::BFLOAT16) {
-    auto* device = &ttml::autograd::ctx().get_device();
-    return dtype == ttnn::DataType::FLOAT32 ? ttml::core::from_xtensor<float, ttnn::DataType::FLOAT32>(a, device)
-                                            : ttml::core::from_xtensor(a, device);
-}
+using ttml::test_utils::to_device;
 
 std::optional<ttnn::Tensor> to_device(const std::optional<xt::xarray<float>>& a) {
     return a.has_value() ? std::make_optional(to_device(*a)) : std::nullopt;

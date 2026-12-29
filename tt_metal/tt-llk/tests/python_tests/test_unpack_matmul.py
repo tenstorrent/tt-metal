@@ -183,7 +183,7 @@ def test_unpack_matmul(
             DEST_SYNC(matmul_config.dest_sync),
         ],
         runtimes=[
-            TILE_COUNT(matmul_config.tile_dimensions.tile_cnt),
+            TILE_COUNT(matmul_config.tile_dimensions.output_tile_cnt),
             NUM_FACES(num_faces, num_faces_in0, num_faces_in1),
             UNPACK_TRANS_FACES(transpose),
             UNPACK_TRANS_WITHIN_FACE(transpose),
@@ -214,7 +214,7 @@ def test_unpack_matmul(
             formats.output_format,
             tile_count_A=matmul_config.tile_dimensions.tile_cnt_in0,
             tile_count_B=matmul_config.tile_dimensions.tile_cnt_in1,
-            tile_count_res=matmul_config.tile_dimensions.tile_cnt,
+            tile_count_res=matmul_config.tile_dimensions.output_tile_cnt,
         ),
         dest_acc=dest_acc,
     )

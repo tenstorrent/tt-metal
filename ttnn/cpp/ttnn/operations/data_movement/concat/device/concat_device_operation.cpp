@@ -54,9 +54,12 @@ ConcatDeviceOperation::program_factory_t ConcatDeviceOperation::select_program_f
         return ConcatProgramFactory{};
     }
 
-    if (const bool output_is_sharded = args.output_mem_config.is_sharded(); !output_is_sharded) {
-        return ConcatS2IProgramFactory{};
-    }
+    // concat_impl stages an interleaved output for L1-sharded inputs through a sharded result, and
+    // validation rejects this pairing, so no device op call reaches here with an interleaved output.
+    TT_FATAL(
+        args.output_mem_config.is_sharded(),
+        "ConcatDeviceOperation: L1-sharded inputs need a sharded output with the inputs' memory layout; "
+        "ttnn.concat converts to an interleaved output with to_memory_config.");
 
     const bool input_nd_sharded = (TensorMemoryLayout::ND_SHARDED == input_tensors[0].memory_config().memory_layout());
     const bool output_nd_sharded = (TensorMemoryLayout::ND_SHARDED == args.output_mem_config.memory_layout());

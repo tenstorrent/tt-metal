@@ -393,6 +393,7 @@ class TtPrefillRuntime:
                 sink,
                 self.media_failures,
             )
+            logger.info(f"[minimax_m3] splicing {len(media_refs)} media ref(s)")
         if not media_refs:
             report_failed(chunks, failed, sink, self.media_failures)
             return None
