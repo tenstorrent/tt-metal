@@ -233,10 +233,10 @@ the first rank reads from its stored values and later ranks position their media
    variables (`models/common/multimedia_store/config.py`) on the first rank's host. `PREFILL_MEDIA_STORE_BYTES` is
    the size of this host's store segment (default 1 GiB; 0 for pull mode, where the host holds nothing and reads
    every value from another host). It bounds how many values the host holds at once: a MiniMax-M3 value is at most
-   6.75 MiB, a Kimi value up to 230 MiB, so the default holds four of the largest Kimi images. Set the real size per
-   deployment. Values read from another host also need a read buffer on top of the segment: it grows to the distinct
-   values one forward reads remotely (whole values, not only the rows it splices), up to 230 MiB per Kimi image; with
-   the default `rdma` protocol it is pinned and counts against `ulimit -l`. Copy
+   6.75 MiB, a GLM-5.4 value up to 94 MiB, a Kimi value up to 230 MiB, so the default holds four of the largest Kimi
+   images. Set the real size per deployment. Values read from another host also need a read buffer on top of the
+   segment: it grows to the distinct values one forward reads remotely (whole values, not only the rows it splices),
+   up to one value per image; with the default `rdma` protocol it is pinned and counts against `ulimit -l`. Copy
    `models/demos/deepseek_v3_d_p/tt/runners/manifests/kimi_k3_1_media.json`.
 8. **Tests.** See [Testing](#testing).
 
@@ -252,6 +252,9 @@ prefill and in the engine; K = 0 turns media off.
   runner refuses a K above `media_refs_capacity(forward_chunks, page_bytes)` at start.
 - **Example.** Kimi K3.1 runs four 2,560-token chunks per forward. At the encoder's default limit of 10 images per
   request, images need K = 4 x 10 = 40. The 10,240 B page holds up to 231 refs.
+- **GLM-5.4.** `glm54_mtp_kv_share_media.json` is the production manifest with K = 40, Kimi's, at one 5,120-token
+  chunk per forward: the encoder's 10 images a request need K = 10, and the 2,688 B page holds up to 60. Media
+  turns the M-RoPE offset on, so the engine also needs `prefill_rope_offset`.
 
 ## Model nuances
 

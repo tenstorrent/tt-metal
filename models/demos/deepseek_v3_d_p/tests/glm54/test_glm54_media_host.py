@@ -7,11 +7,13 @@ refusals, the traced splice's staging, and a chunk whose rows cannot be served f
 from __future__ import annotations
 
 import importlib.util
+import json
 import runpy
 import sys
 import types
 from collections import Counter
 from contextlib import nullcontext
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -71,6 +73,19 @@ def test_runner_starts_glm54_with_media(monkeypatch, tmp_path, mtp_levels):
     assert (runner["MTP_LEVELS"], runner["MEDIA_MAX_REFS"]) == (mtp_levels, 4)
     assert runner["ROPE_OFFSET"] and runner["H2D_METADATA_SIZE_BYTES"] == metadata_size_bytes(1, 4, rope_offset=True)
     assert runner["ADAPTER"]._release_path is None
+
+
+def test_runner_starts_glm54_from_its_media_manifest(monkeypatch, tmp_path):
+    """The media manifest is the production one plus media refs, and passes the runner's import-time checks."""
+    manifests = Path(__file__).resolve().parents[2] / "tt" / "runners" / "manifests"
+    base, media = (
+        json.loads((manifests / f"{name}.json").read_text())["env"]
+        for name in ("glm54_mtp_kv_share", "glm54_mtp_kv_share_media")
+    )
+    max_refs = media.pop("PREFILL_MEDIA_MAX_REFS")
+    assert media == base
+    runner = _runner_globals(monkeypatch, tmp_path, **media, PREFILL_MEDIA_MAX_REFS=max_refs)
+    assert (runner["MEDIA_MAX_REFS"], runner["ROPE_OFFSET"], runner["USE_TRACE"]) == (int(max_refs), True, True)
 
 
 @pytest.mark.parametrize("params", [_params(media_max_refs=0), _params(is_first_rank=False)])
