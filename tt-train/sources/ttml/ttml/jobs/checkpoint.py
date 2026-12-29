@@ -293,8 +293,10 @@ def _apply_optimizer_config_scalars(optimizer: Any, scalars: dict[tuple[str, ...
 def _read_dataset_metadata(dataset: Any) -> Optional[dict[str, Any]]:
     """Validate and return *dataset*'s JSON metadata dict, or ``None`` when it records none."""
     meta_fn = getattr(dataset, "metadata", None)
-    if not callable(meta_fn):
+    if meta_fn is None:
         return None
+    if not callable(meta_fn):
+        raise TypeError(f"dataset provider metadata must be callable or None, got {type(meta_fn).__name__}")
     raw_meta = meta_fn()
     if raw_meta is None:
         return None
@@ -306,7 +308,6 @@ def _read_dataset_metadata(dataset: Any) -> Optional[dict[str, Any]]:
         return dcp.check_json("dataset_metadata", dict(raw_meta))
     except dcp.CheckpointError as error:
         raise ValueError(f"dataset_metadata is not valid JSON: {error}") from error
-
 
 
 def _unlink_if_file(path: Path) -> None:

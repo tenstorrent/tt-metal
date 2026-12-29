@@ -430,6 +430,25 @@ def test_dataset_metadata_written_validated_and_cleaned_on_overwrite(tmp_path, m
         bad_meta_cfg = job_config(out=tmp_path / "prep_meta", fmt="tt", lora=False)
         bad_meta_cfg["training_config"]["sft_config"]["model"] = {"provider": "meta_stub_model"}
         refused_before_device(bad_meta_cfg, ValueError, "not finite", expect_error, dataset=bad_ds)
+        non_callable_ds = SimpleNamespace(
+            train_examples=lambda: [{"input_ids": [1, 2], "labels": [1, 2]}] * 2,
+            validation_examples=lambda: None,
+            metadata={"dataset_loader": "SST2"},
+        )
+        refused_before_device(
+            bad_meta_cfg, TypeError, "must be callable or None", expect_error, dataset=non_callable_ds
+        )
+
+        # Valid in-memory dataset= provider is attached to prepared.checkpoints.dataset so save() writes metadata.
+        from ttml.jobs.strategies import get_strategy
+
+        good_ds = SimpleNamespace(
+            train_examples=lambda: [{"input_ids": [1, 2], "labels": [1, 2]}] * 2,
+            validation_examples=lambda: None,
+            metadata=lambda: {"dataset_loader": "SST2"},
+        )
+        prep_good = get_strategy("sft").prepare(read_config(bad_meta_cfg), dataset=good_ds)
+        assert prep_good.checkpoints is not None and prep_good.checkpoints.dataset is good_ds
     finally:
         restore_registries(saved_regs)
 
@@ -539,18 +558,24 @@ def test_cli_load_config_progress_and_cleanup_on_error(tmp_path, monkeypatch, ca
     tilde_prov = CustomProvider({"train_path": "~/dir[1]/train.jsonl"}, word_tokenizer(), max_sequence_length=64)
     assert len(tilde_prov.train_examples()) == 1 and bracket_file.is_file()
 
-    # Progress.on_step_end handles specialized-trainer dict and metrics= payloads without crashing.
+    # Progress.on_step_end handles specialized-trainer dict and metrics= payloads and formats loss/lr cleanly.
     from ttml.jobs.__main__ import Progress
 
     prog = Progress("demo")
     fake_tr = SimpleNamespace(config=SimpleNamespace(max_steps=4))
+    capsys.readouterr()
     prog.on_step_end(fake_tr, 1, {"train_loss": 0.9, "lr": 1e-4})
     prog.on_step_end(fake_tr, 2, metrics={"loss": 0.5})
+    prog_out = capsys.readouterr().out
+    assert "step 1/4  loss 0.9000  lr 1.00e-04" in prog_out
+    assert "step 2/4  loss 0.5000" in prog_out
 
     monkeypatch.syspath_prepend(str(tmp_path))
     (tmp_path / "broken_bringup.py").write_text("raise ImportError('not on this machine')\n", encoding="utf-8")
     importlib.invalidate_caches()
     try:
+        with expect_error(PluginError, "not 'module:function'"):
+            main([str(tmp_path / "unread.yaml"), "--plugin", "broken_bringup:register"])
         with expect_error(PluginError, "plug-in 'broken_bringup' .* failed to load: not on this machine"):
             main([str(tmp_path / "unread.yaml"), "--plugin", "broken_bringup"])
     finally:

@@ -8,9 +8,8 @@
 
 ``ttml.jobs.config`` describes the layout; the file is read as train.py reads its own (``${VAR}`` expanded, a
 relative path also looked up under ``tt-train/configs``). The config is checked before a device opens; progress goes
-to stdout. ``--plugin`` loads a plug-in
-(``module`` or ``module:function``) whose components the config names, as ``$TTML_JOBS_PLUGINS`` and installed
-plug-in packages do (see ``ttml.jobs.plugins``).
+to stdout. ``--plugin`` loads a plug-in module whose components the config names, as ``$TTML_JOBS_PLUGINS`` and
+installed plug-in packages do (see ``ttml.jobs.plugins``).
 """
 
 from __future__ import annotations
@@ -120,7 +119,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         action="append",
         default=[],
         metavar="MODULE",
-        help="load a plug-in (module or module:function) before the config; may be given more than once",
+        help="load a plug-in module (e.g. my_bringup.ttml_plugin) before the config; may be given more than once",
     )
     args = parser.parse_args(argv)
     load_plugins(args.plugin)

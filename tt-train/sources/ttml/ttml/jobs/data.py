@@ -7,8 +7,9 @@
 A dataset provider turns the data settings into tokenized examples: dicts with ``input_ids`` and ``labels``
 (``-100`` where the loss is not taken), the format ``ttml.datasets.sft_collate_fn`` batches.
 ``training_config.sft_config.data.provider`` names one that ``register_dataset_provider`` registered; ``TrainingJob``
-can also be handed a provider object (a test, or a service with its own data). A provider that declares the options it
-takes has ``sft_config.data.options`` checked before anything is downloaded: an unknown key is refused.
+can also be handed a provider object (a test, or a service with its own data). Every registered provider declares a
+strict ``Options`` schema (``Block`` or ``EmptyOptions``), checked against ``sft_config.data.options`` before anything
+is downloaded: an unknown key is refused.
 """
 
 from __future__ import annotations
