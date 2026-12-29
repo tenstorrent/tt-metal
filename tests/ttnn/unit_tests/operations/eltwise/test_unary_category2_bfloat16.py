@@ -5,7 +5,7 @@
 import torch
 import pytest
 import ttnn
-from tt_py_test_utils_common.utility_functions import is_blackhole
+from tt_py_test_utils_common.utility_functions import is_blackhole, is_wormhole_b0
 from tests.ttnn.utils_for_testing import assert_equal, assert_with_ulp, assert_with_pcc
 from tests.ttnn.unit_tests.operations.eltwise.eltwise_test_utils import (
     assert_ftz_band,
@@ -40,7 +40,7 @@ Accuracy criteria
   hardmish       : exact  (fp32 result rounded to nearest-even, as torch does)
   hardswish      : ULP ≤ 2  (two known artifacts verified explicitly, see
                               test_hardswish)
-  silu, swish    : ULP ≤ 2  (near-zero and [not on BH] negative-sigmoid FTZ bands
+  silu, swish    : ULP ≤ 2  (near-zero and [Quasar only] negative-sigmoid FTZ bands
                               verified explicitly; see test_silu_swish_ops)
   softsign       : ULP ≤ 2  (near-bf16_max FTZ band verified explicitly;
                               see test_softsign)
@@ -173,7 +173,7 @@ def test_hardswish(device):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# silu, swish — x * sigmoid(x), PCC (SFPU FTZ for large negative inputs)
+# silu, swish — x * sigmoid(x), ULP ≤ 2 (SFPU FTZ for large negative inputs only on Quasar)
 # ─────────────────────────────────────────────────────────────────────────────
 
 
@@ -187,13 +187,13 @@ def test_hardswish(device):
 def test_silu_swish_ops(device, ttnn_op):
     """Exhaustive normal bfloat16 coverage for silu/swish = x * sigmoid(x).
 
-    Two known FTZ artifacts (only one on BH), verified explicitly (device returns
+    Two known FTZ artifacts (in Quasar; only one on WH and BH), verified explicitly (device returns
     exactly 0), then ULP ≤ 2 for everything else:
     1. near-zero output FTZ: silu(x) = x*sigmoid(x) ≈ x/2 for tiny x, whose
        subnormal result the device flushes to 0 for |x| <= 2*SNB. This is one
        bf16 step wider than hardswish's identical x/2 underflow (<, exclusive)
        because silu flushes the boundary value 2*SNB too.
-    2. [WH, Quasar] negative sigmoid-underflow sliver x in [-88.5, -87.5]: the device's
+    2. [Quasar] negative sigmoid-underflow sliver x in [-88.5, -87.5]: the device's
        internal sigmoid(x) flushes to 0 at x <= -87.5, whereas torch's float32
        golden sigmoid = 1/(1+exp(-x)) only reaches exact 0 at x <= -89, where
        exp(-x) overflows float32 (near x=-88.7). The 3 bf16 values in between
@@ -202,12 +202,11 @@ def test_silu_swish_ops(device, ttnn_op):
        domain hardware sweep, not the analytic exp-underflow limit (~-104)
        that torch's overflow-based sigmoid never actually reaches.
 
-    In BH, the reference is x * sigmoid(x) in fp64 and then rounded to bf16 instead
+    On WH and BH, the reference is x * sigmoid(x) in fp64 and then rounded to bf16 instead
     of torch's float32 golden sigmoid = 1/(1+exp(-x)) which is 0 from -88.72 where
     exp(-x) overflows. x * sigmoid(x) is a normal float until x = -91.9. Below
     this, the exact result is smaller than the smallest normal float and the device
-    returns 0. Wormhole and Quasar still return 0 for x <= -87.5, so the expected value
-    is 0 there, as it was before.
+    returns 0. Quasar still returns 0 for x <= -87.5. The expected value is 0.
     """
     input_tensor = generate_bfloat16_bits(dtype=torch.bfloat16)
 
@@ -223,7 +222,7 @@ def test_silu_swish_ops(device, ttnn_op):
     near_zero_ftz = input_tensor.abs().float() <= 2 * SMALLEST_NORMAL_BF16
     assert_ftz_band(result, near_zero_ftz, "near-zero FTZ band")
 
-    if is_blackhole():
+    if is_blackhole() or is_wormhole_b0():
         x64 = input_tensor.to(torch.float64)
         reference = x64 / (1.0 + torch.exp(-x64))  # x * sigmoid(x) in float64
         remaining = ~near_zero_ftz

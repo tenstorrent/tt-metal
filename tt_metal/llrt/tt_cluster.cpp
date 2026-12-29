@@ -479,7 +479,7 @@ void Cluster::get_metal_desc_from_tt_desc() {
             dram_metadata_yaml_path = default_dram_metadata_yaml;
         }
         const bool fully_backed =
-            emulator_model != nullptr && tt_metal::quasar_emu::backs_declared_dram(umd_soc.dram_bank_size);
+            emulator_model != nullptr && tt_metal::quasar_emu::backs_declared_dram(umd_soc.get_dram_bank_size());
         std::optional<uint64_t> dram_view_size_limit;
         if (emulator_model != nullptr && !fully_backed && !dram_uncapped) {
             dram_view_size_limit = emulator_model->dram_size_per_channel;

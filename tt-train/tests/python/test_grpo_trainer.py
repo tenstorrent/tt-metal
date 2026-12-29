@@ -79,6 +79,7 @@ from ttml.trainers.grpo_trainer import (
     save_checkpoint,
 )
 from ttml.trainers.grpo_trainer import grpo_trainer as grpo_trainer_module
+from ttml.trainers.grpo_trainer.grpo_trainer import completion_weights
 from ttml.trainers.grpo_trainer.remote_rollout import (
     async_rollout,
     mpi_rollout,
@@ -281,6 +282,7 @@ def test_grpo_trainer_one_step_smoke(
         loss_type="dr_grpo" if importance_sampling == "decoupled-tis" else "grpo",
     )
     loss_kwargs = []
+    weight_kwargs = []
     compute_grpo_loss = GRPOTrainer._compute_grpo_loss
 
     def spy_compute_grpo_loss(self, *args, **kwargs):
@@ -288,6 +290,12 @@ def test_grpo_trainer_one_step_smoke(
         return compute_grpo_loss(self, *args, **kwargs)
 
     monkeypatch.setattr(GRPOTrainer, "_compute_grpo_loss", spy_compute_grpo_loss)
+
+    def spy_completion_weights(mask_np, **kwargs):
+        weight_kwargs.append(kwargs)
+        return completion_weights(mask_np, **kwargs)
+
+    monkeypatch.setattr(grpo_trainer_module, "completion_weights", spy_completion_weights)
 
     tokenizer = AutoTokenizer.from_pretrained(HF_MODEL_ID)
     user_prompts = ["What is 1+1?", "Name a color.", "Name a fruit.", "What is 2+2?"]
@@ -386,8 +394,9 @@ def test_grpo_trainer_one_step_smoke(
         assert key in metrics, f"missing metric {key}"
         assert np.isfinite(metrics[key]), f"metric {key} is not finite: {metrics[key]}"
     assert loss_kwargs, "_compute_grpo_loss was never called"
+    assert weight_kwargs, "completion_weights was never called"
+    assert all(kwargs.get("loss_type") == grpo_cfg.loss_type for kwargs in weight_kwargs)
     for kwargs in loss_kwargs:
-        assert kwargs.get("loss_type") == grpo_cfg.loss_type
         assert (kwargs.get("tis_weights") is not None) == (importance_sampling == "decoupled-tis")
     if importance_sampling == "decoupled-tis":
         assert recorder.first_step_metrics["clip_frac"] == 0.0
@@ -799,6 +808,22 @@ def test_layout_microbatch_aligns_old_logprobs_mask_and_targets():
         np.testing.assert_array_equal(old[r, cols], -logprobs[r, : len(c)])
         assert np.all(old[r, cols] > 0.0)
         assert np.all(np.delete(old[r], cols) == 0.0)
+
+
+def test_completion_weights_divide_by_the_exact_token_count():
+    """257 has no exact BF16 value, and each row is normalised by its own token count."""
+    lengths = [0, 1, 256, 257, 300]
+    mask = (np.arange(320) < np.array(lengths)[:, None]).astype(np.float32)
+
+    weights = completion_weights(mask)
+
+    assert weights.dtype == np.float32
+    for row, row_mask, length in zip(weights, mask, lengths):
+        np.testing.assert_array_equal(row, row_mask / np.float32(max(length, 1)))
+
+    dr_grpo = completion_weights(mask, loss_type="dr_grpo", max_completion_length=320)
+    assert dr_grpo.dtype == np.float32
+    np.testing.assert_array_equal(dr_grpo, mask / np.float32(320))
 
 
 _GRPO_CONFIG_FIELDS = dict(
@@ -1723,12 +1748,13 @@ def test_compute_grpo_loss_matches_numpy(loss_type, with_tis):
     loss = trainer._compute_grpo_loss(
         constant(old, ttnn.Layout.TILE),
         constant(new, ttnn.Layout.TILE),
-        constant(mask, ttnn.Layout.ROW_MAJOR),
+        constant(
+            completion_weights(mask, loss_type=loss_type, max_completion_length=max_completion_length),
+            ttnn.Layout.ROW_MAJOR,
+        ),
         adv_tt,
         global_len,
         eps,
-        loss_type=loss_type,
-        max_completion_length=max_completion_length,
         tis_weights=constant(tis, ttnn.Layout.ROW_MAJOR) if with_tis else None,
     )
 
