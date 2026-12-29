@@ -72,6 +72,20 @@ def test_dram_tensor_at_address(device, sharded, expect_error):
     ttnn.deallocate(again)
 
 
+def test_refused_address_closes_its_graph_scope(device, expect_error):
+    spec = _spec(per_core=False)
+    held = ttnn.allocate_tensor_on_device(spec, device)
+    ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
+    try:
+        with expect_error(RuntimeError, r"Held by: buffer \d+"):
+            ttnn.experimental_allocate_tensor_on_device_at_address(spec, device, held.buffer_address())
+    finally:
+        graph = ttnn.graph.end_graph_capture()
+    (end,) = [node["params"] for node in graph if node["node_type"] == "function_end"]
+    assert end["name"] == "tt::tt_metal::create_device_tensor"
+    assert end["aborted"] == "true"
+
+
 @requires_hybrid_allocator
 def test_per_core_single_device_tensor_at_addresses(device, expect_error):
     spec = _spec(per_core=True)

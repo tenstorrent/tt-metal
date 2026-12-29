@@ -26,6 +26,7 @@
 #include <tt-metalium/memory/tensor/spec/memory_config/memory_config.hpp>
 #include <tt-metalium/experimental/range_lockstep_allocation/memory_config.hpp>
 #include <tracy/Tracy.hpp>
+#include <internal/graph_function_abort.hpp>
 #include "ttnn/graph/graph_serialization.hpp"
 
 #include <tt-metalium/memory/tensor/tensor_apis.hpp>
@@ -129,7 +130,7 @@ Tensor create_device_tensor_impl(
     std::optional<tt::tt_metal::DeviceAddr> address) {
     TT_FATAL(mesh_device != nullptr, "create_device_tensor requires a device");
     auto guard = tt::tt_metal::make_allocation_context_guard("ttnn.allocate_tensor_on_device");
-    GraphTracker::instance().track_function_start(
+    tt::tt_metal::internal::ScopedTrackedFunction tracked(
         "tt::tt_metal::create_device_tensor",
         tensor_spec.logical_shape(),
         tensor_spec.tensor_layout().get_data_type(),
@@ -151,7 +152,7 @@ Tensor create_device_tensor_impl(
             : allocate_mesh_tensor_on_device_with_topology(*mesh_device, tensor_spec, topology));
     output = ttnn::set_tensor_id(output);
 
-    GraphTracker::instance().track_function_end(output);
+    tracked.end(output);
 
     return output;
 }
