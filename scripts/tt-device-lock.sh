@@ -38,6 +38,20 @@
 #                        chips stay marked dirty and it returns non-zero. The run then holds no lock and must not use
 #                        the device. The links come from UMD topology discovery (tt_umd of this checkout's python_env,
 #                        else of python3); if they cannot be read, every board is reset.
+#
+# TT_DEVICE_RESET_SCOPE=chips (opt-in, only with TT_VISIBLE_DEVICES): a reset touches only this run's boards and waits
+# for nobody, also when they are linked to others. For boxes split into fixed chip sets that never use the links
+# between sets (e.g. the 8 separate rings of a Galaxy). Those links stay down after such a reset, so it leaves
+# /tmp/tt-device.links-down.<chips>. A later run whose chips lie partly in and partly out of <chips> may need them: it
+# counts as dirty and resets every board first, whatever its scope. A reset of every board ends the flag.
+# tt_device_reset_hits_others
+#                        succeeds when tt_device_reset may wait for, or reset the chips of, other runs.
+#
+# Every tt-metal process serves its Inspector on localhost:50051 by default, and tt-triage reads it there. Two runs on
+# one host would share it, and the second run's triage would describe the first. So with TT_VISIBLE_DEVICES set,
+# tt_device_lock_setup exports TT_METAL_INSPECTOR_RPC_SERVER_ADDRESS with a port that follows from the lowest chip id
+# (runs that hold their chips never share it), unless the caller set one. TT_DEVICE_TRIAGE_ARGS are the matching
+# tt-triage options.
 
 _TT_DEVICE_LOCK_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 
@@ -47,6 +61,7 @@ tt_device_lock_setup() {
     TT_DEVICE_LOCK_MODE="-x"
     TT_SMI_RESET_TARGETS=()
     TT_DEVICE_CHIPS=()
+    TT_DEVICE_RESET_OWN=false
     if [[ -n "${TT_VISIBLE_DEVICES:-}" ]]; then
         mapfile -t TT_DEVICE_CHIPS < <(tr ', ' '\n\n' <<< "$TT_VISIBLE_DEVICES" | grep . | sort -n -u)
         local key
@@ -54,8 +69,28 @@ tt_device_lock_setup() {
         TT_DEVICE_DIRTY_FLAG="/tmp/tt-device.dirty.${key}"
         TT_DEVICE_LOCK_MODE="-s"
         TT_SMI_RESET_TARGETS=("${TT_DEVICE_CHIPS[@]}")
+        [[ "${TT_DEVICE_RESET_SCOPE:-host}" == chips ]] && TT_DEVICE_RESET_OWN=true
     fi
+    _tt_device_inspector_port
     _tt_device_own_flag
+}
+
+# 16 ports per chip: the Inspector adds the MPI rank to its port.
+_tt_device_inspector_port() {
+    if [[ -z "${TT_METAL_INSPECTOR_RPC_SERVER_ADDRESS:-}" && "${TT_DEVICE_CHIPS[0]:-}" =~ ^[0-9]+$ ]]; then
+        export TT_METAL_INSPECTOR_RPC_SERVER_ADDRESS="localhost:$(( 50100 + 16 * 10#${TT_DEVICE_CHIPS[0]} ))"
+    fi
+    TT_DEVICE_TRIAGE_ARGS=""
+    if [[ "${TT_METAL_INSPECTOR_RPC_SERVER_ADDRESS:-}" =~ ^([A-Za-z0-9._-]+):([0-9]+)$ ]]; then
+        TT_DEVICE_TRIAGE_ARGS="--inspector-rpc-host=${BASH_REMATCH[1]} --inspector-rpc-port=${BASH_REMATCH[2]}"
+    fi
+}
+
+_tt_device_host_chips() { ls -d /dev/tenstorrent/[0-9]* 2> /dev/null | wc -l; }
+
+tt_device_reset_hits_others() {
+    [[ "$TT_DEVICE_RESET_OWN" == false ]] || return 1
+    (( ${#TT_DEVICE_CHIPS[@]} > 0 && ${#TT_DEVICE_CHIPS[@]} < $(_tt_device_host_chips) ))
 }
 
 # Opens lock file $2 read-only on fd $1, creating it world-writable when missing (see the note at the top).
@@ -123,9 +158,32 @@ _tt_device_reset_since() {
     return 1
 }
 
-# Succeeds when a run, this one or another, left a chip of this run dirty and nothing reset that chip since.
+# Succeeds when a TT_DEVICE_RESET_SCOPE=chips reset took down links this run may use, and nothing reset every board since.
+_tt_device_links_down() {
+    local flag key chip inside stamp
+    for flag in /tmp/tt-device.links-down.*; do
+        [[ -e "$flag" ]] || continue
+        for stamp in /tmp/tt-device.reset.*; do
+            key="${stamp#/tmp/tt-device.reset.}"
+            [[ "$key" != *.* && "$stamp" -nt "$flag" ]] && continue 2
+        done
+        (( ${#TT_DEVICE_CHIPS[@]} )) || return 0  # a whole-host run uses every link
+        key="${flag#/tmp/tt-device.links-down.}"
+        key="${key%.u*}"
+        inside=0
+        for chip in "${TT_DEVICE_CHIPS[@]}"; do
+            [[ "-${key}-" == *"-${chip}-"* ]] && inside=$(( inside + 1 ))
+        done
+        (( inside > 0 && inside < ${#TT_DEVICE_CHIPS[@]} )) && return 0
+    done
+    return 1
+}
+
+# Succeeds when a run, this one or another, left a chip of this run dirty and nothing reset that chip since, or when
+# links this run may use are down.
 _tt_device_chips_dirty() {
     local flag key chip chips
+    _tt_device_links_down && return 0
     for flag in /tmp/tt-device.dirty*; do
         [[ -e "$flag" ]] || continue
         key="${flag#/tmp/tt-device.dirty}"
@@ -177,16 +235,40 @@ _tt_device_wait_for_host() {
     return 1
 }
 
+# Resets only this run's boards, which it holds, while other runs go on. One such reset at a time on the host.
+_tt_device_reset_own() {
+    local key links rc
+    key="$(IFS=-; echo "${TT_DEVICE_CHIPS[*]}")"
+    links="/tmp/tt-device.links-down.${key}"
+    [[ -e "$links" ]] && ! _tt_device_is_mine "$links" && links+=".u$(id -u)"
+    if ! touch "$links"; then
+        echo "tt-device-lock: could not write ${links}; not resetting" >&2
+        return 1
+    fi
+    _tt_device_lock_open_fd 19 /tmp/tt-device.reset-own.lock || return 1
+    flock 19 || return 1
+    echo "tt-device-lock: resetting only chips ${TT_DEVICE_CHIPS[*]} (TT_DEVICE_RESET_SCOPE=chips)" >&2
+    env -u TT_VISIBLE_DEVICES tt-smi -r "${TT_DEVICE_CHIPS[@]}" 19<&-
+    rc=$?
+    exec 19<&-
+    (( rc == 0 )) && touch "/tmp/tt-device.reset.$(id -u).${key}"
+    return "$rc"
+}
+
 tt_device_reset() {
     local fd rc host_chips stamp marked=true
     stamp="/tmp/tt-device.reset.$(id -u)"
-    host_chips=$(ls -d /dev/tenstorrent/[0-9]* 2> /dev/null | wc -l)
+    host_chips=$(_tt_device_host_chips)
     # Before the chips are unlocked: a run that gets one of them before the reset must see that it is dirty.
     touch "$TT_DEVICE_DIRTY_FLAG" 2> /dev/null || marked=false
     if (( ${#TT_DEVICE_CHIPS[@]} == 0 || ${#TT_DEVICE_CHIPS[@]} >= host_chips )); then
         env -u TT_VISIBLE_DEVICES tt-smi -r "${TT_SMI_RESET_TARGETS[@]}" || return
         touch "$stamp"
         return 0
+    fi
+    if [[ "$TT_DEVICE_RESET_OWN" == true ]] && ! _tt_device_links_down; then
+        _tt_device_reset_own
+        return
     fi
     for (( fd = 20; fd < 20 + ${#TT_DEVICE_CHIPS[@]}; fd++ )); do flock -u "$fd"; done
     _tt_device_wait_for_host || return 1
@@ -196,8 +278,13 @@ tt_device_reset() {
         _tt_device_retake
         return
     fi
-    _tt_device_chips_linked
-    case $? in
+    if _tt_device_links_down; then
+        rc=1  # links of these chips are down, which the discovery would not show
+    else
+        _tt_device_chips_linked
+        rc=$?
+    fi
+    case $rc in
         0) stamp="${stamp}.$(IFS=-; echo "${TT_DEVICE_CHIPS[*]}")" ;;
         1) echo "tt-device-lock: chips ${TT_DEVICE_CHIPS[*]} are linked to other chips; resetting every board" >&2
            TT_SMI_RESET_TARGETS=() ;;
