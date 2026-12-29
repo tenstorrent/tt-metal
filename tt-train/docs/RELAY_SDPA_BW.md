@@ -47,7 +47,7 @@ For the closed-form schedule equations and formal proofs of balance, 1-hop local
 
 ### Full attention
 
-With `is_causal=False` (`AttentionMaskType::None` in Metal), every query attends to every key. All columns have the same amount of work, so each core keeps **one K/V column** in L1. The row packets move around a [ring](#32-serpentine-core-placement-and-scoped-multicasts), carrying `dQ` as before. No column pairing, K/V swaps or intermediate `dQ` spills are needed.
+With `is_causal=False` (`AttentionMaskType::None` in Metal), every query attends to every key. All columns have the same amount of work, so each core keeps **one K/V column** in L1. The row packets move around a folded ring, carrying `dQ` as before. No column pairing, K/V swaps or intermediate `dQ` spills are needed.
 
 The animation illustrates the folded layout. Follow **R8**: it starts on C8, wraps to C1 and finishes on C7, which writes the completed `dQ` to DRAM.
 
@@ -70,7 +70,7 @@ The animation illustrates the folded layout. Follow **R8**: it starts on C8, wra
 capacity = ⌊gx / w⌋ × ⌊gy / h⌋
 ```
 
-   - Tie-break toward wider rectangles (larger `w`). Full attention first prefers rectangles with a closed 1-hop loop (both sides `≥ 2`, `C` even).
+   - Tie-break toward wider rectangles (larger `w`).
 
 ### 3.2 Serpentine Core Placement and Scoped Multicasts
 
@@ -78,13 +78,13 @@ Up to `active_groups = min(capacity, B * Hk)` identical `w × h` rectangles are 
 
 **TODO:** Benchmark column-major versus row-major group placement with the same group shape and active group count, especially when only part of the grid is used.
 
-Inside each `w × h` rectangle, cores `1..C` are laid out in parity-snake order `k = 0..C-1` along a **1-hop serpentine path** (`relay_core_of`):
+Both modes use the same serpentine path (`relay_core_of`). Full attention folds the ring onto the path in order `1, C, 2, C − 1, …`, so consecutive ring neighbors are at most two path positions apart. Causal attention uses parity-snake order. Path positions `k = 0..C-1` map to the grid as follows:
 
 - Row `r = k / w`
 - Even rows (`r % 2 == 0`): left to right (`col = k % w`)
 - Odd rows (`r % 2 == 1`): right to left (`col = w - 1 - (k % w)`)
 
-For example, with `S = 2048, Bt = 4` (`C = 8`, `4 × 2` rectangles on a `12 × 10` grid → `capacity = 15` groups):
+For example, with causal attention and `S = 2048, Bt = 4` (`C = 8`, `4 × 2` rectangles on a `12 × 10` grid → `capacity = 15` groups):
 
 ```text
 Grid (12 x 10): 3 groups across x 5 groups down = 15 core groups (120/120 cores)
@@ -105,17 +105,7 @@ This layout preserves two hardware properties simultaneously:
 1. **Adjacent workers:** consecutive snake indices are horizontal neighbors within a row or vertical neighbors at row turns (`C8 → C7` above). A grid hop need not be a single physical link.
 2. **Scoped `E1`/`E2` multicasts:** Each group is a single axis-aligned `CoreRange`, so `C1` and `C2` publish `E1`/`E2` with one `noc_semaphore_set_multicast_loopback_src` targeting only their own `w × h` bounding box — groups are completely independent.
 
-**Full attention** needs a closed ring, so `relay_core_of` places cores `1..C` along a **closed 1-hop loop** instead: row 0 left to right, a serpentine over columns `1..w-1` of rows `1..h-1`, then back up column 0 (transposed when only `w` is even). A `4 × 2` group becomes:
-
-```text
-C1 → C2 → C3 → C4
-↑              ↓
-C8 ← C7 ← C6 ← C5
-```
-
-Such a loop exists only when both sides are `≥ 2` and `C` is even. Otherwise (a single row, or odd `w` and `h`) the ring is folded onto the serpentine path as `1, C, 2, C - 1, …`, so each hop spans at most two cores.
-
-### 3.3 Blackhole 12×10 Grid Utilization (`d = 128`, auto `Bt = 4`)
+### 3.3 Causal Blackhole 12×10 Grid Utilization (`d = 128`, auto `Bt = 4`)
 
 | Sequence `S` | Cores/group `C` | Group shape `w × h` | `capacity` | Active cores (when `B·Hk ≥ capacity`) | Utilization |
 |---:|---:|---|---:|---:|---:|
