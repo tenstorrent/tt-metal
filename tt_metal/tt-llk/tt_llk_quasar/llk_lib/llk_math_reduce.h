@@ -53,12 +53,14 @@ constexpr std::uint32_t _reduce_dest_face_rows_(const TensorShape& tensor_shape)
 /**
  * @brief Sets up addrmods for REDUCE_ROW SUM/AVG.
  *
+ * @tparam DENSE_TILES: Place the face-row results as the faces of the output tile.
  * @param fidelity: Resolved source-format phase schedule.
  * @param tensor_shape: Contains all the information of the tile shape: num faces, face row/col dim, etc
  */
+template <bool DENSE_TILES>
 inline void _llk_math_reduce_row_sum_addrmod_(const MathFidelitySchedule fidelity, const TensorShape& tensor_shape)
 {
-    const std::uint32_t dest_row_pitch = _reduce_dest_face_rows_(tensor_shape) * tensor_shape.num_faces_c_dim;
+    const std::uint32_t dest_row_pitch = DENSE_TILES ? FACE_R_DIM : _reduce_dest_face_rows_(tensor_shape) * tensor_shape.num_faces_c_dim;
 
     addr_mod_t {.srcb = {.incr = ELTWISE_MATH_ROWS}}.set(ADDR_MOD_0);
     addr_mod_t {.srcb = {.clr = 1}, .fidelity = {.incr = fidelity.phase_increment}}.set(ADDR_MOD_1);
@@ -142,12 +144,14 @@ inline void _llk_math_reduce_row_sum_mop_config_(const MathFidelitySchedule fide
 /**
  * @brief Sets up addrmods for REDUCE_ROW MAX.
  *
+ * @tparam DENSE_TILES: Place the face-row results as the faces of the output tile.
  * @param tensor_shape: Contains all the information of the tile shape: num faces, face row/col dim, etc
  */
+template <bool DENSE_TILES>
 inline void _llk_math_reduce_row_max_addrmod_(const TensorShape& tensor_shape)
 {
     const std::uint32_t row_groups     = std::max<std::uint32_t>(tensor_shape.face_r_dim / ELTWISE_MATH_ROWS, 1);
-    const std::uint32_t dest_row_pitch = _reduce_dest_face_rows_(tensor_shape) * tensor_shape.num_faces_c_dim;
+    const std::uint32_t dest_row_pitch = DENSE_TILES ? FACE_R_DIM : _reduce_dest_face_rows_(tensor_shape) * tensor_shape.num_faces_c_dim;
 
     addr_mod_t {}.set(ADDR_MOD_0);
     addr_mod_t {.dest = {.incr = static_cast<std::uint16_t>(tensor_shape.num_faces_c_dim == 1 ? dest_row_pitch : 0)}}.set(ADDR_MOD_1);
@@ -169,18 +173,37 @@ inline void _llk_math_reduce_row_max_addrmod_(const TensorShape& tensor_shape)
  * In order to get 32x1 column output (which means 2 output faces, 16x1 col each), then all faces are transposed, Face 0 + Face 1 are pooled together, and
  * Face 2 & 3 are pooled together.
  *
+ * @tparam EN_32BIT_DEST: 16-bit Dest copies the transposed rows with MOVB2D; 32-bit Dest keeps ZEROSRC + ELWADDDI
+ *         (MOVB2D skips the SrcB-to-fp32 conversion GMPOOL needs, and a 32-bit MOVB2D at Dest bank 1 writes bank 0).
+ * @note The 16-bit Dest MOP holds no non-max ALU instruction (the copy-back is a move), so it does not refresh the Fp32-Dest mode that the max
+ *       compare reads. A 16-bit Row Max that runs after an fp32-Dest kernel on the same core uses the stale Fp32 mode on every tile. Known
+ *       limit of #60241 item 2.
  * @param tensor_shape: Contains all the information of the tile shape: num faces, face row/col dim, etc
  */
+template <bool EN_32BIT_DEST>
 inline void _llk_math_reduce_row_max_mop_config_(const TensorShape& tensor_shape)
 {
-    load_replay_buf<0, 7 + REDUCE_ROW_GROUPS>(
+    // 16-bit Dest: nothing reads SrcA after the pools, so the last GMPOOL frees it.
+    // The 32-bit Dest sequence has one more op, the ZEROSRC after the pools.
+    constexpr std::uint32_t zerosrc_ops = EN_32BIT_DEST ? 1 : 0;
+    constexpr std::uint32_t movd2b_idx  = 4 + zerosrc_ops; // replay index of the first MOVD2B
+    // The copy-back MOVB2D moves FPU_MOV_ROWS rows, the same width as the ADDR_MOD_4/5 strides (ELTWISE_MATH_ROWS): an 8-row move on the
+    // 4-row FPU would break the transfer-size alignment rule of MOVB2D.
+    load_replay_buf<0, movd2b_idx + 2 + REDUCE_ROW_GROUPS>(
         []
         {
             TTI_GMPOOL(p_gpool::CLR_SRCA_VLD, p_gpool::DIM_16X16, ADDR_MOD_1, p_gpool::INDEX_DIS, 0 /*dst*/);
             TTI_GMPOOL(p_gpool::CLR_SRCA_VLD, p_gpool::DIM_16X16, ADDR_MOD_2, p_gpool::INDEX_DIS, 0 /*dst*/);
             TTI_GMPOOL(p_gpool::CLR_SRCA_VLD, p_gpool::DIM_16X16, ADDR_MOD_1, p_gpool::INDEX_DIS, 0 /*dst*/);
-            TTI_GMPOOL(p_gpool::CLR_NONE, p_gpool::DIM_16X16, ADDR_MOD_3, p_gpool::INDEX_DIS, 0 /*dst*/);
-            TTI_ZEROSRC(0 /*packed_fmt*/, 0 /*int_fmt*/, 0 /*exp_bias*/, 0 /*zero_val*/, p_zerosrc::READ_BANK, p_zerosrc::CURR_BANK, p_zerosrc::CLR_A);
+            if constexpr (EN_32BIT_DEST)
+            {
+                TTI_GMPOOL(p_gpool::CLR_NONE, p_gpool::DIM_16X16, ADDR_MOD_3, p_gpool::INDEX_DIS, 0 /*dst*/);
+                TTI_ZEROSRC(0 /*packed_fmt*/, 0 /*int_fmt*/, 0 /*exp_bias*/, 0 /*zero_val*/, p_zerosrc::READ_BANK, p_zerosrc::CURR_BANK, p_zerosrc::CLR_A);
+            }
+            else
+            {
+                TTI_GMPOOL(p_gpool::CLR_SRCA_VLD, p_gpool::DIM_16X16, ADDR_MOD_3, p_gpool::INDEX_DIS, 0 /*dst*/);
+            }
 
             // Src B can only transpose rows [16-31], and output them at [32-47]
             TTI_MOVD2B(0 /*dest_32b_lo*/, p_movd2b::SRC_ROW32_OFFSET, ADDR_MOD_0, p_movd2b::MOV_1_ROW, 1 /*transpose*/, 0 /*dst*/);
@@ -193,9 +216,23 @@ inline void _llk_math_reduce_row_max_mop_config_(const TensorShape& tensor_shape
 #pragma GCC unroll 4
             for (std::uint32_t row_group = 1; row_group < REDUCE_ROW_GROUPS; row_group++)
             {
-                TTI_ELWADDDI(p_elwise::CLR_NONE, 0x0 /*ins_mod*/, p_movd2b::SRC_ROW32_OFFSET >> 2, 0x0 /*srca_addr*/, ADDR_MOD_4, 0 /*dst*/);
+                if constexpr (EN_32BIT_DEST)
+                {
+                    TTI_ELWADDDI(p_elwise::CLR_NONE, 0x0 /*ins_mod*/, p_movd2b::SRC_ROW32_OFFSET >> 2, 0x0 /*srca_addr*/, ADDR_MOD_4, 0 /*dst*/);
+                }
+                else
+                {
+                    TTI_MOVB2D(p_mov::DEST_NORM, p_mov_src_to_dest::SRC_ROW32_OFFSET, ADDR_MOD_4, FPU_MOV_ROWS, p_movb2d::BCAST_OFF, 0 /*dst*/);
+                }
             }
-            TTI_ELWADDDI(p_elwise::CLR_NONE, 0x0 /*ins_mod*/, p_movd2b::SRC_ROW32_OFFSET >> 2, 0x0 /*srca_addr*/, ADDR_MOD_5, 0 /*dst*/);
+            if constexpr (EN_32BIT_DEST)
+            {
+                TTI_ELWADDDI(p_elwise::CLR_NONE, 0x0 /*ins_mod*/, p_movd2b::SRC_ROW32_OFFSET >> 2, 0x0 /*srca_addr*/, ADDR_MOD_5, 0 /*dst*/);
+            }
+            else
+            {
+                TTI_MOVB2D(p_mov::DEST_NORM, p_mov_src_to_dest::SRC_ROW32_OFFSET, ADDR_MOD_5, FPU_MOV_ROWS, p_movb2d::BCAST_OFF, 0 /*dst*/);
+            }
         });
 
     const std::uint32_t num_faces  = tensor_shape.total_num_faces();
@@ -204,24 +241,33 @@ inline void _llk_math_reduce_row_max_mop_config_(const TensorShape& tensor_shape
     ckernel_template temp(
         1 /*outer loop*/,
         tensor_shape.num_faces_r_dim,
-        TT_OP_REPLAY(5 /*start_idx*/, 2, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/),
-        TT_OP_REPLAY(7 + REDUCE_ROW_GROUPS - row_groups, row_groups, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/));
-    temp.set_start_op(TT_OP_REPLAY(4 - num_faces, num_faces + 1, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/));
-    temp.set_end_op(TT_OP_SETRWC(p_setrwc::CLR_A, 0 /*rwc_cr*/, 0 /*rwc_val*/, p_setrwc::SET_ABD_F));
+        TT_OP_REPLAY(movd2b_idx /*start_idx*/, 2, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/),
+        TT_OP_REPLAY(movd2b_idx + 2 + REDUCE_ROW_GROUPS - row_groups, row_groups, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/));
+    temp.set_start_op(TT_OP_REPLAY(4 - num_faces, num_faces + zerosrc_ops, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/));
+    if constexpr (EN_32BIT_DEST)
+    {
+        temp.set_end_op(TT_OP_SETRWC(p_setrwc::CLR_A, 0 /*rwc_cr*/, 0 /*rwc_val*/, p_setrwc::SET_ABD_F));
+    }
+    // 16-bit Dest: no end op. It would only reset the counters, and _llk_math_reduce_ resets them right after the MOP (SETRWC SET_ABD_F).
+    // The MOP runs its end op once, after the last inner iteration (outer loop = 1), so nothing in the MOP depends on it.
     temp.program_bank0_sw_cntl(instrn_buffer);
 }
 
 /**
  * @brief Sets up addrmods for REDUCE_COL.
  *
+ * @tparam DENSE_TILES: Place the result faces as the faces of the output tile.
  * @param fidelity: Resolved source-format phase schedule.
  * @param tensor_shape: Contains all the information of the tile shape: num faces, face row/col dim, etc
  */
+template <bool DENSE_TILES>
 inline void _llk_math_reduce_col_addrmod_(const MathFidelitySchedule fidelity, const TensorShape& tensor_shape)
 {
     // For face_r_dim < 8, dest will be sparse with faces placed every 8 rows.
     // For face_r_dim >= 8, dest in a dense manner faces placed every tensor_shape.face_r_dim rows
-    const std::uint16_t dest_face_incr = static_cast<std::uint16_t>((tensor_shape.face_r_dim < (FACE_R_DIM >> 1)) ? MAX_FPU_ROWS : tensor_shape.face_r_dim);
+    // DENSE_TILES always places the result faces every 8 rows, as the 1-row output tile is packed.
+    const std::uint16_t dest_face_incr =
+        static_cast<std::uint16_t>((DENSE_TILES || tensor_shape.face_r_dim < (FACE_R_DIM >> 1)) ? MAX_FPU_ROWS : tensor_shape.face_r_dim);
 
     addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = dest_face_incr}, .fidelity = {.incr = 0, .clr = 1}}.set(ADDR_MOD_0);
     addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 0, .clr = 1}, .fidelity = {.incr = 0, .clr = 1}}.set(ADDR_MOD_1);
@@ -414,6 +460,8 @@ inline void _llk_math_reduce_scalar_mop_config_(const MathFidelitySchedule fidel
  * @tparam REDUCE_DIMENSION: Sets the reduce dimension, values = <REDUCE_ROW/REDUCE_COL/REDUCE_SCALAR>
  * @tparam EN_32BIT_DEST: Set to true when destination registers use 32-bit addressing.
  * @tparam MATH_FIDELITY_TYPE: Requested multiplication fidelity for SUM/AVG; MAX always runs LoFi, values = <LoFi/HiFi2/HiFi3/HiFi4>
+ * @tparam DENSE_TILES: Write the result in the compact Dest layout of the tiny output tile,
+ *         whatever the shape of the reduced tile. Pack with that output shape.
  * @param src_a_format: Effective SrcA register format for the data operand (scaler for REDUCE_ROW SUM/AVG).
  * @param src_b_format: Effective SrcB register format for the scaler operand (data for REDUCE_ROW SUM/AVG).
  * @param tensor_shape: Contains all the information of the tile shape: num faces, face row/col dim, etc
@@ -424,8 +472,9 @@ inline void _llk_math_reduce_scalar_mop_config_(const MathFidelitySchedule fidel
  * @note PoolType::MIN and PoolType::PROD are rejected here. Nothing reduces without this init, so
  *       that closes the whole FPU path to them.
  * @note Int8 scalar SUM/AVG is not supported because the partials saturate in SrcB. Use the SFPU reduce instead.
+ * @note With DENSE_TILES, a REDUCE_ROW max on tiles shorter than 8 rows leaves -inf instead of zero in the unused rows.
  */
-template <PoolType POOL_TYPE, ReduceDim REDUCE_DIMENSION, bool EN_32BIT_DEST, ckernel::MathFidelity MATH_FIDELITY_TYPE>
+template <PoolType POOL_TYPE, ReduceDim REDUCE_DIMENSION, bool EN_32BIT_DEST, ckernel::MathFidelity MATH_FIDELITY_TYPE, bool DENSE_TILES = false>
 inline void _llk_math_reduce_init_(const DataFormat src_a_format, const DataFormat src_b_format, const TensorShape tensor_shape)
 {
     constexpr MathFidelity FIDELITY = POOL_TYPE == PoolType::MAX ? MathFidelity::LoFi : MATH_FIDELITY_TYPE;
@@ -449,17 +498,17 @@ inline void _llk_math_reduce_init_(const DataFormat src_a_format, const DataForm
 
     if constexpr (REDUCE_DIMENSION == ReduceDim::REDUCE_ROW && POOL_TYPE == PoolType::MAX)
     {
-        _llk_math_reduce_row_max_addrmod_(tensor_shape);
-        _llk_math_reduce_row_max_mop_config_(tensor_shape);
+        _llk_math_reduce_row_max_addrmod_<DENSE_TILES>(tensor_shape);
+        _llk_math_reduce_row_max_mop_config_<EN_32BIT_DEST>(tensor_shape);
     }
     else if constexpr (REDUCE_DIMENSION == ReduceDim::REDUCE_ROW)
     {
-        _llk_math_reduce_row_sum_addrmod_(fidelity, tensor_shape);
+        _llk_math_reduce_row_sum_addrmod_<DENSE_TILES>(fidelity, tensor_shape);
         _llk_math_reduce_row_sum_mop_config_(fidelity, tensor_shape);
     }
     else if constexpr (REDUCE_DIMENSION == ReduceDim::REDUCE_COL)
     {
-        _llk_math_reduce_col_addrmod_(fidelity, tensor_shape);
+        _llk_math_reduce_col_addrmod_<DENSE_TILES>(fidelity, tensor_shape);
         _llk_math_reduce_col_mop_config_<POOL_TYPE>(fidelity, tensor_shape);
     }
     else if constexpr (REDUCE_DIMENSION == ReduceDim::REDUCE_SCALAR)
@@ -469,9 +518,10 @@ inline void _llk_math_reduce_init_(const DataFormat src_a_format, const DataForm
         _llk_math_reduce_scalar_mop_config_<POOL_TYPE, EN_32BIT_DEST>(fidelity, final_fidelity, tensor_shape);
     }
 
-    // For face_r_dim >= 8, dest is dense with tiles. For face_r_dim < 8, dest is sparse with tiles and tiles are placed every 8 rows.
-    // If num_rows_per_tile is less than that of face_r_dim = 8, replace it to ensure face_r_dim = 8 sparse layout.
-    _set_tile_shape_idx_gpr_(find_max(FACE_R_DIM, tensor_shape.face_r_dim * tensor_shape.total_num_faces()));
+    // Each face takes at least MAX_FPU_ROWS (8) Dest rows: face_r_dim >= 8 is dense, face_r_dim < 8 is sparse with one face per 8-row slot.
+    // DENSE_TILES: tiles are the output tiles, 16 rows per face row for REDUCE_ROW and 16 rows otherwise.
+    _set_tile_shape_idx_gpr_(
+        DENSE_TILES ? FACE_R_DIM * (REDUCE_DIMENSION == ReduceDim::REDUCE_ROW ? tensor_shape.num_faces_r_dim : 1) : padded_tile_rows(tensor_shape));
 
     // Reset all counters
     _reset_counters_<p_setrwc::SET_ABD_F>();

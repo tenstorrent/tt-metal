@@ -18,6 +18,7 @@
 
 #include "autograd/autocast_tensor.hpp"
 #include "autograd/tensor.hpp"
+#include "metal/ops/chunk_gated_delta_rule_bw/chunk_gated_delta_rule_bw.hpp"
 #include "metal/ops/moe_group/moe_group.hpp"
 #include "metal/ops/moe_ungroup/moe_ungroup.hpp"
 #include "metal/ops/rmsnorm_bw/rmsnorm_bw.hpp"
@@ -31,6 +32,7 @@
 #include "nb_fwd.hpp"
 #include "ops/binary_ops.hpp"
 #include "ops/chunk_gated_delta_rule_composite.hpp"
+#include "ops/chunk_gated_delta_rule_op.hpp"
 #include "ops/concat_slice_op.hpp"
 #include "ops/conv3d_op.hpp"
 #include "ops/distributed/comm_ops.hpp"
@@ -386,15 +388,35 @@ void py_module(nb::module_& m) {
 
         py_moe.def(
             "moe_ffn_swiglu_fw",
-            &ttml::ops::moe_ffn_swiglu_fw,
+            [](const ttml::autograd::TensorPtr& grouped,
+               const ttnn::Tensor& offsets,
+               const std::vector<ttml::autograd::TensorPtr>& w_gate,
+               const std::vector<ttml::autograd::TensorPtr>& w_up,
+               const std::vector<ttml::autograd::TensorPtr>& w_down,
+               const std::string& activation,
+               const float alpha,
+               const float limit) {
+                return ttml::ops::moe_ffn_swiglu_fw(
+                    grouped,
+                    offsets,
+                    w_gate,
+                    w_up,
+                    w_down,
+                    ttml::metal::glu_activation_from_name(activation, alpha, limit));
+            },
             nb::arg("grouped"),
             nb::arg("offsets"),
             nb::arg("w_gate"),
             nb::arg("w_up"),
             nb::arg("w_down"),
-            "Per-expert SwiGLU FFN on grouped layout. For each local expert e:\n"
-            "  Y_e = (SiLU(X_e @ W_gate_e) * (X_e @ W_up_e)) @ W_down_e\n"
-            "where X_e = grouped[offsets[e] : offsets[e+1], :].\n"
+            nb::arg("activation") = "silu",
+            nb::arg("alpha") = ttml::metal::kSwigluOaiDefaultAlpha,
+            nb::arg("limit") = ttml::metal::kSwigluOaiDefaultLimit,
+            "Per-expert gated FFN on grouped layout. For each local expert e:\n"
+            "  Y_e = act(X_e @ W_gate_e, X_e @ W_up_e) @ W_down_e\n"
+            "where X_e = grouped[offsets[e] : offsets[e+1], :] and act is \"silu\" (SiLU(gate) * up) or\n"
+            "\"swigluoai\" ((clamp(up, -limit, limit) + 1) * g * sigmoid(alpha * g), g = min(gate, limit));\n"
+            "alpha and limit are read for \"swigluoai\" only.\n"
             "Returns Y [1, 1, T_cap, H] with autograd through grouped and the\n"
             "per-expert weight lists.");
     }
@@ -673,6 +695,23 @@ void py_module(nb::module_& m) {
             "Returns (o [B*HV,1,T,V], final_state [B,HV,K,V], h [B*HV,NC,K,V], v_new [B*HV,1,T,V],\n"
             "A [B*HV,1,T,C]).  All fp32 except o, which is output_dtype (float32 or bfloat16).\n"
             "With return_intermediates=False the h, v_new and A entries are None.");
+        py_cgdr.def(
+            "chunk_gated_delta_rule",
+            &ttml::ops::chunk_gated_delta_rule,
+            nb::arg("q"),
+            nb::arg("k"),
+            nb::arg("v"),
+            nb::arg("g"),
+            nb::arg("beta"),
+            nb::arg("key_head_dim"),
+            nb::arg("chunk_size") = 64U,
+            nb::arg("scale") = nb::none(),
+            nb::arg("initial_state") = nb::none(),
+            "Chunked gated delta rule with a fused backward.\n"
+            "q, k [B,1,T,HK*K] (L2-normalized); v [B,1,T,HV*V]; g, beta [B,1,T,HV];\n"
+            "q, k, v BFLOAT16; g, beta BFLOAT16 or FLOAT32;\n"
+            "initial_state [B,HV,K,V] (optional).\n"
+            "Returns the head-major output [B*HV,1,T,V].");
     }
     {
         auto py_rmsnorm = static_cast<nb::module_>(m.attr("rmsnorm"));
@@ -835,6 +874,59 @@ void py_module(nb::module_& m) {
     {
         auto py_metal = static_cast<nb::module_>(m.attr("metal"));
         py_metal.def(
+            "chunk_gated_delta_rule_bw",
+            [](const ttnn::Tensor& q,
+               const ttnn::Tensor& k,
+               const ttnn::Tensor& v,
+               const ttnn::Tensor& g,
+               const ttnn::Tensor& beta,
+               const ttnn::Tensor& d_out,
+               const ttnn::Tensor& h,
+               const ttnn::Tensor& v_new,
+               const ttnn::Tensor& a,
+               uint32_t key_head_dim,
+               const std::optional<ttnn::Tensor>& initial_state,
+               const std::optional<ttnn::Tensor>& d_final_state,
+               uint32_t chunk_size,
+               std::optional<float> scale) {
+                return ttml::metal::chunk_gated_delta_rule_bw(
+                    q,
+                    k,
+                    v,
+                    g,
+                    beta,
+                    d_out,
+                    h,
+                    v_new,
+                    a,
+                    key_head_dim,
+                    initial_state,
+                    d_final_state,
+                    chunk_size,
+                    scale);
+            },
+            nb::arg("q"),
+            nb::arg("k"),
+            nb::arg("v"),
+            nb::arg("g"),
+            nb::arg("beta"),
+            nb::arg("d_out"),
+            nb::arg("h"),
+            nb::arg("v_new"),
+            nb::arg("a"),
+            nb::arg("key_head_dim"),
+            nb::arg("initial_state") = nb::none(),
+            nb::arg("d_final_state") = nb::none(),
+            nb::arg("chunk_size") = 64U,
+            nb::arg("scale") = nb::none(),
+            "Chunked gated delta rule backward on flat layouts.\n"
+            "q, k [B,1,T,HK*K]; v [B,1,T,HV*V]; g, beta [B,1,T,HV];\n"
+            "d_out [B,1,T,HV*V] or head-major [B*HV,1,T,V];\n"
+            "h, v_new, a: the saved intermediates of chunk_gated_delta_rule_fw_composite (required);\n"
+            "a is the forward's UT inverse, which the backward reads instead of recomputing;\n"
+            "initial_state, d_final_state [B,HV,K,V] (optional; initial_state only enables dh0).\n"
+            "Returns [dq, dk, dv, dg, dbeta, dh0]; dh0 is None without initial_state.");
+        py_metal.def(
             "moe_group",
             &ttml::metal::moe_group,
             nb::arg("dispatched"),
@@ -903,7 +995,7 @@ void py_module(nb::module_& m) {
                const float limit) {
                 const auto result = ttml::metal::swiglu_elemwise_bw(
                     gate, up, dL_dh, ttml::metal::glu_activation_from_name(activation, alpha, limit));
-                return std::vector<ttnn::Tensor>{result.dL_dlinear1, result.dL_dgate};
+                return std::vector<ttnn::Tensor>{result.dgate, result.dup};
             },
             nb::arg("gate"),
             nb::arg("up"),

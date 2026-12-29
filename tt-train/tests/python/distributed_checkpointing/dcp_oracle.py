@@ -26,6 +26,7 @@ import numpy as np
 import ttnn
 
 import ttml.init
+from dcp_test_helpers import per_shard_fused as per_shard_fused
 from ttml.distributed_checkpointing._boxes import Box
 from ttml.distributed_checkpointing._errors import TopologyError
 from ttml.distributed_checkpointing._index import (
@@ -68,20 +69,6 @@ def world(placements, dist_shape, mesh_shape=None) -> Label:
     return Label(tuple(placements), tuple(dist_shape), tuple(dist_coords(mesh_shape or dist_shape)))
 
 
-def per_shard_fused(canonical: np.ndarray, sizes, shards: int, dim: int) -> np.ndarray:
-    """The device-layout array a model with ``shards`` TP shards holds for a weight fused from ``sizes`` segments:
-    shard ``j`` holds piece ``j`` of every segment, in segment order, the way ColumnParallelLinear lays it out. Built
-    by slicing, independently of ``fused_segments``."""
-    starts = np.cumsum((0,) + tuple(sizes[:-1]))
-    pieces = []
-    for j in range(shards):
-        for g, size in enumerate(sizes):
-            n = size // shards
-            lo = starts[g] + j * n
-            pieces.append(np.take(canonical, range(lo, lo + n), axis=dim))
-    return np.concatenate(pieces, axis=dim)
-
-
 def arange(shape) -> np.ndarray:
     return np.arange(int(np.prod(shape)), dtype=np.float32).reshape(shape)
 
@@ -108,11 +95,10 @@ def tp_split_of(label: Label, rank: int) -> tuple[int, ...]:
     return tuple(label.shard_count(d) for d in range(rank))
 
 
-def info(key, label, global_shape, transform, dtype="F32", role="param") -> TensorInfo:
+def info(key, label, global_shape, transform, dtype="F32", role="param", fused=None) -> TensorInfo:
     local_shape = label_local_shape(label, global_shape)
-    return TensorInfo(
-        key, role, dtype, "TILE", label, local_shape, transform, (key,), tp_split=tp_split_of(label, len(global_shape))
-    )
+    tp_split = tp_split_of(label, len(global_shape))
+    return TensorInfo(key, role, dtype, "TILE", label, local_shape, transform, (key,), tp_split=tp_split, fused=fused)
 
 
 def _devices(label: Label):

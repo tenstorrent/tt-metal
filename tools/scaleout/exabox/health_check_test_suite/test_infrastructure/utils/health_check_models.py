@@ -9,7 +9,7 @@ Pydantic models for the fabric system health-check result schema.
 from datetime import date as Date
 from datetime import datetime
 from enum import Enum
-from typing import Annotated, List, Optional
+from typing import Annotated, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -62,6 +62,17 @@ class Category(str, Enum):
     other = "other"
 
 
+class CauseClass(str, Enum):
+    """Likely cause of a WARN/FAIL check. POWER and POWER-DOWNSTREAM need the
+    tray's 12 V and VR power-good reads; without them a lost chip is UNKNOWN."""
+
+    POWER = "POWER"
+    POWER_DOWNSTREAM = "POWER-DOWNSTREAM"
+    PCIE_LINK = "PCIE/LINK"
+    CHIP_BOARD = "CHIP/BOARD"
+    UNKNOWN = "UNKNOWN"
+
+
 class PhaseKind(str, Enum):
     """Primary phases vs the per-reset re-snapshots the diag tool splices in on
     instability (segregated so an unstable machine doesn't double-count)."""
@@ -110,6 +121,10 @@ class CheckRecord(BaseModel):
     executed: Flag = Field(description="0 if a stress test executed 0 cases (check-level fail-closed).")
 
     details_short: Optional[str] = Field(None, description="Human-readable check detail, newlines flattened.")
+    cause: Optional[CauseClass] = Field(None, description="Likely cause class of a WARN/FAIL; empty otherwise.")
+    part: Optional[str] = Field(
+        None, description="Chips at fault by BDF (tray/ASIC), or 'UBBn (all 8 chips)'; empty when not chip-specific."
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -215,23 +230,3 @@ class RunRecord(BaseModel):
     @classmethod
     def _pre(cls, values):
         return _blanks_to_none(values)
-
-
-class RunResult(BaseModel):
-    """Logical unit for one run: the rollup plus its checks. Convenience container
-    for producers that validate a full run before writing the two CSVs; the CSVs
-    themselves are flat (this is not serialized as-is)."""
-
-    run: RunRecord
-    checks: List[CheckRecord] = []
-
-    @model_validator(mode="after")
-    def _checks_belong_to_run(self):
-        for c in self.checks:
-            if c.run_id != self.run.run_id:
-                raise ValueError(f"check run_id {c.run_id!r} != run {self.run.run_id!r}")
-        # (run_id, check_name, phase) is the checks upsert key — must be unique.
-        keys = [(c.run_id, c.check_name, c.phase) for c in self.checks]
-        if len(keys) != len(set(keys)):
-            raise ValueError("duplicate (run_id, check_name, phase) in checks")
-        return self

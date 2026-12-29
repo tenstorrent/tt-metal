@@ -124,6 +124,11 @@ class Experts:
         ):
             return False
 
+        mesh_kwargs = (
+            {"mesh_mapper": ttnn.ReplicateTensorToMesh(self.mesh_device)}
+            if prefetch._multi_device(self.mesh_device)
+            else {}
+        )
         # Never read by the kernels in indexed mode, but required by ttnn.sparse_matmul's signature.
         self._indexed_dummy_sparsity = ttnn.from_torch(
             torch.ones(1, 1, 1, self.config.num_experts, dtype=torch.bfloat16),
@@ -131,6 +136,7 @@ class Experts:
             dtype=ttnn.bfloat16,
             device=self.mesh_device,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            **mesh_kwargs,
         )
         # ROW_MAJOR bf16 LUT [0.0 .. E-1] gathered by UINT16 expert_indices to produce bf16 indices
         # for ttnn.embedding without calling typecast(UINT16), which Quasar rejects as a DFB format.
@@ -140,6 +146,7 @@ class Experts:
             dtype=ttnn.bfloat16,
             device=self.mesh_device,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            **mesh_kwargs,
         )
 
         def _to_rm_table(bias_tile):

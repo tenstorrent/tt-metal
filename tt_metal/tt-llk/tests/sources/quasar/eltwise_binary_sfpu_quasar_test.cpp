@@ -212,6 +212,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     LLK_ASSERT(tiles_per_block == 2 || tiles_per_block == 4, "Binary SFPU expects 2 or 4 staged tiles per block");
     LLK_ASSERT(TILE_CNT % tiles_per_block == 0, "Binary SFPU expects whole blocks of staged tiles");
     const DataFormat math_format = static_cast<DataFormat>(formats.math);
+    const ckernel::TensorShape tensor_shape = ckernel::tensor_shape_from_num_faces(TEST_FACE_R_DIM, num_faces);
 
     // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
     if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
@@ -235,7 +236,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
         if constexpr (!unpack_to_dest)
         {
-            _llk_math_eltwise_unary_datacopy_init_<DATA_COPY_TYPE, is_fp32_dest_acc_en>(num_faces * TEST_FACE_R_DIM, 1 /*num_matrices*/);
+            _llk_math_eltwise_unary_datacopy_init_<DATA_COPY_TYPE, is_fp32_dest_acc_en>(tensor_shape);
         }
         // SFPU uses ADDR_MOD_7 and does not overwrite the datacopy MOP's
         // ADDR_MOD_0/1 or bank-0 programming, so both initializers can remain in
@@ -243,8 +244,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
         _llk_math_eltwise_sfpu_init_();
         test_utils::init_binary_sfpu_operation_quasar<SFPU_BINARY_OPERATION, is_fp32_dest_acc_en, SFPU_SIGN_MAGNITUDE, APPROX_MODE, BCAST_DIM>(ZERO_POINT);
 #ifdef ELTWISE_BCAST_HIFI_INIT
-        // A HiFi3 Float32 Elwmul broadcast init after the SFPU init, as a flow with one init per op has it. Unpack-to-Dest stages the operands, so no FPU datacopy
-        // MOP shares bank 0 with it. The multiply is not issued, so the SFPU calculate must replay the body its own init recorded, which the broadcast
+        // A HiFi3 Float32 Elwmul broadcast init after the SFPU init, as a flow with one init per op has it. Unpack-to-Dest stages the operands, so no FPU
+        // datacopy MOP shares bank 0 with it. The multiply is not issued, so the SFPU calculate must replay the body its own init recorded, which the broadcast
         // schedule has to leave alone.
         static_assert(unpack_to_dest, "the FPU datacopy path would share its MOP with the broadcast init");
         _llk_math_eltwise_binary_broadcast_init_<EltwiseBinaryType::ELWMUL, ELTWISE_BCAST_HIFI_INIT, MathFidelity::HiFi3>(

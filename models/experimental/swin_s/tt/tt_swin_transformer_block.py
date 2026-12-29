@@ -19,10 +19,12 @@ class TtSwinTransformerBlock(nn.Module):
         shift_size,
         mlp_ratio=4.0,
         attn_mask=None,
+        memory_config=ttnn.L1_MEMORY_CONFIG,
     ):
         super().__init__()
         self.device = device
         self.parameters = parameters
+        self.memory_config = memory_config
         self.attn = TtShiftedWindowAttention(
             parameters.attn,
             device,
@@ -31,6 +33,7 @@ class TtSwinTransformerBlock(nn.Module):
             shift_size,
             num_heads,
             attn_mask=attn_mask,
+            memory_config=memory_config,
         )
 
         self.mlp = TtMLP(
@@ -39,6 +42,7 @@ class TtSwinTransformerBlock(nn.Module):
             parameters.mlp,
             activation_layer="gelu",
             inplace=None,
+            memory_config=memory_config,
         )
 
     def __call__(self, input_tensor):
@@ -46,7 +50,7 @@ class TtSwinTransformerBlock(nn.Module):
             input_tensor,
             weight=self.parameters.norm1.weight,
             bias=self.parameters.norm1.bias,
-            memory_config=ttnn.L1_MEMORY_CONFIG,
+            memory_config=self.memory_config,
         )
         attn = self.attn(norm1)
         output_tensor = input_tensor + attn
@@ -55,7 +59,7 @@ class TtSwinTransformerBlock(nn.Module):
             output_tensor,
             weight=self.parameters.norm2.weight,
             bias=self.parameters.norm2.bias,
-            memory_config=ttnn.L1_MEMORY_CONFIG,
+            memory_config=self.memory_config,
         )
         ttnn.deallocate(attn)
         mlp = self.mlp(norm2)

@@ -176,8 +176,8 @@ void expect_backward(
         expected_dgate.data()[i] = expected.dgate;
         expected_dup.data()[i] = expected.dup;
     }
-    expect_each_within_bf16_ulp(ttml::core::to_xtensor(grads.dL_dlinear1), expected_dgate, label + " dgate", kMaxUlp);
-    expect_each_within_bf16_ulp(ttml::core::to_xtensor(grads.dL_dgate), expected_dup, label + " dup", kMaxUlp);
+    expect_each_within_bf16_ulp(ttml::core::to_xtensor(grads.dgate), expected_dgate, label + " dgate", kMaxUlp);
+    expect_each_within_bf16_ulp(ttml::core::to_xtensor(grads.dup), expected_dup, label + " dup", kMaxUlp);
 }
 
 // The same op with its default activation: h = silu(gate) * up.
@@ -192,8 +192,8 @@ void expect_silu_backward(
             in.dh_stored.data()[i] * in.up_stored.data()[i] * (s * (1.0 + gate * sigmoid(-gate)));
         expected_dup.data()[i] = in.dh_stored.data()[i] * gate * s;
     }
-    expect_each_within_bf16_ulp(ttml::core::to_xtensor(grads.dL_dlinear1), expected_dgate, label + " dgate", kMaxUlp);
-    expect_each_within_bf16_ulp(ttml::core::to_xtensor(grads.dL_dgate), expected_dup, label + " dup", kMaxUlp);
+    expect_each_within_bf16_ulp(ttml::core::to_xtensor(grads.dgate), expected_dgate, label + " dgate", kMaxUlp);
+    expect_each_within_bf16_ulp(ttml::core::to_xtensor(grads.dup), expected_dup, label + " dup", kMaxUlp);
 }
 
 void check_forward(uint32_t batch, uint32_t seq, uint32_t inner) {
@@ -207,8 +207,8 @@ void check_forward(uint32_t batch, uint32_t seq, uint32_t inner) {
 void check_backward(uint32_t batch, uint32_t seq, uint32_t inner) {
     const auto in = make_inputs({batch, 1U, seq, inner}, 200U + inner);
     const auto grads = ttml::metal::swiglu_elemwise_bw(in.gate, in.up, in.dh, swigluoai());
-    ASSERT_EQ(grads.dL_dlinear1.logical_shape(), ttnn::Shape({batch, 1U, seq, inner}));
-    ASSERT_EQ(grads.dL_dgate.logical_shape(), ttnn::Shape({batch, 1U, seq, inner}));
+    ASSERT_EQ(grads.dgate.logical_shape(), ttnn::Shape({batch, 1U, seq, inner}));
+    ASSERT_EQ(grads.dup.logical_shape(), ttnn::Shape({batch, 1U, seq, inner}));
     expect_backward(grads, in, "backward");
 }
 
@@ -381,8 +381,8 @@ TEST_F(SwigluOaiOpTest, Backward_EveryBf16Gate) {
     const auto up = per_set(ups);
     const auto dh = per_set(dhs);
     const auto grads = metal::swiglu_elemwise_bw(gate, up, dh, swigluoai());
-    const auto got_dgate = core::to_vector(grads.dL_dlinear1);
-    const auto got_dup = core::to_vector(grads.dL_dgate);
+    const auto got_dgate = core::to_vector(grads.dgate);
+    const auto got_dup = core::to_vector(grads.dup);
     const auto gate_stored = core::to_vector(gate);
     const auto up_stored = core::to_vector(up);
     const auto dh_stored = core::to_vector(dh);
@@ -490,9 +490,7 @@ TEST_F(SwigluOaiOpTest, Backward_SiluAndSwigluOaiKeepSeparatePrograms_TwoCoreGro
     const auto c_grads = metal::swiglu_elemwise_bw(c.gate, c.up, c.dh, swigluoai());
     EXPECT_EQ(device.num_program_cache_entries(), entries) << "launch C must reuse launch B's program";
     expect_new_buffers(
-        {b.gate, b.up, b.dh, b_grads.dL_dlinear1, b_grads.dL_dgate},
-        {c.gate, c.up, c.dh, c_grads.dL_dlinear1, c_grads.dL_dgate},
-        "launch C");
+        {b.gate, b.up, b.dh, b_grads.dgate, b_grads.dup}, {c.gate, c.up, c.dh, c_grads.dgate, c_grads.dup}, "launch C");
     expect_backward(c_grads, c, "swigluoai (cache hit)");
 
     // SiLU reads neither constant, so a SiLU launch with other values runs on launch A's program too.
@@ -554,7 +552,7 @@ TEST_F(SwigluOaiOpTest, Backward_WritesTheGateGradientOverGate) {
     using namespace ttml;
     const auto in = make_inputs({1U, 1U, 64U, 96U}, 111U);
     const auto grads = metal::swiglu_elemwise_bw(in.gate, in.up, in.dh, swigluoai(), in.gate);
-    EXPECT_EQ(grads.dL_dlinear1.buffer()->address(), in.gate.buffer()->address());
+    EXPECT_EQ(grads.dgate.buffer()->address(), in.gate.buffer()->address());
     expect_backward(grads, in, "over gate");
     expect_unchanged(in.up, in.up_stored, "up");
     expect_unchanged(in.dh, in.dh_stored, "dL/dh");
@@ -565,8 +563,8 @@ TEST_F(SwigluOaiOpTest, Backward_WritesBothGradientsOverTheirInputs) {
     using namespace ttml;
     const auto in = make_inputs({1U, 1U, 64U, 96U}, 131U);
     const auto grads = metal::swiglu_elemwise_bw(in.gate, in.up, in.dh, swigluoai(), in.gate, in.up);
-    EXPECT_EQ(grads.dL_dlinear1.buffer()->address(), in.gate.buffer()->address());
-    EXPECT_EQ(grads.dL_dgate.buffer()->address(), in.up.buffer()->address());
+    EXPECT_EQ(grads.dgate.buffer()->address(), in.gate.buffer()->address());
+    EXPECT_EQ(grads.dup.buffer()->address(), in.up.buffer()->address());
     expect_backward(grads, in, "over gate and up");
     expect_unchanged(in.dh, in.dh_stored, "dL/dh");
 }
@@ -631,8 +629,8 @@ TEST_F(SwigluOaiOpTest, NIGHTLY_AlphaRangeEndsAndALimitThatIsNotBf16) {
         const auto in = make_inputs(shape, 141U);
         const auto h = core::to_vector(metal::swigluoai_elemwise_fw(in.gate, in.up, c.alpha, c.limit));
         const auto grads = metal::swiglu_elemwise_bw(in.gate, in.up, in.dh, swigluoai(c));
-        const auto dgate = core::to_vector(grads.dL_dlinear1);
-        const auto dup = core::to_vector(grads.dL_dgate);
+        const auto dgate = core::to_vector(grads.dgate);
+        const auto dup = core::to_vector(grads.dup);
         ASSERT_EQ(h.size(), in.gate_stored.size());
 
         size_t mismatches = 0;
@@ -683,8 +681,8 @@ TEST_F(SwigluOaiOpTest, LargestLimitWithTheLargestGradient) {
 
     const auto h = core::to_vector(metal::swigluoai_elemwise_fw(gate_tt, up_tt, c.alpha, c.limit));
     const auto grads = metal::swiglu_elemwise_bw(gate_tt, up_tt, dh_tt, swigluoai(c));
-    const auto dgate = core::to_vector(grads.dL_dlinear1);
-    const auto dup = core::to_vector(grads.dL_dgate);
+    const auto dgate = core::to_vector(grads.dgate);
+    const auto dup = core::to_vector(grads.dup);
     const auto dh_stored = core::to_vector(dh_tt);
     ASSERT_EQ(h.size(), gate.size());
 
@@ -724,31 +722,31 @@ TEST_F(SwigluOaiOpTest, RejectsTilesOtherThan32x32) {
     EXPECT_THAT(
         [&] { (void)ttml::metal::swigluoai_elemwise_fw(regular, regular, 1.702F, 7.0F, narrow); },
         throws("preallocated_output"));
-    EXPECT_THAT([&] { (void)ttml::metal::swiglu_elemwise_bw(narrow, regular, regular); }, throws("linear1"));
-    EXPECT_THAT([&] { (void)ttml::metal::swiglu_elemwise_bw(regular, narrow, regular); }, throws("gate"));
-    EXPECT_THAT([&] { (void)ttml::metal::swiglu_elemwise_bw(regular, regular, narrow); }, throws("dL_dprod"));
+    EXPECT_THAT([&] { (void)ttml::metal::swiglu_elemwise_bw(narrow, regular, regular); }, throws("gate"));
+    EXPECT_THAT([&] { (void)ttml::metal::swiglu_elemwise_bw(regular, narrow, regular); }, throws("up"));
+    EXPECT_THAT([&] { (void)ttml::metal::swiglu_elemwise_bw(regular, regular, narrow); }, throws("dL_dh"));
     EXPECT_THAT(
         [&] { (void)ttml::metal::swiglu_elemwise_bw(regular, regular, regular, {}, narrow); },
-        throws("preallocated_dL_dlinear1"));
+        throws("preallocated_dgate"));
     EXPECT_THAT(
         [&] { (void)ttml::metal::swiglu_elemwise_bw(regular, regular, regular, {}, std::nullopt, narrow); },
-        throws("preallocated_dL_dgate"));
+        throws("preallocated_dup"));
 }
 
-// The gradient op makes its outputs from linear1's logical shape and its kernels walk linear1's padded shape: with
+// The gradient op makes its outputs from gate's logical shape and its kernels walk gate's padded shape: with
 // one tile row of extra padding on all three inputs the writer would walk two tile rows of one-row outputs.
-TEST_F(SwigluOaiOpTest, BackwardRejectsALinear1PaddedPastWholeTiles) {
+TEST_F(SwigluOaiOpTest, BackwardRejectsAGatePaddedPastWholeTiles) {
     const std::vector<uint32_t> shape = {1U, 1U, 32U, 32U};
     const auto padded = on_device_padded_to(shape, {1U, 1U, 64U, 32U});
     ASSERT_EQ(padded.logical_shape(), ttnn::Shape(shape));
     ASSERT_EQ(padded.padded_shape(), ttnn::Shape({1U, 1U, 64U, 32U}));
     const auto throws = ThrowsMessage<std::runtime_error>(
-        AllOf(HasSubstr("SwigluElemwiseBw: linear1 padded shape"), HasSubstr("rounded up to whole tiles")));
+        AllOf(HasSubstr("SwigluElemwiseBw: gate padded shape"), HasSubstr("rounded up to whole tiles")));
     EXPECT_THAT([&] { (void)ttml::metal::swiglu_elemwise_bw(padded, padded, padded); }, throws);
     EXPECT_THAT([&] { (void)ttml::metal::swiglu_elemwise_bw(padded, padded, padded, swigluoai()); }, throws);
 }
 
-// The kernels are handed raw buffer addresses, so gate and dL/dh must live on linear1's device. A second mesh object
+// The kernels are handed raw buffer addresses, so up and dL/dh must live on gate's device. A second mesh object
 // over the same chip is another device to the check.
 TEST_F(SwigluOaiOpTest, BackwardRejectsInputsOnAnotherDevice) {
     auto& device = ttml::autograd::ctx().get_device();
@@ -757,10 +755,10 @@ TEST_F(SwigluOaiOpTest, BackwardRejectsInputsOnAnotherDevice) {
     const auto elsewhere = ttnn::create_device_tensor(regular.tensor_spec(), other_mesh.get());
     const auto throws = [](const std::string& name) {
         return ThrowsMessage<std::runtime_error>(
-            HasSubstr("SwigluElemwiseBw: " + name + " must be on the same device as linear1"));
+            HasSubstr("SwigluElemwiseBw: " + name + " must be on the same device as gate"));
     };
-    EXPECT_THAT([&] { (void)ttml::metal::swiglu_elemwise_bw(regular, elsewhere, regular); }, throws("gate"));
-    EXPECT_THAT([&] { (void)ttml::metal::swiglu_elemwise_bw(regular, regular, elsewhere); }, throws("dL_dprod"));
+    EXPECT_THAT([&] { (void)ttml::metal::swiglu_elemwise_bw(regular, elsewhere, regular); }, throws("up"));
+    EXPECT_THAT([&] { (void)ttml::metal::swiglu_elemwise_bw(regular, regular, elsewhere); }, throws("dL_dh"));
 }
 
 TEST(GluActivationTest, FromNameTakesTheConstantsForSwigluOaiOnly) {
