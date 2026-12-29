@@ -504,7 +504,7 @@ TEST_F(RelaySdpaBwTest, UniformGqaPreservesSmallGradients) {
 }
 
 TEST_F(RelaySdpaBwTest, EqualValuesCancelRowStatistic) {
-    constexpr uint32_t S = 128U, d = 64U;
+    constexpr uint32_t S = 256U, d = 64U;
     xt::xarray<float> q = xt::zeros<float>({1U, 1U, S, d});
     auto k = q, v = q, dout = q;
     k.fill(128.0F);
@@ -525,8 +525,33 @@ TEST_F(RelaySdpaBwTest, EqualValuesCancelRowStatistic) {
         }
         dout.flat(row * d) = dout.flat(row * d + 1) = dout.flat(row * d + channel) = 1.0F;
         const auto p = relay_forward(q, k, v, dout);
-        const auto grads = checked_read(relay_run(p, 1U), p);
-        relay_expect_close(grads, relay_reference_fp64(p));
+        const auto reference = relay_reference_fp64(p);
+        // The first query has one live tile, but its gradient starts at DEST tile 1 or 2.
+        for (const auto block_tiles : {1U, 2U}) {
+            SCOPED_TRACE(block_tiles);
+            relay_expect_close(checked_read(relay_run(p, block_tiles), p), reference);
+        }
+    }
+}
+
+TEST_F(RelaySdpaBwTest, PartialAndFullScoreGroupsPreserveGradientLanes) {
+    constexpr uint32_t S = 256U, d = 64U;
+    xt::xarray<float> q = xt::zeros<float>({1U, 1U, S, d});
+    auto k = q, v = q, dout = q;
+    // With block_tiles=2 the diagonal group has one live tile at query 31 and two at query 63.
+    // Orthogonal Q and K give uniform probabilities. Opposite values make dS change sign
+    // across the midpoint, so swapping the two gradient tiles cannot pass.
+    for (const auto visible : {32U, 64U}) {
+        SCOPED_TRACE(visible);
+        q.fill(0.0F);
+        dout.fill(0.0F);
+        q(0, 0, visible - 1, 0) = 8.0F;
+        dout(0, 0, visible - 1, 0) = 1.0F;
+        for (uint32_t i = 0; i < visible; ++i) {
+            k(0, 0, i, 1) = v(0, 0, i, 0) = i < visible / 2 ? 1.0F : -1.0F;
+        }
+        const auto p = relay_forward(q, k, v, dout);
+        relay_expect_close(checked_read(relay_run(p, 2U), p), relay_reference_fp64(p));
     }
 }
 
