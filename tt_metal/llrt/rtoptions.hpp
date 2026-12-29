@@ -339,6 +339,7 @@ class RunTimeOptions {
     std::filesystem::path simulator_path = "";
     std::string emu_server;
     std::string emu_soc_desc_path;
+    std::string emu_cluster_desc_path;
     std::string grendel_jtag_server;
     std::string grendel_jtag_soc_desc_path;
     std::string grendel_jtag_transport = "jtag2axi_v2";
@@ -988,7 +989,12 @@ public:
     }
     void set_simulation_backend_is_ttsim(bool ttsim) { simulation_backend_is_ttsim = ttsim; }
     const std::string& get_emu_server() const { return emu_server; }
+    // TT_METAL_EMU_SOC_DESC: the SoC descriptor of the emulated package. Read on EmuAxi, and on Mock when the mock
+    // cluster descriptor names chip SoC descriptors (chip_soc_descs), which narrow this one.
     const std::string& get_emu_soc_desc_path() const { return emu_soc_desc_path; }
+    // TT_METAL_EMU_CLUSTER_DESC: test cluster descriptor for the EmuAxi target, or empty for the single chip 0.
+    // Set only together with TT_METAL_EMU_SERVER.
+    const std::string& get_emu_cluster_desc_path() const { return emu_cluster_desc_path; }
     const std::string& get_grendel_jtag_server() const { return grendel_jtag_server; }
     const std::string& get_grendel_jtag_soc_desc_path() const { return grendel_jtag_soc_desc_path; }
     const std::string& get_grendel_jtag_transport() const { return grendel_jtag_transport; }
@@ -1146,6 +1152,8 @@ public:
     // descriptor but runs kernels, so it is not mock.
     bool get_mock_enabled() const { return has_mock_cluster_desc() && runtime_target_device_ != TargetDevice::Emule; }
     bool has_mock_cluster_desc() const { return !mock_cluster_desc_path.empty(); }
+    // TT_METAL_MOCK_CLUSTER_DESC_PATH, or the programmatic mock descriptor; empty when unset. The Mock and Emule
+    // targets require it, and the Simulator target uses it when set.
     const std::string& get_mock_cluster_desc_path() const { return mock_cluster_desc_path; }
     const std::string& get_emule_soc_desc_path() const { return emule_soc_desc_path; }
     // Set mock cluster descriptor from a filename.

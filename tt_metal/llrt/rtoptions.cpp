@@ -64,6 +64,7 @@ enum class EnvVarID {
     TT_METAL_SIMULATOR,                       // Path to simulator executable
     TT_METAL_EMU_SERVER,                      // Chippy emu_axi endpoint (host:port)
     TT_METAL_EMU_SOC_DESC,                    // SoC descriptor for the emulated package
+    TT_METAL_EMU_CLUSTER_DESC,                // Test cluster descriptor for the emulated package
     TT_METAL_GRENDEL_JTAG_SERVER,             // OpenOCD TCL endpoint (host:port)
     TT_METAL_GRENDEL_JTAG_SOC_DESC,           // SoC descriptor for the attached package
     TT_METAL_GRENDEL_JTAG_TRANSPORT,          // jtag2axi_v1 or jtag2axi_v2
@@ -675,6 +676,8 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
             break;
 
         case EnvVarID::TT_METAL_EMU_SOC_DESC: this->emu_soc_desc_path = std::string(value); break;
+
+        case EnvVarID::TT_METAL_EMU_CLUSTER_DESC: this->emu_cluster_desc_path = value; break;
 
         case EnvVarID::TT_METAL_GRENDEL_JTAG_SERVER:
             this->grendel_jtag_server = std::string(value);
@@ -2619,6 +2622,11 @@ void RunTimeOptions::InitializeFromEnvVars() {
     }
     if (this->runtime_target_device_ == tt::TargetDevice::EmuAxi && this->emu_soc_desc_path.empty()) {
         TT_THROW("TT_METAL_EMU_SERVER requires TT_METAL_EMU_SOC_DESC to be set");
+    }
+    if (this->runtime_target_device_ != tt::TargetDevice::EmuAxi && !this->emu_cluster_desc_path.empty()) {
+        TT_THROW(
+            "TT_METAL_EMU_CLUSTER_DESC requires TT_METAL_EMU_SERVER; a Mock run takes its cluster descriptor from "
+            "TT_METAL_MOCK_CLUSTER_DESC_PATH");
     }
     if (this->runtime_target_device_ == tt::TargetDevice::GrendelJtag && this->grendel_jtag_soc_desc_path.empty()) {
         TT_THROW("TT_METAL_GRENDEL_JTAG_SERVER requires TT_METAL_GRENDEL_JTAG_SOC_DESC to be set");
