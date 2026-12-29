@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
@@ -41,6 +42,8 @@ std::tuple<uint32_t, float, bool> get_floored_p_and_decimal_and_p_is_negative(fl
     if (p_is_negative) {
         floored_p = -floored_p;
     }
+    // The kernels take the integer part of p as a uint32 exponent; a float outside its range doesn't convert.
+    TT_FATAL(floored_p < 4294967296.0f, "p must be finite with |p| < 2^32, got {}", p);
     return std::make_tuple(static_cast<uint32_t>(floored_p), decimal, p_is_negative);
 }
 
@@ -116,9 +119,12 @@ ProgramArtifacts MorehNormBackwardOperation::MorehNormBackwardProgramFactory::cr
     auto [math_fidelity, math_approx_mode, fp32_dest_acc_en, packer_l1_acc, dst_full_sync_en] =
         get_compute_kernel_config_args(output_grad.device()->arch(), operation_attributes.compute_kernel_config);
 
-    auto [floored_p, decimal, p_is_negative] = get_floored_p_and_decimal_and_p_is_negative(p);
+    // An infinite p takes the NORM_INF kernel, which doesn't read the exponents.
+    const std::tuple<uint32_t, float, bool> inf_exponent{0, 0.0f, false};
+    auto [floored_p, decimal, p_is_negative] =
+        std::isinf(p) ? inf_exponent : get_floored_p_and_decimal_and_p_is_negative(p);
     auto [floored_p_minus_one, decimal_minus_one, p_minus_one_is_negative] =
-        get_floored_p_and_decimal_and_p_is_negative(p - 1.0f);
+        std::isinf(p) ? inf_exponent : get_floored_p_and_decimal_and_p_is_negative(p - 1.0f);
 
     ////////////////////////////////////////////////////////////////////////////
     //                         Core Setup
@@ -369,7 +375,7 @@ ProgramArtifacts MorehNormBackwardOperation::MorehNormBackwardProgramFactory::cr
         reader_varargs.push_back(need_bcast_dim[i]);
     }
 
-    const uint32_t decimal_bits = *reinterpret_cast<uint32_t*>(&decimal);
+    const uint32_t decimal_bits = std::bit_cast<uint32_t>(decimal);
 
     for (uint32_t i = 0, tile_offset = 0; i < num_cores_to_be_used; ++i) {
         CoreCoord core = {i / num_cores_y, i % num_cores_y};

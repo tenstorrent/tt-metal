@@ -18,6 +18,8 @@ std::tuple<uint32_t, float, bool> get_floored_p_and_decimal_and_p_is_negative(fl
     if (p_is_negative) {
         floored_p = -floored_p;
     }
+    // The kernels take the integer part of p as a uint32 exponent; a float outside its range doesn't convert.
+    TT_FATAL(floored_p < 4294967296.0f, "p must be finite with |p| < 2^32, got {}", p);
     return std::make_tuple(static_cast<uint32_t>(floored_p), decimal, p_is_negative);
 }
 
