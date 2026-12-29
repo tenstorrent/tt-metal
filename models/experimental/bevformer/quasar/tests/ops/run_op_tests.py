@@ -11,8 +11,8 @@ child fails with the last error line it printed, and a new child goes on with th
 A hung kernel waits forever unless TT_METAL_OPERATION_TIMEOUT_SECONDS is set, which ttsim runs leave at 0
 (no timeout) as simulated ops are slow: a case that runs OP_TESTS_CASE_TIMEOUT seconds (default 600 on
 ttsim, off elsewhere) is killed the same way and fails as a hang.
-On ttsim each case gets a process of its own (OP_TESTS_ONE_PER_PROCESS, default 1 on ttsim, 0 elsewhere):
-there the first program after a device is closed and opened again in the same process hangs.
+On ttsim each case gets a process of its own (OP_TESTS_ONE_PER_PROCESS, default 1 on ttsim, 0 elsewhere),
+so its result does not depend on the cases before it.
 
 OP_TESTS_DONE_FILE=<file> keeps the list of cases run in that file: a run with the same file skips them.
 
@@ -44,8 +44,7 @@ FALLBACK_MODULE = "models.experimental.bevformer.quasar.tt.tt_host_fallback"
 _PORT = os.path.dirname(os.path.dirname(HERE))
 # ttsim runs go without an operation timeout, so a hung kernel waits forever there.
 _CASE_TIMEOUT = float(os.environ.get("OP_TESTS_CASE_TIMEOUT", "600" if os.environ.get("TT_METAL_SIMULATOR") else "0"))
-# ttsim hangs on the first program after the device is closed and opened again in one process, which the
-# function-scoped device fixture does between cases.
+# A case in a process of its own does not depend on the cases before it.
 _ONE_PER_PROCESS = (
     os.environ.get("OP_TESTS_ONE_PER_PROCESS", "1" if os.environ.get("TT_METAL_SIMULATOR") else "0") == "1"
 )

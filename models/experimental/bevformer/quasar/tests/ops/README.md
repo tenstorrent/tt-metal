@@ -102,9 +102,8 @@ hold them, and each test file's docstring states them. The script replaces every
 process on a feature it lacks, and the case that did it fails with ttsim's error line while a new
 child goes on with the next cases. ttsim also waits forever for a hung kernel (its runs leave `TT_METAL_OPERATION_TIMEOUT_SECONDS` at 0): a case that
 runs `OP_TESTS_CASE_TIMEOUT` seconds (default 600 on ttsim, off on silicon) is killed and fails as a hang. A slower
-case (BEVFormer's 928x1600 stem conv2d: 16 minutes) needs a larger `OP_TESTS_CASE_TIMEOUT`. On ttsim each case runs in a process of its own (`OP_TESTS_ONE_PER_PROCESS`, default 1 there): the
-first program after the device is closed and opened again in one process hangs on ttsim, and the device
-fixture does that between cases. A tt-device-mcp job has 25 minutes; split a longer ttsim run with
+case (BEVFormer's 928x1600 stem conv2d: 16 minutes) needs a larger `OP_TESTS_CASE_TIMEOUT`. On ttsim each case runs in a process of its own (`OP_TESTS_ONE_PER_PROCESS`, default 1 there), so
+its result does not depend on the cases before it. A tt-device-mcp job has 25 minutes; split a longer ttsim run with
 `-k` (`-k 'test_a or test_c'`, then the rest).
 
 ## Status
