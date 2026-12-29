@@ -37,6 +37,8 @@ void _start() {
     }
 
     {
+        // A kernel whose zone can never reach a streaming trace defines ACTIVE_ERISC_NO_STREAMING_KERNEL_ZONE in its
+        // own source, which kernel_includes.hpp brings in above: the fabric router (fabric_erisc_router.cpp) does.
 #if !(defined(PROFILE_STREAMING) && defined(ACTIVE_ERISC_NO_STREAMING_KERNEL_ZONE))
         DeviceZoneScopedMainChildN("ERISC-KERNEL");
 #endif
