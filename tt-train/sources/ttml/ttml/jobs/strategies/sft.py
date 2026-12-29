@@ -199,16 +199,10 @@ def read_sft(yaml_config: Mapping[str, Any], *, check_dataset: bool = True) -> S
             where=f"{BLOCK}.checkpoint",
             lora_where=f"{BLOCK}.lora",
         )
-        every = tc.model_save_interval or None
-        if every is None and not block.checkpoint.save_last:
-            raise ValueError(
-                f"{BLOCK}.checkpoint has save_last=False and training_config.model_save_interval=0, "
-                "so no checkpoints would be saved; set model_save_interval > 0, save_last: true, or omit checkpoint"
-            )
-        checkpoint = CheckpointSettings(
-            **block.checkpoint.model_dump(),
-            output_dir=tc.checkpoint_dir,
-            every=every,
+        checkpoint = read_block(
+            CheckpointSettings,
+            {**block.checkpoint.model_dump(), "output_dir": tc.checkpoint_dir, "every": tc.model_save_interval or None},
+            f"{BLOCK}.checkpoint",
         )
 
     lora_cfg: Optional[LoraConfig] = None
@@ -540,7 +534,7 @@ class SFTStrategy:
                 )
                 resume_path = checkpoints.find_resume(total_steps)
             elif resume_path is not None:
-                resume_path = checkpoints.find_resume(total_steps)
+                checkpoints.warn_if_finished(resume_path, total_steps)
         return PreparedRun(
             strategy=self,
             config=config,

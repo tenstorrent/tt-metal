@@ -21,6 +21,7 @@ import logging
 import math
 import os
 import re
+import secrets
 import shutil
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Mapping, Optional
@@ -35,7 +36,7 @@ from ttml.common.utils import (
     validate_non_empty_str,
 )
 from ttml.trainers import DcpCheckpointing
-from ttml.trainers.dcp_checkpointing import _parse_header_step, _validate_header, header_differences
+from ttml.trainers.dcp_checkpointing import header_differences, parse_header_step, validate_header, validate_step
 
 from ._block import Block, OptionalNonEmptyStr, StrictBool, StrictInt
 
@@ -217,7 +218,7 @@ def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
 
 def _is_config_scalar_key(path: tuple[str, ...]) -> bool:
     leaf = path[-1]
-    return bool(_PARAM_GROUP_OPTION_RE.match(leaf) or leaf in _TOP_LEVEL_CONFIG_SCALARS)
+    return bool(_PARAM_GROUP_OPTION_RE.match(leaf) or leaf in _MUTABLE_TOP_LEVEL_OPTIONS)
 
 
 def _snapshot_optimizer_config_scalars(optimizer: Any) -> dict[tuple[str, ...], Any]:
@@ -268,18 +269,31 @@ def _unlink_if_file(path: Path) -> None:
         path.unlink()
 
 
-def _remove_checkpoint_dir(directory: Path) -> None:
-    """Atomically uncommit *directory* (unlinking ``trainer_state.json`` first) and remove its contents."""
-    try:
-        _unlink_if_file(directory / TRAINER_STATE)
-    except OSError:
-        pass
+def _remove_checkpoint_dir(directory: Path, *, strict: bool = False) -> None:
+    """Atomically uncommit *directory* (unlinking ``trainer_state.json`` first) and remove its contents.
+
+    When *strict* is ``True`` (used by ``clear_for_fresh`` and pre-write ``save`` overwrites), unlinking the commit
+    marker and vacating *directory* via atomic sibling rename must succeed (raising ``OSError`` on failure), while
+    cleanup of the moved-aside sibling remains best-effort (safe for NFS silly-renames).
+    """
+    marker = directory / TRAINER_STATE
+    if strict:
+        _unlink_if_file(marker)
+        trash = directory.parent / f".{directory.name}.removing-{secrets.token_hex(6)}"
+        os.rename(directory, trash)
+        target = trash
+    else:
+        try:
+            _unlink_if_file(marker)
+        except OSError:
+            pass
+        target = directory
     failed: list[str] = []
-    shutil.rmtree(directory, onerror=lambda _fn, path, _exc: failed.append(path))
+    shutil.rmtree(target, onerror=lambda _fn, path, _exc: failed.append(path))
     if failed:
         logger.warning(
             "could not fully remove checkpoint directory %s (%d entries left, first: %s)",
-            directory,
+            target,
             len(failed),
             failed[0],
         )
@@ -364,6 +378,7 @@ class Checkpoints:
             validate_non_empty_str(self.base_model, name="checkpoint.base_model_name_or_path")
         self.built: Optional["BuiltModel"] = None
         self._dcp_io: Optional[DcpCheckpointing] = None
+        self._resume_step: Optional[tuple[str, int]] = None
 
     def checkpoints(self) -> list[tuple[int, Path]]:
         """The run's checkpoint directories (excluding symlinks), oldest first."""
@@ -403,39 +418,60 @@ class Checkpoints:
         if not self.settings.fresh:
             return
         for _, path in self.checkpoints():
-            _remove_checkpoint_dir(path)
+            _remove_checkpoint_dir(path, strict=True)
+
+    def warn_if_finished(self, resume_path: str, total_steps: int) -> None:
+        """Warn when *resume_path* is already at or past *total_steps* (reusing the step parsed by ``find_resume``)."""
+        if self._resume_step is not None and self._resume_step[0] == resume_path:
+            step = self._resume_step[1]
+        else:
+            state_dir = os.path.join(resume_path, STATE_DIR)
+            step = parse_header_step(dcp.read_header(state_dir), state_dir)
+        if step >= total_steps:
+            logger.warning(
+                "%s is at step %d, and the run ends at step %d: it has nothing left to train "
+                "(set checkpoint.fresh: true to start over)",
+                resume_path,
+                step,
+                total_steps,
+            )
 
     def find_resume(self, total_steps: Optional[int] = None) -> Optional[str]:
         """The checkpoint to resume from, checked against the config from its header.
 
         - With ``checkpoint.fresh: true``, returns ``None`` (existing checkpoints are cleared before training starts).
         - When ``checkpoint_dir`` already holds complete checkpoints and this run has nothing resumable to continue
-          from (``saves_state=False`` or no complete ``state/``), raises ``ValueError`` so runs never silently mix or
-          rotate another run's checkpoints.
-        - Otherwise validates the newest complete state's header with :func:`_validate_header` and warns when the saved
+          from (``saves_state=False`` or the newest committed checkpoint lacks a complete ``state/``), raises
+          ``ValueError`` so runs never silently mix, rewind past, or rotate another run's checkpoints.
+        - Otherwise validates the newest committed state's header with :func:`validate_header` and warns when the saved
           step is already at or past *total_steps*.
         """
+        self._resume_step = None
         if self.settings.fresh:
             return None
-        committed = [p.name for _, p in self.checkpoints() if self._has_marker(p)]
+        committed = [p for _, p in self.checkpoints() if self._has_marker(p)]
         if not self.settings.saves_state:
             if committed:
+                names = ", ".join(p.name for p in committed)
                 raise ValueError(
-                    f"{self.output_dir} already holds complete checkpoints ({', '.join(committed)}) and this run "
+                    f"{self.output_dir} already holds complete checkpoints ({names}) and this run "
                     "saves no resume state; train into another training_config.checkpoint_dir or set "
                     "checkpoint.fresh: true to clear them"
                 )
             return None
-        latest = self.latest_state()
-        if latest is None:
-            if committed:
-                raise ValueError(
-                    f"{self.output_dir} already holds complete checkpoints ({', '.join(committed)}) with no resumable "
-                    "state; train into another training_config.checkpoint_dir or set checkpoint.fresh: true to clear "
-                    "them"
-                )
+        if not committed:
             return None
-        state_dir = os.path.join(latest, STATE_DIR)
+        newest = committed[-1]
+        newest_state = newest / STATE_DIR
+        if newest_state.is_symlink() or not dcp.is_complete(str(newest_state)):
+            names = ", ".join(p.name for p in committed)
+            raise ValueError(
+                f"{self.output_dir} already holds complete checkpoints ({names}) with no resumable "
+                f"state in newest checkpoint {newest.name}; train into another training_config.checkpoint_dir or set "
+                "checkpoint.fresh: true to clear them"
+            )
+        latest = str(newest)
+        state_dir = str(newest_state)
         header = dcp.read_header(state_dir)
         if header.get(IDENTITY) is None:
             raise ValueError(
@@ -444,22 +480,17 @@ class Checkpoints:
                 "checkpoint.fresh: true."
             )
         try:
-            _validate_header({IDENTITY: self.identity}, header, state_dir)
+            validate_header({IDENTITY: self.identity}, header, state_dir)
         except ValueError as error:
             raise ValueError(
                 f"{latest} holds a state this run can't resume: {error}\n"
                 f"Train into another training_config.checkpoint_dir than {self.output_dir}, set "
                 "checkpoint.fresh: true, or use the settings it was saved with."
             ) from None
-        step = _parse_header_step(header, state_dir)
-        if total_steps is not None and step >= total_steps:
-            logger.warning(
-                "%s is at step %d, and the run ends at step %d: it has nothing left to train "
-                "(set checkpoint.fresh: true to start over)",
-                latest,
-                step,
-                total_steps,
-            )
+        step = parse_header_step(header, state_dir)
+        self._resume_step = (latest, step)
+        if total_steps is not None:
+            self.warn_if_finished(latest, total_steps)
         return latest
 
     def _state_io(self) -> DcpCheckpointing:
@@ -482,7 +513,7 @@ class Checkpoints:
         settings, built = self.settings, self.built
         if settings.format in ("peft", "hf") and built is None:
             raise RuntimeError(f"Checkpoints.built must be set before saving {settings.format!r} checkpoints")
-        step = int(trainer.step)
+        step = validate_step(trainer.step, what="trainer.step")
         directory = self.output_dir / f"{STEP_PREFIX}{step}"
         if directory.is_symlink() or (directory.exists() and not directory.is_dir()):
             raise ValueError(f"checkpoint target {str(directory)!r} exists and is a file or symlink")
@@ -496,7 +527,7 @@ class Checkpoints:
         # Remove the whole step directory (unlinking trainer_state.json first) so overwrites never leave stale
         # cross-format artifacts, stale state/, or a killed save's state.partial-* directories behind.
         if directory.exists():
-            _remove_checkpoint_dir(directory)
+            _remove_checkpoint_dir(directory, strict=True)
         directory.mkdir(parents=True, exist_ok=True)
         if settings.saves_state:
             self._state_io().save(trainer, directory / STATE_DIR)

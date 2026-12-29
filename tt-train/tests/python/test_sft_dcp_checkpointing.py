@@ -94,6 +94,15 @@ def test_dcp_checkpointing_validates_config_and_copies_header(expect_error):
         DcpCheckpointing(trainable_only=1)  # type: ignore[arg-type]
     with expect_error(TypeError, "overwrite must be a bool"):
         DcpCheckpointing(overwrite=1)  # type: ignore[arg-type]
+    with expect_error(TypeError, "metadata must be a mapping"):
+        DcpCheckpointing(metadata=["bad"])  # type: ignore[arg-type]
+    with expect_error(dcp.CheckpointError, "not finite"):
+        DcpCheckpointing(metadata={"lr": float("nan")})
+    with expect_error(ValueError, "collide with header keys"):
+        DcpCheckpointing(header={"run": "a"}, metadata={"run": "b"})
+    for reserved in ("step", "tt_metal_version"):
+        with expect_error(ValueError, "reserved header key"):
+            DcpCheckpointing(metadata={reserved: 1})
 
 
 def test_save_header_precedence_stateless_warning_and_version_fallback(tmp_path, monkeypatch, caplog, expect_error):
@@ -109,6 +118,7 @@ def test_save_header_precedence_stateless_warning_and_version_fallback(tmp_path,
 
     io = DcpCheckpointing(
         header={"step": 999, "tt_metal_version": "override", "run": "exp"},
+        metadata={"job_config": {"lr": 1e-3}},
         trainable_only=True,
         overwrite=False,
     )
@@ -137,6 +147,7 @@ def test_save_header_precedence_stateless_warning_and_version_fallback(tmp_path,
     assert calls[0][1]["header"]["step"] == 2
     assert calls[0][1]["header"]["tt_metal_version"] != "override"
     assert calls[0][1]["header"]["run"] == "exp"
+    assert calls[0][1]["header"]["job_config"] == {"lr": 1e-3}
     assert calls[0][1]["dataloader"] is None
     assert calls[0][1]["overwrite"] is False and calls[0][1]["trainable_only"] is True
 
@@ -238,6 +249,28 @@ def test_load_validates_step_and_header_identity_before_mutating_state(tmp_path,
     with expect_error(dcp.CheckpointError, r"nested\.flag: saved 1 != expected True") as exc:
         io.load(trainer, _write_ckpt("nested_bool_int", {**valid_user, "nested": {"flag": 1, "layers": 4}}))
     assert isinstance(exc.value.__cause__, ValueError) and not resharded
+
+    # Extra key present in saved nested dict ("missing now"), list element mismatch, and list length mismatch.
+    with expect_error(dcp.CheckpointError, r"nested\.extra: saved 'stale' \(missing now\)") as exc:
+        io.load(
+            trainer,
+            _write_ckpt("nested_extra", {**valid_user, "nested": {"flag": True, "layers": 4, "extra": "stale"}}),
+        )
+    assert isinstance(exc.value.__cause__, ValueError) and not resharded
+
+    with expect_error(dcp.CheckpointError, r"mesh\[1\]: saved 3 != expected 2") as exc:
+        io.load(trainer, _write_ckpt("mesh_elem", {**valid_user, "mesh": [1, 3]}))
+    assert isinstance(exc.value.__cause__, ValueError) and not resharded
+
+    with expect_error(dcp.CheckpointError, r"mesh: saved \[1, 2, 3\] != expected \[1, 2\]") as exc:
+        io.load(trainer, _write_ckpt("mesh_len", {**valid_user, "mesh": [1, 2, 3]}))
+    assert isinstance(exc.value.__cause__, ValueError) and not resharded
+
+    # Changed informational metadata keys are ignored during load().
+    io_with_meta = DcpCheckpointing(header=io.header, metadata={"job_config": {"lr": 5e-4}}, trainable_only=True)
+    with expect_error(dcp.MissingKeyError, "train_state/rng"):
+        io_with_meta.load(trainer, _write_ckpt("diff_metadata", {**valid_user, "job_config": {"lr": 1e-3}}))
+    assert not resharded
 
     # Missing/incomplete checkpoint directories still fail through dcp.load()'s collective error handling.
     with expect_error(dcp.IncompleteCheckpointError, "not a complete checkpoint"):

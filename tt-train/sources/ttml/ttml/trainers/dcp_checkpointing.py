@@ -46,17 +46,6 @@ def _stateful(loader: Any) -> Any:
     return loader
 
 
-def _json_equal(a: Any, b: Any) -> bool:
-    """Strict JSON equality: never conflates ``bool`` with ``int`` and treats ``tuple`` identically to ``list``."""
-    if isinstance(a, bool) != isinstance(b, bool):
-        return False
-    if isinstance(a, Mapping) and isinstance(b, Mapping):
-        return a.keys() == b.keys() and all(_json_equal(a[k], b[k]) for k in a)
-    if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
-        return len(a) == len(b) and all(_json_equal(x, y) for x, y in zip(a, b))
-    return a == b
-
-
 _MISSING = object()
 
 
@@ -87,7 +76,7 @@ def header_differences(saved: Any, expected: Any, field: str = "") -> list[str]:
     return []
 
 
-def _validate_step(raw_step: Any, *, what: str) -> int:
+def validate_step(raw_step: Any, *, what: str) -> int:
     try:
         step = validate_int_arg(raw_step, what)
     except TypeError:
@@ -97,14 +86,14 @@ def _validate_step(raw_step: Any, *, what: str) -> int:
     return step
 
 
-def _parse_header_step(header: Mapping[str, Any], directory: str) -> int:
+def parse_header_step(header: Mapping[str, Any], directory: str) -> int:
     if "step" not in header:
         raise ValueError(f"checkpoint header in {directory!r} is missing required 'step' field")
-    return _validate_step(header["step"], what=f"checkpoint header 'step' in {directory!r}")
+    return validate_step(header["step"], what=f"checkpoint header 'step' in {directory!r}")
 
 
-def _validate_header(expected: Mapping[str, Any], saved: Mapping[str, Any], directory: str) -> None:
-    _parse_header_step(saved, directory)
+def validate_header(expected: Mapping[str, Any], saved: Mapping[str, Any], directory: str) -> None:
+    parse_header_step(saved, directory)
     mismatches: list[str] = []
     for key, value in expected.items():
         if key in ("step", "tt_metal_version"):
@@ -115,6 +104,9 @@ def _validate_header(expected: Mapping[str, Any], saved: Mapping[str, Any], dire
             mismatches += header_differences(saved[key], value, str(key))
     if mismatches:
         raise ValueError(f"checkpoint header in {directory!r} does not match expected header: " + "; ".join(mismatches))
+
+
+_validate_header = validate_header
 
 
 @dataclass
@@ -148,13 +140,17 @@ class DcpCheckpointing:
         if not isinstance(self.metadata, Mapping):
             raise TypeError(f"metadata must be a mapping, got {type(self.metadata).__name__}")
         self.metadata = dcp.check_json("metadata", self.metadata)
+        if overlap := sorted(set(self.metadata) & set(self.header)):
+            raise ValueError(f"metadata key(s) {overlap} collide with header keys")
+        if reserved := sorted(set(self.metadata) & {"step", "tt_metal_version"}):
+            raise ValueError(f"metadata must not use reserved header key(s): {reserved}")
         if not isinstance(self.trainable_only, bool):
             raise TypeError(f"trainable_only must be a bool, got {type(self.trainable_only).__name__}")
         if not isinstance(self.overwrite, bool):
             raise TypeError(f"overwrite must be a bool, got {type(self.overwrite).__name__}")
 
     def _prepare_save(self, trainer: Any, directory: str | os.PathLike[str]) -> tuple[str, Any, dict[str, Any]]:
-        step = _validate_step(trainer.step, what="trainer.step")
+        step = validate_step(trainer.step, what="trainer.step")
         target = resolve_str_path(directory, "directory")
         loader = _stateful(trainer.train_dataloader)
         header = {**self.metadata, **self.header, "step": step, "tt_metal_version": tt_metal_version()}
@@ -193,7 +189,7 @@ class DcpCheckpointing:
             dataloader=loader,
             rng=True,
             trainable_only=self.trainable_only,
-            validate_header=lambda header: _validate_header(self.header, header, os.fspath(directory)),
+            validate_header=lambda header: validate_header(self.header, header, os.fspath(directory)),
         )
         if (
             loader is None
@@ -208,4 +204,4 @@ class DcpCheckpointing:
                 result.path,
                 type(trainer.train_dataloader).__name__,
             )
-        return _parse_header_step(result.header, result.path)
+        return parse_header_step(result.header, result.path)
