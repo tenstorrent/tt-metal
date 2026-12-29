@@ -36,16 +36,40 @@ from .model import HfModelProvider, ModelSettings, build_model_provider, check_m
 from .plugins import load_plugins
 
 
+def _check_export_rank_zero(caller: str) -> None:
+    from ttml.formats import check_rank_zero
+
+    check_rank_zero(caller)
+    if os.environ.get("TT_METAL_MPI_INIT") == "never":
+        return
+    for size_var, rank_var in (("OMPI_COMM_WORLD_SIZE", "OMPI_COMM_WORLD_RANK"), ("PMIX_SIZE", "PMIX_RANK")):
+        raw_size = os.environ.get(size_var)
+        if not raw_size:
+            continue
+        try:
+            size = int(raw_size)
+            rank = int(os.environ.get(rank_var, "0"))
+        except ValueError:
+            continue
+        if size > 1 and rank != 0:
+            raise RuntimeError(
+                f"{caller} writes from rank 0 only (called on rank {rank} of {size} via {size_var}/{rank_var}); "
+                "guard the call with `if rank == 0:` or run offline in a single process"
+            )
+        break
+
+
 def _resolve_state_dir(checkpoint: str | os.PathLike) -> tuple[Path, Path]:
     """Return ``(ckpt_root, state_dir)`` for either ``<ckpt>`` (containing ``state/``) or ``<ckpt>/state``."""
     import ttml.distributed_checkpointing as dcp
 
-    ckpt_path = Path(resolve_str_path(checkpoint, "checkpoint"))
+    raw = validate_non_empty_str(resolve_str_path(checkpoint, "checkpoint"), name="checkpoint")
+    ckpt_path = Path(raw).expanduser()
     state = ckpt_path / STATE_DIR
     if dcp.is_complete(str(state)):
         return ckpt_path, state
     if dcp.is_complete(str(ckpt_path)):
-        return ckpt_path.parent, ckpt_path
+        return ckpt_path.resolve().parent, ckpt_path
     raise FileNotFoundError(
         f"{checkpoint} holds no complete dcp state ({STATE_DIR}/): a tt checkpoint has one, and an hf/peft one saved "
         "with resume_state"
@@ -144,6 +168,16 @@ def _export_lora_checkpoint(
     )
     if not isinstance(base_model, str) or not base_model.strip():
         raise ValueError(f"{state} has no base_model_name_or_path to write into adapter_config.json")
+    raw_rslora = lora.get("use_rslora", False)
+    raw_dropout = lora.get("dropout", 0.0)
+    if not isinstance(raw_rslora, bool):
+        raise ValueError(
+            f"{state} header.{IDENTITY} has invalid sft_config.lora.use_rslora (expected bool, got {raw_rslora!r})"
+        )
+    if isinstance(raw_dropout, bool) or not isinstance(raw_dropout, (int, float)):
+        raise ValueError(
+            f"{state} header.{IDENTITY} has invalid sft_config.lora.dropout (expected float, got {raw_dropout!r})"
+        )
     return peft.export_peft_from_checkpoint(
         state,
         provider.hf_spec(None),
@@ -151,8 +185,8 @@ def _export_lora_checkpoint(
         base_model,
         lora["target_modules"],
         lora["alpha"],
-        use_rslora=bool(lora.get("use_rslora", False)),
-        lora_dropout=float(lora.get("dropout", 0.0)),
+        use_rslora=raw_rslora,
+        lora_dropout=float(raw_dropout),
         revision=sft["model"].get("revision"),
         dtype=np.float32 if dtype is None else dtype,
     )
@@ -184,9 +218,10 @@ def export_training_checkpoint(
             HuggingFace form.
     """
     import ttml.distributed_checkpointing as dcp
-    from ttml.formats import check_rank_zero, hf
+    from ttml.formats import hf
 
-    check_rank_zero("export_training_checkpoint")
+    _check_export_rank_zero("export_training_checkpoint")
+    resolved_out = Path(validate_non_empty_str(resolve_str_path(out_dir, "out_dir"), name="out_dir")).expanduser()
     source_override = (
         validate_non_empty_str(resolve_str_path(hf_source_dir, "hf_source_dir"), name="hf_source_dir")
         if hf_source_dir is not None
@@ -204,7 +239,7 @@ def export_training_checkpoint(
             f"the {sft['model']['provider']!r} model provider has no HuggingFace form to export the model to"
         )
     if sft.get("lora") is not None:
-        return _export_lora_checkpoint(state, ckpt_root, provider, training, sft, out_dir, dtype=dtype)
+        return _export_lora_checkpoint(state, ckpt_root, provider, training, sft, resolved_out, dtype=dtype)
     resolved_source = (
         getattr(provider, "hf_source_dir", None)
         if sft["model"]["provider"] == "hf" or source_override is None
@@ -213,7 +248,7 @@ def export_training_checkpoint(
     return hf.export_from_checkpoint(
         state,
         provider.hf_spec,
-        out_dir,
+        resolved_out,
         hf_source_dir=resolved_source,
         max_shard_size=max_shard_size,
         dtype=dtype,
@@ -221,7 +256,7 @@ def export_training_checkpoint(
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = argparse.ArgumentParser(prog="python -m ttml.jobs.export", description=__doc__.split("\n\n")[0])
+    parser = argparse.ArgumentParser(prog="python -m ttml.jobs.export", description=(__doc__ or "").split("\n\n")[0])
     parser.add_argument(
         "checkpoint",
         help="a training checkpoint with its dcp state: <checkpoint_dir>/ckpt-step-<N> (or its state/ dir)",

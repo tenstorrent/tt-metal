@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import shutil
 from dataclasses import replace
 from pathlib import Path
@@ -20,32 +21,17 @@ import pytest
 import ttml
 import ttml.distributed_checkpointing as dcp
 import ttnn
-from jobs_test_helpers import job_config as _config, provider as _provider, run_job as _run, sft_block as _sft
+from jobs_test_helpers import (
+    job_config as _config,
+    provider as _provider,
+    run_job as _run,
+    sft_block as _sft,
+    write_minimal_dcp_state as _write_minimal_dcp_state,
+)
 from llama_safetensors_helpers import assert_same_tensors, hf_llama, read_safetensors_dir
 from lora_test_helpers import assert_same_adapter_dir
 from ttml.jobs import JobCallback, TrainingJob, export_training_checkpoint, read_config
 from ttml.jobs.export import main
-
-
-def _write_minimal_dcp_state(state_dir, user_header: dict) -> None:
-    """Write a real minimal DCP index.json + header.json on disk (host-only, no mocks)."""
-    from ttml.distributed_checkpointing import _index
-
-    state_dir.mkdir(parents=True, exist_ok=True)
-    _index.write_index(
-        str(state_dir),
-        dcp.Index(checkpoint_id=state_dir.name, world={"group_size": 1, "ranks": []}, files=[], entries={}, scalars={}),
-    )
-    _index.write_header(
-        str(state_dir),
-        {
-            "format": _index.FORMAT,
-            "version": _index.VERSION,
-            "checkpoint_id": state_dir.name,
-            "user": user_header,
-            "train_state": {},
-        },
-    )
 
 
 pytest.importorskip("safetensors.numpy")
@@ -203,6 +189,7 @@ def test_export_training_checkpoint_guards_rank0_header_and_non_hf_provider(tmp_
 
     ckpt = tmp_path / "fake_ckpt"
     (ckpt / "state").mkdir(parents=True)
+    real_is_complete = dcp.is_complete
     monkeypatch.setattr(dcp, "is_complete", lambda p: str(p).endswith("/state"))
 
     for bad_header, msg in (
@@ -264,6 +251,61 @@ def test_export_training_checkpoint_guards_rank0_header_and_non_hf_provider(tmp_
     )
     with expect_error(ValueError, "no HuggingFace form"):
         export_training_checkpoint(ckpt, tmp_path / "out")
+
+    # Blank checkpoint / out_dir are rejected (never resolving to CWD); non-zero MPI env rank is rejected host-only;
+    # corrupt LoRA header use_rslora/dropout types raise ValueError instead of coercing.
+    for bad_ckpt in ("", "   "):
+        with expect_error(ValueError, "checkpoint"):
+            export_training_checkpoint(bad_ckpt, tmp_path / "out")
+    for bad_out in ("", "   "):
+        with expect_error(ValueError, "out_dir"):
+            export_training_checkpoint(ckpt, bad_out)
+
+    with monkeypatch.context() as mp:
+        mp.setenv("OMPI_COMM_WORLD_SIZE", "2")
+        mp.setenv("OMPI_COMM_WORLD_RANK", "1")
+        mp.delenv("TT_METAL_MPI_INIT", raising=False)
+        with expect_error(RuntimeError, "rank 0 only"):
+            export_training_checkpoint(ckpt, tmp_path / "out")
+
+    for bad_lora, pat in (
+        ({"r": 4, "alpha": 8, "target_modules": ["q_proj"], "use_rslora": "false"}, "use_rslora"),
+        ({"r": 4, "alpha": 8, "target_modules": ["q_proj"], "dropout": False}, "dropout"),
+        ({"r": 4, "alpha": 8, "target_modules": ["q_proj"], "dropout": None}, "dropout"),
+    ):
+        hdr = {
+            "job": {
+                "training_config": {
+                    "model_source": str(tmp_path),
+                    "sft_config": {"model": {"provider": "hf"}, "lora": bad_lora},
+                },
+                "transformer_config": {"max_sequence_length": 32},
+            }
+        }
+        monkeypatch.setattr(dcp, "read_header", lambda _p, h=hdr: h)
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                "ttml.jobs.export._provider",
+                lambda *_a, **_kw: SimpleNamespace(exports_hf=True, hf_spec=lambda _n: None, base_model="base"),
+            )
+            with expect_error(ValueError, pat):
+                export_training_checkpoint(ckpt, tmp_path / "out")
+
+    # Resolving '.' inside state/ (and '~' paths) still finds parent trainer_state.json's base_model.
+    from ttml.jobs.export import _recorded_base_model, _resolve_state_dir
+
+    monkeypatch.setattr(dcp, "is_complete", real_is_complete)
+    rel_ckpt = tmp_path / "rel_ckpt"
+    _write_minimal_dcp_state(rel_ckpt / "state", {"step": 1})
+    (rel_ckpt / "trainer_state.json").write_text('{"base_model": "org/recorded-base"}', encoding="utf-8")
+    with monkeypatch.context() as mp:
+        mp.chdir(rel_ckpt / "state")
+        root, resolved_state = _resolve_state_dir(".")
+        assert _recorded_base_model(root) == "org/recorded-base" and resolved_state == Path(".")
+    with monkeypatch.context() as mp:
+        mp.setenv("HOME", str(tmp_path))
+        root_t, _ = _resolve_state_dir("~/rel_ckpt")
+        assert root_t == rel_ckpt
 
 
 def test_export_training_checkpoint_host_config_only_override_state_dir_plugin_and_lora(
@@ -421,19 +463,38 @@ def test_an_fsdp_run_trains_as_one_device_does_with_every_weight_sharded(
     skip_if_host_too_small((1, 2), "an FSDP run")
 
     class Losses(JobCallback):
-        def __init__(self) -> None:
+        def __init__(self, *, check_replicas: bool = False) -> None:
+            self.check_replicas = check_replicas
             self.train: list[float] = []
+            self.rows: set[tuple[int, ...]] = set()
             self.sharded: dict[str, bool] = {}
+            self.replica_mismatches: list[str] = []
 
         def on_train_begin(self, trainer):
             for name, tensor in trainer.model.parameters().items():
                 placements = ttml.Sharding.from_tensor(tensor).placements
                 self.sharded[name] = any(isinstance(p, ttnn.PlacementShard) for p in placements)
 
+        def on_after_forward(self, trainer, batch, loss):
+            self.rows.add(tuple(shard.shape[0] for shard in ttnn.get_device_tensors(batch.input_ids.get_value())))
+
         def on_step_end(self, trainer, step, loss, lr):
             self.train.append(loss)
 
-    one, two = Losses(), Losses()
+        def on_train_end(self, trainer):
+            if not self.check_replicas:
+                return
+            for name, tensor in trainer.model.parameters().items():
+                if not self.sharded.get(name, True):
+                    shards = ttnn.get_device_tensors(tensor.get_value())
+                    ref = ttnn.to_torch(shards[0]).float().numpy()
+                    if len(shards) != 2 or not np.all(np.isfinite(ref)):
+                        self.replica_mismatches.append(f"{name}: bad shards")
+                        continue
+                    if not np.array_equal(ref, ttnn.to_torch(shards[1]).float().numpy()):
+                        self.replica_mismatches.append(name)
+
+    one, two = Losses(), Losses(check_replicas=True)
     keys = dict(lora=False, max_steps=3, eval_on_start=False, eval_on_end=False, model_save_interval=3)
     _run(TrainingJob([one], dataset=_provider()), _config(hf_dir, tmp_path / "one", **keys))
     config = {
@@ -444,16 +505,20 @@ def test_an_fsdp_run_trains_as_one_device_does_with_every_weight_sharded(
     with fresh_metal_env((1, 2), what="an FSDP run"):
         with caplog.at_level(logging.WARNING, logger="ttml.models.builder"):
             _run(TrainingJob([two], dataset=_provider()), config)
+    assert one.rows == {(2,)} and two.rows == {(1, 1)}
     assert one.sharded and not any(one.sharded.values())
-    assert two.sharded
+    assert two.sharded and not two.replica_mismatches
     replicated = [n for n, is_sharded in two.sharded.items() if not is_sharded]
     assert replicated and all("ln_fc" in n for n in replicated), f"expected only ln_fc replicated, got {replicated}"
     assert any("nonexistent_param_xyz" in r.getMessage() for r in caplog.records)
-    assert len(two.train) == 3 and two.train == pytest.approx(one.train, rel=2e-2)
+    assert len(two.train) == 3 and all(math.isfinite(x) and x > 0 for x in one.train + two.train)
+    assert two.train == pytest.approx(one.train, rel=2e-2)
 
+    init_weights = read_safetensors_dir(hf_dir)
     ones = read_safetensors_dir(tmp_path / "one" / "ckpt-step-3")
     twos = read_safetensors_dir(tmp_path / "two" / "ckpt-step-3")
     assert ones and ones.keys() == twos.keys()
+    assert any(not np.array_equal(init_weights[k], twos[k]) for k in init_weights), "weights must move during FSDP"
     for name in ones:
         a, b = ones[name].astype(np.float32), twos[name].astype(np.float32)
         assert np.linalg.norm(a - b) <= 2e-2 * np.linalg.norm(a), name

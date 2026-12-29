@@ -371,7 +371,7 @@ def test_run_length_and_lr_lambda_use_shared_common_helpers(expect_error):
 
 
 def test_unsupported_parallelisms_and_cp_keys_refused_before_cpp_device_config(tmp_path, expect_error):
-    """CP, FSDP, SP, MoE EP, multihost, and multi-device without parallelism raise ValueError before C++ DeviceConfig."""
+    """Unsupported parallelisms (LoRA+FSDP, CP, SP, MoE EP, multihost) and bad meshes raise ValueError pre-device."""
     assert (
         read_config(
             {**job_config(), "device_config": {"enable_cp": False, "cp_reuse_forward_kv": False}},

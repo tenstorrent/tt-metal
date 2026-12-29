@@ -151,3 +151,25 @@ def restore_registries(saved: list[tuple[dict, dict]]) -> None:
     for registry, before in saved:
         registry.clear()
         registry.update(before)
+
+
+def write_minimal_dcp_state(state_dir, user_header: dict) -> None:
+    """Write a real minimal DCP index.json + header.json on disk (host-only, no mocks)."""
+    import ttml.distributed_checkpointing as dcp
+    from ttml.distributed_checkpointing import _index
+
+    state_dir.mkdir(parents=True, exist_ok=True)
+    _index.write_index(
+        str(state_dir),
+        dcp.Index(checkpoint_id=state_dir.name, world={"group_size": 1, "ranks": []}, files=[], entries={}, scalars={}),
+    )
+    _index.write_header(
+        str(state_dir),
+        {
+            "format": _index.FORMAT,
+            "version": _index.VERSION,
+            "checkpoint_id": state_dir.name,
+            "user": user_header,
+            "train_state": {},
+        },
+    )
