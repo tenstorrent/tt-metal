@@ -44,14 +44,9 @@ template <MathFidelity math_fidelity, int THROTTLE_LEVEL = 0>
 inline void llk_math_matmul(
     const std::uint32_t dst_index, const std::uint32_t ct_dim = 1, const std::uint32_t rt_dim = 1) {
     if (ct_dim == 1 && rt_dim == 1) {
-        LLK_ASSERT(
-            (dst_index <
-             ckernel::trisc::
-                 get_dest_max_tiles<DST_SYNC_MODE, DST_ACCUM_MODE, ckernel::trisc::DstTileShape::Tile32x32>()),
-            "matmul: Dest tile exceeds the Dest section");
-        _llk_math_matmul_tile_(dst_index);
+        llk_math_matmul_tile(dst_index);
     } else {
         LLK_ASSERT(dst_index == 0, "matmul_block: Quasar block matmul writes from Dest tile 0");
-        _llk_math_matmul_block_(ct_dim, rt_dim);
+        llk_math_matmul_block(ct_dim, rt_dim);
     }
 }
