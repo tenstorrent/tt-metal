@@ -1312,10 +1312,8 @@ def test_embedding_narrow_row_major_weights_any_placement(
     assert_equal(torch.nn.functional.embedding(torch_indices, torch_weights), ttnn.to_torch(output))
 
 
-@pytest.mark.parametrize("embedding_dim", [8, 24, 32])
-@pytest.mark.requires_grid_size((4, 1))
-def test_embedding_narrow_binary_height_sharded_output(device, embedding_dim):
-    # BINARY rows are copied from the reader's L1 cache straight into the output shard, whose rows are only L1 aligned.
+def _narrow_height_sharded_embedding(device, embeddings_type, embedding_dim):
+    """L1 indices, DRAM weights and an L1 output shard, whose rows are only L1 aligned. Returns the output, expected."""
     torch.manual_seed(0)
     torch_indices = torch.randint(0, 2, (2, 128))
     torch_weights = torch.rand(2, embedding_dim, dtype=torch.bfloat16)
@@ -1324,9 +1322,33 @@ def test_embedding_narrow_binary_height_sharded_output(device, embedding_dim):
     output = ttnn.embedding(
         ttnn.from_torch(torch_indices, dtype=ttnn.uint32, device=device, memory_config=ttnn.L1_MEMORY_CONFIG),
         ttnn.from_torch(torch_weights, dtype=ttnn.bfloat16, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG),
-        embeddings_type=ttnn.EmbeddingsType.BINARY,
+        padding_idx=0 if embeddings_type == ttnn.EmbeddingsType.PADDED else None,
+        embeddings_type=embeddings_type,
         layout=ttnn.ROW_MAJOR_LAYOUT,
         memory_config=ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard_spec),
     )
     expected = torch.nn.functional.embedding(torch_indices, torch_weights)
-    assert_equal(expected, ttnn.to_torch(output).reshape(expected.shape))
+    return ttnn.to_torch(output).reshape(expected.shape), expected
+
+
+@pytest.mark.parametrize("embedding_dim", [8, 24, 32])
+@pytest.mark.requires_grid_size((4, 1))
+def test_embedding_narrow_binary_height_sharded_output(device, embedding_dim):
+    # BINARY rows are copied from the reader's L1 cache, so they need no more than the shard's L1 alignment.
+    output, expected = _narrow_height_sharded_embedding(device, ttnn.EmbeddingsType.BINARY, embedding_dim)
+    assert_equal(expected, output)
+
+
+@pytest.mark.parametrize("embeddings_type", [ttnn.EmbeddingsType.GENERIC, ttnn.EmbeddingsType.PADDED])
+@pytest.mark.parametrize("embedding_dim", [8, 24, 32])
+@pytest.mark.requires_grid_size((4, 1))
+def test_embedding_narrow_dram_rows_do_not_fit_height_sharded_output(
+    device, embeddings_type, embedding_dim, expect_error
+):
+    # These rows are read from DRAM straight into the shard, so they need the DRAM alignment. Only 32 wide rows have it.
+    if embedding_dim == 32:
+        output, expected = _narrow_height_sharded_embedding(device, embeddings_type, embedding_dim)
+        assert_equal(expected, output)
+        return
+    with expect_error(RuntimeError, "do not fit in the"):
+        _narrow_height_sharded_embedding(device, embeddings_type, embedding_dim)
