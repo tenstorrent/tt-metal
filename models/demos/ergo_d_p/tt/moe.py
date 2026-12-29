@@ -15,7 +15,10 @@ token count on device: its ungated ReLU^2 activation reads only the up and down 
 ``relu(x @ up)^2``, with no gate projection. Its weights sit DRAM ND-sharded (DeepSeek's placement), so each core reads
 its N slice in one request per K-row. Each expert's output RMSNorm then runs in place on its real rows, all local
 experts in one ``routed_expert_rms_norm`` launch; it has to sit between the expert and the weighted sum, so it cannot
-fold into the down projection. The output stays reduce-scattered over TP, the residual stream's layout.
+fold into the down projection. The weighted sum and the TP reduce-scatter run as one program
+(``post_combine_reduce_scatter``): the sum writes its rows in batches and the ring sends each batch as soon as it is
+written, bit-identical to the two ops run one after the other. On a line fabric the two ops run instead. The output
+stays reduce-scattered over TP, the residual stream's layout.
 
 The shared expert runs beside dispatch, as in DeepSeek prefill's TtMoe: a sub-device manager splits the Tensix grid
 into the dispatch row and the rest, loaded around the two. Dispatch is enqueued first, so no buffer the shared expert
@@ -64,6 +67,8 @@ from .norm import load_tp_row, tp_rms_norm
 DISPATCH_CAPACITY_FACTOR = 2
 # Dispatch's senders and workers share one row.
 DISPATCH_ROWS = 1
+# Row batches the fused reduce-scatter streams.
+REDUCE_ROW_BATCHES = 2
 # Swept on one chip at 1,280 x 8,192 x 256.
 ROUTER_GRID = ttnn.CoreCoord(8, 10)
 ROUTER_IN0_BLOCK_W = 16
@@ -265,12 +270,18 @@ class ErgoMoE:
             topology=ccl_manager.topology,
             init_zeros=False,
         )
-        self.reduce = TtReduceModule(
-            mesh_device=mesh_device,
-            topk_dim=3,
-            cluster_axis=1,
-            num_links=ccl_manager.num_links,
-            topology=ccl_manager.topology,
+        # The fused reduce-scatter needs a ring.
+        self.fused_reduce_scatter = ccl_manager.topology == ttnn.Topology.Ring
+        self.reduce = (
+            None
+            if self.fused_reduce_scatter
+            else TtReduceModule(
+                mesh_device=mesh_device,
+                topk_dim=3,
+                cluster_axis=1,
+                num_links=ccl_manager.num_links,
+                topology=ccl_manager.topology,
+            )
         )
         global_idx = ttnn.from_torch(
             ExpertMapping.create_global_expert_idx_table(
@@ -341,6 +352,23 @@ class ErgoMoE:
             epsilon=self.config.rms_norm_eps,
             compute_kernel_config=self.norm_compute,
         )
+
+    def _reduce_scatter(self, combined, weights, indices, seq_local):
+        """Weighted top-k sum reduce-scattered over TP: one fused program on a ring, two ops on a line."""
+        if self.fused_reduce_scatter:
+            return ttnn.experimental.deepseek_prefill.post_combine_reduce_scatter(
+                combined,
+                ttnn.unsqueeze(weights, dim=0),
+                indices,
+                self.dispatch_table,
+                cluster_axis=1,
+                expert_dim=3,
+                num_links=self.ccl.num_links,
+                topology=self.ccl.topology,
+                num_row_batches=REDUCE_ROW_BATCHES,
+            )
+        routed = self.reduce(combined, weights=weights, indices=indices, expert_dispatch_table=self.dispatch_table)
+        return ttnn.reshape(routed, (1, 1, seq_local, routed.shape[-1]))
 
     def route(self, x, metadata: ChunkMetadata) -> tuple[ttnn.Tensor, ttnn.Tensor]:
         """Top-k weights and expert ids [chunk/SP, k] of ``x``; pad rows get the sentinel expert."""
@@ -420,8 +448,7 @@ class ErgoMoE:
             seq_len_per_chip=seq_local,
         )
         ttnn.deallocate(expert_out)
-        routed = self.reduce(combined, weights=weights, indices=indices, expert_dispatch_table=self.dispatch_table)
-        routed = ttnn.reshape(routed, (1, 1, seq_local, routed.shape[-1]))
+        routed = self._reduce_scatter(combined, weights, indices, seq_local)
         shared_normed = tp_rms_norm(
             shared,
             self.shared_norm,

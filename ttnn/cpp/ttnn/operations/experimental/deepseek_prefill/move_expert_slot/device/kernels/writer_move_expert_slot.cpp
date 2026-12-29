@@ -80,8 +80,10 @@ void kernel_main() {
                     next_header = 0;
                 }
                 auto* header = headers[next_header++];
+                // The peer's router writes on its own NoC.
                 header->to_noc_unicast_write(
-                    tt::tt_fabric::NocUnicastCommandHeader{get_noc_addr_from_bank_id<true>(bank, dst_addr + offset)},
+                    tt::tt_fabric::NocUnicastCommandHeader{
+                        get_noc_addr_from_bank_id<true>(bank, dst_addr + offset, edm_to_local_chip_noc)},
                     size);
                 connection.wait_for_empty_write_slot();
                 connection.send_payload_without_header_non_blocking_from_address(l1 + (offset - batch), size);

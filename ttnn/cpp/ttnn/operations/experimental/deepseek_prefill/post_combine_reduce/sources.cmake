@@ -6,6 +6,8 @@ set(TTNN_OP_EXPERIMENTAL_DEEPSEEK_PREFILL_POST_COMBINE_REDUCE_API_HEADERS post_c
 set(TTNN_OP_EXPERIMENTAL_DEEPSEEK_PREFILL_POST_COMBINE_REDUCE_SRCS
     device/post_combine_reduce_device_operation.cpp
     device/post_combine_reduce_program_factory.cpp
+    device/post_combine_reduce_scatter_device_operation.cpp
+    device/post_combine_reduce_scatter_program_factory.cpp
     post_combine_reduce.cpp
 )
 

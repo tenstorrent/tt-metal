@@ -210,12 +210,11 @@ void kernel_main() {
     if constexpr (collects_arrivals) {
         // Wait for every hop of this halo, not just one: with a multi-hop halo the SDPA must not
         // start its K loop until the whole compact buffer has landed.
-        noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(incoming_ready_sem), arrivals_expected);
+        // Exact: next arrivals need our next credit.
+        auto* arrivals = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(incoming_ready_sem);
+        noc_semaphore_wait(arrivals, arrivals_expected);
+        noc_semaphore_set(arrivals, 0);
         constexpr uint32_t predecessor_ring_id = my_ring_id == 0 ? ring_size - 1 : my_ring_id - 1;
         op_signaler.synchronize_workers_and_signal_op(predecessor_ring_id);
-        // Consume exactly the arrivals gated on. The wrapping atomic decrement preserves a
-        // concurrent remote increment for the next exchange; a read-modify-write could lose it.
-        noc_semaphore_inc(get_noc_addr(incoming_ready_sem), static_cast<uint32_t>(0u - arrivals_expected));
-        noc_async_atomic_barrier();
     }
 }

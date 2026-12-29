@@ -111,7 +111,7 @@ def test_window_document_1m(mesh_device, device_params):
 @pytest.mark.parametrize("device_params", [DEVICE_PARAMS], indirect=True)
 @pytest.mark.parametrize(
     "expert_swaps, expert_replicas",
-    [(False, False), (True, False), (True, True)],
+    [(False, 0), (True, 0), (True, 1)],
     ids=["swaps-off", "swaps-on", "replicas-on"],
 )
 @pytest.mark.timeout(3600)
