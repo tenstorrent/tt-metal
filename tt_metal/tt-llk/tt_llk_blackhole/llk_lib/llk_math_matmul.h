@@ -151,12 +151,92 @@ inline __attribute__((always_inline)) void matmul_full_tile_mvmuls()
 }
 
 /**
- * @brief Address mod of the row MOP's last MVMUL of a row. @ref matmul_full_tile_mvmuls uses 0 to 4 and the row MOP 6. Above
- * LoFi 5 ends a fidelity phase, so 7 is borrowed for the duration of a call.
+ * @brief Whether full tiles take the order of @ref matmul_full_tile_mvmuls_4_mods: only for the row MOP above LoFi, which
+ * needs ADDR_MOD_3 for itself (@ref MATMUL_ROW_MOP_END_OF_ROW_MOD).
+ */
+template <MathFidelity math_fidelity, bool ROW_MOP>
+inline constexpr bool MATMUL_FULL_TILE_4_MODS = ROW_MOP && is_high_fidelity(math_fidelity);
+
+/** @brief DEST row of the last MVMUL of each half in @ref matmul_full_tile_mvmuls_4_mods (B0A1 and B1A3). */
+inline constexpr std::uint16_t MATMUL_FULL_TILE_4_MODS_LAST_DEST_ROW = 16;
+
+/** @brief Address mods 0, 1, 2 and 4 of @ref matmul_full_tile_mvmuls_4_mods; DEST does not step. */
+inline void matmul_configure_full_tile_addrmod_4_mods(const bool transpose)
+{
+    constexpr hal_lib::addr_mod::Math next_srcb_rows {.srcb = {.incr = 8}};
+    hal_lib::addr_mod::set<hal::AddressModifier::AddrMod0, next_srcb_rows>();
+    if (transpose)
+    {
+        constexpr hal_lib::addr_mod::Math other_srca_column_face {.srca = {.incr = 32}};
+        constexpr hal_lib::addr_mod::Math other_srcb_face_previous_rows {.srcb = {.incr = 24}};
+        constexpr hal_lib::addr_mod::Math next_srca_face_row_next_srcb_face {.srca = {.incr = 48}, .srcb = {.incr = 16}};
+        hal_lib::addr_mod::set<hal::AddressModifier::AddrMod1, other_srca_column_face>();
+        hal_lib::addr_mod::set<hal::AddressModifier::AddrMod2, other_srcb_face_previous_rows>();
+        hal_lib::addr_mod::set<hal::AddressModifier::AddrMod4, next_srca_face_row_next_srcb_face>();
+    }
+    else
+    {
+        constexpr hal_lib::addr_mod::Math other_srcb_face_cr {.srcb = {.incr = 32, .cr = 1}};
+        constexpr hal_lib::addr_mod::Math next_srca_face_next_srcb_rows_cr {.srca = {.incr = 16}, .srcb = {.incr = 8, .cr = 1}};
+        constexpr hal_lib::addr_mod::Math previous_srcb_rows {.srcb = {.incr = 56}};
+        hal_lib::addr_mod::set<hal::AddressModifier::AddrMod1, other_srcb_face_cr>();
+        hal_lib::addr_mod::set<hal::AddressModifier::AddrMod2, next_srca_face_next_srcb_rows_cr>();
+        hal_lib::addr_mod::set<hal::AddressModifier::AddrMod4, previous_srcb_rows>();
+    }
+}
+
+/** @brief 7 of the 8 MVMULs of one half of the inner dimension; the caller issues the 8th, at DEST row 16. */
+inline __attribute__((always_inline)) void matmul_full_tile_half_mvmuls_4_mods(const bool transpose)
+{
+    constexpr auto keep = hal::fpu::SourceRelease::None;
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0, keep, 0 /*DestRow*/>(); // B0A0 or B1A2 // srcb+=8
+    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1, keep, 8 /*DestRow*/>(); // B0A0 or B1A2 // srcb to the other row face; transposed: srca to the other
+                                                                                  // column face
+    if (transpose)
+    {
+        hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod2, keep, 24 /*DestRow*/>(); // B0A1 or B1A3 // srcb to the other row face, -8
+        hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1, keep, 48 /*DestRow*/>(); // B2A1 or B3A3 // srca back
+        hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0, keep, 32 /*DestRow*/>(); // B2A0 or B3A2 // srcb+=8
+        hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1, keep, 40 /*DestRow*/>(); // B2A0 or B3A2 // srca to the other column face
+        hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod2, keep, 56 /*DestRow*/>(); // B2A1 or B3A3 // srcb to the other row face, -8
+    }
+    else
+    {
+        hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0, keep, 32 /*DestRow*/>(); // B2A0 or B3A2 // srcb+=8
+        hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod2, keep, 40 /*DestRow*/>(); // B2A0 or B3A2 // srca to the other column face
+        hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod4, keep, 56 /*DestRow*/>(); // B2A1 or B3A3 // srcb-=8
+        hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1, keep, 48 /*DestRow*/>(); // B2A1 or B3A3 // srcb to the other row face, +8
+        hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod4, keep, 24 /*DestRow*/>(); // B0A1 or B1A3 // srcb-=8
+    }
+}
+
+/**
+ * @brief @ref matmul_full_tile_mvmuls in an order that leaves ADDR_MOD_3 free, for a little more power.
+ *
+ * SrcA moves 4 times a tile and SrcB changes its row face 4 times, the dearest move. The order depends on transpose.
+ */
+inline __attribute__((always_inline)) void matmul_full_tile_mvmuls_4_mods(const bool transpose)
+{
+    constexpr auto keep = hal::fpu::SourceRelease::None;
+    matmul_full_tile_half_mvmuls_4_mods(transpose);
+    if (transpose)
+    {
+        hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod4, keep, MATMUL_FULL_TILE_4_MODS_LAST_DEST_ROW>(); // B0A1 // srca to A2, srcb to B1
+    }
+    else
+    {
+        hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod2, keep, MATMUL_FULL_TILE_4_MODS_LAST_DEST_ROW>(); // B0A1 // srca to A2, srcb to B1
+    }
+    matmul_full_tile_half_mvmuls_4_mods(transpose);
+}
+
+/**
+ * @brief Address mod of the row MOP's last MVMUL of a row. LoFi has 5 free. Above LoFi 5 ends a fidelity phase, so it is 3,
+ * which @ref matmul_full_tile_mvmuls_4_mods leaves free. Init sets it once; a call does not have to set and restore it.
  */
 template <MathFidelity math_fidelity>
 inline constexpr hal::AddressModifier MATMUL_ROW_MOP_END_OF_ROW_MOD =
-    is_high_fidelity(math_fidelity) ? hal::AddressModifier::AddrMod7 : hal::AddressModifier::AddrMod5;
+    is_high_fidelity(math_fidelity) ? hal::AddressModifier::AddrMod3 : hal::AddressModifier::AddrMod5;
 
 /**
  * @brief Program @ref MATMUL_ROW_MOP_END_OF_ROW_MOD: reset srca/srcb/fidelity and return DEST (counter and CR) to the block
@@ -188,8 +268,7 @@ inline __attribute__((always_inline)) void matmul_last_mvmul(const bool full_til
  * @brief Program the matmul address-mod slots for the given tile shapes, transpose, and fidelity.
  *
  * Sets up the SrcA/SrcB/dest increments and the fidelity-phase reset mod (ADDR_MOD_5). ADDR_MOD_6, which the
- * row MOP and the throttled MOP both use, and ADDR_MOD_7, which the row MOP uses above LoFi, are programmed by
- * @ref _llk_math_matmul_ for the duration of each call.
+ * row MOP and the throttled MOP both use, is programmed by @ref _llk_math_matmul_ for the duration of each call.
  * The increment pattern branches on the in0/in1 face geometry (16x32, 32x16, full 32x32) and transpose.
  *
  * @tparam math_fidelity: Math fidelity for controlling precision, values = <LoFi/HiFi2/HiFi3/HiFi4>
@@ -230,6 +309,7 @@ inline void matmul_configure_addrmod(
             constexpr hal_lib::addr_mod::Math rewind_src_dest_cr_next_fidelity {
                 .srca = {.clr = 1, .cr = 1}, .srcb = {.clr = 1, .cr = 1}, .dest = {.cr = 1}, .fidelity = {.incr = fidelity_increment}};
             hal_lib::addr_mod::set<hal::AddressModifier::AddrMod5, rewind_src_dest_cr_next_fidelity>();
+            matmul_row_mop_set_end_of_row_addrmod<math_fidelity>();
         }
         else
         {
@@ -244,10 +324,20 @@ inline void matmul_configure_addrmod(
         hal_lib::addr_mod::set<hal::AddressModifier::AddrMod5, rewind_all_next_fidelity>();
     }
 
-    if (THROTTLE_LEVEL == 0 && matmul_full_tiles(in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face))
+    if constexpr (THROTTLE_LEVEL == 0)
     {
-        matmul_configure_full_tile_addrmod(transpose);
-        return;
+        if (matmul_full_tiles(in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face))
+        {
+            if constexpr (MATMUL_FULL_TILE_4_MODS<math_fidelity, ROW_MOP>)
+            {
+                matmul_configure_full_tile_addrmod_4_mods(transpose);
+            }
+            else
+            {
+                matmul_configure_full_tile_addrmod(transpose);
+            }
+            return;
+        }
     }
 
     // MVMUL does D = B*A
@@ -413,6 +503,8 @@ inline void matmul_configure_addrmod(
  * @param in1_tile_r_dim: Row dimension of an in1 tile.
  * @param in1_tile_c_dim: Column dimension of an in1 tile.
  * @param partial_face: True when the tile has fewer than the full set of faces.
+ * @param transpose: True to transpose in1 faces, as given to @ref matmul_configure_addrmod; it selects the MVMUL order of the
+ *        row MOP above LoFi.
  */
 template <MathFidelity math_fidelity, bool ROW_MOP>
 inline void matmul_configure_mop(
@@ -422,7 +514,8 @@ inline void matmul_configure_mop(
     const std::uint32_t in0_tile_c_dim = TILE_C_DIM,
     const std::uint32_t in1_tile_r_dim = TILE_R_DIM,
     const std::uint32_t in1_tile_c_dim = TILE_C_DIM,
-    const bool partial_face            = false)
+    const bool partial_face            = false,
+    const bool transpose               = false)
 {
     // in0 - loaded to SrcB
     // in1 - loaded to SrcA
@@ -448,11 +541,18 @@ inline void matmul_configure_mop(
     hal::replay::record(
         replay_range,
         // Lambda function to load reply buffer
-        [high_fidelity, reuse_a, partial_face, is_in1_32x16, is_in0_16x32, is_in0_32x16, t_dim, full_tiles]
+        [high_fidelity, reuse_a, partial_face, is_in1_32x16, is_in0_16x32, is_in0_32x16, t_dim, full_tiles, transpose]
         {
             if (full_tiles)
             {
-                matmul_full_tile_mvmuls();
+                if constexpr (MATMUL_FULL_TILE_4_MODS<math_fidelity, ROW_MOP>)
+                {
+                    matmul_full_tile_mvmuls_4_mods(transpose);
+                }
+                else
+                {
+                    matmul_full_tile_mvmuls();
+                }
             }
             else if (is_in1_32x16)
             {
@@ -532,15 +632,15 @@ inline void matmul_configure_mop(
 
     if constexpr (ROW_MOP)
     {
-        constexpr std::uint16_t last_row = MATMUL_FULL_TILE_LAST_DEST_ROW; // (full tiles only)
-        // Outer loop: the tiles of the reuse row. Inner loop: their fidelity phases, each ending in B1A2
+        constexpr std::uint16_t last_row = high_fidelity ? MATMUL_FULL_TILE_4_MODS_LAST_DEST_ROW : MATMUL_FULL_TILE_LAST_DEST_ROW; // (full tiles only)
+        // Outer loop: the tiles of the reuse row. Inner loop: their fidelity phases, each ending in the tile's last MVMUL
         // (reset srca/srcb, dest to the tile base, increment phase: addr_mod_5).
         const std::uint32_t row_tiles = reuse_a ? ct_dim : rt_dim;
-        // B1A2 of a tile's last phase: clear the per-tile source, reset srca/srcb/fidelity, dest to the next tile (addr_mod_6).
+        // Last MVMUL of a tile's last phase: clear the per-tile source, reset srca/srcb/fidelity, dest to the next tile (addr_mod_6).
         // Stored for a single-tile row too; the MOP never issues it there.
         const std::uint32_t last_phase_op = reuse_a ? hal_lib::matmul_mvmul_op<hal::AddressModifier::AddrMod6, hal::fpu::SourceRelease::SrcA, last_row>
                                                     : hal_lib::matmul_mvmul_op<hal::AddressModifier::AddrMod6, hal::fpu::SourceRelease::SrcB, last_row>;
-        // B1A2 of the row's last tile: also release the reused source and reset all counters to the block base
+        // Last MVMUL of the row's last tile: also release the reused source and reset all counters to the block base
         // (MATMUL_ROW_MOP_END_OF_ROW_MOD), replacing the per-tile path's end-of-row SETRWC.
         hal::mop::program(
             hal::mop::loop(
@@ -879,7 +979,7 @@ inline void _llk_math_matmul_init_(
     }
     else
     {
-        matmul_configure_mop<math_fidelity, row_mop>(ct_dim, rt_dim, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
+        matmul_configure_mop<math_fidelity, row_mop>(ct_dim, rt_dim, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face, transpose);
         math::matmul_mop_throttle_level = 0;
     }
     hal_lib::reset_counters_abd_f();
@@ -921,7 +1021,7 @@ inline void _llk_math_matmul_uninit_()
  * @note Call @ref _llk_math_matmul_init_ with matching template args before this
  *       function, and @ref _llk_math_matmul_uninit_ after it to restore modified state. With the row MOP,
  *       ct_dim and rt_dim must also match the init.
- * @note With the row MOP or the throttled MOP, programs ADDR_MOD_6 (the row MOP above LoFi also ADDR_MOD_7) at entry and
+ * @note With the row MOP or the throttled MOP, programs ADDR_MOD_6 at entry and
  *       restores its invariant before returning, so SFPU ops can follow in the same kernel.
  * @note On the unpack thread, @ref _llk_unpack_AB_matmul_ must feed the operand tiles into SrcA/SrcB.
  */
@@ -963,10 +1063,6 @@ inline void _llk_math_matmul_(std::uint32_t dst_index, const std::uint32_t ct_di
             ct_dim == llk_assert_matmul_row_mop_ct_dim && rt_dim == llk_assert_matmul_row_mop_rt_dim,
             "matmul row MOP: ct_dim / rt_dim must match the init's, which set the MOP's tile count");
         matmul_row_mop_set_next_tile_addrmod(ct_dim, rt_dim);
-        if constexpr (is_high_fidelity(math_fidelity))
-        {
-            matmul_row_mop_set_end_of_row_addrmod<math_fidelity>();
-        }
         // One MOP run per reuse row: it steps DEST from tile to tile, clears both sources and leaves every counter
         // reset at the block base, so consecutive runs need only the row's DEST offset
         if (t_dim == 1)
@@ -989,12 +1085,8 @@ inline void _llk_math_matmul_(std::uint32_t dst_index, const std::uint32_t ct_di
                 }
             }
         }
-        // Restore the invariants of ADDR_MOD_6 (dest += 2) and ADDR_MOD_7 (no step) for the next op.
+        // Restore the ADDR_MOD_6 invariant (dest += 2) for the next op.
         hal_lib::addr_mod::restore_addr_mod6();
-        if constexpr (is_high_fidelity(math_fidelity))
-        {
-            hal_lib::addr_mod::restore_addr_mod7();
-        }
         return;
     }
 
