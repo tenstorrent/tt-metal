@@ -1319,6 +1319,9 @@ ALWI void unary_min_tile_init() { MATH(SFPU_UNARY_INIT_FN(unary_min, sfpu::unary
  * Reads the sticky special-value flags without clearing them. Returns the raw snapshot on MATH
  * and zero on other threads. Pass the same snapshot to each field extractor.
  *
+ * The Quasar ISA classifies reads of STICKY_BITS as non-contractual. Use the snapshot for
+ * diagnostics only; do not rely on it for program correctness.
+ *
  * NOTE: MATH reads the flags but is not necessarily the thread that issued the work.
  * Wait for each relevant producer to finish before sampling. On Quasar this includes PACK for
  * packer flags and the isolated SFPU thread when used. On Wormhole and Blackhole, PACK can
