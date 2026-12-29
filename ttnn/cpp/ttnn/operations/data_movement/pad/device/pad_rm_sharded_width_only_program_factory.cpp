@@ -107,13 +107,14 @@ ttnn::device_operation::ProgramArtifacts PadRmShardedWidthOnlyProgramFactory::cr
         uint16_t bfloat_pad_value_bits = std::bit_cast<uint16_t>(bfloat16(pad_value));
         padding_value_as_u32 = static_cast<uint32_t>(bfloat_pad_value_bits);
     } else if (input_tensor.dtype() == tt::tt_metal::DataType::FLOAT32) {
-        padding_value_as_u32 = *reinterpret_cast<const uint32_t*>(&pad_value);
+        padding_value_as_u32 = std::bit_cast<uint32_t>(pad_value);
     } else if (input_tensor.dtype() == tt::tt_metal::DataType::UINT16) {
         padding_value_as_u32 = pack_two_uint16_into_uint32({0, float_to_uint16(pad_value)});
     } else if (
         input_tensor.dtype() == tt::tt_metal::DataType::INT32 ||
         input_tensor.dtype() == tt::tt_metal::DataType::UINT32) {
-        padding_value_as_u32 = static_cast<uint32_t>(pad_value);  // for INT32 and UINT32
+        padding_value_as_u32 =
+            ttnn::operations::data_movement::pack_scalar_into_uint32(input_tensor.dtype(), pad_value);
     } else {
         TT_THROW("ttnn.pad: unsupported data type for pad_rm_sharded_stickwise");
     }
