@@ -278,6 +278,39 @@ inline void _llk_pack_reduce_mask_clear_()
 }
 
 /**
+ * @brief No-op pack: one PACR_STRIDE on Packer 0 with every row masked and stores off, so nothing is written to L1.
+ *
+ * It is a real packer TDMA op: callers use it to order a tile push after its wait on a buffer that is not packed
+ * (TEN-4746). The Dest valid bits are preserved for a later real pack, and the strided-pack config is restored to
+ * pass-through afterwards so a following pack-untilize (also PACR_STRIDE) is unaffected.
+ *
+ * @note Zeroes Packer 0's source and destination tile / face / row counters, as the pack inits do.
+ * @note Suppressing the store does not suppress the descriptor fetch: Packer 0's buffer descriptor entry must be
+ * programmed, so a pack init must have run on this thread.
+ */
+inline void _llk_pack_nop_()
+{
+    // No-write + mask every row so the PACR_STRIDE below stores nothing to L1.
+    cfg_rmw(THCON_PACKER0_REG3_PACK_STRIDE_NO_WRITE_RMW, 1);
+    cfg_rmw(THCON_PACKER0_REG3_PACK_STRIDE_ROW_MASK_RMW, 0xF);
+
+    // PACR_STRIDE reads Dest at the source tile counter, which an earlier pack can leave anywhere (PACR_UNTILIZE
+    // advances it and resets only the face counter, #66474). Zero the counters so the read stays in Dest. This
+    // leaves them as the pack inits do, so the next pack sees init state.
+    TTI_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_FACE_ROW_SEL, p_pacr::PACK0, 0);
+    TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_FACE_ROW_SEL, p_pacr::PACK0, 0);
+
+    // Absolute src/dst index 0, no increment, Packer0, ClrDatValid=0 (must not clear DEST valids). Arg 6 names a
+    // bd_table entry. NO_WRITE suppresses the store but NOT the descriptor fetch: the entry is still read and its
+    // tile size validated, so it must be programmed. Use this thread's own pack-partition entry.
+    TT_PACR_STRIDE(0, 0, 0, 0, 0, ckernel::trisc::BFD_ID_PACK0, 0 /*Packer0*/, 0 /*ClrDatValid*/);
+
+    // Restore pass-through so a later real pack-untilize (PACR_STRIDE) is unaffected.
+    cfg_rmw(THCON_PACKER0_REG3_PACK_STRIDE_NO_WRITE_RMW, 0);
+    cfg_rmw(THCON_PACKER0_REG3_PACK_STRIDE_ROW_MASK_RMW, 0);
+}
+
+/**
  * All the following functions are added to enable Math <-> Pack synchronization
  * on destination register due to dest dvalid issue:
  * The following functions should be removed once the above issue is resolved
