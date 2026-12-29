@@ -23,6 +23,8 @@ pytestmark = pytest.mark.skipif(is_ttsim(), reason="32k-token contexts are too s
 HEAD_DIM = 192
 SCALE = HEAD_DIM**-0.5  # truncates to bf16 0.0717773 (-0.54 %)
 SCALE_BF16_EXACT = 0.072265625  # 0x3D940000: no truncation error
+# The two modes run different SFPU exp bodies, each with its own scale multiply.
+EXP_APPROX_MODES = pytest.mark.parametrize("exp_approx_mode", [True, False])
 
 
 def _ramp_v(b, nkv, s, d, gen):
@@ -51,7 +53,8 @@ def _fp32_acc_config():
     )
 
 
-def test_sdpa_decode_correction_scale(device):
+@EXP_APPROX_MODES
+def test_sdpa_decode_correction_scale(device, exp_approx_mode):
     """Decode, strong key at position 0: the cores without it must not be over-weighted."""
     b, nh, nkv, s = 4, 16, 2, 32768
     gen = torch.Generator().manual_seed(0)
@@ -70,7 +73,7 @@ def test_sdpa_decode_correction_scale(device):
         compute_with_storage_grid_size=device.compute_with_storage_grid_size(),
         q_chunk_size=0,
         k_chunk_size=0,
-        exp_approx_mode=True,
+        exp_approx_mode=exp_approx_mode,
     )
     drift = {}
     for scale in (SCALE, SCALE_BF16_EXACT):
@@ -91,7 +94,8 @@ def test_sdpa_decode_correction_scale(device):
     assert abs(gap) < 3.0, f"drift {drift[SCALE]:+.2f} vs {drift[SCALE_BF16_EXACT]:+.2f} tokens (bf16-exact scale)"
 
 
-def test_sdpa_prefill_correction_scale(device):
+@EXP_APPROX_MODES
+def test_sdpa_prefill_correction_scale(device, exp_approx_mode):
     """Causal prefill with local (RoPE-like) attention: earlier chunks must not be over-weighted."""
     nh, s, peak = 2, 32768, 12.0
     gen = torch.Generator().manual_seed(0)
@@ -111,7 +115,7 @@ def test_sdpa_prefill_correction_scale(device):
         compute_with_storage_grid_size=device.compute_with_storage_grid_size(),
         q_chunk_size=128,
         k_chunk_size=256,
-        exp_approx_mode=True,
+        exp_approx_mode=exp_approx_mode,
     )
     rows = sorted(set(torch.linspace(s // 8, s - 1, 256).long().tolist()))
     drift = {}

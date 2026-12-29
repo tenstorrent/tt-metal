@@ -189,8 +189,10 @@ sfpi_inline sfpi::vFloat sdpa_exp_accurate_scaled(sfpi::vFloat val, std::uint32_
     }
 }
 
+// A nonzero scale_fp32 replaces scale_bf16, which must then be its upper half; 0 keeps the bf16 scale.
 template <bool SDPA_EXP_APPROX_MODE, std::uint16_t scale_bf16, bool is_fp32_dest_acc_en, std::uint32_t scale_fp32 = 0>
 inline void calculate_exponential_first_column() {
+    static_assert(scale_fp32 == 0 || (scale_fp32 >> 16) == scale_bf16, "scale_bf16 and scale_fp32 differ");
     constexpr int ITERATIONS_HALF_FACE = 4;
     if constexpr (SDPA_EXP_APPROX_MODE) {
         for (int d = 0; d < ITERATIONS_HALF_FACE; d++) {
@@ -211,6 +213,7 @@ inline void calculate_exponential_first_column() {
     }
 }
 
+// A nonzero scale_fp32 is used instead of the runtime scale_bf16; 0 keeps the bf16 scale.
 template <bool is_fp32_dest_acc_en, bool reuse_cur_max_tile = false, std::uint32_t scale_fp32 = 0>
 inline void calculate_fused_max_sub_exp_add_tile(int scale_bf16) {
     constexpr int ITERATIONS_HALF_FACE = 4;

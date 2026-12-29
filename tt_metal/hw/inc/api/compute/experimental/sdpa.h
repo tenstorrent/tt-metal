@@ -256,10 +256,10 @@ inline void non_approx_exp_mul_prev(std::uint32_t curr_sum_index, std::uint32_t 
     sfpi::vFloat sub_bottom_4 = (prev_max_bottom_4 - curr_max_bottom_4) * scale;
     sfpi::vFloat exp_top_4 =
         sfpu::_ckernel_sfpu_exp_accurate_upper_unclamped_<false /*SCALE_EN*/, DST_ACCUM_MODE /*is_fp32_dest_acc_en*/>(
-            sub_top_4, 0);
+            sub_top_4, 0 /*exp_base_scale_factor*/);
     sfpi::vFloat exp_bottom_4 =
         sfpu::_ckernel_sfpu_exp_accurate_upper_unclamped_<false /*SCALE_EN*/, DST_ACCUM_MODE /*is_fp32_dest_acc_en*/>(
-            sub_bottom_4, 0);
+            sub_bottom_4, 0 /*exp_base_scale_factor*/);
     // Subtract 1. This is because the bcast mul accumulates to dest
     // Without -1: bcast = prev * exp + prev
     // With -1: bcast = prev * (exp - 1) + prev = prev * exp
