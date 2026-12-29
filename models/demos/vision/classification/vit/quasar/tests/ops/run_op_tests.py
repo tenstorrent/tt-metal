@@ -10,8 +10,8 @@ pytest runs in a child process: ttsim aborts the process on a feature it lacks. 
 child fails with the last error line it printed, and a new child goes on with the cases after it.
 ttsim also waits forever for a hung kernel: a case that runs OP_TESTS_CASE_TIMEOUT seconds (default 600
 on ttsim, off elsewhere, where the operation timeout ends a hang) is killed the same way and fails as a hang.
-On ttsim each case gets a process of its own (OP_TESTS_ONE_PER_PROCESS, default 1 on ttsim, 0 elsewhere):
-there the first program after a device is closed and opened again in the same process hangs.
+On ttsim each case gets a process of its own (OP_TESTS_ONE_PER_PROCESS, default 1 on ttsim, 0 elsewhere),
+so its result does not depend on the cases before it.
 
 usage: python run_op_tests.py [pytest args, e.g. -k softmax]
 """
@@ -41,8 +41,7 @@ FALLBACK_MODULE = "models.demos.vision.classification.vit.quasar.tt.tt_host_fall
 _PORT = os.path.dirname(os.path.dirname(HERE))
 # A simulator has no operation timeout: it waits for a hung kernel forever.
 _CASE_TIMEOUT = float(os.environ.get("OP_TESTS_CASE_TIMEOUT", "600" if os.environ.get("TT_METAL_SIMULATOR") else "0"))
-# ttsim hangs on the first program after the device is closed and opened again in one process, which the
-# function-scoped device fixture does between cases.
+# A case in a process of its own does not depend on the cases before it.
 _ONE_PER_PROCESS = (
     os.environ.get("OP_TESTS_ONE_PER_PROCESS", "1" if os.environ.get("TT_METAL_SIMULATOR") else "0") == "1"
 )

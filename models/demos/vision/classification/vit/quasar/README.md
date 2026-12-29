@@ -88,8 +88,8 @@ grep -A100 "ops that ran on the host" vit_qsr.log
 ```
 
 The other tests of the file run one part of the model each (patch embeddings, embeddings, attention,
-MLP, one layer, the encoder): a shorter run to start with. Run one test per pytest process: each test
-opens the device again, and on ttsim the first program after a reopen in the same process hangs.
+MLP, one layer, the encoder): a shorter run to start with. Run one test per pytest process: ttsim
+aborts the whole process on a feature it lacks, and the tests after it would not run.
 
 `TT_METAL_DISABLE_SFPLOADMACRO` keeps kernels off SFPLOADMACRO, which ttsim does not implement.
 `TT_METAL_QUASAR_NOC_API_VERSION=2` (the default) is set in case the environment sets 1: under v1
@@ -104,7 +104,7 @@ falling back, a hang or a crash, names an op to add to `VIT_HOST_OPS` for the ne
 in the list of Quasar gaps too:
 
 ```sh
-# An op that hangs (the softmax on ttsim main from f9259339, tests/ops/triage.json): every call of it on the host.
+# Every call of one op on the host, e.g. the softmax.
 VIT_HOST_OPS=softmax pytest -sv "models/demos/vision/classification/vit/quasar/tests/pcc/test_ttnn_optimized_sharded_vit_quasar.py::test_vit"
 ```
 
@@ -125,6 +125,5 @@ at `[0, 0]` on Blackhole: two cores are `3,2` on Quasar and `1,0` on Blackhole.
 
 `tests/ops/` holds a test per op, generated from a recorded model run (`test_vit`, 2 cores): each
 distinct call alone, the Quasar op against the host op. On Blackhole 30 of the 31 cases pass and the
-softmax is an xfail, its known Blackhole error. On ttsim (3,2) 30 pass and the softmax hangs: a tt-metal
-bug, `tests/ops/triage.json` gives the cause. How to run
+softmax is an xfail, its known Blackhole error. On ttsim (3,2) all 31 pass. How to run
 and regenerate them, and their last results: [tests/ops/README.md](tests/ops/README.md).

@@ -94,9 +94,8 @@ file's docstring states it. The script replaces every generated `test_<op>.py` a
 `run_op_tests.py` takes pytest's arguments. It runs pytest in a child process: ttsim aborts the
 process on a feature it lacks, and the case that did it fails with ttsim's error line while a new
 child goes on with the next cases. ttsim also waits forever for a hung kernel (a simulator has no operation timeout): a case that
-runs `OP_TESTS_CASE_TIMEOUT` seconds (default 600 on ttsim, off on silicon) is killed and fails as a hang. On ttsim each case runs in a process of its own (`OP_TESTS_ONE_PER_PROCESS`, default 1 there): the
-first program after the device is closed and opened again in one process hangs on ttsim, and the device
-fixture does that between cases. A run too long for one sitting splits with `-k`
+runs `OP_TESTS_CASE_TIMEOUT` seconds (default 600 on ttsim, off on silicon) is killed and fails as a hang. On ttsim each case runs in a process of its own (`OP_TESTS_ONE_PER_PROCESS`, default 1 there), so
+its result does not depend on the cases before it. A run too long for one sitting splits with `-k`
 (`-k 'test_linear or test_matmul'`, then the rest).
 
 ## Status
