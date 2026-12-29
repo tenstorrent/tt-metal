@@ -104,21 +104,15 @@ template <
 inline void calculate_sfpu_binary(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
     static constexpr float nan = std::numeric_limits<float>::quiet_NaN();
-    // XLOGY: the log body's two polynomial constants are bound here and held in LREGs across the
-    // loop; as literals inside the loop they would be re-materialised on every row.
-    // Declared for every op but loaded only for XLOGY: sfpi does not drop an unused SFPLOADI.
-    // Unassigned for every other op, so do not read them outside the XLOGY branch.
-    sfpi::vFloat log_c;
-    sfpi::vFloat log_d;
-    if constexpr (BINOP == BinaryOp::XLOGY) {
-        log_c = LogPoly::C;
-        log_d = LogPoly::D;
-    }
     // SFPU microcode
     for (int d = 0; d < ITERATIONS; d++) {
         // size of each tile in Dest is 64/SFP_DESTREG_STRIDE = 32 rows when using sfpi to load/store
         constexpr std::uint32_t dst_tile_size_sfpi = 32;
-        sfpi::vFloat in0 = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi];
+        // XLOGY re-reads in0 after the log body (see below), so its top load is dead; skip it.
+        sfpi::vFloat in0;
+        if constexpr (BINOP != BinaryOp::XLOGY) {
+            in0 = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi];
+        }
         sfpi::vFloat in1 = sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi];
         sfpi::vFloat result = 0.0f;
 
@@ -135,19 +129,13 @@ inline void calculate_sfpu_binary(
         } else if constexpr (BINOP == BinaryOp::POW) {
             result = calculate_sfpu_binary_power(in0, in1);
         } else if constexpr (BINOP == BinaryOp::XLOGY) {
-            // ln(in1) is computed on the register instead of through Dest (a store of in1, the
-            // in-place log body's load and store, and a reload: four accesses per row).
-            sfpi::vFloat log_in1 = _calculate_log_body_on_reg_(in1, log_c, log_d);
-            if constexpr (!is_fp32_dest_acc_en) {
-                // The Dest round trip used to narrow the log to the 16-bit Dest, whose SFPSTORE
-                // keeps the high half; clear the low half so the product is bit-identical. A
-                // shift pair rather than `& 0xFFFF0000U`, which would need a materialized mask.
-                constexpr std::uint32_t kBf16DroppedBits = 16;
-                log_in1 =
-                    sfpi::as<sfpi::vFloat>((sfpi::as<sfpi::vUInt>(log_in1) >> kBf16DroppedBits) << kBf16DroppedBits);
-            }
-            result = log_in1 * in0;
-            v_if((in1 < 0.0f) || (in1 == nan)) { result = nan; }
+            // Accurate ln(in1) (log(1)==0); in0/in1 re-read after to keep them off the lreg-heavy log body.
+            result = calculate_log_body<false /*FAST_APPROX*/, false /*HAS_BASE_SCALING*/, is_fp32_dest_acc_en>(
+                in1, 0 /*log_base_scale_factor*/);
+            result = result * sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi];
+            sfpi::vFloat in1_r = sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi];
+            // calculate_log_body already returns NaN for a NaN in1; this only adds ln(negative) = NaN.
+            v_if(in1_r < 0.0f) { result = nan; }
             v_endif;
         } else if constexpr (BINOP == BinaryOp::NEXTAFTER || BINOP == BinaryOp::NEXTAFTER_BF16) {
             // Step in0 one representable value toward in1. Consecutive floats of one sign are
@@ -311,13 +299,13 @@ inline void calculate_sfpu_binary_div(
     }
 }
 
-template <bool APPROXIMATION_MODE /*unused*/, BinaryOp BINOP>
+template <bool APPROXIMATION_MODE /*unused*/, BinaryOp BINOP, bool is_fp32_dest_acc_en>
 inline void sfpu_binary_init() {
     if constexpr (BINOP == BinaryOp::DIV || BINOP == BinaryOp::POW) {
         // Initialisation for use of sfpu_reciprocal_iter<2> in DIV or POW.
         sfpu_reciprocal_init<false>();
     } else if constexpr (BINOP == BinaryOp::XLOGY) {
-        _init_log_<APPROXIMATION_MODE>();
+        log_init<APPROXIMATION_MODE, false /*FAST_APPROX*/, is_fp32_dest_acc_en>();
     }
 }
 
