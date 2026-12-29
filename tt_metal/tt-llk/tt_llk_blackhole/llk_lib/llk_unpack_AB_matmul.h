@@ -118,20 +118,36 @@ inline __attribute__((always_inline)) void matmul_unpack_and_advance(const bool 
 }
 
 // CFGSHIFTMASK shrinks the streamed-operand address step from 5 Tensix ops (RDCFG+ADDDMAREG+STALLWAIT+WRCFG+NOP) to 2
-// (CFGSHIFTMASK+NOP). On DstSync::SyncHalf, for <=1-byte formats (Bfp8/4/2, Int8/UInt8, Fp8: low 2 bits >= 2) and
-// partial-face tiles, UNPACR finishes in <10 cycles so CFGSHIFTMASK yields a 24-32% unpack speedup, while 16b/32b
-// formats keep the GPR add hidden behind UNPACR and avoid L1/Dest contention with concurrent PACR writes. On
-// DstSync::SyncFull there is no concurrent Packer contention, so reuse_a enables <=2-byte formats (including
-// Float16/Float16_b) and !reuse_a enables <=1-byte formats.
-// src_format is the streamed operand's L1 format, passed by the caller. It only selects the faster sequence: both step the
-// address correctly for every format. Written without branches so a run-time format is checked in line with the init: a jump
-// to an out-of-line check costs ~30 cycles.
-template <DstSync Dst, bool ReuseA>
+// (CFGSHIFTMASK+NOP). It always shortens the unpack, but a shorter unpack is not always a shorter matmul: for some shapes
+// the thread hand-offs then line up worse and the whole block takes 1-2% longer. The choice therefore follows the measured
+// unpack-to-pack time. Both sequences step the address correctly for every format.
+// - SyncHalf: formats of at most 1 byte (Bfp8/4/2, Int8/UInt8, Fp8) and partial-face tiles.
+// - SyncFull streaming in0 (SrcB): same formats.
+// - SyncFull streaming in1 (SrcA): see matmul_stream_in1_syncfull_uses_cfgshiftmask.
+// src_format is the streamed operand's L1 format, passed by the caller. Its low two bits give the width: 0 is 32b, 1 is
+// 16b, 2 and 3 are <=1 byte. Written without branches so a run-time format is checked in line with the init: a jump to an
+// out-of-line check costs ~30 cycles.
 __attribute__((always_inline)) inline bool matmul_stream_uses_cfgshiftmask(const bool partial_face, const std::uint32_t src_format)
 {
-    // Low two format bits: 0 is 32b, 1 is 16b, 2 and 3 are <=1 byte.
-    constexpr std::uint32_t fast_formats = (Dst == DstSync::SyncFull && ReuseA) ? 0x3u : 0x2u;
-    return partial_face | ((src_format & fast_formats) != 0);
+    return partial_face | ((src_format & 0x2u) != 0);
+}
+
+// SyncFull, streaming in1 (SrcA) while in0 is reused. in0_rows is the in0 tile height: a short in0 shortens the math and
+// moves the point where the faster step stops paying off.
+__attribute__((always_inline)) inline bool matmul_stream_in1_syncfull_uses_cfgshiftmask(
+    const bool partial_face, const std::uint32_t src_format, const std::uint32_t in0_rows, const std::uint32_t ct_dim)
+{
+    // Widths where the GPR step is faster for <=1-byte formats and full-height in0.
+    constexpr std::uint32_t gpr_step_ct_dims = (1u << 2) | (1u << 4) | (1u << 8);
+
+    const bool is_1_byte   = (src_format & 0x2u) != 0;
+    const bool is_2_byte   = (src_format & 0x3u) == 1;
+    const bool full_in0    = in0_rows >= TILE_R_DIM;
+    const bool fast_full   = ((gpr_step_ct_dims >> (ct_dim & 31u)) & 1u) == 0;
+    const bool fast_short  = (in0_rows >= 8) | (ct_dim >= 8);
+    const bool fast_1_byte = (full_in0 & fast_full) | (!full_in0 & fast_short);
+    const bool fast_2_byte = in0_rows >= 16;
+    return partial_face | (is_1_byte & fast_1_byte) | (is_2_byte & fast_2_byte);
 }
 
 // True while the last matmul init streams in1 (SrcA) with CFGSHIFTMASK, so Scratch::val holds the SrcA step. Without
@@ -184,6 +200,7 @@ inline void _llk_unpack_AB_matmul_set_in1_column_stride_(const std::uint32_t til
  * @param unpB_partial_face: True when in0 (loaded to SrcB) is unpacked face by face.
  * @param in0_src_format: L1 data format of in0; selects the address-step sequence.
  * @param in1_src_format: L1 data format of in1; selects the address-step sequence.
+ * @param in0_rows: Height of an in0 tile in rows; selects the address-step sequence.
  */
 template <std::uint32_t kernel_broadcast_a = 0, std::uint32_t kernel_broadcast_b = 0, DstSync Dst = DstSync::SyncHalf>
 inline void _llk_unpack_AB_matmul_mop_config_impl_(
@@ -194,7 +211,8 @@ inline void _llk_unpack_AB_matmul_mop_config_impl_(
     const bool unpA_partial_face,
     const bool unpB_partial_face,
     const std::uint32_t in0_src_format,
-    const std::uint32_t in1_src_format)
+    const std::uint32_t in1_src_format,
+    const std::uint32_t in0_rows)
 {
     const bool reuse_a = ct_dim >= rt_dim;
     // Emit MOP programming inside each branch so replay_buf_run_len stays a compile-time constant when partial_face is
@@ -214,8 +232,15 @@ inline void _llk_unpack_AB_matmul_mop_config_impl_(
         static_assert(kernel_broadcast_b <= 1, "kernel_broadcast>1 on matmul input 1 is not supported with reuse enabled");
         // Stream in1 (SrcA): one step per configuration context, each advancing that context's base address.
         constexpr std::uint32_t min_ct_cfgshiftmask = (Dst == DstSync::SyncFull) ? 2 : 3;
-        const bool use_cfgshiftmask                 = (kernel_broadcast_b != 1) & (ct_dim >= min_ct_cfgshiftmask) &
-                                      hal_lib::matmul_stream_uses_cfgshiftmask<Dst, true>(unpA_partial_face, in1_src_format);
+        bool use_cfgshiftmask                       = (kernel_broadcast_b != 1) & (ct_dim >= min_ct_cfgshiftmask);
+        if constexpr (Dst == DstSync::SyncFull)
+        {
+            use_cfgshiftmask &= hal_lib::matmul_stream_in1_syncfull_uses_cfgshiftmask(unpA_partial_face, in1_src_format, in0_rows, ct_dim);
+        }
+        else
+        {
+            use_cfgshiftmask &= hal_lib::matmul_stream_uses_cfgshiftmask(unpA_partial_face, in1_src_format);
+        }
         hal_lib::matmul_scratch_holds_srca_step = use_cfgshiftmask;
         // Keep the GPR step in line: it serves every ct_dim below the minimum and the wider formats.
         if (__builtin_expect(!use_cfgshiftmask, 1))
@@ -292,8 +317,7 @@ inline void _llk_unpack_AB_matmul_mop_config_impl_(
         bool use_cfgshiftmask = false;
         if constexpr (Dst == DstSync::SyncFull)
         {
-            use_cfgshiftmask =
-                (kernel_broadcast_a != 1) && set_kt_dim && hal_lib::matmul_stream_uses_cfgshiftmask<Dst, false>(unpB_partial_face, in0_src_format);
+            use_cfgshiftmask = (kernel_broadcast_a != 1) && set_kt_dim && hal_lib::matmul_stream_uses_cfgshiftmask(unpB_partial_face, in0_src_format);
         }
         if (!use_cfgshiftmask)
         {
@@ -382,7 +406,8 @@ inline void _llk_unpack_AB_matmul_mop_config_(
         unpA_partial_face,
         unpB_partial_face,
         to_underlying(DataFormat::Float32),
-        to_underlying(DataFormat::Float32));
+        to_underlying(DataFormat::Float32),
+        in0_tensor_shape.total_row_dim());
 }
 
 /**
@@ -472,7 +497,7 @@ __attribute__((always_inline)) inline void _llk_unpack_AB_matmul_init_(
     }
 
     _llk_unpack_AB_matmul_mop_config_impl_<kernel_broadcast_a, kernel_broadcast_b, Dst>(
-        ct_dim, rt_dim, kt_dim, true /*set_kt_dim*/, unpA_partial_face, unpB_partial_face, in0_src_format, in1_src_format);
+        ct_dim, rt_dim, kt_dim, true /*set_kt_dim*/, unpA_partial_face, unpB_partial_face, in0_src_format, in1_src_format, in0_tensor_shape.total_row_dim());
 }
 
 /**
@@ -537,9 +562,10 @@ inline void _llk_unpack_AB_matmul_(
 
     // Direct 1x1 unpack under SyncFull: bypasses MOP launch and the t-loop completely with zero codegen impact on
     // SyncHalf (where DestSync.Half k==1 timing and inlining budgets are sensitive).
+    // Marked likely to keep it in line: out of line, HiFi2 1x1 blocks with k=4 take 1.2% longer.
     if constexpr (Dst == DstSync::SyncFull)
     {
-        if (__builtin_expect(ct_dim == 1 && rt_dim == 1, 0))
+        if (__builtin_expect(ct_dim == 1 && rt_dim == 1, 1))
         {
             std::uint32_t offset_address_a = tile_size_a * tile_index_a;
             std::uint32_t offset_address_b = tile_size_b * tile_index_b;
