@@ -582,3 +582,29 @@ def test_d2d_create_pair_keeps_meshes_and_env_alive_without_closing(expect_error
     del receiver
     gc.collect()
     assert env_ref() is None
+
+
+def test_system_mesh_descriptor_after_open_mesh_device():
+    """SystemMeshDescriptor(env) and create_system_mesh_table(env) work even when a mesh was opened first."""
+    from ttnn.distributed.distributed import create_system_mesh_table
+
+    env = ttnn.MetalEnv(mock_cluster_desc_path=MOCK_WORMHOLE_1_CHIP)
+    mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 1), env=env)
+    try:
+        desc = ttnn._ttnn.multi_device.SystemMeshDescriptor(env)
+        assert tuple(desc.shape()) == (1, 1)
+        assert create_system_mesh_table(env) is not None
+    finally:
+        ttnn.close_mesh_device(mesh)
+
+
+def test_create_system_mesh_table_deprecation_warning(monkeypatch):
+    """create_system_mesh_table() without env recommends its actual import path."""
+    from ttnn.distributed import distributed as dist_mod
+
+    env = ttnn.MetalEnv(mock_cluster_desc_path=MOCK_WORMHOLE_1_CHIP)
+    monkeypatch.setattr(
+        dist_mod, "_system_mesh_descriptor", lambda _env: ttnn._ttnn.multi_device.SystemMeshDescriptor(env)
+    )
+    with pytest.warns(FutureWarning, match=r"ttnn\.distributed\.distributed\.create_system_mesh_table\(env\)"):
+        dist_mod.create_system_mesh_table()

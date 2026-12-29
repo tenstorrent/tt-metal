@@ -505,6 +505,11 @@ void MetalEnvImpl::unregister_context(MetalContext* ctx) {
     active_contexts_.erase(ctx);
 }
 
+bool MetalEnvImpl::has_active_contexts() const {
+    std::lock_guard<std::mutex> lock(contexts_mutex_);
+    return !active_contexts_.empty();
+}
+
 bool MetalEnvImpl::has_active_devices() const {
     std::lock_guard<std::mutex> lock(contexts_mutex_);
     for (MetalContext* ctx : active_contexts_) {
@@ -1024,7 +1029,11 @@ float MetalDeviceProperties::sfpu_nan() const { return impl_->get_hal().get_nan(
 float MetalDeviceProperties::sfpu_inf() const { return impl_->get_hal().get_inf(); }
 
 distributed::SystemMesh& MetalEnv::get_system_mesh() {
-    impl_->ensure_context_registered(*this);
+    // If a mesh-owned context is already active on this env, reuse its control plane instead of registering an
+    // env-owned context (which would fail on silicon, where only one silicon context is permitted at a time).
+    if (!impl_->has_active_contexts()) {
+        impl_->ensure_context_registered(*this);
+    }
     return impl_->get_system_mesh();
 }
 

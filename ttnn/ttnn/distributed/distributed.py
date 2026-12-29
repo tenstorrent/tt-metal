@@ -579,7 +579,7 @@ def create_system_mesh_table(env: Optional[ttnn.MetalEnv] = None):
     .. deprecated:: 0.86
        A call without ``env``. Pass a ``ttnn.MetalEnv`` instead.
     """
-    _warn_if_no_env(env, "ttnn.create_system_mesh_table")
+    _warn_if_no_env(env, "ttnn.distributed.distributed.create_system_mesh_table")
     from loguru import logger
 
     try:
