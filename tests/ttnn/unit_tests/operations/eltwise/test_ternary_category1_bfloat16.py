@@ -414,7 +414,7 @@ def test_lerp(device, ttnn_op):
 
     lerp is a subtract, then a scale, then an add, and unlike mac it is not
     fused: the device rounds b - a and weight * (b - a) into bf16 before the
-    final add, while the golden carries the whole chain in fp32, so each
+    final add, while the golden is the fp64 value rounded once, so each
     intermediate brings its own overflow and flush behaviour. Everything
     outside the masks below holds to 1 ULP.
 
@@ -423,10 +423,10 @@ def test_lerp(device, ttnn_op):
 
       #  Stage                        Range that fires it               Positions
       1  b - a underflows             |b - a| < 2^-126                 24,064  0.143%
-      2  intermediate overflow        either intermediate > bf16 max   13,604  0.081%
-      3  catastrophic cancellation    |out| < max(|a|, |b|) * 2^-8     28,898  0.172%
+      2  intermediate overflow        either intermediate > bf16 max   23,390  0.139%
+      3  catastrophic cancellation    |out| < max(|a|, |b|) * 2^-8     29,066  0.173%
       4  bottom-binade rounding       |out| < 2^-119                      515  0.003%
-                                                                total  67,081  0.400%
+                                                                total  77,035  0.459%
 
     Only stage 1 excuses its whole range, and it still asserts the stronger
     property that the device returns a there. The others fire only where the
@@ -436,7 +436,7 @@ def test_lerp(device, ttnn_op):
     is 1.00 smallest normals). Stage 3 is the one range with no bound to give:
     the output there is built entirely out of the rounding of b - a, so it is
     far from the golden in both relative and absolute terms by construction.
-    The remaining 99.6% is checked at 1 ULP, and 1,068 positions use it.
+    The remaining 99.5% is checked at 1 ULP, and 1,460 positions use it.
 
     Blackhole evaluates 2 * (a / 2 + weight * (b / 2 - a / 2)) and replaces
     stage 1 with two stages, both asserting the device value over their whole
@@ -448,11 +448,14 @@ def test_lerp(device, ttnn_op):
                                       |weight * b| < 2^-125
       1b b - a underflows             |b - a| < 2^-125, outside 1a      27,648  0.165%
 
-    The later stages are unchanged; on Blackhole they excuse 10,314, 33,739
-    and 2,028 positions.
+    Blackhole has no stage 2, since none of its intermediates overflow; stages
+    3 and 4 excuse 33,907 and 2,028 positions.
     """
     input_a, input_b, input_weight = ternary_inputs(include_zero=True)
     golden, result = run_ternary(device, ttnn_op, input_a, input_b, input_weight)
+    # torch.lerp's own result depends on the host CPU (with ATEN_CPU_CAPABILITY=default it is -inf at positions
+    # where the exact value is finite), so the golden is the fp64 value rounded once.
+    golden = torch.lerp(*(t.to(torch.float64) for t in (input_a, input_b, input_weight))).to(golden.dtype)
 
     result = flush_subnormal_values_to_zero(result)
     golden = flush_subnormal_values_to_zero(golden)
@@ -482,15 +485,13 @@ def test_lerp(device, ttnn_op):
     stages = flush_stages + [
         # Either intermediate can exceed bf16 max while a + weight * (b - a) is
         # still finite, because the device rounds each step into bf16 and so
-        # overflows a binade earlier than the fp32 golden.
+        # overflows where the exact value doesn't.
         #   a = 2.1268e37, b = -2.1268e37, weight = 8
-        #   b - a = -4.2535e37, scaled = -3.4028e38, which is past bf16 max but
-        #   not past fp32 max -> device -inf, torch -3.1901e38.
-        # Which non-finite each side lands on is not stable. When b - a passes
-        # fp32 max too the golden's own subtraction goes to ±inf, and a zero
-        # weight then makes the scale 0 * inf:
-        #   a = 2.1268e37, b = -3.3895e38, weight = 0 -> torch NaN, device -inf.
-        intermediate_overflow_exception(golden, difference, scaled),
+        #   b - a = -4.2535e37, scaled = -3.4028e38, which is past bf16 max
+        #   -> device -inf, golden -3.1901e38.
+        #   a = 2.1268e37, b = -3.3895e38, weight = 0 -> golden a, device -inf.
+        # Blackhole's half-scale evaluation never overflows an intermediate.
+        *([] if is_blackhole() else [intermediate_overflow_exception(golden, difference, scaled)]),
         # When a + weight * (b - a) falls more than a bf16 significand below the
         # larger operand, every bit of the result came out of the rounding of
         # b - a.
