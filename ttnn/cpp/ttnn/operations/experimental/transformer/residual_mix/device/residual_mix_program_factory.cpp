@@ -117,7 +117,9 @@ ttnn::device_operation::ProgramArtifacts ResidualMixProgramFactory::create_progr
         .hw_config = ComputeHardwareConfig{
             .fpu_math_fidelity = MathFidelity::HiFi4,
             .sfpu_precision_mode = Precision::Precise,
-            .enable_32_bit_dest = true}};
+            .enable_32_bit_dest = true,
+            // The fused read keeps three rounded outputs live while accumulating their mixture.
+            .double_buffer_dest = !(write && extra_read)}};
     spec.kernels = {std::move(reader), std::move(compute), std::move(writer)};
     auto run = override_runtime_arguments(a, in, out);
     for (const auto& [name, tensor] : run.tensor_args) {
