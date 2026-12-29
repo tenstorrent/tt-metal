@@ -8,21 +8,26 @@ Usage:
     check_eth_status.py
 
 Description:
-    Checks the link on every active ethernet core: the cores metal found trained when it started (from Inspector),
-    or, without Inspector, the channels connected to another chip on this host when triage starts (links to other
-    hosts are not checked).
+    Checks the link on every ethernet core. A core is expected to have a link if metal found it trained when it
+    started (from Inspector) or, without Inspector, if it is connected to another chip on this host when triage
+    starts. Every other core has a row too, and a warning if its link is down although the firmware reports the
+    port neither unused nor not connected. On Blackhole a port reads Not connected when its link training timed
+    out in its first step (Training column), as on a port with nothing connected.
+    Peer is where a trained link leads in the topology found when triage starts: the device and location of a
+    chip on this host, or "outside" for a chip that is not part of that topology, such as one on another host.
     Reads base-firmware state once and reports port and link state, retrain, CRC and FEC counts, the firmware
     signature and, on Blackhole, ERR_STAT, the TX resend and RX drop totals, the raw eth firmware mailbox messages and
     the eth firmware stage each erisc last recorded (base FW, metal FW or a kernel), or In reset for a halted erisc.
     Erisc0's stage reads "-" in single-erisc mode on eth firmware older than 1.13.1, where nothing records it.
     The heartbeat is read on every core first and compared after a single 100 ms wait; one that has not moved is
-    reported Down, as a warning. On Blackhole, a core base firmware released to metal reads Released instead unless a
-    fabric router is running its main loop there, since nothing else writes the heartbeat on such a core.
+    reported Down, as a warning where a link is expected. On Blackhole, a core base firmware released to metal
+    reads Released instead unless a fabric router is running its main loop there, since nothing else writes the
+    heartbeat on such a core.
     A link that is down on a port expected to be up is an error. Counters are reported but never flagged.
     Cores running eth firmware older than UMD supports show raw values only, with no checks.
 
 Owner:
-    nhuang-tt
+    onenezicTT
 """
 
 from abc import ABC, abstractmethod
@@ -47,7 +52,9 @@ script_config = ScriptConfig(
 @dataclass
 class EthCoreCheckData:
     port_status: str | None = triage_field("Port Status")
+    training: str | None = triage_field("Training")
     link: str | None = triage_field("Link")
+    peer: str | None = triage_field("Peer")
     heartbeat: str | None = triage_field("Heartbeat")
     retrain_count: int | None = triage_field("Retrain Count")
     crc_errors: int | None = triage_field("CRC Errors")
@@ -75,6 +82,18 @@ def _u64(words: dict[int, int], address: int) -> int:
     return (words[address + 4] << 32) | words[address]
 
 
+def get_peer(location: OnChipCoordinate, context: Context) -> str | None:
+    """Where a trained link leads, in the topology tt-exalens found when triage started."""
+    cluster_descriptor = context.cluster_descriptor
+    chip, channel = location.device.id, location.to("logical")[0][1]
+    peer = cluster_descriptor.get_ethernet_connections().get(chip, {}).get(channel)
+    if peer is not None:
+        peer_chip, peer_channel = peer
+        peer_location = context.devices[peer_chip].get_block_locations("eth")[peer_channel]
+        return f"device {peer_chip}, {peer_location.to_user_str()}"
+    return "outside" if channel in cluster_descriptor.get_active_eth_channels(chip) else None
+
+
 class EthCore(ABC):
     """
     Base class for Ethernet cores that provides common functionality.
@@ -85,10 +104,13 @@ class EthCore(ABC):
     BOOT_RESULTS_WORDS: int
     EXTRA_WORDS: tuple[int, ...]  # read one at a time
     HEARTBEAT: int  # in the block, written by base FW and the fabric router
+    NOT_TRAINED_PORT_STATUSES: tuple[str, ...]  # reported as not trained where a link is expected
+    UNUSED_PORT_STATUSES: tuple[str, ...]  # a down link is no finding on a port with one of these
 
     def __init__(self, location: OnChipCoordinate, context: Context):
         self.location = location
         self.context = context
+        self.link_expected = False  # set in get_results
         self.first_heartbeat: int | None = None  # read in run(), at least 100 ms before get_results
 
     @abstractmethod
@@ -99,9 +121,22 @@ class EthCore(ABC):
         """True when base FW gave the core to metal and nothing is expected to write the heartbeat."""
         return False
 
-    def get_results(self) -> EthCoreCheckData:
-        """Get and log all ethernet core status results."""
+    def check_link(self, row: EthCoreCheckData) -> None:
+        """Logs the link checks: see the description."""
+        if self.link_expected:
+            if row.port_status in self.NOT_TRAINED_PORT_STATUSES:
+                log_warning_location(self.location, "Eth port is not trained")
+            log_check_location(
+                self.location, row.link == "Up" or row.port_status in self.UNUSED_PORT_STATUSES, "Eth link is down"
+            )
+        elif row.link != "Up" and row.port_status not in (*self.UNUSED_PORT_STATUSES, "Not connected"):
+            log_warning_location(self.location, "Eth link is down on a port that is in use")
+
+    def get_results(self, link_expected: bool) -> EthCoreCheckData:
+        """Get and log all ethernet core status results. `link_expected`: see the description."""
+        self.link_expected = link_expected
         row = EthCoreCheckData()
+        row.peer = get_peer(self.location, self.context)
         try:
             data = read_from_device(
                 self.location, self.BOOT_RESULTS, num_bytes=4 * self.BOOT_RESULTS_WORDS, context=self.context
@@ -120,6 +155,8 @@ class EthCore(ABC):
             row.port_status = row.link = "Unreadable"
             return row
         self.decode(row, words)
+        if row.port_status != "Unsupported FW":
+            self.check_link(row)
         if self.first_heartbeat is not None and row.port_status != "Unsupported FW":
             if words[self.HEARTBEAT] != self.first_heartbeat:
                 row.heartbeat = "Up"
@@ -127,7 +164,8 @@ class EthCore(ABC):
                 row.heartbeat = "Released"
             else:
                 row.heartbeat = "Down"
-                log_warning_location(self.location, "Eth heartbeat is down")
+                if self.link_expected:
+                    log_warning_location(self.location, "Eth heartbeat is down")
         return row
 
 
@@ -155,6 +193,8 @@ class WormholeEthCore(EthCore):
     MIN_ETH_FW_VERSION = (6, 14, 0)
 
     TRAIN_STATUS_NAMES = {0: "Training", 1: "Trained", 2: "Train failed"}
+    NOT_TRAINED_PORT_STATUSES = ("Disabled", "Retraining", "Not connected", "Training", "Train failed", "Invalid")
+    UNUSED_PORT_STATUSES = ("Disabled", "Not connected")
     # Link error codes from here up mean nothing is plugged in (UMD ETH_LINK_UNUSED_ERROR_CODE_RANGE_START).
     NOT_CONNECTED_ERROR_CODE = 11
 
@@ -179,11 +219,6 @@ class WormholeEthCore(EthCore):
         else:
             row.port_status = self.TRAIN_STATUS_NAMES.get(train_status, "Invalid")
         row.link = "Up" if row.link_raw == self.LINK_UP else "Down"
-        if row.port_status != "Trained":
-            log_warning_location(self.location, "Eth port is not trained")
-        log_check_location(
-            self.location, row.link == "Up" or row.port_status in ("Disabled", "Not connected"), "Eth link is down"
-        )
 
         row.fw_signature = words[self.HEARTBEAT] >> 16
         row.retrain_count = words[self.RETRAIN_COUNT]
@@ -199,6 +234,7 @@ class BlackholeEthCore(EthCore):
     BOOT_RESULTS = 0x7CC00  # boot_results_t (1 KB), then the eth FW mailboxes (64 B)
     BOOT_RESULTS_WORDS = 272
     PORT_STATUS = 0x7CC04
+    TRAIN_STATUS = 0x7CC08  # eth_status_t.train_status: where link training is or stopped
     FW_STAGE = 0x7CC10  # eth_status_t.eth_fw_stage: one word per erisc, zeroed by metal before its FW starts
     HEARTBEAT = 0x7CC70  # heartbeat[0]: base FW loop (0xABCD) and the fabric router's main loop (0xDCBA)
     METAL_HEARTBEAT = 0x7CC74  # heartbeat[1]: metal's context switch writes 0xDCBA0000 | (heartbeat[0] + 1)
@@ -232,6 +268,24 @@ class BlackholeEthCore(EthCore):
     FW_STAGE_MIN_ETH_FW_VERSION = (1, 13, 1)
 
     PORT_STATUS_NAMES = {0: "Unknown", 1: "Up", 2: "Down", 3: "Unused"}
+    NOT_TRAINED_PORT_STATUSES = ("Unknown", "Invalid")
+    UNUSED_PORT_STATUSES = ("Unused",)
+    # link_train_status_e. The timeouts name the training step that did not finish.
+    TRAIN_STATUS_NAMES = {
+        0: "Training",
+        1: "Skipped",
+        2: "Passed",
+        3: "Internal loopback",
+        4: "External loopback",
+        5: "Timeout: manual EQ",
+        6: "Timeout: ANLT",
+        7: "Timeout: CDR lock",
+        8: "Timeout: BIST lock",
+        9: "Timeout: link up",
+        10: "Timeout: chip info",
+    }
+    # Training stops here on a port with nothing connected (the unplugged ports of a p150).
+    NOT_CONNECTED_TRAIN_STATUS = 5
     # eth_fw_stage_e, ASCII-packed little-endian.
     FW_STAGE_NAMES = {
         0: "Unknown",  # nothing recorded since the slot was last cleared
@@ -283,9 +337,10 @@ class BlackholeEthCore(EthCore):
             return
 
         row.port_status = self.PORT_STATUS_NAMES.get(words[self.PORT_STATUS], "Invalid")
-        if row.port_status in ("Unknown", "Invalid"):
-            log_warning_location(self.location, "Eth port is not trained")
-        log_check_location(self.location, row.link == "Up" or row.port_status == "Unused", "Eth link is down")
+        train_status = words[self.TRAIN_STATUS]
+        row.training = self.TRAIN_STATUS_NAMES.get(train_status, f"0x{train_status:x}")
+        if row.port_status == "Down" and train_status == self.NOT_CONNECTED_TRAIN_STATUS:
+            row.port_status = "Not connected"
 
         row.rx_link_up = "Up" if words[self.RX_LINK_UP] == 1 else "Down"
         row.fw_signature = words[self.HEARTBEAT] >> 16
@@ -319,15 +374,16 @@ def get_eth_core(location: OnChipCoordinate, context: Context) -> EthCore | None
 
 def run(args, context: Context):
     run_checks = get_run_checks(args, context)
-    first_pass = run_checks.run_per_block_check(
-        lambda location: get_eth_core(location, context), block_filter=["active_eth"]
-    )
+    first_pass = run_checks.run_per_block_check(lambda location: get_eth_core(location, context), block_filter="eth")
     eth_cores = {result.location: cast(EthCore, result.result) for result in first_pass or []}
     time.sleep(0.1)
-    return run_checks.run_per_block_check(
-        lambda location: eth_cores[location].get_results() if location in eth_cores else None,
-        block_filter=["active_eth"],
-    )
+
+    def get_results(location: OnChipCoordinate) -> EthCoreCheckData | None:
+        if location not in eth_cores:
+            return None
+        return eth_cores[location].get_results(run_checks.get_block_type(location) == "active_eth")
+
+    return run_checks.run_per_block_check(get_results, block_filter="eth")
 
 
 if __name__ == "__main__":
