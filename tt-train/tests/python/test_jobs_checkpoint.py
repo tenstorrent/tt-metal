@@ -556,14 +556,29 @@ def test_optimizer_identity_hyperparam_reapplication_and_find_resume(
         model=dc_replace(mismatch_cfg.model, provider="stub_res_model"),
         data=dc_replace(mismatch_cfg.data, provider="should_not_build"),
     )
+    from ttml.jobs import EmptyOptions, register_dataset_provider
+
     built_dataset: list[bool] = []
     register_model_provider(
         "stub_res_model",
-        type("M", (), {"exports_hf": False, "base_model": None, "tokenizer": None, "__init__": lambda s, *a: None}),
+        type(
+            "M",
+            (),
+            {
+                "Options": EmptyOptions,
+                "exports_hf": False,
+                "base_model": None,
+                "tokenizer": None,
+                "__init__": lambda s, *a: None,
+            },
+        ),
     )
-    from ttml.jobs import register_dataset_provider
 
-    register_dataset_provider("should_not_build", lambda *a: built_dataset.append(True))
+    def _should_not_build(*a):
+        built_dataset.append(True)
+
+    _should_not_build.Options = EmptyOptions  # type: ignore[attr-defined]
+    register_dataset_provider("should_not_build", _should_not_build)
     with expect_error(ValueError, r"seed: 0 when it was saved, 99 now"):
         get_strategy("sft").prepare(mismatch_cfg)
     assert not built_dataset, "find_resume() should fail before building/loading the dataset"
@@ -636,7 +651,7 @@ def test_mid_setup_resume_failure_cleans_up_trainer_before_closing_mesh(registri
     rec = Record()
     job = TrainingJob([rec])
     with expect_error(RuntimeError, "corrupt shard during resume"):
-        job.setup(SimpleNamespace(strategy="resume_fail"))
+        job.setup({"training_config": {"resume_fail_config": {}}})
     assert job.trainer is None and rec.events == [("setup_error", "RuntimeError")]
     job.cleanup()
     assert events == ["open", "close"]
@@ -836,7 +851,10 @@ def test_a_tt_checkpoint_is_the_dcp_state_alone(hf_dir, tmp_path, lora):
 def test_a_non_hf_model_saves_and_resumes_tt_checkpoints(tmp_path, registries):
     from sft_test_helpers import tiny_llama
 
+    from ttml.jobs import EmptyOptions
+
     class RandomLlamaProvider:
+        Options = EmptyOptions
         tokenizer = None
         base_model = None
         exports_hf = False
