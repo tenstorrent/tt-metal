@@ -31,6 +31,7 @@
 #include "impl/context/metal_context.hpp"
 #include "llrt/hal.hpp"
 #include "llrt/tt_cluster.hpp"
+#include "tt_metal/fabric/axis_route_topology.hpp"
 #include "tt_metal/fabric/graph/fabric_graph_inputs.hpp"
 #include "tt_metal/fabric/graph/fabric_wiring_rules.hpp"
 #include "tt_metal/fabric/fabric_builder_context.hpp"
@@ -100,6 +101,17 @@ TEST_F(GraphFabricMockTest, TensixFabricsUseStockBuilder) {
         mesh->close();
         SetFabricConfig(FabricConfig::DISABLED);
     }
+}
+
+// The session passes its deadlock checks on a torus, and had the rings to check: without any they pass vacuously.
+TEST_F(GraphFabricMockTest, TorusRingsAreChecked) {
+    SetFabricConfig(FabricConfig::FABRIC_2D_TORUS_XY);
+    const auto& control_plane = tt::tt_metal::MetalContext::instance().get_control_plane();
+    bool wraps = false;
+    for (const MeshId mesh : control_plane.get_mesh_graph().get_mesh_ids()) {
+        wraps |= control_plane.axis_topology(mesh, 0)->wraps || control_plane.axis_topology(mesh, 1)->wraps;
+    }
+    EXPECT_EQ(GraphFabricBuildSession(control_plane.get_fabric_context()).num_rings() > 0, wraps);
 }
 
 // On a protected ring axis only a link inside the mesh runs deadlock avoidance: one that leaves the mesh or the domain,

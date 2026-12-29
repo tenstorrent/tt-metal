@@ -158,14 +158,14 @@ CBInterface cb_interface[NUM_CIRCULAR_BUFFERS];
 std::uint8_t unpack_src_format[NUM_CIRCULAR_BUFFERS];
 std::uint8_t unpack_dst_format[NUM_CIRCULAR_BUFFERS];
 // Read by llk_operands.h accessors the top32 wrapper does not call; defined so the header compiles.
-std::uint8_t unpack_tile_num_faces[NUM_CIRCULAR_BUFFERS];
-std::uint8_t unpack_partial_face[NUM_CIRCULAR_BUFFERS];
-std::uint8_t unpack_tile_face_r_dim[NUM_CIRCULAR_BUFFERS];
-std::uint8_t unpack_narrow_tile[NUM_CIRCULAR_BUFFERS];
-std::uint8_t unpack_tile_r_dim[NUM_CIRCULAR_BUFFERS];
-std::uint8_t unpack_tile_c_dim[NUM_CIRCULAR_BUFFERS];
-std::uint8_t unpack_num_faces_r_dim[NUM_CIRCULAR_BUFFERS];
-std::uint8_t unpack_num_faces_c_dim[NUM_CIRCULAR_BUFFERS];
+constexpr std::uint8_t unpack_tile_num_faces[NUM_CIRCULAR_BUFFERS]  = {};
+constexpr std::uint8_t unpack_partial_face[NUM_CIRCULAR_BUFFERS]    = {};
+constexpr std::uint8_t unpack_tile_face_r_dim[NUM_CIRCULAR_BUFFERS] = {};
+constexpr std::uint8_t unpack_narrow_tile[NUM_CIRCULAR_BUFFERS]     = {};
+constexpr std::uint8_t unpack_tile_r_dim[NUM_CIRCULAR_BUFFERS]      = {};
+constexpr std::uint8_t unpack_tile_c_dim[NUM_CIRCULAR_BUFFERS]      = {};
+constexpr std::uint8_t unpack_num_faces_r_dim[NUM_CIRCULAR_BUFFERS] = {};
+constexpr std::uint8_t unpack_num_faces_c_dim[NUM_CIRCULAR_BUFFERS] = {};
 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-variable"
@@ -284,7 +284,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
         START_PERF_MEASURE("INIT")
         _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
-            formats.unpack_A_src, formats.unpack_B_src, formats.unpack_A_dst, formats.unpack_B_dst, FACE_R_DIM, FACE_R_DIM, TILE_NUM_FACES, TILE_NUM_FACES);
+            formats.unpack_A_src,
+            formats.unpack_B_src,
+            formats.unpack_A_dst,
+            formats.unpack_B_dst,
+            ckernel::DEFAULT_TENSOR_SHAPE,
+            ckernel::DEFAULT_TENSOR_SHAPE);
         PROFILER_SYNC();
     }
 
@@ -386,10 +391,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
                                 formats.unpack_B_src,
                                 formats.unpack_A_dst,
                                 formats.unpack_B_dst,
-                                FACE_R_DIM,
-                                FACE_R_DIM,
-                                TILE_NUM_FACES,
-                                TILE_NUM_FACES);
+                                ckernel::DEFAULT_TENSOR_SHAPE,
+                                ckernel::DEFAULT_TENSOR_SHAPE);
                         }
                     }
                 }

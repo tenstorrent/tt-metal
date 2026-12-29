@@ -39,8 +39,9 @@ the error, which is its ``__cause__`` on the rank where it was raised. A ``Check
 longer agree: end the job (see its docstring).
 
 Topology labels are trusted. The one fact a label cannot carry, the segment order inside a fused projection, is
-declared by the layer that fuses it (``ColumnParallelLinear(fused_segments=...)``), and a padded vocab weight
-declares its logical row count; see ``_layouts``.
+declared by the layer that fuses it, each segment by name (``ColumnParallelLinear(fused_segments=(("q", 4096), ...))``);
+the checkpoint records the names, and a load into a weight declaring other segments or another order is refused. A
+padded vocab weight declares its logical row count; see ``_layouts``.
 
 Exporters read parameters in canonical layout, the arrays a single-device, TP=1 model holds, from a live model
 (``canonical_parameters``) or from a checkpoint on the host with no device (``iter_canonical``); importers write such
@@ -78,7 +79,7 @@ from ._errors import (
     UnexpectedKeyError,
     VersionError,
 )
-from ._index import Entry, Index, alias_map, find_latest, is_complete, read_index, step_dir_name
+from ._index import Entry, Index, alias_map, check_json, find_latest, is_complete, read_index, step_dir_name
 from ._index import read_user_header as read_header
 from ._layouts import Identity, Pad, Segments, Transform, fused_segments
 from ._load import LoadResult, load
@@ -120,6 +121,7 @@ __all__ = [
     "assign_canonical",
     "assign_canonical_stream",
     "canonical_parameters",
+    "check_json",
     "find_latest",
     "fused_segments",
     "inspect_model",
