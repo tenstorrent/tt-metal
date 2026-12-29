@@ -13,6 +13,7 @@ import torch
 import ttnn
 from models.demos.vision.classification.vit.quasar.tt.tt_host_fallback import (
     _TORCH_DTYPES,
+    Arg,
     _reason,
     _tensors,
     forced,
@@ -107,7 +108,11 @@ def _run(name, device, args, kwargs, where, device_error=None):
     the inputs fill L1 as they did in the model, which had room for one call at a time. An op that
     raises ``device_error`` is an expected failure; any other error fails the test."""
     generator = torch.Generator().manual_seed(0)
-    args, kwargs = _build(args, device, generator), _build(kwargs, device, generator)
+    args = _build(args, device, generator)
+    kwargs = {
+        key: args[value.index] if isinstance(value, Arg) else _build(value, device, generator)
+        for key, value in kwargs.items()
+    }
     with forced(where):
         try:
             result = getattr(qttnn, name)(*args, **kwargs)
@@ -154,6 +159,6 @@ def check_call(name, device, args, kwargs, device_error=None):
     actual = _run(name, device, args, kwargs, "device", device_error)
     assert len(actual) == len(expected), f"{len(actual)} device outputs, {len(expected)} host outputs"
     for i, (host, dev) in enumerate(zip(expected, actual)):
-        assert host.numel() == dev.numel(), f"output {i}: host {tuple(host.shape)}, device {tuple(dev.shape)}"
+        assert host.shape == dev.shape, f"output {i}: host {tuple(host.shape)}, device {tuple(dev.shape)}"
         mismatch = _mismatch(host, dev)
         assert mismatch is None, f"output {i}: {mismatch}"

@@ -479,7 +479,11 @@ def main(pytest_args):
         ran = _lines(done)
     print(f"Results in {os.path.join(HERE, f'STATUS_{platform}.md')}")
     if _ONE_PER_PROCESS:
-        # Every child stops after its case, which pytest reports as an interruption: the results tell.
+        # The last child finds no case left; any other end is an error outside the cases, as a test file that
+        # does not import.
+        if code not in (pytest.ExitCode.OK, pytest.ExitCode.NO_TESTS_COLLECTED) or not ran:
+            return code or pytest.ExitCode.NO_TESTS_COLLECTED
+        # Every other child stops after its case, which pytest reports as an interruption: the results tell.
         cases = _Results(platform, pytest_args).cases
         failed = any(cases.get(nodeid, ("failed",))[0] == "failed" for nodeid in ran)
         return pytest.ExitCode.TESTS_FAILED if failed else pytest.ExitCode.OK

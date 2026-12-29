@@ -286,6 +286,20 @@ def forced(where):
         _forced = None
 
 
+class Arg:
+    """Stands for positional argument ``index`` in a recorded call's keyword arguments: an op that writes
+    into its input gets one tensor twice, and two tensors of the same spec would not test that."""
+
+    def __init__(self, index):
+        self.index = index
+
+
+def _shared(args, kwargs):
+    """``kwargs`` with each tensor that is also a positional argument as its Arg."""
+    positions = {id(arg): i for i, arg in enumerate(args) if isinstance(arg, ttnn.Tensor)}
+    return {key: Arg(positions[id(value)]) if id(value) in positions else value for key, value in kwargs.items()}
+
+
 # Dedup key of a saved call -> its entry in RECORD_DIR/index.json.
 _saved_calls = {}
 _save_failed = set()
@@ -347,6 +361,8 @@ def _source(value, stats):
     values are described too (_tensor_source)."""
     if isinstance(value, ttnn.Tensor):
         return _tensor_source(value, stats)
+    if isinstance(value, Arg):
+        return f"Arg({value.index})"
     if isinstance(value, ttnn.MeshDevice):
         return "DEVICE"
     if isinstance(value, list):
@@ -388,19 +404,22 @@ def _source(value, stats):
 
 def _save_call(name, args, kwargs):
     """Adds the call to RECORD_DIR/index.json unless a call with the same op and specs is in it, and
-    returns its entry. index.json is rewritten with each new call, so a run that hangs leaves the
-    calls before the hang."""
+    returns its entry. index.json is rewritten before a new call runs, so a run that hangs or
+    aborts in the call leaves it there with its site."""
     try:
+        kwargs = _shared(args, kwargs)
         key = name + _source((args, kwargs), False)
+        site = _call_site()
         entry = _saved_calls.get(key)
+        changed = entry is None or site not in entry["sites"]
         if entry is None:
             os.makedirs(RECORD_DIR, exist_ok=True)
             entry = {"op": name, "args": _source(args, True), "kwargs": _source(kwargs, True), "sites": {}}
             entry["device_error"] = None
             _saved_calls[key] = entry
-            _write_index()
-        site = _call_site()
         entry["sites"][site] = entry["sites"].get(site, 0) + 1
+        if changed:
+            _write_index()
         return entry
     except Exception as error:  # A call the recorder cannot describe must not stop the model.
         if name not in _save_failed:

@@ -13,7 +13,7 @@ failure. Written by generate_op_tests.py; regenerate, do not edit.
 import pytest
 
 import ttnn
-from models.demos.vision.classification.vit.quasar.tests.ops.op_check import T, check_call
+from models.demos.vision.classification.vit.quasar.tests.ops.op_check import Arg, T, check_call
 from models.demos.vision.classification.vit.quasar.tt.tt_host_fallback import HOST_OPS
 
 CALLS = [
@@ -32,18 +32,7 @@ CALLS = [
                 std=1.179,
             ),
         ),
-        {
-            "output_tensor": T(
-                (10, 197, 3072),
-                ttnn.DataType.BFLOAT16,
-                ttnn.Layout.TILE,
-                ttnn.DRAM_MEMORY_CONFIG,
-                low=-9.75,
-                high=7.3125,
-                mean=-1.272,
-                std=1.179,
-            )
-        },
+        {"output_tensor": Arg(0)},
         None,
         id="ttnn_optimized_sharded_vit_quasar_447",
     ),
