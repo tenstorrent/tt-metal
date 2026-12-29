@@ -326,4 +326,4 @@ module job. `blaze_models_prefill_tests.yaml` has Kimi-K3.1's 4x4-stage media jo
 traced `-k 4x4` cases and `test_media_refs_h2d.py`), MoonViT's device tests on the real checkpoint, MiniMax-M3's SC1
 runner job with media refs, and GLM-5.4's Galaxy media cases and vision tower. `ops_unit_tests.yaml` has the splice
 plan host test (`test_media_embedding.py`) and GLM-5.4's M-RoPE and media host tests, and `blackhole_e2e_tests.yaml`
-GLM-5.4's LoudBox splice job (`test_glm54_media_splice.py`). Add the new model's tests to the same files.
+has GLM-5.4's LoudBox splice job (`test_glm54_media_splice.py`). Add the new model's tests to the same files.
