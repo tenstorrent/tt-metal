@@ -278,7 +278,7 @@ class TtGlm54Runtime(TtPrefillRuntime):
             claimed persistent buffers.
 
         media_refs: the chunk's MediaRefs (first rank), spliced over its token embeddings (TtGlm54Transformer.forward).
-            Traced, they are staged before the replay, which needs the chunk's host slot and bounds.
+            They need the chunk's host slot and bounds; traced, they are staged before the replay.
 
         rope_offset: the engine's offset of the media before the chunk; the chunk's media_positions are built from it
             and the grids of the images overlapping the chunk: on the first rank its refs' (fetch_images), on a later
@@ -290,17 +290,16 @@ class TtGlm54Runtime(TtPrefillRuntime):
             f"loop_handoff must be passed exactly when this stage runs the loop only in passes >= 2 "
             f"(receives_loop_handoff={self.receives_loop_handoff})"
         )
-        rows_of = None
+        rows_of, self.media_grids = None, ()
         if media_refs:
             self._check_media_refs()
-            if self.config.use_trace and self.model.traces_media and None in (slot_id, actual_start, actual_end):
-                raise ValueError(
-                    "traced media refs need the chunk's host slot and bounds (slot_id, actual_start, actual_end)"
-                )
+            if None in (slot_id, actual_start, actual_end):
+                raise ValueError("media refs need the chunk's host slot and bounds (slot_id, actual_start, actual_end)")
             chunk = PrefillChunk(slot_id, actual_start, actual_end)
             media_refs, rows_of, media_grids = self.model.fetch_images([chunk], media_refs, rope_offset is not None)
         if rope_offset is not None:
-            assert media_positions is None, "pass rope_offset or media_positions, not both"
+            if media_positions is not None:
+                raise ValueError("pass rope_offset or media_positions, not both")
             self.media_grids = tuple(media_grids or ())
             if rope_offset or self.media_grids:
                 media_positions = MediaPositions(rope_offset, tuple(MediaGrid(*g) for g in self.media_grids))

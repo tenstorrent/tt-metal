@@ -291,8 +291,8 @@ _MTP_PAD_AS_INT32 = MTP_PAD_TOKEN_ID - (1 << 32)
 ROPE_OFFSET = os.environ.get("PREFILL_ROPE_OFFSET", "0") == "1"
 CHUNK_METADATA_SIZE_BYTES = metadata_size_bytes(FORWARD_CHUNKS, rope_offset=ROPE_OFFSET)
 # Most media items the first rank's H2D metadata lists per forward; the engine must use the same value. Only that
-# metadata grows with it, and with ROPE_OFFSET the D2D record (the image grids); D2H acks and the indices channel do
-# not.
+# metadata grows with it, and with ROPE_OFFSET the D2D record (the image grids); D2H acks (which gain only the offset
+# word) and the indices channel do not.
 MEDIA_MAX_REFS = int(os.environ.get("PREFILL_MEDIA_MAX_REFS", 0))
 assert MEDIA_MAX_REFS >= 0, f"PREFILL_MEDIA_MAX_REFS={MEDIA_MAX_REFS} must be >= 0"
 H2D_METADATA_SIZE_BYTES = metadata_size_bytes(FORWARD_CHUNKS, MEDIA_MAX_REFS, ROPE_OFFSET)
