@@ -40,7 +40,8 @@ reads it and returns the next one.
 ``OnlineExpertSwaps`` is the boundary step with lag 2: after chunk k it enqueues a non-blocking read of chunk k's
 ledger, then waits for chunk k-1's (finished on device, since chunk k is queued behind it) and plans while chunk k
 runs; before chunk k+1 it applies that plan, all moves and then one label-table write on the one command queue, so
-chunk k+1 sees new weights and new labels together. It plans from a running average of the counts so far, each chunk
+chunk k+1 sees new weights and new labels together. A grouped forward (``ErgoModel.prefill_forward_group``) is one
+step: one boundary before it, and its ledger counts the rows of all its chunks. It plans from a running average of the counts so far, each chunk
 weighing ``COUNT_DECAY`` of the next: one chunk's counts are a noisy guess of a later chunk's, and moves that follow
 the noise use up the budget.
 """
@@ -370,11 +371,13 @@ class OnlineExpertSwaps:
             f"{plan['plan_ms']:.2f} ms, boundary {plan['boundary_ms']:.2f} ms"
         )
 
-    def after_chunk(self) -> None:
-        """Enqueues the ledger read of the chunk just queued, then plans from the counts up to the previous chunk."""
+    def after_chunk(self, grouped: bool = False) -> None:
+        """Enqueues the ledger read of the forward just queued (a ``grouped`` one's ledger counts all its chunks),
+        then plans from the counts up to the previous forward."""
         start = time.perf_counter()
         model = self.model
-        shards = ttnn.get_device_tensors(model.route_ledger)[: model.mesh_device.shape[1]]
+        ledger = model.group_route_ledger if grouped else model.route_ledger
+        shards = ttnn.get_device_tensors(ledger)[: model.mesh_device.shape[1]]
         read = [ttnn.from_device(shard, blocking=False) for shard in shards]
         previous, self._read = self._read, (read, ttnn.record_event(model.mesh_device), model.label_table.clone())
         if previous is None:

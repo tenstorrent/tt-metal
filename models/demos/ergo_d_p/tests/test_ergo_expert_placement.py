@@ -234,3 +234,22 @@ def test_plan_averages_counts_until_reset(monkeypatch):
     swaps.after_chunk()
     swaps.after_chunk()
     assert torch.equal(planned[3], chunks[0].float()), "reset must forget earlier counts"
+
+
+def test_grouped_forward_reads_its_own_ledger(monkeypatch):
+    read = []
+    device = SimpleNamespace(
+        get_device_tensors=lambda ledger: read.append(ledger) or [None] * MESH_SHAPE[1],
+        from_device=lambda shard, blocking: shard,
+        record_event=lambda mesh_device, *_: None,
+    )
+    monkeypatch.setattr(expert_placement, "ttnn", device)
+    model = SimpleNamespace(
+        mesh_device=SimpleNamespace(shape=MESH_SHAPE),
+        route_ledger="one chunk",
+        group_route_ledger="grouped",
+        label_table=home_table(1),
+    )
+    OnlineExpertSwaps(model).after_chunk()
+    OnlineExpertSwaps(model).after_chunk(grouped=True)
+    assert read == ["one chunk", "grouped"]

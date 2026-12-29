@@ -7,6 +7,9 @@ Traces follow the ``ergo-reference-trace-v1`` format: ``index.json`` maps each s
 ``k_cache_layer_3``, ``logits``, ...) to a safetensors file with token positions as rows. The 218-token trace
 covers all 64 layers and the head; the 15,360-token long-document trace covers layers 0-3 in three
 production-size chunks.
+
+A ``Prefill`` built with ``moe_chunks`` > 1 also holds one token buffer and one chunk metadata per chunk of a grouped
+forward (``ErgoModel.prefill_forward_group``), which ``capture_group_trace`` captures as the model's second trace.
 """
 
 import json
@@ -19,6 +22,7 @@ from safetensors import safe_open
 
 import ttnn
 from models.common.utility_functions import comp_pcc
+from models.demos.common.prefill.prefill_chunk import PrefillChunk
 from models.demos.deepseek_v3_d_p.tt.mla.rope import write_chunk_metadata
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import create_fabric_router_config
 from models.demos.deepseek_v3_d_p.utils.chunk_config import PREFILL_CHUNK_TOKENS
@@ -88,7 +92,7 @@ def position_pccs(name: str, reference: torch.Tensor, output: torch.Tensor) -> t
 class Prefill:
     """Mesh-wide prefill state: CCL manager, indexed RoPE, chunk metadata and a ``cache_layers``-layer KV cache."""
 
-    def __init__(self, mesh_device, config, n_tokens, cache_layers, chunk_size=CHUNK_SIZE, num_users=1):
+    def __init__(self, mesh_device, config, n_tokens, cache_layers, chunk_size=CHUNK_SIZE, num_users=1, moe_chunks=1):
         self.mesh_device = mesh_device
         self.config = config
         self.rows, self.cols = tuple(mesh_device.shape)
@@ -113,9 +117,14 @@ class Prefill:
         )
         self.metadata = allocate_chunk_metadata(mesh_device)
         self.slot_start = (0, 0)
-        self.tokens = ttnn.to_device(
-            self._host_tokens(torch.zeros(0, dtype=torch.int32), 0), mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG
-        )
+        empty = self._host_tokens(torch.zeros(0, dtype=torch.int32), 0)
+        self.tokens = ttnn.to_device(empty, mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        self.group_tokens = [
+            ttnn.to_device(empty, mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            for _ in range(moe_chunks if moe_chunks > 1 else 0)
+        ]
+        self.group_metadata = [allocate_chunk_metadata(mesh_device) for _ in self.group_tokens]
+        self.group_slot_starts = [(0, 0)] * len(self.group_tokens)
 
     def chunks(self, n_tokens):
         """``(start, end)`` of each chunk's real tokens."""
@@ -131,6 +140,22 @@ class Prefill:
             mesh_device=self.mesh_device,
             chunk_size_global=self.chunk_size,
         )
+
+    def write_group(self, ids: torch.Tensor, chunks: list[tuple[int, int]], slot: int = 0) -> list[PrefillChunk]:
+        """Chunk k ``(start, end)`` of a grouped forward into group token buffer and metadata k; returns the group for
+        ``ErgoModel.write_group_padding``."""
+        assert len(chunks) == len(self.group_tokens), f"a group holds {len(self.group_tokens)} chunks, got {chunks}"
+        for k, (start, end) in enumerate(chunks):
+            ttnn.copy_host_to_device_tensor(self._host_tokens(ids, start), self.group_tokens[k])
+            write_chunk_metadata(
+                self.group_metadata[k],
+                (slot, start, end),
+                hf_config=self.config,
+                mesh_device=self.mesh_device,
+                chunk_size_global=self.chunk_size,
+            )
+            self.group_slot_starts[k] = (slot, start)
+        return [PrefillChunk(slot, start, end) for start, end in chunks]
 
     def shard_rows(self, x: torch.Tensor, start: int, tp_sharded: bool = False) -> ttnn.Tensor:
         """Rows ``[start, start + chunk)`` of ``x`` [T, H] (zero-padded) split over the SP rows, and its columns over
@@ -196,6 +221,39 @@ def capture_chunk_trace(model: ErgoModel, prefill: Prefill) -> ttnn.Tensor:
         f"{mesh_device.num_program_cache_entries() - programs} programs compiled"
     )
     return out
+
+
+def capture_group_trace(model: ErgoModel, prefill: Prefill) -> list[ttnn.Tensor]:
+    """Capture embed + grouped forward from ``prefill``'s group buffers into ``model.group_trace_controller``; returns
+    the outputs the replays write, one per chunk."""
+    mesh_device = prefill.mesh_device
+    programs = mesh_device.num_program_cache_entries()
+    model.group_trace_controller.begin_capture()
+    outs = model.prefill_forward_group(
+        [model.embed(tokens) for tokens in prefill.group_tokens],
+        prefill.rope,
+        prefill.kv,
+        prefill.group_metadata,
+        prefill.group_slot_starts,
+    )
+    model.group_trace_controller.end_capture()
+    ttnn.synchronize_device(mesh_device)
+    logger.info(
+        f"[ergo-pf] captured {len(model.layers)}-layer {model.moe_chunks}-chunk trace in "
+        f"{model.group_trace_controller.num_segments} segments: both traces {trace_region_mb(mesh_device):.1f} of "
+        f"{TRACE_REGION_SIZE / 2**20:.0f} MB, {mesh_device.num_program_cache_entries() - programs} programs compiled"
+    )
+    return outs
+
+
+def dram_mb(mesh_device) -> dict:
+    """One chip's DRAM in use, free and largest free block, in MB."""
+    view = ttnn.get_memory_view(mesh_device, ttnn.BufferType.DRAM)
+    return {
+        "allocated_mb": round(view.total_bytes_allocated_per_bank * view.num_banks / 2**20, 1),
+        "free_mb": round(view.total_bytes_free_per_bank * view.num_banks / 2**20, 1),
+        "largest_free_mb": round(view.largest_contiguous_bytes_free_per_bank * view.num_banks / 2**20, 1),
+    }
 
 
 def trace_region_mb(mesh_device) -> float:

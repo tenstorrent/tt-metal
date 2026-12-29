@@ -29,6 +29,17 @@ A model without MoE layers has no experts to move and builds none of this.
 The label table holds ``LABEL_SLICES`` rows per MoE layer, [MoE layers, slices, experts] on the host: token row t of
 a chip uses slice t % LABEL_SLICES, so an expert whose slices cycle over several labels has its tokens dealt over
 them. ``expert_replicas`` spare slots per chip are added to every MoE layer for such replicas (``moe.py``).
+
+``moe_chunks`` > 1 adds a grouped forward (``prefill_forward_group``) over that many consecutive chunks: each layer's
+attention runs per chunk in order, as chunk k+1 attends to the K/V chunk k wrote at the same layer, and its FFN runs
+once over all the chunks' rows, each chip's rows chunk after chunk, so every MoE layer streams its expert weights once
+per group. Everything in the FFN is per token, so each row gets what the per-chunk forward gives it up to the
+accumulation order of ops that block K by row count: the routed expert op picks split-K per expert from its rows, and
+the shared expert's fused down plans its K blocks from M. Each MoE layer gets a second ``ErgoMoE`` for the group's rows
+on the same weights (``ErgoMoE.with_rows``), which a second trace controller replays, and one shared padding config
+the host writes per group (``write_group_padding``): the real rows of several chunks per chip are not one chunk's
+metadata. Dense layers run per chunk. The grouped trace is captured after the one-chunk trace, so its outputs and
+route ledger may sit where a one-chunk replay writes: read them before the next one-chunk replay.
 """
 
 from functools import partial
@@ -38,11 +49,15 @@ import torch
 from loguru import logger
 
 import ttnn
+from models.demos.common.prefill.prefill_chunk import PrefillChunk
 from models.demos.deepseek_v3_d_p.tt.mla.rope import ChunkMetadata
+from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import mesh_shard_dims
+from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import padding_config_tensor
 from models.demos.deepseek_v3_d_p.utils.sub_device_trace import SubDeviceTraceController
 from models.demos.gpt_oss_d_p.tt.config import MeshConfig
 from models.demos.gpt_oss_d_p.tt.rope import build_transformation_mat
 from models.demos.gpt_oss_d_p.utils.general_utils import get_cache_file_name
+from models.demos.minimax_m3.tt.packed_rows import packed_real_rows, packed_routed_pad_rows
 
 from .expert_placement import COPIES_PER_LINK, copy_route
 from .layer import ErgoDecoderLayer
@@ -77,6 +92,18 @@ def allocate_chunk_metadata(mesh_device) -> ChunkMetadata:
     return ChunkMetadata(slot_id=scalar(), actual_start=scalar(), actual_end=scalar())
 
 
+def group_chunks(chunks: list, moe_chunks: int) -> list[list]:
+    """The chunks of each forward: ``moe_chunks`` at a time, then the rest one per forward."""
+    grouped = len(chunks) - len(chunks) % moe_chunks
+    return [chunks[i : i + moe_chunks] for i in range(0, grouped, moe_chunks)] + [[c] for c in chunks[grouped:]]
+
+
+def group_padding_rows(chunks: list[PrefillChunk], sp: int, chunk_local: int) -> list[list[int]]:
+    """The [sp, 2] MoE padding config of a grouped forward: each chip's leading real rows, right padding."""
+    assert not packed_routed_pad_rows(chunks, sp, chunk_local), "only a group's last chunk may hold pad rows"
+    return [[rows, 0] for rows in packed_real_rows(chunks, sp, chunk_local)]
+
+
 class ErgoModel:
     def __init__(
         self,
@@ -92,9 +119,11 @@ class ErgoModel:
         expert_dtype=ttnn.bfloat4_b,
         movable_experts=True,
         expert_replicas=1,
+        moe_chunks=1,
     ):
         assert movable_experts or not expert_replicas, "expert replicas need movable experts"
         self.mesh_device = mesh_device
+        self.moe_chunks = moe_chunks
         self.config = config
         self.ccl = ccl_manager
         self.mesh_config = MeshConfig(mesh_device.shape, tp=mesh_device.shape[1])
@@ -196,6 +225,28 @@ class ErgoModel:
             )
             del state
             self._mark_complete(name)
+        self.group_moes = [None] * len(self.layers)
+        self.group_route_ledger = None
+        if moe_chunks > 1:
+            group_rows = moe_chunks * self.seq_len_per_chip
+            assert self.seq_len_per_chip % LABEL_SLICES == 0, "each chunk's rows must start on label slice 0"
+            ccl_manager.preallocate_fused_rmsnorm_resources(
+                [1, 1, group_rows, self.mesh_config.shard_size(config.hidden_size)],
+                ttnn.bfloat16,
+                self.mesh_config.tp_axis,
+            )
+            self.group_trace_controller = SubDeviceTraceController(mesh_device)
+            self.group_padding = padding_config_tensor(
+                mesh_device, [[0, 0]] * self.mesh_config.sp, sp_axis=self.mesh_config.sp_axis
+            )
+            self.group_moes = [
+                (
+                    layer.ffn.with_rows(group_rows, self.group_trace_controller, self.group_padding)
+                    if isinstance(layer.ffn, ErgoMoE)
+                    else None
+                )
+                for layer in self.layers
+            ]
         self.head_compute = ttnn.init_device_compute_kernel_config(
             mesh_device.arch(),
             math_fidelity=ttnn.MathFidelity.HiFi4,
@@ -276,6 +327,59 @@ class ErgoModel:
         logits = self.head(x)
         x.deallocate(True)
         return logits
+
+    def prefill_forward_group(
+        self,
+        xs: list[ttnn.Tensor],
+        rope_mats,
+        kv_cache,
+        metadatas: list[ChunkMetadata],
+        slot_starts: list[tuple[int, int]],
+    ) -> list[ttnn.Tensor]:
+        """``moe_chunks`` consecutive chunks through every built layer, each MoE once over all their rows; returns
+        each chunk's residual stream. ``write_group_padding`` goes first."""
+        assert len(xs) == self.moe_chunks, f"a group holds {self.moe_chunks} chunks, got {len(xs)}"
+        rows = self.seq_len_per_chip
+        for i, (layer, moe) in enumerate(zip(self.layers, self.group_moes)):
+            outs = []
+            for x, metadata, slot_start in zip(xs, metadatas, slot_starts):
+                if moe is None:
+                    outs.append(layer(x, rope_mats, self.transformation_mat, kv_cache, metadata, i, slot_start))
+                else:
+                    outs.append(layer.attend(x, rope_mats, self.transformation_mat, kv_cache, metadata, i, slot_start))
+                x.deallocate(True)
+            if moe is not None:
+                joined = ttnn.concat(outs, dim=2, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                for attended in outs:
+                    attended.deallocate(True)
+                out = layer.feed_forward(joined, None, moe)
+                joined.deallocate(True)
+                width = out.shape[-1]
+                outs = [ttnn.slice(out, [0, 0, k * rows, 0], [1, 1, (k + 1) * rows, width]) for k in range(len(xs))]
+                out.deallocate(True)
+            xs = outs
+        if self.expert_labels is not None:
+            self.group_route_ledger = ttnn.concat(
+                [moe.route_counts for moe in self.group_moes if moe is not None],
+                dim=0,
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+        return xs
+
+    def write_group_padding(self, chunks: list[PrefillChunk]) -> None:
+        """Writes the grouped MoE's padding config for the group ``chunks``."""
+        rows = group_padding_rows(chunks, self.mesh_config.sp, self.seq_len_per_chip)
+        host = ttnn.from_torch(
+            torch.tensor(rows, dtype=torch.int32),
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            mesh_mapper=ttnn.ShardTensor2dMesh(
+                self.mesh_device,
+                dims=mesh_shard_dims(0, self.mesh_config.sp_axis),
+                mesh_shape=self.mesh_device.shape,
+            ),
+        )
+        ttnn.copy_host_to_device_tensor(host, self.group_padding)
 
     def head(self, x):
         """Final norm + LM head: [1, 1, chunk/SP, hidden/TP] -> logits [1, 1, chunk/SP, vocab/TP]."""
