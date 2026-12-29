@@ -141,12 +141,13 @@ class Prefill:
             chunk_size_global=self.chunk_size,
         )
 
-    def write_group(self, ids: torch.Tensor, chunks: list[tuple[int, int]], slot: int = 0) -> list[PrefillChunk]:
-        """Chunk k ``(start, end)`` of a grouped forward into group token buffer and metadata k; returns the group for
-        ``ErgoModel.write_group_padding``."""
+    def write_group(self, ids: torch.Tensor | None, chunks: list[tuple[int, int]], slot: int = 0) -> list[PrefillChunk]:
+        """Chunk k ``(start, end)`` of a grouped forward into group metadata k and, unless ``ids`` is None (a forward
+        fed its residual stream), group token buffer k; returns the group for ``ErgoModel.write_group_padding``."""
         assert len(chunks) == len(self.group_tokens), f"a group holds {len(self.group_tokens)} chunks, got {chunks}"
         for k, (start, end) in enumerate(chunks):
-            ttnn.copy_host_to_device_tensor(self._host_tokens(ids, start), self.group_tokens[k])
+            if ids is not None:
+                ttnn.copy_host_to_device_tensor(self._host_tokens(ids, start), self.group_tokens[k])
             write_chunk_metadata(
                 self.group_metadata[k],
                 (slot, start, end),

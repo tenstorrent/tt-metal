@@ -7,7 +7,8 @@ Each layer is fed the HF reference input for every position (not chained), prefi
 through the KV cache, and graded against the HF output. K and V are read back from the prefill cache,
 converted to the bank-ordered bfloat8_b tiles Ergo decode loads, decoded back and graded against HF's cache.
 The 218-token trace covers all 64 layers; the 15,360-token document covers dense, local and global layers
-across three production-size chunks and the 512 window.
+across three production-size chunks and the 512 window. ``run_layer`` with ``moe_chunks`` > 1 prefills through the
+grouped forward (``ErgoModel.prefill_forward_group``), that many chunks per forward, the rest one per forward.
 """
 
 import gc
@@ -42,15 +43,15 @@ from models.demos.ergo_d_p.tt.kv_export import (
     from_decode_order,
     read_layer_kv,
 )
-from models.demos.ergo_d_p.tt.model import ErgoModel
+from models.demos.ergo_d_p.tt.model import ErgoModel, group_chunks
 
 LAYER_GROUPS = [list(range(start, start + 8)) for start in range(0, 64, 8)]
 # The layers decode's teacher-forced run flagged, plus the two lowest here.
 FLAGGED_LAYERS = [5, 9, 10, 13, 18, 57, 63]
 
 
-def run_layer(mesh_device, config, checkpoint, trace_dir, layer_idx):
-    """Teacher-force one layer; return (output PCC, K PCC, V PCC)."""
+def run_layer(mesh_device, config, checkpoint, trace_dir, layer_idx, moe_chunks=1):
+    """Teacher-force one layer, ``moe_chunks`` chunks per forward; return (output PCC, K PCC, V PCC)."""
     n = num_tokens(trace_dir)
     ref = trace_streams(
         trace_dir,
@@ -61,7 +62,7 @@ def run_layer(mesh_device, config, checkpoint, trace_dir, layer_idx):
             f"v_cache_layer_{layer_idx}",
         ],
     )
-    prefill = Prefill(mesh_device, config, n, cache_layers=1)
+    prefill = Prefill(mesh_device, config, n, cache_layers=1, moe_chunks=moe_chunks)
     model = ErgoModel(
         mesh_device,
         config,
@@ -72,14 +73,25 @@ def run_layer(mesh_device, config, checkpoint, trace_dir, layer_idx):
         layer_ids=[layer_idx],
         with_embedding=False,
         with_head=False,
+        moe_chunks=moe_chunks,
     )
     outputs = []
-    for start, end in prefill.chunks(n):
-        prefill.write_metadata(start, end)
-        x = prefill.shard_rows(ref[layer_input_name(layer_idx)], start, tp_sharded=True)
-        out = model.prefill_forward(x, prefill.rope, prefill.kv, prefill.metadata, prefill.slot_start)
-        outputs.append(prefill.gather_rows(out, tp_sharded=True))
-        out.deallocate(True)
+    inputs = ref[layer_input_name(layer_idx)]
+    for chunks in group_chunks(prefill.chunks(n), moe_chunks):
+        if len(chunks) > 1:
+            model.write_group_padding(prefill.write_group(None, chunks))
+            xs = [prefill.shard_rows(inputs, start, tp_sharded=True) for start, _ in chunks]
+            outs = model.prefill_forward_group(
+                xs, prefill.rope, prefill.kv, prefill.group_metadata, prefill.group_slot_starts
+            )
+        else:
+            ((start, end),) = chunks
+            prefill.write_metadata(start, end)
+            x = prefill.shard_rows(inputs, start, tp_sharded=True)
+            outs = [model.prefill_forward(x, prefill.rope, prefill.kv, prefill.metadata, prefill.slot_start)]
+        for out in outs:
+            outputs.append(prefill.gather_rows(out, tp_sharded=True))
+            out.deallocate(True)
     import torch
 
     out = torch.cat(outputs)[:n]
