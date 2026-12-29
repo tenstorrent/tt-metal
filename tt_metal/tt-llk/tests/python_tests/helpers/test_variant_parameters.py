@@ -1458,8 +1458,7 @@ class REINIT_MODE(TemplateParameter):
 class CLOBBER_OP(TemplateParameter):
     """Op run between reduce init and reinit to overwrite the reduce MOP/addrmods
     (reconfig-escape guard for the reinit paths):
-    0=none, 1=eltwise binary (all addrmods + MOP), 2=minimal_safe (ADDR_MOD_1/2/6 only),
-    3=addrmod_all (ADDR_MOD_1/2/3/6).
+    0=none, 1=eltwise binary (all addrmods + MOP), 2=addrmod_3 (ADDR_MOD_3 only), 3=addrmod_all (ADDR_MOD_1/2/3).
     """
 
     clobber_op: int = 0
@@ -1960,6 +1959,15 @@ class TOPK_XL_COPY(TemplateParameter):
 
     def convert_to_cpp(self) -> str:
         return "#define TOPK_XL_COPY_ONLY 1" if self.copy_only else ""
+
+
+@dataclass
+class TOPK_XL_CHECK_COPY_HANDOFF(TemplateParameter):
+    """Makes a copy-only ``topk_xl_test.cpp`` hold back a partial 32-bit tile's padding sources
+    and assert that math has not finished the tile's copy yet."""
+
+    def convert_to_cpp(self) -> str:
+        return "#define TOPK_XL_CHECK_COPY_HANDOFF 1"
 
 
 @dataclass
