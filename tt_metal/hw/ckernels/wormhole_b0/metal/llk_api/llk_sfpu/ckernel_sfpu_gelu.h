@@ -413,27 +413,54 @@ inline void calculate_gelu_tanh() {
     }
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
+        constexpr float k = 0x1.26aec2p+1f;  // 2 * sqrt(2/pi) * log2(e)
+        constexpr float k_low = 0x1.bce75ap-27f;
+        constexpr float c = 0x1.6e4e26p-5f;  // 0.044715
+        constexpr float c_low = 0x1.a9003ep-30f;
+        constexpr float bias = 0x1p23f;
+        constexpr float scale = 0x1p-8f;
+
+        // Carry the low word through the two multiplies and the cubic coefficient.
+        // Rounding the complete argument before reduction loses tail precision.
+        sfpi::vFloat a = sfpi::min(sfpi::abs(sfpi::vFloat(sfpi::dst_reg[0])), 10.1875f);
+        const auto fused = [](sfpi::vFloat x, sfpi::vFloat y, sfpi::vFloat z) {
+            return sfpi::vFloat(__builtin_rvtt_sfpmad(x.get(), y.get(), z.get(), sfpi::SFPMAD_MOD1_OFFSET_NONE));
+        };
+        sfpi::vFloat a2 = a * a;
+        sfpi::vFloat p = fused(c, a2, 1.0f);
+        sfpi::vFloat p_low = fused(c, a2, 1.0f - p);
+        p_low = fused(c, fused(a, a, -a2), p_low);
+        p_low = fused(c_low, a2, p_low);
+        sfpi::vFloat q = a * p;
+        sfpi::vFloat q_low = fused(a, p, -q);
+        q_low = fused(a, p_low, q_low);
+        sfpi::vFloat z = k * q;
+        sfpi::vFloat z_low = fused(k, q, -z);
+        z_low = fused(k, q_low, z_low);
+        z_low = fused(k_low, q, z_low);
+
+        // Adding 2^23 rounds nonnegative z to an integer and encodes it in the mantissa.
+        sfpi::vFloat biased = z + bias;
+        sfpi::vInt exponent = sfpi::vInt(0x4B000087) - sfpi::as<sfpi::vInt>(biased);
+        sfpi::vFloat fraction = -((z - (biased - bias)) + z_low);
+        // Degree-five Chebyshev interpolant for exp2 on [-1/2, 1/2].
+        sfpi::vFloat e = PolynomialEvaluator::eval(
+            fraction, 0x1.000002p+0f, 0x1.62e430p-1f, 0x1.ebf906p-3f, 0x1.c6af6cp-5f, 0x1.3d1070p-7f, 0x1.5f0890p-10f);
+        e *= sfpi::setexp(sfpi::vFloat(1.0f), exponent);
+
+        // Keep exp(-2|u|) scaled until x is in the numerator, so a normal
+        // negative tail result survives even when exp(-2|u|) would flush.
+        sfpi::vFloat p_recip = sfpu_reciprocal_iter<2>(e * scale + 1.0f);
         sfpi::vFloat x = sfpi::dst_reg[0];
-        sfpi::vFloat result = x;
-        v_if(sfpi::abs(x) < 6.0f) {
-            // Compute the stable negative-side factor once, and reflect it for positive x.
-            sfpi::vFloat factor = _sfpu_one_plus_tanh_negative_fp32_(-sfpi::abs(_sfpu_gelu_tanh_u_()));
-            x = sfpi::dst_reg[0];
-            result = factor * (0.5f * x);
-            v_if(x > 0.0f) { result = x - result; }
-            v_endif;
-        }
-        v_elseif(x < -0.0f) {
-            result = sfpi::copysgn(sfpi::vFloat(0.0f), x);
-            v_if(x > -13.375f) {
-                sfpi::vFloat twice_u = _sfpu_gelu_tanh_u_() * 2.0f;
-                result = x_times_exp_negative_tail(sfpi::dst_reg[0], twice_u);
-            }
-            v_endif;
-        }
+        sfpi::vFloat numerator = x;
+        v_if(x < 0.0f) { numerator = (x * e) * scale; }
+        v_endif;
+        sfpi::vFloat result = numerator * p_recip;
+        v_if(x < -10.1875f) { result = sfpi::copysgn(sfpi::vFloat(0.0f), x); }
         v_endif;
         x = sfpi::dst_reg[0];
-        v_if(sfpi::as<sfpi::vInt>(sfpi::abs(x)) > 0x7F800000) { result = x; }
+        sfpi::vInt magnitude_bits = sfpi::as<sfpi::vInt>(x) & 0x7FFFFFFF;
+        v_if(magnitude_bits > 0x7F800000) { result = x; }
         v_endif;
         sfpi::dst_reg[0] = result;
         sfpi::dst_reg++;
@@ -443,11 +470,7 @@ inline void calculate_gelu_tanh() {
 template <bool is_fp32_dest_acc_en = true>
 inline void gelu_tanh_init() {
     math::reset_counters(p_setrwc::SET_ABD_F);
-    if constexpr (is_fp32_dest_acc_en) {
-        tanh_init<false, true>();
-    } else {
-        sfpu_reciprocal_init<false>();
-    }
+    sfpu_reciprocal_init<false>();
 }
 
 // =============================================================================

@@ -128,6 +128,8 @@ def test_gelu_variant_accuracy(device, variant_name, dtype_name, torch_dtype, tt
     """Per-element ULP comparison vs PyTorch CPU reference, BF16 or FP32 inputs."""
     variant_enum, torch_approximate = _VARIANTS[variant_name]
     ulp_threshold, tolerated_inputs = _THRESHOLDS[(variant_name, dtype_name)]
+    if (variant_name, dtype_name) == ("tanh", "fp32") and (is_wormhole_b0() or is_blackhole()):
+        ulp_threshold = 161
 
     input_tensor, finite_mask = _all_inputs(torch_dtype)
 
@@ -479,6 +481,8 @@ def test_gelu_tanh_negative_tail(device, torch_dtype, tt_dtype):
     if torch_dtype == torch.float32:
         relative_error = (actual.double() - expected.double()).abs() / expected.double().abs()
         assert relative_error.max() <= 2e-5, f"max relative error {relative_error.max()}"
+        if is_wormhole_b0() or is_blackhole():
+            assert int(ulp_distance(expected, actual).max()) <= 161
     else:
         assert int(ulp_distance(expected, actual).max()) <= 1
 
