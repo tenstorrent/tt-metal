@@ -30,6 +30,7 @@
 #include <source_location>
 #include <utility>
 
+#include "impl/addressed_allocation/cross_allocator_placement.hpp"
 #include "impl/allocator/allocator.hpp"
 #include "pinned_memory_cache.hpp"
 #include <tt_stl/assert.hpp>
@@ -1298,7 +1299,14 @@ bool MeshDeviceImpl::close_impl(MeshDevice* pimpl_wrapper) {
         // still initialized runs mesh-buffer deallocation during teardown, which hangs on multihost
         // meshes using the hybrid allocator. Cached programs outliving the persistent L1 arena is
         // handled by PersistentL1Arena::Seal's liveness token instead.
-        sub_device_manager_tracker_.reset();
+        std::unique_ptr<SubDeviceManagerTracker> tracker;
+        {
+            // Another thread's allocation at a given address may be reading its allocator.
+            const std::lock_guard<std::mutex> placement_lock(cross_allocator_placement_mutex());
+            tracker = std::exchange(sub_device_manager_tracker_, nullptr);
+        }
+        // With the lock released, since it frees buffers.
+        tracker.reset();
         scoped_devices_.reset();
         is_internal_state_initialized = false;
         if (distributed_context_) {
@@ -2035,6 +2043,14 @@ bool MeshDeviceImpl::initialize_impl(
         drisc_l1_arena_ = ::tt::tt_metal::DriscL1Arena::for_dispatch_engine(
             metal_context().dispatch_mem_map().unused_l1_base() + layout.sender_state_zone_offset(),
             layout.sender_state_zone_bytes());
+    }
+
+    {
+        // From here on, allocations at a given address stay clear of what this mesh holds.
+        const std::lock_guard<std::mutex> placement_lock(cross_allocator_placement_mutex());
+        for (auto* device : local_devices_) {
+            device->add_mesh(pimpl_wrapper->shared_from_this());
+        }
     }
 
     is_internal_state_initialized = true;

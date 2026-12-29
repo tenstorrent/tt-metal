@@ -10,9 +10,11 @@
 
 #include <tt_stl/assert.hpp>
 
+#include "distributed/mesh_device_impl.hpp"
 #include "impl/addressed_allocation/cross_allocator_placement.hpp"
 #include "impl/allocator/allocator.hpp"
 #include "impl/buffers/buffer_sharding_args_impl.hpp"
+#include "impl/device/device_impl.hpp"
 
 namespace tt::tt_metal::experimental::addressed_allocation {
 
@@ -48,52 +50,18 @@ const std::unordered_map<CoreCoord, DeviceAddr>& get_per_core_allocation_address
 
 namespace tt::tt_metal {
 
-namespace {
-
-// Appends every mesh in `mesh`'s tree to `tree`: its root and the root's submeshes, recursively.
-void append_mesh_tree(
-    const distributed::MeshDevice& mesh, std::vector<std::shared_ptr<const distributed::MeshDevice>>& tree) {
-    const distributed::MeshDevice* root = &mesh;
-    while (root->get_parent_mesh()) {
-        root = root->get_parent_mesh().get();
-    }
-    auto visit = [&](const distributed::MeshDevice& node, auto& self) -> void {
-        tree.push_back(node.shared_from_this());
-        for (const auto& submesh : node.get_submeshes()) {
-            self(*submesh, self);
-        }
-    };
-    visit(*root, visit);
-}
-
-// Whether `mesh` has an allocator over `device`. Throws when it does and has a sub-device manager loaded.
-bool spans_device(const distributed::MeshDevice& mesh, const IDevice* device) {
-    const auto devices = mesh.get_devices();
-    // An uninitialized mesh (e.g. the parent from create_unit_meshes) has no allocator.
-    if (!mesh.is_initialized() || std::find(devices.begin(), devices.end(), device) == devices.end()) {
-        return false;
-    }
-    TT_FATAL(
-        mesh.get_active_sub_device_manager_id() == mesh.get_default_sub_device_manager_id(),
-        "Allocation at a given address does not support a loaded sub-device manager");
-    return true;
-}
-
 std::mutex& cross_allocator_placement_mutex() {
     static std::mutex mutex;
     return mutex;
 }
 
-}  // namespace
-
 CrossAllocatorPlacement::CrossAllocatorPlacement(IDevice& device, const AllocatorImpl* own) :
     lock_(cross_allocator_placement_mutex()) {
-    std::vector<IDevice*> chips{&device};
+    std::vector<Device*> chips;
     if (const auto* mesh = dynamic_cast<const distributed::MeshDevice*>(&device)) {
-        chips = mesh->get_devices();
-        append_mesh_tree(*mesh, meshes_);
-    } else if (const auto chip_mesh = device.get_mesh_device()) {
-        append_mesh_tree(*chip_mesh, meshes_);
+        chips = mesh->impl().get_devices();
+    } else {
+        chips.push_back(&dynamic_cast<Device&>(device));
     }
     auto add = [&](const AllocatorImpl* allocator, std::optional<int> mesh_id) {
         const auto is_it = [&](const AllocatorImpl::OtherAllocator& other) { return other.allocator == allocator; };
@@ -101,12 +69,22 @@ CrossAllocatorPlacement::CrossAllocatorPlacement(IDevice& device, const Allocato
             others_.push_back({.allocator = allocator, .mesh_id = mesh_id});
         }
     };
-    for (IDevice* chip : chips) {
+    for (Device* chip : chips) {
         add(chip->allocator_impl().get(), std::nullopt);
-        for (const auto& mesh : meshes_) {
-            if (spans_device(*mesh, chip)) {
-                add(mesh->allocator_impl().get(), mesh->id());
+        for (const auto& listed : chip->meshes()) {
+            auto mesh = listed.lock();
+            if (mesh == nullptr) {
+                continue;
             }
+            // Kept until the lock is released: dropping a last reference closes the mesh, which takes the lock.
+            const auto& impl = meshes_.emplace_back(std::move(mesh))->impl();
+            if (!impl.has_allocator()) {
+                continue;
+            }
+            TT_FATAL(
+                impl.get_active_sub_device_manager_id() == impl.get_default_sub_device_manager_id(),
+                "Allocation at a given address does not support a loaded sub-device manager");
+            add(impl.allocator_impl().get(), impl.id());
         }
     }
 }

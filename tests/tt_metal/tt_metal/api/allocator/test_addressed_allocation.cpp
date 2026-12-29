@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <numeric>
@@ -48,8 +49,10 @@
 #include "distributed/mesh_buffer_placement.hpp"
 #include "distributed/mesh_device_impl.hpp"
 #include "distributed/multihost/single_host_context.hpp"
+#include "impl/addressed_allocation/cross_allocator_placement.hpp"
 #include "impl/allocator/allocator.hpp"
 #include "impl/buffers/buffer_impl.hpp"
+#include "impl/device/device_impl.hpp"
 #include "tests/tt_metal/tt_metal/api/allocator/hybrid_allocator_fixture.hpp"
 #include "tests/tt_metal/tt_metal/common/multi_device_fixture.hpp"
 
@@ -188,6 +191,13 @@ std::shared_ptr<distributed::MeshBuffer> dram_on(
             .buffer_type = BufferType::DRAM,
             .sharding_args = with_address(BufferShardingArgs(), address)},
         &mesh);
+}
+
+// Expects a DRAM placement through `on` at `occupant`'s address to be refused, naming `occupant`.
+void expect_refused(IDevice* on, const distributed::MeshBuffer& occupant) {
+    const std::string error = error_of([&] { dram_on(on, 1, occupant.address()); });
+    const std::string held_by = fmt::format("buffer {} at [{:#x}", occupant.unique_id().value(), occupant.address());
+    EXPECT_TRUE(contains(error, held_by)) << error;
 }
 
 constexpr int kConcurrentRounds = 200;
@@ -805,6 +815,87 @@ TEST_F(AddressedAllocationTest, ConcurrentPlacementsTakeARangeOnce) {
     EXPECT_EQ(place_concurrently(on_mesh, on_core), kOneEachRound);
 }
 
+// A placement reads the meshes over its chips, so another thread adds a submesh or closes one only after the placement.
+TEST_F(AddressedAllocationTest, SubmeshesAreMadeAndClosedBetweenPlacements) {
+    auto& mesh = *this->devices_[0];
+    const auto during_a_placement = [&](const auto& change) {
+        auto placement = std::make_optional<CrossAllocatorPlacement>(mesh, mesh.allocator_impl().get());
+        auto changed = std::async(std::launch::async, change);
+        // `change` takes a small part of this when nothing holds it up.
+        EXPECT_EQ(changed.wait_for(std::chrono::milliseconds(200)), std::future_status::timeout);
+        placement.reset();
+        return changed.get();
+    };
+    const auto submesh = during_a_placement([&] { return mesh.create_submesh(distributed::MeshShape(1, 1)); });
+    EXPECT_TRUE(during_a_placement([&] { return submesh->close(); }));
+}
+
+// A placement leaves out the allocator of a submesh that another thread closes.
+TEST_F(AddressedAllocationTest, PlacementsSucceedWhileSubmeshesClose) {
+    auto& mesh = *this->devices_[0];
+    const DeviceAddr base = free_l1(&mesh, 1);
+    std::atomic<bool> done{false};
+    std::thread closer([&] {
+        for (int round = 0; round < 25; round++) {
+            mesh.create_submesh(distributed::MeshShape(1, 1))->close();
+        }
+        done = true;
+    });
+    std::string error;
+    while (!done && error.empty()) {
+        error = error_of([&] { l1_at(static_cast<IDevice*>(&mesh), base); });
+    }
+    closer.join();
+    EXPECT_EQ(error, "");
+}
+
+// A mesh that closes before its own submesh, or is destroyed, hides neither the meshes above it nor those below it.
+TEST_F(AddressedAllocationTest, PlacementAvoidsEveryMeshWhicheverClosesFirst) {
+    auto& mesh = *this->devices_[0];
+    auto* device = mesh.impl().get_devices()[0];
+    auto outer = mesh.create_submesh(distributed::MeshShape(1, 1));
+    auto middle = outer->create_submesh(distributed::MeshShape(1, 1));
+    auto inner = middle->create_submesh(distributed::MeshShape(1, 1));
+    const auto held = dram_on(mesh, 1);
+    auto inner_held = dram_on(*inner, 1, held->address() + kPage);
+
+    middle->close();
+    expect_refused(inner.get(), *held);
+    // From here no mesh above `inner` leads to it.
+    outer.reset();
+    expect_refused(&mesh, *inner_held);
+
+    inner_held.reset();
+    inner->close();
+    inner.reset();
+    middle.reset();
+    ASSERT_EQ(device->get_mesh_device(), nullptr);
+    expect_refused(device, *held);
+}
+
+// Closing a mesh takes the lock a placement holds, so a placement left with a mesh's last reference drops it
+// afterwards.
+TEST_F(AddressedAllocationTest, PlacementDropsALastReferenceAfterItsLock) {
+    auto& mesh = *this->devices_[0];
+    auto submesh = mesh.create_submesh(distributed::MeshShape(1, 1));
+    const std::weak_ptr<distributed::MeshDevice> dropped = submesh;
+    {
+        const CrossAllocatorPlacement placement(mesh, mesh.allocator_impl().get());
+        submesh.reset();
+        EXPECT_FALSE(dropped.expired());
+    }
+    EXPECT_TRUE(dropped.expired());
+}
+
+TEST_F(AddressedAllocationTest, ChipForgetsDestroyedMeshes) {
+    auto& mesh = *this->devices_[0];
+    for (int round = 0; round < 20; round++) {
+        mesh.create_submesh(distributed::MeshShape(1, 1));
+    }
+    // The mesh and the last submesh.
+    EXPECT_LE(mesh.impl().get_devices()[0]->meshes().size(), 2u);
+}
+
 namespace {
 
 // Two ranks co-owning one mesh, simulated in one process: each is a thread over its own unit mesh, which holds the
@@ -1134,6 +1225,17 @@ TEST_F(AddressedAllocationSystemMeshTest, RefusalNamesAMeshBufferMirroredOnEvery
         named++;
     }
     EXPECT_EQ(named, 1u) << error;
+}
+
+// A mesh that create() made closes before its submesh, which leaves the chips without a mesh.
+TEST_F(AddressedAllocationSystemMeshTest, PlacementAvoidsASubmeshWhoseParentClosedFirst) {
+    auto mesh = this->get_mesh_device();
+    const auto submesh = mesh->create_submesh(MeshShape(1, 1));
+    auto* device = submesh->impl().get_devices()[0];
+    const auto held = dram_on(*submesh, 1);
+    mesh->close();
+    ASSERT_EQ(device->get_mesh_device(), nullptr);
+    expect_refused(device, *held);
 }
 
 }  // namespace tt::tt_metal
