@@ -1,11 +1,13 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Validate the Flash checkpoint conversion against TTNN's existing packer."""
+"""Validate routed checkpoint conversion against TTNN's BFP4_B packer."""
 
+import pytest
 import torch
 
-from models.demos.deepseek_v3_d_p.tests.moe_block.block_cases import _bfp4_round_trip
+from models.demos.deepseek_v3_d_p.tests.moe_block.block_cases import MODELS, SampleExperts, _bfp4_round_trip
+from models.demos.deepseek_v3_d_p.tt.moe_block import routed_weights
 from models.demos.deepseek_v3_d_p.tt.moe_block.routed_weights import (
     CheckpointExperts,
     _closest_grid,
@@ -145,6 +147,29 @@ def test_checkpoint_only_conversion_is_pack_exact_and_uses_the_same_rule_for_eve
     assert torch.equal((w - q).abs(), (w - nearest).abs())
     assert torch.all(((w - q) @ source.direction).abs() <= ((w - nearest) @ source.direction).abs() + 1e-6)
     assert torch.equal(source.weight(1, "w2"), round_projection(w.T))
+
+
+@pytest.mark.parametrize("model", ["mistral_5_flash", "kimi_k3_1"])
+def test_checkpoint_projection_is_order_independent(model, monkeypatch):
+    """Exercise the converter at each latent MoE shape. A cold W2 must not require W1."""
+    weights = SampleExperts(MODELS[model].cfg)
+    down = torch.ones(weights.width["w1"], 1)
+    monkeypatch.setattr(routed_weights, "dominant_input", lambda w: w[:, 0])
+    keys = [(i, name) for i in (0, weights.n - 1) for name in ("w1", "w2")]
+
+    def load(order):
+        weights.read.clear()
+        source = CheckpointExperts(weights, down)
+        result = {}
+        for key in order:
+            result[key] = source.weight(*key)
+            assert ("direction" in vars(source)) == any(name == "w1" for _, name in result)
+        assert weights.read == order
+        return result
+
+    first, last = load(keys), load(keys[::-1])
+    for key, value in first.items():
+        assert torch.equal(value, last[key]) and torch.equal(value, _bfp4_round_trip(value))
 
 
 def test_invalid_projection_and_direction_are_rejected(expect_error):

@@ -353,6 +353,19 @@ def _m4_reference(x, sd):
 ML4_GATE_SCALE = 3.0  # (the random router's logits: std 3 - softmax weights from one-hot-like to spread)
 
 
+class SampleExperts:
+    """Read two BFP4 output groups per projection, retaining the actual K dimension and expert IDs."""
+
+    def __init__(self, cfg):
+        self.n = cfg.NUM_ROUTED_EXPERTS
+        self.width = {"w1": cfg.ROUTED_EXPERT_HIDDEN_SIZE, "w2": cfg.MOE_INTERMEDIATE_SIZE}
+        self.read = []
+
+    def weight(self, expert, name):
+        self.read.append((expert, name))
+        return torch.randn(32, self.width[name], generator=torch.Generator().manual_seed(expert), dtype=torch.bfloat16)
+
+
 def _bfp4_round_trip(w: torch.Tensor) -> torch.Tensor:
     """``w`` [out, in] with the values the block stores: its [in, out] transpose as bfloat4_b tiles (the block's
     ``_host_sources`` and the weight cache), read back as bf16 (exact: bfp4 values are bf16 values)."""
