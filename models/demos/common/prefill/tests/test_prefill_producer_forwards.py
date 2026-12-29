@@ -7,6 +7,7 @@ pushes and bytes) and packed (every forward meets the order contract)."""
 import math
 import random
 import struct
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -412,6 +413,31 @@ def test_packed_respects_max_requests(env, interleave):
     forwards, stats = run(cfg)
     assert stats.completed == 1
     assert [[p.slot_id for p in f] for f in forwards] == [[0]]
+
+
+def test_an_m_rope_model_with_media_sends_the_offset_word(monkeypatch):
+    for name in (
+        "FORWARD_CHUNKS",
+        "H2D_METADATA_SIZE_BYTES",
+        "MEDIA",
+        "MEDIA_MAX_REFS",
+        "ROPE_OFFSET",
+        "ADAPTER",
+        "PASS_SCHEDULE",
+        "NUM_LAYERS",
+        "NUM_ACK_LAYERS",
+        "MTP_LEVELS",
+        "MTP_DECODE_LEVELS",
+    ):
+        monkeypatch.setattr(producer, name, getattr(producer, name))  # restored after the reload below
+    adapter = SimpleNamespace(supports_rope_offset=True, pipeline_schedule=lambda: None)
+    adapter.model_config = SimpleNamespace(NUM_LAYERS=1)
+    monkeypatch.setattr(producer, "selected_adapter", lambda: adapter)
+    monkeypatch.setenv("PREFILL_MODEL", "glm_5_4")
+    monkeypatch.setenv("PREFILL_MEDIA_MAX_REFS", "4")
+    monkeypatch.delenv("PREFILL_FORWARD_TOKENS_BUDGET", raising=False)
+    producer._load_env_config()
+    assert producer.ROPE_OFFSET and producer.H2D_METADATA_SIZE_BYTES == metadata_size_bytes(1, 4, rope_offset=True)
 
 
 def test_import_config_defers_budget_check(monkeypatch, expect_error):

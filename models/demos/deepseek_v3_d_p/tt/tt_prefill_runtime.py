@@ -156,8 +156,8 @@ class TtPrefillRuntimeConfig:
     # opens its mesh with the block's fabric payload (moe_impl.moe_block_fabric_payload_size).
     moe_impl: Optional[str] = None
     media_max_refs: int = 0
-    # The chunk record carries the engine's M-RoPE offset (PREFILL_ROPE_OFFSET), and a later rank's D2D record with
-    # media the chunk's image grids.
+    # The chunk record carries the engine's M-RoPE offset (media on a supports_rope_offset model), and a later rank's
+    # D2D record the chunk's image grids.
     rope_offset: bool = False
 
     @property

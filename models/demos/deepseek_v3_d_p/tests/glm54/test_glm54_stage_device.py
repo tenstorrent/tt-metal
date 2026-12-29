@@ -49,6 +49,7 @@ from models.demos.deepseek_v3_d_p.reference.glm_5_4.mrope import MediaSpan, freq
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import pass_schedule, stage_indexer_types
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import model_fabric_payload, torus_xy_device_params
 from models.demos.deepseek_v3_d_p.tests.glm54.accuracy import BARS, check
+from models.demos.deepseek_v3_d_p.tests.glm54.rotary_tables import check_rotations
 from models.demos.deepseek_v3_d_p.tests.glm54_weights import (
     GLM54ReducedConfig,
     glm54_moe_impl,
@@ -602,18 +603,6 @@ def test_glm54_stages_on_device(mesh_device, device_params, num_links):
     assert not failures, failures
 
 
-def _check_rotations(rt, start, end, phases):
-    """Read the stage's actual table rows before reuse, in physical token order on each TP replica."""
-    local = CHUNK // SP
-    first = start // SP  # all starts in this schedule are slab aligned
-    for key, values in (("cos_matrix", phases.real), ("sin_matrix", phases.imag)):
-        chips = _raw(rt.model.indexed_rope[key])
-        rows = torch.stack([x.reshape(-1, 64)[first : first + local] for x in chips])
-        rows = rows.view(SP, -1, local, 64).transpose(0, 1).flatten(1, 2)[:, : end - start]
-        expected = values[start:end].repeat_interleave(2, dim=-1)
-        torch.testing.assert_close(rows.float(), expected.expand_as(rows), atol=0.004, rtol=0)
-
-
 @_stage_mesh
 @pytest.mark.timeout(0)
 def test_glm54_media_stages(mesh_device, device_params, num_links):
@@ -667,10 +656,10 @@ def test_glm54_media_stages(mesh_device, device_params, num_links):
                         kwargs["loop_handoff"] = extra
                 out = rt.prefill_chunk(x, cache, *record, media_positions=positions, **kwargs)
                 if rep == 0:
-                    _check_rotations(rt, start, end, phases[grid])
+                    check_rotations(rt, start, end, phases[grid], CHUNK, SP)
                     if tag == "fresh" and rig.use_trace:
-                        _check_rotations(rt, CHUNK, 2 * CHUNK, phases[None])
-                        _check_rotations(rt, 2 * CHUNK, tail, phases[None])
+                        check_rotations(rt, CHUNK, 2 * CHUNK, phases[None], CHUNK, SP)
+                        check_rotations(rt, 2 * CHUNK, tail, phases[None], CHUNK, SP)
                 if out is not None:
                     segments = out if isinstance(out, list) else [out]
                     if rep == 0:

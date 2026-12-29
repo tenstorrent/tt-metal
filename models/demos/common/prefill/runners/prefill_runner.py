@@ -286,19 +286,19 @@ NUM_MTP_TOKENS_PER_CHUNK = num_mtp_tokens(MTP_LEVELS)
 NUM_MTP_TOKENS = FORWARD_CHUNKS * NUM_MTP_TOKENS_PER_CHUNK
 TOKEN_ID_BYTES = 4
 _MTP_PAD_AS_INT32 = MTP_PAD_TOKEN_ID - (1 << 32)
-# M-RoPE (PREFILL_ROPE_OFFSET=1, the engine's prefill_rope_offset): the chunk record carries the offset of the media
-# before the chunk.
-ROPE_OFFSET = os.environ.get("PREFILL_ROPE_OFFSET", "0") == "1"
-CHUNK_METADATA_SIZE_BYTES = metadata_size_bytes(FORWARD_CHUNKS, rope_offset=ROPE_OFFSET)
-# Most media items the first rank's H2D metadata lists per forward; the engine must use the same value. Only that
-# metadata grows with it, and with ROPE_OFFSET the D2D record (the image grids); D2H acks (which gain only the offset
-# word) and the indices channel do not.
+# Most media items the first rank's H2D metadata lists per forward; the engine must use the same value.
 MEDIA_MAX_REFS = int(os.environ.get("PREFILL_MEDIA_MAX_REFS", 0))
 assert MEDIA_MAX_REFS >= 0, f"PREFILL_MEDIA_MAX_REFS={MEDIA_MAX_REFS} must be >= 0"
+# A model that positions media by M-RoPE takes the engine's offset with every chunk record whenever it takes media.
+ROPE_OFFSET = bool(MEDIA_MAX_REFS and _CAPABILITIES.supports_rope_offset)
+assert not ROPE_OFFSET or FORWARD_CHUNKS == 1, (
+    f"PREFILL_MEDIA_MAX_REFS={MEDIA_MAX_REFS}: {ADAPTER.name!r} positions media by M-RoPE at one chunk per forward, "
+    f"not PREFILL_FORWARD_TOKENS_BUDGET={FORWARD_TOKENS_BUDGET}"
+)
+CHUNK_METADATA_SIZE_BYTES = metadata_size_bytes(FORWARD_CHUNKS, rope_offset=ROPE_OFFSET)
 H2D_METADATA_SIZE_BYTES = metadata_size_bytes(FORWARD_CHUNKS, MEDIA_MAX_REFS, ROPE_OFFSET)
 
-# With MTP the D2D record carries one provided-levels word per chunk after the chunk metadata. With ROPE_OFFSET and
-# media the chunk's image grids follow (media_grid_words), from the first rank's stored values to every later rank.
+# The D2D record: the chunk metadata, one MTP provided-levels word per chunk, then with ROPE_OFFSET the image grids.
 MTP_LEVEL_WORDS = FORWARD_CHUNKS if MTP_LEVELS else 0
 MEDIA_GRID_WORDS = media_grid_word_count(MEDIA_MAX_REFS) if ROPE_OFFSET else 0
 D2D_METADATA_SIZE_BYTES = CHUNK_METADATA_SIZE_BYTES + 4 * (MTP_LEVEL_WORDS + MEDIA_GRID_WORDS)
@@ -372,9 +372,6 @@ assert not (MTP_LEVELS and DFLASH_ENABLED), "PREFILL_MTP_LEVELS>0 and PREFILL_DF
 assert (
     not MEDIA_MAX_REFS or _CAPABILITIES.supports_media
 ), f"PREFILL_MEDIA_MAX_REFS={MEDIA_MAX_REFS}: model {ADAPTER.name!r} does not take media refs"
-assert (
-    not ROPE_OFFSET or _CAPABILITIES.supports_rope_offset
-), f"PREFILL_ROPE_OFFSET=1: model {ADAPTER.name!r} does not position media by M-RoPE"
 # Traced media: a model that splices under trace (supports_traced_media) and D2H acks, as kimi_k3_1_media.json runs.
 # Packed, the first rank's traced record takes the chunk metadata without the refs (_ack_metadata); at one chunk per
 # forward the runtime copies the received metadata's leading chunk record.
@@ -917,13 +914,8 @@ def _send_metadata_record(outbound, meta: dict) -> ttnn.Tensor:
 
 
 def _ack_metadata(runtime, sockets, meta: dict, d2h_service) -> ttnn.Tensor:
-    """Metadata passed as metadata_msg: on the first rank with media refs or a rank receiving image grids, with D2H acks
-    and one chunk per forward, the chunk's ack record (_layer_ack_record_bytes), refilled every forward (the received
-    metadata also carries the refs or grids); otherwise the received metadata. At several chunks per forward that is
-    not the ack: prefill_forward builds a 12 B record per chunk. A traced packed first rank with media refs
-    (SocketBuffers' pre-allocated ack_record) gets the forward's chunk metadata without the refs instead: the traced
-    runtime copies metadata_msg into its persistent record. A traced rank at one chunk per forward gets the received
-    metadata: the runtime copies its leading record."""
+    """The metadata_msg for this forward: the received metadata, or a refilled record without refs and grids where an
+    eager D2H ack at one chunk per forward, or a traced packed first rank, reads the record itself."""
     if MEDIA_MAX_REFS and FORWARD_CHUNKS == 1 and USE_TRACE:
         return sockets.metadata
     if MEDIA_MAX_REFS and FORWARD_CHUNKS > 1 and sockets.ack_record is not None and runtime.config.is_first_rank:
@@ -1650,7 +1642,7 @@ def _print_config() -> None:
         ("PREFILL_MTP_LEVELS", f"{MTP_LEVELS} (adapter.supports_mtp={ADAPTER.supports_mtp})"),
         ("PREFILL_MTP_DECODE_LEVELS", str(MTP_DECODE_LEVELS)),
         ("PREFILL_MEDIA_MAX_REFS", f"{MEDIA_MAX_REFS} (H2D metadata {H2D_METADATA_SIZE_BYTES} B)"),
-        ("PREFILL_ROPE_OFFSET", f"{int(ROPE_OFFSET)} (D2D metadata {D2D_METADATA_SIZE_BYTES} B)"),
+        ("ROPE_OFFSET", f"{ROPE_OFFSET} (D2D metadata {D2D_METADATA_SIZE_BYTES} B)"),
         ("PREFILL_USE_TRACE", f"{USE_TRACE} (trace_region={_TRACE_REGION_SIZE >> 20} MB)"),
         ("PREFILL_TP_SHARD_KV", str(TP_SHARD_KV)),
         ("PREFILL_INDEXER_CACHE_DTYPE", str(INDEXER_CACHE_DTYPE) if INDEXER_CACHE_DTYPE is not None else "default"),
@@ -1727,7 +1719,6 @@ def _assert_ranks_agree_on_config(rank: int, num_ranks: int) -> None:
         "PREFILL_MIGRATION_EXPORT_TO_FILE": migration_file_export_enabled(),
         "PREFILL_HYBRID_PAGE_POOL_V2": HYBRID_PAGE_POOL_V2,
         "PREFILL_MEDIA_MAX_REFS": MEDIA_MAX_REFS,
-        "PREFILL_ROPE_OFFSET": ROPE_OFFSET,
         "PREFILL_MASTER_RANK": int(os.environ.get("PREFILL_MASTER_RANK", "0")),
         # Only the master rank writes it, and a rank started without it would skip the write unnoticed.
         model_descriptor.PATH_ENV: os.environ.get(model_descriptor.PATH_ENV, ""),

@@ -331,6 +331,33 @@ def test_first_rank_forwards_the_grids_its_forward_read(monkeypatch, mtp):
     assert runner._sends_host_record(False)
 
 
+@pytest.mark.parametrize("mtp", [0, 1])
+def test_later_rank_passes_the_received_offset_and_grids_to_its_forward(monkeypatch, mtp):
+    """The offset and grids a later rank decodes from the D2D record reach its prefill_chunk, as the first rank's
+    stored values gave them."""
+    _configure_rope_offset(monkeypatch, mtp)
+    monkeypatch.setattr(runner.ttnn, "get_device_tensors", lambda raw: [raw])
+    monkeypatch.setattr(runner.ttnn, "to_torch", lambda raw: torch.frombuffer(bytearray(raw), dtype=torch.uint8))
+    monkeypatch.setattr(runner.ttnn, "deallocate", lambda t: None)
+    monkeypatch.setattr(runner, "_d2d_send", lambda *args, **kw: None)
+    seen = []
+
+    class _Runtime:
+        config = SimpleNamespace(is_first_rank=False, is_last_rank=False, use_trace=False)
+        mesh_device = None
+
+        def prefill_chunk(self, inp, kv, **kwargs):
+            seen.append((kwargs["rope_offset"], kwargs["media_grids"]))
+            return inp
+
+    sent = {**runner._meta_from_words([3, 512, C, -240]), "media_grids": ((400, 4, 8),), "provided_levels": 2}
+    raw = runner._metadata_record_words(sent).numpy().tobytes()
+    meta = runner._decode_metadata(raw, with_provided_levels=bool(mtp), with_media_grids=True)
+    outbound = runner.D2DBoundary(activation=SimpleNamespace(release_fabric_links=lambda: None))
+    runner._compute_and_send(_Runtime(), None, 1, 0, "activation", meta, outbound, runner.SocketBuffers(metadata=None))
+    assert seen == [(-240, ((400, 4, 8),))]
+
+
 def test_first_rank_refuses_a_bad_forward(loop, expect_error):
     split = [PrefillChunk(0, 0, C), PrefillChunk(1, 0, C), PrefillChunk(0, C, 2 * C)]
     with expect_error(ValueError, "two separate runs"):

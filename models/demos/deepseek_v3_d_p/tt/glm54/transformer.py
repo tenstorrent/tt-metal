@@ -382,7 +382,7 @@ class TtGlm54Transformer(TtPrefillTransformer):
             # plan_media_splice places rows by the block-cyclic chunk layout; a balanced layout reorders positions.
             raise ValueError("a media splice needs the block-cyclic layout; is_balanced=True does not take media")
 
-    def _splice_media(self, hidden, chunks, media_refs, rows_of=None):
+    def _splice_media(self, hidden, chunks, media_refs, rows_of):
         """``hidden`` (the embedding, ``[1, 1, rows, emb/tp]``) with the image rows of ``media_refs`` at their
         positions (``stage_media``)."""
         rows = hidden.shape[2]
@@ -414,11 +414,11 @@ class TtGlm54Transformer(TtPrefillTransformer):
             by_position=True,
         )
 
-    def fetch_images(self, chunks, media_refs, with_grids: bool = False) -> tuple:
-        """The refs whose rows can be served and ``rows_of`` for stage_media, read from ``media_embedding_reader``, and
-        with ``with_grids`` each such ref's (start, rows, columns) from its stored value's header. A chunk whose rows
-        cannot be served, or with ``with_grids`` a value without a grid, keeps its token embeddings and fails alone
-        (fetch_media, report_failed)."""
+    def fetch_images(self, chunks, media_refs) -> tuple:
+        """The refs whose rows can be served, ``rows_of`` for stage_media, and each such ref's (start, rows, columns)
+        from its stored value's header, read from ``media_embedding_reader``. A chunk whose rows cannot be served, or
+        with a value without a matching grid, keeps its token embeddings and fails alone (fetch_media,
+        report_failed)."""
         self._check_media()
         if self.media_embedding_reader is None:
             raise ValueError("media refs need a media_embedding_reader")
@@ -426,25 +426,22 @@ class TtGlm54Transformer(TtPrefillTransformer):
 
         def decode(key, buf):
             got = rows(key, buf)
-            if with_grids:
-                grid = grids[key] = media_format.Header.read(buf).grid
-                if grid is None:
-                    raise ValueError(f"media key {key.hex()} has no token grid")
-                if grid[0] * grid[1] != len(got):
-                    raise ValueError(f"grid {grid[0]}x{grid[1]} does not hold the stored value's {len(got)} tokens")
+            grid = grids[key] = media_format.Header.read(buf).grid
+            if grid is None:
+                raise ValueError(f"media key {key.hex()} has no token grid")
+            if grid[0] * grid[1] != len(got):
+                raise ValueError(f"grid {grid[0]}x{grid[1]} does not hold the stored value's {len(got)} tokens")
             return got
 
         refs, rows_of, failed = fetch_media(
             self.media_embedding_reader, media_refs, decode, self.chunk_failure_sink, self.media_failures
         )
         report_failed(chunks, failed, self.chunk_failure_sink, self.media_failures)
-        return refs, rows_of, tuple((r.start_pos, *grids[r.media_key]) for r in refs) if with_grids else ()
+        return refs, rows_of, tuple((r.start_pos, *grids[r.media_key]) for r in refs)
 
-    def stage_media(self, chunks, media_refs, rows_of=None) -> bool:
-        """Write the image rows of ``media_refs`` into the splice's buffers, or clear them when no ref has rows; returns
-        whether any ref has rows. ``rows_of(ref)`` gives a ref's rows; by default they are fetched (fetch_images)."""
-        if media_refs and rows_of is None:
-            media_refs, rows_of, _ = self.fetch_images(chunks, media_refs)
+    def stage_media(self, chunks, media_refs, rows_of) -> bool:
+        """Write the image rows of ``media_refs``, ``rows_of(ref)`` each (fetch_images), into the splice's buffers, or
+        clear them when there are no refs; returns whether there are."""
         if media_refs:
             sp = tuple(self.mesh_device.shape)[self.sp_axis]
             rows = self._media_rows // len(chunks)
