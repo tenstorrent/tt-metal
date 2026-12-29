@@ -28,6 +28,20 @@ using ttml::metal::ops::relay_sdpa_bw::RelayScheduleMode;
 
 constexpr uint32_t kMaxCores = 140U;
 
+TEST(RelayScheduleTest, NeighborRoutingChoosesShorterDirectedPath) {
+    using ttml::metal::ops::relay_sdpa_bw::relay_neighbor_noc;
+    // A non-square torus distinguishes x and y when a folded ring crosses a row turn.
+    constexpr int32_t width = 17, height = 12;
+    for (int32_t dx = 1 - width; dx < width; ++dx) {
+        for (int32_t dy = 1 - height; dy < height; ++dy) {
+            const int32_t forward = (width + dx) % width + (height + dy) % height;
+            const int32_t reverse = (width - dx) % width + (height - dy) % height;
+            EXPECT_EQ(relay_neighbor_noc(dx, dy, width, height), forward <= reverse ? 0U : 1U)
+                << "dx=" << dx << ", dy=" << dy;
+        }
+    }
+}
+
 TEST(RelayScheduleTest, CausalVisitsEveryPairOnceWithSwitchesAndNeighbors) {
     for (uint32_t C = 2U; C <= kMaxCores; ++C) {
         const RelaySchedule s(C, RelayScheduleMode::Causal);

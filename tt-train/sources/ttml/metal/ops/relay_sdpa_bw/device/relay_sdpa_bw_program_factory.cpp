@@ -150,15 +150,16 @@ void add_kernels(
     const tensor_return_value_t& output) {
     const auto& [dq, dk, dv] = output;
     const uint32_t d = t.query.logical_shape()[-1];
-    // Writer takes RISCV_0/NOC_0 so its loopback endpoint multicast uses the default NOC_0 coordinate order while
-    // reader takes RISCV_1/NOC_1.
+    // Both RISCs need dynamic mode for per-neighbor routing. Keep the writer's endpoint multicast on NOC_0.
     auto reader = make_kernel_descriptor(
         kReaderKernelPath,
         region,
         reader_compile_args(plan, t, dq),
         /*defines=*/{},
         tt::tt_metal::DataMovementConfigDescriptor{
-            .processor = tt::tt_metal::DataMovementProcessor::RISCV_1, .noc = tt::tt_metal::NOC::NOC_1});
+            .processor = tt::tt_metal::DataMovementProcessor::RISCV_1,
+            .noc = tt::tt_metal::NOC::NOC_1,
+            .noc_mode = tt::tt_metal::NOC_MODE::DM_DYNAMIC_NOC});
     reader.emplace_common_runtime_args(
         {t.query.buffer(), t.grad_output.buffer(), t.score_seed.buffer(), t.row_scalar.buffer(), dq.buffer()});
     auto writer = make_kernel_descriptor(
@@ -167,7 +168,9 @@ void add_kernels(
         writer_compile_args(plan, t, dk, dv),
         /*defines=*/{},
         tt::tt_metal::DataMovementConfigDescriptor{
-            .processor = tt::tt_metal::DataMovementProcessor::RISCV_0, .noc = tt::tt_metal::NOC::NOC_0});
+            .processor = tt::tt_metal::DataMovementProcessor::RISCV_0,
+            .noc = tt::tt_metal::NOC::NOC_0,
+            .noc_mode = tt::tt_metal::NOC_MODE::DM_DYNAMIC_NOC});
     writer.emplace_common_runtime_args({t.key.buffer(), t.value.buffer(), dk.buffer(), dv.buffer()});
     desc.kernels.push_back(std::move(reader));
     desc.kernels.push_back(std::move(writer));

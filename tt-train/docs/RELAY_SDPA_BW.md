@@ -36,7 +36,7 @@ Under a **causal mask**, only the lower triangle of `(row i, col j)` block pairs
 
 1. **Every core stays busy at every timestep:** balance the causal triangle so no core sits idle waiting on heavier columns.
 2. **Zero `dQ_i` conflicts:** at any timestep, no two cores ever work on the same row `i` — eliminating `atomicAdd` completely.
-3. **1-hop neighbor packet sharing:** query row packets `R_i = (Q_i, dO_i, L_i, D_i, dQ_i)` pass directly from one core to a **physical neighbor** over the NoC from timestep `t` to `t + 1`, keeping row data on chip instead of bouncing through DRAM.
+3. **1-hop neighbor packet sharing:** consecutive visits to a row keep its packet on the same core or pass it to an adjacent worker on the grid, avoiding a DRAM round trip.
 4. **Stationary K/V columns in L1:** each core holds its K/V column in local L1 and swaps it with DRAM as rarely as possible.
 
 The parity-snake schedule satisfies all four at once over `T = 2C` sequence blocks and `T + 1` timesteps:
@@ -47,9 +47,9 @@ For the closed-form schedule equations and formal proofs of balance, 1-hop local
 
 ### Full attention
 
-With `is_causal=False` (`AttentionMaskType::None` in Metal), every query attends to every key. All columns have the same amount of work, so each core keeps **one K/V column** in L1. The row packets move around a closed ring of 1-hop NoC transfers ([§3.2](#32-serpentine-core-placement-and-scoped-multicasts)), carrying `dQ` as before. No column pairing, K/V swaps or intermediate `dQ` spills are needed.
+With `is_causal=False` (`AttentionMaskType::None` in Metal), every query attends to every key. All columns have the same amount of work, so each core keeps **one K/V column** in L1. The row packets move around a [ring](#32-serpentine-core-placement-and-scoped-multicasts), carrying `dQ` as before. No column pairing, K/V swaps or intermediate `dQ` spills are needed.
 
-Follow **R8** below: it starts on C8, wraps to C1 and finishes on C7, which writes the completed `dQ` to DRAM.
+The animation illustrates the folded layout. Follow **R8**: it starts on C8, wraps to C1 and finishes on C7, which writes the completed `dQ` to DRAM.
 
 ![Full attention: eight query packets visit all eight K/V columns in eight steps](images/relay_sdpa_bw_full.gif)
 
@@ -102,7 +102,7 @@ Grid (12 x 10): 3 groups across x 5 groups down = 15 core groups (120/120 cores)
 
 This layout preserves two hardware properties simultaneously:
 
-1. **Every relay hop is 1 physical NoC hop:** adjacent snake indices `(k, k + 1)` are always horizontally adjacent within a row or vertically adjacent at row turns (`C8 → C7` above), so packets never cross another group's rectangle.
+1. **Adjacent workers:** consecutive snake indices are horizontal neighbors within a row or vertical neighbors at row turns (`C8 → C7` above). A grid hop need not be a single physical link.
 2. **Scoped `E1`/`E2` multicasts:** Each group is a single axis-aligned `CoreRange`, so `C1` and `C2` publish `E1`/`E2` with one `noc_semaphore_set_multicast_loopback_src` targeting only their own `w × h` bounding box — groups are completely independent.
 
 **Full attention** needs a closed ring, so `relay_core_of` places cores `1..C` along a **closed 1-hop loop** instead: row 0 left to right, a serpentine over columns `1..w-1` of rows `1..h-1`, then back up column 0 (transposed when only `w` is even). A `4 × 2` group becomes:
@@ -179,12 +179,12 @@ Within each KV head's inner loop `gi ∈ [0, group_size)`, writer and compute de
 
 ### 5.1 RISC and NoC Partitioning
 
-Each core runs three concurrent kernels with statically separated NoCs to prevent contention between row-packet traffic and column/endpoint traffic:
+For both causal and full attention, the reader chooses a NoC once per neighbor at startup. It compares the two wraparound distances in translated worker coordinates (`NOC_0` increases x and y, `NOC_1` decreases them). This estimates the shorter path; harvested cores can change physical distances. Packet data and `Ready` use the same route. The receiver chooses its return route for credits independently.
 
 ```text
-                    DRAM (Q, dO, L, D, dQ)           Neighbor cores (prev / next on snake)
+                    DRAM (Q, dO, L, D, dQ)           Neighbor cores (snake or ring)
                              ▲                                        ▲
-                             │ NOC_1                                  │ NOC_1 (packets + credits)
+                             │ NOC_1                                  │ NOC_0 or NOC_1 (packets + credits)
                     ┌────────┴────────────────────────────────────────┴────────┐
                     │                RISCV_1 : Reader Kernel                   │
                     │  • Receive / DRAM-load row packets into 2-slot ping-pong │
@@ -207,7 +207,7 @@ Each core runs three concurrent kernels with statically separated NoCs to preven
                                              DRAM (K, V, dK, dV) + Group Mcast (E1, E2)
 ```
 
-Writer uses `RISCV_0 / NOC_0` so its loopback multicast (`noc_semaphore_set_multicast_loopback_src`) matches `NOC_0`'s default `(x0, y0) → (x1, y1)` coordinate ordering, while reader uses `RISCV_1 / NOC_1`.
+Both dataflow kernels use `DM_DYNAMIC_NOC`. Reader DRAM traffic stays on `NOC_1`; writer DRAM traffic and causal endpoint multicasts stay on `NOC_0`.
 
 ### 5.2 Double-Buffered Credit Flow Control and Overlap
 
@@ -226,7 +226,7 @@ Eight semaphores per core coordinate the pipeline:
 Key overlap techniques inside the step loop:
 
 - **Split-TRID K/V loads:** Writer issues `K` on `TRID 1` and `V` on `TRID 2`, pushing `K` as soon as `TRID 1` finishes so compute transposes `K → K^T` while `V` is still streaming from DRAM.
-- **Early immutable forwarding:** As soon as step `s`'s packet arrives and the neighbor's credit is available, reader immediately forwards the immutable fields `(Q, dO, stat_block)` over `NOC_1` **while compute is still running**; once `cb_grad_query_out` is pushed, only `dQ` and the `Ready` inline write remain on the critical path.
+- **Early immutable forwarding:** Once the neighbor's slot is available, the reader sends `Q` and `dO` while compute runs. It forwards packed statistics early if already available, otherwise with `dQ`. The reader drains the selected NoC before publishing `Ready` and both NoCs before releasing the slot.
 - **Next-step DRAM prefetch:** Right after receiving step `s`'s packet, if step `s + 1` starts a DRAM streak on this core, reader prefetches step `s + 1`'s immutable fields into the alternate ping-pong slot while step `s` computes.
 - **Pack-thread SFPU overlap:** On Blackhole, `compute_scores` runs the `exp` and `P' * (dP - D)` SFPU operations directly on `TRISC_PACK` (`pack_sfpu::softmax_grad`) so `TRISC_MATH` can immediately start the next score group's matmuls on the other half of DST.
 
@@ -263,7 +263,7 @@ Every core allocates 22 circular buffers (with 3 aliased seed/output pairs so co
 | `.../device/relay_sdpa_bw_device_operation.{hpp,cpp}` | TTNN device operation validation, output tensor specs (`FLOAT32` `dQ, dK, dV`), launch |
 | `.../device/relay_sdpa_bw_program_factory.{hpp,cpp}` | Program descriptor assembly, per-group strided runtime args, `override_runtime_arguments` |
 | `.../device/kernels/dataflow/relay_dataflow_utils.hpp` | Transposed causal mask fill, FP32 → `(hi, lo)` BF16 statistic split/expand, page read/write helpers |
-| `.../device/kernels/dataflow/relay_sdpa_bw_reader.cpp` | `RISCV_1 / NOC_1` row-packet relay, DRAM loads/spills, `E1`/`E2` waits, credit flow control, prefetch |
+| `.../device/kernels/dataflow/relay_sdpa_bw_reader.cpp` | `RISCV_1` per-neighbor NoC routing, DRAM loads/spills, `E1`/`E2` waits, credit flow control, prefetch |
 | `.../device/kernels/dataflow/relay_sdpa_bw_writer.cpp` | `RISCV_0 / NOC_0` `K/V` loads, stat gather/expand, deferred `dK/dV` seeds, flushes, `E1`/`E2` multicast |
 | `.../device/kernels/compute/relay_sdpa_bw_compute.cpp` | `TRISC0–2` transposed FlashAttention-2 backward, pack-thread SFPU `exp`/`mul`, L1 accumulation |
 | `tt-train/tests/ops/relay_schedule_test.cpp` | Host schedule & layout invariant tests (schedule, snake locality, endpoint spills, serpentine coordinates, region packing) |

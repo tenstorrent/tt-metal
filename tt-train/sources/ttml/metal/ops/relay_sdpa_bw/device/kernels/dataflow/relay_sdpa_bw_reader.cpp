@@ -53,20 +53,42 @@ constexpr uint32_t ready_sem_id(uint32_t slot) {
     return slot == 0U ? kReady0Sem : kReady1Sem;
 }
 
+struct Neighbor {
+    uint32_t x;
+    uint32_t y;
+    uint8_t noc;
+
+    uint64_t addr(uint32_t l1_addr) const {
+        return get_noc_addr(x, y, l1_addr, noc);
+    }
+
+    void signal(uint32_t sem, uint32_t tag) const {
+        noc_inline_dw_write(addr(get_semaphore(sem)), tag, /*be=*/0xF, noc);
+    }
+};
+
+Neighbor make_neighbor(uint32_t x, uint32_t y) {
+    const int32_t dx = static_cast<int32_t>(x) - my_x[0];
+    const int32_t dy = static_cast<int32_t>(y) - my_y[0];
+    return {x, y, ttml::metal::ops::relay_sdpa_bw::relay_neighbor_noc(dx, dy, noc_size_x, noc_size_y)};
+}
+
 // Steps of all heads run as one schedule: global step s is local step s mod (kLastStep + 1) of head
 // s / (kLastStep + 1). Semaphore tags and slot parities count global steps.
 struct Core {
     uint32_t id;
     uint32_t prev;
-    uint32_t prev_x;
-    uint32_t prev_y;
-    uint32_t next_x;
-    uint32_t next_y;
+    Neighbor prev_route;
+    Neighbor next_route;
     uint32_t first_kv;
     uint32_t num_kv;
     uint32_t kv_stride;
     uint32_t group_size;
     uint32_t last_step;
+
+    const Neighbor& route(uint32_t neighbor) const {
+        return neighbor == prev ? prev_route : next_route;
+    }
 };
 
 // Slot-0 addresses of the packet buffers. Every core allocates the same CBs on the same range, so a local slot
@@ -114,10 +136,8 @@ Core read_core_args() {
     return {
         id,
         kSchedule.prev_neighbor(id),
-        get_arg_val<uint32_t>(1),
-        get_arg_val<uint32_t>(2),
-        get_arg_val<uint32_t>(3),
-        get_arg_val<uint32_t>(4),
+        make_neighbor(get_arg_val<uint32_t>(1), get_arg_val<uint32_t>(2)),
+        make_neighbor(get_arg_val<uint32_t>(3), get_arg_val<uint32_t>(4)),
         first_kv,
         num_kv,
         kv_stride,
@@ -156,11 +176,6 @@ uint32_t row_page(uint32_t bh, uint32_t i) {
 
 uint32_t stat_page(uint32_t bh, uint32_t i) {
     return (bh * kT + i - 1U) * kBt;
-}
-
-uint64_t neighbor_addr(const Core& core, uint32_t neighbor, uint32_t l1_addr) {
-    return neighbor == core.prev ? get_noc_addr(core.prev_x, core.prev_y, l1_addr)
-                                 : get_noc_addr(core.next_x, core.next_y, l1_addr);
 }
 
 template <typename Rows>
@@ -230,27 +245,25 @@ bool prefetch_next_packet(
     return true;
 }
 
-template <typename DstAddr>
-void early_forward_immutable(const Layout& layout, uint32_t s, bool stat_ready, DstAddr dst_addr) {
+void early_forward_immutable(const Layout& layout, uint32_t s, bool stat_ready, const Neighbor& peer) {
     const Slot src = slot_of(layout, s % 2U);
     const Slot dst = slot_of(layout, (s + 1U) % 2U);
     const uint32_t packet_bytes = kRowTiles * layout.tile_bytes;
-    noc_async_write(src.query, dst_addr(dst.query), packet_bytes);
-    noc_async_write(src.grad_output, dst_addr(dst.grad_output), packet_bytes);
+    noc_async_write(src.query, peer.addr(dst.query), packet_bytes, peer.noc);
+    noc_async_write(src.grad_output, peer.addr(dst.grad_output), packet_bytes, peer.noc);
     if (stat_ready) {
-        noc_async_write(src.stat_block, dst_addr(dst.stat_block), kBt * kStatBlockBytes);
+        noc_async_write(src.stat_block, peer.addr(dst.stat_block), kBt * kStatBlockBytes, peer.noc);
     }
 }
 
-template <typename DstAddr>
-void finish_forward_grad_query(const Layout& layout, uint32_t s, bool stat_sent, DstAddr dst_addr) {
+void finish_forward_grad_query(const Layout& layout, uint32_t s, bool stat_sent, const Neighbor& peer) {
     const Slot src = slot_of(layout, s % 2U);
     const Slot dst = slot_of(layout, (s + 1U) % 2U);
     if (!stat_sent) {
-        noc_async_write(src.stat_block, dst_addr(dst.stat_block), kBt * kStatBlockBytes);
+        noc_async_write(src.stat_block, peer.addr(dst.stat_block), kBt * kStatBlockBytes, peer.noc);
     }
-    noc_async_write(src.grad_query, dst_addr(dst.grad_query), kRowTiles * layout.grad_tile_bytes);
-    noc_async_write_barrier();
+    noc_async_write(src.grad_query, peer.addr(dst.grad_query), kRowTiles * layout.grad_tile_bytes, peer.noc);
+    noc_async_write_barrier(peer.noc);
 }
 
 template <typename DstAddr>
@@ -282,15 +295,14 @@ void start_forward_to_neighbor(const Core& core, const Layout& layout, uint32_t 
         const uint32_t credit_sem = receiver == core.prev ? kCreditFromPrevSem : kCreditFromNextSem;
         noc_semaphore_wait_min(get_sem_ptr(credit_sem), u + 1U);
     }
-    early_forward_immutable(layout, s, stat_ready, [&](uint32_t addr) { return neighbor_addr(core, receiver, addr); });
+    early_forward_immutable(layout, s, stat_ready, core.route(receiver));
 }
 
 void finish_forward_to_neighbor(const Core& core, const Layout& layout, uint32_t receiver, uint32_t s, bool stat_sent) {
     const uint32_t u = s + 1U;
-    finish_forward_grad_query(
-        layout, s, stat_sent, [&](uint32_t addr) { return neighbor_addr(core, receiver, addr); });
-    const uint32_t ready_addr = static_cast<uint32_t>(get_semaphore(ready_sem_id(u % 2U)));
-    noc_inline_dw_write(neighbor_addr(core, receiver, ready_addr), u + 1U);
+    const auto& peer = core.route(receiver);
+    finish_forward_grad_query(layout, s, stat_sent, peer);
+    peer.signal(ready_sem_id(u % 2U), u + 1U);
 }
 
 template <typename Rows>
@@ -322,11 +334,17 @@ void send_packet(
     cb_pop_front(cb_grad_query_out, kRowTiles);
 }
 
-// The barrier completes the forward's readiness write before the slot is released.
+// Ready and credit writes can target different neighbors on different NoCs.
+void drain_neighbor_writes() {
+    noc_async_write_barrier(0U);
+    noc_async_write_barrier(1U);
+}
+
+// Complete the forward's readiness write before releasing the slot.
 void release_slot(const Core& core, uint32_t s) {
     cb_wait_front(cb_slot_release, 1U);
     cb_pop_front(cb_slot_release, 1U);
-    noc_async_write_barrier();
+    drain_neighbor_writes();
     const uint32_t u = s + 2U;
     if (u > core.last_step) {
         return;
@@ -336,8 +354,7 @@ void release_slot(const Core& core, uint32_t s) {
         return;
     }
     const uint32_t credit_sem = producer == core.prev ? kCreditFromNextSem : kCreditFromPrevSem;
-    const uint32_t credit_addr = static_cast<uint32_t>(get_semaphore(credit_sem));
-    noc_inline_dw_write(neighbor_addr(core, producer, credit_addr), u + 1U);
+    core.route(producer).signal(credit_sem, u + 1U);
 }
 
 }  // namespace
@@ -369,5 +386,5 @@ void kernel_main() {
             }
         }
     }
-    noc_async_write_barrier();
+    drain_neighbor_writes();
 }

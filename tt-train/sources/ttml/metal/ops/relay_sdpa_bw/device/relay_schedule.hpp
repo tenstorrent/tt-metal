@@ -12,6 +12,14 @@ constexpr uint32_t kNoColumn = 0U;
 constexpr uint32_t kNoCore = 0U;
 constexpr uint32_t kNoTimestep = 0xFFFFFFFFU;
 
+// Estimate both directed torus paths in translated worker coordinates. A diagonal transfer must use
+// the same NoC for both axes. Harvesting can make the physical distances differ from this estimate.
+constexpr uint8_t relay_neighbor_noc(int32_t dx, int32_t dy, int32_t width, int32_t height) {
+    const int32_t noc0 = (dx < 0 ? width + dx : dx) + (dy < 0 ? height + dy : dy);
+    const int32_t noc1 = (dx > 0 ? width - dx : -dx) + (dy > 0 ? height - dy : -dy);
+    return noc0 <= noc1 ? 0U : 1U;
+}
+
 // Bytes per packed tile-row statistic block (32 bf16 hi + 32 bf16 lo for each of score_seed and -D = 256 B).
 constexpr uint32_t kStatBlockBytes = 256U;
 
