@@ -51,7 +51,21 @@ With `mask=None, is_causal=False` (`AttentionMaskType::None` in Metal), every qu
 
 An explicit mask overrides `is_causal` with `SDPABackward.Default`. `SDPABackward.Relay` rejects explicit masks.
 
-The animation illustrates the folded layout. Follow **R8**: it starts on C8, wraps to C1 and finishes on C7, which writes the completed `dQ` to DRAM.
+**Schedule.** At step `0`, each packet starts on its matching core. All packets advance one core around the ring per step. After `C` steps, every packet has visited all `C` K/V columns exactly once. Its last core writes the completed `dQ` to DRAM instead of forwarding it again.
+
+**Why fold the ring?** Placing cores in ring order along the serpentine path would put the wraparound pair at opposite ends. Instead, interleave the outward and return legs. For eight cores:
+
+```text
+Path position:   0   1   2   3   4   5   6   7
+Core on path:   C1  C8  C2  C7  C3  C6  C4  C5
+
+Ring order:     C1 → C2 → C3 → C4 → C5 → C6 → C7 → C8 → C1
+Path positions:  0 →  2 →  4 →  6 →  7 →  5 →  3 →  1 →  0
+```
+
+Each leg advances by two path positions. The turns (`C4 → C5` and `C8 → C1`) span just one. Each transfer goes directly to the next ring core; the skipped worker does not forward the packet. This bounds distance **along the path**, not the number of physical NoC links.
+
+In the animation, follow **R8**: it starts on C8, wraps to C1 and finishes on C7.
 
 ![Full attention: eight query packets visit all eight K/V columns in eight steps](images/relay_sdpa_bw_full.gif)
 
@@ -260,7 +274,7 @@ Every core allocates 22 circular buffers (with 3 aliased seed/output pairs so co
 | `.../device/kernels/dataflow/relay_sdpa_bw_writer.cpp` | `RISCV_0 / NOC_0` `K/V` loads, stat gather/expand, deferred `dK/dV` seeds, flushes, `E1`/`E2` multicast |
 | `.../device/kernels/compute/relay_sdpa_bw_compute.cpp` | `TRISC0–2` transposed FlashAttention-2 backward, pack-thread SFPU `exp`/`mul`, L1 accumulation |
 | `tt-train/tests/ops/relay_schedule_test.cpp` | Host schedule & layout invariant tests (schedule, snake locality, endpoint spills, serpentine coordinates, region packing) |
-| `tt-train/tests/ops/relay_sdpa_bw_op_test.cpp` | Host GQA assignment tests + on-device correctness/cache/validation tests against an FP64 reference across causal MHA/GQA shapes and block sizes |
+| `tt-train/tests/ops/relay_sdpa_bw_op_test.cpp` | Host GQA assignment tests, on-device cache and validation tests, and FP64 gradient checks for causal and full MHA/GQA |
 
 ### Current Scope and Constraints
 
