@@ -457,7 +457,7 @@ class Checkpoints:
     def save(self, trainer: Any, path: Optional[str] = None) -> str:
         """The trainer's ``checkpoint_saver``: write ``<output_dir>/ckpt-step-<N>`` for its current step; returns it."""
         from ttml.formats import hf
-        from ttml.formats.peft import export_peft
+        from ttml.formats.peft import ADAPTER_CONFIG_NAME, ADAPTER_WEIGHTS_NAME, export_peft
 
         settings, built = self.settings, self.built
         if settings.format in ("peft", "hf") and built is None:
@@ -488,6 +488,10 @@ class Checkpoints:
             )
         elif settings.format == "hf":
             hf.export(built.base, directory, hf_source_dir=built.hf_source_dir, spec=built.hf_spec)
+            for name in (ADAPTER_CONFIG_NAME, ADAPTER_WEIGHTS_NAME, "adapter_model.bin"):
+                stale_peft = directory / name
+                if stale_peft.is_symlink() or stale_peft.is_file():
+                    stale_peft.unlink()
         if not settings.saves_state:
             stale_state = directory / STATE_DIR
             if stale_state.is_symlink() or stale_state.is_file():
@@ -508,10 +512,11 @@ class Checkpoints:
         _write_json_atomic(directory / TRAINER_STATE, state)
         if settings.keep_last is not None:
             keep_resolved = directory.resolve()
-            complete = [(s, p) for s, p in self.checkpoints() if self._is_complete_checkpoint(p)]
-            for _, old in complete[: -settings.keep_last]:
-                if old.resolve() == keep_resolved:
-                    continue
+            others = [
+                p for _, p in self.checkpoints() if p.resolve() != keep_resolved and self._is_complete_checkpoint(p)
+            ]
+            keep_others = settings.keep_last - 1
+            for old in others if keep_others <= 0 else others[:-keep_others]:
                 shutil.rmtree(old, ignore_errors=True)
         return str(directory)
 

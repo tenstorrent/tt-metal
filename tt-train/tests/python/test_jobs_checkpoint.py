@@ -291,8 +291,8 @@ def test_symlink_hardening_pre_overwrite_invalidation_stale_state_and_rotation(t
     assert not (existing / "trainer_state.json").exists()
     assert ckpts.latest_state() is None
 
-    # Real keep_last=1 rotation: preserves newly saved ckpt-step-2 alongside higher-step ckpt-step-20, deletes older
-    # complete ckpt-step-1, leaves incomplete/symlink/non-ASCII dirs untouched, and cleans stale state/ when
+    # keep_last=1 rotation reserves one slot for the just-saved step even when higher-step checkpoints exist, deletes
+    # all other complete checkpoints, leaves incomplete/symlink/non-ASCII dirs untouched, and cleans stale state/ when
     # resume_state=False.
     rot_out = tmp_path / "rot"
     rot_out.mkdir()
@@ -318,18 +318,53 @@ def test_symlink_hardening_pre_overwrite_invalidation_stale_state_and_rotation(t
     monkeypatch.setattr("ttml.formats.peft.export_peft", lambda *a, **kw: None)
     peft_ckpts.save(SimpleNamespace(step=2, epoch=0))
     assert not (rot_out / "ckpt-step-1").exists(), "oldest complete checkpoint rotated"
+    assert not (rot_out / "ckpt-step-20").exists(), "keep_last=1 trims higher-step checkpoint when saving older step"
     assert (rot_out / "ckpt-step-2").is_dir() and not stale_state.exists(), "just-saved kept and stale state/ removed"
-    assert (rot_out / "ckpt-step-20").is_dir(), "higher-step complete checkpoint kept"
     assert (rot_out / "ckpt-step-5").is_dir() and (rot_out / "ckpt-step-²").is_dir()
     assert (rot_out / "ckpt-step-99").is_symlink()
 
-    # Format='hf' refuses wrapped model (built.model is not built.base) and symlinked target dir.
+    # keep_last=2 keeps the just-saved older step plus the single newest other complete checkpoint.
+    rot2 = tmp_path / "rot2"
+    rot2.mkdir()
+    for step in (1, 10, 20):
+        (rot2 / f"ckpt-step-{step}").mkdir()
+        (rot2 / f"ckpt-step-{step}" / "trainer_state.json").write_text("{}")
+    rot2_ckpts = Checkpoints(
+        CheckpointSettings(output_dir=str(rot2), format="peft", resume_state=False, keep_last=2),
+        {"k": 1},
+        fake_provider,
+        lora=SimpleNamespace(use_rslora=False, lora_dropout=0.0),
+    )
+    rot2_ckpts.built = BuiltModel(model=object(), base=object(), hf_spec=object(), hf_source_dir=None)
+    rot2_ckpts.save(SimpleNamespace(step=2, epoch=0))
+    assert not (rot2 / "ckpt-step-1").exists() and not (rot2 / "ckpt-step-10").exists()
+    assert (rot2 / "ckpt-step-2").is_dir() and (rot2 / "ckpt-step-20").is_dir()
+
+    # Format='hf' refuses wrapped model (built.model is not built.base), refuses symlinked target dir, and strips
+    # stale PEFT adapter artifacts after a successful overwrite of a previous PEFT step directory.
     hf_ckpts = Checkpoints(CheckpointSettings(output_dir=str(rot_out), format="hf"), {}, fake_provider)
     hf_ckpts.built = BuiltModel(model=object(), base=object(), hf_spec=object(), hf_source_dir=None)
     with expect_error(ValueError, "does not export wrapped/LoRA models"):
         hf_ckpts.save(SimpleNamespace(step=7, epoch=0))
     with expect_error(ValueError, "exists and is a file or symlink"):
         hf_ckpts.save(SimpleNamespace(step=99, epoch=0))
+
+    hf_out = tmp_path / "hf_overwrite"
+    prev_peft = hf_out / "ckpt-step-4"
+    prev_peft.mkdir(parents=True)
+    for name in ("adapter_config.json", "adapter_model.safetensors", "adapter_model.bin"):
+        (prev_peft / name).write_text("stale")
+    (prev_peft / "trainer_state.json").write_text('{"step": 4, "format": "peft"}')
+    base_obj = object()
+    hf_overwrite = Checkpoints(
+        CheckpointSettings(output_dir=str(hf_out), format="hf", resume_state=False), {}, fake_provider
+    )
+    hf_overwrite.built = BuiltModel(model=base_obj, base=base_obj, hf_spec=object(), hf_source_dir=None)
+    monkeypatch.setattr("ttml.formats.hf.export", lambda *a, **kw: (prev_peft / "model.safetensors").write_text("new"))
+    hf_overwrite.save(SimpleNamespace(step=4, epoch=0))
+    assert (prev_peft / "model.safetensors").is_file()
+    for name in ("adapter_config.json", "adapter_model.safetensors", "adapter_model.bin"):
+        assert not (prev_peft / name).exists(), f"stale PEFT file {name} should be removed after HF overwrite"
 
 
 def test_optimizer_identity_hyperparam_reapplication_and_find_resume(tmp_path, monkeypatch, caplog, expect_error):
