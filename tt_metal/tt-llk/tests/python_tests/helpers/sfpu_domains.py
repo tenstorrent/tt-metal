@@ -1093,8 +1093,10 @@ def negative_zero_delivered(
 ) -> bool:
     """Does a -0.0 written to L1 still have its sign when the SFPU reads it? On the
     unpack-to-dest path, and for Float16_b into a 32-bit Dest on Wormhole and Blackhole,
-    where the datacopy moves the datum as it is (MOVA2D). Any other datacopy is an FPU add,
-    which hands on +0.0. None (pipeline unknown) keeps the probe."""
+    where the datacopy keeps every bit. The other datacopies hand on +0.0: an FPU add, or a
+    MOVA2D into a 16-bit Dest with the Src zero flag on, as the SFPU tests leave it by
+    calling hw_configure after the copy's init. None (pipeline unknown) keeps the probe.
+    """
     if dest_acc is None or unpacks_to_dest(input_format, dest_acc):
         return True
     return (

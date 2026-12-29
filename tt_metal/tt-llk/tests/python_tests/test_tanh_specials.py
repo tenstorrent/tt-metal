@@ -149,11 +149,12 @@ def test_tanh_specials(out_fmt, dest_acc):
     #            path (+inf and -inf), so the input path carries the sign bit.
     #   -0.0  -> -0.0 with fp32 out: the datacopy into a 32-bit Dest keeps the sign, and so
     #            does the LUT (SGN_RETAIN ends in copysign). With bf16 out it is +0.0, and
-    #            that is NOT the LUT: the datacopy into a 16-bit Dest is an FPU add, which
-    #            loses the sign before the SFPU runs. A second, separate loss sits on the
-    #            bf16 pack: SFPU negate turns +0.0 into -0.0 and that -0.0 reaches L1
-    #            intact with fp32 out but packs to +0.0 with bf16 out. Fixing either
-    #            belongs to the unpack/pack path, not to this kernel.
+    #            that is NOT the LUT: the harness calls hw_configure after the copy's init,
+    #            which turns the Src zero flag back on, and the MOVA2D into a 16-bit Dest
+    #            then hands on +0.0. A second, separate loss sits on the bf16 pack: SFPU
+    #            negate turns +0.0 into -0.0 and that -0.0 reaches L1 intact with fp32 out
+    #            but packs to +0.0 with bf16 out. Fixing either belongs to the unpack/pack
+    #            path, not to this kernel.
     #   On the bf16 path a NaN packs out as an infinity of the same sign -- a NaN only
     #   survives to L1 on an fp32-end-to-end pipeline, so that arm says nothing about
     #   the kernel.
