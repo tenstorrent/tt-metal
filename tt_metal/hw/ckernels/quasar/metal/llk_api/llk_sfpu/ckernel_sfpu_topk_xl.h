@@ -295,14 +295,16 @@ inline void load_config32() {
     config_from_lreg0<DEST>();
 }
 
+// The recorded swap bodies sort descending (SFPU_CTRL_SWAP_INVERT = 0); `ascending == true` flips the per-lane
+// swap-invert mask so the same body sorts ascending.
 template <LaneFlip FLIP>
-inline void set_lane_flip(const bool invert = false) {
+inline void set_lane_flip(const bool ascending = false) {
     TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_USHORT, SFPU_CTRL_SWAP_INVERT);
     TTI_SFPNOP(
         0 /*srcs_wr_done*/,
         0 /*srcs_rd_done*/,
         0 /*dest_done*/);  // TEN-4605: SFPCONFIG reading LREG0 right after a write to LREG0
-    if (invert) {
+    if (ascending) {
         TTI_SFPCONFIG(
             static_cast<std::uint32_t>(FLIP) ^ LANE_FLIP_ALL_COLUMNS, SFPU_CTRL_REG, SFPCFG_COLUMN_MASK_FROM_LREG0);
     } else {
@@ -312,8 +314,9 @@ inline void set_lane_flip(const bool invert = false) {
 
 inline void clear_lane_flip() { set_sfpu_ctrl<0>(); }
 
-inline void set_swap_invert(const bool invert) {
-    if (invert) {
+// The recorded swap bodies sort descending (SFPU_CTRL_SWAP_INVERT = 0); `ascending == true` sets SWAP_INVERT.
+inline void set_swap_invert(const bool ascending) {
+    if (ascending) {
         set_sfpu_ctrl<SFPU_CTRL_SWAP_INVERT>();
     } else {
         set_sfpu_ctrl<0>();
@@ -991,51 +994,66 @@ constexpr std::uint32_t STAMP_SEQ0_WORD = (unit_byte(SELECT_STORE, 2 /*delay*/, 
 
 }  // namespace macro
 
+// Program one SFPLOADMACRO sequence register and capture its SFPSWAP template between SFPLOADI(LREG0) and
+// SFPCONFIG(SEQ), separating the LREG0 write from SFPCONFIG reading LREG0 with zero SFPNOPs (TEN-4605).
+// Template m: SWAP(VC = VC_LREG, VD = the macro's LREG4+m); a VD of 12 + m captures it instead of running it.
+template <std::uint32_t SEQ, std::uint32_t WORD, std::uint32_t VC_LREG, std::uint32_t CAPTURE_VD, Fused FUSED>
+inline void program_swap_macro_seq() {
+    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_LOWER, WORD & 0xFFFF);
+    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, WORD >> 16);
+    TTI_SFPSWAP(swap_imm12<FUSED>(), VC_LREG, CAPTURE_VD, p_sfpswap::ALL_ROWS_MAX);
+    TTI_SFPCONFIG(0 /*imm16_math*/, SEQ, SFPCFG_FROM_LREG0);
+}
+
 // Restore MACRO_SEQ0 and INSTR4 after stamp() temporarily reuses SEQ0 for SFPLOADMACRO.
 inline void restore_macro_seq0_if_active() {
     if constexpr (STEP_GROUP_MACROS) {
         if (macro::programmed_mode == macro::Mode::FUSED) {
-            TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_LOWER, macro::sequence_word(0) & 0xFFFF);
-            TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, macro::sequence_word(0) >> 16);
-            TTI_SFPSWAP(swap_imm12<Fused::Yes>(), p_sfpu::LREG0, p_sfpu::MACRO_CAPTURE_INSTR4, p_sfpswap::ALL_ROWS_MAX);
-            TTI_SFPCONFIG(0 /*imm16_math*/, p_sfpconfig::MACRO_SEQ0, SFPCFG_FROM_LREG0);
-            return;
+            program_swap_macro_seq<
+                p_sfpconfig::MACRO_SEQ0,
+                macro::sequence_word(0),
+                p_sfpu::LREG0,
+                p_sfpu::MACRO_CAPTURE_INSTR4,
+                Fused::Yes>();
+        } else if (macro::programmed_mode == macro::Mode::UNFUSED) {
+            program_swap_macro_seq<
+                p_sfpconfig::MACRO_SEQ0,
+                macro::unfused_sequence_word(0),
+                p_sfpu::LREG0,
+                p_sfpu::MACRO_CAPTURE_INSTR4,
+                Fused::No>();
         }
-    }
-    if (macro::programmed_mode == macro::Mode::UNFUSED) {
-        TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_LOWER, macro::unfused_sequence_word(0) & 0xFFFF);
-        TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, macro::unfused_sequence_word(0) >> 16);
-        TTI_SFPSWAP(swap_imm12<Fused::No>(), p_sfpu::LREG0, p_sfpu::MACRO_CAPTURE_INSTR4, p_sfpswap::ALL_ROWS_MAX);
-        TTI_SFPCONFIG(0 /*imm16_math*/, p_sfpconfig::MACRO_SEQ0, SFPCFG_FROM_LREG0);
     }
 }
 
 // Program the fused step-group macros (and template 3 for fused merge). Clobbers LREG0.
-// Interleaves template captures between SFPLOADI(LREG0) and SFPCONFIG(MACRO_SEQ*) to separate
-// writing LREG0 from SFPCONFIG reading LREG0 with zero SFPNOPs.
 template <bool TRAILING_NOPS = true>
 inline TOPK_XL_NOINLINE void configure_step_group_macros() {
     set_sfpu_ctrl<sort_sfpu_ctrl<Fused::Yes>()>();  // template capture needs the backdoor load enabled
-    // Template m: SWAP(VC = LREG m, VD = the macro's LREG4+m); a VD of 12 + m captures it instead of running it.
-    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_LOWER, macro::sequence_word(0) & 0xFFFF);
-    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, macro::sequence_word(0) >> 16);
-    TTI_SFPSWAP(swap_imm12<Fused::Yes>(), p_sfpu::LREG0, p_sfpu::MACRO_CAPTURE_INSTR4, p_sfpswap::ALL_ROWS_MAX);
-    TTI_SFPCONFIG(0 /*imm16_math*/, p_sfpconfig::MACRO_SEQ0, SFPCFG_FROM_LREG0);
-
-    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_LOWER, macro::sequence_word(1) & 0xFFFF);
-    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, macro::sequence_word(1) >> 16);
-    TTI_SFPSWAP(swap_imm12<Fused::Yes>(), p_sfpu::LREG1, p_sfpu::MACRO_CAPTURE_INSTR5, p_sfpswap::ALL_ROWS_MAX);
-    TTI_SFPCONFIG(0 /*imm16_math*/, p_sfpconfig::MACRO_SEQ1, SFPCFG_FROM_LREG0);
-
-    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_LOWER, macro::sequence_word(2) & 0xFFFF);
-    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, macro::sequence_word(2) >> 16);
-    TTI_SFPSWAP(swap_imm12<Fused::Yes>(), p_sfpu::LREG2, p_sfpu::MACRO_CAPTURE_INSTR6, p_sfpswap::ALL_ROWS_MAX);
-    TTI_SFPCONFIG(0 /*imm16_math*/, p_sfpconfig::MACRO_SEQ2, SFPCFG_FROM_LREG0);
-
-    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_LOWER, macro::sequence_word(3) & 0xFFFF);
-    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, macro::sequence_word(3) >> 16);
-    TTI_SFPSWAP(swap_imm12<Fused::Yes>(), p_sfpu::LREG3, p_sfpu::MACRO_CAPTURE_INSTR7, p_sfpswap::ALL_ROWS_MAX);
-    TTI_SFPCONFIG(0 /*imm16_math*/, p_sfpconfig::MACRO_SEQ3, SFPCFG_FROM_LREG0);
+    program_swap_macro_seq<
+        p_sfpconfig::MACRO_SEQ0,
+        macro::sequence_word(0),
+        p_sfpu::LREG0,
+        p_sfpu::MACRO_CAPTURE_INSTR4,
+        Fused::Yes>();
+    program_swap_macro_seq<
+        p_sfpconfig::MACRO_SEQ1,
+        macro::sequence_word(1),
+        p_sfpu::LREG1,
+        p_sfpu::MACRO_CAPTURE_INSTR5,
+        Fused::Yes>();
+    program_swap_macro_seq<
+        p_sfpconfig::MACRO_SEQ2,
+        macro::sequence_word(2),
+        p_sfpu::LREG2,
+        p_sfpu::MACRO_CAPTURE_INSTR6,
+        Fused::Yes>();
+    program_swap_macro_seq<
+        p_sfpconfig::MACRO_SEQ3,
+        macro::sequence_word(3),
+        p_sfpu::LREG3,
+        p_sfpu::MACRO_CAPTURE_INSTR7,
+        Fused::Yes>();
 
     TTI_SFPCONFIG(macro::CTRL_WORD, p_sfpconfig::MACRO_CTRL, SFPCFG_IMM16);
     if constexpr (TRAILING_NOPS) {
@@ -1049,15 +1067,18 @@ inline TOPK_XL_NOINLINE void configure_step_group_macros() {
 // LREG0.
 inline TOPK_XL_NOINLINE void configure_unfused_step_group_macros() {
     set_sfpu_ctrl<0>();  // template capture needs the backdoor load enabled
-    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_LOWER, macro::unfused_sequence_word(0) & 0xFFFF);
-    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, macro::unfused_sequence_word(0) >> 16);
-    TTI_SFPSWAP(swap_imm12<Fused::No>(), p_sfpu::LREG0, p_sfpu::MACRO_CAPTURE_INSTR4, p_sfpswap::ALL_ROWS_MAX);
-    TTI_SFPCONFIG(0 /*imm16_math*/, p_sfpconfig::MACRO_SEQ0, SFPCFG_FROM_LREG0);
-
-    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_LOWER, macro::unfused_sequence_word(1) & 0xFFFF);
-    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, macro::unfused_sequence_word(1) >> 16);
-    TTI_SFPSWAP(swap_imm12<Fused::No>(), p_sfpu::LREG1, p_sfpu::MACRO_CAPTURE_INSTR5, p_sfpswap::ALL_ROWS_MAX);
-    TTI_SFPCONFIG(0 /*imm16_math*/, p_sfpconfig::MACRO_SEQ1, SFPCFG_FROM_LREG0);
+    program_swap_macro_seq<
+        p_sfpconfig::MACRO_SEQ0,
+        macro::unfused_sequence_word(0),
+        p_sfpu::LREG0,
+        p_sfpu::MACRO_CAPTURE_INSTR4,
+        Fused::No>();
+    program_swap_macro_seq<
+        p_sfpconfig::MACRO_SEQ1,
+        macro::unfused_sequence_word(1),
+        p_sfpu::LREG1,
+        p_sfpu::MACRO_CAPTURE_INSTR5,
+        Fused::No>();
 
     load_config32<
         p_sfpconfig::MACRO_SEQ2,
@@ -1226,15 +1247,7 @@ inline TOPK_XL_NOINLINE void record_len32_macro_replay() {
         TTI_SFPTRANSP;
 
         // Slots 18..25: store low face (0..12), then high face (16..28), folding both +16 advances into ADDR_MOD_6.
-        TTI_SFPSTORE(p_sfpu::LREG0, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0 /*done*/, 0 /*dest_reg_addr*/);
-        TTI_SFPSTORE(p_sfpu::LREG1, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0 /*done*/, 4 /*dest_reg_addr*/);
-        TTI_SFPSTORE(p_sfpu::LREG2, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0 /*done*/, 8 /*dest_reg_addr*/);
-        TTI_SFPSTORE(p_sfpu::LREG3, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0 /*done*/, 12 /*dest_reg_addr*/);
-        TTI_SFPSTORE(
-            p_sfpu::LREG4, p_sfpu::sfpmem::INT32, ADDR_MOD_6, 0 /*done*/, FACE_INC /*dest_reg_addr*/);  // +16 -> high
-        TTI_SFPSTORE(p_sfpu::LREG5, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0 /*done*/, 4 /*dest_reg_addr*/);
-        TTI_SFPSTORE(p_sfpu::LREG6, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0 /*done*/, 8 /*dest_reg_addr*/);
-        TTI_SFPSTORE(p_sfpu::LREG7, p_sfpu::sfpmem::INT32, ADDR_MOD_6, 0 /*done*/, 12 /*dest_reg_addr*/);  // +16 -> +32
+        store16_rows_x2_adv_two_faces();
     });
     len32_replay_ready = true;
 }
@@ -2217,7 +2230,7 @@ inline void rebuild_impl(const bool ascending) {
                 for (std::uint32_t col = 0; col < 2; col++) {
                     reset_dest_rwc(col * ODD_COLUMN_RWC);
 #pragma GCC unroll 1
-                    for (std::uint32_t i = 0; i < 8; i++) {
+                    for (std::uint32_t i = 0; i < 8 /*iterations*/; i++) {
                         unfused_macro_step_group<idx, 4 * FACE_INC, HALF_FACE_INC, HALF_FACE_INC>();
                     }
                 }
