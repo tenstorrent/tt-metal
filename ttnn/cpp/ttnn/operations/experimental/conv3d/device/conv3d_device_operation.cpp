@@ -58,14 +58,13 @@ ttsl::hash::hash_t Conv3dDeviceOperation::compute_program_hash(
         return ttsl::hash::hash_objects_with_default_seed(
             ttsl::hash::type_hash<Conv3dDeviceOperation>, args, tensor_args);
     }
-    // H and W are runtime args and the H and W split depends only on the core grid, so the hash keeps
-    // only N, T and C of the input shape. T stays because the T split is unchanged.
+    // T, H and W are runtime args and the T, H and W split depends only on the core grid, so the hash
+    // keeps only N and C of the input shape.
     const auto& input = tensor_args.input_tensor;
     const auto& shape = input.logical_shape();
     return tt::tt_metal::operation::hash_operation<Conv3dDeviceOperation>(
         args,
         shape[0],
-        shape[1],
         ttnn::operations::common::hash_spec_row_width(input),
         tensor_args.weight_tensor,
         tensor_args.bias_tensor,
