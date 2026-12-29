@@ -15,6 +15,13 @@
 
 namespace ttnn::experimental {
 
+// k_block constrains only the local matmul. deterministic fixes the entire plan for a given
+// shape, mesh, placement and headroom, including super-blocks, chunking and ring reduction order.
+struct MatmulReduceScatterPrefillProgramConfig {
+    std::optional<uint32_t> k_block = std::nullopt;  // positive divisor of the local K tile count
+    bool deterministic = false;  // reject a plan that no longer fits instead of adapting it to live L1
+};
+
 // Fused multi-device matmul + reduce-scatter (SUM) over one mesh axis: every device holds a K-slice A[g] (..., M, K)
 // and W[g] (K, N); the output is the sum over the group, scattered along scatter_dim.
 //
@@ -32,6 +39,7 @@ namespace ttnn::experimental {
 //                          an L1 output it allocates. The op holds no L1 between calls.
 //   use_column_major_ccl   put the CCL port cores in the last grid column instead of the first row, so the matmul
 //                          keeps every row; default false.
+//   program_config         optional K blocking and planning policy. By default both adapt to available L1.
 Tensor matmul_reduce_scatter_prefill(
     const Tensor& input_tensor,
     const Tensor& weight,
@@ -43,12 +51,11 @@ Tensor matmul_reduce_scatter_prefill(
     const std::optional<MemoryConfig>& memory_config = std::nullopt,
     const std::optional<Tensor>& output_tensor = std::nullopt,
     const std::optional<uint32_t>& l1_headroom = std::nullopt,
-    bool use_column_major_ccl = false);
+    bool use_column_major_ccl = false,
+    const std::optional<MatmulReduceScatterPrefillProgramConfig>& program_config = std::nullopt);
 
 // The same op with each device's output split by columns into two tensors: columns [0, split_width) in memory_config
 // and the rest in split_memory_config (defaults to memory_config).
-// k_block fixes the K reduction in tiles. Plan against the configured headroom and reject insufficient
-// live L1 instead of changing the reduction tree when allocations change.
 std::vector<Tensor> matmul_reduce_scatter_prefill_split(
     const Tensor& input_tensor,
     const Tensor& weight,
@@ -62,6 +69,6 @@ std::vector<Tensor> matmul_reduce_scatter_prefill_split(
     const std::optional<MemoryConfig>& split_memory_config = std::nullopt,
     const std::optional<uint32_t>& l1_headroom = std::nullopt,
     bool use_column_major_ccl = false,
-    const std::optional<uint32_t>& k_block = std::nullopt);
+    const std::optional<MatmulReduceScatterPrefillProgramConfig>& program_config = std::nullopt);
 
 }  // namespace ttnn::experimental

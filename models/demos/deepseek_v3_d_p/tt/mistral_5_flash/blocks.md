@@ -97,6 +97,27 @@ The [expert placement](moe.py) uses positive cosine similarity between router ro
 to separate experts likely to receive the same tokens. The weight cache must match
 this permutation because it determines which chip owns each expert.
 
+### QKV reduction order
+
+F1 and F4 both project one 2,560-token chunk at a time. Each chip multiplies
+`[640, 1408] × [1408, 8704]`. TP4 divides the 5,632 hidden channels into 44 K
+tiles per chip. `k_block=11` gives four groups, one output chunk, a super-block
+of one and a balanced ring split on K. The [stage](stage.py) also requests
+`deterministic=True`. This solves from bank capacity minus `l1_headroom` and
+checks available L1 before launch, including space for the new Q output.
+Fixing the divisor alone still allows a two-chunk resident plan with a
+super-block of two and a ring split on M. That changes the order of FP32
+accumulation and the rounded BF16 inputs to attention.
+
+On a 4×4 Blackhole stage, a layer-23 prompt chunk with BFP8_B weights and HiFi4
+took 270 µs at 11 tiles, 288 µs at 4 and 275 µs at 22 (median of 17 device
+samples at the default headroom). Switching from 11 to 4 changed 10.8% of Q
+and 8.8% of KV elements. Relative L2 error against FP32 matmul with the stored
+weights stayed near 0.217% for Q and 0.204% for KV. The plan preserves identical
+results across pack widths. Other divisors are valid for independent workloads.
+The [op tests](../../../../../tests/ttnn/unit_tests/operations/ccl/blackhole_CI/box/nightly/test_matmul_reduce_scatter_prefill_bh.py)
+exercise both output variants with extra live L1 and a smaller explicit budget.
+
 ## Feed-forward and attention timings
 
 Use a JSON array of at least 2,560 input token IDs in `$token_file`. Reuse matching
