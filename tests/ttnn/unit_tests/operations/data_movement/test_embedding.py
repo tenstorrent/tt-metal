@@ -1310,3 +1310,23 @@ def test_embedding_narrow_row_major_weights_any_placement(
     weights = ttnn.from_torch(torch_weights, dtype=ttnn.bfloat16, device=device, memory_config=weights_memory)
     output = ttnn.embedding(indices, weights, layout=ttnn.ROW_MAJOR_LAYOUT)
     assert_equal(torch.nn.functional.embedding(torch_indices, torch_weights), ttnn.to_torch(output))
+
+
+@pytest.mark.parametrize("embedding_dim", [8, 24, 32])
+@pytest.mark.requires_grid_size((4, 1))
+def test_embedding_narrow_binary_height_sharded_output(device, embedding_dim):
+    # BINARY rows are copied from the reader's L1 cache straight into the output shard, whose rows are only L1 aligned.
+    torch.manual_seed(0)
+    torch_indices = torch.randint(0, 2, (2, 128))
+    torch_weights = torch.rand(2, embedding_dim, dtype=torch.bfloat16)
+    shard_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(3, 0))})
+    shard_spec = ttnn.ShardSpec(shard_grid, (64, embedding_dim), ttnn.ShardOrientation.ROW_MAJOR)
+    output = ttnn.embedding(
+        ttnn.from_torch(torch_indices, dtype=ttnn.uint32, device=device, memory_config=ttnn.L1_MEMORY_CONFIG),
+        ttnn.from_torch(torch_weights, dtype=ttnn.bfloat16, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG),
+        embeddings_type=ttnn.EmbeddingsType.BINARY,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        memory_config=ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard_spec),
+    )
+    expected = torch.nn.functional.embedding(torch_indices, torch_weights)
+    assert_equal(expected, ttnn.to_torch(output).reshape(expected.shape))

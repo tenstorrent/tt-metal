@@ -92,8 +92,11 @@ ttnn::device_operation::ProgramArtifacts EmbeddingsRMProgramFactory::create_prog
 
     // The reader reads each weight row into a buffer whose entries are this far apart, so they have to keep each
     // row as aligned as it is in the weight buffer (#61666); the index buffer's alignment alone is smaller when the
-    // indices are in L1 and the weights in DRAM.
-    const uint32_t weight_row_alignment = std::max<uint32_t>(alignment, weights.mesh_buffer().alignment());
+    // indices are in L1 and the weights in DRAM. BINARY rows all come from the reader's L1 cache, so into an output
+    // shard, where this is also the distance between the output's rows, they keep the index buffer's alignment.
+    const bool rows_from_l1_into_shard = output_sharded && embeddings_type == EmbeddingsType::BINARY;
+    const uint32_t weight_row_alignment =
+        rows_from_l1_into_shard ? alignment : std::max<uint32_t>(alignment, weights.mesh_buffer().alignment());
     uint32_t rounded_weight_page_size = tt::align(weight_page_size, weight_row_alignment);
 
     constexpr uint32_t max_l1_budget_bytes = 1024 * 1024;  // 1MB budget for embedding output staging
