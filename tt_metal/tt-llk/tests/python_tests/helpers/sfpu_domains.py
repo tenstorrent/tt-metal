@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from enum import Enum, auto
 from typing import Callable
 
+from .chip_architecture import ChipArchitecture, get_chip_architecture
 from .data_format_inference import _dest_acc_flag, _two_state_flag, unpacks_to_dest
 from .format_config import MX_FORMAT_MAX_NORMAL, DataFormat
 from .llk_params import ApproximationMode, DestAccumulation, MathOperation
@@ -1090,12 +1091,17 @@ def specials_safe(
 def negative_zero_delivered(
     input_format: DataFormat, dest_acc: DestAccumulation | None
 ) -> bool:
-    """Does a -0.0 written to L1 still have its sign when the SFPU reads it? Only on the
-    unpack-to-dest path; the datacopy hands on +0.0. None (pipeline unknown) keeps the
-    probe."""
-    if dest_acc is None:
+    """Does a -0.0 written to L1 still have its sign when the SFPU reads it? On the
+    unpack-to-dest path, and for Float16_b into a 32-bit Dest on Wormhole and Blackhole,
+    where the datacopy moves the datum as it is (MOVA2D). Any other datacopy is an FPU add,
+    which hands on +0.0. None (pipeline unknown) keeps the probe."""
+    if dest_acc is None or unpacks_to_dest(input_format, dest_acc):
         return True
-    return unpacks_to_dest(input_format, dest_acc)
+    return (
+        input_format == DataFormat.Float16_b
+        and _dest_acc_flag(dest_acc)
+        and get_chip_architecture() != ChipArchitecture.QUASAR
+    )
 
 
 def nan_survives_to_l1(
@@ -1272,7 +1278,7 @@ def edge_values(
     singularities straddled (`boundary_probes`), the discrete edges (`op_edge_points`),
     and the format's specials when *specials* is on (the caller decides that with
     `specials_safe`). Clipped and spaced against the narrowest format in the pipeline;
-    -0.0 is dropped where the datacopy path would hand the kernel +0.0."""
+    -0.0 is dropped where the datacopy would hand the kernel +0.0."""
     range_fmt = narrowest_range_format(input_format, output_format)
     step_fmt = probe_spacing_format(range_fmt, dest_acc)
     drop_negative_zero = not range_fmt.is_integer() and not negative_zero_delivered(

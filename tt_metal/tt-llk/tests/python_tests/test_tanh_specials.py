@@ -147,16 +147,13 @@ def test_tanh_specials(out_fmt, dest_acc):
     #            0 * inf + 1. IEEE tanh(+-inf) is +-1. This one *is* the LUT.
     #   NaN   -> the sign survives: +NaN and -NaN give distinct results on the bf16
     #            path (+inf and -inf), so the input path carries the sign bit.
-    #   -0.0  -> +0.0, and this is NOT the LUT. SGN_RETAIN ends in copysign, and
-    #            segment 0 computes A*0 + 0, so the LUT would return -0.0. The sign
-    #            is already gone before the SFPU runs: the same stimuli through
-    #            sources/eltwise_unary_datacopy_test.cpp -- unpack to DEST and pack
-    #            back, no SFPU at all -- return +0.0 on both output formats, while
-    #            helpers.pack writes 0x8000 to L1 and helpers.unpack reads -0.0 back,
-    #            so neither host leg is responsible. A second, separate loss sits on
-    #            the bf16 pack: SFPU negate turns +0.0 into -0.0 and that -0.0 reaches
-    #            L1 intact with fp32 out but packs to +0.0 with bf16 out. Fixing
-    #            either belongs to the unpack/pack path, not to this kernel.
+    #   -0.0  -> -0.0 with fp32 out: the datacopy into a 32-bit Dest keeps the sign, and so
+    #            does the LUT (SGN_RETAIN ends in copysign). With bf16 out it is +0.0, and
+    #            that is NOT the LUT: the datacopy into a 16-bit Dest is an FPU add, which
+    #            loses the sign before the SFPU runs. A second, separate loss sits on the
+    #            bf16 pack: SFPU negate turns +0.0 into -0.0 and that -0.0 reaches L1
+    #            intact with fp32 out but packs to +0.0 with bf16 out. Fixing either
+    #            belongs to the unpack/pack path, not to this kernel.
     #   On the bf16 path a NaN packs out as an infinity of the same sign -- a NaN only
     #   survives to L1 on an fp32-end-to-end pipeline, so that arm says nothing about
     #   the kernel.
@@ -171,7 +168,7 @@ def test_tanh_specials(out_fmt, dest_acc):
             "NaN(+)": "NaN",
             "NaN(-)": "NaN",
             "+0.0": "+0.0",
-            "-0.0": "+0.0",
+            "-0.0": "-0.0",
         },
         DataFormat.Float16_b: {
             "+inf": "+inf",
