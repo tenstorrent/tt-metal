@@ -33,7 +33,7 @@
 #include "hal/move.h"
 #include "hal/replay.h"
 #include "hal/rwc.h"
-#include "hal/sequence.h"
+#include "hal/utils/sequence.h"
 
 namespace fpu = hal::fpu;
 namespace mop = hal::mop;
@@ -402,7 +402,7 @@ extern "C" __attribute__((noinline, used)) void mop_fpu_program()
     constexpr auto replay_op = hal::replay::Range<0u, 15u> {}.operation();
     constexpr auto phase_op  = fpu::operation::matmul<fpu::Matmul {.address_modifier = rwc::addr_mod<4>}>();
     constexpr auto done_op   = fpu::operation::matmul<fpu::Matmul {.address_modifier = rwc::addr_mod<5>, .clear_dvalid = rwc::ClearDvalid::SrcA}>();
-    constexpr auto config    = mop::outer<1u>(mop::inner<4u>(replay_op, phase_op)).last_outer(done_op);
+    constexpr auto config    = mop::loop<1u>(mop::loop<4u>(replay_op, phase_op)).last_outer(done_op);
     mop::Slot<mop::MopTemplate::Template1>::program(config);
 }
 

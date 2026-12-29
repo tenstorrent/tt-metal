@@ -278,7 +278,7 @@ inline constexpr mop::Slot<mop::MopTemplate::Template1, mop::Bank::Bank1> SPLIT_
 
 extern "C" __attribute__((noinline, used)) void split_init()
 {
-    SPLIT_LOOP.program(mop::outer<2>(mop::inner<4>(hal::nop::operation::scalar())));
+    SPLIT_LOOP.program(mop::loop<2>(mop::loop<4>(hal::nop::operation::scalar())));
 }
 
 extern "C" __attribute__((noinline, used)) void reference_split_init()
@@ -313,5 +313,5 @@ extern "C" __attribute__((noinline, used)) void reference_split_execute()
 // ASSERT: ebreak
 extern "C" __attribute__((noinline, used)) void assert_template1_end_op(hal::Operation end)
 {
-    LOOP.program(mop::outer<2>(mop::inner<1>(hal::nop::operation::scalar()), end, hal::nop::operation::vector()));
+    LOOP.program(mop::loop<2>(mop::loop<1>(hal::nop::operation::scalar()), end, hal::nop::operation::vector()));
 }

@@ -34,7 +34,7 @@ namespace scalar = hal::scalar;
 // The payload varies per invocation, but the recording length does not.
 extern "C" __attribute__((noinline, used)) void record_live_payload(const std::uint16_t value)
 {
-    const auto image = replay::unchecked_record<2, 1>([value] { scalar::set(hal::gpr_low<1>(), value); });
+    const auto image = replay::record<2, replay::unchecked<1>>([value] { scalar::set(hal::gpr_low<1>(), value); });
     image.run();
 }
 
@@ -47,7 +47,7 @@ extern "C" __attribute__((noinline, used)) void reference_record_live_payload(co
 
 extern "C" __attribute__((noinline, used)) void record_only()
 {
-    replay::unchecked_record<16, 2>(
+    replay::record<16, replay::unchecked<2>>(
         []
         {
             scalar::set(hal::gpr_low<1>(), 1u);
@@ -65,7 +65,7 @@ extern "C" __attribute__((noinline, used)) void reference_record_only()
 // The range ends at slot 31 (last slot of a 32-slot bank on Math).
 extern "C" __attribute__((noinline, used)) void record_last_slots()
 {
-    replay::unchecked_record<28, 4>(
+    replay::record<28, replay::unchecked<4>>(
         []
         {
             scalar::set(hal::gpr_low<1>(), 1u);
@@ -87,7 +87,7 @@ extern "C" __attribute__((noinline, used)) void reference_record_last_slots()
 // BankAction::Release sets REPLAY.last = 1 to select the alternate write bank for the next record.
 extern "C" __attribute__((noinline, used)) void record_release_bank()
 {
-    replay::unchecked_record<0, 2, replay::BankAction::Release>(
+    replay::record<0, replay::unchecked<2>, replay::BankAction::Release>(
         []
         {
             scalar::set(hal::gpr_low<1>(), 1u);
@@ -105,7 +105,7 @@ extern "C" __attribute__((noinline, used)) void reference_record_release_bank()
 // BankAction::LockForMmio keeps the current bank (last = 0) and sets set_mutex = 1.
 extern "C" __attribute__((noinline, used)) void record_lock_for_mmio()
 {
-    replay::unchecked_record<0, 2, replay::BankAction::LockForMmio>(
+    replay::record<0, replay::unchecked<2>, replay::BankAction::LockForMmio>(
         []
         {
             scalar::set(hal::gpr_low<1>(), 1u);
@@ -123,7 +123,7 @@ extern "C" __attribute__((noinline, used)) void reference_record_lock_for_mmio()
 // BankAction::ReleaseAndLockForMmio sets both last = 1 and set_mutex = 1.
 extern "C" __attribute__((noinline, used)) void record_release_and_lock_for_mmio()
 {
-    replay::unchecked_record<0, 2, replay::BankAction::ReleaseAndLockForMmio>(
+    replay::record<0, replay::unchecked<2>, replay::BankAction::ReleaseAndLockForMmio>(
         []
         {
             scalar::set(hal::gpr_low<1>(), 1u);
@@ -140,7 +140,7 @@ extern "C" __attribute__((noinline, used)) void reference_record_release_and_loc
 
 extern "C" __attribute__((noinline, used)) void record_forwarded_arguments()
 {
-    replay::unchecked_record<0, 3>(
+    replay::record<0, replay::unchecked<3>>(
         [](const std::uint32_t count)
         {
             for (std::uint32_t i = 0; i < count; ++i)
@@ -161,7 +161,7 @@ extern "C" __attribute__((noinline, used)) void reference_record_forwarded_argum
 
 extern "C" __attribute__((noinline, used)) void record_forwarded_arguments_release()
 {
-    replay::unchecked_record<0, 2, replay::BankAction::Release>(
+    replay::record<0, replay::unchecked<2>, replay::BankAction::Release>(
         [](const std::uint32_t count)
         {
             for (std::uint32_t i = 0; i < count; ++i)
@@ -191,7 +191,7 @@ namespace scalar = hal::scalar;
 // The Unpack thread (TRISC0) is single-banked with 32 slots.
 extern "C" __attribute__((noinline, used)) void record_t0_last_slots()
 {
-    replay::unchecked_record<28, 4>(
+    replay::record<28, replay::unchecked<4>>(
         []
         {
             scalar::set(hal::gpr_low<1>(), 1u);
@@ -212,7 +212,7 @@ extern "C" __attribute__((noinline, used)) void reference_record_t0_last_slots()
 
 extern "C" __attribute__((noinline, used)) void record_t0_lock_for_mmio()
 {
-    replay::unchecked_record<0, 1, replay::BankAction::LockForMmio>([] { scalar::set(hal::gpr_low<1>(), 1u); });
+    replay::record<0, replay::unchecked<1>, replay::BankAction::LockForMmio>([] { scalar::set(hal::gpr_low<1>(), 1u); });
 }
 
 extern "C" __attribute__((noinline, used)) void reference_record_t0_lock_for_mmio()
@@ -233,7 +233,7 @@ namespace scalar = hal::scalar;
 // The Pack thread (TRISC2) is double-banked with 16 slots per bank.
 extern "C" __attribute__((noinline, used)) void record_t2_last_slots_release()
 {
-    replay::unchecked_record<12, 4, replay::BankAction::Release>(
+    replay::record<12, replay::unchecked<4>, replay::BankAction::Release>(
         []
         {
             scalar::set(hal::gpr_low<1>(), 1u);
@@ -254,7 +254,7 @@ extern "C" __attribute__((noinline, used)) void reference_record_t2_last_slots_r
 
 extern "C" __attribute__((noinline, used)) void record_t2_release_and_lock_for_mmio()
 {
-    replay::unchecked_record<14, 2, replay::BankAction::ReleaseAndLockForMmio>(
+    replay::record<14, replay::unchecked<2>, replay::BankAction::ReleaseAndLockForMmio>(
         []
         {
             scalar::set(hal::gpr_low<1>(), 1u);
@@ -281,7 +281,7 @@ namespace scalar = hal::scalar;
 // ckernel_sfpu_where.h: the four operand offsets are live, the six-slot schedule is fixed.
 extern "C" __attribute__((noinline, used)) void record_where(unsigned cond, unsigned yes, unsigned no, unsigned out)
 {
-    const auto image = replay::unchecked_record<0, 6>(
+    const auto image = replay::record<0, replay::unchecked<6>>(
         [=]
         {
             TT_SFPLOAD(1, 0, 7, 0, no);
@@ -309,7 +309,7 @@ extern "C" __attribute__((noinline, used)) void reference_record_where(unsigned 
 // The SFPU thread (TRISC3) is double-banked with 32 slots per bank.
 extern "C" __attribute__((noinline, used)) void record_t3_last_slots_release_and_lock()
 {
-    replay::unchecked_record<30, 2, replay::BankAction::ReleaseAndLockForMmio>(
+    replay::record<30, replay::unchecked<2>, replay::BankAction::ReleaseAndLockForMmio>(
         []
         {
             scalar::set(hal::gpr_low<1>(), 1u);

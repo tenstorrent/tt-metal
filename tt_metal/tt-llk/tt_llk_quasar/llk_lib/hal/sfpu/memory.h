@@ -6,9 +6,9 @@
 
 #include <cstdint>
 
-#include "../sequence.h"
 #include "../utils/helpers.h"
 #include "../utils/operation.h"
+#include "../utils/sequence.h"
 #include "../utils/validate.h"
 #include "ckernel_ops.h"
 #include "types.h"

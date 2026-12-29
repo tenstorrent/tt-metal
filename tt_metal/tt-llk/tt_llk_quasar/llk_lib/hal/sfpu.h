@@ -16,8 +16,8 @@
  * given at run time; row offsets step through the RWC counters and address modifiers.
  *
  * @code
- * #include "hal/rwc/addr_mod.h" // for hal::rwc::addr_mod<0..7>
- * #include "hal/sequence.h"     // for hal::sequence
+ * #include "hal/rwc/addr_mod.h"   // for hal::rwc::addr_mod<0..7>
+ * #include "hal/utils/sequence.h" // for hal::sequence
  * #include "hal/sfpu.h"
  *
  * namespace sfpu = hal::sfpu;

@@ -30,8 +30,8 @@
 #include "hal/nop.h"
 #include "hal/replay.h"
 #include "hal/rwc.h"
-#include "hal/sequence.h"
 #include "hal/sfpu.h"
+#include "hal/utils/sequence.h"
 
 namespace sfpu = hal::sfpu;
 namespace mop  = hal::mop;
@@ -685,7 +685,7 @@ extern "C" __attribute__((noinline, used)) void mop_sfpu_program()
     constexpr auto load_op  = sfpu::operation::load<sfpu::Load {.dest = LReg::L0, .address_modifier = rwc::addr_mod<7>}>();
     constexpr auto store_op = sfpu::operation::store<sfpu::Store {.source = LReg::L0, .address_modifier = rwc::addr_mod<3>}>();
     constexpr auto done_op  = sfpu::operation::store<sfpu::Store {.source = LReg::L0, .address_modifier = rwc::addr_mod<3>, .done = true}>();
-    constexpr auto config   = mop::outer<1u>(mop::inner<4u>(load_op, store_op)).last_outer(done_op);
+    constexpr auto config   = mop::loop<1u>(mop::loop<4u>(load_op, store_op)).last_outer(done_op);
     mop::Slot<mop::MopTemplate::Template1>::program(config);
 }
 

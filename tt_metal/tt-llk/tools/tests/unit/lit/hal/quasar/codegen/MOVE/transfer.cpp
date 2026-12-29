@@ -29,7 +29,7 @@
 #include "hal/move.h"
 #include "hal/replay.h"
 #include "hal/rwc.h"
-#include "hal/sequence.h"
+#include "hal/utils/sequence.h"
 
 //--- codegen.cpp
 #include "common.h"
@@ -317,9 +317,9 @@ extern "C" __attribute__((noinline, used)) void replay_and_mop_composition()
     constexpr mv::Transfer<mv::SrcA, mv::Dest> start {.from = {0u}, .to = {0u}, .rows = mv::rows::Eight, .address_modifier = rwc::addr_mod<0>};
     constexpr mv::Transfer<mv::SrcB, mv::Dest> body {
         .from = {0u}, .to = {0u}, .rows = mv::rows::Eight, .address_modifier = rwc::addr_mod<1>, .options = {.broadcast = mv::Broadcast::Row}};
-    hal::mop::Slot<hal::mop::MopTemplate::Template1>::program(hal::mop::outer<1>(
+    hal::mop::Slot<hal::mop::MopTemplate::Template1>::program(hal::mop::loop<1>(
         mv::operation::transfer<start>(),
-        hal::mop::inner<4>(mv::operation::transfer<body>()),
+        hal::mop::loop<4>(mv::operation::transfer<body>()),
         rwc::operation::set<rwc::reset_all_math(rwc::ClearDvalid::Both)>()));
 }
 

@@ -7,7 +7,7 @@
 #include <cstdint>
 #include <type_traits>
 
-#include "utils/operation.h"
+#include "operation.h"
 
 namespace hal
 {

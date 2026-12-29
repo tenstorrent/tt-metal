@@ -219,9 +219,9 @@ void probe()
 
 void probe()
 {
-    (void)hal::mop::outer<1>(
+    (void)hal::mop::loop<1>(
         hal::rwc::operation::set<hal::rwc::Counters {.src_a = hal::rwc::Set(16u), .dest = hal::rwc::Set(64u)}>(),
-        hal::mop::inner<1>(hal::nop::operation::thread()));
+        hal::mop::loop<1>(hal::nop::operation::thread()));
 }
 
 //--- multi-op-mixed-step-set.cpp
@@ -230,9 +230,9 @@ void probe()
 
 void probe()
 {
-    (void)hal::mop::outer<1>(
+    (void)hal::mop::loop<1>(
         hal::rwc::operation::set<hal::rwc::Counters {.src_a = hal::rwc::Step(8u), .dest = hal::rwc::Set(64u)}>(),
-        hal::mop::inner<1>(hal::nop::operation::thread()));
+        hal::mop::loop<1>(hal::nop::operation::thread()));
 }
 
 //--- multi-op-wide-cr-and-step.cpp
@@ -241,9 +241,9 @@ void probe()
 
 void probe()
 {
-    (void)hal::mop::outer<1>(
+    (void)hal::mop::loop<1>(
         hal::rwc::operation::set<hal::rwc::Counters {.src_a = hal::rwc::Step(8u), .dest = hal::rwc::AdvanceCr(256u)}>(),
-        hal::mop::inner<1>(hal::nop::operation::thread()));
+        hal::mop::loop<1>(hal::nop::operation::thread()));
 }
 
 //--- multi-op-save-and-sp.cpp
@@ -252,9 +252,9 @@ void probe()
 
 void probe()
 {
-    (void)hal::mop::outer<1>(
+    (void)hal::mop::loop<1>(
         hal::rwc::operation::set<hal::rwc::Counters {.dest = hal::rwc::Save(8u), .sfpu_sp = hal::rwc::Set(8u)}>(),
-        hal::mop::inner<1>(hal::nop::operation::thread()));
+        hal::mop::loop<1>(hal::nop::operation::thread()));
 }
 
 //--- multi-op-save-zero-and-sp.cpp
@@ -263,9 +263,9 @@ void probe()
 
 void probe()
 {
-    (void)hal::mop::outer<1>(
+    (void)hal::mop::loop<1>(
         hal::rwc::operation::set<hal::rwc::Counters {.dest = hal::rwc::Save(0u), .sfpu_sp = hal::rwc::Clear {}}>(),
-        hal::mop::inner<1>(hal::nop::operation::thread()));
+        hal::mop::loop<1>(hal::nop::operation::thread()));
 }
 
 //--- empty-op.cpp

@@ -9,8 +9,8 @@
 #include <type_traits>
 #include <utility>
 
-#include "../sequence.h"
 #include "../utils/helpers.h"
+#include "../utils/sequence.h"
 #include "ckernel_ops.h"
 #include "counters.h"
 

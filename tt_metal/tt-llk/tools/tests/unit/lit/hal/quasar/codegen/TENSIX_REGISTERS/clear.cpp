@@ -130,9 +130,9 @@ extern "C" __attribute__((noinline, used)) std::uint32_t reference_alternating_d
 
 extern "C" __attribute__((noinline, used)) void program_mop_with_clear()
 {
-    hal::mop::Slot<hal::mop::MopTemplate::Template1>::program(hal::mop::outer<1u>(
+    hal::mop::Slot<hal::mop::MopTemplate::Template1>::program(hal::mop::loop<1u>(
         (tr::SrcA | tr::SrcB).operation().zero<tr::SrcBank::All>(),
-        hal::mop::inner<4u>(tr::Dest.operation().zero_face<tr::DestMode::Bit16, hal::rwc::addr_mod<1>, 0u>()),
+        hal::mop::loop<4u>(tr::Dest.operation().zero_face<tr::DestMode::Bit16, hal::rwc::addr_mod<1>, 0u>()),
         tr::Dest.operation().zero_all()));
 }
 

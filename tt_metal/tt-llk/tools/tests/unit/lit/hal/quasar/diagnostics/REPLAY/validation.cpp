@@ -59,7 +59,8 @@
 // RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/forged-action-constexpr.cpp 2>&1 | FileCheck %s --check-prefix=INVALID_ACTION
 // RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} -Werror=narrowing %t/operation-int-count.cpp 2>&1 | FileCheck %s --check-prefix=INT_COUNT
 // RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/run-negative-count.cpp 2>&1 | FileCheck %s --check-prefix=NEGATIVE_COUNT
-// RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/record-missing-callable.cpp 2>&1 | FileCheck %s --check-prefix=MISSING_CALLABLE
+// RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/record-missing-callable.cpp 2>&1 | FileCheck %s --check-prefix=NO_MATCHING_RECORD
+// RUN: not %{quasar_tensix_diagnose} %{quasar_math_thread} %t/record-untagged-callable.cpp 2>&1 | FileCheck %s --check-prefix=NO_MATCHING_RECORD
 
 // CONSTEXPR_RANGE: error: static assertion failed: Replay range must be nonempty and fit in the active bank
 // COMPILE_TIME_REQUIRE: error: call to '{{.*}}fail_compile_time{{.*}}' declared with attribute error: HAL requirement violated by a compile-time constant
@@ -68,7 +69,7 @@
 // INVALID_ACTION: error: static assertion failed: Replay BankAction must be Keep, LockForMmio, Release, or ReleaseAndLockForMmio
 // INT_COUNT: error: 'need_stall' is not a constant expression
 // NEGATIVE_COUNT: error: narrowing conversion
-// MISSING_CALLABLE: error: no matching function for call to 'unchecked_record
+// NO_MATCHING_RECORD: error: no matching function for call to 'record
 // DELETED_WRITE: error: use of deleted function 'void hal::replay::mmio::write
 // NO_MATCHING_LOAD_BANK: error: no matching function for call to 'load_bank
 // LIVE_START: 'start' is not a constant expression
@@ -139,7 +140,7 @@ static_assert(static_cast<std::uint32_t>(replay::Range<3u, 6u> {}.operation<repl
 
 extern "C" void probe()
 {
-    hal::replay::unchecked_record<32, 1>([] { TTI_NOP; });
+    hal::replay::record<32, hal::replay::unchecked<1>>([] { TTI_NOP; });
 }
 
 //--- record-count-zero.cpp
@@ -147,7 +148,7 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::replay::unchecked_record<0, 0>([] {});
+    hal::replay::record<0, hal::replay::unchecked<0>>([] {});
 }
 
 //--- run-start-outside.cpp
@@ -215,7 +216,7 @@ extern "C" void probe()
 
 extern "C" void probe()
 {
-    hal::replay::unchecked_record<15, 2>(
+    hal::replay::record<15, hal::replay::unchecked<2>>(
         []
         {
             TTI_NOP;
@@ -242,7 +243,7 @@ constexpr auto op = hal::replay::Range<12, 5> {}.operation();
 
 extern "C" void probe()
 {
-    hal::replay::unchecked_record<0, 2, hal::replay::BankAction::Release>(
+    hal::replay::record<0, hal::replay::unchecked<2>, hal::replay::BankAction::Release>(
         []
         {
             TTI_NOP;
@@ -459,5 +460,13 @@ void probe()
 
 void probe()
 {
-    hal::replay::unchecked_record<0, 2>(hal::replay::BankAction::Keep);
+    hal::replay::record<0, hal::replay::unchecked<2>>(hal::replay::BankAction::Keep);
+}
+
+//--- record-untagged-callable.cpp
+#include "hal/replay.h"
+
+void probe()
+{
+    hal::replay::record<0>([] { TTI_NOP; });
 }

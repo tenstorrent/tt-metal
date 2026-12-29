@@ -99,9 +99,9 @@ extern "C" __attribute__((noinline, used)) void reference_clear_dvalid_ops()
 
 extern "C" __attribute__((noinline, used)) void program_mop_with_dvalid()
 {
-    hal::mop::Slot<hal::mop::MopTemplate::Template1>::program(hal::mop::outer<1u>(
+    hal::mop::Slot<hal::mop::MopTemplate::Template1>::program(hal::mop::loop<1u>(
         (tr::SrcA | tr::SrcB).operation().set_dvalid(),
-        hal::mop::inner<4u>(tr::SrcB.operation().clear_dvalid()),
+        hal::mop::loop<4u>(tr::SrcB.operation().clear_dvalid()),
         tr::SrcB.operation().clear_dvalid_and_pulse_dest<tr::DestClient::Math>()));
 }
 

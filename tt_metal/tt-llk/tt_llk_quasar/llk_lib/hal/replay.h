@@ -11,12 +11,12 @@
 #include "ckernel.h"
 #include "ckernel_ops.h"
 #include "nop.h"
-#include "sequence.h"
 #include "sync.h"
 #include "t6_debug_map.h"
 #include "trisc.h"
 #include "tt_t6_trisc_map.h"
 #include "utils/helpers.h"
+#include "utils/sequence.h"
 #include "utils/validate.h"
 
 namespace hal::replay
@@ -169,7 +169,27 @@ struct Range
 };
 
 /**
- * @brief Record a static program from hal/sequence.h and return its exact playback range.
+ * @brief Tag a @ref record call whose length and instructions the caller guarantees.
+ *
+ * @tparam Count: Exact number of instructions the recorded callable issues.
+ */
+template <std::uint32_t Count>
+struct unchecked
+{
+    static constexpr std::uint32_t count = Count;
+};
+
+namespace detail
+{
+template <typename T>
+inline constexpr bool is_unchecked_v = false;
+
+template <std::uint32_t Count>
+inline constexpr bool is_unchecked_v<unchecked<Count>> = true;
+} // namespace detail
+
+/**
+ * @brief Record a static program from hal/utils/sequence.h and return its exact playback range.
  *
  * Recording does not execute the body.
  */
@@ -184,12 +204,15 @@ inline __attribute__((always_inline)) Range<Start, hal::Sequence<Ops...>::count>
 }
 
 /**
- * @brief Record a callback with live payloads. Unlike @ref record, this cannot check its length or instructions.
+ * @brief Record a callable with live payloads, as in `record<0, unchecked<2>>(callable)`.
+ *
+ * Unlike the @ref hal::Sequence form, this cannot check the length or the instructions.
  *
  * @tparam Start: First slot in this TRISC's active bank.
- * @tparam Count: Exact number of instructions emitted by the callback.
+ * @tparam Length: @ref unchecked tag stating the exact number of instructions the callable issues.
+ * @tparam Action: Bank handoff when recording finishes.
  * @param callable: Instruction-emitting callable invoked immediately after recording begins.
- * @note Ensure callable produces exactly Count instructions. Recording starts immediately after
+ * @note Ensure callable produces exactly Length::count instructions. Recording starts immediately after
  *       the REPLAY and has no terminator: with fewer instructions, subsequent Tensix instructions are
  *       captured without executing; with more, surplus instructions execute immediately without being
  *       recorded.
@@ -202,14 +225,14 @@ inline __attribute__((always_inline)) Range<Start, hal::Sequence<Ops...>::count>
  */
 template <
     std::uint32_t Start,
-    std::uint32_t Count,
+    typename Length,
     BankAction Action = BankAction::Keep,
     typename Callable,
     typename... Args,
-    std::enable_if_t<std::is_invocable_v<Callable, Args...>, int> = 0>
-inline __attribute__((always_inline, flatten)) Range<Start, Count> unchecked_record(Callable &&callable, Args &&...args)
+    std::enable_if_t<detail::is_unchecked_v<Length> && std::is_invocable_v<Callable, Args...>, int> = 0>
+inline __attribute__((always_inline, flatten)) Range<Start, Length::count> record(Callable &&callable, Args &&...args)
 {
-    constexpr Range<Start, Count> image {};
+    constexpr Range<Start, Length::count> image {};
     hal::detail::run_immediate<detail::encode<true, Action>(image)>();
     std::forward<Callable>(callable)(std::forward<Args>(args)...);
     return image;

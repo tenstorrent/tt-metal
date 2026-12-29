@@ -11,7 +11,7 @@
 // RUN: %{quasar_compare_codegen} %t.four.dump
 // clang-format on
 
-#include "hal/sequence.h"
+#include "hal/utils/sequence.h"
 
 #include "hal/move/factories.h"
 #include "hal/replay.h"

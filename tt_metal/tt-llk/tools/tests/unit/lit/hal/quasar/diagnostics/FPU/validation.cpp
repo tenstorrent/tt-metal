@@ -189,7 +189,7 @@ static_assert(hal::fpu::operation::shift_srcb<hal::fpu::ShiftSrcB {.address_modi
 
 //--- standalone.cpp
 #include "hal/fpu.h"
-#include "hal/sequence.h"
+#include "hal/utils/sequence.h"
 
 namespace fpu = hal::fpu;
 namespace rwc = hal::rwc;
@@ -626,7 +626,7 @@ constexpr auto bad = hal::fpu::operation::matmul_di<hal::fpu::MatmulDi {
 
 //--- sequence-invalid-desc.cpp
 #include "hal/fpu.h"
-#include "hal/sequence.h"
+#include "hal/utils/sequence.h"
 constexpr auto bad = hal::sequence<
     hal::fpu::operation::matmul<hal::fpu::Matmul {.address_modifier = hal::rwc::AddrModId {0}}>(),
     hal::fpu::operation::matmul_di<hal::fpu::MatmulDi {.address_modifier = hal::rwc::AddrModId {1}, .dest_row_offset = 6u}>()>;

@@ -525,7 +525,7 @@ constexpr auto bad =
 
 //--- sequence-invalid-desc.cpp
 #include "common.h"
-#include "hal/sequence.h"
+#include "hal/utils/sequence.h"
 constexpr auto bad = hal::sequence<sfpu::operation::move<sfpu::Move {.dest = LReg::L0, .source = LReg::L1}>(), sfpu::operation::nop<sfpu::Nop {}>()>;
 
 //--- direct-issuer-invalid.cpp

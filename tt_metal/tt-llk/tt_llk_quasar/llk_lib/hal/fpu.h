@@ -17,9 +17,9 @@
  *
  * @code
  * #include "hal/fpu.h"
- * #include "hal/replay.h"       // for hal::replay::record
- * #include "hal/rwc/addr_mod.h" // for hal::rwc::addr_mod<0..7>
- * #include "hal/sequence.h"     // for hal::sequence
+ * #include "hal/replay.h"         // for hal::replay::record
+ * #include "hal/rwc/addr_mod.h"   // for hal::rwc::addr_mod<0..7>
+ * #include "hal/utils/sequence.h" // for hal::sequence
  *
  * namespace fpu = hal::fpu;
  * namespace rwc = hal::rwc;

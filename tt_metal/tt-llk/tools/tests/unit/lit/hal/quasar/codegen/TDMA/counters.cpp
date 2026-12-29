@@ -121,9 +121,9 @@ extern "C" __attribute__((noinline, used)) void reference_loop_tile_indices(cons
 
 extern "C" __attribute__((noinline, used)) void program_mop_with_counters()
 {
-    mop::Slot<mop::MopTemplate::Template1>::program(mop::outer<1u>(
+    mop::Slot<mop::MopTemplate::Template1>::program(mop::loop<1u>(
         counters::handle<Tgt::Unpacker0>.operation().reset_dst(),
-        mop::inner<4u>(counters::handle<Tgt::Unpacker0>.operation().increment_src(1u)),
+        mop::loop<4u>(counters::handle<Tgt::Unpacker0>.operation().increment_src(1u)),
         counters::handle<Tgt::Unpacker0>.operation().decrement_src(4u)));
 }
 

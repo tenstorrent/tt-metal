@@ -10,12 +10,12 @@
 
 #include "ckernel_ops.h"
 #include "nop.h"
-#include "sequence.h"
 #include "sync.h"
 #include "t6_mop_config_map.h"
 #include "tt_t6_trisc_map.h"
 #include "utils/helpers.h"
 #include "utils/operation.h"
+#include "utils/sequence.h"
 #include "utils/validate.h"
 
 namespace hal::mop
@@ -132,7 +132,7 @@ struct Template1Plan
 } // namespace detail
 
 /**
- * @brief Hold a complete MOP expander configuration built by @ref foreach_mask_bit or @ref outer.
+ * @brief Hold a complete MOP expander configuration built by @ref foreach_mask_bit or @ref loop.
  *
  * @tparam Plan: Compile-time shape that selects which MopCfg words @ref Slot::program writes.
  * @note Spell the type as `mop::cfg`; class template argument deduction recovers the plan.
@@ -454,17 +454,17 @@ public:
  * @param alternate_op: Second op of every iteration (LoopOp1); a NOP disables it.
  */
 template <std::uint32_t Count>
-constexpr InnerLoop<Count> inner(const Operation op, const Operation alternate_op = nop::operation::thread())
+constexpr InnerLoop<Count> loop(const Operation op, const Operation alternate_op = nop::operation::thread())
 {
     return {op, alternate_op};
 }
 
 /** @brief Build a Template 1 inner loop from a planned sequence of one or two instructions (op, then alternate_op). */
 template <std::uint32_t Count, Operation... Ops>
-constexpr InnerLoop<Count> inner(Sequence<Ops...>)
+constexpr InnerLoop<Count> loop(Sequence<Ops...>)
 {
     static_assert(sizeof...(Ops) <= 2, "Template 1 MOP inner loop must be a sequence of 1 or 2 instructions");
-    return inner<Count>(Ops...);
+    return loop<Count>(Ops...);
 }
 
 namespace detail
@@ -486,74 +486,74 @@ constexpr cfg<Template1Plan<Outer, Inner, HasEndOp>> make_loop(
  * @brief Build a Template 1 configuration around an inner loop.
  *
  * @tparam Outer: Programmed outer iteration count (register width = 10 bits, valid values = <1-1023>).
- * @param inner: Inner loop, built by @ref inner, as in `mop::outer<2>(mop::inner<4>(op))`.
+ * @param inner: Inner loop, built by @ref loop, as in `mop::loop<2>(mop::loop<4>(op))`.
  * @note Overloads add a start op before the inner loop and up to two end ops after it.
  *       Both loop counts must be non-zero to avoid zero-length MOP hangs and empty-inner-loop
  *       hardware anomalies; non-zero @ref Overrides on a run replace the programmed counts.
  */
 template <std::uint32_t Outer, std::uint32_t Inner>
-constexpr auto outer(const InnerLoop<Inner> inner)
+constexpr auto loop(const InnerLoop<Inner> inner)
 {
     return detail::make_loop<Outer, false>(nop::operation::thread(), inner, nop::operation::thread(), nop::operation::thread());
 }
 
 /** @brief Build a Template 1 configuration that issues start_op before each inner loop. */
 template <std::uint32_t Outer, std::uint32_t Inner>
-constexpr auto outer(const Operation start_op, const InnerLoop<Inner> inner)
+constexpr auto loop(const Operation start_op, const InnerLoop<Inner> inner)
 {
     return detail::make_loop<Outer, false>(start_op, inner, nop::operation::thread(), nop::operation::thread());
 }
 
 /** @brief Issue one or two end ops after each inner loop. */
 template <std::uint32_t Outer, std::uint32_t Inner>
-constexpr auto outer(const InnerLoop<Inner> inner, const Operation end_op, const Operation second_end_op = nop::operation::thread())
+constexpr auto loop(const InnerLoop<Inner> inner, const Operation end_op, const Operation second_end_op = nop::operation::thread())
 {
     return detail::make_loop<Outer, true>(nop::operation::thread(), inner, end_op, second_end_op);
 }
 
 /** @brief Issue start_op before and one or two end ops after each inner loop. */
 template <std::uint32_t Outer, std::uint32_t Inner>
-constexpr auto outer(const Operation start_op, const InnerLoop<Inner> inner, const Operation end_op, const Operation second_end_op = nop::operation::thread())
+constexpr auto loop(const Operation start_op, const InnerLoop<Inner> inner, const Operation end_op, const Operation second_end_op = nop::operation::thread())
 {
     return detail::make_loop<Outer, true>(start_op, inner, end_op, second_end_op);
 }
 
 /** @brief As the start-op form, with the start op given as a planned sequence of one instruction. */
 template <std::uint32_t Outer, std::uint32_t Inner, Operation... Start>
-constexpr auto outer(const Sequence<Start...> start, const InnerLoop<Inner> inner)
+constexpr auto loop(const Sequence<Start...> start, const InnerLoop<Inner> inner)
 {
-    return outer<Outer>(detail::single(start), inner);
+    return loop<Outer>(detail::single(start), inner);
 }
 
 /** @brief As the end-op form, with the end ops given as a planned sequence of one or two instructions. */
 template <std::uint32_t Outer, std::uint32_t Inner, Operation... End>
-constexpr auto outer(const InnerLoop<Inner> inner, Sequence<End...>)
+constexpr auto loop(const InnerLoop<Inner> inner, Sequence<End...>)
 {
     static_assert(sizeof...(End) <= 2, "Template 1 MOP end ops must be a sequence of 1 or 2 instructions");
-    return outer<Outer>(inner, End...);
+    return loop<Outer>(inner, End...);
 }
 
 /** @brief As the start- and end-op form, with the end ops given as a planned sequence of one or two instructions. */
 template <std::uint32_t Outer, std::uint32_t Inner, Operation... End>
-constexpr auto outer(const Operation start_op, const InnerLoop<Inner> inner, Sequence<End...>)
+constexpr auto loop(const Operation start_op, const InnerLoop<Inner> inner, Sequence<End...>)
 {
     static_assert(sizeof...(End) <= 2, "Template 1 MOP end ops must be a sequence of 1 or 2 instructions");
-    return outer<Outer>(start_op, inner, End...);
+    return loop<Outer>(start_op, inner, End...);
 }
 
 /** @brief As the start- and end-op form, with the start op given as a planned sequence of one instruction. */
 template <std::uint32_t Outer, std::uint32_t Inner, Operation... Start>
-constexpr auto outer(
+constexpr auto loop(
     const Sequence<Start...> start, const InnerLoop<Inner> inner, const Operation end_op, const Operation second_end_op = nop::operation::thread())
 {
-    return outer<Outer>(detail::single(start), inner, end_op, second_end_op);
+    return loop<Outer>(detail::single(start), inner, end_op, second_end_op);
 }
 
 /** @brief As the start- and end-op form, with both given as planned sequences (one start instruction, one or two end instructions). */
 template <std::uint32_t Outer, std::uint32_t Inner, Operation... Start, Operation... End>
-constexpr auto outer(const Sequence<Start...> start, const InnerLoop<Inner> inner, const Sequence<End...> end)
+constexpr auto loop(const Sequence<Start...> start, const InnerLoop<Inner> inner, const Sequence<End...> end)
 {
-    return outer<Outer>(detail::single(start), inner, end);
+    return loop<Outer>(detail::single(start), inner, end);
 }
 
 /**
@@ -604,16 +604,16 @@ struct ConfigTraits<cfg<Plan>>
 template <MopTemplate Tmpl, bool Queued, Bank Selected, typename Config>
 inline __attribute__((always_inline)) void program_config(const Config &config)
 {
-    static_assert(ConfigTraits<Config>::is_cfg, "MOP program must take a configuration built by mop::foreach_mask_bit or mop::outer");
+    static_assert(ConfigTraits<Config>::is_cfg, "MOP program must take a configuration built by mop::foreach_mask_bit or two nested mop::loop calls");
     if constexpr (ConfigTraits<Config>::is_cfg)
     {
         constexpr MopTemplate given = ConfigTraits<Config>::tmpl;
         static_assert(
             Tmpl != MopTemplate::Template0 || given == MopTemplate::Template0,
-            "MOP Template0 slot must be programmed with a configuration built by mop::foreach_mask_bit, not mop::outer");
+            "MOP Template0 slot must be programmed with a configuration built by mop::foreach_mask_bit, not mop::loop");
         static_assert(
             Tmpl != MopTemplate::Template1 || given == MopTemplate::Template1,
-            "MOP Template1 slot must be programmed with a configuration built by mop::outer, not mop::foreach_mask_bit");
+            "MOP Template1 slot must be programmed with a configuration built by mop::loop, not mop::foreach_mask_bit");
         if constexpr (given == Tmpl)
         {
             Committer::commit<Queued, Selected>(config);
@@ -700,8 +700,8 @@ struct Template1Issue
  * and run it in execute:
  * @code
  * inline constexpr hal::mop::Slot<hal::mop::MopTemplate::Template1> ELTWISE_MOP {};
- * ELTWISE_MOP.program(hal::mop::outer<2>(hal::mop::inner<4>(op))); // init
- * ELTWISE_MOP.run<hal::mop::Overrides {.inner = 2}>();              // execute
+ * ELTWISE_MOP.program(hal::mop::loop<2>(hal::mop::loop<4>(op))); // init
+ * ELTWISE_MOP.run<hal::mop::Overrides {.inner = 2}>();            // execute
  * @endcode
  * A slot is empty; it holds no state and costs nothing to copy or name.
  *
@@ -720,7 +720,8 @@ struct Slot
 /**
  * @brief Name the HW automatic-handoff MOP queue (MOP_CONFIG.sw_control = 0) and the template it holds.
  *
- * Declare, program and run it as a @ref Slot. Each run ends with a @ref BankAction: @ref BankAction::Keep
+ * Use a @ref Slot by default; use a queue only to program the next configuration while the current one is
+ * still expanding. Declare, program and run it as a @ref Slot. Each run ends with a @ref BankAction: @ref BankAction::Keep
  * for repeated runs, @ref BankAction::Release (the default) on the last run to hand the bank back.
  *
  * @tparam Tmpl: MOP template the queued bank holds, values = <Template0/Template1>.
@@ -795,7 +796,7 @@ public:
 };
 
 /**
- * @brief A SW-bank Template 1 slot, programmed with @ref outer.
+ * @brief A SW-bank Template 1 slot, programmed with @ref loop.
  *
  * Runs take optional compile-time loop-count @ref Overrides; zero fields keep the programmed counts.
  */
@@ -813,7 +814,7 @@ public:
      * Waits for preceding MOP expansions, selects SW bank control (MOP_CONFIG = 2), and writes the active
      * words of @p config (skipping EndOp1 when unused).
      *
-     * @param config: Configuration built by @ref outer.
+     * @param config: Configuration built by @ref loop.
      */
     template <typename Config>
     static inline __attribute__((always_inline)) void program(const Config &config)
@@ -884,14 +885,14 @@ struct Queue<MopTemplate::Template0>
     }
 };
 
-/** @brief The HW automatic-handoff Template 1 queue, programmed with @ref outer. */
+/** @brief The HW automatic-handoff Template 1 queue, programmed with @ref loop. */
 template <>
 struct Queue<MopTemplate::Template1>
 {
     /**
      * @brief Stage and publish a configuration, as for the Template 0 queue.
      *
-     * @param config: Configuration built by @ref outer.
+     * @param config: Configuration built by @ref loop.
      */
     template <typename Config>
     static inline __attribute__((always_inline)) void program(const Config &config)

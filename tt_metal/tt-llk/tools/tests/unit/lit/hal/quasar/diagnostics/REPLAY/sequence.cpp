@@ -25,7 +25,7 @@
 // clang-format on
 
 //--- encodings.cpp
-#include "hal/sequence.h"
+#include "hal/utils/sequence.h"
 
 #include <cstdint>
 
@@ -52,15 +52,15 @@ static_assert(!recordable<TT_OP_RV_PACR(1, 2, 3)>);
 static_assert(recordable<TT_OP_NOP>);
 
 //--- empty.cpp
-#include "hal/sequence.h"
+#include "hal/utils/sequence.h"
 constexpr auto invalid = hal::sequence<>;
 
 //--- raw.cpp
-#include "hal/sequence.h"
+#include "hal/utils/sequence.h"
 constexpr auto invalid = hal::sequence<TT_OP_NOP>;
 
 //--- live.cpp
-#include "hal/sequence.h"
+#include "hal/utils/sequence.h"
 
 void probe(hal::Operation op)
 {
@@ -70,7 +70,7 @@ void probe(hal::Operation op)
 //--- nested-replay.cpp
 #include "hal/nop.h"
 #include "hal/replay.h"
-#include "hal/sequence.h"
+#include "hal/utils/sequence.h"
 
 void probe()
 {
@@ -81,7 +81,7 @@ void probe()
 //--- mop.cpp
 #include "hal/mop.h"
 #include "hal/replay.h"
-#include "hal/sequence.h"
+#include "hal/utils/sequence.h"
 
 void probe()
 {
@@ -92,7 +92,7 @@ void probe()
 //--- overflow.cpp
 #include "hal/replay.h"
 #include "hal/rwc/planner.h"
-#include "hal/sequence.h"
+#include "hal/utils/sequence.h"
 
 void probe()
 {
@@ -111,7 +111,7 @@ constexpr auto invalid = hal::replay::Range<4, 2> {}.subrange<1, 2>();
 
 void probe(unsigned count)
 {
-    hal::replay::unchecked_record<0, count>([] { TTI_NOP; });
+    hal::replay::record<0, hal::replay::unchecked<count>>([] { TTI_NOP; });
 }
 
 //--- live-start.cpp
