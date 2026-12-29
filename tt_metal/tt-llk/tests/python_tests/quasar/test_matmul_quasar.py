@@ -1691,3 +1691,66 @@ def test_matmul_int4(
         [PerfRunType.L1_TO_L1],
         1,
     )
+
+
+@pytest.mark.quasar
+@parametrize(
+    input_tile_dimensions=runtime(
+        [
+            ((16, 16), (16, 16)),
+            ((8, 32), (32, 16)),
+            ((16, 32), (32, 16)),
+        ]
+    ),
+    formats=[InputOutputFormat(DataFormat.Float16, DataFormat.Float16)],
+    dest_acc=[DestAccumulation.No],
+    ct_dim=runtime([4]),
+    rt_dim=runtime([2]),
+    kt_dim=runtime([2]),
+)
+def test_matmul_grouped_hifi_gate(
+    input_tile_dimensions, formats, dest_acc, ct_dim, rt_dim, kt_dim
+):
+    _run_matmul_test(
+        input_tile_dimensions,
+        ct_dim,
+        rt_dim,
+        kt_dim,
+        MathFidelity.HiFi2,
+        DestSync.Half,
+        dest_acc,
+        formats,
+        register_format_hint=None,
+        enable_direct_indexing=False,
+        unpack_transpose_faces=Transpose.No,
+        run_types=[PerfRunType.L1_TO_L1],
+        loop_factor=1,
+    )
+
+
+@pytest.mark.quasar
+@parametrize(
+    input_tile_dimensions=runtime([((16, 16), (16, 16))]),
+    formats=[InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b)],
+    dest_acc=[DestAccumulation.No],
+    dims=runtime([(4, 1, 2), (1, 4, 2)]),
+)
+def test_matmul_one_face_grouped_lofi_gate(
+    input_tile_dimensions, formats, dest_acc, dims
+):
+    ct_dim, rt_dim, kt_dim = dims
+    _run_matmul_test(
+        input_tile_dimensions,
+        ct_dim,
+        rt_dim,
+        kt_dim,
+        MathFidelity.LoFi,
+        DestSync.Half,
+        dest_acc,
+        formats,
+        register_format_hint=None,
+        enable_direct_indexing=False,
+        unpack_transpose_faces=Transpose.No,
+        run_types=[PerfRunType.L1_TO_L1],
+        loop_factor=1,
+    )

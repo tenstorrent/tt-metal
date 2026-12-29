@@ -18,8 +18,9 @@ struct MatmulUnpackState {
     std::uint8_t bfd_b = 0;        // operand B (input1 -> SrcA, UNPACR0)
     bool transpose = false;        // SrcA is loaded by the four-face transpose replay
     bool full_tiles = true;        // both operands are four-face tiles: one UNPACR per tile, else the replay images
-    std::uint32_t reuse_len = 0;   // tiny tiles: the reused operand's replay image is [0, reuse_len)
-    std::uint32_t stream_len = 0;  // and the streamed operand's is [reuse_len, reuse_len + stream_len)
+    std::uint32_t reuse_len = 0;          // tiny tiles: the reused operand's replay image is [0, reuse_len)
+    std::uint32_t stream_len = 0;         // and the streamed operand's is [reuse_len, reuse_len + stream_len)
+    std::uint8_t tile_group = 1;          // number of streamed B tiles packed per SrcA bank
 };
 inline thread_local MatmulUnpackState matmul_unpack_state{};  // one per Neo, like the other TRISC state
 
@@ -47,7 +48,7 @@ inline void llk_unpack_AB_matmul_set_in1_column_stride(
 * UNPACR1 -> SrcB (Unp1) and operandB feeds UNPACR0 -> SrcA (Unp0).
 * Operand tile shapes are read from circular-buffer metadata.
 */
-template <bool TRANSPOSE_EN>
+template <bool TRANSPOSE_EN, ckernel::MathFidelity math_fidelity = ckernel::MathFidelity::LoFi, bool ENABLE_TILE_GROUP = true>
 __attribute__((always_inline)) inline void llk_unpack_AB_matmul_init(
     const std::uint32_t operandA,
     const std::uint32_t operandB,
@@ -77,7 +78,12 @@ __attribute__((always_inline)) inline void llk_unpack_AB_matmul_init(
     // Before the MxFp4 override below, so an MxFp4 in0 still ends on MxFp4_2x_B.
     llk_unpack_set_unp1_format(operandA_id);
 
-    _llk_unpack_matmul_init_<TRANSPOSE_EN>(bfd_a, bfd_b, ct_dim, rt_dim, kt_dim, src_b_shape, src_a_shape);
+    const bool src_2x = is_operand_mxfp4_2x(operandA_id) || is_operand_mxfp4_2x(operandB_id) ||
+                        is_2x_format(static_cast<DataFormat>(get_operand_dst_format(operandA_id))) ||
+                        is_2x_format(static_cast<DataFormat>(get_operand_dst_format(operandB_id)));
+    const std::uint8_t tile_group = ckernel::trisc::matmul_effective_tile_group_<math_fidelity>(
+        ct_dim, rt_dim, src_b_shape, src_a_shape, !ENABLE_TILE_GROUP || src_2x || TRANSPOSE_EN);
+    _llk_unpack_matmul_init_<TRANSPOSE_EN>(bfd_a, bfd_b, ct_dim, rt_dim, kt_dim, src_b_shape, src_a_shape, tile_group);
 
     // A bank-major operand is unpacked tile by tile at runtime.
 #ifndef DFB_PAGE_ORDER_ONLY
@@ -85,7 +91,8 @@ __attribute__((always_inline)) inline void llk_unpack_AB_matmul_init(
         .bfd_a = bfd_a,
         .bfd_b = bfd_b,
         .transpose = TRANSPOSE_EN,
-        .full_tiles = src_b_shape.total_num_faces() == NUM_FACES && src_a_shape.total_num_faces() == NUM_FACES};
+        .full_tiles = src_b_shape.total_num_faces() == NUM_FACES && src_a_shape.total_num_faces() == NUM_FACES,
+        .tile_group = tile_group};
 #endif
     if (!matmul_unpack_state.full_tiles && (dfb_block_is_permuted(get_local_dfb_interface(operandA_id)) ||
                                             dfb_block_is_permuted(get_local_dfb_interface(operandB_id)))) {
@@ -99,6 +106,7 @@ __attribute__((always_inline)) inline void llk_unpack_AB_matmul_init(
                                                        matmul_unpack_state.reuse_len, bfd_b, src_a_shape, true)
                                                  : _llk_unpack_matmul_load_tile_replay_<p_unpacr::UNP_B, false>(
                                                        matmul_unpack_state.reuse_len, bfd_a, src_b_shape, true);
+
     }
 
     // The generated unpack_dst_format[] table keeps the op-agnostic MX default (Float16_b, needed by non-matmul MxFp4
@@ -162,6 +170,8 @@ inline void llk_unpack_AB_matmul_uninit(const std::uint32_t operandA, const std:
  * @param rt_dim: number of tiles in the row dimension for input0 of matrix multiply
  * @param kt_dim: number of tiles in the common dimension between input0 & input1 of matrix multiply
  */
+// Explicit fidelity overload (called by matmul_block_init, paired with grouped llk_math_matmul_block).
+template <ckernel::MathFidelity math_fidelity>
 __attribute__((always_inline)) inline void llk_unpack_AB_matmul_init(
     const std::uint32_t operandA,
     const std::uint32_t operandB,
@@ -170,9 +180,29 @@ __attribute__((always_inline)) inline void llk_unpack_AB_matmul_init(
     const std::uint32_t rt_dim = 1,
     const std::uint32_t kt_dim = 1) {
     if (transpose == 0) {
-        llk_unpack_AB_matmul_init<false /*TRANSPOSE_EN*/>(operandA, operandB, ct_dim, rt_dim, kt_dim);
+        llk_unpack_AB_matmul_init<false /*TRANSPOSE_EN*/, math_fidelity, true /*ENABLE_TILE_GROUP*/>(
+            operandA, operandB, ct_dim, rt_dim, kt_dim);
     } else {
-        llk_unpack_AB_matmul_init<true /*TRANSPOSE_EN*/>(operandA, operandB, ct_dim, rt_dim, kt_dim);
+        llk_unpack_AB_matmul_init<true /*TRANSPOSE_EN*/, math_fidelity, true /*ENABLE_TILE_GROUP*/>(
+            operandA, operandB, ct_dim, rt_dim, kt_dim);
+    }
+}
+
+// Non-templated overload (called by single-tile matmul_init and no-MOP experimental/matmul_custom.h):
+// disables multi-tile grouping so ungrouped/no-MOP math callers never see grouped SrcA/SrcB banks.
+__attribute__((always_inline)) inline void llk_unpack_AB_matmul_init(
+    const std::uint32_t operandA,
+    const std::uint32_t operandB,
+    const std::uint32_t transpose = 0,
+    const std::uint32_t ct_dim = 1,
+    const std::uint32_t rt_dim = 1,
+    const std::uint32_t kt_dim = 1) {
+    if (transpose == 0) {
+        llk_unpack_AB_matmul_init<false /*TRANSPOSE_EN*/, ckernel::MathFidelity::LoFi, false /*ENABLE_TILE_GROUP*/>(
+            operandA, operandB, ct_dim, rt_dim, kt_dim);
+    } else {
+        llk_unpack_AB_matmul_init<true /*TRANSPOSE_EN*/, ckernel::MathFidelity::LoFi, false /*ENABLE_TILE_GROUP*/>(
+            operandA, operandB, ct_dim, rt_dim, kt_dim);
     }
 }
 
@@ -180,7 +210,7 @@ __attribute__((always_inline)) inline void llk_unpack_AB_matmul_init(
  * @brief Unpacks a matmul block tile by tile, every L1 index set through the ring lookup.
  *
  * Loads the same SrcB / SrcA tile sequence as the matmul MOP: the reused operand first, then the streamed
- * tiles, one data-valid per tile, so the math thread's block MOP runs unchanged. Needed when an operand's
+ * tiles (grouped into tile_group tiles per data-valid when tile_group > 1), so the math block MOP runs unchanged. Needed when an operand's
  * ring is bank-major: consecutive tiles of the block are then not at consecutive L1 indices, which the MOP's
  * index increments assume. Operand A row r is tile start_a + r * kt_dim and operand B column c is tile
  * start_b + c, both in page order.
@@ -240,15 +270,43 @@ inline void llk_unpack_AB_matmul_tilewise(
     if (reuse_a) {
         for (std::uint32_t r = 0; r < rt_dim; r++) {
             load_a(start_a + r * kt_dim);
-            for (std::uint32_t c = 0; c < ct_dim; c++) {
-                load_b(start_b + c);
+            if (!st.full_tiles && st.tile_group > 1) {
+                for (std::uint32_t c = 0; c < ct_dim; c += st.tile_group) {
+                    TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_A, 0);
+                    for (std::uint32_t g = 0; g < st.tile_group; g++) {
+                        TT_SET_SRC_TILE_FACE_ROW_IDX(
+                            p_set_inc_sel::TILE_SEL, p_unpacr::UNP_A, dfb_ring_entry(dfb_b, start_b + c + g) * scale_a);
+                        for (std::uint32_t hw = 0; hw < scale_a; hw++) {
+                            const bool is_last = (g + 1 == st.tile_group) && (hw + 1 == scale_a);
+                            TT_UNPACR0_TILE_INC(is_last ? 0 : 1, hw + 1 < scale_a ? 1 : 0, st.bfd_b, is_last ? 1 : 0);
+                        }
+                    }
+                }
+            } else {
+                for (std::uint32_t c = 0; c < ct_dim; c++) {
+                    load_b(start_b + c);
+                }
             }
         }
     } else {
         for (std::uint32_t c = 0; c < ct_dim; c++) {
             load_b(start_b + c);
-            for (std::uint32_t r = 0; r < rt_dim; r++) {
-                load_a(start_a + r * kt_dim);
+            if (!st.full_tiles && st.tile_group > 1) {
+                for (std::uint32_t r = 0; r < rt_dim; r += st.tile_group) {
+                    TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_B, 0);
+                    for (std::uint32_t g = 0; g < st.tile_group; g++) {
+                        TT_SET_SRC_TILE_FACE_ROW_IDX(
+                            p_set_inc_sel::TILE_SEL, p_unpacr::UNP_B, dfb_ring_entry(dfb_a, start_a + (r + g) * kt_dim) * scale_b);
+                        for (std::uint32_t hw = 0; hw < scale_b; hw++) {
+                            const bool is_last = (g + 1 == st.tile_group) && (hw + 1 == scale_b);
+                            TT_UNPACR1_TILE_INC(is_last ? 0 : 1, hw + 1 < scale_b ? 1 : 0, st.bfd_a, is_last ? 1 : 0);
+                        }
+                    }
+                }
+            } else {
+                for (std::uint32_t r = 0; r < rt_dim; r++) {
+                    load_a(start_a + r * kt_dim);
+                }
             }
         }
     }

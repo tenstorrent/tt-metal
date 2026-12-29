@@ -244,7 +244,7 @@ ALWI void matmul_block_init(
 #endif
 #else
     static_assert(!row_mop, "The matmul row MOP is only implemented for Blackhole");
-    UNPACK((llk_unpack_AB_matmul_init(in0_cb_id, in1_cb_id, transpose, ct_dim, rt_dim, kt_dim)));
+    UNPACK((llk_unpack_AB_matmul_init<MATH_FIDELITY>(in0_cb_id, in1_cb_id, transpose, ct_dim, rt_dim, kt_dim)));
     MATH((llk_math_matmul_init<MATH_FIDELITY>(in0_cb_id, in1_cb_id, ct_dim, rt_dim)));
 #endif
 }
@@ -304,7 +304,8 @@ ALWI void matmul_block(
     static_assert(!row_mop, "The matmul row MOP is only implemented for Blackhole");
     LLK_ASSERT(idst == 0, "non-default idst not supported on Quasar");
     UNPACK((llk_unpack_AB_matmul(in0_cb_id, in1_cb_id, in0_tile_index, in1_tile_index, ct_dim, rt_dim, kt_dim)));
-    MATH((llk_math_matmul_block(ct_dim, rt_dim)));
+    MATH((llk_math_matmul_block(
+        ct_dim, rt_dim, llk_math_matmul_tile_group<MATH_FIDELITY>(in0_cb_id, in1_cb_id, ct_dim, rt_dim))));
 #endif
 }
 
@@ -397,7 +398,8 @@ ALWI void matmul_block_k(
                 kt_dim);
         }
     }));
-    MATH((llk_math_matmul_block_k(ct_dim, rt_dim, k_steps)));
+    MATH((llk_math_matmul_block_k(
+        ct_dim, rt_dim, k_steps, llk_math_matmul_tile_group<MATH_FIDELITY>(in0_cb_id, in1_cb_id, ct_dim, rt_dim))));
 #endif
 }
 

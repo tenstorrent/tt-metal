@@ -64,8 +64,10 @@ inline void llk_math_matmul_init(
         LLK_ASSERT(
             ckernel::validate_matmul_tensor_shapes_(src_b_shape, src_a_shape),
             "unsupported SrcB/input0 and SrcA/input1 TensorShape pair for matmul");
+        const std::uint8_t tile_group =
+            ckernel::trisc::matmul_effective_tile_group_<math_fidelity>(ct_dim, rt_dim, src_b_shape, src_a_shape);
         _llk_math_matmul_init_<math_fidelity, false /*EN_DI*/, false /*EN_X2*/>(
-            srcA_format, srcB_format, ct_dim, rt_dim, src_b_shape, src_a_shape);
+            srcA_format, srcB_format, ct_dim, rt_dim, src_b_shape, src_a_shape, tile_group);
     }
 }
 
@@ -86,33 +88,47 @@ inline void llk_math_matmul_tile(const std::uint32_t dst_index) {
 }
 
 /**
- *
- * @brief Performs matrix multiply operation of Input 0 * Input 1 -> SrcB * SrcA, where
- * Input 0 dim = [rt_dim, 1], Input 1 dim = [1, ct_dim]
- * Output is a matrix block of dimension [rt_dim, ct_dim]
- *
- * @param ct_dim: number of tiles in the column dimension for a matrix multiply
- * @param rt_dim: number of tiles in the row dimension for a matrix multiply
- *
- * This function performs the matrix multiply operation of Input 0 * Input 1 -> SrcB * SrcA,
- * Input 0 dim = [rt_dim, 1] -> SrcB reg, Input 1 dim = [1, ct_dim] -> SrcA reg
- * Output is a matrix block of dimension [rt_dim, ct_dim]
- * This function does not iterate over kt_dim, must iterate over kt_dim externally to this function
- * Dest index is always assumed to start at 0 for this operation
- *
+ * @brief Returns the active tile_group (1, 2, or 4) matching the matmul init for operandA x operandB.
  */
+template <ckernel::MathFidelity math_fidelity>
+inline std::uint8_t llk_math_matmul_tile_group(
+    const std::uint32_t operandA,
+    const std::uint32_t operandB,
+    const std::uint32_t ct_dim,
+    const std::uint32_t rt_dim) {
+    const std::uint32_t operandA_id = get_operand_id(operandA);
+    const std::uint32_t operandB_id = get_operand_id(operandB);
+    const bool src_2x = is_operand_mxfp4_2x(operandA_id) || is_operand_mxfp4_2x(operandB_id) ||
+                        is_2x_format(static_cast<DataFormat>(get_operand_dst_format(operandA_id))) ||
+                        is_2x_format(static_cast<DataFormat>(get_operand_dst_format(operandB_id)));
+    return ckernel::trisc::matmul_effective_tile_group_<math_fidelity>(
+        ct_dim, rt_dim, get_operand_tensor_shape(operandA_id), get_operand_tensor_shape(operandB_id), src_2x);
+}
+
 /**
  * @brief Programs the Math Dest base offset register once before a sequence of
  * @ref llk_math_matmul_block<false> K-steps accumulating into the same output block.
  */
 inline void llk_math_matmul_set_dest_base() { _llk_math_matmul_set_dest_base_(); }
 
+/**
+ * @brief Performs matrix multiply operation of Input 0 * Input 1 -> SrcB * SrcA over a [rt_dim, ct_dim] block.
+ *
+ * @param ct_dim: number of tiles in the column dimension for a matrix multiply
+ * @param rt_dim: number of tiles in the row dimension for a matrix multiply
+ * @param tile_group: tiles per streamed bank (1, 2, or 4); must match @ref llk_math_matmul_tile_group
+ */
 template <bool set_dest_base = true>
-inline void llk_math_matmul_block(const std::uint32_t ct_dim, const std::uint32_t rt_dim) {
+inline void llk_math_matmul_block(
+    const std::uint32_t ct_dim, const std::uint32_t rt_dim, const std::uint8_t tile_group = 1) {
     LLK_ASSERT(
         (ct_dim * rt_dim <= get_dest_max_tiles<DST_SYNC_MODE, DST_ACCUM_MODE>()),
         "llk_math_matmul_block: ct_dim * rt_dim exceeds dest capacity");
-    _llk_math_matmul_block_<set_dest_base>(ct_dim, rt_dim);
+    if (tile_group == 1) {
+        _llk_math_matmul_block_<set_dest_base>(ct_dim, rt_dim, 1);
+    } else {
+        _llk_math_matmul_block_<set_dest_base>(ct_dim, rt_dim, tile_group);
+    }
 }
 
 /**
@@ -122,9 +138,13 @@ inline void llk_math_matmul_block(const std::uint32_t ct_dim, const std::uint32_
  * @param ct_dim: number of tiles in the column dimension for a matrix multiply
  * @param rt_dim: number of tiles in the row dimension for a matrix multiply
  * @param k_steps: number of inner-dimension steps to accumulate
+ * @param tile_group: tiles per streamed bank (1, 2, or 4); must match @ref llk_math_matmul_tile_group
  */
 inline void llk_math_matmul_block_k(
-    const std::uint32_t ct_dim, const std::uint32_t rt_dim, const std::uint32_t k_steps) {
+    const std::uint32_t ct_dim,
+    const std::uint32_t rt_dim,
+    const std::uint32_t k_steps,
+    const std::uint8_t tile_group = 1) {
     LLK_ASSERT(
         (ct_dim * rt_dim <= get_dest_max_tiles<DST_SYNC_MODE, DST_ACCUM_MODE>()),
         "llk_math_matmul_block_k: ct_dim * rt_dim exceeds dest capacity");
@@ -132,7 +152,13 @@ inline void llk_math_matmul_block_k(
         return;
     }
     _llk_math_matmul_set_dest_base_();
-    for (std::uint32_t k = 0; k < k_steps; k++) {
-        _llk_math_matmul_block_<false /*SET_DEST_BASE*/>(ct_dim, rt_dim);
+    if (tile_group == 1) {
+        for (std::uint32_t k = 0; k < k_steps; k++) {
+            _llk_math_matmul_block_<false /*SET_DEST_BASE*/>(ct_dim, rt_dim, 1);
+        }
+    } else {
+        for (std::uint32_t k = 0; k < k_steps; k++) {
+            _llk_math_matmul_block_<false /*SET_DEST_BASE*/>(ct_dim, rt_dim, tile_group);
+        }
     }
 }
