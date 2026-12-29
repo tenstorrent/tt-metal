@@ -98,9 +98,8 @@ hold them, and each test file's docstring states them. The script replaces every
 process on a feature it lacks, and the case that did it fails with ttsim's error line while a new
 child goes on with the next cases. A hung kernel waits forever unless `TT_METAL_OPERATION_TIMEOUT_SECONDS`
 is set, and ttsim runs leave it at 0: a case that runs `OP_TESTS_CASE_TIMEOUT` seconds (default 600 on
-ttsim, off on silicon) is killed and fails as a hang. On ttsim each case runs in a process of its own (`OP_TESTS_ONE_PER_PROCESS`, default 1 there): the
-first program after the device is closed and opened again in one process hangs on ttsim, and the device
-fixture does that between cases. To fit a job time limit, split a ttsim run with `-k`
+ttsim, off on silicon) is killed and fails as a hang. On ttsim each case runs in a process of its own (`OP_TESTS_ONE_PER_PROCESS`, default 1 there), so
+its result does not depend on the cases before it. To fit a job time limit, split a ttsim run with `-k`
 (`-k 'test_a or test_c'`, then the rest); parts can run at the same time, each with its own
 `TT_METAL_CACHE`.
 
