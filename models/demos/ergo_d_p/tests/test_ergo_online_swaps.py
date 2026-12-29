@@ -93,7 +93,7 @@ def force_replicas(model, counts) -> list[int]:
 
 @pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
 @pytest.mark.parametrize("device_params", [TRACE_DEVICE_PARAMS], indirect=True)
-@pytest.mark.parametrize("expert_replicas", [False, True], ids=["swaps", "replicas"])
+@pytest.mark.parametrize("expert_replicas", [0, 1], ids=["swaps", "replicas"])
 @pytest.mark.timeout(1500)
 def test_online_swaps_match_swaps_off(mesh_device, device_params, expert_replicas):
     config = ErgoConfig.from_model_dir(MODEL_DIR)
@@ -207,7 +207,7 @@ def test_sham_moves_match_swaps_off(mesh_device, device_params):
         layer_ids=LAYER_IDS,
         with_head=False,
         movable_experts=True,
-        expert_replicas=False,
+        expert_replicas=0,
     )
     reference, reference_counts, _ = run_chunks(model, prefill, ids, OFF_SLOT)
     model.warm_expert_moves()
