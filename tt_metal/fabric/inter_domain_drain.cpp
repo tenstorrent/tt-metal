@@ -625,7 +625,7 @@ void request_source_drop(
         routers = source_drop_routers(mesh_device.impl().get_context_id().get(), chips);
         for (const auto& router : routers) {
             const auto control = get_inter_domain_control(router);
-            // a router reads the domain only on a request it has not seen, so it changes only with none outstanding
+            // a router compares every packet with the domain while it drops, so it changes only once no drop is open
             TT_FATAL(
                 control.source_drop_domain == source_domain_id ||
                     !inter_domain_source_drop_open(control.source_drop_request, control.source_drop_ack),
