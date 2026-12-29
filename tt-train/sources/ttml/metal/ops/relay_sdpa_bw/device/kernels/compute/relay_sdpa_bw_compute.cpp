@@ -10,18 +10,14 @@
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/eltwise_binary.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
+#include "api/compute/experimental/exp_mul_pack.h"
 #include "api/compute/matmul.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/transpose.h"
-#include "tt-train/sources/ttml/metal/common/sdpa_compute_utils_common.hpp"
 #include "tt-train/sources/ttml/metal/ops/relay_sdpa_bw/device/relay_schedule.hpp"
 
 #ifndef ARCH_BLACKHOLE
 #error "relay_sdpa_bw_compute is Blackhole only"
-#endif
-
-#ifdef TRISC_PACK
-#include "ckernel_sfpu_binary.h"
 #endif
 
 // FlashAttention-2 backward pass executed in transposed layout over (row i, col j) block pairs of Bt x Wt tiles.
@@ -303,57 +299,19 @@ void score_group_matmuls(const uint32_t a, const uint32_t b0, const uint32_t n_l
 }
 
 #ifdef TRISC_PACK
-// The softmax gradient runs on the pack thread's SFPU while the math thread starts the next group's matmuls. These are
-// the math-thread SFPU calls without their wait for an idle FPU, which would hold them behind those matmuls.
-// The SFPU registers are shared between threads: the math thread's final dQ and dK scaling comes at least one
-// DST section after the last score group, so this one is released by then.
-namespace pack_sfpu {
-
-template <typename Fn>
-void each_face(const uint32_t dst, Fn&& fn) {
-    ckernel::math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst);
-    for (uint32_t face = 0; face < 4U; ++face) {
-        fn();
-        ckernel::math::inc_dst_addr<8>();
-        ckernel::math::inc_dst_addr<8>();
-    }
+// The first causal query has one key. Its derivative is zero even if dP and D round differently.
+// Leave the probability intact for dV.
+void zero_first_query_gradient() {
+    // The fused stores advance the DEST row counter. Reset it before selecting the first gradient lane.
+    TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::WAIT_SFPU);
+    ckernel::math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(grad_reg(0));
     ckernel::math::clear_dst_reg_addr();
-}
-
-// Folds the FP32 attention scale into LREG12 = scaler * (1/ln2) and loads LREG13 = c2 on TRISC_PACK.
-void init_exp() {
-    ckernel::llk_math_eltwise_unary_sfpu_init<SfpuType::exponential>(
-        sdpa_calculate_exponential_face_init</*SCALE_EN=*/true, scaler_bits>);
-}
-
-void softmax_grad(const uint32_t n_live, const bool first_query) {
-    // tile_regs_wait holds only the packer until the math thread's commit.
-    TTI_SEMWAIT(p_stall::STALL_SFPU, semaphore::t6_sem(semaphore::MATH_PACK), p_stall::STALL_ON_ZERO);
-    for (uint32_t i = 0; i < n_live; ++i) {
-        each_face(score_reg(i), [] {
-            sdpa_calculate_exponential_face</*ITERATIONS=*/8, /*CLAMP_NEGATIVE=*/false, DST_ACCUM_MODE>();
-        });
+    v_if(sfpi::vConstTileId == 0) {
+        sfpi::dst_reg[0] = 0.0F;
     }
-    for (uint32_t i = 0; i < n_live; ++i) {
-        each_face(0U, [i] {
-            ckernel::sfpu::calculate_sfpu_binary_mul<APPROX, ckernel::BinaryOp::MUL, 8, DST_ACCUM_MODE>(
-                grad_reg(i), score_reg(i), grad_reg(i));
-        });
-    }
-    if (first_query) {
-        // The first causal softmax has one key, so its derivative is exactly zero even when
-        // the matmul and row reduction round dP and D differently. Leave P intact for dV.
-        ckernel::math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(grad_reg(0));
-        v_if (sfpi::vConstTileId == 0) {
-            sfpi::dst_reg[0] = 0.0F;
-        }
-        v_endif;
-        ckernel::math::clear_dst_reg_addr();
-    }
+    v_endif;
     TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU);
 }
-
-}  // namespace pack_sfpu
 #endif
 
 // Stage 1c: run one score group (query tile a vs n_live key tiles starting at b0) through one half-sync DST section:
@@ -366,7 +324,11 @@ void score_group(
     score_group_matmuls(a, b0, n_live, masks_tile);
     tile_regs_commit();
     tile_regs_wait();
-    PACK((pack_sfpu::softmax_grad(n_live, first_query)));
+    // One SFPU replay setup for both contiguous ranges, including a partial diagonal group.
+    exp_mul_21f_pack_tiles(score_reg(0), grad_reg(0), n_live);
+    if (first_query) {
+        PACK((zero_first_query_gradient()));
+    }
     for (uint32_t i = 0; i < n_live; ++i) {
         const uint32_t tile = (b0 + i) * Bt + a;
         pack_tile</*out_of_order_output=*/true>(score_reg(i), cb_attention_weights, tile);
@@ -565,7 +527,8 @@ void kernel_main() {
     constexpr RelaySchedule sched(kCores);
 
     compute_kernel_hw_startup(cb_key, cb_key_t);
-    PACK((pack_sfpu::init_exp()));
+    // MATH uses the shared SFPU only for final dQ/dK scaling, after the score group has released DST.
+    exp_mul_21f_pack_init<scaler_bits>();
     cb_wait_front(cb_attn_mask, 1U);
 
     // Persists across the head loop: when carry_in skips column_starts at t = 0, the carried column keeps its
