@@ -1034,7 +1034,7 @@
 # Media coverage adds ~4 min at warm JIT (four stages ~130 s, scaled_fp8 ~85 s, rotations and mesh opens ~15 s).
 # The MTP section after them is GLM-5.3's (glm_components_suite) on GLM-5.4's released weights and the MTP cache its
 # runner serves.
-# Loop stages visited twice (test_glm54_visits_on_device) add 6.5 min at warm JIT, 8 allowed.
+# Loop stages visited twice (test_glm54_visits_on_device) add 6.5 min at warm JIT.
 - name: "(GLM-5.4-744B) damp gate, two-bank attention, loop, stage placement, loop handoff and MTP accuracy 5k"
   fabric_profile: torus_xy
   cmd: |
@@ -1043,7 +1043,7 @@
     # everything it depends on (stack_floor.stack_reference_streams). CI only reads it: a miss or a missing
     # directory computes the reference and writes nothing.
     export TT_GLM54_STACK_REF_CACHE=/mnt/models/deepseek-prefill-cache/glm54_stack_ref_cache
-    timeout -k 2m 48m mpirun --bind-to none --pernode --tag-output bash -lc '
+    timeout -k 2m 46m mpirun --bind-to none --pernode --tag-output bash -lc '
       export OMP_NUM_THREADS=$(nproc)
       python3 -m pytest \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_damp_gate.py::test_glm54_damp_gate_matches_reference[blackhole-torus-xy-8x4]" \
@@ -1085,9 +1085,9 @@
   test_tags: [glm_5_4, mla, block, transformer, determinism, mtp, glm_mtp]
   test_group: module
   skus:
-    # The two sections' timeouts (48 + 25) plus 2 min of kill grace each and 3 min of slack.
+    # The two sections' timeouts (46 + 25) plus 2 min of kill grace each and 3 min of slack.
     bh_sc1:
-      timeout: 80
+      timeout: 78
       tier: 2
       release_ready: false
   owner_id: U0AC4LTJH1P # Jaksa Jovicic
