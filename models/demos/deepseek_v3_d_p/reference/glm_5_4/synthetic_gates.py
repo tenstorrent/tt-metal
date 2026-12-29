@@ -48,20 +48,15 @@ def gate_seed(seed: int, loop_pass: int) -> int:
     return seed + 100_000 + loop_pass
 
 
-def synthetic_gate_weights(hidden: int, loop_pass: int, *, seed: int, per_channel: bool = False) -> dict:
-    """One loop pass's gate weights ``{"norm_weight", "proj_weight", "proj_bias"}`` in bf16.
-
-    ``per_channel`` gives a [hidden, hidden] Linear (one beta per channel), else [1, hidden] (one beta per token);
-    A1a: the width is read from the weight, synthetic runs use the scalar form.
-    """
+def synthetic_gate_weights(hidden: int, loop_pass: int, *, seed: int) -> dict:
+    """Return bf16 weights for one loop pass's scalar gate (one beta per token)."""
     if loop_pass not in GATE_BETA_CENTER:
         raise ValueError(f"loop pass must be one of {sorted(GATE_BETA_CENTER)}, got {loop_pass}")
     g = torch.Generator().manual_seed(gate_seed(seed, loop_pass))
-    width = hidden if per_channel else 1
     center = GATE_BETA_CENTER[loop_pass]
     norm_weight = 1.0 + GATE_NORM_GAIN_STD * torch.randn(hidden, generator=g)
-    proj_weight = torch.randn(width, hidden, generator=g) * (GATE_LOGIT_STD / math.sqrt(hidden))
-    proj_bias = torch.full((width,), math.log(center / (1.0 - center)))
+    proj_weight = torch.randn(1, hidden, generator=g) * (GATE_LOGIT_STD / math.sqrt(hidden))
+    proj_bias = torch.full((1,), math.log(center / (1.0 - center)))
     return {
         "norm_weight": norm_weight.to(torch.bfloat16),
         "proj_weight": proj_weight.to(torch.bfloat16),
@@ -69,9 +64,9 @@ def synthetic_gate_weights(hidden: int, loop_pass: int, *, seed: int, per_channe
     }
 
 
-def synthetic_gates(hidden: int, loop_count: int, *, seed: int, per_channel: bool = False) -> list[dict]:
+def synthetic_gates(hidden: int, loop_count: int, *, seed: int) -> list[dict]:
     """Gate weights for loop passes 1..loop_count, the ``gate_weights`` list ``glm54_stack_reference`` takes."""
-    return [synthetic_gate_weights(hidden, k, seed=seed, per_channel=per_channel) for k in range(1, loop_count + 1)]
+    return [synthetic_gate_weights(hidden, k, seed=seed) for k in range(1, loop_count + 1)]
 
 
 __all__ = [

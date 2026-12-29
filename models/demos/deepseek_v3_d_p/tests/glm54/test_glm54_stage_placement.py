@@ -243,8 +243,6 @@ def test_explicit_glm53_checkpoint_uses_synthetic_seed_gates(monkeypatch, tmp_pa
 
 
 class _Gate:
-    width = 1
-
     def __init__(self, mesh_device, weights, **_):
         self.weights = weights
 
