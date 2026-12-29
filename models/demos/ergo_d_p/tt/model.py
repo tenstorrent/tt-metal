@@ -52,6 +52,8 @@ CACHE_VERSION = 3
 COMPLETE_MARKER = ".complete"
 # Fabric links per move, or per copy direction.
 MOVE_LINKS = 2
+# Mesh axis expert copies travel: within a column.
+COPY_AXIS = 0
 # Label rows per MoE layer, dealt by token row.
 LABEL_SLICES = 8
 
@@ -210,7 +212,7 @@ class ErgoModel:
             ready, done = (ttnn.create_global_semaphore(mesh_device, cores, 0) for _ in range(2))
             slot = self.expert_slot(self.moes[0], 0)
             links = {"ready_semaphore": ready, "done_semaphore": done, "num_links": MOVE_LINKS}
-            topology = ttnn.get_usable_topology(slot[0], ccl_manager.topology, self.mesh_config.sp_axis)
+            topology = ttnn.get_usable_topology(slot[0], ccl_manager.topology, COPY_AXIS)
             self.ring = topology == ttnn.Topology.Ring
             if self.spare_slots:
                 self.copy_list = ttnn.from_torch(
