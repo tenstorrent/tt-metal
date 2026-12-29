@@ -137,7 +137,7 @@ class Tier:
 
     # Any FAIL on the first boot (its pre-test resets or tests) ends the boots: no retest round runs, as the deployment
     # test stops at its first failing iteration. Otherwise the tests that passed still rerun. A failing round ends them
-    # either way.
+    # either way. A DIDT runner check is the exception: it runs once, as the old runner ran it after all iterations.
     stop_at_failure: bool = False
 
     # A test that could not run (a setup error: a missing binary, a DIDT step that does not collect) fails the run and,

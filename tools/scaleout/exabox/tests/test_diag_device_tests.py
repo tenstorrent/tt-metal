@@ -715,7 +715,7 @@ class TestRunStepOutput(unittest.TestCase):
                 raise KeyboardInterrupt
         self.assertEqual(proc.wait(timeout=10), -signal.SIGTERM, "SIGTERM first, so it can close its devices")
 
-    def test_a_sigint_to_the_suite_kills_the_steps_group_then_interrupts(self):
+    def test_a_sigint_to_the_suite_reaches_the_steps_group_as_sigint_then_interrupts(self):
         from diag.device_tests import step_group_follows_suite
 
         proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"], start_new_session=True)
@@ -723,7 +723,7 @@ class TestRunStepOutput(unittest.TestCase):
             with step_group_follows_suite(proc):
                 os.kill(os.getpid(), signal.SIGINT)
                 time.sleep(5)
-        self.assertEqual(proc.wait(timeout=10), -signal.SIGTERM)
+        self.assertEqual(proc.wait(timeout=10), -signal.SIGINT, "the step's own SIGINT handling, not a SIGTERM")
         self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
 
     def test_a_step_that_ignores_sigterm_is_killed_on_a_cancel(self):

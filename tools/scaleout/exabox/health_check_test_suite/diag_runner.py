@@ -822,7 +822,9 @@ def run_diag(
                 for c in (
                     *reset_phase.checks,
                     *(post_reset_phases[-1][1].checks if post_reset_phases else ()),
-                    *test_phase.checks,
+                    # DIDT runs once and is no per-boot test: the old runner ran it once, after all iterations, so a
+                    # DIDT finding never cut the GDDR, ETH and PCIe boots. Its FAIL still fails the run.
+                    *(c for c in test_phase.checks if c.name not in DIDT_RUNNERS),
                 )
                 if c.status == FAIL or (plan.incomplete_fails and c.data.get(SETUP_ERROR))
             ]

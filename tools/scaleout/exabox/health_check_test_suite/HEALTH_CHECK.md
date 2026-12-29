@@ -176,11 +176,12 @@ dump. It is run by hand at deployment, so the fleet harness
   gddr_act_c3, eth_link_up, eth_bandwidth, pcie_read_all and pcie_write_all)
   runs on 5 boots: the first run, then 4 retest rounds (`Tier.retest_boots`, as
   for gddr_retention in `weekly`), each after `tt-smi -glx_reset` and a fresh
-  snapshot. Any FAIL on the first boot (its reset or any of its tests), a
-  round that fails, or a reset or snapshot that leaves the unit degraded ends
-  the boots, as the deployment test stopped at its first failing iteration
-  (`Tier.stop_at_failure`). `--boots N` changes the count; `--boots 1` runs
-  each test once.
+  snapshot. Any FAIL on the first boot (its reset or any of its per-boot
+  tests), a round that fails, or a reset or snapshot that leaves the unit
+  degraded ends the boots, as the deployment test stopped at its first failing
+  iteration (`Tier.stop_at_failure`). A DIDT failure fails the run but does
+  not end the boots: the deployment test ran DIDT once, after all iterations.
+  `--boots N` changes the count; `--boots 1` runs each test once.
 - **DIDT runs once,** on the first boot, after the per-boot tests.
   `didt_runner_install` runs `tests/didt/didt_runner.py --config install`
   last, because it resets before each of its attempts. Its config is
@@ -361,9 +362,11 @@ testcase it was in counts as failed, and the run goes on to the next step. Its d
 still wedged: the steps after it ran on the same boards without a reset and are suspect. A process still there after
 SIGKILL is stuck in the kernel: the check says so. A SIGTERM, SIGINT or SIGHUP to the suite (its own timeout, a cancel,
 a Ctrl-C, a dropped session), or an error in the suite while a step runs, stops the running step's group first: SIGTERM,
-then SIGKILL after 4 s. A signal the suite ignores (under nohup) is left alone. What the step prints while it is stopped
-still goes to its log. The verdict reports a timed-out step as F37 (test step hung, reset and re-run, capture tt-triage
-if it hangs again), not as the GDDR, ETH or NoC data fault its name would map to.
+then SIGKILL after 4 s. A Ctrl-C (SIGINT) reaches the step as SIGINT first, for up to 30 s or until a second Ctrl-C, so
+the DRAM gtests stop after their current work and print what they have. A signal the suite ignores (under nohup) is
+left alone. What the step prints while it is stopped still goes to its log. The verdict reports a timed-out step as F37
+(test step hung, reset and re-run, capture tt-triage if it hangs again), not as the GDDR, ETH or NoC data fault its name
+would map to.
 
 A step whose log says tt-metal could not place its mesh on the live ETH links (`SAT placement: …`, ports down or a chip
 missing) never reached the chips. Unless something in it passed, it is a FAIL graded `not run:`, whatever it counted as

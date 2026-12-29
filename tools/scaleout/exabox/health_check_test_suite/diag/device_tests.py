@@ -269,6 +269,10 @@ STEP_KILL_GRACE_S = 30  # for each of SIGTERM and SIGKILL
 STEP_FORWARDED_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 # SIGTERM to SIGKILL for a step the suite takes down with it: inside diag_execution.py's 5 s cancel grace.
 STEP_CANCEL_GRACE_S = 4
+# A Ctrl-C (SIGINT) reaches the step as SIGINT first, and SIGTERM only after this: the DramDeployment gtests stop
+# after their current work on SIGINT and print what they have. The fleet harness cancels with SIGTERM, which skips it;
+# a second Ctrl-C skips it too.
+STEP_INTERRUPT_GRACE_S = 30
 # A step that hung most likely left a chip wedged (a PCIe read that never completes), so the steps after it on the
 # same boards are suspect until a reset.
 STEP_TIMEOUT_ADVICE = (
@@ -374,22 +378,36 @@ def step_group_follows_suite(proc: subprocess.Popen):
     """While *proc* runs, the suite stopping takes *proc*'s process group with it. In a session of its own, the step is
     out of the suite's group and terminal, so neither the whole-suite timeout's SIGKILL to that group
     (diag_execution.py) nor a Ctrl-C or a dropped session would reach it. A SIGTERM, SIGINT or SIGHUP to the suite stops
-    the step's group (SIGTERM, then SIGKILL after STEP_CANCEL_GRACE_S), then goes on to whatever handled it before; a
-    signal the suite ignores is left alone. Any exception out of the block (KeyboardInterrupt, a full disk in the
+    the step's group (SIGTERM, then SIGKILL after STEP_CANCEL_GRACE_S; a SIGINT is passed on as SIGINT first, for up
+    to STEP_INTERRUPT_GRACE_S, or until a second one), then goes on to whatever handled it before; a signal the suite
+    ignores is left alone. Any exception out of the block (KeyboardInterrupt, a full disk in the
     log) stops the group the same way before it propagates."""
 
-    def kill_group() -> None:
-        # SIGTERM first, so the test can close its devices; SIGKILL within the grace of the suite's own cancel.
-        with suppress(OSError):
-            os.killpg(proc.pid, signal.SIGTERM)
-        end = time.monotonic() + STEP_CANCEL_GRACE_S
-        while time.monotonic() < end:
+    state = {"interrupting": False, "hurry": False}
+
+    def group_gone_within(seconds: float, hurry_ends_wait: bool = False) -> bool:
+        end = time.monotonic() + seconds
+        while time.monotonic() < end and not (hurry_ends_wait and state["hurry"]):
             proc.poll()  # reap the leader, or a dead leader keeps its group alive
             try:
                 os.killpg(proc.pid, 0)
             except OSError:  # the group is gone
-                return
+                return True
             time.sleep(0.05)
+        return False
+
+    def kill_group(first: int = signal.SIGTERM) -> None:
+        if first == signal.SIGINT:
+            # A Ctrl-C: the step's own SIGINT handling first (a DRAM test stops after its current work).
+            with suppress(OSError):
+                os.killpg(proc.pid, signal.SIGINT)
+            if group_gone_within(STEP_INTERRUPT_GRACE_S, hurry_ends_wait=True):
+                return
+        # SIGTERM, so the test can close its devices; SIGKILL within the grace of the suite's own cancel.
+        with suppress(OSError):
+            os.killpg(proc.pid, signal.SIGTERM)
+        if group_gone_within(STEP_CANCEL_GRACE_S):
+            return
         with suppress(OSError):
             os.killpg(proc.pid, signal.SIGKILL)
 
@@ -402,7 +420,11 @@ def step_group_follows_suite(proc: subprocess.Popen):
             old[sig] = signal.SIG_DFL if prev is None else prev
 
             def on_signal(signum, frame) -> None:
-                kill_group()
+                if state["interrupting"]:  # a second signal while the step stops: no more waiting
+                    state["hurry"] = True
+                    return
+                state["interrupting"] = True
+                kill_group(signum)
                 signal.signal(signum, old[signum])
                 os.kill(os.getpid(), signum)  # on to whatever handled it before
 
@@ -878,8 +900,10 @@ def run_tests(
         env[MGD_ENV] = str(mgd)
     env.setdefault(MGD_ENV, str(tt_metal / MGD))
     if binary is not None:
-        # LD_LIBRARY_PATH: match the build dir of the binary we picked
-        env.setdefault("LD_LIBRARY_PATH", str(binary.parent.parent.parent / "lib"))
+        # LD_LIBRARY_PATH: the build dir of the binary we picked comes first. run_diag.sh and the test_runner.sh shim
+        # both set build/lib, which would load another build's libraries when the binary is build_Release's.
+        lib = str(binary.parent.parent.parent / "lib")
+        env["LD_LIBRARY_PATH"] = lib + (f":{env['LD_LIBRARY_PATH']}" if env.get("LD_LIBRARY_PATH") else "")
 
     logs_dir.mkdir(parents=True, exist_ok=True)
 
