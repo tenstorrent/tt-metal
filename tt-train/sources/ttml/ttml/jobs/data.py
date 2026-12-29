@@ -44,11 +44,9 @@ class DataSettings:
 class DatasetProvider(Protocol):
     """Tokenized training and validation examples for a run."""
 
-    def train_examples(self) -> Sequence[Example]:
-        ...
+    def train_examples(self) -> Sequence[Example]: ...
 
-    def validation_examples(self) -> Optional[Sequence[Example]]:
-        ...
+    def validation_examples(self) -> Optional[Sequence[Example]]: ...
 
 
 _DATASET_PROVIDERS: Registry = Registry("dataset provider", "data.provider")
@@ -189,16 +187,32 @@ def _validate_example_split(
             has_label = bool((kept != -100).any()) if isinstance(kept, np.ndarray) else any(x != -100 for x in kept)
             if not has_label:
                 no_labels += 1
-    if max_sequence_length is not None and (truncated or no_labels):
-        logger.warning(
-            "%s split: %d of %d examples exceed transformer_config.max_sequence_length (%d) and will be truncated "
-            "(%d keep no scored labels after truncation)",
-            split,
-            truncated,
-            len(examples),
-            max_sequence_length,
-            no_labels,
-        )
+    if max_sequence_length is not None:
+        if truncated and no_labels:
+            logger.warning(
+                "%s split: %d of %d examples exceed transformer_config.max_sequence_length (%d) and will be truncated "
+                "(%d keep no scored labels after truncation)",
+                split,
+                truncated,
+                len(examples),
+                max_sequence_length,
+                no_labels,
+            )
+        elif truncated:
+            logger.warning(
+                "%s split: %d of %d examples exceed transformer_config.max_sequence_length (%d) and will be truncated",
+                split,
+                truncated,
+                len(examples),
+                max_sequence_length,
+            )
+        elif no_labels:
+            logger.warning(
+                "%s split: %d of %d examples have no scored labels (all labels are -100)",
+                split,
+                no_labels,
+                len(examples),
+            )
     return examples
 
 

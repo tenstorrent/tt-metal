@@ -83,8 +83,7 @@ class TrainingJob:
         self.config: Any = None
         self.strategy: Any = None
         self.trainer: Any = None
-        self._failed_exc: Optional[BaseException] = None
-        self._failed_tb: Any = None
+        self._failed_frames: list[tuple[Any, BaseException]] = []
         self.built: Any = None
         self.tokenizer: Any = None
         self.total_steps: Optional[int] = None
@@ -107,6 +106,9 @@ class TrainingJob:
                     getattr(cb, hook)(*args)
                 except (Exception, SystemExit):  # noqa: BLE001 -- the original failure is what the caller must see
                     logger.error("%s.%s failed\n%s", type(cb).__name__, hook, traceback.format_exc().rstrip())
+                except BaseException as hook_exc:
+                    self._failed_frames.append((hook_exc.__traceback__, hook_exc))
+                    raise
 
     # ── setup ──
 
@@ -116,16 +118,16 @@ class TrainingJob:
         try:
             if self.config is not None:
                 self._cleanup(suppress_close_error=False)
-            self._failed_exc = None
-            self._failed_tb = None
+            self._failed_frames.clear()
             if not isinstance(config, Mapping):
                 raise ValueError(f"the config must be a mapping, got {config!r}")
             parsed = read_config(config)
             self.config = parsed
             self._build(parsed)
         except BaseException as exception:
-            self._failed_exc = exception
-            self._failed_tb = exception.__traceback__.tb_next if exception.__traceback__ is not None else None
+            self._failed_frames.append(
+                (exception.__traceback__.tb_next if exception.__traceback__ is not None else None, exception)
+            )
             self._fire("on_setup_error", self, exception)
             raise
 
@@ -161,8 +163,9 @@ class TrainingJob:
         try:
             self.trainer.train()
         except BaseException as exception:
-            self._failed_exc = exception
-            self._failed_tb = exception.__traceback__.tb_next if exception.__traceback__ is not None else None
+            self._failed_frames.append(
+                (exception.__traceback__.tb_next if exception.__traceback__ is not None else None, exception)
+            )
             self._fire("on_train_error", self.trainer, exception)
             raise
 
@@ -175,7 +178,7 @@ class TrainingJob:
 
     def _cleanup(self, *, suppress_close_error: bool) -> None:
         mesh, mesh_open = self._mesh, self._mesh_open
-        failed_exc, failed_tb = self._failed_exc, self._failed_tb
+        failed_frames = self._failed_frames
         prev_grad_mode = self._prev_grad_mode
         if mesh_open:
             ctx = ttml.autograd.AutoContext.get_instance()
@@ -190,10 +193,9 @@ class TrainingJob:
                     pass
         self._reset()
         try:
-            if failed_exc is not None or failed_tb is not None:
+            for failed_tb, failed_exc in failed_frames:
                 _clear_exception_frames(failed_tb, failed_exc)
-                failed_exc = None
-                failed_tb = None
+            failed_frames.clear()
             gc.collect()
         finally:
             if mesh_open:

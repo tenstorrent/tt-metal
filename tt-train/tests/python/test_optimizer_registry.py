@@ -154,6 +154,42 @@ def test_builtin_optimizers_reject_unknown_top_level_keys(config, bad_key, expec
         ttml.optimizers.create_optimizer(config, ttml.NamedParameters())
 
 
+@pytest.mark.parametrize(
+    "config, pattern",
+    [
+        ({"type": "AdamW", "lr": "not_a_number"}, r"Invalid AdamW optimizer option 'lr': expected number"),
+        ({"type": "AdamW", "lr": True}, r"Invalid AdamW optimizer option 'lr': expected number"),
+        ({"type": "AdamW", "amsgrad": "maybe"}, r"Invalid AdamW optimizer option 'amsgrad': expected boolean"),
+        ({"type": "AdamW", "lr": [1e-3]}, r"Invalid AdamW optimizer option 'lr': expected a scalar value"),
+        ({"type": "SGD", "nesterov": "maybe"}, r"Invalid SGD optimizer option 'nesterov': expected boolean"),
+        (
+            {"type": "MuonComposite", "ns_steps": 3.5},
+            r"Invalid MuonComposite optimizer option 'ns_steps': expected integer",
+        ),
+        (
+            {"type": "AdamW", "allow_empty_param_groups": "maybe"},
+            r"Invalid AdamW optimizer option 'allow_empty_param_groups': expected boolean",
+        ),
+        ({"type": "AdamW", "param_groups": "oops"}, r"Optimizer option 'param_groups' must be a list"),
+        ({"type": "AdamW", "param_groups": ["oops"]}, r"Every entry in 'param_groups' must be a mapping"),
+    ],
+    ids=[
+        "adamw_lr_str",
+        "adamw_lr_bool",
+        "adamw_amsgrad_str",
+        "adamw_lr_list",
+        "sgd_nesterov_str",
+        "muon_ns_steps_float",
+        "allow_empty_str",
+        "param_groups_scalar",
+        "param_groups_non_map_entry",
+    ],
+)
+def test_builtin_optimizers_reject_invalid_option_types(config, pattern, expect_error):
+    with expect_error(ValueError, pattern):
+        ttml.optimizers.create_optimizer(config, ttml.NamedParameters())
+
+
 def test_param_groups_reject_non_numeric_options(expect_error):
     params = ttml.NamedParameters()
     with expect_error(RuntimeError, "Param group option 'amsgrad' must be a number"):

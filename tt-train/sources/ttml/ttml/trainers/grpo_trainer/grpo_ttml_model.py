@@ -84,12 +84,11 @@ def resolve_model_source(model_source: str, revision: Optional[str] = None) -> s
     """Return ``model_source`` if it is a local directory, else download the HF repo (at *revision* or its pin)."""
     from ttml.formats.hf import resolve_hf_dir
 
-    resolved_rev = revision if revision is not None else PINNED_REVISIONS.get(model_source)
     return resolve_hf_dir(
         model_source,
-        revision=resolved_rev,
+        revision=revision,
         downloader=lambda repo_id, rev: (
-            _download_hf_repo(repo_id) if revision is None else _download_hf_repo(repo_id, rev)
+            _download_hf_repo(repo_id) if rev is None else _download_hf_repo(repo_id, rev)
         ),
     )
 

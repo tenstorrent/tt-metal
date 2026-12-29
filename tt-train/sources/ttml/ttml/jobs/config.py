@@ -84,6 +84,25 @@ def _check_finite_extra(value: Any, path: str) -> None:
             _check_finite_extra(item, f"{path}[{i}]")
 
 
+def _coerce_optimizer_extra(value: Any, path: str) -> Any:
+    """Validate finiteness and coerce NumPy/bf16 scalars and tuples to native Python types so C++ ``obj_to_yaml``
+    never silently turns them into YAML nulls."""
+    if isinstance(value, (float, np.floating, ml_dtypes.bfloat16)):
+        as_float = float(value)
+        if not math.isfinite(as_float):
+            raise ValueError(f"{path} must be finite, got {value!r}")
+        return as_float
+    if isinstance(value, np.bool_):
+        return bool(value)
+    if isinstance(value, np.integer):
+        return int(value)
+    if isinstance(value, Mapping):
+        return {k: _coerce_optimizer_extra(v, f"{path}.{k}") for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_coerce_optimizer_extra(item, f"{path}[{i}]") for i, item in enumerate(value)]
+    return value
+
+
 class OptimizerBlock(Block):
     """``training_config.optimizer``: requires non-empty ``type`` and allows optimizer-specific hyperparameters."""
 
@@ -91,11 +110,12 @@ class OptimizerBlock(Block):
 
     type: NonEmptyStr
 
-    @model_validator(mode="after")
-    def _check_extra_finite(self) -> "OptimizerBlock":
-        if self.model_extra:
-            _check_finite_extra(self.model_extra, "optimizer")
-        return self
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_extras(cls, data: Any) -> Any:
+        if not isinstance(data, Mapping):
+            return data
+        return {k: (v if k == "type" else _coerce_optimizer_extra(v, f"optimizer.{k}")) for k, v in data.items()}
 
 
 class TrainingConfigBlock(DefaultedBlock):

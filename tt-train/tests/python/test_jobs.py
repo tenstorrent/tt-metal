@@ -427,6 +427,52 @@ def test_pre_device_checks_refuse_missing_model_bad_providers_tp_and_batch_split
             "allow_patterns": ["*.json", "*.safetensors", "*.model", "*.txt", "*.jinja"],
         }
     ]
+    # Shared ttml.formats.hf.resolve_hf_dir supports allow_patterns and custom downloaders, and GRPO's
+    # resolve_model_source allows a local directory whose path matches a PINNED_REVISIONS key when revision=None.
+    from ttml.formats.hf import resolve_hf_dir as hf_resolve_hf_dir
+    from ttml.trainers.grpo_trainer import grpo_ttml_model
+
+    dl_calls: list[tuple[str, object]] = []
+    assert (
+        hf_resolve_hf_dir("org/custom", "rev2", downloader=lambda repo, rev: (dl_calls.append((repo, rev)), "ok")[1])
+        == "ok"
+    )
+    assert dl_calls == [("org/custom", "rev2")]
+    seen_hub.clear()
+    assert hf_resolve_hf_dir("org/cfg_only", allow_patterns=("*.json",)) == str(hf_dir)
+    assert seen_hub == [{"repo_id": "org/cfg_only", "revision": None, "allow_patterns": ["*.json"]}]
+
+    pinned_id = next(iter(grpo_ttml_model.PINNED_REVISIONS))
+    local_pinned = tmp_path / pinned_id
+    local_pinned.mkdir(parents=True)
+    monkeypatch.chdir(tmp_path)
+    assert grpo_ttml_model.resolve_model_source(pinned_id) == pinned_id
+    with expect_error(ValueError, "is a local directory"):
+        grpo_ttml_model.resolve_model_source(pinned_id, revision="explicit-rev")
+    grpo_dl: list[tuple] = []
+    monkeypatch.setattr(grpo_ttml_model, "_download_hf_repo", lambda *args: (grpo_dl.append(args), "hub-dir")[1])
+    assert grpo_ttml_model.resolve_model_source("unpinned/repo") == "hub-dir"
+    assert grpo_ttml_model.resolve_model_source("unpinned/repo", revision="rev3") == "hub-dir"
+    assert grpo_dl == [("unpinned/repo",), ("unpinned/repo", "rev3")]
+
+    # Finite NumPy / bf16 scalars and tuples in OptimizerBlock are coerced to native Python types for C++ YAML.
+    coerced = read_config(
+        job_config(
+            hf_dir,
+            optimizer={
+                "type": "AdamW",
+                "lr": np.float32(1e-4),
+                "weight_decay": ml_dtypes.bfloat16(0.01),
+                "amsgrad": np.bool_(True),
+                "param_groups": ({"modules": ("tok_emb",), "lr": np.float64(2e-4)},),
+            },
+        )
+    ).optimizer
+    assert type(coerced["lr"]) is float and np.isclose(coerced["lr"], 1e-4)
+    assert type(coerced["weight_decay"]) is float
+    assert type(coerced["amsgrad"]) is bool and coerced["amsgrad"] is True
+    assert isinstance(coerced["param_groups"], list) and isinstance(coerced["param_groups"][0]["modules"], list)
+    assert type(coerced["param_groups"][0]["lr"]) is float
     assert _hf_tokenizer(str(hf_dir)) is None
     tok_dir = tmp_path / "with_tok"
     tok_dir.mkdir()
@@ -787,6 +833,14 @@ def test_load_examples_validation_and_truncation_warnings(caplog, expect_error):
     assert "2 of 2 examples exceed transformer_config.max_sequence_length (4)" in caplog.text
     assert "1 keep no scored labels after truncation" in caplog.text
 
+    # Un-truncated examples with all -100 labels warn without claiming truncation.
+    caplog.clear()
+    all_ignored = InMemoryProvider([{"input_ids": [1, 2], "labels": [-100, -100]}])
+    with caplog.at_level(logging.WARNING, logger="ttml.jobs.data"):
+        load_examples(all_ignored, DataSettings("p", 1, 1), max_sequence_length=4)
+    assert "1 of 1 examples have no scored labels (all labels are -100)" in caplog.text
+    assert "truncated" not in caplog.text
+
     obj_val = np.empty(2, dtype=object)
     obj_val[0] = {"input_ids": [1, 2], "labels": [1, 2]}
     obj_val[1] = {"input_ids": [3, 4], "labels": [3, 4]}
@@ -858,13 +912,14 @@ def test_training_job_lifecycle_error_hooks_grad_mode_and_asyncio_cleanup(regist
             )
 
         def build_trainer(self, prepared, built, callbacks):
-            def _train():
-                grad_modes_seen.append(ttml.autograd.AutoContext.get_instance().get_gradient_mode())
-                events.append("train")
-                if self.fail_train:
-                    raise RuntimeError("train exploded")
+            class _FakeTrainer:
+                def train(_self):
+                    grad_modes_seen.append(ttml.autograd.AutoContext.get_instance().get_gradient_mode())
+                    events.append("train")
+                    if self.fail_train:
+                        raise RuntimeError("train exploded")
 
-            return SimpleNamespace(train=_train)
+            return _FakeTrainer()
 
     class _RuntimeErrCb(JobCallback):
         def on_setup_error(self, job, exc):
@@ -981,10 +1036,15 @@ def test_training_job_lifecycle_error_hooks_grad_mode_and_asyncio_cleanup(regist
 
     assert asyncio.run(_run_in_service()) == "intact"
 
-    # KeyboardInterrupt in an error hook still propagates out of _fire() so Ctrl+C aborts promptly.
+    # KeyboardInterrupt in an error hook still propagates out of _fire() AND its frames are cleared before mesh.close().
+    import weakref
+
     class _CtrlCCb(JobCallback):
         def on_setup_error(self, job, exc):
             raise KeyboardInterrupt("ctrl-c")
+
+        def on_train_error(self, trainer, exc):
+            raise KeyboardInterrupt("ctrl-c-train")
 
     strat.fail_train = False
     strat.fail_build = True
@@ -992,6 +1052,25 @@ def test_training_job_lifecycle_error_hooks_grad_mode_and_asyncio_cleanup(regist
     with expect_error(KeyboardInterrupt, "ctrl-c"):
         kb_job.setup(fake_cfg)
     kb_job.cleanup()
+
+    strat.fail_build = False
+    strat.fail_train = True
+    kb_train_job = TrainingJob([_CtrlCCb()])
+    kb_train_job.setup(fake_cfg)
+    trainer_ref = weakref.ref(kb_train_job.trainer)
+    built_ref = weakref.ref(kb_train_job.built)
+    alive_at_close: list[tuple[bool, bool]] = []
+    orig_close = kb_train_job._mesh.close
+
+    def _check_collected_close():
+        alive_at_close.append((trainer_ref() is not None, built_ref() is not None))
+        orig_close()
+
+    kb_train_job._mesh.close = _check_collected_close
+    with expect_error(KeyboardInterrupt, "ctrl-c-train"):
+        kb_train_job.train()
+    kb_train_job.cleanup()
+    assert alive_at_close == [(False, False)]
 
 
 def test_import_ttml_jobs_stays_lightweight():

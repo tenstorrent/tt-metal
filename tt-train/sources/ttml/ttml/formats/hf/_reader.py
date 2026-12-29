@@ -65,14 +65,13 @@ def resolve_hf_dir(
     downloaded at *revision* (weights, config and tokenizer files only). A local path or file that is not a directory
     is refused rather than looked up on the hub, and so is a *revision* paired with a local directory."""
     if not isinstance(name, str) or not name.strip():
-        raise ValueError("training_config.model_source must be a non-empty directory path or hub id")
+        raise ValueError("model source must be a non-empty directory path or hub id")
     stripped = name.strip()
     expanded = Path(stripped).expanduser()
     if expanded.is_dir():
         if revision is not None:
             raise ValueError(
-                f"model.revision ({revision!r}) picks a version of a hub model, but "
-                f"training_config.model_source {name!r} is a local directory"
+                f"revision ({revision!r}) picks a version of a hub model, but {name!r} is a local directory"
             )
         return str(expanded)
     if (
@@ -82,7 +81,7 @@ def resolve_hf_dir(
         or stripped.endswith("/")
         or stripped.count("/") > 1
     ):
-        raise FileNotFoundError(f"training_config.model_source {name!r} is not a directory (nor a hub id: org/name)")
+        raise FileNotFoundError(f"model source {name!r} is not a directory (nor a hub id: org/name)")
     if downloader is not None:
         return downloader(stripped, revision)
     from huggingface_hub import snapshot_download
@@ -460,7 +459,13 @@ def _resolve_load_plan(
     caller_aliases: Mapping[str, str] | None = None,
     caller_pad_allowed: Sequence[str] | None = None,
     caller_slice_rows: Sequence[str] | None = None,
-) -> tuple[tuple[WeightRule, ...], dict[str, str], tuple[str, ...], tuple[str, ...], Callable[[str], str | None],]:
+) -> tuple[
+    tuple[WeightRule, ...],
+    dict[str, str],
+    tuple[str, ...],
+    tuple[str, ...],
+    Callable[[str], str | None],
+]:
     """Run ``spec.prepare_load`` (when set), merge aliases and overrides, and build the checkpoint-key lookup."""
     plan_aliases: Mapping[str, str] = {}
     plan_pad: tuple[str, ...] = ()
