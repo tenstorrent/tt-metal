@@ -347,9 +347,11 @@ class ErgoModel:
         kv_cache,
         metadatas: list[ChunkMetadata],
         slot_starts: list[tuple[int, int]],
+        on_layer_complete=None,
     ) -> list[ttnn.Tensor]:
         """``moe_chunks`` consecutive chunks through every built layer, each MoE once over all their rows; returns
-        each chunk's residual stream. ``write_group_padding`` goes first."""
+        each chunk's residual stream. ``write_group_padding`` goes first; ``on_layer_complete(i)`` follows each layer
+        of all the chunks."""
         assert len(xs) == self.moe_chunks, f"a group holds {self.moe_chunks} chunks, got {len(xs)}"
         rows = self.seq_len_per_chip
         for i, (layer, moe) in enumerate(zip(self.layers, self.group_moes)):
@@ -370,6 +372,8 @@ class ErgoModel:
                 outs = [ttnn.slice(out, [0, 0, k * rows, 0], [1, 1, (k + 1) * rows, width]) for k in range(len(xs))]
                 out.deallocate(True)
             xs = outs
+            if on_layer_complete is not None:
+                on_layer_complete(i)
         if self.expert_labels is not None:
             self.group_route_ledger = ttnn.concat(
                 [moe.route_counts for moe in self.group_moes if moe is not None],

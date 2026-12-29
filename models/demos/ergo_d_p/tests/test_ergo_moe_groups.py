@@ -190,15 +190,22 @@ def test_grouped_forward_runs_attention_per_chunk_and_each_moe_once(monkeypatch)
     monkeypatch.setattr(model_module, "ttnn", fake)
     inputs = [torch.randn(1, 1, rows, hidden) for _ in range(chunks)]
 
-    outs = model.prefill_forward_group([Rows(x.clone()) for x in inputs], None, None, [0, 1], [(0, 0), (0, 0)])
+    outs = model.prefill_forward_group(
+        [Rows(x.clone()) for x in inputs],
+        None,
+        None,
+        [0, 1],
+        [(0, 0), (0, 0)],
+        on_layer_complete=lambda i: calls.append(("complete", i)),
+    )
 
     for chunk, (x, out) in enumerate(zip(inputs, outs)):
         for layer in model.layers:
             x = 3 * x + chunk if layer.dense else 2 * (x + 10 * chunk) + 1
         assert torch.equal(out.get(), x)
-    expected = [("dense", 0, 0), ("dense", 0, 1)]
+    expected = [("dense", 0, 0), ("dense", 0, 1), ("complete", 0)]
     for i in range(1, 4):
-        expected += [("attend", i, 0), ("attend", i, 1), ("ffn", i, chunks * rows)]
+        expected += [("attend", i, 0), ("attend", i, 1), ("ffn", i, chunks * rows), ("complete", i)]
     assert calls == expected
 
 
