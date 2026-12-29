@@ -12,6 +12,9 @@ Output: per row, slot0's value tiles, then slot0's index tiles, as uint32.
 
 # For the sake of exactness, SrcA stimuli are built by hand.
 # helpers.stimuli_generator is very awkward for these tests.
+import os
+
+import pytest
 import torch
 from conftest import skip_for_quasar, skip_for_wormhole
 from helpers.format_config import DataFormat, InputOutputFormat
@@ -1249,6 +1252,8 @@ def test_topk_xl_copy_float32_handoff(K, tail_elements):
     padding to the same Dest tile, so it must send the tile's address only after that.
     The kernel asserts this order; the result alone does not show it.
     """
+    if os.environ.get("TT_LLK_DISABLE_ASSERTS") == "1":
+        pytest.skip("the hand-off order is only checked by an LLK_ASSERT")
     _run_test_topk_copy(
         K,
         tail_elements,

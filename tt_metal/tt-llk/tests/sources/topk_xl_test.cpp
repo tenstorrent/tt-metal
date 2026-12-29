@@ -170,12 +170,20 @@ inline constexpr std::uint32_t tile_active_elements(std::uint32_t active, std::u
 }
 
 #ifdef TOPK_XL_CHECK_COPY_HANDOFF
-// Math posts it after the copy of each tile the hand-off check covers.
+// Only the copy-only main loop on math posts the semaphore, and only a 32-bit input is unpacked to Dest.
+static_assert(
+    COPY_ONLY && unpack_to_dest && PERF_RUN_TYPE == PerfRunType::L1_TO_L1, "the hand-off check needs a 32-bit copy-only run with all threads unmocked");
+
+// Math posts it after the copy of each tile the hand-off check covers. Nothing else uses it in the copy-only mode.
 constexpr std::uint8_t COPY_RETURNED_SEM = ckernel::semaphore::FPU_SFPU;
+
+// How long the unpacker holds back a tile's padding sources. If math reached the hand-off later than this, the check would
+// pass without testing the order. On Blackhole 50 cycles are enough for the K=512 case; the rest is margin.
+constexpr std::uint32_t HANDOFF_SETTLE_CYCLES = 20000;
 
 inline constexpr bool copy_pads_before_unpack_to_dest(std::uint32_t elements_this_tile)
 {
-    return unpack_to_dest && elements_this_tile != 0 && elements_this_tile < ELEMENTS_PER_TILE;
+    return elements_this_tile != 0 && elements_this_tile < ELEMENTS_PER_TILE;
 }
 #endif
 
@@ -204,9 +212,8 @@ inline void unpack_copy_one_tile(std::uint32_t l1_tile_address, std::uint32_t sr
     const bool check_handoff = copy_pads_before_unpack_to_dest(elements_this_tile);
     if (check_handoff)
     {
-        // Long enough for math to reach the hand-off: if it is slower, the check passes without testing the order.
-        ckernel::wait(20000 /*cycles*/);
-        LLK_ASSERT(ckernel::semaphore_read(COPY_RETURNED_SEM) == 0, "Dest address sent before the padding was written");
+        ckernel::wait(HANDOFF_SETTLE_CYCLES);
+        LLK_ASSERT(ckernel::semaphore_read(COPY_RETURNED_SEM) == 0, "math finished the copy before the padding was written");
     }
 #endif
     ckernel::_llk_unpack_topk_xl_copy_(l1_tile_address, src_format, dst_format, elements_this_tile);
@@ -274,6 +281,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
         _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
             src_format, src_format, dst_format, dst_format, ckernel::DEFAULT_TENSOR_SHAPE, ckernel::DEFAULT_TENSOR_SHAPE);
         ckernel::_llk_unpack_topk_xl_copy_init_(src_format, dst_format);
+#ifdef TOPK_XL_CHECK_COPY_HANDOFF
+        // Wait until math has reset COPY_RETURNED_SEM, so the check can't read a count an earlier kernel left behind.
+        [[maybe_unused]] const std::uint32_t reset_done = ckernel::mailbox_read(ckernel::ThreadId::MathThreadId);
+#endif
         PROFILER_SYNC();
     }
     {
@@ -694,9 +705,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
             // so it needs no Dest scrub here; the exit scrub still runs.
             ckernel::_llk_math_topk_xl_copy_init_(math_format);
 #ifdef TOPK_XL_CHECK_COPY_HANDOFF
-            // An earlier kernel may have left a count behind. The sync keeps the reset from landing after a later post.
+            // Math does the reset because it also posts: a reset on unpack could erase an early post.
             ckernel::t6_semaphore_init(COPY_RETURNED_SEM, 0 /*min_value*/, ckernel::semaphore::SEMAPHORE_MAX_VALUE /*max_value*/);
             ckernel::tensix_sync();
+            ckernel::mailbox_write(ckernel::ThreadId::UnpackThreadId, 0 /*data*/);
 #endif
         }
         else
