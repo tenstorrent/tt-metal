@@ -5,6 +5,7 @@
 #pragma once
 
 #include "api/compute/common.h"
+#include "api/compute/reg_api.h"
 #include "api/compute/sentinel/compute_kernel_sentinel.h"
 #ifdef TRISC_MATH
 #include "llk_math_unary_datacopy_api.h"
@@ -49,8 +50,8 @@ namespace ckernel {
 // clang-format on
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void tilize_init(uint32_t icb, uint32_t block, uint32_t ocb, uint32_t call_line = __builtin_LINE()) {
-#ifndef ARCH_QUASAR
     state_configure<Operand::SRCA, Operand::PACK>(icb, ocb, call_line);
+#ifndef ARCH_QUASAR
     UNPACK((llk_unpack_tilize_init(icb, block)));
     MATH((llk_math_eltwise_unary_datacopy_init<
           DataCopyType::A2D,
@@ -168,6 +169,9 @@ ALWI void tilize_block(
         // Acquire dst
         MATH((llk_math_wait_for_dest_available()));
         PACK((llk_packer_wait_for_math_done()));
+
+        MATH((tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>()));
+        MATH((tile_regs_return<DstClient::MATH, DstClient::UNPACK>()));
 
         MATH((llk_math_eltwise_unary_datacopy<
               DataCopyType::A2D,

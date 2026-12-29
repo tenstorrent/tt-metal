@@ -1,0 +1,22 @@
+{
+ "testsuites": [
+  {
+   "testsuite": [
+    {
+     "name": "MaxUtilWorkload_AllDevices",
+     "file": "tests/didt/max_util_workload/test_max_util_workload.cpp",
+     "line": 1309,
+     "status": "RUN",
+     "result": "COMPLETED",
+     "time": "11.055s",
+     "classname": "MeshDispatchFixture",
+     "failures": [
+      {
+       "failure": "unknown file\nC++ exception with description \"TT_THROW @ /home/local-syseng/mbezulj/tt-metal-pr67629/tt_metal/impl/debug/l1_ecc_halt.cpp:101: tt::exception\ninfo:\nChip 9 core 11-7: BRISC halted on an L1 double-bit error at bank 31 row 6 (L1 0xdf0) (program 0, L1 DBE count 1, L1 SBE count 1, ECC_CTRL 0x100203). Reopening the device releases it.\nbacktrace:\n --- /home/local-syseng/mbezulj/tt-metal-pr67629/build_Release/tt_metal/libtt_metal.so(+0x92c068) [0x7598a572c068]\n"
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}

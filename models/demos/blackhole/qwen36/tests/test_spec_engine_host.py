@@ -27,6 +27,7 @@ from models.demos.blackhole.qwen36.tt.spec_engine import (
     anchor_selector,
     draft_rows_fit,
     draft_step_plan,
+    held_bucket,
     last_row_selector,
     mask_unused_columns,
     note_withheld_drafts,
@@ -41,6 +42,7 @@ from models.demos.blackhole.qwen36.tt.spec_engine import (
     table_capacity,
     verify_write_table,
 )
+from models.demos.blackhole.qwen36.tt.spec_step import draft_reseed_positions, draft_reseed_tokens
 
 SHAPES = [(1, 12), (2, 8), (4, 4), (8, 4), (3, 5)]
 
@@ -369,6 +371,24 @@ def test_spec_memory_costs_per_token_and_log(qwen38_text_config):
         logger.info(f"[spec_memory_costs] B=1 K=3 {k} (MiB/device): {_mib(c[k])}")
 
 
+def test_spec_memory_costs_bf8_kv_about_half(qwen38_text_config):
+    tc = qwen38_text_config
+    bf16 = spec_memory_costs(tc, 4, 1, 3, kv_dtype_bytes=2)
+    bf8 = spec_memory_costs(tc, 4, 1, 3, kv_dtype_bytes=1088 / 1024)
+    assert bf8["per_token"]["mtp_kv"] == 544 and bf16["per_token"]["mtp_kv"] == 1024
+    ratio = bf8["fixed"]["mtp_scratch_block"] / bf16["fixed"]["mtp_scratch_block"]
+    assert abs(ratio - 0.53125) < 1e-3
+
+
+def test_kv_bf8_flag_default_and_bytes(monkeypatch):
+    from models.demos.blackhole.qwen36.tt.kv_cache_spec import kv_cache_bf8_enabled, paged_kv_dtype_bytes
+
+    monkeypatch.delenv("QWEN_SDPA_BF8", raising=False)
+    assert kv_cache_bf8_enabled() and paged_kv_dtype_bytes() == 1088 / 1024
+    monkeypatch.setenv("QWEN_SDPA_BF8", "0")
+    assert not kv_cache_bf8_enabled() and paged_kv_dtype_bytes() == 2
+
+
 def test_spec_memory_costs_scaling_and_totals(qwen38_text_config):
     tc, nb = qwen38_text_config, 72
     for K in (1, 3):
@@ -522,6 +542,7 @@ def test_mark_cleared_on_release_and_prefill(expect_error):
             B=1,
             model=types.SimpleNamespace(),
             _last_hidden=[],
+            _rope_deltas=[0],
         )
 
     def clean(e):
@@ -543,6 +564,7 @@ def _bare_engine(B, K=2, **kw):
     e._parked, e._prompts, e._fresh_dirty = {}, {}, set()
     e._no_draft, e._speculated, e._withheld_streak = set(range(B)), set(range(B)), {u: 3 for u in range(B)}
     e._row_active, e._last_pt, e._last_cap_blocks, e.skipped_propose_calls = None, None, 4, 0
+    e._rope_deltas = [0] * B
     e.__dict__.update(kw)
     return e
 
@@ -762,7 +784,7 @@ def test_propose_writes_anchor_kv_of_kept_rows(recorded, monkeypatch):
     staged, reseeds = {}, []
     model = types.SimpleNamespace(
         _fit_spec_page_table=lambda pt, nb: torch.as_tensor(pt, dtype=torch.int32),
-        _rope_tp_cos_sin_decode_torch=lambda pos: (None, None),
+        rope_table_rows=lambda: 4096,
     )
     e = _bare_engine(
         B,
@@ -778,16 +800,17 @@ def test_propose_writes_anchor_kv_of_kept_rows(recorded, monkeypatch):
         mesh=None,
         mtp_extra_steps=0,
         _hp_buf=None,
+        _rope_deltas=[0] * B,
     )
-    for name in ("_anchor_sel", "_dr_rs_tok", "_dr_rs_pos", "_dr_rs_pt", "_dr_rs_cos", "_dr_rs_sin", "_dr_tok0"):
+    for name in ("_dr_pack", "_dr_rs_pt", "_mtp_pt"):
         setattr(e, name, name)
-    e._mtp_pt = "_mtp_pt"
-    e._dr_pos = e._dr_cos = e._dr_sin = e._dr_outs = [None] * K
+    e._dr_rs_staged = e._mtp_pt_staged = None
+    e._dr_outs = [None] * K
     e._stage = lambda host, buf, *a: staged.__setitem__(buf, host) if isinstance(buf, str) else None
     e._stage_mtp_tables = e._set_anchor = lambda *a, **k: None
     e._reseed_mtp_batched = lambda ctok, cpos, m, pt: reseeds.append(list(m))
     e._draft = lambda *a: torch.zeros(B, K, dtype=torch.int32)
-    e._id_to_host = lambda t: [0] * B
+    e._read_ids = lambda ts: [[0] * B for _ in ts]
     monkeypatch.setattr(ttnn, "execute_trace", lambda *a, **k: None)
     ctok = torch.tensor([[11, -1, -1], [21, -1, -1], [31, -1, -1]])
     cpos = torch.tensor([[10, -1, -1], [20, -1, -1], [30, -1, -1]])
@@ -797,9 +820,44 @@ def test_propose_writes_anchor_kv_of_kept_rows(recorded, monkeypatch):
         e, ctok, cpos, acc, pt, decline=[True, True, False], cap_blocks=4, keep_kv=[True, False, False]
     )
     if recorded:
-        tok = staged["_dr_rs_tok"].reshape(-1).tolist()
-        rows = list(zip(tok, staged["_dr_rs_pos"].tolist(), staged["_dr_rs_pt"][:, 0].tolist()))
+        pack, T = staged["_dr_pack"], K + 1
+        tok = pack[draft_reseed_tokens(K), : B * T].tolist()
+        rows = list(zip(tok, pack[draft_reseed_positions(K), : B * T].tolist(), staged["_dr_rs_pt"][:, 0].tolist()))
         assert rows[0] == (11, 9, 1), "kept row: pending token at anchor slot p = 9 over its own table"
         assert all(r == (0, 0, 99) for r in rows[1:]), "every other reseed row pads to scratch"
+        assert staged["_mtp_pt"][:2].eq(99).all() and torch.equal(
+            staged["_mtp_pt"][2], pt[2]
+        ), "declined rows draft on scratch"
     else:
         assert reseeds == [[1, 0, 0]]
+
+
+def _run_hold(wants, hold):
+    cur, streak, smax, out = None, 0, 0, []
+    for w in wants:
+        cur, streak, smax = held_bucket(w, cur, streak, smax, hold)
+        out.append(cur)
+    return out
+
+
+def test_verify_bucket_hold_up_shift_is_immediate():
+    assert _run_hold([1, 2, 4, 8], 16) == [1, 2, 4, 8]
+
+
+def test_verify_bucket_hold_down_shift_waits_hold_steps():
+    out = _run_hold([8] + [2] * 5, 3)
+    assert out == [8, 8, 8, 2, 2, 2]
+    assert _run_hold([4, 1, 2, 1], 3) == [4, 4, 4, 2]  # drops to the largest want of the streak
+    assert _run_hold([8, 1, 1], 0) == [8, 1, 1]
+
+
+def test_verify_bucket_hold_churn_never_down_shifts():
+    assert _run_hold([8, 7, 8, 7] * 20, 16) == [8] * 80
+    wants = [8] + [4, 8] * 30  # the want returns to the held bucket: the streak restarts
+    assert set(_run_hold(wants, 16)) == {8}
+
+
+def test_verify_bucket_hold_streak_resets_when_the_want_goes_back_up():
+    wants = [8] + [2] * 15 + [8] + [2] * 15
+    assert set(_run_hold(wants, 16)) == {8}
+    assert _run_hold(wants + [2], 16)[-1] == 2

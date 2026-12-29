@@ -87,6 +87,28 @@ def test_a_point_absent_on_the_other_arch_adds_no_line(tmp_path):
     assert "same point on" not in build_text(parts, points)
 
 
+def test_a_regression_posts_one_line_per_arch_and_the_rest_in_the_thread(
+    tmp_path, monkeypatch
+):
+    parts = [_part("blackhole", "regressed", [_ROW]), _part("wormhole", "clean")]
+    _run(tmp_path, monkeypatch, parts)
+    payload = json.loads((tmp_path / "payload.json").read_text())
+    assert "*Blackhole* · L1_TO_L1: :rotating_light: regression" in payload["text"]
+    assert "*Wormhole* · L1_TO_L1: :white_check_mark:" in payload["text"]
+    assert "Reproduce" not in payload["text"] and "Reproduce" in payload["thread"]
+
+
+def test_a_pass_or_skip_has_no_thread(tmp_path, monkeypatch):
+    _run(
+        tmp_path,
+        monkeypatch,
+        [_part("blackhole", "clean")],
+        "--expect",
+        "blackhole,wormhole",
+    )
+    assert "thread" not in json.loads((tmp_path / "payload.json").read_text())
+
+
 def test_a_module_threshold_overrides_the_arch_threshold():
     ctx = _ctx("wormhole")
     assert threshold_for(ctx, "perf_matmul") == 0.25
@@ -103,7 +125,11 @@ def _run(tmp_path, monkeypatch, parts, *extra):
         args += ["--part", str(path)]
     out = tmp_path / "payload.json"
     main([*args, *extra, "--channel", "C0TEST", "--out", str(out)])
-    return json.loads(out.read_text())["text"], output.read_text()
+    payload = json.loads(out.read_text())
+    return (
+        "\n\n".join(filter(None, (payload["text"], payload.get("thread")))),
+        output.read_text(),
+    )
 
 
 def test_two_passes_do_not_post(tmp_path, monkeypatch):

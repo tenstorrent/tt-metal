@@ -2,12 +2,12 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include "fabric_host_utils.hpp"
 
 #include <tt-metalium/experimental/fabric/fabric.hpp>
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
-#include <tt-metalium/experimental/fabric/topology_mapper.hpp>
+#include "tt_metal/fabric/topology_mapper.hpp"
 #include <tt_stl/assert.hpp>
 #include <tt-umd/types/cluster_descriptor_types.hpp>  // ChipId
 #include <vector>
@@ -45,7 +45,8 @@ void write_yaml_document(std::ostream& out, const YAML::Emitter& emitter) {
 }  // namespace
 
 bool is_tt_fabric_config(tt::tt_fabric::FabricConfig fabric_config) {
-    return is_1d_fabric_config(fabric_config) || is_2d_fabric_config(fabric_config);
+    return is_1d_fabric_config(fabric_config) || is_2d_fabric_config(fabric_config) ||
+           is_all_to_all_fabric_config(fabric_config);
 }
 
 FabricType get_fabric_type(tt::tt_fabric::FabricConfig fabric_config, bool is_ubb_galaxy) {

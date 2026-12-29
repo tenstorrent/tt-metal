@@ -12,11 +12,19 @@
 namespace ttnn::operations::moreh::moreh_clip_grad_norm_step2 {
 
 void MorehClipGradNormStep2Operation::validate_inputs(
-    const operation_attributes_t& /*operation_attributes*/, const tensor_args_t& tensor_args) {
-    check_tensor(tensor_args.tmp_pow_sum, "moreh_clip_grad_norm_step2", "tmp_pow_sum");
+    const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
+    const auto& tmp_pow_sum = tensor_args.tmp_pow_sum;
+    check_tensor(tmp_pow_sum, "moreh_clip_grad_norm_step2", "tmp_pow_sum", {DataType::BFLOAT16, DataType::FLOAT32});
 
     if (tensor_args.total_norm.has_value()) {
         check_tensor(tensor_args.total_norm, "moreh_clip_grad_norm_step2", "total_norm");
+        // Without fp32 dest accumulation the kernel never reconfigures data formats, so all its CBs share one.
+        TT_FATAL(
+            get_fp32_dest_acc_en(operation_attributes.compute_kernel_config) ||
+                tmp_pow_sum.dtype() == tensor_args.total_norm->dtype(),
+            "moreh_clip_grad_norm_step2: tmp_pow_sum ({}) must match total_norm ({}) unless fp32_dest_acc_en is set",
+            tmp_pow_sum.dtype(),
+            tensor_args.total_norm->dtype());
     }
 }
 

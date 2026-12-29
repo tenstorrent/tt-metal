@@ -330,9 +330,16 @@ class RunChecks:
         return result
 
     def run_per_device_check(
-        self, check: Callable[[Device], object], print_broken_devices: bool = True
+        self,
+        check: Callable[[Device], object],
+        print_broken_devices: bool = True,
+        include_broken_devices: bool = False,
     ) -> list[PerDeviceCheckResult] | None:
-        """Run a check function on each device, collecting results."""
+        """Run a check function on each device, collecting results.
+
+        include_broken_devices: also run the check on devices an earlier check marked broken. Only for a
+        check that does not access the device.
+        """
         result: list[PerDeviceCheckResult] = []
         with create_progress() as progress:
             device_task = progress.add_task(
@@ -341,7 +348,7 @@ class RunChecks:
             try:
                 for device in self.devices:
                     # Skipping broken devices
-                    if self._session.is_device_broken(device):
+                    if not include_broken_devices and self._session.is_device_broken(device):
                         continue
                     try:
                         check_result = check(device)
@@ -390,9 +397,11 @@ class RunChecks:
             else cast("list[BlockType]", block_filter)
         )
 
-        def per_device_blocks_check(device: Device) -> list[PerBlockCheckResult] | None:
+        # Outside the per-device check, so a device that times out keeps its rows from before the timeout.
+        result: list[PerBlockCheckResult] = []
+
+        def per_device_blocks_check(device: Device) -> None:
             """Check all block locations for a single device."""
-            result: list[PerBlockCheckResult] = []
             with create_progress() as progress:
                 progress_count = 0
                 for block_type in block_types_to_check:
@@ -418,13 +427,11 @@ class RunChecks:
                                 device_description=DeviceDescription(device, self._use_unique_id),
                                 location=location,
                             )
-                    return result if len(result) > 0 else None
                 finally:
                     progress.remove_task(device_task)
 
-        # Reuse the device iteration from run_per_device_check. The nested check wraps results as
-        # PerBlockCheckResult, so the collected list contains PerBlockCheckResult items.
-        return cast("list[PerBlockCheckResult] | None", self.run_per_device_check(per_device_blocks_check))
+        self.run_per_device_check(per_device_blocks_check)
+        return result if len(result) > 0 else None
 
     def run_per_core_check(
         self,

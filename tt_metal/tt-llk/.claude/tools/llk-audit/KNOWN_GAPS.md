@@ -107,8 +107,8 @@ raw `facts.<arch>.jsonl` inspection (L4's writes ARE emitted, just unrouted).
 
 ### L7 — QSR `AUTOTTSYNC_ORDERED` blanket tag ignores TTSync's RQ *consumer* exceptions
 `mmio_race.py` converts every unguarded QSR write `NO_LOCAL_ORDERING → AUTOTTSYNC_ORDERED` (pre-cleared,
-"not a race candidate"). QSR genuinely enables Auto TTSync (`set_ttsync_enables<TRACK_ALL>`,
-`llk_math_common.h:32`), so this is CORRECT for a tracked CFG/GPR write with an RQ-tracked consumer. But
+"not a race candidate"). QSR genuinely enables Auto TTSync (on at HW reset; firmware sets
+`set_ttsync_enables<TRACK_ALL>` on each TRISC before every kernel and LLK never disables it), so this is CORRECT for a tracked CFG/GPR write with an RQ-tracked consumer. But
 per Confluence "Every Conceivable TTSync Detail" 1340276980, the RQ EXCEPTS `RESOURCEDECL`, `MOP_CFG`,
 `REPLAY(load=1)`, and post-load-replay instructions — a write CONSUMED by one of those is NOT
 auto-ordered, yet the blanket tag pre-clears it anyway.
@@ -248,12 +248,12 @@ gate — the credit quartet is now recalled via `_CB_RECV_TYPES`; this is the No
 ### L11 — dummy-publication scope is a function-NAME predicate, so MOP-config publishers are missed
 `_dummy_publication_guard` only visits functions whose name marks them as dest-reuse publishers
 (`*dummy_valid*`, `*dummy_unpack*`, `*switch_to_reduce*`, `*reuse_dest*`, `*dest_reuse*`). A
-publisher named otherwise is never visited — the live example is
-`_llk_unpack_A_rmsnorm_mop_config_`, which builds its publications as `static constexpr`
-`TT_OP_UNPACR_NOP` words for a MOP `set_start_op`.
+publisher named otherwise is never visited — for example, a `*_mop_config_` function without
+`*dest_reuse*` in its name that builds its publications as `static constexpr` `TT_OP_UNPACR_NOP`
+words for a MOP `set_start_op`.
 - **Risk:** CAP-REDUCTION — a real serializing publication (and, in principle, a both-banks or
   wrong-arch encoding defect) in such a function is not reported.
-- **Live today:** the two rmsnorm sites, plus any future `*_mop_config_` publisher.
+- **Live today:** any future `*_mop_config_` publisher whose name lacks a dest-reuse token.
 - **Fix hazard:** widening to `*mop_config*` pulls in every MOP-config function in the tree, and
   the overwhelming majority of their publications are ordinary unpack setup with no Dest->Src
   consumer — a large FALSE-FLAG bucket that would bury the real ones. The scope predicate is the

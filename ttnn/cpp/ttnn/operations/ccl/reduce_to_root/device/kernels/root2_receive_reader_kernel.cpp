@@ -125,7 +125,6 @@ void kernel_main() {
     const uint8_t fabric_mux_channel_id = get_arg_val<uint32_t>(arg_idx++);
 
     uint32_t termination_sync_id = get_arg_val<uint32_t>(arg_idx++);
-    uint32_t termination_sync_address = get_semaphore(termination_sync_id);
     uint32_t local_fabric_mux_status_address = get_semaphore(get_arg_val<uint32_t>(arg_idx++));
     uint32_t local_flow_control_address = get_semaphore(get_arg_val<uint32_t>(arg_idx++));
     uint32_t local_teardown_address = get_semaphore(get_arg_val<uint32_t>(arg_idx++));
@@ -171,6 +170,8 @@ void kernel_main() {
     const uint32_t sem_header_addr = packet_header_cb.get_write_ptr();
     packet_header_cb.push_back(1);
 
+    // Device 2.0 migration: legacy primitive retained: precomposed uint64_t NoC address of a GlobalSemaphore for the
+    // fabric packet header.
     const uint64_t sender_sem_noc_addr = get_noc_addr(core_noc_x, core_noc_y, sender_semaphore_addr);
 
     auto* sem_header_ptr = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(sem_header_addr);
@@ -210,10 +211,9 @@ void kernel_main() {
         tt::tt_fabric::fabric_endpoint_terminate(
             fabric_mux_x, fabric_mux_y, fabric_mux_l1_base + fabric_mux_termination_signal_offset);
     } else {
-        uint64_t dest_addr =
-            safe_get_noc_addr(termination_master_noc_x, termination_master_noc_y, termination_sync_address, 0);
-        noc_semaphore_inc(dest_addr, 1);
-        noc_async_atomic_barrier();
+        Semaphore<> termination_sync(termination_sync_id);
+        termination_sync.up(noc, termination_master_noc_x, termination_master_noc_y, 1);
+        noc.async_atomic_barrier();
     }
     const uint32_t aligned_page_size_bytes = align(page_size_bytes, alignment);
     uint32_t packet_idx = 0;

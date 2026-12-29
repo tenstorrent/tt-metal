@@ -213,6 +213,7 @@ class LTXAttention(Module):
             q_chunk_size=256,
             k_chunk_size=256,
             exp_approx_mode=False,
+            min_blocked_pack_tiles=2,
         )
 
         self.sdpa_worker_grid = (full_grid.x - 1, full_grid.y)
@@ -227,6 +228,7 @@ class LTXAttention(Module):
             q_chunk_size=ring_sdpa_chunk_size[0],
             k_chunk_size=ring_sdpa_chunk_size[1],
             exp_approx_mode=False,
+            min_blocked_pack_tiles=2,
         )
         self._ring_pc_by_n = {
             n: ttnn.SDPAProgramConfig(
@@ -234,6 +236,7 @@ class LTXAttention(Module):
                 q_chunk_size=chunk[0],
                 k_chunk_size=chunk[1],
                 exp_approx_mode=False,
+                min_blocked_pack_tiles=2,
             )
             for (b, sp, tp, n), chunk in self.ring_sdpa_chunk_by_n.items()
             if (b, sp, tp) == mesh_key
@@ -244,6 +247,7 @@ class LTXAttention(Module):
                 q_chunk_size=chunk[0],
                 k_chunk_size=chunk[1],
                 exp_approx_mode=False,
+                min_blocked_pack_tiles=2,
             )
             for (b, q, kv), chunk in self.sdpa_chunk_by_shape.items()
             if b == mesh_key[0]
@@ -257,6 +261,7 @@ class LTXAttention(Module):
             q_chunk_size=cross_ring_q_chunk,
             k_chunk_size=ring_sdpa_chunk_size[1],
             exp_approx_mode=False,
+            min_blocked_pack_tiles=2,
         )
 
         # All SDPA (ring + cross) runs HiFi2, matching the Wan attention config.
@@ -481,7 +486,7 @@ class LTXAttention(Module):
                     strided_all_gather_core_grid_offset=fabric_cfg.ag_core_grid_offset,
                     num_links=self.ccl_manager.num_links,
                     memory_config_ag=dram,
-                    topology=self.ccl_manager.topology,
+                    topology=self.ccl_manager.get_topology(tp_axis),
                     cluster_axis=tp_axis,
                     bias=to_out.bias.data if to_out.bias is not None else None,
                     config=fabric_matmul_config,
@@ -516,7 +521,7 @@ class LTXAttention(Module):
                 persistent_output_buffer=ag_persistent_buffer,
                 multi_device_global_semaphore=ag_global_semaphores,
                 num_links=self.ccl_manager.num_links,
-                topology=self.ccl_manager.topology,
+                topology=self.ccl_manager.get_topology(parallel_config.tensor_parallel.mesh_axis),
                 cluster_axis=parallel_config.tensor_parallel.mesh_axis,
                 barrier_semaphore=None,
                 force_transpose=True,
@@ -762,7 +767,7 @@ class LTXAttention(Module):
                     num_links=self.ccl_manager.num_links,
                     cluster_axis=self.parallel_config.sequence_parallel.mesh_axis,
                     mesh_device=self.mesh_device,
-                    topology=self.ccl_manager.topology,
+                    topology=self.ccl_manager.get_topology(self.parallel_config.sequence_parallel.mesh_axis),
                     subdevice_id=self.ccl_manager.ccl_sub_device_id,
                     ccl_core_grid_offset=(self.sdpa_worker_grid[0], 0),
                     use_column_major_ccl=True,
@@ -818,7 +823,7 @@ class LTXAttention(Module):
                 num_links=self.ccl_manager.num_links,
                 cluster_axis=sp_mesh_axis,
                 mesh_device=self.mesh_device,
-                topology=self.ccl_manager.topology,
+                topology=self.ccl_manager.get_topology(sp_mesh_axis),
                 subdevice_id=self.ccl_manager.ccl_sub_device_id,
                 ccl_core_grid_offset=(self.sdpa_worker_grid[0], 0),
                 use_column_major_ccl=True,

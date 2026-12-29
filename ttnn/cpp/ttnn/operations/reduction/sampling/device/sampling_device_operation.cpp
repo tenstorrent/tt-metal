@@ -12,7 +12,7 @@
 #include "ttnn/operations/reduction/sampling/device/sampling_program_factory.hpp"
 #include "ttnn/operations/reduction/reduce_op_validation.hpp"
 
-#include <tt-metalium/tt_backend_api_types.hpp>
+#include <tt-metalium/data_formats/data_format.hpp>
 
 using namespace tt::tt_metal;
 
@@ -121,6 +121,11 @@ void SamplingDeviceOperation::validate_on_program_cache_miss(
         TT_FATAL(
             preallocated_output_tensor.value().memory_config().memory_layout() == TensorMemoryLayout::INTERLEAVED,
             "Only INTERLEAVED memory layout is supported for outputs!");
+
+        TT_FATAL(
+            preallocated_output_tensor.value().layout() == Layout::ROW_MAJOR,
+            "Only ROW_MAJOR layout is supported for outputs, got: {}!",
+            preallocated_output_tensor.value().layout());
 
         const auto& sampling_pre_out = preallocated_output_tensor.value();
         const auto& sampling_pre_out_shape = sampling_pre_out.logical_shape();

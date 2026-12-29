@@ -170,6 +170,10 @@ std::optional<Vc0TrimFastPathInfo> try_derive_vc0_trim_fast_path_info(
     return try_derive_vc0_trim_fast_path_info_impl(entry, actual_sender_channels_vc0, global_overrides);
 }
 
+bool deadlock_avoidance_after_trim(bool deadlock_avoidance, bool vc0_terminal_or_source_only, bool vc1_forwards) {
+    return deadlock_avoidance && !(vc0_terminal_or_source_only && !vc1_forwards);
+}
+
 bool vc0_speedy_path_enabled(
     std::size_t actual_sender_channels_vc0, bool deadlock_avoidance_enabled, const Vc0TrimFastPathInfo& info) {
     // The speedy path has no first-level ack, so it is only usable where deadlock avoidance is

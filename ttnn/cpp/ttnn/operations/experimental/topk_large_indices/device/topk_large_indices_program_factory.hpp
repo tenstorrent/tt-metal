@@ -5,6 +5,7 @@
 #pragma once
 
 #include "kernels/topk_large_indices_compute_body_mode.hpp"
+#include "kernels/topk_large_indices_two_level.hpp"
 #include "topk_large_indices_device_operation_types.hpp"
 #include "ttnn/device_operation.hpp"
 
@@ -28,7 +29,8 @@ struct CoreRowAssignment {
 
 // The canonical mapping used to populate reader/writer runtime arguments. Visible so a host-only test can pin
 // its ordering across discontiguous CoreRangeSets.
-// num_chunks counts the K chunks of the searched row prefix. row_split must be the compiled program's
+// num_chunks counts the K chunks of the row's physical width (the kernels bound the searched prefix on the
+// device). row_split must be the compiled program's
 // capability (see row_split_enabled): when it is false the caller reads only start_row and num_rows, so the
 // halved layout must not be produced at all.
 std::vector<CoreRowAssignment> derive_core_row_assignments(
@@ -46,6 +48,7 @@ struct TopkLargeIndicesSharedVariables {
     bool row_split = false;
     uint32_t num_rows = 0;
     uint32_t num_chunks = 0;
+    bool two_level = false;
 };
 
 struct TopkLargeIndicesProgramFactory {
@@ -88,5 +91,15 @@ bool long_rows(uint32_t k, uint32_t input_last_dim);
 // Whether a core can hold a whole row of several chunks, which the compute kernel splits across MATH and PACK.
 // A program whose rows all go to core pairs has no whole rows, so it builds no split code.
 bool split_whole_rows(uint32_t k, uint32_t num_rows, uint32_t input_last_dim, uint32_t num_cores);
+
+// Two-level selection (see kernels/topk_large_indices_two_level.hpp). A program carries the two-level path when the
+// caller supplies block maxima; the mode is chosen at run time.
+constexpr uint32_t two_level_block_keys = topk_two_level::block_keys;
+constexpr uint32_t two_level_min_width = topk_two_level::min_width;
+constexpr uint32_t two_level_max_width = topk_two_level::max_width;
+// Rows past the candidate set are long rows: the K' 2048 split body that stage 3's halves need.
+static_assert(two_level_min_width > max_fused_chunks * topk_two_level::chunk_keys);
+// Whether k and the physical width take two-level selection.
+bool two_level_supported(uint32_t k, uint32_t input_last_dim);
 
 }  // namespace ttnn::operations::experimental::topk_large_indices::program

@@ -13,8 +13,15 @@ namespace ttnn::operations::moreh::moreh_clip_grad_norm_step3 {
 void MorehClipGradNormStep3Operation::validate_inputs(
     const operation_attributes_t& /*operation_attributes*/, const tensor_args_t& tensor_args) {
     auto input_tensors = tensor_args.inputs;
+    const auto input_buffer_type = input_tensors.at(0).memory_config().buffer_type();
     for (const auto& input : input_tensors) {
         ttnn::operations::check_tensor(input, "moreh_clip_grad_norm_step3", "input");
+        // The kernels read every gradient with inputs.at(0)'s accessor layout.
+        TT_FATAL(
+            !input.memory_config().is_sharded() && input.memory_config().buffer_type() == input_buffer_type,
+            "moreh_clip_grad_norm_step3: every input must be interleaved in the first input's buffer type ({}), got {}",
+            input_buffer_type,
+            input.memory_config());
     }
 
     ttnn::operations::check_tensor(tensor_args.clip_coef_clamped, "moreh_clip_grad_norm_step3", "clip_coef_clamped");
@@ -34,6 +41,18 @@ MorehClipGradNormStep3Operation::spec_return_value_t MorehClipGradNormStep3Opera
         output_specs.push_back(input.tensor_spec());
     }
     return output_specs;
+}
+
+// The outputs are the inputs, scaled in place, so each keeps its own topology. Without this, every output would be
+// relabelled with the placements merged from all the inputs, e.g. a dim-2 shard scaled alongside a dim-3 shard.
+MorehClipGradNormStep3Operation::topology_return_value_t MorehClipGradNormStep3Operation::compute_output_topologies(
+    const operation_attributes_t& /*operation_attributes*/, const tensor_args_t& tensor_args) {
+    topology_return_value_t output_topologies;
+    output_topologies.reserve(tensor_args.inputs.size());
+    for (const auto& input : tensor_args.inputs) {
+        output_topologies.push_back(input.tensor_topology());
+    }
+    return output_topologies;
 }
 
 // No output
