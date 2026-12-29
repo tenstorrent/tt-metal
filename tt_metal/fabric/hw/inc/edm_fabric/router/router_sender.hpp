@@ -31,6 +31,7 @@
 #include "tt_metal/fabric/hw/inc/tt_fabric_utils.h"
 
 #include "router_common.hpp"
+#include "router_progress_log.hpp"
 #include "router_inter_domain_peer.hpp"
 #include "router_round.hpp"
 #include "router_telemetry.hpp"
@@ -209,6 +210,9 @@ public:
 
     FORCE_INLINE bool operator!=(const RemoteReceiverChannelProgress& other) const { return word != other.word; }
 
+    // The word itself.
+    FORCE_INLINE uint32_t raw_word() const { return word; }
+
 private:
     // The word: the free-slot count in the low FREE_SLOTS_BITS, the next slot's address in 16 B units above it.
     static constexpr uint32_t FREE_SLOTS_BITS = 16;
@@ -272,15 +276,35 @@ struct SenderChannelState {
     [[no_unique_address]] Present<SenderChannel<CH>::worker, uint32_t, 0> connection_state =
         present<SenderChannel<CH>::worker, 0>(tt::tt_fabric::connection_interface::unused_connection_value);
     [[no_unique_address]] Present<!SenderChannel<CH>::worker, uint64_t, 1> upstream_free_slots_addr{};
-    // packets split off to the aux router (is_inter_domain_split): credited when they leave, apart from completions
+    // packets split off to the aux router (is_inter_domain_split): credited once no older packet is in flight over the
+    // link (split_of), apart from completions
     [[no_unique_address]] Present<is_inter_domain_split, uint32_t, 3> split{};
 };
 
-// Slots credited for split packets so far (0 where nothing splits).
+// A splitting router's worker channel CH: for each packet over the link, the channel's `split` as it left (the split
+// packets older than it), at its link-sent count & (size - 1). Noted as the packet takes the link (split_packet), read
+// while it is the oldest in flight (split_of); the channel has at most its slot count in flight.
+template <size_t CH>
+constexpr uint32_t splits_before_slots = [] {
+    uint32_t n = 1;
+    while (n < SenderChannel<CH>::num_slots) {
+        n <<= 1;
+    }
+    return n;
+}();
+template <size_t CH>
+inline uint32_t splits_before[splits_before_slots<CH>] = {};
+
+// Slots credited for split packets so far: those older than the channel's oldest packet in flight over the link, which
+// keeps its slot until the peer completes it (0 where nothing splits). With the completions, so a worker's credit count
+// covers only its ring's oldest slots; an inter-domain router has no first-level acks.
 template <size_t CH>
 FORCE_INLINE uint32_t split_of(const SenderChannelState<CH>& state) {
     if constexpr (is_inter_domain_split) {
-        return state.split;
+        const SenderChannelProgress& progress = state.progress;
+        return progress.sent == progress.completed
+                   ? static_cast<uint32_t>(state.split)
+                   : splits_before<CH>[progress.completed & (splits_before_slots<CH> - 1)];
     } else {
         return 0;
     }
@@ -644,6 +668,10 @@ FORCE_INLINE bool send(
     end_read_group();
 
     increment_local_update_ptr_val<SenderChannel<CH>::free_slots_stream>(1);
+    // Logged before the TX queue wait below, so a router stuck there shows this packet as sent: its slot already left
+    // the channel's free-slots count above.
+    progress_log::log_sent<CH>(next_slot_addr, sent + 1);
+    progress_log::log_remote_receiver<remote_progress_vc<VC>>(remote.raw_word());
     if (txq_busy(status_after)) {
         while (internal_::eth_txq_is_busy(sender_txq_id)) {
         }
@@ -714,18 +742,25 @@ template <size_t CH>
 FORCE_INLINE bool split_packet(SenderChannelState<CH>& state) {
     if constexpr (((SenderChannels::worker_channels >> CH) & 1u) == 0 || vc_of_sender_channel(CH) == 2) {
         return false;
+    } else {
+        const uint32_t slot = state.progress.next_slot_addr;
+        const Split split = split_relay(slot);
+        if (split == Split::NO) {
+            // for the link: its note, at its link-sent count, rewritten each visit until it is sent
+            splits_before<CH>[state.progress.sent & (splits_before_slots<CH> - 1)] = state.split;
+        } else if (split == Split::RELAYED) {
+            state.progress.next_slot_addr = slot == SenderChannel<CH>::last_slot_addr
+                                                ? SenderChannel<CH>::first_slot_addr
+                                                : slot + channel_buffer_size;
+            increment_local_update_ptr_val<SenderChannel<CH>::free_slots_stream>(1);
+            state.split = state.split + 1;
+            credit_slots<CH>(
+                state,
+                1,
+                SenderChannel<CH>::first_level_ack ? state.progress.first_level_acked : state.progress.completed);
+        }
+        return split != Split::NO;
     }
-    const uint32_t slot = state.progress.next_slot_addr;
-    const Split split = split_relay(slot);
-    if (split == Split::RELAYED) {
-        state.progress.next_slot_addr =
-            slot == SenderChannel<CH>::last_slot_addr ? SenderChannel<CH>::first_slot_addr : slot + channel_buffer_size;
-        increment_local_update_ptr_val<SenderChannel<CH>::free_slots_stream>(1);
-        state.split = state.split + 1;
-        credit_slots<CH>(
-            state, 1, SenderChannel<CH>::first_level_ack ? state.progress.first_level_acked : state.progress.completed);
-    }
-    return split != Split::NO;
 }
 
 // The loop-local VC's worker channel, on the loop's copy of its state (visited every pass): send if it has a packet and
@@ -783,6 +818,8 @@ FORCE_INLINE void visit_worker(
             remote.add_free_slots(completions);
         }
         progress.completed += completions;
+        progress_log::log_completed<CH>(progress.completed);
+        progress_log::log_remote_receiver<remote_progress_vc<SenderChannel<CH>::vc>>(remote.raw_word());
         if constexpr (!SenderChannel<CH>::first_level_ack) {
             credit_slots<CH>(state, completions, progress.completed);
         }
@@ -791,6 +828,7 @@ FORCE_INLINE void visit_worker(
         if ((sent || read_acks) && reported_acks != progress.first_level_acked) {
             const uint32_t acks = reported_acks - progress.first_level_acked;
             progress.first_level_acked = reported_acks;
+            progress_log::log_first_level_acked<CH>(progress.first_level_acked);
             credit_slots<CH>(state, acks, progress.first_level_acked);
         }
     }
@@ -843,6 +881,8 @@ FORCE_INLINE void visit_channel_with_work(
         }
         completed += completions;
         state.progress.completed = completed;
+        progress_log::log_completed<CH>(completed);
+        progress_log::log_remote_receiver<remote_progress_vc<SenderChannel<CH>::vc>>(remote.raw_word());
         if constexpr (!SenderChannel<CH>::first_level_ack) {
             credit_slots<CH>(state, completions, completed);
         }
@@ -857,6 +897,7 @@ FORCE_INLINE void visit_channel_with_work(
             const uint32_t acks = reported_acks - state.progress.first_level_acked;
             if (acks != 0) {
                 state.progress.first_level_acked += acks;
+                progress_log::log_first_level_acked<CH>(state.progress.first_level_acked);
                 credit_slots<CH>(state, acks, state.progress.first_level_acked);
             }
         }
@@ -1281,7 +1322,10 @@ __attribute__((noinline)) void run() {
 
 // Before the Ethernet handshake and any producer connects (both ERISCs, before their first sync), every sender channel,
 // serviced or not: its free-slots register at its slot count, its first-level-ack and completion registers at 0 where
-// its VC takes stream credits.
+// its VC takes stream credits. With the channel progress log on, each channel this ERISC services also logs its
+// starting progress, and its VC's starting view of the remote receiver channel: the values its state starts from. An
+// inter-domain router learns its peer's receiver channel only when the peer connects, so its view is logged from its
+// first send.
 __attribute__((noinline)) void init_channel_streams() {
     for_each_index<OWN_SENDER_CHANNELS>([](auto ch) {
         constexpr size_t CH = decltype(ch)::value;
@@ -1289,6 +1333,15 @@ __attribute__((noinline)) void init_channel_streams() {
         init_ptr_val<sender_free_slots_streams[position]>(SENDER_NUM_BUFFERS_ARRAY[CH]);
         init_stream_if_used<to_sender_packets_acked_streams[position]>(0);
         init_stream_if_used<to_sender_packets_completed_streams[position]>(0);
+        if constexpr (ENABLE_CHANNEL_PROGRESS_LOG && is_sender_channel_serviced[CH]) {
+            const SenderChannelProgress start = SenderChannelState<CH>{}.progress;
+            progress_log::log_sender_record<CH>(
+                start.next_slot_addr, start.sent, start.completed, start.first_level_acked);
+            if constexpr (!is_inter_domain_router) {
+                constexpr size_t VC = SenderChannel<CH>::vc;
+                progress_log::log_remote_receiver<VC>(RemoteReceiverChannelProgress<VC>::start().raw_word());
+            }
+        }
     });
 }
 

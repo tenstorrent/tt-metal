@@ -69,6 +69,7 @@ inline void llk_math_hw_configure() {
 
 #ifdef TRISC_PACK
 #include "llk_pack_common_api.h"
+#include "experimental/2_0/llk_pack_tile.h"  // id-free llk_pack_init<DESC>
 
 template <bool is_fp32_dest_acc_en, ckernel::experimental::LLKMemDescriptor OUT_DESC>
 inline void llk_pack_hw_configure() {
@@ -85,5 +86,8 @@ inline void llk_pack_hw_configure() {
         // (Tile::partial_face == tile height < 32). Folds at compile time; full 32-row tiles give false.
         ckernel::experimental::is_partial_height(OUT_DESC.shape),
         0 /*relu_config*/);
+    llk_pack_init<OUT_DESC, is_fp32_dest_acc_en, PackMode::Default>();
+    _llk_pack_dest_init_<DST_SYNC_MODE, is_fp32_dest_acc_en>();
 }
+
 #endif

@@ -1,0 +1,28 @@
+# quick_gelu on [-53.5, -51.4], where e^(-1.702 |x|) is not a normal float but x * sigmoid(1.702 x) still is.
+# atol is about the smallest normal, so a result flushed to 0 fails. Bfloat16 inputs and outputs, 16-bit Dest. rtol: two bf16 ulps (measured worst case one ulp).
+
+dest_acc: false
+
+operands:
+  - name: "input_A"
+    dims: [32, 32]
+    format: [Float16_b]
+    stimuli:
+      include:
+        - [-53.5, -51.4]
+  - name: "sfpu_out"
+    dims: [32, 32]
+    format: Float16_b
+    atol: 1.2e-38
+    rtol: 0.016
+
+operations:
+  - math:
+      - {type: "Fpu", in0: "input_A", operation: "Datacopy", unpacker: "UnpackerA", math_fidelity: "LoFi", unpack_to_dest: false, block_size: [32, 32]}
+      - type: "UnarySfpu"
+        operation: [QuickGelu]
+        approximation_mode: false
+        iterations: 32
+        block_size: [32, 32]
+    pack:
+      - {output: "sfpu_out", packer: "Packer", block_size: [32, 32]}

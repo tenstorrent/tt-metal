@@ -1078,13 +1078,13 @@ __attribute__((noinline)) void trace_only_init() {
 // Dispatch but disabled
 #else
 
-#define DeviceZoneScopedN(name) (void(sizeof(name)))
+#define DeviceZoneScopedN(name) (static_cast<void>(sizeof(name)))
 
-#define DeviceZoneScopedNIf(name, active) (void(sizeof(name) + sizeof(active)))
+#define DeviceZoneScopedNIf(name, active) (static_cast<void>(sizeof(name) + sizeof(active)))
 
-#define DeviceTimestampedData(data_id, data) (void(sizeof(data_id) + sizeof(data)))
+#define DeviceTimestampedData(data_id, data) (static_cast<void>(sizeof(data_id) + sizeof(data)))
 
-#define DeviceRecordEvent(event_id) (void(sizeof(event_id)))
+#define DeviceRecordEvent(event_id) (static_cast<void>(sizeof(event_id)))
 
 #endif
 
@@ -1145,15 +1145,15 @@ __attribute__((noinline)) void trace_only_init() {
 // size-constrained accumulate firmware.
 #if (PROFILE_KERNEL & PROFILER_OPT_DO_ACCUMULATE) && !defined(DISPATCH_KERNEL)
 #undef DeviceTimestampedData
-#define DeviceTimestampedData(data_id, data) (void(sizeof(data_id) + sizeof(data)))
+#define DeviceTimestampedData(data_id, data) (static_cast<void>(sizeof(data_id) + sizeof(data)))
 #undef DeviceZoneScopedSumN1
-#define DeviceZoneScopedSumN1(name) (void(name))
+#define DeviceZoneScopedSumN1(name) (static_cast<void>(name))
 #undef DeviceZoneScopedSumN2
-#define DeviceZoneScopedSumN2(name) (void(name))
+#define DeviceZoneScopedSumN2(name) (static_cast<void>(name))
 #undef DeviceZoneSetCounter
-#define DeviceZoneSetCounter(counter) (void(sizeof(counter)))
+#define DeviceZoneSetCounter(counter) (static_cast<void>(sizeof(counter)))
 #undef DeviceValidateProfiler
-#define DeviceValidateProfiler(condition) (void(sizeof(condition)))
+#define DeviceValidateProfiler(condition) (static_cast<void>(sizeof(condition)))
 #endif
 
 #else
@@ -1163,27 +1163,27 @@ __attribute__((noinline)) void trace_only_init() {
 // diagnostics, if the only use of a particular var is here.  The
 // sizeof argument is processed in a non-evaluating context -- no code
 // is generated.
-#define DeviceValidateProfiler(condition) (void(sizeof(condition)))
+#define DeviceValidateProfiler(condition) (static_cast<void>(sizeof(condition)))
 
-#define DeviceZoneScopedMainN(name) (void(name))
+#define DeviceZoneScopedMainN(name) (static_cast<void>(name))
 
-#define DeviceZoneScopedMainChildN(name) (void(name))
+#define DeviceZoneScopedMainChildN(name) (static_cast<void>(name))
 
-#define DeviceZoneScopedN(name) (void(name))
+#define DeviceZoneScopedN(name) (static_cast<void>(name))
 
-#define DeviceZoneScopedNIf(name, active) (void(name), void(sizeof(active)))
+#define DeviceZoneScopedNIf(name, active) (static_cast<void>(name), static_cast<void>(sizeof(active)))
 
-#define DeviceZoneScopedSumN1(name) (void(name))
+#define DeviceZoneScopedSumN1(name) (static_cast<void>(name))
 
-#define DeviceZoneScopedSumN2(name) (void(name))
+#define DeviceZoneScopedSumN2(name) (static_cast<void>(name))
 
 #define DeviceTraceOnlyProfilerInit()
 
-#define DeviceZoneSetCounter(counter) (void(sizeof(counter)))
+#define DeviceZoneSetCounter(counter) (static_cast<void>(sizeof(counter)))
 
-#define DeviceTimestampedData(data_id, data) (void(sizeof(data_id) + sizeof(data)))
+#define DeviceTimestampedData(data_id, data) (static_cast<void>(sizeof(data_id) + sizeof(data)))
 
-#define DeviceRecordEvent(event_id) (void(sizeof(event_id)))
+#define DeviceRecordEvent(event_id) (static_cast<void>(sizeof(event_id)))
 
 #define DeviceProfilerInit()
 
@@ -1203,11 +1203,11 @@ __attribute__((noinline)) void trace_only_init() {
 #define StopPerfCounters()
 #define RecordPerfCounters()
 
-#define SYNC_WAIT(name, key) (void(sizeof(key)))
+#define SYNC_WAIT(name, key) (static_cast<void>(sizeof(key)))
 #define SYNC_WAIT_ZONE(name)
-#define SYNC_WAIT_KEY(name, key) (void(sizeof(key)))
-#define SYNC_SIGNAL(name, key) (void(sizeof(key)))
-#define SYNC_SIGNAL_NOC_ADDR(name, addr, noc) (void(sizeof(addr) + sizeof(noc)))
+#define SYNC_WAIT_KEY(name, key) (static_cast<void>(sizeof(key)))
+#define SYNC_SIGNAL(name, key) (static_cast<void>(sizeof(key)))
+#define SYNC_SIGNAL_NOC_ADDR(name, addr, noc) (static_cast<void>(sizeof(addr) + sizeof(noc)))
 
 #endif
 #endif

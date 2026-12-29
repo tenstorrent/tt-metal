@@ -24,7 +24,7 @@ inline void calculate_mask() {
     for (int d = 0; d < ITERATIONS; d++) {
         vFloat mask = dst_reg[mask_val_idx];
         v_if(_sfpu_is_fp16_zero_(mask)) { dst_reg[0] = 0.0f; }
-        v_endif;
+        v_endif
         dst_reg++;
     }
 }
@@ -38,7 +38,7 @@ inline void calculate_int_mask() {
         // Quasar: store as INT32. SFPSTORE's default format follows ALU_FORMAT_SPEC_REG rather than the 32-bit
         // Dest mode; on the Int32 unpack-to-dest path `dst_reg[0] = 0.0f` cleared only the top 16 bits.
         v_if(mask == 0) { dst_reg[0].mode<sfpi::DataLayout::I32>() = vInt(0); }
-        v_endif;
+        v_endif
         dst_reg++;
     }
 }
@@ -50,7 +50,7 @@ inline void calculate_mask_posinf() {
     for (int d = 0; d < ITERATIONS; d++) {
         vFloat mask = dst_reg[mask_val_idx];
         v_if(_sfpu_is_fp16_zero_(mask)) { dst_reg[0] = std::numeric_limits<float>::infinity(); }
-        v_endif;
+        v_endif
         dst_reg++;
     }
 }

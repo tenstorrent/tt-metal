@@ -407,6 +407,9 @@ class RunTimeOptions {
     // Enable channel trimming resource usage capture
     bool enable_channel_trimming_capture = false;
 
+    // Fabric routers log each channel's progress to L1
+    bool enable_fabric_channel_progress_log = false;
+
     // Path to channel trimming profile YAML for import-driven router construction
     std::string fabric_trimming_profile_path;
 
@@ -1078,6 +1081,11 @@ public:
     // If true, enables channel trimming resource usage capture on fabric routers
     bool get_enable_channel_trimming_capture() const { return enable_channel_trimming_capture; }
     void set_enable_channel_trimming_capture(bool enable) { enable_channel_trimming_capture = enable; }
+
+    // If true, fabric routers store each channel's progress (slot pointers and counts) into a block in their leftover
+    // L1, for the fabric debug visualizer to read
+    bool get_enable_fabric_channel_progress_log() const { return enable_fabric_channel_progress_log; }
+    void set_enable_fabric_channel_progress_log(bool enable) { enable_fabric_channel_progress_log = enable; }
 
     // Channel trimming profile import path
     bool has_fabric_trimming_profile() const { return !fabric_trimming_profile_path.empty(); }

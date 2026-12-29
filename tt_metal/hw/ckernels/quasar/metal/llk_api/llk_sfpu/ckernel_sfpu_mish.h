@@ -57,7 +57,7 @@ sfpi_inline sfpi::vFloat _mish_exp_fp32_(const sfpi::vFloat a) {
     sfpi::vInt e = sfpi::exexp(r, sfpi::ExponentMode::Biased) + i;
     sfpi::vFloat y = sfpi::setexp(r, e);
     v_if(e < 1) { y = 0.0f; }
-    v_endif;
+    v_endif
     return y;
 }
 
@@ -102,10 +102,10 @@ inline void calculate_mish() {
         }
         sfpi::vFloat t = n * inv_denom;
         v_if(x >= 0.0f) { t = 1.0f - sfpi::vConstFloatPrgm0 * inv_denom; }
-        v_endif;
+        v_endif
         sfpi::vFloat result = x * t;
         v_if(x >= SAT_HI) { result = x; }
-        v_endif;
+        v_endif
 
         if constexpr (!is_fp32_dest_acc_en) {
             result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);

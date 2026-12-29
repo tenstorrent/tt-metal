@@ -1205,16 +1205,6 @@ targets:
             perf: {}
             accuracy: {}
             note: "TODO gap tracked from active models_e2e_tests.yaml combo"
-  "[tt-train] tiny_deepseek_v3_ddp32_char":
-    skus:
-      bh_sc1_high_power:
-        entries:
-          - batch_size: null
-            seq_len: null
-            status: TODO
-            perf: {}
-            accuracy: {}
-            note: "TODO gap tracked from active models_e2e_tests.yaml combo"
   llama3.1-8b-dp:
     aliases: ["llama3.1-8b-dp"]
     skus:
@@ -2499,7 +2489,7 @@ targets:
             accuracy:
               top1: 75.375
               top1_tolerance: 0.01
-            owner_id: U085GDCAZTN # Pavle Josipovic
+            owner_id: U084B1CES7M # Borys Bradel
             team: ttnn
       wh_llmbox_perf:
         entries:
@@ -2514,7 +2504,7 @@ targets:
             accuracy:
               top1: 75.456
               top1_tolerance: 0.01
-            owner_id: U085GDCAZTN # Pavle Josipovic
+            owner_id: U084B1CES7M # Borys Bradel
             team: ttnn
 
   # Tier 3 is exempt from perf targets, but these three e2e tests measure throughput and

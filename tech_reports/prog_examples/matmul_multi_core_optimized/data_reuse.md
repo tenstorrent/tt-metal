@@ -10,17 +10,17 @@ In our reuse example, we can employ the `get_large_matmul_params(...)` function 
 
 ``` cpp
 auto matmul_params = bmm_op_utils::get_large_matmul_params(Mt, Nt, num_cores_y, num_cores_x, in0_block_w);
-uint32_t per_core_M = std::get<0(matmul_params);
-uint32_t per_core_N = std::get<1(matmul_params);
-uint32_t out_subblock_h = std::get<2(matmul_params);
-uint32_t out_subblock_w = std::get<3(matmul_params);
+uint32_t per_core_M = std::get<0>(matmul_params);
+uint32_t per_core_N = std::get<1>(matmul_params);
+uint32_t out_subblock_h = std::get<2>(matmul_params);
+uint32_t out_subblock_w = std::get<3>(matmul_params);
 ```
 
 Take note of the example\'s use of \"subblocks\" above. Recall that until now, we have optimized matmul by dividing matrices into blocks and subdivided those into tiles, which are laid out neatly on our compute cores.
 A key optimization here in [matmul_multicore_reuse] is the introduction of an intermediate subdivision of blocks, called subblocks. Below are some optimal subblock layouts already provided for you in the header, which run efficiently on our hardware.
 
 ``` cpp
-constexpr std::array<std::tuple<uint32_t, uint32_t, 20SUBBLOCK_HW_CHOICES = {{
+constexpr std::array<std::tuple<uint32_t, uint32_t>, 20> SUBBLOCK_HW_CHOICES = {{
     {4, 2}, {2, 4}, {8, 1}, {1, 8},
     {7, 1}, {1, 7},
     {3, 2}, {2, 3}, {6, 1}, {1, 6},
@@ -34,13 +34,13 @@ constexpr std::array<std::tuple<uint32_t, uint32_t, 20SUBBLOCK_HW_CHOICES = {{
 
 ## Intermediate Circular Buffer Configuration
 
-In addition to our double-buffer config, we introduce a third circular buffer denoted as `interm0_cb_index`. Out of the 32 possible circular buffers provided by the API (which you can view in the [tt_metal/hostdevcommon/api/hostdevcommon/kernel_structs.h](../../../tt_metal/hostdevcommon/api/hostdevcommon/kernel_structs.h), this one belongs to a subset of intermediate CBs.
+In addition to our double-buffer config, we introduce a third circular buffer denoted as `interm0_cb_index`. Out of the possible circular buffers (32 on Wormhole, 64 on Blackhole) provided by the API (which you can view in the [tt_metal/hostdevcommon/api/hostdevcommon/kernel_structs.h](../../../tt_metal/hostdevcommon/api/hostdevcommon/kernel_structs.h), this one belongs to a subset of intermediate CBs.
 This buffer acts as a temporary storage for the intermediate results of matrix multiplication before they are combined into the final output.
 
 ``` cpp
 uint32_t output_cb_index = CBIndex::c_16;
 uint32_t interm0_cb_index = 24; // Index for the intermediate circular buffer
-std::map<uint8_t, tt::DataFormatoutput_cb_data_format_spec {
+std::map<uint8_t, tt::DataFormat> output_cb_data_format_spec {
     {output_cb_index, cb_data_format}, // Output buffer configuration
     {interm0_cb_index, cb_data_format} // Intermediate buffer configuration
 };
@@ -61,20 +61,20 @@ The runtime arguments for the read, write, and compute kernels are set up in a c
 // Create reader and writer kernels per core
 auto reader_id = tt_metal::CreateKernel(
     program,
-    "tt_metal/programming_examples/matmul_common/kernels/dataflow/reader_bmm_tile_layout.cpp",
+    "tt_metal/programming_examples/matmul/matmul_common/kernels/dataflow/reader_bmm_tile_layout.cpp",
     all_cores,
     tt_metal::DataMovementConfig{.processor = DataMovementProcessor::RISCV_1, .noc = NOC::RISCV_1_default, .compile_args = reader_compile_time_args});
 
 auto writer_id = tt_metal::CreateKernel(
     program,
-    "tt_metal/programming_examples/matmul_common/kernels/dataflow/writer_bmm_tile_layout.cpp",
+    "tt_metal/programming_examples/matmul/matmul_common/kernels/dataflow/writer_bmm_tile_layout.cpp",
     all_cores,
     tt_metal::DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default, .compile_args = writer_compile_time_args});
 
 // Create compute kernel
 auto mm_kernel_id = tt_metal::CreateKernel(
     program,
-    "tt_metal/programming_examples/matmul_common/kernels/compute/bmm_large_block_zm.cpp",
+    "tt_metal/programming_examples/matmul/matmul_common/kernels/compute/bmm_large_block_zm.cpp",
     all_cores,
     tt_metal::ComputeConfig{.math_fidelity = math_fidelity, .compile_args = compute_kernel_args}
 );
@@ -83,7 +83,7 @@ auto mm_kernel_id = tt_metal::CreateKernel(
 Recall our compile-time kernel compute args:
 
 ``` cpp
-vector<uint32_tcompute_kernel_args = {
+std::vector<uint32_t> compute_kernel_args = {
     in0_block_w, // in0_block_w
     in0_num_subblocks, // in0_num_subblocks
     in0_block_num_tiles, // in0_block_num_tiles
@@ -109,8 +109,8 @@ Recall each tile is a member of a certain subblock, and subblocks are distribute
 Reader:
 
 ``` cpp
-    std::vector<uint32_tmm_reader_args = {
-    (std::uint32_t)  src0_dram_buffer-address(), // in0_tensor_addr
+std::vector<uint32_t> mm_reader_args = {
+    (std::uint32_t)  src0_dram_buffer->address(), // in0_tensor_addr
     (std::uint32_t)  Kt * per_core_M * output_idx_y, // in0_tensor_start_tile_id
     (std::uint32_t)  1, // in0_tensor_stride_w
     (std::uint32_t)  Kt, // in0_tensor_stride_h
@@ -120,7 +120,7 @@ Reader:
     (std::uint32_t)  per_core_M, // in0_block_h
     (std::uint32_t)  in0_block_w * per_core_M, //in0_block_num_tiles
 
-    (std::uint32_t)  src1_dram_buffer-address(), // in1_tensor_addr
+    (std::uint32_t)  src1_dram_buffer->address(), // in1_tensor_addr
     (std::uint32_t)  per_core_N * output_idx_x, //in1_tensor_start_tile_id
     (std::uint32_t)  1, // in1_tensor_stride_w
     (std::uint32_t)  Nt, // in1_tensor_stride_h
@@ -142,8 +142,8 @@ Reader:
 Writer:
 
 ``` cpp
-std::vector<uint32_twriter_args = {
-    (std::uint32_t) dst_dram_buffer-address(), // out_buffer_addr
+std::vector<uint32_t> writer_args = {
+    (std::uint32_t) dst_dram_buffer->address(), // out_buffer_addr
     (std::uint32_t) output_idx_x * per_core_N + output_idx_y * per_core_M * Nt, // out_tensor_start_tile_id
     (std::uint32_t) 1, // out_tensor_stride_w
     (std::uint32_t) Nt,  // out_tensor_stride_h

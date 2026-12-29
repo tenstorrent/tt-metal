@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """
-Chunked prefill accuracy and performance for GLM, Kimi K3 and Mistral.
+Chunked prefill accuracy and performance for GLM and Kimi K3.
 Override the trace directory with PREFILL_TRACE_DIR.
 
 Capturing a real prompt's layer outputs: see LayerOutputCapture.
@@ -29,20 +29,13 @@ from models.common.utility_functions import is_blackhole, profiler
 from models.demos.common.prefill.runners.runner_utils import resolve_trace_dir
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config
-from models.demos.deepseek_v3_d_p.reference.mistral_small_4_config import MistralSmall4Config
 from models.demos.deepseek_v3_d_p.tests._reuse import acquire_transformer, finish_transformer
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     fabric2d_device_params,
-    moe_fabric_payload,
     torus_x_device_params,
     torus_xy_device_params,
 )
 from models.demos.deepseek_v3_d_p.tests.kimi_k3.kda_slabs import attach_kda_states
-from models.demos.deepseek_v3_d_p.tests.measure.determinism import (
-    marker_chips,
-    merge_device_mismatch_markers,
-    mismatch_report,
-)
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.indexer_accuracy import measure_index_keys
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.transformer import TtKimiK3Transformer
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import (
@@ -60,7 +53,7 @@ from models.demos.deepseek_v3_d_p.tt.mla.utils import (
 )
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeMode, assert_gate_mode_matches_adapter
 from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_device_params, moe_block_fabric_payload_size
-from models.demos.deepseek_v3_d_p.tt.tt_ccl import _SPARSE_MLA_OVERLAP_GATHER_ROWS, per_axis_topology
+from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_block import get_block_timings, reset_block_timings
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_transformer import TtPrefillTransformer
 from models.demos.deepseek_v3_d_p.utils.chunk_config import PREFILL_CHUNK_TOKENS
@@ -84,6 +77,7 @@ from models.demos.deepseek_v3_d_p.utils.test_utils import (
     unrotate_cache_layer,
     write_sharded_rows,
 )
+from tt_py_test_utils_common.measure.determinism import marker_chips, merge_device_mismatch_markers, mismatch_report
 from tt_py_test_utils_common.utils_for_testing import comp_pcc
 
 CHUNK = PREFILL_CHUNK_TOKENS  # 5120 tokens per chunk
@@ -95,14 +89,14 @@ SEQ_CACHE_NOPCC = 100 * 1024  # 102400 KV cache length (1 user)
 # The real-data capture (LayerOutputCapture): one chunk past a 512K cache.
 CAPTURE_CHUNKS = 101
 
-# GLM rows only; the Kimi/Mistral rows keep their own device params.
+# GLM rows only; the Kimi rows keep their own device params.
 GLM_L1_SMALL_SIZE = GLM53Config.L1_SMALL_SIZE
 
 
 def _glm_payload():
     """GLM's fabric payload, the runner's: TtMoe's through moe_block_fabric_payload_size (GLM's MoE is the MoE block,
     tt/moe_impl.py: its split row's payload, 6208 B)."""
-    return moe_block_fabric_payload_size(GLM53Config, moe_fabric_payload(GLM53Config))
+    return moe_block_fabric_payload_size(GLM53Config, GLM53Config.FABRIC_PAYLOAD_SIZE)
 
 
 def _k3_device_params():
@@ -111,7 +105,7 @@ def _k3_device_params():
     return moe_block_device_params(
         KimiK3Config,
         fabric2d_device_params(
-            fabric_payload_size=moe_fabric_payload(KimiK3Config),
+            fabric_payload_size=KimiK3Config.FABRIC_PAYLOAD_SIZE,
             l1_small_size=KimiK3Config.L1_SMALL_SIZE,
             trace_region_size=256 * 1024 * 1024,
             fabric_config=ttnn.FabricConfig.FABRIC_2D_TORUS_XY,
@@ -133,7 +127,7 @@ def _resolve_trace_dir(variant) -> Path:
     return resolve_trace_dir(configured)
 
 
-# Full 55k (56320) sequence in varied chunks (same split as test_prefill_block_chunked's full55k):
+# Full 55k (56320) sequence in varied chunks:
 # requested prefix [1k,2k,3k,4k,5k,3k,2k,5k] (=25600) + a varied tail (=30720) of non-1024-aligned
 # sizes that exercise mid-tile rotation offsets. Every split is a multiple of 32 and <= CHUNK.
 _PADDED_FULL_55K = [
@@ -217,7 +211,7 @@ def _pad_overrun_summary(seq_len_cache, overruns):
 # DEVICE_FP32 rename because the gate is only one of several drift sources and FP32 does not
 # meaningfully improve the depth-dominated tail: on DEVICE_FP32 the measured min per-layer PCC at
 # L61 is 0.888930 (deepseek_v3, torus-xy-8x4, chunks11, layer 60), so 0.88 stays the tightest safe
-# floor across all L61 variants (Kimi/GLM/Mistral share this constant).
+# floor across all L61 variants (Kimi/GLM share this constant).
 LAYER_PCC_THRESHOLD = 0.88
 # Floors for the deep KV / indexer-K cache PCC so a future regression fails the test. KVPE nope bottoms
 # ~0.86 (glm_5_3 @L75); indexer-K nope 0.980 (glm_5_3 captures layers 0-2 + every 4th).
@@ -257,68 +251,6 @@ GLM_TRACED_BASELINE_CHUNK_TIMES_S = {
 
 GLM_TRACED_PERF_MARGIN = TRACED_PERF_MARGIN
 
-MISTRAL4_TRACED_PERF_MARGIN = 0.10
-# Untraced also tolerates one out-of-band chunk: isolated single-chunk spikes are ordinary here.
-MISTRAL4_UNTRACED_PERF_MARGIN = 0.10
-MISTRAL4_UNTRACED_MAX_OUT_OF_BAND = 1
-
-# Traced and untraced are different regimes, so neither table can gate the other. Only (36, 20, 10)
-# is armed; other parametrizations have no key and stay record-only. Values are per-chunk medians
-# from a CI run, not a galaxy box.
-MISTRAL4_TRACED_BASELINE_CHUNK_TIMES_S: dict[tuple[int, int, int], list[float]] = {
-    # Cut on bh_sc1_high_power (run 40610708699 / job 122574403753), with the routed expert overlapped with
-    # combine_fabric2d.
-    # On plain bh_sc1 the same rows split into two clusters 1.5x apart depending on the box.
-    (36, 20, 10): [
-        0.076,
-        0.081,
-        0.086,
-        0.092,
-        0.097,
-        0.102,
-        0.110,
-        0.113,
-        0.118,
-        0.124,
-        0.131,
-        0.132,
-        0.138,
-        0.143,
-        0.148,
-        0.154,
-        0.159,
-        0.166,
-        0.170,
-        0.175,
-    ],
-}
-MISTRAL4_UNTRACED_BASELINE_CHUNK_TIMES_S: dict[tuple[int, int, int], list[float]] = {
-    # Mean of per-chunk medians on bh_sc1_high_power (runs 48718004576 and 48934224239).
-    # Host-dispatch bound and flat with depth, so this row catches an eager-dispatch regression.
-    (36, 20, 10): [
-        0.210,
-        0.210,
-        0.210,
-        0.211,
-        0.212,
-        0.212,
-        0.210,
-        0.210,
-        0.210,
-        0.211,
-        0.212,
-        0.210,
-        0.212,
-        0.212,
-        0.210,
-        0.212,
-        0.212,
-        0.212,
-        0.212,
-        0.209,
-    ],
-}
-
 # Deepest config whose per-layer PCC is asserted; deeper runs (L61) stay record-only until their
 # accumulation headroom is pinned.
 GATED_LAYER_DEPTH = 10
@@ -331,8 +263,7 @@ TRACE_KV_CACHE_PCC_THRESHOLD = 0.96
 
 def _load_metadata_token_ids(trace_dir: Path, total_len: int, require_full: bool = False) -> torch.Tensor:
     """Input token ids from a golden, truncated to total_len. `require_full` for the PCC callers: a
-    golden shorter than the row indexes past every golden tensor, not just this one (Mistral's is
-    15,360, so full55k raises IndexError), and a missing prerequisite should skip rather than fail.
+    short golden must skip the row before a caller indexes beyond it.
     The no-PCC caller tiles a short golden instead -- it compares nothing."""
     with open(trace_dir / "metadata.json") as f:
         md = json.load(f)
@@ -778,182 +709,6 @@ def test_glm_prefill_transformer_chunked_padded(
     )
 
 
-# Mistral counterpart of the padded/rotated chunked row above. Three deviations, all forced by the
-# config rather than chosen:
-#   * GPT_DEVICE, not DEVICE_FP32. moe_grouped_topk.cpp's parse_score_func takes only sigmoid and
-#     sqrtsoftplus, so the sigmoid device gate cannot express Mistral's softmax -> top-4 ->
-#     renormalize router. DEVICE_FP32 would apply a sigmoid affinity and produce wrong routing
-#     weights without failing -- no crash, and invisible to a KV-only assertion.
-#   * L1/L36, since the model is 36 layers deep.
-#   * The golden is host-generated (adapter's prefill_trace_default; PREFILL_TRACE_DIR overrides).
-#     It runs the same torch path the device is compared against, so it localises per layer but is
-#     NOT independent of the reference.
-# It also needs a TTNN weight cache for `num_layers`; the row asserts completeness rather than
-# building one, so stage the cache first (TT_MISTRAL4_PREFILL_TTNN_CACHE).
-@pytest.mark.parametrize("mode", _PADDED_MODES, ids=_PADDED_MODES)
-@pytest.mark.parametrize("splits", [_PADDED_MID_15K, _PADDED_FULL_55K], ids=["mid15k", "full55k"])
-@pytest.mark.parametrize("num_layers", [1, 36], ids=["L1", "L36"])
-@pytest.mark.parametrize(
-    "mesh_device, device_params, num_links",
-    [
-        pytest.param(
-            (8, 4),
-            torus_xy_device_params(
-                fabric_payload_size=moe_fabric_payload(MistralSmall4Config),
-                l1_small_size=768,
-                trace_region_size=256 * 1024 * 1024,
-            ),
-            2,
-            marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
-            id="torus-xy-8x4",
-        ),
-    ],
-    indirect=["mesh_device", "device_params"],
-)
-@pytest.mark.parametrize("variant", ["mistral_small_4"], indirect=True, ids=["mistral4"])
-@pytest.mark.skipif(not is_blackhole(), reason="Mistral Small 4 targets the Blackhole galaxy")
-@pytest.mark.timeout(0)
-def test_mistral4_prefill_transformer_chunked_padded(
-    variant,
-    config_only,
-    mesh_device,
-    device_params,
-    weight_cache_path,
-    num_layers,
-    splits,
-    num_links,
-    mode,
-):
-    """Padded/rotated chunked prefill for Mistral, traced vs untraced, asserted per-layer against the
-    golden KV cache.
-
-    The llama4 query temperature is NOT exercised at L1: the transformer is built kv_only_last_layer,
-    so at one layer the only layer is the kv-only one -- it runs attn_norm and the KV branch, never
-    _q_stem, and the temperature scales Q alone. L36 does reach it (layers 0..34 are full), above
-    8192. test_mla.py and tests/torch/test_mistral_small_4_mla_reference.py cover the term itself."""
-    topology = per_axis_topology(device_params["fabric_config"])
-    run_chunked_transformer_padded_trace(
-        variant,
-        config_only,
-        mesh_device,
-        weight_cache_path,
-        num_layers,
-        splits,
-        GateComputeMode.GPT_DEVICE,
-        num_links,
-        topology,
-        routing_use_l1_small_for_semaphores=True,
-        mode="traced" if mode == "traced" else "scalar",
-    )
-
-
-def mistral4_chunked_perf_gate(use_trace, num_layers, n_chunks, num_iters):
-    """``(baseline_chunk_times_s, margin, max_out_of_band)`` for one Mistral parametrization,
-    including the per-mode timing margin.
-
-    No ``preload_isl`` axis: the Mistral rows always start from an empty cache, so there is no
-    preload depth to disqualify a baseline. Everything else is the same contract -- a baseline of
-    None leaves the run record-only, and the mode picks both the table and the default margin so a
-    traced baseline can never arm an untraced run.
-
-    Both modes are armed at (36, 20, 10). ``max_out_of_band`` is 0 for traced: only untraced
-    exhibits the isolated single-chunk spike the allowance exists for.
-    """
-    table, default_margin, max_oob = (
-        (MISTRAL4_TRACED_BASELINE_CHUNK_TIMES_S, MISTRAL4_TRACED_PERF_MARGIN, 0)
-        if use_trace
-        else (
-            MISTRAL4_UNTRACED_BASELINE_CHUNK_TIMES_S,
-            MISTRAL4_UNTRACED_PERF_MARGIN,
-            MISTRAL4_UNTRACED_MAX_OUT_OF_BAND,
-        )
-    )
-    baseline = table.get((num_layers, n_chunks, num_iters))
-    return baseline, default_margin, max_oob
-
-
-@pytest.mark.parametrize("use_trace", [False, True], ids=["notrace", "traced"])
-# Only the 10-iter row is gate-capable: the gate reads the median of the post-warmup iterations.
-@pytest.mark.parametrize("num_iters", [2, 10], ids=["two_iters", "ten_iters"])
-# Zero-padded: `-k chunks5` would substring-match chunks51 (the rows below hack around the same
-# collision with the ad-hoc id `chunks_eleven`).
-@pytest.mark.parametrize(
-    "n_chunks",
-    [1, 2, 5, 10, 20, 51],
-    ids=["chunks01", "chunks02", "chunks05", "chunks10", "chunks20", "chunks51"],
-)
-# L1 is the perf-analysis lever, not a smoke row: it keeps a Tracy capture of one layer tractable
-# (0.09 MB / 1 segment, against 17 MB / 71 for L36).
-@pytest.mark.parametrize("num_layers", [1, 36], ids=["L1", "L36"])
-@pytest.mark.parametrize(
-    "mesh_device, device_params, num_links",
-    [
-        pytest.param(
-            (8, 4),
-            # trace_region_size: without it the captured buffers fall back to general DRAM and
-            # trace_bytes() reads 0.
-            torus_xy_device_params(
-                fabric_payload_size=moe_fabric_payload(MistralSmall4Config),
-                l1_small_size=768,
-                trace_region_size=256 * 1024 * 1024,
-            ),
-            2,
-            marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
-            id="torus-xy-8x4",
-        ),
-    ],
-    indirect=["mesh_device", "device_params"],
-)
-@pytest.mark.parametrize("variant", ["mistral_small_4"], indirect=True, ids=["mistral4"])
-@pytest.mark.skipif(not is_blackhole(), reason="Mistral Small 4 prefill requires Blackhole")
-@pytest.mark.timeout(0)
-def test_mistral4_prefill_transformer_chunked_no_pcc(
-    variant,
-    config_only,
-    mesh_device,
-    device_params,
-    weight_cache_path,
-    num_layers,
-    n_chunks,
-    num_iters,
-    use_trace,
-    num_links,
-):
-    """Long-context chunked-prefill TIMING at n_chunks x CHUNK tokens: no PCC and no golden trace
-    (synthetic in-vocab ids at preload_isl=0), which is what makes rows past Mistral's 15,360-token
-    golden reachable. Accuracy lives in test_mistral4_prefill_transformer_chunked_padded.
-
-    Two traps. Run `traced`: untraced, per-chunk time is flat (~0.67 s/chunk) at any KV depth because
-    it measures host dispatch, which hides attention growth entirely. And read the PER-CHUNK MEDIAN
-    from the rendered table, not `iter N done ... in Xs` -- the iteration total carries fixed overhead
-    that does not scale with the window, so window/iter_total understates throughput by 17-30%.
-    """
-    baseline_chunk_times_s, perf_margin, max_out_of_band = mistral4_chunked_perf_gate(
-        use_trace, num_layers, n_chunks, num_iters
-    )
-    run_chunked_transformer_updated(
-        variant,
-        config_only,
-        mesh_device,
-        weight_cache_path,
-        num_layers,
-        n_chunks,
-        GateComputeMode.GPT_DEVICE,
-        num_links,
-        per_axis_topology(device_params["fabric_config"]),
-        num_iters,
-        routing_use_l1_small_for_semaphores=True,
-        use_trace=use_trace,
-        # chunks51 is 261,120 tokens; sized per-row so the longest sweep needs no env var and the
-        # other variants' baselines keep the 100k default.
-        seq_cache=max(SEQ_CACHE_NOPCC, n_chunks * CHUNK),
-        baseline_chunk_times_s=baseline_chunk_times_s,
-        perf_margin=perf_margin,
-        max_out_of_band=max_out_of_band,
-    )
-
-
-# GLM variants
 # ---------------------------------------------------------------------------
 # Same chunked-prefill validation as the DeepSeek/Kimi tests, for the glm_5_3 variant and the
 # on-device gate (GateComputeMode.DEVICE_FP32 — GLM's noaux_tc gate uses the grouped-topk fp32 device path)
@@ -1090,18 +845,6 @@ def test_glm_prefill_transformer_chunked(
         kv_cache_format=GLM_KV_CACHE_FORMAT,
         sp_axis=sp_axis,
     )
-
-
-def _llama4_scale_buffer(transformer, chunk_size_global):
-    """Mistral's persistent query-scale buffer, or None for every other variant.
-
-    `make_llama4_scale_buffer` already returns None unless the config carries llama_4_scaling_beta,
-    so the only thing separating variants here is whether there is a `rope_setup` to ask. Kimi-K3 is
-    NoPE and builds none, and reaching through the missing attribute is an AttributeError rather than
-    the None the call would have produced anyway.
-    """
-    rope_setup = getattr(transformer, "rope_setup", None)
-    return rope_setup.make_llama4_scale_buffer(chunk_size_global) if rope_setup is not None else None
 
 
 def _kv_divergence_by_iteration(det_copies, chips):
@@ -1376,8 +1119,7 @@ def run_chunked_transformer_updated(
     # runner reported slightly different KV PCC (0.861237 vs 0.860911) on identical tokens and goldens.
     # For a real YaRN config the rewrite is NOT harmless -- it moves yarn_find_correction_range and rescales
     # most rope frequencies, while the goldens come from the untouched AutoConfig. DeepSeek (factor 40),
-    # Kimi (64) and Mistral (128) all reach these drivers, so gate on the factor rather than on the presence
-    # of a config_builder (Mistral has one and still runs real YaRN).
+    # and Kimi (64) both reach these drivers.
     rope_scaling = getattr(config, "rope_scaling", None)
     if isinstance(rope_scaling, dict) and rope_scaling.get("factor", 1.0) == 1.0:
         rope_scaling["original_max_position_embeddings"] = seq_cache
@@ -1479,72 +1221,6 @@ def run_chunked_transformer_updated(
     if isinstance(transformer, TtKimiK3Transformer) and transformer.kda_states is None:
         attach_kda_states(mesh_device, transformer, sp_axis=sp_axis, tp_axis=tp_axis)
 
-    # Production overlap qualification asks this full-model harness to prove that the requested profile
-    # reached every eligible indexer layer. This is opt-in so ordinary model/perf sweeps keep their existing
-    # behavior, while the checked qualification driver cannot report a win from two accidentally identical
-    # serial runs (or from only a subset of the GLM-5.3 full-indexer layers).
-    expected_overlap_profile = os.environ.get("TT_PREFILL_EXPECT_SPARSE_MLA_OVERLAP_PROFILE")
-    profile_call_counts = None
-    if expected_overlap_profile is not None:
-        expected_overlap_profile = expected_overlap_profile.lower()
-        worker_grid = mesh_device.compute_with_storage_grid_size()
-        eligible_layers = [
-            layer.mla.layer_idx
-            for layer in transformer.layers
-            if layer.mla._has_indexer and not layer.mla.kv_only and not layer.mla._indexer_reuse
-        ]
-        active = [
-            (layer.mla.layer_idx, layer.mla._sparse_mla_overlap)
-            for layer in transformer.layers
-            if layer.mla._sparse_mla_overlap is not None
-        ]
-        if expected_overlap_profile in ("", "0", "off", "none"):
-            assert not active, f"expected serialized sparse MLA, but overlap is active on {[idx for idx, _ in active]}"
-            observed_profile = "off"
-            observed_topk_cores = worker_grid.x * worker_grid.y
-            observed_gather_cores = 0
-        else:
-            active_layers = [idx for idx, _ in active]
-            assert active_layers == eligible_layers, (
-                f"profile {expected_overlap_profile!r}: expected overlap on eligible layers {eligible_layers}, "
-                f"got {active_layers}"
-            )
-            assert active, f"profile {expected_overlap_profile!r} did not create overlap resources"
-            profiles = {resources.profile for _, resources in active}
-            topk_cores = {resources.topk_core_grid.num_cores() for _, resources in active}
-            gather_cores = {resources.gather_core_grid.num_cores() for _, resources in active}
-            assert profiles == {expected_overlap_profile}, profiles
-            gather_rows = _SPARSE_MLA_OVERLAP_GATHER_ROWS  # the worker rows below the Ethernet row
-            assert topk_cores == {worker_grid.x * (worker_grid.y - gather_rows)}, topk_cores
-            assert gather_cores == {worker_grid.x * gather_rows}, gather_cores
-            observed_profile = next(iter(profiles))
-            observed_topk_cores = next(iter(topk_cores))
-            observed_gather_cores = next(iter(gather_cores))
-        logger.info(
-            f"SPARSE_MLA_PROFILE_ASSERT variant={variant.name} expected={observed_profile} "
-            f"active_layer_count={len(active)} "
-            f"eligible_layer_count={len(eligible_layers)} worker_grid={worker_grid.x}x{worker_grid.y} "
-            f"mesh={sp}x{tp} topk_cores={observed_topk_cores} gather_cores={observed_gather_cores}"
-        )
-
-        # Count the actually dispatched serial/overlap branches per eligible layer. Construction-time
-        # resource checks alone would miss a future runtime fallback after model initialization.
-        profile_call_counts = {layer_idx: {"serial": 0, "overlap": 0} for layer_idx in eligible_layers}
-
-        def counted_call(method, layer_idx, path):
-            def wrapped(*args, **kwargs):
-                profile_call_counts[layer_idx][path] += 1
-                return method(*args, **kwargs)
-
-            return wrapped
-
-        for layer in transformer.layers:
-            if layer.mla.layer_idx not in profile_call_counts:
-                continue
-            layer.mla._indexer.forward = counted_call(layer.mla._indexer.forward, layer.mla.layer_idx, "serial")
-            layer.mla._sparse_chunked_attn_overlapped = counted_call(
-                layer.mla._sparse_chunked_attn_overlapped, layer.mla.layer_idx, "overlap"
-            )
     ttnn.synchronize_device(mesh_device)
     gc.collect()
     profiler.end("tt_transformer_creation")
@@ -1730,14 +1406,10 @@ def run_chunked_transformer_updated(
             layout=ttnn.ROW_MAJOR_LAYOUT,
             mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_shape), dims=token_dims),
         )
-        # ChunkMetadata, not a bare 3-tuple: the replay reads llama4_scale at a captured address
-        # (mirrors TtPrefillRuntime._setup_trace). None for every non-Mistral variant -- including,
-        # via getattr, a NoPE variant that builds no RotarySetup to ask at all.
         trace_metadata = ChunkMetadata(
             _meta1(0),
             _meta1(preload_isl),
             _meta1(preload_isl + chunk_size),
-            _llama4_scale_buffer(transformer, chunk_size),
         )
         host_tok = [
             ttnn.from_torch(
@@ -1787,13 +1459,9 @@ def run_chunked_transformer_updated(
             kv_actual = preload_isl + c * chunk_size
             if use_trace:
                 ttnn.copy_host_to_device_tensor(host_tok[c], trace_input)
-                # One call: on Mistral this also refreshes the llama4 scale buffer the replay reads.
-                # Writing the scalars alone leaves it at ones -- no temperature, and no PCC gate here
-                # would see it. No-op for variants without one.
                 write_chunk_metadata(
                     trace_metadata,
                     (0, kv_actual, kv_actual + chunk_size),
-                    hf_config=config,
                     mesh_device=mesh_device,
                     chunk_size_global=chunk_size,
                     sp_axis=sp_axis,
@@ -1880,7 +1548,7 @@ def run_chunked_transformer_updated(
             # Compare the whole cache the iteration just wrote, exactly. PCC rounds away a single flipped element
             # in num_layers x seq x kvpe; an exact compare does not. The cache is the right surface because it is
             # what every later chunk attends to, so a write landing out of order inside the replay shows up here
-            # even when the final hidden state looks fine. On device (tests/measure/determinism.py): each iteration's
+            # even when the final hidden state looks fine. On device (tt_py_test_utils_common/measure/determinism.py): each iteration's
             # cache is copied into its own buffer, and every copy is compared with iteration 0's after the last one.
             ttnn.copy(det_storage, det_copies[it])
         # Drop iter 0's per-layer MLA/FFN samples (the compile iteration), same as the chunk-time table.
@@ -1910,24 +1578,6 @@ def run_chunked_transformer_updated(
         logger.success(
             f"[determinism] replay bit-identical across {num_iters} iterations "
             f"(num_layers={num_layers}, n_chunks={n_chunks}, use_trace={use_trace})"
-        )
-
-    if profile_call_counts is not None:
-        expected_calls_per_layer = n_chunks * num_iters
-        serial_counts = [counts["serial"] for counts in profile_call_counts.values()]
-        overlap_counts = [counts["overlap"] for counts in profile_call_counts.values()]
-        if expected_overlap_profile in ("", "0", "off", "none"):
-            assert serial_counts and set(serial_counts) == {expected_calls_per_layer}, serial_counts
-            assert set(overlap_counts) == {0}, overlap_counts
-            observed_profile = "off"
-        else:
-            assert set(serial_counts) == {0}, serial_counts
-            assert overlap_counts and set(overlap_counts) == {expected_calls_per_layer}, overlap_counts
-            observed_profile = expected_overlap_profile
-        logger.info(
-            f"SPARSE_MLA_EXECUTION_ASSERT expected={observed_profile} "
-            f"eligible_layer_count={len(profile_call_counts)} calls_per_layer={expected_calls_per_layer} "
-            f"serial_calls={sum(serial_counts)} overlap_calls={sum(overlap_counts)}"
         )
 
     profiler.end("total_test_time")
@@ -2419,16 +2069,8 @@ def run_chunked_transformer_padded_trace(
     Each mode runs a single pass and asserts its per-layer KV-cache PCC (vs the golden) meets
     LAYER_PCC_THRESHOLD for the asserted layer depth.
 
-    All three modes DO exercise padding-aware MoE (they did not while the trace layer force-disabled it
-    by clearing actual_isl), and they cover both producers of the padding config:
-      * "scalar" builds it on HOST (build_padding_config, rotated branch: metadata=None with a real
-        partial actual_isl and actual_start). `splits` repeats ISLs at different starts (e.g. 5120 at
-        10240/20480/35168), so this also covers the build_padding_config memo being keyed on
-        actual_start -- keying on actual_isl alone silently reused the first chunk's rotated config.
-      * "eager"/"traced" build it ON DEVICE (moe_padding_config) from the actual_start/actual_end
-        metadata tensors. They pass actual_isl=CHUNK, which now only flags padding awareness as ON --
-        the real per-chunk bound comes from those tensors, which is what makes ONE capture replay
-        correctly across chunks."""
+    The MoE block reads the bounds from host scalars in scalar mode and from the device metadata
+    in eager and traced modes. Replay must follow the new bounds for each split."""
     # The routing family this row drives must match the one the adapter declares; crossing
     # families applies a different affinity function with no error (see the assert).
     assert_gate_mode_matches_adapter(variant, gate_fallback_mode)
@@ -2668,9 +2310,6 @@ def run_chunked_transformer_padded_trace(
         emb_dim = config.hidden_size
         n_decoder_layers = num_layers - 1
         layer_min_pcc = {i: 1.0 for i in range(n_decoder_layers)}
-        # Declared by the adapter, not keyed on the variant name: a model with massive activation
-        # channels needs the RMS-normalised score (see PrefillModelAdapter).
-        gate_on_npcc = variant.gate_hidden_states_on_npcc
         for c, ((ks, e), tok) in enumerate(zip(starts, chunk_tok_host)):
             isl = e - ks
             # Same rotated layout _padded_chunk_tok gathered with: recomputed here (cheap, host-side)
@@ -2708,17 +2347,13 @@ def run_chunked_transformer_padded_trace(
                 natural[dst] = out_flat[src]  # un-rotate valid rows -> natural [ks, e)
                 ref = _ref_layer_slice(trace_dir, layout, i, ks, e)
                 _, pcc = comp_pcc(ref, natural)
-                # Both scores always: the gated one is asserted, the other is context in the log.
-                # Row-subsampled when it is only context -- at full resolution this second comp_pcc
-                # costs ~75 s per row, which the non-gated variants (Kimi/DeepSeek/GLM) would pay for
-                # a number nothing asserts. Stride 8 still correlates 1.6M elements.
-                nstride = 1 if gate_on_npcc else 8
-                _, npcc = comp_pcc(token_normalized(ref[::nstride]), token_normalized(natural[::nstride]))
-                score = npcc if gate_on_npcc else pcc
+                # Log nPCC on a sample to limit the host cost. Gate on full-resolution PCC.
+                _, npcc = comp_pcc(token_normalized(ref[::8]), token_normalized(natural[::8]))
+                score = pcc
                 layer_min_pcc[i] = min(layer_min_pcc[i], score)
                 logger.info(
                     f"  chunk {c} (kv_actual={ks} isl={isl}) layer {i} decoder "
-                    f"PCC: {pcc:.6f} nPCC: {npcc:.6f} ({'npcc' if gate_on_npcc else 'pcc'} gated)"
+                    f"PCC: {pcc:.6f} nPCC: {npcc:.6f} (pcc gated)"
                 )
                 if score < LAYER_PCC_THRESHOLD:
                     logger.warning(f"  chunk {c} layer {i} decoder score {score:.6f} below {LAYER_PCC_THRESHOLD}")
@@ -2769,14 +2404,10 @@ def run_chunked_transformer_padded_trace(
             mesh_mapper=rep_mapper,
         )
 
-    # ChunkMetadata, not a bare 3-tuple: the replay reads llama4_scale at a captured address
-    # (mirrors TtPrefillRuntime._setup_trace). None for every non-Mistral variant -- including, via
-    # getattr, a NoPE variant that builds no RotarySetup to ask at all.
     trace_metadata = ChunkMetadata(
         _meta1_dev(0),
         _meta1_dev(starts[0][0]),
         _meta1_dev(starts[0][1]),
-        _llama4_scale_buffer(transformer, CHUNK),
     )
     tok_host_tt = [
         ttnn.from_torch(t, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=sp_mapper)
@@ -2821,7 +2452,6 @@ def run_chunked_transformer_padded_trace(
             write_chunk_metadata(
                 trace_metadata,
                 (0, ks, e),
-                hf_config=config,
                 mesh_device=mesh_device,
                 chunk_size_global=CHUNK,
                 sp_axis=sp_axis,
@@ -2837,7 +2467,6 @@ def run_chunked_transformer_padded_trace(
             write_chunk_metadata(
                 trace_metadata,
                 (0, ks, e),
-                hf_config=config,
                 mesh_device=mesh_device,
                 chunk_size_global=CHUNK,
                 sp_axis=sp_axis,
@@ -2845,7 +2474,6 @@ def run_chunked_transformer_padded_trace(
             _fwd_meta()
         ttnn.synchronize_device(mesh_device)
     ttnn.deallocate(trace_input)
-    # [:3]: field 3 is the persistent llama4 buffer, not per-chunk state (see ChunkMetadata).
     for t in trace_metadata[:3]:
         ttnn.deallocate(t)
     logger.info(f"[padded-trace] {mode} metadata path done; recording per-layer KV PCC vs GOLDEN")

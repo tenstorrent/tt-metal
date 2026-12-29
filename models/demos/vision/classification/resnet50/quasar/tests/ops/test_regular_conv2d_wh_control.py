@@ -3,27 +3,13 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """
-CONTROL / A-B experiment: run the MAINLINE ttnn.conv2d (NOT ttnn.experimental.quasar.conv2d) on WH with the
-exact shapes + compute configs where the quasar conv2d fork hangs, to answer: "does the regular conv2d have
-the same hangs?"
+CONTROL: run the original ttnn.conv2d (NOT ttnn.experimental.quasar.conv2d) on WH with the same shapes and
+compute configs as the quasar conv2d copy's tests (the 4x4 stem-like split cases, test_conv2d.py[stem_7x7], the
+3x3 bias/relu case). A failure in the copy on one of these shapes can be checked against the original here: if
+the original passes, the cause is in the copy's host setup or kernels, not in a WH LLK path both share.
 
-Background (see the quasar ops tests): the quasar fork hangs on WH in two places --
-  1. the SPLIT path's Program A (conv_tilize_only) regular datacopy tilize_block MATH<->PACK DEST-sync
-     deadlock (test_conv2d_split_program*, e2e_pure/_shapes/gap_wide_n), and
-  2. the FUSED conv_bmm_tilize_metal2 fast_tilize pack-flush race (test_conv2d_correctness_bisect[relu],
-     test_conv2d.py[stem_7x7], layer conv2 fused).
-Mainline conv2d has NO split / conv_tilize_only / drain_out, so (1) cannot be reproduced here -- but mainline
-conv_bmm_tilize.cpp uses the IDENTICAL compute_kernel_lib::tilize + fast_tilize as the quasar fork, so (2) is a
-SHARED WH LLK path. The race-guard (kRaceGuardSpin) exists only in the quasar fork; mainline has none. This
-control runs the fused mainline path on the same shapes to see whether it hangs too (=> broad WH LLK bug) or
-passes (=> the fork's Metal-2.0 cadence is what exposes the latent race).
-
-READING IT:
-  * A config here HANGS on WH  -> the fast_tilize race bites mainline too; it's a general WH LLK bug.
-  * A config PASSES on WH      -> mainline's cadence avoids the race; the quasar fork exposes it (fork-specific
-                                  trigger, though the underlying LLK race is still latent).
 Each case has a timeout so a hang is recorded (not an infinite wait). Run WITHOUT any TT_METAL_QSR_* env
-(mainline conv2d ignores the split env anyway).
+(the original conv2d ignores the split env anyway).
 
 Run (WH):
   pytest models/demos/vision/classification/resnet50/quasar/tests/ops/test_regular_conv2d_wh_control.py

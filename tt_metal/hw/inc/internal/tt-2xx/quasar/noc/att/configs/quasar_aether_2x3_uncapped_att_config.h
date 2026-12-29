@@ -12,11 +12,12 @@
 
 /**
  * @file
- * @brief quasar_aether_2x3 with a DRAM window that addresses the full 1 GiB the
- * soc descriptor declares per channel. Selected by TT_METAL_SIMULATOR_DRAM_UNCAPPED=1
- * (or TT_METAL_NOC_ATT=quasar_aether_2x3_uncapped) for runs that need the
- * whole address space. The emulator's DRAM tile backs 64 MiB, so offsets at or
- * above it wrap onto the low 64 MiB.
+ * @brief quasar_aether_2x3 with a DRAM window that addresses all the DRAM the
+ * soc descriptor declares per channel, up to a 2 GiB DRAM tile. Selected by
+ * TT_METAL_SIMULATOR_DRAM_UNCAPPED=1 (or TT_METAL_NOC_ATT=quasar_aether_2x3_uncapped)
+ * for runs that need the whole address space, and in place of quasar_aether_2x3 on an
+ * emulator model that backs the full 2 GiB tile. Older models back 64 MiB per DRAM
+ * tile, so there offsets at or above it wrap onto the low 64 MiB.
  *
  * The local, worker and full-tile windows and every table but the DRAM ones are
  * the base map's. DRAM tiles resolve through the DRAM window, by bank or by host
@@ -33,19 +34,19 @@ using base::LOCAL_WINDOW;
 using base::LOCAL_WINDOW_BASE;
 using base::REMOTE_WINDOW;
 
-// One selector bit at bit 30 picks the bank; the 30 bits below it carry the
-// 1 GiB offset. translate=1 with BAR 0 delivers the bare offset to the DRAM
+// One selector bit at bit 31 picks the bank; the 31 bits below it carry the
+// offset, up to 2 GiB. translate=1 with BAR 0 delivers the bare offset to the DRAM
 // tile, the same address XY addressing delivers.
 constexpr noc_att::Window DRAM_WINDOW{
     .compare = 0x1400000000ull,
-    .mask_bits = 31,
-    .endpoint_shift = 30,
+    .mask_bits = 32,
+    .endpoint_shift = 31,
     .endpoint_size = 1,
     .endpoint_table_offset = 7,
     .translate_address = true,
 };  // mask-table slot 2, BAR/rebase 0
 
-static_assert(DRAM_WINDOW.local_address_limit() == (std::uint64_t{1} << 30));
+static_assert(DRAM_WINDOW.local_address_limit() == (std::uint64_t{2} << 30));
 
 // Rows 7 and 8 sit past the local row and the six remote rows, so a DRAM operand never
 // shares an endpoint row with a worker and is_self_address cannot take it for self.
