@@ -95,11 +95,10 @@ def tp_split_of(label: Label, rank: int) -> tuple[int, ...]:
     return tuple(label.shard_count(d) for d in range(rank))
 
 
-def info(key, label, global_shape, transform, dtype="F32", role="param") -> TensorInfo:
+def info(key, label, global_shape, transform, dtype="F32", role="param", fused=None) -> TensorInfo:
     local_shape = label_local_shape(label, global_shape)
-    return TensorInfo(
-        key, role, dtype, "TILE", label, local_shape, transform, (key,), tp_split=tp_split_of(label, len(global_shape))
-    )
+    tp_split = tp_split_of(label, len(global_shape))
+    return TensorInfo(key, role, dtype, "TILE", label, local_shape, transform, (key,), tp_split=tp_split, fused=fused)
 
 
 def _devices(label: Label):
