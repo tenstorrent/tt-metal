@@ -572,9 +572,7 @@ def test_glm54_stages_on_device(mesh_device, device_params, num_links):
     for name, step in (("G0", g0_step), ("G1", g1_step), ("G2", g2_step), ("G3", g3_step)):
         run_traced(name, step)
     for c in range(len(CHUNKS)):
-        # Traced vs eager: equal on the chunk's valid rows (a partial chunk's tail is padding), finite. Measured
-        # bit-identical through the MoE at this stage layout (2026-11-30), so exact: a tolerance here would hide a
-        # traced/eager divergence that the repeat checks cannot see.
+        # Compare valid rows exactly. Repeated replays alone cannot detect a consistent difference from eager.
         n_valid = CHUNKS[c][1] - CHUNKS[c][0]
         for name in ("G0", "G1", "G2"):
             got, want = (_token_rows(mesh_device, d)[:n_valid] for d in (traced[f"{name}.{c}.0"], first[f"{name}.{c}"]))

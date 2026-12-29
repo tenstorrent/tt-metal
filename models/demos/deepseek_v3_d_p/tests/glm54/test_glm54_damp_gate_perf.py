@@ -3,9 +3,8 @@
 
 """Time one GLM-5.4 damp gate on a 5,120-token chunk. Each chunk runs two gates.
 
-The gate is short, so its traced time is the mean over back-to-back replays: trace launch and sync are over a quarter
-of a single replay's time. The per-op device breakdown is informational. Traced and eager outputs must agree at
-PCC >= 0.9999.
+Average back-to-back trace replays to amortize launch and synchronization overhead.
+The per-op device breakdown is informational. Traced and eager outputs must agree at PCC >= 0.9999.
 """
 
 import time
@@ -35,8 +34,7 @@ _WARMUP = 3  # Warm the program cache before profiling.
 _TRACED_SAMPLES, _REPLAYS = 5, 20  # Each traced sample is the mean of _REPLAYS replays.
 CASE = "glm_5_4-damp_gate_scalar"
 SCENARIO = f"chunk{CHUNK_TOKENS}"
-# Galaxy 14 kW (untraced, traced) in ms, from local runs on one host. That host ran the previous gate about 20% slower
-# untraced than its target, so SC1 CI may need a re-centre.
+# 14 kW Galaxy targets in milliseconds (untraced, traced).
 _TARGETS_MS = {"Galaxy": {CASE: (0.650, 0.106)}}
 PERF_TARGETS_MS = {
     (case, box, SCENARIO, mode): ms

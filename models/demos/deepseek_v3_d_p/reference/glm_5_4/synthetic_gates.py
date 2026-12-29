@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Synthetic damp-gate weights for GLM-5.4 until the official weights are published.
+"""Synthetic scalar damp-gate weights for GLM-5.4.
 
 Used by both weight tiers: tier 1 (tests/glm54_weights.py: all weights random, reduced config) and tier 2 (the
 glm_5_4 runner adapter: GLM-5.3 FP8 weights for every shared tensor). The gate formula is A1 (``ops.damp_gate_reference``):
@@ -18,20 +18,15 @@ Initialization, per loop pass k:
 * ``norm_weight`` = 1 + 0.1 * N(0, 1): a non-trivial gain, so a dropped gain (A1e) is visible; its RMS is ~1, so
   it barely changes the spread.
 
-On real activations the logit's mean also moves by w . mean(normed x), because hidden states share a dominant
-direction across tokens, so where beta sits depends on the seed. Measured on GLM-5.3 activations (golden trace
-vllm-glm53-indexer-kcache-55k, 8192 of 56320 rows: x0 = layer-25 output, h1 = layer-53 output, gate 2 fed
-x1 = gate-1 output), the pass-1 median beta over seeds 0-7 and 42 ranged 0.15-0.33. GLM54_SYNTHETIC_SEED = 1 was
-picked from that run: beta1 2/50/98th percentiles 0.147 / 0.215 / 0.282, beta2 0.857 / 0.910 / 0.945. Changing
-the seed or the generator needs that measurement repeated (tests/glm54/test_glm54_weights.py does it when the
-trace is present). Gates are bf16 (A8). All draws are fp32, then cast.
+A shared direction across tokens makes the mean logit sensitive to the seed. The GLM-5.3 activation test
+checks that the 2nd to 98th percentiles of beta fall within 0.1–0.3 for pass 1 and 0.8–0.97 for pass 2.
+Weights are drawn in fp32 and cast to bf16.
 """
 
 import math
 
 import torch
 
-# Loop pass -> beta the bias centres the gate on (user, 2026-11-23: beta1 ~0.1-0.3, beta2 ~0.9).
 GATE_BETA_CENTER = {1: 0.2, 2: 0.9}
 # Logit standard deviation per token on a unit-RMS input: (logit(0.3) - logit(0.1)) / 4, so +-2 sigma around a
 # 0.2 centre spans about 0.11..0.33.

@@ -52,7 +52,6 @@ class TtDampGate(LightweightModule):
         self.tp_axis = tp_axis
         self.tp = mesh_device.shape[tp_axis]
         self.tt_ccl = get_tt_ccl(mesh_device)
-        # The norm runs on the TP-sharded input, as the blocks' norms do (a full-width rms_norm does not fit L1).
         self.norm = TtDistributedRmsNorm(
             mesh_device=mesh_device,
             emb_dim=hidden,
