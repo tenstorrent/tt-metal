@@ -828,6 +828,9 @@ def hold_first_keyframe(condition_rows: torch.Tensor, keyframe_anchors: Sequence
 #: length, whose SDPA configs are built once; the exp ring path (Blackhole) takes no fidelity, as with the built key.
 REQUEST_SDPA_FIDELITY_ENV = "MINIMAX_H3_REQUEST_SDPA_FIDELITY"
 LOWRES_STEPS_ENV = "MINIMAX_H3_LOWRES_STEPS"
+#: `MINIMAX_H3_LOWRES_FREE_PICTURES=1`, read per request: a reference request of free pictures alone runs the first stage
+#: `MINIMAX_H3_LOWRES_STEPS` asks for too. Unset or any other value: it runs one pass at full size.
+LOWRES_FREE_PICTURES_ENV = "MINIMAX_H3_LOWRES_FREE_PICTURES"
 #: `MINIMAX_H3_LOWRES_UPSCALER`: the learned latent upscaler's weights file (the 2D conv file). Read once, at load.
 LOWRES_UPSCALER_ENV = "MINIMAX_H3_LOWRES_UPSCALER"
 # Weights are named by a sha256, never by a file name: of a transformer file's safetensors header (its tensor
@@ -3353,11 +3356,17 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
 
         # A low-res first stage the request's keys ask for runs on a request with a soundtrack, which has no size,
         # whose other references are anchored pictures: the stage sees those shrunk to its own size as a frame job's
-        # are. A request with no soundtrack runs its one pass.
+        # are. A request of free pictures alone runs it where its own key is set too: a free picture has a grid of its
+        # own, so the stage sees it as the full size does. Any other request runs its one pass.
+        voiced = any(reference.kind == "audio" for reference in prepared) and all(
+            reference.kind == "audio" or reference.anchor for reference in prepared
+        )
+        free = os.environ.get(LOWRES_FREE_PICTURES_ENV) == "1" and all(
+            reference.kind == "image" and not reference.anchor for reference in prepared
+        )
         lowres = (
             self._lowres_keyed()
-            and any(reference.kind == "audio" for reference in prepared)
-            and all(reference.kind == "audio" or reference.anchor for reference in prepared)
+            and (voiced or free)
             and self._lowres_stage(scheduler.num_inference_steps, num_latent_frames, latent_height, latent_width)
         )
 
@@ -3451,6 +3460,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             )
         if condition_rows is not None:
             condition_rows = scheduler.scale_noise(condition_rows, MINIMAX_H3_KEYFRAME_NOISE_AUG, condition_noise)
+        if isinstance(lowres, tuple) and not small:
+            lowres_condition_rows = condition_rows
 
         # 6. Layout, from the geometry the encode resolved.
         layout = build_ref2va_packed_sequence(
@@ -3484,7 +3495,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         reference_kinds = [reference.job_kind for reference in prepared]
         lowres_job = None
         if isinstance(lowres, tuple):
-            # The stage's own layout and block list: the soundtrack rows as they are, the pictures at its size.
+            # The stage's own layout and block list: the soundtrack and free pictures as they are, the
+            # anchored pictures at its size.
             lowres_references = [small.get(index, reference) for index, reference in enumerate(prepared)]
             lowres_blocks = split_condition_blocks(lowres_references, lowres_condition_rows, audio_condition_rows)
             lowres_job = (
@@ -4996,7 +5008,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         return reason or (steps, int(lowres_height), int(lowres_width))
 
     def _lowres_keyed(self) -> bool:
-        """Whether a reference request with a voice asks for a first stage at a smaller latent."""
+        """Whether a reference request asks for a first stage at a smaller latent."""
         return LOWRES_STEPS_ENV in os.environ
 
     def _lowres_noise_rows(self, rows: torch.Tensor, *video_shape) -> torch.Tensor:
@@ -5094,9 +5106,9 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         rows, cut from the request's noise on a host thread when the request had them cut (a text request, a frame job
         or a `ref2va` with anchored pictures), else here. A `ref2va`
         request runs it on its `lowres_job`, the stage's layout and the block list of its forwards: its soundtrack
-        rows have no size and ride through as they are. Any other request with condition rows (`ref2va` with a free
-        picture or a video, a frame job that did not ask for the stage itself) is returned as it came, with the log
-        line of a stage that does not run.
+        rows have no size and ride through as they are, as its free pictures do. Any other request with condition rows
+        (`ref2va` with a video or a mix the stage has no form for, a frame job that did not ask for the stage itself)
+        is returned as it came, with the log line of a stage that does not run.
         """
         if isinstance(stage, str):
             self._log(self._no_lowres(num_latent_frames, latent_height, latent_width, stage))

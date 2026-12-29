@@ -41,6 +41,7 @@ from ....pipelines.minimax_h3.packing_ref2va import (
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import (
     EROS_MAX_BETA7_FIX1,
     LOWRES_DEFAULTS,
+    LOWRES_FREE_PICTURES_ENV,
     LOWRES_SCALE_ENV,
     LOWRES_STEPS_ENV,
     LOWRES_UPSCALE_ENV,
@@ -819,6 +820,47 @@ def test_a_reference_request_with_no_split_keys_or_no_voice_runs_its_one_pass(mo
     assert encoded == plain_encoded and draws == plain_draws
     assert layout.sequence_length == plain_layout.sequence_length
     assert torch.equal(video, plain_video) and torch.equal(kwargs["audio"], plain_kwargs["audio"])
+
+
+def _picture_request(monkeypatch, env, references, **job):
+    """A 2-forward reference request of these (size, anchor) pictures, and of a voice for None."""
+    references = [
+        MiniMaxH3Reference(audio=VOICE)
+        if reference is None
+        else MiniMaxH3Reference(image=Image.new("RGB", reference[0], (90, 60, 30)), anchor=reference[1])
+        for reference in references
+    ]
+    return _frame_request(monkeypatch, env, forwards=2, references=references, **job)
+
+
+_FREE = [((1024, 1024), None), ((768, 1344), None)]
+
+
+def test_free_pictures_run_the_first_pass_at_their_own_size_only_where_their_key_is_set(monkeypatch):
+    monkeypatch.setattr(ttnn, "deallocate", lambda tensor: None)  # the prompt is a stand-in
+    asked = _asks(2, 2)
+    one_encoded, ((one_layout, one_video, one_kwargs),), one_draws = _picture_request(monkeypatch, asked, _FREE)
+    assert one_kwargs["forwards"] == 2 and "first_stage" not in one_kwargs
+
+    encoded, stages, draws = _picture_request(monkeypatch, asked | {LOWRES_FREE_PICTURES_ENV: "1"}, _FREE)
+    assert [kwargs["forwards"] for _layout, _video, kwargs in stages] == [2, 0, 2]
+    assert encoded == one_encoded  # no low-size copy of a picture is made
+    given = one_layout.num_condition_video_rows
+    for (layout, video, kwargs), size in zip(stages, (16 * 28, 24 * 42, 24 * 42)):
+        assert layout.num_condition_video_rows == given and video.shape[0] == given + 72 * size
+        assert torch.equal(video[:given], one_video[:given])  # each pass sees the pictures as the one pass does
+        assert kwargs["condition_spec"] == one_kwargs["condition_spec"]
+        assert kwargs["reference_kinds"] == one_kwargs["reference_kinds"]
+    # The first pass starts from the low frequencies of the clip's own noise: nothing is drawn for it.
+    low = MiniMaxH3Pipeline._lowres_noise_rows(None, one_video[given:], 72, 48, 84, CHANNELS, PATCH, 32, 56)
+    assert torch.equal(stages[0][1][given:], low) and draws == one_draws + 2  # the refine pass's picture and sound
+
+
+@pytest.mark.parametrize("extra", [((1344, 768), "first"), None])
+def test_free_pictures_beside_a_start_picture_or_a_voice_keep_one_pass(monkeypatch, extra):
+    env = _asks(2, 2) | {LOWRES_FREE_PICTURES_ENV: "1"}
+    _encoded, ((_layout, _video, kwargs),), _draws = _picture_request(monkeypatch, env, [*_FREE, extra])
+    assert kwargs["forwards"] == 2 and "first_stage" not in kwargs
 
 
 def _warm_up(monkeypatch, task, env, in_stage=None):
