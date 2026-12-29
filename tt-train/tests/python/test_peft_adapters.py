@@ -532,13 +532,6 @@ def test_export_peft_guards_dtypes_overflow_and_atomic_overwrite(tmp_path, monke
 # ── Device: against transformers + peft ──
 
 
-@pytest.fixture(autouse=True)
-def _reset_graph_after_device_test(request):
-    yield
-    if request.node.get_closest_marker("requires_device") is not None:
-        ttml.autograd.AutoContext.get_instance().reset_graph()
-
-
 # Relative L2 tolerance on the BF16 adapter logit delta vs. float32 PEFT merge: passing BF16 runs sit around 1-3%,
 # whereas skipping RopePermute or swapping fused blocks exceeds 50%.
 MAX_DELTA_ERROR = 0.06
@@ -684,7 +677,9 @@ def test_a_b_whose_declared_rows_disagree_with_the_spec_is_refused(tmp_path, exp
     )
 
     q_rows, kv_rows = N_HEADS * MODEL_HEAD_DIM, N_KV_HEADS * MODEL_HEAD_DIM
-    model.blocks[0].attention.qkv_linear.lora_B.checkpoint_layout = {"fused": (2, (kv_rows, q_rows, kv_rows))}
+    model.blocks[0].attention.qkv_linear.lora_B.checkpoint_layout = {
+        "fused": (2, (("k", kv_rows), ("q", q_rows), ("v", kv_rows)))
+    }
 
     with expect_error(ValueError, "disagree"):
         export_peft(lora, spec, tmp_path / "live", base_model_name_or_path="base")

@@ -405,6 +405,19 @@ void SoftmaxDeviceOperation::validate_on_program_cache_miss(
                             a.memory_config().memory_layout(),
                             a.shard_spec());
                     }
+                    if (attributes.is_causal_mask && !attributes.is_scale_causal_mask_hw_dims_softmax &&
+                        !mask.is_sharded()) {
+                        // The reader streams the whole mask, from its first tile row, block_h / mask_Ht times per
+                        // shard, and compute takes block_h tile rows of it.
+                        // In tiles of the input's height, the unit block_h and the factory's mask_Ht are in.
+                        const uint32_t mask_ht = mask.padded_shape()[-2] / a.tensor_spec().tile().get_height();
+                        TT_FATAL(
+                            mask_ht > 0 && program_config.block_h % mask_ht == 0,
+                            "A causal mask of {} tile rows needs block_h to be a multiple of it, so that each shard "
+                            "holds whole masks; got block_h = {}",
+                            mask_ht,
+                            program_config.block_h);
+                    }
                     if (!attributes.is_scale_causal_mask_hw_dims_softmax && !mask.is_sharded() &&
                         mask.padded_shape()[0] > 1 && a.is_sharded()) {
                         // The reader moves to the next batch's mask only between cores, never within a shard.

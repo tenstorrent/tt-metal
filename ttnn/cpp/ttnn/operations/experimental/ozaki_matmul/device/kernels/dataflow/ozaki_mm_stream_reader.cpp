@@ -11,6 +11,7 @@
 #include "api/dataflow/noc.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 #include "ozaki_k_padding.hpp"
 
 namespace {
@@ -48,66 +49,52 @@ FORCE_INLINE uint32_t input_a_page_id(
 }  // namespace
 
 void kernel_main() {
-    const uint32_t weight_addr = get_arg_val<uint32_t>(0);
-    const uint32_t block_start = get_arg_val<uint32_t>(1);
-    const uint32_t num_blocks = get_arg_val<uint32_t>(2);
-    const uint32_t split_idx = get_arg_val<uint32_t>(3);
-#if DUAL_NOC_A
-    const uint32_t input_addr = get_arg_val<uint32_t>(4);
-#endif
+    const uint32_t block_start = get_arg(args::block_start);
+    const uint32_t num_blocks = get_arg(args::num_blocks);
+    const uint32_t split_idx = get_arg(args::split_idx);
 
     // Compile-time layout matching OzakiMatmulStreamingProgramFactory.
-    constexpr uint32_t m_tiles_total = get_compile_time_arg_val(0);
-    constexpr uint32_t k_tiles_total = get_compile_time_arg_val(1);
-    constexpr uint32_t n_tiles_total = get_compile_time_arg_val(2);
-    constexpr uint32_t k_block_max_tiles = get_compile_time_arg_val(4);
-    constexpr uint32_t n_block_max_tiles = get_compile_time_arg_val(5);
-    constexpr uint32_t num_slices_b = get_compile_time_arg_val(6);
-    constexpr uint32_t m_blocks = get_compile_time_arg_val(7);
-    constexpr uint32_t n_blocks = get_compile_time_arg_val(8);
+    constexpr uint32_t m_tiles_total = get_arg(args::m_tiles_total);
+    constexpr uint32_t k_tiles_total = get_arg(args::k_tiles_total);
+    constexpr uint32_t n_tiles_total = get_arg(args::n_tiles_total);
+    constexpr uint32_t k_block_max_tiles = get_arg(args::k_block_max_tiles);
+    constexpr uint32_t n_block_max_tiles = get_arg(args::n_block_max_tiles);
+    constexpr uint32_t num_slices_b = get_arg(args::num_slices_b);
+    constexpr uint32_t m_blocks = get_arg(args::m_blocks);
+    constexpr uint32_t n_blocks = get_arg(args::n_blocks);
 
     // Right-aligned 4D broadcast batch dimensions (innermost 3 needed for index decomposition) and B/A batch strides.
-    constexpr uint32_t out_batch_dim_1 = get_compile_time_arg_val(10);
-    constexpr uint32_t out_batch_dim_2 = get_compile_time_arg_val(11);
-    constexpr uint32_t out_batch_dim_3 = get_compile_time_arg_val(12);
-    constexpr uint32_t b_batch_stride_0 = get_compile_time_arg_val(13);
-    constexpr uint32_t b_batch_stride_1 = get_compile_time_arg_val(14);
-    constexpr uint32_t b_batch_stride_2 = get_compile_time_arg_val(15);
-    constexpr uint32_t b_batch_stride_3 = get_compile_time_arg_val(16);
-    constexpr uint32_t k_splits = get_compile_time_arg_val(17);
+    constexpr uint32_t out_batch_dim_1 = get_arg(args::out_batch_dim_1);
+    constexpr uint32_t out_batch_dim_2 = get_arg(args::out_batch_dim_2);
+    constexpr uint32_t out_batch_dim_3 = get_arg(args::out_batch_dim_3);
+    constexpr uint32_t b_batch_stride_0 = get_arg(args::b_batch_stride_0);
+    constexpr uint32_t b_batch_stride_1 = get_arg(args::b_batch_stride_1);
+    constexpr uint32_t b_batch_stride_2 = get_arg(args::b_batch_stride_2);
+    constexpr uint32_t b_batch_stride_3 = get_arg(args::b_batch_stride_3);
+    constexpr uint32_t k_splits = get_arg(args::k_splits);
 #if DUAL_NOC_A
-    constexpr uint32_t a_batch_stride_0 = get_compile_time_arg_val(18);
-    constexpr uint32_t a_batch_stride_1 = get_compile_time_arg_val(19);
-    constexpr uint32_t a_batch_stride_2 = get_compile_time_arg_val(20);
-    constexpr uint32_t a_batch_stride_3 = get_compile_time_arg_val(21);
+    constexpr uint32_t a_batch_stride_0 = get_arg(args::a_batch_stride_0);
+    constexpr uint32_t a_batch_stride_1 = get_arg(args::a_batch_stride_1);
+    constexpr uint32_t a_batch_stride_2 = get_arg(args::a_batch_stride_2);
+    constexpr uint32_t a_batch_stride_3 = get_arg(args::a_batch_stride_3);
 #else
     (void)m_tiles_total;
 #endif
-    constexpr uint32_t k_tail = get_compile_time_arg_val(22);
+    constexpr uint32_t k_tail = get_arg(args::k_tail);
 #if !INLINE_SLICE_B && !DUAL_NOC_A
     (void)k_tail;
 #endif
 
-    constexpr auto weight_accessor_args = TensorAccessorArgs<23>();
-    const auto weight_accessor = TensorAccessor(weight_accessor_args, weight_addr);
+    const auto weight_accessor = TensorAccessor(tensor::weight);
 #if DUAL_NOC_A
-    constexpr auto input_accessor_args = TensorAccessorArgs<weight_accessor_args.next_compile_time_args_offset()>();
-    const auto input_accessor = TensorAccessor(input_accessor_args, input_addr);
+    const auto input_accessor = TensorAccessor(tensor::input);
 #endif
 
 #if INLINE_SLICE_B
-    constexpr uint32_t cb_weight_raw = 5;
     constexpr uint32_t kRawWeightSlotTiles = k_block_max_tiles * n_block_max_tiles;
-    const uint32_t weight_tile_bytes = get_local_cb_interface(cb_weight_raw).fifo_page_size;
     (void)num_slices_b;
 #else
-    constexpr uint32_t cb_weight_slices = 1;
     constexpr uint32_t kWeightSlotTiles = num_slices_b * k_block_max_tiles * n_block_max_tiles;
-    const uint32_t bf16_tile_bytes = get_local_cb_interface(cb_weight_slices).fifo_page_size;
-#endif
-#if DUAL_NOC_A
-    constexpr uint32_t cb_input_a_alt = 13;
-    const uint32_t input_tile_bytes = get_local_cb_interface(cb_input_a_alt).fifo_page_size;
 #endif
 
     uint32_t k_split_start = 0;
@@ -122,12 +109,15 @@ void kernel_main() {
 
     Noc noc;
 #if INLINE_SLICE_B
-    DataflowBuffer weight_raw_cb(cb_weight_raw);
+    DataflowBuffer weight_raw_cb(dfb::weight_raw);
+    const uint32_t weight_tile_bytes = weight_raw_cb.get_entry_size();
 #else
-    DataflowBuffer weight_slices_cb(cb_weight_slices);
+    DataflowBuffer weight_slices_cb(dfb::weight_slices);
+    const uint32_t bf16_tile_bytes = weight_slices_cb.get_entry_size();
 #endif
 #if DUAL_NOC_A
-    DataflowBuffer input_a_alt_cb(cb_input_a_alt);
+    DataflowBuffer input_a_alt_cb(dfb::input_a_alt);
+    const uint32_t input_tile_bytes = input_a_alt_cb.get_entry_size();
 #endif
 
     const uint32_t blocks_per_batch = m_blocks * n_blocks;
