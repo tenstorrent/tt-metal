@@ -20,7 +20,11 @@ void RoutedExpertCombineDeviceOperation::validate_on_program_cache_miss(
 }
 
 void RoutedExpertCombineDeviceOperation::validate_on_program_cache_hit(
-    const operation_attributes_t& /*operation_attributes*/, const tensor_args_t& /*tensor_args*/) {}
+    const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
+    UnifiedRoutedExpertFfnDeviceOperation::validate_on_program_cache_hit(
+        operation_attributes.experts, tensor_args.experts);
+    CombineDeviceOperation::validate_on_program_cache_hit(operation_attributes.combine, combine_inputs(tensor_args));
+}
 
 RoutedExpertCombineDeviceOperation::spec_return_value_t RoutedExpertCombineDeviceOperation::compute_output_specs(
     const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
