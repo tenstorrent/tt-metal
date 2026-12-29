@@ -27,6 +27,8 @@
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt_stl/fmt.hpp>
 #include "impl/sram_arena/sram_arena_impl.hpp"
+#include "impl/buffers/d2h_socket_internal.hpp"
+#include "impl/buffers/h2d_socket_internal.hpp"
 #include "impl/kernels/kernel.hpp"
 #include "impl/metal2_host_api/socket_bindings.hpp"
 #include "impl/metal2_host_api/sram_arena_support.hpp"
@@ -522,13 +524,18 @@ void ValidateSocketEndpoint(const SocketParamName& param_name, const distributed
         SocketParamString(param_name));
 }
 
-// Checks that `socket`, the H2DSocket or D2HSocket supplied for parameter `param_name`, is not a connector.
+// Checks that `socket`, the H2DSocket or D2HSocket supplied for parameter `param_name`, is not a connector and has its
+// endpoint on a Tensix core.
 template <typename HostDeviceSocket>
 void ValidateSocketEndpoint(const SocketParamName& param_name, const HostDeviceSocket& socket) {
     TT_FATAL(
         socket.get_mesh_device() != nullptr,
         "HostDeviceSocketArgument for '{}' supplies a connector to a socket of another process. Supply the socket that "
         "was created on the Program's MeshDevice.",
+        SocketParamString(param_name));
+    TT_FATAL(
+        experimental::detail::has_tensix_endpoint(socket),
+        "HostDeviceSocketArgument for '{}' supplies a socket whose endpoint is not a Tensix core.",
         SocketParamString(param_name));
 }
 

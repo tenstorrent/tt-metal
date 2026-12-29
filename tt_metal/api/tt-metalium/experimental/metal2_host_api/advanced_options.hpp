@@ -698,7 +698,6 @@ struct AdvancedProgramRunArgs {
     //
     // The supplied socket MUST live on the MeshDevice the Program was built for. Its endpoint core MUST be a
     // Tensix core, and it MUST be the node of the kernel that binds the parameter, on the device of the Program.
-    // CAUTION: The type of the endpoint core is not checked.
     // A connector (H2DSocket::connect or D2HSocket::connect) is not accepted, because it has no MeshDevice.
     //
     // A different socket may be supplied for each Program execution.

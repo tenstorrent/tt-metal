@@ -21,6 +21,7 @@
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 
+#include "impl/buffers/h2d_socket_internal.hpp"
 #include "impl/kernels/kernel.hpp"
 #include "impl/program/program_impl.hpp"
 #include "metal2_host_api/test_helpers/mock_device_fixtures.hpp"
@@ -37,6 +38,7 @@ using distributed::MeshCoordinate;
 using distributed::MeshCoreCoord;
 using distributed::MeshSocket;
 using test_helpers::ProgramRunArgsTestGen1;
+using test_helpers::ProgramSpecTestBlackhole;
 using ::testing::HasSubstr;
 using ::testing::ThrowsMessage;
 
@@ -199,6 +201,38 @@ TEST_F(ProgramRunArgsTestGen1, CPU_MergeProgramRunArgsRejectsTheSameHostDeviceSo
         [&] { MergeProgramRunArgs(run_args, std::vector<ProgramRunArgs>{run_args}); },
         ThrowsMessage<std::runtime_error>(
             HasSubstr("HostDeviceSocketParameter 'socket' is specified in more than one ProgramRunArgs")));
+}
+
+TEST_F(ProgramSpecTestBlackhole, CPU_H2DSocketWithDramEndpointFails) {
+    // set_program_run_args rejects an H2DSocket that ends on a DRAM core, also when the core has the coordinates of the
+    // kernel's node.
+    std::unique_ptr<H2DSocket> socket = detail::create_h2d_socket_for_dram_recv(
+        mesh_device_,
+        OnFirstDeviceForTest({0, 0}),
+        kFifoSize,
+        /*config_l1_local_addr=*/0x10000,
+        /*data_l1_local_addr=*/0x11000,
+        /*dram_l1_noc_offset=*/0);
+    Program program(*mesh_device_, MakeSpecWithSocketKernelForTest(NodeCoord{0, 0}));
+    ProgramRunArgs run_args;
+    run_args.advanced_options.host_device_socket_args = {{HostDeviceSocketParamName{"socket"}, std::cref(*socket)}};
+    EXPECT_THAT(
+        [&] { program.set_program_run_args(run_args); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("supplies a socket whose endpoint is not a Tensix core")));
+}
+
+TEST_F(ProgramSpecTestBlackhole, CPU_D2HSocketWithEthernetEndpointFails) {
+    // set_program_run_args rejects a D2HSocket that starts on an Ethernet core, also when the core has the coordinates
+    // of the kernel's node.
+    const D2HSocket::ExternalConfigBuffer ethernet_config{
+        .address = 0x10000, .sender_core_type = HalProgrammableCoreType::ACTIVE_ETH};
+    D2HSocket socket(mesh_device_, OnFirstDeviceForTest({1, 1}), kFifoSize, ethernet_config);
+    Program program(*mesh_device_, MakeSpecWithSocketKernelForTest(NodeCoord{1, 1}));
+    ProgramRunArgs run_args;
+    run_args.advanced_options.host_device_socket_args = {{HostDeviceSocketParamName{"socket"}, std::cref(socket)}};
+    EXPECT_THAT(
+        [&] { program.set_program_run_args(run_args); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("supplies a socket whose endpoint is not a Tensix core")));
 }
 
 }  // namespace CMAKE_UNIQUE_NAMESPACE
