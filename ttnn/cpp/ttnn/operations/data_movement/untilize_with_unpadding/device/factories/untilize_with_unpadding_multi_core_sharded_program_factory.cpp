@@ -18,6 +18,7 @@
 #include "ttnn/common/constants.hpp"
 #include "ttnn/operation.hpp"
 #include "ttnn/operations/data_movement/common/common.hpp"
+#include "ttnn/operations/data_movement/common/shard_extents.hpp"
 
 using namespace tt::constants;
 using namespace tt::tt_metal;
@@ -38,6 +39,53 @@ const TensorParamName SH_OUTPUT{"sh_output"};
 
 }  // namespace
 
+namespace {
+namespace CMAKE_UNIQUE_NAMESPACE {
+
+// The writer kernel that moves a core's untilized rows into the output tensor.
+enum class ShardedUntilizeWriter {
+    RowsByPageId,
+    RowsInOwnShard,
+    Width16InOwnShard,
+    HeightShardedToInterleaved,
+    ToInterleaved,
+};
+
+// Returns the writer the sharded program factory uses to write `output` from the sharded `input`.
+ShardedUntilizeWriter select_sharded_untilize_writer(const Tensor& input, const Tensor& output) {
+    const TensorMemoryLayout input_layout = input.memory_config().memory_layout();
+    if (output.memory_config().is_sharded()) {
+        // WIDTH_SHARDED <-> BLOCK_SHARDED with a matching column shard width (enforced in validate()).
+        // Unlike the same-shard-type sharded-output writers below (a same-core SRAM-to-SRAM copy into the
+        // output shard through a LocalTensorAccessor), the executing core here may not be the physically-
+        // owning core of the output shard, so a dedicated writer addresses the destination via
+        // TensorAccessor page-id routing instead.
+        if (output.memory_config().memory_layout() != input_layout) {
+            return ShardedUntilizeWriter::RowsByPageId;
+        }
+        // Special handling for tensors of W=16 and H%32==0
+        // In this case skip untilizing on compute and in writer kernel just copy face0 and face2,
+        // and skip face1 and face3. Only writer_unary_unpad_width_16_sharded.cpp knows how to extract
+        // faces 0 and 2 from the tiled output emitted by eltwise_copy.cpp; that writer is only reached
+        // for a sharded output. The interleaved-output writers
+        // (writer_unary_unpad_sharded_to_interleaved.cpp and
+        // writer_unary_stick_layout_interleaved_blocks_metal2.cpp) expect the normal untilized row-major
+        // rows produced by untilize.cpp and cannot consume the tiled data, so the fast path must be gated
+        // on a sharded output in addition to a matching shard type.
+        if (output.padded_shape()[-1] == 16 && output.padded_shape()[-2] % TILE_HEIGHT == 0) {
+            return ShardedUntilizeWriter::Width16InOwnShard;
+        }
+        return ShardedUntilizeWriter::RowsInOwnShard;
+    }
+    if (input_layout == TensorMemoryLayout::HEIGHT_SHARDED) {
+        return ShardedUntilizeWriter::HeightShardedToInterleaved;
+    }
+    return ShardedUntilizeWriter::ToInterleaved;
+}
+
+}  // namespace CMAKE_UNIQUE_NAMESPACE
+}  // namespace
+
 ttnn::device_operation::ProgramArtifacts UntilizeWithUnpaddingMultiCoreShardedProgramFactory::create_program_artifacts(
     const UntilizeWithUnpaddingParams& operation_attributes, const Tensor& input, Tensor& output) {
     const auto& a = input;
@@ -48,23 +96,9 @@ ttnn::device_operation::ProgramArtifacts UntilizeWithUnpaddingMultiCoreShardedPr
 
     bool src_sharded = a.memory_config().is_sharded();
     bool out_sharded = output.memory_config().is_sharded();
-    // WIDTH_SHARDED <-> BLOCK_SHARDED with a matching column shard width (enforced in validate()).
-    // Unlike the same-shard-type out_sharded path below (a same-core SRAM-to-SRAM copy into the
-    // output shard through a LocalTensorAccessor), the executing core here may not be the physically-
-    // owning core of the output shard, so a dedicated writer addresses the destination via
-    // TensorAccessor page-id routing instead.
-    bool cross_shard_type = out_sharded && output.memory_config().memory_layout() != a.memory_config().memory_layout();
-    // Special handling for tensors of W=16 and H%32==0
-    // In this case skip untilizing on compute and in writer kernel just copy face0 and face2,
-    // and skip face1 and face3. Only writer_unary_unpad_width_16_sharded.cpp knows how to extract
-    // faces 0 and 2 from the tiled output emitted by eltwise_copy.cpp; that writer is only reached
-    // inside the `else if (out_sharded)` branch. The interleaved-output writers
-    // (writer_unary_unpad_sharded_to_interleaved.cpp and
-    // writer_unary_stick_layout_interleaved_blocks_metal2.cpp) expect the normal untilized row-major
-    // rows produced by untilize.cpp and cannot consume the tiled data, so the fast path must be gated
-    // on out_sharded in addition to !cross_shard_type.
-    bool unpad_tensor_w_16 = out_sharded && !cross_shard_type && output.padded_shape()[-1] == 16 &&
-                             output.padded_shape()[-2] % TILE_HEIGHT == 0;
+    using CMAKE_UNIQUE_NAMESPACE::ShardedUntilizeWriter;
+    const ShardedUntilizeWriter writer_kind = CMAKE_UNIQUE_NAMESPACE::select_sharded_untilize_writer(a, output);
+    const bool unpad_tensor_w_16 = writer_kind == ShardedUntilizeWriter::Width16InOwnShard;
     tt::DataFormat input_dfb_data_format = get_untilize_with_unpadding_dfb_data_format(a.dtype(), a.device()->arch());
     uint32_t input_single_tile_size = tt::tile_size(input_dfb_data_format);
     tt::DataFormat output_dfb_data_format =
@@ -111,46 +145,19 @@ ttnn::device_operation::ProgramArtifacts UntilizeWithUnpaddingMultiCoreShardedPr
         std::swap(end_core.x, end_core.y);
     }
 
-    // Per-core output column-shard index and starting output row, derived from the INPUT's grid
+    // Per-core output column-shard extent and starting output row, derived from the INPUT's grid
     // geometry independently of the output's (their grids may differ in shape/orientation between
-    // WIDTH_SHARDED's 1xKW grid and BLOCK_SHARDED's KHxKW grid). cross_kw is the column-shard count,
-    // identical on both sides since validate() requires matching column shard width.
-    struct CrossShardCoreInfo {
-        uint32_t col_shard_id = 0;
-        uint32_t row_start_id = 0;
-    };
-    std::vector<CrossShardCoreInfo> cross_shard_core_infos;
-    uint32_t cross_kw = 0;
-    if (cross_shard_type) {
-        auto in_cores = corerange_to_cores(all_cores, std::nullopt, row_major);
-        cross_shard_core_infos.reserve(in_cores.size());
-        if (a.memory_config().memory_layout() == TensorMemoryLayout::WIDTH_SHARDED) {
-            cross_kw = static_cast<uint32_t>(in_cores.size());
-            for (uint32_t i = 0; i < in_cores.size(); ++i) {
-                cross_shard_core_infos.push_back({i, 0});
-            }
-        } else {
-            // BLOCK_SHARDED input. For COL_MAJOR orientation the physical x/y grid axes swap
-            // which one is the logical row-shard (KH) vs column-shard (KW) axis - same convention
-            // as compute_output_specs()'s BLOCK_SHARDED shard-shape derivation above. Once grid_cols
-            // is the KW axis and grid_rows is the KH axis (post-swap), a single division formula
-            // works for both orientations, since corerange_to_cores enumerates row_major as
-            // i = y*grid_cols_raw + x (x fastest) and !row_major as i = x*grid_rows_raw + y (y
-            // fastest) - i.e. i / grid_cols(post-swap) and i % grid_cols(post-swap) recover (kh, kw)
-            // in both cases.
-            CoreRange bbox = all_cores.bounding_box();
-            uint32_t grid_cols = bbox.end_coord.x - bbox.start_coord.x + 1;
-            uint32_t grid_rows = bbox.end_coord.y - bbox.start_coord.y + 1;
-            if (!row_major) {
-                std::swap(grid_cols, grid_rows);
-            }
-            cross_kw = grid_cols;
-            for (uint32_t i = 0; i < in_cores.size(); ++i) {
-                uint32_t kh = i / grid_cols;
-                uint32_t kw = i % grid_cols;
-                cross_shard_core_infos.push_back({kw, kh * shard_spec.shape[0]});
-            }
-        }
+    // WIDTH_SHARDED's 1xKW grid and BLOCK_SHARDED's KHxKW grid). The column-shard count is identical on
+    // both sides since validate() requires matching column shard width.
+    using ttnn::operations::data_movement::common::ShardExtent;
+    std::vector<ShardExtent> input_core_extents;
+    if (writer_kind == ShardedUntilizeWriter::RowsByPageId) {
+        input_core_extents = ttnn::operations::data_movement::common::shard_extents(
+            a.memory_config().memory_layout(),
+            shard_spec.grid,
+            shard_spec.orientation,
+            shard_spec.shape,
+            {num_output_rows, output.padded_shape()[-1]});
     }
 
     uint32_t num_input_tiles = ntiles_per_block * nblocks_per_core;
@@ -197,7 +204,7 @@ ttnn::device_operation::ProgramArtifacts UntilizeWithUnpaddingMultiCoreShardedPr
         .unique_id = SH_WRITER,
         .hw_config = ttnn::create_writer_datamovement_config(),
     };
-    if (cross_shard_type) {
+    if (writer_kind == ShardedUntilizeWriter::RowsByPageId) {
         writer.source =
             "ttnn/cpp/ttnn/operations/data_movement/untilize_with_unpadding/device/kernels/dataflow/"
             "writer_unary_unpad_cross_sharded.cpp";
@@ -219,7 +226,9 @@ ttnn::device_operation::ProgramArtifacts UntilizeWithUnpaddingMultiCoreShardedPr
                 "batch",
                 "col_byte_offset",
                 "row_start_id"}};
-    } else if (out_sharded) {
+    } else if (
+        writer_kind == ShardedUntilizeWriter::RowsInOwnShard ||
+        writer_kind == ShardedUntilizeWriter::Width16InOwnShard) {
         writer.source = unpad_tensor_w_16
                             ? "ttnn/cpp/ttnn/operations/data_movement/untilize_with_unpadding/device/kernels/dataflow/"
                               "writer_unary_unpad_width_16_sharded.cpp"
@@ -252,7 +261,7 @@ ttnn::device_operation::ProgramArtifacts UntilizeWithUnpaddingMultiCoreShardedPr
                     "unpadded_block_row_size_bytes",
                     "batch"}};
         }
-    } else if (a.memory_config().memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED) {
+    } else if (writer_kind == ShardedUntilizeWriter::HeightShardedToInterleaved) {
         // Height-sharded -> interleaved uses a dedicated writer that walks each core's absolute rows
         // and drops both interior (row) and column padding per matrix. It handles any alignment of
         // matrices to core boundaries (whole matrices per core, a single matrix split across cores,
@@ -363,36 +372,29 @@ ttnn::device_operation::ProgramArtifacts UntilizeWithUnpaddingMultiCoreShardedPr
     }
 
     KernelRunArgs writer_run_args{.kernel = SH_WRITER};
-    if (cross_shard_type) {
+    if (writer_kind == ShardedUntilizeWriter::RowsByPageId) {
         // Per-core row/column-shard indices are independent of the executing core's own position
-        // (see cross_shard_core_infos above), so runtime args differ per core rather than
+        // (see input_core_extents above), so runtime args differ per core rather than
         // broadcasting one set to every core like the same-shard-type branch below.
-        uint32_t num_output_rows_cross = output.physical_volume() / output.padded_shape()[-1];
-        for (uint32_t i = 0; i < all_core_coords.size(); ++i) {
-            const auto& core = all_core_coords[i];
-            const auto& info = cross_shard_core_infos[i];
-            uint32_t this_core_rows = 0;
-            if (info.row_start_id < num_output_rows_cross) {
-                this_core_rows = std::min(shard_spec.shape[0], num_output_rows_cross - info.row_start_id);
-            }
-            uint32_t row_size_unpadded =
-                (info.col_shard_id == cross_kw - 1) ? last_block_row_size_unpadded : block_row_size;
+        for (const ShardExtent& extent : input_core_extents) {
             AddRuntimeArgsForNode(
                 writer_run_args.runtime_arg_values,
-                core,
+                extent.core,
                 {// batch==1, cross-type is unbatched-only
                  {"num_padded_tiles_per_batch", ntiles_per_batch},
-                 {"num_unpadded_rows_per_batch", this_core_rows},
+                 {"num_unpadded_rows_per_batch", extent.num_rows},
                  // source buffer stride, always full
                  {"padded_block_row_size_bytes", block_row_size},
                  // trimmed for the last column shard
-                 {"unpadded_block_row_size_bytes", row_size_unpadded},
+                 {"unpadded_block_row_size_bytes", extent.num_cols * output.element_size()},
                  {"batch", 1u},
                  // row->page split done by TensorAccessor
-                 {"col_byte_offset", info.col_shard_id * block_row_size},
-                 {"row_start_id", info.row_start_id}});
+                 {"col_byte_offset", extent.first_col * output.element_size()},
+                 {"row_start_id", extent.first_row}});
         }
-    } else if (out_sharded) {
+    } else if (
+        writer_kind == ShardedUntilizeWriter::RowsInOwnShard ||
+        writer_kind == ShardedUntilizeWriter::Width16InOwnShard) {
         for (const auto& core : all_core_coords) {
             if (unpad_tensor_w_16) {
                 AddRuntimeArgsForNode(
@@ -408,7 +410,7 @@ ttnn::device_operation::ProgramArtifacts UntilizeWithUnpaddingMultiCoreShardedPr
                      {"batch", batch}});
             }
         }
-    } else if (a.memory_config().memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED) {
+    } else if (writer_kind == ShardedUntilizeWriter::HeightShardedToInterleaved) {
         // General height-sharded -> interleaved. Each core owns the absolute padded rows
         // [i * shard_h, (i + 1) * shard_h) of the flattened [global_batch * H_padded, W_padded] row
         // space (enumerated in shard/core order). The kernel maps every row to its (matrix,

@@ -22,7 +22,7 @@ namespace {
 // sense used by the cross-shard-type writer (writer_unary_unpad_cross_sharded.cpp): WIDTH_SHARDED's
 // grid is always 1xKW, and BLOCK_SHARDED's grid axes swap which one is the logical column-shard
 // axis under COL_MAJOR orientation (matches the convention in compute_output_specs() below and the
-// per-core kh/kw derivation in the sharded factory).
+// per-core shard extents in common/shard_extents.cpp).
 uint32_t legacy_2d_shard_column_count(const ShardSpec& shard_spec, TensorMemoryLayout memory_layout) {
     if (memory_layout == TensorMemoryLayout::WIDTH_SHARDED) {
         return shard_spec.grid.num_cores();

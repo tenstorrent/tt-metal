@@ -41,32 +41,34 @@ void kernel_main() {
         quarter_tile_size_in_bytes,
         {.noc_x = (uint32_t)my_x[noc.get_noc_id()], .noc_y = (uint32_t)my_y[noc.get_noc_id()], .addr = 0});
 
+    // Copies faces 0 and 2 of the tile at tile_addr to the next two face slots of the shard.
+    auto copy_faces_0_and_2 = [&](uint32_t tile_addr) {
+        noc.async_read_with_state<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
+            UnicastEndpoint{},
+            out_shard,
+            quarter_tile_size_in_bytes,
+            {.noc_x = (uint32_t)my_x[noc.get_noc_id()], .noc_y = (uint32_t)my_y[noc.get_noc_id()], .addr = tile_addr},
+            {.offset_bytes = write_offset});
+        write_offset += quarter_tile_size_in_bytes;
+
+        noc.async_read_with_state<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
+            UnicastEndpoint{},
+            out_shard,
+            quarter_tile_size_in_bytes,
+            {.noc_x = (uint32_t)my_x[noc.get_noc_id()],
+             .noc_y = (uint32_t)my_y[noc.get_noc_id()],
+             .addr = tile_addr + 2 * quarter_tile_size_in_bytes},
+            {.offset_bytes = write_offset});
+        write_offset += quarter_tile_size_in_bytes;
+    };
+
     for (uint32_t i = 0; i < batches_of_8; i++) {
         dfb_untilize_out.wait_front(8);
         uint32_t src_addr = dfb_untilize_out.get_read_ptr();
 
         for (uint32_t j = 0; j < 8; j++) {
-            noc.async_read_with_state<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
-                UnicastEndpoint{},
-                out_shard,
-                quarter_tile_size_in_bytes,
-                {.noc_x = (uint32_t)my_x[noc.get_noc_id()],
-                 .noc_y = (uint32_t)my_y[noc.get_noc_id()],
-                 .addr = src_addr},
-                {.offset_bytes = write_offset});
-            src_addr += 2 * quarter_tile_size_in_bytes;
-            write_offset += quarter_tile_size_in_bytes;
-
-            noc.async_read_with_state<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
-                UnicastEndpoint{},
-                out_shard,
-                quarter_tile_size_in_bytes,
-                {.noc_x = (uint32_t)my_x[noc.get_noc_id()],
-                 .noc_y = (uint32_t)my_y[noc.get_noc_id()],
-                 .addr = src_addr},
-                {.offset_bytes = write_offset});
-            src_addr += 2 * quarter_tile_size_in_bytes;
-            write_offset += quarter_tile_size_in_bytes;
+            copy_faces_0_and_2(src_addr);
+            src_addr += 4 * quarter_tile_size_in_bytes;
         }
 
         noc.async_read_barrier();
@@ -76,23 +78,8 @@ void kernel_main() {
     dfb_untilize_out.wait_front(remaining_tiles);
     uint32_t src_addr = dfb_untilize_out.get_read_ptr();
     for (uint32_t i = 0; i < remaining_tiles; i++) {
-        noc.async_read_with_state<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
-            UnicastEndpoint{},
-            out_shard,
-            quarter_tile_size_in_bytes,
-            {.noc_x = (uint32_t)my_x[noc.get_noc_id()], .noc_y = (uint32_t)my_y[noc.get_noc_id()], .addr = src_addr},
-            {.offset_bytes = write_offset});
-        src_addr += 2 * quarter_tile_size_in_bytes;
-        write_offset += quarter_tile_size_in_bytes;
-
-        noc.async_read_with_state<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
-            UnicastEndpoint{},
-            out_shard,
-            quarter_tile_size_in_bytes,
-            {.noc_x = (uint32_t)my_x[noc.get_noc_id()], .noc_y = (uint32_t)my_y[noc.get_noc_id()], .addr = src_addr},
-            {.offset_bytes = write_offset});
-        src_addr += 2 * quarter_tile_size_in_bytes;
-        write_offset += quarter_tile_size_in_bytes;
+        copy_faces_0_and_2(src_addr);
+        src_addr += 4 * quarter_tile_size_in_bytes;
     }
     noc.async_read_barrier();
     dfb_untilize_out.pop_front(remaining_tiles);

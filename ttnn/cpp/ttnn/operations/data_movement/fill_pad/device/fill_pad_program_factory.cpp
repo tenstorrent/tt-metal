@@ -11,6 +11,7 @@
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include "ttnn/metal_v2_artifacts.hpp"
+#include "ttnn/operations/data_movement/common/shard_extents.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 #include <algorithm>
@@ -392,23 +393,20 @@ ttnn::device_operation::ProgramArtifacts FillPadL1ShardedProgramFactory::create_
     // ---- Shard geometry ----
     const auto layout = input_tensor.memory_config().memory_layout();
     const tt::tt_metal::ShardSpec& shard_spec = input_tensor.shard_spec().value();
-    const bool rm_orientation = (shard_spec.orientation == tt::tt_metal::ShardOrientation::ROW_MAJOR);
     const tt::tt_metal::ShardSpecBuffer& buf_shard_spec = tens_buffer->shard_spec();
     const auto [pages_per_shard_y, pages_per_shard_x] = buf_shard_spec.shape_in_pages();
     const std::uint32_t W_tiles = pages_per_shard_x;  // shard width in tiles (CT arg for kernels)
 
     // Ordered shard cores — same ordering used by generate_buffer_page_mapping.
-    const std::vector<CoreCoord> all_shard_cores = corerange_to_cores(shard_spec.grid, std::nullopt, rm_orientation);
-    const CoreRange bb = shard_spec.grid.bounding_box();
-    const std::uint32_t num_cols = bb.end_coord.x - bb.start_coord.x + 1;
-    const std::uint32_t num_rows = bb.end_coord.y - bb.start_coord.y + 1;
+    using ttnn::operations::data_movement::common::ShardExtent;
+    const std::vector<ShardExtent> core_extents = ttnn::operations::data_movement::common::shard_extents(
+        layout,
+        shard_spec.grid,
+        shard_spec.orientation,
+        {pages_per_shard_y, pages_per_shard_x},
+        {H_tiles, W_tiles_tensor});
 
     // ---- Per-core properties ----
-    // Each core's (row, col) in the shard grid determines h_start and w_start, which in turn
-    // determine whether it touches the right or bottom edge of the tensor.
-    //   HEIGHT_SHARDED: row=i, col=0  (full-width shards; all touch the right edge)
-    //   WIDTH_SHARDED:  row=0, col=i  (full-height shards; all touch the bottom edge)
-    //   BLOCK_SHARDED:  row/col from 2-D grid layout
     struct ShardCoreInfo {
         CoreCoord coord;
         std::uint32_t shard_H_tiles;
@@ -420,45 +418,28 @@ ttnn::device_operation::ProgramArtifacts FillPadL1ShardedProgramFactory::create_
     };
 
     std::vector<ShardCoreInfo> active;
-    active.reserve(all_shard_cores.size());
+    active.reserve(core_extents.size());
 
-    for (std::uint32_t i = 0; i < static_cast<std::uint32_t>(all_shard_cores.size()); ++i) {
-        std::uint32_t row, col;
-        if (layout == TensorMemoryLayout::HEIGHT_SHARDED) {
-            row = i;
-            col = 0;
-        } else if (layout == TensorMemoryLayout::WIDTH_SHARDED) {
-            row = 0;
-            col = i;
-        } else {  // BLOCK_SHARDED
-            if (rm_orientation) {
-                row = i / num_cols;
-                col = i % num_cols;
-            } else {
-                // COL_MAJOR places shard (row r, column c) on core (start.x + r, start.y + c), and all_shard_cores
-                // walks the grid column by column, so i = r * num_rows + c.
-                row = i / num_rows;
-                col = i % num_rows;
-            }
-        }
-
-        const std::uint32_t h_start = row * pages_per_shard_y;
-        const std::uint32_t w_start = col * pages_per_shard_x;
-
-        if (h_start >= H_tiles || w_start >= W_tiles_tensor) {
+    for (const ShardExtent& rect : core_extents) {
+        if (rect.num_rows == 0) {
             continue;  // core's shard is outside the valid tile range
         }
 
-        const std::uint32_t shard_h = std::min(pages_per_shard_y, H_tiles - h_start);
+        // Each core's (row, col) in the shard grid determines h_start and w_start, which in turn
+        // determine whether it touches the right or bottom edge of the tensor: HEIGHT_SHARDED shards
+        // all touch the right edge, and WIDTH_SHARDED shards all touch the bottom edge.
+        const std::uint32_t h_start = rect.first_row;
+        const std::uint32_t w_start = rect.first_col;
+        const std::uint32_t shard_h = rect.num_rows;
         const std::uint32_t core_has_right_pad =
             (has_right_pad && w_start + pages_per_shard_x >= W_tiles_tensor) ? 1u : 0u;
         const std::uint32_t core_has_bottom_pad = (has_bottom_pad && h_start + pages_per_shard_y >= H_tiles) ? 1u : 0u;
         const std::uint32_t nw = core_has_bottom_pad ? 1u : (core_has_right_pad ? shard_h : 0u);
-        const std::uint32_t local_valid_w = std::min(pages_per_shard_x, W_tiles_tensor - w_start);
+        const std::uint32_t local_valid_w = rect.num_cols;
         const std::uint32_t local_right_col = local_valid_w - 1u;
 
         active.push_back(
-            {all_shard_cores[i], shard_h, core_has_right_pad, core_has_bottom_pad, nw, local_valid_w, local_right_col});
+            {rect.core, shard_h, core_has_right_pad, core_has_bottom_pad, nw, local_valid_w, local_right_col});
     }
 
     TT_FATAL(!active.empty(), "FillPadL1ShardedProgramFactory: no active shard cores");

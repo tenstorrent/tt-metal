@@ -119,8 +119,7 @@ ttnn::device_operation::ProgramArtifacts CloneProgramFactory::create_program_art
     const DFBSpecName DST{"dst"};
     const KernelSpecName READER{"reader"};
     const KernelSpecName WRITER{"writer"};
-    const KernelSpecName COMPUTE_G1{"compute_g1"};
-    const KernelSpecName COMPUTE_G2{"compute_g2"};
+    const KernelSpecName COMPUTE{"compute"};
     const TensorParamName INPUT{"input"};
     const TensorParamName OUTPUT{"output"};
 
@@ -179,9 +178,10 @@ ttnn::device_operation::ProgramArtifacts CloneProgramFactory::create_program_art
     // the TensorAccessor paths carry a per-node start_id, the L1-sharded paths do not).
     Group<std::string> rta_names;
     if (tilized) {
-        rta_names = shards_in_l1 ? Group<std::string>{"num_tiles"} : Group<std::string>{"num_tiles", "start_id"};
+        rta_names = shards_in_l1 ? Group<std::string>{"num_tile_rows", "num_tile_cols", "shard_width_tiles"}
+                                 : Group<std::string>{"num_tiles", "start_id"};
     } else {
-        rta_names = shards_in_l1 ? Group<std::string>{"stick_size", "num_sticks"}
+        rta_names = shards_in_l1 ? Group<std::string>{"stick_size", "stick_stride", "num_sticks"}
                                  : Group<std::string>{"stick_size", "num_sticks", "start_id"};
     }
 
@@ -210,7 +210,7 @@ ttnn::device_operation::ProgramArtifacts CloneProgramFactory::create_program_art
     spec.kernels.push_back(writer);
 
     // ---------------------------------------------------------------------
-    // Compute KernelSpecs for dtype conversion (per core group — preserved multiplicity)
+    // Compute KernelSpec for dtype conversion
     // ---------------------------------------------------------------------
     if (convert_dtype) {
         auto compute_hw = ttnn::to_compute_hardware_config(operation_attributes.compute_kernel_config);
@@ -223,77 +223,79 @@ ttnn::device_operation::ProgramArtifacts CloneProgramFactory::create_program_art
             }
         }
 
-        auto make_compute = [&](const KernelSpecName& unique_id, uint32_t num_tiles) {
-            return KernelSpec{
-                .unique_id = unique_id,
-                .source = "ttnn/cpp/ttnn/operations/data_movement/clone/device/kernels/compute_kernel.cpp",
-                .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
-                .dfb_bindings =
-                    {DFBBinding{
-                         .dfb_spec_name = SRC, .accessor_name = "src", .endpoint_type = DFBEndpointType::CONSUMER},
-                     DFBBinding{
-                         .dfb_spec_name = DST, .accessor_name = "dst", .endpoint_type = DFBEndpointType::PRODUCER}},
-                .compile_time_args = {{"num_tiles", num_tiles}},
-                .hw_config = compute_hw,
-            };
-        };
-
-        if (!core_group_1.ranges().empty()) {
-            spec.kernels.push_back(make_compute(COMPUTE_G1, num_units_per_core_group_1));
-        }
-        if (!core_group_2.ranges().empty()) {
-            spec.kernels.push_back(make_compute(COMPUTE_G2, num_units_per_core_group_2));
-        }
+        spec.kernels.push_back(KernelSpec{
+            .unique_id = COMPUTE,
+            .source = "ttnn/cpp/ttnn/operations/data_movement/clone/device/kernels/compute_kernel.cpp",
+            .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
+            .dfb_bindings =
+                {DFBBinding{.dfb_spec_name = SRC, .accessor_name = "src", .endpoint_type = DFBEndpointType::CONSUMER},
+                 DFBBinding{.dfb_spec_name = DST, .accessor_name = "dst", .endpoint_type = DFBEndpointType::PRODUCER}},
+            .runtime_arg_schema = {.runtime_arg_names = {"num_tiles"}},
+            .hw_config = compute_hw,
+        });
     }
 
     // ---------------------------------------------------------------------
-    // Work units (placement). Reader/writer share each compute group's work unit so a
-    // group node hosts reader + writer + its compute instance together; the two compute
-    // groups cover disjoint nodes. Without conversion, one work unit over all_cores.
+    // Work units (placement). One work unit over all_cores hosts reader + writer, plus the
+    // compute kernel when converting dtype.
     // ---------------------------------------------------------------------
+    WorkUnitSpec main_work_unit{.name = "main", .kernels = {READER, WRITER}, .target_nodes = all_cores};
     if (convert_dtype) {
-        if (!core_group_1.ranges().empty()) {
-            spec.work_units.push_back(
-                WorkUnitSpec{.name = "wu_g1", .kernels = {READER, WRITER, COMPUTE_G1}, .target_nodes = core_group_1});
-        }
-        if (!core_group_2.ranges().empty()) {
-            spec.work_units.push_back(
-                WorkUnitSpec{.name = "wu_g2", .kernels = {READER, WRITER, COMPUTE_G2}, .target_nodes = core_group_2});
-        }
-    } else {
-        spec.work_units.push_back(WorkUnitSpec{.name = "main", .kernels = {READER, WRITER}, .target_nodes = all_cores});
+        main_work_unit.kernels.push_back(COMPUTE);
     }
+    spec.work_units.push_back(std::move(main_work_unit));
 
     // ---------------------------------------------------------------------
     // Runtime args (per node). Legacy node-first loop preserved; AddRuntimeArgsForNode
-    // transposes into the name-first ProgramRunArgs table. Compute kernels carry only a
-    // CTA (num_tiles), so they need no KernelRunArgs entry.
+    // transposes into the name-first ProgramRunArgs table.
     // ---------------------------------------------------------------------
     ProgramRunArgs run_args;
     KernelRunArgs reader_ra{.kernel = READER};
     KernelRunArgs writer_ra{.kernel = WRITER};
+    KernelRunArgs compute_ra{.kernel = COMPUTE};
 
-    uint32_t start_id = 0;
-    uint32_t num_cores_group_1 = core_group_1.num_cores();
-    for (size_t i = 0; i < cores.size(); ++i) {
-        const auto& core = cores[i];
-        uint32_t num_units_per_core = i < num_cores_group_1 ? num_units_per_core_group_1 : num_units_per_core_group_2;
-
-        if (shards_in_l1) {
+    if (shards_in_l1) {
+        const auto [shard_height_tiles, shard_width_tiles] = output.buffer()->shard_spec().shape_in_pages();
+        for (const CoreCoord& core : cores) {
             if (tilized) {
-                AddRuntimeArgsForNode(reader_ra.runtime_arg_values, core, {{"num_tiles", num_units_per_core}});
-                AddRuntimeArgsForNode(writer_ra.runtime_arg_values, core, {{"num_tiles", num_units_per_core}});
+                AddRuntimeArgsForNode(
+                    reader_ra.runtime_arg_values,
+                    core,
+                    {{"num_tile_rows", shard_height_tiles},
+                     {"num_tile_cols", shard_width_tiles},
+                     {"shard_width_tiles", shard_width_tiles}});
+                AddRuntimeArgsForNode(
+                    writer_ra.runtime_arg_values,
+                    core,
+                    {{"num_tile_rows", shard_height_tiles},
+                     {"num_tile_cols", shard_width_tiles},
+                     {"shard_width_tiles", shard_width_tiles}});
             } else {
                 AddRuntimeArgsForNode(
                     reader_ra.runtime_arg_values,
                     core,
-                    {{"stick_size", input_unit_size}, {"num_sticks", num_units_per_core}});
+                    {{"stick_size", input_unit_size},
+                     {"stick_stride", input_unit_size},
+                     {"num_sticks", num_units_per_core_group_1}});
                 AddRuntimeArgsForNode(
                     writer_ra.runtime_arg_values,
                     core,
-                    {{"stick_size", output_unit_size}, {"num_sticks", num_units_per_core}});
+                    {{"stick_size", output_unit_size},
+                     {"stick_stride", output_unit_size},
+                     {"num_sticks", num_units_per_core_group_1}});
             }
-        } else {
+            if (convert_dtype) {
+                AddRuntimeArgsForNode(compute_ra.runtime_arg_values, core, {{"num_tiles", num_units_per_core_group_1}});
+            }
+        }
+    } else {
+        uint32_t start_id = 0;
+        uint32_t num_cores_group_1 = core_group_1.num_cores();
+        for (size_t i = 0; i < cores.size(); ++i) {
+            const auto& core = cores[i];
+            uint32_t num_units_per_core =
+                i < num_cores_group_1 ? num_units_per_core_group_1 : num_units_per_core_group_2;
+
             if (tilized) {
                 AddRuntimeArgsForNode(
                     reader_ra.runtime_arg_values, core, {{"num_tiles", num_units_per_core}, {"start_id", start_id}});
@@ -309,12 +311,18 @@ ttnn::device_operation::ProgramArtifacts CloneProgramFactory::create_program_art
                     core,
                     {{"stick_size", output_unit_size}, {"num_sticks", num_units_per_core}, {"start_id", start_id}});
             }
+            if (convert_dtype) {
+                AddRuntimeArgsForNode(compute_ra.runtime_arg_values, core, {{"num_tiles", num_units_per_core}});
+            }
             start_id += num_units_per_core;
         }
     }
 
     run_args.kernel_run_args.push_back(std::move(reader_ra));
     run_args.kernel_run_args.push_back(std::move(writer_ra));
+    if (convert_dtype) {
+        run_args.kernel_run_args.push_back(std::move(compute_ra));
+    }
 
     run_args.tensor_args.emplace(INPUT, TensorArgument{input.mesh_tensor()});
     run_args.tensor_args.emplace(OUTPUT, TensorArgument{output.mesh_tensor()});
