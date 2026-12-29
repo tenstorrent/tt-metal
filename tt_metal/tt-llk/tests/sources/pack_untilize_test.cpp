@@ -276,7 +276,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
         START_PERF_MEASURE("INIT")
         _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, PACK_MODE>(
-            formats.pack_src, formats.pack_dst, NUM_DATUMS_IN_TILE /* tile_size */, TEST_FACE_R_DIM, TILE_C_DIM, num_faces);
+            formats.pack_src, formats.pack_dst, NUM_DATUMS_IN_TILE /* tile_size */, ckernel::make_tensor_shape_from_legacy(TEST_FACE_R_DIM, num_faces));
         _llk_pack_dest_init_wrapper_<dest_sync, is_fp32_dest_acc_en, PACK_MODE>();
         _llk_pack_untilize_init_wrapper_<BLOCK_CT_DIM, FULL_CT_DIM>(formats.pack_src, formats.pack_dst, TEST_FACE_R_DIM, num_faces);
         PROFILER_SYNC();

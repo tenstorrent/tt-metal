@@ -32,10 +32,11 @@ namespace {
 
 enum class SfpuOpRoute {
     Dest,                // unpack, math and pack own the DFB ends; the SFPU op runs on Dest
+    DestUnpackToDest,    // Dest, with in unpacked straight into Dest
     DestTwoInputs,       // Dest with a second input, in1
     Srcs,                // trisc3 owns both DFB ends; the SFPU op runs on SrcS
     SrcsTwoInputs,       // Srcs with a second input, in1
-    FpuDestAndL1ToSrcs,  // unpack owns in; trisc3 owns in1 and out and reads the FPU result straight from Dest
+    FpuDestAndL1ToSrcs,  // unpack owns in; trisc3 owns in1 and out and reads input 0 straight from Dest
 };
 
 // How the elements of a tile are encoded in L1.
@@ -44,8 +45,8 @@ enum class SfpuOpFormat {
     Float16,       // Float16: 5-bit exponent, 10-bit mantissa
     Float32,       //
     Int8,          // sign-magnitude bytes
-    Int32,         // two's-complement words: the I32 layout once in a 32-bit Dest
-    Int32SignMag,  // sign-magnitude words: the SM32 layout in a 32-bit Dest and in SrcS
+    Int32,         // two's-complement words, as a DFB holds Int32: the I32 layout in a 32-bit Dest and in SrcS
+    Int32SignMag,  // sign-magnitude words: the SM32 layout once in a 32-bit Dest
 };
 
 struct SfpuOpData {
@@ -53,18 +54,25 @@ struct SfpuOpData {
     SfpuOpFormat in1;
     SfpuOpFormat out;
     bool dest_32bit;  // 32-bit Dest; a 32-bit input the unpacker reads is then unpacked straight to Dest
+    bool in_to_fpu = false;  // an FPU op takes the input the unpacker reads: a 32-bit one goes to SrcA/SrcB instead
 
-    static const SfpuOpData Bfloat16;     // bfloat16 tiles in and out, compared with a tolerance
-    static const SfpuOpData Float32;      // Float32 tiles in and out through a 32-bit Dest, compared with a tolerance
-    static const SfpuOpData Int8ToInt32;  // Int8 tiles in, sign-magnitude Int32 in a 32-bit Dest, Int32 tiles out,
-                                          // compared exactly
+    static const SfpuOpData Bfloat16;      // bfloat16 tiles in and out, compared with a tolerance
+    static const SfpuOpData Float32;       // Float32 tiles in and out through a 32-bit Dest, compared with a tolerance
+    static const SfpuOpData Float32ToFpu;  // the same, with in unpacked to SrcA/SrcB for an FPU op
+    static const SfpuOpData Int8ToInt32;   // Int8 tiles in, sign-magnitude Int32 in a 32-bit Dest, Int32 tiles out,
+                                           // compared exactly
+    static const SfpuOpData Int32;         // two's-complement Int32 tiles in and out (on Dest: unpacked straight into
+                                           // Dest), compared exactly
 };
 inline constexpr SfpuOpData SfpuOpData::Bfloat16{
     SfpuOpFormat::Bfloat16, SfpuOpFormat::Bfloat16, SfpuOpFormat::Bfloat16, false};
 inline constexpr SfpuOpData SfpuOpData::Float32{
     SfpuOpFormat::Float32, SfpuOpFormat::Float32, SfpuOpFormat::Float32, true};
+inline constexpr SfpuOpData SfpuOpData::Float32ToFpu{
+    SfpuOpFormat::Float32, SfpuOpFormat::Float32, SfpuOpFormat::Float32, true, true};
 inline constexpr SfpuOpData SfpuOpData::Int8ToInt32{
     SfpuOpFormat::Int8, SfpuOpFormat::Int8, SfpuOpFormat::Int32SignMag, true};
+inline constexpr SfpuOpData SfpuOpData::Int32{SfpuOpFormat::Int32, SfpuOpFormat::Int32, SfpuOpFormat::Int32, true};
 
 // The values of one input: uniform in [lo, hi].
 struct SfpuOpInput {
@@ -81,9 +89,10 @@ struct SfpuOpDfbCase {
     double (*expected)(double in, double in1);  // in1 is 0 on the routes without a second input
     uint32_t ring_entries;                      // capacity of every DFB
     uint32_t total_entries;                     // tiles sent through
+    uint32_t num_threads = 1;                   // engines that run the compute kernel: 1, 2 or 4
     // Text defines of the compute kernel: the op tag and its values.
     std::vector<std::pair<std::string, std::string>> defines;
-    // Unset: bfloat16 in [0, 1) and Int8 in [-127, 127], as the tests with a fixed kernel use.
+    // Unset: the range of the tile format that the tests with a fixed kernel use (see make_input).
     std::optional<SfpuOpInput> in = std::nullopt;
     std::optional<SfpuOpInput> in1 = std::nullopt;
     double (*in1_of_in)(double in) = nullptr;  // set: in1 is this function of in (an op that takes a derived tile)
@@ -277,14 +286,35 @@ bool float_result_matches(const SfpuOpDfbCase& test_case, double out, double exp
 
 double exp_of_in(double in, double /*in1*/) { return std::exp(static_cast<float>(in)); }
 double exp_of_2in(double in, double /*in1*/) { return std::exp(2.0f * static_cast<float>(in)); }
+double square_of_in(double in, double /*in1*/) { return in * in; }
 double in_plus_in1(double in, double in1) { return in + in1; }
 double two_in_plus_in1(double in, double in1) { return 2.0 * in + in1; }
+double exp_of_in_plus_in1(double in, double in1) { return std::exp(static_cast<float>(in)) + in1; }
 double exp_of_in_minus_in1(double in, double in1) { return std::exp(static_cast<float>(in)) - in1; }
+
+// Float tolerance of a test with a fixed kernel. A Float32 result keeps all of its bits, so one truncated to bfloat16
+// precision fails the Float32 bound. On the route with an input from Dest the Float32 bound is absolute: an input
+// that comes through the FPU is held in SrcA/SrcB as TF32, 10 mantissa bits, so 2 * in is off by up to 2^-10.
+struct SfpuOpTolerance {
+    float rtol;
+    float atol;
+};
+constexpr SfpuOpTolerance fixed_kernel_tolerance(SfpuOpRoute route, const SfpuOpData& data) {
+    if (data.out != SfpuOpFormat::Float32) {
+        return {0.05f, 0.05f};
+    }
+    return route == SfpuOpRoute::FpuDestAndL1ToSrcs ? SfpuOpTolerance{0.0f, 1e-3f} : SfpuOpTolerance{1e-5f, 1e-6f};
+}
 
 void run_sfpu_op_dfb_case(distributed::MeshDevice& mesh_device, const SfpuOpDfbCase& test_case) {
     constexpr uint32_t elements_per_tile = 32 * 32;
     const SfpuOpData& data = test_case.data;
     const uint32_t total_entries = test_case.total_entries;
+    // One DM producer engine per compute engine; 1, 1 or 2 DM consumer engines for 1, 2 or 4. A node has 6 DM cores
+    // for kernels, so a route with two producers runs on at most 2 engines.
+    const uint32_t num_threads = test_case.num_threads;
+    const uint32_t consumer_threads = num_threads == 4 ? 2 : 1;
+    ASSERT_EQ(total_entries % num_threads, 0u);
     const bool has_in1 = test_case.route == SfpuOpRoute::DestTwoInputs ||
                          test_case.route == SfpuOpRoute::SrcsTwoInputs ||
                          test_case.route == SfpuOpRoute::FpuDestAndL1ToSrcs;
@@ -322,15 +352,36 @@ void run_sfpu_op_dfb_case(distributed::MeshDevice& mesh_device, const SfpuOpDfbC
     constexpr auto CONSUME = DFBEndpointType::CONSUMER;
     constexpr auto PRODUCE = DFBEndpointType::PRODUCER;
 
-    auto producer = make_dm_dfb_producer(PRODUCER, DFB_IN, IN_TENSOR, total_entries, /*implicit_sync=*/false);
-    auto producer1 = make_dm_dfb_producer(PRODUCER1, DFB_IN1, IN1_TENSOR, total_entries, /*implicit_sync=*/false);
+    auto producer = make_dm_dfb_producer(
+        PRODUCER,
+        DFB_IN,
+        IN_TENSOR,
+        total_entries / num_threads,
+        /*implicit_sync=*/false,
+        DFBAccessPattern::STRIDED,
+        static_cast<uint8_t>(num_threads));
+    auto producer1 = make_dm_dfb_producer(
+        PRODUCER1,
+        DFB_IN1,
+        IN1_TENSOR,
+        total_entries / num_threads,
+        /*implicit_sync=*/false,
+        DFBAccessPattern::STRIDED,
+        static_cast<uint8_t>(num_threads));
     auto consumer = make_dm_dfb_consumer(
-        CONSUMER, DFB_OUT, OUT_TENSOR, total_entries, /*blocked_consumer=*/false, /*implicit_sync=*/false);
+        CONSUMER,
+        DFB_OUT,
+        OUT_TENSOR,
+        total_entries / consumer_threads,
+        /*blocked_consumer=*/false,
+        /*implicit_sync=*/false,
+        DFBAccessPattern::STRIDED,
+        static_cast<uint8_t>(consumer_threads));
     disable_implicit_sync_for(producer, DFB_IN);
     disable_implicit_sync_for(producer1, DFB_IN1);
     disable_implicit_sync_for(consumer, DFB_OUT);
 
-    auto compute = make_compute_kernel(COMPUTE, test_case.kernel);
+    auto compute = make_compute_kernel(COMPUTE, test_case.kernel, static_cast<uint8_t>(num_threads));
     for (const auto& [name, value] : test_case.defines) {
         compute.compiler_options.defines.insert({name, value});
     }
@@ -349,16 +400,22 @@ void run_sfpu_op_dfb_case(distributed::MeshDevice& mesh_device, const SfpuOpDfbC
             use_sfpu_pipeline_for(compute, dfb, endpoint);
         }
     };
-    // An input the unpacker reads: a 32-bit one goes straight to a 32-bit Dest, which keeps all its bits.
+    // An input the unpacker reads. It goes straight to Dest on the DestUnpackToDest route, and when it is 32-bit and
+    // Dest is 32-bit, which keeps all its bits. A 32-bit input an FPU op takes is stated to go to SrcA/SrcB; the rest
+    // have the default mode.
     auto bind_unpacked = [&](const DFBSpecName& dfb, const char* accessor, SfpuOpFormat format) {
         bind(dfb, accessor, CONSUME, /*on_trisc3=*/false);
-        if (data.dest_32bit && element_bits(format) == 32) {
+        const bool is_32bit = element_bits(format) == 32;
+        if (test_case.route == SfpuOpRoute::DestUnpackToDest || (data.dest_32bit && is_32bit && !data.in_to_fpu)) {
             compute_config.unpack_modes.insert({dfb, UnpackMode::UnpackToDest});
+        } else if (is_32bit && data.in_to_fpu) {
+            compute_config.unpack_modes.insert({dfb, UnpackMode::UnpackToSrc});
         }
     };
     std::vector<DataflowBufferSpec> dataflow_buffers = {make_spec(DFB_IN, data.in), make_spec(DFB_OUT, data.out)};
     switch (test_case.route) {
         case SfpuOpRoute::Dest:
+        case SfpuOpRoute::DestUnpackToDest:
         case SfpuOpRoute::DestTwoInputs:
             bind_unpacked(DFB_IN, "in", data.in);
             bind(DFB_OUT, "out", PRODUCE, /*on_trisc3=*/false);
@@ -381,10 +438,10 @@ void run_sfpu_op_dfb_case(distributed::MeshDevice& mesh_device, const SfpuOpDfbC
         }
         dataflow_buffers.push_back(make_spec(DFB_IN1, data.in1));
     }
-    // Every kernel here reads a subset of these.
+    // Every kernel here reads a subset of these. The counts are per engine.
     compute.compile_time_args = {
-        {"num_entries", total_entries},
-        {"per_core_block_cnt", total_entries},
+        {"num_entries", total_entries / num_threads},
+        {"per_core_block_cnt", total_entries / num_threads},
         {"per_core_block_size", 1u},
     };
 
@@ -421,9 +478,20 @@ void run_sfpu_op_dfb_case(distributed::MeshDevice& mesh_device, const SfpuOpDfbC
     }
     program.set_program_run_args(params);
 
-    // Without a stated range: bfloat16 inputs in [0, 1), so every expected value stays well inside bfloat16 range,
-    // and Int8 inputs in [-127, 127], both signs, so the sign-magnitude encoding is exercised.
+    // Without a stated range: bfloat16 inputs in [0, 1), so every expected value stays well inside bfloat16 range.
+    // Int8 inputs in [-127, 127], both signs, so the sign-magnitude encoding is exercised. Float32 inputs in [-1, 1):
+    // both signs and a full 24-bit mantissa, so a recycled input or output slot shows up as a different float. Int32
+    // inputs in [-2^20, 2^20], both signs; a float holds these and their sums exactly.
     const size_t num_elements = static_cast<size_t>(elements_per_tile) * total_entries;
+    const auto default_range = [](SfpuOpFormat format) {
+        switch (format) {
+            case SfpuOpFormat::Float32: return SfpuOpInput{-1.0, 1.0};
+            case SfpuOpFormat::Int32: return SfpuOpInput{-1048576.0, 1048576.0};
+            case SfpuOpFormat::Int8:
+            case SfpuOpFormat::Int32SignMag: return SfpuOpInput{-127.0, 127.0};
+            default: return SfpuOpInput{};
+        }
+    };
     const auto make_input = [&](const std::optional<SfpuOpInput>& input, SfpuOpFormat format, int seed) {
         const uint32_t input_bytes = entry_size(format) * total_entries;
         if (!input && format == SfpuOpFormat::Bfloat16 && !test_case.inf_nan) {
@@ -432,7 +500,7 @@ void run_sfpu_op_dfb_case(distributed::MeshDevice& mesh_device, const SfpuOpDfbC
         if (!input && format == SfpuOpFormat::Int8) {
             return tt::test_utils::create_random_vector_of_int8(input_bytes, seed);
         }
-        const SfpuOpInput range = input.value_or(is_integer(format) ? SfpuOpInput{-127.0, 127.0} : SfpuOpInput{});
+        const SfpuOpInput range = input.value_or(default_range(format));
         return pack_elements(make_input_values(range, format, num_elements, test_case.inf_nan, seed), format);
     };
     const auto input = make_input(test_case.in, data.in, 0x5F9E);
@@ -457,8 +525,8 @@ void run_sfpu_op_dfb_case(distributed::MeshDevice& mesh_device, const SfpuOpDfbC
     slow_dispatch::ReadFromBuffer(out_tensor.mesh_buffer(), output);
     ASSERT_EQ(output.size() * (32 / element_bits(data.out)), num_elements);
 
-    // An integer result is compared as the element the packer writes (Int32 from a sign-magnitude Dest or from SrcS
-    // is a sign-magnitude word), a float result with the tolerance of the case.
+    // An integer result is compared as the element the packer writes (Int32 from a sign-magnitude Dest is a
+    // sign-magnitude word), a float result with the tolerance of the case.
     size_t mismatches = 0;
     for (size_t i = 0; i < num_elements; i++) {
         const double in_value = in_values[i];
@@ -482,32 +550,44 @@ void run_sfpu_op_dfb_case(distributed::MeshDevice& mesh_device, const SfpuOpDfbC
 
 }  // namespace
 
-#define SFPU_OP_DFB_TEST_DATA(name, kernel_file, op_route, op_data, expected_fn, ring, total) \
-    TEST_F(UnitMeshFixture, name) {                                                           \
-        if (this->device().arch() != ARCH::QUASAR) {                                          \
-            GTEST_SKIP() << "SfpuOp is Quasar-only";                                          \
-        }                                                                                     \
-        run_sfpu_op_dfb_case(                                                                 \
-            this->device(),                                                                   \
-            SfpuOpDfbCase{                                                                    \
-                .kernel = "tests/tt_metal/tt_metal/test_kernels/compute/" kernel_file,        \
-                .route = SfpuOpRoute::op_route,                                               \
-                .data = SfpuOpData::op_data,                                                  \
-                .expected = (expected_fn),                                                    \
-                .ring_entries = (ring),                                                       \
-                .total_entries = (total)});                                                   \
+#define SFPU_OP_DFB_TEST_THREADS(name, kernel_file, op_route, op_data, expected_fn, ring, total, threads) \
+    TEST_F(UnitMeshFixture, name) {                                                                       \
+        if (this->device().arch() != ARCH::QUASAR) {                                                      \
+            GTEST_SKIP() << "SfpuOp is Quasar-only";                                                      \
+        }                                                                                                 \
+        run_sfpu_op_dfb_case(                                                                             \
+            this->device(),                                                                               \
+            SfpuOpDfbCase{                                                                                \
+                .kernel = "tests/tt_metal/tt_metal/test_kernels/compute/" kernel_file,                    \
+                .route = SfpuOpRoute::op_route,                                                           \
+                .data = SfpuOpData::op_data,                                                              \
+                .expected = (expected_fn),                                                                \
+                .ring_entries = (ring),                                                                   \
+                .total_entries = (total),                                                                 \
+                .num_threads = (threads),                                                                 \
+                .rtol = fixed_kernel_tolerance(SfpuOpRoute::op_route, SfpuOpData::op_data).rtol,          \
+                .atol = fixed_kernel_tolerance(SfpuOpRoute::op_route, SfpuOpData::op_data).atol});        \
     }
+#define SFPU_OP_DFB_TEST_DATA(name, kernel_file, op_route, op_data, expected_fn, ring, total) \
+    SFPU_OP_DFB_TEST_THREADS(name, kernel_file, op_route, op_data, expected_fn, ring, total, 1)
 #define SFPU_OP_DFB_TEST(name, kernel_file, op_route, expected_fn, ring, total) \
     SFPU_OP_DFB_TEST_DATA(name, kernel_file, op_route, Bfloat16, expected_fn, ring, total)
 
-// SFPU op alone on Dest: copy a tile to Dest, exp in place, pack.
+// SFPU op alone on Dest: copy a tile to Dest, exp in place, pack. PACK lends Dest to trisc3 for the exp.
 SFPU_OP_DFB_TEST(SfpuOpDestExp, "sfpu_exp_dest_quasar.cpp", Dest, exp_of_in, 8, 8)
+// The same with the tile unpacked straight into Dest.
+SFPU_OP_DFB_TEST(SfpuOpDestExpUnpackToDest, "sfpu_exp_dest_quasar.cpp", DestUnpackToDest, exp_of_in, 8, 8)
+// The same with square, and MATH as the lender.
+SFPU_OP_DFB_TEST(SfpuOpDestSquare, "sfpu_square_dest_quasar.cpp", Dest, square_of_in, 8, 8)
 // Two-input SFPU op on Dest: copy in and in1 to two Dest tiles, add them into a third, pack.
 SFPU_OP_DFB_TEST(SfpuOpDestAdd, "sfpu_add_dest_quasar.cpp", DestTwoInputs, in_plus_in1, 8, 8)
 // The same on integers: two Int8 tiles copied through the FPU into a 32-bit Dest (sign-magnitude Int32), added with
 // Dest<sfpi::DataLayout::SM32>, packed as Int32.
 SFPU_OP_DFB_TEST_DATA(
     SfpuOpDestAddInt32, "sfpu_add_int32_dest_quasar.cpp", DestTwoInputs, Int8ToInt32, in_plus_in1, 8, 8)
+// And on two's-complement Int32 tiles unpacked straight into Dest, added with Dest<sfpi::DataLayout::I32>.
+SFPU_OP_DFB_TEST_DATA(
+    SfpuOpDestAddInt32UnpackToDest, "sfpu_add_int32_unpack_to_dest_quasar.cpp", DestTwoInputs, Int32, in_plus_in1, 8, 8)
 // FPU op, then SFPU op on Dest: the FPU adds the tile to itself, exp in place, pack.
 SFPU_OP_DFB_TEST(SfpuOpDestExpAfterFpuAdd, "fpu_add_sfpu_exp_dest_quasar.cpp", Dest, exp_of_2in, 8, 8)
 // SFPU op on SrcS: trisc3 pops dfb_in and pushes dfb_out around unpacker 2 -> exp -> packer 1.
@@ -515,8 +595,16 @@ SFPU_OP_DFB_TEST(SfpuOpSrcsExp, "sfpu_exp_srcs_dfb_quasar.cpp", Srcs, exp_of_in,
 // The same with rings smaller than the run: a credit posted before unpacker 2 or packer 1 is done shows up as
 // wrong data.
 SFPU_OP_DFB_TEST(SfpuOpSrcsExpRingPressure, "sfpu_exp_srcs_dfb_quasar.cpp", Srcs, exp_of_in, 2, 16)
+// The same on float32 tiles, a 32-bit SrcS.
+SFPU_OP_DFB_TEST_DATA(SfpuOpSrcsExpFloat32, "sfpu_exp_srcs_dfb_quasar.cpp", Srcs, Float32, exp_of_in, 8, 8)
+// The same with square.
+SFPU_OP_DFB_TEST(SfpuOpSrcsSquare, "sfpu_square_srcs_dfb_quasar.cpp", Srcs, square_of_in, 8, 8)
 // Two inputs from L1 on SrcS: trisc3 unpacks dfb_in and dfb_in1 and adds them.
 SFPU_OP_DFB_TEST(SfpuOpSrcsAdd, "sfpu_add_srcs_dfb_quasar.cpp", SrcsTwoInputs, in_plus_in1, 8, 8)
+// The same on float32 tiles.
+SFPU_OP_DFB_TEST_DATA(SfpuOpSrcsAddFloat32, "sfpu_add_srcs_dfb_quasar.cpp", SrcsTwoInputs, Float32, in_plus_in1, 8, 8)
+// The same on Int32 tiles: the SrcS add takes the L1 words in two's complement, as a DFB holds them.
+SFPU_OP_DFB_TEST_DATA(SfpuOpSrcsAddInt32, "sfpu_add_srcs_dfb_quasar.cpp", SrcsTwoInputs, Int32, in_plus_in1, 8, 8)
 // The same two-input add on Float32 tiles (the 32-bit SrcS layout) with rings of two entries and 16 tiles, so both
 // input slots and the output slot are recycled many times: a slot freed or posted early shows up as a wrong sum.
 SFPU_OP_DFB_TEST_DATA(
@@ -524,6 +612,18 @@ SFPU_OP_DFB_TEST_DATA(
 // Two-input SrcS op: input 0 is the FPU result, read straight from Dest; input 1 is a tile trisc3 unpacks from L1.
 SFPU_OP_DFB_TEST(
     SfpuOpSrcsAddDestAndL1Inputs, "fpu_add_sfpu_add_srcs_quasar.cpp", FpuDestAndL1ToSrcs, two_in_plus_in1, 8, 8)
+// The same on float32 tiles, a 32-bit Dest and a 32-bit SrcS. The FPU takes in from SrcA/SrcB.
+SFPU_OP_DFB_TEST_DATA(
+    SfpuOpSrcsAddDestAndL1InputsFloat32,
+    "fpu_add_sfpu_add_srcs_quasar.cpp",
+    FpuDestAndL1ToSrcs,
+    Float32ToFpu,
+    two_in_plus_in1,
+    8,
+    8)
+// SFPU op on Dest tile 1, then the two-input SrcS op with that tile as input 0, in one Dest loan.
+SFPU_OP_DFB_TEST(
+    SfpuOpDestExpThenSrcsAdd, "sfpu_exp_dest_sfpu_add_srcs_quasar.cpp", FpuDestAndL1ToSrcs, exp_of_in_plus_in1, 8, 8)
 // SFPU op on Dest, then a two-input SrcS op on its result: exp in place on the Dest tile, which is then input 0 of a
 // sub whose input 1 trisc3 unpacks from L1. Sub is not commutative, so swapped inputs show up as wrong data.
 SFPU_OP_DFB_TEST(
@@ -550,9 +650,26 @@ SFPU_OP_DFB_TEST(
     exp_of_in_minus_in1,
     2,
     8)
+// Two and four engines, each with its share of the tiles. The route with two inputs runs on two engines only.
+SFPU_OP_DFB_TEST_THREADS(
+    SfpuOpDestSquare2Engines, "sfpu_square_dest_quasar.cpp", Dest, Bfloat16, square_of_in, 4, 16, 2)
+SFPU_OP_DFB_TEST_THREADS(
+    SfpuOpDestSquare4Engines, "sfpu_square_dest_quasar.cpp", Dest, Bfloat16, square_of_in, 8, 16, 4)
+SFPU_OP_DFB_TEST_THREADS(SfpuOpSrcsExp2Engines, "sfpu_exp_srcs_dfb_quasar.cpp", Srcs, Bfloat16, exp_of_in, 4, 16, 2)
+SFPU_OP_DFB_TEST_THREADS(SfpuOpSrcsExp4Engines, "sfpu_exp_srcs_dfb_quasar.cpp", Srcs, Bfloat16, exp_of_in, 8, 16, 4)
+SFPU_OP_DFB_TEST_THREADS(
+    SfpuOpSrcsAddDestAndL1Inputs2Engines,
+    "fpu_add_sfpu_add_srcs_quasar.cpp",
+    FpuDestAndL1ToSrcs,
+    Bfloat16,
+    two_in_plus_in1,
+    4,
+    16,
+    2)
 
 #undef SFPU_OP_DFB_TEST
 #undef SFPU_OP_DFB_TEST_DATA
+#undef SFPU_OP_DFB_TEST_THREADS
 
 // ---------------------------------------------------------------------------------------------------------------
 // Every op tag of ckernel_sfpu_ops.h through SfpuOp: one parametrized test over a table of op tags, expanded to the
@@ -767,8 +884,8 @@ SfpuOpTagCase make_tag_case(
     }
     const bool on_srcs = place == SfpuOpPlace::Srcs;
 
-    // The L1 formats that give the layout. Sign-magnitude Int32 in Dest is what the FPU copy of an Int8 tile leaves,
-    // and what SrcS holds for Int32 tiles; two's-complement Int32 reaches Dest by unpacking Int32 tiles straight to it.
+    // The L1 formats that give the layout. Sign-magnitude Int32 in Dest is what the FPU copy of an Int8 tile leaves;
+    // two's-complement Int32 tiles reach Dest (unpacked straight to it) and SrcS as L1 holds them.
     switch (layout) {
         case SfpuOpLayout::F16b: run.data = SfpuOpData::Bfloat16; break;
         case SfpuOpLayout::F16a:
@@ -779,11 +896,13 @@ SfpuOpTagCase make_tag_case(
             break;
         case SfpuOpLayout::SM32:
             run.data =
-                (on_srcs || spec.is_wide)
-                    ? SfpuOpData{SfpuOpFormat::Int32SignMag, SfpuOpFormat::Int32SignMag, SfpuOpFormat::Int32SignMag, !on_srcs}
+                spec.is_wide
+                    ? SfpuOpData{SfpuOpFormat::Int32SignMag, SfpuOpFormat::Int32SignMag, SfpuOpFormat::Int32SignMag, true}
                     : SfpuOpData::Int8ToInt32;
             break;
-        case SfpuOpLayout::I32: run.data = {SfpuOpFormat::Int32, SfpuOpFormat::Int32, SfpuOpFormat::Int32, true}; break;
+        case SfpuOpLayout::I32:
+            run.data = {SfpuOpFormat::Int32, SfpuOpFormat::Int32, SfpuOpFormat::Int32, !on_srcs};
+            break;
     }
     if (spec.data) {
         run.data = *spec.data;
@@ -1353,14 +1472,15 @@ std::vector<SfpuOpTagCase> sfpu_op_tag_cases() {
             add("b", spec, Place::Srcs, Layout::F16b);
         }
     }
+    // Int32 tiles reach SrcS as L1 holds them: two's complement. A tag with no I32 math has no SrcS form on them.
     for (const auto& spec : int_specs) {
-        if (!spec.is_variant && !spec.is_dest_only) {
-            add("b", spec, Place::Srcs, Layout::SM32);
+        if (!spec.is_variant && !spec.is_dest_only && !spec.is_sm32_only) {
+            add("b", spec, Place::Srcs, Layout::I32);
         }
     }
-    add("b", int32_to_fp32, Place::Srcs, Layout::SM32);
-    add("b", typecast_spec("SM32", Format::Float32, Format::Int32SignMag, false), Place::Srcs, Layout::F32);
-    add("b", quant_spec("SM32", Format::Int32SignMag), Place::Srcs, Layout::F32);
+    add("b", typecast_spec("F32", Format::Int32, Format::Float32, false), Place::Srcs, Layout::I32);
+    add("b", typecast_spec("I32", Format::Float32, Format::Int32, false), Place::Srcs, Layout::F32);
+    add("b", quant, Place::Srcs, Layout::F32);
 
     for (const auto& spec : float_specs) {
         if (!spec.is_variant && !spec.is_dest_only && spec.inputs == 2) {
@@ -1391,7 +1511,6 @@ std::vector<SfpuOpTagCase> sfpu_op_tag_cases() {
     add("d4", typecast_spec("F16b", Format::Float32, Format::Bfloat16, true), Place::Dest, Layout::F32);
     add("d4", typecast_spec("F16b", Format::Int32, Format::Bfloat16, true), Place::Dest, Layout::I32);
     add("d4", typecast_spec("F16b", Format::Int32SignMag, Format::Bfloat16, true), Place::Dest, Layout::SM32);
-    add("d4", typecast_spec("F32", Format::Int32SignMag, Format::Float32, false), Place::Srcs, Layout::SM32);
     add("d4", quant_spec("SM32", Format::Int32SignMag), Place::Dest, Layout::F32);
     add("d4", requant_spec(Format::Int32), Place::Dest, Layout::I32);
     add("d4", dequant_spec(Format::Int32), Place::Dest, Layout::I32);

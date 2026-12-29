@@ -100,9 +100,10 @@ the deployment's options.
 
 ### Stored value
 
-Each model owns its stored-value module, `format.py`, written by `encode` and read by prefill. Both models use the
-same layout: a 16-byte header (`uint8` media-kind index, 15 pad bytes), then N rows of `hidden` bf16 values. Prefill
-gets N from the ref (`end_pos - start_pos`) and checks the value against it.
+Each model owns its stored-value module, `format.py`, written by `encode` and read by prefill. MiniMax-M3 and Kimi
+use the same layout: a 16-byte header (`uint8` media-kind index, 15 pad bytes), then N rows of `hidden` bf16 values.
+GLM-5.4's header also holds the image's token rows and columns for M-RoPE (`uint32` each, in bytes 8-15; zeros for
+none). Prefill gets N from the ref (`end_pos - start_pos`) and checks the value against it.
 
 ```python
 # models/demos/minimax_m3/multimodal/format.py, models/experimental/kimi_k3_moonvit_v2/service/format.py

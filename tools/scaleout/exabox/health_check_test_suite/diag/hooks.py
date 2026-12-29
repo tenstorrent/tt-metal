@@ -16,7 +16,7 @@ HOOK_TIMEOUT_S = 1800
 
 # Every --hook event, called as SCRIPT <event> <step> <status> <outdir>, and what its exit code means.
 HOOK_EVENTS = {
-    "stage-start": "before each stage: reset, tests, busbar, end, eth (step: the stage); rc ignored",
+    "stage-start": "before each stage: reset, tests, didt, busbar, end, eth (step: the stage); rc ignored",
     "stage-end": "after each stage (status: its worst check); rc ignored",
     "before": "before each bus-bar step's quiet; rc 1 skips the step",
     "load": "runs a bus-bar step whose load is the hook's (hook:<name>; status: seconds; "

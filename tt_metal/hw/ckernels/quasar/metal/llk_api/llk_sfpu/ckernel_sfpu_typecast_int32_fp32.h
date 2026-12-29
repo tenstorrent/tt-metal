@@ -12,7 +12,7 @@
 namespace ckernel {
 namespace sfpu {
 
-/** @brief Int32 -> Float32 typecast math policy for a sign-magnitude Int32, shared by Dest and SrcS. */
+/** @brief Int32 -> Float32 typecast math policy for a sign-magnitude Int32. */
 struct TypecastInt32ToFp32Math {
     using value_type = sfpi::vInt;
     sfpi_inline static sfpi::vFloat apply(sfpi::vInt in) {
@@ -20,7 +20,7 @@ struct TypecastInt32ToFp32Math {
     }
 };
 
-/** @brief Math of op::TypecastInt32ToFp32 on Dest and SrcS: a sign-magnitude Int32 (SM32) in, F32 out. */
+/** @brief Math of op::TypecastInt32ToFp32: a sign-magnitude Int32 (SM32) in, F32 out. Dest only, as SrcS holds I32. */
 template <sfpi::DataLayout LAYOUT>
 struct math_for<op::TypecastInt32ToFp32, LAYOUT> {
     using type = std::conditional_t<LAYOUT == sfpi::DataLayout::SM32, TypecastInt32ToFp32Math, NoMath>;
