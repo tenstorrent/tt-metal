@@ -476,6 +476,9 @@ class MultirankPccHarnessTests(unittest.TestCase):
                     producer = self.one_record(records, "producer")["env"]
                     suffix = "_packed" if packed else ""
                     self.assertTrue(runner["PREFILL_MANIFEST"].endswith(f"/mistral_5_flash_4x4{suffix}.json"))
+                    self.assertEqual(runner["PREFILL_TTNN_CACHE"], f"{self.root}/cache")
+                    self.assertEqual(producer["PREFILL_TRACE_DIR"], f"{self.root}/golden")
+                    self.assertEqual(runner["PREFILL_TRACE_DIR"], producer["PREFILL_TRACE_DIR"])
                     self.assertEqual(producer["PREFILL_PRODUCER_MANIFEST"], runner["PREFILL_MANIFEST"])
                     self.assertEqual((runner["PREFILL_MAX_SEQ_LEN"], runner["PREFILL_NUM_USERS"]), ("1064960", "64"))
                     self.assertEqual(producer["PREFILL_PRODUCER_CHUNKS"], "408" if perf else "3")
