@@ -37,7 +37,6 @@ struct CombineState {
     ttnn::Tensor out, bar, hcache;
     std::optional<ttnn::Tensor> lut;
     std::optional<tt::tt_metal::TensorSpec> arena_spec;
-    std::optional<ttnn::Tensor> y;  // the flat expert's y (never written with the L1 hand-off)
     uint32_t rows_cap = 0;
 };
 
@@ -210,8 +209,6 @@ CombineState make_state(
     s.out = res.persistent_tensor(
         "routed_experts_combine/out", rm_spec(ttnn::Shape({1, 1, S, W}), DataType::BFLOAT16, DRAM_MEMORY_CONFIG));
     s.rows_cap = rows_cap;
-    s.y = res.persistent_tensor(
-        "routed_experts_combine/y", rm_spec(ttnn::Shape({rows_cap, W}), DataType::BFLOAT16, DRAM_MEMORY_CONFIG));
     if (s.plan->per_chip_accumulator_table) {
         const auto& lut16 = s.plan->accumulator_table;
         std::vector<uint32_t> words((lut16.size() + 1) / 2, 0);
@@ -335,7 +332,9 @@ ttnn::Tensor routed_experts_combine(
                 .down_weights = down_weights,
                 .done_words = st.flat.done_words,
                 .arena = arena ? *arena : *own,
-                .output = *st.y,
+                // The fused writer hands each row directly to the combine in L1. Its unused
+                // DRAM accessor needs a row of the right width, not a worst-case expert output.
+                .output = st.out,
                 .token_index = token_index}});
     if (own) {
         own->deallocate(true);
