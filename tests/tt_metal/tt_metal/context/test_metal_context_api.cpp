@@ -104,9 +104,21 @@ TEST(DispatchCoreConfigTest, BoardDefaultNeverPairsEthWithColAxis) {
     EXPECT_EQ(
         resolve_for_board(tt::ARCH::BLACKHOLE, ClusterType::N300),
         DispatchCoreConfig(DispatchCoreType::WORKER, DispatchCoreAxis::COL));
+}
+
+TEST(DispatchCoreConfigTest, BoardDefaultIsWorkerWhenFabricTensixEnabled) {
+    // Fabric tensix extensions (MUX/UDM) require WORKER dispatch core descriptors with fabric_mux_cores.
+    for (const auto cluster_type : {ClusterType::N300, ClusterType::T3K, ClusterType::N300_2x2}) {
+        for (const auto tensix_cfg : {tt_fabric::FabricTensixConfig::MUX, tt_fabric::FabricTensixConfig::UDM}) {
+            EXPECT_EQ(
+                resolve_for_board(tt::ARCH::WORMHOLE_B0, cluster_type, tensix_cfg),
+                DispatchCoreConfig(DispatchCoreType::WORKER, DispatchCoreAxis::ROW))
+                << "cluster type " << static_cast<int>(cluster_type);
+        }
+    }
     EXPECT_EQ(
         resolve_for_board(tt::ARCH::BLACKHOLE, ClusterType::N300, tt_fabric::FabricTensixConfig::MUX),
-        DispatchCoreConfig(DispatchCoreType::ETH, DispatchCoreAxis::ROW));
+        DispatchCoreConfig(DispatchCoreType::WORKER, DispatchCoreAxis::ROW));
 }
 
 TEST(DispatchCoreConfigTest, BoardResolutionKeepsRequestedFields) {
