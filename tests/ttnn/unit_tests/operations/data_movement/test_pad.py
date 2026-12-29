@@ -26,6 +26,7 @@ from tests.ttnn.unit_tests.operations.data_movement.data_movement_test_utils imp
     block_shards,
     contiguous_1d_shards,
     full_range_input,
+    int_values,
 )
 import ttnn
 
@@ -935,6 +936,46 @@ def test_pad_tile_single_core(device, in_dtype, shape, padshape, pad_value, mem_
             assert_allclose(output_torch, output_tt, rtol=0.05, atol=0.025)
         else:
             assert torch.equal(output_tt, output_torch)
+
+
+# An INT32 or UINT32 pad value is truncated toward zero and saturated, and NaN gives 0. A plain float-to-integer
+# cast is undefined for these values, so the padding depended on the host.
+@pytest.mark.parametrize(
+    "dtype, value, expected",
+    [(ttnn.int32, -1.0, -1), (ttnn.uint32, -1.0, 0), (ttnn.uint32, 5.0e9, 2**32 - 1)],
+    ids=["int32_minus_1", "uint32_minus_1", "uint32_5e9"],
+)
+def test_pad_tile_single_core_int_pad_value(device, dtype, value, expected):
+    torch_input = torch.arange(32 * 32, dtype=torch.int32).reshape(1, 1, 32, 32)
+    tt_input = ttnn.from_torch(torch_input, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
+
+    output = ttnn.to_torch(ttnn.pad(tt_input, [(0, 0), (0, 0), (0, 32), (0, 0)], value, use_multicore=False))
+
+    assert int_values(output[..., :32, :], dtype) == list(range(32 * 32))
+    assert int_values(output[..., 32:, :], dtype) == [expected]
+
+
+@pytest.mark.parametrize(
+    "dtype, value, expected",
+    [(ttnn.int32, -1.0, -1), (ttnn.uint32, -1.0, 0), (ttnn.uint32, 5.0e9, 2**32 - 1)],
+    ids=["int32_minus_1", "uint32_minus_1", "uint32_5e9"],
+)
+def test_pad_rm_sharded_width_only_int_pad_value(device, dtype, value, expected):
+    torch_input = torch.arange(64 * 16, dtype=torch.int32).reshape(1, 1, 64, 16)
+    cores = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0))})
+    memory_config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(cores, (32, 16), ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    tt_input = ttnn.from_torch(
+        torch_input, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=memory_config
+    )
+
+    output = ttnn.to_torch(ttnn.pad(tt_input, padding=((0, 0), (0, 0), (0, 0), (0, 16)), value=value))
+
+    assert int_values(output[..., :16], dtype) == list(range(64 * 16))
+    assert int_values(output[..., 16:], dtype) == [expected]
 
 
 @pytest.mark.parametrize("in_dtype", [ttnn.bfloat16])

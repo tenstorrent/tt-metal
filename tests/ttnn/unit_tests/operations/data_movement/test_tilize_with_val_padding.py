@@ -20,6 +20,7 @@ from tests.ttnn.unit_tests.operations.data_movement.data_movement_test_utils imp
     assert_exact,
     convertible_input,
     full_range_input,
+    int_values,
 )
 from tests.ttnn.python_api_testing.sweep_tests.ttnn_pytorch_ops import (
     tilize_with_val_padding as pytorch_tilize_with_val_padding,
@@ -678,6 +679,24 @@ def test_tilize_with_val_padding_scalar(device, dtype, scalar_val, pad_value):
     expected_torch_tensor = pytorch_tilize_with_val_padding(ref_input, output_padded_shape, pad_value)
     expected_torch_tensor = expected_torch_tensor.to(output_torch_tensor.dtype)
     assert_equal(expected_torch_tensor, output_torch_tensor)
+
+
+# An INT32 or UINT32 pad value is truncated toward zero and saturated, and NaN gives 0. A plain float-to-integer
+# cast is undefined for these values, so the padding depended on the host.
+@pytest.mark.parametrize(
+    "dtype, value, expected",
+    [(ttnn.uint32, -1.0, 0), (ttnn.int32, float("nan"), 0), (ttnn.int32, 3.0e9, 2**31 - 1)],
+    ids=["uint32_minus_1", "int32_nan", "int32_3e9"],
+)
+def test_tilize_with_val_padding_int_pad_value(device, dtype, value, expected):
+    torch_input = torch.arange(30 * 16, dtype=torch.int32).reshape(1, 1, 30, 16)
+    tt_input = ttnn.from_torch(torch_input, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+
+    output = ttnn.tilize_with_val_padding(tt_input, [1, 1, 32, 32], value).cpu().to_torch_with_padded_shape()
+
+    assert int_values(output[..., :30, :16], dtype) == list(range(30 * 16))
+    assert int_values(output[..., 30:, :], dtype) == [expected]
+    assert int_values(output[..., 16:], dtype) == [expected]
 
 
 # Only the multicore reader is covered: the single-core reader is a broken legacy path whose
