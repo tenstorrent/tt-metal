@@ -37,7 +37,7 @@ wrong or could not build on Quasar raise "not supported" now:
 |---|---|
 | fmod, isclose and xlogy (bf16 and fp32); remainder beside a tensor b | the kernel does not build on Quasar |
 | hypot and bias_gelu in fp32 | wrong results |
-| logaddexp, logaddexp2 and bias_gelu with bf16 inputs and an fp32 output | wrong results |
+| logaddexp, logaddexp2 and bias_gelu with bf16 inputs and an fp32 output | wrong results (logaddexp and logaddexp2 as the chain log(exp(a) + exp(b)); the SFPU kernel that replaced it is not validated here) |
 
 On Quasar the composites nextafter and floor_div raise in these cases. They call the compares, which run native,
 and their results are wrong:
@@ -64,7 +64,8 @@ ROW, COL or SCALAR b, which the Metal 2.0 factory refuses.
 `TTNN_QSR_NATIVE=0` still runs them on the Metal 2.0 factory, with the results above. The census also marks 13 cases
 of admitted classes WRONG (bf16 bias_gelu, logaddexp and logaddexp2, fp32 logaddexp and logaddexp2, pow with a dropped
 fp32 dtype): it compares with exact math, and the native factory gives the same max ULP, error count and PCC as the
-Metal 2.0 factory.
+Metal 2.0 factory. The logaddexp and logaddexp2 cases ran the chain log(exp(a) + exp(b)); both factories now run the
+fused SFPU kernel.
 
 ## Three ways a config can be a "gap" (read this first)
 
@@ -174,7 +175,7 @@ direct "what Quasar LLK can do that the op didn't exercise" list.
 **Fusable activations** — the op tests `tanh`/`square`/`sigmoid`/`gelu` fusion
 (`test_no_bcast_activation_supported`, post + lhs, bf16), all **sim-certified `✓`** on Quasar (`gelu`:
 interleaved/height × post/lhs). `bias_gelu` (`ADD` + post `GELU`) works too.
-- Run only inside op chains: `exp`, `sqrt`, `nez` and `reciprocal`, in logaddexp, hypot, the logical ops and fast
+- Run only inside op chains: `exp2`, `sqrt`, `nez` and `reciprocal`, in ldexp, hypot, the logical ops and fast
   divide; no test fuses them as a user activation. `rsqrt` and `eqz`/`gtz`/`ltz`/`gez`/`lez` are not exercised.
 
 **Binary ops** (bf16, gate-admitted, matrix `✓`) — op tests cover add/sub/mul/div everywhere, plus
@@ -199,20 +200,13 @@ an output outside the rule (a's format, bfloat16 from an MX input, or MX from a 
 (group-2 / nD stride path). (Uneven height/block shards ARE covered by the resnet canary.)
 
 **Open issues: the native gate admits these, but the results are wrong** (ttsim v1.18.0, 2026-12-15):
-- **logaddexp and logaddexp2 overflow to +inf.** The Quasar copy of `OpConfig` builds log(exp(a) + exp(b)), with
-  exp2 and log2 for logaddexp2. Production runs a fused SFPU kernel, max(a, b) + log1p(exp(-|a - b|)). So native
-  returns +inf where exp overflows: an input above about 88.7, or 128 for logaddexp2. a = 100 in logaddexp and
-  a = 200 in logaddexp2 give +inf in all 1,024 elements, in bf16 and fp32. From the code, the chain also returns
-  -inf where both exps underflow (not run). Quasar has the fused kernel (`logaddexp.h`, `ckernel_sfpu_logaddexp.h`):
-  copy production's routing and admit bf16 SFPU logaddexp in the gate. The native op-chain test does not see the
-  overflow, because its operands are in [-2, 2]. Issue to be filed.
 - **An fp32 op with an erf, i1, digamma, elu, celu or selu activation gets bf16-level accuracy.** Production's
   `add_activation_defines` adds `INP_FLOAT32` for an fp32 operand, and the Quasar copy does not. The Quasar
   ckernels select the fp32 algorithm only under `INP_FLOAT32`, so native runs the bf16 algorithm on fp32 data. An
-  fp32 op with an ERF activation has a maximum error of 3.2e-3. Issue to be filed.
+  fp32 op with an ERF activation has a maximum error of 3.2e-3. tt-metal#69716, item 2.
 - **HARDSWISH, LGAMMA and LOGSIGMOID as fused activations are dropped silently.** `get_op_init_and_func` returns
   no tile call for them, because each has a kernel of its own, and the native gate does not filter activations by
-  type. So the output equals the result without the activation. LOGIT raises an error. Issue to be filed.
+  type. So the output equals the result without the activation. LOGIT raises an error. tt-metal#69716, item 3.
 
 ## 6. Subtile broadcast (`unary_bcast`) — validated on Quasar
 

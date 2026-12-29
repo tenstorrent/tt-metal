@@ -28,6 +28,8 @@ struct OpConfig {
         RSUB,
         GCD,
         LCM,
+        LOGADDEXP,
+        LOGADDEXP2,
         LEFT_SHIFT,
         RIGHT_SHIFT,
         LOGICAL_RIGHT_SHIFT,
