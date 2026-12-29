@@ -710,7 +710,7 @@ class TtBasicTransformerBlock:
         x = ttnn.reshape(x, (b, t, self.num_heads, self.head_dim))
         return ttnn.transpose(x, 1, 2)  # [B, heads, T, head_dim]
 
-    def _sdpa(self, q, k, v, attn_mask=None):
+    def _sdpa(self, q, k, v, attn_mask=None, *, output_concat_heads=False):
         """Fused attention. bf16-only op: cast in (and the result back) only if the activations are not bf16.
 
         `attn_mask`: `None` (non-streaming: all keys valid) or the full `[B, 1, T, T]` bf16 DRAM bias the
@@ -732,6 +732,7 @@ class TtBasicTransformerBlock:
             scale=self.scale,
             program_config=self.sdpa_program_config,
             compute_kernel_config=self.cc,
+            output_concat_heads=output_concat_heads,
         )
         return out if dt == ttnn.bfloat16 else ttnn.typecast(out, dt)
 
@@ -752,8 +753,9 @@ class TtBasicTransformerBlock:
             q = self._heads(ttnn.linear(h, self.wq, compute_kernel_config=self.cc), b, t)
             k = self._heads(ttnn.linear(h, self.wk, compute_kernel_config=self.cc), b, t)
             v = self._heads(ttnn.linear(h, self.wv, compute_kernel_config=self.cc), b, t)
+        concat_heads = self.fused_sdpa and q.dtype == ttnn.bfloat16 and self.head_dim % ttnn.TILE_SIZE == 0
         if self.fused_sdpa:
-            out = self._sdpa(q, k, v, attn_mask=attn_bias if streaming else None)  # [B, heads, T, head_dim]
+            out = self._sdpa(q, k, v, attn_mask=attn_bias if streaming else None, output_concat_heads=concat_heads)
         else:
             k_t = k if self.fused_qkv else ttnn.transpose(k, -2, -1)
             scores = ttnn.matmul(q, k_t, compute_kernel_config=self.cc)
@@ -761,7 +763,8 @@ class TtBasicTransformerBlock:
             scores = ttnn.add(scores, attn_bias)
             attn = ttnn.softmax(scores, dim=-1)
             out = ttnn.matmul(attn, v, compute_kernel_config=self.cc)  # [B, heads, T, head_dim]
-        out = ttnn.transpose(out, 1, 2)
+        if not concat_heads:
+            out = ttnn.transpose(out, 1, 2)
         out = ttnn.reshape(out, (b, t, self.num_heads * self.head_dim))
         out = ttnn.linear(out, self.wo, bias=self.bo, compute_kernel_config=self.cc)
         x = ttnn.add(x, out)
