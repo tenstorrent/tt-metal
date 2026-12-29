@@ -55,6 +55,8 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Callable, Literal, Mapping, Optional
 
+import ml_dtypes
+import numpy as np
 from pydantic import ConfigDict, Field, field_validator, model_validator
 
 from ttml.common.utils import NON_SEQ_ITERABLES
@@ -97,22 +99,27 @@ def _strict_equal(a: Any, b: Any) -> bool:
 
 
 def _check_finite_values(value: Any, path: str) -> None:
-    if isinstance(value, float) and not math.isfinite(value):
+    if isinstance(value, (float, np.floating, ml_dtypes.bfloat16)) and not math.isfinite(float(value)):
         raise ValueError(f"{path} must not contain non-finite float {value!r}")
     if isinstance(value, Mapping):
         for k, v in value.items():
             _check_finite_values(v, f"{path}.{k}")
-    elif isinstance(value, (list, tuple)):
+    elif isinstance(value, (list, tuple, set, frozenset)):
         for idx, item in enumerate(value):
             _check_finite_values(item, f"{path}[{idx}]")
 
 
 def _freeze(value: Any) -> Any:
-    """Recursively wrap mappings in ``MappingProxyType`` and sequences in tuples so registered objects stay immutable."""
+    """Recursively wrap mappings in ``MappingProxyType``, sequences in tuples, and sets in frozensets so registered
+    objects stay immutable."""
     if isinstance(value, Mapping):
         return MappingProxyType({k: _freeze(v) for k, v in value.items()})
     if isinstance(value, (list, tuple)):
         return tuple(_freeze(v) for v in value)
+    if isinstance(value, (set, frozenset)):
+        return frozenset(_freeze(v) for v in value)
+    if isinstance(value, bytearray):
+        return bytes(value)
     return copy.deepcopy(value)
 
 
@@ -186,7 +193,7 @@ class TrainableModel:
         if not isinstance(raw, Mapping):
             raise ValueError(f"{source}: a trainable model needs a mapping (id, optional hf_config)")
         if "model" in raw:
-            if extra := sorted(set(raw) - {"model"}):
+            if extra := sorted(set(raw) - {"model"}, key=str):
                 raise ValueError(f"{source}: a trainable model file sets 'model' only; unexpected {extra}")
             body = raw["model"]
         else:
@@ -450,7 +457,7 @@ class Preset:
         except ValueError as error:
             raise ValueError(f"{source}: preset.model: {error}") from None
 
-        extra_blocks = sorted(set(raw) - {"preset", *PRESET_BLOCKS})
+        extra_blocks = sorted(set(raw) - {"preset", *PRESET_BLOCKS}, key=str)
         if extra_blocks:
             raise ValueError(f"{source}: a preset sets {list(PRESET_BLOCKS)} only; {extra_blocks} are the job's")
 
@@ -707,7 +714,7 @@ def _validate_model_component(model: Any, device: Any, source: str) -> dict[str,
 
     if not isinstance(model, Mapping) or not model:
         raise ValueError(f"{source}: components.model must be a non-empty mapping")
-    if extra := sorted(set(model) - set(_MODEL_KEYS)):
+    if extra := sorted(set(model) - set(_MODEL_KEYS), key=str):
         raise ValueError(
             f"{source}: of components.model, a preset sets {list(_MODEL_KEYS)} only; {extra} are the job's"
         )
@@ -763,7 +770,7 @@ def _validate_optimizer_component(opt: Any, source: str) -> dict[str, Any]:
 
     if not isinstance(opt, Mapping) or not opt:
         raise ValueError(f"{source}: components.optimizer must be a non-empty mapping")
-    if extra := sorted(set(opt) - set(_OPTIMIZER_KEYS)):
+    if extra := sorted(set(opt) - set(_OPTIMIZER_KEYS), key=str):
         raise ValueError(
             f"{source}: of components.optimizer, a preset sets {list(_OPTIMIZER_KEYS)} only; {extra} are the job's"
         )
@@ -806,7 +813,7 @@ def _validate_loss_component(loss: Any, source: str) -> dict[str, Any]:
     """Validate ``components.loss``: built-in or external ``type`` and optional ``options``."""
     if not isinstance(loss, Mapping):
         raise ValueError(f"{source}: components.loss must be a mapping")
-    if extra := sorted(set(loss) - set(_LOSS_KEYS)):
+    if extra := sorted(set(loss) - set(_LOSS_KEYS), key=str):
         raise ValueError(f"{source}: of components.loss, a preset sets {list(_LOSS_KEYS)} only; {extra} are the job's")
     loss_type = loss.get("type")
     if not isinstance(loss_type, str) or not loss_type.strip():
@@ -825,7 +832,7 @@ def _validate_loss_component(loss: Any, source: str) -> dict[str, Any]:
 
 def _validate_sft_components(components: Mapping[str, Any], device: Any, source: str) -> dict[str, Any]:
     """Validate ``components`` for the built-in ``sft`` preset strategy: ``model``, ``optimizer``, and ``loss``."""
-    if extra := sorted(set(components) - set(_SFT_COMPONENTS)):
+    if extra := sorted(set(components) - set(_SFT_COMPONENTS), key=str):
         raise ValueError(
             f"{source}: of components, an sft preset sets {list(_SFT_COMPONENTS)} only; {extra} are unsupported"
         )
@@ -999,15 +1006,20 @@ def _check_model_limits(preset: Preset, config: Mapping[str, Any], *, strategy_k
     training = config.get("training_config") or {}
     strat_block = training.get(strategy_key) or {}
     raw_lora = strat_block.get("lora")
-    if not isinstance(raw_lora, Mapping):
+    if raw_lora is None:
         return
+    if not isinstance(raw_lora, Mapping):
+        raise ValueError(f"training_config.{strategy_key}.lora must be a mapping, got {raw_lora!r}")
     if lora_limits.max_rank is not None:
         rank = raw_lora.get("r")
-        if isinstance(rank, int) and not isinstance(rank, bool) and rank > lora_limits.max_rank:
-            raise ValueError(
-                f"training_config.{strategy_key}.lora.r {rank} is past {name}'s limits.model.lora.max_rank "
-                f"({lora_limits.max_rank})"
-            )
+        if rank is not None:
+            if isinstance(rank, bool) or not isinstance(rank, int) or rank <= 0:
+                raise ValueError(f"training_config.{strategy_key}.lora.r must be a positive integer, got {rank!r}")
+            if rank > lora_limits.max_rank:
+                raise ValueError(
+                    f"training_config.{strategy_key}.lora.r {rank} is past {name}'s limits.model.lora.max_rank "
+                    f"({lora_limits.max_rank})"
+                )
     if lora_limits.target_modules is not None:
         allowed = set(lora_limits.target_modules)
         targets = raw_lora.get("target_modules")
@@ -1017,6 +1029,8 @@ def _check_model_limits(preset: Preset, config: Mapping[str, Any], *, strategy_k
                     f"training_config.{strategy_key}.lora.target_modules must be a sequence of projection names, "
                     f"got {targets!r}"
                 )
+            if not targets:
+                raise ValueError(f"training_config.{strategy_key}.lora.target_modules must not be empty")
             bad_items = [t for t in targets if not isinstance(t, str) or not t.strip()]
             if bad_items:
                 raise ValueError(
@@ -1035,10 +1049,12 @@ def apply_preset(preset: Preset | str, job: Mapping[str, Any]) -> dict:
     """The config of *job* laid over *preset* (a ``Preset`` or a registered name), checked with no device: the job
     may not set what the preset sets, and its model, method and bounds must stay within the preset's limits."""
     from .config import read_transformer
+    from .plugins import load_plugins
     from .strategies import strategy_config_keys
 
     if not isinstance(job, Mapping):
         raise ValueError(f"the job config must be a mapping, got {job!r}")
+    load_plugins()
     if isinstance(preset, str):
         preset = get_preset(preset)
     elif not isinstance(preset, Preset):
@@ -1073,7 +1089,9 @@ def apply_preset(preset: Preset | str, job: Mapping[str, Any]) -> dict:
             config["device_config"] = _thaw(device_cfg)
     elif isinstance(raw_device, Mapping):
         if raw_device:
-            raise ValueError(f"the preset {preset.name!r} sets device_config; the job may not set {sorted(raw_device)}")
+            raise ValueError(
+                f"the preset {preset.name!r} sets device_config; the job may not set {sorted(raw_device, key=str)}"
+            )
         if device_cfg:
             config["device_config"] = _thaw(device_cfg)
     else:

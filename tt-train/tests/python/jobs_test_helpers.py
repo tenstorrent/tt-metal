@@ -162,11 +162,12 @@ def assert_weight_deltas_match(
     return worst
 
 
-def snapshot_registries() -> list[tuple[dict, dict]]:
+def snapshot_registries() -> list[tuple[Any, Any]]:
     model = importlib.import_module("ttml.jobs.model")
     data = importlib.import_module("ttml.jobs.data")
     sft = importlib.import_module("ttml.jobs.strategies.sft")
     strategy = importlib.import_module("ttml.jobs.strategies")
+    presets_mod = importlib.import_module("ttml.jobs.presets")
     return [
         (model._MODEL_PROVIDERS._factories, dict(model._MODEL_PROVIDERS._factories)),
         (data._DATASET_PROVIDERS._factories, dict(data._DATASET_PROVIDERS._factories)),
@@ -174,13 +175,26 @@ def snapshot_registries() -> list[tuple[dict, dict]]:
         (strategy._STRATEGIES, dict(strategy._STRATEGIES)),
         (strategy._BY_CONFIG_KEY, dict(strategy._BY_CONFIG_KEY)),
         (ttml.optimizers._py_optimizer_registry, dict(ttml.optimizers._py_optimizer_registry)),
+        (presets_mod._MODELS, dict(presets_mod._MODELS)),
+        (presets_mod._PRESETS, dict(presets_mod._PRESETS)),
+        (
+            presets_mod,
+            {
+                "_builtin_models_loaded": presets_mod._builtin_models_loaded,
+                "_builtins_loaded": presets_mod._builtins_loaded,
+            },
+        ),
     ]
 
 
-def restore_registries(saved: list[tuple[dict, dict]]) -> None:
+def restore_registries(saved: list[tuple[Any, Any]]) -> None:
     for registry, before in saved:
-        registry.clear()
-        registry.update(before)
+        if isinstance(registry, dict):
+            registry.clear()
+            registry.update(before)
+        else:
+            for attr, val in before.items():
+                setattr(registry, attr, val)
 
 
 def write_minimal_dcp_state(state_dir, user_header: dict) -> None:

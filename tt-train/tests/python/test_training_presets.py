@@ -96,7 +96,10 @@ def test_the_built_in_presets_are_valid_configs_at_their_limits(expect_error):
         f"llama-3.1-8b-instruct/sft-{name}-1k" for name in ("p150-lora", "p300-lora", "p300x2-lora", "p300x2-full")
     }
     assert llama_8b <= names
-    for preset in presets():
+    from ttml.jobs.presets import builtin_presets_dir
+
+    builtin_root = str(builtin_presets_dir())
+    for preset in (p for p in presets() if p.source.startswith(builtin_root)):
         length = preset.limits.max_sequence_length
         mesh = plan_mesh(read_device({"training_config": {}, "device_config": dict(preset.device_config)}))
         optimizer = {k: v for k, v in {"type": "AdamW", "lr": 1e-4}.items() if k not in preset.optimizer_config}
@@ -891,6 +894,50 @@ def test_preset_validation_null_blocks_defaults_and_config_json_guards(registry,
     assert mpi_preset.model_provider == "hf" and mpi_preset.model_type == "llama"
     assert mpi_preset.optimizer_type == "AdamW" and mpi_preset.loss_type == "cross_entropy"
     assert mpi_preset.allowed_lora_targets == ("q_proj",) and mpi_preset.max_lora_rank == 4
+    with expect_error(ValueError, "multi-rank distributed context"):
+        read_config(apply_preset(mpi_preset, _job("org/guarded", optimizer={"lr": 1e-4})))
+
+    # Non-finite numpy/bfloat16 values, mutable set/bytearray freezing, malformed lora in apply_preset, and mixed YAML keys.
+    import ml_dtypes
+    import numpy as np
+
+    with expect_error(ValueError, "must not contain non-finite float"):
+        register_trainable_model({"id": "org/np-nan", "hf_config": {"rope_theta": np.float32("nan")}})
+    with expect_error(ValueError, "must not contain non-finite float"):
+        register_preset(
+            {
+                "preset": {"name": "test/bf16-inf", "model": "org/guarded", "method": "lora"},
+                "device": {"type": "p150", "mesh_shape": [1, 1]},
+                "limits": {"general": {"max_sequence_length": 128}},
+                "components": {"optimizer": {"type": "AdamW", "options": {"eps": ml_dtypes.bfloat16("inf")}}},
+            }
+        )
+    frozen_preset = register_preset(
+        {
+            "preset": {"name": "test/frozen-set", "model": "org/guarded", "method": "lora"},
+            "device": {"type": "p150", "mesh_shape": [1, 1]},
+            "limits": {"general": {"max_sequence_length": 128}},
+            "components": {"model": {"provider": "p", "options": {"tags": {"a"}, "raw": bytearray(b"x")}}},
+        }
+    )
+    assert isinstance(frozen_preset.model_options["tags"], frozenset)
+    assert isinstance(frozen_preset.model_options["raw"], bytes)
+
+    bad_lora_job = _job("org/guarded", optimizer={"lr": 1e-4})
+    bad_lora_job["training_config"]["sft_config"]["lora"] = "not-a-map"
+    with expect_error(ValueError, "must be a mapping"):
+        apply_preset(mpi_preset, bad_lora_job)
+    for bad_r in (True, 4.0, "4", 0):
+        j = _job("org/guarded", optimizer={"lr": 1e-4})
+        j["training_config"]["sft_config"]["lora"]["r"] = bad_r
+        with expect_error(ValueError, "positive integer"):
+            apply_preset(mpi_preset, j)
+    empty_targets = _job("org/guarded", optimizer={"lr": 1e-4})
+    empty_targets["training_config"]["sft_config"]["lora"]["target_modules"] = []
+    with expect_error(ValueError, "must not be empty"):
+        apply_preset(mpi_preset, empty_targets)
+    with expect_error(ValueError, "unexpected"):
+        register_trainable_model({"model": {"id": "org/mixed"}, 1: "a", "extra": "b"})
 
     # Extra top-level keys on TrainableModel and atomic rollback on _load_builtin_models.
     with expect_error(ValueError, r"unexpected \['extra'\]"):
