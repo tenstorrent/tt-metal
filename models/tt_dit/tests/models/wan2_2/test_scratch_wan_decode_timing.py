@@ -27,7 +27,7 @@ CONFIGS = [
 ]
 
 
-@pytest.mark.parametrize("mesh_device", [(2, 4)], ids=["2x4"], indirect=True)
+@pytest.mark.parametrize("mesh_device", [(2, 4), (2, 2)], ids=["2x4", "2x2"], indirect=True)
 @pytest.mark.parametrize(
     "device_params",
     [{"fabric_config": ttnn.FabricConfig.FABRIC_1D, "trace_region_size": 0}],
@@ -36,8 +36,8 @@ CONFIGS = [
 def test_wan_decode_timing(mesh_device):
     ccl_manager = CCLManager(mesh_device=mesh_device, num_links=1, topology=ttnn.Topology.Linear)
     parallel_config = VaeHWParallelConfig(
-        height_parallel=ParallelFactor(factor=4, mesh_axis=1),
-        width_parallel=ParallelFactor(factor=2, mesh_axis=0),
+        height_parallel=ParallelFactor(factor=tuple(mesh_device.shape)[1], mesh_axis=1),
+        width_parallel=ParallelFactor(factor=tuple(mesh_device.shape)[0], mesh_axis=0),
     )
     vae = WanVAEDecoderAdapter(
         checkpoint_name="Wan-AI/Wan2.2-I2V-A14B-Diffusers",
