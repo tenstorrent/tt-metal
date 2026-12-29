@@ -1308,6 +1308,45 @@ def test_paged_fill_cache_batched_rejects_mismatched_batch_idx_tensor(device, ba
         ttnn.experimental.paged_fill_cache(cache_tt, input_tt, page_table_tt, batch_idx_tensor=bad, batch_idx=0)
 
 
+@pytest.mark.parametrize("bad_shape", [(4, 1), (4, 1, 1, 1)])
+def test_paged_fill_cache_batched_rejects_multi_page_batch_idx_tensor(device, bad_shape, expect_error):
+    """The writer reads batch_idx_tensor as ONE ROW_MAJOR page (page 0), so a tensor with the right volume
+    but several pages, e.g. [4, 1] or [4, 1, 1, 1], must be rejected instead of filling the wrong cache blocks."""
+    initial_cache_torch, input_torch, page_table_torch = _build_batched_inputs(
+        num_input_batch=4,
+        num_input_heads=1,
+        input_seq_len=128,
+        head_dim=128,
+        cache_max_blocks=1024,
+        cache_block_size=64,
+        page_table_batch_size=32,
+        pt_max_blocks_per_seq=32,
+        batch_idxs=[0, 1, 2, 3],
+    )
+    cache_tt = ttnn.from_torch(initial_cache_torch, device=device, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
+    input_tt = ttnn.from_torch(input_torch, device=device, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
+    page_table_tt = ttnn.from_torch(page_table_torch, device=device, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.int32)
+
+    def make_idx(shape):
+        return ttnn.from_torch(
+            torch.arange(4, dtype=torch.int32).reshape(shape),
+            device=device,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            dtype=ttnn.uint32,
+        )
+
+    # Control: the single-page layouts are accepted.
+    for ok_shape in [(4,), (1, 4)]:
+        ttnn.experimental.paged_fill_cache(
+            cache_tt, input_tt, page_table_tt, batch_idx_tensor=make_idx(ok_shape), batch_idx=0
+        )
+
+    with expect_error(RuntimeError, r"Batch idx tensor must occupy a single ROW_MAJOR page"):
+        ttnn.experimental.paged_fill_cache(
+            cache_tt, input_tt, page_table_tt, batch_idx_tensor=make_idx(bad_shape), batch_idx=0
+        )
+
+
 def test_paged_fill_cache_rejects_multi_batch_input_without_tensor(device, expect_error):
     """input_batch > 1 with no batch_idx_tensor was previously a silent wrong-result; now FATAL."""
     initial_cache_torch, input_torch, page_table_torch = _build_batched_inputs(
@@ -1472,3 +1511,67 @@ def test_update_cache_decode_attr_idxs_rejects_position_past_sequence(device, ba
     with expect_error(RuntimeError, "must be less than cache tensor sequence length"):
         ttnn.experimental.paged_update_cache(cachett, xt, update_idxs=[0, 1, bad_position, 2])
     assert torch.equal(cachett.cpu().to(ttnn.ROW_MAJOR_LAYOUT).to_torch(), expected)
+
+
+def _run_paged_update_cache_heads(device, num_heads):
+    """Paged update of a [users, num_heads, seq, head_dim] bf16 cache with distinct per-head values."""
+    num_users, head_dim, seq_len = 2, 64, 64
+    page_table = torch.arange(num_users, dtype=torch.int32).reshape(num_users, 1)
+    indices = [0, 17]
+    cache = torch.zeros(num_users, num_heads, seq_len, head_dim)
+    update = (
+        torch.arange(num_users * num_heads * head_dim, dtype=torch.float32)
+        .reshape(1, num_users, num_heads, head_dim)
+        .bfloat16()
+        .float()
+    )
+    cache_tt = ttnn.from_torch(cache, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    update_tt = ttnn.from_torch(update, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    grid = ttnn.num_cores_to_corerangeset(num_users, device.compute_with_storage_grid_size(), True)
+    shard_spec = ttnn.ShardSpec(grid, [num_heads, head_dim], ttnn.ShardOrientation.ROW_MAJOR)
+    update_tt = ttnn.to_memory_config(
+        update_tt, ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard_spec)
+    )
+    page_table_tt = ttnn.from_torch(page_table, dtype=ttnn.int32, device=device)
+    indices_tt = ttnn.from_torch(torch.tensor(indices, dtype=torch.int32), dtype=ttnn.int32, device=device)
+    ttnn.experimental.paged_update_cache(cache_tt, update_tt, update_idxs_tensor=indices_tt, page_table=page_table_tt)
+    expected = cache.clone()
+    for user, index in enumerate(indices):
+        expected[user, :, index, :] = update[0, user]
+    return ttnn.to_torch(cache_tt).float(), expected
+
+
+def test_paged_update_cache_32_heads(device):
+    got, expected = _run_paged_update_cache_heads(device, 32)
+    assert torch.equal(got, expected)
+
+
+def test_paged_update_cache_over_32_heads_rejected(device, expect_error):
+    # One input tile-row holds at most 32 heads; more used to write stale L1 into heads 32+ silently.
+    with expect_error(RuntimeError, "supports at most 32 kv heads"):
+        _run_paged_update_cache_heads(device, 64)
+
+
+def test_paged_fused_update_cache_over_32_heads_rejected(device, expect_error):
+    # Same limit on the tiled fused path: heads 32+ of both caches were written with stale data.
+    num_users, num_heads, head_dim, seq_len = 2, 64, 64, 64
+
+    def to_device(shape, memory_config=None):
+        kwargs = {"memory_config": memory_config} if memory_config else {}
+        return ttnn.from_torch(
+            torch.zeros(shape), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, **kwargs
+        )
+
+    def input_on_row(row):
+        grid = ttnn.CoreRangeSet(
+            {ttnn.CoreRange(ttnn.CoreCoord(0, row), ttnn.CoreCoord(num_users - 1, row))},
+        )
+        shard_spec = ttnn.ShardSpec(grid, [num_heads, head_dim], ttnn.ShardOrientation.ROW_MAJOR)
+        memory_config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard_spec)
+        return to_device((1, num_users, num_heads, head_dim), memory_config)
+
+    cache_shape = (num_users, num_heads, seq_len, head_dim)
+    with expect_error(RuntimeError, "supports at most 32 kv heads"):
+        ttnn.experimental.paged_fused_update_cache(
+            to_device(cache_shape), input_on_row(0), to_device(cache_shape), input_on_row(1), update_idxs=[0, 17]
+        )
