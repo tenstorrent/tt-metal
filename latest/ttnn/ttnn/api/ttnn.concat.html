@@ -408,7 +408,12 @@ use.</p>
 <li><p><span class="tt-api-param-name"><strong>memory_config</strong> (<em>ttnn.MemoryConfig</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">Memory configuration of the output tensor. Defaults to <cite>None</cite>, which gives a DRAM interleaved output.</span></p></li>
 <li><p><span class="tt-api-param-name"><strong>output_tensor</strong> (<em>ttnn.Tensor</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">Must be <cite>None</cite>. Defaults to <cite>None</cite>.</span></p></li>
 <li><p><span class="tt-api-param-name"><strong>groups</strong> (<em>int</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">When <cite>groups</cite> is set to a value greater than 1, the inputs are split into N <cite>groups</cite> partitions, and elements are interleaved from each group into the output tensor. Each group is processed independently, and elements from each group are concatenated in an alternating pattern based on the number of groups. This is useful for recombining grouped convolution outputs during residual concatenation. Defaults to <cite>1</cite>. Currently, groups &gt; <cite>1</cite> is only supported for a width concat of two height-sharded tensors in L1.</span></p></li>
-<li><p><span class="tt-api-param-name"><strong>sub_core_grids</strong> (<em>ttnn.CoreRangeSet</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">Sub-core grid to use when the inputs and the output are interleaved (L1 or DRAM). If provided, the concatenation will run on the specified sub-core grid instead of the full compute grid. Defaults to <cite>None</cite>.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>sub_core_grids</strong> (<em>ttnn.CoreRangeSet</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc"><p>Sub-core grid to use when the inputs and the output are interleaved (L1 or DRAM). If provided, the concatenation will run on the specified sub-core grid instead of the full compute grid. Defaults to <cite>None</cite>. With <cite>sub_core_grids</cite>, for a concatenation along the last dimension where any input is ROW_MAJOR:</p>
+<ul>
+<li><p>The ROW_MAJOR inputs can be padded only in dimensions other than the last, with all their padding rows after their last row of data, for example when only one dimension is padded and every dimension before it is 1.</p></li>
+<li><p>Every input’s last dimension times its element size must be a multiple of the buffer alignment of every input and of the output, for example 16 bytes in L1, and 32 bytes on Wormhole or 64 bytes on Blackhole in DRAM.</p></li>
+</ul>
+</span></p></li>
 </ul>
 </dd>
 <dt class="field-odd">Returns<span class="colon">:</span>

@@ -2217,11 +2217,11 @@ use <code class="docutils literal notranslate"><span class="pre">align_shape_to_
 </div>
 <div class="tt-api-card docutils container">
 <p class="tt-api-card-name"><a class="reference internal" href="api/ttnn.scatter.html#ttnn.scatter" title="ttnn.scatter"><code class="xref py py-obj docutils literal notranslate"><span class="pre">ttnn.scatter</span></code></a></p>
-<p class="tt-api-card-desc">Scatters the source tensor's values along a given dimension according to the index tensor.</p>
+<p class="tt-api-card-desc">Scatters the values of <cite>src</cite> into a copy of <cite>input</cite> along dimension <cite>dim</cite>.</p>
 </div>
 <div class="tt-api-card docutils container">
 <p class="tt-api-card-name"><a class="reference internal" href="api/ttnn.scatter_add.html#ttnn.scatter_add" title="ttnn.scatter_add"><code class="xref py py-obj docutils literal notranslate"><span class="pre">ttnn.scatter_add</span></code></a></p>
-<p class="tt-api-card-desc">Scatters the source tensor's values along a given dimension according to the index tensor, adding source values associated with according repeated indices.</p>
+<p class="tt-api-card-desc">Adds the values of <cite>src</cite> into a copy of <cite>input</cite> along dimension <cite>dim</cite>.</p>
 </div>
 <div class="tt-api-card docutils container">
 <p class="tt-api-card-name"><a class="reference internal" href="api/ttnn.sharded_to_interleaved.html#ttnn.sharded_to_interleaved" title="ttnn.sharded_to_interleaved"><code class="xref py py-obj docutils literal notranslate"><span class="pre">ttnn.sharded_to_interleaved</span></code></a></p>
@@ -2549,7 +2549,7 @@ use <code class="docutils literal notranslate"><span class="pre">align_shape_to_
 </div>
 <div class="tt-api-card docutils container">
 <p class="tt-api-card-name"><a class="reference internal" href="api/ttnn.prepare_conv_transpose2d_bias.html#ttnn.prepare_conv_transpose2d_bias" title="ttnn.prepare_conv_transpose2d_bias"><code class="xref py py-obj docutils literal notranslate"><span class="pre">ttnn.prepare_conv_transpose2d_bias</span></code></a></p>
-<p class="tt-api-card-desc">TTNN ConvTranspose2D applies preprocessing to the bias tensors before performing the convolution operation, to convert the bias into a format suitable for the operation.</p>
+<p class="tt-api-card-desc">Prepares a <code class="docutils literal notranslate"><span class="pre">ttnn.conv_transpose2d</span></code> bias on the device, in the layout the convolution uses for one set of its arguments.</p>
 </div>
 <div class="tt-api-card docutils container">
 <p class="tt-api-card-name"><a class="reference internal" href="api/ttnn.prepare_conv_transpose2d_weights.html#ttnn.prepare_conv_transpose2d_weights" title="ttnn.prepare_conv_transpose2d_weights"><code class="xref py py-obj docutils literal notranslate"><span class="pre">ttnn.prepare_conv_transpose2d_weights</span></code></a></p>

@@ -307,16 +307,22 @@
 </h1>
 <p>NoC requests/responses are usually asynchronous, but they can have an implicit ordering, or you could enforce an explicit ordering. In this section, we will go over
 command buffers (<cite>CMD_BUF</cite>), virtual channels (<cite>VC</cite>), and allocation of virtual channels.</p>
-<p>There are two NoCs (NoC-0 and NoC-1) that are completely physically replicated and separated.
-The only communication between these NoCs is through software or L1 memory.
-For each NoC, we have 4 command buffers: <cite>RD_CMD_BUF</cite>, <cite>WR_CMD_BUF</cite>, <cite>WR_REG_CMD_BUF</cite>, <cite>AT_CMD_BUF</cite>.
+<p>Wormhole and Blackhole have two NoCs (NoC-0 and NoC-1) that are completely physically replicated and separated.
+The only communication between these NoCs is through software or L1 memory. Quasar has one NoC (NoC-0).
+On Wormhole and Blackhole, each NoC has 4 command buffers: <cite>RD_CMD_BUF</cite>, <cite>WR_CMD_BUF</cite>, <cite>WR_REG_CMD_BUF</cite>, <cite>AT_CMD_BUF</cite>.
 We usually use the <cite>WR_CMD_BUF</cite> for all writes, except for the atomic ones where we use <cite>AT_CMD_BUF</cite>, e.g.
 <cite>noc_semaphore_inc</cite> uses <cite>AT_CMD_BUF</cite>.</p>
-<p>For each NoC, we have 6 <cite>VC</cite> (numbered 0-5). Each <cite>VC</cite> is usually used for a different purpose. For example,
-all unicast writes go on <cite>NOC_UNICAST_WRITE_VC</cite>, which is <cite>VC</cite> 1, and all multicast writes go on <cite>NOC_MULTICAST_WRITE_VC</cite>, which is <cite>VC</cite> 4.</p>
+<p>On Wormhole and Blackhole, NoC requests use 6 <cite>VC</cite> (numbered 0-5): 0-3 for unicast and 4-5 for multicast. Each <cite>VC</cite> is usually
+used for a different purpose. For example,
+all unicast writes go on <cite>NOC_UNICAST_WRITE_VC</cite>, which is <cite>VC</cite> 1, and all multicast writes go on <cite>NOC_MULTICAST_WRITE_VC</cite>, which is <cite>VC</cite> 4.
+Quasar has one NoC, with 16 <cite>VC</cite> (numbered 0-15): requests use 0-7 for unicast and 8-11 for multicast (from <cite>NOC_BCAST_VC_START</cite>),
+and responses use 12-15. <cite>NOC_UNICAST_WRITE_VC</cite> is also <cite>VC</cite> 1, and <cite>NOC_MULTICAST_WRITE_VC</cite> is <cite>VC</cite> 8.</p>
 <p>We can allocate <cite>VC</cite> either statically or dynamically. We can allocate <cite>VC</cite> statically using <cite>NOC_CMD_STATIC_VC</cite>, which is usually the case
-for noc writes. For noc reads, the read requests can use a statically allocated <cite>VC</cite>, as for read responses, we always use
-dynamically allocated <cite>VC</cite>. So there’s really no way to control ordering for data reads.</p>
+for noc writes. For noc reads, the read requests can use a statically allocated <cite>VC</cite>. On Wormhole and Blackhole, read responses
+always use a dynamically allocated <cite>VC</cite>, so there’s really no way to control ordering for data reads.</p>
+<p>On Quasar, a request also sets the <cite>VC</cite> its response comes back on (<cite>NOC_RESP_STATIC_VC</cite>). By default, read data comes back on
+<cite>VC</cite> 12, write acknowledgements on <cite>VC</cite> 13, and multicast write acknowledgements on <cite>VC</cite> 14. Read data and write acknowledgements
+must come back on different <cite>VC</cite>: the NIU can deadlock when they share one.</p>
 <p>As for ordering of the NoC writes:</p>
 <ul class="simple">
 <li><p>If writes are on different NoCs, there is no ordering guarantees.</p></li>

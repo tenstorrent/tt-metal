@@ -380,38 +380,94 @@
 <span class="sig-prename descclassname"><span class="pre">ttnn.</span></span><span class="sig-name descname"><span class="pre">scatter_add</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">input</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">dim</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">int</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">index</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.Tensor</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">src</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.Tensor</span></span></em>, <em class="sig-param"><span class="o"><span class="pre">*</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">memory_config</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.MemoryConfig</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">sub_core_grids</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><span class="pre">ttnn.CoreRangeSet</span></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">→</span> <span class="sig-return-typehint"><span class="pre">ttnn.Tensor</span></span></span><a class="headerlink" href="#ttnn.scatter_add" title="Permalink to this definition"></a>
 </dt>
 <dd>
-<p>Scatters the source tensor’s values along a given dimension according to the index tensor, adding source values associated with according repeated indices.</p>
+<p>Adds the values of <cite>src</cite> into a copy of <cite>input</cite> along dimension <cite>dim</cite>. Each value of <cite>src</cite> at a position that
+<cite>index</cite> covers is added to the same position of the output, except along <cite>dim</cite>, where the position is the value
+of <cite>index</cite> there. Values that go to the same position all add up. For a 3D tensor and <cite>dim</cite> 1,
+<code class="docutils literal notranslate"><span class="pre">output[i][index[i][j][k]][k]</span> <span class="pre">+=</span> <span class="pre">src[i][j][k]</span></code>. If <cite>input</cite> has no elements or <code class="docutils literal notranslate"><span class="pre">index.shape[dim]</span></code> is 0,
+returns <cite>input</cite> itself, without copying it or applying <cite>memory_config</cite>.</p>
+<p><cite>input</cite>, <cite>index</cite> and <cite>src</cite> must have the same rank. In every dimension, <cite>index</cite> must be no larger than <cite>src</cite>,
+and in every dimension other than <cite>dim</cite>, no larger than <cite>input</cite>. Each index value must be in
+<code class="docutils literal notranslate"><span class="pre">[0,</span> <span class="pre">input.shape[dim])</span></code>. An <code class="docutils literal notranslate"><span class="pre">INT32</span></code> or <code class="docutils literal notranslate"><span class="pre">UINT32</span></code> tensor in TILE layout must have at most 256 elements along
+<cite>dim</cite>.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span>
 </dt>
 <dd class="field-odd">
 <ul class="simple">
-<li><p><span class="tt-api-param-name"><strong>input</strong> (<em>ttnn.Tensor</em>)</span><span class="tt-api-param-desc">the input tensor to scatter values onto.</span></p></li>
-<li><p><span class="tt-api-param-name"><strong>dim</strong> (<em>int</em>)</span><span class="tt-api-param-desc">the dimension to scatter along.</span></p></li>
-<li><p><span class="tt-api-param-name"><strong>index</strong> (<em>ttnn.Tensor</em>)</span><span class="tt-api-param-desc">the tensor specifying indices where values from the source tensor must go to.</span></p></li>
-<li><p><span class="tt-api-param-name"><strong>src</strong> (<em>ttnn.Tensor</em>)</span><span class="tt-api-param-desc">the tensor containing the source values to be scattered onto input.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>input</strong> (<em>ttnn.Tensor</em>)</span><span class="tt-api-param-desc">the input tensor to scatter values onto, on device.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>dim</strong> (<em>int</em>)</span><span class="tt-api-param-desc">the dimension to scatter along, in <code class="docutils literal notranslate"><span class="pre">[-rank,</span> <span class="pre">rank)</span></code> for the input’s rank.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>index</strong> (<em>ttnn.Tensor</em>)</span><span class="tt-api-param-desc">the tensor specifying indices where values from the source tensor must go to, on device.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>src</strong> (<em>ttnn.Tensor</em>)</span><span class="tt-api-param-desc">the tensor containing the source values to be scattered onto input, on device, with the input’s dtype, or <code class="docutils literal notranslate"><span class="pre">BFLOAT8_B</span></code> with a <code class="docutils literal notranslate"><span class="pre">BFLOAT16</span></code> input and <code class="docutils literal notranslate"><span class="pre">BFLOAT16</span></code> with a <code class="docutils literal notranslate"><span class="pre">BFLOAT8_B</span></code> input.</span></p></li>
 </ul>
 </dd>
 <dt class="field-even">Keyword Arguments<span class="colon">:</span>
 </dt>
 <dd class="field-even">
 <ul class="simple">
-<li><p><span class="tt-api-param-name"><strong>memory_config</strong> (<em>ttnn.MemoryConfig</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">memory configuration for the output tensor. Defaults to <cite>None</cite>.</span></p></li>
+<li><p><span class="tt-api-param-name"><strong>memory_config</strong> (<em>ttnn.MemoryConfig</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">memory configuration for the output tensor. Defaults to <cite>None</cite>, which uses the input’s memory configuration.</span></p></li>
 <li><p><span class="tt-api-param-name"><strong>sub_core_grids</strong> (<em>ttnn.CoreRangeSet</em><em>, </em><em>optional</em>)</span><span class="tt-api-param-desc">specifies which cores scatter should run on. Defaults to <cite>None</cite>.</span></p></li>
 </ul>
 </dd>
 <dt class="field-odd">Returns<span class="colon">:</span>
 </dt>
 <dd class="field-odd">
-<p><span class="tt-api-param-name"><em>ttnn.Tensor</em></span><span class="tt-api-param-desc">the output tensor with scattered values.</span></p>
+<p><span class="tt-api-param-name"><em>ttnn.Tensor</em></span><span class="tt-api-param-desc">the output tensor with scattered values, with the input’s shape, dtype and layout, except that the dtype is <code class="docutils literal notranslate"><span class="pre">BFLOAT16</span></code> for a <code class="docutils literal notranslate"><span class="pre">BFLOAT8_B</span></code> input.</span></p>
 </dd>
 </dl>
 <div class="admonition note">
 <p class="admonition-title">Note</p>
-<ul class="simple">
-<li><p>Input tensors must be interleaved and on device.</p></li>
-</ul>
+<p>Supported dtypes and layouts for input and source tensor values:</p>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd">
+<th class="head"><p>Dtypes</p></th>
+<th class="head"><p>Layouts</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even">
+<td><p>BFLOAT16, INT32, UINT32, UINT16</p></td>
+<td><p>TILE, ROW_MAJOR</p></td>
+</tr>
+<tr class="row-odd">
+<td><p>FLOAT32, UINT8</p></td>
+<td><p>ROW_MAJOR</p></td>
+</tr>
+<tr class="row-even">
+<td><p>BFLOAT8_B</p></td>
+<td><p>TILE</p></td>
+</tr>
+</tbody>
+</table>
+<p>Supported dtypes and layouts for index tensor values:</p>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd">
+<th class="head"><p>Dtypes</p></th>
+<th class="head"><p>Layouts</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even">
+<td><p>INT32, UINT32, UINT16, UINT8</p></td>
+<td><p>TILE, ROW_MAJOR</p></td>
+</tr>
+</tbody>
+</table>
+<p><code class="docutils literal notranslate"><span class="pre">BFLOAT16</span></code> and <code class="docutils literal notranslate"><span class="pre">BFLOAT8_B</span></code> input and source values in TILE layout must not be NaN, and <code class="docutils literal notranslate"><span class="pre">-0.0</span></code> can come
+out as <code class="docutils literal notranslate"><span class="pre">0.0</span></code>. With a TILE input, this also holds for a ROW_MAJOR source.</p>
+<p>On Quasar, input and source values can’t be <code class="docutils literal notranslate"><span class="pre">BFLOAT8_B</span></code>; <code class="docutils literal notranslate"><span class="pre">UINT32</span></code> and <code class="docutils literal notranslate"><span class="pre">UINT16</span></code> input and source
+values, and <code class="docutils literal notranslate"><span class="pre">UINT32</span></code> index values, must be in ROW_MAJOR layout; and when <cite>dim</cite> isn’t the last dimension,
+no input, source or index values can be <code class="docutils literal notranslate"><span class="pre">UINT32</span></code> or <code class="docutils literal notranslate"><span class="pre">UINT16</span></code>.</p>
 </div>
+<dl class="simple">
+<dt>Memory Support:</dt>
+<dd>
+<ul class="simple">
+<li><p>Interleaved: DRAM and L1</p></li>
+</ul>
+</dd>
+</dl>
 <div class="admonition-example admonition">
 <p class="admonition-title">Example</p>
 <div class="highlight-python notranslate">
