@@ -372,6 +372,37 @@ def test_pack_untilize_wide_blocks(formats, dest_acc, dest_sync, input_dimension
     )
 
 
+# Rows wider than PACK_UNTILIZE_MAX_CH1_YSTRIDE_CT_DIM (llk_pack_untilize.h, Blackhole): past that bound
+# the packer cannot carry the L1 row offset in its channel-1 Y counter, and the pack falls back to the
+# replay that reprograms the L1 base once per row. 72 tiles is the first row past the bound that still
+# splits into whole 8-tile blocks. The Float32 output gives the widest row in bytes.
+PACK_UNTILIZE_REPLAY_CT_DIM = 72
+
+
+@pytest.mark.skipif(
+    get_chip_architecture() != ChipArchitecture.BLACKHOLE,
+    reason="The channel-1 Y stride path and its replay fallback are Blackhole only.",
+)
+@parametrize(
+    formats=[
+        InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
+        InputOutputFormat(DataFormat.Float16_b, DataFormat.Float32),
+    ],
+    dest_acc=[DestAccumulation.No],
+    dest_sync=[DestSync.Half],
+    input_dimensions=[[32, PACK_UNTILIZE_REPLAY_CT_DIM * 32]],
+)
+def test_pack_untilize_replay_rows(formats, dest_acc, dest_sync, input_dimensions):
+    test_pack_untilize(
+        formats,
+        dest_acc,
+        PACK_UNTILIZE_FULL_TILE,
+        input_dimensions,
+        dest_sync,
+        0,
+    )
+
+
 # Two blocks per row of 4 and 5 tiles packing Float32 out of a 16-bit Dest (tt-llk#1405):
 # blocks of 4 tiles failed intermittently before the packer was drained between rows for
 # every block width. The block sizes are forced, as pack_untilize_block_ct_dim would
