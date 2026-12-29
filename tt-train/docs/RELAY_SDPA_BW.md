@@ -131,9 +131,11 @@ Group 2:  [KV 2: Q4, Q5]  →  [KV 5: Q10, Q11]                      (4 heads)
 
 **No barrier between heads:** When a core group finishes head `n` and moves to head `n + 1`, the cores do **not** stop, drain the pipeline, or reset semaphores. Instead, they keep counting one continuous step index `s = n · (T + 1) + t` across all heads on that group. Because all packet-ready, credit, and `E1`/`E2` semaphores are strictly increasing counters (and the 2-slot ping-pong buffer just alternates on `s % 2`), a core finishing the last step of head `n` can immediately prefetch and start step `0` of head `n + 1` while slower peers are still finishing head `n`.
 
-### 4.2 GQA Without Atomics or Workspace Buffers
+### 4.2 GQA Accumulation Without DRAM Atomics
 
 In GQA, multiple query heads (`group_size = H / Hk`) share one KV head and must sum their contributions into the same `(dK, dV)` slice. Because `relay_assign_groups` assigns all query heads of a KV head **consecutively to the same core group**, no two core groups ever write the same `(dK, dV)` memory — avoiding both DRAM atomics and post-kernel partial-gradient reductions.
+
+The op allocates three FP32 workspace tensors in DRAM, one per gradient. `dQ` spills between row streaks; `dK` and `dV` spill on column swaps. The latter two buffers have `Hk` heads, not `H`: query heads sharing a KV head update the same partial sum. Only finished gradients go to the BF16 outputs.
 
 Within each KV head's inner loop `gi ∈ [0, group_size)`, writer and compute derive the three boundary conditions directly from `gi`:
 
@@ -228,6 +230,7 @@ Every core allocates 24 circular buffers (with 3 aliased seed/output pairs so co
 - **Transposed score layout:** Compute forms `S^T = K · Q^T` and `dP^T = V · dO^T` directly so key/query matmul operands require no extra transpose, and propagates `dQ^T` **tile-transposed** across the entire relay (including inter-streak FP32 DRAM spills). Only a row's final active visit transposes `dQ` back in-place and packs it as BF16 (`transpose_packet_in_place`) before the final DRAM write.
 - **Score normalization:** The wrapper computes `D = rowsum(dO ⊙ O)` and `score_seed = -L · √d` in FP32. The kernel computes `P^T = exp((K · Q^T + score_seed) / √d)`. Keeping the gradient scale out of the seed avoids losing a small logarithmic correction when `|L|` is large. Only the final `dQ` and `dK` tiles are multiplied by `1 / √d`, just before packing to BF16.
 - **Split BF16 statistics:** Each row's FP32 `score_seed` and `-D` are split into three BF16 parts each (`hi + mid + lo`). The low part of `-D` matters when `dP` nearly cancels `D`: truncating it can produce a nonzero gradient even with only one visible key. All six parts (384 B per tile row in `c_4`) accumulate into FP32 DST via B2D ROW broadcasts without changing the SrcB format inside `compute_scores`.
+- **First causal query:** Query 0 can see only key 0, so its softmax probability is always 1 and its score derivative is exactly zero. The matmul for `dP` and the row reduction for `D` can round differently. To prevent a residual from reaching `dQ` and `dK`, `pack_sfpu::softmax_grad` zeros only `dS[0, 0]` before packing. It leaves `P[0, 0]` intact for `dV`.
 - **FP32 gradient accumulators:** Running `dQ, dK, dV` accumulators (`c_15`, `c_19`, `c_22`) stay in FP32 with `fp32_dest_acc_en = true` and `UnpackToDestFp32`, so they pass between L1 and `DEST` at full 32-bit precision without ever going through the 19-bit `Src` register files.
 
 ---
@@ -243,7 +246,8 @@ Every core allocates 24 circular buffers (with 3 aliased seed/output pairs so co
 | `.../device/relay_layout.{hpp,cpp}` | CB inventory & L1 sizing, `Bt` & rectangle planner, serpentine core coordinates, GQA head assignment |
 | `.../device/relay_sdpa_bw_device_operation.{hpp,cpp}` | TTNN device operation validation, output tensor specs (`BFLOAT16` `dQ, dK, dV`), internal `FLOAT32` partial buffers, launch |
 | `.../device/relay_sdpa_bw_program_factory.{hpp,cpp}` | Program descriptor assembly, per-group strided runtime args, `override_runtime_arguments` |
-| `.../device/kernels/dataflow/relay_dataflow_utils.hpp` | Transposed causal mask fill, FP32 → BF16 statistic part split/expand, page read/write helpers |
+| `tt-train/sources/ttml/metal/common/dataflow_utils.hpp` | Shared `get_tilized_idx` and `fill_causal_mask_tile`; the relay writer selects the transposed mask for `S^T` |
+| `.../device/kernels/dataflow/relay_dataflow_utils.hpp` | Gather and expand packed row statistics, read and write tensor pages |
 | `.../device/kernels/dataflow/relay_sdpa_bw_reader.cpp` | `RISCV_1 / NOC_1` row-packet relay, DRAM loads/spills, `E1`/`E2` waits, credit flow control, prefetch |
 | `.../device/kernels/dataflow/relay_sdpa_bw_writer.cpp` | `RISCV_0 / NOC_0` `K/V` loads, stat gather/expand, deferred `dK/dV` seeds, flushes, `E1`/`E2` multicast |
 | `.../device/kernels/compute/relay_sdpa_bw_compute.cpp` | `TRISC0–2` transposed FlashAttention-2 backward, pack-thread SFPU `exp`/`mul`, L1 accumulation |
