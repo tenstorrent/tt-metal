@@ -1473,11 +1473,11 @@ std::unordered_set<ChipId> Cluster::get_ethernet_connected_device_ids(ChipId chi
 }
 
 void Cluster::configure_ethernet_cores_for_fabric_routers(
-    tt_fabric::FabricConfig fabric_config, std::optional<uint8_t> num_routing_planes) {
+    tt_fabric::FabricConfig fabric_config, std::optional<uint8_t> num_routing_planes, bool dispatch_only) {
     if (fabric_config != tt_fabric::FabricConfig::DISABLED) {
         TT_FATAL(num_routing_planes.has_value(), "num_routing_planes should be set for reserving cores for fabric");
         TT_FATAL(num_routing_planes.value() > 0, "Expected non-zero num_routing_planes for reserving cores for fabric");
-        this->reserve_ethernet_cores_for_fabric_routers(num_routing_planes.value());
+        this->reserve_ethernet_cores_for_fabric_routers(num_routing_planes.value(), dispatch_only);
     } else {
         if (num_routing_planes.has_value()) {
             log_warning(
@@ -1508,7 +1508,7 @@ void Cluster::configure_ethernet_cores_for_remote_transfers(
     this->driver_->configure_active_ethernet_cores_for_mmio_device(mmio_chip_id, eth_cores);
 }
 
-void Cluster::reserve_ethernet_cores_for_fabric_routers(uint8_t num_routing_planes) {
+void Cluster::reserve_ethernet_cores_for_fabric_routers(uint8_t num_routing_planes, bool dispatch_only) {
     if (num_routing_planes == std::numeric_limits<uint8_t>::max()) {
         // default behavior, reserve whatever cores are available
         for (const auto& [chip_id, eth_cores] : this->device_eth_routing_info_) {
@@ -1524,6 +1524,7 @@ void Cluster::reserve_ethernet_cores_for_fabric_routers(uint8_t num_routing_plan
         return;
     }
 
+    const auto is_mmio_device = [&](ChipId id) { return get_cluster_desc()->is_chip_mmio_capable(id); };
     std::set<std::pair<ChipId, ChipId>> pairs_done;
     // to reserve specified number of cores, ensure that the same are available on connected chip id as well
     for (const auto& chip_id : this->driver_->get_target_device_ids()) {
@@ -1533,6 +1534,10 @@ void Cluster::reserve_ethernet_cores_for_fabric_routers(uint8_t num_routing_plan
                 // the cores for this pair of chips are already allocated, skip
                 continue;
             }
+            // Dispatch only needs fabric routers in the same tunnel
+            if (dispatch_only && is_mmio_device(chip_id) && is_mmio_device(connected_chip_id)) {
+                continue;
+            }
 
             const uint8_t num_cores_to_reserve = std::min(num_routing_planes, static_cast<uint8_t>(cores.size()));
             uint8_t num_reserved_cores = 0;
@@ -1540,16 +1545,6 @@ void Cluster::reserve_ethernet_cores_for_fabric_routers(uint8_t num_routing_plan
                 if (num_reserved_cores == num_cores_to_reserve) {
                     pairs_done.insert(std::make_pair(chip_id, connected_chip_id));
                     pairs_done.insert(std::make_pair(connected_chip_id, chip_id));
-                    break;
-                }
-
-                // Last link reserved for dispatch
-                // Only need fabric routers in the same tunnel
-                // TODO: https://github.com/tenstorrent/tt-metal/issues/24413
-                const auto is_mmio_device = [&](int id) { return get_cluster_desc()->is_chip_mmio_capable(id); };
-                const auto is_last_link = [&]() { return num_reserved_cores == num_cores_to_reserve - 1; };
-                if (is_last_link() && is_mmio_device(chip_id) && is_mmio_device(connected_chip_id)) {
-                    num_reserved_cores++;
                     break;
                 }
 

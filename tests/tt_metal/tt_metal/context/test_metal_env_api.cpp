@@ -413,6 +413,59 @@ TEST(MetalEnv, DispatchFabricKeepsSystemMesh) {
     EXPECT_GT(mesh_after.shape().mesh_size(), 0);
 }
 
+namespace {
+
+// Two host-connected (MMIO) chips joined by more than one ethernet link.
+MetalEnvDescriptor two_mmio_chips_mock_descriptor() {
+    return {.mock_cluster_desc_path = experimental::get_mock_cluster_desc_name(tt::ARCH::BLACKHOLE, 2)};
+}
+
+size_t num_fabric_links_between_chips_0_and_1(MetalEnvImpl& impl) {
+    return impl.get_cluster().get_fabric_ethernet_routers_between_src_and_dest(0, 1).size();
+}
+
+size_t num_live_links_between_chips_0_and_1(MetalEnvImpl& impl) {
+    return impl.get_cluster().get_ethernet_cores_grouped_by_connected_chips(0).at(1).size();
+}
+
+}  // namespace
+
+TEST(MetalEnv, RoutingPlanesReserveThatManyLinksBetweenMmioChips) {
+    MetalEnv env(two_mmio_chips_mock_descriptor());
+    MetalEnvImpl& impl = MetalEnvAccessor(env).impl();
+    (void)env.get_system_mesh();
+    ASSERT_TRUE(impl.get_cluster().get_cluster_desc()->is_chip_mmio_capable(0));
+    ASSERT_TRUE(impl.get_cluster().get_cluster_desc()->is_chip_mmio_capable(1));
+    const auto live_links = num_live_links_between_chips_0_and_1(impl);
+    ASSERT_GE(live_links, 2u);
+
+    const auto strict = tt_fabric::FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE;
+    for (size_t planes = 1; planes <= live_links; ++planes) {
+        impl.set_fabric_config(tt_fabric::FabricConfig::FABRIC_1D, strict, static_cast<uint8_t>(planes));
+        EXPECT_EQ(num_fabric_links_between_chips_0_and_1(impl), planes);
+        impl.set_fabric_config(tt_fabric::FabricConfig::DISABLED);
+    }
+}
+
+TEST(MetalEnv, DispatchFabricLeavesMmioLinksUntilOneIsRequested) {
+    MetalEnv env(two_mmio_chips_mock_descriptor());
+    MetalEnvImpl& impl = MetalEnvAccessor(env).impl();
+    (void)env.get_system_mesh();
+
+    impl.enable_fabric_for_dispatch();
+    EXPECT_EQ(num_fabric_links_between_chips_0_and_1(impl), 0u);
+    // A later device open re-applies the configuration in effect.
+    impl.initialize_fabric_config();
+    EXPECT_EQ(num_fabric_links_between_chips_0_and_1(impl), 0u);
+
+    impl.set_fabric_config(
+        tt_fabric::FabricConfig::FABRIC_1D,
+        tt_fabric::FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE,
+        /*num_routing_planes=*/1);
+    EXPECT_EQ(num_fabric_links_between_chips_0_and_1(impl), 1u);
+    impl.set_fabric_config(tt_fabric::FabricConfig::DISABLED);
+}
+
 // --- Context leaks on failed mesh device creation (#57286) ---
 
 namespace {
