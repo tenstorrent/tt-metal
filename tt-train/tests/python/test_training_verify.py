@@ -48,6 +48,7 @@ class _ScaleLossOpts(Block):
 class _RecordingOpts(Block):
     k: Optional[str] = None
 
+
 safetensors_numpy = pytest.importorskip("safetensors.numpy")
 pytest.importorskip("transformers")
 
