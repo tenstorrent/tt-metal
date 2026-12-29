@@ -866,6 +866,38 @@ def test_bf16_helper_matches_torch():
     assert _bf16_bits(np.array([1.0, -2.0], np.float32)).tolist() == [0x3F80, 0xC000]
 
 
+def test_bf16_helper_keeps_nans_and_specials():
+    # NaN payloads whose rounding add would carry into Inf or wrap past 2**32, a quiet NaN, Inf and the extremes.
+    patterns = np.array(
+        [
+            0x7F800001,
+            0x7FFFFFFF,
+            0xFFFFFFFF,
+            0xFF800001,
+            0x7FC00000,
+            0xFFC00000,
+            0x7F800000,
+            0xFF800000,
+            0x00000001,
+            0x80000001,
+            0x007FFFFF,
+            0x7F7FFFFF,
+            0x7F7F8000,
+            0x7F7FC000,
+        ],
+        np.uint32,
+    )
+    x = patterns.view(np.float32)
+    got = _bf16_bits(x)
+    want = torch.from_numpy(x.copy()).to(torch.bfloat16).view(torch.int16).numpy().view(np.uint16)
+    nan = np.isnan(x)
+    assert nan.sum() == 6
+    assert np.array_equal(got[~nan], want[~nan])
+    assert np.isnan((got[nan].astype(np.uint32) << 16).view(np.float32)).all()
+    assert np.array_equal(got[nan] >> 15, (patterns[nan] >> 31).astype(np.uint16))  # the sign survives
+    assert _bf16_bits(np.array([0x7FC00000], np.uint32).view(np.float32)).tolist() == [0x7FC0]
+
+
 # Plugin: contract and encode with a stand-in encoder
 
 

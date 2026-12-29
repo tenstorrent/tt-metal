@@ -129,9 +129,11 @@ def _check_options(options: dict) -> None:
 
 
 def _bf16_bits(x: np.ndarray) -> np.ndarray:
-    """float32 as bf16 bit patterns (uint16), rounded to nearest even."""
+    """float32 as bf16 bit patterns (uint16), rounded to nearest even; a NaN stays a (quiet) NaN, keeping its sign."""
     bits = np.ascontiguousarray(x, np.float32).view(np.uint32)
-    return ((bits + 0x7FFF + ((bits >> 16) & 1)) >> 16).astype(np.uint16)
+    rounded = (bits + 0x7FFF + ((bits >> 16) & 1)) >> 16
+    nan = (bits & 0x7FFFFFFF) > 0x7F800000  # the rounding add would carry a NaN into Inf or wrap it
+    return np.where(nan, (bits >> 16) | 0x40, rounded).astype(np.uint16)
 
 
 def _stub_rows(item: DeepSeekV41Image, hidden: int) -> np.ndarray:
