@@ -6,6 +6,7 @@
 
 #include "ckernel.h"
 #include "ckernel_defs.h"
+#include "ckernel_sfpu_relu.h"
 #include "cmath_common.h"
 #include "sfpu/ckernel_sfpu_converter.h"
 
@@ -14,10 +15,20 @@ using namespace sfpi;
 namespace ckernel {
 namespace sfpu {
 
-inline void prelu_init() { math::reset_counters(p_setrwc::SET_ABD_F); }
+// prelu is the leaky_relu row with the slope as the parameter: it runs the SFPLOADMACRO program of
+// _lrelu_loadmacro_ (ckernel_sfpu_relu.h), which prelu_init writes.
+inline void prelu_init() {
+    math::reset_counters(p_setrwc::SET_ABD_F);
+#ifndef DISABLE_SFPLOADMACRO
+    _lrelu_loadmacro_init_();
+#endif
+}
 
 template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
 inline void calculate_prelu(const uint value) {
+#ifndef DISABLE_SFPLOADMACRO
+    _lrelu_loadmacro_(ITERATIONS, value);
+#else
     // SFPU microcode
     vFloat init = Converter::as_float(value);
 
@@ -29,6 +40,7 @@ inline void calculate_prelu(const uint value) {
         dst_reg[0] = a;
         dst_reg++;
     }
+#endif
 }
 }  // namespace sfpu
 }  // namespace ckernel
