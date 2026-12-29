@@ -74,15 +74,15 @@ void kernel_main() {
         writes_expected++;
     }
 
-    uint32_t batch_input_tile_offset = ag_worker_id;
-    uint32_t global_tile_index = 0;
-    uint32_t tiles_per_batch = input_tensor_Wt * input_tensor_Ht;
+    uint32_t batch_input_start_page = 0;
+    uint32_t batch_output_start_page = 0;
     uint32_t sem_target = 0;
 
     uint32_t M_tiles_per_core = div_up(input_tensor_Ht, mm_cores_y);
     uint32_t M_blocks_per_core = div_up(M_tiles_per_core, mm_block_ht);
 
     for (uint32_t b_idx = 0; b_idx < num_batches; b_idx++) {
+        uint32_t global_tile_index = 0;
         for (uint32_t m_block_iter = 0; m_block_iter < M_blocks_per_core; m_block_iter++) {
             // Send out local
             uint32_t input_chunk_start_tile = global_tile_index;
@@ -94,7 +94,7 @@ void kernel_main() {
                 read_chunk(
                     noc_obj,
                     input_chunk_start_tile,
-                    batch_input_tile_offset,
+                    batch_input_start_page,
                     dfb_output,
                     tiles_in_current_chunk,
                     actual_chunk_w,
@@ -156,7 +156,7 @@ void kernel_main() {
                             read_chunk(
                                 noc_obj,
                                 input_chunk_start_tile,
-                                batch_input_tile_offset,
+                                batch_output_start_page,
                                 dfb_output,
                                 tiles_in_current_chunk,
                                 actual_chunk_w,
@@ -187,7 +187,8 @@ void kernel_main() {
             }
             global_tile_index = last_input_chunk_start_tile;
         }
-        batch_input_tile_offset += tiles_per_batch;
+        batch_input_start_page += input_tensor_Wt * input_tensor_Ht;
+        batch_output_start_page += output_tensor_Wt * input_tensor_Ht;
     }
     out_ready_sem.set(0);
 }

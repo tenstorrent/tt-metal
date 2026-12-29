@@ -25,12 +25,13 @@ FORCE_INLINE uint32_t worker_tiles_in_chunk(uint32_t tiles_in_chunk, uint32_t wo
 }
 
 // Reads this worker's tiles of a chunk, from the output tensor (a received slice) or the input tensor (the local one).
-// Must cut the chunk into the same packets as write_chunk, the consumer of dfb_output.
+// batch_start_page is the batch's first page in the tensor it reads. Must cut the chunk into the same packets as
+// write_chunk, the consumer of dfb_output.
 template <typename Dfb, typename InputAccessor, typename OutputAccessor>
 FORCE_INLINE void read_chunk(
     const Noc& noc_obj,
     uint32_t& chunk_start_tile,
-    uint32_t worker_tile_offset,
+    uint32_t batch_start_page,
     Dfb& dfb_output,
     uint32_t tiles_in_chunk,
     uint32_t chunk_width,
@@ -59,8 +60,8 @@ FORCE_INLINE void read_chunk(
 
     uint32_t subchunk_start_row = chunk_start_row;
     uint32_t subchunk_end_row = chunk_start_row + subchunk_height - 1;
-    uint32_t worker_chunk_row = chunk_start_row + (worker_tile_offset / chunk_width);
-    uint32_t worker_chunk_col = chunk_start_col + (worker_tile_offset % chunk_width);
+    uint32_t worker_chunk_row = chunk_start_row + (ag_worker_core_id / chunk_width);
+    uint32_t worker_chunk_col = chunk_start_col + (ag_worker_core_id % chunk_width);
     if (worker_chunk_row > subchunk_end_row) {
         advance_subchunk(worker_chunk_row, subchunk_start_row, subchunk_end_row, subchunk_height_stride);
     }
@@ -86,7 +87,7 @@ FORCE_INLINE void read_chunk(
                 input_tensor_Ht);
             if (tile_id >= 0) {
                 const CoreLocalMem<uint8_t> dst(l1_write_addr);
-                const uint32_t page_id = tile_id;
+                const uint32_t page_id = batch_start_page + tile_id;
                 if (read_output) {
                     noc_obj.async_read(output_accessor, dst, page_size, {.page_id = page_id}, {});
                 } else {
@@ -104,12 +105,13 @@ FORCE_INLINE void read_chunk(
 }
 
 // Sends this worker's tiles of a chunk to the neighbour's output tensor when send_remote, and writes them to this
-// device's when write_local. Then signals the neighbour's reader that the chunk landed.
+// device's when write_local; batch_start_page is the batch's first page in it. Then signals the neighbour's reader that
+// the chunk landed.
 template <typename Dfb, typename OutputAccessor, typename FabricSenderType>
 FORCE_INLINE void write_chunk(
     const Noc& noc_obj,
     uint32_t& chunk_start_tile,
-    uint32_t worker_tile_offset,
+    uint32_t batch_start_page,
     Dfb& dfb_output,
     uint32_t tiles_in_chunk,
     uint32_t chunk_width,
@@ -144,8 +146,8 @@ FORCE_INLINE void write_chunk(
 
     uint32_t subchunk_start_row = chunk_start_row;
     uint32_t subchunk_end_row = chunk_start_row + subchunk_height - 1;
-    uint32_t worker_chunk_row = chunk_start_row + (worker_tile_offset / chunk_width);
-    uint32_t worker_chunk_col = chunk_start_col + (worker_tile_offset % chunk_width);
+    uint32_t worker_chunk_row = chunk_start_row + (ag_worker_core_id / chunk_width);
+    uint32_t worker_chunk_col = chunk_start_col + (ag_worker_core_id % chunk_width);
     if (worker_chunk_row > subchunk_end_row) {
         advance_subchunk(worker_chunk_row, subchunk_start_row, subchunk_end_row, subchunk_height_stride);
     }
@@ -174,7 +176,7 @@ FORCE_INLINE void write_chunk(
                 output_tensor_Wt,
                 input_tensor_Ht);
             if (tile_id >= 0) {
-                tile_ids[valid_tiles++] = tile_id;
+                tile_ids[valid_tiles++] = batch_start_page + tile_id;
             }
         }
 

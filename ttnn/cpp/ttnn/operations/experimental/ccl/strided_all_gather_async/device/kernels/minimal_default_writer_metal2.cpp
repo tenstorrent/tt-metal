@@ -76,16 +76,19 @@ void kernel_main() {
         mux_connection.open();
     }
 
-    // Template holds the max-arity payload/chunk layout
-    uint64_t scatter_dummy_addrs[NOC_SCATTER_WRITE_MAX_CHUNKS] = {0, 0, 0, 0};
-    uint16_t scatter_init_chunk_sizes[NOC_SCATTER_WRITE_MAX_CHUNKS - 1] = {
-        static_cast<uint16_t>(page_size), static_cast<uint16_t>(page_size), static_cast<uint16_t>(page_size)};
-    fabric_unicast_noc_scatter_write_set_state<
-        UnicastScatterWriteUpdateMask::ChunkSizes | UnicastScatterWriteUpdateMask::PayloadSize>(
-        pkt_scatter_hdr,
-        static_cast<uint8_t>(unicast_route_info.distance_in_hops),
-        NocUnicastScatterCommandHeader(scatter_dummy_addrs, scatter_init_chunk_sizes, max_tiles_per_packet),
-        page_size * max_tiles_per_packet);
+    // Template holds the max-arity payload/chunk layout. One-tile packets (Float32) go as unicast writes instead: a
+    // scatter write needs at least 2 chunks.
+    if constexpr (max_tiles_per_packet >= NOC_SCATTER_WRITE_MIN_CHUNKS) {
+        uint64_t scatter_dummy_addrs[NOC_SCATTER_WRITE_MAX_CHUNKS] = {0, 0, 0, 0};
+        uint16_t scatter_init_chunk_sizes[NOC_SCATTER_WRITE_MAX_CHUNKS - 1] = {
+            static_cast<uint16_t>(page_size), static_cast<uint16_t>(page_size), static_cast<uint16_t>(page_size)};
+        fabric_unicast_noc_scatter_write_set_state<
+            UnicastScatterWriteUpdateMask::ChunkSizes | UnicastScatterWriteUpdateMask::PayloadSize>(
+            pkt_scatter_hdr,
+            static_cast<uint8_t>(unicast_route_info.distance_in_hops),
+            NocUnicastScatterCommandHeader(scatter_dummy_addrs, scatter_init_chunk_sizes, max_tiles_per_packet),
+            page_size * max_tiles_per_packet);
+    }
 
     fabric_unicast_noc_unicast_write_set_state<UnicastWriteUpdateMask::PayloadSize>(
         pkt_unicast_hdr, static_cast<uint8_t>(unicast_route_info.distance_in_hops), nullptr, page_size);
@@ -128,8 +131,7 @@ void kernel_main() {
         writes_expected++;
     }
 
-    uint32_t batch_output_tile_offset = ag_worker_id;
-    uint32_t global_tile_index = 0;
+    uint32_t batch_output_start_page = 0;
     uint32_t output_tiles_per_batch = output_tensor_Wt * output_tensor_Ht;
 
     uint32_t M_tiles_per_core = div_up(input_tensor_Ht, mm_cores_y);
@@ -137,6 +139,7 @@ void kernel_main() {
 
     // Write out the local slice to both DRAM and forward and backward
     for (uint32_t b_idx = 0; b_idx < num_batches; b_idx++) {
+        uint32_t global_tile_index = 0;
         for (uint32_t m_block_iter = 0; m_block_iter < M_blocks_per_core; m_block_iter++) {
             // Send out local
             uint32_t input_chunk_start_tile = global_tile_index;
@@ -148,7 +151,7 @@ void kernel_main() {
                 write_chunk(
                     noc_obj,
                     input_chunk_start_tile,
-                    batch_output_tile_offset,
+                    batch_output_start_page,
                     dfb_output,
                     tiles_in_current_chunk,
                     actual_chunk_w,
@@ -201,7 +204,7 @@ void kernel_main() {
                     write_chunk(
                         noc_obj,
                         input_chunk_start_tile,
-                        batch_output_tile_offset,
+                        batch_output_start_page,
                         dfb_output,
                         tiles_in_current_chunk,
                         actual_chunk_w,
@@ -228,7 +231,7 @@ void kernel_main() {
             }
             global_tile_index = input_chunk_start_tile;
         }
-        batch_output_tile_offset += output_tiles_per_batch;
+        batch_output_start_page += output_tiles_per_batch;
     }
 
     noc_obj.async_write_barrier();
