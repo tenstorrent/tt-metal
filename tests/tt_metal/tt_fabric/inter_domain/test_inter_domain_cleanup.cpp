@@ -1848,7 +1848,10 @@ TEST_F(InterDomainSourceDrop, ReplacesAFailedDomain) {
         EXPECT_THAT(
             error_of([&] { d.connect_all({cable}, probe_id, std::chrono::seconds(5)); }),
             HasSubstr("still drops packets from domain"));
+        const uint32_t arrived = d.arrivals(0);
         end_inter_domain_source_drop(*d.mesh, d.peer);
+        std::this_thread::sleep_for(kSettle);
+        EXPECT_EQ(d.arrivals(0), arrived) << "a packet of the failed domain outlived its drain";
     }
     d.step("drained");
     if (d.is_failed()) {
