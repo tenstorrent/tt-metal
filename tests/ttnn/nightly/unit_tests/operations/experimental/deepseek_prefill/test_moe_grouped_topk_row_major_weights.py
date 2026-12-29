@@ -107,7 +107,7 @@ def test_row_major_weights_fresh_bindings_and_old_trace(device, memory_config, i
 
             # Clear the captured outputs so a replay using the wrong output binding cannot pass.
             for out, dtype in zip(captured, (ttnn.bfloat16, ttnn.uint16)):
-                zeros = torch.zeros(out.shape, dtype=torch.int16 if dtype == ttnn.uint16 else torch.bfloat16)
+                zeros = torch.zeros(tuple(out.shape), dtype=torch.int16 if dtype == ttnn.uint16 else torch.bfloat16)
                 ttnn.copy_host_to_device_tensor(ttnn.from_torch(zeros, dtype=dtype, layout=out.layout), out)
             ttnn.execute_trace(device, trace, cq_id=0, blocking=True)
             for a, b in zip(expected, captured):
