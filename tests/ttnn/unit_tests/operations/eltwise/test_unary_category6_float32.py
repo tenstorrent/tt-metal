@@ -589,7 +589,7 @@ def test_tanh_sigmoid_accurate(device, ttnn_op, golden_fn, fast_and_approximate_
     input_tensor = generate_float32_bits()
 
     tt_in = to_float32_tt_tensor(input_tensor, device)
-    golden = golden_fn(input_tensor)
+    golden = golden_fn(input_tensor.double()).float()
 
     result = ttnn.to_torch(ttnn_op(tt_in, fast_and_approximate_mode=fast_and_approximate_mode))
 
@@ -635,7 +635,7 @@ def test_sigmoid(device, vector_mode, mode):
         input_tensor = input_tensor.reshape(4096, 16)
 
     tt_in = to_float32_tt_tensor(input_tensor, device)
-    golden = torch.sigmoid(input_tensor)
+    golden = torch.sigmoid(input_tensor.double()).float()
 
     result = ttnn.to_torch(ttnn.sigmoid(tt_in, vector_mode=vector_mode, mode=mode))
 
