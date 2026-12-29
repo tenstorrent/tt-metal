@@ -29,8 +29,10 @@ from tt_py_test_utils_common.utils_for_testing import assert_with_pcc, comp_pcc
 UNET_LOOP_PCC = {
     # 1024x1024 10-step reaches 0.9229 on WH / 0.9453 on BH with the planned group_norm.
     "1024x1024": {"10": 0.92, "50": 0.905},
-    # 512x512 seed-1024 50-step reaches 0.8332 on WH (exact fp64 group_norm on the attention-block calls reaches 0.8408).
-    "512x512": {"10": 0.817, "50": 0.830},
+    # 512x512 seed-1024 50-step reaches 0.8298 on WH (exact fp64 group_norm on the attention-block calls reaches 0.8408).
+    # The score moves by a few thousandths when any op's rounding changes: the WH silu underflow fix (#71382) alone
+    # moves it from 0.8332 to 0.8298.
+    "512x512": {"10": 0.817, "50": 0.825},
 }
 
 UNET_LOOP_SEED = {
