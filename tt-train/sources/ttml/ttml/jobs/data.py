@@ -191,4 +191,6 @@ def load_examples(provider: DatasetProvider, settings: DataSettings, *, vocab_si
             f"{len(train)} training examples do not fill one batch of {batch_size} (training_config.batch_size)"
         )
     val = validation if validation is not None and len(validation) > 0 else None
+    if val is not None:
+        validate_positive_int(settings.validation_batch_size, what="training_config.validation_batch_size")
     return Examples(train, val, batches)

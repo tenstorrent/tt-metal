@@ -38,6 +38,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Callable, Literal, Mapping, Optional
 
+import ml_dtypes
 import numpy as np
 from pydantic import ConfigDict, Field, StrictStr, field_validator, model_validator
 
@@ -73,7 +74,7 @@ DEFAULT_GRAD_ACCUM = 1
 
 
 def _check_finite_extra(value: Any, path: str) -> None:
-    if isinstance(value, (float, np.floating)) and not math.isfinite(float(value)):
+    if isinstance(value, (float, np.floating, ml_dtypes.bfloat16)) and not math.isfinite(float(value)):
         raise ValueError(f"{path} must be finite, got {value!r}")
     if isinstance(value, Mapping):
         for k, v in value.items():
@@ -376,13 +377,12 @@ def read_transformer(yaml_config: Mapping[str, Any]) -> TransformerSettings:
         except (TypeError, ValueError):
             raise ValueError(f"training_config.model_config must be a file path, got {path!r}") from None
         loaded = _load_yaml_file(path)
-        if loaded is None:
-            loaded = {}
         if not isinstance(loaded, Mapping):
             raise ValueError(f"{path} must contain a YAML mapping, got {type(loaded).__name__}")
         raw_block = loaded.get("transformer_config")
-        block = {} if raw_block is None else raw_block
-        parsed = read_block(_ModelConfigFileBlock, block, f"transformer_config of {path}")
+        if not isinstance(raw_block, Mapping):
+            raise ValueError(f"{path} must contain a 'transformer_config' mapping")
+        parsed = read_block(_ModelConfigFileBlock, raw_block, f"transformer_config of {path}")
     else:
         block = {} if inline is None else inline
         parsed = read_block(TransformerConfigBlock, block, "transformer_config")

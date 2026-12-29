@@ -11,7 +11,7 @@ A config selects SFT when its ``training_config`` has an ``sft_config`` block:
       sft_config:
         model: {provider: hf, revision: null, options: {}}    # how training_config.model_source is found
         lora: {r: 8, alpha: 16, target_modules: [q_proj, v_proj]}   # unset: every weight trains
-        data: {provider: in_memory, options: {}, shuffle: true}
+        data: {provider: <registered>, options: {}, shuffle: true}  # or pass TrainingJob(dataset=InMemoryProvider(...))
         loss: {type: cross_entropy, options: {}}              # unset: SFTTrainer's default loss
         eval_on_start: true       # validate before the first step
         eval_on_end: true         # and after the last
@@ -45,6 +45,7 @@ from .._registry import Registry
 from ..config import (
     RunSettings,
     TrainingConfigBlock,
+    _check_finite_extra,
     check_optimizer,
     lr_lambda,
     read_device,
@@ -94,6 +95,12 @@ class ModelSource(Block):
     revision: OptionalNonEmptyStr = None
     options: dict[str, Any] = Field(default_factory=dict)
 
+    @field_validator("options")
+    @classmethod
+    def _check_options_finite(cls, value: dict[str, Any]) -> dict[str, Any]:
+        _check_finite_extra(value, "options")
+        return value
+
 
 class DataSource(Block):
     """``sft_config.data``: the dataset provider registered as ``provider``, given ``options``; ``shuffle`` the
@@ -103,12 +110,24 @@ class DataSource(Block):
     options: dict[str, Any] = Field(default_factory=dict)
     shuffle: StrictBool = True
 
+    @field_validator("options")
+    @classmethod
+    def _check_options_finite(cls, value: dict[str, Any]) -> dict[str, Any]:
+        _check_finite_extra(value, "options")
+        return value
+
 
 class LossSettings(Block):
     """``sft_config.loss``: the loss registered as ``type``, given ``options``."""
 
     type: NonEmptyStr
     options: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("options")
+    @classmethod
+    def _check_options_finite(cls, value: dict[str, Any]) -> dict[str, Any]:
+        _check_finite_extra(value, "options")
+        return value
 
 
 class SFTBlock(Block):
@@ -268,6 +287,8 @@ def build_trainer(
     tokenizer: Any,
     total_steps: int,
     callbacks: Sequence[Any],
+    *,
+    vocab_size: Optional[int] = None,
 ) -> Any:
     """The run's ``SFTTrainer``, on the open device: the data loaders, the optimizer and the precision it is applied
     with, the LR schedule, the loss, and validation at the start and end of the run."""
@@ -276,7 +297,7 @@ def build_trainer(
 
     run = config.run
     max_len = config.model.max_sequence_length
-    pad_id = _pad_token_id(tokenizer)
+    pad_id = _pad_token_id(tokenizer, vocab_size=vocab_size)
     # One tile-aligned length for every batch: device attention needs it, and the programs compile once.
     collate = partial(
         sft_collate_fn,
@@ -354,6 +375,8 @@ class SFTStrategy:
             if dataset is not None
             else build_dataset_provider(config.data, tokenizer, config.model.max_sequence_length)
         )
+        # Re-check after building the dataset provider in case it mutated tokenizer.pad_token_id.
+        _pad_token_id(tokenizer, vocab_size=vocab_size)
         examples = load_examples(data_provider, config.data, vocab_size=vocab_size)
         if examples.validation is not None and len(examples.validation) > 0:
             mesh.check_batch(
@@ -385,6 +408,7 @@ class SFTStrategy:
             getattr(prepared.model_provider, "tokenizer", None),
             prepared.total_steps,
             callbacks,
+            vocab_size=getattr(prepared.model_provider, "vocab_size", None),
         )
 
 

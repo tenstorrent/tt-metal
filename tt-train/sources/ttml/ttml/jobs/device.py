@@ -47,7 +47,10 @@ class MeshPlan:
         return self.mesh.axis_size("dp") if self.data_parallel else 1
 
     def check_batch(self, batch_size: int, field: str) -> None:
-        """Refuse a batch the data-parallel devices can't split evenly: each takes ``batch_size / dp_size`` rows."""
+        """Refuse a non-positive batch or one the data-parallel devices can't split evenly."""
+        from ttml.common.utils import validate_positive_int
+
+        batch_size = validate_positive_int(batch_size, what=field)
         if batch_size % self.dp_size:
             raise ValueError(
                 f"{field} ({batch_size}) must divide by the {self.dp_size} data-parallel devices of "

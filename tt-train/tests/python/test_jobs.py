@@ -204,6 +204,21 @@ def test_config_schemas_refuse_unknown_keys_and_invalid_values(expect_error):
     ).device
     assert norm_dev.mesh_shape == [1, 2] and norm_dev.device_ids == [0, 1]
 
+    # Non-finite bfloat16 scalars in optimizer and non-finite floats in schemaless options dicts are rejected.
+    import ml_dtypes
+
+    bf16_nan_cfg = job_config(optimizer={"type": "AdamW", "lr": ml_dtypes.bfloat16("nan")})
+    with expect_error(ValueError, "must be finite"):
+        read_config(bf16_nan_cfg)
+    for key in ("model", "data", "loss"):
+        opt_nan_cfg = job_config()
+        if key == "loss":
+            sft_block(opt_nan_cfg)["loss"] = {"type": "cross_entropy", "options": {"x": float("nan")}}
+        else:
+            sft_block(opt_nan_cfg).setdefault(key, {"provider": "hf"})["options"] = {"x": float("inf")}
+        with expect_error(ValueError, "must be finite"):
+            read_config(opt_nan_cfg)
+
 
 def test_training_config_defaults_and_model_config_file(tmp_path, expect_error):
     """Shared defaults match TrainingConfig, and model_config YAML files retain legacy from-scratch fields."""
@@ -241,13 +256,25 @@ def test_training_config_defaults_and_model_config_file(tmp_path, expect_error):
     with expect_error(ValueError, "not both"):
         read_config(job_config(model_config=str(model_yaml)))
 
-    # Falsy non-mapping YAML files (e.g. []) are refused rather than coerced to {}, and mixed top-level keys raise ValueError.
+    # Falsy/empty or missing-section model_config YAML files and mixed top-level keys raise ValueError.
     empty_list_yaml = tmp_path / "list.yaml"
     empty_list_yaml.write_text("[]\n")
     bad_file_cfg = job_config(model_config=str(empty_list_yaml))
     del bad_file_cfg["transformer_config"]
     with expect_error(ValueError, "must contain a YAML mapping"):
         read_config(bad_file_cfg)
+    empty_yaml = tmp_path / "empty.yaml"
+    empty_yaml.write_text("")
+    empty_cfg = job_config(model_config=str(empty_yaml))
+    del empty_cfg["transformer_config"]
+    with expect_error(ValueError, "must contain a YAML mapping"):
+        read_config(empty_cfg)
+    no_section_yaml = tmp_path / "flat.yaml"
+    no_section_yaml.write_text("model_type: llama\nmax_sequence_length: 2048\n")
+    no_section_cfg = job_config(model_config=str(no_section_yaml))
+    del no_section_cfg["transformer_config"]
+    with expect_error(ValueError, "must contain a 'transformer_config' mapping"):
+        read_config(no_section_cfg)
     with expect_error(ValueError, "must contain a YAML mapping"):
         read_config({**job_config(), "multihost_config": str(empty_list_yaml)})
     with expect_error(ValueError, "unknown top-level config key"):
@@ -520,13 +547,58 @@ def test_registry_strict_options_and_strategy_registration_guards(hf_dir, regist
     sft_block(cfg_oob_pad)["model"] = {"provider": "oob_pad"}
     refused_before_device(cfg_oob_pad, ValueError, r"pad/eos token id must be in \[0, 63\]", expect_error)
 
+    # eos_token_id fallback >= vocab_size is rejected, boundary vocab_size - 1 passes, and a DatasetProvider that
+    # mutates tokenizer.pad_token_id to an out-of-vocab ID is still caught pre-device.
+    from ttml.jobs.strategies.sft import _pad_token_id
+
+    assert _pad_token_id(SimpleNamespace(pad_token_id=None, eos_token_id=63), vocab_size=64) == 63
+    with expect_error(ValueError, r"pad/eos token id must be in \[0, 63\]"):
+        _pad_token_id(SimpleNamespace(pad_token_id=None, eos_token_id=64), vocab_size=64)
+    with expect_error(ValueError, "vocab_size"):
+        _pad_token_id(SimpleNamespace(pad_token_id=0, eos_token_id=0), vocab_size=0)
+
+    class _MutatingPadModel:
+        Options = EmptyOptions
+        exports_hf = False
+        base_model = None
+        vocab_size = 64
+
+        def __init__(self, settings, mesh):
+            self.tokenizer = SimpleNamespace(pad_token_id=None, eos_token_id=63)
+
+    class _MutatingPadDataset:
+        Options = EmptyOptions
+
+        def __init__(self, options, tokenizer, max_sequence_length):
+            tokenizer.pad_token_id = 64  # out-of-bounds pad token added by dataset provider
+
+        def train_examples(self):
+            return [{"input_ids": [1, 2], "labels": [1, 2]}] * 2
+
+        def validation_examples(self):
+            return None
+
+    register_model_provider("mut_pad_model", _MutatingPadModel)
+    register_dataset_provider("mut_pad_data", _MutatingPadDataset)
+    cfg_mut_pad = job_config(model_source=None, lora=False)
+    sft_block(cfg_mut_pad)["model"] = {"provider": "mut_pad_model"}
+    sft_block(cfg_mut_pad)["data"] = {"provider": "mut_pad_data"}
+    refused_before_device(cfg_mut_pad, ValueError, r"pad/eos token id must be in \[0, 63\]", expect_error, dataset=None)
+
+    # Pre-parsed SFTSettings with validation_batch_size <= 0 (or bool) is refused pre-device by load_examples/check_batch.
+    from dataclasses import replace as dc_replace
+
+    for bad_vbs, err_cls in ((0, ValueError), (-2, ValueError), (True, TypeError)):
+        bad_parsed = read_config(job_config(hf_dir, lora=False))
+        bad_parsed = dc_replace(bad_parsed, data=dc_replace(bad_parsed.data, validation_batch_size=bad_vbs))
+        refused_before_device(bad_parsed, err_cls, "validation_batch_size", expect_error)
+
     # Built-in cross_entropy refuses extra options, and a loss factory returning None raises TypeError.
     cfg_bad_ce = job_config(hf_dir)
     sft_block(cfg_bad_ce)["loss"] = {"type": "cross_entropy", "options": {"extra": 1}}
     refused_before_device(cfg_bad_ce, ValueError, r"loss\.options\.extra: Extra inputs", expect_error)
     register_loss("returns_none", lambda opts, ctx: None)
     cfg_none_loss = read_config(job_config(hf_dir, lora=False))
-    from dataclasses import replace as dc_replace
     from ttml.jobs import LossSettings
     from ttml.jobs.data import Examples
 
@@ -613,10 +685,10 @@ def test_registry_strict_options_and_strategy_registration_guards(hf_dir, regist
         )
 
 
-def test_load_examples_and_job_lifecycle_with_parsed_settings(registries, expect_error):
+def test_load_examples_and_job_lifecycle_with_parsed_settings(registries, caplog, expect_error):
     from ttml.jobs.data import DataSettings, load_examples
 
-    # load_examples validates arrays, object-ndarray validation splits, batch_size > 0, and InMemoryProvider guards.
+    # load_examples validates arrays, object-ndarray validation splits, vocab_size bounds, batch sizes, and guards.
     ds = DataSettings(provider="in_memory", batch_size=2, validation_batch_size=2)
     arr_provider = InMemoryProvider(
         [
@@ -624,12 +696,27 @@ def test_load_examples_and_job_lifecycle_with_parsed_settings(registries, expect
             {"input_ids": np.array([4, 5, 6], dtype=np.uint32), "labels": np.array([4, 5, 6], dtype=np.uint32)},
         ]
     )
-    assert load_examples(arr_provider, ds).batches_per_epoch == 1
+    assert load_examples(arr_provider, ds, vocab_size=7).batches_per_epoch == 1
+    with expect_error(ValueError, r"ints in \[0, 5\]"):
+        load_examples(arr_provider, ds, vocab_size=6)
+    oob_int64_arr = InMemoryProvider(
+        [{"input_ids": np.array([1, 2], dtype=np.int64), "labels": np.array([-100, 8], dtype=np.int64)}]
+    )
+    with expect_error(ValueError, r"ints in \[0, 7\]"):
+        load_examples(oob_int64_arr, DataSettings("p", 1, 1), vocab_size=8)
+    with expect_error(ValueError, r"ints in \[0,"):
+        load_examples(InMemoryProvider([{"input_ids": [-100, 1], "labels": [1, 1]}]), DataSettings("p", 1, 1))
+    for bad_vs in (0, -1, True):
+        with expect_error((TypeError, ValueError), "vocab_size"):
+            load_examples(arr_provider, ds, vocab_size=bad_vs)
     obj_val = np.empty(2, dtype=object)
     obj_val[0] = {"input_ids": [1, 2], "labels": [1, 2]}
     obj_val[1] = {"input_ids": [3, 4], "labels": [3, 4]}
     obj_prov = SimpleNamespace(train_examples=lambda: list(obj_val), validation_examples=lambda: obj_val)
     assert len(load_examples(obj_prov, ds).validation) == 2
+    for bad_vbs in (0, -2, True):
+        with expect_error((TypeError, ValueError), "validation_batch_size"):
+            load_examples(obj_prov, DataSettings("p", 2, bad_vbs))
     empty_obj_val = np.empty(0, dtype=object)
     assert (
         load_examples(
@@ -655,9 +742,12 @@ def test_load_examples_and_job_lifecycle_with_parsed_settings(registries, expect
     with expect_error(ValueError, r"must contain -100 or ints in \[0,"):
         load_examples(InMemoryProvider([{"input_ids": [1, 2], "labels": [-2, 2]}]), DataSettings("p", 1, 1))
 
-    # TrainingJob lifecycle: train() before setup(), parsed settings, callback fault isolation, post-open cleanup,
-    # and _clear_exception_frames resilience (including custom .exceptions = None).
+    # TrainingJob lifecycle: train() before setup(), auto-cleanup on re-setup, GradMode.DISABLED restoration,
+    # callback fault isolation (Exception + SystemExit isolated, KeyboardInterrupt propagates), and cleanup() never
+    # masking an actively unwinding exception when mesh.close() fails.
     events: list[str] = []
+    grad_modes_seen: list[Any] = []
+    fail_close = False
 
     class _FakeMesh:
         def open(self):
@@ -665,11 +755,14 @@ def test_load_examples_and_job_lifecycle_with_parsed_settings(registries, expect
 
         def close(self):
             events.append("close")
+            if fail_close:
+                raise OSError("wedged device on close")
 
     class _FakeStrategy:
         name = "fake"
         config_key = "fake_config"
         fail_build = False
+        fail_train = False
 
         def read_config(self, cfg):
             return SimpleNamespace(strategy="fake")
@@ -694,11 +787,30 @@ def test_load_examples_and_job_lifecycle_with_parsed_settings(registries, expect
             )
 
         def build_trainer(self, prepared, built, callbacks):
-            return SimpleNamespace(train=lambda: events.append("train"))
+            def _train():
+                grad_modes_seen.append(ttml.autograd.AutoContext.get_instance().get_gradient_mode())
+                events.append("train")
+                if self.fail_train:
+                    raise RuntimeError("train exploded")
 
-    class _BrokenCb(JobCallback):
+            return SimpleNamespace(train=_train)
+
+    class _RuntimeErrCb(JobCallback):
         def on_setup_error(self, job, exc):
-            events.append("broken_cb")
+            events.append("runtime_err_cb")
+            raise RuntimeError("broken runtime cb")
+
+        def on_train_error(self, trainer, exc):
+            events.append("train_err_cb")
+            raise RuntimeError("broken train cb")
+
+    class _SysExitCb(JobCallback):
+        def on_setup_error(self, job, exc):
+            events.append("sysexit_cb")
+            raise SystemExit(1)
+
+        def on_train_error(self, trainer, exc):
+            events.append("train_sysexit_cb")
             raise SystemExit(1)
 
     class _PlainCb(TrainerCallback):
@@ -707,26 +819,78 @@ def test_load_examples_and_job_lifecycle_with_parsed_settings(registries, expect
     strat = _FakeStrategy()
     register_strategy(strat)
     record = Record()
-    job = TrainingJob([_BrokenCb(), _PlainCb(), record])
+    job = TrainingJob([_RuntimeErrCb(), _SysExitCb(), _PlainCb(), record])
     with expect_error(RuntimeError, "setup\\(config\\) must succeed before train"):
         job.train()
-    job.setup(SimpleNamespace(strategy="fake"))
-    job.train()
-    with expect_error(RuntimeError, "runs once per setup"):
-        job.train()
-    job.cleanup()
-    job.cleanup()
-    assert events == ["open", "train", "close"]
 
-    # Post-mesh-open failure invokes broken callback + surviving record callback and closes the mesh in cleanup().
+    # Stale GradMode.DISABLED is flipped to ENABLED during the job and restored on cleanup().
+    ctx = ttml.autograd.AutoContext.get_instance()
+    orig_mode = ctx.get_gradient_mode()
+    ctx.set_gradient_mode(ttml.autograd.GradMode.DISABLED)
+    try:
+        job.setup(SimpleNamespace(strategy="fake"))
+        # Calling setup() again without explicit cleanup() auto-cleans the prior run first.
+        job.setup(SimpleNamespace(strategy="fake"))
+        job.train()
+        with expect_error(RuntimeError, "runs once per setup"):
+            job.train()
+        job.cleanup()
+        job.cleanup()
+        assert grad_modes_seen == [ttml.autograd.GradMode.ENABLED]
+        assert ctx.get_gradient_mode() == ttml.autograd.GradMode.DISABLED
+    finally:
+        ctx.set_gradient_mode(orig_mode)
+    assert events == ["open", "close", "open", "train", "close"]
+
+    # Post-mesh-open setup failure isolates both RuntimeError and SystemExit callbacks and closes mesh in cleanup().
     events.clear()
     record.events.clear()
+    caplog.clear()
     strat.fail_build = True
-    with expect_error(RuntimeError, "build failed after mesh.open"):
-        job.setup(SimpleNamespace(strategy="fake"))
-    assert events == ["open", "broken_cb"] and record.events == [("setup_error", "RuntimeError")]
+    with caplog.at_level(logging.ERROR, logger="ttml.jobs.job"):
+        with expect_error(RuntimeError, "build failed after mesh.open"):
+            job.setup(SimpleNamespace(strategy="fake"))
+    assert events == ["open", "runtime_err_cb", "sysexit_cb"]
+    assert record.events == [("setup_error", "RuntimeError")]
+    assert "_RuntimeErrCb.on_setup_error failed" in caplog.text and "_SysExitCb.on_setup_error failed" in caplog.text
     job.cleanup()
-    assert events == ["open", "broken_cb", "close"] and job.trainer is None
+    assert events == ["open", "runtime_err_cb", "sysexit_cb", "close"] and job.trainer is None
+
+    # Train failure isolates RuntimeError + SystemExit in on_train_error, and mesh.close() failure during an unwinding
+    # finally block is logged instead of masking the original train failure (while normal cleanup() still raises).
+    events.clear()
+    record.events.clear()
+    caplog.clear()
+    strat.fail_build = False
+    strat.fail_train = True
+    fail_close = True
+    with caplog.at_level(logging.ERROR, logger="ttml.jobs.job"):
+        with expect_error(RuntimeError, "train exploded"):
+            try:
+                job.setup(SimpleNamespace(strategy="fake"))
+                job.train()
+            finally:
+                job.cleanup()
+    assert events == ["open", "train", "train_err_cb", "train_sysexit_cb", "close"]
+    assert record.events == [("train_error", "train exploded")]
+    assert "mesh.close() failed during cleanup" in caplog.text
+
+    strat.fail_train = False
+    job.setup(SimpleNamespace(strategy="fake"))
+    with expect_error(OSError, "wedged device on close"):
+        job.cleanup()
+    fail_close = False
+
+    # KeyboardInterrupt in an error hook still propagates out of _fire() so Ctrl+C aborts promptly.
+    class _CtrlCCb(JobCallback):
+        def on_setup_error(self, job, exc):
+            raise KeyboardInterrupt("ctrl-c")
+
+    strat.fail_build = True
+    kb_job = TrainingJob([_CtrlCCb()])
+    with expect_error(KeyboardInterrupt, "ctrl-c"):
+        kb_job.setup(SimpleNamespace(strategy="fake"))
+    kb_job.cleanup()
 
 
 def test_import_ttml_jobs_stays_lightweight():
@@ -920,8 +1084,11 @@ def test_the_precision_block_sets_the_dtype_the_weights_train_in(hf_dir, precisi
 @pytest.mark.requires_device
 def test_gradient_checkpointing_trains_as_the_default_runner_does(hf_dir):
     """``transformer_config.runner_type: memory_efficient`` recomputes each block in the backward pass."""
+    from ttml.distributed_checkpointing import canonical_parameters
+
     runners = {"default": ttml.models.RunnerType.Default, "memory_efficient": ttml.models.RunnerType.MemoryEfficient}
     losses: dict[str, list[float]] = {}
+    final_params: dict[str, dict[str, np.ndarray]] = {}
 
     for runner, expected in runners.items():
         cfg = job_config(hf_dir, lora=False, max_steps=3, eval_on_start=False, eval_on_end=False)
@@ -931,13 +1098,19 @@ def test_gradient_checkpointing_trains_as_the_default_runner_does(hf_dir):
         try:
             job.setup(cfg)
             assert job.built.base.config.runner_type == expected
+            init = {k: v.astype(np.float32) for k, v in canonical_parameters(job.built.model)}
             job.train()
+            after = {k: v.astype(np.float32) for k, v in canonical_parameters(job.built.model)}
         finally:
             job.cleanup()
+        assert any(not np.array_equal(init[k], after[k]) for k in init), f"{runner} did not update any weight"
         losses[runner] = [rec.step_losses[step] for step, _ in rec.of("step")]
+        final_params[runner] = after
     assert len(losses["memory_efficient"]) == 3
     assert all(math.isfinite(x) and x > 0 for x in losses["default"] + losses["memory_efficient"])
     assert losses["memory_efficient"] == pytest.approx(losses["default"], rel=1e-2)
+    for name, ref in final_params["default"].items():
+        np.testing.assert_allclose(final_params["memory_efficient"][name], ref, rtol=2e-2, atol=1e-2)
 
 
 @pytest.mark.requires_device
@@ -992,15 +1165,18 @@ def test_a_non_hf_model_and_qwen3_train_through_training_job(qwen3_hf_dir, regis
 def test_a_data_parallel_run_trains_as_one_device_does(hf_dir, fresh_metal_env, skip_if_host_too_small):
     """Two devices with half of every batch each give the losses one device gives and keep replicas identical."""
     skip_if_host_too_small((1, 2), "a data-parallel run")
+    from ttml.distributed_checkpointing import canonical_parameters
 
     class Losses(JobCallback):
-        def __init__(self) -> None:
+        def __init__(self, *, check_dp_placement: bool = False) -> None:
+            self.check_dp_placement = check_dp_placement
             self.train: list[float] = []
             self.val: list[float] = []
             self.rows: set[tuple[int, ...]] = set()
             self.checked_params = 0
             self.shard_counts: set[int] = set()
             self.replica_mismatches: list[str] = []
+            self.final_trainable: dict[str, np.ndarray] = {}
 
         def on_after_forward(self, trainer, batch, loss):
             self.rows.add(tuple(shard.shape[0] for shard in ttnn.get_device_tensors(batch.input_ids.get_value())))
@@ -1012,19 +1188,27 @@ def test_a_data_parallel_run_trains_as_one_device_does(hf_dir, fresh_metal_env, 
             self.val.append(eval_loss)
 
         def on_train_end(self, trainer):
+            dp_axis = ttml.mesh().axis_index("dp") if self.check_dp_placement else None
+            trainable_names: list[str] = []
             for name, param in trainer.model.parameters().items():
                 if param.get_requires_grad():
+                    trainable_names.append(name)
                     shards = ttnn.get_device_tensors(param.get_value())
                     self.checked_params += 1
                     self.shard_counts.add(len(shards))
+                    if dp_axis is not None and ttml.sharding.shard_dim(param, dp_axis) is not None:
+                        self.replica_mismatches.append(f"{name}: sharded along dp")
                     ref = ttnn.to_torch(shards[0]).float().numpy()
                     if not np.all(np.isfinite(ref)):
                         self.replica_mismatches.append(f"{name}: non-finite")
                     for other in shards[1:]:
                         if not np.array_equal(ref, ttnn.to_torch(other).float().numpy()):
                             self.replica_mismatches.append(name)
+            self.final_trainable = {
+                k: v.astype(np.float32) for k, v in canonical_parameters(trainer.model, trainable_names)
+            }
 
-    one, two = Losses(), Losses()
+    one, two = Losses(), Losses(check_dp_placement=True)
     run_job(TrainingJob([one], dataset=provider()), job_config(hf_dir, max_steps=3))
     cfg = {**job_config(hf_dir, max_steps=3), "device_config": {"mesh_shape": [1, 2], "enable_ddp": True}}
     with fresh_metal_env((1, 2), what="a data-parallel run"):
@@ -1032,6 +1216,9 @@ def test_a_data_parallel_run_trains_as_one_device_does(hf_dir, fresh_metal_env, 
     assert one.rows == {(2,)} and two.rows == {(1, 1)}
     assert one.checked_params > 0 and one.shard_counts == {1} and not one.replica_mismatches
     assert two.checked_params > 0 and two.shard_counts == {2} and not two.replica_mismatches
+    assert any(np.max(np.abs(v)) > 0 for k, v in two.final_trainable.items() if "lora_B" in k)
+    for name, ref in one.final_trainable.items():
+        np.testing.assert_allclose(two.final_trainable[name], ref, rtol=5e-2, atol=1e-2)
     assert len(two.train) == 3 and len(two.val) == 2
     assert all(math.isfinite(x) and x > 0 for x in one.train + two.train + one.val + two.val)
     # All-reduce gradient averaging across 2 bf16 replicas accumulates ~1-2% relative drift over 3 steps.
@@ -1046,20 +1233,67 @@ def test_a_tied_llama_runs_tensor_parallel_with_auto_vocab_parallel(
 ):
     """Tied-embedding Llama (like Llama-3.2-1B) trains under enable_tp: true via auto-VocabParallel."""
     skip_if_host_too_small((1, 2), "a tensor-parallel run")
+    from ttml.distributed_checkpointing import canonical_parameters
+
+    # 3 steps so step 2's partial-gradient all-reduce on lora_A feeds into step 3's forward pass.
     one_record = Record()
-    run_job(
-        TrainingJob([one_record], dataset=provider()),
-        job_config(tied_hf_dir, max_steps=2, eval_on_start=False, eval_on_end=False),
-    )
+    one_job = TrainingJob([one_record], dataset=provider())
+    try:
+        one_job.setup(job_config(tied_hf_dir, max_steps=3, eval_on_start=False, eval_on_end=False))
+        trainable_names = [n for n, p in one_job.built.model.parameters().items() if p.get_requires_grad()]
+        one_init = {k: v.astype(np.float32) for k, v in canonical_parameters(one_job.built.model, trainable_names)}
+        one_job.train()
+        one_final = {k: v.astype(np.float32) for k, v in canonical_parameters(one_job.built.model, trainable_names)}
+    finally:
+        one_job.cleanup()
     one_losses = [one_record.step_losses[step] for step, _ in one_record.of("step")]
 
+    class _TpCheck(JobCallback):
+        def __init__(self) -> None:
+            self.sharded_checked = 0
+            self.replicated_checked = 0
+            self.vocab_sharded = False
+            self.mismatches: list[str] = []
+            self.final_trainable: dict[str, np.ndarray] = {}
+
+        def on_train_end(self, trainer):
+            tp_axis = ttml.mesh().axis_index("tp")
+            tp_trainable: list[str] = []
+            for name, param in trainer.model.parameters().items():
+                shards = ttnn.get_device_tensors(param.get_value())
+                sdim = ttml.sharding.shard_dim(param, tp_axis)
+                if "tok_emb" in name and sdim == 2 and len(shards) == 2:
+                    self.vocab_sharded = True
+                if not param.get_requires_grad():
+                    continue
+                tp_trainable.append(name)
+                if len(shards) != 2:
+                    self.mismatches.append(f"{name}: expected 2 TP shards, got {len(shards)}")
+                    continue
+                if "lora_B" in name:
+                    self.sharded_checked += 1
+                    if sdim != 2:
+                        self.mismatches.append(f"{name}: expected shard dim 2, got {sdim}")
+                elif "lora_A" in name:
+                    self.replicated_checked += 1
+                    if sdim is not None:
+                        self.mismatches.append(f"{name}: expected replicated lora_A, got shard dim {sdim}")
+                    ref = ttnn.to_torch(shards[0]).float().numpy()
+                    other = ttnn.to_torch(shards[1]).float().numpy()
+                    if not (np.all(np.isfinite(ref)) and np.array_equal(ref, other)):
+                        self.mismatches.append(f"{name}: TP lora_A replicas diverged")
+            self.final_trainable = {
+                k: v.astype(np.float32) for k, v in canonical_parameters(trainer.model, tp_trainable)
+            }
+
     record = Record()
+    tp_check = _TpCheck()
     cfg = {
-        **job_config(tied_hf_dir, max_steps=2, eval_on_start=False, eval_on_end=False),
+        **job_config(tied_hf_dir, max_steps=3, eval_on_start=False, eval_on_end=False),
         "device_config": {"mesh_shape": [1, 2], "enable_tp": True},
     }
     with fresh_metal_env((1, 2), what="a tensor-parallel run"):
-        job = TrainingJob([record], dataset=provider())
+        job = TrainingJob([record, tp_check], dataset=provider())
         try:
             job.setup(cfg)
             assert job.built.base.config.embedding_placement == ttml.models.EmbeddingPlacement.VocabParallel
@@ -1067,6 +1301,13 @@ def test_a_tied_llama_runs_tensor_parallel_with_auto_vocab_parallel(
         finally:
             job.cleanup()
     tp_losses = [record.step_losses[step] for step, _ in record.of("step")]
-    assert len(tp_losses) == 2 and all(math.isfinite(x) and x > 0 for x in one_losses + tp_losses)
+    assert len(tp_losses) == 3 and all(math.isfinite(x) and x > 0 for x in one_losses + tp_losses)
+    assert tp_check.vocab_sharded and tp_check.sharded_checked > 0 and tp_check.replicated_checked > 0
+    assert not tp_check.mismatches, tp_check.mismatches
+    # Verify both lora_B and partial-gradient-synced lora_A actually moved from initialization and match 1-chip.
+    assert any(not np.array_equal(one_init[k], tp_check.final_trainable[k]) for k in one_init if "lora_A" in k)
+    assert any(np.max(np.abs(v)) > 0 for k, v in tp_check.final_trainable.items() if "lora_B" in k)
+    for name, ref in one_final.items():
+        np.testing.assert_allclose(tp_check.final_trainable[name], ref, rtol=5e-2, atol=1e-2)
     assert tp_losses == pytest.approx(one_losses, rel=2e-2)
     assert record.of("end") == [()]

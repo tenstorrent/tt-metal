@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import gc
 import logging
+import sys
 import traceback
 from typing import Any, Mapping, Optional, Sequence
 
@@ -78,6 +79,7 @@ class TrainingJob:
         self.total_steps: Optional[int] = None
         self._mesh: Any = None
         self._mesh_open = False
+        self._prev_grad_mode: Any = None
         self._trained = False
 
     @property
@@ -121,10 +123,13 @@ class TrainingJob:
         self.tokenizer = getattr(prepared.model_provider, "tokenizer", None)
         self.total_steps = prepared.total_steps
 
-        # Open the device mesh, then build the model and trainer.
+        # Open the device mesh, ensure gradients are enabled, then build the model and trainer.
         prepared.mesh.open()
         self._mesh = prepared.mesh
         self._mesh_open = True
+        ctx = ttml.autograd.AutoContext.get_instance()
+        self._prev_grad_mode = ctx.get_gradient_mode() if hasattr(ctx, "get_gradient_mode") else None
+        ctx.set_gradient_mode(ttml.autograd.GradMode.ENABLED)
         set_seed(prepared.seed)
         self.built = prepared.model_provider.build()
         self.trainer = prepared.strategy.build_trainer(prepared, self.built, self.callbacks)
@@ -153,9 +158,14 @@ class TrainingJob:
         or ``train``; the callbacks are kept for the next run."""
         mesh, mesh_open = self._mesh, self._mesh_open
         failed_exc = self._failed_exc
+        prev_grad_mode = self._prev_grad_mode
+        unwinding = sys.exc_info()[0] is not None
         if mesh_open:
             try:
-                ttml.autograd.AutoContext.get_instance().reset_graph()
+                ctx = ttml.autograd.AutoContext.get_instance()
+                ctx.reset_graph()
+                if prev_grad_mode is not None:
+                    ctx.set_gradient_mode(prev_grad_mode)
             except Exception:  # noqa: BLE001 -- nothing to reset without a device
                 pass
         self._reset()
@@ -166,4 +176,9 @@ class TrainingJob:
             gc.collect()
         finally:
             if mesh_open:
-                mesh.close()
+                try:
+                    mesh.close()
+                except Exception:  # noqa: BLE001 -- never mask an actively unwinding exception
+                    if not unwinding:
+                        raise
+                    logger.error("mesh.close() failed during cleanup\n%s", traceback.format_exc().rstrip())
