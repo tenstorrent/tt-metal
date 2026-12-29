@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
+from helpers.data_format_inference import effective_dest_acc
 from helpers.format_config import DataFormat
 from helpers.llk_params import (
     DestAccumulation,
@@ -78,7 +79,11 @@ def run_pack_tiny_tile(
     torch_format = format_dict[formats.output_format]
     golden_tensor = src_A.to(torch_format)
 
-    dest_32bit = dest_acc == DestAccumulation.Yes or formats.input_format.is_32_bit()
+    # The DEST width the kernel is built with: Float32 at dest_acc=No goes through SrcA into a 16-bit DEST.
+    dest_32bit = (
+        effective_dest_acc(formats.input_format, formats.output_format, dest_acc)
+        == DestAccumulation.Yes
+    )
     # The kernels sync DEST by halves (DstSync::SyncHalf) and give each tile a whole tile slot whatever its face
     # count, so a block has to fit in one half's slots after dest_index; past them, the next block writes over tiles
     # the packer is still packing.
