@@ -7,11 +7,10 @@ import os
 from loguru import logger
 import pytest
 from tests.tt_metal.microbenchmarks.ethernet.test_all_ethernet_links_common import (
+    is_single_chip_in_subprocess,
     process_profile_results,
     write_results_to_csv,
 )
-
-from models.common.utility_functions import is_single_chip
 
 from tracy.common import PROFILER_LOGS_DIR, PROFILER_DEVICE_SIDE_LOG
 
@@ -71,7 +70,7 @@ def run_erisc_write_worker_latency(
 
 
 # uni-direction test for eth-sender <---> eth-receiver
-@pytest.mark.skipif(is_single_chip(), reason="Unsupported on single chip systems")
+@pytest.mark.skipif(is_single_chip_in_subprocess(), reason="Unsupported on single chip systems")
 @pytest.mark.parametrize("num_packets", [1])
 @pytest.mark.parametrize("channel_count", [16])
 @pytest.mark.parametrize("num_iterations", [1])
@@ -104,7 +103,7 @@ def test_erisc_latency_uni_dir(num_packets, packet_size, channel_count, num_iter
 
 
 # uni-direction test for eth-sender <---> eth-receiver ---> worker
-@pytest.mark.skipif(is_single_chip(), reason="Unsupported on single chip systems")
+@pytest.mark.skipif(is_single_chip_in_subprocess(), reason="Unsupported on single chip systems")
 @pytest.mark.parametrize("num_packets", [1])
 @pytest.mark.parametrize("channel_count", [16])
 @pytest.mark.parametrize("disable_trid", [0])
