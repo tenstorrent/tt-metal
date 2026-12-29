@@ -4,7 +4,10 @@
 
 #pragma once
 
+#include <cmath>
+#include <limits>
 #include <span>
+#include <type_traits>
 #include <vector>
 
 #include <tt-metalium/memory/tensor/host_tensor.hpp>
@@ -26,6 +29,27 @@ namespace tt::tt_metal {
 //
 // T is the logical encode / pad element type.
 // Explicit instantiations: float, bfloat16, int32_t, uint32_t, uint16_t, uint8_t, int8_t.
+
+/**
+ * Converts a float to the element type T without undefined behavior for values T can't hold.
+ * An integer T takes the value truncated toward zero and saturated to the range of T, and NaN gives 0, so the result
+ * is the same on every host (as for the pad values of the device pad factories). Any other T takes static_cast<T>.
+ */
+template <typename T>
+T saturating_cast(float value) {
+    if constexpr (std::is_integral_v<T>) {
+        using limits = std::numeric_limits<T>;
+        if (std::isnan(value)) {
+            return 0;
+        }
+        if (value <= static_cast<float>(limits::min())) {
+            return limits::min();
+        }
+        return value >= static_cast<float>(limits::max()) ? limits::max() : static_cast<T>(value);
+    } else {
+        return static_cast<T>(value);
+    }
+}
 
 /**
  * Same as HostTensor::from_span, but the padded values are filled with **pad_value**.

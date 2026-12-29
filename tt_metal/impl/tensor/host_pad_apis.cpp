@@ -6,6 +6,7 @@
 #include <cstring>
 #include <vector>
 
+#include <tt-metalium/experimental/tensor_apis_with_pad_values.hpp>
 #include <tt-metalium/experimental/tensor_host_pad_apis.hpp>
 
 #include <tt-metalium/data_formats/bfloat16.hpp>
@@ -218,7 +219,7 @@ HostTensor pad_impl(
     const tt::tt_metal::Shape& output_padded_shape,
     const tt::tt_metal::Shape& input_tensor_start,
     float pad_value) {
-    auto pad_value_ = static_cast<T>(pad_value);
+    auto pad_value_ = saturating_cast<T>(pad_value);
     auto input_padded_shape = tensor.padded_shape();
     if (input_padded_shape.rank() < 2) {
         input_padded_shape = input_padded_shape.to_rank(2);
