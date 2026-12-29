@@ -3,15 +3,20 @@
 
 """Ergo prefill resumed on a chunk boundary through the serving runtime's grouped forward, against a full recompute.
 
-The runtime is built with ``moe_chunks`` 2 over layers 0-3 (three sliding layers and the first global one) and the
-head, on the adapter's window-only cache, and every forward goes through its packed entry ``prefill_forward``, two
-chunks per forward as the runner sends them. Slot 0 prefills the prompt ``[0, N)`` in one request: groups [0, 1] and
-[2, 3], then chunk 4 alone (partial). Slot 1 prefills ``[0, P)`` in one request and resumes at ``P`` in a second one,
-whose first forward loads the local slabs from the rings slot 1 exported at ``P``. At the even boundary ``P`` = 2
-chunks, ``group_chunks`` forms the full prompt's groups, so every MoE sums the same rows in the same order: the global
-layer's K/V over all ``N`` positions (which also covers the earlier layers' outputs), the sliding layers' exported
-rings and the trailing chunk's logits must equal slot 0's bit for bit. At the odd boundary ``P`` = 3 chunks, slot 1
-runs chunks 2, 3 and 4 alone, so its MoE sums differ; that case is logged for information and not gated.
+The runtime is built with ``moe_chunks`` 2 or 4 over layers 0-3 (three sliding layers and the first global one) and
+the head, on the adapter's window-only cache, and every forward goes through its packed entry ``prefill_forward``,
+``moe_chunks`` chunks per forward as the runner sends them from the request's first chunk. Slot 0 prefills the prompt
+``[0, N)`` in one request; slot 1 prefills ``[0, P)`` in one request and resumes at ``P`` in a second one, whose first
+forward loads the local slabs from the rings slot 1 exported at ``P``.
+
+With ``moe_chunks`` 2 the prompt is groups [0, 1] and [2, 3], then chunk 4 alone (partial). At the even boundary
+``P`` = 2 chunks, ``group_chunks`` forms the full prompt's groups; at the odd boundary ``P`` = 3 chunks, slot 1 runs
+chunks 2, 3 and 4 alone. With ``moe_chunks`` 4 the prompt is pairs [0, 1] and [2, 3], quad [4-7], then chunk 8 alone
+(partial). At the quad start ``P`` = 4 chunks slot 1 forms the full prompt's groups; at ``P`` = 6 chunks it runs
+pair [6, 7] where the full prompt ran the quad. Where the groups match, every MoE sums the same rows in the same order:
+the global layer's K/V over all ``N`` positions (which also covers the earlier layers' outputs), the sliding layers'
+exported rings and the trailing chunk's logits must equal slot 0's bit for bit. The other cases are logged for
+information and not gated.
 """
 
 import json
@@ -40,28 +45,33 @@ from models.demos.ergo_d_p.tt.tt_prefill_runtime import ErgoPrefillRuntime
 from models.demos.gpt_oss_d_p.tt.tt_prefill_runtime import TtPrefillRuntimeConfig
 
 NUM_LAYERS = 4
-MOE_CHUNKS = 2
-N_TOKENS = 4 * CHUNK_SIZE + CHUNK_SIZE // 3
 FULL, RESUMED = 0, 1
-CASES = [("even", 2 * CHUNK_SIZE, True), ("odd", 3 * CHUNK_SIZE, False)]
+# (moe_chunks, prompt chunks, name, resume chunk, gated)
+CASES = [(2, 5, "even", 2, True), (2, 5, "odd", 3, False), (4, 9, "quad-start", 4, True), (4, 9, "in-quad", 6, False)]
 
 
-def forwards(begin: int, end: int) -> list[list[PrefillChunk]]:
-    """One request's ``(start, end)`` chunks in forwards of ``MOE_CHUNKS`` consecutive chunks, as the runner packs."""
+def forwards(begin: int, end: int, moe_chunks: int) -> list[list[PrefillChunk]]:
+    """One request's ``(start, end)`` chunks in forwards of ``moe_chunks`` consecutive chunks, as the runner packs."""
     chunks = [(a, min(a + CHUNK_SIZE, end)) for a in range(begin, end, CHUNK_SIZE)]
-    return [chunks[i : i + MOE_CHUNKS] for i in range(0, len(chunks), MOE_CHUNKS)]
+    return [chunks[i : i + moe_chunks] for i in range(0, len(chunks), moe_chunks)]
 
 
 @pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
 @pytest.mark.parametrize("device_params", [DEVICE_PARAMS], indirect=True)
-@pytest.mark.parametrize("name, resume_at, gated", CASES, ids=[name for name, _, _ in CASES])
+@pytest.mark.parametrize(
+    "moe_chunks, n_chunks, name, resume_chunk, gated", CASES, ids=[f"moe-{m}-{name}" for m, _, name, _, _ in CASES]
+)
 @pytest.mark.timeout(1800)
-def test_pair_resume_matches_full_recompute(mesh_device, device_params, name, resume_at, gated):
+def test_pair_resume_matches_full_recompute(
+    mesh_device, device_params, moe_chunks, n_chunks, name, resume_chunk, gated
+):
+    n_tokens = (n_chunks - 1) * CHUNK_SIZE + CHUNK_SIZE // 3
+    resume_at = resume_chunk * CHUNK_SIZE
     config = ErgoConfig.from_model_dir(MODEL_DIR)
-    ids = json.loads(TTFT_DOC.read_text())["ids"][:N_TOKENS]
-    assert len(ids) == N_TOKENS, f"document has only {len(ids)} tokens"
-    max_seq_len = (-(-N_TOKENS // CHUNK_SIZE) + 2) * CHUNK_SIZE
-    padded = ids + [0] * (max_seq_len - N_TOKENS)
+    ids = json.loads(TTFT_DOC.read_text())["ids"][:n_tokens]
+    assert len(ids) == n_tokens, f"document has only {len(ids)} tokens"
+    max_seq_len = (-(-n_tokens // CHUNK_SIZE) + 2) * CHUNK_SIZE
+    padded = ids + [0] * (max_seq_len - n_tokens)
     runtime = ErgoPrefillRuntime(
         mesh_device,
         config,
@@ -76,7 +86,7 @@ def test_pair_resume_matches_full_recompute(mesh_device, device_params, name, re
             weight_cache_path=CACHE_ROOT,
             owns_kv_cache=False,
         ),
-        moe_chunks=MOE_CHUNKS,
+        moe_chunks=moe_chunks,
     )
     adapter = get_adapter("ergo_d_p")
     params = PrefillRunParams(
@@ -93,24 +103,24 @@ def test_pair_resume_matches_full_recompute(mesh_device, device_params, name, re
         gate_mode_name=adapter.default_gate_mode,
         kv_only_last_layer=False,
         weight_cache_path=CACHE_ROOT,
-        forward_chunks=MOE_CHUNKS,
+        forward_chunks=moe_chunks,
     )
     kv_caches = adapter.allocate_kv_cache(mesh_device=mesh_device, hf_config=config, params=params)
 
     logits = {}
-    schedule = [(FULL, forwards(0, N_TOKENS))]
-    schedule += [(RESUMED, forwards(0, resume_at)), (RESUMED, forwards(resume_at, N_TOKENS))]
+    schedule = [(FULL, forwards(0, n_tokens, moe_chunks))]
+    schedule += [(RESUMED, forwards(0, resume_at, moe_chunks)), (RESUMED, forwards(resume_at, n_tokens, moe_chunks))]
     for slot, request in schedule:
         for chunks in request:
-            last = len(chunks) == 1 and chunks[0][1] == N_TOKENS
+            last = len(chunks) == 1 and chunks[0][1] == n_tokens
             inp = runtime.make_forward_input(
-                [padded[a : a + CHUNK_SIZE] for a, _ in chunks] + [[0] * CHUNK_SIZE] * (MOE_CHUNKS - len(chunks)),
-                [a for a, _ in chunks] + [0] * (MOE_CHUNKS - len(chunks)),
+                [padded[a : a + CHUNK_SIZE] for a, _ in chunks] + [[0] * CHUNK_SIZE] * (moe_chunks - len(chunks)),
+                [a for a, _ in chunks] + [0] * (moe_chunks - len(chunks)),
             )
             out = runtime.prefill_forward(
                 inp,
                 kv_caches,
-                pad_chunks([PrefillChunk(slot, a, b) for a, b in chunks], MOE_CHUNKS),
+                pad_chunks([PrefillChunk(slot, a, b) for a, b in chunks], moe_chunks),
                 skip_lm_head=not last,
             )
             if last:
@@ -120,7 +130,7 @@ def test_pair_resume_matches_full_recompute(mesh_device, device_params, name, re
     ttnn.synchronize_device(mesh_device)
 
     bounded, rings = kv_caches[0], kv_caches.rings
-    keep = blockcyclic_positions(MESH_SHAPE[0], CHUNK_SIZE, max_seq_len) < N_TOKENS
+    keep = blockcyclic_positions(MESH_SHAPE[0], CHUNK_SIZE, max_seq_len) < n_tokens
     pairs = [] if len(logits) < 2 else [("trailing chunk logits", logits[FULL], logits[RESUMED])]
     for kv in ("k", "v"):
         for layer in range(NUM_LAYERS):
