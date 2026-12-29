@@ -1383,7 +1383,11 @@ def main():
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
 
     arr = (img[0].permute(1, 2, 0).cpu().numpy() * 255).round().astype("uint8")
-    Image.fromarray(arr).save(args.out)
+    # With --infer-align-image-size, an output in the cond image's resolution bucket takes the cond image's aspect.
+    out = proc.postprocess_outputs(
+        [Image.fromarray(arr)], [cond_list], infer_align_image_size=args.infer_align_image_size
+    )[0]
+    out.save(args.out)
     print(f"[demo_i2i] saved -> {args.out}")
     t = _mark("7_save_png", t)
     e2e_seconds = time.time() - t_start
