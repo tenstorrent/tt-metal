@@ -252,7 +252,7 @@ struct SfpuSrcsDestOp : SfpuSrcsOpBase<SfpuSrcsDestOp<MATH, LAYOUT, DEST_LAYOUT,
         std::is_same_v<typename MATH::value_type, sfpi::vFloat> &&
             std::is_same_v<layout_value_t<LAYOUT>, sfpi::vFloat> &&
             std::is_same_v<layout_value_t<DEST_LAYOUT>, sfpi::vFloat>,
-        "a Dest input is supported for float ops: an Int32 Dest tile can be sign-magnitude, SrcS is two's complement");
+        "a Dest input is supported for float ops");
 
     static void init_op() {
         if constexpr (detail::has_init_op<MATH>) {

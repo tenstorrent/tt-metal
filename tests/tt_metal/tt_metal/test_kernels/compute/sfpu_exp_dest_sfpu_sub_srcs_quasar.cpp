@@ -26,7 +26,7 @@ void kernel_main() {
     constexpr uint32_t in0_id = dfb::in;
     constexpr uint32_t in1_id = dfb::in1;
     constexpr uint32_t out_id = dfb::out;
-    using ExpOp = SfpuOp<op::Exp<>, SfpuReg::Dest, Dest<in0_id>>;  // exp on the Dest tile copied from in
+    using ExpOp = SfpuOp<op::Exp<false>, SfpuReg::Dest, Dest<in0_id>>;  // exp on the Dest tile copied from in
     // Input 0 is the Dest tile the exp left; input 1 comes from in1; the result goes to out.
     using SubOp = SfpuOp<op::Sub, SfpuReg::SrcS, Dest<in0_id>, Unpack<in1_id>, Pack<out_id>>;
 

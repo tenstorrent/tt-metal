@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Quasar SFPU compute API: SfpuOp<OP, REG, TILES...> names one op, the route it runs on and the tiles it works on; its
-// functions run it, all on the SFPU thread (TRISC3). The tile formats come from TILES at compile time. Call init()
+// functions run it, all on the SFPU TRISC (TRISC3). The tile formats come from TILES at compile time. Call init()
 // before the per-tile calls, and again after any other SFPU init.
 
 #pragma once
@@ -18,10 +18,10 @@
 #include "api/compute/compute_kernel_api.h"
 #include "ckernel_defs.h"
 #include "ckernel_sfpu_ops.h"
-#include "sfpi.h"  // sfpi::DataLayout in Dest<> is named on every thread
+#include "sfpi.h"  // sfpi::DataLayout in Dest<> is named on every TRISC
 #include "sfpu_reg.h"
 
-// Every op with a tag, on the thread that runs them. Each op header brings the math of its tags (math_for).
+// Every op with a tag, on the TRISC that runs them. Each op header brings the math of its tags (math_for).
 #ifdef TRISC_ISOLATE_SFPU
 #include "ckernel_sfpu_abs.h"
 #include "ckernel_sfpu_activations.h"
@@ -123,14 +123,6 @@
 namespace ckernel {
 
 using sfpu::SfpuReg;
-
-// The op tags are in ckernel_sfpu_ops.h; op::Exp<> defaults to the kernel's APPROX constant.
-namespace op {
-
-template <bool APPROXIMATION_MODE = APPROX>
-struct Exp;
-
-}  // namespace op
 
 // clang-format off
 /**
@@ -288,12 +280,12 @@ ALWI void sfpu_srcs_check_dfb(const DFB& dfb, const std::uint32_t dfb_id) {
 // clang-format off
 /**
  * One SFPU op on one route, on 32x32 tiles. Name it once with a using-alias and call its functions; every function
- * expands to nothing on the threads that do not run the op.
+ * expands to nothing on the TRISCs that do not run the op.
  *
  * | Template Parameter | Description                                             | Type          | Valid Range                  | Required |
  * |--------------------|---------------------------------------------------------|---------------|------------------------------|----------|
  * | OP                 | The op tag (namespace op)                               | struct        | op::*                        | True     |
- * | REG                | Dest: tiles in Dest. SrcS: the SrcS pipeline, L1 to L1  | SfpuReg       | SfpuReg::Dest, SfpuReg::SrcS | True     |
+ * | REG                | Dest: tiles in Dest. SrcS: the SrcS pipeline            | SfpuReg       | SfpuReg::Dest, SfpuReg::SrcS | True     |
  * | TILES              | Dest<>, Unpack<>, Pack<>: the tiles the op works on     | struct        | see each specialization      | True     |
  */
 // clang-format on
@@ -307,9 +299,9 @@ struct SfpuOp {
 
 // clang-format off
 /**
- * OP on Dest, on the SFPU thread (TRISC3). Call init() before the first tile(), and again after any other SFPU init.
- * Every tile() sits between tile_regs_borrow<FROM, DstClient::SFPU>() and tile_regs_return, FROM = DstClient::MATH
- * before tile_regs_commit or DstClient::PACK after tile_regs_wait.
+ * OP on Dest, on the SFPU TRISC (TRISC3). Every tile() sits between tile_regs_borrow<FROM, DstClient::SFPU>() and
+ * tile_regs_return, FROM = DstClient::MATH before tile_regs_commit or DstClient::PACK after tile_regs_wait. init()
+ * needs no loan; where the MATH TRISC also runs SFPU ops (*_tile), call it inside the loan.
  *
  * | Template Parameter | Description                                                    | Type | Valid Range                               | Required |
  * |--------------------|----------------------------------------------------------------|------|-------------------------------------------|----------|
@@ -328,9 +320,9 @@ struct SfpuOp<OP, SfpuReg::Dest, DEST> {
 
     // clang-format off
     /**
-     * Run a one-input op on one Dest tile, in place, or a fill into it. DST must be acquired via *acquire_dst*
-     * and the SFPU thread must hold the Dest loan: tile_regs_borrow.
-     * An op that takes values needs vector_mode written before them: tile(idst, VectorMode::RC, value).
+     * Run a one-input op on one Dest tile, in place, or a fill into it. The SFPU TRISC must hold the Dest loan:
+     * tile_regs_borrow. An op that takes values needs vector_mode written before them:
+     * tile(idst, VectorMode::RC, value).
      * The kernel packs from the result layout of the tag, which can differ from the loaded one (a typecast).
      *
      * Return value: None
@@ -356,8 +348,8 @@ struct SfpuOp<OP, SfpuReg::Dest, DEST> {
     // clang-format off
     /**
      * Run a two-input op on two Dest tiles, writing a third (odst may equal idst0 or idst1; Mask and MaskPosinf
-     * are cheaper with odst == idst0). DST must be acquired via *acquire_dst* and the SFPU thread must hold the Dest
-     * loan: tile_regs_borrow. An op that takes values needs vector_mode written before them:
+     * are cheaper with odst == idst0). The SFPU TRISC must hold the Dest loan: tile_regs_borrow. An op that takes
+     * values needs vector_mode written before them:
      * tile(idst0, idst1, odst, VectorMode::RC, value).
      * The kernel packs from the result layout of the tag, which can differ from the loaded one (Quant, Dequant).
      *
@@ -415,8 +407,8 @@ private:
 
 // clang-format off
 /**
- * OP on the SrcS pipeline, on the SFPU thread (TRISC3), every input from L1. Call init() first. Per tile: unpack() and
- * pack() take the L1 tiles, then tile() runs the op on them. Int32 tiles are two's complement in SrcS, as in the DFB.
+ * OP on the SrcS pipeline, on the SFPU TRISC (TRISC3), every input from L1. Call init() first. Per tile: unpack() and
+ * pack() take the L1 tiles, then tile() runs the op on them. Int32 tiles are two's complement, as in the DFB.
  *
  * | Template Parameter | Description                                                         | Type   | Valid Range                                     | Required |
  * |--------------------|---------------------------------------------------------------------|--------|-------------------------------------------------|----------|
@@ -555,7 +547,7 @@ struct SfpuOp<OP, SfpuReg::SrcS, DEST, Unpack<IN_DFB_ID>, Pack<OUT_DFB_ID>> {
 
     // clang-format off
     /**
-     * Run the op with Dest tile idst as input 0. The SFPU thread must hold the Dest loan: tile_regs_borrow.
+     * Run the op with Dest tile idst as input 0. The SFPU TRISC must hold the Dest loan: tile_regs_borrow.
      *
      * Return value: None
      *
