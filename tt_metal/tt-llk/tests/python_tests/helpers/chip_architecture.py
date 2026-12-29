@@ -157,7 +157,7 @@ def no_simulator_architecture_error():
 def pcie_architecture():
     """Arch of UMD logical device 0, the card the harness runs on, or None on a cardless host.
 
-    ``enumerate_devices()`` is BDF order and honors ``TT_VISIBLE_DEVICES``, so index 0 is
+    ``enumerate_tt_devices()`` is BDF order and honors ``TT_VISIBLE_DEVICES``, so index 0 is
     exalens device 0. That is not the lowest ``/dev/tenstorrent/N``. Reading the arch opens
     that device and issues GET_DEVICE_INFO; it does not initialize the chip or start tt-exalens.
     Cached because the plugin asks again, to check the session against the card it will run on.
@@ -166,11 +166,11 @@ def pcie_architecture():
 
     device = None
     try:
-        device_ids = tt_umd.PCIDevice.enumerate_devices()
+        device_ids = tt_umd.enumerate_tt_devices()
         if not device_ids:
             return None
         device = f"/dev/tenstorrent/{device_ids[0]}"
-        umd_arch = tt_umd.PCIDevice.read_device_info(device).get_arch()
+        umd_arch = tt_umd.get_tt_device_arch(device_ids[0])
     except Exception as exc:
         # A card in reset, or one this user cannot open, fails here rather than enumerating away.
         raise RuntimeError(
