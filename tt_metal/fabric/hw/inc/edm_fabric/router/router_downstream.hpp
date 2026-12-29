@@ -651,38 +651,20 @@ FORCE_INLINE void init_downstreams(Downstreams<VC, CREDIT_VC>& downstreams, cons
     });
 }
 
-// One inline NoC write of the connection open, as connection::open_start and open_finish issue it (L1 destination,
-// posted except on Blackhole, the worker handshake NoC). Out of line and never cloned: open_downstream's four writes
-// share one body instead of inlining four.
-__attribute__((noinline, noclone, optimize("Os"))) void open_write(uint64_t addr, uint32_t value) {
-    constexpr bool posted = !is_blackhole_arch;
-    noc_inline_dw_write<InlineWriteDst::L1, posted>(addr, value, 0xf, tt::tt_fabric::worker_handshake_noc);
-}
-
 // Opens the connection at dense index `dense` of `args`: registers this router with the downstream as its producer,
 // its credits to go to `credit_register` (this router's local copy of the downstream's free slots). One body for every
-// connection. It is connection::open_start then open_finish (adapters/fabric_adapter_utils.hpp), write for write, in
-// their order, and must stay in step with them: the credit address, the teardown address and this core's NoC XY to the
-// downstream's worker location info, a read barrier, then the registration word, and finally the local teardown
-// semaphore cleared.
+// connection.
 __attribute__((noinline, optimize("Os"))) void open_downstream(
     const DownstreamArgs& args, uint32_t dense, uint32_t credit_register) {
+    // Blackhole opens router-to-router connections with non-posted writes.
+    constexpr bool posted = !is_blackhole_arch;
     const uint32_t x = dense_noc_x(args, dense);
     const uint32_t y = dense_noc_y(args, dense);
     const uint32_t teardown_sem = args.teardown_sems[dense];
-    const size_t location_info = args.location_info_addrs[dense];
-    const uint64_t coord = get_noc_addr(x, y, 0);
-    const auto* info = reinterpret_cast<tt::tt_fabric::EDMChannelWorkerLocationInfo*>(location_info);
-    open_write(
-        coord | (location_info + offsetof(tt::tt_fabric::EDMChannelWorkerLocationInfo, worker_semaphore_address)),
-        credit_register);
-    open_write(coord | reinterpret_cast<uint64_t>(&info->worker_teardown_semaphore_address), teardown_sem);
-    open_write(
-        coord | reinterpret_cast<uint64_t>(&info->worker_xy), tt::tt_fabric::WorkerXY(my_x[0], my_y[0]).to_uint32());
-    noc_async_read_barrier(tt::tt_fabric::worker_handshake_noc);
-    open_write(
-        get_noc_addr(x, y, args.registration_addrs[dense]), tt::tt_fabric::connection_interface::open_connection_value);
-    *reinterpret_cast<volatile uint32_t*>(teardown_sem) = 0;
+    tt::tt_fabric::connection::open_start</*SEND_CREDIT_ADDR=*/false, posted, tt::tt_fabric::worker_handshake_noc>(
+        args.location_info_addrs[dense], credit_register, teardown_sem, x, y);
+    tt::tt_fabric::connection::open_finish<posted, tt::tt_fabric::worker_handshake_noc>(
+        args.registration_addrs[dense], reinterpret_cast<volatile uint32_t*>(teardown_sem), x, y);
 }
 
 // After the handshake: open each connection.
