@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <algorithm>
+#include <bit>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -108,7 +109,10 @@ void run_sdpa_tail(
     bool untilize,
     bool fp32_dest_acc,
     bool full_sync,
-    std::uint32_t num_blocks) {
+    std::uint32_t num_blocks,
+    bool inexact_scale = false) {
+    // 1/sqrt(192) loses 0.54 % when truncated to bf16; 0.5 is exact.
+    const float scale = inexact_scale ? std::bit_cast<float>(0x3d93cd3aU) : 0.5f;
     auto& cq = mesh.mesh_command_queue(0);
     const CoreCoord core{0, 0};
     constexpr std::uint32_t rounds = 3;
@@ -165,7 +169,8 @@ void run_sdpa_tail(
             .fp32_dest_acc_en = fp32_dest_acc,
             .dst_full_sync_en = full_sync,
             .math_approx_mode = false,
-            .compile_args = {rounds, block_size, num_blocks, normalize, untilize}});
+            .compile_args = {
+                rounds, block_size, num_blocks, normalize, untilize, std::bit_cast<std::uint32_t>(scale)}});
 
     std::array<std::vector<bfloat16>, 4> source{
         std::vector<bfloat16>(rounds * sdpa_tail_elements, bfloat16(0.0f)),
@@ -179,18 +184,28 @@ void run_sdpa_tail(
         for (std::uint32_t row = 0; row < sdpa_tail_rows; ++row) {
             // Unequal, row-dependent maxima exercise both branches of max and
             // both exponential weights. Vary every round to catch stale state.
-            const float worker_max = static_cast<float>(row % 3) * 0.5f - 0.5f;
-            const float previous_max = static_cast<float>((row + round) % 4) * 0.25f - 0.25f;
-            const float worker_sum = 1.0f + static_cast<float>((row + round) % 3) * 0.5f;
-            const float previous_sum = 1.5f + static_cast<float>((row + 2 * round) % 4) * 0.25f;
+            float worker_max = static_cast<float>(row % 3) * 0.5f - 0.5f;
+            float previous_max = static_cast<float>((row + round) % 4) * 0.25f - 0.25f;
+            float worker_boost = 1.0f;
+            float previous_boost = 1.0f;
+            if (inexact_scale) {
+                // One side's maximum is 192 higher, so the other side's weight is exp(-192 / sqrt(192)), about 2^-20.
+                // That side's sum and values carry 2^20, so both sides matter equally in the merge.
+                const bool worker_leads = (row + round) % 2 == 0;
+                worker_max = worker_leads ? 96.0f : -96.0f;
+                previous_max = -worker_max;
+                (worker_leads ? previous_boost : worker_boost) = 0x1p20f;
+            }
+            const float worker_sum = worker_boost * (1.0f + static_cast<float>((row + round) % 3) * 0.5f);
+            const float previous_sum = previous_boost * (1.5f + static_cast<float>((row + 2 * round) % 4) * 0.25f);
             const auto stats_index = round * sdpa_tail_elements + sdpa_tail_face_index(row, 0);
             source[0][stats_index] = bfloat16(worker_max);
             source[0][stats_index + 1] = bfloat16(worker_sum);
             source[1][stats_index] = bfloat16(previous_max);
             source[1][stats_index + 1] = bfloat16(previous_sum);
             const float maximum = std::max(worker_max, previous_max);
-            const float worker_weight = std::exp((worker_max - maximum) * 0.5f);
-            const float previous_weight = std::exp((previous_max - maximum) * 0.5f);
+            const float worker_weight = std::exp((worker_max - maximum) * scale);
+            const float previous_weight = std::exp((previous_max - maximum) * scale);
             const float denominator = worker_sum * worker_weight + previous_sum * previous_weight;
             golden_stats[stats_index] = maximum;
             golden_stats[stats_index + 1] = denominator;
@@ -199,9 +214,11 @@ void run_sdpa_tail(
                     const auto source_index =
                         (round * tiles + tile) * sdpa_tail_elements + sdpa_tail_face_index(row, col);
                     const auto worker_value = bfloat16(
+                        worker_boost *
                         static_cast<float>(static_cast<int>((tile * 23 + row * 11 + col + round * 7) % 61) - 30) /
                         16.0f);
                     const auto previous_value = bfloat16(
+                        previous_boost *
                         static_cast<float>(static_cast<int>((tile * 13 + row * 3 + col * 7 + round * 17) % 53) - 26) /
                         16.0f);
                     source[2][source_index] = worker_value;
@@ -275,12 +292,14 @@ void run_sdpa_tail(
 // across chunks. Layout 0 preserves the original shared K/V defaults; layout 1
 // preserves separate V; layout 2 stores [K, padding, V, padding] in each row.
 // chunk_tiles is the K-chunk length in tiles, which is also the OV matmul's kt_dim.
-template <bool test_correction_fidelity = false, std::uint32_t chunk_tiles = 2>
+template <bool test_correction_fidelity = false, std::uint32_t chunk_tiles = 2, bool test_inexact_scale = false>
 void run_sdpa_merged_kv(distributed::MeshDevice& mesh, std::uint32_t layout, bool full_sync) {
     auto& cq = mesh.mesh_command_queue(0);
     const CoreCoord core{0, 0};
     constexpr std::uint32_t rounds = 3;
-    constexpr std::uint32_t chunks = test_correction_fidelity ? 3 : 2;
+    constexpr std::uint32_t chunks = test_inexact_scale ? 6 : test_correction_fidelity ? 3 : 2;
+    // ln(4) / 20 loses 0.67 % when truncated to bf16. 0.5 is exact.
+    constexpr float scale = test_inexact_scale ? std::bit_cast<float>(0x3d8df4e0U) : 0.5f;
     constexpr std::uint32_t qk_tiles = 2;
     constexpr std::uint32_t v_tiles = 2;
     constexpr std::uint32_t width = qk_tiles * 32;
@@ -320,7 +339,14 @@ void run_sdpa_merged_kv(distributed::MeshDevice& mesh, std::uint32_t layout, boo
                 .set_page_size(cb, full_tile_bytes));
     }
     const std::vector<std::uint32_t> args{
-        rounds, chunks, layout, row_tiles, v_offset, test_correction_fidelity, chunk_tiles};
+        rounds,
+        chunks,
+        layout,
+        row_tiles,
+        v_offset,
+        test_correction_fidelity,
+        chunk_tiles,
+        std::bit_cast<std::uint32_t>(scale)};
     const auto reader = CreateKernel(
         program,
         "tests/tt_metal/tt_metal/test_kernels/dataflow/reader_sdpa_merged_kv.cpp",
@@ -359,12 +385,17 @@ void run_sdpa_merged_kv(distributed::MeshDevice& mesh, std::uint32_t layout, boo
         return (row / 16 * 2 + col / 16) * 256 + row % 16 * 16 + col % 16;
     };
     auto q_value = [](std::uint32_t round, std::uint32_t row, std::uint32_t dim) {
-        if constexpr (test_correction_fidelity) {
+        if constexpr (test_correction_fidelity || test_inexact_scale) {
             return dim == row + round ? 1.0f : 0.0f;
         }
         return static_cast<float>(static_cast<int>((round * 3 + row * 7 + dim * 5) % 17) - 8) / 16.0f;
     };
     auto k_value = [](std::uint32_t round, std::uint32_t token, std::uint32_t dim) {
+        if constexpr (test_inexact_scale) {
+            // Every chunk raises the running max by 20, which divides the earlier chunks' weights by 4. These maxima
+            // survive the LoFi QK matmul.
+            return 20.0f * static_cast<float>(token / (chunk_tiles * 32));
+        }
         if constexpr (test_correction_fidelity) {
             // Uniform scores and exactly representable Q/K avoid LoFi operand
             // truncation. The second chunk raises the scaled max by 2.5; the
@@ -388,6 +419,10 @@ void run_sdpa_merged_kv(distributed::MeshDevice& mesh, std::uint32_t layout, boo
                 return static_cast<float>(8u << ((dim + round) % 4));
             }
             return chunk_index == 1 ? 0.0f : static_cast<float>(1 + (dim + round) % 2) / 8.0f;
+        }
+        if constexpr (test_inexact_scale) {
+            // Only chunk 0 contributes to the output, so all five rescales of it show up there.
+            return token < chunk_tiles * 32 ? static_cast<float>(8u << ((dim + round) % 4)) : 0.0f;
         }
         return layout == 0 ? k_value(round, token, dim)
                            : 0.5f + static_cast<float>((round * 11 + token * 3 + dim * 7) % 23) / 16.0f;
@@ -417,11 +452,11 @@ void run_sdpa_merged_kv(distributed::MeshDevice& mesh, std::uint32_t layout, boo
                 for (std::uint32_t dim = 0; dim < width; ++dim) {
                     scores[token] += q_value(round, row, dim) * k_value(round, token, dim);
                 }
-                scores[token] *= 0.5;
+                scores[token] *= scale;
             }
             const double maximum = *std::max_element(scores.begin(), scores.end());
-            // The chunk API reports the maximum before applying the 0.5 scale.
-            golden_max[round * sdpa_tail_rows + row] = maximum / 0.5;
+            // The chunk API reports the maximum before applying the scale.
+            golden_max[round * sdpa_tail_rows + row] = maximum / scale;
             double denominator = 0.0;
             for (auto& score : scores) {
                 score = std::exp(score - maximum);
@@ -543,6 +578,21 @@ TEST_F(LLKBlackholeSingleCardFixture, SdpaTailShortFaceProducerAndUntilize) {
             }
         }
     }
+}
+
+// The corrections that rescale an earlier partial result by exp((old_max - new_max) * scale) must use the fp32 scale:
+// with its bf16 truncation these two tests are several times over their tolerances.
+TEST_F(LLKBlackholeSingleCardFixture, SdpaTailMergeUsesFp32Scale) {
+    for (const bool normalize : {false, true}) {
+        for (const bool fp32_dest_acc : {false, true}) {
+            SCOPED_TRACE(::testing::Message() << "normalize=" << normalize << ", fp32_dest_acc=" << fp32_dest_acc);
+            run_sdpa_tail(*devices_.at(0), normalize, false, fp32_dest_acc, false, 1, true);
+        }
+    }
+}
+
+TEST_F(LLKBlackholeSingleCardFixture, SdpaChunkRescaleUsesFp32Scale) {
+    run_sdpa_merged_kv<false, 2, true>(*devices_.at(0), 1, false);
 }
 
 TEST_F(LLKBlackholeSingleCardFixture, SdpaChunkMergedKvAndDefaultLayouts) {

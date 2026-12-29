@@ -14,7 +14,7 @@ void kernel_main() {
     constexpr bool normalize = get_compile_time_arg_val(3);
     constexpr bool untilize = get_compile_time_arg_val(4);
     constexpr bool dense = untilize;
-    constexpr std::uint32_t scale = 0x3f000000;  // 0.5f
+    constexpr std::uint32_t scale = get_compile_time_arg_val(5);
     constexpr auto worker_ms = tt::CBIndex::c_0;
     constexpr auto previous_ms = tt::CBIndex::c_1;
     constexpr auto worker_l = tt::CBIndex::c_2;
