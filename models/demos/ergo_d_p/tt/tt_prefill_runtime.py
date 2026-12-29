@@ -231,6 +231,9 @@ class ErgoPrefillRuntime(TtPrefillRuntime):
         if self.config.is_last_rank:
             return outs[0] if outs else None
         outs += [ttnn.zeros_like(outs[0]) for _ in chunks[len(real) :]]
+        if len(outs) == 1:
+            # A one-tensor concat returns its input.
+            return outs[0]
         out = ttnn.concat(outs, dim=2, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         for part in outs:
             part.deallocate(True)
@@ -301,7 +304,7 @@ class ErgoPrefillRuntime(TtPrefillRuntime):
         callback = on_layer_complete if sink is not None else None
         if self.expert_swaps is not None:
             self.expert_swaps.before_chunk()
-        if len(chunks) == 1:
+        if len(chunks) == 1 and real:
             out = self.model.prefill_forward(
                 xs[0],
                 self.rope_indexed[chunk_size],

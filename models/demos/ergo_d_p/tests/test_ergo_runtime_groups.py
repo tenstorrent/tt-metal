@@ -6,7 +6,9 @@ forward writes and publishes around the model, and the adapter's opt-in.
 
 ``ErgoPrefillRuntime.prefill_forward`` splits the runner's forward into each slot's run of chunks and the run by
 ``group_chunks``; a group goes through ``prefill_forward_group`` and every other chunk through the one-chunk path. The
-model, metadata writes and ring copies are stand-ins that record their calls.
+model, metadata writes and ring copies are stand-ins that record their calls. The ttnn stand-in aliases as ttnn does: a
+slice over a tensor's whole extent and a concat of one tensor return that tensor, so freeing the input or the parts
+frees the result, and any use of a freed tensor raises as a deallocated device tensor would.
 """
 
 from types import SimpleNamespace
@@ -26,13 +28,33 @@ SLIDING = [True, True, False]
 
 
 class Tensor:
-    """A device-tensor stand-in naming where it came from; ``deallocate`` marks it freed."""
+    """A device-tensor stand-in naming where it came from; ``deallocate`` frees it and ``use`` refuses a freed one."""
 
     def __init__(self, name, rows=ROWS):
         self.name, self.shape, self.freed = name, [1, 1, rows], False
 
     def deallocate(self, force=True):
         self.freed = True
+
+    def use(self):
+        if self.freed:
+            raise RuntimeError(f"Tensor {self.name} is not allocated")
+        return self
+
+
+def fake_slice(t, begin, end, memory_config):
+    """``ttnn.slice``: the input itself over its whole extent, else a new tensor."""
+    t.use()
+    if not any(begin) and list(end) == t.shape:
+        return t
+    return Tensor(f"{t.name}[{begin[2] // ROWS}]", rows=end[2] - begin[2])
+
+
+def fake_concat(ts, dim, memory_config):
+    """``ttnn.concat``: a lone input itself, else a new tensor."""
+    if len(ts) == 1:
+        return ts[0].use()
+    return Tensor("+".join(t.use().name for t in ts), rows=sum(t.shape[dim] for t in ts))
 
 
 class Model:
@@ -42,7 +64,7 @@ class Model:
         self.calls, self.ccl = calls, None
 
     def prefill_forward(self, x, rope, kv, metadata, slot_start, skip_lm_head, on_layer_complete):
-        self.calls.append(("forward", [x.name], [slot_start]))
+        self.calls.append(("forward", [x.use().name], [slot_start]))
         for i in range(len(SLIDING)):
             if on_layer_complete is not None:
                 on_layer_complete(i)
@@ -50,7 +72,7 @@ class Model:
 
     def prefill_forward_group(self, xs, rope, kv, metadatas, slot_starts, on_layer_complete):
         assert len(metadatas) == len(xs)
-        self.calls.append(("group", [x.name for x in xs], slot_starts))
+        self.calls.append(("group", [x.use().name for x in xs], slot_starts))
         for i in range(len(SLIDING)):
             if on_layer_complete is not None:
                 on_layer_complete(i)
@@ -60,12 +82,14 @@ class Model:
         self.calls.append(("padding", [(c.actual_start, c.actual_end) for c in chunks]))
 
 
-def make_runtime(monkeypatch, moe_chunks=2, sink=True, swaps=True):
+def make_runtime(monkeypatch, moe_chunks=2, sink=True, swaps=True, is_first_rank=True, is_last_rank=True):
     """A runtime over stand-ins, recording calls in order, with a window-only cache of two slots."""
     calls = []
     fake_ttnn = SimpleNamespace(
         DRAM_MEMORY_CONFIG=None,
-        slice=lambda t, begin, end, memory_config: Tensor(f"{t.name}[{begin[2] // ROWS}]"),
+        slice=fake_slice,
+        concat=fake_concat,
+        zeros_like=lambda t: Tensor("zeros", rows=t.use().shape[2]),
         deallocate=lambda t: t.deallocate(),
         synchronize_device=lambda mesh_device: None,
     )
@@ -92,15 +116,15 @@ def make_runtime(monkeypatch, moe_chunks=2, sink=True, swaps=True):
         default_chunk_size=CHUNK,
         max_seq_len=64 * CHUNK,
         first_layer_idx=0,
-        is_first_rank=True,
-        is_last_rank=True,
+        is_first_rank=is_first_rank,
+        is_last_rank=is_last_rank,
     )
     runtime.hf_config, runtime.mesh_device, runtime.rope_indexed = None, None, {CHUNK: None}
     runtime.model = Model(calls)
     runtime.metadata = "one"
     runtime.group_metadata = [f"group {k}" for k in range(moe_chunks)]
     runtime.ring_end = {}
-    runtime._embed_tokens = lambda t: Tensor(f"embed {t.name}")
+    runtime._embed_tokens = lambda t: Tensor(f"embed {t.use().name}")
     runtime._layer_completion_sink = (
         SimpleNamespace(layers_completed=lambda a, b, slot, start, end: calls.append(("done", a, slot, start, end)))
         if sink
@@ -225,6 +249,34 @@ def test_one_chunk_forward_keeps_the_prefill_chunk_order(monkeypatch):
         ("forward", ["embed in"], [(0, CHUNK)]),
         ("export", 0, 2 * CHUNK),
     ]
+
+
+def test_one_chunk_packed_forward_embeds_its_input_unsliced(monkeypatch):
+    runtime, kv, calls = make_runtime(monkeypatch, moe_chunks=1)
+    inp = Tensor("in")
+    logits = runtime.prefill_forward(inp, kv, [chunk(0, 1)], skip_lm_head=False)
+    assert logits.name == "logits" and not logits.freed
+    assert forwards(calls) == [("forward", ["embed in"], [(0, CHUNK)])]
+    assert inp.freed
+
+
+@pytest.mark.parametrize("is_first_rank", [True, False], ids=["first-rank", "middle-rank"])
+@pytest.mark.parametrize(
+    "chunks, expected",
+    [
+        ([chunk(0, 1)], [("forward", ["in"], [(0, CHUNK)])]),
+        ([chunk(0, 1), PrefillChunk(0, 0, 0)], [("forward", ["in[0]"], [(0, CHUNK)])]),
+    ],
+    ids=["one-chunk", "one-chunk-and-empty"],
+)
+def test_later_rank_packed_forward_returns_a_live_activation(monkeypatch, is_first_rank, chunks, expected):
+    runtime, kv, calls = make_runtime(
+        monkeypatch, moe_chunks=len(chunks), is_first_rank=is_first_rank, is_last_rank=False
+    )
+    out = runtime.prefill_forward(Tensor("in", rows=len(chunks) * ROWS), kv, chunks)
+    assert not out.freed and out.shape == [1, 1, len(chunks) * ROWS]
+    prefix = "embed " if is_first_rank else ""
+    assert forwards(calls) == [(op, [prefix + name for name in names], starts) for op, names, starts in expected]
 
 
 def test_packed_forward_refuses_a_headed_group(monkeypatch):
