@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <numeric>
 #include <string>
 #include <vector>
 
@@ -18,8 +19,63 @@
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
+#include "ttnn/operations/core/program_cache_l1.hpp"
 
 namespace ttnn::prim {
+
+uint32_t ConcatProgramFactory::quasar_sticks_per_batch(
+    const ConcatParams& operation_attributes, const ConcatInputs& tensor_args) {
+    using namespace tt::tt_metal;
+    const auto& input = tensor_args.input_tensors.front();
+    auto* device = input.device();
+    if (device->arch() != tt::ARCH::QUASAR || input.layout() != Layout::ROW_MAJOR ||
+        operation_attributes.output_mem_config.is_sharded() ||
+        std::ranges::any_of(tensor_args.input_tensors, [](const Tensor& t) { return t.is_sharded(); })) {
+        return 0;
+    }
+    const uint32_t dim = operation_attributes.dim;
+    const uint32_t last_dim = input.padded_shape().rank() - 1;
+    uint32_t stick_elements = 0;
+    uint32_t num_sticks = 0;
+    for (const auto& t : tensor_args.input_tensors) {
+        const auto& shape = t.padded_shape();
+        const uint32_t sticks_of_input =
+            std::accumulate(shape.cbegin(), shape.cbegin() + last_dim, 1u, std::multiplies<>());
+        stick_elements = dim == last_dim ? stick_elements + shape[-1] : shape[-1];
+        num_sticks = dim == last_dim ? sticks_of_input : num_sticks + sticks_of_input;
+    }
+    // A core with fewer sticks does not win back the bookkeeping of the batches and the write barrier at the end.
+    constexpr uint32_t min_sticks_per_core_to_batch = 4;
+    const auto& sub_core_grids = operation_attributes.sub_core_grids;
+    const auto grid = device->compute_with_storage_grid_size();
+    const uint32_t num_cores = sub_core_grids.has_value() ? sub_core_grids->num_cores() : grid.x * grid.y;
+    if (num_sticks <= (min_sticks_per_core_to_batch - 1) * num_cores) {
+        return 0;
+    }
+    // Off the last dim a batch ends with an input's run, so runs of one stick would make batches of one.
+    if (dim != last_dim) {
+        const auto& shape = input.padded_shape();
+        const uint32_t num_blocks = std::accumulate(shape.cbegin(), shape.cbegin() + dim, 1u, std::multiplies<>());
+        if (num_sticks < 2 * tensor_args.input_tensors.size() * num_blocks) {
+            return 0;
+        }
+    }
+    // DRAM alignment is the largest a DFB entry can have, so this is an upper bound of the entry size.
+    const uint64_t entry_bytes = tt::align(
+        uint64_t{stick_elements} * input.element_size(), device->allocator()->get_alignment(BufferType::DRAM));
+    // The DFB holds two batches, at most 64 KB; sticks over 16 KB are not batched.
+    constexpr uint32_t max_sticks_per_batch = 8;
+    constexpr uint64_t max_batch_bytes = 32 * 1024;
+    uint32_t sticks = max_sticks_per_batch;
+    while (sticks > 1 && sticks * entry_bytes > max_batch_bytes) {
+        sticks /= 2;
+    }
+    // L1 is asked last, so that the program hash does not change with L1 where sticks are not batched anyway.
+    if (sticks < 2 || 2 * sticks * entry_bytes > ttnn::operations::core::usable_program_l1_capacity(device)) {
+        return 0;
+    }
+    return sticks;
+}
 
 ttnn::device_operation::ProgramArtifacts ConcatProgramFactory::create_program_artifacts(
     const ConcatParams& operation_attributes, const ConcatInputs& tensor_args, Tensor& tensor_return_value) {
@@ -152,9 +208,16 @@ ttnn::device_operation::ProgramArtifacts ConcatProgramFactory::create_program_ar
     if (num_input_pages * single_page_size > l1_budget) {
         num_input_pages = 1;
     }
+    // A batch of sticks per read barrier, so that a stick does not wait a full DRAM round trip; the writer drains
+    // one batch while the reader fills the other.
+    const uint32_t sticks_per_batch = quasar_sticks_per_batch(operation_attributes, tensor_args);
+    const bool batch_sticks = sticks_per_batch != 0;
+    if (batch_sticks) {
+        num_input_pages = 2 * sticks_per_batch;
+    }
 
-    // The staging buffer the reader fills a page at a time and the writer drains: one locked FIFO
-    // producer and one locked FIFO consumer, so a plain 1:1 DFB.
+    // The staging buffer the reader fills a page, or a batch of sticks, at a time and the writer drains: one
+    // locked FIFO producer and one locked FIFO consumer, so a plain 1:1 DFB.
     DataflowBufferSpec src0_dfb{
         .unique_id = SRC0_DFB,
         .entry_size = single_page_size,
@@ -226,6 +289,10 @@ ttnn::device_operation::ProgramArtifacts ConcatProgramFactory::create_program_ar
     if (rm_layout && dim == num_dims - 1) {
         reader_defines.emplace("WIDTH_CONCAT", "1");
     }
+    KernelSpec::CompileTimeArgs reader_compile_time_args;
+    if (batch_sticks) {
+        reader_compile_time_args = {{"sticks_per_batch", sticks_per_batch}, {"dfb_entries", num_input_pages}};
+    }
 
     // One TensorBinding per input, plus a TensorBindingSequence over them. The reader picks which
     // input a page comes from with a value it advances at run time, so it needs the bindings
@@ -264,10 +331,12 @@ ttnn::device_operation::ProgramArtifacts ConcatProgramFactory::create_program_ar
 
     KernelSpec reader_spec{
         .unique_id = READER,
-        .source = rm_layout ? "ttnn/cpp/ttnn/operations/data_movement/concat/device/kernels/dataflow/"
-                              "reader_concat_stick_layout_interleaved_start_id.cpp"
-                            : "ttnn/cpp/ttnn/operations/data_movement/concat/device/kernels/dataflow/"
-                              "reader_concat_interleaved_start_id.cpp",
+        .source = batch_sticks ? "ttnn/cpp/ttnn/operations/data_movement/concat/device/kernels/dataflow/"
+                                 "reader_concat_stick_layout_interleaved_start_id_batched.cpp"
+                  : rm_layout  ? "ttnn/cpp/ttnn/operations/data_movement/concat/device/kernels/dataflow/"
+                                 "reader_concat_stick_layout_interleaved_start_id.cpp"
+                               : "ttnn/cpp/ttnn/operations/data_movement/concat/device/kernels/dataflow/"
+                                 "reader_concat_interleaved_start_id.cpp",
         .compiler_options = {.defines = std::move(reader_defines)},
         .dfb_bindings =
             {
@@ -278,6 +347,7 @@ ttnn::device_operation::ProgramArtifacts ConcatProgramFactory::create_program_ar
                 },
             },
         .tensor_bindings = std::move(reader_tensor_bindings),
+        .compile_time_args = std::move(reader_compile_time_args),
         .runtime_arg_schema =
             {
                 // Slot 0's name follows each reader's own local: the tiled reader counts tiles, the
@@ -292,16 +362,27 @@ ttnn::device_operation::ProgramArtifacts ConcatProgramFactory::create_program_ar
     // Both writers are Metal 2.0 forks of shared donor kernels that live beside their originals in
     // other ops' directories. Their binding names and argument sets are the forks' interface, not
     // this op's choice.
+    //
+    // Batched sticks use the writer that flushes per page and waits for the write acks once at the end. A stick may
+    // be shorter than its aligned DFB entry, so PAGE_BYTES gives that writer the bytes to write from each entry.
+    const bool stick_writer = rm_layout && !batch_sticks;
+    KernelSpec::CompilerOptions::Defines writer_defines;
+    if (batch_sticks) {
+        writer_defines.emplace("ENTRIES_PER_PAGE", "1");
+        writer_defines.emplace("PAGE_BYTES", std::to_string(output.mesh_buffer().page_size()));
+    }
     KernelSpec writer_spec{
         .unique_id = WRITER,
-        .source = rm_layout ? "ttnn/cpp/ttnn/kernel/dataflow/writer_unary_stick_layout_interleaved_start_id_metal2.cpp"
-                            : "ttnn/cpp/ttnn/operations/eltwise/unary/device/kernels/dataflow/"
-                              "writer_unary_interleaved_start_id_metal2.cpp",
+        .source = stick_writer
+                      ? "ttnn/cpp/ttnn/kernel/dataflow/writer_unary_stick_layout_interleaved_start_id_metal2.cpp"
+                      : "ttnn/cpp/ttnn/operations/eltwise/unary/device/kernels/dataflow/"
+                        "writer_unary_interleaved_start_id_metal2.cpp",
+        .compiler_options = {.defines = std::move(writer_defines)},
         .dfb_bindings =
             {
                 DFBBinding{
                     .dfb_spec_name = SRC0_DFB,
-                    .accessor_name = rm_layout ? "out0" : "out",
+                    .accessor_name = stick_writer ? "out0" : "out",
                     .endpoint_type = DFBEndpointType::CONSUMER,
                 },
             },
@@ -311,8 +392,8 @@ ttnn::device_operation::ProgramArtifacts ConcatProgramFactory::create_program_ar
             },
         .runtime_arg_schema =
             {
-                .runtime_arg_names = rm_layout ? Group<std::string>{"stick_size", "num_sticks", "start_id"}
-                                               : Group<std::string>{"num_pages", "start_id"},
+                .runtime_arg_names = stick_writer ? Group<std::string>{"stick_size", "num_sticks", "start_id"}
+                                                  : Group<std::string>{"num_pages", "start_id"},
             },
         .hw_config = ttnn::create_writer_datamovement_config(),
     };
@@ -398,7 +479,7 @@ ttnn::device_operation::ProgramArtifacts ConcatProgramFactory::create_program_ar
         reader_varargs.insert(reader_varargs.end(), page_id_per_tensor.cbegin(), page_id_per_tensor.cend());
         reader_run_args.advanced_options.runtime_varargs.emplace(core, std::move(reader_varargs));
 
-        if (rm_layout) {
+        if (stick_writer) {
             AddRuntimeArgsForNode(
                 writer_run_args.runtime_arg_values,
                 core,
