@@ -509,8 +509,8 @@ ttsl::hash::hash_t UnaryDeviceOperation::compute_program_hash(
         dst_shard_vol,
         // The DRAM read flow selects kernel defines, dataflow buffers and semaphores.
         get_dram_read_plan(attributes.op_chain, input_tensor, output_spec, attributes.worker_grid).flow,
-        // The thread count selects kernel threads, defines and dataflow buffer depths.
-        keeps_one_thread(attributes.op_chain, input_tensor, output_spec, attributes.worker_grid));
+        // The thread plan selects kernel threads, defines and dataflow buffer depths.
+        get_thread_plan(attributes.op_chain, input_tensor, output_spec, attributes.worker_grid));
 }
 
 bool UnaryDeviceOperation::skip_launch(

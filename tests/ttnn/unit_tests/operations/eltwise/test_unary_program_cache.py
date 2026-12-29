@@ -14,7 +14,7 @@ The unary operation uses 3 ProgramFactory variants:
 compute_program_hash() hashes:
   TILE layout:  args, input tensor_layout, output tensor_layout,
                 input/output resolved sharding geometry, src/dst shard volumes,
-                DRAM read flow, one-thread choice (Quasar hardswish)
+                DRAM read flow, thread plan (Quasar)
   ROW_MAJOR:    args, input tensor_layout, output tensor_layout, padded_shape,
                 input/output resolved sharding geometry, src/dst shard volumes
 
@@ -43,7 +43,7 @@ the sharded path's borrowed input/output dataflow buffers.
 For TILE layout, volume is NOT hashed, so differently-shaped calls share one
 cache entry and override_runtime_arguments re-applies the new shape's work split
 on the hit. The exceptions are a tile count that changes the DRAM read flow, one that
-crosses Quasar hardswish's limit of 4 tiles per core, which selects the thread count, and
+crosses a tiles-per-core limit of get_thread_plan (Quasar), which selects the thread count, and
 an interleaved TILE tensor overpadded past its tile boundary: its Alignment resolves to
 the padded H/W rather than the tile dims,
 so those tensors do key on padded shape and fragment per shape. Because addresses are re-derived from the actual current tensors

@@ -550,16 +550,40 @@ DramReadPlan get_dram_read_plan(
         device->num_dram_channels());
 }
 
-bool keeps_one_thread(
+ThreadPlan get_thread_plan(
     const std::vector<EltwiseUnaryWithParam>& op_chain,
     const Tensor& input,
     const tt::tt_metal::TensorSpec& output_spec,
     const tt::tt_metal::CoreRangeSet& worker_grid) {
-    // On ttsim-perf 4 compute threads are slower at up to 3 tiles per core and 0 to 8 % faster at 4.
-    constexpr uint64_t kMaxTilesPerCore = 4;
-    return input.device()->arch() == tt::ARCH::QUASAR && op_chain[0].type() == UnaryOpType::HARDSWISH &&
-           output_spec.padded_shape().volume() / output_spec.tile().get_tile_hw() <=
-               kMaxTilesPerCore * worker_grid.num_cores();
+    if (input.device()->arch() != tt::ARCH::QUASAR || op_chain.size() != 1) {
+        return ThreadPlan::FourSharedId;
+    }
+    // Most tiles per core for each plan, from ttsim-perf on DRAM interleaved tensors. Hardswish keeps one thread at 4,
+    // where 4 compute threads gain at most 8 %.
+    uint64_t one_thread_tiles = 0;
+    uint64_t two_thread_tiles = 0;
+    switch (op_chain[0].type()) {
+        case UnaryOpType::HARDSWISH: one_thread_tiles = two_thread_tiles = 4; break;
+        case UnaryOpType::HARDSIGMOID:
+        case UnaryOpType::HARDTANH:
+        case UnaryOpType::RELU6:
+        case UnaryOpType::LEAKY_RELU:
+        case UnaryOpType::SIGMOID:
+        case UnaryOpType::SILU:
+        case UnaryOpType::TANH:
+        case UnaryOpType::RECIP:
+        case UnaryOpType::SQRT:
+            one_thread_tiles = 2;
+            two_thread_tiles = 4;
+            break;
+        default: return ThreadPlan::FourSharedId;
+    }
+    const uint64_t num_tiles = output_spec.padded_shape().volume() / output_spec.tile().get_tile_hw();
+    const uint64_t num_cores = worker_grid.num_cores();
+    if (num_tiles <= one_thread_tiles * num_cores) {
+        return ThreadPlan::One;
+    }
+    return num_tiles <= two_thread_tiles * num_cores ? ThreadPlan::TwoOwnIds : ThreadPlan::FourOwnIds;
 }
 
 std::optional<UnaryShardSpecs> get_shard_specs(

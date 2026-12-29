@@ -6,6 +6,7 @@
 Unary ops on interleaved TILE tensors. On Quasar the unary factory runs the generic SFPU, identity and hardswish kernels
 on 4 reader, 4 compute and 2 writer threads per core, each taking every 4th (writers every 2nd) tile of the core's
 range; sharded and ROW_MAJOR programs, hardswish on at most 4 tiles per core, and every other arch, run one thread each.
+The ops in THREE_PLAN_OPS run one thread at up to 2 tiles per core and 2 / 2 / 2 threads at up to 4.
 A thread that skips, repeats or misplaces a tile fails here; on Quasar it hangs, so run with a timeout.
 
 Run on the Quasar simulator:
@@ -54,6 +55,23 @@ OPS = {
     ),
 }
 
+# Ops whose Quasar thread count changes above 2 and above 4 tiles per core.
+THREE_PLAN_OPS = {
+    "sigmoid": (ttnn.sigmoid, torch.sigmoid, SIGNED),
+    "silu": (ttnn.silu, torch.nn.functional.silu, SIGNED),
+    "tanh": (ttnn.tanh, torch.tanh, SIGNED),
+    "hardsigmoid": (ttnn.hardsigmoid, torch.nn.functional.hardsigmoid, SIGNED),
+    "hardtanh": (ttnn.hardtanh, torch.nn.functional.hardtanh, SIGNED),
+    "relu6": (ttnn.relu6, torch.nn.functional.relu6, SIGNED),
+    "leaky_relu": (
+        lambda t: ttnn.leaky_relu(t, negative_slope=0.1),
+        lambda x: torch.nn.functional.leaky_relu(x, 0.1),
+        SIGNED,
+    ),
+    "reciprocal": (ttnn.reciprocal, torch.reciprocal, (0.5, 10.0)),
+    "sqrt": (ttnn.sqrt, torch.sqrt, POSITIVE),
+}
+
 DTYPES = {
     ttnn.bfloat16: (torch.bfloat16, 0.9999, 0.03),
     ttnn.float32: (torch.float32, 0.99999, 1e-4),
@@ -76,7 +94,7 @@ def shape_for(device, case):
 
 
 def run(op_name, x, dtype, tensor):
-    op, reference, _ = OPS[op_name]
+    op, reference, _ = (OPS | THREE_PLAN_OPS)[op_name]
     _, pcc, tol = DTYPES[dtype]
     want = reference(x.float())
     for _ in range(2):  # the second call reuses the cached program
@@ -114,7 +132,7 @@ EXACT = {
 
 
 def random_input(op_name, shape, torch_dtype):
-    lo, hi = OPS[op_name][2]
+    lo, hi = (OPS | THREE_PLAN_OPS)[op_name][2]
     torch.manual_seed(0)
     return (torch.rand(shape) * (hi - lo) + lo).to(torch_dtype)
 
@@ -177,6 +195,43 @@ def test_unary_interleaved_threads_hardswish_cache(device, dtype, memory_config)
         entries.append(device.num_program_cache_entries())
     if device.arch() == ttnn.device.Arch.QUASAR:
         assert entries == [1, 2, 2, 2]
+
+
+# Hardswish has no 2 / 2 / 2 plan: 2 and 4 tiles per core share the one-thread program. L1, for the same grid at both.
+def test_unary_interleaved_threads_hardswish_one_thread(device):
+    grid = device.compute_with_storage_grid_size()
+    cores = grid.x * grid.y
+    device.clear_program_cache()
+    for tiles in (2 * cores, 4 * cores):
+        x = random_input("hardswish", (1, 1, 32, 32 * tiles), torch.bfloat16)
+        tensor = ttnn.from_torch(
+            x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.L1_MEMORY_CONFIG
+        )
+        run("hardswish", x, ttnn.bfloat16, tensor)
+    assert device.num_program_cache_entries() == 1
+
+
+# The largest tile count of each thread plan and the one above it, so each plan needs a program of its own. L1, as small
+# DRAM tensors run on fewer cores than the grid.
+@pytest.mark.parametrize(
+    "op_name, dtype",
+    [*((op, ttnn.bfloat16) for op in THREE_PLAN_OPS), ("relu6", ttnn.float32)],
+    ids=[*(f"{op}-bf16" for op in THREE_PLAN_OPS), "relu6-fp32"],
+)
+def test_unary_interleaved_threads_plan_cache(device, op_name, dtype):
+    grid = device.compute_with_storage_grid_size()
+    cores = grid.x * grid.y
+    device.clear_program_cache()
+    entries = []
+    for tiles in (2 * cores, 2 * cores + 1, 4 * cores, 4 * cores + 1, 2 * cores):
+        x = random_input(op_name, (1, 1, 32, 32 * tiles), DTYPES[dtype][0])
+        tensor = ttnn.from_torch(
+            x, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.L1_MEMORY_CONFIG
+        )
+        run(op_name, x, dtype, tensor)
+        entries.append(device.num_program_cache_entries())
+    if device.arch() == ttnn.device.Arch.QUASAR:
+        assert entries == [1, 2, 2, 3, 3]
 
 
 # Sharded and ROW_MAJOR programs keep one thread: their kernel branches walk every page on each thread.

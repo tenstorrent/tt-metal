@@ -85,8 +85,17 @@ DramReadPlan get_dram_read_plan(
     const tt::tt_metal::TensorSpec& output_spec,
     const tt::tt_metal::CoreRangeSet& worker_grid);
 
-// True when a Quasar hardswish has so few tiles per core that more threads cost more than they save, or gain little.
-bool keeps_one_thread(
+// Threads per core of a Quasar program that can run on several. Own IDs: each reader and writer thread has a NoC
+// transaction ID of its own.
+enum class ThreadPlan : uint8_t {
+    One,           // 1 reader, 1 compute and 1 writer thread
+    TwoOwnIds,     // 2 / 2 / 2
+    FourSharedId,  // 4 / 4 / 2, all transfers on transaction ID 0
+    FourOwnIds,    // 4 / 4 / 2
+};
+
+// Picks the plan from the op and its tiles per core; FourSharedId for ops it was not measured on.
+ThreadPlan get_thread_plan(
     const std::vector<EltwiseUnaryWithParam>& op_chain,
     const Tensor& input,
     const tt::tt_metal::TensorSpec& output_spec,
