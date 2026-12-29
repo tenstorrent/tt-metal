@@ -30,7 +30,7 @@ class ErgoModelConfig:
     HEAD_DIM = 128
     # HF Ergo already rotates interleaved pairs, as the device does.
     GOLDEN_K_HALF_SPLIT = False
-    # Half a bf16 token row; a whole number of bfp8 tiles.
+    # Half a bf16 token row, whole bfp8 tiles.
     FABRIC_PAYLOAD_SIZE = 8704
 
 

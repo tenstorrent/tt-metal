@@ -127,7 +127,7 @@ def dense_sp_attention(
         num_links=ccl_manager.num_links,
         cluster_axis=cluster_axis,
         mesh_device=mesh_device,
-        # Ring only where the axis wraps around, Linear elsewhere (op supports both).
+        # Ring only where the axis wraps around.
         topology=ttnn.get_usable_topology(cache_k, ccl_manager.topology, cluster_axis),
         ccl_core_grid_offset=ccl_manager.ring_attention_ccl_core_grid_offset,
         use_column_major_ccl=True,

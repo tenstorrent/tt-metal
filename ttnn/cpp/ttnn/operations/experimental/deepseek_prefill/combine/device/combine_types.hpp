@@ -28,7 +28,7 @@ struct CombineParams {
     bool use_fp8_combine = false;
     // RMSNorm each expert's rows while untilizing them (CombineInputs::norm_scales).
     std::optional<float> norm_epsilon;
-    // Cores of the same program that report each written expert; 0: the buffer is complete at launch.
+    // Expert writers in this program; 0: none.
     uint32_t num_expert_writers = 0;
 
     static constexpr auto attribute_names = std::forward_as_tuple(
@@ -71,11 +71,11 @@ struct CombineInputs {
     ttnn::Tensor dispatched_metadata;
     ttnn::Tensor expert_token_counts;
     ttnn::Tensor expert_region_offsets;
-    // One [1, hidden] scale per local expert, or empty without a norm.
+    // Per-expert norm scales; empty without a norm.
     std::vector<ttnn::Tensor> norm_scales;
 };
 
-// Where the routed experts report to combine: semaphore e of every core counts the writers done with local expert e.
+// Per-expert done semaphores on combine's cores.
 struct ExpertDoneTargets {
     std::vector<CoreCoord> cores;
     std::vector<uint32_t> semaphore_ids;

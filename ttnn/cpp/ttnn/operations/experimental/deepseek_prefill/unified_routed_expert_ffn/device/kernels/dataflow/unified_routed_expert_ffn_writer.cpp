@@ -642,7 +642,7 @@ void kernel_main() {
             }
         }  // end chunk loop
 #ifdef EXPERT_DONE_COMMON_RT
-        // Combine reads this expert's rows next, so they must have landed.
+        // Rows land before combine reads them.
         noc.async_write_barrier();
         constexpr uint32_t expert_done_cores = get_named_compile_time_arg_val("expert_done_cores");
         const uint32_t expert_done_core_rt = EXPERT_DONE_COMMON_RT + experts_per_chip;

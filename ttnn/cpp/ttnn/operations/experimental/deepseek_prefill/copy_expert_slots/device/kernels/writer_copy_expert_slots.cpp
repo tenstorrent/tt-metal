@@ -37,7 +37,7 @@ void kernel_main() {
     const uint32_t num_banks = get_arg_val<uint32_t>(arg++);
     const uint32_t ready_sem_addr = get_arg_val<uint32_t>(arg++);
     const uint32_t done_sem_addr = get_arg_val<uint32_t>(arg++);
-    // Chips ahead that this lane can reach, and chips behind that can reach this one.
+    // Reachable chips ahead and behind.
     const uint32_t ahead = get_arg_val<uint32_t>(arg++);
     const uint32_t behind = get_arg_val<uint32_t>(arg++);
     const uint32_t noc_y = get_arg_val<uint32_t>(arg++);
@@ -63,7 +63,7 @@ void kernel_main() {
             connection.send_payload_flush_blocking_from_address(
                 reinterpret_cast<uint32_t>(headers[0]), sizeof(PACKET_HEADER_TYPE));
         };
-        // The chip `hops` ahead sees this chip `hops` ahead of its opposite lane.
+        // Peer `hops` ahead sees us on its opposite lane.
         for (uint32_t hops = 1; hops <= ahead; ++hops) {
             send_atomic(hops, opposite_noc_x, ready_sem_addr, 1u << (kReadyBits * (hops - 1)));
         }

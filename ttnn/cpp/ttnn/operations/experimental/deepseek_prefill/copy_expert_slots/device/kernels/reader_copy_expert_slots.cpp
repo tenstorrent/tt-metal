@@ -33,7 +33,7 @@ void kernel_main() {
     const uint32_t list_l1 = get_write_ptr(cb_list);
     noc_async_read(TensorAccessor(list_args, list_addr).get_noc_addr(list_page), list_l1, list_bytes);
     noc_async_read_barrier();
-    // The list stays in L1 for both kernels: the writer never pops it.
+    // Both kernels read the list; never popped.
     cb_push_back(cb_list, 1);
 
     const auto* list = reinterpret_cast<const tt_l1_ptr CopyList*>(list_l1);

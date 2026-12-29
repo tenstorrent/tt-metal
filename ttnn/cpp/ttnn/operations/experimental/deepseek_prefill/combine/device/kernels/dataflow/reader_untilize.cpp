@@ -122,7 +122,7 @@ void kernel_main() {
     uint32_t dispatched_metadata_addr = get_arg_val<uint32_t>(rt_idx++);
     uint32_t untilizer_global_pos = get_arg_val<uint32_t>(rt_idx++);
     uint32_t total_untilizers = get_arg_val<uint32_t>(rt_idx++);
-    // Then a done semaphore per local expert, when the experts run in this program.
+    // Then per-expert done semaphores, if fused.
     constexpr uint32_t num_expert_writers = get_named_compile_time_arg_val("num_expert_writers");
     const uint32_t expert_done_rt = rt_idx;
 #if NORM

@@ -12,7 +12,7 @@
 
 namespace ttnn::experimental::prim {
 
-// Semaphore addresses are hashed: callers keep one pair for the model's lifetime.
+// Addresses are hashed: keep one semaphore pair per model.
 struct CopyExpertSlotsParams {
     uint32_t num_links;
     ttnn::ccl::Topology topology;

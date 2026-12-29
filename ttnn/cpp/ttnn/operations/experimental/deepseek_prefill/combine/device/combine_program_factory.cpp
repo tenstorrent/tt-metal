@@ -751,7 +751,7 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
             }
         }
     }
-    // One count per expert: writers skew, so a shared one could fill up early.
+    // One count per expert: writers skew.
     std::vector<uint32_t> expert_done_semaphore_ids;
     if (operation_attributes.num_expert_writers > 0) {
         for (uint32_t e = 0; e < operation_attributes.experts_per_chip; e++) {
@@ -762,7 +762,7 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
     }
 
     const bool norm = operation_attributes.norm_epsilon.has_value();
-    // The norm runs with fp32 DEST, which holds half the tiles.
+    // fp32 DEST holds half the tiles.
     const uint32_t max_block_ct_dim = norm ? 4 : 8;
     // Largest divisor of (hidden_size / 32) that is <= max_block_ct_dim.  Reader_untilize pushes tiles into
     // cb_dispatched_buffer (c_0) in chunks of this size, and the untilize compute kernel consumes
@@ -772,7 +772,7 @@ tt::tt_metal::ProgramDescriptor build_program_for_coord(
     while (full_ct_dim % block_ct_dim != 0) {
         --block_ct_dim;
     }
-    // Tiles per DRAM barrier of the norm's inputs, whole pack blocks.
+    // Norm input tiles per DRAM barrier.
     constexpr uint32_t MAX_BLOCKS_PER_NORM_READ = 8;
     constexpr uint32_t MAX_BLOCKS_PER_SCALE_READ = 4;
     const uint32_t norm_read_tiles = std::gcd(full_ct_dim, MAX_BLOCKS_PER_NORM_READ * block_ct_dim);

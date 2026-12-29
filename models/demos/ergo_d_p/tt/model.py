@@ -50,7 +50,7 @@ from .moe import ErgoMoE, label_slot
 
 CACHE_VERSION = 3
 COMPLETE_MARKER = ".complete"
-# Fabric links (lanes) per expert move, or per direction of a copy.
+# Fabric links per move, or per copy direction.
 MOVE_LINKS = 2
 # Label rows per MoE layer, dealt by token row.
 LABEL_SLICES = 8
