@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <deque>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <vector>
@@ -149,11 +150,31 @@ public:
 
 private:
     friend class Service;
+    friend class TracyClock;
     SteadyClock() = default;
+    void sample(int64_t (*read_ns)());
 
     std::mutex append_mu_;
     ClockSeries<int64_t> steady_;
     std::optional<int64_t> base_ns_;
 };
+
+#if defined(TRACY_ENABLE)
+// Translates streaming profiler TSC ticks into the native units of Tracy's host clock.
+class TracyClock {
+public:
+    void sample();
+    int64_t to_tracy_time(int64_t tsc) const noexcept;
+    int64_t timeline_ns(int64_t tsc, int64_t anchor_tracy) const noexcept;
+
+private:
+    friend TracyClock& tracy_clock();
+    TracyClock();
+
+    std::unique_ptr<SteadyClock> clock_;
+};
+
+TracyClock& tracy_clock();
+#endif
 
 }  // namespace tt::tt_metal::streaming_profiler

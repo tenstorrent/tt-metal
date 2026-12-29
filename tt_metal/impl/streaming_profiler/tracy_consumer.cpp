@@ -5,10 +5,9 @@
 #include "impl/streaming_profiler/tracy_consumer.hpp"
 
 #include "impl/streaming_profiler/capture_context.hpp"
+#include "impl/streaming_profiler/sync/clock_map.hpp"
 
 #if defined(TRACY_ENABLE)
-
-#include <algorithm>
 
 #include <fmt/format.h>
 #include <common/TracyTTDeviceData.hpp>
@@ -63,13 +62,6 @@ void TracyConsumer::operator()(const Batch& batch) {
     for (const Event& event : batch.records<Event>()) {
         push_marker(event.core(), event.descriptor().name, event.host_cycles(), event.runtime_id(), {});
     }
-}
-
-// Returns a record TSC's place on Tracy's timeline, in ns. Record TSCs and Tracy's GetTime() count the same host
-// counter, so a record's offset from a GetTime() anchor, scaled by Tracy's multiplier, is its place on the timeline.
-// Tracy takes unsigned times, so a record from before the consumer started is placed at the anchor.
-int64_t TracyConsumer::timeline_ns(int64_t tsc) const {
-    return std::max<int64_t>(0, static_cast<int64_t>(static_cast<double>(tsc - anchor_tracy_) * TracyGetTimerMul()));
 }
 
 TracyConsumer::Lane TracyConsumer::lane(const Core& core) {
@@ -157,17 +149,18 @@ const tracy::SourceLocationData* TracyConsumer::srcloc_slow(std::string_view nam
 
 void TracyConsumer::push_zone(const Core& core, std::string_view name, int64_t start_tsc, int64_t end_tsc) {
     const Lane zone_lane = lane(core);
+    const TracyClock& clock = tracy_clock();
     TracyTTPushZone(
         zone_lane.ctx,
         srcloc(name, static_cast<uint32_t>(core.processor)),
         zone_lane.thread,
-        static_cast<uint64_t>(timeline_ns(start_tsc)),
-        static_cast<uint64_t>(timeline_ns(end_tsc)));
+        static_cast<uint64_t>(clock.timeline_ns(start_tsc, anchor_tracy_)),
+        static_cast<uint64_t>(clock.timeline_ns(end_tsc, anchor_tracy_)));
 }
 
 void TracyConsumer::push_marker(
     const Core& core, std::string_view name, int64_t tsc, uint32_t runtime_id, std::span<const uint64_t> values) {
-    const int64_t timestamp_ns = timeline_ns(tsc);
+    const int64_t timestamp_ns = tracy_clock().timeline_ns(tsc, anchor_tracy_);
     const Lane marker_lane = lane(core);
     tracy::TTDeviceMarker marker;
     marker.color = kProcessorColors[static_cast<uint32_t>(core.processor)];

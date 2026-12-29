@@ -34,3 +34,28 @@ foreach(TEST_SRC ${PROFILER_TEST_SRCS})
                 ${TEST_NAME}
     )
 endforeach()
+
+if(ENABLE_TRACY)
+    add_executable(profiler_test_streaming_profiler_tracy_clock test_streaming_profiler_tracy_clock.cpp)
+    target_link_libraries(
+        profiler_test_streaming_profiler_tracy_clock
+        PRIVATE
+            tt_metal
+            Tracy::TracyClient
+            gtest_main
+    )
+    target_include_directories(
+        profiler_test_streaming_profiler_tracy_clock
+        PRIVATE
+            "$<TARGET_PROPERTY:Metalium::Metal,INCLUDE_DIRECTORIES>"
+    )
+    set_target_properties(
+        profiler_test_streaming_profiler_tracy_clock
+        PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY
+                ${PROJECT_BINARY_DIR}/test/tt_metal/tools/profiler
+            OUTPUT_NAME
+                test_streaming_profiler_tracy_clock
+    )
+    add_dependencies(metal_tests profiler_test_streaming_profiler_tracy_clock)
+endif()
