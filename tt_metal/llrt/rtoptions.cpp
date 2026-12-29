@@ -128,6 +128,7 @@ enum class EnvVarID {
     TT_METAL_FABRIC_INTER_DOMAIN,                       // Inter-domain routers on unused links leaving the domain
     TT_METAL_FABRIC_INTER_DOMAIN_DOWN_PLANES,           // Test: treat these perimeter planes' links as down
     TT_METAL_FORCE_REINIT,                              // Force context reinitialization
+    TT_METAL_RELEASE_POWER_ON_CLOSE,                    // Release chip power once the last device closes
     TT_METAL_DISABLE_FABRIC_TWO_ERISC,                  // Disable fabric 2-ERISC mode
     TT_METAL_LOG_KERNELS_COMPILE_COMMANDS,              // Log kernel compilation commands
     TT_METAL_SLOW_DISPATCH_MODE,                        // Use slow dispatch mode
@@ -286,10 +287,10 @@ enum class EnvVarID {
     // ========================================
     // FABRIC CONFIGURATION
     // ========================================
-    TT_METAL_FABRIC_PRE_ROUTER_SYNC_BARRIER_TIMEOUT_MS, // Multi-host pre-router-sync barrier timeout in milliseconds
-    TT_METAL_FABRIC_OPT_LEVEL,                          // Override fabric kernel compiler optimization level
-    TT_METAL_FABRIC_DISABLE_INTERMESH_VC,               // Carry inter-mesh traffic on VC0, with no VC1
-    TT_TOPOLOGY_SOLVER_ENGINE,                          // sat|dfs: topology mapping backend (fabric)
+    TT_METAL_FABRIC_PRE_ROUTER_SYNC_BARRIER_TIMEOUT_MS,  // Multi-host pre-router-sync barrier timeout in milliseconds
+    TT_METAL_FABRIC_OPT_LEVEL,                           // Override fabric kernel compiler optimization level
+    TT_METAL_FABRIC_DISABLE_INTERMESH_VC,                // Carry inter-mesh traffic on VC0, with no VC1
+    TT_TOPOLOGY_SOLVER_ENGINE,                           // sat|dfs: topology mapping backend (fabric)
 
     // ========================================
     // JIT BUILD CONFIGURATION
@@ -1150,6 +1151,14 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         // Default: false (normal initialization)
         // Usage: export TT_METAL_FORCE_REINIT=1
         case EnvVarID::TT_METAL_FORCE_REINIT: this->force_context_reinit = true; break;
+
+        // TT_METAL_RELEASE_POWER_ON_CLOSE
+        // Once a process has closed its last device, release the chips' power domains and drop AICLK to idle instead
+        // of holding them until the process exits. The next device open claims them back. Blackhole silicon only;
+        // skipped while watcher, DPRINT, the device profiler or the NoC debug dump is on.
+        // Default: false (power held until exit)
+        // Usage: export TT_METAL_RELEASE_POWER_ON_CLOSE=1
+        case EnvVarID::TT_METAL_RELEASE_POWER_ON_CLOSE: this->release_power_on_close = is_env_enabled(value); break;
 
         // TT_METAL_LOG_KERNELS_COMPILE_COMMANDS
         // Log kernel compilation commands for debugging.

@@ -39,6 +39,7 @@
 #include <tt-umd/firmware/firmware_info_provider.hpp>
 #include <tt-umd-workload/simulation/simulation_chip.hpp>
 #include <tt-umd/tt_device/tt_device.hpp>
+#include <tt-umd/types/power_state.hpp>
 #include <tt-umd/simulation/simulation_server_protocol.hpp>
 #include <tt-umd/system_memory/system_memory_allocator.hpp>
 #include <tt-umd/tt_device/protocol/pcie_interface.hpp>
@@ -385,6 +386,37 @@ void Cluster::initialize_device_drivers() {
                 this->iommu_enabled_ = allocator->is_user_buffer_mapping_supported();
                 this->read_only_page_pinning_supported_ = allocator->is_read_only_page_pinning_supported();
             }
+        }
+    }
+}
+
+void Cluster::release_device_power() {
+    if (this->target_type_ != TargetDevice::Silicon || device_power_released_) {
+        return;
+    }
+    vote_device_power(false);
+    device_power_released_ = true;
+}
+
+void Cluster::claim_device_power() {
+    if (!device_power_released_) {
+        return;
+    }
+    vote_device_power(true);
+    device_power_released_ = false;
+}
+
+void Cluster::vote_device_power(bool full_power) const {
+    for (const ChipId mmio_device_id : this->driver_->get_target_mmio_device_ids()) {
+        umd::TTDevice* tt_device = this->driver_->get_chip(mmio_device_id)->get_tt_device();
+        // Domains before the clock on the way up, and the clock before the domains on the way down, so the clock is
+        // never at its maximum with the domains released.
+        if (full_power) {
+            tt_device->set_power_state(umd::PowerState::HIGH);
+            tt_device->set_clock_state(umd::ClockState::BUSY);
+        } else {
+            tt_device->set_clock_state(umd::ClockState::IDLE);
+            tt_device->set_power_state(umd::PowerState::LOW);
         }
     }
 }

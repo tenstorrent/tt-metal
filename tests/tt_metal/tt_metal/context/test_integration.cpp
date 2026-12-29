@@ -517,6 +517,36 @@ TEST(MetalContextIntegrationTest, HelloWorldQueryThenCreate) {
     }
 }
 
+// With TT_METAL_RELEASE_POWER_ON_CLOSE, closing the last device releases the chips' power while the MetalEnv keeps the
+// cluster open, and the next open on the same env claims it back and runs work again.
+TEST(MetalContextIntegrationTest, ReleasePowerOnCloseThenReopen) {
+    if (std::getenv("TT_METAL_SIMULATOR") != nullptr) {
+        GTEST_SKIP() << "The power release applies to silicon only.";
+    }
+    MetalEnv env;
+    auto& env_impl = MetalEnvAccessor(env).impl();
+    const auto& cluster = env_impl.get_cluster();
+    if (cluster.get_target_device_type() != tt::TargetDevice::Silicon || cluster.arch() != tt::ARCH::BLACKHOLE ||
+        cluster.is_galaxy_cluster()) {
+        GTEST_SKIP() << "The power release is implemented for non-Galaxy Blackhole silicon only.";
+    }
+    auto& rtoptions = env_impl.get_rtoptions();
+    if (rtoptions.get_watcher_enabled() || rtoptions.get_feature_enabled(tt::llrt::RunTimeDebugFeatureDprint) ||
+        rtoptions.get_profiler_enabled() || rtoptions.get_experimental_noc_debug_dump_enabled()) {
+        GTEST_SKIP() << "The power release is skipped while debug or profiling tools are on.";
+    }
+    rtoptions.set_release_power_on_close(true);
+
+    const distributed::MeshDeviceConfig mesh_device_config(env.get_system_mesh().shape());
+    for (int cycle = 0; cycle < 2; cycle++) {
+        auto mesh_device = distributed::MeshDevice::open_mesh_device(env, mesh_device_config);
+        EXPECT_FALSE(cluster.is_device_power_released()) << "cycle " << cycle;
+        RunNoOpProgram(*mesh_device, "mesh_device after " + std::to_string(cycle) + " releases");
+        mesh_device->close();
+        EXPECT_TRUE(cluster.is_device_power_released()) << "cycle " << cycle;
+    }
+}
+
 TEST(MetalContextIntegrationTest, MockDeviceOnly) {
     ContextId context_id;
     {

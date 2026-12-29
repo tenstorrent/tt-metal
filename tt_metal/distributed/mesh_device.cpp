@@ -230,9 +230,9 @@ MeshDeviceImpl::ScopedDevices::~ScopedDevices() {
         // Catch any exceptions during device close - destructors must not throw.
         // This can happen when a device is hung and times out during close.
         try {
-            tt_metal::MetalContext::instance(context_id_)
-                .device_manager()
-                ->close_devices(devices_to_close, /*skip_synchronize=*/true);
+            auto& ctx = tt_metal::MetalContext::instance(context_id_);
+            ctx.device_manager()->close_devices(devices_to_close, /*skip_synchronize=*/true);
+            ctx.release_device_power_after_close();
         } catch (const std::exception& e) {
             log_warning(
                 LogMetal,
