@@ -575,6 +575,27 @@ TEST(TensorLayoutTests, CustomAlignmentRejectsLcmOutside32Bits) {
         ::testing::ThrowsMessage<std::exception>(::testing::HasSubstr("doesn't fit into 32 bits")));
 }
 
+// A zero alignment entry means no alignment, the same as 1: it is not used as a divisor (#58579).
+TEST(TensorLayoutTests, CustomAlignmentTreatsZeroAsOne) {
+    const auto layout_with = [](Layout page_layout, const tt::tt_metal::Alignment& alignment) {
+        return tt::tt_metal::experimental::tensor_layout_with_custom_alignment(
+            DataType::BFLOAT16, PageConfig(page_layout), DefaultMemoryConfig, alignment);
+    };
+    const Shape shape{2, 3, 30, 30};
+
+    const TensorLayout row_major = layout_with(Layout::ROW_MAJOR, tt::tt_metal::Alignment({0, 32, 32}));
+    EXPECT_EQ(row_major.get_alignment(), tt::tt_metal::Alignment({1, 32, 32}));
+    EXPECT_EQ(row_major.impl().compute_padded_shape(shape), Shape({2, 3, 32, 32}));
+
+    const TensorLayout row_major_width = layout_with(Layout::ROW_MAJOR, tt::tt_metal::Alignment({0}));
+    EXPECT_EQ(row_major_width.get_alignment(), tt::tt_metal::Alignment({1}));
+    EXPECT_EQ(row_major_width.impl().compute_padded_shape(shape), shape);
+
+    const TensorLayout tile = layout_with(Layout::TILE, tt::tt_metal::Alignment({0, 0, 0}));
+    EXPECT_EQ(tile.get_alignment(), tt::tt_metal::Alignment({1, 32, 32}));
+    EXPECT_EQ(tile.impl().compute_padded_shape(shape), Shape({2, 3, 32, 32}));
+}
+
 // A sharded memory config without a shard spec is rejected, not dereferenced.
 TEST(TensorLayoutTests, FromPaddedShapeRejectsShardedRowMajorWithoutShardSpec) {
     const MemoryConfig memory_config{TensorMemoryLayout::WIDTH_SHARDED, BufferType::L1, std::nullopt};

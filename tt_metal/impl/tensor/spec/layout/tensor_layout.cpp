@@ -97,8 +97,10 @@ void TensorLayoutImpl::initialize_alignment() {
     }
 
     ttsl::SmallVector<uint32_t> result(std::max(alignment_.size(), default_alignment.size()), 1);
+    // A zero entry asks for no alignment, as round_up treats it. Store it as 1: the lcm with the default below keeps a
+    // 0 as 0, and compute_padded_shape divides by these entries.
     for (size_t i = 0; i < alignment_.size(); i++) {
-        result[i + result.size() - alignment_.size()] = alignment_[i];
+        result[i + result.size() - alignment_.size()] = std::max<uint32_t>(alignment_[i], 1);
     }
     for (size_t i = 0; i < default_alignment.size(); i++) {
         size_t result_idx = i + result.size() - default_alignment.size();
