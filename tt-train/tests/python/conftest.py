@@ -41,9 +41,10 @@ def pytest_configure(config):
     )
 
 
-# Tests that use any of these fixtures are marked multi_device. `fresh_device_mesh` opens whatever shape
-# it is given, and nearly every test that uses it opens more than one. The other fixtures have a fixed shape.
-_MULTI_DEVICE_FIXTURES = frozenset({"tp_mesh", "fsdp_mesh", "dp_tp_mesh", "fresh_device_mesh"})
+# Tests that use any of these fixtures are marked multi_device. `fresh_device_mesh` and `fresh_metal_env` open
+# whatever shape they are given, and nearly every test that uses them opens more than one. The other fixtures have a
+# fixed shape.
+_MULTI_DEVICE_FIXTURES = frozenset({"tp_mesh", "fsdp_mesh", "dp_tp_mesh", "fresh_device_mesh", "fresh_metal_env"})
 
 
 def pytest_collection_modifyitems(config, items):
@@ -165,6 +166,37 @@ def _release_metal_env_quietly() -> None:
 
 
 @contextlib.contextmanager
+def _fresh_metal_env(shape: Sequence[int], *, what: str, require_mgd: bool = False) -> Iterator[None]:
+    """A new ``MetalEnv`` for code that opens a ``shape`` mesh itself (a training job, say), set up as
+    ``_fresh_device_mesh`` sets it up (skipped on too small a host or, with ``require_mgd``, when the host arch has
+    neither a bundled nor user-provided mesh graph descriptor) with no mesh opened; released on exit, after the code
+    under test closed its mesh."""
+    _skip_if_host_too_small(shape, what)
+    previous_mgd = os.environ.get(_MGD_ENV)
+    arch = _detect_arch()
+    mgd = _bundled_mgd(arch, shape)
+    if require_mgd and not previous_mgd and mgd is None and arch is not None:
+        pytest.skip(
+            f"{what} needs a mesh graph descriptor for arch={arch!r} shape={tuple(shape)}; "
+            f"add one under tt-train/configs/mgd/ or export {_MGD_ENV}"
+        )
+    if mgd and not previous_mgd:
+        os.environ[_MGD_ENV] = mgd
+    try:
+        try:
+            # A MetalEnv reads TT_MESH_GRAPH_DESC_PATH only when it is created, and the
+            # host-size check above has already created one.
+            _release_metal_env()
+            yield
+        except BaseException:
+            _release_metal_env_quietly()
+            raise
+        _release_metal_env()
+    finally:
+        _restore_mgd_path(previous_mgd)
+
+
+@contextlib.contextmanager
 def _fresh_device_mesh(
     shape: Sequence[int],
     axis_names: Optional[Sequence[str]] = None,
@@ -184,30 +216,9 @@ def _fresh_device_mesh(
     failure usually means live device references blocked ``ReleaseOwnership``, and the
     stale ``MetalEnv`` left behind would break later modules.
     """
-    _skip_if_host_too_small(shape, what)
-    previous_mgd = os.environ.get(_MGD_ENV)
-    arch = _detect_arch()
-    mgd = _bundled_mgd(arch, shape)
-    if require_mgd and not previous_mgd and mgd is None and arch is not None:
-        pytest.skip(
-            f"{what} needs a mesh graph descriptor for arch={arch!r} shape={tuple(shape)}; "
-            f"add one under tt-train/configs/mgd/ or export {_MGD_ENV}"
-        )
-    if mgd and not previous_mgd:
-        os.environ[_MGD_ENV] = mgd
-    try:
-        try:
-            # A MetalEnv reads TT_MESH_GRAPH_DESC_PATH only when it is created, and the
-            # host-size check above has already created one.
-            _release_metal_env()
-            ttml.open_device_mesh(ttml.Mesh(tuple(shape), tuple(axis_names)) if axis_names else tuple(shape))
-            yield ttml.mesh()
-        except BaseException:
-            _release_metal_env_quietly()
-            raise
-        _release_metal_env()
-    finally:
-        _restore_mgd_path(previous_mgd)
+    with _fresh_metal_env(shape, what=what, require_mgd=require_mgd):
+        ttml.open_device_mesh(ttml.Mesh(tuple(shape), tuple(axis_names)) if axis_names else tuple(shape))
+        yield ttml.mesh()
 
 
 @pytest.fixture
@@ -256,6 +267,15 @@ def fresh_device_mesh():
     Session-scoped so fixtures of any scope can request it.
     """
     return _fresh_device_mesh
+
+
+@pytest.fixture(scope="session")
+def fresh_metal_env():
+    """``with fresh_metal_env(shape, what=...):`` -- see ``_fresh_metal_env``.
+
+    Session-scoped so fixtures of any scope can request it.
+    """
+    return _fresh_metal_env
 
 
 # ---------------------------------------------------------------------------

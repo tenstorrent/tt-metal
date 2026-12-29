@@ -23,6 +23,7 @@ BF16_DTYPE = np.dtype(ml_dtypes.bfloat16)
 STORED_FLOAT_DTYPES: frozenset[str] = frozenset({"BF16", "F32"})
 FLOAT_INPUT_DTYPES: frozenset[np.dtype] = frozenset({BF16_DTYPE, np.dtype(np.float16), np.dtype(np.float32)})
 FINITE_RANGE_BLOCK = 2 * 1024 * 1024  # 2M elements (8 MiB float32 temporary)
+UINT32_MAX = 2**32 - 1
 NON_SEQ_ITERABLES = (str, bytes, bytearray, memoryview, Mapping)
 
 

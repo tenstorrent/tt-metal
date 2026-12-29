@@ -1,0 +1,373 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+#
+# SPDX-License-Identifier: Apache-2.0
+
+"""Supervised fine-tuning strategy: ``ttml.trainers.SFTTrainer`` on prompt/response examples.
+
+A config selects SFT when its ``training_config`` has an ``sft_config`` block:
+
+    training_config:
+      ...                         # the shared keys (ttml.jobs.config)
+      sft_config:
+        model: {provider: hf, revision: null, options: {}}    # how training_config.model_source is found
+        lora: {r: 8, alpha: 16, target_modules: [q_proj, v_proj]}   # unset: every weight trains
+        data: {provider: sst2, options: {}, shuffle: true}
+        loss: {type: cross_entropy, options: {}}              # unset: SFTTrainer's default loss
+        eval_on_start: true       # validate before the first step
+        eval_on_end: true         # and after the last
+
+Unknown keys in it are refused. ``SFTStrategy`` registers with :mod:`ttml.jobs.strategies` so :class:`TrainingJob`
+orchestrates SFT through the generic strategy contract.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from functools import partial
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional, Sequence
+
+from pydantic import Field
+
+from ttml.common.utils import UINT32_MAX
+
+from .._block import (
+    Block,
+    EmptyOptions,
+    FiniteFloat,
+    NonEmptyStr,
+    OptionalNonEmptyStr,
+    StrictBool,
+    StrictInt,
+    read_block,
+)
+from .._registry import Registry
+from ..config import (
+    RunSettings,
+    TrainingConfigBlock,
+    check_optimizer,
+    lr_lambda,
+    read_device,
+    read_transformer,
+    run_length,
+    run_settings_from_block,
+    training_block,
+)
+from ..data import DataSettings, build_dataset_provider, check_dataset_options, load_examples
+from ..device import plan_mesh
+from ..model import ModelSettings, build_model_provider, check_model_options
+from . import PreparedRun, register_strategy
+
+if TYPE_CHECKING:
+    from ttml.modules import LoraConfig
+
+    from ..data import Examples
+    from ..device import MeshPlan
+    from ..model import BuiltModel
+
+logger = logging.getLogger(__name__)
+
+BLOCK = "training_config.sft_config"
+
+
+class _LoraBlock(Block):
+    """YAML schema for ``sft_config.lora``; converted to :class:`ttml.modules.LoraConfig` in :func:`read_sft`."""
+
+    r: StrictInt = Field(gt=0)
+    alpha: FiniteFloat = Field(gt=0)
+    dropout: FiniteFloat = Field(default=0.0, ge=0.0, lt=1.0)
+    target_modules: list[NonEmptyStr] = Field(min_length=1)
+    use_rslora: StrictBool = False
+
+
+class ModelSource(Block):
+    """``sft_config.model``: the model provider that builds the model, and its ``revision`` and ``options``."""
+
+    provider: NonEmptyStr = "hf"
+    revision: OptionalNonEmptyStr = None
+    options: dict[str, Any] = Field(default_factory=dict)
+
+
+class DataSource(Block):
+    """``sft_config.data``: the dataset provider registered as ``provider``, given ``options``; ``shuffle`` the
+    training examples each epoch."""
+
+    provider: NonEmptyStr
+    options: dict[str, Any] = Field(default_factory=dict)
+    shuffle: StrictBool = True
+
+
+class LossSettings(Block):
+    """``sft_config.loss``: the loss registered as ``type``, given ``options``."""
+
+    type: NonEmptyStr
+    options: dict[str, Any] = Field(default_factory=dict)
+
+
+class SFTBlock(Block):
+    """``training_config.sft_config``, as written."""
+
+    model: ModelSource = Field(default_factory=ModelSource)
+    lora: Optional[_LoraBlock] = None
+    data: DataSource
+    loss: Optional[LossSettings] = None
+    eval_on_start: StrictBool = True
+    eval_on_end: StrictBool = True
+
+
+class SFTTrainingBlock(TrainingConfigBlock):
+    """Full ``training_config`` schema for SFT jobs (shared keys plus ``sft_config``)."""
+
+    sft_config: SFTBlock
+
+
+@dataclass(frozen=True)
+class SFTSettings:
+    """An SFT run, as ``read_sft`` reads it from its config: what each component builds from."""
+
+    model: ModelSettings
+    device: Any  # ttml.common.config.DeviceConfig
+    data: DataSettings
+    optimizer: dict
+    run: RunSettings
+    loss: Optional[LossSettings]
+    precision: Optional[dict]
+    strategy: str = "sft"
+
+
+def read_sft(yaml_config: Mapping[str, Any]) -> SFTSettings:
+    """The SFT run *yaml_config* describes, checked with no device: the shared blocks (``ttml.jobs.config``) and
+    ``sft_config``."""
+    yaml_config = dict(yaml_config)
+    tc = read_block(SFTTrainingBlock, training_block(yaml_config), "training_config")
+    block = tc.sft_config
+    if block.model.provider == "hf" and tc.model_source is None:
+        raise ValueError("training_config.model_source must name the model: a HuggingFace directory or hub id")
+
+    validation_batch_size = tc.validation_batch_size if tc.validation_batch_size is not None else max(tc.batch_size // 2, 1)
+    transformer = read_transformer(yaml_config)
+
+    lora_cfg: Optional[LoraConfig] = None
+    if block.lora is not None:
+        from ttml.modules import LoraConfig
+
+        lora_cfg = LoraConfig(
+            rank=block.lora.r,
+            alpha=block.lora.alpha,
+            target_modules=list(block.lora.target_modules),
+            use_rslora=block.lora.use_rslora,
+            lora_dropout=block.lora.dropout,
+        )
+    return SFTSettings(
+        model=ModelSettings(
+            provider=block.model.provider,
+            name=tc.model_source,
+            max_sequence_length=transformer.max_sequence_length,
+            revision=block.model.revision,
+            options=dict(block.model.options),
+            model_type=transformer.model_type,
+            runner_type=transformer.runner_type,
+            lora=lora_cfg,
+            embedding_placement=transformer.embedding_placement,
+        ),
+        device=read_device(yaml_config),
+        data=DataSettings(
+            provider=block.data.provider,
+            batch_size=tc.batch_size,
+            validation_batch_size=validation_batch_size,
+            options=dict(block.data.options),
+            shuffle=block.data.shuffle,
+        ),
+        optimizer=tc.optimizer.model_dump(),
+        run=run_settings_from_block(tc, block.eval_on_start, block.eval_on_end),
+        loss=block.loss,
+        precision=dict(tc.precision) if tc.precision is not None else None,
+    )
+
+
+@dataclass(frozen=True)
+class LossContext:
+    """What a loss factory gets besides its options."""
+
+    model: Any  # the model being trained, on the device
+    tokenizer: Any  # the model's tokenizer, or None
+    config: Any  # the strategy's parsed settings
+
+
+_LOSSES: Registry = Registry("loss", "loss.type")
+
+
+def register_loss(name: str, factory: Callable[[dict, LossContext], Callable]) -> None:
+    """Make ``loss: {type: <name>, options: {...}}`` train with ``factory(options, context)``, a callable
+    ``(logits, batch) -> loss``: ``SFTTrainer``'s ``compute_loss_func``. The loss is a scalar ``ttml.autograd.Tensor``,
+    and applying ``batch.loss_mask`` is up to it. The factory runs once the model is on the device; the name is looked
+    up before a device opens."""
+    _LOSSES.register(name, factory)
+
+
+def _builtin_cross_entropy(options: dict, context: LossContext) -> Callable:
+    """Built-in masked cross-entropy matching ``SFTTrainer``'s default loss (TP placement-aware)."""
+    import ttml
+
+    def loss(logits, batch):
+        per_token = ttml.parallel.cross_entropy_loss(logits, batch.labels, ttml.ops.ReduceType.NONE)
+        return ttml.ops.unary.mean(ttml.ops.binary.mul(per_token, batch.loss_mask))
+
+    return loss
+
+
+_builtin_cross_entropy.Options = EmptyOptions  # type: ignore[attr-defined]
+register_loss("cross_entropy", _builtin_cross_entropy)
+
+
+def loss_names() -> list[str]:
+    return _LOSSES.names()
+
+
+def check(config: SFTSettings) -> None:
+    """The strategy's checks before a device opens: the loss is registered and its options match its schema."""
+    if config.loss is not None:
+        _LOSSES.validate_options(config.loss.type, config.loss.options, f"{BLOCK}.loss.options")
+
+
+def _pad_token_id(tokenizer: Any) -> int:
+    if tokenizer is None:
+        return 0
+    pad = getattr(tokenizer, "pad_token_id", None)
+    if pad is None:
+        pad = getattr(tokenizer, "eos_token_id", None)
+    if pad is None:
+        return 0
+    from ttml.common.utils import validate_int_arg
+
+    pad_int = validate_int_arg(pad, "pad_token_id")
+    if pad_int < 0 or pad_int > UINT32_MAX:
+        raise ValueError(f"tokenizer pad/eos token id must be in [0, {UINT32_MAX}], got {pad_int}")
+    return pad_int
+
+
+def build_trainer(
+    config: SFTSettings,
+    built: "BuiltModel",
+    examples: "Examples",
+    mesh: "MeshPlan",
+    tokenizer: Any,
+    total_steps: int,
+    callbacks: Sequence[Any],
+) -> Any:
+    """The run's ``SFTTrainer``, on the open device: the data loaders, the optimizer and the precision it is applied
+    with, the LR schedule, the loss, and validation at the start and end of the run."""
+    from ttml.datasets import InMemoryDataloader, sft_collate_fn
+    from ttml.trainers import SFTConfig, SFTTrainer
+
+    run = config.run
+    max_len = config.model.max_sequence_length
+    pad_id = _pad_token_id(tokenizer)
+    # One tile-aligned length for every batch: device attention needs it, and the programs compile once.
+    collate = partial(
+        sft_collate_fn,
+        max_seq_len=max_len,
+        pad_token_id=pad_id,
+        mapper=mesh.batch_mapper(),
+        pad_to_max_seq_len=True,
+    )
+    batch_size = config.data.batch_size
+    train_loader = InMemoryDataloader(
+        examples.train, collate, batch_size=batch_size, shuffle=config.data.shuffle, drop_last=True, seed=run.seed
+    )
+    val_loader = None
+    if examples.validation:
+        val_batch = config.data.validation_batch_size
+        val_loader = InMemoryDataloader(
+            examples.validation, partial(collate, batch_size=val_batch), batch_size=val_batch, drop_last=False
+        )
+    loss = None
+    if config.loss is not None:
+        context = LossContext(model=built.model, tokenizer=tokenizer, config=config)
+        loss = _LOSSES.get(config.loss.type)(dict(config.loss.options), context)
+    return SFTTrainer(
+        built.model,
+        train_loader,
+        val_loader,
+        SFTConfig(
+            max_steps=total_steps,
+            gradient_accumulation_steps=run.gradient_accumulation_steps,
+            eval_interval=run.eval_interval if val_loader is not None else 0,
+            save_interval=0,
+            max_grad_norm=run.max_grad_norm,
+            disable_progress_bar=True,
+            eval_on_start=run.eval_on_start,
+            eval_on_end=run.eval_on_end,
+            save_on_end=False,
+        ),
+        # The trainer applies the precision (master weights' dtype) to the model, then creates the optimizer.
+        optimizer=dict(config.optimizer),
+        precision=config.precision,
+        lr_lambda=lr_lambda(run, total_steps),
+        callbacks=list(callbacks),
+        compute_loss_func=loss,
+    )
+
+
+class SFTStrategy:
+    """Built-in ``sft`` :class:`~ttml.jobs.strategies.JobStrategy` backed by :class:`ttml.trainers.SFTTrainer`."""
+
+    name = "sft"
+    config_key = "sft_config"
+
+    def read_config(self, yaml_config: Mapping[str, Any]) -> SFTSettings:
+        return read_sft(yaml_config)
+
+    def prepare(self, config: SFTSettings, *, dataset: Any = None) -> PreparedRun:
+        # Pure in-memory checks first so config/option typos fail before downloading checkpoints or loading data.
+        mesh = plan_mesh(config.device)
+        mesh.check_batch(config.data.batch_size, "training_config.batch_size")
+        check_optimizer(config.optimizer)
+        check(config)
+        check_model_options(config.model, f"{BLOCK}.model.options")
+        if dataset is None:
+            check_dataset_options(config.data, f"{BLOCK}.data.options")
+
+        # Resolve model and data (still with no device open).
+        model = build_model_provider(config.model, mesh)
+        tokenizer = getattr(model, "tokenizer", None)
+        data_provider = (
+            dataset
+            if dataset is not None
+            else build_dataset_provider(config.data, tokenizer, config.model.max_sequence_length)
+        )
+        examples = load_examples(data_provider, config.data)
+        if examples.validation:
+            mesh.check_batch(
+                config.data.validation_batch_size,
+                "training_config.validation_batch_size (by default half of training_config.batch_size)",
+            )
+        elif config.run.eval_interval:
+            logger.warning(
+                "training_config.eval_every is %d, but the data has no validation examples: the run won't validate",
+                config.run.eval_interval,
+            )
+        total_steps = run_length(config.run, examples.batches_per_epoch)
+        return PreparedRun(
+            strategy=self,
+            config=config,
+            seed=config.run.seed,
+            mesh=mesh,
+            model_provider=model,
+            total_steps=total_steps,
+            state=examples,
+        )
+
+    def build_trainer(self, prepared: PreparedRun, built: "BuiltModel", callbacks: Sequence[Any]) -> Any:
+        return build_trainer(
+            prepared.config,
+            built,
+            prepared.state,
+            prepared.mesh,
+            getattr(prepared.model_provider, "tokenizer", None),
+            prepared.total_steps,
+            callbacks,
+        )
+
+
+register_strategy(SFTStrategy())

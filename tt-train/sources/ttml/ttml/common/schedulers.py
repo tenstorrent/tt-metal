@@ -6,9 +6,73 @@
 
 import math
 import types
-from typing import Optional
+from typing import Callable, Optional
 
 from ttml.common.config import SpeedrunSchedulerConfig
+
+DEFAULT_WARMUP_RATIO = 0.1
+DEFAULT_MIN_LR_RATIO = 0.01
+
+
+def resolve_effective_max_steps(
+    max_steps: Optional[int],
+    num_epochs: Optional[int],
+    steps_per_epoch: float = 0.0,
+    *,
+    epoch_units: Optional[tuple[int, int]] = None,
+) -> int:
+    """Run length: whichever of the ``max_steps`` / ``num_epochs`` caps comes first (0 or None disables a cap).
+
+    When *epoch_units* ``(units_per_epoch, units_per_step)`` is supplied, the epoch cap uses exact integer ceiling
+    division instead of floating-point ``math.ceil(num_epochs * steps_per_epoch)``."""
+    caps: list[int] = []
+    if max_steps is not None and max_steps > 0:
+        caps.append(max_steps)
+    if num_epochs is not None and num_epochs > 0:
+        if epoch_units is not None:
+            num, den = epoch_units
+            epoch_steps = max(1, (num_epochs * num + den - 1) // den)
+        else:
+            epoch_steps = max(1, math.ceil(num_epochs * steps_per_epoch))
+        caps.append(epoch_steps)
+    if not caps:
+        raise ValueError("No stop condition: set max_steps > 0 or num_epochs > 0 in training_config.")
+    return min(caps)
+
+
+def resolve_warmup_steps(total_steps: int, *, warmup_steps: Optional[int], warmup_ratio: float) -> int:
+    """Absolute warmup length: explicit *warmup_steps* wins (0 = none), else ``round(total_steps * warmup_ratio)``."""
+    warmup = round(total_steps * warmup_ratio) if warmup_steps is None else warmup_steps
+    return max(0, min(warmup, total_steps))
+
+
+def build_lr_lambda(
+    scheduler_type: str,
+    total_steps: int,
+    *,
+    warmup_steps: Optional[int] = None,
+    warmup_ratio: float = DEFAULT_WARMUP_RATIO,
+    min_lr_ratio: float = DEFAULT_MIN_LR_RATIO,
+    lr_schedule_steps: int = 0,
+) -> Callable[[int], float]:
+    """Return a ``step -> factor`` callable scaling each param group's initial LR.
+
+    ``warmup_linear`` runs linear warmup followed by linear decay to *min_lr_ratio* over *lr_schedule_steps*
+    (or *total_steps* when 0); anything else returns a constant factor of ``1.0``."""
+    if scheduler_type == "warmup_linear":
+        horizon = lr_schedule_steps or total_steps
+        sched = SpeedrunScheduler(
+            SpeedrunSchedulerConfig(
+                max_lr=1.0,
+                min_lr=min_lr_ratio,
+                warmup_steps=resolve_warmup_steps(horizon, warmup_steps=warmup_steps, warmup_ratio=warmup_ratio),
+                hold_steps=0,
+                total_steps=horizon,
+            )
+        )
+        return sched.lr_at
+
+    return lambda _step: 1.0
 
 
 class SpeedrunScheduler:
