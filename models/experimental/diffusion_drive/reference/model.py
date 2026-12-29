@@ -818,6 +818,9 @@ class TrajectoryHead(nn.Module):
         ego_fut_mode = img.shape[1]
 
         # Step 2: iterative denoising
+        prepare_bev = getattr(self.diff_decoder, "prepare_bev", None)
+        if prepare_bev is not None:
+            bev_feature = prepare_bev(bev_feature)
         for k in roll_timesteps:
             x_boxes = torch.clamp(img, min=-1, max=1)
             noisy_traj_points = self._denorm_odo(x_boxes)  # B, K, T, 2
