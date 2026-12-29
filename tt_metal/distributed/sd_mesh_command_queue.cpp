@@ -141,7 +141,7 @@ bool SDMeshCommandQueue::should_pin_write(
         return true;
     }
     const auto& hal = mesh_device_->impl().metal_env().get_hal();
-    return buffer.page_size() >= hal.get_dma_write_min_bytes(tt::umd::IoOrdering::Relaxed);
+    return buffer.device_local_config().page_size >= hal.get_dma_write_min_bytes(tt::umd::IoOrdering::Relaxed);
 }
 
 bool SDMeshCommandQueue::write_shard_to_device(

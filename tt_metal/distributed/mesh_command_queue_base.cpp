@@ -9,6 +9,7 @@
 #include <api/tt-metalium/experimental/pinned_memory.hpp>
 #include <api/tt-metalium/experimental/shard_data_transfer.hpp>
 #include <algorithm>
+#include <limits>
 #include <optional>
 #include <tt-logger/tt-logger.hpp>
 #include <utility>
@@ -161,8 +162,8 @@ void MeshCommandQueueBase::write_sharded_buffer(const MeshBuffer& buffer, const 
     for (std::size_t shard_y = 0; shard_y < num_shards_y; shard_y++) {
         for (std::size_t shard_x = 0; shard_x < num_shards_x; shard_x++) {
             auto read_offset = (shard_x * single_read_size) + (shard_y * stride_size_bytes * shard_shape.height());
-            uint32_t size_to_read = total_read_size_per_shard;
-            uint32_t local_offset = 0;
+            size_t size_to_read = total_read_size_per_shard;
+            size_t local_offset = 0;
             while (size_to_read) {
                 std::memcpy(
                     shard_data.data() + (local_offset * (single_read_size / sizeof(uint32_t))),
@@ -352,6 +353,13 @@ void MeshCommandQueueBase::enqueue_write_shards_nolock(
     const std::vector<ShardDataTransfer>& shard_data_transfers,
     bool blocking,
     const tt::tt_metal::CoreRangeSet* logical_core_filter) {
+    constexpr DeviceAddr kMax32 = std::numeric_limits<uint32_t>::max();
+    TT_FATAL(
+        buffer.device_local_config().page_size <= kMax32,
+        "Page size {} exceeds {} bytes",
+        buffer.device_local_config().page_size,
+        kMax32);
+
     // TODO: #17215 - this API is used by TTNN, as it currently implements rich ND sharding API for multi-devices.
     // In the long run, the multi-device sharding API in Metal will change, and this will most likely be replaced.
 

@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <array>
 #include <functional>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <type_traits>
@@ -71,6 +72,8 @@ struct ProgramCommandSequence;
 namespace tt::tt_metal::distributed {
 
 namespace {
+
+constexpr DeviceAddr kMax32 = std::numeric_limits<uint32_t>::max();
 
 // Don't use std::forward since we are in a loop.
 // NOLINTBEGIN(cppcoreguidelines-missing-std-forward)
@@ -974,6 +977,11 @@ void FDMeshCommandQueue::read_shard_from_device(
     auto* device_buffer = buffer.get_device_buffer(device_coord);
     auto shard_view =
         device_buffer->impl().view(*device_buffer, region.value_or(BufferRegion(0, device_buffer->size())));
+    TT_FATAL(
+        shard_view->aligned_page_size() <= kMax32,
+        "Aligned page size {} exceeds {} bytes",
+        shard_view->aligned_page_size(),
+        kMax32);
     this->count_transfer_bytes(shard_view->size());
 
     auto* device = shard_view->device();
@@ -1658,6 +1666,11 @@ void FDMeshCommandQueue::enqueue_command_list_patch(
     }
 
     auto& metal_ctx = mesh_device_->impl().metal_context();
+    TT_FATAL(
+        buffer.device_local_config().page_size <= kMax32,
+        "Page size {} exceeds {} bytes",
+        buffer.device_local_config().page_size,
+        kMax32);
     const uint32_t page_size = buffer.page_size();
 
     const uint32_t dram_alignment = metal_ctx.hal().get_alignment(HalMemType::DRAM);

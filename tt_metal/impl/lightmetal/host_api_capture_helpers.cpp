@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <limits>
 #include <tt_stl/overloaded.hpp>
 #include <tt_stl/fmt.hpp>
 #include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
@@ -107,6 +108,12 @@ void CaptureBufferCreate(
     auto& ctx = LightMetalCaptureContext::get();
     auto& fbb = ctx.get_builder();
 
+    if (address.has_value()) {
+        constexpr DeviceAddr kMax32 = std::numeric_limits<uint32_t>::max();
+        TT_FATAL(*address <= kMax32, "Light Metal buffer address {:#x} exceeds UINT32_MAX", *address);
+    }
+    TT_FATAL(size <= std::numeric_limits<int32_t>::max(), "Light Metal buffer size {} exceeds INT32_MAX", size);
+    TT_FATAL(page_size <= std::numeric_limits<int32_t>::max(), "Light Metal page size {} exceeds INT32_MAX", page_size);
     uint32_t buffer_global_id = ctx.add_to_map(buffer.get());
 
     log_debug(

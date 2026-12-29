@@ -5,6 +5,7 @@
 #include "impl/dispatch/host_device_transfer.hpp"
 
 #include <cstring>
+#include <limits>
 #include <set>
 
 #include <tt_stl/assert.hpp>
@@ -27,6 +28,8 @@
 namespace tt::tt_metal::slow_dispatch {
 
 namespace {
+
+constexpr DeviceAddr kMax32 = std::numeric_limits<uint32_t>::max();
 
 using experimental::per_core_allocation::get_shard_base_address;
 
@@ -276,7 +279,8 @@ void read_pages_to_host_helper(
     uint64_t host_buffer_start = uint64_t(host_page_id) * page_size;
     const MetalContext& metal_ctx = MetalContext::instance(extract_context_id(device));
     const auto& cluster = metal_ctx.get_cluster();
-    size_t aligned_page_size = tt::align(page_size, cluster.get_alignment_requirements(device->id(), page_size));
+    size_t aligned_page_size =
+        tt::align(static_cast<size_t>(page_size), cluster.get_alignment_requirements(device->id(), page_size));
 
     if (dev_buffer.is_l1()) {
         auto logical_core = dev_buffer.allocator()->get_logical_core_from_bank_id(bank_id);
@@ -334,6 +338,7 @@ void WriteToBufferImpl(
     ttsl::Span<const uint8_t> host_buffer,
     const CoreRangeSet* logical_core_filter,
     tt::umd::SysmemBuffer* pinned_src = nullptr) {
+    TT_FATAL(buffer.page_size() <= kMax32, "Page size {} exceeds {} bytes", buffer.page_size(), kMax32);
     switch (buffer.buffer_type()) {
         case BufferType::DRAM:  // fallthrough
         case BufferType::L1:    // fallthrough
@@ -371,6 +376,7 @@ void WriteToBuffer(Buffer& buffer, ttsl::Span<const uint8_t> host_buffer, const 
 }
 
 void ReadFromBuffer(Buffer& buffer, uint8_t* host_buffer) {
+    TT_FATAL(buffer.page_size() <= kMax32, "Page size {} exceeds {} bytes", buffer.page_size(), kMax32);
     if constexpr (emule::kEmuleAsanBuild) {
         emule::check_buffer_allocated(buffer, "ReadFromBuffer");
     }
@@ -396,6 +402,7 @@ void ReadFromBuffer(Buffer& buffer, uint8_t* host_buffer) {
 }
 
 void ReadShard(Buffer& buffer, uint8_t* host_buffer, const uint32_t& core_id) {
+    TT_FATAL(buffer.page_size() <= kMax32, "Page size {} exceeds {} bytes", buffer.page_size(), kMax32);
     if constexpr (emule::kEmuleAsanBuild) {
         emule::check_buffer_allocated(buffer, "ReadShard");
     }
@@ -431,6 +438,7 @@ bool WriteToDeviceDRAMChannel(
     uint32_t address,
     std::span<const uint8_t> host_buffer,
     tt::umd::SysmemBuffer* pinned_src) {
+    TT_FATAL(host_buffer.size() <= kMax32, "DRAM transfer size {} exceeds {} bytes", host_buffer.size(), kMax32);
     TT_FATAL(
         address >= device.allocator()->get_base_allocator_addr(HalMemType::DRAM),
         "Cannot write to reserved DRAM region, addresses [0, {}) are reserved!",
@@ -448,6 +456,7 @@ bool WriteToDeviceDRAMChannel(
 }
 
 bool WriteToDeviceDRAMChannel(IDevice& device, int dram_channel, uint32_t address, std::vector<uint32_t>& host_buffer) {
+    TT_FATAL(host_buffer.size() <= kMax32 / sizeof(uint32_t), "DRAM transfer exceeds {} bytes", kMax32);
     return WriteToDeviceDRAMChannel(
         device,
         dram_channel,
@@ -456,6 +465,7 @@ bool WriteToDeviceDRAMChannel(IDevice& device, int dram_channel, uint32_t addres
 }
 
 bool ReadFromDeviceDRAMChannel(IDevice& device, int dram_channel, uint32_t address, std::span<uint8_t> host_buffer) {
+    TT_FATAL(host_buffer.size() <= kMax32, "DRAM transfer size {} exceeds {} bytes", host_buffer.size(), kMax32);
     const MetalContext& metal_ctx = MetalContext::instance(extract_context_id(&device));
     metal_ctx.get_cluster().dram_barrier(device.id());
     metal_ctx.get_cluster().read_dram_vec(host_buffer.data(), host_buffer.size(), device.id(), dram_channel, address);

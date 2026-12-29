@@ -46,6 +46,13 @@ namespace tt::tt_metal::buffer_dispatch {
 
 using experimental::per_core_allocation::get_shard_base_address;
 
+constexpr DeviceAddr kMax32 = std::numeric_limits<uint32_t>::max();
+
+static uint32_t checked_page_count(uint64_t page_count) {
+    TT_FATAL(page_count <= kMax32, "Page count {} exceeds {}", page_count, kMax32);
+    return static_cast<uint32_t>(page_count);
+}
+
 // ====== Utility Functions for Writes ======
 
 // Dispatch constants required for writing buffer data
@@ -341,7 +348,8 @@ public:
             this->size_of_partial_page = partial_page_spec.partial_page_size;
             this->page_size_to_write = partial_page_spec.partial_page_size;
             this->data_size_to_copy = partial_page_spec.partial_page_size;
-            this->total_pages_to_write = total_pages_to_write * partial_page_spec.num_partial_pages_per_full_page;
+            this->total_pages_to_write = checked_page_count(
+                static_cast<uint64_t>(total_pages_to_write) * partial_page_spec.num_partial_pages_per_full_page);
             this->num_partial_pages_in_single_full_page = partial_page_spec.num_partial_pages_per_full_page;
         } else {
             this->total_pages_to_write = total_pages_to_write;
@@ -364,8 +372,8 @@ public:
                 BufferType::DRAM, this->buffer->device()->dram_channel_from_logical_core(core));
         }
         if (this->are_pages_large) {
-            this->core_num_pages_remaining_to_write =
-                core_page_mapping.num_pages * this->num_partial_pages_in_single_full_page;
+            this->core_num_pages_remaining_to_write = checked_page_count(
+                static_cast<uint64_t>(core_page_mapping.num_pages) * this->num_partial_pages_in_single_full_page);
         } else {
             this->core_num_pages_remaining_to_write = core_page_mapping.num_pages;
         }
@@ -506,13 +514,14 @@ InterleavedBufferWriteDispatchParamsVariant initialize_interleaved_buf_dispatch_
     bool remote_chip) {
     InterleavedBufferWriteDispatchParamsVariant dispatch_params;
 
-    uint32_t total_pages_to_write = region.size / buffer.page_size();
-    const uint32_t dst_page_index = region.offset / buffer.page_size();
+    uint32_t total_pages_to_write = checked_page_count(region.size / buffer.page_size());
+    const uint32_t dst_page_index = checked_page_count(region.offset / buffer.page_size());
 
     if (!use_pinned_transfer && are_pages_larger_than_max_prefetch_cmd_size(buffer, sub_device_ids.size())) {
         const PartialPageSpec partial_page_spec = calculate_partial_page_spec(buffer);
         const uint32_t num_full_pages = total_pages_to_write;
-        total_pages_to_write = num_full_pages * partial_page_spec.num_partial_pages_per_full_page;
+        total_pages_to_write = checked_page_count(
+            static_cast<uint64_t>(num_full_pages) * partial_page_spec.num_partial_pages_per_full_page);
         dispatch_params.emplace<InterleavedBufferWriteLargePageDispatchParams>(
             buffer,
             dst_page_index,
@@ -1168,6 +1177,11 @@ bool write_to_device_buffer(
         return false;
     }
 
+    TT_FATAL(
+        buffer.aligned_page_size() <= kMax32,
+        "Aligned page size {} exceeds {} bytes",
+        buffer.aligned_page_size(),
+        kMax32);
     const BufferDispatchConstants buf_dispatch_constants =
         generate_buffer_dispatch_constants(host_cq(*buffer.device(), cq_id));
 
@@ -1262,7 +1276,9 @@ bool write_to_device_buffer(
                     // Get L1 alignment requirement
                     const uint32_t l1_alignment = hal.get_alignment(HalMemType::L1);
 
-                    // Check all source and destination addresses for L1 alignment
+                    const uint64_t maximum_padding =
+                        static_cast<uint64_t>(CQ_DISPATCH_CMD_PACKED_WRITE_LARGE_UNICAST_MAX_SUB_CMDS) *
+                        hal.get_alignment(HalMemType::HOST);
                     bool all_aligned = true;
                     const std::vector<CoreCoord>& cores = buffer_page_mapping->all_cores;
 
@@ -1281,12 +1297,19 @@ bool write_to_device_buffer(
                                 break;
                             }
 
+                            const uint64_t mapping_size =
+                                static_cast<uint64_t>(core_page_mapping.num_pages) * buffer.aligned_page_size();
+                            if (mapping_size > kMax32 || maximum_padding > kMax32 - mapping_size) {
+                                all_aligned = false;
+                                break;
+                            }
+
                             // Check source address alignment for each host range
                             for (const auto& host_range : core_page_mapping.host_ranges) {
                                 uint64_t src_offset =
                                     static_cast<uint64_t>(host_range.host_page_start) * buffer.page_size();
                                 const uint8_t* src_region_start = src_ptr + src_offset;
-                                uint32_t data_length = host_range.num_pages * buffer.page_size();
+                                const uint64_t data_length = host_range.num_pages * buffer.page_size();
                                 const uint8_t* src_region_end = src_region_start + data_length;
 
                                 // Check if within pinned region
@@ -1321,7 +1344,7 @@ bool write_to_device_buffer(
 
         ShardedBufferWriteDispatchParams dispatch_params(
             &buffer,
-            buffer.size() / buffer.page_size(),
+            checked_page_count(buffer.size() / buffer.page_size()),
             cq_id,
             expected_num_workers_completed,
             sub_device_ids,
@@ -1411,7 +1434,7 @@ ShardedBufferReadDispatchParams initialize_sharded_buf_read_dispatch_params(
     dispatch_params.src_page_index = 0;
     dispatch_params.unpadded_dst_offset = 0;
     dispatch_params.buffer_page_mapping = buffer.get_buffer_page_mapping();
-    dispatch_params.total_pages_to_read = buffer.size() / buffer.page_size();
+    dispatch_params.total_pages_to_read = checked_page_count(buffer.size() / buffer.page_size());
     dispatch_params.total_pages_read = 0;
     dispatch_params.expected_num_workers_completed = expected_num_workers_completed;
     dispatch_params.pages_per_txn = 0;
@@ -1425,8 +1448,8 @@ BufferReadDispatchParams initialize_interleaved_buf_read_dispatch_params(
     IDevice* device = root_buffer->device();
 
     BufferReadDispatchParams dispatch_params;
-    dispatch_params.total_pages_to_read = region.size / root_buffer->page_size();
-    dispatch_params.src_page_index = region.offset / root_buffer->page_size();
+    dispatch_params.total_pages_to_read = checked_page_count(region.size / root_buffer->page_size());
+    dispatch_params.src_page_index = checked_page_count(region.offset / root_buffer->page_size());
     dispatch_params.cq_id = cq_id;
     dispatch_params.device = device;
     dispatch_params.address = root_buffer->address();
