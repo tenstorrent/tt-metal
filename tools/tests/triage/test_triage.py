@@ -930,6 +930,9 @@ class TestTriage:
             len(non_state_failures) == 0
         ), f"Check NOC status check failed with {len(non_state_failures)} failures: {non_state_failures}"
 
+    def test_check_l1_ecc(self):
+        self.run_triage_script("check_l1_ecc.py")
+
     def test_check_noc_responses(self):
         result = self.run_triage_script("check_noc_responses.py")
         # A tile has a row only if its requests and responses differ while its NoC is idle.
