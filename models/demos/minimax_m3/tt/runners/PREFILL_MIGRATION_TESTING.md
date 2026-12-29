@@ -167,7 +167,8 @@ rm -f /dev/shm/mig_ep1_* /dev/shm/ep_1_[ab]_* \
       /tmp/m3_kv_chunk_table.pb /tmp/m3_kv_device_map.json /tmp/m3_migration_done.sentinel
 
 # ---- Terminal A — migration endpoint (leave running) ----
-# m3_gate2_endpoint.sh and m3_gate2_check.sh are local wrapper scripts, not in this repo (see below)
+# m3_gate2_endpoint.sh and m3_gate2_check.sh are local wrapper scripts, not in this repo (see below):
+# cd to the directory that holds them first, or use the plain launch and checks in M3_MIGRATION_RUNBOOK.md §0.5
 ./m3_gate2_endpoint.sh
 
 # ---- Gate check — must print READY before terminal B ----
