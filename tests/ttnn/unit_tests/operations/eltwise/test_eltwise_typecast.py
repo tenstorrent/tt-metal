@@ -16,7 +16,7 @@ from tests.ttnn.python_api_testing.typecast_test_helpers import (
     typecast_test_input_bounds,
     uses_exact_integer_typecast_check,
 )
-from tests.ttnn.utils_for_testing import assert_with_pcc, assert_equal
+from tests.ttnn.utils_for_testing import assert_with_pcc, assert_equal, generate_all_bfloat16_bitpatterns
 
 mem_configs = [
     ttnn.DRAM_MEMORY_CONFIG,
@@ -1053,8 +1053,7 @@ def test_typecast_bfloat8_b_ignores_reciprocal_tile_padding(device, width):
 @pytest.mark.parametrize("input_layout", [ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT], ids=["tile", "rm_to_tile"])
 def test_typecast_bfloat16_to_float32_is_exact_for_every_bit_pattern(device, input_layout):
     """bfloat16 is the top half of float32, so widening is exact: -0.0, NaN, infinities and subnormals included."""
-    bits = torch.arange(-(2**15), 2**15, dtype=torch.int32).to(torch.int16)
-    torch_input = bits.view(torch.bfloat16).reshape(1, 1, 256, 256)
+    torch_input = generate_all_bfloat16_bitpatterns(torch.bfloat16)
     expected = torch_input.float().view(torch.int32)
 
     input_tensor = ttnn.from_torch(torch_input, dtype=ttnn.bfloat16, layout=input_layout, device=device)
