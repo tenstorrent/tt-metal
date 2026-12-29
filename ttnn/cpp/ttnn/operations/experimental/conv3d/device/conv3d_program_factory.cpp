@@ -326,17 +326,18 @@ Conv3dWork plan_conv3d_work(const Conv3dParams& operation_attributes, const Conv
     uint32_t c_out_parallel_factor = std::min(C_out_num_blocks, cores_per_output);
     uint32_t remaining_parallel = cores_per_output / c_out_parallel_factor;
 
-    uint32_t t_out_parallel_factor = std::min(T_out_blocks, remaining_parallel);
-    remaining_parallel = remaining_parallel / t_out_parallel_factor;
-
-    // This call's H and W blocks use h_used x w_used slots. With runtime_shape the program must work for
-    // every size, so the slot count is fixed at remaining_parallel, indexed by h_out_idx only
-    // (w_out_parallel_factor is 1). Each call maps its blocks onto the slots with the same rule as
-    // without the flag, so active cores get the same ranges. Slots past h_used x w_used are idle but
-    // stay in their weight group.
+    // This call's T, H and W blocks use t_used x h_used x w_used slots. With runtime_shape the program
+    // must work for every size and frame count, so the slot count is fixed at remaining_parallel, indexed
+    // by h_out_idx only (t_out_parallel_factor and w_out_parallel_factor are 1). Each call maps its blocks
+    // onto the slots with the same rule as without the flag, so active cores get the same ranges. Slots
+    // past t_used x h_used x w_used are idle but stay in their weight group.
     const bool shape_free = detail::conv3d_is_shape_free(operation_attributes, tensor_args);
-    const uint32_t h_used = std::min(H_out_blocks, remaining_parallel);
-    const uint32_t w_used = std::min(W_out_blocks, remaining_parallel / h_used);
+    const uint32_t t_used = std::min(T_out_blocks, remaining_parallel);
+    const uint32_t t_out_parallel_factor = shape_free ? 1 : t_used;
+    const uint32_t hw_parallel = remaining_parallel / t_used;
+    remaining_parallel = remaining_parallel / t_out_parallel_factor;
+    const uint32_t h_used = std::min(H_out_blocks, hw_parallel);
+    const uint32_t w_used = std::min(W_out_blocks, hw_parallel / h_used);
     const uint32_t h_out_parallel_factor = shape_free ? remaining_parallel : h_used;
     const uint32_t w_out_parallel_factor = shape_free ? 1 : w_used;
 
@@ -376,7 +377,7 @@ Conv3dWork plan_conv3d_work(const Conv3dParams& operation_attributes, const Conv
         num_cores);
 
     const uint32_t c_out_per_core = tt::div_up(C_out_num_blocks, c_out_parallel_factor);
-    const uint32_t t_out_per_core = tt::div_up(T_out_blocks, t_out_parallel_factor);
+    const uint32_t t_out_per_core = tt::div_up(T_out_blocks, t_used);
     const uint32_t h_out_per_core = tt::div_up(H_out_blocks, h_used);
     const uint32_t w_out_per_core = tt::div_up(W_out_blocks, w_used);
 
@@ -411,13 +412,15 @@ Conv3dWork plan_conv3d_work(const Conv3dParams& operation_attributes, const Conv
         cw.c_in_block_end = std::min(cw.c_in_block_start + c_in_per_core, C_in_num_blocks);
         cw.c_out_block_start = cw.c_out_idx * c_out_per_core;
         cw.c_out_block_end = std::min(cw.c_out_block_start + c_out_per_core, C_out_num_blocks);
-        const uint32_t t_block_start = cw.t_out_idx * t_out_per_core;
-        const uint32_t t_block_end = std::min(t_block_start + t_out_per_core, T_out_blocks);
-        // With runtime_shape, h_out_idx is the slot index. Map it to this call's (h, w) chunk in the
-        // h_used x w_used split.
-        const uint32_t h_idx = shape_free ? cw.h_out_idx / w_used : cw.h_out_idx;
+        // With runtime_shape, h_out_idx is the slot index. Map it to this call's (t, h, w) chunk in the
+        // t_used x h_used x w_used split.
+        const uint32_t hw_used = h_used * w_used;
+        const uint32_t t_idx = shape_free ? cw.h_out_idx / hw_used : cw.t_out_idx;
+        const uint32_t h_idx = shape_free ? cw.h_out_idx % hw_used / w_used : cw.h_out_idx;
         const uint32_t w_idx = shape_free ? cw.h_out_idx % w_used : cw.w_out_idx;
-        const bool slot_used = !shape_free || cw.h_out_idx < h_used * w_used;
+        const bool slot_used = !shape_free || cw.h_out_idx < t_used * hw_used;
+        const uint32_t t_block_start = std::min(t_idx * t_out_per_core, T_out_blocks);
+        const uint32_t t_block_end = slot_used ? std::min(t_block_start + t_out_per_core, T_out_blocks) : t_block_start;
         const uint32_t h_block_start = std::min(h_idx * h_out_per_core, H_out_blocks);
         const uint32_t h_block_end = slot_used ? std::min(h_block_start + h_out_per_core, H_out_blocks) : h_block_start;
         const uint32_t w_block_start = std::min(w_idx * w_out_per_core, W_out_blocks);
@@ -429,10 +432,10 @@ Conv3dWork plan_conv3d_work(const Conv3dParams& operation_attributes, const Conv
         cw.w_out_start = w_block_start * config.W_out_block;
         cw.w_out_end = std::min(w_block_end * config.W_out_block, W_out);
         // With runtime_shape, weight group membership must not depend on the size. A core with an empty
-        // H or W range stays in its group: it receives the weights and computes nothing.
+        // T, H or W range stays in its group: it receives the weights and computes nothing.
         cw.has_work = (cw.c_in_block_end > cw.c_in_block_start) && (cw.c_out_block_end > cw.c_out_block_start) &&
-                      (cw.t_out_end > cw.t_out_start) &&
-                      (shape_free || ((cw.h_out_end > cw.h_out_start) && (cw.w_out_end > cw.w_out_start)));
+                      (shape_free || ((cw.t_out_end > cw.t_out_start) && (cw.h_out_end > cw.h_out_start) &&
+                                      (cw.w_out_end > cw.w_out_start)));
         cw.is_reducer = cw.has_work && cw.c_in_idx == 0;
         cw.reduction_group_id = cw.c_out_idx * (t_out_parallel_factor * h_out_parallel_factor * w_out_parallel_factor) +
                                 cw.t_out_idx * (h_out_parallel_factor * w_out_parallel_factor) +
