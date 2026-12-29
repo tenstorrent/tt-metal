@@ -107,6 +107,7 @@ std::vector<ReduceCase> quasar_reduce_cases() {
     cases.push_back({ROW, MAX, false, 2, 2, /*fp32=*/true});
     cases.push_back({ROW, SUM, false, 1, 2, /*fp32=*/false, /*no_uninit=*/true});
     cases.push_back({COL, MAX, false, 2, 2, false, false, MXINT8, /*mx_out=*/true});
+    cases.push_back({COL, MAX, false, 2, 2, false, false, tt::DataFormat::MxFp6R, /*mx_out=*/true});
     cases.push_back({COL, SUM, false, 1, 2, /*fp32=*/true, false, MXFP8P, /*mx_out=*/true});
     cases.push_back({ROW, SUM, false, 1, 2, false, false, MXFP8R});
     cases.push_back({COL, MAX, false, 1, 2, false, false, tt::DataFormat::MxInt2});

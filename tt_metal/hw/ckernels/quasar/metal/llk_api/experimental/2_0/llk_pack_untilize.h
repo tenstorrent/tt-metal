@@ -17,7 +17,7 @@
  * `l1_base`, packer formats (L1 accumulation off), ReLU, MOP. No narrow_row / dense / partial rows.
  * Output tiles other than 32x32 (one face row) use the strided pack, with the descriptor in strided mode; Dest holds
  * tiles of the same shape.
- * Output format: Float16_b, an 8-bit MX format (MxFp8R / MxFp8P / MxInt8), or Float32 at a 32-bit Dest.
+ * Output format: Float16_b, an MX format, or Float32 at a 32-bit Dest.
  * @note Use a non-MX output format for tiles other than 32x32: the strided pack cannot write MX (compile-time
  * checked).
  * @tparam relu_config: packer ReLU as ReluConfig::from_packed takes it (0 = none).
@@ -37,7 +37,7 @@ __attribute__((noinline)) void llk_pack_untilize_init(const std::uint32_t l1_bas
         "pack_untilize (Quasar 2.0): narrow_row / dense / partial rows are not supported.");
     static_assert(
         ckernel::experimental::llk_pack_format<OUT_DESC.format, is_fp32_dest_acc_en>(),
-        "pack_untilize (Quasar 2.0): output Float16_b, 8-bit MX, or Float32 at a 32-bit Dest.");
+        "pack_untilize (Quasar 2.0): output Float16_b, MX, or Float32 at a 32-bit Dest.");
     constexpr bool strided = _llk_pack_untilize_is_strided_(OUT_DESC.shape);
     static_assert(
         !strided || !is_mx_format(OUT_DESC.format),

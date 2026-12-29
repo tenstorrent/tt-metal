@@ -57,7 +57,7 @@ constexpr void pack_check() {
  * 32-bit Dest), the packer ReLU `relu`, L1 accumulation off, and the one-tile pack MOP. out's base is the DFB ring
  * base, so one init serves every back() of the ring. Re-init when another op ran in between (Quasar rule) and before
  * packing to a different output: pack uses one fixed buffer descriptor, so the last pack_init picks the output base.
- * No uninit. Float16_b, an 8-bit MX format, or Float32 at a 32-bit Dest. Restores the pass-through packer edge mask if a reduce_init
+ * No uninit. Float16_b, an MX format, or Float32 at a 32-bit Dest. Restores the pass-through packer edge mask if a reduce_init
  * programmed one. Blackhole: programs the packer ReLU `relu` (the legacy pack_relu_config(ReluConfig::zero() / none())
  * before the pack), so the ReLU of an earlier init never carries into this one.
  *
@@ -65,7 +65,7 @@ constexpr void pack_check() {
  * |------------|---------------------|---------------------------------------------------|-------------|--------------------|----------|
  * | Template   | relu                | Packer ReLU                                       | Relu        | None, Zero, MinThreshold, MaxThreshold | False |
  * | Template   | relu_threshold      | Threshold of the threshold modes (16-bit float pattern) | uint32_t | 0 unless a threshold mode | False |
- * | Template   | Format / Shape      | Output L1 format + geometry (deduced)             | DataFormat/TensorShape | Quasar: Float16_b, 8-bit MX, Float32 (32-bit Dest) | True |
+ * | Template   | Format / Shape      | Output L1 format + geometry (deduced)             | DataFormat/TensorShape | Quasar: Float16_b, MX, Float32 (32-bit Dest) | True |
  * | Function   | out                 | Output operand (e.g. DataflowBuffer::back)        | LLKOperand  | N/A                | True     |
  */
 // clang-format on

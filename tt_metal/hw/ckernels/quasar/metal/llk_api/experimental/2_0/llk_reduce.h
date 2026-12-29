@@ -105,7 +105,7 @@ template <ckernel::experimental::LLKMemDescriptor OUT_DESC, ReduceDim dim>
 __attribute__((noinline)) void llk_pack_reduce_mask_config(const std::uint32_t l1_base_out = 0) {
     static_assert(
         ckernel::experimental::llk_pack_format<OUT_DESC.format, DST_ACCUM_MODE>(),
-        "reduce (Quasar 2.0): output Float16_b, 8-bit MX, or Float32 at a 32-bit Dest.");
+        "reduce (Quasar 2.0): output Float16_b, MX, or Float32 at a 32-bit Dest.");
     namespace qd = ckernel::experimental::llk_detail;
     qd::packer_mode = qd::PackerMode::Default;  // the mask config below rewrites every field a clear would write
     llk_pack_init<OUT_DESC, DST_ACCUM_MODE>(1 /*num_tiles*/, l1_base_out);

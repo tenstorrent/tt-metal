@@ -15,9 +15,9 @@
 // _relu: the untilize init's packer ReLU, Relu::MaxThreshold at 0.5 (clamp to [0, 0.5]).
 // _r<n>: untilize to out tiles of n rows x 32 (a tile row of the output is n rows): the first n rows of each Dest tile.
 // The input tiles, and so the Dest tiles, have the same shape.
-// _mxint8: Quasar only, untilize to an MX output (Float16_b in): the output is read back as MX tiles whose blocks of
-// 32 elements, in storage order, are the row-major rows one tile wide. Checked within the MX element step. An odd
-// block makes the untilize pack its last tile twice (the LLK's packer workaround), and the next block follows it.
+// _mxint8 / _mxint4: Quasar only, untilize to an MX output (Float16_b in): the output is read back as MX tiles whose
+// blocks of 32 elements, in storage order, are the row-major rows one tile wide. Checked within the MX element step. An
+// odd block makes the untilize pack its last tile twice (the LLK's packer workaround), and the next block follows it.
 
 #include "compute_api_2_0_test_common.hpp"
 
@@ -158,7 +158,8 @@ void run_tilize_case(distributed::MeshDevice& device, const TilizeCase& c) {
         for (std::uint16_t v : want) {
             want_vals.push_back(bf16_to_float(v));
         }
-        EXPECT_TRUE(tiles_close(got, want_vals, 0.0f, 1.0f / 64));  // inputs are in [-1, 1): one MxInt8 step
+        // Inputs are in [-1, 1): one MxInt8 step, half an MxInt4 step (plus the bf16 rounding of the readback).
+        EXPECT_TRUE(tiles_close(got, want_vals, 0.0f, c.out_fmt == tt::DataFormat::MxInt8 ? 1.0f / 64 : 0.13f));
         return;
     }
     EXPECT_TRUE(tiles_equal(outs[0], want));
@@ -190,11 +191,12 @@ TEST_P(Quasar2_0Tilize, Run) { run_tilize_case(*this->devices_.at(0), GetParam()
 
 std::vector<TilizeCase> quasar_tilize_cases() {
     std::vector<TilizeCase> cases = tilize_cases();
-    // MX output, 32x32 tiles: an odd and an even block width.
+    // MX output, 32x32 tiles: an odd and an even block width, and a format narrower than 8 bits.
     for (const auto& [block, full] : {std::pair{3u, 3u}, {2u, 4u}}) {
         cases.push_back(
             {.untilize = true, .block = block, .full = full, .fp32 = false, .out_fmt = tt::DataFormat::MxInt8});
     }
+    cases.push_back({.untilize = true, .block = 3, .full = 3, .fp32 = false, .out_fmt = tt::DataFormat::MxInt4});
     return cases;
 }
 
