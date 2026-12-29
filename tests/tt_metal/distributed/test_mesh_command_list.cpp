@@ -2262,7 +2262,6 @@ TEST_F(CommandListL1SmallTest, CheckedReplayChecksL1SmallTensorOverlaps) {
             .begin = address,
             .end = address + size,
         }},
-        .sub_device_ids = {SubDeviceId{0}},
         .max_end = address + size,
     };
 }
@@ -3736,7 +3735,7 @@ TEST_F(CommandListTest, CheckedReplayBorrowedPhysicalDeviceCrossNodeDfbTracksOwn
     IDevice* phys_dev = mesh_device_->impl().get_device(MeshCoordinate{0, 0});
     ASSERT_NE(phys_dev, nullptr);
     const ShardSpecBuffer ring_shard(all_cores, {1, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {2, 1});
-    auto phys_data_buf = Buffer::create(
+    auto phys_data_buf = BufferImpl::create(
         phys_dev,
         ring_size * 2,
         ring_size,
@@ -3771,7 +3770,7 @@ TEST_F(CommandListTest, CheckedReplayBorrowedPhysicalDeviceCrossNodeDfbTracksOwn
 
     // Freeing and allocating a smaller physical-device L1 buffer overlapping the ring must fail checked replay.
     phys_data_buf.reset();
-    auto smaller_phys_buf = Buffer::create(
+    auto smaller_phys_buf = BufferImpl::create(
         phys_dev,
         entry_size * 2,
         entry_size,

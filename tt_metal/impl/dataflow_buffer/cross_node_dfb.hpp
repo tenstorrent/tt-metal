@@ -15,7 +15,7 @@
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
 #include <tt-metalium/mesh/sub_device_types.hpp>
 #include <tt-metalium/execution/distributed.hpp>
-#include <umd/device/types/cluster_descriptor_types.hpp>
+#include <tt-umd/types/cluster_descriptor_types.hpp>
 #include "impl/dataflow_buffer/dataflow_buffer.hpp"
 
 namespace tt::tt_metal {

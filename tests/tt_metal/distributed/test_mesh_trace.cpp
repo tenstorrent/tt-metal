@@ -1475,17 +1475,17 @@ TEST_F(MeshTraceTestSuite, ReplayAllowsAcknowledgedCorruptibleL1OverlappingStati
 
     // Explicitly acknowledging the buffer as corruptible allows replay to proceed.
     ASSERT_TRUE(mid_capture_l1_buffer->unique_id().has_value());
-    remove_unsafe_tracked_id(mesh_device_.get(), *mid_capture_l1_buffer->unique_id());
+    trace_allocation_tracker::remove_unsafe_tracked_id(mesh_device_.get(), *mid_capture_l1_buffer->unique_id());
     EXPECT_NO_THROW(mesh_device_->replay_mesh_trace(cq, trace_id, /*blocking=*/true));
     mid_capture_l1_buffer.reset();
 
     // An overlapping L1 buffer allocated inside a corruptible_allocation_scope is also allowed.
-    push_corruptible_allocation_scope(mesh_device_.get());
+    trace_allocation_tracker::push_corruptible_allocation_scope(mesh_device_.get());
     auto scoped_corruptible_l1 = MeshBuffer::create(
         ReplicatedBufferConfig{.size = static_cast<DeviceAddr>(cb_size) * num_l1_banks},
         DeviceLocalBufferConfig{.page_size = page_size, .buffer_type = BufferType::L1},
         mesh_device_.get());
-    pop_corruptible_allocation_scope(mesh_device_.get());
+    trace_allocation_tracker::pop_corruptible_allocation_scope(mesh_device_.get());
     EXPECT_NO_THROW(mesh_device_->replay_mesh_trace(cq, trace_id, /*blocking=*/true));
 
     scoped_corruptible_l1.reset();
