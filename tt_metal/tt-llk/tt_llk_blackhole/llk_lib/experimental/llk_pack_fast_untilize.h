@@ -360,8 +360,6 @@ inline void _llk_pack_fast_untilize_block_(const std::uint32_t address, const st
     _llk_pack_fast_untilize_restore_pack_counters_<false>();
 }
 
-// PACKER_CARRIED_OUTPUT_Y_OFFSET_WINDOW_16B, the window both untilize packs work inside, is in llk_pack_common.h.
-
 // Emit one phase (16 output rows) as `runs_per_phase` runs of `rows_per_run`
 // rows. Each run reprograms the L1 base and resets the destination Y counter so
 // the carried offset within a run never leaves the window, while the source

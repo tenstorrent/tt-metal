@@ -108,11 +108,10 @@ inline void llk_pack_untilize_impl(
     }
 }
 
-template <bool unpack_to_dest = false>
 inline void llk_pack_untilize_uninit_impl(const std::uint32_t pack_src_format) {
     SAN_HOOK(uninit<OperationPackUntilize>(StateVal<Operand<Exu::Pack>::InputFormat>(pack_src_format)));
 
-    _llk_pack_untilize_uninit_<unpack_to_dest>(pack_src_format);
+    _llk_pack_untilize_uninit_(pack_src_format);
 }
 
 /**
@@ -153,13 +152,11 @@ inline void llk_pack_untilize_init(std::uint32_t output) {
  * Tear down the packer untilize configuration so a subsequent operation can
  * reprogram the packer. The source format is read from the output CB metadata.
  *
- * @tparam unpack_to_dest True when unpack unpacks directly into Dest.
  * @param output Output circular buffer / operand index.
  */
-template <bool unpack_to_dest = false>
 inline void llk_pack_untilize_uninit(std::uint32_t output) {
     const std::uint32_t output_id = get_output_id(output);
-    llk_pack_untilize_uninit_impl<unpack_to_dest>(pack_src_format[output_id]);
+    llk_pack_untilize_uninit_impl(pack_src_format[output_id]);
 }
 
 /**

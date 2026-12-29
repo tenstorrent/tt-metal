@@ -475,11 +475,9 @@ inline void _llk_pack_untilize_(const std::uint32_t address, const std::uint32_t
  * Stalls on the pack pipe, reprograms the Z stride to its default (single face) value, and clears
  * channel-1 Y stride.
  *
- * @tparam unpack_to_dest: Kept for source compatibility; both paths restore the same strides.
  * @param pack_src_format: Source (dest register) data format used to size the default Z stride.
  * @note Pairs with @ref _llk_pack_untilize_init_.
  */
-template <bool unpack_to_dest = false>
 inline void _llk_pack_untilize_uninit_(const std::uint32_t pack_src_format)
 {
     hal::sync::wait::stall<hal::sync::StallTarget::Config, hal::sync::StallCondition::PackerIdle>();

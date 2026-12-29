@@ -346,8 +346,7 @@ void kernel_main() {
                         if constexpr (untilize_out) {
                             // pack_reconfig_data_format reprograms the packer strides, which clears what
                             // the untilize init programs (tile Z stride, L1 row Y stride), so it runs
-                            // before that init, not between the init and the pack. It also gives the init
-                            // the output format it derives the row stride from.
+                            // before that init, not between the init and the pack.
                             pack_untilize_dest_init<out_subblock_num_tiles>(mm_out_cb_id);
                         }
                         tile_regs_commit();
