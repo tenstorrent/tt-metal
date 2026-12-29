@@ -487,18 +487,35 @@ inline void wake_triscs(uint32_t trisc_mask) {
     }
 }
 
+// Pushes TRISC0's PC buffer if TRISC0 is parked. Call once the message to TRISC0 has landed (wake_triscs()): TRISC0
+// sets mailboxes->trisc0_parked and then checks for a message, so one of the two sides sees the other's store.
+inline void wake_trisc0_if_parked() {
+    invalidate_l1_cache();
+    if (mailboxes->trisc0_parked) {
+        *pc_buf[0] = 0;
+    }
+}
+
 inline void run_triscs(uint32_t enables) {
-    // Wait for init_sync_registers to complete. Should always be done by the time we get here.
-    while (subordinate_sync->trisc0 != RUN_SYNC_MSG_DONE) {
-        invalidate_l1_cache();
+    // Wait for init_sync_registers to complete. Should always be done by the time we get here: TRISC0 polls for the
+    // request while launches keep coming. If it isn't, TRISC0 may have parked without seeing the request, and then it
+    // set trisc0_parked first, so wake it. Doing this here rather than with the request keeps the load-back off the
+    // end of every launch (+45 ns per traced single-core launch on Blackhole).
+    if (subordinate_sync->trisc0 != RUN_SYNC_MSG_DONE) {
+        wake_triscs(0b000);  // no push: only waits for the request to land
+        wake_trisc0_if_parked();
+        while (subordinate_sync->trisc0 != RUN_SYNC_MSG_DONE) {
+            invalidate_l1_cache();
+        }
     }
 
     if (enables & (1u << static_cast<std::underlying_type<TensixProcessorTypes>::type>(TensixProcessorTypes::MATH0))) {
         subordinate_sync->trisc0 = RUN_SYNC_MSG_GO;
         subordinate_sync->trisc1 = RUN_SYNC_MSG_GO;
         subordinate_sync->trisc2 = RUN_SYNC_MSG_GO;
-        // TRISC0 polls (trisc.cc); TRISC1 and TRISC2 are parked.
+        // TRISC1 and TRISC2 are parked; TRISC0 polls while launches keep coming and parks once idle (trisc.cc).
         wake_triscs(0b110);
+        wake_trisc0_if_parked();
     }
 }
 
@@ -534,6 +551,7 @@ inline void start_ncrisc_kernel_run(uint32_t enables) {
 
 inline void wait_ncrisc_trisc() { wait_subordinates_done(subordinate_sync); }
 
+// A TRISC0 that parked without seeing this request is woken at the next launch (run_triscs).
 inline void trigger_sync_register_init() { subordinate_sync->trisc0 = RUN_SYNC_MSG_INIT_SYNC_REGISTERS; }
 
 inline void barrier_remote_cb_interface_setup(uint8_t noc_index, uint32_t noc_mode, uint32_t end_cb_index) {

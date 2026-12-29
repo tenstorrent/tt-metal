@@ -160,30 +160,73 @@ int main(int argc, char* argv[]) {
     }
     my_logical_x_ = mailboxes->core_info.absolute_logical_x;
     my_logical_y_ = mailboxes->core_info.absolute_logical_y;
+    if constexpr (COMPILE_FOR_TRISC == 0) {
+        mailboxes->trisc0_parked = 0;  // before DONE, which BRISC waits for before it first reads the flag
+    }
     *trisc_run = RUN_SYNC_MSG_DONE;
 
     DeviceProfilerInit();
+    // TRISC0 only: whether it has parked since its last GO.
+    [[maybe_unused]] bool parked_since_go = false;
     while (1) {
         WAYPOINT("W");
         if constexpr (COMPILE_FOR_TRISC == 0) {
-            // TRISC0 keeps polling: it also clears the sync registers after every launch, and waking it from a park
-            // for that put the wake between back-to-back launches (+30 ns per traced single-core launch on
-            // Blackhole). TRISC1 and TRISC2 park.
-            while (*trisc_run != RUN_SYNC_MSG_GO) {
-                if (*trisc_run == RUN_SYNC_MSG_INIT_SYNC_REGISTERS) {
+            // TRISC0 also clears the sync registers after every launch, and waking it from a park for each of those
+            // put the wake between back-to-back launches (+30 ns per traced single-core launch on Blackhole). So it
+            // polls while launches keep coming and parks only once it has polled TRISC0_IDLE_POLLS times with nothing
+            // to do; BRISC pushes its PC buffer only while trisc0_parked is set, so a busy TRISC0 costs BRISC nothing.
+            // No lost wakeup: TRISC0 sets the flag and then checks for a message; BRISC stores the message and then
+            // checks the flag (for GO at once, for INIT only if TRISC0 hasn't answered it by the next launch). Each
+            // waits for its store to land before its check, so at least one of them sees the other's store. Where
+            // both do, BRISC pushes for a message TRISC0 handles without parking, and that push makes a later park
+            // return at once; TRISC0 then parks again.
+            constexpr uint32_t TRISC0_IDLE_POLLS = 32768;
+            uint32_t idle_polls = 0;
+            while (true) {
+                invalidate_l1_cache();
+                uint8_t run = *trisc_run;
+                if (run == RUN_SYNC_MSG_INIT_SYNC_REGISTERS) {
                     init_sync_registers();
                     *trisc_run = RUN_SYNC_MSG_DONE;
+                    idle_polls = 0;
+                    continue;
                 }
+                if (run == RUN_SYNC_MSG_GO) {
+                    // BRISC's i-cache invalidate for this launch doesn't reach a TRISC whose clock was stopped.
+                    if (parked_since_go) {
+                        invalidate_own_icache();
+                        parked_since_go = false;
+                    }
+                    break;
+                }
+                if (idle_polls < TRISC0_IDLE_POLLS) {
+                    idle_polls++;
 #if defined(ARCH_WORMHOLE)
-                // Avoid hammering L1 while other cores are trying to work. Seems not to
-                // be needed on Blackhole, probably because invalidate_l1_cache takes
-                // time.
-                asm volatile("nop; nop; nop; nop; nop");
+                    // Avoid hammering L1 while other cores are trying to work. Seems not to
+                    // be needed on Blackhole, probably because invalidate_l1_cache takes
+                    // time.
+                    asm volatile("nop; nop; nop; nop; nop");
 #endif
+                    // Tells the core it's waiting (Zihintpause). On Blackhole it's a fence, on Wormhole a no-op, and
+                    // ttsim stops stepping the core for a while, which matters with hundreds of idle cores.
+                    __builtin_riscv_pause();
+                    continue;
+                }
+                mailboxes->trisc0_parked = 1;
+                uint32_t landed;  // loading the flag back waits for the store (BabyRISCV/MemoryOrdering.md)
+                asm volatile("lbu %[landed], 0(%[flag])\n\tand x0, x0, %[landed]"
+                             : [landed] "=r"(landed)
+                             : [flag] "r"(&mailboxes->trisc0_parked)
+                             : "memory");
                 invalidate_l1_cache();
-                // Tells the core it's waiting (Zihintpause). On Blackhole it's a fence, on Wormhole a no-op, and ttsim
-                // stops stepping the core for a while, which matters with hundreds of idle cores.
-                __builtin_riscv_pause();
+                run = *trisc_run;
+                if (run != RUN_SYNC_MSG_GO && run != RUN_SYNC_MSG_INIT_SYNC_REGISTERS) {
+                    park_on_pc_buf();
+                    parked_since_go = true;
+                }
+                mailboxes->trisc0_parked = 0;
+                // Then re-read the message. With none (an extra push, or a simulator where the park doesn't block),
+                // TRISC0 sets the flag and parks again at once.
             }
         } else {
             // BRISC pushes once for every GO it writes to trisc_run, after the write has landed, and this loop parks
