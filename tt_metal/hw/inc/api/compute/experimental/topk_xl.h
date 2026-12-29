@@ -19,7 +19,7 @@
 #endif
 #include "api/compute/tile_move_copy.h"
 #ifdef TRISC_UNPACK
-#if defined(ARCH_BLACKHOLE) || defined(ARCH_QUASAR)
+#ifdef ARCH_BLACKHOLE
 #include "experimental/llk_unpack_A_topk_xl_copy_api.h"
 #endif
 #endif
@@ -29,7 +29,6 @@
 #include "experimental/llk_sfpu/llk_math_eltwise_unary_sfpu_topk_xl.h"
 #endif
 #ifdef ARCH_QUASAR
-#include "experimental/llk_math_topk_xl_copy_api.h"
 #include "llk_math_eltwise_unary_sfpu_topk_xl.h"
 #endif
 #endif
@@ -208,15 +207,10 @@ ALWI void topk_xl_rebuild_columns(std::uint32_t idst, bool ascending) {
  * topk_xl_reinit_unfused_rebuild_after_copy (unfused) or this init before the
  * next topk_xl_local_sort or topk_xl_rebuild.
  *
- * On Quasar, when not built with -DDISABLE_SFPLOADMACRO, this init
- * unconditionally programs the SFPLOADMACRO templates, sequences, and control
- * for the selected layout (fused for K >= 1024, unfused for all K) and clobbers
- * LREG0. The sort, merge, and rebuild phases rely on that setup instead of
- * reprogramming macros per call. Call this full init after any other
- * SFPLOADMACRO user (and re-run that op's init after TopK XL); the
- * topk_xl_reinit_* / topk_large_indices_reinit_fused_after_stamp helpers cache
- * the last TopK macro mode and only reprogram on TopK fused/unfused switches,
- * so they do not restore macros overwritten by another SFPLOADMACRO user.
+ * On Quasar, from K = 1024, topk_xl_local_sort, the fused topk_xl_merge and
+ * topk_xl_rebuild, and topk_xl_rebuild_columns program the SFPLOADMACRO
+ * registers themselves (not when built with -DDISABLE_SFPLOADMACRO). An op that
+ * relies on its own SFPLOADMACRO setup must run its init again after them.
  */
 template <std::uint32_t K, bool fused = true>
 ALWI void topk_xl_init() {
@@ -229,24 +223,29 @@ ALWI void topk_xl_init() {
  */
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void topk_xl_copy_tile_init(std::uint32_t cbid, std::uint32_t call_line = __builtin_LINE()) {
+#ifdef ARCH_QUASAR
+    reconfig_data_format_srca<is_fp32_dest_acc_en>(cbid);
+    copy_init<is_fp32_dest_acc_en>(cbid, 0 /*transpose*/, false /*transpose_within_16x16_face*/, call_line);
+#else
     // TOPK_LARGE_INDICES ADDITION: the low-level copy wrapper only initializes
     // the TopK XL copy LLKs. This TTNN op enters through the standard compute
     // API, so it must also configure SRCA unpack/math state for the input CB.
     state_configure<Operand::SRCA>(cbid, call_line);
-#ifdef ARCH_QUASAR
-    UNPACK((llk_unpack_hw_configure(cbid)));
-#else
     UNPACK((llk_unpack_hw_configure<is_fp32_dest_acc_en>(cbid)));
-#endif
     MATH((llk_math_hw_configure<is_fp32_dest_acc_en>(cbid, cbid)));
     UNPACK((llk_unpack_topk_xl_copy_init(cbid)));
     MATH((llk_math_topk_xl_copy_init(cbid)));
+#endif
 }
 
 /** Initialize only the TopK copy MOP; the caller has already configured CB formats. */
 ALWI void topk_xl_copy_tile_init_short(std::uint32_t cbid) {
+#ifdef ARCH_QUASAR
+    copy_init(cbid);
+#else
     UNPACK((llk_unpack_topk_xl_copy_init(cbid)));
     MATH((llk_math_topk_xl_copy_init(cbid)));
+#endif
 }
 
 /**
@@ -254,15 +253,18 @@ ALWI void topk_xl_copy_tile_init_short(std::uint32_t cbid) {
  *
  * Unpacks input CB tiles starting at in_tile_index_base into the DST register buffer starting at
  * dst_start_tile_index. The number of input/DST tiles touched depends on K:
- *   - K = 512  : 1 input tile -> 1 DST tile (only the top half-tile is populated; remainder is -inf padded)
+ *   - K = 512  : 1 input tile -> 1 DST tile (only the top half-tile is populated; on Blackhole the
+ *                remainder is -inf padded; on Quasar lanes 512..1023 are undefined because every
+ *                K = 512 TopK-XL phase only reads the top half-tile)
  *   - K = 1024 : 1 input tile -> 1 DST tile
  *   - K = 2048 : 2 input tiles -> 2 DST tiles
  *
- * num_elements selects a partial unpack in the range 1..K (or 0 for an all -inf fill).
+ * num_elements selects a partial unpack in the range 0..K.
  * On Blackhole, lanes beyond the active element count are cleared to negative infinity during unpack.
- * On Quasar, tiles with 0 active elements are filled directly with -inf without reading L1, while for
- * partial tiles (1..1023 active elements) the producer pads the contiguous L1 tail with -inf before
- * pushing the page so unpack runs the ordinary full-tile copy MOP.
+ * On Quasar, the producer pads the entire inactive chunk tail [num_elements .. K) — including any
+ * trailing zero-element tile when K = 2048 — with -inf in L1 before pushing to the CB, and this
+ * wrapper delegates directly to standard copy_tile (borrowing Dest via tile_regs_borrow /
+ * tile_regs_return when UnpackToDestEn is active and the operand fits unpack-to-dest).
  *
  * Return value: None
  *
@@ -275,7 +277,7 @@ ALWI void topk_xl_copy_tile_init_short(std::uint32_t cbid) {
  * | dst_start_tile_index   | First DST tile index                                               | uint32_t |
  * dst_start_tile_index+(K>1024?1:0) must fit in DST     | True     | | in_tile_index_base     | First input tile index
  * in the CB                                   | uint32_t | Must be within the CB tile capacity                   | True
- * | | num_elements           | Number of elements to copy (partial-tile unpack)                   | uint32_t | 1 .. K
+ * | | num_elements           | Number of elements to copy (partial-tile unpack)                   | uint32_t | 0 .. K
  * | True     |
  */
 template <std::uint32_t K>
@@ -283,8 +285,24 @@ ALWI void topk_xl_copy_tile(
     std::uint32_t in_cb_id,
     std::uint32_t dst_start_tile_index,
     std::uint32_t in_tile_index_base,
-    std::uint32_t num_elements) {
+    [[maybe_unused]] std::uint32_t num_elements) {
     constexpr std::uint32_t elements_per_tile = TILE_R_DIM * TILE_C_DIM;
+#ifdef ARCH_QUASAR
+#if defined(TRISC_UNPACK) || defined(TRISC_MATH)
+    const bool to_dest =
+        UnpackToDestEn && operand_fits_unpack_to_dest<false /*is_broadcast*/>(get_operand_id(in_cb_id));
+    if (to_dest) {
+        tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
+    }
+    copy_tile(in_cb_id, in_tile_index_base, dst_start_tile_index);
+    if constexpr (K > elements_per_tile) {
+        copy_tile(in_cb_id, in_tile_index_base + 1, dst_start_tile_index + 1);
+    }
+    if (to_dest) {
+        tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
+    }
+#endif
+#else
     if constexpr (K <= elements_per_tile) {
         UNPACK((llk_unpack_topk_xl_copy_one_tile_unpack(in_cb_id, in_tile_index_base, num_elements)));
         MATH((llk_math_topk_xl_copy_one_tile_math(in_cb_id, dst_start_tile_index, num_elements)));
@@ -297,7 +315,6 @@ ALWI void topk_xl_copy_tile(
         UNPACK((llk_unpack_topk_xl_copy_one_tile_unpack(in_cb_id, in_tile_index_base + 1, n2)));
         MATH((llk_math_topk_xl_copy_one_tile_math(in_cb_id, dst_start_tile_index + 1, n2)));
     }
-#ifndef ARCH_QUASAR
     UNPACK(TTI_SETADCXX(p_setadc::UNP_A, FACE_R_DIM * FACE_C_DIM - 1, 0x0));
 #endif
 }
@@ -311,24 +328,53 @@ template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void topk_xl_copy_tile_init_unpack(std::uint32_t cbid, std::uint32_t call_line = __builtin_LINE()) {
     state_configure<Operand::SRCA>(cbid, call_line);
 #ifdef ARCH_QUASAR
-    UNPACK((llk_unpack_hw_configure(cbid)));
+    UNPACK((llk_unpack_reconfig_data_format_srca<is_fp32_dest_acc_en, p_dim_stride_target::IGNORE, false /*skip_int8*/>(
+        cbid)));
+    UNPACK((llk_unpack_A_init<
+            BroadcastType::NONE,
+            false /*acc_to_dest*/,
+            EltwiseBinaryReuseDestType::NONE,
+            false /*unpack_to_dest*/>(0 /*transpose*/, false /*transpose_within_16x16_face*/, cbid)));
 #else
     UNPACK((llk_unpack_hw_configure<is_fp32_dest_acc_en>(cbid)));
-#endif
     UNPACK((llk_unpack_topk_xl_copy_init(cbid)));
+#endif
 }
 
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void topk_xl_copy_tile_init_math(std::uint32_t cbid, std::uint32_t call_line = __builtin_LINE()) {
     state_configure<Operand::SRCA>(cbid, call_line);
+#ifdef ARCH_QUASAR
+    MATH((llk_math_reconfig_data_format_srca<is_fp32_dest_acc_en, false /*skip_int8*/>(cbid)));
+    MATH((llk_math_eltwise_unary_datacopy_init<
+          DataCopyType::A2D,
+          is_fp32_dest_acc_en,
+          BroadcastType::NONE,
+          false /*unpack_to_dest*/>(cbid)));
+#else
     MATH((llk_math_hw_configure<is_fp32_dest_acc_en>(cbid, cbid)));
     MATH((llk_math_topk_xl_copy_init(cbid)));
+#endif
 }
 
 template <std::uint32_t K>
 ALWI void topk_xl_copy_tile_unpack(
-    std::uint32_t in_cb_id, std::uint32_t in_tile_index_base, std::uint32_t num_elements) {
+    std::uint32_t in_cb_id, std::uint32_t in_tile_index_base, [[maybe_unused]] std::uint32_t num_elements) {
     constexpr std::uint32_t elements_per_tile = TILE_R_DIM * TILE_C_DIM;
+#ifdef ARCH_QUASAR
+    UNPACK((llk_unpack_A<
+            BroadcastType::NONE,
+            false /*acc_to_dest*/,
+            EltwiseBinaryReuseDestType::NONE,
+            false /*unpack_to_dest*/>(in_cb_id, in_tile_index_base)));
+    if constexpr (K > elements_per_tile) {
+        UNPACK((llk_unpack_A<
+                BroadcastType::NONE,
+                false /*acc_to_dest*/,
+                EltwiseBinaryReuseDestType::NONE,
+                false /*unpack_to_dest*/>(in_cb_id, in_tile_index_base + 1)));
+    }
+#else
     if constexpr (K <= elements_per_tile) {
         UNPACK((llk_unpack_topk_xl_copy_one_tile_unpack(in_cb_id, in_tile_index_base, num_elements)));
     } else {
@@ -337,15 +383,28 @@ ALWI void topk_xl_copy_tile_unpack(
         UNPACK((llk_unpack_topk_xl_copy_one_tile_unpack(in_cb_id, in_tile_index_base, n1)));
         UNPACK((llk_unpack_topk_xl_copy_one_tile_unpack(in_cb_id, in_tile_index_base + 1, n2)));
     }
-#ifndef ARCH_QUASAR
     UNPACK(TTI_SETADCXX(p_setadc::UNP_A, FACE_R_DIM * FACE_C_DIM - 1, 0x0));
 #endif
 }
 
 template <std::uint32_t K>
 ALWI void topk_xl_copy_tile_math(
-    std::uint32_t in_cb_id, std::uint32_t dst_start_tile_index, std::uint32_t num_elements) {
+    std::uint32_t in_cb_id, std::uint32_t dst_start_tile_index, [[maybe_unused]] std::uint32_t num_elements) {
     constexpr std::uint32_t elements_per_tile = TILE_R_DIM * TILE_C_DIM;
+#ifdef ARCH_QUASAR
+    MATH((llk_math_eltwise_unary_datacopy<
+          DataCopyType::A2D,
+          DST_ACCUM_MODE,
+          BroadcastType::NONE,
+          false /*unpack_to_dest*/>(dst_start_tile_index, in_cb_id)));
+    if constexpr (K > elements_per_tile) {
+        MATH((llk_math_eltwise_unary_datacopy<
+              DataCopyType::A2D,
+              DST_ACCUM_MODE,
+              BroadcastType::NONE,
+              false /*unpack_to_dest*/>(dst_start_tile_index + 1, in_cb_id)));
+    }
+#else
     if constexpr (K <= elements_per_tile) {
         MATH((llk_math_topk_xl_copy_one_tile_math(in_cb_id, dst_start_tile_index, num_elements)));
     } else {
@@ -354,6 +413,7 @@ ALWI void topk_xl_copy_tile_math(
         MATH((llk_math_topk_xl_copy_one_tile_math(in_cb_id, dst_start_tile_index, n1)));
         MATH((llk_math_topk_xl_copy_one_tile_math(in_cb_id, dst_start_tile_index + 1, n2)));
     }
+#endif
 }
 #endif  // ARCH_BLACKHOLE || ARCH_QUASAR
 
@@ -444,19 +504,12 @@ ALWI void topk_xl_pack_supplied_indices(
  * them) and clobbers LREG0.
  *
  * On Quasar it reprograms the ALU format of the local sort and rebuild
- * transposes and, when not built with -DDISABLE_SFPLOADMACRO, switches the
- * cached TopK SFPLOADMACRO setup to fused (for K >= 1024) or unfused if the
- * previous TopK mode differed (clobbering LREG0 when it reprograms). Call it
- * after topk_xl_copy_tile_init, any other FPU init, or a TopK fused/unfused
- * mode switch. After another SFPLOADMACRO user, call full topk_xl_init instead.
+ * transposes instead. Call it after any FPU init, not only
+ * topk_xl_copy_tile_init, which Quasar does not have.
  */
-template <bool fused = true, std::uint32_t K = 1024>
+template <bool fused = true>
 ALWI void topk_xl_reinit_mop_after_copy() {
-#ifdef ARCH_QUASAR
-    MATH((llk_math_eltwise_unary_sfpu_topk_xl_reinit_mop_after_copy<fused, K>()));
-#else
     MATH((llk_math_eltwise_unary_sfpu_topk_xl_reinit_mop_after_copy<fused>()));
-#endif
 }
 
 /**
@@ -470,11 +523,6 @@ ALWI void topk_xl_reinit_mop_after_copy() {
  * ADDR_MODs and SFPU index-tracking state stay live across copy_tile_init.
  * Supplied-index packing init clears index tracking; after that call, use the full
  * topk_xl_init<K, false>() instead of this helper.
- *
- * On Quasar it restores the transpose ALU format and switches the cached TopK
- * SFPLOADMACRO setup to unfused if the previous TopK mode differed (clobbering
- * LREG0 when it reprograms), when not built with -DDISABLE_SFPLOADMACRO. After
- * another SFPLOADMACRO user, call full topk_xl_init<K, false>() instead.
  *
  * NOT restored: ADDR_MOD_4. copy init does not touch it, but
  * topk_xl_add_lsb_indices_init reprograms it to +16 while unfused rebuild
@@ -675,16 +723,8 @@ ALWI void topk_xl_separate_indices_row_major_advance_chunk_base() {
 
 // topk_large_indices survivor epilogue, dispatched to MATH, the conventional thread for SFPU work. A row split
 // across MATH and PACK runs the same routines on PACK instead, through the *_at_split entries below.
-// On Quasar, reinit_fused_after_stamp restores the transpose ALU format and switches the cached TopK SFPLOADMACRO
-// setup back to fused for K >= 1024 if the previous TopK mode differed (clobbering LREG0 when it reprograms), when
-// not built with -DDISABLE_SFPLOADMACRO. After another SFPLOADMACRO user, call full topk_xl_init<K, true>() instead.
-template <std::uint32_t K = 1024>
 ALWI void topk_large_indices_reinit_fused_after_stamp() {
-#ifdef ARCH_QUASAR
-    MATH((llk_math_eltwise_unary_sfpu_topk_large_indices_reinit_fused_after_stamp<K>()));
-#else
     MATH((llk_math_eltwise_unary_sfpu_topk_large_indices_reinit_fused_after_stamp()));
-#endif
 }
 
 ALWI void topk_large_indices_mark_neginf_indices_init() {

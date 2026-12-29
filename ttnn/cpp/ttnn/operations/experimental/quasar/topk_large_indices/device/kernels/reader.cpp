@@ -154,13 +154,9 @@ void kernel_main() {
             }
             noc.async_read_barrier();
             if (active_chunk_bytes < chunk_bytes) {
-                // Pad the single partial tile's inactive tail with -inf in L1 on DM0 so Quasar's
-                // topk_xl_copy_tile runs the ordinary full-tile unpack MOP instead of slower
-                // strided-unpack masking on Tensix. Any trailing empty tile in a K=2048 chunk gets
-                // elements_this_tile == 0 and clears SrcA directly to -inf without reading L1.
-                const uint32_t pad_end = active_chunk_bytes <= tile_bytes
-                                             ? (chunk_bytes < tile_bytes ? chunk_bytes : tile_bytes)
-                                             : chunk_bytes;
+                // Pad the inactive tail [active_chunk_bytes .. chunk_bytes) — including any trailing
+                // empty tile in a K=2048 chunk — with -inf in L1 on DM0 so Quasar compute can use
+                // ordinary full-tile copy_tile without a custom partial-tile unpacker.
                 const uint32_t base_addr = input_cb.get_write_ptr();
                 uint32_t offset = active_chunk_bytes;
                 if ((offset & sizeof(uint16_t)) != 0U) {
@@ -169,7 +165,7 @@ void kernel_main() {
                     offset += sizeof(uint16_t);
                 }
                 auto* words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base_addr + offset);
-                const uint32_t word_count = (pad_end - offset) / sizeof(uint32_t);
+                const uint32_t word_count = (chunk_bytes - offset) / sizeof(uint32_t);
                 for (uint32_t w = 0; w < word_count; ++w) {
                     words[w] = neginf_bf16_pair;
                 }
