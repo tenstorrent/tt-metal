@@ -31,8 +31,9 @@ A run's config follows the YAML layout `train.py` and the GRPO examples read: `t
 (read with `ttml.common.config.DeviceConfig`), and `transformer_config` (or the file `training_config.model_config`
 names), matching `TrainingConfig`'s defaults for shared keys (except `max_steps`/`num_epochs`, where at least one is
 required). The strategy is the block `training_config` holds: `sft_config` for supervised fine-tuning, which holds what
-the shared blocks have no key for. Unknown keys are refused at the top level and in `training_config`, `device_config`,
-and `sft_config`; `ttml.jobs.read_config(config)` reads and checks the whole config with no device.
+the shared blocks have no key for. Unknown keys are refused at the top level and in `training_config`, inline
+`transformer_config`, `device_config`, and `sft_config`; `ttml.jobs.read_config(config)` reads and checks the whole
+config with no device.
 
 ```yaml
 training_config:
@@ -43,7 +44,7 @@ training_config:
   max_steps: 30                     # and/or num_epochs: the run ends at whichever comes first, as in train.py
   gradient_accumulation_steps: 1
   eval_every: 10                    # validate every N steps (0: never); TrainingConfig's default: 200
-  model_save_interval: 10           # save every N steps (0: never; the last step saves with checkpoint.save_last)
+  model_save_interval: 10           # save every N steps (0: never; must be 0 if sft_config.checkpoint is omitted)
   checkpoint_dir: runs/sst2
   optimizer: {type: AdamW, lr: 1.0e-4, weight_decay: 0.01}   # ttml.optimizers.create_optimizer's dict
   precision: {master_dtype: float32}   # optional: train.py's block, which the trainer applies (MIXED_PRECISION.md)
@@ -56,7 +57,7 @@ training_config:
     loss: null                      # {type: <registered loss>, options: {...}}; null: SFTTrainer's own
     eval_on_start: true             # validate before the first step
     eval_on_end: true               # and after the last
-    checkpoint:                     # omit: no checkpoints
+    checkpoint:                     # omit (with model_save_interval: 0): no checkpoints; set: needs model_save_interval > 0 or save_last: true
       format: peft                  # peft (LoRA runs), hf (full fine-tunes) or tt (the dcp state alone)
       save_last: true
       resume_state: false           # also save the dcp state a run resumes from (a tt checkpoint is that state)
@@ -70,9 +71,11 @@ device_config:
   mesh_shape: [1, 1]                # with enable_ddp, enable_tp, device_ids
 ```
 
-As in GRPO, the architecture comes from the model's HuggingFace config: `transformer_config`'s other keys (the sizes of
-a from-scratch model) are not read. `device_config.enable_fsdp`, `enable_cp`, `enable_sp`, a MoE axis and multihost runs
-are refused before a device opens.
+As in GRPO, the architecture comes from the model's HuggingFace config. Inline `transformer_config` accepts only
+`model_type`, `runner_type`, `embedding_placement`, and `max_sequence_length` (unknown keys are refused); legacy YAML
+files referenced by `training_config.model_config` (which must contain a `transformer_config:` mapping and cannot be
+combined with inline `transformer_config`) have their from-scratch size keys ignored. `device_config.enable_fsdp`,
+`enable_cp`, `enable_sp`, a MoE axis and multihost runs are refused before a device opens.
 
 ## Components
 
@@ -90,12 +93,13 @@ are refused before a device opens.
 A model provider makes the model in two steps, so a bad request fails before a device opens:
 
 - `factory(settings, mesh)` runs with no device open. `settings` is a `ModelSettings`: `name` (`model_source`),
-  `revision`, `options`, `model_type`, `runner_type`, `max_sequence_length` and `lora`. It finds or fetches the model
-  and checks it against the mesh (`MeshPlan`: its tensor-parallel size, say), and returns a `ModelProvider`: its
-  `tokenizer`, the `base_model` name checkpoints record, whether it `exports_hf`.
+  `provider`, `revision`, `options`, `model_type`, `runner_type`, `embedding_placement`, `max_sequence_length` and
+  `lora`. It finds or fetches the model and checks it against the mesh (`MeshPlan`: its tensor-parallel size, say), and
+  returns a `ModelProvider`: its `tokenizer`, the `base_model` name checkpoints record, whether it `exports_hf` (and
+  optionally `vocab_size` for pre-device token-ID bounds checks).
 - `provider.build()` runs on the open device and returns a `BuiltModel`: the model that trains (a `LoraModel` with
-  LoRA), the base model, and its `hf_spec` (which the `peft` and `hf` formats need; without one a run saves `tt`
-  checkpoints).
+  LoRA), the base model, its `hf_spec`, and `hf_source_dir` (which the `peft` and `hf` formats need to export weights
+  and copy `config.json`/tokenizer files; without them a run saves `tt` checkpoints).
 
 `hf` reads a local directory or downloads a hub id, and checks it with `ttml.models.check_hf`: the model type, the
 config, every tensor with its shape and a float dtype, the LoRA targets, and how tensor parallel splits the model over
@@ -114,9 +118,10 @@ parameter_names=None) -> HfSpec`. See [Bringing up a model](#bringing-up-a-model
 
 A dataset provider turns `sft_config.data` into tokenized examples: `input_ids` and `labels`, the next-token target of each
 position, `-100` on the prompt. Its factory is `factory(options, tokenizer, max_sequence_length)`; it may also have
-`metadata()`, which each checkpoint records as `dataset_metadata.json`, and `Options`, a pydantic model of the options
-it takes: `sft_config.data.options` is then checked against it before anything is downloaded, and an unknown key is
-refused. `TrainingJob(dataset=...)` takes a provider object directly. The built-in providers declare their options; they
+`metadata()`, which each checkpoint records as `dataset_metadata.json`, and `Options`, a `ttml.jobs.Block` subclass
+(`extra="forbid"`, `allow_inf_nan=False`; or `ttml.jobs.EmptyOptions` when it takes none, also supported on model and
+loss providers): `sft_config.data.options` is then checked against it before anything is downloaded, and an unknown key
+is refused. `TrainingJob(dataset=...)` takes a provider object directly. The built-in providers declare their options; they
 tokenize the prompt and the response apart, take the loss on the response and its EOS only, and drop examples longer
 than `max_sequence_length`, logging how many. Each takes `max_train_examples` and `max_validation_examples`, and:
 
@@ -172,10 +177,12 @@ from ttml.jobs.model import HfModelProvider
 
 
 class Store(HfModelProvider):
-    """Models from our store: training_config.model_source is a key in it."""
+    """Models from our store: training_config.model_source is a key in it.
+    Subclasses that accept custom ``sft_config.model.options`` override ``Options`` with a ``ttml.jobs.Block`` subclass.
+    """
 
     def __init__(self, settings, mesh):
-        super().__init__(replace(settings, name=fetch(settings.name), options={}), mesh)
+        super().__init__(replace(settings, name=fetch(settings.name)), mesh)
 
 
 register_model_provider("store", Store)

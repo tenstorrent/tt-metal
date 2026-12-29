@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import math
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -59,7 +60,10 @@ def _hf_base_and_merged_logits(model_dir, ids, adapter_dir) -> tuple[np.ndarray,
 
 
 @pytest.mark.timeout(780)
-@pytest.mark.skipif(not Path("/dev/tenstorrent").exists(), reason="requires Tenstorrent device")
+@pytest.mark.skipif(
+    not (Path("/dev/tenstorrent").is_dir() and any(Path("/dev/tenstorrent").iterdir())),
+    reason="requires Tenstorrent device",
+)
 def test_the_recipe_trains_and_its_adapter_merges_with_peft(tmp_path):
     from ttml.jobs import JobCallback, TrainingJob
     from ttml.jobs.__main__ import load_config
@@ -90,8 +94,13 @@ def test_the_recipe_trains_and_its_adapter_merges_with_peft(tmp_path):
         job.setup(config)
         job.train()
     finally:
+        unwinding = sys.exc_info()[0] is not None
         job.cleanup()
-        ttml.core.distributed.release_metal_env()
+        try:
+            ttml.core.distributed.release_metal_env()
+        except Exception:
+            if not unwinding:
+                raise
 
     every, steps = training["model_save_interval"], training["max_steps"]
     states = [json.loads((tmp_path / f"ckpt-step-{s}" / "trainer_state.json").read_text()) for s in (every, steps)]
