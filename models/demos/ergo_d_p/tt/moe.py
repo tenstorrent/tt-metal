@@ -43,7 +43,15 @@ expert e under home label ``e + e // homes_per_chip x spare_slots``, and a spare
 mesh column or nothing. Spare tensors share the home slots' spec and are allocated with them, before any capture; no
 label names a spare until a replica is copied in, and a slot with no tokens is skipped, so its content is never read.
 Every op downstream of the gate takes W and E, and the gate's pad sentinel is W, the dispatch table's skip column.
+
+``with_rows`` gives the layer's MoE for another row count per chip (a forward that runs the MoE over several chunks'
+rows at once): the same weights, label table, shared expert and sub-devices, with its own router bias, router program,
+dispatch sizes, padding config and trace controller. Its weighted sum and reduce-scatter keep the row batches of the
+one-chunk MoE, so their buffers keep their L1 size. Its caller writes the padding config, as the per-chip real rows
+of several chunks are not one chunk's metadata.
 """
+
+import copy
 
 import torch
 
@@ -72,6 +80,8 @@ DISPATCH_ROWS = 1
 # Swept on one chip at 1,280 x 8,192 x 256.
 ROUTER_GRID = ttnn.CoreCoord(8, 10)
 ROUTER_IN0_BLOCK_W = 16
+# post_combine_reduce_scatter's default row batches.
+ROW_BATCHES = 2
 
 
 def label_slot(label: int, mesh_shape: tuple[int, int], experts_per_chip: int) -> tuple[ttnn.MeshCoordinate, int]:
@@ -109,8 +119,8 @@ class ErgoMoE:
         self.route_counts = None
         self.mesh_config = mesh_config
         self.ccl = ccl_manager
-        self.seq_len_per_chip = seq_len_per_chip
         self.trace_controller = trace_controller
+        self.row_batches = ROW_BATCHES
         grid = mesh_device.compute_with_storage_grid_size()
         self.dispatch_cores = ttnn.CoreRangeSet(
             {ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, DISPATCH_ROWS - 1))}
@@ -121,22 +131,14 @@ class ErgoMoE:
         self.sub_device_manager = mesh_device.create_sub_device_manager(
             [ttnn.SubDevice([self.dispatch_cores]), ttnn.SubDevice([shared_cores])], 0
         )
-        dispatch_sub_device, shared_sub_device = ttnn.SubDeviceId(0), ttnn.SubDeviceId(1)
+        self.dispatch_sub_device, shared_sub_device = ttnn.SubDeviceId(0), ttnn.SubDeviceId(1)
         rows, cols = tuple(mesh_device.shape)
         num_chips = mesh_device.get_num_devices()
-        num_experts, top_k = config.num_experts, config.num_experts_per_tok
+        num_experts = config.num_experts
         hidden, inter = config.hidden_size, config.moe_intermediate_size
         mc = extract_mesh_config(mesh_device)
         self.homes_per_chip = num_experts // num_chips
         self.num_labels = num_experts + spare_slots * num_chips
-        self.experts_per_chip, metadata_len, max_buffer, self.max_tokens = compute_constants(
-            seq_len_per_chip,
-            self.num_labels,
-            top_k,
-            num_chips,
-            mc.dispatch_group_size,
-            DISPATCH_CAPACITY_FACTOR,
-        )
         replicate = ttnn.ReplicateTensorToMesh(mesh_device)
 
         router_w = router_bias = shared_up = shared_down = shared_norm = None
@@ -180,7 +182,7 @@ class ErgoMoE:
             mesh_mapper=replicate,
             cache_file_name=get_cache_file_name(cache_path, "router_w"),
         )
-        bias_row = ttnn.as_tensor(
+        self.router_bias_row = ttnn.as_tensor(
             router_bias,
             device=mesh_device,
             dtype=ttnn.float32,
@@ -189,11 +191,6 @@ class ErgoMoE:
             mesh_mapper=replicate,
             cache_file_name=get_cache_file_name(cache_path, "router_bias"),
         )
-        # moe_grouped_topk takes the bias at the logits' shape.
-        self.router_bias = ttnn.reshape(
-            ttnn.repeat(bias_row, ttnn.Shape([1, 1, seq_len_per_chip, 1])), (seq_len_per_chip, num_experts)
-        )
-        bias_row.deallocate(True)
         weights_mapper = ExpertMapping.get_weights_mesh_mapper(mesh_device)
         self.up, self.down, self.expert_norm = [], [], []
         for local in range(self.homes_per_chip):
@@ -236,6 +233,7 @@ class ErgoMoE:
             shared_norm, mesh_device, mesh_config, get_cache_file_name(cache_path, "shared_norm")
         )
 
+        self._size(seq_len_per_chip)
         dispatch_table = ExpertMapping.create_dispatch_table(
             self.num_labels, mc.dispatch_group_size, mc.num_dispatch_groups
         )
@@ -244,24 +242,9 @@ class ErgoMoE:
             dispatch_table,
             num_links=ccl_manager.num_links,
             experts_per_chip=self.experts_per_chip,
-            subdevice_id=dispatch_sub_device,
+            subdevice_id=self.dispatch_sub_device,
         )
         self.dispatch_table = TtDispatchModule.shard_expert_dispatch_table(mesh_device, dispatch_table, dispatch_axis=0)
-        self.dispatch = TtDispatchModule(
-            mesh_device=mesh_device,
-            dispatch_group_size=mc.dispatch_group_size,
-            experts_per_chip=self.experts_per_chip,
-            num_routed_experts=self.num_labels,
-            num_experts_per_tok=top_k,
-            metadata_len=metadata_len,
-            max_dispatch_buffer_token_size=max_buffer,
-            seq_len_per_chip=seq_len_per_chip,
-            emb_dim=hidden,
-            cluster_axis=0,
-            num_links=ccl_manager.num_links,
-            topology=ccl_manager.topology,
-            subdevice_id=dispatch_sub_device,
-        )
         global_idx = ttnn.from_torch(
             ExpertMapping.create_global_expert_idx_table(
                 experts_per_chip=self.experts_per_chip,
@@ -281,20 +264,6 @@ class ErgoMoE:
             fp32_dest_acc_en=True,
             packer_l1_acc=False,
         )
-        m_per_core = -(-seq_len_per_chip // (ttnn.TILE_SIZE * ROUTER_GRID.y))
-        n_per_core = -(-num_experts // (ttnn.TILE_SIZE * ROUTER_GRID.x))
-        self.router_program = ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
-            compute_with_storage_grid_size=ROUTER_GRID,
-            in0_block_w=ROUTER_IN0_BLOCK_W,
-            out_subblock_h=max(h for h in range(1, 5) if m_per_core % h == 0),
-            out_subblock_w=1,
-            out_block_h=m_per_core,
-            out_block_w=n_per_core,
-            per_core_M=m_per_core,
-            per_core_N=n_per_core,
-            transpose_mcast=False,
-            fuse_batch=True,
-        )
         # Kimi K3.1 / GLM-5.3: bfp4 experts at LoFi.
         self.expert_compute = ttnn.init_device_compute_kernel_config(
             mesh_device.arch(),
@@ -307,6 +276,64 @@ class ErgoMoE:
             mesh_device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True
         )
         self.padding_config = padding_config_tensor(mesh_device, [[0, 0]] * mesh_config.sp, sp_axis=mesh_config.sp_axis)
+
+    def _size(self, seq_len_per_chip: int) -> None:
+        """Builds what the rows per chip size: router bias and program, dispatch module and capacities."""
+        config, mc = self.config, extract_mesh_config(self.mesh_device)
+        self.seq_len_per_chip = seq_len_per_chip
+        self.experts_per_chip, metadata_len, max_buffer, self.max_tokens = compute_constants(
+            seq_len_per_chip,
+            self.num_labels,
+            config.num_experts_per_tok,
+            self.mesh_device.get_num_devices(),
+            mc.dispatch_group_size,
+            DISPATCH_CAPACITY_FACTOR,
+        )
+        # moe_grouped_topk takes the bias at the logits' shape.
+        self.router_bias = ttnn.reshape(
+            ttnn.repeat(self.router_bias_row, ttnn.Shape([1, 1, seq_len_per_chip, 1])),
+            (seq_len_per_chip, config.num_experts),
+        )
+        self.dispatch = TtDispatchModule(
+            mesh_device=self.mesh_device,
+            dispatch_group_size=mc.dispatch_group_size,
+            experts_per_chip=self.experts_per_chip,
+            num_routed_experts=self.num_labels,
+            num_experts_per_tok=config.num_experts_per_tok,
+            metadata_len=metadata_len,
+            max_dispatch_buffer_token_size=max_buffer,
+            seq_len_per_chip=seq_len_per_chip,
+            emb_dim=config.hidden_size,
+            cluster_axis=0,
+            num_links=self.ccl.num_links,
+            topology=self.ccl.topology,
+            subdevice_id=self.dispatch_sub_device,
+        )
+        m_per_core = -(-seq_len_per_chip // (ttnn.TILE_SIZE * ROUTER_GRID.y))
+        n_per_core = -(-config.num_experts // (ttnn.TILE_SIZE * ROUTER_GRID.x))
+        self.router_program = ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
+            compute_with_storage_grid_size=ROUTER_GRID,
+            in0_block_w=ROUTER_IN0_BLOCK_W,
+            out_subblock_h=max(h for h in range(1, 5) if m_per_core % h == 0),
+            out_subblock_w=1,
+            out_block_h=m_per_core,
+            out_block_w=n_per_core,
+            per_core_M=m_per_core,
+            per_core_N=n_per_core,
+            transpose_mcast=False,
+            fuse_batch=True,
+        )
+
+    def with_rows(self, seq_len_per_chip: int, trace_controller, padding_config: ttnn.Tensor) -> "ErgoMoE":
+        """This MoE for ``seq_len_per_chip`` rows per chip on the same weights, replayed by ``trace_controller``, with
+        ``padding_config`` written by the caller before each forward."""
+        assert seq_len_per_chip % self.seq_len_per_chip == 0, "row batches keep their size"
+        moe = copy.copy(self)
+        moe.trace_controller, moe.padding_config = trace_controller, padding_config
+        moe.route_counts = None
+        moe.row_batches = self.row_batches * seq_len_per_chip // self.seq_len_per_chip
+        moe._size(seq_len_per_chip)
+        return moe
 
     def _experts_and_combine(self, dispatched, dispatch_metadata, counts, offsets, seq_local):
         """All local experts and their output RMSNorms, sent back to their tokens' chips as each expert finishes."""
@@ -330,18 +357,20 @@ class ErgoMoE:
             topology=self.ccl.topology,
         )
 
-    def route(self, x, metadata: ChunkMetadata) -> tuple[ttnn.Tensor, ttnn.Tensor]:
-        """Top-k weights and expert ids [chunk/SP, k] of ``x``; pad rows get the sentinel expert."""
+    def route(self, x, metadata: ChunkMetadata | None) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+        """Top-k weights and expert ids [rows, k] of ``x``; pad rows get the sentinel expert. The padding config comes
+        from ``metadata``, or with None is already written (``with_rows``)."""
         seq_local = x.shape[-2]
-        # Per-chip real-token counts: pad rows route nowhere.
-        ttnn.experimental.deepseek_prefill.moe_padding_config(
-            self.padding_config,
-            metadata.actual_start,
-            metadata.actual_end,
-            tokens_per_chip=self.seq_len_per_chip,
-            pad_side=0,
-            cluster_axis=self.mesh_config.sp_axis,
-        )
+        if metadata is not None:
+            # Per-chip real-token counts: pad rows route nowhere.
+            ttnn.experimental.deepseek_prefill.moe_padding_config(
+                self.padding_config,
+                metadata.actual_start,
+                metadata.actual_end,
+                tokens_per_chip=self.seq_len_per_chip,
+                pad_side=0,
+                cluster_axis=self.mesh_config.sp_axis,
+            )
         logits = ttnn.linear(
             x,
             self.router_w,
@@ -370,7 +399,7 @@ class ErgoMoE:
         logits.deallocate(True)
         return weights, indices
 
-    def __call__(self, x, metadata: ChunkMetadata) -> ttnn.Tensor:
+    def __call__(self, x, metadata: ChunkMetadata | None) -> ttnn.Tensor:
         """``x`` [1, 1, chunk/SP, hidden], full hidden on every chip -> routed + shared expert output, TP-sharded."""
         seq_local, hidden = x.shape[-2], x.shape[-1]
         weights, indices = self.route(x, metadata)
@@ -411,6 +440,7 @@ class ErgoMoE:
             expert_dim=3,
             num_links=self.ccl.num_links,
             topology=self.ccl.topology,
+            num_row_batches=self.row_batches,
             memory_config=ttnn.L1_MEMORY_CONFIG,
         )
         shared_normed = tp_rms_norm(
