@@ -9,7 +9,7 @@ import pytest
 import torch
 import ttnn
 from tests.ttnn.utils_for_testing import assert_equal, assert_allclose
-from tests.ttnn.unit_tests.operations.data_movement.docstring_support import (
+from tests.ttnn.utils.docstring_support import (
     check_readable,
     docstring_dtype_layout_params,
     docstring_interleaved_buffer_type_params,
@@ -1751,8 +1751,7 @@ def test_sort_unstable_fp32_ties(width, layout, descending, device):
 def test_sort_unstable_tall_tie_heavy(shape, layout, descending, device):
     """Multi-row coverage: spanning tile pairs recur across the Ht loop, and a
     non-multiple-of-32 height exercises the H-pad rows. ROW_MAJOR heights past
-    32 are pinned separately below — the CrossCore RM path corrupts the values
-    of every tile-row block after the first (pre-existing, all stabilities)."""
+    32 are covered separately below."""
     input_tensor = _tie_heavy_tensor(shape, [-1.5, -0.5, -0.5, 0.0, 0.5, 1.5], seed=11)
     ttnn_input = ttnn.from_torch(input_tensor, ttnn.bfloat16, layout=layout, device=device)
     ttnn_values, ttnn_indices = ttnn.sort(ttnn_input, dim=-1, descending=descending)
@@ -1792,20 +1791,23 @@ def test_sort_unstable_stable_cache_alternation(device):
     assert entries[-1] == 2, f"Expected 2 program cache entries (stable + unstable), found {entries[-1]}"
 
 
-@pytest.mark.xfail(
-    strict=False,
-    reason="https://github.com/tenstorrent/tt-metal/issues/54309: pre-existing — CrossCore "
-    "ROW_MAJOR inputs with more than 32 rows return wrong VALUES for every tile-row block "
-    "after the first (indices stay a valid permutation; TILE layout unaffected; reproduces "
-    "with stable=True and stable=False alike, so it is unrelated to the CrossCore "
-    "comparator pin). Non-strict: the cell passes on grids that route W=4096 away from CrossCore.",
-)
 @pytest.mark.parametrize("descending", [False, True])
 def test_sort_unstable_row_major_multi_tile_row_values(descending, device):
     input_tensor = _tie_heavy_tensor((64, 4096), [-1.5, -0.5, -0.5, 0.0, 0.5, 1.5], seed=11)
     ttnn_input = ttnn.from_torch(input_tensor, ttnn.bfloat16, layout=ttnn.Layout.ROW_MAJOR, device=device)
     ttnn_values, ttnn_indices = ttnn.sort(ttnn_input, dim=-1, descending=descending)
     _assert_unstable_sort_invariants(input_tensor, ttnn_values, ttnn_indices, descending, exact_stable=True)
+
+
+@pytest.mark.parametrize("descending", [False, True])
+def test_sort_row_major_single_core_two_rows_per_core(descending, device):
+    """W=64 uses the SingleCore factory; twice as many rows of tiles as cores makes every core tilize a second row
+    after untilizing the first row's indices."""
+    grid = device.compute_with_storage_grid_size()
+    input_tensor = _tie_heavy_tensor((2 * grid.x * grid.y * TILE_HEIGHT, 64), [-1.5, -0.5, 0.0, 0.5, 1.5], seed=11)
+    ttnn_input = ttnn.from_torch(input_tensor, ttnn.bfloat16, layout=ttnn.Layout.ROW_MAJOR, device=device)
+    ttnn_values, ttnn_indices = ttnn.sort(ttnn_input, dim=-1, descending=descending)
+    _assert_unstable_sort_invariants(input_tensor, ttnn_values, ttnn_indices, descending)
 
 
 @pytest.mark.parametrize("descending", [False, True])

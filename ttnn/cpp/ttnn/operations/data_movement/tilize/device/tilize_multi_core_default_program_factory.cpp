@@ -112,8 +112,7 @@ ttnn::device_operation::ProgramArtifacts TilizeMultiCoreDefaultProgramFactory::c
     uint32_t num_pages_in_row = 1;
     uint32_t size_of_valid_data_in_last_page_in_row = page_size;
     if (a.is_sharded()) {
-        uint32_t shard_width =
-            a.shard_spec().has_value() ? a.shard_spec().value().shape[1] : a.nd_shard_spec().value().shard_shape[-1];
+        const uint32_t shard_width = tilize_shard_width(a);
         num_pages_in_row = tt::div_up(logical_width,
                                       shard_width);  // Compute number of pages in one tensor row.
         uint32_t padding_size =
@@ -235,9 +234,11 @@ ttnn::device_operation::ProgramArtifacts TilizeMultiCoreDefaultProgramFactory::c
             ComputeHardwareConfig compute_cfg_gen2;
             compute_cfg_gen2.enable_32_bit_dest = compute_cfg.enable_32_bit_dest;
             compute_cfg_gen2.unpack_modes = compute_cfg.unpack_modes;  // TODO(#52269): copied from WH/BH
+            if (ttnn::operations::data_movement::quasar_tilize_needs_32_bit_dest(a.dtype(), output.dtype())) {
+                compute_cfg_gen2.enable_32_bit_dest = true;
+            }
             // Quasar unpacks Int32 only into DEST.
             if (a.dtype() == DataType::INT32) {
-                compute_cfg_gen2.enable_32_bit_dest = true;
                 compute_cfg_gen2.unpack_modes.insert({INPUT_DFB, UnpackMode::UnpackToDest});
             }
             compute_hw = compute_cfg_gen2;

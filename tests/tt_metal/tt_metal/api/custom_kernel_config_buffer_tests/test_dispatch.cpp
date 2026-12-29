@@ -171,10 +171,10 @@ TEST_F(CustomKernelConfigBufferTest, RunsFromBufferAtPerCoreAddresses) {
     auto buffer = experimental::CreateKernelConfigBuffer(device, workload);
     ASSERT_NE(buffer.region(kDevice, kBlockedCore).address, buffer.region(kDevice, kFreeCore).address);
 
-    experimental::EnqueueMeshWorkload(device.mesh_command_queue(), workload, buffer, /*blocking=*/true);
+    experimental::EnqueueMeshWorkload(device.mesh_command_queue(0), workload, buffer, /*blocking=*/true);
 
     std::vector<uint32_t> readback;
-    distributed::ReadShard(device.mesh_command_queue(), readback, result, kDevice);
+    distributed::ReadShard(device.mesh_command_queue(0), readback, result, kDevice);
     constexpr uint32_t kWordsPerPage = kPageSize / sizeof(uint32_t);
     ASSERT_EQ(readback.size(), 2 * kWordsPerPage);
 
@@ -215,13 +215,14 @@ TEST_F(CustomKernelConfigBufferTest, RejectsBufferThatDoesNotFit) {
     auto one_core = make_workload(device, CoreRange(kBlockedCore), *result, *cb_backing);
     auto one_core_buffer = experimental::CreateKernelConfigBuffer(device, one_core);
     auto both_cores = make_workload(device, kBothCores, *result, *cb_backing);
-    EXPECT_ANY_THROW(experimental::EnqueueMeshWorkload(device.mesh_command_queue(), both_cores, one_core_buffer, true));
+    EXPECT_ANY_THROW(
+        experimental::EnqueueMeshWorkload(device.mesh_command_queue(0), both_cores, one_core_buffer, true));
 
     // Sized for smaller binaries on the same cores: 8 KB more code does not fit.
     auto small = make_workload(device, kBothCores, *result, *cb_backing);
     auto small_buffer = experimental::CreateKernelConfigBuffer(device, small);
     auto large = make_workload(device, kBothCores, *result, *cb_backing, /*extra_args=*/0, /*pad_code=*/true);
-    EXPECT_ANY_THROW(experimental::EnqueueMeshWorkload(device.mesh_command_queue(), large, small_buffer, true));
+    EXPECT_ANY_THROW(experimental::EnqueueMeshWorkload(device.mesh_command_queue(0), large, small_buffer, true));
 }
 
 // A blaze-like device: a small kernel-config window, and L1 full on every core but one. A program whose
@@ -247,7 +248,7 @@ TEST_F(SmallKernelConfigWindowTest, RunsBinariesFromTheOnlyFreeCore) {
     // With 8 KB more code, the binaries do not fit the window: the usual launch fails.
     auto usual = make_workload(device, CoreRange(kFreeCore), *result, *cb_backing, /*extra_args=*/0, /*pad_code=*/true);
     expect_throw_containing(
-        [&] { distributed::EnqueueMeshWorkload(device.mesh_command_queue(), usual, /*blocking=*/true); },
+        [&] { distributed::EnqueueMeshWorkload(device.mesh_command_queue(0), usual, /*blocking=*/true); },
         "too large for kernel config buffer");
 
     // A full core has no room for a buffer either.
@@ -263,7 +264,7 @@ TEST_F(SmallKernelConfigWindowTest, RunsBinariesFromTheOnlyFreeCore) {
         expect_throw_containing(
             [&] {
                 experimental::EnqueueMeshWorkload(
-                    device.mesh_command_queue(), large_args, large_args_buffer, /*blocking=*/true);
+                    device.mesh_command_queue(0), large_args, large_args_buffer, /*blocking=*/true);
             },
             "too large for kernel config buffer");
     }
@@ -271,10 +272,10 @@ TEST_F(SmallKernelConfigWindowTest, RunsBinariesFromTheOnlyFreeCore) {
     auto workload =
         make_workload(device, CoreRange(kFreeCore), *result, *cb_backing, /*extra_args=*/0, /*pad_code=*/true);
     auto buffer = experimental::CreateKernelConfigBuffer(device, workload);
-    experimental::EnqueueMeshWorkload(device.mesh_command_queue(), workload, buffer, /*blocking=*/true);
+    experimental::EnqueueMeshWorkload(device.mesh_command_queue(0), workload, buffer, /*blocking=*/true);
 
     std::vector<uint32_t> readback;
-    distributed::ReadShard(device.mesh_command_queue(), readback, result, kDevice);
+    distributed::ReadShard(device.mesh_command_queue(0), readback, result, kDevice);
     constexpr uint32_t kWordsPerPage = kPageSize / sizeof(uint32_t);
     ASSERT_EQ(readback.size(), 2 * kWordsPerPage);
     const uint32_t* page = readback.data() + kWordsPerPage;  // kFreeCore's page: the second core

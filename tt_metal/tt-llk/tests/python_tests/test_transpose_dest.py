@@ -73,23 +73,63 @@ def transpose_dest_float_unpack_to_dest(formats, math_transpose_faces):
     return [True]
 
 
+def transpose_dest_unpack_transpose_faces(dest_acc, math_transpose_faces):
+    """Unpack may swap faces only when math transposes within faces alone.
+
+    Yes completes the full transpose, the path production transpose_tile takes with a
+    32-bit dest; No keeps the face order, so the result is the within-face transpose.
+    """
+    if dest_acc == DestAccumulation.Yes and math_transpose_faces == Transpose.No:
+        return [Transpose.Yes, Transpose.No]
+    return [Transpose.No]
+
+
+def transpose_dest_input_dimensions(formats, dest_acc):
+    """Four Half-sync Dest blocks: four tiles per half with a 32-bit Dest, eight with 16-bit."""
+    if dest_acc == DestAccumulation.Yes or formats.input_format.is_32_bit():
+        return [128, 128]
+    return [256, 128]
+
+
+def transpose_dest_num_tiles_in_block(formats, dest_acc, dest_sync):
+    """Tiles transposed per transpose_dest init.
+
+    A full Dest section is the bulk case. Direct transpose_dest_init users re-run
+    the init for very few tiles: the GDN decode step and the width cumsum
+    (accumulation_tile_axis_compute) once per tile, topk_large_indices once per
+    short index run. 1 and 2 time that per-init cost. The init does not depend on
+    the sync mode, so only Half adds them.
+    """
+    _, dest_capacity = get_num_blocks_and_num_tiles_in_block(
+        dest_sync,
+        dest_acc,
+        formats,
+        transpose_dest_input_dimensions(formats, dest_acc),
+        TILE_DIMENSIONS,
+    )
+    if dest_sync == DestSync.Full:
+        return [dest_capacity]
+    return [1, 2, dest_capacity]
+
+
 TRANSPOSE_DEST_FLOAT_SWEEP = dict(
     formats=TRANSPOSE_DEST_FLOAT_FORMATS,
     dest_acc=transpose_dest_float_dest_acc,
     math_transpose_faces=transpose_dest_float_math_transpose_faces,
     unpack_to_dest=transpose_dest_float_unpack_to_dest,
+    unpack_transpose_faces=transpose_dest_unpack_transpose_faces,
+    dest_sync=[DestSync.Half, DestSync.Full],
+    num_tiles_in_block=transpose_dest_num_tiles_in_block,
 )
-
-TRANSPOSE_DEST_FLOAT_PERF_SWEEP = {
-    **TRANSPOSE_DEST_FLOAT_SWEEP,
-    "formats": input_output_formats([DataFormat.Float16_b]),
-}
 
 TRANSPOSE_DEST_INT_SWEEP = dict(
     formats=input_output_formats([DataFormat.Int32], same=True),
     dest_acc=[DestAccumulation.Yes],
     math_transpose_faces=[Transpose.Yes, Transpose.No],
     unpack_to_dest=[True],
+    unpack_transpose_faces=transpose_dest_unpack_transpose_faces,
+    dest_sync=[DestSync.Half, DestSync.Full],
+    num_tiles_in_block=transpose_dest_num_tiles_in_block,
 )
 
 
@@ -99,8 +139,19 @@ def test_transpose_dest_float(
     dest_acc,
     math_transpose_faces,
     unpack_to_dest,
+    unpack_transpose_faces,
+    dest_sync,
+    num_tiles_in_block,
 ):
-    _run_transpose_dest(formats, dest_acc, math_transpose_faces, unpack_to_dest)
+    _run_transpose_dest(
+        formats,
+        dest_acc,
+        math_transpose_faces,
+        unpack_to_dest,
+        unpack_transpose_faces,
+        dest_sync,
+        num_tiles_in_block,
+    )
 
 
 @parametrize(**TRANSPOSE_DEST_INT_SWEEP)
@@ -109,8 +160,19 @@ def test_transpose_dest_int(
     dest_acc,
     math_transpose_faces,
     unpack_to_dest,
+    unpack_transpose_faces,
+    dest_sync,
+    num_tiles_in_block,
 ):
-    _run_transpose_dest(formats, dest_acc, math_transpose_faces, unpack_to_dest)
+    _run_transpose_dest(
+        formats,
+        dest_acc,
+        math_transpose_faces,
+        unpack_to_dest,
+        unpack_transpose_faces,
+        dest_sync,
+        num_tiles_in_block,
+    )
 
 
 @parametrize(
@@ -239,6 +301,9 @@ def _run_transpose_dest(
     dest_acc,
     math_transpose_faces,
     unpack_to_dest,
+    unpack_transpose_faces,
+    dest_sync,
+    num_tiles_in_block,
     *,
     is_perf=False,
     perf_report=None,
@@ -250,13 +315,7 @@ def _run_transpose_dest(
     if run_types is None:
         run_types = [PerfRunType.L1_TO_L1]
 
-    # Exercise four destination-register usages. FP32 destination modes hold four
-    # tiles per half, while 16-bit modes hold eight tiles per half.
-    input_dimensions = (
-        [128, 128]
-        if dest_acc == DestAccumulation.Yes or formats.input_format.is_32_bit()
-        else [256, 128]
-    )
+    input_dimensions = transpose_dest_input_dimensions(formats, dest_acc)
 
     src_A = src_B = None
     golden_tensor = None
@@ -286,13 +345,19 @@ def _run_transpose_dest(
 
         if TestConfig.BUILD_MODE != BuildMode.PRODUCE:
             t_matrix = get_golden_generator(TransposeGolden)
-            golden_tensor = t_matrix.transpose_faces_multi_tile(
-                datacopy_tensor,
-                formats.output_format,
-                num_tiles=tile_cnt_A,
-                tilize=False,
-                input_dimensions=input_dimensions,
-            )
+            golden_tensor = datacopy_tensor
+            # Unpack or math swaps the faces; with neither, each face only transposes in place.
+            if (
+                math_transpose_faces == Transpose.Yes
+                or unpack_transpose_faces == Transpose.Yes
+            ):
+                golden_tensor = t_matrix.transpose_faces_multi_tile(
+                    golden_tensor,
+                    formats.output_format,
+                    num_tiles=tile_cnt_A,
+                    tilize=False,
+                    input_dimensions=input_dimensions,
+                )
             golden_tensor = t_matrix.transpose_within_faces_multi_tile(
                 golden_tensor,
                 formats.output_format,
@@ -303,22 +368,12 @@ def _run_transpose_dest(
         else:
             golden_tensor = []
 
-    # Partition the tiles into destination-register banks. transpose is applied
-    # per tile, so the block size only controls how many tiles share a DEST bank
-    # before it is packed out and reused.
-    num_blocks, num_tiles_in_block = get_num_blocks_and_num_tiles_in_block(
-        DestSync.Half,
-        dest_acc,
-        formats,
-        input_dimensions,
-        TILE_DIMENSIONS,
-    )
-
-    unpack_transpose_faces = (
-        Transpose.Yes
-        if dest_acc == DestAccumulation.Yes and math_transpose_faces == Transpose.No
-        else Transpose.No
-    )
+    # transpose is applied per tile, so the block size only sets how many tiles
+    # share one transpose_dest init and one Dest section before it is packed out.
+    assert (
+        tile_cnt_A % num_tiles_in_block == 0
+    ), f"{tile_cnt_A} tiles do not split into blocks of {num_tiles_in_block}"
+    num_blocks = tile_cnt_A // num_tiles_in_block
 
     configuration = create_test_or_perf_config(
         is_perf=is_perf,
@@ -327,8 +382,8 @@ def _run_transpose_dest(
             test_name="sources/transpose_dest_test.cpp",
             formats=formats,
             templates=[
-                # The kernel only syncs Dest in halves.
-                DEST_SYNC(DestSync.Half),
+                LOOP_FACTOR(loop_factor),
+                DEST_SYNC(dest_sync),
                 MATH_TRANSPOSE_FACES(math_transpose_faces),
             ],
             runtimes=[
@@ -337,7 +392,6 @@ def _run_transpose_dest(
                 NUM_FACES(),
                 NUM_BLOCKS(num_blocks),
                 NUM_TILES_IN_BLOCK(num_tiles_in_block),
-                LOOP_FACTOR(loop_factor),
             ],
             variant_stimuli=StimuliConfig(
                 src_A,

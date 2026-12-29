@@ -6,15 +6,16 @@
 
 #include <algorithm>
 #include <bit>
+#include <string>
 
 #include <tt-metalium/memory/buffer/buffer.hpp>
-#include <tt-metalium/workload/legacy/circular_buffer_constants.h>
 #include <tt-metalium/data_formats/tile_constants.hpp>
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
 namespace ttnn::experimental::prim::qsr {
 
@@ -27,43 +28,37 @@ namespace {
 constexpr auto kKernelDir =
     "ttnn/cpp/ttnn/operations/experimental/quasar/deepseek_prefill/attn_res_block_mix/device/kernels/";
 
-CBDescriptor make_cb(
-    CBIndex index, const CoreRangeSet& cores, uint32_t num_tiles, uint32_t tile_size, DataFormat format) {
-    return CBDescriptor{
-        .total_size = num_tiles * tile_size,
-        .core_ranges = cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(index),
-            .data_format = format,
-            .page_size = tile_size,
-        }}},
-    };
-}
-
-// Circular buffers. The kernels take every id as a named compile-time arg.
-constexpr auto cb_stats = CBIndex::c_0;   // gathered statistics
-constexpr auto cb_rr = CBIndex::c_1;      // rsqrt
-constexpr auto cb_scores = CBIndex::c_2;  // scores
-constexpr auto cb_shift = CBIndex::c_3;   // shift, for compute
-constexpr auto cb_summed = CBIndex::c_4;  // summed statistics
-constexpr auto cb_exp = CBIndex::c_5;     // packed exponentials
-constexpr auto cb_values = CBIndex::c_6;  // the run's candidate tiles
-constexpr auto cb_weights = CBIndex::c_7;
-constexpr auto cb_mass = CBIndex::c_8;           // mass, for compute
-constexpr auto cb_closed_mask = CBIndex::c_9;    // closed-column mask
-constexpr auto cb_factor = CBIndex::c_10;        // per-site factor
-constexpr auto cb_shift_out = CBIndex::c_16;     // shift, for the writer
-constexpr auto cb_mass_out = CBIndex::c_17;      // mass, for the writer
-constexpr auto cb_partials = CBIndex::c_18;      // even site groups
-constexpr auto cb_partials_odd = CBIndex::c_19;  // odd site groups
-constexpr auto cb_staging = CBIndex::c_24;       // scalar staging, never pushed
-
 }  // namespace
 
-tt::tt_metal::ProgramDescriptor AttnResBlockMixProgramFactory::create_descriptor(
+ttnn::device_operation::ProgramArtifacts AttnResBlockMixProgramFactory::create_program_artifacts(
     const AttnResBlockMixParams& operation_attributes,
     const AttnResBlockMixInputs& tensor_args,
     tensor_return_value_t& tensor_return_value) {
+    const KernelSpecName READER{"reader"};
+    const KernelSpecName WRITER{"writer"};
+    const KernelSpecName COMPUTE{"compute"};
+    const DFBSpecName STATS{"stats"};
+    const DFBSpecName RR{"rr"};
+    const DFBSpecName SCORES{"scores"};
+    const DFBSpecName SHIFT{"shift"};
+    const DFBSpecName SUMMED{"summed"};
+    const DFBSpecName EXPS{"exps"};
+    const DFBSpecName VALUES{"values"};
+    const DFBSpecName WEIGHTS{"weights"};
+    const DFBSpecName MASS{"mass"};
+    const DFBSpecName CLOSED_MASK{"closed_mask"};
+    const DFBSpecName FACTOR{"factor"};
+    const DFBSpecName SHIFT_OUT{"shift_out"};
+    const DFBSpecName MASS_OUT{"mass_out"};
+    const DFBSpecName PARTIALS_DFB{"partials"};
+    const DFBSpecName PARTIALS_ODD{"partials_odd"};
+    const ScratchpadSpecName STAGING{"staging"};
+    const TensorParamName STATS_TENSOR{"stats"};
+    const TensorParamName PARTIALS{"partials"};
+    const TensorParamName CLOSED{"closed"};
+    const TensorParamName SHIFT_TENSOR{"shift"};
+    const TensorParamName MASS_TENSOR{"mass"};
+
     const auto& stats = tensor_args.stats;
     const auto& first = tensor_args.sealed.front();
     auto* device = stats.device();
@@ -87,8 +82,8 @@ tt::tt_metal::ProgramDescriptor AttnResBlockMixProgramFactory::create_descriptor
     // Each partial is over one tensor-parallel shard of `d`, so together they cover the
     // hidden size the mean square is taken over.
     const float inv_hidden_size = 1.0f / static_cast<float>(num_partials * Wt * TILE_WIDTH);
-    // The closed sites' reads. Where there are none the accessor aliases the partials, so
-    // the kernels' compile-time offsets hold either way and nothing is written through it.
+    // The closed sites' reads. Where there are none the binding aliases the partials, so
+    // the kernels bind it either way and nothing is written through it.
     auto& closed = num_closed_sites > 0 ? tensor_return_value.at(3) : partials;
 
     auto [math_fidelity, math_approx_mode, fp32_dest_acc_en, packer_l1_acc, dst_full_sync_en] =
@@ -116,7 +111,7 @@ tt::tt_metal::ProgramDescriptor AttnResBlockMixProgramFactory::create_descriptor
     const CoreRangeSet all_cores = num_cores_to_corerangeset(num_cores, grid, /*row_wise=*/true);
 
     ////////////////////////////////////////////////////////////////////////////
-    //                         CircularBuffer Setup
+    //                         DataflowBuffer Setup
     ////////////////////////////////////////////////////////////////////////////
     // A run's candidate tiles stay resident for every site group, and a group's weights are
     // double-buffered so the next group is built while this one is mixed.
@@ -141,45 +136,49 @@ tt::tt_metal::ProgramDescriptor AttnResBlockMixProgramFactory::create_descriptor
         num_candidates,
         device->l1_size_per_core());
 
-    ProgramDescriptor desc;
-    const auto cb = [&](CBIndex index, uint32_t tiles, uint32_t tile_size, DataFormat format) {
-        desc.cbs.push_back(make_cb(index, all_cores, tiles, tile_size, format));
+    Group<DataflowBufferSpec> dfbs;
+    const auto dfb = [&](const DFBSpecName& name, uint32_t entries, uint32_t entry_size, DataFormat format) {
+        dfbs.push_back(DataflowBufferSpec{
+            .unique_id = name,
+            .entry_size = entry_size,
+            .num_entries = entries,
+            .data_format_metadata = format,
+        });
     };
     // Scoring, in the statistics tile's own layout: a row is a token, a column a site.
-    cb(cb_stats, num_candidates * num_partials, stats_tile_size, stats_format);
-    cb(cb_rr, num_candidates, stats_tile_size, stats_format);
-    cb(cb_scores, num_candidates, stats_tile_size, stats_format);
-    cb(cb_shift, 1, stats_tile_size, stats_format);
-    cb(cb_summed, num_candidates, stats_tile_size, stats_format);
-    cb(cb_exp, num_candidates, value_tile_size, value_format);
+    dfb(STATS, num_candidates * num_partials, stats_tile_size, stats_format);
+    dfb(RR, num_candidates, stats_tile_size, stats_format);
+    dfb(SCORES, num_candidates, stats_tile_size, stats_format);
+    dfb(SHIFT, 1, stats_tile_size, stats_format);
+    dfb(SUMMED, num_candidates, stats_tile_size, stats_format);
+    dfb(EXPS, num_candidates, value_tile_size, value_format);
     // The mixture: a site's weight is column 0 of its own tile, the column a broadcast MAC
     // reads; the reader builds them from the packed exponentials.
-    cb(cb_values, value_tiles, value_tile_size, value_format);
-    cb(cb_weights, weight_tiles, value_tile_size, value_format);  // a group's weights, twice
-    cb(cb_shift_out, 2, stats_tile_size, stats_format);
-    cb(cb_mass_out, 2, stats_tile_size, stats_format);
+    dfb(VALUES, value_tiles, value_tile_size, value_format);
+    dfb(WEIGHTS, weight_tiles, value_tile_size, value_format);  // a group's weights, twice
+    dfb(SHIFT_OUT, 2, stats_tile_size, stats_format);
+    dfb(MASS_OUT, 2, stats_tile_size, stats_format);
     // The partials go out on both NoCs, even site groups from the writer and odd ones from
     // the reader. The reader drains an odd group only between building weights, so its
     // buffer holds a whole group: compute must be able to finish one without waiting on it.
-    cb(cb_partials, 2 * sites_per_group, value_tile_size, value_format);
-    cb(cb_partials_odd, sites_per_group * max_run, value_tile_size, value_format);
-    cb(cb_staging, num_open_sites, stats_tile_size, stats_format);
+    dfb(PARTIALS_DFB, 2 * sites_per_group, value_tile_size, value_format);
+    dfb(PARTIALS_ODD, sites_per_group * max_run, value_tile_size, value_format);
     if (num_closed_sites > 0) {
         // A closed site's weights are its exponentials over its mass: compute keeps the mass,
         // and turns it into a per-site factor that is 1 / mass in the closed sites' columns
         // and 1 in the rest, through a mask the reader builds once.
-        cb(cb_mass, 1, stats_tile_size, stats_format);
-        cb(cb_closed_mask, 1, stats_tile_size, stats_format);
-        cb(cb_factor, 1, stats_tile_size, stats_format);
+        dfb(MASS, 1, stats_tile_size, stats_format);
+        dfb(CLOSED_MASK, 1, stats_tile_size, stats_format);
+        dfb(FACTOR, 1, stats_tile_size, stats_format);
     }
 
     ////////////////////////////////////////////////////////////////////////////
     //                         Kernels
     ////////////////////////////////////////////////////////////////////////////
-    // Every kernel takes the shape, the split and the CB ids by name; only the tensor
-    // accessors are positional. A core finds its items from its own position, so a launch
-    // ships no per-core args. The scalars go as fp32 bit patterns, what the SFPU takes.
-    const KernelDescriptor::NamedCompileTimeArgs named_ct_args = {
+    // Every kernel takes the shape and the split by name. A core finds its items from its own
+    // position, so a launch ships no per-core args. The scalars go as fp32 bit patterns, what the
+    // SFPU takes.
+    const KernelSpec::CompileTimeArgs ct_args = {
         {"num_candidates", num_candidates},
         {"num_partials", num_partials},
         {"Ht", Ht},
@@ -194,93 +193,204 @@ tt::tt_metal::ProgramDescriptor AttnResBlockMixProgramFactory::create_descriptor
         {"num_cores", num_cores},
         {"num_items", num_items},
         {"chunks_per_row", chunks_per_row},
-        {"cb_stats", cb_stats},
-        {"cb_rr", cb_rr},
-        {"cb_scores", cb_scores},
-        {"cb_shift", cb_shift},
-        {"cb_summed", cb_summed},
-        {"cb_exp", cb_exp},
-        {"cb_values", cb_values},
-        {"cb_weights", cb_weights},
-        {"cb_mass", cb_mass},
-        {"cb_closed_mask", cb_closed_mask},
-        {"cb_factor", cb_factor},
-        {"cb_shift_out", cb_shift_out},
-        {"cb_mass_out", cb_mass_out},
-        {"cb_partials", cb_partials},
-        {"cb_partials_odd", cb_partials_odd},
-        {"cb_staging", cb_staging},
     };
 
-    std::vector<uint32_t> reader_ct_args;
-    TensorAccessorArgs(*stats.buffer()).append_to(reader_ct_args);
-    TensorAccessorArgs(*first.buffer()).append_to(reader_ct_args);
-    TensorAccessorArgs(*partials.buffer()).append_to(reader_ct_args);
-    TensorAccessorArgs(*closed.buffer()).append_to(reader_ct_args);
-
-    std::vector<uint32_t> writer_ct_args;
-    TensorAccessorArgs(*partials.buffer()).append_to(writer_ct_args);
-    TensorAccessorArgs(*closed.buffer()).append_to(writer_ct_args);
-    TensorAccessorArgs(*shift.buffer()).append_to(writer_ct_args);
-    TensorAccessorArgs(*mass.buffer()).append_to(writer_ct_args);
-
-    // Each candidate is a (snapshot address, first page) pair: the snapshot that holds it and
-    // the offset of its plane there. The snapshots share one accessor configuration, which
-    // the device operation checks, so the address is all that differs between them.
-    KernelDescriptor::RTArgList reader_common;
-    reader_common.push_back(stats.buffer());
-    reader_common.push_back(partials.buffer());
-    reader_common.push_back(closed.buffer());
-    for (const auto& snapshot : tensor_args.sealed) {
+    // Each candidate is a (snapshot, first page) pair: the snapshot that holds it, by its place in
+    // the `sealed` binding sequence, and the offset of its plane there. Both follow from the
+    // snapshots' shapes, so they are compile-time.
+    std::vector<uint32_t> candidate_snapshot;
+    std::vector<uint32_t> candidate_first_page;
+    candidate_snapshot.reserve(num_candidates);
+    candidate_first_page.reserve(num_candidates);
+    Group<TensorParameter> tensor_parameters;
+    Group<TensorBinding> reader_tensor_bindings = {
+        TensorBinding{.tensor_parameter_name = STATS_TENSOR, .accessor_name = "stats"},
+        TensorBinding{.tensor_parameter_name = PARTIALS, .accessor_name = "partials"},
+        TensorBinding{.tensor_parameter_name = CLOSED, .accessor_name = "closed"},
+    };
+    std::vector<std::string> sealed_accessor_names;
+    std::vector<TensorParamName> sealed_names;
+    sealed_accessor_names.reserve(tensor_args.sealed.size());
+    sealed_names.reserve(tensor_args.sealed.size());
+    for (uint32_t i = 0; i < tensor_args.sealed.size(); ++i) {
+        const auto& snapshot = tensor_args.sealed[i];
         for (uint32_t plane = 0; plane < snapshot.padded_shape()[1]; ++plane) {
-            reader_common.push_back(snapshot.buffer());
-            reader_common.push_back(plane * Ht * Wt);
+            candidate_snapshot.push_back(i);
+            candidate_first_page.push_back(plane * Ht * Wt);
+        }
+        sealed_names.emplace_back("sealed" + std::to_string(i));
+        sealed_accessor_names.push_back("sealed" + std::to_string(i));
+        tensor_parameters.push_back(
+            TensorParameter{.unique_id = sealed_names.back(), .spec = snapshot.mesh_tensor().tensor_spec()});
+        reader_tensor_bindings.push_back(
+            TensorBinding{.tensor_parameter_name = sealed_names.back(), .accessor_name = sealed_accessor_names.back()});
+    }
+
+    KernelSpec reader_spec{
+        .unique_id = READER,
+        .source = std::filesystem::path(std::string(kKernelDir) + "reader_attn_res_block_mix.cpp"),
+        .dfb_bindings =
+            {
+                DFBBinding{
+                    .dfb_spec_name = STATS, .accessor_name = "stats", .endpoint_type = DFBEndpointType::PRODUCER},
+                DFBBinding{
+                    .dfb_spec_name = VALUES, .accessor_name = "values", .endpoint_type = DFBEndpointType::PRODUCER},
+                DFBBinding{
+                    .dfb_spec_name = WEIGHTS, .accessor_name = "weights", .endpoint_type = DFBEndpointType::PRODUCER},
+                DFBBinding{.dfb_spec_name = EXPS, .accessor_name = "exps", .endpoint_type = DFBEndpointType::CONSUMER},
+                DFBBinding{
+                    .dfb_spec_name = PARTIALS_ODD,
+                    .accessor_name = "partials_odd",
+                    .endpoint_type = DFBEndpointType::CONSUMER},
+            },
+        .tensor_bindings = std::move(reader_tensor_bindings),
+        .compile_time_args = ct_args,
+        .compile_time_array_args =
+            {
+                {"candidate_snapshot", std::move(candidate_snapshot)},
+                {"candidate_first_page", std::move(candidate_first_page)},
+            },
+        .hw_config = ttnn::create_reader_datamovement_config(),
+        .advanced_options =
+            {
+                .tensor_binding_sequences =
+                    {
+                        tt::tt_metal::experimental::KernelAdvancedOptions::TensorBindingSequence{
+                            .sequence_name = "sealed",
+                            .members = std::move(sealed_accessor_names),
+                        },
+                    },
+            },
+    };
+
+    KernelSpec writer_spec{
+        .unique_id = WRITER,
+        .source = std::filesystem::path(std::string(kKernelDir) + "writer_attn_res_block_mix.cpp"),
+        .dfb_bindings =
+            {
+                DFBBinding{
+                    .dfb_spec_name = SHIFT_OUT,
+                    .accessor_name = "shift_out",
+                    .endpoint_type = DFBEndpointType::CONSUMER},
+                DFBBinding{
+                    .dfb_spec_name = MASS_OUT, .accessor_name = "mass_out", .endpoint_type = DFBEndpointType::CONSUMER},
+                DFBBinding{
+                    .dfb_spec_name = PARTIALS_DFB,
+                    .accessor_name = "partials",
+                    .endpoint_type = DFBEndpointType::CONSUMER},
+            },
+        // Scalar staging, written and read by the writer alone.
+        .scratchpad_bindings = {ScratchpadBinding{.scratchpad_spec_name = STAGING, .accessor_name = "staging"}},
+        .tensor_bindings =
+            {
+                TensorBinding{.tensor_parameter_name = PARTIALS, .accessor_name = "partials"},
+                TensorBinding{.tensor_parameter_name = CLOSED, .accessor_name = "closed"},
+                TensorBinding{.tensor_parameter_name = SHIFT_TENSOR, .accessor_name = "shift"},
+                TensorBinding{.tensor_parameter_name = MASS_TENSOR, .accessor_name = "mass"},
+            },
+        .compile_time_args = ct_args,
+        .hw_config = ttnn::create_writer_datamovement_config(),
+    };
+
+    Group<DFBBinding> compute_dfb_bindings = {
+        DFBBinding{.dfb_spec_name = STATS, .accessor_name = "stats", .endpoint_type = DFBEndpointType::CONSUMER},
+        DFBBinding{.dfb_spec_name = VALUES, .accessor_name = "values", .endpoint_type = DFBEndpointType::CONSUMER},
+        DFBBinding{.dfb_spec_name = WEIGHTS, .accessor_name = "weights", .endpoint_type = DFBEndpointType::CONSUMER},
+        DFBBinding{.dfb_spec_name = EXPS, .accessor_name = "exps", .endpoint_type = DFBEndpointType::PRODUCER},
+        DFBBinding{
+            .dfb_spec_name = SHIFT_OUT, .accessor_name = "shift_out", .endpoint_type = DFBEndpointType::PRODUCER},
+        DFBBinding{.dfb_spec_name = MASS_OUT, .accessor_name = "mass_out", .endpoint_type = DFBEndpointType::PRODUCER},
+        DFBBinding{
+            .dfb_spec_name = PARTIALS_DFB, .accessor_name = "partials", .endpoint_type = DFBEndpointType::PRODUCER},
+        DFBBinding{
+            .dfb_spec_name = PARTIALS_ODD, .accessor_name = "partials_odd", .endpoint_type = DFBEndpointType::PRODUCER},
+    };
+    // Compute alone writes and reads back its scoring intermediates: each is a self-loop.
+    std::vector<std::pair<DFBSpecName, const char*>> self_loops = {
+        {RR, "rr"}, {SCORES, "scores"}, {SHIFT, "shift"}, {SUMMED, "summed"}};
+    if (num_closed_sites > 0) {
+        reader_spec.dfb_bindings.push_back(DFBBinding{
+            .dfb_spec_name = CLOSED_MASK, .accessor_name = "closed_mask", .endpoint_type = DFBEndpointType::PRODUCER});
+        compute_dfb_bindings.push_back(DFBBinding{
+            .dfb_spec_name = CLOSED_MASK, .accessor_name = "closed_mask", .endpoint_type = DFBEndpointType::CONSUMER});
+        self_loops.emplace_back(MASS, "mass");
+        self_loops.emplace_back(FACTOR, "factor");
+    }
+    for (const auto& [name, accessor] : self_loops) {
+        compute_dfb_bindings.push_back(
+            DFBBinding{.dfb_spec_name = name, .accessor_name = accessor, .endpoint_type = DFBEndpointType::PRODUCER});
+        compute_dfb_bindings.push_back(
+            DFBBinding{.dfb_spec_name = name, .accessor_name = accessor, .endpoint_type = DFBEndpointType::CONSUMER});
+    }
+
+    ComputeHardwareConfig compute_hw_config{
+        .fpu_math_fidelity = math_fidelity,
+        .sfpu_precision_mode = math_approx_mode ? Precision::Approximate : Precision::Precise,
+        .enable_32_bit_dest = fp32_dest_acc_en,
+        .double_buffer_dest = !dst_full_sync_en,
+    };
+    // Scoring runs on the SFPU: every fp32 buffer it reads is only ever copied into dest, so
+    // they unpack straight to it rather than being cut to tf32 on the way through srcA.
+    if (fp32_dest_acc_en) {
+        for (const auto& name : {STATS, RR, SCORES, SHIFT, SUMMED}) {
+            compute_hw_config.unpack_modes.emplace(name, UnpackMode::UnpackToDest);
+        }
+        if (num_closed_sites > 0) {
+            for (const auto& name : {MASS, CLOSED_MASK, FACTOR}) {
+                compute_hw_config.unpack_modes.emplace(name, UnpackMode::UnpackToDest);
+            }
         }
     }
 
-    KernelDescriptor reader;
-    reader.kernel_source = std::string(kKernelDir) + "reader_attn_res_block_mix.cpp";
-    reader.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    reader.core_ranges = all_cores;
-    reader.compile_time_args = std::move(reader_ct_args);
-    reader.named_compile_time_args = named_ct_args;
-    reader.config = ReaderConfigDescriptor{};
-    reader.emplace_common_runtime_args(reader_common);
-
-    KernelDescriptor writer;
-    writer.kernel_source = std::string(kKernelDir) + "writer_attn_res_block_mix.cpp";
-    writer.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    writer.core_ranges = all_cores;
-    writer.compile_time_args = std::move(writer_ct_args);
-    writer.named_compile_time_args = named_ct_args;
-    writer.config = WriterConfigDescriptor{};
-    writer.emplace_common_runtime_args({partials.buffer(), closed.buffer(), shift.buffer(), mass.buffer()});
-
-    // Scoring runs on the SFPU: every fp32 buffer it reads is only ever copied into dest, so
-    // they unpack straight to it rather than being cut to tf32 on the way through srcA.
-    std::vector<UnpackToDestMode> unpack_to_dest_mode(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
-    for (const auto index : {cb_stats, cb_rr, cb_scores, cb_shift, cb_summed, cb_mass, cb_closed_mask, cb_factor}) {
-        unpack_to_dest_mode[index] = UnpackToDestMode::UnpackToDestFp32;
-    }
-
-    KernelDescriptor compute;
-    compute.kernel_source = std::string(kKernelDir) + "attn_res_block_mix.cpp";
-    compute.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    compute.core_ranges = all_cores;
-    compute.named_compile_time_args = named_ct_args;
-    compute.config = ComputeConfigDescriptor{
-        .math_fidelity = math_fidelity,
-        .fp32_dest_acc_en = fp32_dest_acc_en,
-        .dst_full_sync_en = dst_full_sync_en,
-        .unpack_to_dest_mode = std::move(unpack_to_dest_mode),
-        .math_approx_mode = math_approx_mode,
+    KernelSpec compute_spec{
+        .unique_id = COMPUTE,
+        .source = std::filesystem::path(std::string(kKernelDir) + "attn_res_block_mix.cpp"),
+        .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
+        .dfb_bindings = std::move(compute_dfb_bindings),
+        .compile_time_args = ct_args,
+        .hw_config = std::move(compute_hw_config),
     };
 
-    desc.kernels.push_back(std::move(reader));
-    desc.kernels.push_back(std::move(writer));
-    desc.kernels.push_back(std::move(compute));
+    tensor_parameters.push_back(TensorParameter{.unique_id = STATS_TENSOR, .spec = stats.mesh_tensor().tensor_spec()});
+    tensor_parameters.push_back(TensorParameter{.unique_id = PARTIALS, .spec = partials.mesh_tensor().tensor_spec()});
+    tensor_parameters.push_back(TensorParameter{.unique_id = CLOSED, .spec = closed.mesh_tensor().tensor_spec()});
+    tensor_parameters.push_back(TensorParameter{.unique_id = SHIFT_TENSOR, .spec = shift.mesh_tensor().tensor_spec()});
+    tensor_parameters.push_back(TensorParameter{.unique_id = MASS_TENSOR, .spec = mass.mesh_tensor().tensor_spec()});
 
-    return desc;
+    ProgramSpec spec{
+        .name = "attn_res_block_mix",
+        .kernels = {std::move(reader_spec), std::move(writer_spec), std::move(compute_spec)},
+        .dataflow_buffers = std::move(dfbs),
+        .scratchpads = {ScratchpadSpec{.unique_id = STAGING, .size_per_node = num_open_sites * stats_tile_size}},
+        .tensor_parameters = std::move(tensor_parameters),
+        .work_units =
+            {
+                WorkUnitSpec{
+                    .name = "main",
+                    .kernels = {READER, WRITER, COMPUTE},
+                    .target_nodes = all_cores,
+                },
+            },
+    };
+
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args.reserve(3);
+    run_args.kernel_run_args.push_back(KernelRunArgs{.kernel = READER});
+    run_args.kernel_run_args.push_back(KernelRunArgs{.kernel = WRITER});
+    run_args.kernel_run_args.push_back(KernelRunArgs{.kernel = COMPUTE});
+    for (uint32_t i = 0; i < tensor_args.sealed.size(); ++i) {
+        run_args.tensor_args.emplace(sealed_names[i], tensor_args.sealed[i].mesh_tensor());
+    }
+    run_args.tensor_args.emplace(STATS_TENSOR, stats.mesh_tensor());
+    run_args.tensor_args.emplace(PARTIALS, partials.mesh_tensor());
+    run_args.tensor_args.emplace(CLOSED, closed.mesh_tensor());
+    run_args.tensor_args.emplace(SHIFT_TENSOR, shift.mesh_tensor());
+    run_args.tensor_args.emplace(MASS_TENSOR, mass.mesh_tensor());
+
+    return ttnn::device_operation::ProgramArtifacts{
+        .spec = std::move(spec),
+        .run_params = std::move(run_args),
+    };
 }
 
 }  // namespace ttnn::experimental::prim::qsr

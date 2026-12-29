@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "cmath_common.h"
+#include "hal/counters/rwc.h"
 #include "sfpi.h"
 #include "sfpu/common.h"
 #include "tensor_shape.h"
@@ -52,17 +53,19 @@ __attribute__((always_inline)) inline void repeat(Body&& body)
 template <std::size_t Vectors>
 inline void step_vectors()
 {
+    namespace rwc = hal::counters::rwc;
+
     constexpr std::size_t rows = Vectors << 1; // Physical row
 
     // INCRWC Increment field has max value of 15
     constexpr std::size_t full      = rows / 15;
     constexpr std::size_t remainder = rows % 15;
 
-    detail::repeat<full, full>([] { TTI_INCRWC(0, 15, 0, 0); });
+    detail::repeat<full, full>([] { rwc::set<rwc::MathCounter {.dest = rwc::Increment(15)}>(); });
 
     if constexpr (remainder > 0)
     {
-        TTI_INCRWC(0, remainder, 0, 0);
+        rwc::set<rwc::MathCounter {.dest = rwc::Increment(remainder)}>();
     }
 }
 
@@ -81,17 +84,19 @@ inline void step_vectors()
 template <std::size_t Faces>
 inline void step_faces()
 {
+    namespace rwc = hal::counters::rwc;
+
     constexpr std::size_t rows = (Faces * 8) << 1; // Physical row
 
     // SETRWC Dest field has max value of 15
     constexpr std::size_t full      = rows / 15;
     constexpr std::size_t remainder = rows % 15;
 
-    detail::repeat<full, full>([] { TTI_SETRWC(p_setrwc::CLR_NONE, p_setrwc::CR_D, 15, 0, 0, p_setrwc::SET_D); });
+    detail::repeat<full, full>([] { rwc::set<rwc::MathCounter {.dest = rwc::AdvanceAndReset(15)}>(); });
 
     if constexpr (remainder > 0)
     {
-        TTI_SETRWC(p_setrwc::CLR_NONE, p_setrwc::CR_D, remainder, 0, 0, p_setrwc::SET_D);
+        rwc::set<rwc::MathCounter {.dest = rwc::AdvanceAndReset(remainder)}>();
     }
 }
 
@@ -147,10 +152,12 @@ constexpr std::size_t vector_count(const TensorShape& Shape)
     //   in Dest (SFP_DESTREG_STRIDE apart). There are MAX_FACE_C_DIM / DEST_VECTOR_COLS of them per band; with
     //   two, Vec[2i] holds the band's even columns and Vec[2i + 1] its odd ones;
     // - a face narrower than MAX_FACE_C_DIM keeps its padding columns inside every vector of the band, so a face
-    //   is always covered in whole bands and only face_r_dim shortens it.
+    //   is covered in whole bands and only face_r_dim shortens it;
+    // - a face one column wide stops at the even vector of its last band, which holds column 0.
     const std::size_t vector_count_columns = MAX_FACE_C_DIM / DEST_VECTOR_COLS;
     const std::size_t vector_count_rows    = (Shape.face_r_dim + DEST_VECTOR_ROWS - 1) / DEST_VECTOR_ROWS;
-    return face_count(Shape) * vector_count_columns * vector_count_rows;
+    const std::size_t face_vectors         = vector_count_columns * vector_count_rows - (Shape.face_c_dim == 1 ? 1 : 0);
+    return face_count(Shape) * face_vectors;
 }
 
 /**
@@ -162,7 +169,7 @@ constexpr std::size_t vector_count(const TensorShape& Shape)
  * @param output_index: Dest tile the walk starts on
  * @param functor: Processes one face
  */
-template <const TensorShape& Shape, std::size_t UnrollFaces = 0, typename FaceFunctor>
+template <TensorShape Shape, std::size_t UnrollFaces = 0, typename FaceFunctor>
 __attribute__((always_inline)) inline void walk_faces(const std::uint32_t output_index, FaceFunctor&& functor)
 {
     static_assert(Shape.num_faces_r_dim >= 1 && Shape.num_faces_r_dim <= MAX_NUM_FACES_R_DIM, "the face walk supports 1 or 2 rows of faces");

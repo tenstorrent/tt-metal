@@ -9,19 +9,11 @@
 #include "ckernel.h"
 #include "cmath_common.h"
 #include "sfpi.h"
+#include "sfpu/padding.h"
 #include "tensor_shape.h"
 
 namespace llk::sfpu
 {
-
-/**
- * @brief Whether a call may compute on Dest lanes outside the region it is given.
- */
-enum class PaddingAgnostic
-{
-    Yes,
-    No,
-};
 
 constexpr std::uint32_t DEST_VECTOR_ROWS     = 4;
 constexpr std::uint32_t DEST_VECTOR_ROW_STEP = 1;
@@ -29,8 +21,10 @@ constexpr std::uint32_t DEST_VECTOR_ROW_STEP = 1;
 constexpr std::uint32_t DEST_VECTOR_COLS     = 8;
 constexpr std::uint32_t DEST_VECTOR_COL_STEP = 2;
 
+constexpr std::uint32_t MAX_FACE_VECTORS = (MAX_FACE_R_DIM * MAX_FACE_C_DIM) / (DEST_VECTOR_ROWS * DEST_VECTOR_COLS);
+
 constexpr std::uint32_t DEST_VECTOR_STRIDE     = 2;
-constexpr std::uint32_t DEST_TILE_SIZE_VECTORS = (MAX_NUM_FACES * MAX_FACE_R_DIM * MAX_FACE_C_DIM) / (DEST_VECTOR_ROWS * DEST_VECTOR_COLS);
+constexpr std::uint32_t DEST_TILE_SIZE_VECTORS = MAX_NUM_FACES * MAX_FACE_VECTORS;
 constexpr std::uint32_t DEST_SIZE_VECTORS      = DEST_NUM_TILES_FP16 * DEST_TILE_SIZE_VECTORS;
 
 template <DstSync Dst>

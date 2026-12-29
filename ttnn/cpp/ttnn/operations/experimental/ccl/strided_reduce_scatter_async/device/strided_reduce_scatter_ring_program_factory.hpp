@@ -11,6 +11,7 @@
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <vector>
 
 namespace ttnn::operations::experimental::ccl::strided_reduce_scatter_async::detail {
 
@@ -45,6 +46,16 @@ struct RingStridedReduceScatterMeshWorkloadFactory {
 // Defined in namespace ttnn (strided_reduce_scatter_async_program.cpp). The detail factory calls these.
 namespace ttnn {
 
+// A 2-device ring on an axis without wrap-around (a pair carved from a larger mesh) has one neighbour: both ring
+// directions then target it. Returns whether it copied the missing neighbour over. Both ops refuse Linear, so a pair
+// keeps Ring here instead of falling back to Linear as other CCL ops do.
+bool ring_pair_share_neighbour(
+    uint32_t ring_size, std::optional<MeshCoordinate>& forward_coord, std::optional<MeshCoordinate>& backward_coord);
+
+// The fabric link a pair's mux takes from pair_links (get_forwarding_link_indices toward the neighbour, not
+// necessarily dense): forward pair_links[link], backward pair_links[link + num_links], so each mux owns its own link.
+uint32_t ring_pair_mux_link(const std::vector<uint32_t>& pair_links, uint32_t link, bool forward, uint32_t num_links);
+
 // Builder function for ring topology - creates program artifacts
 operations::experimental::ccl::strided_reduce_scatter_async::detail::StridedReduceScatterProgramArtifacts
 build_ring_strided_reduce_scatter_async_program_artifacts(
@@ -52,8 +63,8 @@ build_ring_strided_reduce_scatter_async_program_artifacts(
     const Tensor& input_tensor,
     const Tensor& intermediate_tensor,
     const MeshCoordinate& sender_device_coord,
-    const std::optional<MeshCoordinate>& forward_coord,
-    const std::optional<MeshCoordinate>& backward_coord,
+    const std::optional<MeshCoordinate>& forward_neighbour,
+    const std::optional<MeshCoordinate>& backward_neighbour,
     Tensor& output_tensor,
     uint32_t dim,
     uint32_t num_links,

@@ -8,6 +8,7 @@
 // Data copy is avoided and reader and writer kernels are not needed.
 
 #include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/data_formats/tilize_utils.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/mesh/legacy/device.hpp>
@@ -201,6 +202,14 @@ int main(int argc, char** argv) {
         b_data[i] = bfloat16(dist(rng));
     }
 
+    // Each input is a row-major matrix of n_tiles_y x n_tiles_x tiles. The buffer's pages are those tiles in row-major
+    // tile order, each stored as four 16x16 faces, so convert both inputs to that tiled layout before the upload. The
+    // shard spec then sends each core the tiles of its own shard. a_data and b_data stay row-major for the check below.
+    constexpr uint32_t n_rows = n_tiles_y * tt::constants::TILE_HEIGHT;
+    constexpr uint32_t n_cols = n_tiles_x * tt::constants::TILE_WIDTH;
+    std::vector<bfloat16> a_tiled = tilize_nfaces(a_data, n_rows, n_cols);
+    std::vector<bfloat16> b_tiled = tilize_nfaces(b_data, n_rows, n_cols);
+
     size_t num_tiles_per_core = n_tiles_x * n_tiles_y / CoreRangeSet(cores).num_cores();
     // Create circular buffers so the compute APIs can access the data.
     // NOTE: These are special circular buffers that have explicitly set L1 buffer address. As data already fully
@@ -221,9 +230,9 @@ int main(int argc, char** argv) {
             .compile_args = {tt::CBIndex::c_0, tt::CBIndex::c_1, tt::CBIndex::c_2}});
 
     // copy data from host to L1 directly
-    distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue();
-    EnqueueWriteMeshBuffer(cq, a, a_data, false);
-    EnqueueWriteMeshBuffer(cq, b, b_data, false);
+    distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue(0);
+    EnqueueWriteMeshBuffer(cq, a, a_tiled, false);
+    EnqueueWriteMeshBuffer(cq, b, b_tiled, false);
 
     // Setup arguments and run the program.
     SetRuntimeArgs(program, compute, cores, {num_tiles_per_core});
@@ -235,6 +244,8 @@ int main(int argc, char** argv) {
     // Read the output buffer.
     std::vector<bfloat16> c_data;
     distributed::EnqueueReadMeshBuffer(cq, c_data, c, true);
+    // The result comes back in the tiled layout. Convert it back to row-major to compare it with a_data and b_data.
+    c_data = untilize_nfaces(c_data, n_rows, n_cols);
 
     // Print partial results so we can see the output is correct (plus or minus
     // some error due to BFP16 precision)

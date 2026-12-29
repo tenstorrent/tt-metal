@@ -107,6 +107,12 @@ bool is_sharded_on_axis(const ttnn::Tensor& value, uint32_t axis) {
     return std::holds_alternative<tt::tt_metal::distributed::MeshMapperConfig::Shard>(placements[axis]);
 }
 
+bool spans_several_hosts(
+    const tt::tt_metal::distributed::MeshShape& shape,
+    const tt::tt_metal::distributed::MeshCoordinateRange& local_devices) {
+    return local_devices != tt::tt_metal::distributed::MeshCoordinateRange(shape);
+}
+
 std::optional<int> shard_dim(const tt::tt_metal::distributed::MeshMapperConfig::Placement& placement, int rank) {
     const auto* shard = std::get_if<tt::tt_metal::distributed::MeshMapperConfig::Shard>(&placement);
     if (shard == nullptr) {

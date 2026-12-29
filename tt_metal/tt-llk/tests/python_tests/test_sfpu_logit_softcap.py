@@ -19,7 +19,7 @@ from dataclasses import dataclass
 
 import torch
 from conftest import skip_for_quasar, skip_for_wormhole
-from helpers.constraints import get_valid_dest_accumulation_modes
+from helpers.constraints import get_valid_dest_accumulation_modes_unpack_to_dest
 from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generators import TILE_DIM, truncate_to_bfloat16
 from helpers.llk_params import DestAccumulation
@@ -83,7 +83,7 @@ def _assert_matches(golden, res, output_format, flat: bool, context: str) -> Non
 @skip_for_wormhole
 @parametrize(
     formats=FORMATS,
-    dest_acc=get_valid_dest_accumulation_modes,
+    dest_acc=get_valid_dest_accumulation_modes_unpack_to_dest,
     input_range=INPUT_RANGES,
     cap=CAPS,
 )
@@ -137,12 +137,12 @@ def test_sfpu_logit_softcap(
             test_name="sources/sfpu_logit_softcap_test.cpp",
             formats=formats,
             templates=[
+                LOOP_FACTOR(1),
                 ITERATIONS(32),
                 SFPU_UNARY_SCALAR(value_bits=fp32_bits(cap)),
                 LOGIT_SOFTCAP_POLYNOMIAL(logit_softcap_polynomial=polynomial),
             ],
             runtimes=[
-                LOOP_FACTOR(1),
                 TILE_COUNT(tile_count),
             ],
             variant_stimuli=StimuliConfig(
@@ -228,11 +228,12 @@ def test_sfpu_logit_softcap_polynomial_rounding(cap, input_range):
                     test_name="sources/sfpu_logit_softcap_test.cpp",
                     formats=InputOutputFormat(DataFormat.Float16_b, DataFormat.Float32),
                     templates=[
+                        LOOP_FACTOR(1),
                         ITERATIONS(32),
                         SFPU_UNARY_SCALAR(value_bits=fp32_bits(cap)),
                         LOGIT_SOFTCAP_POLYNOMIAL(),
                     ],
-                    runtimes=[LOOP_FACTOR(1), TILE_COUNT(3)],
+                    runtimes=[TILE_COUNT(3)],
                     variant_stimuli=StimuliConfig(
                         src,
                         DataFormat.Float16_b,

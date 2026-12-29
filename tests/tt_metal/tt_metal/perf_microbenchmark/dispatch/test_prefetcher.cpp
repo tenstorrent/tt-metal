@@ -493,9 +493,9 @@ protected:
         use_exec_buf_ = params.use_exec_buf;
 
         // On the Quasar simulator the command queue is the HAL-reserved DRAM-backed CQ, which lives below dram_base_;
-        // the exec buffer and bank data sit in [dram_base_, 64 MiB), the size of an emulator DRAM channel. Higher
-        // offsets wrap onto the low 64 MiB. Skip only if the exec_buf base alone already passes 64 MiB (the banked
-        // exec_buf top is checked precisely in build_and_write_exec_buf_to_dram, once num_pages is known).
+        // the exec buffer and bank data sit in [dram_base_, 64 MiB), the size of a prev emulator's DRAM channel.
+        // Higher offsets wrap onto the low 64 MiB there. Skip only if the exec_buf base alone already passes 64 MiB
+        // (the banked exec_buf top is checked precisely in build_and_write_exec_buf_to_dram, once num_pages is known).
         if (Common::is_quasar_sim() && compute_exec_buf_base_addr() >= Common::QUASAR_SIMULATION_PHYSICAL_DRAM_SIZE) {
             GTEST_SKIP() << "exec_buf base " << compute_exec_buf_base_addr() << " overruns the Quasar emulator's "
                          << Common::QUASAR_SIMULATION_PHYSICAL_DRAM_SIZE
@@ -784,7 +784,7 @@ private:
 
         // Wait for completion of the issued commands
         if (wait_for_completion) {
-            distributed::Finish(mesh_device_->mesh_command_queue());
+            distributed::Finish(mesh_device_->mesh_command_queue(0));
         } else if (wait_for_host_writes) {
             uint32_t total_expected_cq_payload = device_data.size() * sizeof(uint32_t);
             // For host writes, wait until expected data is written into completion queue by dispatcher
@@ -4158,7 +4158,7 @@ TEST_P(PrefetcherThroughputTestFixture, HostToDRAMPagedWriteThroughput) {
         cq_->fetch_queue_reserve_back();
         cq_->fetch_queue_write(sz, /*stall_prefetcher=*/false);
     }
-    distributed::Finish(mesh_device_->mesh_command_queue());
+    distributed::Finish(mesh_device_->mesh_command_queue(0));
     const auto end = std::chrono::steady_clock::now();
 
     const std::chrono::duration<double> elapsed = end - start;

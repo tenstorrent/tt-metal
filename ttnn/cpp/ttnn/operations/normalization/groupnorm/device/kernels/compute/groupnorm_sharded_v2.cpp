@@ -88,12 +88,12 @@ void kernel_main() {
     constexpr uint32_t mask_tiles_per_group = block_w;
 
     constexpr uint32_t block_w_minus_one = block_w - 1;
-    constexpr uint32_t block_w_minus_two = block_w - 2;
     constexpr uint32_t tile_w_minux_group_size = tile_width - num_cols_per_group;
     // group_row_offset is the signed difference encoded in uint32_t by the host. Modular
     // addition reconstructs the original group size for both positive and negative offsets.
     constexpr uint32_t full_group_size = (block_w_minus_one * tile_width) + group_row_offset;
     constexpr uint32_t group_start_stride = full_group_size % tile_width;
+    constexpr uint32_t full_tiles_per_group = full_group_size / tile_width;
 
     // dst regs
     constexpr uint32_t dst0 = 0;
@@ -113,7 +113,8 @@ void kernel_main() {
 #endif
     constexpr uint32_t dfb_input_mask_id = dfb::input_mask;
     // Pass-1 operand source: tilized-input DFB when the reader tilizes, raw input DFB otherwise.
-    // (The init calls keep using dfb_in0_id, as before -- only the ops switch.)
+    // The inits for the ops that read it name it too: on Quasar an unpack init points the unpacker at
+    // that DFB's L1 ring, so an init on dfb_in0_id would make the ops read the raw input.
 #ifdef TILIZE_IN
     constexpr uint32_t dfb_pass1_src_id = dfb_in_id;
 #else
@@ -343,6 +344,9 @@ void kernel_main() {
     index_b_offset = 0;
     for (uint32_t b = 0; b < batch; ++b) {
         index_g_offset = 0;
+        row_offset = num_cols_per_group;
+        copy_or_add = true;
+        group_reset_index = 0;
         uint32_t group_start_offset = 0;
         for (uint32_t g = 0; g < group; ++g) {
             const uint32_t valid_block_w = (group_start_offset + full_group_size + tile_width - 1) / tile_width;
@@ -364,6 +368,11 @@ void kernel_main() {
                     pack_reconfig_data_format(dfb_mask_last_id);
                 }
                 mul_bcast_rows_init(dfb_rowvalid_id, dfb_input_mask_id);
+#ifdef ARCH_QUASAR
+                // The packs below are raw pack_tile calls, and Quasar's pack_tile writes to the DFB the last
+                // pack init set up.
+                pack_init(dfb_mask_last_id);
+#endif
                 dfb_mask_last.reserve_back(block_w);
                 index_subblock_w_offset = 0;
                 for (uint32_t j = 0; j < num_subblocks_w; ++j) {
@@ -387,7 +396,11 @@ void kernel_main() {
             }
             dfb_x.reserve_back(block_hw);
             const uint32_t bcast_row_tiles = has_row_mask ? block_h - 1 : block_h;
-            mul_bcast_rows_init(dfb_in0_id, dfb_input_mask_id);
+            mul_bcast_rows_init(dfb_pass1_src_id, dfb_input_mask_id);
+#ifdef ARCH_QUASAR
+            // Raw pack_tile calls below; from the second group on, the last pack init was for another DFB.
+            pack_init(dfb_x_id);
+#endif
             for (uint32_t i = 0; i < bcast_row_tiles; ++i) {
                 index_subblock_w_offset = 0;
                 for (uint32_t j = 0; j < num_subblocks_w; ++j) {
@@ -417,7 +430,7 @@ void kernel_main() {
             if constexpr (has_row_mask) {
                 dfb_mask_last.wait_front(block_w);
                 reconfig_data_format_srcb(dfb_input_mask_id, dfb_mask_last_id);
-                mul_init(dfb_in0_id, dfb_mask_last_id);
+                mul_init(dfb_pass1_src_id, dfb_mask_last_id);
                 index_subblock_w_offset = 0;
                 for (uint32_t j = 0; j < num_subblocks_w; ++j) {
                     tile_regs_acquire();
@@ -780,12 +793,12 @@ void kernel_main() {
                     row_offset += num_cols_per_group;
                 }
             } else {
-                if (row_offset > tile_width) {
-                    index_g_offset += block_w_minus_one;
+                if (row_offset >= tile_width) {
+                    index_g_offset += full_tiles_per_group + 1;
                     row_offset = row_offset - tile_w_minux_group_size;
                 } else {
                     row_offset += num_cols_per_group;
-                    index_g_offset += block_w_minus_two;
+                    index_g_offset += full_tiles_per_group;
                 }
             }
 
@@ -817,6 +830,9 @@ void kernel_main() {
         reconfig_data_format_srca(dfb_out_id);
         reconfig_data_format_srcb(dfb_gamma_id);
     }
+    // Compute is dfb_out's reader in every config that gets here (out0 only for tile output with both
+    // gamma and beta, see the program factory); wait for the normalized block it pushed above.
+    dfb_out.wait_front(per_core_MN);
     ckl::mul<
         ckl::input(
             dfb_out_id,
@@ -864,6 +880,11 @@ void kernel_main() {
         reconfig_data_format_srca(dfb_inbeta_id);
         reconfig_data_format_srcb(dfb_beta_id);
     }
+#ifndef FUSE_GAMMA
+    // Beta reads the normalized block straight from dfb_out (the gamma step waits on its own output
+    // otherwise); wait for it, as the gamma step does.
+    dfb_inbeta.wait_front(per_core_MN);
+#endif
     ckl::add<
         ckl::input(
             dfb_inbeta_id,
@@ -882,6 +903,12 @@ void kernel_main() {
             dfb_outbeta_id, ckl::ReservePolicy::Upfront, ckl::PushPolicy::AtEnd, ckl::DataFormatReconfig::Disabled)>(
         ckl::IterationShape::grid(per_core_M, per_core_N), dfb_inbeta, dfb_beta, dfb_outbeta);
     dfb_outbeta.wait_front(per_core_MN);
+#if !defined(UNTILIZE_OUT) and defined(FUSE_GAMMA)
+    // dfb_outbeta is out0 here, and compute is its only reader (see the program factory): drain the final
+    // block so out0 is left balanced. Quasar needs an unpacker op between a wait and its pop (TEN-4746).
+    dummy_unpack(dfb_outbeta_id);
+    dfb_outbeta.pop_front(per_core_MN);
+#endif
 #else
     // dfb_in_id has data required for beta, so we do it inplace
     // fp32: see non-negative-mask branch above.

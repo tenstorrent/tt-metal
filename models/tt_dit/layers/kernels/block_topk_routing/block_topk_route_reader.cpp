@@ -9,9 +9,10 @@
 // COARSE, the pad row per column tile (row max), then per chunk of PC column tiles the pad row per column tile
 // (exponent) and the gathered pooled V of head h column by column.
 //
-// Columns go shard by shard in hop order (this device's shard first, then by hop distance, so the local and near
-// shards are scored while the far ones cross the fabric): column c is global column tile hop[c / NBPT] * NBPT +
-// c % NBPT, for every column-indexed input alike.
+// Units and columns follow the call's groups NL (at most NBPT): units (h, it < NL), and the first NL column tiles of
+// each shard. Columns go shard by shard in hop order (this device's shard first, then by hop distance, so the local and
+// near shards are scored while the far ones cross the fabric): column c < S * NL is global column tile
+// hop[c / NL] * NBPT + c % NL, for every column-indexed input alike.
 //
 // The sender cores of this program (block_pool_send.cpp) push this device's shard of kv_g to the peers while the peers'
 // senders push theirs here. The reader on core (0, 0) is the gate. It waits until every pool writer has incremented its
@@ -20,12 +21,15 @@
 // takes that count off (an early increment for the next call stays), and multicasts t to program semaphore 0 of every
 // core. A reader waits for the value t before its first column of shard hop[t].
 //
-// Compile-time args: 0 H, 1 NBPT, 2 NBGT, 3 DT, 4 KT, 5 MC, 6 NX, 7 NY, 8 UNITS, 9 COARSE, 10 SCALE, 11 RT, 12 PC,
-// 13 NCORES (the cores that take units, the first NCORES in row-major order), then TensorAccessorArgs of q_bar, kv_g,
-// consts, cand_t, col_bias, row_bias, pad_row, then the pool reader's.
+// Without POOL the program only routes, on the q_bar and kv_g a pooling call left: no pool phase, no gate, no waits.
+//
+// Compile-time args: 0 H, 1 NBPT, 2 NBGT, 3 DT, 4 KT, 5 MC, 6 NX, 7 NY, 8 COARSE, 9 SCALE, 10 RT_ARG, 11 PC, 12 NCORES
+// (the cores that take units, the first NCORES in row-major order), 13 POOL, 14 BPT (64-row blocks per pooled tile),
+// then TensorAccessorArgs of q_bar, kv_g, consts, cand_t, col_bias, row_bias, pad_row, then the pool reader's.
 // Common runtime args: 0..6 the seven buffer addresses in the same order, 7..10 noc x0, y0, x1, y1 of the grid, then
 // S words each: hop (shards in release and column order, this device's first), the arrival slot address of each shard,
-// its expected count; then the pool reader's. The barrier and release multicasts cover the full NX x NY grid.
+// its expected count; then the pool reader's, then RT, NL and KTC. The barrier and release multicasts cover the full
+// NX x NY grid.
 
 #include <cstdint>
 
@@ -49,11 +53,12 @@ void kernel_main() {
     constexpr uint32_t DT = get_compile_time_arg_val(3);
     constexpr uint32_t NX = get_compile_time_arg_val(6);
     constexpr uint32_t NY = get_compile_time_arg_val(7);
-    constexpr uint32_t UNITS = get_compile_time_arg_val(8);
-    constexpr bool COARSE = get_compile_time_arg_val(9) == 1;
-    constexpr uint32_t PC = get_compile_time_arg_val(12);
-    constexpr uint32_t NCORES = get_compile_time_arg_val(13);
-    constexpr auto q_args = TensorAccessorArgs<14>();
+    constexpr bool COARSE = get_compile_time_arg_val(8) == 1;
+    const uint32_t NL = get_common_arg_val<uint32_t>(get_compile_time_arg_val(10) + 1);
+    constexpr uint32_t PC = get_compile_time_arg_val(11);
+    constexpr uint32_t NCORES = get_compile_time_arg_val(12);
+    constexpr bool POOL = get_compile_time_arg_val(13) == 1;
+    constexpr auto q_args = TensorAccessorArgs<15>();
     constexpr auto kv_args = TensorAccessorArgs<q_args.next_compile_time_args_offset()>();
     constexpr auto const_args = TensorAccessorArgs<kv_args.next_compile_time_args_offset()>();
     constexpr auto cand_args = TensorAccessorArgs<const_args.next_compile_time_args_offset()>();
@@ -62,15 +67,19 @@ void kernel_main() {
     constexpr auto pad_args = TensorAccessorArgs<row_args.next_compile_time_args_offset()>();
 
     constexpr uint32_t S = NBGT / NBPT;
+    const uint32_t NBGT_L = S * NL;
+    const uint32_t UNITS = H * NL;
     constexpr uint32_t HOP = 11, SLOT = HOP + S, EXPECTED = SLOT + S, POOL_ARGS = EXPECTED + S;
-    block_pool::read<pad_args.next_compile_time_args_offset()>(POOL_ARGS);
+    if constexpr (POOL) {
+        block_pool::read<pad_args.next_compile_time_args_offset()>(POOL_ARGS);
+    }
 
     const uint32_t ci = static_cast<uint32_t>(get_absolute_logical_y()) * NX + get_absolute_logical_x();
     const uint32_t release_addr = get_semaphore(0);
     volatile tt_l1_ptr uint32_t* release = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(release_addr);
     const uint32_t barrier_addr = get_semaphore(block_pool::BARRIER_SEM);
     volatile tt_l1_ptr uint32_t* barrier = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(barrier_addr);
-    if (ci == 0) {
+    if (POOL && ci == 0) {
         const uint32_t x0 = get_common_arg_val<uint32_t>(7), y0 = get_common_arg_val<uint32_t>(8);
         const uint32_t x1 = get_common_arg_val<uint32_t>(9), y1 = get_common_arg_val<uint32_t>(10);
         // A NOC_1 multicast rectangle runs from the high corner to the low one.
@@ -117,22 +126,24 @@ void kernel_main() {
         noc.async_read_barrier();
         cb.push_back(count);
     };
-    auto column = [&](uint32_t c) { return get_common_arg_val<uint32_t>(HOP + c / NBPT) * NBPT + c % NBPT; };
+    auto column = [&](uint32_t c) { return get_common_arg_val<uint32_t>(HOP + c / NL) * NBPT + c % NL; };
     auto read_column_tiles = [&](const auto& acc, uint32_t cb_id) {
-        for (uint32_t c = 0; c < NBGT; ++c) {
+        for (uint32_t c = 0; c < NBGT_L; ++c) {
             read_pages(acc, cb_id, FP32_TILE, column(c), 1);
         }
     };
 
     read_pages(consts, cb_const, BF16_TILE, 0, N_CONST);
-    noc_semaphore_wait_min(barrier, NCORES);
+    if constexpr (POOL) {
+        noc_semaphore_wait_min(barrier, NCORES);
+    }
 
-    uint32_t released = 0;
+    uint32_t released = POOL ? 0 : S;
     for (uint32_t u = unit_start; u < unit_start + unit_count; ++u) {
-        const uint32_t h = u / NBPT, it = u % NBPT;
+        const uint32_t h = u / NL, it = u % NL;
         read_pages(q_bar, cb_q, BF16_TILE, (h * NBPT + it) * DT, DT);
-        for (uint32_t c = 0; c < NBGT; ++c) {
-            const uint32_t needed = c / NBPT;
+        for (uint32_t c = 0; c < NBGT_L; ++c) {
+            const uint32_t needed = c / NL;
             if (needed > released) {
                 noc_semaphore_wait_min(release, needed);
                 released = needed;
@@ -144,11 +155,12 @@ void kernel_main() {
         read_column_tiles(col_bias, cb_colbias);
         if constexpr (COARSE) {
             read_column_tiles(pad_row, cb_pad);
-            for (uint32_t c0 = 0; c0 < NBGT; c0 += PC) {
-                for (uint32_t c = c0; c < c0 + PC; ++c) {
+            for (uint32_t c0 = 0; c0 < NBGT_L; c0 += PC) {
+                const uint32_t c1 = NBGT_L - c0 < PC ? NBGT_L : c0 + PC;
+                for (uint32_t c = c0; c < c1; ++c) {
                     read_pages(pad_row, cb_pad, FP32_TILE, column(c), 1);
                 }
-                for (uint32_t c = c0; c < c0 + PC; ++c) {
+                for (uint32_t c = c0; c < c1; ++c) {
                     read_pages(kv_g, cb_v, BF16_TILE, ((H + h) * NBGT + column(c)) * DT, DT);
                 }
             }

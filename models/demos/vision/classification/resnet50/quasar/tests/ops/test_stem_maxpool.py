@@ -46,12 +46,9 @@ DILATION = [1, 1]
 CHANNELS = 64
 
 # (input_h, input_w, id) -- 64 channels each. All hit the 3x3-window face_r_dim=9 path.
-# NOTE: 8x8 (64 rows) and 16x16 (256 rows) are exact multiples of the 32-row tile; they PASS. 28x28
-# (784 = 24.5 tiles) is the only NON-tile-aligned flattened height and it fails on a clean geometric
-# subset -- the LEFT output column (ox=0), lower rows only (see the DIAG hit-map). That is a Quasar
-# max_pool2d halo left-edge / partial-last-tile indexing bug specific to non-32-aligned single-core
-# heights. The REAL resnet stem is 112x112 = 12544 = 392 tiles (tile-aligned) so it does NOT hit this;
-# xfail (non-strict) the non-aligned probe until the halo bug is fixed, keeping it as a live repro.
+# NOTE: 8x8 (64 rows) and 16x16 (256 rows) are exact multiples of the 32-row tile. 28x28 (784 = 24.5 tiles)
+# is the only NON-tile-aligned flattened height; it used to fail on the left output column (a halo
+# left-edge indexing bug) and now passes on Quasar ttsim and WH, so it is kept as a regression check.
 _SHAPES = [
     pytest.param(8, 8, "8x8", id="8x8"),  # matches the known craq-sim repro; smallest / fastest
     pytest.param(16, 16, "16x16", id="16x16"),
@@ -70,12 +67,6 @@ _SHAPES = [
         28,
         "28x28",  # stem-proportioned (post-conv spatial shrinks by /2 stages)
         id="28x28",
-        marks=pytest.mark.xfail(
-            reason="Quasar max_pool2d halo left-edge padding wrong for non-tile-aligned flattened "
-            "height (784=24.5 tiles): left output column, lower rows, max_err~0.59. Real stem "
-            "(112x112=12544, tile-aligned) unaffected; aligned 8x8/16x16 pass.",
-            strict=False,
-        ),
     ),
 ]
 

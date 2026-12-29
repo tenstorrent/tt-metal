@@ -105,7 +105,7 @@ void ConcatCodegenDeviceOperation::validate_on_program_cache_hit(
     validate_tensors(operation_attributes, tensor_args);
 }
 
-// The batch plan follows live L1, so it is keyed: a plan change must rebuild, not replay CBs sized for L1 no longer
+// The batch plan follows live L1, so it is keyed: a plan change must rebuild, not replay DFBs sized for L1 no longer
 // free. The cost is that a trace capture, which compiles nothing, misses the cache when the frontier moved since
 // warm-up; a caller warms up under the L1 pressure it will capture under.
 ttsl::hash::hash_t ConcatCodegenDeviceOperation::compute_program_hash(
@@ -124,28 +124,12 @@ ttsl::hash::hash_t ConcatCodegenDeviceOperation::compute_program_hash(
         }
     }
 
-    // Each input's position of the first input backed by the same buffer. The program is cached with one buffer
-    // address slot per input and rebound by Buffer*, which the framework de-duplicates, so concat([x, x]) and
-    // concat([a, b]) of identical specs must not share an entry. Tensors that are views of one allocation share a
-    // Buffer*, so the buffer is what is compared. An unplannable call fails validation next, so it keys by position.
-    std::vector<uint32_t> input_alias_signature(input_tensors.size());
-    for (uint32_t i = 0; i < input_tensors.size(); ++i) {
-        input_alias_signature[i] = i;
-        for (uint32_t j = 0; plannable && j < i; ++j) {
-            if (input_tensors[j].buffer() == input_tensors[i].buffer()) {
-                input_alias_signature[i] = j;
-                break;
-            }
-        }
-    }
-
     return ttsl::hash::hash_objects_with_default_seed(
         ttsl::hash::type_hash<ConcatCodegenDeviceOperation>,
         operation_attributes,
         tensor_args,
         read_batch,
-        write_batch,
-        input_alias_signature);
+        write_batch);
 }
 
 ConcatCodegenDeviceOperation::spec_return_value_t ConcatCodegenDeviceOperation::compute_output_specs(

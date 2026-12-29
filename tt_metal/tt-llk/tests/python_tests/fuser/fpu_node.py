@@ -48,6 +48,7 @@ class FpuNode:
         math_fidelity: MathFidelity = MathFidelity.LoFi,
         acc_to_dest: AccToDest = AccToDest.No,
         unpack_to_dest: UnpackToDest = UnpackToDest.No,
+        dense_tiles: bool = False,
         index_spec=None,
     ):
         self.fpu = fpu
@@ -65,6 +66,7 @@ class FpuNode:
         self.math_fidelity = math_fidelity
         self.acc_to_dest = acc_to_dest
         self.unpack_to_dest = unpack_to_dest
+        self.dense_tiles = dense_tiles
 
     @property
     def src_format(self):
@@ -160,7 +162,10 @@ class FpuNode:
         block: BlockData,
         call: KernelInvocation,
     ) -> str:
-        if self.unpacker is None or config.perf_run_type == PerfRunType.PACK_ISOLATE:
+        if self.unpacker is None or config.perf_run_type in (
+            PerfRunType.PACK_ISOLATE,
+            PerfRunType.SFPU_ISOLATE,
+        ):
             return ""
         block.tile_id_src_a = call.in0
         block.tile_id_src_b = call.in1
@@ -196,7 +201,10 @@ class FpuNode:
         block: BlockData,
         call: KernelInvocation,
     ) -> str:
-        if config.perf_run_type == PerfRunType.PACK_ISOLATE:
+        if config.perf_run_type in (
+            PerfRunType.PACK_ISOLATE,
+            PerfRunType.SFPU_ISOLATE,
+        ):
             return ""
         block.tile_id_src_a = call.in0
         block.tile_id_src_b = call.in1

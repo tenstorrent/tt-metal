@@ -5,19 +5,20 @@
 #include "ttnn/operations/data_movement/pad/codegen/pad_codegen_program_factory.hpp"
 
 #include <algorithm>
+#include <string>
 #include <utility>
-#include <variant>
 #include <vector>
 
 #include <tt_stl/assert.hpp>
 
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/utils/math.hpp>
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt-metalium/data_formats/data_format.hpp>
 #include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 #include "ttnn/operations/data_movement/common/common.hpp"
 #include "ttnn/operations/data_movement/pad/codegen/pad_codegen_supported.hpp"
 #include "ttnn/tensor/tensor.hpp"
@@ -28,15 +29,10 @@ namespace ttnn::prim {
 
 namespace {
 
-constexpr uint32_t kCbOut = 0;
-constexpr uint32_t kCbPad = 1;
-
 // SEQ_PAD, see common/kernels/codegen/sequencers.h.
 constexpr uint32_t kSeqPad = 5;
 
 constexpr const char* kSharedKernelDir = "ttnn/cpp/ttnn/operations/data_movement/common/kernels/codegen";
-
-using RtArgs = std::vector<std::variant<uint32_t, Buffer*>>;
 
 struct CoreSplit {
     CoreRangeSet all_cores;
@@ -70,19 +66,6 @@ uint32_t work_for_core(const CoreSplit& split, const CoreCoord& core) {
         return split.work_per_core_2;
     }
     return 0;
-}
-
-CBDescriptor make_cb(
-    const CoreRangeSet& cores, uint32_t index, tt::DataFormat format, uint32_t page_size, uint32_t num_pages) {
-    return CBDescriptor{
-        .total_size = num_pages * page_size,
-        .core_ranges = cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(index),
-            .data_format = format,
-            .page_size = page_size,
-        }}},
-    };
 }
 
 // Elements of one dim that lie before `coord` inside the data window [front, front + extent).
@@ -122,15 +105,12 @@ uint32_t source_index_before(const Coord4& p, const Coord4& front, const Coord4&
     return count;
 }
 
-ProgramDescriptor build_pad_tiled(
+ttnn::device_operation::ProgramArtifacts build_pad_tiled(
     const PadCodegenParams& attrs,
     const operations::data_movement::pad_codegen::BatchPlan& batches,
     const Tensor& input,
     Tensor& output,
     tt::DataFormat format) {
-    Buffer* src_buffer = input.buffer();
-    Buffer* dst_buffer = output.buffer();
-
     const auto tile = input.tensor_spec().tile();
     const uint32_t tile_h = tile.get_height();
     const uint32_t tile_w = tile.get_width();
@@ -147,75 +127,141 @@ ProgramDescriptor build_pad_tiled(
     const uint32_t total = out_tiles.n * out_tiles.c * out_tiles.h * out_tiles.w;
     const CoreSplit split = split_work(input, total);
 
-    ProgramDescriptor desc;
-    const uint32_t depth = operations::data_movement::pad_codegen::cb_depth(batches.read_batch, batches.write_batch);
-    desc.cbs.push_back(make_cb(split.all_cores, kCbOut, format, tile_bytes, depth));
-    desc.cbs.push_back(make_cb(split.all_cores, kCbPad, format, tile_bytes, 1));
+    const KernelSpecName READER{"reader"};
+    const KernelSpecName WRITER{"writer"};
+    const DFBSpecName OUT_DFB{"out"};
+    const ScratchpadSpecName PAD_SCRATCH{"pad"};
+    const TensorParamName INPUT{"input"};
+    const TensorParamName OUTPUT{"output"};
 
-    std::vector<uint32_t> reader_ct_args;
-    TensorAccessorArgs(*src_buffer).append_to(reader_ct_args);
+    const auto& input_mesh_tensor = input.mesh_tensor();
+    const auto& output_mesh_tensor = output.mesh_tensor();
 
-    KernelDescriptor reader_desc;
-    reader_desc.kernel_source = std::string(kSharedKernelDir) + "/reader_tile_interleaved_unified.cpp";
-    reader_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    reader_desc.core_ranges = split.all_cores;
-    reader_desc.compile_time_args = std::move(reader_ct_args);
-    reader_desc.named_compile_time_args = {
-        {"seq_id", kSeqPad},
-        {"cb_id", kCbOut},
-        {"batch", batches.read_batch},
-        {"src_page_pitch", 0},
+    ProgramSpec spec;
+    spec.name = "pad_codegen_tiled";
+    spec.dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = OUT_DFB,
+        .entry_size = tile_bytes,
+        .num_entries = operations::data_movement::pad_codegen::cb_depth(batches.read_batch, batches.write_batch),
+        .data_format_metadata = format,
+    });
+    // The reader fills one tile with the pad value and NoC-reads it into every pad page.
+    spec.scratchpads.push_back(ScratchpadSpec{
+        .unique_id = PAD_SCRATCH,
+        .size_per_node = tile_bytes,
+    });
+    spec.tensor_parameters.push_back(TensorParameter{.unique_id = INPUT, .spec = input_mesh_tensor.tensor_spec()});
+    spec.tensor_parameters.push_back(TensorParameter{.unique_id = OUTPUT, .spec = output_mesh_tensor.tensor_spec()});
+
+    spec.kernels.push_back(KernelSpec{
+        .unique_id = READER,
+        .source = std::string(kSharedKernelDir) + "/reader_tile_interleaved_unified.cpp",
+        .compiler_options = {.defines = {{"SEQ_ID", std::to_string(kSeqPad)}}},
+        .dfb_bindings =
+            {
+                DFBBinding{
+                    .dfb_spec_name = OUT_DFB,
+                    .accessor_name = "out",
+                    .endpoint_type = DFBEndpointType::PRODUCER,
+                },
+            },
+        .scratchpad_bindings = {ScratchpadBinding{.scratchpad_spec_name = PAD_SCRATCH, .accessor_name = "pad"}},
+        .tensor_bindings = {TensorBinding{.tensor_parameter_name = INPUT, .accessor_name = "src"}},
+        .compile_time_args = {{"batch", batches.read_batch}},
+        .runtime_arg_schema =
+            {
+                .runtime_arg_names = {"num_pages", "start_id", "start_wt", "start_ht", "start_c", "start_n"},
+                .common_runtime_arg_names =
+                    {"Wt_in",
+                     "Ht_in",
+                     "C_in",
+                     "N_in",
+                     "Wt_out",
+                     "Ht_out",
+                     "C_out",
+                     "N_out",
+                     "tile_bytes",
+                     "packed_pad_val",
+                     "front_wt",
+                     "front_ht",
+                     "front_c",
+                     "front_n"},
+            },
+        .hw_config = ttnn::create_reader_datamovement_config(),
+    });
+
+    spec.kernels.push_back(KernelSpec{
+        .unique_id = WRITER,
+        .source = std::string(kSharedKernelDir) + "/writer_interleaved.cpp",
+        .dfb_bindings =
+            {
+                DFBBinding{
+                    .dfb_spec_name = OUT_DFB,
+                    .accessor_name = "in",
+                    .endpoint_type = DFBEndpointType::CONSUMER,
+                },
+            },
+        .tensor_bindings = {TensorBinding{.tensor_parameter_name = OUTPUT, .accessor_name = "dst"}},
+        .compile_time_args = {{"write_size", tile_bytes}, {"batch", batches.write_batch}},
+        .runtime_arg_schema = {.runtime_arg_names = {"num_pages", "start_id"}},
+        .hw_config = ttnn::create_writer_datamovement_config(),
+    });
+
+    spec.work_units.push_back(WorkUnitSpec{
+        .name = "main",
+        .kernels = {READER, WRITER},
+        .target_nodes = split.all_cores,
+    });
+
+    KernelRunArgs reader_run_args{.kernel = READER};
+    KernelRunArgs writer_run_args{.kernel = WRITER};
+    reader_run_args.common_runtime_arg_values = {
+        {"Wt_in", in_tiles.w},
+        {"Ht_in", in_tiles.h},
+        {"C_in", in_tiles.c},
+        {"N_in", in_tiles.n},
+        {"Wt_out", out_tiles.w},
+        {"Ht_out", out_tiles.h},
+        {"C_out", out_tiles.c},
+        {"N_out", out_tiles.n},
+        {"tile_bytes", tile_bytes},
+        {"packed_pad_val", attrs.packed_pad_value},
+        {"front_wt", front_tiles.w},
+        {"front_ht", front_tiles.h},
+        {"front_c", front_tiles.c},
+        {"front_n", front_tiles.n},
     };
-    reader_desc.config = ReaderConfigDescriptor{};
-
-    std::vector<uint32_t> writer_ct_args = {kCbOut, tile_bytes, batches.write_batch};
-    TensorAccessorArgs(*dst_buffer).append_to(writer_ct_args);
-
-    KernelDescriptor writer_desc;
-    writer_desc.kernel_source = std::string(kSharedKernelDir) + "/writer_interleaved.cpp";
-    writer_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    writer_desc.core_ranges = split.all_cores;
-    writer_desc.compile_time_args = std::move(writer_ct_args);
-    writer_desc.config = WriterConfigDescriptor{};
 
     uint32_t start = 0;
     for (const auto& core : split.cores_in_order) {
         const uint32_t n = work_for_core(split, core);
         const Coord4 p = unflatten(start, out_tiles.c, out_tiles.h, out_tiles.w);
         const uint32_t src_start = source_index_before(p, front_tiles, in_tiles);
-        // Slot order is the reader's ArgsPad layout; the kernel reads these by position.
-        reader_desc.emplace_runtime_args(
+        AddRuntimeArgsForNode(
+            reader_run_args.runtime_arg_values,
             core,
-            RtArgs{
-                src_buffer,
-                n,
-                src_start,
-                p.w,
-                p.h,
-                p.c,
-                p.n,
-                in_tiles.w,
-                in_tiles.h,
-                in_tiles.c,
-                in_tiles.n,
-                out_tiles.w,
-                out_tiles.h,
-                out_tiles.c,
-                out_tiles.n,
-                tile_bytes,
-                attrs.packed_pad_value,
-                kCbPad,
-                front_tiles.w,
-                front_tiles.h,
-                front_tiles.c,
-                front_tiles.n});
-        writer_desc.emplace_runtime_args(core, RtArgs{dst_buffer, n, start});
+            {{"num_pages", n},
+             {"start_id", src_start},
+             {"start_wt", p.w},
+             {"start_ht", p.h},
+             {"start_c", p.c},
+             {"start_n", p.n}});
+        AddRuntimeArgsForNode(writer_run_args.runtime_arg_values, core, {{"num_pages", n}, {"start_id", start}});
         start += n;
     }
 
-    desc.kernels.push_back(std::move(reader_desc));
-    desc.kernels.push_back(std::move(writer_desc));
-    return desc;
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args.push_back(std::move(reader_run_args));
+    run_args.kernel_run_args.push_back(std::move(writer_run_args));
+    run_args.tensor_args = {
+        {INPUT, input_mesh_tensor},
+        {OUTPUT, output_mesh_tensor},
+    };
+
+    return ttnn::device_operation::ProgramArtifacts{
+        .spec = std::move(spec),
+        .run_params = std::move(run_args),
+    };
 }
 
 }  // namespace
@@ -223,7 +269,7 @@ ProgramDescriptor build_pad_tiled(
 // The batching follows the L1 free right now, sampled after the output is allocated; compute_program_hash keys the
 // same plan so a cached program never outlives the L1 it was sized for. Auto routing already declined when the live
 // budget had no room, but forced codegen only checked the static window, so reaching here without room is an error.
-ProgramDescriptor PadCodegenProgramFactory::create_descriptor(
+ttnn::device_operation::ProgramArtifacts PadCodegenProgramFactory::create_program_artifacts(
     const PadCodegenParams& operation_attributes, const PadCodegenInputs& tensor_args, Tensor& tensor_return_value) {
     namespace pc = operations::data_movement::pad_codegen;
     const Tensor& input = tensor_args.input;

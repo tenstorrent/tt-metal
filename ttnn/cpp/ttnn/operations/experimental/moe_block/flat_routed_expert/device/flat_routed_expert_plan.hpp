@@ -26,8 +26,8 @@ namespace ttnn::operations::experimental::moe_block::flat_routed_expert {
 
 // Layout constants shared by the planner and the program factory.
 inline constexpr uint32_t kKBlk = 8;      // K tiles per gate/up weight / x block
-inline constexpr uint32_t kRmChunks = 4;  // x relay: row-major chunks (32 rows x SBT tiles) buffered
-inline constexpr uint32_t kSbSlots = 3;   // x relay: tilized super-blocks buffered
+inline constexpr uint32_t kRmChunks = 4;  // x feeder: row-major chunks (32 rows x SBT tiles) buffered
+inline constexpr uint32_t kSbSlots = 3;   // x feeder: tilized super-blocks buffered
 // the tiles' bytes in the formats the op moves (x / h / weights / y)
 inline constexpr uint32_t kBf16TileBytes = tt::tile_size(tt::DataFormat::Float16_b);
 inline constexpr uint32_t kBfp8TileBytes = tt::tile_size(tt::DataFormat::Bfp8_b);
@@ -49,7 +49,7 @@ inline constexpr uint32_t kDstFp32HalfSyncTiles = 4;
 // The spatial pipeline's layout: role cores, the work split and the per-core L1 arena. A pure function of the
 // device grid and the config (the program factory, the host wrapper's scratch tensors and the weight layout all use
 // the same plan). One subgrid; the gate/up cores read their own weight blocks (each weight slot's cores from the
-// slot's bank); even gate/up and down splits; x read once by the helper relays and fed along unicast snakes.
+// slot's bank); even gate/up and down splits; x read once by the direct feeders and fed along unicast snakes.
 struct FlatRoutedExpertPlan {
     using Core = tt::tt_metal::CoreCoord;
 
@@ -72,15 +72,21 @@ struct FlatRoutedExpertPlan {
     uint32_t row_tiles_per_sub_block = 1;  // row tiles (32 rows) a gate/up sub-block
     uint32_t x_ring_blocks = 24;           // the gate/up cores' x ring: K-blocks of row_tiles_per_sub_block row tiles
     uint32_t gate_up_dst_tiles = 8;        // DST tiles a gate/up sub-block may use
-    bool gate_up_row_passes = false;     // gate/up runs a sub-block's K-blocks once a row tile (the x ring holds them)
-    uint32_t sub_blocks_per_expert = 1;  // the capacity's sub-blocks (m rounded up to whole sub-blocks)
-    uint32_t sub_blocks_per_chip = 1;    // experts_per_chip x sub_blocks_per_expert
-    uint32_t gate_up_k_blocks = 1;       // K-blocks (kKBlk tiles) over H
-    uint32_t weight_block_tiles = 1;     // a gate/up weight block: kKBlk x gate_up_weight_tiles_per_row
+    bool gate_up_row_passes = false;  // gate/up runs a sub-block's K-blocks once a row tile (the x ring holds them)
+    uint32_t gate_up_k_blocks = 1;    // K-blocks (kKBlk tiles) over H
+    uint32_t weight_block_tiles = 1;  // a gate/up weight block: kKBlk x gate_up_weight_tiles_per_row
     uint32_t column_groups_per_weight_slot = 1;  // gate/up column groups a weight slot holds
     uint32_t gate_up_cores_per_weight_slot = 1;  // gate/up cores reading a weight slot (as many as its column groups)
-    uint32_t gate_up_ring_experts = 2;           // expert slices the gate/up weight ring holds (2, or 1 where 2 do not fit)
-    uint32_t gate_up_weight_ring_blocks = 1;     // the gate/up weight ring: gate_up_ring_experts slices (K-blocks)
+    // the gate/up weight ring in K-blocks: 2 expert slices where they fit, else the largest of 1.75 / 1.5 / 1.25 / 1
+    // that does (a ring that is not whole experts is a stream ring: block b of the stream in slot b % ring, kernels/
+    // gate_up_compute.cpp)
+    uint32_t gate_up_weight_ring_blocks = 1;
+    // the pin chunk (the op's `pin`) where the gate/up ring holds two whole experts - the pinned schedule's regions -
+    // else 0: a smaller ring has no region for a cycling expert, so the schedule stays in plain order
+    uint32_t pin = 0;
+    // 16-column units in a full-sync DST: the gate/up compute runs one row tile in column passes of this many units in
+    // a half-sync DST (the matmul costs ~30% less); 0: one pass
+    uint32_t gate_up_col_pass_units = 0;
     // half-width gate / up tiles (16-column units): a unit's weight tile holds [gate | up] of 16 columns (the
     // activation runs face-wise, glu_faces.hpp)
     bool half_width_gate_up = false;
@@ -93,14 +99,12 @@ struct FlatRoutedExpertPlan {
     // gate/up core j of weight slot r
     uint32_t gate_up_core_index(uint32_t r, uint32_t j) const { return r * gate_up_cores_per_weight_slot + j; }
 
-    // ---- the x relays
-    uint32_t helper_relays_per_primary = 1;
-    uint32_t relay_landing_slots = 3;   // super-block slots in a primary relay's landing rings
-    uint32_t relay_stride = 2;          // super-blocks rotate over the relays: 1 + helper_relays_per_primary
+    // ---- the x feeders
     uint32_t super_block_tiles = 32;    // x tiles (K) a super-block
     uint32_t row_segment_bytes = 2048;  // a row-major row's slice of a super-block (super_block_tiles x 64 B)
     uint32_t super_blocks = 1;          // super-blocks over H
-    // gate/up fp32 in a full-sync DST (the whole sub-block in one K loop: wide gate/up blocks, more than 4 tiles a row)
+    // wide gate/up blocks (> 4 tiles a row) that do not use row passes: compiled full-sync unless
+    // gate_up_col_pass_units != 0 (column passes compile half-sync while keeping row passes off)
     bool gate_up_full_sync = false;
     // the program's static (non-arena) CBs, bytes a core: 0 - every CB is in the arena (h_local 3 and the pack CB 16 on
     // the gate/up cores, meta 6 and counts / regions / ids 7 at one offset on every arena core). Kept for callers that
@@ -109,9 +113,8 @@ struct FlatRoutedExpertPlan {
     // the schedule page (CB 6) and the dynamic counts (CB 7): bytes, and 4 x the schedule scratch buffer the program
     // factory sizes (schedule_scratch_bytes)
     uint32_t schedule_page_bytes = 0, dynamic_counts_bytes = 0;
-    // weight reads in flight a gate/up core (pieces), and the pieces a weight block is read as (the most of at least
-    // 6 KB each)
-    static constexpr uint32_t gate_up_reads_in_flight = 2;
+    // Each gate/up worker reads a weight block in equal pieces. The window counts pieces in flight.
+    uint32_t gate_up_reads_in_flight = 2;
     uint32_t gate_up_block_pieces = 1;
 
     // ---- the down projection
@@ -124,16 +127,23 @@ struct FlatRoutedExpertPlan {
 
     // ---- the arena (per core, offsets aligned to kArenaUnitBytes)
     // the gate/up cores: weight ring at 0, x ring, h_local (CB 3), the pack CB (16); the down cores: weight ring at 0,
-    // h buffers, output; the helper relays: row-major chunks at 0, super-blocks, landing rings; every arena core: the
+    // h buffers, output; the x feeders: row-major chunks at 0, super-blocks; every arena core: the
     // schedule page (CB 6) and the dynamic counts (CB 7) at one offset past every role's own bytes (one address on all
     // of them, as the static CBs had)
     uint32_t x_ring_offset = 0, h_local_offset = 0, pack_cb_offset = 0;
     uint32_t down_h_offset = 0, down_output_offset = 0;
-    uint32_t super_block_offset = 0, relay_landing_offset = 0;
+    // Gather 64 tiles per read barrier, with two batches in flight. Each
+    // 32-row plane has full 1,024-value row strides even for 512-value segments.
+    uint32_t gather_batch() const { return 2 * tt::constants::TILE_WIDTH / super_block_tiles; }
+    uint32_t feeder_input_bytes(bool packed) const {
+        return tt::constants::TILE_HEIGHT *
+               (packed ? 2 * gather_batch() * kBfp8TileBytes : kRmChunks * row_segment_bytes);
+    }
+    uint32_t super_block_offset = 0;
     uint32_t arena_tiles = 0;  // the arena's bytes a core in kArenaUnitBytes units
     uint32_t schedule_page_offset = 0, dynamic_counts_offset = 0;
     // arena bytes each role uses (the arena is max of them: the rest of a role core's arena is free)
-    uint32_t gate_up_arena_bytes = 0, down_arena_bytes = 0, relay_arena_bytes = 0;
+    uint32_t gate_up_arena_bytes = 0, down_arena_bytes = 0, x_feeder_arena_bytes = 0;
     // a weight slot's gate/up region (bytes per core region)
     uint32_t gate_up_weight_region_bytes = 0;
     // The down weights' layout (down_weight_reader.cpp reads by it, flat_weight_regions packs by it):
@@ -153,7 +163,7 @@ struct FlatRoutedExpertPlan {
     // ---- role cores (logical)
     // each DRAM bank's anchor: its optimal worker core (gate/up cores are placed by their NOC0 hops from it)
     std::vector<Core> bank_anchor_cores;
-    std::vector<Core> gate_up_cores, idle_gate_up_cores, relay_cores, down_cores;
+    std::vector<Core> gate_up_cores, idle_gate_up_cores, x_feeder_cores, down_cores;
     std::vector<Core> coordinator_cores;  // the core that holds the call's done words (the first down core)
     // the gate/up rectangles: x0, x1, y0, y1
     std::vector<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>> gate_up_rectangles;
@@ -161,12 +171,12 @@ struct FlatRoutedExpertPlan {
     std::map<uint32_t, uint32_t> down_chain_predecessor, down_chain_successor;
     std::vector<uint32_t> down_chain_heads;
 
-    // gate_up_cores + down_cores + relay_cores + idle_gate_up_cores
+    // gate_up_cores + down_cores + x_feeder_cores + idle_gate_up_cores
     std::vector<Core> arena_cores() const;
     // The arena a call leaves free on the flat expert cores, up to arena_end (the caller's arena bytes a core): cores
     // with the same free spans ([begin, end) offsets, 64 B aligned) - what the combine lands rows in
-    // (CombineLanding::FlatCores). Gate/up: past its own bytes up to CBs 6 / 7; primary relays: below their landing
-    // rings (they read / tilize nothing) and past them; helper relays: from the landing rings' offset (they only send);
+    // (CombineLanding::FlatCores). Gate/up: past its own bytes up to CBs 6 / 7; x feeders: after their row-major
+    // and tilized super-block buffers up to CBs 6 / 7;
     // idle / spare cores: all of it (no kernel there, no CB bound); every arena core: past CBs 6 / 7. Down cores: past
     // CBs 6 / 7 (their out CB takes the room up to them).
     struct FreeL1 {
@@ -174,7 +184,7 @@ struct FlatRoutedExpertPlan {
         std::vector<std::pair<uint32_t, uint32_t>> spans;
     };
     std::vector<FreeL1> free_l1(uint32_t arena_end) const;
-    // the cores that run kernels / bind CBs 6 / 7 (gate/up, down, relays)
+    // the cores that run kernels / bind CBs 6 / 7 (gate/up, down, feeders)
     std::vector<Core> work_cores() const;
     // the gate/up rectangle a core is in
     uint32_t rectangle_of(const Core& c) const;

@@ -1038,10 +1038,6 @@ tests:
     web_viewer_name: "Pages Sweep (Single Row)"
     bandwidth_mode: "combined"
 
-  507:
-    name: "Inline Direct Write Multicast"
-    directory: "direct_write"
-
   508:
     name: "Number of Pages Sweep for DRAM One Hop"
     directory: "dram_neighbour"

@@ -131,8 +131,9 @@ DEVICE_PERF_EXPECTATIONS = {
     "vae_decode_1024x1024": {
         # mean of 2 scheduled wh_n150 runs 2026-12-08..12-09 on 2 VMs (561.13M..561.89M)
         "wormhole": 561_509_000,
-        # mean of 2 scheduled bh_p150 runs 2026-12-08..12-09 on 2 VMs (207.91M..208.01M)
-        "blackhole": 207_959_000,
+        # median of 5 bh_p150 CI runs 2026-12-14 after #69408 (201.07M..201.28M)
+        # CI runs 49219634450..49219748680
+        "blackhole": 201_104_000,
     },
     "vae_decode_512x512": {
         # mean of 2 scheduled wh_n150 runs 2026-12-08..12-09 on 2 VMs (137.484M..137.484M)
@@ -142,8 +143,9 @@ DEVICE_PERF_EXPECTATIONS = {
     "vae_encode_1024x1024": {
         # mean of 2 scheduled wh_n150 runs 2026-12-08..12-09 on 2 VMs (265.39M..265.66M)
         "wormhole": 265_525_000,
-        # mean of 2 scheduled bh_p150 runs 2026-12-08..12-09 on 2 VMs (109.15M..109.16M)
-        "blackhole": 109_156_000,
+        # median of 5 bh_p150 CI runs 2026-12-14 after #69408 (103.61M..103.79M)
+        # CI runs 49219634450..49219748680
+        "blackhole": 103_701_000,
     },
     "vae_encode_512x512": {
         # mean of 2 scheduled wh_n150 runs 2026-12-08..12-09 on 2 VMs (63.76M..63.84M)

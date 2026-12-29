@@ -14,7 +14,7 @@
 #include <tt-metalium/mesh/legacy/device.hpp>
 #include <tt-metalium/mesh/allocator.hpp>
 
-#include "tt-metalium/execution/slow_dispatch.hpp"
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include "tt_metal/impl/dispatch/kernels/cq_commands.hpp"
 #include "tt_metal/impl/dispatch/command_queue_common.hpp"
 
@@ -1014,14 +1014,14 @@ inline tt_metal::KernelHandle create_sd_cq_kernel(
             .defines = defines});
 }
 
-// The Quasar 1x3, 2x3 and 2x3_DISPATCH emulators back 64 MiB of DRAM per channel. Their soc descriptors declare
-// 1 GiB, but an offset at or above 64 MiB wraps onto the low 64 MiB. tt-metal clamps the descriptor's DRAM size to
-// 64 MiB on these models (qa_emulator_models.hpp), so the allocator, dram_size_per_channel() and both watchers see
-// 64 MiB on every run. Test code that places DRAM data by hand must still stay below 64 MiB itself.
+// Prev Quasar 1x3, 2x3 and 2x3_DISPATCH emulator models back 64 MiB of DRAM per channel. Their soc descriptors
+// declare 1 GiB, but an offset at or above 64 MiB wraps onto the low 64 MiB. tt-metal clamps the descriptor's DRAM
+// size to 64 MiB on these models (qa_emulator_models.hpp); new models back the 2 GiB their descriptor declares.
+// Test code that places DRAM data by hand stays below 64 MiB, so it runs on both.
 static constexpr uint32_t QUASAR_SIMULATION_PHYSICAL_DRAM_SIZE = 1u << 26;  // 64 MiB
 
 // DRAM addresses and sizes for the command queue on the Quasar simulator. Issue queue (8 MiB) and completion queue
-// (8 MiB) sit at [48, 56) and [56, 64) MiB, ending at the top of the emulator's 64 MiB DRAM channel.
+// (8 MiB) sit at [48, 56) and [56, 64) MiB, ending at the top of a prev emulator's 64 MiB DRAM channel.
 static constexpr uint32_t QUASAR_SIMULATION_ISSUE_QUEUE_BASE = 0x3000000u;  // 48 MiB
 static constexpr uint32_t QUASAR_SIMULATION_ISSUE_QUEUE_SIZE = 0x800000;    // 8 MiB
 static constexpr uint32_t QUASAR_SIMULATION_COMPLETION_QUEUE_BASE =
@@ -1034,7 +1034,7 @@ static_assert(
 
 inline bool is_quasar_sim() {
     const auto& rtoptions = tt::tt_metal::MetalContext::instance().rtoptions();
-    return rtoptions.get_simulator_enabled() &&
+    return rtoptions.is_simulator_or_emulated() &&
            tt::tt_metal::MetalContext::instance().hal().get_arch() == tt::ARCH::QUASAR;
 }
 
@@ -1136,7 +1136,7 @@ protected:
         send_to_all_ = cfg_.send_to_all;
 
         // Initialize common pointers
-        auto& mcq = mesh_device_->mesh_command_queue();
+        auto& mcq = mesh_device_->mesh_command_queue(0);
         fdcq_ = &dynamic_cast<distributed::FDMeshCommandQueue&>(mcq);
         device_ = mesh_device_->impl().get_devices()[0];
         cq_ = &host_cq(*device_, fdcq_->id());
@@ -1363,7 +1363,7 @@ protected:
 
         // Wait for completion of the issued commands
         if (wait_for_completion) {
-            distributed::Finish(mesh_device_->mesh_command_queue());
+            distributed::Finish(mesh_device_->mesh_command_queue(0));
         } else if (wait_for_host_writes) {
             uint32_t total_expected_cq_payload = device_data.size() * sizeof(uint32_t);
             // For host writes, wait until expected data is written into completion queue by dispatcher

@@ -5,6 +5,7 @@
 #include "tt_metal/fabric/host_rdma/host_rdma_client.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 
 #include <tt_stl/assert.hpp>
@@ -19,39 +20,16 @@ constexpr std::chrono::seconds kServiceTimeout{10};
 
 namespace sabi = tt::tt_fabric::host_rdma::service_abi;
 
-sabi::Request encode(const WriteRequest& request, FabricNodeId self) {
-    TT_FATAL(request.size > 0, "A host_rdma write needs data");
-    TT_FATAL(request.dst != self, "A host_rdma write goes to another chip (the destination is the source, {})", self);
-    TT_FATAL(
-        request.src.addr % sabi::NOC_ALIGNMENT == 0 && request.dst_at.addr % sabi::NOC_ALIGNMENT == 0 &&
-            request.size % sabi::NOC_ALIGNMENT == 0,
-        "host_rdma write addresses and sizes are 16 B aligned (src 0x{:x}, dst 0x{:x}, {} B)",
-        request.src.addr,
-        request.dst_at.addr,
-        request.size);
-    sabi::Request r{};
-    r.src = {
-        request.src.addr,
-        static_cast<uint16_t>(request.src.virtual_core.x),
-        static_cast<uint16_t>(request.src.virtual_core.y)};
-    r.dst = {
-        request.dst_at.addr,
-        static_cast<uint16_t>(request.dst_at.virtual_core.x),
-        static_cast<uint16_t>(request.dst_at.virtual_core.y)};
-    r.size = request.size;
-    r.dst_dev_id = static_cast<uint16_t>(request.dst.chip_id);
-    r.dst_mesh_id = static_cast<uint16_t>(*request.dst.mesh_id);
-    if (request.completion.has_value()) {
-        r.completion = {
-            static_cast<uint32_t>(request.completion->addr),
-            static_cast<uint16_t>(request.completion->virtual_core.x),
-            static_cast<uint16_t>(request.completion->virtual_core.y)};
-        r.completion_inc = request.completion->increment;
-    }
-    return r;
+}  // namespace
+
+bool HostRdmaClient::is_dram_core(const tt_metal::CoreCoord& core) const {
+    return core.x < dram_grid_width_ && core.y < dram_grid_height_ && dram_grid_[core.y * dram_grid_width_ + core.x];
 }
 
-}  // namespace
+CompletionRegion ServiceInfo::completions() const {
+    return CompletionRegion{
+        .virtual_core = virtual_core, .addr = layout_addr + static_cast<uint32_t>(offsetof(sabi::Layout, completions))};
+}
 
 UmdServiceL1::UmdServiceL1(tt::umd::Cluster& cluster, ChipId chip, const ServiceInfo& info) :
     cluster_(cluster),
@@ -78,6 +56,19 @@ void UmdServiceL1::fence() { tt_driver_atomics::sfence(); }
 HostRdmaClient::HostRdmaClient(std::unique_ptr<ServiceL1> l1, ServiceInfo info) :
     l1_(std::move(l1)), info_(std::move(info)) {
     TT_FATAL(l1_ != nullptr, "A host_rdma client needs the service core's L1");
+    TT_FATAL(
+        std::has_single_bit(info_.dram_read_alignment),
+        "A host_rdma client needs the chip's DRAM read alignment, a power of two (got {})",
+        info_.dram_read_alignment);
+    TT_FATAL(!info_.dram_cores.empty(), "A host_rdma client needs the chip's DRAM cores");
+    for (const auto& core : info_.dram_cores) {
+        dram_grid_width_ = std::max<size_t>(dram_grid_width_, core.x + 1);
+        dram_grid_height_ = std::max<size_t>(dram_grid_height_, core.y + 1);
+    }
+    dram_grid_.assign(dram_grid_width_ * dram_grid_height_, 0);
+    for (const auto& core : info_.dram_cores) {
+        dram_grid_[core.y * dram_grid_width_ + core.x] = 1;
+    }
     for (const auto& [dst, entries] : info_.channels_toward) {
         for (const uint32_t entry : entries) {
             channel(entry);
@@ -112,14 +103,87 @@ HostRdmaClient::Channel& HostRdmaClient::channel(uint32_t entry) {
     return it->second;
 }
 
-uint32_t HostRdmaClient::channel_entry(const WriteRequest& request, uint32_t flow) const {
+uint32_t HostRdmaClient::domain_entry(const WriteRequest& request) const {
+    const DomainId domain = request.dst_domain.value_or(info_.domain);
+    const auto it = info_.domains.find(domain);
+    TT_FATAL(
+        it != info_.domains.end(),
+        "The host_rdma service on {} has no completion counters for domain {}",
+        info_.node,
+        domain);
+    return it->second;
+}
+
+uint32_t HostRdmaClient::channel_entry(const WriteRequest& request) const {
     const auto it = info_.channels_toward.find(request.dst);
     TT_FATAL(
         it != info_.channels_toward.end() && !it->second.empty(),
         "The host_rdma service on {} has no channel toward {}",
         info_.node,
         request.dst);
-    return it->second[flow % it->second.size()];
+    return it->second[request.flow % it->second.size()];
+}
+
+sabi::Request HostRdmaClient::encode(const WriteRequest& request) const {
+    TT_FATAL(request.size > 0, "A host_rdma write needs data");
+    TT_FATAL(
+        request.dst != info_.node || request.dst_domain.value_or(info_.domain) != info_.domain,
+        "A host_rdma write goes to another chip (the destination is the source, {})",
+        info_.node);
+    TT_FATAL(
+        request.src.addr % sabi::NOC_ALIGNMENT == 0 && request.dst_at.addr % sabi::NOC_ALIGNMENT == 0 &&
+            request.size % sabi::NOC_ALIGNMENT == 0,
+        "host_rdma write addresses and sizes are 16 B aligned (src 0x{:x}, dst 0x{:x}, {} B)",
+        request.src.addr,
+        request.dst_at.addr,
+        request.size);
+    TT_FATAL(
+        (request.src.addr & (info_.dram_read_alignment - 1)) == 0 || !is_dram_core(request.src.virtual_core),
+        "host_rdma write source 0x{:x} on DRAM core {} is not aligned to the DRAM read alignment of {} B",
+        request.src.addr,
+        request.src.virtual_core.str(),
+        info_.dram_read_alignment);
+    TT_FATAL(
+        request.flow < sabi::FLOWS_PER_DOMAIN,
+        "host_rdma flow {} is past the {} flows of a domain",
+        request.flow,
+        sabi::FLOWS_PER_DOMAIN);
+    sabi::Request r{};
+    r.src = {
+        request.src.addr,
+        static_cast<uint16_t>(request.src.virtual_core.x),
+        static_cast<uint16_t>(request.src.virtual_core.y)};
+    r.dst = {
+        request.dst_at.addr,
+        static_cast<uint16_t>(request.dst_at.virtual_core.x),
+        static_cast<uint16_t>(request.dst_at.virtual_core.y)};
+    r.size = request.size;
+    r.dst_dev_id = static_cast<uint16_t>(request.dst.chip_id);
+    r.dst_mesh_id = static_cast<uint16_t>(*request.dst.mesh_id);
+    r.domain = static_cast<uint8_t>(domain_entry(request));
+    r.flow = static_cast<uint16_t>(request.flow);
+    return r;
+}
+
+uint32_t HostRdmaClient::completions(DomainId source, uint32_t flow) const {
+    const auto it = info_.sources.find(source);
+    TT_FATAL(
+        it != info_.sources.end(),
+        "The chip of the host_rdma service on {} counts no writes from domain {}",
+        info_.node,
+        source);
+    TT_FATAL(
+        flow < sabi::FLOWS_PER_DOMAIN,
+        "host_rdma flow {} is past the {} flows of a domain",
+        flow,
+        sabi::FLOWS_PER_DOMAIN);
+    uint32_t count = 0;
+    l1_->read(
+        info_.completions().addr + it->second * static_cast<uint32_t>(sizeof(sabi::CompletionRow)) +
+            flow * static_cast<uint32_t>(sizeof(uint32_t)),
+        &count,
+        sizeof(count));
+    return count;
 }
 
 uint32_t HostRdmaClient::read_consumed(uint32_t entry, Channel& ch) const {
@@ -127,11 +191,11 @@ uint32_t HostRdmaClient::read_consumed(uint32_t entry, Channel& ch) const {
     return ch.consumed;
 }
 
-size_t HostRdmaClient::try_write_batch(std::span<const WriteRequest> requests, uint32_t flow) {
+size_t HostRdmaClient::try_write_batch(std::span<const WriteRequest> requests) {
     size_t done = 0;
     std::vector<sabi::Request> run;
     while (done < requests.size()) {
-        const uint32_t entry = channel_entry(requests[done], flow);
+        const uint32_t entry = channel_entry(requests[done]);
         Channel& ch = channel(entry);
         if (sabi::QUEUE_DEPTH - (ch.produced - ch.consumed) == 0) {
             read_consumed(entry, ch);
@@ -145,8 +209,8 @@ size_t HostRdmaClient::try_write_batch(std::span<const WriteRequest> requests, u
         const uint32_t limit = std::min(room, sabi::QUEUE_DEPTH - slot);
         run.clear();
         while (done + run.size() < requests.size() && run.size() < limit &&
-               channel_entry(requests[done + run.size()], flow) == entry) {
-            run.push_back(encode(requests[done + run.size()], info_.node));
+               channel_entry(requests[done + run.size()]) == entry) {
+            run.push_back(encode(requests[done + run.size()]));
         }
         const uint32_t base = channel_addr(entry);
         l1_->write(
@@ -162,10 +226,10 @@ size_t HostRdmaClient::try_write_batch(std::span<const WriteRequest> requests, u
     return done;
 }
 
-void HostRdmaClient::write_batch(std::span<const WriteRequest> requests, uint32_t flow) {
+void HostRdmaClient::write_batch(std::span<const WriteRequest> requests) {
     auto deadline = std::chrono::steady_clock::now() + kServiceTimeout;
     while (!requests.empty()) {
-        const size_t posted = try_write_batch(requests, flow);
+        const size_t posted = try_write_batch(requests);
         if (posted != 0) {
             requests = requests.subspan(posted);
             deadline = std::chrono::steady_clock::now() + kServiceTimeout;

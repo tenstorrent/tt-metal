@@ -60,6 +60,7 @@ ttnn::operations::moreh::moreh_mean_backward::MorehMeanBackwardOperation::tensor
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<DeviceComputeKernelConfig>& compute_kernel_config) {
     using OperationType = ttnn::operations::moreh::moreh_mean_backward::MorehMeanBackwardOperation;
+    operations::check_tensor_on_device(output_grad, "moreh_mean_backward", "output_grad");
     auto operation_attributes = OperationType::operation_attributes_t{
         dims,
         keepdim,

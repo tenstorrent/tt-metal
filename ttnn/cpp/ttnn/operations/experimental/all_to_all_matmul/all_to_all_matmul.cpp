@@ -302,131 +302,42 @@ AllToAllMatmulParams resolve_params(
 namespace a2a = ttnn::operations::experimental::all_to_all_matmul;
 using tt::tt_metal::GlobalSemaphore;
 
-// The counters carry their values across calls, so they live as long as the resources, in the buffer type the caller
-// picked: L1 by default; L1_SMALL only when the caller budgeted that region (a model sizes it at device open for its
-// own ops). The kernels only take the addresses, so either works.
-GlobalSemaphore make_semaphore(MeshDevice* mesh, const CoreRangeSet& cores, BufferType type) {
-    return ttnn::global_semaphore::create_global_semaphore(mesh, cores, 0, type);
-}
-
-uint32_t address_of(const GlobalSemaphore& sem) {
+// The ready_semaphore must be this mesh's, in L1 or L1_SMALL, on (at least) the cores that receive the readies (the
+// forward's port cores, the converse's fabric_tx cores): a neighbour increments it at the same address on this chip's
+// cores. Returns its address.
+uint32_t ready_semaphore_address(const GlobalSemaphore& sem, const MeshDevice* mesh, const CoreRangeSet& cores) {
+    const auto [sem_cores, type] = sem.attribute_values();
+    if (sem.device() != static_cast<const tt::tt_metal::IDevice*>(mesh) ||
+        (type != BufferType::L1 && type != BufferType::L1_SMALL) || !sem_cores.contains(cores)) {
+        throw std::invalid_argument(fmt::format(
+            "all_to_all_matmul: ready_semaphore must be a GlobalSemaphore of the input's mesh, in L1 or L1_SMALL, on "
+            "cores covering {} (got {} on {})",
+            cores.str(),
+            type,
+            sem_cores.str()));
+    }
     return static_cast<uint32_t>(ttnn::global_semaphore::get_global_semaphore_address(sem));
 }
 
-// Creating semaphores writes to the device and synchronizes the mesh, which a trace capture cannot record.
-void check_not_capturing(MeshDevice* mesh) {
-    for (uint8_t cq = 0; cq < mesh->num_hw_cqs(); ++cq) {
-        if (mesh->mesh_command_queue(cq).trace_id().has_value()) {
-            TT_THROW(
-                "all_to_all_matmul_resources: a trace is being captured on this mesh; making the resources writes to "
-                "the "
-                "device and synchronizes it, which a capture cannot record: make them before begin_trace_capture");
-        }
-    }
-}
-
-// The caller's resources match this call: its direction, enough semaphores of each kind, made on this mesh on the cores
-// the plan uses. `kind` names the semaphores on `cores` (the plan's), [first, first + count) of resources.semaphores.
-void check_semaphores_on(
-    const ttnn::experimental::AllToAllMatmulResources& resources,
-    MeshDevice* mesh,
-    size_t first,
-    size_t count,
-    const CoreRangeSet& cores,
-    std::string_view kind) {
-    for (size_t i = first; i < first + count; ++i) {
-        const GlobalSemaphore& sem = resources.semaphores[i];
-        if (sem.device() != static_cast<tt::tt_metal::IDevice*>(mesh)) {
-            throw std::invalid_argument("all_to_all_matmul: resources were made on another mesh device");
-        }
-        if (std::get<0>(sem.attribute_values()) != cores) {
-            throw std::invalid_argument(fmt::format(
-                "all_to_all_matmul: the resources' {} semaphores are on other cores than this call uses; make the "
-                "resources with this call's arguments",
-                kind));
-        }
-    }
-}
-
-void check_direction(const ttnn::experimental::AllToAllMatmulResources& resources, uint32_t in_dim, uint32_t out_dim) {
-    if (resources.in_dim != in_dim || resources.out_dim != out_dim) {
-        throw std::invalid_argument(fmt::format(
-            "all_to_all_matmul: resources were made for in_dim={}, out_dim={}; this call is in_dim={}, out_dim={}",
-            resources.in_dim,
-            resources.out_dim,
-            in_dim,
-            out_dim));
-    }
-}
-
-// Checks the caller's resources against the plan and launches with their addresses: [prefix] or [prefix, rope_seq].
+// Checks the caller's ready_semaphore against the plan's port cores and launches: [prefix] or [prefix, rope_seq].
 std::vector<Tensor> launch(
     const Tensor& input_tensor,
     const Tensor& weight,
     AllToAllMatmulParams params,
-    const ttnn::experimental::AllToAllMatmulResources& resources) {
+    const GlobalSemaphore& ready_semaphore,
+    const std::optional<CoreRangeSet>& core_grid) {
     MeshDevice* mesh = input_tensor.device();
+    params.core_grid = core_grid;
     const a2a::MeshTopology& mesh_topo = a2a::mesh_topology(
-        mesh, params.cluster_axis, params.num_links, params.topology == tt::tt_fabric::Topology::Ring);
-    const a2a::Plan& plan = a2a::solve_plan(mesh_topo, a2a::plan_inputs_of(params, mesh_topo, input_tensor, weight));
-    const a2a::ForwardSemaphoreCounts need = a2a::forward_semaphore_counts(plan);
-    check_direction(resources, 1, 2);
-    if (resources.num_arrival < need.arrival || resources.num_ready < need.ready || resources.num_rope < need.rope ||
-        resources.semaphores.size() !=
-            static_cast<size_t>(resources.num_arrival) + resources.num_ready + resources.num_rope) {
-        throw std::invalid_argument(fmt::format(
-            "all_to_all_matmul: resources hold {} arrival, {} ready and {} rope semaphores; this call needs {}, {} and "
-            "{}: make the resources with this call's arguments",
-            resources.num_arrival,
-            resources.num_ready,
-            resources.num_rope,
-            need.arrival,
-            need.ready,
-            need.rope));
-    }
-    const CoreRangeSet ports = a2a::port_cores(mesh_topo);
-    check_semaphores_on(resources, mesh, 0, need.arrival, mesh_topo.compute_cores, "arrival");
-    check_semaphores_on(resources, mesh, resources.num_arrival, need.ready, ports, "ready");
-    const size_t rope_index = static_cast<size_t>(resources.num_arrival) + resources.num_ready;
-    check_semaphores_on(resources, mesh, rope_index, need.rope, ports, "rope");
-
-    params.semaphore_addresses.clear();
-    for (uint32_t i = 0; i < need.arrival; ++i) {
-        params.semaphore_addresses.push_back(address_of(resources.semaphores[i]));
-    }
-    for (uint32_t i = 0; i < need.ready; ++i) {
-        params.semaphore_addresses.push_back(address_of(resources.semaphores[resources.num_arrival + i]));
-    }
-    for (uint32_t i = 0; i < need.rope; ++i) {
-        params.semaphore_addresses.push_back(address_of(resources.semaphores[rope_index + i]));
-    }
+        mesh,
+        params.cluster_axis,
+        params.num_links,
+        params.topology == tt::tt_fabric::Topology::Ring,
+        params.core_grid);
+    // Throws on a plan that cannot be built, before the semaphore check.
+    a2a::solve_plan(mesh_topo, a2a::plan_inputs_of(params, mesh_topo, input_tensor, weight));
+    params.ready_semaphore_address = ready_semaphore_address(ready_semaphore, mesh, a2a::port_cores(mesh_topo));
     return ttnn::prim::all_to_all_matmul(input_tensor, weight, params);
-}
-
-// The forward direction's resources: the semaphores the plan needs, zeroed on every chip.
-ttnn::experimental::AllToAllMatmulResources make_forward_resources(
-    const Tensor& input_tensor, const Tensor& weight, const AllToAllMatmulParams& params, BufferType sem_type) {
-    MeshDevice* mesh = input_tensor.device();
-    check_not_capturing(mesh);
-    const a2a::MeshTopology& mesh_topo = a2a::mesh_topology(
-        mesh, params.cluster_axis, params.num_links, params.topology == tt::tt_fabric::Topology::Ring);
-    const a2a::Plan& plan = a2a::solve_plan(mesh_topo, a2a::plan_inputs_of(params, mesh_topo, input_tensor, weight));
-    // Exactly what this call's plan needs (its row_blocks included): a call whose plan needs more of any counter
-    // refuses the resources.
-    const a2a::ForwardSemaphoreCounts need = a2a::forward_semaphore_counts(plan);
-    const CoreRangeSet ports = a2a::port_cores(mesh_topo);
-    ttnn::experimental::AllToAllMatmulResources resources{
-        .in_dim = 1, .out_dim = 2, .num_arrival = need.arrival, .num_ready = need.ready, .num_rope = need.rope};
-    resources.semaphores.reserve(static_cast<size_t>(need.arrival) + need.ready + need.rope);
-    for (uint32_t i = 0; i < need.arrival; ++i) {
-        resources.semaphores.push_back(make_semaphore(mesh, mesh_topo.compute_cores, sem_type));
-    }
-    for (uint32_t i = 0; i < need.ready + need.rope; ++i) {
-        resources.semaphores.push_back(make_semaphore(mesh, ports, sem_type));
-    }
-    // every chip's counters are zero before any chip's first increment can arrive
-    tt::tt_metal::distributed::Synchronize(*mesh, std::nullopt);
-    return resources;
 }
 
 // The converse direction's L1 per program core: its circular buffers, its share of an L1-interleaved output and of an
@@ -536,29 +447,18 @@ Tensor all_to_all_matmul_converse(
     const Tensor& input_tensor,
     const Tensor& weight,
     int32_t cluster_axis,
-    const ttnn::experimental::AllToAllMatmulResources& resources,
+    const GlobalSemaphore& ready_semaphore,
     tt::tt_fabric::Topology topology,
     int32_t num_links,
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<tt::tt_metal::ComputeConfigDescriptor>& compute_kernel_config,
-    int32_t row_blocks) {
+    int32_t row_blocks,
+    bool concat_heads) {
     auto [params, plan] = resolve_converse(
         input_tensor, weight, cluster_axis, topology, num_links, memory_config, compute_kernel_config, row_blocks);
-    MeshDevice* mesh = input_tensor.device();
-    const uint32_t heads_per_core = plan.core_plan.heads_per_core;
-    check_direction(resources, 2, 1);
-    if (resources.num_counters < heads_per_core || resources.semaphores.size() != 2u + resources.num_counters) {
-        throw std::invalid_argument(fmt::format(
-            "all_to_all_matmul (in_dim=2, out_dim=1): resources hold {} block counters; this call needs {}: make the "
-            "resources with this call's arguments",
-            resources.num_counters,
-            heads_per_core));
-    }
-    check_semaphores_on(resources, mesh, 0, 2u + heads_per_core, a2a::converse_semaphore_cores(mesh), "handshake");
-    params.semaphore_addresses.clear();
-    for (uint32_t i = 0; i < 2u + heads_per_core; ++i) {
-        params.semaphore_addresses.push_back(address_of(resources.semaphores[i]));
-    }
+    params.concat_heads = concat_heads;
+    params.ready_semaphore_address =
+        ready_semaphore_address(ready_semaphore, input_tensor.device(), plan.core_plan.tx_set);
     return ttnn::prim::all_to_all_matmul(input_tensor, weight, params).at(0);
 }
 
@@ -568,25 +468,34 @@ Tensor all_to_all_matmul(
     const Tensor& input_tensor,
     const Tensor& weight,
     int32_t cluster_axis,
-    const AllToAllMatmulResources& resources,
+    const GlobalSemaphore& ready_semaphore,
     tt::tt_fabric::Topology topology,
     int32_t num_links,
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<tt::tt_metal::ComputeConfigDescriptor>& compute_kernel_config,
     int32_t in_dim,
     int32_t out_dim,
-    int32_t row_blocks) {
+    int32_t row_blocks,
+    bool concat_heads,
+    const std::optional<tt::tt_metal::CoreRangeSet>& core_grid) {
     if (in_dim == 2 && out_dim == 1) {
+        if (core_grid.has_value()) {
+            throw std::invalid_argument("all_to_all_matmul: core_grid needs in_dim=1, out_dim=2");
+        }
         return all_to_all_matmul_converse(
             input_tensor,
             weight,
             cluster_axis,
-            resources,
+            ready_semaphore,
             topology,
             num_links,
             memory_config,
             compute_kernel_config,
-            row_blocks);
+            row_blocks,
+            concat_heads);
+    }
+    if (concat_heads) {
+        throw std::invalid_argument("all_to_all_matmul: concat_heads needs the converse (in_dim=2, out_dim=1)");
     }
     if (row_blocks != 1) {
         throw std::invalid_argument(fmt::format(
@@ -603,7 +512,7 @@ Tensor all_to_all_matmul(
     }
     const AllToAllMatmulParams params =
         resolve_params(input_tensor, weight, cluster_axis, topology, num_links, memory_config, compute_kernel_config);
-    return launch(input_tensor, weight, params, resources).at(0);
+    return launch(input_tensor, weight, params, ready_semaphore, core_grid).at(0);
 }
 
 std::tuple<Tensor, Tensor> all_to_all_matmul_qstem(
@@ -611,13 +520,14 @@ std::tuple<Tensor, Tensor> all_to_all_matmul_qstem(
     const Tensor& weight,
     int32_t cluster_axis,
     int32_t qk_rope_head_dim,
-    const AllToAllMatmulResources& resources,
+    const GlobalSemaphore& ready_semaphore,
     tt::tt_fabric::Topology topology,
     int32_t num_links,
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<tt::tt_metal::ComputeConfigDescriptor>& compute_kernel_config,
     const std::optional<MemoryConfig>& rope_memory_config,
-    int32_t row_blocks) {
+    int32_t row_blocks,
+    const std::optional<tt::tt_metal::CoreRangeSet>& core_grid) {
     if (qk_rope_head_dim <= 0) {
         throw std::invalid_argument(
             fmt::format("all_to_all_matmul: qk_rope_head_dim must be positive, got {}", qk_rope_head_dim));
@@ -633,72 +543,8 @@ std::tuple<Tensor, Tensor> all_to_all_matmul_qstem(
         qk_rope_head_dim,
         rope_memory_config,
         row_blocks);
-    std::vector<Tensor> outs = launch(input_tensor, weight, params, resources);
+    std::vector<Tensor> outs = launch(input_tensor, weight, params, ready_semaphore, core_grid);
     return {outs.at(0), outs.at(1)};
-}
-
-AllToAllMatmulResources all_to_all_matmul_resources(
-    const Tensor& input_tensor,
-    const Tensor& weight,
-    int32_t cluster_axis,
-    tt::tt_fabric::Topology topology,
-    int32_t num_links,
-    const std::optional<MemoryConfig>& memory_config,
-    const std::optional<tt::tt_metal::ComputeConfigDescriptor>& compute_kernel_config,
-    const std::optional<int32_t>& qk_rope_head_dim,
-    int32_t in_dim,
-    int32_t out_dim,
-    int32_t row_blocks,
-    BufferType semaphore_buffer_type) {
-    if (semaphore_buffer_type != BufferType::L1 && semaphore_buffer_type != BufferType::L1_SMALL) {
-        throw std::invalid_argument(fmt::format(
-            "all_to_all_matmul_resources: semaphore_buffer_type={} not supported; supported: [L1, L1_SMALL]",
-            semaphore_buffer_type));
-    }
-    if (row_blocks != 1 && !qk_rope_head_dim.has_value() && !(in_dim == 2 && out_dim == 1)) {
-        throw std::invalid_argument(fmt::format(
-            "all_to_all_matmul: row_blocks={} needs q-stem mode (qk_rope_head_dim) or the converse (in_dim=2, "
-            "out_dim=1)",
-            row_blocks));
-    }
-    if (in_dim == 2 && out_dim == 1) {
-        if (qk_rope_head_dim.has_value()) {
-            throw std::invalid_argument("all_to_all_matmul: qk_rope_head_dim (q-stem mode) needs in_dim=1, out_dim=2");
-        }
-        const auto [params, plan] = resolve_converse(
-            input_tensor, weight, cluster_axis, topology, num_links, memory_config, compute_kernel_config, row_blocks);
-        MeshDevice* mesh = input_tensor.device();
-        check_not_capturing(mesh);
-        const uint32_t counters = plan.core_plan.heads_per_core;
-        const CoreRangeSet cores = a2a::converse_semaphore_cores(mesh);
-        AllToAllMatmulResources resources{.in_dim = 2, .out_dim = 1, .num_counters = counters};
-        resources.semaphores.reserve(2u + counters);
-        for (uint32_t i = 0; i < 2u + counters; ++i) {  // ready, done, then the block counters
-            resources.semaphores.push_back(make_semaphore(mesh, cores, semaphore_buffer_type));
-        }
-        tt::tt_metal::distributed::Synchronize(*mesh, std::nullopt);
-        return resources;
-    }
-    if (in_dim != 1 || out_dim != 2) {
-        throw std::invalid_argument(fmt::format(
-            "all_to_all_matmul: (in_dim, out_dim) must be (1, 2) or (2, 1), got ({}, {})", in_dim, out_dim));
-    }
-    const int32_t rope = qk_rope_head_dim.value_or(0);
-    if (qk_rope_head_dim.has_value() && rope <= 0) {
-        throw std::invalid_argument(fmt::format("all_to_all_matmul: qk_rope_head_dim must be positive, got {}", rope));
-    }
-    const AllToAllMatmulParams params = resolve_params(
-        input_tensor,
-        weight,
-        cluster_axis,
-        topology,
-        num_links,
-        memory_config,
-        compute_kernel_config,
-        rope,
-        std::nullopt,
-        row_blocks);
-    return make_forward_resources(input_tensor, weight, params, semaphore_buffer_type);
 }
 
 }  // namespace ttnn::experimental
