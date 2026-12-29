@@ -50,8 +50,8 @@ std::vector<MatmulCase> matmul_cases() {
     for (bool full : {false, true}) {
         for (bool fp32 : {false, true}) {
             for (std::uint32_t s = 1; s <= 13; ++s) {
-                if (s == 9) {
-                    continue;  // S9 = S1 built with LLK asserts, not a separate case
+                if (s == 1 || s == 5 || s == 9) {
+                    continue;  // S1: the first run of S8. S5: S3's path. S9: S1 built with LLK asserts.
                 }
                 cases.push_back({s, full, fp32});
                 if (fp32 && (s == 6 || s == 11)) {
@@ -130,10 +130,6 @@ void run_matmul_case(distributed::MeshDevice& device, const MatmulCase& c) {
             ct = cap < 8 ? cap : 8;
             n = 5 * ct;
             break;  // 1 x ct blocks
-        case 5:
-            tps = 2;
-            n = 32;
-            break;  // DFB depth 4 < N
         case 6:
             tps = 2;
             n = 22;
@@ -167,7 +163,7 @@ void run_matmul_case(distributed::MeshDevice& device, const MatmulCase& c) {
             transpose = 1;
             n = 2 * cap;
             break;       // block + in1 transpose
-        default: break;  // S1, S8 (S1 twice)
+        default: break;  // S1 (the format cases), S8 (S1 twice)
     }
     // Operand tiles each reader streams, and the reference.
     std::uint32_t a_tiles = n * kt, b_tiles = n * kt;

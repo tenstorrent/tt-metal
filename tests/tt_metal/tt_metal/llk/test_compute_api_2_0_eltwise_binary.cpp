@@ -9,7 +9,7 @@
 // Tf32 Src precision (atol 2.5e-3; a bf16 Src misses it). _tile: S2 through the tile forms (add / sub / mul_tiles and
 // pack_tile per tile).
 // Test names: <S>_<op>_<sync>_<dest>[_<format>][_f32out][_tile].
-// Quasar2_0 runs every case. Blackhole2_0 runs the SyncHalf cases and S2 at SyncFull (all three ops on S1 and S2, add
+// Quasar2_0 runs every case. Blackhole2_0 runs the SyncHalf cases and S2 at SyncFull (all three ops on S2 and S8, add
 // on the rest), minus what Blackhole does not take: a second output (S7: a third data movement kernel on the core) and
 // MX operands (bh_fpu_operand). Blackhole only: add_reuse_dest (S1 with Dest = copy of A, then
 // add_reuse_dest_tiles<DEST_TO_SRCA>(B)), and four Float32 cases at a 32-bit Dest, where the buffer is Float32 on its
@@ -49,7 +49,8 @@ std::vector<BinaryCase> binary_cases() {
     std::vector<BinaryCase> cases;
     for (bool full : {false, true}) {
         for (bool fp32 : {false, true}) {
-            for (std::uint32_t s = 1; s <= 8; ++s) {
+            // No S1 on its own (S8 is S1 run twice), no S4 and S5 (they took the path of S3).
+            for (std::uint32_t s : {2u, 3u, 6u, 7u, 8u}) {
                 for (std::uint32_t op = 0; op < 3; ++op) {
                     if (s == 6 && op != 0) {
                         continue;  // S6 = SrcA datacopy <-> add
@@ -78,7 +79,7 @@ std::vector<BinaryCase> binary_cases() {
 std::vector<BinaryCase> bh_binary_cases() {
     std::vector<BinaryCase> cases;
     for (const BinaryCase& c : binary_cases()) {
-        if (c.s != 7 && bh_fpu_operand(c.fmt) && (!c.full_sync || c.s == 2) && (c.op == 0 || c.s <= 2)) {
+        if (c.s != 7 && bh_fpu_operand(c.fmt) && (!c.full_sync || c.s == 2) && (c.op == 0 || c.s <= 2 || c.s == 8)) {
             cases.push_back(c);
         }
     }
@@ -111,14 +112,6 @@ void run_binary_case(distributed::MeshDevice& device, const BinaryCase& c) {
             tps = 3;
             n = 33;
             break;
-        case 4:
-            tps = cap < 5 ? 3 : 5;
-            n = 15;
-            break;  // no tails: the block divides the dim (15 = 3 x 5)
-        case 5:
-            tps = 2;
-            n = 32;
-            break;  // DFB depth 4 < N
         case 6:
             tps = 2;
             n = 22;
@@ -129,7 +122,7 @@ void run_binary_case(distributed::MeshDevice& device, const BinaryCase& c) {
             n = 32;
             mode = 7;
             break;       // A op B -> out0, B op A -> out1
-        default: break;  // S1, S8 (S1 twice)
+        default: break;  // S1 (the format and Blackhole cases), S8 (S1 twice)
     }
     if (c.reconfig) {
         mode = 8;
