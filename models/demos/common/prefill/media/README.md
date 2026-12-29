@@ -221,7 +221,9 @@ D2H and indices records keep their sizes.
 
    Copy `TtKimiK3Runtime._enable_traced_media`, `prefill_forward`, `prefill_chunk` and `_stage_traced_media`
    (`models/demos/deepseek_v3_d_p/tt/kimi_k3/runtime.py`), `KimiMediaSplice.stage`, and `supports_traced_media` on
-   `KimiK31Adapter` (`models/demos/deepseek_v3_d_p/tt/runners/adapters/kimi_k3_1.py`).
+   `KimiK31Adapter` (`models/demos/deepseek_v3_d_p/tt/runners/adapters/kimi_k3_1.py`). GLM-5.4 traces one chunk
+   per forward: `TtGlm54Runtime.compile` and `prefill_chunk`, and `TtGlm54Transformer.stage_media`
+   (`models/demos/deepseek_v3_d_p/tt/glm54/`).
 7. **Configs.** Set `PREFILL_MEDIA_MAX_REFS` (below) in the model's media manifest, and the `PREFILL_MEDIA_STORE_*`
    variables (`models/common/multimedia_store/config.py`) on the first rank's host. `PREFILL_MEDIA_STORE_BYTES` is
    the size of this host's store segment (default 1 GiB; 0 for pull mode, where the host holds nothing and reads

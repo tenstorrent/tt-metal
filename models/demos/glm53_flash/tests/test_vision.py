@@ -1,8 +1,9 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 """Vision tower (TtVisionTower) vs HF Glm5NextVisionModel with the real ``model.visual.*`` weights (tests 1 and 2) or
-synthetic ones (test 3). Tests 1 and 2 run on GLM-5.3-Flash's checkpoint and, with $GLM54_HF_MODEL, on GLM-5.4's:
-Flash's tower projecting to 6144 without the SwiGLU clamp.
+synthetic ones (test 3). Tests 1 and 2 run on GLM-5.3-Flash's checkpoint (id ``flash_ckpt``) and, with $GLM54_HF_MODEL,
+on GLM-5.4's (id ``glm54``): Flash's tower projecting to 6144 without the SwiGLU clamp. ``-k "not flash_ckpt"`` leaves
+out Flash's checkpoint, as CI does.
 
     TT_VISIBLE_DEVICES=4 pytest models/demos/glm53_flash/tests/test_vision.py -s
 
@@ -119,7 +120,7 @@ def hf_vision_config(snapshot: Path):
     return Glm5NextVisionConfig(**v, swiglu_limit=limit if limit is not None and limit > 0 else float("inf"))
 
 
-@pytest.fixture(scope="module", params=["flash", "glm54"])
+@pytest.fixture(scope="module", params=[pytest.param("flash", id="flash_ckpt"), "glm54"])
 def ref(request):
     from transformers.models.glm5_next.image_processing_glm5_next import Glm5NextImageProcessor
 

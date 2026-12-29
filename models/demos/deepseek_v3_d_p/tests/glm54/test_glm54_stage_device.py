@@ -73,18 +73,13 @@ CHUNK = PREFILL_CHUNK_TOKENS_PER_CHIP * SP
 CHUNKS = [(0, CHUNK), (CHUNK, CHUNK + 3008)]  # (start, end): full, then partial reading the first from cache
 SEQ = 8 * CHUNK  # cache length: a multiple of the chunk and of 8192 (KV slots start on DRAM bank 0)
 FORMAT = MlaKvCacheFormat.SCALED_FP8
-# The runner's L1_SMALL plus 64 B: this test keeps five runtimes (U, G0..G3) on one mesh, each with its own copy of a
-# gate's 16 B/bank collective semaphores, where production holds one runtime a mesh. At GLM54Adapter.l1_small_size the
-# third runtime ran out compiling gate 1's norm all_gather; measured at 16384 B the test peaks at 5824 B a bank
-# (2026-12-09).
-STAGE_TEST_L1_SMALL_SIZE = GLM54Adapter.l1_small_size + 64
 TOKEN_SEED = 11
 STAGES = {"G0": (0, 1), "G1": (1, 2), "G2": (3, 2), "G3": (5, 1)}  # pass positions
 ACKS = {"U": [0, 1, 2, 3, 4, 5], "G0": [0], "G1": [1, 2], "G2": [3, 4], "G3": [5]}
 
 
 def _stage(msg: str, t0: float, mesh=None) -> None:
-    """A timestamped stage line; with ``mesh``, its L1_SMALL use (the evidence for STAGE_TEST_L1_SMALL_SIZE)."""
+    """Log elapsed time and, when a mesh is supplied, L1_SMALL usage per bank."""
     if mesh is not None:
         view = ttnn.get_memory_view(mesh, ttnn.BufferType.L1_SMALL)
         msg += f" - L1_SMALL {view.total_bytes_allocated_per_bank} of {view.total_bytes_per_bank} B a bank"
@@ -314,7 +309,7 @@ _stage_mesh = pytest.mark.parametrize(
         pytest.param(
             (8, 4),
             torus_xy_device_params(
-                fabric_payload_size=model_fabric_payload("glm_5_4"), l1_small_size=STAGE_TEST_L1_SMALL_SIZE
+                fabric_payload_size=model_fabric_payload("glm_5_4"), l1_small_size=GLM54Adapter.l1_small_size
             ),
             2,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
@@ -577,9 +572,7 @@ def test_glm54_stages_on_device(mesh_device, device_params, num_links):
     for name, step in (("G0", g0_step), ("G1", g1_step), ("G2", g2_step), ("G3", g3_step)):
         run_traced(name, step)
     for c in range(len(CHUNKS)):
-        # Traced vs eager: equal on the chunk's valid rows (a partial chunk's tail is padding), finite. Measured
-        # bit-identical through the MoE at this stage layout (2026-11-30), so exact: a tolerance here would hide a
-        # traced/eager divergence that the repeat checks cannot see.
+        # Compare valid rows exactly. Repeated replays alone cannot detect a consistent difference from eager.
         n_valid = CHUNKS[c][1] - CHUNKS[c][0]
         for name in ("G0", "G1", "G2"):
             got, want = (_token_rows(mesh_device, d)[:n_valid] for d in (traced[f"{name}.{c}.0"], first[f"{name}.{c}"]))

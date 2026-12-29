@@ -11,10 +11,10 @@
   and shares one workspace for attention. Completion IDs follow pass order.
 * stage placement (``loop_passes``): a stage running only passes >= 2 (G2) builds its loop layers as shared layers
   and receives the loop handoff (pass 1's KVPE rows and top-k sets); a stage ending on an earlier pass (G1) sends it;
-* media (first rank, eager): image rows read from the media embedding store replace the token embeddings at the
-  chunk's media refs before the first layer, with the 1D (``by_position``) splice of ``common/prefill/media``, since it
-  embeds with DeepSeek's ``TtParallelEmbedding``. The rows are GLM-5.4's vision tower's
-  (``glm53_flash/multimodal/media.py``).
+* media (first rank): image rows read from the media embedding store replace the token embeddings at the chunk's media
+  refs before the first layer, with the 1D (``by_position``) splice of ``common/prefill/media``, since it embeds with
+  DeepSeek's ``TtParallelEmbedding``. Traced, the runtime stages the rows before each replay (``stage_media``). The rows
+  are GLM-5.4's vision tower's (``glm53_flash/multimodal/media.py``).
 """
 
 from __future__ import annotations
@@ -134,7 +134,9 @@ class TtGlm54Transformer(TtPrefillTransformer):
         self.chunk_failure_sink = None
         self.media_failures = Counter()
         self._media_buffers: Optional[MediaSpliceBuffers] = None
-        self._media_rows = 0  # rows per chip the splice's buffers were built for
+        self._media_rows = 0  # rows per chip of the forward the splice plans for
+        # Traced (enable_traced_media): every traced forward splices what stage_media last wrote.
+        self.traces_media = False
 
     def _mtp_ack_base(self) -> int:
         # MTP follows all logical passes even though its local cache follows the physical layers.
@@ -210,10 +212,7 @@ class TtGlm54Transformer(TtPrefillTransformer):
             )
             for k in passes
         }
-        logger.info(
-            f"GLM-5.4 loop: layers {loop_first}..{loop_last} x{count}, this instance runs passes {passes}, "
-            f"gate widths {[g.width for g in gates.values()]}"
-        )
+        logger.info(f"GLM-5.4 loop: layers {loop_first}..{loop_last} x{count}, this instance runs passes {passes}")
         return steps, gates
 
     @property
@@ -355,15 +354,20 @@ class TtGlm54Transformer(TtPrefillTransformer):
 
     def forward(self, token_ids, *args, **kwargs):
         """``TtPrefillTransformer.forward``. With ``media_refs_hook`` armed (first rank, eager), the chunk's token
-        embeddings at the refs' positions are replaced with image rows, then the layers run on that embedding. With
-        ``input_is_embedded`` (MTP's union trunk) it splices that embedding, which the splice never writes."""
+        embeddings at the refs' positions are replaced with image rows, then the layers run on that embedding. Traced
+        (``traces_media``), it splices the rows ``stage_media`` wrote. With ``input_is_embedded`` (MTP's union trunk) it
+        splices that embedding, which the splice never writes."""
         media_refs, self.media_refs_hook = self.media_refs_hook, None
         if media_refs:
             self._check_media()
             chunk = PrefillChunk(kwargs.get("cache_user_id", 0), kwargs["actual_start"], kwargs["actual_end"])
+        if media_refs or self.traces_media:
             if not kwargs.get("input_is_embedded"):
                 token_ids = ttnn.unsqueeze_to_4D(self.embed(token_ids))
-            token_ids = self._splice_media(token_ids, [chunk], media_refs)
+            if self.traces_media:
+                token_ids = splice_media(token_ids, self._media_buffers)
+            else:
+                token_ids = self._splice_media(token_ids, [chunk], media_refs)
             kwargs["input_is_embedded"] = True
         return super().forward(token_ids, *args, **kwargs)
 
@@ -376,13 +380,43 @@ class TtGlm54Transformer(TtPrefillTransformer):
 
     def _splice_media(self, hidden, chunks, media_refs, rows_of=None):
         """``hidden`` (the embedding, ``[1, 1, rows, emb/tp]``) with the image rows of ``media_refs`` at their
-        positions. ``rows_of(ref)`` gives a ref's rows; by default they are read from ``media_embedding_reader``, and a
-        chunk whose rows cannot be served keeps its token embeddings and fails alone (fetch_media, report_failed)."""
+        positions (``stage_media``)."""
         rows = hidden.shape[2]
         if self._media_buffers is not None and rows != self._media_rows:
             raise ValueError(f"the media splice buffers were built for {self._media_rows} rows per chip, not {rows}")
+        self._media_rows = rows
+        if self.stage_media(chunks, media_refs, rows_of):
+            hidden = splice_media(hidden, self._media_buffers)
+        return hidden
+
+    def enable_traced_media(self, s_total: int) -> None:
+        """Allocate the splice's buffers for a traced forward of ``s_total`` positions, before the runtime's warm passes
+        and capture: those compile and record the splice against these buffers."""
+        self._check_media()
+        self._media_buffers = self._new_media_buffers(s_total)
+        self._media_rows = s_total // tuple(self.mesh_device.shape)[self.sp_axis]
+        self.traces_media = True
+
+    def _new_media_buffers(self, s_total: int) -> MediaSpliceBuffers:
+        shape = tuple(self.mesh_device.shape)
+        return MediaSpliceBuffers(
+            self.mesh_device,
+            sp=shape[self.sp_axis],
+            hidden=self.embed.emb_dim,
+            s_total=s_total,
+            mesh_shape=shape,
+            sp_axis=self.sp_axis,
+            tp_axis=self.tp_axis,
+            by_position=True,
+        )
+
+    def stage_media(self, chunks, media_refs, rows_of=None) -> bool:
+        """Write the image rows of ``media_refs`` into the splice's buffers, or clear them when no ref has rows; returns
+        whether any ref has rows. ``rows_of(ref)`` gives a ref's rows; by default they are read from
+        ``media_embedding_reader``, and a chunk whose rows cannot be served keeps its token embeddings and fails alone
+        (fetch_media, report_failed)."""
         failed = {}
-        if rows_of is None:
+        if media_refs and rows_of is None:
             if self.media_embedding_reader is None:
                 raise ValueError("media refs need a media_embedding_reader")
             media_refs, rows_of, failed = fetch_media(
@@ -394,23 +428,15 @@ class TtGlm54Transformer(TtPrefillTransformer):
             )
         if media_refs:
             sp = tuple(self.mesh_device.shape)[self.sp_axis]
-            plan = plan_media_splice(list(media_refs), list(chunks), rows_of, sp, rows // len(chunks), by_position=True)
+            rows = self._media_rows // len(chunks)
+            plan = plan_media_splice(list(media_refs), list(chunks), rows_of, sp, rows, by_position=True)
             if self._media_buffers is None:
-                self._media_buffers = MediaSpliceBuffers(
-                    self.mesh_device,
-                    sp=sp,
-                    hidden=self.embed.emb_dim,
-                    s_total=plan.is_img.numel(),
-                    mesh_shape=tuple(self.mesh_device.shape),
-                    sp_axis=self.sp_axis,
-                    tp_axis=self.tp_axis,
-                    by_position=True,
-                )
-                self._media_rows = rows
+                self._media_buffers = self._new_media_buffers(plan.is_img.numel())
             self._media_buffers.refill(plan)
-            hidden = splice_media(hidden, self._media_buffers)
+        elif self._media_buffers is not None:
+            self._media_buffers.clear()
         report_failed(chunks, failed, self.chunk_failure_sink, self.media_failures)
-        return hidden
+        return bool(media_refs)
 
     def warm_media(self, refs, chunk_size: int) -> None:
         """Compile the splice for one chunk (its shapes are fixed by the chunk, not by ``refs``): embed zeros, splice
@@ -438,8 +464,9 @@ class TtGlm54Transformer(TtPrefillTransformer):
         ttnn.deallocate(ids)
 
     def release_media(self) -> None:
-        """Free the splice's device buffers. Idempotent."""
+        """Free the splice's device buffers, after the traces that read them. Idempotent."""
         buffers, self._media_buffers = self._media_buffers, None
+        self.traces_media = False
         if buffers is not None:
             buffers.release()
 

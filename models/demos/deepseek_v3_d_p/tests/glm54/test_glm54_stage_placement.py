@@ -243,8 +243,6 @@ def test_explicit_glm53_checkpoint_uses_synthetic_seed_gates(monkeypatch, tmp_pa
 
 
 class _Gate:
-    width = 1
-
     def __init__(self, mesh_device, weights, **_):
         self.weights = weights
 
@@ -293,7 +291,7 @@ def test_mtp_completion_follows_all_passes(schedule, traced, last_pos):
     model.is_first_rank, model.is_last_rank = False, True
     model.is_chunked, model.indexed_rope = True, object()
     model.padding_side, model.norm = "right", None
-    model.media_refs_hook = None
+    model.media_refs_hook, model.traces_media = None, False
     model._run_layers = lambda *args, **kwargs: (object(), None)
     acks = []
 
