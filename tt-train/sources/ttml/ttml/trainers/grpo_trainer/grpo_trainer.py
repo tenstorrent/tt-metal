@@ -1343,11 +1343,14 @@ def _validate_http_worker_info(
     model_source: str,
     timeout_s: float,
     max_completion_length: Optional[int] = None,
+    expected_model_name: Optional[str] = None,
 ) -> None:
     """Best-effort startup check against ``GET /get_server_info`` (with OpenAI ``GET /v1/models`` fallback)."""
     from .remote_rollout.http_client import http_json
+    from .remote_rollout.http_rollout_codec import service_root_url
 
-    base = url.rstrip("/")
+    base = service_root_url(url)
+    expected_model = expected_model_name or model_source
     req_timeout = min(float(timeout_s), 10.0)
     info: Optional[Dict[str, Any]] = None
     try:
@@ -1376,11 +1379,11 @@ def _validate_http_worker_info(
                 )
         worker_model = info.get("model_path") or info.get("model")
         if isinstance(worker_model, str):
-            _check_worker_model_match(url, worker_model, model_source)
+            _check_worker_model_match(url, worker_model, expected_model)
         return
 
     # OpenAI-compatible fallback: check GET /v1/models for model identity.
-    models_url = f"{base}/models" if base.endswith("/v1") else f"{base}/v1/models"
+    models_url = f"{base}/v1/models"
     try:
         models_resp = http_json(models_url, method="GET", timeout_s=req_timeout, strict_json=True)
     except RuntimeError as exc:
@@ -1391,11 +1394,11 @@ def _validate_http_worker_info(
     data = models_resp.get("data")
     if isinstance(data, list) and data:
         model_ids = [item.get("id") for item in data if isinstance(item, dict) and isinstance(item.get("id"), str)]
-        if model_ids and all(_normalize_model_ref(mid) != _normalize_model_ref(model_source) for mid in model_ids):
-            if not _is_local_checkpoint_dir(model_source):
+        if model_ids and all(_normalize_model_ref(mid) != _normalize_model_ref(expected_model) for mid in model_ids):
+            if expected_model_name is not None or not _is_local_checkpoint_dir(expected_model):
                 raise ValueError(
                     f"Rollout worker model mismatch at {url}: /v1/models reports {model_ids!r}, "
-                    f"trainer has {model_source!r}."
+                    f"trainer expects {expected_model!r}."
                 )
 
 
@@ -1614,9 +1617,11 @@ class GRPOTrainer:
                             if os.path.exists(tmp_path):
                                 os.unlink(tmp_path)
                             raise
+                    from .remote_rollout.http_rollout_codec import service_root_url
+
                     sender.wait_ready(timeout_s=hc.ready_timeout_s)
                     wait_for_worker_ready(hc.worker_url, timeout_s=hc.ready_timeout_s)
-                    if hc.control_url and hc.control_url.rstrip("/") != hc.worker_url.rstrip("/"):
+                    if hc.control_url and service_root_url(hc.control_url) != service_root_url(hc.worker_url):
                         wait_for_worker_ready(hc.control_url, timeout_s=hc.ready_timeout_s)
                     _validate_http_worker_info(
                         hc.control_url or hc.worker_url,
@@ -1624,6 +1629,7 @@ class GRPOTrainer:
                         model_source=self.model_source,
                         timeout_s=hc.ready_timeout_s,
                         max_completion_length=cfg.max_completion_length,
+                        expected_model_name=hc.model_name,
                     )
                     return HttpRolloutClient(
                         worker_url=hc.worker_url,
@@ -1635,7 +1641,7 @@ class GRPOTrainer:
                         top_k=cfg.top_k if cfg.top_k is not None else _DEFAULT_REMOTE_TOP_K,
                         top_p=cfg.top_p if cfg.top_p is not None else _DEFAULT_REMOTE_TOP_P,
                         protocol=hc.protocol,
-                        model_name=hc.model_name,
+                        model_name=hc.model_name or self.model_source,
                     )
                 except BaseException:
                     sender.close()

@@ -25,6 +25,22 @@ from .http_client import http_json
 
 VALID_PROTOCOLS = ("auto", "sglang", "openai")
 
+_GENERATION_ENDPOINT_SUFFIXES = (
+    "/v1/chat/completions",
+    "/v1/completions",
+    "/v1",
+    "/generate",
+)
+
+
+def service_root_url(url: str) -> str:
+    """Strip a known generation endpoint suffix to recover the service root URL."""
+    base = str(url).rstrip("/")
+    for suffix in _GENERATION_ENDPOINT_SUFFIXES:
+        if base.endswith(suffix):
+            return base[: -len(suffix)].rstrip("/")
+    return base
+
 
 def resolve_protocol(worker_url: str, protocol: str = "auto") -> str:
     """Resolve ``protocol`` to ``"sglang"`` or ``"openai"``."""
@@ -98,10 +114,15 @@ def build_generate_request(
 def _parse_int_not_bool(value: Any, *, field_name: str) -> int:
     if isinstance(value, bool) or value is None:
         raise RuntimeError(f"Expected integer for {field_name}, got {value!r}")
-    try:
-        return int(value)
-    except (TypeError, ValueError) as exc:
-        raise RuntimeError(f"Expected integer for {field_name}, got {value!r}") from exc
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        s = value.strip()
+        try:
+            return int(s)
+        except ValueError as exc:
+            raise RuntimeError(f"Expected integer for {field_name}, got {value!r}") from exc
+    raise RuntimeError(f"Expected integer for {field_name}, got {value!r}")
 
 
 def _parse_token_id_entry(tok: Any) -> int:
@@ -111,10 +132,19 @@ def _parse_token_id_entry(tok: Any) -> int:
         return tok
     if isinstance(tok, str):
         s = tok.strip()
-        if s.startswith("token_id:"):
-            return int(s.split(":", 1)[1])
-        return int(s)
-    raise RuntimeError(f"Cannot parse integer token id from completion response entry: {tok!r}")
+        try:
+            if s.startswith("token_id:"):
+                return int(s.split(":", 1)[1])
+            return int(s)
+        except ValueError as exc:
+            raise RuntimeError(
+                f"Cannot parse integer token id from completion response entry {tok!r}; "
+                "ensure return_tokens_as_token_ids=True is supported by the serving backend."
+            ) from exc
+    raise RuntimeError(
+        f"Cannot parse integer token id from completion response entry {tok!r}; "
+        "ensure return_tokens_as_token_ids=True is supported by the serving backend."
+    )
 
 
 def parse_generate_response(
@@ -182,23 +212,50 @@ def parse_generate_response(
     if not isinstance(lp_obj, dict):
         raise RuntimeError(f"/v1/completions response missing object 'choices[0].logprobs': {resp!r}")
 
-    raw_token_ids = choice.get("token_ids")
-    if raw_token_ids is None:
-        raw_token_ids = lp_obj.get("token_ids")
-    if raw_token_ids is None:
-        raw_tokens = lp_obj.get("tokens")
-        if not isinstance(raw_tokens, list):
+    token_id_sources: List[Tuple[str, List[int]]] = []
+    if choice.get("token_ids") is not None:
+        raw_choice_ids = choice["token_ids"]
+        if not isinstance(raw_choice_ids, list):
             raise RuntimeError(
-                "/v1/completions response missing token_ids and logprobs.tokens; "
-                "ensure return_tokens_as_token_ids=True is supported."
+                f"/v1/completions response 'choices[0].token_ids' must be a list, got {type(raw_choice_ids).__name__}"
             )
-        output_ids = [_parse_token_id_entry(t) for t in raw_tokens]
-    else:
-        if not isinstance(raw_token_ids, list):
+        token_id_sources.append(
+            ("choices[0].token_ids", [_parse_int_not_bool(t, field_name="token_ids[]") for t in raw_choice_ids])
+        )
+    if lp_obj.get("token_ids") is not None:
+        raw_lp_ids = lp_obj["token_ids"]
+        if not isinstance(raw_lp_ids, list):
             raise RuntimeError(
-                f"/v1/completions response 'token_ids' must be a list, got {type(raw_token_ids).__name__}"
+                f"/v1/completions response 'logprobs.token_ids' must be a list, got {type(raw_lp_ids).__name__}"
             )
-        output_ids = [_parse_int_not_bool(t, field_name="token_ids[]") for t in raw_token_ids]
+        token_id_sources.append(
+            ("logprobs.token_ids", [_parse_int_not_bool(t, field_name="logprobs.token_ids[]") for t in raw_lp_ids])
+        )
+
+    raw_tokens = lp_obj.get("tokens")
+    if isinstance(raw_tokens, list):
+        if not token_id_sources:
+            token_id_sources.append(("logprobs.tokens", [_parse_token_id_entry(t) for t in raw_tokens]))
+        elif raw_tokens and all(
+            (isinstance(t, int) and not isinstance(t, bool))
+            or (isinstance(t, str) and t.strip().startswith("token_id:"))
+            for t in raw_tokens
+        ):
+            token_id_sources.append(("logprobs.tokens", [_parse_token_id_entry(t) for t in raw_tokens]))
+
+    if not token_id_sources:
+        raise RuntimeError(
+            "/v1/completions response missing token_ids and logprobs.tokens; "
+            "ensure return_tokens_as_token_ids=True is supported."
+        )
+
+    first_name, output_ids = token_id_sources[0]
+    for other_name, other_ids in token_id_sources[1:]:
+        if other_ids != output_ids:
+            raise RuntimeError(
+                f"/v1/completions contradictory token IDs between {first_name} ({output_ids[:8]}) "
+                f"and {other_name} ({other_ids[:8]})"
+            )
 
     raw_token_lps = lp_obj.get("token_logprobs")
     if not isinstance(raw_token_lps, list):
