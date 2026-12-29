@@ -271,9 +271,10 @@ class ErgoMoE:
             init_zeros=False,
         )
         # The fused reduce-scatter needs a ring.
+        self.fused_reduce_scatter = ccl_manager.topology == ttnn.Topology.Ring
         self.reduce = (
             None
-            if ccl_manager.topology == ttnn.Topology.Ring
+            if self.fused_reduce_scatter
             else TtReduceModule(
                 mesh_device=mesh_device,
                 topk_dim=3,
@@ -354,7 +355,7 @@ class ErgoMoE:
 
     def _reduce_scatter(self, combined, weights, indices, seq_local):
         """Weighted top-k sum reduce-scattered over TP: one fused program on a ring, two ops on a line."""
-        if self.reduce is None:
+        if self.fused_reduce_scatter:
             return ttnn.experimental.deepseek_prefill.post_combine_reduce_scatter(
                 combined,
                 ttnn.unsqueeze(weights, dim=0),
