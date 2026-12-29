@@ -22,7 +22,6 @@ struct SparseKvDispatchParams {
     uint32_t stripe_chunk = 0;
     uint32_t max_rows = 0;
     uint32_t num_links = 2;
-    uint32_t l1_budget = 0;  // per-core CB bytes, resolved before lookup
     CoreRangeSet core_grid;
     tt::tt_fabric::FabricConfig fabric_config = tt::tt_fabric::FabricConfig::DISABLED;
 
