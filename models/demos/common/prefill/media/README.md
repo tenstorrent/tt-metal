@@ -1,9 +1,9 @@
 # Adding media input to a model
 
 This is what a model team builds in tt-metal to serve media input for a new model, and which existing code to
-copy. Two models support media: MiniMax-M3 (images) and Kimi K3 / K3.1 (images and video). The serving side
-(frontend, adapter, engine, encoder service) lives outside tt-metal; this page describes only what it expects from
-tt-metal.
+copy. Three models support media: MiniMax-M3 (images), Kimi K3 / K3.1 (images and video) and GLM-5.4 (images). The
+serving side (frontend, adapter, engine, encoder service) lives outside tt-metal; this page describes only what it
+expects from tt-metal.
 
 ## How a media item reaches the model
 
@@ -229,10 +229,10 @@ D2H and indices records keep their sizes.
    variables (`models/common/multimedia_store/config.py`) on the first rank's host. `PREFILL_MEDIA_STORE_BYTES` is
    the size of this host's store segment (default 1 GiB; 0 for pull mode, where the host holds nothing and reads
    every value from another host). It bounds how many values the host holds at once: a MiniMax-M3 value is at most
-   6.75 MiB, a Kimi value up to 230 MiB, so the default holds four of the largest Kimi images. Set the real size per
-   deployment. Values read from another host also need a read buffer on top of the segment: it grows to the distinct
-   values one forward reads remotely (whole values, not only the rows it splices), up to 230 MiB per Kimi image; with
-   the default `rdma` protocol it is pinned and counts against `ulimit -l`. Copy
+   6.75 MiB, a GLM-5.4 value up to 94 MiB, a Kimi value up to 230 MiB, so the default holds four of the largest Kimi
+   images. Set the real size per deployment. Values read from another host also need a read buffer on top of the
+   segment: it grows to the distinct values one forward reads remotely (whole values, not only the rows it splices),
+   up to 230 MiB per Kimi image; with the default `rdma` protocol it is pinned and counts against `ulimit -l`. Copy
    `models/demos/deepseek_v3_d_p/tt/runners/manifests/kimi_k3_1_media.json`.
 8. **Tests.** See [Testing](#testing).
 
@@ -283,6 +283,19 @@ prefill and in the engine; K = 0 turns media off.
 - `hidden` 7168; up to 16,830 tokens (230 MiB stored) per image.
 - K3 and K3.1 share the media module and the splice; only K3.1 splices under trace.
 
+### GLM-5.4
+
+- Images only.
+- GLM-5.3-Flash's vision tower with a 6144 output (`GLM54Media`, `models/demos/glm53_flash/multimodal/media.py`) on one
+  chip, no fabric, no trace. `load` compiles every padded call size.
+- Resize is `Glm5NextImageProcessor.resize`, padded to a multiple of 28.
+- Expansion: N x `<|image|>` (also the placeholder), between the template's `<|begin_of_image|>` and `<|end_of_image|>`.
+- The stored value's header holds the image's token grid ([Stored value](#stored-value)).
+- Prefill embedding is 1D (`by_position=True`).
+- `hidden` 6144; up to 8,000 tokens (94 MiB stored) per image.
+- Traced splice at one chunk per forward.
+- With MTP, the MTP layer keeps the token embeddings at image positions ([MTP](#media-refs-in-prefill)).
+
 ## Testing
 
 Each model has host tests that need no device and device tests for the encoder and the splice. A new model adds the
@@ -307,8 +320,10 @@ the test producer (`models/demos/common/prefill/runners/prefill_producer.py`) wi
 media items at `start:num_tokens` positions, keyed by `stub_media_key`). The end-to-end check is a media
 eval through a full deployment (Kimi K3.1 signs off on OCRBench and MMMU-Pro).
 
-Note: the media CI jobs are in two files. `tests/pipeline_reorg/models_unit_tests.yaml` has the media embedding
-store, Kimi-K3.1's one-card and Galaxy splice jobs, and MiniMax-M3's splice and vision jobs.
-`tests/pipeline_reorg/blaze_models_prefill_tests.yaml` has Kimi-K3.1's 4x4-stage media job (`test_media_splice_4x4.py`,
-the traced `-k 4x4` cases and `test_media_refs_h2d.py`) and MoonViT's device tests on the real checkpoint. Add the new
-model's tests to the same files.
+Note: the media CI jobs are in four files in `tests/pipeline_reorg/`. `models_unit_tests.yaml` has the media
+embedding store, Kimi-K3.1's one-card and Galaxy splice jobs, MiniMax-M3's splice and vision jobs, and GLM-5.4's media
+module job. `blaze_models_prefill_tests.yaml` has Kimi-K3.1's 4x4-stage media job (`test_media_splice_4x4.py`, the
+traced `-k 4x4` cases and `test_media_refs_h2d.py`), MoonViT's device tests on the real checkpoint, MiniMax-M3's SC1
+runner job with media refs, and GLM-5.4's Galaxy media cases and vision tower. `ops_unit_tests.yaml` has the splice
+plan host test (`test_media_embedding.py`) and GLM-5.4's M-RoPE and media host tests, and `blackhole_e2e_tests.yaml`
+GLM-5.4's LoudBox splice job (`test_glm54_media_splice.py`). Add the new model's tests to the same files.
