@@ -1,6 +1,10 @@
 # Relay SDPA Backward on Blackhole (`relay_sdpa_bw`)
 
-`ttml::metal::relay_sdpa_bw` implements fused, single-pass Scaled Dot-Product Attention (SDPA) backward on Tenstorrent Blackhole. This guide focuses on the causal schedule (the default). [Full attention](#full-attention) uses the same row packets with a simpler schedule.
+`ttml::metal::relay_sdpa_bw` implements fused Scaled Dot-Product Attention (SDPA) backward on Tenstorrent Blackhole. This guide focuses on the single-pass causal schedule (the default mask). [Full attention](#full-attention) uses the same row packets with a simpler schedule.
+
+For current block sizing, grid placement, multi-pass schedules and GQA gradient
+copies, see the [execution planner](RELAY_SDPA_BW_PLANNER.md). The rectangular
+layout and single-pass limits below describe the original implementation.
 
 It implements the lockless two-endpoint parity-snake row-packet relay algorithm from *"FlashAttention Backward Pass on a NoC-Connected Core Grid"* (B. Klockiewicz, 2026) and extends it to multi-head attention and Grouped-Query Attention (GQA) across multiple core groups on a 2D Tensix grid.
 
