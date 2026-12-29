@@ -31,9 +31,10 @@ namespace ttnn::prim::qsr {
 // Identity element for the given reduction math op: -inf for MAX, +inf for MIN, 0 otherwise.
 inline float get_reduce_pad_value(tt::tt_metal::ReduceOpMath reduce_math) {
     using tt::tt_metal::ReduceOpMath;
-    return reduce_math == ReduceOpMath::MAX   ? -std::numeric_limits<float>::infinity()
-           : reduce_math == ReduceOpMath::MIN ? std::numeric_limits<float>::infinity()
-                                              : 0.0f;
+    if (reduce_math == ReduceOpMath::MAX) {
+        return -std::numeric_limits<float>::infinity();
+    }
+    return reduce_math == ReduceOpMath::MIN ? std::numeric_limits<float>::infinity() : 0.0f;
 }
 
 tt::tt_metal::ReduceOpParallelizationStrategy get_parallelization_strategy(
