@@ -450,6 +450,7 @@ class KDARecurrence:
             "v": ttnn.Shape([batch, tokens, heads * value_dim * updates_per_token]),
             "gate": ttnn.Shape([batch, tokens, ttnn.TILE_SIZE if updates_per_token > 1 else key_width]),
         }
+        state_dim = value_dim
         if updates_per_token > 1:
             value_dim = key_dim
         self._geometry = _RecurrenceGeometry(
@@ -491,7 +492,7 @@ class KDARecurrence:
                 sequence_parallel_axis=sequence_parallel_axis,
                 batch_heads=batch * heads,
                 key_dim=key_dim,
-                value_dim=value_dim,
+                value_dim=state_dim,
                 num_links=links,
                 local_rows=local_rows,
                 max_cores=program_config.relay_max_cores,

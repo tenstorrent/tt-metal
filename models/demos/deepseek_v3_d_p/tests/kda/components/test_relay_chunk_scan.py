@@ -314,7 +314,12 @@ def _pack(mesh_device, a: torch.Tensor, b: torch.Tensor) -> ttnn.Tensor:
 
 
 def _relay(
-    mesh_device, math_fidelity=_MATH_FIDELITY, max_cores=_PROGRAM_CONFIG.relay_max_cores, *, heads_per_relay_core=2
+    mesh_device,
+    math_fidelity=_MATH_FIDELITY,
+    max_cores=_PROGRAM_CONFIG.relay_max_cores,
+    *,
+    heads_per_relay_core=2,
+    value_dim=_KEY,
 ) -> RelayChunkScan:
     axis = _sp_axis(mesh_device)
     return RelayChunkScan(
@@ -322,7 +327,7 @@ def _relay(
         sequence_parallel_axis=axis,
         batch_heads=_HEADS,
         key_dim=_KEY,
-        value_dim=_KEY,
+        value_dim=value_dim,
         num_links=_sp_links(mesh_device, axis),
         local_rows=_ROWS,
         max_cores=max_cores,
@@ -421,6 +426,10 @@ def test_relay_raw_output(mesh_device, layout, width, compact, heads_per_core, u
     sp_size, _ = _sp_tp(mesh_device)
     per_rank = _HEADS // sp_size
     stored = width if compact else _KEY
+    if compact:
+        relay = _relay(
+            mesh_device, max_cores=_LAYOUTS[layout][0] + extra, heads_per_relay_core=heads_per_core, value_dim=stored
+        )
     entries = torch.stack([transforms.initial[..., :stored] + j for j in (-1, 0, 1)])
     slab = ttnn.from_torch(
         entries,
