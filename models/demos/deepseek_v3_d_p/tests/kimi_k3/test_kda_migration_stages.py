@@ -260,20 +260,20 @@ def _gathered(stage):
     ]
 
 
-def _published_table(model, tmp_path, monkeypatch) -> str:
-    """The table `build_kv_chunk_table` publishes for a single-galaxy 24-layer rank, host-only (the real
+def _published_table(model, tmp_path, monkeypatch, num_layers=24) -> str:
+    """The table `build_kv_chunk_table` publishes for a single-galaxy rank of `num_layers`, host-only (the real
     populate walks over gathered stage layouts)."""
     from models.demos.deepseek_v3_d_p.tt.runners import kv_chunk_table
     from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import PREFILL_CHUNK_TOKENS
 
     monkeypatch.setattr(kv_chunk_table, "is_tp_deduped_kv_cache", lambda *_: False)
     monkeypatch.setattr(ttnn, "distributed_context_get_rank", lambda: 0)
-    runtime = _runtime(0, 24, model=model)
+    runtime = _runtime(0, num_layers, model=model)
     runtime.mesh_device = None
     runtime.config.__dict__.update(
         max_seq_len=PREFILL_CHUNK_TOKENS, mesh_shape=_MESH, sp_axis=0, tp_axis=1, chunk_size=PREFILL_CHUNK_TOKENS
     )
-    caches = _caches(0, 24, index=model == "kimi_k3_1")
+    caches = _caches(0, num_layers, index=model == "kimi_k3_1")
     layouts = [_gathered(stage) for stage in runtime.kv_migration_stages(caches)]
     # Then the physical row of each token cache (the chunk sizing reads only the last dim and the encoding).
     caches.kvpe.storage.__dict__.update(_KVPE_STORAGE[model])
@@ -283,12 +283,15 @@ def _published_table(model, tmp_path, monkeypatch) -> str:
     return runtime.build_kv_chunk_table(caches, str(tmp_path / f"{model}.pb"), stage_layouts=layouts)
 
 
+@pytest.mark.parametrize("num_layers", [24, 22], ids=["mla-last", "kda-last"])
 @pytest.mark.parametrize("model", ["kimi_k3", "kimi_k3_1"])
-def test_adapter_answers_match_the_published_table(model, tmp_path, monkeypatch):
-    """Every config of the published table holds exactly the kind, layer rows, row width and position window
-    the adapter reports for it."""
+def test_adapter_answers_match_the_published_table(model, num_layers, tmp_path, monkeypatch):
+    """Every config of the published table spans the model's layers and holds exactly the kind, layer rows, row
+    width and position window the adapter reports for it."""
     adapter = get_adapter(model)
-    table = ttnn.experimental.disaggregation.import_from_protobuf_file(_published_table(model, tmp_path, monkeypatch))
+    table = ttnn.experimental.disaggregation.import_from_protobuf_file(
+        _published_table(model, tmp_path, monkeypatch, num_layers)
+    )
 
     tensor_type = ttnn.experimental.disaggregation.KvChunkTensorType
     kinds = [adapter.cache_kind(i) for i in range(table.num_configs())]
@@ -296,8 +299,9 @@ def test_adapter_answers_match_the_published_table(model, tmp_path, monkeypatch)
     assert adapter.cache_kind(table.num_configs()) == "other"
     for config_id, kind in enumerate(kinds):
         cfg = table.config(config_id)
+        assert cfg.num_layers == num_layers, kind
         populated = {layer for layer in range(cfg.num_layers) if table.lookup(layer, 0, 0, config_id).size_bytes}
-        rows = adapter.cache_layer_rows(config_id, 24)
+        rows = adapter.cache_layer_rows(config_id, num_layers)
         assert all(layer == row for layer, row in rows.items()) and populated == set(rows), kind
         # Past this rank too: over the whole model, the identity on the layers of the config's kind.
         ids = KimiK3Config.mla_layer_ids() if kind in ("kvpe", "index") else KimiK3Config.kda_layer_ids()

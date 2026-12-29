@@ -158,14 +158,14 @@ CBInterface cb_interface[NUM_CIRCULAR_BUFFERS];
 std::uint8_t unpack_src_format[NUM_CIRCULAR_BUFFERS];
 std::uint8_t unpack_dst_format[NUM_CIRCULAR_BUFFERS];
 // Read by llk_operands.h accessors the top32 wrapper does not call; defined so the header compiles.
-std::uint8_t unpack_tile_num_faces[NUM_CIRCULAR_BUFFERS];
-std::uint8_t unpack_partial_face[NUM_CIRCULAR_BUFFERS];
-std::uint8_t unpack_tile_face_r_dim[NUM_CIRCULAR_BUFFERS];
-std::uint8_t unpack_narrow_tile[NUM_CIRCULAR_BUFFERS];
-std::uint8_t unpack_tile_r_dim[NUM_CIRCULAR_BUFFERS];
-std::uint8_t unpack_tile_c_dim[NUM_CIRCULAR_BUFFERS];
-std::uint8_t unpack_num_faces_r_dim[NUM_CIRCULAR_BUFFERS];
-std::uint8_t unpack_num_faces_c_dim[NUM_CIRCULAR_BUFFERS];
+constexpr std::uint8_t unpack_tile_num_faces[NUM_CIRCULAR_BUFFERS]  = {};
+constexpr std::uint8_t unpack_partial_face[NUM_CIRCULAR_BUFFERS]    = {};
+constexpr std::uint8_t unpack_tile_face_r_dim[NUM_CIRCULAR_BUFFERS] = {};
+constexpr std::uint8_t unpack_narrow_tile[NUM_CIRCULAR_BUFFERS]     = {};
+constexpr std::uint8_t unpack_tile_r_dim[NUM_CIRCULAR_BUFFERS]      = {};
+constexpr std::uint8_t unpack_tile_c_dim[NUM_CIRCULAR_BUFFERS]      = {};
+constexpr std::uint8_t unpack_num_faces_r_dim[NUM_CIRCULAR_BUFFERS] = {};
+constexpr std::uint8_t unpack_num_faces_c_dim[NUM_CIRCULAR_BUFFERS] = {};
 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-variable"
@@ -845,7 +845,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
         START_PERF_MEASURE("INIT")
         _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, PackMode::Default>(formats.pack_src, formats.pack_dst, FACE_R_DIM * FACE_C_DIM * TILE_NUM_FACES);
-        _llk_pack_init_wrapper_<PackMode::Default, false /* zero_output */>(formats.pack_dst, FACE_R_DIM, TILE_C_DIM, TILE_NUM_FACES);
+        _llk_pack_init_wrapper_<PackMode::Default, false /* zero_output */>(formats.pack_dst, ckernel::DEFAULT_TENSOR_SHAPE);
         _llk_pack_dest_init_wrapper_<DST_SYNC, is_fp32_dest_acc_en, PackMode::Default>();
         PROFILER_SYNC();
     }

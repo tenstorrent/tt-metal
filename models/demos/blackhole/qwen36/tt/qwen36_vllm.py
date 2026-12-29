@@ -19,6 +19,8 @@ import torch
 from loguru import logger
 from vllm.model_executor.models.interfaces import SupportsMultiModal
 from vllm.model_executor.models.qwen3_5 import (
+    Qwen3_5Config,
+    Qwen3_5MoeConfig,
     Qwen3_5ProcessingInfo,
     Qwen3VLDummyInputsBuilder,
     Qwen3VLMultiModalProcessor,
@@ -76,6 +78,9 @@ class TT_Qwen3_5ProcessingInfo(Qwen3_5ProcessingInfo):
         # At most one image and one video per request. A request with both splices each modality's vision rows at its
         # own placeholder tokens (Qwen36Model.vision_rows).
         return {"image": 1, "video": 1}
+
+    def get_hf_config(self) -> Qwen3_5Config | Qwen3_5MoeConfig:
+        return self.ctx.get_hf_config((Qwen3_5Config, Qwen3_5MoeConfig))
 
 
 class _Qwen36Generator(Generator, SupportsMultiModal):

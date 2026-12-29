@@ -180,26 +180,16 @@ def test_two_head_plans_one_adapter_vs_fresh(ops, latent):
         assert wb.w_up is wa.w_up, "the tail's W' (chunk-independent) was prepared again"
 
 
-def test_same_packing_reused(ops):
-    """Blocks whose plans differ only where the packing does not (row chunks, router iterations, accumulators) share
-    one prepared head."""
-    ffn = _ffn(False)
-    w1 = ffn._weights(_block(_lay(NCH=1, NIT=1), accumulators=16))
-    w2 = ffn._weights(_block(_lay(NCH=5, NIT=5), accumulators=12))
-    assert w2.head is w1.head and w2.gate_up is w1.gate_up
-    assert len(ops.heads) == 1 and len(ops.routed) == 1
-
-
-@pytest.mark.parametrize("latent", [False, True])
-def test_chunk_aligned_weight_reuse(ops, latent):
-    """A prefix plan retains the full pack's weight layout, including latent tile mixing."""
+@pytest.mark.parametrize("latent", [False, True], ids=["glm", "k3-latent"])
+def test_same_packing_reused(ops, latent):
+    """Full, prefix and single-chunk schedules with the same weight layout share one pack."""
     ffn = _ffn(latent)
-    full = ffn._weights(_block(_lay(NCH=2)))
-    prefix = ffn._weights(_block(_lay(NCH=1), chunk_aligned=True))
-    assert prefix.head is full.head and prefix.gate_up is full.gate_up
-    single = ffn._weights(_block(_lay(NCH=1)))
-    assert (single.head is full.head) == (not latent)
-    assert single.gate_up is full.gate_up
+    full = ffn._weights(_block(_lay(NCH=2, NIT=2), accumulators=16))
+    prefix = ffn._weights(_block(_lay(NCH=1, NIT=1), chunk_aligned=True))
+    single = ffn._weights(_block(_lay(NCH=1, NIT=1), accumulators=12))
+    assert prefix.head is single.head is full.head
+    assert prefix.gate_up is single.gate_up is full.gate_up
+    assert len(ops.heads) == 1 and len(ops.routed) == 1
 
 
 def test_routed_layout_change(ops):

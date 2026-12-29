@@ -13,6 +13,7 @@ any failed test, so a test that leaves the device in an unknown state is followe
 a fresh build. Host weights from ``cached_host`` hold no device state and stay for the whole session.
 """
 
+import gc
 import json
 import os
 
@@ -42,6 +43,14 @@ def _config_fingerprint(config) -> str:
     return json.dumps(data, sort_keys=True, default=str)
 
 
+def _memory_usage(mesh_device) -> dict:
+    """Allocated bytes a bank in each buffer type."""
+    import ttnn
+
+    types = (ttnn.BufferType.DRAM, ttnn.BufferType.L1, ttnn.BufferType.L1_SMALL, ttnn.BufferType.TRACE)
+    return {t.name: ttnn.get_memory_view(mesh_device, t).total_bytes_allocated_per_bank for t in types}
+
+
 class _Registry:
     def __init__(self):
         self.device = None
@@ -51,6 +60,7 @@ class _Registry:
         self.modules = {}
         self.host = {}
         self.dirty = False
+        self.open_usage = None  # _memory_usage right after the open
 
     def get_device(self, request, silicon_arch_name, device_params):
         from conftest import mesh_device as root_mesh_device
@@ -66,7 +76,20 @@ class _Registry:
         self.device = next(gen)
         self.device_gen = gen
         self.device_key = key
+        self.open_usage = _memory_usage(self.device)
         return self.device
+
+    def reset_device(self, mesh_device, release=None):
+        if self.dirty or self.device is not mesh_device:
+            return
+        if release is not None:
+            release(mesh_device)
+        gc.collect()
+        mesh_device.clear_program_cache()
+        usage = _memory_usage(mesh_device)
+        if usage != self.open_usage:
+            logger.warning(f"device memory left allocated, reopening the mesh: {self.open_usage} -> {usage}")
+            self.dirty = True
 
     def acquire_transformer(self, transformer_cls, mesh_device, variant, config, **ctor_kwargs):
         # Switched on the built model, so it is not part of the cache key.
@@ -143,6 +166,16 @@ _REGISTRY = _Registry()
 
 def get_device(request, silicon_arch_name, device_params):
     return _REGISTRY.get_device(request, silicon_arch_name, device_params)
+
+
+def reset_device(mesh_device, release=None):
+    """Return a reused mesh to its state after the open, for tests that keep nothing on it.
+
+    ``release(mesh_device)`` drops the caller's cached device objects, then the program cache is cleared. If any
+    device memory is still allocated, the mesh is dropped and the next test opens a fresh one.
+    """
+    if reuse_enabled():
+        _REGISTRY.reset_device(mesh_device, release)
 
 
 def acquire_transformer(transformer_cls, mesh_device, variant, config, **ctor_kwargs):

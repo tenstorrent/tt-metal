@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """KDA test helpers: convolution-tail layouts, qkv inputs and references, device setup, and repeated-run collection.
 
-Accuracy assertions live in ``models/demos/deepseek_v3_d_p/tests/measure/accuracy.py``."""
+Accuracy assertions live in ``tt_py_test_utils_common/measure/accuracy.py``."""
 
 from __future__ import annotations
 
