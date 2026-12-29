@@ -236,7 +236,7 @@ def test_plan_averages_counts_until_reset(monkeypatch):
     assert torch.equal(planned[3], chunks[0].float()), "reset must forget earlier counts"
 
 
-def test_grouped_forward_reads_its_own_ledger(monkeypatch):
+def test_each_group_size_reads_its_own_ledger(monkeypatch):
     read = []
     device = SimpleNamespace(
         get_device_tensors=lambda ledger: read.append(ledger) or [None] * MESH_SHAPE[1],
@@ -247,9 +247,9 @@ def test_grouped_forward_reads_its_own_ledger(monkeypatch):
     model = SimpleNamespace(
         mesh_device=SimpleNamespace(shape=MESH_SHAPE),
         route_ledger="one chunk",
-        group_route_ledger="grouped",
+        group_route_ledgers={2: "pair", 4: "quad"},
         label_table=home_table(1),
     )
-    OnlineExpertSwaps(model).after_chunk()
-    OnlineExpertSwaps(model).after_chunk(grouped=True)
-    assert read == ["one chunk", "grouped"]
+    for chunks in [1, 2, 4]:
+        OnlineExpertSwaps(model).after_chunk(chunks)
+    assert read == ["one chunk", "pair", "quad"]

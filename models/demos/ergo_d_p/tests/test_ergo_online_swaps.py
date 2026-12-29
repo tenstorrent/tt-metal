@@ -18,8 +18,8 @@ moves off bit for bit. Both passes must plan the same moves, every expert and re
 a forced replica must serve rows, and the traced pass must not build a program after capture.
 
 With ``moe_chunks`` 2 every pass runs nine chunks as grouped forwards of two (``ErgoModel.prefill_forward_group``)
-and a trailing one-chunk forward, traced through both captured traces, with one move boundary per forward
-(``OnlineExpertSwaps.after_chunk(grouped=True)``), so moves land before two grouped forwards and the one-chunk one.
+and a trailing one-chunk forward, traced through each size's captured trace, with one move boundary per forward
+(``OnlineExpertSwaps.after_chunk(chunks)``), so moves land before two grouped forwards and the one-chunk one.
 The grouped MoEs read the same label table and write the same slot tensors as the one-chunk MoEs
 (``ErgoMoE.with_rows`` shares them), so the same bit-for-bit argument holds per forward, counts included.
 """
@@ -40,7 +40,7 @@ from models.demos.ergo_d_p.tests.common import (
     TTFT_DOC,
     Prefill,
     capture_chunk_trace,
-    capture_group_trace,
+    capture_group_traces,
     pcc,
 )
 from models.demos.ergo_d_p.tt.checkpoint import ErgoCheckpoint
@@ -58,24 +58,24 @@ OFF_SLOT, EAGER_SLOT, TRACED_SLOT = 0, 1, 2
 
 def run_chunks(model, prefill, ids, slot, swaps=None, traced_outputs=None):
     """Prefill all of ``ids`` into KV ``slot`` in forwards of ``model.moe_chunks`` chunks, with ``swaps`` around every
-    forward; eager unless the one-chunk and grouped traces' ``traced_outputs`` are given. Returns the output rows,
-    each forward's routed rows per expert and per label."""
+    forward; eager unless each trace's ``traced_outputs`` by group size are given. Returns the output rows, each
+    forward's routed rows per expert and per label."""
     outputs, counts, ledgers = [], [], []
     for group in group_chunks(prefill.chunks(ids.numel()), model.moe_chunks, prefill.chunk_size):
-        grouped = len(group) > 1
+        size = len(group)
         if swaps is not None:
             swaps.before_chunk()
         labels = model.label_table.clone()
-        if grouped:
+        if size > 1:
             model.write_group_padding(prefill.write_group(ids, group, slot=slot))
             if traced_outputs is None:
-                xs = [model.embed(tokens) for tokens in prefill.group_tokens]
+                xs = [model.embed(tokens) for tokens in prefill.group_tokens[:size]]
                 outs = model.prefill_forward_group(
-                    xs, prefill.rope, prefill.kv, prefill.group_metadata, prefill.group_slot_starts
+                    xs, prefill.rope, prefill.kv, prefill.group_metadata[:size], prefill.group_slot_starts[:size]
                 )
             else:
-                model.group_trace_controller.replay()
-                outs = traced_outputs[1]
+                model.group_trace_controllers[size].replay()
+                outs = traced_outputs[size]
         else:
             ((start, end),) = group
             prefill.write_metadata(start, end, slot=slot)
@@ -85,11 +85,11 @@ def run_chunks(model, prefill, ids, slot, swaps=None, traced_outputs=None):
                 outs = [model.prefill_forward(x, prefill.rope, prefill.kv, prefill.metadata, prefill.slot_start)]
             else:
                 model.trace_controller.replay()
-                outs = [traced_outputs[0]]
+                outs = traced_outputs[1]
         if swaps is not None:
-            swaps.after_chunk(grouped=grouped)
+            swaps.after_chunk(size)
         outputs += [prefill.gather_rows(out, tp_sharded=True) for out in outs]
-        ledger = model.group_route_ledger if grouped else model.route_ledger
+        ledger = model.route_ledger if size == 1 else model.group_route_ledgers[size]
         columns = [ttnn.to_torch(shard) for shard in ttnn.get_device_tensors(ledger)[: MESH_SHAPE[1]]]
         counts.append(expert_counts(columns, labels))
         ledgers.append(torch.stack(columns).long().sum(0).reshape(len(labels), -1))
@@ -151,7 +151,7 @@ def test_online_swaps_match_swaps_off(mesh_device, device_params, expert_replica
     model.place_experts(home)
 
     traced_swaps = OnlineExpertSwaps(model)
-    trace_outputs = (capture_chunk_trace(model, prefill), capture_group_trace(model, prefill) if moe_chunks > 1 else [])
+    trace_outputs = {1: [capture_chunk_trace(model, prefill)], **capture_group_traces(model, prefill)}
     programs = mesh_device.num_program_cache_entries()
     try:
         if expert_replicas:
@@ -159,8 +159,8 @@ def test_online_swaps_match_swaps_off(mesh_device, device_params, expert_replica
         traced = run_chunks(model, prefill, ids, TRACED_SLOT, traced_swaps, traced_outputs=trace_outputs)
     finally:
         model.trace_controller.release()
-        if moe_chunks > 1:
-            model.group_trace_controller.release()
+        for controller in model.group_trace_controllers.values():
+            controller.release()
     new_programs = mesh_device.num_program_cache_entries() - programs
     traced_labels = model.label_table.clone()
 

@@ -8,8 +8,9 @@ Traces follow the ``ergo-reference-trace-v1`` format: ``index.json`` maps each s
 covers all 64 layers and the head; the 15,360-token long-document trace covers layers 0-3 in three
 production-size chunks.
 
-A ``Prefill`` built with ``moe_chunks`` > 1 also holds one token buffer and one chunk metadata per chunk of a grouped
-forward (``ErgoModel.prefill_forward_group``), which ``capture_group_trace`` captures as the model's second trace.
+A ``Prefill`` built with ``moe_chunks`` > 1 also holds one token buffer and one chunk metadata per chunk of the largest
+grouped forward (``ErgoModel.prefill_forward_group``); a smaller group uses the leading ones. ``capture_group_traces``
+captures one trace per group size, each reading its size's leading buffers.
 """
 
 import json
@@ -144,7 +145,7 @@ class Prefill:
     def write_group(self, ids: torch.Tensor | None, chunks: list[tuple[int, int]], slot: int = 0) -> list[PrefillChunk]:
         """Chunk k ``(start, end)`` of a grouped forward into group metadata k and, unless ``ids`` is None (a forward
         fed its residual stream), group token buffer k; returns the group for ``ErgoModel.write_group_padding``."""
-        assert len(chunks) == len(self.group_tokens), f"a group holds {len(self.group_tokens)} chunks, got {chunks}"
+        assert 1 < len(chunks) <= len(self.group_tokens), f"groups hold 2-{len(self.group_tokens)} chunks, got {chunks}"
         for k, (start, end) in enumerate(chunks):
             if ids is not None:
                 ttnn.copy_host_to_device_tensor(self._host_tokens(ids, start), self.group_tokens[k])
@@ -224,26 +225,28 @@ def capture_chunk_trace(model: ErgoModel, prefill: Prefill) -> ttnn.Tensor:
     return out
 
 
-def capture_group_trace(model: ErgoModel, prefill: Prefill) -> list[ttnn.Tensor]:
-    """Capture embed + grouped forward from ``prefill``'s group buffers into ``model.group_trace_controller``; returns
-    the outputs the replays write, one per chunk."""
+def capture_group_traces(model: ErgoModel, prefill: Prefill) -> dict[int, list[ttnn.Tensor]]:
+    """Capture embed + grouped forward of each group size, smallest first, from ``prefill``'s leading group buffers
+    into ``model.group_trace_controllers``; returns each size's outputs the replays write, one per chunk."""
     mesh_device = prefill.mesh_device
-    programs = mesh_device.num_program_cache_entries()
-    model.group_trace_controller.begin_capture()
-    outs = model.prefill_forward_group(
-        [model.embed(tokens) for tokens in prefill.group_tokens],
-        prefill.rope,
-        prefill.kv,
-        prefill.group_metadata,
-        prefill.group_slot_starts,
-    )
-    model.group_trace_controller.end_capture()
-    ttnn.synchronize_device(mesh_device)
-    logger.info(
-        f"[ergo-pf] captured {len(model.layers)}-layer {model.moe_chunks}-chunk trace in "
-        f"{model.group_trace_controller.num_segments} segments: both traces {trace_region_mb(mesh_device):.1f} of "
-        f"{TRACE_REGION_SIZE / 2**20:.0f} MB, {mesh_device.num_program_cache_entries() - programs} programs compiled"
-    )
+    outs = {}
+    for size, controller in model.group_trace_controllers.items():
+        programs = mesh_device.num_program_cache_entries()
+        controller.begin_capture()
+        outs[size] = model.prefill_forward_group(
+            [model.embed(tokens) for tokens in prefill.group_tokens[:size]],
+            prefill.rope,
+            prefill.kv,
+            prefill.group_metadata[:size],
+            prefill.group_slot_starts[:size],
+        )
+        controller.end_capture()
+        ttnn.synchronize_device(mesh_device)
+        logger.info(
+            f"[ergo-pf] captured {len(model.layers)}-layer {size}-chunk trace in {controller.num_segments} segments: "
+            f"traces so far {trace_region_mb(mesh_device):.1f} of {TRACE_REGION_SIZE / 2**20:.0f} MB, "
+            f"{mesh_device.num_program_cache_entries() - programs} programs compiled"
+        )
     return outs
 
 

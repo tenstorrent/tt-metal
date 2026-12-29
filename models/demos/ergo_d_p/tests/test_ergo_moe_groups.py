@@ -98,18 +98,18 @@ def brute_rows(chunks: list[PrefillChunk]) -> list[int]:
     return rows
 
 
+@pytest.mark.parametrize("size", [2, 4])
 @pytest.mark.parametrize("start", [0, PREFILL_CHUNK_TOKENS * 7, 4096, 160])
 @pytest.mark.parametrize("last", [PREFILL_CHUNK_TOKENS, 1, 31, CHUNK_LOCAL, PREFILL_CHUNK_TOKENS // 3, 2720])
-def test_group_padding_masks_only_the_last_chunks_pad_rows(start, last):
-    chunks = [
-        PrefillChunk(0, start, start + PREFILL_CHUNK_TOKENS),
-        PrefillChunk(0, start + PREFILL_CHUNK_TOKENS, start + PREFILL_CHUNK_TOKENS + last),
-    ]
+def test_group_padding_masks_only_the_last_chunks_pad_rows(size, start, last):
+    full = (size - 1) * PREFILL_CHUNK_TOKENS
+    chunks = [PrefillChunk(0, a, a + PREFILL_CHUNK_TOKENS) for a in range(start, start + full, PREFILL_CHUNK_TOKENS)]
+    chunks.append(PrefillChunk(0, start + full, start + full + last))
     rows = group_padding_rows(chunks, SP, CHUNK_LOCAL)
     assert [r for r, _ in rows] == brute_rows(chunks)
     assert all(side == 0 for _, side in rows), "right padding"
     real = sum(r for r, _ in rows)
-    assert real == PREFILL_CHUNK_TOKENS + last, "every real row is inside the count and no pad row is"
+    assert real == full + last, "every real row is inside the count and no pad row is"
 
 
 def test_group_padding_refuses_pad_rows_ahead_of_real_rows():
@@ -170,18 +170,19 @@ class Layer:
         return Rows(x.get() + 10 * chunk)
 
     def feed_forward(self, x, metadata, ffn):
-        assert metadata is None and ffn == f"moe {self.index}"
-        self.calls.append(("ffn", self.index, x.shape[2]))
+        assert metadata is None
+        self.calls.append(("ffn", ffn, x.shape[2]))
         return Rows(2 * x.get() + 1)
 
 
-def test_grouped_forward_runs_attention_per_chunk_and_each_moe_once(monkeypatch):
-    rows, hidden, chunks, dense = 64, 8, 2, {0}
+@pytest.mark.parametrize("chunks", [2, 4])
+def test_grouped_forward_runs_attention_per_chunk_and_each_moe_once(monkeypatch, chunks):
+    rows, hidden, dense = 64, 8, {0}
     calls = []
     model = ErgoModel.__new__(ErgoModel)
     model.layers = [Layer(i, i in dense, calls) for i in range(4)]
-    model.group_moes = [None if i in dense else f"moe {i}" for i in range(4)]
-    model.seq_len_per_chip, model.moe_chunks, model.transformation_mat, model.expert_labels = rows, chunks, None, None
+    model.group_moes = {size: [None if i in dense else f"{size}-chunk moe {i}" for i in range(4)] for size in (2, 4)}
+    model.seq_len_per_chip, model.moe_chunks, model.transformation_mat, model.expert_labels = rows, 4, None, None
     fake = SimpleNamespace(
         DRAM_MEMORY_CONFIG=None,
         concat=lambda parts, dim, memory_config: Rows(torch.cat([p.get() for p in parts], dim)),
@@ -194,8 +195,8 @@ def test_grouped_forward_runs_attention_per_chunk_and_each_moe_once(monkeypatch)
         [Rows(x.clone()) for x in inputs],
         None,
         None,
-        [0, 1],
-        [(0, 0), (0, 0)],
+        list(range(chunks)),
+        [(0, 0)] * chunks,
         on_layer_complete=lambda i: calls.append(("complete", i)),
     )
 
@@ -203,10 +204,18 @@ def test_grouped_forward_runs_attention_per_chunk_and_each_moe_once(monkeypatch)
         for layer in model.layers:
             x = 3 * x + chunk if layer.dense else 2 * (x + 10 * chunk) + 1
         assert torch.equal(out.get(), x)
-    expected = [("dense", 0, 0), ("dense", 0, 1), ("complete", 0)]
+    expected = [("dense", 0, k) for k in range(chunks)] + [("complete", 0)]
     for i in range(1, 4):
-        expected += [("attend", i, 0), ("attend", i, 1), ("ffn", i, chunks * rows), ("complete", i)]
+        expected += [("attend", i, k) for k in range(chunks)]
+        expected += [("ffn", f"{chunks}-chunk moe {i}", chunks * rows), ("complete", i)]
     assert calls == expected
+
+
+def test_grouped_forward_refuses_a_size_it_did_not_build():
+    model = ErgoModel.__new__(ErgoModel)
+    model.group_moes = {2: [None]}
+    with pytest.raises(AssertionError):
+        model.prefill_forward_group([None] * 3, None, None, [0] * 3, [(0, 0)] * 3)
 
 
 def test_moe_with_rows_shares_weights_and_resizes(monkeypatch):

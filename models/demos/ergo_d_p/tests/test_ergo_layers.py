@@ -8,7 +8,7 @@ through the KV cache, and graded against the HF output. K and V are read back fr
 converted to the bank-ordered bfloat8_b tiles Ergo decode loads, decoded back and graded against HF's cache.
 The 218-token trace covers all 64 layers; the 15,360-token document covers dense, local and global layers
 across three production-size chunks and the 512 window. ``run_layer`` with ``moe_chunks`` > 1 prefills through the
-grouped forward (``ErgoModel.prefill_forward_group``), that many chunks per forward, the rest one per forward.
+grouped forwards (``ErgoModel.prefill_forward_group``) of the ``group_chunks`` schedule, the rest one per forward.
 """
 
 import gc
@@ -51,7 +51,7 @@ FLAGGED_LAYERS = [5, 9, 10, 13, 18, 57, 63]
 
 
 def run_layer(mesh_device, config, checkpoint, trace_dir, layer_idx, moe_chunks=1):
-    """Teacher-force one layer, ``moe_chunks`` chunks per forward; return (output PCC, K PCC, V PCC)."""
+    """Teacher-force one layer, up to ``moe_chunks`` chunks per forward; return (output PCC, K PCC, V PCC)."""
     n = num_tokens(trace_dir)
     ref = trace_streams(
         trace_dir,
@@ -81,8 +81,9 @@ def run_layer(mesh_device, config, checkpoint, trace_dir, layer_idx, moe_chunks=
         if len(chunks) > 1:
             model.write_group_padding(prefill.write_group(None, chunks))
             xs = [prefill.shard_rows(inputs, start, tp_sharded=True) for start, _ in chunks]
+            size = len(chunks)
             outs = model.prefill_forward_group(
-                xs, prefill.rope, prefill.kv, prefill.group_metadata, prefill.group_slot_starts
+                xs, prefill.rope, prefill.kv, prefill.group_metadata[:size], prefill.group_slot_starts[:size]
             )
         else:
             ((start, end),) = chunks

@@ -25,7 +25,7 @@ zero-token chunks never place experts. ``expert_replicas`` adds that many spare 
 the plans also copy hot experts into spares.
 A model without MoE layers runs no ``OnlineExpertSwaps``.
 
-``moe_chunks`` > 1 (the runner's forward_chunks) builds the model's grouped forward and adds ``prefill_forward``, the
+``moe_chunks`` > 1 (the runner's forward_chunks) builds the model's grouped forwards and adds ``prefill_forward``, the
 runner's packed-forward entry: each slot's run of chunks in the forward is split by ``group_chunks``, so chunks that
 share a group on the absolute chunk grid run as one grouped forward (attention per chunk, each MoE once over their
 rows) and every other chunk runs alone through ``prefill_chunk``'s path. A grouped forward loads the rings before its
@@ -112,12 +112,12 @@ class ErgoPrefillRuntime(TtPrefillRuntime):
         }
 
     def compile(self, kv_caches: Optional[ErgoKvCaches] = None) -> None:
-        """The base warm-up, one grouped forward with ``moe_chunks`` > 1, every expert move program, then the ring
-        check a chunk moved back below its slot's end runs."""
+        """The base warm-up, one grouped forward of each group size, every expert move program, then the ring check a
+        chunk moved back below its slot's end runs."""
         super().compile(kv_caches)
-        if self.moe_chunks > 1:
-            chunk = self.max_chunk_size
-            group = [PrefillChunk(0, k * chunk, (k + 1) * chunk) for k in range(self.moe_chunks)]
+        chunk = self.max_chunk_size
+        for size in self.model.group_moes:
+            group = [PrefillChunk(0, k * chunk, (k + 1) * chunk) for k in range(size)]
             self._prefill(group, [self.make_chunk_input([0] * chunk, chunk) for _ in group], kv_caches, True)
             ttnn.synchronize_device(self.mesh_device)
         if self.expert_swaps is not None:
@@ -249,14 +249,14 @@ class ErgoPrefillRuntime(TtPrefillRuntime):
             import_window_rings(self.mesh_device, kv, rings, ccl, slot=slot_id, end=actual_start, chunk_size=chunk_size)
 
     def _prefill(self, chunks: list[PrefillChunk], inputs: list, kv_caches, skip_lm_head: bool) -> list[ttnn.Tensor]:
-        """One forward of ``chunks``, consecutive chunks of one slot: one chunk through ``prefill_forward``, a group of
-        ``moe_chunks`` through ``prefill_forward_group``. Returns the outputs, none on a last rank with
+        """One forward of ``chunks``, consecutive chunks of one slot: one chunk through ``prefill_forward``, a group
+        through ``prefill_forward_group``. Returns the outputs, none on a last rank with
         ``skip_lm_head``."""
         kv = self._resolve_kv(kv_caches)
         chunk_size, slot_id, first = self.max_chunk_size, chunks[0].slot_id, chunks[0]
         if kv.bounded_sliding and first.actual_start > 0:
             self._load_window(kv, kv_caches, slot_id, first.actual_start)
-        metadatas = [self.metadata] if len(chunks) == 1 else self.group_metadata
+        metadatas = [self.metadata] if len(chunks) == 1 else self.group_metadata[: len(chunks)]
         for metadata, c in zip(metadatas, chunks, strict=True):
             write_chunk_metadata(
                 metadata,
@@ -313,12 +313,12 @@ class ErgoPrefillRuntime(TtPrefillRuntime):
                 xs,
                 self.rope_indexed[chunk_size],
                 kv,
-                self.group_metadata,
+                metadatas,
                 [(c.slot_id, c.actual_start) for c in chunks],
                 on_layer_complete=callback,
             )
         if self.expert_swaps is not None:
-            self.expert_swaps.after_chunk(grouped=len(chunks) > 1)
+            self.expert_swaps.after_chunk(len(chunks))
         if kv.bounded_sliding:
             end = chunks[-1].actual_end
             export_window_rings(

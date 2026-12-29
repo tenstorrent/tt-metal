@@ -30,19 +30,21 @@ The label table holds ``LABEL_SLICES`` rows per MoE layer, [MoE layers, slices, 
 a chip uses slice t % LABEL_SLICES, so an expert whose slices cycle over several labels has its tokens dealt over
 them. ``expert_replicas`` spare slots per chip are added to every MoE layer for such replicas (``moe.py``).
 
-``moe_chunks`` > 1 adds a grouped forward (``prefill_forward_group``) over that many consecutive chunks of the absolute
-chunk grid (``group_chunks``): each layer's attention runs per chunk in order, as chunk k+1 attends to the K/V chunk k
-wrote at the same layer, and its FFN runs once over all the chunks' rows, each chip's rows chunk after chunk, so every
-MoE layer streams its expert weights once per group. Everything in the FFN is per token, so each row gets what the
-per-chunk forward gives it up to the accumulation order of ops that block K by row count: the routed expert op picks
-split-K per expert from its rows, and the shared expert's fused down plans its K blocks from M. Each MoE layer gets a
-second ``ErgoMoE`` for the group's rows on the same weights (``ErgoMoE.with_rows``), which a second trace controller
-replays, and one shared padding config the host writes per group (``write_group_padding``): the real rows of several
-chunks per chip are not one chunk's metadata. Dense layers run per chunk. The grouped trace is captured after the
-one-chunk trace, so its outputs and route ledger may sit where a one-chunk replay writes: read them before the next
-one-chunk replay. A group starts only on a multiple of ``moe_chunks`` chunks, so a prompt resumed on such a boundary
-runs the full prompt's groups and its MoE sums in the same order; a resume elsewhere runs one chunk per forward up to
-the next boundary.
+``moe_chunks`` > 1 adds a grouped forward (``prefill_forward_group``) over 2, 4, ... up to ``moe_chunks`` consecutive
+chunks of the absolute chunk grid (``group_chunks``): each layer's attention runs per chunk in order, as chunk k+1
+attends to the K/V chunk k wrote at the same layer, and its FFN runs once over all the chunks' rows, each chip's rows
+chunk after chunk, so every MoE layer streams its expert weights once per group. Everything in the FFN is per token, so
+each row gets what the per-chunk forward gives it up to the accumulation order of ops that block K by row count: the
+routed expert op picks split-K per expert from its rows, and the shared expert's fused down plans its K blocks from M.
+Each MoE layer gets one more ``ErgoMoE`` per group size on the same weights (``ErgoMoE.with_rows``), each replayed by
+its size's trace controller, and one padding config shared by every size, which the host writes per group
+(``write_group_padding``): the real rows of several chunks per chip are not one chunk's metadata. Dense layers run per
+chunk. The group traces are captured after the one-chunk trace, smallest size first, so a trace's outputs and route
+ledger may sit where an earlier-captured trace's replay writes: read them before the next replay of a smaller size.
+
+A group of s chunks starts only on a multiple of s chunks, so a prompt resumed on such a boundary runs the full
+prompt's groups and its MoE sums in the same order; a resume elsewhere runs one chunk per forward up to the next
+boundary.
 """
 
 from functools import partial
@@ -237,23 +239,25 @@ class ErgoModel:
             )
             del state
             self._mark_complete(name)
-        self.group_moes = [None] * len(self.layers)
-        self.group_route_ledger = None
-        if moe_chunks > 1:
-            group_rows = moe_chunks * self.seq_len_per_chip
+        assert moe_chunks & (moe_chunks - 1) == 0, f"group sizes halve down to one chunk, got {moe_chunks}"
+        sizes = [2**k for k in range(1, moe_chunks.bit_length())]
+        self.group_trace_controllers = {size: SubDeviceTraceController(mesh_device) for size in sizes}
+        self.group_route_ledgers, self.group_moes = {}, {}
+        if sizes:
             assert self.seq_len_per_chip % LABEL_SLICES == 0, "each chunk's rows must start on label slice 0"
+            self.group_padding = padding_config_tensor(
+                mesh_device, [[0, 0]] * self.mesh_config.sp, sp_axis=self.mesh_config.sp_axis
+            )
+        for size, controller in self.group_trace_controllers.items():
+            group_rows = size * self.seq_len_per_chip
             ccl_manager.preallocate_fused_rmsnorm_resources(
                 [1, 1, group_rows, self.mesh_config.shard_size(config.hidden_size)],
                 ttnn.bfloat16,
                 self.mesh_config.tp_axis,
             )
-            self.group_trace_controller = SubDeviceTraceController(mesh_device)
-            self.group_padding = padding_config_tensor(
-                mesh_device, [[0, 0]] * self.mesh_config.sp, sp_axis=self.mesh_config.sp_axis
-            )
-            self.group_moes = [
+            self.group_moes[size] = [
                 (
-                    layer.ffn.with_rows(group_rows, self.group_trace_controller, self.group_padding)
+                    layer.ffn.with_rows(group_rows, controller, self.group_padding)
                     if isinstance(layer.ffn, ErgoMoE)
                     else None
                 )
@@ -349,14 +353,15 @@ class ErgoModel:
         slot_starts: list[tuple[int, int]],
         on_layer_complete=None,
     ) -> list[ttnn.Tensor]:
-        """``moe_chunks`` consecutive chunks through every built layer, each MoE once over all their rows; returns
-        each chunk's residual stream. ``write_group_padding`` goes first; ``on_layer_complete(i)`` follows each layer
-        of all the chunks."""
-        assert len(xs) == self.moe_chunks, f"a group holds {self.moe_chunks} chunks, got {len(xs)}"
+        """A group of consecutive chunks, one of the built group sizes, through every built layer, each MoE once over
+        all their rows; returns each chunk's residual stream. ``write_group_padding`` goes first;
+        ``on_layer_complete(i)`` follows each layer of all the chunks."""
+        size = len(xs)
+        assert size in self.group_moes, f"groups hold {list(self.group_moes)} chunks, got {size}"
         rows = self.seq_len_per_chip
-        for i, (layer, moe) in enumerate(zip(self.layers, self.group_moes)):
+        for i, (layer, moe) in enumerate(zip(self.layers, self.group_moes[size])):
             outs = []
-            for x, metadata, slot_start in zip(xs, metadatas, slot_starts):
+            for x, metadata, slot_start in zip(xs, metadatas, slot_starts, strict=True):
                 if moe is None:
                     outs.append(layer(x, rope_mats, self.transformation_mat, kv_cache, metadata, i, slot_start))
                 else:
@@ -369,14 +374,14 @@ class ErgoModel:
                 out = layer.feed_forward(joined, None, moe)
                 joined.deallocate(True)
                 width = out.shape[-1]
-                outs = [ttnn.slice(out, [0, 0, k * rows, 0], [1, 1, (k + 1) * rows, width]) for k in range(len(xs))]
+                outs = [ttnn.slice(out, [0, 0, k * rows, 0], [1, 1, (k + 1) * rows, width]) for k in range(size)]
                 out.deallocate(True)
             xs = outs
             if on_layer_complete is not None:
                 on_layer_complete(i)
         if self.expert_labels is not None:
-            self.group_route_ledger = ttnn.concat(
-                [moe.route_counts for moe in self.group_moes if moe is not None],
+            self.group_route_ledgers[size] = ttnn.concat(
+                [moe.route_counts for moe in self.group_moes[size] if moe is not None],
                 dim=0,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
             )

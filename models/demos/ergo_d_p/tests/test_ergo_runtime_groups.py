@@ -109,7 +109,7 @@ def make_runtime(monkeypatch, moe_chunks=2, sink=True, swaps=True):
     runtime.expert_swaps = (
         SimpleNamespace(
             before_chunk=lambda: calls.append(("before",)),
-            after_chunk=lambda grouped=False: calls.append(("after", grouped)),
+            after_chunk=lambda chunks=1: calls.append(("after", chunks)),
         )
         if swaps
         else None
@@ -177,7 +177,7 @@ def test_grouped_forward_loads_once_publishes_every_chunk_and_exports_at_its_end
         ("group", ["embed in[0]", "embed in[1]"], [(1, 2 * CHUNK), (1, 3 * CHUNK)]),
         done[0],
         done[1],
-        ("after", True),
+        ("after", 2),
         ("export", 1, 3 * CHUNK + 9),
         *done[2:],
     ]
