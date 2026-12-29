@@ -491,15 +491,19 @@ private:
 };
 
 // Two cycles of open, DRAM write and read-back, program, close: each close must release the chips' power and each
-// open claim it back, with DRAM trained again before the write.
+// open claim it back, with DRAM trained again before the write. `context_survives_close` pins which flow ran.
 void RunReleasePowerCycles(
-    const tt::Cluster& cluster, const std::function<std::shared_ptr<distributed::MeshDevice>()>& open_mesh_device) {
+    const tt::Cluster& cluster,
+    const std::function<std::shared_ptr<distributed::MeshDevice>()>& open_mesh_device,
+    bool context_survives_close) {
     for (uint32_t cycle = 0; cycle < 2; cycle++) {
         auto mesh_device = open_mesh_device();
+        const ContextId context_id = mesh_device->impl().get_context_id();
         EXPECT_FALSE(cluster.is_device_power_released()) << "cycle " << cycle;
         PerformDeviceWork(mesh_device, 1000 * (cycle + 1), "release_power", "cycle " + std::to_string(cycle));
         mesh_device->close();
         EXPECT_TRUE(cluster.is_device_power_released()) << "cycle " << cycle;
+        EXPECT_EQ(MetalContext::instance_exists(context_id), context_survives_close) << "cycle " << cycle;
     }
 }
 
@@ -570,7 +574,9 @@ TEST(MetalContextIntegrationTest, ReleasePowerOnCloseEnvHoldsContext) {
     ReleasePowerOnCloseScope release_power(env_impl.get_rtoptions());
     const distributed::MeshDeviceConfig mesh_device_config(env.get_system_mesh().shape());
     RunReleasePowerCycles(
-        env_impl.get_cluster(), [&] { return distributed::MeshDevice::open_mesh_device(env, mesh_device_config); });
+        env_impl.get_cluster(),
+        [&] { return distributed::MeshDevice::open_mesh_device(env, mesh_device_config); },
+        /*context_survives_close=*/true);
 }
 
 // Each open creates the context and each close destroys it; the cluster, owned by the MetalEnv, carries the release.
@@ -583,7 +589,9 @@ TEST(MetalContextIntegrationTest, ReleasePowerOnCloseContextPerOpen) {
     ReleasePowerOnCloseScope release_power(env_impl.get_rtoptions());
     const distributed::MeshDeviceConfig mesh_device_config(distributed::MeshShape(1, 1));
     RunReleasePowerCycles(
-        env_impl.get_cluster(), [&] { return distributed::MeshDevice::open_mesh_device(env, mesh_device_config); });
+        env_impl.get_cluster(),
+        [&] { return distributed::MeshDevice::open_mesh_device(env, mesh_device_config); },
+        /*context_survives_close=*/false);
 }
 
 // The legacy default context (MeshDevice::create, as ttnn uses it) stays alive across the closes.
@@ -597,7 +605,9 @@ TEST(MetalContextIntegrationTest, ReleasePowerOnCloseLegacyContext) {
         ReleasePowerOnCloseScope release_power(context.rtoptions());
         const distributed::MeshDeviceConfig mesh_device_config(distributed::SystemMesh::instance().shape());
         RunReleasePowerCycles(
-            context.get_cluster(), [&] { return distributed::MeshDevice::create(mesh_device_config); });
+            context.get_cluster(),
+            [&] { return distributed::MeshDevice::create(mesh_device_config); },
+            /*context_survives_close=*/true);
     }
     // As in Legacy: release the implicit context so the remaining tests can open their own.
     tt::tt_metal::detail::ReleaseOwnership();

@@ -424,7 +424,11 @@ void Cluster::claim_device_power() {
             if (dram_harvesting_mask & (size_t{1} << dram_channel)) {
                 continue;
             }
-            tt_device->wait_dram_channel_training(static_cast<uint32_t>(dram_channel));
+            TT_FATAL(
+                tt_device->wait_dram_channel_training(static_cast<uint32_t>(dram_channel)),
+                "DRAM channel {} of chip {} did not train after its power was claimed back",
+                dram_channel,
+                mmio_device_id);
         }
         tt_device->set_clock_state(umd::ClockState::BUSY);
     }
@@ -677,8 +681,13 @@ Cluster::~Cluster() {
         // UMD's close resets the Tensix cores unless AICLK is at its minimum, and a write to a gated tile hangs the
         // chip. The release left AICLK at the minimum, so the reset is skipped; powering the domains back up (but not
         // the clock) keeps those writes safe even if AICLK didn't settle there. UMD's close then votes them down.
-        for (const ChipId mmio_device_id : this->driver_->get_target_mmio_device_ids()) {
-            this->driver_->get_chip(mmio_device_id)->get_tt_device()->set_power_state(umd::PowerState::HIGH);
+        // A destructor must not throw; a chip whose vote fails (e.g. gone after a reset) takes no NoC writes either.
+        try {
+            for (const ChipId mmio_device_id : this->driver_->get_target_mmio_device_ids()) {
+                this->driver_->get_chip(mmio_device_id)->get_tt_device()->set_power_state(umd::PowerState::HIGH);
+            }
+        } catch (const std::exception& e) {
+            log_warning(tt::LogDevice, "Could not power the chips back up before closing them: {}", e.what());
         }
     }
     this->driver_->close_device();
