@@ -5,7 +5,6 @@
 
 import gc
 import hashlib
-from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -23,6 +22,8 @@ from models.demos.deepseek_v3_d_p.tests.prefill_cases.execution import (
     expected_replays,
     full_moe_loop,
     metadata_msg,
+    offset_slots,
+    read_shards,
     record_replays,
 )
 
@@ -97,13 +98,9 @@ def test_ml4_ssmax_traced_positions(mesh_device, device_params, monkeypatch):
 
 def _activation(out, rows):
     # The next replay overwrites the persistent output. Read all chips now, including every residual stream.
-    host = torch.stack([ttnn.to_torch(t) for t in ttnn.get_device_tensors(out)])[..., :rows, :]
+    host = read_shards(out)[..., :rows, :]
     assert host.shape[-2] == rows and torch.isfinite(host).all() and host.any()
     return host.contiguous().view(torch.uint8)
-
-
-def _offset(batch, delta):
-    return [c if c.is_empty else replace(c, slot_id=c.slot_id + delta) for c in batch]
 
 
 def _allocation(mesh):
@@ -205,7 +202,7 @@ class _TraceDriver:
             assert mode in ("eager", "trace")
             eager = mode == "eager"
             for i, batch in enumerate(seq.batches):
-                chunks = _offset(batch, delta)
+                chunks = offset_slots(batch, delta)
                 if queued is not None:
                     ids, msg = queued[i]
                     if eager:
@@ -302,12 +299,17 @@ class _TraceDriver:
         if self.schedule.full_loop_batches is not None:
             self._full_loop(self.schedule.full_loop_batches, monkeypatch)
         elif self.schedule.wire_words:
+            from models.demos.deepseek_v3_d_p.tt.runners.input_prep import _upload_ids
+
             (seq,) = self.schedule.sequences
-            queued = [(self.inputs(i, b)(), self._message(b)) for i, b in enumerate(seq.batches)]
+            queued = [
+                (_upload_ids(words, self.mesh, tuple(self.mesh.shape), self.rt.config.sp_axis), self._message(batch))
+                for words, batch in zip(self.schedule.wire_words, seq.batches, strict=True)
+            ]
             # Compare the real socket words on every TP column, including pad sentinels.
             for (ids, _), words in zip(queued, self.schedule.wire_words, strict=True):
                 shape = (*self.mesh.shape, self.rows)
-                actual = torch.stack([ttnn.to_torch(t) for t in ttnn.get_device_tensors(ids)])
+                actual = read_shards(ids)
                 torch.testing.assert_close(actual.int().reshape(shape), words.expand(shape), rtol=0, atol=0)
             self.received = self.rt.claim_persistent_input()
             assert self.received is not None

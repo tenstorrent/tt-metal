@@ -53,7 +53,7 @@ from models.demos.deepseek_v3_d_p.tests.long_context_accuracy.kimi_k3_1.blocks i
     sp_tp_rows,
     topk_rows,
 )
-from models.demos.deepseek_v3_d_p.tests.ml4_trace import ADAPTER, NUM_LINKS, rows_to_mesh, trace_reader
+from models.demos.deepseek_v3_d_p.tests.ml4_trace import ADAPTER, NUM_LINKS, trace_reader
 from models.demos.deepseek_v3_d_p.tests.prefill_cases.execution import LayerReplay, StreamBar
 from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_large_4 import MESH_SHAPE
 from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup
@@ -295,7 +295,6 @@ def recorded_layer(mesh_device, device_params, request, layer, width, tokens):
     def inputs(batch, on_write):
         (item,) = batch
         chunk_rows = slice(item.actual_start, item.actual_end)
-        tt_x = rows_to_mesh(mesh_device, layer_input[chunk_rows])
         injected = (
             None
             if runs_indexer
@@ -304,7 +303,7 @@ def recorded_layer(mesh_device, device_params, request, layer, width, tokens):
         record = (
             None if owns_kv else _kv_record_to_mesh(mesh_device, trace_kv[chunk_rows], block.mla.active_seq_len_local)
         )
-        return (tt_x, rope_tensors, kvpe_cache), dict(
+        return (rope_tensors, kvpe_cache), dict(
             cache_layer_idx=0,
             actual_start=item.actual_start,
             actual_end=item.actual_end,
@@ -360,7 +359,16 @@ def recorded_layer(mesh_device, device_params, request, layer, width, tokens):
         reference["expert_agreement"] = trace_experts
         limits["expert_agreement"] = expert_agreement, limits["expert_agreement"]
     try:
-        yield LayerReplay(block.forward, inputs, read_output, reference, limits, read_cache=read_cache)
+        yield LayerReplay(
+            block.forward,
+            lambda c: layer_input[c.actual_start : c.actual_end],
+            SP_AXIS,
+            inputs,
+            read_output,
+            reference,
+            limits,
+            read_cache=read_cache,
+        )
     finally:
         ttnn.deallocate(kvpe_cache.storage)
         if index_kv_cache is not None:

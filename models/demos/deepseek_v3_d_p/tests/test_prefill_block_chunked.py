@@ -20,7 +20,7 @@ from models.demos.common.prefill.prefill_chunk import PrefillChunk, pad_chunks
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_xy_device_params
 from models.demos.deepseek_v3_d_p.tests.prefill_cases import TWO_STAGE_MODELS, get_case
-from models.demos.deepseek_v3_d_p.tests.prefill_cases.execution import StreamBar
+from models.demos.deepseek_v3_d_p.tests.prefill_cases.execution import StreamBar, rows_to_mesh
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import full_indexer_rank, num_full_indexer_layers, resolve_has_indexer
 from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup
 from models.demos.deepseek_v3_d_p.tt.mla.utils import blockcyclic_positions, rotated_chip_positions
@@ -268,8 +268,16 @@ def _replay_layer(mesh_device, case, layer, slot, width, chunk, tokens):
 
     for first in range(0, len(sequence), width):
         batch = pad_chunks(sequence[first : first + width], width)
+        parts = []
+        for item in batch:
+            parts.append(
+                ttnn.zeros_like(parts[0]) if item.is_empty else rows_to_mesh(mesh_device, case.rows(item), case.sp_axis)
+            )
+        hidden = parts[0] if len(parts) == 1 else ttnn.concat(parts, dim=2)
+        del parts
         args, kwargs = case.inputs(batch, on_write if case.read_write else None)
-        result = case.forward(*args, **kwargs)
+        result = case.forward(hidden, *args, **kwargs)
+        del hidden
         for key, value in case.read_output(result, batch).items():
             streams[key].append(value)
         del result, args, kwargs

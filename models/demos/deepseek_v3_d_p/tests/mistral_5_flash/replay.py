@@ -22,6 +22,7 @@ from models.demos.deepseek_v3_d_p.tests.prefill_cases.execution import (
     TraceSequence,
     compiled_stage,
     paired_forwards,
+    trace_tokens,
     traced_norm_resources,
 )
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import (
@@ -30,20 +31,6 @@ from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import (
     SPARSE_DISPATCH_FROM,
     FlashStage,
 )
-
-
-def replay_input(mesh, rows):
-    from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import chunk_to_device
-
-    rows = rows.reshape(-1, 3, 5632)
-    if len(rows) < CHUNK:
-        # A causal layer cannot use the suffix outside the scored prefix.
-        rows = rows.repeat((CHUNK + len(rows) - 1) // len(rows), 1, 1)[:CHUNK]
-    return chunk_to_device(mesh, rows.transpose(0, 1).unsqueeze(0).contiguous(), (2, 3))
-
-
-def read(t):
-    return torch.stack([ttnn.to_torch(c) for c in ttnn.get_device_tensors(t)])
 
 
 def load_only(monkeypatch, ids):
@@ -103,13 +90,7 @@ def recorded_layer(mesh, device, request, layer, width, tokens):
         read = stage_reader(mesh, stage, state, cfg)
 
         def inputs(batch, on_write):
-            parts = []
-            for item in batch:
-                parts.append(
-                    ttnn.zeros_like(parts[0]) if item.is_empty else replay_input(mesh, records[item.actual_start]["in"])
-                )
-            x = parts[0] if len(parts) == 1 else ttnn.concat(parts, dim=2)
-            return (x, state), dict(
+            return (state,), dict(
                 chunks=batch, prefix_lengths={batch[0].slot_id: batch[0].actual_start}, on_write=on_write
             )
 
@@ -132,6 +113,8 @@ def recorded_layer(mesh, device, request, layer, width, tokens):
 
         yield LayerReplay(
             block,
+            lambda c: records[c.actual_start]["in"].reshape(CHUNK, cfg["num_residual_streams"], -1),
+            0,
             inputs,
             read_output,
             reference,
@@ -203,52 +186,32 @@ def _recording(root):
     return manifest
 
 
-def _token_inputs(rt, tokens=None):
-    """Draw once per batch so the control and replay receive identical producer words."""
-    from models.demos.common.prefill.tests.producer_inputs import input_row
-
-    rng = torch.Generator().manual_seed(37880 + rt.config.forward_chunks)
-
-    def row(c):
-        if tokens is not None:
-            return [] if c.is_empty else tokens[c.actual_start : c.actual_end]
-        return torch.randint(2, rt.weights.cfg["vocab_size"], (c.actual_end - c.actual_start,), generator=rng).tolist()
-
-    def inputs(i, chunks):
-        rows = [input_row(row(c)) for c in chunks]
-        return lambda: rt.make_forward_input(rows, [c.actual_start for c in chunks])
-
-    return inputs
-
-
-def _interleaved(mesh, name):
+def _interleaved(name):
     from models.demos.common.prefill.tests.producer_inputs import STAGE_LENGTHS, boundary_forwards, stage_wire
-    from models.demos.deepseek_v3_d_p.tt.runners.input_prep import _upload_ids
 
     with stage_wire(name, 1, len(STAGE_LENGTHS)) as wire:
         batches = list(boundary_forwards(wire, STAGE_LENGTHS, os.getenv("PREFILL_PRODUCER_SLOT_TRACES")))
     chunks = [list(batch) for batch, _ in batches]
     words = tuple(torch.from_numpy(rows.view("int32")) for _, rows in batches)
 
-    def inputs(i, batch):
-        return lambda: _upload_ids(words[i], mesh, tuple(mesh.shape), 0)
-
     sequence = TraceSequence(chunks, (("trace", 0), ("eager", 0)), samples=(16, len(chunks) - 1))
-    return inputs, TraceSchedule([sequence], wire_words=words)
+    return TraceSchedule([sequence], wire_words=words)
 
 
-def _tail_inputs(rt):
+def _tail_inputs(rt, pad_row):
     tokens = _recording(Path(os.environ["M5_REAL_REPLAY"]))["tokens"]
     if len(tokens) < 4 * CHUNK:
         raise ValueError("Packed replay requires at least four full chunks")
     chunks = [PrefillChunk(3, i * CHUNK, (i + 1) * CHUNK) for i in range(4)]
     batches = [pad_chunks(chunks[:n], 4) for n in range(1, 5)]
-    return _token_inputs(rt, tokens), TraceSchedule(full_loop_batches=batches, state_fields=58)
+    inputs = trace_tokens(rt, lambda _, c: tokens[c.actual_start : c.actual_end], pad_row)
+    return inputs, TraceSchedule(full_loop_batches=batches, state_fields=58)
 
 
 @contextmanager
 def trace_stage(mesh, request, *, profile, scenario):
     """Provide stage state and input schedules to the shared trace driver."""
+    from models.demos.common.prefill.tests.producer_inputs import input_row
     from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.state import stage_reader
     from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import release_blocks
 
@@ -288,15 +251,22 @@ def trace_stage(mesh, request, *, profile, scenario):
             return {layer.layer: read_state(layer.layer, slot, end, start=start) for layer in layers}
 
         if scenario == "F4-tail":
-            inputs, schedule = _tail_inputs(rt)
+            inputs, schedule = _tail_inputs(rt, input_row)
         elif scenario == "F1-interleaved":
-            inputs, schedule = _interleaved(mesh, profile.name)
+            inputs, schedule = None, _interleaved(profile.name)
         else:
             if width > 1:
                 ccl = rt.model.layers[0].before.distributed.tt_ccl
                 stack.enter_context(traced_norm_resources(rt, ccl, CHUNK // mesh.shape[0], monkeypatch))
             before = SPARSE_DISPATCH_FROM - CHUNK
-            inputs = _token_inputs(rt)
+            rng = torch.Generator().manual_seed(37880 + width)
+
+            def random_ids(_, c):
+                return torch.randint(
+                    2, rt.weights.cfg["vocab_size"], (c.actual_end - c.actual_start,), generator=rng
+                ).tolist()
+
+            inputs = trace_tokens(rt, random_ids, input_row)
             groups = paired_forwards(_paired_rows(width, before), CHUNK, width, state_from=before)
             schedule = TraceSchedule(groups, completion_layers=tuple(range(4)) if width == 1 else ())
 

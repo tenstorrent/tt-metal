@@ -5,7 +5,7 @@
 
 from collections.abc import Callable, Iterable
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 
 import torch
@@ -28,13 +28,16 @@ class StreamBar:
 
 @dataclass(frozen=True)
 class LayerReplay:
-    """One resident block. Inputs supply (args, kwargs), and readers return named host tensors.
+    """One resident block. Supply natural-order host activations and the remaining (args, kwargs).
+    Readers return named host tensors.
 
     A limit is a stream bar, a (similarity, minimum) pair, or None for an exact match.
     Read persistent cache rows at the end. Read overwritten state in the write callback.
     """
 
     forward: Callable
+    rows: Callable
+    sp_axis: int
     inputs: Callable
     read_output: Callable
     reference: dict[str, torch.Tensor]
@@ -137,6 +140,40 @@ def paired_forwards(rows, chunk, width, *, state_from=0):
         windows = {s: (state_from if ends[s] > state_from else 0, ends[s]) for s in (ends if width > 1 else slots)}
         passes = (("eager" if probe else "trace", offset), ("trace", 0))
         yield TraceSequence([pad_chunks(batch, width)], passes, None if probe else (), windows)
+
+
+def offset_slots(batch, delta):
+    return [c if c.is_empty else replace(c, slot_id=c.slot_id + delta) for c in batch]
+
+
+def read_shards(tensor):
+    """Stack each device's local storage in mesh order, preserving its dtype."""
+    return torch.stack([ttnn.to_torch(t) for t in ttnn.get_device_tensors(tensor)])
+
+
+def rows_to_mesh(mesh, rows, sp_axis):
+    """Upload [tokens, (streams,) hidden] as BF16, sharding tokens over SP and hidden over TP."""
+    from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import chunk_to_device
+
+    streams = rows.reshape(len(rows), -1, rows.shape[-1]).transpose(0, 1).unsqueeze(0)
+    # Convert on the host. Uploading FP32 adds two device programs after trace capture.
+    tiles = streams.to(dtype=torch.bfloat16, memory_format=torch.contiguous_format)
+    return chunk_to_device(mesh, tiles, (2, 3) if sp_axis == 0 else (3, 2))
+
+
+def trace_tokens(rt, tokens_for, pad_row=None):
+    """Prepare each batch once. Every control and replay uploads the same rows to a fresh address."""
+    size = rt.config.chunk_size
+
+    def inputs(i, chunks):
+        rows = []
+        for c in chunks:
+            ids = [] if c.is_empty else tokens_for(i, c)
+            assert len(ids) == (0 if c.is_empty else c.actual_end - c.actual_start)
+            rows.append(pad_row(ids, size) if pad_row else ids + [0] * (size - len(ids)))
+        return partial(rt.make_forward_input, rows, [c.actual_start for c in chunks])
+
+    return inputs
 
 
 def metadata_msg(mesh_device, words):
