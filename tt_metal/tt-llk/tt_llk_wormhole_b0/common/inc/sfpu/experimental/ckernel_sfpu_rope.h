@@ -24,6 +24,7 @@
 
 #include "ckernel_addrmod.h"
 #include "ckernel_instr_params.h"
+#include "cmath_common.h"
 #include "sfpi.h"
 
 namespace ckernel
@@ -55,7 +56,7 @@ inline void sfpu_rope_dest_setup()
  */
 inline void sfpu_rope_addr_mod_base_set()
 {
-    TTI_SETC16(ADDR_MOD_SET_Base_ADDR32, 1);
+    math::set_addr_mod_base();
 }
 
 /**
@@ -65,7 +66,7 @@ inline void sfpu_rope_addr_mod_base_set()
 inline void sfpu_rope_addr_mod_base_clear()
 {
     TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::WAIT_SFPU);
-    TTI_SETC16(ADDR_MOD_SET_Base_ADDR32, 0);
+    math::clear_addr_mod_base();
 }
 
 /**
