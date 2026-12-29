@@ -10,11 +10,8 @@
   read from the same cache files, and of pass 1's KVPE), G3 = L55-78 (+ MTP). A rank holds whole loop passes. G1
   sends G2 the loop handoff (``tt/loop_handoff.py``) after the activation.
 * Loop pass 2 uses separate 128-row histories and one shared two-chunk workspace.
-* Media (``supports_media``): the first rank splices image rows from the media embedding store over the token
-  embeddings (``TtGlm54Transformer.forward``), eager and without MTP. The rows are GLM-5.3-Flash's vision tower at 6144
-  on synthetic weights (``glm53_flash/multimodal``), and the image token is Flash's, so the released checkpoint (the
-  default) takes no media until GLM-5.4's own vision tower is wired in; media runs on the legacy GLM-5.3 checkpoint
-  (``PREFILL_HF_MODEL``, above).
+* Media (``supports_media``): the first rank splices image rows from the media embedding store over the token embeddings
+  (``TtGlm54Transformer.forward``), eagerly. The rows are GLM-5.4's vision tower's (``glm53_flash/multimodal/media.py``).
 * Not supported yet: a packed forward (the loop runs per chunk) and KV migration (the decode handoff of a looped model
   is deferred, Q2.3; ``prefill_runner`` builds no chunk table for a looped model).
 """
@@ -122,6 +119,7 @@ class GLM54Adapter(GLM53Adapter):
         config.loop_last_layer = config.loop_first_layer + text["loop_layers"] - 1
         config.loop_count = text["loop_cycles"]
         config.loop_window_size = text["loop_swa_window"]
+        config.mrope_section = tuple(text["rope_parameters"]["mrope_section"])
         config.indexer_types = list(text["indexer_types"])
         config.quantization_config = self._checkpoint.quantization_config
         return config
@@ -159,11 +157,6 @@ class GLM54Adapter(GLM53Adapter):
 
     def _new_runtime(self, *, mesh_device, hf_config, params, runtime_config):
         """TtGlm54Runtime over GLM-5.3's runtime config plus the stage's loop passes and the damp gates."""
-        if self._release_path and params.media_max_refs:
-            raise ValueError(
-                "GLM-5.4's released checkpoint takes no media until its own vision tower is wired in; this run loads "
-                f"{self._release_path}"
-            )
         from models.demos.deepseek_v3_d_p.tt.glm54.runtime import TtGlm54Runtime, TtGlm54RuntimeConfig
 
         config = TtGlm54RuntimeConfig.extend(

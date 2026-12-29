@@ -49,101 +49,11 @@ struct QuadGalaxy {
 
     // The column-0 node on logical row `row`.
     FabricNodeId node_at(uint32_t row) const { return FabricNodeId{MeshId{0}, static_cast<std::uint32_t>(row * 4)}; }
-
-    // --- The three ring queries, mirroring the ControlPlane methods over the machine-free state ---
-
-    const AxisRouteTopology* ring_for_direction(RoutingDirection direction) const {
-        const bool orthogonal = direction == RoutingDirection::E || direction == RoutingDirection::W;
-        return orthogonal ? &x_rings : &y_rings;
-    }
-
-    int coord_of(FabricNodeId node, int axis_dim) const {
-        return static_cast<int>(graph.chip_to_coordinate(node.mesh_id, node.chip_id)[axis_dim]);
-    }
-
-    std::optional<int> neighbor_coord(FabricNodeId node, RoutingDirection direction, int axis_dim) const {
-        const auto& connectivity = graph.get_intra_mesh_connectivity();
-        for (const auto& [neighbor_chip, edge] : connectivity[*node.mesh_id][node.chip_id]) {
-            if (edge.port_direction == direction) {
-                return static_cast<int>(graph.chip_to_coordinate(node.mesh_id, neighbor_chip)[axis_dim]);
-            }
-        }
-        return std::nullopt;
-    }
-
-    bool is_protected_ring_edge(FabricNodeId local, RoutingDirection egress) const {
-        const auto* rings = ring_for_direction(egress);
-        if (rings == nullptr) {
-            return false;
-        }
-        const int coord = coord_of(local, rings->axis_dim);
-        const auto peer = neighbor_coord(local, egress, rings->axis_dim);
-        if (!peer.has_value() || rings->is_leaf(coord) || rings->is_leaf(*peer)) {
-            return false;
-        }
-        if (rings->domain_of[coord] != rings->domain_of[*peer]) {
-            return false;  // a crossover joins two rings; it belongs to neither
-        }
-        return rings->ring_distance(rings->domain_of[coord], coord, *peer) == 1;
-    }
-
-    bool are_same_directed_ring_edges(FabricNodeId local, RoutingDirection ingress, RoutingDirection egress) const {
-        const auto* rings = ring_for_direction(ingress);
-        // Both hops must ride the same ring, so a turn between the two axes is never the same view.
-        if (rings == nullptr || rings != ring_for_direction(egress) || !is_protected_ring_edge(local, ingress) ||
-            !is_protected_ring_edge(local, egress)) {
-            return false;
-        }
-        const int coord = coord_of(local, rings->axis_dim);
-        const auto from = neighbor_coord(local, ingress, rings->axis_dim);
-        const auto to = neighbor_coord(local, egress, rings->axis_dim);
-        if (!from.has_value() || !to.has_value()) {
-            return false;
-        }
-        const int domain = rings->domain_of[coord];
-        const int n = static_cast<int>(rings->forward_cycle[domain].size());
-        const auto forward_step = [&](int a, int b) {
-            return (rings->pos_in_domain[b] - rings->pos_in_domain[a] + n) % n == 1;
-        };
-        // Arriving from the ingress neighbor and leaving toward the egress one must step the same
-        // way around the cycle: both forward, or both reverse.
-        return (forward_step(*from, coord) && forward_step(coord, *to)) ||
-               (forward_step(coord, *from) && forward_step(*to, coord));
-    }
-
-    bool continuation_allowed(FabricNodeId local, RoutingDirection ingress, RoutingDirection egress) const {
-        const auto* rings = &y_rings;
-        if (!this->is_protected_ring_edge(local, egress)) {
-            return true;  // nothing protected is being acquired, so nothing to gate
-        }
-        const int row = coord_of(local, rings->axis_dim);
-        const auto from_row = neighbor_coord(local, ingress, rings->axis_dim);
-        if (!from_row.has_value() || rings->is_leaf(row) || rings->is_leaf(*from_row)) {
-            return true;  // worker injection, or arrival over a leaf-run or anchor edge
-        }
-        if (rings->domain_of[*from_row] == rings->domain_of[row]) {
-            return true;  // already riding this ring: transit, not an acquisition
-        }
-        // Arrived over a crossover, so the packet carries the ingress side's family. Only the family
-        // marked as continuing may acquire the other; the reverse crossing is terminal.
-        return rings->domain_of[*from_row] == rings->continue_src_domain;
-    }
 };
 
 ProtectedRingQueries bind(const QuadGalaxy& fixture, uint32_t row) {
-    const FabricNodeId node = fixture.node_at(row);
-    ProtectedRingQueries queries;
-    queries.is_protected_ring_edge = [&fixture, node](RoutingDirection egress) {
-        return fixture.is_protected_ring_edge(node, egress);
-    };
-    queries.are_same_directed_ring_edges = [&fixture, node](RoutingDirection ingress, RoutingDirection egress) {
-        return fixture.are_same_directed_ring_edges(node, ingress, egress);
-    };
-    queries.continuation_allowed = [&fixture, node](RoutingDirection ingress, RoutingDirection egress) {
-        return fixture.continuation_allowed(node, ingress, egress);
-    };
-    queries.express_axis = ExpressAxis::Y;  // the fixture's chords run along dim 0
-    return queries;
+    const ExpressMeshRings rings(fixture.graph, MeshId{0}, &fixture.y_rings, &fixture.x_rings);
+    return make_protected_ring_queries(rings, fixture.node_at(row).chip_id);
 }
 
 // --- Node Y=2: an ex4 express node ---

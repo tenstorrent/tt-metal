@@ -13,8 +13,8 @@
   and receives the loop handoff (pass 1's KVPE rows and top-k sets); a stage ending on an earlier pass (G1) sends it;
 * media (first rank, eager): image rows read from the media embedding store replace the token embeddings at the
   chunk's media refs before the first layer, with the 1D (``by_position``) splice of ``common/prefill/media``, since it
-  embeds with DeepSeek's ``TtParallelEmbedding``. The rows are the GLM-5.3-Flash tower's at 6144
-  (``glm53_flash/multimodal``).
+  embeds with DeepSeek's ``TtParallelEmbedding``. The rows are GLM-5.4's vision tower's
+  (``glm53_flash/multimodal/media.py``).
 """
 
 from __future__ import annotations

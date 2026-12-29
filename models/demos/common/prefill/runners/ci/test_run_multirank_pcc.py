@@ -340,6 +340,7 @@ class MultirankPccHarnessTests(unittest.TestCase):
             "glm53_mtp_kv_share.json",
             "glm53_mtp_kv_share_packed.json",
             "glm54.json",
+            "glm54_mtp_kv_share.json",
             "mistral_large_4_4x4.json",
         ):
             shutil.copyfile(REPO / MANIFESTS / name, manifest_dir / name)
@@ -1309,7 +1310,7 @@ class MultirankPccHarnessTests(unittest.TestCase):
         launch = self.one_record(records, "runner_launch")["args"]
         self.assertTrue(launch[launch.index("--mesh-graph-descriptor") + 1].endswith("ci/sc4_mgd.textproto"))
         runner = self.one_record(records, "runner")["env"]
-        self.assertTrue(runner["PREFILL_MANIFEST"].endswith("manifests/glm54.json"))
+        self.assertTrue(runner["PREFILL_MANIFEST"].endswith("manifests/glm54_mtp_kv_share.json"))
         # The production split is the runner's default over the 106 passes: no layer counts, no 4x4 layout.
         for key in ("PREFILL_SP", "PREFILL_TP", "PREFILL_PP_LAYER_COUNTS", "PREFILL_NUM_LAYERS"):
             self.assertNotIn(key, runner, key)
@@ -1333,9 +1334,9 @@ class MultirankPccHarnessTests(unittest.TestCase):
             self.assertIn(r"export GLM54_HF_MODEL=/weka/released\ checkpoint;", command)
             self.assertIn(r"export PREFILL_TTNN_CACHE=/weka/released\ cache;", command)
             self.assertNotIn("TT_GLM53_MTP_TTNN_CACHE", command)
-        # GLM-5.3's production MTP settings, on both sides.
+        # One computed MTP level and seven decode levels, on both sides.
         for env in (runner, producer):
-            self.assertEqual((env["PREFILL_MTP_LEVELS"], env["PREFILL_MTP_DECODE_LEVELS"]), ("1", "4"))
+            self.assertEqual((env["PREFILL_MTP_LEVELS"], env["PREFILL_MTP_DECODE_LEVELS"]), ("1", "7"))
         summary = self.one_record(records, "summary")["args"]
         # 5k, 50k, 100k, 255k, 510k and 1020k into the 204-chunk request.
         self.assertEqual(summary[summary.index("--probe-chunks") + 1], "0,9,19,50,101,203")
@@ -1358,7 +1359,7 @@ class MultirankPccHarnessTests(unittest.TestCase):
         output = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, output)
         runner = self.one_record(records, "runner")["env"]
-        self.assertTrue(runner["PREFILL_MANIFEST"].endswith("manifests/glm54.json"))
+        self.assertTrue(runner["PREFILL_MANIFEST"].endswith("manifests/glm54_mtp_kv_share.json"))
         # One 8x4 stage over all 106 passes: the runner's default, so no layout, layer count or depth override.
         for key in ("PREFILL_SP", "PREFILL_TP", "PREFILL_PP_LAYER_COUNTS", "PREFILL_NUM_LAYERS"):
             self.assertNotIn(key, runner, key)
@@ -1372,7 +1373,7 @@ class MultirankPccHarnessTests(unittest.TestCase):
         for env in (runner, producer):
             self.assertEqual(env["GLM54_HF_MODEL"], "/mnt/weka/model-weights/llm/zai-org/GLM-5.4-BF16")
             self.assertNotIn("PREFILL_TTNN_CACHE", env)
-            self.assertEqual((env["PREFILL_MTP_LEVELS"], env["PREFILL_MTP_DECODE_LEVELS"]), ("1", "4"))
+            self.assertEqual((env["PREFILL_MTP_LEVELS"], env["PREFILL_MTP_DECODE_LEVELS"]), ("1", "7"))
         summary = self.one_record(records, "summary")["args"]
         self.assertEqual(summary[summary.index("--probe-chunks") + 1], "0,9,19,50,101,203")
         self.assertEqual(summary[summary.index("--summary-name") + 1], "glm54_sc1")

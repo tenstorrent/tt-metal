@@ -59,7 +59,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
     TEST_TENSOR_SHAPE(tensor_shape, in0_face_r_dim, FACE_C_DIM, num_faces_r_dim_A, num_faces_c_dim_A);
     const std::uint32_t num_faces = tensor_shape.total_num_faces();
     // Production pool ops store the scaler as 1-row faces; only the first row of each SrcB face reaches the reduce.
-    const std::uint32_t scaler_face_r_dim = in1_face_r_dim;
+    const std::uint32_t scaler_face_r_dim          = in1_face_r_dim;
+    const ckernel::TensorShape scaler_tensor_shape = ckernel::make_tensor_shape(scaler_face_r_dim, FACE_C_DIM, num_faces_r_dim_A, num_faces_c_dim_A);
 
     {
         START_PERF_MEASURE("INIT")
@@ -69,11 +70,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
             formats.unpack_A_dst,
             formats.unpack_B_dst,
             tensor_shape,
-            ckernel::make_tensor_shape(scaler_face_r_dim, FACE_C_DIM, num_faces_r_dim_A, num_faces_c_dim_A),
+            scaler_tensor_shape,
             TILE_SIZE_UNPACK_A,
             TILE_SIZE_UNPACK_B);
         _llk_unpack_tilizeA_B_init_wrapper_<NEGINF_SRCA, RELOAD_B, ZERO_SRCA, ZERO_SRCA_REDUCE>(
-            formats.unpack_A_src, formats.unpack_A_dst, TILE_CNT, num_faces, tensor_shape.face_r_dim, scaler_face_r_dim);
+            formats.unpack_A_src, formats.unpack_A_dst, TILE_CNT, tensor_shape, scaler_tensor_shape);
         PROFILER_SYNC();
     }
 #ifdef ENABLE_LLK_ASSERT
@@ -100,13 +101,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 for (std::uint32_t tile = 0; tile < TILE_CNT; ++tile)
                 {
                     _llk_unpack_tilizeA_B_wrapper_<NEGINF_SRCA, RELOAD_B, ZERO_SRCA, ZERO_SRCA_REDUCE>(
-                        formats.unpack_A_src, tensor_shape.face_r_dim, L1_ADDRESS(buffer_A[0]), L1_ADDRESS(buffer_B[0]), tile, TILE_CNT, num_faces);
+                        formats.unpack_A_src, L1_ADDRESS(buffer_A[0]), L1_ADDRESS(buffer_B[0]), tile, TILE_CNT, tensor_shape);
                 }
             }
         }
         PROFILER_SYNC();
     }
-    _llk_unpack_tilizeA_B_uninit_wrapper_(formats.unpack_A_dst, num_faces, tensor_shape.face_r_dim);
+    _llk_unpack_tilizeA_B_uninit_wrapper_(formats.unpack_A_dst, tensor_shape);
 }
 
 #endif

@@ -6,6 +6,8 @@ refusals, and a chunk whose rows cannot be served failing alone. No device."""
 
 from __future__ import annotations
 
+import importlib.util
+import runpy
 import sys
 import types
 from collections import Counter
@@ -40,15 +42,32 @@ def test_only_glm54_takes_media():
     assert not GLM53Adapter.supports_media
 
 
-@pytest.mark.parametrize("env", ["GLM54_HF_MODEL", "PREFILL_HF_MODEL", None])
-def test_released_checkpoint_refuses_media(monkeypatch, tmp_path, expect_error, env):
-    for key in ("GLM54_HF_MODEL", "PREFILL_HF_MODEL", "GLM53_HF_MODEL"):
+def _runner_globals(monkeypatch, tmp_path, **env):
+    from models.demos.common.prefill import adapter as prefill_adapter
+
+    for key in ("PREFILL_MANIFEST", "GLM54_HF_MODEL", "PREFILL_HF_MODEL"):
         monkeypatch.delenv(key, raising=False)
-    if env:
-        (tmp_path / "config.json").write_text('{"model_type": "glm_loop"}')
-        monkeypatch.setenv(env, str(tmp_path))
-    with expect_error(ValueError, "released checkpoint takes no media"):
-        GLM54Adapter()._new_runtime(mesh_device=None, hf_config=None, params=_params(), runtime_config=None)
+    monkeypatch.setattr(prefill_adapter, "_ADAPTER_INSTANCES", {})
+    monkeypatch.setattr(prefill_adapter, "_ADAPTERS_OF_CONFIG", {})
+    env = {
+        "PREFILL_TTNN_CACHE": "",
+        "TT_METAL_FABRIC_DISABLE_INTERMESH_VC": "1",
+        "PREFILL_MODEL": "glm_5_4",
+        "GLM53_HF_MODEL": str(tmp_path),
+        "PREFILL_MTP_LEVELS": "1",
+        "PREFILL_MEDIA_MAX_REFS": "4",
+        **env,
+    }
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    return runpy.run_path(importlib.util.find_spec("models.demos.common.prefill.runners.prefill_runner").origin)
+
+
+@pytest.mark.parametrize("mtp_levels", [0, 1])
+def test_runner_starts_glm54_with_media(monkeypatch, tmp_path, mtp_levels):
+    runner = _runner_globals(monkeypatch, tmp_path, PREFILL_MTP_LEVELS=str(mtp_levels))
+    assert (runner["MTP_LEVELS"], runner["MEDIA_MAX_REFS"]) == (mtp_levels, 4)
+    assert runner["ADAPTER"]._release_path is None
 
 
 @pytest.mark.parametrize("params", [_params(media_max_refs=0), _params(is_first_rank=False)])
@@ -76,23 +95,16 @@ def test_reader_is_mooncake_then_the_stub_then_refused(monkeypatch, expect_error
         glm_5_4._open_media_reader(SimpleNamespace(hidden_size=64), _params())
 
 
-@pytest.mark.parametrize("release, max_refs", [(False, 4), (True, 0)])
-def test_new_runtime_takes_the_reader_and_closes_it_if_the_build_fails(
-    monkeypatch, tmp_path, expect_error, release, max_refs
-):
+def test_new_runtime_takes_the_reader_and_closes_it_if_the_build_fails(monkeypatch, tmp_path, expect_error):
     for key in ("GLM54_HF_MODEL", "PREFILL_HF_MODEL", "GLM53_HF_MODEL"):
         monkeypatch.delenv(key, raising=False)
-    if release:
-        monkeypatch.setenv("GLM54_HF_MODEL", str(tmp_path))
-    else:
-        (tmp_path / "config.json").write_text('{"model_type": "glm_moe_dsa"}')
-        monkeypatch.setenv("PREFILL_HF_MODEL", str(tmp_path))
+    monkeypatch.setenv("GLM54_HF_MODEL", str(tmp_path))
     reader, built = Mock(), Mock()
     monkeypatch.setattr(glm_5_4, "_open_media_reader", lambda hf_config, params: reader)
     monkeypatch.setattr(glm54_runtime, "TtGlm54Runtime", built)
     monkeypatch.setattr(glm54_runtime.TtGlm54RuntimeConfig, "extend", classmethod(lambda cls, base, **kw: base))
     monkeypatch.setattr(GLM54Adapter, "loop_gate_weights", lambda self, hf_config: [])
-    params = _params(loop_passes=None, media_max_refs=max_refs)
+    params = _params(loop_passes=None)
     kw = dict(mesh_device=None, hf_config=None, params=params, runtime_config=None)
     GLM54Adapter()._new_runtime(**kw)
     assert built.call_args.kwargs["media_embedding_reader"] is reader
@@ -110,6 +122,7 @@ def _runtime(reader=True, **config):
         **{"is_first_rank": True, "use_trace": False, "mtp_levels": 0, "chunk_size": 64, "sp_factor": 2, **config}
     )
     runtime.media_embedding_reader = Mock() if reader else None
+    runtime._media_tables = None
     runtime.model = Mock(receives_loop_handoff=False, sends_loop_handoff=False, media_refs_hook=None)
     return runtime
 
@@ -120,7 +133,6 @@ def _runtime(reader=True, **config):
         ({"is_first_rank": False}, "first rank only"),
         ({"reader": False}, "media_embedding_reader"),
         ({"use_trace": True}, "eagerly only"),
-        ({"mtp_levels": 1}, "MTP"),
     ],
 )
 def test_runtime_refuses_media_refs_it_cannot_splice(expect_error, config, match):
@@ -129,15 +141,22 @@ def test_runtime_refuses_media_refs_it_cannot_splice(expect_error, config, match
 
 
 @pytest.mark.parametrize(
-    "config", [{"reader": False}, {"is_first_rank": False}, {"use_trace": True}, {"mtp_levels": 1}, {}]
+    "config, warms",
+    [
+        ({"reader": False}, False),
+        ({"is_first_rank": False}, False),
+        ({"use_trace": True}, False),
+        ({"mtp_levels": 1}, True),
+        ({}, True),
+    ],
 )
-def test_runtime_warms_the_splice_only_where_it_splices(config):
+def test_runtime_warms_the_splice_only_where_it_splices(config, warms):
     runtime = _runtime(**config)
     runtime._warm_media()
-    if config:
-        runtime.model.warm_media.assert_not_called()
-    else:  # one image over a whole SP rank's 32 positions
+    if warms:  # one image over a whole SP rank's 32 positions
         runtime.model.warm_media.assert_called_once_with([MediaRef(0, 0, 32, stub_media_key(32, 0))], 64)
+    else:
+        runtime.model.warm_media.assert_not_called()
 
 
 def test_runtime_sends_chunk_failures_to_either_sink(monkeypatch):
@@ -171,8 +190,9 @@ def test_release_trace_closes_the_reader_once(monkeypatch, expect_error, failing
     assert released == [runtime, runtime]
 
 
-def test_runtime_arms_the_refs_for_one_forward(monkeypatch, expect_error):
-    runtime = _runtime()
+@pytest.mark.parametrize("mtp_levels", [0, 1])
+def test_runtime_arms_the_refs_for_one_forward(monkeypatch, expect_error, mtp_levels):
+    runtime = _runtime(mtp_levels=mtp_levels)
     seen = []
 
     def forward(self, *args, **kwargs):
