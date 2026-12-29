@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // SFPU op alone on Dest: copy a tile to Dest, exp in place, pack. out = exp(in).
+// PACK lends the Dest section to the SFPU TRISC for the exp.
 // Bindings: dfb::in CONSUMER and dfb::out PRODUCER.
 
 #include <cstdint>
@@ -21,7 +22,7 @@ void kernel_main() {
     DataflowBuffer dfb_out(dfb::out);
     constexpr uint32_t in_id = dfb::in;  // the DFB id is a compile-time constant: it names the tiles' format
     const uint32_t out_id = dfb_out.get_id();
-    using ExpOp = SfpuOp<op::Exp<>, SfpuReg::Dest, Dest<in_id>>;  // exp on Dest tiles copied from in_id
+    using ExpOp = SfpuOp<op::Exp<false>, SfpuReg::Dest, Dest<in_id>>;  // exp on Dest tiles copied from in_id
 
     compute_kernel_hw_startup(in_id, out_id);
     copy_init(in_id);
@@ -36,9 +37,11 @@ void kernel_main() {
             tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
             copy_tile(in_id, /*tile_index=*/0, /*dst_index=*/0);
             tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
-            ExpOp::tile(/*dst_index=*/0);  // exp(Dest[0]) in place
             tile_regs_commit();
             tile_regs_wait();
+            tile_regs_borrow<DstClient::PACK, DstClient::SFPU>();
+            ExpOp::tile(/*dst_index=*/0);  // exp(Dest[0]) in place
+            tile_regs_return<DstClient::PACK, DstClient::SFPU>();
             pack_tile(/*dst_index=*/0, out_id);
             tile_regs_release();
 
