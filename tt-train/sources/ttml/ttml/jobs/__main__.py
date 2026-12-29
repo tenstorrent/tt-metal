@@ -43,8 +43,14 @@ class Progress(JobCallback):
             print(f"training {self.model_name}", flush=True)
 
     def on_step_end(self, trainer, step, *args, **kwargs):
-        loss = args[0] if len(args) > 0 else kwargs.get("loss")
+        raw = args[0] if len(args) > 0 else kwargs.get("loss", kwargs.get("metrics"))
         lr = args[1] if len(args) > 1 else kwargs.get("lr")
+        if isinstance(raw, Mapping):
+            loss = raw.get("train_loss", raw.get("loss"))
+            if lr is None:
+                lr = raw.get("lr")
+        else:
+            loss = raw
         line = _step_label(trainer, step)
         if loss is not None:
             line += f"  loss {float(loss):.4f}"
@@ -103,7 +109,7 @@ def load_config(path: str, max_steps: Optional[int] = None, output_dir: Optional
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = argparse.ArgumentParser(prog="python -m ttml.jobs", description=__doc__.split("\n\n")[0])
+    parser = argparse.ArgumentParser(prog="python -m ttml.jobs", description=(__doc__ or "").split("\n\n")[0])
     parser.add_argument("config", help="YAML file in train.py's layout, with a strategy block (ttml.jobs.config)")
     parser.add_argument(
         "--max-steps", type=int, default=None, help="override training_config.max_steps (and drop num_epochs)"

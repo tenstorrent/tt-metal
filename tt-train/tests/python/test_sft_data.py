@@ -7,8 +7,12 @@ tokenizer."""
 
 from __future__ import annotations
 
+import importlib
 import json
 import logging
+import math
+import sys
+from importlib import metadata
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -53,6 +57,12 @@ def _no_open_device(release_metal_env):
 @pytest.fixture(autouse=True)
 def _isolate_plugin_env(monkeypatch):
     monkeypatch.delenv("TTML_JOBS_PLUGINS", raising=False)
+    real_eps = metadata.entry_points
+    monkeypatch.setattr(
+        metadata,
+        "entry_points",
+        lambda *a, **kw: [] if kw.get("group") == "ttml.jobs.plugins" else real_eps(*a, **kw),
+    )
 
 
 def word_tokenizer():
@@ -366,10 +376,52 @@ def test_dataset_metadata_written_validated_and_cleaned_on_overwrite(tmp_path, m
     meta_path = tmp_path / "ckpt-step-2" / DATASET_METADATA
     assert json.loads(meta_path.read_text(encoding="utf-8")) == {"dataset_loader": "SST2"}
 
-    # Overwriting step 2 with no metadata unlinks stale dataset_metadata.json.
+    # Overwriting step 2 with no metadata (or empty {}) unlinks stale dataset_metadata.json.
     ckpts.dataset = SimpleNamespace(metadata=lambda: None)
     ckpts.save(SimpleNamespace(step=2, epoch=0))
     assert not meta_path.exists()
+
+    ckpts.dataset = SimpleNamespace(metadata=lambda: {"dataset_loader": "SST2"})
+    ckpts.save(SimpleNamespace(step=2, epoch=0))
+    ckpts.dataset = SimpleNamespace(metadata=lambda: {})
+    ckpts.save(SimpleNamespace(step=2, epoch=0))
+    assert not meta_path.exists()
+
+    # Symlink at dataset_metadata.json is replaced atomically (never written through) and dangling symlinks unlinked.
+    ext_target = tmp_path / "external_meta.json"
+    ext_target.write_text('{"keep": true}', encoding="utf-8")
+    meta_path.symlink_to(ext_target)
+    ckpts.dataset = SimpleNamespace(metadata=lambda: {"dataset_loader": "Alpaca"})
+    ckpts.save(SimpleNamespace(step=2, epoch=0))
+    assert not meta_path.is_symlink() and json.loads(meta_path.read_text()) == {"dataset_loader": "Alpaca"}
+    assert json.loads(ext_target.read_text()) == {"keep": True}
+
+    meta_path.unlink()
+    meta_path.symlink_to(tmp_path / "nonexistent_target.json")
+    ckpts.dataset = SimpleNamespace(metadata=lambda: None)
+    ckpts.save(SimpleNamespace(step=2, epoch=0))
+    assert not meta_path.is_symlink() and not meta_path.exists()
+
+    # SFTStrategy.prepare() rejects invalid dataset.metadata() pre-device before opening a mesh.
+    from jobs_test_helpers import job_config, refused_before_device, restore_registries, snapshot_registries
+    from ttml.jobs import register_model_provider
+
+    saved_regs = snapshot_registries()
+    try:
+        register_model_provider(
+            "meta_stub_model",
+            type("M", (), {"exports_hf": False, "base_model": None, "tokenizer": None, "__init__": lambda s, *a: None}),
+        )
+        bad_ds = SimpleNamespace(
+            train_examples=lambda: [{"input_ids": [1, 2], "labels": [1, 2]}] * 2,
+            validation_examples=lambda: None,
+            metadata=lambda: {"bad": float("nan")},
+        )
+        bad_meta_cfg = job_config(out=tmp_path / "prep_meta", fmt="tt", lora=False)
+        bad_meta_cfg["training_config"]["sft_config"]["model"] = {"provider": "meta_stub_model"}
+        refused_before_device(bad_meta_cfg, ValueError, "not finite", expect_error, dataset=bad_ds)
+    finally:
+        restore_registries(saved_regs)
 
     # Existing directory at dataset_metadata.json is refused before writing state.
     saved_calls.clear()
@@ -467,10 +519,33 @@ def test_cli_load_config_progress_and_cleanup_on_error(tmp_path, monkeypatch, ca
         main([str(cfg_p)])
     assert cleaned == [True]
 
+    # CustomProvider expands `~` and handles literal paths containing glob metacharacters (`[`, `]`).
+    bracket_dir = tmp_path / "dir[1]"
+    bracket_dir.mkdir()
+    bracket_file = _jsonl(
+        bracket_dir / "train.jsonl", [{"instruction": "add two numbers", "input": "1 2", "output": "3"}]
+    )
+    monkeypatch.setenv("HOME", str(tmp_path))
+    tilde_prov = CustomProvider({"train_path": "~/dir[1]/train.jsonl"}, word_tokenizer(), max_sequence_length=64)
+    assert len(tilde_prov.train_examples()) == 1 and bracket_file.is_file()
+
+    # Progress.on_step_end handles specialized-trainer dict and metrics= payloads without crashing.
+    from ttml.jobs.__main__ import Progress
+
+    prog = Progress("demo")
+    fake_tr = SimpleNamespace(config=SimpleNamespace(max_steps=4))
+    prog.on_step_end(fake_tr, 1, {"train_loss": 0.9, "lr": 1e-4})
+    prog.on_step_end(fake_tr, 2, metrics={"loss": 0.5})
+
     monkeypatch.syspath_prepend(str(tmp_path))
     (tmp_path / "broken_bringup.py").write_text("raise ImportError('not on this machine')\n", encoding="utf-8")
-    with expect_error(PluginError, "plug-in 'broken_bringup' .* failed to load: not on this machine"):
-        main([str(tmp_path / "unread.yaml"), "--plugin", "broken_bringup"])
+    importlib.invalidate_caches()
+    try:
+        with expect_error(PluginError, "plug-in 'broken_bringup' .* failed to load: not on this machine"):
+            main([str(tmp_path / "unread.yaml"), "--plugin", "broken_bringup"])
+    finally:
+        sys.modules.pop("broken_bringup", None)
+        sys.path_importer_cache.pop(str(tmp_path), None)
 
 
 @pytest.mark.requires_device
@@ -505,6 +580,8 @@ def test_the_command_line_runs_a_config(tmp_path, capsys):
     assert "step 2/2" in out and "validation loss" in out
     assert not (tmp_path / "unused").exists(), "--output-dir must override checkpoint_dir"
     checkpoint = tmp_path / "out" / "ckpt-step-2"
-    assert (checkpoint / "trainer_state.json").is_file()
+    state = json.loads((checkpoint / "trainer_state.json").read_text(encoding="utf-8"))
+    assert math.isfinite(state["train_loss"]) and state["train_loss"] > 0
+    assert math.isfinite(state["val_loss"]) and state["val_loss"] > 0
     assert json.loads((checkpoint / "dataset_metadata.json").read_text()) == {"dataset_loader": "Alpaca"}
     assert (checkpoint / "adapter_model.safetensors").is_file()

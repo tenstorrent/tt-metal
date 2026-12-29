@@ -25,6 +25,7 @@ The templates are the inference contract: tt-inference-server sends these exact 
 
 from __future__ import annotations
 
+import glob
 import logging
 from pathlib import Path
 from string import Template
@@ -69,7 +70,7 @@ def tokenize_example(tokenizer: Any, prompt: str, response: str) -> Example:
     ``labels[t]`` is the next-token target of position ``t``, as ``sft_collate_fn`` scores it: the response's tokens
     and its EOS, each at the position before it (the prompt's last position predicts the response's first token);
     ``-100`` where the target is a prompt token, and at the last position, which has no next token."""
-    from ttml.common.utils import validate_int_arg
+    from ttml.common.utils import UINT32_MAX, validate_int_arg
 
     eos_raw = getattr(tokenizer, "eos_token_id", None)
     if eos_raw is None:
@@ -78,8 +79,8 @@ def tokenize_example(tokenizer: Any, prompt: str, response: str) -> Example:
         eos_id = validate_int_arg(eos_raw, "eos_token_id")
     except TypeError:
         raise ValueError(f"tokenizer.eos_token_id must be an integer, got {eos_raw!r}") from None
-    if eos_id < 0 or eos_id > 2**32 - 1:
-        raise ValueError(f"tokenizer.eos_token_id must be in [0, {2**32 - 1}], got {eos_id}")
+    if eos_id < 0 or eos_id > UINT32_MAX:
+        raise ValueError(f"tokenizer.eos_token_id must be in [0, {UINT32_MAX}], got {eos_id}")
     prompt_ids = list(tokenizer(prompt, truncation=False, padding=False)["input_ids"])
     if not prompt_ids:
         raise ValueError("prompt tokenized to zero tokens; cannot align next-token response labels")
@@ -333,7 +334,9 @@ class CustomProvider(PromptResponseProvider):
     def _read(self, path: str):
         from datasets import load_dataset
 
-        return load_dataset(self.settings.reader_for(path), data_files={"split": str(path)}, split="split")
+        expanded = Path(path).expanduser()
+        target = glob.escape(str(expanded)) if glob.has_magic(str(expanded)) and expanded.exists() else str(expanded)
+        return load_dataset(self.settings.reader_for(str(expanded)), data_files={"split": target}, split="split")
 
     def raw_splits(self):
         settings = self.settings

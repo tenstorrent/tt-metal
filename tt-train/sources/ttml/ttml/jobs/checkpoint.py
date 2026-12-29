@@ -619,8 +619,8 @@ class Checkpoints:
         }
         if checked_meta is not None:
             _write_json_atomic(meta_path, checked_meta)
-        elif meta_path.is_symlink() or meta_path.is_file():
-            meta_path.unlink()
+        else:
+            _unlink_if_file(meta_path)
         _write_json_atomic(directory / TRAINER_STATE, state)
         if settings.keep_last is not None:
             keep_resolved = directory.resolve()
