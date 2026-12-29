@@ -39,6 +39,51 @@ constexpr float SILU_BF16_UNSCALE = __builtin_ldexpf(1.0f, -SILU_BF16_SHIFT);  /
 // steps a, the constant loads, the predicated numerator and the increment of dst_reg. The steps a of the next row run
 // in this trip. Therefore, xl is carried to the next trip. The last trip has no next row and loads its own row again,
 // since the row after it lies past the face. Moving a statement makes the kernel slower.
+
+// One row of the bf16 arm. xl is step a of this row; the result is step a of the next row. LAST is true for the
+// last row of a call, which has no next row and loads its own row again. LAST is a template parameter so that the
+// load address stays an immediate at any ITERATIONS.
+template <bool LAST>
+sfpi_inline sfpi::vFloat silu_bf16_row(
+    sfpi::vFloat xl, const sfpi::vFloat log2e, const sfpi::vFloat c0, const sfpi::vFloat c1, const sfpi::vFloat c2) {
+    // Steps b, c: k and tk
+    sfpi::vSMag16 ik = sfpi::convert<sfpi::vSMag16>(xl, sfpi::RoundMode::Nearest);
+    sfpi::vFloat kf = sfpi::convert<sfpi::vFloat>(ik, sfpi::RoundMode::Nearest);
+    sfpi::vFloat f = xl - kf;
+    sfpi::vFloat c3 = -0.0751953125f;
+    sfpi::vFloat m1 = f * c3 + c2;
+    sfpi::vFloat m = f * m1 + c1;
+    sfpi::vFloat ureg = SILU_BF16_UNSCALE;
+    sfpi::vFloat frac = f * m + c0;
+    sfpi::vFloat x = sfpi::dst_reg[0];
+    sfpi::vFloat tk = sfpi::setexp(frac, sfpi::as<sfpi::vInt>(ik));
+    // Step c: nx = -(1 + t)
+    sfpi::vFloat nx = tk * ureg + -1.0f;
+    // Step e: numerator for x < 0
+    v_if(x < 0.0f) {
+        x = x * tk;
+        x = x * -SILU_BF16_UNSCALE;
+    }
+    v_endif;
+    // Step d: reciprocal with the load and the sign of the next row between its steps
+    sfpi::vFloat y = sfpi::vConstFloatPrgm1 + sfpi::vConstFloatPrgm0 * nx;
+    sfpi::dst_reg++;
+    y = sfpi::vConstFloatPrgm2 + y * nx;
+    sfpi::vFloat xa = sfpi::dst_reg[LAST ? sfpi::SFP_DESTREG_COUNT - 1 : 0];
+    sfpi::vFloat t = 1.0f + nx * y;
+    sfpi::vFloat na = sfpi::setsgn(xa, 1 /*sgn*/);
+    y = y + y * t;
+    // Step a for the next row
+    sfpi::vFloat biasr = 126.5f + SILU_BF16_SHIFT;
+    // Step e: result
+    x = x * y;
+    sfpi::vFloat xln = na * log2e + biasr;
+    sfpi::vFloat rr = sfpi::convert<sfpi::vFloat16b>(x, sfpi::RoundMode::Nearest);
+    xln = sfpi::max(xln, 0.0f);
+    sfpi::dst_reg[sfpi::SFP_DESTREG_COUNT - 1] = rr;
+    return xln;
+}
+
 template <int ITERATIONS>
 inline void calculate_silu_bf16_dest() {
     const sfpi::vFloat log2e = 1.4426950216293334961f;
@@ -52,44 +97,10 @@ inline void calculate_silu_bf16_dest() {
         xl = sfpi::max(xl, 0.0f);
     }
 #pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        // Steps b, c: k and tk
-        sfpi::vSMag16 ik = sfpi::convert<sfpi::vSMag16>(xl, sfpi::RoundMode::Nearest);
-        sfpi::vFloat kf = sfpi::convert<sfpi::vFloat>(ik, sfpi::RoundMode::Nearest);
-        sfpi::vFloat f = xl - kf;
-        sfpi::vFloat c3 = -0.0751953125f;
-        sfpi::vFloat m1 = f * c3 + c2;
-        sfpi::vFloat m = f * m1 + c1;
-        sfpi::vFloat ureg = SILU_BF16_UNSCALE;
-        sfpi::vFloat frac = f * m + c0;
-        sfpi::vFloat x = sfpi::dst_reg[0];
-        sfpi::vFloat tk = sfpi::setexp(frac, sfpi::as<sfpi::vInt>(ik));
-        // Step c: nx = -(1 + t)
-        sfpi::vFloat nx = tk * ureg + -1.0f;
-        // Step e: numerator for x < 0
-        v_if(x < 0.0f) {
-            x = x * tk;
-            x = x * -SILU_BF16_UNSCALE;
-        }
-        v_endif;
-        // Step d: reciprocal with the load and the sign of the next row between its steps
-        sfpi::vFloat y = sfpi::vConstFloatPrgm1 + sfpi::vConstFloatPrgm0 * nx;
-        sfpi::dst_reg++;
-        y = sfpi::vConstFloatPrgm2 + y * nx;
-        sfpi::vFloat xa = sfpi::dst_reg[d < ITERATIONS - 1 ? 0 : sfpi::SFP_DESTREG_COUNT - 1];
-        sfpi::vFloat t = 1.0f + nx * y;
-        sfpi::vFloat na = sfpi::setsgn(xa, 1 /*sgn*/);
-        y = y + y * t;
-        // Step a for the next row
-        sfpi::vFloat biasr = 126.5f + SILU_BF16_SHIFT;
-        // Step e: result
-        x = x * y;
-        sfpi::vFloat xln = na * log2e + biasr;
-        sfpi::vFloat rr = sfpi::convert<sfpi::vFloat16b>(x, sfpi::RoundMode::Nearest);
-        xln = sfpi::max(xln, 0.0f);
-        sfpi::dst_reg[sfpi::SFP_DESTREG_COUNT - 1] = rr;
-        xl = xln;
+    for (int d = 0; d < ITERATIONS - 1; d++) {
+        xl = silu_bf16_row<false>(xl, log2e, c0, c1, c2);
     }
+    silu_bf16_row<true>(xl, log2e, c0, c1, c2);
 }
 
 // For fp32 arm, below x = -87.34, e^-x is larger than 2^126 and 1 / (1 + e^-x) is subnormal that flushes to 0,
@@ -110,7 +121,7 @@ inline void calculate_silu_bf16_dest() {
 //   b. A trip handles two rows. The first row has x in LREG4 and the second row has x in LREG7. Each row loads the x of
 //      the next row into the other register, which removes the copy of x. The second row of a trip is the same code
 //      with LREG4 and LREG7 swapped. It is not recorded in the replay buffer. If ITERATIONS is odd, one row is left
-//      after the last trip.
+//      after the last trip. The last row of a call has no next row and loads its own row again.
 //   c. The polynomial for e^-f uses c2 = 0.5 and a c5 that fp16 holds exactly. Each of the two takes one SFPLOADI
 //      instead of two. c3 and c4 are fitted for these two values. The error of the polynomial is 0.09 * 2^-24.
 //   d. At the start of a call, the load of -ln2_hi sits between the first multiply and the rounding. An SFPNOP would
@@ -228,7 +239,7 @@ inline void calculate_silu_fp32_dest() {
         } else {
             silu_fp32_first_row_head<false>();
         }
-        silu_fp32_row_rest<p_sfpu::LREG4, p_sfpu::LREG7>(false);
+        silu_fp32_row_rest<p_sfpu::LREG4, p_sfpu::LREG7>(false /*last*/);
         // The next row: x is already in place and needs no copy.
         silu_fp32_row_head<p_sfpu::LREG7, p_sfpu::LREG4>();
         silu_fp32_row_rest<p_sfpu::LREG7, p_sfpu::LREG4>(d + 2 == ITERATIONS);
@@ -236,7 +247,7 @@ inline void calculate_silu_fp32_dest() {
     if constexpr (ITERATIONS % 2 == 1) {
         // An odd count ends with one more row of the first kind.
         silu_fp32_first_row_head<ITERATIONS == 1>();
-        silu_fp32_row_rest<p_sfpu::LREG4, p_sfpu::LREG7>(true);
+        silu_fp32_row_rest<p_sfpu::LREG4, p_sfpu::LREG7>(true /*last*/);
     }
 }
 
