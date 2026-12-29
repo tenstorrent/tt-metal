@@ -39,7 +39,7 @@ from ttml.common.utils import repeat_interleave
 
 from .disaggregated_weight_bridge import DisaggregatedWeightSender, WeightTransferStats
 from .http_client import http_json, wait_for_http_health
-from .http_rollout_codec import generate_tokens, resolve_protocol
+from .http_rollout_codec import generate_tokens, resolve_protocol, service_root_url
 
 logger = logging.getLogger(__name__)
 
@@ -64,9 +64,9 @@ class HttpSyncStats:
 def wait_for_worker_ready(
     worker_url: str, *, timeout_s: float = 180.0, poll_interval_s: float = 0.25
 ) -> Dict[str, Any]:
-    """Poll ``GET {worker_url}/health`` until HTTP 200."""
+    """Poll ``GET {service_root_url(worker_url)}/health`` until HTTP 200."""
     return wait_for_http_health(
-        worker_url,
+        service_root_url(worker_url),
         service_name="Rollout worker",
         timeout_s=timeout_s,
         poll_interval_s=poll_interval_s,
@@ -116,7 +116,9 @@ class HttpRolloutClient:
             raise ValueError(f"request_timeout_s must be > 0, got {request_timeout_s!r}")
 
         self.worker_url = worker_url.rstrip("/")
-        self.control_url = (control_url or worker_url).rstrip("/")
+        self.worker_url = worker_url.rstrip("/")
+        self._worker_root_url = service_root_url(self.worker_url)
+        self.control_url = (control_url or self._worker_root_url).rstrip("/")
         self.agent_orchestrator_url = agent_orchestrator_url.rstrip("/") if agent_orchestrator_url else None
         self._env_id = str(env_id)
         self._max_turns = int(max_turns)
@@ -268,7 +270,7 @@ class HttpRolloutClient:
         )
         pause_s = time.perf_counter() - t0
 
-        committed = False
+        commit_attempted = False
         pre_commit_result: Any = None
         try:
             if dst_slot is None:
@@ -284,15 +286,20 @@ class HttpRolloutClient:
                 if remote_ver is not None:
                     if isinstance(remote_ver, bool):
                         raise RuntimeError(f"/pause_generation returned invalid bool 'weight_version': {pause_resp!r}")
-                    self._version_offset = max(0, int(remote_ver) + 1 - version)
+                    pending_offset = max(0, int(remote_ver) + 1 - version)
                 else:
-                    self._version_offset = 0
-            wire_version = version + self._version_offset
+                    pending_offset = 0
+            else:
+                pending_offset = self._version_offset
+                if version + pending_offset <= self._last_wire_version:
+                    pending_offset = self._last_wire_version + 1 - version
+            wire_version = version + pending_offset
 
             if pre_commit_fn is not None:
                 pre_commit_result = pre_commit_fn(landing_slot)
 
             t0 = time.perf_counter()
+            commit_attempted = True
             http_json(
                 f"{self.control_url}/commit_weights",
                 {"slot": landing_slot, "weight_version": wire_version},
@@ -302,21 +309,23 @@ class HttpRolloutClient:
             commit_s = time.perf_counter() - t0
 
             # Record committed version immediately so post-commit failures never reuse wire_version.
-            committed = True
+            self._version_offset = pending_offset
             self._last_logical_version = version
             self._last_wire_version = wire_version
             self._pushed_once = True
 
             t0 = time.perf_counter()
-            http_json(
-                f"{self.worker_url}/flush_cache",
+            flush_resp = http_json(
+                f"{self._worker_root_url}/flush_cache",
                 {},
                 method="POST",
                 timeout_s=self._request_timeout_s,
             )
+            if flush_resp.get("status") == "error" or flush_resp.get("ok") is False:
+                raise RuntimeError(f"/flush_cache reported failure: {flush_resp!r}")
             flush_s = time.perf_counter() - t0
         except BaseException:
-            if not committed:
+            if not commit_attempted:
                 try:
                     http_json(
                         f"{self.control_url}/resume_generation",
@@ -337,10 +346,11 @@ class HttpRolloutClient:
                     )
             else:
                 logger.error(
-                    "Weight version %d (wire=%d) was committed, but /flush_cache failed; "
-                    "leaving rollout worker paused to avoid serving new weights against stale KV cache.",
+                    "Weight version %d (wire=%d) commit was attempted before failure; "
+                    "leaving rollout worker paused to avoid serving new or partially committed weights "
+                    "against a stale KV cache.",
                     version,
-                    self._last_wire_version,
+                    wire_version,
                 )
             raise
 

@@ -551,3 +551,64 @@ def test_grpo_trainer_build_rollout_client_policy_and_batch_source(monkeypatch, 
             srv.shutdown()
             srv.server_close()
             thr.join(timeout=5.0)
+
+
+def test_http_worker_info_strips_openai_endpoint_and_validates_boolq_yaml(expect_error):
+    import yaml
+
+    yaml_path = os.path.join(
+        os.path.dirname(__file__),
+        "..",
+        "..",
+        "configs",
+        "training_configs",
+        "grpo_boolq_llama_1b_http_rollout.yaml",
+    )
+    with open(yaml_path, encoding="utf-8") as f:
+        cfg_dict = yaml.safe_load(f)
+    parsed = get_grpo_config(cfg_dict, total_devices=1)
+    assert parsed.rollout_backend == "http_remote_sync"
+    assert parsed.per_device_train_batch_size % parsed.num_generations == 0
+
+    seen_paths: List[str] = []
+
+    class _OpenAIOnlyHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return None
+
+        def do_GET(self) -> None:  # noqa: N802
+            seen_paths.append(self.path)
+            if self.path == "/v1/models":
+                raw = json.dumps({"data": [{"id": "served-policy"}]}).encode("utf-8")
+                self.send_response(200)
+            else:
+                raw = b"not found"
+                self.send_response(404)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv, thr, base_url = _serve_http(_OpenAIOnlyHandler)
+    dummy_sender = types.SimpleNamespace(summary=types.SimpleNamespace(num_chunks=1, total_bytes=2048))
+    try:
+        _validate_http_worker_info(
+            f"{base_url}/v1/completions",
+            sender=dummy_sender,
+            model_source="/tmp/local-ckpt",
+            timeout_s=5.0,
+            expected_model_name="served-policy",
+        )
+        assert seen_paths == ["/get_server_info", "/v1/models"]
+
+        with expect_error(ValueError, "model mismatch"):
+            _validate_http_worker_info(
+                f"{base_url}/v1/completions",
+                sender=dummy_sender,
+                model_source="/tmp/local-ckpt",
+                timeout_s=5.0,
+                expected_model_name="wrong-policy",
+            )
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thr.join(timeout=5.0)
