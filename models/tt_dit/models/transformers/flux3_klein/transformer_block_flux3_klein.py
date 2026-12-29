@@ -37,13 +37,12 @@ _WH_SWEPT_CHUNKS = {
     4096: {0: (128, 256), 512: (128, 256), 1024: (96, 256), 2048: (96, 256), 4096: (96, 256)},
 }
 # (image, reference, text) rows where a reference-length sweep beat the default; the others measured best at it.
-# The 4096-text rows were swept on 68 cores, the 512-text rows on 64.
+# The 4096-text rows were swept on 68 cores, the 512-text rows on 64. Below 4096x4096 (the streaming path) a 160-row q
+# chunk intermittently deadlocks the ring SDPA K/V chain (2048x2048 + a 16384-token reference: 3 hangs in ~22
+# requests, 0 in 120 at 128), so those lengths take the default (128, 512).
 _WH_REFERENCE_CHUNKS = {
     (4096, 4096, 512): (128, 256),
-    (16384, 16384, 512): (160, 512),
-    (4096, 4096, 4096): (160, 512),
     (4096, 16384, 4096): (96, 512),
-    (16384, 16384, 4096): (160, 512),
 }
 WH_RING_SDPA_CHUNKS = {
     -1: (128, 512),
