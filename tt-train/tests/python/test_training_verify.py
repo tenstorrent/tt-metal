@@ -17,14 +17,36 @@ import uuid
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Optional
 
 import ml_dtypes
 import numpy as np
 import pytest
 
-from ttml.jobs import register_model_provider, register_preset, register_trainable_model
+from ttml.jobs import Block, EmptyOptions, register_model_provider, register_preset, register_trainable_model
 from ttml.jobs.verify import main, verify_model
 from ttml.models import Llama
+
+
+class _NestedOpts(Block):
+    nested: Optional[dict[str, str]] = None
+    preset_only: Optional[str] = None
+
+
+class _PresetOnlyOpts(Block):
+    preset_only: Optional[str] = None
+
+
+class _CustomOpts(Block):
+    tag: Optional[str] = None
+
+
+class _ScaleLossOpts(Block):
+    scale: float = 1.0
+
+
+class _RecordingOpts(Block):
+    k: Optional[str] = None
 
 safetensors_numpy = pytest.importorskip("safetensors.numpy")
 pytest.importorskip("transformers")
@@ -306,6 +328,7 @@ def test_aliases_prepare_load_slice_rows_and_host_device_check_guards(hf_dir, tm
     from ttml.formats import hf as hf_mod
 
     class _NoLoadedProvider:
+        Options = EmptyOptions
         exports_hf = True
 
         def __init__(self, settings, mesh):
@@ -434,6 +457,7 @@ def test_aliases_prepare_load_slice_rows_and_host_device_check_guards(hf_dir, tm
 
     # 4. Non-HF provider (exports_hf=False) reports N/A for HF layout check.
     class _NonHfProvider:
+        Options = EmptyOptions
         exports_hf = False
         tokenizer = None
         base_model = None
@@ -449,10 +473,11 @@ def test_aliases_prepare_load_slice_rows_and_host_device_check_guards(hf_dir, tm
     # 5. Nested frozen Preset.model_options (MappingProxyType) does not crash apply_preset, and --model-provider hf
     #    overriding a preset that pins another provider does not inherit that other provider's model.options.
     class _NestedOptsProvider(HfModelProvider):
-        Options = None
+        Options = _NestedOpts
 
         def __init__(self, settings, mesh):
-            assert settings.options == {"nested": {"k": "v"}}
+            if settings.options.nested is not None:
+                assert settings.options.nested == {"k": "v"}
             super().__init__(replace(settings, provider="hf", options={}, model_type="llama"), mesh)
 
     register_model_provider("nested_prov", _NestedOptsProvider)
@@ -499,10 +524,10 @@ def test_aliases_prepare_load_slice_rows_and_host_device_check_guards(hf_dir, tm
     seen_preset_only: list[dict] = []
 
     class _PresetOnlyProvider(HfModelProvider):
-        Options = None
+        Options = _PresetOnlyOpts
 
         def __init__(self, settings, mesh):
-            seen_preset_only.append(dict(settings.options))
+            seen_preset_only.append(settings.options.model_dump(exclude_none=True))
             super().__init__(replace(settings, provider="hf", options={}, model_type="llama"), mesh)
 
     register_model_provider("preset_only_prov", _PresetOnlyProvider)
@@ -603,12 +628,12 @@ def _register_custom_provider(name: str):
     from ttml.jobs.model import HfModelProvider
 
     class CustomModelProvider(HfModelProvider):
-        Options = None
+        Options = _CustomOpts
 
         def __init__(self, settings, mesh):
             # Pretend the checkpoint's custom model_type maps onto Llama underneath (real model packages build their own
             # AbstractModuleBase + hf_spec). Strip custom options before delegating to HfModelProvider.
-            self.custom_options = dict(settings.options)
+            self.custom_options = settings.options.model_dump(exclude_none=True)
             super().__init__(replace(settings, provider="hf", options={}, model_type="llama"), mesh)
 
     register_model_provider(name, CustomModelProvider)
@@ -736,7 +761,11 @@ def test_check_reuse_aborts_first_job_releases_metal_env_and_runs_second_job(hf_
     # When --preset selects a full fine-tune with precision, optimizer, and loss, _reuse_checks forwards all of them.
     from ttml.jobs import register_loss
 
-    register_loss("verify_test_loss", lambda opts, ctx: lambda logits, batch: logits)
+    def _verify_test_loss(opts, ctx):
+        return lambda logits, batch: logits
+
+    _verify_test_loss.Options = _ScaleLossOpts
+    register_loss("verify_test_loss", _verify_test_loss)
     register_preset(
         {
             "preset": {
@@ -937,11 +966,11 @@ def test_presets_apply_checks_model_options_empty_tp_options_empty_lora_and_mult
     tp_seen_opts: list[dict] = []
 
     class _RecordingProvider(HfModelProvider):
-        Options = None
+        Options = _RecordingOpts
 
         def __init__(self, settings, mesh):
             if mesh.tensor_parallel:
-                tp_seen_opts.append(dict(settings.options))
+                tp_seen_opts.append(settings.options.model_dump(exclude_none=True))
             super().__init__(replace(settings, provider="hf", options={}, model_type="llama"), mesh)
 
     register_model_provider("rec_tp_prov", _RecordingProvider)
@@ -1171,7 +1200,7 @@ def test_presets_apply_checks_model_options_empty_tp_options_empty_lora_and_mult
         assert compat_checks["its presets apply to a job"].ok is True, compat_checks["its presets apply to a job"]
 
         class _NoLoraCheckProvider(HfModelProvider):
-            Options = None
+            Options = EmptyOptions
 
             def __init__(self, settings, mesh):
                 # Simulates an external provider calling hf.check() only (ignoring settings.lora.target_modules).
