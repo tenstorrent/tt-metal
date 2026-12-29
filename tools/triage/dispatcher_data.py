@@ -118,8 +118,8 @@ class DispatcherData:
     ):
         self.inspector_data = inspector_data
         self.metal_device_id_mapping = metal_device_id_mapping
-        self.programs = inspector_data.getPrograms().programs
-        self.kernels = {kernel.watcherKernelId: kernel for program in self.programs for kernel in program.kernels}
+        # All programs only without RPC: over RPC they can exceed capnp's message limit.
+        self._kernels: dict | None = None
         self.use_rpc_kernel_find = True
 
         # Caches that are populated on demand
@@ -283,9 +283,12 @@ class DispatcherData:
                 return self.inspector_data.getKernel(watcher_kernel_id).kernel
             except Exception:
                 pass
-        if watcher_kernel_id in self.kernels:
+        if self._kernels is None:
+            programs = self.inspector_data.getPrograms().programs
+            self._kernels = {kernel.watcherKernelId: kernel for program in programs for kernel in program.kernels}
+        if watcher_kernel_id in self._kernels:
             self.use_rpc_kernel_find = False
-            return self.kernels[watcher_kernel_id]
+            return self._kernels[watcher_kernel_id]
         raise TTTriageError(f"Kernel {watcher_kernel_id} not found in inspector data.")
 
     @staticmethod
