@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import replace
 from functools import cached_property
 from pathlib import Path
 
@@ -33,15 +32,10 @@ from models.demos.deepseek_v3_d_p.tt.runners.kv_caches import MlaKvCaches
 
 # The placements that visit the loop's stages twice (tt/glm54/visits.md), by PREFILL_VISIT_PLAN: the first layers of the
 # stages after the first, and each visit's round after its chunk's admission. A chunk is admitted every two rounds, so a
-# loop stage alternates between its passes. glm54_pp8's return through host memory has one round to arrive.
+# loop stage alternates between its passes. The return through host memory has one round to arrive.
 VISIT_INTERVAL = 2
 VISIT_PLANS = {
-    "glm54_pp2": dict(cuts=(40,), starts=(0, 1, 3, 4), host_return=False),
-    "glm54_pp8": dict(
-        cuts=(13, 26, 33, 40, 47, 54, 66),
-        starts=(0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12),
-        host_return=True,
-    ),
+    "glm54_pp8": dict(cuts=(13, 26, 33, 40, 47, 54, 66), starts=(0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12)),
 }
 
 
@@ -154,7 +148,7 @@ class GLM54Adapter(GLM53Adapter):
         placement = VISIT_PLANS[name]
         config = glm_5_4_hf_config()
         plan = owner_visits(pass_schedule(config), config.indexer_types, placement["cuts"])
-        return streamed(replace(plan, host_return=placement["host_return"]), VISIT_INTERVAL, placement["starts"])
+        return streamed(plan, VISIT_INTERVAL, placement["starts"])
 
     def layer_split_boundaries(self, num_layers: int) -> set:
         """Rank starts in pass positions: any but inside a loop pass."""

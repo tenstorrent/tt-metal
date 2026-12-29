@@ -710,7 +710,6 @@ def build_d2d_pipeline_endpoints(
     inbound_tail: tuple = (),
     outbound_tail: tuple = (),
     link: tuple[int, int] | None = None,
-    sender_lanes: int = 2,
 ):
     # extra_specs: global specs of further segments sent with the activation, sharded like the H2D ids.
     # inbound_tail / outbound_tail: (spec, mapper config) segments after those, in one direction only;
@@ -745,7 +744,6 @@ def build_d2d_pipeline_endpoints(
             inbound_tail,
             outbound_tail,
             revisits=link is not None,
-            sender_lanes=sender_lanes,
         )
     sender_rank = single_peer(in_pairs, mesh_rows, "inbound", rank)
     receiver_rank = single_peer(out_pairs, mesh_rows, "outbound", rank)
@@ -785,7 +783,6 @@ def build_d2d_pipeline_endpoints(
             sender_rank=rank,
             receiver_rank=receiver_rank,
             fabric_link_group=D2D_OUTBOUND_LINK_GROUP,
-            max_sender_lanes=sender_lanes,
             **_common(outbound_planes, outbound_tail),
         )
     logger.info(
@@ -810,7 +807,6 @@ def _build_row_block_endpoints(
     inbound_tail,
     outbound_tail,
     revisits=False,
-    sender_lanes=2,
 ):
     """A boundary between stages with different host counts: one D2D service per peer, each over the mesh rows this
     rank shares with that peer (StageLayout.boundary_pairs), all on the whole stage mesh (row_block_segment)."""
@@ -854,7 +850,6 @@ def _build_row_block_endpoints(
                 sender_rank=rank,
                 receiver_rank=pair.receiver_rank,
                 fabric_link_group=D2D_OUTBOUND_LINK_GROUP,
-                max_sender_lanes=sender_lanes,
                 **_kwargs(outbound_planes, outbound_tail, tuple(pair.rows)),
             )
         )
@@ -1134,6 +1129,10 @@ class _HostReturn:
         pairs = layout.boundary_pairs(source, mesh_rows, receiver_stage=target)
         (receiver,) = {p.receiver_rank for p in pairs}  # One host drives the whole receiving stage.
         rows = tuple(layout.host_rows(rank, mesh_rows))
+        # This host's chips. It cannot wait for an event on the other host's.
+        self.chips = ttnn.MeshCoordinateRange(
+            ttnn.MeshCoordinate(rows[0], 0), ttnn.MeshCoordinate(rows[1] - 1, GLOBAL_MESH_SHAPE[1] - 1)
+        )
         # Shorter than the visit watch, so a lost link fails the visit and the epoch still drains.
         self.timeout = 0.8 * float(os.environ.get(TIMEOUT_ENV, DEFAULT_TIMEOUT_S))
 
@@ -1184,7 +1183,7 @@ class _HostReturn:
         lane = self.sender.acquire(record, self.timeout)
         for src, dst in zip(segments, self.hosts[lane], strict=True):
             ttnn.copy_device_to_host_tensor(src, dst, blocking=False)
-        done = ttnn.record_event(self.mesh)
+        done = ttnn.record_event(self.mesh, device_range=self.chips)
         self.sender.post(record, lambda: ttnn.event_synchronize(done))
 
     def take(self, chunk, inbox) -> int:
@@ -1249,8 +1248,6 @@ class _VisitIO:
                 rows,
                 width,
                 link=link,
-                # A loop return over the fabric needs a router of its own beside each forward link.
-                sender_lanes=1 if any(b < a for a, b in plan.links) else 2,
                 extra_specs=mtp_specs,
                 inbound_tail=tuple(tail),
                 outbound_tail=tuple(tail),
@@ -1262,7 +1259,7 @@ class _VisitIO:
             )
             (self.tx if inbound is None else self.rx)[link] = outbound or inbound, sock
         self.inbox = {i: runtime.visit_inputs(i) for i, v in enumerate(plan.visits) if i and v.stage == self.stage}
-        if plan.host_return and self.stage in {plan.visits[i].stage for i in (plan.host_visit - 1, plan.host_visit)}:
+        if self.stage in {plan.visits[i].stage for i in (plan.host_visit - 1, plan.host_visit)}:
             segments = [runtime.make_placeholder_activation(), *(runtime._mtp_zero_ids() if MTP_LEVELS else ())]
             self.returns = _HostReturn(plan, layout, rank, self.mesh, segments)
 

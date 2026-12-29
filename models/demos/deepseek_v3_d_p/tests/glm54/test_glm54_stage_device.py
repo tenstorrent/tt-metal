@@ -730,7 +730,7 @@ class _VisitConfig(GLM54ReducedConfig):
     NUM_LAYERS = 8
     LOOP_FIRST_LAYER = 2
     LOOP_LAST_LAYER = 5
-    INDEX_TOPK_PATTERN = "FSFFSFFS"  # The second stage starts inside the loop's second top-k group.
+    INDEX_TOPK_PATTERN = "FSFFSFFS"  # The third stage starts inside the loop's second top-k group.
 
 
 def _random_mtp(monkeypatch, tmp_path, config, model_cfg, state_dict):
@@ -784,8 +784,7 @@ def _mtp_planes(rig, name, chunks) -> list[torch.Tensor]:
 # Several models with MTP share this mesh, which takes more semaphores than the one model a serving mesh holds.
 @_mesh_8x4(2 * GLM54Adapter.l1_small_size)
 @pytest.mark.timeout(0)
-@pytest.mark.parametrize("cuts", [pytest.param((4,), id="pp2"), pytest.param((2, 4, 6), id="pp4")])
-def test_glm54_visits_on_device(mesh_device, device_params, num_links, cuts, monkeypatch, tmp_path):
+def test_glm54_visits_on_device(mesh_device, device_params, num_links, monkeypatch, tmp_path):
     """Every eager block and MTP's KV match U. Replay both visits on one model after another lane used the same scratch."""
     from models.demos.common.prefill.runners.visit_plan import owner_visits
     from models.demos.deepseek_v3_d_p.tests.glm54_weights import Glm54Weights
@@ -800,7 +799,7 @@ def test_glm54_visits_on_device(mesh_device, device_params, num_links, cuts, mon
     config.num_hidden_layers = cfg.NUM_LAYERS
     config.loop_first_layer, config.loop_last_layer = cfg.LOOP_FIRST_LAYER, cfg.LOOP_LAST_LAYER
     config.indexer_types = cfg.indexer_types()
-    plan = replace(owner_visits(pass_schedule(config), config.indexer_types, cuts), depth=2)
+    plan = replace(owner_visits(pass_schedule(config), config.indexer_types, (2, 4, 6)), depth=2)
     stages = plan.num_stages
     weights = Glm54Weights(
         glm_random_transformer_state_dict(config, cfg, 8, seed=TOKEN_SEED, share_experts=True),

@@ -1,17 +1,16 @@
 # GLM-5.4 on 4×4 stages that visit the loop twice
 
-GLM-5.4 runs layers 26–53 twice, so its 78 layers make 106 layer passes. `sc1` runs the whole model on one 8×4 stage, and `sc4` gives each pass its own stage. The two placements here split the model over 4×4 stages and run both passes of a loop layer on the same one, so its weights and KV are stored once. A chunk (2,560 tokens) then visits the loop's stages twice. A visit is a consecutive range of passes on one stage.
+GLM-5.4 runs layers 26–53 twice, so its 78 layers make 106 layer passes. `sc1` runs the whole model on one 8×4 stage, and `sc4` gives each pass its own stage. `sc4_rr` splits the model over eight 4×4 stages and runs both passes of a loop layer on the same one, so its weights and KV are stored once. A chunk (2,560 tokens) then visits the loop's stages twice. A visit is a consecutive range of passes on one stage.
 
 | Launcher config | Plan | Layers per stage | Stage order per chunk |
 | --- | --- | --- | --- |
-| `sc1_4x4` | `glm54_pp2` | 0–39, 40–77 | 0, 1, 0, 1 |
 | `sc4_rr` | `glm54_pp8` | 0–12, 13–25, 26–32, 33–39, 40–46, 47–53, 54–65, 66–77 | 0, 1, 2, 3, 4, 5, 2, 3, 4, 5, 6, 7 |
 
-`sc4_rr` has 12 processes: each odd stage spans two hosts.
+It has 12 processes: each odd stage spans two hosts.
 
 ## Order
 
-* The plans are in the GLM-5.4 adapter, the order in `visit_plan.py`. A chunk is admitted every two rounds, and each of its visits has a fixed round after that. Every stage repeats its own order and waits only for its own links, without agreement between ranks.
+* The plan is in the GLM-5.4 adapter, the order in `visit_plan.py`. A chunk is admitted every two rounds, and each of its visits has a fixed round after that. Every stage repeats its own order and waits only for its own links, without agreement between ranks.
 * A stage sends at most once and receives at most once per round. A received chunk waits in the input buffers of the visit that will run it.
 * A chunk's later visits wait for the next chunk's input. The driver must therefore send an empty record before it waits for completions, or the last chunks never finish. The record follows the chunks through every visit and ends the epoch.
 * The driver must wait for all completions of a slot before it reuses the slot.
@@ -25,7 +24,7 @@ GLM-5.4 runs layers 26–53 twice, so its 78 layers make 106 layer passes. `sc1`
 
 ## Return to the first loop stage
 
-`glm54_pp2` returns over the fabric. In `glm54_pp8` that path would cross two busy stages, so stage 5's hosts read the activation from the device and send it over TCP to stage 2's host (`host_return.py`, on `PREFILL_LOOP_RETURN_INTERFACE`).
+Over the fabric the return would cross two busy stages, so stage 5's hosts read the activation from the device and send it over TCP to stage 2's host (`host_return.py`, on `PREFILL_LOOP_RETURN_INTERFACE`).
 
 ## Failures
 
@@ -38,4 +37,4 @@ GLM-5.4 runs layers 26–53 twice, so its 78 layers make 106 layer passes. `sc1`
 * Visits ack layers from the host (`PREFILL_LAYER_ACK_D2H=0`), GLM-5.3 from the device. A device record has no layer ID, and its place in the sequence does not identify it when visits interleave chunks.
 * The CI summary times each visit, not each stage.
 * Media is refused.
-* No golden trace exists for these placements. The launcher checks completions and finite output, not PCC, and has no speed target.
+* No golden trace exists for this placement. The launcher checks completions and finite output, not PCC, and has no speed target.

@@ -24,38 +24,28 @@ from models.demos.deepseek_v3_d_p.tt.runners import output_check
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_4 import GLM54Adapter
 
 
-def pp2(**env):
-    return configured_plan({"PREFILL_VISIT_PLAN": "glm54_pp2", **env}, GLM54Adapter())
+def pp8(**env):
+    return configured_plan({"PREFILL_VISIT_PLAN": "glm54_pp8", **env}, GLM54Adapter())
 
 
-def pp8():
-    return configured_plan({"PREFILL_VISIT_PLAN": "glm54_pp8"}, GLM54Adapter())
-
-
-def test_pp2_owners_run_both_passes():
-    p = pp2()
-    assert [v.stage for v in p.visits] == [0, 1, 0, 1]
-    assert [p.rank_slice(i).num_layers for i in range(2)] == [40, 38]
-    assert [pos for v in p.visits for pos in range(v.start, v.stop)] == list(range(106))
-    for i in range(2):
-        # The second pass of a loop layer completes 28 positions after its first.
-        ids = p.ack_ids(i)
-        assert all(x - 28 in ids for x in ids if 54 <= x < 82)
-    assert [(v.seed, v.gate_input) for v in p.visits] == [(None, False), (38, True), (None, False), (None, False)]
-    assert p.links == ((0, 1), (1, 0)) and p.host_visit is None
-
-
-def test_pp8_loop_stages_run_both_passes():
+def test_loop_stages_run_both_passes():
     p = pp8()
     assert [v.stage for v in p.visits] == [0, 1, 2, 3, 4, 5, 2, 3, 4, 5, 6, 7]
     assert [pos for v in p.visits for pos in range(v.start, v.stop)] == list(range(106))
-    assert [len(p.ack_ids(i)) for i in range(8)] == [13, 13, 14, 14, 14, 14, 12, 12]
+    assert [p.rank_slice(i).num_layers for i in range(8)] == [13, 13, 7, 7, 7, 7, 12, 12]
     assert [(p.rank_slice(i).first_layer, p.rank_slice(i).loop_passes) for i in (1, 2, 5, 6)] == [
         (13, ()),
         (26, (1, 2)),
         (47, (1, 2)),
         (54, ()),
     ]
+    for i in range(2, 6):
+        # The second pass of a loop layer completes 28 positions after its first.
+        ids = p.ack_ids(i)
+        assert ids[7:] == [x + 28 for x in ids[:7]]
+    # Only first passes inherit top-k. The input of the loop travels up to gate 1.
+    assert [v.seed for v in p.visits] == [None, 10, None, 30, 38, 46] + [None] * 6
+    assert [i for i, v in enumerate(p.visits) if v.gate_input] == [3, 4, 5]
 
 
 def test_pp8_returns_through_host_memory():
@@ -70,32 +60,31 @@ def test_pp8_returns_through_host_memory():
 
 
 def test_stream_steps():
-    p = pp2()
-    assert p.depth == 2
-    # Stage 0 admits chunk 2 (round 4) before it runs the second pass of chunk 1 (round 5).
-    steps = p.stream(0)
-    assert [next(steps) for _ in range(6)] == [
-        ((0, 0), None),
-        (None, (2, 0)),
-        ((0, 1), None),
-        ((2, 0), (2, 1)),
-        ((0, 2), None),
-        ((2, 1), (2, 2)),
+    # Stage 3 takes chunk 0's second visit in the round in which it runs chunk 2's first.
+    steps = pp8().stream(3)
+    assert [next(steps) for _ in range(7)] == [
+        (None, (3, 0)),
+        ((3, 0), None),
+        (None, (3, 1)),
+        ((3, 1), None),
+        (None, (3, 2)),
+        ((3, 2), (7, 0)),
+        ((7, 0), (3, 3)),
     ]
 
 
 @pytest.mark.parametrize(
-    "interval,starts,message",
+    "starts,message",
     [
-        (2, (0, 1, 2, 3), "run two visits"),
-        (3, (0, 1, 1, 2), "increasing rounds"),
-        (2, (0, 1, 5, 6), "overwrite a waiting"),
-        (2, (0, 1, 3), "expected 4"),
+        (range(12), "run two visits"),
+        ((0, 1, 1, *range(3, 12)), "increasing rounds"),
+        ((0, 1, 2, 3, 4, 5, 7, 10, 11, 12, 13, 14), "overwrite a waiting"),
+        ((0, 1, 3), "expected 12"),
     ],
 )
-def test_stream_rejects_a_conflicting_order(interval, starts, message, expect_error):
+def test_stream_rejects_a_conflicting_order(starts, message, expect_error):
     with expect_error(ValueError, message):
-        streamed(pp2(), interval, starts)
+        streamed(pp8(), 2, tuple(starts))
 
 
 def test_reverse_seam():
@@ -107,7 +96,7 @@ def test_reverse_seam():
 @pytest.mark.parametrize(
     "override",
     [
-        {"PREFILL_PP_LAYER_COUNTS": "40,38"},
+        {"PREFILL_PP_LAYER_COUNTS": "53,53"},
         {"PREFILL_PP_LAYER_OFFSET": "1"},
         {"PREFILL_VISIT_PLAN": "glm54_pp3"},
         {"PREFILL_NUM_LAYERS": "78"},
@@ -115,7 +104,7 @@ def test_reverse_seam():
 )
 def test_reject_ambiguous_config(override, expect_error):
     with expect_error(ValueError, "PREFILL_|complete pass schedule"):
-        pp2(**override)
+        pp8(**override)
 
 
 class Link:
@@ -202,6 +191,7 @@ def _host_returns(monkeypatch, plan, hosts_per_stage, segments=1):
 
     fakes = dict(
         MeshCoordinate=lambda *at: at,
+        MeshCoordinateRange=lambda first, last: (first, last),
         host_tensor_from_bytes=lambda data, spec: data,
         from_local_host_shards=lambda shards, mesh, topology: shards,
         distributed_context_send_bytes=lambda data, rank, tag: wire.put(data),
@@ -224,6 +214,8 @@ def _host_returns(monkeypatch, plan, hosts_per_stage, segments=1):
 
 def test_host_return_from_two_hosts_keeps_every_chips_bytes(monkeypatch, host_only):
     ends = _host_returns(monkeypatch, pp8(), (1, 1, 1, 1, 1, 2, 1, 1), segments=2)
+    waited = []
+    monkeypatch.setattr(runner.ttnn, "record_event", lambda mesh, device_range: waited.append(device_range))
     receiver, *senders = ends.values()
     for chunk in range(4):
         record = host_return.Record(0, chunk, 0, 0, 32, 0)
@@ -232,18 +224,15 @@ def test_host_return_from_two_hosts_keeps_every_chips_bytes(monkeypatch, host_on
             end.send(record, [[chunk + 1], [chunk + 51]])
         inbox = [[], []]
         assert receiver.take(chunk, inbox) == 0 and inbox == [[chunk + 1], [chunk + 51]]
+    assert waited == [((0, 0), (1, 1)), ((2, 0), (3, 1))] * 4  # Each host waits for its own chips only.
     for end in ends.values():
         end.close()
 
 
-@pytest.mark.parametrize(
-    "plan, fault",
-    [(pp2, None), (pp2, "visit"), (pp2, "idle")]
-    + [(pp8, fault) for fault in (None, "visit", "visit2", "sender", "receiver", "idle")],
-)
-def test_stages_serve_in_order_without_agreement(monkeypatch, host_only, plan, fault, expect_error):
+@pytest.mark.parametrize("fault", [None, "visit", "visit2", "sender", "receiver", "idle"])
+def test_stages_serve_in_order_without_agreement(monkeypatch, host_only, fault, expect_error):
     """Run every stage's serving loop on a host thread. Each follows its own steps and blocks only on its links."""
-    p = plan()
+    p = pp8()
     stages, last = p.num_stages, len(p.visits) - 1
     workers = local()
     barrier = Barrier(stages, timeout=8)
@@ -287,10 +276,9 @@ def test_stages_serve_in_order_without_agreement(monkeypatch, host_only, plan, f
         outputs[i][:] = inputs[0]
         return [outputs[i]]
 
-    returns = _host_returns(monkeypatch, p, (1,) * stages) if p.host_visit else {}
-    if returns:
-        (link,) = returns[2].receiver._links.values()
-        ends = {"receiver": link, "sender": returns[5].sender._sock}
+    returns = _host_returns(monkeypatch, p, (1,) * stages)
+    (link,) = returns[2].receiver._links.values()
+    ends = {"receiver": link, "sender": returns[5].sender._sock}
     links = {edge: Link(stalled, proceed) for edge in p.links}
     outputs = {i: [None] for i in range(len(p.visits))}
     monkeypatch.setattr(runner.ttnn, "distributed_context_allgather_int", gather)
@@ -384,12 +372,13 @@ def test_failed_epoch_keeps_no_reference_to_the_links(host_only):
 
 
 def test_revisited_completion_layout_with_mtp():
-    p = pp2()
-    for s in range(2):
-        layout = layer_completion_layout([(0, 54), (40, 52)], s, extra_layers=4, pass_schedule=p.schedule, visit_plan=p)
+    p = pp8()
+    split = [(p.local(s)[0].start, len(p.ack_ids(s))) for s in range(8)]
+    for s, records in enumerate([13, 13, 14, 14, 14, 14, 12, 16]):
+        layout = layer_completion_layout(split, s, extra_layers=4, pass_schedule=p.schedule, visit_plan=p)
         assert layout.completions_per_chunk == 110
-        assert layout.rank_record_count == [54, 56][s]
-        assert layout.rank_layer_ids == p.ack_ids(s) + ([106, 107, 108, 109] if s else [])
+        assert layout.rank_record_count == records
+        assert layout.rank_layer_ids == p.ack_ids(s) + ([106, 107, 108, 109] if s == 7 else [])
 
 
 def test_output_check_reads_only_the_rows_of_its_host(monkeypatch):

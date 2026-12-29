@@ -112,7 +112,7 @@ def test_drain_acks_passes_when_every_ack_arrives(run_main):
 
 @pytest.fixture
 def visits(monkeypatch):
-    monkeypatch.setenv("PREFILL_VISIT_PLAN", "glm54_pp2")
+    monkeypatch.setenv("PREFILL_VISIT_PLAN", "glm54_pp8")
     monkeypatch.setenv("PREFILL_PRODUCER_WARMUP_CHUNKS", "1")
     for name, value in (("MTP_LEVELS", 1), ("MTP_DECODE_LEVELS", 4), ("NUM_LAYERS", 106), ("NUM_ACK_LAYERS", 106)):
         monkeypatch.setattr(producer, name, value)

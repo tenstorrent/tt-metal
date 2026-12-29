@@ -38,7 +38,6 @@ class VisitPlan:
     depth: int = 1  # retention lanes per owner
     interval: int = 0  # rounds between admissions
     starts: tuple[int, ...] = ()  # round of each visit relative to its chunk's admission
-    host_return: bool = False  # the loop return goes through host memory instead of the fabric
 
     @property
     def num_stages(self) -> int:
@@ -46,7 +45,7 @@ class VisitPlan:
 
     @property
     def links(self) -> tuple[tuple[int, int], ...]:
-        """Directed fabric links in order of first use."""
+        """Directed fabric links in order of first use. The loop return goes through host memory instead."""
         return tuple(
             dict.fromkeys(
                 (a.stage, b.stage)
@@ -56,10 +55,8 @@ class VisitPlan:
         )
 
     @property
-    def host_visit(self) -> int | None:
-        """The visit whose input arrives through host memory."""
-        if not self.host_return:
-            return None
+    def host_visit(self) -> int:
+        """The visit whose input arrives through host memory: the first of the loop's second pass."""
         return next(i for i, (a, b) in enumerate(zip(self.visits, self.visits[1:]), 1) if b.stage < a.stage)
 
     def local(self, stage: int) -> tuple[Visit, ...]:
@@ -76,7 +73,7 @@ class VisitPlan:
         return [pos for v in self.local(stage) for pos in range(v.start, v.stop)]
 
     def link_extras(self, link: tuple[int, int]) -> tuple[bool, bool]:
-        """(top-k, gate input). A directed link has one fixed segment layout, including on return visits."""
+        """(top-k, gate input). A directed link has one fixed segment layout for both passes."""
         arrivals = [b for a, b in zip(self.visits, self.visits[1:]) if (a.stage, b.stage) == link]
         if not arrivals:
             raise ValueError(f"unknown link {link}")

@@ -1538,27 +1538,27 @@ class MultirankPccHarnessTests(unittest.TestCase):
         self.assertIn("TPS GATE FAIL", result.stdout + result.stderr)
 
     def test_glm54_visits(self):
-        for config, hosts, ranks, plan in [
-            ("sc1_4x4", self.SC4_HOSTS[:1], 2, "glm54_pp2"),
-            ("sc4_rr", self.SC4_HOSTS, 12, "glm54_pp8"),
-        ]:
-            with self.subTest(config=config):
-                result, records = self.run_harness(
-                    "glm54", config=config, hosts=hosts, extra_env={"TEST_READY_RANKS": str(ranks)}
-                )
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                for name in ("runner", "producer"):
-                    env = self.one_record(records, name)["env"]
-                    self.assertEqual(env["PREFILL_VISIT_PLAN"], plan)
-                    if name == "producer":
-                        self.assertNotIn(",", env["TEST_MPI_HOST"])
-                    self.assertEqual(env["PREFILL_CHUNK_SIZE"], "2560")
-                    self.assertEqual(env["PREFILL_MTP_LEVELS"], "1")
-                    self.assertEqual(env["PREFILL_MTP_DECODE_LEVELS"], "7")
-                runner = self.one_record(records, "runner")["env"]
-                self.assertEqual(runner["PREFILL_LAYER_ACK_D2H"], "0")
-                self.assertEqual(runner["PREFILL_NUM_USERS"], "1")
-                self.assertEqual("PREFILL_LOOP_RETURN_INTERFACE" in runner, config == "sc4_rr")
+        result, records = self.run_harness(
+            "glm54", config="sc4_rr", hosts=self.SC4_HOSTS, extra_env={"TEST_READY_RANKS": "12"}
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for name in ("runner", "producer"):
+            env = self.one_record(records, name)["env"]
+            self.assertEqual(env["PREFILL_VISIT_PLAN"], "glm54_pp8")
+            self.assertEqual(env["PREFILL_CHUNK_SIZE"], "2560")
+            self.assertEqual(env["PREFILL_MTP_LEVELS"], "1")
+            self.assertEqual(env["PREFILL_MTP_DECODE_LEVELS"], "7")
+        self.assertNotIn(",", env["TEST_MPI_HOST"])
+        runner = self.one_record(records, "runner")["env"]
+        self.assertEqual(runner["PREFILL_LAYER_ACK_D2H"], "0")
+        self.assertEqual(runner["PREFILL_NUM_USERS"], "1")
+        self.assertIn("PREFILL_LOOP_RETURN_INTERFACE", runner)
+
+    def test_glm54_has_no_4x4_stages_on_one_galaxy(self):
+        result, records = self.run_harness("glm54", config="sc1_4x4")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("glm54 does not support config 'sc1_4x4'", result.stderr)
+        self.assertFalse(records)
 
     def test_glm54_4x4_stages_probe_the_cache_of_their_weights(self):
         """The released checkpoint unless only PREFILL_HF_MODEL is set, which selects GLM-5.3 weights. The harness has
@@ -1568,9 +1568,9 @@ class MultirankPccHarnessTests(unittest.TestCase):
             with self.subTest(weights=weights):
                 result, records = self.run_harness(
                     "glm54",
-                    config="sc1_4x4",
-                    hosts=self.SC4_HOSTS[:1],
-                    extra_env={"TEST_READY_RANKS": "2"} | weights,
+                    config="sc4_rr",
+                    hosts=self.SC4_HOSTS,
+                    extra_env={"TEST_READY_RANKS": "12"} | weights,
                 )
                 self.assertNotEqual(result.returncode, 0)
                 cache = "/mine/" if weights is mine else ""

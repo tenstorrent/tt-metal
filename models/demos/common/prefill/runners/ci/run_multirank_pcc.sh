@@ -30,7 +30,7 @@ case "${MODEL}" in
   kimi_k3)             MODEL_CONFIGS="sc4 sc1 sc4_8x4 sc1_8x4" ;;
   kimi_k3_1)           MODEL_CONFIGS="sc4 sc1 sc4_8x4 sc1_8x4 sc4_rr" ;;
   glm53)               MODEL_CONFIGS="sc4 sc1 sc4_4x4 sc1_4x4 sc4_rr sc1_rr" ;;
-  glm54)               MODEL_CONFIGS="sc4 sc1 sc1_4x4 sc4_rr" ;;
+  glm54)               MODEL_CONFIGS="sc4 sc1 sc4_rr" ;;
   *)                   MODEL_CONFIGS="sc4 sc1" ;;
 esac
 CONFIG="${2:-${MODEL_CONFIGS%% *}}"
@@ -295,37 +295,30 @@ case "${MODEL}" in
       READY_RANKS=1
       SC1_NUM_USERS="${PREFILL_NUM_USERS:-6}"
     fi
-    case "${CONFIG}" in
-      sc1_4x4|sc4_rr)
-        # The loop on 4x4 stages (tt/glm54/visits.md): two on one Galaxy, or eight on four.
-        PP_4X4_HOSTS=1
-        [ "${SCALE}" = sc4 ] && PP_4X4_HOSTS=4
-        PP_RANKS=$((2 * PP_4X4_HOSTS))
-        VISITS=" export PREFILL_VISIT_PLAN=glm54_pp${PP_RANKS};"
-        if [ "${CONFIG}" = sc4_rr ]; then
-          sc4_rr_layout
-          RUNNER_ENV+=" export PREFILL_LOOP_RETURN_INTERFACE=${TCP_INTERFACE};"
-        fi
-        READY_RANKS=${PP_RANKS}
-        LAYOUT_MANIFEST="${MANIFEST_DIR}/glm53_4x4.json"
-        CHUNK_SIZE=$(MANIFEST="${LAYOUT_MANIFEST}" manifest_env PREFILL_CHUNK_SIZE)
-        for k in PREFILL_SP PREFILL_TP PREFILL_TP_SHARD_KV; do
-          VISITS+=" export ${k}=$(MANIFEST="${LAYOUT_MANIFEST}" manifest_env "${k}");"
-        done
-        CACHE=GLM-5.4-BF16 CACHE_KEY=glm_5_4
-        # The legacy benchmark: GLM-5.3 weights with synthetic loop gates.
-        [ -n "${GLM54_HF_MODEL:-}" ] || CACHE=GLM-5.3 CACHE_KEY=glm_5_3
-        GLM_CACHE="/mnt/weka/model-cache/scratch/zai-org/${CACHE}-Cache/${CACHE}-Cache-prefill"
-        GLM_CACHE="${PREFILL_TTNN_CACHE:-${TT_GLM54_PREFILL_TTNN_CACHE:-${GLM_CACHE}}}"
-        PP_CACHE_DIR="${GLM_CACHE}/${CACHE_KEY}_bh_16dev/4x4"
-        PREFILL_NUM_USERS=${PREFILL_NUM_USERS:-1}
-        SC1_NUM_USERS=${PREFILL_NUM_USERS}
-        # Unlike the unrolled stages, visits ack their layers from the host. A D2H record has no layer ID, its place
-        # in the chunk's sequence gives it, and a stage's two visits interleave the records of different chunks.
-        RUNNER_ENV+="${VISITS} export PREFILL_LAYER_ACK_D2H=0; export PREFILL_TTNN_CACHE='${GLM_CACHE}';"
-        PRODUCER_ENV+="${VISITS}"
-        ;;
-    esac
+    if [ "${CONFIG}" = sc4_rr ]; then
+      # The loop on eight 4x4 stages (tt/glm54/visits.md).
+      PP_4X4_HOSTS=4
+      sc4_rr_layout
+      VISITS=" export PREFILL_VISIT_PLAN=glm54_pp8;"
+      RUNNER_ENV+=" export PREFILL_LOOP_RETURN_INTERFACE=${TCP_INTERFACE};"
+      READY_RANKS=${PP_RANKS}
+      LAYOUT_MANIFEST="${MANIFEST_DIR}/glm53_4x4.json"
+      CHUNK_SIZE=$(MANIFEST="${LAYOUT_MANIFEST}" manifest_env PREFILL_CHUNK_SIZE)
+      for k in PREFILL_SP PREFILL_TP PREFILL_TP_SHARD_KV; do
+        VISITS+=" export ${k}=$(MANIFEST="${LAYOUT_MANIFEST}" manifest_env "${k}");"
+      done
+      CACHE=GLM-5.4-BF16 CACHE_KEY=glm_5_4
+      # The legacy benchmark: GLM-5.3 weights with synthetic loop gates.
+      [ -n "${GLM54_HF_MODEL:-}" ] || CACHE=GLM-5.3 CACHE_KEY=glm_5_3
+      GLM_CACHE="/mnt/weka/model-cache/scratch/zai-org/${CACHE}-Cache/${CACHE}-Cache-prefill"
+      GLM_CACHE="${PREFILL_TTNN_CACHE:-${TT_GLM54_PREFILL_TTNN_CACHE:-${GLM_CACHE}}}"
+      PP_CACHE_DIR="${GLM_CACHE}/${CACHE_KEY}_bh_16dev/4x4"
+      PREFILL_NUM_USERS=${PREFILL_NUM_USERS:-1}
+      # Unlike the unrolled stages, visits ack their layers from the host. A D2H record has no layer ID, its place
+      # in the chunk's sequence gives it, and a stage's two visits interleave the records of different chunks.
+      RUNNER_ENV+="${VISITS} export PREFILL_LAYER_ACK_D2H=0; export PREFILL_TTNN_CACHE='${GLM_CACHE}';"
+      PRODUCER_ENV+="${VISITS}"
+    fi
     ;;
   kimi_k3)
     export PIPELINE_DIR="${PREFILL_SUMMARIES/prefill_summaries/kimi_k3_prefill_runner_kv}"
