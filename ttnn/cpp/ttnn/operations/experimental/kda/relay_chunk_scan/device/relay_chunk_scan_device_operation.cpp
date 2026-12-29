@@ -208,7 +208,7 @@ void RelayChunkScanOperation::validate_on_program_cache_miss(
     TT_FATAL(mesh->shape()[attrs.sequence_parallel_axis] >= 2, "{}: needs at least two SP ranks", operation_name);
     // Each head's correction cores, then the relay's sender per link and the final carry's second, then the relay
     // cores.
-    const uint32_t senders = 2 * attrs.num_links;
+    const uint32_t senders = kda_relay::config::senders_per_link * attrs.num_links;
     const uint32_t chunks = attrs.local_rows / tt::constants::TILE_HEIGHT;
     TT_FATAL(attrs.num_links > 0, "{}: needs at least one link", operation_name);
     kda_factory_detail::check_allocated_device_tensor(in.landing, operation_name, "landing");
@@ -243,13 +243,13 @@ void RelayChunkScanOperation::validate_on_program_cache_miss(
         cores_per_head,
         chunks);
     TT_FATAL(
-        (heads + attrs.num_links - 1) / attrs.num_links <= relay_chunk_scan_max_heads_per_link,
+        (heads + attrs.num_links - 1) / attrs.num_links <= kda_relay::config::relay_chunk_scan_max_heads_per_link,
         "{}: {} heads over {} links put {} on a sender, which has semaphores for {}: use more links",
         operation_name,
         heads,
         attrs.num_links,
         (heads + attrs.num_links - 1) / attrs.num_links,
-        relay_chunk_scan_max_heads_per_link);
+        kda_relay::config::relay_chunk_scan_max_heads_per_link);
     TT_FATAL(
         std::set<CoreCoord>(attrs.cores.begin(), attrs.cores.end()).size() == attrs.cores.size(),
         "{}: the cores must be distinct",

@@ -3,6 +3,7 @@
 
 #include <cstdint>
 
+#include "api/core_local_mem.h"
 #include "api/dataflow/dataflow_api.h"
 #include "ttnn/cpp/ttnn/operations/experimental/kda/device/kernels/persistent_counter.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/kda/relay_chunk_scan/device/kernels/dataflow/relay_slab.hpp"
@@ -13,22 +14,21 @@ using namespace kda_relay::config;
 constexpr uint32_t relay_heads = get_named_compile_time_arg_val("relay_heads");
 constexpr auto carry_args = TensorAccessorArgs<0>();
 
-// A relay core hands each tile column of each of its heads' next entry states to the head's sender as compute packs
-// it (per-core args: the heads, then per head its index, its count semaphore on the senders, and its link's relay and
-// second carry senders' NoC x | y << 16). On the first rank it hands on and writes each head's final carry; on every
+// A relay core hands its heads' tile columns to the sender as compute packs them.
+// On the first rank it hands on and writes each head's final carry. On every
 // other rank it writes each head's carry once the first rank's senders have landed it in the head's final slot. With
 // the SP-sharded slab only the heads this rank holds are written, at their place in its entry, and only those land.
 void kernel_main() {
-    const uint32_t heads = get_arg_val<uint32_t>(0);
-    const auto head_arg = [](uint32_t s, uint32_t i) { return get_arg_val<uint32_t>(1 + 5 * s + i); };
-    // The landing buffer's final slots, and the persistent count of the columns landed there.
+    const uint32_t heads = CoreLocalMem<const HeadList>(get_arg_addr(0))->count;
+    const CoreLocalMem<const WriterHead> head(get_arg_addr(words<HeadList>));
+    enum Common : uint32_t { carry_arg, landing_arg, final_arg, rank_arg };
     const uint32_t final_landing =
-        get_common_arg_val<uint32_t>(1) + State::final_begin(relay_heads) * kt * get_tile_size(cb_eout);
-    const uint32_t final_semaphore = get_common_arg_val<uint32_t>(2);
-    const uint32_t sp_rank = get_common_arg_val<uint32_t>(3);
+        get_common_arg_val<uint32_t>(landing_arg) + State::final_begin(relay_heads) * kt * get_tile_size(cb_eout);
+    const uint32_t final_semaphore = get_common_arg_val<uint32_t>(final_arg);
+    const uint32_t sp_rank = get_common_arg_val<uint32_t>(rank_arg);
     // Whether this rank holds head slot s's carry, and the head's place in this rank's carry output.
-    const auto owns = [&](uint32_t s) { return !Slab::enabled || Slab::owner(head_arg(s, 0)) == sp_rank; };
-    const auto stored = [&](uint32_t s) { return Slab::stored(head_arg(s, 0)); };
+    const auto owns = [&](uint32_t s) { return !Slab::enabled || Slab::owner(head[s].index) == sp_rank; };
+    const auto stored = [&](uint32_t s) { return Slab::stored(head[s].index); };
 
     // The reader's chronology: this rank's position, and the slab index.
     cb_wait_front(cb_chron, 1);
@@ -42,17 +42,17 @@ void kernel_main() {
     // Hand each tile column of the heads' states compute forms in cb_eout, head after head, to the heads' sender(s) as
     // it is packed (a count on the sender's core): the relay's sender, or for the final carry the head's carrying
     // senders.
-    const auto senders_of = [&](uint32_t s, bool carry) { return carry ? head_arg(s, 4) : 1u; };
+    const auto senders_of = [&](uint32_t s, bool carry) { return carry ? head[s].carry_mask : 1u; };
     const auto hand_on = [&](bool carry) {
         for (uint32_t s = 0; s < heads; ++s) {
             const uint32_t senders = senders_of(s, carry);
-            const uint32_t notify_semaphore = get_semaphore(head_arg(s, 1));
+            const uint32_t notify_semaphore = get_semaphore(head[s].notify);
             for (uint32_t j = 0; j < vt; ++j) {
                 cb_wait_front(cb_eout, s * state_tiles + (j + 1) * kt);
-                for (uint32_t sender = 0; sender < 2; ++sender) {
+                for (uint32_t sender = 0; sender < senders_per_link; ++sender) {
                     if (senders >> sender & 1) {
-                        const uint32_t xy = head_arg(s, 2 + sender);
-                        noc_semaphore_inc(get_noc_addr(xy & 0xFFFF, xy >> 16, notify_semaphore), 1);
+                        const auto xy = head[s].senders[sender];
+                        noc_semaphore_inc(get_noc_addr(xy.x, xy.y, notify_semaphore), 1);
                     }
                 }
             }
@@ -71,7 +71,7 @@ void kernel_main() {
     };
     // Each head's carry (stored column-major by tile at `source`, slot after slot) into this rank's row-major carry
     // output.
-    const auto carry = TensorAccessor(carry_args, get_common_arg_val<uint32_t>(0));
+    const auto carry = TensorAccessor(carry_args, get_common_arg_val<uint32_t>(carry_arg));
     const uint32_t tile = get_tile_size(cb_eout);
     const auto write_carry = [&](uint32_t source) {
         for (uint32_t s = 0; s < heads && writes_carry; ++s) {

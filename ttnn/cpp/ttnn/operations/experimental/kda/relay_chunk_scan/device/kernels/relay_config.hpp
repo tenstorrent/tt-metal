@@ -7,6 +7,96 @@
 
 namespace kda_relay::config {
 
+inline constexpr uint32_t senders_per_link = 2;  // successor and predecessor
+// Heads one sender serves: each needs its own count semaphore on the sender core, and the fabric connection takes
+// two more of the core's 16 (tt::tt_metal::NUM_SEMAPHORES, which no public header exposes).
+inline constexpr uint32_t relay_chunk_scan_sender_semaphores = 16;
+inline constexpr uint32_t relay_chunk_scan_connection_semaphores = 2;
+inline constexpr uint32_t relay_chunk_scan_max_heads_per_link =
+    relay_chunk_scan_sender_semaphores - relay_chunk_scan_connection_semaphores;
+// The fabric connections a sender may open (the fewest RoutingPlaneConnectionManager::MaxConnections allows).
+inline constexpr uint32_t relay_chunk_scan_max_connections = 4;
+
+// Runtime records consist of whole words, shared by the legacy program descriptor and the dataflow kernels.
+template <typename Record>
+inline constexpr uint32_t words = sizeof(Record) / sizeof(uint32_t);
+
+struct NocXY {
+    uint16_t x;
+    uint16_t y;
+};
+static_assert(sizeof(NocXY) == sizeof(uint32_t));
+
+// A sender's runtime arguments are the header, its heads, the unicast routes and then the fabric connections.
+struct SenderArgs {
+    uint32_t mesh;
+    uint32_t chip;
+    uint32_t arrival_semaphore;
+    uint32_t final_semaphore;
+    uint32_t sp_rank;
+    uint32_t successor_hops;
+    uint32_t num_heads;
+    uint32_t direction;
+    uint32_t carry_range;
+    uint32_t connections;
+    uint32_t routes;
+};
+struct SenderHead {
+    NocXY relay;
+    uint32_t slot;
+    uint32_t index;
+    uint32_t carry_mask;
+};
+struct Route {
+    uint32_t step;  // (destination rank - source rank) modulo the SP size
+    uint32_t connection;
+    uint32_t chip;
+    uint32_t mesh;
+    uint32_t hops;
+};
+
+// A relay's reader and writer take the same count and head order. Each reader index is followed
+// by the NoC coordinates of that head's correction cores. Each writer record names its senders.
+struct HeadList {
+    uint32_t count;
+};
+template <uint32_t Cores>
+struct ReaderHead {
+    uint32_t index;
+    NocXY correction[Cores];
+};
+struct WriterHead {
+    uint32_t index;
+    uint32_t notify;
+    NocXY senders[senders_per_link];
+    uint32_t carry_mask;
+};
+
+// Each gate operand's sharing groups are encoded as a header followed by multicast rectangles.
+struct GateGroup {
+    NocXY leader;
+    uint32_t receivers;
+    uint32_t rectangles;
+};
+struct GateRectangle {
+    NocXY low;
+    NocXY high;
+    uint32_t cores;
+
+    uint32_t width() const { return high.x - low.x + 1; }
+    uint32_t nodes() const { return width() * (high.y - low.y + 1); }
+    bool contains(NocXY p) const { return p.x >= low.x && p.x <= high.x && p.y >= low.y && p.y <= high.y; }
+    uint32_t index(NocXY p) const { return (p.y - low.y) * width() + p.x - low.x; }
+};
+
+// Reader-to-compute messages in cb_ctl.
+struct RelayControl {
+    enum Word : uint32_t { holder, split, heads };
+};
+struct CorrectionControl {
+    enum Word : uint32_t { chunks, group_chunks };
+};
+
 inline constexpr uint32_t cb_e = 0;
 inline constexpr uint32_t cb_b = 1;
 inline constexpr uint32_t cb_ein = 2;

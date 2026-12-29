@@ -76,8 +76,8 @@ void kernel_main() {
     auto* ctl = dataflow_kernel_lib::addr_to_l1_ptr(get_write_ptr(cb_ctl));
     chron_words[0] = chunks;
     cb_push_back(cb_chron, 1);
-    ctl[0] = chunks;
-    ctl[1] = group_chunks;
+    ctl[CorrectionControl::chunks] = chunks;
+    ctl[CorrectionControl::group_chunks] = group_chunks;
     cb_push_back(cb_ctl, 1);
 
     if constexpr (!raw) {

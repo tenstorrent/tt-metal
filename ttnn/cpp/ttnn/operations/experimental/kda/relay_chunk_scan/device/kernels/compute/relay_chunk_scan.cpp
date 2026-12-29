@@ -215,8 +215,8 @@ void correct(uint32_t begin, uint32_t end, uint32_t seed) {
 void kernel_main() {
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_terms, cb_seed, cb_out);
     cb_wait_front(cb_ctl, 1);
-    const uint32_t chunks = read_tile_value(cb_ctl, 0, 0);
-    const uint32_t group_chunks = read_tile_value(cb_ctl, 0, 1);
+    const uint32_t chunks = read_tile_value(cb_ctl, 0, CorrectionControl::chunks);
+    const uint32_t group_chunks = read_tile_value(cb_ctl, 0, CorrectionControl::group_chunks);
     cb_pop_front(cb_ctl, 1);
 
     if constexpr (!raw) {
