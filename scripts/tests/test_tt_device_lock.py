@@ -451,6 +451,19 @@ class TtDeviceResetTests(unittest.TestCase):
         self.assertTrue(self.flag("0-1-2-3").exists())
         other.communicate(timeout=30)
 
+    def test_own_scope_resets_when_the_chips_could_not_be_marked(self):
+        self.host(LADDER, LADDER_PCI)
+        self.own_scope("4,5")
+        no_flag = f"TT_DEVICE_DIRTY_FLAG={self.base}/missing/flag"
+        self.assertIn("rc=0", self.reset("0,1,2,3", before=no_flag))
+        self.assertEqual(len(self.resets()), 1)
+
+    def test_a_linked_list_that_names_an_own_chip_does_not_unlock_it(self):
+        self.host(LADDER, LADDER_PCI)
+        self.own_scope("3,4,5")
+        chip3 = f"{self.base}/locks/tt-device.lock.chip3"
+        self.assertIn("held", self.reset("0,1,2,3", then=f"flock -n {chip3} true && echo free || echo held"))
+
     def test_after_an_own_scope_reset_only_runs_across_its_edge_are_dirty(self):
         self.host(LADDER, LADDER_PCI)
         self.own_scope()

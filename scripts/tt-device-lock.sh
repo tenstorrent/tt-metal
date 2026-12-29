@@ -34,7 +34,8 @@
 #                        holds no chip while it waits, so two runs that reset cannot deadlock; a run that gets one of
 #                        these chips first sees that it is dirty and resets too. If another run reset all its chips
 #                        while it waited, it does not reset them again. New runs can keep taking the lock shared, so
-#                        the wait ends after TT_DEVICE_RESET_TIMEOUT seconds (default 1800): nothing is reset, the
+#                        the wait ends after TT_DEVICE_RESET_TIMEOUT seconds (default 1800; 7200 with
+#                        TT_DEVICE_LINKED_CHIPS): nothing is reset, the
 #                        chips stay marked dirty and it returns non-zero. The run then holds no lock and must not use
 #                        the device. The links come from UMD topology discovery (tt_umd of this checkout's python_env,
 #                        else of python3); if they cannot be read, every board is reset.
@@ -67,7 +68,8 @@ tt_device_lock_setup() {
     TT_DEVICE_LINKED=()
     if [[ -n "${TT_VISIBLE_DEVICES:-}" ]]; then
         mapfile -t TT_DEVICE_CHIPS < <(_tt_device_list "$TT_VISIBLE_DEVICES")
-        mapfile -t TT_DEVICE_LINKED < <(_tt_device_list "${TT_DEVICE_LINKED_CHIPS:-}" | grep -E '^[0-9]+$')
+        mapfile -t TT_DEVICE_LINKED < <(_tt_device_list "${TT_DEVICE_LINKED_CHIPS:-}" | grep -E '^[0-9]+$' |
+            grep -vxF -f <(printf '%s\n' "${TT_DEVICE_CHIPS[@]}"))  # never its own: they would lose their locks
         TT_DEVICE_KEY="$(IFS=-; echo "${TT_DEVICE_CHIPS[*]}")"
         TT_DEVICE_DIRTY_FLAG="/tmp/tt-device.dirty.${TT_DEVICE_KEY}"
         TT_DEVICE_LOCK_MODE="-s"
@@ -221,8 +223,9 @@ _tt_device_wait_for_host() {
 
 # Resets only this run's boards, once no run is on them or on a chip linked to them. Lets go of its own chips first and
 # takes all of them lowest id first, as every run does, so it cannot deadlock. Own chips are on fds 20+, linked on 200+.
+# Waits up to 2 h: a run on a linked chip can be a whole golden suite. $1: whether the dirty flag could be set.
 _tt_device_reset_own() {
-    local links chip i rc=0 deadline=$(( SECONDS + ${TT_DEVICE_RESET_TIMEOUT:-1800} ))
+    local links chip i rc=0 deadline=$(( SECONDS + ${TT_DEVICE_RESET_TIMEOUT:-7200} ))
     local -A fds=()
     for i in "${!TT_DEVICE_CHIPS[@]}"; do
         flock -u "$(( 20 + i ))"
@@ -234,7 +237,7 @@ _tt_device_reset_own() {
     done
     if (( rc != 0 )); then
         echo "tt-device-lock: runs on linked chips did not end in time; not resetting, the chips stay marked dirty" >&2
-    elif ! _tt_device_chips_dirty; then
+    elif [[ "$1" == true ]] && ! _tt_device_chips_dirty; then
         echo "tt-device-lock: another run reset chips ${TT_DEVICE_CHIPS[*]} meanwhile; not resetting them again" >&2
     else
         links="$(_tt_device_own_name "/tmp/tt-device.links-down.${TT_DEVICE_KEY}")"
@@ -263,7 +266,7 @@ tt_device_reset() {
         return 0
     fi
     if [[ -n "${TT_DEVICE_LINKED_CHIPS:-}" ]] && ! _tt_device_links_down; then
-        _tt_device_reset_own
+        _tt_device_reset_own "$marked"
         return
     fi
     for (( fd = 20; fd < 20 + ${#TT_DEVICE_CHIPS[@]}; fd++ )); do flock -u "$fd"; done
