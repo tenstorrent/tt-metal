@@ -3,10 +3,13 @@
 
 """GLM-5.4 pass-2 attention over pass-1 top-k rows and a sliding window.
 
-Sparse dispatch addresses two tensors through one index list. Positions below
-``active_kv_base`` select the layer's pass-1 KV. Higher positions select a
-two-chunk workspace shared by successive layers and slots. Both sources use
-the same row format, scaled FP8 or BF16.
+Pass 2 dispatches pass-1 KV and window rows with separate plans into disjoint
+regions of one compact buffer. Window positions start at zero in the workspace.
+The merged list contains compact buffer indices for both sources.
+
+Standalone calls without a bank-A plan use one joint plan. Positions below
+``active_kv_base`` select pass-1 KV and higher positions select the two-chunk
+workspace. Both sources use the same row format, scaled FP8 or BF16.
 
 A chunk starting at s writes once at s modulo chunk size. Its preceding history
 is restored immediately before that offset, wrapping at the workspace boundary.

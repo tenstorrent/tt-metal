@@ -46,7 +46,7 @@ from models.demos.deepseek_v3_d_p.tt.glm54.sliding_window_cache import SlidingWi
 from models.demos.deepseek_v3_d_p.tt.glm54.two_bank_index import WINDOW_FORMATS
 from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup
-from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import PresendStep, SparseKvDispatchPart
+from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import SparseKvDispatchPart
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_4 import GLM54Adapter
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import init_kvpe_cache, init_mla_kv_cache
@@ -514,22 +514,6 @@ class TwoBankSparseSdpaPerfCase:
         if self.prefix is not None:
             reset_rows(self.window.saved_kv, self.prefix)
 
-    def forward(self, layer: int, *, presend: bool = True) -> ttnn.Tensor:
-        """Standalone joint-plan reference used by the dispatch tests."""
-        mla = self.mla_by_layer[layer]
-        group = self.group_of[layer]
-        return mla.forward(
-            self.hidden,
-            self.rope,
-            self.cache,
-            cache_layer_idx=self.ids.index(layer),
-            cache_user_id=0,
-            indexer_indices=self.topks[group],
-            metadata=self.metadata,
-            attention=Pass2Attention(mla, index_set=group),
-            next_step=PresendStep(layer_offset=1) if presend and self.group_of.get(layer + 1) == group else None,
-        )
-
     def _record_routes(self):
         """Synthetic and staged top-k inputs skip pass 1. Record their routes once before timing."""
         for group, layers in enumerate(self.groups):
@@ -557,7 +541,7 @@ class TwoBankSparseSdpaPerfCase:
                 mla,
                 index_set=incoming.plan.generation,
                 bank_a=incoming,
-                window_prepared=layer != self.ids[0],
+                window_prepared=layer != self.ids[0] and incoming.sent,
                 prepare_next=outgoing is not None,
             ),
             next_step=outgoing,
