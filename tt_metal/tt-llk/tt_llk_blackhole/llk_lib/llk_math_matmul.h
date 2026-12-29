@@ -92,12 +92,6 @@ inline constexpr bool matmul_use_linear_dst(
     {
         return false;
     }
-    // Full tiles above LoFi borrow ADDR_MOD_6 in each call (~5 cycles), which costs more than blocks of 2 tiles save and
-    // about what 3 save.
-    if (is_high_fidelity(math_fidelity) && num_tiles < 4 && matmul_full_tiles(in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face))
-    {
-        return false;
-    }
     if constexpr (Dst == DstSync::SyncFull)
     {
         return true;
@@ -132,12 +126,12 @@ inline constexpr bool matmul_use_linear_dst(
 /**
  * @brief Address mod that steps DEST to the next tile in linear-dest mode, for full 32x32 tiles.
  *
- * @ref matmul_full_tile_mvmuls uses slots 0 to 4. LoFi has no fidelity phase to end, so 5 is free; above LoFi 6 is borrowed
- * for the duration of a call. Other tiles use slot 3.
+ * @ref matmul_full_tile_mvmuls uses slots 0 to 4, but LoFi has no fidelity phase to end, so 5 is free. Above LoFi the
+ * tiles take the order of @ref matmul_full_tile_mvmuls_4_mods, which leaves 3 free. Other tiles use slot 3 too.
  */
 template <MathFidelity math_fidelity>
 inline constexpr hal::AddressModifier MATMUL_LINEAR_DST_FULL_TILE_STEP_MOD =
-    is_high_fidelity(math_fidelity) ? hal::AddressModifier::AddrMod6 : hal::AddressModifier::AddrMod5;
+    is_high_fidelity(math_fidelity) ? hal::AddressModifier::AddrMod3 : hal::AddressModifier::AddrMod5;
 
 /** @brief Program the linear-dest step to the next tile: reset srca/srcb/fidelity, step dest and dest cr by dest_tile_stride. */
 template <MathFidelity math_fidelity>
@@ -251,11 +245,15 @@ inline __attribute__((always_inline)) void matmul_full_tile_mvmuls()
 }
 
 /**
- * @brief Whether full tiles take the order of @ref matmul_full_tile_mvmuls_4_mods: only for the row MOP above LoFi, which
- * needs ADDR_MOD_3 for itself (@ref MATMUL_ROW_MOP_END_OF_ROW_MOD).
+ * @brief Whether full tiles take the order of @ref matmul_full_tile_mvmuls_4_mods: only the row MOP and the linear-dest MOP
+ * above LoFi, which need ADDR_MOD_3 for themselves (@ref MATMUL_ROW_MOP_END_OF_ROW_MOD,
+ * @ref MATMUL_LINEAR_DST_FULL_TILE_STEP_MOD).
  */
 template <MathFidelity math_fidelity, bool ROW_MOP>
-inline constexpr bool MATMUL_FULL_TILE_4_MODS = ROW_MOP && is_high_fidelity(math_fidelity);
+inline constexpr bool matmul_full_tile_4_mods(const bool linear_dst)
+{
+    return is_high_fidelity(math_fidelity) && (ROW_MOP || linear_dst);
+}
 
 /** @brief DEST row of the last MVMUL of each half in @ref matmul_full_tile_mvmuls_4_mods (B0A1 and B1A3). */
 inline constexpr std::uint16_t MATMUL_FULL_TILE_4_MODS_LAST_DEST_ROW = 16;
@@ -367,11 +365,10 @@ inline __attribute__((always_inline)) void matmul_last_mvmul(const bool full_til
  * @brief Program the matmul address-mod slots for the given tile shapes, transpose, and fidelity.
  *
  * Sets up the SrcA/SrcB/dest increments and the fidelity-phase reset mod (ADDR_MOD_5). Full 32x32 tiles use slots 0 to 4
- * for the sources (@ref matmul_configure_full_tile_addrmod), or 0, 1, 2 and 4 with the row MOP above LoFi. Under
+ * for the sources (@ref matmul_configure_full_tile_addrmod), or 0, 1, 2 and 4 with @ref matmul_full_tile_4_mods. Under
  * linear-dest mode (linear_dst_stride != 0), ADDR_MOD_5 returns dest to dest.cr above LoFi, and the slot that steps DEST to
- * the next tile is the one of @ref matmul_linear_dst_set_next_tile_addrmod. ADDR_MOD_6, which the row MOP, the throttled
- * MOP and the linear-dest MOP of full tiles above LoFi use, is programmed by @ref _llk_math_matmul_ for the duration of
- * each call.
+ * the next tile is the one of @ref matmul_linear_dst_set_next_tile_addrmod. ADDR_MOD_6, which the row MOP and the
+ * throttled MOP both use, is programmed by @ref _llk_math_matmul_ for the duration of each call.
  * The increment pattern branches on the in0/in1 face geometry (16x32, 32x16, full 32x32) and transpose.
  *
  * @tparam math_fidelity: Math fidelity for controlling precision, values = <LoFi/HiFi2/HiFi3/HiFi4>
@@ -430,11 +427,7 @@ inline void matmul_configure_addrmod(
                 .srca = {.clr = 1, .cr = 1}, .srcb = {.clr = 1, .cr = 1}, .dest = {.cr = 1}, .fidelity = {.incr = 1}};
             hal_lib::addr_mod::set<hal::AddressModifier::AddrMod5, rewind_src_dest_cr_next_fidelity>();
         }
-        // Full tiles above LoFi borrow ADDR_MOD_6 for this step, in the execute.
-        if (!(full_tiles && is_high_fidelity(math_fidelity)))
-        {
-            matmul_linear_dst_set_next_tile_addrmod<math_fidelity>(linear_dst_stride, full_tiles);
-        }
+        matmul_linear_dst_set_next_tile_addrmod<math_fidelity>(linear_dst_stride, full_tiles);
     }
     else
     {
@@ -448,7 +441,7 @@ inline void matmul_configure_addrmod(
     {
         if (full_tiles)
         {
-            if constexpr (MATMUL_FULL_TILE_4_MODS<math_fidelity, ROW_MOP>)
+            if (matmul_full_tile_4_mods<math_fidelity, ROW_MOP>(enable_linear_dst))
             {
                 matmul_configure_full_tile_addrmod_4_mods(transpose);
             }
@@ -677,7 +670,7 @@ inline void matmul_configure_mop(
         {
             if (full_tiles)
             {
-                if constexpr (MATMUL_FULL_TILE_4_MODS<math_fidelity, ROW_MOP>)
+                if (matmul_full_tile_4_mods<math_fidelity, ROW_MOP>(enable_linear_dst))
                 {
                     matmul_full_tile_mvmuls_4_mods(transpose);
                 }
@@ -775,8 +768,9 @@ inline void matmul_configure_mop(
 
     if constexpr (ROW_MOP)
     {
-        constexpr std::uint16_t last_row =
-            MATMUL_FULL_TILE_4_MODS<math_fidelity, ROW_MOP> ? MATMUL_FULL_TILE_4_MODS_LAST_DEST_ROW : MATMUL_FULL_TILE_LAST_DEST_ROW; // (full tiles only)
+        constexpr std::uint16_t last_row = matmul_full_tile_4_mods<math_fidelity, ROW_MOP>(false /*linear_dst*/)
+                                               ? MATMUL_FULL_TILE_4_MODS_LAST_DEST_ROW
+                                               : MATMUL_FULL_TILE_LAST_DEST_ROW; // (full tiles only)
         // Outer loop: the tiles of the reuse row. Inner loop: their fidelity phases, each ending in the tile's last MVMUL
         // (reset srca/srcb, dest to the tile base, increment phase: addr_mod_5).
         const std::uint32_t row_tiles = reuse_a ? ct_dim : rt_dim;
@@ -800,7 +794,8 @@ inline void matmul_configure_mop(
         if (enable_linear_dst)
         {
             constexpr auto full_step_mod          = MATMUL_LINEAR_DST_FULL_TILE_STEP_MOD<math_fidelity>;
-            constexpr std::uint16_t full_last_row = MATMUL_FULL_TILE_LAST_DEST_ROW;
+            constexpr std::uint16_t full_last_row =
+                matmul_full_tile_4_mods<math_fidelity, ROW_MOP>(true /*linear_dst*/) ? MATMUL_FULL_TILE_4_MODS_LAST_DEST_ROW : MATMUL_FULL_TILE_LAST_DEST_ROW;
             const std::uint32_t tile_release_op   = full_tiles
                                                         ? (reuse_a ? hal_lib::matmul_mvmul_op<full_step_mod, hal::fpu::SourceRelease::SrcA, full_last_row>
                                                                    : hal_lib::matmul_mvmul_op<full_step_mod, hal::fpu::SourceRelease::SrcB, full_last_row>)
@@ -1236,8 +1231,8 @@ inline void _llk_math_matmul_uninit_()
  *       ct_dim and rt_dim must also match the init. When THROTTLE_LEVEL == 0 and ROW_MOP is false and init
  *       enabled @ref ckernel::math::matmul_linear_dst_stride, runs the linear-dest Template 0 fast path (reuse
  *       direction ct_dim >= rt_dim must match init, checked under LLK asserts).
- * @note With the row MOP, the throttled MOP or the linear-dest MOP of full tiles above LoFi, programs ADDR_MOD_6 at entry
- *       and restores its invariant before returning, so SFPU ops can follow in the same kernel.
+ * @note With the row MOP or the throttled MOP, programs ADDR_MOD_6 at entry and restores its invariant before returning,
+ *       so SFPU ops can follow in the same kernel.
  * @note On the unpack thread, @ref _llk_unpack_AB_matmul_ must feed the operand tiles into SrcA/SrcB.
  */
 template <MathFidelity math_fidelity, int THROTTLE_LEVEL = 0, bool ROW_MOP = false>
@@ -1315,9 +1310,7 @@ inline void _llk_math_matmul_(std::uint32_t dst_index, const std::uint32_t ct_di
                 return;
             }
             const std::uint32_t dest_tile_stride = (reuse_a ? 1 : ct_dim) << DstTileSizeLog2[to_underlying(DstTileShape::Tile32x32)];
-            // Full tiles above LoFi borrow ADDR_MOD_6 for the DEST step; it is restored before returning.
-            const bool borrow_addr_mod6 = is_high_fidelity(math_fidelity) && math::matmul_linear_dst_full_tiles;
-            if (borrow_addr_mod6 || (!reuse_a && (ct_dim != math::matmul_linear_dst_ct_dim)))
+            if (!reuse_a && (ct_dim != math::matmul_linear_dst_ct_dim))
             {
                 matmul_linear_dst_set_next_tile_addrmod<math_fidelity>(dest_tile_stride, math::matmul_linear_dst_full_tiles);
                 math::matmul_linear_dst_ct_dim = ct_dim;
@@ -1401,10 +1394,6 @@ inline void _llk_math_matmul_(std::uint32_t dst_index, const std::uint32_t ct_di
                         }
                     }
                 }
-                if (borrow_addr_mod6)
-                {
-                    hal_lib::addr_mod::restore_addr_mod6();
-                }
                 return;
             }
             else
@@ -1457,10 +1446,6 @@ inline void _llk_math_matmul_(std::uint32_t dst_index, const std::uint32_t ct_di
                             hal::counters::rwc::set<hal_lib::matmul_reset_abd_f_release<hal::counters::rwc::Src::A>>();
                         }
                     }
-                }
-                if (borrow_addr_mod6)
-                {
-                    hal_lib::addr_mod::restore_addr_mod6();
                 }
                 return;
             }
