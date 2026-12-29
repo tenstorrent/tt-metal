@@ -90,7 +90,11 @@ ttnn::device_operation::ProgramArtifacts EmbeddingsRMProgramFactory::create_prog
 
     tt::DataFormat weights_data_format = tt::tt_metal::datatype_to_dataformat_converter(weights.dtype());
 
-    uint32_t rounded_weight_page_size = tt::align(weight_page_size, alignment);
+    // The reader reads each weight row into a buffer whose entries are this far apart, so they have to keep each
+    // row as aligned as it is in the weight buffer (#61666); the index buffer's alignment alone is smaller when the
+    // indices are in L1 and the weights in DRAM.
+    const uint32_t weight_row_alignment = std::max<uint32_t>(alignment, weights.mesh_buffer().alignment());
+    uint32_t rounded_weight_page_size = tt::align(weight_page_size, weight_row_alignment);
 
     constexpr uint32_t max_l1_budget_bytes = 1024 * 1024;  // 1MB budget for embedding output staging
     // Count double buffering inside the budget. Applying it afterwards asks for twice the budget.
@@ -105,8 +109,8 @@ ttnn::device_operation::ProgramArtifacts EmbeddingsRMProgramFactory::create_prog
     uint32_t last_chunk_size;
     bool use_chunked = !output_sharded && rounded_weight_page_size * buffering_size > max_l1_budget_bytes;
     if (use_chunked) {
-        chunk_size = ((max_l1_budget_bytes / buffering_size) / alignment) * alignment;
-        chunk_size = std::max(chunk_size, alignment);
+        chunk_size = ((max_l1_budget_bytes / buffering_size) / weight_row_alignment) * weight_row_alignment;
+        chunk_size = std::max(chunk_size, weight_row_alignment);
         num_chunks = (rounded_weight_page_size + chunk_size - 1) / chunk_size;
         last_chunk_size = rounded_weight_page_size - (num_chunks - 1) * chunk_size;
     } else {
@@ -150,7 +154,7 @@ ttnn::device_operation::ProgramArtifacts EmbeddingsRMProgramFactory::create_prog
     // Dataflow buffers
     // -----------------------------------------------------------------------
     // The output's total size has to divide evenly by the per-row stride. The two are derived from
-    // different alignments, the stride from the index buffer's and the sharded total from the output
+    // different alignments, the stride from the index and weight buffers' and the sharded total from the output
     // shard's own, so they can disagree.
     TT_FATAL(
         out_dfb_total_size % chunk_size == 0,

@@ -1285,3 +1285,28 @@ def test_embedding_bf8_tile_weight_rejects_bf8_row_major_output(device, expect_e
     weights = ttnn.from_torch(torch_weights, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device)
     with expect_error(RuntimeError, "Can only typecast output embeddings when producing TILE_LAYOUT output"):
         ttnn.embedding(indices, weights, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat8_b)
+
+
+@pytest.mark.parametrize(
+    "indices_layout", [ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT], ids=["rm_indices", "tile_indices"]
+)
+@pytest.mark.parametrize(
+    "indices_memory", [ttnn.L1_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG], ids=["l1_indices", "dram_indices"]
+)
+@pytest.mark.parametrize(
+    "weights_memory", [ttnn.L1_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG], ids=["l1_weights", "dram_weights"]
+)
+@pytest.mark.parametrize("embedding_dim", [8, 24, 32])
+def test_embedding_narrow_row_major_weights_any_placement(
+    device, indices_layout, indices_memory, weights_memory, embedding_dim
+):
+    # Weight rows narrower than the DRAM alignment must keep it in the staging buffer, wherever the indices are (#61666).
+    torch.manual_seed(0)
+    torch_indices = torch.randint(0, 64, (32, 288))
+    torch_weights = torch.rand(64, embedding_dim, dtype=torch.bfloat16)
+    indices = ttnn.from_torch(
+        torch_indices, dtype=ttnn.uint32, layout=indices_layout, device=device, memory_config=indices_memory
+    )
+    weights = ttnn.from_torch(torch_weights, dtype=ttnn.bfloat16, device=device, memory_config=weights_memory)
+    output = ttnn.embedding(indices, weights, layout=ttnn.ROW_MAJOR_LAYOUT)
+    assert_equal(torch.nn.functional.embedding(torch_indices, torch_weights), ttnn.to_torch(output))

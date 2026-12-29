@@ -74,7 +74,10 @@ ttnn::device_operation::ProgramArtifacts EmbeddingsTilizedIndicesProgramFactory:
 
     tt::DataFormat weights_data_format = tt::tt_metal::datatype_to_dataformat_converter(weights.dtype());
 
-    uint32_t rounded_weight_page_size = tt::align(weight_page_size, alignment);
+    // Weight rows are staged at this stride, so it has to keep each row as aligned as it is in the weight buffer
+    // (#61666).
+    uint32_t rounded_weight_page_size =
+        tt::align(weight_page_size, std::max<uint32_t>(alignment, weights.mesh_buffer().alignment()));
 
     // PADDED and BINARY serve some weight rows out of a locally cached copy instead of fetching them
     // per token; the other embeddings types have no such rows, so the cache is absent for them.
