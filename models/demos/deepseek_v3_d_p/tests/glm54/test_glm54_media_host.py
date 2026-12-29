@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """GLM-5.4 media, host only: which adapter takes media, the reader it opens, the runtime's and the transformer's
-refusals, and a chunk whose rows cannot be served failing alone. No device."""
+refusals, the traced splice's staging, and a chunk whose rows cannot be served failing alone. No device."""
 
 from __future__ import annotations
 
@@ -132,7 +132,6 @@ def _runtime(reader=True, **config):
     [
         ({"is_first_rank": False}, "first rank only"),
         ({"reader": False}, "media_embedding_reader"),
-        ({"use_trace": True}, "eagerly only"),
     ],
 )
 def test_runtime_refuses_media_refs_it_cannot_splice(expect_error, config, match):
@@ -190,6 +189,84 @@ def test_release_trace_closes_the_reader_once(monkeypatch, expect_error, failing
     assert released == [runtime, runtime]
 
 
+def test_build_runtime_gives_the_runtime_media_max_refs(monkeypatch):
+    from models.demos.common.prefill.adapter import PrefillRunParams
+    from models.demos.deepseek_v3_d_p.tt import tt_ccl
+
+    configs = []
+    monkeypatch.setattr(tt_ccl, "per_axis_topology", lambda *args, **kwargs: (None, None))
+    monkeypatch.setattr(GLM54Adapter, "_new_runtime", lambda self, **kw: configs.append(kw["runtime_config"]))
+    params = PrefillRunParams(
+        mesh_shape=(2, 4),
+        num_layers=1,
+        first_layer_idx=0,
+        is_first_rank=True,
+        is_last_rank=False,
+        max_seq_len=4096,
+        chunk_size=1024,
+        num_users=1,
+        capacity_factor=8,
+        num_links=1,
+        gate_mode_name="DEVICE_FP32",
+        kv_only_last_layer=False,
+        weight_cache_path=None,
+        sp_axis=0,
+        tp_axis=1,
+        use_trace=True,
+        media_max_refs=4,
+    )
+    GLM54Adapter().build_runtime(mesh_device=None, hf_config=None, params=params)
+    assert configs[0].media_max_refs == 4
+
+
+@pytest.mark.parametrize(
+    "config, traces",
+    [
+        ({"use_trace": True}, True),
+        ({}, False),
+        ({"use_trace": True, "reader": False}, False),
+        ({"use_trace": True, "is_first_rank": False}, False),
+    ],
+)
+def test_runtime_allocates_the_traced_splice_before_the_capture(monkeypatch, config, traces):
+    calls = []
+    monkeypatch.setattr(TtPrefillRuntime, "compile", lambda self, kv_caches: calls.append("compile"))
+    runtime = _runtime(**config)
+    runtime._build_loop_handoff = Mock()
+    runtime.model.enable_traced_media.side_effect = lambda s_total: calls.append(s_total)
+    runtime.compile(None)
+    assert calls == ([64, "compile"] if traces else ["compile"])
+
+
+def test_traced_chunks_stage_their_refs_before_the_replay(monkeypatch):
+    replays = []
+    monkeypatch.setattr(TtPrefillRuntime, "prefill_chunk", lambda self, *a, **kw: replays.append(len(staged)))
+    runtime = _runtime(use_trace=True)
+    runtime.model.traces_media = True
+    staged = runtime.model.stage_media.call_args_list
+    ref = MediaRef(0, 40, 42, stub_media_key(2, 0))
+    runtime.prefill_chunk(None, None, 3, 32, 64, media_refs=[ref])
+    runtime.prefill_chunk(None, None, 3, 64, 96)
+    assert [c.args for c in staged] == [([PrefillChunk(3, 32, 64)], [ref]), ([PrefillChunk(3, 64, 96)], ())]
+    assert replays == [1, 2] and runtime.model.media_refs_hook is None
+
+
+def test_a_traced_rank_without_media_stages_nothing(monkeypatch):
+    monkeypatch.setattr(TtPrefillRuntime, "prefill_chunk", lambda self, *a, **kw: None)
+    runtime = _runtime(use_trace=True, is_first_rank=False)
+    runtime.model.traces_media = False
+    runtime.prefill_chunk(None, None, 3, 64, 96)
+    runtime.model.stage_media.assert_not_called()
+
+
+def test_traced_media_refs_need_the_host_bounds(expect_error):
+    runtime = _runtime(use_trace=True)
+    runtime.model.traces_media = True
+    with expect_error(ValueError, "host slot and bounds"):
+        runtime.prefill_chunk(None, None, None, None, None, media_refs=[REF])
+    runtime.model.stage_media.assert_not_called()
+
+
 @pytest.mark.parametrize("mtp_levels", [0, 1])
 def test_runtime_arms_the_refs_for_one_forward(monkeypatch, expect_error, mtp_levels):
     runtime = _runtime(mtp_levels=mtp_levels)
@@ -207,7 +284,9 @@ def test_runtime_arms_the_refs_for_one_forward(monkeypatch, expect_error, mtp_le
 
 def _transformer(**attrs):
     model = object.__new__(TtGlm54Transformer)
-    model.__dict__.update({"is_first_rank": True, "is_balanced": False, "media_refs_hook": (REF,), **attrs})
+    model.__dict__.update(
+        {"is_first_rank": True, "is_balanced": False, "traces_media": False, "media_refs_hook": (REF,), **attrs}
+    )
     return model
 
 
@@ -230,6 +309,47 @@ def test_transformer_splices_the_mtp_trunk_it_is_given(monkeypatch):
     model.embed.assert_not_called()
     assert spliced == [("trunk", [PrefillChunk(0, 0, 32)], (REF,))]
     assert layers["h"] == "spliced" and layers["input_is_embedded"]
+
+
+@pytest.mark.parametrize("input_is_embedded", [False, True], ids=["tokens", "mtp_trunk"])
+def test_a_traced_forward_splices_the_staged_rows(monkeypatch, input_is_embedded):
+    layers, spliced = {}, []
+    monkeypatch.setattr(TtPrefillTransformer, "forward", lambda self, h, **kwargs: layers.update(h=h, **kwargs))
+    monkeypatch.setattr(glm54_transformer.ttnn, "unsqueeze_to_4D", lambda t: t)
+    monkeypatch.setattr(glm54_transformer, "splice_media", lambda emb, b: spliced.append((emb, b)) or "spliced")
+    model = _transformer(traces_media=True, media_refs_hook=None, embed=Mock(return_value="embedded"))
+    model._media_buffers = "buffers"
+    model.forward("trunk" if input_is_embedded else "ids", input_is_embedded=input_is_embedded)
+    assert spliced == [("trunk" if input_is_embedded else "embedded", "buffers")]
+    assert layers["h"] == "spliced" and layers["input_is_embedded"]
+
+
+def test_traced_media_lives_from_enable_to_release():
+    buffers = Mock()
+    model = _transformer(mesh_device=SimpleNamespace(shape=(2, 4)), sp_axis=0, _media_buffers=None)
+    model._new_media_buffers = lambda s_total: buffers
+    model.enable_traced_media(128)
+    assert model.traces_media and model._media_rows == 64 and model._media_buffers is buffers
+    model.release_media()
+    buffers.release.assert_called_once()
+    assert not model.traces_media and model._media_buffers is None
+
+
+@pytest.mark.parametrize("failing", [False, True], ids=["no_refs", "every_fetch_fails"])
+def test_staging_a_chunk_without_rows_clears_the_last_ones(failing):
+    hidden, buffers, sink = 8, Mock(), Mock()
+    model = _transformer(
+        embed=SimpleNamespace(emb_dim=hidden),
+        media_embedding_reader=StubEmbeddingReader(media_format, hidden),
+        chunk_failure_sink=sink,
+        media_failures=Counter(),
+        _media_buffers=buffers,
+    )
+    refs = [MediaRef(0, 4, 7, stub_media_key(2, 0))] if failing else ()  # 3 tokens named, 2 stored
+    assert not model.stage_media([PrefillChunk(0, 0, 32)], refs)
+    buffers.clear.assert_called_once()
+    buffers.refill.assert_not_called()
+    assert sink.chunk_failed.call_count == failing
 
 
 def test_splice_refuses_a_forward_its_buffers_were_not_built_for(expect_error):
