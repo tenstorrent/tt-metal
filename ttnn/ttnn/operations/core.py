@@ -860,24 +860,27 @@ def _is_default_tile(tile: ttnn.Tile) -> bool:
 
 
 _as_tensor_cache_repair = True
+_as_tensor_cache_create = True
 
 
 @contextlib.contextmanager
-def as_tensor_cache_repair(enabled: bool):
+def as_tensor_cache_repair(enabled: bool, *, allow_create: bool = True):
     """Scopes whether ``ttnn.as_tensor`` regenerates a cache file that exists but fails to load.
 
     On by default: the file is rewritten from the tensor passed to ``as_tensor``. Wrap a warm-cache
     build, whose tensors are dataless placeholders, in ``with ttnn.as_tensor_cache_repair(False):``
     so a failed load raises instead of overwriting a good cache file with the placeholder's
-    contents. The previous setting is restored on exit.
+    contents. Set both ``enabled=False`` and ``allow_create=False`` for a read-only cache.
+    A missing file then fails before preprocessing or conversion. Uncached calls are unaffected.
+    The previous settings are restored on exit.
     """
-    global _as_tensor_cache_repair
-    previous = _as_tensor_cache_repair
-    _as_tensor_cache_repair = enabled
+    global _as_tensor_cache_repair, _as_tensor_cache_create
+    previous = _as_tensor_cache_repair, _as_tensor_cache_create
+    _as_tensor_cache_repair, _as_tensor_cache_create = enabled, allow_create
     try:
         yield
     finally:
-        _as_tensor_cache_repair = previous
+        _as_tensor_cache_repair, _as_tensor_cache_create = previous
 
 
 def _golden_function_as_tensor(tensor, dtype=None, *, preprocess=None, **kwargs):
@@ -1001,7 +1004,9 @@ def as_tensor(
     cache_file_name = f"{cache_file_name}_dtype_{dtype_name}_layout_{layout_name}.tensorbin"
     cache_path = pathlib.Path(cache_file_name)
 
-    if not cache_path.exists() or not cache_path.is_file():
+    if not cache_path.is_file():
+        if not _as_tensor_cache_create:
+            raise FileNotFoundError(f"Missing TTNN cache file {cache_path}")
         return from_torch_and_dump(tensor, dtype, layout, cache_file_name, mesh_mapper)
 
     loaded_from_cache = False
