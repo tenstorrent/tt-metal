@@ -470,6 +470,23 @@ inline void deassert_ncrisc_trisc() {
     deassert_all_reset();
 }
 
+// Wakes the TRISCs in `trisc_mask` (bit i = TRISCi), which park on their PC buffers between launches (trisc.cc). The
+// push only wakes them, and they then read subordinate_sync, so the message stored there must reach L1 before the
+// push: a PC buffer write isn't ordered after earlier L1 stores (tt-isa-documentation BabyRISCV/PCBufs.md). Loading
+// the word back waits for the stores to it, and using the value waits for the load.
+inline void wake_triscs(uint32_t trisc_mask) {
+    uint32_t landed;
+    asm volatile("lw %[landed], 0(%[sync])\n\tand x0, x0, %[landed]"
+                 : [landed] "=r"(landed)
+                 : [sync] "r"(&subordinate_sync->all)
+                 : "memory");
+    for (uint32_t trisc = 0; trisc < 3; trisc++) {
+        if (trisc_mask & (1u << trisc)) {
+            *pc_buf[trisc] = 0;
+        }
+    }
+}
+
 inline void run_triscs(uint32_t enables) {
     // Wait for init_sync_registers to complete. Should always be done by the time we get here.
     while (subordinate_sync->trisc0 != RUN_SYNC_MSG_DONE) {
@@ -480,6 +497,8 @@ inline void run_triscs(uint32_t enables) {
         subordinate_sync->trisc0 = RUN_SYNC_MSG_GO;
         subordinate_sync->trisc1 = RUN_SYNC_MSG_GO;
         subordinate_sync->trisc2 = RUN_SYNC_MSG_GO;
+        // TRISC0 polls (trisc.cc); TRISC1 and TRISC2 are parked.
+        wake_triscs(0b110);
     }
 }
 

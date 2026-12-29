@@ -94,6 +94,39 @@ constexpr bool cb_init_write = false;
 
 using namespace ckernel;
 
+// Parks this TRISC on a read of its own PC buffer until BRISC pushes to it (wake_triscs() in brisc.cc). While the
+// buffer is empty the read blocks, and with this TRISC's clock gater enabled its clock stops
+// (tt-isa-documentation TensixTile/ClockGating.md, idle RISCV cores). The instruction after the load must not be a
+// branch or jump, or instruction fetch keeps the clock running, so the load is followed by an instruction that uses
+// its result. The push only wakes the TRISC: what to do next is read from subordinate_sync.
+inline __attribute__((always_inline)) void park_on_pc_buf() {
+    uint32_t doorbell;
+    asm volatile(
+        "lw %[doorbell], 0(%[pc_buf])\n\t"
+        "and x0, x0, %[doorbell]"
+        : [doorbell] "=r"(doorbell)
+        : [pc_buf] "r"(pc_buf_base)
+        : "memory");
+}
+
+// Invalidates this TRISC's own instruction cache. BRISC invalidates every core's cache once a launch's kernels are in
+// L1 (brisc.cc), but a TRISC parked on its PC buffer has its clock stopped then, and the invalidate doesn't reach
+// it: on Blackhole the TRISC went on to run the previous launch's kernel text from its cache, and hung (not seen with
+// the TRISC clock gaters disabled). So the TRISC invalidates again once it is awake, before it reads anything of the
+// launch. Loading the register back waits for the write (tt-isa-documentation BabyRISCV/MemoryOrdering.md).
+// Instructions already in the pipeline are firmware, which does not change between launches, so no padding is needed
+// (BabyRISCV/InstructionCache.md).
+inline __attribute__((always_inline)) void invalidate_own_icache() {
+    volatile tt_reg_ptr uint32_t* const ic_invalidate =
+        reinterpret_cast<volatile tt_reg_ptr uint32_t*>(TENSIX_CFG_BASE) + RISCV_IC_INVALIDATE_InvalidateAll_ADDR32;
+    *ic_invalidate = 1u << (COMPILE_FOR_TRISC + 1);  // bit 0 is BRISC, bits 1-3 TRISC0-2
+    uint32_t landed;
+    asm volatile("lw %[landed], 0(%[reg])\n\tand x0, x0, %[landed]"
+                 : [landed] "=r"(landed)
+                 : [reg] "r"(ic_invalidate)
+                 : "memory");
+}
+
 void init_sync_registers() {
     volatile tt_reg_ptr uint* tiles_received_ptr;
     volatile tt_reg_ptr uint* tiles_acked_ptr;
@@ -132,23 +165,41 @@ int main(int argc, char* argv[]) {
     DeviceProfilerInit();
     while (1) {
         WAYPOINT("W");
-        while (*trisc_run != RUN_SYNC_MSG_GO) {
-            if constexpr (COMPILE_FOR_TRISC == 0) {
+        if constexpr (COMPILE_FOR_TRISC == 0) {
+            // TRISC0 keeps polling: it also clears the sync registers after every launch, and waking it from a park
+            // for that put the wake between back-to-back launches (+30 ns per traced single-core launch on
+            // Blackhole). TRISC1 and TRISC2 park.
+            while (*trisc_run != RUN_SYNC_MSG_GO) {
                 if (*trisc_run == RUN_SYNC_MSG_INIT_SYNC_REGISTERS) {
                     init_sync_registers();
                     *trisc_run = RUN_SYNC_MSG_DONE;
                 }
-            }
 #if defined(ARCH_WORMHOLE)
-            // Avoid hammering L1 while other cores are trying to work. Seems not to
-            // be needed on Blackhole, probably because invalidate_l1_cache takes
-            // time.
-            asm volatile("nop; nop; nop; nop; nop");
+                // Avoid hammering L1 while other cores are trying to work. Seems not to
+                // be needed on Blackhole, probably because invalidate_l1_cache takes
+                // time.
+                asm volatile("nop; nop; nop; nop; nop");
 #endif
-            invalidate_l1_cache();
-            // Tells the core it's waiting (Zihintpause). On Blackhole it's a fence, on Wormhole a no-op, and ttsim
-            // stops stepping the core for a while, which matters with hundreds of idle cores.
-            __builtin_riscv_pause();
+                invalidate_l1_cache();
+                // Tells the core it's waiting (Zihintpause). On Blackhole it's a fence, on Wormhole a no-op, and ttsim
+                // stops stepping the core for a while, which matters with hundreds of idle cores.
+                __builtin_riscv_pause();
+            }
+        } else {
+            // BRISC pushes once for every GO it writes to trisc_run, after the write has landed, and this loop parks
+            // once for every GO it reads. So a push is never missed: one that arrives before the park makes the park
+            // return at once.
+            while (true) {
+                park_on_pc_buf();
+                invalidate_l1_cache();
+                if (*trisc_run == RUN_SYNC_MSG_GO) {
+                    invalidate_own_icache();
+                    break;
+                }
+                // Not reached on hardware. Where the park doesn't block (a simulator that doesn't model it), this
+                // loop polls, and the pause (Zihintpause) lets ttsim stop stepping the core.
+                __builtin_riscv_pause();
+            }
         }
         DeviceZoneScopedMainN("TRISC-FW");
 
