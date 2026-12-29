@@ -23,6 +23,10 @@
 #include <cstdint>
 #include <array>
 
+#if defined(KERAUNOS_CCE) && !defined(KERAUNOS_CCE_NOC)
+#error "A fabric kernel on a Keraunos CCE reaches the NOC through cce_noc.h: build it with KERAUNOS_CCE_NOC"
+#endif
+
 namespace tt::tt_fabric {
 
 // Metal 2.0 fabric connection bindings (KernelAdvancedOptions::FabricConnectionBinding): each target of a binding owns
