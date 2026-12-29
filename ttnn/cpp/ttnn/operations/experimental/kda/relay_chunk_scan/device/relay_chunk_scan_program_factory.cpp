@@ -503,6 +503,8 @@ tt::tt_metal::ProgramDescriptor build_program(
         terms_cb.tensor = &in.terms.mesh_tensor();
     }
 
+    // Overlap the selected row writes with the next correction. Full tiles use a single page transfer.
+    const uint32_t output_depth = attrs.updates_per_token > 1 ? 2 : 1;
     const auto control_set = correction_set.merge(relay_set);
     desc.cbs = {
         // First the buffers both roles take at one address: the seeds, which a head's relay core writes into its
@@ -520,7 +522,8 @@ tt::tt_metal::ProgramDescriptor build_program(
             cb_stage, 1, sender_slots * kt * state_tile, tt::DataFormat::Float32, sender_set),
         std::move(terms_cb),
         // Raw rows pass directly to the writer. Otherwise compute normalizes them before writing.
-        kda_factory_detail::cb_descriptor(cb_out, output_tiles, state_tile, tt::DataFormat::Float32, correction_set),
+        kda_factory_detail::cb_descriptor(
+            cb_out, output_depth * output_tiles, state_tile, tt::DataFormat::Float32, correction_set),
         // The relay core's heads' [E | B], one head after the other; on the first rank, once the hops are done, the
         // heads' final transitions (FP32): E in the entry states' landing slots, B in cb_b's storage.
         kda_factory_detail::cb_descriptor(
@@ -741,6 +744,7 @@ tt::tt_metal::ProgramDescriptor build_program(
     for (auto* kernel : {&reader, &writer, &compute}) {
         kernel->named_compile_time_args.emplace_back("raw_output_tiles", raw ? output_tiles : 0u);
     }
+    writer.named_compile_time_args.emplace_back("updates_per_token", attrs.updates_per_token);
     tt::tt_metal::KernelDescriptor relay_reader{
         .kernel_source = std::string(kernel_dir) + "dataflow/reader_relay_core.cpp",
         .core_ranges = relay_set,

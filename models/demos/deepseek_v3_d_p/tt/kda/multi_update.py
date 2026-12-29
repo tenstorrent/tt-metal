@@ -33,8 +33,8 @@ PREPARATION_L1_MASK = 0x7F ^ (1 << 5)  # All terms except final_decay.
 _TILE = ttnn.TILE_SIZE
 
 
-def gate_and_norm(output, projected, gamma, *, eps, updates, gate_column_offset=0):
-    """Use the last update, then SiLU gating and head-wise RMSNorm. Return token-major rows."""
+def gate_and_norm(output, projected, gamma, *, eps, gate_column_offset=0):
+    """Apply SiLU gating and head-wise RMSNorm to the token rows. Return token-major rows."""
     return ttnn.experimental.kda.sigmoid_gated_rms_norm(
         output,
         projected,
@@ -47,8 +47,6 @@ def gate_and_norm(output, projected, gamma, *, eps, updates, gate_column_offset=
         gate_column_offset=gate_column_offset,
         silu_gate=True,
         gate_before_norm=True,
-        input_row_stride=updates,
-        input_row_offset=updates - 1,
     )
 
 
@@ -271,7 +269,7 @@ class TtMultiUpdateKDA:
             # One entry and final state per core leaves room for a packed residual during preparation.
             heads_per_relay_core=1 if keep_terms else 2,
         )
-        self.raw = RawOutput(heads, value, ttnn.L1_MEMORY_CONFIG)
+        self.raw = RawOutput(heads, value, ttnn.L1_MEMORY_CONFIG, updates_per_token=updates)
 
     def _extract_gate(self, main):
         if self.gate_groups is None:
@@ -360,7 +358,6 @@ class TtMultiUpdateKDA:
             gate,
             self.gamma,
             eps=self.eps,
-            updates=self.updates,
             gate_column_offset=0 if extract else sum(self.conv_widths),
         )
         return output_projection(ttnn.reshape(y, (1, 1, self.local_rows, self.gate_width)), self.out, self.out_fidelity)

@@ -54,6 +54,7 @@ std::tuple<Tensor, Tensor> relay_chunk_scan(
     const std::optional<Tensor>& slab_index = std::nullopt,
     uint32_t slab_index_scale = 1,
     uint32_t slab_index_offset = 0,
-    uint32_t raw_output_width = 0);
+    uint32_t raw_output_width = 0,
+    uint32_t updates_per_token = 1);
 
 }  // namespace ttnn::experimental::prim

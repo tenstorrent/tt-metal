@@ -91,13 +91,16 @@ void bind_relay_chunk_scan(nb::module_& mod) {
             slab_index_scale (int, optional): Defaults to 1.
             slab_index_offset (int, optional): Defaults to 0.
             raw_output_width (int, optional): Set to a positive tile-aligned V <= K to return the first V
-                channels of the corrected rows before gating, as FLOAT32 [B*H, local_rows, V]. In this mode
+                channels of the corrected rows before gating. In this mode
                 pass None for gate_input, gate_weight, norm_weight and gate_workspace, omit gate_local,
                 and select FLOAT32 output. The state can be square or use a K x V slab. Defaults to 0 (gated norm).
+            updates_per_token (int, optional): In raw mode the scan applies every update and emits only the last
+                result per token. Bounds and local_rows count updates. The token count must be tile aligned.
+                Defaults to 1.
 
         Returns:
             tuple[ttnn.Tensor, ttnn.Tensor]: TILE-layout ``[B, local_rows, H*K]`` gated-norm outputs, token-major,
-                or raw FLOAT32 ``[B*H, local_rows, V]`` outputs, followed by the FLOAT32 ``[B*H, K, K]`` final
+                or raw FLOAT32 ``[B*H, local_rows / updates_per_token, V]`` outputs, followed by the FLOAT32 ``[B*H, K, K]`` final
                 carry in DRAM on every rank (with ``slab_index``, the original slab in place).
 
         Note:
@@ -133,7 +136,8 @@ void bind_relay_chunk_scan(nb::module_& mod) {
         nb::arg("slab_index") = nb::none(),
         nb::arg("slab_index_scale") = 1,
         nb::arg("slab_index_offset") = 0,
-        nb::arg("raw_output_width") = 0);
+        nb::arg("raw_output_width") = 0,
+        nb::arg("updates_per_token") = 1);
 }
 
 }  // namespace ttnn::operations::experimental::kda::relay_chunk_scan::detail

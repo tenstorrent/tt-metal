@@ -20,6 +20,8 @@ namespace compute_kernel_lib {
 // Simple unary activations.
 template <Dst Slot = Dst::D0>
 struct Relu;
+template <Dst Slot = Dst::D0>
+struct Silu;
 /// Sigmoid. `fast` selects the LLK's approximate mode. `SigmoidPrecision::Bf16` takes the BF16-accurate path
 /// (BF16-accurate exp and one reciprocal step) even with an FP32 DEST, for outputs that keep only BF16 precision; the
 /// default, `SigmoidPrecision::Dest`, follows the DEST format as `sigmoid_tile` does.

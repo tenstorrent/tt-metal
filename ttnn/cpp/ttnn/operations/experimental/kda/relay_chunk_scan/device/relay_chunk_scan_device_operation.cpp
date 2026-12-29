@@ -412,6 +412,10 @@ RelayChunkScanOperation::spec_return_value_t RelayChunkScanOperation::compute_ou
     const auto [heads, key_dim] = relay_state_geometry(in);
     // Output specs are derived before validation runs.
     TT_FATAL(
+        attrs.updates_per_token > 0 && (attrs.raw_output_width != 0 || attrs.updates_per_token == 1) &&
+            (attrs.local_rows / tt::constants::TILE_HEIGHT) % attrs.updates_per_token == 0,
+        "relay_chunk_scan: updates_per_token must divide the local tile rows and can exceed one only for raw output");
+    TT_FATAL(
         attrs.num_heads > 0 && heads % attrs.num_heads == 0,
         "relay_chunk_scan: num_heads {} must be positive and divide B*H = {}",
         attrs.num_heads,
@@ -419,7 +423,7 @@ RelayChunkScanOperation::spec_return_value_t RelayChunkScanOperation::compute_ou
     const uint32_t value_dim = in.initial_state.logical_shape()[-1];
     return {
         spec(
-            attrs.raw_output_width ? Shape({heads, attrs.local_rows, attrs.raw_output_width})
+            attrs.raw_output_width ? Shape({heads, attrs.local_rows / attrs.updates_per_token, attrs.raw_output_width})
                                    : Shape({heads / attrs.num_heads, attrs.local_rows, attrs.num_heads * value_dim}),
             attrs.output_dtype,
             attrs.output_mem_config),
@@ -492,7 +496,8 @@ std::tuple<Tensor, Tensor> relay_chunk_scan(
     const std::optional<Tensor>& slab_index,
     uint32_t slab_index_scale,
     uint32_t slab_index_offset,
-    uint32_t raw_output_width) {
+    uint32_t raw_output_width,
+    uint32_t updates_per_token) {
     auto outputs = ttnn::device_operation::launch<RelayChunkScanOperation>(
         RelayChunkScanParams{
             .sequence_parallel_axis = sequence_parallel_axis,
@@ -508,7 +513,8 @@ std::tuple<Tensor, Tensor> relay_chunk_scan(
             .semaphore_addresses = semaphore_addresses,
             .slab_index_scale = slab_index_scale,
             .slab_index_offset = slab_index_offset,
-            .raw_output_width = raw_output_width},
+            .raw_output_width = raw_output_width,
+            .updates_per_token = updates_per_token},
         RelayChunkScanInputs{
             .packed = packed,
             .terms = terms,
