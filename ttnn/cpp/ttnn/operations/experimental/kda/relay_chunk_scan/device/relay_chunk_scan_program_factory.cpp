@@ -136,16 +136,17 @@ tt::tt_metal::ProgramDescriptor build_program(
     // way, see carry_mask), else to either end of the line.
     const uint32_t ahead = ring ? sp_size - 1 : sp_size - 1 - sp_rank;
     const uint32_t behind = ring ? sp_size - 1 : sp_size - 1 - ahead;
-    const auto [batch_heads, key_dim] = relay_state_geometry(in);
+    const auto geometry = relay_state_geometry(in);
+    const auto [batch_heads, key_dim, state_dim] = geometry;
     const uint32_t kt = key_dim / tt::constants::TILE_HEIGHT;
-    const uint32_t vt = in.initial_state.logical_shape()[-1] / tt::constants::TILE_WIDTH;
+    const uint32_t vt = state_dim / tt::constants::TILE_WIDTH;
     const uint32_t state_tiles = kt * vt;
     const uint32_t summary_tiles = kt * kt;
     const uint32_t state_tile = tt::constants::TILE_HW * sizeof(float);
     const uint32_t summary_tile = tt::constants::TILE_HW * sizeof(uint16_t);
     const uint32_t heads_per_link = (batch_heads + attrs.num_links - 1) / attrs.num_links;
     const uint32_t num_chunks = attrs.local_rows / tt::constants::TILE_HEIGHT;
-    const uint32_t relay_heads = in.landing.memory_config().shard_spec()->shape[0] / (relay_landing_slots * key_dim);
+    const uint32_t relay_heads = geometry.landing_heads(in.landing.memory_config().shard_spec()->shape[0]);
     const RelayPlacement placement{batch_heads, attrs.num_links, relay_heads};
     const uint32_t cores_per_head = placement.cores_per_head(attrs.cores.size());
     const uint32_t core_chunks = num_chunks / cores_per_head;
@@ -435,9 +436,7 @@ tt::tt_metal::ProgramDescriptor build_program(
     const uint32_t sender_slots = relay_chunk_scan_sender_slots(kt, mesh->arch());
     const auto device_props = tt::tt_metal::experimental::get_device_properties(*mesh);
     const uint32_t chron_slot_bytes = std::max(device_props.dram_alignment(), device_props.node_local_mem_alignment());
-    // Retain the square landing reservation. Once all entry states have been consumed,
-    // cb_fe reuses the first half for the full K x K transition across a split.
-    // Both state views pack the K x V heads together at the start of their own half.
+    // The entire K x K transition replaces the consumed entry. The final K x V state follows it.
     const auto landing_cb = [&](uint32_t index, uint32_t first_slot) {
         const uint32_t tiles = index == cb_fe ? summary_tiles : state_tiles;
         auto cb = kda_factory_detail::cb_descriptor(

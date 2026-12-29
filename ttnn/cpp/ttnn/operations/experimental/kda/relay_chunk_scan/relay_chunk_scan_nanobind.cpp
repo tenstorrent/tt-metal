@@ -48,7 +48,7 @@ void bind_relay_chunk_scan(nb::module_& mod) {
             initial_state (ttnn.Tensor): FLOAT32 TILE-layout interleaved ``[B*H, K, K]`` state the
                 chronologically first rank enters at, or with ``slab_index`` a ``[entries, H, K, K]`` DRAM slab.
                 Raw output also accepts a slab of shape ``[entries, H, K, value_dim]``. It relays only
-                those columns, preserving every K term and the full square summary and landing reservation.
+                those columns, preserving every K term and the full square summary.
             final_e (ttnn.Tensor): FLOAT32 TILE-layout interleaved ``[B*H, K, K]`` E of this rank's final
                 transition.
             final_b (ttnn.Tensor): FLOAT32 TILE-layout interleaved ``[B*H, K, K]`` B of the same transition.
@@ -59,8 +59,9 @@ void bind_relay_chunk_scan(nb::module_& mod) {
             actual_start (ttnn.Tensor): Replicated UINT32 row-major scalar with the absolute position of the
                 chunk's first token. Keep its address stable and update its contents before replay of a
                 captured trace.
-            landing (ttnn.Tensor): FLOAT32 TILE-layout ``[2*H*R*K, K]`` height-sharded in L1 across R relay cores.
-                Each core serves H = 1 or 2 heads with an entry and a final K x K state per head.
+            landing (ttnn.Tensor): FLOAT32 TILE-layout ``[H*R*(K+V), K]`` height-sharded in L1 across R relay cores.
+                V is the stored state width. Each core serves H = 1 or 2 heads, with space for a K x K
+                transition and a K x V final state per head. A full K x K final region is also accepted.
             gate_workspace (ttnn.Tensor): L1 tensor height-sharded over the correction cores, the same bytes on each:
                 the output gate's working buffers, for the call only. The relay takes K blocks as large as it holds.
             semaphores (list[ttnn.GlobalSemaphore]): The zeroed entry-state and final-state (or final-carry) arrival

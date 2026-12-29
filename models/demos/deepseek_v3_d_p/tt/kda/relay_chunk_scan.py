@@ -159,8 +159,8 @@ class RelayChunkScan:
     ):
         if type(heads_per_relay_core) is not int or heads_per_relay_core not in (1, 2):
             raise ValueError("Expected one or two heads per relay core")
-        if key_dim != value_dim:
-            raise ValueError("relay prefix requires K == V")
+        if not 0 < value_dim <= key_dim or value_dim % ttnn.TILE_SIZE:
+            raise ValueError("relay prefix requires tile-aligned 0 < V <= K")
         if math_fidelity not in (ttnn.MathFidelity.HiFi3, ttnn.MathFidelity.HiFi4):
             raise ValueError(f"relay_chunk_scan needs math_fidelity HiFi3 or HiFi4, got {math_fidelity}")
         heads_per_link = -(-batch_heads // num_links)
@@ -224,8 +224,8 @@ class RelayChunkScan:
                     runs.append([core, core])
             return ttnn.CoreRangeSet([ttnn.CoreRange(lo, hi) for lo, hi in runs])
 
-        # Per relay core, a K x K entry state per head slot, then a final state per slot, while reserved.
-        landing_rows = 2 * heads_per_relay_core * key_dim
+        # The K x K split transition replaces the entry state. The final carry needs just K x V.
+        landing_rows = heads_per_relay_core * (key_dim + value_dim)
         self._landing_memory_config = ttnn.MemoryConfig(
             ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
             ttnn.BufferType.L1,

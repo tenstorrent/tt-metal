@@ -61,9 +61,6 @@ struct RelayChunkScanParams {
     uint32_t slab_index_offset = 0;
 };
 
-// Each landing shard holds one or two heads, with an entry state and a final state per head.
-inline constexpr uint32_t relay_landing_slots = 2;
-
 struct RelayChunkScanInputs {
     Tensor packed;
     // Per chunk, the output for a zero seed F(0) and an identity seed F(I): height-sharded so each core's F(0) rows,
@@ -71,9 +68,8 @@ struct RelayChunkScanInputs {
     Tensor terms;
     Tensor initial_state;
     Tensor actual_start;
-    // L1, height-sharded over the relay cores, per relay core a K x K state per head slot of the entry states the
-    // predecessor writes, then of the final states the last rank writes into the first rank's. Consecutive calls need a
-    // barrier across the SP line between them: a rank's predecessor's next call overwrites them as soon as it starts.
+    // L1, height-sharded over the relay cores. Each shard holds the entries, then the final carries.
+    // A barrier across the SP line separates successive calls: a predecessor can write the next entry at launch.
     Tensor landing;
     // L1, height-sharded over the correction cores, the same bytes on each: the output gate's K blocks of x and W. Only
     // used within the call: allocated right before it, it lands in whatever L1 the layer has freed by then.
@@ -101,15 +97,27 @@ struct RelayChunkScanInputs {
 struct RelayStateGeometry {
     uint32_t heads;
     uint32_t key_dim;
+    uint32_t state_dim;
+
+    // A split's K x K transition replaces the consumed entry. The final K x V carry can use
+    // either native or square storage. Since 0 < V <= K, the two head counts cannot overlap.
+    uint32_t landing_heads(uint32_t rows) const {
+        for (uint32_t count : {1U, 2U}) {
+            if (rows == count * (key_dim + state_dim) || rows == count * 2 * key_dim) {
+                return count;
+            }
+        }
+        return 0;
+    }
 };
 inline RelayStateGeometry relay_state_geometry(const RelayChunkScanInputs& in) {
     const auto& state = in.initial_state.logical_shape();
     if (!in.slab_index) {
-        return {state[0], state[1]};
+        return {state[0], state[1], state[2]};
     }
     TT_FATAL(state.rank() == 4 && state[2] > 0, "relay_chunk_scan: slab must be [entries, H, K, V] with K > 0");
     const uint32_t key_dim = state[2];
-    return {static_cast<uint32_t>(in.packed.physical_volume() / (2ull * key_dim * key_dim)), key_dim};
+    return {static_cast<uint32_t>(in.packed.physical_volume() / (2ull * key_dim * key_dim)), key_dim, state[3]};
 }
 
 }  // namespace ttnn::experimental::prim
