@@ -1339,7 +1339,7 @@ def test_untilize_with_unpadding_rank_0(device):
 def test_untilize_zero_volume_host_tensor_is_rejected(shape, expect_error):
     host_tensor = ttnn.from_torch(torch.rand(shape, dtype=torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
 
-    with expect_error(RuntimeError, "must be allocated on a device"):
+    with expect_error(RuntimeError, "must be on device"):
         ttnn.untilize(host_tensor)
 
 
