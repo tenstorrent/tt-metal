@@ -44,13 +44,7 @@ void quasar_ascending_mcast_rect(tt::tt_metal::CoreCoord& start, tt::tt_metal::C
 using ttnn::operations::unary::UnaryOpType;
 using ttnn::operations::unary::UnaryWithParam;
 
-using tt::tt_metal::CBDescriptor;
-using tt::tt_metal::CBFormatDescriptor;
-using tt::tt_metal::ComputeConfigDescriptor;
-using tt::tt_metal::DataMovementConfigDescriptor;
-using tt::tt_metal::KernelDescriptor;
 using tt::tt_metal::MeshTensor;
-using tt::tt_metal::ProgramDescriptor;
 
 using namespace tt;
 

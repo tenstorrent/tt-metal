@@ -161,7 +161,12 @@ def test_quasar_conv2d_split_program_e2e_bias_relu(mesh_device):
 # Quasar emulator (read_activation_data mis-reads beyond ~4 M-tiles in one gather). Harmless on WH/BH.
 _LARGER_SHAPES = [
     dict(in_channels=32, out_channels=128, kernel_size=(4, 4), out_h=16, out_w=32, act_block_h_override=128),  # N=4t
-    dict(in_channels=32, out_channels=256, kernel_size=(4, 4), out_h=16, out_w=32, act_block_h_override=128),  # N=8t
+    # N=8t. With bias_relu this row (shapes[bias_relu-N256_k4x4]) is the wide-N fused-bias case. History, kept in case
+    # it shows again on the emulator: the fused-bias matmul program hung at program completion for wide N
+    # (out_channels >= 256; pure wide N and bias with N <= 4 tiles passed). out_block_h=1 avoided the hang but
+    # transposed the output. Fix direction: the wide-N epilogue of bmm_large_block_zm_fused_bias_activation_metal2,
+    # and / or the output order when out_block_h < per_core_M, so that N can be blocked.
+    dict(in_channels=32, out_channels=256, kernel_size=(4, 4), out_h=16, out_w=32, act_block_h_override=128),
     dict(in_channels=32, out_channels=64, kernel_size=(3, 3), out_h=16, out_w=32, act_block_h_override=128),  # 3x3 K=9t
     dict(in_channels=64, out_channels=64, kernel_size=(3, 3), out_h=16, out_w=32, act_block_h_override=128),  # K=18t
     dict(in_channels=32, out_channels=64, kernel_size=(4, 4), out_h=32, out_w=32, act_block_h_override=128),  # M=1024

@@ -37,13 +37,7 @@ using namespace tt::tt_metal;
 using ttnn::operations::unary::UnaryOpType;
 using ttnn::operations::unary::UnaryWithParam;
 
-using tt::tt_metal::CBDescriptor;
-using tt::tt_metal::CBFormatDescriptor;
-using tt::tt_metal::ComputeConfigDescriptor;
-using tt::tt_metal::DataMovementConfigDescriptor;
-using tt::tt_metal::KernelDescriptor;
 using tt::tt_metal::MeshTensor;
-using tt::tt_metal::ProgramDescriptor;
 
 namespace ttnn::prim::qsr {
 
