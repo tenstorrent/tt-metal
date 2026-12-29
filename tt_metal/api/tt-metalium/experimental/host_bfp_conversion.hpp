@@ -6,6 +6,8 @@
 #include <optional>
 #include <span>
 
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/memory/buffer/host_buffer.hpp>
 #include <tt-metalium/memory/tensor/host_tensor.hpp>
 #include <tt-metalium/memory/tensor/spec/tensor_spec.hpp>
 
@@ -31,5 +33,9 @@ namespace tt::tt_metal::experimental {
 template <typename T>
 std::optional<HostTensor> try_create_bfp_host_tensor(
     std::span<const T> buffer, const TensorSpec& spec, size_t row_stride = 0);
+
+// Materialize an owning row-major input for the BFP encoder from a contiguous
+// BF16 matrix of shape [columns, rows], preserving the BF16 representation.
+HostBuffer copy_transposed_bfloat16(std::span<const bfloat16> input, size_t rows, size_t columns);
 
 }  // namespace tt::tt_metal::experimental
