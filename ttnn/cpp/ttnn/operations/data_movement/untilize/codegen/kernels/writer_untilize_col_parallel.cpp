@@ -8,36 +8,25 @@
 // for the 2D (tile-row x column-block) split where each core owns exactly ONE
 // tile-row's column block: start_stick is the absolute output row base
 // (tile_row * TILE_H) so a core writes output sticks [start_stick, start_stick +
-// num_sticks). Every output byte is addressed absolutely (get_noc_addr on the
-// absolute stick id, + offset_bytes within it), so any partition of the
-// (tile-row x column) space writes disjoint regions with no ordering coupling.
-//
-// CT args: [cb_out, full_stick_size, TensorAccessor...]
-// RT args: [dst_addr, num_sticks, offset_bytes, chunk_size_bytes, tiles_per_core, start_stick]
+// num_sticks). Every output byte is addressed absolutely (the absolute stick
+// id, + offset_bytes within it), so any partition of the (tile-row x column)
+// space writes disjoint regions with no ordering coupling.
 #include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
-#include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 
 void kernel_main() {
-    const uint32_t dst_addr = get_arg_val<uint32_t>(0);
-    const uint32_t num_sticks = get_arg_val<uint32_t>(1);    // TILE_H per tile-row
-    const uint32_t offset_bytes = get_arg_val<uint32_t>(2);  // byte offset within stick
-    const uint32_t chunk_size = get_arg_val<uint32_t>(3);    // tiles_per_core * TILE_W * elem_size
-    const uint32_t tiles_per_core = get_arg_val<uint32_t>(4);
-    const uint32_t start_stick = get_arg_val<uint32_t>(5);  // absolute output row base (tile_row * TILE_H)
+    const uint32_t num_sticks = get_arg(args::num_sticks);      // TILE_H per tile-row
+    const uint32_t offset_bytes = get_arg(args::offset_bytes);  // byte offset within stick
+    const uint32_t chunk_size = get_arg(args::chunk_size);      // tiles_per_core * TILE_W * elem_size
+    const uint32_t tiles_per_core = get_arg(args::tiles_per_core);
+    const uint32_t start_stick = get_arg(args::start_stick);  // absolute output row base (tile_row * TILE_H)
 
-    constexpr uint32_t cb_out = get_compile_time_arg_val(0);
-    constexpr uint32_t full_stick_size = get_compile_time_arg_val(1);
-    constexpr auto dst_args = TensorAccessorArgs<2>();
-
-    // ``full_stick_size`` is the logical row width, not necessarily the
-    // interleaved buffer's aligned physical page pitch.
-    const uint32_t destination_page_size = dst_args.get_aligned_page_size();
-    const auto d = TensorAccessor(dst_args, dst_addr, destination_page_size);
+    const auto d = TensorAccessor(tensor::dst);
 
     Noc noc;
-    CircularBuffer out_cb(cb_out);
+    DataflowBuffer out_cb(dfb::out);
 
     out_cb.wait_front(tiles_per_core);
     uint32_t l1_read_offset = 0;
@@ -56,8 +45,8 @@ void kernel_main() {
     }
 
     // Single barrier before the pop: drains all writes so the NOC is done
-    // reading the CB page. ``async_writes_flushed`` would only drain the
-    // command queue, which is not sufficient for CB reuse.
+    // reading the DFB entries. ``async_writes_flushed`` would only drain the
+    // command queue, which is not sufficient for DFB reuse.
     noc.async_write_barrier();
 
     out_cb.pop_front(tiles_per_core);

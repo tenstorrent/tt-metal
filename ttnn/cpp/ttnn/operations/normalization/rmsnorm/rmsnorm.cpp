@@ -9,25 +9,40 @@
 #include "ttnn/operations/eltwise/unary/unary.hpp"
 #include "ttnn/operations/normalization/layernorm/device/layernorm_device_operation.hpp"
 #include "ttnn/operations/normalization/layernorm/device/layernorm_common.hpp"
+#include "ttnn/operations/normalization/layernorm/layernorm.hpp"
 #include "ttnn/device.hpp"
+#include "ttnn/operations/normalization/whole_padding_tiles.hpp"
 
 namespace ttnn {
 
 DeviceComputeKernelConfig rmsnorm_default_compute_config(tt::ARCH arch) {
-    bool approx_mode = true;
-    bool fp32_acc = false;
-    return init_device_compute_kernel_config(arch, std::nullopt, tt::tt_metal::MathFidelity::HiFi4, approx_mode, fp32_acc);
+    return layernorm_default_compute_config(arch);
 }
 
 Tensor rms_norm(
-    const Tensor& input_tensor,
+    const Tensor& input_tensor_arg,
     float epsilon,
-    const std::optional<const Tensor>& weight,
-    const std::optional<const Tensor>& bias,
-    const std::optional<const Tensor>& residual_input_tensor,
+    const std::optional<const Tensor>& weight_arg,
+    const std::optional<const Tensor>& bias_arg,
+    const std::optional<const Tensor>& residual_input_tensor_arg,
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<const prim::LayerNormProgramConfig>& program_config,
     const std::optional<const DeviceComputeKernelConfig> compute_kernel_config) {
+    using operations::normalization::detail::on_default_tile_grid;
+    const Tensor input_tensor = on_default_tile_grid(input_tensor_arg);
+    const auto on_grid = [&](const std::optional<const Tensor>& t) -> std::optional<const Tensor> {
+        return t.has_value() ? std::optional<const Tensor>(operations::normalization::detail::operand_on_input_grid(
+                                   *t, input_tensor_arg, input_tensor))
+                             : t;
+    };
+    const auto weight = on_grid(weight_arg);
+    const auto bias = on_grid(bias_arg);
+    const auto residual_input_tensor =
+        residual_input_tensor_arg.has_value()
+            ? std::optional<const Tensor>(operations::normalization::detail::same_shape_operand_on_input_grid(
+                  *residual_input_tensor_arg, input_tensor_arg, input_tensor))
+            : residual_input_tensor_arg;
+
     auto output_memory_config = memory_config.value_or(input_tensor.memory_config());
     auto rank = input_tensor.logical_shape().size();
 
@@ -66,7 +81,21 @@ Tensor rms_norm(
 
     auto arch = input_tensor.storage_type() == StorageType::DEVICE ? input_tensor.device()->arch()
                                                                    : ttnn::GetDefaultDevice()->arch();
-    auto kernel_config_val = compute_kernel_config.value_or(rmsnorm_default_compute_config(arch));
+    ttnn::verify_numerical_configuration(arch, compute_kernel_config);
+    // fp32 accumulation can overflow L1 with a ROW_MAJOR weight or bias, and DEST with subblock_w > 4. Those cases
+    // use HiFi4, math_approx_mode=true, fp32_dest_acc_en=false, the default of rms_norm_pre/post_all_gather.
+    const bool row_major_affine = (weight.has_value() && weight->layout() == Layout::ROW_MAJOR) ||
+                                  (bias.has_value() && bias->layout() == Layout::ROW_MAJOR);
+    const auto* sharded_config = program_config.has_value()
+                                     ? std::get_if<prim::LayerNormShardedMultiCoreProgramConfig>(&*program_config)
+                                     : nullptr;
+    const auto default_config = rmsnorm_default_compute_config(arch);
+    const bool wide_subblock =
+        sharded_config != nullptr && sharded_config->subblock_w > ttnn::get_dest_reg_count(default_config);
+    auto kernel_config_val = compute_kernel_config.value_or(
+        row_major_affine || wide_subblock
+            ? init_device_compute_kernel_config(arch, std::nullopt, tt::tt_metal::MathFidelity::HiFi4, true, false)
+            : default_config);
     return ttnn::prim::layer_norm(
         input_tensor,
         epsilon,

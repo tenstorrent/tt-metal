@@ -7,6 +7,7 @@ from helpers.param_config import flat_axes, parametrize
 from quasar.test_pack_untilize_quasar import (
     PACK_UNTILIZE_FLAT_NAMES,
     PERF_PACK_UNTILIZE_COMBINATIONS,
+    PERF_PACK_UNTILIZE_FLOAT32_COMBINATIONS,
 )
 from quasar.test_pack_untilize_quasar import (
     test_pack_untilize_quasar as run_pack_untilize,
@@ -16,7 +17,10 @@ from quasar.test_pack_untilize_quasar import (
 @pytest.mark.perf
 @pytest.mark.quasar
 @parametrize(
-    **flat_axes(PACK_UNTILIZE_FLAT_NAMES, PERF_PACK_UNTILIZE_COMBINATIONS),
+    **flat_axes(
+        PACK_UNTILIZE_FLAT_NAMES,
+        PERF_PACK_UNTILIZE_COMBINATIONS + PERF_PACK_UNTILIZE_FLOAT32_COMBINATIONS,
+    ),
     run_types=PERF_RUN_TYPES_QUASAR,
     loop_factor=[PERF_LOOP_FACTOR_QUASAR],
     is_perf=[True],

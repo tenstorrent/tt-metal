@@ -73,6 +73,12 @@ class InMemoryDataloader(TTMLDataloader):
         self._epoch += 1
         self._position = 0
 
+    @property
+    def epoch(self) -> int:
+        """The 0-based epoch of the last batch it yielded. It moves on only when an iteration runs out, so the last
+        batch of an epoch still counts as that epoch's; ``get_state_dict`` saves it with the position."""
+        return self._epoch
+
     def get_state_dict(self) -> dict:
         return {"seed": self.seed, "epoch": self._epoch, "position": self._position}
 
@@ -92,6 +98,10 @@ def sft_collate_fn(
     examples: list,
     max_seq_len: int,
     pad_token_id: int,
+    *,
+    mapper: Optional[Any] = None,
+    batch_size: Optional[int] = None,
+    pad_to_max_seq_len: bool = False,
 ) -> Batch:
     """Collate a list of SFT examples into a :class:`Batch` with ttml tensors.
 
@@ -100,7 +110,10 @@ def sft_collate_fn(
     * ``"input_ids"`` — list of token IDs for the full sequence
       (prompt + completion concatenated).
     * ``"labels"`` — list of token IDs the same length as ``input_ids``,
-      where prompt positions are set to ``-100`` (loss is not computed there).
+      set to ``-100`` (loss is not computed there) at the positions whose target is a
+      prompt token, i.e. ``t < prompt_len - 1``.
+      ``labels[t]`` is scored against the logits at position ``t`` and is not
+      shifted here, so it must already be the next-token target of ``input_ids[t]``.
 
     The function:
 
@@ -110,17 +123,43 @@ def sft_collate_fn(
     3. Normalises ``loss_mask`` so that ``mean(loss * loss_mask)`` equals the
        per-completion-token loss regardless of batch composition.
 
+    ``mapper`` (a ``ttnn`` mesh mapper) distributes the three tensors over the mesh, sharding the
+    batch dim across the data-parallel devices as ``causal_lm_collate_fn`` does. ``batch_size``
+    pads a short batch (the last one of a dataloader that keeps every example) with fully masked
+    rows up to that size, so the batch still splits evenly over the data-parallel devices and
+    its loss is the mean over its real tokens alone. ``pad_to_max_seq_len`` pads every batch to
+    ``max_seq_len`` instead of its longest example's length: device attention needs a whole number
+    of 32-token tiles, and one shape for every batch compiles its programs once. The three are
+    keyword-only.
+
     Returns a :class:`Batch` with ttml tensors in the standard shapes:
 
     * ``input_ids``  — ``[B, 1, 1, T]`` uint32
     * ``labels``     — ``[B, T]``        uint32
     * ``loss_mask``  — ``[B, 1, T, 1]`` bfloat16
     """
-    batch_size = len(examples)
-    seq_len = min(
-        max(len(e["input_ids"]) for e in examples),
-        max_seq_len,
-    )
+    from ttml.common.utils import validate_positive_int
+
+    if not examples:
+        raise ValueError("sft_collate_fn: examples must be non-empty")
+    max_seq_len = validate_positive_int(max_seq_len, what="sft_collate_fn: max_seq_len")
+    if not isinstance(pad_to_max_seq_len, bool):
+        raise TypeError(f"sft_collate_fn: pad_to_max_seq_len must be bool, got {type(pad_to_max_seq_len).__name__}")
+    if batch_size is not None:
+        batch_size = validate_positive_int(batch_size, what="sft_collate_fn: batch_size")
+        if len(examples) > batch_size:
+            raise ValueError(f"sft_collate_fn: {len(examples)} examples for a batch of {batch_size}")
+    else:
+        batch_size = len(examples)
+    for i, ex in enumerate(examples):
+        if len(ex["labels"]) != len(ex["input_ids"]):
+            raise ValueError(
+                f"sft_collate_fn: example {i} has {len(ex['input_ids'])} input_ids and {len(ex['labels'])} labels"
+            )
+    longest = max(len(e["input_ids"]) for e in examples)
+    if longest == 0:
+        raise ValueError("sft_collate_fn: examples must contain at least one token")
+    seq_len = max_seq_len if pad_to_max_seq_len else min(longest, max_seq_len)
 
     input_ids_np = np.full((batch_size, seq_len), pad_token_id, dtype=np.uint32)
     labels_np = np.full((batch_size, seq_len), pad_token_id, dtype=np.uint32)
@@ -145,39 +184,14 @@ def sft_collate_fn(
 
     return Batch(
         input_ids=ttml.autograd.Tensor.from_numpy(
-            input_ids_np.reshape(batch_size, 1, 1, seq_len),
-            ttnn.Layout.ROW_MAJOR,
-            ttnn.DataType.UINT32,
+            input_ids_np.reshape(batch_size, 1, 1, seq_len), ttnn.Layout.ROW_MAJOR, ttnn.DataType.UINT32, mapper
         ),
-        labels=ttml.autograd.Tensor.from_numpy(
-            labels_np,
-            ttnn.Layout.ROW_MAJOR,
-            ttnn.DataType.UINT32,
-        ),
-        loss_mask=ttml.autograd.Tensor.from_numpy(
-            loss_mask_np,
-            ttnn.Layout.TILE,
-            ttnn.DataType.BFLOAT16,
-        ),
+        labels=ttml.autograd.Tensor.from_numpy(labels_np, ttnn.Layout.ROW_MAJOR, ttnn.DataType.UINT32, mapper),
+        loss_mask=ttml.autograd.Tensor.from_numpy(loss_mask_np, ttnn.Layout.TILE, ttnn.DataType.BFLOAT16, mapper),
     )
 
 
-def causal_lm_collate_fn(
-    examples: list,
-    seq_len: int,
-    mapper: Optional[Any] = None,
-) -> Batch:
-    """Collate causal-LM examples — every position contributes to the loss.
-
-    Each example is a dict with ``"input_ids"`` and ``"labels"`` (already
-    shifted by one for next-token prediction).  Shorter sequences are
-    zero-padded and the padded tail is masked out.  The ``loss_mask`` is
-    renormalised so ``mean(loss * loss_mask)`` equals the per-completion-token
-    loss regardless of batch composition (see :class:`Batch` docstring).
-
-    When ``mapper`` is given (typically ``mesh.axis_mapper("dp", tdim=0)``)
-    all three tensors are sharded across the dp axis.
-    """
+def _causal_lm_arrays(examples: list, seq_len: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     batch_size = len(examples)
 
     input_ids_np = np.zeros((batch_size, 1, 1, seq_len), dtype=np.uint32)
@@ -197,6 +211,26 @@ def causal_lm_collate_fn(
     if total > 0:
         loss_mask_np *= (batch_size * seq_len) / total
 
+    return input_ids_np, labels_np, loss_mask_np
+
+
+def causal_lm_collate_fn(
+    examples: list,
+    seq_len: int,
+    mapper: Optional[Any] = None,
+) -> Batch:
+    """Collate causal-LM examples — every position contributes to the loss.
+
+    Each example is a dict with ``"input_ids"`` and ``"labels"`` (already
+    shifted by one for next-token prediction).  Shorter sequences are
+    zero-padded and the padded tail is masked out.  The ``loss_mask`` is
+    renormalised so ``mean(loss * loss_mask)`` equals the per-completion-token
+    loss regardless of batch composition (see :class:`Batch` docstring).
+
+    When ``mapper`` is given (typically ``mesh.axis_mapper("dp", tdim=0)``)
+    all three tensors are sharded across the dp axis.
+    """
+    input_ids_np, labels_np, loss_mask_np = _causal_lm_arrays(examples, seq_len)
     return Batch(
         input_ids=ttml.autograd.Tensor.from_numpy(
             input_ids_np,
@@ -216,4 +250,16 @@ def causal_lm_collate_fn(
             ttnn.DataType.BFLOAT16,
             mapper,
         ),
+    )
+
+
+def causal_lm_cp_collate_fn(examples: list, seq_len: int) -> Batch:
+    """``causal_lm_collate_fn`` for context parallelism: the tensors take the parallelism context's batch layout
+    (``ttml.core.distributed.shard_sequence``)."""
+    input_ids_np, labels_np, loss_mask_np = _causal_lm_arrays(examples, seq_len)
+    shard = ttml.core.distributed.shard_sequence
+    return Batch(
+        input_ids=shard(input_ids_np, 3, ttnn.Layout.ROW_MAJOR, ttnn.DataType.UINT32),
+        labels=shard(labels_np, 1, ttnn.Layout.ROW_MAJOR, ttnn.DataType.UINT32),
+        loss_mask=shard(loss_mask_np, 2, ttnn.Layout.TILE, ttnn.DataType.BFLOAT16),
     )

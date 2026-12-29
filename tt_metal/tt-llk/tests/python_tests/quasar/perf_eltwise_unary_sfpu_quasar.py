@@ -19,6 +19,7 @@ from quasar.test_eltwise_unary_sfpu_quasar import (
     _dest_acc_for_mathop_formats,
     _float_formats_for_mathop,
     _int32_formats_for_mathop,
+    _main_dest_acc_for_mathop_formats,
     run_eltwise_unary_sfpu_quasar,
 )
 
@@ -28,7 +29,7 @@ from quasar.test_eltwise_unary_sfpu_quasar import (
 @parametrize(
     mathop=MAIN_MATHOPS,
     formats=_float_formats_for_mathop,
-    dest_acc=_dest_acc_for_mathop_formats,
+    dest_acc=_main_dest_acc_for_mathop_formats,
     approx_mode=_approx_modes_for_mathop,
     dest_sync=[DestSync.Half],
     input_dimensions=PERF_INPUT_DIMENSIONS_UNARY,

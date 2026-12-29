@@ -11,9 +11,10 @@ parallel). On every forward the module's own parameters are all-gathered,
 the original forward runs against the full weights, and on backward the
 gradients are reduce-scattered back to shards. Each wrapper has an
 ``autograd_callback`` node on its forward output (fires as backward-pre,
-re-gathers weights and any accumulated shard grads from a previous
-micro-batch) and on its forward input (fires as backward-post,
-reduce-scatters grads and reshards).
+re-gathers weights and sets aside the gradient shard a previous micro-batch
+left) and on its forward input (fires as backward-post, reduce-scatters
+grads, adds the set-aside shard and reshards). Accumulated gradients stay
+sharded between micro-batches.
 
 Intended usage (PyTorch FSDP2-style root):
 
@@ -53,6 +54,7 @@ import ttnn
 import ttml
 from ttml.modules import AbstractModuleBase
 from ttml.modules.parameter import Parameter, TensorMetadata, replace_lazy_mapper
+from ttml.parallel import partial_axes
 
 # ---------------------------------------------------------------------------
 # Utility functions
@@ -64,6 +66,18 @@ class _ShardedState(Enum):
 
     SHARDED = 0
     UNSHARDED = 1
+
+
+def _label_partial_axes_replicated(param_tensor: Any, grad: Any) -> None:
+    """Label ``grad`` Replicate on the mesh axes its parameter is marked partial on (``ttml.parallel.mark_partial``)."""
+    mesh = ttml.mesh()
+    axes = [mesh.axis_index(name) for name in partial_axes(param_tensor) if mesh.has_axis(name)]
+    if not axes:
+        return
+    placements = ttml.core.distributed.placements_per_axis(grad)
+    for axis in axes:
+        placements[axis] = ttnn.PlacementReplicate()
+    ttml.core.distributed.set_placements_per_axis(grad, placements)
 
 
 def _is_fsdp_wrapped_module(module: Any) -> bool:
@@ -154,6 +168,15 @@ class FSDPState:
         # host roundtrip on every reshard.
         self._cached_shards: dict[int, Any] = {}
 
+        # Index into ``managed`` -> the gradient shard a previous micro-batch
+        # left, set aside by ``backward_pre`` and added back by ``backward_post``.
+        self._accumulated: dict[int, Any] = {}
+        # Between ``backward_pre`` and ``backward_post``. A module with several
+        # tensor outputs fires ``backward_pre`` once per output; the gradients
+        # are set aside at the first. A backward that raises in between leaves
+        # both behind; ``drop_unfinished_backward`` clears them.
+        self._in_backward = False
+
     # -- managed-param management --------------------------------------------
 
     def add_managed_param(self, parameter: Parameter, shard_dim: int) -> None:
@@ -197,17 +220,20 @@ class FSDPState:
            pass. If ``reshard_after_forward`` was False, the module is
            already UNSHARDED and the param gather is skipped.
 
-        2. Gradient accumulation: if any managed param's ``m_grad`` is
-           already initialised (carried over from a previous micro-batch's
-           ``backward_post`` reduce-scatter), it's currently in shard shape,
-           so we all-gather the shard grad here.
-
+        2. Gradient accumulation: a managed param whose ``m_grad`` is already
+           initialised holds the mean shard a previous micro-batch's
+           ``backward_post`` left. That shard is set aside and the grad
+           dropped, so the closures build a new gathered-shape grad, and
+           ``backward_post`` adds the shard back. Accumulated grads stay
+           sharded: no collective is spent on them.
         """
         if self.sharded_state == _ShardedState.SHARDED:
             self._gather_all_params()
             self.sharded_state = _ShardedState.UNSHARDED
 
-        self._gather_accumulated_grads()
+        if not self._in_backward:
+            self._in_backward = True
+            self._set_aside_accumulated_grads()
 
     def backward_post(self) -> None:
         """Called after all of the module's internal backward closures have run.
@@ -216,7 +242,12 @@ class FSDPState:
         gathered shape. We restore the sharded m_value and free the gathered
         weight first, then reduce-scatter each grad into a shard-shaped grad,
         free the gathered grad, and install the shard (``set_grad``'s shape
-        check then sees the shard-shaped m_value).
+        check then sees the shard-shaped m_value). A sum in fp32 installs an
+        fp32 shard. A shard ``backward_pre`` set aside is installed again and
+        the new one added to it with ``add_grad``, which sums the way every
+        gradient accumulation does (in fp32 when the set-aside shard is fp32
+        or the stored reduce dtype is ``FLOAT32``); a parameter this backward
+        didn't reach just gets it back.
 
         Without a ``reduce_dtype`` from ``fully_shard``, the sum takes the one
         ``create_optimizer`` stored from the training config, read here as the
@@ -224,20 +255,25 @@ class FSDPState:
         optimizer exists.
         """
         reduce_dtype = ttml.core.distributed.resolve_reduce_dtype(self.reduce_dtype)
-        for parameter, shard_dim in self.managed:
+        for index, (parameter, shard_dim) in enumerate(self.managed):
             param_tensor = parameter.tensor
-            if not param_tensor.is_grad_initialized():
-                continue
             # Swap m_value back to the cached shard and free the gathered
             # weight before the grad's reduce-scatter, the peak of this hook:
             # nothing reads the weight from here on, and set_value doesn't
             # check shapes. Freed explicitly, since Python GC may keep the
-            # full-size buffer around for too long.
+            # full-size buffer around for too long. Every managed parameter
+            # was gathered in backward_pre, so one this backward didn't reach
+            # is swapped back too.
             gathered_value = param_tensor.get_value(ttml.autograd.PreferredPrecision.NATIVE)
             shard = self._cached_shards.get(id(param_tensor))
             if shard is not None:
                 param_tensor.set_value(shard)
             ttnn.deallocate(gathered_value)
+            accumulated = self._accumulated.pop(index, None)
+            if not param_tensor.is_grad_initialized():
+                if accumulated is not None:
+                    param_tensor.set_grad(accumulated)
+                continue
 
             # The gathered grad is still installed until set_grad below, but
             # nothing reads it after the reduce-scatter's input is made: the
@@ -245,6 +281,7 @@ class FSDPState:
             # core::distributed::synchronize_tensor's fp32 route, written here
             # because FSDP keeps the shard), the grad itself otherwise.
             gathered_grad = param_tensor.get_grad()
+            _label_partial_axes_replicated(param_tensor, gathered_grad)
             grad_dtype = gathered_grad.dtype
             to_reduce = gathered_grad
             if reduce_dtype == ttnn.DataType.FLOAT32 and grad_dtype != ttnn.DataType.FLOAT32:
@@ -252,23 +289,39 @@ class FSDPState:
                 ttnn.deallocate(gathered_grad)
             summed = ttml.core.distributed.reduce_scatter(to_reduce, shard_dim, self.axis_index)
             ttnn.deallocate(to_reduce)
-            # Mean-reduction: reduce_scatter sums one shard's contribution
-            # per DP rank; divide by axis_size to get the per-shard average,
-            # matching the implicit averaging a DDP all-reduce would do. The
-            # multiply writes the grad's own dtype.
-            reduced = ttnn.multiply(summed, 1.0 / float(self.axis_size), dtype=grad_dtype)
+            # Mean-reduction: divide by axis_size for the per-shard average, as a
+            # DDP all-reduce would. The mean keeps the sum's dtype.
+            reduced = ttnn.multiply(summed, 1.0 / float(self.axis_size), dtype=summed.dtype)
             ttnn.deallocate(summed)
-            param_tensor.set_grad(reduced)
+            if accumulated is None:
+                param_tensor.set_grad(reduced)
+            else:
+                param_tensor.set_grad(accumulated)
+                param_tensor.add_grad(reduced)
+            # Free the summed shards before the next parameter's reduce-scatter. Not with ttnn.deallocate:
+            # without accumulation ``reduced`` is the installed grad.
+            del accumulated, reduced
 
+        self._in_backward = False
         self.sharded_state = _ShardedState.SHARDED
+
+    def drop_unfinished_backward(self) -> None:
+        """Forget the set-aside shards and the in-backward flag of a backward that raised before ``backward_post``.
+
+        Called by every forward outside a backward, where neither can belong to a backward still running. Otherwise
+        the next ``backward_post`` would add the stale shards to the new gradient, also after ``zero_grad()``, which
+        doesn't reach them.
+        """
+        self._in_backward = False
+        self._accumulated.clear()
 
     # -- low-level helpers ---------------------------------------------------
 
     def _gather_all_params(self) -> None:
         """All-gather each managed param's value and swap it into the TensorPtr.
 
-        Does NOT touch ``m_grad`` — grad reshaping lives in
-        ``_gather_accumulated_grads`` and ``backward_post``.
+        Does NOT touch ``m_grad``: grads are set aside in
+        ``_set_aside_accumulated_grads`` and reduced in ``backward_post``.
         """
         for parameter, shard_dim in self.managed:
             param_tensor = parameter.tensor
@@ -278,43 +331,30 @@ class FSDPState:
             gathered = ttml.core.distributed.all_gather(param_tensor.get_value(), shard_dim, self.axis_index)
             param_tensor.set_value(gathered)
 
-    def _gather_accumulated_grads(self) -> None:
-        """All-gather any managed param ``m_grad`` that survived from a prior
-        micro-batch's ``backward_post``.
-
-        Call AFTER ``_gather_all_params`` so ``set_grad`` can shape-check the
-        gathered grad against the (now gathered) ``m_value``.
-
-        """
-        for parameter, shard_dim in self.managed:
+    def _set_aside_accumulated_grads(self) -> None:
+        """Move each managed param's ``m_grad`` left by a prior micro-batch's
+        ``backward_post`` (a shard) into ``_accumulated``, leaving the grad
+        uninitialised for the closures' ``add_grad``."""
+        for index, (parameter, _shard_dim) in enumerate(self.managed):
             param_tensor = parameter.tensor
             if not param_tensor.is_grad_initialized():
                 continue
-            shard_grad = param_tensor.get_grad()
-            gathered_grad = ttml.core.distributed.all_gather(
-                shard_grad,
-                shard_dim,
-                self.axis_index,
-            )
-            param_tensor.set_grad(gathered_grad)
-            ttnn.deallocate(shard_grad)
+            self._accumulated[index] = param_tensor.get_grad()
+            param_tensor.reset_grad()
 
     def _reshard_all_params(self) -> None:
-        """Swap managed params back to their cached shard tensors.
-
-        We grab the current gathered value before swapping so we can
-        ``ttnn.deallocate`` it explicitly rather than relying on Python GC —
-        this makes the memory-saving property of ``reshard_after_forward``
-        actually take effect on the device side at the moment we expect.
-        """
+        """Swap managed params back to their cached shard tensors."""
         for parameter, _shard_dim in self.managed:
-            param_tensor = parameter.tensor
-            shard = self._cached_shards.get(id(param_tensor))
-            if shard is None:
-                raise RuntimeError("FSDP: managed parameter has no cached shard. This should never happen.")
-            gathered = param_tensor.get_value(ttml.autograd.PreferredPrecision.NATIVE)
-            param_tensor.set_value(shard)
-            ttnn.deallocate(gathered)
+            self._reshard_param(parameter.tensor)
+
+    def _reshard_param(self, param_tensor: Any) -> None:
+        """Swap a gathered param back to its cached shard and free the gathered value."""
+        shard = self._cached_shards.get(id(param_tensor))
+        if shard is None:
+            raise RuntimeError("FSDP: managed parameter has no cached shard. This should never happen.")
+        gathered = param_tensor.get_value(ttml.autograd.PreferredPrecision.NATIVE)
+        param_tensor.set_value(shard)
+        ttnn.deallocate(gathered)
 
 
 # ---------------------------------------------------------------------------
@@ -648,18 +688,30 @@ def _wrap_forward(module: AbstractModuleBase) -> None:
     """Replace ``module.forward`` with an FSDP-aware version (idempotent guard).
 
     The wrapped forward:
+      0. Outside a backward, calls ``drop_unfinished_backward``: what a
+         backward that raised left behind must not reach the next one.
       1. Calls ``pre_forward`` (unshard managed params).
       2. Wraps the first tensor argument in ``autograd_callback`` whose
          callback is ``backward_post`` — fires late in backward topo order.
       3. Calls the original forward.
       4. Wraps the autograd::Tensor return in another ``autograd_callback``
          whose callback is ``backward_pre`` — fires early in backward.
-      5. Calls ``post_forward`` (optional reshard).
+      5. Calls ``post_forward`` (optional reshard), except in a recompute: a
+         forward run with gradients enabled while a backward is in progress,
+         as the memory-efficient runner's gradient checkpointing runs one.
+         The module's backward follows it at once, so the weights stay
+         gathered for it and ``backward_pre`` finds them gathered: two
+         all-gathers per parameter per micro-batch instead of three.
     """
     state: FSDPState = module._fsdp_state  # set by fully_shard before us
     original_forward = module.forward
 
     def new_forward(*args, **kwargs):
+        context = ttml.autograd.AutoContext.get_instance()
+        in_backward = context.is_backward_in_progress()
+        recompute = in_backward and context.get_gradient_mode() == ttml.autograd.GradMode.ENABLED
+        if not in_backward:
+            state.drop_unfinished_backward()
         state.pre_forward()  # Unshard managed params.
 
         # TODO: This is quite hacky. We should probably redesign the autograd graph
@@ -693,7 +745,8 @@ def _wrap_forward(module: AbstractModuleBase) -> None:
                 ttml.autograd.callback(o, state.backward_pre) if isinstance(o, ttml.autograd.Tensor) else o for o in out
             )
 
-        state.post_forward()
+        if not recompute:
+            state.post_forward()
         return out
 
     module.forward = new_forward
@@ -739,11 +792,9 @@ def fully_shard(
             (``re.search``) in the parameter's dotted names relative to ``module``; a
             tied parameter matches if any of its names does.
             Raises if a matched parameter is already sharded on
-            ``mesh_axis``. The training loop must average their gradients over
-            ``mesh_axis`` with ``ttml.sync_gradients``; ``SFTTrainer`` and
-            ``GRPOTrainer`` already do.
+            ``mesh_axis``.
         reduce_dtype: The dtype the gradients are reduce-scattered in, as ``ttml.sync_gradients`` takes it:
-            ``ttnn.DataType.FLOAT32`` sums and averages in fp32 and casts the shard back to the gradient's dtype.
+            ``ttnn.DataType.FLOAT32`` sums and averages in fp32 and keeps the mean shard in fp32.
             During backward it holds an fp32 copy of each gathered gradient plus the reduce-scatter's working buffer,
             allocated in that fp32 dtype at the input's size (twice that on a line): about 12 bytes per gathered
             element on a line, against 6 for the bf16 sum. ``None``

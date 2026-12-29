@@ -47,6 +47,10 @@ FreeListOpt::FreeListOpt(
 void FreeListOpt::init() {
     max_size_bytes_ += shrink_size_;
     shrink_size_ = 0;
+    // clear() rebuilds the block table through init(). Drop the cached lowest address too, or a
+    // later alloc/free above the old value never refreshes it (deallocate only updates when the
+    // freed address is <= lowest_occupied_address_).
+    lowest_occupied_address_ = std::nullopt;
 
     block_address_.clear();
     block_size_.clear();
@@ -71,7 +75,7 @@ void FreeListOpt::init() {
 }
 
 std::optional<DeviceAddr> FreeListOpt::allocate(DeviceAddr size_bytes, bool bottom_up, DeviceAddr address_limit) {
-    DeviceAddr alloc_size = align(std::max(size_bytes, min_allocation_size_));
+    DeviceAddr alloc_size = allocation_size(size_bytes);
 
     // Find the best free block by looking at the segregated free blocks, if we can find a block in it's size class
     // we can be confident that it's the best block to allocate from. Else, look at the next size class. However the
@@ -85,26 +89,35 @@ std::optional<DeviceAddr> FreeListOpt::allocate(DeviceAddr size_bytes, bool bott
     TT_ASSERT(
         block_is_allocated_[*target_block_index] == false, "Block we are trying allocate from is already allocated");
 
-    // Allocate the block
+    // Reject before mutating. allocate_in_block() marks the block allocated and may split it;
+    // throwing afterwards leaks that block, because callers (BankManager) only record the address
+    // after allocate() returns. Top-down placement sits at block_address + offset, not at the
+    // free block's start, so the limit has to use that address.
     size_t offset = 0;
     if (!bottom_up) {
         offset = block_size_[*target_block_index] - alloc_size;
     }
-    size_t allocated_block_index = allocate_in_block(*target_block_index, alloc_size, offset);
-    DeviceAddr start_address = block_address_[allocated_block_index];
+    const DeviceAddr start_address = block_address_[*target_block_index] + offset;
     if (start_address + offset_bytes_ < address_limit) {
+        // take_fit() already removed the block from the index; restore it so it stays allocatable.
+        insert_block_to_segregated_list(*target_block_index);
         TT_THROW(
             "Out of Memory: Cannot allocate at an address below {}. Allocation at {}",
             address_limit,
             start_address + offset_bytes_);
     }
+
+    allocate_in_block(*target_block_index, alloc_size, offset);
+    TT_ASSERT(
+        block_address_[*target_block_index] == start_address,
+        "Allocated address diverged from the address-limit check");
     update_lowest_occupied_address(start_address);
     return start_address + offset_bytes_;
 }
 
 std::optional<DeviceAddr> FreeListOpt::allocate_at_address(DeviceAddr absolute_start_address, DeviceAddr size_bytes) {
     // Nothing we can do but scan the free list
-    size_t alloc_size = align(std::max(size_bytes, min_allocation_size_));
+    size_t alloc_size = allocation_size(size_bytes);
     std::optional<size_t> target_block_index;
     DeviceAddr start_address = absolute_start_address - offset_bytes_;
     for (size_t i = 0; i < block_address_.size(); i++) {
@@ -133,11 +146,11 @@ std::optional<DeviceAddr> FreeListOpt::allocate_at_address(DeviceAddr absolute_s
     return absolute_start_address;
 }
 
-size_t FreeListOpt::allocate_in_block(size_t block_index, DeviceAddr alloc_size, size_t offset) {
+void FreeListOpt::allocate_in_block(size_t block_index, DeviceAddr alloc_size, size_t offset) {
     if (block_size_[block_index] == alloc_size && offset == 0) {
         block_is_allocated_[block_index] = true;
         insert_block_to_alloc_table(block_address_[block_index], block_index);
-        return block_index;
+        return;
     }
 
     bool left_aligned = offset == 0;
@@ -175,8 +188,6 @@ size_t FreeListOpt::allocate_in_block(size_t block_index, DeviceAddr alloc_size,
     }
     block_is_allocated_[block_index] = true;
     insert_block_to_alloc_table(block_address_[block_index], block_index);
-
-    return block_index;
 }
 
 void FreeListOpt::deallocate(DeviceAddr absolute_address) {
@@ -247,7 +258,7 @@ void FreeListOpt::deallocate(DeviceAddr absolute_address) {
 }
 
 std::vector<std::pair<DeviceAddr, DeviceAddr>> FreeListOpt::available_addresses(DeviceAddr size_bytes) const {
-    size_t alloc_size = align(std::max(size_bytes, min_allocation_size_));
+    size_t alloc_size = allocation_size(size_bytes);
     size_t size_segregated_index = size_classes_.class_of(alloc_size);
     std::vector<std::pair<DeviceAddr, DeviceAddr>> addresses;
 

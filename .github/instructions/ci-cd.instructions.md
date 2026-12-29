@@ -35,7 +35,7 @@ Test yamls define what runs in CI. Every test entry must include all required ke
 |-----|---------|
 | `name` | Display name in GitHub Actions UI |
 | `cmd` | Exact command to run |
-| `skus` | Mapping of SKU (machine type) to per-SKU settings: `timeout` (maximum job runtime in minutes) and optional `tier`. SKU names must match an entry in `.github/sku_config.yaml` |
+| `skus` | Mapping of SKU (machine type) to per-SKU settings: `timeout` (maximum job runtime in minutes) and optional `tier` (1, 2, 3, or `deprecated`; a `deprecated` leg never runs in CI). SKU names must match an entry in `.github/sku_config.yaml` |
 | `owner_id` | Slack user ID for failure notification |
 | `team` | Owning team (used for time budget allocation) |
 | `budget_type` | Allowance under the team in `.github/time_budget.yaml` that the timeouts are charged to |
@@ -60,6 +60,8 @@ Tests must be placed in the pipeline matching their intent and runtime:
 | `sweep` | Parameter sweep/schmoo | Very long, infrequent |
 
 Flag a test that violates its pipeline's runtime contract (e.g., a 10-minute test in a `smoke` yaml).
+
+Entries in `pr_gate`/`merge_gate` budget types must be <= 15 min per test: every non-deprecated SKU `timeout` is checked against this ceiling by `.github/scripts/utils/verify_time_budget.py`.
 
 ## Review Checklist
 

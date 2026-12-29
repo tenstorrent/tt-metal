@@ -6,18 +6,19 @@
 #include <iostream>
 #include <random>
 #include <sys/prctl.h>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/device.hpp>
-#include <tt-metalium/bfloat16.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/mesh_workload.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
-#include <tt-metalium/global_semaphore.hpp>
-#include <tt-metalium/tensor/host_tensor.hpp>
-#include <tt-metalium/tensor/mesh_tensor.hpp>
-#include <tt-metalium/tensor/tensor_apis.hpp>
+#include <tt-metalium/memory/cross_program/global_semaphore.hpp>
+#include <tt-metalium/memory/tensor/host_tensor.hpp>
+#include <tt-metalium/memory/tensor/mesh_tensor.hpp>
+#include <tt-metalium/memory/tensor/tensor_apis.hpp>
 
+#include "launch_marker.hpp"
 #include "stop_simulation_on_termination.hpp"
 
 using namespace tt;
@@ -70,7 +71,7 @@ int main() {
     // In Metalium, submitting operations to the device is done through a command queue. This includes
     // uploading/downloading data to/from the device, and executing programs.
     // A MeshCommandQueue is a software concept that allows developers to submit operations to a MeshDevice.
-    distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue();
+    distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue(0);
 
     // We will only be using one Tensix node for this particular example. As Tenstorrent processors are a 2D grid of
     // nodes we can specify the node coordinates as (0, 0).
@@ -225,6 +226,7 @@ int main() {
     // this throws rather than returning; on the RTL simulator in slow dispatch the wait is unbounded and the process
     // stays blocked here, which is what lets an external debug tool inspect the hung device.
     try {
+        triage_hang_apps::print_launch_marker();
         distributed::EnqueueMeshWorkload(cq, workload, false);
         distributed::Finish(cq);
     } catch (std::runtime_error& e) {

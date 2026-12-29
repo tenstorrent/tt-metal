@@ -7,9 +7,9 @@
 #include <gtest/gtest.h>
 #include <numeric>
 #include <vector>
-#include <tt-metalium/mesh_workload.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
-#include <tt-metalium/host_api.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
 
 #include "impl/kernels/kernel.hpp"
 #include "impl/program/program_impl.hpp"
@@ -136,7 +136,7 @@ inline std::vector<std::vector<uint32_t>> ExpectedScratchpadResultsForTest(uint3
 inline void EnqueueScratchpadOverrideForTest(
     distributed::MeshDevice& device, distributed::MeshWorkload& workload, bool fast_dispatch) {
     if (fast_dispatch) {
-        distributed::EnqueueMeshWorkload(device.mesh_command_queue(), workload, true);
+        distributed::EnqueueMeshWorkload(device.mesh_command_queue(0), workload, true);
     } else {
         auto& [range, program] = *workload.get_programs().begin();
         // LaunchProgram transfers ownership into its returned workload.

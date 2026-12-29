@@ -9,7 +9,7 @@
 #include <tuple>
 #include <utility>
 
-#include <tt-metalium/constants.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 
 #include "ttnn/core.hpp"
 #include "ttnn/tensor/tensor.hpp"
@@ -34,6 +34,16 @@ struct SparseRingSDPAParams {
     uint32_t block_size = 64;
     // Q blocks per core per pass. nullopt: the largest count whose CBs fit L1.
     std::optional<uint32_t> q_blocks_per_pass = std::nullopt;
+    // Set when logical_n_tensor is given: the per-device rows are a runtime quantity, Q/K/V are keyed without them
+    // and the row-derived kernel values are common runtime args. Supported feature set: validate_dynamic_local_n.
+    bool dynamic_local_n = false;
+    // Blocks per mask entry along each axis (1, 2 or 4): entry (qb / F, s * nb_pad / F + b / F) covers local Q block qb
+    // and block b of shard s. block_counts stay per block.
+    uint32_t mask_block_factor = 1;
+    // The K chunk the program is built at, set at launch: program_config.k_chunk_size, or when that is 0 (unset) the
+    // derived chunk (sparse_ring_k_chunk::derived_k_chunk) of the per-device rows, or with logical_n_tensor of the
+    // gathered capacity's rows: the ceiling of the chunk the kernels derive per call from the call's rows.
+    uint32_t k_chunk_size = 0;
 
     // We need a constructor, because all_gather_struct is not default initializable.
     SparseRingSDPAParams(
@@ -47,7 +57,9 @@ struct SparseRingSDPAParams {
         experimental::prim::RingAttentionAllGatherAsyncInputs all_gather_tensor_args,
         CoreCoord ccl_core_grid_offset,
         uint32_t block_size,
-        std::optional<uint32_t> q_blocks_per_pass) :
+        std::optional<uint32_t> q_blocks_per_pass,
+        bool dynamic_local_n = false,
+        uint32_t mask_block_factor = 1) :
         scale(scale),
         logical_n(logical_n),
         ring_size(ring_size),
@@ -58,11 +70,15 @@ struct SparseRingSDPAParams {
         all_gather_tensor_args(std::move(all_gather_tensor_args)),
         ccl_core_grid_offset(ccl_core_grid_offset),
         block_size(block_size),
-        q_blocks_per_pass(q_blocks_per_pass) {}
+        q_blocks_per_pass(q_blocks_per_pass),
+        dynamic_local_n(dynamic_local_n),
+        mask_block_factor(mask_block_factor) {}
 
     std::uint32_t get_q_chunk_size() const { return program_config.q_chunk_size; }
 
-    std::uint32_t get_k_chunk_size() const { return program_config.k_chunk_size; }
+    std::uint32_t get_k_chunk_size() const { return k_chunk_size; }
+
+    bool derived_k_chunk() const { return program_config.k_chunk_size == 0; }
 
     std::uint32_t block_tiles() const { return block_size / tt::constants::TILE_HEIGHT; }
 
@@ -76,7 +92,9 @@ struct SparseRingSDPAParams {
         "all_gather_operation_attributes",
         "all_gather_tensor_args",
         "block_size",
-        "q_blocks_per_pass");
+        "q_blocks_per_pass",
+        "dynamic_local_n",
+        "mask_block_factor");
     auto attribute_values() const {
         return std::make_tuple(
             std::cref(scale),
@@ -88,17 +106,22 @@ struct SparseRingSDPAParams {
             std::cref(all_gather_operation_attributes),
             std::cref(all_gather_tensor_args),
             std::cref(block_size),
-            std::cref(q_blocks_per_pass));
+            std::cref(q_blocks_per_pass),
+            std::cref(dynamic_local_n),
+            std::cref(mask_block_factor));
     }
 };
 
 // Q / K / V are sequence-sharded along the ring; the fused all-gather fills gathered_k / gathered_v.
-//   block_mask    uint32 row-major [1, NH, nqb_pad, n_blocks_pad]: != 0 computes (local Q block, global K block)
-//                 exactly; global block s * nb_pad + b is block b of shard s.
+//   block_mask    uint32 row-major [1, NH, nqb_pad / F, n_blocks_pad / F] (F = mask_block_factor, the caller's
+//                 block_size / 64): != 0 computes (local Q block, global K block) exactly; global block s * nb_pad + b
+//                 is block b of shard s, and entry (qb / F, g / F) covers Q block qb and global block g.
 //   pooled_k / v  optional, tile, [1, NH, n_blocks_pad, DH]: per-block mean K / V. Present: dropped blocks enter the
 //                 softmax as pooled entries. Absent: the softmax covers the kept blocks only.
 //   block_counts  optional, uint32 row-major [1, 1, 1, n_blocks_pad]: real tokens per global block. Absent: the
 //                 geometric lengths.
+//   logical_n_tensor  optional, uint32 [1, 1, 1, 1] in DRAM: the logical length, read on device. Present: logical_n
+//                 is ignored and leaves the program hash.
 struct SparseRingSDPAInputs {
     Tensor input_q;
     Tensor input_k;
@@ -109,6 +132,7 @@ struct SparseRingSDPAInputs {
     std::optional<Tensor> pooled_k;
     std::optional<Tensor> pooled_v;
     std::optional<Tensor> block_counts;
+    std::optional<Tensor> logical_n_tensor;
 
     // The pooled route (Sol-Attn's correction for the dropped blocks) runs iff pooled K / V are given.
     bool pooled_route() const { return pooled_k.has_value(); }

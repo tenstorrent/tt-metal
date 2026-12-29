@@ -16,6 +16,8 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
+#include <string>
 #include <string_view>
 
 #include "internal/tt-2xx/quasar/noc/att/att_address.h"
@@ -23,6 +25,7 @@
 #include "internal/tt-2xx/quasar/noc/att/configs/horizon_2x3_att_config.h"
 #include "internal/tt-2xx/quasar/noc/att/configs/quasar_aether_2x3_att_config.h"
 #include "internal/tt-2xx/quasar/noc/att/configs/quasar_aether_2x3_uncapped_att_config.h"
+#include "internal/tt-2xx/quasar/noc/att/configs/quasar_ttsim_8x4_att_config.h"
 
 namespace tt::tt_metal::quasar_att {
 
@@ -39,11 +42,20 @@ inline constexpr MapInfo MAPS[] = {
      "NOC_ATT_CONFIG_QUASAR_AETHER_2X3_UNCAPPED",
      quasar_aether_2x3_uncapped_att_config::MAP},
     {"horizon_2x3", "NOC_ATT_CONFIG_HORIZON_2X3", horizon_2x3_att_config::MAP},
+    {"quasar_ttsim_8x4", "NOC_ATT_CONFIG_QUASAR_TTSIM_8X4", quasar_ttsim_8x4_att_config::MAP},
 };
 
-/// Names accepted by TT_METAL_NOC_ATT, for diagnostics (keep in step with MAPS).
-inline constexpr std::string_view KNOWN_MAP_NAMES =
-    "grendel_qsr1, quasar_aether_2x3, quasar_aether_2x3_uncapped or horizon_2x3";
+/// Names accepted by TT_METAL_NOC_ATT, for diagnostics: MAPS' names as "a, b or c".
+inline std::string known_map_names() {
+    std::string names;
+    for (std::size_t i = 0; i < std::size(MAPS); ++i) {
+        if (i != 0) {
+            names += i + 1 == std::size(MAPS) ? " or " : ", ";
+        }
+        names += MAPS[i].name;
+    }
+    return names;
+}
 
 /// @brief The registry row for @p name, or nullptr for an unknown map.
 constexpr const MapInfo* find_map(std::string_view name) {
@@ -59,12 +71,13 @@ constexpr const MapInfo* find_map(std::string_view name) {
 /// window's local-address field. The allocator takes the smaller of this and the
 /// descriptor's DRAM size.
 ///
-/// - quasar_aether_2x3: 64 MiB, the DRAM a 2x3 emulator channel backs
-///   (qa_emulator_models.hpp), which the descriptor is already clamped to.
-/// - quasar_aether_2x3_uncapped: 1 GiB, the DRAM the soc descriptor declares
-///   (TT_METAL_SIMULATOR_DRAM_UNCAPPED=1).
+/// - quasar_aether_2x3: 64 MiB, the DRAM a prev 2x3 emulator model backs per
+///   channel (qa_emulator_models.hpp), which the descriptor is already clamped to.
+/// - quasar_aether_2x3_uncapped: 2 GiB, the full DRAM tile of newer emulator
+///   models (TT_METAL_SIMULATOR_DRAM_UNCAPPED=1, or a model that backs all of it).
 /// - horizon_2x3: 64 MiB.
 /// - grendel_qsr1: 8 GiB, larger than the descriptor's DRAM view.
+/// - quasar_ttsim_8x4: 8 GiB, grendel_qsr1's window, larger than the descriptor's 1 GiB channel.
 constexpr std::uint64_t dram_window_local_address_limit(const MapInfo& info) {
     return noc_att::map_window(info.map, noc_att::WindowClass::Dram).local_address_limit();
 }
@@ -140,6 +153,12 @@ static_assert(worker_banks_form_selector_run(
 static_assert(!worker_banks_form_selector_run(
     find_map("grendel_qsr1")->map, detail::row_major_workers<28>(/*x0=*/2, /*x1=*/8, /*y0=*/2)));
 
+// quasar_ttsim_8x4 has grendel_qsr1's worker selectors, so the same holds.
+static_assert(worker_banks_form_selector_run(
+    find_map("quasar_ttsim_8x4")->map, detail::row_major_workers<32>(/*x0=*/2, /*x1=*/9, /*y0=*/2)));
+static_assert(!worker_banks_form_selector_run(
+    find_map("quasar_ttsim_8x4")->map, detail::row_major_workers<28>(/*x0=*/2, /*x1=*/8, /*y0=*/2)));
+
 constexpr bool every_map_dram_banks_form_selector_run() {
     for (const MapInfo& info : MAPS) {
         if (!dram_banks_form_selector_run(info.map, static_cast<std::uint32_t>(info.map.dram_selectors.size()))) {
@@ -154,15 +173,19 @@ static_assert(
 
 static_assert(
     dram_window_local_address_limit(*find_map("quasar_aether_2x3")) == (std::uint64_t{64} << 20),
-    "quasar_aether_2x3 DRAM window must carry 64 MiB of local address, the size of the emulator's DRAM tile");
+    "quasar_aether_2x3 DRAM window must carry 64 MiB of local address, the DRAM older models back per channel");
 static_assert(
-    dram_window_local_address_limit(*find_map("quasar_aether_2x3_uncapped")) == (std::uint64_t{1} << 30),
-    "quasar_aether_2x3_uncapped DRAM window must carry the 1 GiB of local address the soc descriptor declares");
+    dram_window_local_address_limit(*find_map("quasar_aether_2x3_uncapped")) == (std::uint64_t{2} << 30),
+    "quasar_aether_2x3_uncapped DRAM window must carry 2 GiB of local address, the full DRAM tile of newer models");
 static_assert(
     dram_window_local_address_limit(*find_map("horizon_2x3")) == (std::uint64_t{64} << 20),
     "horizon_2x3 DRAM window must carry 64 MiB of local address, the size of the emulator's DRAM tile");
 static_assert(
     dram_window_local_address_limit(*find_map("grendel_qsr1")) == (std::uint64_t{8} << 30),
     "grendel_qsr1 DRAM window expected to carry 8 GiB of local address");
+static_assert(
+    dram_window_local_address_limit(*find_map("quasar_ttsim_8x4")) ==
+        dram_window_local_address_limit(*find_map("grendel_qsr1")),
+    "quasar_ttsim_8x4 DRAM window expected to carry what grendel_qsr1's does");
 
 }  // namespace tt::tt_metal::quasar_att

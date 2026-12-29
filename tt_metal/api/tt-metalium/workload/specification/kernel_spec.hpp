@@ -24,7 +24,7 @@
 #include <tt-metalium/workload/utils/table.hpp>
 #include <tt-metalium/workload/specification/tensor_parameter.hpp>
 #include <tt_stl/strong_type.hpp>
-#include <tt-metalium/kernel_types.hpp>
+#include <tt-metalium/workload/specification/kernel_hardware_types.hpp>
 
 namespace tt::tt_metal {
 
@@ -69,7 +69,8 @@ namespace tt::tt_metal {
 // ============================================================================
 
 // A name identifying a KernelSpec within a ProgramSpec.
-using KernelSpecName = ttsl::StrongType<std::string, struct KernelSpecNameTag>;
+struct KernelSpecNameTag;
+using KernelSpecName = ttsl::StrongType<std::string, KernelSpecNameTag>;
 
 // Maximum length of a resource binding's accessor_name (DFB, semaphore, scratchpad, tensor).
 //

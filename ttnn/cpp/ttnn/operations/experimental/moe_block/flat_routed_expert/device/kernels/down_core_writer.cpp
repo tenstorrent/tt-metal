@@ -128,16 +128,28 @@ void kernel_main() {
             write_trid(h_all + off, succ_hall + off, piece_bytes, 1 + h_iss % link_depth);
             ++h_iss;
         }
+        // (the write command buffer drained first, as gate_up_x_forwarder does: a transaction id's outstanding count
+        // only covers requests the NIU has taken - polled right after issuing, the last write can still sit in the
+        // command buffer and the id reads "done" before its data has landed, so the successor would read a partial h)
+        while (h_fwd < h_iss && !noc_cmd_buf_ready(noc_index, write_cmd_buf)) {
+        }
         while (h_fwd < h_iss &&
                ncrisc_noc_nonposted_write_with_transaction_id_flushed(noc_index, 1 + h_fwd % link_depth)) {
             noc_semaphore_inc(succ_harr, 1);
             ++h_fwd;
         }
-        if (h_pub < num_v && arrived >= (h_pub + 1) * h_pieces && h_pub - h_cons < hbuf) {
-            cb_push_back(h_all_cb, h_all_tiles);
+        // Forward in pieces as before. Publish each contiguous half to the local
+        // unpacker as it lands. Only whole buffers consumed and forwarded earn credit.
+        constexpr uint32_t parts = get_named_compile_time_arg_val("stream_h_halves") ? 2 : 1;
+        constexpr uint32_t part_tiles = h_all_tiles / parts;
+        static_assert(h_all_tiles % parts == 0 && h_pieces % parts == 0);
+        while (h_pub < num_v * parts && arrived >= (h_pub + 1) * (h_pieces / parts) &&
+               h_pub - h_cons * parts < hbuf * parts) {
+            cb_push_back(h_all_cb, part_tiles);
             ++h_pub;
         }
-        if (h_cons < h_pub && cb_pages_reservable_at_back(h_all_cb, (hbuf - (h_pub - h_cons) + 1) * h_all_tiles)) {
+        if (h_cons < h_pub / parts &&
+            cb_pages_reservable_at_back(h_all_cb, (hbuf * parts - (h_pub - h_cons * parts) + 1) * part_tiles)) {
             ++h_cons;
         }
         const uint32_t freed = sxy_e && h_fwd / h_pieces < h_cons ? h_fwd / h_pieces : h_cons;

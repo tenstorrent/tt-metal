@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "binary_nanobind.hpp"
-#include <tt-metalium/sub_device_types.hpp>
+#include <tt-metalium/mesh/sub_device_types.hpp>
 
 #include <array>
 #include <string>
@@ -58,7 +58,10 @@ constexpr auto kRelationalDtypes =
     "BFLOAT16, BFLOAT8_B, BFLOAT4_B, FLOAT32, INT32, UINT32 (range: [0, 4294967295]), UINT16 (range: [0, 65535]), "
     "UINT8 "
     "(cast to UINT16)";
-constexpr auto kSubtractDtypes =
+constexpr auto kAddSubtractDtypes =
+    "BFLOAT16, BFLOAT8_B, BFLOAT4_B, FLOAT32, INT32, UINT32 (range: [0, 4294967295]), UINT16 (range: [0, 65535]), "
+    "UINT8 (range: [0, 255]), INT8 (range: [-128, 127])";
+constexpr auto kMultiplyDtypes =
     "BFLOAT16, BFLOAT8_B, BFLOAT4_B, FLOAT32, INT32, UINT32 (range: [0, 4294967295]), UINT16 (range: [0, 65535]), "
     "UINT8 (range: [0, 255]), INT8 (range: [-128, 127])";
 constexpr auto kFloatAndInt32Dtypes = "BFLOAT16, BFLOAT8_B, BFLOAT4_B, FLOAT32, INT32";
@@ -71,17 +74,18 @@ constexpr auto kUlpStepFloatDtypes = "BFLOAT16, FLOAT32";
 constexpr auto kBitwiseShiftDtypes = "INT32, UINT16 (range: [0, 65535]), UINT32 (range: [0, 4294967295])";
 constexpr auto kLogicalRightShiftDtypes = "INT32, UINT32 (range: [0, 4294967295])";
 constexpr auto kMultiplyInplaceDtypes =
-    "BFLOAT16, BFLOAT8_B, BFLOAT4_B, FLOAT32, UINT16 (range: [0, 65535]), UINT32 (range: [0, 4294967295])";
+    "BFLOAT16, BFLOAT8_B, BFLOAT4_B, FLOAT32, UINT16 (range: [0, 65535]), UINT32 (range: [0, 4294967295]), "
+    "UINT8 (range: [0, 255]), INT8 (range: [-128, 127])";
 // DIV policy is float_and_int32 (no UINT16); INT32 is omitted because in-place output keeps the
 // input dtype and INT32 division yields FLOAT32, so only the float-family dtypes are writable in place.
 constexpr auto kDivideInplaceDtypes = "BFLOAT16, BFLOAT8_B, BFLOAT4_B, FLOAT32";
 
 constexpr auto kMixedFloatFamilyFootnote =
     R"doc(Operands may mix float-family dtypes (BFLOAT16, BFLOAT8_B, BFLOAT4_B, FLOAT32); all other dtype pairs must match.)doc";
-constexpr auto kSubtractDtypeFootnote =
+constexpr auto kAddSubtractDtypeFootnote =
     R"doc(Operands may mix float-family dtypes (BFLOAT16, BFLOAT8_B, BFLOAT4_B, FLOAT32); all other dtype pairs must match.
 
-            UINT8 and INT8 results are returned in the input dtype and wrap modulo 256 on overflow. A scalar operand must be an integer within the dtype's range. Output activations run on the wrapped result. Input activations are not supported for these dtypes.)doc";
+            UINT8 and INT8 results are returned in the input dtype and wrap modulo 256 on overflow. A scalar operand must be an integer within the dtype's range. Output activations run on the wrapped result and must end in an integer dtype. A cast among them is accepted only to the input dtype, or through FLOAT32 or BFLOAT16 and back to INT32 with only casts in between. Input activations are not supported for these dtypes.)doc";
 constexpr auto kSameDtypeRequiredFootnote = R"doc(Operands must have the same dtype.)doc";
 constexpr auto kBitwiseScalarFootnote = R"doc(Operands must have the same dtype.
 
@@ -96,7 +100,9 @@ constexpr auto kRelationalDtypeFootnote =
 constexpr auto kMulDtypeFootnote =
     R"doc(Operands may mix float-family dtypes (BFLOAT16, BFLOAT8_B, BFLOAT4_B, FLOAT32); all other dtype pairs must match.
 
-            When one operand is float-family and the other is INT32 or UINT32 (range: [0, 4294967295]), the integer operand is automatically typecast to the float operand's dtype before device execution; output dtype follows the promoted float dtype.)doc";
+            When one operand is float-family and the other is INT32 or UINT32 (range: [0, 4294967295]), the integer operand is automatically typecast to the float operand's dtype before device execution; output dtype follows the promoted float dtype.
+
+            UINT8 and INT8 results are returned in the input dtype and wrap modulo 256 on overflow. A scalar operand must be an integer within the dtype's range. Output activations run on the wrapped result and must end in an integer dtype. A cast among them is accepted only to the input dtype, or through FLOAT32 or BFLOAT16 and back to INT32 with only casts in between. Input activations are not supported for these dtypes.)doc";
 constexpr auto kDivideDtypeFootnote =
     R"doc(Operands may mix float-family dtypes (BFLOAT16, BFLOAT8_B, BFLOAT4_B, FLOAT32); all other dtype pairs must match.
 
@@ -117,7 +123,7 @@ constexpr auto kDivideFastApproxPostNote =
         When the inputs are INT32, the outputs are FLOAT32 and output datatype conversion is not supported.)doc";
 constexpr auto kDivFastApproxPostNote =
     R"doc(With INT32 tensor operands or an INT32 tensor and an integer scalar, rounding_mode `None` produces a FLOAT32 output and output datatype conversion is not supported, while `floor` and `trunc` produce an INT32 output.
-        For these INT32 operands with rounding_mode `floor` or `trunc`, division by zero and INT32_MIN / -1 are undefined, regardless of :attr:`fast_and_approximate_mode`.
+        For these INT32 operands with rounding_mode `floor` or `trunc`, division by zero is undefined and INT32_MIN / -1 wraps to INT32_MIN, regardless of :attr:`fast_and_approximate_mode`.
         For floating-point division (including promoted INT32 inputs), when :attr:`fast_and_approximate_mode` is `True`, operation assumes that :attr:`input_tensor_b` is not zero for fast approximation.
         When :attr:`fast_and_approximate_mode` is `False` (default), floating-point division properly handles division by zero (accurate mode).)doc";
 constexpr auto kMultiplyInplaceFastApproxPostNote =
@@ -2200,8 +2206,8 @@ void py_module(nb::module_& mod) {
         &detail::add_fast_approx_tensor_scalar,
         &detail::add_fast_approx_tensor_tensor,
         &detail::add_fast_approx_scalar_tensor,
-        detail::kArithmeticFpuDtypes,
-        detail::kMixedFloatFamilyFootnote,
+        detail::kAddSubtractDtypes,
+        detail::kAddSubtractDtypeFootnote,
         detail::kAdditiveFastApproxPostNote,
         /*fast_approx_default*/ true);
 
@@ -2211,8 +2217,8 @@ void py_module(nb::module_& mod) {
         R"doc(\mathrm{{input\_tensor\_a}}_i + \mathrm{{input\_tensor\_b}}_i)doc",
         static_cast<detail::InplaceFastApproxScalarFn>(&ttnn::add_),
         static_cast<detail::InplaceFastApproxTensorFn>(&ttnn::add_),
-        detail::kArithmeticFpuDtypes,
-        detail::kMixedFloatFamilyFootnote,
+        detail::kAddSubtractDtypes,
+        detail::kAddSubtractDtypeFootnote,
         detail::kAdditiveFastApproxPostNote,
         /*fast_approx_default*/ true,
         /*lhs_arg_name*/ "input_tensor_a",
@@ -2225,8 +2231,8 @@ void py_module(nb::module_& mod) {
         &detail::subtract_fast_approx_tensor_scalar,
         &detail::subtract_fast_approx_tensor_tensor,
         &detail::subtract_fast_approx_scalar_tensor,
-        detail::kSubtractDtypes,
-        detail::kSubtractDtypeFootnote,
+        detail::kAddSubtractDtypes,
+        detail::kAddSubtractDtypeFootnote,
         detail::kAdditiveFastApproxPostNote,
         /*fast_approx_default*/ true);
 
@@ -2236,8 +2242,8 @@ void py_module(nb::module_& mod) {
         R"doc(\mathrm{{input\_tensor\_a}}_i - \mathrm{{input\_tensor\_b}}_i)doc",
         static_cast<detail::InplaceFastApproxScalarFn>(&ttnn::subtract_),
         static_cast<detail::InplaceFastApproxTensorFn>(&ttnn::subtract_),
-        detail::kSubtractDtypes,
-        detail::kSubtractDtypeFootnote,
+        detail::kAddSubtractDtypes,
+        detail::kAddSubtractDtypeFootnote,
         detail::kAdditiveFastApproxPostNote,
         /*fast_approx_default*/ true,
         /*lhs_arg_name*/ "input_tensor_a",
@@ -2381,7 +2387,7 @@ void py_module(nb::module_& mod) {
         &detail::multiply_fast_approx_tensor_scalar,
         &detail::multiply_fast_approx_tensor_tensor,
         &detail::multiply_fast_approx_scalar_tensor,
-        detail::kArithmeticFpuDtypes,
+        detail::kMultiplyDtypes,
         detail::kMulDtypeFootnote,
         detail::kMultiplyFastApproxPostNote);
     detail::bind_binary_operation_with_fast_approx<"divide">(

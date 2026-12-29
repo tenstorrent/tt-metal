@@ -216,7 +216,10 @@ def test_matmul_fp32_partials_reload_fused_bias(device, factory, packer_l1_acc, 
         num_banks = device.dram_grid_size().x
         num_cores = 8
         m, k, n = 32, 32 * num_cores * 16, 32 * math.lcm(num_banks, num_cores) * 5
-        a, b, bias = _bf16_rand(1, 1, m, k), _bf16_rand(1, 1, k, n), _bf16_rand(1, 1, 1, n)
+        # The weight holds several tiles per DRAM bank and the bias is DRAM interleaved, so this case also checks
+        # that each output column gets its own bias tile. With a bias of the size of the outputs (~k / 4), a tile
+        # added to the wrong column shows far above the tolerance; a bias in [0, 1) would stay within it.
+        a, b, bias = _bf16_rand(1, 1, m, k), _bf16_rand(1, 1, k, n), _bf16_rand(1, 1, 1, n) * 1024
         in0_memory_config = ttnn.create_sharded_memory_config(
             (1, 1, m, k),
             core_grid=ttnn.CoreGrid(y=1, x=num_cores),

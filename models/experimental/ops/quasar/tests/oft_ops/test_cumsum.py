@@ -25,6 +25,8 @@ so ``ttnn.cumsum`` is called directly. The full quantize -> cumsum x2 -> dequant
 checked as well (pieces in test_binary.py and test_typecast.py).
 """
 
+import math
+
 import pytest
 import torch
 
@@ -43,6 +45,20 @@ def _host_int(tt_tensor, shape):
     return ttnn.to_torch(tt_tensor).to(torch.int64).reshape(-1)[: torch.Size(shape).numel()].reshape(shape)
 
 
+def _permuted_scan_bytes(shape, dim, elem_bytes=4):
+    """DRAM that ``ttnn.cumsum`` takes for its intermediates when it permutes ``dim`` to dim 0.
+
+    Integer scans have no in-place tile-axis kernel, so ``preprocess_input_tensor``
+    (accumulation_common.cpp) swaps ``dim`` with dim 0 before the device op. The swapped tensor is
+    tile-padded: a size-1 dim moved into H takes a whole tile row, 32x the data. The permuted copy
+    and the scan's output, both that size, are allocated at the same time.
+    """
+    swapped = list(shape)
+    swapped[0], swapped[dim] = swapped[dim], swapped[0]
+    padded = math.prod(swapped[:-2]) * math.ceil(swapped[-2] / 32) * 32 * math.ceil(swapped[-1] / 32) * 32
+    return 2 * padded * elem_bytes
+
+
 @U.with_default_mesh()
 @pytest.mark.parametrize(
     "shape, dim",
@@ -58,10 +74,11 @@ def _host_int(tt_tensor, shape):
 def test_cumsum_uint32(ttnn_mesh_device, reset_seeds, shape, dim):
     """One integral-image pass. Integer add: checked exactly (sums kept below 2^31)."""
     mesh = ttnn_mesh_device
+    U.xfail_uint32_on_quasar()
     x = torch.randint(0, 2**16, shape, dtype=torch.int32)
-    # Quasar has no UInt32 DataFormat; the values (< 2^16, sums < 2^31) are the same in int32.
-    dt = ttnn.int32 if U.is_quasar() else ttnn.uint32
+    dt = U.uint32_dtype()  # values < 2^16 and sums < 2^31, so the int32 stand-in gives the same answer
     tt_x = U.to_tt(x, mesh, dtype=dt)  # TILE DRAM
+    U.xfail_dram_overflow_on_emulator(mesh, _permuted_scan_bytes(shape, dim), f"cumsum dim={dim} of {shape}")
     out = ttnn.cumsum(tt_x, dim=dim, dtype=dt)
     U.assert_shape_dtype(out, shape=shape, dtype=dt, finite=False)
     got = _host_int(out, shape)
@@ -81,7 +98,8 @@ def test_integral_image_uint32_chain(ttnn_mesh_device, reset_seeds, shape):
     """``tt_oft.py`` "to_uint32" integral image end to end: mul 2^20 -> typecast uint32 -> cumsum
     dim 1 -> cumsum dim 2 -> typecast bf16 -> mul 2^-20, on bf16 TILE DRAM features."""
     mesh = ttnn_mesh_device
-    U.xfail_on_quasar("Quasar has no UInt32 DataFormat / LLK store mode: typecast to or from uint32 is unsupported")
+    U.xfail_uint32_on_quasar()
+    u32 = U.uint32_dtype()
     _, h, w, _ = shape
     # Post-ReLU features, bounded so the full H x W sum of x * 2^20 stays below 2^31 (no uint32 wrap).
     x = (U.rand_nonneg(shape) * (2.0**31 / PRESCALE / (h * w)) * 0.9).to(torch.bfloat16)
@@ -91,10 +109,10 @@ def test_integral_image_uint32_chain(ttnn_mesh_device, reset_seeds, shape):
     postscaler = ttnn.from_torch(torch.tensor(1.0 / PRESCALE), device=mesh, dtype=ttnn.bfloat16)
 
     q = U.op("multiply")(tt_x, prescaler, dtype=ttnn.bfloat16)
-    q = U.op("typecast")(q, ttnn.uint32)
-    q = ttnn.cumsum(q, dim=1, dtype=ttnn.uint32)
-    q = ttnn.cumsum(q, dim=2, dtype=ttnn.uint32)
-    out = U.op("typecast")(q, ttnn.bfloat16)
+    q = ttnn.typecast(q, u32)
+    q = ttnn.cumsum(q, dim=1, dtype=u32)
+    q = ttnn.cumsum(q, dim=2, dtype=u32)
+    out = ttnn.typecast(q, ttnn.bfloat16)
     out = U.op("multiply")(out, postscaler, dtype=ttnn.bfloat16)
 
     U.assert_shape_dtype(out, shape=shape, dtype=ttnn.bfloat16, finite=False)

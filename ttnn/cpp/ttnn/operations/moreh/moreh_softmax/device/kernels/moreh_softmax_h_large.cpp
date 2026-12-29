@@ -13,6 +13,13 @@
 #include "ttnn/kernel/compute/moreh_common.hpp"
 #include "api/dataflow/dataflow_buffer.h"
 #include "experimental/kernel_args.h"
+#ifdef FP32_SFPU_PRE_EXP
+#include "api/compute/eltwise_binary_sfpu.h"
+#include "api/compute/eltwise_unary/exp.h"
+#include "api/compute/mask.h"
+#include "api/compute/sfpu_binary_bcast.h"
+#include "api/compute/binary_max_min.h"
+#endif
 
 namespace ckl = compute_kernel_lib;
 
@@ -37,6 +44,92 @@ constexpr ReduceFp32Mode kFp32Mode =
 // buffers declared with intermed_data_format, are all Bfp8_b there), so SOFTMIN keeps the
 // max-shifted path it used before for that configuration. Bfp8_b cannot carry an inf through its
 // shared exponent anyway, so the +-inf rows the min shift exists for do not reach this kernel in it.
+#if defined(FP32_SFPU_PRE_EXP) && (!defined(SOFTMAX) || defined(LOG))
+#error "FP32_SFPU_PRE_EXP covers softmax only"
+#endif
+
+#ifdef FP32_SFPU_PRE_EXP
+constexpr bool kAccurateFp32 = true;
+#ifdef FP32_SFPU_POST_EXP
+constexpr ReduceFp32Mode kSoftmaxFp32Mode = ReduceFp32Mode::Accurate;
+#else
+constexpr ReduceFp32Mode kSoftmaxFp32Mode = ReduceFp32Mode::Fast;
+#endif
+
+// Pops one in0 tile and leaves exp(in0 - row 0 of max) in Dest slot 0; slot 1 is scratch.
+// Reconfigures SrcA because the FPU sum and multiply of the fast mode leave it set for a TF32 buffer.
+template <typename DFBIn0>
+ALWI void exp_x_minus_max_to_dst0(DFBIn0& dfb_in0_obj) {
+    dfb_in0_obj.wait_front(1);
+    reconfig_data_format_srca(dfb::in0);
+    copy_init(dfb::in0);
+    copy_tile(dfb::in0, 0, 0);
+    copy_init(dfb::max);
+    copy_tile(dfb::max, 0, 1);
+    sfpu_bcast_row_init();
+    sfpu_sub_bcast_row(0, 1);
+    exp_tile_init();
+    exp_tile(0);
+    dfb_in0_obj.pop_front(1);
+}
+
+// Packs Dest slot 0 into one tile of dfb_out.
+template <typename DFB>
+ALWI void pack_dst0(DFB& dfb_out_obj, std::uint32_t dfb_out) {
+    tile_regs_commit();
+    dfb_out_obj.reserve_back(1);
+    tile_regs_wait();
+    pack_tile(0, dfb_out);
+    tile_regs_release();
+    dfb_out_obj.push_back(1);
+}
+
+// Replaces the two partial maxima queued in dfb::max with their element-wise max. Each is read at index 0 and popped,
+// because the second can sit past the end of the two-entry ring and an indexed read does not wrap.
+template <typename DFBMax>
+ALWI void combine_partial_max(DFBMax& dfb_max_obj) {
+    tile_regs_acquire();
+    copy_init(dfb::max);
+    for (std::uint32_t i = 0; i < 2; ++i) {
+        dfb_max_obj.wait_front(1);
+        copy_tile(dfb::max, 0, i);
+        dfb_max_obj.pop_front(1);
+    }
+    binary_max_tile_init();
+    binary_max_tile(0, 1, 0);
+    pack_dst0(dfb_max_obj, dfb::max);
+}
+
+// Packs in0 tile itile with its padding lanes at -inf, for the max: adds log(mask), which is 0 on data and -inf on
+// padding. A 0-padded tile would make the max 0 for a column of logits below about -88, where exp then underflows.
+template <typename DFBIn0, typename DFBOut>
+ALWI void mask_neginf_tile_to_dfb(
+    DFBIn0& dfb_in0_obj, DFBOut& dfb_out_obj, std::uint32_t dfb_out, std::uint32_t itile, std::uint32_t pop) {
+    dfb_in0_obj.wait_front(itile + 1);
+    tile_regs_acquire();
+    copy_init(dfb::in0);
+    copy_tile(dfb::in0, itile, 0);
+    copy_init(dfb::mask);
+    copy_tile(dfb::mask, 0, 1);
+    log_tile_init();
+    log_tile(1);
+    add_binary_tile_init();
+    add_binary_tile(0, 1, 0);
+    tile_regs_commit();
+    dfb_out_obj.reserve_back(1);
+    tile_regs_wait();
+    pack_tile(0, dfb_out);
+    tile_regs_release();
+    dfb_out_obj.push_back(1);
+    if (pop) {
+        dfb_in0_obj.pop_front(pop);
+    }
+}
+#else
+constexpr bool kAccurateFp32 = false;
+constexpr ReduceFp32Mode kSoftmaxFp32Mode = ReduceFp32Mode::Fast;
+#endif
+
 constexpr bool kSoftminMinShiftSupported =
     is_sfpu_reduce_path<PoolType::MIN, ReduceDim::REDUCE_COL, kSoftminInFormat, kFp32Mode>() &&
     is_sfpu_reduce_path<PoolType::MIN, ReduceDim::REDUCE_COL, kSoftminScratchFormat, kFp32Mode>();
@@ -65,7 +158,8 @@ ALWI void find_shift(
     DFBMax& dfb_max_obj,
     DFBMaxScaler& dfb_max_scaler_obj) {
     constexpr PoolType kShiftPool = UseMinShift ? PoolType::MIN : PoolType::MAX;
-    if constexpr (!UseMinShift) {
+    // FP32_SFPU_PRE_EXP takes the two-reduce MAX path below, which never reloads a packed partial max into a reduce.
+    if constexpr (!UseMinShift && !kAccurateFp32) {
         // find max
         if (Ht == 1) {
             mask_tile_to_dfb<dfb::in0, dfb::mask, dfb::tmp>(
@@ -93,8 +187,12 @@ ALWI void find_shift(
     } else {
         // find min
         if (Ht == 1) {
-            mask_posinf_tile_to_dfb<dfb::in0, dfb::mask, dfb::tmp>(
-                dfb_in0_obj, dfb_mask_obj, dfb_tmp_obj, 0, 0, /*pop=*/1, /*popm=*/0);
+            if constexpr (UseMinShift) {
+                mask_posinf_tile_to_dfb<dfb::in0, dfb::mask, dfb::tmp>(
+                    dfb_in0_obj, dfb_mask_obj, dfb_tmp_obj, 0, 0, /*pop=*/1, /*popm=*/0);
+            } else {
+                mask_neginf_tile_to_dfb(dfb_in0_obj, dfb_tmp_obj, dfb::tmp, 0, /*pop=*/1);
+            }
 
             ckl::reduce<
                 kShiftPool,
@@ -106,8 +204,32 @@ ALWI void find_shift(
                 ckl::ReduceDataFormatReconfigMode::INPUT_AND_OUTPUT,
                 kFp32Mode>(dfb_tmp_obj, dfb_max_scaler_obj, dfb_max_obj, ckl::ReduceInputBlockShape::single());
         } else {
+#ifdef FP32_SFPU_PRE_EXP
+            // The partial maxima queue in dfb::max (two entries) rather than dfb::add and dfb::exps, which unpack to
+            // Src without FP32_SFPU_POST_EXP and would truncate them to TF32.
+            ckl::reduce<
+                PoolType::MAX,
+                ReduceDim::REDUCE_COL,
+                dfb::in0,
+                dfb::max_scaler,
+                dfb::max,
+                ckl::ReduceInputPolicy::WaitAndPopPerTile,
+                ckl::ReduceDataFormatReconfigMode::INPUT_AND_OUTPUT,
+                kFp32Mode>(dfb_in0_obj, dfb_max_scaler_obj, dfb_max_obj, ckl::ReduceInputBlockShape::col(Ht - 1));
+            mask_neginf_tile_to_dfb(dfb_in0_obj, dfb_tmp_obj, dfb::tmp, 0, /*pop=*/1);
+            ckl::reduce<
+                PoolType::MAX,
+                ReduceDim::REDUCE_COL,
+                dfb::tmp,
+                dfb::max_scaler,
+                dfb::max,
+                ckl::ReduceInputPolicy::WaitAndPopPerTile,
+                ckl::ReduceDataFormatReconfigMode::INPUT_AND_OUTPUT,
+                kFp32Mode>(dfb_tmp_obj, dfb_max_scaler_obj, dfb_max_obj, ckl::ReduceInputBlockShape::single());
+            combine_partial_max(dfb_max_obj);
+#else
             // Phase 1: reduce the leading tiles straight out of dfb::in0 -- a streaming reduce that needs
-            // no staging buffer -- and park the partial min in dfb::add, which is otherwise free until the
+            // no staging buffer -- and park the partial shift in dfb::add, which is otherwise free until the
             // exp-sum accumulation below.
             ckl::reduce<
                 kShiftPool,
@@ -119,11 +241,15 @@ ALWI void find_shift(
                 ckl::ReduceDataFormatReconfigMode::INPUT_AND_OUTPUT,
                 kFp32Mode>(dfb_in0_obj, dfb_max_scaler_obj, dfb_add_obj, ckl::ReduceInputBlockShape::col(Ht - 1));
 
-            // Phase 2: mask the last tile's padding lanes to +inf into dfb::tmp and reduce that single
-            // tile into dfb::exps. A 0-masked pad (what the MAX path wants) wins the MIN on every
-            // all-positive row, so the mask polarity has to flip with the pool type.
-            mask_posinf_tile_to_dfb<dfb::in0, dfb::mask, dfb::tmp>(
-                dfb_in0_obj, dfb_mask_obj, dfb_tmp_obj, 0, 0, /*pop=*/1, /*popm=*/0);
+            // Phase 2: mask the last tile's padding lanes (to +inf for MIN, -inf for MAX) into dfb::tmp and reduce
+            // that single tile into dfb::exps. A 0-masked pad wins the MIN on every all-positive row, so the mask
+            // polarity has to flip with the pool type.
+            if constexpr (UseMinShift) {
+                mask_posinf_tile_to_dfb<dfb::in0, dfb::mask, dfb::tmp>(
+                    dfb_in0_obj, dfb_mask_obj, dfb_tmp_obj, 0, 0, /*pop=*/1, /*popm=*/0);
+            } else {
+                mask_neginf_tile_to_dfb(dfb_in0_obj, dfb_tmp_obj, dfb::tmp, 0, /*pop=*/1);
+            }
             ckl::reduce<
                 kShiftPool,
                 ReduceDim::REDUCE_COL,
@@ -134,18 +260,20 @@ ALWI void find_shift(
                 ckl::ReduceDataFormatReconfigMode::INPUT_AND_OUTPUT,
                 kFp32Mode>(dfb_tmp_obj, dfb_max_scaler_obj, dfb_exps_obj, ckl::ReduceInputBlockShape::single());
 
-            // Combine the two partial minima into dfb::max, where the rest of the kernel reads the row
+            // Combine the two partial shifts into dfb::max, where the rest of the kernel reads the row
             // statistic. Both operands are reduced tiles, and the reduce lane is the same lane in both,
             // so the element-wise MIN is exact there. Neither operand is the destination, so the combine
             // never has to free a slot in a DFB it is still reading.
             moreh_retarget_packer(dfb::max);
+            using ShiftFold = std::conditional_t<UseMinShift, ckl::BinaryMin<>, ckl::BinaryMax<>>;
             ckl::binary_sfpu<
-                ckl::BinaryMin<>,
+                ShiftFold,
                 ckl::input(dfb::add, ckl::WaitPolicy::PerTile, ckl::PopPolicy::PerTile, moreh_data_format_reconfig),
                 ckl::input(dfb::exps, ckl::WaitPolicy::PerTile, ckl::PopPolicy::PerTile, moreh_data_format_reconfig),
                 ckl::output(
                     dfb::max, ckl::ReservePolicy::PerTile, ckl::PushPolicy::PerTile, moreh_data_format_reconfig)>(
                 ckl::IterationShape::one_tile(), dfb_add_obj, dfb_exps_obj, dfb_max_obj);
+#endif
         }
     }
 }
@@ -192,6 +320,37 @@ void kernel_main() {
             Ht, dfb_in0_obj, dfb_mask_obj, dfb_tmp_obj, dfb_exps_obj, dfb_add_obj, dfb_max_obj, dfb_max_scaler_obj);
 #endif
 
+#ifdef FP32_SFPU_PRE_EXP
+        dfb_max_obj.wait_front(onetile);
+        for (std::uint32_t h = 0; h < Ht; h += onetile) {
+            tile_regs_acquire();
+            exp_x_minus_max_to_dst0(dfb_in0_obj);
+            if (h == Ht - 1) {
+                copy_init(dfb::mask);
+                copy_tile(dfb::mask, 0, 1);
+                mask_tile_init();
+                mask_tile(0, 1);
+            }
+#ifdef FP32_SFPU_POST_EXP
+            if (h > 0) {
+                dfb_add_obj.wait_front(onetile);
+                copy_init(dfb::add);
+                copy_tile(dfb::add, 0, 1);
+                add_binary_tile_init();
+                add_binary_tile(0, 1, 0);
+                dfb_add_obj.pop_front(onetile);
+            }
+            pack_dst0(dfb_add_obj, dfb::add);
+#else
+            pack_dst0(dfb_exps_obj, dfb::exps);
+            if (h == 0) {
+                copy_tile_to_dfb<dfb::exps, dfb::add>(dfb_exps_obj, dfb_add_obj);
+            } else {
+                add_tiles_to_dfb<dfb::add, dfb::exps, dfb::add>(dfb_add_obj, dfb_exps_obj, dfb_add_obj);
+            }
+#endif
+        }
+#else
         for (std::uint32_t h = 0; h < Ht; h += onetile) {
             // compute exp(x - max(x))
             sub_tiles_bcast_rows_to_dfb<dfb::in0, dfb::max, dfb::tmp>(
@@ -230,6 +389,7 @@ void kernel_main() {
                 add_tiles_to_dfb<dfb::add, dfb::exps, dfb::add>(dfb_add_obj, dfb_exps_obj, dfb_add_obj);
             }
         }
+#endif
 
 #ifdef LOG
         // compute log(sum) - pop tile after reduce
@@ -258,7 +418,9 @@ void kernel_main() {
             dfb::add,
             dfb::sum_scaler,
             dfb::recip_sum_exps,
-            ckl::ReduceInputPolicy::BulkWaitBulkPop>(
+            ckl::ReduceInputPolicy::BulkWaitBulkPop,
+            ckl::ReduceDataFormatReconfigMode::INPUT_AND_OUTPUT,
+            kSoftmaxFp32Mode>(
             dfb_add_obj,
             dfb_sum_scaler_obj,
             dfb_recipsumexps_obj,
@@ -272,6 +434,24 @@ void kernel_main() {
 #endif
 
         // step 3, compute final result
+#ifdef FP32_SFPU_PRE_EXP
+        dfb_recipsumexps_obj.wait_front(onetile);
+        for (std::uint32_t h = 0; h < Ht; h += onetile) {
+            tile_regs_acquire();
+            exp_x_minus_max_to_dst0(dfb_in0_obj);
+#ifdef FP32_SFPU_POST_EXP
+            copy_init(dfb::recip_sum_exps);
+            copy_tile(dfb::recip_sum_exps, 0, 1);
+            sfpu_bcast_row_init();
+            sfpu_mul_bcast_row(0, 1);
+            pack_dst0(dfb_out0_obj, dfb::out0);
+#else
+            pack_dst0(dfb_exps_obj, dfb::exps);
+            mul_tiles_bcast_rows_to_dfb<dfb::exps, dfb::recip_sum_exps, dfb::out0>(
+                dfb_exps_obj, dfb_recipsumexps_obj, dfb_out0_obj, 0, 0, /*pop0=*/1, /*pop1=*/0);
+#endif
+        }
+#else
         for (std::uint32_t h = 0; h < Ht; h += onetile) {
 #ifdef LOG
 #ifdef SOFTMAX
@@ -306,6 +486,7 @@ void kernel_main() {
 #endif
 #endif
         }
+#endif
 
         dfb_recipsumexps_obj.pop_front(onetile);
         dfb_max_obj.pop_front(onetile);

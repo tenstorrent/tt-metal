@@ -6,8 +6,8 @@
 #include <unistd.h>
 #include <cstddef>
 #include <cstdint>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include <map>
 #include <unordered_map>
 #include <numeric>
@@ -15,14 +15,14 @@
 #include <variant>
 #include <vector>
 
-#include <tt-metalium/allocator.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/kernel_types.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include "device_fixture.hpp"
 #include "multi_device_fixture.hpp"
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/hal_types.hpp>
-#include <tt-metalium/program.hpp>
+#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/vocabulary/hal_types.hpp>
+#include <tt-metalium/workload/program.hpp>
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
 
 using namespace tt;
@@ -32,7 +32,7 @@ using CompileTimeArgsTest = MeshDevice1x1Fixture;
 TEST_F(MeshDeviceFixture, TensixTestTwentyThousandCompileTimeArgs) {
     for (const auto& mesh_device : this->devices_) {
         CoreCoord core = {0, 0};
-        auto& cq = mesh_device->mesh_command_queue();
+        auto& cq = mesh_device->mesh_command_queue(0);
         auto zero_coord = distributed::MeshCoordinate(0, 0);
         auto device_range = distributed::MeshCoordinateRange(zero_coord);
         distributed::MeshWorkload workload;
@@ -73,7 +73,7 @@ TEST_F(MeshDeviceFixture, TensixTestTwentyThousandCompileTimeArgs) {
 TEST_F(CompileTimeArgsTest, TensixTestNamedCompileTimeArgs) {
     auto mesh_device = get_mesh_device();
     CoreCoord core = {0, 0};
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
     auto device_range = distributed::MeshCoordinateRange(mesh_device->shape());
     distributed::MeshWorkload workload;
     Program program = CreateProgram(*mesh_device);
@@ -128,7 +128,7 @@ TEST_F(CompileTimeArgsTest, TensixTestNamedCompileTimeArgs) {
 TEST_F(CompileTimeArgsTest, TensixTestNamedCompileTimeArgsExceedingArgvLimit) {
     auto mesh_device = get_mesh_device();
     CoreCoord core = {0, 0};
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
     auto device_range = distributed::MeshCoordinateRange(mesh_device->shape());
     distributed::MeshWorkload workload;
     Program program = CreateProgram(*mesh_device);

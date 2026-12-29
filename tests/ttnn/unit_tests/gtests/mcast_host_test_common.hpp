@@ -11,9 +11,9 @@
 #include "ttnn_test_fixtures.hpp"
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
-#include <tt-metalium/mesh_workload.hpp>
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include "tt_metal/impl/program/program_impl.hpp"
 #include "tt_metal/impl/buffers/semaphore.hpp"
 
@@ -151,7 +151,8 @@ inline DecodedCompileTime decode_emitted_ct(const std::vector<uint32_t>& ct, uin
         if (m.mcast.flags & 1u) {
             result.semaphores[1] = next();
         }
-        if ((m.mcast.flags >> 3) & 3u) {
+        // Chain relays and rotating (bit 19) Flag (no bit 1) senders carry a signal source.
+        if (((m.mcast.flags >> 3) & 3u) || ((control & (1u << 19)) && !(m.mcast.flags & 2u))) {
             result.semaphores[2] = next();
         }
     }

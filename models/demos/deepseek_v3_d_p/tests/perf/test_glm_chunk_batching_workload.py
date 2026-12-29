@@ -36,11 +36,12 @@ import ttnn
 from models.common.utility_functions import is_blackhole
 from models.demos.common.prefill.prefill_chunk import PrefillChunk
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
-from models.demos.deepseek_v3_d_p.tests.fabric_profiles import moe_fabric_payload, torus_xy_device_params
+from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_xy_device_params
 from models.demos.deepseek_v3_d_p.tests.glm_synthetic_weights import glm_random_transformer_state_dict
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import full_indexer_rank
 from models.demos.deepseek_v3_d_p.tt.mla.utils import blockcyclic_positions
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeMode
+from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_fabric_payload_size
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_3 import GLM53Adapter
 from models.demos.deepseek_v3_d_p.tt.runners.kv_caches import MlaKvCaches
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
@@ -64,6 +65,8 @@ KV_DIR = os.environ.get("GLM_WORKLOAD_KV_DIR", "generated/glm_workload_kv")
 # Positions saved per user: the last 1,280 history tokens and the whole new request.
 KV_TAIL = 1280
 _TRACE_REGION_SIZE = 512 * 1024 * 1024
+# GLM-5.3's MoE is the MoE block (the runtime's default, tt/moe_impl.py): the payload the runner opens with.
+_GLM_FABRIC_PAYLOAD = moe_block_fabric_payload_size(GLM53Config, GLM53Config.FABRIC_PAYLOAD_SIZE)
 
 
 def _workload(scale):
@@ -128,7 +131,7 @@ def _forwards(chunk_lists, forward_chunks):
         pytest.param(
             mesh_shape,
             make_device_params(
-                fabric_payload_size=moe_fabric_payload(GLM53Config),
+                fabric_payload_size=_GLM_FABRIC_PAYLOAD,
                 l1_small_size=GLM53Adapter.l1_small_size,
                 trace_region_size=_TRACE_REGION_SIZE,
             ),

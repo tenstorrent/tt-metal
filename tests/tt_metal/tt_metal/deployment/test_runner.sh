@@ -14,12 +14,19 @@ usage() {
 	cat << EOF
 Usage: $0 [--output <logdir>] [--iterations <n>] [--skip-reset] [--continue-on-failure] [--no-eth-links] [--mgd <path>]
 
-Run the deployment test suite (Ethernet, DRAM, PCIe read/write, NOC, DIDT).
+Run the deployment test suite (Ethernet, DRAM, DRAM ACT, PCIe read/write on every chip, NOC data integrity, DIDT).
 Must be run from the repository root with the tests already built.
 Everything printed to the console is also written to a single log file per run.
 
-An iteration is a board reset followed by one run of the Ethernet, DRAM and PCIe tests.
-After all iterations, the NOC tests run once, then the boards are reset and DIDT runs once.
+An iteration is a board reset followed by one run of the Ethernet, DRAM, DRAM ACT and PCIe tests.
+The DRAM ACT test takes about 10.3 minutes per iteration.
+After all iterations, the boards are reset and DIDT runs once: tests/didt/didt_runner.py with its install config
+(the same steps as the weekly health check), results under <logdir>/didt. Its steps include NOC data integrity,
+once per source case (nd:noc-from-eth-unicast, nd:noc-from-tensix-unicast and so on), each a gtest of the NOC
+integrity tool, build/tools/diagnostics/noc_integrity/noc_integrity (tools/diagnostics/noc_integrity).
+The runner resets before each step and handles failures the same way as the weekly health check: a step with
+non-deterministic chips gets a clock x VDD sweep (its vf_sweep fallback, all failing chips forced together), and a
+hang is triaged and reported (throttled rerun where the step has one), not swept.
 
 Optional:
     --output <logdir>                       Directory where the log file is written
@@ -33,7 +40,7 @@ Optional:
                                             chip. Use on partially cabled systems, otherwise
                                             10 links per chip are expected.
     --mgd <path>                            Path to the mesh graph descriptor (.textproto) file to
-                                            use for the Ethernet, DRAM, NOC and PCIe tests (default: $MGD).
+                                            use for the Ethernet, DRAM and PCIe tests and DIDT (default: $MGD).
     -h                                      Display this help message and exit
 
 Examples:
@@ -109,6 +116,13 @@ if [ -n "$MGD" ]; then
 	export TT_MESH_GRAPH_DESC_PATH
 fi
 
+# The DIDT runner checks that the tt-metal Python package imports
+if ! $PYTHON -c 'import pytest' > /dev/null 2>&1
+then
+	echo "$PYTHON cannot import pytest. Activate the tt-metal Python environment first (source python_env/bin/activate)."
+	exit 1
+fi
+
 mkdir -p "$LOGDIR"
 
 RUN_LOG="$LOGDIR/deployment_$(hostname)_$(date +%4Y-%m-%d-%H-%M-%S).log"
@@ -117,6 +131,8 @@ RUN_LOG="$LOGDIR/deployment_$(hostname)_$(date +%4Y-%m-%d-%H-%M-%S).log"
 WORKDIR="$(mktemp -d)"
 # Carries a command's exit status out of the tee pipeline
 RCFILE="$WORKDIR/rc"
+# Output of the last run_logged command alone
+STEP_LOG="$WORKDIR/step.log"
 trap 'rm -rf "$WORKDIR"' EXIT
 trap 'rm -rf "$WORKDIR"; exit 130' HUP INT TERM
 
@@ -189,32 +205,8 @@ emit_status() {
 # run_logged: run a command and set $rc to its exit status.
 run_logged() {
 	echo 0 > "$RCFILE"
-	{ "$@" 2>&1 || echo "$?" > "$RCFILE"; } | tee -a "$RUN_LOG"
+	{ "$@" 2>&1 || echo "$?" > "$RCFILE"; } | tee "$STEP_LOG" | tee -a "$RUN_LOG"
 	rc="$(cat "$RCFILE")"
-}
-
-# run_gtest <command...>: run a gtest binary, failing if any selected test was skipped or none ran.
-run_gtest() {
-	results="$WORKDIR/gtest.json"
-	rm -f "$results"
-	"$@" --gtest_output=json:"$results" || return $?
-	$PYTHON - "$results" << 'PY'
-import json, sys
-
-try:
-    with open(sys.argv[1]) as f:
-        data = json.load(f)
-except (OSError, ValueError) as e:
-    sys.exit(f"Could not read gtest results: {e}")
-
-cases = [c for s in data.get("testsuites", []) for c in s.get("testsuite", [])]
-bad = [f"{c.get('classname')}.{c.get('name')} ({c.get('result', c.get('status'))})"
-       for c in cases if c.get("result") == "SKIPPED" or c.get("status") == "NOTRUN"]
-if not cases:
-    sys.exit("No tests were run")
-if bad:
-    sys.exit("Tests did not run: " + ", ".join(bad))
-PY
 }
 
 # run_benchmark <command...>: run a google benchmark binary, failing if any benchmark errored, was skipped, or none ran.
@@ -269,8 +261,8 @@ run_test() {
 	return 0
 }
 
-# run_tests: runs one round of every per-iteration test (NOC and DIDT run once, separately, after all iterations).
-# Sets last_eth_ok, last_dram_ok, last_pcie_read_ok, last_pcie_write_ok (1=pass, 0=fail).
+# run_tests: runs one round of every per-iteration test (DIDT, with NOC integrity, runs once after all iterations).
+# Sets last_eth_ok, last_dram_ok, last_dram_act_ok, last_retention_ok, last_pcie_read_ok, last_pcie_write_ok (1=pass, 0=fail).
 # Returns 1 if any test failed, 0 otherwise.
 run_tests() {
 	failures=0
@@ -282,10 +274,21 @@ run_tests() {
 	run_test 'DRAM tests' $PYTHON tests/tt_metal/tt_metal/deployment/dram/test_runner.py &&
 		last_dram_ok=1 || last_dram_ok=0
 
-	run_test 'PCIe read test' run_benchmark ./build/tools/mem_bench --benchmark_filter='Device Reading Host/1073741824/32768/1/0/0/iterations:5/manual_time' --device-id=0 &&
+	# Boot-dependent fault: run every iteration.
+	run_test 'DRAM ACT test' env STRESS_OUT_DIR="$LOGDIR" $PYTHON -m pytest tests/dram/test_dram_act_patterns.py::test_dram_act_c3_screen -s -q -p no:randomly &&
+		last_dram_act_ok=1 || last_dram_act_ok=0
+
+	# The DRAM tests read each chunk straight back; this one writes nearly all of DRAM, then reads it 2, 4 and 6 s later.
+	# Without --skip-reset every iteration starts from a reset, so each run sees a fresh GDDR training.
+	run_test 'DRAM retention test' env RETENTION_OUT_DIR="$LOGDIR/dram_retention" PYTHONUNBUFFERED=1 \
+		$PYTHON -m pytest tests/dram/test_dram_retention.py::test_gddr_retention -s &&
+		last_retention_ok=1 || last_retention_ok=0
+
+	# Every MMIO chip reads/writes the host at once; fails if any chip moves no data.
+	run_test 'PCIe read test' run_benchmark ./build/tools/mem_bench --full --benchmark_filter='All MMIO Devices Reading Host/size:1073741824/page_size:32768/readers:1/writers:0/iterations:5/manual_time' &&
 		last_pcie_read_ok=1 || last_pcie_read_ok=0
 
-	run_test 'PCIe write test' run_benchmark ./build/tools/mem_bench --benchmark_filter='Device Writing Host/1073741824/32768/0/1/0/iterations:5/manual_time' --device-id=0 &&
+	run_test 'PCIe write test' run_benchmark ./build/tools/mem_bench --full --benchmark_filter='All MMIO Devices Writing Host/size:1073741824/page_size:32768/readers:0/writers:1/iterations:5/manual_time' &&
 		last_pcie_write_ok=1 || last_pcie_write_ok=0
 
 	emit_section 'Test results'
@@ -307,7 +310,7 @@ run_tests() {
 emit_banner "DEPLOYMENT TESTS RUN"
 emit "$(printf '%-12s %s' 'Date:' "$(date)")"
 emit "$(printf '%-12s %s' 'Host:' "$(hostname)")"
-emit "$(printf '%-12s %s' 'Tests:' 'Ethernet, DRAM, PCIe read, PCIe write (per iteration), NOC, DIDT (once, after all iterations)')"
+emit "$(printf '%-12s %s' 'Tests:' 'Ethernet, DRAM, DRAM ACT, PCIe read, PCIe write (per iteration), DIDT with NOC integrity (once, after all iterations)')"
 emit_setup
 emit "$RULE_HEAVY"
 
@@ -316,6 +319,8 @@ reset_failures=0
 iterations_run=0
 eth_pass=0
 dram_pass=0
+dram_act_pass=0
+retention_pass=0
 pcie_read_pass=0
 pcie_write_pass=0
 
@@ -335,6 +340,8 @@ do
 	then
 		last_eth_ok=0
 		last_dram_ok=0
+		last_dram_act_ok=0
+		last_retention_ok=0
 		last_pcie_read_ok=0
 		last_pcie_write_ok=0
 		iteration_failures=$((iteration_failures + 1))
@@ -349,6 +356,8 @@ do
 	iterations_run=$((iterations_run + 1))
 	eth_pass=$((eth_pass + last_eth_ok))
 	dram_pass=$((dram_pass + last_dram_ok))
+	dram_act_pass=$((dram_act_pass + last_dram_act_ok))
+	retention_pass=$((retention_pass + last_retention_ok))
 	pcie_read_pass=$((pcie_read_pass + last_pcie_read_ok))
 	pcie_write_pass=$((pcie_write_pass + last_pcie_write_ok))
 	if [ "$CONTINUE_ON_FAILURE" -eq 0 ] && [ "$iteration_failures" -gt 0 ]
@@ -361,23 +370,9 @@ done
 failures=0
 passes=0
 
-# NOC runs once, after all iterations, regardless of whether any iteration above failed.
-# It can leave chips wedged (exit code 2), which only a board reset recovers.
-emit_banner "NOC (single run after all iterations)"
-# Active Ethernet cores only accept kernels in slow dispatch.
-if run_test 'NOC tests' run_gtest env TT_METAL_SLOW_DISPATCH_MODE=1 ./build/test/tt_metal/unit_tests_deployment --gtest_filter='*DeploymentNoc*'
-then
-	noc_ok=1
-else
-	noc_ok=0
-	if [ "$rc" -eq 2 ]
-	then
-		emit ""
-		emit_bold "NOC tests left chips wedged. Reset the boards with '$RESET_CMD' before running anything else on them."
-	fi
-fi
-
-# DIDT runs once, after NOC, regardless of whether anything above failed.
+# DIDT runs once, regardless of whether anything above failed: the install config's steps, NOC integrity included. The
+# runner resets before each of its own attempts and exits non-zero on any FAIL, HANG, skipped or uncollected test; its
+# status.json names the failing chips and holds each fallback's result (vf_sweep: points and per-chip verdicts).
 emit_banner "DIDT (single run after all iterations)"
 didt_reset_ok=1
 if [ "$SKIP_RESET" -eq 0 ]
@@ -393,7 +388,8 @@ then
 	didt_ok=0
 else
 	sleep 5
-	run_test 'DIDT tests' sh tests/tt_metal/tt_metal/deployment/didt/test_runner.sh --output "$LOGDIR/didt" --mgd "$MGD" &&
+	# --mgd: the descriptor this run uses for its other tests reaches the DIDT steps that open the mesh with one.
+	run_test 'DIDT tests' $PYTHON tests/didt/didt_runner.py --config install --out "$LOGDIR/didt" ${MGD:+--mgd "$MGD"} &&
 		didt_ok=1 || didt_ok=0
 fi
 
@@ -404,16 +400,42 @@ emit "$RULE_LIGHT"
 emit "$(printf '%-20s %s' 'Board resets:'     "$((iterations_run - reset_failures))/$iterations_run iterations passed")"
 emit "$(printf '%-20s %s' 'Ethernet tests:'  "$eth_pass/$iterations_run iterations passed")"
 emit "$(printf '%-20s %s' 'DRAM tests:'      "$dram_pass/$iterations_run iterations passed")"
+emit "$(printf '%-20s %s' 'DRAM ACT test:'   "$dram_act_pass/$iterations_run iterations passed")"
+emit "$(printf '%-20s %s' 'DRAM retention:'  "$retention_pass/$iterations_run iterations passed")"
 emit "$(printf '%-20s %s' 'PCIe read test:'  "$pcie_read_pass/$iterations_run iterations passed")"
 emit "$(printf '%-20s %s' 'PCIe write test:' "$pcie_write_pass/$iterations_run iterations passed")"
-emit "$(printf '%-20s %s' 'NOC tests:'       "$([ "$noc_ok" -eq 1 ] && echo passed || echo failed)")"
 emit "$(printf '%-20s %s' 'DIDT tests:'      "$([ "$didt_ok" -eq 1 ] && echo passed || echo failed)")"
+# One line per NOC integrity step from the DIDT runner's status.json: its result, failing chips and fallbacks.
+noc_status="$($PYTHON - "$LOGDIR/didt" << 'PY'
+import json, sys
+from pathlib import Path
+
+runs = sorted(Path(sys.argv[1]).glob("*/status.json"), key=lambda p: p.stat().st_mtime)
+if not runs:
+    print("  no DIDT status.json")
+    sys.exit()
+for s in json.loads(runs[-1].read_text()).get("steps", []):
+    if not s["key"].startswith("nd:noc-from-"):
+        continue
+    devs = ", ".join(str(d["dev"]) for d in s.get("devices", []) if "dev" in d)
+    print(f"  {s['key']}: {s['status']}" + (f" on chips {devs}" if devs else "") + f" ({s.get('reason', '')})")
+    for f in s.get("fallbacks", []):  # one per failing chip (vf_sweep: its result over all points)
+        chip = f.get("target", {}).get("dev")
+        who = f" chip {chip}" if chip is not None else ""
+        print(f"    {f['name']}{who}: {f.get('status', '')} {f.get('reason', '')}".rstrip())
+PY
+)"
+emit "NOC integrity (DIDT runner steps):"
+printf '%s\n' "$noc_status" | while IFS= read -r line
+do
+	emit "$line"
+done
 emit "$RULE_LIGHT"
-if [ "$iteration_failures" -gt 0 ] || [ "$noc_ok" -eq 0 ] || [ "$didt_ok" -eq 0 ]
+if [ "$iteration_failures" -gt 0 ] || [ "$didt_ok" -eq 0 ]
 then
-	emit_bold "$(printf '%-20s %s' 'Overall:' "$((iterations_run - iteration_failures))/$iterations_run iterations passed, NOC $([ "$noc_ok" -eq 1 ] && echo passed || echo failed), DIDT $([ "$didt_ok" -eq 1 ] && echo passed || echo failed)")"
+	emit_bold "$(printf '%-20s %s' 'Overall:' "$((iterations_run - iteration_failures))/$iterations_run iterations passed, DIDT (with NOC integrity) $([ "$didt_ok" -eq 1 ] && echo passed || echo failed)")"
 	emit "$RULE_HEAVY"
 	exit 1
 fi
-emit_bold "$(printf '%-20s %s' 'Overall:' "All $iterations_run iterations passed, NOC passed, DIDT passed")"
+emit_bold "$(printf '%-20s %s' 'Overall:' "All $iterations_run iterations passed, DIDT (with NOC integrity) passed")"
 emit "$RULE_HEAVY"

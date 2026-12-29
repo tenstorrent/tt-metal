@@ -1,0 +1,84 @@
+---
+# PR Gate llk-smoke-tests on one n150, as its two pytest-split groups.
+# 40Gi: anon peaked at 28.3 GiB uncapped; at 24 GiB xdist workers were killed.
+jobs:
+  - id: llk-smoke-n150-g1
+    name: LLK smoke n150 (1/2)
+    description: Run PR Gate LLK smoke tests group 1/2 on one n150
+    timeout: 20m
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: llk-ci-image
+          image: llk-ci
+        accelerator:
+          type: n150
+        resources:
+          requests:
+            cpu: '16'
+            memory: 40Gi
+            ephemeral-storage: 30Gi
+          limits:
+            cpu: '16'
+            memory: 40Gi
+            ephemeral-storage: 30Gi
+    env:
+      CHIP_ARCH: wormhole
+      PYTEST_MARKERS: not perf and not nightly and not quasar and not accuracy
+    steps:
+      - id: setup
+        kind: shell
+        shell:
+          run:
+            - cd tt_metal/tt-llk/tests && ./setup_testing_env.sh
+      - id: group-1
+        kind: shell
+        timeout: 15m
+        shell:
+          run:
+            - >-
+              cd tt_metal/tt-llk/tests/python_tests;
+              pytest -q --override-ini=log_cli=false -n auto -x --dist=worksteal -m "$PYTEST_MARKERS"
+              --splits 2 --group 1 --timeout=60 --durations=25 .
+  - id: llk-smoke-n150-g2
+    name: LLK smoke n150 (2/2)
+    description: Run PR Gate LLK smoke tests group 2/2 on one n150
+    timeout: 20m
+    runs-on:
+      kubernetes:
+        os: linux
+        arch: amd64
+        image:
+          from-job: llk-ci-image
+          image: llk-ci
+        accelerator:
+          type: n150
+        resources:
+          requests:
+            cpu: '16'
+            memory: 40Gi
+            ephemeral-storage: 30Gi
+          limits:
+            cpu: '16'
+            memory: 40Gi
+            ephemeral-storage: 30Gi
+    env:
+      CHIP_ARCH: wormhole
+      PYTEST_MARKERS: not perf and not nightly and not quasar and not accuracy
+    steps:
+      - id: setup
+        kind: shell
+        shell:
+          run:
+            - cd tt_metal/tt-llk/tests && ./setup_testing_env.sh
+      - id: group-2
+        kind: shell
+        timeout: 15m
+        shell:
+          run:
+            - >-
+              cd tt_metal/tt-llk/tests/python_tests;
+              pytest -q --override-ini=log_cli=false -n auto -x --dist=worksteal -m "$PYTEST_MARKERS"
+              --splits 2 --group 2 --timeout=60 --durations=25 .

@@ -564,7 +564,7 @@ class VisionAttention(Module):
             num_links=ccl.num_links,
             cluster_axis=sp_axis,
             mesh_device=self.mesh_device,
-            topology=ccl.topology,
+            topology=ccl.get_topology(sp_axis),
             subdevice_id=ccl.ccl_sub_device_id,
             ccl_core_grid_offset=(self._sdpa_worker_grid[0], 0),
             use_column_major_ccl=True,

@@ -118,6 +118,8 @@ FORCE_INLINE void reload_from_dfb_to_dst(
     // the same SRAM with UnpackToDestFp32 set, and the reload copies through that alias while the FPU
     // consumer keeps the original view. The alias has its own read pointer, so align it with the
     // partials buffer's current read position before copying.
+    // Undo the MxFp4 2x src format matmul_init latched on Quasar (no-op otherwise).
+    mm_uninit(in0_dfb_id, in1_dfb_id);
     // Reconfigure input
     reconfig_data_format_srca(in1_dfb_id, mm_partials_reload_dfb_id);
     copy_init(mm_partials_reload_dfb_id);
@@ -132,7 +134,9 @@ FORCE_INLINE void reload_from_dfb_to_dst(
 
     const uint32_t start_dst_index = 0;
     const uint32_t start_tile_index = 0;
+    tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
     copy_block(mm_partials_reload_dfb_id, start_tile_index, start_dst_index, out_subblock_num_tiles);
+    tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
 
     mm_partials_dfb.pop_front(static_cast<uint16_t>(out_subblock_num_tiles));
     // Reconfigure srcA back
@@ -160,10 +164,12 @@ inline void reblock_and_untilize(
         out_dfb.reserve_back(out_block_w);
         for (uint32_t n = 0; n < num_out_subblocks_in_col; n++) {
             tile_regs_acquire();
+            tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
             for (uint32_t w = 0; w < out_subblock_w; w++) {
                 const uint32_t tile_index = block_offset + within_block_index + w;
                 copy_tile(interm_dfb_id, tile_index, w);
             }
+            tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
             tile_regs_commit();
             tile_regs_wait();
             pack_untilize_dest<out_subblock_w, out_block_w>(out_dfb_id, 1, n);
@@ -626,6 +632,8 @@ void kernel_main() {
                 if (bias_per_group || (b == 0 && bh == 0) || num_blocks_w_dim > 1) {
                     bias_dfb.wait_front(bias_ntiles);
                 }
+                // Undo the MxFp4 2x src format matmul_init latched on Quasar before bias add (no-op otherwise).
+                mm_uninit(in0_dfb_id, in1_dfb_id);
 #ifdef FUSE_BIAS_SFPU
                 // FP32 bias on FP32 partials: an FPU add reads both through SrcA/SrcB as TF32, which drops the
                 // bias's low 13 mantissa bits, a per-column error that does not average out. Both buffers
@@ -782,6 +790,7 @@ void kernel_main() {
                     PACK((llk_pack_relu_config(ReluConfig::none())));
 #endif  // PACK_RELU
 #ifndef FUSE_BIAS
+                    mm_uninit(in0_dfb_id, in1_dfb_id);
                     reconfig_data_format_srca(in1_dfb_id, mm_partials_dfb_id);
 #if defined FP32_DEST_ACC_EN or defined PACKER_L1_ACC
                     PACK((pack_reconfig_data_format(out_dfb_id)));

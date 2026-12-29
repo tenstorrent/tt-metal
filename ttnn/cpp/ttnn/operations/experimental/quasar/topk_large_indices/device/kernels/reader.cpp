@@ -2,60 +2,75 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include "api/dataflow/circular_buffer.h"
+#include <type_traits>
+
 #include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/noc.h"
 #include "api/tensor/noc_traits.h"
+#include "api/tensor/tensor_accessor.h"
 #include "api/core_local_mem.h"
-// Shared metadata read invalidates the reused L1 address before loading the next value.
-#include "ttnn/operations/transformer/sdpa/device/kernels/dataflow/metadata_scalar_read.hpp"
+#include "experimental/kernel_args.h"
 #include "topk_large_indices_metadata.hpp"
-#include "topk_large_indices_runtime_args.hpp"
+
+namespace {
+
+// Page 0 of a 1-element uint32 tensor the host refreshes in place between trace replays. The L1 line is
+// invalidated before the load, or a reused scratch address returns the previous replay's value.
+template <typename AccessorT>
+FORCE_INLINE uint32_t read_scalar_u32(Noc& noc, const AccessorT& accessor, uint32_t scratch) {
+    noc.async_read(accessor, CoreLocalMem<uint8_t>(scratch), sizeof(uint32_t), {.page_id = 0}, {});
+    noc.async_read_barrier();
+    invalidate_l1_cache();
+    return CoreLocalMem<volatile uint32_t>(scratch)[0];
+}
+
+}  // namespace
 
 void kernel_main() {
-    const uint32_t src_addr = get_common_arg_val<uint32_t>(topk_common_args::input_address);
-    const uint32_t start_row = get_arg_val<uint32_t>(topk_core_args::reader_start_row);
-    const uint32_t num_rows = get_arg_val<uint32_t>(topk_core_args::reader_num_rows);
-    constexpr bool row_split = get_named_compile_time_arg_val("row_split") != 0;
-    const uint32_t split_row = row_split ? get_arg_val<uint32_t>(topk_core_args::reader_split_row) : 0;
-    const bool has_split = row_split && get_arg_val<uint32_t>(topk_core_args::reader_has_split) != 0;
-    const bool second_half = row_split && get_arg_val<uint32_t>(topk_core_args::reader_second_half) != 0;
-    uint32_t search_len = get_common_arg_val<uint32_t>(topk_common_args::search_length);
-    const uint32_t input_page_bytes = get_common_arg_val<uint32_t>(topk_common_args::input_row_bytes);
+    const uint32_t start_row = get_arg(args::start_row);
+    const uint32_t num_rows = get_arg(args::num_rows);
+    constexpr bool row_split = ROW_SPLIT;
+#if ROW_SPLIT
+    const uint32_t split_row = get_arg(args::split_row);
+    const bool has_split = get_arg(args::has_split) != 0;
+    const bool second_half = get_arg(args::second_half) != 0;
+#else
+    constexpr uint32_t split_row = 0;
+    constexpr bool has_split = false;
+    constexpr bool second_half = false;
+#endif
+    uint32_t search_len = get_arg(args::search_length);
+    const uint32_t input_page_bytes = get_arg(args::input_row_bytes);
 
-    constexpr uint32_t cb_in = get_compile_time_arg_val(0);
-    constexpr uint32_t chunk_bytes = get_compile_time_arg_val(1);
-    constexpr uint32_t tile_bytes = get_compile_time_arg_val(2);
-    constexpr uint32_t tiles_per_chunk = get_compile_time_arg_val(3);
+    constexpr uint32_t chunk_bytes = get_arg(args::chunk_bytes);
+    constexpr uint32_t tile_bytes = get_arg(args::tile_bytes);
+    constexpr uint32_t tiles_per_chunk = get_arg(args::tiles_per_chunk);
     constexpr uint32_t element_bytes = sizeof(uint16_t);  // input is validated as BFLOAT16
     constexpr uint32_t llk_k = chunk_bytes / element_bytes;
-    constexpr auto input_args = TensorAccessorArgs<4>();
-    constexpr uint32_t metadata_args_base = input_args.next_compile_time_args_offset();
     // THE metadata-mode selector for this kernel. One flag, not one per metadata argument: the host
     // validates the metadata tensors as a group, so inside this mode every metadata read is legal.
-    constexpr bool metadata_mode = get_compile_time_arg_val(metadata_args_base) != 0;
-    constexpr uint32_t meta_cb = get_compile_time_arg_val(metadata_args_base + 1);
-    constexpr uint32_t meta_offset = get_compile_time_arg_val(metadata_args_base + 2);
-    constexpr auto meta_args = TensorAccessorArgs<metadata_args_base + 3>();
-    // Real-token-end block, appended after the accessor above so those offsets are untouched.
-    constexpr uint32_t vend_args_base = meta_args.next_compile_time_args_offset();
-    constexpr auto vend_args = TensorAccessorArgs<vend_args_base>();
+    constexpr bool metadata_mode = get_arg(args::metadata_mode) != 0;
+    constexpr uint32_t meta_offset = get_arg(args::meta_offset);
+    // The real-token-end bound is bound only when the caller supplied it.
+    constexpr auto* valid_end_token = tensor::get_token_if_present<"valid_end">();
     constexpr uint32_t neginf_bf16_pair = 0xFF80FF80u;
 
-    const auto input = TensorAccessor(input_args, src_addr, input_page_bytes);
+    // The binding strides rows by their bank-aligned size; input_row_bytes is the unaligned row the clamps use.
+    const auto input = TensorAccessor(tensor::input);
     const uint32_t input_width = input_page_bytes / element_bytes;
-    CircularBuffer input_cb(cb_in);
+    DataflowBuffer input_cb(dfb::input);
     Noc noc;
 
     TopkMetadataBounds bounds;
     TopkSegmentBounds whole;
     TopkSegmentBounds split;
     if constexpr (metadata_mode) {
-        CircularBuffer meta_cb_obj(meta_cb);
+        DataflowBuffer meta_cb_obj(*dfb::get_token_if_present<"meta">());
         meta_cb_obj.reserve_back(1);
         const uint32_t scratch = meta_cb_obj.get_write_ptr();
-        const uint32_t metadata_length = trace_metadata::read_metadata_scalar_u32(
-            noc, meta_args, get_common_arg_val<uint32_t>(topk_common_args::metadata_address), scratch);
+        const uint32_t metadata_length =
+            read_scalar_u32(noc, TensorAccessor(*tensor::get_token_if_present<"meta">()), scratch);
         // Validate before addition so the offset cannot wrap and no malformed metadata can produce a NoC read
         // outside the input row. ASSERT is watcher-gated, so it compiles to nothing in a normal build; pair it
         // with a clamp, as bounded_kv_actual_isl / bounded_cache_batch_idx do, or the bound would hold only
@@ -65,14 +80,12 @@ void kernel_main() {
                                     (metadata_length != 0 || meta_offset != 0);
         ASSERT(metadata_valid);
         search_len = metadata_valid ? metadata_length + meta_offset : input_width;
-        // 0 = no bound supplied (full chunk): the host zeroes the slot rather than compiling a second
-        // variant, so presence costs a compare here instead of a program hash split.
-        const uint32_t valid_end_addr = get_common_arg_val<uint32_t>(topk_common_args::valid_end_address);
-        if (valid_end_addr != 0) {
-            // Same scratch page as the read above: the helper invalidates the L1 line before loading, which
-            // is exactly what it documents for a reused address.
-            const uint32_t valid_end =
-                trace_metadata::read_metadata_scalar_u32(noc, vend_args, valid_end_addr, scratch);
+        // Test the token's type, not its address: -Waddress rejects a null check on a bound token's address.
+        if constexpr (!std::is_same_v<
+                          std::remove_cv_t<decltype(valid_end_token)>,
+                          const ::tensor_accessor::NullTensorBindingToken*>) {
+            // Same scratch page as the read above: the helper invalidates the L1 line before loading.
+            const uint32_t valid_end = read_scalar_u32(noc, TensorAccessor(*valid_end_token), scratch);
             const uint32_t capped = ((valid_end + 31) / 32) * 32;
             if (capped < search_len) {
                 search_len = capped;

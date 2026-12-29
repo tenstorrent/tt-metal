@@ -4,6 +4,9 @@
 
 #include "moreh_getitem.hpp"
 
+#include "ttnn/operations/core/to_memory_config/to_memory_config_op.hpp"
+#include "ttnn/operations/data_movement/sharded/interleaved_to_sharded/interleaved_to_sharded.hpp"
+
 namespace ttnn {
 
 Tensor moreh_getitem(
@@ -19,7 +22,32 @@ Tensor moreh_getitem(
         // us to work around this without rewriting half of the runtime.
         TT_THROW("Input tensor is required for moreh_getitem operation.");
     }
-    return ttnn::prim::moreh_getitem(input.value(), index_tensors, index_dims, output, memory_config);
+    // prim defaults a null memory_config to the input's, so fold that default in when deciding to detour.
+    const auto requested_mem = output.has_value()
+                                   ? std::optional<MemoryConfig>(output->memory_config())
+                                   : std::optional<MemoryConfig>(memory_config.value_or(input->memory_config()));
+    // prim pages whole rows; interleave a sub-row (width/block) sharded input on every path, not just the detour.
+    const auto& in = input.value();
+    const auto prim_in =
+        (in.memory_config().is_sharded() && in.memory_config().memory_layout() != TensorMemoryLayout::HEIGHT_SHARDED)
+            ? ttnn::to_memory_config(
+                  in, MemoryConfig(TensorMemoryLayout::INTERLEAVED, in.memory_config().buffer_type()))
+            : in;
+    // A width/block-sharded output pages by sub-row too; compute interleaved, then reshard.
+    if (requested_mem.has_value() && requested_mem->is_sharded() &&
+        requested_mem->memory_layout() != TensorMemoryLayout::HEIGHT_SHARDED) {
+        const auto interleaved = ttnn::prim::moreh_getitem(
+            prim_in,
+            index_tensors,
+            index_dims,
+            std::nullopt,
+            MemoryConfig(TensorMemoryLayout::INTERLEAVED, requested_mem->buffer_type()));
+        if (output.has_value()) {
+            return ttnn::interleaved_to_sharded(interleaved, *requested_mem, std::nullopt, std::nullopt, output);
+        }
+        return ttnn::to_memory_config(interleaved, *requested_mem, std::nullopt);
+    }
+    return ttnn::prim::moreh_getitem(prim_in, index_tensors, index_dims, output, memory_config);
 }
 
 }  // namespace ttnn

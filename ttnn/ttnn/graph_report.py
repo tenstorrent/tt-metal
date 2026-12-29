@@ -174,8 +174,37 @@ def _run_pytest_graph_report_fixture(request) -> Generator[None, None, None]:
                         # Release the other ranks even if rank 0's import raised, or they wait here forever.
                         if distributed:
                             ttnn.distributed_context_barrier()
-            elif enable_comparison_mode and ttnn.graph.has_comparison_records():
-                ttnn.graph.flush_comparison_records_to_db(report_path)
+            elif enable_comparison_mode and world_size > 1:
+                # Each rank writes its records to its own file and rank 0 merges them, rather than every rank writing
+                # comparison_records.json and opening db.sqlite at once. Collective: every rank takes part in the
+                # allgather and the barrier, with or without records of its own, and even when its write fails.
+                write_error = None
+                written = None
+                try:
+                    written = ttnn.graph.flush_comparison_records_to_db(report_path, rank=rank, world_size=world_size)
+                except BaseException as e:  # Even KeyboardInterrupt: skipping the allgather would hang the others.
+                    write_error = e
+                # Also the barrier that puts every rank's file in place before rank 0 reads it. Rank 0 reads only the
+                # files ranks say they wrote, by name: a listing of a directory shared by several hosts can be stale.
+                wrote_by_rank = ttnn.distributed_context_allgather_int(0 if written is None else 1)
+                try:
+                    if rank == 0:
+                        try:
+                            # Even without records of its own: other ranks may have written theirs.
+                            import_rank_comparison_records(
+                                report_path, world_size, ranks=[r for r, w in enumerate(wrote_by_rank) if w]
+                            )
+                        except Exception as merge_error:
+                            if write_error is not None:
+                                raise merge_error from write_error
+                            raise
+                finally:
+                    # Release the other ranks even if rank 0's merge raised, or they wait here forever.
+                    ttnn.distributed_context_barrier()
+                if write_error is not None:
+                    raise write_error
+            elif enable_comparison_mode:
+                ttnn.graph.flush_comparison_records_to_db(report_path, rank=rank, world_size=world_size)
         finally:
             # Also when rank 0's import raised: tracing left on would leak into later tests, and the config is still
             # worth having next to the captures a failed import leaves in place.
@@ -267,7 +296,8 @@ def get_tt_metal_git_report_metadata() -> dict[str, str]:
 # 3.3 - rank on local/global_tensor_comparison_records (#45448)
 # 3.4 - storage_type on tensors; buffer_type is NULL for host tensors instead of 0 (DRAM)
 # 3.5 - sub-device topology and operation/program execution placement: sub_device_managers, sub_devices, operation_executions, execution_sub_devices
-DATABASE_SCHEMA_VERSION = "3.5"
+# 3.6 - rank_metadata: every rank's capture metadata; report_metadata holds the lowest rank's instead of the last file's (#66704)
+DATABASE_SCHEMA_VERSION = "3.6"
 PYTHON_IO_SIDECAR_SUFFIX = ".python_io.json"
 COMPARISON_RECORDS_SIDECAR_SUFFIX = ".comparison_records.json"
 COMPARISON_RECORDS_FALLBACK_NAME = "comparison_records.json"
@@ -294,7 +324,11 @@ def _report_rank(report, path: Path) -> int:
     r = meta.get("rank")
     if r is None:
         raise ValueError(f"Graph report metadata missing required field rank: {path}")
-    return int(r)
+    rank = int(r)
+    if rank < 0:
+        # It would sort ahead of rank 0 everywhere ranks are ordered, e.g. as the rank report_metadata is taken from.
+        raise ValueError(f"Graph report metadata has negative rank {rank}: {path}")
+    return rank
 
 
 class _ReportFile(NamedTuple):
@@ -309,6 +343,94 @@ class _ReportFile(NamedTuple):
 def _rank_file_suffix(rank: int, world_size: int) -> str:
     """``_<r>_of_<N>``, numbering the 0-based distributed ``rank`` from 1, as every per-rank report file name does."""
     return f"_{rank + 1}_of_{world_size}"
+
+
+# Comparison-only mode on a multi-rank run: each rank's records, which rank 0 merges into db.sqlite.
+_RANK_COMPARISON_RECORDS_NAME_RE = re.compile(r"^comparison_records_(\d+)_of_(\d+)\.json$")
+
+
+def rank_comparison_records_name(rank: int, world_size: int) -> str:
+    """File a rank writes its comparison records to in comparison-only mode on a multi-rank run; ``rank`` is 0-based."""
+    return f"comparison_records{_rank_file_suffix(rank, world_size)}.json"
+
+
+def write_comparison_records(db_path: Union[str, Path], records_by_rank: list[tuple[int, dict]]) -> None:
+    """Add comparison-mode records to the database at ``db_path``, creating it if needed, in one transaction.
+
+    ``records_by_rank`` is a list of ``(rank, records)``, each ``records`` as ``ttnn.graph`` keeps them. Both
+    ``ttnn.graph.flush_comparison_records_to_db`` on a single process and ``import_rank_comparison_records`` on a
+    multi-rank run write through this."""
+    conn = sqlite3.connect(db_path)
+    try:
+        cursor = conn.cursor()
+        create_database_schema(cursor)
+        save_database_schema_version(cursor)
+        for rank, records in records_by_rank:
+            import_tensor_comparison_records(cursor, records, rank=rank)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def import_rank_comparison_records(
+    report_dir: Union[str, Path],
+    world_size: int,
+    ranks: Optional[list[int]] = None,
+    db_name: str = "db.sqlite",
+) -> Path:
+    """Merge the ranks' comparison-only records (``comparison_records_<r>_of_<world_size>.json``) into ``db_name``.
+
+    In comparison-only mode on a multi-rank run each rank writes its records to its own file, since the ranks would
+    otherwise all write the same database at once; rank 0 merges them here, tagging each rank's rows with its rank.
+    Like ``ttnn.graph.flush_comparison_records_to_db`` on a single process, it adds to an existing database, and creates
+    none when there is nothing to add.
+
+    ``ranks`` are the 0-based ranks that wrote a file, and each must be there. Without it, every rank of ``world_size``
+    whose file exists is merged. Files are opened by name rather than found by listing the directory: on a filesystem
+    shared by several hosts, such as NFS, a listing can be cached and miss a file another host has just written.
+
+    A file that is missing or can't be read is skipped and removed, the other ranks' records are still merged, and
+    ``ValueError`` names the skipped files afterwards; their records are lost. The files merged are removed, so the
+    next flush into the same directory (as when tests share a report_name) starts without them. When writing the
+    database fails (locked, full disk, a row it already holds), nothing is added and the files are kept, since they are
+    then the only copy of the records: the error is logged with their names and raised. A kept file is read again only
+    by a call without ``ranks``; the next flush of that rank replaces it.
+    """
+    report_dir = Path(report_dir)
+    db_path = report_dir / db_name
+    expected = ranks is not None
+    paths = {
+        rank: report_dir / rank_comparison_records_name(rank, world_size)
+        for rank in (ranks if expected else range(world_size))
+    }
+    records_by_rank = []
+    skipped = []
+    for rank, path in sorted(paths.items()):
+        try:
+            with open(path, "r") as f:
+                records_by_rank.append((rank, json.load(f)))
+        except FileNotFoundError:
+            if expected:
+                skipped.append(f"{path.name} (missing)")
+        except (OSError, ValueError) as e:
+            skipped.append(f"{path.name} ({e})")
+            with contextlib.suppress(OSError):
+                path.unlink(missing_ok=True)
+    if records_by_rank:
+        try:
+            write_comparison_records(db_path, records_by_rank)
+        except Exception:
+            kept = ", ".join(paths[rank].name for rank, _ in records_by_rank)
+            logger.error(f"Merging comparison records into {db_path} failed; their files are kept: {kept}")
+            raise
+        for rank, _ in records_by_rank:
+            with contextlib.suppress(OSError):
+                paths[rank].unlink(missing_ok=True)
+    if skipped:
+        raise ValueError(
+            f"Comparison records of {len(skipped)} rank(s) were not merged into {db_path}: {', '.join(skipped)}"
+        )
+    return db_path
 
 
 def _rank_capture_name(rank: int, world_size: int) -> str:
@@ -1250,6 +1372,18 @@ def create_database_schema(cursor: sqlite3.Cursor) -> None:
         CREATE TABLE IF NOT EXISTS report_metadata (
             key text UNIQUE,
             value text
+        )
+    """
+    )
+
+    # Each rank's capture metadata. report_metadata holds the lowest rank's, for readers of a single report.
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS rank_metadata (
+            key text NOT NULL,
+            value text,
+            rank int NOT NULL DEFAULT 0,
+            UNIQUE(key, rank)
         )
     """
     )
@@ -2565,6 +2699,7 @@ def _is_sidecar_path(path: Path) -> bool:
         or name.endswith(COMPARISON_RECORDS_SIDECAR_SUFFIX)
         or name.endswith(TENSOR_LIFETIME_SIDECAR_SUFFIX)
         or name == COMPARISON_RECORDS_FALLBACK_NAME
+        or _RANK_COMPARISON_RECORDS_NAME_RE.match(name) is not None
     )
 
 
@@ -2634,12 +2769,29 @@ def _load_comparison_records_sidecar(report_file: Path, include_fallback: bool) 
     return None, False
 
 
-def import_metadata(cursor: sqlite3.Cursor, metadata: dict) -> None:
-    """Import report metadata using batch insert."""
+def import_metadata(cursor: sqlite3.Cursor, metadata: dict, rank: int = 0) -> None:
+    """Import one capture's metadata into rank_metadata under ``rank``.
+
+    When several captures share a rank, the last one imported wins for each key it has.
+    ``_fill_report_metadata`` copies one rank's into report_metadata once every capture is in.
+    """
     if not metadata:
         return
-    batch = [(key, str(value)) for key, value in metadata.items()]
-    cursor.executemany("""INSERT OR REPLACE INTO report_metadata VALUES (?, ?)""", batch)
+    cursor.executemany(
+        """INSERT OR REPLACE INTO rank_metadata (key, value, rank) VALUES (?, ?, ?)""",
+        [(key, str(value), rank) for key, value in metadata.items()],
+    )
+
+
+def _fill_report_metadata(cursor: sqlite3.Cursor) -> None:
+    """Copy the lowest imported rank's capture metadata (rank 0's in a full multi-rank import) into report_metadata,
+    which holds one value per key, then write the schema version, so a capture's own key of that name can't
+    replace it. Run after every capture is imported: loose captures arrive in file-name order, not rank order."""
+    cursor.execute(
+        """INSERT OR REPLACE INTO report_metadata (key, value)
+        SELECT key, value FROM rank_metadata WHERE rank = (SELECT MIN(rank) FROM rank_metadata)"""
+    )
+    save_database_schema_version(cursor)
 
 
 def extract_total_duration_from_graph(graph: list) -> float:
@@ -2732,7 +2884,8 @@ def import_report(
     Replacing the file also drops rows another writer added to it since the previous import, such as the comparison
     records ``ttnn.graph.flush_comparison_records_to_db`` writes. That function also leaves them in
     ``comparison_records.json`` in its directory, which an import reads once, for its first capture without comparison
-    records of its own, whichever run wrote it.
+    records of its own, whichever run wrote it. On a multi-rank run it keeps no such file: rank 0 merges every rank's
+    records into the database and removes their files, so an import into that directory afterwards drops them.
 
     A replaced file keeps its group (where this user is in it; otherwise its group and other permission bits are
     cleared) and its permission bits, and its temporary copy is no more readable than it at any point; a new one gets
@@ -2783,7 +2936,6 @@ def _import_report(report_path: Path, output_dir: Path, db_path: Path, generate_
         cursor = conn.cursor()
 
         create_database_schema(cursor)
-        save_database_schema_version(cursor)
 
         total_stats = {
             "files": 0,
@@ -2939,7 +3091,7 @@ def _import_report(report_path: Path, output_dir: Path, db_path: Path, generate_
                 total_stats["tensors"] += comparison_stats["tensors"]
 
             if "metadata" in report:
-                import_metadata(cursor, report["metadata"])
+                import_metadata(cursor, report["metadata"], rank)
 
             # Stage the cluster descriptor and mesh mapping YAMLs; published with the database.
             yaml_suffix = _rank_file_suffix(rank, report_world_size) if report_world_size > 1 else ""
@@ -3076,6 +3228,7 @@ def _import_report(report_path: Path, output_dir: Path, db_path: Path, generate_
         if total_stats["files"] == 0:
             # Publishing would replace an earlier import's database with an empty one.
             raise ValueError(_no_capture_imported_message(report_path, skipped_for_version))
+        _fill_report_metadata(cursor)
         cursor.execute(
             "INSERT OR REPLACE INTO report_metadata VALUES (?, ?)",
             (_YAML_FILES_METADATA_KEY, json.dumps(staged.yaml_names())),

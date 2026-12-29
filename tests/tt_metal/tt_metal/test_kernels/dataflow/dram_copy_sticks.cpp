@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <cstdint>
+#include "api/dataflow/dataflow_api.h"
+#include "experimental/kernel_args.h"
 
 /**
  * NOC APIs are prefixed w/ "ncrisc" (legacy name) but there's nothing NCRISC specific, they can be used on BRISC or
@@ -10,13 +12,13 @@
  * APIs explicit flushes need to be used since the calls are non-blocking
  * */
 void kernel_main() {
-    std::uint32_t l1_buffer_addr = get_arg_val<uint32_t>(0);
+    std::uint32_t l1_buffer_addr = get_arg(args::l1_buffer_addr);
 
-    std::uint32_t dram_buffer_src_addr  = get_arg_val<uint32_t>(1);
-    std::uint32_t bank_id        = get_arg_val<uint32_t>(2);
+    std::uint32_t dram_buffer_src_addr = get_arg(args::dram_buffer_src_addr);
+    std::uint32_t bank_id = get_arg(args::bank_id);
 
-    std::uint32_t num_sticks      = get_arg_val<uint32_t>(3);
-    std::uint32_t stick_size      =  get_arg_val<uint32_t>(4);
+    std::uint32_t num_sticks = get_arg(args::num_sticks);
+    std::uint32_t stick_size = get_arg(args::stick_size);
     for(uint32_t i = 0; i < 1; i++) {
         for(uint32_t stick_id = 0; stick_id < num_sticks; stick_id++) {
             // DRAM NOC src address

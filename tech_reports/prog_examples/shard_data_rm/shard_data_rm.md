@@ -17,7 +17,7 @@ export TT_METAL_HOME=$(pwd)
 ``` cpp
 int device_id = 0;
 std::shared_ptr<distributed::MeshDevice> mesh_device = distributed::MeshDevice::create_unit_mesh(device_id);
-distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue();
+distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue(0);
 distributed::MeshWorkload workload;
 distributed::MeshCoordinateRange device_range = distributed::MeshCoordinateRange(mesh_device->shape());
 distributed::Program program = distributed::CreateProgram(*mesh_device);
@@ -111,7 +111,7 @@ std::vector<uint32_t> reader_compile_time_args = {(std::uint32_t)input_cb_index}
 TensorAccessorArgs(*src_buffer).append_to(reader_compile_time_args);
 auto reader_id = tt_metal::CreateKernel(
     program,
-    "tt_metal/programming_examples/sharding/kernels/reader_sharded_rm.cpp",
+    "tt_metal/programming_examples/shard_data_rm/kernels/reader_sharded_rm.cpp",
     cores,
     tt_metal::DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default, .compile_args = reader_compile_time_args});
 ```

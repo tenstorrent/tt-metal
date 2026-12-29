@@ -45,6 +45,7 @@ PERF_CONFIG_BUILDERS = {"PerfConfig", "create_test_or_perf_config", "execute_llk
 SHARED_RUNNER_MODULES = {
     "helpers.sdpa_bcast_utils",
     "helpers.compressed_utils",
+    "helpers.pack_tiny_tile",
 }
 
 
@@ -599,7 +600,10 @@ def _function_param_fields(fn, specs, helpers, post_init):
         if isinstance(expr, ast.IfExp):
             return visible(expr.body) and visible(expr.orelse)
         return isinstance(expr, ast.Call) and (
-            _call_name(expr) in specs or _call_name(expr) in helpers
+            _call_name(expr) in specs
+            or _call_name(expr) in helpers
+            # compile_only(PARAM(...)) keeps a template out of the report, so it adds no column.
+            or _call_name(expr) == "compile_only"
         )
 
     if any(not visible(list_node) for list_node in _param_lists(fn)):

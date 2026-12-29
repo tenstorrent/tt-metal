@@ -13,19 +13,7 @@ namespace ttnn::prim::qsr {
 ReshapeViewDeviceOperation::program_factory_t ReshapeViewDeviceOperation::select_program_factory(
     const operation_attributes_t& /*operation_attributes*/, const tensor_args_t& tensor_args) {
     if (tensor_args.input.layout() == Layout::ROW_MAJOR) {
-        // Quasar cannot build the legacy DataMovementKernel the RM descriptor path emits
-        // (kernel.hpp:382), so route Quasar to the Metal-2 (ProgramSpec + QuasarDataMovementKernel)
-        // factory. WH/BH keep the legacy descriptor path unchanged.
-        if (tensor_args.input.device()->arch() == tt::ARCH::QUASAR) {
-            return ReshapeViewRMMetalV2ProgramFactory{};
-        }
         return ReshapeViewRMProgramFactory{};
-    }
-    // TILE layout: Quasar cannot build the legacy DataMovementKernel the tiled descriptor path emits
-    // (kernel.hpp:382), so route Quasar to the Metal-2 (ProgramSpec + QuasarDataMovementKernel) factory.
-    // WH/BH keep the legacy WorkloadDescriptor path unchanged.
-    if (tensor_args.input.device()->arch() == tt::ARCH::QUASAR) {
-        return ReshapeViewTiledMetalV2ProgramFactory{};
     }
     return ReshapeViewTiledProgramFactory{};
 }
@@ -35,6 +23,12 @@ void ReshapeViewDeviceOperation::validate_on_program_cache_miss(
     const Tensor& input_tensor_a = tensor_args.input;
     TT_FATAL(input_tensor_a.storage_type() == StorageType::DEVICE, "Operands to reshape need to be on device!");
     TT_FATAL(input_tensor_a.is_allocated(), "Operands need to be allocated in buffers on device!");
+    TT_FATAL(
+        !tt::tt_metal::is_mx(input_tensor_a.dtype()),
+        "Quasar reshape_view cannot move data of MX tensors ({}): a tiled reshape that changes the tile "
+        "structure copies sub-tile face rows, which MX tiles (32-element blocks with a shared scale) cannot "
+        "take. Only metadata-only reshapes (same last dim, tile-aligned second-to-last dim) work on MX.",
+        input_tensor_a.dtype());
     TT_FATAL(
         input_tensor_a.dtype() == DataType::BFLOAT16 or input_tensor_a.dtype() == DataType::UINT32 or
             input_tensor_a.dtype() == DataType::FLOAT32 or input_tensor_a.dtype() == DataType::INT32,

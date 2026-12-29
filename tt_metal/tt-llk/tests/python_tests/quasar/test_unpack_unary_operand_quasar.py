@@ -10,7 +10,7 @@ from helpers.constraints import (
     is_valid_quasar_dest_mode_conversion,
 )
 from helpers.data_format_inference import unpacks_to_dest
-from helpers.format_config import DataFormat, FormatConfig
+from helpers.format_config import DataFormat, FormatConfig, InputOutputFormat
 from helpers.golden_generators import (
     DataCopyGolden,
     TransposeGolden,
@@ -59,7 +59,6 @@ from helpers.test_variant_parameters import (
     generate_input_dim,
 )
 from helpers.tile_constants import (
-    MX_SUPPORTED_TILE_SIZES,
     SUPPORTED_TILE_SIZES,
     is_mx_unsupported_tile_dims,
 )
@@ -139,11 +138,6 @@ def generate_unpack_unary_operand_combinations(
                                 in_fmt, fmt.output_format, tile_dims
                             ):
                                 continue
-                            if (
-                                unpacker_sel == UnpackerEngine.UnpDest
-                                and tile_dims not in MX_SUPPORTED_TILE_SIZES
-                            ):
-                                continue
                             tile_shape = construct_tile_shape(tile_dims)
                             dimensions_list = (
                                 generate_perf_input_dimensions(
@@ -186,7 +180,13 @@ UNPACK_FORMATS = input_output_formats(
         DataFormat.MxInt4,
         DataFormat.MxInt2,
     ]
-)
+) + [
+    # Float16 pairs only with Float16_b, the other 16-bit float CB format,
+    # so Float16 CBs are covered without a full cross product.
+    InputOutputFormat(DataFormat.Float16, DataFormat.Float16),
+    InputOutputFormat(DataFormat.Float16, DataFormat.Float16_b),
+    InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16),
+]
 # Column names of the tuples ``generate_unpack_unary_operand_combinations`` returns.
 UNPACK_UNARY_OPERAND_FLAT_NAMES = (
     "formats",
@@ -299,6 +299,7 @@ def test_unpack_unary_operand_quasar(
         "test_name": "sources/quasar/unpack_unary_operand_quasar_test.cpp",
         "formats": formats,
         "templates": [
+            LOOP_FACTOR(loop_factor),
             UNPACKER_ENGINE_SEL(unpacker_sel),
             DATA_COPY_TYPE(
                 DataCopyType.B2D
@@ -322,7 +323,6 @@ def test_unpack_unary_operand_quasar(
             NUM_TILES_IN_BLOCK(tiles_in_block),
             NUM_FACES_R_DIM(tile_shape.num_faces_r_dim),
             NUM_FACES_C_DIM(tile_shape.num_faces_c_dim),
-            LOOP_FACTOR(loop_factor),
         ],
         "variant_stimuli": StimuliConfig(
             src_A,
