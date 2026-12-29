@@ -505,7 +505,9 @@ ReduceDeviceOperation::ReduceMultiCoreWProgramFactory::create_program_artifacts(
     require_explicit_unpack_mode(SCALER_DFB, scaler_cb_data_format);
     if (rm_path) {
         require_explicit_unpack_mode(RM_DFB, src0_cb_data_format);
-        if (rm_fp32_partials) {
+        // On Quasar one unpack-to-Dest buffer sends the kernel's tilize of dfb::rm to Dest as well, which its math side
+        // does not follow for bf16. There the partials reload through SrcA, which still holds more of them than bf16.
+        if (rm_fp32_partials && device.arch() != tt::ARCH::QUASAR) {
             compute_hw.unpack_modes.emplace(ACC_DFB, UnpackMode::UnpackToDest);
         }
         require_explicit_unpack_mode(ACC_DFB, rm_acc_data_format);
