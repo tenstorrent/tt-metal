@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <string_view>
 #include <type_traits>
 
@@ -424,6 +425,23 @@ tt::tt_metal::DistributedHostBuffer preprocess_buffers(
     return input_storage;
 }
 
+// Casts one element to DstType. A float converts to an integer type only within its range:
+// out-of-range values saturate and NaN gives the maximum, as ttnn.typecast does on the device, so the result is the
+// same on every host. Every other conversion is a static_cast.
+template <typename SrcType, typename DstType>
+DstType saturating_cast_nan_to_max(SrcType value) {
+    if constexpr (std::is_integral_v<DstType> && !std::is_integral_v<SrcType>) {
+        using limits = std::numeric_limits<DstType>;
+        const float f = static_cast<float>(value);
+        if (!(f < static_cast<float>(limits::max()))) {
+            return limits::max();
+        }
+        return f <= static_cast<float>(limits::min()) ? limits::min() : static_cast<DstType>(f);
+    } else {
+        return static_cast<DstType>(value);
+    }
+}
+
 template <typename SrcType, typename DstType>
 tt::tt_metal::DistributedHostBuffer transform_buffers(
     const tt::tt_metal::TensorSpec& input_tensor_spec,
@@ -511,9 +529,8 @@ tt::tt_metal::DistributedHostBuffer transform_buffers(
         auto transform_fn = [&](const tt::tt_metal::HostBuffer& buffer) {
             auto data = buffer.view_as<const SrcType>();
             std::vector<DstType> output_vector(data.size());
-            std::transform(data.begin(), data.end(), output_vector.begin(), [](SrcType value) {
-                return static_cast<DstType>(value);
-            });
+            std::transform(
+                data.begin(), data.end(), output_vector.begin(), saturating_cast_nan_to_max<SrcType, DstType>);
             return tt::tt_metal::HostBuffer(std::move(output_vector));
         };
 
