@@ -31,7 +31,7 @@ import math
 import torch
 import ttnn
 
-group_norm_plan = ttnn._ttnn.operations.normalization.group_norm_plan
+group_norm_plan = ttnn._ttnn.operations.normalization._internal.group_norm_plan
 
 # The epsilon the tests run with (ttnn.group_norm defaults to 1e-12).
 EPS = 1e-5

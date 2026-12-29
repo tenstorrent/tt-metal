@@ -36,7 +36,7 @@ DRAM = ttnn.DRAM_MEMORY_CONFIG
 
 DEPRECATED_ARGS = ("input_mask", "negative_mask", "core_grid", "num_out_blocks", "use_welford", "dtype")
 
-reset_deprecation_warnings = ttnn._ttnn.operations.normalization._group_norm_reset_deprecation_warnings
+reset_deprecation_warnings = ttnn._ttnn.operations.normalization._internal.group_norm_reset_deprecation_warnings
 
 
 def test_deprecated_args_warn_once_per_process(device, capfd):
