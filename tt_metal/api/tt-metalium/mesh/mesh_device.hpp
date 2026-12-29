@@ -80,9 +80,9 @@ struct OpenMeshDeviceOptions {
     size_t trace_region_size = DEFAULT_TRACE_REGION_SIZE;
     uint8_t num_command_queues = 1;
     // Dispatch preferences. Each unset field is chosen for the board of the MetalEnv when the mesh opens: the type is
-    // ETH on N300, T3K and N300_2x2 and WORKER otherwise; the axis is ROW for ETH dispatch and otherwise follows the
-    // architecture and fabric tensix mode. ETH with COL is rejected. experimental::get_dispatch_core_config returns
-    // the resolved values.
+    // ETH on N300, T3K and N300_2x2 when the axis is ROW and fabric tensix is DISABLED, and WORKER otherwise; the axis
+    // is ROW for ETH dispatch and otherwise follows the architecture and fabric tensix mode. ETH with COL is rejected.
+    // experimental::get_dispatch_core_config returns the resolved values.
     std::optional<DispatchCoreType> dispatch_core_type = std::nullopt;
     std::optional<DispatchCoreAxis> dispatch_core_axis = std::nullopt;
     size_t worker_l1_size = DEFAULT_WORKER_L1_SIZE;

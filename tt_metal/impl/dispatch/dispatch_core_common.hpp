@@ -73,8 +73,8 @@ DispatchCoreAxis default_dispatch_core_axis(tt::ARCH arch, tt_fabric::FabricTens
 // ROW for ETH dispatch and default_dispatch_core_axis otherwise; the type is ETH only on N300, T3K and N300_2x2, whose
 // ethernet links are idle until dispatch uses them, and only when the axis is ROW and fabric_tensix_config is DISABLED
 // (COL and fabric tensix extensions such as MUX/UDM require WORKER dispatch core descriptors). Throws for ETH with COL.
-// ttnn keeps a copy of the type rule for the process-default context (ttnn/core/device.cpp,
-// create_cluster_aware_dispatch_config); keep the two in sync until that path is removed.
+// Note: the legacy process-default resolver in ttnn/core/device.cpp (create_cluster_aware_dispatch_config) does not
+// check fabric_tensix_config when selecting ETH on ROW and is slated for removal.
 DispatchCoreConfig resolve_board_dispatch_core_config(
     tt::ARCH arch,
     ClusterType cluster_type,

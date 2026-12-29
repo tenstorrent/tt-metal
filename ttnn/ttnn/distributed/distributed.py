@@ -673,7 +673,8 @@ def open_mesh_device(
         env (ttnn.MetalEnv, optional): The MetalEnv the mesh is opened in. Defaults to None, which opens the mesh in the
             process-default context. The returned mesh keeps the MetalEnv alive.
         dispatch_core_type (ttnn.DispatchCoreType, optional): Requested dispatch core type; requires ``env``. When
-            None, it is chosen for the board: ETH on N300, T3K and N300_2x2 when the axis is ROW, WORKER otherwise.
+            None, it is chosen for the board: ETH on N300, T3K and N300_2x2 when the axis is ROW and fabric tensix is
+            DISABLED, WORKER otherwise.
         dispatch_core_axis (ttnn.DispatchCoreAxis, optional): Requested dispatch core axis; requires ``env``. When
             None, it is ROW for ETH dispatch and otherwise follows the architecture and fabric tensix mode. ETH with
             COL is rejected. The resolved values are available as ``mesh.dispatch_core_config``.
