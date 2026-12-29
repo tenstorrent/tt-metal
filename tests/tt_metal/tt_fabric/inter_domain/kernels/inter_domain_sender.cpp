@@ -8,7 +8,10 @@
 #include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
 
 // Every data packet a malformed one the peer's inter-domain router drops: 1, a read unsupported by VC2; 2, a
-// scatter write whose first chunk is longer than its payload. 0: well formed.
+// scatter write whose first chunk is longer than its payload; 3, a unicast write with no payload; 4, a fused write with
+// no payload; 5, a 256-byte scatter write of two chunks whose first (even packets) or last (odd packets) is empty.
+// 0: well formed. 6: well formed, the legal packets nearest those, in turn by packet: two 128-byte scatter writes and
+// an increment of the word after them, an inline write of the packet's index, an atomic increment.
 #ifndef MALFORMED
 #define MALFORMED 0
 #endif
@@ -81,9 +84,34 @@ void kernel_main() {
                         {dst, dst + packet_size / 2}, {static_cast<uint16_t>(packet_size / 2)}),
                     packet_size);
                 header->command_fields.unicast_scatter_write.chunk_size[0] = packet_size + 16;
+            } else if constexpr (MALFORMED == 3) {
+                header->to_noc_unicast_write(tt::tt_fabric::NocUnicastCommandHeader{dst}, 0);
+            } else if constexpr (MALFORMED == 4) {
+                header->to_noc_fused_unicast_write_atomic_inc(
+                    tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{
+                        dst, get_noc_addr(dst_x, dst_y, sem_addr), 1, true},
+                    0);
+            } else if constexpr (MALFORMED == 5) {
+                header->to_noc_unicast_scatter_write(
+                    tt::tt_fabric::NocUnicastScatterCommandHeader({dst, dst + 128}, {128}), 256);
+                header->command_fields.unicast_scatter_write.chunk_size[0] = p % 2 == 0 ? 0 : 256;
+            } else if constexpr (MALFORMED == 6) {
+                if (p % 3 == 0) {
+                    header->to_noc_fused_unicast_scatter_write_atomic_inc(
+                        tt::tt_fabric::NocUnicastScatterAtomicIncFusedCommandHeader(
+                            {dst, dst + 128}, dst + 256, {128}, 1),
+                        256);
+                } else if (p % 3 == 1) {
+                    header->to_noc_unicast_inline_write(tt::tt_fabric::NocUnicastInlineWriteCommandHeader{dst, p});
+                } else {
+                    header->to_noc_unicast_atomic_inc(tt::tt_fabric::NocUnicastAtomicIncCommandHeader{dst, 1});
+                }
             }
             sender.wait_for_empty_write_slot();
-            sender.send_payload_without_header_non_blocking_from_address(src + offset, packet_size);
+            // Watcher's NoC sanitizer would stop this kernel on an empty write
+            if (const uint32_t payload_size = header->payload_size_bytes; payload_size != 0) {
+                sender.send_payload_without_header_non_blocking_from_address(src + offset, payload_size);
+            }
             sender.send_payload_flush_blocking_from_address(header_addr, sizeof(PACKET_HEADER_TYPE));
         }
     }

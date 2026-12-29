@@ -73,8 +73,20 @@ constexpr uint32_t kDstOffset = 4096;  // on kCore, a slot per sending chip
 const CoreCoord kCore{0, 0};           // receives; the senders are on the cores after it
 
 enum class Mode { Sanity, AllPairs, Routes };
-enum class PacketFault { None, ChipPastMesh, UnknownMesh, SendType, ScatterSize };
+// LegalEdge is no fault: the legal packets nearest the empty ones, into the region the faulty ones target.
+enum class PacketFault {
+    None,
+    ChipPastMesh,
+    UnknownMesh,
+    SendType,
+    ScatterSize,
+    EmptyWrite,
+    EmptyFused,
+    EmptyChunk,
+    LegalEdge
+};
 constexpr uint32_t kRejectedPackets = 64;
+constexpr uint32_t kEdgeScatterBytes = 256;  // a LegalEdge scatter write's payload
 
 std::optional<uint32_t> env_u32(const char* name) {
     const char* v = std::getenv(name);
@@ -676,13 +688,28 @@ protected:
             }
             packets_per_fault = static_cast<uint32_t>(kRejectedPackets * cables_.size() * meshes.size());
             expected_refusals = refused_packets();
+            ASSERT_GE(rejected_payload(), kEdgeScatterBytes + sizeof(uint32_t)) << "no room for a LegalEdge packet";
         }
         ASSERT_NO_FATAL_FAILURE(connect_peer_domain(round));
+        uint32_t legal_batches = 0;
         for (const auto fault : faults) {
-            send_invalid_packets(round, fault);
+            SCOPED_TRACE(::testing::Message() << "fault " << static_cast<int>(fault));
+            send_batch(round, fault);
             expected_refusals += packets_per_fault;
             protocol_.world->barrier();
-            EXPECT_EQ(refused_packets(expected_refusals), expected_refusals) << "fault " << static_cast<int>(fault);
+            EXPECT_EQ(refused_packets(expected_refusals), expected_refusals);
+            verify_rejected_region(round, legal_batches);
+            for (const auto& [_, cable] : cables_) {
+                if (cable.port) {
+                    EXPECT_EQ(get_inter_domain_control(*cable.port).state, InterDomainState::SERVICE_TRAFFIC)
+                        << cable.exit.asic;
+                }
+            }
+            protocol_.world->barrier();  // the peer has checked its region too
+            send_batch(round, PacketFault::LegalEdge);
+            verify_rejected_region(round, ++legal_batches);
+            EXPECT_EQ(refused_packets(), expected_refusals) << "a legal packet was refused";
+            protocol_.world->barrier();  // and its refusals
         }
         const auto my_sent = enqueue_sends(mode, round, sends);
         stop_new_requests(round, my_sent, expected);
@@ -696,13 +723,54 @@ protected:
         ASSERT_NO_FATAL_FAILURE(wait_outstanding(round, idle_.value(), protocol_.timeout));
         if (faults.size() != 0) {
             EXPECT_EQ(refused_packets(), expected_refusals) << "valid traffic changed the refusal count";
-            const uint32_t offset = rejected_offset(peer_rx_.size());
-            for (const auto& [asic, chip] : chips_) {
-                const auto got = read_worker_l1(
-                    chip.id, kCore, local_rx_.at(asic).addr + offset, kRejectedPackets * rejected_payload());
-                EXPECT_TRUE(std::all_of(got.begin(), got.end(), [](uint32_t w) { return w == 0; }))
-                    << "round " << round << ": a rejected packet landed on " << chip.node;
+            verify_rejected_region(round, legal_batches);
+        }
+    }
+
+    // The chip of each mesh that send_batch targets.
+    static std::map<uint32_t, uint64_t> chip_of_mesh(const RxMap& rx_of) {
+        std::map<uint32_t, uint64_t> out;
+        for (const auto& [asic, rx] : rx_of) {
+            out.try_emplace(rx.mesh, asic);
+        }
+        return out;
+    }
+
+    // Waits until the region faulty packets target holds, on every local chip, what `batches` LegalEdge batches from
+    // each cable write (inter_domain_sender.cpp, MALFORMED 6) and nothing else. Fails at the peer deadline.
+    void verify_rejected_region(uint32_t round, uint32_t batches) const {
+        const auto targets = chip_of_mesh(local_rx_);
+        const uint32_t stride = rejected_payload() / sizeof(uint32_t);
+        const uint32_t increments = batches * static_cast<uint32_t>(cables_.size());
+        const auto deadline = std::chrono::steady_clock::now() + protocol_.timeout;
+        for (const auto& [asic, chip] : chips_) {
+            const auto& rx = local_rx_.at(asic);
+            std::vector<uint32_t> expected(kRejectedPackets * stride, 0);
+            if (batches != 0 && targets.at(rx.mesh) == asic) {
+                for (uint32_t p = 0; p < kRejectedPackets; ++p) {
+                    const uint32_t first = p * stride;
+                    if (p % 3 == 0) {
+                        constexpr uint32_t words = kEdgeScatterBytes / sizeof(uint32_t);
+                        for (uint32_t w = first; w < first + words; ++w) {
+                            expected[w] = pattern(protocol_, peer_domain_, 0, asic, round, w);
+                        }
+                        expected[first + words] = increments;
+                    } else {
+                        expected[first] = p % 3 == 1 ? p : increments;
+                    }
+                }
             }
+            const uint32_t addr = rx.addr + rejected_offset(peer_rx_.size());
+            const auto matches = [&] {
+                return read_worker_l1(chip.id, kCore, addr, kRejectedPackets * rejected_payload()) == expected;
+            };
+            bool matched = matches();
+            while (!matched && std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                matched = matches();
+            }
+            EXPECT_TRUE(matched) << "round " << round << ": after " << batches
+                                 << " legal batches, a rejected packet landed or a legal one did not on " << chip.node;
         }
     }
 
@@ -727,18 +795,15 @@ protected:
         }
     }
 
-    // Wait for one invalid batch per cable and peer mesh. The valid traffic uses the same links.
-    void send_invalid_packets(uint32_t round, PacketFault fault) {
-        std::map<uint32_t, uint64_t> chip_of_mesh;
-        for (const auto& [asic, rx] : peer_rx_) {
-            chip_of_mesh.try_emplace(rx.mesh, asic);
-        }
+    // Wait for one batch of `fault` per cable and peer mesh. The valid traffic uses the same links.
+    void send_batch(uint32_t round, PacketFault fault) {
+        const auto targets = chip_of_mesh(peer_rx_);
         std::vector<SendSpec> sends;
         for (const auto& [_, cable] : cables_) {
             if (!cable.port) {
                 continue;
             }
-            for (const auto& [mesh, asic] : chip_of_mesh) {
+            for (const auto& [mesh, asic] : targets) {
                 sends.push_back({cable.exit.asic, &cable, {asic}, fault});
             }
         }
@@ -746,11 +811,7 @@ protected:
         uint32_t submitted = static_cast<uint32_t>(sent.size());
         uint32_t total = 0;
         protocol_.local->all_reduce<uint32_t>({&submitted, 1}, {&total, 1}, distributed::multihost::ReduceOp::SUM);
-        ASSERT_EQ(total, cables_.size() * chip_of_mesh.size()) << "domain " << domain_ << " invalid batches";
-        for (const auto& send : sends) {
-            EXPECT_EQ(get_inter_domain_control(*send.cable->port).state, InterDomainState::SERVICE_TRAFFIC)
-                << send.cable->exit.asic;
-        }
+        ASSERT_EQ(total, cables_.size() * targets.size()) << "domain " << domain_ << " batches";
     }
 
     // Collective on the live domain. The receiver verifies the session payload before the peer may reopen.
@@ -1962,9 +2023,11 @@ private:
         const uint32_t words = packets * packet_payload / sizeof(uint32_t);
         std::vector<uint32_t> data;
         data.reserve(send.to.size() * words);
+        // every cable's LegalEdge batch writes the same words, so its data names no sender
+        const uint64_t from = fault == PacketFault::LegalEdge ? 0 : send.from;
         for (uint64_t to : send.to) {
             for (uint32_t i = 0; i < words; ++i) {
-                data.push_back(pattern(protocol_, domain_, send.from, to, round, i));
+                data.push_back(pattern(protocol_, domain_, from, to, round, i));
             }
         }
         write_worker_l1(from_chip.id, core, base + kSrcOffset, data);
@@ -1974,6 +2037,14 @@ private:
             malformed = "1";
         } else if (fault == PacketFault::ScatterSize) {
             malformed = "2";
+        } else if (fault == PacketFault::EmptyWrite) {
+            malformed = "3";
+        } else if (fault == PacketFault::EmptyFused) {
+            malformed = "4";
+        } else if (fault == PacketFault::EmptyChunk) {
+            malformed = "5";
+        } else if (fault == PacketFault::LegalEdge) {
+            malformed = "6";
         }
         const auto kernel = CreateKernel(
             program,
@@ -2281,7 +2352,13 @@ TEST_F(InterDomain, PeerDropsAChipPastItsMesh) { run(Mode::AllPairs, 1, {PacketF
 TEST_F(InterDomain, PeerDropsALandingOutsideTheDomain) { run(Mode::AllPairs, 1, {PacketFault::UnknownMesh}); }
 
 TEST_F(InterDomain, PeerDropsAMalformedPacket) {
-    run(Mode::AllPairs, 1, {PacketFault::SendType, PacketFault::ScatterSize});
+    run(Mode::AllPairs,
+        1,
+        {PacketFault::SendType,
+         PacketFault::ScatterSize,
+         PacketFault::EmptyWrite,
+         PacketFault::EmptyFused,
+         PacketFault::EmptyChunk});
 }
 
 TEST_F(InterDomain, RelayingPlanes) { run_relaying_planes(); }

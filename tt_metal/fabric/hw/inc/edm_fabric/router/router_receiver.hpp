@@ -401,9 +401,10 @@ __attribute__((noinline)) void init_receive_relay_target(const InterDomainReceiv
 }
 
 // Whether a scatter write in the slot at `slot_addr` would make local delivery (deliver) index past its addresses or
-// chunk sizes, or read past its `payload_size` bytes of payload: a chunk count outside 2 to 4, a last chunk that is a
-// no-op or a semaphore increment whose value would lie past the chunk sizes (a fourth chunk), or chunks before the last
-// (each a write of its chunk size) longer than the payload. Out of line: scatter writes only.
+// chunk sizes, read past its `payload_size` bytes of payload or issue an empty NoC write: a chunk count outside 2 to 4,
+// a last chunk that is a no-op or a semaphore increment whose value would lie past the chunk sizes (a fourth chunk), an
+// empty chunk before the last (each a write of its chunk size), or such chunks longer than the payload or, before a
+// last write, as long. Out of line: scatter writes only.
 inline __attribute__((noinline)) bool scatter_out_of_bounds(uint32_t slot_addr, uint32_t payload_size) {
     using namespace tt::tt_fabric;
     const auto& scatter =
@@ -420,15 +421,20 @@ inline __attribute__((noinline)) bool scatter_out_of_bounds(uint32_t slot_addr, 
     }
     uint32_t written = 0;
     for (uint32_t c = 0; c + 1 < chunks; c++) {
-        written += scatter.chunk_size[c];
+        const uint32_t size = scatter.chunk_size[c];
+        if (size == 0) {
+            return true;
+        }
+        written += size;
     }
-    return written > payload_size;
+    return last == CHUNK_ENCODING_UNICAST_WRITE ? written >= payload_size : written > payload_size;
 }
 
 // Whether a packet off an inter-domain router's link (its VC2 channel), in the slot at `slot_addr`, is one local
 // delivery cannot carry out within its slot: a payload longer than a slot holds (its copy would read past its slot and
 // overrun the slot it is copied into, a downstream router's or the owner's relay ring), a send type past the unicast
-// writes, atomic increments and scatter write that 2D delivery handles, or a scatter write out of bounds
+// writes, atomic increments and scatter write that 2D delivery handles, a unicast write, fused or not, with no payload
+// (Watcher's NoC sanitizer halts the ERISC on an empty write), or a scatter write out of bounds
 // (scatter_out_of_bounds). It is dropped: not forwarded, relayed or delivered, its slot retired and credited as any
 // other. The owner's receive relay is not tested again: the aux router that fills it already was.
 template <size_t VC>
@@ -441,7 +447,8 @@ FORCE_INLINE bool malformed(uint32_t payload_size_bytes, tt::tt_fabric::NocSendT
             return type != tt::tt_fabric::NocSendType::NOC_UNICAST_SCATTER_WRITE ||
                    scatter_out_of_bounds(slot_addr, payload_size_bytes);
         }
-        return false;
+        return payload_size_bytes == 0 && (type == tt::tt_fabric::NocSendType::NOC_UNICAST_WRITE ||
+                                           type == tt::tt_fabric::NocSendType::NOC_FUSED_UNICAST_ATOMIC_INC);
     } else {
         return false;
     }

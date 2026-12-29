@@ -87,15 +87,20 @@ knobs below is set.
 | `AllAtOnce` | Every cable's exit chip sends to every peer chip at once; also reads router telemetry and checks that each intra-domain link forwarded exactly the packets VC2's Y-then-X routing predicts. |
 | `PeerDropsAChipPastItsMesh` | Each exit sends to a chip one past the end of each peer mesh. Use multiple meshes (`0:1 2:3`) to exercise the per-mesh bound. |
 | `PeerDropsALandingOutsideTheDomain` | Each exit sends to an invalid mesh. |
-| `PeerDropsAMalformedPacket` | Each exit sends an unsupported send type and a scatter write whose first chunk exceeds its payload. |
+| `PeerDropsAMalformedPacket` | Each exit sends an unsupported send type, a scatter write whose first chunk exceeds its payload, unicast and fused writes with no payload, and 256-byte scatter writes with an empty first or last chunk. |
 | `RelayingPlanes` | Routing plane mismatch: every routed port, live or relaying into a live one, carries streams into the peer domain intact; with bandwidth telemetry, a last round of single probes checks which plane each lands on. |
 
 Append `Reverse` to each asymmetric case name to swap the roles, for example `TEST=LateJoinReverse`.
 Each `PeerDrops*` case sends 64 packets per cable, invalid header and destination mesh in both directions.
+After each such batch it checks that the ports stay in service, then sends 64 legal packets the same way: scatter
+writes with a final semaphore increment, header-only inline writes and header-only atomic increments. All must land.
+Run `PeerDropsAMalformedPacket` with and without Watcher, whose NoC sanitizer stops a router that issues an empty
+write. The cable routers fit their code space under Watcher only at `Os`:
+`TT_METAL_WATCHER=10 TT_METAL_FABRIC_OPT_LEVEL=Os TEST=PeerDropsAMalformedPacket`.
 The receiving domain sums `get_inter_domain_control(port).refused_packets` across its cable routers.
 This 32-bit counter starts at router initialization and counts each refused VC2 slot once, including
 landings rejected by a relay owner. A refused slot returns its normal credit without reporting an error
-to the sender. The tests check the exact increase for each fault, an untouched receive region and no
+to the sender. The tests check the exact increase for each fault, no write from a refused packet and no
 additional refusals during a valid `AllPairs` round on the same links. The sender counts unsplittable
 oversized packets separately in `oversized_drops`, reset by the sender at each connect attempt.
 The lifecycle cases and `PeerDrops*` use fixed connection counts independent of `TT_INTER_DOMAIN_ROUNDS`.
