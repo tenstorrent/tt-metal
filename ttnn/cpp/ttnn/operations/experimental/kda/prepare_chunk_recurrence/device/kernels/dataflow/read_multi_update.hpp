@@ -47,18 +47,17 @@ struct Input {
                                   : field == Field::v  ? layout.v_start()
                                                        : 0;
         Scratchpad<volatile uint32_t> staging(*scratch::get_token_if_present<"multi_update">());
-        constexpr uint32_t words = tile_bytes / sizeof(uint32_t);
         buffer.reserve_back(work.size * dst_tiles);
         auto* out = dataflow_kernel_lib::addr_to_l1_ptr(buffer.get_write_ptr());
         for (uint32_t i = 0; i < work.size; ++i) {
             const uint32_t item = work.items[i];
             const uint32_t head = item / work.num_chunks;
             const uint32_t chunk = item % work.num_chunks;
-            const uint32_t valid = partial_rows && chunk == partial_chunk ? partial_rows : 32;
+            const uint32_t valid = partial_rows && chunk == partial_chunk ? partial_rows : tile::TILE_HEIGHT;
             // Clear before copying, so even NaN padding has no effect on valid states.
-            const bool clear = field != Field::gate && (field != Field::k || valid < 32);
+            const bool clear = field != Field::gate && (field != Field::k || valid < tile::TILE_HEIGHT);
             if (clear) {
-                const uint32_t skip = field == Field::v && valid == 32 ? layout.value_tiles : 0;
+                const uint32_t skip = field == Field::v && valid == tile::TILE_HEIGHT ? layout.value_tiles : 0;
                 noc.async_write_zeros(
                     buffer, (dst_tiles - skip) * tile_bytes, {.offset_bytes = (i * dst_tiles + skip) * tile_bytes});
             }
@@ -74,7 +73,7 @@ struct Input {
             if (clear) {
                 noc.write_zeros_l1_barrier();
             }
-            expand<field, layout>(out + i * dst_tiles * words, &staging[base * words], head, chunk, valid);
+            expand<field, layout>(out + i * dst_tiles * tile_words, &staging[base * tile_words], head, chunk, valid);
         }
         buffer.push_back(work.size * dst_tiles);
     }
