@@ -353,12 +353,13 @@ void bind_group_norm(nb::module_& mod) {
         nb::arg("return_mean_rstd") = false,
         nb::arg("output_tensor") = nb::none());
 
-    mod.def(
-        "_group_norm_reset_deprecation_warnings",
+    auto internal = mod.def_submodule("_internal", "Test hooks; not part of the public API");
+    internal.def(
+        "group_norm_reset_deprecation_warnings",
         &gn::reset_deprecation_warnings,
         "Test hook: forget which once-per-process group_norm deprecation warnings were already logged.");
 
-    mod.def(
+    internal.def(
         "group_norm_plan",
         &plan_group_norm,
         "The plan group_norm would run for these inputs, without a launch. inplace=None plans group_norm with inplace "
