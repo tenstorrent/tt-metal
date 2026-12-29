@@ -27,7 +27,9 @@ from tt_py_test_utils_common.utils_for_testing import assert_with_pcc, comp_pcc
 
 # TODO: test 20 instead of 10 unet iterations
 UNET_LOOP_PCC = {
-    "1024x1024": {"10": 0.93, "50": 0.905},
+    # Wormhole measures 0.92605 for 10 steps since #71382 made bf16 silu correctly rounded (it was
+    # 0.93047 before); Blackhole measures 0.95245. The loop amplifies 1-ULP op changes about 2x per step.
+    "1024x1024": {"10": 0.92, "50": 0.905},
     # Scoped seed-1024 tolerance after legacy-math removal: the validated
     # HiFi2 self-attention / HiFi4 FP32 conv_out configuration reaches 0.913515.
     "512x512": {"10": 0.817, "50": 0.910},
