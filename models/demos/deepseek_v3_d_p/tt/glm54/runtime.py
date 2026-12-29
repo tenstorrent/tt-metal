@@ -171,6 +171,11 @@ class TtGlm54Runtime(TtPrefillRuntime):
             raise ValueError("media is spliced on the first rank only; a non-first rank must not be given media refs")
         if self.media_embedding_reader is None:
             raise ValueError("media refs need a media_embedding_reader")
+        if cfg.use_trace and not self.model.traces_media:
+            raise ValueError(
+                "traced media refs need the splice compiled into the trace: construct the runtime with its "
+                "media_embedding_reader before compile()"
+            )
 
     def set_layer_completion_sink(self, sink) -> None:
         super().set_layer_completion_sink(sink)

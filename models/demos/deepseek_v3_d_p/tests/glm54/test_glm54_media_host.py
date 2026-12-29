@@ -141,7 +141,9 @@ def _runtime(reader=True, **config):
     )
     runtime.media_embedding_reader = Mock() if reader else None
     runtime._media_tables = None
-    runtime.model = Mock(receives_loop_handoff=False, sends_loop_handoff=False, media_refs_hook=None)
+    runtime.model = Mock(
+        receives_loop_handoff=False, sends_loop_handoff=False, media_refs_hook=None, traces_media=False
+    )
     runtime.model.fetch_images.side_effect = lambda chunks, refs: (refs, "rows_of", ())
     return runtime
 
@@ -151,11 +153,14 @@ def _runtime(reader=True, **config):
     [
         ({"is_first_rank": False}, "first rank only"),
         ({"reader": False}, "media_embedding_reader"),
+        ({"use_trace": True}, "splice compiled into the trace"),
     ],
 )
 def test_runtime_refuses_media_refs_it_cannot_splice(expect_error, config, match):
+    runtime = _runtime(**config)
     with expect_error(ValueError, match):
-        _runtime(**config).prefill_chunk(None, None, 0, 0, 32, media_refs=[REF])
+        runtime.prefill_chunk(None, None, 0, 0, 32, media_refs=[REF])
+    runtime.model.fetch_images.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -276,7 +281,6 @@ def test_traced_chunks_stage_their_refs_before_the_replay(monkeypatch):
 def test_a_traced_rank_without_media_stages_nothing(monkeypatch):
     monkeypatch.setattr(TtPrefillRuntime, "prefill_chunk", lambda self, *a, **kw: None)
     runtime = _runtime(use_trace=True, is_first_rank=False)
-    runtime.model.traces_media = False
     runtime.prefill_chunk(None, None, 3, 64, 96)
     runtime.model.stage_media.assert_not_called()
 
