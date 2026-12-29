@@ -27,8 +27,9 @@ A model without MoE layers runs no ``OnlineExpertSwaps``.
 
 ``moe_chunks`` > 1 (the runner's forward_chunks) builds the model's grouped forwards and adds ``prefill_forward``, the
 runner's packed-forward entry: each slot's run of chunks in the forward is split by ``group_chunks``, so chunks that
-share a group on the absolute chunk grid run as one grouped forward (attention per chunk, each MoE once over their
-rows) and every other chunk runs alone through ``prefill_chunk``'s path. A grouped forward loads the rings before its
+share a group of the schedule on the absolute chunk grid (pairs over chunks 0-3, then groups of up to ``moe_chunks``)
+run as one grouped forward (attention per chunk, each MoE once over their rows) and every other chunk runs alone
+through ``prefill_chunk``'s path. A grouped forward loads the rings before its
 first chunk like a one-chunk forward, publishes each layer for all its chunks, makes one expert-move boundary and
 exports the rings at its last chunk's end; inside it, a chunk reads the slab the previous chunk wrote at that layer.
 ``moe_chunks`` 1 keeps every call on the one-chunk path, op for op.

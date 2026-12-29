@@ -42,9 +42,12 @@ its size's trace controller, and one padding config shared by every size, which 
 chunk. The group traces are captured after the one-chunk trace, smallest size first, so a trace's outputs and route
 ledger may sit where an earlier-captured trace's replay writes: read them before the next replay of a smaller size.
 
-A group of s chunks starts only on a multiple of s chunks, so a prompt resumed on such a boundary runs the full
-prompt's groups and its MoE sums in the same order; a resume elsewhere runs one chunk per forward up to the next
-boundary.
+Groups follow a fixed schedule on the absolute chunk grid. A group of s chunks starts only on a multiple of s and with
+at least s chunks before it, pairs excepted: with ``moe_chunks`` 4, chunks 0-3 run as two pairs and the rest as quads,
+so expert placement moves at the pairs' boundaries while it is still cold. The tail that does not fill a group runs as
+the largest group that fits its grid, else alone. A prompt resumed on a group start of the full prompt therefore runs
+the full prompt's groups and its MoE sums in the same order; a resume elsewhere runs smaller groups or single chunks up
+to the next start of a larger group.
 """
 
 from functools import partial
@@ -98,17 +101,23 @@ def allocate_chunk_metadata(mesh_device) -> ChunkMetadata:
 
 
 def group_chunks(chunks: list[tuple[int, int]], moe_chunks: int, chunk_size: int) -> list[list[tuple[int, int]]]:
-    """The ``(start, end)`` chunks of each forward, in order: ``moe_chunks`` consecutive chunks share one when the
-    first starts at a multiple of ``moe_chunks * chunk_size`` and all but the last are full; any other chunk runs
-    alone. Groups sit on the absolute chunk grid, so a prompt resumed on a group boundary forms the full prompt's."""
+    """The ``(start, end)`` chunks of each forward, in order: at each chunk, the largest group of s <= ``moe_chunks``
+    chunks (a power of two) whose first chunk is chunk i of the absolute grid with i % s == 0 and i >= s (pairs: any
+    even i), whose chunks are consecutive and all but the last full; a chunk no group fits runs alone."""
+    assert moe_chunks & (moe_chunks - 1) == 0, f"group sizes halve down to one chunk, got {moe_chunks}"
     groups = []
     while chunks:
-        group = chunks[:moe_chunks]
-        aligned = len(group) == moe_chunks and group[0][0] % (moe_chunks * chunk_size) == 0
-        if not (aligned and all(end == start + chunk_size == nxt for (start, end), (nxt, _) in zip(group, group[1:]))):
-            group = group[:1]
-        groups.append(group)
-        chunks = chunks[len(group) :]
+        index, offset = divmod(chunks[0][0], chunk_size)
+        size = moe_chunks
+        while size > 1:
+            group = chunks[:size]
+            on_grid = not offset and index % size == 0 and (size == 2 or index >= size)
+            full = all(end == start + chunk_size == nxt for (start, end), (nxt, _) in zip(group, group[1:]))
+            if on_grid and len(group) == size and full:
+                break
+            size //= 2
+        groups.append(chunks[:size])
+        chunks = chunks[size:]
     return groups
 
 

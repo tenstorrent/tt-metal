@@ -18,8 +18,9 @@ moves off bit for bit. Both passes must plan the same moves, every expert and re
 a forced replica must serve rows, and the traced pass must not build a program after capture.
 
 With ``moe_chunks`` 2 every pass runs nine chunks as grouped forwards of two (``ErgoModel.prefill_forward_group``)
-and a trailing one-chunk forward, traced through each size's captured trace, with one move boundary per forward
-(``OnlineExpertSwaps.after_chunk(chunks)``), so moves land before two grouped forwards and the one-chunk one.
+and a trailing one-chunk forward; with ``moe_chunks`` 4 as two pairs, one quad and the one-chunk forward
+(``group_chunks``). Each is traced through its size's captured trace, with one move boundary per forward
+(``OnlineExpertSwaps.after_chunk(chunks)``), so moves land before forwards 2 on.
 The grouped MoEs read the same label table and write the same slot tensors as the one-chunk MoEs
 (``ErgoMoE.with_rows`` shares them), so the same bit-for-bit argument holds per forward, counts included.
 """
@@ -52,7 +53,7 @@ from models.demos.ergo_d_p.tt.moe import label_slot
 
 LAYER_IDS = [0, 1, 3]
 # Chunks per pass by moe_chunks; lag 2 moves before forward 2 on.
-N_CHUNKS = {1: 4, 2: 9}
+N_CHUNKS = {1: 4, 2: 9, 4: 9}
 OFF_SLOT, EAGER_SLOT, TRACED_SLOT = 0, 1, 2
 
 
@@ -119,7 +120,7 @@ def force_replicas(model, counts) -> list[int]:
 @pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
 @pytest.mark.parametrize("device_params", [TRACE_DEVICE_PARAMS], indirect=True)
 @pytest.mark.parametrize("expert_replicas", [False, True], ids=["swaps", "replicas"])
-@pytest.mark.parametrize("moe_chunks", [1, 2], ids=["moe-1", "moe-2"])
+@pytest.mark.parametrize("moe_chunks", [1, 2, 4], ids=["moe-1", "moe-2", "moe-4"])
 @pytest.mark.timeout(1500)
 def test_online_swaps_match_swaps_off(mesh_device, device_params, expert_replicas, moe_chunks):
     config = ErgoConfig.from_model_dir(MODEL_DIR)
@@ -229,7 +230,7 @@ def sham_moves(model, scratch, sync, moves, labels) -> None:
 @pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
 @pytest.mark.parametrize("device_params", [TRACE_DEVICE_PARAMS], indirect=True)
 @pytest.mark.parametrize("expert_replicas", [False, True], ids=["swaps", "replicas"])
-@pytest.mark.parametrize("moe_chunks", [1, 2], ids=["moe-1", "moe-2"])
+@pytest.mark.parametrize("moe_chunks", [1, 2, 4], ids=["moe-1", "moe-2", "moe-4"])
 @pytest.mark.timeout(1500)
 def test_sham_moves_match_swaps_off(mesh_device, device_params, expert_replicas, moe_chunks):
     config = ErgoConfig.from_model_dir(MODEL_DIR)

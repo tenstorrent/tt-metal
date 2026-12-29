@@ -44,8 +44,20 @@ def chunk_ranges(end: int, begin: int = 0) -> list[tuple[int, int]]:
         (2 * CHUNK, 7 * CHUNK, 2, [2, 4, 6]),
         (3 * CHUNK, 8 * CHUNK + 100, 2, [3, 4, 6, 8]),
         (3 * CHUNK, 4 * CHUNK, 2, [3]),
-        (0, 11 * CHUNK, 4, [0, 4, 8, 9, 10]),
-        (5 * CHUNK, 13 * CHUNK, 4, [5, 6, 7, 8, 12]),
+        (0, 100000, 4, [0, 2, 4, 8, 12, 16]),
+        (0, 3000, 4, [0]),
+        (0, 2 * CHUNK, 4, [0]),
+        (0, 3 * CHUNK, 4, [0, 2]),
+        (0, 4 * CHUNK, 4, [0, 2]),
+        (0, 5 * CHUNK, 4, [0, 2, 4]),
+        (0, 5 * CHUNK + 100, 4, [0, 2, 4]),
+        (0, 6 * CHUNK + 100, 4, [0, 2, 4, 6]),
+        (0, 7 * CHUNK + 100, 4, [0, 2, 4]),
+        (0, 8 * CHUNK, 4, [0, 2, 4]),
+        (0, 11 * CHUNK, 4, [0, 2, 4, 8, 10]),
+        (0, 21 * CHUNK + 777, 4, [0, 2, 4, 8, 12, 16, 20]),
+        (0, 22 * CHUNK + 777, 4, [0, 2, 4, 8, 12, 16, 20, 22]),
+        (5 * CHUNK, 13 * CHUNK, 4, [5, 6, 8, 12]),
         (0, 100000, 1, list(range(20))),
     ],
     ids=[
@@ -57,32 +69,71 @@ def chunk_ranges(end: int, begin: int = 0) -> list[tuple[int, int]]:
         "resumed-even",
         "resumed-odd",
         "resumed-odd-one-chunk",
-        "moe-4-full",
-        "moe-4-resumed",
+        "moe-4-full-100k",
+        "moe-4-one-partial-chunk",
+        "moe-4-two-chunks",
+        "moe-4-three-chunks",
+        "moe-4-four-chunks",
+        "moe-4-first-quad-chunk-alone",
+        "moe-4-partial-tail-paired",
+        "moe-4-partial-tail-alone",
+        "moe-4-partial-tail-in-quad",
+        "moe-4-quad-after-pairs",
+        "moe-4-pair-and-one-after-quad",
+        "moe-4-22-chunks",
+        "moe-4-23-chunks",
+        "moe-4-resumed-off-grid",
         "moe-1",
     ],
 )
-def test_group_chunks_pairs_on_the_absolute_grid(begin, end, moe_chunks, firsts):
+def test_group_chunks_on_the_absolute_grid(begin, end, moe_chunks, firsts):
     chunks = chunk_ranges(end, begin)
     groups = group_chunks(chunks, moe_chunks, CHUNK)
     assert [g[0][0] // CHUNK for g in groups] == firsts
     assert [c for g in groups for c in g] == chunks
 
 
-def test_resume_on_a_group_boundary_forms_the_full_prompts_groups():
-    end = 9 * CHUNK + 777
-    full = group_chunks(chunk_ranges(end), 2, CHUNK)
+def test_quads_start_after_the_warm_pairs_on_their_grid():
+    for begin in range(0, 12 * CHUNK, CHUNK):
+        for end in range(begin + 1, 26 * CHUNK, CHUNK // 2):
+            for group in group_chunks(chunk_ranges(end, begin), 4, CHUNK):
+                index, size = group[0][0] // CHUNK, len(group)
+                assert size in (1, 2, 4) and index % size == 0, f"{size} chunks at chunk {index}"
+                assert size < 4 or index >= 4, f"a quad at chunk {index}"
+                assert all(e - s == CHUNK for s, e in group[:-1]), "only a group's last chunk may be partial"
+
+
+def test_group_sizes_halve_down_to_one_chunk():
+    with pytest.raises(AssertionError):
+        group_chunks(chunk_ranges(6 * CHUNK), 3, CHUNK)
+
+
+@pytest.mark.parametrize(
+    "moe_chunks, n_chunks, starts",
+    [(2, 10, {0, 2, 4, 6, 8}), (4, 22, {0, 2, 4, 8, 12, 16, 20})],
+    ids=["moe-2", "moe-4"],
+)
+def test_resume_on_a_group_start_forms_the_full_prompts_groups(moe_chunks, n_chunks, starts):
+    end = (n_chunks - 1) * CHUNK + 777
+    full = group_chunks(chunk_ranges(end), moe_chunks, CHUNK)
+    assert {g[0][0] // CHUNK for g in full} == starts
     for resume in range(0, end, CHUNK):
-        resumed = group_chunks(chunk_ranges(resume), 2, CHUNK) + group_chunks(chunk_ranges(end, resume), 2, CHUNK)
-        assert (resumed == full) == (resume % (2 * CHUNK) == 0), f"resume at chunk {resume // CHUNK}"
+        resumed = group_chunks(chunk_ranges(resume), moe_chunks, CHUNK)
+        resumed += group_chunks(chunk_ranges(end, resume), moe_chunks, CHUNK)
+        assert (resumed == full) == (resume // CHUNK in starts), f"resume at chunk {resume // CHUNK}"
 
 
-def test_a_mid_chunk_resume_runs_alone_until_the_next_boundary():
-    resume = CHUNK + CHUNK // 2
-    chunks = [(resume, 2 * CHUNK)] + chunk_ranges(5 * CHUNK + 1, 2 * CHUNK)
-    assert [len(g) for g in group_chunks(chunks, 2, CHUNK)] == [1, 2, 2]
-    off_grid = chunk_ranges(5 * CHUNK, resume)
-    assert [len(g) for g in group_chunks(off_grid, 2, CHUNK)] == [1] * len(off_grid)
+@pytest.mark.parametrize(
+    "moe_chunks, resume, end, sizes",
+    [(2, CHUNK + CHUNK // 2, 5 * CHUNK + 1, [1, 2, 2]), (4, 4 * CHUNK + CHUNK // 2, 12 * CHUNK + 1, [1, 1, 2, 4, 1])],
+    ids=["moe-2", "moe-4"],
+)
+def test_a_mid_chunk_resume_runs_smaller_groups_until_the_next_start(moe_chunks, resume, end, sizes):
+    first = -(-resume // CHUNK) * CHUNK
+    chunks = [(resume, first)] + chunk_ranges(end, first)
+    assert [len(g) for g in group_chunks(chunks, moe_chunks, CHUNK)] == sizes
+    off_grid = chunk_ranges(end, resume)
+    assert [len(g) for g in group_chunks(off_grid, moe_chunks, CHUNK)] == [1] * len(off_grid)
 
 
 def brute_rows(chunks: list[PrefillChunk]) -> list[int]:

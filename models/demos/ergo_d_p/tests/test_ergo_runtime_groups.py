@@ -163,6 +163,35 @@ def test_packed_forward_groups_on_the_absolute_grid(monkeypatch, chunks, expecte
     assert inp.freed
 
 
+def group(slot, ks, inputs):
+    return ("group", [f"embed in[{i}]" for i in inputs], [(slot, k * CHUNK) for k in ks])
+
+
+def alone(slot, k, i):
+    return ("forward", [f"embed in[{i}]"], [(slot, k * CHUNK)])
+
+
+@pytest.mark.parametrize(
+    "chunks, expected",
+    [
+        ([chunk(0, k) for k in range(4)], [group(0, [0, 1], [0, 1]), group(0, [2, 3], [2, 3])]),
+        ([chunk(0, k) for k in range(4, 8)], [group(0, [4, 5, 6, 7], [0, 1, 2, 3])]),
+        ([chunk(0, 20), chunk(0, 21, 21 * CHUNK + 5)] + [PrefillChunk(0, 0, 0)] * 2, [group(0, [20, 21], [0, 1])]),
+        ([chunk(0, k) for k in range(5, 9)], [alone(0, 5, 0), group(0, [6, 7], [1, 2]), alone(0, 8, 3)]),
+        ([chunk(1, 2), chunk(1, 3), chunk(0, 8), chunk(0, 9)], [group(1, [2, 3], [0, 1]), group(0, [8, 9], [2, 3])]),
+    ],
+    ids=["warm-pairs", "quad", "tail-pair", "off-grid", "two-slots"],
+)
+def test_packed_forward_of_four_follows_the_schedule(monkeypatch, chunks, expected):
+    runtime, kv, calls = make_runtime(monkeypatch, moe_chunks=4)
+    runtime.prefill_forward(Tensor("in", rows=4 * ROWS), kv, chunks)
+    assert forwards(calls) == expected
+    sizes = [len(call[1]) for call in forwards(calls)]
+    assert [call[1] for call in calls if call[0] == "after"] == sizes, "one move boundary per forward"
+    group_metadata = [call[1] for call in calls if call[0] == "metadata" and call[1] != "one"]
+    assert group_metadata == [f"group {k}" for size in sizes if size > 1 for k in range(size)]
+
+
 def test_grouped_forward_loads_once_publishes_every_chunk_and_exports_at_its_end(monkeypatch):
     runtime, kv, calls = make_runtime(monkeypatch)
     runtime.prefill_forward(Tensor("in", rows=2 * ROWS), kv, [chunk(1, 2), chunk(1, 3, 3 * CHUNK + 9)])
@@ -204,7 +233,7 @@ def test_packed_forward_refuses_a_headed_group(monkeypatch):
         runtime.prefill_forward(Tensor("in", rows=2 * ROWS), kv, [chunk(0, 0), chunk(0, 1)], skip_lm_head=False)
 
 
-@pytest.mark.parametrize("forward_chunks", [1, 2])
+@pytest.mark.parametrize("forward_chunks", [1, 2, 4])
 def test_adapter_builds_the_runtime_at_the_forward_width(monkeypatch, forward_chunks):
     built = {}
     monkeypatch.setattr(tt_prefill_runtime.ErgoPrefillRuntime, "__init__", lambda self, **kwargs: built.update(kwargs))
