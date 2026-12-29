@@ -1724,7 +1724,7 @@ void ControlPlane::configure_routing_tables_for_fabric_flat_address() {
 
 // Only builds the routing table representation, does not actually populate the routing tables in memory of the
 // fabric routers on device
-void ControlPlane::configure_routing_tables_for_fabric_ethernet_channels() {
+void ControlPlane::configure_routing_tables_for_fabric_ethernet_channels(bool dispatch_only) {
     this->intra_mesh_routing_tables_.clear();
     this->inter_mesh_routing_tables_.clear();
     this->router_port_directions_to_physical_eth_chan_map_.clear();
@@ -1740,6 +1740,13 @@ void ControlPlane::configure_routing_tables_for_fabric_ethernet_channels() {
     auto host_rank_id = this->get_local_host_rank_id_binding();
     const auto& my_host = physical_system_descriptor_->my_host_name();
     const auto& neighbor_hosts = physical_system_descriptor_->get_host_neighbors(my_host);
+
+    const bool check_reserved_links =
+        !dispatch_only &&
+        config_.reliability_mode == tt::tt_fabric::FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE;
+    constexpr uint8_t all_planes = std::numeric_limits<uint8_t>::max();
+    const uint8_t requested_planes = config_.num_routing_planes.value_or(all_planes);
+    const size_t min_reserved_links = requested_planes == all_planes ? 1 : requested_planes;
 
     for (std::uint32_t mesh_id_val = 0; mesh_id_val < intra_mesh_connectivity.size(); mesh_id_val++) {
         // run for all meshes. intra_mesh_connectivity.size() == number of meshes in the system
@@ -1760,6 +1767,9 @@ void ControlPlane::configure_routing_tables_for_fabric_ethernet_channels() {
 
             for (const auto& [logical_connected_chip_id, edge] : intra_mesh_connectivity[*mesh_id][fabric_chip_id]) {
                 auto connected_mesh_coord = this->mesh_graph_->chip_to_coordinate(mesh_id, logical_connected_chip_id);
+                const size_t reserved_before =
+                    this->get_active_fabric_eth_channels_in_direction(fabric_node_id, edge.port_direction).size();
+                size_t live_links = 0;
                 if (local_mesh_coord_range.contains(connected_mesh_coord)) {
                     // This is a local chip, so we can use the logical chip id directly
                     TT_ASSERT(
@@ -1823,6 +1833,7 @@ void ControlPlane::configure_routing_tables_for_fabric_ethernet_channels() {
                         }
                     }
 
+                    live_links = connected_eth_cores.size();
                     for (const auto& eth_core : connected_eth_cores) {
                         // There could be an optimization here to create entry for both chips here, assuming links are
                         // bidirectional
@@ -1862,11 +1873,30 @@ void ControlPlane::configure_routing_tables_for_fabric_ethernet_channels() {
                             auto neighbor_mesh_id = this->global_logical_bindings_.at(neighbor_rank).first;
                             auto neighbor_mesh_host_rank = this->global_logical_bindings_.at(neighbor_rank).second;
                             if (neighbor_mesh_id == mesh_id && neighbor_mesh_host_rank == connected_host_rank_id) {
+                                ++live_links;
                                 this->assign_direction_to_fabric_eth_chan(
                                     fabric_node_id, exit_node.eth_conn.src_chan, edge.port_direction);
                             }
                         }
                     }
+                }
+                if (check_reserved_links) {
+                    const size_t reserved =
+                        this->get_active_fabric_eth_channels_in_direction(fabric_node_id, edge.port_direction).size() -
+                        reserved_before;
+                    const size_t required =
+                        this->has_factory_descriptor() ? std::min(min_reserved_links, live_links) : min_reserved_links;
+                    TT_FATAL(
+                        reserved >= required,
+                        "Fabric needs {} link(s) from M{}D{} to D{}, but only {} of the {} live link(s) are reserved "
+                        "for it (num_routing_planes: {})",
+                        required,
+                        mesh_id,
+                        fabric_chip_id,
+                        logical_connected_chip_id,
+                        reserved,
+                        live_links,
+                        requested_planes == all_planes ? std::string("all") : std::to_string(requested_planes));
                 }
             }
         }

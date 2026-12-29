@@ -505,6 +505,9 @@ bool MetalEnvImpl::set_fabric_config(
         fabric_router_config_ = prev_router_config;
         num_fabric_active_routing_planes_ = prev_routing_planes;
         fabric_dispatch_only_ = prev_dispatch_only;
+        if (prev_fabric_config == tt_fabric::FabricConfig::DISABLED) {
+            this->get_cluster().configure_ethernet_cores_for_fabric_routers(prev_fabric_config);
+        }
         control_plane_.reset();
     });
 
@@ -653,7 +656,7 @@ void MetalEnvImpl::initialize_fabric_config() {
         // WH/BH/Quasar: Ethernet-based routing.
         this->get_cluster().configure_ethernet_cores_for_fabric_routers(
             this->fabric_config_, this->num_fabric_active_routing_planes_, this->fabric_dispatch_only_);
-        cp.configure_routing_tables_for_fabric_ethernet_channels();
+        cp.configure_routing_tables_for_fabric_ethernet_channels(this->fabric_dispatch_only_);
     }
 }
 

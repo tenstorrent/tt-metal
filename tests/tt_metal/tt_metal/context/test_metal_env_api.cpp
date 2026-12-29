@@ -447,6 +447,35 @@ TEST(MetalEnv, RoutingPlanesReserveThatManyLinksBetweenMmioChips) {
     }
 }
 
+TEST(MetalEnv, MoreRoutingPlanesThanLinksFailsOnlyInStrictMode) {
+    MetalEnv env(two_mmio_chips_mock_descriptor());
+    MetalEnvImpl& impl = MetalEnvAccessor(env).impl();
+    (void)env.get_system_mesh();
+    const auto live_links = num_live_links_between_chips_0_and_1(impl);
+    const auto too_many = static_cast<uint8_t>(live_links + 1);
+
+    EXPECT_THROW(
+        impl.set_fabric_config(
+            tt_fabric::FabricConfig::FABRIC_1D,
+            tt_fabric::FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE,
+            too_many),
+        std::runtime_error);
+    // The failed request leaves nothing reserved, so a retry gets the count it asks for.
+    impl.set_fabric_config(
+        tt_fabric::FabricConfig::FABRIC_1D,
+        tt_fabric::FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE,
+        /*num_routing_planes=*/1);
+    EXPECT_EQ(num_fabric_links_between_chips_0_and_1(impl), 1u);
+    impl.set_fabric_config(tt_fabric::FabricConfig::DISABLED);
+
+    impl.set_fabric_config(
+        tt_fabric::FabricConfig::FABRIC_1D,
+        tt_fabric::FabricReliabilityMode::RELAXED_SYSTEM_HEALTH_SETUP_MODE,
+        too_many);
+    EXPECT_EQ(num_fabric_links_between_chips_0_and_1(impl), live_links);
+    impl.set_fabric_config(tt_fabric::FabricConfig::DISABLED);
+}
+
 TEST(MetalEnv, DispatchFabricLeavesMmioLinksUntilOneIsRequested) {
     MetalEnv env(two_mmio_chips_mock_descriptor());
     MetalEnvImpl& impl = MetalEnvAccessor(env).impl();
