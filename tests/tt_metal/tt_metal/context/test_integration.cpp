@@ -594,7 +594,7 @@ TEST(MetalContextIntegrationTest, ReleasePowerOnCloseContextPerOpen) {
         /*context_survives_close=*/false);
 }
 
-// The legacy default context (MeshDevice::create, as ttnn uses it) stays alive across the closes.
+// The legacy default context (MeshDevice::create, as the Python API uses it) stays alive across the closes.
 TEST(MetalContextIntegrationTest, ReleasePowerOnCloseLegacyContext) {
     {
         auto& context = MetalContext::instance();
