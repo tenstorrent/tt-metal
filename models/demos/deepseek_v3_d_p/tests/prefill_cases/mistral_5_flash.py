@@ -12,6 +12,7 @@ import pytest
 import torch
 
 import ttnn
+from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.config import load_config
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import model_fabric_payload, stage_mesh_4x4
 from models.demos.deepseek_v3_d_p.tests.prefill_cases import StageProfile, get_case
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.model_config import FlashConfig
@@ -31,6 +32,7 @@ STAGE = StageProfile(
     widths=(1, 4),
 )
 CONFIG = Path(__file__).resolve().parents[1] / NAME / "fixtures"
+fixture_config = partial(load_config, CONFIG)
 
 flash_stage_mesh = partial(
     stage_mesh_4x4,
@@ -43,9 +45,8 @@ flash_stage_mesh = partial(
 def _layers(kind, sample):
     if os.getenv("M5_SWEEP_BLOCKS") != "1":
         return sample
-    from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.config import load_config
 
-    schedule = load_config(CONFIG)["ffn_layer_types"]
+    schedule = fixture_config()["ffn_layer_types"]
     if kind in ("dsa", "gdp"):
         return [i for i in range(len(schedule)) if (i in FlashConfig.DSA_LAYERS) == (kind == "dsa")]
     return [i for i, op in enumerate(schedule) if op == ("dense" if kind == "ffn" else kind)]
@@ -150,14 +151,11 @@ def forward_validators(adapter, width, users):
 
 def worker_state(monkeypatch, users):
     from models.demos.common.prefill.runners import migration
-    from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.config import load_config
     from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.kv_layout import CONFIGS, KvLayout
 
-    cfg = load_config(CONFIG)
-    layout = KvLayout(cfg, range(26, 52), 1048576, users)
-    state = SimpleNamespace(
-        kda_states=SimpleNamespace(geometry=layout.geo, num_slots=users, layer_ids=tuple(layout.gdp)),
-    )
+    layers = range(STAGE.layers[0], sum(STAGE.layers))
+    layout = KvLayout(fixture_config(), layers, 1048576, users)
+    slabs = SimpleNamespace(geometry=layout.geo, num_slots=users, layer_ids=tuple(layout.gdp))
     table = SimpleNamespace(
         num_configs=lambda: 4,
         config_name=CONFIGS.__getitem__,
@@ -166,7 +164,7 @@ def worker_state(monkeypatch, users):
     monkeypatch.setattr(ttnn.experimental.disaggregation, "import_from_protobuf_file", lambda _: table)
     monkeypatch.setattr(ttnn, "synchronize_device", lambda _: None)
     monkeypatch.setattr(migration, "_build_device_map", lambda *_: [(1, i, 900 + i) for i in range(16)])
-    return state, [bytearray(layout.record_bytes(i)) for i in range(4)]
+    return SimpleNamespace(kda_states=slabs), [bytearray(layout.record_bytes(i)) for i in range(len(CONFIGS))]
 
 
 OUTPUT_FIELDS = ("key", "value", "index_key", "gdp_state", "conv_state")
@@ -224,11 +222,18 @@ def table_cases(model):
 
 
 def published_table(tmp_path, monkeypatch, model, **profile):
-    from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.config import load_config
     from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.state import host_table
 
     monkeypatch.setenv("PREFILL_HF_MODEL", str(CONFIG))
-    return host_table(tmp_path, load_config(CONFIG), **profile)
+    return host_table(tmp_path, fixture_config(), **profile)
+
+
+def migration_window(table, devices, start, length):
+    from models.demos.common.prefill.runners.prefill_producer import read_chunks
+    from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.validation import decode_layer
+
+    layer = decode_layer(3, length, None, lambda cid, pos: read_chunks(table, devices, cid, 3, 1, pos), start=start)
+    return layer["value"], layer["index_key"], layer["key"]
 
 
 def stage_cache_layout(adapter, hf, p, state):
@@ -247,12 +252,11 @@ def stage_cache_layout(adapter, hf, p, state):
 
 
 def hybrid_cache(mesh, adapter, params):
-    from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.config import load_config
     from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.state import address_pattern, stage_table
     from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.kv_layout import KvLayout
     from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import FlashStage
 
-    cfg = load_config(CONFIG)
+    cfg = fixture_config()
     start = params.first_layer_idx
     layout = KvLayout(cfg, range(start, start + params.num_layers), params.max_seq_len, params.num_users)
     stage = FlashStage(layout, 1)
@@ -280,16 +284,12 @@ def hybrid_cache(mesh, adapter, params):
         upload(slabs.recurrent, rec)
         upload(slabs.convolution, taps)
 
-    def publish(table_path):
-        path = stage_table(mesh, stage, state, cfg, str(table_path))
-        return ttnn.experimental.disaggregation.import_from_protobuf_file(str(path))
-
     return SimpleNamespace(
         caches=state,
         layers=layout.layers,
         token_layers=[i for i in FlashConfig.DSA_LAYERS if i in layout.layers],
         write_state=write_state,
-        publish=publish,
+        publish=lambda path: stage_table(mesh, stage, state, cfg, str(path)),
     )
 
 

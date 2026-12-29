@@ -5,10 +5,9 @@
 
 import pytest
 
-from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.config import load_config
-from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_5_flash import CONFIG
+from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_5_flash import fixture_config
 
 
 @pytest.fixture(scope="module")
 def cfg():
-    return load_config(CONFIG)
+    return fixture_config()

@@ -18,6 +18,15 @@ hybrid_cache = kimi_k3.hybrid_cache
 packed_forward = kimi_k3.packed_forward
 
 
+def migration_window(table, devices, start, length):
+    from models.demos.common.prefill.runners.prefill_producer import _decode_kv_chunk, _read_kv_slice
+
+    return tuple(
+        _read_kv_slice(table, devices, cid, 3, 1, start + length, dim, _decode_kv_chunk, start=start)
+        for cid, dim in enumerate((576, 128))
+    )
+
+
 def packed_four(chunk):
     """Alternate 3, 1, 2, 4, 1, 3, 2 and 1 real lanes so every partial capture replays."""
     lengths = [6 * chunk, chunk + 704, chunk + 896, 6 * chunk + 1344]

@@ -10,22 +10,14 @@ from types import SimpleNamespace
 import pytest
 
 import ttnn
-from models.demos.deepseek_v3_d_p.tests.prefill_cases import gathered_stage, get_case
+from models.demos.deepseek_v3_d_p.tests.prefill_cases import gathered_stage, get_case, token_slab
 from models.demos.deepseek_v3_d_p.tt.runners import kv_chunk_table
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import assert_full_mesh_stripe_order
 
 
 def test_glm_merged_table_config_names_survive_protobuf_round_trip(tmp_path, monkeypatch):
-    cache = SimpleNamespace(
-        shape=(1, 1, 32, 32),
-        dtype=ttnn.bfloat8_b,
-        buffer_address=lambda: 0x10000,
-    )
-    index_cache = SimpleNamespace(
-        shape=(1, 1, 32, 32),
-        dtype=ttnn.bfloat8_b,
-        buffer_address=lambda: 0x20000,
-    )
+    cache = token_slab((1, 1), 0x10000, 32)
+    index_cache = token_slab((1, 1), 0x20000, 32)
     stage_layouts = [[{"rank": 0, "first_layer": 0, "count": 1, "base_addr": base}] for base in (0x10000, 0x20000)]
     monkeypatch.setattr(kv_chunk_table, "populate_kv_chunk_address_table_block_cyclic", lambda **kwargs: None)
     monkeypatch.setattr(ttnn, "distributed_context_get_rank", lambda: 0)
@@ -76,7 +68,7 @@ def _check_slab(table, cid, slab, layers, live, stride, pattern):
     "model,profile",
     [p for model in ("kimi_k3", "kimi_k3_1", "mistral_5_flash") for p in get_case(model).table_cases(model)],
 )
-def test_adapter_answers_match_the_published_table(tmp_path, monkeypatch, model, profile):
+def test_adapter_answers_match_the_published_table(tmp_path, monkeypatch, model, profile, expect_error):
     """Compare the published rows, adapter and migration driver against the model's independent layer schedule."""
     from unittest.mock import patch
 
@@ -86,8 +78,13 @@ def test_adapter_answers_match_the_published_table(tmp_path, monkeypatch, model,
 
     case = get_case(model)
     published = case.published_table(tmp_path, monkeypatch, model, **profile)
-    table = published.table
+    table = ttnn.experimental.disaggregation.import_from_protobuf_file(str(published.path))
     adapter = get_adapter(model)
+    if published.unknown_kind is None:
+        with expect_error(ValueError, "config"):
+            adapter.cache_kind(table.num_configs())
+    else:
+        assert adapter.cache_kind(table.num_configs()) == published.unknown_kind
     layers = published.num_layers
     tensor_type = ttnn.experimental.disaggregation.KvChunkTensorType
     expected = [("kvpe", 576, case.KV_RECORD_BYTES)]
@@ -134,7 +131,7 @@ def test_kimi_k3_kda_config_names_match_decode(tmp_path, monkeypatch, kv_row, sn
     from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import kimi_k3_kda_config
     from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import KdaContractGeometry
 
-    cache = SimpleNamespace(shape=(1, 1, 32, 32), dtype=ttnn.bfloat8_b, buffer_address=lambda: 0x10000)
+    cache = token_slab((8, 4), 0x10000, 32)
     geometry = KdaContractGeometry.from_kda_config(kimi_k3_kda_config(), mesh_shape=(8, 4), sp_axis=0, tp_axis=1)
     kda_layout = [{"rank": 0, "first_layer": 0, "count": 1, "base_addr": 0x20000}]
     spec = kv_chunk_table.KdaTableSpec(
@@ -147,8 +144,6 @@ def test_kimi_k3_kda_config_names_match_decode(tmp_path, monkeypatch, kv_row, sn
     )
     monkeypatch.setattr(kv_chunk_table, "populate_kv_chunk_address_table_block_cyclic", lambda **kwargs: None)
     monkeypatch.setattr(kv_chunk_table, "populate_kv_chunk_address_table_kda", lambda **kwargs: None)
-    # The cache double has no topology; this test is about config names, not the KV layout.
-    monkeypatch.setattr(kv_chunk_table, "is_tp_deduped_kv_cache", lambda *_: False)
     monkeypatch.setattr(ttnn, "distributed_context_get_rank", lambda: 0)
 
     path = kv_chunk_table._build_and_serialize_merged_kv_chunk_table(
@@ -213,16 +208,9 @@ def _k31_table(
     from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import KdaContractGeometry
 
     sp_axis, tp_axis = layout.sp_axis, 1 - layout.sp_axis
-    # The table reads the dedup layout from the kvpe cache's declared topology, which these doubles do not carry.
-    monkeypatch.setattr(kv_chunk_table, "is_tp_deduped_kv_cache", lambda *_: layout.tp_deduped)
     monkeypatch.setattr(ttnn, "distributed_context_get_rank", lambda: 0)
-    # Scaled-fp8 kvpe in decode's GLM format: one 704-byte row page per token, 22,528 B per 32 tokens.
-    kvpe = SimpleNamespace(
-        shape=(1, 1, 32, 704),
-        dtype=ttnn.fp8_e4m3,
-        layout=ttnn.ROW_MAJOR_LAYOUT,
-        buffer_aligned_page_size=lambda: 704,
-        buffer_address=lambda: 0x1000_0000,
+    kvpe = token_slab(
+        layout.mesh, 0x1000_0000, 704, tp_deduped=layout.tp_deduped, dtype=ttnn.fp8_e4m3, layout=ttnn.ROW_MAJOR_LAYOUT
     )
     stage_layouts = [
         [gathered_stage(layout.mesh, 0, 0, 1, 0x1000_0000), gathered_stage(layout.mesh, 1, 1, 1, 0x1800_0000)]
@@ -230,9 +218,7 @@ def _k31_table(
     index_kwargs = {}
     if index:
         index_kwargs = dict(
-            index_kv_cache=SimpleNamespace(
-                shape=(1, 1, 32, 128), dtype=ttnn.bfloat8_b, buffer_address=lambda: 0x2000_0000
-            ),
+            index_kv_cache=token_slab(layout.mesh, 0x2000_0000, 128, tp_deduped=layout.tp_deduped),
             index_layer_ids=_K31_MLA_ROWS,  # every MLA layer owns its indexer
         )
         stage_layouts.append(
@@ -647,21 +633,13 @@ def test_mistral_large_4_table_publishes_72_kv_rows_as_stored(tmp_path, monkeypa
     manifest = Path(mistral_large_4.__file__).parents[1] / "manifests" / "mistral_large_4_4x4.json"
     cut, _ = (int(c) for c in json.loads(manifest.read_text())["env"]["PREFILL_PP_LAYER_COUNTS"].split(","))
     stage = SimpleNamespace(mesh=(4, 4), sp_axis=0, chunk=2560)
-    monkeypatch.setattr(kv_chunk_table, "is_tp_deduped_kv_cache", lambda *_: True)  # ML4 TP-dedups its caches
     monkeypatch.setattr(ttnn, "distributed_context_get_rank", lambda: 0)
 
-    element_bytes = {ttnn.fp8_e4m3: 1, ttnn.bfloat16: 2, ttnn.bfloat8_b: 1}
     kvpe_base, index_base = 0x1000_0000, 0x2000_0000
 
     def init_kvpe_cache(*, kvpe_cache_head_dim, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, **_):
         base = index_base if dtype == ttnn.bfloat8_b else kvpe_base  # the indexer-key cache is the only bfp8 one
-        return SimpleNamespace(
-            shape=(1, 1, 32, kvpe_cache_head_dim),
-            dtype=dtype,
-            layout=layout,
-            buffer_aligned_page_size=lambda: -(-kvpe_cache_head_dim * element_bytes[dtype] // 64) * 64,
-            buffer_address=lambda: base,
-        )
+        return token_slab(stage.mesh, base, kvpe_cache_head_dim, tp_deduped=True, dtype=dtype, layout=layout)
 
     monkeypatch.setattr(kv_cache_utils, "init_kvpe_cache", init_kvpe_cache)
     monkeypatch.setenv("PREFILL_SCALED_FP8_KV_CACHE", scaled_fp8_kv_cache)
