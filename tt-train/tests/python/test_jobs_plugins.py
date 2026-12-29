@@ -90,23 +90,29 @@ def plugin(tmp_path, monkeypatch, registries):
 
 def _registers(name: str) -> str:
     return (
-        "from ttml.jobs import InMemoryProvider, register_dataset_provider\n"
+        "from ttml.jobs import EmptyOptions, InMemoryProvider, register_dataset_provider\n"
+        "def _factory(options, tokenizer, max_len):\n"
+        "    return InMemoryProvider([{}])\n"
+        "_factory.Options = EmptyOptions\n"
         "def register():\n"
-        f"    register_dataset_provider({name!r}, lambda options, tokenizer, max_len: InMemoryProvider([{{}}]))\n"
+        f"    register_dataset_provider({name!r}, _factory)\n"
     )
 
 
 def test_plugins_load_from_caller_env_and_entry_points_with_extras_dedup(plugin, monkeypatch, expect_error):
     by_caller = plugin(_registers("by_caller") + "register()\n")
     by_env = plugin(_registers("by_environment"))
-    installed_a = plugin("order = []\n" + _registers("installed_a"))
+    installed_a = plugin(_registers("installed_a"))
     installed_b = plugin(_registers("installed_b"))
     dotted = plugin(
-        "from ttml.jobs import InMemoryProvider, register_dataset_provider\n"
+        "from ttml.jobs import EmptyOptions, InMemoryProvider, register_dataset_provider\n"
+        "def _dot_factory(*a):\n"
+        "    return InMemoryProvider([{}])\n"
+        "_dot_factory.Options = EmptyOptions\n"
         "class Holder:\n"
         "    @staticmethod\n"
         "    def register():\n"
-        "        register_dataset_provider('by_dotted', lambda *a: InMemoryProvider([{}]))\n"
+        "        register_dataset_provider('by_dotted', _dot_factory)\n"
     )
     not_callable = plugin("CONST = 42\n")
     ep_order: list[str] = []
@@ -242,7 +248,7 @@ def test_a_plugin_failure_reaches_on_setup_error_and_reentrant_plugin_loads_once
     )
     monkeypatch.setenv("TTML_JOBS_PLUGINS", preparsed_plug)
     refused_before_device(
-        SimpleNamespace(strategy="preparsed_strat"), ValueError, "reached plugin strategy prepare", expect_error
+        {"training_config": {"preparsed_config": {}}}, ValueError, "reached plugin strategy prepare", expect_error
     )
     assert len(sys.modules[preparsed_plug].prepared_called) == 1
 
@@ -271,13 +277,16 @@ def test_a_plugin_failure_reaches_on_setup_error_and_reentrant_plugin_loads_once
     # Two threads racing to load the same spec wait on its completion event and execute it once.
     slow_plug = plugin(
         "import time\n"
-        "from ttml.jobs import InMemoryProvider, register_dataset_provider\n"
+        "from ttml.jobs import EmptyOptions, InMemoryProvider, register_dataset_provider\n"
         "calls = 0\n"
+        "def _raced(*a):\n"
+        "    return InMemoryProvider([{}])\n"
+        "_raced.Options = EmptyOptions\n"
         "def register():\n"
         "    global calls\n"
         "    time.sleep(0.02)\n"
         "    calls += 1\n"
-        "    register_dataset_provider('raced_ds', lambda *a: InMemoryProvider([{}]))\n"
+        "    register_dataset_provider('raced_ds', _raced)\n"
     )
     results: list[list[str]] = []
     errors: list[BaseException] = []
@@ -306,18 +315,22 @@ from dataclasses import replace
 import numpy as np
 
 import ttml
-from ttml.jobs import InMemoryProvider, register_dataset_provider, register_loss, register_model_provider
+from ttml.jobs import Block, InMemoryProvider, register_dataset_provider, register_loss, register_model_provider
 from ttml.jobs.model import HfModelProvider
 
 calls = []
 
 
+class StoreOptions(Block):
+    root: str
+
+
 class Store(HfModelProvider):
-    Options = None
+    Options = StoreOptions
 
     def __init__(self, settings, mesh):
-        calls.append(("model", settings.name, dict(settings.options)))
-        located = replace(settings, name=f"{settings.options['root']}/{settings.name}", options={})
+        calls.append(("model", settings.name, settings.options.model_dump()))
+        located = replace(settings, name=f"{settings.options.root}/{settings.name}", options={})
         super().__init__(located, mesh)
         self.base_model = settings.name
 
@@ -334,25 +347,36 @@ def _examples(n, seed):
     return out
 
 
+class ExamplesOptions(Block):
+    train: int
+    validation: int
+
+
 def examples(options, tokenizer, max_sequence_length):
-    calls.append(("data", dict(options)))
-    return InMemoryProvider(_examples(options["train"], 0), _examples(options["validation"], 1))
+    calls.append(("data", options.model_dump()))
+    return InMemoryProvider(_examples(options.train, 0), _examples(options.validation, 1))
 
 
+examples.Options = ExamplesOptions
 register_dataset_provider("bringup_examples", examples)
 
 
+class ScaledLossOptions(Block):
+    scale: float = 1.0
+
+
 def scaled_cross_entropy(options, context):
-    calls.append(("loss", dict(options), type(context.model).__name__))
+    calls.append(("loss", options.model_dump(), type(context.model).__name__))
 
     def loss(logits, batch):
         calls.append(("loss_call",))
         tokens = ttml.parallel.cross_entropy_loss(logits, batch.labels, ttml.ops.ReduceType.NONE) * batch.loss_mask
-        return ttml.ops.binary.mul(ttml.ops.unary.mean(tokens), float(options["scale"]))
+        return ttml.ops.binary.mul(ttml.ops.unary.mean(tokens), float(options.scale))
 
     return loss
 
 
+scaled_cross_entropy.Options = ScaledLossOptions
 register_loss("scaled_cross_entropy", scaled_cross_entropy)
 
 
