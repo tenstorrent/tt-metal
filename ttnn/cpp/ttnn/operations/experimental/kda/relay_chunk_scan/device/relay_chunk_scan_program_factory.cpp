@@ -530,11 +530,8 @@ tt::tt_metal::ProgramDescriptor build_program(
             cb_e, relay_heads * summary_tiles, summary_tile, tt::DataFormat::Float16_b, relay_set),
         shared_cb(
             relay_set,
-            {{cb_b,
-              tt::DataFormat::Float16_b,
-              relay_heads * summary_tiles * summary_tile,
-              summary_tiles * summary_tile},
-             {cb_fb, tt::DataFormat::Float32, relay_heads * summary_tiles * state_tile, summary_tiles * state_tile}}),
+            {{cb_b, tt::DataFormat::Float16_b, relay_heads * state_tiles * summary_tile, state_tiles * summary_tile},
+             {cb_fb, tt::DataFormat::Float32, relay_heads * state_tiles * state_tile, state_tiles * state_tile}}),
         landing_cb(cb_fe, 0),
         landing_cb(cb_ein, 0),
         landing_cb(cb_ein_exact, 0),
