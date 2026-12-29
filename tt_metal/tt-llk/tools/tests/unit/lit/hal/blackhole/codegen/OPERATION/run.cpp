@@ -82,18 +82,20 @@ extern "C" __attribute__((noinline, used)) void reference_run_constant()
 template <bool UseHal>
 inline __attribute__((always_inline)) void issue_tiles(const std::uint32_t start, const std::uint32_t tiles)
 {
+    constexpr std::uint32_t ranges = 4;
+    constexpr std::uint32_t len    = 4;
     for (std::uint32_t tile = 0; tile < tiles; ++tile)
     {
 #pragma GCC unroll 4
-        for (std::uint32_t i = 0; i < 4; ++i)
+        for (std::uint32_t i = 0; i < ranges; ++i)
         {
             if constexpr (UseHal)
             {
-                hal::run(replay::get_operation(replay::BufferRange {start + 4 * i, 4}));
+                hal::run(replay::get_operation(replay::BufferRange {start + len * i, len}));
             }
             else
             {
-                TT_INSN(TT_OP_REPLAY(start + 4 * i, 4, 0, 0));
+                TT_INSN(TT_OP_REPLAY(start + len * i, len, 0 /*execute_while_loading*/, 0 /*load_mode*/));
             }
         }
     }
