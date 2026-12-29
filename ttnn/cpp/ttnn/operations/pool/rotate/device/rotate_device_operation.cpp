@@ -45,20 +45,26 @@ void validate_fixed_point_range(
     const auto fits = [](double q16) {
         return std::abs(q16) <= std::numeric_limits<int32_t>::max() - fixed_point_arithmetic::FIXED_HALF;
     };
+    // The bilinear reader narrows the rotated offset to int32_t before it adds the center, the nearest one does not.
+    const bool narrows_rotated_offset = operation_attributes.interpolation_mode == "bilinear";
     for (const double x : {0.0, last_x}) {
         for (const double y : {0.0, last_y}) {
             const double dx = (x * FIXED_ONE) - center_x_q16;
             const double dy = (y * FIXED_ONE) - center_y_q16;
+            const double rotated_dx = (dx * cos_angle) - (dy * sin_angle);
+            const double rotated_dy = (dx * sin_angle) + (dy * cos_angle);
             TT_FATAL(
-                fits(dx) && fits(dy) && fits((dx * cos_angle) - (dy * sin_angle) + center_x_q16) &&
-                    fits((dx * sin_angle) + (dy * cos_angle) + center_y_q16),
-                "Rotating a {}x{} (HxW) input by {} degrees about center ({}, {}) needs coordinates or offsets "
-                "from the center outside (-32767.5, 32767.5), the Q16.16 range of the kernels",
+                fits(x * FIXED_ONE) && fits(y * FIXED_ONE) && fits(dx) && fits(dy) && fits(rotated_dx + center_x_q16) &&
+                    fits(rotated_dy + center_y_q16) &&
+                    (!narrows_rotated_offset || (fits(rotated_dx) && fits(rotated_dy))),
+                "Rotating a {}x{} (HxW) input by {} degrees about center ({}, {}) with {} interpolation needs "
+                "coordinates or offsets from the center outside (-32767.5, 32767.5), the Q16.16 range of the kernels",
                 input_shape[1],
                 input_shape[2],
                 operation_attributes.angle,
                 center_x + 0.5,
-                center_y + 0.5);
+                center_y + 0.5,
+                operation_attributes.interpolation_mode);
         }
     }
 }
