@@ -4,15 +4,11 @@
 
 #pragma once
 
-#include <fmt/format.h>
-
-#include <algorithm>
 #include <cstdint>
 #include <string_view>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt_stl/assert.hpp>
 #include <utility>
-#include <vector>
 
 #include "metal/common/const_utils.hpp"
 #include "metal/common/sdpa_seq_range.hpp"

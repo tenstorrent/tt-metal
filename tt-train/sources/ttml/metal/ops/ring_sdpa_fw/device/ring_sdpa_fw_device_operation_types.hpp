@@ -26,7 +26,7 @@ struct RingSDPAFwParams {
     RingLoadBalancing load_balancing = RingLoadBalancing::None;
 };
 
-struct RingSDPAFwChunk {
+struct RingSDPAFwInputs {
     ttnn::Tensor query;
     ttnn::Tensor key;
     ttnn::Tensor value;
@@ -34,16 +34,12 @@ struct RingSDPAFwChunk {
     ttnn::Tensor intermediates;
 };
 
-struct RingSDPAFwInputs {
-    RingSDPAFwChunk chunk;
-};
-
-struct RingSDPAFwChunkOutputs {
+struct RingSDPAFwOutputs {
     ttnn::Tensor output;
     ttnn::Tensor intermediates;
 };
 
-struct RingSDPAFwChunkOutputSpecs {
+struct RingSDPAFwOutputSpecs {
     tt::tt_metal::TensorSpec output;
     tt::tt_metal::TensorSpec intermediates;
 };
@@ -51,8 +47,8 @@ struct RingSDPAFwChunkOutputSpecs {
 using operation_attributes_t = RingSDPAFwParams;
 using tensor_args_t = RingSDPAFwInputs;
 
-using tensor_return_value_t = RingSDPAFwChunkOutputs;
+using tensor_return_value_t = RingSDPAFwOutputs;
 
-using spec_return_value_t = RingSDPAFwChunkOutputSpecs;
+using spec_return_value_t = RingSDPAFwOutputSpecs;
 
 }  // namespace ttml::metal::ops::ring_sdpa_fw

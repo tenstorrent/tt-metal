@@ -26,7 +26,7 @@ struct RingSDPABwQParams {
     RingLoadBalancing load_balancing = RingLoadBalancing::None;
 };
 
-struct RingSDPABwQChunk {
+struct RingSDPABwQInputs {
     ttnn::Tensor grad_output;
     ttnn::Tensor attn_output;
     ttnn::Tensor query;
@@ -34,10 +34,6 @@ struct RingSDPABwQChunk {
     ttnn::Tensor value;
     ttnn::Tensor intermediates;
     ttnn::Tensor grad_query;
-};
-
-struct RingSDPABwQInputs {
-    RingSDPABwQChunk chunk;
 };
 
 struct RingSDPABwQOutputs {

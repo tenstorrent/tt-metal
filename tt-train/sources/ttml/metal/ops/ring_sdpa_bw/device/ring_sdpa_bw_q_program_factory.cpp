@@ -25,29 +25,29 @@ using ttml::metal::ops::sdpa_bw::device::SDPABackwardQProgramFactory;
 
 template <typename Fn>
 decltype(auto) with_sdpa_bw_q_args(
-    const RingSDPABwQChunk& chunk,
+    const RingSDPABwQInputs& tensor_args,
     const ttnn::Tensor& u_scaler,
     const RingLoadBalancing load_balancing,
     const RingStepWork& work,
     Fn&& fn) {
     const std::optional<ttnn::Tensor> no_tensor = std::nullopt;
-    const uint32_t seq_tiles = chunk.query.padded_shape()[-2] / tt::constants::TILE_HEIGHT;
+    const uint32_t seq_tiles = tensor_args.query.padded_shape()[-2] / tt::constants::TILE_HEIGHT;
     const SDPASequenceRange seq_range = seq_range_for_work(load_balancing, work.chunk, seq_tiles);
     const sdpa_q::operation_attributes_t sdpa_attrs{
         .mask_type = work.mask_type, .dropout_probability = 0.0F, .seq_range = seq_range};
     const sdpa_q::tensor_args_t sdpa_tensor_args{
-        .grad_output = chunk.grad_output,
-        .attn_output = chunk.attn_output,
-        .query = chunk.query,
-        .key = chunk.key,
-        .value = chunk.value,
+        .grad_output = tensor_args.grad_output,
+        .attn_output = tensor_args.attn_output,
+        .query = tensor_args.query,
+        .key = tensor_args.key,
+        .value = tensor_args.value,
         .attn_mask = no_tensor,
-        .intermediates = chunk.intermediates,
-        .preallocated_grad_query = chunk.grad_query,
+        .intermediates = tensor_args.intermediates,
+        .preallocated_grad_query = tensor_args.grad_query,
         .preallocated_u_scaler = u_scaler,
         .gate = no_tensor,
         .preallocated_grad_gate = std::nullopt};
-    sdpa_q::tensor_return_value_t sdpa_return_value{chunk.grad_query, u_scaler, std::nullopt, std::nullopt};
+    sdpa_q::tensor_return_value_t sdpa_return_value{tensor_args.grad_query, u_scaler, std::nullopt, std::nullopt};
     return fn(sdpa_attrs, sdpa_tensor_args, sdpa_return_value);
 }
 
@@ -64,7 +64,7 @@ tt::tt_metal::ProgramDescriptor RingSDPABwQProgramFactory::create_descriptor(
         return {};
     }
     return with_sdpa_bw_q_args(
-        tensor_args.chunk,
+        tensor_args,
         tensor_return_value.u_scaler,
         operation_attributes.load_balancing,
         work,
@@ -83,7 +83,7 @@ void RingSDPABwQProgramFactory::override_runtime_arguments(
     const auto work = work_for_device_at_step(operation_attributes, *mesh_coordinate);
     TT_FATAL(work.execute, "Ring SDPA backward has a program on a device that sits this step out");
     with_sdpa_bw_q_args(
-        tensor_args.chunk,
+        tensor_args,
         tensor_return_value.u_scaler,
         operation_attributes.load_balancing,
         work,

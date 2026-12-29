@@ -10,11 +10,11 @@
 
 namespace ttml::metal {
 
-using RingSDPAFwChunk = ops::ring_sdpa_fw::RingSDPAFwChunk;
+using RingSDPAFwInputs = ops::ring_sdpa_fw::RingSDPAFwInputs;
 
 // Each device writes only the sequence sub-range get_ring_step_work assigns it; untouched rows keep their contents.
 void ring_sdpa_fw(
-    RingSDPAFwChunk chunk,
+    RingSDPAFwInputs inputs,
     uint32_t ring_size,
     uint32_t ring_axis,
     uint32_t step,

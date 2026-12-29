@@ -427,7 +427,7 @@ TEST_F(Mesh1x2RingSDPATest, ZigZagGroupedQueryBackward) {
         /*kv_heads=*/2U);
 }
 
-// CP2 zig-zag with S_local = 64 (half = 32, one K/V tile -> Sk_chunk_t = 1 on rectangular chunks).
+// CP2 zig-zag with S_local = 64: c0 uses one K/V tile (Sk_chunk_t = 1), while c1 uses both tiles.
 TEST_F(Mesh1x2RingSDPATest, ZigZagSingleTileHalfBackward) {
     TestRingAttention(
         /*batch=*/2,

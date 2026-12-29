@@ -25,27 +25,23 @@ using ttml::metal::ops::sdpa_bw::device::SDPABackwardKVProgramFactory;
 
 template <typename Fn>
 decltype(auto) with_sdpa_bw_kv_args(
-    const RingSDPABwKVChunk& chunk,
-    const ttnn::Tensor& u_scaler,
-    const RingLoadBalancing load_balancing,
-    const RingStepWork& work,
-    Fn&& fn) {
+    const RingSDPABwKVInputs& tensor_args, const RingLoadBalancing load_balancing, const RingStepWork& work, Fn&& fn) {
     const std::optional<ttnn::Tensor> no_tensor = std::nullopt;
-    const uint32_t seq_tiles = chunk.key.padded_shape()[-2] / tt::constants::TILE_HEIGHT;
+    const uint32_t seq_tiles = tensor_args.key.padded_shape()[-2] / tt::constants::TILE_HEIGHT;
     const SDPASequenceRange seq_range = seq_range_for_work(load_balancing, work.chunk, seq_tiles);
     const sdpa_kv::operation_attributes_t sdpa_attrs{
         .mask_type = work.mask_type, .dropout_probability = 0.0F, .seq_range = seq_range};
     const sdpa_kv::tensor_args_t sdpa_tensor_args{
-        .grad_output = chunk.grad_output,
-        .query = chunk.query,
-        .key = chunk.key,
-        .value = chunk.value,
+        .grad_output = tensor_args.grad_output,
+        .query = tensor_args.query,
+        .key = tensor_args.key,
+        .value = tensor_args.value,
         .attn_mask = no_tensor,
-        .intermediates = chunk.intermediates,
-        .u_scaler = u_scaler,
-        .preallocated_grad_key = chunk.grad_key,
-        .preallocated_grad_value = chunk.grad_value};
-    sdpa_kv::tensor_return_value_t sdpa_return_value{chunk.grad_key, chunk.grad_value};
+        .intermediates = tensor_args.intermediates,
+        .u_scaler = tensor_args.u_scaler,
+        .preallocated_grad_key = tensor_args.grad_key,
+        .preallocated_grad_value = tensor_args.grad_value};
+    sdpa_kv::tensor_return_value_t sdpa_return_value{tensor_args.grad_key, tensor_args.grad_value};
     return fn(sdpa_attrs, sdpa_tensor_args, sdpa_return_value);
 }
 
@@ -62,8 +58,7 @@ tt::tt_metal::ProgramDescriptor RingSDPABwKVProgramFactory::create_descriptor(
         return {};
     }
     return with_sdpa_bw_kv_args(
-        tensor_args.chunk,
-        tensor_args.u_scaler,
+        tensor_args,
         operation_attributes.load_balancing,
         work,
         [](const auto& attrs, const auto& args, auto& return_value) {
@@ -81,8 +76,7 @@ void RingSDPABwKVProgramFactory::override_runtime_arguments(
     const auto work = work_for_device_at_step(operation_attributes, *mesh_coordinate);
     TT_FATAL(work.execute, "Ring SDPA backward has a program on a device that sits this step out");
     with_sdpa_bw_kv_args(
-        tensor_args.chunk,
-        tensor_args.u_scaler,
+        tensor_args,
         operation_attributes.load_balancing,
         work,
         [&](const auto& attrs, const auto& args, auto& return_value) {

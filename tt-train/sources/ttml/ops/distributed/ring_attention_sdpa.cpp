@@ -130,21 +130,68 @@ RingKV forward_ring_steps(
     return kv;
 }
 
-// Walks ring steps ring_size-1..1 in reverse, invoking on_step(step, k, v, accum) and shifting dK/dV (and K/V when not
-// saved from forward). Summing the bf16 kernel outputs in FP32 avoids rounding the full running magnitude every step.
-RingGrads backward_ring_steps(const RingSaved& saved, const auto& on_step) {
+void ring_backward(const RingSaved& saved) {
     using ttnn_fixed::distributed::RingShiftDirection;
+    static_assert(
+        kRingBwDirection == ttml::metal::ops::ring_sdpa_bw::RingDirection::Backward,
+        "Zig-zag backward relies on Backward ring direction so chunk 0 runs before chunk 1");
+    const auto& tensors = saved.tensors;
+    const auto& query = tensors.query->get_value();
+    const auto& key = tensors.key->get_value();
+    const auto& value = tensors.value->get_value();
+    const auto global_intermediates = pad_lse_to_intermediates_layout(saved.lse);
+    const bool zigzag = saved.cp_sharding == core::distributed::CpSharding::ZigZag;
+    const auto load_balancing = zigzag ? RingLoadBalancing::ZigZag : RingLoadBalancing::None;
+
     RingGrads accum{
-        .query = ttnn::zeros_like(saved.tensors.query->get_value(), kFp32),
-        .key = ttnn::zeros_like(saved.tensors.key->get_value(), kFp32),
-        .value = ttnn::zeros_like(saved.tensors.value->get_value(), kFp32)};
+        .query = ttnn::zeros_like(query, kFp32),
+        .key = ttnn::zeros_like(key, kFp32),
+        .value = ttnn::zeros_like(value, kFp32)};
+    const RingGrads grads{
+        .query = ttnn::zeros_like(query), .key = ttnn::zeros_like(key), .value = ttnn::zeros_like(value)};
+    const auto zero_query = ttnn::zeros_like(query);
+    const auto zero_key = zigzag ? ttnn::Tensor{} : ttnn::zeros_like(key);
+    const auto zero_value = zigzag ? ttnn::Tensor{} : ttnn::zeros_like(value);
+
+    const auto backward_step = [&](uint32_t step, const ttnn::Tensor& k, const ttnn::Tensor& v) {
+        ttml::metal::ring_sdpa_bw(
+            {.grad_output = tensors.out->get_grad(),
+             .attn_output = tensors.out->get_value(),
+             .query = query,
+             .key = k,
+             .value = v,
+             .intermediates = global_intermediates,
+             .grad_query = grads.query,
+             .grad_key = grads.key,
+             .grad_value = grads.value},
+            saved.ring.ring_size,
+            saved.ring.cp_axis,
+            step,
+            saved.mask_type,
+            kRingBwDirection,
+            step == 0U ? RingLoadBalancing::None : load_balancing);
+        // binary_ng promotes bf16 step grads in Dest when adding to FP32 accumulators.
+        accum.query = ttnn::add(accum.query, grads.query);
+        accum.key = ttnn::add(accum.key, grads.key);
+        accum.value = ttnn::add(accum.value, grads.value);
+    };
+
     const uint32_t cp_axis = saved.ring.cp_axis;
     ttnn::Tensor k_current = saved.kv.k_current;
     ttnn::Tensor v_current = saved.kv.v_current;
     for (uint32_t step = saved.ring.ring_size - 1U; step >= 1U; --step) {
         const ttnn::Tensor& k = saved.kv.k_steps.empty() ? k_current : saved.kv.k_steps[step];
         const ttnn::Tensor& v = saved.kv.v_steps.empty() ? v_current : saved.kv.v_steps[step];
-        on_step(step, k, v, accum);
+        if (step < saved.ring.ring_size - 1U) {
+            // Zig-zag runs c0 before c1: the untouched half of dK/dV stays zero until c1 writes all rows.
+            // Contiguous can skip entire devices, so all three gradients must be cleared between steps.
+            ttnn::copy(zero_query, grads.query);
+            if (!zigzag) {
+                ttnn::copy(zero_key, grads.key);
+                ttnn::copy(zero_value, grads.value);
+            }
+        }
+        backward_step(step, k, v);
 
         if (saved.kv.k_steps.empty() && step > 1U) {
             k_current = ttnn_fixed::distributed::ring_shift(k_current, cp_axis, RingShiftDirection::Forward);
@@ -153,133 +200,12 @@ RingGrads backward_ring_steps(const RingSaved& saved, const auto& on_step) {
         accum.key = ttnn_fixed::distributed::ring_shift(accum.key, cp_axis, RingShiftDirection::Forward);
         accum.value = ttnn_fixed::distributed::ring_shift(accum.value, cp_axis, RingShiftDirection::Forward);
     }
-    return accum;
-}
 
-// Step 0 runs over the full local sequence, so it writes every grad row on every device.
-RingGrads ring_backward_step0(
-    const RingTensors& tensors,
-    const ttnn::Tensor& global_intermediates,
-    const RingSpec& ring,
-    AttentionMaskType mask_type) {
-    const ttnn::Tensor& query = tensors.query->get_value();
-    const ttnn::Tensor& key = tensors.key->get_value();
-    const ttnn::Tensor& value = tensors.value->get_value();
-    RingGrads grads{.query = ttnn::empty_like(query), .key = ttnn::empty_like(key), .value = ttnn::empty_like(value)};
-    ttml::metal::ring_sdpa_bw(
-        {.grad_output = tensors.out->get_grad(),
-         .attn_output = tensors.out->get_value(),
-         .query = query,
-         .key = key,
-         .value = value,
-         .intermediates = global_intermediates,
-         .grad_query = grads.query,
-         .grad_key = grads.key,
-         .grad_value = grads.value},
-        ring.ring_size,
-        ring.cp_axis,
-        /*step=*/0U,
-        mask_type,
-        kRingBwDirection);
-    return grads;
-}
-
-// Adds step 0's grads to the FP32 sum of the other steps' and rounds once to each input's dtype.
-void apply_ring_grads(const RingTensors& tensors, const RingGrads& accum, const RingGrads& step0) {
-    tensors.query->add_grad(
-        ttnn::typecast(ttnn::add(accum.query, ttnn::typecast(step0.query, kFp32)), tensors.query->get_value().dtype()));
-    tensors.key->add_grad(
-        ttnn::typecast(ttnn::add(accum.key, ttnn::typecast(step0.key, kFp32)), tensors.key->get_value().dtype()));
-    tensors.value->add_grad(
-        ttnn::typecast(ttnn::add(accum.value, ttnn::typecast(step0.value, kFp32)), tensors.value->get_value().dtype()));
-}
-
-RingGrads contiguous_backward_ring_steps(const RingSaved& saved, const ttnn::Tensor& global_intermediates) {
-    const ttnn::Tensor& query = saved.tensors.query->get_value();
-    const ttnn::Tensor& key = saved.tensors.key->get_value();
-    const ttnn::Tensor& value = saved.tensors.value->get_value();
-    const RingGrads zero{
-        .query = ttnn::zeros_like(query), .key = ttnn::zeros_like(key), .value = ttnn::zeros_like(value)};
-    const RingGrads step_grads{
-        .query = ttnn::empty_like(query), .key = ttnn::empty_like(key), .value = ttnn::empty_like(value)};
-
-    return backward_ring_steps(
-        saved, [&](uint32_t step, const ttnn::Tensor& k, const ttnn::Tensor& v, RingGrads& accum) {
-            // Devices the causal schedule skips at this step do not run the kernels, so their step grads must be zero.
-            ttnn::copy(zero.query, step_grads.query);
-            ttnn::copy(zero.key, step_grads.key);
-            ttnn::copy(zero.value, step_grads.value);
-            ttml::metal::ring_sdpa_bw(
-                {.grad_output = saved.tensors.out->get_grad(),
-                 .attn_output = saved.tensors.out->get_value(),
-                 .query = query,
-                 .key = k,
-                 .value = v,
-                 .intermediates = global_intermediates,
-                 .grad_query = step_grads.query,
-                 .grad_key = step_grads.key,
-                 .grad_value = step_grads.value},
-                saved.ring.ring_size,
-                saved.ring.cp_axis,
-                step,
-                saved.mask_type,
-                kRingBwDirection);
-            accum.query = ttnn::add(accum.query, ttnn::typecast(step_grads.query, kFp32));
-            accum.key = ttnn::add(accum.key, ttnn::typecast(step_grads.key, kFp32));
-            accum.value = ttnn::add(accum.value, ttnn::typecast(step_grads.value, kFp32));
-        });
-}
-
-RingGrads zigzag_backward_ring_steps(const RingSaved& saved, const ttnn::Tensor& global_intermediates) {
-    static_assert(
-        kRingBwDirection == ttml::metal::ops::ring_sdpa_bw::RingDirection::Backward,
-        "Zig-zag backward relies on Backward ring direction so chunk 0 runs before chunk 1");
-    const ttnn::Tensor& query = saved.tensors.query->get_value();
-    const ttnn::Tensor& key = saved.tensors.key->get_value();
-    const ttnn::Tensor& value = saved.tensors.value->get_value();
-    const ttnn::Tensor zero_query = ttnn::zeros_like(query);
-    // Steps run N-1..1, so every device runs chunk 0 (writes dQ[0:S), dK/dV[0:half)) before switching to chunk 1
-    // (writes dQ[half:S), dK/dV[0:S)). Initializing dK/dV to zero once keeps [half:S) zero during chunk 0 and never
-    // needs a per-step reset; dQ needs a reset before later steps so stale chunk-0 [0:half) values do not leak into
-    // chunk 1.
-    const RingGrads step_grads{
-        .query = ttnn::zeros_like(query), .key = ttnn::zeros_like(key), .value = ttnn::zeros_like(value)};
-
-    return backward_ring_steps(
-        saved, [&](uint32_t step, const ttnn::Tensor& k, const ttnn::Tensor& v, RingGrads& accum) {
-            if (step < saved.ring.ring_size - 1U) {
-                ttnn::copy(zero_query, step_grads.query);
-            }
-            ttml::metal::ring_sdpa_bw(
-                {.grad_output = saved.tensors.out->get_grad(),
-                 .attn_output = saved.tensors.out->get_value(),
-                 .query = query,
-                 .key = k,
-                 .value = v,
-                 .intermediates = global_intermediates,
-                 .grad_query = step_grads.query,
-                 .grad_key = step_grads.key,
-                 .grad_value = step_grads.value},
-                saved.ring.ring_size,
-                saved.ring.cp_axis,
-                step,
-                AttentionMaskType::Causal,
-                kRingBwDirection,
-                RingLoadBalancing::ZigZag);
-            // binary_ng promotes bf16 step grads to FP32 in Dest when adding into the FP32 accumulators.
-            accum.query = ttnn::add(accum.query, step_grads.query);
-            accum.key = ttnn::add(accum.key, step_grads.key);
-            accum.value = ttnn::add(accum.value, step_grads.value);
-        });
-}
-
-void ring_backward(const RingSaved& saved) {
-    const ttnn::Tensor global_intermediates = pad_lse_to_intermediates_layout(saved.lse);
-    const RingGrads accum = saved.cp_sharding == core::distributed::CpSharding::ZigZag
-                                ? zigzag_backward_ring_steps(saved, global_intermediates)
-                                : contiguous_backward_ring_steps(saved, global_intermediates);
-    const RingGrads step0 = ring_backward_step0(saved.tensors, global_intermediates, saved.ring, saved.mask_type);
-    apply_ring_grads(saved.tensors, accum, step0);
+    // Step 0 overwrites every row on every device. Round only after adding its contribution.
+    backward_step(0U, key, value);
+    tensors.query->add_grad(ttnn::typecast(accum.query, query.dtype()));
+    tensors.key->add_grad(ttnn::typecast(accum.key, key.dtype()));
+    tensors.value->add_grad(ttnn::typecast(accum.value, value.dtype()));
 }
 
 autograd::TensorPtr finish_ring_attention(

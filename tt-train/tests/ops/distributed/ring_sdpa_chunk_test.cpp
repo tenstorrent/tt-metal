@@ -46,6 +46,7 @@ constexpr size_t kB = 1, kH = 4, kG = 2, kC = 128, kD = 64;
 constexpr float kQScale = 3.0F;
 constexpr double kForwardRelTol = 2e-2;
 constexpr double kBackwardRelTol = 5e-2;
+// A relative norm can hide an additive LSE offset that scales every probability recomputed in backward.
 constexpr float kLseAbsTol = 2e-2F;
 
 uint32_t ring_axis_of(const tt::tt_metal::distributed::MeshShape& shape) {
@@ -143,6 +144,7 @@ float max_abs_diff(const xt::xarray<float>& a, const xt::xarray<float>& b) {
 }
 
 ::testing::AssertionResult lse_close(const xt::xarray<float>& lse, const xt::xarray<float>& reference) {
+    // xt::amax can skip NaNs, so use it only for diagnostics and let allclose decide.
     if (xt::allclose(lse, reference, /*rtol=*/0.0, /*atol=*/kLseAbsTol)) {
         return ::testing::AssertionSuccess();
     }
@@ -185,12 +187,11 @@ void for_each_direction_step_and_pass(const RingSetup& ring, Launch&& launch) {
         for (uint32_t step = 1; step < ring.ring_size; ++step) {
             std::vector<ttnn::Tensor> keep_alive;
             for (uint32_t pass = 0; pass < 2; ++pass) {
-                SCOPED_TRACE(
-                    fmt::format(
-                        "direction {} step {} pass {}",
-                        direction == RingShiftDirection::Backward ? "Backward" : "Forward",
-                        step,
-                        pass));
+                SCOPED_TRACE(fmt::format(
+                    "direction {} step {} pass {}",
+                    direction == RingShiftDirection::Backward ? "Backward" : "Forward",
+                    step,
+                    pass));
                 launch(
                     direction,
                     step,
@@ -202,7 +203,7 @@ void for_each_direction_step_and_pass(const RingSetup& ring, Launch&& launch) {
     }
 }
 
-ttml::metal::RingSDPAFwChunk upload_fw(const SubRangeData& d) {
+ttml::metal::RingSDPAFwInputs upload_fw(const SubRangeData& d) {
     auto* device = &ttml::autograd::ctx().get_device();
     return {
         .query = to_device_bf16(d.q),
@@ -213,7 +214,7 @@ ttml::metal::RingSDPAFwChunk upload_fw(const SubRangeData& d) {
             ttml::core::full(ttnn::Shape{kB, kH, kC, TILE_WIDTH}, kNegInf, device, ttnn::DataType::FLOAT32)};
 }
 
-ttml::metal::RingSDPABwChunk upload_bw(const SubRangeData& d, const xt::xarray<float>& lse) {
+ttml::metal::RingSDPABwInputs upload_bw(const SubRangeData& d, const xt::xarray<float>& lse) {
     auto* device = &ttml::autograd::ctx().get_device();
     return {
         .grad_output = to_device_bf16(d.d_o),
@@ -227,21 +228,22 @@ ttml::metal::RingSDPABwChunk upload_bw(const SubRangeData& d, const xt::xarray<f
         .grad_value = ttml::core::full(ttnn::Shape{kB, kG, kC, kD}, kSentinel, device)};
 }
 
-void keep(std::vector<ttnn::Tensor>& keep_alive, const ttml::metal::RingSDPAFwChunk& c) {
+void keep(std::vector<ttnn::Tensor>& keep_alive, const ttml::metal::RingSDPAFwInputs& c) {
     keep_alive.insert(keep_alive.end(), {c.query, c.key, c.value, c.output, c.intermediates});
 }
 
-void keep(std::vector<ttnn::Tensor>& keep_alive, const ttml::metal::RingSDPABwChunk& c) {
+void keep(std::vector<ttnn::Tensor>& keep_alive, const ttml::metal::RingSDPABwInputs& c) {
     keep_alive.insert(keep_alive.end(), {c.grad_output, c.attn_output, c.query, c.key, c.value});
     keep_alive.insert(keep_alive.end(), {c.intermediates, c.grad_query, c.grad_key, c.grad_value});
 }
 
-ttml::metal::ops::ring_sdpa_bw::q::RingSDPABwQChunk query_chunk(const ttml::metal::RingSDPABwChunk& c) {
+ttml::metal::ops::ring_sdpa_bw::q::RingSDPABwQInputs query_inputs(const ttml::metal::RingSDPABwInputs& c) {
     return {c.grad_output, c.attn_output, c.query, c.key, c.value, c.intermediates, c.grad_query};
 }
 
-ttml::metal::ops::ring_sdpa_bw::kv::RingSDPABwKVChunk kv_chunk(const ttml::metal::RingSDPABwChunk& c) {
-    return {c.grad_output, c.query, c.key, c.value, c.intermediates, c.grad_key, c.grad_value};
+ttml::metal::ops::ring_sdpa_bw::kv::RingSDPABwKVInputs kv_inputs(
+    const ttml::metal::RingSDPABwInputs& c, const ttnn::Tensor& u_scaler) {
+    return {c.grad_output, c.query, c.key, c.value, c.intermediates, c.grad_key, c.grad_value, u_scaler};
 }
 
 }  // namespace
@@ -436,6 +438,30 @@ TEST_F(SystemMeshRingSDPAChunkTest, ValidationRejectsUnsupportedZigZagCalls) {
                 RingLoadBalancing::ZigZag);
         },
         ThrowsMessage<std::runtime_error>(HasSubstr("requires a causal mask")));
+
+    // Three tiles form a valid full sequence but cannot split into two tile-aligned halves.
+    auto* device = &ttml::autograd::ctx().get_device();
+    constexpr uint32_t rows = 96;
+    const ttnn::Shape q_shape{kB, kH, rows, kD};
+    const ttnn::Shape kv_shape{kB, kG, rows, kD};
+    const ttml::metal::RingSDPAFwInputs odd_tiles{
+        .query = ttml::core::zeros(q_shape, device),
+        .key = ttml::core::zeros(kv_shape, device),
+        .value = ttml::core::zeros(kv_shape, device),
+        .output = ttml::core::zeros(q_shape, device),
+        .intermediates = ttml::core::zeros(ttnn::Shape{kB, kH, rows, TILE_WIDTH}, device, ttnn::DataType::FLOAT32)};
+    EXPECT_THAT(
+        [&] {
+            ttml::metal::ring_sdpa_fw(
+                odd_tiles,
+                ring.ring_size,
+                ring.ring_axis,
+                1U,
+                AttentionMaskType::Causal,
+                RingShiftDirection::Backward,
+                RingLoadBalancing::ZigZag);
+        },
+        ThrowsMessage<std::runtime_error>(HasSubstr("two tile-aligned halves")));
 }
 
 TEST_F(SystemMeshRingSDPAChunkTest, RejectsUnequalLengthsAndShortScaler) {
@@ -453,8 +479,7 @@ TEST_F(SystemMeshRingSDPAChunkTest, RejectsUnequalLengthsAndShortScaler) {
     EXPECT_THAT(
         [&] {
             ttnn::prim::ttml_ring_sdpa_bw_kv(
-                kv_chunk(bw),
-                short_scaler,
+                kv_inputs(bw, short_scaler),
                 ring.ring_size,
                 ring.ring_axis,
                 1U,
@@ -475,13 +500,13 @@ TEST_F(SystemMeshRingSDPAChunkTest, RejectsUnequalLengthsAndShortScaler) {
         EXPECT_THAT(
             [&] {
                 ttnn::prim::ttml_ring_sdpa_bw_q(
-                    query_chunk(bw), ring.ring_size, ring.ring_axis, step, mask, direction, mode);
+                    query_inputs(bw), ring.ring_size, ring.ring_axis, step, mask, direction, mode);
             },
             mismatch);
         EXPECT_THAT(
             [&] {
                 ttnn::prim::ttml_ring_sdpa_bw_kv(
-                    kv_chunk(bw), full_scaler, ring.ring_size, ring.ring_axis, step, mask, direction, mode);
+                    kv_inputs(bw, full_scaler), ring.ring_size, ring.ring_axis, step, mask, direction, mode);
             },
             mismatch);
     };
@@ -542,13 +567,13 @@ TEST_F(SystemMeshRingSDPAChunkTest, CallerBuffersKeepTheirTopologyOnCacheMissAnd
         ttnn::Tensor scaler;
         run_op([&] {
             scaler = ttnn::prim::ttml_ring_sdpa_bw_q(
-                         query_chunk(bw), ring.ring_size, ring.ring_axis, 1U, mask, direction, mode)
+                         query_inputs(bw), ring.ring_size, ring.ring_axis, 1U, mask, direction, mode)
                          .u_scaler;
         });
         keep_alive.push_back(scaler);
         run_op([&] {
             ttnn::prim::ttml_ring_sdpa_bw_kv(
-                kv_chunk(bw), scaler, ring.ring_size, ring.ring_axis, 1U, mask, direction, mode);
+                kv_inputs(bw, scaler), ring.ring_size, ring.ring_axis, 1U, mask, direction, mode);
         });
         EXPECT_EQ(scaler.tensor_topology(), sharded);
         EXPECT_EQ(fw.output.tensor_topology(), replicated);

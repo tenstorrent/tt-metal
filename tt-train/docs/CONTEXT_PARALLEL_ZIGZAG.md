@@ -119,6 +119,12 @@ reuse stale first-half gradients from `c0`.
 
 ## 4. Trade-offs
 
+On a Blackhole LoudBox (1×8, CP8, BF16, B=1, Hq=8, Hkv=2, D=128, no forward K/V reuse), zig-zag was
+already faster at **1K tokens per device**, the shortest length measured. Forward + backward took 12.63 ms
+vs 16.66 ms contiguous at 8K global, and 32.33 ms vs 52.40 ms at 16K global (2K per device). The exact
+crossover below 1K is unknown. These are `ring_attention_benchmark` wall times at `77284188099`, averaged
+over two rounds of one warm-up and three timed iterations, summing the forward and backward medians per round.
+
 - At longer local sequences (where attention compute dominates), zig-zag wins because every device runs the same amount
   of work per step, approaching the (2N - 1) / N compute ceiling (§2.1).
 - At short local sequences, dispatch and communication can dominate, so the compute ceiling alone does not predict
