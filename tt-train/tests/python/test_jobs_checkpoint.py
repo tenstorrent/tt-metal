@@ -14,6 +14,7 @@ import os
 import shutil
 import stat
 import weakref
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -42,8 +43,8 @@ from ttml.jobs import (
     register_model_provider,
     register_strategy,
 )
-from ttml.jobs.checkpoint import Checkpoints, _RunLosses, optimizer_identity, precision_identity
-from ttml.jobs.strategies.sft import sft_resume_identity
+from ttml.jobs.checkpoint import Checkpoints, optimizer_identity, precision_identity
+from ttml.jobs.strategies.sft import sft_resume_identity, sft_run_config
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -132,30 +133,16 @@ def test_checkpoint_format_cadence_constructor_and_path_guards(tmp_path, monkeyp
     with expect_error(ValueError, "no checkpoints would be saved"):
         read_config(no_save)
     for bad_every in (0, -1, True):
-        with expect_error(ValueError, r"every|positive"):
-            Checkpoints(
-                CheckpointSettings(output_dir=str(tmp_path), format="tt", every=bad_every, save_last=False),
-                {},
-                SimpleNamespace(),
-            )
-    with expect_error(ValueError, "save_last must be a bool"):
-        Checkpoints(
-            CheckpointSettings(output_dir=str(tmp_path), format="tt", save_last="yes"),  # type: ignore[arg-type]
-            {},
-            SimpleNamespace(),
-        )
-    with expect_error(ValueError, "resume_state must be a bool"):
-        Checkpoints(
-            CheckpointSettings(output_dir=str(tmp_path), format="tt", resume_state=1),  # type: ignore[arg-type]
-            {},
-            SimpleNamespace(),
-        )
+        with expect_error(ValueError, r"every|greater than 0|valid integer"):
+            CheckpointSettings(output_dir=str(tmp_path), format="tt", every=bad_every, save_last=False)
+    with expect_error(ValueError, r"save_last|valid boolean"):
+        CheckpointSettings(output_dir=str(tmp_path), format="tt", save_last="yes")  # type: ignore[arg-type]
+    with expect_error(ValueError, r"resume_state|valid boolean"):
+        CheckpointSettings(output_dir=str(tmp_path), format="tt", resume_state=1)  # type: ignore[arg-type]
+    with expect_error(ValueError, r"fresh|valid boolean"):
+        CheckpointSettings(output_dir=str(tmp_path), format="tt", fresh="yes")  # type: ignore[arg-type]
     with expect_error(ValueError, "no checkpoints would be saved"):
-        Checkpoints(
-            CheckpointSettings(output_dir=str(tmp_path), format="tt", every=None, save_last=False),
-            {},
-            SimpleNamespace(),
-        )
+        CheckpointSettings(output_dir=str(tmp_path), format="tt", every=None, save_last=False)
 
     periodic_only = job_config(out=tmp_path, model_save_interval=2)
     sft_block(periodic_only)["checkpoint"]["save_last"] = False
@@ -215,29 +202,27 @@ def test_checkpoint_format_cadence_constructor_and_path_guards(tmp_path, monkeyp
     )
     assert tt_lora._state_io().trainable_only is True
 
+    # model_source inside checkpoint_dir is refused pre-device so saving/rotation can never overwrite or delete it.
+    src_inside = tmp_path / "run_owned" / "ckpt-step-2"
+    src_inside.mkdir(parents=True)
+    with expect_error(ValueError, "is inside training_config.checkpoint_dir"):
+        Checkpoints(
+            CheckpointSettings(output_dir=str(tmp_path / "run_owned"), format="peft"),
+            {},
+            SimpleNamespace(exports_hf=True, base_model=str(src_inside), directory=str(src_inside)),
+            lora=SimpleNamespace(use_rslora=False, lora_dropout=0.0),
+        )
 
-def test_run_losses_freshness_nan_sanitization_and_umask_permissions(tmp_path, monkeypatch):
-    losses = _RunLosses()
-    losses.on_step_end(None, 1, 2.5, 1e-3)
-    assert losses.train_loss == 2.5 and losses.train_step == 1
-    losses.on_step_end(None, 2, loss=1.75)
-    assert losses.train_loss == 1.75 and losses.train_step == 2
-    losses.on_step_end(None, 3, {"train_loss": 0.9})
-    assert losses.train_loss == 0.9 and losses.train_step == 3
-    losses.on_step_end(None, 4, metrics={"loss": 0.5})
-    assert losses.train_loss == 0.5 and losses.train_step == 4
-    losses.on_eval_end(None, 4, 1.25)
-    assert losses.eval_loss == 1.25 and losses.eval_step == 4
 
+def test_trainer_metrics_freshness_nan_sanitization_and_umask_permissions(tmp_path, monkeypatch):
     fake_provider = SimpleNamespace(exports_hf=False, base_model=None)
     ckpts = Checkpoints(CheckpointSettings(output_dir=str(tmp_path), format="tt"), {}, fake_provider)
-    ckpts.losses = losses
     monkeypatch.setattr(ckpts, "_state_io", lambda: SimpleNamespace(save=lambda tr, p: None))
 
-    # Step 4 matches both train_step and eval_step; trainer_state.json respects umask (not hardcoded 0o600).
+    # Step 4 matches val_step; trainer_state.json respects umask (not hardcoded 0o600).
     old_umask = os.umask(0o022)
     try:
-        ckpts.save(SimpleNamespace(step=4, epoch=0))
+        ckpts.save(SimpleNamespace(step=4, epoch=0, metrics={"train_loss": 0.5, "val_loss": 1.25, "val_step": 4}))
     finally:
         os.umask(old_umask)
     marker4 = tmp_path / "ckpt-step-4" / "trainer_state.json"
@@ -245,13 +230,13 @@ def test_run_losses_freshness_nan_sanitization_and_umask_permissions(tmp_path, m
     state4 = json.loads(marker4.read_text())
     assert state4["train_loss"] == 0.5 and state4["val_loss"] == 1.25
 
-    # Stale train_step/eval_step and NaN losses serialize as null.
-    ckpts.save(SimpleNamespace(step=5, epoch=1))
+    # Stale val_step and non-finite losses serialize as null.
+    ckpts.save(SimpleNamespace(step=5, epoch=1, metrics={"train_loss": 0.4, "val_loss": 1.25, "val_step": 4}))
     state5 = json.loads((tmp_path / "ckpt-step-5" / "trainer_state.json").read_text())
-    assert state5["train_loss"] is None and state5["val_loss"] is None
-    losses.on_step_end(None, 6, float("nan"))
-    losses.on_eval_end(None, 6, float("inf"))
-    ckpts.save(SimpleNamespace(step=6, epoch=1))
+    assert state5["train_loss"] == 0.4 and state5["val_loss"] is None
+    ckpts.save(
+        SimpleNamespace(step=6, epoch=1, metrics={"train_loss": float("nan"), "val_loss": float("inf"), "val_step": 6})
+    )
     state6 = json.loads((tmp_path / "ckpt-step-6" / "trainer_state.json").read_text())
     assert state6["train_loss"] is None and state6["val_loss"] is None
 
@@ -289,25 +274,44 @@ def test_symlink_hardening_pre_overwrite_invalidation_stale_state_and_rotation(t
     with expect_error(ValueError, "exists and is a directory"):
         ckpts.save(SimpleNamespace(step=2, epoch=0))
 
+    # Failing save inside export_peft invalidates the overwritten step, never commits trainer_state.json, and leaves
+    # an older complete checkpoint alongside it untouched (rotation never runs before the write succeeds).
+    older = out / "ckpt-step-1"
+    older.mkdir()
+    (older / "state").mkdir()
+    (older / "state" / "index.json").write_text("{}")
+    (older / "trainer_state.json").write_text('{"step": 1}')
+
     existing = out / "ckpt-step-3"
     existing.mkdir()
     (existing / "state").mkdir()
     (existing / "state" / "index.json").write_text("{}")
+    (existing / "state.partial-killed").mkdir()
     (existing / "trainer_state.json").write_text('{"step": 3}')
     assert ckpts.latest_state() == str(existing)
-    monkeypatch.setattr(
-        ckpts,
-        "_state_io",
-        lambda: SimpleNamespace(save=lambda tr, p: (_ for _ in ()).throw(OSError("disk full"))),
-    )
-    with expect_error(OSError, "disk full"):
-        ckpts.save(SimpleNamespace(step=3, epoch=0))
-    assert not (existing / "trainer_state.json").exists()
-    assert ckpts.latest_state() is None
 
-    # keep_last=1 rotation reserves one slot for the just-saved step even when higher-step checkpoints exist, deletes
-    # all other complete checkpoints, leaves incomplete/symlink/non-ASCII dirs untouched, and cleans stale state/ when
-    # resume_state=False.
+    peft_fail = Checkpoints(
+        CheckpointSettings(output_dir=str(out), format="peft", resume_state=True, keep_last=1),
+        {"k": 1},
+        fake_provider,
+        lora=SimpleNamespace(use_rslora=False, lora_dropout=0.0),
+    )
+    peft_fail.built = BuiltModel(model=object(), base=object(), hf_spec=object(), hf_source_dir=None)
+    monkeypatch.setattr(peft_fail, "_state_io", lambda: SimpleNamespace(save=lambda tr, p: p.mkdir(parents=True)))
+    monkeypatch.setattr(
+        "ttml.formats.peft.export_peft",
+        lambda *a, **kw: (_ for _ in ()).throw(OSError("disk full during export_peft")),
+    )
+    with expect_error(OSError, "disk full during export_peft"):
+        peft_fail.save(SimpleNamespace(step=3, epoch=0))
+    assert not (existing / "trainer_state.json").exists(), "failed overwrite must not commit trainer_state.json"
+    assert not (existing / "state.partial-killed").exists(), "whole-dir cleanup removes killed state.partial-* dirs"
+    assert (older / "trainer_state.json").is_file(), "older complete checkpoint must survive failed save"
+    assert peft_fail.latest_state() == str(older)
+
+    # keep_last=1 rotation unlinks old trainer_state.json BEFORE shutil.rmtree runs, reserves one slot for the
+    # just-saved step even when higher-step checkpoints exist, deletes all other complete checkpoints, leaves
+    # incomplete/symlink/non-ASCII dirs untouched, and cleans stale state/ when resume_state=False.
     rot_out = tmp_path / "rot"
     rot_out.mkdir()
     for step in (1, 20):
@@ -320,6 +324,15 @@ def test_symlink_hardening_pre_overwrite_invalidation_stale_state_and_rotation(t
     stale_state.mkdir(parents=True)
     (stale_state / "stale.txt").write_text("old")
 
+    marker_gone_at_rmtree: list[tuple[str, bool]] = []
+    real_rmtree = shutil.rmtree
+
+    def _spy_rmtree(path, *a, **kw):
+        p = Path(path)
+        marker_gone_at_rmtree.append((p.name, not (p / "trainer_state.json").exists()))
+        return real_rmtree(path, *a, **kw)
+
+    monkeypatch.setattr("ttml.jobs.checkpoint.shutil.rmtree", _spy_rmtree)
     peft_ckpts = Checkpoints(
         CheckpointSettings(output_dir=str(rot_out), format="peft", resume_state=False, keep_last=1),
         {"k": 1},
@@ -331,11 +344,19 @@ def test_symlink_hardening_pre_overwrite_invalidation_stale_state_and_rotation(t
     peft_ckpts.built = BuiltModel(model=object(), base=object(), hf_spec=object(), hf_source_dir=None)
     monkeypatch.setattr("ttml.formats.peft.export_peft", lambda *a, **kw: None)
     peft_ckpts.save(SimpleNamespace(step=2, epoch=0))
+    assert ("ckpt-step-1", True) in marker_gone_at_rmtree and ("ckpt-step-20", True) in marker_gone_at_rmtree
     assert not (rot_out / "ckpt-step-1").exists(), "oldest complete checkpoint rotated"
     assert not (rot_out / "ckpt-step-20").exists(), "keep_last=1 trims higher-step checkpoint when saving older step"
     assert (rot_out / "ckpt-step-2").is_dir() and not stale_state.exists(), "just-saved kept and stale state/ removed"
     assert (rot_out / "ckpt-step-5").is_dir() and (rot_out / "ckpt-step-²").is_dir()
     assert (rot_out / "ckpt-step-99").is_symlink()
+
+    # Defense-in-depth: save() also refuses built.hf_source_dir inside output_dir before touching files.
+    src_in_rot = rot_out / "ckpt-step-2"
+    peft_ckpts.built = BuiltModel(model=object(), base=object(), hf_spec=object(), hf_source_dir=str(src_in_rot))
+    with expect_error(ValueError, "is inside training_config.checkpoint_dir"):
+        peft_ckpts.save(SimpleNamespace(step=2, epoch=0))
+    assert (src_in_rot / "trainer_state.json").is_file()
 
     # keep_last=2 keeps the just-saved older step plus the single newest other complete checkpoint.
     rot2 = tmp_path / "rot2"
@@ -454,6 +475,25 @@ def test_optimizer_identity_hyperparam_reapplication_and_find_resume(
     assert optimizer_identity({"type": "SGDComposite", "lr": 0.01, "momentum": 0.0}) == optimizer_identity(
         {"type": "SGDComposite", "lr": 0.01, "momentum": 0.9}
     )
+    # Custom registered-optimizer options and per-group SGD has_momentum are preserved in identity; mutable keys stripped.
+    assert optimizer_identity({"type": "CustomOpt", "lr": 1e-3, "custom_flag": True}) == {
+        "type": "CustomOpt",
+        "custom_flag": True,
+    }
+    assert optimizer_identity(
+        {
+            "type": "SGD",
+            "momentum": 0.9,
+            "param_groups": [{"modules": ["bias"], "momentum": 0.0}, {"modules": ["weight"], "lr": 1e-4}],
+        }
+    ) == {
+        "type": "SGD",
+        "has_momentum": True,
+        "param_groups": [
+            {"modules": ["bias"], "has_momentum": False},
+            {"modules": ["weight"], "has_momentum": True},
+        ],
+    }
 
     # MuonWithAdamW normalizes explicit DEFAULT_ADAMW_MODULES and nested muon defaults.
     assert optimizer_identity({"type": "MuonWithAdamW"}) == optimizer_identity(
@@ -526,24 +566,60 @@ def test_optimizer_identity_hyperparam_reapplication_and_find_resume(
     assert ckpts.load(SimpleNamespace(optimizer=same_opt), str(tmp_path / "ckpt-step-10")) == 10
     assert same_opt.set_calls == 1
 
-    # Real on-disk DCP index/header find_resume: mismatch detection, step>=total_steps warning, missing/invalid header.
+    # Real on-disk DCP index/header find_resume: picks newest step (10 over 9), logs config diffs on load,
+    # enforces run-owned checkpoint_dir unless fresh=True, and checks every sft_resume_identity field.
     tt_dir = tmp_path / "tt_resume"
-    base_cfg = read_config(job_config(out=tt_dir, fmt="tt"))
-    _write_minimal_dcp_state(tt_dir / "ckpt-step-2" / "state", {"step": 2, "job": sft_resume_identity(base_cfg)})
-    (tt_dir / "ckpt-step-2" / "trainer_state.json").write_text('{"step": 2}')
+    base_cfg = read_config(job_config(out=tt_dir, fmt="tt", max_steps=10))
+    for st in (9, 10):
+        _write_minimal_dcp_state(
+            tt_dir / f"ckpt-step-{st}" / "state",
+            {"step": st, "job": sft_resume_identity(base_cfg), "job_config": sft_run_config(base_cfg)},
+        )
+        (tt_dir / f"ckpt-step-{st}" / "trainer_state.json").write_text(json.dumps({"step": st}))
 
-    matching = Checkpoints(base_cfg.checkpoint, sft_resume_identity(base_cfg), fake_provider)
+    matching = Checkpoints(
+        base_cfg.checkpoint, sft_resume_identity(base_cfg), fake_provider, run_config=sft_run_config(base_cfg)
+    )
     with caplog.at_level(logging.WARNING, logger="ttml.jobs.checkpoint"):
-        assert matching.find_resume(total_steps=2) == str(tt_dir / "ckpt-step-2")
+        assert matching.find_resume(total_steps=10) == str(tt_dir / "ckpt-step-10")
     assert "has nothing left to train" in caplog.text
 
-    # resume_state=False ignores existing state/ directories completely (even with mismatched identity).
-    no_resume_ckpts = Checkpoints(
-        CheckpointSettings(output_dir=str(tt_dir), format="hf", resume_state=False),
-        {"different": True},
-        SimpleNamespace(exports_hf=True, base_model="org/dummy"),
+    # load() logs non-identity settings that changed since the saved checkpoint (e.g. max_steps, lr).
+    extended_cfg = read_config(job_config(out=tt_dir, fmt="tt", max_steps=20, optimizer={"type": "AdamW", "lr": 5e-4}))
+    ext_ckpts = Checkpoints(
+        extended_cfg.checkpoint,
+        sft_resume_identity(extended_cfg),
+        fake_provider,
+        run_config=sft_run_config(extended_cfg),
     )
-    assert no_resume_ckpts.find_resume(total_steps=10) is None
+    monkeypatch.setattr(ext_ckpts, "_state_io", lambda: _FakeStateIO())
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="ttml.jobs.checkpoint"):
+        ext_ckpts.load(SimpleNamespace(optimizer=same_opt), str(tt_dir / "ckpt-step-10"))
+    assert "with changed settings:" in caplog.text and "max_steps: saved 10 != expected 20" in caplog.text
+
+    # Run-owned checkpoint_dir: a non-resumable run (resume_state=False) or a resumable run facing only non-resumable
+    # complete checkpoints refuses the directory unless checkpoint.fresh=True (which returns None and clears on demand).
+    with expect_error(ValueError, "already holds complete checkpoints"):
+        Checkpoints(
+            CheckpointSettings(output_dir=str(tt_dir), format="hf", resume_state=False),
+            {"different": True},
+            SimpleNamespace(exports_hf=True, base_model="org/dummy"),
+        ).find_resume(total_steps=10)
+
+    peft_only_dir = tmp_path / "peft_only"
+    (peft_only_dir / "ckpt-step-300").mkdir(parents=True)
+    (peft_only_dir / "ckpt-step-300" / "trainer_state.json").write_text('{"step": 300}')
+    with expect_error(ValueError, "with no resumable state"):
+        Checkpoints(CheckpointSettings(output_dir=str(peft_only_dir), format="tt"), {}, fake_provider).find_resume(10)
+
+    fresh_ckpts = Checkpoints(
+        CheckpointSettings(output_dir=str(peft_only_dir), format="tt", fresh=True), {}, fake_provider
+    )
+    assert fresh_ckpts.find_resume(10) is None
+    assert (peft_only_dir / "ckpt-step-300").is_dir(), "find_resume() itself must not delete before checks pass"
+    fresh_ckpts.clear_for_fresh()
+    assert not (peft_only_dir / "ckpt-step-300").exists()
 
     # SFTStrategy.prepare() fails fast on mismatched resume state BEFORE building/loading the dataset provider.
     from ttml.jobs.strategies import get_strategy
@@ -556,7 +632,7 @@ def test_optimizer_identity_hyperparam_reapplication_and_find_resume(
         model=dc_replace(mismatch_cfg.model, provider="stub_res_model"),
         data=dc_replace(mismatch_cfg.data, provider="should_not_build"),
     )
-    from ttml.jobs import EmptyOptions, register_dataset_provider
+    from ttml.jobs import EmptyOptions, InMemoryProvider, register_dataset_provider
 
     built_dataset: list[bool] = []
     register_model_provider(
@@ -579,18 +655,71 @@ def test_optimizer_identity_hyperparam_reapplication_and_find_resume(
 
     _should_not_build.Options = EmptyOptions  # type: ignore[attr-defined]
     register_dataset_provider("should_not_build", _should_not_build)
-    with expect_error(ValueError, r"seed: 0 when it was saved, 99 now"):
+    with expect_error(ValueError, r"seed: saved 0 != expected 99"):
         get_strategy("sft").prepare(mismatch_cfg)
     assert not built_dataset, "find_resume() should fail before building/loading the dataset"
 
-    for overrides, pattern in [
-        ({"gradient_accumulation_steps": 2}, r"gradient_accumulation_steps: 1 when it was saved, 2 now"),
-        ({"optimizer": {"type": "AdamW", "lr": 1e-3, "amsgrad": True}}, r"amsgrad: missing when it was saved"),
-        ({"precision": {"master_dtype": "float32"}}, r"precision: None when it was saved"),
+    # Per-field sft_resume_identity coverage: changing any single identity field refuses resume naming the field.
+    def _mutated_cfg(mutator):
+        raw = job_config(out=tt_dir, fmt="tt", max_steps=10)
+        mutator(raw)
+        return read_config(raw)
+
+    for mutator, pattern in [
+        (lambda c: c["training_config"].update(model_source="/other/base"), r"model_source:.*'/other/base'"),
+        (lambda c: c["training_config"].update(seed=99), r"seed: saved 0 != expected 99"),
+        (lambda c: c["training_config"].update(batch_size=4), r"batch_size: saved 2 != expected 4"),
+        (
+            lambda c: c["training_config"].update(gradient_accumulation_steps=2),
+            r"gradient_accumulation_steps: saved 1 != expected 2",
+        ),
+        (
+            lambda c: c["training_config"].update(optimizer={"type": "AdamW", "lr": 1e-3, "amsgrad": True}),
+            r"amsgrad: missing \(expected True\)",
+        ),
+        (
+            lambda c: c["training_config"].update(precision={"master_dtype": "float32"}),
+            r"precision: saved None != expected",
+        ),
+        (
+            lambda c: sft_block(c).setdefault("model", {}).update(provider="other_prov"),
+            r"model\.provider:.*'other_prov'",
+        ),
+        (lambda c: sft_block(c).setdefault("model", {}).update(revision="rev-2"), r"model\.revision:.*'rev-2'"),
+        (
+            lambda c: sft_block(c).setdefault("model", {}).update(options={"k": 1}),
+            r"model\.options\.k: missing \(expected 1\)",
+        ),
+        (lambda c: sft_block(c)["lora"].update(r=8), r"lora\.r: saved 4 != expected 8"),
+        (lambda c: sft_block(c)["data"].update(provider="other_data"), r"data\.provider:.*'other_data'"),
+        (lambda c: sft_block(c)["data"].update(options={"limit": 5}), r"data\.options\.limit: missing \(expected 5\)"),
+        (lambda c: sft_block(c)["data"].update(shuffle=False), r"data\.shuffle: saved True != expected False"),
+        (lambda c: c["transformer_config"].update(model_type="qwen3"), r"model_type: saved None != expected 'qwen3'"),
+        (
+            lambda c: c["transformer_config"].update(max_sequence_length=64),
+            r"max_sequence_length: saved 32 != expected 64",
+        ),
     ]:
-        diff_cfg = read_config(job_config(out=tt_dir, fmt="tt", **overrides))
+        diff_cfg = _mutated_cfg(mutator)
         with expect_error(ValueError, pattern):
             Checkpoints(diff_cfg.checkpoint, sft_resume_identity(diff_cfg), fake_provider).find_resume(10)
+
+    # In-memory dataset= examples are hashed into resume_identity so swapping examples refuses resume.
+    inmem_dir = tmp_path / "inmem_resume"
+    ds_a = InMemoryProvider([{"input_ids": [1, 2, 3, 4], "labels": [2, 3, 4, 1]}] * 2)
+    ds_b = InMemoryProvider([{"input_ids": [5, 6, 7, 8], "labels": [6, 7, 8, 5]}] * 2)
+    inmem_cfg = dc_replace(
+        read_config(job_config(out=inmem_dir, fmt="tt", max_steps=4, lora=False)),
+        model=dc_replace(
+            read_config(job_config(out=inmem_dir, fmt="tt", max_steps=4, lora=False)).model, provider="stub_res_model"
+        ),
+    )
+    prep_a = get_strategy("sft").prepare(inmem_cfg, dataset=ds_a)
+    _write_minimal_dcp_state(inmem_dir / "ckpt-step-2" / "state", {"step": 2, "job": prep_a.checkpoints.identity})
+    (inmem_dir / "ckpt-step-2" / "trainer_state.json").write_text('{"step": 2}')
+    assert get_strategy("sft").prepare(inmem_cfg, dataset=ds_a).resume_path == str(inmem_dir / "ckpt-step-2")
+    with expect_error(ValueError, "examples_sha256"):
+        get_strategy("sft").prepare(inmem_cfg, dataset=ds_b)
 
     bad_hdr_dir = tmp_path / "bad_hdr"
     _write_minimal_dcp_state(bad_hdr_dir / "ckpt-step-1" / "state", {"step": 1})
@@ -601,7 +730,7 @@ def test_optimizer_identity_hyperparam_reapplication_and_find_resume(
     bad_step_dir = tmp_path / "bad_step"
     _write_minimal_dcp_state(bad_step_dir / "ckpt-step-1" / "state", {"step": True, "job": {}})
     (bad_step_dir / "ckpt-step-1" / "trainer_state.json").write_text('{"step": 1}')
-    with expect_error(ValueError, "invalid 'step'"):
+    with expect_error(ValueError, r"must be an int|invalid 'step'"):
         Checkpoints(CheckpointSettings(output_dir=str(bad_step_dir), format="tt"), {}, fake_provider).find_resume(10)
 
 
@@ -714,7 +843,8 @@ def test_a_run_resumes_from_its_last_state(hf_dir, tmp_path, fmt, lora, sched):
     mid: dict[str, bytes] = {}
 
     def make_cfg(out, steps):
-        extra = {"scheduler_type": sched, "warmup_steps": 2, "lr_schedule_steps": 4} if sched != "identity" else {}
+        # Save mid-warmup (step 2 of warmup_steps=4, lr_factor=0.5 != 1.0) so hyperparameter re-application is exercised.
+        extra = {"scheduler_type": sched, "warmup_steps": 4, "lr_schedule_steps": 6} if sched != "identity" else {}
         c = job_config(
             hf_dir, out, lora=lora, fmt=fmt, max_steps=steps, eval_on_start=False, eval_on_end=False, **extra
         )
@@ -748,7 +878,7 @@ def test_a_run_resumes_only_a_state_its_config_matches_and_applies_new_lr(hf_dir
         job_config(hf_dir, base_dir, fmt="tt", max_steps=2, eval_on_start=False, eval_on_end=False),
     )
     different = job_config(hf_dir, base_dir, fmt="tt", max_steps=4, seed=99, eval_on_start=False, eval_on_end=False)
-    refused_before_device(different, ValueError, r"seed: 0 when it was saved, 99 now", expect_error)
+    refused_before_device(different, ValueError, r"seed: saved 0 != expected 99", expect_error)
 
     # Resuming at step == max_steps with a new lr warns, updates live optimizer LRs, and preserves optimizer step count.
     at_end = job_config(
@@ -771,45 +901,6 @@ def test_a_run_resumes_only_a_state_its_config_matches_and_applies_new_lr(hf_dir
     finally:
         job.cleanup()
     assert "has nothing left to train" in caplog.text
-
-    # Running an actual training step after scalar re-application advances optimizer step and diverges from original lr.
-    out_same, out_low = tmp_path / "same_lr", tmp_path / "low_lr"
-    shutil.copytree(base_dir, out_same)
-    shutil.copytree(base_dir, out_low)
-    same_weights: dict[str, bytes] = {}
-    low_weights: dict[str, bytes] = {}
-    run_job(
-        TrainingJob([KeepWeights(same_weights)], dataset=provider()),
-        job_config(
-            hf_dir,
-            out_same,
-            fmt="tt",
-            max_steps=3,
-            optimizer={"type": "AdamW", "lr": 1e-3},
-            eval_on_start=False,
-            eval_on_end=False,
-        ),
-    )
-    low_rec = Record()
-    low_job = TrainingJob([low_rec, KeepWeights(low_weights)], dataset=provider())
-    try:
-        low_job.setup(
-            job_config(
-                hf_dir,
-                out_low,
-                fmt="tt",
-                max_steps=3,
-                optimizer={"type": "AdamW", "lr": 5e-4},
-                eval_on_start=False,
-                eval_on_end=False,
-            )
-        )
-        low_job.train()
-        assert low_job.trainer.optimizer.get_steps() == 3
-    finally:
-        low_job.cleanup()
-    assert math.isfinite(low_rec.step_losses[3]) and low_rec.step_losses[3] > 0
-    assert low_weights and low_weights != same_weights
 
 
 @pytest.mark.requires_device

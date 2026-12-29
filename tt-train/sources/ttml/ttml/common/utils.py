@@ -10,6 +10,7 @@ import math
 import operator
 import os
 import random
+import secrets
 from collections.abc import Iterable, Iterator, KeysView, Mapping, Set as AbstractSet
 from contextlib import contextmanager
 from typing import Any, Literal
@@ -817,3 +818,31 @@ def run_mode(module, mode: "ttml.modules.RunMode"):
         # modules() yields parents first, so each child's restore overrides its parent's recursive one.
         for m, m_mode in prev:
             m.set_run_mode(m_mode)
+
+
+def atomic_write_text(path: str | os.PathLike[str], text: str) -> None:
+    """Atomically write *text* to *path* via a unique sibling temp file, fsyncing both file and parent directory."""
+    target = os.fspath(path)
+    parent = os.path.dirname(target) or "."
+    tmp_path = os.path.join(parent, f".{os.path.basename(target)}.{secrets.token_hex(6)}.tmp")
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, target)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    try:
+        dir_fd = os.open(parent, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError:
+        pass

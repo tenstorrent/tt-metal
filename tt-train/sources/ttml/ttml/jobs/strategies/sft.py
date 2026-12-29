@@ -22,11 +22,13 @@ orchestrates SFT through the generic strategy contract.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from dataclasses import dataclass
 from functools import partial
-from typing import TYPE_CHECKING, Any, Callable, Literal, Mapping, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional, Sequence
 
+import numpy as np
 from pydantic import Field, field_validator
 
 from ttml.common.utils import NON_SEQ_ITERABLES, UINT32_MAX
@@ -43,6 +45,7 @@ from .._block import (
 )
 from .._registry import Registry
 from ..checkpoint import (
+    CheckpointFormat,
     Checkpoints,
     CheckpointSettings,
     optimizer_identity,
@@ -137,18 +140,6 @@ class LossSettings(Block):
         return value
 
 
-class CheckpointFormat(Block):
-    """``sft_config.checkpoint``: the format (``peft``, ``hf`` or ``tt``; see ``ttml.jobs.CheckpointSettings``),
-    whether the last step saves too, whether each holds the dcp state a run resumes from, how many to keep, and the
-    base model an adapter names."""
-
-    format: Literal["peft", "hf", "tt"]
-    save_last: StrictBool = True
-    resume_state: StrictBool = False
-    keep_last: Optional[StrictInt] = Field(default=None, gt=0)
-    base_model_name_or_path: OptionalNonEmptyStr = None
-
-
 class SFTBlock(Block):
     """``training_config.sft_config``, as written."""
 
@@ -215,13 +206,9 @@ def read_sft(yaml_config: Mapping[str, Any], *, check_dataset: bool = True) -> S
                 "so no checkpoints would be saved; set model_save_interval > 0, save_last: true, or omit checkpoint"
             )
         checkpoint = CheckpointSettings(
+            **block.checkpoint.model_dump(),
             output_dir=tc.checkpoint_dir,
-            format=block.checkpoint.format,
             every=every,
-            save_last=block.checkpoint.save_last,
-            resume_state=block.checkpoint.resume_state,
-            keep_last=block.checkpoint.keep_last,
-            base_model_name_or_path=block.checkpoint.base_model_name_or_path,
         )
 
     lora_cfg: Optional[LoraConfig] = None
@@ -277,9 +264,51 @@ def _lora_identity(lora: Optional[LoraConfig]) -> Optional[dict[str, Any]]:
     }
 
 
-def sft_resume_identity(config: SFTSettings) -> dict[str, Any]:
+def _hash_examples(examples: "Examples") -> str:
+    """Deterministic SHA-256 digest of in-memory training/validation examples (for ``TrainingJob(dataset=...)``)."""
+    digest = hashlib.sha256()
+    for split_name, split in (("train", examples.train), ("val", examples.validation)):
+        digest.update(split_name.encode("ascii"))
+        if split is None:
+            digest.update(b"\x00")
+            continue
+        digest.update(len(split).to_bytes(8, "little"))
+        for ex in split:
+            ids = np.asarray(ex["input_ids"], dtype=np.int64)
+            lbs = np.asarray(ex["labels"], dtype=np.int64)
+            digest.update(ids.size.to_bytes(8, "little"))
+            digest.update(ids.tobytes())
+            digest.update(lbs.tobytes())
+    return digest.hexdigest()
+
+
+def sft_run_config(config: SFTSettings) -> dict[str, Any]:
+    """Non-identity SFT run settings recorded in the checkpoint header so resume can log what changed."""
+    run = config.run
+    return {
+        "max_steps": run.max_steps,
+        "num_epochs": run.num_epochs,
+        "max_grad_norm": run.max_grad_norm,
+        "eval_interval": run.eval_interval,
+        "eval_on_start": run.eval_on_start,
+        "eval_on_end": run.eval_on_end,
+        "scheduler_type": run.scheduler_type,
+        "warmup_steps": run.warmup_steps,
+        "warmup_ratio": run.warmup_ratio,
+        "min_lr_ratio": run.min_lr_ratio,
+        "lr_schedule_steps": run.lr_schedule_steps,
+        "validation_batch_size": config.data.validation_batch_size,
+        "optimizer": dict(config.optimizer),
+        "checkpoint_format": config.checkpoint.format if config.checkpoint is not None else None,
+    }
+
+
+def sft_resume_identity(config: SFTSettings, *, examples: Optional["Examples"] = None) -> dict[str, Any]:
     """What a run resuming an SFT DCP state must share with the run that saved it."""
     model, data = config.model, config.data
+    data_id: dict[str, Any] = {"provider": data.provider, "options": dict(data.options), "shuffle": data.shuffle}
+    if examples is not None:
+        data_id["examples_sha256"] = _hash_examples(examples)
     return {
         "training_config": {
             "model_source": model.name,
@@ -291,7 +320,7 @@ def sft_resume_identity(config: SFTSettings) -> dict[str, Any]:
             "sft_config": {
                 "model": {"provider": model.provider, "revision": model.revision, "options": dict(model.options)},
                 "lora": _lora_identity(model.lora),
-                "data": {"provider": data.provider, "options": dict(data.options), "shuffle": data.shuffle},
+                "data": data_id,
             },
         },
         "transformer_config": {"model_type": model.model_type, "max_sequence_length": model.max_sequence_length},
@@ -436,7 +465,7 @@ def build_trainer(
         optimizer=dict(config.optimizer),
         precision=config.precision,
         lr_lambda=lr_lambda(run, total_steps),
-        callbacks=([checkpoints.losses] if checkpoints else []) + list(callbacks),
+        callbacks=list(callbacks),
         compute_loss_func=loss,
         checkpoint_saver=checkpoints.save if checkpoints else None,
         checkpoint_loader=checkpoints.load if checkpoints else None,
@@ -464,20 +493,21 @@ class SFTStrategy:
         tokenizer = getattr(model, "tokenizer", None)
         vocab_size = getattr(model, "vocab_size", None)
         _pad_token_id(tokenizer, vocab_size=vocab_size)
-        checkpoints = (
-            Checkpoints(
+        run_cfg = sft_run_config(config)
+        checkpoints: Optional[Checkpoints] = None
+        resume_path: Optional[str] = None
+        if config.checkpoint is not None and dataset is None:
+            checkpoints = Checkpoints(
                 config.checkpoint,
                 self.resume_identity(config),
                 model,
                 lora=config.model.lora,
                 revision=config.model.revision,
                 provider_name=config.model.provider,
+                run_config=run_cfg,
             )
-            if config.checkpoint is not None
-            else None
-        )
-        # Validate any existing local resume state before loading/tokenizing the dataset.
-        resume_path = checkpoints.find_resume() if checkpoints is not None else None
+            # Validate any existing local resume state before loading/tokenizing the dataset.
+            resume_path = checkpoints.find_resume()
         data_provider = (
             dataset
             if dataset is not None
@@ -497,8 +527,20 @@ class SFTStrategy:
                 config.run.eval_interval,
             )
         total_steps = run_length(config.run, examples.batches_per_epoch)
-        if checkpoints is not None and resume_path is not None:
-            resume_path = checkpoints.find_resume(total_steps)
+        if config.checkpoint is not None:
+            if checkpoints is None:
+                checkpoints = Checkpoints(
+                    config.checkpoint,
+                    sft_resume_identity(config, examples=examples),
+                    model,
+                    lora=config.model.lora,
+                    revision=config.model.revision,
+                    provider_name=config.model.provider,
+                    run_config=run_cfg,
+                )
+                resume_path = checkpoints.find_resume(total_steps)
+            elif resume_path is not None:
+                resume_path = checkpoints.find_resume(total_steps)
         return PreparedRun(
             strategy=self,
             config=config,

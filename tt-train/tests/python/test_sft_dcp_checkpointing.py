@@ -235,7 +235,7 @@ def test_load_validates_step_and_header_identity_before_mutating_state(tmp_path,
         io.load(trainer, _write_ckpt("missing_none_key", {k: v for k, v in valid_user.items() if k != "lora"}))
     assert isinstance(exc.value.__cause__, ValueError) and not resharded
 
-    with expect_error(dcp.CheckpointError, r"nested: saved") as exc:
+    with expect_error(dcp.CheckpointError, r"nested\.flag: saved 1 != expected True") as exc:
         io.load(trainer, _write_ckpt("nested_bool_int", {**valid_user, "nested": {"flag": 1, "layers": 4}}))
     assert isinstance(exc.value.__cause__, ValueError) and not resharded
 

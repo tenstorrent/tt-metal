@@ -57,6 +57,36 @@ def _json_equal(a: Any, b: Any) -> bool:
     return a == b
 
 
+_MISSING = object()
+
+
+def header_differences(saved: Any, expected: Any, field: str = "") -> list[str]:
+    """Compare two JSON-normalized header values and return nested field-path mismatch descriptions."""
+    if isinstance(saved, Mapping) and isinstance(expected, Mapping):
+        found: list[str] = []
+        for key in sorted(set(saved) | set(expected), key=str):
+            sub = f"{field}.{key}" if field else str(key)
+            s_val = saved.get(key, _MISSING)
+            e_val = expected.get(key, _MISSING)
+            if s_val is _MISSING:
+                found.append(f"{sub}: missing (expected {e_val!r})")
+            elif e_val is _MISSING:
+                found.append(f"{sub}: saved {s_val!r} (missing now)")
+            else:
+                found += header_differences(s_val, e_val, sub)
+        return found
+    if isinstance(saved, (list, tuple)) and isinstance(expected, (list, tuple)):
+        if len(saved) != len(expected):
+            return [f"{field}: saved {list(saved)!r} != expected {list(expected)!r}"]
+        found = []
+        for idx, (s_item, e_item) in enumerate(zip(saved, expected)):
+            found += header_differences(s_item, e_item, f"{field}[{idx}]")
+        return found
+    if isinstance(saved, bool) != isinstance(expected, bool) or saved != expected:
+        return [f"{field}: saved {saved!r} != expected {expected!r}"]
+    return []
+
+
 def _validate_step(raw_step: Any, *, what: str) -> int:
     try:
         step = validate_int_arg(raw_step, what)
@@ -81,8 +111,8 @@ def _validate_header(expected: Mapping[str, Any], saved: Mapping[str, Any], dire
             continue
         if key not in saved:
             mismatches.append(f"{key}: missing (expected {value!r})")
-        elif not _json_equal(saved[key], value):
-            mismatches.append(f"{key}: saved {saved[key]!r} != expected {value!r}")
+        else:
+            mismatches += header_differences(saved[key], value, str(key))
     if mismatches:
         raise ValueError(f"checkpoint header in {directory!r} does not match expected header: " + "; ".join(mismatches))
 
@@ -96,6 +126,8 @@ class DcpCheckpointing:
             ``tt_metal_version`` keys) and that ``load`` verifies match the checkpoint's stored header before
             restoring state. ``step`` and ``tt_metal_version`` are always overwritten by ``save`` and excluded from
             equality matching in ``load``.
+        metadata: Optional informational JSON-encodable header fields written on ``save`` (e.g. non-identity run
+            settings for logging what changed on resume) that ``load`` does not require to match.
         trainable_only: Save and load only the parameters that require a gradient (dcp's ``trainable_only``).
         overwrite: When ``True`` (default), ``save`` atomically replaces an existing complete checkpoint (or empty
             directory) at its target path while refusing non-empty non-checkpoint directories, files, and symlinks.
@@ -103,6 +135,7 @@ class DcpCheckpointing:
     """
 
     header: dict[str, Any] = field(default_factory=dict)
+    metadata: dict[str, Any] = field(default_factory=dict)
     trainable_only: bool = False
     overwrite: bool = True
     _warned_stateless_save: bool = field(default=False, init=False, repr=False, compare=False)
@@ -112,6 +145,9 @@ class DcpCheckpointing:
         if not isinstance(self.header, Mapping):
             raise TypeError(f"header must be a mapping, got {type(self.header).__name__}")
         self.header = dcp.check_json("header", self.header)
+        if not isinstance(self.metadata, Mapping):
+            raise TypeError(f"metadata must be a mapping, got {type(self.metadata).__name__}")
+        self.metadata = dcp.check_json("metadata", self.metadata)
         if not isinstance(self.trainable_only, bool):
             raise TypeError(f"trainable_only must be a bool, got {type(self.trainable_only).__name__}")
         if not isinstance(self.overwrite, bool):
@@ -121,7 +157,7 @@ class DcpCheckpointing:
         step = _validate_step(trainer.step, what="trainer.step")
         target = resolve_str_path(directory, "directory")
         loader = _stateful(trainer.train_dataloader)
-        header = {**self.header, "step": step, "tt_metal_version": tt_metal_version()}
+        header = {**self.metadata, **self.header, "step": step, "tt_metal_version": tt_metal_version()}
         return target, loader, header
 
     def save(self, trainer: Any, directory: str | os.PathLike[str]) -> str:

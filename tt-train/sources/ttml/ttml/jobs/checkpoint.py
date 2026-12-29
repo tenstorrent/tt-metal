@@ -9,10 +9,9 @@ steps, in the format ``checkpoint.format`` names: a PEFT adapter (``peft``, a Lo
 (``hf``, a full fine-tune) or the dcp state alone (``tt``). Each also holds a ``trainer_state.json``: the step, its
 epoch, its train loss and validation loss (None when the step wasn't validated), and the base model (when applicable).
 
-A checkpoint with the dcp state (``state/``: every ``tt`` one, and a ``peft`` or ``hf`` one with ``resume_state``) is
-one a run resumes from. Its header records the strategy's ``resume_identity``: a run resumes from the newest such
-checkpoint in its ``checkpoint_dir`` only when that record matches its config, checked from the header alone before a
-device opens.
+Each run owns its ``checkpoint_dir``: starting on a directory that already holds complete checkpoints either resumes
+from the newest compatible dcp state (for ``tt``, or ``peft``/``hf`` with ``resume_state``), or refuses the directory
+unless ``checkpoint.fresh: true`` clears the prior checkpoints first.
 """
 
 from __future__ import annotations
@@ -22,15 +21,23 @@ import logging
 import math
 import os
 import re
-import secrets
 import shutil
-from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Mapping, Optional
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Mapping, Optional
+
+from pydantic import BeforeValidator, ConfigDict, Field, model_validator
 
 import ttml.distributed_checkpointing as dcp
-from ttml.common.utils import resolve_str_path, tt_metal_version, validate_non_empty_str, validate_positive_int
-from ttml.trainers import DcpCheckpointing, TrainerCallback
+from ttml.common.utils import (
+    atomic_write_text,
+    resolve_str_path,
+    tt_metal_version,
+    validate_non_empty_str,
+)
+from ttml.trainers import DcpCheckpointing
+from ttml.trainers.dcp_checkpointing import _parse_header_step, _validate_header, header_differences
+
+from ._block import Block, OptionalNonEmptyStr, StrictBool, StrictInt
 
 if TYPE_CHECKING:
     from ttml.modules import LoraConfig
@@ -42,38 +49,63 @@ logger = logging.getLogger(__name__)
 STATE_DIR = "state"
 TRAINER_STATE = "trainer_state.json"
 STEP_PREFIX = "ckpt-step-"
-IDENTITY = "job"  # the state header's record of resume_identity
+IDENTITY = "job"  # validated resume_identity in the dcp state header
+RUN_CONFIG = "job_config"  # non-identity run settings logged when they change across a resume
 
-# Strict allowlist for re-applying mutable optimizer hyperparameters on resume (never resets progress scalars like
-# "steps", "param_groups.0.steps", "loss_scale", or per-parameter state in custom Python optimizers).
-_PARAM_GROUP_OPTION_RE = re.compile(
-    r"^param_groups\.\d+\.(?:lr|initial_lr|beta1|beta2|epsilon|weight_decay|momentum|dampening)$"
+# Single allowlist of mutable optimizer hyperparameters that may change across a resume and are re-applied on load
+# (never resets progress scalars like "steps", "param_groups.0.steps", "loss_scale", or custom optimizer state).
+_MUTABLE_GROUP_OPTIONS = frozenset(
+    {"lr", "initial_lr", "beta1", "beta2", "epsilon", "weight_decay", "momentum", "dampening"}
 )
 _TOP_LEVEL_CONFIG_SCALARS = frozenset({"stochastic_rounding", "nesterov", "ns_steps"})
+_MUTABLE_TOP_LEVEL_OPTIONS = _MUTABLE_GROUP_OPTIONS | _TOP_LEVEL_CONFIG_SCALARS
+_PARAM_GROUP_OPTION_RE = re.compile(r"^param_groups\.\d+\.(?:" + "|".join(sorted(_MUTABLE_GROUP_OPTIONS)) + r")$")
 
 
-@dataclass(frozen=True)
-class CheckpointSettings:
-    """Checkpoints of the run, ``<output_dir>/ckpt-step-<N>``, in the ``format`` the config names:
+def _resolve_output_dir(value: Any) -> str:
+    try:
+        out_str = resolve_str_path(value, "checkpoint.output_dir")
+        return validate_non_empty_str(out_str, name="checkpoint.output_dir")
+    except (TypeError, ValueError) as error:
+        raise ValueError(str(error)) from None
+
+
+class CheckpointFormat(Block):
+    """``sft_config.checkpoint`` fields: format (``peft``, ``hf`` or ``tt``), ``save_last``, ``resume_state``,
+    ``keep_last``, ``fresh`` (clear prior checkpoints instead of resuming or refusing), and optional
+    ``base_model_name_or_path``."""
+
+    format: Literal["peft", "hf", "tt"]
+    save_last: StrictBool = True
+    resume_state: StrictBool = False
+    keep_last: Optional[StrictInt] = Field(default=None, gt=0)
+    fresh: StrictBool = False
+    base_model_name_or_path: OptionalNonEmptyStr = None
+
+
+class CheckpointSettings(CheckpointFormat):
+    """Validated checkpoint settings for a run (``CheckpointFormat`` plus ``output_dir`` and ``every``):
 
     - ``peft``: the LoRA adapter (``adapter_config.json`` + ``adapter_model.safetensors``). A LoRA run only.
     - ``hf``: a HuggingFace model directory, with the config and tokenizer files of the model it started from. A full
       fine-tune only: a LoRA run's adapters are not merged into the model.
     - ``tt``: the dcp state alone (``state/``): the weights the run trains (a LoRA run's adapters, or every weight),
-      the optimizer state, the data position and the generators. The cheapest save, written by every device at once.
+      the optimizer state, the data position and the generators.
+    """
 
-    ``every`` saves each that many steps; ``save_last`` saves the last step too. With ``resume_state`` a ``peft`` or
-    ``hf`` checkpoint also holds the dcp state; a ``tt`` checkpoint is that state. Either way, a run started on an
-    ``output_dir`` that holds one resumes from the newest. ``keep_last`` deletes all but the newest that many."""
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False, protected_namespaces=(), frozen=True)
 
-    output_dir: str
-    format: str  # "peft", "hf" or "tt"
-    every: Optional[int] = None
-    save_last: bool = True
-    resume_state: bool = False
-    keep_last: Optional[int] = None
-    # The base model an adapter applies to, as adapter_config.json names it; by default the model provider's name.
-    base_model_name_or_path: Optional[str] = None
+    output_dir: Annotated[str, BeforeValidator(_resolve_output_dir)]
+    every: Optional[StrictInt] = Field(default=None, gt=0)
+
+    @model_validator(mode="after")
+    def _require_save_trigger(self) -> "CheckpointSettings":
+        if self.every is None and not self.save_last:
+            raise ValueError(
+                "checkpoint has save_last=False and no save interval (training_config.model_save_interval=0), "
+                "so no checkpoints would be saved; set model_save_interval > 0, save_last: true, or omit checkpoint"
+            )
+        return self
 
     @property
     def saves_state(self) -> bool:
@@ -81,7 +113,6 @@ class CheckpointSettings:
         return self.format == "tt" or self.resume_state
 
 
-_MISSING = object()
 _CHECKPOINT_FORMATS = frozenset({"peft", "hf", "tt"})
 
 
@@ -91,31 +122,33 @@ def _has_positive_momentum(value: Any) -> bool:
 
 
 def optimizer_identity(optimizer: Mapping[str, Any]) -> dict[str, Any]:
-    """Canonical structural optimizer fields that govern which state tensors exist on disk."""
+    """The optimizer block minus mutable hyperparameters that may change across a resume, so structural options and
+    custom registered-optimizer options are compared while mutable scalars (``lr``, ``weight_decay``, ...) stay free."""
     opt_type = optimizer.get("type")
-    identity: dict[str, Any] = {"type": opt_type}
-    for flag in ("amsgrad", "kahan_summation"):
-        if bool(optimizer.get(flag, False)):
-            identity[flag] = True
     is_sgd = opt_type == "SGD"
-    top_momentum = _has_positive_momentum(optimizer.get("momentum", 0.0)) if is_sgd else False
-    if top_momentum:
+    is_muon_adamw = opt_type == "MuonWithAdamW"
+    skip = _MUTABLE_TOP_LEVEL_OPTIONS | {"param_groups"}
+    if is_muon_adamw:
+        skip = skip | {"adamw_modules", "adamw", "muon"}
+
+    identity: dict[str, Any] = {k: v for k, v in optimizer.items() if k not in skip}
+    if is_sgd and _has_positive_momentum(optimizer.get("momentum", 0.0)):
         identity["has_momentum"] = True
+
     raw_groups = optimizer.get("param_groups")
     if isinstance(raw_groups, list) and raw_groups:
-        if is_sgd:
-            identity["param_groups"] = [
-                {
-                    "modules": g.get("modules"),
-                    "has_momentum": _has_positive_momentum(g.get("momentum", optimizer.get("momentum", 0.0))),
-                }
-                if isinstance(g, Mapping)
-                else g
-                for g in raw_groups
-            ]
-        else:
-            identity["param_groups"] = [g.get("modules") if isinstance(g, Mapping) else g for g in raw_groups]
-    if opt_type == "MuonWithAdamW":
+        groups_id = []
+        for g in raw_groups:
+            if isinstance(g, Mapping):
+                entry: dict[str, Any] = {k: v for k, v in g.items() if k not in _MUTABLE_GROUP_OPTIONS}
+                if is_sgd:
+                    entry["has_momentum"] = _has_positive_momentum(g.get("momentum", optimizer.get("momentum", 0.0)))
+                groups_id.append(entry)
+            else:
+                groups_id.append(g)
+        identity["param_groups"] = groups_id
+
+    if is_muon_adamw:
         adamw_modules = optimizer.get("adamw_modules")
         if adamw_modules is not None:
             if isinstance(adamw_modules, (list, tuple, set, frozenset)) and all(
@@ -128,7 +161,6 @@ def optimizer_identity(optimizer: Mapping[str, Any]) -> dict[str, Any]:
                     identity["adamw_modules"] = normalized
             else:
                 identity["adamw_modules"] = adamw_modules
-        # Match MuonWithAdamW's effective sub-optimizer defaults (ttml/common/muon_optimizer.py).
         for subkey, sub_defaults in (
             ("adamw", {"type": "AdamW"}),
             ("muon", {"type": "MuonComposite", "momentum": 0.95}),
@@ -169,62 +201,18 @@ def validate_checkpoint_format(
     return fmt
 
 
-def _differences(saved: Any, now: Any, field: str = "") -> list[str]:
-    if isinstance(saved, dict) and isinstance(now, dict):
-        found = []
-        for key in sorted(set(saved) | set(now)):
-            sub = f"{field}.{key}" if field else key
-            s_val = saved.get(key, _MISSING)
-            n_val = now.get(key, _MISSING)
-            if s_val is _MISSING:
-                found.append(f"{sub}: missing when it was saved, {n_val!r} now")
-            elif n_val is _MISSING:
-                found.append(f"{sub}: {s_val!r} when it was saved, missing now")
-            else:
-                found += _differences(s_val, n_val, sub)
-        return found
-    if isinstance(saved, list) and isinstance(now, list):
-        if len(saved) != len(now):
-            return [f"{field}: {saved!r} when it was saved, {now!r} now"]
-        found = []
-        for idx, (s_item, n_item) in enumerate(zip(saved, now)):
-            found += _differences(s_item, n_item, f"{field}[{idx}]")
-        return found
-    if isinstance(saved, bool) != isinstance(now, bool) or saved != now:
-        return [f"{field}: {saved!r} when it was saved, {now!r} now"]
-    return []
-
-
-def _finite_or_none(value: Optional[float]) -> Optional[float]:
-    if value is None:
+def _finite_or_none(value: Any) -> Optional[float]:
+    if value is None or isinstance(value, bool):
         return None
-    return value if math.isfinite(value) else None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
 
 
 def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
-    text = json.dumps(payload, indent=2, allow_nan=False) + "\n"
-    tmp_path = path.parent / f".{path.name}.{secrets.token_hex(6)}.tmp"
-    fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(text)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_path, path)
-    except BaseException:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-        raise
-    try:
-        dir_fd = os.open(str(path.parent), os.O_RDONLY)
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
-    except OSError:
-        pass
+    atomic_write_text(path, json.dumps(payload, indent=2, allow_nan=False) + "\n")
 
 
 def _is_config_scalar_key(path: tuple[str, ...]) -> bool:
@@ -275,56 +263,45 @@ def _apply_optimizer_config_scalars(optimizer: Any, scalars: dict[tuple[str, ...
         optimizer.set_state_dict(state)
 
 
-class _RunLosses(TrainerCallback):
-    """What the checkpoints record: the last step's train loss + step, and the last validation loss + step."""
-
-    def __init__(self) -> None:
-        self.train_loss: Optional[float] = None
-        self.train_step: Optional[int] = None
-        self.eval_loss: Optional[float] = None
-        self.eval_step: Optional[int] = None
-
-    def on_step_end(self, trainer, step, *args, **kwargs):
-        raw = args[0] if args else kwargs.get("loss", kwargs.get("metrics"))
-        if isinstance(raw, Mapping):
-            raw = raw.get("train_loss", raw.get("loss"))
-        if raw is not None:
-            self.train_loss, self.train_step = float(raw), int(step)
-
-    def on_eval_end(self, trainer, step, eval_loss):
-        if eval_loss is not None:
-            self.eval_loss, self.eval_step = float(eval_loss), int(step)
-
-
 def _unlink_if_file(path: Path) -> None:
     if path.is_symlink() or path.is_file():
         path.unlink()
 
 
-def _cleanup_stale_format_files(directory: Path, fmt: str, *, hf_source_dir: Any = None) -> None:
-    """Remove artifacts left by a different checkpoint format so overwriting a step dir never leaves mixed weights."""
-    from ttml.formats.hf import HF_CONFIG_FILES, WEIGHTS_INDEX_NAME, WEIGHTS_NAME
-    from ttml.formats.peft import ADAPTER_CONFIG_NAME, ADAPTER_WEIGHTS_NAME
+def _remove_checkpoint_dir(directory: Path) -> None:
+    """Atomically uncommit *directory* (unlinking ``trainer_state.json`` first) and remove its contents."""
+    try:
+        _unlink_if_file(directory / TRAINER_STATE)
+    except OSError:
+        pass
+    failed: list[str] = []
+    shutil.rmtree(directory, onerror=lambda _fn, path, _exc: failed.append(path))
+    if failed:
+        logger.warning(
+            "could not fully remove checkpoint directory %s (%d entries left, first: %s)",
+            directory,
+            len(failed),
+            failed[0],
+        )
 
-    if fmt != "peft":
-        for name in (ADAPTER_CONFIG_NAME, ADAPTER_WEIGHTS_NAME, "adapter_model.bin"):
-            _unlink_if_file(directory / name)
-    else:
-        _unlink_if_file(directory / "adapter_model.bin")
-    if fmt != "hf":
-        for name in (WEIGHTS_NAME, WEIGHTS_INDEX_NAME, *HF_CONFIG_FILES):
-            _unlink_if_file(directory / name)
-        for shard in directory.glob("model-*-of-*.safetensors"):
-            _unlink_if_file(shard)
-    elif hf_source_dir is None:
-        for name in HF_CONFIG_FILES:
-            _unlink_if_file(directory / name)
+
+def _check_source_not_in_output_dir(source_dir: Any, output_dir: Path) -> None:
+    if not source_dir:
+        return
+    src = Path(source_dir).expanduser().resolve()
+    out = output_dir.resolve()
+    if src == out or src.is_relative_to(out):
+        raise ValueError(
+            f"model source {str(src)!r} is inside training_config.checkpoint_dir {str(out)!r}; "
+            "use a distinct training_config.checkpoint_dir so saving or rotating checkpoints cannot overwrite or "
+            "delete the base model"
+        )
 
 
 class Checkpoints:
     """Strategy-agnostic checkpoint manager: the trainer's ``checkpoint_saver`` (``save``) and ``checkpoint_loader``
     (``load``), and the state to resume from (``find_resume``). Made with no device open: it refuses a format the
-    model can't be saved in. ``built`` is set once the model is."""
+    model can't be saved in or a ``model_source`` inside ``checkpoint_dir``. ``built`` is set once the model is."""
 
     def __init__(
         self,
@@ -335,30 +312,12 @@ class Checkpoints:
         lora: Optional["LoraConfig"] = None,
         revision: Optional[str] = None,
         provider_name: Optional[str] = None,
+        run_config: Optional[Mapping[str, Any]] = None,
     ) -> None:
+        if not isinstance(settings, CheckpointSettings):
+            raise TypeError(f"settings must be a CheckpointSettings, got {type(settings).__name__}")
         self.settings = settings
-        if not isinstance(settings.save_last, bool):
-            raise ValueError(f"checkpoint.save_last must be a bool, got {settings.save_last!r}")
-        if not isinstance(settings.resume_state, bool):
-            raise ValueError(f"checkpoint.resume_state must be a bool, got {settings.resume_state!r}")
-        if settings.every is not None:
-            try:
-                validate_positive_int(settings.every, what="checkpoint.every")
-            except TypeError as error:
-                raise ValueError(
-                    f"checkpoint.every must be a positive integer or None, got {settings.every!r}"
-                ) from error
-        if settings.every is None and not settings.save_last:
-            raise ValueError(
-                "checkpoint has save_last=False and no save interval (training_config.model_save_interval=0), "
-                "so no checkpoints would be saved; set model_save_interval > 0, save_last: true, or omit checkpoint"
-            )
-        try:
-            out_str = resolve_str_path(settings.output_dir, "checkpoint.output_dir")
-            validate_non_empty_str(out_str, name="checkpoint.output_dir")
-        except TypeError as error:
-            raise ValueError(f"checkpoint.output_dir must be a non-empty path, got {settings.output_dir!r}") from error
-        self.output_dir = Path(out_str).expanduser()
+        self.output_dir = Path(settings.output_dir).expanduser()
         from ttml.formats import validate_out_dir
 
         try:
@@ -367,18 +326,18 @@ class Checkpoints:
             raise ValueError(
                 f"checkpoint output_dir {str(self.output_dir)!r} exists and is not a directory: {error}"
             ) from error
+        _check_source_not_in_output_dir(getattr(model, "directory", None), self.output_dir)
         # As the header stores it: strict finite JSON validated up front before opening a device.
         try:
             self.identity = dcp.check_json(IDENTITY, dict(identity))
         except dcp.CheckpointError as error:
             raise ValueError(f"checkpoint identity is not valid JSON: {error}") from error
-        if settings.keep_last is not None:
-            try:
-                validate_positive_int(settings.keep_last, what="checkpoint.keep_last")
-            except TypeError as error:
-                raise ValueError(
-                    f"checkpoint.keep_last must be a positive integer, got {settings.keep_last!r}"
-                ) from error
+        try:
+            self.run_config: Optional[dict[str, Any]] = (
+                dcp.check_json(RUN_CONFIG, dict(run_config)) if run_config is not None else None
+            )
+        except dcp.CheckpointError as error:
+            raise ValueError(f"checkpoint run_config is not valid JSON: {error}") from error
         self.lora = lora
         self.revision = revision
         fmt = validate_checkpoint_format(settings.format, has_lora=lora is not None, where="checkpoint")
@@ -390,7 +349,6 @@ class Checkpoints:
             )
         raw_base = settings.base_model_name_or_path
         if raw_base is not None:
-            validate_non_empty_str(raw_base, name="checkpoint.base_model_name_or_path")
             self.base_model: Optional[str] = raw_base
         else:
             model_base = getattr(model, "base_model", None)
@@ -405,7 +363,6 @@ class Checkpoints:
         elif self.base_model is not None:
             validate_non_empty_str(self.base_model, name="checkpoint.base_model_name_or_path")
         self.built: Optional["BuiltModel"] = None
-        self.losses = _RunLosses()
         self._dcp_io: Optional[DcpCheckpointing] = None
 
     def checkpoints(self) -> list[tuple[int, Path]]:
@@ -420,9 +377,12 @@ class Checkpoints:
                     found.append((int(step), path))
         return sorted(found)
 
-    def _is_complete_checkpoint(self, path: Path) -> bool:
+    def _has_marker(self, path: Path) -> bool:
         marker = path / TRAINER_STATE
-        if marker.is_symlink() or not marker.is_file():
+        return not marker.is_symlink() and marker.is_file()
+
+    def _is_complete_checkpoint(self, path: Path) -> bool:
+        if not self._has_marker(path):
             return False
         if self.settings.saves_state:
             state_dir = path / STATE_DIR
@@ -433,41 +393,71 @@ class Checkpoints:
     def latest_state(self) -> Optional[str]:
         """The newest committed checkpoint with a complete dcp state (excluding symlinks), or None."""
         for _, path in reversed(self.checkpoints()):
-            marker = path / TRAINER_STATE
             state_dir = path / STATE_DIR
-            if (
-                not marker.is_symlink()
-                and marker.is_file()
-                and not state_dir.is_symlink()
-                and dcp.is_complete(str(state_dir))
-            ):
+            if self._has_marker(path) and not state_dir.is_symlink() and dcp.is_complete(str(state_dir)):
                 return str(path)
         return None
 
+    def clear_for_fresh(self) -> None:
+        """Remove existing ``ckpt-step-*`` directories when ``checkpoint.fresh: true`` was requested."""
+        if not self.settings.fresh:
+            return
+        for _, path in self.checkpoints():
+            _remove_checkpoint_dir(path)
+
     def find_resume(self, total_steps: Optional[int] = None) -> Optional[str]:
-        """The checkpoint to resume from, checked against the config from its header: the newest with a complete
-        state, or None when there is none or the run saves no state. Raises ``ValueError`` for a state another model,
-        optimizer or data saved; warns about one at or past the run's last step."""
-        if not self.settings.saves_state or (latest := self.latest_state()) is None:
+        """The checkpoint to resume from, checked against the config from its header.
+
+        - With ``checkpoint.fresh: true``, returns ``None`` (existing checkpoints are cleared before training starts).
+        - When ``checkpoint_dir`` already holds complete checkpoints and this run has nothing resumable to continue
+          from (``saves_state=False`` or no complete ``state/``), raises ``ValueError`` so runs never silently mix or
+          rotate another run's checkpoints.
+        - Otherwise validates the newest complete state's header with :func:`_validate_header` and warns when the saved
+          step is already at or past *total_steps*.
+        """
+        if self.settings.fresh:
             return None
-        header = dcp.read_header(os.path.join(latest, STATE_DIR))
-        saved = header.get(IDENTITY)
-        differences = _differences(saved, self.identity) if saved is not None else ["no ttml.jobs run saved it"]
-        if differences:
+        committed = [p.name for _, p in self.checkpoints() if self._has_marker(p)]
+        if not self.settings.saves_state:
+            if committed:
+                raise ValueError(
+                    f"{self.output_dir} already holds complete checkpoints ({', '.join(committed)}) and this run "
+                    "saves no resume state; train into another training_config.checkpoint_dir or set "
+                    "checkpoint.fresh: true to clear them"
+                )
+            return None
+        latest = self.latest_state()
+        if latest is None:
+            if committed:
+                raise ValueError(
+                    f"{self.output_dir} already holds complete checkpoints ({', '.join(committed)}) with no resumable "
+                    "state; train into another training_config.checkpoint_dir or set checkpoint.fresh: true to clear "
+                    "them"
+                )
+            return None
+        state_dir = os.path.join(latest, STATE_DIR)
+        header = dcp.read_header(state_dir)
+        if header.get(IDENTITY) is None:
             raise ValueError(
-                f"{latest} holds a state this run can't resume:\n  "
-                + "\n  ".join(differences)
-                + f"\nTrain into another training_config.checkpoint_dir than {self.output_dir}, or with the settings it "
-                "was saved with."
+                f"{latest} holds a state this run can't resume (no ttml.jobs run saved it). "
+                f"Train into another training_config.checkpoint_dir than {self.output_dir}, or set "
+                "checkpoint.fresh: true."
             )
-        raw_step = header.get("step")
-        if isinstance(raw_step, bool) or not isinstance(raw_step, int) or raw_step < 0:
-            raise ValueError(f"{latest} checkpoint header has invalid 'step': {raw_step!r}")
-        if total_steps is not None and raw_step >= total_steps:
+        try:
+            _validate_header({IDENTITY: self.identity}, header, state_dir)
+        except ValueError as error:
+            raise ValueError(
+                f"{latest} holds a state this run can't resume: {error}\n"
+                f"Train into another training_config.checkpoint_dir than {self.output_dir}, set "
+                "checkpoint.fresh: true, or use the settings it was saved with."
+            ) from None
+        step = _parse_header_step(header, state_dir)
+        if total_steps is not None and step >= total_steps:
             logger.warning(
-                "%s is at step %d, and the run ends at step %d: it has nothing left to train",
+                "%s is at step %d, and the run ends at step %d: it has nothing left to train "
+                "(set checkpoint.fresh: true to start over)",
                 latest,
-                raw_step,
+                step,
                 total_steps,
             )
         return latest
@@ -476,7 +466,12 @@ class Checkpoints:
         """Saves and restores the dcp state: what the run trains (a LoRA run's adapters, or every weight), the
         optimizer state, the data position and the generators, with ``resume_identity`` in the header."""
         if self._dcp_io is None:
-            self._dcp_io = DcpCheckpointing(header={IDENTITY: self.identity}, trainable_only=self.lora is not None)
+            meta = {RUN_CONFIG: self.run_config} if self.run_config is not None else {}
+            self._dcp_io = DcpCheckpointing(
+                header={IDENTITY: self.identity},
+                metadata=meta,
+                trainable_only=self.lora is not None,
+            )
         return self._dcp_io
 
     def save(self, trainer: Any, path: Optional[str] = None) -> str:
@@ -491,13 +486,18 @@ class Checkpoints:
         directory = self.output_dir / f"{STEP_PREFIX}{step}"
         if directory.is_symlink() or (directory.exists() and not directory.is_dir()):
             raise ValueError(f"checkpoint target {str(directory)!r} exists and is a file or symlink")
+        if built is not None:
+            _check_source_not_in_output_dir(built.hf_source_dir, self.output_dir)
         if settings.format == "hf" and built.model is not built.base:
             raise ValueError("checkpoint.format 'hf' does not export wrapped/LoRA models; use 'peft' or 'tt'")
-        # Invalidate any prior commit marker before overwriting weights/state so a partial failure is never complete.
         state_marker = directory / TRAINER_STATE
         if state_marker.is_dir() and not state_marker.is_symlink():
             raise ValueError(f"checkpoint state marker target {str(state_marker)!r} exists and is a directory")
-        _unlink_if_file(state_marker)
+        # Remove the whole step directory (unlinking trainer_state.json first) so overwrites never leave stale
+        # cross-format artifacts, stale state/, or a killed save's state.partial-* directories behind.
+        if directory.exists():
+            _remove_checkpoint_dir(directory)
+        directory.mkdir(parents=True, exist_ok=True)
         if settings.saves_state:
             self._state_io().save(trainer, directory / STATE_DIR)
         if settings.format == "peft":
@@ -512,43 +512,56 @@ class Checkpoints:
             )
         elif settings.format == "hf":
             hf.export(built.base, directory, hf_source_dir=built.hf_source_dir, spec=built.hf_spec)
-        _cleanup_stale_format_files(
-            directory, settings.format, hf_source_dir=built.hf_source_dir if built is not None else None
-        )
-        if not settings.saves_state:
-            stale_state = directory / STATE_DIR
-            if stale_state.is_symlink() or stale_state.is_file():
-                stale_state.unlink()
-            elif stale_state.is_dir():
-                shutil.rmtree(stale_state)
-        losses = self.losses
+        metrics = getattr(trainer, "metrics", None)
+        if not isinstance(metrics, Mapping):
+            metrics = {}
         state = {
             "step": step,
             "epoch": getattr(trainer, "epoch", None),
-            "train_loss": _finite_or_none(losses.train_loss) if losses.train_step == step else None,
-            "val_loss": _finite_or_none(losses.eval_loss) if losses.eval_step == step else None,
+            "train_loss": _finite_or_none(metrics.get("train_loss")),
+            "val_loss": _finite_or_none(metrics.get("val_loss")) if metrics.get("val_step") == step else None,
             "format": settings.format,
             "base_model": self.base_model,
             "tt_metal_version": tt_metal_version(),
         }
-        directory.mkdir(parents=True, exist_ok=True)
         _write_json_atomic(directory / TRAINER_STATE, state)
         if settings.keep_last is not None:
             keep_resolved = directory.resolve()
+            src_resolved = (
+                Path(built.hf_source_dir).expanduser().resolve()
+                if built is not None and built.hf_source_dir is not None
+                else None
+            )
             others = [
-                p for _, p in self.checkpoints() if p.resolve() != keep_resolved and self._is_complete_checkpoint(p)
+                p
+                for _, p in self.checkpoints()
+                if p.resolve() != keep_resolved
+                and (src_resolved is None or p.resolve() != src_resolved)
+                and self._is_complete_checkpoint(p)
             ]
             keep_others = settings.keep_last - 1
             for old in others if keep_others <= 0 else others[:-keep_others]:
-                shutil.rmtree(old, ignore_errors=True)
+                _remove_checkpoint_dir(old)
         return str(directory)
 
     def load(self, trainer: Any, path: str) -> int:
-        """The trainer's ``checkpoint_loader``: restore the run from ``<path>/state`` and re-apply the new config's
-        optimizer hyperparameters; returns its step."""
+        """The trainer's ``checkpoint_loader``: restore the run from ``<path>/state``, re-apply the new config's
+        optimizer hyperparameters, and log any non-identity settings that changed since the save; returns its step."""
+        state_dir = os.path.join(path, STATE_DIR)
         optimizer = getattr(trainer, "optimizer", None)
         fresh_scalars = _snapshot_optimizer_config_scalars(optimizer)
-        step = self._state_io().load(trainer, os.path.join(path, STATE_DIR))
+        step = self._state_io().load(trainer, state_dir)
         if fresh_scalars:
             _apply_optimizer_config_scalars(optimizer, fresh_scalars)
+        if self.run_config is not None:
+            saved_cfg = dcp.read_header(state_dir).get(RUN_CONFIG)
+            if isinstance(saved_cfg, Mapping):
+                diffs = header_differences(saved_cfg, self.run_config)
+                if diffs:
+                    logger.info(
+                        "resumed from %s (step %d) with changed settings: %s",
+                        path,
+                        step,
+                        "; ".join(diffs),
+                    )
         return step

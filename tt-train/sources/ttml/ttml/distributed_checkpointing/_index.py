@@ -625,13 +625,9 @@ def check_json(name: str, value: Any) -> Any:
 
 
 def _atomic_write_text(path: str, text: str) -> None:
-    tmp = f"{path}.tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(text)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
-    _fsync_dir(os.path.dirname(path) or ".")
+    from ttml.common.utils import atomic_write_text
+
+    atomic_write_text(path, text)
 
 
 @contextmanager
