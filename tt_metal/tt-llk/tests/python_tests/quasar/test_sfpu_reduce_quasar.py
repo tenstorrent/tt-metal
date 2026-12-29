@@ -5,6 +5,7 @@ import pytest
 import torch
 from helpers.data_format_inference import dest_acc_for
 from helpers.format_config import DataFormat, InputOutputFormat
+from helpers.golden_generator.heavyweight.data_transfer_blocks import Geometry
 from helpers.golden_generator.heavyweight.data_transfer_blocks.data_transfer_blocks import (
     QuasarDataTransferBlocks,
 )
@@ -283,7 +284,9 @@ def srca_operand(src: torch.Tensor, variant: QuasarSfpuVariant) -> torch.Tensor:
         return src
     l1_image = _QUASAR_BLOCKS.pack_to_l1(src.flatten(), DataFormat.Float32)
     return _QUASAR_BLOCKS.l1_to_srcA(
-        l1_image, DataFormat.Float32, dest_acc=variant.dest_acc == DestAccumulation.Yes
+        l1_image,
+        DataFormat.Float32,
+        geometry=Geometry(dest_acc=variant.dest_acc == DestAccumulation.Yes),
     ).reshape(src.shape)
 
 

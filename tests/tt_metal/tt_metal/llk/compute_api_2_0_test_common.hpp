@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 //
-// Shared host side of the Quasar 2.0 compute API op tests (datacopy, eltwise binary): one compute kernel
+// Shared host side of the Quasar 2.0 compute API op tests (datacopy, eltwise binary, matmul): one compute kernel
 // fed by one DRAM reader per input DFB and drained by one DRAM writer per output DFB, all 1 producer x 1 consumer,
 // Float16_b 32x32 tiles (Float32 with ProgramIo::fp32_l1; per-input FPU operand formats with ProgramIo::in_formats).
 // Outputs are pre-filled with a sentinel so a skipped section shows as a wrong tile. ProgramIo::threads / pattern /
@@ -40,7 +40,8 @@
 
 namespace tt::tt_metal::compute_api_2_0 {
 
-constexpr std::uint32_t TILE_ELEMS = 1024;
+constexpr std::uint32_t TILE_DIM = 32;  // rows / columns of a tile
+constexpr std::uint32_t TILE_ELEMS = TILE_DIM * TILE_DIM;
 constexpr std::uint32_t TILE_BYTES = TILE_ELEMS * 2;  // Float16_b
 constexpr std::uint16_t SENTINEL = 0x7F81;            // a NaN no op here produces
 

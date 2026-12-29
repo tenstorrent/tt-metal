@@ -995,7 +995,7 @@ void py_module(nb::module_& m) {
                const float limit) {
                 const auto result = ttml::metal::swiglu_elemwise_bw(
                     gate, up, dL_dh, ttml::metal::glu_activation_from_name(activation, alpha, limit));
-                return std::vector<ttnn::Tensor>{result.dL_dlinear1, result.dL_dgate};
+                return std::vector<ttnn::Tensor>{result.dgate, result.dup};
             },
             nb::arg("gate"),
             nb::arg("up"),
