@@ -527,11 +527,12 @@ class SFTStrategy:
         )
         # Re-check after building the dataset provider in case it mutated tokenizer.pad_token_id.
         _pad_token_id(tokenizer, vocab_size=vocab_size)
-        if checkpoints is not None:
+        if config.checkpoint is not None:
             from ..checkpoint import _read_dataset_metadata
 
-            checkpoints.dataset = data_provider
             _read_dataset_metadata(data_provider)
+            if checkpoints is not None:
+                checkpoints.dataset = data_provider
         examples = load_examples(
             data_provider,
             config.data,
@@ -555,6 +556,7 @@ class SFTStrategy:
                     provider_name=config.model.provider,
                     run_config=run_cfg,
                 )
+                checkpoints.dataset = data_provider
                 resume_path = checkpoints.find_resume(total_steps)
             elif resume_path is not None:
                 checkpoints.warn_if_finished(resume_path, total_steps)
