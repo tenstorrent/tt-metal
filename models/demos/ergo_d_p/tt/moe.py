@@ -120,6 +120,7 @@ class ErgoMoE:
         self.mesh_config = mesh_config
         self.ccl = ccl_manager
         self.trace_controller = trace_controller
+        self.route_histograms = None
         self.row_batches = ROW_BATCHES
         grid = mesh_device.compute_with_storage_grid_size()
         self.dispatch_cores = ttnn.CoreRangeSet(
@@ -330,7 +331,7 @@ class ErgoMoE:
         assert seq_len_per_chip % self.seq_len_per_chip == 0, "row batches keep their size"
         moe = copy.copy(self)
         moe.trace_controller, moe.padding_config = trace_controller, padding_config
-        moe.route_counts = None
+        moe.route_counts = moe.route_histograms = None
         moe.row_batches = self.row_batches * seq_len_per_chip // self.seq_len_per_chip
         moe._size(seq_len_per_chip)
         return moe
@@ -405,13 +406,13 @@ class ErgoMoE:
         weights, indices = self.route(x, metadata)
         self.trace_controller.sub_device_load(self.sub_device_manager)
         shared_up = self.shared.project_up(x)
-        offsets, counts, region_offsets, _, _ = self.routing_setup(
+        offsets, counts, region_offsets, histograms, _ = self.routing_setup(
             ttnn_top_k_experts_indices=indices,
             num_routed_experts=self.num_labels,
             num_experts_per_tok=self.config.num_experts_per_tok,
         )
         if self.expert_labels is not None:
-            self.route_counts = counts
+            self.route_counts, self.route_histograms = counts, histograms
         top_k = self.config.num_experts_per_tok
         indices = ttnn.to_layout(indices, ttnn.ROW_MAJOR_LAYOUT, sub_core_grids=self.dispatch_cores)
         indices = ttnn.reshape(indices, (1, seq_local, top_k))
