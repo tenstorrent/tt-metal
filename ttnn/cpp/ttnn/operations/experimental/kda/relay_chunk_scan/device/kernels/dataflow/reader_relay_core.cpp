@@ -3,50 +3,23 @@
 
 #include <cstdint>
 
-#include "ttnn/cpp/ttnn/operations/experimental/kda/relay_chunk_scan/device/kernels/state_layout.hpp"
-
 #include "api/dataflow/dataflow_api.h"
 #include "ttnn/cpp/ttnn/kernel_lib/l1_helpers.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/kda/device/kernels/dataflow/packed_summary.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/kda/device/kernels/persistent_counter.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/kda/relay_chunk_scan/device/kernels/dataflow/relay_chronology.hpp"
+#include "ttnn/cpp/ttnn/operations/experimental/kda/relay_chunk_scan/device/kernels/state_layout.hpp"
 
-// The chronology (relay_chronology.hpp), from common arg 0.
-using Chronology = kda_relay::Chronology<0, 0>;
-constexpr uint32_t relay_ct = Chronology::next_ct;
-constexpr uint32_t kt = get_compile_time_arg_val(relay_ct);  // key tiles
-constexpr uint32_t vt = get_named_compile_time_arg_val("state_value_tiles");
-using State = kda_relay::StateLayout<kt, vt>;
-constexpr uint32_t cb_e = get_compile_time_arg_val(relay_ct + 1);
-constexpr uint32_t cb_b = get_compile_time_arg_val(relay_ct + 2);
-constexpr uint32_t cb_ein = get_compile_time_arg_val(relay_ct + 3);
-// cb_ein's storage again, as compute's exact (UnpackToDest) view of the entry states.
-constexpr uint32_t cb_ein_exact = get_compile_time_arg_val(relay_ct + 4);
-// One BF16 32x32 identity tile, for compute's exact I @ B.
-constexpr uint32_t cb_identity = get_compile_time_arg_val(relay_ct + 5);
-// The final carry: the first rank streams each head's relayed final state into compute's second pass, with the final
-// transition's E and B when the interval ends in a separated tail.
-constexpr uint32_t cb_fe = get_compile_time_arg_val(relay_ct + 6);
-constexpr uint32_t cb_fb = get_compile_time_arg_val(relay_ct + 7);
-constexpr uint32_t cb_p = get_compile_time_arg_val(relay_ct + 8);
-constexpr uint32_t cb_p_exact = get_compile_time_arg_val(relay_ct + 9);
-// The correction cores' seed buffers (at the same address here), and their count of the seed columns landed there.
-constexpr uint32_t cb_seed = get_compile_time_arg_val(relay_ct + 10);
-constexpr uint32_t cb_tail = get_compile_time_arg_val(relay_ct + 11);
-constexpr uint32_t landed_semaphore_id = get_compile_time_arg_val(relay_ct + 12);
-// Per head slot, the senders' releases of the head: 1 once the relay's last column has left, then one per carry
-// sender once the carry's has.
-constexpr uint32_t first_ack_semaphore_id = get_compile_time_arg_val(relay_ct + 13);
-constexpr uint32_t relay_heads = get_compile_time_arg_val(relay_ct + 14);  // the landing buffer's slots per state
-constexpr uint32_t cores_per_head = get_compile_time_arg_val(relay_ct + 15);
-constexpr uint32_t core_chunks = get_compile_time_arg_val(relay_ct + 16);
-constexpr auto packed_args = TensorAccessorArgs<relay_ct + 17>();
+using namespace kda_relay;
+using namespace kda_relay::config;
+
+constexpr uint32_t relay_heads = get_named_compile_time_arg_val("relay_heads");
+constexpr uint32_t cores_per_head = get_named_compile_time_arg_val("cores_per_head");
+constexpr uint32_t core_chunks = get_named_compile_time_arg_val("core_chunks");
+constexpr auto packed_args = TensorAccessorArgs<Chronology::next_ct>();
 constexpr auto init_args = TensorAccessorArgs<packed_args.next_compile_time_args_offset()>();
 constexpr auto fe_args = TensorAccessorArgs<init_args.next_compile_time_args_offset()>();
 constexpr auto fb_args = TensorAccessorArgs<fe_args.next_compile_time_args_offset()>();
-constexpr uint32_t state_tiles = State::tiles;
-// The slab is SP-sharded: this rank's entry holds heads [sp_rank * stored_heads, +stored_heads).
-constexpr uint32_t stored_heads = Chronology::entry_tiles / state_tiles;
 // The common args after the chronology's.
 constexpr uint32_t packed_arg = Chronology::next_common;
 constexpr uint32_t init_arg = packed_arg + 1;
@@ -75,14 +48,14 @@ void kernel_main() {
     const bool holder = chronology.holder();
     // The writer's chronology: this rank's position (the slab index stays in its word); compute's: whether this rank
     // forms the final carry, whether it applies the final transition, and the heads.
-    auto* chron_words = dataflow_kernel_lib::addr_to_l1_ptr(get_write_ptr(Chronology::cb_chron));
-    auto* ctl = dataflow_kernel_lib::addr_to_l1_ptr(get_write_ptr(Chronology::cb_ctl));
+    auto* chron_words = dataflow_kernel_lib::addr_to_l1_ptr(get_write_ptr(cb_chron));
+    auto* ctl = dataflow_kernel_lib::addr_to_l1_ptr(get_write_ptr(cb_ctl));
     chron_words[0] = chronology.position;
-    cb_push_back(Chronology::cb_chron, 1);
+    cb_push_back(cb_chron, 1);
     ctl[0] = holder;
     ctl[1] = chronology.interval.split;
     ctl[2] = heads;
-    cb_push_back(Chronology::cb_ctl, 1);
+    cb_push_back(cb_ctl, 1);
 
     Noc noc;
     DataflowBuffer identity_tile(cb_identity);
@@ -113,9 +86,9 @@ void kernel_main() {
         const auto init = TensorAccessor(init_args, get_common_arg_val<uint32_t>(init_arg));
         // A head another rank holds: that rank's sender writes each tile column of the head's entry state into its
         // landing slot, in order, then counts it in the arrival counter (no predecessor counts there on this rank).
-        const auto owner = [&](uint32_t s) { return head_of(s) / stored_heads; };
+        const auto owner = [&](uint32_t s) { return Slab::owner(head_of(s)); };
         const auto remote = [&](uint32_t s) {
-            return Chronology::slab && !chronology.zero_entry && owner(s) != chronology.sp_rank;
+            return Slab::enabled && !chronology.zero_entry && owner(s) != chronology.sp_rank;
         };
         // With two slots a relay core's heads lie about H/2 apart (RelayPlacement::slot). A single
         // remote head's columns arrive in order, but two remote heads' columns may interleave in the one counter, so
@@ -133,11 +106,11 @@ void kernel_main() {
                 noc.async_write_zeros(entry, state_bytes);
                 noc.write_zeros_l1_barrier();
             } else if (!remote(s)) {
-                const uint32_t stored = Chronology::slab ? head_of(s) % stored_heads : head_of(s);
+                const uint32_t stored = Slab::stored(head_of(s));
                 for (uint32_t j = 0; j < vt; ++j) {
                     for (uint32_t r = 0; r < kt; ++r) {
                         noc_async_read_page(
-                            chronology.entry_base() + State::slab_tile(stored, r, j),
+                            Slab::entry_base(chronology.index) + State::slab_tile(stored, r, j),
                             init,
                             landing + s * state_bytes + j * column_bytes + r * state_tile);
                     }

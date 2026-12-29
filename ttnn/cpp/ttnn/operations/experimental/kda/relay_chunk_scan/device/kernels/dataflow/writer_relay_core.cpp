@@ -3,32 +3,15 @@
 
 #include <cstdint>
 
-#include "ttnn/cpp/ttnn/operations/experimental/kda/relay_chunk_scan/device/kernels/state_layout.hpp"
-
 #include "api/dataflow/dataflow_api.h"
 #include "ttnn/cpp/ttnn/operations/experimental/kda/device/kernels/persistent_counter.hpp"
+#include "ttnn/cpp/ttnn/operations/experimental/kda/relay_chunk_scan/device/kernels/dataflow/relay_slab.hpp"
 
-constexpr uint32_t cb_eout = get_compile_time_arg_val(0);
-constexpr uint32_t cb_chron = get_compile_time_arg_val(1);
-constexpr uint32_t kt = get_compile_time_arg_val(2);
-constexpr uint32_t vt = get_named_compile_time_arg_val("state_value_tiles");
-using State = kda_relay::StateLayout<kt, vt>;
-// Per head slot, the senders' releases of the head.
-constexpr uint32_t first_ack_semaphore_id = get_compile_time_arg_val(3);
-constexpr uint32_t relay_heads = get_compile_time_arg_val(4);  // the landing buffer's slots per state
-constexpr auto carry_args = TensorAccessorArgs<5>();
-// Slab (slab_kernel_args): the carry output is the slab, written at entry `index * slab_scale + slab_offset`; nothing
-// past slab_index_limit. The reader leaves the index in cb_chron's word slab_index_word.
-constexpr uint32_t slab_ct = carry_args.next_compile_time_args_offset();
-constexpr bool slab = get_compile_time_arg_val(slab_ct);
-constexpr uint32_t slab_index_limit = get_compile_time_arg_val(slab_ct + 1);
-constexpr uint32_t slab_scale = get_compile_time_arg_val(slab_ct + 2);
-constexpr uint32_t slab_offset = get_compile_time_arg_val(slab_ct + 3);
-constexpr uint32_t entry_tiles = get_compile_time_arg_val(slab_ct + 4);
-constexpr uint32_t slab_index_word = get_compile_time_arg_val(slab_ct + 5);
-constexpr uint32_t state_tiles = State::tiles;
-// The slab is SP-sharded: this rank's entry holds heads [sp_rank * stored_heads, +stored_heads).
-constexpr uint32_t stored_heads = entry_tiles / state_tiles;
+using namespace kda_relay;
+using namespace kda_relay::config;
+
+constexpr uint32_t relay_heads = get_named_compile_time_arg_val("relay_heads");
+constexpr auto carry_args = TensorAccessorArgs<0>();
 
 // A relay core hands each tile column of each of its heads' next entry states to the head's sender as compute packs
 // it (per-core args: the heads, then per head its index, its count semaphore on the senders, and its link's relay and
@@ -44,16 +27,16 @@ void kernel_main() {
     const uint32_t final_semaphore = get_common_arg_val<uint32_t>(2);
     const uint32_t sp_rank = get_common_arg_val<uint32_t>(3);
     // Whether this rank holds head slot s's carry, and the head's place in this rank's carry output.
-    const auto owns = [&](uint32_t s) { return !slab || head_arg(s, 0) / stored_heads == sp_rank; };
-    const auto stored = [&](uint32_t s) { return slab ? head_arg(s, 0) % stored_heads : head_arg(s, 0); };
+    const auto owns = [&](uint32_t s) { return !Slab::enabled || Slab::owner(head_arg(s, 0)) == sp_rank; };
+    const auto stored = [&](uint32_t s) { return Slab::stored(head_arg(s, 0)); };
 
     // The reader's chronology: this rank's position, and the slab index.
     cb_wait_front(cb_chron, 1);
-    const auto* chron = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_chron));
+    const auto* chron = dataflow_kernel_lib::addr_to_l1_ptr(get_read_ptr(cb_chron));
     const uint32_t position = chron[0];
-    const uint32_t index = slab ? chron[slab_index_word] : 0;
-    const bool writes_carry = !slab || index < slab_index_limit;
-    const uint32_t carry_base = writes_carry ? (index * slab_scale + slab_offset) * entry_tiles : 0;
+    const uint32_t index = Slab::index(get_read_ptr(cb_chron));
+    const bool writes_carry = Slab::valid(index);
+    const uint32_t carry_base = Slab::entry_base(index);
     cb_pop_front(cb_chron, 1);
 
     // Hand each tile column of the heads' states compute forms in cb_eout, head after head, to the heads' sender(s) as
@@ -81,7 +64,7 @@ void kernel_main() {
         for (uint32_t s = 0; s < heads; ++s) {
             const uint32_t senders = senders_of(s, true);
             noc_semaphore_wait_min(
-                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(first_ack_semaphore_id + s)),
+                dataflow_kernel_lib::addr_to_l1_ptr(get_semaphore(first_ack_semaphore_id + s)),
                 1 + (carry ? (senders & 1) + (senders >> 1) : 0));
         }
         cb_wait_front(cb_eout, relay_heads * state_tiles);

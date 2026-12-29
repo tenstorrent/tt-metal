@@ -468,7 +468,7 @@ tt::tt_metal::ProgramDescriptor build_program(
         kda_factory_detail::cb_descriptor(cb_tail, state_tiles, state_tile, tt::DataFormat::Float32, control_set),
         // Two DRAM-aligned slots: actual_start (then the writer's chronology words), then the slab index.
         kda_factory_detail::cb_descriptor(cb_chron, 1, 2 * chron_slot_bytes, tt::DataFormat::UInt32, control_set),
-        kda_factory_detail::cb_descriptor(cb_ctl, 1, 64, tt::DataFormat::UInt32, control_set),
+        kda_factory_detail::cb_descriptor(cb_ctl, 1, chron_slot_bytes, tt::DataFormat::UInt32, control_set),
         // The next states, at one address on the relay and sender cores, before either role's own buffers.
         kda_factory_detail::cb_descriptor(
             cb_eout, relay_heads * state_tiles, state_tile, tt::DataFormat::Float32, eout_set),
@@ -517,32 +517,21 @@ tt::tt_metal::ProgramDescriptor build_program(
     }
 
     // sp_rank and the per-chip routing are runtime args, so a range's per-chip programs merge into one.
-    const std::vector<uint32_t> chronology = {sp_size, attrs.local_rows};
     // Both gate movers read the same three tensor accessors (kda_gate::Operands).
     const auto append_gate_ct = [&](std::vector<uint32_t>& ct) {
         tt::tt_metal::TensorAccessorArgs(in.gate_input->mesh_tensor()).append_to(ct);
         tt::tt_metal::TensorAccessorArgs((in.gate_local ? *in.gate_local : *in.gate_input).mesh_tensor()).append_to(ct);
         tt::tt_metal::TensorAccessorArgs(in.gate_weight->mesh_tensor()).append_to(ct);
     };
-    // The chronology every reader derives: actual_start, the slab index and the optional valid end.
-    std::vector<uint32_t> slab_ct;
-    for (const uint32_t arg : kda_factory_detail::slab_kernel_args(
-             slab ? &in.initial_state : nullptr, attrs.slab_index_scale, attrs.slab_index_offset)) {
-        slab_ct.push_back(arg);
-    }
-    // An entry's tiles: this rank's heads.
-    slab_ct.push_back(stored_heads * state_tiles);
-    slab_ct.push_back(chron_slot_bytes / sizeof(uint32_t));
+    // Tensor accessors follow dataflow order. Only the relay reader consumes a slab entry.
     const auto& slab_index = slab ? *in.slab_index : in.actual_start;
-    const auto append_chronology_ct = [&](std::vector<uint32_t>& ct) {
-        ct.insert(ct.end(), {cb_chron, cb_ctl, sp_size, attrs.local_rows, uint32_t(in.actual_end.has_value())});
-        ct.insert(ct.end(), slab_ct.begin(), slab_ct.end());
-        for (const auto* tensor : {&in.actual_start, &slab_index, &actual_end}) {
-            tt::tt_metal::TensorAccessorArgs(tensor->mesh_tensor()).append_to(ct);
-        }
-    };
     std::vector<uint32_t> reader_ct;
-    append_chronology_ct(reader_ct);
+    tt::tt_metal::TensorAccessorArgs(in.actual_start.mesh_tensor()).append_to(reader_ct);
+    tt::tt_metal::TensorAccessorArgs(actual_end.mesh_tensor()).append_to(reader_ct);
+    auto relay_reader_ct = reader_ct;
+    if (slab) {
+        tt::tt_metal::TensorAccessorArgs(slab_index.mesh_tensor()).append_to(relay_reader_ct);
+    }
     tt::tt_metal::TensorAccessorArgs(in.terms.mesh_tensor()).append_to(reader_ct);
     if (gate) {
         tt::tt_metal::TensorAccessorArgs(in.norm_weight->mesh_tensor()).append_to(reader_ct);
@@ -555,45 +544,15 @@ tt::tt_metal::ProgramDescriptor build_program(
     if (gate) {
         append_gate_ct(writer_ct);
     }
-    std::vector<uint32_t> relay_reader_ct;
-    append_chronology_ct(relay_reader_ct);
-    relay_reader_ct.insert(
-        relay_reader_ct.end(),
-        {kt,
-         cb_e,
-         cb_b,
-         cb_ein,
-         cb_ein_exact,
-         cb_identity,
-         cb_fe,
-         cb_fb,
-         cb_p,
-         cb_p_exact,
-         cb_seed,
-         cb_tail,
-         landed_semaphore_id,
-         first_ack_semaphore_id,
-         relay_heads,
-         cores_per_head,
-         core_chunks});
     for (const auto* tensor : {&in.packed, &in.initial_state, &in.final_e, &in.final_b}) {
         tt::tt_metal::TensorAccessorArgs(tensor->mesh_tensor()).append_to(relay_reader_ct);
     }
-    std::vector<uint32_t> relay_writer_ct = {cb_eout, cb_chron, kt, first_ack_semaphore_id, relay_heads};
+    std::vector<uint32_t> relay_writer_ct;
     tt::tt_metal::TensorAccessorArgs(carry.mesh_tensor()).append_to(relay_writer_ct);
-    relay_writer_ct.insert(relay_writer_ct.end(), slab_ct.begin(), slab_ct.end());
-    std::vector<uint32_t> sender_ct = {cb_stage, cb_eout};
-    sender_ct.insert(sender_ct.end(), chronology.begin(), chronology.end());
-    sender_ct.insert(
-        sender_ct.end(),
-        {kt * state_tile, relay_chunk_scan_packet_bytes(), kt, sender_slots, first_ack_semaphore_id, relay_heads});
-    tt::tt_metal::TensorAccessorArgs(in.actual_start.mesh_tensor()).append_to(sender_ct);
-    sender_ct.push_back(uint32_t(unicast_peers));
-    // The slab, its entry's tiles and the stage word its index lands at, the slab index and the slab itself: a rank's
-    // heads of the entry state go to the first rank from its senders.
-    sender_ct.insert(sender_ct.end(), slab_ct.begin(), slab_ct.end());
-    tt::tt_metal::TensorAccessorArgs(slab_index.mesh_tensor()).append_to(sender_ct);
-    tt::tt_metal::TensorAccessorArgs(in.initial_state.mesh_tensor()).append_to(sender_ct);
+    std::vector<uint32_t> sender_ct;
+    for (const auto* tensor : {&in.actual_start, &slab_index, &in.initial_state}) {
+        tt::tt_metal::TensorAccessorArgs(tensor->mesh_tensor()).append_to(sender_ct);
+    }
 
     tt::tt_metal::KernelDescriptor reader{
         .kernel_source = std::string(kernel_dir) + "dataflow/reader_relay_chunk_scan.cpp",
@@ -675,20 +634,6 @@ tt::tt_metal::ProgramDescriptor build_program(
     tt::tt_metal::KernelDescriptor relay_compute{
         .kernel_source = std::string(kernel_dir) + "compute/relay_core.cpp",
         .core_ranges = relay_set,
-        .compile_time_args =
-            {cb_e,
-             cb_b,
-             cb_ein,
-             cb_eout,
-             kt,
-             cb_ein_exact,
-             cb_identity,
-             cb_fe,
-             cb_fb,
-             cb_p,
-             cb_p_exact,
-             cb_ctl,
-             relay_heads},
         .config = std::move(relay_compute_config),
     };
     tt::tt_metal::KernelDescriptor sender{
@@ -702,6 +647,33 @@ tt::tt_metal::ProgramDescriptor build_program(
                 .processor = tt::tt_metal::DataMovementProcessor::RISCV_0, .noc = tt::tt_metal::NOC::NOC_0},
     };
 
+    const auto [use_slab, limit, scale, offset] = kda_factory_detail::slab_kernel_args(
+        slab ? &in.initial_state : nullptr, attrs.slab_index_scale, attrs.slab_index_offset);
+    for (auto* kernel : {&reader, &relay_reader, &relay_writer, &sender}) {
+        auto& args = kernel->named_compile_time_args;
+        args.emplace_back("slab", kernel == &reader ? 0u : use_slab);
+        args.emplace_back("stored_heads", stored_heads);
+        args.emplace_back("slab_index_word", chron_slot_bytes / sizeof(uint32_t));
+        args.emplace_back("slab_index_limit", limit);
+        args.emplace_back("slab_scale", scale);
+        args.emplace_back("slab_offset", offset);
+    }
+    for (auto* kernel : {&reader, &relay_reader, &sender}) {
+        kernel->named_compile_time_args.emplace_back("sp_size", sp_size);
+        kernel->named_compile_time_args.emplace_back("local_rows", attrs.local_rows);
+    }
+    for (auto* kernel : {&reader, &relay_reader}) {
+        kernel->named_compile_time_args.emplace_back("has_actual_end", uint32_t(in.actual_end.has_value()));
+    }
+    for (auto* kernel : {&relay_reader, &relay_writer, &relay_compute, &sender}) {
+        kernel->named_compile_time_args.emplace_back("relay_heads", relay_heads);
+    }
+    relay_reader.named_compile_time_args.emplace_back("cores_per_head", cores_per_head);
+    relay_reader.named_compile_time_args.emplace_back("core_chunks", core_chunks);
+    sender.named_compile_time_args.emplace_back("sender_slots", sender_slots);
+    sender.named_compile_time_args.emplace_back("packet_bytes", relay_chunk_scan_packet_bytes());
+    sender.named_compile_time_args.emplace_back("unicast_peers", uint32_t(unicast_peers));
+
     // The entry states' and final states' (and carries') arrivals.
     const auto [arrival_address, final_address] = attrs.semaphore_addresses;
     const auto append_gate_args = [&](tt::tt_metal::KernelDescriptor::RTArgList& args) {
@@ -713,7 +685,6 @@ tt::tt_metal::ProgramDescriptor build_program(
     };
     const auto append_chronology_args = [&](tt::tt_metal::KernelDescriptor::RTArgList& args) {
         args.push_back(in.actual_start.mesh_tensor());
-        args.push_back(slab_index.mesh_tensor());
         args.push_back(actual_end.mesh_tensor());
         args.push_back(sp_rank);
     };
@@ -736,6 +707,9 @@ tt::tt_metal::ProgramDescriptor build_program(
     // The relay cores: common, then per core its heads, each head's correction cores and its link's senders.
     tt::tt_metal::KernelDescriptor::RTArgList relay_reader_args;
     append_chronology_args(relay_reader_args);
+    if (slab) {
+        relay_reader_args.push_back(slab_index.mesh_tensor());
+    }
     for (const auto* tensor : {&in.packed, &in.initial_state, &in.final_e, &in.final_b, &in.landing}) {
         relay_reader_args.push_back(tensor->mesh_tensor());
     }
