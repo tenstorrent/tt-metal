@@ -11,6 +11,7 @@
 
 void kernel_main() {
     auto stick_size = get_arg(args::stick_size);
+    auto stick_stride = get_arg(args::stick_stride);  // bytes between consecutive sticks in the shard
     auto num_sticks = get_arg(args::num_sticks);
 
     Noc noc;
@@ -25,6 +26,6 @@ void kernel_main() {
         noc.async_read_barrier();
 
         src_dfb.push_back(1);
-        local_l1_read_offset += stick_size;
+        local_l1_read_offset += stick_stride;
     }
 }

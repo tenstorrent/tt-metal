@@ -204,6 +204,7 @@ set(TTNN_OP_DATA_MOVEMENT_SRCS
     gather/tosa/gather_tosa.cpp
     concat/device/concat_tiled_unaligned_program_factory.cpp
     common/synthesize_output_shard_spec.cpp
+    common/shard_extents.cpp
 )
 
 set(TTNN_OP_DATA_MOVEMENT_API_HEADERS

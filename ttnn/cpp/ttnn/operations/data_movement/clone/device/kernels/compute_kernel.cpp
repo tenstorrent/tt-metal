@@ -7,7 +7,7 @@
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/convenience.hpp"
 
 void kernel_main() {
-    constexpr auto num_tiles = get_arg(args::num_tiles);
+    const uint32_t num_tiles = get_arg(args::num_tiles);
     DataflowBuffer dfb_src_obj(dfb::src);
     DataflowBuffer dfb_dst_obj(dfb::dst);
 

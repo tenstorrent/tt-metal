@@ -10,22 +10,23 @@
 #include "ttnn/operations/data_movement/common/kernels/common.hpp"
 #include "experimental/kernel_args.h"
 
-// Writes a WIDTH_SHARDED/BLOCK_SHARDED input's untilized rows to a *differently-shard-typed*
-// WIDTH_SHARDED/BLOCK_SHARDED output (e.g. WIDTH -> BLOCK), unlike
-// writer_unary_unpad_batch_rows_sharded.cpp which assumes the output shard for this core lives
-// on the same physical core as the input shard (a same-core L1-to-L1 copy). Here the executing
-// core (owner of the input's column shard) may differ from the physically-owning core of the
-// output shard, so the destination is addressed via TensorAccessor + noc_async_write_sharded,
+// Writes a sharded input's untilized rows by global output row id to a sharded output whose rows
+// may live on another core: a *differently-shard-typed* WIDTH_SHARDED/BLOCK_SHARDED output (e.g.
+// WIDTH -> BLOCK), or an output of the same shard type whose shards are smaller than the input
+// shards. This is unlike writer_unary_unpad_batch_rows_sharded.cpp, which assumes the output shard
+// for this core lives on the same physical core as the input shard (a same-core L1-to-L1 copy).
+// Here the executing core (owner of the input shard) may differ from the physically-owning core of
+// the output shard, so the destination is addressed via TensorAccessor + noc_async_write_sharded,
 // which already derives the row->page multiplication (pages-per-row) from the *output* tensor's
-// own shard geometry - this kernel only needs to supply the logical row id and a byte offset for
-// the column shard (col_shard_id * writer_page_size), not a pre-multiplied page id.
+// own shard geometry - this kernel only needs to supply the logical row id and the byte offset of
+// the input shard's first column in the output row, not a pre-multiplied page id.
 void kernel_main() {
     auto num_padded_tiles_per_batch = get_arg(args::num_padded_tiles_per_batch);
     auto num_unpadded_rows_per_batch = get_arg(args::num_unpadded_rows_per_batch);
     auto padded_block_row_size_bytes = get_arg(args::padded_block_row_size_bytes);
     auto unpadded_block_row_size_bytes = get_arg(args::unpadded_block_row_size_bytes);
     auto batch = get_arg(args::batch);
-    auto col_byte_offset = get_arg(args::col_byte_offset);  // this core's output column-shard byte offset
+    auto col_byte_offset = get_arg(args::col_byte_offset);  // byte offset of this core's first column in an output row
     auto row_start_id = get_arg(args::row_start_id);        // this core's first absolute output row id
 
     // The destination's per-shard page size comes from the binding, which supplies the tensor's
