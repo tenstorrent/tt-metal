@@ -37,8 +37,8 @@ constexpr float SILU_BF16_UNSCALE = __builtin_ldexpf(1.0f, -SILU_BF16_SHIFT);  /
 // multiply-add in the very next slot, the compiler inserts an SFPNOP. A row is a chain of dependent multiply-adds. The
 // statements are ordered so that independent work sits between the dependent ones: the load of the next row and its
 // steps a, the constant loads, the predicated numerator and the increment of dst_reg. The steps a of the next row run
-// in this trip. Therefore, xl is carried to the next trip and the last trip reads one row past the face. Moving a
-// statement makes the kernel slower.
+// in this trip. Therefore, xl is carried to the next trip. The last trip has no next row and loads its own row again,
+// since the row after it lies past the face. Moving a statement makes the kernel slower.
 template <int ITERATIONS>
 inline void calculate_silu_bf16_dest() {
     const sfpi::vFloat log2e = 1.4426950216293334961f;
@@ -76,7 +76,7 @@ inline void calculate_silu_bf16_dest() {
         sfpi::vFloat y = sfpi::vConstFloatPrgm1 + sfpi::vConstFloatPrgm0 * nx;
         sfpi::dst_reg++;
         y = sfpi::vConstFloatPrgm2 + y * nx;
-        sfpi::vFloat xa = sfpi::dst_reg[0];
+        sfpi::vFloat xa = sfpi::dst_reg[d < ITERATIONS - 1 ? 0 : sfpi::SFP_DESTREG_COUNT - 1];
         sfpi::vFloat t = 1.0f + nx * y;
         sfpi::vFloat na = sfpi::setsgn(xa, 1 /*sgn*/);
         y = y + y * t;
@@ -147,8 +147,9 @@ sfpi_inline void silu_fp32_row_head() {
     TTI_SFPABS(0, p_sfpu::LREG6, p_sfpu::LREG6, 0);
 }
 
+// last is true for the last row of a call, which has no next row and loads its own row again.
 template <int CUR, int NEXT>
-sfpi_inline void silu_fp32_row_rest() {
+sfpi_inline void silu_fp32_row_rest(bool last) {
     TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LCONST_neg1, p_sfpu::LREG0, 0);
     TTI_SFPSETSGN(0, p_sfpu::LREG6, p_sfpu::LREG5, 0);
     TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LCONST_1, p_sfpu::LREG1, 0);
@@ -169,7 +170,11 @@ sfpi_inline void silu_fp32_row_rest() {
     TTI_SFPENCC(3, p_sfpu::LREG0, p_sfpu::LREG0, 10);
     // The negated divisor -(1 + e^-x) and its mantissa with exponent 127
     TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LCONST_neg1, p_sfpu::LCONST_neg1, p_sfpu::LREG0, 0);
-    TTI_SFPLOAD(NEXT, InstrModLoadStore::DEFAULT, ADDR_MOD_3, 2);
+    if (last) {
+        TTI_SFPLOAD(NEXT, InstrModLoadStore::DEFAULT, ADDR_MOD_3, 0);
+    } else {
+        TTI_SFPLOAD(NEXT, InstrModLoadStore::DEFAULT, ADDR_MOD_3, 2);
+    }
     TTI_SFPSETEXP(127, p_sfpu::LREG0, p_sfpu::LREG1, 1);
     TTI_SFPMAD(p_sfpu::LREG12, p_sfpu::LREG1, p_sfpu::LREG13, p_sfpu::LREG5, 0);
     TTI_SFPNOT(0, p_sfpu::LREG0, p_sfpu::LREG0, 0);
@@ -223,15 +228,15 @@ inline void calculate_silu_fp32_dest() {
         } else {
             silu_fp32_first_row_head<false>();
         }
-        silu_fp32_row_rest<p_sfpu::LREG4, p_sfpu::LREG7>();
+        silu_fp32_row_rest<p_sfpu::LREG4, p_sfpu::LREG7>(false);
         // The next row: x is already in place and needs no copy.
         silu_fp32_row_head<p_sfpu::LREG7, p_sfpu::LREG4>();
-        silu_fp32_row_rest<p_sfpu::LREG7, p_sfpu::LREG4>();
+        silu_fp32_row_rest<p_sfpu::LREG7, p_sfpu::LREG4>(d + 2 == ITERATIONS);
     }
     if constexpr (ITERATIONS % 2 == 1) {
         // An odd count ends with one more row of the first kind.
         silu_fp32_first_row_head<ITERATIONS == 1>();
-        silu_fp32_row_rest<p_sfpu::LREG4, p_sfpu::LREG7>();
+        silu_fp32_row_rest<p_sfpu::LREG4, p_sfpu::LREG7>(true);
     }
 }
 
