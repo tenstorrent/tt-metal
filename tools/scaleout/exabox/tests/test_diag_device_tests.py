@@ -967,12 +967,6 @@ class TestInstallSettings(unittest.TestCase):
         self.assertTrue(check.data["skipped_only"])
         self.assertFalse(self.run_partial("gddr_full").data.get("skipped_only"))
 
-    def test_a_noc_run_that_left_chips_wedged_says_to_reset(self):
-        check = self.run_partial("noc_integrity", rc=2)
-        self.assertEqual(check.status, FAIL)
-        self.assertIn("chips left wedged: reset the boards (tt-smi -glx_reset)", check.details)
-        self.assertNotIn("wedged", self.run_partial("gddr_full", rc=2).details)
-
 
 if __name__ == "__main__":
     unittest.main()

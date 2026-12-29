@@ -101,9 +101,9 @@ BMC_IP=... BMC_USER=... BMC_PASSWORD=... \
 |---|---|---|---|---|---|---|---|---|
 | `flash` | none | — | — | 2 reads, 30 s apart | — | yes, if installed and BMC credentials set | snapshot + 2 triage reads + 30 s + sys-triage | Quick ETH link health, the unit read as found |
 | `daily` | `tt-smi -glx_reset` × 2, then `-glx_reset` after the tests | eth_link_up + eth_bandwidth + gddr_fast (DRAM_TEST_FAST=1) + pcie_read + pcie_write + didt_runner_daily (~7 min) + the [galaxy load](#the-galaxy-load) at `daily`: `busbar` (two quiet bursts, CCL-mix chunks of 1, 2 and 3 min with math checks, the step load and the heavy chunk, about 14 min planned) + `links` (pair link test, sweep on a fault, fabric open/close) + HSC input-voltage and chip recount around the tests; ETH status after each reset | host_side + device_side, then the AER diff over the whole run (`pcie_aer`, the last phase) | — | yes, if installed | — | ~12 min + galaxy load (~24 min at `daily`, estimated) + triage + ~7 min (more when the DIDT screen fails; tier limit 120 min); over the 30-minute fleet wall | The scheduled fleet run |
-| `weekly` | `tt-smi -glx_reset` × 3, then `-glx_reset` after the tests | eth_link_up + eth_bandwidth + eth_data_integrity + noc_integrity + pcie_read + pcie_write + full gddr matrix (3 DramDeployment tests) + gddr_retention (pytest, ~42 s) + gddr_act_c3 (pytest, ~10.3 min) + fabric_all_gather_matmul_galaxy (pytest, ~1 min measured) + didt_runner_weekly (~18-28 min, up to its 120 min step timeout when ND chips get a VF sweep) + the galaxy load at `weekly` (~36 min planned) + HSC input-voltage and chip recount around the tests; ETH status after each reset; then `tt-smi -glx_reset`, a snapshot and the GDDR and eth tests that passed, again, then 3 more rounds of `tt-smi -glx_reset`, a snapshot and gddr_retention (~1.4 min each), so gddr_retention sees 5 boots | host_side + device_side, then the AER diff over the whole run (`pcie_aer`, the last phase) | — | yes, if installed | — | ~65 min + galaxy load (~46 min at `weekly`, estimated) + triage + ~7 min (up to ~3.5 h when DIDT screens fail; tier limit 240 min); over the 30-minute fleet wall | Every test, less often |
+| `weekly` | `tt-smi -glx_reset` × 3, then `-glx_reset` after the tests | eth_link_up + eth_bandwidth + eth_data_integrity + pcie_read + pcie_write + full gddr matrix (3 DramDeployment tests) + gddr_retention (pytest, ~42 s) + gddr_act_c3 (pytest, ~10.3 min) + fabric_all_gather_matmul_galaxy (pytest, ~1 min measured) + didt_runner_weekly (~49-50 min, up to its 120 min step timeout when ND chips get a VF sweep) + the galaxy load at `weekly` (~36 min planned) + HSC input-voltage and chip recount around the tests; ETH status after each reset; then `tt-smi -glx_reset`, a snapshot and the GDDR and eth tests that passed, again, then 3 more rounds of `tt-smi -glx_reset`, a snapshot and gddr_retention (~1.4 min each), so gddr_retention sees 5 boots | host_side + device_side, then the AER diff over the whole run (`pcie_aer`, the last phase) | — | yes, if installed | — | ~90 min + galaxy load (~46 min at `weekly`, estimated) + triage + ~7 min (up to ~3.5 h when DIDT screens fail; tier limit 240 min); over the 30-minute fleet wall | Every test, less often |
 | `full` | as `weekly` | as `weekly`, with gddr_act_all (pytest, ~25.5 min) in place of gddr_act_c3, which the retest after the reset runs again too, and the galaxy load at `full` (~104 min planned) | host_side + device_side, then the AER diff over the whole run (`pcie_aer`, the last phase) | yes | yes, if installed | yes, if installed and BMC credentials set | `weekly`'s other tests + ~30 min + galaxy load (~114 min at `full`, estimated) + triage + ~7 min + ETH status + sys-triage | A unit with an issue: everything, for the logs on its bug report |
-| `install` | `tt-smi -glx_reset`; `-glx_reset` and a snapshot before each further boot | full gddr matrix + gddr_retention + gddr_act_c3 (~10.3 min) + eth_link_up + eth_bandwidth (10 links per chip) + pcie_read_all + pcie_write_all (mem_bench, every MMIO chip), each on 5 boots (`--boots`), stopping at a failure; noc_integrity and didt_runner_install (~18-28 min) once, on the first boot | — | — | — | — | 5 × (gddr_act_c3 + the other per-boot tests + ~1.4 min reset and snapshot) + NOC + DIDT | Deployment qualification, by hand; see [The install tier](#the-install-tier) |
+| `install` | `tt-smi -glx_reset`; `-glx_reset` and a snapshot before each further boot | full gddr matrix + gddr_retention + gddr_act_c3 (~10.3 min) + eth_link_up + eth_bandwidth (10 links per chip) + pcie_read_all + pcie_write_all (mem_bench, every MMIO chip), each on 5 boots (`--boots`), stopping at a failure; didt_runner_install (~49-50 min, the NOC data integrity screens `nd:noc-from-*` included) once, on the first boot | — | — | — | — | 5 × (gddr_act_c3 + the other per-boot tests + ~1.4 min reset and snapshot) + DIDT | Deployment qualification, by hand; see [The install tier](#the-install-tier) |
 | `pre_bmc_reboot` | none | — | host_side + device_side | — | yes, if installed | yes, if installed and BMC credentials set | snapshot + triage + ~7 min + sys-triage | Collect data before a BMC reboot |
 | `post_bmc_reboot` | none | — | host_side + device_side | — | yes, if installed | yes, if installed and BMC credentials set | snapshot + triage + ~7 min + sys-triage | Collect data after a BMC reboot; for now the same as `pre_bmc_reboot` |
 
@@ -181,12 +181,12 @@ dump. It is run by hand at deployment, so the fleet harness
   the boots, as the deployment test stopped at its first failing iteration
   (`Tier.stop_at_failure`). `--boots N` changes the count; `--boots 1` runs
   each test once.
-- **NOC and DIDT run once,** on the first boot, after the per-boot tests.
-  `noc_integrity` (as in `weekly`) can leave chips wedged: exit code 2, which
-  its check names. The reset before the next boot, or the DIDT runner's own
-  reset, recovers them. `didt_runner_install` runs
-  `tests/didt/didt_runner.py --config install` last, because it resets before
-  each of its attempts. `--skip-reset` skips it.
+- **DIDT runs once,** on the first boot, after the per-boot tests.
+  `didt_runner_install` runs `tests/didt/didt_runner.py --config install`
+  last, because it resets before each of its attempts. Its config is
+  `weekly`'s, so it carries the NOC data integrity screens (`nd:noc-from-*`,
+  `tools/diagnostics/noc_integrity`), which replaced the deployment test's
+  C++ NOC test. `--skip-reset` skips it.
 - **ETH links.** The ETH tests get `ETH_TEST_EXPECTED_LINKS=10`: every chip
   must have its 10 links up. A count the caller exported wins, and
   `--eth-expected-links N` over both; `0` turns the count off for a partly
@@ -371,7 +371,7 @@ failed or however it exited, and reports no fault row of its own (no GDDR or PCI
 links that are down.
 
 `weekly`/`full` add `eth_data_integrity` (DRAM data sent over every link, compared
-on the far side) and `noc_integrity` (the same over each chip's NOC). `pcie_read` /
+on the far side); NOC data integrity is the DIDT runner's `nd:noc-from-*` screens (below). `pcie_read` /
 `pcie_write` run `mem_bench` and record GB/s in `data.gbps` (an error or a missing
 binary FAILs; the rate is not judged). Failed eth tests name each link end (BDF,
 UBB/ASIC, channel, port) in `details` and `data.links`, and the chips in `parts`.
@@ -398,9 +398,12 @@ recorded as FAIL, the same trap as the zero-match gtest filters above.
 **The DIDT runner.** `daily` then runs `didt_runner_daily`, and `weekly` and `full` `didt_runner_weekly`, the last device test before
 the galaxy load: each runs [`tests/didt/didt_runner.py`](../../../../tests/didt/README.md) with that tier's config
 from `tests/didt/runner_configs/`. `daily` is the minimal matmul screen (1000 iterations on the full galaxy mesh,
-determinism checked every 50); `weekly` is every DIDT ND/hang screen. A failing screen gets its fallbacks: a rerun
+determinism checked every 50); `weekly` is every DIDT ND/hang screen, then the NOC data integrity screens
+(`nd:noc-from-*`, the gtests of the C++ tool `tools/diagnostics/noc_integrity`). A failing screen gets its
+fallbacks: a rerun
 at `TT_MM_THROTTLE_PERF=5`, and a rerun of each failing chip alone (or, for the per-chip multicast screens, a
-throttled rerun after a hang). A chip-alone rerun after a hang resets with `tt-smi -glx_reset`: the shipped daily
+throttled rerun after a hang; for the NOC screens only the VF sweep, which sweeps their non-determinism, while
+a NOC hang is reported as HANG and not swept). A chip-alone rerun after a hang resets with `tt-smi -glx_reset`: the shipped daily
 config says `tt-smi -r` (right on other systems), so the runner gets a copy of it in the logs dir with that one
 command changed; the runner recounts the chips after every reset. The runner resets the galaxy before each of its
 attempts, which is why it runs after the gtests and pytests, and why `--skip-reset` skips it (SKIP). Its output is
@@ -410,8 +413,9 @@ runner exits 0, its `status.json` exists, at least one screen passed and none fa
 `status.json` or ran nothing is a FAIL. `passed` / `failed` count screens. The step has its own timeout (45 min
 daily, 120 min weekly): the runner gets SIGTERM, which stops its workloads, then SIGKILL.
 
-**Time.** Measured on BH galaxies: `didt_runner_daily` ~7 min when it passes; `didt_runner_weekly` ~28 min when
-every screen passes, plus one full-mesh VF sweep per step with new ND chips (each chip is swept once per run, and all
+**Time.** Measured on BH galaxies: `didt_runner_daily` ~7 min when it passes; `didt_runner_weekly` ~49-50 min when
+every screen passes, 22.6-23.3 min of it the 5 NOC screens with their resets (a Prefill galaxy, 18 Dec: `nd:noc-from-eth-unicast` ~2 min, `nd:noc-from-tensix-unicast` ~8.5 min, `nd:noc-from-tensix-multicast` ~6 min, `nd:noc-from-eth-multicast` ~1.8 min, `nd:noc-from-host-multicast` ~4.9 min). A NOC
+hang adds up to ~5 min (the test's launch wait, or less when the chip stops answering MMIO), plus one full-mesh VF sweep per step with new ND chips (each chip is swept once per run, and all
 sweeping in the run stops at 45 min, `budget_s`). `run_health_check.py`'s tier limits (`TIER_TIMEOUT_MINUTES`:
 daily 120 min, weekly and deploy 270, full 360) cover the runner's whole step timeout and the galaxy load after it.
 The fleet's 30-minute wall does not cover either: the fleet caller must raise its timeout, or a failing unit's
@@ -1039,7 +1043,7 @@ eth_data_integrity) that failed its link count, chips up with fewer links than `
 F30: it measured no link's bandwidth. On a box without its QSFP cables (a single debug Galaxy) every chip misses its
 QSFP links; the eth_links_up snapshot check, which leaves QSFP ports out, says whether an internal link is down too.
 
-Not detected yet, so no row: F17 (numeric errors at a marginal Vmin; graded as F19) and F23 (GDDR address alias; graded as F21).
+Not detected yet, so no row: F17 (numeric errors at a marginal Vmin; graded as F19), F23 (GDDR address alias; graded as F21) and F29 (NOC data errors; the DIDT runner's NOC screens find them, graded as F19).
 
 ## sys-triage phase
 

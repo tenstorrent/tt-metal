@@ -155,7 +155,6 @@ _WEEKLY = Tier(
         "eth_link_up",
         "eth_bandwidth",
         "eth_data_integrity",
-        "noc_integrity",
         "pcie_read",
         "pcie_write",
         "fabric_all_gather_matmul_galaxy",
@@ -178,7 +177,7 @@ _WEEKLY = Tier(
     erisc_debug=True,
 )
 
-# The deployment test's per-iteration tests, in its order less NOC; each runs on every boot of an install run.
+# The deployment test's per-iteration tests, in its order; each runs on every boot of an install run.
 _INSTALL_BOOT_TESTS = (
     "gddr_full",
     "gddr_retention",
@@ -236,13 +235,13 @@ TIERS: dict[str, Tier] = {
     # The deployment qualification, run by hand: it replaces tests/tt_metal/tt_metal/deployment/test_runner.sh, now a
     # shim onto it. Tests only: no load, links, post-test reset, triage, ETH status, QSFP, firmware, AER or ERISC debug
     # steps. Every per-boot test runs on INSTALL_BOOTS boots (the first run, then a retest round per boot, each after
-    # -glx_reset and a snapshot); a failure ends the rounds. NOC and DIDT run once, on the first boot: NOC can leave
-    # chips wedged, which the next boot's reset or the DIDT runner's own recovers, and the DIDT runner goes last
-    # because it resets before each of its attempts. PCIe is measured on every MMIO chip, and every chip must have
-    # its 10 ETH links up.
+    # -glx_reset and a snapshot); a failure ends the rounds. DIDT runs once, on the first boot, and goes last
+    # because it resets before each of its attempts; its install config carries the NOC data integrity screens
+    # (nd:noc-from-*, tools/diagnostics/noc_integrity), which replaced the deployment C++ NOC test. PCIe is measured
+    # on every MMIO chip, and every chip must have its 10 ETH links up.
     "install": Tier(
         resets=("-glx_reset",),
-        tests=(*_INSTALL_BOOT_TESTS, "noc_integrity", "didt_runner_install"),
+        tests=(*_INSTALL_BOOT_TESTS, "didt_runner_install"),
         retest=_INSTALL_BOOT_TESTS,
         retest_boots=tuple((t, INSTALL_BOOTS) for t in _INSTALL_BOOT_TESTS),
         eth_expected_links=10,

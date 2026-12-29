@@ -36,7 +36,6 @@ from .model import FAIL, PASS, SKIP, WARN, Check, Phase, setup_error
 ETH_LINK_UP = "eth_link_up"
 ETH_BANDWIDTH = "eth_bandwidth"
 ETH_DATA_INTEGRITY = "eth_data_integrity"
-NOC_INTEGRITY = "noc_integrity"
 PCIE_READ = "pcie_read"
 PCIE_WRITE = "pcie_write"
 PCIE_READ_ALL = "pcie_read_all"
@@ -76,8 +75,6 @@ TESTS = {
     ETH_LINK_UP: {"filter": "*TensixDeploymentEthernet*LinkUp", "env": SLOW_DISPATCH, "ip": "eth"},
     ETH_BANDWIDTH: {"filter": "*TensixDeploymentEthernet*Bandwidth*", "env": SLOW_DISPATCH, "ip": "eth"},
     ETH_DATA_INTEGRITY: {"filter": "*TensixDeploymentEthernet03DataIntegrityDram", "env": SLOW_DISPATCH, "ip": "eth"},
-    # Exit code 2: the NOC tests left chips wedged (EXIT_DEVICES_LEFT_OPEN in noc/test_noc_data_integrity.cpp).
-    NOC_INTEGRITY: {"filter": "*TensixDeploymentNoc*", "env": SLOW_DISPATCH, "ip": "asic", "wedged_rc": 2},
     GDDR_FAST: {
         "filter": "*DramDeployment_PersistentOptimalWorkersAllDramBanks",
         "env": {"DRAM_TEST_FAST": "1"},
@@ -204,8 +201,10 @@ PYTESTS = {
 # fallbacks (daily: throttle, pin_core; weekly: throttle on a hang, a full-mesh VF sweep of the ND chips), and a
 # status.json naming each failing chip by BDF, tray and ASIC. The runner resets the galaxy before each of its attempts.
 # Measured on BH galaxies: the daily config (minimal matmul, 1000 iterations) ~7 min when it passes; the weekly config
-# (8 screens) ~18-28 min when everything passes, up to 45 min more when chips need a VF sweep (budget_s bounds all
-# sweeping in the run). timeout_s bounds a wedged run; the fleet harness's own 30-minute wall still applies.
+# (9 DIDT screens, then the 5 NOC integrity screens, ~23 min with their resets) ~49-50 min when everything passes, up
+# to 45 min more when chips need a VF sweep (budget_s bounds all sweeping in the run), and up to ~5 min more when a NOC
+# screen hangs (its launch wait, or at once when a chip stops answering MMIO; not swept). timeout_s bounds a wedged
+# run; the fleet harness's own 30-minute wall still applies.
 DIDT_RUNNER = "tests/didt/didt_runner.py"
 # The runner configs a health check may start: its --config argument is looked up here, never passed on as given.
 DIDT_CONFIGS = {"daily": "daily", "weekly": "weekly", "install": "install"}
@@ -1015,8 +1014,6 @@ def run_tests(
             )
         else:
             data_missing = []
-        if rc == spec.get("wedged_rc"):
-            details += " chips left wedged: reset the boards (tt-smi -glx_reset) before running anything else on them"
         telemetry_record.mark("test", name, edge="end", status=status, rc=rc)
         suffix = f"({dt:.1f}s)"
         if status != PASS:

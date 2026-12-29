@@ -43,13 +43,6 @@ from ttml.models.nanogpt import NanoGPTConfig, create_nanogpt
 from ttml.modules import AbstractModuleBase, LinearLayer, LoraBlocks, LoraConfig, LoraLinear, LoraModel, RunMode
 
 
-@pytest.fixture(autouse=True)
-def _reset_graph_for_requires_device(request):
-    yield
-    if request.node.get_closest_marker("requires_device") is not None:
-        ttml.autograd.AutoContext.get_instance().reset_graph()
-
-
 # =============================================================================
 # Fixtures
 # =============================================================================
@@ -873,7 +866,10 @@ def test_lora_blocks_and_model_config_validation(expect_error):
     with expect_error(ValueError, "no block is adapted"):
         LoraBlocks((32, 16), (False, False))
 
-    # LoraModel validates config before freezing model parameters.
+    # LoraConfig copies target_blocks defensively; LoraModel re-validates mutated configs and compiles regexes before
+    # freezing any base parameter.
+    import re
+
     frozen = []
 
     class _FakeParam:
@@ -887,11 +883,63 @@ def test_lora_blocks_and_model_config_validation(expect_error):
         def named_modules(self):
             return []
 
+    caller_blocks = {"q_proj": LoraBlocks((32,), (True,))}
+    cfg = LoraConfig(rank=4, target_modules=["q_proj"], target_blocks=caller_blocks)
+    caller_blocks["q_proj"] = "mutated"  # type: ignore[assignment]
+    assert isinstance(cfg.target_blocks["q_proj"], LoraBlocks)
+
+    mutated_targets = LoraConfig(rank=4, target_modules=["q_proj"])
+    mutated_targets.target_modules = "q_proj"  # type: ignore[assignment]
     with expect_error(TypeError, "target_modules"):
-        LoraModel(_FakeBase(), LoraConfig(rank=4, target_modules="q_proj"))  # type: ignore[arg-type]
-    with expect_error(TypeError, "target_blocks"):
-        LoraModel(_FakeBase(), LoraConfig(rank=4, target_modules=["q_proj"], target_blocks={"q_proj": "bad"}))  # type: ignore[dict-item]
+        LoraModel(_FakeBase(), mutated_targets)
+
+    mutated_blocks = LoraConfig(rank=4, target_modules=["q_proj"])
+    mutated_blocks.target_blocks["q_proj"] = "bad"  # type: ignore[assignment]
+    with expect_error(TypeError, "LoraBlocks"):
+        LoraModel(_FakeBase(), mutated_blocks)
+
+    with expect_error(re.error, "unterminated character set"):
+        LoraModel(_FakeBase(), LoraConfig(rank=4, target_modules=["[unclosed"]))
+    with expect_error(re.error, "unterminated character set"):
+        LoraModel(
+            _FakeBase(),
+            LoraConfig(rank=4, target_modules=["q_proj"], target_blocks={"[unclosed": LoraBlocks((32,), (True,))}),
+        )
     assert not frozen, "invalid LoraConfig must fail before freezing base parameters"
+
+
+@pytest.mark.parametrize(
+    "kwargs, error, message",
+    [
+        ({"rank": 0}, ValueError, "rank must be positive"),
+        ({"rank": -1}, ValueError, "rank must be positive"),
+        ({"rank": True}, TypeError, "rank must be int"),
+        ({"rank": 4.5}, TypeError, "rank must be int"),
+        ({"alpha": 0}, ValueError, "alpha must be a finite positive"),
+        ({"alpha": float("inf")}, ValueError, "alpha must be a finite positive"),
+        ({"alpha": float("nan")}, ValueError, "alpha must be a finite positive"),
+        ({"alpha": True}, ValueError, "alpha must be a finite positive"),
+        ({"lora_dropout": -0.1}, ValueError, r"in \[0, 1\)"),
+        ({"lora_dropout": 1.0}, ValueError, r"in \[0, 1\)"),
+        ({"lora_dropout": float("nan")}, ValueError, "must be finite"),
+        ({"lora_dropout": False}, TypeError, "must be a finite real number"),
+        ({"use_rslora": 1}, TypeError, "use_rslora must be bool"),
+        ({"is_bias_trainable": 1}, TypeError, "is_bias_trainable must be bool"),
+        ({"verbose": 1}, TypeError, "verbose must be bool"),
+        ({"target_modules": "q_proj"}, TypeError, "target_modules"),
+        ({"target_modules": [""]}, ValueError, "non-empty strings"),
+        ({"trainable_modules": "norm"}, TypeError, "trainable_modules"),
+        ({"trainable_modules": [""]}, ValueError, "non-empty strings"),
+        ({"target_blocks": ["bad"]}, TypeError, "target_blocks"),
+        ({"target_blocks": {123: LoraBlocks((32,), (True,))}}, TypeError, "keys must be str"),
+        ({"target_blocks": {"": LoraBlocks((32,), (True,))}}, ValueError, "keys must be non-empty strings"),
+        ({"target_blocks": {"q_proj": "bad"}}, TypeError, "LoraBlocks"),
+        ({"target_blocks": {"q_proj": None}}, TypeError, "LoraBlocks"),
+    ],
+)
+def test_lora_config_validates_fields(expect_error, kwargs, error, message):
+    with expect_error(error, message):
+        LoraConfig(**kwargs)
 
 
 def test_lora_model_refuses_deepseek_mlp_and_expert_projections(expect_error):
@@ -1119,6 +1167,30 @@ def test_unwrapped_qwen3_mlp_keeps_fused_swiglu_and_leaf_fsdp_falls_back(monkeyp
 
 
 @pytest.mark.requires_device
+def test_lora_linear_blocks_must_be_the_declared_segments(expect_error):
+    """On a ``LinearLayer`` that declares fused segments, ``LoraBlocks`` must be those segments, as on a
+    column-parallel layer: other rows would give each projection's adapter another projection's rows."""
+    segments = (("q", 32), ("k", 16), ("v", 16))
+    config = LoraConfig(rank=4, alpha=8.0)
+    LoraLinear(
+        LinearLayer(64, 64, has_bias=False, fused_segments=segments),
+        config,
+        LoraBlocks((32, 16, 16), (True, False, True)),
+    )
+    for rows in ((16, 32, 16), (32, 32)):
+        with expect_error(
+            ValueError, r"need the layer to declare the same fused_segments \(it declares \(32, 16, 16\)\)"
+        ):
+            LoraLinear(
+                LinearLayer(64, 64, has_bias=False, fused_segments=segments),
+                config,
+                LoraBlocks(rows, (True,) * len(rows)),
+            )
+    # A layer that declares no segments takes the blocks as given.
+    LoraLinear(LinearLayer(64, 64, has_bias=False), config, LoraBlocks((16, 32, 16), (True, False, True)))
+
+
+@pytest.mark.requires_device
 def test_overlapping_target_blocks_patterns_are_refused(expect_error):
     class _TwoLinears(AbstractModuleBase):
         def __init__(self):
@@ -1136,11 +1208,6 @@ def test_overlapping_target_blocks_patterns_are_refused(expect_error):
     )
     with expect_error(ValueError, "multiple target_blocks"):
         LoraModel(_TwoLinears(), cfg)
-    with expect_error(TypeError, "LoraBlocks"):
-        LoraModel(
-            _TwoLinears(),
-            LoraConfig(rank=4, alpha=8.0, target_modules=[r"qkv_linear"], target_blocks={r"qkv_linear": None}),  # type: ignore[dict-item]
-        )
     with expect_error(ValueError, "matched no layer"):
         LoraModel(
             _TwoLinears(),

@@ -80,7 +80,7 @@ class TestInstallTier(unittest.TestCase):
 
     def test_runs_the_deployment_tests(self):
         tier = TIERS["install"]
-        self.assertEqual(set(tier.tests), {*self.PER_BOOT, "noc_integrity", "didt_runner_install"})
+        self.assertEqual(set(tier.tests), {*self.PER_BOOT, "didt_runner_install"})
         self.assertEqual(tier.tests[-1], "didt_runner_install")
 
     def test_every_per_boot_test_runs_on_every_boot(self):
@@ -89,9 +89,8 @@ class TestInstallTier(unittest.TestCase):
         self.assertEqual(dict(tier.retest_boots), {t: INSTALL_BOOTS for t in self.PER_BOOT})
         self.assertEqual(INSTALL_BOOTS, 5)
 
-    def test_noc_and_didt_run_once(self):
-        for name in ("noc_integrity", "didt_runner_install"):
-            self.assertNotIn(name, TIERS["install"].retest)
+    def test_didt_runs_once(self):
+        self.assertNotIn("didt_runner_install", TIERS["install"].retest)
 
     def test_skipped_testcases_fail_install_only(self):
         self.assertEqual({name for name, tier in TIERS.items() if tier.skipped_fails}, {"install"})
@@ -264,7 +263,7 @@ class TestDiagRunnerCli(unittest.TestCase):
         runs = self._boots_run(report)
         for name in TIERS["install"].retest:
             self.assertEqual(runs[name], 5, name)
-        self.assertEqual((runs["noc_integrity"], runs["didt_runner_install"]), (1, 1))
+        self.assertEqual(runs["didt_runner_install"], 1)
         self.assertEqual(report["retest_boots"], {n: 5 for n in TIERS["install"].retest})
         self.assertEqual(report["eth_expected_links"], 10)
 
@@ -432,7 +431,7 @@ class TestStageOrder(unittest.TestCase):
                 t = TIERS[name]
                 self.assertTrue(t.eth_after_reset)
                 self.assertTrue({"eth_link_up", "eth_bandwidth", "pcie_read", "pcie_write"} <= set(t.tests))
-        self.assertTrue({"eth_data_integrity", "noc_integrity"} <= set(TIERS["weekly"].tests))
+        self.assertIn("eth_data_integrity", TIERS["weekly"].tests)
         self.assertEqual(TIERS["full"].retest[1], "gddr_act_all")
         self.assertFalse(TIERS["flash"].eth_after_reset)
 
