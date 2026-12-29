@@ -21,6 +21,7 @@
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
 #include "cpp/ttnn/operations/data_movement/common/kernels/common.hpp"
+#include "ttnn/cpp/ttnn/kernel_lib/l1_helpers.hpp"
 #include "experimental/kernel_args.h"
 #include "internal/local_mem/address_access.h"
 #include "ttnn/cpp/ttnn/kernel_lib/l1_helpers.hpp"
@@ -65,7 +66,7 @@ void kernel_main() {
             // l1_write_addr itself, so the addressing is unchanged -- get_ptr() only exposes the start
             // of the run.
             const auto in0_lock = cb_in0.scoped_write_lock(single_block_size * has_rows);
-            // Raw address: the walk does alignment math on it and feeds tt_memmove / the raw-address fill helper.
+            // Raw address: the walk does alignment math on it and feeds tt_memmove / fill_l1_range.
             uint32_t l1_write_addr =
                 static_cast<uint32_t>(local_mem::detail::AddressAccess::address(in0_lock.get_ptr()));
 

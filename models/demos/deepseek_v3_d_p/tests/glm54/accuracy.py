@@ -4,7 +4,7 @@
 """GLM-5.4 accuracy bars and the one check that applies them.
 
 Every GLM-5.4 accuracy assertion goes through ``check``: the shared ``measure_accuracy``
-(``tests/measure/accuracy.py``: shape and finiteness first, then PCC and NRMSE), plus the fitted gain
+(``tt_py_test_utils_common/measure/accuracy.py``: shape and finiteness first, then PCC and NRMSE), plus the fitted gain
 ``<actual, expected> / <expected, expected>`` where a bar gates it. PCC cannot see a uniform scale error
 (1 - PCC ~ NRMSE^2 / 2), and NRMSE barely sees one under a few percent of noise (sqrt(3%^2 + 0.8%^2) = 3.1%),
 while the gain averages the noise away and moves by the scale error itself.
@@ -20,7 +20,7 @@ from dataclasses import dataclass
 
 import torch
 
-from models.demos.deepseek_v3_d_p.tests.measure.accuracy import measure_accuracy, pcc
+from tt_py_test_utils_common.measure.accuracy import measure_accuracy, pcc
 
 
 @dataclass(frozen=True)
