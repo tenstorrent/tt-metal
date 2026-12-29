@@ -590,7 +590,7 @@ def _one_row_pack_config(kernel, output_format, tiles):
             input_dimensions,
             input_format=formats.input_format,
         )
-        templates += [input_dim, UNPACKER_ENGINE_SEL()]
+        templates += [input_dim, UNPACKER_ENGINE_SEL(), NARROW_ROW()]
     config = create_test_or_perf_config(
         is_perf=False,
         run_types=[PerfRunType.L1_TO_L1],
