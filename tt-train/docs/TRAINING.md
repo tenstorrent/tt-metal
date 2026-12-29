@@ -40,7 +40,7 @@ training_config:
   model_source: meta-llama/Llama-3.2-1B   # a HuggingFace directory or hub id, as in GRPO
   seed: 0                           # TrainingConfig's default: 42
   batch_size: 8                     # global: data parallel splits it, so it divides by the data-parallel devices
-  validation_batch_size: 8          # by default half of batch_size
+  validation_batch_size: 8          # by default batch_size
   max_steps: 30                     # and/or num_epochs: the run ends at whichever comes first, as in train.py
   gradient_accumulation_steps: 1
   eval_every: 10                    # validate every N steps (0: never); TrainingConfig's default: 200
@@ -62,6 +62,7 @@ training_config:
       save_last: true
       resume_state: false           # also save the dcp state a run resumes from (a tt checkpoint is that state)
       keep_last: null               # keep the newest N
+      fresh: false                  # true: clear prior checkpoints in checkpoint_dir instead of resuming or refusing
 transformer_config:
   model_type: null                  # built-in architecture override (llama, qwen3); null: config.json's own
   runner_type: default              # memory_efficient: gradient checkpointing (recompute each block in backward)
@@ -117,11 +118,12 @@ parameter_names=None) -> HfSpec`. See [Bringing up a model](#bringing-up-a-model
 ### The data
 
 A dataset provider turns `sft_config.data` into tokenized examples: `input_ids` and `labels`, the next-token target of each
-position, `-100` on the prompt. Its factory is `factory(options, tokenizer, max_sequence_length)`; it may also have
-`metadata()`, which each checkpoint records as `dataset_metadata.json`, and `Options`, a `ttml.jobs.Block` subclass
-(`extra="forbid"`, `allow_inf_nan=False`; or `ttml.jobs.EmptyOptions` when it takes none, also supported on model and
-loss providers): `sft_config.data.options` is then checked against it before anything is downloaded, and an unknown key
-is refused. `TrainingJob(dataset=...)` takes a provider object directly. The built-in providers declare their options; they
+position, `-100` on the prompt. Its factory is `factory(options, tokenizer, max_sequence_length)`, where `options` is
+the parsed instance of the factory's required `Options` attribute — a `ttml.jobs.Block` subclass (`extra="forbid"`,
+`allow_inf_nan=False`) or `ttml.jobs.EmptyOptions` when it takes no options (required on registered model providers,
+dataset providers, and losses alike, and checked before anything is downloaded). A provider may also implement
+`metadata()`, which each checkpoint records as `dataset_metadata.json`. `TrainingJob(dataset=...)` takes a provider
+object directly. The built-in providers declare their options; they
 tokenize the prompt and the response apart, take the loss on the response and its EOS only, and drop examples longer
 than `max_sequence_length`, logging how many. Each takes `max_train_examples` and `max_validation_examples`, and:
 
@@ -147,10 +149,10 @@ The other keys are the optimizer's own.
 
 ## Plug-ins
 
-Code outside ttml (a bring-up's repository, a service's) registers its components in a plug-in: a module that
-registers them when imported, or a function that registers them when called. `ttml.jobs.load_plugins` loads
-plug-ins from three places, each once per process, and `TrainingJob.setup` calls it before anything else, so a plug-in
-that fails to load fails the setup (`PluginError`, naming it):
+Code outside ttml (a bring-up's repository, a service's) registers its components in a plug-in: a Python module that
+registers them when imported. `ttml.jobs.load_plugins` imports
+plug-ins from three places, each once per process, and `read_config` / `TrainingJob.setup` call it before validating
+a config, so a plug-in that fails to load fails fast (`PluginError`, naming it):
 
 - installed packages, through the entry-point group `ttml.jobs.plugins`. Installing the package (into a
   service's image, say) is all it takes:
@@ -158,11 +160,10 @@ that fails to load fails the setup (`PluginError`, naming it):
   ```toml
   # the plug-in package's pyproject.toml
   [project.entry-points."ttml.jobs.plugins"]
-  my_bringup = "my_bringup.ttml_plugin"   # a module; "my_bringup.ttml_plugin:register" names a function in it
+  my_bringup = "my_bringup.ttml_plugin"
   ```
 
-- `$TTML_JOBS_PLUGINS`: `module` or `module:function` entries, comma-separated, for code on `sys.path` that
-  isn't installed;
+- `$TTML_JOBS_PLUGINS`: comma-separated dotted module names, for code on `sys.path` that isn't installed;
 - the caller: `load_plugins(["my_bringup.ttml_plugin"])`, or `--plugin my_bringup.ttml_plugin` on the command line.
 
 A plug-in that provides every component:
@@ -172,7 +173,14 @@ A plug-in that provides every component:
 import ttml
 from dataclasses import replace
 
-from ttml.jobs import InMemoryProvider, register_dataset_provider, register_loss, register_model_provider
+from ttml.jobs import (
+    Block,
+    EmptyOptions,
+    InMemoryProvider,
+    register_dataset_provider,
+    register_loss,
+    register_model_provider,
+)
 from ttml.jobs.model import HfModelProvider
 
 
@@ -185,9 +193,26 @@ class Store(HfModelProvider):
         super().__init__(replace(settings, name=fetch(settings.name)), mesh)
 
 
+class MyLossOptions(Block):
+    margin: float = 0.0
+
+
+def build_my_data(options, tokenizer, max_len):
+    return InMemoryProvider(load(options, tokenizer))
+
+
+build_my_data.Options = EmptyOptions
+
+
+def build_my_loss(options, context):
+    return my_loss(**options.model_dump())
+
+
+build_my_loss.Options = MyLossOptions
+
 register_model_provider("store", Store)
-register_dataset_provider("my_data", lambda options, tokenizer, max_len: InMemoryProvider(load(options, tokenizer)))
-register_loss("my_loss", lambda options, context: my_loss(**options))
+register_dataset_provider("my_data", build_my_data)
+register_loss("my_loss", build_my_loss)
 ttml.optimizers.register_optimizer(
     "MyOptimizer", lambda config, parameters: MyOptimizer(parameters, **{k: v for k, v in config.items() if k != "type"})
 )
@@ -263,22 +288,26 @@ a HuggingFace directory with
 | `trainer_state.json` | The step, its epoch, its train loss, its validation loss (null when the step wasn't validated), the format, the base model, the tt-metal build. |
 | `dataset_metadata.json` | `{"dataset_loader": "SST2" \| "Alpaca"}`: the prompt template the data was rendered with, which a server applies at inference. |
 
-A run that saves resume state (`format: tt`, or `peft`/`hf` with `resume_state: true`) and whose `checkpoint_dir` holds
-a committed checkpoint (`trainer_state.json` and a complete `state/`) resumes from the newest one, if the run that
-saved it matches the config in what the state means; the state's header records it, and `setup` compares it before a
-device opens, naming every field that differs:
+Each run owns its `checkpoint_dir`. A run that saves resume state (`format: tt`, or `peft`/`hf` with
+`resume_state: true`) and whose newest committed checkpoint holds a complete `state/` resumes from it if the run that
+saved it matches the config; otherwise—or when `checkpoint_dir` already holds complete checkpoints with no resumable
+state—`setup` refuses the directory before a device opens unless `checkpoint.fresh: true` clears the prior checkpoints
+first (a `model_source` inside `checkpoint_dir` is always refused pre-device). The state header records the resume
+identity and `setup` names every field that differs:
 
 - the model: `training_config.model_source`, `sft_config.model` (`provider`, `revision`, `options`),
   `sft_config.lora` and `transformer_config.model_type`;
-- `training_config.precision` and the optimizer's structural fields (`type`, `amsgrad`, `kahan_summation`,
-  `param_groups` modules, SGD momentum presence, and `MuonWithAdamW`'s `adamw_modules` / nested sub-optimizer flags);
-- the data and its order: `sft_config.data` (`provider`, `options`, `shuffle`), `training_config.batch_size`,
+- `training_config.precision` and the optimizer's non-mutable fields (`type`, `amsgrad`, `kahan_summation`,
+  `param_groups` modules, SGD momentum presence, `MuonWithAdamW`'s `adamw_modules` / nested sub-optimizer flags, and
+  any custom registered-optimizer options);
+- the data and its order: `sft_config.data` (`provider`, `options`, `shuffle`, plus `examples_sha256` when passed
+  in-memory via `TrainingJob(dataset=...)`), `training_config.batch_size`,
   `gradient_accumulation_steps`, and `seed`, and `transformer_config.max_sequence_length`.
 
-Everything else may change on resume: the run's length, the validation and checkpoint cadence, the LR schedule, mutable
-optimizer hyperparameters (such as `lr` or `weight_decay`), the loss, clipping, the runner, the mesh. A
-state at or past the run's last step is reported: the run has nothing left to train. `keep_last` deletes all but the
-newest checkpoints after each save.
+Everything else may change on resume (and changed settings are logged on load): the run's length, the validation and
+checkpoint cadence, the LR schedule, mutable optimizer hyperparameters (such as `lr` or `weight_decay`), the loss,
+clipping, the runner, the mesh. A state at or past the run's last step is reported: the run has nothing left to train
+(set `checkpoint.fresh: true` to start over). `keep_last` deletes all but the newest checkpoints after each save.
 
 ## Callbacks
 

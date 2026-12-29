@@ -125,7 +125,8 @@ SFTTrainer(
 `trainer.step` is the number of optimizer steps taken, and `trainer.epoch` the 0-based epoch of the training data the
 last step trained on, as the train dataloader counts it (`InMemoryDataloader.epoch`, which a dcp checkpoint saves with
 the data position); a step whose micro-batches run past the end of an epoch is in the next one. `epoch` is `None` for
-a dataloader that counts no epochs.
+a dataloader that counts no epochs. `trainer.metrics` holds the latest recorded values (`train_loss` every step,
+`val_loss` and `val_step` on validation) and may be extended by callbacks.
 
 ---
 
@@ -392,7 +393,8 @@ for a complete DDP + LoRA example.
 `ttml.trainers.DcpCheckpointing` saves and resumes a run with
 [distributed checkpointing](DISTRIBUTED_CHECKPOINTING.md): the model, the optimizer state, the data position and every
 generator, on any mesh. `io.save(trainer, directory)` and `io.load(trainer, directory)` write and restore DCP state in
-a directory of your own (`ttml.jobs` keeps the state in `ckpt-step-<N>/state`).
+a directory of your own (`ttml.jobs` keeps the state in `ckpt-step-<N>/state`). Pass validated identity keys via
+`header=` and optional informational (non-validated) keys via `metadata=`.
 
 ```python
 import os
