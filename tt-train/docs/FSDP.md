@@ -96,7 +96,7 @@ def fully_shard(
     replicate: Sequence[str] = (),
     *,
     reduce_dtype: Optional[ttnn.DataType] = None,
-    fused_linear: bool = False,
+    fused_linear: bool = True,
 ) -> AbstractModuleBase
 ```
 
@@ -120,16 +120,15 @@ Wraps `module` in place and returns it. After the call:
 | `reshard_after_forward` | `True` | If `True`, weights are resharded between forward and backward to keep peak memory low; the backward-pre callback re-gathers just in time. If `False`, weights stay gathered between forward and backward — cheaper in CCL but uses more memory. |
 | `replicate` | `()` | Regex patterns of parameters to keep replicated instead of sharding, searched for (`re.search`) in each parameter's dotted name relative to `module`. See [Keeping parameters replicated](#keeping-parameters-replicated). |
 | `reduce_dtype` | `None` | The dtype the backward hook reduce-scatters gradients in: `ttnn.DataType.FLOAT32` sums and averages in fp32 and keeps the mean shard in fp32, so the next micro-batch adds to it in fp32. `None` takes `training_config.precision.reduce_dtype`, which `create_optimizer` stores, when the hook runs, as `ttml.sync_gradients` does. See [Gradient reduction in fp32](MIXED_PRECISION.md#gradient-reduction-in-fp32). |
-| `fused_linear` | `False` | If `True`, `LinearLayer`, `RowParallelLinear` and `ColumnParallelLinear` weights stay sharded in the forward and are gathered over fabric while the layer's matmul runs. See [Gathering linear weights inside the matmul](#gathering-linear-weights-inside-the-matmul-fused_linear). |
+| `fused_linear` | `True` | If `True`, `LinearLayer`, `RowParallelLinear` and `ColumnParallelLinear` weights stay sharded in the forward and are gathered over fabric while the layer's matmul runs. See [Gathering linear weights inside the matmul](#gathering-linear-weights-inside-the-matmul-fused_linear). |
 
 ### Gathering linear weights inside the matmul (`fused_linear`)
 
-By default every managed weight is all-gathered before the module's forward
-runs. With `fused_linear=True` the weights of `LinearLayer`,
-`RowParallelLinear` and `ColumnParallelLinear` modules stay sharded in the
-forward, and the layer calls `ttml.ops.linear.sharded_weight_linear`, which
-gathers the weight over fabric while the matmul runs, so the gather is hidden
-behind compute instead of preceding it:
+By default, eligible `LinearLayer`, `RowParallelLinear` and
+`ColumnParallelLinear` weights stay sharded in the forward. The layer calls
+`ttml.ops.linear.sharded_weight_linear`, which gathers the weight over fabric
+while the matmul runs. Other managed weights are gathered before forward.
+Set `fused_linear=False` to opt out; the following explicitly enables fusion:
 
 ```python
 for block in model.blocks:

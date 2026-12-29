@@ -96,6 +96,31 @@ class TestFusedLinearOnTPxFSDP:
         assert block.down.weight._fsdp_fused_dim == -2
         assert tuple(block.down.weight.peek_tensor().shape()) == (1, 1, FEATURES // fsdp_size, FEATURES // tp_size)
 
+    def test_sequence_parallel_takes_precedence_by_default(self):
+        from ttml.modules import ColumnParallelLinear, RowParallelLinear
+
+        column = ColumnParallelLinear(FEATURES, FEATURES, sequence_parallel=True)
+        row = RowParallelLinear(FEATURES, FEATURES, sequence_parallel=True)
+        for layer in (column, row):
+            ttml.fsdp.fully_shard(layer)
+            assert layer.fused_sequence_parallel
+            assert ttml.fsdp.fused_linear_parameters(layer) == []
+
+        # An eligible non-SP-fused weight (e.g. replicate_input=False) still takes FSDP fusion by default.
+        local = ColumnParallelLinear(FEATURES, FEATURES, sequence_parallel=True, replicate_input=False)
+        ttml.fsdp.fully_shard(local)
+        assert not local.fused_sequence_parallel
+        assert ttml.fsdp.fused_linear_parameters(local) == ["weight"]
+
+        # Disabling SP fusion before wrapping makes SP weights eligible for FSDP fusion.
+        opted_out_col = ColumnParallelLinear(FEATURES, FEATURES, sequence_parallel=True)
+        opted_out_row = RowParallelLinear(FEATURES, FEATURES, sequence_parallel=True)
+        for layer in (opted_out_col, opted_out_row):
+            layer.fused_sequence_parallel = False
+            ttml.fsdp.fully_shard(layer)
+            assert not layer.fused_sequence_parallel
+            assert ttml.fsdp.fused_linear_parameters(layer) == ["weight"]
+
     def test_fused_matmul_gathers_the_tp_shard_along_the_fsdp_axis(self, monkeypatch):
         tp_size, fsdp_size = self.mesh.axis_size("tp"), self.mesh.axis_size("fsdp")
         block = _build_tp_block()
