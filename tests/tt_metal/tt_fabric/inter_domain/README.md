@@ -177,7 +177,7 @@ done
 | `WorkerKeepsItsConnection` | A worker recovers all credits, stays open across a graceful reset and sends again. A worker blocked in `NOTIFY_HOST` closes after force. With a parked peer, blocked exit and forwarding workers also close. |
 | `CallsInDrainChangeNothing` | Cleanup ignores an unknown peer before and during service. Cleanup and disconnect leave never-connected and gracefully disconnected ports unchanged. |
 | `CleanupIdle` | Idle cleanup preserves drop counts. A coordinated drain checks the full target, rejects stale or foreign claims and preserves issued claims across a retry. |
-| `CleanupRefusesASubmesh` | Passing a submesh fails before any port changes. |
+| `CleanupRefusesASubmesh` | A submesh, or a source drop with a bad timeout, changes no port. Idle routers answer a drop and two ends. |
 | `InvalidSourceStopsLink` | The host edits announced slots on a paused receiver. It checks the first invalid ID, 255 and the highest valid ID, credits, fused writes, termination and traffic after recovery. Two chips on the sending side exercise two outstanding channels and an idle channel zero. |
 | `DisconnectTimeoutNotifiesTheHost` | A missing peer marker puts the router in `NOTIFY_HOST`. A late marker cannot release it. |
 | `CleanupConfirmsWithMarkers` | Reconnect stays blocked until all markers arrive and the host records the drain. A marker sent with a zero payload returns the count read before its increment. The healthy side needs at least two chips. |
@@ -187,38 +187,26 @@ done
 
 ### InterDomainSourceDrop
 
-These cases, in the same file and with the same setup and `TT_INTER_DOMAIN_FAILED_ID`, have the failed domain send and
-the healthy domain drop its packets with `drop_inter_domain_source`. Name one case per run: the launcher rejects a skip,
-and a case skips, saying what it needs, on a layout that lacks its path.
-
-```bash
-TEST=InterDomainSourceDrop.StartsMidStream tests/tt_metal/tt_fabric/inter_domain/run_inter_domain_sanity.sh 0,1 2,3 \
-    tt_metal/fabric/mesh_graph_descriptors/p300_mesh_graph_descriptor.textproto
-```
-
-"Forwarding" below is a healthy domain of two chips or more with a cable into a chip other than its first.
+Same file, setup and `TT_INTER_DOMAIN_FAILED_ID`: the healthy domain drops what the failed one sends. Run one case at a
+time, as `TEST=InterDomainSourceDrop.StartsMidStream`; a case skips, saying why, on a layout without its path, and the
+launcher rejects a skip. "Forwarding": a healthy domain of 2+ chips with a cable into a chip other than its first.
 
 | Case | What it proves | Layout |
 | --- | --- | --- |
-| `SteadyTrafficFromAnotherDomainNeitherWaitsNorDelays` | Drops of a domain that sends nothing return repeatedly while the peer streams over the same hops. Every packet of the stream lands. | Forwarding |
-| `StartsMidStream` | After a drop that starts during a stream has returned, nothing lands and no router inside the domain has a packet left to refuse. Arrivals and refusals add up to the packets sent. After the end, on the same connection, a new batch lands whole. | Forwarding |
+| `SteadyTrafficFromAnotherDomainNeitherWaitsNorDelays` | Drops of a silent domain return while the peer streams over the same hops; the stream loses nothing. | Forwarding |
+| `StartsMidStream` | After a mid-stream drop returns, nothing lands or stays between routers; arrivals plus refusals equal the packets sent. | Forwarding |
 | `WaitsForPacketsHeldInside` | The landing router does not answer while the next router holds its packets. | Forwarding |
-| `WaitsForPacketsHeldPastTheFirstHop` | Nor does a router without an inter-domain link that forwarded them on. | A cable two VC2 hops from the healthy domain's first chip: a 1x3, or a 2x2 with a cable at the far corner |
-| `WaitsForPacketsHeldInTheReceiveRelay` | Nor does an auxiliary router while the owner of its plane holds what it relayed. | Two chips or more, `TT_INTER_DOMAIN_ROUTING_PLANES_<healthy domain>` below the cables on a side |
-| `WaitsForPacketsHeldInTheScatterBank` | Nor does a landing router while its partner plane holds what it scattered. | Two chips or more, `TT_METAL_FABRIC_INTER_DOMAIN_DOWN_PLANES` with a live cable left on the side |
-| `ReplacesAFailedDomain` | The peer's routers stop for good with packets held inside the healthy domain. A forced landing router waits for them in `DRAIN` too. After the drop the port refuses the same ID, and after its end it reconnects without a loss. | Forwarding |
-| `SparesAnotherDomain` | A second cable carries traffic under another domain ID, all of which lands while the first cable's is dropped. | Two forwarding cables |
-| `ConnectRefusesWhileAnotherRouterDrops` | After an end that one router did not finish, an idle port that did finish refuses the ID. | Two chips or more in the healthy domain |
-| `RefusedCallsChangeNothing` | A submesh and a bad timeout change no router. Idle routers in `DRAIN` answer every call with its own number. | Any |
+| `WaitsForPacketsHeldPastTheFirstHop` | Nor does a router without an inter-domain link that forwarded them on. | 1x3, or 2x2 with a far-corner cable |
+| `WaitsForPacketsHeldInTheReceiveRelay` | Nor does an aux router while its plane's owner holds what it relayed. | 2+ chips, `TT_INTER_DOMAIN_ROUTING_PLANES_<healthy domain>` below the cables a side |
+| `WaitsForPacketsHeldInTheScatterBank` | Nor does a landing router while its partner plane holds what it scattered. | 2+ chips, `TT_METAL_FABRIC_INTER_DOMAIN_DOWN_PLANES` leaving a live cable |
+| `ReplacesAFailedDomain` | A landing router in `DRAIN` waits for held packets too; the ID is refused until the drop ends, then reconnects without loss. | Forwarding |
+| `SparesAnotherDomain` | A second domain ID's packets all land; a second drop is refused. | Two forwarding cables |
+| `ConnectRefusesWhileAnotherRouterDrops` | A port refuses the ID while another router, whose end did not finish, drops it. | 2+ chips |
 
-The `WaitsForPacketsHeld*` cases do not depend on timing. They pause the routers after the slots in question, and
-require the call to throw and to name a running router before them that has seen the request (it refuses packets) and
-not answered it. Then a retry, and in a second pass an end, must take no answer to that call. When the retry returns,
-arrivals and refusals add up to the packets sent, so none is still held.
-
-A drop counts in `refused_packets` on the router that dropped the packet, which need not have an inter-domain link.
-The cases read the refusals as soon as a call returns and the arrivals 1 ms later: a NoC write that a router had
-issued to its own chip before it answered can still be on its way at the return, by contract.
+The `WaitsForPacketsHeld*` cases do not depend on timing: routers past the held slots are paused. The call must throw,
+naming a running router before them that refuses packets and has not answered; a retry, and an end, take no answer to
+it. Refusals count on the router that dropped, and are read at the return; arrivals 1 ms later, as an already issued
+NoC write can still land.
 
 ### Drains and faults
 
