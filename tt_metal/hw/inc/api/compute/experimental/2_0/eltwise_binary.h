@@ -136,7 +136,8 @@ ALWI void mul_init(LLKOperand<AFormat, AShape> a, LLKOperand<BFormat, BShape> b,
     detail::binary_init<EltwiseBinaryType::ELWMUL>(a, b, acc_to_dest);
 }
 
-// detail::tile_address (absolute per-tile L1 base) lives in llk_operand.h -- shared by every block op.
+// detail::tile_address (the per-tile L1 "where" of an operand) lives in each architecture's
+// experimental/2_0/llk_operand_arch.h (reached through llk_operand.h) -- shared by every block op.
 
 // clang-format off
 /**

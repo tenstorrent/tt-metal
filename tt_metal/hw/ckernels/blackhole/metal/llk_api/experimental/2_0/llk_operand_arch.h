@@ -68,6 +68,7 @@ ALWI bool contiguous([[maybe_unused]] LLKOperand<Format, Shape> op) {
  * compute_kernel_hw_startup(a, b, out) must already have programmed the formats. Only operand A is needed at
  * init (A.shape == B.shape is assumed, enforced at add_tiles).
  * Blackhole only: Quasar programs operand B's buffer descriptor at init, so it needs the two-operand form.
+ * New code should call the two-operand add_init(a, b), which is the portable form (Blackhole and Quasar).
  *
  * | Param Type | Name           | Description                              | Type                   | Valid Range | Required |
  * |------------|----------------|------------------------------------------|------------------------|-------------|----------|
@@ -87,6 +88,7 @@ ALWI void add_init(LLKOperand<AFormat, AShape> a, bool acc_to_dest = false) {
  * compute_kernel_hw_startup(a, b, out) must already have programmed the formats. Only operand A is needed at
  * init (A.shape == B.shape is assumed, enforced at sub_tiles).
  * Blackhole only: Quasar programs operand B's buffer descriptor at init, so it needs the two-operand form.
+ * New code should call the two-operand sub_init(a, b), which is the portable form (Blackhole and Quasar).
  *
  * | Param Type | Name           | Description                              | Type                   | Valid Range | Required |
  * |------------|----------------|------------------------------------------|------------------------|-------------|----------|
@@ -106,6 +108,7 @@ ALWI void sub_init(LLKOperand<AFormat, AShape> a, bool acc_to_dest = false) {
  * compute_kernel_hw_startup(a, b, out) must already have programmed the formats. Only operand A is needed at
  * init (A.shape == B.shape is assumed, enforced at mul_tiles).
  * Blackhole only: Quasar programs operand B's buffer descriptor at init, so it needs the two-operand form.
+ * New code should call the two-operand mul_init(a, b), which is the portable form (Blackhole and Quasar).
  *
  * | Param Type | Name           | Description                              | Type                   | Valid Range | Required |
  * |------------|----------------|------------------------------------------|------------------------|-------------|----------|
@@ -124,6 +127,8 @@ ALWI void mul_init(LLKOperand<AFormat, AShape> a, bool acc_to_dest = false) {
  * Paired init for any_tiles_bcast (generic op/dim). Configures MATH + the AB unpacker; call before
  * any_tiles_bcast. compute_kernel_hw_startup(a, b, out) must already have run. Geometry comes from operand
  * A (A.shape == B.shape assumed for the non-broadcast dims).
+ * Blackhole only. New code should call the two-operand bcast_init<op, dim>(a, b), which is the portable form
+ * (Blackhole and Quasar).
  *
  * | Param Type | Name      | Description                                                  | Type              | Valid Range | Required |
  * |------------|-----------|--------------------------------------------------------------|-------------------|-------------|----------|
