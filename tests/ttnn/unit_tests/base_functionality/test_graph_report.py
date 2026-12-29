@@ -9172,3 +9172,51 @@ def test_multihost_graph_report(request):
             f"no tensor argument summarized as mesh_coords=all {num_devices}; first one: "
             f"{tensor_arguments[0] if tensor_arguments else None}"
         )
+
+
+def test_graph_report_after_closing_metal_env_mesh_keeps_cluster_descriptor(tmp_path, monkeypatch):
+    """Ending a graph capture after closing a MetalEnv mesh succeeds and keeps cluster_descriptor without leaking temp files."""
+    umd_tmp = tmp_path / "umd_tmp"
+    umd_tmp.mkdir()
+    monkeypatch.setenv("TMPDIR", str(umd_tmp))
+    report_path = tmp_path / "after_close.json"
+    env = ttnn.MetalEnv(mock_cluster_desc_path="wormhole_N150.yaml")
+    ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
+    try:
+        mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 1), env=env)
+        try:
+            x = ttnn.from_torch(
+                torch.zeros((32, 32), dtype=torch.bfloat16),
+                layout=ttnn.TILE_LAYOUT,
+                device=mesh,
+            )
+            del x
+        finally:
+            ttnn.close_mesh_device(mesh)
+    finally:
+        # env is still alive here, while the mesh-owned MetalContext was destroyed by close_mesh_device.
+        ttnn.graph.end_graph_capture_to_file(str(report_path))
+
+    report = json.loads(report_path.read_text())
+    assert report.get("cluster_descriptor"), "expected cluster_descriptor captured while the device was open"
+    assert list(umd_tmp.glob("umd_*")) == [], "graph capture should not serialize cluster descriptors to temp files"
+
+
+def test_host_only_graph_report_does_not_initialize_default_context(tmp_path):
+    """Ending a host-only graph capture with no live context does not implicitly create the default context."""
+    import subprocess
+
+    report_path = tmp_path / "host_only.json"
+    script = (
+        "import json, pathlib, ttnn\n"
+        f"report_path = pathlib.Path({str(report_path)!r})\n"
+        "ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)\n"
+        "ttnn.graph.end_graph_capture_to_file(str(report_path))\n"
+        "report = json.loads(report_path.read_text())\n"
+        "assert 'cluster_descriptor' not in report, report.keys()\n"
+        "env = ttnn.MetalEnv(mock_cluster_desc_path='wormhole_N150.yaml')\n"
+        "mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 1), env=env)\n"
+        "ttnn.close_mesh_device(mesh)\n"
+    )
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"

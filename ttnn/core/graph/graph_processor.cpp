@@ -9,7 +9,7 @@
 #include "ttnn/core.hpp"
 #include "ttnn/common/guard.hpp"
 #include "ttnn/tensor/tensor_utils.hpp"
-#include "ttnn/cluster.hpp"
+#include <internal/cluster.hpp>
 #include "ttnn/reports.hpp"
 #include <tt_metal/impl/version.hpp>
 #include <boost/algorithm/string/replace.hpp>
@@ -134,22 +134,6 @@ uint64_t current_time_ns() {
         .count();
 }
 
-// Get cluster descriptor YAML content
-// Note: Only called during report generation (offline), not on hot path
-std::string get_cluster_descriptor_content() {
-    std::string descriptor_path = ttnn::cluster::serialize_cluster_descriptor();
-    if (descriptor_path.empty()) {
-        return "";
-    }
-    std::ifstream file(descriptor_path);
-    if (!file.is_open()) {
-        return "";
-    }
-    std::stringstream buffer;
-    buffer << file.rdbuf();
-    return buffer.str();
-}
-
 // Get mesh coordinate mapping from generated/fabric/ directory for the current rank.
 // Matches control_plane naming: physical_chip_mesh_coordinate_mapping_<rank+1>_of_<world_size>.yaml
 // Note: Only called during report generation (offline), not on hot path
@@ -249,6 +233,9 @@ void GraphProcessor::track_device(const tt::tt_metal::IDevice* device) {
     // device_id with no entry in the report's devices. A device whose object was already destroyed can't be detected.
     if (!has_readable_allocator(*device)) {
         return;
+    }
+    if (captured_cluster_descriptor_.empty()) {
+        captured_cluster_descriptor_ = tt::tt_metal::internal::serialize_cluster_descriptor(*device);
     }
 
     // Capture device info now - the device may not be available when report is generated
@@ -1210,6 +1197,7 @@ void GraphProcessor::begin_capture(RunMode mode) {
     graph.clear();
     buffer_id_to_counter.clear();
     captured_device_info.clear();
+    captured_cluster_descriptor_.clear();
     captured_sub_device_managers.clear();
     warned_unresolved_placement = false;
     captured_mesh_devices.clear();
@@ -1299,10 +1287,9 @@ nlohmann::json GraphProcessor::get_report() const {
     metadata[kReportGitDirty] = tt::tt_metal::kGitDirty;
     report[kReportMetadata] = metadata;
 
-    // Cluster descriptor (YAML content) - always try, returns empty if unavailable
-    std::string cluster_desc = get_cluster_descriptor_content();
-    if (!cluster_desc.empty()) {
-        report["cluster_descriptor"] = cluster_desc;
+    // Cluster descriptor (YAML content), captured while a tracked device was open.
+    if (!captured_cluster_descriptor_.empty()) {
+        report["cluster_descriptor"] = captured_cluster_descriptor_;
     }
 
     // Mesh coordinate mapping (from generated/fabric/, current rank only)
