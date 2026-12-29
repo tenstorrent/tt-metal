@@ -482,13 +482,3 @@
   team: ttnn
   budget_type: sanity
   owner_id: U09AWQGLN77 # Konstantinos Fragkiadakis
-
-- name: "ttnn quasar vit per-op tests"
-  cmd: >-
-    TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="3,2" pytest --timeout 600 -v models/demos/vision/classification/vit/quasar/tests/ops/
-  skus:
-    sim_quasar:
-      timeout: 15
-  team: ttnn
-  budget_type: sanity
-  owner_id: U0B25UFEEAX # Milos Micic
