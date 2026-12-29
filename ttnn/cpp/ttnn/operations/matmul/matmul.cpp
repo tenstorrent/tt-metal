@@ -510,6 +510,15 @@ static ttnn::Tensor bound_matmul(
             input_tensor_b.logical_shape());
     }
 
+    // A post-processed bias is added after the product has been written into the output, so a shared buffer
+    // would add the product twice.
+    if (optional_output_tensor.has_value() && bias.has_value() && optional_output_tensor->is_allocated() &&
+        bias->is_allocated()) {
+        TT_FATAL(
+            optional_output_tensor->buffer() != bias->buffer(),
+            "linear: optional_output_tensor must not alias the bias buffer");
+    }
+
     // An operand that can't be rebuilt keeps its tile grid, so its peers keep theirs too: rebuilding only one side of
     // the shared K (or N, for the bias) dim would leave the operands with different tile counts along it. An explicit
     // program config is sized for the operands' padded shapes, so with one they are all used as given too.
