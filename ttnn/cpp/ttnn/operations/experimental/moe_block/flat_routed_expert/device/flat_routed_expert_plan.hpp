@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <string>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -124,6 +125,35 @@ struct FlatRoutedExpertPlan {
     uint32_t down_h_buffers = 3;            // h buffers a down core
     float down_weight_ring_experts = 2.0f;  // the down weight ring: experts it holds (2 pinned, else 1.5)
     std::vector<uint32_t> down_columns_per_core, down_first_columns;  // per down core: its output columns, first one
+    // The down projection K split. A team of down_projection_k_split cores shares its output columns
+    // (down_columns_per_core): member s multiplies the h K tiles from down_k_first and sends each member the partials
+    // of the columns that one reduces. Without a relay the members split the team's columns evenly (the first take the
+    // remainder), reduce and write them. With down_writers < down_projection_k_split each member reduces one column,
+    // and member down_writers + w relays its column to member w, which writes both.
+    uint32_t down_projection_k_split = 1, down_writers = 1;
+    std::string down_projection_k_split_summary;  // the choice and its reason, for the MoE block's log
+    uint32_t down_k_tiles = 0;                    // K tiles a down core multiplies
+    static constexpr uint32_t down_rs_depth = 2;  // sub-blocks of partials in flight
+    std::vector<uint32_t> down_k_first, down_member, down_team;
+    std::vector<uint32_t> down_out_columns, down_out_first;  // the y columns a writer writes
+    std::vector<std::vector<uint32_t>> down_teams;           // [team][member]: the down core
+    uint32_t down_weight_blocks(uint32_t columns) const {
+        return down_k_tiles / down_k_block_tiles(columns, down_k_tiles);
+    }
+    bool down_relays() const { return down_writers < down_projection_k_split; }
+    // tiles of one landing buffer: a slot a member, then the relayed column
+    uint32_t down_landing_tiles(uint32_t out_columns) const {
+        return row_tiles_per_sub_block *
+               (down_relays() ? down_projection_k_split + 1 : down_projection_k_split * out_columns);
+    }
+    // Down cores that take the same kernels: the y writers first, in the order the combine counts them.
+    struct DownGroup {
+        bool writes_y;
+        uint32_t columns, out_columns;
+        std::vector<uint32_t> cores;
+    };
+    std::vector<DownGroup> down_groups() const;
+    uint32_t down_partial_offset = 0, down_reduce_offset = 0;
 
     // ---- the arena (per core, offsets aligned to kArenaUnitBytes)
     // the gate/up cores: weight ring at 0, x ring, h_local (CB 3), the pack CB (16); the down cores: weight ring at 0,
@@ -164,7 +194,7 @@ struct FlatRoutedExpertPlan {
     // each DRAM bank's anchor: its optimal worker core (gate/up cores are placed by their NOC0 hops from it)
     std::vector<Core> bank_anchor_cores;
     std::vector<Core> gate_up_cores, idle_gate_up_cores, x_feeder_cores, down_cores;
-    std::vector<Core> coordinator_cores;  // the core that holds the call's done words (the first down core)
+    std::vector<Core> coordinator_cores;  // the core that holds the call's done words (a chain's last down core)
     // the gate/up rectangles: x0, x1, y0, y1
     std::vector<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>> gate_up_rectangles;
     // the down chains: each down core's predecessor / successor, and the chains' first cores
@@ -190,6 +220,8 @@ struct FlatRoutedExpertPlan {
     uint32_t rectangle_of(const Core& c) const;
     // a down core's K-block (tiles) at its output columns
     static uint32_t down_k_block_tiles(uint32_t columns, uint32_t intermediate_tiles);
+    // Both projection rings can retain the same pinned expert across schedule entries.
+    bool down_weights_per_load() const;
 };
 
 // The expert schedule's sizes, from one place for the plan (CBs 6 / 7 in its arena) and the program factory (the

@@ -21,7 +21,10 @@
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/matmul.h"
 #include "api/compute/pack.h"
+#include "api/compute/tile_move_copy.h"
 #include "api/compute/pack_untilize.h"
+#include "api/compute/eltwise_binary.h"
+#include "api/compute/reconfig_data_format.h"
 #include "flat_options.hpp"
 #include "schedule_meta.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/dest_helpers.hpp"
@@ -32,6 +35,11 @@ constexpr uint32_t weight_cb = tt::CBIndex::c_1;
 constexpr uint32_t h_cb = tt::CBIndex::c_2;
 constexpr uint32_t schedule_cb = tt::CBIndex::c_6;
 constexpr uint32_t out_cb = tt::CBIndex::c_16;
+// With the K split the matmul packs the partials of the team's columns to CB 17, and the reduce sums the members' slots
+// of CB 18 into out_cb
+constexpr uint32_t k_split = flat_options::down_projection_k_split;
+constexpr uint32_t part_cb = tt::CBIndex::c_17, red_cb = tt::CBIndex::c_18;
+constexpr uint32_t mm_out_cb = k_split > 1 ? part_cb : out_cb;
 
 constexpr uint32_t row_tiles = flat_options::row_tiles_per_sub_block;
 constexpr uint32_t k_tiles = flat_options::intermediate_tiles;
@@ -74,16 +82,80 @@ FORCE_INLINE uint32_t slot_tile_offset(uint32_t slot) {
            block_tiles;
 }
 
+// Sums the members' partials of this core's reduced columns. A writer packs them row-major, next to the column its
+// partner relays (if any); a non-writer packs its one column as tiles for the relay.
+FORCE_INLINE void reduce_sub_block(uint32_t token_rows) {
+    constexpr bool writes_y = flat_options::down_writes_y;
+    constexpr bool takes_relay = flat_options::down_relays && writes_y;
+    constexpr uint32_t reduced = flat_options::down_reduced_columns;
+    constexpr uint32_t out_columns = writes_y ? flat_options::down_out_columns : reduced;
+    constexpr uint32_t slot_tiles = row_tiles * reduced, slots = k_split * slot_tiles;
+    constexpr uint32_t landing = slots + (flat_options::down_relays ? row_tiles : 0);
+    static_assert(k_split == 1 || (k_split % 2 == 0 && out_columns <= dest_tiles));
+    constexpr uint32_t rows_per_pass = out_columns <= dest_tiles ? dest_tiles / out_columns : 1;
+    cb_wait_front(red_cb, takes_relay ? slots : landing);
+    if constexpr (!writes_y) {
+        cb_reserve_back(out_cb, row_tiles);
+    }
+    reconfig_data_format(red_cb, red_cb);
+    pack_reconfig_data_format(out_cb);
+    if constexpr (writes_y) {
+        pack_untilize_dest_init<out_columns, out_columns>(out_cb);
+    }
+    for (uint32_t first = 0; first < token_rows; first += rows_per_pass) {
+        const uint32_t rows = token_rows - first < rows_per_pass ? token_rows - first : rows_per_pass;
+        tile_regs_acquire();
+        // Accumulate two partials per unpack: each output sees k_split / 2 pairs.
+        add_init(red_cb, red_cb, true);
+        for (uint32_t q = 0; q < k_split; q += 2) {
+            for (uint32_t c = 0; c < reduced; ++c) {
+                for (uint32_t r = 0; r < rows; ++r) {
+                    const uint32_t partial = q * slot_tiles + c * row_tiles + first + r;
+                    add_tiles(red_cb, red_cb, partial, partial + slot_tiles, r * out_columns + c);
+                }
+            }
+        }
+        if constexpr (takes_relay) {
+            copy_init(red_cb);
+            cb_wait_front(red_cb, landing);
+            for (uint32_t r = 0; r < rows; ++r) {
+                copy_tile(red_cb, slots + first + r, r * out_columns + reduced);
+            }
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t r = 0; r < rows; ++r) {
+            if constexpr (writes_y) {
+                cb_reserve_back(out_cb, out_columns);
+                pack_untilize_dest<out_columns, out_columns>(out_cb, 1, 0, r * out_columns);
+                cb_push_back(out_cb, out_columns);
+            } else {
+                pack_tile<true>(r, out_cb, first + r);
+            }
+        }
+        tile_regs_release();
+    }
+    if constexpr (writes_y) {
+        pack_untilize_uninit(out_cb);
+    } else {
+        cb_push_back(out_cb, row_tiles);
+    }
+    cb_pop_front(red_cb, landing);
+}
+
 template <bool row_major_y>
 void compute_schedule() {
+    // (with the K split the matmul packs partial tiles even with row-major y; the reduce untilizes)
+    uint32_t pending_rows = 0;
+    constexpr bool mm_rm = row_major_y && k_split == 1;
     // y columns per pass (DST holds dest_tiles outputs; the K loop runs once per pass over the same h and weights).
     // Row-major y: pack_untilize places pass c's columns at c x the pass width, so every pass has the same width.
     constexpr uint32_t pass_columns =
-        row_major_y ? largest_divisor(columns, dest_tiles) : (columns < dest_tiles ? columns : dest_tiles);
-    static_assert(!row_major_y || columns % pass_columns == 0);
+        mm_rm ? largest_divisor(columns, dest_tiles) : (columns < dest_tiles ? columns : dest_tiles);
+    static_assert(!mm_rm || columns % pass_columns == 0);
 
     constexpr bool batch_two_rows =
-        (row_tiles >= 2) && (2 * pass_columns <= dest_tiles) && (!row_major_y || pass_columns == columns);
+        (row_tiles >= 2) && (2 * pass_columns <= dest_tiles) && (!mm_rm || pass_columns == columns);
 #ifdef ARCH_BLACKHOLE
     // On Blackhole: matmul_block_k<true> (row MOP) with coalesced K runs for single-row passes.
     constexpr bool use_row_mop = !batch_two_rows;
@@ -94,9 +166,23 @@ void compute_schedule() {
     compute_kernel_hw_startup<SrcOrder::Reverse>(h_cb, weight_cb, out_cb);
     matmul_block_init<use_row_mop>(
         h_cb, weight_cb, false, pass_columns, configured_row_batch, batch_two_rows ? 1u : in0_block_k_tiles);
-    if constexpr (row_major_y) {
+    if constexpr (mm_rm) {
         pack_untilize_dest_init<pass_columns, columns>(out_cb);
     }
+    if constexpr (k_split > 1) {
+        pack_reconfig_data_format(part_cb);
+    }
+    auto restore_matmul = [&]() {
+        reconfig_data_format<SrcOrder::Reverse>(h_cb, weight_cb);
+        pack_reconfig_data_format(part_cb);
+        matmul_block_init<use_row_mop>(
+            h_cb,
+            weight_cb,
+            false,
+            pass_columns,
+            configured_row_batch,
+            configured_row_batch > 1 ? 1u : in0_block_k_tiles);
+    };
     cb_wait_front(schedule_cb, 1);
     auto page_word = [](uint32_t word) { return read_tile_value(schedule_cb, 0, word); };
     const uint32_t entries = page_word(schedule_page::kEntries);
@@ -122,13 +208,13 @@ void compute_schedule() {
         if constexpr (!stream_h) {
             cb_wait_front(h_cb, h_tiles);
         }
-        if constexpr (!row_major_y) {
-            cb_reserve_back(out_cb, row_tiles * columns);
+        if constexpr (!mm_rm) {
+            cb_reserve_back(mm_out_cb, row_tiles * columns);
         }
         for (uint32_t row = 0; row < rows;) {
             const uint32_t row_batch = (batch_two_rows && row + 2 <= rows) ? 2u : 1u;
             const bool last_row_batch = (row + row_batch == rows);
-            if constexpr (row_major_y && !batch_two_rows) {
+            if constexpr (mm_rm && !batch_two_rows) {
                 cb_reserve_back(out_cb, columns);
             }
             for (uint32_t first_column = 0; first_column < columns; first_column += pass_columns) {
@@ -209,7 +295,7 @@ void compute_schedule() {
                 }
                 tile_regs_commit();
                 tile_regs_wait();
-                if constexpr (row_major_y) {
+                if constexpr (mm_rm) {
                     if constexpr (batch_two_rows) {
                         for (uint32_t r = 0; r < row_batch; ++r) {
                             cb_reserve_back(out_cb, columns);
@@ -222,25 +308,45 @@ void compute_schedule() {
                 } else {
                     for (uint32_t r = 0; r < row_batch; ++r) {
                         for (uint32_t column = 0; column < width; ++column) {
-                            pack_tile<true>(r * width + column, out_cb, (row + r) * columns + first_column + column);
+                            const uint32_t c = first_column + column;
+                            if constexpr (k_split > 1) {
+                                pack_tile<true>(
+                                    r * width + column,
+                                    part_cb,
+                                    flat_options::partial_column_place(c) * row_tiles + row + r);
+                            } else {
+                                pack_tile<true>(r * width + column, out_cb, (row + r) * columns + c);
+                            }
                         }
                     }
                 }
                 tile_regs_release();
             }
-            if constexpr (row_major_y && !batch_two_rows) {
+            if constexpr (mm_rm && !batch_two_rows) {
                 cb_push_back(out_cb, columns);
             }
             row += row_batch;
         }
         cb_pop_front(h_cb, h_tiles);
-        if constexpr (!row_major_y) {
-            cb_push_back(out_cb, row_tiles * columns);
+        if constexpr (!mm_rm) {
+            cb_push_back(mm_out_cb, row_tiles * columns);
+        }
+        if constexpr (k_split > 1) {  // (the previous sub-block's reduce: its partials had a sub-block to travel)
+            if (done != 0) {
+                reduce_sub_block(pending_rows);
+                restore_matmul();
+            }
+            pending_rows = rows;
         }
         if (++sub_block == entry_sub_blocks) {
             sub_block = 0;
             ++entry;
             read_entry();
+        }
+    }
+    if constexpr (k_split > 1) {
+        if (total_sub_blocks != 0) {
+            reduce_sub_block(pending_rows);
         }
     }
     cb_pop_front(schedule_cb, 1);

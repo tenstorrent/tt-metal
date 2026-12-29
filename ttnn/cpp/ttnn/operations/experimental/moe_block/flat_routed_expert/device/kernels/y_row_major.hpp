@@ -76,6 +76,7 @@ template <uint32_t in_flight>
 struct State<true, in_flight> {
     uint32_t destinations = 0, slot_stride = 0, words = 0, writer_index = 0, table_address = 0, trailer_writers = 0;
     uint32_t cached_table_page = 0xFFFFFFFF;
+    uint32_t table_cur = 0, table_prefetched = 0xFFFFFFFF;
     uint32_t dest_x[kMaxDestinations], dest_y[kMaxDestinations], dest_first_slot[kMaxDestinations];
     uint32_t dest_slots[kMaxDestinations], dest_landed[kMaxDestinations];
     uint64_t dest_noc[kMaxDestinations];             // the destination's NoC address of L1 address 0
@@ -130,7 +131,7 @@ struct State<true, in_flight> {
     // after the last row: the grants this call consumed
     void finish() {
         for (uint32_t d = 0; d < destinations; ++d) {
-            grants_before[d] = grants_before[d] + rows_issued[d];
+            grants_before[d] = rows_issued[d];  // (rows_issued runs on from grants_before)
         }
     }
 };
@@ -172,6 +173,15 @@ struct RowMajorYWriter {
         base(get_read_ptr(out_cb)) {
         if constexpr (hands_off) {
             handoff.init();
+            // Absolute cursors: rows issued compare with the grants directly, slot offsets are L1 addresses of this
+            // writer's columns.
+            invalidate_l1_cache();
+            for (uint32_t d = 0; d < handoff.destinations; ++d) {
+                handoff.rows_issued[d] = handoff.grants_before[d];
+                handoff.dest_first_slot[d] += column_offset;
+                handoff.slot_offset[d] = handoff.dest_first_slot[d];
+                handoff.slot_end[d] += handoff.dest_first_slot[d];
+            }
         }
     }
     // after the last row
@@ -206,7 +216,10 @@ struct RowMajorYWriter {
         const uint32_t rows = tokens_left < 32 ? tokens_left : 32;
         const uint32_t first_row = schedule.first_row[issue_entry] + entry_row;
         if constexpr (hands_off) {
-            const UnitIssued unit = issue_handoff_unit(source, first_row, rows);
+            const uint32_t next_page = tokens_left > 32                     ? first_row / 32 + 1
+                                       : issue_entry + 1 < schedule.entries ? schedule.first_row[issue_entry + 1] / 32
+                                                                            : 0xFFFFFFFFu;
+            const UnitIssued unit = issue_handoff_unit(source, first_row, rows, next_page);
             if (unit == UnitIssued::None) {
                 return false;
             }
@@ -287,7 +300,7 @@ private:
     enum class UnitIssued { None, PartOfTile, WholeTile };
 
     // The L1 hand-off of the current row tile's next unit: its next rows while their destinations have granted slots.
-    UnitIssued issue_handoff_unit(uint32_t source, uint32_t first_row, uint32_t rows) {
+    UnitIssued issue_handoff_unit(uint32_t source, uint32_t first_row, uint32_t rows, uint32_t next_page) {
         namespace fmt = combine_formats;
         using namespace combine_handoff;
         auto& state = handoff;
@@ -303,8 +316,38 @@ private:
             return UnitIssued::WholeTile;
         }
         // this tile's table page: (destination, header word) per row
-        const uint32_t page = first_row / 32, table_l1 = state.words + kWordsTablePageBytes;
-        if (page != state.cached_table_page) {
+        const uint32_t page = first_row / 32;
+        uint32_t table_l1 = state.words + kWordsTablePageBytes;
+        if constexpr (flat_options::down_projection_k_split > 1) {
+            // While distributing a tile's rows, read the next page under its
+            // own transaction ID. The extra page fits after the trailers in
+            // the existing hand-off region (kWriterWordsRows in combine_host).
+            constexpr uint32_t kTableReadTrid = 9;
+            constexpr uint32_t next_slot = kWordsTrailerStageBytes + in_flight * 32 * fmt::kTrailerBytes;
+            static_assert(next_slot + kTablePageBytes <= 192 * 64);
+            uint32_t table_buf[2] = {table_l1, state.words + next_slot};
+            if (page != state.cached_table_page) {
+                const auto table = TensorAccessor(flat_acc::y_table, state.table_address, kTablePageBytes);
+                noc_async_read_barrier_with_trid(kTableReadTrid, y_noc);  // (the read-ahead, if any, has landed)
+                if (state.table_prefetched != page) {                     // (not the page read ahead: read it now)
+                    noc_async_read_set_trid(kTableReadTrid, y_noc);
+                    noc_async_read(table.get_noc_addr(page), table_buf[state.table_cur ^ 1], kTablePageBytes, y_noc);
+                    noc_async_read_set_trid(0, y_noc);
+                    noc_async_read_barrier_with_trid(kTableReadTrid, y_noc);
+                }
+                state.table_cur ^= 1;
+                state.cached_table_page = page;
+                if (next_page != 0xFFFFFFFFu) {
+                    noc_async_read_set_trid(kTableReadTrid, y_noc);
+                    noc_async_read(
+                        table.get_noc_addr(next_page), table_buf[state.table_cur ^ 1], kTablePageBytes, y_noc);
+                    noc_async_read_set_trid(0, y_noc);
+                }
+                state.table_prefetched = next_page;
+            }
+            table_l1 = table_buf[state.table_cur];
+
+        } else if (page != state.cached_table_page) {
             const auto table = TensorAccessor(flat_acc::y_table, state.table_address, kTablePageBytes);
             noc_async_read(table.get_noc_addr(page), table_l1, kTablePageBytes);
             noc_async_read_barrier();
@@ -315,16 +358,8 @@ private:
             unit_rows[d] = 0;
         }
         invalidate_l1_cache();
-        // the unit: the tile's next rows while their destinations have granted slots for them
-        uint32_t unit_end = state.tile_rows_issued;
-        for (; unit_end < rows; ++unit_end) {
-            const uint32_t d = table_destination(table_rows[2 * unit_end]);
-            if (state.grants[d] - state.grants_before[d] < state.rows_issued[d] + unit_rows[d] + 1) {
-                break;
-            }
-            ++unit_rows[d];
-        }
-        if (unit_end == state.tile_rows_issued) {
+        const uint32_t start_d = table_destination(table_rows[2 * state.tile_rows_issued]);
+        if (state.grants[start_d] == state.rows_issued[start_d]) {
             return UnitIssued::None;
         }
         // the trailers in flight, this writer's turns: 32 rows of a unit each. Row r's trailer is writer
@@ -332,14 +367,16 @@ private:
         const uint32_t first = state.tile_rows_issued;
         ASSERT(state.trailer_writers != 0);  // (set_flat_combine_report fills it: every y writer)
         const uint32_t first_owner = (first_row + first) % state.trailer_writers;
-        auto next_owner = [&](uint32_t owner) { return owner + 1 == state.trailer_writers ? 0 : owner + 1; };
         const uint32_t stage = state.words + kWordsTrailerStageBytes + unit * 32 * fmt::kTrailerBytes;
+        uint32_t next_trailer;
         {
             // Jump to this writer's first trailer, including partially granted tiles.
             const uint32_t delta = state.writer_index >= first_owner
                                        ? state.writer_index - first_owner
                                        : state.writer_index + state.trailer_writers - first_owner;
-            for (uint32_t row = first + delta; row < unit_end; row += state.trailer_writers) {
+            next_trailer = first + delta;
+            // (all the tile's remaining trailers: how many rows have grants is only known as they are sent)
+            for (uint32_t row = next_trailer; row < rows; row += state.trailer_writers) {
                 volatile tt_l1_ptr uint32_t* trailer =
                     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(stage + row * fmt::kTrailerBytes);
                 for (uint32_t word = 0; word < fmt::kTrailerBytes / 4; ++word) {
@@ -355,25 +392,33 @@ private:
             // taken at its home: the combine hangs)
             asm volatile("fence" ::: "memory");
         }
-        uint32_t owner = first_owner;
-        for (uint32_t row = first; row < unit_end; ++row, owner = next_owner(owner)) {
+        // One pass: the unit is the tile's next rows while their destinations have granted slots for them.
+        const uint32_t slot_stride = state.slot_stride;
+        uint32_t unit_end = first;
+        for (; unit_end < rows; ++unit_end) {
+            const uint32_t row = unit_end;
             const uint32_t d = table_destination(table_rows[2 * row]);
-            const uint32_t slot = state.dest_first_slot[d] + state.slot_offset[d];
-            const uint32_t next_offset = state.slot_offset[d] + state.slot_stride;
-            state.slot_offset[d] = next_offset == state.slot_end[d] ? 0 : next_offset;
+            if (state.grants[d] == state.rows_issued[d]) {
+                break;
+            }
             ++state.rows_issued[d];
+            ++unit_rows[d];
+            const uint32_t slot = state.slot_offset[d];
+            const uint32_t next_offset = slot + slot_stride;
+            state.slot_offset[d] = next_offset == state.slot_end[d] ? state.dest_first_slot[d] : next_offset;
             noc_async_write_one_packet_with_trid(
                 source + row * segment_bytes,
-                state.dest_noc[d] | (slot + column_offset),
+                state.dest_noc[d] | slot,
                 segment_bytes,
                 trid,
                 write_cmd_buf,
                 y_noc,
                 y_vc);
-            if (owner == state.writer_index) {  // its trailer, staged above, after the row's H bf16
+            if (row == next_trailer) {  // its trailer, staged above, after the row's H bf16
+                next_trailer += state.trailer_writers;
                 noc_async_write_one_packet_with_trid(
                     stage + row * fmt::kTrailerBytes,
-                    state.dest_noc[d] | (slot + hidden_tiles * 64),
+                    state.dest_noc[d] | (slot + hidden_tiles * 64 - column_offset),
                     fmt::kTrailerBytes,
                     trid,
                     write_cmd_buf,

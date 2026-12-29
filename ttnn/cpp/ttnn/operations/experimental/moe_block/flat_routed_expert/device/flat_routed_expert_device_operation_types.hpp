@@ -28,6 +28,11 @@ struct FlatLayoutOptions {
     // h's data format after gate/up (h_local on the gate/up cores, the down cores' h CB, the h chain between them):
     // bf16 (else bfp8, the default). Doubles h's L1 a buffer.
     bool h_bf16 = false;
+    // Down cores in teams of this many, each multiplying a slice of the down projection's K (the intermediate axis) and
+    // summing over the team: 1 none, kAutoDownProjectionKSplit the plan's choice from the shape. It changes the packed
+    // weights; a split needs row-major y.
+    static constexpr uint32_t kAutoDownProjectionKSplit = 0;
+    uint32_t down_projection_k_split = 1;
 
     // the tile bytes of x / h in these formats
     uint32_t x_tile() const { return tt::tile_size(x_bf16 ? tt::DataFormat::Float16_b : tt::DataFormat::Bfp8_b); }

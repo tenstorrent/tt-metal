@@ -108,8 +108,14 @@ class MoEBlock:
         logger.info(
             f"MoEBlock: accumulators {self.accumulators}, dispatch group {self.plan.l1.dispatch_group} ({self.plan.note})"
             + (f", the head in {self.row_blocks} row blocks" if self.row_blocks > 1 else "")
-            + (f", {self.splits} splits of {resources.config.split_tokens} tokens" if self.splits > 1 else "")
         )
+        tokens = resources.config.split_tokens
+        logger.info(
+            f"MOE_BLOCK_CHUNK_SPLITS: {self.splits} - {self.splits} calls of {tokens} tokens"
+            if self.splits > 1
+            else f"MOE_BLOCK_CHUNK_SPLITS: none - {tokens} tokens in one call"
+        )
+        logger.info(f"DOWN_PROJECTION_K_SPLIT: {self.plan.flat_plan.as_dict()['down_projection_k_split_summary']}")
         self.chunk_words = None  # (a padded chunk's scalars given as ints: two persistent device words, rewritten)
         self.chunk_words_values = None  # (the (start, end) chunk_words hold)
         self.meta_words = None  # (a forward given as host chunks: its metadata words, a persistent device tensor)

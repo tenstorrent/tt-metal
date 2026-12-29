@@ -72,6 +72,7 @@ struct FlatProgramHandles {
     std::vector<std::pair<tt::tt_metal::KernelHandle, tt::tt_metal::CoreCoord>> y_writers;
     uint32_t y_widx_arg = 0;    // the writers' own arg holding the writer index
     uint32_t y_report_arg = 0;  // the writers' report block's first arg (y_widx_arg + 1; kFlatReportArgs + L1 args)
+    uint32_t y_team_args = 0;   // args after the report block (a down projection K split's team)
 };
 
 // Every FlatAddr source's address of `tensors`, by FlatAddr (0 for an absent one).

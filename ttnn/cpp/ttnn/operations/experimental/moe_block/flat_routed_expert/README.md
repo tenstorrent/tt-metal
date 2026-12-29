@@ -84,7 +84,7 @@ The down cores are the free cores in row-major order (row by row, left to right)
 their east neighbours last. They are not picked by distance to DRAM: that would take exactly the anchor-side cores, and
 the combine places its ports on the cores the flat expert leaves free.
 
-Distance to DRAM is handled by where each down core's weights live: each core reads from the bank(s) nearest it,
+Distance to DRAM is handled by where each down core's weights live: each core reads from the bank(s) nearest it on NoC 1,
 aiming at an even column load across the banks (a target a bank; leftover entries may push a bank past it). Its bank pattern (`down_bank_pattern`) has one entry per
 bank, entry j naming the bank of its blocks k with k % banks == j - most cores name one bank in every entry, the rest a
 few nearby banks. In each bank the core's blocks sit in order from its region base (`down_weight_region_base`); the
@@ -93,6 +93,44 @@ exact layout is defined next to these fields in `flat_routed_expert_plan.hpp`.
 chip's DRAM endpoints (firmware) and harvesting place the banks' anchors - so a cache of packed weights is keyed on the
 plan's packing fields (`down_bank_patterns`, `down_weight_region_bases`, `down_weight_regions_per_bank`), not on the
 layout options.
+
+## The down projection K split
+
+A down core multiplies `intermediate` K tiles by its output columns, and the output columns do not always divide evenly
+over the down cores: K3's 112 over 32 cores leave the busiest with four, and more work than a gate/up core. With
+`down_projection_k_split` k, teams of k down cores share their output columns: each member multiplies one k-th of the K
+tiles by all of the team's columns, then the members exchange BF16 partials over NoC 0
+(`down_projection_k_split_reduce.hpp`) and each reduces its share of the columns.
+
+`choose_down_projection_k_split` (`flat_routed_expert_plan.cpp`) picks k from the shape. A core's load is its tile
+products a row tile. The even split over columns stays while its busiest down core has no more load than a gate/up core.
+Otherwise the plan takes the teams that lower the busiest core's load the most, then the fewest cores, then the smallest
+team. A team has at least five output columns: a core receives its K slice's h once for all of them, and with fewer it
+waits for h.
+
+| | gate/up load | down load, even split | choice | down load |
+|---|---|---|---|---|
+| K3 | 336 | 384 | 16 teams of 2, 7 columns | 336 |
+| GLM-5.3 | 384 | 384 | none | 384 |
+| K2.7 | 448 | 448 | none | 448 |
+
+The MoE block logs the choice when it is built, next to the block's own (unrelated) chunk splits:
+
+```
+MOE_BLOCK_CHUNK_SPLITS: none - 2560 tokens in one call
+DOWN_PROJECTION_K_SPLIT: 2 (auto) - 16 teams x 2 cores, 7 output columns a team; down load 384 -> 336, gate/up 336
+```
+
+The combine takes at most 32 y writers. With more down cores each member reduces one column, and half of
+them relay it to a partner that writes both. A split changes the packed down weights, so the packing keys include every
+core's first K tile and K length. It needs row-major y.
+
+## The down weights' NoC
+
+The down cores read their weights on NoC 1, one read at a time, so the gate/up weights have NoC 0's bank ports to
+themselves. `down_weight_reader.cpp` goes back to NoC 0 for a call whose loads average ten or more row tiles: past about
+that the chip waits on its math, not on DRAM, and the reads only slow the h chains on NoC 1. The choice is per call; the
+packed weights are the same either way.
 
 ## Roles and kernels (`device/kernels`)
 
@@ -139,6 +177,8 @@ a `TensorAccessorArgs` chain is offset-based), from index 0 of every data-moveme
 | Field | Default | Meaning |
 |---|---|---|
 | `arena_bytes` | -1 (the L1 bank) | the arena's L1 budget a core (the MoE block: the combine's arena, when the plan does not fit it as it is) |
+| `x_bf16`, `h_bf16` | false | Use BF16 for the tilized input or intermediate. |
+| `down_projection_k_split` | 1 | Down cores in teams of this many that split the intermediate axis; 0: chosen from the shape (what the MoE block passes). |
 
 ## Tests
 

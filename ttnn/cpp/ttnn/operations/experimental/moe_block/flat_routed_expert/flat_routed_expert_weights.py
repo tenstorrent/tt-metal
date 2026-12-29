@@ -64,7 +64,8 @@ def flat_weight_regions(W_l, lay, tile=32):
       [KBLK x (gate, up) x gate_up_pairs_per_core] tile pairs, or with 16-column units units_per_core unit tiles
       [gate | up] of 16 columns each;
     * down core d: per expert, per K-block of down_k_block_tiles(down_columns_per_core[d]) tiles, its
-      [K-block x down_columns_per_core[d]] columns from down_first_columns[d]. Block k goes to the bank in entry
+      [K-block x down_columns_per_core[d]] columns from down_first_columns[d] (with a down projection K split, the
+      K-blocks of its slice: down_k_tiles tiles from down_k_first[d]). Block k goes to the bank in entry
       k % dram_banks of the core's bank pattern (down_bank_patterns[d]: the bank(s) nearest the core); in each of its
       banks the core's blocks sit in order of k from its region base (down_weight_region_bases[d]), in regions of
       down_weight_region_tiles (the widest core's share of one bank), zero-padded. The layout follows the plan (the
@@ -99,16 +100,15 @@ def flat_weight_regions(W_l, lay, tile=32):
         regions.append(torch.cat(blocks))
     pcds, col0s = lay["down_columns_per_core"], lay["down_first_columns"]
 
+    # (a plan with a down projection K split gives each down core a contiguous slice of the intermediate axis)
+    kt = lay.get("down_k_tiles") or it
+    starts = lay.get("down_k_first") or [0] * lay["down_core_count"]
+    if len(starts) != lay["down_core_count"] or any(s < 0 or s + kt > it for s in starts):
+        raise ValueError("Invalid down projection K slices")
+
     def dreg(d):
-        p_ = pcds[d]
-        k_ = down_k_block_tiles(p_, it)
-        return torch.cat(
-            [
-                Wd_t[c * k_ : (c + 1) * k_, col0s[d] : col0s[d] + p_].reshape(-1, tile, tile)
-                for _, _, Wd_t in T_l
-                for c in range(it // k_)
-            ]
-        )
+        cols, ks = slice(col0s[d], col0s[d] + pcds[d]), slice(starts[d], starts[d] + kt)
+        return torch.cat([Wd_t[ks, cols].reshape(-1, tile, tile) for _, _, Wd_t in T_l])
 
     # down core d's block k goes to the bank in pattern entry k % banks. A core with c entries naming bank b takes c
     # consecutive regions there, from its region base u: regions (u .. u + c - 1) x banks + b (bank_sharded puts region
@@ -120,7 +120,7 @@ def flat_weight_regions(W_l, lay, tile=32):
         # (a malformed pattern would raise an IndexError below or write into another bank's regions)
         pat = pats[d]
         assert len(pat) == banks and all(0 <= b < banks for b in pat), f"down core {d}: bad bank pattern {pat}"
-        k_ = down_k_block_tiles(pcds[d], it)
+        k_ = down_k_block_tiles(pcds[d], kt)
         blocks = dreg(d).reshape(-1, k_ * pcds[d], tile, tile)
         for b in sorted(set(pats[d])):
             c = pats[d].count(b)
@@ -220,13 +220,15 @@ def flat_weight_shapes(H, I, E, lay):
     return {"w_gu": (len(regions), regions[0].shape[0]), "w_d": (len(dregs), dregs[0].shape[0])}
 
 
-FLAT_LAYOUT_FIELDS = ("arena_bytes", "x_bf16", "h_bf16")
+FLAT_LAYOUT_FIELDS = ("arena_bytes", "x_bf16", "h_bf16", "down_projection_k_split")
 
 # The plan's (as_dict) fields the weights' bank layout is made from (flat_weight_regions / flat_weight_shapes): the
 # gate/up weight slots and their column groups, the down cores' columns, DRAM bank patterns and region bases, the banks.
 # Two plans alike in these take the same packed weights (the rest - the x ring, row passes, the arena - is the
 # program's, not the weights').
 FLAT_PACKING_FIELDS = (
+    "down_k_tiles",
+    "down_k_first",
     "dram_banks",
     "gate_up_weight_slots",
     "column_groups_per_weight_slot",
