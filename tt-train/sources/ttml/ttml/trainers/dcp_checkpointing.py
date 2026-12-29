@@ -190,7 +190,25 @@ def rotate_checkpoints(
                 metrics_by_step[step] = val
         else:
             metrics_by_step.setdefault(step, None)
-    selected = select_checkpoints(metrics_by_step.items(), keep_last, keep_best, best_mode)
+    keep_steps = (
+        {step for step, cands in paths.items() if any(os.path.abspath(p) == keep_abs for p in cands)}
+        if keep_abs is not None
+        else set()
+    )
+    if keep_last is not None and keep_steps:
+        other_steps = sorted(step for step in metrics_by_step if step not in keep_steps)
+        keep_others = max(0, keep_last - len(keep_steps))
+        selected = set(keep_steps) | (set(other_steps[-keep_others:]) if keep_others > 0 else set())
+        if keep_best is not None:
+            measured = [
+                (metric, step)
+                for step, metric in sorted(metrics_by_step.items())
+                if metric is not None and math.isfinite(metric)
+            ]
+            measured.sort(key=lambda entry: entry[0], reverse=(best_mode == "max"))
+            selected.update(step for _, step in measured[:keep_best])
+    else:
+        selected = select_checkpoints(metrics_by_step.items(), keep_last, keep_best, best_mode)
     for step, candidates in paths.items():
         if step not in selected:
             for path in candidates:
