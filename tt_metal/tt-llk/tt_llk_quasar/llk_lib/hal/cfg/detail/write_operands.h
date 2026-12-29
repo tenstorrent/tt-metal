@@ -66,7 +66,7 @@ public:
     static constexpr std::uint32_t words = Size == GprTransferSize::Bits128 ? 4u : 1u; ///< Number of complete destination words.
     static constexpr std::uint32_t addr  = F.addr32() + WordOffset;                    ///< First destination CFG word address.
 
-    static_assert(WordOffset + words <= detail::anchor_word_limit(F), "GPR-backed cfg::write must stay within its anchor field");
+    static_assert(std::uint64_t {WordOffset} + words <= detail::anchor_word_limit(F), "GPR-backed cfg::write must stay within its anchor field");
     static_assert(addr < detail::CfgWordCount, "cfg::write destination must lie within CFG space");
     static_assert(words <= detail::CfgWordCount - addr, "GPR-backed cfg::write must end within CFG space");
 

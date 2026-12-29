@@ -19,6 +19,7 @@
 // RUN: not %{diagnose} %t/read-word-narrow-offset.cpp 2>&1 | FileCheck %s --check-prefix=READ_OFFSET
 // RUN: not %{diagnose} %t/wrcfg-narrow-bit0.cpp 2>&1 | FileCheck %s --check-prefix=WRCFG_ANCHOR
 // RUN: not %{diagnose} %t/wrcfg-narrow-128b.cpp 2>&1 | FileCheck %s --check-prefix=WRCFG_SPAN
+// RUN: not %{diagnose} %t/wrcfg-wrapped-offset.cpp 2>&1 | FileCheck %s --check-prefix=WRCFG_SPAN
 // RUN: not %{diagnose} %t/wrcfg-unaligned-128b.cpp 2>&1 | FileCheck %s --check-prefix=WRCFG_ALIGN
 // RUN: not %{diagnose} %t/wrcfg-gpr-oob.cpp 2>&1 | FileCheck %s --check-prefix=WRCFG_GPR_OOB
 // RUN: not %{diagnose} %t/wrcfg-gpr-unaligned.cpp 2>&1 | FileCheck %s --check-prefix=WRCFG_GPR_ALIGN
@@ -188,6 +189,20 @@ void test()
 void test()
 {
     cfg::write<cfg::Access::TensixCfgUnit, cfg::AluFormatSpecReg::Raw, cfg::GprTransferSize::Bits128>(hal::gpr<0>());
+}
+
+//--- wrcfg-wrapped-offset.cpp
+#include "common.h"
+
+// The offset plus the transfer size, and the destination address, both wrap in 32 bits to in-range values.
+void test()
+{
+    cfg::write<
+        cfg::Access::TensixCfgUnit,
+        cfg::Scratch[hal::Thread::Unpack],
+        cfg::GprTransferSize::Bits32,
+        cfg::Completion::Deferred,
+        0xffffffffu /*WordOffset*/>(hal::gpr<4>());
 }
 
 //--- wrcfg-unaligned-128b.cpp
