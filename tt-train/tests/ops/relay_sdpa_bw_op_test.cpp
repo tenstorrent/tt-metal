@@ -498,7 +498,7 @@ TEST_F(RelaySdpaBwTest, UniformGqaPreservesSmallGradients) {
     // tolerance alone would accept zero for every other key. Scale the tolerance per element instead.
     for (std::size_t i = 0; i < grads[2].size(); ++i) {
         const bool first_key = (i / d) % S == 0;
-        const float expected = (H / Hk) * (1.0F / S + (first_key ? 1.0F / 64 : 0.0F));
+        const float expected = (static_cast<float>(H) / Hk) * (1.0F / S + (first_key ? 1.0F / 64 : 0.0F));
         ASSERT_NEAR(grads[2].flat(i), expected, expected * kMaxRel) << "dV index " << i;
     }
 }
