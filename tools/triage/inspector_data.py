@@ -32,9 +32,7 @@ import capnp
 import os
 import threading
 import inspector_capnp
-from collections.abc import Iterable
 from typing import Any
-from inspector_capnp import KernelArgs, LogicalCoreRange
 
 script_config = ScriptConfig(
     data_provider=True,
@@ -72,17 +70,6 @@ def read_message(message_type: Any, path: str) -> Any:
         raise InspectorException(f"Cannot read {path}: {e.strerror}")
     except capnp.lib.capnp.KjException as e:  # type: ignore[attr-defined]  # pyright: ignore[reportAttributeAccessIssue]
         raise InspectorException(f"{path} is incomplete or damaged: {e.description}")
-
-
-def read_kernel_args(kernel_path: str) -> KernelArgs:
-    """The compile-time args of a kernel and the names of its runtime args, from the file that Inspector writes to the
-    kernel's directory. kernel_path is KernelData.path. Raises InspectorException if the file can't be read."""
-    args: KernelArgs = read_message(KernelArgs, os.path.join(kernel_path, inspector_capnp.kernelArgsFileName))
-    return args
-
-
-def core_ranges_contain(core_ranges: Iterable[LogicalCoreRange], x: int, y: int) -> bool:
-    return any(r.start.x <= x <= r.end.x and r.start.y <= y <= r.end.y for r in core_ranges)
 
 
 class InspectorRpcController(InspectorData):
@@ -149,7 +136,9 @@ class InspectorRpcController(InspectorData):
     async def __call_once(self, method_name: str, *args, **kwargs):
         try:
             results = await getattr(self.inspector_rpc, method_name)(*args, **kwargs)
-            # Scripts can read the results many times. Give them a copy, because reading that has no limit.
+            # Return a copy, because Cap'n Proto counts every read of a reply towards the limit, repeats included.
+            # Scripts read the programs many times, so even a small reply would fail at some point. A copy has no limit.
+            # as_builder() is meant for this, but it returns None for a reply.
             fields = {name: getattr(results, name) for name in results.schema.fieldnames}
             return capnp.lib.capnp._StructModule(results.schema, "Results").new_message(**fields).as_reader()  # type: ignore[attr-defined]  # pyright: ignore[reportAttributeAccessIssue]
         except capnp.lib.capnp.KjException as e:  # type: ignore[attr-defined]  # pyright: ignore[reportAttributeAccessIssue]

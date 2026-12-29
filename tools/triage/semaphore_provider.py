@@ -20,13 +20,14 @@ from dataclasses import dataclass
 from functools import cache
 
 from dispatcher_data import DispatcherData, run as get_dispatcher_data
-from inspector_data import InspectorData, core_ranges_contain, run as get_inspector_data
+from inspector_data import InspectorData, run as get_inspector_data
 from metal_device_id_mapping import MetalDeviceIdMapping, run as get_metal_device_id_mapping
 from run_checks import RunChecks, run as get_run_checks
 from triage import ScriptConfig, hex_serializer, run_script, triage_field, triage_singleton
 from ttexalens.context import Context
 from ttexalens.coordinate import OnChipCoordinate
 from ttexalens.tt_exalens_lib import read_word_from_device
+from utils import core_ranges_contain
 
 script_config = ScriptConfig(
     data_provider=True,

@@ -16,6 +16,7 @@
 #include "jit_build/genfiles.hpp"
 #include "jit_build/jit_build_options.hpp"
 #include "jit_build/jit_device_config.hpp"
+#include "jit_build/kernel_args.hpp"
 #include "llrt/hal.hpp"
 #include "llrt/rtoptions.hpp"
 
@@ -131,8 +132,8 @@ void generate_kernel_binaries_offline(
 // Copy each generated ELF for `kernel` from the local build env's kernel root into
 // <output_dir>/<kernel_name>/<compile_hash>/<target_full_path>. Both source and destination
 // paths are computed by BuildEnvManager::get_kernel_binary_path so the layout matches what
-// the runtime precompiled-loader path searches for.
-void copy_generated_elfs_to_output_dir(
+// the runtime precompiled-loader path searches for. Also copy KERNEL_ARGS_FILE, for tt-triage.
+void copy_generated_files_to_output_dir(
     const std::shared_ptr<Kernel>& kernel,
     BuildEnvManager& build_env_manager,
     const DeviceBuildEnv& device_build_env,
@@ -164,6 +165,10 @@ void copy_generated_elfs_to_output_dir(
         std::filesystem::create_directories(std::filesystem::path(dest_elf_path).parent_path());
         std::filesystem::copy_file(source_elf_path, dest_elf_path, std::filesystem::copy_options::overwrite_existing);
     }
+
+    const auto args_file = std::filesystem::path(kernel->get_full_kernel_name()) / KERNEL_ARGS_FILE;
+    std::filesystem::copy_file(
+        source_kernel_root / args_file, output_dir / args_file, std::filesystem::copy_options::overwrite_existing);
 }
 
 }  // namespace
@@ -241,7 +246,7 @@ void CompileKernelOffline(
                 generate_kernel_binaries_offline(
                     kernel, build_env_manager, device_build_env, build_options, *jit_device_config.hal);
 
-                copy_generated_elfs_to_output_dir(
+                copy_generated_files_to_output_dir(
                     kernel, build_env_manager, device_build_env, *jit_device_config.hal, params.output_dir);
             });
         },

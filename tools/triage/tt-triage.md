@@ -198,7 +198,7 @@ Four things to know when using it:
 
 - Inspector speaks Metal device ids, which are not tt-exalens's ids under `TT_METAL_VISIBLE_DEVICES`. Translate with `metal_device_id_mapping` (`get_unique_id`, `has_metal_device_id`) and `run_checks.get_device_by_unique_id`.
 - Most scripts don't need to call Inspector themselves. `dispatcher_data.get_cached_core_data(risc_location)` already combines it with what the core reports: the kernel, go message, launch slot, mailboxes, `kernel_config_base`, `programmable_core_type` and `host_assigned_id`. `dispatcher_data.risc_enabled(risc_name)` and `is_idle_in_default_view(risc_location)` say what the default view hides. Architecture differences live in `DispatcherData1xx` and its Wormhole and Blackhole subclasses.
-- Compile-time args and the names of all args aren't in the RPC data, because some kernels have thousands of them. Inspector writes them to a file in the kernel's directory in the kernel cache (`KernelData.path`), which `inspector_data.read_kernel_args` reads. `kernel_args_provider` combines them with the values of runtime args in L1.
+- Compile-time args and the names of all args aren't in the RPC data, because some kernels have thousands of them. The JIT build writes them to `kernel_args.yaml` in the kernel's directory in the kernel cache (`KernelData.path`). `kernel_args_provider` reads that file and combines it with the values of runtime args in L1.
 - If a script needs host data that Inspector doesn't have, add it to Inspector (the page above shows how). Don't hardcode or guess it in triage: hardcoded values drift when Metal changes.
 
 ## Output

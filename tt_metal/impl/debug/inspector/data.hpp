@@ -12,7 +12,6 @@
 #include <atomic>
 #include <cstddef>
 #include <optional>
-#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -52,13 +51,8 @@ private:
     void rpc_get_configuration(rpc::Inspector::GetConfigurationResults::Builder& results);
     void rpc_get_system_mesh(rpc::Inspector::GetSystemMeshResults::Builder& results);
 
-    // Writes what rpc::KernelArgs holds about `kernel` to a file in kernel_dir, the directory of its build. Does
-    // nothing if the file is already there.
-    void write_kernel_args(const Kernel& kernel, const std::string& kernel_dir) noexcept;
-
     static rpc::BinaryStatus convert_binary_status(ProgramBinaryStatus status);
     static void populate_kernel(rpc::KernelData::Builder out, const KernelData& kernel_data, uint64_t program_id);
-    static void populate_kernel_args(rpc::KernelArgs::Builder out, const Kernel& kernel);
     static void populate_core_ranges(
         ::capnp::List<rpc::LogicalCoreRange>::Builder list, const CoreRangeSet& core_range_set);
     static void populate_core_info(rpc::CoreInfo::Builder& out, const CoreInfo& info, uint32_t event_id);

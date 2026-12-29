@@ -103,7 +103,7 @@ Limitations
 
 Inspector data is designed to be available even after the Metal host runtime exits.
 To achieve this, data is serialized to disk in the ``generated/inspector`` directory.
-The compile-time args and the arg names of kernels are not in that directory. Inspector writes them to a file in each kernel's directory in the kernel cache, where ``tt-triage`` reads them. If you save the data for later, keep the kernel cache too, at the same path.
+The compile-time args and the arg names of kernels are not in that directory. The JIT build writes them to ``kernel_args.yaml`` in each kernel's directory in the kernel cache, where ``tt-triage`` reads them. If you save the data for later, keep the kernel cache too, at the same path.
 Methods of the ``Inspector`` interface that do not require arguments are automatically serialized when a dispatch times out.
 If you add a method that requires arguments, you must implement serialization and deserialization for that data yourself.
 Serialization should be implemented in the Metal host runtime code, and deserialization in the ``tt-triage`` tool.

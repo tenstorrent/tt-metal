@@ -5,14 +5,9 @@
 #include <tt_stl/reflection.hpp>
 #include "data.hpp"
 #include <cstdlib>
-#include <filesystem>
-#include <fstream>
 #include <iterator>
 #include <map>
 #include <stdexcept>
-#include <capnp/message.h>
-#include <capnp/serialize.h>
-#include <kj/std/iostream.h>
 #include "rpc_server_controller.hpp"
 #include "logger.hpp"
 #include <tt-metalium/experimental/inspector_config.hpp>
@@ -22,8 +17,6 @@
 #include <tt-metalium/utils/program_cache.hpp>
 #include <tt-metalium/discovery/system_mesh.hpp>
 #include "jit_build/build_env_manager.hpp"
-#include "jit_build/jit_build_cache.hpp"
-#include "jit_build/jit_build_utils.hpp"
 #include "device/device_manager.hpp"
 #include "impl/kernels/kernel.hpp"
 #include <llrt/tt_cluster.hpp>
@@ -504,118 +497,6 @@ void Data::populate_kernel(rpc::KernelData::Builder out, const KernelData& kerne
         runtime_arg_count.setCount(count);
     }
     out.setCommonRuntimeArgCount(kernel->logical_common_runtime_arg_count());
-}
-
-void Data::write_kernel_args(const Kernel& kernel, const std::string& kernel_dir) noexcept {
-    try {
-        const std::string path = std::filesystem::path(kernel_dir) / rpc::KERNEL_ARGS_FILE_NAME->cStr();
-        // Like the build of the kernel: once in a process, and again after ClearKernelCache().
-        JitBuildCache::inst().build_once(std::hash<std::string>{}(path), [&] {
-            // A crash of the host can leave an empty file.
-            if (std::error_code error; std::filesystem::file_size(path, error) > 0 && !error) {
-                return;
-            }
-
-            ::capnp::MallocMessageBuilder message;
-            populate_kernel_args(message.initRoot<rpc::KernelArgs>(), kernel);
-
-            // A precompiled kernel is not built here, so its directory may not exist.
-            std::filesystem::create_directories(kernel_dir);
-            // Other processes can share the cache, so the file has to be complete when it appears.
-            const std::string temp_path = jit_build::utils::FileRenamer::generate_temp_path(path);
-            try {
-                std::ofstream file(temp_path, std::ios::binary);
-                ::kj::std::StdOutputStream ostream(file);
-                ::capnp::writeMessage(ostream, message);
-                file.close();
-                if (!file) {
-                    throw std::runtime_error("cannot write " + temp_path);
-                }
-                std::filesystem::rename(temp_path, path);
-            } catch (...) {
-                std::error_code ignored;
-                std::filesystem::remove(temp_path, ignored);
-                throw;
-            }
-        });
-    } catch (const std::exception& e) {
-        TT_INSPECTOR_LOG(rtoptions(), "Failed to write the args of kernel {}: {}", kernel.name(), e.what());
-    }
-}
-
-// Change kernelArgsFileName in rpc.capnp whenever the output of this function changes.
-void Data::populate_kernel_args(rpc::KernelArgs::Builder out, const Kernel& kernel) {
-    std::vector<std::string> compile_time_arg_names(kernel.compile_time_args().size());
-    const auto named = kernel.named_compile_time_args();
-    std::map<std::string, uint32_t> named_compile_time_args(named.begin(), named.end());
-    // Metal 2.0 names words as the kernel does: by arg name, tensor::<accessor> or scratch::<accessor>.
-    // Varargs have no name.
-    auto rta_names = kernel.get_runtime_arg_names();
-    rta_names.resize(kernel.get_rta_layout().vararg_section_offset);
-    auto crta_names = kernel.get_common_runtime_arg_names();
-    crta_names.resize(kernel.get_crta_layout().vararg_section_offset);
-    for (const auto& binding : kernel.tensor_binding_handles()) {
-        const std::string name = "tensor::" + binding.accessor_name;
-        // A tensor's CTA words run up to the next tensor's.
-        auto cta_end = static_cast<uint32_t>(compile_time_arg_names.size());
-        for (const auto& other : kernel.tensor_binding_handles()) {
-            if (other.cta_offset > binding.cta_offset) {
-                cta_end = std::min(cta_end, other.cta_offset);
-            }
-        }
-        for (uint32_t i = binding.cta_offset; i < cta_end; i++) {
-            compile_time_arg_names.at(i) = fmt::format("{}[{}]", name, i - binding.cta_offset);
-        }
-        if (binding.is_per_node) {
-            rta_names.at(binding.addr_rta_offset / sizeof(uint32_t)) = name;
-            continue;
-        }
-        const uint32_t word = binding.addr_crta_offset / sizeof(uint32_t);
-        crta_names.at(word) = name;
-        for (uint32_t i = 0; i < binding.num_runtime_field_crta_words; i++) {
-            crta_names.at(word + 1 + i) =
-                binding.runtime_field_is_page_size ? name + ".page_size" : fmt::format("{}.shape[{}]", name, i);
-        }
-    }
-    for (const auto& scratchpad : kernel.scratchpad_binding_handles()) {
-        // The kernels of a Metal 2.0 fabric mux have a scratchpad but no CRTA layout.
-        crta_names.resize(std::max<size_t>(crta_names.size(), scratchpad.addr_crta_word + 1));
-        crta_names.at(scratchpad.addr_crta_word) = "scratch::" + scratchpad.accessor_name;
-    }
-
-    // Blaze-only experimental named args (removal tracked by issue #50953)
-    for (const auto& [ns, fields] : kernel.named_ct_arg_namespaces()) {
-        for (const auto& [field, value] : fields) {
-            named_compile_time_args[ns.empty() ? field : ns + "." + field] = value;
-        }
-    }
-    for (const auto& [ns, entries] : kernel.named_runtime_arg_namespaces()) {
-        for (const auto& entry : entries) {
-            auto& names = entry.dispatch == RuntimeArgDispatch::COMMON ? crta_names : rta_names;
-            const std::string name = ns.empty() ? entry.field : ns + "." + entry.field;
-            names.resize(std::max<size_t>(names.size(), entry.index + entry.length));
-            for (uint32_t i = 0; i < entry.length; i++) {
-                names[entry.index + i] = entry.length == 1 ? name : fmt::format("{}[{}]", name, i);
-            }
-        }
-    }
-
-    auto compile_time_args = out.initCompileTimeArgs(compile_time_arg_names.size() + named_compile_time_args.size());
-    uint32_t i = 0;
-    for (const uint32_t value : kernel.compile_time_args()) {
-        auto compile_time_arg = compile_time_args[i];
-        compile_time_arg.setName(compile_time_arg_names[i]);
-        compile_time_arg.setValue(value);
-        i++;
-    }
-    for (const auto& [name, value] : named_compile_time_args) {
-        auto compile_time_arg = compile_time_args[i++];
-        compile_time_arg.setName(name);
-        compile_time_arg.setValue(value);
-    }
-
-    fill_texts(out.initRuntimeArgNames(rta_names.size()), rta_names);
-    fill_texts(out.initCommonRuntimeArgNames(crta_names.size()), crta_names);
 }
 
 // Helper function to populate the core info

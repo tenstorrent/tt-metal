@@ -11,25 +11,6 @@ $Cxx.namespace("tt::tt_metal::inspector::rpc");
 
 # Inspector RPC interface for querying TT-Metal runtime state
 
-struct KernelArg {
-    name @0 :Text;  # empty if unnamed
-    value @1 :UInt32;
-}
-
-# What is known about the args of a kernel when it is built: the compile-time args and the names of the runtime args.
-# Some kernels have thousands of named args, too many to send over RPC for every live kernel. So Inspector writes them
-# to the file kernelArgsFileName in KernelData.path, the kernel's directory in the kernel cache.
-struct KernelArgs {
-    compileTimeArgs @0 :List(KernelArg);  # positional, then named
-    # Entry i is the name of arg word i, empty if it has none. Words past the end, like varargs, have no name.
-    runtimeArgNames @1 :List(Text);
-    commonRuntimeArgNames @2 :List(Text);
-}
-
-# Later builds of Metal reuse a kernel's directory, and a file that is already there is kept. So change the name
-# whenever KernelArgs, or what Inspector writes to it, changes.
-const kernelArgsFileName :Text = "kernel_args_v1.capnp.bin";
-
 struct RuntimeArgCount {
     coreRanges @0 :List(LogicalCoreRange);
     count @1 :UInt32;  # without the watcher count word
@@ -38,6 +19,8 @@ struct RuntimeArgCount {
 struct KernelData {
     watcherKernelId @0 :Int32;
     name @1 :Text;
+    # The directory of the kernel's build. The compile-time args and the names of the runtime args aren't sent, because
+    # some kernels have thousands of them. The JIT build writes them to kernel_args.yaml in this directory.
     path @2 :Text;
     programId @3 :UInt64;
     processorElfPaths @4 :List(Text);

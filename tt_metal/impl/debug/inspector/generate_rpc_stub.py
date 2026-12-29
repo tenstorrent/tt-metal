@@ -127,8 +127,6 @@ def print_type(f, node_schema, type_ids: dict[int, str], indent: int = 0, name: 
             method_name_cap = method_name[0].upper() + method_name[1:]
             method_result = f"{method_name_cap}Results"
             print_type(f, method.result_type, type_ids, indent, method_result)
-    elif node_type == "const":
-        print_indented(f, indent, f"{name}: {get_type_hint(node_schema.node.const.type, type_ids)}")
     else:
         print(f" warning: {node_type} type is not supported in stub generation")
 
