@@ -236,8 +236,8 @@ class HfModelProvider:
         validates base ``.safetensors`` weights and never loads ``AutoTokenizer``)."""
         from ttml.models.builder import _resolve_spec
 
-        if settings.options:
-            raise ValueError(f"the hf model provider takes no model.options, got {sorted(settings.options)}")
+        if cls is HfModelProvider and not isinstance(settings.options, EmptyOptions):
+            read_block(EmptyOptions, settings.options, "model.options")
         if hf_source_dir is not None:
             from ttml.common.utils import resolve_str_path
 

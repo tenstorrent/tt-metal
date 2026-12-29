@@ -32,7 +32,7 @@ import numpy as np
 from ttml.common.utils import resolve_str_path, validate_non_empty_str
 
 from .checkpoint import IDENTITY, STATE_DIR, TRAINER_STATE
-from .model import HfModelProvider, ModelSettings, build_model_provider, check_model_options
+from .model import HfModelProvider, ModelSettings, build_model_provider
 from .plugins import load_plugins
 
 
@@ -128,7 +128,6 @@ def _provider(
     mesh = plan_mesh(DeviceConfig({}))
     if settings.provider == "hf":
         return HfModelProvider.for_export(settings, mesh, hf_source_dir=hf_source_dir)
-    check_model_options(settings)
     return build_model_provider(settings, mesh)
 
 
@@ -267,7 +266,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         action="append",
         default=[],
         metavar="MODULE",
-        help="load a plug-in (module or module:function) first; may be given more than once",
+        help="load a plug-in module first; may be given more than once",
     )
     parser.add_argument("--dtype", choices=("float32", "bfloat16", "float16"), default=None)
     parser.add_argument(

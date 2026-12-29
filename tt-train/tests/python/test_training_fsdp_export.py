@@ -369,7 +369,28 @@ def test_export_training_checkpoint_host_config_only_override_state_dir_plugin_a
     with expect_error(ValueError, "hf_source_dir"):
         export_training_checkpoint(ckpt, tmp_path / "blank_out", hf_source_dir="")
 
-    # CLI wires --plugin, --hf-source-dir, --max-shard-size, and --dtype cleanly.
+    # HfModelProvider.for_export accepts EmptyOptions() and rejects unknown or non-mapping options cleanly.
+    from ttml.common.config import DeviceConfig
+    from ttml.jobs import EmptyOptions, PluginError
+    from ttml.jobs.device import plan_mesh
+    from ttml.jobs.model import HfModelProvider, ModelSettings
+
+    empty_mesh = plan_mesh(DeviceConfig({}))
+    exp_prov = HfModelProvider.for_export(
+        ModelSettings(provider="hf", name=str(config_only), max_sequence_length=32, options=EmptyOptions()),
+        empty_mesh,
+    )
+    assert exp_prov.directory == str(config_only)
+    for bad_opts in ({"unknown": 1}, 123):
+        with expect_error(ValueError, "model.options"):
+            HfModelProvider.for_export(
+                ModelSettings(provider="hf", name=str(config_only), max_sequence_length=32, options=bad_opts),
+                empty_mesh,
+            )
+
+    # CLI wires --plugin, --hf-source-dir, --max-shard-size, and --dtype cleanly, and rejects module:function specs.
+    with expect_error(PluginError, "not 'module:function'"):
+        main([str(ckpt), str(tmp_path / "cli_out"), "--plugin", "my.plugin:register"])
     loaded_plugins: list[list[str]] = []
     seen_hf.clear()
     with monkeypatch.context() as mp:
@@ -381,7 +402,7 @@ def test_export_training_checkpoint_host_config_only_override_state_dir_plugin_a
                     str(ckpt),
                     str(tmp_path / "cli_out"),
                     "--plugin",
-                    "my.plugin:register",
+                    "my.plugin",
                     "--hf-source-dir",
                     str(config_only),
                     "--max-shard-size",
@@ -393,7 +414,7 @@ def test_export_training_checkpoint_host_config_only_override_state_dir_plugin_a
             == 0
         )
     assert capsys.readouterr().out.strip() == str(tmp_path / "cli_out")
-    assert loaded_plugins == [["my.plugin:register"]]
+    assert loaded_plugins == [["my.plugin"]]
     assert seen_hf["hf_source_dir"] == str(config_only)
     assert seen_hf["max_shard_size"] == "128MB" and seen_hf["dtype"] == "bfloat16"
 
