@@ -643,4 +643,49 @@ TEST_F(MetalContextTest, AllocateCircularBuffersRenewsAccountingAfterDeviceReope
     EXPECT_EQ(dev_reopened->get_total_cb_allocated(), 0u);
 }
 
+TEST_F(MetalContextTest, ClearProgramCacheAllowsReentrantMeshCloseFromGraphCallback) {
+    MetalEnv env({.mock_cluster_desc_path = experimental::get_mock_cluster_desc_name(tt::ARCH::WORMHOLE_B0, 1)});
+    auto mesh = distributed::MeshDevice::open_unit_mesh(env, 0);
+    auto* dev = dynamic_cast<Device*>(mesh->get_device(0, 0));
+    ASSERT_NE(dev, nullptr);
+
+    Program program = CreateProgram();
+    const CoreRangeSet cores({CoreRange({0, 0}, {0, 0})});
+    CircularBufferConfig cb_cfg(1024, {{0, tt::DataFormat::Float16_b}});
+    cb_cfg.set_page_size(0, 1024);
+    CreateCircularBuffer(program, cores, cb_cfg);
+    program.impl().prepare_ephemeral_allocation(dev);
+    program.impl().allocate_circular_buffers(dev);
+
+    mesh->get_program_cache().insert(
+        program_cache::detail::ProgramCacheKey{1, "reentrant_close_test"},
+        program_cache::detail::CachedProgramFactory(
+            program_cache::detail::CachedProgram<int>(std::move(program), 0), 0));
+
+    struct ClosingProcessor : public IGraphProcessor {
+        distributed::MeshDevice* mesh_ptr;
+        int* calls;
+        ClosingProcessor(distributed::MeshDevice* m, int* c) : mesh_ptr(m), calls(c) {}
+        void track_deallocate_cb(const IDevice* /*device*/) override {
+            ++(*calls);
+            mesh_ptr->close();
+        }
+    };
+
+    int calls = 0;
+    auto processor = std::make_shared<ClosingProcessor>(mesh.get(), &calls);
+    auto& tracker = GraphTracker::instance();
+    tracker.push_processor(processor);
+    struct ProcessorGuard {
+        GraphTracker& tracker;
+        ~ProcessorGuard() { tracker.pop_processor(); }
+    } guard{tracker};
+
+    // Destroying the cached program invokes track_deallocate_cb, which synchronously closes the mesh
+    // and calls ProgramCache::clear() reentrantly via release_programs_after_close().
+    mesh->clear_program_cache();
+    EXPECT_EQ(calls, 1);
+    EXPECT_EQ(mesh->num_program_cache_entries(), 0u);
+}
+
 }  // namespace tt::tt_metal

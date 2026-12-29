@@ -1447,7 +1447,9 @@ void MeshDeviceImpl::clear_program_cache() {
 
 void MeshDeviceImpl::release_programs_after_close() {
     program_cache_->clear();
-    closed_held_workloads_.clear();
+    // Detach before destroying in case a program destructor reentrantly invokes close/release.
+    decltype(closed_held_workloads_) workloads;
+    workloads.swap(closed_held_workloads_);
 }
 
 void MeshDeviceImpl::disable_and_clear_program_cache() {

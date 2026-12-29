@@ -159,7 +159,12 @@ struct ProgramCache {
     void set_cache_misses_allowed(bool allowed) { allow_cache_misses_ = allowed; }
     bool cache_misses_allowed() const { return allow_cache_misses_; }
 
-    void clear() { this->cache_.clear(); }
+    void clear() {
+        // Detach entries before destroying them so a destructor callback that reentrantly clears the cache
+        // (e.g. closing the owning mesh from a GraphTracker callback) cannot mutate an in-progress clear().
+        decltype(cache_) entries;
+        entries.swap(cache_);
+    }
 
     std::size_t num_entries() const { return this->cache_.size(); }
 
