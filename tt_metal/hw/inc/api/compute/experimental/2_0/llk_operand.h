@@ -8,6 +8,7 @@
 
 #include "api/compute/common_globals.h"                            // DataFormat enum
 #include "api/compute/experimental/2_0/internal/llk_descriptor.h"  // LLKMemDescriptor (the ::descriptor NTTP)
+#include "experimental/2_0/llk_formats.h"                          // per-arch tile_stride_words
 
 // =====================================================================================================
 // The ONLY public, id-free type kernel authors use: LLKOperand<Format, Shape>. It bundles the two halves of

@@ -11,9 +11,77 @@
 #include <cstdint>
 
 #include "api/compute/experimental/2_0/internal/llk_descriptor.h"
+#include "data_format_derive.h"  // infer_unpack_dst_format (register-format rebias)
 
 namespace ckernel {
 namespace experimental {
+
+// clang-format off
+/**
+ * (internal) One tile's L1 size in 16-byte words, the size the host gives a tile of this format (tt::tile_size).
+ * Blackhole uses it as the per-tile stride for absolute tile addressing (base + t*stride). The id-free stand-in for
+ * the CB's fifo_page_size, which the shipping factories set to one tile's size. Geometry-exact for both branches, so
+ * partial / tiny tiles stride correctly:
+ *   * Block floats (Bfp8/Bfp4/Bfp2): a tile is [packed mantissas | shared-exponent section], scaled by
+ *     geometry to match tt_metal Tile::get_tile_size -- mantissa bytes scale with storage width (Bfp8
+ *     1 B/datum, Bfp4 1/2, Bfp2 1/4), exponent section is round_up(face_r_dim * total_num_faces, 16).
+ *     (GET_L1_HEADERLESS_TILE_SIZE assumes a full 32x32 tile and is unsafe for a partial BFP tile.)
+ *   * Linear formats (Float32/Float16/int): the geometry-exact datum-count size (SCALE_DATUM_SIZE >> 4).
+ *
+ * | Param Type | Name   | Description                       | Type        | Valid Range | Required |
+ * |------------|--------|-----------------------------------|-------------|-------------|----------|
+ * | Function   | format | Buffer L1 data format             | DataFormat  | N/A         | True     |
+ * | Function   | shape  | Tile geometry                     | TensorShape | N/A         | True     |
+ */
+// clang-format on
+constexpr std::uint32_t tile_stride_words(DataFormat format, TensorShape shape) {
+    // The size macros are the legacy numeric-format path; convert the typed format once here.
+    const std::uint32_t fmt = static_cast<std::uint32_t>(format);
+    if (!IS_BFP_FORMAT(fmt)) {
+        return SCALE_DATUM_SIZE(fmt, shape.total_tensor_size()) >> 4;
+    }
+    // Block-float tile size, generalized from Tile::get_tile_size to the tile geometry (partial BFP support).
+    const std::uint32_t datums = shape.total_tensor_size();
+    // Shared-exponent section: one exponent byte per face row across all faces, padded to the L1 word.
+    // (== tt_metal round_up(face_shape[0] * num_faces, L1_ALIGNMENT).)
+    const std::uint32_t exp_bytes =
+        (static_cast<std::uint32_t>(shape.face_r_dim) * shape.total_num_faces() + 15u) & ~15u;
+    std::uint32_t mantissa_bytes = datums;  // Bfp8/Bfp8_b: 1 byte per datum
+    switch (masked_data_format(fmt)) {
+        case to_underlying(DataFormat::Bfp4):
+        case to_underlying(DataFormat::Bfp4_b): mantissa_bytes = datums >> 1; break;  // 4-bit mantissas
+        case to_underlying(DataFormat::Bfp2):
+        case to_underlying(DataFormat::Bfp2_b): mantissa_bytes = datums >> 2; break;  // 2-bit mantissas
+        default: break;                                                               // Bfp8 / Bfp8_b
+    }
+    return round_up_l1_words(mantissa_bytes + exp_bytes);
+}
+
+/**
+ * (internal) True iff `f` is a 32-bit register format (Float32/UInt32/Int32). These must take the
+ * unpack-to-dest A2D path (SrcB is only 19 bits wide), so bcast / transpose use this to select that path at
+ * compile time (folds to a constant). Shared so the same 3-way format compare is not spelled out per site.
+ */
+constexpr bool is_32bit_format(DataFormat f) {
+    return f == DataFormat::Float32 || f == DataFormat::UInt32 || f == DataFormat::Int32;
+}
+
+/**
+ * (internal) True iff the operand's REGISTER format (after fp32-dest-acc rebias) is 32-bit and must take
+ * the unpack-to-dest A2D path. Shared by unary bcast and transpose so the same infer+is_32bit check is
+ * not spelled twice.
+ */
+template <DataFormat Format, bool is_fp32_dest_acc_en>
+constexpr bool is_unpack_to_dest() {
+    return is_32bit_format(ckernel::infer_unpack_dst_format(Format, is_fp32_dest_acc_en));
+}
+
+/**
+ * (internal) True iff `f` is a block-float format (Bfp8/Bfp4/Bfp2, a- and b-exponent families).
+ * The BH compute datapath only handles FULL-height (32-row) block-float tiles; partial-height block floats
+ * are rejected at the copy/pack surfaces (silent-garbage otherwise). Typed wrapper over IS_BFP_FORMAT.
+ */
+constexpr bool is_block_float_format(DataFormat f) { return IS_BFP_FORMAT(static_cast<std::uint32_t>(f)); }
 
 // Src path (unpack to SrcA): SrcA is 19 bits wide, so a 32-bit register format (Float32 at fp32 Dest, Int32,
 // UInt32) cannot take it.

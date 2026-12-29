@@ -22,6 +22,48 @@
 namespace ckernel {
 namespace experimental {
 
+// clang-format off
+/**
+ * (internal) One tile's L1 size in 16-byte words, the size the host gives a tile of this format (tt::tile_size).
+ * Quasar uses it to turn a DataflowBuffer entry cursor into a tile index (an entry may hold several tiles). Linear
+ * formats are datums x storage width; Mx formats are [one scale byte per 32-element block, padded to 16 B | elements
+ * at the storage width]. 0 only for the Src-register-only formats (never in L1).
+ *
+ * | Param Type | Name   | Description                       | Type        | Valid Range | Required |
+ * |------------|--------|-----------------------------------|-------------|-------------|----------|
+ * | Function   | format | Buffer L1 data format             | DataFormat  | N/A         | True     |
+ * | Function   | shape  | Tile geometry                     | TensorShape | N/A         | True     |
+ */
+// clang-format on
+constexpr std::uint32_t tile_stride_words(DataFormat format, TensorShape shape) {
+    const std::uint32_t n = shape.total_tensor_size();
+    const std::uint32_t mx_scale_bytes = round_up_l1_words(n / 32u) * 16u;
+    switch (format) {
+        case DataFormat::Float32:
+        case DataFormat::Tf32:
+        case DataFormat::Int32: return round_up_l1_words(n * 4u);
+        case DataFormat::Float16:
+        case DataFormat::Float16_b:
+        case DataFormat::Int16:
+        case DataFormat::UInt16: return round_up_l1_words(n * 2u);
+        case DataFormat::Fp8R:
+        case DataFormat::Fp8P:
+        case DataFormat::Int8:
+        case DataFormat::UInt8: return round_up_l1_words(n);
+        case DataFormat::Int4:
+        case DataFormat::UInt4: return round_up_l1_words(n / 2u);
+        case DataFormat::MxFp8R:
+        case DataFormat::MxFp8P:
+        case DataFormat::MxFp6R:
+        case DataFormat::MxFp6P:
+        case DataFormat::MxInt8: return round_up_l1_words(mx_scale_bytes + n);
+        case DataFormat::MxFp4:
+        case DataFormat::MxInt4: return round_up_l1_words(mx_scale_bytes + n / 2u);
+        case DataFormat::MxInt2: return round_up_l1_words(mx_scale_bytes + n / 4u);
+        default: return 0u;
+    }
+}
+
 // Src path (unpack to SrcA, then an FPU datacopy): Float16_b only.
 template <DataFormat F, bool is_fp32_dest_acc_en>
 constexpr bool llk_src_path_format() {
