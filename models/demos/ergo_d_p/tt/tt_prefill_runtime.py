@@ -213,12 +213,16 @@ class ErgoPrefillRuntime(TtPrefillRuntime):
         real = [c for c in chunks if not c.is_empty]
         assert skip_lm_head or len(real) == 1, "a forward of several chunks is headless"
         rows = chunk // self.config.sp_factor
-        inputs = []
-        for k in range(len(real)):
-            begin, end = [0] * len(input_tensor.shape), list(input_tensor.shape)
-            begin[2], end[2] = k * rows, (k + 1) * rows
-            inputs.append(ttnn.slice(input_tensor, begin, end, memory_config=ttnn.DRAM_MEMORY_CONFIG))
-        ttnn.deallocate(input_tensor)
+        if len(chunks) == 1 and real:
+            # A whole-tensor slice aliases its input.
+            inputs = [input_tensor]
+        else:
+            inputs = []
+            for k in range(len(real)):
+                begin, end = [0] * len(input_tensor.shape), list(input_tensor.shape)
+                begin[2], end[2] = k * rows, (k + 1) * rows
+                inputs.append(ttnn.slice(input_tensor, begin, end, memory_config=ttnn.DRAM_MEMORY_CONFIG))
+            ttnn.deallocate(input_tensor)
         outs, k = [], 0
         for _, run in itertools.groupby(real, key=lambda c: c.slot_id):
             for group in group_chunks([(c.actual_start, c.actual_end) for c in run], self.moe_chunks, chunk):
