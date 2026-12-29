@@ -11,9 +11,10 @@ Accuracy tests for OpenVLA pieces that the PCC tests with random weights do not 
 4. Language model prefill: logits after the first decoder layers match HF Llama on the checkpoint
    (needs OPENVLA_WEIGHTS)
 5. predict_action: returns only action tokens, decoded to actions; teacher-forced on the HF reference tokens, every
-   TT top-1 is within a logit tolerance of HF's best, and the action is HF's where only HF's token is (needs
-   OPENVLA_WEIGHTS). In one case every decode step writes past the prompt's KV blocks. The check itself is tested on
-   host.
+   TT top-1 is within a logit tolerance of HF's best, and each motion dimension differs from HF's by at most a tenth of
+   its range; where only HF's token is within the tolerance, the gripper opens or closes like HF's and the action is
+   HF's (needs OPENVLA_WEIGHTS). In one case every decode step writes past the prompt's KV blocks. The check itself is
+   tested on host.
 6. predict_action on device rejects generation options it cannot honour (host only)
 7. predict_action returns the generated tokens in order, first the prefill's, and rejects non-action tokens (host only)
 8. The language model's forward puts the prefill token first, feeds each token to the next decode step, and gives decode
@@ -304,6 +305,12 @@ def test_language_model_prefill_checkpoint_pcc(mesh_device, openvla_weights_path
 REFERENCE_ACTIONS = json.loads(Path(__file__).with_name("reference_actions.json").read_text())
 OPENVLA_VOCAB_SIZE = 32000
 OPENVLA_ACTION_BINS = 256
+# An action is x, y, z, roll, pitch, yaw and the gripper (0 closes it, 1 opens it). Proposed limits for the
+# teacher-forced actions: each motion dimension at most a tenth of its q01 to q99 range from HF's (25 of the 255 bins),
+# the gripper on HF's side of 0.5
+GRIPPER = 6
+MOTION_TOLERANCE = 0.1
+GRIPPER_THRESHOLD = 0.5
 
 
 def reference_unnormalized_actions(tokens, stats):
@@ -316,14 +323,33 @@ def reference_unnormalized_actions(tokens, stats):
     return np.where(mask, 0.5 * (normalized + 1) * (high - low) + low, normalized)
 
 
+def motion_limits(stats):
+    """The largest accepted error of x, y, z, roll, pitch and yaw, in unnormalized action units."""
+    return MOTION_TOLERANCE * (np.array(stats["q99"]) - np.array(stats["q01"]))[:GRIPPER]
+
+
+def gripper_state(action):
+    return "open" if action[GRIPPER] > GRIPPER_THRESHOLD else "close"
+
+
+def one_line(values):
+    return " ".join(f"{value:9.6f}" for value in values)
+
+
 def check_teacher_forced(forced_top1, forced_actions, reference, stats):
-    """Each top-1 is an accepted token; where only HF's own token is, the decoded action is HF's too."""
+    """Each motion dimension is within its limit of HF's and each top-1 is an accepted token; where only HF's own token
+    is accepted, the gripper opens or closes like HF's and the decoded action is HF's too."""
     accepted = reference["accepted"]
     assert len(forced_top1) == len(accepted), f"{len(forced_top1)} predictions for {len(accepted)} steps"
+    expected = reference_unnormalized_actions(reference["tokens"], stats)
+    error, limits = np.abs(np.array(forced_actions) - expected)[:GRIPPER], motion_limits(stats)
+    assert (error <= limits).all(), f"motion error {one_line(error)} over the limits {one_line(limits)}"
+    if len(accepted[GRIPPER]) == 1:
+        state, expected_state = gripper_state(forced_actions), gripper_state(expected)
+        assert state == expected_state, f"gripper is {state}, HF's is {expected_state}"
     outside = [i for i, tokens in enumerate(accepted) if forced_top1[i] not in tokens]
     assert not outside, f"top-1 {forced_top1} not accepted at steps {outside}: {[accepted[i] for i in outside]}"
     exact = [i for i, tokens in enumerate(accepted) if len(tokens) == 1]
-    expected = reference_unnormalized_actions(reference["tokens"], stats)
     assert np.allclose(np.array(forced_actions)[exact], expected[exact]), f"{forced_actions} vs {expected} at {exact}"
 
 
@@ -337,15 +363,15 @@ def force_decode_tokens(monkeypatch, generator, tokens):
     )
 
 
-# Six 32-layer predict_action calls (about 34 s each on an N150) after loading the 7B weights
+# Eight 32-layer predict_action calls (about 34 s each on an N150) after loading the 7B weights
 @pytest.mark.timeout(1800)
 @pytest.mark.parametrize("device_params", [OPENVLA_DEVICE_PARAMS], indirect=True)
 @pytest.mark.parametrize("mesh_device", [OPENVLA_MESH_DEVICE], indirect=True)
 def test_predict_action_tokens(mesh_device, openvla_weights_path, llama2_hf_model, monkeypatch):
     """
     For each reference case, greedy predict_action must return action tokens only, decoded to actions. Then, with the
-    reference tokens fed back in (teacher forcing), the model's top-1 must be an accepted token at every step, and
-    decode to HF's action where only HF's token is accepted.
+    reference tokens fed back in (teacher forcing), the model's top-1 must be an accepted token at every step, its
+    motion within the limits, and where only HF's token is accepted, its gripper state and its action HF's.
     The third prompt fills its KV-cache blocks exactly, so every decode step writes past them.
     """
     merged_tensors = load_openvla_weights(openvla_weights_path, ("",))
@@ -363,6 +389,7 @@ def test_predict_action_tokens(mesh_device, openvla_weights_path, llama2_hf_mode
     )
     action_stats = vla_config.norm_stats["bridge_orig"]["action"]
 
+    failures = []
     for case, reference in REFERENCE_ACTIONS.items():
         prompt = f"In: What action should the robot take to {reference['instruction']}?\nOut:"
         inputs = vla.language_model.tokenizer(prompt, return_tensors="pt")
@@ -400,18 +427,31 @@ def test_predict_action_tokens(mesh_device, openvla_weights_path, llama2_hf_mode
         print(f"  Teacher-forced top-1: {forced_top1}")
         print(f"  Accepted per step:   {[len(tokens) for tokens in reference['accepted']]}")
         if forced_actions is not None:
-            error = np.abs(forced_actions - reference_unnormalized_actions(reference["tokens"], action_stats))
-            print(f"  Teacher-forced action error per dimension: {error}")
+            expected = reference_unnormalized_actions(reference["tokens"], action_stats)
+            checked = len(reference["accepted"][GRIPPER]) == 1
+            print("  Teacher-forced actions, x y z roll pitch yaw gripper:")
+            print(f"    HF:     {one_line(expected)}")
+            print(f"    TT:     {one_line(forced_actions)}")
+            print(f"    error:  {one_line(np.abs(forced_actions - expected))}")
+            print(f"    limit:  {one_line(motion_limits(action_stats))}")
+            print(
+                f"  Gripper: HF {gripper_state(expected)}, TT {gripper_state(forced_actions)} "
+                f"({'checked' if checked else 'not checked, HF has both within the tolerance'})"
+            )
         print(f"{'='*60}\n")
 
-        assert forced_error is None, f"{case}: {forced_error}"
-        assert greedy_error is None, f"{case}: {greedy_error}"
-        assert len(action_tokens) == vla.get_action_dim("bridge_orig")
-        assert action_tokens == vla.language_model._last_generated_tokens, f"{case}: not the generated tokens"
-        assert np.allclose(
-            actions, reference_unnormalized_actions(action_tokens, action_stats)
-        ), f"{case}: actions {actions} are not the decoded tokens {action_tokens}"
-        check_teacher_forced(forced_top1, forced_actions, reference, action_stats)
+        try:
+            assert forced_error is None, f"{forced_error}"
+            assert greedy_error is None, f"{greedy_error}"
+            assert len(action_tokens) == vla.get_action_dim("bridge_orig")
+            assert action_tokens == vla.language_model._last_generated_tokens, "not the generated tokens"
+            assert np.allclose(
+                actions, reference_unnormalized_actions(action_tokens, action_stats)
+            ), f"actions {actions} are not the decoded tokens {action_tokens}"
+            check_teacher_forced(forced_top1, forced_actions, reference, action_stats)
+        except AssertionError as error:  # the other cases still run
+            failures.append(f"{case}: {error}")
+    assert not failures, "\n".join(failures)
 
 
 @pytest.mark.parametrize(
@@ -434,19 +474,41 @@ def test_predict_action_rejects_unsupported_generate_options(kwargs, expect_erro
 
 @pytest.mark.parametrize("case", REFERENCE_ACTIONS)
 def test_teacher_forced_check_catches_errors(case, expect_error):
-    """The teacher-forced check accepts HF's own tokens and actions, and rejects wrong ones at every step."""
+    """The teacher-forced check accepts HF's own tokens and actions, and rejects a wrong token at every step, motion
+    over its limit, a flipped gripper where HF's state is clear, and any other action where only HF's token is
+    accepted."""
     reference, stats = REFERENCE_ACTIONS[case], FakeOpenVLA([]).norm_stats["bridge_orig"]["action"]
     tokens, accepted = reference["tokens"], reference["accepted"]
     actions = reference_unnormalized_actions(tokens, stats)
     assert [step[0] for step in accepted] == tokens
+    assert np.allclose(motion_limits(stats), [0.1, 0.2, 0.04, 0.06, 0.08, 0.12])  # a tenth of FakeOpenVLA's ranges
+    assert (len(accepted[GRIPPER]) == 1) == (case != "orange_red_block")  # HF's gripper is clear in every other case
     check_teacher_forced(tokens, actions, reference, stats)
+
+    def check_moved(i, change):
+        check_teacher_forced(tokens, actions + change * (np.arange(len(tokens)) == i), reference, stats)
+
     for i in range(len(tokens)):
         wrong = next(token for token in range(31744, 32000) if token not in accepted[i])
         with expect_error(AssertionError, rf"not accepted at steps \[{i}\]"):
             check_teacher_forced(tokens[:i] + [wrong] + tokens[i + 1 :], actions, reference, stats)
+    for i, limit in enumerate(motion_limits(stats)):
+        for over in (1.01 * limit, -1.01 * limit):
+            with expect_error(AssertionError, "over the limits"):
+                check_moved(i, over)
         if len(accepted[i]) == 1:
             with expect_error(AssertionError, " vs "):
-                check_teacher_forced(tokens, actions + 0.1 * (np.arange(len(tokens)) == i), reference, stats)
+                check_moved(i, 0.99 * limit)
+        else:
+            check_moved(i, 0.99 * limit)
+    flip = 1 - 2 * actions[GRIPPER]
+    if len(accepted[GRIPPER]) == 1:
+        with expect_error(AssertionError, "gripper is"):
+            check_moved(GRIPPER, flip)
+        with expect_error(AssertionError, " vs "):
+            check_moved(GRIPPER, 0.1 * flip)
+    else:
+        check_moved(GRIPPER, flip)
     with expect_error(AssertionError, "predictions for"):
         check_teacher_forced(tokens[:-1], actions, reference, stats)
 
@@ -457,8 +519,14 @@ def test_reference_cases_catch_stale_output(expect_error):
     references = list(REFERENCE_ACTIONS.values())
     for previous, reference in zip(references, references[1:]):
         stale = previous["tokens"]
-        with expect_error(AssertionError, "not accepted"):
+        with expect_error(AssertionError, "over the limits|gripper is|not accepted"):
             check_teacher_forced(stale, reference_unnormalized_actions(stale, stats), reference, stats)
+
+
+def test_reference_cases_cover_both_gripper_states():
+    """HF clearly opens the gripper in one case and clearly closes it in another, so one that is stuck fails."""
+    clear = {case["tokens"][GRIPPER] for case in REFERENCE_ACTIONS.values() if len(case["accepted"][GRIPPER]) == 1}
+    assert clear == {31744, 31872}  # open and close
 
 
 class FakeOpenVLA:

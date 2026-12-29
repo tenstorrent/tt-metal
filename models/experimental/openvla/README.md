@@ -113,11 +113,13 @@ The `predict_action` test uses action tokens from the HF model in bfloat16 on CP
 | DINOv2 features, checkpoint weights | PCC > 0.97 | 0.981 |
 | SigLIP features, checkpoint weights | PCC > 0.97 | 0.988 |
 | Logits after 2 decoder layers, BOS + 256 patches + prompt | PCC > 0.97, TT top-1 in reference top-5 | 0.996, same top-1 |
-| `predict_action`, three prompts on two solid-color images (the third prompt, 288 positions, makes every decode step write past its KV-cache blocks) | all returned tokens are action tokens, actions are their de-normalized bin centers; with the reference tokens fed back in, TT top-1 is within 6 logits of HF's best at every step, and the action is HF's where only HF's token is that close (proposed) | |
+| `predict_action`, four prompts on three solid-color images (the third prompt, 288 positions, makes every decode step write past its KV-cache blocks) | all returned tokens are action tokens, actions are their de-normalized bin centers; with the reference tokens fed back in, at every step TT top-1 is within 6 logits of HF's best and each motion dimension differs from HF's by at most a tenth of its q01 to q99 range; where only HF's token is within 6 logits, the gripper opens or closes like HF's and the action is HF's (proposed) | |
 | `predict_action` token order and non-action tokens (host only) | returns the language model's generated tokens in order, decoded in that order; on device an end-of-sequence or other non-action token raises | host only |
 | Language model decode order and page table (host only, device calls stubbed) | prefill token first, each decode step takes the previous token, the decode page table covers every position written and starts with the prefill's blocks | host only |
 
 The `predict_action` test reads the config and `norm_stats` from the `OPENVLA_WEIGHTS` snapshot, so it should be revision 47a0ec7f (`references/setup_openvla_weights.sh` downloads that revision).
+
+The motion limits, computed from the `bridge_orig` statistics in the checkpoint, are 0.0057, 0.0083, 0.0066, 0.0163, 0.0171 and 0.0411 for x, y, z, roll, pitch and yaw (25 of the 255 action bins). The gripper action is 0 for close and 1 for open, split at 0.5. In the `orange_red_block` case HF has both gripper tokens within 6 logits, so its gripper is printed but not checked. HF clearly opens the gripper in the two blue cases and closes it in `gray_grab_cup`, so a gripper stuck either way fails.
 
 ## Known Issues
 

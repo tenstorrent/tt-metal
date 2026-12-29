@@ -8,8 +8,8 @@ Reference action tokens for tests/test_openvla_accuracy.py::test_predict_action_
 Runs the Hugging Face OpenVLA model greedily on the test's solid-color images in bfloat16 on CPU and writes
 tests/reference_actions.json: for each case, the action tokens and, at every step, the action tokens whose logit is
 within LOGIT_TOLERANCE of the best, best first. Run it in OpenVLA's pinned environment (transformers 4.40.1, timm
-0.9.10, tokenizers 0.19.1, torch 2.2.2) on a snapshot of openvla/openvla-7b revision 47a0ec7f. One case takes about
-8 minutes.
+0.9.10, tokenizers 0.19.1, torch 2.2.2) on a snapshot of openvla/openvla-7b revision 47a0ec7f. One case takes 8 to 25
+minutes.
 
     python generate_reference_actions.py <path to the openvla-7b snapshot>
 """
@@ -22,7 +22,7 @@ import torch
 from transformers import AutoModelForVision2Seq, AutoTokenizer
 
 OUTPUT = Path(__file__).resolve().parent.parent / "tests" / "reference_actions.json"
-# The bfloat16 CPU logits depend on the thread count, enough to flip a near-tie
+# The bfloat16 CPU logits depend on the thread count and the CPU, enough to change near-ties
 NUM_THREADS = 6
 # Proposed tolerance: above the largest gap below HF's best seen on an N150 (5.5)
 LOGIT_TOLERANCE = 6.0
@@ -37,6 +37,8 @@ CASES = {
         "rgb": (40, 90, 200),
         "instruction": "put the red cup on the left side of the big plate next to the spoon",
     },
+    # HF clearly closes the gripper here: no other gripper token is within the tolerance
+    "gray_grab_cup": {"rgb": (128, 128, 128), "instruction": "grab the cup"},
 }
 
 
