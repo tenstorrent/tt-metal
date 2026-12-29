@@ -161,7 +161,8 @@ int main(int argc, char* argv[]) {
     my_logical_x_ = mailboxes->core_info.absolute_logical_x;
     my_logical_y_ = mailboxes->core_info.absolute_logical_y;
     if constexpr (COMPILE_FOR_TRISC == 0) {
-        mailboxes->trisc0_parked = 0;  // before DONE, which BRISC waits for before it first reads the flag
+        // Not parked. Should BRISC still read a 1 left from before a reset, it only pushes once more than needed.
+        mailboxes->trisc0_parked = 0;
     }
     *trisc_run = RUN_SYNC_MSG_DONE;
 
