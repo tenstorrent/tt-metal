@@ -13,8 +13,8 @@ import ttnn
 from ttml.trainers.grpo_trainer import grpo_trainer, rollout_batch_source
 
 
-@pytest.mark.parametrize("fresh_device_mesh", [(1, 1)], indirect=True)
-def test_rollout_batch_loss_mask_layout_validation_and_device_gradients(fresh_device_mesh, expect_error):
+@pytest.mark.requires_device
+def test_rollout_batch_loss_mask_layout_validation_and_device_gradients(expect_error):
     prompts = [[10, 11, 12], [20, 21]]
     completions = [[101, 102, 900, 901, 103], [201, 202, 203]]
     token_lps = [[-0.2, -0.3, 0.0, 0.0, -0.4], [-0.1, -0.2, -0.3]]
@@ -81,3 +81,21 @@ def test_rollout_batch_loss_mask_layout_validation_and_device_gradients(fresh_de
     )
     with expect_error(RuntimeError, "loss_mask values must be binary"):
         rollout_batch_source.validate_rollout_batch(bad_rb, num_prompts=2, num_generations=1, max_completion_length=6)
+
+    # Sentinel NaN/-inf log-probs on masked-out observation tokens validate cleanly and do not poison clipping_stats.
+    sentinel_lps = rollout_batch_source.pad_logprobs(
+        completions, [[-0.2, -0.3, float("nan"), float("-inf"), -0.4], [-0.1, -0.2, -0.3]], width=6
+    )
+    sentinel_rb = grpo_trainer.RolloutBatch(
+        weight_version=1, prompts=prompts, completions=completions, logprobs=sentinel_lps, loss_mask=padded_mask
+    )
+    rollout_batch_source.validate_rollout_batch(sentinel_rb, num_prompts=2, num_generations=1, max_completion_length=6)
+    sentinel_old = grpo_trainer.place_old_nlog_probs(prompts, completions, sentinel_rb.logprobs, Tp)
+    mismatch_s, clipped_s = grpo_trainer.clipping_stats(sentinel_old, new_np, mask_np, adv_np, eps=0.2)
+    assert np.all(np.isfinite(mismatch_s))
+    assert mismatch_s.size == 6
+    assert float(clipped_s.mean()) == pytest.approx(0.0)
+
+    # MPI wire encoder refuses silent loss_mask drops.
+    with expect_error(NotImplementedError, "loss_mask"):
+        rollout_batch_source.encode_rollout(rb)

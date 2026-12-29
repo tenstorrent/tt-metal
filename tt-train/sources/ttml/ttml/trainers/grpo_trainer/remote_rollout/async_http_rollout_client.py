@@ -428,9 +428,19 @@ class AsyncHttpRolloutClient:
             except queue.Empty:
                 break
         # Join any in-flight background sync first so a paused worker resumes before joining the producer.
+        sync_still_alive = False
         if self._sync_thread is not None:
-            self._sync_thread.join(timeout=30.0)
-            self._sync_thread = None
+            sync_join_timeout = max(30.0, float(self._http_client._request_timeout_s) + 15.0)
+            self._sync_thread.join(timeout=sync_join_timeout)
+            sync_still_alive = self._sync_thread.is_alive()
+            if sync_still_alive:
+                logger.error(
+                    "Background HTTP weight sync thread did not finish within %.1fs during shutdown; "
+                    "skipping weight_sender.close() so publish pads are not freed under an active transfer.",
+                    sync_join_timeout,
+                )
+            else:
+                self._sync_thread = None
         while True:
             try:
                 self._queue.get_nowait()
@@ -439,7 +449,8 @@ class AsyncHttpRolloutClient:
         if self._producer_thread is not None:
             self._producer_thread.join(timeout=10.0)
             self._producer_thread = None
-        self._http_client.shutdown()
+        if not sync_still_alive:
+            self._http_client.shutdown()
 
     def close(self) -> None:
         self.shutdown()

@@ -14,6 +14,11 @@ import urllib.request
 from typing import Any, Dict, Optional
 
 
+def _direct_opener() -> urllib.request.OpenerDirector:
+    """Open URLs without ``HTTP_PROXY``. Cluster runners proxy loopback and return 403."""
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def http_json(
     url: str,
     payload: Optional[Dict[str, Any]] = None,
@@ -39,7 +44,7 @@ def http_json(
     headers = {"Content-Type": "application/json"} if data is not None else {}
     req = urllib.request.Request(url, data=data, headers=headers, method=method_norm)
     try:
-        with urllib.request.urlopen(req, timeout=timeout_f) as resp:
+        with _direct_opener().open(req, timeout=timeout_f) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             status = int(resp.status)
     except urllib.error.HTTPError as exc:
@@ -88,7 +93,7 @@ def wait_for_http_health(
         remaining = deadline - time.monotonic()
         probe_timeout = min(5.0, max(0.01, remaining)) if timeout_f > 0 else 5.0
         try:
-            with urllib.request.urlopen(f"{base}/health", timeout=probe_timeout) as resp:
+            with _direct_opener().open(f"{base}/health", timeout=probe_timeout) as resp:
                 body = resp.read().decode("utf-8", errors="replace")
                 if resp.status == 200:
                     if not body.strip():

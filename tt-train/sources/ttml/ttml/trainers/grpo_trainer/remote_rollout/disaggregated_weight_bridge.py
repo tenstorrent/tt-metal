@@ -29,9 +29,11 @@ Rollout side (:class:`DisaggregatedWeightReceiver`):
 
 from __future__ import annotations
 
+import http.client
 import logging
 import threading
 import time
+import urllib.error
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -185,6 +187,7 @@ class DisaggregatedWeightSender:
         self._session_id: int = int(time.time_ns())
         self._seq: int = 0
         self._seq_lock = threading.Lock()
+        self._unsettled_migration_id: Optional[int] = None
         logger.info(
             "DisaggregatedWeightSender initialized: %d tensors, %d chunks (%.2f MiB) -> %s",
             self.summary.num_tensors,
@@ -194,7 +197,14 @@ class DisaggregatedWeightSender:
         )
 
     def close(self) -> None:
-        """Deallocate the staging DRAM pads."""
+        """Deallocate the staging DRAM pads unless a migration may still be reading them."""
+        if self._unsettled_migration_id is not None:
+            logger.error(
+                "DisaggregatedWeightSender.close(): migration %d has not settled; "
+                "retaining staging DRAM pads so an active transfer is not freed out from under the device.",
+                self._unsettled_migration_id,
+            )
+            return
         for pad in self.send_pads.values():
             ttnn.deallocate(pad)
         self.send_pads.clear()
@@ -257,6 +267,11 @@ class DisaggregatedWeightSender:
             raise RuntimeError("DisaggregatedWeightSender has been closed")
         if isinstance(dst_slot, bool) or not isinstance(dst_slot, int) or dst_slot < 0:
             raise ValueError(f"dst_slot must be a non-negative int, got {dst_slot!r}")
+        if self._unsettled_migration_id is not None:
+            raise RuntimeError(
+                f"DisaggregatedWeightSender cannot overwrite publish pad while migration "
+                f"{self._unsettled_migration_id} is unsettled"
+            )
 
         with self._seq_lock:
             self._seq += 1
@@ -282,22 +297,38 @@ class DisaggregatedWeightSender:
         if target_receiver:
             payload["receiver"] = target_receiver
 
+        self._unsettled_migration_id = cmd_id
         t_mig = time.perf_counter()
-        resp_json = http_json(
-            f"{self.transfer_url}/migrate",
-            payload,
-            method="POST",
-            timeout_s=self.http_timeout_s,
-            expected_status=200,
-            strict_json=True,
-        )
+        try:
+            resp_json = http_json(
+                f"{self.transfer_url}/migrate",
+                payload,
+                method="POST",
+                timeout_s=self.http_timeout_s,
+                expected_status=200,
+                strict_json=True,
+            )
+        except RuntimeError as exc:
+            cause = exc.__cause__
+            # Transport/timeout errors leave transfer settlement unknown; keep pad fenced.
+            if isinstance(cause, urllib.error.HTTPError):
+                msg_compact = str(exc).replace(" ", "")
+                if '"settled":false' not in msg_compact:
+                    self._unsettled_migration_id = None
+            elif cause is None or not isinstance(
+                cause, (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException)
+            ):
+                # Unexpected HTTP status or invalid/non-object JSON came from an HTTP response.
+                self._unsettled_migration_id = None
+            raise
         migrate_rpc_s = time.perf_counter() - t_mig
         total_s = pad_copy_s + migrate_rpc_s
 
-        if resp_json.get("status") != "SUCCESSFUL":
-            raise RuntimeError(f"Weight migration {cmd_id} failed at {self.transfer_url}: {resp_json}")
         if resp_json.get("settled") is False:
             raise RuntimeError(f"Weight migration {cmd_id} reported settled=False: {resp_json}")
+        self._unsettled_migration_id = None
+        if resp_json.get("status") != "SUCCESSFUL":
+            raise RuntimeError(f"Weight migration {cmd_id} failed at {self.transfer_url}: {resp_json}")
         for id_key in ("migrationId", "migration_id"):
             if id_key in resp_json and resp_json[id_key] is not None:
                 if isinstance(resp_json[id_key], bool) or int(resp_json[id_key]) != cmd_id:

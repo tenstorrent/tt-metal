@@ -24,6 +24,7 @@ import argparse
 import ast
 import json
 import logging
+import math
 import operator
 import os
 import signal
@@ -41,6 +42,7 @@ logger = logging.getLogger("agent_harness")
 
 _MAX_AST_NODES = 64
 _MAX_EXPONENT = 100
+_MAX_POW_RESULT_BITS = 256
 _BIN_OPS: Dict[type, Callable[[float, float], float]] = {
     ast.Add: operator.add,
     ast.Sub: operator.sub,
@@ -78,13 +80,22 @@ def safe_eval_calc(expression: str) -> str:
         if isinstance(node, ast.BinOp) and type(node.op) in _BIN_OPS:
             left = _eval(node.left)
             right = _eval(node.right)
-            if isinstance(node.op, ast.Pow) and abs(right) > _MAX_EXPONENT:
-                raise ValueError(f"exponent {right} exceeds limit {_MAX_EXPONENT}")
-            return _BIN_OPS[type(node.op)](left, right)
+            if isinstance(node.op, ast.Pow):
+                if abs(right) > _MAX_EXPONENT:
+                    raise ValueError(f"exponent {right} exceeds limit {_MAX_EXPONENT}")
+                if isinstance(left, int) and isinstance(right, int) and right > 0 and left not in (-1, 0, 1):
+                    if left.bit_length() * right > _MAX_POW_RESULT_BITS:
+                        raise ValueError("exponentiation result exceeds magnitude limit")
+            out = _BIN_OPS[type(node.op)](left, right)
+            if isinstance(out, float) and not math.isfinite(out):
+                raise ValueError("expression produced a non-finite result")
+            return out
         raise ValueError(f"unsupported expression element: {type(node).__name__}")
 
     result = _eval(tree)
     if isinstance(result, float):
+        if not math.isfinite(result):
+            raise ValueError("expression produced a non-finite result")
         if result.is_integer():
             return str(int(result))
         return f"{result:.10g}"
@@ -294,8 +305,9 @@ class AgentHarnessClient:
         data = json.dumps(payload).encode("utf-8") if payload is not None else None
         headers = {"Content-Type": "application/json"} if data is not None else {}
         req = urllib.request.Request(f"{self.base_url}{path}", data=data, headers=headers, method=method)
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+            with opener.open(req, timeout=self.timeout_s) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")
                 return json.loads(raw) if raw.strip() else {}
         except urllib.error.HTTPError as exc:

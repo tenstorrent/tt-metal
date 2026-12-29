@@ -39,7 +39,7 @@ from ttml.common.utils import repeat_interleave
 
 from .disaggregated_weight_bridge import DisaggregatedWeightSender, WeightTransferStats
 from .http_client import http_json, wait_for_http_health
-from .http_rollout_codec import generate_tokens, resolve_protocol
+from .http_rollout_codec import generate_tokens, resolve_protocol, service_root_url
 
 logger = logging.getLogger(__name__)
 
@@ -64,9 +64,9 @@ class HttpSyncStats:
 def wait_for_worker_ready(
     worker_url: str, *, timeout_s: float = 180.0, poll_interval_s: float = 0.25
 ) -> Dict[str, Any]:
-    """Poll ``GET {worker_url}/health`` until HTTP 200."""
+    """Poll ``GET {service_root_url(worker_url)}/health`` until HTTP 200."""
     return wait_for_http_health(
-        worker_url,
+        service_root_url(worker_url),
         service_name="Rollout worker",
         timeout_s=timeout_s,
         poll_interval_s=poll_interval_s,
@@ -116,7 +116,9 @@ class HttpRolloutClient:
             raise ValueError(f"request_timeout_s must be > 0, got {request_timeout_s!r}")
 
         self.worker_url = worker_url.rstrip("/")
-        self.control_url = (control_url or worker_url).rstrip("/")
+        self.worker_url = worker_url.rstrip("/")
+        self._worker_root_url = service_root_url(self.worker_url)
+        self.control_url = (control_url or self._worker_root_url).rstrip("/")
         self.agent_orchestrator_url = agent_orchestrator_url.rstrip("/") if agent_orchestrator_url else None
         self._env_id = str(env_id)
         self._max_turns = int(max_turns)
@@ -146,7 +148,9 @@ class HttpRolloutClient:
             "n": 1,
         }
 
-    def _generate_one(self, prompt_ids: List[int]) -> Tuple[List[int], List[float], int, Optional[List[float]]]:
+    def _generate_one(
+        self, prompt_ids: List[int], *, check_version_match: bool = True
+    ) -> Tuple[List[int], List[float], int, Optional[List[float]]]:
         if self.agent_orchestrator_url is not None:
             payload = {
                 "input_ids": [int(t) for t in prompt_ids],
@@ -162,18 +166,41 @@ class HttpRolloutClient:
                 timeout_s=self._request_timeout_s,
                 strict_json=True,
             )
-            output_ids = [int(t) for t in resp.get("output_ids", [])]
-            logprobs = [float(x) for x in resp.get("logprobs", [])]
-            loss_mask = [float(x) for x in resp.get("loss_mask", [1.0] * len(output_ids))]
+            raw_ids = resp.get("output_ids")
+            raw_lps = resp.get("logprobs")
+            raw_mask = resp.get("loss_mask")
+            if not isinstance(raw_ids, list) or not isinstance(raw_lps, list) or not isinstance(raw_mask, list):
+                raise RuntimeError(
+                    f"/v1/rollout/episode response must include list fields 'output_ids', 'logprobs', and 'loss_mask': {resp!r}"
+                )
+            output_ids = [int(t) for t in raw_ids]
+            logprobs = [float(x) for x in raw_lps]
+            loss_mask = [float(x) for x in raw_mask]
             if len(logprobs) != len(output_ids) or len(loss_mask) != len(output_ids):
                 raise RuntimeError(
                     f"/v1/rollout/episode length mismatch: ids={len(output_ids)}, "
                     f"lps={len(logprobs)}, mask={len(loss_mask)}"
                 )
             raw_ver = resp.get("weight_version")
-            if raw_ver is None or isinstance(raw_ver, bool):
+            if raw_ver is None or isinstance(raw_ver, bool) or not isinstance(raw_ver, int):
                 raise RuntimeError(f"/v1/rollout/episode response missing integer weight_version: {resp!r}")
-            return output_ids, logprobs, int(raw_ver), loss_mask
+            turn_vers = resp.get("turn_weight_versions")
+            if turn_vers is not None:
+                if not isinstance(turn_vers, list) or any(
+                    isinstance(v, bool) or not isinstance(v, int) for v in turn_vers
+                ):
+                    raise RuntimeError(f"/v1/rollout/episode returned invalid turn_weight_versions: {turn_vers!r}")
+                if turn_vers:
+                    if raw_ver != min(turn_vers):
+                        raise RuntimeError(
+                            f"/v1/rollout/episode weight_version={raw_ver} does not match "
+                            f"min(turn_weight_versions)={min(turn_vers)} ({turn_vers!r})"
+                        )
+                    if check_version_match and len(set(turn_vers)) > 1:
+                        raise RuntimeError(
+                            f"/v1/rollout/episode spanned mixed policy versions across turns: {turn_vers!r}"
+                        )
+            return output_ids, logprobs, raw_ver, loss_mask
 
         output_ids, logprobs, wver = generate_tokens(
             self.worker_url,
@@ -200,7 +227,7 @@ class HttpRolloutClient:
             return [], [], self._last_logical_version
 
         pool = ThreadPoolExecutor(max_workers=total)
-        futures = [pool.submit(self._generate_one, p) for p in repeated_prompts]
+        futures = [pool.submit(self._generate_one, p, check_version_match=check_version_match) for p in repeated_prompts]
         try:
             results = [f.result() for f in futures]
         except BaseException:
@@ -298,25 +325,30 @@ class HttpRolloutClient:
             raise ValueError(f"version must be a non-negative int, got {version!r}")
 
         t0 = time.perf_counter()
-        if self.agent_orchestrator_url is not None:
-            http_json(
-                f"{self.agent_orchestrator_url}/pause_episodes",
+        episodes_paused = False
+        generation_paused = False
+        commit_attempted = False
+        pre_commit_result: Any = None
+        wire_version = version
+        try:
+            if self.agent_orchestrator_url is not None:
+                http_json(
+                    f"{self.agent_orchestrator_url}/pause_episodes",
+                    {},
+                    method="POST",
+                    timeout_s=self._request_timeout_s,
+                )
+                episodes_paused = True
+            pause_resp = http_json(
+                f"{self.control_url}/pause_generation",
                 {},
                 method="POST",
                 timeout_s=self._request_timeout_s,
+                strict_json=True,
             )
-        pause_resp = http_json(
-            f"{self.control_url}/pause_generation",
-            {},
-            method="POST",
-            timeout_s=self._request_timeout_s,
-            strict_json=True,
-        )
-        pause_s = time.perf_counter() - t0
+            generation_paused = True
+            pause_s = time.perf_counter() - t0
 
-        committed = False
-        pre_commit_result: Any = None
-        try:
             pd_targets = self._parse_pd_targets(pause_resp)
             if pd_targets is not None:
                 self._pd_mode = True
@@ -336,15 +368,20 @@ class HttpRolloutClient:
                 if remote_ver is not None:
                     if isinstance(remote_ver, bool):
                         raise RuntimeError(f"/pause_generation returned invalid bool 'weight_version': {pause_resp!r}")
-                    self._version_offset = max(0, int(remote_ver) + 1 - version)
+                    pending_offset = max(0, int(remote_ver) + 1 - version)
                 else:
-                    self._version_offset = 0
-            wire_version = version + self._version_offset
+                    pending_offset = 0
+            else:
+                pending_offset = self._version_offset
+                if version + pending_offset <= self._last_wire_version:
+                    pending_offset = self._last_wire_version + 1 - version
+            wire_version = version + pending_offset
 
             if pre_commit_fn is not None:
                 pre_commit_result = pre_commit_fn(landing_slot, pd_targets)
 
             t0 = time.perf_counter()
+            commit_attempted = True
             http_json(
                 f"{self.control_url}/commit_weights",
                 {"slot": landing_slot, "weight_version": wire_version},
@@ -354,46 +391,58 @@ class HttpRolloutClient:
             commit_s = time.perf_counter() - t0
 
             # Record committed version immediately so post-commit failures never reuse wire_version.
-            committed = True
+            self._version_offset = pending_offset
             self._last_logical_version = version
             self._last_wire_version = wire_version
             self._pushed_once = True
 
             t0 = time.perf_counter()
-            flush_base = self.control_url if (pd_targets is not None or self.protocol == "openai") else self.worker_url
-            http_json(
+            flush_base = (
+                self.control_url if (pd_targets is not None or self.protocol == "openai") else self._worker_root_url
+            )
+            flush_resp = http_json(
                 f"{flush_base}/flush_cache",
                 {},
                 method="POST",
                 timeout_s=self._request_timeout_s,
             )
+            if flush_resp.get("status") == "error" or flush_resp.get("ok") is False:
+                raise RuntimeError(f"/flush_cache reported failure: {flush_resp!r}")
             flush_s = time.perf_counter() - t0
         except BaseException:
-            if not committed:
-                try:
-                    http_json(
-                        f"{self.control_url}/resume_generation",
-                        {},
-                        method="POST",
-                        timeout_s=min(_RECOVERY_RESUME_TIMEOUT_S, self._request_timeout_s),
-                    )
-                    if self.agent_orchestrator_url is not None:
+            if not commit_attempted:
+                recovery_timeout = min(_RECOVERY_RESUME_TIMEOUT_S, self._request_timeout_s)
+                if generation_paused:
+                    try:
+                        http_json(
+                            f"{self.control_url}/resume_generation",
+                            {},
+                            method="POST",
+                            timeout_s=recovery_timeout,
+                        )
+                    except BaseException as resume_exc:  # noqa: BLE001
+                        logger.warning(
+                            "Best-effort /resume_generation after failed weight sync also failed: %s", resume_exc
+                        )
+                if episodes_paused and self.agent_orchestrator_url is not None:
+                    try:
                         http_json(
                             f"{self.agent_orchestrator_url}/resume_episodes",
                             {},
                             method="POST",
-                            timeout_s=min(_RECOVERY_RESUME_TIMEOUT_S, self._request_timeout_s),
+                            timeout_s=recovery_timeout,
                         )
-                except BaseException as resume_exc:  # noqa: BLE001
-                    logger.warning(
-                        "Best-effort /resume_generation after failed weight sync also failed: %s", resume_exc
-                    )
+                    except BaseException as resume_exc:  # noqa: BLE001
+                        logger.warning(
+                            "Best-effort /resume_episodes after failed weight sync also failed: %s", resume_exc
+                        )
             else:
                 logger.error(
-                    "Weight version %d (wire=%d) was committed, but /flush_cache failed; "
-                    "leaving rollout worker paused to avoid serving new weights against stale KV cache.",
+                    "Weight version %d (wire=%d) commit was attempted before failure; "
+                    "leaving rollout worker paused to avoid serving new or partially committed weights "
+                    "against a stale KV cache.",
                     version,
-                    self._last_wire_version,
+                    wire_version,
                 )
             raise
 

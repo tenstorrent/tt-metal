@@ -3,27 +3,27 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Inference-side multi-turn Agent Rollout Orchestrator for TT-D-Gen RL.
+"""Inference-side multi-turn Agent Rollout Orchestrator for remote HTTP GRPO.
 
-Sits on the **d-gen inference side** (serving-stack-agnostic) between
-:class:`DGenRolloutBatchSource` / :class:`DGenAsyncRolloutBatchSource` and:
-  1. The d-gen serving frontend (``sglang_worker``, ``ttt_dgen_worker``, or
-     Phase C ``dynamo.frontend``) via token-in/token-out ``POST /generate``
-     with ``return_logprob=true``.
+Sits on the **inference side** (serving-stack-agnostic) between
+:class:`HttpRolloutClient` / :class:`AsyncHttpRolloutClient` and:
+  1. The serving frontend (SGLang ``POST /generate`` or OpenAI-compatible
+     ``POST /v1/completions``) via token-in/token-out generation with
+     exact sampler token IDs and per-token log-probs.
   2. An external containerized-style Agent Harness service
      (:mod:`.agent_harness`, K8s-pod-compatible ``/v1/sessions`` HTTP API).
 
 Design guarantees:
   - **Zero TT chip stalling during tool I/O**: each turn completes its
-    ``/generate`` call and frees the TT decode slot before dispatching to the
+    generation call and frees the TT decode slot before dispatching to the
     external harness.
   - **Zero retokenization drift**: accumulates raw ``output_ids`` across turns
     and tokenizes each tool observation once, appending ``loss_mask=1.0`` for
     assistant tokens and ``loss_mask=0.0`` for tool-observation tokens.
-  - **Episode-boundary weight-swap coordination (v1)**: ``POST /pause_episodes``
+  - **Episode-boundary weight-swap coordination**: ``POST /pause_episodes``
     drains active episodes before weight commit and ``POST /resume_episodes``
     resumes admission; per-turn ``weight_version`` is also recorded so
-    turn-boundary swaps can be enabled in v2.
+    async rollouts can track ``min(turn_weight_versions)`` for staleness.
 """
 
 from __future__ import annotations
@@ -41,7 +41,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .agent_harness import AgentHarnessClient
-from .http_client import http_json
+from .http_rollout_codec import generate_tokens
 
 logger = logging.getLogger("agent_orchestrator")
 
@@ -100,7 +100,7 @@ def _truncate_ids_to_char_offset(
 
 
 class AgentOrchestratorRuntime:
-    """Thread-safe multi-turn rollout orchestrator talking to d-gen + agent harness."""
+    """Thread-safe multi-turn rollout orchestrator talking to the inference frontend + agent harness."""
 
     def __init__(
         self,
@@ -111,6 +111,8 @@ class AgentOrchestratorRuntime:
         decode_fn: Callable[[List[int]], str],
         request_timeout_s: float = 600.0,
         harness_timeout_s: float = 30.0,
+        protocol: str = "auto",
+        model_name: Optional[str] = None,
     ) -> None:
         self.inference_url = inference_url.rstrip("/")
         self.harness_url = harness_url.rstrip("/")
@@ -118,6 +120,8 @@ class AgentOrchestratorRuntime:
         self._encode = encode_fn
         self._decode = decode_fn
         self._request_timeout_s = float(request_timeout_s)
+        self._protocol = protocol
+        self._model_name = model_name
 
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
@@ -139,9 +143,10 @@ class AgentOrchestratorRuntime:
         t0 = time.perf_counter()
         with self._lock:
             self._paused = True
-            while self._active_episodes > 0:
+            while self._paused and self._active_episodes > 0:
                 self._cond.wait(timeout=0.05)
-        return {"status": "ok", "drain_s": time.perf_counter() - t0, "active_episodes": 0}
+            remaining = self._active_episodes
+        return {"status": "ok", "drain_s": time.perf_counter() - t0, "active_episodes": remaining}
 
     def resume_episodes(self) -> Dict[str, Any]:
         with self._lock:
@@ -159,28 +164,14 @@ class AgentOrchestratorRuntime:
         sp = dict(sampling_params)
         sp["max_new_tokens"] = int(max_new_tokens)
         sp.setdefault("n", 1)
-        payload = {
-            "input_ids": [int(t) for t in input_ids],
-            "sampling_params": sp,
-            "return_logprob": True,
-            "stream": False,
-        }
-        resp = http_json(
-            f"{self.inference_url}/generate",
-            payload,
-            method="POST",
+        return generate_tokens(
+            self.inference_url,
+            input_ids,
+            sp,
+            protocol=self._protocol,
+            model_name=self._model_name,
             timeout_s=self._request_timeout_s,
         )
-        output_ids = [int(t) for t in resp.get("output_ids", [])]
-        meta = resp.get("meta_info") or {}
-        raw_lps = meta.get("output_token_logprobs")
-        if raw_lps is None:
-            raise RuntimeError(f"d-gen /generate missing meta_info.output_token_logprobs: {resp}")
-        lps = [float(item[0]) if isinstance(item, (list, tuple)) else float(item) for item in raw_lps]
-        if len(lps) != len(output_ids):
-            raise RuntimeError(f"d-gen /generate returned {len(lps)} logprobs for {len(output_ids)} output_ids")
-        wver = int(meta.get("weight_version", 0))
-        return output_ids, lps, wver
 
     def run_episode(
         self,
@@ -389,8 +380,8 @@ def main() -> int:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
         force=True,
     )
-    p = argparse.ArgumentParser(description="TT-D-Gen inference-side multi-turn Agent Rollout Orchestrator")
-    p.add_argument("--inference-url", required=True, help="d-gen frontend URL (sglang_worker / dynamo / ttt_dgen)")
+    p = argparse.ArgumentParser(description="Inference-side multi-turn Agent Rollout Orchestrator")
+    p.add_argument("--inference-url", required=True, help="Inference frontend URL (/generate or /v1/completions)")
     p.add_argument("--harness-url", required=True, help="Containerized agent harness HTTP URL")
     p.add_argument("--tokenizer", required=True, help="HuggingFace model/tokenizer path or repo id")
     p.add_argument("--host", default="127.0.0.1")
