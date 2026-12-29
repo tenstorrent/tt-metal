@@ -319,6 +319,9 @@ For a model whose first rank splices media embeddings into its token embeddings,
 `prefill_forward` / `prefill_chunk`. What the runner passes, what it refuses, the shared splice code and how to add
 a model's media module are in [`../media/README.md`](../media/README.md).
 
+A model that also sets `supports_mtp` must follow **MTP** in [`../media/README.md`](../media/README.md); the runner
+does not check it.
+
 ---
 
 ## 3. Register it

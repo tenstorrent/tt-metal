@@ -22,7 +22,7 @@
 #include <fmt/format.h>
 #include <tt_stl/assert.hpp>
 #include <tt-logger/tt-logger.hpp>
-#include <tt-umd/system_memory/sysmem_buffer.hpp>
+#include <tt-umd/system_memory/system_memory_buffer.hpp>
 #include <tt-umd/system_memory/system_memory_allocator.hpp>
 #include <tt-umd/cluster_descriptor.hpp>
 #include <tt-umd/driver_atomics.hpp>
@@ -148,7 +148,7 @@ uint64_t pin_host_pages(ExitWrite& exit_write, void* va, size_t size) {
 
 }  // namespace
 
-std::unique_ptr<tt::umd::SysmemBuffer> allocate_host_buffer(
+std::unique_ptr<tt::umd::SystemMemoryBuffer> allocate_host_buffer(
     tt::umd::Cluster& cluster, ChipId chip, size_t size, uint64_t& device_addr) {
     auto* allocator = cluster.get_chip(chip)->get_system_memory_allocator();
     TT_FATAL(allocator != nullptr, "drisc_service: chip {} has no system memory allocator", chip);
