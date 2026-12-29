@@ -17,18 +17,25 @@ block_stages.py.
   it together), the op's slowest chip, median, against its baseline in COMBINE_US.
 """
 
+import os
+
 import pytest
 import torch
 from loguru import logger
+from tt_py_test_utils_common.utility_functions import comp_pcc
 
 import ttnn
 from tests.ttnn.integration_tests.deepseek_moe.block_stages import (
+    ARGS,
     CALLS,
     CASE_PARAMS,
+    INDIRECT,
     LARGE_PARAMS,
     PARAMS,
     SNAP,
     BlockStages,
+    Case,
+    _params,
     host_weights,  # noqa: F401 (the module's host weight cache fixture)
     skip_unless_galaxy,
 )
@@ -56,6 +63,12 @@ COMBINE_US = {
     "minimax_m3-2x4-4096": {"uniform": 1422.0, "zipf": 1802.9, "hotchip": 3070.9},
     "minimax_m3-2x4-5120": {"uniform": 1496.9, "zipf": 2109.6, "hotchip": 3686.9},
 }
+
+
+# The per-core expert backend (routed_experts_combine_per_core) against the flat one on the same routing
+PER_CORE_PARAMS = pytest.mark.parametrize(
+    ARGS, _params(("uniform", "zipf"), [Case("narrow512", "8x4", 5120)]), indirect=INDIRECT
+)
 
 
 # ---------------------------------------------------------------------------------------------------- the tests
@@ -150,3 +163,27 @@ def test_experts_combine_perf(case, routing, mesh_device, device_params, host_we
     logger.info(f"PERF {label}: median {us:.1f} us (min {min(t) / 1e3:.1f}, max {max(t) / 1e3:.1f}) x{len(t)}")
     baseline = COMBINE_US.get(case.id, {}).get(routing)
     check_perf(label, us, baseline, case.perf_margin, where=f'COMBINE_US["{case.id}"]["{routing}"]')
+
+
+@PER_CORE_PARAMS
+@pytest.mark.timeout(1800)
+def test_experts_combine_per_core(case, routing, mesh_device, device_params, host_weights):
+    """The per-core backend (bf16 weights) and the flat one (bfp4) on one routing, each against torch on its own
+    weights; the per-core output deterministic over calls. MOE_LAYER_DUMP: the flat output (uniform) saved there
+    (bit-identity against another build)."""
+    skip_unless_galaxy()
+    op = BlockStages(mesh_device, case, host_weights, per_core=True)
+    try:
+        op.route(routing)
+        label = f"{case.id} {routing}"
+        flat = op.check(op(), f"flat {label}")
+        if os.environ.get("MOE_LAYER_DUMP") and routing == "uniform":
+            torch.save(flat, os.environ["MOE_LAYER_DUMP"])
+        per_core = op.check(op.per_core_call(), f"per_core {label}", bf16=True)
+        for _ in range(CALLS - 1):
+            again = op.y_on_host(op.per_core_call())
+            assert torch.equal(again, per_core), f"per_core {label}: not deterministic over calls"
+        _, pcc = comp_pcc(flat, per_core, 0.99)
+        logger.info(f"ACCURACY per_core vs flat {label}: pcc {pcc}")
+    finally:
+        op.close()
