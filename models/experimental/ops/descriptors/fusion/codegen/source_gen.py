@@ -15,7 +15,11 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 import ttnn
 
 from models.experimental.ops.descriptors.fusion.cb_allocator import PhaseInfo
-from models.experimental.ops.descriptors.fusion.common import MultiBarrierSpec
+from models.experimental.ops.descriptors.fusion.common import (
+    MultiBarrierSpec,
+    _require_within_tt_metal_home,
+    _tt_metal_home,
+)
 from models.experimental.ops.descriptors.fusion.codegen.cpp_parser import (
     inline_local_includes,
     collect_includes,
@@ -64,19 +68,30 @@ def _read_kernel_source(kernel_desc: "ttnn.KernelDescriptor") -> Tuple[str, Opti
     if kernel_desc.source_type == ttnn.KernelDescriptor.SourceType.SOURCE_CODE:
         return kernel_desc.kernel_source, None
 
-    base_paths = [
-        os.environ.get("TT_METAL_HOME", ""),
-        "",
-    ]
-    for base in base_paths:
-        full_path = os.path.join(base, kernel_desc.kernel_source) if base else kernel_desc.kernel_source
-        if os.path.exists(full_path):
-            with open(full_path, "r") as f:
-                return f.read(), os.path.dirname(full_path)
+    home = _tt_metal_home()
+    source = kernel_desc.kernel_source
+    # Absolute paths are used as given. Relative paths are tried under TT_METAL_HOME first, then
+    # against the working directory, which is where a descriptor such as kernels/reader.cpp lives
+    # when the process is already inside a subdirectory of the repo. Either candidate must resolve
+    # inside TT_METAL_HOME before it is opened.
+    if os.path.isabs(source):
+        candidates = [source]
+    else:
+        candidates = [os.path.join(home, source), source]
+    checked = []
+    for full_path in candidates:
+        try:
+            resolved = _require_within_tt_metal_home(full_path)
+        except ValueError:
+            checked.append(full_path)
+            continue
+        checked.append(resolved)
+        if os.path.isfile(resolved):
+            with open(resolved, "r") as f:
+                return f.read(), os.path.dirname(resolved)
     raise FileNotFoundError(
-        f"Kernel source file not found: '{kernel_desc.kernel_source}'. "
-        f"Searched paths: {[os.path.join(b, kernel_desc.kernel_source) if b else kernel_desc.kernel_source for b in base_paths]}. "
-        f"Ensure TT_METAL_HOME is set correctly (current: {os.environ.get('TT_METAL_HOME', '<unset>')})."
+        f"Kernel source file not found: '{source}'. "
+        f"Looked for {checked}. Each candidate must stay inside TT_METAL_HOME ({home})."
     )
 
 

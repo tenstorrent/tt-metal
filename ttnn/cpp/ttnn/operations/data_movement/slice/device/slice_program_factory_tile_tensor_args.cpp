@@ -8,19 +8,20 @@
 #include "ttnn/operations/data_movement/slice/device/slice_program_factory_tile.hpp"
 #include "ttnn/operations/data_movement/slice/device/slice_metal2_names.hpp"
 
+#include <algorithm>
 #include <optional>
-#include <tt-metalium/experimental/metal2_host_api/program.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
 #include <span>
-#include <tt-metalium/work_split.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program_spec.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program_run_args.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
 
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
+#include "ttnn/operations/data_movement/common/common.hpp"
 
 using namespace tt::constants;
 using namespace tt::tt_metal;
-using namespace tt::tt_metal::experimental;
 
 namespace ttnn::prim {
 
@@ -58,15 +59,21 @@ ttnn::device_operation::ProgramArtifacts SliceTileTensorArgsProgramFactory::crea
         .num_entries = num_input_tiles,
         .data_format_metadata = dfb_data_format,
     };
+    std::uint32_t num_dims = static_cast<std::uint32_t>(input_tensor.padded_shape().rank());
+
+    // The reader reads only the num_dims indices from page 0 of each index tensor, not a whole tile (#69788).
+    const uint32_t start_read_bytes =
+        ttnn::operations::data_movement::slice_index_tensor_read_bytes(start_tensor, num_dims, "start");
+    const uint32_t end_read_bytes =
+        ttnn::operations::data_movement::slice_index_tensor_read_bytes(end_tensor, num_dims, "end");
+
     // The reader reads the start index tensor and then the end index tensor into this region, copying
     // the indices out after each read. It is private to the reader and carries nothing between kernels,
     // so it is a scratchpad.
     ScratchpadSpec tensor_scratch{
         .unique_id = TA_TENSOR,
-        .size_per_node = single_tile_size,
+        .size_per_node = std::max(start_read_bytes, end_read_bytes),
     };
-
-    std::uint32_t num_dims = static_cast<std::uint32_t>(input_tensor.padded_shape().rank());
     auto tile_shape = input_tensor.tensor_spec().tile().get_tile_shape();
     uint32_t tile_width = tile_shape[1];
     uint32_t tile_height = tile_shape[0];
@@ -162,6 +169,8 @@ ttnn::device_operation::ProgramArtifacts SliceTileTensorArgsProgramFactory::crea
                 {"num_dims", num_dims},
                 {"tile_width", tile_width},
                 {"tile_height", tile_height},
+                {"start_read_bytes", start_read_bytes},
+                {"end_read_bytes", end_read_bytes},
             },
         .runtime_arg_schema =
             {
@@ -290,8 +299,8 @@ ttnn::device_operation::ProgramArtifacts SliceTileTensorArgsProgramFactory::crea
 SliceTileTensorArgsProgramFactory::cached_program_t SliceTileTensorArgsProgramFactory::create(
     const SliceParams& args, const SliceInputs& tensor_args, Tensor& output) {
     auto artifacts = create_program_artifacts(args, tensor_args, output);
-    auto program = MakeProgramFromSpec(*tensor_args.input.device(), artifacts.spec);
-    SetProgramRunArgs(program, artifacts.run_params);
+    tt::tt_metal::Program program(*tensor_args.input.device(), artifacts.spec);
+    program.set_program_run_args(artifacts.run_params);
     // Geometry is keyed; start/end values remain device-side controls. Retain owned scalar maps,
     // not non-owning references to the tensors used on the cache miss.
     artifacts.run_params.tensor_args.clear();
@@ -307,7 +316,7 @@ void SliceTileTensorArgsProgramFactory::override_runtime_arguments(
         {OUTPUT, output.mesh_tensor()},
         {START_TENSOR, tensor_args.start_tensor.value().mesh_tensor()},
         {END_TENSOR, tensor_args.end_tensor.value().mesh_tensor()}};
-    UpdateProgramRunArgs(cached_program.program, run_args, !ttnn::CONFIG.get<"validate_program_args">());
+    cached_program.program.update_program_run_args(run_args, ttnn::device_operation::program_args_validation_mode());
     run_args.tensor_args.clear();
 }
 

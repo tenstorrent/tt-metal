@@ -4,24 +4,28 @@
 
 #include <gtest/gtest.h>
 #include <cstdint>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/global_circular_buffer.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/memory/cross_program/global_circular_buffer.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include <exception>
 #include <map>
 #include <utility>
 #include <variant>
 #include <vector>
 
-#include <tt-metalium/buffer_types.hpp>
-#include <tt-metalium/circular_buffer_config.hpp>
-#include <tt-metalium/kernel_types.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include <tt-metalium/memory/tensor/mesh_tensor.hpp>
+#include <tt-metalium/memory/tensor/spec/layout/tensor_layout.hpp>
+#include <tt-metalium/memory/tensor/spec/tensor_spec.hpp>
+#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include "mesh_dispatch_fixture.hpp"
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/mesh_command_queue.hpp>
-#include <tt-metalium/program.hpp>
-#include <tt-metalium/tt_backend_api_types.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/execution/mesh_command_queue.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/data_formats/data_format.hpp>
 
 // Access to internal API: ProgramImpl::finalize_offsets
 #include "impl/program/program_impl.hpp"
@@ -99,6 +103,11 @@ TEST_F(MeshDispatchFixture, TensixProgramGlobalCircularBuffersAPI) {
         {CoreCoord(0, 0), dummy_receiver_cores}};
     auto dummy_global_cb = tt::tt_metal::experimental::GlobalCircularBuffer(
         *mesh_device, dummy_sender_receiver_core_mapping, 3200, tt::tt_metal::BufferType::L1);
+    const TensorSpec backing_spec(
+        Shape{1, 32},
+        TensorLayout(
+            DataType::BFLOAT16, Layout::ROW_MAJOR, MemoryConfig{TensorMemoryLayout::INTERLEAVED, BufferType::L1}));
+    const auto backing_tensor = MeshTensor::allocate_on_device(*mesh_device, backing_spec);
     {
         distributed::MeshWorkload workload;
         auto zero_coord = distributed::MeshCoordinate(0, 0);
@@ -127,6 +136,13 @@ TEST_F(MeshDispatchFixture, TensixProgramGlobalCircularBuffersAPI) {
         program.impl().finalize_offsets(mesh_device.get());
         tt::tt_metal::experimental::UpdateDynamicCircularBufferAddress(program, remote_cb, global_cb);
         EXPECT_THROW(UpdateDynamicCircularBufferAddress(program, remote_cb, dummy_global_cb), std::exception);
+        EXPECT_THROW(
+            UpdateDynamicCircularBufferAddressAndTotalSize(
+                program, remote_cb, *backing_tensor.mesh_buffer().get_reference_buffer(), 2 * cb_page_size),
+            std::exception);
+        EXPECT_THROW(
+            UpdateDynamicCircularBufferAddressAndTotalSize(program, remote_cb, backing_tensor, 2 * cb_page_size),
+            std::exception);
     }
     {
         distributed::MeshWorkload workload;

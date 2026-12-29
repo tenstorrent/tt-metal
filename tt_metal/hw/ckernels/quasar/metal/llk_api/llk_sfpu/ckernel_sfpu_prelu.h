@@ -25,7 +25,7 @@ inline void calculate_prelu(const uint value) {
     for (int d = 0; d < ITERATIONS; d++) {
         vFloat a = dst_reg[0];
         v_if(a < 0.0f) { a = a * init; }
-        v_endif;
+        v_endif
         dst_reg[0] = a;
         dst_reg++;
     }

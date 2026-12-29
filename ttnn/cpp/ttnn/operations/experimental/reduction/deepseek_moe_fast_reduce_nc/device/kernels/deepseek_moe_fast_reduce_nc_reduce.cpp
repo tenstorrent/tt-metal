@@ -4,14 +4,15 @@
 
 #include "api/compute/common.h"
 #include "api/compute/eltwise_binary.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
 
-constexpr uint32_t num_output_tiles_to_process = get_compile_time_arg_val(0);
-constexpr uint32_t reduction_dim_size = get_compile_time_arg_val(1);
-constexpr uint32_t input_granularity = get_compile_time_arg_val(2);
-constexpr uint32_t compute_input_cb_id_0 = get_compile_time_arg_val(3);
-constexpr uint32_t compute_input_cb_id_1 = get_compile_time_arg_val(4);
-constexpr uint32_t compute_output_cb_id = get_compile_time_arg_val(5);
+constexpr uint32_t num_output_tiles_to_process = get_arg(args::num_output_tiles_to_process);
+constexpr uint32_t reduction_dim_size = get_arg(args::reduction_dim_size);
+constexpr uint32_t input_granularity = get_arg(args::input_granularity);
+constexpr uint32_t compute_input_cb_id_0 = dfb::in;
+constexpr uint32_t compute_input_cb_id_1 = dfb::zero;
+constexpr uint32_t compute_output_cb_id = dfb::out;
 
 void kernel_main() {
     // hardcoded constants
@@ -19,9 +20,9 @@ void kernel_main() {
     constexpr uint32_t one_tile = 1;
     constexpr uint32_t first_tile = 0;
 
-    CircularBuffer cb_compute_input_0(compute_input_cb_id_0);
-    CircularBuffer cb_compute_input_1(compute_input_cb_id_1);
-    CircularBuffer cb_compute_output(compute_output_cb_id);
+    DataflowBuffer cb_compute_input_0(dfb::in);
+    DataflowBuffer cb_compute_input_1(dfb::zero);
+    DataflowBuffer cb_compute_output(dfb::out);
 
     compute_kernel_hw_startup(compute_input_cb_id_0, compute_input_cb_id_1, compute_output_cb_id);
 
@@ -51,4 +52,5 @@ void kernel_main() {
         tile_regs_release();
         cb_compute_output.push_back(one_tile);
     }
+    cb_compute_input_1.pop_front(one_tile);
 }

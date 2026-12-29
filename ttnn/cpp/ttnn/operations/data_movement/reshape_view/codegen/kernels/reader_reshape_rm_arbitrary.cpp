@@ -3,9 +3,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "api/dataflow/dataflow_api.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/noc.h"
 #include "api/core_local_mem.h"
+#include "api/scratchpad.h"
+#include "experimental/kernel_args.h"
 #include "ttnn/operations/data_movement/common/kernels/common.hpp"
 #include "ttnn/operations/data_movement/reshape_view/codegen/kernels/riscv_copy.h"
 
@@ -16,7 +18,7 @@ using namespace codegen_kernels;
 constexpr uint32_t NOC_SELF_READ_PHASE_MASK = 16 - 1;
 
 // Input pages carry alignment padding, so a slab of the packed output stream is gathered from aligned windows of
-// every input page it crosses, then its logical bytes are copied into one output CB slot.
+// every input page it crosses, then its logical bytes are copied into one output DFB entry.
 struct SourceWindow {
     uint32_t page;
     uint32_t read_column;
@@ -37,31 +39,28 @@ FORCE_INLINE SourceWindow next_window(uint32_t flat, uint32_t left) {
 }
 
 void kernel_main() {
-    const uint32_t src_addr = get_common_arg_val<uint32_t>(0);
-    const uint32_t start_unit = get_arg_val<uint32_t>(0);
-    const uint32_t num_units = get_arg_val<uint32_t>(1);
+    const uint32_t start_unit = get_arg(args::start_unit);
+    const uint32_t num_units = get_arg(args::num_units);
 
-    constexpr uint32_t cb_out = get_named_compile_time_arg_val("cb_out");
-    constexpr uint32_t cb_scratch = get_named_compile_time_arg_val("cb_scratch");
-    constexpr uint32_t old_stick_bytes = get_named_compile_time_arg_val("old_stick_bytes");
-    constexpr uint32_t old_page_bytes = get_named_compile_time_arg_val("old_page_bytes");
-    constexpr uint32_t new_stick_bytes = get_named_compile_time_arg_val("new_stick_bytes");
-    constexpr uint32_t slab_bytes = get_named_compile_time_arg_val("slab_bytes");
-    constexpr uint32_t slot_bytes = get_named_compile_time_arg_val("slot_bytes");
-    constexpr uint32_t slabs_per_stick = get_named_compile_time_arg_val("slabs_per_stick");
-    constexpr uint32_t input_alignment = get_named_compile_time_arg_val("input_alignment");
-    constexpr uint32_t noc_max_burst_bytes = get_named_compile_time_arg_val("noc_max_burst_bytes");
-    constexpr uint32_t batch = get_named_compile_time_arg_val("batch");
-    constexpr uint32_t region_stride = get_named_compile_time_arg_val("region_stride");
-    constexpr auto src_args = TensorAccessorArgs<0>();
+    constexpr uint32_t old_stick_bytes = get_arg(args::old_stick_bytes);
+    constexpr uint32_t new_stick_bytes = get_arg(args::new_stick_bytes);
+    constexpr uint32_t slab_bytes = get_arg(args::slab_bytes);
+    constexpr uint32_t slot_bytes = get_arg(args::slot_bytes);
+    constexpr uint32_t slabs_per_stick = get_arg(args::slabs_per_stick);
+    constexpr uint32_t input_alignment = get_arg(args::input_alignment);
+    constexpr uint32_t noc_max_burst_bytes = get_arg(args::noc_max_burst_bytes);
+    constexpr uint32_t batch = get_arg(args::batch);
+    constexpr uint32_t region_stride = get_arg(args::region_stride);
 
-    const auto source = TensorAccessor(src_args, src_addr, old_page_bytes);
+    const auto source = TensorAccessor(tensor::src);
     Noc noc;
-    CircularBuffer scratch_buffer(cb_scratch);
-    CircularBuffer out_buffer(cb_out);
+    Scratchpad<uint8_t> scratch_buffer(scratch::scratch);
+    DataflowBuffer out_buffer(dfb::out);
 
-    // Private scratch that is never pushed, so the write pointer stays at the buffer base.
-    const uint32_t scratch_base = (scratch_buffer.get_write_ptr() + input_alignment - 1) & ~(input_alignment - 1);
+    const uint32_t scratch_base =
+        (static_cast<uint32_t>(local_mem::detail::AddressAccess::address(scratch_buffer.local_mem())) +
+         input_alignment - 1) &
+        ~(input_alignment - 1);
 
     uint32_t unit = start_unit;
     uint32_t units_left = num_units;
@@ -113,7 +112,12 @@ void kernel_main() {
                 if (((dst ^ src) & NOC_SELF_READ_PHASE_MASK) == 0) {
                     tt_memmove<true, true, true, noc_max_burst_bytes>(noc, dst, src, w.take);
                 } else {
+#if defined(ARCH_QUASAR)
+                    // A NoC write does not invalidate the RISC cache: read the NoC-filled scratch uncached.
+                    last_store = riscv_copy_elements(dst, src + MEM_L1_UNCACHED_BASE, w.take);
+#else
                     last_store = riscv_copy_elements(dst, src, w.take);
+#endif
                 }
                 region_offset += w.read_bytes;
                 slot_offset += w.take;

@@ -13,9 +13,10 @@
 #include <utility>
 #include <variant>
 
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/data_formats/data_format.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/utils/math.hpp>
 
 #include "ttnn/operations/data_movement/reshape_view/codegen/reshape_codegen_tile_mapped_plan.hpp"
 #include "ttnn/operations/data_movement/reshape_view/codegen/reshape_codegen_tile_rows_plan.hpp"
@@ -240,14 +241,20 @@ std::optional<TileChoice> live_tile_choice(
 // Inf and subnormals as zero. This list and that config change together.
 bool lcm_bit_exact(tt::tt_metal::DataType dtype);
 
-// The LCM program's unfitted geometry; nullopt for a dtype lcm_bit_exact refuses, a rank below 2, equal widths, or a
-// width or height that is not a multiple of 32.
+// The format of the LCM program's DFBs: UInt16 for 16-bit data, the dtype's own format for 32-bit data.
+tt::DataFormat lcm_dfb_format(tt::tt_metal::DataType dtype);
+
+// Whether the input's device takes lcm_dfb_format (Quasar has neither UInt16 nor UInt32).
+bool lcm_format_supported(const Tensor& input);
+
+// The LCM program's unfitted geometry; nullopt for a dtype lcm_bit_exact refuses or whose lcm_dfb_format the device
+// lacks, a rank below 2, equal widths, or a width or height that is not a multiple of 32.
 std::optional<LcmPlan> lcm_tile_geometry(
     const Tensor& input, const ttnn::Shape& logical_output_shape, uint32_t grid_cores);
 
 // `plan` with the largest write batch, then the deepest output CB, whose CBs fit `l1_budget`; nullopt when a one-tile
 // batch at its smallest depth does not.
-std::optional<LcmPlan> fit_lcm(LcmPlan plan, uint64_t l1_budget);
+std::optional<LcmPlan> fit_lcm(LcmPlan plan, uint64_t l1_budget, uint32_t dram_alignment);
 
 // The segment map fitted to `l1_budget`, nullopt when it exceeds its size caps or does not fit with one input slot.
 std::optional<TileMappedChoice> fit_tile_mapped(
@@ -260,7 +267,7 @@ std::optional<TileMappedChoice> fit_tile_mapped(
 std::optional<RmPlan> rm_geometry(
     const Tensor& input, const ttnn::Shape& logical_output_shape, uint32_t out_aligned_page, uint32_t grid_cores);
 
-std::optional<RmPlan> fit_rm(RmPlan plan, uint64_t l1_budget);
+std::optional<RmPlan> fit_rm(RmPlan plan, uint64_t l1_budget, uint32_t dram_alignment);
 
 std::optional<RmArbitraryPlan> rm_arbitrary_geometry(
     const Tensor& input,
@@ -269,7 +276,7 @@ std::optional<RmArbitraryPlan> rm_arbitrary_geometry(
     tt::tt_metal::BufferType output_buffer,
     uint32_t grid_cores);
 
-std::optional<RmArbitraryPlan> fit_rm_arbitrary(RmArbitraryPlan plan, uint64_t l1_budget);
+std::optional<RmArbitraryPlan> fit_rm_arbitrary(RmArbitraryPlan plan, uint64_t l1_budget, uint32_t dram_alignment);
 
 // The row-major program the factory builds: the stick program at the deepest CB that fits the L1 free below the
 // lowest live allocation, else the slab program at the largest batch that does; nullopt when neither fits. Same

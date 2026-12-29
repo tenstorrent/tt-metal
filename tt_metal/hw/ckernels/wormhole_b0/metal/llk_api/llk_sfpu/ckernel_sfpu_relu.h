@@ -131,6 +131,7 @@ inline void _relu_max_(T threshold) {
 // load it with _sfpu_load_imm32_ first, which the raw-TTI body cannot express in its signature.
 // SFPLOAD_INSTR_MOD has to stay a template parameter because it feeds an immediate asm operand:
 // as a runtime argument it compiles only while the optimiser folds it, and fails at -O0.
+// See tenstorrent/tt-metal#67147.
 template <bool APPROXIMATION_MODE, int ITERATIONS, InstrModLoadStore SFPLOAD_INSTR_MOD>
 inline void _relu_min_impl_(const int iterations) {
     static_assert(

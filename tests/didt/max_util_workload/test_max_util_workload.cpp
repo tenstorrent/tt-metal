@@ -22,21 +22,22 @@
 #include <fmt/core.h>
 #include <gtest/gtest.h>
 
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/circular_buffer_config.hpp>
-#include <tt-metalium/tt_backend_api_types.hpp>
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/kernel_types.hpp>
-#include <tt-metalium/mesh_coord.hpp>
-#include <tt-metalium/program.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
+#include <tt-metalium/data_formats/data_format.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include <tt_metal/test_utils/stimulus.hpp>
 #include <distributed/mesh_device_impl.hpp>
 #include "multi_device_fixture.hpp"
 #include "tt_metal/tt_metal/eth/eth_test_common.hpp"
 #include "impl/buffers/buffer_impl.hpp"
+#include "impl/dispatch/host_device_transfer.hpp"
 #include "impl/context/metal_context.hpp"
 #include "llrt/tt_cluster.hpp"
 
@@ -80,6 +81,7 @@ struct MaxUtilConfig {
     uint32_t l1_buffer0_addr = 0;     // input 0 bfloat16 data
     uint32_t l1_buffer1_addr = 0;     // input 1 bfloat16 data
     uint32_t l1_buffer2_addr = 0;     // output bfloat16 data
+    uint32_t l1_slow_cos_out_addr = 0;  // slow-cos output, so the MVMUL output survives for hashing
     uint32_t l1_super_sync_addr = 0;  // super sync semaphore
     uint32_t l1_fpu_timing_addr = 0;  // compute-pipeline start/end timestamps
 
@@ -403,7 +405,7 @@ static shared_ptr<Buffer> setup_eth_stream_config(IDevice* device, MaxUtilConfig
 
     // Populate with a recognisable pattern so DRAM contains live data.
     std::vector<uint32_t> pattern(total_size / sizeof(uint32_t), 0xDEADBEEFu);
-    detail::WriteToBuffer(dram_buffer, pattern);
+    slow_dispatch::WriteToBuffer(*dram_buffer, pattern);
 
     return dram_buffer;
 }
@@ -423,7 +425,7 @@ struct PrefillProgram {
     shared_ptr<Buffer> dram_buffer1;
 };
 
-static PrefillProgram build_prefill_program(IDevice* device, MaxUtilConfig& cfg) {
+static PrefillProgram build_prefill_program(distributed::MeshDevice& mesh_device, IDevice* device, MaxUtilConfig& cfg) {
     const CoreRange core_range(cfg.grid_start, cfg.grid_end);
     const CoreRangeSet core_range_set({core_range});
 
@@ -440,12 +442,12 @@ static PrefillProgram build_prefill_program(IDevice* device, MaxUtilConfig& cfg)
     // Fill buffer 0 with random data
     std::vector<uint32_t> data0 =
         rng_bfp16(buffer_size_bfloat16, tile_rows, tile_cols, /*mean=*/0.0f, /*stdev=*/1.0f, /*seed=*/42);
-    detail::WriteToBuffer(dram_buffer0, data0);
+    slow_dispatch::WriteToBuffer(*dram_buffer0, data0);
 
     // Fill buffer 1 with random data
     std::vector<uint32_t> data1 =
         rng_bfp16(buffer_size_bfloat16, tile_rows, tile_cols, /*mean=*/0.0f, /*stdev=*/1.0f, /*seed=*/43);
-    detail::WriteToBuffer(dram_buffer1, data1);
+    slow_dispatch::WriteToBuffer(*dram_buffer1, data1);
 
     // Get L1 base address and pack all buffers densely
     uint64_t l1_base_addr = MetalContext::instance().hal().get_dev_addr(
@@ -458,20 +460,23 @@ static PrefillProgram build_prefill_program(IDevice* device, MaxUtilConfig& cfg)
     addr += buffer_size_bfloat16;
     cfg.l1_buffer2_addr = addr;  // output, 8 float16_b tiles, no init
     addr += buffer_size_bfloat16;
+    cfg.l1_slow_cos_out_addr = addr;  // slow-cos output, keeps the MVMUL output intact
+    addr += buffer_size_bfloat16;
     cfg.l1_super_sync_addr = addr;  // super sync semaphore
     addr += 16;
     cfg.l1_fpu_timing_addr = addr;  // four uint32 words: t0 low/high, t1 low/high
 
     log_info(
         LogTest,
-        "Pre-fill: L1 inputs=0x{:x},0x{:x}, output=0x{:x}, super_sync=0x{:x}, fpu_timing=0x{:x}",
+        "Pre-fill: L1 inputs=0x{:x},0x{:x}, output=0x{:x}, slow_cos_out=0x{:x}, super_sync=0x{:x}, fpu_timing=0x{:x}",
         cfg.l1_buffer0_addr,
         cfg.l1_buffer1_addr,
         cfg.l1_buffer2_addr,
+        cfg.l1_slow_cos_out_addr,
         cfg.l1_super_sync_addr,
         cfg.l1_fpu_timing_addr);
 
-    Program program = CreateProgram();
+    Program program = CreateProgram(mesh_device);
 
     std::vector<uint32_t> prefill_compile_args = {
         dram_buffer0_addr,       // 0: dram_buffer0_addr
@@ -624,7 +629,7 @@ static uint32_t duty_cycle_to_slow_loops(uint32_t duty_cycle_pct, uint32_t num_w
 // BRISC kernel synchronizes compute launch across the worker grid.
 // ---------------------------------------------------------------------------
 
-static Program build_program(IDevice* device, const MaxUtilConfig& cfg) {
+static Program build_program(distributed::MeshDevice& mesh_device, IDevice* device, const MaxUtilConfig& cfg) {
     const CoreRange core_range(cfg.grid_start, cfg.grid_end);
     const CoreRangeSet core_range_set({core_range});
 
@@ -635,7 +640,7 @@ static Program build_program(IDevice* device, const MaxUtilConfig& cfg) {
         cfg.num_iterations,
         cfg.num_wl_loops);
 
-    Program program = CreateProgram();
+    Program program = CreateProgram(mesh_device);
 
     log_info(LogTest, "Super sync: {}", cfg.super_sync);
 
@@ -767,7 +772,7 @@ static Program build_program(IDevice* device, const MaxUtilConfig& cfg) {
 // lighter on the FPU. The slow workload loops num_slow_wl_loops times per dispatch.
 // ---------------------------------------------------------------------------
 
-static Program build_slow_cos_program(const MaxUtilConfig& cfg) {
+static Program build_slow_cos_program(distributed::MeshDevice& mesh_device, const MaxUtilConfig& cfg) {
     const CoreRange core_range(cfg.grid_start, cfg.grid_end);
     const CoreRangeSet core_range_set({core_range});
 
@@ -778,7 +783,7 @@ static Program build_slow_cos_program(const MaxUtilConfig& cfg) {
         cfg.num_iterations,
         cfg.num_slow_wl_loops);
 
-    Program program = CreateProgram();
+    Program program = CreateProgram(mesh_device);
 
     // -- Compute kernel (TRISC): SFPU cosine on L1 data --
     CreateKernel(
@@ -790,10 +795,10 @@ static Program build_slow_cos_program(const MaxUtilConfig& cfg) {
             .fp32_dest_acc_en = false,
             .compile_args =
                 {
-                    cfg.l1_buffer0_addr,    // 0: l1_buffer0_addr (bfloat16 input)
-                    cfg.l1_buffer2_addr,    // 1: l1_buffer2_addr (output)
-                    cfg.num_tiles,          // 2: num_tiles (8)
-                    cfg.num_slow_wl_loops,  // 3: num_loops
+                    cfg.l1_buffer0_addr,       // 0: l1_buffer0_addr (bfloat16 input)
+                    cfg.l1_slow_cos_out_addr,  // 1: slow-cos output buffer (keeps MVMUL output intact)
+                    cfg.num_tiles,            // 2: num_tiles (8)
+                    cfg.num_slow_wl_loops,    // 3: num_loops
                 },
         });
 
@@ -861,6 +866,44 @@ static bool validate_compute_output(IDevice* device, const MaxUtilConfig& cfg) {
         expected_words,
         written_words * 2);
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// log_output_hashes – logs an FNV-1a hash of the last output tile of each
+// worker core (logical coords). Inputs are fixed-seed and
+// all cores run the same math, so hashes can be voted across chips.
+// A core whose last tile still holds only the pre-fill sentinel was not
+// written (see validate_compute_output); it is logged as skipped, not hashed,
+// so its sentinel hash never enters the vote.
+// ---------------------------------------------------------------------------
+
+static void log_output_hashes(IDevice* device, const MaxUtilConfig& cfg) {
+    const uint32_t tile_bytes = tile_size_bytes(DataFormat::Float16_b);
+    const uint32_t last_tile_addr = cfg.l1_buffer2_addr + (cfg.num_tiles - 1) * tile_bytes;
+    for (uint32_t y = cfg.grid_start.y; y <= cfg.grid_end.y; ++y) {
+        for (uint32_t x = cfg.grid_start.x; x <= cfg.grid_end.x; ++x) {
+            std::vector<uint32_t> tile;
+            detail::ReadFromDeviceL1(device, CoreCoord{x, y}, last_tile_addr, tile_bytes, tile, CoreType::WORKER);
+            if (std::all_of(tile.begin(), tile.end(), [](uint32_t w) { return w == kOutputSentinel; })) {
+                log_info(
+                    LogTest,
+                    "Device {}: output hash core {},{} skipped: last output tile not written",
+                    device->id(),
+                    x,
+                    y);
+                continue;
+            }
+            // Byte-wise FNV-1a: word-wise mixing is blind to changes that
+            // cancel across the two halves of a word (paired BF16 sign flips).
+            uint32_t h = 0x811c9dc5u;
+            for (uint32_t w : tile) {
+                for (uint32_t byte = 0; byte < 4; ++byte) {
+                    h = (h ^ ((w >> (byte * 8)) & 0xFFu)) * 0x01000193u;
+                }
+            }
+            log_info(LogTest, "Device {}: output hash core {},{} 0x{:08x}", device->id(), x, y, h);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -943,7 +986,7 @@ static bool log_eth_bw(IDevice* device, const MaxUtilConfig& cfg, const shared_p
     }
 
     std::vector<uint32_t> readback;
-    detail::ReadFromBuffer(dram_buffer, readback);
+    slow_dispatch::ReadFromBuffer(*dram_buffer, readback);
 
     // Each stream reads cfg.eth_pages_per_bank pages from 1 bank per iteration.
     uint64_t bytes_per_stream =
@@ -1033,12 +1076,12 @@ static bool log_eth_bw(IDevice* device, const MaxUtilConfig& cfg, const shared_p
 static bool run_single_device(const shared_ptr<distributed::MeshDevice>& mesh_device, MaxUtilConfig& cfg) {
     IDevice* device = mesh_device->impl().get_device(0);
 
-    auto& cq = mesh_device->mesh_command_queue();
+    auto& cq = mesh_device->mesh_command_queue(0);
     auto target =
         distributed::MeshCoordinateRange(distributed::MeshCoordinate({0, 0}), distributed::MeshCoordinate({0, 0}));
 
     // Phase 1: Pre-fill L1 buffers from DRAM
-    auto prefill_program = build_prefill_program(device, cfg);
+    auto prefill_program = build_prefill_program(*mesh_device, device, cfg);
 
     // Run pre-fill program
     auto prefill_workload = distributed::MeshWorkload();
@@ -1053,12 +1096,12 @@ static bool run_single_device(const shared_ptr<distributed::MeshDevice>& mesh_de
 
     // Phase 2: Build and run main program, optionally interleaved with slow cos.
     auto mesh_workload = distributed::MeshWorkload();
-    mesh_workload.add_program(target, build_program(device, cfg));
+    mesh_workload.add_program(target, build_program(*mesh_device, device, cfg));
 
     const bool has_slow_wl = cfg.num_slow_wl_loops > 0;
     auto slow_cos_workload = distributed::MeshWorkload();
     if (has_slow_wl) {
-        slow_cos_workload.add_program(target, build_slow_cos_program(cfg));
+        slow_cos_workload.add_program(target, build_slow_cos_program(*mesh_device, cfg));
         log_info(
             LogTest, "Duty-cycle interleave: slow cos loops={} between each max-util dispatch", cfg.num_slow_wl_loops);
     }
@@ -1076,6 +1119,7 @@ static bool run_single_device(const shared_ptr<distributed::MeshDevice>& mesh_de
     distributed::Finish(cq);
 
     bool valid_compute_output = validate_compute_output(device, cfg);
+    log_output_hashes(device, cfg);
     bool valid_fpu_timing = log_fpu_utilization(device, cfg);
 
     // Report per-ETH-core DRAM bandwidth after the program completes.
@@ -1127,21 +1171,21 @@ static bool run_all_devices(
         auto* device = mesh_device->impl().get_devices().at(0);
         MaxUtilConfig cfg =
             full_grid_config(device, num_tiles, num_iterations, num_wl_loops, num_slow_wl_loops, super_sync);
-        auto prefill_program = build_prefill_program(device, cfg);
+        auto prefill_program = build_prefill_program(*mesh_device, device, cfg);
         auto prefill_workload = distributed::MeshWorkload();
         prefill_workload.add_program(target, std::move(prefill_program.program));
-        auto& cq = mesh_device->mesh_command_queue();
+        auto& cq = mesh_device->mesh_command_queue(0);
         distributed::EnqueueMeshWorkload(cq, prefill_workload, /*blocking=*/true);
         distributed::Finish(cq);
         log_info(LogTest, "Pre-fill complete: device={}", device->id());
 
         auto eth_dram_buffer = setup_eth_stream_config(device, cfg);
         auto main_workload = std::make_unique<distributed::MeshWorkload>();
-        main_workload->add_program(target, build_program(device, cfg));
+        main_workload->add_program(target, build_program(*mesh_device, device, cfg));
         std::unique_ptr<distributed::MeshWorkload> slow_workload;
         if (cfg.num_slow_wl_loops > 0) {
             slow_workload = std::make_unique<distributed::MeshWorkload>();
-            slow_workload->add_program(target, build_slow_cos_program(cfg));
+            slow_workload->add_program(target, build_slow_cos_program(*mesh_device, cfg));
         }
         runs.push_back(DeviceRun{
             mesh_device, device, cfg, std::move(eth_dram_buffer), std::move(main_workload), std::move(slow_workload)});
@@ -1156,7 +1200,7 @@ static bool run_all_devices(
         bool is_last = (i == num_iterations - 1);
         bool is_log_iter = ((i + 1) % 100 == 0) || is_last;
         for (auto& run : runs) {
-            auto& cq = run.mesh_device->mesh_command_queue();
+            auto& cq = run.mesh_device->mesh_command_queue(0);
             distributed::EnqueueMeshWorkload(cq, *run.main_workload, /*blocking=*/false);
             if (run.slow_workload != nullptr) {
                 distributed::EnqueueMeshWorkload(cq, *run.slow_workload, /*blocking=*/false);
@@ -1171,7 +1215,7 @@ static bool run_all_devices(
         }
     }
     for (auto& run : runs) {
-        distributed::Finish(run.mesh_device->mesh_command_queue());
+        distributed::Finish(run.mesh_device->mesh_command_queue(0));
     }
 
     // Report FPU utilization and per-ETH-core DRAM bandwidth for every device.
@@ -1180,6 +1224,7 @@ static bool run_all_devices(
     bool valid_eth_timing = true;
     for (const auto& run : runs) {
         valid_compute_output &= validate_compute_output(run.device, run.cfg);
+        log_output_hashes(run.device, run.cfg);
         valid_fpu_timing &= log_fpu_utilization(run.device, run.cfg);
         valid_eth_timing &= log_eth_bw(run.device, run.cfg, run.eth_dram_buffer);
     }

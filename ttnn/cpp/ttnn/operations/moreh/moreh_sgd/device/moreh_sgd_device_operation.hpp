@@ -11,7 +11,8 @@
 #include "ttnn/device_operation.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 #include "ttnn/tensor/types.hpp"
-#include <tt-metalium/program_descriptors.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include "ttnn/metal_v2_artifacts.hpp"
 
 namespace ttnn::operations::moreh::moreh_sgd {
 struct MorehSgdOperation {
@@ -60,14 +61,13 @@ struct MorehSgdOperation {
     using tensor_return_value_t = std::vector<std::optional<Tensor>>;
 
     struct MorehSgdProgramFactory {
-        static tt::tt_metal::ProgramDescriptor create_descriptor(
+        static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
             const operation_attributes_t& operation_attributes,
             const tensor_args_t& tensor_args,
             tensor_return_value_t& output_tensor);
 
-        // Writes the current lr and the buffer addresses into the cached program on every cache hit.
-        static void override_runtime_arguments(
-            tt::tt_metal::Program& program,
+        // Re-supplies the current lr and every tensor binding on every cache hit.
+        static tt::tt_metal::ProgramRunArgs override_runtime_arguments(
             const operation_attributes_t& operation_attributes,
             const tensor_args_t& tensor_args,
             tensor_return_value_t& output_tensor,

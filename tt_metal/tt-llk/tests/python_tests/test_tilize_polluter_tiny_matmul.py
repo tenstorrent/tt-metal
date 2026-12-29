@@ -130,14 +130,13 @@ def test_tilize_polluter_tiny_matmul(
         num_faces=face.num_faces_in0,
         stimuli_format=formats.input_format,
         input_dimensions=in0_dimensions,
-        is_matrix_A=True,  # SrcB uses f0,f1
+        wide_tile=True,  # tiny in0 is 32 wide: keeps f0,f1
         face_r_dim=(in0_tile_r_dim if in0_tile_r_dim < 16 else 16),
     )
     in1 = generate_face_matmul_data(
         num_faces=face.num_faces_in1,
         stimuli_format=formats.input_format,
         input_dimensions=in1_dimensions,
-        is_matrix_A=False,  # SrcA uses f0,f2
     )
 
     generate_golden = get_golden_generator(MatmulGolden)
@@ -186,7 +185,7 @@ def test_tilize_polluter_tiny_matmul(
             DO_RESTORE(do_restore=do_restore),
         ],
         runtimes=[
-            TILE_COUNT(tile_dims.tile_cnt),
+            TILE_COUNT(tile_dims.output_tile_cnt),
             NUM_FACES(face.num_faces, face.num_faces_in0, face.num_faces_in1),
             UNPACK_TRANS_FACES(Transpose.No),
             UNPACK_TRANS_WITHIN_FACE(Transpose.No),
@@ -213,7 +212,7 @@ def test_tilize_polluter_tiny_matmul(
             formats.output_format,
             tile_count_A=tile_dims.tile_cnt_in0,
             tile_count_B=tile_dims.tile_cnt_in1,
-            tile_count_res=tile_dims.tile_cnt,
+            tile_count_res=tile_dims.output_tile_cnt,
         ),
         dest_acc=dest_acc,
         L1_to_L1_iterations=L1_to_L1_iterations,

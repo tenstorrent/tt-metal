@@ -67,7 +67,8 @@ def tensor_pages(t: ttnn.Tensor):
     (DRAM 64 B on Blackhole / 32 B on Wormhole, L1 16 B)."""
     mc = t.memory_config()
     assert mc.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED, f"interleaved tensors only ({mc})"
-    align = ttnn.get_dram_alignment() if mc.buffer_type == ttnn.BufferType.DRAM else ttnn.get_l1_alignment()
+    device = t.device()
+    align = ttnn.get_dram_alignment(device) if mc.buffer_type == ttnn.BufferType.DRAM else ttnn.get_l1_alignment(device)
     shape = [int(d) for d in t.padded_shape]
     if t.layout == ttnn.ROW_MAJOR_LAYOUT:
         page = shape[-1] * _ELEM_BYTES[t.dtype]
@@ -99,10 +100,10 @@ def _cb(core_ranges, index: int, total: int, page: int, dtype) -> ttnn.CBDescrip
     )
 
 
-def is_2d_fabric() -> bool:
+def is_2d_fabric(mesh_device) -> bool:
     """Whether the opened fabric routes in 2D (``FABRIC_2D*``): the kernels then take the portable routing-plane
     connections (``setup_routing_plane_connection`` injects their ``FABRIC_2D`` define)."""
-    return ttnn.get_fabric_config().name in _2D_FABRIC
+    return ttnn.get_fabric_config(mesh_device).name in _2D_FABRIC
 
 
 def mesh_neighbors(mesh_shape, coord, topology, axis: int):
@@ -164,8 +165,8 @@ class _FabricPlan:
             self.rows * self.cols > 1 and self.rows > 1
         ), "the dispatch group (the mesh rows) needs more than one chip"
         self.axis, self.num_links, self.topology = int(cluster_axis), int(num_links), topology
-        self.is_2d = is_2d_fabric()
-        self.l1_alignment = int(ttnn.get_l1_alignment())
+        self.is_2d = is_2d_fabric(mesh_device)
+        self.l1_alignment = int(ttnn.get_l1_alignment(mesh_device))
         self.packet_header_bytes = int(ttnn.get_tt_fabric_packet_header_size_bytes())
         self.fabric_max_packet = int(ttnn.get_tt_fabric_max_payload_size_bytes())
         self.dest_mesh_id, self.dest_chip_id = [], []
@@ -212,7 +213,7 @@ class _FabricPlan:
                     if peer == tuple(coord) or not same_group:
                         continue
                     node = self.node(peer)
-                    direction = ttnn.get_eth_forwarding_direction(src, node)
+                    direction = ttnn.get_eth_forwarding_direction(self.mesh_device, src, node)
                     assert direction is not None, f"no Fabric2D forwarding direction from {coord} to {peer}"
                     if direction not in used:
                         used.add(direction)

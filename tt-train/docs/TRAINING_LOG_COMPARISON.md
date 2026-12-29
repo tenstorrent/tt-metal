@@ -47,7 +47,7 @@ Use this when you've made changes to kernels (e.g., fusing operations) and want 
 
 ## Log Format
 
-The script expects log files from tt-train's main training binary (e.g., `nano_gpt`) or `train.py`. The logs should contain lines in the following format:
+The script expects log files from `train.py`. The logs should contain lines in the following format:
 
 ```
 Step: 1, Loss: 11.0234375, Time: 703.14 ms, ...
@@ -151,7 +151,7 @@ Final Loss (last 100 steps average):
 
 1. **Run baseline training:**
    ```bash
-   ./build/tt-train/sources/examples/nano_gpt/nano_gpt > baseline.txt 2>&1
+   python tt-train/sources/examples/train/train.py > baseline.txt 2>&1
    ```
 
 2. **Apply your kernel optimization and rebuild:**
@@ -161,7 +161,7 @@ Final Loss (last 100 steps average):
 
 3. **Run optimized training:**
    ```bash
-   ./build/tt-train/sources/examples/nano_gpt/nano_gpt > optimized.txt 2>&1
+   python tt-train/sources/examples/train/train.py > optimized.txt 2>&1
    ```
 
 4. **Compare results:**
