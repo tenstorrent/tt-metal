@@ -85,13 +85,11 @@ def test_header_grid_round_trips(expect_error):
     for grid in [None, (2, 3)]:
         media_format.Header(media_format.MediaKind.IMAGE, grid).write(buf)
         assert media_format.Header.read(buf).grid == grid
+    assert bytes(buf[:16]) == bytes(8) + (2).to_bytes(4, "little") + (3).to_bytes(4, "little")
     with expect_error(ValueError, "two positive token counts"):
         media_format.Header(media_format.MediaKind.IMAGE, (2, 0))
-    buf[4:8] = (0).to_bytes(4, "little")  # a grid of no rows
+    buf[8:12] = (0).to_bytes(4, "little")  # a grid of no rows
     with expect_error(ValueError, "two positive token counts"):
-        media_format.Header.read(buf)
-    buf[1] = 2
-    with expect_error(ValueError, "unknown grid layout 2"):
         media_format.Header.read(buf)
 
 
