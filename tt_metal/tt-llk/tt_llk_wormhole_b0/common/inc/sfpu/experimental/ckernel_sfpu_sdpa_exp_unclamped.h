@@ -18,7 +18,8 @@ sfpi_inline sfpi::vFloat _sfpu_exp_21f_bf16_lower_clamp_only_(sfpi::vFloat val)
     constexpr float ONE_LN2 = 1.4426950216293334961f;
     sfpi::vFloat xlog2      = (val * ONE_LN2 + 127.f);
 
-    // Lower clamp only (xlog2 >= 0). Upper clamp is dead when val <= 0 (see file header).
+    // Lower clamp only (xlog2 >= 0). Callers pass val <= 0, so xlog2 <= 127 and the
+    // usual upper clamp at 255 can never fire.
     // One SFPSWAP via sfpi::max, unlike sfpi::vec_min_max's swap through a second operand.
     xlog2 = sfpi::max(xlog2, 0.0f);
 
