@@ -40,14 +40,19 @@ constexpr uint32_t kGradScores = 12U;       // c_12: Bt^2 fp32 dS'^T
 constexpr uint32_t kNegLseHi = 13U;         // c_13: 2 * Bt bf16 score_seed hi
 constexpr uint32_t kNegDHi = 14U;           // c_14: 2 * Bt bf16 -D hi
 constexpr uint32_t kGradQuerySeed = 15U;    // c_15: 2 * rowT fp32 (aliased with c_17)
-constexpr uint32_t kKeyT = 16U;             // c_16: rowT bf16 K^T
+constexpr uint32_t kKeyT = 16U;             // c_16: rowT bf16 column 0 K^T
 constexpr uint32_t kGradQueryOut = 17U;     // c_17: 2 * rowT fp32 (aliased with c_15)
-constexpr uint32_t kGradKeySeed = 18U;      // c_18: rowT fp32 (aliased with c_20)
-constexpr uint32_t kGradKeyAccum = 19U;     // c_19: rowT fp32 dK accum
-constexpr uint32_t kGradKeyOut = 20U;       // c_20: rowT fp32 (aliased with c_18)
-constexpr uint32_t kGradValueSeed = 21U;    // c_21: rowT fp32 (aliased with c_23)
-constexpr uint32_t kGradValueAccum = 22U;   // c_22: rowT fp32 dV accum
-constexpr uint32_t kGradValueOut = 23U;     // c_23: rowT fp32 (aliased with c_21)
+constexpr uint32_t kGradKeySeed = 18U;      // c_18: rowT fp32 single-column (aliased with c_20)
+constexpr uint32_t kGradKeyAccum = 19U;     // c_19: rowT fp32 column 0 dK accum
+constexpr uint32_t kGradKeyOut = 20U;       // c_20: rowT fp32 single-column (aliased with c_18)
+constexpr uint32_t kGradValueSeed = 21U;    // c_21: rowT fp32 single-column (aliased with c_23)
+constexpr uint32_t kGradValueAccum = 22U;   // c_22: rowT fp32 column 0 dV accum
+constexpr uint32_t kGradValueOut = 23U;     // c_23: rowT fp32 dV handover output
+constexpr uint32_t kKeySlot1 = 24U;         // c_24: rowT bf16 dual-column slot 1 K
+constexpr uint32_t kValueSlot1 = 25U;       // c_25: rowT bf16 dual-column slot 1 V
+constexpr uint32_t kKeyTSlot1 = 26U;        // c_26: rowT bf16 dual-column slot 1 K^T
+constexpr uint32_t kGradKeyAccum1 = 27U;    // c_27: rowT fp32 dual-column slot 1 dK accum
+constexpr uint32_t kGradValueAccum1 = 28U;  // c_28: rowT fp32 dual-column slot 1 dV accum
 constexpr uint32_t kNegDLo = 29U;           // c_29: 2 * Bt bf16 -D lo
 constexpr uint32_t kStatsReady = 31U;       // c_31: 2 token pages (reader -> writer)
 }  // namespace cb
@@ -217,6 +222,11 @@ public:
     // True when core c switches between its two complementary columns {c, M - c} at timestep t.
     constexpr bool changes_column(uint32_t c, uint32_t t) const {
         return t > 0U && pair(c, t).j != pair(c, t - 1U).j;
+    }
+
+    // Each causal column run advances one row per step through row T, then switches columns.
+    constexpr uint32_t first_column_switch(uint32_t c) const {
+        return full_ ? last_step() + 1U : T() - pair(c, 0U).i + 1U;
     }
 
     // A column change back to a column this core held before reloads its accumulated dK, dV.
@@ -675,7 +685,8 @@ constexpr uint64_t relay_dram_bytes(
     uint32_t block_tiles,
     uint32_t query_heads,
     uint32_t kv_units,
-    RelayScheduleMode mode) {
+    RelayScheduleMode mode,
+    bool dual_column) {
     const bool full = mode == RelayScheduleMode::Full;
     const uint32_t seq_blocks = (seq_tiles + block_tiles - 1U) / block_tiles;
     const RelayHeadPlan hp(cores, seq_blocks, mode);
@@ -690,13 +701,12 @@ constexpr uint64_t relay_dram_bytes(
     RelayRowTiles row{};
     uint64_t kv_bytes = 0U;
     if (!hp.multi_pass()) {
-        if (full) {
-            row = {seq_tiles, 0U, seq_tiles};
-            kv_bytes = units * seq_tiles * (kv_b + dkv_b);
-        } else {
-            row = relay_causal_diag_row_tiles(cores, 0U, seq_blocks, /*row_seeded=*/false, block_tiles, seq_tiles);
-            kv_bytes = uint64_t{seq_tiles} * ((2U * bh + units) * (kv_b / 2U) + (4U * bh) * (dkv_b / 2U));
-        }
+        row = full ? RelayRowTiles{seq_tiles, 0U, seq_tiles}
+                   : relay_causal_diag_row_tiles(cores, 0U, seq_blocks, /*row_seeded=*/false, block_tiles, seq_tiles);
+        // Resident columns load K/V and write dK/dV just once per independent gradient destination.
+        kv_bytes = full || dual_column
+                       ? units * seq_tiles * (kv_b + dkv_b)
+                       : uint64_t{seq_tiles} * ((2U * bh + units) * (kv_b / 2U) + (4U * bh) * (dkv_b / 2U));
         return bh * (row.loads * row_base_b + (row.dq_reads + row.dq_writes) * dq_b) + kv_bytes;
     }
 

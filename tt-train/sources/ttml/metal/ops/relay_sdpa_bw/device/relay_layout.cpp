@@ -60,10 +60,10 @@ std::optional<tt::tt_metal::CoreRange> resolve_relay_core_grid(
 }
 
 // The allocator starts every CB at a DRAM-aligned address.
-uint64_t relay_cb_bytes(uint32_t Bt, uint32_t Wt) {
+uint64_t relay_cb_bytes(uint32_t Bt, uint32_t Wt, bool dual_column) {
     const uint64_t alignment = tt::tt_metal::hal::get_dram_alignment();
     uint64_t total = 0U;
-    for_each_relay_cb(Bt, Wt, [&](const RelayCbSpec& spec) {
+    for_each_relay_cb(Bt, Wt, dual_column, [&](const RelayCbSpec& spec) {
         total += tt::align(static_cast<uint64_t>(spec.page_bytes) * spec.pages, alignment);
     });
     return total;

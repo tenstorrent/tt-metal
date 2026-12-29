@@ -57,6 +57,12 @@ TEST(RelayScheduleTest, CausalVisitsEveryPairOnceWithSwitchesAndNeighbors) {
             ASSERT_EQ(s.snake_core_at(k), c);
             ASSERT_EQ(s.prev_neighbor(c), k > 0U ? s.snake_core_at(k - 1U) : kNoCore);
             ASSERT_EQ(s.next_neighbor(c), k + 1U < C ? s.snake_core_at(k + 1U) : kNoCore);
+            const uint32_t sw = s.first_column_switch(c);
+            ASSERT_TRUE(sw >= 1U && sw <= s.last_step());
+            for (uint32_t t = 0U; t < sw; ++t) {
+                ASSERT_EQ(s.pair(c, t).j, s.pair(c, 0U).j);
+            }
+            ASSERT_EQ(s.pair(c, sw).j, s.M() - s.pair(c, 0U).j);
             ASSERT_EQ(s.pair(c, s.last_step()).j, s.pair(c, 0U).j);
         }
         for (uint32_t t = 0U; t <= s.T(); ++t) {
@@ -106,6 +112,7 @@ TEST(RelayScheduleTest, FullVisitsEveryPairOnceOnFoldedRing) {
         ASSERT_EQ(s.last_step(), C - 1U);
         std::vector<uint32_t> visits((C + 1U) * (C + 1U), 0U);
         for (uint32_t c = 1U; c <= C; ++c) {
+            ASSERT_EQ(s.first_column_switch(c), s.last_step() + 1U);
             const uint32_t k = s.snake_index_of(c);
             ASSERT_LT(k, C);
             ASSERT_EQ(s.snake_core_at(k), c);
@@ -354,14 +361,26 @@ TEST(RelayScheduleTest, DramBytesExactAndRooflineSensitive) {
         /*block_tiles=*/4U,
         /*query_heads=*/16U,
         /*kv_units=*/8U,
-        RelayScheduleMode::Full);
+        RelayScheduleMode::Full,
+        /*dual_column=*/false);
     EXPECT_EQ(full_sp, 20971520ULL + 12582912ULL);
+
+    // 29 live tile rows in eight blocks: neither the padded tail nor subsequent GQA heads transfer extra KV.
+    const auto rows = relay_causal_diag_row_tiles(4U, 0U, 8U, false, 4U, 29U);
+    const uint64_t row_bytes = 128ULL * (rows.loads * 24576ULL + (rows.dq_reads + rows.dq_writes) * 16384ULL);
+    const uint64_t resident_kv_bytes = 96ULL * 29U * 4U * (2U * 2048U + 2U * 4096U);
+    const uint64_t causal_dual =
+        relay_dram_bytes(4U, 29U, 4U, 4U, 128U, 96U, RelayScheduleMode::Causal, /*dual_column=*/true);
+    const uint64_t causal_single =
+        relay_dram_bytes(4U, 29U, 4U, 4U, 128U, 96U, RelayScheduleMode::Causal, /*dual_column=*/false);
+    EXPECT_EQ(causal_dual, row_bytes + resident_kv_bytes);
+    EXPECT_LT(causal_dual, causal_single);
 
     // Narrow multi-pass causal (4k, C=3) moves far more DRAM bytes than single-pass (C=13).
     const uint64_t mp_narrow =
-        relay_dram_bytes(3U, 128U, 4U, 5U, 32U, 24U, RelayScheduleMode::Causal);
+        relay_dram_bytes(3U, 128U, 4U, 5U, 32U, 24U, RelayScheduleMode::Causal, /*dual_column=*/false);
     const uint64_t sp_wide =
-        relay_dram_bytes(13U, 128U, 4U, 5U, 32U, 24U, RelayScheduleMode::Causal);
+        relay_dram_bytes(13U, 128U, 4U, 5U, 32U, 24U, RelayScheduleMode::Causal, /*dual_column=*/false);
     EXPECT_GT(mp_narrow, 2U * sp_wide);
 }
 

@@ -38,7 +38,8 @@ constexpr uint32_t kSeqTiles = get_compile_time_arg_val(10);
 constexpr uint32_t kPassReaderDoneSem = get_compile_time_arg_val(11);
 constexpr uint32_t kBarrierCountSem = get_compile_time_arg_val(12);
 constexpr uint32_t kPassDoneSem = get_compile_time_arg_val(13);
-constexpr auto kKeyArgs = TensorAccessorArgs<14>();
+constexpr bool kDualColumn = get_compile_time_arg_val(14) != 0U;
+constexpr auto kKeyArgs = TensorAccessorArgs<15>();
 constexpr auto kValueArgs = TensorAccessorArgs<kKeyArgs.next_compile_time_args_offset()>();
 constexpr auto kGradKeyArgs = TensorAccessorArgs<kValueArgs.next_compile_time_args_offset()>();
 constexpr auto kGradValueArgs = TensorAccessorArgs<kGradKeyArgs.next_compile_time_args_offset()>();
@@ -51,6 +52,9 @@ constexpr bool kMultiPass = kHeadPlan.multi_pass();
 
 constexpr uint32_t cb_key = cb::kKey;
 constexpr uint32_t cb_value = cb::kValue;
+constexpr uint32_t cb_key_slot[2] = {cb::kKey, cb::kKeySlot1};
+constexpr uint32_t cb_value_slot[2] = {cb::kValue, cb::kValueSlot1};
+constexpr uint32_t cb_grad_key_accum_slot[2] = {cb::kGradKeyAccum, cb::kGradKeyAccum1};
 constexpr uint32_t cb_stat_block = cb::kStatBlock;
 constexpr uint32_t cb_stats_dram = cb::kStatsDram;
 constexpr uint32_t cb_mask = cb::kAttnMask;
@@ -85,26 +89,34 @@ void init_constant_tiles() {
     cb_push_back(cb_mask, onetile);
 }
 
-template <typename Accessor>
-void read_column_block(uint32_t cb, const Accessor& tensor, uint32_t start, uint32_t live_tiles) {
+template <bool DualNoc = false, typename Accessor>
+void read_column_block(
+    uint32_t cb, const Accessor& tensor, uint32_t start, uint32_t live_tiles) {
     cb_reserve_back(cb, kRowTiles);
-    relay_dataflow::read_pages_zero_padded(tensor, start, get_write_ptr(cb), live_tiles, kRowTiles, get_tile_size(cb));
+    relay_dataflow::read_pages_zero_padded<DualNoc>(
+        tensor, start, get_write_ptr(cb), live_tiles, kRowTiles, get_tile_size(cb));
 }
 
 // Split K (TRID 1) and V (TRID 2) so compute starts transposing K while V streams from DRAM.
-template <typename KeyT, typename ValueT>
-void load_kv_column(const KeyT& key, const ValueT& value, uint32_t key_start, uint32_t live_tiles) {
+template <bool DualNoc = false, typename KeyT, typename ValueT>
+void load_kv_column(
+    uint32_t cb_k,
+    uint32_t cb_v,
+    const KeyT& key,
+    const ValueT& value,
+    uint32_t key_start,
+    uint32_t live_tiles) {
     constexpr uint32_t kKeyTrid = 1U;
     constexpr uint32_t kValTrid = 2U;
-    noc_async_read_set_trid(kKeyTrid);
-    read_column_block(cb_key, key, key_start, live_tiles);
-    noc_async_read_set_trid(kValTrid);
-    read_column_block(cb_value, value, key_start, live_tiles);
-    noc_async_read_set_trid(0U);
-    noc_async_read_barrier_with_trid(kKeyTrid);
-    cb_push_back(cb_key, kRowTiles);
-    noc_async_read_barrier_with_trid(kValTrid);
-    cb_push_back(cb_value, kRowTiles);
+    relay_dataflow::set_read_trid<DualNoc>(kKeyTrid);
+    read_column_block<DualNoc>(cb_k, key, key_start, live_tiles);
+    relay_dataflow::set_read_trid<DualNoc>(kValTrid);
+    read_column_block<DualNoc>(cb_v, value, key_start, live_tiles);
+    relay_dataflow::set_read_trid<DualNoc>(0U);
+    relay_dataflow::read_barrier_with_trid<DualNoc>(kKeyTrid);
+    cb_push_back(cb_k, kRowTiles);
+    relay_dataflow::read_barrier_with_trid<DualNoc>(kValTrid);
+    cb_push_back(cb_v, kRowTiles);
 }
 
 // Deferred dK, dV DRAM seeds: loaded after K, V and the column's first statistics so they overlap compute.
@@ -306,7 +318,7 @@ void run_causal_diag_writer(
         }
         bool pending_seed = false;
         if ((t == 0U && !pass.k_carry_in) || sched.changes_column(c, t)) {
-            load_kv_column(key, value, key_base + col_off, live_tiles);
+            load_kv_column(cb_key, cb_value, key, value, key_base + col_off, live_tiles);
             pending_seed = head_seeded || sched.revisits_column(c, t);
         }
         prepare_statistics_from(sched.prev_consumer(p.i, t) == kNoCore, s, block_base, stats_dram_base);
@@ -353,7 +365,7 @@ void run_linear_writer(
         const uint32_t rel_y = pass.num_sub_strips > 1U ? core.sub0_y : core.strip0_y;
         bool pending_seed = false;
         if (!pass.k_carry_in) {
-            load_kv_column(key, value, key_base + col_off, live_tiles);
+            load_kv_column(cb_key, cb_value, key, value, key_base + col_off, live_tiles);
             pending_seed = sub_idx == 0U && (head_seeded || pass.k_seeded_in_head);
         }
         for (uint32_t t = 0U; t < n_rows; ++t) {
@@ -372,11 +384,7 @@ void run_linear_writer(
     for (uint32_t turn = 0U; turn < pass.num_sub_strips; ++turn) {
         if (active && sub_idx == turn && !pass.k_carry_out) {
             if (turn > 0U) {
-                read_column_block(cb_grad_key_seed, grad_key, grad_start, live_tiles);
-                read_column_block(cb_grad_value_seed, grad_value, grad_start, live_tiles);
-                noc_async_read_barrier();
-                cb_push_back(cb_grad_key_seed, kRowTiles);
-                cb_push_back(cb_grad_value_seed, kRowTiles);
+                load_grad_seeds(grad_key, grad_value, grad_start, live_tiles);
             }
             write_tiles_by_row(cb_grad_value_out, grad_value, grad_start, live_tiles, grad_bytes, kRowTiles);
             write_tiles_by_row(cb_grad_key_out, grad_key, grad_start, live_tiles, grad_bytes, kRowTiles);
@@ -444,7 +452,7 @@ void run_multi_pass_writer(
                         const uint32_t col_off = (gj - 1U) * kRowTiles;
                         const uint32_t grad_start = grad_base + col_off;
                         const uint32_t live_tiles = relay_dataflow::live_block_tiles(gj, Bt, kSeqTiles) * Wt;
-                        load_kv_column(key, value, key_base + col_off, live_tiles);
+                        load_kv_column(cb_key, cb_value, key, value, key_base + col_off, live_tiles);
                         prepare_statistics_from(/*from_dram=*/true, s_base, block_base, stats_dram_base);
                         if (head_seeded) {
                             load_grad_seeds(grad_key, grad_value, grad_start, live_tiles);
@@ -460,6 +468,72 @@ void run_multi_pass_writer(
         }
     }
     noc_async_atomic_barrier();
+}
+
+template <typename GradKeyT, typename GradValueT>
+void write_dual_column_grads(
+    const GradKeyT& grad_key,
+    const GradValueT& grad_value,
+    uint32_t grad_base,
+    const uint32_t (&col_off)[2],
+    const uint32_t (&live)[2],
+    uint32_t grad_bytes) {
+    relay_dataflow::write_tiles_by_row_dual_noc</*UseBarrier=*/false>(
+        cb_grad_key_accum_slot[0], grad_key, grad_base + col_off[0], live[0], grad_bytes, kRowTiles);
+    relay_dataflow::write_tiles_by_row_dual_noc</*UseBarrier=*/true>(
+        cb_grad_key_accum_slot[1], grad_key, grad_base + col_off[1], live[1], grad_bytes, kRowTiles);
+    cb_pop_front(cb_grad_key_accum_slot[0], kRowTiles);
+    relay_dataflow::write_tiles_by_row_dual_noc(
+        cb_grad_value_out, grad_value, grad_base + col_off[0], live[0], grad_bytes, kRowTiles);
+    relay_dataflow::write_tiles_by_row_dual_noc(
+        cb_grad_value_out, grad_value, grad_base + col_off[1], live[1], grad_bytes, kRowTiles);
+}
+
+template <typename KeyT, typename ValueT, typename GradKeyT, typename GradValueT>
+void run_dual_column_writer(
+    uint32_t c,
+    uint32_t heads,
+    const GroupRect (&rects)[kGroupRects],
+    const KeyT& key,
+    const ValueT& value,
+    const GradKeyT& grad_key,
+    const GradValueT& grad_value,
+    uint32_t block_base,
+    uint32_t stats_dram_base,
+    uint32_t grad_bytes) {
+    const uint32_t j0 = kSched.pair(c, 0U).j;
+    const uint32_t j1 = kSched.M() - j0;
+    const uint32_t col_off[2] = {(j0 - 1U) * kRowTiles, (j1 - 1U) * kRowTiles};
+    const uint32_t live[2] = {
+        relay_dataflow::live_block_tiles(j0, Bt, kSeqTiles) * Wt,
+        relay_dataflow::live_block_tiles(j1, Bt, kSeqTiles) * Wt};
+    const uint32_t prefetch_step = kSched.first_column_switch(c) - 1U;
+    uint32_t s = 0U;
+    for (uint32_t n = 0U; n < heads; ++n) {
+        const uint32_t arg = kSinglePassHeadsArg + 1U + 3U * n;
+        const uint32_t key_base = get_arg_val<uint32_t>(arg) * kSeqTiles * Wt;
+        const uint32_t grad_base = get_arg_val<uint32_t>(arg + 1U) * kSeqTiles * Wt;
+        const uint32_t flags = get_arg_val<uint32_t>(arg + 2U);
+        const bool carry_in = (flags & kHeadCarryIn) != 0U;
+        const bool carry_out = (flags & kHeadCarryOut) != 0U;
+        if (!carry_in) {
+            load_kv_column</*DualNoc=*/true>(
+                cb_key_slot[0], cb_value_slot[0], key, value, key_base + col_off[0], live[0]);
+        }
+        for (uint32_t t = 0U; t <= kSched.last_step(); ++t, ++s) {
+            prepare_statistics(kSched.pair(c, t).i, t, s, block_base, stats_dram_base);
+            if (t > 0U && c <= 2U) {
+                publish_endpoint(c, t, s, rects);
+            }
+            if (!carry_in && t == prefetch_step) {
+                load_kv_column</*DualNoc=*/true>(
+                    cb_key_slot[1], cb_value_slot[1], key, value, key_base + col_off[1], live[1]);
+            }
+        }
+        if (!carry_out) {
+            write_dual_column_grads(grad_key, grad_value, grad_base, col_off, live, grad_bytes);
+        }
+    }
 }
 
 }  // namespace
@@ -486,6 +560,11 @@ void kernel_main() {
     GroupRect rects[kGroupRects];
     read_group_rects(rects);
 
+    if constexpr (kDualColumn) {
+        run_dual_column_writer(
+            c, heads, rects, key, value, grad_key, grad_value, block_base, stats_dram_base, grad_bytes);
+        return;
+    }
     uint32_t s = 0U;
     for (uint32_t n = 0U; n < heads; ++n) {
         const uint32_t arg = kSinglePassHeadsArg + 1U + 3U * n;
@@ -502,7 +581,7 @@ void kernel_main() {
             const uint32_t live_tiles = relay_dataflow::live_block_tiles(p.j, Bt, kSeqTiles) * Wt;
             bool pending_seed = false;
             if ((t == 0U && !carry_in) || kSched.changes_column(c, t)) {
-                load_kv_column(key, value, key_base + column_offset, live_tiles);
+                load_kv_column(cb_key, cb_value, key, value, key_base + column_offset, live_tiles);
                 pending_seed = seeded || kSched.revisits_column(c, t);
             }
             prepare_statistics(p.i, t, s, block_base, stats_dram_base);

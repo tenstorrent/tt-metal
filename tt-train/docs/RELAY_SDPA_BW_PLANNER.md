@@ -33,7 +33,8 @@ After accounting for DRAM, it still wins: **844 vs 1017 µs**. With **causal
 attention**, the same three cores run a six-block diagonal, two three-row
 sweeps, and a three-block tail diagonal. That is `7 + 3 + 3 + 5 = 18` steps
 and four barriers. Its score is **621 µs**, just below the five-core
-single-pass score of **629 µs**. These are model estimates, not benchmarks.
+single-pass score of **624 µs** when both columns fit in L1 (**629 µs** with
+swaps). These are model estimates, not benchmarks.
 Automatic block sizing also compares other block sizes.
 
 ## Which candidates are legal?
@@ -111,6 +112,33 @@ initializes dK/dV; subsequent ones accumulate into the same destination.
 Different copies never write the same destination. With `R > 1`,
 `sum_grad_copies` views each partial gradient as `(R,B × Hk,S,d)` and sums
 over `R`. Each query owns its dQ, so dQ needs no reduction.
+
+## When both causal columns fit in L1
+
+In one causal pass, core `c` visits column `c`, switches to `2C + 1 - c`,
+then returns to `c`. With one slot, that return costs another K/V read and
+a reload of the partial dK/dV. With two slots, the writer prefetches the
+second column one step before the switch. Compute selects the slot by column
+and keeps both gradient sums across consecutive queries of the same KV copy.
+Only the last query writes dK/dV. The next copy starts fresh.
+
+The second slot adds three BF16 blocks (K, V, transposed K) and two FP32
+accumulators. The writer can send dK directly from its accumulator, freeing
+one FP32 staging block. The net cost is `10 KiB × Bt × Wt` per core, or
+160 KiB in the example. The planner checks the aligned buffer inventory and
+records the result in `RelayPlan::dual_column`. A plan that fits only one
+slot remains eligible. Full attention already keeps its single column in
+L1; multi-pass schedules keep their existing handoffs.
+
+For the five-core candidate, four independent KV copies each read K/V and
+write dK/dV for 33 live tile rows. That costs `4 × 33 × 4 × (2 × 2048 +
+2 × 4096) = 6,488,064` bytes. Including unchanged row traffic, the model
+counts 36,569,088 bytes instead of 52,789,248.
+
+The reader alternates consecutive DRAM pages across the two NoCs. The
+writer does the same for resident columns, starting on the opposite NoC.
+Both paths wait for both NoCs before reusing a buffer. Striping changes
+the route, not the byte count.
 
 ## Ranking candidates
 

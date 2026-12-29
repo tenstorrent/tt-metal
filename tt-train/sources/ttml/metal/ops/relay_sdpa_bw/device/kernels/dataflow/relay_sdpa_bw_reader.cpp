@@ -195,14 +195,35 @@ void load_immutable_fields(const Rows& rows, const Layout& layout, uint32_t bh, 
     const uint32_t first_stat_page = stat_page(bh, i);
     const uint32_t live_tiles = live_row_tiles(i);
     const uint32_t live_stats = live_tiles / kWt;
-    using relay_dataflow::read_pages_zero_padded;
-    read_pages_zero_padded(rows.query, first_row_page, slot.query, live_tiles, kRowTiles, layout.tile_bytes);
-    read_pages_zero_padded(rows.grad_output, first_row_page, slot.grad_output, live_tiles, kRowTiles, layout.tile_bytes);
-    read_pages_zero_padded(rows.lse, first_stat_page, slot.lse, live_stats, kBt, layout.stat_tile_bytes);
-    read_pages_zero_padded(rows.row_sum, first_stat_page, slot.row_sum, live_stats, kBt, layout.stat_tile_bytes);
-    noc_async_read_barrier();
+    relay_dataflow::read_pages_zero_padded</*DualNoc=*/true>(
+        rows.query, first_row_page, slot.query, live_tiles, kRowTiles, layout.tile_bytes);
+    relay_dataflow::read_pages_zero_padded</*DualNoc=*/true>(
+        rows.grad_output,
+        first_row_page,
+        slot.grad_output,
+        live_tiles,
+        kRowTiles,
+        layout.tile_bytes);
+    relay_dataflow::read_pages_zero_padded</*DualNoc=*/true>(
+        rows.lse, first_stat_page, slot.lse, live_stats, kBt, layout.stat_tile_bytes);
+    relay_dataflow::read_pages_zero_padded</*DualNoc=*/true>(
+        rows.row_sum, first_stat_page, slot.row_sum, live_stats, kBt, layout.stat_tile_bytes);
+    relay_dataflow::dual_noc_read_barrier();
     cb_reserve_back(cb_stats_ready, 1U);
     cb_push_back(cb_stats_ready, 1U);
+}
+
+template <typename Rows>
+void load_grad_query_dram(const Rows& rows, const Layout& layout, uint32_t bh, uint32_t gi, uint32_t slot) {
+    const uint32_t dst = slot_of(layout, slot).grad_query;
+    relay_dataflow::read_pages_zero_padded</*DualNoc=*/true>(
+        rows.grad_query,
+        row_page(bh, gi),
+        dst,
+        live_row_tiles(gi),
+        kRowTiles,
+        layout.grad_tile_bytes);
+    relay_dataflow::dual_noc_read_barrier();
 }
 
 // The endpoint copy certifies the spill at t_prev(i, t), not t - 1: the row is inactive at t - 1.
@@ -210,10 +231,7 @@ template <typename Rows>
 void reload_grad_query(const Rows& rows, const Layout& layout, uint32_t bh, uint32_t i, uint32_t t, uint32_t s) {
     const uint32_t endpoint_sem = kSchedule.spill_endpoint(i, t) == 1U ? kEndpoint1Sem : kEndpoint2Sem;
     noc_semaphore_wait_min(get_sem_ptr(endpoint_sem), s - t + kSchedule.endpoint_threshold(i, t));
-    const uint32_t dst = slot_of(layout, s % 2U).grad_query;
-    relay_dataflow::read_pages_zero_padded(
-        rows.grad_query, row_page(bh, i), dst, live_row_tiles(i), kRowTiles, layout.grad_tile_bytes);
-    noc_async_read_barrier();
+    load_grad_query_dram(rows, layout, bh, i, s % 2U);
 }
 
 // A row's first streak reads no dQ: compute overwrites the slot on the row's first visit.
@@ -319,11 +337,13 @@ void finish_forward_to_neighbor(const Core& core, const Layout& layout, uint32_t
 }
 
 template <typename Rows>
-void spill_grad_query(const Rows& rows, const Layout& layout, uint32_t bh, uint32_t i, uint32_t t, uint32_t s) {
+void spill_grad_query(
+    const Rows& rows, const Layout& layout, uint32_t bh, uint32_t gi, uint32_t s, bool inter_streak) {
     const uint32_t src = slot_of(layout, s % 2U).grad_query;
-    relay_dataflow::write_pages(rows.grad_query, row_page(bh, i), src, live_row_tiles(i), layout.grad_tile_bytes);
-    noc_async_write_barrier();
-    if (kSchedule.has_later_active(i, t)) {
+    relay_dataflow::write_pages_dual_noc(
+        rows.grad_query, row_page(bh, gi), src, live_row_tiles(gi), layout.grad_tile_bytes);
+    relay_dataflow::dual_noc_write_barrier();
+    if (inter_streak) {
         noc_semaphore_set(get_sem_ptr(kSpillDoneSem), s + 1U);
     }
 }
@@ -342,22 +362,17 @@ void send_packet(
     } else if (receiver != kNoCore) {
         finish_forward_to_neighbor(core, layout, receiver, s, stat_ready);
     } else {
-        spill_grad_query(rows, layout, bh, i, t, s);
+        spill_grad_query(rows, layout, bh, i, s, kSchedule.has_later_active(i, t));
     }
     cb_pop_front(cb_grad_query_out, kRowTiles);
 }
 
 // Ready and credit writes can target different neighbors on different NoCs.
-void drain_neighbor_writes() {
-    noc_async_write_barrier(0U);
-    noc_async_write_barrier(1U);
-}
-
 // Complete the forward's readiness write before releasing the slot.
 void release_slot(const Core& core, uint32_t s) {
     cb_wait_front(cb_slot_release, 1U);
     cb_pop_front(cb_slot_release, 1U);
-    drain_neighbor_writes();
+    relay_dataflow::dual_noc_write_barrier();
     const uint32_t u = s + 2U;
     if (u > core.last_step) {
         return;
@@ -368,25 +383,6 @@ void release_slot(const Core& core, uint32_t s) {
     }
     const uint32_t credit_sem = producer == core.prev ? kCreditFromNextSem : kCreditFromPrevSem;
     core.route(producer).signal(credit_sem, u + 1U);
-}
-
-template <typename Rows>
-void load_grad_query_dram(const Rows& rows, const Layout& layout, uint32_t bh, uint32_t gi, uint32_t slot) {
-    const uint32_t dst = slot_of(layout, slot).grad_query;
-    relay_dataflow::read_pages_zero_padded(
-        rows.grad_query, row_page(bh, gi), dst, live_row_tiles(gi), kRowTiles, layout.grad_tile_bytes);
-    noc_async_read_barrier();
-}
-
-template <typename Rows>
-void spill_grad_query_mp(
-    const Rows& rows, const Layout& layout, uint32_t bh, uint32_t gi, uint32_t s, bool inter_streak) {
-    const uint32_t src = slot_of(layout, s % 2U).grad_query;
-    relay_dataflow::write_pages(rows.grad_query, row_page(bh, gi), src, live_row_tiles(gi), layout.grad_tile_bytes);
-    noc_async_write_barrier();
-    if (inter_streak) {
-        noc_semaphore_set(get_sem_ptr(kSpillDoneSem), s + 1U);
-    }
 }
 
 void start_forward_dir(
@@ -410,7 +406,7 @@ void release_dir(
     const Core& core, uint32_t s, uint32_t local_t, uint32_t my_steps, bool prod_self, bool prod_is_prev) {
     cb_wait_front(cb_slot_release, 1U);
     cb_pop_front(cb_slot_release, 1U);
-    drain_neighbor_writes();
+    relay_dataflow::dual_noc_write_barrier();
     if (local_t + 2U >= my_steps || prod_self) {
         return;
     }
@@ -491,7 +487,7 @@ void run_causal_diag_pass(
         } else if (receiver != kNoCore) {
             finish_forward_dir(core, layout, sched.snake_index_of(receiver) < pos, s, stat_ready);
         } else {
-            spill_grad_query_mp(rows, layout, bh, gi, s, sched.has_later_active(li, t));
+            spill_grad_query(rows, layout, bh, gi, s, sched.has_later_active(li, t));
         }
         cb_pop_front(cb_grad_query_out, kRowTiles);
 
@@ -565,7 +561,7 @@ void run_linear_pass(
         if (fwd_next) {
             finish_forward_dir(core, layout, /*to_prev=*/false, s, stat_ready);
         } else {
-            spill_grad_query_mp(rows, layout, bh, gi, s, lin.is_inter_streak_spill(lin_p, t));
+            spill_grad_query(rows, layout, bh, gi, s, lin.is_inter_streak_spill(lin_p, t));
         }
         cb_pop_front(cb_grad_query_out, kRowTiles);
 
@@ -591,7 +587,7 @@ void run_single_block_pass(
     cb_push_back(cb_grad_query_in, kRowTiles);
 
     cb_wait_front(cb_grad_query_out, kRowTiles);
-    spill_grad_query_mp(rows, layout, bh, gi, s_base, /*inter_streak=*/false);
+    spill_grad_query(rows, layout, bh, gi, s_base, /*inter_streak=*/false);
     cb_pop_front(cb_grad_query_out, kRowTiles);
     cb_wait_front(cb_slot_release, 1U);
     cb_pop_front(cb_slot_release, 1U);
@@ -624,7 +620,7 @@ void run_multi_pass_reader(const Rows& rows, const Layout& layout) {
                     run_single_block_pass(rows, layout, pass, bh, s_base, local_slots);
                 }
             }
-            drain_neighbor_writes();
+            relay_dataflow::dual_noc_write_barrier();
             noc_semaphore_set(get_sem_ptr(kPassReaderDoneSem), ++pass_seq);
             target_barrier += pass.num_sub_strips;
             noc_semaphore_wait_min(get_sem_ptr(kPassDoneSem), target_barrier);
@@ -635,7 +631,7 @@ void run_multi_pass_reader(const Rows& rows, const Layout& layout) {
             }
         }
     }
-    drain_neighbor_writes();
+    relay_dataflow::dual_noc_write_barrier();
 }
 
 }  // namespace
@@ -668,5 +664,5 @@ void kernel_main() {
             release_slot(core, s);
         }
     }
-    drain_neighbor_writes();
+    relay_dataflow::dual_noc_write_barrier();
 }

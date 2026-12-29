@@ -121,7 +121,8 @@ std::vector<uint32_t> writer_compile_args(
         sequence_tiles(t),
         kPassReaderDoneSemId,
         kBarrierCountSemId,
-        kPassDoneSemId};
+        kPassDoneSemId,
+        plan.dual_column ? 1U : 0U};
     for (const auto* tensor : {&t.key, &t.value, &dk, &dv}) {
         tt::tt_metal::TensorAccessorArgs(tensor->buffer()).append_to(args);
     }
@@ -129,7 +130,10 @@ std::vector<uint32_t> writer_compile_args(
 }
 
 tt::tt_metal::KernelDescriptor compute_kernel(
-    const tt::tt_metal::CoreRangeSet& region, const RelayPlan& plan, uint32_t seq_tiles, uint32_t d) {
+    const tt::tt_metal::CoreRangeSet& region,
+    const RelayPlan& plan,
+    uint32_t seq_tiles,
+    uint32_t d) {
     const auto head_dim = static_cast<float>(d);
     const std::vector<uint32_t> args = {
         plan.cores,
@@ -139,13 +143,19 @@ tt::tt_metal::KernelDescriptor compute_kernel(
         std::bit_cast<uint32_t>(1.0F / std::sqrt(head_dim)),
         std::bit_cast<uint32_t>(std::sqrt(head_dim)),
         static_cast<uint32_t>(relay_schedule_mode(plan.mask_type)),
-        seq_tiles};
+        seq_tiles,
+        plan.dual_column ? 1U : 0U};
     // The running dQ, dK and dV sums are only copied through DST, so they keep all 32 bits.
+    // In dual_column mode, dK accumulators (kGradKeyAccum / kGradKeyAccum1) are written directly from L1 without unpack.
     std::vector<tt::tt_metal::UnpackToDestMode> unpack_modes(
         NUM_CIRCULAR_BUFFERS, tt::tt_metal::UnpackToDestMode::Default);
     unpack_modes[cb::kGradQuerySeed] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
-    unpack_modes[cb::kGradKeyAccum] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
     unpack_modes[cb::kGradValueAccum] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
+    if (plan.dual_column) {
+        unpack_modes[cb::kGradValueAccum1] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
+    } else {
+        unpack_modes[cb::kGradKeyAccum] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
+    }
     return make_compute_kernel_descriptor(
         region,
         args,
@@ -346,7 +356,7 @@ tt::tt_metal::ProgramDescriptor RelaySDPABackwardProgramFactory::create_descript
     const auto region = relay_plan_region(plan, groups);
 
     tt::tt_metal::ProgramDescriptor desc;
-    for_each_relay_cb(plan.block_tiles, plan.head_dim_tiles, [&](const RelayCbSpec& spec) {
+    for_each_relay_cb(plan.block_tiles, plan.head_dim_tiles, plan.dual_column, [&](const RelayCbSpec& spec) {
         desc.cbs.push_back(make_cb(region, spec));
     });
     for (uint32_t id = 0U; id < kNumSemaphores; ++id) {
