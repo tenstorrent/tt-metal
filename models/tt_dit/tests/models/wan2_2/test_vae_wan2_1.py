@@ -2520,11 +2520,13 @@ def test_wan_encoder(mesh_device, B, C, T, H, W, mean, std, h_axis, w_axis, num_
 def test_wan_decoder_runtime_shape(mesh_device, h_axis, w_axis, num_links, t_chunk_size):
     """Checks that with runtime_shape the chunked decoder matches diffusers, at latent sizes whose tokens
     split evenly over the mesh and at sizes that need padding, and that later sizes build no programs.
-    With a chunk of 2 or 3, the chunks after the first have one frame or more, and a cached chunk of one
-    frame takes other ops than a longer one, so the first two sizes warm a chunk of each. Later sizes must
-    add nothing, including at chunk 3 the 4-frame case, whose chunk of 3 frames the first two didn't
-    have. The input is converted to bfloat16 on the host, as a device conversion would build programs per
-    size."""
+    The frame counts reach the ops only at run time, but the causal padding a conv adds in front of its
+    frames depends on how many frames the cache holds: none for frame 0, which runs alone, fewer than the
+    kernel needs for the chunk after it, and enough from the third chunk on. So the first size has 5
+    frames, which gives every chunk size up to 3 a third chunk, and the second warms a cached chunk of one
+    frame, which takes other ops than a longer one. Later sizes must add nothing, including the 4-frame
+    case, whose last chunk at chunk 2 is a single frame after a full cache. The input is converted to
+    bfloat16 on the host, as a device conversion would build programs per size."""
     from diffusers.models.autoencoders.autoencoder_kl_wan import AutoencoderKLWan as TorchAutoencoderKLWan
 
     ensure_cached(VAE_CHECKPOINT_NAME)
@@ -2556,7 +2558,7 @@ def test_wan_decoder_runtime_shape(mesh_device, h_axis, w_axis, num_links, t_chu
     # (T, H, W) of the latents for 480x832, 544x960 and 624x624. The 78 latent rows of 624x624 need
     # padding with a height factor of 4.
     entries = []
-    for T, H, W in [(3, 60, 104), (2, 68, 120), (3, 78, 78), (2, 78, 78), (4, 60, 104)]:
+    for T, H, W in [(5, 60, 104), (2, 68, 120), (3, 78, 78), (2, 78, 78), (4, 60, 104)]:
         torch.manual_seed(0)
         torch_input = torch.randn(1, 16, T, H, W).bfloat16()
         tt_input, logical_h, logical_w = torch_to_tt_input(
