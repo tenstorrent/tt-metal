@@ -16,6 +16,7 @@ from typing import Annotated, ClassVar, List, Union
 
 from fuser.fpu_node import FpuNode
 from fuser.validator import (
+    DATACOPY_ACC_NOT_TO_DEST,
     DATACOPY_TILE_32X32_ONLY,
     DEST_TO_SRCA_NEEDS_ACC,
     ELTWISE_DIMS,
@@ -46,6 +47,7 @@ from fuser.validator import (
     TRANSPOSE_WITHIN_FACE_REQUIRED,
     WH_BH_FPU_FORMAT_CHECKS,
     WH_BH_PACK_FORMAT_CHECKS,
+    WH_BH_PIPELINE_CHECKS,
     BinarySfpuMathSchema,
     FpuMathSchemaBase,
     OperationSchemaBase,
@@ -53,13 +55,16 @@ from fuser.validator import (
     TernarySfpuMathSchema,
     TopKSfpuMathSchema,
     UnarySfpuMathSchema,
+    block_max_in0_formats,
+    check_no_reduce_pack_untilize,
+    datacopy_acc_no_uint16,
     eltwise_unpacker_rules,
     forced_unpackers,
     reject,
     require_dest_tiles,
     require_src_a_tiles,
+    tilize_no_bfp8_input,
 )
-from helpers.format_config import DataFormat
 from helpers.llk_params import (
     AccToDest,
     BroadcastType,
@@ -67,7 +72,6 @@ from helpers.llk_params import (
     ReduceDimension,
     Tilize,
     Transpose,
-    UnpackToDest,
 )
 from pydantic import Field
 
@@ -209,14 +213,6 @@ _matmul_checks = [
     MATMUL_INNER_TILE_DIMS,
 ]
 
-# llk_unpack_A.h static_asserts it ("Not supported configuration when unpacking to dest!")
-_datacopy_acc_not_to_dest = reject(
-    lambda s, a, b: s.acc_to_dest == AccToDest.Yes
-    and s.unpack_to_dest == UnpackToDest.Yes,
-    "Datacopy acc_to_dest is not supported with unpack_to_dest",
-)
-
-
 FPU_MAP = {
     "Elwadd": (
         lambda s: EltwiseFpu(MathOperation.Elwadd),
@@ -237,7 +233,7 @@ FPU_MAP = {
             forced_unpackers("UnpackerA", "UnpackerTilizeA"),
             DATACOPY_TILE_32X32_ONLY,
             _datacopy_acc_needs_broadcast,
-            _datacopy_acc_not_to_dest,
+            DATACOPY_ACC_NOT_TO_DEST,
         ],
     ),
     "Matmul": (
@@ -450,46 +446,16 @@ PackEntrySchema = Union[
 ]
 
 
-# test_unpack_tilize.py skips a Bfp8_b input: its shared exponents don't survive a row-major read
-_tilize_no_bfp8_input = reject(
-    lambda node, config: isinstance(
-        node.unpacker, (UnpackerTilizeA, UnpackReduceTilize)
-    )
-    and node.src_a.data_format == DataFormat.Bfp8_b,
-    "tilize unpackers do not support a Bfp8_b input",
-)
-
-# The experimental block-max reduces' own tests run only these in0 formats (test_reduce_block_max.py)
-_CUSTOM_OP_IN0_FORMATS = {
-    ReduceBlockMaxUnpacker: (DataFormat.Float16_b,),
-    ReduceBlockMaxRuntimeUnpacker: (DataFormat.Float16_b,),
-}
-# llk_math_eltwise_unary_datacopy.h asserts "acc_to_dest broadcast needs a set dst_format other than UInt16"
-_datacopy_acc_no_uint16 = reject(
-    lambda node, config: isinstance(node.fpu, DatacopyFpu)
-    and node.acc_to_dest == AccToDest.Yes
-    and node.unpack_A_dst == DataFormat.UInt16,
-    "Datacopy acc_to_dest does not support UInt16",
-)
-
-_custom_op_tested_formats = reject(
-    lambda node, config: any(
-        isinstance(node.unpacker, u) and node.src_a.data_format not in f
-        for u, f in _CUSTOM_OP_IN0_FORMATS.items()
-    ),
-    "this experimental op is tested only with other in0 formats",
-)
-
-
 class OperationSchema(OperationSchemaBase):
     dest_consuming_operations: ClassVar = frozenset({"TransposeDest"})
     _fpu_format_checks: ClassVar = [
         *WH_BH_FPU_FORMAT_CHECKS,
-        _tilize_no_bfp8_input,
-        _custom_op_tested_formats,
-        _datacopy_acc_no_uint16,
+        tilize_no_bfp8_input(UnpackerTilizeA, UnpackReduceTilize),
+        block_max_in0_formats(ReduceBlockMaxUnpacker, ReduceBlockMaxRuntimeUnpacker),
+        datacopy_acc_no_uint16(DatacopyFpu),
     ]
     _pack_format_checks: ClassVar = WH_BH_PACK_FORMAT_CHECKS
+    _pipeline_checks: ClassVar = WH_BH_PIPELINE_CHECKS
 
     math: List[MathSchema] = Field(..., min_length=1)
     pack: List[PackEntrySchema] = Field(..., min_length=1)
@@ -515,15 +481,7 @@ class OperationSchema(OperationSchemaBase):
             raise ValueError(
                 "UnpackerTilizeA cannot be combined with PackUntilize on BH"
             )
-        # The reduce mask doesn't hold under _llk_pack_untilize_, in either PackMode
-        if any(getattr(p, "packer", None) == "PackUntilize" for p in self.pack) and any(
-            getattr(m, "operation", None) == "Reduce"
-            and getattr(m, "reduce_dim", None) != ReduceDimension.Row
-            for m in self.math
-        ):
-            raise ValueError(
-                "a column or scalar Reduce cannot be packed with PackUntilize on BH"
-            )
+        check_no_reduce_pack_untilize(self, "BH")
 
     def validate_formats(self, operation, config, blocks):
         super().validate_formats(operation, config, blocks)

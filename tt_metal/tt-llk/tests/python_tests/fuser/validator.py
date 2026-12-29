@@ -425,6 +425,93 @@ WH_BH_FPU_FORMAT_CHECKS = [INT_FPU_REQUIRES_DEST_ACC, NO_TINY_TILE_BFP8_INPUT]
 
 WH_BH_PACK_FORMAT_CHECKS = [INTEGER_PACK_NEEDS_TYPECAST, NO_TINY_TILE_BFP8_OUTPUT]
 
+# llk_unpack_A.h static_asserts it ("Not supported configuration when unpacking to dest!")
+DATACOPY_ACC_NOT_TO_DEST = reject(
+    lambda s, a, b: s.acc_to_dest == AccToDest.Yes
+    and s.unpack_to_dest == UnpackToDest.Yes,
+    "Datacopy acc_to_dest is not supported with unpack_to_dest",
+)
+
+
+def tilize_no_bfp8_input(*tilize_unpackers):
+    # test_unpack_tilize.py skips a Bfp8_b input: its shared exponents don't survive a row-major read
+    return reject(
+        lambda node, config: isinstance(node.unpacker, tilize_unpackers)
+        and node.src_a.data_format == DataFormat.Bfp8_b,
+        "tilize unpackers do not support a Bfp8_b input",
+    )
+
+
+# Block-max in0 formats that pass on WH and BH; Float16, Bfp8_b and Fp8_e4m3 fail
+BLOCK_MAX_IN0_FORMATS = (DataFormat.Float16_b, DataFormat.Float32)
+
+
+def block_max_in0_formats(*block_max_unpackers):
+    return reject(
+        lambda node, config: isinstance(node.unpacker, block_max_unpackers)
+        and node.src_a.data_format not in BLOCK_MAX_IN0_FORMATS,
+        "block-max reduces support only Float16_b and Float32 in0",
+    )
+
+
+def datacopy_acc_no_uint16(datacopy_fpu):
+    # llk_math_eltwise_unary_datacopy.h asserts "acc_to_dest broadcast needs a set dst_format other than UInt16"
+    return reject(
+        lambda node, config: isinstance(node.fpu, datacopy_fpu)
+        and node.acc_to_dest == AccToDest.Yes
+        and node.unpack_A_dst == DataFormat.UInt16,
+        "Datacopy acc_to_dest does not support UInt16",
+    )
+
+
+def check_no_reduce_pack_untilize(schema, arch):
+    # The reduce mask doesn't hold under _llk_pack_untilize_ for a column or scalar reduce
+    if any(getattr(p, "packer", None) == "PackUntilize" for p in schema.pack) and any(
+        getattr(m, "operation", None) == "Reduce"
+        and getattr(m, "reduce_dim", None) != ReduceDimension.Row
+        for m in schema.math
+    ):
+        raise ValueError(
+            f"a column or scalar Reduce cannot be packed with PackUntilize on {arch}"
+        )
+
+
+def _pack_sfpu_overlap(pipeline):
+    # Both threads drive the one SFPU (LRegs, lane flags, programmable constants), and the fuser has
+    # no handshake between them around it, so a pack-thread SFPU op must not overlap a math-thread
+    # one. Under SyncHalf the math thread works on the next block while the pack thread runs; and it
+    # starts later operations unless one of them waits for the packer (needs_pack_sync).
+    def has_sfpu(nodes):
+        return any(isinstance(n, SfpuNode) for n in nodes)
+
+    for k, op in enumerate(pipeline):
+        if not has_sfpu(op.pack_nodes):
+            continue
+        if op.dest_sync == DestSync.Half and has_sfpu(op.math_nodes):
+            return f"Operation {op.stage_id}: pack-thread SFPU with math-thread SFPU needs SyncFull"
+        for later in pipeline[k + 1 :]:
+            if later.needs_pack_sync:
+                break
+            if has_sfpu(later.math_nodes):
+                return (
+                    f"Operation {later.stage_id}: math-thread SFPU can overlap operation "
+                    f"{op.stage_id}'s pack-thread SFPU (no input from an earlier pack in between)"
+                )
+    return None
+
+
+WH_BH_PIPELINE_CHECKS = [
+    # The math and pack dest sync are initialized once, in the first operation
+    reject(
+        lambda pipeline, config: len({op.dest_sync for op in pipeline}) != 1,
+        "dest_sync must be the same for every operation",
+    ),
+    reject(
+        lambda pipeline, config: _pack_sfpu_overlap(pipeline) is not None,
+        lambda pipeline, config: _pack_sfpu_overlap(pipeline),
+    ),
+]
+
 
 UNARY_SFPU_CHECKS = [
     reject(
@@ -835,6 +922,7 @@ class OperationSchemaBase(BaseModel):
     dest_consuming_operations: ClassVar[frozenset] = frozenset()
     _fpu_format_checks: ClassVar[list] = []
     _pack_format_checks: ClassVar[list] = []
+    _pipeline_checks: ClassVar[list] = []
 
     dest_sync: DestSync = DestSync.Half
     pack: List[PackSchema] = Field(..., min_length=1)
@@ -1126,37 +1214,8 @@ def validate_pipeline(pipeline, config, schemas):
         if len({operation.dest_sync for operation in pipeline}) != 1:
             raise ValueError("Quasar unpack_to_dest requires a uniform dest_sync")
 
-    if (
-        config.architecture != ChipArchitecture.QUASAR
-        and len({operation.dest_sync for operation in pipeline}) != 1
-    ):
-        # The math and pack dest sync are initialized once, in the first operation
-        raise ValueError("dest_sync must be the same for every operation")
-
-    if not config.sfpu_on_trisc3:
-        # Both threads drive the one SFPU (LRegs, lane flags, programmable constants), so a
-        # pack-thread SFPU op must not overlap a math-thread one. Under SyncHalf the math thread
-        # works on the next block while the pack thread runs; and it starts later operations
-        # unless one of them waits for the packer (needs_pack_sync).
-
-        def has_sfpu(nodes):
-            return any(isinstance(n, SfpuNode) for n in nodes)
-
-        for k, op in enumerate(pipeline):
-            if not has_sfpu(op.pack_nodes):
-                continue
-            if op.dest_sync == DestSync.Half and has_sfpu(op.math_nodes):
-                raise ValueError(
-                    f"Operation {op.stage_id}: pack-thread SFPU with math-thread SFPU needs SyncFull"
-                )
-            for later in pipeline[k + 1 :]:
-                if later.needs_pack_sync:
-                    break
-                if has_sfpu(later.math_nodes):
-                    raise ValueError(
-                        f"Operation {later.stage_id}: math-thread SFPU can overlap operation "
-                        f"{op.stage_id}'s pack-thread SFPU (no input from an earlier pack in between)"
-                    )
+    if schemas:
+        validate_checks(type(schemas[0])._pipeline_checks, pipeline, config)
 
     plans = []
     for operation, schema in zip(pipeline, schemas):
