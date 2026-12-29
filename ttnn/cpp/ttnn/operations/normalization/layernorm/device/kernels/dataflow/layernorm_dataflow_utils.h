@@ -16,7 +16,6 @@
 #include "api/tensor/noc_traits.h"
 #include "api/dataflow/endpoints.h"
 #include "api/core_local_mem.h"
-#include "ttnn/operations/kernel_helper_functions/local_l1_copy.hpp"
 
 #include "ttnn/operations/normalization/kernel_util/generic/blocked_range.h"
 
@@ -215,12 +214,6 @@ inline void read_row_major_affine_block_to_dfb(
     }
     noc.async_read_barrier();
     const uint32_t base = dfb.get_write_ptr();
-#ifdef ARCH_QUASAR
-    for (uint32_t i = 0; i < num_tiles; i++) {
-        const uint32_t tile_base = base + (i * tile_bytes);
-        local_l1_copy(tile_base + face_bytes, tile_base + half_row_bytes, half_row_bytes);
-    }
-#else
     const UnicastEndpoint local_ep;
     for (uint32_t i = 0; i < num_tiles; i++) {
         noc.async_read(
@@ -233,7 +226,6 @@ inline void read_row_major_affine_block_to_dfb(
             {.offset_bytes = (i * tile_bytes) + face_bytes});
     }
     noc.async_read_barrier();
-#endif
     dfb.push_back(static_cast<uint16_t>(block.full_block_size()));
 }
 
