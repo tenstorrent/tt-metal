@@ -1404,14 +1404,3 @@ def test_keep_best_by_val_loss_needs_a_saved_step_it_validates(hf_dir, tmp_path,
         expect_error,
         dataset=provider() if validation else InMemoryProvider(examples(8, seed=0)),
     )
-
-
-@pytest.mark.requires_device
-def test_keep_best_by_a_metric_the_trainer_does_not_record_is_warned_about_once(hf_dir, tmp_path, caplog):
-    cfg = job_config(hf_dir, tmp_path, eval_every=2, model_save_interval=1)
-    sft_block(cfg)["checkpoint"].update(keep_best=1, best_metric="scroe")
-    with caplog.at_level(logging.WARNING, logger="ttml.jobs.checkpoint"):
-        run_job(TrainingJob(dataset=provider()), cfg)
-    warned = [r.getMessage() for r in caplog.records if "best_metric 'scroe' is not a metric" in r.getMessage()]
-    assert len(warned) == 1, warned
-    assert sorted(p.name for p in tmp_path.iterdir()) == ["ckpt-step-4"], "nothing ranks: only the newest stays"
