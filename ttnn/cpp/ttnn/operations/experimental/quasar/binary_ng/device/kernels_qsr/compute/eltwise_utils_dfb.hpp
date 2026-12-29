@@ -88,7 +88,7 @@ ALWI void preprocess_impl_dfb(
 }
 
 #if A_ROW || B_ROW || A_HELD || B_HELD
-// The init of one expansion step. A filled operand (bt NONE), which the reader expanded in fp32, copies, and no
+// The init of one expansion step. A reader-filled operand (bt NONE) copies, and no
 // program instantiates unary_bcast for it.
 template <BroadcastType bt>
 ALWI void expand_dfb_init(uint32_t dfb_src_id) {
@@ -114,7 +114,13 @@ ALWI void expand_dfb(
 #ifdef ARCH_QUASAR
     pack_init(dfb_dst_id);
 #endif
-    reconfig_data_format(dfb_src_id, dfb_src_id);
+    // Float32 expands through unpack-to-Dest: its gasket format is not valid for SrcB. Lower-width operands
+    // still need both source formats configured for their SrcB broadcast path.
+    if (dfb_src.get_dataformat() == DataFormat::Float32) {
+        reconfig_data_format_srca(dfb_src_id);
+    } else {
+        reconfig_data_format(dfb_src_id, dfb_src_id);
+    }
     expand_dfb_init<bt>(dfb_src_id);
 
     tile_regs_acquire();
@@ -157,6 +163,36 @@ ALWI void expand_dfb(DFBSrc& dfb_src, DFBDst& dfb_dst, uint32_t dfb_out_id, uint
 }
 #endif
 
+#if A_HELD || B_HELD || A_VALUE || B_VALUE
+// Unchanged held pages and VALUE inputs on idle threads carry credits only: no UNPACR follows.
+// TEN-4746 forbids WAIT_TILES followed by POP_TILES
+// without a TDMA on that DFB, so poll the counters from the RISC instead. As in the isolated-SFPU DFB wait,
+// finish this thread's earlier POP_TILES before reading a counter. The normal pop still advances the ring.
+ALWI void wait_input_credits([[maybe_unused]] uint32_t dfb_id, [[maybe_unused]] uint32_t n) {
+    UNPACK(({
+        using namespace ckernel;
+        const auto& intf = get_local_dfb_interface(dfb_id);
+        if ((intf.tensix_trisc_mask & DFB_TRISC_MY_CONSUMER_ROLE) != 0) {
+            ASSERT(dfb_trisc_capacity_ok(intf, n));
+            LLK_ASSERT(dfb_op_is_whole_share(intf, n), "input credits must cover a whole BLOCKED share");
+            tensix_sync();
+            const auto poll = [](uint32_t tc_id, uint32_t count) {
+                while ((trisc::tile_counters[tc_id].f.posted & DFB_TILE_COUNTER_COUNT_MASK) < count) {
+                }
+            };
+            if (intf.split_tc != 0) {
+                for (uint8_t i = 0; i < intf.num_tcs_to_rr; ++i) {
+                    poll(dfb::get_counter_id(intf.tc_slots[i].packed_tile_counter), n / intf.num_tcs_to_rr);
+                }
+            } else {
+                poll(dfb::get_counter_id(intf.tc_slots[intf.tc_idx].packed_tile_counter), n);
+            }
+        }
+    }));
+}
+
+#endif
+
 #if A_HELD || B_HELD
 // One compute batch of a held operand (COL, SCALAR). Its input ring holds n entries: the first carries the new page
 // where `changed`, and the others are credits only. On a change the page expands into the held ring, with the operand's
@@ -171,7 +207,11 @@ ALWI void hold_dfb(
     bool changed,
     bool& holding,
     ActivationFn&& process_activations) {
-    dfb_in.wait_front(n);
+    if (changed) {
+        dfb_in.wait_front(n);
+    } else {
+        wait_input_credits(dfb_in.get_id(), n);
+    }
     if (changed) {
         expand_dfb<bt, kActivations>(dfb_in, dfb_held, dfb_out_id, 1, process_activations);
         if (holding) {
