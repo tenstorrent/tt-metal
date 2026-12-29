@@ -296,6 +296,31 @@ class _RunLosses(TrainerCallback):
             self.eval_loss, self.eval_step = float(eval_loss), int(step)
 
 
+def _unlink_if_file(path: Path) -> None:
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+
+
+def _cleanup_stale_format_files(directory: Path, fmt: str, *, hf_source_dir: Any = None) -> None:
+    """Remove artifacts left by a different checkpoint format so overwriting a step dir never leaves mixed weights."""
+    from ttml.formats.hf import HF_CONFIG_FILES, WEIGHTS_INDEX_NAME, WEIGHTS_NAME
+    from ttml.formats.peft import ADAPTER_CONFIG_NAME, ADAPTER_WEIGHTS_NAME
+
+    if fmt != "peft":
+        for name in (ADAPTER_CONFIG_NAME, ADAPTER_WEIGHTS_NAME, "adapter_model.bin"):
+            _unlink_if_file(directory / name)
+    else:
+        _unlink_if_file(directory / "adapter_model.bin")
+    if fmt != "hf":
+        for name in (WEIGHTS_NAME, WEIGHTS_INDEX_NAME, *HF_CONFIG_FILES):
+            _unlink_if_file(directory / name)
+        for shard in directory.glob("model-*-of-*.safetensors"):
+            _unlink_if_file(shard)
+    elif hf_source_dir is None:
+        for name in HF_CONFIG_FILES:
+            _unlink_if_file(directory / name)
+
+
 class Checkpoints:
     """Strategy-agnostic checkpoint manager: the trainer's ``checkpoint_saver`` (``save``) and ``checkpoint_loader``
     (``load``), and the state to resume from (``find_resume``). Made with no device open: it refuses a format the
@@ -457,7 +482,7 @@ class Checkpoints:
     def save(self, trainer: Any, path: Optional[str] = None) -> str:
         """The trainer's ``checkpoint_saver``: write ``<output_dir>/ckpt-step-<N>`` for its current step; returns it."""
         from ttml.formats import hf
-        from ttml.formats.peft import ADAPTER_CONFIG_NAME, ADAPTER_WEIGHTS_NAME, export_peft
+        from ttml.formats.peft import export_peft
 
         settings, built = self.settings, self.built
         if settings.format in ("peft", "hf") and built is None:
@@ -472,8 +497,7 @@ class Checkpoints:
         state_marker = directory / TRAINER_STATE
         if state_marker.is_dir() and not state_marker.is_symlink():
             raise ValueError(f"checkpoint state marker target {str(state_marker)!r} exists and is a directory")
-        if state_marker.is_symlink() or state_marker.is_file():
-            state_marker.unlink()
+        _unlink_if_file(state_marker)
         if settings.saves_state:
             self._state_io().save(trainer, directory / STATE_DIR)
         if settings.format == "peft":
@@ -488,10 +512,9 @@ class Checkpoints:
             )
         elif settings.format == "hf":
             hf.export(built.base, directory, hf_source_dir=built.hf_source_dir, spec=built.hf_spec)
-            for name in (ADAPTER_CONFIG_NAME, ADAPTER_WEIGHTS_NAME, "adapter_model.bin"):
-                stale_peft = directory / name
-                if stale_peft.is_symlink() or stale_peft.is_file():
-                    stale_peft.unlink()
+        _cleanup_stale_format_files(
+            directory, settings.format, hf_source_dir=built.hf_source_dir if built is not None else None
+        )
         if not settings.saves_state:
             stale_state = directory / STATE_DIR
             if stale_state.is_symlink() or stale_state.is_file():

@@ -196,6 +196,11 @@ def read_sft(yaml_config: Mapping[str, Any], *, check_dataset: bool = True) -> S
     transformer = read_transformer(yaml_config)
 
     checkpoint: Optional[CheckpointSettings] = None
+    if block.checkpoint is None and tc.model_save_interval > 0:
+        raise ValueError(
+            f"training_config.model_save_interval is {tc.model_save_interval}, but {BLOCK}.checkpoint is not set; "
+            f"set {BLOCK}.checkpoint (with format 'peft', 'hf', or 'tt') or set model_save_interval: 0"
+        )
     if block.checkpoint is not None:
         validate_checkpoint_format(
             block.checkpoint.format,
@@ -471,6 +476,8 @@ class SFTStrategy:
             if config.checkpoint is not None
             else None
         )
+        # Validate any existing local resume state before loading/tokenizing the dataset.
+        resume_path = checkpoints.find_resume() if checkpoints is not None else None
         data_provider = (
             dataset
             if dataset is not None
@@ -490,7 +497,8 @@ class SFTStrategy:
                 config.run.eval_interval,
             )
         total_steps = run_length(config.run, examples.batches_per_epoch)
-        resume_path = checkpoints.find_resume(total_steps) if checkpoints is not None else None
+        if checkpoints is not None and resume_path is not None:
+            resume_path = checkpoints.find_resume(total_steps)
         return PreparedRun(
             strategy=self,
             config=config,

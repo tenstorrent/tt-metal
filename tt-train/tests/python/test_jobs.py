@@ -891,6 +891,17 @@ def test_register_strategy_guards(registries, expect_error):
                 build_trainer=lambda *a: None,
             )
         )
+    with expect_error(TypeError, "callable resume_identity"):
+        register_strategy(
+            SimpleNamespace(
+                name="s",
+                config_key="k",
+                read_config=lambda c: c,
+                resume_identity=None,
+                prepare=lambda c, dataset=None: None,
+                build_trainer=lambda *a: None,
+            )
+        )
     with expect_error(ValueError, "already registered by strategy 'sft'"):
         register_strategy(
             SimpleNamespace(
