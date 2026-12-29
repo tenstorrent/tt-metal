@@ -224,19 +224,12 @@ AllocatorConfig L1BankingAllocator::generate_config(
     // Under Quasar ATT a DRAM bank cannot be larger than the map's DRAM window, so take the
     // smaller of the descriptor's size and the window (qa_att_windows.hpp).
     uint64_t dram_bank_size = soc_desc.dram_view_size;
+    uint64_t window_limit = uint64_t{1} << 36;
     if (hal.get_arch() == tt::ARCH::QUASAR) {
         if (const auto att_map = env.get_rtoptions().get_noc_att_map(); att_map.has_value()) {
             const quasar_att::MapInfo* map_info = quasar_att::find_map(*att_map);
             TT_ASSERT(map_info != nullptr, "Unknown TT_METAL_NOC_ATT map '{}'", *att_map);
-            const uint64_t window_limit = quasar_att::dram_window_local_address_limit(*map_info);
-            if (env.get_rtoptions().get_simulator_dram_uncapped() && window_limit < dram_bank_size) {
-                log_warning(
-                    tt::LogMetal,
-                    "TT_METAL_NOC_ATT map '{}': its DRAM window caps each DRAM bank at {} MiB although "
-                    "TT_METAL_SIMULATOR_DRAM_UNCAPPED is set",
-                    *att_map,
-                    window_limit >> 20);
-            }
+            window_limit = quasar_att::dram_window_local_address_limit(*map_info);
             dram_bank_size = std::min<uint64_t>(dram_bank_size, window_limit);
         }
     }
@@ -269,6 +262,18 @@ AllocatorConfig L1BankingAllocator::generate_config(
     // Initialize dram_offsets from soc_descriptor
     for (auto channel = 0; channel < soc_desc.get_num_dram_views(); channel++) {
         config.dram_bank_offsets.push_back(soc_desc.get_address_offset(channel));
+    }
+    if (hal.get_arch() == tt::ARCH::QUASAR) {
+        for (size_t channel = 0; channel < config.num_dram_channels; ++channel) {
+            const size_t offset = config.dram_bank_offsets[channel];
+            TT_FATAL(
+                offset <= window_limit && dram_bank_size <= window_limit - offset,
+                "DRAM channel {} offset {:#x} and bank size {:#x} exceed limit {:#x}",
+                channel,
+                offset,
+                dram_bank_size,
+                window_limit);
+        }
     }
     // Initialize core_type_from_noc_coord_table table
     for (const CoreCoord& core : soc_desc.get_all_cores(CoordSystem::NOC0)) {

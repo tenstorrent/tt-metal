@@ -53,10 +53,12 @@ void validate_core_read_write_bounds(
         const uint32_t dram_channel = device->dram_channel_from_virtual_core(virtual_core);
         const DeviceAddr dram_base_address = soc_desc.get_address_offset(dram_channel);
 
-        const DeviceAddr dram_channel_size = device->dram_size_per_channel();
+        const DeviceAddr dram_channel_size = device->allocator_impl()->get_config().dram_bank_size;
 
         TT_FATAL(address >= dram_base_address, "Region in DRAM is out of bounds");
-        TT_FATAL(address + size_bytes <= dram_base_address + dram_channel_size, "Region in DRAM is out of bounds");
+        const DeviceAddr offset = address - dram_base_address;
+        TT_FATAL(
+            offset <= dram_channel_size && size_bytes <= dram_channel_size - offset, "Region in DRAM is out of bounds");
     }
 }
 

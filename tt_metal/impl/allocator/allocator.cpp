@@ -13,6 +13,7 @@
 #include "impl/buffers/buffer_impl.hpp"
 #include <enchantum/enchantum.hpp>
 #include <algorithm>
+#include <limits>
 #include <mutex>
 
 #include <tt_stl/assert.hpp>
@@ -65,10 +66,25 @@ void AllocatorImpl::init_one_bank_per_channel() {
         per_bank_trace_size = round_up(
             div_up(config_->trace_region_size, static_cast<size_t>(config_->num_dram_channels)), kMaxTraceBufPageSize);
     }
+    if (config_->dram_bank_size > 0) {
+        TT_FATAL(
+            config_->dram_unreserved_base <= config_->dram_bank_size &&
+                per_bank_trace_size <= config_->dram_bank_size - config_->dram_unreserved_base,
+            "DRAM unreserved base {} and trace reservation {} exceed bank size {}",
+            config_->dram_unreserved_base,
+            per_bank_trace_size,
+            config_->dram_bank_size);
+    }
     DeviceAddr dram_bank_size = config_->dram_bank_size - config_->dram_unreserved_base - per_bank_trace_size;
     std::vector<int64_t> bank_offsets(config_->num_dram_channels);
     for (uint32_t channel_id = 0; channel_id < config_->num_dram_channels; channel_id++) {
-        bank_offsets.at(channel_id) = static_cast<int32_t>(config_->dram_bank_offsets.at(channel_id));
+        const size_t dram_bank_offset = config_->dram_bank_offsets.at(channel_id);
+        TT_FATAL(
+            dram_bank_offset <= static_cast<size_t>(std::numeric_limits<int32_t>::max()),
+            "DRAM bank offset {} on channel {} exceeds INT32_MAX",
+            dram_bank_offset,
+            channel_id);
+        bank_offsets.at(channel_id) = static_cast<int32_t>(dram_bank_offset);
     }
     dram_manager_ = std::make_unique<BankManager>(
         BufferType::DRAM,

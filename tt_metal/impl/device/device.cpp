@@ -284,6 +284,14 @@ std::unique_ptr<AllocatorImpl> Device::initialize_allocator(
         trace_region_size,
         worker_l1_unreserved_start,
         {l1_bank_remap.begin(), l1_bank_remap.end()});
+    if (config.dram_bank_size < soc_desc.dram_view_size) {
+        log_warning(
+            tt::LogMetal,
+            "TT_METAL_NOC_ATT map '{}': its DRAM window caps each DRAM bank at {} MiB (descriptor: {} MiB)",
+            *context_->rtoptions().get_noc_att_map(),
+            config.dram_bank_size >> 20,
+            soc_desc.dram_view_size >> 20);
+    }
     config.allocator_mode =
         context_->rtoptions().get_allocator_mode_hybrid() ? AllocatorMode::HYBRID : AllocatorMode::LOCKSTEP;
 
