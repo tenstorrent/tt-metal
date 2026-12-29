@@ -77,7 +77,8 @@ inline void store_scaler_rows()
 /**
  * @brief Copy DST row ROW, which holds 1.0 from @ref store_scaler_rows, into SrcB row 0.
  *
- * @note The SFPU stores must have finished, and SrcB must belong to the FPU (@ref start_moves waits for both).
+ * @note The SFPU stores must have finished, and SrcB must belong to the FPU: @ref start_moves waits for SrcB, and for
+ *       the stores only when they come before it.
  */
 template <std::uint32_t ROW>
 inline void load_scaler()
@@ -111,12 +112,14 @@ inline void load_logical_row()
  *
  * SrcA rows 8..15 hold negative infinity from the unpacker clear, so the 16-row
  * GMPOOL is a max of eight. GMPOOL also maxes with its DST row, so that row is
- * first seeded with negative infinity from SrcA row 8. ZEROACC is avoided: on
- * Blackhole its one-row mode clears from the target's 4-row group to the end
- * of its 8-row block (measured), which would also clear input rows that later
- * output rows still read. GMPOOL zeroes the three rows below its target. In
- * the in-place path, load_logical_row already read those rows. In the
- * out-of-place path, they are scratch rows of tile dst_index + 1.
+ * first seeded with negative infinity from SrcA row 8. ZEROACC is avoided, as
+ * in the Blackhole file, where its one-row mode clears from the target's 4-row
+ * group to the end of its 8-row block (measured), which would also clear input
+ * rows that later output rows still read. On Wormhole it clears one row, but it
+ * can land after a following SFPSTORE (ISA ZEROACC.md). GMPOOL zeroes the three
+ * rows below its target. In the in-place path, load_logical_row already read
+ * those rows. In the out-of-place path, they are scratch rows of tile
+ * dst_index + 1.
  *
  * @tparam HALF: 0 pools SrcB rows 16..23, 1 pools rows 24..31. Each SrcB lane holds two blocks: one face-row
  *         copy in the in-place path, one face row in the out-of-place path. HALF selects the first or second block.
@@ -216,7 +219,8 @@ inline std::uint32_t start_moves()
         math::src_zero_flag_srca_fmt == to_underlying(DataFormat::Float16_b) && math::src_zero_flag_srcb_fmt == to_underlying(DataFormat::Float16_b),
         "FPU block max8 requires Float16_b SrcA and SrcB");
     // MOVD2B does not wait for SrcB, and MOVB2A does not wait for SrcA. Drain math and the SFPU first so that a
-    // pending SETRWC(CLR_AB) bank flip and the SFPU scaler stores land before the moves.
+    // pending SETRWC(CLR_AB) bank flip and earlier SFPU stores (the mask, or the out-of-place scaler) land before
+    // the moves.
     TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU | p_stall::MATH | p_stall::SRCA_VLD | p_stall::SRCB_VLD);
     // Keep exponent-zero BF16 bit patterns intact through the moves, as transpose_dest does. Save the
     // caller's flag first: a following matmul asserts the operand default, while a copy_init caller keeps it set.
