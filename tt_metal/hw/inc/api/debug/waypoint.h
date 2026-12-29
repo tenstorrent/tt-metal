@@ -18,6 +18,7 @@
 #include "hostdev/dev_msgs.h"
 #include "internal/hw_thread.h"
 #include <cstddef>
+#include <type_traits>
 #include <utility>
 
 template <size_t N, size_t... Is>
@@ -38,10 +39,19 @@ inline void write_debug_waypoint(volatile tt_l1_ptr uint32_t* debug_waypoint) {
 
 #define WATCHER_WAYPOINT_MAILBOX (volatile tt_l1_ptr uint32_t*)&((*GET_MAILBOX_ADDRESS_DEV(watcher.debug_waypoint)))
 
+#if defined(ARCH_QUASAR) && defined(COMPILE_FOR_DM) && defined(FW_BUILD) && !defined(COMPILE_FOR_DISPATCH_ENGINE)
+__attribute__((noinline)) inline void write_debug_waypoint(uint32_t x) {
+    (WATCHER_WAYPOINT_MAILBOX)[internal_::get_hw_thread_idx()] = x;
+}
+
+#define WAYPOINT(x) write_debug_waypoint(std::integral_constant<uint32_t, helper(x)>::value)
+#else
 #define WAYPOINT(x) write_debug_waypoint<helper(x)>(WATCHER_WAYPOINT_MAILBOX)
+#endif
 
 #else  // !WATCHER_ENABLED
 
-#define WAYPOINT(x)
+// Avoid empty statements
+#define WAYPOINT(x) static_cast<void>(0)
 
 #endif  // WATCHER_ENABLED

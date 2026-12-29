@@ -217,9 +217,17 @@ tt::tt_metal::TensorLayout from_flatbuffer(const flatbuffer::TensorLayout* layou
             case flatbuffer::PageConfig::tile: {
                 const auto* tile_page_config = layout->page_config_as_tile();
                 const auto* flat_tile = tile_page_config->tile();
-                tt::tt_metal::Tile tile(
-                    std::array{flat_tile->tile_shape_h(), flat_tile->tile_shape_w()}, flat_tile->transpose_tile());
-                return tt::tt_metal::PageConfig(tt::tt_metal::Layout::TILE, tile);
+                const std::array tile_shape{flat_tile->tile_shape_h(), flat_tile->tile_shape_w()};
+                if (flat_tile->face_shape_h() == 0 && flat_tile->face_shape_w() == 0) {
+                    return tt::tt_metal::PageConfig(
+                        tt::tt_metal::Layout::TILE, tt::tt_metal::Tile(tile_shape, flat_tile->transpose_tile()));
+                }
+                return tt::tt_metal::PageConfig(
+                    tt::tt_metal::Layout::TILE,
+                    tt::tt_metal::Tile(
+                        tile_shape,
+                        std::array{flat_tile->face_shape_h(), flat_tile->face_shape_w()},
+                        flat_tile->transpose_tile()));
             }
             default: TT_THROW("Unsupported PageConfig type from flatbuffer.");
         }
@@ -240,8 +248,13 @@ flatbuffers::Offset<flatbuffer::TensorLayout> to_flatbuffer(
     auto page_config = layout.get_page_config();
     if (page_config.get_layout() == tt::tt_metal::Layout::TILE) {
         auto tile = page_config.get_tile();
-        auto flat_tile =
-            flatbuffer::CreateTile(builder, tile.get_height(), tile.get_width(), tile.get_transpose_of_faces());
+        auto flat_tile = flatbuffer::CreateTile(
+            builder,
+            tile.get_height(),
+            tile.get_width(),
+            tile.get_transpose_of_faces(),
+            tile.get_face_shape()[0],
+            tile.get_face_shape()[1]);
         return flatbuffer::CreateTensorLayout(
             builder,
             to_flatbuffer(layout.get_data_type()),
@@ -286,16 +299,21 @@ flatbuffers::Offset<flatbuffer::MemoryConfig> to_flatbuffer(
 }
 
 tt::tt_metal::MemoryConfig from_flatbuffer(const flatbuffer::MemoryConfig* config) {
+    const auto memory_layout = from_flatbuffer(config->memory_layout());
     std::optional<tt::tt_metal::ShardSpec> shard_spec;
     std::optional<tt::tt_metal::NdShardSpec> nd_shard_spec;
-    if (config->shard_spec()) {
-        shard_spec = from_flatbuffer(config->shard_spec());
-    }
-    if (config->nd_shard_spec()) {
-        nd_shard_spec = from_flatbuffer(config->nd_shard_spec());
+    // A file written before MemoryConfig rejected it can hold an INTERLEAVED config with a shard spec, and the ND spec
+    // derived from it. Allocation ignores both, and an op rebuilding the config from them would throw, so drop them.
+    if (memory_layout != tt::tt_metal::TensorMemoryLayout::INTERLEAVED) {
+        if (config->shard_spec()) {
+            shard_spec = from_flatbuffer(config->shard_spec());
+        }
+        if (config->nd_shard_spec()) {
+            nd_shard_spec = from_flatbuffer(config->nd_shard_spec());
+        }
     }
     return tt::tt_metal::create_memory_config_with_prepopulated_shard_specs({
-        .memory_layout = from_flatbuffer(config->memory_layout()),
+        .memory_layout = memory_layout,
         .buffer_type = from_flatbuffer(config->buffer_type()),
         .shard_spec = shard_spec,
         .nd_shard_spec = nd_shard_spec,

@@ -19,7 +19,7 @@ using namespace ckernel::trisc;
 using namespace ckernel::math;
 
 // DEST scratch slot for the second input face-row (F2&F3) partial.
-static constexpr std::uint32_t REDUCE_BLOCK_SLOT1_DST = TILE_R_DIM;
+constexpr std::uint32_t REDUCE_BLOCK_SLOT1_DST = TILE_R_DIM;
 
 /**
  * @brief Program the address modifier used by the block reduce_max_row pool + transpose.
@@ -126,7 +126,7 @@ template <bool is_fp32_dest_acc_en = false>
 inline void _llk_math_reduce_block_max_row_init_runtime_(const std::uint32_t block_ct_dim, const TensorShape& tensor_shape)
 {
     reduce_block_max_row_configure_addrmod();
-    _set_tile_shape_idx_gpr_(find_max(FACE_R_DIM, tensor_shape.face_r_dim * tensor_shape.total_num_faces()));
+    _set_tile_shape_idx_gpr_(padded_tile_rows(tensor_shape));
     _reset_counters_<p_setrwc::SET_ABD_F>();
     _llk_math_reduce_block_max_row_mop_config_runtime_<is_fp32_dest_acc_en>(block_ct_dim, tensor_shape);
 }

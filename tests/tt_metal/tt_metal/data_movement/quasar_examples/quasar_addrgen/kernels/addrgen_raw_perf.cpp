@@ -244,6 +244,9 @@ void kernel_main() {
         cmdbuf_wr(
             TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_DEST_ADDR_REG_OFFSET, noc_v3_local_operand(pad_base + i * page_size));
         ADDRGEN_PUSH_SRC_POP_X(1, 0);  // command buffer 1 as an immediate (the macro encodes it in the opcode)
+        // AIHWE-6506: the push is inline asm, which the compiler does not see: separate it from the next instruction
+        // to address generator 1.
+        overlay::rocc_nop();
         __builtin_riscv_ttrocc_cmdbuf_issue_trans(kRdCmdBuf);
         noc_reads_num_issued[noc_index] += 1;
     }

@@ -166,6 +166,9 @@ add_custom_target(all_generated_files)
 include(CPM)
 add_subdirectory(third_party SYSTEM)
 add_subdirectory(tt_metal/third_party SYSTEM)
+if(TARGET umd_all_generated_files)
+    add_dependencies(all_generated_files umd_all_generated_files)
+endif()
 
 option(TT_METAL_SKIP_LINKING "Replace the linker with a no-op touch for clang-tidy builds" OFF)
 if(TT_METAL_SKIP_LINKING)
@@ -196,6 +199,18 @@ endif()
 
 set(TT_X86_MARCH "x86-64-v3" CACHE STRING "x86_64 architecture passed to -march")
 
+# TT_METAL_DEPRECATION_WARNINGS=ON reports deprecated calls as warnings that never become errors,
+# so the full project still builds with CMAKE_COMPILE_WARNING_AS_ERROR on.
+if(TT_METAL_DEPRECATION_WARNINGS)
+    # The same pair tt-train uses for its own target.
+    set(_deprecated_declarations_flags
+        -Wdeprecated-declarations
+        -Wno-error=deprecated-declarations
+    )
+else()
+    set(_deprecated_declarations_flags -Wno-deprecated-declarations)
+endif()
+
 add_compile_options(
     "$<$<STREQUAL:${CMAKE_SYSTEM_PROCESSOR},x86_64>:-march=${TT_X86_MARCH}>"
     -fPIC
@@ -204,7 +219,8 @@ add_compile_options(
     -Wall
     "$<$<CXX_COMPILER_ID:Clang>:-Wconditional-uninitialized>"
     # The following list is not indicative of what we _desire_ only the status quo to build.
-    -Wno-deprecated-declarations
+    # Deprecated-declaration diagnostics are suppressed unless TT_METAL_DEPRECATION_WARNINGS is ON.
+    ${_deprecated_declarations_flags}
     "$<$<CXX_COMPILER_ID:Clang>:SHELL:-Xclang -fno-pch-timestamp>" # ccache-friendly PCH flag
     "$<$<CXX_COMPILER_ID:GNU>:-fpch-preprocess>" # ccache-friendly PCH flag
     "$<$<CXX_COMPILER_ID:GNU>:-Wno-array-bounds>"
@@ -322,6 +338,41 @@ add_subdirectory(tt_metal)
 add_subdirectory(ttnn)
 if(TT_METAL_BUILD_TESTS OR TTNN_BUILD_TESTS)
     add_subdirectory(${PROJECT_SOURCE_DIR}/tests)
+endif()
+
+# Generate unified host + device compile_commands.json and symlink to repo root for clangd
+if(CMAKE_EXPORT_COMPILE_COMMANDS)
+    get_property(_clangd_sfpi_dir GLOBAL PROPERTY TT_SFPI_DIR)
+    get_property(_clangd_sfpi_gcc_version GLOBAL PROPERTY TT_SFPI_GCC_VERSION)
+    if(NOT _clangd_sfpi_dir OR NOT _clangd_sfpi_gcc_version)
+        message(FATAL_ERROR "TT_SFPI_DIR/TT_SFPI_GCC_VERSION not exported by tt_metal/hw")
+    endif()
+    set(_clangd_arch "${ARCH_NAME}")
+    if(NOT _clangd_arch)
+        set(_clangd_arch "wormhole_b0")
+    endif()
+    set(_clangd_cdb "${CMAKE_BINARY_DIR}/compile_commands_clangd.json")
+    file(RELATIVE_PATH _clangd_cdb_rel "${PROJECT_SOURCE_DIR}" "${_clangd_cdb}")
+    if(_clangd_cdb_rel MATCHES "^\\.\\.")
+        set(_clangd_cdb_target "${_clangd_cdb}")
+    else()
+        set(_clangd_cdb_target "${_clangd_cdb_rel}")
+    endif()
+    add_custom_target(
+        clangd_setup
+        COMMAND
+            python3 "${PROJECT_SOURCE_DIR}/scripts/generate_clangd_compile_commands.py" --repo-root
+            "${PROJECT_SOURCE_DIR}" --host-cdb "${CMAKE_BINARY_DIR}/compile_commands.json" --output "${_clangd_cdb}"
+            --compiler "${CMAKE_CXX_COMPILER}" --sfpi-dir "${_clangd_sfpi_dir}" --sfpi-gcc-version
+            "${_clangd_sfpi_gcc_version}" --arch "${_clangd_arch}"
+        COMMAND
+            ${CMAKE_COMMAND} -E rm -f "${PROJECT_SOURCE_DIR}/compile_commands.json"
+        COMMAND
+            ${CMAKE_COMMAND} -E create_symlink "${_clangd_cdb_target}" "${PROJECT_SOURCE_DIR}/compile_commands.json"
+        DEPENDS
+            all_generated_files
+        COMMENT "Generating clangd compile_commands.json -> ${_clangd_cdb_target}"
+    )
 endif()
 
 ############################################################################################################################

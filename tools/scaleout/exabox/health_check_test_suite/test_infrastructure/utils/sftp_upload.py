@@ -22,6 +22,8 @@ import base64
 import io
 import logging
 import os
+import socket
+import threading
 from pathlib import Path
 from typing import Optional
 
@@ -115,14 +117,56 @@ def _load_sftp_pkey(log_dir: str, launch_mode: str = "slurm"):
     return _sftp_pkey_slurm(log_dir)
 
 
+def upload_files_sftp(paths, sftp_user: str, sftp_host: str, key_path: str, known_hosts: str) -> None:
+    """Upload paths under their own names, raising on any failure so the caller can retry.
+
+    Trusts the server's host key the first time and saves it to known_hosts; a changed
+    key fails. Used by ship_manual_runs.py, which must know whether a run was sent.
+    """
+    client = paramiko.SSHClient()
+    if os.path.exists(known_hosts):
+        client.load_host_keys(known_hosts)
+    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    try:
+        client.connect(
+            sftp_host, username=sftp_user, key_filename=key_path, look_for_keys=False, allow_agent=False, timeout=30
+        )
+        client.save_host_keys(known_hosts)
+        with client.open_sftp() as sftp:
+            for path in paths:
+                sftp.put(str(path), Path(path).name)
+    finally:
+        client.close()
+
+
 def upload_csv_sftp(
     csv_dir: str,
     sftp_user: str,
     sftp_host: str,
     log_dir: str = "",
     launch_mode: str = "slurm",
+    timeout_s: float = 30,
+    deadline_s: float | None = None,
 ) -> None:
-    """Upload all CSV files in csv_dir to the SFTP server."""
+    """Upload all CSV files in csv_dir to the SFTP server.
+
+    ``timeout_s`` bounds each step (connect, banner, handshake, auth, every
+    SFTP request), so a slow server cannot hold the run open. ``deadline_s``
+    bounds the whole upload: past it the upload is abandoned in a daemon thread,
+    which dies with the process.
+    """
+    if deadline_s is not None:
+        worker = threading.Thread(
+            target=upload_csv_sftp,
+            args=(csv_dir, sftp_user, sftp_host, log_dir, launch_mode, min(timeout_s, deadline_s)),
+            daemon=True,
+        )
+        worker.start()
+        worker.join(deadline_s)
+        if worker.is_alive():
+            log.warning("SFTP upload did not finish within %.0f s; giving up", deadline_s)
+        return
+
     pkey = _load_sftp_pkey(log_dir, launch_mode)
     if pkey is None:
         log.warning(
@@ -139,9 +183,13 @@ def upload_csv_sftp(
     log.info("Uploading %d CSV file(s) to %s@%s ...", len(csv_files), sftp_user, sftp_host)
     transport = None
     try:
-        transport = paramiko.Transport((sftp_host, 22))
+        transport = paramiko.Transport(socket.create_connection((sftp_host, 22), timeout=timeout_s))
+        transport.banner_timeout = timeout_s
+        transport.handshake_timeout = timeout_s
+        transport.auth_timeout = timeout_s
         transport.connect(username=sftp_user, pkey=pkey)
         sftp = paramiko.SFTPClient.from_transport(transport)
+        sftp.get_channel().settimeout(timeout_s)
 
         for csv_file in csv_files:
             remote_path = csv_file.name

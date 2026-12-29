@@ -136,6 +136,7 @@ ttnn::operations::moreh::moreh_sum_backward::MorehSumBackwardOperation::tensor_r
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<DeviceComputeKernelConfig>& compute_kernel_config) {
     using OperationType = ttnn::operations::moreh::moreh_sum_backward::MorehSumBackwardOperation;
+    operations::check_tensor_on_device(output_grad, "moreh_sum_backward", "output_grad");
     auto operation_attributes = OperationType::operation_attributes_t{
         ttsl::SmallVector<int64_t>(dims.begin(), dims.end()),
         keepdim,

@@ -8,11 +8,12 @@
 #include <string>
 #include <utility>
 
-#include <tt-metalium/buffer_types.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt_stl/assert.hpp>
 #include <tt-logger/tt-logger.hpp>
 
-#include "tt-metalium/math.hpp"
+#include "tt-metalium/utils/math.hpp"
 #include "ttnn/operations/sliding_window/op_slicing/op_slicing.hpp"
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/tensor/types.hpp"
@@ -99,18 +100,24 @@ Result conv2d_L1(
 
     // Use weights_dtype from config if set, otherwise use weight tensor's dtype
     DataType weight_dtype = conv_config.weights_dtype.value_or(weight_tensor_.dtype());
+    ttnn::verify_numerical_configuration(device->arch(), compute_config_);
     DeviceComputeKernelConfig compute_config =
         compute_config_.value_or(get_conv_default_compute_kernel_config(device, input_tensor_.dtype(), weight_dtype));
 
     const auto compute_grid_size = device->compute_with_storage_grid_size();
 
-    bool auto_shard = false;
-    if (!input_tensor.is_sharded() && !conv_config.shard_layout.has_value()) {
-        if (!conv_config.weights_dtype.has_value()) {
+    bool auto_shard = !input_tensor.is_sharded() && !conv_config.shard_layout.has_value();
+    // Run the 1d depthwise layout validation even when auto shard selection is skipped, so an explicit or
+    // already-sharded non-height layout fails cleanly instead of reaching the depthwise kernels.
+    const bool validate_1d_depthwise_layout =
+        is_1d_depthwise_conv(groups, in_channels, out_channels, kernel_size[0], input_height, bias_tensor.has_value());
+    if (auto_shard || validate_1d_depthwise_layout) {
+        if (auto_shard && !conv_config.weights_dtype.has_value()) {
             conv_config.weights_dtype = weight_tensor.dtype();
         }
-        // In this case we deduce the shard layout.
+        // In this case we deduce the shard layout (or validate one that was already chosen).
         conv_config = determine_conv_config_for_auto_shard(
+            *device,
             conv_config,
             mm_conv,
             batch_size,
@@ -133,7 +140,6 @@ Result conv2d_L1(
             groups,
             bias_tensor.has_value(),
             compute_config);
-        auto_shard = true;
     }
     const bool should_deallocate_act = conv_config.deallocate_activation && !input_tensor.memory_config().is_dram();
     auto [input_tensor_post_tm, parallel_config, output_parallel_config] = shard_or_reshard_tensor_if_required(
@@ -148,12 +154,14 @@ Result conv2d_L1(
         mm_conv,
         auto_shard);
 
+    const auto device_props = tt::tt_metal::experimental::get_device_properties(*device);
     const uint32_t input_channels_alignment = get_input_channels_alignment(
         input_tensor_post_tm.memory_config().memory_layout(),
         input_tensor_post_tm.layout(),
         false,
         mm_conv,
-        input_tensor_post_tm.memory_config());
+        input_tensor_post_tm.memory_config(),
+        device_props.node_local_mem_alignment());
     const uint32_t in_channels_padded = tt::round_up(
         in_channels, get_num_cores_channels_from_parallel_config(parallel_config) * input_channels_alignment);
 
@@ -165,7 +173,8 @@ Result conv2d_L1(
         in_channels_padded,
         kernel_size[1],
         dilation[1],
-        input_tensor_post_tm.dtype());
+        input_tensor_post_tm.dtype(),
+        device_props.arch());
 
     auto [opt_conv_op_parallel_config, opt_conv_op_block_config, conv_out_memory_config] = get_conv_configs(
         conv_config,
@@ -562,6 +571,7 @@ public:
             conv_config.shard_layout = sliced_input_tensor_memory_config.memory_layout();
         }
         auto conv_L1_usage = calculate_L1_usage_for_conv_op(
+            *device,
             batch_size,
             input_channels,
             output_channels,
@@ -618,6 +628,7 @@ public:
                 conv_config.weights_dtype = weight_tensor.dtype();
             }
             conv_config = determine_conv_config_for_auto_shard(
+                *device,
                 conv_config,
                 false,
                 batch_size,
@@ -654,7 +665,8 @@ public:
             false,
             compute_grid_size,
             input_layout,
-            single_slice ? BufferType::L1 : BufferType::DRAM));
+            single_slice ? BufferType::L1 : BufferType::DRAM,
+            tt::tt_metal::experimental::get_device_properties(*device).node_local_mem_alignment()));
         return sliced_input_tensor_memory_config;
     }
 

@@ -13,11 +13,8 @@
 #include <deque>
 
 #include <tt-metalium/experimental/pinned_memory.hpp>
-#include <tt-metalium/mesh_event.hpp>
-
-namespace tt::umd {
-class SysmemBuffer;
-}
+#include <tt-metalium/execution/mesh_event.hpp>
+#include <tt-umd/system_memory/system_memory_buffer.hpp>
 
 namespace tt::tt_metal {
 
@@ -62,8 +59,8 @@ public:
     PinnedMemoryImpl& operator=(const PinnedMemoryImpl&) = delete;
 
     // Buffer access methods
-    tt::umd::SysmemBuffer& get_buffer(ChipId device_id);
-    const tt::umd::SysmemBuffer& get_buffer(ChipId device_id) const;
+    tt::umd::SystemMemoryBuffer& get_buffer(ChipId device_id);
+    const tt::umd::SystemMemoryBuffer& get_buffer(ChipId device_id) const;
 
     // Host pointer access methods
     void* get_host_ptr();
@@ -108,7 +105,7 @@ private:
     // Offset from the aligned mapped base to the actual host buffer start
     size_t host_offset_ = 0;
 
-    // Mock/emulated devices have no SysmemManager (MockChip::get_sysmem_manager()
+    // Mock/emulated devices have no system memory allocator (MockChip::get_system_memory_allocator()
     // returns nullptr), so there is nothing to map host memory to. In that case we
     // keep the host pointer only and hand out dummy device/NOC addresses: this lets
     // H2D/D2H socket construction proceed (it just bakes these as compile-time args
@@ -117,8 +114,8 @@ private:
     bool is_mock_ = false;
     void* mock_host_ptr_ = nullptr;
 
-    // Map from device ID to SysmemBuffer (keyed by MMIO device ID)
-    std::unordered_map<ChipId, std::unique_ptr<tt::umd::SysmemBuffer>> device_buffers_;
+    // Map from device ID to SystemMemoryBuffer (keyed by MMIO device ID)
+    std::unordered_map<ChipId, std::unique_ptr<tt::umd::SystemMemoryBuffer>> device_buffers_;
 
     // Map from logical device ID to its associated MMIO device ID
     std::unordered_map<ChipId, ChipId> device_to_mmio_map_;
