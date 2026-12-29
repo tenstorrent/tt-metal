@@ -287,8 +287,10 @@ void kernel_main() {
                 auto& pack_obj = final_iter ? dfb_ex : dfb_accumulate;
                 if (final_iter) {
                     binop_with_scalar_tile_init();
-                    // Faces 0 and 2: the rows the REDUCE_ROW wrote.
-                    mul_unary_tile(dst0, generic::bit_cast<uint32_t>(1.0f / W), VectorMode::C);
+                    mul_unary_tile(
+                        dst0,
+                        generic::bit_cast<uint32_t>(1.0f / W),
+                        ckl::reduce_output_vector_mode<ReduceDim::REDUCE_ROW>);
                 }
                 reduce_uninit();
                 tile_regs_commit();
@@ -374,8 +376,8 @@ void kernel_main() {
             if (final_iter) {
                 // Divide by W
                 binop_with_scalar_tile_init();
-                // Faces 0 and 2: the rows the REDUCE_ROW wrote.
-                mul_unary_tile(dst0, generic::bit_cast<uint32_t>(1.0f / W), VectorMode::C);
+                mul_unary_tile(
+                    dst0, generic::bit_cast<uint32_t>(1.0f / W), ckl::reduce_output_vector_mode<ReduceDim::REDUCE_ROW>);
             }
 
             reduce_uninit();
