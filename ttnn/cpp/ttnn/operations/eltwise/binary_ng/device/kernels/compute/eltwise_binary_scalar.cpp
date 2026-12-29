@@ -5,11 +5,24 @@
 #include <cstdint>
 #include "api/compute/eltwise_unary/sfpu_split_includes.h"
 #include "api/compute/eltwise_binary.h"
+#include "api/compute/bcast.h"
 
 #include "api/dataflow/dataflow_buffer.h"
 #include "experimental/kernel_args.h"
 #include "eltwise_utils_common.hpp"
 #include "eltwise_utils.hpp"
+
+// SCALAR_RHS_LLK_BCAST (set by the program factory for ADD / SUB with a scalar RHS and no activations): run the op
+// through the LLK SCALAR broadcast, which unpacks only datum 0 of the scalar tile, instead of the element-wise op
+// against the full scalar tile.
+#if defined(SCALAR_RHS_LLK_BCAST) && SCALAR_RHS_LLK_BCAST
+#if SCALAR_IS_LHS || HAS_ACTIVATIONS(LHS) || HAS_ACTIVATIONS(RHS) || HAS_ACTIVATIONS(POST)
+#error "SCALAR_RHS_LLK_BCAST requires a scalar RHS and no activations"
+#endif
+#define USE_SCALAR_LLK_BCAST 1
+#else
+#define USE_SCALAR_LLK_BCAST 0
+#endif
 
 void kernel_main() {
     uint32_t num_tiles = get_arg(args::num_tiles);
@@ -67,7 +80,9 @@ void kernel_main() {
     pack_relu_config(ReluConfig::zero());
 #endif
 
-#if not(HAS_ACTIVATIONS(LHS) or HAS_ACTIVATIONS(RHS) or HAS_ACTIVATIONS(POST))
+#if USE_SCALAR_LLK_BCAST
+    bcast_init<BINARY_OP_TYPE, BroadcastType::SCALAR>(cb_op_a.get_id(), cb_op_b.get_id());
+#elif not(HAS_ACTIVATIONS(LHS) or HAS_ACTIVATIONS(RHS) or HAS_ACTIVATIONS(POST))
     binary_tiles_init<true, BINARY_OP_TYPE>(cb_op_a.get_id(), cb_op_b.get_id());
 #endif
 
@@ -88,6 +103,8 @@ void kernel_main() {
         for (uint32_t i = 0; i < n; ++i) {
 #if SCALAR_IS_LHS
             BINARY_OP(cb_op_a.get_id(), cb_op_b.get_id(), 0, i, i);
+#elif USE_SCALAR_LLK_BCAST
+            any_tiles_bcast<BINARY_OP_TYPE, BroadcastType::SCALAR>(cb_op_a.get_id(), cb_op_b.get_id(), i, 0, i);
 #else
             BINARY_OP(cb_op_a.get_id(), cb_op_b.get_id(), i, 0, i);
 #endif

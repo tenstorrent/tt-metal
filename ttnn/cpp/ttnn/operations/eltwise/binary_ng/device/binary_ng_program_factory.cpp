@@ -1698,11 +1698,13 @@ ttnn::device_operation::ProgramArtifacts BinaryNgDeviceOperation::ProgramFactory
     }
 
     const auto activation_scalars = get_activation_scalar_values(operation_attributes, a, b, c);
+    bool has_compute_activations = false;
     {
         const auto activations = get_compute_activations(operation_attributes, op_config, a_dtype, b_dtype, c_dtype);
         const auto& lhs_activations = activations.lhs;
         const auto& rhs_activations = activations.rhs;
         const auto& post_activations = activations.post;
+        has_compute_activations = !lhs_activations.empty() || !rhs_activations.empty() || !post_activations.empty();
         // Scalars of the activations are read from compute runtime args, which get_activation_scalar_values fills.
         auto runtime_scalars = make_activation_runtime_scalars();
 
@@ -2117,6 +2119,30 @@ ttnn::device_operation::ProgramArtifacts BinaryNgDeviceOperation::ProgramFactory
     compute_kernel_defines["WHERE_TTS"] = (op_type == BinaryOpType::WHERE_TTS) ? "1" : "0";
     compute_kernel_defines["WHERE_TST"] = (op_type == BinaryOpType::WHERE_TST) ? "1" : "0";
     compute_kernel_defines["SCALAR_IS_LHS"] = operation_attributes.scalar_is_lhs ? "1" : "0";
+
+    // Scalar RHS (a python-number b) on the FPU kernel: ADD and SUB run through the LLK SCALAR broadcast
+    // (bcast_init / any_tiles_bcast<op, BroadcastType::SCALAR>), which unpacks only datum 0 of the scalar tile
+    // instead of the whole tile for every output tile. Measured on one p150b (tt-metal 634b62a + this change):
+    // add bf16 -8.6% / -8.7% energy per op (two replicates), add bfp8_b -11.9%, time per op -0.16% / -0.61%,
+    // bit-identical over 768 cases (shapes, bf16/bfp8_b, DRAM/L1, scalars incl. +-0, inf, nan, denormal).
+    // MUL measured +0.74% energy per op, so it stays on the element-wise path. Restricted to the measured
+    // configuration: Blackhole, tile layout, 16-bit Dst (the SCALAR broadcast under an fp32 Dst is not trusted, see the
+    // use_llk_bcast fallback above), bf16 / bfp8_b operands, no activations, scalar on the right.
+    const bool scalar_rhs_llk_bcast = [&] {
+        if (arch != tt::ARCH::BLACKHOLE || b.has_value() || is_sfpu_op || is_where_op ||
+            operation_attributes.scalar_is_lhs || inputs_row_major || fp32_dest_acc_en || has_compute_activations) {
+            return false;
+        }
+        const auto* fpu_op = std::get_if<OpConfig::FpuBinaryOp>(&op_config.binary_op);
+        if (fpu_op == nullptr || (*fpu_op != OpConfig::FpuBinaryOp::ADD && *fpu_op != OpConfig::FpuBinaryOp::SUB)) {
+            return false;
+        }
+        const auto is_measured_dtype = [](DataType dt) {
+            return dt == DataType::BFLOAT16 || dt == DataType::BFLOAT8_B;
+        };
+        return is_measured_dtype(a_dtype) && b_dtype == DataType::BFLOAT16 && is_measured_dtype(c_dtype);
+    }();
+    compute_kernel_defines["SCALAR_RHS_LLK_BCAST"] = scalar_rhs_llk_bcast ? "1" : "0";
 
     // The compute kernel consumes in_a / in_b and produces out. It binds the activation (lhs, rhs) and LLK-broadcast
     // staging (bcast_a, bcast_b) DFBs as both producer and consumer, since it fills and reads each of them.
