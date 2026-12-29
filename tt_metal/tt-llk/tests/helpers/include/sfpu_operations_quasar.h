@@ -2151,9 +2151,10 @@ void init_binary_sfpu_operation_quasar([[maybe_unused]] std::uint32_t zero_point
         // sfpu_bcast_{col,row}_init programs nothing; each bcast call records its own replay.
         _sfpu_binary_bcast_init_<BCAST_TYPE>();
     }
-    else if constexpr (OP == BinaryOp::MUL)
+    else if constexpr (OP == BinaryOp::ADD || OP == BinaryOp::SUB || OP == BinaryOp::RSUB || OP == BinaryOp::MUL)
     {
-        sfpu_binary_init<APPROXIMATION_MODE, BinaryOp::MUL>(); // no-op for MUL; harmless on the int path
+        // The add/sub/rsub/mul_binary_tile_init step; the int path leaves the ADDR_MOD_6 it programs unused.
+        sfpu_binary_init<APPROXIMATION_MODE, OP>();
     }
     else if constexpr (OP == BinaryOp::DIV)
     {
@@ -2336,6 +2337,14 @@ void init_binary_sfpu_operation_quasar([[maybe_unused]] std::uint32_t zero_point
         // The Compute API's binary_bitwise_tile_init expression (it programs the kernel's ADDR_MOD_6).
         SFPU_BINARY_INIT_FN_NO_ARGS(bitwise_and, sfpu::binary_bitwise_init);
     }
+    else if constexpr (OP == BinaryOp::COPY_DEST)
+    {
+        SFPU_BINARY_INIT_FN_NO_ARGS(unused, sfpu::copy_dest_value_init);
+    }
+    else if constexpr (OP == BinaryOp::RSUB_INT32)
+    {
+        SFPU_BINARY_INIT_FN_NO_ARGS(unused, sfpu::rsub_int_init);
+    }
     // RSHFT / LSHFT / LOGICAL_RSHFT need no init beyond the shared SFPU one.
     else if constexpr (OP == BinaryOp::ERF_BW)
     {
@@ -2437,7 +2446,7 @@ __attribute__((always_inline)) inline void call_binary_sfpu_operation_quasar(
                 DST_SYNC,
                 is_fp32_dest_acc_en,
                 TILE_SHAPE,
-                calculate_sfpu_binary,
+                calculate_sfpu_binary_tile,
                 (APPROXIMATION_MODE, BinaryOp::ADD, ITERATIONS, is_fp32_dest_acc_en, dst_rounding_mode),
                 src0_tile,
                 src1_tile,
@@ -2469,7 +2478,7 @@ __attribute__((always_inline)) inline void call_binary_sfpu_operation_quasar(
             DST_SYNC,
             is_fp32_dest_acc_en,
             TILE_SHAPE,
-            calculate_sfpu_binary,
+            calculate_sfpu_binary_tile,
             (APPROXIMATION_MODE, BinaryOp::SUB, ITERATIONS, is_fp32_dest_acc_en, dst_rounding_mode),
             src0_tile,
             src1_tile,
@@ -2483,7 +2492,7 @@ __attribute__((always_inline)) inline void call_binary_sfpu_operation_quasar(
             DST_SYNC,
             is_fp32_dest_acc_en,
             TILE_SHAPE,
-            calculate_sfpu_binary,
+            calculate_sfpu_binary_tile,
             (APPROXIMATION_MODE, BinaryOp::RSUB, ITERATIONS, is_fp32_dest_acc_en, dst_rounding_mode),
             src0_tile,
             src1_tile,
@@ -2608,7 +2617,7 @@ __attribute__((always_inline)) inline void call_binary_sfpu_operation_quasar(
         SFPU_BINARY_CALL(
             DST_SYNC,
             is_fp32_dest_acc_en,
-            calculate_sfpu_binary,
+            calculate_sfpu_binary_tile,
             (APPROXIMATION_MODE, OP, ITERATIONS, is_fp32_dest_acc_en, dst_rounding_mode),
             src0_tile,
             src1_tile,
@@ -2661,6 +2670,7 @@ __attribute__((always_inline)) inline void call_binary_sfpu_operation_quasar(
                 src0_tile,
                 dst_tile,
                 0 /* unused */,
+                VectorMode::None,
                 vector_mode);
         }
         else if (math_format == DataFormat::Float16)
@@ -2674,6 +2684,7 @@ __attribute__((always_inline)) inline void call_binary_sfpu_operation_quasar(
                 src0_tile,
                 dst_tile,
                 0 /* unused */,
+                VectorMode::None,
                 vector_mode);
         }
         else if (math_format == DataFormat::Float16_b)
@@ -2687,6 +2698,7 @@ __attribute__((always_inline)) inline void call_binary_sfpu_operation_quasar(
                 src0_tile,
                 dst_tile,
                 0 /* unused */,
+                VectorMode::None,
                 vector_mode);
         }
         else if (math_format == DataFormat::UInt16)
@@ -2700,6 +2712,7 @@ __attribute__((always_inline)) inline void call_binary_sfpu_operation_quasar(
                 src0_tile,
                 dst_tile,
                 0 /* unused */,
+                VectorMode::None,
                 vector_mode);
         }
         else if (math_format == DataFormat::Int16)
@@ -2713,6 +2726,7 @@ __attribute__((always_inline)) inline void call_binary_sfpu_operation_quasar(
                 src0_tile,
                 dst_tile,
                 0 /* unused */,
+                VectorMode::None,
                 vector_mode);
         }
         else if (math_format == DataFormat::Int8)
@@ -2726,6 +2740,7 @@ __attribute__((always_inline)) inline void call_binary_sfpu_operation_quasar(
                 src0_tile,
                 dst_tile,
                 0 /* unused */,
+                VectorMode::None,
                 vector_mode);
         }
         else if (math_format == DataFormat::UInt8)
@@ -2739,6 +2754,7 @@ __attribute__((always_inline)) inline void call_binary_sfpu_operation_quasar(
                 src0_tile,
                 dst_tile,
                 0 /* unused */,
+                VectorMode::None,
                 vector_mode);
         }
         else
@@ -2753,6 +2769,7 @@ __attribute__((always_inline)) inline void call_binary_sfpu_operation_quasar(
                 src0_tile,
                 dst_tile,
                 0 /* unused */,
+                VectorMode::None,
                 vector_mode);
         }
     }
@@ -3168,21 +3185,21 @@ __attribute__((always_inline)) inline void call_binary_sfpu_operation_quasar(
         // The mask kernels read data from the tile they are pointed at and the mask from the one
         // after it (dst_reg[32]), and write in place, so position Dest at src0_tile.
         LLK_ASSERT(dst_tile == src0_tile && src1_tile == src0_tile + 1, "Mask requires adjacent inputs and an in-place output");
-        SFPU_UNARY_CALL(DST_SYNC, is_fp32_dest_acc_en, calculate_mask, (APPROXIMATION_MODE, ITERATIONS), src0_tile, VectorMode::RC);
+        SFPU_UNARY_CALL(DST_SYNC, is_fp32_dest_acc_en, calculate_mask_tile, (APPROXIMATION_MODE, ITERATIONS), src0_tile, VectorMode::None, VectorMode::RC);
     }
     else if constexpr (OP == BinaryOp::MASK_POSINF)
     {
         // The mask kernels read data from the tile they are pointed at and the mask from the one
         // after it (dst_reg[32]), and write in place, so position Dest at src0_tile.
         LLK_ASSERT(dst_tile == src0_tile && src1_tile == src0_tile + 1, "Mask requires adjacent inputs and an in-place output");
-        SFPU_UNARY_CALL(DST_SYNC, is_fp32_dest_acc_en, calculate_mask_posinf, (APPROXIMATION_MODE, ITERATIONS), src0_tile, VectorMode::RC);
+        SFPU_UNARY_CALL(DST_SYNC, is_fp32_dest_acc_en, calculate_mask_posinf_tile, (APPROXIMATION_MODE, ITERATIONS), src0_tile, VectorMode::None, VectorMode::RC);
     }
     else if constexpr (OP == BinaryOp::INT_MASK)
     {
         // The mask kernels read data from the tile they are pointed at and the mask from the one
         // after it (dst_reg[32]), and write in place, so position Dest at src0_tile.
         LLK_ASSERT(dst_tile == src0_tile && src1_tile == src0_tile + 1, "Mask requires adjacent inputs and an in-place output");
-        SFPU_UNARY_CALL(DST_SYNC, is_fp32_dest_acc_en, calculate_int_mask, (APPROXIMATION_MODE, ITERATIONS), src0_tile, VectorMode::RC);
+        SFPU_UNARY_CALL(DST_SYNC, is_fp32_dest_acc_en, calculate_int_mask_tile, (APPROXIMATION_MODE, ITERATIONS), src0_tile, VectorMode::None, VectorMode::RC);
     }
     else if constexpr (quasar_binary_op_is_bw_bf16(OP))
     {
@@ -3447,6 +3464,13 @@ void call_ternary_sfpu_operation_quasar(
     {
         static_assert(unhandled_op<OPERATION>, "call_ternary_sfpu_operation_quasar: unhandled Quasar ternary SFPU operation");
     }
+}
+
+// Ops the binary SFPU test sweeps with a VECTOR_MODE other than RC: max/min and float ADD, SUB, RSUB and MUL (calculate_sfpu_binary walks the faces).
+constexpr bool quasar_binary_op_takes_vector_mode(ckernel::BinaryOp op)
+{
+    return quasar_binary_op_is_max_min(op) || op == ckernel::BinaryOp::ADD || op == ckernel::BinaryOp::SUB || op == ckernel::BinaryOp::RSUB ||
+           op == ckernel::BinaryOp::MUL;
 }
 
 } // namespace test_utils

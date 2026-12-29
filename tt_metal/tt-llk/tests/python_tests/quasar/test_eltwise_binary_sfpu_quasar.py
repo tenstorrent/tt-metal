@@ -89,6 +89,24 @@ _CPP_SOURCE = "sources/quasar/eltwise_binary_sfpu_quasar_test.cpp"
 _TILE_INDEX_VARIANTS = [(0, 1, 0), (2, 3, 0)]
 DEFAULT_SFPU_BINARY_TILE_INDICES = _TILE_INDEX_VARIANTS[0]
 
+# Faces each vector mode covers; the others keep what the output Dest tile held.
+_VECTOR_MODE_FACES = {
+    VectorMode.RC: (0, 1, 2, 3),
+    VectorMode.R: (0, 1),
+    VectorMode.C: (0, 2),
+}
+
+
+def _keep_unselected_faces(golden_tensor, staged_dst, vector_mode):
+    """golden_tensor with the faces *vector_mode* skips replaced by the staged output tile."""
+    face_elems = MAX_TILE_ELEMENTS // MAX_NUM_FACES
+    golden_tensor = golden_tensor.clone()
+    for face in range(MAX_NUM_FACES):
+        if face not in _VECTOR_MODE_FACES[vector_mode]:
+            face_slice = slice(face * face_elems, (face + 1) * face_elems)
+            golden_tensor[face_slice] = staged_dst[face_slice]
+    return golden_tensor
+
 
 def _stage_binary_operands(op0_flat, op1_flat, tile_indices, dtype):
     """Lay two binary operands into a TILE_CNT-tile buffer_A so buffer_A[i] maps
@@ -122,6 +140,7 @@ def _sfpu_binary_block_golden(
     torch_format_out,
     sign_magnitude,
     sfpu_bcast_dim,
+    vector_mode=VectorMode.RC,
 ):
     """One operand set's stimuli and its result-tile golden: (src_A, tile_cnt_A, src_B, golden)."""
     src0_idx, src1_idx, dst_idx = tile_indices
@@ -162,6 +181,13 @@ def _sfpu_binary_block_golden(
     golden_tensor = golden_full[dst_start : dst_start + MAX_TILE_ELEMENTS].to(
         torch_format_out
     )
+    if vector_mode != VectorMode.RC:
+        staged_dst = torch.as_tensor(src_A).flatten()[
+            dst_start : dst_start + MAX_TILE_ELEMENTS
+        ]
+        golden_tensor = _keep_unselected_faces(
+            golden_tensor, staged_dst.to(golden_tensor.dtype), vector_mode
+        )
     if sign_magnitude:
         # SIGN_MAGNITUDE_FORMAT reads and writes Dest as SMAG32.
         src_A = int32_to_smag32(src_A)
@@ -189,6 +215,7 @@ def _run_sfpu_binary_llk_golden(
     sfpu_bcast_dim=BroadcastType.None_,
     num_blocks=1,
     compute_api_kernels=False,
+    vector_mode=VectorMode.RC,
 ):
     """Shared driver for the LLK-golden binary SFPU ops.
 
@@ -198,7 +225,8 @@ def _run_sfpu_binary_llk_golden(
     extra assertion (e.g. div's x/x special-case lanes). ``sfpu_bcast_dim``
     broadcasts the ``src1_idx`` tile in the golden. ``num_blocks`` runs that many independent
     operand sets, each in its own Dest section with its own result tile. ``compute_api_kernels``
-    runs float ADD through ``calculate_sfpu_binary`` instead of the op type.
+    runs float ADD through ``calculate_sfpu_binary`` instead of the op type. ``vector_mode`` picks the faces
+    the kernel covers; the others must keep the staged output tile.
     """
     src0_idx, src1_idx, dst_idx = tile_indices
     input_dimensions = [(max(src0_idx, src1_idx, dst_idx) + 1) * 32, 32]
@@ -217,6 +245,7 @@ def _run_sfpu_binary_llk_golden(
             torch_format_out,
             sign_magnitude,
             sfpu_bcast_dim,
+            vector_mode,
         )
         block_src_A.append(torch.as_tensor(src_A).flatten())
         block_src_B.append(torch.as_tensor(src_B).flatten())
@@ -251,7 +280,7 @@ def _run_sfpu_binary_llk_golden(
             # TYPECAST_OUT_FORMAT, so every build that includes it must define them.
             TYPECAST_FORMATS(),
             SFPU_BCAST_DIM(sfpu_bcast_dim),
-            VECTOR_MODE(),
+            VECTOR_MODE(vector_mode),
         ],
         "runtimes": [
             TILE_COUNT(tile_cnt_A * num_blocks),
@@ -1034,6 +1063,48 @@ def test_add_compute_api_kernel_bf16_rne_quasar():
     )
 
 
+# calculate_sfpu_binary walks the faces itself (one recorded body, replayed): R and C, one 16-bit and one 32-bit
+# Dest route per op, with the skipped faces checked unchanged.
+@pytest.mark.quasar
+@parametrize(
+    mathop=[
+        MathOperation.SfpuElwadd,
+        MathOperation.SfpuElwsub,
+        MathOperation.SfpuElwrsub,
+        MathOperation.SfpuElwmul,
+    ],
+    formats=input_output_formats([DataFormat.Float16_b, DataFormat.Float32], same=True),
+    dest_acc=lambda formats: [
+        (
+            DestAccumulation.Yes
+            if formats.input_format == DataFormat.Float32
+            else DestAccumulation.No
+        )
+    ],
+    vector_mode=[VectorMode.R, VectorMode.C],
+)
+def test_eltwise_binary_sfpu_float_vector_mode_quasar(
+    mathop, formats, dest_acc, vector_mode
+):
+    """Float ADD/SUB/RSUB/MUL through calculate_sfpu_binary over the faces R and C select; the other faces keep the staged operand."""
+    format_variant = resolve_quasar_sfpu_variant(
+        MathOperation.SfpuElwadd, formats, dest_acc
+    )
+    assert (
+        format_variant is not None
+    ), f"no Quasar SFPU route for {formats} dest_acc={dest_acc}"
+    _run_sfpu_binary_llk_golden(
+        formats,
+        dest_acc,
+        DEFAULT_SFPU_BINARY_TILE_INDICES,
+        mathop,
+        prepare_stimuli=_prepare_float_stimuli,
+        format_variant=format_variant,
+        compute_api_kernels=True,
+        vector_mode=vector_mode,
+    )
+
+
 # ===========================================================================
 # logsigmoid(x), x in tile src0 and exp(-x) in tile src1.
 # ===========================================================================
@@ -1609,11 +1680,6 @@ MAX_MIN_FLOAT_FLAT_NAMES = MAX_MIN_FLAT_NAMES + ("unpack_to_dest", "vector_mode"
 _MAX_MIN_INPUT_DIMENSIONS = [[32, 32]]
 # The whole tile, and the left face column (faces 0 and 2) the Quasar SDPA running max takes.
 _MAX_MIN_VECTOR_MODES = [VectorMode.RC, VectorMode.C]
-# Faces each vector mode covers; the others keep what the output Dest tile held.
-_VECTOR_MODE_FACES = {
-    VectorMode.RC: (0, 1, 2, 3),
-    VectorMode.C: (0, 2),
-}
 
 
 def _generate_max_min_combinations(
@@ -1735,15 +1801,10 @@ def _run_max_min(
         buffer_B_dummy = in1
 
     # Faces the vector mode skips keep the staged output tile (an operand when it aliases one).
-    face_elems = MAX_TILE_ELEMENTS // MAX_NUM_FACES
     staged_dst = buffer_A_combined[
         dst_idx * MAX_TILE_ELEMENTS : (dst_idx + 1) * MAX_TILE_ELEMENTS
     ].to(golden_tensor.dtype)
-    golden_tensor = golden_tensor.clone()
-    for face in range(MAX_NUM_FACES):
-        if face not in _VECTOR_MODE_FACES[vector_mode]:
-            face_slice = slice(face * face_elems, (face + 1) * face_elems)
-            golden_tensor[face_slice] = staged_dst[face_slice]
+    golden_tensor = _keep_unselected_faces(golden_tensor, staged_dst, vector_mode)
 
     unpack_to_dest = format_variant.unpack_to_dest
 

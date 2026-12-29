@@ -43,6 +43,7 @@ ALWI void copy_dest_values(uint32_t idst_in, uint32_t idst_out, VectorMode vecto
         idst_in,
         idst_out,
         0 /*unused*/,
+        VectorMode::None,
         vector_mode)));
 #else
     MATH((SFPU_BINARY_CALL(

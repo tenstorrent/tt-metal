@@ -105,7 +105,11 @@ ALWI void add_binary_tile(uint32_t idst0, uint32_t idst1, uint32_t odst, VectorM
     MATH((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
+#ifdef ARCH_QUASAR
+        calculate_sfpu_binary_tile,
+#else
         calculate_sfpu_binary,
+#endif
         (APPROX, ckernel::BinaryOp::ADD, ITERATIONS, is_fp32_dest_acc_en, dst_rounding_mode),
         idst0,
         idst1,
@@ -125,7 +129,11 @@ ALWI void sub_binary_tile(uint32_t idst0, uint32_t idst1, uint32_t odst, VectorM
     MATH((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
+#ifdef ARCH_QUASAR
+        calculate_sfpu_binary_tile,
+#else
         calculate_sfpu_binary,
+#endif
         (APPROX, ckernel::BinaryOp::SUB, ITERATIONS, is_fp32_dest_acc_en, dst_rounding_mode),
         idst0,
         idst1,
@@ -141,7 +149,11 @@ ALWI void rsub_binary_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
     MATH((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
+#ifdef ARCH_QUASAR
+        calculate_sfpu_binary_tile,
+#else
         calculate_sfpu_binary,
+#endif
         (APPROX, ckernel::BinaryOp::RSUB, 8 /* ITERATIONS */, is_fp32_dest_acc_en, dst_rounding_mode),
         idst0,
         idst1,

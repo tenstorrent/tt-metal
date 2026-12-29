@@ -8,10 +8,22 @@
 
 #include "ckernel_instr_params.h"
 #include "ckernel_trisc_common.h"
+#include "ckernel_addrmod.h"
 #include "cmath_common.h"
+#include "llk_defs.h"
+#include "llk_math_eltwise_sfpu_common.h"
 
 namespace ckernel {
 namespace sfpu {
+
+inline void mul_int32_init() {
+    addr_mod_t{
+        .srca = {.incr = 0},
+        .srcb = {.incr = 0},
+        .dest = {.incr = ckernel::math::SFP_ROWS},
+    }
+        .set(ADDR_MOD_5);
+}
 
 // SFPMUL24 multiplies the low 23 bits of each operand; mod1 bit 0 selects which half of the
 // 46-bit product reaches the destination.
@@ -40,44 +52,47 @@ template <
     bool SIGN_MAGNITUDE_FORMAT = false,
     trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Tile32x32>
 inline void _mul_int32_(
-    const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
+    const std::uint32_t dst_index_in0,
+    const std::uint32_t dst_index_in1,
+    const std::uint32_t dst_index_out,
+    const VectorMode vector_mode = VectorMode::None) {
     constexpr std::uint32_t tile_stride = 1U << trisc::get_dest_tile_size_log2(TILE_SHAPE);
     const std::uint32_t in0_offset = dst_index_in0 * tile_stride;
     const std::uint32_t in1_offset = dst_index_in1 * tile_stride;
     const std::uint32_t out_offset = dst_index_out * tile_stride;
 
-#pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        TT_SFPLOAD(p_sfpu::LREG0, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0, in0_offset + (d << 1));
-        TT_SFPLOAD(p_sfpu::LREG2, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0, in1_offset + (d << 1));
+    constexpr std::uint32_t ROW_STEP = ckernel::math::SFP_ROWS;
+    constexpr std::uint32_t REPLAY_START = 0;
+    constexpr std::uint32_t REPLAY_LEN = SIGN_MAGNITUDE_FORMAT ? 16u : 13u;
 
-        // Dest layout depends on how operands reached dest:
-        //   UNP_DEST / Int32 L1 with 2's-comp tiles → 2's-comp Int32
-        //   copy_tile Int8 + fp32_dest_acc FPU → sign-mag Int32 (SIGN_MAGNITUDE_FORMAT=true)
-        if constexpr (SIGN_MAGNITUDE_FORMAT) {
-            TTI_SFPCAST(p_sfpu::LREG0, p_sfpu::LREG0, p_sfpu::sfp_sfpcast_mod::SM32_TO_2SC);
-            TTI_SFPCAST(p_sfpu::LREG2, p_sfpu::LREG2, p_sfpu::sfp_sfpcast_mod::SM32_TO_2SC);
-        }
+    TTI_REPLAY(REPLAY_START, REPLAY_LEN, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 1 /*load_mode*/);
+    TT_SFPLOAD(p_sfpu::LREG0, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0, in0_offset);
+    TT_SFPLOAD(p_sfpu::LREG2, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0, in1_offset);
 
-        TTI_SFPSHFT((-23) & 0xFFF, p_sfpu::LREG0, p_sfpu::LREG1, 5);  // lreg1 = lreg0 >> 23
-        TTI_SFPSHFT((-23) & 0xFFF, p_sfpu::LREG2, p_sfpu::LREG3, 5);  // lreg3 = lreg2 >> 23
-
-        TTI_SFPMUL24(p_sfpu::LREG0, p_sfpu::LREG2, p_sfpu::LREG4, 0);  // low(a_lo * b_lo)
-        TTI_SFPMUL24(p_sfpu::LREG2, p_sfpu::LREG0, p_sfpu::LREG5, 1);  // high(a_lo * b_lo)
-        TTI_SFPMUL24(p_sfpu::LREG1, p_sfpu::LREG2, p_sfpu::LREG6, 0);  // low(a_hi * b_lo)
-        TTI_SFPMUL24(p_sfpu::LREG0, p_sfpu::LREG3, p_sfpu::LREG7, 0);  // low(a_lo * b_hi)
-
-        TTI_SFPIADD(0, p_sfpu::LREG6, p_sfpu::LREG5, p_sfpu::sfp_binary_mod::SFPIADD_DISABLE_CC);  // lreg5 += lreg6
-        TTI_SFPIADD(0, p_sfpu::LREG7, p_sfpu::LREG5, p_sfpu::sfp_binary_mod::SFPIADD_DISABLE_CC);  // lreg5 += lreg7
-        TTI_SFPSHFT(23, p_sfpu::LREG5, p_sfpu::LREG5, 5);                                          // lreg5 <<= 23
-        TTI_SFPIADD(0, p_sfpu::LREG5, p_sfpu::LREG4, p_sfpu::sfp_binary_mod::SFPIADD_DISABLE_CC);  // lreg4 += lreg5
-
-        if constexpr (SIGN_MAGNITUDE_FORMAT) {
-            TTI_SFPCAST(p_sfpu::LREG4, p_sfpu::LREG4, p_sfpu::sfp_sfpcast_mod::TWO_SC_TO_SM);
-        }
-
-        TT_SFPSTORE(p_sfpu::LREG4, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0, out_offset + (d << 1));
+    if constexpr (SIGN_MAGNITUDE_FORMAT) {
+        TTI_SFPCAST(p_sfpu::LREG0, p_sfpu::LREG0, p_sfpu::sfp_sfpcast_mod::SM32_TO_2SC);
+        TTI_SFPCAST(p_sfpu::LREG2, p_sfpu::LREG2, p_sfpu::sfp_sfpcast_mod::SM32_TO_2SC);
     }
+
+    TTI_SFPSHFT((-23) & 0xFFF, p_sfpu::LREG0, p_sfpu::LREG1, 5);
+    TTI_SFPSHFT((-23) & 0xFFF, p_sfpu::LREG2, p_sfpu::LREG3, 5);
+
+    TTI_SFPMUL24(p_sfpu::LREG0, p_sfpu::LREG2, p_sfpu::LREG4, 0);
+    TTI_SFPMUL24(p_sfpu::LREG2, p_sfpu::LREG0, p_sfpu::LREG5, 1);
+    TTI_SFPMUL24(p_sfpu::LREG1, p_sfpu::LREG2, p_sfpu::LREG6, 0);
+    TTI_SFPMUL24(p_sfpu::LREG0, p_sfpu::LREG3, p_sfpu::LREG7, 0);
+
+    TTI_SFPIADD(0, p_sfpu::LREG6, p_sfpu::LREG5, p_sfpu::sfp_binary_mod::SFPIADD_DISABLE_CC);
+    TTI_SFPIADD(0, p_sfpu::LREG7, p_sfpu::LREG5, p_sfpu::sfp_binary_mod::SFPIADD_DISABLE_CC);
+    TTI_SFPSHFT(23, p_sfpu::LREG5, p_sfpu::LREG5, 5);
+    TTI_SFPIADD(0, p_sfpu::LREG5, p_sfpu::LREG4, p_sfpu::sfp_binary_mod::SFPIADD_DISABLE_CC);
+
+    if constexpr (SIGN_MAGNITUDE_FORMAT) {
+        TTI_SFPCAST(p_sfpu::LREG4, p_sfpu::LREG4, p_sfpu::sfp_sfpcast_mod::TWO_SC_TO_SM);
+    }
+
+    TT_SFPSTORE(p_sfpu::LREG4, p_sfpu::sfpmem::INT32, ADDR_MOD_5, 0, out_offset);
+    _llk_math_eltwise_sfpu_replay_faces_<ITERATIONS, REPLAY_START, REPLAY_LEN, ROW_STEP>(vector_mode);
 }
 
 // Fixed-point multiply: out = sign * ((|in0| * |in1|) >> 23), with in1 a Q0.23 requant scale.

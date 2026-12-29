@@ -6,40 +6,32 @@
 
 #include <cstdint>
 
-#include "ckernel.h"
-#include "ckernel_defs.h"
+#include "ckernel_addrmod.h"
+#include "ckernel_instr_params.h"
 #include "ckernel_ops.h"
+#include "ckernel_sfpu.h"
 #include "ckernel_trisc_common.h"
 #include "cmath_common.h"
+#include "llk_defs.h"
 #include "llk_math_eltwise_sfpu_common.h"
 #include "sfpi.h"
 
 namespace ckernel {
 namespace sfpu {
 
+// Top 4 slots of the 32-entry Quasar replay buffer (slots 28..31), kept disjoint from
+// bank-0 op replays in slots 0..27 so copy_dest_value stays safe inside multi-op kernels.
+constexpr std::uint32_t COPY_DEST_REPLAY_START = 28;
+constexpr std::uint32_t COPY_DEST_REPLAY_LEN = 4;
+
 /**
- * @brief Copy one Dest tile onto another, bit-exact, using SFPLOAD/SFPSTORE.
+ * @brief Copy one Dest tile onto another, bit-exact, using a 4-instruction paired SFPLOAD/SFPSTORE replay.
  *
- * The SFPLOAD/SFPSTORE sfpmem mode is the canonical _sfpu_sfpmem_type_<DATA_FORMAT>()
- * mapping (Int32 → INT32 so TEN-4674 stays intact; UInt16/Int16/Int8/UInt8 keep their
- * dedicated modes; formats with no dedicated mode fall back to DEFAULT). Naming the
- * format avoids loading a narrow-integer payload as float, which is what DEFAULT
- * would do — DEFAULT only re-derives FP32/FP16A/FP16B from ALU_FORMAT_SPEC_REG.
- *
- * Dest offsets are in rows, relative to the dest counter
- * @ref _llk_math_eltwise_binary_sfpu_params_ sets. Each iteration covers one SFPU pass
- * (SFP_ROWS = 2); VectorMode::RC walks the four faces around this loop.
- *
- * @tparam DATA_FORMAT: Dest encoding; any DataFormat enumerator. Must match the
- *         format actually sitting in Dest (e.g. Float32 when dest-acc is on).
- * @tparam APPROXIMATION_MODE: unused, kept for ABI parity with the Blackhole kernel.
- * @tparam ITERATIONS: SFPU passes per face (default = SFPU_ITERATIONS).
- * @tparam TILE_SHAPE: Destination tile shape used to derive the tile stride.
- * @param dst_index_in: Dest tile index to copy from.
- * @param dst_index_out: Dest tile index to copy to; may alias @p dst_index_in.
- * @param dst_index_unused: Unused third argument. Same (in, out, unused) order as
- *        Blackhole, so the shared compute API can call this without an arch ifdef.
- * @note Stateless: no matching init is required beyond `_llk_math_eltwise_sfpu_init_()`.
+ * Uses ADDR_MOD_5 (dest.incr = SFP_ROWS, configured by _llk_math_eltwise_sfpu_init_) on both
+ * SFPSTOREs so each 4-instruction replay copies 2 SFP passes (4 Dest rows) while hiding load-to-store
+ * latency across LREG0/LREG1. When @p vector_mode is VectorMode::None (the default for callers whose
+ * outer wrapper walks faces), copies one face; otherwise walks all faces selected by @p vector_mode
+ * from a single 4-instruction replay load.
  */
 template <
     DataFormat DATA_FORMAT,
@@ -49,32 +41,54 @@ template <
 inline void copy_dest_value(
     const std::uint32_t dst_index_in,
     const std::uint32_t dst_index_out,
-    [[maybe_unused]] const std::uint32_t dst_index_unused) {
+    [[maybe_unused]] const std::uint32_t dst_index_unused,
+    const VectorMode vector_mode = VectorMode::None) {
     constexpr std::uint32_t SFPMEM_MODE = _sfpu_sfpmem_type_<DATA_FORMAT>();
     constexpr std::uint32_t tile_stride = 1U << trisc::get_dest_tile_size_log2(TILE_SHAPE);
-    const std::uint32_t in_offset = dst_index_in * tile_stride;
-    const std::uint32_t out_offset = dst_index_out * tile_stride;
+    constexpr std::uint32_t ROW_STEP = ckernel::math::SFP_ROWS;
+    const std::uint32_t off_src = dst_index_in * tile_stride;
+    const std::uint32_t off_dst = dst_index_out * tile_stride;
 
-#pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        const std::uint32_t row = static_cast<std::uint32_t>(d) * ckernel::math::SFP_ROWS;
-        TT_SFPLOAD(p_sfpu::LREG0, SFPMEM_MODE, ADDR_MOD_7, 0 /* done */, in_offset + row);
-        TT_SFPSTORE(p_sfpu::LREG0, SFPMEM_MODE, ADDR_MOD_7, 0 /* done */, out_offset + row);
+    if constexpr (ITERATIONS % 2 == 0) {
+        TTI_REPLAY(
+            COPY_DEST_REPLAY_START,
+            COPY_DEST_REPLAY_LEN,
+            0 /*last*/,
+            0 /*set_mutex*/,
+            0 /*execute_while_loading*/,
+            1 /*load_mode*/);
+        TT_SFPLOAD(p_sfpu::LREG0, SFPMEM_MODE, ADDR_MOD_7, 0 /*done*/, off_src);
+        TT_SFPLOAD(p_sfpu::LREG1, SFPMEM_MODE, ADDR_MOD_7, 0 /*done*/, off_src + ROW_STEP);
+        TT_SFPSTORE(p_sfpu::LREG0, SFPMEM_MODE, ADDR_MOD_5, 0 /*done*/, off_dst);
+        TT_SFPSTORE(p_sfpu::LREG1, SFPMEM_MODE, ADDR_MOD_5, 0 /*done*/, off_dst);
+
+        if (vector_mode == VectorMode::None) {
+#pragma GCC unroll 4
+            for (int d = 0; d < ITERATIONS; d += 2) {
+                TTI_REPLAY(
+                    COPY_DEST_REPLAY_START,
+                    COPY_DEST_REPLAY_LEN,
+                    0 /*last*/,
+                    0 /*set_mutex*/,
+                    0 /*execute_while_loading*/,
+                    0 /*load_mode*/);
+            }
+        } else {
+            _llk_math_eltwise_sfpu_replay_faces_<
+                ITERATIONS / 2,
+                COPY_DEST_REPLAY_START,
+                COPY_DEST_REPLAY_LEN,
+                2 * ROW_STEP>(vector_mode);
+        }
+    } else {
+        for (int d = 0; d < ITERATIONS; d++) {
+            const std::uint32_t row = static_cast<std::uint32_t>(d) * ROW_STEP;
+            TT_SFPLOAD(p_sfpu::LREG0, SFPMEM_MODE, ADDR_MOD_7, 0 /*done*/, off_src + row);
+            TT_SFPSTORE(p_sfpu::LREG0, SFPMEM_MODE, ADDR_MOD_7, 0 /*done*/, off_dst + row);
+        }
     }
 }
 
-/**
- * @brief Format-agnostic Dest tile copy via sfpi vFloat (deprecated).
- *
- * @tparam APPROXIMATION_MODE: unused, kept for ABI parity with the Blackhole kernel.
- * @tparam ITERATIONS: SFPU passes per face (default = SFPU_ITERATIONS).
- * @tparam TILE_SHAPE: Destination tile shape used to derive the sfpi tile stride.
- * @param dst_index_in: Dest tile index to copy from.
- * @param dst_index_out: Dest tile index to copy to.
- * @param dst_index_unused: Unused third argument; the compute API passes 0 here.
- * @note Prefer the DataFormat-templated overload. Call `_llk_math_eltwise_sfpu_init_()`
- *       first.
- */
 template <
     [[maybe_unused]] bool APPROXIMATION_MODE,
     int ITERATIONS = SFPU_ITERATIONS,
@@ -83,19 +97,12 @@ template <
 inline void copy_dest_value(
     const std::uint32_t dst_index_in,
     const std::uint32_t dst_index_out,
-    [[maybe_unused]] const std::uint32_t dst_index_unused) {
-    // sfpi dst_reg indexes in SFP_ROWS (2) units, so the tile stride is dest-rows / 2
-    // (32 for Tile32x32; same as BH/WH 64/SFP_DESTREG_STRIDE).
-    constexpr std::uint32_t dst_tile_size_sfpi = 1U << (trisc::get_dest_tile_size_log2(TILE_SHAPE) - 1);
-#pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi] =
-            sfpi::vFloat(sfpi::dst_reg[dst_index_in * dst_tile_size_sfpi]);
-        sfpi::dst_reg++;
-    }
+    [[maybe_unused]] const std::uint32_t dst_index_unused,
+    const VectorMode vector_mode = VectorMode::None) {
+    copy_dest_value<DataFormat::Float32, APPROXIMATION_MODE, ITERATIONS, TILE_SHAPE>(
+        dst_index_in, dst_index_out, dst_index_unused, vector_mode);
 }
 
-/** @brief No-op init; Dest-to-Dest copy programs no SFPU constants. */
 inline void copy_dest_value_init() {}
 
 }  // namespace sfpu

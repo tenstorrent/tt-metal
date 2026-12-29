@@ -97,6 +97,12 @@ ALWI void rsub_int_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
  */
 ALWI void sub_int_tile_init() { MATH((SFPU_BINARY_INIT(unused))); }
 
-ALWI void rsub_int_tile_init() { MATH((SFPU_BINARY_INIT(unused))); }
+ALWI void rsub_int_tile_init() {
+#ifdef ARCH_QUASAR
+    MATH((SFPU_BINARY_INIT_FN_NO_ARGS(unused, sfpu::rsub_int_init)));
+#else
+    MATH((SFPU_BINARY_INIT(unused)));
+#endif
+}
 
 }  // namespace ckernel

@@ -9,133 +9,127 @@
 
 #include "ckernel_addrmod.h"
 #include "ckernel_ops.h"
+#include "cmath_common.h"
+#include "llk_defs.h"
+#include "llk_math_eltwise_sfpu_common.h"
 #include "sfpi.h"
 
 namespace ckernel {
 namespace sfpu {
 
-// The sfpi DataLayout whose load/store format byte matches the InstrModLoadStore the caller asked
-// for: UINT16 (6) is sfpi's U16, INT32 (4) is sfpi's I32. On Blackhole INT32_2S_COMP loads the same
-// raw bits as INT32 -- the sign-magnitude conversion its name implies has no effect there (see
-// _add_int_) -- so it maps to I32 as well. Mapping it to SM32 instead would make sfpi wrap every
-// load and store in a sign-magnitude conversion.
+inline void binary_shift_init() {
+    addr_mod_t{
+        .srca = {.incr = 0},
+        .srcb = {.incr = 0},
+        .dest = {.incr = ckernel::math::SFP_ROWS},
+    }
+        .set(ADDR_MOD_5);
+}
+
 template <InstrModLoadStore INSTRUCTION_MODE>
 inline constexpr sfpi::DataLayout shift_layout() {
     return (INSTRUCTION_MODE == InstrModLoadStore::UINT16) ? sfpi::DataLayout::U16 : sfpi::DataLayout::I32;
 }
 
-// The in-register value type the layout can load and store: U16 holds unsigned lanes, I32 holds
-// signed (2's-complement) lanes.
 template <sfpi::DataLayout LAYOUT>
 using shift_vtype = std::conditional_t<LAYOUT == sfpi::DataLayout::U16, sfpi::vUInt, sfpi::vInt>;
 
-// sfpi walks Dest in units of SFP_DESTREG_STRIDE, so a tile is 32 rows here rather than the 64
-// rows a raw TT_SFPLOAD dest-row immediate counts.
 constexpr std::uint32_t dst_tile_size_sfpi = 32;
-
-// A shift amount is in range exactly when it has no bit set outside [0, 32), which covers the
-// negative amounts too. Testing the mask costs one SFPAND against a loop-invariant register,
-// where `shift < 0 || shift >= 32` costs an SFPSETCC/SFPIADD/SFPCOMPC triple.
 constexpr int shift_out_of_range_mask = ~31;
 
-template <bool APPROXIMATION_MODE, int ITERATIONS, InstrModLoadStore INSTRUCTION_MODE, bool SIGN_MAGNITUDE_FORMAT>
-inline void calculate_binary_left_shift(
-    const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
+template <InstrModLoadStore INSTRUCTION_MODE>
+inline constexpr std::uint32_t shift_sfpmem_mode() {
+    return (INSTRUCTION_MODE == InstrModLoadStore::UINT16) ? p_sfpu::sfpmem::UINT16 : p_sfpu::sfpmem::INT32;
+}
+
+// Replay-buffered, face-walking binary shift kernel for Quasar.
+// RIGHT_SHIFT=false: logical left shift. RIGHT_SHIFT=true: right shift (ARITHMETIC selects mod1=2 vs 0).
+template <
+    int ITERATIONS,
+    InstrModLoadStore INSTRUCTION_MODE,
+    bool SIGN_MAGNITUDE_FORMAT,
+    bool RIGHT_SHIFT,
+    bool ARITHMETIC>
+inline void _calculate_binary_shift_replay_(
+    const std::uint32_t dst_index_in0,
+    const std::uint32_t dst_index_in1,
+    const std::uint32_t dst_index_out,
+    const VectorMode vector_mode) {
     static_assert(
         is_valid_instruction_mode(INSTRUCTION_MODE), "INSTRUCTION_MODE must be one of: INT32_2S_COMP, INT32, UINT16.");
 
     constexpr InstrModLoadStore sfpload_instr_mod =
         SIGN_MAGNITUDE_FORMAT ? InstrModLoadStore::INT32_2S_COMP : INSTRUCTION_MODE;
-    constexpr sfpi::DataLayout layout = shift_layout<sfpload_instr_mod>();
-    using vType = shift_vtype<layout>;
+    constexpr std::uint32_t SFPMEM_MODE = shift_sfpmem_mode<sfpload_instr_mod>();
+    constexpr std::uint32_t tile_stride = 1U << trisc::get_dest_tile_size_log2(trisc::DstTileShape::Tile32x32);
+    const std::uint32_t off_a = dst_index_in0 * tile_stride;
+    const std::uint32_t off_s = dst_index_in1 * tile_stride;
+    const std::uint32_t off_out = dst_index_out * tile_stride;
 
-    const sfpi::vInt out_of_range = shift_out_of_range_mask;
-
-#pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        vType a = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi].mode<layout>();
-        vType s = sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi].mode<layout>();
-        sfpi::vInt shift = sfpi::as<sfpi::vInt>(s);
-
-        // A positive shift amount shifts left.
-        sfpi::vUInt result = sfpi::shft(sfpi::as<sfpi::vUInt>(a), shift, sfpi::ShiftMode::Logical);
-
-        // A shift amount outside [0, 32) produces 0.
-        v_if((shift & out_of_range) != 0) { result = 0; }
-        v_endif
-
-        sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi].mode<layout>() = sfpi::as<vType>(result);
-        sfpi::dst_reg++;
+    // Load out_of_range mask (~31 = 0xFFFFFFE0) into LREG7 once per tile.
+    TTI_SFPLOADI(p_sfpu::LREG7, sfpi::SFPLOADI_MOD0_USHORT, 0xFFE0);
+    TTI_SFPLOADI(p_sfpu::LREG7, sfpi::SFPLOADI_MOD0_UPPER, 0xFFFF);
+    if constexpr (RIGHT_SHIFT) {
+        TTI_SFPLOADI(p_sfpu::LREG6, sfpi::SFPLOADI_MOD0_USHORT, 0);
     }
+
+    constexpr std::uint32_t ROW_STEP = ckernel::math::SFP_ROWS;
+    constexpr std::uint32_t REPLAY_START = 0;
+    // Left:  load a, load s, shft(a,s), and(s,mask), setcc(ne0), mov(0->a), encc, store = 8 insns!
+    // Wait: SFPAND overwrites dst (s), so do shft BEFORE and on Left; on Right: load a, load s, mov(s->tmp), and(tmp,mask), setcc(ne0), mov(0->a), encc, neg(s), shft(a,s), store = 10 insns!
+    constexpr std::uint32_t REPLAY_LEN = RIGHT_SHIFT ? 10u : 8u;
+
+    TTI_REPLAY(REPLAY_START, REPLAY_LEN, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 1 /*load_mode*/);
+    TT_SFPLOAD(p_sfpu::LREG0, SFPMEM_MODE, ADDR_MOD_7, 0, off_a);
+    TT_SFPLOAD(p_sfpu::LREG1, SFPMEM_MODE, ADDR_MOD_7, 0, off_s);
+    if constexpr (!RIGHT_SHIFT) {
+        TTI_SFPSHFT(0, p_sfpu::LREG1, p_sfpu::LREG0, 0);                  // L0 = L0 << L1 (logical)
+        TTI_SFPAND(p_sfpu::LREG7, p_sfpu::LREG1);                         // L1 = shift & ~31
+        TTI_SFPSETCC(0, p_sfpu::LREG1, sfpi::SFPSETCC_MOD1_LREG_NE0);     // out of [0, 32)?
+        TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_USHORT, 0);       // L0 = 0
+        TTI_SFPENCC(0, 0);
+    } else {
+        TTI_SFPMOV(p_sfpu::LREG1, p_sfpu::LREG2, 0);                      // L2 = shift
+        TTI_SFPAND(p_sfpu::LREG7, p_sfpu::LREG2);                         // L2 = shift & ~31
+        TTI_SFPSETCC(0, p_sfpu::LREG2, sfpi::SFPSETCC_MOD1_LREG_NE0);     // out of [0, 32)?
+        TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_USHORT, 0);       // L0 = 0
+        TTI_SFPENCC(0, 0);
+        // Negate L1 = 0 - L1 (LREG6 holds 0; mod1 = 2 | SFPIADD_DISABLE_CC computes lreg_c - lreg_dest).
+        TTI_SFPIADD(0, p_sfpu::LREG6, p_sfpu::LREG1, 0x2 | p_sfpu::sfp_binary_mod::SFPIADD_DISABLE_CC);
+        TTI_SFPSHFT(0, p_sfpu::LREG1, p_sfpu::LREG0, ARITHMETIC ? 2 : 0); // L0 = L0 >> shift
+    }
+    TT_SFPSTORE(p_sfpu::LREG0, SFPMEM_MODE, ADDR_MOD_5, 0, off_out);
+    _llk_math_eltwise_sfpu_replay_faces_<ITERATIONS, REPLAY_START, REPLAY_LEN, ROW_STEP>(vector_mode);
+}
+
+template <bool APPROXIMATION_MODE, int ITERATIONS, InstrModLoadStore INSTRUCTION_MODE, bool SIGN_MAGNITUDE_FORMAT>
+inline void calculate_binary_left_shift(
+    const std::uint32_t dst_index_in0,
+    const std::uint32_t dst_index_in1,
+    const std::uint32_t dst_index_out,
+    const VectorMode vector_mode = VectorMode::None) {
+    _calculate_binary_shift_replay_<ITERATIONS, INSTRUCTION_MODE, SIGN_MAGNITUDE_FORMAT, false, false>(
+        dst_index_in0, dst_index_in1, dst_index_out, vector_mode);
 }
 
 template <bool APPROXIMATION_MODE, int ITERATIONS, InstrModLoadStore INSTRUCTION_MODE, bool SIGN_MAGNITUDE_FORMAT>
 inline void calculate_binary_right_shift(
-    const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
-    static_assert(
-        is_valid_instruction_mode(INSTRUCTION_MODE), "INSTRUCTION_MODE must be one of: INT32_2S_COMP, INT32, UINT16.");
-
-    constexpr InstrModLoadStore sfpload_instr_mod =
-        SIGN_MAGNITUDE_FORMAT ? InstrModLoadStore::INT32_2S_COMP : INSTRUCTION_MODE;
-    constexpr sfpi::DataLayout layout = shift_layout<sfpload_instr_mod>();
-    using vType = shift_vtype<layout>;
-
-    const sfpi::vInt out_of_range = shift_out_of_range_mask;
-
-#pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        vType a = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi].mode<layout>();
-        vType s = sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi].mode<layout>();
-        sfpi::vInt value = sfpi::as<sfpi::vInt>(a);
-        sfpi::vInt shift = sfpi::as<sfpi::vInt>(s);
-
-        // A shift amount outside [0, 32) produces 0, not the -1 an unbounded arithmetic shift of a
-        // negative operand would give. Zeroing the operand rather than the result keeps the single
-        // shift below correct for those lanes and lets the negation happen in place.
-        v_if((shift & out_of_range) != 0) { value = 0; }
-        v_endif
-
-        // Blackhole's SFPSHFT fills the vacated high bits from the sign bit in arithmetic mode, so
-        // a negative operand needs no hand-rolled mask of 1's. A negative amount shifts right.
-        sfpi::vInt result = sfpi::shft(value, -shift, sfpi::ShiftMode::Arithmetic);
-
-        sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi].mode<layout>() = sfpi::as<vType>(result);
-        sfpi::dst_reg++;
-    }
+    const std::uint32_t dst_index_in0,
+    const std::uint32_t dst_index_in1,
+    const std::uint32_t dst_index_out,
+    const VectorMode vector_mode = VectorMode::None) {
+    _calculate_binary_shift_replay_<ITERATIONS, INSTRUCTION_MODE, SIGN_MAGNITUDE_FORMAT, true, true>(
+        dst_index_in0, dst_index_in1, dst_index_out, vector_mode);
 }
 
 template <bool APPROXIMATION_MODE, int ITERATIONS, InstrModLoadStore INSTRUCTION_MODE, bool SIGN_MAGNITUDE_FORMAT>
 inline void calculate_logical_right_shift(
-    const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
-    static_assert(
-        is_valid_instruction_mode(INSTRUCTION_MODE), "INSTRUCTION_MODE must be one of: INT32_2S_COMP, INT32, UINT16.");
-
-    constexpr InstrModLoadStore sfpload_instr_mod =
-        SIGN_MAGNITUDE_FORMAT ? InstrModLoadStore::INT32_2S_COMP : INSTRUCTION_MODE;
-    constexpr sfpi::DataLayout layout = shift_layout<sfpload_instr_mod>();
-    using vType = shift_vtype<layout>;
-
-    const sfpi::vInt out_of_range = shift_out_of_range_mask;
-
-#pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        vType a = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi].mode<layout>();
-        vType s = sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi].mode<layout>();
-        sfpi::vUInt value = sfpi::as<sfpi::vUInt>(a);
-        sfpi::vInt shift = sfpi::as<sfpi::vInt>(s);
-
-        // A shift amount outside [0, 32) produces 0. Zeroing the operand rather than the result
-        // keeps the single shift below correct for those lanes and lets the negation happen in
-        // place.
-        v_if((shift & out_of_range) != 0) { value = 0; }
-        v_endif
-
-        // A negative amount shifts right.
-        sfpi::vUInt result = sfpi::shft(value, -shift, sfpi::ShiftMode::Logical);
-
-        sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi].mode<layout>() = sfpi::as<vType>(result);
-        sfpi::dst_reg++;
-    }
+    const std::uint32_t dst_index_in0,
+    const std::uint32_t dst_index_in1,
+    const std::uint32_t dst_index_out,
+    const VectorMode vector_mode = VectorMode::None) {
+    _calculate_binary_shift_replay_<ITERATIONS, INSTRUCTION_MODE, SIGN_MAGNITUDE_FORMAT, true, false>(
+        dst_index_in0, dst_index_in1, dst_index_out, vector_mode);
 }
 
 template <bool APPROXIMATION_MODE, int ITERATIONS, InstrModLoadStore INSTRUCTION_MODE, bool SIGN_MAGNITUDE_FORMAT>

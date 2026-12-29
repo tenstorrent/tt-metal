@@ -125,24 +125,26 @@ inline __attribute__((always_inline)) void _llk_math_eltwise_sfpu_apply_vector_m
 
 /**
  * @brief Replays a recorded SFPU row body over the faces selected by @p vector_mode, for a kernel that records its
- *        body once per call and advances Dest with an ADDR_MOD auto-increment of 2 rows per replay.
+ *        body once per call and advances Dest with an ADDR_MOD auto-increment of ROWS_PER_REPLAY rows per replay.
  *
- * ITERATIONS must be 8, so a face is exactly 8 replays and RC and R are one run of replays with no face advance. C
+ * ITERATIONS * ROWS_PER_REPLAY must equal FACE_R_DIM, so a face is exactly ITERATIONS replays (8 for 2-row
+ * kernels, 4 for 4-row kernels such as copy_dest_value) and RC and R are one run of replays with no face advance. C
  * advances per face with the carriage-return SETRWC used by @ref _llk_math_eltwise_sfpu_apply_vector_mode_. Any other
  * mode replays one face.
  *
- * @note The caller's init must program the ADDR_MOD used by the recorded SFPSTORE with dest.incr == SFP_ROWS; this
+ * @note The caller's init must program the ADDR_MOD used by the recorded SFPSTORE with dest.incr == ROWS_PER_REPLAY; this
  *       helper cannot check it.
  *
  * @tparam ITERATIONS: Replays (2-row groups) per face.
  * @tparam REPLAY_START: Replay buffer slot of the recorded body.
  * @tparam REPLAY_LEN: Length of the recorded body.
+ * @tparam ROWS_PER_REPLAY: Dest rows processed per replay (must match the dest.incr of the ADDR_MOD used by the recorded SFPSTORE; default SFP_ROWS).
  * @param vector_mode: Faces to process, as for @ref _llk_math_eltwise_sfpu_apply_vector_mode_.
  */
-template <int ITERATIONS, std::uint32_t REPLAY_START, std::uint32_t REPLAY_LEN>
+template <int ITERATIONS, std::uint32_t REPLAY_START, std::uint32_t REPLAY_LEN, int ROWS_PER_REPLAY = SFP_ROWS>
 inline __attribute__((always_inline)) void _llk_math_eltwise_sfpu_replay_faces_(const VectorMode vector_mode)
 {
-    static_assert(ITERATIONS * SFP_ROWS == FACE_R_DIM, "a face must be exactly ITERATIONS replays");
+    static_assert(ITERATIONS * ROWS_PER_REPLAY == FACE_R_DIM, "a face must be exactly ITERATIONS replays");
     const auto replay_face = [](const int replays)
     {
 #pragma GCC unroll 8

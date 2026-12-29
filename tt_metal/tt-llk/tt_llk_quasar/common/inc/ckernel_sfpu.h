@@ -41,6 +41,12 @@ inline void _sfpu_configure_addrmod_()
         .dest = {.incr = 0},
     }
         .set(ADDR_MOD_7);
+    addr_mod_t {
+        .srca = {.incr = 0},
+        .srcb = {.incr = 0},
+        .dest = {.incr = ckernel::math::SFP_ROWS},
+    }
+        .set(ADDR_MOD_5);
 }
 
 /**
