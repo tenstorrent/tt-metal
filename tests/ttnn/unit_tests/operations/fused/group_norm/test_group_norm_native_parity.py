@@ -27,6 +27,8 @@ import pytest
 import torch
 import ttnn
 
+from tt_py_test_utils_common.utility_functions import is_slow_dispatch
+
 from tests.ttnn.unit_tests.operations.fused.group_norm.group_norm_test_utils import (
     BF16_SHARDED_TOLERANCE,
     EPS,
@@ -837,7 +839,8 @@ def test_l1_output_without_l1_plan(device, shape, G, dtype, with_beta):
     bias = _rm_affine(b.reshape(1, 1, 1, C), device) if with_beta else None
 
     plan = group_norm_plan(tt_x, G, epsilon=EPS, weight=weight, bias=bias, memory_config=L1)
-    if device.arch() == ttnn.device.Arch.WORMHOLE_B0:
+    # Slow dispatch leaves more cores and L1 banks, so the planner can fit the output there.
+    if device.arch() == ttnn.device.Arch.WORMHOLE_B0 and not is_slow_dispatch():
         assert not plan["out_l1"], plan
 
     out = ttnn.group_norm(

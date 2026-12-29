@@ -7,6 +7,8 @@ from pathlib import Path
 import pytest
 import ttnn
 
+from tt_py_test_utils_common.utility_functions import is_slow_dispatch
+
 from tests.ttnn.unit_tests.operations.fused.group_norm.group_norm_test_utils import (
     EPS,
     group_norm_plan,
@@ -58,9 +60,12 @@ def plan_regime(plan):
 def assert_regime():
     """Checks that the default planner puts these tensors in the regime a test is meant to cover. The regime shapes
     are sized for a 110-core Blackhole grid; on another grid the check fails instead of the test silently covering a
-    different path."""
+    different path. Slow dispatch (the simulators) frees the dispatch cores for compute, so the shapes land in other
+    regimes there and the test is skipped."""
 
     def check(want, tt_input, num_groups, *, weight=None, bias=None, epsilon=EPS, inplace=False):
+        if is_slow_dispatch():
+            pytest.skip("regime shapes are sized for the fast-dispatch grid")
         plan = group_norm_plan(tt_input, num_groups, weight=weight, bias=bias, epsilon=epsilon, inplace=inplace)
         got = plan_regime(plan)
         assert got == set(want), f"planner regime {sorted(got)} != {sorted(want)}: {plan}"

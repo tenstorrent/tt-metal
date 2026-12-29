@@ -24,6 +24,8 @@ import pytest
 import torch
 import ttnn
 
+from tt_py_test_utils_common.utility_functions import skip_for_slow_dispatch
+
 from tests.ttnn.unit_tests.operations.fused.group_norm.group_norm_test_utils import (
     EPS,
     TOLERANCES,
@@ -34,7 +36,10 @@ from tests.ttnn.unit_tests.operations.fused.group_norm.group_norm_test_utils imp
     torch_group_norm,
 )
 
-pytestmark = pytest.mark.use_module_device({"trace_region_size": 16 * 1024 * 1024})
+pytestmark = [
+    pytest.mark.use_module_device({"trace_region_size": 16 * 1024 * 1024}),
+    skip_for_slow_dispatch("trace capture needs fast dispatch"),
+]
 
 DRAM_OUT, L1_OUT = "dram_out", "l1_out"
 
