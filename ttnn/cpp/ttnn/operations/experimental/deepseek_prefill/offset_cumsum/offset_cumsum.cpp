@@ -21,6 +21,11 @@ std::array<ttnn::Tensor, 4> offset_cumsum(
     const ttnn::MemoryConfig& memory_config,
     bool use_l1_small_for_semaphores,
     const std::optional<tt::tt_metal::SubDeviceId>& subdevice_id) {
+    std::optional<CoreRangeSet> cores;
+    if (subdevice_id.has_value()) {
+        cores = input_tensor.device()->worker_cores(tt::tt_metal::HalProgrammableCoreType::TENSIX, *subdevice_id);
+        TT_FATAL(cores->contains(CoreCoord{0, 0}), "offset_cumsum runs on core (0, 0), outside its sub-device");
+    }
     const auto& shape = input_tensor.logical_shape();
     uint32_t n_routed_experts = shape[-1];
 
@@ -41,10 +46,6 @@ std::array<ttnn::Tensor, 4> offset_cumsum(
         /*num_buffers_per_channel=*/std::nullopt,
         /*use_l1_small_for_semaphores=*/use_l1_small_for_semaphores);
 
-    std::optional<CoreRangeSet> cores;
-    if (subdevice_id.has_value()) {
-        cores = input_tensor.device()->worker_cores(tt::tt_metal::HalProgrammableCoreType::TENSIX, *subdevice_id);
-    }
     auto row_major = ttnn::to_layout(gathered, tt::tt_metal::Layout::ROW_MAJOR, std::nullopt, std::nullopt, cores);
 
     return ttnn::prim::offset_cumsum(row_major, cluster_axis, experts_per_chip);
