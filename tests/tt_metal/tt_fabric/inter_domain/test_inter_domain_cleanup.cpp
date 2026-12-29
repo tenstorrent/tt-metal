@@ -536,7 +536,7 @@ public:
             workload.add_program(distributed::MeshCoordinateRange(coord_of.at(asic)), std::move(program));
             started += count * requests.packets * requests.repeats;
             if (requests.halve_second_request_packets && count > 1) {
-                started += requests.packets;
+                started += requests.packets * requests.repeats;
             }
             ++slot;
         }
