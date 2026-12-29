@@ -8,7 +8,7 @@ sum of A[g] @ W[g], scattered along scatter_dim. Shapes are per-device prefill s
 DeepSeek-V3, Kimi K2.7 / K3, GLM 5.x, MiniMax-M3 and MiMo-V2 at TP=4, at each model's production precision.
 
 The Ring cases need the whole box as one ring: a QuietBox 2 opened as 1x4 under FABRIC_2D_TORUS_XY closes its snake
-cycle. The Linear cases run on the whole box as a 1x2 (p300) or 1x4 (QuietBox 2) line; other machines skip.
+cycle. The reduction-plan cases also run on a 4x4 Galaxy stage with a ring along X. The Linear cases run on the whole box as a 1x2 (p300) or 1x4 (QuietBox 2) line; other machines skip.
 """
 
 import pytest
@@ -407,6 +407,87 @@ def test_program_cache(mesh_device):
     entries = mesh_device.num_program_cache_entries()
     run_case(mesh_device, (1, 1, 640, 1536), (1536, 7168), calls=2, **kwargs)
     assert mesh_device.num_program_cache_entries() == entries, "a repeated call built a new program"
+
+
+@skip_for_wormhole_b0()
+@pytest.mark.parametrize(
+    "mesh_device, device_params",
+    [
+        pytest.param((1, 4), ring_device_params(), id="1x4"),
+        pytest.param((4, 4), dict(ring_device_params(), fabric_config=ttnn.FabricConfig.FABRIC_2D_TORUS_X), id="4x4"),
+    ],
+    indirect=True,
+)
+@pytest.mark.parametrize("split", [False, True], ids=["single", "split"])
+def test_reduction_plan(mesh_device, expect_error, split):
+    """Block size and L1 policy are independent, including on a warm program-cache hit."""
+    shape = tuple(mesh_device.shape)
+    a = to_mesh(random_stacked(shape, (1, 1, 640, 1408), 0), mesh_device, ttnn.bfloat16)
+    w = to_mesh(random_stacked(shape, (1408, 8704), 1, 1408**-0.5), mesh_device, ttnn.bfloat8_b)
+
+    def run(kb, *, deterministic=True, headroom=64 * 1024):
+        kwargs = dict(
+            cluster_axis=1,
+            topology=ttnn.Topology.Ring,
+            l1_headroom=headroom,
+            memory_config=L1,
+            program_config=ttnn.MatmulReduceScatterPrefillProgramConfig(k_block=kb, deterministic=deterministic),
+        )
+        if split:
+            outs = ttnn.experimental.matmul_reduce_scatter_prefill_split(a, w, 8192, split_memory_config=DRAM, **kwargs)
+        else:
+            outs = [ttnn.experimental.matmul_reduce_scatter_prefill(a, w, **kwargs)]
+        values = [ttnn.to_torch(t) for out in outs for t in ttnn.get_device_tensors(out)]
+        for out in outs:
+            ttnn.deallocate(out)
+        return last_plan(), values
+
+    for kb in (0, 3, 45):
+        with expect_error(RuntimeError, "k_block must be a positive divisor of 44 tiles"):
+            run(kb)
+
+    grid = mesh_device.compute_with_storage_grid_size()
+
+    def occupy(kib):
+        # One 32x32 BF16 tile per bank takes 2 KiB.
+        return ttnn.empty(
+            (grid.x * grid.y * ttnn.TILE_SIZE, kib // 2 * ttnn.TILE_SIZE),
+            device=mesh_device,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            memory_config=L1,
+        )
+
+    def check_replay(plan, reference, kb, **kwargs):
+        replay, actual = run(kb, **kwargs)
+        assert replay == plan  # Includes super-block, residency, chunks and ring half-split.
+        for x, y in zip(actual, reference, strict=True):
+            assert torch.equal(x, y)
+
+    for kb in (None, 11, 22):
+        plan, reference = run(kb)
+        if kb is not None:
+            assert plan["kb"] == kb
+        pressure = occupy(64)
+        entries = mesh_device.num_program_cache_entries()
+        check_replay(plan, reference, kb)
+        assert mesh_device.num_program_cache_entries() == entries
+        ttnn.deallocate(pressure)
+
+    # The unchunked plan no longer fits. A fixed divisor alone still allows a different reduction.
+    pressure = occupy(384)
+    entries = mesh_device.num_program_cache_entries()
+    for kb in (None, 11):
+        with expect_error(RuntimeError, "deterministic plan and output need"):
+            run(kb)
+    assert mesh_device.num_program_cache_entries() == entries
+    adaptive, _ = run(11, deterministic=False)
+    assert adaptive["kb"] == 11
+    assert adaptive["chunks"] != (1, 1)
+    # Headroom can select that smaller plan deterministically, even after releasing the tensor.
+    smaller, reference = run(11, headroom=512 * 1024)
+    ttnn.deallocate(pressure)
+    check_replay(smaller, reference, 11, headroom=512 * 1024)
 
 
 @skip_for_wormhole_b0()

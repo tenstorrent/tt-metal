@@ -75,7 +75,7 @@ class TtDirectMQA(SparseKvTransport):
         *,
         layout,
         token_slots,
-        qkv_k_block=None,
+        qkv_program_config=None,
         dispatch_from=None,
         num_links=2,
         cache_path=None,
@@ -83,7 +83,7 @@ class TtDirectMQA(SparseKvTransport):
         self.heads, self.head_dim = cfg["num_attention_heads"], cfg["head_dim"]
         self.hidden_size = cfg["hidden_size"]
         self.q_width = self.heads * self.head_dim
-        self.qkv_k_block = qkv_k_block
+        self.qkv_program_config = qkv_program_config
         if cfg["num_key_value_heads"] != 1 or cfg["v_head_dim"] != self.head_dim:
             raise ValueError("Direct MQA requires one KV head with equal key and value widths")
         if layout.cache_format != MlaKvCacheFormat.SCALED_FP8 or layout.geometry.latent_dim != self.head_dim * 2:
@@ -178,7 +178,7 @@ class TtDirectMQA(SparseKvTransport):
             compute_kernel_config=ttnn.ComputeConfigDescriptor(math_fidelity=ttnn.MathFidelity.HiFi4),
             memory_config=ttnn.L1_MEMORY_CONFIG,
             split_memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            k_block=self.qkv_k_block,
+            program_config=self.qkv_program_config,
         )
 
     def write_kv(self, x, cache, slot, start, end, metadata=None):

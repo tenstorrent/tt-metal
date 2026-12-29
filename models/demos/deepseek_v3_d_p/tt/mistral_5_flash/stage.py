@@ -40,6 +40,7 @@ class FlashStage:
         return self.layout.slots + int(self.forward_chunks == 4)
 
     def direct_mqa(self, mesh, cfg, weights, layer, *, cache_path=None):
+        import ttnn
         from models.demos.deepseek_v3_d_p.tt.mla.direct_mqa import TtDirectMQA
 
         return TtDirectMQA(
@@ -50,8 +51,9 @@ class FlashStage:
             layout=self.layout,
             token_slots=self.token_slots(),
             dispatch_from=SPARSE_DISPATCH_FROM,
-            # Use the same QKV reduction tree for every pack width.
-            qkv_k_block=11,
+            # 5,632 / TP4 = 44 local K tiles. Four groups of 11 keep QKV unchunked and avoid
+            # different BF16 rounding when packed forwards leave less L1 free.
+            qkv_program_config=ttnn.MatmulReduceScatterPrefillProgramConfig(k_block=11, deterministic=True),
             cache_path=cache_path,
         )
 
