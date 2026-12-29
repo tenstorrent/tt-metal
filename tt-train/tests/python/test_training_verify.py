@@ -275,7 +275,7 @@ def test_verify_guards_nan_logits_seq_len_ignored_keys_and_2d_tp(hf_dir, tmp_pat
 
 
 def test_aliases_prepare_load_slice_rows_and_host_device_check_guards(hf_dir, tmp_path, registries, monkeypatch):
-    """Host-only regression tests for all 4 Copilot fixes + provider-options isolation + mesh.open() failure."""
+    """Host-only checks for HfSpec aliases, slice_rows, provider-options isolation, and mesh lifecycle guards."""
     from ttml.formats import WeightRule
     from ttml.formats.hf import HfLoadPlan, HfSpec
     from ttml.jobs.verify import _device_checks, _unread_tensors
@@ -906,7 +906,7 @@ def test_check_reuse_aborts_first_job_releases_metal_env_and_runs_second_job(hf_
 
 
 def test_presets_apply_checks_model_options_empty_tp_options_empty_lora_and_multidevice_logits(
-    hf_dir, registries, monkeypatch
+    hf_dir, tmp_path, registries, monkeypatch, expect_error
 ):
     """Verify check_model_options in presets_apply, explicit empty options: {} in tensor_parallel, empty lora_targets
     with covering lora presets, and multi-device _logits gather + reset_graph."""
@@ -1076,6 +1076,77 @@ def test_presets_apply_checks_model_options_empty_tp_options_empty_lora_and_mult
         ]
     finally:
         shutil.rmtree(tied_dir, ignore_errors=True)
+
+    # 6. Explicit disallowed --lora-targets fail under bounded presets, dot-qualified targets pass, model_options type
+    #    & NaN CLI JSON are rejected, _synthetic_dataset respects provider.vocab_size, and close/release errors don't
+    #    mask root failures.
+    from ttml.jobs.verify import _preset_lora_params, _reuse_checks, _synthetic_dataset
+
+    with expect_error(TypeError, "model_options must be a mapping"):
+        verify_model(hf_dir, model_options="bad")  # type: ignore[arg-type]
+    with expect_error(SystemExit, "2"):
+        main([str(hf_dir), "--model-options", '{"a": NaN}'])
+
+    bounded_preset = register_preset(
+        {
+            "preset": {"name": "bounded/lora", "model": str(hf_dir), "method": "lora"},
+            "device": {"type": "p150", "mesh_shape": [1, 1]},
+            "limits": {
+                "general": {"max_sequence_length": 64},
+                "model": {"lora": {"max_rank": 4, "target_modules": ["q_proj", "o_proj"]}},
+            },
+        }
+    )
+    assert _preset_lora_params(bounded_preset, ["model.layers.0.self_attn.q_proj"], default_rank=8, strict=True) == (
+        4,
+        ["model.layers.0.self_attn.q_proj"],
+    )
+    with expect_error(ValueError, "not allowed by preset"):
+        _preset_lora_params(bounded_preset, ["typo_proj"], default_rank=8, strict=True)
+    disallowed_checks = _by_name(
+        verify_model(hf_dir, preset="bounded/lora", lora_targets=["typo_proj"], max_sequence_length=32)
+    )
+    assert disallowed_checks["check_hf takes the checkpoint"].ok is False
+    assert "not allowed by preset" in disallowed_checks["check_hf takes the checkpoint"].detail
+
+    small_ds = _synthetic_dataset(str(tmp_path / "no_cfg"), 64, 4, vocab_size=32)
+    assert all(0 <= tok < 32 for ex in small_ds.train_examples() for tok in ex["input_ids"])
+
+    # _reuse_checks: release_metal_env() failure while unwinding a job.setup() error must not mask the root error.
+    class _ExplodingJob:
+        def __init__(self, callbacks=(), dataset=None):
+            pass
+
+        def setup(self, cfg):
+            raise RuntimeError("root setup failure")
+
+        def cleanup(self):
+            pass
+
+    with monkeypatch.context() as mp:
+        mp.setattr("ttml.jobs.job.TrainingJob", _ExplodingJob)
+        mp.setattr(
+            ttml.core.distributed,
+            "release_metal_env",
+            lambda: (_ for _ in ()).throw(RuntimeError("secondary release error")),
+        )
+        reuse_res = _reuse_checks(
+            str(hf_dir),
+            str(hf_dir),
+            SimpleNamespace(
+                provider="hf",
+                options={},
+                max_sequence_length=32,
+                model_type=None,
+                runner_type=None,
+                embedding_placement=None,
+            ),
+            {"mesh_shape": [1, 1]},
+            SimpleNamespace(dp_size=1, fsdp=False),
+            ("q_proj",),
+            vocab_size=32,
+        )
+    assert len(reuse_res) == 1 and reuse_res[0].ok is False and "root setup failure" in reuse_res[0].detail
 
     # 6. Caller model_type override is preserved in presets_apply when limits.model.lora.target_modules is set, and
     #    external HF-exporting providers that skip peft.lora_targets in __init__ still fail on bogus target_modules.

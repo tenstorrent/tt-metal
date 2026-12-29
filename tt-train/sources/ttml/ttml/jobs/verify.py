@@ -189,14 +189,25 @@ def _resolve_provider_defaults(
 _DEFAULT_LORA_TARGETS: tuple[str, ...] = ("q_proj", "v_proj")
 
 
-def _preset_lora_params(preset: Any, requested_targets: Sequence[str], *, default_rank: int) -> tuple[int, list[str]]:
+def _preset_lora_params(
+    preset: Any, requested_targets: Sequence[str], *, default_rank: int, strict: bool = False
+) -> tuple[int, list[str]]:
     """Resolve ``(rank, target_modules)`` honoring *preset*'s ``limits.model.lora`` bounds when set."""
+    from .presets import _target_allowed
+
     max_rank = preset.max_lora_rank if preset is not None else None
     rank = min(default_rank, max_rank) if max_rank is not None else default_rank
     allowed_targets = preset.allowed_lora_targets if preset is not None else None
     if allowed_targets is not None:
         allowed = set(allowed_targets)
-        targets = [t for t in requested_targets if t in allowed] or list(allowed_targets)
+        if strict and requested_targets:
+            disallowed = [t for t in requested_targets if not _target_allowed(t, allowed)]
+            if disallowed:
+                raise ValueError(
+                    f"lora_targets {disallowed} are not allowed by preset {preset.name!r} "
+                    f"(allowed: {list(allowed_targets)})"
+                )
+        targets = [t for t in requested_targets if _target_allowed(t, allowed)] or list(allowed_targets)
     else:
         targets = list(requested_targets) or ["q_proj"]
     return rank, targets
@@ -249,6 +260,9 @@ def verify_model(
     if tol <= 0.0:
         raise ValueError(f"logits_tolerance must be positive, got {tol}")
     logits_tolerance = tol
+
+    if model_options is not None and not isinstance(model_options, Mapping):
+        raise TypeError(f"model_options must be a mapping, got {type(model_options).__name__}")
 
     explicit_lora_targets: Optional[tuple[str, ...]] = None
     if lora_targets is not None:
@@ -307,7 +321,9 @@ def verify_model(
             and (selected_preset is None or selected_preset.method == "lora")
         )
         if use_lora:
-            rank, targets = _preset_lora_params(selected_preset, resolved_lora_targets, default_rank=8)
+            rank, targets = _preset_lora_params(
+                selected_preset, resolved_lora_targets, default_rank=8, strict=bool(explicit_lora_targets)
+            )
             lora = LoraConfig(rank=rank, alpha=2 * rank, target_modules=targets)
         else:
             lora = None
@@ -457,7 +473,14 @@ def verify_model(
         )
     if check_reuse:
         checks += _reuse_checks(
-            hf_dir, source_dir, base_settings, raw_device_config, mesh, resolved_lora_targets, selected_preset
+            hf_dir,
+            source_dir,
+            base_settings,
+            raw_device_config,
+            mesh,
+            resolved_lora_targets,
+            selected_preset,
+            vocab_size=getattr(state_holder["provider"], "vocab_size", None),
         )
     return checks
 
@@ -721,7 +744,12 @@ def _device_checks(
         except Exception:  # noqa: BLE001 -- always close the mesh
             pass
         gc.collect()
-        mesh.close()
+        unwinding = sys.exc_info()[0] is not None
+        try:
+            mesh.close()
+        except Exception as error:  # noqa: BLE001 -- preserve root exception or report as a failed Check
+            if not unwinding:
+                checks.append(Check("the device mesh closes", False, str(error)))
     return checks
 
 
@@ -729,25 +757,34 @@ class _AbortStep(Exception):
     """Sentinel raised inside ``on_after_forward`` or ``on_step_end`` to test mid-step failure recovery."""
 
 
-def _synthetic_dataset(source_dir: str, max_sequence_length: int, count: int) -> Any:
+def _synthetic_dataset(
+    source_dir: str, max_sequence_length: int, count: int, *, vocab_size: Optional[int] = None
+) -> Any:
     """Small in-memory tokenized examples sized to the checkpoint's vocab, needing no tokenizer or hub download."""
     from .data import InMemoryProvider
 
-    vocab_size = 256
-    config_path = Path(source_dir) / "config.json"
-    if config_path.is_file():
-        try:
-            raw_cfg = json.loads(config_path.read_text(encoding="utf-8"))
-            raw_vocab = raw_cfg.get("vocab_size") if isinstance(raw_cfg, Mapping) else None
-            if isinstance(raw_vocab, int) and not isinstance(raw_vocab, bool) and raw_vocab >= 8:
-                vocab_size = raw_vocab
-        except (OSError, ValueError):
-            pass
+    resolved_vocab = (
+        vocab_size if isinstance(vocab_size, int) and not isinstance(vocab_size, bool) and vocab_size >= 2 else None
+    )
+    if resolved_vocab is None:
+        config_path = Path(source_dir) / "config.json"
+        if config_path.is_file():
+            try:
+                raw_cfg = json.loads(config_path.read_text(encoding="utf-8"))
+                raw_vocab = raw_cfg.get("vocab_size") if isinstance(raw_cfg, Mapping) else None
+                if isinstance(raw_vocab, int) and not isinstance(raw_vocab, bool) and raw_vocab >= 2:
+                    resolved_vocab = raw_vocab
+            except (OSError, ValueError):
+                pass
+    if resolved_vocab is None:
+        resolved_vocab = 256
     prompt_len = max(1, max_sequence_length // 2)
     examples = []
     for row in range(count):
-        ids = [(row + idx + 1) % vocab_size for idx in range(max_sequence_length)]
-        labels = [-100] * prompt_len + [(row + idx + 2) % vocab_size for idx in range(prompt_len, max_sequence_length)]
+        ids = [(row + idx + 1) % resolved_vocab for idx in range(max_sequence_length)]
+        labels = [-100] * prompt_len + [
+            (row + idx + 2) % resolved_vocab for idx in range(prompt_len, max_sequence_length)
+        ]
         examples.append({"input_ids": ids, "labels": labels})
     return InMemoryProvider(examples)
 
@@ -760,6 +797,8 @@ def _reuse_checks(
     mesh: Any,
     lora_targets: Sequence[str],
     selected_preset: Any = None,
+    *,
+    vocab_size: Optional[int] = None,
 ) -> list[Check]:
     """Run two back-to-back ``TrainingJob`` runs on one instance (one aborted mid-step, one completing a step) with
     ``release_metal_env()`` between them, matching how a long-lived training server worker reuses chips across jobs."""
@@ -836,14 +875,21 @@ def _reuse_checks(
             "transformer_config": transformer,
             "device_config": _thaw(raw_device_config),
         }
-        dataset = _synthetic_dataset(source_dir, base_settings.max_sequence_length, max(4, 2 * batch_size))
+        dataset = _synthetic_dataset(
+            source_dir, base_settings.max_sequence_length, max(4, 2 * batch_size), vocab_size=vocab_size
+        )
         probe = _Probe()
         job = TrainingJob(callbacks=[probe], dataset=dataset)
 
         def release() -> None:
+            unwinding = sys.exc_info()[0] is not None
             job.cleanup()
             gc.collect()
-            ttml.core.distributed.release_metal_env()
+            try:
+                ttml.core.distributed.release_metal_env()
+            except Exception:  # noqa: BLE001 -- never mask an actively unwinding exception
+                if not unwinding:
+                    raise
 
         # Job 1: aborted mid-step; must fire on_train_error and release the device cleanly.
         probe.abort_on_forward = True
@@ -933,9 +979,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
     model_options = None
     if args.model_options is not None:
+        from ttml.formats._io import reject_json_constant
+
         try:
-            parsed = json.loads(args.model_options)
-        except json.JSONDecodeError as error:
+            parsed = json.loads(
+                args.model_options, parse_constant=lambda tok: reject_json_constant(tok, filename="--model-options")
+            )
+        except (json.JSONDecodeError, ValueError) as error:
             parser.error(f"--model-options must be a valid JSON object: {error}")
         if not isinstance(parsed, dict):
             parser.error("--model-options must be a JSON object")
