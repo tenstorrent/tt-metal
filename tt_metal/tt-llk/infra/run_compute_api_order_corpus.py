@@ -132,7 +132,7 @@ def _task_meta(task):
     return arch, thread, src
 
 
-def _run_one(task, sfpi_root=None, max_paths=24):
+def _run_one(task, sfpi_root=None, max_paths=24, use_pch=True):
     cc = _checker()
     sfpi = Path(sfpi_root) if sfpi_root else _sfpi_root()
     if sfpi is None:
@@ -157,7 +157,12 @@ def _run_one(task, sfpi_root=None, max_paths=24):
             "unknown_call_reasons": dict(analyzer.unknown_fallback_reasons),
         }, None
     arch, thread, src = task
-    args = cc.synth_args(src, arch, thread, sfpi)
+    try:
+        args = cc.synth_args(src, arch, thread, sfpi)
+        if use_pch:
+            args = cc.args_with_pch(args, arch, thread, sfpi)
+    except Exception as exc:  # noqa: BLE001
+        return src, arch, thread, [], {}, f"{type(exc).__name__}: {exc}"
     try:
         analyzer = cc.Analyzer(args, thread, arch, _table(arch), src)
         analyzer.analyze_paths(max_paths=max_paths)

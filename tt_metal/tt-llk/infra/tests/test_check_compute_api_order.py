@@ -793,5 +793,81 @@ def test_balance_and_clobber_rule_details(checker):
     assert assertion[0].detail["assert_message"] == "false condition"
 
 
+def test_do_while_zero_macro_wrapper_preserves_loop_balance(checker, tmp_path):
+    """A `do { ... } while (0)` statement-macro wrapper is not a repeating loop."""
+    src = tmp_path / "do_while_zero.cpp"
+    src.write_text(
+        """
+#include "api/compute/common.h"
+#include "api/compute/eltwise_binary.h"
+
+void kernel_main() {
+    compute_kernel_hw_startup(0, 1, 16);
+    add_init(0, 1);
+    for (uint32_t i = 0; i < 4; ++i) {
+        tile_regs_acquire();
+        do { add_tiles(0, 1, 0, 0, 0); tile_regs_commit(); } while (0);
+        tile_regs_wait();
+        do { tile_regs_release(); } while (0);
+    }
+}
+"""
+    )
+    for arch in ("wormhole_b0", "blackhole"):
+        for thread in ("MATH", "PACK"):
+            findings = analyze(checker, src, arch, thread)
+            assert not [f for f in findings if f.severity == "error"], findings
+
+
+def test_sequential_loop_dst_balance_is_checked(checker, tmp_path):
+    """A balanced earlier loop must not hide an intra-iteration DST error later."""
+    src = tmp_path / "sequential_loop_dst.cpp"
+    src.write_text(
+        """
+#include "api/compute/common.h"
+
+void kernel_main() {
+    compute_kernel_hw_startup(0, 1, 16);
+    for (uint32_t i = 0; i < 4; ++i) {
+        tile_regs_acquire();
+        tile_regs_commit();
+    }
+    for (uint32_t i = 0; i < 4; ++i) {
+        tile_regs_acquire();
+    }
+}
+"""
+    )
+    findings = analyze(checker, src, "wormhole_b0", "MATH")
+    assert [f.rule for f in findings if f.severity == "error"] == ["dst-balance"]
+
+
+def test_clobber_after_conditional_init_is_reported(checker, tmp_path):
+    """A later clobber invalidates an earlier conditional init match."""
+    src = tmp_path / "conditional_clobber.cpp"
+    src.write_text(
+        """
+#include "api/compute/common.h"
+#include "api/compute/matmul.h"
+#include "api/compute/tile_move_copy.h"
+
+void kernel_main() {
+    compute_kernel_hw_startup(0, 1, 16);
+    matmul_init(0, 1);
+    for (uint32_t i = 0; i < 4; ++i) {
+        if (i == 0) {
+            matmul_init(0, 1);
+        }
+        copy_init(0);
+        matmul_tiles(0, 1, 0, 0, 0);
+    }
+}
+"""
+    )
+    findings = analyze(checker, src, "wormhole_b0", "MATH")
+    errors = [f for f in findings if f.severity == "error"]
+    assert any(f.rule == "wrong-init" for f in errors), errors
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

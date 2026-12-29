@@ -47,6 +47,7 @@ import os
 import re
 import shutil
 import sys
+import tempfile
 import textwrap
 from pathlib import Path
 from typing import Iterable, Optional
@@ -85,6 +86,8 @@ def _template_arg_kind(ref, i):
         return ref.get_template_argument_kind(i)
     except ValueError:
         return None
+
+_MISSING = object()
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[2]
@@ -498,6 +501,15 @@ class RuleTable:
                     uninit_by[fn].append((op, tr))
             sfpu_groups[op.id] = op
 
+        # Low-level SFPU macro functors that directly implement a compute-API
+        # operation without a wrapper call in the AST (the wrapper names are
+        # already covered by the generated SFpu groups above).
+        for alias, op_id in (("calculate_binop_with_scalar", "sfpu.binop_with_scalar_tile"),):
+            op = sfpu_groups.get(op_id)
+            if op is not None and alias not in execute_by:
+                for tr in op.transitions:
+                    execute_by[alias].append((op, tr))
+
         assertion_rules = []
         for entry in raw.get("assertion_rules", ()) or ():
             arches = tuple(entry.get("architectures", ()))
@@ -759,7 +771,15 @@ class ExprEval:
         kind = _kind(cursor)
         try:
             if kind == ci.CursorKind.INTEGER_LITERAL:
-                m = _INT_RE.match(cursor.spelling or "".join(t.spelling for t in cursor.get_tokens()))
+                spelling = (cursor.spelling or "").strip()
+                if not spelling:
+                    # libclang can leave the spelling empty for a literal
+                    # produced by macro expansion and include unrelated
+                    # subsequent tokens in get_tokens(); the first token is the
+                    # literal spelling.
+                    tokens = list(cursor.get_tokens())
+                    spelling = tokens[0].spelling if tokens else ""
+                m = _INT_RE.match(spelling)
                 if not m:
                     return None
                 return int(m.group(1), 0)
@@ -1094,23 +1114,129 @@ class Canonicalizer:
     def __init__(self, evaluator: ExprEval):
         self.eval = evaluator
         self.frames: list[dict[str, Optional[str]]] = []
+        # Parallel bindings preserving operand identity across compile-time
+        # argument folding.  Synthetic discovery compile-time args all fold to
+        # 1, so distinct CB operands such as get_compile_time_arg_val(6) and
+        # (7) would otherwise both become "#1" in format checks.
+        self.format_frames: list[dict[str, Optional[str]]] = []
         self._text_cache: dict[tuple, str] = {}
 
-    def push(self, bindings: Optional[dict[str, Optional[str]]] = None):
+    def push(
+        self,
+        bindings: Optional[dict[str, Optional[str]]] = None,
+        format_bindings: Optional[dict[str, Optional[str]]] = None,
+    ):
         self.frames.append(bindings or {})
+        self.format_frames.append(format_bindings or {})
 
     def pop(self):
         self.frames.pop()
+        self.format_frames.pop()
 
     def bind(self, name: str, value: Optional[str]):
         if self.frames:
             self.frames[-1][name] = value
+
+    def bind_format(self, name: str, value: Optional[str]):
+        if self.format_frames:
+            self.format_frames[-1][name] = value
 
     def lookup(self, name: str) -> Optional[str]:
         for frame in reversed(self.frames):
             if name in frame:
                 return frame[name]
         return None
+
+    def lookup_format(self, name: str) -> Optional[str]:
+        for frame in reversed(self.format_frames):
+            if name in frame:
+                return frame[name]
+        return None
+
+    def format_identity(self, cursor: "ci.Cursor") -> Optional[str]:
+        """Stable identity of an operand expression, preserving compile-time arg index."""
+        try:
+            kind = _kind(cursor)
+            while kind in (
+                ci.CursorKind.PAREN_EXPR,
+                ci.CursorKind.UNEXPOSED_EXPR,
+                ci.CursorKind.CXX_STATIC_CAST_EXPR,
+                ci.CursorKind.CXX_FUNCTIONAL_CAST_EXPR,
+                ci.CursorKind.CSTYLE_CAST_EXPR,
+            ):
+                children = list(cursor.get_children())
+                if len(children) != 1:
+                    break
+                cursor = children[0]
+                kind = _kind(cursor)
+            if kind == ci.CursorKind.DECL_REF_EXPR:
+                name = cursor.spelling or ""
+                bound = self.lookup_format(name)
+                if bound is not None:
+                    return bound
+                decl = cursor.referenced
+                if decl is not None:
+                    decl_kind = _kind(decl)
+                    if decl_kind == ci.CursorKind.ENUM_CONSTANT_DECL:
+                        value = self.eval.eval(decl)
+                        if value is not None:
+                            return f"#{value}"
+                    elif decl_kind == ci.CursorKind.VAR_DECL and _decl_is_const(decl):
+                        initializer = next(
+                            (
+                                c
+                                for c in decl.get_children()
+                                if _kind(c)
+                                not in (
+                                    ci.CursorKind.TYPE_REF,
+                                    ci.CursorKind.TEMPLATE_REF,
+                                    ci.CursorKind.NAMESPACE_REF,
+                                )
+                            ),
+                            None,
+                        )
+                        if initializer is not None:
+                            ident = self.format_identity(initializer)
+                            if ident is not None:
+                                return ident
+                value = self.eval.eval(cursor)
+                if value is not None:
+                    return f"#{value}"
+                return self.text(cursor) or None
+            if kind == ci.CursorKind.CALL_EXPR:
+                ref = cursor.referenced
+                fname = ref.spelling if ref is not None else ""
+                if fname in ("get_compile_time_arg_val", "get_named_compile_time_arg_val"):
+                    identities = []
+                    for arg in cursor.get_arguments():
+                        ident = self.format_identity(arg)
+                        if ident is None:
+                            canon, _ = self.canonical(arg)
+                            ident = canon
+                        identities.append(ident)
+                    return f"{fname}({','.join(identities)})"
+                value = self.eval.eval(cursor)
+                if value is not None:
+                    return f"#{value}"
+                canon, _ = self.canonical(cursor)
+                return canon
+            if kind == ci.CursorKind.CONDITIONAL_OPERATOR:
+                children = list(cursor.get_children())
+                if len(children) == 3:
+                    condition = self.eval.eval(children[0])
+                    if condition is not None:
+                        return self.format_identity(children[1] if condition else children[2])
+            value = self.eval.eval(cursor)
+            if value is not None:
+                return f"#{value}"
+            canon, _ = self.canonical(cursor)
+            return canon
+        except Exception:
+            try:
+                canon, _ = self.canonical(cursor)
+                return canon
+            except Exception:
+                return None
 
     def text(self, cursor: "ci.Cursor") -> str:
         # Parameter/local substitutions depend on the active frames, so the
@@ -1312,7 +1438,11 @@ class LoopInfo:
     conditional_depth: int = 0
     warned: set = dataclasses.field(default_factory=set)
     dst_touched: set = dataclasses.field(default_factory=set)
+    dst_conditional: set = dataclasses.field(default_factory=set)
     cb_rules_touched: set = dataclasses.field(default_factory=set)
+    dst_events: list = dataclasses.field(default_factory=list)
+    raw_pack_wait: bool = False
+    parse_error: bool = False
 
 
 @dataclasses.dataclass
@@ -1356,7 +1486,7 @@ class Analyzer:
         # conditional init guard).  Kept across analyze_paths() runs so a path
         # that skips a loop-carried init does not re-report missing-init when
         # another path through the same loop initializes it.
-        self._loop_cond_inits: dict[tuple, set[str]] = collections.defaultdict(set)
+        self._loop_cond_inits: dict[tuple, list] = collections.defaultdict(list)
         self._exit_states: list[State] = []
         self._entry_name = ""
         self._diagnostic_count = 0
@@ -1367,6 +1497,16 @@ class Analyzer:
         self._condition_files: dict[str, str] = {}
         self._site_stack: list[tuple[str, int, int]] = []
         self._init_generation = 0
+        self.inactive_lines: set[int] = set()
+        self._in_loop_repeat = False
+        self._if_guards: list[Optional[str]] = []
+        self._loop_dep_vars: set[str] = set()
+        self._assigned_vars: set[str] = set()
+        self.visited_source_lines: set[int] = set()
+        try:
+            self._source_resolved = str(Path(source).resolve())
+        except Exception:
+            self._source_resolved = source
 
         index = ci.Index.create()
         self.tu = index.parse(
@@ -1375,6 +1515,16 @@ class Analyzer:
             options=ci.TranslationUnit.PARSE_NONE,
         )
         self.parse_errors = [d for d in self.tu.diagnostics if d.severity >= ci.Diagnostic.Error]
+        self._source_parse_error_lines: set[int] = set()
+        for diag in self.parse_errors:
+            try:
+                loc = diag.location
+                if loc.file and str(Path(loc.file.name).resolve()) == self._source_resolved:
+                    self._source_parse_error_lines.add(loc.line)
+            except Exception:
+                pass
+        self._entry_cache = None
+        self._entry_resolved = False
 
     # -- diagnostics -----------------------------------------------------
 
@@ -1402,6 +1552,8 @@ class Analyzer:
     # -- entry points ----------------------------------------------------
 
     def find_entry(self):
+        if self._entry_resolved:
+            return self._entry_cache
         candidates = []
         tt_kernel_names = self._tt_kernel_names()
 
@@ -1416,10 +1568,13 @@ class Analyzer:
                 visit(child)
 
         visit(self.tu.cursor)
+        self._entry_resolved = True
         if not candidates:
+            self._entry_cache = None
             return None
         candidates.sort(key=lambda x: x[0])
-        return candidates[0][1]
+        self._entry_cache = candidates[0][1]
+        return self._entry_cache
 
     def _tt_kernel_names(self) -> set[str]:
         try:
@@ -1449,6 +1604,21 @@ class Analyzer:
         seen = set()
         runs = 0
         while assignments and runs < max_paths:
+            # Prefer paths that only constrain kernel-source conditions, and
+            # among those prefer fewer forced conditions (single flips before
+            # pairs).  Header-only configuration branches are still explored
+            # after kernel condition combinations when the path budget allows.
+            assignments.sort(
+                key=lambda forced: (
+                    sum(
+                        1
+                        for c in forced
+                        if self._condition_files.get(c, "") != self._source_resolved
+                    ),
+                    len(forced),
+                    tuple(sorted(forced.items())),
+                )
+            )
             forced = assignments.pop(0)
             key = tuple(sorted(forced.items()))
             if key in seen:
@@ -1463,7 +1633,7 @@ class Analyzer:
             # Prefer conditions written in the kernel source: library-header
             # conditions are usually independent configuration branches, while
             # the kernel's own conditions correlate init/operation pairs.
-            new_conditions.sort(key=lambda c: (self._condition_files.get(c, "") != self.source, c))
+            new_conditions.sort(key=lambda c: (self._condition_files.get(c, "") != self._source_resolved, c))
             for cond in new_conditions:
                 new_forced = dict(forced)
                 new_forced[cond] = False
@@ -1474,6 +1644,7 @@ class Analyzer:
         entry = self.find_entry()
         if entry is None:
             return
+        self._assigned_vars = set()
         self._entry_name = entry.spelling
         state = State()
         state = self._run_function(entry, state, top_level=True)
@@ -1602,13 +1773,20 @@ class Analyzer:
         self._template_params_cache[usr] = names
         return names
 
-    def _run_function(self, body, state: State, top_level: bool = False, bindings: Optional[dict] = None) -> State:
+    def _run_function(
+        self,
+        body,
+        state: State,
+        top_level: bool = False,
+        bindings: Optional[dict] = None,
+        format_bindings: Optional[dict] = None,
+    ) -> State:
         key = self._call_key(body)
         if key in self._call_stack:
             self._mark_unknown(state, "recursive-call")
             return state
         self._call_stack.append(key)
-        self.canon.push(dict(bindings or {}))
+        self.canon.push(dict(bindings or {}), dict(format_bindings or {}))
         try:
             compound = next(
                 (c for c in body.get_children() if _kind(c) == ci.CursorKind.COMPOUND_STMT), None
@@ -1626,6 +1804,25 @@ class Analyzer:
 
     def _walk_expr(self, cursor, state: State) -> State:
         kind = _kind(cursor)
+        if kind == ci.CursorKind.BINARY_OPERATOR:
+            op_spelling = cursor.spelling or ""
+            if op_spelling in (
+                "=",
+                "+=",
+                "-=",
+                "*=",
+                "/=",
+                "%=",
+                "&=",
+                "|=",
+                "^=",
+                "<<=",
+                ">>=",
+            ):
+                children = list(cursor.get_children())
+                if children and _kind(children[0]) == ci.CursorKind.DECL_REF_EXPR:
+                    if children[0].spelling:
+                        self._assigned_vars.add(children[0].spelling)
         if kind == ci.CursorKind.UNEXPOSED_EXPR:
             unresolved = self._unresolved_call_name(cursor)
             if unresolved and self._is_balance_event_name(unresolved):
@@ -1696,6 +1893,134 @@ class Analyzer:
                 return self.evaluator.eval(child)
         return None
 
+    def _record_raw_pack_wait(self, file: str, line: int, col: int, name: str = "raw_packer_wait"):
+        if self.thread != "PACK" or not self._loop_stack:
+            return
+        for rule in self._balance_rules_for_thread():
+            if rule.kind == "dst_window":
+                info = self._loop_stack[-1]
+                info.dst_events.append((rule.id, "raw_wait", name, file, line, col))
+                if info.conditional_depth > 0:
+                    info.dst_conditional.add(rule.id)
+
+    def _expr_references_names(self, cursor, names: set[str]) -> bool:
+        if cursor is None or not names:
+            return False
+        for node in self._descendant_cursors(cursor):
+            if _kind(node) == ci.CursorKind.DECL_REF_EXPR and node.spelling in names:
+                return True
+        return False
+
+    def _expr_references_loop_dep(self, cursor) -> bool:
+        return self._expr_references_names(cursor, self._loop_dep_vars)
+
+    def _loop_can_repeat(self, cond_child, loop_vars: set[str]) -> bool:
+        if cond_child is None:
+            return False
+        frame = self.canon.frames[-1] if self.canon.frames else None
+        saved = {}
+        if frame is not None:
+            for name in loop_vars:
+                saved[name] = frame.get(name, _MISSING)
+                frame[name] = "#1"
+        try:
+            value = self._constant_condition(cond_child)
+        finally:
+            if frame is not None:
+                for name, prev in saved.items():
+                    if prev is _MISSING:
+                        frame.pop(name, None)
+                    else:
+                        frame[name] = prev
+        return value is None or value != 0
+
+    def _record_inactive_branch(self, cursor):
+        try:
+            start = cursor.extent.start
+            end = cursor.extent.end
+            src = str(Path(self.source).resolve())
+        except Exception:
+            return
+        if not start.file or not end.file:
+            return
+        try:
+            start_file = str(Path(start.file.name).resolve())
+            end_file = str(Path(end.file.name).resolve())
+        except Exception:
+            return
+        if start_file != src or end_file != src:
+            return
+        for line in range(start.line, end.line + 1):
+            if line > 0:
+                self.inactive_lines.add(line)
+
+    def _condition_uses_loop_local(self, cond, info: LoopInfo) -> bool:
+        if cond is None:
+            return False
+        try:
+            loop_file, start_off, end_off = info.key
+        except Exception:
+            return False
+        try:
+            loop_file = str(Path(loop_file).resolve())
+        except Exception:
+            pass
+        for node in self._descendant_cursors(cond):
+            if _kind(node) != ci.CursorKind.DECL_REF_EXPR:
+                continue
+            decl = node.referenced
+            if decl is None:
+                continue
+            loc = decl.location
+            if not loc.file:
+                continue
+            try:
+                df = str(Path(loc.file.name).resolve())
+            except Exception:
+                continue
+            if df != loop_file:
+                continue
+            try:
+                off = decl.extent.start.offset
+            except Exception:
+                off = loc.offset
+            if start_off <= off <= end_off:
+                return True
+        return False
+
+    @staticmethod
+    def _init_record_key(record: InitRecord):
+        return (
+            record.op_id,
+            record.init_fn,
+            record.template,
+            record.args,
+            record.arg_values,
+            record.unknown,
+            record.invalidated_by,
+        )
+
+    def _init_state_changed(self, before: State, after: State) -> bool:
+        if set(before.seated) != set(after.seated):
+            return True
+        for exu in set(before.seated) | set(after.seated):
+            ra = before.seated.get(exu)
+            rb = after.seated.get(exu)
+            if (ra is None) != (rb is None):
+                return True
+            if ra is not None and rb is not None and self._init_record_key(ra) != self._init_record_key(rb):
+                return True
+        if set(before.sfpu) != set(after.sfpu):
+            return True
+        for op_id in set(before.sfpu) | set(after.sfpu):
+            la = before.sfpu.get(op_id, [])
+            lb = after.sfpu.get(op_id, [])
+            if len(la) != len(lb):
+                return True
+            if any(self._init_record_key(a) != self._init_record_key(b) for a, b in zip(la, lb)):
+                return True
+        return False
+
     def _walk_stmt(self, cursor, state: State) -> tuple[State, str]:
         kind = _kind(cursor)
 
@@ -1725,9 +2050,17 @@ class Analyzer:
                     if init is not None:
                         state = self._walk_expr(init, state)
                         canon, value = self.canon.canonical(init)
-                        self.canon.bind(child.spelling, canon if _decl_is_const(child) else None)
+                        is_const = _decl_is_const(child)
+                        self.canon.bind(child.spelling, canon if is_const else None)
+                        self.canon.bind_format(
+                            child.spelling,
+                            self.canon.format_identity(init) if is_const else None,
+                        )
+                        if self._loop_dep_vars and self._expr_references_loop_dep(init):
+                            self._loop_dep_vars.add(child.spelling)
                     else:
                         self.canon.bind(child.spelling, None)
+                        self.canon.bind_format(child.spelling, None)
                 else:
                     state = self._walk_expr(child, state)
             return state, Flow.NORMAL
@@ -1739,14 +2072,29 @@ class Analyzer:
             cond = children[0]
             state = self._walk_expr(cond, state)
             cond_value = self._constant_condition(cond)
+            const_cond_value = cond_value
             cond_key = None
             if cond_value is None:
                 cond_key = self.canon.text(cond)
-                if cond_key in self._forced_conditions:
+                if self._expr_references_loop_dep(cond) or self._expr_references_names(
+                    cond, self._assigned_vars
+                ):
+                    # A condition derived from a loop induction variable or
+                    # from a variable assigned earlier on this path cannot be
+                    # forced independently without modeling the assignment.
+                    cond_value = 1
+                elif cond_key in self._forced_conditions:
                     cond_value = 1 if self._forced_conditions[cond_key] else 0
                 else:
                     self._discovered_conditions.add(cond_key)
-                    self._condition_files.setdefault(cond_key, self._record_site(cond)[0])
+                    loc = cond.location
+                    cond_file = loc.file.name if loc.file else ""
+                    try:
+                        if cond_file:
+                            cond_file = str(Path(cond_file).resolve())
+                    except Exception:
+                        pass
+                    self._condition_files.setdefault(cond_key, cond_file)
                     # Explore one path per run; analyze_paths() reruns with the
                     # condition forced false to cover the other branch.
                     cond_value = 1
@@ -1755,8 +2103,22 @@ class Analyzer:
             try:
                 if cond_value is not None:
                     branch = children[1] if cond_value else (children[2] if len(children) > 2 else None)
+                    if const_cond_value is not None:
+                        skipped = (
+                            children[2]
+                            if cond_value and len(children) > 2
+                            else (children[1] if not cond_value else None)
+                        )
+                        if skipped is not None:
+                            self._record_inactive_branch(skipped)
                     if branch is None:
                         return state, Flow.NORMAL
+                    if cond_key is not None:
+                        self._if_guards.append((cond_key, cond))
+                        try:
+                            return self._walk_stmt(branch, state)
+                        finally:
+                            self._if_guards.pop()
                     return self._walk_stmt(branch, state)
                 then_state = state.clone()
                 else_state = state.clone()
@@ -1773,6 +2135,20 @@ class Analyzer:
             finally:
                 for info in self._loop_stack:
                     info.conditional_depth -= 1
+
+        if kind == ci.CursorKind.DO_STMT:
+            # `do { ... } while (0)` is the idiomatic statement-macro wrapper;
+            # its body runs exactly once and is not a repeating loop.  Flatten
+            # it so DST events stay in the enclosing loop and no synthetic
+            # iteration scope is validated.
+            children = list(cursor.get_children())
+            if len(children) >= 2 and self._constant_condition(children[1]) == 0:
+                body = children[0]
+                state, flow = self._walk_stmt(body, state)
+                if flow == Flow.RETURN:
+                    return state, flow
+                state = self._walk_expr(children[1], state)
+                return state, Flow.NORMAL
 
         if kind in (ci.CursorKind.FOR_STMT, ci.CursorKind.WHILE_STMT, ci.CursorKind.DO_STMT, ci.CursorKind.CXX_FOR_RANGE_STMT):
             return self._walk_loop(cursor, state)
@@ -1900,6 +2276,7 @@ class Analyzer:
                 if initializer is not None:
                     canon, _ = self.canon.canonical(initializer)
                     self.canon.bind(decl.spelling, canon)
+                    self.canon.bind_format(decl.spelling, self.canon.format_identity(initializer) or canon)
         cond_value = None
         if cond_child is not None:
             state = self._walk_expr(cond_child, state)
@@ -1912,11 +2289,26 @@ class Analyzer:
             cursor.extent.end.offset,
         )
         info = LoopInfo(variables=loop_vars, call_depth=len(self._call_stack), key=loop_key)
+        has_direct_raw_wait = False
+        try:
+            start_line = cursor.extent.start.line
+            end_line = cursor.extent.end.line
+        except Exception:
+            start_line = end_line = 0
+        if start_line:
+            info.parse_error = any(
+                start_line <= ln <= end_line for ln in self._source_parse_error_lines
+            )
         if body is not None:
             try:
                 body_tokens = {t.spelling for t in body.get_tokens()}
             except Exception:
                 body_tokens = set()
+            has_direct_raw_wait = (
+                self.thread == "PACK"
+                and "TTI_SEMWAIT" in body_tokens
+                and "MATH_PACK" in body_tokens
+            )
             for rule in self._balance_rules_for_thread():
                 if rule.kind == "dst_window":
                     if body_tokens & set(rule.open_fns) or body_tokens & set(rule.close_fns):
@@ -1924,14 +2316,53 @@ class Analyzer:
                 elif rule.kind == "cb_credit":
                     if body_tokens & set(rule.credit_fns) or body_tokens & set(rule.consume_fns):
                         info.cb_rules_touched.add(rule.id)
+        body_entry = state.clone()
+        dep_snapshot = set(self._loop_dep_vars)
+        self._loop_dep_vars.update(loop_vars)
+        clean_dst: set[str] = set()
         self._loop_stack.append(info)
         try:
+            if has_direct_raw_wait:
+                loc0 = cursor.location
+                self._record_raw_pack_wait(
+                    loc0.file.name if loc0.file else self.source,
+                    loc0.line,
+                    loc0.column,
+                )
             if body is not None:
                 body_state, _ = self._walk_stmt(body, state.clone())
                 if inc_child is not None:
                     body_state = self._walk_expr(inc_child, body_state)
+                if (
+                    not self._in_loop_repeat
+                    and self._loop_can_repeat(cond_child, loop_vars)
+                    and self._init_state_changed(body_entry, body_state)
+                ):
+                    # Re-walk once from the end-of-iteration state to catch
+                    # operations whose restore/init is needed on the next
+                    # iteration (e.g. across a loop-carried state change).
+                    frame = self.canon.frames[-1] if self.canon.frames else None
+                    saved_bindings = {}
+                    if frame is not None:
+                        for name in loop_vars:
+                            saved_bindings[name] = frame.get(name, _MISSING)
+                            frame[name] = None
+                    self._in_loop_repeat = True
+                    try:
+                        self._walk_stmt(body, body_state.clone())
+                    finally:
+                        self._in_loop_repeat = False
+                        if frame is not None:
+                            for name, prev in saved_bindings.items():
+                                if prev is _MISSING:
+                                    frame.pop(name, None)
+                                else:
+                                    frame[name] = prev
+                if not self._in_loop_repeat and not state.unknown:
+                    clean_dst = self._validate_loop_dst(info, body_entry)
         finally:
             self._loop_stack.pop()
+            self._loop_dep_vars = dep_snapshot
 
         if cond_child is not None:
             state = self._walk_expr(cond_child, state)
@@ -1952,11 +2383,140 @@ class Analyzer:
         # balance state touched in the loop unknown after the loop instead of
         # reporting a false imbalance from a single-iteration path.
         for rule_id in info.dst_touched:
+            if (
+                rule_id in clean_dst
+                and rule_id not in info.dst_conditional
+                and body_entry.dst_windows.get(rule_id) is None
+                and merged.dst_windows.get(rule_id) is None
+            ):
+                # Unconditional intra-iteration pairing starting and ending
+                # closed leaves the loop closed; following loops can then be
+                # validated instead of inheriting an unknown window.
+                continue
             merged.dst_windows[rule_id] = WindowOpen("", "", 0, 0, unknown=True)
         for rule_id in info.cb_rules_touched:
             merged.cb_unknown_all.add(rule_id)
             merged.cb_balances[(rule_id, None)] = None
         return merged, Flow.NORMAL
+
+    def _validate_loop_dst(self, info: LoopInfo, body_entry: State) -> set[str]:
+        clean: set[str] = set()
+        if not info.dst_events or info.parse_error:
+            return clean
+        rules_by_id = {}
+        for rule in self._balance_rules_for_thread():
+            if rule.kind == "dst_window":
+                rules_by_id[rule.id] = rule
+        by_rule = collections.defaultdict(list)
+        for event in info.dst_events:
+            by_rule[event[0]].append(event)
+        for rule_id, events in by_rule.items():
+            rule = rules_by_id.get(rule_id)
+            if rule is None:
+                continue
+            entry_window = body_entry.dst_windows.get(rule_id)
+            if entry_window is not None:
+                # Outer-acquired or cross-iteration window: keep conservative.
+                continue
+            window = None
+            virtual_credit = False
+            had_error = False
+            for _rid, kind, name, file, line, col in events:
+                if kind == "raw_wait":
+                    if window is None:
+                        virtual_credit = True
+                    continue
+                if kind == "open":
+                    if window is None:
+                        window = WindowOpen(name, file, line, col)
+                    elif not window.unknown:
+                        had_error = True
+                        close_names = ", ".join(rule.close_fns) or "a matching close"
+                        self._add(
+                            Finding(
+                                rule=rule.id,
+                                severity="error",
+                                file=file,
+                                line=line,
+                                column=col,
+                                thread=self.thread,
+                                arch=self.arch,
+                                op=name,
+                                message=(
+                                    f"'{name}' opens a DST window while '{window.function}' at "
+                                    f"line {window.line} is still open in this loop iteration "
+                                    f"(missing {close_names})"
+                                ),
+                                earlier=f"{window.site} ({window.function})",
+                                citation=rule.citation,
+                                detail={
+                                    "balance": "dst_window",
+                                    "event": "nested-open-in-loop",
+                                    "close_functions": list(rule.close_fns),
+                                },
+                            )
+                        )
+                        window = WindowOpen(name, file, line, col, unknown=True)
+                else:
+                    if window is None:
+                        if rule.thread == "PACK" and virtual_credit:
+                            virtual_credit = False
+                            continue
+                        had_error = True
+                        open_names = ", ".join(rule.open_fns) or "a matching open"
+                        self._add(
+                            Finding(
+                                rule=rule.id,
+                                severity="error",
+                                file=file,
+                                line=line,
+                                column=col,
+                                thread=self.thread,
+                                arch=self.arch,
+                                op=name,
+                                message=(
+                                    f"'{name}' closes a DST window with no preceding {open_names} "
+                                    f"in this loop iteration"
+                                ),
+                                citation=rule.citation,
+                                detail={
+                                    "balance": "dst_window",
+                                    "event": "unmatched-close-in-loop",
+                                    "open_functions": list(rule.open_fns),
+                                },
+                            )
+                        )
+                    else:
+                        window = None
+            if window is not None and not window.unknown:
+                had_error = True
+                close_names = ", ".join(rule.close_fns) or "a matching close"
+                self._add(
+                    Finding(
+                        rule=rule.id,
+                        severity="error",
+                        file=window.file,
+                        line=window.line,
+                        column=window.column,
+                        thread=self.thread,
+                        arch=self.arch,
+                        op=window.function,
+                        message=(
+                            f"'{window.function}' leaves a DST window open at the end of a loop "
+                            f"iteration (missing {close_names})"
+                        ),
+                        earlier=f"{window.site} ({window.function})",
+                        citation=rule.citation,
+                        detail={
+                            "balance": "dst_window",
+                            "event": "unclosed-in-loop",
+                            "close_functions": list(rule.close_fns),
+                        },
+                    )
+                )
+            if not had_error and window is None:
+                clean.add(rule_id)
+        return clean
 
     def _merge(self, a: State, b: State) -> State:
         out = State()
@@ -2094,6 +2654,11 @@ class Analyzer:
     def _handle_call(self, call, state: State) -> State:
         loc = call.location
         loc_file = loc.file.name if loc.file else ""
+        try:
+            if loc_file and str(Path(loc_file).resolve()) == self._source_resolved:
+                self.visited_source_lines.add(loc.line)
+        except Exception:
+            pass
         pushed = False
         if len(self._call_stack) == 1 and loc_file and self._is_kernel_file(loc_file):
             self._site_stack.append((self._loc(call)[0], loc.line, loc.column, call))
@@ -2101,6 +2666,12 @@ class Analyzer:
         try:
             ref = call.referenced
             name = ref.spelling if ref is not None else ""
+            if (
+                self.thread == "PACK"
+                and name in ("llk_packer_wait_for_math_done", "_llk_packer_wait_for_math_done_")
+            ):
+                sf, sl, sc = self._record_site(call)
+                self._record_raw_pack_wait(sf, sl, sc, name=name)
             if name and ref is not None and name != ASSERT_MARKER:
                 self._apply_balance_event(name, call, state)
             new_state = self._handle_call_inner(call, state)
@@ -2130,6 +2701,17 @@ class Analyzer:
             return state
 
         self._track_format_state(name, call, ref, state)
+
+        if name == "_llk_math_eltwise_unary_sfpu_params_":
+            args = list(call.get_arguments())
+            if args:
+                for node in self._descendant_cursors(args[0]):
+                    if _kind(node) != ci.CursorKind.DECL_REF_EXPR:
+                        continue
+                    functor = node.spelling or ""
+                    if self._entries_for(functor, self.table.execute_by_function):
+                        self._apply_execute(functor, call, node.referenced or ref, state)
+                        break
 
         # Deprecated functions are reported even when we stop at the rule table.
         # Init-style deprecations keep the historical ``deprecated-init`` rule;
@@ -2204,6 +2786,25 @@ class Analyzer:
 
         if body is not None and in_surface:
             body_tokens = "".join(t.spelling for t in body.get_tokens())
+            raw_pack_wait = (
+                self.thread == "PACK"
+                and "TTI_SEMWAIT" in body_tokens
+                and "MATH_PACK" in body_tokens
+            )
+            if self.thread == "PACK" and not raw_pack_wait:
+                try:
+                    bfile = body.location.file.name if body.location.file else ""
+                    if bfile:
+                        blines = Path(bfile).read_text(errors="replace").splitlines()
+                        s0 = max(1, body.extent.start.line)
+                        e0 = min(len(blines), body.extent.end.line)
+                        btext = "\n".join(blines[s0 - 1 : e0])
+                        raw_pack_wait = "TTI_SEMWAIT" in btext and "MATH_PACK" in btext
+                except Exception:
+                    raw_pack_wait = False
+            if raw_pack_wait:
+                sf, sl, sc = self._record_site(call)
+                self._record_raw_pack_wait(sf, sl, sc)
             if "/experimental/" in loc_file.replace("\\", "/") and "SAN_HOOK" in body_tokens and "unsupported" in body_tokens:
                 # Experimental LLK APIs marked unsupported by the sanitizer can
                 # reconfigure engine state outside the rule model (e.g.
@@ -2233,14 +2834,18 @@ class Analyzer:
                     bindings[tp_name] = "#" + str(ref.get_template_argument_unsigned_value(i))
                 elif kind == ci.TemplateArgumentKind.TYPE:
                     bindings[tp_name] = ref.get_template_argument_type(i).spelling
+            format_bindings: dict[str, Optional[str]] = {}
             for i, p in enumerate(params):
                 if i < len(args):
                     canon, _ = self.canon.canonical(args[i])
                     bindings[p.spelling] = canon
+                    ident = self.canon.format_identity(args[i])
+                    format_bindings[p.spelling] = ident if ident is not None else canon
                 else:
                     bindings[p.spelling] = None
+                    format_bindings[p.spelling] = None
             generation = self._init_generation
-            state = self._run_function(body, state, bindings=bindings)
+            state = self._run_function(body, state, bindings=bindings, format_bindings=format_bindings)
             rules = self.table.sequence_rules.get(name)
             if rules:
                 self._check_sequence_rules(rules, call, state, generation)
@@ -2280,13 +2885,21 @@ class Analyzer:
         exec_args: tuple[str, ...],
         exec_values: tuple[Optional[int], ...],
     ) -> tuple[bool, str]:
-        """Return (matches, detail). Unknown comparisons are treated as matching."""
+        """Return (matches, detail).
+
+        An unknown field never proves a mismatch, but an unknown in one field
+        must not mask a definite mismatch in another compared field (for
+        example an ELWMUL init with the unknown MATH_FIDELITY sentinel followed
+        by an ELWADD execute).
+        """
         if record.unknown:
             return True, "unknown"
         details = []
+        saw_unknown = False
         for init_idx, exec_idx in transition.match.template:
             if init_idx >= len(record.template) or exec_idx >= len(exec_template):
-                return True, "unknown"
+                saw_unknown = True
+                continue
             # The sanitizer stores get_effective_math_fidelity(): ELWADD/ELWSUB
             # ignore the configured fidelity and always run as LoFi.
             if (
@@ -2301,17 +2914,18 @@ class Analyzer:
             b = exec_template[exec_idx]
             if a[0] == "int" and b[0] == "int":
                 if a[1] == 255 or b[1] == 255:
-                    return True, "unknown"
-                if a[1] != b[1]:
+                    saw_unknown = True
+                elif a[1] != b[1]:
                     details.append(f"template[{init_idx}]={a[1]} != template[{exec_idx}]={b[1]}")
             elif a[0] == "type" and b[0] == "type":
                 if a[1] != b[1]:
                     details.append(f"template[{init_idx}]={a[1]} != template[{exec_idx}]={b[1]}")
             else:
-                return True, "unknown"
+                saw_unknown = True
         for init_idx, exec_idx in transition.match.args:
             if init_idx >= len(record.args) or exec_idx >= len(exec_args):
-                return True, "unknown"
+                saw_unknown = True
+                continue
             va = record.arg_values[init_idx] if init_idx < len(record.arg_values) else None
             vb = exec_values[exec_idx] if exec_idx < len(exec_values) else None
             if va is not None and vb is not None:
@@ -2320,9 +2934,11 @@ class Analyzer:
             elif record.args[init_idx] == exec_args[exec_idx]:
                 continue
             else:
-                return True, "unknown"
+                saw_unknown = True
         if details:
             return False, "; ".join(details)
+        if saw_unknown:
+            return True, "unknown"
         return True, "match"
 
     def _record_site(self, call) -> tuple[str, int, int]:
@@ -2344,7 +2960,7 @@ class Analyzer:
         args, values = self._canon_args(call, None)
         file, line, col = self._record_site(call)
         self._init_generation += 1
-        record = InitRecord(
+        base_record = InitRecord(
             op_id=op.id,
             init_fn=name,
             file=file,
@@ -2356,16 +2972,51 @@ class Analyzer:
             arg_values=values,
             generation=self._init_generation,
         )
-        if op.additive:
-            state.sfpu.setdefault(op.id, []).append(record)
-        else:
-            state.seated[op.exu] = record
-        if op.requires_uninit:
-            state.armed[op.id] = record
-        for info in self._loop_stack:
+        records = [base_record]
+        seen_ops = {op.id}
+        for other_op, _other_transition in entries[1:]:
+            if not other_op.additive or other_op.id in seen_ops or other_op.thread != self.thread:
+                continue
+            seen_ops.add(other_op.id)
+            records.append(dataclasses.replace(base_record, op_id=other_op.id))
+        # Pair each record with its operation for additive seat and loop guards.
+        op_by_id = {op.id: op}
+        for other_op, _other_transition in entries[1:]:
+            op_by_id.setdefault(other_op.id, other_op)
+        for record in records:
+            entry_op = op_by_id[record.op_id]
+            if entry_op.additive:
+                state.sfpu.setdefault(entry_op.id, []).append(record)
+            else:
+                state.seated[entry_op.exu] = record
+            if entry_op.requires_uninit:
+                state.armed[entry_op.id] = record
+        guard = None
+        guard_cond = None
+        for guard_key, guard_cursor in reversed(self._if_guards):
+            if guard_key:
+                guard = guard_key
+                guard_cond = guard_cursor
+                break
+        if self._loop_stack:
+            info = self._loop_stack[-1]
             if info.conditional_depth > 0:
-                self._loop_cond_inits[info.key].add(op.id)
-        self._maybe_loop_invariant_init(call, op, record)
+                variant = self._condition_uses_loop_local(guard_cond, info)
+                for record in records:
+                    entry = (record.op_id, guard, file, line, variant, record)
+                    existing = self._loop_cond_inits[info.key]
+                    if not any(
+                        e[0] == entry[0]
+                        and e[1] == entry[1]
+                        and e[2] == entry[2]
+                        and e[3] == entry[3]
+                        and e[4] == entry[4]
+                        and e[5].template == entry[5].template
+                        and e[5].args == entry[5].args
+                        for e in existing
+                    ):
+                        existing.append(entry)
+        self._maybe_loop_invariant_init(call, op, base_record)
 
     def _apply_extra_init(self, ev: ExtraEvent, call, ref, state: State):
         op = self.table.operations.get(ev.op_id)
@@ -2391,6 +3042,41 @@ class Analyzer:
         if op.requires_uninit:
             state.armed[op.id] = record
 
+    def _conditional_init_matches(
+        self,
+        op: OperationRule,
+        transition: Transition,
+        template: tuple,
+        args: tuple[str, ...],
+        values: tuple[Optional[int], ...],
+        file: str,
+        line: int,
+        current_record: Optional[InitRecord] = None,
+    ) -> bool:
+        for info in self._loop_stack:
+            for entry in self._loop_cond_inits.get(info.key, ()):
+                if len(entry) != 6:
+                    continue
+                cached_op, _guard, guard_file, guard_line, _variant, record = entry
+                if cached_op != op.id:
+                    continue
+                if guard_file == file and guard_line > line:
+                    continue
+                if (
+                    current_record is not None
+                    and current_record.file == record.file
+                    and (current_record.line, current_record.column)
+                    > (record.line, record.column)
+                ):
+                    # A later init on this path clobbered the conditional
+                    # engine state; the earlier branch init no longer covers
+                    # the execute.
+                    continue
+                ok, _detail = self._event_match(record, transition, template, args, values)
+                if ok:
+                    return True
+        return False
+
     def _apply_execute(self, name: str, call, ref, state: State):
         entries = self._entries_for(name, self.table.execute_by_function)
         if not entries:
@@ -2398,10 +3084,11 @@ class Analyzer:
         op, transition = entries[0]
         template = self._template_args(ref)
         args, values = self._canon_args(call, None)
+        format_args = self._format_args(call, args)
         file, line, col = self._record_site(call)
 
         if op.format_operands is not None:
-            self._check_format_operands(name, op, args, file, line, col, state)
+            self._check_format_operands(name, op, format_args, file, line, col, state)
 
         if op.additive:
             records = state.sfpu.get(op.id, [])
@@ -2459,6 +3146,10 @@ class Analyzer:
                 )
                 if ok_unknown:
                     return
+                if self._conditional_init_matches(
+                    op, transition, template, args, values, file, line, current_record=best
+                ):
+                    return
                 self._add(
                     Finding(
                         rule="init-arg-mismatch",
@@ -2481,7 +3172,25 @@ class Analyzer:
         if state.unknown:
             return
         if record is None:
-            if any(op.id in self._loop_cond_inits.get(info.key, ()) for info in self._loop_stack):
+            suppressed = False
+            for info in self._loop_stack:
+                for entry in self._loop_cond_inits.get(info.key, ()):
+                    if len(entry) != 6:
+                        continue
+                    cached_op, guard, guard_file, guard_line, variant, _record = entry
+                    if cached_op != op.id:
+                        continue
+                    if guard_file == file and guard_line > line:
+                        # A conditional init later in the same loop body can
+                        # cover a later iteration, not an execute that precedes
+                        # it on this iteration.
+                        continue
+                    if variant or guard is None or self._forced_conditions.get(guard, True):
+                        suppressed = True
+                        break
+                if suppressed:
+                    break
+            if suppressed:
                 return
             # Distinguish "never initialized" from "initialized for a different
             # operation" by asking whether any init for this exu has been seen.
@@ -2522,6 +3231,10 @@ class Analyzer:
                 )
             return
         if record.op_id != op.id:
+            if self._conditional_init_matches(
+                op, transition, template, args, values, file, line, current_record=record
+            ):
+                return
             self._add(
                 Finding(
                     rule="wrong-init",
@@ -2565,6 +3278,10 @@ class Analyzer:
             return
         ok, detail = self._event_match(record, transition, template, args, values)
         if not ok:
+            if self._conditional_init_matches(
+                op, transition, template, args, values, file, line, current_record=record
+            ):
+                return
             self._add(
                 Finding(
                     rule="init-arg-mismatch",
@@ -2662,6 +3379,11 @@ class Analyzer:
 
     def _dst_open(self, rule: BalanceRule, name: str, call, state: State):
         file, line, col = self._record_site(call)
+        if self._loop_stack and not self._in_loop_repeat:
+            info = self._loop_stack[-1]
+            info.dst_events.append((rule.id, "open", name, file, line, col))
+            if info.conditional_depth > 0:
+                info.dst_conditional.add(rule.id)
         current = state.dst_windows.get(rule.id)
         if current is None:
             for info in self._loop_stack:
@@ -2700,11 +3422,16 @@ class Analyzer:
 
     def _dst_close(self, rule: BalanceRule, name: str, call, state: State):
         file, line, col = self._record_site(call)
+        if self._loop_stack and not self._in_loop_repeat:
+            info = self._loop_stack[-1]
+            info.dst_events.append((rule.id, "close", name, file, line, col))
+            if info.conditional_depth > 0:
+                info.dst_conditional.add(rule.id)
         current = state.dst_windows.get(rule.id)
         if current is None:
             for info in self._loop_stack:
                 info.dst_touched.add(rule.id)
-            if not state.unknown and not self._loop_stack:
+            if not state.unknown and not self._loop_stack and not self._in_loop_repeat:
                 open_names = ", ".join(rule.open_fns) or "a matching open"
                 self._add(
                     Finding(
@@ -2986,6 +3713,19 @@ class Analyzer:
         )
         return state
 
+    def _format_args(self, call, canonical_args: tuple[str, ...]) -> tuple[str, ...]:
+        identities = []
+        raw_args = list(call.get_arguments())
+        for i, arg in enumerate(raw_args):
+            ident = self.canon.format_identity(arg)
+            if ident is None and i < len(canonical_args):
+                ident = canonical_args[i]
+            if ident is not None:
+                identities.append(ident)
+        if len(identities) < len(canonical_args):
+            identities.extend(canonical_args[len(identities) :])
+        return tuple(identities)
+
     def _track_format_state(self, name: str, call, ref, state: State):
         """Remember which CB operands the last unpack format reconfig configured."""
         if self.thread != "UNPACK":
@@ -2996,7 +3736,8 @@ class Analyzer:
             "llk_unpack_reconfig_data_format_srcb",
         ):
             return
-        args, _values = self._canon_args(call, None)
+        canonical_args, _values = self._canon_args(call, None)
+        args = self._format_args(call, canonical_args)
         srca = state.format.srca if state.format is not None else None
         srcb = state.format.srcb if state.format is not None else None
         if name == "llk_unpack_reconfig_data_format":
@@ -3354,6 +4095,121 @@ def synth_args(source: str, arch: str, thread: str, sfpi: Path, extra_defines: I
     for d in extra_defines:
         args.append(d if d.startswith("-D") else "-D" + d)
     return args
+
+
+# Precompiled preamble cache.  A worker builds one PCH per (arch, thread) on
+# first use and reuses it for every parsed unit; libclang's own parser writes
+# the PCH so it always matches the loaded libclang version and needs no
+# subprocess invocation.  The temp directory is resolved before use and file
+# names are fixed literals keyed by the validated arch/thread constants.
+_CX_TRANSLATION_UNIT_FOR_SERIALIZATION = 0x10
+_PCH_FILENAMES = {
+    ("wormhole_b0", "UNPACK"): "compute_api_order_wormhole_b0_UNPACK.pch",
+    ("wormhole_b0", "MATH"): "compute_api_order_wormhole_b0_MATH.pch",
+    ("wormhole_b0", "PACK"): "compute_api_order_wormhole_b0_PACK.pch",
+    ("blackhole", "UNPACK"): "compute_api_order_blackhole_UNPACK.pch",
+    ("blackhole", "MATH"): "compute_api_order_blackhole_MATH.pch",
+    ("blackhole", "PACK"): "compute_api_order_blackhole_PACK.pch",
+}
+_PCH_TEMPDIR: Optional[tempfile.TemporaryDirectory] = None
+_PCH_CACHE: dict[tuple[str, str], str] = {}
+
+
+def _resolved_pch_tempdir() -> Path:
+    global _PCH_TEMPDIR
+    if _PCH_TEMPDIR is None:
+        _PCH_TEMPDIR = tempfile.TemporaryDirectory(prefix="compute_api_order_pch_")
+    return Path(_PCH_TEMPDIR.name).resolve()
+
+
+def _pch_source_args(arch: str, thread: str, sfpi: Path) -> list[str]:
+    args = synth_args(str(PRELUDE_PATH), arch, thread, sfpi)
+    filtered: list[str] = []
+    i = 0
+    while i < len(args):
+        if args[i] == "-include" and i + 1 < len(args):
+            try:
+                same = Path(args[i + 1]).resolve() == PRELUDE_PATH.resolve()
+            except Exception:
+                same = False
+            if same:
+                i += 2
+                continue
+        filtered.append(args[i])
+        i += 1
+    for i in range(len(filtered) - 1):
+        if filtered[i] == "-x" and filtered[i + 1] == "c++":
+            filtered[i + 1] = "c++-header"
+            break
+    return filtered
+
+
+def _build_pch(arch: str, thread: str, sfpi: Path, pch_path: Path):
+    index = ci.Index.create()
+    prelude = str(PRELUDE_PATH.resolve())
+    args = _pch_source_args(arch, thread, sfpi)
+    options = (
+        ci.TranslationUnit.PARSE_INCOMPLETE
+        | _CX_TRANSLATION_UNIT_FOR_SERIALIZATION
+    )
+    tu = index.parse(prelude, args=args, options=options)
+    if tu is None:
+        raise RuntimeError(f"failed to build PCH for {arch}/{thread}")
+    tu.save(str(pch_path.resolve()))
+
+
+def get_pch_path(arch: str, thread: str, sfpi: Path) -> str:
+    if (arch, thread) not in _PCH_FILENAMES:
+        raise ValueError(f"unsupported PCH target: {arch}/{thread}")
+    key = (arch, thread)
+    cached = _PCH_CACHE.get(key)
+    if cached is not None and Path(cached).is_file():
+        return cached
+    pch_path = _resolved_pch_tempdir() / _PCH_FILENAMES[key]
+    _build_pch(arch, thread, sfpi, pch_path)
+    resolved = str(pch_path.resolve())
+    _PCH_CACHE[key] = resolved
+    return resolved
+
+
+def args_with_pch(
+    args: list[str],
+    arch: str,
+    thread: str,
+    sfpi: Path,
+) -> list[str]:
+    """Replace the prelude -include with the worker's matching PCH."""
+    pch = get_pch_path(arch, thread, sfpi)
+    out: list[str] = []
+    replaced = False
+    i = 0
+    while i < len(args):
+        if args[i] == "-include" and i + 1 < len(args):
+            try:
+                same = Path(args[i + 1]).resolve() == PRELUDE_PATH.resolve()
+            except Exception:
+                same = False
+            if same:
+                out.extend(["-include-pch", pch])
+                replaced = True
+                i += 2
+                continue
+        out.append(args[i])
+        i += 1
+    if not replaced:
+        return args
+    return out
+
+
+def synth_args_with_pch(
+    source: str,
+    arch: str,
+    thread: str,
+    sfpi: Path,
+    extra_defines: Iterable[str] = (),
+) -> list[str]:
+    args = synth_args(source, arch, thread, sfpi, extra_defines)
+    return args_with_pch(args, arch, thread, sfpi)
 
 
 def detect_from_args(args: list[str], source: str = "") -> tuple[Optional[str], Optional[str]]:

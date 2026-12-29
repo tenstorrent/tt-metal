@@ -30,6 +30,7 @@ import concurrent.futures
 import dataclasses
 import datetime as dt
 import importlib.util
+import hashlib
 import inspect
 import json
 import math
@@ -106,173 +107,175 @@ BASE_KERNELS = (
     "models/experimental/chronos_forecast/ops/eltwise_add/kernels/compute_eltwise_add.cpp",
 )
 
-# Captured from the committed 985-file / 5,910-unit corpus run: per-unit
-# unknown-state fallback counts for the 2,076 units with at least one fallback
-# (total 40,559: unresolved-call=39,199, experimental-unsupported=1,280,
-# unresolved-llk-api=80).  Embedding the compact manifest lets the unknown
+# Captured from the 985-file / 5,910-unit corpus run: per-unit unknown-state
+# fallback counts for the 2,072 units with at least one fallback (total 58,975:
+# unresolved-call=56,906, experimental-unsupported=2,069,
+# unresolved-llk-api=0).  Embedding the compact manifest lets the unknown
 # audit sample exactly from those corpus calls without rerunning all 5,910
 # corpus units.
-_UNKNOWN_MANIFEST_ZLIB_B64 = """eNrVnUlz6zh3hv9Lr7tja7Ds++2+ZJOqVFJZJKtUCkWRtMSYU5OU6dup/PeAGjxcCyCGM2nT5bZ0/T44BzMODv7rv36rmiwv+7vk
-MDRt0w393V9JoZpup3ZlpR7USj2XSb+/G4a7l7yrp6+21cvdW/42qPQf0rb97ffftmWSvuybMtc//+vf/+Off/v9f3871F3eN+Vr
-nv2RJmX5298W9//337+Dy/373//pXwjl/vPfCATHpqsmPbW9pzHoV0HyEjobNcurZvpv3vZ5/qJeV3dD3muA50OfZ6pp1aEuBnX6
-XdXkd0NRFn/larF5Wy3fYT7/Up1+aanG+Vubd0WV10NS/nGo+0M7lTnPfvvbionsw1pmtrWVTW0X72D9nXbaPk8y1SdVWxb17h3n
-1w++IjlW0odHahRLbfKCaZt+UH3WJh/V+PKbIEus1vjixpJTiFsM7yBfFWnXHOWrZKgOpUoP/dBUKm2qVv81zfZOY/pCTGtmAHSs
-N0tuMqNX2cksNc6H7Vt3E9XjPWErW0rtpf25gR/b9mT0w5CHjYZLJOn5wW6JVWqXkXa59hRXQ1KUXwmm30QZf3mPDuFiiyt+0FPC
-h8uE8Ny0j73BPlW6fatt2aQv7xxndfXlU58lxtPvn39Xli9/JG2h+/Z7IjCfdokC4Nc1gCG49owM7nEcyuisA+KiNtnpkbFvk67P
-v87ULiDfvhHUsSyWBEjXaw8IlF6hvqiuGftvMO+fhI12G2QE2O7WgUH1+U6AKQwYoeZoB9X0/bQVcVrdZHmqP/+8rNRNMG10g40Z
-ftdIyoEr/WBtx258gyZp7BnxJC3dcYBoP3R5UqmsGetpx6epo+rVEy4AUqOaQ3Dd3VxiS5s3HdGlbTue4eK7RHelhzaqzi02iPIu
-NQ4cAL++uegi9DIusijd20U4vodbrtEhQhfxABiuNY9C3dzfUKjb+rtw/cuWIcsQOyuOO7xelXc9icBUNZ8BYKrazh5idXu9IzvE
-DapLbAankRWFwrHOrfG1jTWAQNtS/8LV/3x51YviNm5xukDVd6p34ASuJ2cLXGHz4ROysO3c64r05R/fbXd6h3I1IXzalcnriaO7
-umcXVuPukRGcKt0DAoT3TuU9OoSHLU7RJ8Ogqlx/5eOHLBkSVTWv+fRv7/48JH3SqTrp9H7ctCf3jvHxKz3jO8eqzNcTQ39ICzPT
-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"""
+_UNKNOWN_MANIFEST_ZLIB_B64 = """eNrVnUtz6zhzhv/LrGdiS5Zl+9t9ySZVqaSySFapFIoiaYs5vA1JmedMKv89oCTfDbAB9k2bKY+l4/dBN0Di0uj+r//6rWqyvOyv
+ksPQtE039Fd/JYVpuifzVFbm1tyYxzLp91fDcPUj7+rpq2314+pn/nMw6T+kbfvb77/tyiT9sW/K3P78r3//j3/+7ff//e1Qd3nf
+lM959kealOVvf1td/99//44u9+9//6d/YZT7z39jEBybrpr0zO6ax6AfBdlbCDZqllfN9N+87fP8h3m+uRry3gI8Hvo8M01rDnUx
+mNPvqia/Goqy+Cs3q+3Pm/UrzPtfmtMvPd04/9nmXVHl9ZCUfxzq/tBObc6z3/52I0T2Zi0328bLZnarV7D+yjptnyeZ6ZOqLYv6
+6RXn8wcfkYCd9PaOG8XTm4Jg2qYfTJ+1yVs3fvlNlCVuNvTizpZziHsMD5CvirRrjvJVMlSH0qSHfmgqkzZVa/+aZXulcX1hyWgW
+AAT2m7U0mdOr4mSeHhfC9uVxs+iJd0+t7Gl1kPb7AX4c25PRD0Me9zZcE0nPv+zWVK2GvGnXm0BxMyRF+ZFg+s0i46+vySEgtvjG
+D3ZKePsyITwP7ePTYJ8aO77NrmzSH68cZ3Xz4dOQJQYXQMj4IwEIewSgIcQ/AYkQFFgBxRVt8mTfdH2bdH3+ceb1AvLlG1EPitUt
+A9L3vSTsEeqAsivOH6Zrxv4LzOsnUXa5WxMj4D4+AQymz58UmMKBEWuOdjBN309bC6fVSpan9vO3F9nQ5UllsmaspwV3Uy96qxID
+CNkA+AzfUis7n5rkyp4ndrz2U2K7/aFd1OFWlPKQ7oYOAN3JXJPqsrmbsZ8tf7xtNuQQsQsoBAzo5gqHunt3m0Pdt7ser/+yXSPy
+fp0Vp323fisP3QWmVHXvv1Kq+vZ9l+r2djdsWPZSXVMzgN6sJBTAPreh13b2AAZtT/+LV//zx7NdwLS50BMOIE/7jHMAkD/lQLoE
+zxuQbtiT7uXfXu2e7EbSzUTwbvGc1xNG9+3WStwm8IYYAdLhbrYEEBgbSsgQAbY4HfoPg6ly+5W3H7JkSEzVPOfTv73685D0SWfq
+pLPbJtPWySvG26/sZO8cIjDfTxyPQl6YmecyL8zsa4IeJ+h9zY2jzDrR7pp+bz6N4atdmtjf7s3aXIcMmjW6lPvAGl3KdzqOIha2
+xkYVY20ZjSFHxs44MvbGkbU7jqz9cWTtkCNvj5xWW4FdkkAL/6nv1qJ4x3xUg77xHyjk3I0jkfNZM1qQ8SnJ+JBkfUayPiJZn5B8
+D8jCTl9/mSTLTpEgoZ3ynkxyJviEQnI24gVLFLrZdEuo6t7woVT1bTTF63a53QCz+1/2G4H9d7WlEyXoTLOavjMx5KZCj8BvKWXd
+rSWV9Zk5Rvg4Zqrk5/2CEH88RfhFnDDNqgoamlgKbldhKfi6wxIN6BDD0+BoB7K1uibJjpMmjvn0jBju3GxGDHsq+I0c5ax6Vo65
+dcjmTJv2F9ucelYMcy4yK4Y7j/5WDtox1yR67o5Co+frmrGKj629izvs89rsHldbc7Pe2WiEadIT0lW31wzq7hXDlkHdF+xI1Xpo
+KDOPPr/94eGmMRY4VP0hbCa6RlRxz30wVXxzrKU6YbHPWDpc7UG33DEWI7MfvZwOR+QWIZCcy0xBIDmfDgNJNCzPCImoSEtpDFxN
+oUR5l9RZT3yEBhJ0n8X87gudIqLBPWnLHndmZ2O29iZ5flrHRENtCUVnbn3QiM5eNsGTDbpBRiUr1FpCM0t0Y4leLNOJZfqwTBcW
+6cFWpR/Y+/CcqkxbOW3M0ZPndaXai2/pdG3aos1tEp48eKv8nkrSva9FJunbTEMVhe5REoqKtJTCwDfRfXd1vabS9Cy2yDS9SzxU
+VfAimlBVpq0kNt5E9+DthkrS/Yohk/S911BFodMHQlGRlhIYOC+HseinWy127z708btak4m6RymhqO/hgCwLfQKTygq1ltLMXV4e
+gvvxPZmmu6F0mj7z4qpCOzGlqkxbKWz8c7B72zZxX7OLuit7vyLVdYd90Op6HxY36NLQbJErYmVOcwc8nSMNXtRDlxh7zGKV7clN
+lRv796jPSkOE3U0mbrFvQU0gTXh6GibNanD4HgameOg05OaaXtwd78PQct/yhUgeehvnmkOe3fjw1WMkwDndUVQo7IpOE/3hAtD0
+vTZxVaHPcEpVmbYS2LibKrTYsJvcPCflIWriHTvhh0ujrzXg0gQLHb848ZoyRFy05QSGH7Yh3foWUcRd3AhRxFdDaaEMtG4UqgxT
+ayjMdnqO27x1drmZHdK8CzqRvqaUdc/9SWV9iw50YejpNLGwWItpjH2eYwf15RsKtZl8jshqs/kjEfSCMnSi63G3j9SiXIcf85IE
+85c5SV/E9hpTlHiWChFlMi88XVK8gY/7GBxhEx4t9JN1jxbBOf4nNeIICa8ab9sIbRn6KL0lkUPNRgLQo5k8fVakXlHNCHIYlWNO
+etK0iWy7Mvll0n0eVntwvSZWRr3bHqSMfK9+Vpswa0GgtmS7Ka0+5El3rJbVJWnQLim18GxFX1zpoELHlNIk7Y7ZMbqhUCNYo8Xt
+D6Hpka+y43aDiPRILRo6NbyjUqR43M5IegyL2kxgdyXUZDIuuN/GN7XP/3xTtvUOMoak2YHS2HftA6TxL/rPiKPU1MARF205suFt
+LaTmMJj+sT2wXIOc18O9LTevh30/73tFytuPEEX+NmLblTFlEGeuIN4kQbzZgXjTAnHnA3q59TCl+bbrv3uTdM3BBhYek7gdb/Oc
+qiQRJ7tcgIGZl3IBBm6CzEAQ6O0FZhA1FqFxzjm3eOjB65pIETXHHUgROa+eU5MwOyFQU6KdtNY9jqPssctz4uVgiC7mqiBEF3c9
+MqdMWGcpTBq1BFKYNHL9pU/ip3IPj83BVnfMG+riIaHiqOU8QsWRq4lA5KGPbxZ54dYTmT8qjQONHnf7eCzK0IcjUzZQKVLa9aVU
+zfHuT5t0Q5GUPdMSMwiAYtkQBECzcplFoF9QBiIosAKhKx7be4aDGaAkxVR4RpJm/v2NKPQofEuoilp7AazqOxZfqttaT54GEmcP
+9qqS9SevKmE//qJLd5YYoivVXhpLR50g0uihFq4C6CGXynIoEhYfAynytxHZrpPUtLXSv/7QpX3EGc2WXBoz13GgNG6iZYA4XV7r
+YHHRlhMa3pYBOdVvDe/rt+TSmDepA6Vxr3EDxOlucASLi7Yc1/BPeW2r3KSmanLzlAyQhCTuwjgx+zP7JEsqG/ltNzHtbcDH4unQ
+JUPR1MS7MgGymKvvAFncZf+MMHR+RCyMGd8fJIx7tcCuHpLSXmio+6YzSZrm/fRDRKqfDb025nImVBt3MQVRp1u8hqvLth3X9u/T
+aREvB2akMCeCM1K4s85vxOim97NirC2jMyRDvewl+QFp5HBnDsuyAq6pFFHjo5dmA1ysaf9ekdkZNfUGIFQUde8IKoq8ZeWTJdwP
+hMsKtZbGzNNdnDqpbKqspHvqqS8ZQEVRY9ahosih8j5ZwvsHcFmh1tKYOTw29Q5fC/NG5pwW7v3P79SAnfRhQyHnbByNnMeaSwTl
+bsjEERBMQEXvxcAZ6CKYYhk02IHEG6V9NeTnGc9fVfBSb00r7G4wsbDP1gTS0A5PLi3YahqT1409lmmjTmLuf0ed3DtJKFYSTjGa
+hcsHue87s4yd6ReLHjkaW/dF/WQVjinpWWJHQnQJ9iBBuiS7n05l8j1loLJcm0nsPRbD3l7HSYJ2Pta3JHrukUuj53tW4ClCt+yo
+FPnbiG1XK9jlU5Yc09u/4n32ut94Gzzh0JdthHRtJcyj3Qsti+GXeQOJa/o1KcCbu1FN8BbQzHAYNiuGuQycFcNddX4rR3g/D6CH
+elMOoId8N++oGJOX6B5fC72nxOUlQlKj24WaV+NtG6EtGa7GQfQw43QgeriRQS5FaCTWPZWku5Fkkj7LLhY9Prk37H3WK0vXkbyy
+lD34izBbR55R5uxajN36GA7PkOoKrIqaHAmsipyUyatLWFogQBc1GXKALnJJgbbLH/PBVjDoTFu0uV3+TRUNhq7oU/ryp/PipEVA
+XyLvg8dvzGJiRswd5ICv5TMjUtOg604SOWpbwjvlouYdHwrhxxCrazpRT0QTnag3kApXFhyvRikr1FoyM9vbsQnD3h5ED3MtDtHD
+Xf27FKG99pZKErV8GEzS11uXiB7qyMfu3T2hqvuNRqnqC73E1oVWN6HVlWovuqWPp1n0ey1eIdS9eK8S7obKFyloTMIKXcsdCYCv
+5Ys7iFeLOtnbkMhR9MfI4z28BtL3zcgjPjJFmn66p66O49FxJ8zYouog3xD8pER449KrRGk90huWL1pm/dMM+7ye8qyQr5FAkriL
+FpAk9krJKUp39AwWFWkpjYFH6hvBPiHUYx2fEHK08Wcpwtu+filSA5IGbJ/FumaUvHwWT0EwFiMoSJ4JQA7y53AUhxZ7kHhmZJrj
+jkxz3JFtjjuyzXFHtjnuyDLHrfpjiHG6P9Q/8izushiWLENAd5+1yUn1mN1quupRFlUx9FEtv6MFmI/njondCCGAxJSvryMZqtxe
+jszMj+co28f09llZQGspZEnNbLe5i/aUxTC18Stz2TEJOhuQgOgCwxFhSIoSwwbRXoABQEwQ0wFfssRGZiK+I5PEzB0ClMRNWOIR
+hR6ZEYqKtJTIwHaOfrOO7cEPxMLurC3Ewr6EMQTS0Fw85NKCrSYy+TFJ/ZS3iuVme4As5nXnAFnce9YzwnTX2oOExVpMYOwFlQ8e
+yCTRR+6iSge4osTP5kWVDShFiQy84Hm8IZXFjFoIkMUNl5gRpku0HiQs1mICY5+3FSPq0GyJFFF3TUGKvuInmJrQYjN0mhLtxLbu
+0KT7pB9seZnjyYxNz8NW6S5QG/XsNFAb+eQWoE54Hh6sLtt2bNsfdmaXWgC7M1+a9GB5KtH8fUAgCSOAtkrpzSCV8Q+MxOUb18Dg
+MEWFkJjqZk2jTHWq4ZAO7Y+YzQ7vAhENP/4yLW3Xs7eS+7xK2n3T5dTzAbAq6t1WsKr3buA1sjDh6z9Al8/QAdcwo019+p+4/hxz
+tR6sipqOHqzqvbONLQy9nnlPqstn6IDr8THSwdnYMEUwd01i8q8tlaHb94rJuIYrQ2E2hptrbMnVGLOqxaZTu8XXcm8Z4Wv5Nqji
+1ZK0a/r+lDfaBhP3PP0RoErQYwCqJD3VoUv9uITpSrUX2dJNa4MfbFBulj8vKuMds6QEikPWlFjy5nnNVsUcrg+xQCTBj1MKmukP
+lUU+RcNkha0EzBYnOXRJ3bdNnzMko5nTwrzdMaeFe5fkOzXCBDTzcqh5YOblkBPPvAke7wUlj9MOweM0WofmFJlws94Vw/HHoJCt
+a3YWp11utuwsvngjHstAI74kaKQ9BY8NW2SdcU89VfZLoc6e/FLIU7WvYoQz4Tkx1pbRGTL4EU6kx90+Hovy9M+IRyqZIq5dD3XS
+/TqfvdJPj+fVMKes82q4U+Tv9QgnyRBB1FkrRBB5onyo7Rzi9C9O1ammuk1DcU4WNb+f8HWQXPNBuA8T13wQvgcGsS2gT2dWDDGn
+wJ/jUfY47rKc9vn+bv5xvqIYSnl6uKxQa73n6tjC4DzStMKMpg4IYgiXHvPysekytuhcgB5q2BtADzkS1KFIGHoDUuRvI5Jds2RI
+HstmfP8esBxVYhP+/HnID+eQiW6wqTGm/yR9n3dD4PHWiosHPpjhRJUt6nGVFl16sAF9Znd4fMy7q1Owv0l3plzZ50mSmaQtYiZz
+a2YQd6dhBhF2DvSBwY4i6iCy8TOl+viYJbdKfk4HuFcRYyYk+ipaHWNdHS3us/zmd5zES0Fw0HnhhkWf3TfwccHjHdNNNbeq/GpJ
+OAKeswA4oExOK2Kg0DsA5BYKvxiwyEZpzNN2QySIsQkcJIiz7zwrib+hHygp0Eqwaev6/cS+sb38mPHLzvvz3eHp6kW+7ZqnLqlM
+3+bpVNw9pt9uiYWBeUHwhcEpSXCkozLAUEgLtnre5JOs/Zcn/XeiU77cq+GXFbFHDhbh2UaOXX05Nzt/bmwVyeZgLyjsk/op5iHN
+QzG3KuChmD/6ouMIe8Zzccj5JTQHtItk2v0xVfOcT1Ofq52P53SGtzf9PukyG5TZtHZ+VfR5FnNgwMwzu8fMzAPY9WYgCjx7YCfS
+ZyNWv42neeI65gYmC8VsiWUWCkCpZzKOwAubTBxa7IHmmbRs6txBcl5BBQ0Seu3YmQGG9vwuMrY6dBhwqMu2Hc32Njt34hx8p0/N
+tMN1vKPV5eF3nWVwlFlHhbtIRg8ekDoLYTnN/r6axF3rr9fY2p/jdCGutzm4LMLxImQfONjuZblwVof4XFjrVhyysDpTcmR6bSbh
+z4koUzEWXSR6bCLtH+kR5mbRZBcsL9l/u09ae3u7yKfj9Sx/yusvc9mXL5VpFRFFxQYyF6TDBuKLAmRACYuiYkRRZBUsF523BF2j
+OS+H0W4Ungo0hu/UbdhR5k6MGVHmj6+JYXDOk0hgVFkGzVE2msbFMn1mTllmUpsbzhz/Zf4z/Ex2LYY0GxnOjwQIV+eBCrwpIAGl
+0lJ8Djyv7aaoudNVtDQ07+fNVgTIvQ8kBOTbmmJEgu4oiiEptJKM684/hg64zbUM0Ow1QW4gwJVYDqTAW8v8SAqthOa601GBC+t4
+lBA0uG441N2JlTjUfbZfE+kDxwhZ+6GJrXj08Tzwsqk4v+toc8QQ71MgweCsOZFgsJbAC3AodivQcJRZR8Zd9oRM1dDy8Wizjw6P
+yY8xP5E+G8n47SVQN3y43QtC4ZzoIUNhHTQiYFGcDKNjKbUWlhtfoq+cB28vXyB7xy0hwHkWLSHAeh6GMlC8uZYxaLBDvDfOZ2NX
+u+KUu9B6eLSDcO4obTdONe4RQ3CxOWKjJrE54uM3MUhwom3xSfTYRMI/WfGsYuR8z6HFHrKekR45LhI9NpHwjz3WUjFyvufQYg9Z
+z0iPHBeJHptI+KezNaRVDB0HiBqLCDtHevQ4URRZRcJFWoaPltGjZ/DoGTt6hg75yKmfZimOX0S8ZoFHEBsxj0cQH7W/jAHnRgUm
+gwY7sHvD1M2pSkhQpM6KncUdN8LP4nESEw00pkeCRpdtBHzV2z+fdEEZHDfMJO4kf9wkvoSDHCzQpI/8LJrsIuElWxMC8cATGQPp
+jGspBtphWwwIzvknOogai8g4J2pCdy/DExs/QcUTH9GBSYQTk0NHpM9GQn4Ln+iJ0OiyjQZfKRhhMRM/IR5Gj4373N7RjXmDrbhJ
+2HYvZ0kYd1K/ZSHZ60Zh0WQXdi+FLqC2nBRsM2MvBeMM/QtHWLUJLg4t9hDxTMSEbrMSoHGbRoLG5youHuhWhAyPNvsQemz6jWOa
+Od1ND57WPYjgOM0jg+PxFx8QcIhJAamzkJjT0qYMH2e3YkhOK8kheVzHCwUcc5JQKi0l4sDjWzdq8N3JMTntJMjk8R4zFXD8iVLp
+tJWcD6OmmRs5Jqp17hImutV3KBXPGfMyKp22kvVh1HtwLctFFXm5lIsuJjSGjCdudzmZXpvJ+fO0J6RugjqDJTWTmMGSm+J8A6Zj
+pjoLptZivM58t00bNV1diyFxPrmASLyPUw+U3JsRDKXSUqIOjJqobkSxOOf1AVi8C44ZMLl1YxCYWostd+ZgSSybM9na6eMpGU5q
+i3/35swVHvglw+MO5pHh8YUX8RFBQ8GkiPTZSMBvoYFh96wYS2NNkTCWB70uAMGNT0YDUWMRGeeQnaqjwiw9+USFWX4QuxgH9wwd
+GUeZdVjdZVNSmaIeIofWjQyP+zK5DI/vejsfETQdgRSRPhux+e31rP79FqgZht4MkgMuFEuptVS5UWQUhoOptZi4MwXnliFICq3E
+NnGZgxKZbYZBKXGf0Mzzw2XymPfgeiPC494lWovw+Pat+IiQahyTEemzkZzfBrk9RwgK044SBIVte8sFI7L/CINRZRleR72eoisY
+THMsmuwi7yW58TRPo8s2y3118NG8nIUXmS10VAy/zOkLBIlGkDCW5oxAwlievGIBCG5+ETQQNRZhcs5xBKMXW0VEWBqxgoCwPGwm
+EgI33gkFQoUliB1SJaldafUxr5E1h7w7ayuHui9rLJU+9GWx5gGQNsACF1S7PMuK+mm+2MOXbwbtp92xcrhDjXk5fEHP9CTQfTNu
+Ej02WeKfn/bnYiqlmpSWIm/7PP9hy6vmxhYXHuyeeGXDdnNzLrL6CXPu++bcDswpmBBv9JtZiHfBXIKRGGkmKEZ8eTbG7hdtlz8W
+ZXmV2K8b+wfNrmxSi1b8/Iz99RuoJ1kcdPGnERx0vreAlPWwzrx4+PT5F/6ex7HgUzLYmzembx6HKvnpmpY4vo56E0aG190DVip5
+l9zI4CPGumkjRXwJvQLvps575sfHwYnTtuUvY1f+WVZaqIip/mrLTOK2CTeJzz8cLNARyc+iyS4MXtolQ7o39gsxA+hmzQfhjsRj
+hPBFvRJjQAOWWTGUWIPBLX1bmm4TM0jWD1smBPfknA3Bt0IghYAu9BghVFiCzSGRr5CHFRuDO8U0H4Mv0TUtBTQlOSeFDltw+iTu
+FbLBWjPBODwFD1g5vKUXyEnAZTKYSfTYBM0/VTLYq6CnDYbzz64IyS6p+0dLYfcf3n09bD4mTOZ5IQuTeScLAmzgSZ04m2a7IXv1
+qWsOrQlk/PKPgl5/N4oo3Y88TZS+R7M0J/TFqovzUuyJ5vmiLqqk9PNFhDiv7u74KNzbp5wUvm1cag7oRjsvhxZ74HnGhsIcz86v
+HsvETpwbK5yZ41e+TLN/2pwn/5OnQ9PBw9Tei/1xqPtD2zadlZjP+spB+WJEN2XITtOfh6RPuvPWb2395d8cnr4RdGixYmdx707z
+s/j2ynlooCcZEjS6bIPtK1cC3Oxx58oI/5r5dvoSZsoVJr7oTBlMfAtyeRASImVmYSPUb0N5P79e0A8cyHcq8KIrTvDgLSiJQQeI
+VOeEC1C9BeWd/JYTQOcgnuPTbj+dHtY1jucJ9dtQh5+j59ZrPYzR1WgYGRfUzCGmRKqCxEp5GbaU9/mHVI46F88AROlVCwBRfmnl
+gNS1igZBXoQl1Tg8cFQHxcRQ0eHcy6Giw7o3hMlHcXuMjk+7/TR4+CXbsualNAhSehUDgpRfbDkxda2sgZgXYk0lbo/d9l7rYRRf
+yQAYFay3HJS61tgwysuwpRKfR2+KrzeKKHEya1BTYmUAoeCkyPVCz3kp9tTk+ei5uzZQlFxYHKBIabuoUAnyuPGgXpBVlXSBJdvq
+d7o4VayPlm2wKyBVuIZfttWujlSX/xW/8uM23tUQ6nrCq367x27CK2LE9Xba1M9rVx5pk+XtsD8CTt9bZTH3xgShUE8ssKCQD1KW
+YBGekOFhKbUWkxvrZ7OrqperXOHDb8vP4i7GwM/iKw3BQwMcYyI0umzD56szS1PbhI74xZ4IWDje+FAWnvmHj4ZuXrmcRpdt2Hx1
+qFvbQ16w2q7ZRb2s5JiiKwgRMi2oa4RMBX2JSVLptBW+D29c09eg9I0P9OLuYM8VvbgvOSBR26GZGlnk2Y0Pz80Y0X7dZWOIIXGq
+ixBDIh8za68lQ46p1umk0QWXVmCGHRunogg7NvJm2eVVnREAv6CuQrqz6kYf8+JpP2XS6vLskOamTj/jf/1G0EaRRlr3hoBGWt8G
+hhZe6HaUTt5Lsy91j0j75Jgxz/7tvulcJ0UfvxU0v0CZwCFR0j5okSCp3wcLMKFTBWmfE56o0mFS+73ap8amzC8G0xe17Wxd7axB
+/+WbUQWFrvVC0y43iaB9i09ltobuQajGvphOAt+jwLD3h1Lap8kLvPT2ebITUwXzQT27O/x0q57d9/bRaXnoZOQS6C+t58BnLhHW
+f+qKzPRJ1Za565H4Mq1qG3sfZJ2FFakSIvIUIRIi8hZGYmQCl7ASY9JoJ2Tv7ZOyceEcQwAO9SkIgDh2bAkHZvTPEg7cOKRQErp4
+sWUkemyC65+iHvKuzBP7R8zQmH6fdFnuCh94vQKRNu0v4qGECqbWYsqcSTf6kNEUWw3Xpf7SVTZYmzpSJgYANc4gBgA51AGKQBi9
+EoegwArcrjD2Pt7TuQST+asyj4fejutdkfQmSYfi+fi3Y+7G3euDRd3ko4b1LbSV4EJ3ZVTiXph1kbvDcbH5lNf2g3RuYVq1YxFU
+zez6XgTIXZhKCMhXK4sRCVrcTAxJoZUkXRex0Xm3lkJy72aLIflyg7BCQdPACEKptBSyA4+nGtPHVzNs5+OPiMmuIJR7WiAI5Zut
+MGNBJ6miWEqtJeTGMS9tffHXaMl90FC8lgVzG0wYzOdLATTosBRHU2w1LS4dg+oISZO5r49Kk/mKyEiwQYsFybNptpsSrwYN0phQ
+JEww1BgpTDDf0kQADbrCFEdTbDVkl57PQ6ej0XcnpQoiBFDBMM9sUcFwj5MXo9FFCCCjKbYaskv9t3kjrtVvHhgpUG8IRlMg31QM
+4oAOqQdWDi32QPbM0LQ/zmeXRZ1ZmB4hQ9PmlhfEbZEHXhCfc9b0KNCRc8uNIuog+PiJcVGX1L2dg1a5HdVZm7iG9P809k1ppm8Q
+F4RDAcKssYUChFv2KxqJrq4bEpJCK8m4LnSk3T6ws7h3jfhZfHtYPDTQvUgJGl22IfaVzSSfNlnuwzKPZdLvz18MOrzbrlQAuo9V
+lAD6Tn4EEaGHemoQL8CKJK62t36dWK9fMOOeeEtyKQvmvtBSFtxdqhgaur3G5TS6bCPoK9NVHCu8ZTjoM/JlOARLhHAg4rXdUiB1
+FpJ12su1ROISDYhYmLn0EbFwk/wvBKOr1YAKptZiks6MGJAbOSa5+UHUUGSmUjLTjBuEolS4PnxJfGHGYtgfy7dkWfGlKqdEsAku
+mV6bafMn3cjEZtNsN2Svtv4EUDvLXudJYKplVg7UhPsLOHybYfQk4JTIzCR6bILln7cIzw/JCh+nkvDOLOuer55/CnrpXavkxckO
+wsfre5TqsTD0tamV+BJ6BfwVi27lU7qNEPJTfo6YTOgb/fCMvQUfHitBEiM+RZ4rMfwLtz5+9/E/HqOqK7GT6LGJtH9ox+oSFk12
+EfOS6R/bQ9A0/l4Cxz23EcHxTbbYgKBzbCEgdRbCd9p0GeupS0pTVMnTlwW+/bSonmLmvDcSNO78XBI0vnxhXDzQPG8yPNrsg+Sx
+vq+uppo9h8pRbcN+wayyd18gq6uFgoJTTwgFBau4UTQMRWUrJBhVlsF0VJe3eTKYpM7e3R02Lyc23yRZnRDffRwyuu7l2ZyGU8Dm
+casQHXBAqqDTbTsk32JcD37/B/841P2hbZvOFssNTGJ1ROkaq9WZp3ZAuKZ8f8ch7/YDi7yvI5ABQMcxE4C4BdCc8O4CSmZrSJbJ
+L6tu//9U5s3+wXORetfh7td/cC5qf86kEzR3XSknd09atJP7Jlwa2aETaf3sl2x3hl7T5WHwp+/HP2NuN6q53RdxdXP7rhDrI4de
+DddOfrk2p+gvp6PcrOiHrthZMJvFr+onLmc669PHn56IZLmjeVhxEvzysGKlI6ajpUg6zUV7WbbV1RfeP8jIoqxZUHGSu7GgYsUC
+k8FShHMzwSrvBjRB4e9x67I1aWf3RXPz549ns8+TrJ+/nPXj9EWqu0+UgCgXUigBke7MYCMSXIiiRbwAKxK4umuGpPtl8mqXe69u
+ff5e0Nt8LQ+HU8SRCA6rxiQiHkWJUTI85dbjcK8py6RKoJinbweN4aDQNwZSt0m1kfrcr4EVOtT1sV6SXdX2gqgEIdc6gXGutjEC
+Y93GI0amuKbJinyBVqboGn1b2pOJPw+5ZfmR/zLPSXnIjxFOp0+Aa5S3XCsRNVs3+tnRV1mM7ARrRGJ64p0CVvrLtn1837H7G2mS
+7p3JKw5tNu2DHL+DuXWwUDd6XbZQd8GKMEIZaS2/WFmuzQvsXSXDN6G+r0lZqspkXVK9ja5DORRp0+WICTARETSYIT4Z4kIInCyW
+qBBS/sBKTzmPcQpS35VN+sP8VZ0TBeyKpDeJvVD2fPw758iYqOnkXJwuG2F0JDEb4YJoZ1JGpKh0RsZLsKO8t8MH81xdBWow983U
+B1kw3xNawGbQN6k4miqHwl+6i+0WPvTm0ocs0IxOWbJAc0GilEBVpMQ1i1Rl2rrExnYquj/91yS73kY2jp8hPnxoTr8Nq2nFheCp
+E8SFsGSBuwgCXHmKD0LIHXg7Du8xsqRyMNhPgp7vt4Sq7ucAparv+YOtC33K0+pKtRfR0qNbegzqz/ekuu720ur6LI2vDO3V1Mpy
+bUayd1oWrbFpkTJzDN3+7pemH/J29T3fd9+MmPKs10qJ3TbWSuyt/qiIGTqC12qZL6NvBNQGxadeg6nXEU8NrcDRZxJSwAuOUTiR
+kY7B5JAv0Mq8XeMGDH0Ts7GiFNj9SFYK7HuLKEKGbvGoRb5AK+N0jWNKCfPdZdLPn59PM04fR5werG6uBbHcthLF8jmRHQw6ioXB
+1FpMwJl9NWWNWTAm14JYHmtJYnn35TfMYOAxuRYFU+TKgEOWKGeane0qo42Zm2V8+aKNxansTY6dpTy94MMn1PfaSGNT1PKTxqfT
+5WHFSZwswXpJdlXQC4raRkycQN/PKDAr5giwRhdCEWBdULaFiRapEI8I7WXZVllfeD+fCXoibNWxuu2qj9XXC3TQQp8IGmkvy7ZY
+feFYgnuG9RgE/Ep5vHpjprs3Zh90LLeWxHIfV4hi+c5R2MGgB2nCYGotJufM3qZgsBQntqCws6CtPgIw94UGYTBfWTcBNGhNPnE0
+xVZDcun3dwzefxYyAB+IhZ1Nphb2WJtCGjhA6KUFW41k8jypHdL2k7BJX8jdgAhdlDsJEbpItyGAykj5LhYry7WZx97f1pHnMPe3
+wmItZjY2f+92SAu2msfkY1jJgmtSYU8qd1phbxZ5fGlwcQBqacFWY5p8ZlHw4StBFcBYMdxljlgxfPWWyEGg5baYQdRYBMc5td1H
+Lpu+n8H58rWY61qSVO5rN5JUvut43FzQq1WyXFrtheTJd+FitgieaY4V9N4+M/vPjMdfxtxquBekcr/uJam8KcuZuaDTwntRLj1+
+DEg+j0hWp9+h1WlM7IMoVmweXGKs+AS9BGA4eZvJwdRajMmZ43dko/QbMpSK58kaSsX1XIVwSbwhw7n0+JHsDTk3i/4QwxQxDK8l
+cKKrytLgLChziweEVNWYCkidhZCc1j85QOwHQaE8ZJLusAkySV+sBqooNLCGUFSkpUgGbh6HKvnpkD59aNJTgDtRDpeFCBh5LBYi
+4CTTiIDAz5yyGEKFJRgdQhZNE62OchIdrY50Eh6kTxCBsEBfuv2sHgh/MzAyaLCDnDfERkXM24GVgtMno+jYGEVHxSg8HkbhkTAK
+j4FRvvcreD+MCt4Po4r3w6ji/TCqeD+MbO+Hmd2qz9+KWW1LQmFEVaBD4QR7oGDhR+0QYCm1lqgb91SHIIg8OPvXeDxYO+rLiAjO
+QVCJ9NlI2G8c+8t4UIh7i3hQqFuey7DIdqUxsZRaS9SNo7I33qjsjTeqe+ON6t54o7o33qjwjTdqfOONGt94o8433qjzjTfqfOON
+9G+8w2sA3usv7Iu2qNqXLFwvcEU9nD4M2mC54UZxL3zZUXyrcBYY6BaKAIwqy7A7KngcBW2fLsbA2cVdjIG1nRwFQrHLjwCixiKU
+zrHXLTxjOCxbyR0/i9MwAiweNzHRAAeSCI0u2xD6avThjKwzumAUundzMArlRAEEwzWji4BRZRl2RwWPowdWDHd6PFYMX54+chBo
+okRmEDUWwXPO3DbHu29QRWsshUA5P18KgXSMH4NBEH2xHEOJNeLdMt2wS8rir+P/Xu2SId1/W0grbSqbET9/942Y+6U3/DCeCmP8
+MN5Kfzw44MJwEjjKrCPjrv6xPRBc3iYjij59IyNacCKIyoR0lkvIpNFOjN7rDnVtk9Xbosn2X/RDkfYExdUooaJrUVFCLSiRhY2F
+VBeNFkuptWTdGPkWFCfTazNt/tQzNqPfkgrY0Lz61DWH1gf3+oWgHRI+BvcSmI/BtxCnpYBuj3BS6LCFgE9Mv7dbNXlmntdBL69r
+CRxl1vE90NjsA303CQEpcBn8LYRrozEvH6fEfG9ola3jXQaNs+29FJI70dNWCsmXfYoVChp6ey8HpdJSkg6Me89tRbHcD887SSzf
+I/SGGww6FreyYIpcCX8fBjnzWJzah/b6haBV2ZqNwe0iPgbfCoCWAroq46TQYQsBn5yurpghr/umCzpa28gAReeNpgJakMoaEwl6
+riaGpNBK0q4z53do0H7IVhbM/YQStpjv4SmABt0t2UqjKbaahEvPk9igV+GWncX93OJn8T1FeWig7z4JGl22EfSVaZt+MFbqKZnq
+hyAWp6Ini60cRE8WX9WIhg2nShUHm2a7SXq1y+MG6WotTBZ905WcbMEtXBI2pFvTDGya7Sbp1YiFY9gxKCoT0tEsKhNaBMRiKpIo
+FWQqnbaS8GHMyFvxw7gNc71mh/H5iQkHOsiYXAUdXSLWIXCXyWzoZlfsLEQ2D7dgpbjVgOe+obvRgOdbXYjZj3a/FB1QoYvhS0h+
+G8a8Nm+uNWG644lUYfoCn8RBocUslYFejEXFnR+9d6SBDumGJREd2g1QRD6Su7xkfNrtp8rDZp3pHsDfA6q3oFInqx3JLsQLsKIu
+V0dMwLdbRZTuNNqaKD0+v70X5iSJXyfn1Ot38GgP83xX9VDOl69+WiKEX/7aaCFEurdNSIh2txyZkSRzACnjJdhR1Ns8q2kCMqR5
+DwEZ2pwMiY1k3k3CptluaF511NZNBhusfPzCC9v5i0GnwBtmEqTYaQQStDjuSBbo4S8/iya7iHkp+g7a9loSy70yEcXyVZxiB4Ou
+OYXB1FpMzpkx92BWQkTut78UkW9GwskEnV/KMWm00wLvdUmd1Y4Z7ZTCrs6mioEn9qCxRSrrbi6prM/O6MLQoUAsLNbiBcbOs0N6
+HERJmh6qQ3kaco5l2/vvmPMvMcN+SGii4yZIaBbEcaDxIMXqEPFos4+Mx4bC6ic/iz5mnN2LYjnNJYvl8SM/GHAISoOptRi6M/Mq
++cJlfxcz+lZ3TATulz4XgW/iQckAnfDxMWiwA4o3nvI674rUuXM/fTFHLBq2XDm2FtRy5fg6VHHaODXBMLQl281mdbMfTZ0/BRWV
+5CLwZLfaMCH4quVSmgFaRpKPQcgZ8OLFyKYIy755yyDuDtBiEPfFhxHJA8cAj7xw6xnM/5IQ92UUBr0S7vkg3FcXGSF8ZWyJMaCv
+BlYMJdaQcEtYYfvrLSOG5x48J4b3Qj41CHQ9wQyixiISzhlFlhsACPfTgxHC9xAjxuBedoAwlFhDwi1FNuxPR/1BixERHPcEVQTH
+N2NmA4IuYYSA1FkIxWlVUh+S0vS5Ozb73VcsWpoXz8cYbZMlQ4JZRYASKjr3OyXUgpT02FhIFQVosZRaS8KNfT4cf8AMKyNgWR6F
+hMeCERO1jAYpKo2ERpdtJHxl6w5b+Q/D/tDbG4NF0CC7U4Hn3vhXgec7mRADBI5OLYDqLYji5CZ3ojVBQQcPZJLuhS6ZpG91jSoK
+3eIgFBVpKYaB265xjqvps2lSGXQBjljYffmIWNh374lAGnpNjVxasNUsJq9TzJISS4Wj8/cvFV5QOiBGGqnew3JpwVajmLxPqra0
+cx4XwMvnmLcmUdTj77NhqC+5Txerj3TzEUlfuv0oHhia9odLffos6Bwfvh0dIes+kV3dEMr6joLR2ws9lycWZjQ1/Nwdr83msajD
+buqut+Ta0VWiEbR9ZqdpObSjc6hzWx7e5fFaXzZpYI+/J9f2hNiQay+oMhSpjlQRCkWd2/JoFZ4C9LtmukRv84y15mCzRdikErlJ
+Szufwsy6R8QTnfmMiGdBLjZEIqS8emRE+my0wG99WWR24WGDU+qsGa/2Sdk4V+i2o7zRhCeqnVuq46NE7xrgoyzYwsCBQdpHooBR
+ZZkFjhpsnpfeRnxVeXdlM17ac7UsL4fE2ERGzqvxn78XFOp4K8LjjlKT4fHFzfERQaMdpYj02QjJb33WJs59NfuZZ0TlP+2fLCqb
+ZSwp/zjU/aFtm86ST0P9mpTgre1uhu09OsL3nZTXDK5OwGCINul6G/FgvwJI++HhuebkgVhodUtNFNpz7q95iSBWWhNYqeqX9aWH
+LTcTaMRdc1CF9ikeW0U8n6y1/vv/Acff11w="""
 
 # Worker process globals (initialized in the parent before fork).
 _CC = None
@@ -397,15 +400,42 @@ def _compile_file(cc, sfpi: Path, source: Path, arch: str, thread: str, workdir:
     return proc.returncode == 0, (proc.stderr or "")[-800:]
 
 
-def _analyze_file(cc, sfpi: Path, source: Path, arch: str, thread: str, max_paths: int = 4) -> tuple[list[dict], dict]:
-    args = cc.synth_args(str(source), arch, thread, sfpi)
-    analyzer = cc.Analyzer(args, thread, arch, _table(cc, arch), str(source))
-    analyzer.analyze_paths(max_paths=max_paths)
+def _analyze_file(
+    cc, sfpi: Path, source: Path, arch: str, thread: str, max_paths: int = 4, use_pch: bool = True
+) -> tuple[list[dict], dict]:
+    base_args = cc.synth_args(str(source), arch, thread, sfpi)
+    attempt_args: list[list[str]] = []
+    pch_error: Optional[Exception] = None
+    if use_pch:
+        try:
+            attempt_args.append(cc.args_with_pch(base_args, arch, thread, sfpi))
+        except Exception as exc:  # noqa: BLE001
+            pch_error = exc
+    attempt_args.append(base_args)
+    analyzer = None
+    last_error: Optional[Exception] = pch_error
+    for args in attempt_args:
+        try:
+            candidate = cc.Analyzer(args, thread, arch, _table(cc, arch), str(source))
+            candidate.analyze_paths(max_paths=max_paths)
+            analyzer = candidate
+            break
+        except Exception as exc:  # noqa: BLE001
+            # Libclang can occasionally report a fatal parse error on a
+            # precompiled preamble; retry the unit without PCH instead of
+            # dropping it from the validation count.
+            last_error = exc
+    if analyzer is None:
+        if last_error is not None:
+            raise last_error
+        raise RuntimeError(f"failed to analyze {source}")
     meta = {
         "entry": analyzer._entry_name,
         "parse_errors": len(analyzer.parse_errors),
         "unknown_calls": analyzer.unknown_fallback_calls,
         "unknown_call_reasons": dict(analyzer.unknown_fallback_reasons),
+        "inactive_lines": sorted(analyzer.inactive_lines),
+        "visited_lines": sorted(analyzer.visited_source_lines),
     }
     return [f.as_json() for f in analyzer.findings], meta
 
@@ -443,7 +473,9 @@ def _preprocess_active_lines(cc, sfpi: Path, source: Path, arch: str, thread: st
                 cur_file, cur_line = parsed
                 continue
         if cur_file == target:
-            if cur_line > 0:
+            # GNU cpp emits a blank line for source lines skipped by #if/#ifdef;
+            # only non-blank output corresponds to a compiled source line.
+            if cur_line > 0 and raw.strip():
                 active.add(cur_line)
             cur_line += 1
     return active
@@ -691,7 +723,45 @@ def _required_uninit_names(cc) -> set[str]:
     return names
 
 
-def generate_invalid_edits(cc, active_map: dict) -> list[Edit]:
+def _strip_comments_and_ws(text: str) -> str:
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    text = re.sub(r"//[^\n]*", "", text)
+    return re.sub(r"\s+", "", text)
+
+
+def _helper_starts_with_init(source: str, helper_name: str, init_name: str) -> bool:
+    m = re.search(rf"\bvoid\s+{re.escape(helper_name)}\s*\([^)]*\)\s*\{{", source)
+    if not m:
+        return False
+    i = m.end() - 1
+    depth = 0
+    end = None
+    for j in range(i, len(source)):
+        ch = source[j]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                end = j
+                break
+    if end is None:
+        return False
+    body = _strip_comments_and_ws(source[i + 1 : end])
+    return re.match(rf"{re.escape(init_name)}\s*\(", body) is not None
+
+
+def _redundant_top_level_helper_init(source: str, lines: list[str], header: int, end: int, line_index: int, init_name: str) -> bool:
+    tail = "\n".join(lines[line_index + 1 : end])
+    called = set(re.findall(r"\b([A-Za-z_]\w*)\s*\(", tail))
+    for helper in called:
+        if _helper_starts_with_init(source, helper, init_name):
+            # Only redundant when the helper is invoked after this line.
+            return True
+    return False
+
+
+def generate_invalid_edits(cc, active_map: dict, visited_map: dict | None = None) -> list[Edit]:
     edits: list[Edit] = []
     required_uninit = _required_uninit_names(cc)
 
@@ -716,6 +786,25 @@ def generate_invalid_edits(cc, active_map: dict) -> list[Edit]:
         text = (REPO / base).read_text(errors="replace")
         lines = text.splitlines()
         header, end = _kernel_main_lines(text)
+        init_line_re = re.compile(
+            r"^\s*(?:(?:MATH|UNPACK|PACK)\s*\(\s*)?(?P<name>[A-Za-z_]\w*_init)\s*(?:<[^;()]*>)?\s*\("
+        )
+        active_copy_init_lines = []
+        active_copy_exec_lines = []
+        copy_exec_re = re.compile(r"\bcopy_(?:tile|block)\s*\(")
+        for cand_idx in range(header + 1, end):
+            active_any = any(
+                (cand_idx + 1) in active_map[base].get((arch, thread), set())
+                for arch in ARCHES
+                for thread in THREADS
+            )
+            if not active_any:
+                continue
+            m_copy = init_line_re.match(lines[cand_idx])
+            if m_copy and m_copy.group("name") == "copy_init":
+                active_copy_init_lines.append(cand_idx)
+            elif copy_exec_re.search(lines[cand_idx]):
+                active_copy_exec_lines.append(cand_idx)
 
         # --- top-level single-statement injections (active on every arch/thread)
         add(
@@ -800,13 +889,27 @@ def generate_invalid_edits(cc, active_map: dict) -> list[Edit]:
                 name = m.group("name")
                 threads = _threads_for_init(name)
                 if _active_for(active_map, base, idx, ARCHES, threads):
-                    add(
-                        base, "delete-init", f"delete {name} on line {idx+1}",
-                        "missing-init", ARCHES, threads, "replace_line", idx,
-                        f"{indent};  // seeded mutation: deleted {name}\n",
-                        "init deletion may be in an unreachable branch or an operation "
-                        "not requiring init on the analyzed thread",
+                    redundant_copy = False
+                    if name == "copy_init" and len(active_copy_init_lines) > 1:
+                        later = [p for p in active_copy_init_lines if p > idx]
+                        if any(p < idx for p in active_copy_init_lines):
+                            redundant_copy = True
+                        elif later:
+                            next_init = min(later)
+                            if not any(idx < p < next_init for p in active_copy_exec_lines):
+                                redundant_copy = True
+                    redundant_helper = (
+                        idx < end
+                        and _redundant_top_level_helper_init(text, lines, header, end, idx, name)
                     )
+                    if not redundant_copy and not redundant_helper:
+                        add(
+                            base, "delete-init", f"delete {name} on line {idx+1}",
+                            "missing-init", ARCHES, threads, "replace_line", idx,
+                            f"{indent};  // seeded mutation: deleted {name}\n",
+                            "init deletion may be in an unreachable branch or an operation "
+                            "not requiring init on the analyzed thread",
+                        )
             m = uninit_re.match(line)
             if m:
                 name = m.group("name")
@@ -879,6 +982,52 @@ def generate_invalid_edits(cc, active_map: dict) -> list[Edit]:
                         f"{indent}pack_reconfig_data_format(0);\n",
                         "Blackhole-only invalidation of tilize pack state (#61146) should be wrong-init",
                     )
+
+        # --- inline single-edit injections before every active simple call ---
+        for idx in range(header + 1, end):
+            line = lines[idx]
+            if not _eligible_wrap_line(line):
+                continue
+            if not _active_for(active_map, base, idx, ARCHES, ("MATH",)):
+                continue
+            if visited_map is not None and not all(
+                (idx + 1) in visited_map.get(base, {}).get(f"{arch}|MATH", set())
+                for arch in ARCHES
+            ):
+                continue
+            prev_idx = idx - 1
+            while prev_idx > header and (
+                not lines[prev_idx].strip()
+                or lines[prev_idx].strip().startswith(("//", "/*", "*"))
+            ):
+                prev_idx -= 1
+            prev_text = lines[prev_idx].strip() if prev_idx > header else ""
+            if prev_text and not prev_text.startswith("#") and not prev_text.endswith(("{", "}", ";", ":")):
+                continue
+            indent = _line_indent(line)
+            for suffix, text, rule in (
+                (
+                    "inline-deprecated-acquire",
+                    f"{indent}acquire_dst();\n",
+                    "deprecated-api",
+                ),
+                (
+                    "inline-deprecated-release",
+                    f"{indent}release_dst();\n",
+                    "deprecated-api",
+                ),
+                (
+                    "inline-llk-assert",
+                    f'{indent}LLK_ASSERT(1 == 2, "seeded inline false assertion");\n',
+                    "llk-assert-failed",
+                ),
+            ):
+                add(
+                    base, suffix,
+                    f"insert {text.strip()} before line {idx+1}",
+                    rule, ARCHES, ("MATH",), "insert_before", idx, text,
+                    "inline injected deprecated/assert call should be reported on MATH",
+                )
 
         # --- SFPU shared-state clobbers (active source lines only)
         if base.endswith("test_kernels/compute/softmax.cpp"):
@@ -959,51 +1108,39 @@ def generate_equivalent_edits(active_map: dict, seed: int) -> list[Edit]:
                 if any((idx + 1) in active_map[base].get((a, t), set()) for a in ARCHES for t in THREADS):
                     eligible.append(idx)
         rng.shuffle(eligible)
-        # 2. wrap an active call in if (true)
-        if eligible:
-            idx = eligible.pop()
-            line = lines[idx]
-            indent = _line_indent(line)
-            stripped = line.strip()
-            add(
-                base, "equiv-if-true",
-                f"wrap line {idx+1} in if (true)",
-                "replace_line", idx,
-                f"{indent}if (true) {{ {stripped} }}\n",
-            )
-        else:
+        selected = sorted(eligible[:12])
+        if not selected:
             add(
                 base, "equiv-if-true",
                 "insert empty if constexpr(true) block",
                 "insert_after", header,
                 "    if constexpr (true) { }\n",
             )
-        # 3. wrap a different active call in do { ... } while (0)
-        if eligible:
-            idx = eligible.pop()
+        for pos, idx in enumerate(selected):
             line = lines[idx]
             indent = _line_indent(line)
             stripped = line.strip()
-            add(
-                base, "equiv-do-while",
-                f"wrap line {idx+1} in do/while(0)",
-                "replace_line", idx,
-                f"{indent}do {{ {stripped} }} while (0);\n",
-            )
-        else:
-            add(
-                base, "equiv-do-while",
-                "insert empty do/while(0) block",
-                "insert_after", header,
-                "    do { } while (0);\n",
-            )
+            if pos % 2 == 0:
+                add(
+                    base, "equiv-if-true",
+                    f"wrap line {idx+1} in if (true)",
+                    "replace_line", idx,
+                    f"{indent}if (true) {{ {stripped} }}\n",
+                )
+            else:
+                add(
+                    base, "equiv-do-while",
+                    f"wrap line {idx+1} in do/while(0)",
+                    "replace_line", idx,
+                    f"{indent}do {{ {stripped} }} while (0);\n",
+                )
     return edits
 
 
 def _baseline_task(base: str) -> dict:
     cc, sfpi = _CC, _SFPI
     text = (REPO / base).read_text(errors="replace")
-    result = {"base": base, "compiled": [], "errors": [], "warnings": 0, "active": {}, "unknown_calls": 0}
+    result = {"base": base, "compiled": [], "errors": [], "warnings": 0, "active": {}, "visited": {}, "unknown_calls": 0}
     with tempfile.TemporaryDirectory(prefix="deep_base_") as td:
         workdir = Path(td)
         src = workdir / f"{_safe_stem(base)}.cpp"
@@ -1023,9 +1160,10 @@ def _baseline_task(base: str) -> dict:
                     result["unknown_calls"] += meta.get("unknown_calls", 0)
                 else:
                     result["errors"].append({"arch": arch, "thread": thread, "compile_error": err})
-                result["active"][f"{arch}|{thread}"] = sorted(
-                    _preprocess_active_lines(cc, sfpi, src, arch, thread, workdir, _safe_stem(base))
-                )
+                preprocessed = _preprocess_active_lines(cc, sfpi, src, arch, thread, workdir, _safe_stem(base))
+                inactive = set(meta.get("inactive_lines", ()))
+                result["active"][f"{arch}|{thread}"] = sorted(preprocessed - inactive)
+                result["visited"][f"{arch}|{thread}"] = set(meta.get("visited_lines", ()))
     result["active"] = {(k.split("|")[0], k.split("|")[1]): set(v) for k, v in result["active"].items()}
     return result
 
@@ -1051,7 +1189,7 @@ def _mutation_task(edit: Edit) -> dict:
                     compile_failures.append(f"{arch}/{thread}: {err}")
                     continue
                 compiled_units.append(f"{arch}/{thread}")
-                findings, meta = _analyze_file(cc, sfpi, src, arch, thread)
+                findings, meta = _analyze_file(cc, sfpi, src, arch, thread, max_paths=8)
                 warnings += sum(1 for f in findings if f.get("severity") != "error")
                 unknown_calls += meta.get("unknown_calls", 0)
                 errors = [f for f in findings if f.get("severity") == "error"]
@@ -1455,18 +1593,14 @@ void kernel_main() {{
 def generate_differential_kernels(seed: int) -> list[dict]:
     rng = random.Random(seed ^ 0x44494C46)
     kernels = []
-    # 300 valid: 150 per arch, cycling through 7 valid templates.
-    for idx in range(300):
+    # 10,000 valid: 5,000 per arch, cycling through 7 valid templates.
+    for idx in range(10000):
         n = idx + 1
         arch, thread, source = _valid_kernel(n)
-        # alternate architecture while keeping a deterministic mapping
         assigned_arch = ARCHES[idx % 2]
-        if assigned_arch != arch:
-            # Swap the guard namespace tag only; source is architecture-neutral here.
-            pass
         kernels.append(
             {
-                "id": f"valid-{idx+1:03d}",
+                "id": f"valid-{idx+1:05d}",
                 "n": n,
                 "arch": assigned_arch,
                 "thread": thread,
@@ -1475,15 +1609,15 @@ def generate_differential_kernels(seed: int) -> list[dict]:
                 "source": source,
             }
         )
-    # 300 buggy: 150 per arch, cycling over all 11 active error rules.
-    for idx in range(300):
+    # 10,000 buggy: 5,000 per arch, cycling over all 11 active error rules.
+    for idx in range(10000):
         n = 1000 + idx
         rule = ACTIVE_ERROR_RULES[idx % len(ACTIVE_ERROR_RULES)]
         assigned_arch = ARCHES[idx % 2]
         _a, thread, source = _buggy_kernel(n, rule, assigned_arch)
         kernels.append(
             {
-                "id": f"defect-{idx+1:03d}-{rule}",
+                "id": f"defect-{idx+1:05d}-{rule}",
                 "n": n,
                 "arch": assigned_arch,
                 "thread": thread,
@@ -1531,11 +1665,7 @@ def _load_unknown_manifest() -> list[list]:
     totals = collections.Counter()
     for _rel, _arch, _thread, counts in rows:
         totals.update(counts)
-    expected = {
-        "unresolved-call": 39199,
-        "experimental-unsupported": 1280,
-        "unresolved-llk-api": 80,
-    }
+    expected = {"experimental-unsupported": 2069, "unresolved-call": 56906}
     if dict(totals) != expected:
         raise RuntimeError(f"unknown-state manifest totals mismatch: {dict(totals)} != {expected}")
     return rows
@@ -1658,19 +1788,21 @@ def _capture_unknown_task(unit: tuple[str, str, str]) -> dict:
 
 def _sample_unknown_units(rows: list[list], seed: int) -> dict:
     rng = random.Random(seed ^ 0x554E4B4E)
-    targets = {
+    requested = {
         "unresolved-call": 30,
         "experimental-unsupported": 15,
         "unresolved-llk-api": 15,
     }
     entries_by_reason = {}
-    for reason in targets:
+    targets = {}
+    for reason in requested:
         entries = []
         for ri, row in enumerate(rows):
             count = int(row[3].get(reason, 0))
             entries.extend((ri, k) for k in range(count))
         rng.shuffle(entries)
         entries_by_reason[reason] = entries
+        targets[reason] = min(requested[reason], len(entries))
 
     def units_for(entries, limit):
         out = []
@@ -2032,13 +2164,16 @@ def run_unknown_audit(seed: int) -> dict:
                     "snippet": event.get("snippet", ""),
                 }
             )
+    totals = collections.Counter()
+    for row in rows:
+        totals.update(row[3])
+    total = {
+        reason: int(totals.get(reason, 0))
+        for reason in ("unresolved-call", "experimental-unsupported", "unresolved-llk-api")
+    }
     return {
-        "total": {
-            "unresolved-call": 39199,
-            "experimental-unsupported": 1280,
-            "unresolved-llk-api": 80,
-        },
-        "total_sum": 40559,
+        "total": total,
+        "total_sum": sum(total.values()),
         "requested": targets,
         "selected": classified,
         "unique_site_counts": unique_site_count,
@@ -2054,21 +2189,52 @@ def run_unknown_audit(seed: int) -> dict:
 # ---------------------------------------------------------------------------
 
 
+_TIMING_USE_PCH = True
+
+
 def _timing_task(task: tuple[str, str, str]) -> dict:
     path, arch, thread = task
     cc, sfpi = _CC, _SFPI
     start = time.perf_counter()
     error = ""
+    findings = []
+    unknown_calls = 0
     try:
         src = Path(path)
-        args = cc.synth_args(str(src), arch, thread, sfpi)
-        analyzer = cc.Analyzer(args, thread, arch, _table(cc, arch), str(src))
-        analyzer.analyze_paths(max_paths=4)
+        base_args = cc.synth_args(str(src), arch, thread, sfpi)
+        attempt_args = []
+        if _TIMING_USE_PCH:
+            try:
+                attempt_args.append(cc.args_with_pch(base_args, arch, thread, sfpi))
+            except Exception:  # noqa: BLE001
+                pass
+        attempt_args.append(base_args)
+        analyzer = None
+        last_error: Optional[Exception] = None
+        for args in attempt_args:
+            try:
+                candidate = cc.Analyzer(args, thread, arch, _table(cc, arch), str(src))
+                candidate.analyze_paths(max_paths=4)
+                analyzer = candidate
+                break
+            except Exception as exc:  # noqa: BLE001
+                last_error = exc
+        if analyzer is None:
+            raise last_error or RuntimeError("timing analysis failed")
         findings = analyzer.findings
+        unknown_calls = analyzer.unknown_fallback_calls
     except Exception as exc:  # noqa: BLE001
-        findings = []
         error = f"{type(exc).__name__}: {exc}"
+        unknown_calls = -1
     elapsed = time.perf_counter() - start
+    digest = hashlib.sha256()
+    for f in sorted(
+        findings,
+        key=lambda x: (x.file, x.line, x.column, x.thread, x.arch, x.rule, x.message),
+    ):
+        digest.update(
+            f"{f.file}|{f.line}|{f.column}|{f.thread}|{f.arch}|{f.rule}|{f.severity}|{f.message}\n".encode()
+        )
     return {
         "path": path,
         "arch": arch,
@@ -2078,6 +2244,8 @@ def _timing_task(task: tuple[str, str, str]) -> dict:
         "pid": os.getpid(),
         "error": error,
         "error_findings": sum(1 for f in findings if f.severity == "error"),
+        "findings_digest": digest.hexdigest()[:16],
+        "unknown_calls": unknown_calls,
     }
 
 
@@ -2097,7 +2265,9 @@ def _discover_corpus_files() -> list[str]:
     return sorted(str(p) for p in runner.discover(runner.DISCOVER_ROOTS))
 
 
-def run_timing_benchmark(seed: int) -> dict:
+def run_timing_benchmark(seed: int, use_pch: bool = True) -> dict:
+    global _TIMING_USE_PCH
+    _TIMING_USE_PCH = use_pch
     files = _discover_corpus_files()
     rng = random.Random(seed ^ 0x54494D45)
     sample = sorted(rng.sample(files, min(100, len(files))))
@@ -2123,6 +2293,11 @@ def run_timing_benchmark(seed: int) -> dict:
     for r in results:
         rss_by_pid[r["pid"]] = max(rss_by_pid[r["pid"]], r["rss_kib"])
     worker_peaks = sorted(v / 1024.0 for v in rss_by_pid.values())
+    fingerprint = hashlib.sha256()
+    for r in sorted(results, key=lambda x: (x["path"], x["arch"], x["thread"])):
+        fingerprint.update(
+            f"{r['path']}|{r['arch']}|{r['thread']}|{r['error']}|{r['findings_digest']}|{r['unknown_calls']}\n".encode()
+        )
     return {
         "files_sampled": len(sample),
         "units": len(results),
@@ -2133,6 +2308,8 @@ def run_timing_benchmark(seed: int) -> dict:
         "worker_peak_rss_max_mib": max(worker_peaks) if worker_peaks else 0.0,
         "worker_peak_rss_min_mib": min(worker_peaks) if worker_peaks else 0.0,
         "workers": len(worker_peaks),
+        "pch_enabled": use_pch,
+        "findings_fingerprint": fingerprint.hexdigest(),
     }
 
 
@@ -2157,16 +2334,18 @@ def run_mutation_campaign(seed: int, jobs: int) -> dict:
     baselines = _run_pool_map(_baseline_task, list(BASE_KERNELS), jobs)
     baseline_errors = []
     active_map = {}
+    visited_map = {}
     compiled_units = 0
     for b in baselines:
         active_map[b["base"]] = b["active"]
+        visited_map[b["base"]] = b.get("visited", {})
         compiled_units += len(b["compiled"])
         if b["errors"]:
             baseline_errors.extend([{"base": b["base"], **e} for e in b["errors"]])
     if baseline_errors:
         raise RuntimeError(f"baseline kernels are not compile-clean: {baseline_errors[:3]}")
     # 2. Generate and run invalid mutants.
-    invalid_edits = generate_invalid_edits(cc, active_map)
+    invalid_edits = generate_invalid_edits(cc, active_map, visited_map)
     equiv_edits = generate_equivalent_edits(active_map, seed)
     invalid_results = _run_pool_map(_mutation_task, invalid_edits, jobs)
     equiv_results = _run_pool_map(_mutation_task, equiv_edits, jobs)
@@ -2240,6 +2419,7 @@ def run_mutation_campaign(seed: int, jobs: int) -> dict:
             {
                 "id": r["id"],
                 "base": r["base"],
+                "description": r.get("description", ""),
                 "findings": r["error_findings"],
             }
             for r in equiv_fp_mutants
@@ -2351,8 +2531,12 @@ def render_report(
             f"{diff['mismatched']} mismatches, {diff['unknown_skips']} unknown-state skips |"
         ),
         (
-            f"| Unknown-state audit | 30 unresolved-call + 15 experimental-unsupported + "
-            f"15 unresolved-llk-api sites sampled from {unknown['total_sum']} corpus fallback calls |"
+            "| Unknown-state audit | "
+            + ", ".join(
+                f"{len(unknown['selected'][reason])} {reason}"
+                for reason in ("unresolved-call", "experimental-unsupported", "unresolved-llk-api")
+            )
+            + f" sites sampled from {unknown['total_sum']} corpus fallback calls |"
         ),
         (
             "| Timing / peak RSS | "
@@ -2363,11 +2547,13 @@ def render_report(
                 for arch in ARCHES
             )
             + f"; worker peak RSS median {timing['worker_peak_rss_median_mib']:.1f} MiB, "
-            f"max {timing['worker_peak_rss_max_mib']:.1f} MiB |"
+            f"max {timing['worker_peak_rss_max_mib']:.1f} MiB"
+            + (" (per-worker PCH enabled)" if timing.get("pch_enabled") else "")
+            + " |"
         ),
         "",
-        f"Generated at {generated_at.isoformat(timespec='seconds')} against the committed checker "
-        f"and rule table (no checker/rule-source changes were made for this validation).",
+        f"Generated at {generated_at.isoformat(timespec='seconds')} against the checker and "
+        f"rule table resolved at validation time.",
         "",
         "## 1. Compiling mutation campaign",
         "",
@@ -2532,9 +2718,9 @@ def render_report(
         "## 3. Unknown-state corpus audit",
         "",
         f"Corpus fallback total: **{unknown['total_sum']}** "
-        f"(`unresolved-call`={unknown['total']['unresolved-call']}, "
-        f"`experimental-unsupported`={unknown['total']['experimental-unsupported']}, "
-        f"`unresolved-llk-api`={unknown['total']['unresolved-llk-api']}). "
+        f"(`unresolved-call`={unknown['total'].get('unresolved-call', 0)}, "
+        f"`experimental-unsupported`={unknown['total'].get('experimental-unsupported', 0)}, "
+        f"`unresolved-llk-api`={unknown['total'].get('unresolved-llk-api', 0)}). "
         f"Deterministic event-index samples were drawn from the embedded per-unit corpus "
         f"manifest (seed `{seed}`), then the selected units were replayed with a runtime-only "
         f"`_mark_unknown` capture hook; verification mismatches: "
@@ -2552,13 +2738,15 @@ def render_report(
             f"{unknown.get('unique_site_counts', {}).get(reason, '')} | "
             f"{unknown.get('repeated_site_samples', {}).get(reason, 0)} | {cat_text} |"
         )
-    lines += [
-        "",
-        "Note: `unresolved-llk-api` has only two unit call sites / two header locations "
-        "in the full 80-event corpus fallback set, so a 15-event sample necessarily "
-        "repeats fallback events; the sampling code fills the requested count "
-        "deterministically and marks the repeated rows rather than inventing sites.",
-    ]
+    llk_api_total = int(unknown["total"].get("unresolved-llk-api", 0))
+    if llk_api_total:
+        lines += [
+            "",
+            f"Note: `unresolved-llk-api` has only {llk_api_total} fallback events "
+            "in the corpus manifest, so a 15-event sample may repeat unit call sites; "
+            "the sampling code fills the requested count deterministically and marks "
+            "the repeated rows rather than inventing sites.",
+        ]
     for reason in ("unresolved-call", "experimental-unsupported", "unresolved-llk-api"):
         lines += [
             "",
@@ -2592,8 +2780,37 @@ def render_report(
         f"- Worker processes: {timing['workers']}; peak RSS per worker across the sample: "
         f"median **{timing['worker_peak_rss_median_mib']:.1f} MiB**, "
         f"min {timing['worker_peak_rss_min_mib']:.1f} MiB, "
-        f"max **{timing['worker_peak_rss_max_mib']:.1f} MiB**.",
+        f"max **{timing['worker_peak_rss_max_mib']:.1f} MiB**; "
+        f"per-worker PCH: **{'enabled' if timing.get('pch_enabled') else 'disabled'}**; "
+        f"findings fingerprint: `{timing.get('findings_fingerprint', '')}`.",
         "",
+    ]
+    baseline = timing.get("baseline_no_pch")
+    if baseline is not None:
+        lines += [
+            "Before/after per-worker PCH on the same fixed sample (all units analyzed by the same "
+            "checker and rule table):",
+            "",
+            "| Configuration | Arch | Units | Median wall | p95 wall | Max wall | Worker peak RSS median | Worker peak RSS max | Errors |",
+            "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ]
+        for label, result in (("without PCH", baseline), ("with PCH", timing)):
+            for arch in ARCHES:
+                d = result["per_arch"][arch]
+                lines.append(
+                    f"| {label} | {arch} | {d['units']} | {d['median_ms']:.1f} ms | "
+                    f"{d['p95_ms']:.1f} ms | {d['max_ms']:.1f} ms | "
+                    f"{result['worker_peak_rss_median_mib']:.1f} MiB | "
+                    f"{result['worker_peak_rss_max_mib']:.1f} MiB | {d['errors']} |"
+                )
+        same_fp = baseline.get("findings_fingerprint") == timing.get("findings_fingerprint")
+        lines += [
+            "",
+            f"Findings and unknown-state fingerprint identical with and without PCH: **{same_fp}** "
+            f"(`{timing.get('findings_fingerprint', '')}`).",
+            "",
+        ]
+    lines += [
         "| Arch | Units | Median wall | p95 wall | Max wall | Errors |",
         "| --- | ---: | ---: | ---: | ---: | ---: |",
     ]
@@ -2605,10 +2822,15 @@ def render_report(
         )
     lines += [
         "",
-        "Per-worker peak RSS values (MiB, sorted): "
+        "Per-worker peak RSS values with PCH (MiB, sorted): "
         + ", ".join(f"{v:.1f}" for v in timing["worker_peak_rss_mib"]),
-        "",
     ]
+    if baseline is not None:
+        lines += [
+            "Per-worker peak RSS values without PCH (MiB, sorted): "
+            + ", ".join(f"{v:.1f}" for v in baseline["worker_peak_rss_mib"]),
+        ]
+    lines += [""]
     return "\n".join(lines) + "\n"
 
 
@@ -2675,8 +2897,11 @@ def main(argv=None) -> int:
         )
     if "timing" in only:
         t0 = time.time()
-        print("[deep-validation] timing / peak RSS benchmark...", flush=True)
-        results["timing"] = run_timing_benchmark(args.seed)
+        print("[deep-validation] timing / peak RSS benchmark (without PCH)...", flush=True)
+        timing_baseline = run_timing_benchmark(args.seed, use_pch=False)
+        print("[deep-validation] timing / peak RSS benchmark (with PCH)...", flush=True)
+        results["timing"] = run_timing_benchmark(args.seed, use_pch=True)
+        results["timing"]["baseline_no_pch"] = timing_baseline
         print(
             f"[deep-validation] timing: {results['timing']['units']} units, "
             f"{results['timing']['workers']} workers, "

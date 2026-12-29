@@ -52,7 +52,8 @@ What it reports
    * - ``dst-balance``
      - an unmatched DST window: MATH ``tile_regs_acquire`` / ``tile_regs_commit``
        or PACK ``tile_regs_wait`` / ``tile_regs_release`` is open at kernel
-       return, closed without opening, or nested
+       return, closed without opening, nested, or unbalanced within a loop
+       iteration that acquires its own window
    * - ``cb-balance``
      - ``cb_pop_front`` exceeds the tiles credited by ``cb_wait_front`` on
        UNPACK, or ``cb_push_back`` exceeds ``cb_reserve_back`` on PACK; both CB
@@ -177,8 +178,9 @@ table with citations.
 The corpus runner aggregates findings over discovery or a captured database and
 renders a Markdown report with coverage, triage, and false-positive accounting.
 It uses a supervised multiprocessing pool: workers reuse one libclang parse
-environment, recycle periodically to bound memory, and a worker crash is recorded
-as a coverage hole instead of losing the run.  The current discovery set is 985
+environment and one precompiled preamble (``libclang -include-pch``) per
+``(arch, thread)`` pair, recycle periodically to bound memory, and a worker crash
+is recorded as a coverage hole instead of losing the run.  The current discovery set is 985
 kernel files across ``ttnn``, ``models``, ``tests`` (including
 ``test_kernels/``), ``tt-train`` and ``tt_metal`` (5,910 units across both
 architectures and all three threads).  The report keeps advisory warnings

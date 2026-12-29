@@ -5,15 +5,15 @@ holes**, **100%** of the discovered kernels analysed.  The full report is
 `compute_api_order_corpus.md`; the exact verdict map is
 `compute_api_order_corpus_triage.yaml`.
 
-Error findings: **128 reviewed, 128 true positives, 0 false positives (0.0%)**.
-The 3,171 `loop-invariant-init` warnings are advisory, are reported in a
+Error findings: **132 reviewed, 132 true positives, 0 false positives (0.0%)**.
+The 3,407 `loop-invariant-init` warnings are advisory, are reported in a
 separate table, and are excluded from the error total and false-positive rate.
 No per-site false-positive overrides remain in the triage file; every reported
 error finding is a reviewed true positive.
 
 ## True positives
 
-### Deprecated API — 10 findings across 2 source sites
+### Deprecated API — 12 findings across 2 source sites
 
 `[[deprecated]]` is read from the called declaration; no issue-specific name list
 is involved.  Both sites call the deprecated non-templated
@@ -22,7 +22,7 @@ is involved.  Both sites call the deprecated non-templated
 - `models/autoports/zai_org_glm_5_3_flash/tt/kernels/router_tail/compute.cpp:55`
   (6 findings: UNPACK/MATH/PACK × Wormhole/Blackhole);
 - `ttnn/cpp/ttnn/operations/experimental/deepseek/moe/moe_gate_mm/device/kernels/compute.cpp:244`
-  (4 findings: UNPACK/MATH × Wormhole/Blackhole).
+  (6 findings: UNPACK/MATH/PACK × Wormhole/Blackhole).
 
 Migrate to the `copy_dest_values<DataFormat>` overload.
 
@@ -63,7 +63,7 @@ is its first operand (SrcB).  Reconfigure in the matmul's SrcA/SrcB order (or us
   `tile_regs_wait()` is commented out on line 110, closing a PACK DST window
   with no preceding wait.  Restore the wait (and pair it with the commit).
 
-### Missing required uninit — 72 findings across 21 source sites
+### Missing required uninit — 74 findings across 21 source files
 
 The curated uninit contract (tilize, untilize, broadcast, fast tilize) is not met
 before the kernel ends or switches operation groups.  Groups by operation:
@@ -80,8 +80,10 @@ before the kernel ends or switches operation groups.  Groups by operation:
   `models/demos/glm53_flash/custom_ops/topk_rows/.../compute_topk_rows.cpp` and
   `compute_topk_rows_seg.cpp`,
   `tests/.../compute_kernel_sentinel.cpp`;
-- **Pack-untilize** (8 findings): `ttnn/.../experimental/moe_block/flat_routed_expert/.../down_compute.cpp`,
-  `ttnn/.../experimental/topk_large_indices/.../compute.cpp`,
+- **Pack-untilize** (10 findings): `ttnn/.../experimental/moe_block/flat_routed_expert/.../down_compute.cpp`,
+  `ttnn/.../experimental/topk_large_indices/.../compute.cpp:607,856` (the initial
+  `arm_untilize_pack` site at line 607 and the re-arm site at line 856, both
+  architectures),
   `ttnn/.../pool/generic/.../compute_pool_2d.cpp`,
   `ttnn/.../pool/upsample/.../bilinear.cpp`.
 

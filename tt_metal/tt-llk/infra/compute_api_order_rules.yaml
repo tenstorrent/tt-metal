@@ -423,6 +423,70 @@ sfpu_extra_groups:
     init: [negative_tile_init]
     execute: [negative_tile, negative_tile_int32]
     citation: ttnn/cpp/ttnn/operations/eltwise/unary/common/unary_op_utils.cpp:951
+  - id: sfpu.rand_tile
+    init: [rand_tile_init]
+    execute: [rand_tile]
+    citation: tt_metal/hw/inc/api/compute/eltwise_unary/rand.h:32 (rand_tile requires rand_tile_init or cleared SFPU control state)
+  - id: sfpu.rand_keyed_tile
+    init: [rand_keyed_tile_init]
+    execute: [rand_keyed_tile]
+    citation: tt_metal/hw/inc/api/compute/eltwise_unary/rand.h:97 (rand_keyed_tile requires rand_keyed_tile_init once)
+  - id: sfpu.dropout_tile
+    init: [dropout_kernel_init]
+    execute: [dropout_tile]
+    citation: tt_metal/hw/inc/api/compute/eltwise_unary/dropout.h:63 (dropout_tile requires dropout_kernel_init)
+  - id: sfpu.dropout_keyed_tile
+    init: [dropout_keyed_tile_init]
+    execute: [dropout_keyed_tile]
+    citation: tt_metal/hw/inc/api/compute/eltwise_unary/dropout.h:63 (dropout_keyed_tile requires dropout_keyed_tile_init once)
+  - id: sfpu.sfpu_bcast
+    init:
+      - sfpu_bcast_init
+      - sfpu_bcast_col_init
+      - sfpu_bcast_row_init
+      - sfpu_add_bcast_col_init
+      - sfpu_sub_bcast_col_init
+      - sfpu_mul_bcast_col_init
+      - sfpu_add_bcast_row_init
+      - sfpu_sub_bcast_row_init
+      - sfpu_mul_bcast_row_init
+    execute:
+      - sfpu_bcast
+      - sfpu_add_bcast_col
+      - sfpu_sub_bcast_col
+      - sfpu_mul_bcast_col
+      - sfpu_add_bcast_row
+      - sfpu_sub_bcast_row
+      - sfpu_mul_bcast_row
+      - sfpu_add_bcast_col_band
+      - sfpu_sub_bcast_col_band
+      - sfpu_mul_bcast_col_band
+      - sfpu_bcast_col_band
+    citation: tt_metal/hw/inc/api/compute/sfpu_binary_bcast.h:653 (sfpu_bcast/sfpu_bcast_* require matching broadcast init)
+  - id: sfpu.add_binary_tile
+    init: [add_binary_tile_init, binop_with_scalar_tile_init]
+    execute: [add_binary_tile]
+    citation: tt_metal/hw/inc/api/compute/eltwise_binary_sfpu.h:248 (add_binary_tile_init required before add_binary_tile; binop_with_scalar_tile_init programs the same generic SFPU config for ADD on WH/BH)
+  - id: sfpu.sub_binary_tile
+    init: [sub_binary_tile_init, binop_with_scalar_tile_init]
+    execute: [sub_binary_tile]
+    citation: tt_metal/hw/inc/api/compute/eltwise_binary_sfpu.h:252 (sub_binary_tile_init required before sub_binary_tile; binop_with_scalar_tile_init programs the same generic SFPU config for SUB on WH/BH)
+  - id: sfpu.mul_binary_tile
+    init: [mul_binary_tile_init]
+    execute: [mul_binary_tile]
+    citation: tt_metal/hw/inc/api/compute/eltwise_binary_sfpu.h:244 (mul_binary_tile_init required before mul_binary_tile)
+  - id: sfpu.div_binary_tile
+    init: [div_binary_tile_init]
+    execute: [div_binary_tile]
+    citation: tt_metal/hw/inc/api/compute/eltwise_binary_sfpu.h:240 (div_binary_tile_init required before div_binary_tile)
+  - id: sfpu.rsub_binary_tile
+    init: [rsub_binary_tile_init]
+    execute: [rsub_binary_tile]
+    citation: tt_metal/hw/inc/api/compute/eltwise_binary_sfpu.h:256 (rsub_binary_tile_init required before rsub_binary_tile)
+  - id: sfpu.power_binary_tile
+    init: [power_binary_tile_init]
+    execute: [power_binary_tile]
+    citation: tt_metal/hw/inc/api/compute/eltwise_binary_sfpu.h:260 (power_binary_tile_init required before power_binary_tile)
 
 # Sequence postconditions.  After the trigger init body has been followed, the
 # required operation must be seated with matching arguments.  require_args maps
