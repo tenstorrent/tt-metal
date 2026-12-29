@@ -844,7 +844,7 @@ def test_build_trainer_wires_schedule_clipping_eval_and_loss(hf_dir, registries,
     ex = Examples(examples(4, seed=0), examples(2, seed=1), 2)
     mesh = plan_mesh(parsed.device)
 
-    build_trainer(parsed, built, ex, mesh, None, 6, [Record()])
+    build_trainer(parsed, built, ex, mesh, None, 6, [Record()], None)
     assert len(seen_loss_opts) == 1 and isinstance(seen_loss_opts[0], _ScaleOpts) and seen_loss_opts[0].scale == 2.5
     call = captured[-1]
     assert call["sft_cfg"].eval_interval == 2 and call["sft_cfg"].max_grad_norm == pytest.approx(0.75)
@@ -854,7 +854,7 @@ def test_build_trainer_wires_schedule_clipping_eval_and_loss(hf_dir, registries,
     assert call["lr_lambda"](5) < 1.0
 
     # Built-in cross_entropy selects SFTTrainer's own default loss (compute_loss_func=None).
-    build_trainer(dc_replace(parsed, loss=LossSettings(type="cross_entropy")), built, ex, mesh, None, 6, [])
+    build_trainer(dc_replace(parsed, loss=LossSettings(type="cross_entropy")), built, ex, mesh, None, 6, [], None)
     assert captured[-1]["compute_loss_func"] is None
 
     # A custom loss factory returning None raises TypeError.
@@ -864,7 +864,7 @@ def test_build_trainer_wires_schedule_clipping_eval_and_loss(hf_dir, registries,
     _returns_none.Options = EmptyOptions  # type: ignore[attr-defined]
     register_loss("returns_none", _returns_none)
     with expect_error(TypeError, "must return a callable"):
-        build_trainer(dc_replace(parsed, loss=LossSettings(type="returns_none")), built, ex, mesh, None, 6, [])
+        build_trainer(dc_replace(parsed, loss=LossSettings(type="returns_none")), built, ex, mesh, None, 6, [], None)
 
 
 def test_register_strategy_guards(registries, expect_error):
@@ -883,7 +883,12 @@ def test_register_strategy_guards(registries, expect_error):
     with expect_error(TypeError, "callable prepare"):
         register_strategy(
             SimpleNamespace(
-                name="s", config_key="k", read_config=lambda c: c, prepare=None, build_trainer=lambda *a: None
+                name="s",
+                config_key="k",
+                read_config=lambda c: c,
+                resume_identity=lambda c: {},
+                prepare=None,
+                build_trainer=lambda *a: None,
             )
         )
     with expect_error(ValueError, "already registered by strategy 'sft'"):
@@ -892,6 +897,7 @@ def test_register_strategy_guards(registries, expect_error):
                 name="s2",
                 config_key="sft_config",
                 read_config=lambda c: c,
+                resume_identity=lambda c: {},
                 prepare=lambda c, dataset=None: None,
                 build_trainer=lambda *a: None,
             )
@@ -999,6 +1005,9 @@ def test_training_job_lifecycle_error_hooks_grad_mode_and_asyncio_cleanup(regist
 
         def read_config(self, cfg):
             return SimpleNamespace(strategy="fake")
+
+        def resume_identity(self, cfg):
+            return {}
 
         def prepare(self, cfg, *, dataset=None):
             from ttml.jobs import PreparedRun

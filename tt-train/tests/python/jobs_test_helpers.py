@@ -35,7 +35,7 @@ def provider(vocab: int = 128) -> InMemoryProvider:
     return InMemoryProvider(examples(8, seed=0, vocab=vocab), examples(3, seed=1, vocab=vocab))
 
 
-def job_config(model_source="org/dummy", lora=True, **keys) -> dict:
+def job_config(model_source="org/dummy", out=None, lora=True, fmt=None, **keys) -> dict:
     """A small SFT run in train.py's YAML layout."""
     sft: dict[str, Any] = {"data": {"provider": "in_memory"}}
     if lora:
@@ -50,6 +50,9 @@ def job_config(model_source="org/dummy", lora=True, **keys) -> dict:
         "optimizer": {"type": "AdamW", "lr": 1e-3},
         "sft_config": sft,
     }
+    if out is not None:
+        training.update(checkpoint_dir=str(out), model_save_interval=2)
+        sft["checkpoint"] = {"format": fmt or ("peft" if lora else "hf")}
     for key, value in keys.items():
         (sft if key in SFT_KEYS else training)[key] = value
     return {"training_config": training, "transformer_config": {"max_sequence_length": SEQ}}

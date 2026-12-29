@@ -165,7 +165,13 @@ class TrainingJob:
         ctx.set_gradient_mode(ttml.autograd.GradMode.ENABLED)
         set_seed(prepared.seed)
         self.built = prepared.model_provider.build() if prepared.model_provider is not None else None
-        self.trainer = prepared.strategy.build_trainer(prepared, self.built, self.callbacks)
+        if prepared.checkpoints is not None:
+            prepared.checkpoints.built = self.built
+        trainer = prepared.strategy.build_trainer(prepared, self.built, self.callbacks)
+        if prepared.resume_path is not None:
+            step = trainer.load_checkpoint(prepared.resume_path)
+            logger.info("resumed from %s at step %d", prepared.resume_path, step)
+        self.trainer = trainer
 
     # ── train ──
 

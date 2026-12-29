@@ -67,7 +67,9 @@ _TOP_LEVEL_KEYS = frozenset({"training_config", "transformer_config", "device_co
 DEFAULT_SEED = 42
 DEFAULT_BATCH_SIZE = 64
 DEFAULT_EVAL_EVERY = 200
+DEFAULT_SAVE_INTERVAL = 0
 DEFAULT_GRAD_ACCUM = 1
+DEFAULT_CHECKPOINT_DIR = "checkpoints"
 
 
 # ── Pydantic config schemas ──
@@ -130,6 +132,8 @@ class TrainingConfigBlock(DefaultedBlock):
     num_epochs: Optional[StrictInt] = Field(default=None, ge=0)
     gradient_accumulation_steps: StrictInt = Field(default=DEFAULT_GRAD_ACCUM, ge=1)
     eval_every: StrictInt = Field(default=DEFAULT_EVAL_EVERY, ge=0)
+    model_save_interval: StrictInt = Field(default=DEFAULT_SAVE_INTERVAL, ge=0)
+    checkpoint_dir: NonEmptyStr = DEFAULT_CHECKPOINT_DIR
     optimizer: OptimizerBlock
     precision: Optional[dict[str, Any]] = None
     use_clip_grad_norm: StrictBool = False
