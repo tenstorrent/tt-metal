@@ -40,7 +40,8 @@ class _TestCase:
 
 
 _PERFORMANCE_MARGIN = 0.05
-_PRODUCTION_OUTPUT_BF16_MASK = 0x26
+_OUTPUT_BITS = {name: 1 << i for i, name in enumerate(OUTPUT_NAMES)}
+_PRODUCTION_OUTPUT_BF16_MASK = _OUTPUT_BITS["kd"] | _OUTPUT_BITS["q_decay"] | _OUTPUT_BITS["final_decay"]
 _PRODUCTION_EXPECTED_DURATION_NS = 165_095
 _T_INV_MAX_ABS = 0.01
 _UNIT_TEST_CASE = _TestCase("unit-h2-n4-k32-v64", 2, 4, 32, 64)
@@ -438,7 +439,7 @@ def test_prepare_chunk_recurrence_t_inv_is_stable_for_correlated_keys(device: tt
         ttnn.deallocate(output)
 
 
-@pytest.mark.parametrize("output_bf16_mask", [0, 0x26])
+@pytest.mark.parametrize("output_bf16_mask", [0, _PRODUCTION_OUTPUT_BF16_MASK])
 def test_prepare_chunk_recurrence_unbounded_legacy_call_matches_explicit_bounds(device, output_bf16_mask):
     case = _UNIT_TEST_CASE
     inputs = _device_inputs(_case_host_inputs(case, seed=1912), device)
@@ -990,7 +991,7 @@ def test_prepare_chunk_recurrence_rejects_invalid_options(device: ttnn.Device, e
     inputs = _device_inputs(host_inputs, device)
     with expect_error(RuntimeError, "num_heads must be positive"):
         _run(inputs, 0)
-    for mask in (0x08, 0x40):
+    for mask in (_OUTPUT_BITS["intra"], _OUTPUT_BITS["t_inv"]):
         with expect_error(RuntimeError, "unsupported KDA prep BF16 mask"):
             _run(inputs, 2, output_bf16_mask=mask)
 
@@ -1004,7 +1005,11 @@ def test_prepare_chunk_recurrence_rejects_invalid_options(device: ttnn.Device, e
         _run(inputs, 2, memory_config=sharded)
 
 
-@pytest.mark.parametrize("output_bf16_mask", [0x00, 0x20, 0x26], ids=["all-fp32", "decay-bf16", "production"])
+@pytest.mark.parametrize(
+    "output_bf16_mask",
+    [0, _OUTPUT_BITS["final_decay"], _PRODUCTION_OUTPUT_BF16_MASK],
+    ids=["all-fp32", "decay-bf16", "production"],
+)
 def test_prepare_chunk_recurrence_scratch_wrap(device: ttnn.Device, output_bf16_mask: int) -> None:
     """Keep row transactions contiguous after inverse scratch advances its DFB cursors."""
     grid = device.compute_with_storage_grid_size()
@@ -1014,7 +1019,7 @@ def test_prepare_chunk_recurrence_scratch_wrap(device: ttnn.Device, output_bf16_
     inputs = tuple(x.repeat(1, chunks, 1) for x in chunk)
     key_dim = chunk[3].shape[-1]
     expected = torch.expm1(chunk[3].sum(dim=1)).reshape(1, 1, key_dim, 1).repeat(1, chunks, 1, 1)
-    if output_bf16_mask & (1 << 5):
+    if output_bf16_mask & _OUTPUT_BITS["final_decay"]:
         expected = expected.to(torch.bfloat16).float()
     outputs = _run(
         _device_inputs(inputs, device),
@@ -1031,7 +1036,7 @@ def test_prepare_chunk_recurrence_scratch_wrap(device: ttnn.Device, output_bf16_
     torch.testing.assert_close(actual, expected, rtol=0, atol=0.004)
 
 
-@pytest.mark.parametrize("output_bf16_mask", [0x00, 0x20], ids=["fp32", "decay-bf16"])
+@pytest.mark.parametrize("output_bf16_mask", [0, _OUTPUT_BITS["final_decay"]], ids=["fp32", "decay-bf16"])
 def test_prepare_chunk_recurrence_final_decay_keeps_small_decay(device: ttnn.Device, output_bf16_mask: int) -> None:
     """A tiny G_last gives final_decay = expm1(G_last) to relative precision, not exp(G_last) - 1 or zero."""
     num_heads, num_chunks, key_dim, value_dim = 2, 2, 64, 32
@@ -1049,7 +1054,7 @@ def test_prepare_chunk_recurrence_final_decay_keeps_small_decay(device: ttnn.Dev
         compute_kernel_config=_production_compute_config(device),
     )
     final_decay = ttnn.to_torch(outputs[5]).float()[..., 0]
-    bf16 = bool(output_bf16_mask & (1 << 5))
+    bf16 = bool(output_bf16_mask & _OUTPUT_BITS["final_decay"])
 
     # expm1(-2^-26) is -2^-26 in FP32 and BF16, while exp(-2^-26) rounds to 1 in FP32, so exp - 1 would give 0.
     tiny = final_decay[:, :, 1::4]
@@ -1067,7 +1072,7 @@ def test_prepare_chunk_recurrence_final_decay_keeps_small_decay(device: ttnn.Dev
 
 
 @pytest.mark.parametrize("work_items_per_core,short", [(4, 1), (8, 13), (32, 61)])
-@pytest.mark.parametrize("output_bf16_mask", [0x00, 0x26], ids=["all-fp32", "production"])
+@pytest.mark.parametrize("output_bf16_mask", [0, _PRODUCTION_OUTPUT_BF16_MASK], ids=["all-fp32", "production"])
 def test_prepare_chunk_recurrence_uneven_split_inverse(
     device: ttnn.Device, work_items_per_core: int, short: int, output_bf16_mask: int
 ) -> None:
