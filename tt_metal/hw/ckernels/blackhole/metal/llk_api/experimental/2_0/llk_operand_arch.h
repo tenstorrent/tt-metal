@@ -1,0 +1,62 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+// Blackhole half of the 2.0 operand: the operand type, its tile addressing and the init base check. Included by
+// api/compute/experimental/2_0/llk_operand.h, on every TRISC; Quasar has its own file under the same name.
+
+#include <cstdint>
+
+#include "api/compute/common_globals.h"    // DataFormat enum, ALWI
+#include "experimental/2_0/llk_formats.h"  // tile_stride_words; LLKMemDescriptor (internal/llk_descriptor.h)
+
+namespace ckernel {
+namespace experimental {
+
+// clang-format off
+/**
+ * The public id-free operand every 2.0 compute op consumes. Bundles the compile-time "what" (Format + Shape as
+ * NTTPs) with the single runtime "where" (l1_address). ::descriptor packs Format+Shape into the LLKMemDescriptor
+ * the LLK layer takes as an NTTP. Construct at the call site from an address (e.g. cb_read_address(cb, tile)).
+ *
+ * | Param Type | Name   | Description                               | Type        | Valid Range | Required |
+ * |------------|--------|-------------------------------------------|-------------|-------------|----------|
+ * | Template   | Format | Buffer L1 data format                     | DataFormat  | N/A         | True     |
+ * | Template   | Shape  | Tile geometry                             | TensorShape | N/A         | True     |
+ * | Function   | addr   | Absolute L1 tile base address (16B words) | uint32_t    | N/A         | True     |
+ */
+// clang-format on
+template <DataFormat Format, TensorShape Shape>
+struct LLKOperand {
+    std::uint32_t l1_address;  // runtime "where"; Format/Shape are the compile-time "what"
+    constexpr explicit LLKOperand(std::uint32_t addr) : l1_address(addr) {}
+
+    // The descriptor the LLK APIs accept (buffer L1 format + geometry).
+    static constexpr LLKMemDescriptor descriptor = LLKMemDescriptor{Format, Shape};
+};
+
+namespace detail {
+// The per-tile "where" an LLK exec call takes for tile `tile_index` of operand `op`: the absolute L1 base of the tile
+// (16B words). The stride folds to a compile-time constant via tile_stride_words (one tile's L1 size).
+template <DataFormat Format, TensorShape Shape>
+ALWI std::uint32_t tile_address(LLKOperand<Format, Shape> op, std::uint32_t tile_index) {
+    constexpr std::uint32_t stride = tile_stride_words(Format, Shape);
+    return op.l1_address + tile_index * stride;
+}
+
+// True iff consecutive tiles of `op` are adjacent in L1. Blackhole always addresses tiles at base + i * stride, so
+// they always are.
+template <DataFormat Format, TensorShape Shape>
+ALWI bool contiguous([[maybe_unused]] LLKOperand<Format, Shape> op) {
+    return true;
+}
+}  // namespace detail
+
+}  // namespace experimental
+}  // namespace ckernel
+
+// Debug check at the start of an op that operand `op` is based where the last init programmed its engine. Quasar
+// needs it (it addresses tiles relative to that base); no code on Blackhole.
+#define LLK_CHECK_INIT_BASE(TRISC, engine, op)
