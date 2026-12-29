@@ -12,6 +12,48 @@
  * LLK UNPACK AB MATMUL
  *************************************************************************/
 
+// Unified cores, shared by the CB-id API below and the LLKOperand API (experimental/2_0/). Matmul unpack is
+// FORMAT-FREE at the op level (src/dst formats are programmed at compute_kernel_hw_startup<SrcOrder::Reverse>),
+// so the cores take only the in0/in1 tile shapes + runtime addresses + per-tile sizes. The LLK maps
+// in0 -> SrcB and in1 -> SrcA.
+inline void llk_unpack_AB_matmul_init_impl(
+    const std::uint32_t transpose,
+    const std::uint32_t ct_dim,
+    const std::uint32_t rt_dim,
+    const std::uint32_t kt_dim,
+    const ckernel::TensorShape in0_tensor_shape,
+    const ckernel::TensorShape in1_tensor_shape) {
+    _llk_unpack_AB_matmul_init_(transpose, ct_dim, rt_dim, kt_dim, in0_tensor_shape, in1_tensor_shape);
+}
+
+inline void llk_unpack_AB_matmul_impl(
+    const std::uint32_t base_address_a,
+    const std::uint32_t base_address_b,
+    const std::uint32_t tile_index_a,
+    const std::uint32_t tile_index_b,
+    const std::uint32_t tile_size_a,
+    const std::uint32_t tile_size_b,
+    const ckernel::TensorShape in0_tensor_shape,
+    const ckernel::TensorShape in1_tensor_shape,
+    const std::uint32_t ct_dim,
+    const std::uint32_t rt_dim,
+    const std::uint32_t kt_dim) {
+    WAYPOINT("UPMW");
+    _llk_unpack_AB_matmul_(
+        base_address_a,
+        base_address_b,
+        tile_index_a,
+        tile_index_b,
+        tile_size_a,
+        tile_size_b,
+        in0_tensor_shape,
+        in1_tensor_shape,
+        ct_dim,
+        rt_dim,
+        kt_dim);
+    WAYPOINT("UPMD");
+}
+
 // Matmul in1 maps to hardware SrcA. CB page sizes already use unpacker address units.
 inline void llk_unpack_AB_matmul_set_in1_column_stride(
     const std::uint32_t in1_cb_id, const std::uint32_t stride_tiles) {
@@ -66,7 +108,7 @@ __attribute__((always_inline)) inline void llk_unpack_AB_matmul_init(
         StateVal<Operand<Exu::Unpack>::NumFacesA>(unpA_num_faces),
         StateVal<Operand<Exu::Unpack>::NumFacesB>(unpB_num_faces)));
 
-    _llk_unpack_AB_matmul_init_(
+    llk_unpack_AB_matmul_init_impl(
         transpose,
         ct_dim,
         rt_dim,
@@ -123,8 +165,7 @@ inline void llk_unpack_AB_matmul(
         StateDiscard<std::uint32_t>(tile_index_a),
         StateDiscard<std::uint32_t>(tile_index_b)));
 
-    WAYPOINT("UPMW");
-    _llk_unpack_AB_matmul_(
+    llk_unpack_AB_matmul_impl(
         base_address_a,
         base_address_b,
         tile_index_a,
@@ -136,5 +177,4 @@ inline void llk_unpack_AB_matmul(
         ct_dim,
         rt_dim,
         kt_dim);
-    WAYPOINT("UPMD");
 }

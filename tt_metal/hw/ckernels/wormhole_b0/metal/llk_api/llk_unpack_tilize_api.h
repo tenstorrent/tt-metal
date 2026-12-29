@@ -13,6 +13,55 @@
  * LLK UNPACK TILIZE
  *************************************************************************/
 
+// Unified cores, shared by the CB-id API below and the LLKOperand API (experimental/2_0/). They take
+// already-resolved format/shape (+ the runtime base address and block_ct_dim for the op); the per-source
+// prologue (resolving these from a CB id, or from an LLKMemDescriptor) lives in the callers.
+inline void llk_unpack_tilize_init_impl(
+    const std::uint32_t src_format,
+    const std::uint32_t dst_format,
+    const std::uint32_t ct_dim,
+    const ckernel::TensorShape tensor_shape) {
+    SAN_HOOK(init<OperationUnpackTilize>(
+        StateVal<OperationUnpackTilize::BlockCtDim>(ct_dim),
+        StateVal<OperationUnpackTilize::NarrowTile>(tensor_shape.num_faces_c_dim == 1),
+        StateVal<Operand<Exu::Unpack>::InputFormatA>(src_format),
+        StateVal<Operand<Exu::Unpack>::OutputFormatA>(dst_format),
+        StateVal<Operand<Exu::Unpack>::FaceHeightA>(tensor_shape.face_r_dim),
+        StateVal<Operand<Exu::Unpack>::NumFacesA>(tensor_shape.total_num_faces())));
+
+    _llk_unpack_tilize_init_(src_format, dst_format, ct_dim, tensor_shape);
+}
+
+inline void llk_unpack_tilize_impl(
+    const std::uint32_t base_address,
+    const std::uint32_t tile_index,
+    const std::uint32_t src_format,
+    const std::uint32_t dst_format,
+    const std::uint32_t block_ct_dim,
+    const ckernel::TensorShape tensor_shape) {
+    WAYPOINT("UPTW");
+    SAN_HOOK(execute<OperationUnpackTilize>(
+        StateVal<OperationUnpackTilize::BlockCtDim>(block_ct_dim),
+        StateVal<OperationUnpackTilize::NarrowTile>(tensor_shape.num_faces_c_dim == 1),
+        StateVal<Operand<Exu::Unpack>::InputFormatA>(src_format),
+        StateVal<Operand<Exu::Unpack>::OutputFormatA>(dst_format),
+        StateVal<Operand<Exu::Unpack>::FaceHeightA>(tensor_shape.face_r_dim),
+        StateVal<Operand<Exu::Unpack>::NumFacesA>(tensor_shape.total_num_faces()),
+        StateDiscard<std::uint32_t>(tile_index)));
+
+    _llk_unpack_tilize_(base_address, tile_index, src_format, dst_format, block_ct_dim, tensor_shape);
+    WAYPOINT("UPTD");
+}
+
+inline void llk_unpack_tilize_uninit_impl(const std::uint32_t dst_format, const ckernel::TensorShape tensor_shape) {
+    SAN_HOOK(uninit<OperationUnpackTilize>(
+        StateVal<Operand<Exu::Unpack>::OutputFormatA>(dst_format),
+        StateVal<Operand<Exu::Unpack>::FaceHeightA>(tensor_shape.face_r_dim),
+        StateVal<Operand<Exu::Unpack>::NumFacesA>(tensor_shape.total_num_faces())));
+
+    _llk_unpack_tilize_uninit_(dst_format, tensor_shape);
+}
+
 /**
  * Initialize the unpacker for a single-operand tilize operation.
  *
@@ -23,17 +72,8 @@
  */
 inline void llk_unpack_tilize_init(const std::uint32_t operand, const std::uint32_t ct_dim) {
     const std::uint32_t operand_id = get_operand_id(operand);
-    const ckernel::TensorShape tensor_shape = get_operand_tensor_shape(operand_id);
-
-    SAN_HOOK(init<OperationUnpackTilize>(
-        StateVal<OperationUnpackTilize::BlockCtDim>(ct_dim),
-        StateVal<OperationUnpackTilize::NarrowTile>(tensor_shape.num_faces_c_dim == 1),
-        StateVal<Operand<Exu::Unpack>::InputFormatA>(unpack_src_format[operand_id]),
-        StateVal<Operand<Exu::Unpack>::OutputFormatA>(unpack_dst_format[operand_id]),
-        StateVal<Operand<Exu::Unpack>::FaceHeightA>(tensor_shape.face_r_dim),
-        StateVal<Operand<Exu::Unpack>::NumFacesA>(tensor_shape.total_num_faces())));
-
-    _llk_unpack_tilize_init_(unpack_src_format[operand_id], unpack_dst_format[operand_id], ct_dim, tensor_shape);
+    llk_unpack_tilize_init_impl(
+        unpack_src_format[operand_id], unpack_dst_format[operand_id], ct_dim, get_operand_tensor_shape(operand_id));
 }
 
 /**
@@ -47,13 +87,7 @@ inline void llk_unpack_tilize_init(const std::uint32_t operand, const std::uint3
  */
 inline void llk_unpack_tilize_uninit(const std::uint32_t operand) {
     std::uint32_t operand_id = get_operand_id(operand);
-    const ckernel::TensorShape tensor_shape = get_operand_tensor_shape(operand_id);
-    SAN_HOOK(uninit<OperationUnpackTilize>(
-        StateVal<Operand<Exu::Unpack>::OutputFormatA>(unpack_dst_format[operand_id]),
-        StateVal<Operand<Exu::Unpack>::FaceHeightA>(tensor_shape.face_r_dim),
-        StateVal<Operand<Exu::Unpack>::NumFacesA>(tensor_shape.total_num_faces())));
-
-    _llk_unpack_tilize_uninit_((std::uint32_t)unpack_dst_format[operand_id], tensor_shape);
+    llk_unpack_tilize_uninit_impl((std::uint32_t)unpack_dst_format[operand_id], get_operand_tensor_shape(operand_id));
 }
 
 /**
@@ -68,29 +102,16 @@ inline void llk_unpack_tilize_uninit(const std::uint32_t operand) {
  */
 inline void llk_unpack_tilize(std::uint32_t operand, std::uint32_t tile_index, std::uint32_t block_ct_dim) {
     std::uint32_t operand_id = get_operand_id(operand);
-    const ckernel::TensorShape tensor_shape = get_operand_tensor_shape(operand_id);
-
     std::uint32_t base_address =
         get_local_cb_interface(operand_id).fifo_rd_ptr - 1;  // Remove header size added by descriptor
 
-    WAYPOINT("UPTW");
-    SAN_HOOK(execute<OperationUnpackTilize>(
-        StateVal<OperationUnpackTilize::BlockCtDim>(block_ct_dim),
-        StateVal<OperationUnpackTilize::NarrowTile>(tensor_shape.num_faces_c_dim == 1),
-        StateVal<Operand<Exu::Unpack>::InputFormatA>(unpack_src_format[operand_id]),
-        StateVal<Operand<Exu::Unpack>::OutputFormatA>(unpack_dst_format[operand_id]),
-        StateVal<Operand<Exu::Unpack>::FaceHeightA>(tensor_shape.face_r_dim),
-        StateVal<Operand<Exu::Unpack>::NumFacesA>(tensor_shape.total_num_faces()),
-        StateDiscard<std::uint32_t>(tile_index)));
-
-    _llk_unpack_tilize_(
+    llk_unpack_tilize_impl(
         base_address,
         tile_index,
         unpack_src_format[operand_id],
         unpack_dst_format[operand_id],
         block_ct_dim,
-        tensor_shape);
-    WAYPOINT("UPTD");
+        get_operand_tensor_shape(operand_id));
 }
 
 /**
