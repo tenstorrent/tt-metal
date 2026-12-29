@@ -152,6 +152,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         _llk_unpack_unary_operand_<UNPACKER_ENGINE_SEL>(l1_tile_idx + i, ckernel::DEFAULT_TENSOR_SHAPE);
                     }
                 }
+                if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE && unpack_to_dest && dest_sync == ckernel::DstSync::SyncHalf)
+                {
+                    // Stands in for the loan's bank switch: production unpack-to-dest takes each section's DEST bank from math.
+                    // The SrcA route never touches Dest in unpack, so it has no bank to advance.
+                    _llk_unpack_dest_section_advance_<is_fp32_dest_acc_en>();
+                }
             }
         }
         PROFILER_SYNC();
