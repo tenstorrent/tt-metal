@@ -15,12 +15,12 @@ struct Layout {
     uint32_t key_tiles;
     uint32_t value_tiles;
 
+    constexpr uint32_t gate_tiles() const { return updates > 1 ? 1 : key_tiles; }
     constexpr uint32_t q_start() const { return 1 + updates; }  // gate, then beta
     constexpr uint32_t v_start() const { return q_start() + key_tiles; }
     constexpr uint32_t reader_tiles() const { return v_start() + updates * value_tiles; }
     constexpr uint32_t writer_tiles() const { return updates * key_tiles; }
 };
-constexpr uint32_t tile_bytes = 2048;
 
 enum class Field { gate, beta, q, v, k };
 

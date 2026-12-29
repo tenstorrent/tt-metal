@@ -898,8 +898,7 @@ def test_prepare_chunk_recurrence_multi_update_terms(device, rows, heads, group,
         )
         expected = prepare(*inputs, heads, updates_per_token=updates, heads_per_group=1, **opts)
         actual = prepare(*packed, heads, updates_per_token=updates, heads_per_group=group, **opts)
-        if live == rows:
-            _check_multi_update_scan(device, actual, queries, k, v, gates, beta, opts)
+        _check_multi_update_scan(device, actual, queries[:live], k[:live], v[:live], gates[:live], beta[:live], opts)
         chunks = -(-(updates * live) // CHUNK_SIZE)
         for a, b in zip(actual, expected, strict=True):
             assert a.dtype == b.dtype and a.shape == b.shape
@@ -907,7 +906,7 @@ def test_prepare_chunk_recurrence_multi_update_terms(device, rows, heads, group,
 
 
 def _check_multi_update_scan(device, terms, q, k, v, gates, beta, opts):
-    """Run the compact terms through the KDA scan and compare with three serial updates per token."""
+    """Check output and final carry against serial updates of just the live prefix, including partial chunks."""
     from models.demos.deepseek_v3_d_p.reference.kda.ops import kda_recurrent_reference
 
     rows, updates, heads, dim = q.shape
@@ -921,6 +920,7 @@ def _check_multi_update_scan(device, terms, q, k, v, gates, beta, opts):
         groups_per_head=1,
         tail_entry_states=state,
         actual_start=opts["actual_start"],
+        actual_end=opts["actual_end"],
         compute_kernel_config=opts["compute_kernel_config"],
         sequence_parallel_axis=0,
     )
@@ -932,7 +932,7 @@ def _check_multi_update_scan(device, terms, q, k, v, gates, beta, opts):
         beta[:, :, :heads].float().sigmoid().reshape(1, rows * updates, heads),
         initial[..., :value_dim],
     )
-    actual = ttnn.to_torch(output).reshape(heads, rows * updates, dim).transpose(0, 1)
+    actual = ttnn.to_torch(output).reshape(heads, -1, dim)[:, : rows * updates].transpose(0, 1)
     assert not actual.reshape(rows, updates, heads, dim)[:, :-1].count_nonzero()
     for got, want in (
         (actual.transpose(0, 1), expected[0].transpose(0, 1)),
