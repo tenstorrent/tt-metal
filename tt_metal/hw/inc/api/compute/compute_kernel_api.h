@@ -1319,9 +1319,10 @@ ALWI void unary_min_tile_init() { MATH(SFPU_UNARY_INIT_FN(unary_min, sfpu::unary
  * Reads the sticky special-value flags without clearing them. Returns the raw snapshot on MATH
  * and zero on other threads. Pass the same snapshot to each field extractor.
  *
- * @note This is not a barrier. Before sampling, wait for the operations of interest to complete.
- * On Quasar, synchronize MATH with PACK and the isolated SFPU thread (when used) to include their
- * results. Draining MATH alone cannot account for work another thread has yet to issue.
+ * NOTE: MATH reads the flags but is not necessarily the thread that issued the work.
+ * Wait for each relevant producer to finish before sampling. On Quasar this includes PACK for
+ * packer flags and the isolated SFPU thread when used. On Wormhole and Blackhole, PACK can
+ * issue SFPU work too (e.g. sigmoid_tile_pack). An idle unit may still have work yet to be issued.
  */
 ALWI uint32_t get_compute_special_value_flags() {
     uint32_t ret_val = 0;
@@ -1354,7 +1355,8 @@ ALWI uint32_t get_compute_special_value_flags_sfpu(uint32_t special_value_flags_
  * Quasar only. Extracts the right-aligned packer field (bits [15:8]) from the raw snapshot
  * returned by get_compute_special_value_flags(). Returns zero outside MATH.
  *
- * @note Synchronize MATH with PACK completion before capturing or clearing the flags.
+ * NOTE: Synchronize MATH with PACK completion before capturing or clearing the flags.
+ * A free Dest section in half-sync mode does not mean PACK has finished the preceding section.
  * This helper only decodes the supplied value; it neither waits for PACK nor rereads the flags.
  */
 ALWI uint32_t get_compute_special_value_flags_packer(uint32_t special_value_flags_reg) {
@@ -1365,12 +1367,13 @@ ALWI uint32_t get_compute_special_value_flags_packer(uint32_t special_value_flag
 #endif
 
 /**
- * Clears all sticky special-value flags on MATH, including the packer field on Quasar.
- * Does nothing on other threads.
+ * Only MATH performs the clear. It affects all shared sticky flags, including the packer
+ * field on Quasar. Calls on other threads do nothing.
  *
- * @note This is not a barrier. Complete prior work before clearing and order subsequent work
- * after the clear. On Quasar this includes coordinating with PACK and the isolated SFPU thread
- * (when used), not just waiting for MATH to become idle.
+ * NOTE: This is not a barrier. Wait for all producers of the previous interval to finish,
+ * then clear on MATH before allowing any producer to start the next interval.
+ * The Quasar ISA classifies writes to STICKY_BITS as non-contractual; do not rely on
+ * the clear for program correctness across revisions.
  */
 ALWI void clear_compute_special_value_flags() { MATH((llk_math_clear_compute_special_value_flags())); }
 #endif
