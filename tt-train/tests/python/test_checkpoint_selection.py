@@ -175,10 +175,10 @@ def test_the_policies_and_header_validation_are_checked(tmp_path, expect_error):
         select_checkpoints([(1, 1.0)], keep_last=None, keep_best=True)  # type: ignore[arg-type]
 
     fake_provider = SimpleNamespace(exports_hf=False, base_model=None, tokenizer=None)
-    with expect_error(ValueError, "keep_best must be positive"):
-        Checkpoints(CheckpointSettings(output_dir=str(tmp_path), format="tt", keep_best=0), {}, fake_provider)
-    with expect_error(ValueError, "best_mode must be"):
-        Checkpoints(CheckpointSettings(output_dir=str(tmp_path), format="tt", best_mode="median"), {}, fake_provider)
+    with expect_error(ValueError, r"(?s)keep_best.*greater than 0"):
+        CheckpointSettings(output_dir=str(tmp_path), format="tt", keep_best=0)
+    with expect_error(ValueError, r"(?s)best_mode.*'min' or 'max'"):
+        CheckpointSettings(output_dir=str(tmp_path), format="tt", best_mode="median")
 
     # _validate_header skips managed "metrics" alongside "step" and "tt_metal_version".
     _validate_header(
