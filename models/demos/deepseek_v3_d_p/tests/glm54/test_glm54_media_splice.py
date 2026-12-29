@@ -30,6 +30,7 @@ from models.demos.deepseek_v3_d_p.reference.glm_5_4.mrope import MediaSpan, freq
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import pass_schedule
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.synthetic_gates import synthetic_gates
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import fabric2d_device_params, model_fabric_payload
+from models.demos.deepseek_v3_d_p.tests.glm54.rotary_tables import check_rotations
 from models.demos.deepseek_v3_d_p.tests.glm54_weights import GLM54ReducedConfig, glm54_moe_impl, glm54_reduced_config
 from models.demos.deepseek_v3_d_p.tests.glm_synthetic_weights import glm_random_transformer_state_dict
 from models.demos.deepseek_v3_d_p.tt.glm54.mrope import MediaGrid
@@ -303,9 +304,7 @@ def test_glm54_traced_splice_matches_eager(mesh_device, device_params, monkeypat
                 )
                 if use_trace:
                     ttnn.deallocate(record["metadata_msg"])
-                for got, want in zip(_rotations(rt, start, end), (phases.real, phases.imag)):
-                    want = want[start:end].repeat_interleave(2, dim=-1)
-                    torch.testing.assert_close(got, want.expand_as(got), atol=0.004, rtol=0, msg=f"chunk at {start}")
+                check_rotations(rt, start, end, phases, CHUNK, SP)
                 out[use_trace].append(rows_of(h[0] if isinstance(h, list) else h)[: end - start])
                 if unions:
                     mtp_rows.append([rows_of(part) for part in unions[-1].parts])
@@ -322,15 +321,3 @@ def test_glm54_traced_splice_matches_eager(mesh_device, device_params, monkeypat
         assert torch.equal(traced, eager), f"chunk {k}: traced layer 0 output differs from eager"
     if mtp_levels:
         _check_mtp_unions(mtp_rows[:3], ids, state_dict["embed_weight"].float(), mtp_levels)
-
-
-def _rotations(rt, start, end):
-    """The layer's rotary rows of the chunk [start, end), each TP replica's in token order (test_glm54_stage_device)."""
-    local, out = CHUNK // SP, []
-    for key in ("cos_matrix", "sin_matrix"):
-        t = rt.model.indexed_rope[key]
-        whole = ttnn.to_torch(t, mesh_composer=ttnn.ConcatMeshToTensor(t.device(), dim=0))
-        chips = torch.chunk(whole, t.device().get_num_devices(), dim=0)
-        rows = torch.stack([x.reshape(-1, 64)[start // SP : start // SP + local] for x in chips])
-        out.append(rows.view(SP, -1, local, 64).transpose(0, 1).flatten(1, 2)[:, : end - start].float())
-    return out

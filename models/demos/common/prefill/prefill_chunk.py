@@ -152,8 +152,6 @@ def pack_forward_metadata(
         return sentinel_metadata(chunks[0].slot_id, forward_chunks, max_media_refs, rope_offset is not None)
     words = forward_metadata_words(chunks, forward_chunks)
     if rope_offset is not None:
-        if forward_chunks != 1:
-            raise ValueError(f"a chunk record carries rope_offset at one chunk per forward, not {forward_chunks}")
         words.append(rope_offset)
     return _pack_words(words) + pack_media_refs(media_refs, max_media_refs)
 

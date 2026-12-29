@@ -154,10 +154,8 @@ def _load_env_config(check_budget: bool = True) -> None:
     # positions of every request; the runner reads them from the metadata as the engine would send them.
     MEDIA_MAX_REFS = int(os.environ.get("PREFILL_MEDIA_MAX_REFS", 0))
     assert MEDIA_MAX_REFS >= 0, f"PREFILL_MEDIA_MAX_REFS={MEDIA_MAX_REFS} must be >= 0"
-    # Each chunk's rope_offset is the engine's: the shift of its request's images ended before it, with the grids the
-    # stub reader stores (stub_token_grid).
-    ROPE_OFFSET = os.environ.get("PREFILL_ROPE_OFFSET", "0") == "1"
-    H2D_METADATA_SIZE_BYTES = metadata_size_bytes(FORWARD_CHUNKS, MEDIA_MAX_REFS, ROPE_OFFSET)
+    ROPE_OFFSET = False
+    H2D_METADATA_SIZE_BYTES = metadata_size_bytes(FORWARD_CHUNKS, MEDIA_MAX_REFS)
     MEDIA = _parse_media(os.environ.get("PREFILL_PRODUCER_MEDIA", ""))
     assert not MEDIA or MEDIA_MAX_REFS, "PREFILL_PRODUCER_MEDIA needs PREFILL_MEDIA_MAX_REFS > 0"
     # Every chunk of a forward may sit at the same positions (one per slot), so size K for the busiest window.
@@ -177,6 +175,13 @@ def _load_env_config(check_budget: bool = True) -> None:
         NUM_LAYERS = NUM_ACK_LAYERS = 0
         return
     ADAPTER = selected_adapter()
+    # As the runner: an M-RoPE model with media gets each chunk's offset, the engine's (_rope_offset).
+    ROPE_OFFSET = bool(MEDIA_MAX_REFS and ADAPTER.supports_rope_offset)
+    assert not ROPE_OFFSET or FORWARD_CHUNKS == 1, (
+        f"PREFILL_MEDIA_MAX_REFS={MEDIA_MAX_REFS}: {ADAPTER.name!r} positions media by M-RoPE at one chunk per "
+        f"forward, not PREFILL_FORWARD_TOKENS_BUDGET={forward_tokens_budget}"
+    )
+    H2D_METADATA_SIZE_BYTES = metadata_size_bytes(FORWARD_CHUNKS, MEDIA_MAX_REFS, ROPE_OFFSET)
     # Default from the adapter's own depth (see prefill_runner.py's MODEL_CFG.NUM_LAYERS
     # pattern) rather than a literal -- a hardcoded default silently under-covers any model
     # deeper than that literal when a manifest omits PREFILL_NUM_LAYERS.

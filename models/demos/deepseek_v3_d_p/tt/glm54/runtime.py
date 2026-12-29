@@ -296,7 +296,7 @@ class TtGlm54Runtime(TtPrefillRuntime):
             if None in (slot_id, actual_start, actual_end):
                 raise ValueError("media refs need the chunk's host slot and bounds (slot_id, actual_start, actual_end)")
             chunk = PrefillChunk(slot_id, actual_start, actual_end)
-            media_refs, rows_of, media_grids = self.model.fetch_images([chunk], media_refs, rope_offset is not None)
+            media_refs, rows_of, media_grids = self.model.fetch_images([chunk], media_refs)
         if rope_offset is not None:
             if media_positions is not None:
                 raise ValueError("pass rope_offset or media_positions, not both")
