@@ -158,7 +158,7 @@ def test_builtin_optimizers_reject_unknown_top_level_keys(config, bad_key, expec
     "config, pattern",
     [
         ({"type": "AdamW", "lr": "not_a_number"}, r"Invalid AdamW optimizer option 'lr': expected number"),
-        ({"type": "AdamW", "lr": "nan"}, r"Invalid AdamW optimizer option 'lr': must be finite"),
+        ({"type": "AdamW", "lr": ".nan"}, r"Invalid AdamW optimizer option 'lr': must be finite"),
         ({"type": "AdamW", "lr": ".inf"}, r"Invalid AdamW optimizer option 'lr': must be finite"),
         ({"type": "AdamW", "lr": float("nan")}, r"Invalid AdamW optimizer option 'lr': must be finite"),
         ({"type": "AdamW", "lr": True}, r"Invalid AdamW optimizer option 'lr': expected number"),
@@ -203,10 +203,11 @@ def test_builtin_optimizers_reject_invalid_option_types(config, pattern, expect_
 
 def test_param_groups_reject_non_finite_and_bad_modules(expect_error):
     params = ttml.NamedParameters()
-    with expect_error(RuntimeError, "Param group option 'lr' must be a finite number"):
-        ttml.optimizers.create_optimizer(
-            {"type": "AdamW", "param_groups": [{"modules": ["gamma"], "lr": "nan"}]}, params
-        )
+    for bad_lr in (".nan", ".inf", float("nan")):
+        with expect_error(RuntimeError, "Param group option 'lr' must be a finite number"):
+            ttml.optimizers.create_optimizer(
+                {"type": "AdamW", "param_groups": [{"modules": ["gamma"], "lr": bad_lr}]}, params
+            )
     for bad_modules in (None, "gamma", 123):
         with expect_error(RuntimeError, 'Every param group needs a "modules" list'):
             ttml.optimizers.create_optimizer({"type": "AdamW", "param_groups": [{"modules": bad_modules}]}, params)

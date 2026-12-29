@@ -1473,11 +1473,13 @@ def test_a_tied_llama_runs_tensor_parallel_with_auto_vocab_parallel(
     from ttml.distributed_checkpointing import canonical_parameters
 
     # 3 steps so step 2's partial-gradient all-reduce on lora_A feeds into step 3's forward pass.
-    # Use fp32 master weights so 1-chip vs 2-chip TP weight deltas measure TP parity instead of 1-ULP bf16 rounding
-    # on lora_A (at |w| ~ 0.1, one bf16 ULP is ~1e-3 == lr).
+    # Use fp32 master weights and epsilon=1e-2 so 1-chip vs 2-chip TP weight deltas measure TP parity instead of
+    # AdamW's step-1/2 g/(|g|+1e-8) ~ sign(g) discontinuity amplifying <1% near-zero bf16 gradient sign flips into
+    # ~20% lora_B / ~35% lora_A delta error (and so partial-gradient scale errors are not masked by sign normalization).
     tp_base_cfg = job_config(
         tied_hf_dir,
         max_steps=3,
+        optimizer={"type": "AdamW", "lr": 1e-2, "epsilon": 1e-2},
         precision={"master_dtype": "float32"},
         eval_on_start=False,
         eval_on_end=False,
