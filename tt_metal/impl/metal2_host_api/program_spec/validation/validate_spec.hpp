@@ -6,7 +6,7 @@
 
 #include <functional>
 
-#include <tt-metalium/allocator.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include "impl/context/metal_context.hpp"
 #include "impl/metal2_host_api/program_spec/collection/collect_metadata.hpp"
@@ -68,6 +68,7 @@ void ValidateProgramSpec(
 struct ValidationContext {
     const ProgramSpec& spec;
     const CollectedSpecData& collected;
+    bool uses_flat_addressing = false;
 };
 
 // kernel_spec.cpp

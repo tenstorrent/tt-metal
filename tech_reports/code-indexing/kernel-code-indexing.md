@@ -2,21 +2,29 @@
 
 Host code is built with the help of CMake, so it's easy to generate `compile_commands.json` that can be used by some code indexing plugins to provide things like "Go to definition", "Find references", and code highlighting.
 
-Add `-e` or `--export-compile-commands` to `./build_metal.sh` to generate `compile_commands.json` in the build directory for the host code.
+Add `-e` or `--export-compile-commands` to `./build_metal.sh` to generate `compile_commands.json` in the build directory for the host code (add `--disable-pch` if running `--configure-only` without a full build, and build `--target all_generated_files` so HAL/protobuf/FlatBuffers/Cap'n Proto headers exist).
 
-Kernels are compiled and linked in runtime with `runtime/sfpi/compiler/bin/riscv32-tt-elf-g++`, and they naturally aren't part of the CMake project, so code indexing doesn't work there.
+Alternatively, run the `clangd` CMake workflow to configure, generate build-time headers, and symlink `compile_commands.json` at the repo root (covering host C++, tests, examples, `tt-train`, device kernels, and all three `tt-llk` architectures: `wormhole`, `blackhole`, `quasar`) in a single command:
+
+```bash
+cmake --workflow --preset clangd
+```
+
+Kernels are compiled and linked in runtime with `riscv-tt-elf-g++` (SFPI), and they naturally aren't part of the CMake host build, so code indexing doesn't work there without one of the approaches below.
 
 > For **static analysis (clang-tidy)** on kernel code rather than IDE indexing, see [kernel-clang-tidy.md](./kernel-clang-tidy.md). It captures compiles much as approach 2 below does, but keeps the real wrapper TUs so TRISC roles stay distinct, and translates the flags so clang can parse the code.
 
-## 1. Create a fake CMake target to enable kernel code indexing
-Add `--enable-fake-kernels-target` to `build_metal.sh`
+## 1. Unified clangd database for kernels, `hw/ckernels`, and `tt-llk`
+Run `cmake --workflow --preset clangd` (or build `--target clangd_setup` in any CMake build directory configured with `-DCMAKE_EXPORT_COMPILE_COMMANDS=ON`).
 
-- This approach doesn't work very well:
-  - many kernels depend on different defines and compile-time arguments
-  - There is a compute kernel split into unpacker/packer/math
-  - jit build generates some files at runtime and includes many different files implicitly
-  - includes depend on the architecture
-- But still, many IDE features should work, especially inside a kernel file
+- `clangd_setup` invokes `scripts/generate_clangd_compile_commands.py` to merge CMake's host `compile_commands.json` with clean clang-compatible `riscv32-unknown-elf` entries (using the validated SFPI toolchain from `tt_metal/hw` and the shared flag mapping in `tt_metal/jit_build/sfpi_clang_config.json`) for compute kernels, dataflow kernels, `hw/ckernels`, and all three `tt-llk` architectures (`tt_llk_wormhole_b0`, `tt_llk_blackhole`, `tt_llk_quasar`), without leaking host flags or creating fake Ninja targets.
+- Device-kernel classification is for IDE indexing, not the processor role used at JIT time:
+  - Sources are classified first by their `#include` directives (`dataflow_api.h` -> dataflow; `api/compute/` or `compute_kernel_api` -> compute), falling back to path conventions (`dataflow/`, `dm/`, `dispatch/kernels/`, `fabric/impl/kernels/`, or `reader`/`writer`/`datamovement` filenames outside `compute/`) only when neither is included directly.
+  - Dataflow kernels are indexed as `COMPILE_FOR_BRISC`, so NCRISC-only paths stay inactive.
+  - Compute kernels are indexed as `TRISC_MATH`, so unpack and pack paths stay inactive. JIT builds split one kernel into unpacker, math, and packer roles; only the math view is indexed.
+  - Many kernels depend on per-op runtime defines and compile-time arguments, and JIT builds generate per-kernel descriptor headers at runtime. Those are absent from this database.
+- `tt-llk/common/*.h` is indexed only by `tt_llk_wormhole_index` (`ARCH_WORMHOLE` and Wormhole includes). clangd binds each header to one compile command, so Blackhole and Quasar `ARCH_*` branches in `common/` stay inactive. Per-architecture trees (`tt_llk_blackhole`, `tt_llk_quasar`) have their own targets.
+- Go-to-definition, hover, and completion still work across `tt-llk` headers and most kernel sources without running hardware tests.
 
 
 ## 2. Generate kernel `compile_commands.json` with `bear` utility

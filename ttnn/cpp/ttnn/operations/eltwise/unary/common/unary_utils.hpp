@@ -6,7 +6,7 @@
 
 #include "ttnn/tensor/types.hpp"
 #include "ttnn/tensor/tensor.hpp"
-#include <tt-metalium/buffer_distribution_spec.hpp>
+#include <tt-metalium/memory/buffer/buffer_distribution_spec.hpp>
 #include "ttnn/operations/eltwise/unary/common/unary_op_types.hpp"
 #include <optional>
 #include <vector>
@@ -24,7 +24,17 @@ struct UnaryShardSpecs {
 };
 
 std::optional<UnaryShardSpecs> get_shard_specs(
-    const tt::tt_metal::TensorSpec& input_spec, const tt::tt_metal::TensorSpec& output_spec);
+    const tt::tt_metal::TensorSpec& input_spec, const tt::tt_metal::TensorSpec& output_spec, uint32_t l1_alignment);
+
+struct RmPageUnits {
+    uint32_t input_units_per_page = 1;
+    uint32_t output_units_per_page = 1;
+    uint32_t input_unit_bytes = 0;
+    uint32_t output_unit_bytes = 0;
+    bool aligned = true;
+};
+
+RmPageUnits get_rm_page_units(const tt::tt_metal::TensorSpec& input_spec, const tt::tt_metal::TensorSpec& output_spec);
 
 const std::optional<tt::tt_metal::ShardSpec>& get_shard_spec(const tt::tt_metal::TensorSpec& tensor_spec);
 

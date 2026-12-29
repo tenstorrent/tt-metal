@@ -9,8 +9,7 @@
 // it is a core-wide constant every other SFPU kernel reads as -1.0. The file's own
 // comment states the constraint ("this clobbers the HW -1.0 constant") but scopes it to
 // sinkhorn's own row-norm body; nothing takes the mask down when sinkhorn returns.
-// Sinkhorn is the only site in the tree that programs register 11 without restoring it --
-// ckernel_sfpu_softmax_k.h programs it too, and puts -1.0 back before it returns.
+// Sinkhorn is the only site in the tree that programs register 11 without restoring it.
 //
 // This driver composes two ops the public compute API exposes side by side, in the order
 // a kernel would call them, and checks only the SECOND one:
@@ -54,7 +53,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
     _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
-        formats.unpack_A_src, formats.unpack_B_src, formats.unpack_A_dst, formats.unpack_B_dst, FACE_R_DIM, FACE_R_DIM, TILE_NUM_FACES, TILE_NUM_FACES);
+        formats.unpack_A_src, formats.unpack_B_src, formats.unpack_A_dst, formats.unpack_B_dst, ckernel::DEFAULT_TENSOR_SHAPE, ckernel::DEFAULT_TENSOR_SHAPE);
 
     _llk_unpack_A_init_<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, unpack_to_dest>(
         0 /* transpose_of_faces */, 0 /* within_face_16x16_transpose */, ckernel::DEFAULT_TENSOR_SHAPE, formats.unpack_A_src, formats.unpack_A_dst);

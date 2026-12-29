@@ -5,7 +5,7 @@
 #include "bank_manager.hpp"
 
 #include <enchantum/enchantum.hpp>
-#include <tt-metalium/allocator.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
 #include "allocator_state.hpp"
 #include <string>
 #include <utility>
@@ -13,7 +13,7 @@
 
 #include "allocator/algorithms/allocator_algorithm.hpp"
 #include <tt_stl/assert.hpp>
-#include "buffer_types.hpp"
+#include "tt-metalium/memory/buffer/buffer_types.hpp"
 #include <tt-logger/tt-logger.hpp>
 #include "tt_metal/impl/allocator/algorithms/free_list_opt.hpp"
 #include "tt_metal/impl/allocator/algorithms/address_ranges.hpp"
@@ -162,6 +162,7 @@ BankManager::BankManager(
     buffer_type_(buffer_type),
 
     alignment_bytes_(alignment_bytes),
+    dram_alignment_bytes_(dram_alignment_bytes),
     allocator_dependencies_(dependencies) {
     unsigned int bank_id = 0;
     for (const auto bank_offset : bank_offsets) {
@@ -190,6 +191,7 @@ BankManager::BankManager(
     bank_id_to_bank_offset_(bank_id_to_bank_offset),
     interleaved_address_limit_(interleaved_address_limit),
     alignment_bytes_(alignment_bytes),
+    dram_alignment_bytes_(dram_alignment_bytes),
     allocator_dependencies_(dependencies) {
     validate_num_banks(bank_id_to_bank_offset_.size(), buffer_type_, disable_interleaved);
 
@@ -409,8 +411,10 @@ uint64_t BankManager::allocate_buffer(
     std::vector<std::pair<DeviceAddr, DeviceAddr>> available_ranges = this->compute_available_addresses(
         allocator_id, size_per_bank, address_limit, additional_occupied_ranges, scoped_dependent_allocators);
 
-    // Addresses should already be aligned to alignment_bytes_
-    std::optional<DeviceAddr> chosen = allocator::first_fit(available_ranges, size_per_bank, bottom_up);
+    // To avoid overlapping the next buffer, the window must fit the size allocate_at_address reserves. That size can
+    // exceed the requested one, because allocate_at_address rounds it up to the allocator's minimum allocation size.
+    const DeviceAddr reserved_size_per_bank = alloc->allocation_size(size_per_bank);
+    std::optional<DeviceAddr> chosen = allocator::first_fit(available_ranges, reserved_size_per_bank, bottom_up);
 
     if (!chosen.has_value()) {
         auto mem_stats = alloc->get_statistics();
@@ -446,11 +450,12 @@ uint64_t BankManager::allocate_buffer(
             largest_placeable,
             l1_small_hint(buffer_type_, bank_size()));
     }
+    // DRAM <-> L1 transfers need each buffer to start at a multiple of the DRAM alignment.
     TT_FATAL(
-        chosen.value() % alignment_bytes_ == 0,
-        "Chosen address {} is not aligned to {} B",
+        chosen.value() % dram_alignment_bytes_ == 0,
+        "Chosen address {} is not aligned to the DRAM alignment {} B",
         chosen.value(),
-        alignment_bytes_);
+        dram_alignment_bytes_);
 
     auto address = alloc->allocate_at_address(chosen.value(), size_per_bank);
     TT_FATAL(address.has_value(), "Allocator failed to place at chosen address {}", chosen.value());
@@ -519,6 +524,7 @@ BankManager& BankManager::operator=(BankManager&& that) noexcept {
     allocators_ = std::move(that.allocators_);
     interleaved_address_limit_ = that.interleaved_address_limit_;
     alignment_bytes_ = that.alignment_bytes_;
+    dram_alignment_bytes_ = that.dram_alignment_bytes_;
     allocator_dependencies_ = std::move(that.allocator_dependencies_);
     allocated_ranges_cache_ = std::move(that.allocated_ranges_cache_);
     return *this;
@@ -672,25 +678,6 @@ AllocatorState::BufferTypeState BankManager::extract_state(
     return state;
 }
 
-AllocatorState::BufferTypeState BankManager::extract_merged_state() const {
-    AllocatorState::BufferTypeState merged_state;
-    bool first = true;
-
-    // Merge states from all allocators
-    for (const auto& allocator_id : allocator_dependencies_.allocator_ids()) {
-        auto state = extract_state(allocator_id);
-
-        if (first) {
-            merged_state = std::move(state);
-            first = false;
-        } else {
-            merged_state.merge(state);
-        }
-    }
-
-    return merged_state;
-}
-
 void BankManager::mark_allocated(AllocatorDependencies::AllocatorID allocator_id, DeviceAddr address, DeviceAddr size) {
     auto* alloc = get_allocator_from_id(allocator_id);
     TT_FATAL(alloc, "Allocator not initialized for ID {}", allocator_id.get());
@@ -728,22 +715,20 @@ void BankManager::mark_deallocated(AllocatorDependencies::AllocatorID allocator_
     invalidate_allocated_ranges_cache_for_dependent_allocators(allocator_id);
 }
 
-void BankManager::apply_state(
+void BankManager::override_state(
     const AllocatorState::BufferTypeState& state, BankManager::AllocatorDependencies::AllocatorID target_allocator_id) {
-    // Validate compatibility
-    TT_FATAL(
-        can_apply_state(state),
-        "Cannot apply state: incompatible configuration (buffer_type: expected {}, got {} | num_banks: expected {}, "
-        "got {} | bank_size: expected {}, got {})",
-        enchantum::to_string(buffer_type_),
-        enchantum::to_string(state.buffer_type),
-        num_banks(),
-        state.num_banks,
-        bank_size(),
-        state.bank_size);
+    // Validate that state can be applied
+    TT_FATAL(can_apply_state(state), "Cannot apply state: incompatible configuration");
 
     auto* alloc = get_allocator_from_id(target_allocator_id);
     TT_FATAL(alloc, "Allocator not initialized for ID {}", target_allocator_id.get());
+
+    // Clear current allocations
+    for (DeviceAddr addr : allocated_buffers_[target_allocator_id.get()]) {
+        alloc->deallocate(addr);
+    }
+    allocated_buffers_[target_allocator_id.get()].clear();
+    allocated_ranges_cache_[target_allocator_id.get()].reset();
 
     // Apply each allocated region
     for (const auto& [start_addr, end_addr] : state.allocated_regions) {
@@ -767,25 +752,6 @@ void BankManager::apply_state(
 
     // Invalidate caches for dependent allocators
     invalidate_allocated_ranges_cache_for_dependent_allocators(target_allocator_id);
-}
-
-void BankManager::override_state(
-    const AllocatorState::BufferTypeState& state, BankManager::AllocatorDependencies::AllocatorID target_allocator_id) {
-    // Validate that state can be applied
-    TT_FATAL(can_apply_state(state), "Cannot apply state: incompatible configuration");
-
-    auto* alloc = get_allocator_from_id(target_allocator_id);
-    TT_FATAL(alloc, "Allocator not initialized for ID {}", target_allocator_id.get());
-
-    // Clear current allocations
-    for (DeviceAddr addr : allocated_buffers_[target_allocator_id.get()]) {
-        alloc->deallocate(addr);
-    }
-    allocated_buffers_[target_allocator_id.get()].clear();
-    allocated_ranges_cache_[target_allocator_id.get()].reset();
-
-    // Apply state
-    apply_state(state, target_allocator_id);
 }
 
 bool BankManager::can_apply_state(const AllocatorState::BufferTypeState& state) const {

@@ -45,6 +45,7 @@ PERF_CONFIG_BUILDERS = {"PerfConfig", "create_test_or_perf_config", "execute_llk
 SHARED_RUNNER_MODULES = {
     "helpers.sdpa_bcast_utils",
     "helpers.compressed_utils",
+    "helpers.pack_tiny_tile",
 }
 
 
@@ -350,6 +351,15 @@ def _param_fields_in_tree(tree, specs, helpers=None, post_init=None) -> set:
     """
     fields = set()
     local_helpers = _local_returned_param_calls(tree, specs)
+    default_params = {}
+    for fn in (node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)):
+        positional = [*fn.args.posonlyargs, *fn.args.args]
+        for arg, default in zip(positional[-len(fn.args.defaults) :], fn.args.defaults):
+            if isinstance(default, ast.Call) and _call_name(default) in specs:
+                default_params.setdefault(arg.arg, []).append(default)
+        for arg, default in zip(fn.args.kwonlyargs, fn.args.kw_defaults):
+            if isinstance(default, ast.Call) and _call_name(default) in specs:
+                default_params.setdefault(arg.arg, []).append(default)
 
     def add_list(list_node):
         for elt in list_node.elts:
@@ -366,6 +376,10 @@ def _param_fields_in_tree(tree, specs, helpers=None, post_init=None) -> set:
         if isinstance(expr, ast.IfExp):
             add_expr(expr.body)
             add_expr(expr.orelse)
+            return
+        if isinstance(expr, ast.Name) and expr.id in default_params:
+            for default in default_params[expr.id]:
+                fields.update(emitted_fields(default, specs, helpers, post_init))
             return
         if not isinstance(expr, ast.Call):
             return
@@ -586,7 +600,10 @@ def _function_param_fields(fn, specs, helpers, post_init):
         if isinstance(expr, ast.IfExp):
             return visible(expr.body) and visible(expr.orelse)
         return isinstance(expr, ast.Call) and (
-            _call_name(expr) in specs or _call_name(expr) in helpers
+            _call_name(expr) in specs
+            or _call_name(expr) in helpers
+            # compile_only(PARAM(...)) keeps a template out of the report, so it adds no column.
+            or _call_name(expr) == "compile_only"
         )
 
     if any(not visible(list_node) for list_node in _param_lists(fn)):

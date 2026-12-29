@@ -5,6 +5,7 @@
 #pragma once
 
 #include "ckernel.h"
+#include "ckernel_addrmod.h"
 #include "ckernel_defs.h"
 #include "cmath_common.h"
 #include "ckernel_sfpu_exp.h"
@@ -75,7 +76,7 @@ sfpi_inline sfpi::vFloat _sfpu_unary_power_21f_(sfpi::vFloat base, sfpi::vFloat 
     sfpi::vFloat z_f32 = pow * log2_result;
     const sfpi::vFloat low_threshold = sfpi::vConstFloatPrgm1;
     v_if(z_f32 < low_threshold) { z_f32 = low_threshold; }
-    v_endif;
+    v_endif
 
     // The paper relies on the following formula (c.f. Sections 1 and 5):
     // z = (bias + x * log2(a)) * N_m; where:
@@ -130,9 +131,9 @@ sfpi_inline sfpi::vFloat _sfpu_unary_power_21f_(sfpi::vFloat base, sfpi::vFloat 
         v_if(pow_rounded != pow) {  // negative base and non-integer power => set to NaN
             y = sfpi::vConstFloatPrgm2;
         }
-        v_endif;
+        v_endif
     }
-    v_endif;
+    v_endif
 
     // setexp/exexp map 0 to log2 = -127, so 0**p evaluates as 2**(-127p).
     // Must follow the sign branch: SFPU `<` is sign-bit based, so v_if(base < 0)
@@ -140,12 +141,12 @@ sfpi_inline sfpi::vFloat _sfpu_unary_power_21f_(sfpi::vFloat base, sfpi::vFloat 
     // pow == 0 falls through the guard and keeps 1.
     if constexpr (IS_POSITIVE_EXPONENT) {
         v_if(abs_base == 0.f && pow > 0.f) { y = 0.0f; }
-        v_endif;
+        v_endif
     } else {
         v_if(abs_base == 0.f) {
             y = sfpi::vConstFloatPrgm2;  // negative powers of 0 are NaN, e.g. pow(0, -1.5)
         }
-        v_endif;
+        v_endif
     }
 
     // LRegs work on float32 data. If DST is bfloat16 then SFPSTORE will truncate it.
@@ -181,7 +182,7 @@ sfpi_inline sfpi::vFloat _sfpu_pow2_f32_accurate_(sfpi::vFloat z) {
 
     // Handle overflow
     v_if(z >= 128.0f) { result = std::numeric_limits<float>::infinity(); }
-    v_endif;
+    v_endif
 
     return result;
 }
@@ -223,7 +224,7 @@ sfpi_inline sfpi::vFloat _sfpu_pow2_f32_accurate_hilo_(sfpi::vFloat z_hi, sfpi::
     sfpi::vFloat result = sfpi::setexp(p, sfpi::exexp(p, sfpi::ExponentMode::Biased) + k_int);
 
     v_if(s >= 128.0f) { result = std::numeric_limits<float>::infinity(); }
-    v_endif;
+    v_endif
 
     return result;
 }
@@ -246,7 +247,7 @@ sfpi_inline sfpi::vFloat _sfpu_unary_power_61f_updated_(const sfpi::vFloat& base
         m = sfpi::addexp(m, -1);
         exp = exp + 1;
     }
-    v_endif;
+    v_endif
 
     // Transform to z = (m - 1) / (m + 1)
     sfpi::vFloat m_plus_1 = m + 1.0f;  // t in [1.707, 2.414] since m in [sqrt(2)/2, sqrt(2)]
@@ -320,9 +321,9 @@ sfpi_inline sfpi::vFloat _sfpu_unary_power_61f_updated_(const sfpi::vFloat& base
         v_if(pow_rounded != pow) {  // negative base and non-integer power => set to NaN
             y = sfpi::vConstFloatPrgm2;
         }
-        v_endif;
+        v_endif
     }
-    v_endif;
+    v_endif
 
     // setexp/exexp map 0 to log2 = -127, so 0**p evaluates as 2**(-127p).
     // Must follow the sign branch: SFPU `<` is sign-bit based, so v_if(base < 0)
@@ -330,12 +331,12 @@ sfpi_inline sfpi::vFloat _sfpu_unary_power_61f_updated_(const sfpi::vFloat& base
     // pow == 0 falls through the guard and keeps 1.
     if constexpr (IS_POSITIVE_EXPONENT) {
         v_if(abs_base == 0.f && pow > 0.f) { y = 0.0f; }
-        v_endif;
+        v_endif
     } else {
         v_if(abs_base == 0.f) {
             y = sfpi::vConstFloatPrgm2;  // negative powers of 0 are NaN, e.g. pow(0, -1.5)
         }
-        v_endif;
+        v_endif
     }
 
     return y;
@@ -387,7 +388,11 @@ inline void _sfpu_unary_power_fp32_(const uint32_t exponent) {
     }
 }
 
-inline void power_init() { math::_reset_counters_<p_setrwc::SET_ABD_F>(); }
+inline void power_init() {
+    // calculate_unary_power_iterative's second store of a row pair advances Dest past both rows.
+    addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2 * ckernel::math::SFP_ROWS}}.set(ADDR_MOD_6);
+    math::_reset_counters_<p_setrwc::SET_ABD_F>();
+}
 
 /**
  * @brief Compute power operation
@@ -404,32 +409,71 @@ inline void calculate_unary_power(const uint32_t exponent) {
 }
 
 /**
+ * @brief Raises two adjacent rows to the power (exp_minus_one + 1) by binary exponentiation; each row's
+ *        multiply covers the other's latency, and the second store advances Dest through ADDR_MOD_6.
+ */
+sfpi_inline void _sfpu_unary_power_iterative_two_rows_(const uint32_t exp_minus_one) {
+    sfpi::vFloat in0 = sfpi::dst_reg[0];
+    sfpi::vFloat in1 = sfpi::dst_reg[1];
+    sfpi::vFloat result0 = in0;
+    sfpi::vFloat result1 = in1;
+    for (uint32_t exp = exp_minus_one; exp > 0;) {
+        if (exp & 1) {
+            result0 *= in0;
+            result1 *= in1;
+        }
+        exp >>= 1;
+        if (exp == 0) {
+            break;
+        }
+        in0 *= in0;
+        in1 *= in1;
+    }
+    sfpi::dst_reg[0] = result0;
+    sfpi::dst_reg[1].mode(ADDR_MOD_6) = result1;
+}
+
+/**
  * @brief Compute power operation using iterative approach
  *
+ * @tparam APPROXIMATION_MODE Unused; the result is exact repeated multiplication in both modes.
+ * @tparam ITERATIONS Number of Dest rows to process; must be even, since rows are processed in pairs.
  * @param exponent Non-negative integer exponent value
+ * @note Call @ref power_init after any other SFPU init that writes ADDR_MOD_6; the row pairs advance Dest
+ *       through it.
  */
 template <bool APPROXIMATION_MODE, int ITERATIONS>
 inline void calculate_unary_power_iterative(const uint32_t exponent) {
-    // iterative approach for positive integer exponents
+    static_assert(ITERATIONS % 2 == 0, "rows are processed in pairs");
+    // x^0 == 1 for every input
+    if (exponent == 0) {
 #pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat in = sfpi::dst_reg[0];
-        if (exponent == 0) {
+        for (int d = 0; d < ITERATIONS; d++) {
             sfpi::dst_reg[0] = 1.0f;
-        } else {
-            sfpi::vFloat result = in;
-            uint32_t exp = exponent - 1;
-
-            while (exp > 0) {
-                if (exp & 1) {
-                    result *= in;
-                }
-                in *= in;
-                exp >>= 1;
-            }
-            sfpi::dst_reg[0] = result;
+            sfpi::dst_reg++;
         }
-        sfpi::dst_reg++;
+        return;
+    }
+    // Iterative approach for positive integer exponents
+    const uint32_t exp_minus_one = exponent - 1;
+    if (__builtin_constant_p(exponent)) {
+        // A constant exponent folds the walk to straight-line multiplies, which sfpi records into replay.
+#pragma GCC unroll 8
+        for (int d = 0; d < ITERATIONS; d += 2) {
+            _sfpu_unary_power_iterative_two_rows_(exp_minus_one);
+        }
+    } else if (exponent == 1) {
+        // x^1 has no walk; the literal 0 keeps that true whenever the compiler resolves the test above.
+#pragma GCC unroll 8
+        for (int d = 0; d < ITERATIONS; d += 2) {
+            _sfpu_unary_power_iterative_two_rows_(0);
+        }
+    } else {
+        // Runtime exponent: keep the row loop rolled so the bit walk is emitted once, not per row.
+#pragma GCC unroll 1
+        for (int d = 0; d < ITERATIONS; d += 2) {
+            _sfpu_unary_power_iterative_two_rows_(exp_minus_one);
+        }
     }
 }
 

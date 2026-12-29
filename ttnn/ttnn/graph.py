@@ -4,6 +4,7 @@
 
 import contextlib
 import json
+import os
 import threading
 import traceback
 from typing import Callable, Union
@@ -312,40 +313,83 @@ def begin_graph_capture(run_mode=None, *, _internal=False):
     return _cpp_begin_graph_capture(run_mode)
 
 
+def _end_python_session_if_outermost() -> bool:
+    """After a C++ capture has ended, successfully or not: when no capture is left active, stop Python I/O recording
+    and turn off the stack traces this session's begin turned on. Returns whether that was the outermost capture."""
+    global _python_io_recording_enabled, _python_stack_traces_auto_for_session
+    if is_graph_capture_active():
+        return False
+    _python_io_recording_enabled = False
+    if _python_stack_traces_auto_for_session:
+        disable_python_stack_traces()
+        _python_stack_traces_auto_for_session = False
+    return True
+
+
 def end_graph_capture():
     """End graph capture and return the captured graph.
 
     Automatically disables Python I/O recording when the outermost
     capture session ends.  If Python stack traces were enabled by auto-capture they are disabled again.
     """
-    global _python_io_recording_enabled, _python_stack_traces_auto_for_session
-    result = _cpp_end_graph_capture()
-    if not is_graph_capture_active():
-        _python_io_recording_enabled = False
-        if _python_stack_traces_auto_for_session:
-            disable_python_stack_traces()
-            _python_stack_traces_auto_for_session = False
+    try:
+        result = _cpp_end_graph_capture()
+    finally:
+        # The C++ capture ends even when finalizing it throws, so end the Python side on that path too.
+        _end_python_session_if_outermost()
     return result
 
 
 def end_graph_capture_to_file(report_path):
-    """Wrapper that appends Python I/O data to the JSON report."""
-    global _python_io_recording_enabled, _python_stack_traces_auto_for_session
+    """End graph capture, write the C++ report to *report_path* and the Python I/O and comparison records to sidecars
+    beside it, and return the captured graph.
+
+    The capture ends even when a write fails. When it was the outermost capture, the Python side ends with it: I/O
+    recording stops, the stack traces this capture turned on are turned off, and its I/O and comparison records are
+    dropped, whether they were written or not. A failed nested write leaves the records to the outer capture, which can
+    still write them.
+    """
+    global _python_io_data
     try:
         result_str = _cpp_end_graph_capture_to_file(report_path)
         if _python_io_data:
             _write_python_io_sidecar(report_path)
         if has_comparison_records():
             _write_comparison_records_sidecar(report_path)
-            reset_comparison_records_data()
+            if is_graph_capture_active():
+                # Written to this nested capture's sidecar; the outer capture's starts from what comes after.
+                reset_comparison_records_data()
     finally:
-        # The C++ call ends the capture even when the report write fails.
-        if not is_graph_capture_active():
-            _python_io_recording_enabled = False
-            if _python_stack_traces_auto_for_session:
-                disable_python_stack_traces()
-                _python_stack_traces_auto_for_session = False
+        if _end_python_session_if_outermost():
+            # Kept, the records of a report that may not exist would wait for the next capture, and the comparison
+            # records be stored by a later flush_comparison_records_to_db with another session's.
+            reset_comparison_records_data()
+            _python_io_data = []
     return json.loads(result_str)
+
+
+# Mesh coordinates listed one by one in a tensor summary before the rest are counted instead. Every tensor argument of
+# every operation carries the summary, in the Python I/O sidecar and the report DB, so a tensor spread over a
+# 16x8 multi-host mesh would otherwise add 128 coordinates to each.
+_MAX_MESH_COORDS_LISTED = 8
+# The two shortened forms, kept fixed so a tool can parse the count back out: the whole mesh, and the last entry after
+# the first few coordinates. The marker counts every coordinate, where _safe_arg_str's "... +N more" counts the sequence
+# elements it dropped: a different thing, and a different spelling, so a tool that treats "+N more" as a cut operand
+# list (the Quasar graph-ops generator does) doesn't skip every argument of a tensor spread over a large mesh.
+_MESH_COORDS_WHOLE_MESH_FORMAT = "all {count}"
+_MESH_COORDS_COUNT_MARKER_FORMAT = "... {count} in all"
+
+
+def _mesh_coords_summary(mesh_coords, device) -> list[str] | str:
+    """The tensor's mesh coordinates: a list of each one for a few; for more, the string ``all <n>`` when a device
+    tensor spans its whole mesh, else a list of the first few and a ``... <n> in all`` count. A host tensor has no mesh
+    to compare with, so it always gets the list form."""
+    listed = [str(c) for c in mesh_coords[:_MAX_MESH_COORDS_LISTED]]
+    if len(mesh_coords) <= _MAX_MESH_COORDS_LISTED:
+        return listed
+    if device is not None and len(mesh_coords) == device.get_num_devices():
+        return _MESH_COORDS_WHOLE_MESH_FORMAT.format(count=len(mesh_coords))
+    return listed + [_MESH_COORDS_COUNT_MARKER_FORMAT.format(count=len(mesh_coords))]
 
 
 def _ttnn_tensor_summary(t) -> str:
@@ -377,7 +421,7 @@ def _ttnn_tensor_summary(t) -> str:
     topology = t.tensor_topology()
     mesh_coords = topology.mesh_coords()
     if mesh_coords:
-        info["mesh_coords"] = [str(c) for c in mesh_coords]
+        info["mesh_coords"] = _mesh_coords_summary(mesh_coords, device)
     dist_shape = topology.distribution_shape()
     if dist_shape is not None:
         info["distribution_shape"] = str(dist_shape)
@@ -607,53 +651,78 @@ def _write_comparison_records_sidecar(report_path):
         json.dump(_comparison_records_data, f)
 
 
-def flush_comparison_records_to_db(report_dir):
-    """Write accumulated comparison-mode records into report_dir/db.sqlite.
+def _distributed_rank_and_size():
+    """(rank, world_size) of this process in the distributed context, or (0, 1) without one."""
+    try:
+        from ttnn._ttnn.multi_device import get_rank, get_size, is_initialized
+
+        if is_initialized():
+            return int(get_rank()), int(get_size())
+    except (ImportError, OSError):
+        pass
+    return 0, 1
+
+
+def flush_comparison_records_to_db(report_dir, *, rank=None, world_size=None):
+    """Write accumulated comparison-mode records into report_dir/db.sqlite, or on a multi-rank run into this rank's own
+    ``comparison_records_<r>_of_<N>.json`` for rank 0 to merge.
 
     Used when enable_comparison_mode is on without a full graph report import
     (enable_graph_report=false). PCC still runs during the model; this persists
     local/global_tensor_comparison_records for the visualizer.
+
+    On a multi-rank run every rank would write comparison_records.json and open the same db.sqlite at once, so each
+    rank writes only its own file and no database: a caller must then have rank 0 merge the files into db.sqlite with
+    ``graph_report.import_rank_comparison_records`` once every rank has written, as the pytest graph report fixture
+    does. ``rank`` and ``world_size`` are given together, or neither, for this process's place in the distributed
+    context.
+
+    Returns the file written (the database, or this rank's file), or None when there were no records to write.
     """
-    global _comparison_records_data
-
+    if (rank is None) != (world_size is None):
+        raise TypeError("flush_comparison_records_to_db takes rank and world_size together, or neither")
     if not has_comparison_records():
-        return
-
-    import sqlite3
+        return None
 
     from ttnn.graph_report import (
         COMPARISON_RECORDS_FALLBACK_NAME,
-        create_database_schema,
-        import_tensor_comparison_records,
-        save_database_schema_version,
+        rank_comparison_records_name,
+        write_comparison_records,
     )
 
     report_dir = pathlib.Path(report_dir)
     report_dir.mkdir(parents=True, exist_ok=True)
 
+    if rank is None:
+        rank, world_size = _distributed_rank_and_size()
+    if world_size > 1:
+        path = report_dir / rank_comparison_records_name(rank, world_size)
+        # Moved into place once complete, so a rank killed or out of space mid-write leaves no truncated file under the
+        # name rank 0 reads. (A process killed outright can leave this hidden partial file, which nothing reads.)
+        partial_path = path.with_name(f".{path.name}.partial.{os.getpid()}")
+        try:
+            with open(partial_path, "w") as f:
+                json.dump(_comparison_records_data, f)
+            os.replace(partial_path, path)
+        finally:
+            partial_path.unlink(missing_ok=True)
+            reset_comparison_records_data()
+        logger.info(
+            f"Comparison records of rank {rank} written to {path}; rank 0 merges them into db.sqlite "
+            "(graph_report.import_rank_comparison_records)"
+        )
+        return path
+
     sidecar_path = report_dir / COMPARISON_RECORDS_FALLBACK_NAME
     with open(sidecar_path, "w") as f:
         json.dump(_comparison_records_data, f)
 
-    rank = 0
+    db_path = report_dir / "db.sqlite"
     try:
-        from ttnn._ttnn.multi_device import get_rank, is_initialized
-
-        if is_initialized():
-            rank = int(get_rank())
-    except (ImportError, OSError):
-        pass
-
-    conn = sqlite3.connect(report_dir / "db.sqlite")
-    cursor = conn.cursor()
-    try:
-        create_database_schema(cursor)
-        save_database_schema_version(cursor)
-        import_tensor_comparison_records(cursor, _comparison_records_data, rank=rank)
-        conn.commit()
+        write_comparison_records(db_path, [(rank, _comparison_records_data)])
     finally:
-        conn.close()
         reset_comparison_records_data()
+    return db_path
 
 
 @contextlib.contextmanager
@@ -695,16 +764,18 @@ def full_graph_capture(report_path: str, *, run_mode=None, slow_dispatch: bool =
         begin_graph_capture(run_mode if run_mode is not None else RunMode.NORMAL)
         capture_open = True
         yield
-        # end_graph_capture_to_file ends this capture even when it raises, so an
-        # enclosing capture must not be ended below.
+        # Ends this context's capture whether or not the report is written.
         capture_open = False
         end_graph_capture_to_file(report_path)
     finally:
+        # Only when the body raised. Ending whatever capture is active instead would end an enclosing one (the graph
+        # report fixture's, say) after this context's own capture had already ended.
         if capture_open:
             try:
                 end_graph_capture()
-            except Exception:
-                pass
+            except Exception as exception:
+                # Finalizing the capture threw. It has still ended; the body's own error is the one to raise.
+                logger.warning(f"full_graph_capture could not end its graph capture: {exception}")
         if not prev_buffer_tracing:
             disable_detailed_buffer_tracing()
         if not prev_stack_traces:

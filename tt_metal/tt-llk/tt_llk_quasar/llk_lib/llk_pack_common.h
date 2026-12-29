@@ -62,10 +62,29 @@ inline void _llk_pack_relu_config_(const ckernel::ReluConfig& relu_config = cker
 }
 
 /**
+ * @brief Enables or disables packer L1 accumulation for the selected packer.
+ *
+ * @tparam PACK_SEL: Packer to configure, values = <p_pacr::PACK0/PACK1>
+ * @param l1_acc_en: True to enable L1 accumulation, false to disable.
+ */
+template <std::uint32_t PACK_SEL>
+inline void _llk_pack_set_l1_acc_(const bool l1_acc_en)
+{
+    if constexpr (PACK_SEL == p_pacr::PACK0)
+    {
+        cfg_rmw(THCON_PACKER0_REG0_L1_ACC_RMW, l1_acc_en);
+    }
+    else
+    {
+        cfg_rmw(THCON_PACKER1_REG0_L1_ACC_RMW, l1_acc_en);
+    }
+}
+
+/**
  * @brief Programs the packer input data format (THCON) for the selected packer and the packer ReLU (mode and threshold).
  *
  * L1 output encoding is not programmed here: it lives in buffer descriptors, which op inits
- * program via the per-TRISC allocator (see llk_bfd_alloc.h).
+ * program via the engine's fixed id (see ckernel_buf_desc.h).
  *
  * PACK1 instructions require autoloop setup: use _llk_pack_srcs_config_ / _llk_pack_srcs_ in
  * llk_srcs.h — do not drive Packer 1 via the llk_pack.h MOP APIs.
@@ -91,6 +110,7 @@ inline void _llk_pack_hw_configure_(const DataFormat pack_src_format, const cker
         cfg_rmw(THCON_PACKER1_REG0_IN_DATA_FORMAT_RMW, static_cast<std::uint8_t>(pack_src_format));
     }
     _llk_pack_relu_config_<PACK_SEL, EN_32BIT_DEST>(relu_config);
+    _llk_pack_set_l1_acc_<PACK_SEL>(false /*l1_acc_en*/);
 }
 
 /**
@@ -239,25 +259,6 @@ inline void _llk_pack_reduce_mask_clear_()
 }
 
 /**
- * @brief Enables or disables packer L1 accumulation for the selected packer.
- *
- * @tparam PACK_SEL: Packer to configure, values = <p_pacr::PACK0/PACK1>
- * @param l1_acc_en: True to enable L1 accumulation, false to disable.
- */
-template <std::uint32_t PACK_SEL>
-inline void _llk_pack_set_l1_acc_(const bool l1_acc_en)
-{
-    if constexpr (PACK_SEL == p_pacr::PACK0)
-    {
-        cfg_rmw(THCON_PACKER0_REG0_L1_ACC_RMW, l1_acc_en);
-    }
-    else
-    {
-        cfg_rmw(THCON_PACKER1_REG0_L1_ACC_RMW, l1_acc_en);
-    }
-}
-
-/**
  * All the following functions are added to enable Math <-> Pack synchronization
  * on destination register due to dest dvalid issue:
  * The following functions should be removed once the above issue is resolved
@@ -268,7 +269,7 @@ inline void _llk_pack_set_l1_acc_(const bool l1_acc_en)
  */
 inline void _llk_packer_wait_for_math_done_()
 {
-    TTI_SEMWAIT(p_stall::STALL_TDMA, p_stall::STALL_ON_ZERO, 0, semaphore::t6_sem(semaphore::MATH_PACK));
+    TTI_SEMWAIT(p_stall::STALL_TDMA | p_stall::STALL_SYNC, p_stall::STALL_ON_ZERO, 0, semaphore::t6_sem(semaphore::MATH_PACK));
 }
 
 /**
@@ -290,29 +291,23 @@ inline void _llk_packer_set_math_semaphore_()
  * @tparam PACK_SEL: Packer to configure, values = <p_pacr::PACK0/PACK1>
  * @tparam DST: Destination register buffering mode, values = <DstSync::SyncHalf/DstSync::SyncFull>
  * @tparam EN_32BIT_DEST: True if the math destination register is set to 32-bit mode, values = <true/false>
+ * @note Call @ref _llk_tile_regs_return_ first if this section is on loan.
+ * @note Kept noinline to save TRISC2 .text space.
  */
 template <std::uint32_t PACK_SEL, DstSync DST, bool EN_32BIT_DEST>
-inline void _llk_pack_dest_semaphore_section_done_()
+NOINLINE void _llk_pack_dest_semaphore_section_done_()
 {
     TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::NOTHING, p_stall::NOTHING, p_stall::PACK); // wait for pack to finish
 
-    // TODO: (RT) Addrmod here is dangerous, can be overwritten by other pack operations
-    //  Need to pick a addrmod, and assert no other math uses it
-    addr_mod_t {
-        .srca = {.incr = 0},
-        .srcb = {.incr = 0},
-        .dest = {.incr = 0},
-    }
-        .set(ADDR_MOD_7);
-
+    // ZEROACC with CLR_ALL or CLR_HALF ignores addr_mod so ADDR_MOD_0 is just a placeholder
     if constexpr (DST == DstSync::SyncFull)
     {
-        TTI_ZEROACC(p_zeroacc::CLR_ALL, EN_32BIT_DEST, 0, ADDR_MOD_7, 0);
+        TTI_ZEROACC(p_zeroacc::CLR_ALL, EN_32BIT_DEST, 0, ADDR_MOD_0, 0);
     }
     else
     {
         static_assert(DST == DstSync::SyncHalf);
-        TT_ZEROACC(p_zeroacc::CLR_HALF, EN_32BIT_DEST, 0, ADDR_MOD_7, dest_register_offset != 0);
+        TT_ZEROACC(p_zeroacc::CLR_HALF, EN_32BIT_DEST, 0, ADDR_MOD_0, dest_register_offset != 0);
     }
 
     // Tell math that it can write again

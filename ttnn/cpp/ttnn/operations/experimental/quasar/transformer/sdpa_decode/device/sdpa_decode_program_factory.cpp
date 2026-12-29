@@ -13,11 +13,11 @@
 #include <string>
 #include <vector>
 
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/constants.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include "ttnn/operation.hpp"
 #include "ttnn/metal_v2_artifacts.hpp"
@@ -458,7 +458,9 @@ ttnn::device_operation::ProgramArtifacts SdpaDecodeDeviceOperation::SdpaDecodePr
     // ========== Tile Configurations ==========
     const auto half_tile = tt::tt_metal::Tile({16, 32});
     const auto full_tile = tt::tt_metal::Tile({32, 32});
-    const bool use_half_tile = is_causal && num_q_heads <= 16 && q_df == tt::DataFormat::Float16_b;
+    // Disable 16x32 half tiles on Quasar: num_q_heads <= 16 (e.g. GPT-OSS-120B TP=8 with 8 Q / 1 KV
+    // heads per chip) hangs on ttsim when use_half_tile is true; full 32x32 tiles are numerically exact.
+    const bool use_half_tile = false;
     const auto q_tile = use_half_tile ? half_tile : full_tile;
     const auto k_tile = full_tile;
     const auto v_tile = full_tile;

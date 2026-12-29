@@ -5,23 +5,23 @@
 #include <tt_stl/fmt.hpp>
 #include <optional>
 #include "context/metal_env_accessor.hpp"
-#include "core_coord.hpp"
+#include <tt-metalium/vocabulary/core_coord.hpp>
 #include <common/TracyTTDeviceData.hpp>
-#include <device.hpp>
-#include <distributed.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/execution/distributed.hpp>
 #include "llrt/core_descriptor.hpp"
 #include "llrt/hal.hpp"
-#include "mesh_device.hpp"
+#include "tt-metalium/mesh/mesh_device.hpp"
 #include "impl/threading/thread_pool.hpp"
 #include "internal/profiler/event_metadata.hpp"
 #include "distributed/fd_mesh_command_queue.hpp"
-#include <host_api.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <enchantum/enchantum.hpp>
 #include <nlohmann/json.hpp>
 #include <stack>
 #include <tracy/TracyTTDevice.hpp>
-#include <tt_metal.hpp>
-#include "tt_metal_profiler.hpp"
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include "impl/profiler/tt_metal_profiler.hpp"
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
@@ -37,7 +37,7 @@
 #include "dispatch/data_collection.hpp"
 #include "impl/dispatch/dispatch_core_common.hpp"
 #include "profiler_analysis.hpp"
-#include "hal_types.hpp"
+#include <tt-metalium/vocabulary/hal_types.hpp>
 #include "hostdev/profiler_common.h"
 #include "llrt.hpp"
 #include <tt-logger/tt-logger.hpp>
@@ -48,7 +48,7 @@
 #include "profiler_state_manager.hpp"
 #include "tools/profiler/noc_event_profiler_utils.hpp"
 #include "tracy/Tracy.hpp"
-#include "profiler_types.hpp"
+#include "impl/profiler/profiler_types.hpp"
 #include "common/tt_backend_api_types.hpp"
 #include "common/filesystem_utils.hpp"
 #include "context/metal_context.hpp"
@@ -576,7 +576,7 @@ tt::umd::CoreCoord translateNocCoordinatesToNoc0(
             // Check for noc 0 coord and return
             return soc_desc.get_coord_at(c, CoordSystem::NOC0);
         }  // soc desc is not created with noc1 mapping by default  so will have to manually convert to noc0
-        CoreCoord noc0_coord(soc_desc.grid_size.x - 1 - c.x, soc_desc.grid_size.y - 1 - c.y);
+        CoreCoord noc0_coord(soc_desc.get_grid_size().x - 1 - c.x, soc_desc.get_grid_size().y - 1 - c.y);
         // Check for noc 0 coord and return
         return soc_desc.get_coord_at(noc0_coord, CoordSystem::NOC0);
 
@@ -3046,7 +3046,7 @@ bool DeviceProfiler::pollDebugDumpResults(
 
 bool getDeviceProfilerState(MetalEnvImpl& env) {
     // Device profiler cannot be enabled on mock device.
-    if (env.get_cluster().is_mock_or_emulated()) {
+    if (env.get_cluster().get_target_device_type() == tt::TargetDevice::Mock) {
         return false;
     }
 

@@ -5,21 +5,27 @@
 #include "copy_device_operation.hpp"
 
 #include <cmath>
-#include <map>
-#include <string>
 #include <vector>
 
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/program_descriptors.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/math.hpp>
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/compute_hardware_config.hpp>
+#include <tt-metalium/workload/specification/dataflow_buffer_spec.hpp>
+#include <tt-metalium/workload/specification/kernel_spec.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/workload/specification/tensor_parameter.hpp>
+
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
 namespace ttnn::prim {
 
 using namespace tt::constants;
 using namespace tt::tt_metal;
+
+namespace m2 = tt::tt_metal;
 
 namespace {
 
@@ -34,26 +40,18 @@ constexpr const char* KERNEL_WRITER_UNARY_START_ID =
 constexpr const char* KERNEL_WRITER_RM_SHARDED =
     "ttnn/cpp/ttnn/operations/data_movement/copy/device/kernels/writer_unary_stick_start_id.cpp";
 constexpr const char* KERNEL_WRITER_RM_INTERLEAVED =
-    "ttnn/cpp/ttnn/kernel/dataflow/writer_unary_stick_layout_interleaved_start_id.cpp";
-constexpr const char* KERNEL_COMPUTE_ELTWISE_COPY = "ttnn/cpp/ttnn/kernel/compute/eltwise_copy.cpp";
-
-void append_defines(KernelDescriptor& kd, const std::map<std::string, std::string>& kernel_defines) {
-    kd.defines.reserve(kd.defines.size() + kernel_defines.size());
-    for (const auto& [k, v] : kernel_defines) {
-        kd.defines.emplace_back(k, v);
-    }
-}
+    "ttnn/cpp/ttnn/kernel/dataflow/writer_unary_stick_layout_interleaved_start_id_metal2.cpp";
+constexpr const char* KERNEL_COMPUTE_ELTWISE_COPY =
+    "ttnn/cpp/ttnn/operations/data_movement/sharded/device/kernels/compute/eltwise_copy_metal2.cpp";
 
 }  // namespace
 
-ProgramDescriptor CopyDeviceOperation::SameMemoryConfig::create_descriptor(
+ttnn::device_operation::ProgramArtifacts CopyDeviceOperation::SameMemoryConfig::create_program_artifacts(
     const operation_attributes_t& operation_attributes,
     const tensor_args_t& tensor_args,
     tensor_return_value_t& output) {
     const Tensor& input = tensor_args.input;
     const bool backwards = operation_attributes.backwards;
-
-    ProgramDescriptor desc;
 
     const bool tilized = output.layout() == Layout::TILE;
     const bool sharded = input.memory_config().memory_layout() != TensorMemoryLayout::INTERLEAVED;
@@ -88,72 +86,89 @@ ProgramDescriptor CopyDeviceOperation::SameMemoryConfig::create_descriptor(
         [num_cores, all_cores, core_group_1, core_group_2, num_units_per_core_group_1, num_units_per_core_group_2] =
             split_work_to_cores(compute_with_storage_grid_size, num_units);
 
-    const uint32_t src0_cb_index = tt::CBIndex::c_0;
+    const m2::DFBSpecName IN{"in"};    // legacy c_0
+    const m2::DFBSpecName OUT{"out"};  // legacy c_16, only when converting dtype
+    const m2::TensorParamName INPUT{"input"};
+    const m2::TensorParamName OUTPUT{"output"};
+    const m2::KernelSpecName READER{"reader"};
+    const m2::KernelSpecName WRITER{"writer"};
+    const m2::KernelSpecName COMPUTE{"compute"};
+
     const uint32_t num_input_units = 2;
     const uint32_t input_alignment = input.mesh_buffer().alignment();
     const uint32_t aligned_input_unit_size = tt::align(input_unit_size, input_alignment);
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = num_input_units * aligned_input_unit_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(src0_cb_index),
-            .data_format = input_cb_data_format,
-            .page_size = aligned_input_unit_size,
-        }}},
-    });
+    m2::Group<m2::DataflowBufferSpec> dataflow_buffers{m2::DataflowBufferSpec{
+        .unique_id = IN,
+        .entry_size = aligned_input_unit_size,
+        .num_entries = num_input_units,
+        .data_format_metadata = input_cb_data_format,
+    }};
 
-    uint32_t output_cb_index = src0_cb_index;  // same as input cb
     if (convert_dtype) {
-        output_cb_index = tt::CBIndex::c_16;
         const uint32_t num_output_units = 2;
         const uint32_t output_alignment = output.mesh_buffer().alignment();
         const uint32_t aligned_output_unit_size = tt::align(output_unit_size, output_alignment);
-        desc.cbs.push_back(CBDescriptor{
-            .total_size = num_output_units * aligned_output_unit_size,
-            .core_ranges = all_cores,
-            .format_descriptors = {{CBFormatDescriptor{
-                .buffer_index = static_cast<uint8_t>(output_cb_index),
-                .data_format = output_cb_data_format,
-                .page_size = aligned_output_unit_size,
-            }}},
+        dataflow_buffers.push_back(m2::DataflowBufferSpec{
+            .unique_id = OUT,
+            .entry_size = aligned_output_unit_size,
+            .num_entries = num_output_units,
+            .data_format_metadata = output_cb_data_format,
         });
     }
 
-    Buffer* src_buffer = input.buffer();
-    Buffer* dst_buffer = output.buffer();
-
-    KernelDescriptor::CompileTimeArgs reader_compile_time_args;
-    KernelDescriptor::CompileTimeArgs writer_compile_time_args;
-    if (tilized) {
-        writer_compile_time_args = {static_cast<uint32_t>(output_cb_index)};
-    } else {
-        reader_compile_time_args = {static_cast<uint32_t>(src0_cb_index), static_cast<uint32_t>(input_unit_size)};
-        writer_compile_time_args = {static_cast<uint32_t>(output_cb_index), static_cast<uint32_t>(output_unit_size)};
-    }
-    std::map<std::string, std::string> kernel_defines;
-    TensorAccessorArgs(*src_buffer).append_to(reader_compile_time_args);
-    TensorAccessorArgs(*dst_buffer).append_to(writer_compile_time_args);
+    m2::KernelSpec::CompilerOptions::Defines kernel_defines;
     if (backwards) {
         kernel_defines["BACKWARDS"] = "1";
     }
 
-    KernelDescriptor reader_desc;
-    reader_desc.kernel_source =
-        tilized ? KERNEL_READER_UNARY_START_ID : (sharded ? KERNEL_READER_RM_SHARDED : KERNEL_READER_RM_INTERLEAVED);
-    reader_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    reader_desc.core_ranges = all_cores;
-    reader_desc.compile_time_args = std::move(reader_compile_time_args);
-    append_defines(reader_desc, kernel_defines);
-    reader_desc.config = ReaderConfigDescriptor{};
+    m2::Group<std::string> reader_rta_names;
+    m2::Group<std::string> writer_rta_names;
+    if (tilized) {
+        reader_rta_names = {"num_tiles", "start_id"};
+        writer_rta_names = {"num_tiles", "start_id"};
+    } else if (sharded) {
+        reader_rta_names = {"stick_size", "num_sticks", "start_id", "num_shards"};
+        writer_rta_names = {"stick_size", "num_sticks", "start_id", "num_shards"};
+    } else {
+        reader_rta_names = {"stick_size", "num_sticks", "start_id"};
+        writer_rta_names = {"stick_size", "num_sticks", "start_id"};
+    }
 
-    KernelDescriptor writer_desc;
-    writer_desc.kernel_source =
-        tilized ? KERNEL_WRITER_UNARY_START_ID : (sharded ? KERNEL_WRITER_RM_SHARDED : KERNEL_WRITER_RM_INTERLEAVED);
-    writer_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    writer_desc.core_ranges = all_cores;
-    writer_desc.compile_time_args = std::move(writer_compile_time_args);
-    append_defines(writer_desc, kernel_defines);
-    writer_desc.config = WriterConfigDescriptor{};
+    m2::KernelSpec reader{
+        .unique_id = READER,
+        .source = tilized ? KERNEL_READER_UNARY_START_ID
+                          : (sharded ? KERNEL_READER_RM_SHARDED : KERNEL_READER_RM_INTERLEAVED),
+        .compiler_options = {.defines = kernel_defines},
+        .dfb_bindings =
+            {
+                m2::DFBBinding{
+                    .dfb_spec_name = IN, .accessor_name = "in0", .endpoint_type = m2::DFBEndpointType::PRODUCER},
+            },
+        .tensor_bindings = {m2::TensorBinding{.tensor_parameter_name = INPUT, .accessor_name = "src"}},
+        .runtime_arg_schema = {.runtime_arg_names = std::move(reader_rta_names)},
+        .hw_config = ttnn::create_reader_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true),
+    };
+
+    m2::KernelSpec writer{
+        .unique_id = WRITER,
+        .source = tilized ? KERNEL_WRITER_UNARY_START_ID
+                          : (sharded ? KERNEL_WRITER_RM_SHARDED : KERNEL_WRITER_RM_INTERLEAVED),
+        .compiler_options = {.defines = kernel_defines},
+        .dfb_bindings =
+            {
+                m2::DFBBinding{
+                    .dfb_spec_name = convert_dtype ? OUT : IN,
+                    .accessor_name = "out0",
+                    .endpoint_type = m2::DFBEndpointType::CONSUMER},
+            },
+        .tensor_bindings = {m2::TensorBinding{.tensor_parameter_name = OUTPUT, .accessor_name = "dst"}},
+        .runtime_arg_schema = {.runtime_arg_names = std::move(writer_rta_names)},
+        .hw_config = ttnn::create_writer_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true),
+    };
+
+    m2::KernelRunArgs reader_run_args{.kernel = READER};
+    m2::KernelRunArgs writer_run_args{.kernel = WRITER};
+    m2::KernelRunArgs compute_run_args{.kernel = COMPUTE};
 
     uint32_t start_id = backwards ? num_units - 1 : 0;
 
@@ -165,31 +180,26 @@ ProgramDescriptor CopyDeviceOperation::SameMemoryConfig::create_descriptor(
         const uint32_t num_units_per_core = i < g1_numcores ? num_units_per_core_group_1 : num_units_per_core_group_2;
 
         if (tilized) {
-            KernelDescriptor::RTArgList reader_ra;
-            reader_ra.push_back(src_buffer);
-            reader_ra.push_back(num_units_per_core);
-            reader_ra.push_back(start_id);
-            KernelDescriptor::RTArgList writer_ra;
-            writer_ra.push_back(dst_buffer);
-            writer_ra.push_back(num_units_per_core);
-            writer_ra.push_back(start_id);
-            reader_desc.emplace_runtime_args(core, reader_ra);
-            writer_desc.emplace_runtime_args(core, writer_ra);
+            m2::AddRuntimeArgsForNode(
+                reader_run_args.runtime_arg_values, core, {{"num_tiles", num_units_per_core}, {"start_id", start_id}});
+            m2::AddRuntimeArgsForNode(
+                writer_run_args.runtime_arg_values, core, {{"num_tiles", num_units_per_core}, {"start_id", start_id}});
         } else {
-            KernelDescriptor::RTArgList reader_ra;
-            reader_ra.push_back(src_buffer);
-            reader_ra.push_back(input_unit_size);
-            reader_ra.push_back(num_units_per_core);
-            reader_ra.push_back(start_id);
-            reader_ra.push_back(full_input_row / input_unit_size);
-            KernelDescriptor::RTArgList writer_ra;
-            writer_ra.push_back(dst_buffer);
-            writer_ra.push_back(output_unit_size);
-            writer_ra.push_back(num_units_per_core);
-            writer_ra.push_back(start_id);
-            writer_ra.push_back(full_output_row / output_unit_size);
-            reader_desc.emplace_runtime_args(core, reader_ra);
-            writer_desc.emplace_runtime_args(core, writer_ra);
+            m2::AddRuntimeArgsForNode(
+                reader_run_args.runtime_arg_values,
+                core,
+                {{"stick_size", input_unit_size}, {"num_sticks", num_units_per_core}, {"start_id", start_id}});
+            m2::AddRuntimeArgsForNode(
+                writer_run_args.runtime_arg_values,
+                core,
+                {{"stick_size", output_unit_size}, {"num_sticks", num_units_per_core}, {"start_id", start_id}});
+            if (sharded) {
+                reader_run_args.runtime_arg_values["num_shards"][core] = full_input_row / input_unit_size;
+                writer_run_args.runtime_arg_values["num_shards"][core] = full_output_row / output_unit_size;
+            }
+        }
+        if (convert_dtype) {
+            compute_run_args.runtime_arg_values["per_core_tile_cnt"][core] = num_units_per_core;
         }
         if (backwards) {
             start_id -= num_units_per_core;
@@ -198,30 +208,50 @@ ProgramDescriptor CopyDeviceOperation::SameMemoryConfig::create_descriptor(
         }
     }
 
-    desc.kernels.push_back(std::move(reader_desc));
-    desc.kernels.push_back(std::move(writer_desc));
-
+    m2::Group<m2::KernelSpec> kernels{std::move(reader), std::move(writer)};
+    m2::Group<m2::KernelSpecName> work_unit_kernels{READER, WRITER};
     if (convert_dtype) {
-        KernelDescriptor compute_g1;
-        compute_g1.kernel_source = KERNEL_COMPUTE_ELTWISE_COPY;
-        compute_g1.source_type = KernelDescriptor::SourceType::FILE_PATH;
-        compute_g1.core_ranges = core_group_1;
-        compute_g1.compile_time_args = {num_units_per_core_group_1};
-        compute_g1.config = ComputeConfigDescriptor{};
-        desc.kernels.push_back(std::move(compute_g1));
-
-        if (!core_group_2.ranges().empty()) {
-            KernelDescriptor compute_g2;
-            compute_g2.kernel_source = KERNEL_COMPUTE_ELTWISE_COPY;
-            compute_g2.source_type = KernelDescriptor::SourceType::FILE_PATH;
-            compute_g2.core_ranges = core_group_2;
-            compute_g2.compile_time_args = {num_units_per_core_group_2};
-            compute_g2.config = ComputeConfigDescriptor{};
-            desc.kernels.push_back(std::move(compute_g2));
-        }
+        // ComputeHardwareConfig's defaults match the legacy ComputeConfigDescriptor{}; legacy compute builds at O3.
+        kernels.push_back(m2::KernelSpec{
+            .unique_id = COMPUTE,
+            .source = KERNEL_COMPUTE_ELTWISE_COPY,
+            .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
+            .dfb_bindings =
+                {
+                    m2::DFBBinding{
+                        .dfb_spec_name = IN, .accessor_name = "in", .endpoint_type = m2::DFBEndpointType::CONSUMER},
+                    m2::DFBBinding{
+                        .dfb_spec_name = OUT, .accessor_name = "out", .endpoint_type = m2::DFBEndpointType::PRODUCER},
+                },
+            .runtime_arg_schema = {.runtime_arg_names = {"per_core_tile_cnt"}},
+            .hw_config = m2::ComputeHardwareConfig{},
+        });
+        work_unit_kernels.push_back(COMPUTE);
     }
 
-    return desc;
+    m2::ProgramSpec spec{
+        .name = "copy_same_memory_config",
+        .kernels = std::move(kernels),
+        .dataflow_buffers = std::move(dataflow_buffers),
+        .tensor_parameters =
+            {
+                m2::TensorParameter{.unique_id = INPUT, .spec = input.tensor_spec()},
+                m2::TensorParameter{.unique_id = OUTPUT, .spec = output.tensor_spec()},
+            },
+        .work_units = {m2::WorkUnitSpec{
+            .name = "main", .kernels = std::move(work_unit_kernels), .target_nodes = all_cores}},
+    };
+
+    m2::ProgramRunArgs run_params;
+    run_params.kernel_run_args.push_back(std::move(reader_run_args));
+    run_params.kernel_run_args.push_back(std::move(writer_run_args));
+    if (convert_dtype) {
+        run_params.kernel_run_args.push_back(std::move(compute_run_args));
+    }
+    run_params.tensor_args.emplace(INPUT, m2::TensorArgument{input.mesh_tensor()});
+    run_params.tensor_args.emplace(OUTPUT, m2::TensorArgument{output.mesh_tensor()});
+
+    return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_params)};
 }
 
 }  // namespace ttnn::prim

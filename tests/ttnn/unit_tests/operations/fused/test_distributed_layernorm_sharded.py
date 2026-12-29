@@ -30,7 +30,7 @@ from loguru import logger
 from tt_py_test_utils_common.utility_functions import (
     skip_for_wormhole_b0,
 )
-from tests.ttnn.utils_for_testing import assert_numeric_metrics
+from tests.ttnn.utils_for_testing import assert_numeric_metrics, merge_gate_subset
 from tests.ttnn.unit_tests.operations.fused.sharded_test_utils import (
     make_sharded_norm_mem_config,
     to_poisoned_sharded,
@@ -161,10 +161,18 @@ def run_pre_allgather_layernorm(
 
 
 @pytest.mark.parametrize("is_rmsnorm", [True, False])
-@pytest.mark.parametrize("seed", [0, 1234])
-@pytest.mark.parametrize("input_width", [2048])
-@pytest.mark.parametrize("num_devices", [4, 8])
-@pytest.mark.parametrize("input_df", [ttnn.bfloat8_b, ttnn.bfloat16])
+# Seed 0, 4 devices, bf16. Both RMS and both residual.
+@pytest.mark.parametrize(
+    *merge_gate_subset(
+        {
+            "input_df": [ttnn.bfloat8_b, ttnn.bfloat16],
+            "num_devices": [4, 8],
+            "input_width": [2048],
+            "seed": [0, 1234],
+        },
+        keep=lambda seed, num_devices, input_df, **_: seed == 0 and num_devices == 4 and input_df == ttnn.bfloat16,
+    )
+)
 @pytest.mark.parametrize(("mean", "std"), ([0, 1],))
 @pytest.mark.parametrize("core_grid", ((8, 4),))
 @pytest.mark.parametrize(("min_pcc_ex", "max_atol_ex"), [(0.9997, 0.01)])
@@ -777,10 +785,9 @@ def _run_simulated_distributed_norm_pre_all_gather_stats(device, is_rmsnorm, w, 
     """Single-device distributed pre-all-gather stats over a non-tile-aligned width.
 
     Checks the per-shard statistics directly (E[x] and E[x^2]) rather than the full pre + post
-    pipeline, so it isolates the pre-all-gather reduction and avoids the unrelated single-core
-    post-all-gather hang (see _SIMULATED_DISTRIBUTED_POST_ALL_GATHER_HANG). The statistics must be
-    reduced over the logical width only; the implicit tile padding is poisoned so any inclusion of the
-    padded columns is observable.
+    pipeline, so it isolates the pre-all-gather reduction. The statistics must be reduced over the
+    logical width only; the implicit tile padding is poisoned so any inclusion of the padded columns
+    is observable.
     """
     torch.manual_seed(0)
     h = 32
@@ -838,23 +845,12 @@ def _run_simulated_distributed_norm_pre_all_gather_stats(device, is_rmsnorm, w, 
         )
 
 
-# The single-core (1x1 grid) simulated distributed post-all-gather flow hangs waiting on the
-# cb_ex_global multicast. It reproduces for both tile-aligned and non-tile-aligned widths, so the hang
-# is a distributed post-all-gather issue independent of non-tile-aligned padding handling. run=False
-# keeps the hang from stalling CI.
-_SIMULATED_DISTRIBUTED_POST_ALL_GATHER_HANG = (
-    "Single-core simulated distributed post-all-gather hangs on the cb_ex_global multicast. Issue #48661"
-)
-
-
-@pytest.mark.xfail(reason=_SIMULATED_DISTRIBUTED_POST_ALL_GATHER_HANG, run=False)
 @pytest.mark.parametrize("is_rmsnorm", [True, False])
 @pytest.mark.parametrize("w", [64, 128])
 @pytest.mark.parametrize("eps", [1e-6])
 def test_simulated_distributed_norm_tile_aligned_width(device, is_rmsnorm, w, eps):
-    """Tile-aligned single-core widths through the full pipeline. Shows the post-all-gather hang
-    affects tile-aligned widths too, not just non-tile-aligned ones (see
-    _SIMULATED_DISTRIBUTED_POST_ALL_GATHER_HANG).
+    """Tile-aligned single-core (1x1 grid) widths through the full pipeline. On one core the
+    post-all-gather sender is the only core of its multicast group.
     """
     _run_simulated_distributed_norm(device, is_rmsnorm, w, eps)
 
@@ -864,20 +860,19 @@ def test_simulated_distributed_norm_tile_aligned_width(device, is_rmsnorm, w, ep
 @pytest.mark.parametrize("eps", [1e-6])
 def test_simulated_distributed_norm_pre_all_gather_non_tile_aligned_width(device, is_rmsnorm, w, eps):
     """Non-tile-aligned single-core widths, for both norms. Checks the pre-all-gather per-shard
-    statistics directly rather than the full pipeline, because the single-core post-all-gather hangs
-    (see _SIMULATED_DISTRIBUTED_POST_ALL_GATHER_HANG).
+    statistics directly, so a failure points at the pre-all-gather reduction and not at the
+    post-all-gather stage.
     """
     _run_simulated_distributed_norm_pre_all_gather_stats(device, is_rmsnorm, w, eps)
 
 
-@pytest.mark.xfail(reason=_SIMULATED_DISTRIBUTED_POST_ALL_GATHER_HANG, run=False)
 @pytest.mark.parametrize("is_rmsnorm", [True, False])
 @pytest.mark.parametrize("w", [40, 72, 200])
 @pytest.mark.parametrize("eps", [1e-6])
 def test_simulated_distributed_norm_non_tile_aligned_width(device, is_rmsnorm, w, eps):
-    """Non-tile-aligned single-core widths through the full pipeline. Does not run: the single-core
-    post-all-gather hangs (see _SIMULATED_DISTRIBUTED_POST_ALL_GATHER_HANG). The pre-all-gather padding
-    exclusion is verified directly by test_simulated_distributed_norm_pre_all_gather_non_tile_aligned_width.
+    """Non-tile-aligned single-core (1x1 grid) widths through the full pipeline. The pre-all-gather
+    padding exclusion is also verified directly by
+    test_simulated_distributed_norm_pre_all_gather_non_tile_aligned_width.
     """
     _run_simulated_distributed_norm(device, is_rmsnorm, w, eps)
 

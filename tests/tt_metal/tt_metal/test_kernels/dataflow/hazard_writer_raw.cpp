@@ -13,7 +13,6 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "experimental/kernel_args.h"
-#include "c_tensix_core.h"
 #include "internal/local_mem/address_access.h"
 
 void kernel_main() {
@@ -24,15 +23,20 @@ void kernel_main() {
     Scratchpad<uint32_t> pad(scratch::pad);
 
     const uint32_t n = pad.size();
-    for (uint32_t i = 0; i < n; i++) {
-        pad[i] = pattern;
+    {
+        auto lock = pad.scoped_lock(0, n);
+        for (uint32_t i = 0; i < n; i++) {
+            pad[i] = pattern;
+        }
     }
-    asm("fence");  // ensure the L1 writes land before the NoC reads them
+    // The stores must reach L1 before the NoC reads the scratchpad. A fence doesn't ensure that (it is a no-op on
+    // Wormhole, and on Blackhole it only drains the store queue). Read back the last stored word and use the value:
+    // the load is answered only after the store lands, and the next instruction waits for the load.
+    const uint32_t last = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(&pad[n - 1]);
+    asm volatile("addi x0, %0, 0" ::"r"(last) : "memory");
 
     if (stall_cycles) {
-        const uint64_t end = c_tensix_core::read_wall_clock() + stall_cycles;
-        while (c_tensix_core::read_wall_clock() < end) {
-        }
+        riscv_wait(stall_cycles);
     }
 
     // Vanilla C NoC path: build the interleaved-DRAM NoC address for page 0 (bank 0, offset 0) and push the

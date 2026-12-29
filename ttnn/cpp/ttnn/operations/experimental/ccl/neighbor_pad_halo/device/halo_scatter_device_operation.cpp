@@ -5,7 +5,7 @@
 #include "halo_scatter_device_operation_types.hpp"
 #include "halo_scatter_program_factory.hpp"
 
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 
 using namespace tt::tt_metal;
 
@@ -63,7 +63,7 @@ ttsl::hash::hash_t NpHaloScatterDeviceOperation::compute_program_hash(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
     const auto& x = tensor_args.interior_src;
     return operation::hash_operation<NpHaloScatterDeviceOperation>(
-        args, x.dtype(), x.memory_config(), x.logical_shape());
+        args, x.dtype(), x.memory_config(), x.logical_shape(), tensor_args.compact_buffer.tensor_spec());
 }
 
 }  // namespace ttnn::experimental::prim

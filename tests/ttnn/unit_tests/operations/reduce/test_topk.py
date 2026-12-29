@@ -4,6 +4,8 @@
 
 from tt_py_test_utils_common.topk_test_utils import TEST_PADDING_VALUE, UINT16_MAX, run_topk_test
 
+import math
+
 import pytest
 
 pytestmark = pytest.mark.use_module_device
@@ -1562,3 +1564,85 @@ def test_topk_stable_float32_signed_zero(largest, device):
     # torch.eq treats -0.0 == 0.0, so the values check is sign-insensitive by design.
     assert_equal(golden_values, ttnn_torch_values)
     assert_equal(order, ttnn_torch_indices)
+
+
+@pytest.mark.parametrize(
+    "shape, dim, k, message",
+    [
+        ((64,), -1, 4, "needs an input of rank 2 to 4"),
+        ((1, 1, 1, 1, 64), -1, 4, "needs an input of rank 2 to 4"),
+        ((1, 1, 64, 32), -2, 4, "needs dim to be the last dimension"),
+        ((1, 1, 1, 64), -1, 0, "needs k > 0 and a non-empty input"),
+    ],
+    ids=["rank1", "rank5", "not_last_dim", "k0"],
+)
+def test_topk_prefetcher_signal_rejects_unsignalable_calls(device, expect_error, shape, dim, k, message):
+    """prefetcher_signal_id is raised by the device op's one output writer, so calls whose indices another op
+    produces or rewrites are rejected before anything runs (and before the prefetcher is consulted)."""
+    tt_input = ttnn.from_torch(torch.randn(shape), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    with expect_error(RuntimeError, message):
+        ttnn.topk(tt_input, k=k, dim=dim, prefetcher_signal_id=0)
+
+
+def test_topk_prefetcher_signal_needs_a_running_prefetcher(device, expect_error):
+    tt_input = ttnn.from_torch(torch.randn(1, 1, 1, 64), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    with expect_error(RuntimeError, "before StartTensorPrefetcher"):
+        ttnn.topk(tt_input, k=4, prefetcher_signal_id=0)
+
+
+@pytest.mark.parametrize("shape", [(1, 64), (2, 3, 64), (1, 1, 1, 64)], ids=["2d", "3d", "4d"])
+def test_topk_trims_k_in_place_for_ranks_2_to_4(device, shape):
+    """A k below the tile width is a logical width change on the buffer the device op wrote, for ranks 2 to 4
+    alike, and returns what torch.topk does."""
+    torch.manual_seed(0)
+    # Each row a permutation of 0..63: exact in bfloat16 and free of ties, so the indices are unique.
+    rows = math.prod(shape[:-1])
+    torch_input = torch.stack([torch.randperm(shape[-1]) for _ in range(rows)]).reshape(shape).to(torch.bfloat16)
+    tt_input = ttnn.from_torch(torch_input, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    k = 5
+    tt_values, tt_indices = ttnn.topk(tt_input, k=k, dim=-1)
+    expected_values, expected_indices = torch.topk(torch_input, k=k, dim=-1)
+    assert list(tt_values.shape) == list(expected_values.shape)
+    assert list(tt_indices.shape) == list(expected_indices.shape)
+    assert torch.equal(ttnn.to_torch(tt_values), expected_values)
+    assert torch.equal(ttnn.to_torch(tt_indices).to(torch.int64), expected_indices)
+
+
+@pytest.mark.parametrize("width", [40, 60, 64])
+@pytest.mark.parametrize("largest", [True, False])
+@pytest.mark.parametrize("preallocated", [False, True], ids=["new_outputs", "preallocated_outputs"])
+def test_topk_bfloat8_b_width_not_multiple_of_16(device, width, largest, preallocated):
+    """BFLOAT8_B shares one exponent per 16 values of a row, so the +/-inf fill of a partly padded block used to
+    encode as 0: every value has the wrong sign for 0 to lose, so a lost fill shows up as zeros in the result."""
+    torch.manual_seed(0)
+    sign = -1.0 if largest else 1.0
+    torch_input = sign * (torch.rand(1, 1, 32, width) * 4 + 1)
+    input_tensor = ttnn.from_torch(torch_input, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device)
+    on_device = ttnn.to_torch(input_tensor).float()
+    expected = torch.topk(on_device, 8, dim=-1, largest=largest)
+
+    if preallocated:
+        values = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 32, 8]), ttnn.bfloat8_b, ttnn.TILE_LAYOUT, device)
+        indices = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 32, 8]), ttnn.uint16, ttnn.TILE_LAYOUT, device)
+        ttnn.topk(input_tensor, 8, dim=-1, largest=largest, output_tensor=(values, indices))
+    else:
+        values, indices = ttnn.topk(input_tensor, 8, dim=-1, largest=largest)
+
+    assert values.dtype == ttnn.bfloat8_b
+    assert torch.equal(ttnn.to_torch(values).float(), expected.values)
+    gathered = torch.gather(on_device, -1, ttnn.to_torch(indices).long())
+    assert torch.equal(gathered, expected.values)
+
+
+def test_topk_bfloat8_b_rejects_preallocated_values_of_other_dtype(device, expect_error):
+    """The BFLOAT8_B selection on a BFLOAT16 copy checks the caller's values dtype before it writes any output."""
+    input_tensor = ttnn.from_torch(
+        torch.rand(1, 1, 32, 60), dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device
+    )
+    values = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 32, 8]), ttnn.bfloat16, ttnn.TILE_LAYOUT, device)
+    indices = ttnn.from_torch(
+        torch.full((1, 1, 32, 8), 7, dtype=torch.int32), dtype=ttnn.uint16, layout=ttnn.TILE_LAYOUT, device=device
+    )
+    with expect_error(RuntimeError, "Preallocated output tensor dtype must match input tensor dtype"):
+        ttnn.topk(input_tensor, 8, dim=-1, output_tensor=(values, indices))
+    assert torch.equal(ttnn.to_torch(indices).to(torch.int32), torch.full((1, 1, 32, 8), 7, dtype=torch.int32))

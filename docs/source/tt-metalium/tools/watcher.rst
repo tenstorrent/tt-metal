@@ -27,9 +27,14 @@ Enable the Watcher by setting the following environment variables:
 
 .. code-block::
 
-   export TT_METAL_WATCHER=120        # the number of seconds between Watcher updates (longer is less invasive)
-   export TT_METAL_WATCHER_APPEND=1   # optional: append to the end of the existing log file (vs creating a new file)
-   export TT_METAL_WATCHER_DUMP_ALL=1 # optional: dump all state including unsafe state
+   export TT_METAL_WATCHER=120            # the number of seconds between Watcher updates (longer is less invasive)
+   export TT_METAL_WATCHER_APPEND=1       # optional: append to the end of the existing log file (vs creating a new file)
+   export TT_METAL_WATCHER_DUMP_ALL=1     # optional: dump all state including unsafe state
+   export TT_METAL_WATCHER_TEXT_START=1   # optional: log per-RISC kernel text start addresses (worker cores only)
+   export TT_METAL_WATCHER_SKIP_LOGGING=1 # optional: write the log to /dev/null instead of the log file
+
+A ``TT_METAL_WATCHER`` value that contains ``ms`` (for example ``TT_METAL_WATCHER=500ms``) is in milliseconds; any
+other value is in seconds.
 
 Note that ``TT_METAL_WATCHER_DUMP_ALL`` dumps state that can lead to a hang when a kernel is running.  Only set this if
 needed and use a time interval large enough to ensure the kernel is stopped when the Watcher polls.
@@ -49,6 +54,10 @@ Watcher features can be disabled individually using the following environment va
    export TT_METAL_WATCHER_DISABLE_STACK_USAGE=1
    export TT_METAL_WATCHER_DISABLE_ETH_LINK_STATUS=1
    export TT_METAL_WATCHER_DISABLE_CB_SANITIZE=1
+
+   # These two are parsed, but no kernel code checks them yet, so they have no effect today
+   export TT_METAL_WATCHER_DISABLE_SANITIZE_READ_ONLY_L1=1
+   export TT_METAL_WATCHER_DISABLE_SANITIZE_WRITE_ONLY_L1=1
 
    # This feature is opt-in, set the env var to enable it
    export TT_METAL_WATCHER_ENABLE_NOC_SANITIZE_LINKED_TRANSACTION=1
@@ -265,22 +274,22 @@ per RISC in the log. If a stack overflow is detected, the core will hang and an 
 Debug Delays
 ------------
 Watcher can insert NOC transaction delays for debugging purposes. These delays can be specified by
-transaction type and location. Environment variable ``TT_METAL_WATCHER_DELAY`` specifies the number
+transaction type and location. Environment variable ``TT_METAL_WATCHER_DEBUG_DELAY`` specifies the number
 of clock cycles to wait for. Similarly to DPRINT, the delay can be set for all cores, or a
-or a subset by setting environment variable ``TT_METAL_*_DEBUG_DELAY_CORES``: x,y OR (x1,y1),(x2,y2),(x3,y3) OR (x1,y1)-(x2,y2) OR all.
+subset by setting environment variable ``TT_METAL_*_DEBUG_DELAY_CORES``: x,y OR (x1,y1),(x2,y2),(x3,y3) OR (x1,y1)-(x2,y2) OR all.
 The * can be one of: READ, WRITE or ATOMIC indicating whether the delays will be inserted before read, write or atomic NOC
 transactions. Finally, the delay can be set for a specific RISCs (BRISC, NCRISC, TRISC0, TRISC1, TRISC2) through the
 environment variable ``TT_METAL_*_DEBUG_DELAY_RISCVS``: (one of: BR,NC,TR0,TR1,TR2); if not set, the delay
 is applied to all RISCs.
-Note that `TT_METAL_WATCHER` must be set and ``TT_METAL_WATCHER_DISABLE_NOC_SANITIZE`` must not be
+Note that ``TT_METAL_WATCHER`` must be set and ``TT_METAL_WATCHER_DISABLE_NOC_SANITIZE`` must not be
 set for the delays to be applied.
 
-For example, the following command will run test_eltwise_binary with a delay of 10 iterations added to both READ and WRITE
+For example, the following command will run the EltwiseBinaryAdd unit test with a delay of 10 iterations added to both READ and WRITE
 transactions on BRISC core at location 0,0:
 
 .. code-block::
 
-    TT_METAL_WATCHER=1 TT_METAL_WATCHER_DEBUG_DELAY=10 TT_METAL_READ_DEBUG_DELAY_CORES=0,0 TT_METAL_WRITE_DEBUG_DELAY_CORES=0,0 TT_METAL_READ_DEBUG_DELAY_RISCVS=BR TT_METAL_WRITE_DEBUG_DELAY_RISCVS=BR ./build/test/tt_metal/test_eltwise_binary
+    TT_METAL_WATCHER=1 TT_METAL_WATCHER_DEBUG_DELAY=10 TT_METAL_READ_DEBUG_DELAY_CORES=0,0 TT_METAL_WRITE_DEBUG_DELAY_CORES=0,0 TT_METAL_READ_DEBUG_DELAY_RISCVS=BR TT_METAL_WRITE_DEBUG_DELAY_RISCVS=BR ./build/test/tt_metal/unit_tests_legacy --gtest_filter=*EltwiseBinaryAdd
 
 Eth Link
 --------

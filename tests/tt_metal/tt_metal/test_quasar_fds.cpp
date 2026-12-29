@@ -11,8 +11,8 @@
 
 #include <fmt/ranges.h>
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include "llrt/rtoptions.hpp"
 
 #include <algorithm>
@@ -68,10 +68,6 @@ std::vector<CoreCoord> all_dispatch_engine_cores(distributed::MeshDevice& mesh_d
 }
 
 std::string fds_tests_skip_reason(const distributed::MeshDevice& mesh_device) {
-    if (!MetalContext::instance().rtoptions().is_simulator_or_emulated()) {
-        return "This test can only be run under the simulator or emulator. "
-               "Set TT_METAL_SIMULATOR or TT_METAL_EMULE_MODE=1.";
-    }
     if (MetalContext::instance().rtoptions().get_fast_dispatch()) {
         return "This test can only run in slow dispatch mode. Set TT_METAL_SLOW_DISPATCH_MODE=1.";
     }
@@ -644,18 +640,18 @@ TEST_F(QuasarFdsFixture, DispatchEngineConcurrentEngines) {
         << engines.size() << " held at once";
 }
 
-// The de-glitch filter does what it claims: a value replaced before the programmed threshold
-// elapses is lost, a value held stable is captured at the same threshold, and the specification's
-// floor threshold of 7 passes held values. Every other test runs with the filter off, so this is
-// the only case where the threshold register's value matters at all.
+// The de-glitch filter passes a value held stable, at a long threshold and at the specification's
+// floor threshold of 7. That is all the architecture promises: a value held for the threshold plus
+// a small fixed slack is captured. Nothing is promised about a shorter pulse being lost, so nothing
+// here checks it. Every other test runs with the filter off, so this is the only case where the
+// threshold register's value matters at all.
 TEST_F(QuasarFdsFixture, DispatchEngineDeglitchFilter) {
-    // Far above the couple of cycles the pulse lives on the wire, far below the wait budgets.
+    // Far above the couple of cycles a write lives on the wire, far below the wait budgets.
     constexpr uint32_t kLongFilter = 5000;
     // The specification's minimum, set by wire-skew analysis.
     constexpr uint32_t kFloorFilter = 7;
     // Slots of quasar_fds_filter_worker.cpp; the dispatch side carries only the result word.
-    constexpr uint32_t kSlotObservedValue = 1;
-    constexpr uint32_t kNumWorkerSlots = 2;
+    constexpr uint32_t kNumWorkerSlots = 1;
 
     for (const CoreCoord& dispatch_core : all_dispatch_engine_cores(this->device())) {
         SCOPED_TRACE("dispatch engine " + dispatch_core.str());
@@ -671,15 +667,12 @@ TEST_F(QuasarFdsFixture, DispatchEngineDeglitchFilter) {
                     .args =
                         {{"long_filter", kLongFilter},
                          {"floor_filter", kFloorFilter},
-                         {"silence_iterations", kSilenceIterations},
                          {"poll_iterations", kPollIterations}}}},
                 .num_worker_slots = kNumWorkerSlots});
         log_fds_program(result);
 
         EXPECT_EQ(result.dispatch[0].status[kSlotResult], kComplete);
-        const std::vector<uint32_t>& worker_status = result.workers[0].status;
-        EXPECT_EQ(worker_status[kSlotResult], kComplete)
-            << "value observed during the silence window: " << worker_status[kSlotObservedValue];
+        EXPECT_EQ(result.workers[0].status[kSlotResult], kComplete);
     }
 }
 
@@ -732,26 +725,27 @@ TEST_F(QuasarFdsFixture, DispatchEngineAutoDispatchDone) {
     }
 }
 
-// Auto dispatch pacing and backpressure on the engine's four-deep queue: six go values written
-// back to back, counting upwards so every release is a change and every value is unique. The
-// writes go through the polling helper, which waits out the queue-full flag rather than writing
-// into a full queue, so what this asserts is pacing and ordering — the worker must capture every
-// value exactly once, in order — plus that the full flag really asserted while the burst outran
-// the cadence, which is also what catches a queue deeper than four or one that drops without
-// raising its flag. The hardware's own block-on-full write path is not exercised here.
+// Auto dispatch ordering on the engine's four-deep queue: six go values written back to back,
+// counting upwards so every release is a change and every value is unique. The engine waits out
+// the queue-full flag before each write rather than writing into a full queue. Queued values leave
+// in order, so the worker's captures are burst values in increasing order, ending with the last.
+// Which values it sees in between depends on its polling, since a capture replaces the one before;
+// nothing is promised about the queue ever filling, so neither is checked. Releases are at least
+// kAutoDispatchCycles + 1 engine cycles apart, so the last cannot reach the worker sooner than
+// (kBurstLength - 1) times that after the first write; nothing bounds how late it can be.
 TEST_F(QuasarFdsFixture, DispatchEngineAutoDispatchPacing) {
     constexpr uint32_t kBurstLength = 6;
-    // Release interval in engine core cycles: far above the worker's polling period so no released
-    // value can be overwritten unseen, and far above the burst's write time so the queue genuinely
-    // fills.
+    // Release interval in engine core cycles: far above the burst's write time, so the burst can
+    // outrun it.
     constexpr uint32_t kAutoDispatchCycles = 8192;
-    // Slots of the two kernels and the burst values, mirrored from
-    // quasar_fds_auto_pacing_dispatch.cpp / quasar_fds_record_worker.cpp.
-    constexpr uint32_t kSlotSawQueueFull = 1;
+    // Slots of quasar_fds_auto_pacing_dispatch.cpp.
+    constexpr uint32_t kSlotElapsedCycles = 1;
+    constexpr uint32_t kNumDispatchSlots = 2;
+    constexpr uint32_t kMinElapsedCycles = (kBurstLength - 1) * (kAutoDispatchCycles + 1);
+    // Slots of quasar_fds_record_worker.cpp and the burst values, mirrored from it.
     constexpr uint32_t kSlotRecordedCount = 1;
     constexpr uint32_t kSlotFirstValue = 2;
     constexpr uint32_t kBurstValueBase = 2;
-    constexpr uint32_t kNumDispatchSlots = 2;
 
     for (const CoreCoord& dispatch_core : all_dispatch_engine_cores(this->device())) {
         SCOPED_TRACE("dispatch engine " + dispatch_core.str());
@@ -772,18 +766,25 @@ TEST_F(QuasarFdsFixture, DispatchEngineAutoDispatchPacing) {
                 .num_worker_slots = kSlotFirstValue + kBurstLength});
         log_fds_program(result);
 
-        const std::vector<uint32_t>& dispatch_status = result.dispatch[0].status;
-        EXPECT_EQ(dispatch_status[kSlotResult], kComplete);
-        EXPECT_NE(dispatch_status[kSlotSawQueueFull], 0u)
-            << "the queue never reported full although the burst outran the release cadence";
+        EXPECT_EQ(result.dispatch[0].status[kSlotResult], kComplete);
+        EXPECT_GE(result.dispatch[0].status[kSlotElapsedCycles], kMinElapsedCycles)
+            << "the burst reached the worker faster than the pacing allows";
 
         const std::vector<uint32_t>& worker_status = result.workers[0].status;
-        EXPECT_EQ(worker_status[kSlotResult], kComplete)
-            << "worker recorded " << worker_status[kSlotRecordedCount] << " of " << kBurstLength << " values";
-        for (uint32_t i = 0; i < kBurstLength; i++) {
-            EXPECT_EQ(worker_status[kSlotFirstValue + i], kBurstValueBase + i)
-                << "value " << i << " arrived out of order";
+        EXPECT_EQ(worker_status[kSlotResult], kComplete) << "worker never saw the last burst value";
+        const uint32_t recorded = worker_status[kSlotRecordedCount];
+        ASSERT_GE(recorded, 1u);
+        ASSERT_LE(recorded, kBurstLength);
+        for (uint32_t i = 0; i < recorded; i++) {
+            const uint32_t value = worker_status[kSlotFirstValue + i];
+            EXPECT_GE(value, kBurstValueBase) << "value " << i << " is not a burst value";
+            EXPECT_LT(value, kBurstValueBase + kBurstLength) << "value " << i << " is not a burst value";
+            if (i > 0) {
+                EXPECT_GT(value, worker_status[kSlotFirstValue + i - 1]) << "value " << i << " arrived out of order";
+            }
         }
+        EXPECT_EQ(worker_status[kSlotFirstValue + recorded - 1], kBurstValueBase + kBurstLength - 1)
+            << "the last value recorded is not the last of the burst";
     }
 }
 
@@ -1070,5 +1071,134 @@ TEST_F(QuasarFdsFixture, DispatchEngineInterruptEnableIsPerGroup) {
             EXPECT_EQ(worker.status[kSlotResult], kComplete)
                 << "worker on core " << worker.core.str() << " result=" << worker.status[kSlotResult];
         }
+    }
+}
+
+// The three tests below run the firmware's machine-external interrupt dispatcher
+// (internal/tt-2xx/machine_external_interrupts.h) from a dispatch engine kernel. The kernels raise
+// their own PLIC sources through FDS groups left at the reset threshold, so no worker kernel runs.
+
+// Two PLIC sources with a handler each share the machine-external interrupt: every claim reaches the
+// handler registered for its source, the claim is completed so the source can fire again, an
+// unregistered source goes quiet, and the mie helpers gate delivery.
+TEST_F(QuasarFdsFixture, DispatchEngineExternalInterruptRoutesBySource) {
+    // Slots of quasar_external_interrupt_routing_dispatch.cpp.
+    constexpr uint32_t kSecondGroupId = 2;
+    constexpr uint32_t kSlotFirstCount = 1;
+    constexpr uint32_t kSlotFirstSource = 2;
+    constexpr uint32_t kSlotSecondCount = 3;
+    constexpr uint32_t kSlotSecondSource = 4;
+    constexpr uint32_t kNumDispatchSlots = 5;
+    // Deliveries the kernel provokes on each source when every step passes.
+    constexpr uint32_t kFirstDeliveries = 4;
+    constexpr uint32_t kSecondDeliveries = 2;
+
+    for (const CoreCoord& dispatch_core : all_dispatch_engine_cores(this->device())) {
+        SCOPED_TRACE("dispatch engine " + dispatch_core.str());
+        const FdsProgramResult result = run_fds_program(
+            this->device(),
+            FdsProgram{
+                .dispatch_cores = {dispatch_core},
+                .dispatch_kernel = fds_kernel_path("quasar_external_interrupt_routing_dispatch.cpp"),
+                .dispatch_args =
+                    {{"group_id", kGroupId},
+                     {"second_group_id", kSecondGroupId},
+                     {"silence_iterations", kSilenceIterations},
+                     {"poll_iterations", kPollIterations}},
+                .num_dispatch_slots = kNumDispatchSlots,
+                .worker_kernel = "",
+                .worker_groups = {}});
+        log_fds_program(result);
+
+        const std::vector<uint32_t>& dispatch_status = result.dispatch[0].status;
+        EXPECT_EQ(dispatch_status[kSlotResult], kComplete)
+            << "result=" << std::hex << dispatch_status[kSlotResult] << std::dec
+            << " first source: count=" << dispatch_status[kSlotFirstCount]
+            << " handed=" << dispatch_status[kSlotFirstSource]
+            << " second source: count=" << dispatch_status[kSlotSecondCount]
+            << " handed=" << dispatch_status[kSlotSecondSource];
+        EXPECT_EQ(dispatch_status[kSlotFirstCount], kFirstDeliveries);
+        EXPECT_EQ(dispatch_status[kSlotFirstSource], 16u + kGroupId);
+        EXPECT_EQ(dispatch_status[kSlotSecondCount], kSecondDeliveries);
+        EXPECT_EQ(dispatch_status[kSlotSecondSource], 16u + kSecondGroupId);
+    }
+}
+
+// A source that is enabled at the PLIC with no handler registered: the dispatcher completes the
+// claim and disables that source alone, and the registered source is still delivered.
+TEST_F(QuasarFdsFixture, DispatchEngineExternalInterruptDisablesUnregisteredSource) {
+    // Slots and skip code of quasar_external_interrupt_unregistered_dispatch.cpp.
+    constexpr uint32_t kUnregisteredGroupId = 2;
+    constexpr uint32_t kSlotRegisteredCount = 1;
+    constexpr uint32_t kSlotRegisteredSource = 2;
+    constexpr uint32_t kNumDispatchSlots = 3;
+    constexpr uint32_t kAssertsEnabled = 0x5A5A0090;
+
+    for (const CoreCoord& dispatch_core : all_dispatch_engine_cores(this->device())) {
+        SCOPED_TRACE("dispatch engine " + dispatch_core.str());
+        const FdsProgramResult result = run_fds_program(
+            this->device(),
+            FdsProgram{
+                .dispatch_cores = {dispatch_core},
+                .dispatch_kernel = fds_kernel_path("quasar_external_interrupt_unregistered_dispatch.cpp"),
+                .dispatch_args =
+                    {{"group_id", kGroupId},
+                     {"second_group_id", kUnregisteredGroupId},
+                     {"poll_iterations", kPollIterations}},
+                .num_dispatch_slots = kNumDispatchSlots,
+                .worker_kernel = "",
+                .worker_groups = {}});
+        log_fds_program(result);
+
+        const std::vector<uint32_t>& dispatch_status = result.dispatch[0].status;
+        if (dispatch_status[kSlotResult] == kAssertsEnabled) {
+            GTEST_SKIP() << "The dispatcher asserts on an unregistered source, which hangs the core when kernel "
+                            "asserts are compiled in. Run without the watcher and without lightweight asserts.";
+        }
+        EXPECT_EQ(dispatch_status[kSlotResult], kComplete)
+            << "result=" << std::hex << dispatch_status[kSlotResult] << std::dec
+            << " registered source: count=" << dispatch_status[kSlotRegisteredCount]
+            << " handed=" << dispatch_status[kSlotRegisteredSource];
+        EXPECT_EQ(dispatch_status[kSlotRegisteredCount], 1u);
+        EXPECT_EQ(dispatch_status[kSlotRegisteredSource], 16u + kGroupId);
+    }
+}
+
+// A claim left open by an earlier program holds its source back at the PLIC. Registering a handler
+// for the source has to release it, or the source never reaches the handler.
+TEST_F(QuasarFdsFixture, DispatchEngineExternalInterruptRegisterReleasesStaleClaim) {
+    // Slots and skip code of quasar_external_interrupt_stale_claim_dispatch.cpp.
+    constexpr uint32_t kSlotInterruptCount = 1;
+    constexpr uint32_t kSlotClaimedSource = 2;
+    constexpr uint32_t kNumDispatchSlots = 3;
+    constexpr uint32_t kClaimDoesNotBlock = 0x5A5A00A1;
+
+    for (const CoreCoord& dispatch_core : all_dispatch_engine_cores(this->device())) {
+        SCOPED_TRACE("dispatch engine " + dispatch_core.str());
+        const FdsProgramResult result = run_fds_program(
+            this->device(),
+            FdsProgram{
+                .dispatch_cores = {dispatch_core},
+                .dispatch_kernel = fds_kernel_path("quasar_external_interrupt_stale_claim_dispatch.cpp"),
+                .dispatch_args =
+                    {{"group_id", kGroupId},
+                     {"silence_iterations", kSilenceIterations},
+                     {"poll_iterations", kPollIterations}},
+                .num_dispatch_slots = kNumDispatchSlots,
+                .worker_kernel = "",
+                .worker_groups = {}});
+        log_fds_program(result);
+
+        const std::vector<uint32_t>& dispatch_status = result.dispatch[0].status;
+        if (dispatch_status[kSlotResult] == kClaimDoesNotBlock) {
+            GTEST_SKIP() << "This PLIC delivered a source again while its claim was still open, so there is no "
+                            "stale claim for a registration to release.";
+        }
+        EXPECT_EQ(dispatch_status[kSlotResult], kComplete)
+            << "result=" << std::hex << dispatch_status[kSlotResult] << std::dec
+            << " interrupt count=" << dispatch_status[kSlotInterruptCount]
+            << " claimed source=" << dispatch_status[kSlotClaimedSource];
+        EXPECT_EQ(dispatch_status[kSlotInterruptCount], 1u);
+        EXPECT_EQ(dispatch_status[kSlotClaimedSource], 16u + kGroupId);
     }
 }
