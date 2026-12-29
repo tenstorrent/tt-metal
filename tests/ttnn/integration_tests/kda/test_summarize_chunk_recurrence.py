@@ -36,7 +36,6 @@ from tests.ttnn.integration_tests.kda.recurrent_chunk_scan_test_utils import (
 from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import collect_accuracy_and_determinism_results
 from tt_py_test_utils_common.measure.accuracy import assert_accurate, assert_equal
 
-
 pytestmark = [
     run_for_blackhole(),
     pytest.mark.use_module_device({"l1_small_size": 24576}),
@@ -78,8 +77,10 @@ def _summarize_chunk_recurrence_ops(
     inputs: Sequence[torch.Tensor | ttnn.Tensor],
     outputs: Sequence[torch.Tensor | ttnn.Tensor],
 ) -> tuple[perf_model.FpuOps, perf_model.SfpuOps]:
-    if len(inputs) != 7 or len(outputs) != 1:
-        raise ValueError("chunk-recurrence summary requires seven inputs and one packed output")
+    if len(inputs) != 7 or len(outputs) not in (1, 4):
+        raise ValueError(
+            "chunk-recurrence summary requires seven inputs and one packed output, plus terms, E and B when emitted"
+        )
     tensors = (*inputs, *outputs)
     if any(any(dimension <= 0 for dimension in tensor.shape) for tensor in tensors):
         raise ValueError("chunk-recurrence summary tensor shapes must be positive")
@@ -107,12 +108,34 @@ def _summarize_chunk_recurrence_ops(
     ):
         raise ValueError("chunk-recurrence summary tensor shapes are inconsistent")
 
+    emit_outputs = len(outputs) == 4
+    if emit_outputs:
+        # Each terms block holds whole chunks: their F(0) rows, then their F(I) rows.
+        _, terms, final_e, final_b = outputs
+        if (
+            len(terms.shape) != 4
+            or terms.shape[0] % batch_heads
+            or terms.shape[1] != 2
+            or terms.shape[2] % CHUNK_SIZE
+            or terms.shape[0] * terms.shape[2] != batch_heads * num_chunks * CHUNK_SIZE
+            or terms.shape[3] != value_dim
+            or any(tuple(t.shape) != (batch_heads, key_dim, value_dim) for t in (final_e, final_b))
+        ):
+            raise ValueError("chunk-recurrence summary emitted tensor shapes are inconsistent")
+
     instances = batch_heads * num_chunks
+    # On both seed paths: v_new = t_inv @ (v_beta - kd @ S), then k_dec_t @ v_new for the state update.
+    matrix_flops = instances * (8 * CHUNK_SIZE * key_dim * value_dim + 4 * CHUNK_SIZE**2 * value_dim)
+    add_ops = instances * 2 * CHUNK_SIZE * value_dim
+    if emit_outputs:
+        # On both seed paths: q_decay @ S + intra @ v_new.
+        matrix_flops += instances * 4 * CHUNK_SIZE * (key_dim + CHUNK_SIZE) * value_dim
+        add_ops += instances * 2 * CHUNK_SIZE * value_dim
     return (
         perf_model.FpuOps(
-            matrix_flops=instances * (8 * CHUNK_SIZE * key_dim * value_dim + 4 * CHUNK_SIZE**2 * value_dim),
+            matrix_flops=matrix_flops,
             multiply_ops=instances * 2 * key_dim * value_dim,
-            add_ops=instances * 2 * CHUNK_SIZE * value_dim,
+            add_ops=add_ops,
         ),
         perf_model.SfpuOps(),
     )
@@ -150,6 +173,49 @@ def test_summarize_chunk_recurrence_work_golden() -> None:
 
     assert fpu == perf_model.FpuOps(matrix_flops=9216, multiply_ops=8, add_ops=128)
     assert sfpu == perf_model.SfpuOps()
+
+    emitted = (torch.empty((1, 2, 32, 2)), torch.empty((1, 2, 2)), torch.empty((1, 2, 2)))
+    fpu, _ = _summarize_chunk_recurrence_ops(inputs, (torch.empty((1, 1, 2, 4)), *emitted))
+    assert fpu == perf_model.FpuOps(matrix_flops=17920, multiply_ops=8, add_ops=256)
+
+
+def _emitted_summary_shapes(blocks: int) -> tuple[tuple[torch.Tensor, ...], list[torch.Tensor]]:
+    """Shape-only inputs and [packed, terms, E, B] outputs, with each head's terms split into blocks."""
+    batch_heads, num_chunks, dim = 12, 60, 128
+    with torch.device("meta"):
+        chunk_rows = torch.empty(batch_heads, num_chunks, CHUNK_SIZE, dim)
+        chunk_square = torch.empty(batch_heads, num_chunks, CHUNK_SIZE, CHUNK_SIZE)
+        key_columns = torch.empty(batch_heads, num_chunks, dim, CHUNK_SIZE)
+        final_decay = torch.empty(batch_heads, num_chunks, dim, 1)
+        packed = torch.empty(2, batch_heads, dim, 2 * dim)
+        terms = torch.empty(batch_heads * blocks, 2, num_chunks * CHUNK_SIZE // blocks, dim)
+        state = torch.empty(batch_heads, dim, dim)
+    inputs = (chunk_rows, chunk_rows, chunk_rows, chunk_square, key_columns, final_decay, chunk_square)
+    return inputs, [packed, terms, state, state]
+
+
+@pytest.mark.parametrize("blocks", [1, 6])
+def test_summarize_chunk_recurrence_work_emitted_terms(blocks: int) -> None:
+    fpu, _ = _summarize_chunk_recurrence_ops(*_emitted_summary_shapes(blocks))
+    assert fpu == perf_model.FpuOps(matrix_flops=5284823040, multiply_ops=23592960, add_ops=11796480)
+
+
+@pytest.mark.parametrize(
+    ("output", "shape"),
+    [
+        pytest.param(1, (12, 2, 59 * CHUNK_SIZE, 128), id="missing-chunk"),
+        pytest.param(1, (12 * 128, 2, 15, 128), id="split-chunk"),
+        pytest.param(1, (16, 2, 45 * CHUNK_SIZE, 128), id="split-head"),
+        pytest.param(1, (12, 1, 60 * CHUNK_SIZE, 128), id="one-seed"),
+        pytest.param(2, (12, 128, 64), id="final-e"),
+        pytest.param(3, (12, 128, 64), id="final-b"),
+    ],
+)
+def test_summarize_chunk_recurrence_work_rejects_emitted_shape(output, shape, expect_error) -> None:
+    inputs, outputs = _emitted_summary_shapes(blocks=1)
+    outputs[output] = torch.empty(shape, device="meta")
+    with expect_error(ValueError, "emitted tensor shapes are inconsistent"):
+        _summarize_chunk_recurrence_ops(inputs, outputs)
 
 
 @pytest.mark.parametrize(

@@ -195,10 +195,6 @@ pytest models/experimental/efficientdetd0/tests/ -v
 
 # Run specific test
 pytest models/experimental/efficientdetd0/tests/pcc/test_efficient_det.py -v
-
-# Run with specific device parameters
-pytest models/experimental/efficientdetd0/tests/pcc/test_efficient_det.py \
-    --device-params '{"l1_small_size": 16384}' -v
 ```
 
 **Test Coverage:**

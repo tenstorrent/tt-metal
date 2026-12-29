@@ -79,7 +79,7 @@ def _host_runtime():
     runtime.config = SimpleNamespace(
         num_users=2, chunk_size=64, forward_chunks=1, max_seq_len=256, use_trace=True, is_last_rank=True
     )
-    runtime.model = SimpleNamespace(receives_loop_handoff=False, sends_loop_handoff=False)
+    runtime.model = SimpleNamespace(receives_loop_handoff=False, sends_loop_handoff=False, traces_media=False)
     runtime._media_tables = runtime._loop_sender = None
     return runtime
 

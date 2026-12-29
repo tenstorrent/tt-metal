@@ -79,7 +79,6 @@ transfuser/
 │   ├── test_self_attention.py          # Self-attention tests
 │   ├── test_bottleneck.py              # Bottleneck tests
 │   ├── test_stages.py                  # Stage tests
-│   ├── test_lidar_center_net.py        # Detection head tests
 │   └── test_topdown.py                 # FPN tests
 └── demo/                # Demo scripts
     └── lidar_center_net_demo.py
@@ -223,7 +222,6 @@ pytest models/experimental/transfuser/tests/test_topdown.py
 - **test_self_attention.py**: Tests self-attention mechanism (both optimized and non-optimized)
 - **test_bottleneck.py**: Tests bottleneck blocks
 - **test_stages.py**: Tests ResNet/RegNet stages
-- **test_lidar_center_net.py**: Tests LidarCenterNet detection head
 - **test_topdown.py**: Tests FPN top-down pathway
 
 All tests use PCC (Pearson Correlation Coefficient) validation to compare TTNN outputs with PyTorch reference outputs.
