@@ -184,8 +184,6 @@ ttnn::Tensor untilize(
     // empty input, so run them and allocate the result - the only thing skipped is the program,
     // which cannot be built with no work to do.
     if (input_tensor.logical_volume() == 0) {
-        // create_device_tensor dereferences the device, which is null for a host tensor.
-        TT_FATAL(input_tensor.device() != nullptr, "untilize: input tensor must be allocated on a device");
         // A padded interleaved input belongs to untilize_with_unpadding, which derives the output
         // shard geometry; delegate rather than duplicate that here.
         if (!input_tensor.is_sharded() && input_tensor.logical_shape() != input_tensor.padded_shape()) {
