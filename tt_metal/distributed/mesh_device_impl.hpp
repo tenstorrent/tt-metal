@@ -102,18 +102,10 @@ private:
     private:
         std::vector<MaybeRemote<Device*>> devices_;
         std::map<ChipId, Device*> opened_local_devices_;
-        ContextId context_id_ = DEFAULT_CONTEXT_ID;
+        MetalContext& metal_context_;
 
     public:
         // Constructor acquires physical resources
-        ScopedDevices(
-            size_t l1_small_size,
-            size_t trace_region_size,
-            size_t num_command_queues,
-            size_t worker_l1_size,
-            const DispatchCoreConfig& dispatch_core_config,
-            const MeshDeviceConfig& config,
-            ContextId context_id);
         ScopedDevices(
             const std::vector<MaybeRemote<int>>& all_device_ids,
             const std::vector<MaybeRemote<int>>& active_device_ids,
@@ -122,7 +114,7 @@ private:
             size_t num_command_queues,
             size_t worker_l1_size,
             const DispatchCoreConfig& dispatch_core_config,
-            ContextId context_id);
+            MetalContext& metal_context);
 
         // Destructor releases physical resources
         ~ScopedDevices();
@@ -631,11 +623,9 @@ public:
         ttsl::Span<const std::uint32_t> l1_bank_remap = {},
         size_t worker_l1_size = DEFAULT_WORKER_L1_SIZE);
 
-    // Create Mesh Devices which refer to a specific MetalContext instance.
-    // When owns_context is true, the MeshDevice will destroy the MetalContext on close.
-    // TODO: This will be updated in favor of directly passing around the MetalContext and/or MetalEnv reference.
+    // Create Mesh Devices bound to a specific MetalContext instance.
     static std::shared_ptr<MeshDevice> create(
-        ContextId context_id,
+        MetalContext& ctx,
         const MeshDeviceConfig& config,
         size_t l1_small_size,
         size_t trace_region_size,
@@ -644,7 +634,7 @@ public:
         ttsl::Span<const std::uint32_t> l1_bank_remap,
         size_t worker_l1_size);
     static std::shared_ptr<MeshDevice> create_unit_mesh(
-        ContextId context_id,
+        MetalContext& ctx,
         int device_id,
         size_t l1_small_size,
         size_t trace_region_size,
@@ -653,7 +643,7 @@ public:
         ttsl::Span<const std::uint32_t> l1_bank_remap,
         size_t worker_l1_size);
     static std::map<int, std::shared_ptr<MeshDevice>> create_unit_meshes(
-        ContextId context_id,
+        MetalContext& ctx,
         const std::vector<int>& device_ids,
         size_t l1_small_size,
         size_t trace_region_size,

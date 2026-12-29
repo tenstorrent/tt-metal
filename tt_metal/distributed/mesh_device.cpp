@@ -190,11 +190,11 @@ MeshDeviceImpl::ScopedDevices::ScopedDevices(
     size_t num_command_queues,
     size_t worker_l1_size,
     const DispatchCoreConfig& dispatch_core_config,
-    ContextId context_id) :
-    context_id_(context_id) {
+    MetalContext& metal_context) :
+    metal_context_(metal_context) {
     auto local_devices = extract_locals(all_device_ids);
-    auto& ctx = MetalContext::instance(context_id);
-    ctx.initialize_device_manager(
+    auto& env = MetalEnvAccessor(metal_context_.get_env()).impl();
+    metal_context_.initialize_device_manager(
         local_devices,
         num_command_queues,
         l1_small_size,
@@ -204,8 +204,8 @@ MeshDeviceImpl::ScopedDevices::ScopedDevices(
         worker_l1_size,
         /* init_profiler */ false,
         /* initialize_fabric_and_dispatch_fw */ false);
-    const bool is_galaxy = ctx.get_cluster().is_galaxy_cluster();
-    for (Device* device : ctx.device_manager()->get_all_active_devices()) {
+    const bool is_galaxy = env.get_cluster().is_galaxy_cluster();
+    for (Device* device : metal_context_.device_manager()->get_all_active_devices()) {
         if (!is_galaxy || !device->is_mmio_capable()) {
             opened_local_devices_.emplace(device->id(), device);
         }
@@ -231,9 +231,7 @@ MeshDeviceImpl::ScopedDevices::~ScopedDevices() {
         // Catch any exceptions during device close - destructors must not throw.
         // This can happen when a device is hung and times out during close.
         try {
-            tt_metal::MetalContext::instance(context_id_)
-                .device_manager()
-                ->close_devices(devices_to_close, /*skip_synchronize=*/true);
+            metal_context_.device_manager()->close_devices(devices_to_close, /*skip_synchronize=*/true);
         } catch (const std::exception& e) {
             log_warning(
                 LogMetal,
@@ -447,7 +445,7 @@ std::shared_ptr<MeshDevice> MeshDeviceImpl::create(
     ttsl::Span<const std::uint32_t> l1_bank_remap,
     size_t worker_l1_size) {
     return create(
-        DEFAULT_CONTEXT_ID,
+        MetalContext::instance(),
         config,
         l1_small_size,
         trace_region_size,
@@ -458,7 +456,7 @@ std::shared_ptr<MeshDevice> MeshDeviceImpl::create(
 }
 
 std::shared_ptr<MeshDevice> MeshDeviceImpl::create(
-    ContextId context_id,
+    MetalContext& ctx,
     const MeshDeviceConfig& config,
     size_t l1_small_size,
     size_t trace_region_size,
@@ -466,12 +464,12 @@ std::shared_ptr<MeshDevice> MeshDeviceImpl::create(
     const DispatchCoreConfig& dispatch_core_config,
     ttsl::Span<const std::uint32_t> l1_bank_remap,
     size_t worker_l1_size) {
-    auto& ctx = MetalContext::instance(context_id);
-    const auto& mesh_graph = ctx.get_control_plane().get_mesh_graph();
+    auto& env = MetalEnvAccessor(ctx.get_env()).impl();
+    const auto& mesh_graph = env.get_control_plane().get_mesh_graph();
     auto [scoped_devices, fabric_node_ids, mesh_shape] =
         [&]() -> std::tuple<std::shared_ptr<ScopedDevices>, std::vector<tt::tt_fabric::FabricNodeId>, MeshShape> {
         if (config.physical_device_ids().empty()) {
-            auto mapped_devices = ctx.get_system_mesh().get_mapped_devices(config.mesh_shape(), config.offset());
+            auto mapped_devices = env.get_system_mesh().get_mapped_devices(config.mesh_shape(), config.offset());
             // Validate that none of the fabric node IDs are on switch meshes
             for (const auto& fabric_node_id : mapped_devices.fabric_node_ids) {
                 TT_FATAL(
@@ -482,8 +480,8 @@ std::shared_ptr<MeshDevice> MeshDeviceImpl::create(
                     *fabric_node_id.mesh_id);
             }
             auto mapped_devices_full_system_device_ids =
-                (*ctx.global_distributed_context().size() > 1)
-                    ? ctx.get_system_mesh().get_mapped_devices(std::nullopt).device_ids
+                (*env.global_distributed_context().size() > 1)
+                    ? env.get_system_mesh().get_mapped_devices(std::nullopt).device_ids
                     : mapped_devices.device_ids;
             return std::make_tuple(
                 std::make_shared<MeshDeviceImpl::ScopedDevices>(
@@ -494,7 +492,7 @@ std::shared_ptr<MeshDevice> MeshDeviceImpl::create(
                     num_command_queues,
                     worker_l1_size,
                     dispatch_core_config,
-                    context_id),
+                    ctx),
                 std::move(mapped_devices.fabric_node_ids),
                 mapped_devices.mesh_shape);
         }  // Initialize fabric node ids manually.
@@ -504,7 +502,7 @@ std::shared_ptr<MeshDevice> MeshDeviceImpl::create(
         const auto& supplied_ids = config.physical_device_ids();
         fabric_node_ids.reserve(supplied_ids.size());
         for (int supplied_id : supplied_ids) {
-            auto fabric_node_id = ctx.get_control_plane().get_fabric_node_id_from_physical_chip_id(supplied_id);
+            auto fabric_node_id = env.get_control_plane().get_fabric_node_id_from_physical_chip_id(supplied_id);
             TT_FATAL(
                 !mesh_graph.is_switch_mesh(fabric_node_id.mesh_id),
                 "Cannot create devices on tt-switch meshes. Device {} maps to mesh_id {} which is a switch. "
@@ -514,8 +512,8 @@ std::shared_ptr<MeshDevice> MeshDeviceImpl::create(
             fabric_node_ids.push_back(fabric_node_id);
         }
         auto mapped_devices_full_system_device_ids =
-            (*ctx.global_distributed_context().size() > 1)
-                ? ctx.get_system_mesh().get_mapped_devices(std::nullopt).device_ids
+            (*env.global_distributed_context().size() > 1)
+                ? env.get_system_mesh().get_mapped_devices(std::nullopt).device_ids
                 : wrap_to_maybe_remote(supplied_ids);
         return std::make_tuple(
             std::make_shared<ScopedDevices>(
@@ -526,7 +524,7 @@ std::shared_ptr<MeshDevice> MeshDeviceImpl::create(
                 num_command_queues,
                 worker_l1_size,
                 dispatch_core_config,
-                context_id),
+                ctx),
             std::move(fabric_node_ids),
             config.mesh_shape().value());
     }();
@@ -598,7 +596,7 @@ std::map<int, std::shared_ptr<MeshDevice>> MeshDeviceImpl::create_unit_meshes(
     ttsl::Span<const std::uint32_t> l1_bank_remap,
     size_t worker_l1_size) {
     return create_unit_meshes(
-        DEFAULT_CONTEXT_ID,
+        MetalContext::instance(),
         device_ids,
         l1_small_size,
         trace_region_size,
@@ -609,7 +607,7 @@ std::map<int, std::shared_ptr<MeshDevice>> MeshDeviceImpl::create_unit_meshes(
 }
 
 std::map<int, std::shared_ptr<MeshDevice>> MeshDeviceImpl::create_unit_meshes(
-    ContextId context_id,
+    MetalContext& ctx,
     const std::vector<int>& device_ids,
     size_t l1_small_size,
     size_t trace_region_size,
@@ -620,12 +618,12 @@ std::map<int, std::shared_ptr<MeshDevice>> MeshDeviceImpl::create_unit_meshes(
     TT_FATAL(
         !device_ids.empty(), "Cannot create unit meshes with empty device_ids. At least one device ID is required.");
 
-    auto& ctx = MetalContext::instance(context_id);
-    const auto& mesh_graph = ctx.get_control_plane().get_mesh_graph();
+    auto& env = MetalEnvAccessor(ctx.get_env()).impl();
+    const auto& mesh_graph = env.get_control_plane().get_mesh_graph();
     std::vector<tt::tt_fabric::FabricNodeId> fabric_node_ids;
     fabric_node_ids.reserve(device_ids.size());
     for (const auto& device_id : device_ids) {
-        auto fabric_node_id = ctx.get_control_plane().get_fabric_node_id_from_physical_chip_id(device_id);
+        auto fabric_node_id = env.get_control_plane().get_fabric_node_id_from_physical_chip_id(device_id);
         TT_FATAL(
             !mesh_graph.is_switch_mesh(fabric_node_id.mesh_id),
             "Cannot create devices on tt-switch meshes. Device {} maps to mesh_id {} which is a switch. "
@@ -635,8 +633,8 @@ std::map<int, std::shared_ptr<MeshDevice>> MeshDeviceImpl::create_unit_meshes(
         fabric_node_ids.push_back(fabric_node_id);
     }
 
-    auto mapped_devices_full_system_device_ids = (*ctx.global_distributed_context().size() > 1)
-                                                     ? ctx.get_system_mesh().get_mapped_devices(std::nullopt).device_ids
+    auto mapped_devices_full_system_device_ids = (*env.global_distributed_context().size() > 1)
+                                                     ? env.get_system_mesh().get_mapped_devices(std::nullopt).device_ids
                                                      : wrap_to_maybe_remote(device_ids);
     auto scoped_devices = std::make_shared<MeshDeviceImpl::ScopedDevices>(
         mapped_devices_full_system_device_ids,
@@ -646,7 +644,7 @@ std::map<int, std::shared_ptr<MeshDevice>> MeshDeviceImpl::create_unit_meshes(
         num_command_queues,
         worker_l1_size,
         dispatch_core_config,
-        context_id);
+        ctx);
 
     const auto root_devices = scoped_devices->root_devices();
 
@@ -707,7 +705,7 @@ std::shared_ptr<MeshDevice> MeshDeviceImpl::create_unit_mesh(
     ttsl::Span<const std::uint32_t> l1_bank_remap,
     size_t worker_l1_size) {
     return create_unit_mesh(
-        DEFAULT_CONTEXT_ID,
+        MetalContext::instance(),
         device_id,
         l1_small_size,
         trace_region_size,
@@ -718,7 +716,7 @@ std::shared_ptr<MeshDevice> MeshDeviceImpl::create_unit_mesh(
 }
 
 std::shared_ptr<MeshDevice> MeshDeviceImpl::create_unit_mesh(
-    ContextId context_id,
+    MetalContext& ctx,
     int device_id,
     size_t l1_small_size,
     size_t trace_region_size,
@@ -727,7 +725,7 @@ std::shared_ptr<MeshDevice> MeshDeviceImpl::create_unit_mesh(
     ttsl::Span<const std::uint32_t> l1_bank_remap,
     size_t worker_l1_size) {
     return create_unit_meshes(
-               context_id,
+               ctx,
                {device_id},
                l1_small_size,
                trace_region_size,
@@ -752,6 +750,7 @@ public:
         const bool env_owns_context = env_impl.has_registered_context();
         context_id_ =
             env_owns_context ? ContextId{env_impl.ensure_context_registered(env)} : MetalContext::create_instance(env);
+        context_ = &MetalContext::instance(context_id_);
         destroy_on_exit_ = !env_owns_context;
     }
     TransitContextGuard(const TransitContextGuard&) = delete;
@@ -761,12 +760,13 @@ public:
             MetalContext::destroy_instance(/*check_device_count=*/false, context_id_);
         }
     }
-    ContextId context_id() const { return context_id_; }
+    MetalContext& context() const { return *context_; }
     bool holds_context() const { return destroy_on_exit_; }
     void release() { destroy_on_exit_ = false; }
 
 private:
     ContextId context_id_;
+    MetalContext* context_ = nullptr;
     bool destroy_on_exit_ = false;
 };
 
@@ -790,12 +790,10 @@ DispatchCoreConfig resolve_open_dispatch_core_config(MetalEnv& env, const OpenMe
 
 std::shared_ptr<MeshDevice> MeshDevice::open_mesh_device(
     MetalEnv& env, const MeshDeviceConfig& config, const OpenMeshDeviceOptions& options) {
-    // Associate a context ID for the mesh device's dependencies to easily access the MetalContext::instance(contextId)
-    // TODO: Remove this and directly pass in the MetalEnv reference
     MetalEnvAccessor(env).impl().restore_configured_fabric();
     TransitContextGuard context_guard(env);
     auto mesh_device = MeshDeviceImpl::create(
-        context_guard.context_id(),
+        context_guard.context(),
         config,
         options.l1_small_size,
         options.trace_region_size,
@@ -815,7 +813,7 @@ std::shared_ptr<MeshDevice> MeshDevice::open_unit_mesh(
     MetalEnvAccessor(env).impl().restore_configured_fabric();
     TransitContextGuard context_guard(env);
     auto mesh_device = MeshDeviceImpl::create_unit_mesh(
-        context_guard.context_id(),
+        context_guard.context(),
         device_id,
         options.l1_small_size,
         options.trace_region_size,
@@ -835,7 +833,7 @@ std::map<ChipId, std::shared_ptr<MeshDevice>> MeshDevice::open_unit_meshes(
     MetalEnvAccessor(env).impl().restore_configured_fabric();
     TransitContextGuard context_guard(env);
     auto result = MeshDeviceImpl::create_unit_meshes(
-        context_guard.context_id(),
+        context_guard.context(),
         std::vector<ChipId>(device_ids.begin(), device_ids.end()),
         options.l1_small_size,
         options.trace_region_size,
