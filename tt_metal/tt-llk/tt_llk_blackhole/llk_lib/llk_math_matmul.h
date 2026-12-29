@@ -230,6 +230,112 @@ inline __attribute__((always_inline)) void matmul_full_tile_mvmuls_4_mods(const 
 }
 
 /**
+ * @brief Whether the throttled full-tile matmul (THROTTLE_LEVEL 1..5) runs the operand-move-minimizing order.
+ *
+ * True by default. Define ENERGY_C05_OLD_THROTTLE_ORDER to build main's order instead, for A/B measurements.
+ * Both orders run the same MVMULs with the same NOPs between them and give bit-identical results.
+ */
+#ifdef ENERGY_C05_OLD_THROTTLE_ORDER
+inline constexpr bool MATMUL_THROTTLED_GRAY_ORDER = false;
+#else
+inline constexpr bool MATMUL_THROTTLED_GRAY_ORDER = true;
+#endif
+
+/**
+ * @brief Address mods 0 to 4 of the throttled order above level 3, which replays 3 MVMULs a quarter tile.
+ *
+ * A quarter is one 8-row SrcB block of each in0 row face (B0 and B2, or B1 and B3) times both SrcA column faces:
+ * B0A0, B0A1, B2A1, B2A0. The MVMULs' own offsets address DEST, and the DEST counter steps 8 rows to the next quarter.
+ * Mods 0, 1 and 2 are those of @ref matmul_configure_full_tile_addrmod; 3 ends a quarter, 4 ends a half of the inner
+ * dimension (srca to A2, srcb to B1, DEST back to CR). SrcA holds A0 A1 A2 A3, or A0 A2 A1 A3 if transposed.
+ */
+inline void matmul_configure_full_tile_addrmod_throttled_quarters(const bool transpose)
+{
+    constexpr hal_lib::addr_mod::Math other_srcb_face {.srcb = {.incr = 32}};
+    constexpr hal_lib::addr_mod::Math next_quarter {.srcb = {.incr = 40}, .dest = {.incr = 8}};
+    hal_lib::addr_mod::set<hal::AddressModifier::AddrMod1, other_srcb_face>();
+    hal_lib::addr_mod::set<hal::AddressModifier::AddrMod3, next_quarter>();
+    if (transpose)
+    {
+        constexpr hal_lib::addr_mod::Math other_srca_column_face {.srca = {.incr = 32}};
+        constexpr hal_lib::addr_mod::Math next_half {.srca = {.incr = 16}, .srcb = {.incr = 40}, .dest = {.cr = 1}};
+        hal_lib::addr_mod::set<hal::AddressModifier::AddrMod0, other_srca_column_face>();
+        hal_lib::addr_mod::set<hal::AddressModifier::AddrMod2, other_srca_column_face>();
+        hal_lib::addr_mod::set<hal::AddressModifier::AddrMod4, next_half>();
+    }
+    else
+    {
+        constexpr hal_lib::addr_mod::Math next_srca_face {.srca = {.incr = 16}};
+        constexpr hal_lib::addr_mod::Math previous_srca_face {.srca = {.incr = 48}};
+        constexpr hal_lib::addr_mod::Math next_half {.srca = {.incr = 32}, .srcb = {.incr = 40}, .dest = {.cr = 1}};
+        hal_lib::addr_mod::set<hal::AddressModifier::AddrMod0, next_srca_face>();
+        hal_lib::addr_mod::set<hal::AddressModifier::AddrMod2, previous_srca_face>();
+        hal_lib::addr_mod::set<hal::AddressModifier::AddrMod4, next_half>();
+    }
+}
+
+/**
+ * @brief Address mod of the throttled MOP's inner loop op: the MVMUL after the first replay of each inner loop.
+ * Levels 1-3 replay half a tile, so it crosses to the second half of the inner dimension; levels 4-5 replay a quarter.
+ */
+template <int THROTTLE_LEVEL>
+inline constexpr hal::AddressModifier MATMUL_THROTTLED_LOOP_MOD =
+    MATMUL_THROTTLED_GRAY_ORDER ? hal::AddressModifier::AddrMod3 : ((THROTTLE_LEVEL > 3) ? hal::AddressModifier::AddrMod2 : hal::AddressModifier::AddrMod4);
+
+/** @brief Address mod of the MVMUL that ends the first half of the inner dimension above throttle level 3. */
+inline constexpr hal::AddressModifier MATMUL_THROTTLED_HALF_MOD = hal::AddressModifier::AddrMod4;
+
+/** @brief DEST row offset of the throttled MVMULs that are not replayed (loop op, half end, phase end, tile end). */
+template <int THROTTLE_LEVEL>
+inline constexpr std::uint16_t MATMUL_THROTTLED_LAST_DEST_ROW = MATMUL_THROTTLED_GRAY_ORDER ? ((THROTTLE_LEVEL > 3) ? 32 : MATMUL_FULL_TILE_LAST_DEST_ROW) : 0;
+
+/**
+ * @brief The I-th replayed MVMUL of a throttled full tile: 7 a half tile at levels 1-3, 3 a quarter tile at levels 4-5.
+ *
+ * Gray order, levels 1-3: @ref matmul_full_tile_half_mvmuls (B0A0 B0A1 B2A1 B2A0 B2A0 B2A1 B0A1, then B0A0 as the loop op).
+ * Gray order, levels 4-5: B0A0 B0A1 B2A1, then B2A0 as the loop op (see @ref matmul_configure_full_tile_addrmod_throttled_quarters).
+ * Main's order steps SrcB every MVMUL: B0A0 B0A0 B0A1 B0A1 B2A0 B2A0 B2A1 (B2A1), DEST through the counter.
+ */
+template <int THROTTLE_LEVEL, int I>
+inline __attribute__((always_inline)) void matmul_throttled_mvmul()
+{
+    using hal::AddressModifier;
+    constexpr auto keep = hal::fpu::SourceRelease::None;
+    if constexpr (!MATMUL_THROTTLED_GRAY_ORDER)
+    {
+        constexpr AddressModifier mods[7] = {
+            AddressModifier::AddrMod0,
+            AddressModifier::AddrMod1,
+            AddressModifier::AddrMod0,
+            AddressModifier::AddrMod2,
+            AddressModifier::AddrMod0,
+            AddressModifier::AddrMod1,
+            AddressModifier::AddrMod0};
+        hal_lib::matmul_mvmul<mods[I]>();
+    }
+    else if constexpr (THROTTLE_LEVEL > 3)
+    {
+        static_assert(I < 3, "levels 4-5 replay 3 MVMULs");
+        constexpr AddressModifier mods[3] = {AddressModifier::AddrMod0, AddressModifier::AddrMod1, AddressModifier::AddrMod2};
+        constexpr std::uint16_t rows[3]   = {0, 16, 48};
+        hal_lib::matmul_mvmul<mods[I], keep, rows[I]>();
+    }
+    else
+    {
+        constexpr AddressModifier mods[7] = {
+            AddressModifier::AddrMod0,
+            AddressModifier::AddrMod1,
+            AddressModifier::AddrMod2,
+            AddressModifier::AddrMod4,
+            AddressModifier::AddrMod0,
+            AddressModifier::AddrMod1,
+            AddressModifier::AddrMod2};
+        constexpr std::uint16_t rows[7] = {0, 16, 48, 32, 40, 56, 24};
+        hal_lib::matmul_mvmul<mods[I], keep, rows[I]>();
+    }
+}
+
+/**
  * @brief Address mod of the row MOP's last MVMUL of a row. LoFi has 5 free. Above LoFi 5 ends a fidelity phase, so it is 3,
  * which @ref matmul_full_tile_mvmuls_4_mods leaves free. Init sets it once; a call does not have to set and restore it.
  */
@@ -271,7 +377,8 @@ inline __attribute__((always_inline)) void matmul_last_mvmul(const bool full_til
  * The increment pattern branches on the in0/in1 face geometry (16x32, 32x16, full 32x32) and transpose.
  *
  * @tparam math_fidelity: Math fidelity for controlling precision, values = <LoFi/HiFi2/HiFi3/HiFi4>
- * @tparam THROTTLE_LEVEL: Compute-throughput throttle level; full 32x32 tiles have different address mods at 0 and above.
+ * @tparam THROTTLE_LEVEL: Compute-throughput throttle level; full 32x32 tiles have different address mods at 0, 1-3 and 4-5
+ *         (the same at 0 and 1-3 unless ENERGY_C05_OLD_THROTTLE_ORDER is defined).
  * @tparam ROW_MOP: True to program the row MOP's address mods, @ref MATMUL_ROW_MOP_END_OF_ROW_MOD included (@ref matmul_runs_row_mop).
  * @param transpose: True to transpose in1 faces during the multiply.
  * @param in0_tile_r_dim: Row dimension of an in0 tile.
@@ -326,6 +433,22 @@ inline void matmul_configure_addrmod(
             if constexpr (MATMUL_FULL_TILE_4_MODS<math_fidelity, ROW_MOP>)
             {
                 matmul_configure_full_tile_addrmod_4_mods(transpose);
+            }
+            else
+            {
+                matmul_configure_full_tile_addrmod(transpose);
+            }
+            return;
+        }
+    }
+    else if constexpr (MATMUL_THROTTLED_GRAY_ORDER)
+    {
+        // The throttled MOP (and the throttled no-MOP matmul) record run_throttled_sequence, for full tiles only
+        if (matmul_full_tiles(in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face))
+        {
+            if constexpr (THROTTLE_LEVEL > 3)
+            {
+                matmul_configure_full_tile_addrmod_throttled_quarters(transpose);
             }
             else
             {
@@ -663,7 +786,8 @@ inline void matmul_configure_mop(
  * @brief Emit one throttled MVMUL sequence for a full 32x32 tile, interleaving NOPs to cap matmul throughput.
  *
  * Each Level specialization (1..5) uses a different NOP-to-MVMUL ratio, yielding progressively lower throughput
- * (Level 1 ~73% of max down to Level 5 ~33%).
+ * (Level 1 ~73% of max down to Level 5 ~33%). Levels 1-3 replay half a tile, levels 4-5 a quarter; the MVMULs are
+ * @ref matmul_throttled_mvmul, the NOPs sit between the same MVMULs in either order.
  *
  * @tparam Level: Throttle level, values = <1/2/3/4/5>
  */
@@ -674,50 +798,50 @@ template <>
 void run_throttled_sequence<1>()
 {
     hal::nop::thread();
-    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
-    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1>();
-    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
+    matmul_throttled_mvmul<1, 0>();
+    matmul_throttled_mvmul<1, 1>();
+    matmul_throttled_mvmul<1, 2>();
     hal::nop::thread();
-    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod2>();
-    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
-    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1>();
+    matmul_throttled_mvmul<1, 3>();
+    matmul_throttled_mvmul<1, 4>();
+    matmul_throttled_mvmul<1, 5>();
     hal::nop::thread();
-    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
+    matmul_throttled_mvmul<1, 6>();
 }
 
 template <>
 void run_throttled_sequence<2>()
 {
     hal::nop::thread();
-    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
-    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1>();
+    matmul_throttled_mvmul<2, 0>();
+    matmul_throttled_mvmul<2, 1>();
     hal::nop::thread();
-    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
-    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod2>();
+    matmul_throttled_mvmul<2, 2>();
+    matmul_throttled_mvmul<2, 3>();
     hal::nop::thread();
-    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
-    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1>();
+    matmul_throttled_mvmul<2, 4>();
+    matmul_throttled_mvmul<2, 5>();
     hal::nop::thread();
-    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
+    matmul_throttled_mvmul<2, 6>();
 }
 
 template <>
 void run_throttled_sequence<3>()
 {
     hal::nop::thread();
-    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
+    matmul_throttled_mvmul<3, 0>();
     hal::nop::thread();
-    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1>();
+    matmul_throttled_mvmul<3, 1>();
     hal::nop::thread();
-    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
+    matmul_throttled_mvmul<3, 2>();
     hal::nop::thread();
-    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod2>();
+    matmul_throttled_mvmul<3, 3>();
     hal::nop::thread();
-    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
+    matmul_throttled_mvmul<3, 4>();
     hal::nop::thread();
-    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1>();
+    matmul_throttled_mvmul<3, 5>();
     hal::nop::thread();
-    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
+    matmul_throttled_mvmul<3, 6>();
     hal::nop::thread();
 }
 
@@ -725,12 +849,12 @@ template <>
 void run_throttled_sequence<4>()
 {
     hal::nop::thread();
-    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
+    matmul_throttled_mvmul<4, 0>();
     hal::nop::thread();
     hal::nop::thread();
-    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1>();
+    matmul_throttled_mvmul<4, 1>();
     hal::nop::thread();
-    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
+    matmul_throttled_mvmul<4, 2>();
     hal::nop::thread();
     hal::nop::thread();
 }
@@ -740,13 +864,13 @@ void run_throttled_sequence<5>()
 {
     hal::nop::thread();
     hal::nop::thread();
-    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
+    matmul_throttled_mvmul<5, 0>();
     hal::nop::thread();
     hal::nop::thread();
-    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1>();
+    matmul_throttled_mvmul<5, 1>();
     hal::nop::thread();
     hal::nop::thread();
-    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
+    matmul_throttled_mvmul<5, 2>();
     hal::nop::thread();
     hal::nop::thread();
 }
@@ -857,37 +981,40 @@ inline void matmul_configure_mop_throttled(
             }
         });
 
-    constexpr std::uint32_t outer_loops                = (THROTTLE_LEVEL > 3) ? 2 : (high_fidelity ? to_underlying(math_fidelity) : 1);
-    const std::uint32_t inner_loops                    = (!is_in1_16x32) ? 2 : 1;
-    constexpr hal::AddressModifier addr_mod_inner_loop = (THROTTLE_LEVEL > 3) ? hal::AddressModifier::AddrMod2 : hal::AddressModifier::AddrMod4;
-    auto mop =
-        hal::mop::loop(outer_loops, hal::mop::loop(inner_loops, hal::replay::get_operation(replay_range), hal_lib::matmul_mvmul_op<addr_mod_inner_loop>));
+    constexpr std::uint32_t outer_loops = (THROTTLE_LEVEL > 3) ? 2 : (high_fidelity ? to_underlying(math_fidelity) : 1);
+    const std::uint32_t inner_loops     = (!is_in1_16x32) ? 2 : 1;
+    // The MVMULs that are not replayed carry the DEST row of the order's last MVMUL of a half (levels 1-3) or quarter (4-5)
+    constexpr std::uint16_t last_row                   = MATMUL_THROTTLED_LAST_DEST_ROW<THROTTLE_LEVEL>;
+    constexpr hal::AddressModifier addr_mod_inner_loop = MATMUL_THROTTLED_LOOP_MOD<THROTTLE_LEVEL>;
+    constexpr auto keep                                = hal::fpu::SourceRelease::None;
+    auto mop                                           = hal::mop::loop(
+        outer_loops, hal::mop::loop(inner_loops, hal::replay::get_operation(replay_range), hal_lib::matmul_mvmul_op<addr_mod_inner_loop, keep, last_row>));
 
     if (!is_in1_32x16 && !is_in1_16x32 && !is_in0_32x16 && !is_in0_16x32)
     {
         if constexpr (high_fidelity && THROTTLE_LEVEL > 3)
         {
-            mop = mop.patch(hal::mop::last_inner, hal_lib::matmul_mvmul_op<hal::AddressModifier::AddrMod4>)
-                      .patch(hal::mop::last_outer, hal_lib::matmul_mvmul_op<hal::AddressModifier::AddrMod5>);
+            mop = mop.patch(hal::mop::last_inner, hal_lib::matmul_mvmul_op<MATMUL_THROTTLED_HALF_MOD, keep, last_row>)
+                      .patch(hal::mop::last_outer, hal_lib::matmul_mvmul_op<hal::AddressModifier::AddrMod5, keep, last_row>);
         }
         else if constexpr (high_fidelity)
         {
-            mop = mop.patch(hal::mop::last_inner, hal_lib::matmul_mvmul_op<hal::AddressModifier::AddrMod5>)
+            mop = mop.patch(hal::mop::last_inner, hal_lib::matmul_mvmul_op<hal::AddressModifier::AddrMod5, keep, last_row>)
                       .patch(
                           hal::mop::last_outer,
-                          reuse_a ? hal_lib::matmul_mvmul_op<hal::AddressModifier::AddrMod6, hal::fpu::SourceRelease::SrcA>
-                                  : hal_lib::matmul_mvmul_op<hal::AddressModifier::AddrMod6, hal::fpu::SourceRelease::SrcB>);
+                          reuse_a ? hal_lib::matmul_mvmul_op<hal::AddressModifier::AddrMod6, hal::fpu::SourceRelease::SrcA, last_row>
+                                  : hal_lib::matmul_mvmul_op<hal::AddressModifier::AddrMod6, hal::fpu::SourceRelease::SrcB, last_row>);
         }
         else
         {
             if constexpr (THROTTLE_LEVEL > 3)
             {
-                mop = mop.patch(hal::mop::last_inner, hal_lib::matmul_mvmul_op<hal::AddressModifier::AddrMod4>);
+                mop = mop.patch(hal::mop::last_inner, hal_lib::matmul_mvmul_op<MATMUL_THROTTLED_HALF_MOD, keep, last_row>);
             }
             mop = mop.patch(
                 hal::mop::last_outer,
-                reuse_a ? hal_lib::matmul_mvmul_op<hal::AddressModifier::AddrMod5, hal::fpu::SourceRelease::SrcA>
-                        : hal_lib::matmul_mvmul_op<hal::AddressModifier::AddrMod5, hal::fpu::SourceRelease::SrcB>);
+                reuse_a ? hal_lib::matmul_mvmul_op<hal::AddressModifier::AddrMod5, hal::fpu::SourceRelease::SrcA, last_row>
+                        : hal_lib::matmul_mvmul_op<hal::AddressModifier::AddrMod5, hal::fpu::SourceRelease::SrcB, last_row>);
         }
     }
 
