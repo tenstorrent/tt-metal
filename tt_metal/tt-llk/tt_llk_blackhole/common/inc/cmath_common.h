@@ -54,6 +54,13 @@ static std::uint32_t src_zero_flag_hw       = 0xff; // last value written to the
 static std::uint32_t src_zero_flag_srca_fmt = 0xff; // cached operand formats feeding the compute default
 static std::uint32_t src_zero_flag_srcb_fmt = 0xff;
 
+// ALU_ACC_CTRL_INT8_math_enabled as last written by the math thread (_llk_math_hw_configure_ and the
+// _llk_math_reconfig_data_format*_ family are its only writers). Ops that must set INT8_math_enabled for a
+// short window -- MOVA2D/MOVB2D writing the low halves of Dst32b rows with a 16-bit Dst configured, see
+// _set_int8_math_for_dst32b_lo_() -- restore it from here, so an Int8/Int32 configuration survives them.
+// 0 is the reset value of the field.
+static std::uint32_t int8_math_enabled_hw = 0;
+
 // The one writer. Out-of-line so the write exists in a single copy (code size — a matmul kernel
 // otherwise overflows its slot).
 // No STALLWAIT: every reader (SrcB zero-flag generation, the SrcA MOV path) latches this flag when its
@@ -130,6 +137,24 @@ inline void _configure_copy_zero_flag_state_(const std::uint32_t src_dst_format,
 inline void _invalidate_src_zero_flag_state_()
 {
     src_zero_flag_hw = 0xff;
+}
+
+// Blackhole erratum (MOVA2D.md / MOVB2D.md, ClockGating.md): a MOVA2D/MOVB2D with UseDst32bLo while neither
+// ALU_ACC_CTRL_Fp32_enabled nor ALU_ACC_CTRL_INT8_math_enabled is set is clocked like a Dst16b access, so with
+// the Dst clock gaters enabled (RISCV_DEBUG_REG_DEST_CG_CTRL, on from reset) its writes outside the quarter of
+// Dst a 16-bit access to that row would clock are lost (silicon: transpose_tile of fp32 data at dst 2 and 3 in
+// half-sync lost the low 16 bits of every datum). The documented fix is INT8_math_enabled = 1 for those moves.
+// On Blackhole INT8_math_enabled changes nothing a MOVA2D/MOVB2D writes when SrcAFmt already has an 8-bit
+// exponent (Float32 / Tf32 / Float16_b): it only forces Use8bExponent and selects the Dst32b row-valid bits.
+// Bracket exactly the UseDst32bLo moves with these two; nothing else may run in between.
+inline void _set_int8_math_for_dst32b_lo_()
+{
+    cfg_reg_rmw_tensix<ALU_ACC_CTRL_INT8_math_enabled_RMW>(1);
+}
+
+inline void _restore_int8_math_after_dst32b_lo_()
+{
+    cfg_reg_rmw_tensix<ALU_ACC_CTRL_INT8_math_enabled_RMW>(int8_math_enabled_hw);
 }
 
 inline void reset_counters(const std::uint32_t setrwc)

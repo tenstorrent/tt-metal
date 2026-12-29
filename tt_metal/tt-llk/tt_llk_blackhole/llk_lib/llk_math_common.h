@@ -53,6 +53,7 @@ inline void _llk_math_hw_configure_(const std::uint32_t srca_data_format, const 
     // costs the math thread 6 cycles on Blackhole (sdpa_weighted_reduce MATH_ISOLATE +2.6%, measured with matched code
     // addresses, so not code placement).
     cfg::write<cfg::Access::TensixCfgUnit, cfg::AluAccCtrl::INT8_math_enabled, cfg::Sec::S0>(int8_math_enabled);
+    ckernel::math::int8_math_enabled_hw = int8_math_enabled;
     cfg::write<cfg::Access::TensixCfgUnit, cfg::AluAccCtrl::Fp32_enabled, cfg::Sec::S0, is_fp32_dest_acc_en ? 1 : 0>();
     cfg::write<cfg::Access::TensixCfgUnit, cfg::AluAccCtrl::SFPU_Fp32_enabled, cfg::Sec::S0, is_fp32_dest_acc_en ? 1 : 0>();
     LLK_ASSERT_BLOCK(llk_assert_fp32_dest_acc_en = is_fp32_dest_acc_en);

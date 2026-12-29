@@ -67,6 +67,10 @@ inline void transpose_dest_configure_mop();
  *
  * @tparam transpose_of_faces: Also transpose the arrangement of faces, not just elements within a face.
  * @note Toggles DISABLE_IMPLIED_SRCA_FMT and the SrcA format/FP32/zero-flag config bits, restoring them on exit.
+ * @note Sets ALU_ACC_CTRL_INT8_math_enabled around exactly the DEST_32B_LOW MOVA2Ds (Blackhole Dst clock-gating
+ *       erratum: with Fp32_enabled = 0 and INT8_math_enabled = 0 they are clocked like Dst16b accesses, and with the
+ *       Dst gaters on, their writes to Dst32b rows outside the clocked quarter are lost), restoring the value the
+ *       math thread last configured afterwards.
  */
 template <bool transpose_of_faces>
 inline void transpose_dest_32b()
@@ -108,13 +112,16 @@ inline void transpose_dest_32b()
         hal_lib::set_fp32_enabled<0>();
         hal_lib::set_srca_format<DataFormat::Float32>();
 
-        // SrcA faces 0..3 -> low halves of Dst faces 0..3: eight MOVA2D
+        // SrcA faces 0..3 -> low halves of Dst faces 0..3: eight MOVA2D, with INT8_math_enabled set so that
+        // they are not clocked as Dst16b accesses (Dst clock-gating erratum; see _set_int8_math_for_dst32b_lo_).
+        hal_lib::set_int8_math_for_dst32b_lo();
         hal_lib::move<hal::move::Span<hal::move::SrcA, hal::move::Dst> {
             .from_row              = hal::move::face(0).row(0),
             .to_row                = hal::move::face(0).row(0),
             .rows                  = hal::move::rows::faces(4),
             .address_modifier      = hal::AddressModifier::AddrMod1,
             .destination_32bit_low = true}>();
+        hal_lib::restore_int8_math_after_dst32b_lo();
     }
     else
     {
@@ -127,6 +134,8 @@ inline void transpose_dest_32b()
         hal_lib::set_srca_format<DataFormat::Float32>();
 
         // Write transposed Face 0 low bits to Dest, to make room for Face 1 high bits
+        // (INT8_math_enabled bracket: Dst clock-gating erratum, see _set_int8_math_for_dst32b_lo_)
+        hal_lib::set_int8_math_for_dst32b_lo();
         hal_lib::move<hal::move::Span<hal::move::SrcA, hal::move::Dst> {
             .from_row               = hal::move::face(0).row(0),
             .to_row                 = hal::move::face(0).row(0),
@@ -134,6 +143,7 @@ inline void transpose_dest_32b()
             .address_modifier       = hal::AddressModifier::AddrMod1,
             .final_address_modifier = hal::AddressModifier::AddrMod0,
             .destination_32bit_low  = true}>(); // Dest=16, SrcA=0
+        hal_lib::restore_int8_math_after_dst32b_lo();
 
         hal_lib::set_fp32_enabled<1>();
 
@@ -169,6 +179,10 @@ inline void transpose_dest_32b()
         hal_lib::set_fp32_enabled<0>();
         hal_lib::set_srca_format<DataFormat::Float32>();
 
+        // The three low-half writes below run with INT8_math_enabled set (Dst clock-gating erratum, see
+        // _set_int8_math_for_dst32b_lo_); nothing else runs inside the bracket.
+        hal_lib::set_int8_math_for_dst32b_lo();
+
         // Write transposed Face 1 low bits to Face 2's area in Dest
         hal_lib::move<hal::move::Span<hal::move::SrcA, hal::move::Dst> {
             .from_row              = hal::move::face(1).row(0),
@@ -192,6 +206,8 @@ inline void transpose_dest_32b()
             .rows                  = hal::move::rows::Face,
             .address_modifier      = hal::AddressModifier::AddrMod1,
             .destination_32bit_low = true}>();
+
+        hal_lib::restore_int8_math_after_dst32b_lo();
     }
 
     // Restore config state
