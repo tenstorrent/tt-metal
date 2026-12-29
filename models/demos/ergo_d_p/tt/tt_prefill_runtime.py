@@ -213,7 +213,7 @@ class ErgoPrefillRuntime(TtPrefillRuntime):
         real = [c for c in chunks if not c.is_empty]
         assert skip_lm_head or len(real) == 1, "a forward of several chunks is headless"
         rows = chunk // self.config.sp_factor
-        if len(chunks) == 1 and real:
+        if len(chunks) == 1:
             # A whole-tensor slice aliases its input.
             inputs = [input_tensor]
         else:
@@ -304,7 +304,7 @@ class ErgoPrefillRuntime(TtPrefillRuntime):
         callback = on_layer_complete if sink is not None else None
         if self.expert_swaps is not None:
             self.expert_swaps.before_chunk()
-        if len(chunks) == 1 and real:
+        if len(chunks) == 1:
             out = self.model.prefill_forward(
                 xs[0],
                 self.rope_indexed[chunk_size],
