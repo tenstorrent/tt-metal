@@ -398,12 +398,17 @@ void RiscFirmwareInitializer::clear_l1_state(tt::ChipId device_id) {
 
 void RiscFirmwareInitializer::clear_dram_state(tt::ChipId device_id) {
     log_debug(tt::LogMetal, "Clearing DRAM for device {}", device_id);
-    auto dram_size_per_channel = cluster_.get_soc_desc(device_id).dram_view_size;
-    auto num_dram_channels = cluster_.get_soc_desc(device_id).get_num_dram_views();
-    constexpr uint32_t start_address = 0;
-    std::vector<uint8_t> zero_vec(dram_size_per_channel, 0);
+    const DeviceAddr dram_size_per_channel = cluster_.get_soc_desc(device_id).dram_view_size;
+    const size_t num_dram_channels = cluster_.get_soc_desc(device_id).get_num_dram_views();
+    constexpr uint32_t chunk_size = 64 * 1024 * 1024;
+    const std::vector<uint8_t> zero_vec(std::min<DeviceAddr>(chunk_size, dram_size_per_channel), 0);
     for (int channel = 0; channel < num_dram_channels; ++channel) {
-        cluster_.write_dram_vec(zero_vec.data(), zero_vec.size(), device_id, channel, start_address);
+        for (DeviceAddr offset = 0; offset < dram_size_per_channel;) {
+            const uint32_t length =
+                static_cast<uint32_t>(std::min<DeviceAddr>(chunk_size, dram_size_per_channel - offset));
+            cluster_.write_dram_vec(zero_vec.data(), length, device_id, channel, offset);
+            offset += length;
+        }
         cluster_.dram_barrier(device_id);
     }
 }
