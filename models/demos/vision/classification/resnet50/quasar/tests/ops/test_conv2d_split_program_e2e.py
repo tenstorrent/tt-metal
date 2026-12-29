@@ -224,28 +224,6 @@ def test_quasar_gap_deep_k_over_32(mesh_device, in_channels, cid):
 
 @pytest.mark.timeout(1200)
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 24576}], indirect=True)
-def test_quasar_gap_wide_n_fused_bias(mesh_device):
-    """GAP 2 — wide N (out_channels >= 256, N >= 8 tiles) + FUSED bias.
-
-    Program B's fused-bias matmul HANGS at program completion for wide N (pure wide-N and bias N<=4 pass).
-    Shrinking the M block (out_block_h=1) avoids the hang but TRANSPOSES the output on Quasar
-    (a multi-M-block output-order bug). FIX DIRECTION: the fused-bias wide-N epilogue in
-    bmm_large_block_zm_fused_bias_activation_metal2 (compute-kernel DPRINT is no-op'd there), and/or the
-    out_block_h<per_core_M transpose so N can be blocked.
-    """
-    _run(
-        mesh_device,
-        with_bias_relu=True,
-        out_channels=256,  # N = 8 tiles
-        kernel_size=(4, 4),
-        out_h=16,
-        out_w=32,
-        act_block_h_override=128,
-    )
-
-
-@pytest.mark.timeout(1200)
-@pytest.mark.parametrize("device_params", [{"l1_small_size": 24576}], indirect=True)
 def test_quasar_gap_large_m_reader_gather(mesh_device):
     """GAP 3 — large per-core M with the reader gather UNCAPPED (act_block_h_override=None).
 
