@@ -770,7 +770,7 @@ class LTXPipeline(PipelineAPIMixin):
         os.makedirs(embed_cache_dir, exist_ok=True)
         checkpoint = os.path.abspath(self.checkpoint_name) if self.checkpoint_name is not None else None
         gemma = os.path.abspath(self.gemma_path) if self.gemma_path is not None else None
-        key_data = json.dumps(("device", checkpoint, gemma, self.mode, prompts))
+        key_data = json.dumps(("device", checkpoint, gemma, self.mode, [prompt.strip() for prompt in prompts]))
         key = hashlib.md5(key_data.encode()).hexdigest()
         return os.path.join(embed_cache_dir, f"{key}.device.pt")
 
@@ -786,7 +786,7 @@ class LTXPipeline(PipelineAPIMixin):
             return torch.load(cache_path, weights_only=False)
 
         with Watchdog("gemma text-encode"):
-            results = self.gemma_encoder_pair.encode(prompts)
+            results = self.gemma_encoder_pair.encode([prompt.strip() for prompt in prompts])
 
         if use_cache:
             torch.save(results, cache_path)
