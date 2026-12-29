@@ -120,9 +120,11 @@ class StageLayout:
         host = self.host_rank_of(rank)
         return host * per_host, (host + 1) * per_host
 
-    def boundary_pairs(self, sender_stage: int, mesh_rows: int) -> list:
-        """The D2D services across the boundary from ``sender_stage`` to the next stage, ordered by first row."""
-        receiver_stage = sender_stage + 1
+    def boundary_pairs(self, sender_stage: int, mesh_rows: int, *, receiver_stage: int | None = None) -> list:
+        """The D2D services across the boundary from ``sender_stage`` to the next stage, or to an earlier
+        ``receiver_stage`` that a loop returns to, ordered by first row."""
+        if receiver_stage is None:
+            receiver_stage = sender_stage + 1
         if receiver_stage >= self.num_stages:
             raise ValueError(f"stage {sender_stage} is the last stage and has no outbound boundary")
         pairs = []
