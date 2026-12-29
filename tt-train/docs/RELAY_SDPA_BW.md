@@ -39,9 +39,7 @@ Under a **causal mask**, only the lower triangle of `(row i, col j)` block pairs
 3. **1-hop neighbor packet sharing:** when a row is active at consecutive timesteps, its packet stays on the same core or moves to an adjacent worker. Across gaps, the partial `dQ` spills to DRAM and is reloaded.
 4. **Stationary K/V columns in L1:** each core holds its K/V column in local L1 and swaps it with DRAM as rarely as possible.
 
-The parity-snake schedule satisfies all four at once over `T = 2C` sequence blocks and `T + 1` timesteps:
-
-![Causal Relay SDPA Backward — Parity-Snake Schedule](images/relay_sdpa_bw_snake.gif)
+The parity-snake schedule satisfies all four at once over `T = 2C` sequence blocks and `T + 1` timesteps.
 
 For the closed-form schedule equations and formal proofs of balance, 1-hop locality, link collision freedom, and the `≤ 2` DRAM loads/step bound, see *"FlashAttention Backward Pass on a NoC-Connected Core Grid"* (B. Klockiewicz, 2026).
 
@@ -65,9 +63,7 @@ Path positions:  0 →  2 →  4 →  6 →  7 →  5 →  3 →  1 →  0
 
 Each leg advances by two path positions. The turns (`C4 → C5` and `C8 → C1`) span just one. Each transfer goes directly to the next ring core; the skipped worker does not forward the packet. This bounds distance **along the path**, not the number of physical NoC links.
 
-In the animation, follow **R8**: it starts on C8, wraps to C1 and finishes on C7.
-
-![Full attention: eight query packets visit all eight K/V columns in eight steps](images/relay_sdpa_bw_full.gif)
+For example, packet **R8** starts on C8, wraps to C1 and finishes on C7 after seven transfers.
 
 ## 3. Placing Core Groups on the Blackhole Grid
 
