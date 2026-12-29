@@ -125,8 +125,13 @@ inline void calculate_sfpu_binary(
             // is not held live across the log. The log body already returns NaN for y < 0 and NaN y, but it
             // normalises -0.0 to +0.0 (-> -inf); this guard keeps xlogy(x, -0.0) = NaN (test_xlogy_nonpositive).
             sfpi::vFloat in1 = sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi];
-            v_if((in1 < 0.0f) || (in1 == nan)) { product = nan; }
-            v_endif;
+            if constexpr (is_fp32_dest_acc_en) {
+                v_if(sfpi::as<sfpi::vInt>(in1) < 0) { product = nan; }
+                v_endif;
+            } else {
+                v_if((in1 < 0.0f) || (in1 == nan)) { product = nan; }
+                v_endif;
+            }
             if constexpr (!is_fp32_dest_acc_en) {
                 // software RNE approach:
                 product = float32_to_bf16_rne(product);
