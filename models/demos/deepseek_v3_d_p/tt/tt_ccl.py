@@ -529,22 +529,19 @@ class TT_CCL:
         reserved for it (reserve_mla_sparse_kv_gather_rows).
 
         Each layer gathers one selected cache slot's prefix into this replicated batch-1 scratch (or dispatches
-        compact rows into it), overwriting it before sparse SDPA consumes it. Layers run serially, so one
-        stable-address buffer per cache representation is sufficient for the model.
+        compact rows into it). Both paths populate every row selected by sparse SDPA, so the buffer needs
+        no initial fill. Layers run serially and share one stable buffer per cache representation.
         """
-        import torch
-
         key = self.sparse_kv_gather_key(seq_len=seq_len, row_width=row_width, dtype=dtype, layout=layout)
         if key not in self.mla_sparse_kv_gather_buffers:
             rows = self.mla_sparse_kv_gather_rows.get(key)
             assert rows is not None, f"no layer reserved a sparse KV gather buffer for {key}"
-            self.mla_sparse_kv_gather_buffers[key] = ttnn.from_torch(
-                torch.zeros(1, 1, rows, row_width),
+            self.mla_sparse_kv_gather_buffers[key] = ttnn.empty(
+                (1, 1, rows, row_width),
                 device=self.mesh_device,
                 layout=layout,
                 dtype=dtype,
                 memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh_device),
             )
         return self.mla_sparse_kv_gather_buffers[key]
 
