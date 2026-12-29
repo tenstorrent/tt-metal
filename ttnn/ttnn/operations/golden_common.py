@@ -37,6 +37,32 @@ def golden_to_output_dtype(tensor, dtype):
     return tensor.to(ttnn.ttnn_dtype_to_torch_dtype(dtype))
 
 
+_HOST_INTEGER_RANGES = {
+    ttnn.int32: (-(2**31), 2**31 - 1),
+    ttnn.uint32: (0, 2**32 - 1),
+    ttnn.uint16: (0, 2**16 - 1),
+    ttnn.uint8: (0, 2**8 - 1),
+    ttnn.int8: (-(2**7), 2**7 - 1),
+}
+
+
+def golden_host_float_to_integer(tensor, dtype):
+    """Return the values the host stores when it converts a float tensor to an integer dtype.
+
+    Values truncate toward zero, out-of-range values saturate, and NaN gives the maximum of the dtype.
+    A tensor that is not floating point, or a dtype that is not one of these integer dtypes, is returned unchanged.
+    """
+
+    import torch
+
+    if dtype not in _HOST_INTEGER_RANGES or not isinstance(tensor, torch.Tensor) or not tensor.is_floating_point():
+        return tensor
+    low, high = _HOST_INTEGER_RANGES[dtype]
+    converted = torch.trunc(tensor.to(torch.float64))
+    converted = torch.where(torch.isnan(converted), torch.full_like(converted, high), converted)
+    return torch.clamp(converted, min=low, max=high).to(torch.int64).to(ttnn.ttnn_dtype_to_torch_dtype(dtype))
+
+
 def golden_compute_gradients(output, inputs, grad_output):
     """Compute ordered gradients, preserving None for inputs unused by the output."""
 

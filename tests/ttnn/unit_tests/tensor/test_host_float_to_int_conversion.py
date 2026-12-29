@@ -32,3 +32,11 @@ def test_to_dtype_float_to_integer_dtype(dtype):
     tensor = ttnn.from_torch(data, dtype=ttnn.float32)
     result = ttnn.to_torch(ttnn.to_dtype(tensor, dtype)).to(torch.int64)
     assert result[0, 0, 0, :8].tolist() == EXPECTED[dtype]
+
+
+@pytest.mark.parametrize("dtype", list(EXPECTED))
+def test_host_golden_matches_conversion(dtype):
+    from ttnn.operations.golden_common import golden_host_float_to_integer
+
+    data = torch.tensor(VALUES, dtype=torch.float32)
+    assert golden_host_float_to_integer(data, dtype).to(torch.int64).tolist() == EXPECTED[dtype]

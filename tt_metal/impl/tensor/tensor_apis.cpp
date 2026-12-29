@@ -425,9 +425,10 @@ tt::tt_metal::DistributedHostBuffer preprocess_buffers(
     return input_storage;
 }
 
-// Casts one element to DstType. A float converts to an integer type only within its range:
-// out-of-range values saturate and NaN gives the maximum, as ttnn.typecast does on the device, so the result is the
-// same on every host. Every other conversion is a static_cast.
+// Casts one element to DstType. A float converts to an integer type only within its range: out-of-range values
+// saturate and NaN gives the maximum, whatever its sign, so the result is the same on every host. For 32-bit and
+// 16-bit targets and positive NaN this is what ttnn.typecast gives on the device; 8-bit targets saturate here where the
+// device wraps. Every other conversion is a static_cast.
 template <typename SrcType, typename DstType>
 DstType saturating_cast_nan_to_max(SrcType value) {
     if constexpr (std::is_integral_v<DstType> && !std::is_integral_v<SrcType>) {
