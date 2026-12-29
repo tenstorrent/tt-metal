@@ -874,28 +874,32 @@ def test_preset_validation_null_blocks_defaults_and_config_json_guards(registry,
         "type": "custom_loss",
         "options": {"k": 1},
     }
-    monkeypatch.setenv("OMPI_COMM_WORLD_SIZE", "4")
-    monkeypatch.delenv("TT_METAL_MPI_INIT", raising=False)
-    mpi_preset = register_preset(
-        {
-            "preset": {"name": "test/mpi-spaced", "model": "org/guarded", "method": "lora"},
-            "device": {"type": "p150", "mesh_shape": [1, 1]},
-            "limits": {
-                "general": {"max_sequence_length": 128},
-                "model": {"lora": {"max_rank": 4, "target_modules": ["  q_proj  ", "q_proj"]}},
-            },
-            "components": {
-                "model": {"provider": "  hf  ", "model_type": "  llama  ", "runner_type": "  memory_efficient  "},
-                "optimizer": {"type": "  AdamW  ", "master_dtype": "  float32  "},
-                "loss": {"type": "  cross_entropy  "},
-            },
-        }
-    )
-    assert mpi_preset.model_provider == "hf" and mpi_preset.model_type == "llama"
-    assert mpi_preset.optimizer_type == "AdamW" and mpi_preset.loss_type == "cross_entropy"
-    assert mpi_preset.allowed_lora_targets == ("q_proj",) and mpi_preset.max_lora_rank == 4
-    with expect_error(ValueError, "multi-rank distributed context"):
-        read_config(apply_preset(mpi_preset, _job("org/guarded", optimizer={"lr": 1e-4})))
+    import ttnn
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ttnn, "distributed_context_is_initialized", lambda: False)
+        mp.setenv("OMPI_COMM_WORLD_SIZE", "4")
+        mp.delenv("TT_METAL_MPI_INIT", raising=False)
+        mpi_preset = register_preset(
+            {
+                "preset": {"name": "test/mpi-spaced", "model": "org/guarded", "method": "lora"},
+                "device": {"type": "p150", "mesh_shape": [1, 1]},
+                "limits": {
+                    "general": {"max_sequence_length": 128},
+                    "model": {"lora": {"max_rank": 4, "target_modules": ["  q_proj  ", "q_proj"]}},
+                },
+                "components": {
+                    "model": {"provider": "  hf  ", "model_type": "  llama  ", "runner_type": "  memory_efficient  "},
+                    "optimizer": {"type": "  AdamW  ", "master_dtype": "  float32  "},
+                    "loss": {"type": "  cross_entropy  "},
+                },
+            }
+        )
+        assert mpi_preset.model_provider == "hf" and mpi_preset.model_type == "llama"
+        assert mpi_preset.optimizer_type == "AdamW" and mpi_preset.loss_type == "cross_entropy"
+        assert mpi_preset.allowed_lora_targets == ("q_proj",) and mpi_preset.max_lora_rank == 4
+        with expect_error(ValueError, "multi-rank distributed context"):
+            read_config(apply_preset(mpi_preset, _job("org/guarded", optimizer={"lr": 1e-4})))
 
     # Non-finite numpy/bfloat16 values, mutable set/bytearray freezing, malformed lora in apply_preset, and mixed YAML keys.
     import ml_dtypes

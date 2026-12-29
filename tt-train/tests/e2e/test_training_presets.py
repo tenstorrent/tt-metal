@@ -111,8 +111,15 @@ def test_a_preset_trains_at_its_limits(preset):
         job.setup(config)
         job.train()
     finally:
+        import sys
+
+        unwinding = sys.exc_info()[0] is not None
         job.cleanup()
-        ttml.core.distributed.release_metal_env()
+        try:
+            ttml.core.distributed.release_metal_env()
+        except Exception:
+            if not unwinding:
+                raise
 
     print(f"{preset.name}: validation loss {losses}")
     assert len(losses) == 2, f"{preset.name}: expected validation before step 1 and after step {STEPS}, got {losses}"
