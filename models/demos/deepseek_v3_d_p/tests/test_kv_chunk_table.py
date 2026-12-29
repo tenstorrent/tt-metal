@@ -124,7 +124,9 @@ def _k31_stage(layout, rank, first_layer, count, base_addr):
     }
 
 
-def _k31_table(tmp_path, monkeypatch, layout, name, *, index, kda, snapshot=False):
+def _k31_table(
+    tmp_path, monkeypatch, layout, name, *, index, kda, snapshot=False, kda_rows=_K31_KDA_ROWS, alias_rows=None
+):
     """Build and round-trip a merged table over kvpe (+ the DSA index cache) (+ the KDA slabs) (+ DFlash2)."""
     from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import kimi_k3_kda_config
     from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import KdaContractGeometry
@@ -167,7 +169,7 @@ def _k31_table(tmp_path, monkeypatch, layout, name, *, index, kda, snapshot=Fals
                 _k31_stage(layout, 0, 0, 3, 0x4000_0000),
                 _k31_stage(layout, 1, 3, 2, 0x4800_0000),
             ],
-            layer_rows=_K31_KDA_ROWS,
+            layer_rows=kda_rows,
         )
     path = kv_chunk_table.build_and_serialize_kv_chunk_table(
         mesh_device=None,
@@ -183,6 +185,7 @@ def _k31_table(tmp_path, monkeypatch, layout, name, *, index, kda, snapshot=Fals
         stage_layouts=stage_layouts,
         layer_rows=_K31_MLA_ROWS,
         kda=kda_spec,
+        kvpe_alias_rows=alias_rows,
         dflash_spec=kv_chunk_table.dflash_mla_spec(
             num_layers=5,
             latent_dim=576,
@@ -280,6 +283,37 @@ def test_kimi_k31_index_and_kda_share_one_table(tmp_path, monkeypatch, layout):
     for k31_id, (reference, ref_id) in enumerate([(dsa, 0), (dsa, 1), (k3, 1), (k3, 2)]):
         assert _config_contents(k31, k31_id) == _config_contents(reference, ref_id), f"config {k31_id:02d}"
     _assert_token_runs_on_their_sp_tp_chips(k31, layout)
+
+
+@pytest.mark.parametrize("layout", _K31_LAYOUTS)
+def test_hybrid_table_ending_in_kda_spans_every_layer(tmp_path, monkeypatch, layout):
+    """MLA at 2 and 6, KDA at 7: every config spans 8 layers. Layer 7 has no token chunks, and the MLA rows keep
+    the addresses they have in a table without KDA."""
+    kda_rows = [0, 1, 3, 4, 7]
+    table = _k31_table(tmp_path, monkeypatch, layout, "kda_last", index=True, kda=True, kda_rows=kda_rows)
+    tokens_only = _k31_table(tmp_path, monkeypatch, layout, "tokens", index=True, kda=False)
+
+    assert [table.config(i).num_layers for i in range(4)] == [8, 8, 8, 8]
+    for config_id, layers in enumerate([_K31_MLA_ROWS, _K31_MLA_ROWS, kda_rows, kda_rows]):
+        _, rows = _config_contents(table, config_id)
+        assert sorted({layer for (layer, _), locs in rows.items() if any(loc[1] for loc in locs)}) == layers
+        if config_id < 2:
+            _, expected = _config_contents(tokens_only, config_id)
+            assert {key: rows[key] for key in expected} == expected
+
+
+def test_alias_rows_cannot_overlap_trailing_kda_layers(tmp_path, monkeypatch, expect_error):
+    with expect_error(AssertionError, "must add rows past config 0's 8 written rows"):
+        _k31_table(
+            tmp_path,
+            monkeypatch,
+            _K31_LAYOUTS[0].values[0],
+            "alias",
+            index=True,
+            kda=True,
+            kda_rows=[0, 1, 3, 4, 7],
+            alias_rows={7: 6},
+        )
 
 
 def _assert_token_runs_on_their_sp_tp_chips(table, layout):
