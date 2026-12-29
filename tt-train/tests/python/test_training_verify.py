@@ -449,6 +449,8 @@ def test_aliases_prepare_load_slice_rows_and_host_device_check_guards(hf_dir, tm
     # 5. Nested frozen Preset.model_options (MappingProxyType) does not crash apply_preset, and --model-provider hf
     #    overriding a preset that pins another provider does not inherit that other provider's model.options.
     class _NestedOptsProvider(HfModelProvider):
+        Options = None
+
         def __init__(self, settings, mesh):
             assert settings.options == {"nested": {"k": "v"}}
             super().__init__(replace(settings, provider="hf", options={}, model_type="llama"), mesh)
@@ -497,6 +499,8 @@ def test_aliases_prepare_load_slice_rows_and_host_device_check_guards(hf_dir, tm
     seen_preset_only: list[dict] = []
 
     class _PresetOnlyProvider(HfModelProvider):
+        Options = None
+
         def __init__(self, settings, mesh):
             seen_preset_only.append(dict(settings.options))
             super().__init__(replace(settings, provider="hf", options={}, model_type="llama"), mesh)
@@ -599,6 +603,8 @@ def _register_custom_provider(name: str):
     from ttml.jobs.model import HfModelProvider
 
     class CustomModelProvider(HfModelProvider):
+        Options = None
+
         def __init__(self, settings, mesh):
             # Pretend the checkpoint's custom model_type maps onto Llama underneath (real model packages build their own
             # AbstractModuleBase + hf_spec). Strip custom options before delegating to HfModelProvider.
@@ -931,6 +937,8 @@ def test_presets_apply_checks_model_options_empty_tp_options_empty_lora_and_mult
     tp_seen_opts: list[dict] = []
 
     class _RecordingProvider(HfModelProvider):
+        Options = None
+
         def __init__(self, settings, mesh):
             if mesh.tensor_parallel:
                 tp_seen_opts.append(dict(settings.options))
@@ -1092,6 +1100,8 @@ def test_presets_apply_checks_model_options_empty_tp_options_empty_lora_and_mult
         assert compat_checks["its presets apply to a job"].ok is True, compat_checks["its presets apply to a job"]
 
         class _NoLoraCheckProvider(HfModelProvider):
+            Options = None
+
             def __init__(self, settings, mesh):
                 # Simulates an external provider calling hf.check() only (ignoring settings.lora.target_modules).
                 super().__init__(replace(settings, provider="hf", options={}, model_type="llama", lora=None), mesh)

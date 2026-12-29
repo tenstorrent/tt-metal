@@ -224,16 +224,23 @@ def verify_model(
     the device and reuse checks run on (for multi-chip models). Returns every check; ``ok`` is False for a failed one,
     None for one that didn't apply. ``on_device`` adds the checks that build the model on its mesh; ``check_reuse``
     adds a back-to-back ``TrainingJob`` lifecycle check with ``release_metal_env()`` between jobs."""
-    from ttml.common.utils import NON_SEQ_ITERABLES, validate_finite_float, validate_names
+    from ttml.common.utils import NON_SEQ_ITERABLES, validate_finite_float, validate_int_arg, validate_names
     from ttml.formats.peft import lora_targets as validate_peft_targets
     from ttml.modules import LoraConfig
 
-    from .config import _whole, read_device
+    from .config import read_device
     from .device import plan_mesh
     from .model import ModelSettings, build_model_provider, check_model_options
     from .presets import _thaw, apply_preset, get_preset, presets
 
-    seq_len = _whole(max_sequence_length, "max_sequence_length", 32)
+    try:
+        seq_len = validate_int_arg(max_sequence_length, "max_sequence_length")
+    except TypeError:
+        raise ValueError(
+            f"max_sequence_length must be a whole number of at least 32, got {max_sequence_length!r}"
+        ) from None
+    if seq_len < 32:
+        raise ValueError(f"max_sequence_length must be a whole number of at least 32, got {max_sequence_length!r}")
     if seq_len % 32:
         raise ValueError(f"max_sequence_length ({seq_len}) must be a multiple of 32")
     max_sequence_length = seq_len
