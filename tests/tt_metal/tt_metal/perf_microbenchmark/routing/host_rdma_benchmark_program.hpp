@@ -41,7 +41,7 @@ struct InjectionCase {
 struct InjectionResult {
     double host_issue_us = 0;
     double host_retire_us = 0;
-    tt_metal::CoreCoord service_core{};
+    tt_metal::CoreCoord service_core;
     uint32_t noc = 0;
     uint32_t slot_bytes = 0;
     uint32_t clock_mhz = 0;

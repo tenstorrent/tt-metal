@@ -24,8 +24,10 @@
 #include <vector>
 
 #include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-logger/tt-logger.hpp>
 
 #include "distributed/mesh_device_impl.hpp"

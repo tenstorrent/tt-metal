@@ -129,7 +129,7 @@ void register_cases(HostRdmaBenchmark& program) {
         test.warmup_per_sink = std::max<uint32_t>(8u, (kWarmup / scale / channels) / 8u * 8u);
         test.writes_per_sink.assign(channels, kWrites / scale / channels);
         benchmark::RegisterBenchmark(
-            ("host_rdma/" + name).c_str(), [&program, test](benchmark::State& state) { measure(state, program, test); })
+            "host_rdma/" + name, [&program, test](benchmark::State& state) { measure(state, program, test); })
             ->UseManualTime()
             ->Iterations(1);
     };
