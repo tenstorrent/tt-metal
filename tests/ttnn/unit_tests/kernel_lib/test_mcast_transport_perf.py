@@ -110,7 +110,8 @@ def _device_kernel_ns(mode):
     return results["DEVICE KERNEL"]["AVG"]
 
 
-def test_multicast_outperforms_chain_on_broad_fanout():
+def test_multicast_outperforms_chain_on_broad_fanout(metal_env_provider):
+    metal_env_provider.release()
     multicast_ns = _device_kernel_ns("multicast")
     chain_ns = _device_kernel_ns("chain")
     logger.info(
