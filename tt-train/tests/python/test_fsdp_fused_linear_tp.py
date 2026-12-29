@@ -134,11 +134,15 @@ class TestFusedLinearOnTPxFSDP:
         assert len(actual) == self.mesh.axis_size("tp") * self.mesh.axis_size("fsdp")
         _assert_close_devices(actual, expected, "output")
 
-    def test_backward_matches_gathered_backward(self):
+    @pytest.mark.usefixtures("strict_ccl_topology")
+    @pytest.mark.parametrize("reduce_dtype", [None, ttnn.DataType.FLOAT32], ids=["default", "fp32"])
+    def test_backward_matches_gathered_backward(self, reduce_dtype):
         def grads(fused_linear: bool) -> Dict[str, List[np.ndarray]]:
             model = _build_tp_block()
             model.train()
-            ttml.fsdp.fully_shard(model, fused_linear=fused_linear)
+            ttml.fsdp.fully_shard(model, fused_linear=fused_linear, reduce_dtype=reduce_dtype)
+            if fused_linear:
+                assert "up.weight" in ttml.fsdp.fused_linear_parameters(model)
             # Another batch on every FSDP rank: the unfused path averages the ranks' gradients, and a fused backward
             # that kept each rank's own slice would only match it with the same batch everywhere.
             ttml.ops.unary.mean(model(self._input_per_fsdp_rank(seed=1))).backward(False)

@@ -202,6 +202,10 @@ void sharded_weight_linear_backward(
             if (fp32_reduce && whole_weight_grad.dtype() != ttnn::DataType::FLOAT32) {
                 whole_weight_grad = ttnn::typecast(whole_weight_grad, ttnn::DataType::FLOAT32);
             }
+            // A column-parallel dW inherits the activation's last-dim TP shard, which can collide with
+            // the FSDP scatter. Restore the weight's shard on the other dimension, leaving DP labels intact.
+            const int tp_dim = dim == -2 ? -1 : -2;
+            core::distributed::relabel_output_shard_dim(stripe, tp_dim, whole_weight_grad, tp_dim);
             weight_grad = ttnn_fixed::distributed::reduce_scatter(
                 whole_weight_grad, static_cast<int>(stripe_shape.rank()) + dim, cluster_axis);
         }
