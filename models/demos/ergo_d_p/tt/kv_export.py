@@ -19,8 +19,19 @@ DECODE_BANKS = 8
 DECODE_CHUNK = 128
 
 
-def read_layer_kv(mesh_device, kv_cache, slot, layer, n_tokens, chunk_size) -> tuple[torch.Tensor, torch.Tensor]:
-    """One layer's K and V ``[kv_heads, n_tokens, head_dim]`` in token order, read from the prefill cache."""
+def kv_shards(kv_cache) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+    """Every chip's shard of the K and V caches on host, in bf16, which holds each bf8 value exactly."""
+    assert not kv_cache.bounded_sliding, "bounded sliding caches are not exported"
+    return tuple(
+        [ttnn.to_torch(s).to(torch.bfloat16) for s in ttnn.get_device_tensors(c)] for c in (kv_cache.k, kv_cache.v)
+    )
+
+
+def read_layer_kv(
+    mesh_device, kv_cache, slot, layer, n_tokens, chunk_size, shards=None
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """One layer's K and V ``[kv_heads, n_tokens, head_dim]`` in token order, read from the prefill cache, or from
+    its host ``shards`` (``kv_shards``) when given."""
     rows, cols = tuple(mesh_device.shape)
     cache_k, cache_v, batch_idx, capacity, bounded = kv_cache.layer_view(slot, layer)
     assert not bounded, "bounded sliding caches are not exported"
@@ -28,15 +39,21 @@ def read_layer_kv(mesh_device, kv_cache, slot, layer, n_tokens, chunk_size) -> t
     keep = torch.nonzero(positions < n_tokens, as_tuple=True)[0]
     keep = keep[torch.argsort(positions[keep])]
 
-    def gather(cache):
-        shards = ttnn.get_device_tensors(cache)
+    def gather(cache, host):
+        device = ttnn.get_device_tensors(cache)
         heads = [
-            torch.cat([ttnn.to_torch(shards[r * cols + c])[batch_idx, 0].float() for r in range(rows)])[keep]
+            torch.cat(
+                [
+                    (ttnn.to_torch(device[r * cols + c]) if host is None else host[r * cols + c])[batch_idx, 0].float()
+                    for r in range(rows)
+                ]
+            )[keep]
             for c in range(cols)
         ]
         return torch.stack(heads)
 
-    return gather(cache_k), gather(cache_v)
+    k_host, v_host = (None, None) if shards is None else shards
+    return gather(cache_k, k_host), gather(cache_v, v_host)
 
 
 def _bank_chunk_perm(cache_len: int) -> torch.Tensor:
