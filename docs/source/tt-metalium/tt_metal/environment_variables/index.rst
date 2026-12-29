@@ -10,7 +10,7 @@ TT_METAL_HOME
 
 **Description:**
 
-``TT_METAL_HOME`` is an environment variable that points to the root directory of the tt-metal repository. It may be needed before running some tests, or scripts. It is not mandated by the metal runtime.
+``TT_METAL_HOME`` is an environment variable that points to the root directory of the tt-metal repository. It may be needed before running some tests, or scripts. It is not mandated by the metal runtime, but the runtime still reads it when it is set, for example for the default profiler output directory and for the fabric physical grouping descriptor lookup.
 
 **Usage:**
 
