@@ -47,7 +47,7 @@ BEVFORMER_VARIANT=base BEVFORMER_HOST_FALLBACK=1 BEVFORMER_HOST_OPS=conv2d \
     pytest -sv models/experimental/bevformer/quasar/tests/pcc/test_bevformer.py
 ```
 
-Lowest output PCC on a Blackhole P100 (11x10), `BEVFORMER_HOST_FALLBACK=1 BEVFORMER_HOST_OPS=conv2d`:
+Lowest output PCC on a Blackhole P150 (11x10), `BEVFORMER_HOST_FALLBACK=1 BEVFORMER_HOST_OPS=conv2d`:
 
 | Grid | tiny | small | base |
 |---|---|---|---|
