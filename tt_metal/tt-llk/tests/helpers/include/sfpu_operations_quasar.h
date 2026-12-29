@@ -326,7 +326,7 @@ constexpr std::uint32_t kSoftplusThresholdBits      = 0x41A00000u; // 20.0f
 #endif
 
 /**
- * @brief Seed the PRNG for dropout with an explicit seed (fuser path; the dispatcher passes kDropoutSeed).
+ * @brief Seed dropout's hash stream with an explicit seed (fuser path; the dispatcher passes kDropoutSeed).
  *
  * @tparam APPROX Whether to use the approximate path (dropout has none).
  * @param seed Seed handed to dropout_init.
@@ -785,7 +785,9 @@ void init_unary_sfpu_operation_quasar()
     }
     else if constexpr (OPERATION == SfpuType::rand)
     {
+#ifndef RAND_NO_INIT
         init_rand<APPROX>(static_cast<std::uint32_t>(RAND_SEED));
+#endif
     }
     else if constexpr (OPERATION == SfpuType::ema)
     {
@@ -2067,9 +2069,9 @@ alignas(4) inline constexpr std::uint8_t RESHUFFLE_ROWS_FUSER_MASK[ckernel::sfpu
 // order: every from_row % 4 and to_row % 4 arm of the SFPTRANSP path, and the same-lane-group path for each of the
 // four groups; no pair overwrites a later pair's source.
 // Keep in sync with COPY_DEST_ROWS_FUSER_BANDS / COPY_DEST_ROW_FUSER_ROWS in helpers/golden_generators.py.
-inline constexpr std::uint32_t COPY_DEST_ROWS_FUSER_IN_BAND   = 1;
-inline constexpr std::uint32_t COPY_DEST_ROWS_FUSER_OUT_BAND  = 6;
-inline constexpr std::uint32_t COPY_DEST_ROW_FUSER_ROWS[][2]  = {
+inline constexpr std::uint32_t COPY_DEST_ROWS_FUSER_IN_BAND  = 1;
+inline constexpr std::uint32_t COPY_DEST_ROWS_FUSER_OUT_BAND = 6;
+inline constexpr std::uint32_t COPY_DEST_ROW_FUSER_ROWS[][2] = {
     {5, 18},
     {9, 1},
     {0, 15},

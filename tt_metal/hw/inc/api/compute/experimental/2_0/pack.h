@@ -42,7 +42,8 @@ constexpr void pack_check() {
  * 32-bit Dest), the packer ReLU `relu`, L1 accumulation off, and the one-tile pack MOP. out's base is the DFB ring
  * base, so one init serves every back() of the ring. Re-init when another op ran in between (Quasar rule) and before
  * packing to a different output: pack uses one fixed buffer descriptor, so the last pack_init picks the output base.
- * No uninit. Float16_b, or Float32 at a 32-bit Dest. Blackhole: relu must be None.
+ * No uninit. Float16_b, or Float32 at a 32-bit Dest. Restores the pass-through packer edge mask if a reduce_init
+ * programmed one. Blackhole: relu must be None.
  *
  * | Param Type | Name                | Description                                       | Type        | Valid Range        | Required |
  * |------------|---------------------|---------------------------------------------------|-------------|--------------------|----------|
@@ -69,7 +70,8 @@ ALWI void pack_init(LLKOperand<Format, Shape> out) {
  * Id-free pack. Copies one tile from DST to output tile `itile` of `out`. Formats and geometry were programmed at
  * pack_init. Blackhole: the pack address is `tile_address(out, itile)` (out.l1_address is the buffer base); uses
  * out-of-order (absolute) addressing and does not auto-advance an internal fifo pointer like legacy pack_tile does.
- * Quasar: L1 tile out.entry_idx + itile * out.stride_tiles, relative to the pack_init's base.
+ * Quasar: L1 tile out.entry_idx + itile * out.stride_tiles, relative to the pack_init's base, so `out` must be based
+ * where the last pack_init programmed: re-init before packing to another buffer (an LLK-assert build checks this).
  *
  * | Param Type | Name | Description | Type | Valid Range | Required |
  * |------------|------|-------------|------|-------------|----------|
@@ -83,6 +85,7 @@ ALWI void pack_init(LLKOperand<Format, Shape> out) {
 template <DataFormat Format, TensorShape Shape>
 ALWI void pack_tile(LLKOperand<Format, Shape> out, std::uint32_t itile, std::uint32_t ifrom_dst) {
     detail::pack_check<Format, Shape>();
+    LLK_CHECK_INIT_BASE(PACK, PACK0, out);
     // out_of_order_output=true: pack to the absolute address (no fifo_wr_tile_ptr bump).
     PACK((llk_pack<
           LLKOperand<Format, Shape>::descriptor,
@@ -96,6 +99,8 @@ ALWI void pack_tile(LLKOperand<Format, Shape> out, std::uint32_t itile, std::uin
  * Id-free block pack of a ct_dim x rt_dim block (loop form of pack_tile): DST[ifrom_dst + i] -> output tile
  * start_out_tile + i, i < ct_dim * rt_dim. Quasar: the block must fit one Dest section (static_assert). No tails: the
  * block divides the full dim, so every block op covers the same tile count.
+ * Quasar: a block of more than one tile needs adjacent tiles (stride_tiles == 1, asserted): on a STRIDED side shared
+ * by several threads loop the tile form over the tiles of each reserve, or bind the side BLOCKED.
  *
  * | Param Type | Name                | Description                                  | Type       | Valid Range | Required |
  * |------------|---------------------|----------------------------------------------|------------|-------------|----------|
@@ -108,6 +113,7 @@ ALWI void pack_tile(LLKOperand<Format, Shape> out, std::uint32_t itile, std::uin
 template <std::uint32_t ct_dim, std::uint32_t rt_dim, DataFormat Format, TensorShape Shape>
 ALWI void pack_block(LLKOperand<Format, Shape> out, std::uint32_t ifrom_dst, std::uint32_t start_out_tile = 0) {
     static_assert(llk_block_fits_dest<DST_ACCUM_MODE, ct_dim * rt_dim>(), "pack_block: block exceeds Dest");
+    LLK_ASSERT(ct_dim * rt_dim == 1 || detail::contiguous(out), "pack_block: contiguous out only");
     for (std::uint32_t i = 0; i < ct_dim * rt_dim; ++i) {
         experimental::pack_tile(out, start_out_tile + i, ifrom_dst + i);
     }

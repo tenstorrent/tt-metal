@@ -1,0 +1,23 @@
+2026-12-07 14:06:57.073 | INFO     | tt_py_test_utils_common.op_test_base:log_nd_core_summary:421 - Chip map device 0: non-UBB /dev/tenstorrent/0 0000:01:00.0 board=0x4613193412d
+2026-12-07 14:06:57.073 | INFO     | tt_py_test_utils_common.op_test_base:log_nd_core_summary:423 - ND report: 1 of 1 devices non-deterministic (3 checks)
+2026-12-07 14:06:57.073 | INFO     | tt_py_test_utils_common.op_test_base:log_nd_core_summary:443 - ND summary device 0 [non-UBB /dev/tenstorrent/0 0000:01:00.0 board=0x4613193412d]: 3/3 checks; pattern no core mapping for this test; failing checks per core:
+2026-12-07 14:06:57.074 | WARNING  | tt_py_test_utils_common.op_test_base:_run_op_test:939 - Number of non-deterministic outputs on device 0 is 3
+2026-12-07 14:06:57.075 | ERROR    | tests.didt.test_noc_integrity:_log_link_report:1102 - NOC link report: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) NOC0 all: 580/580 pairs fail; types 0x0004: vc 2, 2048 B, the only type run
+NOC link report: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) NOC0 dst arc: 4/4 pairs fail; types 0x0004: vc 2, 2048 B, the only type run
+NOC link report: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) NOC0 dst eth: 48/48 pairs fail; types 0x0004: vc 2, 2048 B, the only type run
+NOC link report: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) NOC0 dst gddr-endpoint: 32/32 pairs fail; types 0x0004: vc 2, 2048 B, the only type run
+NOC link report: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) NOC0 dst pcie: 4/4 pairs fail; types 0x0004: vc 2, 2048 B, the only type run
+NOC link report: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) NOC0 dst tensix: 476/476 pairs fail; types 0x0004: vc 2, 2048 B, the only type run
+NOC link report: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) NOC0 dst x280: 16/16 pairs fail; types 0x0004: vc 2, 2048 B, the only type run
+NOC link report: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) NOC0 src tensix: 580/580 pairs fail; types 0x0004: vc 2, 2048 B, the only type run
+NOC link report: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) NOC1 all: 580/580 pairs fail; types 0x0004: vc 2, 2048 B, the only type run
+NOC link report: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) NOC1 dst arc: 4/4 pairs fail; types 0x0004: vc 2, 2048 B, the only type run
+NOC link report: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) NOC1 dst eth: 48/48 pairs fail; types 0x0004: vc 2, 2048 B, the only type run
+NOC link report: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) NOC1 dst gddr-endpoint: 32/32 pairs fail; types 0x0004: vc 2, 2048 B, the only type run
+NOC link report: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) NOC1 dst pcie: 4/4 pairs fail; types 0x0004: vc 2, 2048 B, the only type run
+NOC link report: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) NOC1 dst tensix: 476/476 pairs fail; types 0x0004: vc 2, 2048 B, the only type run
+NOC link report: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) NOC1 dst x280: 16/16 pairs fail; types 0x0004: vc 2, 2048 B, the only type run
+NOC link report: chip 0 (non-UBB /dev/tenstorrent/0 0000:01:00.0) NOC1 src tensix: 580/580 pairs fail; types 0x0004: vc 2, 2048 B, the only type run
+=========================== short test summary info ============================
+FAILED tests/didt/test_noc_integrity.py::test_noc_integrity[blackhole-1chips-tensix]
+======================= 1 failed, 7 deselected in 2.27s ========================

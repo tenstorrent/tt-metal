@@ -368,8 +368,8 @@ Tensor default_arena(MoEBlockResources& resources, const MoEHeadSetup& setup) {
 
 // Bind the same persistent words by name in both schedules. An iterated
 // router also needs the iteration barrier (rit).
-void bind_words(MoEBlockResources& resources, const std::string& key, HeadSchedule& schedule) {
-    for (const auto& spec : head_words(*schedule.model)) {
+void bind_words(MoEBlockResources& resources, const std::string& key, HeadSchedule& schedule, uint32_t mailbox_words) {
+    for (const auto& spec : head_words(*schedule.model, mailbox_words)) {
         const auto& tensor =
             resources.persistent_words("moe_head/" + key + "/" + spec.name, spec.cores, spec.words, spec.align);
         schedule.words.push_back(static_cast<uint32_t>(tensor.buffer()->address()));
@@ -388,8 +388,8 @@ bool can_share_buffers(const HeadModel& primary, const HeadModel& full) {
     if (persistent_shapes(primary) != persistent_shapes(full)) {
         return false;
     }
-    const auto words = head_words(primary);
-    for (const auto& spec : head_words(full)) {
+    const auto words = head_words(primary, full.mailbox_words);
+    for (const auto& spec : head_words(full, primary.mailbox_words)) {
         const auto it = std::find_if(words.begin(), words.end(), [&](const auto& w) { return w.name == spec.name; });
         if (it != words.end() && (it->words != spec.words || it->align != spec.align || it->cores != spec.cores)) {
             return false;
@@ -486,7 +486,7 @@ const MoEHeadSetup& setup_moe_head(
         program_config.l1_free = free_l1;
         program_config.cb_floor = floor;
         setup.primary.model = make_head_model(mesh, program_config, resources.port_luts());
-        bind_words(resources, key, setup.primary);
+        uint32_t mailbox_words = setup.primary.model->mailbox_words;
         setup.inputs = persistent_inputs(resources, *setup.primary.model, fit.row_blocks);
         setup.arena_bytes = head_tensor_shapes(*setup.primary.model).arena_bytes;
         if (program_config.shape.chunk_aligned) {
@@ -506,9 +506,13 @@ const MoEHeadSetup& setup_moe_head(
                     "moe_head: a resource cannot share tail schedules with different grouped block counts ({} and {})",
                     grouped,
                     automatic.row_blocks);
-                bind_words(resources, key, *setup.grouped);
+                mailbox_words = std::max(mailbox_words, setup.grouped->model->mailbox_words);
                 setup.arena_bytes = std::max(setup.arena_bytes, head_tensor_shapes(*setup.grouped->model).arena_bytes);
             }
+        }
+        bind_words(resources, key, setup.primary, mailbox_words);
+        if (setup.grouped) {
+            bind_words(resources, key, *setup.grouped, mailbox_words);
         }
         return setup;
     });

@@ -122,6 +122,10 @@ tt_stl/**/*move_only_function* @ayerofieiev-tt @akerteszTT @riverwuTT @ezaiakinT
 # Model bringup tools
 tools/bringup/ @ctr-martemovTT
 
+# Diagnostics tools: the NOC integrity screens
+tools/diagnostics/ @avelickovTT @pavlepopovic @mbezuljTT @nmilicevicTT @ianastasijevicTT
+tools/diagnostics/**/CMakeLists.txt @avelickovTT @pavlepopovic @mbezuljTT @nmilicevicTT @ianastasijevicTT
+
 # Scaleout Tools
 tools/**/scaleout/ @tt-aho @tt-asaigal @aliuTT @Riddy21 @agupta-tt @cfjchu @jpanasiukTT
 tools/**/scaleout/**/CMakeLists.txt @tt-aho @tt-asaigal @aliuTT @Riddy21 @agupta-tt @cfjchu @jpanasiukTT @tenstorrent/metalium-developers-infra
@@ -633,6 +637,7 @@ tests/ttnn/unit_tests/operations/experimental/indexed_page_cache/ @tenstorrent/m
 tests/ttnn/unit_tests/operations/experimental/moe_block/ @tenstorrent/metalium-developers-ds-prefill
 tests/ttnn/integration_tests/deepseek_moe/ @tenstorrent/metalium-developers-ds-prefill
 tt_py_test_utils_common/moe_block_op_checks.py @tenstorrent/metalium-developers-ds-prefill
+tt_py_test_utils_common/measure/ @tenstorrent/metalium-developers-ds-prefill
 tests/ttnn/unit_tests/operations/experimental/test_attn_res_*.py @tenstorrent/metalium-developers-ds-prefill
 tests/ttnn/unit_tests/operations/experimental/all_to_all_matmul/ @tenstorrent/metalium-developers-ops-leads @tenstorrent/tt-ops-code-gen
 tests/ttnn/unit_tests/operations/experimental/indexer_fused/ @tenstorrent/metalium-developers-ops-leads @tenstorrent/tt-ops-code-gen
