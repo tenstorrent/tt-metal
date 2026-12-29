@@ -21,14 +21,15 @@ from models.demos.common.prefill.runners.layer_completion_layout import layer_co
 from models.demos.common.prefill.runners.stage_layout import BoundaryPair, StageLayout
 from models.demos.common.prefill.runners.visit_plan import configured_plan, streamed
 from models.demos.deepseek_v3_d_p.tt.runners import output_check
+from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_4 import GLM54Adapter
 
 
 def pp2(**env):
-    return configured_plan({"PREFILL_VISIT_PLAN": "glm54_pp2", **env}, "glm_5_4", 2)
+    return configured_plan({"PREFILL_VISIT_PLAN": "glm54_pp2", **env}, GLM54Adapter())
 
 
 def pp8():
-    return configured_plan({"PREFILL_VISIT_PLAN": "glm54_pp8"}, "glm_5_4", 8)
+    return configured_plan({"PREFILL_VISIT_PLAN": "glm54_pp8"}, GLM54Adapter())
 
 
 def test_pp2_owners_run_both_passes():
@@ -108,7 +109,7 @@ def test_reverse_seam():
     [
         {"PREFILL_PP_LAYER_COUNTS": "40,38"},
         {"PREFILL_PP_LAYER_OFFSET": "1"},
-        {"PREFILL_VISIT_PLAN": "glm54_pp8"},
+        {"PREFILL_VISIT_PLAN": "glm54_pp3"},
         {"PREFILL_NUM_LAYERS": "78"},
     ],
 )

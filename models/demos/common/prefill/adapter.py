@@ -307,6 +307,10 @@ class PrefillModelAdapter(ABC):
         layers."""
         return None
 
+    def visit_plan(self, name: str) -> Optional[VisitPlan]:
+        """A looped model's placement ``name`` whose stages run several passes of the loop, or ``None`` (default)."""
+        return None
+
     def layer_split_boundaries(self, num_layers: int) -> Optional[set]:
         """Layer indices at which a pipeline rank may START (its ``first_layer_idx`` must be one of
         these). ``None`` => unconstrained (dense models — any split is fine). The runner

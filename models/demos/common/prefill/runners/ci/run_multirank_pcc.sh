@@ -323,7 +323,6 @@ case "${MODEL}" in
         # Unlike the unrolled stages, visits ack their layers from the host. A D2H record has no layer ID, its place
         # in the chunk's sequence gives it, and a stage's two visits interleave the records of different chunks.
         RUNNER_ENV+="${VISITS} export PREFILL_LAYER_ACK_D2H=0; export PREFILL_TTNN_CACHE='${GLM_CACHE}';"
-        RUNNER_ENV+=" export TT_PREFILL_STAGE_HANG_DETECTION_ENABLED=${TT_PREFILL_STAGE_HANG_DETECTION_ENABLED:-1};"
         PRODUCER_ENV+="${VISITS}"
         ;;
     esac

@@ -78,10 +78,11 @@ def arm_hang_detector(
 
 
 @contextlib.contextmanager
-def watch_visit(rank: int, operations, *, warmup: bool = False):
+def watch_visit(*, warmup: bool = False):
     """Bound one round of a visit plan, whose links may idle for whole rounds where the detector would see a hang.
 
-    On timeout dump all stacks and exit, even if a device call holds the GIL. tt-run then stops the other ranks.
+    On timeout dump all stacks, even if a device call holds the GIL. The rank stays up for inspection. Unlike the
+    detector, this runs no TT_PREFILL_STAGE_HANG_COMMAND_TO_EXECUTE.
     """
     if os.environ.get(ENABLED_ENV, "0") != "1":
         yield
@@ -91,8 +92,7 @@ def watch_visit(rank: int, operations, *, warmup: bool = False):
         if warmup
         else os.environ.get(TIMEOUT_ENV, DEFAULT_TIMEOUT_S)
     )
-    print(f"[pp rank {rank}] watchdog {timeout}s for visits {operations}", flush=True)
-    faulthandler.dump_traceback_later(timeout, exit=True)
+    faulthandler.dump_traceback_later(timeout)
     try:
         yield
     finally:

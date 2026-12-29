@@ -13,6 +13,7 @@ from unittest import mock
 import pytest
 
 from models.demos.common.prefill.runners import prefill_producer as producer
+from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_4 import GLM54Adapter
 
 CHUNKS = 4
 LAYERS = 3
@@ -37,7 +38,9 @@ def run_main(monkeypatch):
         "MEDIA_MAX_REFS": 0,
         "MEDIA": [],
         "PASS_SCHEDULE": None,
-        "ADAPTER": types.SimpleNamespace(name="glm_5_4", verify_layer_completions=False),
+        "ADAPTER": types.SimpleNamespace(
+            name="glm_5_4", verify_layer_completions=False, visit_plan=GLM54Adapter().visit_plan
+        ),
     }.items():
         monkeypatch.setattr(producer, name, value)  # raising: a renamed global fails here
     monkeypatch.setattr(producer, "_load_env_config", lambda: None)

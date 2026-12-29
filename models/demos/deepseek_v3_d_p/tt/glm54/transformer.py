@@ -66,8 +66,7 @@ class TtGlm54Transformer(TtPrefillTransformer):
     in (None: every pass of the loop it holds), and ``state_dict["loop_gates"]``: the damp gates' host weights, one
     dict per loop pass (``reference.glm_5_4.synthetic_gates`` form)."""
 
-    # A visit plan runs part of the loop per visit. It binds each visit's own copy to that visit and the next.
-    _split_loop = False
+    # A visit plan binds each visit's own copy to that visit and the next.
     visit = successor = None
 
     def __init__(
@@ -88,7 +87,7 @@ class TtGlm54Transformer(TtPrefillTransformer):
         # pass 1's top-k sets instead (A5), so its blocks see the stage's full/shared map. Pass 1's top-k sets are
         # numbered by the model's own map (pass1_index_set), so keep it too.
         self._loop_passes = None if loop_passes is None else tuple(loop_passes)
-        self._split_loop = split_loop
+        self._split_loop = split_loop  # A visit runs part of the loop.
         self.visit_gate = None
         self.sliding_window_cache: SlidingWindowCache | None = None
         self._model_config = config

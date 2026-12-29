@@ -1034,7 +1034,7 @@
 # Media coverage adds ~4 min at warm JIT (four stages ~130 s, scaled_fp8 ~85 s, rotations and mesh opens ~15 s).
 # The MTP section after them is GLM-5.3's (glm_components_suite) on GLM-5.4's released weights and the MTP cache its
 # runner serves.
-# The two visit placements (test_glm54_visits_on_device) add 15 min.
+# The two visit placements (test_glm54_visits_on_device) add 12 min at warm JIT, 15 allowed.
 - name: "(GLM-5.4-744B) damp gate, two-bank attention, loop, stage placement, loop handoff and MTP accuracy 5k"
   fabric_profile: torus_xy
   cmd: |

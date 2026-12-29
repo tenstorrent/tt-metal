@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""GLM-5.4 pipeline visits (tt/glm54/visits.md). Positions count layer executions, stages own physical blocks.
+"""Pipeline stages that a chunk visits more than once (GLM-5.4: tt/glm54/visits.md). Positions count layer executions, stages own physical blocks.
 
 A chunk is admitted every ``interval`` rounds, and visit i of chunk c runs in round
 ``c * interval + starts[i]`` (``stream``). That order is fixed, so every host of a stage takes the
@@ -143,37 +143,18 @@ def owner_visits(schedule: PassSchedule, indexer_types: list, cuts: tuple[int, .
     return VisitPlan(schedule, tuple(visits))
 
 
-# GLM-5.4's plans by PREFILL_VISIT_PLAN. ``cuts`` is owner_visits' argument. Both admit a chunk every INTERVAL rounds and
-# give a loop stage its two passes in alternate rounds. glm54_pp8's loop return through host
-# memory has one round to arrive.
-INTERVAL = 2
-_PLANS = {
-    "glm54_pp2": dict(cuts=(40,), starts=(0, 1, 3, 4), host_return=False),
-    "glm54_pp8": dict(
-        cuts=(13, 26, 33, 40, 47, 54, 66),
-        starts=(0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12),
-        host_return=True,
-    ),
-}
-
-
-def configured_plan(env: Mapping[str, str], model: str, stages: int | None = None) -> VisitPlan | None:
-    """Resolve the same visit plan in the launcher, runner and producer."""
+def configured_plan(env: Mapping[str, str], adapter) -> VisitPlan | None:
+    """The adapter's plan named by PREFILL_VISIT_PLAN, for the runner and the producer."""
     name = env.get("PREFILL_VISIT_PLAN", "")
     if not name:
         return None
-    placement = _PLANS.get(name)
-    if placement is None or model != "glm_5_4" or (stages is not None and len(placement["cuts"]) + 1 != stages):
-        raise ValueError(f"invalid PREFILL_VISIT_PLAN={name!r} for {model} on {stages} stages")
     for key in ("PREFILL_PP_LAYER_COUNTS", "PREFILL_PP_LAYER_OFFSET"):
         if env.get(key):
             raise ValueError(f"{key} conflicts with PREFILL_VISIT_PLAN")
-    from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import pass_schedule
-    from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import glm_5_4_hf_config
-
-    config = glm_5_4_hf_config()
-    schedule = pass_schedule(config)
-    if int(env.get("PREFILL_NUM_LAYERS", len(schedule))) != len(schedule):
+    plan = adapter.visit_plan(name)
+    if plan is None:
+        raise ValueError(f"{adapter.name} has no PREFILL_VISIT_PLAN={name!r}")
+    positions = len(plan.schedule)
+    if int(env.get("PREFILL_NUM_LAYERS", positions)) != positions:
         raise ValueError("PREFILL_NUM_LAYERS: a visit plan requires the complete pass schedule")
-    plan = owner_visits(schedule, config.indexer_types, placement["cuts"])
-    return streamed(replace(plan, host_return=placement["host_return"]), INTERVAL, placement["starts"])
+    return plan

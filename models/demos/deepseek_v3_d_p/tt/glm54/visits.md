@@ -1,34 +1,41 @@
-# GLM-5.4 loop placement
+# GLM-5.4 on 4×4 stages that visit the loop twice
 
-The reference schedule runs 78 physical layers in 106 positions. The second pass revisits layers 26 through 53. A visit is a consecutive range of positions on one stage. The unrolled `sc1` and `sc4` placements visit each stage once, and `sc4` gives the two passes separate stages. The two placements below use 4×4 stages, 2,560-token chunks, and visit the loop's stages twice per chunk.
+GLM-5.4 runs layers 26–53 twice, so its 78 layers make 106 layer passes. `sc1` and `sc4` give each pass its own stage. The two placements here run both passes of a loop layer on one stage, so its weights and KV are stored once. A chunk (2,560 tokens) then visits the loop's stages twice. A visit is a consecutive range of passes on one stage.
 
 | Launcher config | Plan | Layers per stage | Stage order per chunk |
 | --- | --- | --- | --- |
 | `sc1_4x4` | `glm54_pp2` | 0–39, 40–77 | 0, 1, 0, 1 |
 | `sc4_rr` | `glm54_pp8` | 0–12, 13–25, 26–32, 33–39, 40–46, 47–53, 54–65, 66–77 | 0, 1, 2, 3, 4, 5, 2, 3, 4, 5, 6, 7 |
 
-A loop layer's weights and KV serve both passes on its stage.
+`sc4_rr` has 12 processes: each odd stage spans two hosts.
 
-`sc4_rr` has 12 processes for eight stages. The two hosts of each odd stage split the mesh rows, run the same device work and report layer completions only from the leader. Both terminal hosts must report finite output.
+## Order
 
-## Loop return
+* The plans are in the GLM-5.4 adapter, the order in `visit_plan.py`. A chunk is admitted every two rounds, and each of its visits has a fixed round after that. Every stage repeats its own order and waits only for its own links, without agreement between ranks.
+* A stage sends at most once and receives at most once per round. A received chunk waits in the input buffers of the visit that will run it.
+* A chunk's later visits wait for the next chunk's input. The driver must therefore send an empty record before it waits for completions, or the last chunks never finish. The record follows the chunks through every visit and ends the epoch.
+* The driver must wait for all completions of a slot before it reuses the slot.
 
-PP2 returns over the fabric link between its two stages. PP8's return from stage 5 to stage 2 would cross two busy stages, so it goes through host memory instead: stage 5's hosts copy the activation from the device, send it over TCP (`host_return.py`, on `PREFILL_LOOP_RETURN_INTERFACE`), and stage 2 writes it to the device when the second visit is due. Stage 2 already holds the chunk's record from the first visit.
+## State
 
-## Ownership and order
+* The stage owns the weights, KV and window history. Each visit has its own trace and metadata.
+* What a chunk needs in its second visit is saved outside the trace, in a lane that belongs to the chunk from the first visit to the last: the stage's top-k sets and, on gate 1's stage, the input to gate 2.
+* The activation travels with the MTP token IDs. The original loop input goes along up to gate 1, and top-k indices where a cut falls inside a reuse group. The last visit runs MTP.
+* Layer completions carry the pass position 0–105, then MTP's seven decode levels 106–112. Records of different chunks can interleave.
 
-* The producer sends one H2D record per chunk. A zero-length record closes the stream before a wait for warm-up, draining or rewinding a slot. A rewind waits for all previous completions, so visits need the producer's completion drain. A short count stops the producer.
-* A lane belongs to a single (slot, start, end) from a stage's first visit to its last. The stage saves its local top-k sets and the gate-1 result when needed. Every visit has its own trace controller and metadata. Copies outside capture restore the lane into fixed addresses. The physical weights, KV and window history belong to the stage for the whole request.
-* The first visit embeds. The original loop input travels to gate 1. The gate's stage retains the input to gate 2. MTP chunk IDs, lookahead IDs and provided levels accompany the activation through the return. The last visit runs the coda and MTP. A cut within a reuse group also forwards its seed indices.
-* Each directed service has one credit. A round schedules at most one send and one receive per stage. The rank stages operands before granting a receive. Receivers copy out to the input buffers of the visit that will run the chunk, one set per visit, then both ends reclaim their links before reuse.
-* Chunks stream. One is admitted every two rounds, and each visit has a fixed round after its chunk's admission (`visit_plan.py`). Every stage repeats its own order and waits only for its own links, without agreement between ranks. The producer's empty record travels the same path as a chunk and ends the epoch. A failed visit marks the records behind it, computing stops, every link still drains, and all ranks raise at the end of the epoch. This covers failures on the host. If one host of a two-host stage skips a collective its peer has dispatched, the peer's devices stop and the watchdog ends the run.
-* A stream makes a chunk's later visits wait for the next chunk's input. The producer must close the epoch before it waits for completions. A producer that stops without closing leaves the later visits to the watchdog.
-* Completion IDs are explicit, so records of different chunks can interleave. The trunk uses its pass positions 0–105. MTP follows at 106–112, seven decode levels sharing one physical cache. The producer then expects 113 completions per chunk. Control records have none.
+## Return to the first loop stage
+
+`glm54_pp2` returns over the fabric. In `glm54_pp8` that path would cross two busy stages, so stage 5's hosts read the activation from the device and send it over TCP to stage 2's host (`host_return.py`, on `PREFILL_LOOP_RETURN_INTERFACE`).
+
+## Failures
+
+* A failed visit marks the records behind it. The ranks stop computing, keep every link moving, and all raise at the end of the epoch.
+* A stopped device or a driver that never closes its stream is left to the launcher's stall watchdog. `TT_PREFILL_STAGE_HANG_DETECTION_ENABLED=1` also prints the stacks of a visit that takes too long.
 
 ## Differences from GLM-5.3 on 4×4 stages
 
-* GLM-5.3 has no loop, so its stages are visited once and its plan is only a layer split (`glm53_4x4.json`).
-* Visits ack layers from the host (`PREFILL_LAYER_ACK_D2H=0`), GLM-5.3 from the device. A D2H record has no layer ID, and its place in the chunk's sequence does not identify it when a stage's visits interleave chunks. The host acks split each trace at every layer.
-* The CI summary times each visit from its own layer acks, where GLM-5.3 has one time per stage. The definition is the same.
-* A visit plan refuses media, so M-RoPE positions never reach these stages. The runner and the runtime both check it.
-* These placements have no golden trace, so the launcher checks completions and finite output, not PCC. It reports throughput and TTFT without a target.
+* GLM-5.3 has no loop. Each stage is visited once and its plan is only a layer split (`glm53_4x4.json`).
+* Visits ack layers from the host (`PREFILL_LAYER_ACK_D2H=0`), GLM-5.3 from the device. A device record has no layer ID, and its place in the sequence does not identify it when visits interleave chunks.
+* The CI summary times each visit, not each stage.
+* Media is refused.
+* No golden trace exists for these placements. The launcher checks completions and finite output, not PCC, and has no speed target.
