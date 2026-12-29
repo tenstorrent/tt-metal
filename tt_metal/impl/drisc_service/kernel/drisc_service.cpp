@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// DRISC service kernel: copies data between NOC endpoints and within its GDDR bank on host request.
+// DRISC service kernel: on its clients' request, copies data between NOC endpoints and within its GDDR bank, and
+// streams blocks from its bank to Tensix receivers.
 
 #include <cstddef>
 #include <cstdint>
@@ -110,9 +111,8 @@ FORCE_INLINE void start_transaction(
                     (carve.state == CARVE_SINGLE || carve.batch_next == carve.batch_count);
     t.client_slot = static_cast<uint8_t>(slot);
     t.stream_recv = 0xFFu;
-    t.stream_blocks = 0u;
+    t.sent_credits = 0u;
     t.stream_fan = 0u;
-    t.scatter_idx = 0u;
     t.krow_rows = 0u;
     const bool local = abi::command_kind(carve.cmd) == abi::CMD_LOCAL;
     t.dma_read_pending = local || dma_readable(src, payload_bytes);
@@ -131,7 +131,7 @@ FORCE_INLINE void start_transaction(
     }
 }
 
-// Non-stream copy/batch carve loop (out-of-line so main()'s hot loop stays compact and register-lean).
+// Carves a client's copies, single or from a batch, into transactions for the rest of its turn.
 FORCE_INLINE AcceptOutcome accept_copy_turn(
     uint32_t slot,
     bool shared,
@@ -183,8 +183,8 @@ FORCE_INLINE AcceptOutcome accept_copy_turn(
 }
 
 // Accept: carve client commands into transactions and start their read legs,
-// until the transaction ring or the arena says stop. Never waits on
-// completion — a full pipe just means the next tick retries.
+// until the transaction ring or the arena says stop. A full pipe just means
+// the next tick retries.
 // Single-point turn accounting: this function is the sole writer of `turn_bytes` during carving.
 FORCE_INLINE uint32_t accept_transactions(TransactionRing& txn_ring, BounceArena& bounce_arena, DmaInFlight& dma) {
     uint32_t done_changed = 0u;
@@ -206,8 +206,7 @@ FORCE_INLINE uint32_t accept_transactions(TransactionRing& txn_ring, BounceArena
         AcceptOutcome outcome;
         if (carve.state == CARVE_STREAM_NEXT) {
             StreamState& st = streams[slot];
-            if (st.stream_mode == STREAM_MODE_PIPE_KROW && st.pipe.sub_state == PIPE_SUB_RUN &&
-                st.desc.total_blocks != 0u) {
+            if (st.krow_scatter && st.pipe.sub_state == PIPE_SUB_RUN && st.total_blocks != 0u) {
                 if (dma.reads >= st.dma_read_cap) {
                     outcome = ACCEPT_STALL_PIPE;
                 } else {
@@ -353,11 +352,8 @@ FORCE_INLINE void issue_writes(
             txn_ring.mark_write_issued();
             continue;
         }
-        if (txn_ring.write_issued_bytes() == 0 && t.scatter_idx == 0 &&
-            clients[t.client_slot].state == SLOT_DETACHING) {
+        if (txn_ring.write_issued_bytes() == 0 && clients[t.client_slot].state == SLOT_DETACHING) {
             t.stream_recv = 0xFFu;
-            t.stream_fan = 0u;
-            t.krow_rows = 0u;
             txn_ring.mark_write_issued();
             continue;
         }
@@ -381,39 +377,9 @@ FORCE_INLINE void issue_writes(
                     continue;
                 }
             }
-            if (txn_ring.write_issued_bytes() == 0 && t.payload_bytes <= NOC_MAX_BURST_SIZE) {
-                const uint32_t n = noc_try_posted_write_packet(t.l1_addr, t.dst, t.payload_bytes, 0);
-                if (n == 0) {
-                    break;
-                }
-                t.posted_sent_target = noc_posted_writes_num_issued[0];
-                if (t.stream_blocks != 0u) {
-                    noc_inc_sent_credit(
-                        static_cast<uint16_t>(t.dst.noc_xy_addr), t.stream_sent_l1_addr, t.stream_blocks, 0);
-                }
-                txn_ring.mark_write_issued();
-                continue;
-            }
-            const uint32_t total_len = t.payload_bytes;
-            uint32_t done = txn_ring.write_issued_bytes();
-            while (done < total_len) {
-                const uint32_t n =
-                    noc_try_posted_write_packet(t.l1_addr + done, t.dst.at_offset(done), total_len - done, 0);
-                if (n == 0) {
-                    break;
-                }
-                done += n;
-            }
-            if (done < total_len) {
-                txn_ring.add_write_issued_bytes(done - txn_ring.write_issued_bytes());
+            if (!issue_stream_write<0>(t, txn_ring)) {
                 break;
             }
-            t.posted_sent_target = noc_posted_writes_num_issued[0];
-            if (t.stream_blocks != 0u) {
-                noc_inc_sent_credit(
-                    static_cast<uint16_t>(t.dst.noc_xy_addr), t.stream_sent_l1_addr, t.stream_blocks, 0);
-            }
-            txn_ring.mark_write_issued();
             continue;
         }
         if (txn_ring.write_issued_bytes() == 0 && t.payload_bytes <= NOC_MAX_BURST_SIZE) {
@@ -585,8 +551,8 @@ int main() {
     DmaInFlight dma;
 
     // main loop: retire -> accept -> issue writes, one non-blocking pass per tick. Ticks
-    // never wait on NOC completion, so slot scans keep running through
-    // sustained load. The first tick scans, attaching the launching client.
+    // never wait for a copy to land or a receiver to free space, so slot scans
+    // keep running through sustained load. The first tick scans, attaching the launching client.
     for (uint32_t spins = 0;; ++spins) {
         if ((spins & (abi::SLOT_SCAN_TICK_INTERVAL - 1)) == 0 && !scan_slots()) {
             break;

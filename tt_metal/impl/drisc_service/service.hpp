@@ -45,17 +45,18 @@ struct Seat {
     SeatId id;
     uint8_t noc2axi_mask;  // NIUs DRISC firmware leaves in NOC2AXI mode; the kernel never drives these
     // GDDR6 MC MPFE ports (1..3, mirrored on channels 4..7) managed by this seat, in MPFE slot order (free,
-    // NoC1-endpoint, NoC0-endpoint tile). Only the free-tile seat writes MC registers (SYSIP-400); the
-    // NoC1-endpoint-tile seat carries {0, 0, 0}.
+    // NoC1-endpoint, NoC0-endpoint tile). Only the NoC1 seat writes MC registers (SYSIP-400); the
+    // NoC0 seat carries {0, 0, 0}.
     std::array<uint8_t, num_mpfe_ports> mpfe_ports{};
     uint64_t bank_size;                                          // NoC-addressable bytes of the bank (dram_view_size)
     std::array<uint16_t, abi::BANK_ENDPOINTS> bank_noc_xy_addr;  // every endpoint of the bank, TRANSLATED
     uint32_t bank_endpoint;  // the bank's endpoint for `noc`, packed as abi::noc_xy() packs it
 };
 
-// The two seats of DRAM view `bank`, on the tiles dram_sender_logical_cores names: [0] is the NoC1-endpoint-tile seat,
-// running on NoC0; [1] is the free-tile seat, running on NoC1. Throws when `bank` is not one of the chip's DRAM views,
-// whatever dram_sender_logical_cores throws, or when a seat's NoC is one its NIU must keep in NOC2AXI mode.
+// The two seats of DRAM view `bank`, named for the NoC they run on: [0], the NoC0 seat, sits on the bank's
+// NoC1-endpoint tile, and [1], the NoC1 seat, on its free tile (dram_sender_logical_cores). Throws when `bank` is not
+// one of the chip's DRAM views, whatever dram_sender_logical_cores throws, or when a seat's NoC is one its NIU must
+// keep in NOC2AXI mode.
 std::array<Seat, num_nocs> bank_seats(
     tt::umd::Cluster& cluster, ChipId chip, const metal_SocDescriptor& soc, uint32_t bank);
 

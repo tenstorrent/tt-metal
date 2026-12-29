@@ -12,7 +12,7 @@
 #include "service_state.hpp"
 
 // Managed GDDR6 MC MPFE ports (1..3), in MPFE slot order (free, NoC1-endpoint, NoC0-endpoint tile). {0, 0, 0} on the
-// NoC1-endpoint-tile seat, so only the free-tile seat accesses MC registers (SYSIP-400 APB arbiter contention).
+// NoC0 seat, so only the NoC1 seat accesses MC registers (SYSIP-400 APB arbiter contention).
 uint8_t mpfe_ports[abi::MPFE_NUM_PORTS] = {};
 uint8_t mpfe_cur_weight[abi::MPFE_NUM_PORTS] = {};
 uint32_t mpfe_status_word[abi::MPFE_NUM_PORTS] = {};
@@ -63,7 +63,7 @@ __attribute__((noinline, optimize("Os"))) void mpfe_apply_weight(uint32_t idx, u
 
 // Set the managed MPFE ports to the default at boot, since a crashed or hung run may have left a weight behind. Always
 // writes instead of checking for a leftover first: that first read can return junk (see gddr_mc_write_mpfe_weight()).
-// A seat with mpfe_ports == {0, 0, 0} (the NoC1-endpoint-tile seat) makes no MC access and leaves header.mpfe_status
+// A seat with mpfe_ports == {0, 0, 0} (the NoC0 seat) makes no MC access and leaves header.mpfe_status
 // zero.
 __attribute__((noinline, optimize("Os"))) void mpfe_boot_reset() {
     for (uint32_t idx = 0; idx < abi::MPFE_NUM_PORTS; ++idx) {

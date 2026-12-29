@@ -43,7 +43,7 @@ alignas(16) uint16_t krow_scatter_xy[MAX_INFLIGHT_TRANSACTIONS][abi::STREAM_MAX_
 // The seat's bank, from the header the host wrote before boot.
 uint64_t bank_size;
 uint16_t bank_noc_xy_addr[abi::BANK_ENDPOINTS];
-// True when NIU0 is in stream mode (always true on the NoC1-endpoint-tile seat and on the free-tile seat).
+// True when NIU0 is in stream mode (true on both of a bank's seats).
 bool niu0_stream_enabled;
 
 // The GDDR DMA engine can read `bytes` at `src`: inside the seat's bank, in 16 B units. SeatClient::validate() mirrors
@@ -168,7 +168,7 @@ struct DmaInFlight {
 
 uint32_t window_entry_addr(uint32_t slot, uint32_t entry) {
     const uint32_t e = entry & (2 * l1::WINDOW_HALF_COMMANDS - 1);
-    return l1::BATCH_WINDOWS_START + ((slot << 8) + (slot << 7)) + ((e << 4) + (e << 3));
+    return l1::BATCH_WINDOWS_START + slot * l1::WINDOW_SIZE + e * sizeof(abi::KernelCommand);
 }
 
 // Retires the cursor's window pull once it lands, then pulls the list's next half once the window half it lands in has
@@ -192,7 +192,7 @@ __attribute__((noinline, optimize("Os"))) void pump_window(CarveCursor& carve, u
     free_pull_trids &= free_pull_trids - 1;
     noc_async_read_with_trid(
         window_entry_addr(slot, first),
-        carve.batch_list.at_offset((first << 4) + (first << 3)),
-        (entries << 4) + (entries << 3),
+        carve.batch_list.at_offset(first * sizeof(abi::KernelCommand)),
+        entries * sizeof(abi::KernelCommand),
         carve.pull_trid);
 }

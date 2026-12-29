@@ -19,18 +19,16 @@
 #include "transaction.hpp"
 
 __attribute__((noinline, optimize("Os"))) void finish_pipe_stream(StreamState& st, Client& client, uint32_t next_wr) {
-    volatile uint32_t* cfg = reinterpret_cast<volatile uint32_t*>(st.desc.config_page_addr);
-    cfg[PREFETCHER_PIPE_CFG_FIFO_PTR_CHECKPOINT] = st.desc.recv_l1_base + next_wr;
+    volatile uint32_t* cfg = reinterpret_cast<volatile uint32_t*>(st.config_page_addr);
+    cfg[PREFETCHER_PIPE_CFG_FIFO_PTR_CHECKPOINT] = st.ring_base + next_wr;
     client.carve.state = CARVE_IDLE;
     ++client.accepted;
 }
 
-// KRowMajor multi-receiver / multi-row posted-write + SENT atomic emitter on the unified TransactionRing.
-// Checks write_reg_cmd_buf non-blockingly on entry; once started, drains this transaction's posted packets tightly
-// (bounded hardware NIU latency, never waits on consumer credits). When wait_posted_depart is true (2-slot 48 KB
-// chunk where BounceArena cannot fit another chunk until this chunk retires), waits ~30..68 cycles for the last
-// posted packet to depart local L1 so retire_transactions() frees the slot on try #1 and accept launches DMA i+1
-// with zero arena_stalls and zero mid-scatter yields.
+// Issues a KRowMajor transaction's packets, one per row and receiver, then its credits. Returns false, having issued
+// nothing, if the command buffer is busy; once started it issues them all, waiting only for the NIU to take each one.
+// wait_posted_depart is for when the bounce buffer has no room for the next chunk: waiting here until this one has left
+// L1 lets the next tick free it and start the next read, instead of finding it a few cycles short of done.
 FORCE_INLINE bool issue_krow_scatter_write(
     uint32_t trid, Transaction& t, TransactionRing& txn_ring, bool wait_posted_depart) {
     const uint32_t s_noc = (noc_index == 0) ? 0u : t.stream_noc;
@@ -62,10 +60,10 @@ FORCE_INLINE bool issue_krow_scatter_write(
     }
     const uint32_t posted_issued = noc_posted_writes_num_issued[s_noc];
     t.posted_sent_target = posted_issued;
-    if (t.stream_blocks != 0u) {
+    if (t.sent_credits != 0u) {
         uint32_t sent_addr = t.stream_sent_l1_addr;
         for (uint32_t m = 0u; m < count; ++m) {
-            noc_inc_sent_credit(xys[m], sent_addr, t.stream_blocks, s_noc);
+            noc_inc_sent_credit(xys[m], sent_addr, t.sent_credits, s_noc);
             sent_addr += credit_slot_bytes;
         }
     }
@@ -80,26 +78,9 @@ FORCE_INLINE bool issue_krow_scatter_write(
     return true;
 }
 
-__attribute__((noinline, optimize("Os"))) static void krow_switch_plan(StreamState& st, uint32_t want_plan) {
-    if (want_plan != 0u) {
-        st.pipe.krow_chunk_rows = st.pipe.krow_plan[1].rows;
-        st.pipe.krow_chunk_recv = st.pipe.krow_plan[1].recv;
-        st.dma_read_cap = static_cast<uint8_t>(st.pipe.krow_plan[1].dma_cap);
-        st.pipe.krow_chunk_bytes = st.pipe.krow_plan_chunk_bytes[1];
-        st.pipe.krow_boff_step = st.pipe.krow_plan_boff_step[1];
-    } else {
-        st.pipe.krow_chunk_rows = st.pipe.krow_plan[0].rows;
-        st.pipe.krow_chunk_recv = st.pipe.krow_plan[0].recv;
-        st.dma_read_cap = static_cast<uint8_t>(st.pipe.krow_plan[0].dma_cap);
-        st.pipe.krow_chunk_bytes = st.pipe.krow_plan_chunk_bytes[0];
-        st.pipe.krow_boff_step = st.pipe.krow_plan_boff_step[0];
-    }
-    st.pipe.krow_active_plan = static_cast<uint16_t>(want_plan);
-}
-
 __attribute__((noinline, optimize("Os"))) static void finish_pipe_krow(StreamState& st, Client& client, uint32_t wr) {
-    const uint32_t nrecv = st.desc.num_receivers;
-    const uint32_t sent_delta = st.pipe.krow_reserved_units;
+    const uint32_t nrecv = st.num_receivers;
+    const uint32_t sent_delta = st.pipe.krow.reserved_units;
     for (uint32_t r = 0u; r < nrecv; ++r) {
         st.pipe.sent_units[r] += sent_delta;
         st.pipe.wr_off[r] = wr;
@@ -108,27 +89,26 @@ __attribute__((noinline, optimize("Os"))) static void finish_pipe_krow(StreamSta
         sslot[0] = st.pipe.sent_units[r];
         sslot[1] = wr;
     }
-    st.pipe.krow_reserved_units = 0u;
+    st.pipe.krow.reserved_units = 0u;
     finish_pipe_stream(st, client, wr);
 }
 
-// Transaction's byte fields, from client_slot to the end, as words.
+// Transaction's byte fields, from client_slot to krow_rows, as words.
 constexpr uint32_t flags_offset = offsetof(Transaction, client_slot);
-constexpr uint32_t flag_words = (sizeof(Transaction) - flags_offset) / sizeof(uint32_t);
 constexpr uint32_t flag_word(uint32_t field_offset) { return (field_offset - flags_offset) / sizeof(uint32_t); }
 constexpr uint32_t flag_shift(uint32_t field_offset) { return 8u * (field_offset % sizeof(uint32_t)); }
+constexpr uint32_t flag_words = flag_word(offsetof(Transaction, krow_rows)) + 1;
 static_assert(flags_offset % sizeof(uint32_t) == 0);
 static_assert(
-    flag_shift(offsetof(Transaction, client_slot)) == 0 && flag_shift(offsetof(Transaction, stream_noc)) == 0);
+    flag_shift(offsetof(Transaction, client_slot)) == 0 && flag_shift(offsetof(Transaction, last_of_cmd)) == 0);
 static_assert(
     flag_word(offsetof(Transaction, stream_recv)) == flag_word(offsetof(Transaction, client_slot)) &&
-    flag_word(offsetof(Transaction, stream_fan)) == flag_word(offsetof(Transaction, client_slot)));
-static_assert(
-    flag_word(offsetof(Transaction, last_of_cmd)) == flag_word(offsetof(Transaction, stream_noc)) &&
-    flag_word(offsetof(Transaction, dma_read_pending)) == flag_word(offsetof(Transaction, stream_noc)));
+    flag_word(offsetof(Transaction, stream_fan)) == flag_word(offsetof(Transaction, client_slot)) &&
+    flag_word(offsetof(Transaction, stream_noc)) == flag_word(offsetof(Transaction, client_slot)));
+static_assert(flag_word(offsetof(Transaction, dma_read_pending)) == flag_word(offsetof(Transaction, last_of_cmd)));
 
-// Unified KRowMajor contiguous-row/receiver carver on BounceArena (<= 48 KB sole / <= 24 KB shared) + TransactionRing.
-// Reads StreamState fields directly from local RAM.
+// Carves a KRowMajor stream whose receivers all advance together (StreamState::krow_scatter). Each transaction covers
+// whole rows for every receiver, or part of one row for a run of receivers.
 FORCE_INLINE AcceptOutcome accept_pipe_krow(
     uint32_t slot,
     bool shared,
@@ -140,16 +120,16 @@ FORCE_INLINE AcceptOutcome accept_pipe_krow(
     StreamState& st = streams[slot];
 
     while (!txn_ring.full()) {
-        const uint32_t cur_blk = st.pipe.krow_block;
-        if (__builtin_expect(cur_blk >= st.desc.total_blocks, 0)) {
+        const uint32_t cur_blk = st.pipe.krow.block;
+        if (__builtin_expect(cur_blk >= st.total_blocks, 0)) {
             return ACCEPT_CMD_DONE;
         }
-        const uint32_t cur_row = st.pipe.krow_row;
-        const uint32_t cur_recv = st.pipe.krow_recv;
+        const uint32_t cur_row = st.pipe.krow.row;
+        const uint32_t cur_recv = st.pipe.krow.recv;
         const bool at_blk_start = (cur_row | cur_recv) == 0u;
         if (at_blk_start) {
             const uint32_t want_plan = shared ? 1u : 0u;
-            if (__builtin_expect(want_plan != st.pipe.krow_active_plan, 0)) {
+            if (__builtin_expect(want_plan != st.pipe.krow.active_plan, 0)) {
                 krow_switch_plan(st, want_plan);
             }
         }
@@ -157,27 +137,27 @@ FORCE_INLINE AcceptOutcome accept_pipe_krow(
             return ACCEPT_STALL_PIPE;
         }
 
-        const uint32_t rpc_rows = st.pipe.krow_chunk_rows;
-        const uint32_t rpc_recv = st.pipe.krow_chunk_recv;
-        const uint32_t rows_per_block = st.pipe.krow_rows_per_block;
-        const uint32_t nrecv = st.desc.num_receivers;
+        const uint32_t rpc_rows = st.pipe.krow.plan.rows;
+        const uint32_t rpc_recv = st.pipe.krow.plan.recv;
+        const uint32_t rows_per_block = st.pipe.krow.rows_per_block;
+        const uint32_t nrecv = st.num_receivers;
         const uint32_t rem_rows = rows_per_block - cur_row;
         const uint32_t cur_rows = (rem_rows < rpc_rows) ? rem_rows : rpc_rows;
         const uint32_t rem_recv = nrecv - cur_recv;
         const uint32_t count = (rem_recv < rpc_recv) ? rem_recv : rpc_recv;
-        const uint32_t rbytes = st.pipe.krow_row_bytes;
+        const uint32_t rbytes = st.row_bytes;
         const uint32_t bytes = __builtin_expect(cur_rows == rpc_rows && count == rpc_recv, 1)
-                                   ? st.pipe.krow_chunk_bytes
-                                   : ((cur_rows == 1u) ? (count * rbytes) : (cur_rows * st.desc.dram_row_stride));
+                                   ? st.pipe.krow.plan.chunk_bytes
+                                   : ((cur_rows == 1u) ? (count * rbytes) : (cur_rows * st.dram_row_stride));
 
         if (shared && turn > 0u && bytes > abi::CHUNK_SIZE - turn) {
             return ACCEPT_TURN_END;
         }
         const uint32_t wr = st.pipe.wr_off[0];
-        const uint32_t blk = st.desc.block_bytes;
+        const uint32_t blk = st.block_bytes;
         const uint32_t usable = st.pipe.usable_bytes;
         const uint32_t need_u = st.pipe.blk_units + ((wr + blk == usable) ? st.pipe.gap_units : 0u);
-        if (at_blk_start && __builtin_expect(st.pipe.krow_free_units < need_u, 0)) {
+        if (at_blk_start && __builtin_expect(st.pipe.krow.free_units < need_u, 0)) {
             if (!krow_refresh_space(st, need_u)) {
                 return ACCEPT_STALL_CREDIT;
             }
@@ -187,13 +167,13 @@ FORCE_INLINE AcceptOutcome accept_pipe_krow(
             return ACCEPT_STALL_PIPE;
         }
         if (at_blk_start) {
-            st.pipe.krow_free_units -= need_u;
-            st.pipe.krow_reserved_units += need_u;
+            st.pipe.krow.free_units -= need_u;
+            st.pipe.krow.reserved_units += need_u;
         }
 
-        const uint32_t cur_boff = st.pipe.krow_boff;
-        const uint32_t chunk_src = st.pipe.krow_dram_pos;
-        st.pipe.krow_dram_pos = chunk_src + bytes;
+        const uint32_t cur_boff = st.pipe.krow.boff;
+        const uint32_t chunk_src = st.pipe.krow.dram_pos;
+        st.pipe.krow.dram_pos = chunk_src + bytes;
 
         const bool rows_end = (cur_row + cur_rows == rows_per_block);
         uint32_t next_recv = cur_recv + count;
@@ -203,48 +183,48 @@ FORCE_INLINE AcceptOutcome accept_pipe_krow(
             next_recv = 0u;
             const uint32_t next_row = cur_row + cur_rows;
             if (next_row == rows_per_block) {
-                st.pipe.krow_row = 0u;
-                st.pipe.krow_boff = 0u;
+                st.pipe.krow.row = 0u;
+                st.pipe.krow.boff = 0u;
                 next_blk = cur_blk + 1u;
-                st.pipe.krow_block = static_cast<uint16_t>(next_blk);
+                st.pipe.krow.block = static_cast<uint16_t>(next_blk);
                 next_wr = wr + blk;
                 if (next_wr >= usable) {
                     next_wr = 0u;
                 }
                 st.pipe.wr_off[0] = next_wr;
             } else {
-                st.pipe.krow_row = static_cast<uint16_t>(next_row);
-                st.pipe.krow_boff = cur_boff + ((cur_rows == rpc_rows) ? st.pipe.krow_boff_step : (cur_rows * rbytes));
+                st.pipe.krow.row = static_cast<uint16_t>(next_row);
+                st.pipe.krow.boff =
+                    cur_boff + ((cur_rows == rpc_rows) ? st.pipe.krow.plan.boff_step : (cur_rows * rbytes));
             }
         }
-        st.pipe.krow_recv = static_cast<uint16_t>(next_recv);
+        st.pipe.krow.recv = static_cast<uint16_t>(next_recv);
 
-        const bool last = (next_blk == st.desc.total_blocks);
+        const bool last = (next_blk == st.total_blocks);
         const uint32_t trid = txn_ring.claim_trid();
         Transaction& t = transactions[trid];
-        t.dst.local_addr = st.desc.recv_l1_base + wr + cur_boff;
+        t.dst.local_addr = st.ring_base + wr + cur_boff;
         t.l1_addr = extent.addr;
         t.payload_bytes = bytes;
         t.alloc_bytes = extent.alloc_bytes;
-        t.stream_blocks = rows_end ? need_u : 0u;
+        t.sent_credits = rows_end ? need_u : 0u;
         t.stream_sent_l1_addr = st.pipe.remote_sent_base + (cur_recv << credit_slot_shift);
         t.scatter_blk_bytes = rbytes;
         // The byte fields from client_slot on, written as whole words; the ones not named here are 0.
         uint32_t flags[flag_words];
         flags[flag_word(offsetof(Transaction, client_slot))] =
             slot | (cur_recv << flag_shift(offsetof(Transaction, stream_recv))) |
-            (count << flag_shift(offsetof(Transaction, stream_fan)));
-        flags[flag_word(offsetof(Transaction, stream_noc))] =
-            ((noc_index != 0) ? st.stream_noc : 0u) |
-            (static_cast<uint32_t>(last) << flag_shift(offsetof(Transaction, last_of_cmd))) |
-            (1u << flag_shift(offsetof(Transaction, dma_read_pending)));
+            (count << flag_shift(offsetof(Transaction, stream_fan))) |
+            (((noc_index != 0) ? st.stream_noc : 0u) << flag_shift(offsetof(Transaction, stream_noc)));
+        flags[flag_word(offsetof(Transaction, last_of_cmd))] =
+            static_cast<uint32_t>(last) | (1u << flag_shift(offsetof(Transaction, dma_read_pending)));
         if (count > 1u) {
             flags[flag_word(offsetof(Transaction, krow_rows))] = cur_rows
                                                                  << flag_shift(offsetof(Transaction, krow_rows));
-            static_assert(sizeof(krow_scatter_xy[trid]) == sizeof(st.desc.recv_noc_xy));
-            __builtin_memcpy(krow_scatter_xy[trid], st.desc.recv_noc_xy, sizeof(st.desc.recv_noc_xy));
+            static_assert(sizeof(krow_scatter_xy[trid]) == sizeof(st.recv_noc_xy));
+            __builtin_memcpy(krow_scatter_xy[trid], st.recv_noc_xy, sizeof(st.recv_noc_xy));
         } else {
-            t.dst.noc_xy_addr = st.desc.recv_noc_xy[cur_recv];
+            t.dst.noc_xy_addr = st.recv_noc_xy[cur_recv];
             flags[flag_word(offsetof(Transaction, krow_rows))] = 0u;
         }
         __builtin_memcpy(reinterpret_cast<uint8_t*>(&t) + flags_offset, flags, sizeof(flags));
@@ -269,15 +249,22 @@ FORCE_INLINE AcceptOutcome accept_pipe_krow(
     return ACCEPT_STALL_PIPE;
 }
 
-// Cold PrefetcherPipe control states (WAIT_SIG / DRAIN / RESIZE) kept out-of-line at -Os so accept_pipe_stream
-// stays compact and register-lean on the hot data path.
+// Completes a stream that sent no blocks, which has no transaction to retire.
+FORCE_INLINE AcceptOutcome finish_control(uint32_t slot, uint32_t& done_changed) {
+    Client& client = clients[slot];
+    client.carve.state = CARVE_IDLE;
+    ++client.accepted;
+    ++client.completed;
+    done_changed |= 1u << slot;
+    return ACCEPT_CMD_DONE;
+}
+
+// Handles what sends no blocks: REFUSED, WAIT_SIG, DRAIN, RESIZE, and a stream of no blocks. Sets continue_run when the
+// stream may go on to send blocks. Out of line, so its registers don't spill accept_pipe_stream's hot path.
 __attribute__((noinline, optimize("Os"))) AcceptOutcome
 accept_pipe_control(uint32_t slot, uint32_t& done_changed, bool& continue_run) {
-    Client& client = clients[slot];
-    CarveCursor& carve = client.carve;
+    const Client& client = clients[slot];
     StreamState& st = streams[slot];
-    const uint32_t nrecv = st.desc.num_receivers;
-    const uint32_t ack_base = st.ack_base;
     continue_run = false;
 
     if (st.pipe.sub_state == PIPE_SUB_REFUSED) {
@@ -288,53 +275,40 @@ accept_pipe_control(uint32_t slot, uint32_t& done_changed, bool& continue_run) {
         if (client.inflight != 0u) {
             return ACCEPT_STALL_CREDIT;
         }
-        const uint32_t cur = *reinterpret_cast<const volatile uint32_t*>(st.desc.wait_slot_addr);
-        if (static_cast<int32_t>(cur - st.desc.wait_value) < 0) {
+        const uint32_t cur = *reinterpret_cast<const volatile uint32_t*>(st.signal_addr);
+        if (static_cast<int32_t>(cur - st.wait_value) < 0) {
             return ACCEPT_STALL_CREDIT;
         }
-        if (st.desc.forward_noc_xy != 0u) {
+        if (st.signal_forward_noc_xy != 0u) {
             const uint32_t s_noc = (noc_index == 0) ? 0u : st.stream_noc;
-            const abi::NocEndpoint fdst{st.desc.wait_slot_addr, static_cast<uint16_t>(st.desc.forward_noc_xy)};
-            if (noc_try_posted_write_packet(st.desc.wait_slot_addr, fdst, sizeof(uint32_t), s_noc) == 0u) {
+            const abi::NocEndpoint fdst{st.signal_addr, static_cast<uint16_t>(st.signal_forward_noc_xy)};
+            if (noc_try_posted_write_packet(st.signal_addr, fdst, sizeof(uint32_t), s_noc) == 0u) {
                 return ACCEPT_STALL_PIPE;
             }
         }
-        carve.state = CARVE_IDLE;
-        ++client.accepted;
-        ++client.completed;
-        done_changed |= 1u << slot;
-        return ACCEPT_CMD_DONE;
+        return finish_control(slot, done_changed);
     }
 
     if (st.pipe.sub_state == PIPE_SUB_DRAIN) {
         if (client.inflight != 0u) {
             return ACCEPT_STALL_CREDIT;
         }
-        for (uint32_t r = 0; r < nrecv; ++r) {
-            const uint32_t sent =
-                *reinterpret_cast<const volatile uint32_t*>(st.pipe.local_sent_base + (r << credit_slot_shift));
-            const uint32_t acked = *reinterpret_cast<const volatile uint32_t*>(ack_base + (r << credit_slot_shift));
-            if (acked != sent) {
-                return ACCEPT_STALL_CREDIT;
-            }
+        if (!all_credits_acked(st)) {
+            return ACCEPT_STALL_CREDIT;
         }
-        carve.state = CARVE_IDLE;
-        ++client.accepted;
-        ++client.completed;
-        done_changed |= 1u << slot;
-        return ACCEPT_CMD_DONE;
+        return finish_control(slot, done_changed);
     }
 
     if (st.pipe.sub_state == PIPE_SUB_RESIZE) {
         if (client.inflight != 0u) {
             return ACCEPT_STALL_CREDIT;
         }
-        const uint32_t blk = st.desc.block_bytes;
-        const uint32_t ring_base = st.desc.recv_l1_base;
-        const uint32_t ring_bytes = st.desc.ring_bytes;
+        const uint32_t blk = st.block_bytes;
+        const uint32_t ring_base = st.ring_base;
+        const uint32_t ring_bytes = st.ring_bytes;
         const uint32_t ring_u = st.pipe.ring_units;
         const uint32_t usable = st.pipe.usable_bytes;
-        for (uint32_t r = st.pipe.next_r; r < nrecv; ++r) {
+        for (uint32_t r = st.pipe.next_r; r < st.num_receivers; ++r) {
             const uint32_t cur = st.pipe.wr_off[r];
             const uint32_t rem = cur % blk;
             uint32_t next = (rem != 0u) ? (cur + blk - rem) : cur;
@@ -345,10 +319,7 @@ accept_pipe_control(uint32_t slot, uint32_t& done_changed, bool& continue_run) {
             }
             const uint32_t adj_units = adj_bytes / credit_unit_bytes;
             if (adj_units != 0u) {
-                const uint32_t acked = *reinterpret_cast<const volatile uint32_t*>(ack_base + (r << credit_slot_shift));
-                const uint32_t out_u = st.pipe.sent_units[r] - acked;
-                const uint32_t free_u = (out_u >= ring_u) ? 0u : (ring_u - out_u);
-                if (free_u < adj_units) {
+                if (free_ring_units(ring_u, st.pipe.sent_units[r], read_credits(st.ack_base, r)) < adj_units) {
                     st.pipe.next_r = static_cast<uint8_t>(r);
                     return ACCEPT_STALL_CREDIT;
                 }
@@ -359,36 +330,32 @@ accept_pipe_control(uint32_t slot, uint32_t& done_changed, bool& continue_run) {
                 sslot[0] = st.pipe.sent_units[r];
                 sslot[1] = next;
                 noc_inc_sent_credit(
-                    st.desc.recv_noc_xy[r],
+                    st.recv_noc_xy[r],
                     st.pipe.remote_sent_base + (r << credit_slot_shift),
                     adj_units,
                     (noc_index == 0) ? 0u : st.stream_noc);
             }
         }
-        volatile uint32_t* cfg = reinterpret_cast<volatile uint32_t*>(st.desc.config_page_addr);
+        volatile uint32_t* cfg = reinterpret_cast<volatile uint32_t*>(st.config_page_addr);
         cfg[PREFETCHER_PIPE_CFG_APPLIED_ENTRY_SIZE] = blk;
         cfg[PREFETCHER_PIPE_CFG_FIFO_PTR_CHECKPOINT] = ring_base + st.pipe.wr_off[0];
         st.pipe.next_r = 0u;
         st.pipe.sub_state = PIPE_SUB_RUN;
     }
-    if (st.desc.total_blocks == 0u) {
+    if (st.total_blocks == 0u) {
         if (client.inflight != 0u) {
             return ACCEPT_STALL_CREDIT;
         }
         while (!ncrisc_noc_nonposted_atomics_flushed((noc_index == 0) ? 0u : st.stream_noc));
-        carve.state = CARVE_IDLE;
-        ++client.accepted;
-        ++client.completed;
-        done_changed |= 1u << slot;
-        return ACCEPT_CMD_DONE;
+        return finish_control(slot, done_changed);
     }
     continue_run = true;
     return ACCEPT_STALL_PIPE;
 }
 
-// Real PrefetcherPipe protocol accept loop (out-of-line so main()'s hot path has zero extra spills).
-// Supports: RecvContig (batched + streaming rotation, block_bytes <= 32 KB coalescing & > 32 KB sub-block
-// chunking), fallback KRowMajor, fractional-ring trailing gaps, mid-flight page_size_switch, DRAIN, and WAIT_SIGNAL.
+// Carves a stream one receiver at a time: every RecvContig stream, and the KRowMajor ones accept_pipe_krow can't take.
+// Small blocks are coalesced into one transaction, and large ones split across several. Out of line, so its registers
+// don't spill main()'s hot path.
 __attribute__((noinline)) AcceptOutcome accept_pipe_stream(
     uint32_t slot,
     bool shared,
@@ -399,30 +366,30 @@ __attribute__((noinline)) AcceptOutcome accept_pipe_stream(
     uint32_t& done_changed) {
     Client& client = clients[slot];
     StreamState& st = streams[slot];
-    const uint32_t nrecv = st.desc.num_receivers;
+    const uint32_t nrecv = st.num_receivers;
     const uint32_t ack_base = st.ack_base;
 
-    if (__builtin_expect(st.pipe.sub_state != PIPE_SUB_RUN || st.desc.total_blocks == 0u, 0)) {
+    if (__builtin_expect(st.pipe.sub_state != PIPE_SUB_RUN || st.total_blocks == 0u, 0)) {
         bool continue_run = false;
         const AcceptOutcome ctrl = accept_pipe_control(slot, done_changed, continue_run);
         if (!continue_run) {
             return ctrl;
         }
-        if (st.stream_mode == STREAM_MODE_PIPE_KROW) {
+        if (st.krow_scatter) {
             return ACCEPT_STALL_PIPE;
         }
     }
 
-    const uint32_t blk = st.desc.block_bytes;
-    const uint32_t ring_base = st.desc.recv_l1_base;
+    const uint32_t blk = st.block_bytes;
+    const uint32_t ring_base = st.ring_base;
     const uint32_t ring_u = st.pipe.ring_units;
     const uint32_t usable = st.pipe.usable_bytes;
-    const uint32_t total = st.desc.total_blocks;
+    const uint32_t total = st.total_blocks;
 
     const uint32_t blk_u = st.pipe.blk_units;
     const uint32_t gap_u = st.pipe.gap_units;
-    const uint32_t max_coal = st.desc.max_coalesce;
-    const bool is_krow = (st.pipe.flags & abi::STREAM_PIPE_KROW) != 0u;
+    const uint32_t max_coal = st.max_coalesce;
+    const bool is_krow = st.kind == abi::STREAM_KROW;
     const bool sub_block = is_krow || (blk > (l1::BOUNCE_BUFFER_SIZE / 3u));
     const uint32_t dma_cap = st.dma_read_cap;
     uint32_t r = st.pipe.next_r;
@@ -446,10 +413,7 @@ __attribute__((noinline)) AcceptOutcome accept_pipe_stream(
             if (bdone < total) {
                 wr = st.pipe.wr_off[r];
                 if (!sub_block) {
-                    const uint32_t acked =
-                        *reinterpret_cast<const volatile uint32_t*>(ack_base + (r << credit_slot_shift));
-                    const uint32_t out_u = st.pipe.sent_units[r] - acked;
-                    const uint32_t avail_u = (out_u >= ring_u) ? 0u : (ring_u - out_u);
+                    const uint32_t avail_u = free_ring_units(ring_u, st.pipe.sent_units[r], read_credits(ack_base, r));
                     if (avail_u >= blk_u) {
                         uint32_t cand = max_coal;
                         const uint32_t rem = total - bdone;
@@ -485,16 +449,14 @@ __attribute__((noinline)) AcceptOutcome accept_pipe_stream(
                     boff = static_cast<uint32_t>(st.pipe.blk_off_16[r]) << 4;
                     bool ok = true;
                     if (boff == 0u) {
-                        const uint32_t acked =
-                            *reinterpret_cast<const volatile uint32_t*>(ack_base + (r << credit_slot_shift));
-                        const uint32_t out_u = st.pipe.sent_units[r] - acked;
-                        const uint32_t avail_u = (out_u >= ring_u) ? 0u : (ring_u - out_u);
+                        const uint32_t avail_u =
+                            free_ring_units(ring_u, st.pipe.sent_units[r], read_credits(ack_base, r));
                         const uint32_t nu = blk_u + ((wr + blk == usable) ? gap_u : 0u);
                         ok = (avail_u >= nu);
                     }
                     if (ok) {
                         if (is_krow) {
-                            const uint32_t rbytes = st.pipe.krow_row_bytes;
+                            const uint32_t rbytes = st.row_bytes;
                             if (rbytes <= abi::CHUNK_SIZE) {
                                 bytes = rbytes;
                                 krow_row_end = true;
@@ -534,11 +496,11 @@ __attribute__((noinline)) AcceptOutcome accept_pipe_stream(
         Transaction& t = transactions[trid];
         const uint64_t src_addr = st.pipe.dram_pos[r];
         const uint32_t dst_addr = ring_base + wr + boff;
-        const uint16_t recv_xy = st.desc.recv_noc_xy[r];
+        const uint16_t recv_xy = st.recv_noc_xy[r];
         const uint8_t cur_r = static_cast<uint8_t>(r);
 
         if (is_krow && krow_row_end) {
-            st.pipe.dram_pos[r] += st.desc.dram_row_stride - st.pipe.krow_row_bytes + bytes;
+            st.pipe.dram_pos[r] += st.dram_row_stride - st.row_bytes + bytes;
         } else {
             st.pipe.dram_pos[r] += bytes;
         }
@@ -556,7 +518,7 @@ __attribute__((noinline)) AcceptOutcome accept_pipe_stream(
                 uint32_t next_cb = st.pipe.cur_blk[r] + run;
                 if (next_cb >= total) {
                     next_cb = 0u;
-                    st.pipe.dram_pos[r] = static_cast<uint32_t>(st.desc.dram_src_base) + r * st.desc.dram_recv_stride;
+                    st.pipe.dram_pos[r] = st.dram_base + r * st.dram_recv_stride;
                 }
                 st.pipe.cur_blk[r] = static_cast<uint16_t>(next_cb);
             }
@@ -591,10 +553,9 @@ __attribute__((noinline)) AcceptOutcome accept_pipe_stream(
         t.noc_read_pending = false;
         t.dma_write = false;
         t.stream_recv = cur_r;
-        t.stream_blocks = credit_u;
+        t.sent_credits = credit_u;
         t.stream_sent_l1_addr = st.pipe.remote_sent_base + (cur_r << credit_slot_shift);
         t.stream_fan = 1u;
-        t.scatter_idx = 0u;
         t.krow_rows = 0u;
         if constexpr (noc_index != 0) {
             t.stream_noc = st.stream_noc;
@@ -614,32 +575,37 @@ __attribute__((noinline)) AcceptOutcome accept_pipe_stream(
     return ACCEPT_STALL_PIPE;
 }
 
-// Helper for NOC1 single-receiver CMD_STREAM writes on drisc_service_noc1.elf (kept out-of-line so main()'s
-// NIU0 stream path stays identical in register pressure and codegen to drisc_service_noc0.elf).
-__attribute__((noinline, optimize("Os"))) static bool issue_stream_write_noc1(
-    Transaction& t, TransactionRing& txn_ring) {
+// Issues a single-receiver stream transaction's data on NoC `noc`, then its credits. Returns false while the command
+// buffer is busy, and the next call resumes after the packets already issued.
+template <uint32_t noc>
+FORCE_INLINE bool issue_stream_write(Transaction& t, TransactionRing& txn_ring) {
     if (txn_ring.write_issued_bytes() == 0 && t.payload_bytes <= NOC_MAX_BURST_SIZE) {
-        if (noc_try_posted_write_packet(t.l1_addr, t.dst, t.payload_bytes, 1) == 0) {
+        if (noc_try_posted_write_packet(t.l1_addr, t.dst, t.payload_bytes, noc) == 0) {
             return false;
         }
     } else {
-        while (txn_ring.write_issued_bytes() < t.payload_bytes) {
-            const uint32_t done = txn_ring.write_issued_bytes();
+        const uint32_t total_len = t.payload_bytes;
+        uint32_t done = txn_ring.write_issued_bytes();
+        while (done < total_len) {
             const uint32_t n =
-                noc_try_posted_write_packet(t.l1_addr + done, t.dst.at_offset(done), t.payload_bytes - done, 1);
+                noc_try_posted_write_packet(t.l1_addr + done, t.dst.at_offset(done), total_len - done, noc);
             if (n == 0) {
-                break;
+                txn_ring.add_write_issued_bytes(done - txn_ring.write_issued_bytes());
+                return false;
             }
-            txn_ring.add_write_issued_bytes(n);
-        }
-        if (txn_ring.write_issued_bytes() < t.payload_bytes) {
-            return false;
+            done += n;
         }
     }
-    t.posted_sent_target = noc_posted_writes_num_issued[1];
-    if (t.stream_blocks != 0u) {
-        noc_inc_sent_credit(static_cast<uint16_t>(t.dst.noc_xy_addr), t.stream_sent_l1_addr, t.stream_blocks, 1);
+    t.posted_sent_target = noc_posted_writes_num_issued[noc];
+    if (t.sent_credits != 0u) {
+        noc_inc_sent_credit(static_cast<uint16_t>(t.dst.noc_xy_addr), t.stream_sent_l1_addr, t.sent_credits, noc);
     }
     txn_ring.mark_write_issued();
     return true;
+}
+
+// Out of line, so the NoC1 copy's registers don't spill main()'s hot path.
+__attribute__((noinline, optimize("Os"))) static bool issue_stream_write_noc1(
+    Transaction& t, TransactionRing& txn_ring) {
+    return issue_stream_write<1>(t, txn_ring);
 }

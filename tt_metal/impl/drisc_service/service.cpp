@@ -49,7 +49,7 @@ bool below_pcie_direct_window_end(uint64_t iova, uint64_t size) {
     return iova <= pcie_direct_window_end && size <= pcie_direct_window_end - iova;
 }
 
-// The NoC the free-tile seat runs on (bank_seats).
+// The NoC of the seat on the free tile (bank_seats).
 constexpr uint32_t free_tile_noc = 1;
 
 // Covers a launching client's whole attach, the longest any client holds the gate.
@@ -243,7 +243,7 @@ std::array<Seat, num_nocs> bank_seats(
     for (uint32_t noc = 0; noc < seats.size(); noc++) {
         seats[noc] = place_seat(soc, bank_fields, noc, logical.at(1 - noc));
     }
-    // Single writer per bank (SYSIP-400): only the free-tile seat accesses GDDR MC registers, for all 3 tiles.
+    // Single writer per bank (SYSIP-400): only the NoC1 seat accesses GDDR MC registers, for all 3 tiles.
     auto& ports = seats[free_tile_noc].mpfe_ports;
     ports[mpfe_free_tile] = static_cast<uint8_t>(soc.get_gddr_mpfe_port(logical.at(0)));
     ports[mpfe_noc1_endpoint_tile] = static_cast<uint8_t>(soc.get_gddr_mpfe_port(logical.at(1)));

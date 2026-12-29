@@ -420,7 +420,7 @@ public:
     static constexpr uint32_t dram_region = 4;  // past the regions Exercisers use
     static constexpr uint32_t credit_bytes = 16;
 
-    enum class Layout { contig, streaming, krow, krow_gaps };
+    enum class Layout { contig, start_blocks, krow, krow_gaps };
     struct Stream {
         Layout layout;
         uint32_t block_bytes;
@@ -498,16 +498,13 @@ public:
         desc.config_page_addr = config_addr;
         desc.block_bytes = stream.block_bytes;
         desc.total_blocks = stream.blocks;
-        desc.pipe_flags = abi::STREAM_PIPE_ENABLE;
         if (krow) {
+            desc.kind = abi::STREAM_KROW;
             desc.dram_row_stride = row_stride;
             desc.row_bytes = stream.row_bytes;
-            desc.pipe_flags |= abi::STREAM_PIPE_KROW;
         } else {
+            desc.kind = abi::STREAM_RECV_CONTIG;
             desc.dram_recv_stride = slab_bytes;
-        }
-        if (stream.layout == Layout::streaming) {
-            desc.pipe_flags |= abi::STREAM_PIPE_STREAMING;
         }
         const uint32_t usable = ring_bytes_ - ring_bytes_ % stream.block_bytes;
         for (uint32_t r = 0; r < count; r++) {
@@ -523,11 +520,11 @@ public:
                 receiver.wr = aligned;
                 receiver.expected.push_back({skipped / credit_bytes, 0, {}});
             }
-            const uint32_t rotation = stream.layout == Layout::streaming ? (r + 1) % stream.blocks : 0;
-            desc.start_block[r] = static_cast<uint16_t>(rotation);
+            const uint32_t first_block = stream.layout == Layout::start_blocks ? (r + 1) % stream.blocks : 0;
+            desc.start_block[r] = static_cast<uint16_t>(first_block);
             for (uint32_t b = 0; b < stream.blocks; b++) {
                 Block block{stream.block_bytes / credit_bytes, receiver.wr, {}};
-                const uint32_t dram_block = (rotation + b) % stream.blocks;
+                const uint32_t dram_block = (first_block + b) % stream.blocks;
                 if (krow) {
                     for (uint32_t row = 0; row < rows; row++) {
                         const auto first =
@@ -555,7 +552,7 @@ public:
     void issue_drain() {
         abi::StreamDesc desc{};
         desc.config_page_addr = config_addr;
-        desc.pipe_flags = abi::STREAM_PIPE_ENABLE | abi::STREAM_PIPE_DRAIN;
+        desc.kind = abi::STREAM_DRAIN;
         issue(desc);
     }
 
@@ -564,12 +561,7 @@ public:
         desc.stream_opts = stream_opts_;
         const uint32_t desc_addr = l1::stream_desc_addr(seat_.slot, issued_ % l1::STREAM_DESC_SLOTS);
         core_.write_l1(desc_addr, &desc, sizeof(desc));
-        const abi::KernelCommand command{
-            .src_addr = desc_addr,
-            .dst_addr = 0,
-            .size = sizeof(desc),
-            .src_noc_xy_addr = 0,
-            .dst_noc_xy_addr = static_cast<uint16_t>(abi::CMD_STREAM << abi::CMD_KIND_SHIFT)};
+        const abi::KernelCommand command = abi::make_stream_command(desc_addr);
         core_.write_l1(
             seat_.command_queue_addr + (issued_ % abi::CLIENT_QUEUE_CAPACITY) * sizeof(command),
             &command,
@@ -655,7 +647,7 @@ public:
     std::string describe_state() { return client_->seat(dram_bank, seat_.noc).describe_state(); }
     void detach() { client_.reset(); }
 
-    static constexpr uint32_t config_addr = l1::TP_SENDER_STATE_START;
+    static constexpr uint32_t config_addr = l1::PIPE_CONFIG_START;
 
 private:
     // Config page: header, receiver coords, then the sent and acked counters, each with room for 16 receivers.
@@ -663,7 +655,7 @@ private:
     static constexpr uint32_t local_sent_offset = 256;
     static constexpr uint32_t acked_offset = 512;
     static constexpr uint32_t config_bytes = 768;
-    static_assert(config_bytes <= l1::TP_SENDER_STATE_SIZE);
+    static_assert(config_bytes <= l1::PIPE_CONFIG_SIZE);
     static_assert(PREFETCHER_PIPE_CONFIG_HEADER_WORDS * sizeof(uint32_t) <= xy_offset);
 
     // A credit the receiver must see, and the block it publishes; no words for a skipped stretch of the ring.
@@ -697,7 +689,7 @@ private:
     uint64_t next_dram_ = dram_test_offset + dram_region * region_size;
 };
 
-// The ways a stream leaves a bank: each seat over its own NoC, and the free-tile seat over NoC0.
+// The ways a stream leaves a bank: each seat over its own NoC, and the NoC1 seat over NoC0.
 struct StreamRoute {
     uint32_t noc;
     uint8_t stream_opts;
@@ -769,14 +761,14 @@ TEST_F(DriscService, KernelWithNoClientBootsAndStops) {
         for (uint32_t p = 0; p < abi::MPFE_NUM_PORTS; p++) {
             const uint32_t status = core.read_l1_u32(abi::L1CommandBlockLayout::mpfe_status_addr(p));
             if (seat.noc == 0) {
-                EXPECT_EQ(status, 0u) << "NoC1-endpoint-tile seat must not access MC registers (port idx " << p << ")";
+                EXPECT_EQ(status, 0u) << "NoC0 seat must not access MC registers (port idx " << p << ")";
             } else {
                 EXPECT_EQ((status >> abi::MPFE_STATUS_PORT_SHIFT) & abi::MPFE_STATUS_PORT_MASK, seat.mpfe_ports[p])
-                    << "free-tile seat port idx " << p << " mpfe_status=" << std::hex << status;
+                    << "NoC1 seat port idx " << p << " mpfe_status=" << std::hex << status;
                 EXPECT_EQ(status & abi::MPFE_STATUS_MISMATCH_BIT, 0u)
-                    << "free-tile seat port idx " << p << " mpfe_status=" << std::hex << status;
+                    << "NoC1 seat port idx " << p << " mpfe_status=" << std::hex << status;
                 EXPECT_NE(status & abi::MPFE_STATUS_WRITTEN_BIT, 0u)
-                    << "free-tile seat boot should reset the MC register (port idx " << p << ")";
+                    << "NoC1 seat boot should reset the MC register (port idx " << p << ")";
                 EXPECT_EQ((status >> abi::MPFE_STATUS_EXPECTED_SHIFT) & abi::MPFE_STATUS_EXPECTED_MASK, 0u);
                 EXPECT_EQ(status & abi::MPFE_STATUS_OBSERVED_MASK, 0u);
             }
@@ -792,7 +784,7 @@ TEST_F(DriscService, KernelServesSlotCommands) {
     const Seat seat = device().seats(0)[0];
     const std::optional<internal::drisc_service::SeatLock> lock =
         internal::drisc_service::SeatLock::try_acquire_client(seat.id);
-    ASSERT_TRUE(lock.has_value() && lock->sole()) << "bank 0's NoC1-endpoint-tile seat is in use";
+    ASSERT_TRUE(lock.has_value() && lock->sole()) << "bank 0's NoC0 seat is in use";
     const DriscCore core = device().core(seat);
     core.force_stop();
 
@@ -921,7 +913,7 @@ TEST_F(DriscService, KernelSkipsAttachAlreadyDetached) {
     const Seat seat = device().seats(0)[0];
     const std::optional<internal::drisc_service::SeatLock> lock =
         internal::drisc_service::SeatLock::try_acquire_client(seat.id);
-    ASSERT_TRUE(lock.has_value() && lock->sole()) << "bank 0's NoC1-endpoint-tile seat is in use";
+    ASSERT_TRUE(lock.has_value() && lock->sole()) << "bank 0's NoC0 seat is in use";
     const DriscCore core = device().core(seat);
     core.force_stop();
 
@@ -1123,7 +1115,7 @@ TEST_F(DriscService, RefusedClientReleasesItsOtherSeats) {
     const Seat seat = device().seats(last_bank())[1];
     const std::optional<internal::drisc_service::SeatLock> metal =
         internal::drisc_service::SeatLock::try_acquire_exclusive(seat.id);
-    ASSERT_TRUE(metal.has_value()) << "something else holds the last bank's free-tile seat";
+    ASSERT_TRUE(metal.has_value()) << "something else holds the last bank's NoC1 seat";
     std::optional<Client> client;
     try {
         attach(client, {0, last_bank()});
@@ -1611,11 +1603,11 @@ TEST_F(DriscService, DetachMidBatch) {
     expect_all_stopped({0});
 }
 
-// Single-writer per bank (SYSIP-400): only the free-tile seat accesses MC registers, for all 3 tiles of the bank.
-// Verifies: (1) the NoC1-endpoint-tile seat never touches MC registers; (2) a {0, 0, 0}-only session leaves
-// every port at 0; (3) main's default {0, 1, 5} applies on attach, combines as max with concurrent {3, 2, 4} on bank 0
-// and bank 4 (mirrored), steps down on detach, and restores all 3 ports to 0 before SERVICE_STOPPED across all 8 banks;
-// (4) boot resets ports left non-zero by a forced stop.
+// Single-writer per bank (SYSIP-400): only the NoC1 seat accesses MC registers, for all 3 tiles of the bank.
+// Verifies: (1) the NoC0 seat never touches MC registers; (2) a {0, 0, 0}-only session leaves
+// every port at 0; (3) the first client to set weights, {0, 1, 5}, keeps them while a second asks for {3, 2, 4} on two
+// banks, the second's apply once the first detaches, and all 3 ports are back at 0 before SERVICE_STOPPED on every
+// bank; (4) boot resets ports left non-zero by a forced stop.
 TEST_F(DriscService, MpfeWeightLifecycle) {
     using MpfeStatus = std::array<uint32_t, internal::drisc_service::num_mpfe_ports>;
     const auto expect_mpfe = [](uint32_t status, uint8_t port, uint32_t weight, const std::string& step) {
@@ -1639,21 +1631,21 @@ TEST_F(DriscService, MpfeWeightLifecycle) {
     for (const uint32_t bank : banks) {
         const auto seats = device().seats(bank);
         EXPECT_EQ(seats[0].mpfe_ports, (std::array<uint8_t, 3>{0, 0, 0}));
-        // The free-tile seat's 3 ports must be a permutation of {1, 2, 3}.
+        // The NoC1 seat's 3 ports must be a permutation of {1, 2, 3}.
         EXPECT_EQ(
             (1u << seats[1].mpfe_ports[0]) | (1u << seats[1].mpfe_ports[1]) | (1u << seats[1].mpfe_ports[2]),
             (1u << 1) | (1u << 2) | (1u << 3))
             << "bank " << bank;
     }
 
-    // Phase 1: {0, 0, 0}-only session across all 8 banks: the NoC1-endpoint-tile seat makes no MC access and the
-    // free-tile seat leaves every port at 0.
+    // Phase 1: {0, 0, 0}-only session across all 8 banks: the NoC0 seat makes no MC access and the
+    // NoC1 seat leaves every port at 0.
     {
         Client zero(device().umd, chip_id, banks, IssuePath::Window, MpfeWeights{0, 0, 0});
         for (const uint32_t bank : banks) {
             const auto seats = device().seats(bank);
             EXPECT_EQ(zero.seat(bank, 0).mpfe_status(), (MpfeStatus{0u, 0u, 0u}))
-                << "zero attach b" << bank << " NoC1-endpoint-tile seat";
+                << "zero attach b" << bank << " NoC0 seat";
             const auto st1 = zero.seat(bank, 1).mpfe_status();
             for (uint32_t p = 0; p < internal::drisc_service::num_mpfe_ports; ++p) {
                 expect_mpfe(st1[p], seats[1].mpfe_ports[p], 0, fmt::format("zero attach b{} port{}", bank, p));
@@ -1663,8 +1655,7 @@ TEST_F(DriscService, MpfeWeightLifecycle) {
     expect_all_stopped(banks);
     for (const uint32_t bank : banks) {
         const auto seats = device().seats(bank);
-        EXPECT_EQ(read_status(seats[0]), (MpfeStatus{0u, 0u, 0u}))
-            << "zero post-STOPPED b" << bank << " NoC1-endpoint-tile seat";
+        EXPECT_EQ(read_status(seats[0]), (MpfeStatus{0u, 0u, 0u})) << "zero post-STOPPED b" << bank << " NoC0 seat";
         const auto st1 = read_status(seats[1]);
         for (uint32_t p = 0; p < internal::drisc_service::num_mpfe_ports; ++p) {
             expect_mpfe(st1[p], seats[1].mpfe_ports[p], 0, fmt::format("zero post-STOPPED b{} port{}", bank, p));
@@ -1683,8 +1674,7 @@ TEST_F(DriscService, MpfeWeightLifecycle) {
     first.emplace(device().umd, chip_id, banks, IssuePath::Window, MpfeWeights{0, 1, 5});
     for (const uint32_t bank : banks) {
         const auto seats = device().seats(bank);
-        EXPECT_EQ(first->seat(bank, 0).mpfe_status(), (MpfeStatus{0u, 0u, 0u}))
-            << "attach b" << bank << " NoC1-endpoint-tile seat";
+        EXPECT_EQ(first->seat(bank, 0).mpfe_status(), (MpfeStatus{0u, 0u, 0u})) << "attach b" << bank << " NoC0 seat";
         const auto st1 = first->seat(bank, 1).mpfe_status();
         expect_mpfe(st1[0], seats[1].mpfe_ports[0], 0, fmt::format("attach b{} port0", bank));
         expect_mpfe(st1[1], seats[1].mpfe_ports[1], 1, fmt::format("attach b{} port1", bank));
@@ -1696,7 +1686,7 @@ TEST_F(DriscService, MpfeWeightLifecycle) {
     for (const uint32_t bank : second_banks) {
         const auto seats = device().seats(bank);
         EXPECT_EQ(second->seat(bank, 0).mpfe_status(), (MpfeStatus{0u, 0u, 0u}))
-            << "second attach b" << bank << " NoC1-endpoint-tile seat";
+            << "second attach b" << bank << " NoC0 seat";
         const auto st1 = second->seat(bank, 1).mpfe_status();
         expect_mpfe(st1[0], seats[1].mpfe_ports[0], 0, fmt::format("second attach b{} port0", bank));
         expect_mpfe(st1[1], seats[1].mpfe_ports[1], 1, fmt::format("second attach b{} port1", bank));
@@ -1723,11 +1713,10 @@ TEST_F(DriscService, MpfeWeightLifecycle) {
 
     unweighted.reset();
     expect_all_stopped(banks);
-    std::string final_line = "MpfeWeightLifecycle post-SERVICE_STOPPED free-tile seat mpfe_status (p0,p1,p2):";
+    std::string final_line = "MpfeWeightLifecycle post-SERVICE_STOPPED NoC1 seat mpfe_status (p0,p1,p2):";
     for (const uint32_t bank : banks) {
         const auto seats = device().seats(bank);
-        EXPECT_EQ(read_status(seats[0]), (MpfeStatus{0u, 0u, 0u}))
-            << "post-STOPPED b" << bank << " NoC1-endpoint-tile seat";
+        EXPECT_EQ(read_status(seats[0]), (MpfeStatus{0u, 0u, 0u})) << "post-STOPPED b" << bank << " NoC0 seat";
         const auto st1 = read_status(seats[1]);
         expect_mpfe(st1[0], seats[1].mpfe_ports[0], 0, fmt::format("post-STOPPED b{} port0", bank));
         expect_mpfe(st1[1], seats[1].mpfe_ports[1], 0, fmt::format("post-STOPPED b{} port1", bank));
@@ -1750,8 +1739,7 @@ TEST_F(DriscService, MpfeWeightLifecycle) {
     }
     {
         Client clean(device().umd, chip_id, std::vector<uint32_t>{0}, IssuePath::Window, MpfeWeights{0, 0, 0});
-        EXPECT_EQ(clean.seat(0, 0).mpfe_status(), (MpfeStatus{0u, 0u, 0u}))
-            << "clean relaunch b0 NoC1-endpoint-tile seat";
+        EXPECT_EQ(clean.seat(0, 0).mpfe_status(), (MpfeStatus{0u, 0u, 0u})) << "clean relaunch b0 NoC0 seat";
         const auto st1 = clean.seat(0, 1).mpfe_status();
         expect_mpfe(st1[0], bank0_seats[1].mpfe_ports[0], 0, "clean relaunch b0 port0");
         expect_mpfe(st1[1], bank0_seats[1].mpfe_ports[1], 0, "clean relaunch b0 port1");
@@ -1805,7 +1793,7 @@ TEST_F(DriscService, StreamsReachEveryReceiver) {
         {"contig, largest block",
          abi::STREAM_MAX_BLOCK_BYTES,
          {{{Layout::contig, abi::STREAM_MAX_BLOCK_BYTES, 1}, {Layout::contig, 512 * 1024, 1}}}},
-        {"streaming", 20 * 1024 + 64, {{{Layout::streaming, 4096, 40}, {Layout::streaming, 6144, 20}}}},
+        {"start blocks", 20 * 1024 + 64, {{{Layout::start_blocks, 4096, 40}, {Layout::start_blocks, 6144, 20}}}},
         {"row-major", 20 * 1024 + 64, {{{Layout::krow, 4096, 40, 1024}, {Layout::krow, 6144, 20, 512}}}},
         {"row-major, row split across chunks",
          100 * 1024,
@@ -1926,7 +1914,7 @@ TEST_F(DriscService, MalformedStreamIsRefused) {
     good.config_page_addr = StreamPipe::config_addr;
     good.block_bytes = 4096;
     good.total_blocks = 2;
-    good.pipe_flags = abi::STREAM_PIPE_ENABLE;
+    good.kind = abi::STREAM_RECV_CONTIG;
     const auto with = [&](auto&& change) {
         abi::StreamDesc desc = good;
         change(desc);
@@ -1934,7 +1922,7 @@ TEST_F(DriscService, MalformedStreamIsRefused) {
     };
     const auto krow = [&](uint32_t row_bytes) {
         return with([&](abi::StreamDesc& d) {
-            d.pipe_flags |= abi::STREAM_PIPE_KROW;
+            d.kind = abi::STREAM_KROW;
             d.row_bytes = row_bytes;
         });
     };
@@ -1946,12 +1934,16 @@ TEST_F(DriscService, MalformedStreamIsRefused) {
         uint32_t ring = ring_bytes;
     };
     const std::vector<Case> cases = {
-        {"no flags", 1, with([](abi::StreamDesc& d) { d.pipe_flags = 0; }), abi::STREAM_REFUSED_FLAGS},
+        {"no kind", 1, with([](abi::StreamDesc& d) { d.kind = 0; }), abi::STREAM_REFUSED_KIND},
+        {"unknown kind",
+         1,
+         with([](abi::StreamDesc& d) { d.kind = abi::STREAM_WAIT_SIG + 1; }),
+         abi::STREAM_REFUSED_KIND},
         {"no receivers", 0, good, abi::STREAM_REFUSED_RECEIVERS},
         {"nine receivers", abi::STREAM_MAX_RECV + 1, good, abi::STREAM_REFUSED_RECEIVERS},
         {"drain of nine receivers",
          abi::STREAM_MAX_RECV + 1,
-         with([](abi::StreamDesc& d) { d.pipe_flags |= abi::STREAM_PIPE_DRAIN; }),
+         with([](abi::StreamDesc& d) { d.kind = abi::STREAM_DRAIN; }),
          abi::STREAM_REFUSED_RECEIVERS},
         {"block larger than the ring",
          1,

@@ -28,22 +28,21 @@ constexpr uint32_t WINDOW_SIZE = 2 * WINDOW_HALF_SIZE;
 constexpr uint32_t BATCH_WINDOWS_SIZE = tt::tt_metal::internal::drisc_service::abi::MAX_CLIENTS * WINDOW_SIZE;
 constexpr uint32_t BATCH_WINDOWS_START = (MEM_DRISC_MAP_END - BATCH_WINDOWS_SIZE) & ~(PCIE_ALIGNMENT - 1);
 
-// Per-client CMD_STREAM state in unused firmware window below BATCH_WINDOWS_START (leaves 96 KB BounceArena
-// untouched!): a ring of 4 StreamDescs per slot, so a client can queue up to 4 CMD_STREAMs.
+// A ring of StreamDescs per client slot, so a client can queue that many CMD_STREAMs. It sits in the firmware window,
+// not the bounce buffer, so copies keep the whole buffer.
 constexpr uint32_t STREAM_DESC_SLOTS = 4;
 constexpr uint32_t STREAM_DESC_STRIDE = 64;
 constexpr uint32_t STREAM_SLOT_SIZE = STREAM_DESC_SLOTS * STREAM_DESC_STRIDE;
 constexpr uint32_t STREAM_STATE_SIZE = tt::tt_metal::internal::drisc_service::abi::MAX_CLIENTS * STREAM_SLOT_SIZE;
 constexpr uint32_t STREAM_STATE_START = (BATCH_WINDOWS_START - STREAM_STATE_SIZE) & ~(PCIE_ALIGNMENT - 1);
 
-// Tensor Prefetcher X280/drisc_service sidecar state below STREAM_STATE_START (disjoint from .text and STREAM_STATE):
-//   [TP_SENDER_STATE_START, TP_SIGNAL_SLOTS_START) — 1 KB DriscL1Arena sender-state zone
-//   [TP_SIGNAL_SLOTS_START, STREAM_STATE_START)    — 256 B CQ/op WAIT_SIGNAL slot table
-constexpr uint32_t TP_SIGNAL_SLOTS_SIZE = 256u;
-constexpr uint32_t TP_SIGNAL_SLOTS_START = (STREAM_STATE_START - TP_SIGNAL_SLOTS_SIZE) & ~(PCIE_ALIGNMENT - 1);
-constexpr uint32_t TP_SENDER_STATE_SIZE = 1024u;
-constexpr uint32_t TP_SENDER_STATE_START = (TP_SIGNAL_SLOTS_START - TP_SENDER_STATE_SIZE) & ~(PCIE_ALIGNMENT - 1);
-constexpr uint32_t FIRMWARE_TEXT_END = TP_SENDER_STATE_START;
+// Room for clients' stream data, which the kernel only reaches through a StreamDesc: pipe config pages
+// (config_page_addr) and the words a WAIT_SIG watches (signal_addr).
+constexpr uint32_t SIGNAL_SLOTS_SIZE = 256u;
+constexpr uint32_t SIGNAL_SLOTS_START = (STREAM_STATE_START - SIGNAL_SLOTS_SIZE) & ~(PCIE_ALIGNMENT - 1);
+constexpr uint32_t PIPE_CONFIG_SIZE = 1024u;
+constexpr uint32_t PIPE_CONFIG_START = (SIGNAL_SLOTS_START - PIPE_CONFIG_SIZE) & ~(PCIE_ALIGNMENT - 1);
+constexpr uint32_t FIRMWARE_TEXT_END = PIPE_CONFIG_START;
 constexpr uint32_t stream_desc_addr(uint32_t slot, uint32_t desc_idx = 0) {
     return STREAM_STATE_START + slot * STREAM_SLOT_SIZE + (desc_idx & (STREAM_DESC_SLOTS - 1u)) * STREAM_DESC_STRIDE;
 }
@@ -58,10 +57,10 @@ static_assert(SCRATCH % PCIE_ALIGNMENT == 0);
 static_assert(SCRATCH + SCRATCH_SIZE <= MEM_DRISC_FIRMWARE_BASE);
 static_assert(WINDOW_HALF_SIZE % PCIE_ALIGNMENT == 0);
 static_assert(FIRMWARE_TEXT_END >= MEM_DRISC_FIRMWARE_BASE);
-static_assert(TP_SENDER_STATE_START % PCIE_ALIGNMENT == 0);
-static_assert(TP_SIGNAL_SLOTS_START % PCIE_ALIGNMENT == 0);
-static_assert(TP_SENDER_STATE_START + TP_SENDER_STATE_SIZE <= TP_SIGNAL_SLOTS_START);
-static_assert(TP_SIGNAL_SLOTS_START + TP_SIGNAL_SLOTS_SIZE <= STREAM_STATE_START);
+static_assert(PIPE_CONFIG_START % PCIE_ALIGNMENT == 0);
+static_assert(SIGNAL_SLOTS_START % PCIE_ALIGNMENT == 0);
+static_assert(PIPE_CONFIG_START + PIPE_CONFIG_SIZE <= SIGNAL_SLOTS_START);
+static_assert(SIGNAL_SLOTS_START + SIGNAL_SLOTS_SIZE <= STREAM_STATE_START);
 static_assert(STREAM_STATE_START >= MEM_DRISC_FIRMWARE_BASE);
 static_assert(BOUNCE_BUFFER_START + BOUNCE_BUFFER_SIZE <= MEM_DRISC_L1_SIZE);
 
