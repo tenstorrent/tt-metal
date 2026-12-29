@@ -127,9 +127,9 @@ ttnn::prim::qsr::MoveDeviceOperation::tensor_return_value_t move(
         // src page is read before a dst write can reach it.
         const bool src_and_dst_same_memory =
             src_buffer->device_local_config().buffer_type == dst_buffer->device_local_config().buffer_type;
-        const uint32_t src_base = src_buffer->address();
-        const uint32_t dst_base = dst_buffer->address();
-        const uint32_t copy_size_bytes = dst_buffer->device_local_size();
+        const tt::tt_metal::DeviceAddr src_base = src_buffer->address();
+        const tt::tt_metal::DeviceAddr dst_base = dst_buffer->address();
+        const tt::tt_metal::DeviceAddr copy_size_bytes = dst_buffer->device_local_size();
         const bool ranges_overlap = (src_base < dst_base + copy_size_bytes) && (dst_base < src_base + copy_size_bytes);
         backwards = src_and_dst_same_memory && ranges_overlap && (dst_base > src_base);
     }
