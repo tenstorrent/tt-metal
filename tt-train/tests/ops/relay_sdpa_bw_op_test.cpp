@@ -158,9 +158,16 @@ double relay_dot(const float* a, const float* b, uint32_t d) {
     return acc;
 }
 
+struct RelayForwardReference {
+    xt::xarray<float> out;
+    xt::xarray<float> lse;
+};
+
 // FP64 dQ, dK, dV from the bf16 values the device holds; D_i = sum_j p_j dp_j.
 std::array<std::vector<double>, 3> relay_reference_fp64(
-    const RelayProblem& p, AttentionMaskType mask_type = AttentionMaskType::Causal) {
+    const RelayProblem& p,
+    AttentionMaskType mask_type = AttentionMaskType::Causal,
+    RelayForwardReference* forward = nullptr) {
     const bool causal = mask_type == AttentionMaskType::Causal;
     const auto q = ttml::core::to_xtensor(p.q);
     const auto k = ttml::core::to_xtensor(p.k);
@@ -177,6 +184,11 @@ std::array<std::vector<double>, 3> relay_reference_fp64(
     grads[1].assign((heads / group) * head_size, 0.0);
     grads[2].assign((heads / group) * head_size, 0.0);
     std::vector<double> prob(S), dprob(S);
+    std::vector<double> out_row(d);
+    if (forward != nullptr) {
+        forward->out.resize(q.shape());
+        forward->lse = xt::zeros<float>({q.shape()[0], q.shape()[1], q.shape()[2], std::size_t{32}});
+    }
 
     for (std::size_t bh = 0; bh < heads; ++bh) {
         const std::size_t off = bh * head_size;
@@ -200,6 +212,19 @@ std::array<std::vector<double>, 3> relay_reference_fp64(
                 prob[j] /= sum;
                 dprob[j] = relay_dot(doi, v.data() + key_off + static_cast<std::size_t>(j) * d, d);
                 row_scalar += prob[j] * dprob[j];
+            }
+            // Reuse the normalized row to isolate backward accuracy without another QK^T pass.
+            if (forward != nullptr) {
+                const auto row = bh * S + i;
+                forward->lse.flat(row * 32U) = static_cast<float>(row_max + std::log(sum));
+                std::fill(out_row.begin(), out_row.end(), 0.0);
+                for (uint32_t j = 0; j < cols; ++j) {
+                    const float* vj = v.data() + key_off + static_cast<std::size_t>(j) * d;
+                    for (uint32_t e = 0; e < d; ++e) {
+                        out_row[e] += prob[j] * vj[e];
+                    }
+                }
+                std::copy(out_row.begin(), out_row.end(), forward->out.data() + row * d);
             }
             for (uint32_t j = 0; j < cols; ++j) {
                 const double ds = scale * prob[j] * (dprob[j] - row_scalar);
@@ -307,14 +332,13 @@ void relay_check_output_contract(
     }
 }
 
-void relay_check_against_fp64(
-    const RelayShape& s, RelayBar bar = RelayBar::Fp64, double max_rel_bar = kMaxRel, double rel_l2_bar = kRelL2) {
+void relay_check_against_fp64(const RelayShape& s, RelayBar bar = RelayBar::Fp64) {
     const auto problem = relay_problem(s, kSeed);
     const auto grads = relay_run(problem, s.block_tiles, s.mask_type);
     const auto got = relay_read(grads);
     relay_check_output_contract(grads, got, problem);
     const auto ref = relay_reference_fp64(problem, s.mask_type);
-    const auto ours = relay_expect_close(got, ref, max_rel_bar, rel_l2_bar);
+    const auto ours = relay_expect_close(got, ref);
     if (bar == RelayBar::Fp64AndSdpaBw) {
         relay_expect_no_worse_than_sdpa_bw(ours, problem, ref, s.mask_type);
     }
@@ -406,13 +430,60 @@ INSTANTIATE_TEST_SUITE_P(
     [](const ::testing::TestParamInfo<RelayShapeCase>& info) { return info.param.name; });
 
 TEST_F(RelaySdpaBwTest, NIGHTLY_FullAttentionEightKGradientAccuracy) {
+    const RelayShape s{.B = 1, .H = 1, .S = 8192, .d = 128, .block_tiles = 4, .mask_type = AttentionMaskType::None};
+    auto problem = relay_problem(s, kSeed);
+    RelayForwardReference forward;
+    const auto ref = relay_reference_fp64(problem, s.mask_type, &forward);
+
     // At 8K the saved forward LSE carries a long-row bias (see NIGHTLY_SDPAForwardTest_LongRows_Fp64Reference).
     // Worst Blackhole errors across dQ/dK/dV: 3.91% max_rel, 3.60% rel_l2. Allow ~25% headroom on each.
-    relay_check_against_fp64(
-        {.B = 1, .H = 1, .S = 8192, .d = 128, .block_tiles = 4, .mask_type = AttentionMaskType::None},
-        RelayBar::Fp64AndSdpaBw,
-        /*max_rel_bar=*/0.05,
-        /*rel_l2_bar=*/0.045);
+    const auto grads = relay_run(problem, s.block_tiles, s.mask_type);
+    const auto got = relay_read(grads);
+    relay_check_output_contract(grads, got, problem);
+    const auto ours = relay_expect_close(got, ref, /*max_rel_bar=*/0.05, /*rel_l2_bar=*/0.045);
+    relay_expect_no_worse_than_sdpa_bw(ours, problem, ref, s.mask_type);
+
+    // Same inputs and gradient oracle, but only the contractual BF16 O and FP32 LSE rounding.
+    SCOPED_TRACE("backward with host-computed O and LSE");
+    auto* device = &ttml::autograd::ctx().get_device();
+    problem.out = ttml::core::from_xtensor(forward.out, device);
+    problem.interm = ttml::core::from_xtensor<float, tt::tt_metal::DataType::FLOAT32>(forward.lse, device);
+    relay_expect_close(relay_read(relay_run(problem, s.block_tiles, s.mask_type)), ref);
+}
+
+TEST_F(RelaySdpaBwTest, NIGHTLY_FullAttentionConstantValueCancellation) {
+    // Uniform attention with V = dO = 1 gives dV = 1 and dP - D = 0. Nonzero Q and K
+    // make any residual score gradient visible in both dQ and dK.
+    auto* device = &ttml::autograd::ctx().get_device();
+    constexpr uint32_t d = 128U;
+    for (const uint32_t S : {256U, 8192U}) {
+        SCOPED_TRACE(S);
+        const auto ones =
+            ttml::core::from_xtensor(xt::xarray<float>(std::vector<std::size_t>{1, 1, S, d}, 1.0F), device);
+        const auto check = [&](const ttnn::Tensor& out, const ttnn::Tensor& lse, float dqk_tol, float dv_tol) {
+            const RelayProblem problem{ones, ones, ones, ones, out, lse};
+            const auto grads = relay_read(relay_run(problem, std::nullopt, AttentionMaskType::None));
+            for (std::size_t g = 0; g < grads.size(); ++g) {
+                ASSERT_TRUE(xt::all(xt::isfinite(grads[g]))) << kGradNames[g];
+                const float expected = g == 2 ? 1.0F : 0.0F;
+                const float max_abs = xt::amax(xt::abs(grads[g] - expected))();
+                std::cout << "S=" << S << " " << kGradNames[g] << " max_abs=" << max_abs << "\n";
+                EXPECT_LT(max_abs, g == 2 ? dv_tol : dqk_tol) << kGradNames[g];
+            }
+        };
+
+        // At 8K the device forward bias gives up to 0.254 absolute dQ/dK error and 0.043 dV error.
+        const auto fw = ttml::metal::sdpa_fw(
+            ones, ones, ones, AttentionMaskType::None, std::nullopt, 0.0F, /*return_intermediates=*/true);
+        check(fw[0].value(), fw[1].value(), S == 8192U ? 0.30F : 0.005F, S == 8192U ? 0.05F : 0.005F);
+
+        // Every logit is sqrt(d), so the exact saved values are O = 1 and LSE = sqrt(d) + log(S).
+        SCOPED_TRACE("backward with analytic O and LSE");
+        const auto lse = ttml::core::from_xtensor<float, tt::tt_metal::DataType::FLOAT32>(
+            xt::xarray<float>(std::vector<std::size_t>{1, 1, S, 32}, static_cast<float>(std::sqrt(d) + std::log(S))),
+            device);
+        check(ones, lse, 0.005F, 0.005F);
+    }
 }
 
 TEST_F(RelaySdpaBwTest, DefaultBlockTilesPicksLargestFitting) {
