@@ -459,13 +459,7 @@ def _resolve_load_plan(
     caller_aliases: Mapping[str, str] | None = None,
     caller_pad_allowed: Sequence[str] | None = None,
     caller_slice_rows: Sequence[str] | None = None,
-) -> tuple[
-    tuple[WeightRule, ...],
-    dict[str, str],
-    tuple[str, ...],
-    tuple[str, ...],
-    Callable[[str], str | None],
-]:
+) -> tuple[tuple[WeightRule, ...], dict[str, str], tuple[str, ...], tuple[str, ...], Callable[[str], str | None],]:
     """Run ``spec.prepare_load`` (when set), merge aliases and overrides, and build the checkpoint-key lookup."""
     plan_aliases: Mapping[str, str] = {}
     plan_pad: tuple[str, ...] = ()

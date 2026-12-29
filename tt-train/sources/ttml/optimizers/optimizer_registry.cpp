@@ -8,6 +8,7 @@
 #include <fmt/ranges.h>
 
 #include <algorithm>
+#include <cmath>
 #include <sstream>
 #include <stdexcept>
 #include <type_traits>
@@ -45,7 +46,14 @@ T read_option(const YAML::Node& config, const std::string& key, T default_val, c
             fmt::format("Invalid {} optimizer option '{}': expected a scalar value", optimizer_name, key));
     }
     try {
-        return node.as<T>();
+        const auto value = node.as<T>();
+        if constexpr (std::is_floating_point_v<T>) {
+            if (!std::isfinite(value)) {
+                throw std::invalid_argument(
+                    fmt::format("Invalid {} optimizer option '{}': must be finite", optimizer_name, key));
+            }
+        }
+        return value;
     } catch (const YAML::BadConversion&) {
         const char* expected = "number";
         if constexpr (std::is_same_v<T, bool>) {
@@ -78,10 +86,22 @@ std::vector<ParamGroup> resolve_param_groups(const YAML::Node& config, const ser
         if (!group_config.IsMap()) {
             throw std::invalid_argument("Every entry in 'param_groups' must be a mapping");
         }
-        if (!group_config["modules"]) {
+        const auto modules_node = group_config["modules"];
+        if (!modules_node || modules_node.IsNull() || !modules_node.IsSequence()) {
             throw std::runtime_error("Every param group needs a \"modules\" list");
         }
-        const auto modules = group_config["modules"].as<std::vector<std::string>>();
+        std::vector<std::string> modules;
+        modules.reserve(modules_node.size());
+        for (const auto& mod_node : modules_node) {
+            if (!mod_node.IsScalar() || mod_node.IsNull()) {
+                throw std::invalid_argument("Every entry in param group 'modules' must be a string");
+            }
+            try {
+                modules.push_back(mod_node.as<std::string>());
+            } catch (const YAML::BadConversion&) {
+                throw std::invalid_argument("Every entry in param group 'modules' must be a string");
+            }
+        }
         group_modules.emplace_back(modules.begin(), modules.end());
         ParamGroup group;
         for (const auto& entry : group_config) {
@@ -89,8 +109,15 @@ std::vector<ParamGroup> resolve_param_groups(const YAML::Node& config, const ser
             if (key == "modules") {
                 continue;
             }
+            if (!entry.second.IsScalar() || entry.second.IsNull()) {
+                throw std::runtime_error("Param group option '" + key + "' must be a number");
+            }
             try {
-                group.options[key] = entry.second.as<float>();
+                const float val = entry.second.as<float>();
+                if (!std::isfinite(val)) {
+                    throw std::runtime_error("Param group option '" + key + "' must be a finite number");
+                }
+                group.options[key] = val;
             } catch (const YAML::BadConversion&) {
                 throw std::runtime_error("Param group option '" + key + "' must be a number");
             }

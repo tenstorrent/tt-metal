@@ -44,9 +44,11 @@ class DataSettings:
 class DatasetProvider(Protocol):
     """Tokenized training and validation examples for a run."""
 
-    def train_examples(self) -> Sequence[Example]: ...
+    def train_examples(self) -> Sequence[Example]:
+        ...
 
-    def validation_examples(self) -> Optional[Sequence[Example]]: ...
+    def validation_examples(self) -> Optional[Sequence[Example]]:
+        ...
 
 
 _DATASET_PROVIDERS: Registry = Registry("dataset provider", "data.provider")
@@ -164,7 +166,8 @@ def _validate_example_split(
     if not _is_indexable(examples):
         raise TypeError(f"{split} examples must be a sequence of mappings, got {type(examples).__name__}")
     truncated = 0
-    no_labels = 0
+    truncated_no_labels = 0
+    untruncated_no_labels = 0
     for i in range(len(examples)):
         ex = examples[i]
         if not isinstance(ex, Mapping):
@@ -181,14 +184,18 @@ def _validate_example_split(
         if n_ids != n_lbs:
             raise ValueError(f"{split} example[{i}] has {n_ids} input_ids and {n_lbs} labels")
         if max_sequence_length is not None:
-            if n_ids > max_sequence_length:
+            is_truncated = n_ids > max_sequence_length
+            if is_truncated:
                 truncated += 1
             kept = ex["labels"][:max_sequence_length]
             has_label = bool((kept != -100).any()) if isinstance(kept, np.ndarray) else any(x != -100 for x in kept)
             if not has_label:
-                no_labels += 1
+                if is_truncated:
+                    truncated_no_labels += 1
+                else:
+                    untruncated_no_labels += 1
     if max_sequence_length is not None:
-        if truncated and no_labels:
+        if truncated and truncated_no_labels:
             logger.warning(
                 "%s split: %d of %d examples exceed transformer_config.max_sequence_length (%d) and will be truncated "
                 "(%d keep no scored labels after truncation)",
@@ -196,7 +203,7 @@ def _validate_example_split(
                 truncated,
                 len(examples),
                 max_sequence_length,
-                no_labels,
+                truncated_no_labels,
             )
         elif truncated:
             logger.warning(
@@ -206,11 +213,11 @@ def _validate_example_split(
                 len(examples),
                 max_sequence_length,
             )
-        elif no_labels:
+        if untruncated_no_labels:
             logger.warning(
                 "%s split: %d of %d examples have no scored labels (all labels are -100)",
                 split,
-                no_labels,
+                untruncated_no_labels,
                 len(examples),
             )
     return examples

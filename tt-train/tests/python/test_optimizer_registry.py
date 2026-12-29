@@ -158,6 +158,9 @@ def test_builtin_optimizers_reject_unknown_top_level_keys(config, bad_key, expec
     "config, pattern",
     [
         ({"type": "AdamW", "lr": "not_a_number"}, r"Invalid AdamW optimizer option 'lr': expected number"),
+        ({"type": "AdamW", "lr": "nan"}, r"Invalid AdamW optimizer option 'lr': must be finite"),
+        ({"type": "AdamW", "lr": ".inf"}, r"Invalid AdamW optimizer option 'lr': must be finite"),
+        ({"type": "AdamW", "lr": float("nan")}, r"Invalid AdamW optimizer option 'lr': must be finite"),
         ({"type": "AdamW", "lr": True}, r"Invalid AdamW optimizer option 'lr': expected number"),
         ({"type": "AdamW", "amsgrad": "maybe"}, r"Invalid AdamW optimizer option 'amsgrad': expected boolean"),
         ({"type": "AdamW", "lr": [1e-3]}, r"Invalid AdamW optimizer option 'lr': expected a scalar value"),
@@ -172,9 +175,16 @@ def test_builtin_optimizers_reject_unknown_top_level_keys(config, bad_key, expec
         ),
         ({"type": "AdamW", "param_groups": "oops"}, r"Optimizer option 'param_groups' must be a list"),
         ({"type": "AdamW", "param_groups": ["oops"]}, r"Every entry in 'param_groups' must be a mapping"),
+        (
+            {"type": "AdamW", "param_groups": [{"modules": [None]}]},
+            r"Every entry in param group 'modules' must be a string",
+        ),
     ],
     ids=[
         "adamw_lr_str",
+        "adamw_lr_str_nan",
+        "adamw_lr_str_inf",
+        "adamw_lr_float_nan",
         "adamw_lr_bool",
         "adamw_amsgrad_str",
         "adamw_lr_list",
@@ -183,11 +193,23 @@ def test_builtin_optimizers_reject_unknown_top_level_keys(config, bad_key, expec
         "allow_empty_str",
         "param_groups_scalar",
         "param_groups_non_map_entry",
+        "param_groups_null_module_elem",
     ],
 )
 def test_builtin_optimizers_reject_invalid_option_types(config, pattern, expect_error):
     with expect_error(ValueError, pattern):
         ttml.optimizers.create_optimizer(config, ttml.NamedParameters())
+
+
+def test_param_groups_reject_non_finite_and_bad_modules(expect_error):
+    params = ttml.NamedParameters()
+    with expect_error(RuntimeError, "Param group option 'lr' must be a finite number"):
+        ttml.optimizers.create_optimizer(
+            {"type": "AdamW", "param_groups": [{"modules": ["gamma"], "lr": "nan"}]}, params
+        )
+    for bad_modules in (None, "gamma", 123):
+        with expect_error(RuntimeError, 'Every param group needs a "modules" list'):
+            ttml.optimizers.create_optimizer({"type": "AdamW", "param_groups": [{"modules": bad_modules}]}, params)
 
 
 def test_param_groups_reject_non_numeric_options(expect_error):

@@ -299,6 +299,36 @@ def lr_lambda(run: RunSettings, total_steps: int) -> Callable[[int], float]:
     )
 
 
+_INT64_MIN = -(2**63)
+_INT64_MAX = 2**63 - 1
+
+
+def _validate_cpp_optimizer_yaml(value: Any, path: str) -> None:
+    """Ensure every value passed to C++ ``obj_to_yaml`` is a supported YAML scalar/container (so unsupported Python
+    objects never silently turn into YAML nulls and non-string keys / out-of-range ints raise clean ``ValueError``)."""
+    if value is None or isinstance(value, (bool, str)):
+        return
+    if isinstance(value, int):
+        if value < _INT64_MIN or value > _INT64_MAX:
+            raise ValueError(f"{path} integer {value!r} is out of int64 range")
+        return
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"{path} must be finite, got {value!r}")
+        return
+    if isinstance(value, list):
+        for i, item in enumerate(value):
+            _validate_cpp_optimizer_yaml(item, f"{path}[{i}]")
+        return
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if not isinstance(k, str):
+                raise ValueError(f"{path} keys must be strings, got {type(k).__name__} ({k!r})")
+            _validate_cpp_optimizer_yaml(v, f"{path}.{k}")
+        return
+    raise ValueError(f"{path} has unsupported value type {type(value).__name__} ({value!r})")
+
+
 def check_optimizer(optimizer: Mapping[str, Any]) -> None:
     """Refuse an unknown optimizer ``type`` and, for built-in C++ optimizers, validate its top-level keys and
     ``param_groups`` with no device open."""
@@ -312,8 +342,10 @@ def check_optimizer(optimizer: Mapping[str, Any]) -> None:
         )
     py_registry = getattr(ttml.optimizers, "_py_optimizer_registry", {})
     if kind not in py_registry:
+        opt_dict = dict(optimizer)
+        _validate_cpp_optimizer_yaml(opt_dict, "training_config.optimizer")
         try:
-            ttml.optimizers.create_optimizer(dict(optimizer), ttml.NamedParameters())
+            ttml.optimizers.create_optimizer(opt_dict, ttml.NamedParameters())
         except (ValueError, RuntimeError) as error:
             raise ValueError(f"training_config.optimizer: {error}") from None
 

@@ -473,6 +473,22 @@ def test_pre_device_checks_refuse_missing_model_bad_providers_tp_and_batch_split
     assert type(coerced["amsgrad"]) is bool and coerced["amsgrad"] is True
     assert isinstance(coerced["param_groups"], list) and isinstance(coerced["param_groups"][0]["modules"], list)
     assert type(coerced["param_groups"][0]["lr"]) is float
+
+    # Unsupported Python types, non-string nested keys, and out-of-range ints are rejected pre-device for built-in C++
+    # optimizers instead of silently becoming YAML nulls or escaping as raw nanobind TypeErrors.
+    from decimal import Decimal
+
+    from ttml.jobs.config import check_optimizer
+
+    for bad_opt, pat in [
+        ({"type": "AdamW", "lr": Decimal("1e-4")}, "unsupported value type Decimal"),
+        ({"type": "AdamW", "param_groups": {"gamma"}}, "unsupported value type set"),
+        ({"type": "AdamW", "lr": np.array(1e-4)}, "unsupported value type ndarray"),
+        ({"type": "AdamW", "param_groups": [{1: 0.0, "modules": ["gamma"]}]}, "keys must be strings"),
+        ({"type": "MuonComposite", "ns_steps": 10**30}, "out of int64 range"),
+    ]:
+        with expect_error(ValueError, pat):
+            check_optimizer(bad_opt)
     assert _hf_tokenizer(str(hf_dir)) is None
     tok_dir = tmp_path / "with_tok"
     tok_dir.mkdir()
@@ -833,13 +849,20 @@ def test_load_examples_validation_and_truncation_warnings(caplog, expect_error):
     assert "2 of 2 examples exceed transformer_config.max_sequence_length (4)" in caplog.text
     assert "1 keep no scored labels after truncation" in caplog.text
 
-    # Un-truncated examples with all -100 labels warn without claiming truncation.
+    # Mixed split (1 truncated with scored labels + 1 short with all -100 labels) does not blame truncation for the
+    # short un-truncated example.
     caplog.clear()
-    all_ignored = InMemoryProvider([{"input_ids": [1, 2], "labels": [-100, -100]}])
+    mixed_prov = InMemoryProvider(
+        [
+            {"input_ids": [1, 2, 3, 4, 5], "labels": [-100, 2, 3, 4, 5]},
+            {"input_ids": [1, 2], "labels": [-100, -100]},
+        ]
+    )
     with caplog.at_level(logging.WARNING, logger="ttml.jobs.data"):
-        load_examples(all_ignored, DataSettings("p", 1, 1), max_sequence_length=4)
-    assert "1 of 1 examples have no scored labels (all labels are -100)" in caplog.text
-    assert "truncated" not in caplog.text
+        load_examples(mixed_prov, ds, max_sequence_length=4)
+    assert "1 of 2 examples exceed transformer_config.max_sequence_length (4) and will be truncated" in caplog.text
+    assert "keep no scored labels after truncation" not in caplog.text
+    assert "1 of 2 examples have no scored labels (all labels are -100)" in caplog.text
 
     obj_val = np.empty(2, dtype=object)
     obj_val[0] = {"input_ids": [1, 2], "labels": [1, 2]}
