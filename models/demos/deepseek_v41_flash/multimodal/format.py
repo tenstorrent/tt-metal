@@ -38,28 +38,39 @@ MAX_STORED_NBYTES = HEADER_NBYTES + MAX_IMAGE_TOKENS * HIDDEN * _BF16_BYTES  # 1
 @dataclass(frozen=True)
 class Header:
     kind: MediaKind
-    grid: tuple[int, int]
-    """Rows and columns of the image's aligner tokens (its 3x3-merged patches), without the delimiters."""
+    """The kind, or its name ("image"): the prefill runtime's stub reader writes `Header("image")`."""
+    grid: tuple[int, int] | None = None
+    """Rows and columns of the image's aligner tokens (its 3x3-merged patches), without the delimiters, or None in a
+    value that records none (zeros, as the prefill runtime's stub reader writes): `embeddings` then takes the row count
+    as it is, where it checks a recorded grid against it."""
 
     def __post_init__(self) -> None:
-        if not isinstance(self.kind, MediaKind):
-            raise ValueError(f"unknown media kind {self.kind!r}")
+        try:
+            object.__setattr__(self, "kind", MediaKind(self.kind))
+        except ValueError:
+            raise ValueError(f"unknown media kind {self.kind!r}") from None
         grid = self.grid
+        if grid is None:
+            return
         if not (len(grid) == 2 and all(type(n) is int and 0 < n < 2**32 for n in grid)):
             raise ValueError(f"grid {grid} is not two positive token counts")
         if span_tokens(*grid) > MAX_IMAGE_TOKENS:
             raise ValueError(f"grid {grid} folds to {span_tokens(*grid)} tokens, over the {MAX_IMAGE_TOKENS} limit")
 
     @property
-    def n_tokens(self) -> int:
-        """Rows of the value: the folded span's positions."""
-        return span_tokens(*self.grid)
+    def n_tokens(self) -> int | None:
+        """Rows of the value: the folded span's positions; None when the header records no grid."""
+        return None if self.grid is None else span_tokens(*self.grid)
 
     def write(self, buf: memoryview) -> None:
-        _HEADER.pack_into(buf, 0, KINDS.index(self.kind), *self.grid)
+        _HEADER.pack_into(buf, 0, KINDS.index(self.kind), *(self.grid or (0, 0)))
 
     @classmethod
     def read(cls, buf: memoryview) -> "Header":
+        # No memoryview is bound to a name here or in `embeddings`: an error keeps its frames, and a view in one would
+        # keep the caller's buffer exported (a SharedMemory cannot close, a bytearray cannot grow).
+        if not memoryview(buf).c_contiguous:
+            raise ValueError("a stored value is one C-contiguous run of bytes")
         nbytes = memoryview(buf).nbytes
         if nbytes < HEADER_NBYTES:
             raise ValueError(f"stored value of {nbytes} B is shorter than its {HEADER_NBYTES} B header")
@@ -69,31 +80,24 @@ class Header:
             raise ValueError(f"unknown media kind {kind}")
         if any(raw[1:8]):
             raise ValueError("header padding is not zero: not a DeepSeek-V4.1 stored value")
-        return cls(KINDS[kind], (rows, cols))
+        return cls(KINDS[kind], (rows, cols) if rows or cols else None)  # a half-zero grid is refused by the header
 
 
 def stored_nbytes(n_tokens: int, hidden: int = HIDDEN) -> int:
     return HEADER_NBYTES + n_tokens * hidden * _BF16_BYTES
 
 
-def _bytes(buf) -> memoryview:
-    view = memoryview(buf)
-    if not view.c_contiguous:
-        raise ValueError("a stored value is one C-contiguous run of bytes")
-    return view.cast("B")
-
-
 def embeddings(buf: memoryview, hidden: int = HIDDEN) -> np.ndarray:
     """[n_tokens, hidden] view of the rows after the header as bf16 bit patterns (uint16). Row i is the i-th position
-    of the span. The rows must be the header's grid folded: n_tokens = rows * (cols + 1) + 2."""
-    view = _bytes(buf)
-    header = Header.read(view)
+    of the span. When the header records a grid, the rows must be it folded: n_tokens = rows * (cols + 1) + 2."""
+    header = Header.read(buf)  # also refuses a view that is not C-contiguous
+    nbytes = memoryview(buf).nbytes
     row = hidden * _BF16_BYTES
-    rows = view.nbytes - HEADER_NBYTES
+    rows = nbytes - HEADER_NBYTES
     if rows <= 0 or rows % row:
-        raise ValueError(f"stored value of {view.nbytes} B is not a header and whole bf16 rows of width {hidden}")
-    if rows // row != header.n_tokens:
+        raise ValueError(f"stored value of {nbytes} B is not a header and whole bf16 rows of width {hidden}")
+    if header.grid is not None and rows // row != header.n_tokens:
         raise ValueError(
             f"stored value of {rows // row} rows for a {header.grid} grid, which folds to {header.n_tokens} tokens"
         )
-    return np.frombuffer(view, dtype=np.uint16, offset=HEADER_NBYTES).reshape(-1, hidden)
+    return np.frombuffer(memoryview(buf).cast("B"), dtype=np.uint16, offset=HEADER_NBYTES).reshape(-1, hidden)

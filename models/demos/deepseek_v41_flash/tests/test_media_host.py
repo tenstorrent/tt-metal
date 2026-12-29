@@ -606,9 +606,115 @@ def test_header_rejects_an_unknown_kind(expect_error):
         media_format.Header.read(raw)
 
 
-def test_a_zeroed_slot_has_no_header(expect_error):
-    with expect_error(ValueError, "grid .* is not two positive token counts"):
-        media_format.Header.read(bytes(HEADER + 5120 * 2))
+def test_a_zeroed_slot_records_no_grid(expect_error):
+    """A value that records no grid (zeros, as the prefill runtime's stub reader writes) is an image of no known grid."""
+    zeros = bytes(HEADER + 5120 * 2 * 7)
+    header = media_format.Header.read(zeros)
+    assert header == media_format.Header("image") == media_format.Header(media_format.MediaKind.IMAGE, None)
+    assert header.grid is None and header.n_tokens is None
+    assert media_format.embeddings(memoryview(zeros)).shape == (7, 5120)  # no grid to check the 7 rows against
+    buf = memoryview(bytearray(HEADER))
+    media_format.Header("image").write(buf)
+    assert bytes(buf) == bytes(HEADER)
+
+
+@pytest.mark.parametrize("grid", [(0, 5), (5, 0)])
+def test_a_half_zero_grid_is_refused(expect_error, grid):
+    raw = bytearray(HEADER + 5120 * 2)
+    raw[8:12], raw[12:16] = (grid[0]).to_bytes(4, "little"), (grid[1]).to_bytes(4, "little")
+    with expect_error(ValueError, "is not two positive token counts"):
+        media_format.Header.read(raw)
+    with expect_error(ValueError, "is not two positive token counts"):
+        media_format.embeddings(memoryview(raw))
+    with expect_error(ValueError, "is not two positive token counts"):
+        media_format.Header("image", grid)
+
+
+def test_header_takes_the_kind_or_its_name(expect_error):
+    assert media_format.Header("image", (2, 3)) == media_format.Header(media_format.MediaKind.IMAGE, (2, 3))
+    assert media_format.Header("image").kind is media_format.MediaKind.IMAGE
+    buf = memoryview(bytearray(HEADER))
+    media_format.Header("image", (2, 3)).write(buf)
+    assert media_format.Header.read(buf).kind is media_format.MediaKind.IMAGE
+    for kind in ("video", "", None, 3):
+        with expect_error(ValueError, "unknown media kind"):
+            media_format.Header(kind)
+
+
+def test_a_recorded_grid_still_checks_the_rows(expect_error):
+    with expect_error(ValueError, "rows for a \\(2, 3\\) grid"):
+        media_format.embeddings(_value((2, 3), 16)[: -16 * 2], 16)  # one row short of the grid's 10
+    assert media_format.embeddings(_value((2, 3), 16), 16).shape == (10, 16)
+
+
+def test_stub_embedding_reader_round_trips():
+    """The prefill runtime's stub reader writes `Header(kind)` with kind "image" and no grid, then fills the rows."""
+    from models.demos.common.prefill.media.fetch import media_rows
+    from models.demos.common.prefill.media.stub_keys import stub_media_key
+    from models.demos.common.prefill.media.stub_reader import StubEmbeddingReader
+
+    reader = StubEmbeddingReader(media_format, 5120)
+    for tokens in (167, 1024, 1):
+        key = stub_media_key(tokens, 0)
+        value = reader.fetch(key)
+        assert len(value) == reader.size(key) == media_format.stored_nbytes(tokens, 5120)
+        assert media_format.Header.read(value) == media_format.Header(media_format.MediaKind.IMAGE)
+        rows = media_format.embeddings(value, 5120)
+        assert rows.shape == (tokens, 5120) and rows.dtype == np.uint16 and rows.any()
+        assert media_rows(media_format, 5120)(key, value).shape == (tokens, 5120)
+    again = media_format.embeddings(reader.fetch(stub_media_key(167, 0)))  # kept, seeded by the key
+    assert again.shape == (167, 5120) and np.array_equal(
+        again, media_format.embeddings(reader.fetch(stub_media_key(167, 0)))
+    )
+    reader.close()
+
+
+def test_format_errors_hold_no_view(expect_error):
+    """A reader may close its shared memory while it still holds the error: no error may keep an export of the buffer."""
+    stored = bytearray(media_format.stored_nbytes(1, 64) - 2)  # not whole rows
+    stored[0] = len(media_format.KINDS)  # and an unknown kind
+    padded = bytearray(media_format.stored_nbytes(1, 64))
+    padded[3] = 1  # nonzero padding
+    short = bytearray(8)
+    views = [memoryview(buf) for buf in (stored, padded, short)]
+    raised = []
+    for view in views:
+        with expect_error(ValueError, "") as error:
+            media_format.Header.read(view)
+        raised.append(error)
+    with expect_error(ValueError, "unknown media kind") as error:
+        media_format.embeddings(views[0], 64)
+    raised.append(error)
+    stored[0] = 0
+    with expect_error(ValueError, "whole bf16 rows") as error:
+        media_format.embeddings(views[0], 64)
+    raised.append(error)
+    with expect_error(ValueError, "is not a header and whole bf16 rows|shorter than") as error:
+        media_format.embeddings(views[2], 64)
+    raised.append(error)
+    mismatched = bytearray(media_format.stored_nbytes(9, 64))
+    media_format.Header("image", (2, 3)).write(mismatched)  # a grid of 10 rows over 9
+    mismatched_view = memoryview(mismatched)
+    with expect_error(ValueError, "folds to 10 tokens") as error:
+        media_format.embeddings(mismatched_view, 64)
+    raised.append(error)
+    for view in (*views, mismatched_view):
+        view.release()  # as SharedMemory.close does
+    for buf in (stored, padded, short, mismatched):
+        buf.append(0)  # a bytearray cannot grow while any view of it is alive, such as one an error's frames hold
+    assert all(error.value.__traceback__ for error in raised)  # the errors were held until here
+
+
+def test_a_view_that_is_not_c_contiguous_is_a_value_error(expect_error):
+    strided = memoryview(bytearray(2 * (HEADER + 5120 * 2)))[::2]
+    assert not strided.c_contiguous
+    with expect_error(ValueError, "C-contiguous"):
+        media_format.Header.read(strided)
+    with expect_error(ValueError, "C-contiguous"):
+        media_format.embeddings(strided)
+    two_d = memoryview(np.zeros((4, 16), np.uint8)[:, :8])
+    with expect_error(ValueError, "C-contiguous"):
+        media_format.Header.read(two_d)
 
 
 @pytest.mark.parametrize("nbytes", [0, 1, 15])
