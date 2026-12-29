@@ -39,9 +39,7 @@ Under a **causal mask**, only the lower triangle of `(row i, col j)` block pairs
 3. **1-hop neighbor packet sharing:** query row packets `R_i = (Q_i, dO_i, L_i, D_i, dQ_i)` pass directly from one core to a **physical neighbor** over the NoC from timestep `t` to `t + 1`, keeping row data on chip instead of bouncing through DRAM.
 4. **Stationary K/V columns in L1:** each core holds its K/V column in local L1 and swaps it with DRAM as rarely as possible.
 
-The parity-snake schedule satisfies all four at once over `T = 2C` sequence blocks and `T + 1` timesteps:
-
-![Causal Relay SDPA Backward — Parity-Snake Schedule](images/relay_sdpa_bw_snake.gif)
+The parity-snake schedule satisfies all four at once over `T = 2C` sequence blocks and `T + 1` timesteps.
 
 For the closed-form schedule equations and formal proofs of balance, 1-hop locality, link collision freedom, and the `≤ 2` DRAM loads/step bound, see *"FlashAttention Backward Pass on a NoC-Connected Core Grid"* (B. Klockiewicz, 2026).
 
@@ -154,7 +152,7 @@ Within each KV head's inner loop `gi ∈ [0, group_size)`, writer and compute de
    - On `gi == 0` (`!seeded`): the first visit to `j0` and `j1` overwrites its FP32 partial directly (so the partial buffers do **not** require zero-initialization); the revisit to `j0` reloads its earlier partial.
    - On `gi > 0` (`seeded`): every swap issues a deferred read of the running FP32 `dK, dV` partial into `cb_grad_{key,value}_seed` (after `K, V` and the first row's statistics, so it overlaps compute). When compute finishes the column run, `handover_column_gradients` adds the new L1 accumulator onto the seed buffer via `pack_reconfig_l1_acc(1)` before writer flushes it back to DRAM.
 3. **One BF16 write per output tile:** Partial `dQ, dK, dV` round-trip through internal FP32 buffers, never through the outputs. A column's last run of the last query head (`leaves_column_for_good`) and a row's final visit repack the finished FP32 sum as BF16 in place, into the front half of each FP32 tile (`narrow_column_in_place`, `transpose_packet_in_place`), and the writer or reader stores those tiles to the BF16 outputs. Each gradient is rounded to BF16 once, as in `sdpa_bw`.
-4. **Deferred `dV` scaling stays exact:** Because compute accumulates unscaled `P'^T · dO = (1 / √d) · P^T · dO` and only multiplies by `√d` (`inv_scaler_bits`) inside `handover_column_gradients`, carrying `cb_grad_value_accum` across query heads adds unscaled contributions cleanly and rescales once at handover.
+4. **Final scaling:** All partials stay unscaled across query heads and column swaps. After the last merge, `dK` is multiplied by `1 / √d` before the BF16 pack. `dV` needs no scaling.
 
 ---
 
@@ -182,8 +180,8 @@ Each core runs three concurrent kernels with statically separated NoCs to preven
          │  • Transpose K → K^T on col load │◀──│  • Load K (TRID 1), V (TRID2)│
          │  • S^T = K Q^T, dP^T = V dO^T    │   │  • Gather & expand L, D stats│
          │  • Pack-thread SFPU exp & mul    │   │  • Deferred dK/dV seed loads │
-         │  • dQ^T += K^T dS'^T (in-place)  │   │  • Flush dK, dV on col swap  │
-         │  • dV += P'^T dO, dK += dS'^T Q  │──▶│  • Multicast E1/E2 (C1/C2)   │
+         │  • dQ^T += K^T dS^T (in-place)   │   │  • Flush dK, dV on col swap  │
+         │  • dV += P^T dO, dK += dS^T Q    │──▶│  • Multicast E1/E2 (C1/C2)   │
          └──────────────────────────────────┘   └──────────────┬───────────────┘
                                                                │ NOC_0
                                                                ▼
@@ -211,7 +209,7 @@ Key overlap techniques inside the step loop:
 - **Split-TRID K/V loads:** Writer issues `K` on `TRID 1` and `V` on `TRID 2`, pushing `K` as soon as `TRID 1` finishes so compute transposes `K → K^T` while `V` is still streaming from DRAM.
 - **Early immutable forwarding:** As soon as step `s`'s packet arrives and the neighbor's credit is available, reader immediately forwards the immutable fields `(Q, dO, stat_block)` over `NOC_1` **while compute is still running**; once `cb_grad_query_out` is pushed, only `dQ` and the `Ready` inline write remain on the critical path.
 - **Next-step DRAM prefetch:** Right after receiving step `s`'s packet, if step `s + 1` starts a DRAM streak on this core, reader prefetches step `s + 1`'s immutable fields into the alternate ping-pong slot while step `s` computes.
-- **Pack-thread SFPU overlap:** On Blackhole, `compute_scores` runs the `exp` and `P' * (dP - D)` SFPU operations directly on `TRISC_PACK` (`pack_sfpu::softmax_grad`) so `TRISC_MATH` can immediately start the next score group's matmuls on the other half of DST.
+- **Pack-thread SFPU overlap:** On Blackhole, `compute_scores` runs the `exp` and `P * (dP - D)` SFPU operations directly on `TRISC_PACK` (`pack_sfpu::softmax_grad`) so `TRISC_MATH` can immediately start the next score group's matmuls on the other half of DST.
 
 ### 5.3 Circular Buffers and L1 Footprint
 
@@ -221,15 +219,15 @@ Every core allocates 23 circular buffers (with 3 aliased seed/output pairs so co
 |---|---|---|---:|
 | Row packet (2-slot ping-pong) | `Q` (`c_0`), `dO` (`c_3`), `dQ` seed/out aliased (`c_15`/`c_17`), packed stats (`c_4`), DRAM stats staging (`c_5`), expanded BF16 stat parts (`c_9, c_13, c_14, c_24, c_29`) | BF16 / FP32 | 402.5 KiB |
 | Resident column (single-column) | `K` (`c_1`), `V` (`c_2`), `K^T` (`c_16`), `dK` seed/out aliased (`c_18`/`c_20`), `dK` accum (`c_19`), `dV` seed/out aliased (`c_21`/`c_23`), `dV` accum (`c_22`) | BF16 / FP32 | 352 KiB |
-| Score scratch | `P'^T` (`c_10`), `dS'^T` (`c_12`) | FP32 | 128 KiB |
+| Score scratch | `P^T` (`c_10`), `dS^T` (`c_12`) | FP32 | 128 KiB |
 | Control & constants | Causal mask (`c_6`), fence/zero (`c_8`), `slot_release` (`c_7`), `stats_ready` (`c_31`) | BF16 / token | 4.25 KiB |
 | **Total** | **23 CBs** | | **886.75 KiB** |
 
 ### 5.4 Transposed Execution and Precision
 
 - **Transposed score layout:** Compute forms `S^T = K · Q^T` and `dP^T = V · dO^T` directly so key/query matmul operands require no extra transpose, and propagates `dQ^T` **tile-transposed** across the entire relay (including inter-streak FP32 DRAM spills). Only a row's final active visit transposes `dQ` back in-place and packs it as BF16 (`transpose_packet_in_place`) before the final DRAM write.
-- **Folded attention scale (`score_seed`):** Host precomputes `D = rowsum(dO ⊙ O)` in FP32 and `score_seed = -(L + 0.5 · ln(d)) · √d` (`relay_sdpa_bw.cpp`). Feeding `score_seed` into `S^T` and folding `a = 1 / √d` into the SFPU `exp` constant produces `P'^T = a · P^T` and `dS'^T = a · dS^T` directly — avoiding extra scaling passes on `dQ` and `dK`, and rescaling `dV` by `√d` once at column handover.
-- **Split BF16 statistics:** Each row's FP32 `score_seed` is split into three BF16 parts with `hi + mid + lo` equal to the FP32 value, so the `0.5 · ln(d)` correction survives the cancellation against `S^T` even for large `|L|`. `-D` is split into `hi + lo` (16 significant bits). All parts (320 B per tile row in `c_4`) stay in BF16 (matching `K, V, Q, dO`) and accumulate into FP32 DST via B2D ROW broadcasts without any `FP32 ↔ BF16` SrcB format reconfiguration inside `compute_scores`.
+- **Score normalization:** The wrapper computes `D = rowsum(dO ⊙ O)` and `score_seed = -L · √d` in FP32. The kernel computes `P^T = exp((K · Q^T + score_seed) / √d)`. Keeping the gradient scale out of the seed avoids losing a small logarithmic correction when `|L|` is large. Only the final `dQ` and `dK` tiles are multiplied by `1 / √d`, just before packing to BF16.
+- **Split BF16 statistics:** Each row's FP32 `score_seed` is split into three BF16 parts (`hi + mid + lo`) to preserve its precision before cancellation against the dot product. `-D` is split into two parts (16 significant bits). All parts (320 B per tile row in `c_4`) stay in BF16 (matching `K, V, Q, dO`) and accumulate into FP32 DST via B2D ROW broadcasts without any `FP32 ↔ BF16` SrcB format reconfiguration inside `compute_scores`.
 - **FP32 gradient accumulators:** Running `dQ, dK, dV` accumulators (`c_15`, `c_19`, `c_22`) stay in FP32 with `fp32_dest_acc_en = true` and `UnpackToDestFp32`, so they pass between L1 and `DEST` at full 32-bit precision without ever going through the 19-bit `Src` register files.
 
 ---

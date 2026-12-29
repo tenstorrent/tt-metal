@@ -20,10 +20,11 @@
 #include "autograd/auto_context.hpp"
 #include "core/tt_tensor_utils.hpp"
 #include "metal/common/const_utils.hpp"
-#include "metal/operations.hpp"
 #include "metal/ops/relay_sdpa_bw/device/relay_layout.hpp"
 #include "metal/ops/relay_sdpa_bw/device/relay_sdpa_bw_device_operation.hpp"
 #include "metal/ops/relay_sdpa_bw/relay_sdpa_bw.hpp"
+#include "metal/ops/sdpa_bw/sdpa_bw.hpp"
+#include "metal/ops/sdpa_fw/sdpa_fw.hpp"
 #include "test_utils/program_cache.hpp"
 #include "test_utils/random_data.hpp"
 #include "ttnn/operations/eltwise/binary/binary.hpp"
@@ -142,7 +143,7 @@ std::pair<ttnn::Tensor, ttnn::Tensor> relay_make_prim_stats(const RelayProblem& 
     const auto row_scalar = ttml::ttnn_fixed::sum_ttnn(
         ttnn::multiply(p.dout, p.out, ttnn::DataType::FLOAT32), /*dim=*/3, /*keep_dim=*/true);
     const auto head_dim = static_cast<float>(d);
-    const auto score_seed = ttnn::multiply(ttnn::add(p.interm, 0.5F * std::log(head_dim)), -std::sqrt(head_dim));
+    const auto score_seed = ttnn::multiply(p.interm, -std::sqrt(head_dim));
     return {score_seed, row_scalar};
 }
 
@@ -271,8 +272,8 @@ std::array<RelayError, 3> relay_expect_close(
 }
 
 void relay_expect_no_worse_than_sdpa_bw(
-    const std::array<RelayError, 3>& ours, const RelayProblem& problem, const std::array<std::vector<double>, 3>& ref) {
-    const auto base = relay_errors(relay_read(sdpa_bw_run(problem)), ref, "sdpa_bw");
+    const std::array<RelayError, 3>& ours, const HostGrads& legacy, const std::array<std::vector<double>, 3>& ref) {
+    const auto base = relay_errors(legacy, ref, "sdpa_bw");
     for (std::size_t g = 0; g < 3; ++g) {
         ASSERT_TRUE(std::isfinite(base[g].rel_l2) && std::isfinite(base[g].max_rel)) << kGradNames[g];
         EXPECT_LE(ours[g].rel_l2, kVsSdpaBw * base[g].rel_l2 + 1e-4) << kGradNames[g];
@@ -317,11 +318,15 @@ void relay_check_output_contract(const Grads& grads, const RelayProblem& problem
     }
 }
 
+HostGrads checked_read(const Grads& grads, const RelayProblem& problem) {
+    relay_check_output_contract(grads, problem);
+    return relay_read(grads);
+}
+
 void relay_check_against_fp64(const RelayShape& s, RelayBar bar = RelayBar::Fp64) {
     const auto problem = relay_problem(s, kSeed);
     const auto grads = relay_run(problem, s.block_tiles);
-    const auto got = relay_read(grads);
-    relay_check_output_contract(grads, problem);
+    const auto got = checked_read(grads, problem);
     const auto ref = relay_reference_fp64(problem);
     const auto ours = relay_expect_close(got, ref);
     for (std::size_t g = 0; g < 3; ++g) {
@@ -330,7 +335,9 @@ void relay_check_against_fp64(const RelayShape& s, RelayBar bar = RelayBar::Fp64
     if (bar == RelayBar::Fp64) {
         return;
     }
-    relay_expect_no_worse_than_sdpa_bw(ours, problem, ref);
+    const auto legacy = checked_read(sdpa_bw_run(problem), problem);
+    relay_expect_matches_sdpa_bw(got, legacy);
+    relay_expect_no_worse_than_sdpa_bw(ours, legacy, ref);
 }
 
 void relay_expect_bitwise(const HostGrads& expected, const HostGrads& actual, const std::string& label) {
@@ -428,10 +435,11 @@ TEST_F(RelaySdpaBwTest, DefaultBlockTilesPicksLargestFitting) {
 TEST_F(RelaySdpaBwTest, GqaLongSequenceMatchesSdpaBw) {
     const RelayShape s{.B = 1, .H = 8, .S = 8192, .d = 128, .block_tiles = 2, .Hk = 2};
     const auto problem = relay_problem(s, kSeed);
-    relay_expect_matches_sdpa_bw(relay_read(relay_run(problem, s.block_tiles)), relay_read(sdpa_bw_run(problem)));
+    const auto relay = checked_read(relay_run(problem, s.block_tiles), problem);
+    relay_expect_matches_sdpa_bw(relay, checked_read(sdpa_bw_run(problem), problem));
 }
 
-// L * sqrt(d) = 128^2 * d dwarfs the 0.5 * ln(d) * sqrt(d) correction in score_seed; query 0 attends only to key 0,
+// L * sqrt(d) = 128^2 * d would dwarf a log-scale correction folded into the seed. Query 0 attends only to key 0,
 // so every channel of dV[0] is 1. At d = 64, L = 2^17 is exact; at d = 128, L ~ 1.85e5 has fp32 spacing 1.6e-2, which
 // bounds P to a few percent, and sdpa_bw returns |dV| ~ 4e8.
 static void relay_check_large_log_sum_exp(uint32_t d, float dv_tol, bool compare_sdpa_bw) {
@@ -457,16 +465,16 @@ static void relay_check_large_log_sum_exp(uint32_t d, float dv_tol, bool compare
         .dout = ttml::core::from_xtensor(dout, device),
         .out = fw[0].value(),
         .interm = fw[1].value()};
-    const auto relay = relay_read(relay_run(p, 1U));
+    const auto relay = checked_read(relay_run(p, 1U), p);
     for (uint32_t e = 0; e < d; ++e) {
         EXPECT_NEAR(relay[2].flat(e), 1.0F, dv_tol) << "d=" << d << " dV[0][" << e << "]";
     }
     if (compare_sdpa_bw) {
-        relay_expect_matches_sdpa_bw(relay, relay_read(sdpa_bw_run(p)));
+        relay_expect_matches_sdpa_bw(relay, checked_read(sdpa_bw_run(p), p));
     }
 }
 
-TEST_F(RelaySdpaBwTest, LargeLogSumExpKeepsScoreSeedCorrection) {
+TEST_F(RelaySdpaBwTest, LargeLogSumExpPreservesUnitProbability) {
     relay_check_large_log_sum_exp(64U, 1e-2F, /*compare_sdpa_bw=*/true);
     relay_check_large_log_sum_exp(128U, 4e-2F, /*compare_sdpa_bw=*/false);
 }
@@ -490,11 +498,12 @@ TEST_F(RelaySdpaBwTest, ZeroGradOutputAndPeakedScoresMatchFp64) {
     // floor on peaked rows, so check both an absolute ceiling and parity against sdpa_bw.
     const auto peaked_p = relay_problem(s, kSeed + 7U, /*qk_bound=*/3.0F);
     const auto peaked_grads = relay_run(peaked_p, s.block_tiles);
-    const auto peaked_host = relay_read(peaked_grads);
-    relay_check_output_contract(peaked_grads, peaked_p);
+    const auto peaked_host = checked_read(peaked_grads, peaked_p);
     const auto peaked_ref = relay_reference_fp64(peaked_p);
     const auto peaked_ours = relay_expect_close(peaked_host, peaked_ref, /*max_rel_bar=*/1e-2, /*rel_l2_bar=*/kRelL2);
-    relay_expect_no_worse_than_sdpa_bw(peaked_ours, peaked_p, peaked_ref);
+    const auto legacy = checked_read(sdpa_bw_run(peaked_p), peaked_p);
+    relay_expect_matches_sdpa_bw(peaked_host, legacy);
+    relay_expect_no_worse_than_sdpa_bw(peaked_ours, legacy, peaked_ref);
 }
 
 TEST_F(RelaySdpaBwTest, BackToBackLaunchesAreBitwiseIdentical) {
@@ -797,10 +806,11 @@ TEST_F(RelaySdpaBwTest, RejectsInvalidDtypesStatsAndPreallocated) {
     expect_throw([&] { (void)ttml::metal::relay_sdpa_bw(fp32_q, fp32_q, fp32_q, q, q, stat, 1U); }, "dtype");
     expect_throw([&] { (void)ttml::metal::relay_sdpa_bw(rm_q, rm_q, rm_q, q, q, stat, 1U); }, "TILE");
     expect_throw([&] { (void)ttml::metal::relay_sdpa_bw(q, q, sharded_q, q, q, stat, 1U); }, "INTERLEAVED");
-    expect_throw([&] { (void)ttml::metal::relay_sdpa_bw(q, q, tiny_q, q, q, stat, 1U); }, "32x32 tiles");
-    expect_throw([&] { (void)ttml::metal::relay_sdpa_bw(q, tiny_q, q, q, q, stat, 1U); }, "32x32 tiles");
-    expect_throw([&] { (void)ttnn::prim::ttml_relay_sdpa_bw(q, q, q, q, stat, tiny_stat, 1U); }, "32x32 tiles");
-    expect_throw([&] { (void)ttnn::prim::ttml_relay_sdpa_bw(q, q, q, q, stat, stat, 1U, tiny_q); }, "32x32 tiles");
+    expect_throw([&] { (void)ttml::metal::relay_sdpa_bw(q, q, tiny_q, q, q, stat, 1U); }, "tiles must be 32x32");
+    expect_throw([&] { (void)ttml::metal::relay_sdpa_bw(q, tiny_q, q, q, q, stat, 1U); }, "tiles must be 32x32");
+    expect_throw([&] { (void)ttnn::prim::ttml_relay_sdpa_bw(q, q, q, q, stat, tiny_stat, 1U); }, "tiles must be 32x32");
+    expect_throw(
+        [&] { (void)ttnn::prim::ttml_relay_sdpa_bw(q, q, q, q, stat, stat, 1U, tiny_q); }, "tiles must be 32x32");
 
     const auto bad_dout = relay_empty(ttnn::Shape({1U, 2U, 256U, 64U}));
     const auto bad_row = relay_empty(ttnn::Shape({1U, 1U, 240U, 1U}), tt::tt_metal::DataType::FLOAT32);

@@ -31,16 +31,7 @@ std::array<ttnn::Tensor, 3> relay_sdpa_bw(
                                    const DeviceTensorRequirements& req = {}) {
         check_device_tensor(tensor, kOp, name, req);
         check_same_device(tensor, query, kOp, name, "query");
-        const auto& tile = tensor.tensor_spec().tile();
-        TT_FATAL(
-            tile.get_height() == tt::constants::TILE_HEIGHT && tile.get_width() == tt::constants::TILE_WIDTH,
-            "{}: {} requires {}x{} tiles, got {}x{}",
-            kOp,
-            name,
-            tt::constants::TILE_HEIGHT,
-            tt::constants::TILE_WIDTH,
-            tile.get_height(),
-            tile.get_width());
+        check_default_tile(tensor, kOp, name);
         check_shape(tensor, kOp, name, expected);
     };
     const auto [B, H, S, d] = shape.to_array_4D();
@@ -51,11 +42,11 @@ std::array<ttnn::Tensor, 3> relay_sdpa_bw(
         intermediates, "intermediates", ttnn::Shape({B, H, S, tt::constants::TILE_WIDTH}),
         {.dtypes = {tt::tt_metal::DataType::FLOAT32}});
 
-    // D = rowsum(dO * O) in FP32 (value in col 0); score_seed = -(L + 0.5*ln(d)) * sqrt(d).
+    // Keep the gradient scale out of the seed: adding log(sqrt(d)) to a large L can lose the correction.
     const auto row_scalar = ttml::ttnn_fixed::sum_ttnn(
         ttnn::multiply(grad_output, attn_output, ttnn::DataType::FLOAT32), /*dim=*/3, /*keep_dim=*/true);
     const auto head_dim = static_cast<float>(d);
-    const auto score_seed = ttnn::multiply(ttnn::add(intermediates, 0.5F * std::log(head_dim)), -std::sqrt(head_dim));
+    const auto score_seed = ttnn::multiply(intermediates, -std::sqrt(head_dim));
 
     auto [dq, dk, dv] =
         ttnn::prim::ttml_relay_sdpa_bw(query, key, value, grad_output, score_seed, row_scalar, block_tiles);

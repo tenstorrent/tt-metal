@@ -129,9 +129,8 @@ tt::tt_metal::KernelDescriptor compute_kernel(
         plan.head_dim_tiles,
         plan.block_tiles,
         get_block_size(plan.head_dim_tiles, kFp32DstHalfSyncTiles),
-        std::bit_cast<uint32_t>(1.0F / std::sqrt(head_dim)),
-        std::bit_cast<uint32_t>(std::sqrt(head_dim))};
-    // The running dQ, dK and dV sums are only copied through DST, so they keep all 32 bits.
+        std::bit_cast<uint32_t>(1.0F / std::sqrt(head_dim))};
+    // Preserve FP32 partial sums until the final scale and BF16 pack.
     std::vector<tt::tt_metal::UnpackToDestMode> unpack_modes(
         NUM_CIRCULAR_BUFFERS, tt::tt_metal::UnpackToDestMode::Default);
     unpack_modes[cb::kGradQuerySeed] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
