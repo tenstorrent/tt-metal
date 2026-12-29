@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <iterator>
 #include <map>
@@ -63,6 +64,9 @@ public:
         tt_fabric::FabricRouterConfig router_config;
         if constexpr (PACKET_BYTES != 0) {
             router_config.max_packet_payload_size_bytes = PACKET_BYTES;
+        } else if (const char* payload = std::getenv("HOST_RDMA_PACKET_PAYLOAD")) {
+            // Bandwidth runs choose the fabric's packet size, as the host RDMA benchmark does.
+            router_config.max_packet_payload_size_bytes = std::stoul(payload);
         }
         BaseFabricFixture::DoSetUpTestSuite(
             CONFIG,
@@ -1948,6 +1952,185 @@ TEST_F(HostRdmaFabric2DFixture, DISABLED_Bandwidth) {
                     total_bytes / secs / 1e9,
                     num_requests / secs / 1e3,
                     std::chrono::duration<double, std::micro>(t_issued - t0).count() / num_requests);
+            }
+        }
+    }
+}
+
+// A benchmark: one transfer to a neighbour over one link against two (or as many as reach it), through real routers.
+// "two" and "mixed" pick the link by flow, for each batch and for each request; "transfer" and "try" leave it to the
+// client.
+// --gtest_also_run_disabled_tests --gtest_filter=*HostRdma*LinkBandwidth*, packet size from HOST_RDMA_PACKET_PAYLOAD.
+TEST_F(HostRdmaFabric2DFixture, DISABLED_LinkBandwidth) {
+    constexpr uint32_t batch_size = 32;
+    constexpr uint32_t window_bytes = 360 * 1024;
+    constexpr uint64_t sample_bytes = 512ull * 1024 * 1024;
+    constexpr int samples_per_arm = 6;
+    enum class Arm { OneLink, EachBatchOnOneLink, EachRequestOnNextLink, Transfer, TryTransfer };
+    enum class Path { L1ToL1, DramToL1, DramToDram };
+    constexpr std::array arm_names{"one", "two", "mixed", "transfer", "try"};
+    constexpr std::array path_names{"l1-l1", "dram-l1", "dram-dram"};
+
+    auto& src = chips_[0];
+    const auto dst = std::find_if(
+        chips_.begin(), chips_.end(), [&](const Chip& c) { return c.chip != src.chip && neighbours(src, c); });
+    ASSERT_NE(dst, chips_.end());
+    auto& context = tt::tt_metal::MetalContext::instance();
+    auto& cluster = context.get_cluster();
+    auto& svc = service(src);
+    svc.open_channels_toward(std::span<const FabricNodeId>(&dst->node, 1));
+    if (std::getenv("HOST_RDMA_OPEN_ALL_CHANNELS")) {
+        // As on a chip that sends to every other one: idle channels can cost the service time.
+        std::vector<FabricNodeId> others;
+        for (const Chip& c : chips_) {
+            if (c.chip != src.chip && c.chip != dst->chip) {
+                others.push_back(c.node);
+            }
+        }
+        svc.open_channels_toward(others);
+    }
+    std::set<uint32_t> open;
+    for (const auto& [_, entries] : svc.info().channels_toward) {
+        open.insert(entries.begin(), entries.end());
+    }
+    log_info(tt::LogTest, "host_rdma links: {} channels open", open.size());
+    const auto links = static_cast<uint32_t>(svc.info().channels_toward.at(dst->node).size());
+    ASSERT_GE(links, 2u) << "one link toward the neighbour: nothing to compare";
+    const auto& control_plane = context.get_control_plane();
+    log_info(
+        tt::LogTest,
+        "host_rdma links: chip {} -> {}, {} links, {} B packets, {} router slots",
+        src.chip,
+        dst->chip,
+        links,
+        control_plane.get_fabric_context().get_fabric_max_payload_size_bytes(),
+        control_plane
+            .get_host_rdma_connection_info(
+                src.node, control_plane.get_forwarding_eth_chans_to_chip(src.node, dst->node).front())
+            .num_buffers_per_channel);
+
+    const auto data = pattern(window_bytes / sizeof(uint32_t), 12);
+    const DeviceSource src_dram = dram_source(src);
+    const DeviceSource dst_dram = dram_source(*dst);
+    write_l1(src, l1_base_ + kSrcOffset, data);
+    cluster.write_dram_vec(data.data(), window_bytes, src.chip, 0, src_dram.view_addr);
+    cluster.dram_barrier(src.chip);
+
+    std::vector<uint32_t> landed(links);
+    for (uint32_t flow = 0; flow < links; ++flow) {
+        landed[flow] = counter(*dst, flow);
+    }
+    // Posts one sample and returns its rate in GB/s, or 0 after a failure.
+    const auto sample = [&](Path path, uint32_t request_bytes, Arm arm) -> double {
+        const uint32_t regions = window_bytes / request_bytes;
+        const auto batches = static_cast<uint32_t>(sample_bytes / request_bytes / batch_size);
+        std::vector<WriteRequest> batch(batch_size);
+        std::vector<LinkFence> fences;
+        const auto start = std::chrono::steady_clock::now();
+        for (uint32_t b = 0, i = 0; b < batches; ++b) {
+            for (auto& request : batch) {
+                const uint32_t offset = (i % regions) * request_bytes;
+                uint32_t flow = 0;
+                if (arm == Arm::EachBatchOnOneLink) {
+                    flow = b % links;
+                } else if (arm == Arm::EachRequestOnNextLink) {
+                    flow = i % links;
+                }
+                request = WriteRequest{
+                    .src = {src.core, l1_base_ + kSrcOffset + offset},
+                    .dst = dst->node,
+                    .dst_at = {dst->core, l1_base_ + kDataOffset + offset},
+                    .size = request_bytes,
+                    .flow = flow};
+                if (path != Path::L1ToL1) {
+                    request.src = {src_dram.core, src_dram.noc_addr + offset};
+                }
+                if (path == Path::DramToDram) {
+                    request.dst_at = {dst_dram.core, dst_dram.noc_addr + offset};
+                }
+                landed[flow] += arm == Arm::Transfer || arm == Arm::TryTransfer ? 0 : 1;
+                ++i;
+            }
+            if (arm == Arm::Transfer) {
+                // Targets only grow, so each link's last fence covers the earlier ones.
+                for (const auto& fence : svc.write_transfer(batch)) {
+                    const auto same = std::find_if(
+                        fences.begin(), fences.end(), [&](const auto& f) { return f.counter == fence.counter; });
+                    (same != fences.end() ? *same : fences.emplace_back()) = fence;
+                }
+            } else if (arm == Arm::TryTransfer) {
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+                for (size_t posted = 0; posted < batch.size();) {
+                    posted += svc.try_write_transfer(std::span<const WriteRequest>(batch).subspan(posted), fences);
+                    if (std::chrono::steady_clock::now() > deadline) {
+                        ADD_FAILURE() << "the service took no requests\n" << svc.describe();
+                        return 0;
+                    }
+                }
+            } else {
+                svc.write_batch(batch);
+            }
+        }
+        wait_for_fences(fences);
+        if (HasFatalFailure()) {
+            return 0;
+        }
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        for (uint32_t flow = 0; flow < links; ++flow) {
+            while (counter(*dst, flow) != landed[flow]) {
+                if (std::chrono::steady_clock::now() > deadline) {
+                    ADD_FAILURE() << "flow " << flow << " counted " << counter(*dst, flow) << " of " << landed[flow]
+                                  << "\n"
+                                  << svc.describe();
+                    return 0;
+                }
+            }
+        }
+        const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
+        return static_cast<double>(uint64_t{batches} * batch_size * request_bytes) / elapsed.count() / 1e9;
+    };
+
+    for (const Path path : {Path::L1ToL1, Path::DramToL1, Path::DramToDram}) {
+        for (const uint32_t request_bytes : {4352u, 20u * 1024, 36u * 1024}) {
+            const uint32_t covered_words = window_bytes / request_bytes * request_bytes / sizeof(uint32_t);
+            const std::vector<uint32_t> stale(covered_words, 0xDEADBEEF);
+            write_l1(*dst, l1_base_ + kDataOffset, stale);
+            cluster.write_dram_vec(stale.data(), covered_words * sizeof(uint32_t), dst->chip, 0, dst_dram.view_addr);
+            cluster.dram_barrier(dst->chip);
+            sample(path, request_bytes, Arm::EachBatchOnOneLink);  // warm-up
+            std::array<std::vector<double>, arm_names.size()> rates;
+            for (int round = 0; round < samples_per_arm; ++round) {
+                for (size_t k = 0; k < rates.size(); ++k) {
+                    // Every other round runs the arms backwards, so a drift does not favour one.
+                    const size_t arm = round % 2 == 0 ? k : rates.size() - 1 - k;
+                    rates[arm].push_back(sample(path, request_bytes, static_cast<Arm>(arm)));
+                    ASSERT_FALSE(HasFailure());
+                }
+            }
+            std::vector<uint32_t> arrived(covered_words);
+            if (path == Path::DramToDram) {
+                cluster.read_dram_vec(
+                    arrived.data(), covered_words * sizeof(uint32_t), dst->chip, 0, dst_dram.view_addr);
+            } else {
+                arrived = read_l1(*dst, l1_base_ + kDataOffset, covered_words);
+            }
+            ASSERT_TRUE(std::equal(arrived.begin(), arrived.end(), data.begin())) << "wrong bytes at the destination";
+            double one_link = 0;
+            for (size_t arm = 0; arm < rates.size(); ++arm) {
+                auto& r = rates[arm];
+                std::sort(r.begin(), r.end());
+                const double median = (r[r.size() / 2 - 1] + r[r.size() / 2]) / 2;
+                one_link = arm == 0 ? median : one_link;
+                log_info(
+                    tt::LogTest,
+                    "host_rdma links: {:9} request {:6} B {:8}: {:6.2f} GB/s [{:6.2f}, {:6.2f}] {:5.2f}x",
+                    path_names[static_cast<size_t>(path)],
+                    request_bytes,
+                    arm_names[arm],
+                    median,
+                    r.front(),
+                    r.back(),
+                    median / one_link);
             }
         }
     }
