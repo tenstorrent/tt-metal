@@ -35,15 +35,30 @@ static_assert(
     PACK_UNTILIZE_MAX_CH1_YSTRIDE_CT_DIM * 31 * TILE_C_DIM * 4 / 16 < PACKER_CARRIED_OUTPUT_Y_OFFSET_WINDOW_16B,
     "the widest row the channel-1 Y stride carries must stay inside the packer's carried-offset window");
 
+namespace llk_pack_untilize_internal
+{
+// L1 path of the Z-step untilize, chosen at compile time from the block shape.
+template <std::uint32_t block_ct_dim, std::uint32_t full_ct_dim, bool narrow_row, bool dense>
+struct Plan
+{
+    static constexpr std::uint32_t mop_inner_loop = dense ? block_ct_dim / 2 : block_ct_dim;
+    static constexpr bool is_contiguous_block     = (block_ct_dim == full_ct_dim) && !narrow_row;
+    static constexpr bool use_ch1_ydst_strided    = !is_contiguous_block && !narrow_row && (full_ct_dim <= PACK_UNTILIZE_MAX_CH1_YSTRIDE_CT_DIM);
+    // A contiguous block runs one MOP over both face pairs, in one 32-row L1 stream. A strided block keeps one
+    // MOP run per face pair: one run for the whole block measured no faster there, and its replayed seam cost init.
+    static constexpr bool use_single_mop = is_contiguous_block;
+};
+} // namespace llk_pack_untilize_internal
+
 /**
  * @brief Configure the ADDR_MOD slots used by the untilize pack MOP.
  *
  * AddrMod0 advances z_src to step tiles in Dest during the inner loop (or holds y_src when unpack_to_dest).
  * AddrMod1 advances y_src to the next face-row and clears z_src (and increments y_dst for strided rows).
- * AddrMod2 (for contiguous blocks) closes the face-pair stream and advances y_dst to the second face pair.
+ * AddrMod2 (single-MOP blocks) closes the L1 stream and clears y_src, y_dst and z_src.
  */
-template <bool is_contiguous_block = true, bool use_ch1_ydst_strided = false, bool unpack_to_dest = false>
-inline void _llk_pack_untilize_configure_addrmod_(const std::uint32_t num_faces = 4)
+template <bool use_single_mop = true, bool use_ch1_ydst_strided = false, bool unpack_to_dest = false>
+inline void _llk_pack_untilize_configure_addrmod_()
 {
     if constexpr (unpack_to_dest)
     {
@@ -77,20 +92,12 @@ inline void _llk_pack_untilize_configure_addrmod_(const std::uint32_t num_faces 
             hal_lib::addr_mod::set<hal::AddressModifier::AddrMod1, next_row>();
         }
 
-        if constexpr (is_contiguous_block)
+        if constexpr (use_single_mop)
         {
-            if (num_faces > 2)
-            {
-                // Last tile of row face_r_dim-1: close face-pair stream, step Ch1.Y to bottom half-block, reset z_src to 0.
-                constexpr hal_lib::addr_mod::Pack next_face_pair {.y_dst = {.incr = 1}, .z_src = {.clr = 1}};
-                hal_lib::addr_mod::set<hal::AddressModifier::AddrMod2, next_face_pair>();
-            }
-            else
-            {
-                // Close single face-group stream: reset z_src to 0, Ch1.Y untouched.
-                constexpr hal_lib::addr_mod::Pack close_stream {.z_src = {.clr = 1}};
-                hal_lib::addr_mod::set<hal::AddressModifier::AddrMod2, close_stream>();
-            }
+            // Last PACR of the block: close the L1 stream and clear y_src, y_dst and z_src, so the block leaves
+            // the Y and Z counters at zero for the packer ops that follow.
+            constexpr hal_lib::addr_mod::Pack close_block {.y_src = {.clr = 1}, .y_dst = {.clr = 1}, .z_src = {.clr = 1}};
+            hal_lib::addr_mod::set<hal::AddressModifier::AddrMod2, close_block>();
         }
     }
 }
@@ -173,8 +180,8 @@ inline void _llk_pack_untilize_mop_config_(const std::uint32_t face_r_dim = FACE
     }
     else
     {
-        constexpr bool is_contiguous_block  = (block_ct_dim == full_ct_dim) && !narrow_row;
-        constexpr bool use_ch1_ydst_strided = !is_contiguous_block && !narrow_row && (full_ct_dim <= PACK_UNTILIZE_MAX_CH1_YSTRIDE_CT_DIM);
+        using Plan                          = llk_pack_untilize_internal::Plan<block_ct_dim, full_ct_dim, narrow_row, dense>;
+        constexpr bool use_ch1_ydst_strided = Plan::use_ch1_ydst_strided;
 
         constexpr auto packer = hal::pack::Packer0.operation();
 
@@ -183,48 +190,128 @@ inline void _llk_pack_untilize_mop_config_(const std::uint32_t face_r_dim = FACE
             .interfaces       = PACK_INTF_SEL,
             .dest_access      = hal::pack::DestAccess::Strided,
         };
-        const std::uint32_t row = packer.transfer(transfer);
 
-        if constexpr (is_contiguous_block)
+        if constexpr (Plan::use_single_mop)
         {
-            transfer.address_modifier         = hal::AddressModifier::AddrMod1;
-            transfer.boundary                 = hal::pack::TileBoundary::NotLast;
-            const std::uint32_t last_inner_op = packer.transfer(transfer);
+            // Outer loop: one pass per face pair. Inner loop: face_r_dim rows, each the block's tiles in a row.
+            // The block keeps one L1 stream open across all its rows (Last only on the final PACR). Between face
+            // pairs the replayed seam ends the row and moves the dest row to the second face pair. The final
+            // PACR (AddrMod2) closes the stream and clears the Y and Z counters.
+            hal::pack::Transfer row_end_transfer = transfer;
+            row_end_transfer.address_modifier    = hal::AddressModifier::AddrMod1;
+            row_end_transfer.boundary            = hal::pack::TileBoundary::NotLast;
+            const hal::Operation row_end_op      = packer.transfer(row_end_transfer);
 
-            transfer.address_modifier         = hal::AddressModifier::AddrMod2;
-            transfer.boundary                 = hal::pack::TileBoundary::Last;
-            const std::uint32_t last_outer_op = packer.transfer(transfer);
+            hal::pack::Transfer close_transfer = transfer;
+            close_transfer.address_modifier    = hal::AddressModifier::AddrMod2;
+            close_transfer.boundary            = hal::pack::TileBoundary::Last;
+            const hal::Operation close_op      = packer.transfer(close_transfer);
 
-            const auto config = hal::mop::loop(MOP_OUTER_LOOP, hal::mop::loop(MOP_INNER_LOOP, row)).patch(hal::mop::last_outer, last_outer_op);
-            hal::mop::program(MOP_OUTER_LOOP > 1 ? config.patch(hal::mop::last_inner, last_inner_op) : config);
-        }
-        else if constexpr (use_ch1_ydst_strided)
-        {
-            transfer.address_modifier       = hal::AddressModifier::AddrMod1;
-            transfer.boundary               = hal::pack::TileBoundary::Last;
-            const std::uint32_t last_row_op = packer.transfer(transfer);
+            const hal::Operation row_op = packer.transfer(transfer);
 
-            const auto config = hal::mop::loop(MOP_OUTER_LOOP, hal::mop::loop(MOP_INNER_LOOP, row)).patch(hal::mop::last_outer, last_row_op);
-            hal::mop::program(MOP_OUTER_LOOP > 1 ? config.patch(hal::mop::last_inner, last_row_op) : config);
+            // The leading tiles of a row (all but the last) run from the replay buffer when there are three or more;
+            // the seam (row end + dest Y step) follows them in the same buffer.
+            constexpr std::uint32_t prefix_slots = (MOP_INNER_LOOP >= 3) ? (MOP_INNER_LOOP - 1) : 0;
+            constexpr hal::replay::BufferRange prefix_range {ckernel::packer::replay_buf_offset, prefix_slots};
+            constexpr hal::replay::BufferRange seam_range {ckernel::packer::replay_buf_offset + prefix_slots, 2};
+            constexpr hal::replay::BufferRange prefix_and_seam_range {ckernel::packer::replay_buf_offset, prefix_slots + 2};
+
+            const auto record_seam = [&]
+            {
+                hal::run(row_end_op);
+                namespace adc = hal::counters::adc;
+                adc::set<adc::AddrCounter {.channel0 = {.y = 2 * FACE_R_DIM}}.for_clients<adc::Client::Packers>()>();
+            };
+
+            // MOP_CFG is programmed before the replay recording, so hal::sync::wait::mop_expander_idle() does not wait
+            // for the recording to drain. With one face pair the outer loop runs once and never reaches last_inner.
+            const std::uint32_t outer = (num_faces > 2) ? 2 : 1;
+            if constexpr (MOP_INNER_LOOP == 1)
+            {
+                hal::mop::program(hal::mop::loop(outer, hal::mop::loop(face_r_dim, row_end_op))
+                                      .patch(hal::mop::last_outer, close_op)
+                                      .patch(hal::mop::last_inner, hal::replay::get_operation<seam_range>()));
+            }
+            else if constexpr (MOP_INNER_LOOP == 2)
+            {
+                hal::mop::program(hal::mop::loop(outer, hal::mop::loop(face_r_dim, row_op, row_end_op))
+                                      .patch(hal::mop::last_outer, close_op)
+                                      .patch(hal::mop::last_inner, hal::replay::get_operation<seam_range>()));
+            }
+            else
+            {
+                hal::mop::program(hal::mop::loop(outer, hal::mop::loop(face_r_dim, hal::replay::get_operation<prefix_range>(), row_end_op))
+                                      .patch(hal::mop::last_outer, close_op)
+                                      .patch(hal::mop::last_inner, hal::replay::get_operation<seam_range>()));
+            }
+
+            if constexpr (prefix_slots > 0)
+            {
+                if (num_faces > 2)
+                {
+                    hal::replay::record<prefix_and_seam_range>(
+                        [&]
+                        {
+#pragma GCC unroll 8
+                            for (std::uint32_t t = 0; t < prefix_slots; ++t)
+                            {
+                                hal::run(row_op);
+                            }
+                            record_seam();
+                        });
+                }
+                else
+                {
+                    hal::replay::record<prefix_range>(
+                        [&]
+                        {
+#pragma GCC unroll 8
+                            for (std::uint32_t t = 0; t < prefix_slots; ++t)
+                            {
+                                hal::run(row_op);
+                            }
+                        });
+                }
+            }
+            else if (num_faces > 2)
+            {
+                hal::replay::record<seam_range>(record_seam);
+            }
         }
         else
         {
-            constexpr hal::replay::BufferRange l1_advance {ckernel::packer::replay_buf_offset, 2};
-            hal::replay::record<l1_advance>(
-                []
-                {
-                    hal::cfg::
-                        add_scratch<hal::cfg::Thcon[hal::cfg::Reg1].L1_Dest_addr, hal::cfg::Sec::S0, hal::cfg::ScratchSec::Thread, hal::cfg::WrcfgCompletion::Wait>();
-                });
+            const std::uint32_t row = packer.transfer(transfer);
 
-            transfer.address_modifier        = hal::AddressModifier::AddrMod1;
-            transfer.boundary                = hal::pack::TileBoundary::Last;
-            const std::uint32_t last_loop_op = packer.transfer(transfer);
+            if constexpr (use_ch1_ydst_strided)
+            {
+                transfer.address_modifier       = hal::AddressModifier::AddrMod1;
+                transfer.boundary               = hal::pack::TileBoundary::Last;
+                const std::uint32_t last_row_op = packer.transfer(transfer);
 
-            const auto config =
-                hal::mop::loop(MOP_OUTER_LOOP, hal::mop::loop(MOP_INNER_LOOP, row), hal::replay::get_operation<l1_advance>())
-                    .patch(hal::mop::last_outer, last_loop_op);
-            hal::mop::program(MOP_OUTER_LOOP > 1 ? config.patch(hal::mop::last_inner, last_loop_op) : config);
+                const auto config = hal::mop::loop(MOP_OUTER_LOOP, hal::mop::loop(MOP_INNER_LOOP, row)).patch(hal::mop::last_outer, last_row_op);
+                hal::mop::program(MOP_OUTER_LOOP > 1 ? config.patch(hal::mop::last_inner, last_row_op) : config);
+            }
+            else
+            {
+                constexpr hal::replay::BufferRange l1_advance {ckernel::packer::replay_buf_offset, 2};
+                hal::replay::record<l1_advance>(
+                    []
+                    {
+                        hal::cfg::add_scratch<
+                            hal::cfg::Thcon[hal::cfg::Reg1].L1_Dest_addr,
+                            hal::cfg::Sec::S0,
+                            hal::cfg::ScratchSec::Thread,
+                            hal::cfg::WrcfgCompletion::Wait>();
+                    });
+
+                transfer.address_modifier        = hal::AddressModifier::AddrMod1;
+                transfer.boundary                = hal::pack::TileBoundary::Last;
+                const std::uint32_t last_loop_op = packer.transfer(transfer);
+
+                const auto config = hal::mop::loop(MOP_OUTER_LOOP, hal::mop::loop(MOP_INNER_LOOP, row), hal::replay::get_operation<l1_advance>())
+                                        .patch(hal::mop::last_outer, last_loop_op);
+                hal::mop::program(MOP_OUTER_LOOP > 1 ? config.patch(hal::mop::last_inner, last_loop_op) : config);
+            }
         }
     }
 }
@@ -274,7 +361,7 @@ inline void _llk_pack_untilize_init_(
 
     if constexpr (unpack_to_dest)
     {
-        _llk_pack_untilize_configure_addrmod_<true, false, true>();
+        _llk_pack_untilize_configure_addrmod_<false, false, true>();
 
         _llk_pack_untilize_mop_config_<block_ct_dim, full_ct_dim, narrow_row, dense, true>(face_r_dim, num_faces);
 
@@ -320,10 +407,11 @@ inline void _llk_pack_untilize_init_(
     {
         LLK_ASSERT(num_faces <= 2 || face_r_dim == FACE_R_DIM, "4-face pack_untilize requires face_r_dim == FACE_R_DIM");
 
-        constexpr bool is_contiguous_block  = (block_ct_dim == full_ct_dim) && !narrow_row;
-        constexpr bool use_ch1_ydst_strided = !is_contiguous_block && !narrow_row && (full_ct_dim <= PACK_UNTILIZE_MAX_CH1_YSTRIDE_CT_DIM);
+        using Plan                          = llk_pack_untilize_internal::Plan<block_ct_dim, full_ct_dim, narrow_row, dense>;
+        constexpr bool is_contiguous_block  = Plan::is_contiguous_block;
+        constexpr bool use_ch1_ydst_strided = Plan::use_ch1_ydst_strided;
 
-        _llk_pack_untilize_configure_addrmod_<is_contiguous_block, use_ch1_ydst_strided, false>(num_faces);
+        _llk_pack_untilize_configure_addrmod_<Plan::use_single_mop, use_ch1_ydst_strided, false>();
 
         _llk_pack_untilize_mop_config_<block_ct_dim, full_ct_dim, narrow_row, dense, false>(face_r_dim, num_faces);
 
@@ -346,12 +434,7 @@ inline void _llk_pack_untilize_init_(
         constexpr auto Ch1 = hal::cfg::Packer[0].AddrCtrl[hal::cfg::PackerReg::Reg1];
         if constexpr (is_contiguous_block)
         {
-            if (num_faces > 2)
-            {
-                const std::uint32_t ch1_y_stride = face_r_dim * output_addr_offset;
-                hal::cfg::write<hal::cfg::Access::TensixCfgUnit, Ch1.Ystride, hal::cfg::Sec::S0>(ch1_y_stride);
-                hal::nop::thread();
-            }
+            // One L1 stream covers every row of the block: no channel-1 Y stride, no L1 base update.
         }
         else if constexpr (use_ch1_ydst_strided)
         {
@@ -458,25 +541,40 @@ inline void _llk_pack_untilize_(const std::uint32_t address, const std::uint32_t
     }
     else
     {
-        const std::uint32_t tile_dst_offset = tile_dst_ct_offset + tile_dst_rt_offset;
+        using Plan = llk_pack_untilize_internal::Plan<block_ct_dim, full_ct_dim, narrow_row, dense>;
 
         // Every counter the MOP reads is set here, so the call does not depend on what the pack thread ran
         // before it: X/Y and Z of channel 0 (dest row and tile), Y and Z of channel 1 (L1 row), then W (the
-        // block's first tile in dest).
+        // block's first tile in dest). W is an immediate when the runtime offset is zero.
         namespace adc = hal::counters::adc;
         adc::set<adc::AddrCounter {.channel0 = {.x = 0, .y = 0, .z = 0}, .channel1 = {.y = 0, .z = 0}}.for_clients<adc::Client::Packers>()>();
-        set_dst_write_addr(tile_dst_offset);
-
-        hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
-
-        if (num_faces > 2)
+        if (tile_dst_rt_offset == 0)
         {
-            adc::set<adc::AddrCounter {.channel0 = {.y = 2 * FACE_R_DIM}}.for_clients<adc::Client::Packers>()>();
-            hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
+            adc::set<adc::AddrCounter {.channel0 = {.w = tile_dst_ct_offset}}.for_clients<adc::Client::Packers>()>();
+        }
+        else
+        {
+            set_dst_write_addr(tile_dst_ct_offset + tile_dst_rt_offset);
         }
 
-        // _llk_pack_ and the other packer ops set only W on entry, so the Y and Z counters go back to zero here.
-        adc::set<adc::AddrCounter {.channel0 = {.y = 0, .z = 0}, .channel1 = {.y = 0, .z = 0}}.for_clients<adc::Client::Packers>()>();
+        if constexpr (Plan::use_single_mop)
+        {
+            // The final PACR's AddrMod2 leaves channel-0 Y/Z and channel-1 Y at zero; channel-1 Z is never stepped.
+            hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
+        }
+        else
+        {
+            hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
+
+            if (num_faces > 2)
+            {
+                adc::set<adc::AddrCounter {.channel0 = {.y = 2 * FACE_R_DIM}}.for_clients<adc::Client::Packers>()>();
+                hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
+            }
+
+            // _llk_pack_ and the other packer ops set only W on entry, so the Y and Z counters go back to zero here.
+            adc::set<adc::AddrCounter {.channel0 = {.y = 0, .z = 0}, .channel1 = {.y = 0, .z = 0}}.for_clients<adc::Client::Packers>()>();
+        }
     }
 }
 
