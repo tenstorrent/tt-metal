@@ -455,7 +455,7 @@ inline uint32_t pack_scalar_runtime_arg_float(const float scalar, const DataType
         //  -6.0f  → static_cast<int64_t> → -6LL → static_cast<uint32_t> → 0xFFFFFFFA
         TT_FATAL(
             std::isfinite(scalar) && std::fabs(scalar) < 9223372036854775808.0f,
-            "Ternary: the scalar {} has no {} value",
+            "Ternary: the scalar {} cannot be represented as {}",
             scalar,
             dtype);
         return static_cast<uint32_t>(static_cast<int64_t>(scalar));
