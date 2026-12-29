@@ -10,8 +10,9 @@ its model's (``TtGlm54Transformer.loop_index_sets``). Traced, both sides use per
 its captured forward fills, and G2's inbound buffers, which the D2D drain fills (``claim_persistent_extras``). Eager,
 G1 returns fresh handoff buffers per chunk and G2 takes the received segments as ``prefill_chunk(loop_handoff=...)``.
 
-Media: the first rank of an eager runtime takes the chunk's ``media_refs`` and its model splices their image rows, read
-from ``media_embedding_reader`` (which ``release_trace`` closes), over the token embeddings.
+Media: the first rank takes the chunk's ``media_refs`` and its model splices their image rows, read from
+``media_embedding_reader`` (which ``release_trace`` closes), over the token embeddings. Traced, ``compile`` allocates
+the splice's buffers before the capture and ``prefill_chunk`` stages each chunk's rows before its replay.
 """
 
 from __future__ import annotations
@@ -24,7 +25,7 @@ from loguru import logger
 
 import ttnn
 from models.demos.common.prefill.media.stub_keys import stub_media_key
-from models.demos.common.prefill.prefill_chunk import CHUNK_START_ALIGN, MediaRef
+from models.demos.common.prefill.prefill_chunk import CHUNK_START_ALIGN, MediaRef, PrefillChunk
 from models.demos.deepseek_v3_d_p.tt.glm54.mrope import ChunkRotaryTables, MediaPositions
 from models.demos.deepseek_v3_d_p.tt.glm54.transformer import TtGlm54Transformer
 from models.demos.deepseek_v3_d_p.tt.loop_handoff import LoopHandoff, LoopHandoffSender, write_kvpe_copy
@@ -145,12 +146,16 @@ class TtGlm54Runtime(TtPrefillRuntime):
 
     def compile(self, kv_caches: MlaKvCaches) -> None:
         self._build_loop_handoff(kv_caches)
+        cfg = self.config
+        if self.media_embedding_reader is not None and cfg.is_first_rank and cfg.use_trace:
+            self.model.enable_traced_media(cfg.chunk_size)
         super().compile(kv_caches)
         self._warm_media()
 
     def _warm_media(self) -> None:
         """Compile the splice for one chunk, on zero rows (its shapes are fixed by the chunk, not by the refs): serving
-        then compiles nothing for media, and the store need not be reachable yet."""
+        then compiles nothing for media, and the store need not be reachable yet. Traced, compile()'s warm passes
+        compile it."""
         cfg = self.config
         if self.media_embedding_reader is None or not cfg.is_first_rank or cfg.use_trace:
             return
@@ -164,8 +169,6 @@ class TtGlm54Runtime(TtPrefillRuntime):
             raise ValueError("media is spliced on the first rank only; a non-first rank must not be given media refs")
         if self.media_embedding_reader is None:
             raise ValueError("media refs need a media_embedding_reader")
-        if cfg.use_trace:
-            raise ValueError("GLM-5.4 splices media eagerly only; a traced runtime takes no media refs")
 
     def set_layer_completion_sink(self, sink) -> None:
         super().set_layer_completion_sink(sink)
@@ -271,6 +274,7 @@ class TtGlm54Runtime(TtPrefillRuntime):
             claimed persistent buffers.
 
         media_refs: the chunk's MediaRefs (first rank), spliced over its token embeddings (TtGlm54Transformer.forward).
+            Traced, they are staged before the replay, which needs the chunk's host slot and bounds.
 
         Returns the shared runtime's result; a stage sending the loop handoff (G1) appends its segments.
         """
@@ -285,6 +289,12 @@ class TtGlm54Runtime(TtPrefillRuntime):
         elif self._media_tables is not None:
             self._media_tables.restore(actual_start)
         if self.config.use_trace:
+            if self.model.traces_media:
+                if media_refs and None in (slot_id, actual_start, actual_end):
+                    raise ValueError(
+                        "traced media refs need the chunk's host slot and bounds (slot_id, actual_start, actual_end)"
+                    )
+                self.model.stage_media([PrefillChunk(slot_id, actual_start, actual_end)], media_refs)
             if loop_handoff is not None:
                 if self._extras_are_caller_filled:
                     assert all(
