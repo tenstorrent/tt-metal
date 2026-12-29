@@ -252,6 +252,11 @@ sub-tile write offset is rejected outright (`update_padded_kv_cache` asserts `kv
 and the kernel's staircase disagrees with the host mirror off-tile). The replay is PCC-idempotent because
 the rope table is keyed on absolute position, though it is not bit-idempotent.
 
+For GLM-5.4, use turns aligned to 32 tokens. After the 128-row history wraps, the next
+query requires the 127 preceding rows. Rewinding more than one token would require a
+saved snapshot, so the producer rejects that continuation. Starting a new request at
+position zero is always safe.
+
 Every length the producer reports stays **absolute** — measured from cache position 0, never relative to
 the turn — because `actual_end` is a cache position. When a conversation no longer has room for another
 full chunk the slot restarts from 0 rather than overrunning the per-user cache.

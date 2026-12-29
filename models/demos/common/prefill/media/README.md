@@ -136,10 +136,14 @@ D2H and indices records keep their sizes.
   ranks. Use one 2,560-token chunk per forward with tracing and D2H layer acknowledgments enabled. The first rank
   splices the image rows before the attention reads that feed the drafter. Only the H2D record carries the refs.
   The D2D metadata and layer acknowledgments keep the same layout as text.
-- **Refusals.** The runner refuses K > 0 for an adapter without `supports_media`, together with `PREFILL_MTP_LEVELS > 0`,
-  above what one H2D socket page holds, and with a first stage on more than one host (`PREFILL_STAGE_HOSTS`).
-  Traced media requires `supports_traced_media` and `PREFILL_LAYER_ACK_D2H=1`. DFlash requires a traced, single-chunk
-  forward.
+- **Refusals.** The runner refuses K > 0 for an adapter without `supports_media`, above what one H2D socket page holds,
+  and with a first stage on more than one host (`PREFILL_STAGE_HOSTS`). Traced media requires `supports_traced_media`
+  and `PREFILL_LAYER_ACK_D2H=1`. DFlash requires a traced, single-chunk forward.
+- **MTP.** The MTP layer uses the token embeddings at media positions, not the image rows. With MTP the first rank's
+  input is already embedded, and on a single rank the MTP layer reads it after the layers, so the splice must write a
+  new tensor and leave that input unchanged (not overwrite or free it). The runner does not check this: an adapter
+  with both `supports_media` and `supports_mtp` must test it before serving images with MTP. A splice that overwrites
+  the input fails silently (MTP drafts worse); one that frees it leaves MTP reading a freed tensor.
 
 ## Integration steps
 
@@ -217,7 +221,9 @@ D2H and indices records keep their sizes.
 
    Copy `TtKimiK3Runtime._enable_traced_media`, `prefill_forward`, `prefill_chunk` and `_stage_traced_media`
    (`models/demos/deepseek_v3_d_p/tt/kimi_k3/runtime.py`), `KimiMediaSplice.stage`, and `supports_traced_media` on
-   `KimiK31Adapter` (`models/demos/deepseek_v3_d_p/tt/runners/adapters/kimi_k3_1.py`).
+   `KimiK31Adapter` (`models/demos/deepseek_v3_d_p/tt/runners/adapters/kimi_k3_1.py`). GLM-5.4 traces one chunk
+   per forward: `TtGlm54Runtime.compile` and `prefill_chunk`, and `TtGlm54Transformer.stage_media`
+   (`models/demos/deepseek_v3_d_p/tt/glm54/`).
 7. **Configs.** Set `PREFILL_MEDIA_MAX_REFS` (below) in the model's media manifest, and the `PREFILL_MEDIA_STORE_*`
    variables (`models/common/multimedia_store/config.py`) on the first rank's host. `PREFILL_MEDIA_STORE_BYTES` is
    the size of this host's store segment (default 1 GiB; 0 for pull mode, where the host holds nothing and reads

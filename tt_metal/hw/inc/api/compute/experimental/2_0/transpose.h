@@ -136,6 +136,7 @@ ALWI void transpose_tile(LLKOperand<Format, Shape> src, std::uint32_t itile, std
 // clang-format on
 template <std::uint32_t ct_dim, std::uint32_t rt_dim, DataFormat Format, TensorShape Shape>
 ALWI void transpose_block(LLKOperand<Format, Shape> src, std::uint32_t start_itile, std::uint32_t start_idst = 0) {
+    LLK_ASSERT(ct_dim * rt_dim == 1 || detail::contiguous(src), "transpose_block: contiguous src only");
     for (std::uint32_t i = 0; i < ct_dim * rt_dim; ++i) {
         transpose_tile(src, start_itile + i, start_idst + i);
     }

@@ -471,7 +471,7 @@ FUNCTION_TO_EXAMPLES_MAPPING_DICT = {
     "ttnn.prepare_conv_weights": convolution.test_prepare_conv_weights,
     "ttnn.prepare_conv_bias": convolution.test_prepare_conv_bias,
     "ttnn.prepare_conv_transpose2d_weights": convolution.test_prepare_conv_transpose2d_weights,
-    # "ttnn.prepare_conv_transpose2d_bias": convolution.test_prepare_conv_transpose2d_bias, # Lack of example
+    "ttnn.prepare_conv_transpose2d_bias": convolution.test_prepare_conv_transpose2d_bias,
     # Pooling
     "ttnn.global_avg_pool2d": pooling.test_global_avg_pool2d,
     "ttnn.max_pool2d": pooling.test_max_pool2d,

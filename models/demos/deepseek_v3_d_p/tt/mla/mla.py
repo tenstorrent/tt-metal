@@ -4,7 +4,6 @@
 import contextlib
 import copy
 import math
-import os
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -612,7 +611,6 @@ class ttMLA:
         active_seq_len: Optional[int] = None,
         first_layer_idx: Optional[int] = None,
         ssmax_terms_cache: Optional[dict] = None,
-        sparse_mla_overlap_profile: Optional[str] = None,
         tp_shard_kv: Optional[bool] = None,
     ):
         # DSA indexer weights (v3.2 / GLM): extract NON-mutating, so the caller's state_dict survives
@@ -871,6 +869,8 @@ class ttMLA:
         # kv_only (last layer) never reaches SDPA, so it needs no ring/gather buffers. Sparse (DSA) uses
         # sparse_sdpa + the transient _gather_kvpe_prefix gather — neither the ring_mla chunked scratch nor
         # the ring-joint-SDPA buffers — so it allocates none of these regardless of is_chunked.
+        if not kv_only and not self._has_indexer:
+            self._ring_semaphores = self.tt_ccl.get_ring_attention_semaphores()
         if kv_only or self._has_indexer:
             pass
         elif self.is_chunked:
@@ -1036,8 +1036,8 @@ class ttMLA:
                 distinct_rows=query_rows * topk, max_rows=self.max_seq_len, stripe_chunk=self._dispatch_stripe_chunk
             )
             # (its persistent words, made here: never inside a trace capture)
-            for single_program in (False, True):
-                self._dispatch.dispatch_semaphores(grid_key=(single_program, query_rows))
+            for is_rest in (False, True):
+                self._dispatch.dispatch_semaphores(grid_key=(is_rest, query_rows))
             # The dense buffer is idle in shared layers and holds a compact buffer (_sparse_kv_gather_rows), so it
             # serves as one parity. The compact buffer is created on the first dispatch (the warm pass, before any
             # trace capture).
@@ -1049,17 +1049,6 @@ class ttMLA:
         # ReuseIndexer (never computes). Absent indexer_types (v3.1 / v3.2) every layer is
         # "full" -> current behavior, unchanged.
         self._indexer_reuse = indexer_layer_is_reused(config, layer_idx)
-        requested_overlap_profile = sparse_mla_overlap_profile
-        if requested_overlap_profile is None:
-            requested_overlap_profile = os.getenv("TT_SPARSE_MLA_OVERLAP_PROFILE")
-        # A model-config "auto" runs serial on SP=1; an explicit argument / env request there still raises.
-        overlap_from_model_default = requested_overlap_profile is None
-        if requested_overlap_profile is None:
-            requested_overlap_profile = getattr(config, "sparse_mla_overlap_profile", None)
-        if requested_overlap_profile is not None and requested_overlap_profile.lower() in ("", "0", "off", "none"):
-            requested_overlap_profile = None
-
-        self._sparse_mla_overlap = None
         # A layer whose successor reuses its top-k sends the successor's prefix rows on a sub-device beside its own
         # sparse_sdpa, leaving the successor only its own chunk's rows. Prefetch when the next layer runs in this
         # pipeline stage (layer_num counts the stage's layers) and reuses this layer's top-k, so its rows are known now.
@@ -1080,17 +1069,12 @@ class ttMLA:
         self._beside_manager: Optional[contextlib.ExitStack] = None
         self._beside_loaded: Optional[contextlib.ExitStack] = None
         self._beside_frees: list[ttnn.Tensor] = []  # see _free_after_join
-        if requested_overlap_profile is not None:
-            if not self._has_indexer or self.kv_only or self._indexer_reuse:
-                # Only a non-kv-only full indexer layer can launch the two independent branches. Shared
-                # layers receive already-finalized indices; dense and kv-only layers never select locally.
-                pass
-            else:
-                if self.sp_factor == 1:
-                    if not (overlap_from_model_default and requested_overlap_profile.lower() == "auto"):
-                        raise ValueError("sparse MLA overlap requires SP > 1; SP=1 uses an unconstrained slice path")
-                else:
-                    self._sparse_mla_overlap = self.tt_ccl.get_sparse_mla_overlap_resources(requested_overlap_profile)
+        # A layer that computes its own top-k runs it beside the KV gather; SP=1 runs the two in turn. Shared, kv-only
+        # and dense layers compute no top-k.
+        computes_topk = self._has_indexer and not self.kv_only and not self._indexer_reuse
+        self._sparse_mla_overlap = (
+            self.tt_ccl.get_sparse_mla_overlap_resources() if computes_topk and self.sp_factor > 1 else None
+        )
         if self._has_indexer:
             # The indexer assumes natural-order SP sharding (contiguous per-chip query blocks: its
             # device RoPE and the indexer_score per-device causal offset both index positions as
@@ -1582,7 +1566,7 @@ class ttMLA:
             scale=self.scale,
             compute_kernel_config=self.default_compute_kernel_config,
             dim=2,
-            multi_device_global_semaphore=self.tt_ccl.ring_attention_ccl_semaphore_handles,
+            multi_device_global_semaphore=self._ring_semaphores,
             num_links=self.ccl_num_links,
             cluster_axis=None if self.tp_shard_kv else self.sp_axis,
             mesh_device=self.mesh_device,
@@ -2902,7 +2886,7 @@ class ttMLA:
             program_config=self._get_sdpa_program_config(seq_len_local),
             compute_kernel_config=self.default_compute_kernel_config,
             dim=2,
-            multi_device_global_semaphore=self.tt_ccl.ring_attention_ccl_semaphore_handles,
+            multi_device_global_semaphore=self._ring_semaphores,
             num_links=self.ccl_num_links,
             cluster_axis=self.sp_axis,
             mesh_device=self.mesh_device,
@@ -3312,8 +3296,7 @@ class ttMLA:
         )
 
     def _kv_send(self, storage, output, plan, part, slot):
-        """Moves the rows of `plan`'s `part` into `output` (compact layout) on the planner's dispatch grid: REST (after
-        a pre-send) as one program for the mesh, the pre-send and ALL a program per chip."""
+        """Moves the rows of `plan`'s `part` into `output` (compact layout) on the planner's dispatch grid."""
         return self._dispatch.dispatch(
             storage,
             output,
@@ -3321,7 +3304,6 @@ class ttMLA:
             part,
             query_rows=self.indexer_indices_shape()[2],
             sp_axis=self.sp_axis,
-            single_program=part == SparseKvDispatchPart.REST,
             **slot,
         )
 
@@ -3378,7 +3360,7 @@ class ttMLA:
             self._close_beside_manager()
             return out
         with self._sub_device_manager(self._dispatch_prefetch_manager):
-            # The dispatch after attention: its pre-send's enqueue (per-chip programs) would delay attention, and it
+            # The dispatch after attention: its pre-send's enqueue would delay attention, and it
             # contends less with SDPA's start.
             out = attention()
             prefetch()
