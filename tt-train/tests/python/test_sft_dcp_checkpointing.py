@@ -108,7 +108,7 @@ def test_dcp_checkpointing_validates_config_and_copies_header(expect_error):
         DcpCheckpointing(metadata={"lr": float("nan")})
     with expect_error(ValueError, "collide with header keys"):
         DcpCheckpointing(header={"run": "a"}, metadata={"run": "b"})
-    for reserved in ("step", "tt_metal_version"):
+    for reserved in ("step", "tt_metal_version", "metrics"):
         with expect_error(ValueError, "reserved header key"):
             DcpCheckpointing(metadata={reserved: 1})
     for bad in (True, 2.5):

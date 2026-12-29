@@ -244,16 +244,6 @@ def validate_checkpoint_format(
     return fmt
 
 
-def _finite_or_none(value: Any) -> Optional[float]:
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        num = float(value)
-    except (TypeError, ValueError):
-        return None
-    return num if math.isfinite(num) else None
-
-
 def _read_state_metrics(path: str) -> Mapping[str, Any]:
     """Read ``metrics`` from ``<path>/trainer_state.json``, returning ``{}`` when missing, corrupt, or non-object."""
     try:

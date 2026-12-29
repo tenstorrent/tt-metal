@@ -357,11 +357,35 @@ def parse_header_step(header: Mapping[str, Any], directory: str) -> int:
     return validate_step(header["step"], what=f"checkpoint header 'step' in {directory!r}")
 
 
+_MANAGED_HEADER_KEYS = frozenset({"step", "tt_metal_version", "metrics"})
+
+
+def _list_complete_checkpoints(scan_dir: str, expected_prefix: str) -> list[tuple[int, str]]:
+    """Return ``(step, path)`` pairs for complete non-symlink DCP checkpoints matching *expected_prefix*."""
+    if not os.path.isdir(scan_dir):
+        return []
+    step_paths: list[tuple[int, str]] = []
+    for name in sorted(os.listdir(scan_dir)):
+        parsed = dcp.parse_dir_name(name)
+        path = os.path.join(scan_dir, name)
+        if parsed is not None and parsed[0] == expected_prefix and not os.path.islink(path) and dcp.is_complete(path):
+            step_paths.append((parsed[1], path))
+    return step_paths
+
+
+def _read_header_metrics(path: str) -> Mapping[str, Any]:
+    try:
+        raw = dcp.read_header(path).get("metrics")
+    except (dcp.CheckpointError, OSError):
+        return {}
+    return raw if isinstance(raw, Mapping) else {}
+
+
 def validate_header(expected: Mapping[str, Any], saved: Mapping[str, Any], directory: str) -> None:
     parse_header_step(saved, directory)
     mismatches: list[str] = []
     for key, value in expected.items():
-        if key in ("step", "tt_metal_version", "metrics"):
+        if key in _MANAGED_HEADER_KEYS:
             continue
         if key not in saved:
             mismatches.append(f"{key}: missing (expected {value!r})")
@@ -417,7 +441,7 @@ class DcpCheckpointing:
         self.metadata = dcp.check_json("metadata", self.metadata)
         if overlap := sorted(set(self.metadata) & set(self.header)):
             raise ValueError(f"metadata key(s) {overlap} collide with header keys")
-        if reserved := sorted(set(self.metadata) & {"step", "tt_metal_version"}):
+        if reserved := sorted(set(self.metadata) & _MANAGED_HEADER_KEYS):
             raise ValueError(f"metadata must not use reserved header key(s): {reserved}")
         if not isinstance(self.trainable_only, bool):
             raise TypeError(f"trainable_only must be a bool, got {type(self.trainable_only).__name__}")
@@ -520,7 +544,7 @@ class DcpCheckpointing:
                     ckpt_dir = getattr(getattr(trainer, "config", None), "checkpoint_dir", None)
                     prefix = getattr(getattr(trainer, "config", None), "checkpoint_prefix", None) or ""
                     if ckpt_dir is not None:
-                        for prev_step, prev_path in _index.list_checkpoints(
+                        for prev_step, prev_path in _list_complete_checkpoints(
                             resolve_str_path(ckpt_dir, "checkpoint_dir"), prefix
                         ):
                             if measured_at(_read_header_metrics(prev_path), prev_step, "val_loss") is not None:
@@ -556,24 +580,7 @@ class DcpCheckpointing:
         expected_prefix = prefix or ""
         keep_abs = os.path.abspath(os.fspath(keep)) if keep is not None else None
         scan_dir = os.path.dirname(keep_abs) if keep_abs is not None else (checkpoint_dir or ".")
-        step_paths: list[tuple[int, str]] = []
-        for name in sorted(os.listdir(scan_dir)):
-            parsed = dcp.parse_dir_name(name)
-            path = os.path.join(scan_dir, name)
-            if (
-                parsed is not None
-                and parsed[0] == expected_prefix
-                and not os.path.islink(path)
-                and dcp.is_complete(path)
-            ):
-                step_paths.append((parsed[1], path))
-
-        def _read_header_metrics(path: str) -> Mapping[str, Any]:
-            try:
-                raw = dcp.read_header(path).get("metrics")
-            except (dcp.CheckpointError, OSError):
-                return {}
-            return raw if isinstance(raw, Mapping) else {}
+        step_paths = _list_complete_checkpoints(scan_dir, expected_prefix)
 
         rotate_checkpoints(
             step_paths,
