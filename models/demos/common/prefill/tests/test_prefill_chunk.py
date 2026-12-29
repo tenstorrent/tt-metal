@@ -407,6 +407,8 @@ def test_rope_offset_follows_the_chunk_record(expect_error):
     assert as_int32_words(sentinel_metadata(SHUTDOWN_WORD, 1, rope_offset=True)) == [SHUTDOWN_WORD] * 4
     with expect_error(ValueError, "one chunk per forward, not 2"):
         metadata_size_bytes(2, rope_offset=True)
+    with expect_error(ValueError, "one chunk per forward, not 2"):
+        pack_forward_metadata([PrefillChunk(3, 512, C)], 2, rope_offset=0)
 
 
 def test_media_grid_words_round_trip(expect_error):

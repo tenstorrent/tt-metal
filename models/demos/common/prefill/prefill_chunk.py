@@ -146,6 +146,7 @@ def pack_forward_metadata(
     chunks, forward_chunks: int, media_refs=(), max_media_refs: int = 0, rope_offset: int | None = None
 ) -> bytes:
     """``rope_offset``: the chunk record's offset word, or None for a record without one."""
+    metadata_size_bytes(forward_chunks, rope_offset=rope_offset is not None)
     if chunks and chunks[0].is_sentinel:
         if media_refs:
             raise ValueError("a sentinel carries no media refs")
