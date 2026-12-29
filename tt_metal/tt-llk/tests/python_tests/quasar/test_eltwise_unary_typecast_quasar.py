@@ -83,10 +83,10 @@ def test_eltwise_unary_typecast_quasar(
     )
 
 
-# Int32 is two's complement in L1 and in Dest (unpack-to-dest copies the bits),
-# so these pairs stage and read back Int32 as two's complement, with negative values. The Int16 pairs keep
-# their stimuli non-negative (the harness has one twos_complement switch for every integer operand and Quasar
-# Int16 stays sign-magnitude in L1), and so do the UInt16 pairs (a negative golden is unrepresentable there).
+# Int32 is two's complement in L1 and in Dest (unpack-to-dest copies the bits), while Quasar Int8 and Int16
+# stay sign-magnitude in L1. Passing twos_complement=frozenset({DataFormat.Int32}) stages and reads back each
+# endpoint in its native L1 encoding so every signed-input pair (including Int32 -> Int8, Int32 <-> Int16, and
+# Int32 -> UInt16) tests negative values; only UInt16 inputs stay non-negative.
 _INT32_TYPECAST_PAIRS = [
     InputOutputFormat(DataFormat.Int32, DataFormat.Float32),
     InputOutputFormat(DataFormat.Float32, DataFormat.Int32),
@@ -98,19 +98,24 @@ _INT32_TYPECAST_PAIRS = [
     InputOutputFormat(DataFormat.Int16, DataFormat.Int32),
     # An 8-bit result is stored as a whole word in the 32-bit Dest and narrowed by the packer.
     InputOutputFormat(DataFormat.Int32, DataFormat.Int8),
+    InputOutputFormat(DataFormat.Int8, DataFormat.Int32),
     InputOutputFormat(DataFormat.Int32, DataFormat.UInt8),
 ]
 
-# The 8-bit outputs saturate: Int8 is sign-magnitude, so [-127, 127], and UInt8 clamps negatives to 0.
-_EIGHT_BIT_OUTPUT_RANGE = {
+# Outputs whose range is clamped/saturated by Quasar typecast: Int8 is sign-magnitude ([-127, 127]),
+# and UInt8 / UInt16 clamp negatives to 0 and saturate above their maximums.
+_OUTPUT_CLAMP_RANGE = {
     DataFormat.Int8: (-127, 127),
     DataFormat.UInt8: (0, 255),
+    DataFormat.UInt16: (0, 65535),
 }
 
 # Planted last, after the shared helper's leading Float16_b RNE ties: -1 is 0xFFFFFFFF in two's complement
 # and -(2**31 - 1) read as sign-magnitude. An Int32 source also gets INT32_MIN, which sign-magnitude cannot hold.
 _INT32_SIGN_SEEDS = (-1, 1, -2, 0)
 _INT32_MIN = -(2**31)
+_INT32_MAX = 2**31 - 1
+_INT32_OVERFLOW_SEEDS = (127, 128, 255, 256, 65535, 65536, 70000, _INT32_MAX)
 # A float source that rounds to zero from below must store 0, not the sign-magnitude -0 (INT32_MIN once
 # converted to two's complement).
 _FLOAT_NEG_ZERO_SEEDS = (-0.0, -0.3)
@@ -120,13 +125,17 @@ def _prepare_int32_typecast_input(src_A, src_B, formats: InputOutputFormat):
     values = _prepare_typecast_input(
         src_A, src_B, formats.input_format, formats.output_format
     )
-    endpoints = (formats.input_format, formats.output_format)
-    if DataFormat.Int16 in endpoints or DataFormat.UInt16 in endpoints:
+    if formats.input_format == DataFormat.UInt16:
         return values.abs()
     seeds = _INT32_SIGN_SEEDS
     if formats.input_format == DataFormat.Int32:
-        seeds += (_INT32_MIN,)
-    else:
+        # Int32 -> Int16 narrows directly via SFPSTORE(SMAG16), which stores sign + low 15 magnitude bits
+        # without saturating (matching the SFPI fallback), so INT32_MIN and >32767 overflow seeds are excluded.
+        if formats.output_format != DataFormat.Int16:
+            seeds += (_INT32_MIN,)
+        if formats.output_format in _OUTPUT_CLAMP_RANGE:
+            seeds += _INT32_OVERFLOW_SEEDS
+    elif not formats.input_format.is_integer():
         seeds += _FLOAT_NEG_ZERO_SEEDS
     flat = values.flatten()
     flat[-len(seeds) :] = torch.tensor(seeds, dtype=flat.dtype)
@@ -210,15 +219,18 @@ def test_eltwise_unary_typecast_int32_quasar(formats, dest_sync, input_dimension
     # Integer-valued stimuli apart from the -0.3 seed, which truncation and RNE both take to 0, so the
     # torch cast is the exact conversion (RNE narrows to bf16).
     golden_values = src_A.to(torch.float32)
-    if formats.output_format in _EIGHT_BIT_OUTPUT_RANGE:
-        # The planted seeds include negatives and INT32_MIN, which the 8-bit outputs saturate.
-        golden_values = golden_values.clamp(
-            *_EIGHT_BIT_OUTPUT_RANGE[formats.output_format]
-        )
+    if formats.output_format in _OUTPUT_CLAMP_RANGE:
+        # The planted seeds include negatives, INT32_MIN, and (>65535) values that narrow/unsigned outputs saturate.
+        golden_values = golden_values.clamp(*_OUTPUT_CLAMP_RANGE[formats.output_format])
     golden_tensor = golden_values.to(format_dict[formats.output_format])
 
     res_from_L1 = _run_typecast_tiles(
-        variant, dest_sync, src_A, src_B, tile_cnt_A, twos_complement=True
+        variant,
+        dest_sync,
+        src_A,
+        src_B,
+        tile_cnt_A,
+        twos_complement=frozenset({DataFormat.Int32}),
     )
     res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
     assert passed_test(

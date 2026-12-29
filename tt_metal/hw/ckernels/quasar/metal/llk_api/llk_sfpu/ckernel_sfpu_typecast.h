@@ -8,6 +8,7 @@
 #include <type_traits>
 
 #include "ckernel_ops.h"
+#include "ckernel_sfpu_load_macro.h"
 #include "ckernel_trisc_common.h"
 #include "cmath_common.h"
 #include "llk_math_eltwise_sfpu_common.h"
@@ -39,14 +40,367 @@ inline constexpr bool _typecast_is_unsigned_int_() {
     return FMT == DataFormat::UInt8 || FMT == DataFormat::UInt16;
 }
 
+// Compile-time sfpmem mode selectors matching _typecast_load_ / _typecast_store_ so the
+// SFPLOADMACRO fast path uses the exact same Dest encodings as the SFPI fallback.
+template <DataFormat FMT, bool EN_32BIT_DEST>
+inline constexpr std::uint32_t _typecast_load_sfpmem_() {
+    if constexpr (EN_32BIT_DEST && FMT == DataFormat::Float16_b) {
+        return p_sfpu::sfpmem::FP32;
+    } else {
+        return ::_sfpu_sfpmem_type_<FMT>();
+    }
+}
+
+template <DataFormat FMT, bool EN_32BIT_DEST>
+inline constexpr std::uint32_t _typecast_store_sfpmem_() {
+    if constexpr (EN_32BIT_DEST && (FMT == DataFormat::Int8 || FMT == DataFormat::UInt8)) {
+        return p_sfpu::sfpmem::INT32;
+    } else {
+        return _typecast_load_sfpmem_<FMT, EN_32BIT_DEST>();
+    }
+}
+
+#ifndef DISABLE_SFPLOADMACRO
+enum class TypecastMacroKind {
+    None,        // SFPI fallback (Float32/Tf32/Float16 -> Int32: |x| < 32767.5 branch)
+    Pipe1Cycle,  // 1 cycle/row: Load + optional Simple + optional Round + Store
+    Pipe2Cycle,  // 2 cycles/row: Load + Macro Simple + Thread Simple + optional Round + Store
+};
+
+enum class TypecastSimpleOp {
+    None,
+    CastSm32ToFp32,
+    CastFp32ToSm32,
+    CastSm32To2sc,
+    Cast2scToSm32,
+    ReluFp32,
+};
+
+enum class TypecastRoundOp {
+    None,
+    Fp32ToFp16a,
+    Fp32ToFp16b,
+    Fp32ToInt8,
+    Fp32ToUInt8,
+    Fp32ToInt16,
+    Fp32ToUInt16,
+    Int32ToInt8,
+    Int32ToUInt8,
+};
+
+struct TypecastMacroPlan {
+    TypecastMacroKind kind;
+    std::uint32_t load_sfpmem;
+    std::uint32_t store_sfpmem;
+    TypecastSimpleOp macro_simple;
+    TypecastSimpleOp thread_simple;
+    TypecastRoundOp macro_round;
+};
+
+template <DataFormat SRC_FMT, DataFormat DST_FMT, bool EN_32BIT_DEST>
+inline constexpr TypecastMacroPlan _typecast_macro_plan_() {
+    constexpr std::uint32_t load_mode = _typecast_load_sfpmem_<SRC_FMT, EN_32BIT_DEST>();
+    constexpr std::uint32_t store_mode = _typecast_store_sfpmem_<DST_FMT, EN_32BIT_DEST>();
+    constexpr bool src_float = _typecast_is_float_<SRC_FMT>();
+    constexpr bool dst_float = _typecast_is_float_<DST_FMT>();
+    constexpr TypecastRoundOp fp16_round = (DST_FMT == DataFormat::Float16)     ? TypecastRoundOp::Fp32ToFp16a
+                                           : (DST_FMT == DataFormat::Float16_b) ? TypecastRoundOp::Fp32ToFp16b
+                                                                                : TypecastRoundOp::None;
+
+    if constexpr (src_float && dst_float) {
+        return {
+            TypecastMacroKind::Pipe1Cycle,
+            load_mode,
+            store_mode,
+            TypecastSimpleOp::None,
+            TypecastSimpleOp::None,
+            fp16_round};
+    } else if constexpr (src_float && !dst_float) {
+        if constexpr (DST_FMT == DataFormat::Int8) {
+            return {
+                TypecastMacroKind::Pipe1Cycle,
+                load_mode,
+                store_mode,
+                TypecastSimpleOp::None,
+                TypecastSimpleOp::None,
+                TypecastRoundOp::Fp32ToInt8};
+        } else if constexpr (DST_FMT == DataFormat::UInt8) {
+            return {
+                TypecastMacroKind::Pipe1Cycle,
+                load_mode,
+                store_mode,
+                TypecastSimpleOp::ReluFp32,
+                TypecastSimpleOp::None,
+                TypecastRoundOp::Fp32ToUInt8};
+        } else if constexpr (DST_FMT == DataFormat::Int16) {
+            return {
+                TypecastMacroKind::Pipe1Cycle,
+                load_mode,
+                store_mode,
+                TypecastSimpleOp::None,
+                TypecastSimpleOp::None,
+                TypecastRoundOp::Fp32ToInt16};
+        } else if constexpr (DST_FMT == DataFormat::UInt16) {
+            return {
+                TypecastMacroKind::Pipe1Cycle,
+                load_mode,
+                store_mode,
+                TypecastSimpleOp::ReluFp32,
+                TypecastSimpleOp::None,
+                TypecastRoundOp::Fp32ToUInt16};
+        } else if constexpr (DST_FMT == DataFormat::Int32) {
+            if constexpr (SRC_FMT == DataFormat::Float16_b) {
+                return {
+                    TypecastMacroKind::Pipe2Cycle,
+                    load_mode,
+                    store_mode,
+                    TypecastSimpleOp::CastFp32ToSm32,
+                    TypecastSimpleOp::CastSm32To2sc,
+                    TypecastRoundOp::None};
+            } else {
+                // Float32/Tf32/Float16 -> Int32 branches on |x| < 32767.5; stay on the SFPI loop.
+                return {
+                    TypecastMacroKind::None,
+                    load_mode,
+                    store_mode,
+                    TypecastSimpleOp::None,
+                    TypecastSimpleOp::None,
+                    TypecastRoundOp::None};
+            }
+        } else {
+            return {
+                TypecastMacroKind::Pipe1Cycle,
+                load_mode,
+                store_mode,
+                TypecastSimpleOp::CastFp32ToSm32,
+                TypecastSimpleOp::None,
+                TypecastRoundOp::None};
+        }
+    } else if constexpr (!src_float && dst_float) {
+        if constexpr (SRC_FMT == DataFormat::Int32) {
+            return {
+                TypecastMacroKind::Pipe2Cycle,
+                load_mode,
+                store_mode,
+                TypecastSimpleOp::Cast2scToSm32,
+                TypecastSimpleOp::CastSm32ToFp32,
+                fp16_round};
+        } else {
+            return {
+                TypecastMacroKind::Pipe1Cycle,
+                load_mode,
+                store_mode,
+                TypecastSimpleOp::CastSm32ToFp32,
+                TypecastSimpleOp::None,
+                fp16_round};
+        }
+    } else {
+        constexpr bool needs_clamp = _typecast_is_unsigned_int_<DST_FMT>() && !_typecast_is_unsigned_int_<SRC_FMT>();
+        if constexpr (needs_clamp) {
+            // Signed int -> unsigned int: cast to fp32, ReLU negatives to 0, then RNE-saturate to
+            // the unsigned target. Exact for all Int16/Int8 inputs (<= 2^15 << 2^24) and matches
+            // UInt16/UInt8 saturation for Int32. Int32 needs no leading 2sc -> SM32 cast: x >= 0
+            // has identical bits, and any x < 0 (including INT32_MIN = SM -0) has bit 31 set so
+            // SM32_TO_FP32 produces a negative float that ReLU clamps to +0.0f.
+            constexpr TypecastRoundOp unsigned_round =
+                (DST_FMT == DataFormat::UInt8) ? TypecastRoundOp::Fp32ToUInt8 : TypecastRoundOp::Fp32ToUInt16;
+            return {
+                TypecastMacroKind::Pipe2Cycle,
+                load_mode,
+                store_mode,
+                TypecastSimpleOp::CastSm32ToFp32,
+                TypecastSimpleOp::ReluFp32,
+                unsigned_round};
+        } else if constexpr (DST_FMT == DataFormat::Int32) {
+            constexpr TypecastSimpleOp simple_op =
+                (SRC_FMT == DataFormat::Int32) ? TypecastSimpleOp::None : TypecastSimpleOp::CastSm32To2sc;
+            return {
+                TypecastMacroKind::Pipe1Cycle,
+                load_mode,
+                store_mode,
+                simple_op,
+                TypecastSimpleOp::None,
+                TypecastRoundOp::None};
+        } else {
+            constexpr TypecastSimpleOp simple_op =
+                (SRC_FMT == DataFormat::Int32) ? TypecastSimpleOp::Cast2scToSm32 : TypecastSimpleOp::None;
+            constexpr TypecastRoundOp int8_round = (DST_FMT == DataFormat::UInt8)  ? TypecastRoundOp::Int32ToUInt8
+                                                   : (DST_FMT == DataFormat::Int8) ? TypecastRoundOp::Int32ToInt8
+                                                                                   : TypecastRoundOp::None;
+            return {
+                TypecastMacroKind::Pipe1Cycle, load_mode, store_mode, simple_op, TypecastSimpleOp::None, int8_round};
+        }
+    }
+}
+
+template <TypecastSimpleOp OP>
+inline constexpr std::uint32_t _typecast_simple_sfpcast_mod_() {
+    if constexpr (OP == TypecastSimpleOp::CastSm32ToFp32) {
+        return sfpi::SFPCAST_MOD1_SM32_TO_FP32_RNE;
+    } else if constexpr (OP == TypecastSimpleOp::CastFp32ToSm32) {
+        return sfpi::SFPCAST_MOD1_FP32_TO_SM32_RNE;
+    } else if constexpr (OP == TypecastSimpleOp::CastSm32To2sc) {
+        return p_sfpu::sfp_sfpcast_mod::SM32_TO_2SC;
+    } else {
+        return p_sfpu::sfp_sfpcast_mod::TWO_SC_TO_SM;
+    }
+}
+
+template <TypecastSimpleOp OP, std::uint32_t CAPTURE_REG>
+inline void _typecast_capture_simple_() {
+    if constexpr (OP == TypecastSimpleOp::ReluFp32) {
+        TTI_SFPNONLINEAR(0 /*lreg_c*/, CAPTURE_REG, p_sfpnonlinear::RELU_MODE);
+    } else if constexpr (OP != TypecastSimpleOp::None) {
+        TTI_SFPCAST(0 /*lreg_c*/, CAPTURE_REG, _typecast_simple_sfpcast_mod_<OP>());
+    }
+}
+
+template <TypecastRoundOp OP>
+inline constexpr std::uint32_t _typecast_round_stochrnd_mod_() {
+    if constexpr (OP == TypecastRoundOp::Fp32ToFp16a) {
+        return p_sfpu::sfp_stochrnd_mod::FP32_TO_FP16A;
+    } else if constexpr (OP == TypecastRoundOp::Fp32ToFp16b) {
+        return p_sfpu::sfp_stochrnd_mod::FP32_TO_FP16B;
+    } else if constexpr (OP == TypecastRoundOp::Fp32ToInt8) {
+        return p_sfpu::sfp_stochrnd_mod::FP32_TO_INT8;
+    } else if constexpr (OP == TypecastRoundOp::Fp32ToUInt8) {
+        return p_sfpu::sfp_stochrnd_mod::FP32_TO_UINT8;
+    } else if constexpr (OP == TypecastRoundOp::Fp32ToInt16) {
+        return p_sfpu::sfp_stochrnd_mod::FP32_TO_INT16;
+    } else if constexpr (OP == TypecastRoundOp::Fp32ToUInt16) {
+        return p_sfpu::sfp_stochrnd_mod::FP32_TO_UINT16;
+    } else if constexpr (OP == TypecastRoundOp::Int32ToInt8) {
+        return p_sfpu::sfp_stochrnd_mod::INT32_TO_INT8;
+    } else {
+        return p_sfpu::sfp_stochrnd_mod::INT32_TO_UINT8;
+    }
+}
+
+template <TypecastRoundOp OP, std::uint32_t CAPTURE_REG>
+inline void _typecast_capture_round_() {
+    constexpr std::uint32_t rnd = p_sfpu::sfp_stochrnd_rnd_mod::NearEven;
+    constexpr std::uint32_t mod = _typecast_round_stochrnd_mod_<OP>();
+    if constexpr (OP == TypecastRoundOp::Int32ToInt8 || OP == TypecastRoundOp::Int32ToUInt8) {
+        TTI_SFP_STOCH_RND(
+            rnd, 0 /*imm8_math*/, 0 /*lreg_b*/, 0 /*lreg_c*/, CAPTURE_REG, sfpi::SFPSTOCHRND_MOD1_IMM8 | mod);
+    } else {
+        TTI_SFP_STOCH_RND(rnd, 0 /*imm8_math*/, p_sfpu::LCONST_0, 0 /*lreg_c*/, CAPTURE_REG, mod);
+    }
+}
+
+template <TypecastSimpleOp OP>
+inline void _typecast_emit_simple_(const std::uint32_t lreg) {
+    if constexpr (OP == TypecastSimpleOp::ReluFp32) {
+        TT_SFPNONLINEAR(lreg, lreg, p_sfpnonlinear::RELU_MODE);
+    } else if constexpr (OP != TypecastSimpleOp::None) {
+        TT_SFPCAST(lreg, lreg, _typecast_simple_sfpcast_mod_<OP>());
+    }
+}
+
+template <TypecastMacroKind KIND, bool HAS_SIMPLE, bool HAS_ROUND>
+inline constexpr std::uint32_t _typecast_macro_seq0_word_(
+    const std::uint32_t simple_template_id, const std::uint32_t round_template_id) {
+    constexpr std::uint32_t kSlotFlagsNone = 0u;
+    constexpr std::uint32_t kMacroSeqRoundShift = 16;
+    constexpr std::uint32_t kMacroSeqStoreShift = 24;
+
+    std::uint32_t simple_bits = 0;
+    std::uint32_t round_bits = 0;
+    std::uint32_t store_bits = 0;
+
+    if constexpr (KIND == TypecastMacroKind::Pipe1Cycle) {
+        if constexpr (!HAS_SIMPLE && !HAS_ROUND) {
+            // Load -> Store directly from VD (delay 0).
+            store_bits = loadmacro_slot(kSlotFlagsNone, 0 /*issue_delay*/, LOADMACRO_SLOT_SFPSTORE_TEMPLATE);
+        } else if constexpr (HAS_SIMPLE && !HAS_ROUND) {
+            // Load -> Simple (delay 0, -> STG) -> Store (delay 1, <- STG).
+            simple_bits = loadmacro_slot(LOADMACRO_SLOT_STG, 0 /*issue_delay*/, simple_template_id);
+            store_bits = loadmacro_slot(LOADMACRO_SLOT_STG, 1 /*issue_delay*/, LOADMACRO_SLOT_SFPSTORE_TEMPLATE);
+        } else if constexpr (!HAS_SIMPLE && HAS_ROUND) {
+            // Load -> Round (delay 0, -> STG) -> Store (delay 1, <- STG).
+            round_bits = loadmacro_slot(LOADMACRO_SLOT_STG, 0 /*issue_delay*/, round_template_id);
+            store_bits = loadmacro_slot(LOADMACRO_SLOT_STG, 1 /*issue_delay*/, LOADMACRO_SLOT_SFPSTORE_TEMPLATE);
+        } else {
+            // Load -> Simple (delay 0, -> VD) -> Round (delay 1, -> STG) -> Store (delay 2, <- STG).
+            simple_bits = loadmacro_slot(kSlotFlagsNone, 0 /*issue_delay*/, simple_template_id);
+            round_bits = loadmacro_slot(LOADMACRO_SLOT_STG, 1 /*issue_delay*/, round_template_id);
+            store_bits = loadmacro_slot(LOADMACRO_SLOT_STG, 2 /*issue_delay*/, LOADMACRO_SLOT_SFPSTORE_TEMPLATE);
+        }
+    } else if constexpr (KIND == TypecastMacroKind::Pipe2Cycle) {
+        // One load every 2 cycles: Macro Simple at delay 1 (even cycles), Thread Simple at t+3 (odd cycles).
+        simple_bits = loadmacro_slot(kSlotFlagsNone, 1 /*issue_delay*/, simple_template_id);
+        if constexpr (HAS_ROUND) {
+            // Macro Round (delay 3, -> STG, even cycles) -> Macro Store (delay 4, <- STG, odd cycles).
+            round_bits = loadmacro_slot(LOADMACRO_SLOT_STG, 3 /*issue_delay*/, round_template_id);
+            store_bits = loadmacro_slot(LOADMACRO_SLOT_STG, 4 /*issue_delay*/, LOADMACRO_SLOT_SFPSTORE_TEMPLATE);
+        } else {
+            // Macro Store directly from VD (delay 3, even cycles).
+            store_bits = loadmacro_slot(kSlotFlagsNone, 3 /*issue_delay*/, LOADMACRO_SLOT_SFPSTORE_TEMPLATE);
+        }
+    }
+    return (store_bits << kMacroSeqStoreShift) | (round_bits << kMacroSeqRoundShift) | simple_bits;
+}
+
+template <DataFormat SRC_FMT, DataFormat DST_FMT, bool EN_32BIT_DEST>
+inline void _init_typecast_loadmacro_() {
+    constexpr TypecastMacroPlan plan = _typecast_macro_plan_<SRC_FMT, DST_FMT, EN_32BIT_DEST>();
+    if constexpr (plan.kind == TypecastMacroKind::None) {
+        return;
+    }
+
+    constexpr bool has_simple = (plan.macro_simple != TypecastSimpleOp::None);
+    constexpr bool has_round = (plan.macro_round != TypecastRoundOp::None);
+
+    // Derive capture registers and slot template IDs together so they cannot drift apart:
+    // Simple (when present) occupies template 4 (INSTR4); Round occupies template 5 (INSTR5)
+    // when Simple is also present, or template 4 (INSTR4) otherwise.
+    constexpr std::uint32_t kSimpleTemplateId = 4;
+    constexpr std::uint32_t kRoundTemplateId = has_simple ? 5 : 4;
+    constexpr std::uint32_t kSimpleCaptureReg = p_sfpu::MACRO_CAPTURE_INSTR4;
+    constexpr std::uint32_t kRoundCaptureReg = has_simple ? p_sfpu::MACRO_CAPTURE_INSTR5 : p_sfpu::MACRO_CAPTURE_INSTR4;
+
+    if constexpr (has_simple) {
+        _typecast_capture_simple_<plan.macro_simple, kSimpleCaptureReg>();
+    }
+    if constexpr (has_round) {
+        _typecast_capture_round_<plan.macro_round, kRoundCaptureReg>();
+    }
+
+    constexpr std::uint32_t kHalfWordMask = 0xFFFFu;
+    constexpr std::uint32_t kUpperHalfWordShift = 16;
+    constexpr std::uint32_t seq0_word =
+        _typecast_macro_seq0_word_<plan.kind, has_simple, has_round>(kSimpleTemplateId, kRoundTemplateId);
+    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_LOWER, seq0_word & kHalfWordMask);
+    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, seq0_word >> kUpperHalfWordShift);
+    TTI_SFPNOP(0, 0, 0);  // separate SFPLOADI(LREG0) from SFPCONFIG reading LREG0
+    TTI_SFPCONFIG(0 /*imm16_math*/, p_sfpconfig::MACRO_SEQ0, 0 /*instr_mod1: load from LREG0*/);
+    TTI_SFPNOP(0, 0, 0);  // SFPCONFIG hazard: nothing may issue the cycle after SFPCONFIG
+
+    // [3:0] StoreMod0 = output sfpmem mode. [4] = 0 so seq 0 uses StoreMod0 rather than load_sfpmem.
+    // [11:8] = 0xF: all units (Simple/MAD/Round/Store) count delays in issued SFPU instructions,
+    // so an instruction-stream stall cannot let a macro Round or Store overtake an earlier op.
+    constexpr std::uint32_t kMacroCtrlStoreModMask = 0xFu;
+    constexpr std::uint32_t kMacroCtrlWaitModeShift = 8;
+    constexpr std::uint32_t kMacroCtrlWaitAllUnits = 0xFu << kMacroCtrlWaitModeShift;
+    constexpr std::uint32_t macro_ctrl = (plan.store_sfpmem & kMacroCtrlStoreModMask) | kMacroCtrlWaitAllUnits;
+    TTI_SFPCONFIG(macro_ctrl, p_sfpconfig::MACRO_CTRL, 1 /*instr_mod1: load from imm16*/);
+    TTI_SFPNOP(0, 0, 0);  // SFPCONFIG hazard: nothing may issue the cycle after SFPCONFIG
+}
+#endif
+
 /**
- * @brief Program the address mode the typecast op walks Dest with.
+ * @brief Program ADDR_MOD_6, constants, and SFPLOADMACRO sequence for a typecast format pair.
  *
- * Sets ADDR_MOD_6 to post-increment Dest by one SFPU pass (Quasar writes SFP_ROWS = 2 rows per
- * pass), so the per-pass store advances Dest and the execute loop needs no separate increment.
- *
- * @note Call before @ref calculate_typecast, whose store walks Dest through ADDR_MOD_6.
+ * @tparam SRC_FMT: Source data format (the format currently in Dest).
+ * @tparam DST_FMT: Destination data format to convert each element to.
+ * @tparam EN_32BIT_DEST: Set when Dest is in 32-bit mode.
+ * @note Owns ADDR_MOD_6, vConstFloatPrgm0 (for Float32/Tf32/Float16 -> Int32), and — when not built with
+ *       -DDISABLE_SFPLOADMACRO — MACRO_CAPTURE_INSTR4/5, MACRO_SEQ0, and MACRO_CTRL (clobbering LREG0).
+ *       Call before @ref calculate_typecast with the matching template parameters, and call again after any
+ *       other SFPLOADMACRO-programming init (e.g. signbit, sigmoid/silu, exp, add, topk_xl). Likewise,
+ *       re-run another SFPLOADMACRO op's init after typecast.
  */
+template <DataFormat SRC_FMT, DataFormat DST_FMT, bool EN_32BIT_DEST>
 inline void init_typecast() {
     addr_mod_t{
         .srca = {.incr = 0},
@@ -54,10 +408,14 @@ inline void init_typecast() {
         .dest = {.incr = ckernel::math::SFP_ROWS},
     }
         .set(ADDR_MOD_6);
-    // Largest |x| whose nearest-even result still fits the int16 convert, which saturates at 32767.
-    // 32768 stays on SFPCAST. Loaded once: the immediate does not fit one SFPLOADI.
-    // Float16_b does not read it.
-    sfpi::vConstFloatPrgm0 = 32767.5f;
+    if constexpr (_typecast_is_float_<SRC_FMT>() && SRC_FMT != DataFormat::Float16_b && DST_FMT == DataFormat::Int32) {
+        // Largest |x| whose nearest-even result still fits the int16 convert, which saturates at 32767.
+        // 32768 stays on SFPCAST. Loaded once: the immediate does not fit one SFPLOADI.
+        sfpi::vConstFloatPrgm0 = 32767.5f;
+    }
+#ifndef DISABLE_SFPLOADMACRO
+    _init_typecast_loadmacro_<SRC_FMT, DST_FMT, EN_32BIT_DEST>();
+#endif
 }
 
 // Load one SFPU pass worth of rows from Dest as VTYPE (vFloat for floats, vSMag/vInt for ints —
@@ -164,7 +522,8 @@ inline auto _typecast_narrow_to_int8_(sfpi::vInt value) {
 //                  that range uses the int16 convert. From 32767.5 up a float32 has no finer bit.
 //                  Float16_b already has only those 8 bits, so it stays on SFPCAST.
 //   int->float   : convert<vFloat> int32 -> fp32, then narrow via convert<fp16> for an fp16 dst.
-//   int->int     : unsigned destinations clamp negatives to 0, then narrow to 8-bit if needed.
+//   int->int     : signed->unsigned casts to fp32, ReLUs negatives to 0, and RNE-saturates to
+//                  0..255 / 0..65535; other pairs narrow to 8-bit via INT32_TO_(U)INT8 or via store mode.
 template <DataFormat SRC_FMT, DataFormat DST_FMT, bool EN_32BIT_DEST>
 inline void _calculate_typecast_arith_sfp_rows_() {
     constexpr bool src_float = _typecast_is_float_<SRC_FMT>();
@@ -221,14 +580,23 @@ inline void _calculate_typecast_arith_sfp_rows_() {
             float_value = _typecast_narrow_to_fp16_<DST_FMT>(float_value);
         }
         _typecast_store_<DST_FMT, EN_32BIT_DEST>(float_value);
+    } else if constexpr (_typecast_is_unsigned_int_<DST_FMT>() && !_typecast_is_unsigned_int_<SRC_FMT>()) {
+        // Signed int -> unsigned int: cast to fp32, ReLU negatives to 0, then RNE-saturate to
+        // the unsigned target (0..255 for UInt8, 0..65535 for UInt16), matching the SFPLOADMACRO
+        // path and Blackhole saturation. Every in-range value (<= 65535 << 2^24) is exact in fp32.
+        sfpi::vSMag int_value = _typecast_load_<sfpi::vSMag, SRC_FMT, EN_32BIT_DEST>();
+        sfpi::vFloat float_value =
+            sfpi::rectified_linear_unit(sfpi::convert<sfpi::vFloat>(int_value, sfpi::RoundMode::NearestEven));
+        if constexpr (DST_FMT == DataFormat::UInt8) {
+            _typecast_store_<DST_FMT, EN_32BIT_DEST>(
+                sfpi::convert<sfpi::vUInt8>(float_value, sfpi::RoundMode::NearestEven));
+        } else {
+            _typecast_store_<DST_FMT, EN_32BIT_DEST>(
+                sfpi::convert<sfpi::vUInt16>(float_value, sfpi::RoundMode::NearestEven));
+        }
     } else {
         // 8-bit dst rounds-and-narrows; a 16-bit dst is narrowed by the store sfpmem mode.
-        // int32_to_uint8 and the unsigned store drop the sign. Clamp first, as the float path ReLUs.
         sfpi::vInt value = _typecast_load_<sfpi::vInt, SRC_FMT, EN_32BIT_DEST>();
-        if constexpr (_typecast_is_unsigned_int_<DST_FMT>() && !_typecast_is_unsigned_int_<SRC_FMT>()) {
-            v_if(value < 0) { value = 0; }
-            v_endif
-        }
         if constexpr (_typecast_is_int8_<DST_FMT>()) {
             _typecast_store_<DST_FMT, EN_32BIT_DEST>(_typecast_narrow_to_int8_<DST_FMT>(value));
         } else {
@@ -236,6 +604,59 @@ inline void _calculate_typecast_arith_sfp_rows_() {
         }
     }
 }
+
+#ifndef DISABLE_SFPLOADMACRO
+template <DataFormat SRC_FMT, DataFormat DST_FMT, bool EN_32BIT_DEST, int ITERATIONS>
+inline void _calculate_typecast_loadmacro_() {
+    constexpr TypecastMacroPlan plan = _typecast_macro_plan_<SRC_FMT, DST_FMT, EN_32BIT_DEST>();
+    constexpr bool has_simple = (plan.macro_simple != TypecastSimpleOp::None);
+    constexpr bool has_round = (plan.macro_round != TypecastRoundOp::None);
+    constexpr std::uint32_t kLoadMacroLregRingMask = 3u;
+
+    if constexpr (plan.kind == TypecastMacroKind::Pipe1Cycle) {
+        // Drain the macro stages still in flight after the last SFPLOADMACRO (last store delay + 1).
+        constexpr int drain_nops = 1 + static_cast<int>(has_simple) + static_cast<int>(has_round);
+#pragma GCC unroll 8
+        for (int d = 0; d < ITERATIONS; d++) {
+            TT_SFPLOADMACRO(
+                0 /*seq_id*/,
+                d & kLoadMacroLregRingMask /*lreg_ind_lo*/,
+                plan.load_sfpmem,
+                ADDR_MOD_6,
+                0 /*done*/,
+                0 /*dest_reg_addr*/,
+                0 /*lreg_ind_hi*/);
+        }
+#pragma GCC unroll 4
+        for (int n = 0; n < drain_nops; n++) {
+            TTI_SFPNOP(0, 0, 0);
+        }
+    } else if constexpr (plan.kind == TypecastMacroKind::Pipe2Cycle) {
+#pragma GCC unroll 8
+        for (int d = 0; d < ITERATIONS; d++) {
+            TT_SFPLOADMACRO(
+                0 /*seq_id*/,
+                d & kLoadMacroLregRingMask /*lreg_ind_lo*/,
+                plan.load_sfpmem,
+                ADDR_MOD_6,
+                0 /*done*/,
+                0 /*dest_reg_addr*/,
+                0 /*lreg_ind_hi*/);
+            if (d > 0) {
+                _typecast_emit_simple_<plan.thread_simple>((d - 1) & kLoadMacroLregRingMask);
+            } else {
+                TTI_SFPNOP(0, 0, 0);
+            }
+        }
+        TTI_SFPNOP(0, 0, 0);
+        _typecast_emit_simple_<plan.thread_simple>((ITERATIONS - 1) & kLoadMacroLregRingMask);
+        TTI_SFPNOP(0, 0, 0);
+        if constexpr (has_round) {
+            TTI_SFPNOP(0, 0, 0);
+        }
+    }
+}
+#endif
 
 /**
  * @brief Cast a Dest tile in place from SRC_FMT to DST_FMT, element by element.
@@ -250,11 +671,17 @@ inline void _calculate_typecast_arith_sfp_rows_() {
  * @tparam EN_32BIT_DEST: Set when Dest is in 32-bit mode. A bf16 source is then loaded as fp32, and a bf16
  *         result is stored as fp32 and an 8-bit result as a whole 32-bit word.
  * @tparam ITERATIONS: Number of SFPU passes (each covers SFP_ROWS rows) needed to span the tile.
- * @note Call @ref init_typecast first to program the ADDR_MOD_6 every path stores through,
- *       including the dedicated UInt16 → Float32 kernel.
+ * @note Call @ref init_typecast<SRC_FMT, DST_FMT, EN_32BIT_DEST> first to program ADDR_MOD_6 and
+ *       the SFPLOADMACRO sequence for this format pair.
  */
 template <DataFormat SRC_FMT, DataFormat DST_FMT, bool EN_32BIT_DEST, int ITERATIONS = SFPU_ITERATIONS>
 inline void calculate_typecast() {
+#ifndef DISABLE_SFPLOADMACRO
+    if constexpr (_typecast_macro_plan_<SRC_FMT, DST_FMT, EN_32BIT_DEST>().kind != TypecastMacroKind::None) {
+        _calculate_typecast_loadmacro_<SRC_FMT, DST_FMT, EN_32BIT_DEST, ITERATIONS>();
+        return;
+    }
+#endif
     if constexpr (SRC_FMT == DataFormat::UInt16 && DST_FMT == DataFormat::Float32) {
         // UInt16 in a 32-bit Dest word: load the low 16 bits zero-extended and store fp32.
         _calculate_typecast_uint16_to_fp32_<ITERATIONS>();

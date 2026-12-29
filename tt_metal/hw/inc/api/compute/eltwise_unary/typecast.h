@@ -82,6 +82,12 @@ inline constexpr bool _typecast_is_sfpu_no_op_(DataFormat src, DataFormat dst) {
  *    has no -128, so the range is [-127, 127]. In a 32-bit Dest the datum is a whole word the
  *    packer reads as Int32 instead (#67811).
  *
+ * Call typecast_tile_init immediately before on Quasar: the init programs ADDR_MOD_6,
+ * vConstFloatPrgm0 (for Float32/Tf32/Float16 -> Int32), and SFPLOADMACRO sequence 0, macro
+ * templates 4 and 5, and MACRO_CTRL (unless built with -DDISABLE_SFPLOADMACRO). Any other
+ * SFPLOADMACRO-programming init (sigmoid, silu, signbit, exp, SFPU add, topk_xl) in between
+ * overwrites that state; likewise re-run another SFPLOADMACRO op's init after typecast_tile_init.
+ *
  * Return value: None
  *
  * | Argument       | Description                                                                | Type     | Valid Range                                           | Required |
@@ -490,10 +496,27 @@ ALWI void typecast_tile(uint32_t idst) {
 #endif  // ARCH_QUASAR
 }
 
+// clang-format off
 /**
- * Please refer to documentation for any_init.
+ * Initializes state for @ref typecast_tile. Please refer to documentation for any_init.
+ *
+ * Call typecast_tile_init immediately before typecast_tile on Quasar with matching template
+ * arguments: the init programs ADDR_MOD_6, vConstFloatPrgm0 (for Float32/Tf32/Float16 -> Int32),
+ * and SFPLOADMACRO sequence 0, macro templates 4 and 5, and MACRO_CTRL (unless built with
+ * -DDISABLE_SFPLOADMACRO). Any other SFPLOADMACRO-programming init (sigmoid, silu, signbit, exp,
+ * SFPU add, topk_xl) in between overwrites that state; likewise re-run another SFPLOADMACRO op's
+ * init after typecast_tile_init.
+ *
+ * Return value: None
+ *
+ * | Template Parameter  | Description                                                                                       | Type     | Valid Range                 | Default        |
+ * |---------------------|---------------------------------------------------------------------------------------------------|----------|-----------------------------|----------------|
+ * | IN_DTYPE            | Input data format cast to uint32_t                                                                | uint32_t | Must be valid tt::DataFormat| Required       |
+ * | OUT_DTYPE           | Desired output data format cast to uint32_t                                                       | uint32_t | Must be valid tt::DataFormat| Required       |
+ * | is_fp32_dest_acc_en | Whether DST holds 32-bit data; on Quasar selects SFPLOADMACRO load/store modes and must match @ref typecast_tile | bool | true, false | DST_ACCUM_MODE |
  */
-template <uint32_t IN_DTYPE, uint32_t OUT_DTYPE>
+// clang-format on
+template <uint32_t IN_DTYPE, uint32_t OUT_DTYPE, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
 ALWI void typecast_tile_init() {
     constexpr DataFormat in_format = static_cast<DataFormat>(IN_DTYPE);
     constexpr DataFormat out_format = static_cast<DataFormat>(OUT_DTYPE);
@@ -506,7 +529,8 @@ ALWI void typecast_tile_init() {
     constexpr DataFormat effective_output_format = is_mx_format(out_format) ? DataFormat::Float16_b : out_format;
     constexpr bool is_sfpu_no_op = detail::_typecast_is_sfpu_no_op_(effective_input_format, effective_output_format);
     if constexpr (effective_input_format != effective_output_format && !is_sfpu_no_op) {
-        MATH(SFPU_UNARY_INIT(typecast, sfpu::init_typecast));
+        MATH(SFPU_UNARY_INIT_FN(
+            typecast, sfpu::init_typecast, (effective_input_format, effective_output_format, is_fp32_dest_acc_en)));
     }
 #else
     if constexpr (in_format == DataFormat::Float32 && out_format == DataFormat::Float16_b) {
