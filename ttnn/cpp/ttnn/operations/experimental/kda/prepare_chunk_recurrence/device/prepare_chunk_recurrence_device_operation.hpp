@@ -42,7 +42,6 @@ std::vector<Tensor> prepare_chunk_recurrence(
     uint32_t sequence_parallel_axis,
     float gate_scale,
     uint32_t beta_logits_column_offset,
-    uint32_t output_l1_mask,
     uint32_t updates_per_token,
     uint32_t heads_per_group);
 

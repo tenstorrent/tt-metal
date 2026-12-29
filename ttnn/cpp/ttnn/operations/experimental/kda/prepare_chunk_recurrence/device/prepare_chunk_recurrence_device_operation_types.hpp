@@ -18,7 +18,6 @@ struct PrepareChunkRecurrenceParams {
     uint32_t key_dim;
     uint32_t value_dim;
     uint32_t output_bf16_mask = 0;
-    uint32_t output_l1_mask = 0;
     uint32_t updates_per_token = 1;
     uint32_t heads_per_group = 1;
     uint32_t input_value_dim = 0;  // V before the multi-update reader pads it to the state width.

@@ -240,9 +240,10 @@ def test_multi_update_relay_trace(mesh_device, device_params, request, case):
         return out.reshape(chunk, -1)[torch.tensor(order).argsort()[:length]].clone()
 
     cases, users, ends = [], {}, {}
-    # Compare mixed placement against all-DRAM preparation with the same state.
-    chosen = block.scan.preparation_l1_mask
-    block.scan.preparation_l1_mask = 0
+    # Compare L1 and DRAM preparation with the same state.
+    chosen = block.scan.preparation_memory
+    assert chosen == ttnn.L1_MEMORY_CONFIG
+    block.scan.preparation_memory = ttnn.DRAM_MEMORY_CONFIG
     for slot, start, length in chunks:
         if start == 0:
             users[slot] = ref.new_state(max(start + size for _, start, size in chunks))
@@ -273,7 +274,7 @@ def test_multi_update_relay_trace(mesh_device, device_params, request, case):
         cases.append((x, y, snapshots))
         ttnn.deallocate(value)
 
-    block.scan.preparation_l1_mask = chosen
+    block.scan.preparation_memory = chosen
     assert block.scan._affine_relay.cores_per_head == case.RELAY_CORES
     metadata = tuple(ttnn.reshape(device_scalar(mesh, n), (1, 1, 1, 1)) for n in (0, 0, chunk))
     staged = ttnn.clone(cases[0][0])

@@ -252,7 +252,6 @@ def _run(
     memory_config: ttnn.MemoryConfig | None = None,
     compute_kernel_config: ttnn.DeviceComputeKernelConfig | None = None,
     beta_logits_column_offset: int = 0,
-    output_l1_mask: int = 0,
 ) -> list[ttnn.Tensor]:
     with ttnn.manage_config("throw_exception_on_fallback", True):
         return ttnn.experimental.kda.prepare_chunk_recurrence(
@@ -262,7 +261,6 @@ def _run(
             memory_config=memory_config,
             compute_kernel_config=compute_kernel_config,
             beta_logits_column_offset=beta_logits_column_offset,
-            output_l1_mask=output_l1_mask,
         )
 
 
@@ -832,16 +830,16 @@ def test_prepare_chunk_recurrence_rejects_invalid_inputs(
         _run(tuple(inputs), num_heads, beta_logits_column_offset=beta_logits_column_offset)
 
 
-def test_prepare_chunk_recurrence_mixed_l1(device: ttnn.Device) -> None:
+def test_prepare_chunk_recurrence_output_placement(device: ttnn.Device) -> None:
     """The scan may use the same terms with different placements on successive cache hits."""
     case = _UNIT_TEST_CASE
     inputs = _device_inputs(_case_host_inputs(case, seed=52797), device)
     precision = _PRODUCTION_OUTPUT_BF16_MASK
     baseline = _run(inputs, case.num_heads, output_bf16_mask=precision)
-    for mask in (0x11, 0x26, 0x7F, 0, 0x11):
-        outputs = _run(inputs, case.num_heads, output_bf16_mask=precision, output_l1_mask=mask)
-        for i, (actual, expected) in enumerate(zip(outputs, baseline, strict=True)):
-            assert actual.memory_config() == (ttnn.L1_MEMORY_CONFIG if mask & (1 << i) else ttnn.DRAM_MEMORY_CONFIG)
+    for placement in (ttnn.L1_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG):
+        outputs = _run(inputs, case.num_heads, output_bf16_mask=precision, memory_config=placement)
+        for actual, expected in zip(outputs, baseline, strict=True):
+            assert actual.memory_config() == placement
             assert actual.dtype == expected.dtype
             torch.testing.assert_close(ttnn.to_torch(actual), ttnn.to_torch(expected), rtol=0, atol=0)
 
@@ -990,8 +988,6 @@ def test_prepare_chunk_recurrence_multi_update_contract(device: ttnn.Device, exp
 def test_prepare_chunk_recurrence_rejects_invalid_options(device: ttnn.Device, expect_error: Callable) -> None:
     host_inputs = _host_inputs(2, 2, 32, 32)
     inputs = _device_inputs(host_inputs, device)
-    with expect_error(RuntimeError, "L1 mask must name only the seven outputs"):
-        _run(inputs, 2, output_l1_mask=0x80)
     with expect_error(RuntimeError, "num_heads must be positive"):
         _run(inputs, 0)
     for mask in (0x08, 0x40):

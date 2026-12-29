@@ -16,6 +16,7 @@ import ttnn
 from models.demos.deepseek_v3_d_p.tt.kda.config import (
     KDA_CHUNK_SIZE,
     KDA_LOCAL_PREFIX_MEMORY_CONFIG,
+    KDA_MULTI_UPDATE_PREPARATION_L1_BYTES_PER_CORE,
     KDA_OUTPUT_MEMORY_CONFIG,
     KDA_PREP_OUTPUT_BF16_MASK,
     KDA_PREPARATION_L1_BYTES_PER_CORE,
@@ -113,7 +114,6 @@ def _prepare_chunk_terms(
     gate_scale: float,
     beta_logits_column_offset: int,
     memory_config: ttnn.MemoryConfig,
-    output_l1_mask: int = 0,
     updates_per_token: int = 1,
     heads_per_group: int = 1,
 ) -> _PreparedChunks:
@@ -128,7 +128,6 @@ def _prepare_chunk_terms(
         memory_config=memory_config,
         compute_kernel_config=compute_config.preparation,
         output_bf16_mask=KDA_PREP_OUTPUT_BF16_MASK,
-        output_l1_mask=output_l1_mask,
         updates_per_token=updates_per_token,
         heads_per_group=heads_per_group,
         actual_start=actual_start,
@@ -385,15 +384,9 @@ class KDARecurrence:
         value_dim: int,
         batch: int = 1,
         gate_scale: float = 1.0,
-        preparation_l1_mask: int = 0,
-        heads_per_relay_core: int = 2,
         updates_per_token: int = 1,
         heads_per_group: int = 1,
     ) -> None:
-        # Keep selected outputs in interleaved L1 when all seven cannot fit together.
-        if not 0 <= preparation_l1_mask < 1 << 7:
-            raise ValueError("The preparation L1 mask has seven output bits")
-        self.preparation_l1_mask = preparation_l1_mask
         # Preparation multiplies the gate by gate_scale before its cumulative sum.
         self._gate_scale = gate_scale
         preparation = ttnn.init_device_compute_kernel_config(
@@ -474,6 +467,24 @@ class KDARecurrence:
             self._summary_memory = _group_summary_memory_config(
                 device, self._summary_tail, batch * heads * self._groups, key_dim, value_dim
             )
+        # Both scans read the chunk terms chunk by chunk; keeping them in L1 when they fit spares those DRAM reads
+        # and chunk preparation's DRAM writes.
+        preparation_size = preparation_bytes(batch * heads, local_rows // KDA_CHUNK_SIZE, key_dim, value_dim)
+        grid = device.compute_with_storage_grid_size()
+        if updates_per_token > 1:
+            preparation_budget = KDA_MULTI_UPDATE_PREPARATION_L1_BYTES_PER_CORE.get((grid.x, grid.y), 0)
+        elif self._sequence_parallel:
+            preparation_budget = KDA_RELAY_PREPARATION_L1_BYTES_PER_CORE
+        else:
+            preparation_budget = KDA_PREPARATION_L1_BYTES_PER_CORE
+        self.preparation_memory = l1_when_it_fits(device, preparation_size, preparation_budget)
+        terms_in_l1 = self.preparation_memory.buffer_type == ttnn.BufferType.L1
+        if not terms_in_l1:
+            logger.warning(
+                f"KDA chunk terms need {preparation_size // (grid.x * grid.y) // 1024} KiB per core, over the "
+                f"{preparation_budget // 1024} KiB L1 budget; keeping them in DRAM, so chunk "
+                f"preparation and the scan run slower ({heads} heads, {local_rows} rows per device)."
+            )
         # With sequence parallelism the SP prefix is a relay along the SP axis: each rank forwards its successor the
         # entry state (the last rank hands the final state to the first), and the first rank multicasts the chunk's
         # final carry.
@@ -496,24 +507,10 @@ class KDARecurrence:
                 num_links=links,
                 local_rows=local_rows,
                 max_cores=program_config.relay_max_cores,
-                heads_per_relay_core=heads_per_relay_core,
+                # A single compact landing per worker leaves room for the larger multi-update terms.
+                heads_per_relay_core=1 if updates_per_token > 1 and terms_in_l1 else 2,
                 math_fidelity=program_config.affine_prefix_math_fidelity or ttnn.MathFidelity.HiFi3,
             )
-        # Both scans read the chunk terms chunk by chunk; keeping them in L1 when they fit spares those DRAM reads
-        # and chunk preparation's DRAM writes.
-        preparation_size = preparation_bytes(batch * heads, local_rows // KDA_CHUNK_SIZE, key_dim, value_dim)
-        preparation_budget = (
-            KDA_PREPARATION_L1_BYTES_PER_CORE if self._affine_relay is None else KDA_RELAY_PREPARATION_L1_BYTES_PER_CORE
-        )
-        self._preparation_memory = l1_when_it_fits(device, preparation_size, preparation_budget)
-        if self._preparation_memory.buffer_type != ttnn.BufferType.L1 and not self.preparation_l1_mask:
-            grid = device.compute_with_storage_grid_size()
-            logger.warning(
-                f"KDA chunk terms need {preparation_size // (grid.x * grid.y) // 1024} KiB per core, over the "
-                f"{preparation_budget // 1024} KiB L1 budget; keeping them in DRAM, so chunk "
-                f"preparation and the scan run slower ({heads} heads, {local_rows} rows per device)."
-            )
-        if self._sequence_parallel:
             self._execute = self._run_sp
         elif grouped:
             self._execute = self._run_grouped
@@ -572,8 +569,7 @@ class KDARecurrence:
             sequence_parallel_axis=self._sequence_parallel_axis,
             gate_scale=self._gate_scale,
             beta_logits_column_offset=beta_logits_column_offset,
-            memory_config=self._preparation_memory,
-            output_l1_mask=self.preparation_l1_mask,
+            memory_config=self.preparation_memory,
             updates_per_token=self.updates_per_token,
             heads_per_group=self.heads_per_group,
         )
