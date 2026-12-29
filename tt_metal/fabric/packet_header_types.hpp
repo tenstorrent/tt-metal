@@ -21,6 +21,7 @@
 #include <tt_stl/assert.hpp>
 
 #include "tt_metal/hw/inc/hostdev/fabric_edm_packet_header.hpp"
+#include "tt_metal/hw/inc/hostdev/fabric_a2a_packet_header.hpp"
 
 namespace tt::tt_fabric {
 
@@ -82,15 +83,22 @@ constexpr uint32_t compute_2d_pkt_hdr_route_buffer_size(uint32_t required_bytes)
 
 // Which packet header a run uses, as FabricContext chose it: the routing mode, and the template argument of that mode's
 // header. A 1D run uses LowLatencyPacketHeaderT<extension_words>, and a 2D run uses
-// HybridMeshPacketHeaderT<route_buffer_size>. The field for the other mode is ignored.
+// HybridMeshPacketHeaderT<route_buffer_size>. An all-to-all run uses AllToAllPacketHeader without a template argument.
 struct PacketHeaderConfig {
     bool is_2d = false;
+    bool is_all_to_all = false;
     uint32_t extension_words = 0;    // 1D
     uint32_t route_buffer_size = 0;  // 2D
 
     // Whether this config and other name the same header type: the same routing mode, and the same template argument
-    // for that mode. The other mode's field isn't compared, since neither config uses it.
+    // for that mode, if any. Fields for inactive modes are ignored.
     constexpr bool picks_same_header(const PacketHeaderConfig& other) const {
+        if (is_all_to_all != other.is_all_to_all) {
+            return false;
+        }
+        if (is_all_to_all) {
+            return true;
+        }
         if (is_2d != other.is_2d) {
             return false;
         }
@@ -117,7 +125,9 @@ inline constexpr auto ROUTER_RING_BUFFER_PACKET_HEADER_TYPES =
     }(std::make_index_sequence<PKT_HDR_1D_EXTENSION_WORDS.size()>{},
       std::make_index_sequence<PKT_HDR_2D_ROUTE_BUFFER_SIZES.size()>{});
 
-inline constexpr auto PACKET_HEADER_TYPES = ROUTER_RING_BUFFER_PACKET_HEADER_TYPES;
+inline constexpr auto PACKET_HEADER_TYPES = std::tuple_cat(
+    ROUTER_RING_BUFFER_PACKET_HEADER_TYPES,
+    std::tuple{PacketHeaderType<AllToAllPacketHeader>{{.is_all_to_all = true}}});
 
 }  // namespace detail
 
