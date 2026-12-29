@@ -12,15 +12,8 @@
 
 #include <tt-metalium/vocabulary/device_types.hpp>
 
-// Matches whichever name the UMD in use defines, without including it here. Becomes a plain forward declaration
-// of SystemMemoryBuffer once tt-metal moves to that name (tenstorrent/tt-umd#3904).
 namespace tt::umd {
-#if __has_include(<tt-umd/system_memory/system_memory_buffer.hpp>)
 class SystemMemoryBuffer;
-using SysmemBuffer = SystemMemoryBuffer;
-#else
-class SysmemBuffer;
-#endif
 }  // namespace tt::umd
 
 namespace tt::tt_metal {
@@ -82,12 +75,12 @@ public:
     PinnedMemory& operator=(const PinnedMemory&) = delete;
 
     /**
-     * @brief Get the underlying SysmemBuffer for a specific device
+     * @brief Get the underlying SystemMemoryBuffer for a specific device
      * @param device_id The device ID to get the buffer for
-     * @return Reference to the SysmemBuffer
+     * @return Reference to the SystemMemoryBuffer
      */
-    tt::umd::SysmemBuffer& get_buffer(ChipId device_id);
-    const tt::umd::SysmemBuffer& get_buffer(ChipId device_id) const;
+    tt::umd::SystemMemoryBuffer& get_buffer(ChipId device_id);
+    const tt::umd::SystemMemoryBuffer& get_buffer(ChipId device_id) const;
 
     /**
      * @brief Get host pointer to the shared pinned memory

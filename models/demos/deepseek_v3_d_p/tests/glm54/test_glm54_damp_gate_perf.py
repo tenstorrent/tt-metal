@@ -3,10 +3,11 @@
 
 """Time one GLM-5.4 damp gate on a 5,120-token chunk. Each chunk runs two gates.
 
-Only the scalar gate has host-time targets. The production gate width is unknown (A1),
-so per-channel timings and the per-op device breakdown are informational.
-Both widths require traced and eager outputs to agree at PCC >= 0.9999.
+Average back-to-back trace replays to amortize launch and synchronization overhead.
+The per-op device breakdown is informational. Traced and eager outputs must agree at PCC >= 0.9999.
 """
+
+import time
 
 import pytest
 import torch
@@ -21,25 +22,27 @@ from models.demos.deepseek_v3_d_p.tests.measure.report import report_timings
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import BOX, CHUNK_TOKENS
 from models.demos.deepseek_v3_d_p.tt.glm54.damp_gate import TtDampGate
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
+from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
 from tt_py_test_utils_common.measure.timing import free
-from tt_py_test_utils_common.measure.trace import measure_host
+from tt_py_test_utils_common.measure.trace import TracedStep, measure_host
 from tt_py_test_utils_common.perf.cpu_clock import hold_full_cpu_clock
 from tt_py_test_utils_common.realtime_profiler_utils import profile_realtime_program_merged, require_realtime_profiler
 
 GATES_PER_CHUNK = 2  # gate 1 on G1, gate 2 on G2
 INPUT_SEED = 7
 _WARMUP = 3  # Warm the program cache before profiling.
-CASES = {"scalar": "glm_5_4-damp_gate_scalar", "per_channel": "glm_5_4-damp_gate_per_channel"}
+_TRACED_SAMPLES, _REPLAYS = 5, 20  # Each traced sample is the mean of _REPLAYS replays.
+CASE = "glm_5_4-damp_gate_scalar"
 SCENARIO = f"chunk{CHUNK_TOKENS}"
-# Fastest (untraced, traced) ms per mode across two local 14 kW Galaxy runs. Earlier untraced runs varied by 6.7%.
-_TARGETS_MS = {"Galaxy": {CASES["scalar"]: (0.795, 0.497)}}
+# 14 kW Galaxy targets in milliseconds (untraced, traced).
+_TARGETS_MS = {"Galaxy": {CASE: (0.650, 0.106)}}
 PERF_TARGETS_MS = {
     (case, box, SCENARIO, mode): ms
     for box, rows in _TARGETS_MS.items()
     for case, row in rows.items()
     for mode, ms in zip(MODES, row)
 }
-MARGIN_OVERRIDES = {(CASES["scalar"], "Galaxy", SCENARIO, "untraced"): 0.08}
+MARGIN_OVERRIDES = {(CASE, "Galaxy", SCENARIO, "untraced"): 0.08}
 # First match wins. Count the norm's stats all-gather under norm.
 _STAGES = (
     ("norm", ("rmsnorm", "rms_norm", "layernorm", "layer_norm", "pre_all_gather", "post_all_gather")),
@@ -53,7 +56,7 @@ def _stage(kernel_sources) -> str:
     for stage, needles in _STAGES:
         if any(n in text for n in needles):
             return stage
-    return "mix"  # add, sigmoid, typecast, subtract, multiply
+    return "mix"  # sum, add + sigmoid, lerp
 
 
 def _inputs(hidden):
@@ -87,7 +90,21 @@ def _op_times(mesh_device, step):
     return ops
 
 
-@pytest.mark.parametrize("width", ["scalar", "per_channel"])
+def _traced_ms(mesh_device, step):
+    """Host ms per replay: _TRACED_SAMPLES means over _REPLAYS back-to-back replays through one sync."""
+    samples = []
+    with TracedStep(mesh_device, step) as traced:
+        traced.capture()
+        traced.replay()
+        for _ in range(_TRACED_SAMPLES):
+            t0 = time.perf_counter()
+            for _ in range(_REPLAYS):
+                traced.replay(sync=False)
+            ttnn.synchronize_device(mesh_device)
+            samples.append((time.perf_counter() - t0) / _REPLAYS * 1e3)
+    return samples
+
+
 @pytest.mark.parametrize(
     "mesh_device, device_params",
     [
@@ -104,11 +121,12 @@ def _op_times(mesh_device, step):
     indirect=["mesh_device", "device_params"],
 )
 @pytest.mark.timeout(900)
-def test_glm54_damp_gate_perf(request, mesh_device, device_params, width):
+def test_glm54_damp_gate_perf(request, mesh_device, device_params):
+    require_high_power("GLM-5.4 damp gate perf")
     require_realtime_profiler("the damp gate per-op device times")
     config = glm_5_4_hf_config()
     hidden = config.hidden_size
-    gate_weights = synthetic_gates(hidden, 1, seed=GLM54_SYNTHETIC_SEED, per_channel=width == "per_channel")[0]
+    gate_weights = synthetic_gates(hidden, 1, seed=GLM54_SYNTHETIC_SEED)[0]
     tt_gate = TtDampGate(
         mesh_device,
         gate_weights,
@@ -125,7 +143,7 @@ def test_glm54_damp_gate_perf(request, mesh_device, device_params, width):
 
     clock = hold_full_cpu_clock()
     request.addfinalizer(clock.restore)
-    label = f"damp gate {width} (width {tt_gate.width}) 8x4 chunk {CHUNK_TOKENS}"
+    label = f"damp gate 8x4 chunk {CHUNK_TOKENS}"
     print(f"{label} host: {clock.status}")
 
     for _ in range(_WARMUP):
@@ -143,7 +161,8 @@ def test_glm54_damp_gate_perf(request, mesh_device, device_params, width):
         + f"; total {sum(by_stage.values()) / 1e3:.1f}"
     )
 
-    untraced, traced, trace_pcc = measure_host(mesh_device, step)
+    untraced, _, trace_pcc = measure_host(mesh_device, step)
+    traced = _traced_ms(mesh_device, step)
 
     def chunk_metrics(mode, measured):
         per_chunk = GATES_PER_CHUNK * measured
@@ -152,16 +171,15 @@ def test_glm54_damp_gate_perf(request, mesh_device, device_params, width):
 
     results = report_timings(
         label,
-        key=(CASES[width], BOX.name, SCENARIO),
+        key=(CASE, BOX.name, SCENARIO),
         samples={"untraced": untraced, "traced": traced},
         targets=PERF_TARGETS_MS,
         margins=MARGIN_OVERRIDES,
-        run_name=f"{CASES[width].replace('-', '_')}_{BOX.name.lower()}",
+        run_name=f"{CASE.replace('-', '_')}_{BOX.name.lower()}",
         mode_metrics=chunk_metrics,
         metadata={
             "mesh": "8x4",
             "chunk_tokens": CHUNK_TOKENS,
-            "width": tt_gate.width,
             "fabric": device_params["fabric_config"].name,
             "stage_us": {k: v / 1e3 for k, v in by_stage.items()},
             "trace_pcc": trace_pcc,

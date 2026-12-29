@@ -199,6 +199,9 @@ def _params(cases):
     return out
 
 
+pytestmark = pytest.mark.usefixtures("moe_block_mesh_reset")
+
+
 def _parametrize(cases):
     return pytest.mark.parametrize(
         "case, mesh_device, device_params", _params(cases), indirect=["mesh_device", "device_params"]
@@ -541,12 +544,12 @@ def test_moe_block_skew(case, mesh_device, device_params):
     head_block = run.ffn._block(case.chunk, run.F)
 
     # Phase 1: eager forward, zero-recompile check, routing verification, and sampled accuracy.
-    eager_bits = {}
+    det = {preset: DeterminismMarker(mesh_device) for preset in SKEW_ALL_ROUTINGS}  # (each: eager output first)
     wall_eager = {}
 
     t_u0 = time.perf_counter()
     y_u = run()
-    eager_bits["uniform"] = _to_host(y_u, mesh_device, case.chunk, H, case).to(torch.bfloat16).view(torch.int16).clone()
+    det["uniform"].add({"y": y_u})
     ttnn.deallocate(y_u)
     assert mesh_device.num_program_cache_entries() == base_cache_entries
     wall_eager["uniform"] = (0.0, time.perf_counter() - t_u0, 0.0)
@@ -561,6 +564,7 @@ def test_moe_block_skew(case, mesh_device, device_params):
         _copy_x(x_skew, run.x_tt, mesh_device, case, H)
         y_tt = run()
         y_host = _to_host(y_tt, mesh_device, case.chunk, H, case)
+        det[preset].add({"y": y_tt})
         ttnn.deallocate(y_tt)
         assert torch.isfinite(y_host).all(), f"{case.id} {preset}: non-finite outputs"
 
@@ -570,7 +574,6 @@ def test_moe_block_skew(case, mesh_device, device_params):
         ), f"{case.id} {preset}: program cache grew from {base_cache_entries} to {cache_entries} (recompiled!)"
         counts = _routing_counts(head_block.last_head, E, chips)
         _check_skew_counts(preset, counts, f"{case.id} {preset}")
-        eager_bits[preset] = y_host.to(torch.bfloat16).view(torch.int16).clone()
         t_eag = time.perf_counter() - t_e0
 
         t_r0 = time.perf_counter()
@@ -622,10 +625,8 @@ def test_moe_block_skew(case, mesh_device, device_params):
             e2e_ns, t_ops, min_freq = traced_block_device_times(mesh_device, tid, PERF_RUNS)
             for rep in range(SKEW_DET_REPLAYS):
                 ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=True)
-                y_rep_bits = _to_host(y_tr, mesh_device, case.chunk, H, case).to(torch.bfloat16).view(torch.int16)
-                assert torch.equal(
-                    eager_bits[preset], y_rep_bits
-                ), f"{case.id} {preset}: traced replay {rep} differs from eager output"
+                det[preset].add({"y": y_tr})
+                assert not det[preset].differ, f"{case.id} {preset}: traced replay {rep} differs from eager output"
             t_perf = time.perf_counter() - t_pf0
             e2e_us = median_us(e2e_ns)
             measured_e2e[preset] = e2e_us
@@ -642,10 +643,10 @@ def test_moe_block_skew(case, mesh_device, device_params):
         t_rr0 = time.perf_counter()
         _copy_x(x_by_routing["uniform"], run.x_tt, mesh_device, case, H)
         ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=True)
-        y_uniform_again = _to_host(y_tr, mesh_device, case.chunk, H, case).to(torch.bfloat16).view(torch.int16)
-        assert torch.equal(
-            eager_bits["uniform"], y_uniform_again
-        ), f"{case.id}: uniform replay after skewed routings differs from initial uniform output"
+        det["uniform"].add({"y": y_tr})
+        assert not det[
+            "uniform"
+        ].differ, f"{case.id}: uniform replay after skewed routings differs from initial uniform output"
         t_reroute = time.perf_counter() - t_rr0
     finally:
         if tid is not None:
@@ -713,34 +714,35 @@ BLOCK_US = {
     "glm53-4x4-y-10240": (1232.1, 607.3, 2015.9, 190.0),
     "glm53-4x4-y-5120": (534.4, 320.2, 1178.1, 100.8),
     "glm53-8x4-10240": (343.0, 385.8, 1273.6, 78.2),  # (moe_head: a local run)
+    # Streaming tail medians on Blackhole Galaxy (Blaze 51801096869 for Kimi, local for GLM).
     # GLM-5.3 and Kimi K3 8x4 5k dispatch medians are from Blaze prefill CI run 49167290917.
     # Other GLM-5.3 8x4 5k timings are the mean of two runs on a 14 kW Galaxy.
-    "glm53-8x4-5120": (189.8, 165.7, 689.3, 68.3),
+    "glm53-8x4-5120": (189.8, 165.7, 689.3, 49.0),
     # GLM packed 4x4 head medians from five traced replays on a 14 kW Galaxy.
-    "glm53-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (598.0, 446.4, 1382.6, 154.2),
-    "glm53-xy4-2560": (160.4, 135.3, 871.6, 52.2),
-    "glm53-xy4-5120-packed-2560@0-2560@2560": (301.0, 241.7, 970.1, 84.4),
+    "glm53-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (598.0, 446.4, 1382.6, 97.0),
+    "glm53-xy4-2560": (160.4, 135.3, 871.6, 35.0),
+    "glm53-xy4-5120-packed-2560@0-2560@2560": (301.0, 241.7, 970.1, 71.0),
     "kimi_k3-4x4-y-10240": (1180.0, 520.2, 3100.7, 248.5),
     "kimi_k3-4x4-y-2560": (578.7, 155.3, 2727.1, 152.3),
     "kimi_k3-4x4-y-5120": (1177.8, 287.5, 2772.4, 251.5),
     "kimi_k3-4x4-y-7680": (585.4, 363.5, 2867.4, 143.9),
     "kimi_k3-8x4-10240": (870.3, 324.8, 1686.2, 248.0),
-    "kimi_k3-8x4-5120": (414.4, 127.5, 1274.9, 130.2),  # (moe_tail: 137.9 us uncapped, 151.2 us on an 8 kW CI Galaxy)
+    "kimi_k3-8x4-5120": (414.4, 127.5, 1274.9, 75.0),
     "kimi_k3-8x4-5120-weka-L1": (427.1, 203.2, 1542.2, 163.3),
     # K3 packed 4x4 head medians from five traced replays on a 14 kW Galaxy.
     "kimi_k3-xy4-10240": (1350.7, 357.6, 3163.6, 394.3),
     # (K3 packed 10k combine: the mean of three CI hosts, 2783 - 3059 us)
-    "kimi_k3-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (994.0, 278.0, 2957.4, 399.3),
+    "kimi_k3-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (994.0, 278.0, 2957.4, 185.0),
     "kimi_k3-xy4-2560": (374.9, 118.0, 2755.0, 127.0),
     "kimi_k3-xy4-5120": (650.3, 199.4, 2810.7, 216.4),
-    "kimi_k3-xy4-5120-packed-2560@0-2560@2560": (486.0, 145.7, 2432.6, 219.0),
+    "kimi_k3-xy4-5120-packed-2560@0-2560@2560": (486.0, 145.7, 2432.6, 115.0),
     # Mistral Large 4 dispatch: 35 BFP8 replays on Blackhole 4x4 line x ring, 6,208-byte payload.
-    # Mistral Large 4 head: median of 35 traced replays on Blackhole 4x4 line x ring, 2026-12-19.
+    # Mistral Large 4 head and tail: medians of 35 traced replays on Blackhole 4x4 line x ring, 2026-12-19.
     # (Other ops: midpoints of 14 runs on one 130 W Galaxy (14 kW class), 7 per 4x4 tray half,
     # 2026-12-11 (see BAND_MARGINS). Host-bound: routed_experts_combine read 1287.4 us on another Galaxy (2026-12-07)
     # and GLM-5.3's combine +8.4% between the same two hosts, with no MoE block change)
-    "mistral_large_4_stage-4x4-2560": (248.7, 94.9, 1400.4, 58.1),
-    "kimi_k3_1-xy4-2560": (274.7, 78.8, 2308.5, 126.4),
+    "mistral_large_4_stage-4x4-2560": (248.7, 94.9, 1400.4, 41.2),
+    "kimi_k3_1-xy4-2560": (274.7, 78.8, 2308.5, 71.0),
     "kimi_k3_1-xy4-5120-packed-2560@0-2560@2560": (490.2, 190.6, 2691.2, 216.8),
     "kimi_k3_1-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (1003.5, 361.2, 2973.0, 392.2),
     "minimax_m4-8x4-5120": (302.2, 194.3, 1746.7, 66.9),

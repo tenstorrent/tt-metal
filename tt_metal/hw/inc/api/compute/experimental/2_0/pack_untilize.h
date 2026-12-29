@@ -91,6 +91,7 @@ ALWI void pack_untilize_block(
         "pack_untilize_block: block_rt_dim > 1 is not supported (no in/out row stride; would re-read "
         "and overwrite the first row).");
     LLK_ASSERT(detail::contiguous(out), "pack_untilize_src_to_dest_block: contiguous out only");
+    LLK_ASSERT(block_ct_dim == 1 || contiguous(in), "pack_untilize_block: contiguous in only");
     for (std::uint32_t r = 0; r < block_rt_dim; ++r) {
         tile_regs_acquire();
         for (std::uint32_t c = 0; c < block_ct_dim; ++c) {
@@ -275,6 +276,7 @@ ALWI void pack_untilize_dest_block(
         dense || llk_block_fits_dest<DST_ACCUM_MODE, block_rt_dim * block_ct_dim + tile_dst_ct_offset>(),
         "pack_untilize_dest_block: block exceeds the Dest section.");
     LLK_ASSERT(detail::contiguous(out), "pack_untilize_dest_block: contiguous out only");
+    LLK_CHECK_INIT_BASE(PACK, PACK0, out);
     PACK((llk_pack_untilize<
           LLKOperand<OutFormat, OutShape>::descriptor,
           DST_ACCUM_MODE,

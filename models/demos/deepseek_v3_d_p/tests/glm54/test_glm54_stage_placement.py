@@ -144,6 +144,7 @@ def test_release_checkpoint_loads_its_gates_and_cache(tmp_path, monkeypatch, exp
         "loop_layers": 28,
         "loop_cycles": 2,
         "loop_swa_window": 128,
+        "rope_parameters": {"mrope_section": [10, 11, 11]},
     }
     release = {"model_type": "glm_loop", "text_config": text}
     if model == "GLM-5.4":
@@ -161,6 +162,7 @@ def test_release_checkpoint_loads_its_gates_and_cache(tmp_path, monkeypatch, exp
     adapter = GLM54Adapter()
     config = adapter.load_hf_config()
     assert adapter.hf_model_path == str(tmp_path)
+    assert config.mrope_section == (10, 11, 11)
     assert adapter.hf_repo_id == f"zai-org/{model}"
     assert adapter.ttnn_cache_default == f"/mnt/weka/model-cache/scratch/zai-org/{model}-Cache/{model}-Cache-prefill"
     assert config.quantization_config == release.get("quantization_config")
@@ -241,8 +243,6 @@ def test_explicit_glm53_checkpoint_uses_synthetic_seed_gates(monkeypatch, tmp_pa
 
 
 class _Gate:
-    width = 1
-
     def __init__(self, mesh_device, weights, **_):
         self.weights = weights
 
@@ -291,6 +291,7 @@ def test_mtp_completion_follows_all_passes(schedule, traced, last_pos):
     model.is_first_rank, model.is_last_rank = False, True
     model.is_chunked, model.indexed_rope = True, object()
     model.padding_side, model.norm = "right", None
+    model.media_refs_hook, model.traces_media = None, False
     model._run_layers = lambda *args, **kwargs: (object(), None)
     acks = []
 
@@ -314,21 +315,24 @@ def test_mtp_completion_follows_all_passes(schedule, traced, last_pos):
     assert acks == [106]
 
 
-def test_sliding_window_cache_transfer_and_prefix_presend_boundaries(monkeypatch):
+def test_sliding_window_and_bank_a_presend_boundaries(monkeypatch):
     from models.demos.deepseek_v3_d_p.tt.glm54.transformer import TtGlm54Transformer
 
     model = TtGlm54Transformer.__new__(TtGlm54Transformer)
     model._model_config = glm_5_4_hf_config()
     model.steps, _ = _stage(monkeypatch, 26, 28, (2,))
     transfers = {k for k in range(len(model.steps)) if model._consecutive_pass2(k)}
-    sends = {k for k in range(len(model.steps)) if model._pass2_presends_next(k)}
     assert transfers == set(range(27))
-    assert transfers - sends == {3, 7, 11, 15, 19, 23}
-    assert len(sends) == 21
+    model.first_layer_idx = 26
+    plans = {group: object() for group in range(7)}
+    for i in range(28):
+        target = model._bank_a(26 + i, plans)
+        assert target.cache_layer_idx == i
+        assert target.plan is plans[i // 4]
+        assert target.parity == (0 if i % 2 == 0 else None)
     for successor in (LoopStep("gate", 2), LoopStep("layer", 1, 27), LoopStep("layer", 2, 28)):
         model.steps = [LoopStep("layer", 2, 26), successor]
         assert not model._consecutive_pass2(0)
-        assert not model._pass2_presends_next(0)
 
 
 def test_transformer_handoff_roles():
