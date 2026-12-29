@@ -152,11 +152,11 @@ constexpr std::uint32_t pack_word(const hal::cfg::Sec s, const Pack& m)
 } // namespace detail
 
 /**
- * @brief Program math ADDR_MOD slot Slot with M: one SETC16 per word (SrcA|SrcB, Dest|Fidelity, Bias), each fully
- *        specified, as addr_mod_t::set(). The bias counter is always zero.
+ * @brief Program math ADDR_MOD slot Slot with M, optionally skipping the unused Bias word (Blackhole never sets a
+ *        nonzero bias increment).
  */
-template <hal::AddressModifier Slot, Math M>
-inline void set()
+template <hal::AddressModifier Slot, Math M, bool WriteBias = true>
+inline void set_with_bias()
 {
     namespace cfg                = hal::cfg;
     constexpr cfg::Sec S         = detail::section<Slot>;
@@ -164,7 +164,46 @@ inline void set()
     constexpr std::uint32_t dest = detail::dest_word(S, M);
     cfg::write<cfg::Access::TensixCfgUnit, cfg::AddrMod[cfg::SrcA].Incr>(hal::to_underlying(S), src);
     cfg::write<cfg::Access::TensixCfgUnit, cfg::AddrMod[cfg::Dest].Incr>(hal::to_underlying(S), dest);
-    cfg::write<cfg::Access::TensixCfgUnit, cfg::AddrMod[cfg::Bias].Incr>(hal::to_underlying(S), 0);
+    if constexpr (WriteBias)
+    {
+        cfg::write<cfg::Access::TensixCfgUnit, cfg::AddrMod[cfg::Bias].Incr>(hal::to_underlying(S), 0);
+    }
+}
+
+/**
+ * @brief Program math ADDR_MOD slot Slot with M: one SETC16 per word (SrcA|SrcB, Dest|Fidelity, Bias), each fully
+ *        specified, as addr_mod_t::set(). The bias counter is always zero.
+ */
+template <hal::AddressModifier Slot, Math M>
+inline void set()
+{
+    set_with_bias<Slot, M, true>();
+}
+
+/**
+ * @brief Program math ADDR_MOD slot Slot with M and a runtime Dest increment, optionally skipping the unused Bias word.
+ * @param dest_incr: Dest increment in its 10-bit two's-complement encoding.
+ */
+template <hal::AddressModifier Slot, Math M, bool WriteBias = true>
+inline void set_with_bias(const std::uint32_t dest_incr)
+{
+    namespace cfg               = hal::cfg;
+    constexpr cfg::Sec S        = detail::section<Slot>;
+    constexpr std::uint32_t src = detail::src_word(S, M);
+    cfg::write<cfg::Access::TensixCfgUnit, cfg::AddrMod[cfg::SrcA].Incr>(hal::to_underlying(S), src);
+    cfg::write<cfg::Access::TensixCfgUnit>(
+        // Dest
+        cfg::set<cfg::AddrMod[cfg::Dest].Incr, S>(dest_incr),
+        cfg::set<cfg::AddrMod[cfg::Dest].CR, S, M.dest.cr>(),
+        cfg::set<cfg::AddrMod[cfg::Dest].Clear, S, M.dest.clr>(),
+        cfg::set<cfg::AddrMod[cfg::Dest].CToCR, S, M.dest.c2cr>(),
+        // Fidelity
+        cfg::set<cfg::AddrMod[cfg::Fidelity].Incr, S, M.fidelity.incr>(),
+        cfg::set<cfg::AddrMod[cfg::Fidelity].Clear, S, M.fidelity.clr>());
+    if constexpr (WriteBias)
+    {
+        cfg::write<cfg::Access::TensixCfgUnit, cfg::AddrMod[cfg::Bias].Incr>(hal::to_underlying(S), 0);
+    }
 }
 
 /**
