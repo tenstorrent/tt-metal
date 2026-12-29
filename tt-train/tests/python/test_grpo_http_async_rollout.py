@@ -339,9 +339,9 @@ def test_async_http_rollout_client_missing_weight_version_raises(expect_error):
         thr.join(timeout=5.0)
 
 
-@pytest.mark.parametrize("fresh_device_mesh", [(1, 1)], indirect=True)
+@pytest.mark.requires_device
 def test_async_http_rollout_overlapped_migration_ordering_join_and_commit_failure_on_device(
-    fresh_device_mesh, tmp_path, expect_error
+    tmp_path, expect_error
 ):
     device = ttml.autograd.AutoContext.get_instance().get_device()
     state_lock = threading.Lock()

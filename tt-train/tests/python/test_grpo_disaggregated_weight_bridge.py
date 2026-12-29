@@ -436,10 +436,6 @@ def test_disaggregated_weight_sender_validation_cleanup_and_errors(tmp_path, exp
         with expect_error(RuntimeError, "non-object JSON"):
             sender.send_weights({"w": w}, dst_slot=0)
 
-        mode["val"] = "unsettled"
-        with expect_error(RuntimeError, "settled=False"):
-            sender.send_weights({"w": w}, dst_slot=0)
-
         mode["val"] = "bad_migration_id"
         with expect_error(RuntimeError, "migrationId"):
             sender.send_weights({"w": w}, dst_slot=0)
@@ -447,8 +443,19 @@ def test_disaggregated_weight_sender_validation_cleanup_and_errors(tmp_path, exp
         mode["val"] = "http_500"
         with expect_error(RuntimeError, "HTTP 500"):
             sender.send_weights({"w": w}, dst_slot=0)
+
+        mode["val"] = "unsettled"
+        with expect_error(RuntimeError, "settled=False"):
+            sender.send_weights({"w": w}, dst_slot=0)
+
+        # Unsettled migration fences the publish pad against overwrite and premature close().
+        with expect_error(RuntimeError, "unsettled"):
+            sender.send_weights({"w": w}, dst_slot=0)
+        sender.close()
+        assert sender.send_pads
     finally:
         if sender is not None:
+            sender._unsettled_migration_id = None
             sender.close()
         srv.shutdown()
         srv.server_close()
