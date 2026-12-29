@@ -185,10 +185,11 @@ TEST_F(SdpaRelayAutogradTest, FallsBackToDefaultWhenNoCoreLayoutFits) {
 }
 
 TEST_F(SdpaRelayAutogradTest, MultiPassRelayGradsAreTheOpsGrads) {
-    const Inputs in = make_inputs(8U, 2U, 6144U, 128U);
+    // At 6K the reduced KV traffic can make a resident single pass cheaper on a 120-core grid.
+    constexpr uint32_t seq_len = 12288U;
     const auto plan = ttml::metal::ops::relay_sdpa_bw::device::plan_relay_layout(
         ttml::autograd::ctx().get_device(),
-        6144U,
+        seq_len,
         128U,
         std::nullopt,
         8U,
@@ -196,7 +197,7 @@ TEST_F(SdpaRelayAutogradTest, MultiPassRelayGradsAreTheOpsGrads) {
         std::nullopt,
         2U);
     ASSERT_TRUE(plan.multi_pass());
-    expect_relay_grads_are_the_ops_grads(in, /*is_causal=*/true);
+    expect_relay_grads_are_the_ops_grads(make_inputs(8U, 2U, seq_len, 128U), /*is_causal=*/true);
 }
 
 TEST_F(SdpaRelayAutogradTest, FallsBackToDefaultOnUnsupportedInputs) {
