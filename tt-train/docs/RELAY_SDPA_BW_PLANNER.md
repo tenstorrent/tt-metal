@@ -115,8 +115,9 @@ over `R`. Each query owns its dQ, so dQ needs no reduction.
 
 ## When both causal columns fit in L1
 
-In one causal pass, core `c` visits column `c`, switches to `2C + 1 - c`,
-then returns to `c`. With one slot, that return costs another K/V read and
+In one causal pass, core `c` owns columns `c` and `2C + 1 - c`. Odd cores
+start at `c`, even cores at its partner. Each switches once to the other
+column and then returns. With one slot, that return costs another K/V read and
 a reload of the partial dK/dV. With two slots, the writer prefetches the
 second column one step before the switch. Compute selects the slot by column
 and keeps both gradient sums across consecutive queries of the same KV copy.
@@ -135,8 +136,8 @@ write dK/dV for 33 live tile rows. That costs `4 × 33 × 4 × (2 × 2048 +
 2 × 4096) = 6,488,064` bytes. Including unchanged row traffic, the model
 counts 36,569,088 bytes instead of 52,789,248.
 
-The reader alternates consecutive DRAM pages across the two NoCs. The
-writer does the same for resident columns, starting on the opposite NoC.
+The reader alternates consecutive DRAM pages across the two NoCs. Only
+the dual-column causal writer does the same, starting on the opposite NoC.
 Both paths wait for both NoCs before reusing a buffer. Striping changes
 the route, not the byte count.
 
