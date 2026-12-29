@@ -2309,8 +2309,7 @@ def _serve_request(
         if router is not None:
             router.stop()
 
-    # Finish the completion handshake on every rank before the last rank scans its caches.
-    # A full-depth scan can outlast the router's wait for a peer to stop.
+    # Stop the local router before scanning so a long read cannot delay its shutdown sentinel.
     if output_check.enabled() and runtime.config.is_last_rank:
         kv = kv_caches.kvpe
         num_cache_layers = kv.storage.shape[0] // runtime.config.cache_num_users
