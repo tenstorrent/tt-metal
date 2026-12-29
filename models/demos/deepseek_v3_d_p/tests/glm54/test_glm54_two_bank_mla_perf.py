@@ -3,9 +3,10 @@
 
 """Time one GLM-5.4 pass-2 MLA Block on a 5,120-token chunk (8x4 Galaxy, scaled FP8).
 
-Each full MLA Block builds a joint list. Only the first starts the chunk.
-All shared roles reuse the list and incoming prefix. Only shared_presend
-overlaps attention with sending the next shared MLA Block its prefix.
+Every pass-2 layer skips the indexer. The first layer of each group (first_full or full)
+combines its pass-1 top-k set with the window. Only first_full starts the chunk.
+Shared roles reuse the list and incoming prefix. Group leaders and shared_presend
+overlap attention with sending the next layer its prefix.
 The boundary role prepares the next window without sending a prefix. The last role only saves.
 The shared_presend and boundary timings are informational until calibrated.
 
@@ -52,20 +53,20 @@ from tt_py_test_utils_common.realtime_profiler_utils import profile_realtime_pro
 CASE = {role: f"glm_5_4-two_bank_mla_{role}" for role in (*ROLES, "full")}
 # Scheduled roles on a 14 kW Blackhole Galaxy (8x4), with saved KV reset outside timing.
 # Each row lists (untraced, traced) in ms for 64k and 512k.
-# Synthetic rows use warm and long instead, taking the median of three runs.
+# Synthetic rows use warm and long instead.
+# Traced first_full and full targets use local medians of three batches with Q/KV overlap.
 _TARGETS_MS = {
     "Galaxy": {
-        CASE["first_full"]: (5.817, 1.888, 5.808, 1.995),
+        CASE["first_full"]: (1.831, 1.392, 1.910, 1.454),
         CASE["shared_last"]: (1.441, 1.086, 1.453, 1.048),
     },
 }
-# Capture targets average two local runs or use the midpoint of the local median and Blaze 51029154018.
-# At 512k, traced shared_last for both layers and traced L42 first_full use Blaze 51620258669 directly.
+# Shared layers use the base branch targets, including Blaze 51620258669 for traced shared_last at 512k.
 # L42 at 512k has historically varied by 10.7% for untraced shared_last.
 _REAL_TARGETS_MS = {
-    CASE["first_full"]: {"L58-median": (5.867, 1.952, 6.341, 2.328), "L42-max": (5.961, 2.075, 7.516, 3.544)},
+    CASE["first_full"]: {"L58-median": (1.922, 1.466, 2.302, 1.857), "L42-max": (2.073, 1.625, 3.586, 3.159)},
     CASE["shared_last"]: {"L58-median": (1.413, 1.061, 1.439, 1.005), "L42-max": (1.433, 1.071, None, 1.082)},
-    CASE["full"]: {"L58-median": (2.334, 1.479, 2.729, 1.880), "L42-max": (2.494, 1.614, 4.034, 3.142)},
+    CASE["full"]: {"L58-median": (1.871, 1.415, 2.249, 1.827), "L42-max": (1.995, 1.570, 3.558, 3.105)},
 }
 PERF_TARGETS_MS = {
     (case, box, scenario, mode): ms
