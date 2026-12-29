@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Test for Blackhole SFPU RoPE (sfpu/experimental/ckernel_sfpu_rope.h).
+// Test for SFPU RoPE on Blackhole and Wormhole (sfpu/experimental/ckernel_sfpu_rope.h).
 //
 // The call sequence mirrors what Compute API does.
 // Fused cos/sin supports both 16-bit and FP32 Dest; separate phases use 16-bit Dest.
