@@ -83,6 +83,7 @@ from helpers.test_variant_parameters import (
     DEST_SYNC,
     FAST_MODE,
     FUSED_SORT,
+    INP_FLOAT32,
     ITERATIONS,
     LOOP_FACTOR,
     MATH_OP,
@@ -123,7 +124,8 @@ SUPPORTED_FAST_MODE_OPS = [
 # registered domain in _OP_DOMAIN_REGISTRY; the profiles differ only in how much of the
 # format/mode matrix each op is worth. BROAD_SWEEP_OPS gets the full format matrix, both
 # approximation modes and the multi-block tile shape; STANDARD_SWEEP_OPS is every other
-# registered unary op, on Float16_b + Float32 with approximation off. To opt an op out of
+# registered unary op, on Float16_b + Float32 with approximation off (STANDARD_APPROX_OPS
+# run it on too). To opt an op out of
 # the sweep entirely, list it in sfpu_domains._UNARY_OPS_NOT_SWEPT.
 
 BROAD_SWEEP_OPS = [
@@ -167,6 +169,15 @@ STANDARD_SWEEP_OPS = sorted(
     swept_unary_ops() - set(BROAD_SWEEP_OPS),
     key=lambda op: op.name,
 )
+
+# Standard-profile ops that also run with approximation on: their kernels read APPROX_MODE and
+# perf_eltwise_unary_sfpu.py times both modes.
+STANDARD_APPROX_OPS = [
+    MathOperation.GeluDerivative,
+    MathOperation.I1,
+    MathOperation.Polygamma,
+    MathOperation.Rdiv,
+]
 
 BROAD_FORMATS = input_output_formats(
     [
@@ -262,7 +273,7 @@ def _assert_broad_profile_valid():
 
 # The broad profile sweeps the full float matrix and the Bfp4_b input formats over the
 # same op list — Bfp4_b is a second format axis, not a second op set. The standard
-# profile is bf16/fp32 only, approx mode off, one tile shape.
+# profile is bf16/fp32 only, one tile shape, approx mode off except for STANDARD_APPROX_OPS.
 UNARY_SWEEP_PARAMS = (
     _sweep_params(
         BROAD_FORMATS,
@@ -280,6 +291,12 @@ UNARY_SWEEP_PARAMS = (
         STANDARD_FORMATS,
         STANDARD_SWEEP_OPS,
         [ApproximationMode.No],
+        STANDARD_DIMENSIONS,
+    )
+    + _sweep_params(
+        STANDARD_FORMATS,
+        STANDARD_APPROX_OPS,
+        [ApproximationMode.Yes],
         STANDARD_DIMENSIONS,
     )
 )
@@ -2697,6 +2714,8 @@ def build_eltwise_unary_sfpu_config(
             FUSED_SORT(fused_sort),
             CLAMP_NEGATIVE(clamp_negative),
             DEST_SYNC(dest_sync),
+            # ttnn defines INP_FLOAT32 for a float32 input; build the kernel arm it selects.
+            *([INP_FLOAT32()] if formats.input_format == DataFormat.Float32 else []),
             *([] if shift_amount is None else [SFPU_SHIFT_AMOUNT(shift_amount)]),
             *(
                 []
