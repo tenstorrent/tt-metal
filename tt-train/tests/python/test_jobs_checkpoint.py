@@ -1365,7 +1365,9 @@ def test_checkpoints_record_the_trainer_metrics_and_keep_the_best(hf_dir, tmp_pa
 
     record = Record()
     cfg = job_config(hf_dir, tmp_path, eval_every=2, model_save_interval=1)
-    sft_block(cfg)["checkpoint"].update(resume_state=True, keep_last=1, keep_best=1, best_metric="score", best_mode="max")
+    sft_block(cfg)["checkpoint"].update(
+        resume_state=True, keep_last=1, keep_best=1, best_metric="score", best_mode="max"
+    )
     run_job(TrainingJob([Score(), record], dataset=provider()), cfg)
 
     assert sorted(p.name for p in tmp_path.iterdir()) == ["ckpt-step-1", "ckpt-step-4"], "the best and the newest"

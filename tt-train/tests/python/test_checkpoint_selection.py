@@ -369,3 +369,64 @@ def test_jobs_checkpoints_rotate_val_loss_non_object_json_dedup_and_pre_unlink_v
         ckpts_resume.check_ranking(
             _run_settings(max_steps=15, eval_interval=10), validates=True, total_steps=15, resume_path=str(resume_ckpt)
         )
+    # Already-validated prior checkpoint on disk satisfies check_ranking without raising.
+    _write_job_ckpt(resume_dir, "ckpt-step-10", json.dumps({"step": 10, "metrics": {"val_loss": 0.4, "val_step": 10}}))
+    ckpts_resume.check_ranking(
+        _run_settings(max_steps=15, eval_interval=10), validates=True, total_steps=15, resume_path=str(resume_ckpt)
+    )
+
+    # 5. Edge-case hardening: huge int in select_checkpoints, cyclic/non-mapping trainer.metrics, negative intervals
+    # in validated_save, and rotate_checkpoints validation + keep_last=None, keep_best=1 with older keep.
+    from ttml.trainers.dcp_checkpointing import (
+        recorded_metrics,
+        rotate_checkpoints,
+        select_checkpoints,
+        unrecorded_metric,
+    )
+
+    assert select_checkpoints([(1, 10**400), (2, 0.5)], keep_last=None, keep_best=1) == {2}
+    cyclic: list = []
+    cyclic.append(cyclic)
+    with expect_error(dcp.CheckpointError, "cyclic"):
+        recorded_metrics(SimpleNamespace(metrics={"c": cyclic}))
+    with expect_error(dcp.CheckpointError, "must be a mapping"):
+        recorded_metrics(SimpleNamespace(metrics=[1, 2]))
+    assert unrecorded_metric(SimpleNamespace(metrics=42), "val_loss") is None
+    assert not validated_save(-5, False, 5, False, 10)
+    assert not validated_save(5, False, -5, False, 10)
+    assert not validated_save(-2, False, 0, True, 10)
+
+    older_dir = tmp_path / "older_keep_best"
+    p1 = _write_job_ckpt(older_dir, "ckpt-step-1", json.dumps({"metrics": {"val_loss": 0.9, "val_step": 1}}))
+    p2 = _write_job_ckpt(older_dir, "ckpt-step-2", json.dumps({"metrics": {"val_loss": 0.1, "val_step": 2}}))
+    p4 = _write_job_ckpt(older_dir, "ckpt-step-4", json.dumps({"metrics": {"val_loss": 0.8, "val_step": 4}}))
+    with expect_error(ValueError, "mode must be"):
+        rotate_checkpoints(
+            [(1, p1), (2, p2), (4, p4)],
+            keep_last=1,
+            keep_best=1,
+            best_metric="val_loss",
+            best_mode="bogus",  # type: ignore[arg-type]
+            read_metrics=lambda p: json.loads((Path(p) / TRAINER_STATE).read_text())["metrics"],
+            keep=p1,
+        )
+    with expect_error(ValueError, "keep_best"):
+        rotate_checkpoints(
+            [(1, p1), (2, p2), (4, p4)],
+            keep_last=1,
+            keep_best=-1,
+            best_metric="val_loss",
+            best_mode="min",
+            read_metrics=lambda p: json.loads((Path(p) / TRAINER_STATE).read_text())["metrics"],
+            keep=p1,
+        )
+    rotate_checkpoints(
+        [(1, p1), (2, p2), (4, p4)],
+        keep_last=None,
+        keep_best=1,
+        best_metric="val_loss",
+        best_mode="min",
+        read_metrics=lambda p: json.loads((Path(p) / TRAINER_STATE).read_text())["metrics"],
+        keep=p1,
+    )
+    assert sorted(p.name for p in older_dir.iterdir()) == ["ckpt-step-1", "ckpt-step-2"]
