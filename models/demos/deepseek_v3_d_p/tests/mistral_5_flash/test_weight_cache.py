@@ -47,7 +47,8 @@ def test_published_cache_is_read_only(tmp_path, monkeypatch, expect_error):
     from models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_5_flash import FlashAdapter
 
     adapter = FlashAdapter()
-    assert adapter.ttnn_cache_default == str(weight_cache.SHARED_ROOT / "prefill")
+    monkeypatch.delenv("PREFILL_TTNN_CACHE", raising=False)
+    assert adapter.weight_cache_path((4, 4)) == weight_cache.SHARED_ROOT / "prefill/mistral_5_flash/4x4_sp0"
     monkeypatch.setattr(weight_cache, "SHARED_ROOT", tmp_path / "shared")
     checkpoint = SimpleNamespace(path=tmp_path, weight_map={})
     folder = weight_cache.SHARED_ROOT / "prefill/mistral_5_flash/4x4_sp0"
@@ -59,7 +60,9 @@ def test_published_cache_is_read_only(tmp_path, monkeypatch, expect_error):
     def load(cache):
         return ttnn.as_tensor(torch.ones(1, 32), dtype=ttnn.bfloat16, cache_file_name=cache / "weight")
 
-    private = tmp_path / "override"
+    monkeypatch.setenv("PREFILL_TTNN_CACHE", str(tmp_path / "override"))
+    private = adapter.weight_cache_path((4, 4))
+    assert private == tmp_path / "override/mistral_5_flash/4x4_sp0"
     with weight_cache.open_weight_cache(private, checkpoint, "blackhole") as cache:
         load(cache)
     folder.parent.mkdir(parents=True)

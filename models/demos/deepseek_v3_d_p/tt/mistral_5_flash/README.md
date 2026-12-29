@@ -32,8 +32,10 @@ F4 uses one additional token-cache slot for scratch. It never exports that slot 
 
 The adapter and [Blaze launcher](../../../common/prefill/runners/ci/run_multirank_pcc.sh) use
 `/mnt/weka/model-cache/scratch/mistralai/Mistral-5-Flash-Cache` by default. Mount it read-only.
-Both stages and both widths use the same 2,861 TTNN tensorbins. No private copy or conversion is
-needed. The native checkpoint at revision `9f04c09b0444936bcae65aff4709310582a5650a` must also
+Both stages share one set of 2,861 TTNN tensorbins. F1 and F4 each load the same 2,781
+files across the two stages. The other 80 are alternate input layouts for the 40 GDP layers.
+No private copy or weight conversion is needed.
+The native checkpoint at revision `9f04c09b0444936bcae65aff4709310582a5650a` must also
 be readable for the parameters outside the tensorbin cache and for identity checks.
 
 | Input relative to the shared root | Consumer |
