@@ -2736,40 +2736,22 @@ void detail::ProgramImpl::deallocate_circular_buffers() {
             // possibly on another thread), so a program can outlive it; its CBs went with it. Pinning its lifetime
             // keeps it and its allocator alive while it is used here without holding a mutex across GraphTracker
             // callbacks.
-            {
-                DeviceLifetime::Pin device_pin;
-                if (lifetime.has_value()) {
-                    device_pin = DeviceLifetime::try_pin(*lifetime);
-                    if (!device_pin) {
-                        continue;
-                    }
-                }
-                auto* device = dynamic_cast<Device*>(const_cast<IDevice*>(idevice));
-                if (device) {
-                    device->unregister_program(this);
-                    // Update locally-allocated CB stats via query (accurate after deallocation)
-                    if (device->get_shm_stats_provider()) {
-                        device->get_shm_stats_provider()->update_from_allocator(device, getpid());
-                    }
+            DeviceLifetime::Pin device_pin;
+            if (lifetime.has_value()) {
+                device_pin = DeviceLifetime::try_pin(*lifetime);
+                if (!device_pin) {
+                    continue;
                 }
             }
-
-            // Snapshot processors and re-pin before each callback: if a synchronous callback closes or destroys the
-            // device on this thread, subsequent processors must not receive the freed IDevice*.
-            const auto& active_processors = tt::tt_metal::GraphTracker::instance().get_processors();
-            if (!active_processors.empty()) {
-                auto processors = active_processors;
-                for (const auto& processor : processors) {
-                    DeviceLifetime::Pin processor_pin;
-                    if (lifetime.has_value()) {
-                        processor_pin = DeviceLifetime::try_pin(*lifetime);
-                        if (!processor_pin) {
-                            break;
-                        }
-                    }
-                    processor->track_deallocate_cb(idevice);
+            auto* device = dynamic_cast<Device*>(const_cast<IDevice*>(idevice));
+            if (device) {
+                device->unregister_program(this);
+                // Update locally-allocated CB stats via query (accurate after deallocation)
+                if (device->get_shm_stats_provider()) {
+                    device->get_shm_stats_provider()->update_from_allocator(device, getpid());
                 }
             }
+            tt::tt_metal::GraphTracker::instance().track_deallocate_cb(idevice);
         }
 
         this->cb_devices_.clear();  // Clear device set after deallocation

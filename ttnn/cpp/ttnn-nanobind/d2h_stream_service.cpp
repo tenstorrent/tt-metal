@@ -73,7 +73,9 @@ void py_module_types(nb::module_& mod) {
             nb::arg("metadata_size_bytes") = 0u,
             nb::arg("parallel_host_read") = true,
             nb::arg("host_read_thread_count") = 0u,
-            nb::arg("metadata_ring") = false)
+            nb::arg("metadata_ring") = false,
+            // Keep the Python MeshDevice wrapper (and through it its MetalEnv) alive as long as the service is alive.
+            nb::keep_alive<1, 2>())
         .def(
             "read_metadata",
             [](tt::tt_metal::D2HStreamService& self) {

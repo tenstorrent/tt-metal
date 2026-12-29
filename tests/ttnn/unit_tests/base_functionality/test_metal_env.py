@@ -457,3 +457,124 @@ def test_is_mock_device_reports_env_var_mock_mode(monkeypatch):
     monkeypatch.setenv("TT_METAL_MOCK_CLUSTER_DESC_PATH", desc_path)
     env = ttnn.MetalEnv()
     assert env.is_mock_device
+
+
+@pytest.mark.parametrize("service_cls", [ttnn.H2DStreamService, ttnn.D2HStreamService])
+def test_stream_service_keeps_mesh_and_env_alive(service_cls):
+    """Dropping the Python mesh wrapper while a stream service is alive must keep its MetalEnv alive."""
+    env = ttnn.MetalEnv(mock_cluster_desc_path="blackhole_P150.yaml")
+    env_ref = weakref.ref(env)
+    mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 1), env=env)
+
+    global_spec = ttnn.TensorSpec(
+        shape=ttnn.Shape([1, 1, 1, 64]),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        buffer_type=ttnn.BufferType.DRAM,
+    )
+    service = service_cls(
+        mesh_device=mesh,
+        global_spec=global_spec,
+        fifo_size_bytes=4096,
+    )
+
+    del env
+    del mesh
+    gc.collect()
+    assert env_ref() is not None
+
+    del service
+    gc.collect()
+    assert env_ref() is None
+
+
+def test_create_submeshes_keeps_env_alive_without_closing():
+    """Dropping parent and submeshes returned by create_submeshes() without closing must keep MetalEnv alive through teardown."""
+    env = ttnn.MetalEnv(mock_cluster_desc_path=MOCK_WORMHOLE_N300)
+    env_ref = weakref.ref(env)
+    mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 2), env=env)
+    submeshes = mesh.create_submeshes(ttnn.MeshShape(1, 1))
+
+    del env
+    del mesh
+    gc.collect()
+    assert env_ref() is not None
+
+    del submeshes
+    gc.collect()
+    assert env_ref() is None
+
+
+def test_get_submeshes_keeps_env_alive_without_closing():
+    """Dropping parent and submeshes returned by get_submeshes() without closing must keep MetalEnv alive through teardown."""
+    env = ttnn.MetalEnv(mock_cluster_desc_path=MOCK_WORMHOLE_N300)
+    env_ref = weakref.ref(env)
+    mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 2), env=env)
+    sub = mesh.create_submesh(ttnn.MeshShape(1, 1), offset=ttnn.MeshCoordinate(0, 0))
+    submeshes = mesh.get_submeshes()
+    assert len(submeshes) == 1
+
+    del sub
+    del env
+    del mesh
+    gc.collect()
+    assert env_ref() is not None
+
+    del submeshes
+    gc.collect()
+    assert env_ref() is None
+
+
+def test_d2d_create_pair_keeps_meshes_and_env_alive_without_closing(expect_error):
+    """Dropping mesh wrappers while D2DStreamService.create_pair endpoints live must keep MetalEnv alive through teardown."""
+    env = ttnn.MetalEnv(mock_cluster_desc_path="blackhole_P300_both_mmio.yaml")
+    env_ref = weakref.ref(env)
+    env.configure_fabric(ttnn.FabricConfig.FABRIC_1D)
+    mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 2), env=env)
+    sender_mesh = mesh.create_submesh(ttnn.MeshShape(1, 1), offset=ttnn.MeshCoordinate(0, 0))
+    receiver_mesh = mesh.create_submesh(ttnn.MeshShape(1, 1), offset=ttnn.MeshCoordinate(0, 1))
+
+    global_spec = ttnn.TensorSpec(
+        shape=ttnn.Shape([1, 1, 32, 512]),
+        dtype=ttnn.uint32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        buffer_type=ttnn.BufferType.DRAM,
+    )
+    mapper_cfg = ttnn.MeshMapperConfig(placements=[ttnn.PlacementReplicate(), ttnn.PlacementReplicate()])
+    worker_cores = ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))
+
+    with expect_error(TypeError, "sender_mesh must be a MeshDevice"):
+        ttnn.D2DStreamService.create_pair(
+            sender_mesh="not_a_mesh",
+            receiver_mesh=receiver_mesh,
+            global_spec=global_spec,
+            mapper=ttnn.create_mesh_mapper(sender_mesh, mapper_cfg),
+            fifo_size_bytes=4096,
+            sender_worker_cores=worker_cores,
+            receiver_worker_cores=worker_cores,
+        )
+
+    sender, receiver = ttnn.D2DStreamService.create_pair(
+        sender_mesh=sender_mesh,
+        receiver_mesh=receiver_mesh,
+        global_spec=global_spec,
+        mapper=ttnn.create_mesh_mapper(sender_mesh, mapper_cfg),
+        fifo_size_bytes=4096,
+        sender_worker_cores=worker_cores,
+        receiver_worker_cores=worker_cores,
+    )
+
+    del env
+    del mesh
+    del sender_mesh
+    del receiver_mesh
+    gc.collect()
+    assert env_ref() is not None
+
+    del sender
+    gc.collect()
+    assert env_ref() is not None
+
+    del receiver
+    gc.collect()
+    assert env_ref() is None
