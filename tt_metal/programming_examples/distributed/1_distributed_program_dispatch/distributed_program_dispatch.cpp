@@ -16,8 +16,9 @@ int main() {
     using namespace tt::tt_metal;
     using namespace tt::tt_metal::distributed;
 
-    examples::require_hardware(MeshShape(2, 4));
-    auto mesh_device = MeshDevice::create(MeshDeviceConfig(MeshShape(2, 4)));
+    const MeshShape mesh_shape(2, 4);
+    examples::require_hardware(mesh_shape);
+    auto mesh_device = MeshDevice::create(MeshDeviceConfig(mesh_shape));
     auto& cq = mesh_device->mesh_command_queue(0);
 
     // In a typical single-device fashion, instantiate a program with

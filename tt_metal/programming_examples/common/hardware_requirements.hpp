@@ -18,7 +18,8 @@
 
 namespace tt::tt_metal::examples {
 
-// Exit code that means "this machine can't run this example". The T3K CI script counts it as skipped.
+// Exit code that means "this machine can't run this example". The pytest reports it as a skip; the T3K CI script
+// treats it as a failure, since a T3K is always 2x4.
 inline constexpr int SKIP_EXIT_CODE = 77;
 
 // Call before opening the mesh (opening a mesh larger than the system fails), and after any fabric setup (this reads

@@ -3,6 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # An example that needs special hardware either runs, or exits 77 with one line saying what it needs.
+# No CI job runs this file yet (the T3K job runs the binaries directly); run it by hand after building with
+# --build-programming-examples.
 
 import os
 import subprocess
@@ -14,6 +16,7 @@ TT_METAL_HOME = Path(os.environ.get("TT_METAL_HOME", Path(__file__).resolve().pa
 SKIP_EXIT_CODE = 77
 
 
+@pytest.mark.timeout(600)
 @pytest.mark.parametrize(
     "example",
     [
