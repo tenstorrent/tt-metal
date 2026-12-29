@@ -120,14 +120,9 @@ Tensor allocate_tensor_on_host(const TensorSpec& tensor_spec, tt::tt_metal::dist
         std::move(distributed_host_buffer), tensor_spec, replicated_over_mesh(device->shape())));
 }
 
-Tensor create_device_tensor(
-    const TensorSpec& tensor_spec,
-    tt::tt_metal::distributed::MeshDevice* mesh_device,
-    std::optional<TensorTopology> tensor_topology) {
-    return create_device_tensor(tensor_spec, mesh_device, std::move(tensor_topology), /*address=*/std::nullopt);
-}
+namespace {
 
-Tensor create_device_tensor(
+Tensor create_device_tensor_impl(
     const TensorSpec& tensor_spec,
     tt::tt_metal::distributed::MeshDevice* mesh_device,
     std::optional<TensorTopology> tensor_topology,
@@ -150,12 +145,32 @@ Tensor create_device_tensor(
         return replicated_over_mesh(mesh_device->shape());
     });
 
-    output = Tensor(allocate_mesh_tensor_on_device_with_topology(*mesh_device, tensor_spec, topology, address));
+    output = Tensor(
+        address.has_value()
+            ? allocate_mesh_tensor_on_device_with_topology(*mesh_device, tensor_spec, topology, *address)
+            : allocate_mesh_tensor_on_device_with_topology(*mesh_device, tensor_spec, topology));
     output = ttnn::set_tensor_id(output);
 
     GraphTracker::instance().track_function_end(output);
 
     return output;
+}
+
+}  // namespace
+
+Tensor create_device_tensor(
+    const TensorSpec& tensor_spec,
+    tt::tt_metal::distributed::MeshDevice* mesh_device,
+    std::optional<TensorTopology> tensor_topology) {
+    return create_device_tensor_impl(tensor_spec, mesh_device, std::move(tensor_topology), /*address=*/std::nullopt);
+}
+
+Tensor create_device_tensor(
+    const TensorSpec& tensor_spec,
+    tt::tt_metal::distributed::MeshDevice* mesh_device,
+    std::optional<TensorTopology> tensor_topology,
+    tt::tt_metal::DeviceAddr address) {
+    return create_device_tensor_impl(tensor_spec, mesh_device, std::move(tensor_topology), address);
 }
 
 }  // namespace ttnn
