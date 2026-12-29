@@ -51,7 +51,7 @@ For the closed-form schedule equations and formal proofs of balance, 1-hop local
 
 1. **Try `Bt` in `{4, 2, 1}`** (block height `Br = 128, 64, 32` tokens, largest first, unless overridden by `block_tiles`):
    - Require exact divisibility `S = 2 · C · Bt · 32` with `C ≥ 2`.
-   - Require all 22 circular buffers (`relay_cb_bytes(Bt, Wt)`) to fit within available core L1.
+   - Require the circular buffers (`relay_cb_bytes(Bt, Wt)`) to fit within available core L1.
 2. **Factor `C` into a rectangle `w × h = C`** (`best_group_shape`):
    - Enumerate all `h ∈ [1, gy]` dividing `C` with `w = C / h ≤ gx`.
    - Maximize group capacity on the grid:
@@ -213,21 +213,21 @@ Key overlap techniques inside the step loop:
 
 ### 5.3 Circular Buffers and L1 Footprint
 
-Every core allocates 23 circular buffers (with 3 aliased seed/output pairs so compute accumulates directly onto the seed buffer in place, zero extra L1 copies, plus a BF16 view `c_11` of the `dQ` packet that only sets the packer format for final gradients). For `Bt = 4, d = 128` (`Wt = 4`, `rowT = 16` tiles):
+Every core allocates 24 circular buffers (with 3 aliased seed/output pairs so compute accumulates directly onto the seed buffer in place, zero extra L1 copies, plus a BF16 view `c_11` of the `dQ` packet that only sets the packer format for final gradients). For `Bt = 4, d = 128` (`Wt = 4`, `rowT = 16` tiles):
 
 | Group | Circular buffers | Format | Size (`Bt=4, d=128`) |
 |---|---|---|---:|
-| Row packet (2-slot ping-pong) | `Q` (`c_0`), `dO` (`c_3`), `dQ` seed/out aliased (`c_15`/`c_17`), packed stats (`c_4`), DRAM stats staging (`c_5`), expanded BF16 stat parts (`c_9, c_13, c_14, c_24, c_29`) | BF16 / FP32 | 402.5 KiB |
+| Row packet (2-slot ping-pong) | `Q` (`c_0`), `dO` (`c_3`), `dQ` seed/out aliased (`c_15`/`c_17`), packed stats (`c_4`), DRAM stats staging (`c_5`), expanded BF16 stat parts (`c_9, c_13, c_14, c_24, c_25, c_29`) | BF16 / FP32 | 419 KiB |
 | Resident column (single-column) | `K` (`c_1`), `V` (`c_2`), `K^T` (`c_16`), `dK` seed/out aliased (`c_18`/`c_20`), `dK` accum (`c_19`), `dV` seed/out aliased (`c_21`/`c_23`), `dV` accum (`c_22`) | BF16 / FP32 | 352 KiB |
 | Score scratch | `P^T` (`c_10`), `dS^T` (`c_12`) | FP32 | 128 KiB |
 | Control & constants | Causal mask (`c_6`), fence/zero (`c_8`), `slot_release` (`c_7`), `stats_ready` (`c_31`) | BF16 / token | 4.25 KiB |
-| **Total** | **23 CBs** | | **886.75 KiB** |
+| **Total** | **24 CBs** | | **903.25 KiB** |
 
 ### 5.4 Transposed Execution and Precision
 
 - **Transposed score layout:** Compute forms `S^T = K · Q^T` and `dP^T = V · dO^T` directly so key/query matmul operands require no extra transpose, and propagates `dQ^T` **tile-transposed** across the entire relay (including inter-streak FP32 DRAM spills). Only a row's final active visit transposes `dQ` back in-place and packs it as BF16 (`transpose_packet_in_place`) before the final DRAM write.
 - **Score normalization:** The wrapper computes `D = rowsum(dO ⊙ O)` and `score_seed = -L · √d` in FP32. The kernel computes `P^T = exp((K · Q^T + score_seed) / √d)`. Keeping the gradient scale out of the seed avoids losing a small logarithmic correction when `|L|` is large. Only the final `dQ` and `dK` tiles are multiplied by `1 / √d`, just before packing to BF16.
-- **Split BF16 statistics:** Each row's FP32 `score_seed` is split into three BF16 parts (`hi + mid + lo`) to preserve its precision before cancellation against the dot product. `-D` is split into two parts (16 significant bits). All parts (320 B per tile row in `c_4`) stay in BF16 (matching `K, V, Q, dO`) and accumulate into FP32 DST via B2D ROW broadcasts without any `FP32 ↔ BF16` SrcB format reconfiguration inside `compute_scores`.
+- **Split BF16 statistics:** Each row's FP32 `score_seed` and `-D` are split into three BF16 parts each (`hi + mid + lo`). The low part of `-D` matters when `dP` nearly cancels `D`: truncating it can produce a nonzero gradient even with only one visible key. All six parts (384 B per tile row in `c_4`) accumulate into FP32 DST via B2D ROW broadcasts without changing the SrcB format inside `compute_scores`.
 - **FP32 gradient accumulators:** Running `dQ, dK, dV` accumulators (`c_15`, `c_19`, `c_22`) stay in FP32 with `fp32_dest_acc_en = true` and `UnpackToDestFp32`, so they pass between L1 and `DEST` at full 32-bit precision without ever going through the 19-bit `Src` register files.
 
 ---

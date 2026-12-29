@@ -44,6 +44,7 @@ constexpr uint32_t cb_seed_lo = cb::kNegLseLo;
 constexpr uint32_t cb_seed_mid = cb::kNegLseMid;
 constexpr uint32_t cb_seed_hi = cb::kNegLseHi;
 constexpr uint32_t cb_neg_d_hi = cb::kNegDHi;
+constexpr uint32_t cb_neg_d_mid = cb::kNegDMid;
 constexpr uint32_t cb_grad_key_seed = cb::kGradKeySeed;
 constexpr uint32_t cb_grad_key_out = cb::kGradKeyOut;
 constexpr uint32_t cb_grad_value_seed = cb::kGradValueSeed;
@@ -62,6 +63,7 @@ void init_constant_tiles() {
     zero_statistic_tiles(cb_seed_hi);
     zero_statistic_tiles(cb_neg_d_hi);
     zero_statistic_tiles(cb_seed_mid);
+    zero_statistic_tiles(cb_neg_d_mid);
     zero_statistic_tiles(cb_seed_lo);
     zero_statistic_tiles(cb_neg_d_lo);
     cb_reserve_back(cb_mask, onetile);
@@ -117,28 +119,32 @@ void expand_statistics(uint32_t block) {
     cb_reserve_back(cb_seed_hi, Bt);
     cb_reserve_back(cb_neg_d_hi, Bt);
     cb_reserve_back(cb_seed_mid, Bt);
-    cb_reserve_back(cb_neg_d_lo, Bt);
+    cb_reserve_back(cb_neg_d_mid, Bt);
     cb_reserve_back(cb_seed_lo, Bt);
+    cb_reserve_back(cb_neg_d_lo, Bt);
     const uint32_t tile_bytes = get_tile_size(cb_seed_hi);
     const uint32_t seed_hi = get_write_ptr(cb_seed_hi);
     const uint32_t neg_d_hi = get_write_ptr(cb_neg_d_hi);
     const uint32_t seed_mid = get_write_ptr(cb_seed_mid);
-    const uint32_t neg_d_lo = get_write_ptr(cb_neg_d_lo);
+    const uint32_t neg_d_mid = get_write_ptr(cb_neg_d_mid);
     const uint32_t seed_lo = get_write_ptr(cb_seed_lo);
+    const uint32_t neg_d_lo = get_write_ptr(cb_neg_d_lo);
     for (uint32_t k = 0; k < Bt; ++k) {
         relay_dataflow::expand_statistic_block(
             block + k * relay_dataflow::kStatBlockBytes,
             seed_hi + k * tile_bytes,
             neg_d_hi + k * tile_bytes,
             seed_mid + k * tile_bytes,
-            neg_d_lo + k * tile_bytes,
-            seed_lo + k * tile_bytes);
+            neg_d_mid + k * tile_bytes,
+            seed_lo + k * tile_bytes,
+            neg_d_lo + k * tile_bytes);
     }
     cb_push_back(cb_seed_hi, Bt);
     cb_push_back(cb_neg_d_hi, Bt);
     cb_push_back(cb_seed_mid, Bt);
-    cb_push_back(cb_neg_d_lo, Bt);
+    cb_push_back(cb_neg_d_mid, Bt);
     cb_push_back(cb_seed_lo, Bt);
+    cb_push_back(cb_neg_d_lo, Bt);
 }
 
 // A DRAM-loaded packet's block is built here from L and D; a forwarded packet's block arrived with it, under the

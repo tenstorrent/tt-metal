@@ -15,6 +15,7 @@
 #include <string>
 #include <ttnn/operations/data_movement/sharded/interleaved_to_sharded/interleaved_to_sharded.hpp>
 #include <ttnn/operations/experimental/reshape/view.hpp>
+#include <utility>
 #include <vector>
 
 #include "autograd/auto_context.hpp"
@@ -107,15 +108,30 @@ ttnn::Tensor relay_empty(
         &ttml::autograd::ctx().get_device());
 }
 
+RelayProblem relay_forward(
+    const ttnn::Tensor& q, const ttnn::Tensor& k, const ttnn::Tensor& v, const ttnn::Tensor& dout) {
+    const auto fw = ttml::metal::sdpa_fw(
+        q, k, v, AttentionMaskType::Causal, std::nullopt, 0.0F, /*return_intermediates=*/true);
+    return {.q = q, .k = k, .v = v, .dout = dout, .out = fw[0].value(), .interm = fw[1].value()};
+}
+
+RelayProblem relay_forward(
+    const xt::xarray<float>& q, const xt::xarray<float>& k, const xt::xarray<float>& v, const xt::xarray<float>& dout) {
+    auto* device = &ttml::autograd::ctx().get_device();
+    return relay_forward(
+        ttml::core::from_xtensor(q, device),
+        ttml::core::from_xtensor(k, device),
+        ttml::core::from_xtensor(v, device),
+        ttml::core::from_xtensor(dout, device));
+}
+
 RelayProblem relay_problem(const RelayShape& s, uint32_t seed, float qk_bound = 1.0F) {
     const std::array<uint32_t, 4> shape{s.B, s.H, s.S, s.d};
     const std::array<uint32_t, 4> key_shape{s.B, relay_key_heads(s), s.S, s.d};
     auto q = relay_upload(shape, seed, -qk_bound, qk_bound);
     auto k = relay_upload(key_shape, seed + 1U, -qk_bound, qk_bound);
     auto v = relay_upload(key_shape, seed + 2U);
-    const auto fw = ttml::metal::sdpa_fw(
-        q, k, v, AttentionMaskType::Causal, std::nullopt, 0.0F, /*return_intermediates=*/true);
-    return {.q = q, .k = k, .v = v, .dout = relay_upload(shape, seed + 3U), .out = fw[0].value(), .interm = fw[1].value()};
+    return relay_forward(q, k, v, relay_upload(shape, seed + 3U));
 }
 
 RelayProblem relay_dummy(uint32_t q_heads, uint32_t kv_heads, uint32_t q_len, uint32_t kv_len, uint32_t d) {
@@ -220,25 +236,28 @@ struct RelayError {
 };
 
 // Worst head: max|got - ref| / max|ref| and ||got - ref|| / ||ref||.
-RelayError relay_error(const xt::xarray<float>& got, const std::vector<double>& ref, std::size_t heads) {
+template <typename Reference>
+RelayError relay_error(const xt::xarray<float>& got, const Reference& ref) {
     constexpr double kInf = std::numeric_limits<double>::infinity();
     RelayError worst;
     if (got.size() != ref.size()) {
         return {kInf, kInf};
     }
+    const std::size_t heads = got.shape()[0] * got.shape()[1];
     const std::size_t n = ref.size() / heads;
     for (std::size_t h = 0; h < heads; ++h) {
         double max_diff = 0.0, max_ref = 0.0, diff_sq = 0.0, ref_sq = 0.0;
         for (std::size_t idx = h * n; idx < (h + 1) * n; ++idx) {
             const double val = static_cast<double>(got.flat(idx));
-            if (!std::isfinite(val)) {
+            const double expected = ref.data()[idx];
+            if (!std::isfinite(val) || !std::isfinite(expected)) {
                 return {kInf, kInf};
             }
-            const double diff = val - ref[idx];
+            const double diff = val - expected;
             max_diff = std::max(max_diff, std::abs(diff));
-            max_ref = std::max(max_ref, std::abs(ref[idx]));
+            max_ref = std::max(max_ref, std::abs(expected));
             diff_sq += diff * diff;
-            ref_sq += ref[idx] * ref[idx];
+            ref_sq += expected * expected;
         }
         worst.max_rel = std::max(worst.max_rel, max_ref == 0.0 ? (max_diff == 0.0 ? 0.0 : kInf) : max_diff / max_ref);
         worst.rel_l2 = std::max(worst.rel_l2, ref_sq == 0.0 ? (diff_sq == 0.0 ? 0.0 : kInf) : std::sqrt(diff_sq / ref_sq));
@@ -250,7 +269,7 @@ std::array<RelayError, 3> relay_errors(
     const HostGrads& got, const std::array<std::vector<double>, 3>& ref, const std::string& label) {
     std::array<RelayError, 3> errors;
     for (std::size_t g = 0; g < 3; ++g) {
-        errors[g] = relay_error(got[g], ref[g], got[g].shape()[0] * got[g].shape()[1]);
+        errors[g] = relay_error(got[g], ref[g]);
         std::cout << label << " " << kGradNames[g] << " max_rel=" << errors[g].max_rel << " rel_l2=" << errors[g].rel_l2
                   << "\n";
     }
@@ -301,8 +320,11 @@ void relay_expect_matches_sdpa_bw(const HostGrads& relay, const HostGrads& legac
             max_abs = std::max(max_abs, diff);
             worst = std::max(worst, ratio);
         }
-        std::cout << "relay vs sdpa_bw " << kGradNames[g] << " atol=" << atol << " max_abs=" << max_abs
-                  << " worst_ratio=" << worst << " violations=" << violations << "\n";
+        // A tensor-wide absolute floor can hide a missing low-magnitude head or long tail.
+        const auto error = relay_error(relay[g], legacy[g]);
+        EXPECT_LT(error.rel_l2, 2 * kRelL2) << kGradNames[g];
+        std::cout << "relay vs sdpa_bw " << kGradNames[g] << " rel_l2=" << error.rel_l2 << " atol=" << atol
+                  << " max_abs=" << max_abs << " worst_ratio=" << worst << " violations=" << violations << "\n";
         EXPECT_EQ(violations, 0U) << kGradNames[g];
     }
 }
@@ -434,9 +456,92 @@ TEST_F(RelaySdpaBwTest, DefaultBlockTilesPicksLargestFitting) {
 
 TEST_F(RelaySdpaBwTest, GqaLongSequenceMatchesSdpaBw) {
     const RelayShape s{.B = 1, .H = 8, .S = 8192, .d = 128, .block_tiles = 2, .Hk = 2};
-    const auto problem = relay_problem(s, kSeed);
-    const auto relay = checked_read(relay_run(problem, s.block_tiles), problem);
-    relay_expect_matches_sdpa_bw(relay, checked_read(sdpa_bw_run(problem), problem));
+    for (const auto seed : {kSeed, 117U, 2026U}) {
+        SCOPED_TRACE(seed);
+        const auto problem = relay_problem(s, seed);
+        const auto relay = checked_read(relay_run(problem, s.block_tiles), problem);
+        relay_expect_matches_sdpa_bw(relay, checked_read(sdpa_bw_run(problem), problem));
+    }
+}
+
+TEST_F(RelaySdpaBwTest, UniformGqaPreservesSmallGradients) {
+    constexpr uint32_t H = 8U, Hk = 2U, S = 8192U, d = 128U;
+    auto* device = &ttml::autograd::ctx().get_device();
+    xt::xarray<float> dout = xt::zeros<float>({1U, H, S, d});
+    const auto q = ttml::core::from_xtensor(dout, device);
+    const auto kv = ttml::core::from_xtensor(xt::xarray<float>(xt::zeros<float>({1U, Hk, S, d})), device);
+    for (uint32_t h = 0; h < H; ++h) {
+        for (uint32_t e = 0; e < d; ++e) {
+            dout(0, h, 0, e) = 1.0F / 64;
+            dout(0, h, S - 1, e) = 1.0F;
+        }
+    }
+    // Parity: both backward ops consume the same saved forward output and LSE. They can agree
+    // even if sdpa_fw overestimates LSE on long rows (https://github.com/tenstorrent/tt-metal/issues/64302).
+    auto p = relay_forward(q, kv, kv, ttml::core::from_xtensor(dout, device));
+    relay_expect_matches_sdpa_bw(checked_read(relay_run(p, 2U), p), checked_read(sdpa_bw_run(p), p));
+
+    // Independent backward check: query i sees i+1 zero logits, so P[i,j] = 1/(i+1) for j <= i.
+    // Replace only LSE with log(i+1). The saved output is already exact because V is zero.
+    xt::xarray<float> stats = xt::zeros<float>({1U, H, S, 32U});
+    for (uint32_t h = 0; h < H; ++h) {
+        for (uint32_t i = 0; i < S; ++i) {
+            stats(0, h, i, 0) = std::log(static_cast<float>(i + 1));
+        }
+    }
+    p.interm = ttml::core::from_xtensor<float, ttnn::DataType::FLOAT32>(stats, device);
+    const auto grads = checked_read(relay_run(p, 2U), p);
+    ASSERT_TRUE(std::all_of(grads[0].begin(), grads[0].end(), [](float x) { return x == 0; }));
+    ASSERT_TRUE(std::all_of(grads[1].begin(), grads[1].end(), [](float x) { return x == 0; }));
+    // In dV = P^T dO, the last query contributes 1/S to every key and query 0 adds 1/64 only to key 0.
+    // Sum over H/Hk query heads. Key 0 is 129x larger than the rest, so a 1%-of-peak absolute
+    // tolerance alone would accept zero for every other key. Scale the tolerance per element instead.
+    for (std::size_t i = 0; i < grads[2].size(); ++i) {
+        const bool first_key = (i / d) % S == 0;
+        const float expected = (H / Hk) * (1.0F / S + (first_key ? 1.0F / 64 : 0.0F));
+        ASSERT_NEAR(grads[2].flat(i), expected, expected * kMaxRel) << "dV index " << i;
+    }
+}
+
+TEST_F(RelaySdpaBwTest, EqualValuesCancelRowStatistic) {
+    constexpr uint32_t S = 128U, d = 64U;
+    xt::xarray<float> q = xt::zeros<float>({1U, 1U, S, d});
+    auto k = q, v = q, dout = q;
+    k.fill(128.0F);
+    // Identical visible values imply dP = D = 256 + 1 + 1/256 and dQ = dK = 0.
+    // The second query tests all three parts of D independently of the single-key derivative.
+    for (const auto& [row, channel] : {std::pair{0U, 2U}, std::pair{0U, 32U}, std::pair{1U, 32U}}) {
+        SCOPED_TRACE(row);
+        SCOPED_TRACE(channel);
+        q.fill(0.0F);
+        v.fill(0.0F);
+        dout.fill(0.0F);
+        // For two keys keep log(2) resolvable in the FP32 LSE; this case isolates D, not score rounding.
+        std::fill_n(q.begin() + row * d, d, row == 0 ? 128.0F : 1.0F);
+        for (uint32_t i = 0; i <= row; ++i) {
+            v.flat(i * d) = 256.0F;
+            v.flat(i * d + 1) = 1.0F;
+            v.flat(i * d + channel) = 1.0F / 256;
+        }
+        dout.flat(row * d) = dout.flat(row * d + 1) = dout.flat(row * d + channel) = 1.0F;
+        const auto p = relay_forward(q, k, v, dout);
+        const auto grads = checked_read(relay_run(p, 1U), p);
+        relay_expect_close(grads, relay_reference_fp64(p));
+    }
+}
+
+TEST_F(RelaySdpaBwTest, LargeTiedScoresPreserveNonzeroGradients) {
+    constexpr uint32_t S = 128U, d = 64U;
+    xt::xarray<float> q = xt::zeros<float>({1U, 1U, S, d});
+    auto k = q, v = q, dout = q;
+    // Query 1 sees equal large scores. Opposite values and a key difference orthogonal to Q
+    // give nonzero dQ and dK, so omitting either final scale cannot pass.
+    std::fill_n(q.begin() + d, d - 1, 128.0F);
+    std::fill_n(k.begin(), 2 * d, 128.0F);
+    k.flat(d - 1) = v.flat(0) = dout.flat(d) = 1.0F;
+    k.flat(2 * d - 1) = v.flat(d) = -1.0F;
+    const auto p = relay_forward(q, k, v, dout);
+    relay_expect_close(checked_read(relay_run(p, 1U), p), relay_reference_fp64(p));
 }
 
 // L * sqrt(d) = 128^2 * d would dwarf a log-scale correction folded into the seed. Query 0 attends only to key 0,
@@ -452,22 +557,14 @@ static void relay_check_large_log_sum_exp(uint32_t d, float dv_tol, bool compare
         q.flat(e) = 128.0F;
         dout.flat(e) = 1.0F;
     }
-    auto* device = &ttml::autograd::ctx().get_device();
-    const auto q_t = ttml::core::from_xtensor(q, device);
-    const auto k_t = ttml::core::from_xtensor(k, device);
-    const auto v_t = ttml::core::from_xtensor(xt::xarray<float>(xt::zeros<float>({1U, 1U, S, d})), device);
-    const auto fw =
-        ttml::metal::sdpa_fw(q_t, k_t, v_t, AttentionMaskType::Causal, std::nullopt, 0.0F, /*return_intermediates=*/true);
-    const RelayProblem p{
-        .q = q_t,
-        .k = k_t,
-        .v = v_t,
-        .dout = ttml::core::from_xtensor(dout, device),
-        .out = fw[0].value(),
-        .interm = fw[1].value()};
+    const auto p = relay_forward(q, k, xt::zeros<float>({1U, 1U, S, d}), dout);
     const auto relay = checked_read(relay_run(p, 1U), p);
-    for (uint32_t e = 0; e < d; ++e) {
-        EXPECT_NEAR(relay[2].flat(e), 1.0F, dv_tol) << "d=" << d << " dV[0][" << e << "]";
+    for (std::size_t g = 0; g < relay.size(); ++g) {
+        for (std::size_t i = 0; i < relay[g].size(); ++i) {
+            const bool unit = g == 2 && i < d;
+            ASSERT_NEAR(relay[g].flat(i), unit ? 1.0F : 0.0F, unit ? dv_tol : 0.0F)
+                << kGradNames[g] << " d=" << d << " index=" << i;
+        }
     }
     if (compare_sdpa_bw) {
         relay_expect_matches_sdpa_bw(relay, checked_read(sdpa_bw_run(p), p));
@@ -590,6 +687,7 @@ TEST_F(RelaySdpaBwCacheTest, DirectPrimCacheHitRebindsAllNineBuffers) {
     EXPECT_EQ(o_dv1.buffer()->address(), dv1.buffer()->address());
     const Grads out1{o_dq1, o_dk1, o_dv1};
     const HostGrads first_host = relay_read(out1);
+    relay_expect_close(first_host, relay_reference_fp64(p1));
     ttml::test_utils::expect_new_buffers(
         {p1.q, p1.k, p1.v, p1.dout, seed1, row1, dq1, dk1, dv1},
         {p2.q, p2.k, p2.v, p2.dout, seed2, row2, dq2, dk2, dv2},

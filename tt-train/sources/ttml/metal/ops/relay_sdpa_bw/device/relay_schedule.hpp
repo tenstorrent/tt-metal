@@ -12,8 +12,8 @@ constexpr uint32_t kNoColumn = 0U;
 constexpr uint32_t kNoCore = 0U;
 constexpr uint32_t kNoTimestep = 0xFFFFFFFFU;
 
-// Bytes per packed tile-row statistic block: 32 bf16 each of score_seed hi, mid, lo and -D hi, lo = 320 B.
-constexpr uint32_t kStatBlockBytes = 320U;
+// Three BF16 parts each for score_seed and -D, one value per row of a 32x32 tile.
+constexpr uint32_t kStatBlockBytes = 2U * 3U * 32U * sizeof(uint16_t);
 
 // Circular buffer indices shared by host program creation and all three kernels.
 namespace cb {
@@ -21,7 +21,7 @@ constexpr uint32_t kQuery = 0U;           // c_0:  2 * rowT bf16 ping-pong Q pac
 constexpr uint32_t kKey = 1U;             // c_1:  rowT bf16 K column
 constexpr uint32_t kValue = 2U;           // c_2:  rowT bf16 V column
 constexpr uint32_t kGradOutput = 3U;      // c_3:  2 * rowT bf16 ping-pong dO packet
-constexpr uint32_t kStatBlock = 4U;       // c_4:  2 * Bt packed 256 B statistic blocks
+constexpr uint32_t kStatBlock = 4U;       // c_4:  2 * Bt packed statistic blocks
 constexpr uint32_t kStatsDram = 5U;       // c_5:  4 * Bt fp32 DRAM score_seed / D staging
 constexpr uint32_t kAttnMask = 6U;        // c_6:  1 bf16 transposed causal mask tile
 constexpr uint32_t kSlotRelease = 7U;     // c_7:  2 token pages (compute -> reader)
@@ -42,6 +42,7 @@ constexpr uint32_t kGradValueSeed = 21U;  // c_21: rowT fp32 (aliased with c_23)
 constexpr uint32_t kGradValueAccum = 22U; // c_22: rowT fp32 dV accum
 constexpr uint32_t kGradValueOut = 23U;   // c_23: rowT fp32 (aliased with c_21)
 constexpr uint32_t kNegLseMid = 24U;      // c_24: 2 * Bt bf16 score_seed mid
+constexpr uint32_t kNegDMid = 25U;        // c_25: 2 * Bt bf16 -D mid
 constexpr uint32_t kNegDLo = 29U;         // c_29: 2 * Bt bf16 -D lo
 constexpr uint32_t kStatsReady = 31U;     // c_31: 2 token pages (reader -> writer)
 }  // namespace cb

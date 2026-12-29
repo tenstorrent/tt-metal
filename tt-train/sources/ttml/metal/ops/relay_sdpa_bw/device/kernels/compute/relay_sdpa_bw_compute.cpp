@@ -79,6 +79,7 @@ constexpr uint32_t cb_grad_bf16 = cb::kGradBf16;
 constexpr uint32_t cb_grad_scores = cb::kGradScores;
 constexpr uint32_t cb_neg_lse_hi = cb::kNegLseHi;
 constexpr uint32_t cb_neg_d_hi = cb::kNegDHi;
+constexpr uint32_t cb_neg_d_mid = cb::kNegDMid;
 // Seed and out views of one buffer: the packer accumulates onto the seed where it lies.
 constexpr uint32_t cb_grad_query_seed = cb::kGradQuerySeed;
 constexpr uint32_t cb_key_t = cb::kKeyT;
@@ -260,6 +261,7 @@ void broadcast_group_statistics(const uint32_t a, const uint32_t n_live) {
         bcast_row_acc(cb_neg_lse_mid, a, score_reg(i));
         bcast_row_acc(cb_neg_lse_lo, a, score_reg(i));
         bcast_row_acc(cb_neg_d_hi, a, grad_reg(i));
+        bcast_row_acc(cb_neg_d_mid, a, grad_reg(i));
         bcast_row_acc(cb_neg_d_lo, a, grad_reg(i));
     }
 }
@@ -303,7 +305,7 @@ void score_group_matmuls(const uint32_t a, const uint32_t b0, const uint32_t n_l
 #ifdef TRISC_PACK
 // The softmax gradient runs on the pack thread's SFPU while the math thread starts the next group's matmuls. These are
 // the math-thread SFPU calls without their wait for an idle FPU, which would hold them behind those matmuls.
-// The SFPU registers are shared between threads: the math thread's only SFPU work, the dV handover, comes at least one
+// The SFPU registers are shared between threads: the math thread's final dQ and dK scaling comes at least one
 // DST section after the last score group, so this one is released by then.
 namespace pack_sfpu {
 
@@ -324,7 +326,7 @@ void init_exp() {
         sdpa_calculate_exponential_face_init</*SCALE_EN=*/true, scaler_bits>);
 }
 
-void softmax_grad(const uint32_t n_live) {
+void softmax_grad(const uint32_t n_live, const bool first_query) {
     // tile_regs_wait holds only the packer until the math thread's commit.
     TTI_SEMWAIT(p_stall::STALL_SFPU, semaphore::t6_sem(semaphore::MATH_PACK), p_stall::STALL_ON_ZERO);
     for (uint32_t i = 0; i < n_live; ++i) {
@@ -338,6 +340,16 @@ void softmax_grad(const uint32_t n_live) {
                 grad_reg(i), score_reg(i), grad_reg(i));
         });
     }
+    if (first_query) {
+        // The first causal softmax has one key, so its derivative is exactly zero even when
+        // the matmul and row reduction round dP and D differently. Leave P intact for dV.
+        ckernel::math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(grad_reg(0));
+        v_if (sfpi::vConstTileId == 0) {
+            sfpi::dst_reg[0] = 0.0F;
+        }
+        v_endif;
+        ckernel::math::clear_dst_reg_addr();
+    }
     TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU);
 }
 
@@ -347,13 +359,14 @@ void softmax_grad(const uint32_t n_live) {
 // Stage 1c: run one score group (query tile a vs n_live key tiles starting at b0) through one half-sync DST section:
 //   MATH: pre-seed DST with (score_seed, -D_i) -> FPU matmuls (K Q^T, V dO^T) + optional diagonal mask -> commit
 //   PACK: SFPU P^T = exp(a * score_reg), dS^T = P^T * grad_reg -> pack both into (b, a) score CB slots -> release
-void score_group(const uint32_t a, const uint32_t b0, const uint32_t n_live, const bool masks_tile) {
+void score_group(
+    const uint32_t a, const uint32_t b0, const uint32_t n_live, const bool masks_tile, const bool first_query) {
     tile_regs_acquire();
     broadcast_group_statistics(a, n_live);
     score_group_matmuls(a, b0, n_live, masks_tile);
     tile_regs_commit();
     tile_regs_wait();
-    PACK((pack_sfpu::softmax_grad(n_live)));
+    PACK((pack_sfpu::softmax_grad(n_live, first_query)));
     for (uint32_t i = 0; i < n_live; ++i) {
         const uint32_t tile = (b0 + i) * Bt + a;
         pack_tile</*out_of_order_output=*/true>(score_reg(i), cb_attention_weights, tile);
@@ -375,7 +388,7 @@ uint32_t live_tiles(const uint32_t a, const uint32_t b0, const bool skip_masked)
 
 // Stage 1: recompute transposed attention weights P^T and score gradients dS^T into L1 scratch.
 // Sweeps all Bt x Bt score tiles in groups of kGroup <= 2 so each group fits in one half of FP32 DST (4 tiles).
-void compute_scores(const bool diagonal, const bool skip_masked, const bool column_starts) {
+void compute_scores(const bool diagonal, const bool skip_masked, const bool column_starts, const bool first_row) {
     cb_reserve_back(cb_attention_weights, kScoreTiles);
     cb_reserve_back(cb_grad_scores, kScoreTiles);
     pack_reconfig_data_format(column_starts ? cb_key_t : cb_grad_key_accum, cb_attention_weights);
@@ -388,7 +401,7 @@ void compute_scores(const bool diagonal, const bool skip_masked, const bool colu
             if (n_live == 0U) {
                 continue;
             }
-            score_group(a, b0, n_live, diagonal && b0 + n_live > a);
+            score_group(a, b0, n_live, diagonal && b0 + n_live > a, first_row && a == 0U && b0 == 0U);
         }
     }
     set_pack_round_10b_mant(false);
@@ -520,6 +533,7 @@ void wait_packet() {
     cb_wait_front(cb_grad_output, kRowTiles);
     cb_wait_front(cb_neg_lse_hi, Bt);
     cb_wait_front(cb_neg_d_hi, Bt);
+    cb_wait_front(cb_neg_d_mid, Bt);
     cb_wait_front(cb_neg_lse_mid, Bt);
     cb_wait_front(cb_neg_lse_lo, Bt);
     cb_wait_front(cb_neg_d_lo, Bt);
@@ -532,6 +546,7 @@ void release_packet() {
     cb_pop_front(cb_grad_output, kRowTiles);
     cb_pop_front(cb_neg_lse_hi, Bt);
     cb_pop_front(cb_neg_d_hi, Bt);
+    cb_pop_front(cb_neg_d_mid, Bt);
     cb_pop_front(cb_neg_lse_mid, Bt);
     cb_pop_front(cb_neg_lse_lo, Bt);
     cb_pop_front(cb_neg_d_lo, Bt);
@@ -581,7 +596,7 @@ void kernel_main() {
 
                 // Stage 1: recompute transposed P^T and dS^T into score scratch CBs.
                 wait_packet();
-                compute_scores(diagonal, skip_masked, column_starts);
+                compute_scores(diagonal, skip_masked, column_starts, pair.i == 1U);
 
                 // Stage 2: transpose and scale dQ only on row i's final visit.
                 // row_seeded: packet already holds partial dQ_i from a neighbor or inter-streak DRAM reload.
