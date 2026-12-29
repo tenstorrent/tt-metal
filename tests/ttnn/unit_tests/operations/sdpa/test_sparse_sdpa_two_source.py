@@ -15,7 +15,7 @@ from tests.ttnn.unit_tests.operations.sdpa.sparse_sdpa_test_utils import (
     run_counting_cbs,
     to_dev,
 )
-from tt_py_test_utils_common.accuracy import assert_equal
+from tt_py_test_utils_common.measure.accuracy import assert_equal
 from tt_py_test_utils_common.utility_functions import run_for_blackhole
 
 pytestmark = pytest.mark.use_module_device

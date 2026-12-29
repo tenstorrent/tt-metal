@@ -11,9 +11,9 @@ import torch
 from loguru import logger
 
 import ttnn
-from models.demos.deepseek_v3_d_p.tests.measure.determinism import check_determinism
 from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
 from tests.ttnn.unit_tests.operations.sdpa.sparse_sdpa_test_utils import to_dev
+from tt_py_test_utils_common.measure.determinism import check_determinism
 from tt_py_test_utils_common.realtime_profiler_utils import profile_realtime_program, require_realtime_profiler
 from tt_py_test_utils_common.utility_functions import run_for_blackhole, skip_with_llk_assert, skip_with_watcher
 
