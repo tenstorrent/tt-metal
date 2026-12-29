@@ -30,6 +30,8 @@ def test_agent_harness_calculator_http_lifecycle(expect_error):
         agent_harness.safe_eval_calc("__import__('os').system('id')")
     with expect_error(ValueError, "exceeds limit"):
         agent_harness.safe_eval_calc("2 ** 1000")
+    with expect_error(ValueError, "magnitude limit"):
+        agent_harness.safe_eval_calc("(10 ** 9) ** 100")
 
     srv, rt = agent_harness.start_harness_server("127.0.0.1", 0)
     t = threading.Thread(target=srv.serve_forever, daemon=True)
@@ -268,6 +270,76 @@ def test_http_rollout_client_with_agent_orchestrator_and_episode_pause(monkeypat
         assert rb.loss_mask[0, 5:].tolist() == [0.0, 0.0, 0.0]
     finally:
         src.close()
+        srv.shutdown()
+        srv.server_close()
+        thr.join(timeout=5.0)
+
+
+def test_http_rollout_client_turn_weight_versions_sync_vs_async(expect_error):
+    mode = {"turn_versions": [1, 2], "weight_version": 1, "pause_gen_fail": False}
+    events: List[str] = []
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def _reply(self, code: int, obj):
+            raw = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            if length:
+                self.rfile.read(length)
+            events.append(self.path)
+            if self.path == "/v1/rollout/episode":
+                self._reply(
+                    200,
+                    {
+                        "output_ids": [10, 11],
+                        "logprobs": [-0.2, -0.3],
+                        "loss_mask": [1.0, 1.0],
+                        "weight_version": mode["weight_version"],
+                        "turn_weight_versions": mode["turn_versions"],
+                    },
+                )
+            elif self.path == "/pause_generation" and mode["pause_gen_fail"]:
+                self._reply(500, {"error": "pause failed"})
+            else:
+                self._reply(200, {"status": "ok", "landing_slot": 0})
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    thr = threading.Thread(target=srv.serve_forever, daemon=True)
+    thr.start()
+    base_url = f"http://127.0.0.1:{srv.server_address[1]}"
+    client = HttpRolloutClient(
+        worker_url=base_url,
+        agent_orchestrator_url=base_url,
+        weight_sender=types.SimpleNamespace(send_weights=lambda *a, **k: None, close=lambda: None),
+        num_generations=1,
+        max_completion_length=8,
+    )
+    try:
+        # Sync mode rejects mixed per-turn versions; async mode accepts them using min(turn_versions).
+        with expect_error(RuntimeError, "mixed policy versions across turns"):
+            client.remote_generate([[1, 2]], check_version_match=True)
+
+        comps, lps, ver, masks = client.remote_generate([[1, 2]], check_version_match=False)
+        assert ver == 1
+        assert comps == [[10, 11]]
+        assert masks == [[1.0, 1.0]]
+
+        # Failing /pause_generation after /pause_episodes still resumes episodes.
+        events.clear()
+        mode["pause_gen_fail"] = True
+        with expect_error(RuntimeError, "pause failed"):
+            client.send_weights({}, version=0)
+        assert events == ["/pause_episodes", "/pause_generation", "/resume_episodes"]
+    finally:
         srv.shutdown()
         srv.server_close()
         thr.join(timeout=5.0)

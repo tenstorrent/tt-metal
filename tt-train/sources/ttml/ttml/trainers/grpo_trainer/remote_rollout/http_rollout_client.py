@@ -147,7 +147,9 @@ class HttpRolloutClient:
             "n": 1,
         }
 
-    def _generate_one(self, prompt_ids: List[int]) -> Tuple[List[int], List[float], int, Optional[List[float]]]:
+    def _generate_one(
+        self, prompt_ids: List[int], *, check_version_match: bool = True
+    ) -> Tuple[List[int], List[float], int, Optional[List[float]]]:
         if self.agent_orchestrator_url is not None:
             payload = {
                 "input_ids": [int(t) for t in prompt_ids],
@@ -163,18 +165,41 @@ class HttpRolloutClient:
                 timeout_s=self._request_timeout_s,
                 strict_json=True,
             )
-            output_ids = [int(t) for t in resp.get("output_ids", [])]
-            logprobs = [float(x) for x in resp.get("logprobs", [])]
-            loss_mask = [float(x) for x in resp.get("loss_mask", [1.0] * len(output_ids))]
+            raw_ids = resp.get("output_ids")
+            raw_lps = resp.get("logprobs")
+            raw_mask = resp.get("loss_mask")
+            if not isinstance(raw_ids, list) or not isinstance(raw_lps, list) or not isinstance(raw_mask, list):
+                raise RuntimeError(
+                    f"/v1/rollout/episode response must include list fields 'output_ids', 'logprobs', and 'loss_mask': {resp!r}"
+                )
+            output_ids = [int(t) for t in raw_ids]
+            logprobs = [float(x) for x in raw_lps]
+            loss_mask = [float(x) for x in raw_mask]
             if len(logprobs) != len(output_ids) or len(loss_mask) != len(output_ids):
                 raise RuntimeError(
                     f"/v1/rollout/episode length mismatch: ids={len(output_ids)}, "
                     f"lps={len(logprobs)}, mask={len(loss_mask)}"
                 )
             raw_ver = resp.get("weight_version")
-            if raw_ver is None or isinstance(raw_ver, bool):
+            if raw_ver is None or isinstance(raw_ver, bool) or not isinstance(raw_ver, int):
                 raise RuntimeError(f"/v1/rollout/episode response missing integer weight_version: {resp!r}")
-            return output_ids, logprobs, int(raw_ver), loss_mask
+            turn_vers = resp.get("turn_weight_versions")
+            if turn_vers is not None:
+                if not isinstance(turn_vers, list) or any(
+                    isinstance(v, bool) or not isinstance(v, int) for v in turn_vers
+                ):
+                    raise RuntimeError(f"/v1/rollout/episode returned invalid turn_weight_versions: {turn_vers!r}")
+                if turn_vers:
+                    if raw_ver != min(turn_vers):
+                        raise RuntimeError(
+                            f"/v1/rollout/episode weight_version={raw_ver} does not match "
+                            f"min(turn_weight_versions)={min(turn_vers)} ({turn_vers!r})"
+                        )
+                    if check_version_match and len(set(turn_vers)) > 1:
+                        raise RuntimeError(
+                            f"/v1/rollout/episode spanned mixed policy versions across turns: {turn_vers!r}"
+                        )
+            return output_ids, logprobs, raw_ver, loss_mask
 
         output_ids, logprobs, wver = generate_tokens(
             self.worker_url,
@@ -201,7 +226,7 @@ class HttpRolloutClient:
             return [], [], self._last_logical_version
 
         pool = ThreadPoolExecutor(max_workers=total)
-        futures = [pool.submit(self._generate_one, p) for p in repeated_prompts]
+        futures = [pool.submit(self._generate_one, p, check_version_match=check_version_match) for p in repeated_prompts]
         try:
             results = [f.result() for f in futures]
         except BaseException:
@@ -254,25 +279,30 @@ class HttpRolloutClient:
             raise ValueError(f"version must be a non-negative int, got {version!r}")
 
         t0 = time.perf_counter()
-        if self.agent_orchestrator_url is not None:
-            http_json(
-                f"{self.agent_orchestrator_url}/pause_episodes",
+        episodes_paused = False
+        generation_paused = False
+        commit_attempted = False
+        pre_commit_result: Any = None
+        wire_version = version
+        try:
+            if self.agent_orchestrator_url is not None:
+                http_json(
+                    f"{self.agent_orchestrator_url}/pause_episodes",
+                    {},
+                    method="POST",
+                    timeout_s=self._request_timeout_s,
+                )
+                episodes_paused = True
+            pause_resp = http_json(
+                f"{self.control_url}/pause_generation",
                 {},
                 method="POST",
                 timeout_s=self._request_timeout_s,
+                strict_json=True,
             )
-        pause_resp = http_json(
-            f"{self.control_url}/pause_generation",
-            {},
-            method="POST",
-            timeout_s=self._request_timeout_s,
-            strict_json=True,
-        )
-        pause_s = time.perf_counter() - t0
+            generation_paused = True
+            pause_s = time.perf_counter() - t0
 
-        commit_attempted = False
-        pre_commit_result: Any = None
-        try:
             if dst_slot is None:
                 raw_slot = pause_resp.get("landing_slot")
                 if isinstance(raw_slot, bool) or raw_slot is None:
@@ -326,24 +356,31 @@ class HttpRolloutClient:
             flush_s = time.perf_counter() - t0
         except BaseException:
             if not commit_attempted:
-                try:
-                    http_json(
-                        f"{self.control_url}/resume_generation",
-                        {},
-                        method="POST",
-                        timeout_s=min(_RECOVERY_RESUME_TIMEOUT_S, self._request_timeout_s),
-                    )
-                    if self.agent_orchestrator_url is not None:
+                recovery_timeout = min(_RECOVERY_RESUME_TIMEOUT_S, self._request_timeout_s)
+                if generation_paused:
+                    try:
+                        http_json(
+                            f"{self.control_url}/resume_generation",
+                            {},
+                            method="POST",
+                            timeout_s=recovery_timeout,
+                        )
+                    except BaseException as resume_exc:  # noqa: BLE001
+                        logger.warning(
+                            "Best-effort /resume_generation after failed weight sync also failed: %s", resume_exc
+                        )
+                if episodes_paused and self.agent_orchestrator_url is not None:
+                    try:
                         http_json(
                             f"{self.agent_orchestrator_url}/resume_episodes",
                             {},
                             method="POST",
-                            timeout_s=min(_RECOVERY_RESUME_TIMEOUT_S, self._request_timeout_s),
+                            timeout_s=recovery_timeout,
                         )
-                except BaseException as resume_exc:  # noqa: BLE001
-                    logger.warning(
-                        "Best-effort /resume_generation after failed weight sync also failed: %s", resume_exc
-                    )
+                    except BaseException as resume_exc:  # noqa: BLE001
+                        logger.warning(
+                            "Best-effort /resume_episodes after failed weight sync also failed: %s", resume_exc
+                        )
             else:
                 logger.error(
                     "Weight version %d (wire=%d) commit was attempted before failure; "
