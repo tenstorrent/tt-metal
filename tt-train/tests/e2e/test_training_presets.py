@@ -89,7 +89,7 @@ def test_device_type_env_names_known_presets():
         pytest.fail(f"TT_TRAINING_DEVICE_TYPE contains unknown device type(s) {unknown!r} (known: {sorted(known)})")
 
 
-@pytest.mark.timeout(2400)
+@pytest.mark.timeout(780)
 @pytest.mark.requires_device
 @pytest.mark.skipif(not DEVICE_TYPES, reason="TT_TRAINING_DEVICE_TYPE is not set")
 @pytest.mark.skipif(not Path("/dev/tenstorrent").exists(), reason="requires Tenstorrent device")
