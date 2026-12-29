@@ -4,14 +4,15 @@
 
 import torch
 import pytest
+from transformers.models.swin.modeling_swin import SwinPatchMerging
 
 import ttnn
 from ttnn.model_preprocessing import preprocess_model_parameters
 from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
-from models.experimental.swin_s.reference.patchmerging import PatchMerging
 from models.experimental.swin_s.tt.tt_patchmerging import TtPatchMerging
-from models.experimental.swin_s.common import load_torch_model, SWIN_S_L1_SMALL_SIZE
+from models.experimental.swin_s.common import load_torch_model, SWIN_S_DEPTHS, SWIN_S_L1_SMALL_SIZE
 from models.experimental.swin_s.tt.common import (
+    model_memory_config,
     preprocess_layernorm_parameter,
     preprocess_linear_weight,
 )
@@ -20,7 +21,7 @@ from models.demos.utils.common_demo_utils import get_mesh_mappers
 
 def custom_preprocessor(torch_model, name, mesh_mapper=None):
     parameters = {}
-    if isinstance(torch_model, PatchMerging):
+    if isinstance(torch_model, SwinPatchMerging):
         parameters["reduction"] = {}
         parameters["reduction"]["weight"] = preprocess_linear_weight(
             torch_model.reduction.weight, dtype=ttnn.bfloat16, mesh_mapper=mesh_mapper
@@ -50,41 +51,38 @@ def create_custom_mesh_preprocessor(mesh_mapper=None):
     ],
 )
 @pytest.mark.parametrize(
-    "dim,seq_len,i",
+    "dim,seq_len,stage",
     [
-        (96, 128, 2),
-        (192, 64, 4),
-        (384, 32, 6),
+        (96, 56, 0),
+        (192, 28, 1),
+        (384, 14, 2),
     ],
 )
-def test_patchmerging(device, batch_size, dim, seq_len, i, reset_seeds, model_location_generator):
-    torch_model = PatchMerging(dim)
+def test_patchmerging(device, batch_size, dim, seq_len, stage, reset_seeds, model_location_generator):
+    # The patch merging at the end of the stage in the Hugging Face model, which takes (B, H * W, C) tokens.
+    hf_model = load_torch_model(model_location_generator=model_location_generator, depths=SWIN_S_DEPTHS)
+    torch_model = hf_model.swin.encoder.layers[stage].downsample
 
-    torch_model = load_torch_model(
-        torch_model=torch_model, i=i, module="patchmerging", model_location_generator=model_location_generator
-    )
-
-    # Input tensor for testing
-    torch_input_tensor = torch.randn(batch_size, seq_len, seq_len, dim)  # Sample input tensor
-    torch_output_tensor = torch_model(torch_input_tensor)
+    torch_input_tensor = torch.randn(batch_size, seq_len, seq_len, dim)
+    torch_output_tensor = torch_model(torch_input_tensor.flatten(1, 2), (seq_len, seq_len))
+    torch_output_tensor = torch_output_tensor.reshape(batch_size, seq_len // 2, seq_len // 2, 2 * dim)
     _, weights_mesh_mapper, _ = get_mesh_mappers(device)
-    # Preprocess the model parameters for TTNN
     parameters = preprocess_model_parameters(
         initialize_model=lambda: torch_model,
         custom_preprocessor=create_custom_mesh_preprocessor(weights_mesh_mapper),
         device=device,
     )
 
-    # Convert the model to TTNN
-    ttnn_model = TtPatchMerging(device, parameters, dim)
+    # Activations in L1 or DRAM, as the whole model places them.
+    memory_config = model_memory_config(device)
+    ttnn_model = TtPatchMerging(device, parameters, dim, memory_config=memory_config)
 
-    # Convert input tensor to TTNN format
-    input_tensor = ttnn.from_torch(torch_input_tensor, dtype=ttnn.bfloat16, device=device, layout=ttnn.TILE_LAYOUT)
+    input_tensor = ttnn.from_torch(
+        torch_input_tensor, dtype=ttnn.bfloat16, device=device, layout=ttnn.TILE_LAYOUT, memory_config=memory_config
+    )
 
-    # Apply TTNN model
     output_tensor = ttnn_model(input_tensor)
 
-    # Convert output tensor back to Torch format
     output_tensor = ttnn.to_torch(output_tensor)
 
     assert_with_pcc(torch_output_tensor, output_tensor, pcc=0.99)

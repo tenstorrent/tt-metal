@@ -39,6 +39,7 @@ add_subdirectory(indexer_score)
 add_subdirectory(indexer_fused)
 add_subdirectory(kda)
 add_subdirectory(sparse_kv_dispatch)
+add_subdirectory(transfer_sliding_window_kv_cache)
 add_subdirectory(topk_large_indices)
 
 # metallium-maintainers-llama-models
@@ -50,6 +51,9 @@ add_subdirectory(gemma4)
 
 # metalium-developers-external-experience
 add_subdirectory(isin)
+
+# diagnostics/ owners (named individuals: the Blackhole diagnostics group)
+add_subdirectory(diagnostics/tile_hash)
 
 # cglagovichTT, jonathansuTT (named individuals, not a team)
 add_subdirectory(minimal_matmul)
@@ -112,11 +116,13 @@ target_link_libraries(
         TTNN::Ops::Experimental::IndexerFused
         TTNN::Ops::Experimental::KDA
         TTNN::Ops::Experimental::SparseKvDispatch
+        TTNN::Ops::Experimental::TransferSlidingWindowKvCache
         TTNN::Ops::Experimental::TopkLargeIndices
         TTNN::Ops::Experimental::Gemma4
         TTNN::Ops::Experimental::IndexedPageCache
         TTNN::Ops::Experimental::PagedCache
         TTNN::Ops::Experimental::IsIn
+        TTNN::Ops::Experimental::TileHash
         TTNN::Ops::Experimental::MinimalMatmul
         TTNN::Ops::Experimental::RgbToYuv
         TTNN::Ops::Experimental::MoEBlock
@@ -173,11 +179,13 @@ target_sources(
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::IndexerScore>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::IndexerFused>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::SparseKvDispatch>
+        $<TARGET_OBJECTS:TTNN::Ops::Experimental::TransferSlidingWindowKvCache>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::TopkLargeIndices>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::Gemma4>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::IndexedPageCache>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::PagedCache>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::IsIn>
+        $<TARGET_OBJECTS:TTNN::Ops::Experimental::TileHash>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::MinimalMatmul>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::RgbToYuv>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::MoEBlock>

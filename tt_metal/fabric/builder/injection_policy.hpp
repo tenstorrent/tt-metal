@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <optional>
 #include <vector>
 
 #include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>  // Topology
@@ -65,6 +66,10 @@ public:
     bool participates(uint32_t vc) const override;
     bool worker_is_injection(uint32_t vc) const override;
     bool producer_is_injection(uint32_t vc, eth_chan_directions producer) const override;
+
+    // What one producer does to protected-ring occupancy on `vc`; nullopt when nothing is wired into its slot
+    // there. producer_is_injection is this effect being an acquisition.
+    std::optional<ProtectedDomainEffect> producer_effect(uint32_t vc, eth_chan_directions producer) const;
 
 private:
     const ProtectedRingQueries& queries_;
