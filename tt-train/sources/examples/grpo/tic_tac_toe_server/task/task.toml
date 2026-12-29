@@ -1,0 +1,14 @@
+schema_version = "1.4"
+
+[verifier]
+timeout_sec = 60.0
+# The verifier reads the game the agent left in this container.
+environment_mode = "shared"
+
+[agent]
+timeout_sec = 120.0
+
+[environment]
+network_mode = "public"
+build_timeout_sec = 600.0
+os = "linux"

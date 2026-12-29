@@ -6,22 +6,40 @@ Trains a LoRA on games that are played on another machine:
 2. The trainer does one optimizer step on a batch of games.
 3. The new LoRA is saved, copied to the server's machine with `rsync`, and loaded by the server.
 
-The game server is a separate program and is not part of this repository. The example config is for tic-tac-toe.
+The example game is tic-tac-toe. Its game server is one script, [`server.py`](../tic_tac_toe_server/server.py), which
+runs on the GPU machine next to vLLM.
 
 ## Setup
 
-Run all commands on the training machine.
+You start vLLM, the game server and the SSH tunnel yourself. The GPU machine needs Docker,
+[uv](https://docs.astral.sh/uv/) and this repository, but no build of it. Both machines need `rsync`.
 
-**1. SSH access.** This must work without asking for a password, because the LoRAs are copied during training:
+**1. vLLM**, on the GPU machine:
+
+```bash
+VLLM_ALLOW_RUNTIME_LORA_UPDATING=True vllm serve Qwen/Qwen3-4B-Instruct-2507 --host 127.0.0.1 --port 8000 \
+    --max-model-len 16384 --enable-lora --max-loras 6 --max-lora-rank 32 --logprobs-mode processed_logprobs \
+    --enable-auto-tool-choice --tool-call-parser hermes
+```
+
+**2. Game server**, on the GPU machine. It starts playing right away, so start it just before the training:
+
+```bash
+uv run tt-train/sources/examples/grpo/tic_tac_toe_server/server.py --vllm-url http://127.0.0.1:8000
+```
+
+uv installs its packages in a separate environment, not in the one of tt-metal. The first start is slower, because it
+also builds the Docker image for the games. To try it without a trainer, add `--max-groups 1`: it plays 4 games and
+stops. Stop it with one Ctrl+C.
+
+**3. SSH access**, on the training machine. This must work without asking for a password, because the LoRAs are copied
+during training. If the GPU machine is behind a jump host, set that up in `~/.ssh/config`.
 
 ```bash
 ssh user@host rsync --version
 ```
 
-**2. Game server.** Start it on the other machine and let it listen on a Unix socket, for example
-`/tmp/ttt-rl-bridge.sock`. Its temperature must be the same as `temperature` in the config.
-
-**3. SSH tunnel.** Keep it open during the training:
+**4. SSH tunnel**, on the training machine. Keep it open during the training:
 
 ```bash
 ssh -N -o ServerAliveInterval=30 -o ExitOnForwardFailure=yes -o StreamLocalBindUnlink=yes \
@@ -30,13 +48,16 @@ ssh -N -o ServerAliveInterval=30 -o ExitOnForwardFailure=yes -o StreamLocalBindU
 
 Never open the server's port to the network: whoever knows the password can run code on both machines.
 
-**4. Password.** If the server has its own password, set the same one here:
+**5. Password** (optional). To use your own, set the same one on both machines before you start the server and the
+training:
 
 ```bash
 export GAME_SERVER_AUTHKEY=...
 ```
 
 ## Training
+
+On the training machine:
 
 ```bash
 python3 tt-train/sources/examples/grpo/game_server_training_example.py --sync-to user@host:/loras
@@ -53,7 +74,8 @@ server start with `game/`, for example `game/ttt/win`.
 
 ## Another game
 
-The code here does not know which game is played. For another game, change the game on the server, and copy
+The code here does not know which game is played. For another game, change the game in
+[`tic_tac_toe_server`](../tic_tac_toe_server), and copy
 [`grpo_tic_tac_toe_qwen3_4b.yaml`](../../../../configs/training_configs/grpo_tic_tac_toe_qwen3_4b.yaml) to set the
 model, the number of steps and the longest game. Then pass the new file with `--config`.
 

@@ -1,0 +1,5 @@
+# The agent reaches the capture proxy, which runs in the game server on the host.
+services:
+  main:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
