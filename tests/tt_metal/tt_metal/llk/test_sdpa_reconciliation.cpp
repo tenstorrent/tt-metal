@@ -297,7 +297,8 @@ void run_sdpa_merged_kv(distributed::MeshDevice& mesh, std::uint32_t layout, boo
     auto& cq = mesh.mesh_command_queue(0);
     const CoreCoord core{0, 0};
     constexpr std::uint32_t rounds = 3;
-    constexpr std::uint32_t chunks = test_inexact_scale ? 6 : test_correction_fidelity ? 3 : 2;
+    constexpr std::uint32_t exact_scale_chunks = test_correction_fidelity ? 3 : 2;
+    constexpr std::uint32_t chunks = test_inexact_scale ? 6 : exact_scale_chunks;
     // ln(4) / 20 loses 0.67 % when truncated to bf16. 0.5 is exact.
     constexpr float scale = test_inexact_scale ? std::bit_cast<float>(0x3d8df4e0U) : 0.5f;
     constexpr std::uint32_t qk_tiles = 2;
@@ -394,7 +395,8 @@ void run_sdpa_merged_kv(distributed::MeshDevice& mesh, std::uint32_t layout, boo
         if constexpr (test_inexact_scale) {
             // Every chunk raises the running max by 20, which divides the earlier chunks' weights by 4. These maxima
             // survive the LoFi QK matmul.
-            return 20.0f * static_cast<float>(token / (chunk_tiles * 32));
+            const std::uint32_t chunk = token / (chunk_tiles * 32);
+            return 20.0f * static_cast<float>(chunk);
         }
         if constexpr (test_correction_fidelity) {
             // Uniform scores and exactly representable Q/K avoid LoFi operand
