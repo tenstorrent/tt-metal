@@ -85,7 +85,9 @@ ttnn::device_operation::ProgramArtifacts PadTileMulticoreProgramFactory::create_
     bfloat16 bfloat_pad_value = bfloat16(pad_value);
     switch (a.dtype()) {
         case DataType::INT32:
-        case DataType::UINT32: packed_pad_value = pad_value; break;
+        case DataType::UINT32:
+            packed_pad_value = ttnn::operations::data_movement::pack_scalar_into_uint32(a.dtype(), pad_value);
+            break;
         case DataType::BFLOAT16:
             packed_pad_value = pack_two_bfloat16_into_uint32({bfloat_pad_value, bfloat_pad_value});
             break;
