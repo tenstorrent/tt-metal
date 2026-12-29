@@ -961,7 +961,9 @@ def _prepare_resnet_backbone_convs(parameters, model, device):
 
     # Stem: conv1 is folded with bn1.
     w, b = fold_batch_norm2d_into_conv2d(backbone.conv1, backbone.bn1)
-    _prepare_one_conv_in_place(bp.conv1, ca.conv1, backbone.conv1, device, w, b)
+    _prepare_one_conv_in_place(
+        bp.conv1, ca.conv1, backbone.conv1, device, w, b, shard_layout=ttnn.TensorMemoryLayout.HEIGHT_SHARDED
+    )
 
     # layer1..layer4 (Bottleneck blocks)
     for li in range(1, 5):
@@ -986,6 +988,7 @@ def _prepare_resnet_backbone_convs(parameters, model, device):
                             device,
                             torch_conv.conv_offset.weight,
                             torch_conv.conv_offset.bias,
+                            shard_layout=ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
                         )
                     continue
                 if conv_name not in ca_block:
@@ -993,7 +996,15 @@ def _prepare_resnet_backbone_convs(parameters, model, device):
                 # Bottleneck convN is folded with bnN.
                 bn = getattr(torch_block, f"bn{conv_name[-1]}")
                 w, b = fold_batch_norm2d_into_conv2d(torch_conv, bn)
-                _prepare_one_conv_in_place(bp_block[conv_name], ca_block[conv_name], torch_conv, device, w, b)
+                _prepare_one_conv_in_place(
+                    bp_block[conv_name],
+                    ca_block[conv_name],
+                    torch_conv,
+                    device,
+                    w,
+                    b,
+                    shard_layout=ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+                )
             # downsample (if present). conv_args.downsample is a Sequential,
             # so the Conv2d entry is keyed by its Sequential index (0).
             if (
@@ -1007,8 +1018,25 @@ def _prepare_resnet_backbone_convs(parameters, model, device):
                 w, b = fold_batch_norm2d_into_conv2d(torch_ds_conv, torch_ds_bn)
                 ds_ca = ca_block.downsample
                 ds_conv_args = ds_ca[0] if 0 in ds_ca else ds_ca["0"]
-                if "batch_size" in ds_conv_args:
-                    _prepare_one_conv_in_place(bp_block.downsample, ds_conv_args, torch_ds_conv, device, w, b)
+                if backbone.stage_with_dcn[li - 1]:
+                    # TtBottleneck block-shards this conv and feeds it a DRAM
+                    # input, which this L1-input prep cannot reproduce: weights
+                    # prepared here come out in the wrong layout (stage 3/4
+                    # PCC 0.89 -> 0.61). Leave fp32 raw weights so conv2d
+                    # prepares them on first call (bf16 raw trips its
+                    # bias/weight dtype check).
+                    bp_block.downsample.weight = ttnn.from_torch(w, dtype=ttnn.float32)
+                    bp_block.downsample.bias = ttnn.from_torch(b.reshape((1, 1, 1, -1)), dtype=ttnn.float32)
+                elif "batch_size" in ds_conv_args:
+                    _prepare_one_conv_in_place(
+                        bp_block.downsample,
+                        ds_conv_args,
+                        torch_ds_conv,
+                        device,
+                        w,
+                        b,
+                        shard_layout=ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+                    )
 
 
 def _conv_args_dict(
@@ -1059,7 +1087,23 @@ def _prepare_fpn_convs(parameters, model, device):
                 input_height=bp_node["height"],
                 input_width=bp_node["width"],
             )
-            _prepare_one_conv_in_place(bp_node, ca, torch_conv, device, torch_conv.weight, torch_conv.bias)
+            if group_name == "fpn_convs" and idx == 0:
+                # TtFPN block-shards this conv on a DRAM input, which this
+                # L1-input prep cannot reproduce (out0 PCC 1.00 -> 0.13).
+                # Leave fp32 raw weights so conv2d prepares them on first call.
+                bp_node.weight = ttnn.from_torch(torch_conv.weight.detach(), dtype=ttnn.float32)
+                bp_node.bias = ttnn.from_torch(torch_conv.bias.detach().reshape((1, 1, 1, -1)), dtype=ttnn.float32)
+                continue
+            # Must match the shard layout TtFPN uses at runtime, or the
+            # prepared weights come out in the wrong layout.
+            shard_layout = (
+                ttnn.TensorMemoryLayout.BLOCK_SHARDED
+                if group_name == "fpn_convs" and idx == 1
+                else ttnn.TensorMemoryLayout.HEIGHT_SHARDED
+            )
+            _prepare_one_conv_in_place(
+                bp_node, ca, torch_conv, device, torch_conv.weight, torch_conv.bias, shard_layout=shard_layout
+            )
 
 
 def _prepare_bev_adapter_convs(parameters, model, device):

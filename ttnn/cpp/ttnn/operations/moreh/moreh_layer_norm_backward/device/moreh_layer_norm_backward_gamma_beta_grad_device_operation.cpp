@@ -169,6 +169,7 @@ ttnn::operations::moreh::moreh_layer_norm_backward_gamma_beta_grad::MorehLayerNo
         const std::optional<DeviceComputeKernelConfig>& compute_kernel_config) {
     using OperationType =
         ttnn::operations::moreh::moreh_layer_norm_backward_gamma_beta_grad::MorehLayerNormBackwardGammaBetaGradOperation;
+    operations::check_tensor_on_device(input, "moreh_layer_norm_backward", "input");
     auto operation_attributes = OperationType::operation_attributes_t{
         normalized_dims,
         memory_config.value_or(output_grad.memory_config()),

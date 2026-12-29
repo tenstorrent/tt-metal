@@ -49,8 +49,7 @@ def test_experts(batch_size, seq_len, mesh_device, reset_seeds, request):
     run_experts(batch_size, seq_len, mesh_device, request)
 
 
-# the direct dispatch/combine programs run along mesh axis 0 only (the ring transport of single-row meshes is
-# unit-only: custom_ops/test_moe_dispatch_prefill.py covers the local dispatch / combine on a (2,2) block); the
+# Direct dispatch and combine run on mesh axis 0. The
 # 4-chip line runs them as the (4,1) column mesh (GEMMA4_TP_AXIS=0: TP over the rows = the dispatch group)
 @skip_if_not_moe
 @pytest.mark.skipif(

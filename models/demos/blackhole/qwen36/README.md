@@ -115,8 +115,8 @@ Face hub id (resolved via `snapshot_download`) or a local checkpoint directory.
 Optional flags:
 
 ```bash
-# Run SDPA in BF8 (faster; slightly lower precision).
-export QWEN_SDPA_BF8=1
+# The paged KV cache is BF8 by default (Q stays BF16). Set 0 for a BF16 cache.
+export QWEN_SDPA_BF8=0
 ```
 
 

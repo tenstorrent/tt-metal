@@ -255,7 +255,7 @@ std::pair<std::string, std::string> get_op_init_and_func_parameterized(
             }
             return {
                 "fill_tile_init();",
-                fmt::format("fill_tile_bitcast({}, {});", idst, scalar(std::bit_cast<uint32_t>(param0)))};
+                fmt::format("fill_tile_bitcast({}, {});", idst, scalar(float_scalar_bits(param0, input_dtype)))};
         case UnaryOpType::ROUND:
             return {"rounding_op_tile_init();", fmt::format("round_tile({}, {});", idst, (int)params[0])};
         case UnaryOpType::RELU_MAX:
@@ -694,13 +694,14 @@ std::pair<std::string, std::string> get_op_init_and_func_parameterized(
         }
         case UnaryOpType::XIELU: {
             TT_ASSERT(params.size() == 2, "Expected xielu to take 2 parameters (alpha_p, alpha_n)");
+            float param1 = static_cast<float>(params[1]);
             return {
                 "xielu_tile_init();",
                 fmt::format(
                     "xielu_tile({}, {}, {});",
                     idst,
                     scalar(std::bit_cast<uint32_t>(param0)),
-                    scalar(std::bit_cast<uint32_t>(params[1])))};
+                    scalar(std::bit_cast<uint32_t>(param1)))};
         }
         case UnaryOpType::PRELU_SFPU: {
             return {
@@ -1487,11 +1488,62 @@ EltwiseUnaryWithParam without_runtime_scalars(const EltwiseUnaryWithParam& op) {
 
 std::string unary_runtime_scalar_name(uint32_t index) { return fmt::format("sfpu_scalar{}", index); }
 
+std::optional<std::string> get_quasar_sfpu_op_tag(const EltwiseUnaryWithParam& op, DataType dtype) {
+    // The dtypes whose tiles are float in Dest: every MX format is unpacked to Float16_b.
+    if (dtype != DataType::BFLOAT16 && dtype != DataType::FLOAT32 && !is_mx(dtype)) {
+        return std::nullopt;
+    }
+    switch (op.type()) {
+        case UnaryOpType::EXP:
+            // The parameter is the approximation mode; none means exact.
+            return std::visit(
+                [](auto params) -> std::optional<std::string> {
+                    const float approx = params.empty() ? 0.0f : static_cast<float>(params[0]);
+                    if (approx == 0.0f) {
+                        return "op::Exp<false>";
+                    }
+                    if (approx == 1.0f) {
+                        return "op::Exp<true>";
+                    }
+                    return std::nullopt;
+                },
+                op.get_params());
+        case UnaryOpType::SQUARE: return "op::Square";
+        default: return std::nullopt;
+    }
+}
+
 std::map<std::string, std::string> get_unary_chain_defines(
-    const std::vector<EltwiseUnaryWithParam>& op_chain, DataType input_dtype, std::vector<uint32_t>& scalars) {
+    const std::vector<EltwiseUnaryWithParam>& op_chain,
+    DataType input_dtype,
+    std::vector<uint32_t>& scalars,
+    bool quasar_sfpu_op_types) {
     RuntimeScalars runtime_scalars{.arg_format = "get_arg(args::sfpu_scalar{})"};
     auto defines = get_block_defines(op_chain, "0", "0", input_dtype, &runtime_scalars);
     scalars = std::move(runtime_scalars.values);
+    if (quasar_sfpu_op_types) {
+        // Dest<in_id> holds up to the first cast.
+        std::vector<std::optional<std::string>> tags(op_chain.size());
+        for (size_t i = 0; i < op_chain.size(); ++i) {
+            if (op_chain[i].type() == UnaryOpType::TYPECAST || op_chain[i].type() == UnaryOpType::BITCAST) {
+                break;
+            }
+            tags[i] = get_quasar_sfpu_op_tag(op_chain[i], input_dtype);
+        }
+        // The SFPU TRISC borrows Dest for the op, init() included. Ops in a row share one loan.
+        for (size_t i = 0; i < op_chain.size(); ++i) {
+            if (!tags[i]) {
+                continue;
+            }
+            const bool opens_loan = i == 0 || !tags[i - 1];
+            const bool closes_loan = i + 1 == op_chain.size() || !tags[i + 1];
+            const std::string sfpu_op = fmt::format("SfpuOp<{}, SfpuReg::Dest, Dest<in_id>>", *tags[i]);
+            defines[fmt::format("SFPU_OP_CHAIN_0_INIT_{}", i)] = fmt::format(
+                "{}{}::init();", opens_loan ? "tile_regs_borrow<DstClient::MATH, DstClient::SFPU>(); " : "", sfpu_op);
+            defines[fmt::format("SFPU_OP_CHAIN_0_FUNC_{}", i)] = fmt::format(
+                "{}::tile(0);{}", sfpu_op, closes_loan ? " tile_regs_return<DstClient::MATH, DstClient::SFPU>();" : "");
+        }
+    }
     return defines;
 }
 
@@ -1590,18 +1642,18 @@ std::optional<std::string> get_pack_relu_config(
     switch (op.type()) {
         case UnaryOpType::RELU: return "ReluConfig::zero()";
         case UnaryOpType::RELU_MIN:
-            if (op.get_param_if<float>(0) == 0.0f) {
+            if (op.get_param_as<float>(0) == 0.0f) {
                 return "ReluConfig::zero()";
             }
             return std::nullopt;
         case UnaryOpType::THRESHOLD:
-            if (op.get_param_if<float>(0) == 0.0f && op.get_param_if<float>(1) == 0.0f) {
+            if (op.get_param_as<float>(0) == 0.0f && op.get_param_as<float>(1) == 0.0f) {
                 return "ReluConfig::zero()";
             }
             return std::nullopt;
         case UnaryOpType::RELU6: return "ReluConfig::max_threshold(0x40c0)";
         case UnaryOpType::RELU_MAX:
-            if (op.get_param_if<float>(0) == 6.0f) {
+            if (op.get_param_as<float>(0) == 6.0f) {
                 return "ReluConfig::max_threshold(0x40c0)";
             }
             return std::nullopt;
@@ -1632,11 +1684,10 @@ bool is_non_finite_at_zero(const EltwiseUnaryWithParam& op) {
         case UnaryOpType::DIGAMMA:
         case UnaryOpType::POLYGAMMA:
         case UnaryOpType::RDIV: return true;
-        case UnaryOpType::POWER:
-            return op.get_param_if<float>(0).value_or(0.0f) < 0.0f || op.get_param_if<std::int32_t>(0).value_or(0) < 0;
+        case UnaryOpType::POWER: return op.get_param_as<float>(0).value_or(0.0f) < 0.0f;
         case UnaryOpType::LOGIT: {
             // eps < 0 (None) skips the clamp, and a clamp range reaching 0 keeps it: log(0 / (1 - 0)) is -inf.
-            const float eps = op.get_param_if<float>(0).value_or(-1.0f);
+            const float eps = op.get_param_as<float>(0).value_or(-1.0f);
             return std::min(eps, 1.0f - eps) <= 0.0f;
         }
         default: return false;

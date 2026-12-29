@@ -25,6 +25,7 @@ from models.experimental.llama32_1b_quasar.lightweightmodule import LightweightM
 from models.experimental.llama32_1b_quasar.modules.lazy_weight import LazyWeight, resolve_lazy_weight
 from models.experimental.llama32_1b_quasar.modules.tt_ccl import get_tt_ccl
 from models.experimental.llama32_1b_quasar.tensor_utils import TILE_SIZE
+from models.experimental.llama32_1b_quasar.utility_functions import is_quasar
 
 # =============================================================================
 # Constants
@@ -77,6 +78,7 @@ class RMSNorm1DConfig:
     decode_out_sharded: bool = True  # If True, output stays sharded (only valid if in_sharded=True)
     decode_program_config: ttnn.LayerNormShardedMultiCoreProgramConfig | None = None
     decode_memory_config: ttnn.MemoryConfig | None = None
+    prefill_memory_config: ttnn.MemoryConfig | None = None  # Prefill output placement (None: same as the input)
 
     # Input memory configs (optional, for prepare_input_tensor)
     decode_input_memcfg: ttnn.MemoryConfig | None = None
@@ -263,7 +265,7 @@ class RMSNorm1D(LightweightModule):
             epsilon=cfg.eps,
             weight=self.weight,
             program_config=None,
-            memory_config=None,
+            memory_config=cfg.prefill_memory_config,
             compute_kernel_config=cfg.compute_kernel_config,
         )
 
@@ -308,6 +310,7 @@ class RMSNorm1D(LightweightModule):
             tt_stats,
             epsilon=cfg.eps,
             weight=self.weight_distributed,
+            memory_config=cfg.prefill_memory_config,
             compute_kernel_config=cfg.compute_kernel_config,
         )
         tt_stats.deallocate(True)
@@ -541,8 +544,15 @@ def _resolve_1d_config(config: RMSNorm1DConfig) -> RMSNorm1DConfig:
     # Create a new LazyWeight with the transformed source
     transformed_weight = replace(config.weight, source=transformed_source)
 
+    # Quasar, interleaved decode: TILE [1, 1, 1, dim] weight; a ROW_MAJOR one costs a DRAM round trip per stick.
+    local_weight = transformed_weight
+    if is_quasar() and not config.decode_in_sharded:
+        local_weight = replace(
+            transformed_weight, source=transformed_source.reshape(1, 1, 1, dim), layout=ttnn.TILE_LAYOUT
+        )
+
     resolved_weight = resolve_lazy_weight(
-        transformed_weight,
+        local_weight,
         dtype=ttnn.bfloat16,
         device=mesh_device,
         layout=ttnn.ROW_MAJOR_LAYOUT,

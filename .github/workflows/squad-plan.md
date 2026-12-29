@@ -174,6 +174,8 @@ safe-outputs:
   # workflow sets GH_AW_FAILURE_REPORT_AS_ISSUE=true and files a diagnostic issue in
   # tt-metal whenever a run fails. Failures stay visible in the Actions tab instead.
   report-failure-as-issue: false
+  # Separate reporter for failed non-agent jobs (\"[aw] Failed jobs: ...\" issues).
+  report-failed-jobs: false
 ---
 
 # Squad Plan (tt-metal)

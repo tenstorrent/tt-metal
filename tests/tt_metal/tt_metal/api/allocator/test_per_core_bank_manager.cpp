@@ -141,3 +141,31 @@ TEST(PerCoreAllocation, CPU_HundredTenBanksScaling) {
     auto ls = bm.allocate_buffer(1024, 1024, true, grid, std::nullopt, AllocatorID{0});
     EXPECT_EQ(ls, 110u * 1024);
 }
+
+// Guards against a lockstep buffer overlapping a per-bank buffer. The allocator reserves more than requested (the
+// size rounded up to its minimum allocation size), so the lockstep placement must fit the reserved size.
+TEST(PerCoreAllocation, CPU_LockstepPlacementFitsReservedSize) {
+    constexpr uint32_t NUM_BANKS = 2;
+    // Buffer alignment finer than the allocator's minimum allocation size, as L1 vs DRAM alignment.
+    constexpr uint32_t BUFFER_ALIGNMENT = 16;
+    constexpr uint32_t MIN_ALLOCATION_SIZE = 64;
+    std::vector<int64_t> bank_offsets(NUM_BANKS, 0);
+    BankManager bm(
+        BufferType::DRAM,
+        bank_offsets,
+        /*size_bytes=*/1024,
+        BUFFER_ALIGNMENT,
+        MIN_ALLOCATION_SIZE,
+        /*alloc_offset=*/0,
+        /*disable_interleaved=*/false,
+        make_per_core_dependencies(NUM_BANKS));
+
+    // BANK0 takes the top of the bank, [960, 1024), so the lockstep buffer must end at or below 960.
+    EXPECT_EQ(alloc(bm, MIN_ALLOCATION_SIZE, BANK0, /*bottom_up=*/false), 960u);
+
+    // One 32 B page per bank, which the allocator reserves as 64 B.
+    const DeviceAddr lockstep_addr = alloc(bm, 2 * BUFFER_ALIGNMENT, LOCKSTEP, /*bottom_up=*/false);
+    // Top-down, the highest start whose 64 B ends at 960 is 896. Placing by the requested 32 B instead would give
+    // 928, whose 64 B reservation [928, 992) would overlap BANK0.
+    EXPECT_EQ(lockstep_addr, 896u);
+}

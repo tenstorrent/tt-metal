@@ -15,7 +15,7 @@ class SwinSPerformantRunner:
         act_dtype=ttnn.bfloat16,
         weight_dtype=ttnn.bfloat16,
         model_location_generator=None,
-        resolution=(512, 512),
+        resolution=(224, 224),
         torch_input_tensor=None,
     ):
         self.device = device
@@ -37,6 +37,13 @@ class SwinSPerformantRunner:
         self.tt_image_res = self.tt_inputs_host.to(device, sharded_mem_config_DRAM)
         self._capture_swins_trace_2cqs()
 
+    def _input_from_staging(self):
+        # The model deallocates its input, so the input must not be the staging tensor the host writes to: on a
+        # reduced grid both are in DRAM, where to_memory_config would return the staging tensor itself.
+        if self.input_mem_config.is_sharded():
+            return ttnn.to_memory_config(self.tt_image_res, self.input_mem_config)
+        return ttnn.clone(self.tt_image_res, memory_config=self.input_mem_config)
+
     def _capture_swins_trace_2cqs(self):
         # Initialize the op event so we can write
         self.op_event = ttnn.record_event(self.device, 0)
@@ -46,7 +53,7 @@ class SwinSPerformantRunner:
         ttnn.copy_host_to_device_tensor(self.tt_inputs_host, self.tt_image_res, 1)
         self.write_event = ttnn.record_event(self.device, 1)
         ttnn.wait_for_event(0, self.write_event)
-        self.runner_infra.input_tensor = ttnn.to_memory_config(self.tt_image_res, self.input_mem_config)
+        self.runner_infra.input_tensor = self._input_from_staging()
         spec = self.runner_infra.input_tensor.spec
         self.op_event = ttnn.record_event(self.device, 0)
         self.runner_infra.run()
@@ -58,7 +65,7 @@ class SwinSPerformantRunner:
         ttnn.copy_host_to_device_tensor(self.tt_inputs_host, self.tt_image_res, 1)
         self.write_event = ttnn.record_event(self.device, 1)
         ttnn.wait_for_event(0, self.write_event)
-        self.runner_infra.input_tensor = ttnn.to_memory_config(self.tt_image_res, self.input_mem_config)
+        self.runner_infra.input_tensor = self._input_from_staging()
         self.op_event = ttnn.record_event(self.device, 0)
         self.runner_infra.run()
         self.runner_infra.validate()
@@ -68,7 +75,7 @@ class SwinSPerformantRunner:
         ttnn.copy_host_to_device_tensor(self.tt_inputs_host, self.tt_image_res, 1)
         self.write_event = ttnn.record_event(self.device, 1)
         ttnn.wait_for_event(0, self.write_event)
-        self.runner_infra.input_tensor = ttnn.to_memory_config(self.tt_image_res, self.input_mem_config)
+        self.runner_infra.input_tensor = self._input_from_staging()
         self.op_event = ttnn.record_event(self.device, 0)
         self.runner_infra.dealloc_output()
         trace_input_addr = self.runner_infra.input_tensor.buffer_address()
@@ -86,7 +93,10 @@ class SwinSPerformantRunner:
         ttnn.wait_for_event(0, self.write_event)
         # TODO: Add in place support to ttnn to_memory_config
 
-        self.input_tensor = ttnn.reshard(self.tt_image_res, self.input_mem_config, self.input_tensor)
+        if self.input_mem_config.is_sharded():
+            self.input_tensor = ttnn.reshard(self.tt_image_res, self.input_mem_config, self.input_tensor)
+        else:
+            ttnn.copy(self.tt_image_res, self.input_tensor)
         self.op_event = ttnn.record_event(self.device, 0)
         ttnn.execute_trace(self.device, self.tid, cq_id=0, blocking=False)
         return self.runner_infra.output_tensor

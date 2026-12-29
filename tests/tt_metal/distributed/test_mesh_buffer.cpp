@@ -1329,46 +1329,107 @@ TEST_F(MeshBufferTestSuite, EnqueueReadShardsWithPinnedMemoryFullRange) {
     EXPECT_EQ(dst_aligned, src);
 }
 
-TEST_F(MeshBufferTestSuite, EnqueueWriteShardsWithHostPageStride) {
-    // Writes the second half of each double-width host row to consecutive pages 20..4019 of every shard, with pages
-    // that are aligned (64 bytes) and not (48 bytes). Each strided write is over 128 KB, so dispatch splits it into
-    // several commands.
+// Writes the second half of each double-width host row to consecutive pages 20..4019 of every shard, in DRAM and L1,
+// with pages that are aligned (64 bytes) and not (40 bytes), and reads them back whole and as that region. Each strided
+// write is over 128 KB, so fast dispatch splits it into several commands.
+void write_shards_with_host_page_stride(MeshDevice& mesh_device) {
     constexpr uint32_t num_pages = 4096, first_page = 20, written_pages = 4000;
-    for (uint32_t page_words : {16u, 12u}) {
-        const uint32_t page_size = page_words * sizeof(uint32_t);
-        DeviceLocalBufferConfig per_device_buffer_config{
-            .page_size = page_size, .buffer_type = BufferType::DRAM, .bottom_up = true};
-        ReplicatedBufferConfig global_buffer_config{.size = num_pages * page_size};
-        auto mesh_buffer = MeshBuffer::create(global_buffer_config, per_device_buffer_config, mesh_device_.get());
+    for (BufferType buffer_type : {BufferType::DRAM, BufferType::L1}) {
+        for (uint32_t page_words : {16u, 10u}) {
+            const uint32_t page_size = page_words * sizeof(uint32_t);
+            DeviceLocalBufferConfig per_device_buffer_config{
+                .page_size = page_size, .buffer_type = buffer_type, .bottom_up = true};
+            ReplicatedBufferConfig global_buffer_config{.size = num_pages * page_size};
+            auto mesh_buffer = MeshBuffer::create(global_buffer_config, per_device_buffer_config, &mesh_device);
 
-        std::vector<uint32_t> rows(written_pages * 2 * page_words);
-        std::iota(rows.begin(), rows.end(), 0);
-        std::vector<uint32_t> expected(num_pages * page_words, 0);
-        for (uint32_t i = 0; i < written_pages; i++) {
-            std::copy_n(
-                rows.begin() + ((i * 2 + 1) * page_words),
-                page_words,
-                expected.begin() + ((first_page + i) * page_words));
-        }
+            std::vector<uint32_t> rows(written_pages * 2 * page_words);
+            std::iota(rows.begin(), rows.end(), 0);
+            std::vector<uint32_t> expected(num_pages * page_words, 0);
+            for (uint32_t i = 0; i < written_pages; i++) {
+                std::copy_n(
+                    rows.begin() + ((i * 2 + 1) * page_words),
+                    page_words,
+                    expected.begin() + ((first_page + i) * page_words));
+            }
+            const std::vector<uint32_t> expected_region(
+                expected.begin() + (first_page * page_words),
+                expected.begin() + ((first_page + written_pages) * page_words));
 
-        auto& cq = mesh_device_->mesh_command_queue();
-        std::vector<uint32_t> zeros(expected.size(), 0);
-        for (const auto& coord : MeshCoordinateRange(mesh_device_->shape())) {
-            auto clear =
-                ShardDataTransfer{coord}.host_data(zeros.data()).region(BufferRegion(0, num_pages * page_size));
-            auto write = ShardDataTransfer{coord}
-                             .host_data(rows.data() + page_words)
-                             .region(BufferRegion(first_page * page_size, written_pages * page_size));
-            experimental::ShardDataTransferSetHostPageStride(write, 2 * page_size);
-            cq.enqueue_write_shards(mesh_buffer, {clear}, /*blocking=*/false);
-            cq.enqueue_write_shards(mesh_buffer, {write}, /*blocking=*/false);
+            auto& cq = mesh_device.mesh_command_queue();
+            std::vector<uint32_t> zeros(expected.size(), 0);
+            for (const auto& coord : MeshCoordinateRange(mesh_device.shape())) {
+                SCOPED_TRACE(
+                    testing::Message() << (buffer_type == BufferType::L1 ? "L1" : "DRAM") << ", page size " << page_size
+                                       << ", shard " << coord);
+                auto clear =
+                    ShardDataTransfer{coord}.host_data(zeros.data()).region(BufferRegion(0, num_pages * page_size));
+                auto write = ShardDataTransfer{coord}
+                                 .host_data(rows.data() + page_words)
+                                 .region(BufferRegion(first_page * page_size, written_pages * page_size));
+                experimental::ShardDataTransferSetHostPageStride(write, 2 * page_size);
+                cq.enqueue_write_shards(mesh_buffer, {clear}, /*blocking=*/false);
+                cq.enqueue_write_shards(mesh_buffer, {write}, /*blocking=*/false);
 
-            std::vector<uint32_t> dst(expected.size());
-            cq.enqueue_read_shards({ShardDataTransfer{coord}.host_data(dst.data())}, mesh_buffer, /*blocking=*/true);
-            EXPECT_EQ(dst, expected) << "page size " << page_size << ", shard " << coord;
+                std::vector<uint32_t> dst(expected.size());
+                cq.enqueue_read_shards(
+                    {ShardDataTransfer{coord}.host_data(dst.data())}, mesh_buffer, /*blocking=*/true);
+                EXPECT_EQ(dst, expected);
+
+                std::vector<uint32_t> region_dst(expected_region.size());
+                cq.enqueue_read_shards(
+                    {ShardDataTransfer{coord}.host_data(region_dst.data()).region(write.region())},
+                    mesh_buffer,
+                    /*blocking=*/true);
+                EXPECT_EQ(region_dst, expected_region);
+            }
         }
     }
 }
+
+TEST_F(MeshBufferTestSuite, EnqueueWriteShardsWithHostPageStride) { write_shards_with_host_page_stride(*mesh_device_); }
+
+TEST_F(SlowDispatchMeshBufferTest, WriteShardsWithHostPageStride) { write_shards_with_host_page_stride(*mesh_device_); }
+
+// Writes pages 6..10 of 4 shards of 4 pages: the region starts inside the second shard and ends inside the third.
+void write_sharded_region(MeshDevice& mesh_device) {
+    constexpr uint32_t page_size = 64, page_words = page_size / sizeof(uint32_t);
+    constexpr uint32_t num_pages = 16, first_page = 6, written_pages = 5;
+    const ShardSpecBuffer shard_spec(
+        NodeRangeSet(NodeRange(NodeCoord(0, 0), NodeCoord(0, 3))),
+        {4, 1},
+        ShardOrientation::ROW_MAJOR,
+        {1, 1},
+        {num_pages, 1});
+    const DeviceLocalBufferConfig local{
+        .page_size = page_size,
+        .buffer_type = BufferType::L1,
+        .sharding_args = BufferShardingArgs(shard_spec, TensorMemoryLayout::HEIGHT_SHARDED)};
+    auto mesh_buffer = MeshBuffer::create(ReplicatedBufferConfig{.size = num_pages * page_size}, local, &mesh_device);
+
+    std::vector<uint32_t> src(num_pages * page_words);
+    std::iota(src.begin(), src.end(), 1);
+    std::vector<uint32_t> expected(num_pages * page_words, 0);
+    std::copy_n(src.begin(), written_pages * page_words, expected.begin() + (first_page * page_words));
+
+    const MeshCoordinate coord(0, 0);
+    auto& cq = mesh_device.mesh_command_queue();
+    std::vector<uint32_t> zeros(expected.size(), 0);
+    cq.enqueue_write_shards(mesh_buffer, {ShardDataTransfer{coord}.host_data(zeros.data())}, /*blocking=*/false);
+    cq.enqueue_write_shards(
+        mesh_buffer,
+        {ShardDataTransfer{coord}
+             .host_data(src.data())
+             .region(BufferRegion(first_page * page_size, written_pages * page_size))},
+        /*blocking=*/false);
+
+    std::vector<uint32_t> dst(expected.size());
+    cq.enqueue_read_shards({ShardDataTransfer{coord}.host_data(dst.data())}, mesh_buffer, /*blocking=*/true);
+    EXPECT_EQ(dst, expected);
+}
+
+TEST_F(MeshBufferTestSuite, EnqueueWriteShardedRegion) { write_sharded_region(*mesh_device_); }
+
+TEST_F(SlowDispatchMeshBufferTest, WriteShardedRegion) { write_sharded_region(*mesh_device_); }
 
 TEST_F(MeshBufferTestSuite, EnqueueReadWithDistributedHostBufferAndPinnedMemory) {
     if (!experimental::GetMemoryPinningParameters(*mesh_device_).can_map_to_noc) {

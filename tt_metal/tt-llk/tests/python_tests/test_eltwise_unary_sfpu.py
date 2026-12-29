@@ -26,8 +26,11 @@ from helpers.data_format_inference import (
 )
 from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generators import (
+    TilizeGolden,
     UnarySFPUGolden,
+    UntilizeGolden,
     get_golden_generator,
+    truncate_to_dest_width,
 )
 from helpers.llk_params import (
     ApproximationMode,
@@ -38,15 +41,18 @@ from helpers.llk_params import (
     PerfRunType,
     StableSort,
     Transpose,
+    VectorMode,
     format_dict,
 )
 from helpers.param_config import (
     build_param_id,
     input_output_formats,
+    max_dest_tiles,
     parametrize,
 )
 from helpers.perf.core import ALL_PERF_RUN_TYPES, create_test_or_perf_config
 from helpers.sfpu_accuracy_budget import accuracy_contract
+from helpers.sfpu_dispatch_constants import RAND_FROM, RAND_SCALE
 from helpers.sfpu_domains import (
     _UNARY_OPS_NOT_SWEPT,
     SHIFT_EDGE_AMOUNTS,
@@ -82,18 +88,29 @@ from helpers.test_variant_parameters import (
     MATH_OP,
     MM_THROTTLE,
     NUM_FACES,
+    SFPU_CUMSUM_COMPENSATED,
+    SFPU_INPUT_OFFSET,
     SFPU_POLYGAMMA_ORDER,
     SFPU_RELU_MAX_THRESHOLD,
     SFPU_RELU_MIN_INT_THRESHOLD,
+    SFPU_SCAN_CHAIN,
     SFPU_SHIFT_AMOUNT,
     SFPU_SOFTPLUS_PARAMS,
     STABLE_SORT,
     TILE_COUNT,
     UNPACK_TRANS_FACES,
     UNPACK_TRANS_WITHIN_FACE,
+    VECTOR_MODE,
     DestSync,
 )
-from helpers.tile_constants import MAX_FACE_R_DIM, MAX_NUM_FACES
+from helpers.tile_constants import (
+    DEFAULT_TILE_C_DIM,
+    DEFAULT_TILE_R_DIM,
+    MAX_FACE_ELEMENTS,
+    MAX_FACE_R_DIM,
+    MAX_NUM_FACES,
+    MAX_TILE_ELEMENTS,
+)
 from helpers.ulp import FLUSH_SUBNORMAL_OUTPUTS, ulp_distance
 from helpers.utils import passed_test, result_tensor
 
@@ -378,6 +395,32 @@ def test_eltwise_unary_sfpu(
         input_dimensions,
         dest_sync=dest_sync,
     )
+
+
+# Approximate reciprocal with a 32-bit Dest on Wormhole runs the precise two-step path.
+_RECIPROCAL_APPROX_MAX_ULP = 1
+
+
+@wormhole_only
+def test_reciprocal_approx_fp32_accuracy():
+    """Approximate FP32 reciprocal must retain accuracy comparable to the precise path."""
+    formats = InputOutputFormat(DataFormat.Float32, DataFormat.Float32)
+    input_dimensions = [32, 32]
+    result, golden = eltwise_unary_sfpu(
+        formats=formats,
+        dest_acc=DestAccumulation.Yes,
+        approx_mode=ApproximationMode.Yes,
+        mathop=MathOperation.Reciprocal,
+        input_dimensions=input_dimensions,
+        src_A=torch.linspace(
+            1.0, 2.0, input_dimensions[0] * input_dimensions[1], dtype=torch.float32
+        ),
+        return_golden=True,
+    )
+    distance = ulp_distance(golden, result, flush_subnormals=FLUSH_SUBNORMAL_OUTPUTS)
+    assert (
+        int(distance.max()) <= _RECIPROCAL_APPROX_MAX_ULP
+    ), f"approximate reciprocal reached {int(distance.max())} ULP"
 
 
 # Deliberate edge values. The random sweep above lands near knees and poles but never on
@@ -1118,6 +1161,205 @@ def test_eltwise_unary_sfpu_quick_gelu(formats, dest_acc, mathop):
         [64, 64],
         spec_A=StimuliSpec(distribution=DistributionKind.UNIFORM, low=-16.0, high=16.0),
     )
+
+
+# Cumsum, Cumprod and Rand have no sfpu_domains entry, so the registry-driven sweeps leave them
+# out; these sweeps are their functional runs, and perf_eltwise_unary_sfpu.py measures the same
+# ones. 128x64 is 8 tiles, two Dest blocks on a 32-bit Dest; 64x64 is 4 tiles, one block.
+_SCAN_RAND_FORMATS = input_output_formats(
+    [DataFormat.Float16_b, DataFormat.Float32], same=True
+)
+_SCAN_RAND_DIMENSIONS = [[128, 64], [64, 64]]
+
+
+def cumsum_compensated_modes(mathop, formats):
+    """ttnn.cumsum runs CumsumMode::Compensated for Float32 input and output, and the plain
+    scan otherwise; the plain fp32 scan stays reachable (integral image, disable_compensation).
+    """
+    if mathop == MathOperation.Cumsum and (
+        formats.input_format == formats.output_format == DataFormat.Float32
+    ):
+        return [False, True]
+    return [False]
+
+
+# scan_chain=True chains the tiles of each Dest block, so every tile but the first runs
+# first = false (SFPU_SCAN_CHAIN). cumsum_compensated=True runs the Kahan cumsum
+# (SFPU_CUMSUM_COMPENSATED).
+SCAN_SWEEP = dict(
+    formats=_SCAN_RAND_FORMATS,
+    mathop=[MathOperation.Cumsum, MathOperation.Cumprod],
+    dest_acc=lambda formats: distinct_dest_accumulation_modes(
+        formats, [DestAccumulation.No, DestAccumulation.Yes]
+    ),
+    scan_chain=[False, True],
+    cumsum_compensated=cumsum_compensated_modes,
+    input_dimensions=_SCAN_RAND_DIMENSIONS,
+)
+
+# rand stores fp32 draws, so it runs on a 32-bit Dest only, as the rand op configures it; on a
+# 16-bit Dest most of the tile is left unwritten.
+RAND_SWEEP = dict(
+    formats=_SCAN_RAND_FORMATS,
+    mathop=[MathOperation.Rand],
+    dest_acc=[DestAccumulation.Yes],
+    input_dimensions=_SCAN_RAND_DIMENSIONS,
+)
+
+# Both signs, so a chain sees cancellation (cumsum) and sign flips (cumprod). Cumprod's factors stay
+# near 1 so a 256-row chained product neither underflows nor overflows.
+_SCAN_STIMULI = {
+    MathOperation.Cumsum: StimuliSpec.uniform(-1.0, 1.0),
+    MathOperation.Cumprod: StimuliSpec.uniform(intervals=[(-1.1, -0.9), (0.9, 1.1)]),
+}
+
+
+def _column_scan_golden(
+    mathop, src_A, formats, dest_acc, input_dimensions, scan_chain, cumsum_compensated
+):
+    """Row-major golden of the column scan, tile by tile in L1 order.
+
+    Each tile is scanned top to bottom. With *scan_chain*, a tile other than the first of
+    its Dest block continues the previous tile's last row, as the kernel's carried
+    registers do; otherwise every chain starts from 0 (cumsum) or 1 (cumprod).
+
+    On a 16-bit Dest every stored row loses its low mantissa bits while the carried
+    values stay fp32 in the SFPU registers: the plain scan's SFPSTORE truncates, and the
+    compensated cumsum rounds to nearest first.
+    """
+    rows, cols = input_dimensions
+    dest_acc = effective_dest_acc(formats.input_format, formats.output_format, dest_acc)
+    x = src_A.to(torch.float32).flatten()
+    if dest_acc == DestAccumulation.No and formats.input_format == DataFormat.Float32:
+        x = truncate_to_dest_width(x, DataFormat.Float16_b)
+    x = x.to(torch.float64).reshape(rows, cols)
+    scan = torch.cumsum if mathop == MathOperation.Cumsum else torch.cumprod
+    combine = torch.add if mathop == MathOperation.Cumsum else torch.mul
+    tile_r, tile_c = DEFAULT_TILE_R_DIM, DEFAULT_TILE_C_DIM
+    tiles_per_row = cols // tile_c
+    block = max_dest_tiles(dest_acc)
+    out = torch.empty_like(x)
+    carry = None
+    for tile in range((rows // tile_r) * tiles_per_row):
+        r, c = tile_r * (tile // tiles_per_row), tile_c * (tile % tiles_per_row)
+        result = scan(x[r : r + tile_r, c : c + tile_c], dim=0)
+        if scan_chain and tile % block != 0:
+            result = combine(result, carry)
+        out[r : r + tile_r, c : c + tile_c] = result
+        carry = result[-1]
+    out = out.flatten().to(torch.float32)
+    if dest_acc == DestAccumulation.No:
+        if cumsum_compensated:
+            out = out.to(torch.bfloat16).to(torch.float32)
+        else:
+            out = truncate_to_dest_width(out, DataFormat.Float16_b)
+    return out.to(format_dict[formats.output_format])
+
+
+def _column_scan_tolerance(formats, dest_acc, contract):
+    """The scan's gate: the op's contract (the 5% default) except on Float32 output, where
+    it sits near the fp32 scan's own error (about 1e-5 on these stimuli) so a scan that
+    loses bf16-level precision fails. A 16-bit Dest leaves one bf16 step (rtol 2**-7) for a
+    row the fp32 sums land on the other side of a truncation boundary."""
+    if formats.output_format != DataFormat.Float32:
+        return contract.tolerance_kwargs()
+    dest_acc = effective_dest_acc(formats.input_format, formats.output_format, dest_acc)
+    rtol = 1e-4 if dest_acc == DestAccumulation.Yes else 2.0**-7
+    return {"custom_atol": 1e-3, "custom_rtol": rtol}
+
+
+@skip_for_quasar
+@parametrize(**SCAN_SWEEP)
+def test_eltwise_unary_sfpu_column_scan(
+    formats, dest_acc, mathop, scan_chain, cumsum_compensated, input_dimensions
+):
+    # The scan runs down each tile's columns, so unlike the element-wise ops L1 has to hold
+    # real tilized tiles: tilize the row-major stimuli the golden reads, and untilize the
+    # result before comparing.
+    src_A, _, _, _ = generate_stimuli(
+        stimuli_format_A=formats.input_format,
+        input_dimensions_A=input_dimensions,
+        stimuli_format_B=formats.input_format,
+        input_dimensions_B=input_dimensions,
+        spec_A=_SCAN_STIMULI[mathop],
+    )
+    golden_tensor = _column_scan_golden(
+        mathop,
+        src_A,
+        formats,
+        dest_acc,
+        input_dimensions,
+        scan_chain,
+        cumsum_compensated,
+    )
+    res_from_L1 = eltwise_unary_sfpu(
+        "sources/eltwise_unary_sfpu_test.cpp",
+        formats,
+        dest_acc,
+        ApproximationMode.No,
+        mathop,
+        FastMode.No,
+        input_dimensions,
+        src_A=get_golden_generator(TilizeGolden)(
+            src_A, input_dimensions, formats.input_format
+        ),
+        check_golden=False,
+        scan_chain=scan_chain,
+        cumsum_compensated=cumsum_compensated,
+    )
+    res_tensor = get_golden_generator(UntilizeGolden)(
+        result_tensor(res_from_L1, formats.output_format, golden_tensor),
+        formats.output_format,
+        input_dimensions,
+    )
+    contract = accuracy_contract(
+        mathop,
+        output_format=formats.output_format,
+        input_format=formats.input_format,
+        approx_mode=ApproximationMode.No,
+        dest_acc=dest_acc,
+        arch=TestConfig.CHIP_ARCH,
+    )
+    assert passed_test(
+        golden_tensor,
+        res_tensor,
+        formats.output_format,
+        **_column_scan_tolerance(formats, dest_acc, contract),
+    ), "Assert against golden failed"
+
+
+@skip_for_quasar
+@parametrize(**RAND_SWEEP)
+def test_eltwise_unary_sfpu_rand(formats, dest_acc, mathop, input_dimensions):
+    # No element-wise golden: check that every element is a draw from [from, from + scale]. The
+    # input lies outside that interval, so an element rand did not overwrite fails the check.
+    res = torch.tensor(
+        eltwise_unary_sfpu(
+            "sources/eltwise_unary_sfpu_test.cpp",
+            formats,
+            dest_acc,
+            ApproximationMode.No,
+            mathop,
+            FastMode.No,
+            input_dimensions,
+            spec_A=StimuliSpec.uniform(-8.0, -4.0),
+            check_golden=False,
+        ),
+        dtype=torch.float32,
+    )
+
+    # Written as the in-range test, so a NaN (false against both bounds) counts as outside.
+    in_range = (res >= RAND_FROM) & (res <= RAND_FROM + RAND_SCALE)
+    outside = (~in_range).sum().item()
+    assert outside == 0, (
+        f"{outside} of {res.numel()} elements are outside [{RAND_FROM}, "
+        f"{RAND_FROM + RAND_SCALE}] or not finite: rand left them unwritten or drew out "
+        "of range"
+    )
+    # A bf16 draw from [1, 3] has about 193 representable values (128 in [1, 2), 65 in
+    # [2, 3]), a Float32 one far more; a stuck PRNG gives far fewer.
+    distinct = res.unique().numel()
+    assert distinct >= 64, f"only {distinct} distinct draws in {res.numel()} elements"
 
 
 @parametrize(
@@ -2023,6 +2265,125 @@ def test_eltwise_unary_sfpu_threshold(
     )
 
 
+# Production dispatches a unary SFPU op one face at a time: exp_tile, sigmoid_tile and the
+# other SFPU_OP_CHAIN unary ops run VectorMode::RC at 8 iterations per face, and
+# ttnn.sigmoid also asks for C (left face column), the kda kernels R (top face row). The other
+# unary sweeps make one 32-iteration call over the tile (VectorMode::None), so they never
+# reach the per-face walk or the 8-iteration functor bodies. Each op lists the modes its
+# production callers pass.
+_UNARY_VECTOR_MODES = {
+    MathOperation.Exp: [VectorMode.RC, VectorMode.C, VectorMode.R],
+    MathOperation.Gelu: [VectorMode.RC],
+    MathOperation.GeluTanh: [VectorMode.RC],
+    MathOperation.Log: [VectorMode.RC],
+    MathOperation.Prelu: [VectorMode.RC],
+    MathOperation.Reciprocal: [VectorMode.RC, VectorMode.C],
+    MathOperation.Rsqrt: [VectorMode.RC],
+    MathOperation.Sigmoid: [VectorMode.RC, VectorMode.C, VectorMode.R],
+    MathOperation.Silu: [VectorMode.RC],
+    MathOperation.Sqrt: [VectorMode.RC],
+    MathOperation.Tanh: [VectorMode.RC],
+}
+
+# The faces each vector mode processes at 8 iterations per face or fewer.
+_UNARY_FACES = {
+    VectorMode.RC: (0, 1, 2, 3),
+    VectorMode.R: (0, 1),
+    VectorMode.C: (0, 2),
+    VectorMode.None_: (0,),
+}
+
+
+# Shared with perf_eltwise_unary_sfpu.py. Float16_b only and approximation off: the vector
+# mode changes the dispatch around the op, not its format handling. Approximate Exp in
+# particular is left out: its clamped path (production's default) always runs RC, and the
+# unclamped one is wrong below -88 (test_exponential_clamp_negative).
+UNARY_VECTOR_MODE_SWEEP = dict(
+    formats=input_output_formats([DataFormat.Float16_b]),
+    approx_mode=[ApproximationMode.No],
+    mathop=sorted(_UNARY_VECTOR_MODES, key=lambda op: op.name),
+    fast_mode=lambda mathop: (
+        [FastMode.No, FastMode.Yes]
+        if mathop in SUPPORTED_FAST_MODE_OPS
+        else [FastMode.No]
+    ),
+    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
+    vector_mode=lambda mathop: _UNARY_VECTOR_MODES[mathop],
+    iterations=[8],  # a per-face call walks one face's 8 rows
+    input_dimensions=[[64, 64]],
+)
+
+
+@parametrize(**UNARY_VECTOR_MODE_SWEEP)
+def test_eltwise_unary_sfpu_vector_mode(
+    formats: InputOutputFormat,
+    approx_mode: ApproximationMode,
+    mathop: MathOperation,
+    fast_mode: FastMode,
+    dest_acc: DestAccumulation,
+    vector_mode: VectorMode,
+    iterations: int,
+    input_dimensions: list[int],
+):
+    if mathop not in BROAD_SWEEP_OPS:
+        _skip_bh_unless_fp32(formats, dest_acc)
+
+    eltwise_unary_sfpu(
+        "sources/eltwise_unary_sfpu_test.cpp",
+        formats,
+        dest_acc,
+        approx_mode,
+        mathop,
+        fast_mode,
+        input_dimensions,
+        iterations=iterations,
+        vector_mode=vector_mode,
+    )
+
+
+# The ops that are llk::sfpu op classes, which can read one Dest tile and write another.
+_OUT_OF_PLACE_OPS = [MathOperation.Prelu]
+
+# As in sources/eltwise_unary_sfpu_test.cpp.
+_OUT_OF_PLACE_TILE = 2
+
+
+@skip_for_quasar
+@parametrize(
+    formats=input_output_formats([DataFormat.Float16_b, DataFormat.Float32], same=True),
+    mathop=_OUT_OF_PLACE_OPS,
+    # The tiles after and before the output. Before it, the row offset is negative and has to wrap around Dest.
+    input_offset=[1, -1],
+    vector_mode=[VectorMode.RC, VectorMode.R, VectorMode.C, VectorMode.None_],
+    # Fewer than 8 stop short of the face's last row.
+    iterations=lambda vector_mode: [8, 4, 2] if vector_mode == VectorMode.R else [8],
+)
+def test_eltwise_unary_sfpu_out_of_place(
+    formats: InputOutputFormat,
+    mathop: MathOperation,
+    input_offset: int,
+    vector_mode: VectorMode,
+    iterations: int,
+):
+    # In place, a lane the op fails to store can still hold the right value, as Prelu's positive
+    # lanes do. Out of place it holds the output tile's own.
+    result, golden = eltwise_unary_sfpu(
+        "sources/eltwise_unary_sfpu_test.cpp",
+        formats,
+        dest_acc_for(formats.input_format),
+        ApproximationMode.No,
+        mathop,
+        input_dimensions=[64, 64],
+        iterations=iterations,
+        vector_mode=vector_mode,
+        input_offset=input_offset,
+        return_golden=True,
+    )
+    # The runner gates on the op's wider tolerance. Here every lane, written or not, is held to
+    # 1 ULP: the Float16_b Dest store truncates where the golden rounds to nearest.
+    assert passed_test(golden, result, formats.output_format, max_ulp=1)
+
+
 def eltwise_unary_sfpu(
     test_name="sources/eltwise_unary_sfpu_test.cpp",
     formats: list[InputOutputFormat] | None = None,
@@ -2044,6 +2405,7 @@ def eltwise_unary_sfpu(
     *,
     clamp_negative=True,
     iterations=32,
+    vector_mode=VectorMode.None_,
     stable_sort=StableSort.No,
     fused_sort=FusedSort.No,
     loop_factor=1,
@@ -2061,6 +2423,9 @@ def eltwise_unary_sfpu(
     custom_atol=None,
     custom_rtol=None,
     mm_throttle=None,
+    scan_chain=False,
+    cumsum_compensated=False,
+    input_offset=0,
 ):
     """Shared unary SFPU runner for functional, perf, and accuracy.
 
@@ -2082,6 +2447,12 @@ def eltwise_unary_sfpu(
     needs a tolerance the op's registry row does not describe (the polygamma order sweep).
 
     *mm_throttle* defines ``MM_THROTTLE`` to that level in the kernel build.
+
+    *scan_chain* chains cumsum / cumprod down the tiles of each Dest block (SFPU_SCAN_CHAIN).
+    *cumsum_compensated* runs cumsum's Kahan path (SFPU_CUMSUM_COMPENSATED).
+
+    *input_offset* runs the op out of place, on ``_OUT_OF_PLACE_TILE`` only, reading the tile
+    that many tiles after it (SFPU_INPUT_OFFSET). The input has to fit one Dest block.
     """
     torch.manual_seed(0)
     torch.set_printoptions(precision=10)
@@ -2162,6 +2533,22 @@ def eltwise_unary_sfpu(
                 }
             ),
         )
+        if input_offset or iterations <= 8:
+            # Lanes the op does not write keep the datacopied input (exact when the formats match).
+            lane = torch.arange(golden_tensor.numel())
+            written = torch.ones_like(lane, dtype=torch.bool)
+            if input_offset:
+                written &= lane // MAX_TILE_ELEMENTS == _OUT_OF_PLACE_TILE
+                # Line each tile's result up with the tile that reads it.
+                golden_tensor = golden_tensor.roll(-input_offset * MAX_TILE_ELEMENTS)
+            if iterations <= 8:
+                face = lane % MAX_TILE_ELEMENTS // MAX_FACE_ELEMENTS
+                written &= torch.isin(face, torch.tensor(_UNARY_FACES[vector_mode]))
+                # An iteration is 32 lanes, and each pair of them fills four rows.
+                written &= lane % MAX_FACE_ELEMENTS < 32 * iterations
+            golden_tensor = torch.where(
+                written, golden_tensor, src_A.flatten().to(golden_tensor.dtype)
+            )
 
     configuration = build_eltwise_unary_sfpu_config(
         formats,
@@ -2185,6 +2572,7 @@ def eltwise_unary_sfpu(
         twos_complement=twos_complement,
         clamp_negative=clamp_negative,
         iterations=iterations,
+        vector_mode=vector_mode,
         stable_sort=stable_sort,
         fused_sort=fused_sort,
         loop_factor=loop_factor,
@@ -2192,6 +2580,9 @@ def eltwise_unary_sfpu(
         is_perf=is_perf,
         run_types=run_types,
         mm_throttle=mm_throttle,
+        scan_chain=scan_chain,
+        cumsum_compensated=cumsum_compensated,
+        input_offset=input_offset,
     )
 
     if is_perf and not collect_result:
@@ -2263,6 +2654,7 @@ def build_eltwise_unary_sfpu_config(
     twos_complement=False,
     clamp_negative=True,
     iterations=32,
+    vector_mode=VectorMode.None_,
     stable_sort=StableSort.No,
     fused_sort=FusedSort.No,
     loop_factor=1,
@@ -2270,6 +2662,9 @@ def build_eltwise_unary_sfpu_config(
     is_perf=False,
     run_types=None,
     mm_throttle=None,
+    scan_chain=False,
+    cumsum_compensated=False,
+    input_offset=0,
 ):
     """The templates, runtimes and stimuli the shared unary kernel reads, as one config.
 
@@ -2295,6 +2690,7 @@ def build_eltwise_unary_sfpu_config(
             MATH_OP(mathop=mathop),
             APPROX_MODE(approx_mode),
             ITERATIONS(iterations),
+            VECTOR_MODE(vector_mode),
             FAST_MODE(fast_mode),
             STABLE_SORT(stable_sort),
             FUSED_SORT(fused_sort),
@@ -2327,6 +2723,9 @@ def build_eltwise_unary_sfpu_config(
                 ]
             ),
             *([] if mm_throttle is None else [MM_THROTTLE(mm_throttle)]),
+            SFPU_SCAN_CHAIN(scan_chain),
+            SFPU_CUMSUM_COMPENSATED(cumsum_compensated),
+            *([] if input_offset == 0 else [SFPU_INPUT_OFFSET(input_offset)]),
         ],
         "runtimes": [
             TILE_COUNT(tile_cnt_A),
@@ -2356,9 +2755,6 @@ def build_eltwise_unary_sfpu_config(
     )
 
 
-# Inputs at or below this one store 0: the exp leaf's biased exponent 127 - |z| log2(e) drops below 1, so
-# e^-|z| is 0, as in stock's sigmoid. The exact result there is a tiny normal; it is not scored.
-_QUICK_GELU_LOGISTIC_FLUSH_INPUT = -51.5
 # An exact result this close (relative) above the smallest normal may be stored as 0 by the last multiply.
 _QUICK_GELU_BOUNDARY_BAND = 2.0**-12
 
@@ -2385,16 +2781,13 @@ def test_eltwise_unary_sfpu_quick_gelu_every_bf16_input(dest_acc):
     )
     values = (torch.arange(65536, dtype=torch.int32) << 16).view(torch.float32)
     values = torch.sort(values[torch.isfinite(values)]).values
-    inputs = torch.cat([values, torch.zeros(65536 - values.numel())])
     golden, result = golden.flatten().to(torch.bfloat16), result.flatten().to(
         torch.bfloat16
     )
     tiny = torch.finfo(torch.float32).tiny
     magnitude = golden.float().abs()
-    scored = (
-        (magnitude >= tiny * (1 + _QUICK_GELU_BOUNDARY_BAND))
-        & (inputs > _QUICK_GELU_LOGISTIC_FLUSH_INPUT)
-        & torch.isfinite(golden.float())
+    scored = (magnitude >= tiny * (1 + _QUICK_GELU_BOUNDARY_BAND)) & torch.isfinite(
+        golden.float()
     )
     scored[values.numel() :] = False
     steps = ulp_distance(golden, result)[scored]

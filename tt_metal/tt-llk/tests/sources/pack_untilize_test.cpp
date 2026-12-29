@@ -82,7 +82,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
         _llk_unpack_A_init_<BroadcastType::NONE, false /* acc_to_dest */, EltwiseBinaryReuseDestType::NONE, unpack_to_dest>(
             0 /* transpose_of_faces */, 0 /* within_face_16x16_transpose */, tensor_shape, formats.unpack_A_src, formats.unpack_A_dst);
         _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
-            formats.unpack_A_src, formats.unpack_B_src, formats.unpack_A_dst, formats.unpack_B_dst, TEST_FACE_R_DIM, TEST_FACE_R_DIM, num_faces, num_faces);
+            formats.unpack_A_src,
+            formats.unpack_B_src,
+            formats.unpack_A_dst,
+            formats.unpack_B_dst,
+            // Built in place from the compile-time sizes so the shape folds; passing tensor_shape reloads it from the stack.
+            ckernel::tensor_shape_from_num_faces(TEST_FACE_R_DIM, num_faces),
+            ckernel::tensor_shape_from_num_faces(TEST_FACE_R_DIM, num_faces));
         PROFILER_SYNC();
     }
 
@@ -94,12 +100,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 // Stand in for unpack's half of the unpack-to-Dest handshake:
                 // accept math's Dest index and release one tile without reading L1.
-                for (std::uint32_t tile = 0; tile < LOOP_FACTOR * TILE_CNT; ++tile)
-                {
-                    (void)mailbox_read(ThreadId::MathThreadId);
-                    wait_for_dest_available();
-                    t6_semaphore_post<p_stall::UNPACK0>(semaphore::UNPACK_TO_DEST);
-                }
+                _perf_unpack_to_dest_handshakes(LOOP_FACTOR * TILE_CNT);
             }
             else
             {
@@ -247,8 +248,15 @@ constexpr auto PACK_MODE                              = llk_test_pack_mode_v<UNT
 
 inline void untilize_block(std::uint32_t output_address, std::uint32_t output_format, std::uint32_t num_faces)
 {
-    _llk_pack_untilize_wrapper_<BLOCK_CT_DIM, FULL_CT_DIM, false /* diagonal */, false /* narrow_row */, TILE_C_DIM, TILE_DST_CT_OFFSET>(
-        output_address, output_format, TEST_FACE_R_DIM, num_faces, 0 /* tile_dst_rt_offset */);
+    _llk_pack_untilize_wrapper_<
+        BLOCK_CT_DIM,
+        FULL_CT_DIM,
+        false /* diagonal */,
+        false /* narrow_row */,
+        TILE_C_DIM,
+        TILE_DST_CT_OFFSET,
+        false /* dense */,
+        is_fp32_dest_acc_en>(output_address, output_format, TEST_FACE_R_DIM, num_faces, 0 /* tile_dst_rt_offset */);
 }
 
 void run_kernel(RUNTIME_PARAMETERS params)
@@ -268,7 +276,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
         START_PERF_MEASURE("INIT")
         _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, PACK_MODE>(
-            formats.pack_src, formats.pack_dst, NUM_DATUMS_IN_TILE /* tile_size */, TEST_FACE_R_DIM, TILE_C_DIM, num_faces);
+            formats.pack_src, formats.pack_dst, NUM_DATUMS_IN_TILE /* tile_size */, ckernel::make_tensor_shape_from_legacy(TEST_FACE_R_DIM, num_faces));
         _llk_pack_dest_init_wrapper_<dest_sync, is_fp32_dest_acc_en, PACK_MODE>();
         _llk_pack_untilize_init_wrapper_<BLOCK_CT_DIM, FULL_CT_DIM>(formats.pack_src, formats.pack_dst, TEST_FACE_R_DIM, num_faces);
         PROFILER_SYNC();

@@ -10,6 +10,7 @@
 #include <tuple>
 
 #include <enchantum/enchantum.hpp>
+#include <fmt/ranges.h>
 #include <tt-logger/tt-logger.hpp>
 #include <tt_stl/assert.hpp>
 
@@ -44,10 +45,10 @@ public:
         add_relays();
         add_scatters();
         add_splits();
+        add_host_rdma_channels();
         for (const auto& vc : g_.vcs) {
             add_eth_edges(vc.id);
         }
-        add_rings();
         return std::move(g_);
     }
 
@@ -109,6 +110,41 @@ private:
             if (rules_.has_worker(port, vc)) {
                 add_channel(LogicalChannel{.router = r, .vc = vc, .kind = ChannelKind::Sender, .injection = true});
             }
+        }
+    }
+
+    // after the turns, relays, scatters and splits, once every router's relay and split role is known, so it follows
+    // every other VC0 sender and is never relayed. A split owner sends host_rdma traffic through the same split as its
+    // worker channel. A router that relays (its link is down) or takes a relay or a split gets none: the host_rdma
+    // channel is VC0's last sender (RouterVcShape::host_rdma_channel), a relay sender sits at its own index past the
+    // stock VC0 (builder_config::inter_domain_relay_sender_channel), and the two cannot share a router within the
+    // sender ceiling. A host_rdma write cannot leave by such a router (ControlPlane::get_host_rdma_connection_info).
+    void add_host_rdma_channels() {
+        std::vector<std::string> skipped;
+        for (RouterIndex r = 0; r < g_.routers.size(); ++r) {
+            if (!rules_.has_host_rdma(g_.routers[r].port)) {
+                continue;
+            }
+            const auto senders = g_.channels_of(r, ChannelKind::Sender);
+            if (g_.routers[r].port.relay_plane || std::any_of(senders.begin(), senders.end(), [&](ChannelIndex c) {
+                    return is_relay_sender(g_, g_.channels[c]);
+                })) {
+                skipped.push_back(g_.routers[r].id);
+                continue;
+            }
+            const ChannelIndex c = add_channel(LogicalChannel{
+                .router = r, .vc = 0, .kind = ChannelKind::Sender, .injection = true, .host_rdma = true});
+            // the kernel splits every worker channel off VC2, the host_rdma channel included
+            if (const auto split = split_into_.find(r); split != split_into_.end()) {
+                g_.edges.push_back(LogicalEdge{.from = c, .to = split->second, .transport = Transport::Noc});
+            }
+        }
+        if (!skipped.empty()) {
+            log_debug(
+                tt::LogFabric,
+                "fabric graph: no host_rdma channel on {} router(s) that relay or take a relay or split: {}",
+                skipped.size(),
+                fmt::join(skipped, " "));
         }
     }
 
@@ -268,9 +304,11 @@ private:
                 }
                 slot->second = add_channel(
                     LogicalChannel{.router = aux[k], .vc = 0, .kind = ChannelKind::Sender, .from = side.second});
+                split_into_.emplace(owners[k], slot->second);
                 for (ChannelIndex c : g_.channels_of(owners[k], ChannelKind::Sender)) {
                     // VC0/VC1 traffic leaving the domain, from the worker channels only: the kernel does not split
-                    // forwarded traffic (deferred), so only they get split edges
+                    // forwarded traffic (deferred), so only they get split edges (a host_rdma channel, added later,
+                    // gets its own in add_host_rdma_channels)
                     if (g_.channels[c].vc != 2 && !g_.channels[c].from.has_value()) {
                         g_.edges.push_back(LogicalEdge{.from = c, .to = slot->second, .transport = Transport::Noc});
                     }
@@ -301,52 +339,13 @@ private:
         }
     }
 
-    // walk E (or N) routers chip to chip; getting back to the start means it's a ring
-    void add_rings() {
-        std::set<RouterIndex> seen;
-        for (RouterIndex start = 0; start < g_.routers.size(); ++start) {
-            const auto& s = g_.routers[start].port;
-            const bool walks = *s.direction == RoutingDirection::E || *s.direction == RoutingDirection::N;
-            if (s.capability != EdgeCapability::INTRAMESH_CARDINAL || !walks || seen.contains(start)) {
-                continue;
-            }
-            std::vector<RouterIndex> members{start};
-            RouterIndex at = start;
-            bool closed = false;
-            while (members.size() <= g_.routers.size()) {
-                const auto& far = g_.routers[*g_.routers[at].peer].port;
-                const auto next = by_key_.find(RouterKey{far.node, s.direction, s.plane});
-                if (next == by_key_.end() || !g_.routers[next->second].peer ||
-                    g_.routers[next->second].port.capability != EdgeCapability::INTRAMESH_CARDINAL) {
-                    break;
-                }
-                if (next->second == start) {
-                    closed = true;
-                    break;
-                }
-                members.push_back(next->second);
-                at = next->second;
-            }
-            seen.insert(members.begin(), members.end());
-            if (!closed) {
-                continue;
-            }
-            for (const auto& vc : g_.vcs) {
-                g_.rings.push_back(Ring{
-                    .id = "ring." + g_.routers[start].id + ".vc" + std::to_string(vc.id),
-                    .vc = vc.id,
-                    .plane = s.plane,
-                    .members = members});
-            }
-        }
-    }
-
     const std::vector<Port>& ports_;
     const WiringRules& rules_;
     LogicalGraph g_;
     std::map<RouterKey, RouterIndex> by_key_;
     std::map<std::pair<FabricNodeId, uint32_t>, std::vector<RouterIndex>> on_chip_plane_;
     std::map<std::tuple<RouterIndex, uint32_t, PortDirection>, ChannelIndex> forwarding_;  // (router, vc, from)
+    std::map<RouterIndex, ChannelIndex> split_into_;  // a split owner -> the aux router's relay sender it splits into
 };
 
 }  // namespace

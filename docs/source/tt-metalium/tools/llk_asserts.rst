@@ -95,7 +95,7 @@ After the run completes, three artifacts are available for analysis:
 
 A failing ``LLK_ASSERT`` executes ``ebreak`` on a TRISC, which silently hangs that core. The host
 keeps waiting on a command-queue completion that will never arrive. The script wires up
-six environment variables that turn this otherwise-mysterious hang into a precise,
+five environment variables (it also exports ``TT_METAL_DEVICE_PRINT=1``, which nothing reads) that turn this otherwise-mysterious hang into a precise,
 self-triaged failure:
 
 .. list-table::
@@ -106,7 +106,7 @@ self-triaged failure:
      - Purpose
    * - ``TT_METAL_DISPATCH_TIMEOUT_COMMAND_TO_EXECUTE``
      - Shell command run by the host when a dispatch timeout is detected. The script sets it to
-       ``$TT_METAL_HOME/tools/tt-triage.py --run=dump_lightweight_asserts > <assert_output_path> && tt-smi -r``
+       ``python3 $TT_METAL_HOME/tools/tt-triage.py --run=dump_lightweight_asserts > <assert_output_path> && tt-smi -r``
        — first dump the lightweight asserts (callstack, template params, runtime args, locals)
        to the file you specified, then reset the device with ``tt-smi -r`` so the next run
        starts from a clean state.
@@ -114,8 +114,8 @@ self-triaged failure:
      - Short host-side completion timeout. Without it, the host would wait the full default
        timeout (minutes) before declaring the hang and firing the triage command.
    * - ``TT_RUN_DISABLED_TRIAGE_SCRIPTS_IN_CI=1``
-     - Allows the triage scripts (including ``dump_lightweight_asserts``) to execute even
-       when running under CI-like conditions where they are otherwise gated off.
+     - Enables triage scripts that are disabled by default (e.g. ``dump_risc_debug_signals``);
+       not required by ``dump_lightweight_asserts``.
    * - ``TT_METAL_DPRINT_CORES=all``
      - Subscribes the host dprint server to every core. Without this, ``DPRINT``
        statements on TRISCs would not be captured.
