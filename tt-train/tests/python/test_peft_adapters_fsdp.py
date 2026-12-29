@@ -204,11 +204,14 @@ def test_fsdp_tp_peft_export_and_backward(fresh_device_mesh, tmp_path):
 
         # Replicated (unsharded) model loaded from the same generated canonical arrays exports the exact same files.
         _, rep_lora, rep_spec = _build(strategy=TPStrategy.NONE, use_fsdp=False)
+        base_logits = _forward_tokens(rep_lora)
         dcp.assign_canonical(rep_lora, saved)
         rep_out = export_peft(rep_lora, rep_spec, tmp_path / "replicated", base_model_name_or_path="base")
         assert_same_adapter_dir(rep_out, live_out)
         rep_logits = _forward_tokens(rep_lora)
         assert np.all(np.isfinite(rep_logits)) and np.linalg.norm(rep_logits) > 1e-3
+        adapter_delta = float(np.linalg.norm(rep_logits[0, 0] - base_logits[0, 0]) / np.linalg.norm(base_logits[0, 0]))
+        assert adapter_delta > 0.1, f"premise check: adapters barely moved logits ({adapter_delta:.2%})"
         for coord in ((0, 1), (1, 0), (1, 1)):
             np.testing.assert_array_equal(rep_logits[coord], rep_logits[0, 0])
 
@@ -228,6 +231,7 @@ def test_fsdp_tp_peft_export_and_backward(fresh_device_mesh, tmp_path):
         fresh_logits = logits.to_numpy(ttnn.DataType.FLOAT32, composer=logits_composer)
         assert fresh_logits.shape == (2, 1, SEQ_LEN, VOCAB) and np.all(np.isfinite(fresh_logits))
         np.testing.assert_array_equal(fresh_logits[0, 0], fresh_logits[1, 0])
+        # 2% relative L2 accommodates BF16 TP all-reduce summation order across shards (vs >10% adapter delta above).
         rel_err = float(np.linalg.norm(fresh_logits[0, 0] - rep_logits[0, 0]) / np.linalg.norm(rep_logits[0, 0]))
         assert rel_err < 2e-2, f"FSDP x TP restored logits drifted {rel_err:.2%} from replicated reference"
         loss = ttml.ops.unary.mean(logits)

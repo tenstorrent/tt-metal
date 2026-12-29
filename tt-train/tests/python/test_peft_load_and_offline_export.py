@@ -816,7 +816,11 @@ def test_export_peft_from_checkpoint_rejects_bad_args_and_malformed_checkpoints(
         with expect_error(ValueError, msg):
             export_peft_from_checkpoint(tmp_path / "ckpt", spec, tmp_path / "out", "base", ["o_proj"], 8.0)
 
-    # Also verify huge rank overflow with use_rslora=True.
+    # Also verify huge rank overflow with use_rslora=True, mismatched ranks across layers, and duplicate-rule prefixes
+    # all fail before dcp.iter_canonical reads tensor bytes.
+    iter_called: list[bool] = []
+    monkeypatch.setattr(dcp, "iter_canonical", lambda *a, **kw: (iter_called.append(True), iter(()))[1])
+
     huge_entries = {
         out_a: make_fake_dcp_entry(out_a, (1, 1, 10**400, 64)),
         out_b: make_fake_dcp_entry(out_b, (1, 1, 64, 10**400)),
@@ -826,6 +830,33 @@ def test_export_peft_from_checkpoint_rejects_bad_args_and_malformed_checkpoints(
         export_peft_from_checkpoint(
             tmp_path / "ckpt", spec, tmp_path / "huge_rs", "base", ["o_proj"], 8.0, use_rslora=True
         )
+
+    out1_a = "model/LoraModel/model/blocks/1/attention/out_linear/lora_A"
+    out1_b = "model/LoraModel/model/blocks/1/attention/out_linear/lora_B"
+    mismatched_rank_entries = {
+        out_a: make_fake_dcp_entry(out_a, (1, 1, RANK, 64)),
+        out_b: make_fake_dcp_entry(out_b, (1, 1, 64, RANK)),
+        out1_a: make_fake_dcp_entry(out1_a, (1, 1, RANK * 2, 64)),
+        out1_b: make_fake_dcp_entry(out1_b, (1, 1, 64, RANK * 2)),
+    }
+    monkeypatch.setattr(
+        dcp, "read_index", lambda _d: SimpleNamespace(trainable_only=True, entries=mismatched_rank_entries)
+    )
+    with expect_error(ValueError, "mix ranks"):
+        export_peft_from_checkpoint(tmp_path / "ckpt", spec, tmp_path / "mismatch_rank", "base", ["o_proj"], 8.0)
+
+    dup_a = "model/Wrapper/blocks/0/attention/out_linear/lora_A"
+    dup_b = "model/Wrapper/blocks/0/attention/out_linear/lora_B"
+    dup_rule_entries = {
+        out_a: make_fake_dcp_entry(out_a, (1, 1, RANK, 64)),
+        out_b: make_fake_dcp_entry(out_b, (1, 1, 64, RANK)),
+        dup_a: make_fake_dcp_entry(dup_a, (1, 1, RANK, 64)),
+        dup_b: make_fake_dcp_entry(dup_b, (1, 1, 64, RANK)),
+    }
+    monkeypatch.setattr(dcp, "read_index", lambda _d: SimpleNamespace(trainable_only=True, entries=dup_rule_entries))
+    with expect_error(ValueError, "maps to the same spec rule"):
+        export_peft_from_checkpoint(tmp_path / "ckpt", spec, tmp_path / "dup_rule", "base", ["o_proj"], 8.0)
+    assert not iter_called and not (tmp_path / "mismatch_rank").exists() and not (tmp_path / "dup_rule").exists()
 
 
 def test_export_peft_from_checkpoint_refuses_cross_block_and_cross_submodule_aliasing(
