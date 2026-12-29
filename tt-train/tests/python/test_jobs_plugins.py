@@ -110,7 +110,6 @@ def _registers(name: str) -> str:
 def test_plugins_load_from_caller_env_and_entry_points_with_extras_dedup(tmp_path, plugin, monkeypatch, expect_error):
     by_caller = plugin(_registers("by_caller"))
     by_env = plugin(_registers("by_environment"))
-    ep_order: list[str] = []
     installed_a = plugin(_registers("installed_a"))
     installed_b = plugin(_registers("installed_b"))
     real_eps = metadata.entry_points
@@ -124,20 +123,12 @@ def test_plugins_load_from_caller_env_and_entry_points_with_extras_dedup(tmp_pat
             SimpleNamespace(name="a_plug", value=f"{installed_a} [extra]", dist=SimpleNamespace(name="my-bringup")),
         ]
 
-    real_import = importlib.import_module
-
-    def _recording_import(name, *a, **kw):
-        if name in (installed_a, installed_b):
-            ep_order.append(name)
-        return real_import(name, *a, **kw)
-
     monkeypatch.setattr(metadata, "entry_points", fake_entry_points)
-    monkeypatch.setattr(importlib, "import_module", _recording_import)
     # Also list the same module without [extra] in $TTML_JOBS_PLUGINS to verify PEP 508 extras dedup.
     monkeypatch.setenv("TTML_JOBS_PLUGINS", f"{by_env}, {installed_a}")
 
     loaded = load_plugins([by_caller])
-    assert ep_order == [installed_a, installed_b]
+    assert [m for m in loaded if m in (installed_a, installed_b)] == [installed_a, installed_b]
     assert {by_caller, by_env, installed_a, installed_b} <= set(loaded)
     assert {"by_caller", "by_environment", "installed_a", "installed_b"} <= set(dataset_provider_names())
     # Idempotent reload does not re-execute registrations.
@@ -155,7 +146,6 @@ def test_plugins_load_from_caller_env_and_entry_points_with_extras_dedup(tmp_pat
 
     # Real importlib.metadata.entry_points discovery from an on-disk *.dist-info/entry_points.txt on sys.path.
     monkeypatch.delenv("TTML_JOBS_PLUGINS", raising=False)
-    monkeypatch.setattr(importlib, "import_module", real_import)
     dist_site = tmp_path / "dist_site"
     dist_site.mkdir()
     real_mod = f"dist_plug_{uuid.uuid4().hex[:8]}"
@@ -369,6 +359,67 @@ def test_a_plugin_failure_reaches_on_setup_error_and_reentrant_plugin_loads_once
         assert not t.is_alive()
     assert not errors and len(results) == 2 and sys.modules[slow_plug].calls == 1
     assert all(slow_plug in r for r in results)
+
+    # Re-entrant load_plugins() followed by a later import error must not poison _loaded.
+    reentrant_fail = plugin(
+        "from ttml.jobs import load_plugins\nload_plugins([__name__])\nraise RuntimeError('late boom')\n"
+    )
+    with expect_error(PluginError, rf"{reentrant_fail}.*late boom"):
+        load_plugins([reentrant_fail])
+    assert reentrant_fail not in load_plugins()
+    with expect_error(PluginError, rf"{reentrant_fail}.*late boom"):
+        load_plugins([reentrant_fail])
+
+    # A second thread racing with a plug-in that re-enters load_plugins() BEFORE registering must still wait on
+    # CPython's module import lock until the registration finishes (not skip import via premature _loaded entry).
+    reentrant_gate = threading.Event()
+    reentrant_release = threading.Event()
+    reentrant_waiter = plugin(
+        "from ttml.jobs import EmptyOptions, InMemoryProvider, load_plugins, register_dataset_provider\n"
+        "def _late_ds(*a):\n"
+        "    return InMemoryProvider([{}])\n"
+        "_late_ds.Options = EmptyOptions\n"
+        "load_plugins([__name__])\n"
+        f"import sys as _sys\n"
+        f"_t = _sys.modules[{__name__!r}]\n"
+        "_t._REENTRANT_GATE.set()\n"
+        "_t._REENTRANT_RELEASE.wait(timeout=5.0)\n"
+        "register_dataset_provider('after_reentrant_wait', _late_ds)\n"
+    )
+    monkeypatch.setattr(sys.modules[__name__], "_REENTRANT_GATE", reentrant_gate, raising=False)
+    monkeypatch.setattr(sys.modules[__name__], "_REENTRANT_RELEASE", reentrant_release, raising=False)
+    waiter_saw: list[bool] = []
+    waiter_errs: list[BaseException] = []
+
+    def _loader():
+        try:
+            load_plugins([reentrant_waiter])
+        except BaseException as exc:
+            waiter_errs.append(exc)
+
+    def _observer():
+        try:
+            assert reentrant_gate.wait(timeout=5.0)
+            load_plugins([reentrant_waiter])
+            waiter_saw.append("after_reentrant_wait" in dataset_provider_names())
+        except BaseException as exc:
+            waiter_errs.append(exc)
+
+    t_loader = threading.Thread(target=_loader)
+    t_obs = threading.Thread(target=_observer)
+    t_loader.start()
+    t_obs.start()
+    assert reentrant_gate.wait(timeout=5.0)
+    # Give observer thread a brief window to hit load_plugins() while t_loader is parked post-reentry.
+    import time
+
+    time.sleep(0.05)
+    assert not waiter_saw, "observer must still be waiting on module import lock before registration completes"
+    reentrant_release.set()
+    t_loader.join(timeout=5.0)
+    t_obs.join(timeout=5.0)
+    assert not t_loader.is_alive() and not t_obs.is_alive()
+    assert not waiter_errs and waiter_saw == [True]
 
 
 PLUGIN = '''

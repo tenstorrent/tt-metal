@@ -121,10 +121,11 @@ def load_plugins(modules: Iterable[str] = ()) -> list[str]:
         if spec in _loaded:
             continue
         try:
-            importlib.import_module(spec)
+            module = importlib.import_module(spec)
         except Exception as error:
             raise PluginError(f"the ttml.jobs plug-in {spec!r} ({source}) failed to load: {error}") from error
-        _loaded.setdefault(spec, source)
+        if not getattr(getattr(module, "__spec__", None), "_initializing", False):
+            _loaded.setdefault(spec, source)
     return list(_loaded)
 
 
