@@ -99,7 +99,6 @@ class TtDeviceResetTests(unittest.TestCase):
         for name in (
             "TT_VISIBLE_DEVICES",
             "TT_DEVICE_RESET_TIMEOUT",
-            "TT_DEVICE_RESET_SCOPE",
             "TT_DEVICE_LINKED_CHIPS",
             "TT_METAL_INSPECTOR_RPC_SERVER_ADDRESS",
             "TT_METAL_SIMULATOR",
@@ -394,12 +393,12 @@ class TtDeviceResetTests(unittest.TestCase):
         self.assertEqual(self.starts("4,5"), "clean")
         self.assertFalse(self.flag("4-5").exists())
 
-    # --- TT_DEVICE_RESET_SCOPE=chips: only this run's boards, while other runs go on ---
+    # --- TT_DEVICE_LINKED_CHIPS: only this run's boards, while runs on chips not linked to them go on ---
 
     CLEAR = 'rm -f "$TT_DEVICE_DIRTY_FLAG"'
 
     def own_scope(self, linked="none"):
-        self.env.update(TT_DEVICE_RESET_SCOPE="chips", TT_DEVICE_LINKED_CHIPS=linked)
+        self.env["TT_DEVICE_LINKED_CHIPS"] = linked
 
     def test_own_scope_resets_only_its_boards_while_unlinked_runs_go_on(self):
         self.host(TWO_SQUARES, OTHER_PCI)
@@ -452,12 +451,6 @@ class TtDeviceResetTests(unittest.TestCase):
         self.assertTrue(self.flag("0-1-2-3").exists())
         other.communicate(timeout=30)
 
-    def test_without_the_linked_chips_the_scope_is_the_host(self):
-        self.host(LADDER, LADDER_PCI)
-        self.env["TT_DEVICE_RESET_SCOPE"] = "chips"
-        self.reset("0,1,2,3")
-        self.assertEqual(self.resets(), ["tt-smi -r TT_VISIBLE_DEVICES=unset"])
-
     def test_after_an_own_scope_reset_only_runs_across_its_edge_are_dirty(self):
         self.host(LADDER, LADDER_PCI)
         self.own_scope()
@@ -487,7 +480,7 @@ class TtDeviceResetTests(unittest.TestCase):
         self.own_scope()
         self.reset("0,1", then=self.CLEAR)
         self.events.unlink()
-        self.env["TT_DEVICE_RESET_SCOPE"] = "host"
+        del self.env["TT_DEVICE_LINKED_CHIPS"]
         self.assertIn("rc=0", self.reset("0,1,2,3", then=self.CLEAR))
         self.assertEqual(self.resets(), ["tt-smi -r TT_VISIBLE_DEVICES=unset"])
 
@@ -515,51 +508,19 @@ class TtDeviceResetTests(unittest.TestCase):
         self.reset(None)
         self.assertEqual(self.resets(), ["tt-smi -r TT_VISIBLE_DEVICES=unset"])
 
-    def test_which_resets_hit_other_runs(self):
-        self.host(LADDER, LADDER_PCI)
-
-        def hits(scope, visible):
-            self.env.update(TT_DEVICE_RESET_SCOPE=scope, TT_DEVICE_LINKED_CHIPS="4,5")
-            run = self.run_lock(visible, then="tt_device_reset_hits_others && echo yes || echo no", reset=False)
-            return run.communicate(timeout=30)[0].strip()
-
-        self.assertEqual(hits("host", "0,1,2,3"), "yes")
-        self.assertEqual(hits("host", "0,1,2,3,4,5,6,7"), "no")
-        self.assertEqual(hits("host", None), "no")
-        self.assertEqual(hits("chips", "0,1,2,3"), "no")
-        linked = self.run_lock("4,5,6,7", hold_s=1.5, reset=False)
-        time.sleep(0.5)
-        self.assertEqual(hits("chips", "0,1,2,3"), "yes")  # a run is on the linked chips now
-        linked.communicate(timeout=30)
-
     # --- one Inspector port per run ---
 
     def inspector(self, visible):
-        show = 'echo "${TT_METAL_INSPECTOR_RPC_SERVER_ADDRESS-unset}|$TT_DEVICE_TRIAGE_ARGS"'
+        show = 'echo "${TT_METAL_INSPECTOR_RPC_SERVER_ADDRESS-unset}"'
         return self.run_lock(visible, then=show, reset=False).communicate(timeout=30)[0].strip()
 
     def test_runs_on_other_chips_get_other_inspector_ports(self):
         self.host(LADDER, LADDER_PCI)
-        self.assertEqual(
-            self.inspector("3,2,1,0"), "localhost:50100|--inspector-rpc-host=localhost --inspector-rpc-port=50100"
-        )
-        self.assertEqual(
-            self.inspector("4,5,6,7"), "localhost:50164|--inspector-rpc-host=localhost --inspector-rpc-port=50164"
-        )
-        self.assertEqual(self.inspector(None), "unset|")
-
-    def test_a_set_inspector_address_is_kept(self):
-        self.host(LADDER, LADDER_PCI)
+        self.assertEqual(self.inspector("3,2,1,0"), "localhost:50100")
+        self.assertEqual(self.inspector("4,5,6,7"), "localhost:50164")
+        self.assertEqual(self.inspector(None), "unset")
         self.env["TT_METAL_INSPECTOR_RPC_SERVER_ADDRESS"] = "127.0.0.1:6000"
-        self.assertEqual(
-            self.inspector("4,5,6,7"), "127.0.0.1:6000|--inspector-rpc-host=127.0.0.1 --inspector-rpc-port=6000"
-        )
-
-    def test_a_probe_hands_its_port_to_triage(self):
-        self.host(LADDER, LADDER_PCI)
-        (self.base / "umd/ttexalens.py").touch()  # without it the probe runs no triage
-        show = "import os; print(os.environ['TT_METAL_DISPATCH_TIMEOUT_COMMAND_TO_EXECUTE'])"
-        self.assertIn("--inspector-rpc-port=50100", self.probe(show).stdout)
+        self.assertEqual(self.inspector("4,5,6,7"), "127.0.0.1:6000")
 
     # --- the python that reads the links ---
 

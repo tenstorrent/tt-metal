@@ -187,7 +187,7 @@ Inspector is the part of Metal's host runtime that keeps track of what the host 
 
 Triage gets Inspector's data in one of two ways, tried in this order:
 
-1. Live, over RPC, while the process is still running. The port is 50051 plus the MPI rank.
+1. Live, over RPC, while the process is still running. The port is the one in `TT_METAL_INSPECTOR_RPC_SERVER_ADDRESS` (default 50051) plus the MPI rank.
 2. From the files Metal serializes while it runs (`<method>.capnp.bin`), when the process is gone. Only methods without parameters are serialized. Triage looks in `--inspector-log-path`, else `$TT_METAL_LOGS_PATH/generated/inspector`, else `<tmp>/tt-metal/inspector`. Metal writes the files to `$TT_METAL_LOGS_PATH/generated/inspector`, which defaults to the current directory, so set the same `TT_METAL_LOGS_PATH` for both, or pass `--inspector-log-path`.
 
 With neither, the `inspector_data` script raises `InspectorException`, and the scripts that depend on it don't run.
