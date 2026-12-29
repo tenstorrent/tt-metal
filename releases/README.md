@@ -28,7 +28,7 @@ TT-Metal Releases
 | [0.57.0](https://github.com/tenstorrent/tt-metal/releases/tag/v0.57.0) | Apr 15, 2025 | - |
 | [0.56.0](https://github.com/tenstorrent/tt-metal/releases/tag/v0.56.0) | Mar 7, 2025  | - |
 
-This table is not updated past 0.65.0. For later releases, see [Releases](https://github.com/tenstorrent/tt-metal/releases).
+This table may lag the latest release; for anything newer, see [Releases](https://github.com/tenstorrent/tt-metal/releases).
 
 ## AI-IP Release Notes
 
