@@ -54,7 +54,7 @@ void bind_experimental_offset_cumsum_operation(nb::module_& mod) {
                   global semaphores to the reserved L1_SMALL region instead of the main L1 floor.
                   Defaults to False.
                 * :attr:`subdevice_id`: Sub-device that runs the all_gather and its untilize. It must hold
-                  core (0, 0). Defaults to the first one.
+                  core (0, 0). Defaults to None: the whole grid.
 
         )doc",
         &offset_cumsum,

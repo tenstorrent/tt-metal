@@ -72,6 +72,7 @@ void kernel_main() {
             if (tile % norm_read_tiles == 0) {
                 cb_in.wait_front(tile + norm_read_tiles);
             }
+            // ELWMUL adds into DEST: sums y^2.
             mul_tiles(cb_in_id, cb_in_id, tile, tile, 0);
         }
         tile_regs_commit();

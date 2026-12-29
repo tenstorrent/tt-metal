@@ -174,6 +174,7 @@ def sham_moves(model, scratch, sync, moves, labels) -> None:
     shape = tuple(model.mesh_device.shape)
     epc = model.moes[0].experts_per_chip
     source = model.expert_slot(model.moes[0], 0)
+    # Copies may share a scratch slot; it is never read.
     copies = [(source, scratch, a // epc, b // epc) for _, kind, a, b in moves if kind == "copy"]
     if copies:
         model.copy_experts(copies)
