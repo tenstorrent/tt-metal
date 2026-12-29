@@ -59,7 +59,7 @@ def _fork_supports(kwargs, joint_tensors):
 
 
 def _fork_semaphores(semaphores, mesh_device, cluster_axis):
-    """The fork needs 2 + ring_size semaphores (the shared op takes 3). The extras live on the mesh device, so they
+    """The fork needs 2 + ring_size semaphores (the shared op takes 4 with a halo). The extras live on the mesh device, so they
     outlive the programs and traces that bake their addresses but not the device."""
     semaphores = list(semaphores)
     missing = 2 + tuple(mesh_device.shape)[cluster_axis] - len(semaphores)
