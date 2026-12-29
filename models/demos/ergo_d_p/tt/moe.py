@@ -392,6 +392,7 @@ class ErgoMoE:
             score_func="sigmoid",
             padding_config=self.padding_config,
             weights_layout=ttnn.ROW_MAJOR_LAYOUT,
+            indices_layout=ttnn.ROW_MAJOR_LAYOUT,
             expert_labels=self.expert_labels,
             labels_row=self.labels_row,
             label_slices=self.label_slices,
@@ -414,7 +415,6 @@ class ErgoMoE:
         if self.expert_labels is not None:
             self.route_counts, self.route_histograms = counts, histograms
         top_k = self.config.num_experts_per_tok
-        indices = ttnn.to_layout(indices, ttnn.ROW_MAJOR_LAYOUT, sub_core_grids=self.dispatch_cores)
         indices = ttnn.reshape(indices, (1, seq_local, top_k))
         weights = ttnn.reshape(weights, (1, seq_local, top_k))
         x3d = ttnn.reshape(x, (1, seq_local, hidden))
