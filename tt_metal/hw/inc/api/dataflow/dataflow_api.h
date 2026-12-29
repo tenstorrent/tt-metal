@@ -812,7 +812,10 @@ inline void noc_async_read_pcie(
 
 // clang-format off
 /**
- * Increments the number of issued reads counter. This is used to manually increment the number of issued reads counter.
+ * Adds \a num_issued_reads_inc to the issued-read count of \a noc. Call it after issuing reads with
+ * \a inc_num_issued = false (or \a skip_ptr_update = true), so that \a noc_async_read_barrier waits for them. On
+ * Wormhole and Blackhole, the watcher's end-of-kernel check compares against this count too. With Quasar NoC API v2
+ * (the default) or v3, \a noc_async_read_barrier does not use this count.
  *
  * Return value: None
  *
@@ -1092,7 +1095,7 @@ FORCE_INLINE void noc_async_write_set_state(
  * | noc                                 | Which NOC to use for the transaction               | uint8_t   | 0 to NUM_NOCS - 1   | False    |
  * | posted (template argument)          | Whether the write is posted (i.e. no ack required) | bool      | true or false       | False    |
  * | update_counter (template argument)  | Whether to increment write counters                | bool      | true or false       | False    |
- * | skip_cmdbuf_chk (template argument) | Skip the cmd buf ready poll on the first burst     | bool      | true or false       | False    |
+ * | skip_cmdbuf_chk (template argument) | Skip the cmd buf ready poll on the first burst (Blackhole only) | bool | true or false | False |
  *
  * Set skip_cmdbuf_chk only when write_cmd_buf is known to be ready: on the first call after
  * \a noc_async_write_set_state or \a noc_async_write_set_pcie_state (those wait for write_cmd_buf and then write
@@ -2895,7 +2898,7 @@ void noc_async_write_flushed_with_trid(uint32_t trid, uint8_t noc = noc_index) {
  * | Argument | Description                               | Type     | Valid Range      | Required |
  * |----------|-------------------------------------------|----------|------------------|----------|
  * | id_mask  | Transaction id mask for the transaction   | uint32_t | 0x0 - 0xFFFFFFFF | False    |
- * | noc      | Which NOC to use for the transaction      | uint8_t  | 0 to NUM_NOCS - 1 | False    |
+ * | noc      | Which NOC to use for the transaction      | uint32_t | 0 to NUM_NOCS - 1 | False    |
  */
 // clang-format on
 FORCE_INLINE
