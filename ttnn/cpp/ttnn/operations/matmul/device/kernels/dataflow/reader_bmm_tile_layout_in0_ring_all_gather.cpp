@@ -97,7 +97,7 @@ void kernel_main() {
         }
 
         // Do stuff for matmul fusion here
-        if (shard_cnt > 0) {
+        if (!is_hop_core && shard_cnt > 0) {
             dfb_in2.push_back(shard_size_in_tiles);
         }
     }

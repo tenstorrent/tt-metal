@@ -5,12 +5,13 @@
 
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <iomanip>
 #include <iostream>
 #include <optional>
 #include <vector>
 
-#include <tt-metalium/tile.hpp>
+#include <tt-metalium/data_formats/tile.hpp>
 
 #include "ttnn/operations/matmul/matmul.hpp"
 #include "ttnn/operations/matmul/device/config/matmul_program_config_types.hpp"
@@ -21,52 +22,38 @@
 
 namespace ttnn::test {
 
-class SparseMatmulFp32Test : public TTNNFixtureWithDevice {};
+class SparseMatmulFp32Test : public TTNNFixtureWithDevice {
+protected:
+    void check_fp32_result(
+        uint32_t K, uint32_t N, uint32_t in0_block_w, std::optional<ttnn::ComputeKernelConfig> compute_config);
+};
 
-TEST_F(SparseMatmulFp32Test, PartialReloadPreservesFp32) {
-    constexpr std::size_t M = 32;
-    constexpr std::size_t K = 128;
-    constexpr std::size_t N = 32;
-
-    constexpr std::size_t TILE_H = 32;
-    constexpr std::size_t TILE_W = 32;
-
-    // Four K blocks:
-    // K / TILE_W / in0_block_w = 128 / 32 / 1 = 4.
-    constexpr std::size_t IN0_BLOCK_W = 1;
-
-    //
-    // A is [1, 1, M, K].
-    // B is [1, 1, K, N].
-    //
-    // We deliberately arrange the four 32-wide K blocks so that the
-    // first block establishes a partial near 1.0 and later blocks add
-    // small FP32-representable increments.
-    //
-    // If an FP32 partial is spilled to L1 and reloaded through a TF32
-    // unpack path, those small increments can be lost at block
-    // boundaries.
-    //
+void SparseMatmulFp32Test::check_fp32_result(
+    uint32_t K, uint32_t N, uint32_t in0_block_w, std::optional<ttnn::ComputeKernelConfig> compute_config) {
+    constexpr uint32_t TILE_H = 32;
+    constexpr uint32_t TILE_W = 32;
+    constexpr uint32_t M = TILE_H;
+    const uint32_t block_k = TILE_W * in0_block_w;
+    const uint32_t n_tiles = N / TILE_W;
 
     std::vector<float> a(M * K, 0.0f);
     std::vector<float> b(K * N, 0.0f);
 
-    constexpr float large = 1.0f / 32.0f;
-    constexpr float small = 1.0f / 131072.0f;
+    // For any block width, the first block contributes 1 and each subsequent block
+    // adds 2^-12 (less than one TF32 ULP at 1) before scaling by the output tile.
+    const float large = 1.0f / block_k;
+    const float small = large / 4096.0f;
 
     for (std::size_t m = 0; m < M; ++m) {
-        for (std::size_t k = 0; k < 32; ++k) {
-            a[m * K + k] = large;
-        }
-
-        for (std::size_t k = 32; k < K; ++k) {
-            a[m * K + k] = small;
+        for (std::size_t k = 0; k < K; ++k) {
+            a[m * K + k] = k < block_k ? large : small;
         }
     }
 
+    // Distinct, exactly representable scales expose partials reused across output subblocks.
     for (std::size_t k = 0; k < K; ++k) {
         for (std::size_t n = 0; n < N; ++n) {
-            b[k * N + n] = 1.0f;
+            b[k * N + n] = static_cast<float>(1u << (n / TILE_W));
         }
     }
 
@@ -99,13 +86,13 @@ TEST_F(SparseMatmulFp32Test, PartialReloadPreservesFp32) {
 
     const ttnn::operations::matmul::MatmulMultiCoreReuseMultiCast1DProgramConfig program_config{
         .compute_with_storage_grid_size = CoreCoord(1, 1),
-        .in0_block_w = IN0_BLOCK_W,
+        .in0_block_w = in0_block_w,
         .out_subblock_h = 1,
         .out_subblock_w = 1,
         .out_block_h = 1,
-        .out_block_w = 1,
+        .out_block_w = n_tiles,
         .per_core_M = 1,
-        .per_core_N = 1,
+        .per_core_N = n_tiles,
         .fuse_batch = false,
         .fused_activation = std::nullopt,
         .mcast_in0 = true,
@@ -123,7 +110,7 @@ TEST_F(SparseMatmulFp32Test, PartialReloadPreservesFp32) {
         true,          // is_input_b_sparse
         ttnn::DRAM_MEMORY_CONFIG,
         ttnn::DataType::FLOAT32,
-        std::nullopt,  // compute_kernel_config
+        compute_config,
         std::nullopt,  // core_grid
         output_tile,
         std::nullopt,   // optional_output_tensor
@@ -158,6 +145,7 @@ TEST_F(SparseMatmulFp32Test, PartialReloadPreservesFp32) {
 
             const std::size_t output_index = m * N + n;
             const double actual = static_cast<double>(output[output_index]);
+            ASSERT_TRUE(std::isfinite(actual)) << "Non-finite result at output index " << output_index;
             const double abs_error = std::abs(actual - expected);
 
             if (abs_error > max_abs_error) {
@@ -170,16 +158,58 @@ TEST_F(SparseMatmulFp32Test, PartialReloadPreservesFp32) {
     }
 
     std::cout << std::setprecision(17) << "\nSparse FP32 partial-reload precision:\n"
-              << "  K blocks       : " << (K / TILE_W / IN0_BLOCK_W) << '\n'
+              << "  K blocks       : " << (K / block_k) << '\n'
               << "  max abs error  : " << max_abs_error << '\n'
               << "  worst index    : " << worst_index << '\n'
               << "  expected       : " << worst_expected << '\n'
               << "  actual         : " << worst_actual << '\n'
               << "  delta          : " << (worst_actual - worst_expected) << '\n';
 
-    EXPECT_LT(max_abs_error, 1.0e-5) << "FP32 sparse matmul appears to lose precision across K-block "
-                                        "partial spill/reload boundaries";
+    EXPECT_LT(max_abs_error, 1.0e-5) << "FP32 sparse matmul mismatch at output index " << worst_index;
 }
+
+TEST_F(SparseMatmulFp32Test, PartialReloadPreservesFp32) {
+    check_fp32_result(/*K=*/128, /*N=*/32, /*in0_block_w=*/1, std::nullopt);
+}
+
+struct SparseMatmulFp32Case {
+    const char* name;
+    uint32_t K;
+    uint32_t N;
+    uint32_t in0_block_w;
+    bool packer_l1_acc = false;
+    bool dst_full_sync_en = false;
+};
+
+class SparseMatmulFp32BlockTest : public SparseMatmulFp32Test,
+                                  public testing::WithParamInterface<SparseMatmulFp32Case> {};
+
+TEST_P(SparseMatmulFp32BlockTest, AccumulatesIndependentSubblocks) {
+    const auto& param = GetParam();
+    const ttnn::ComputeKernelConfig compute_config{
+        .math_fidelity = tt::tt_metal::MathFidelity::HiFi3,
+        .math_approx_mode = false,
+        .fp32_dest_acc_en = true,
+        .packer_l1_acc = param.packer_l1_acc,
+        .dst_full_sync_en = param.dst_full_sync_en,
+    };
+    check_fp32_result(param.K, param.N, param.in0_block_w, compute_config);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    SingleCore,
+    SparseMatmulFp32BlockTest,
+    testing::Values(
+        // Four K tiles in one block require source bank reuse before the subblock commits.
+        SparseMatmulFp32Case{"WideKBlock", 512, 32, 4},
+        // Four 1x1 subblocks on one core reuse both DEST banks even in half-sync mode.
+        SparseMatmulFp32Case{"DestReuse", 128, 128, 1},
+        SparseMatmulFp32Case{"CombinedHalfSync", 512, 128, 4},
+        SparseMatmulFp32Case{"CombinedHalfSyncL1", 512, 128, 4, true, false},
+        SparseMatmulFp32Case{"CombinedFullSync", 512, 128, 4, false, true},
+        SparseMatmulFp32Case{"CombinedFullSyncL1", 512, 128, 4, true, true},
+        SparseMatmulFp32Case{"SingleKBlockNoReload", 128, 32, 4}),
+    [](const testing::TestParamInfo<SparseMatmulFp32Case>& info) { return info.param.name; });
 
 TEST_F(SparseMatmulFp32Test, Fp32PartialWithBfloat16OutputUsesCorrectIntermediateSize) {
     constexpr std::size_t M = 32;

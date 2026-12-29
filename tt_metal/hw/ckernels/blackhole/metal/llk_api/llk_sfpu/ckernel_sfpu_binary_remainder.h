@@ -208,44 +208,37 @@ sfpi_inline void calculate_remainder_uint32_body(
 }
 
 template <bool is_fp32_dest_acc_en>
-sfpi_inline sfpi::vFloat _sfpu_binary_remainder_(sfpi::vFloat in0, sfpi::vFloat in1) {
-    // remainder(a, b) = a - floor(a/b) * b
-
-    sfpi::vFloat a = in0;
-    sfpi::vFloat b = in1;
-
-    // Compute a/b = a * (1/b)
+sfpi_inline sfpi::vFloat _sfpu_binary_remainder_(sfpi::vFloat a, sfpi::vFloat b) {
+    // remainder(a, b) = a - floor(a/b) * b, sign of b
     sfpi::vFloat div_result = a * sfpu_reciprocal_iter<2>(b);
-
-    // Compute floor(a/b)
     sfpi::vFloat floor_div = _floor_body_(div_result);
 
-    // Compute remainder = a - floor(a/b) * b
-    sfpi::vFloat result = a - floor_div * b;
+    // q = (a - floor_div * b) * sign(b); SFPMAD/SFPMUL flush -0 to +0, so the q < 0
+    // sign correction never fires on a zero remainder.
+    sfpi::vFloat sign_b = sfpi::copysgn(sfpi::vFloat(1.0f), b);
+    sfpi::vFloat b_abs = sfpi::abs(b);
+    sfpi::vFloat a_rel = a * sign_b;
+    sfpi::vFloat q = a_rel - floor_div * b_abs;
+    // Taken before the sign correction: where that correction fires (q < 0),
+    // diff is negative either way and the magnitude correction doesn't apply.
+    sfpi::vFloat diff = q - b_abs;
 
-    // Sign correction: remainder must match the sign of b (or be zero).
-    // XOR of the float bit-patterns detects sign mismatch via the MSB,
-    // avoiding a compound conditional with four comparisons and an OR.
-    v_if(result != 0.0f) {
-        sfpi::vInt signs = sfpi::as<sfpi::vInt>(result) ^ sfpi::as<sfpi::vInt>(b);
-        v_and(signs < 0);
-        result += b;
-    }
+    // Sign correction: a result of the wrong sign (or a floor one too high) gets +b.
+    v_if(q < sfpi::vFloat(0.0f)) { q += b_abs; }
     v_endif;
 
-    // Magnitude correction: reciprocal imprecision can cause floor() to be greater than the true floor value.
-    v_if(b > sfpi::vFloat(0.0f) && a > sfpi::vFloat(0.0f)) {
-        sfpi::vFloat diff = result - b;
-        v_if(diff >= sfpi::vFloat(0.0f)) { result = diff; }
-        v_endif;
-    }
+    // Magnitude correction: a floor one too low leaves q >= |b|. With a and b of the same sign (a_rel >= 0) a correct
+    // floor leaves q exact, so those lanes always correct. With opposite signs an exact multiple also gives q = |b|
+    // when the reciprocal puts a/b a hair past the integer, but so can a correct floor whose q rounds up to |b|
+    // (remainder(-1, 2^26) is 2^26 - 1, which rounds to 2^26). Those lanes only correct when the remainder for the next
+    // quotient, computed from a, is not negative. As sign bits: diff >= 0 and (a_rel >= 0 or next >= 0); SFPMAD and
+    // SFPMUL give +0, never -0, for all three.
+    const sfpi::vFloat next = a_rel - (floor_div + 1.0f) * b_abs;
+    const sfpi::vInt gate = sfpi::as<sfpi::vInt>(diff) | (sfpi::as<sfpi::vInt>(a_rel) & sfpi::as<sfpi::vInt>(next));
+    v_if(gate >= 0) { q = diff; }
     v_endif;
-    v_if(b < sfpi::vFloat(0.0f) && a < sfpi::vFloat(0.0f)) {
-        sfpi::vFloat diff = result - b;
-        v_if(diff <= sfpi::vFloat(0.0f)) { result = diff; }
-        v_endif;
-    }
-    v_endif;
+
+    sfpi::vFloat result = q * sign_b;
 
     // Handle division by zero - return NaN
     v_if(b == sfpi::vFloat(0.0f)) { result = sfpi::vFloat(std::numeric_limits<float>::quiet_NaN()); }
@@ -287,6 +280,7 @@ inline void calculate_sfpu_binary_remainder(
     const uint dst_index_in0, const uint dst_index_in1, const uint dst_index_out) {
     // size of each tile in Dest is 64/SFP_DESTREG_STRIDE = 32 rows when using sfpi to load/store
     constexpr uint dst_tile_size_sfpi = 32;
+#pragma GCC unroll 2
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat in0 = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi];
         sfpi::vFloat in1 = sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi];

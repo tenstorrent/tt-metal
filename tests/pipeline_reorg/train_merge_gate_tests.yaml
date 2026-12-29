@@ -13,15 +13,16 @@
 # Logical SKUs only; merge_group prio routing is via sku_config merge_queue_sku.
 
 # Non-nightly merge gate tests
-# Multiple shards to keep each merge-gate leg within the 15-minute per-test ceiling.
+# Ten shards keep each merge-gate leg within the 15-minute per-test ceiling, also when an LLK
+# change makes every kernel compile cold on one of the slower p150b nodes (~1.2x).
 - name: tt-train cpp merge gate tests (id 0)
   cmd: |
-    export GTEST_TOTAL_SHARDS=4
+    export GTEST_TOTAL_SHARDS=10
     export GTEST_SHARD_INDEX=0
     mkdir -p generated/test_reports
     build/tt-train/tests/ttml_tests --gtest_output=xml:generated/test_reports/ctest_report.xml --gtest_filter="-*NIGHTLY*"
   skus:
-    bh_p150b_civ2:
+    bh_p150b_civ2_viommu:
       timeout: 15
   owner_id: U07K00A281X # Kevin Wu
   team: train
@@ -29,12 +30,12 @@
 
 - name: tt-train cpp merge gate tests (id 1)
   cmd: |
-    export GTEST_TOTAL_SHARDS=4
+    export GTEST_TOTAL_SHARDS=10
     export GTEST_SHARD_INDEX=1
     mkdir -p generated/test_reports
     build/tt-train/tests/ttml_tests --gtest_output=xml:generated/test_reports/ctest_report.xml --gtest_filter="-*NIGHTLY*"
   skus:
-    bh_p150b_civ2:
+    bh_p150b_civ2_viommu:
       timeout: 15
   owner_id: U07K00A281X # Kevin Wu
   team: train
@@ -42,12 +43,12 @@
 
 - name: tt-train cpp merge gate tests (id 2)
   cmd: |
-    export GTEST_TOTAL_SHARDS=4
+    export GTEST_TOTAL_SHARDS=10
     export GTEST_SHARD_INDEX=2
     mkdir -p generated/test_reports
     build/tt-train/tests/ttml_tests --gtest_output=xml:generated/test_reports/ctest_report.xml --gtest_filter="-*NIGHTLY*"
   skus:
-    bh_p150b_civ2:
+    bh_p150b_civ2_viommu:
       timeout: 15
   owner_id: U07K00A281X # Kevin Wu
   team: train
@@ -55,12 +56,90 @@
 
 - name: tt-train cpp merge gate tests (id 3)
   cmd: |
-    export GTEST_TOTAL_SHARDS=4
+    export GTEST_TOTAL_SHARDS=10
     export GTEST_SHARD_INDEX=3
     mkdir -p generated/test_reports
     build/tt-train/tests/ttml_tests --gtest_output=xml:generated/test_reports/ctest_report.xml --gtest_filter="-*NIGHTLY*"
   skus:
-    bh_p150b_civ2:
+    bh_p150b_civ2_viommu:
+      timeout: 15
+  owner_id: U07K00A281X # Kevin Wu
+  team: train
+  budget_type: merge_gate
+
+- name: tt-train cpp merge gate tests (id 4)
+  cmd: |
+    export GTEST_TOTAL_SHARDS=10
+    export GTEST_SHARD_INDEX=4
+    mkdir -p generated/test_reports
+    build/tt-train/tests/ttml_tests --gtest_output=xml:generated/test_reports/ctest_report.xml --gtest_filter="-*NIGHTLY*"
+  skus:
+    bh_p150b_civ2_viommu:
+      timeout: 15
+  owner_id: U07K00A281X # Kevin Wu
+  team: train
+  budget_type: merge_gate
+
+- name: tt-train cpp merge gate tests (id 5)
+  cmd: |
+    export GTEST_TOTAL_SHARDS=10
+    export GTEST_SHARD_INDEX=5
+    mkdir -p generated/test_reports
+    build/tt-train/tests/ttml_tests --gtest_output=xml:generated/test_reports/ctest_report.xml --gtest_filter="-*NIGHTLY*"
+  skus:
+    bh_p150b_civ2_viommu:
+      timeout: 15
+  owner_id: U07K00A281X # Kevin Wu
+  team: train
+  budget_type: merge_gate
+
+- name: tt-train cpp merge gate tests (id 6)
+  cmd: |
+    export GTEST_TOTAL_SHARDS=10
+    export GTEST_SHARD_INDEX=6
+    mkdir -p generated/test_reports
+    build/tt-train/tests/ttml_tests --gtest_output=xml:generated/test_reports/ctest_report.xml --gtest_filter="-*NIGHTLY*"
+  skus:
+    bh_p150b_civ2_viommu:
+      timeout: 15
+  owner_id: U07K00A281X # Kevin Wu
+  team: train
+  budget_type: merge_gate
+
+- name: tt-train cpp merge gate tests (id 7)
+  cmd: |
+    export GTEST_TOTAL_SHARDS=10
+    export GTEST_SHARD_INDEX=7
+    mkdir -p generated/test_reports
+    build/tt-train/tests/ttml_tests --gtest_output=xml:generated/test_reports/ctest_report.xml --gtest_filter="-*NIGHTLY*"
+  skus:
+    bh_p150b_civ2_viommu:
+      timeout: 15
+  owner_id: U07K00A281X # Kevin Wu
+  team: train
+  budget_type: merge_gate
+
+- name: tt-train cpp merge gate tests (id 8)
+  cmd: |
+    export GTEST_TOTAL_SHARDS=10
+    export GTEST_SHARD_INDEX=8
+    mkdir -p generated/test_reports
+    build/tt-train/tests/ttml_tests --gtest_output=xml:generated/test_reports/ctest_report.xml --gtest_filter="-*NIGHTLY*"
+  skus:
+    bh_p150b_civ2_viommu:
+      timeout: 15
+  owner_id: U07K00A281X # Kevin Wu
+  team: train
+  budget_type: merge_gate
+
+- name: tt-train cpp merge gate tests (id 9)
+  cmd: |
+    export GTEST_TOTAL_SHARDS=10
+    export GTEST_SHARD_INDEX=9
+    mkdir -p generated/test_reports
+    build/tt-train/tests/ttml_tests --gtest_output=xml:generated/test_reports/ctest_report.xml --gtest_filter="-*NIGHTLY*"
+  skus:
+    bh_p150b_civ2_viommu:
       timeout: 15
   owner_id: U07K00A281X # Kevin Wu
   team: train

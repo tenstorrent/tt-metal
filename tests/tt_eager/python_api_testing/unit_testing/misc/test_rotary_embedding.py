@@ -409,6 +409,44 @@ def test_rotary_embedding_rejects_cos_seq_not_covering_token_index(token_idx, he
             ttnn.experimental.rotary_embedding(xt, cost, sint, token_idx)
 
 
+def test_rotary_embedding_rejects_implicit_tile_padded_head_dim(device, expect_error):
+    # A logical head_dim of 48 pads to 64, so it slips past the padded-width check. Both factories take
+    # the rotate_half midpoint from the padded width, so without a guard the head would rotate at 32
+    # instead of 24 and the output would come back at the padded width, silently. rotary_embedding_hf
+    # already rejects this; prove the non-hf op now does too.
+    torch.manual_seed(0)
+    batch, n_heads, seq_len, head_dim = 1, 8, 64, 48
+    x = torch.randn([batch, n_heads, seq_len, head_dim]).bfloat16().float()
+    cos = torch.randn([1, 1, seq_len, head_dim]).bfloat16().float()
+    sin = torch.randn([1, 1, seq_len, head_dim]).bfloat16().float()
+
+    xt = ttnn.Tensor(x, ttnn.bfloat16).to(ttnn.TILE_LAYOUT).to(device)
+    cost = ttnn.Tensor(cos, ttnn.bfloat16).to(ttnn.TILE_LAYOUT).to(device)
+    sint = ttnn.Tensor(sin, ttnn.bfloat16).to(ttnn.TILE_LAYOUT).to(device)
+
+    with expect_error(RuntimeError, "implicit tile padding"):
+        ttnn.experimental.rotary_embedding(xt, cost, sint)
+
+
+def test_rotary_embedding_identity_cos_sin_tile_aligned_control(device):
+    # Control: a tile-aligned head_dim with cos = 1 and sin = 0 leaves the input unchanged, so the
+    # output must equal the input bit for bit. This keeps the new guard from over-rejecting a valid
+    # head_dim.
+    torch.manual_seed(0)
+    batch, n_heads, seq_len, head_dim = 1, 8, 64, 64
+    x = torch.randn([batch, n_heads, seq_len, head_dim]).bfloat16()
+    cos = torch.ones([1, 1, seq_len, head_dim]).bfloat16()
+    sin = torch.zeros([1, 1, seq_len, head_dim]).bfloat16()
+
+    xt = ttnn.Tensor(x, ttnn.bfloat16).to(ttnn.TILE_LAYOUT).to(device)
+    cost = ttnn.Tensor(cos, ttnn.bfloat16).to(ttnn.TILE_LAYOUT).to(device)
+    sint = ttnn.Tensor(sin, ttnn.bfloat16).to(ttnn.TILE_LAYOUT).to(device)
+
+    out = ttnn.experimental.rotary_embedding(xt, cost, sint)
+    got = out.cpu().to(ttnn.ROW_MAJOR_LAYOUT).to_torch()
+    assert torch.equal(x.float(), got.float())
+
+
 def _run_rotary_decode_once(device, input_shape, cache_size, token_idx, in_sharded, out_sharded):
     """Run one decode-mode rotary_embedding call and return whether the PCC check passed."""
     W, Z, Y, X = input_shape
@@ -516,3 +554,59 @@ def test_rotary_embedding_decode_program_cache_reuse(W, Z, Y, X, cache_size, in_
         f"expected {expected_entries} program-cache entry/entries, got {device.num_program_cache_entries()} "
         f"(token_idx must not be hashed)"
     )
+
+
+# The output keeps the input's logical shape when the sequence (prefill) or head (decode) dim is not a
+# multiple of 32; only the padded shape is tile aligned.
+@pytest.mark.parametrize("S", [1, 17, 33, 50, 100])
+@pytest.mark.parametrize("X", [32, 64])
+@pytest.mark.parametrize("token_idx", [None, 5])
+@pytest.mark.parametrize("layout", [ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT])
+def test_rotary_embedding_unaligned_seq_keeps_logical_shape(S, X, token_idx, layout, device):
+    if token_idx is not None and layout == ttnn.ROW_MAJOR_LAYOUT:
+        pytest.skip("Decode mode takes tilized inputs")
+    torch.manual_seed(0)
+    input_shape = [1, 2, S, X] if token_idx is None else [1, 1, S, X]
+    x = torch.randn(input_shape).bfloat16().float()
+    cos_cached = torch.randn([1, 1, 2048, X]).bfloat16().float()
+    sin_cached = torch.randn([1, 1, 2048, X]).bfloat16().float()
+
+    xt = ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=layout, device=device)
+    cost = ttnn.from_torch(cos_cached, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    sint = ttnn.from_torch(sin_cached, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    xtt = ttnn.experimental.rotary_embedding(xt, cost, sint, token_idx)
+
+    assert list(xtt.shape) == input_shape
+    assert xtt.padded_shape[-2] == divup(S, 32) * 32
+
+    p, o = comp_pcc(apply_rotary_pos_emb(x, cos_cached, sin_cached, token_idx), ttnn.to_torch(xtt), 0.999)
+    logger.info(o)
+    assert p
+
+
+# Decode with a height-sharded L1 output at an unaligned head count, as gemma4_31b_qb2 _apply_decode_rope does when
+# the head count is not 32: the sharded output spec must also keep the input's logical shape.
+@pytest.mark.parametrize("S", [8, 16, 17, 50])
+@pytest.mark.parametrize("X", [64, 256])
+def test_rotary_embedding_decode_height_sharded_unaligned_keeps_logical_shape(S, X, device):
+    torch.manual_seed(0)
+    input_shape = [1, 1, S, X]
+    token_idx = 0
+    x = torch.randn(input_shape).bfloat16().float()
+    cos_cached = torch.randn([1, 1, 2048, X]).bfloat16().float()
+    sin_cached = torch.randn([1, 1, 2048, X]).bfloat16().float()
+
+    xt = ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    cost = ttnn.from_torch(cos_cached, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    sint = ttnn.from_torch(sin_cached, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    xtt = ttnn.experimental.rotary_embedding(
+        xt, cost, sint, token_idx, memory_config=ttnn.L1_HEIGHT_SHARDED_MEMORY_CONFIG
+    )
+
+    assert xtt.memory_config().memory_layout == ttnn.TensorMemoryLayout.HEIGHT_SHARDED
+    assert list(xtt.shape) == input_shape
+    assert xtt.padded_shape[-2] == divup(S, 32) * 32
+
+    p, o = comp_pcc(apply_rotary_pos_emb(x, cos_cached, sin_cached, token_idx), ttnn.to_torch(xtt), 0.999)
+    logger.info(o)
+    assert p

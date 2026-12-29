@@ -6,8 +6,8 @@
 #include <cstdint>
 #include <utility>
 
-#include <tt-metalium/experimental/metal2_host_api/compute_hardware_config.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program_spec.hpp>
+#include <tt-metalium/workload/specification/compute_hardware_config.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 
 namespace ttnn::experimental::prim::stockham_spec {
 

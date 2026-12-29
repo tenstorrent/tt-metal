@@ -1,0 +1,595 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// The MoE head's model (head_model.hpp): HeadModel's members, make_head_model, the gather schedule, the persistent
+// words (head_words).
+#include "head_model.hpp"
+
+#include <tt-logger/tt-logger.hpp>
+
+namespace ttnn::operations::experimental::moe_block::moe_head {
+
+namespace head_program_detail {
+
+// The gather's schedule: (shards toward position + 1, toward position - 1), own first: (position, part)
+std::array<std::vector<Coord>, 2> gather_schedule(uint32_t position, uint32_t tp_size, bool ring) {
+    std::array<std::vector<Coord>, 2> schedule;
+    auto& [forward, backward] = schedule;
+    if (ring) {
+        // Even rings split the opposite rank's shard across both directions.
+        const uint32_t half = tp_size / 2;
+        for (uint32_t i = 0; i < half; ++i) {
+            const bool split = tp_size % 2 == 0 && i + 1 == half;
+            forward.emplace_back(positive_modulo(int64_t(position) - i, tp_size), split ? 1 : 0);
+            backward.emplace_back((position + i) % tp_size, split ? 2 : 0);
+        }
+        return schedule;
+    }
+    if (position < tp_size - 1) {
+        for (uint32_t i = 0; i <= position; ++i) {
+            forward.emplace_back(position - i, 0);
+        }
+    }
+    if (position > 0) {
+        for (uint32_t i = 0; i < tp_size - position; ++i) {
+            backward.emplace_back(position + i, 0);
+        }
+    }
+    return schedule;
+}
+
+}  // namespace head_program_detail
+
+uint32_t HeadModel::chunk_packets(uint32_t link, uint32_t part) const {
+    uint32_t rows = 0;
+    for (uint32_t local_row_tile = 0; local_row_tile < sizing->chunk_row_tiles; ++local_row_tile) {
+        if ((local_row_tile / 2) % gather_links == link && (part == 0 || (local_row_tile & 1) == part - 1)) {
+            ++rows;
+        }
+    }
+    return rows * k_steps_per_shard * ceil_div(sizing->k_step_tiles, tiles_per_packet);
+}
+
+std::pair<std::vector<uint32_t>, std::map<uint32_t, std::vector<std::tuple<XDirection, uint32_t, uint32_t, uint32_t>>>>
+HeadModel::shard_order(const Coord& coord) const {
+    const auto& gather_ring = chips.at(coord).gather_ring;
+    std::map<uint32_t, std::vector<std::tuple<XDirection, uint32_t, uint32_t, uint32_t>>> carry;
+    for (XDirection direction : {XDirection::Forward, XDirection::Backward}) {
+        const auto& upstream = gather_ring.peer(opposite(direction));
+        if (!upstream) {
+            continue;
+        }
+        const auto& upstream_schedule = chips.at(*upstream).gather_ring.schedule[static_cast<int>(direction)];
+        for (uint32_t j = 0; j < upstream_schedule.size(); ++j) {
+            const auto [shard, part] = upstream_schedule[j];
+            for (uint32_t link = 0; link < gather_links; ++link) {
+                if (chunk_packets(link, part)) {
+                    carry[shard].emplace_back(direction, link, j, u32(upstream_schedule.size()));
+                }
+            }
+        }
+    }
+    std::vector<uint32_t> rest;
+    rest.reserve(carry.size());
+    for (const auto& [shard, _] : carry) {
+        rest.push_back(shard);
+    }
+    auto key = [&](uint32_t shard) {
+        uint32_t last_index = 0;
+        for (const auto& [direction, link, j, count] : carry.at(shard)) {
+            last_index = std::max(last_index, j);
+        }
+        return std::make_pair(last_index, shard);
+    };
+    std::stable_sort(rest.begin(), rest.end(), [&](uint32_t left, uint32_t right) { return key(left) < key(right); });
+    std::vector<uint32_t> out = {coord.second};
+    out.insert(out.end(), rest.begin(), rest.end());
+    return {out, carry};
+}
+
+std::vector<uint32_t> HeadModel::segment_order(const Coord& coord) const {
+    const auto [shards, carry] = shard_order(coord);
+    const uint32_t segments = x_segments_per_shard;
+    std::vector<uint32_t> out;
+    out.reserve(shards.size() * segments);
+    for (uint32_t segment = 0; segment < segments; ++segment) {  // (my own shard's, in K order)
+        out.push_back(shards[0] * segments + segment);
+    }
+    // (the peer shards in arrival order: a wave is the shards whose last carrying upstream entry is the same - they
+    // land at the same time over different links)
+    auto wave = [&](uint32_t shard) {
+        uint32_t last_index = 0;
+        for (const auto& [direction, link, j, count] : carry.at(shard)) {
+            last_index = std::max(last_index, j);
+        }
+        return last_index;
+    };
+    for (size_t first = 1; first < shards.size();) {
+        size_t end = first;
+        while (end < shards.size() && wave(shards[end]) == wave(shards[first])) {
+            ++end;
+        }
+        for (uint32_t segment = 0; segment < segments; ++segment) {
+            for (size_t k = first; k < end; ++k) {
+                out.push_back(shards[k] * segments + segment);
+            }
+        }
+        first = end;
+    }
+    return out;
+}
+
+std::vector<uint32_t> HeadModel::ranks(const Coord& coord) const {
+    const auto order = segment_order(coord);
+    std::vector<uint32_t> segment_ranks(order.size(), 0);
+    for (uint32_t k = 0; k < order.size(); ++k) {
+        segment_ranks[order[k]] = k;
+    }
+    return segment_ranks;
+}
+
+std::vector<uint32_t> HeadModel::tables(const Coord& coord) const {
+    const auto& engine_sizing = *sizing;
+    std::vector<uint32_t> out = ranks(coord);
+    const auto family_table = engine_sizing.family_table();
+    out.insert(out.end(), family_table.begin(), family_table.end());
+    for (uint32_t column = 0; column < engine_sizing.engine_columns; ++column) {
+        out.push_back(u32(engine_virtual_core(column, 0).x));
+    }
+    for (uint32_t core_y = 0; core_y < engine_sizing.engine_rows; ++core_y) {
+        out.push_back(u32(engine_virtual_core(0, core_y).y));
+    }
+    return out;
+}
+
+std::vector<uint32_t> HeadModel::destinations(uint32_t from, XDirection direction) const {
+    std::vector<uint32_t> targets;
+    for (uint32_t to = 0; to < tp_size; ++to) {
+        if (to != from && direction_toward(from, to) == direction) {
+            targets.push_back(to);
+        }
+    }
+    std::stable_sort(targets.begin(), targets.end(), [&](uint32_t left, uint32_t right) {
+        return hops(from, left) > hops(from, right);
+    });
+    return targets;
+}
+
+std::vector<uint32_t> HeadModel::arrival_order(uint32_t receiver) const {
+    std::vector<uint32_t> sources;
+    for (uint32_t source = 0; source < tp_size; ++source) {
+        if (source != receiver) {
+            sources.push_back(source);
+        }
+    }
+    auto key = [&](uint32_t source) {
+        const auto source_destinations = destinations(source, direction_toward(source, receiver));
+        const uint32_t index = u32(
+            std::find(source_destinations.begin(), source_destinations.end(), receiver) - source_destinations.begin());
+        return std::make_tuple(index, hops(source, receiver), source);
+    };
+    std::stable_sort(
+        sources.begin(), sources.end(), [&](uint32_t left, uint32_t right) { return key(left) < key(right); });
+    std::vector<uint32_t> out;
+    out.reserve(sources.size());
+    for (uint32_t source : sources) {
+        out.push_back(source < receiver ? source : source - 1);
+    }
+    return out;
+}
+
+// The sender of chip source_chip's packet to chip destination_chip: the one whose fabric connection the fabric's first
+// hop from source_chip toward destination_chip leaves by (HeadShape.first_hops, asked of the fabric) - a Y sender, or
+// the gather's X port that way (link destination_chip % gather_links). The packet goes in one fabric send, the fabric
+// routing every hop to destination_chip (head_sizing.cpp routing_paths: the same).
+SendKey HeadModel::sender(uint32_t source_chip, uint32_t destination_chip) const {
+    const auto& first_hops = config.shape.first_hops;
+    TT_FATAL(
+        first_hops.size() == size_t(num_chips) * num_chips,
+        "moe_head: the fabric's first hops: {} entries for {} chips",
+        first_hops.size(),
+        num_chips);
+    const uint32_t first_hop = first_hops[size_t(source_chip) * num_chips + destination_chip];
+    if (first_hop >= 2) {
+        return SendKey{true, first_hop, 0};
+    }
+    const Coord source_coord{source_chip / mesh_columns, source_chip % mesh_columns};
+    const auto direction = first_hop == 0 ? XDirection::Forward : XDirection::Backward;
+    TT_FATAL(
+        !chip(source_coord).gather_ring.links[static_cast<int>(direction)].empty(),
+        "moe_head: chip ({}, {}): no X port toward {}",
+        source_coord.first,
+        source_coord.second,
+        destination_chip);
+    return SendKey::x(
+        direction, (destination_chip % routing_links) < gather_links ? destination_chip % routing_links : 0);
+}
+
+std::map<SendKey, std::vector<uint32_t>> HeadModel::serve(const Coord& chip_coord) const {
+    const uint32_t my_index = chip_coord.first * mesh_columns + chip_coord.second;
+    std::map<SendKey, std::vector<uint32_t>> out;
+    for (uint32_t destination = 0; destination < num_chips; ++destination) {
+        if (destination != my_index) {
+            out[sender(my_index, destination)].push_back(destination);
+        }
+    }
+    std::vector<SendKey> y_keys;
+    for (const auto& [key, _] : out) {
+        if (key.y) {
+            y_keys.push_back(key);
+        }
+    }
+    out[y_keys.empty() ? out.begin()->first : y_keys[0]].push_back(my_index);
+    TT_FATAL(
+        y_keys.size() <= 2,
+        "moe_head: chip ({}, {}): {} Y directions",
+        chip_coord.first,
+        chip_coord.second,
+        y_keys.size());
+    return out;
+}
+
+int64_t HeadModel::buffer_offset(const Coord& chip_coord, const SendKey& key) const {
+    if (!key.y) {
+        return port_routing_offset;
+    }
+    const auto& chip_serves = serves.at(chip_coord.first * mesh_columns + chip_coord.second);
+    uint32_t y_index = 0;
+    for (const auto& [other_key, _] : chip_serves) {
+        if (other_key.y) {
+            if (other_key == key) {
+                return int64_t(y_index) * max_y_packets * routing_slot_capacity_bytes;
+            }
+            ++y_index;
+        }
+    }
+    TT_THROW("moe_head: no Y sender");
+}
+
+std::shared_ptr<const HeadModel> make_head_model(
+    MeshDevice& mesh, const HeadProgramConfig& config, const PortLuts& luts) {
+    auto model_pointer = std::make_shared<HeadModel>();
+    HeadModel& model = *model_pointer;
+    model.config = config;
+    model.mesh = &mesh;
+    const HeadShape& shape = config.shape;
+    const HeadLayout& layout = config.layout;
+    model.mesh_rows =
+        shape.transposed ? mesh.shape()[1] : mesh.shape()[0];  // (SP rows, TP columns: the block's coordinates)
+    model.mesh_columns = shape.transposed ? mesh.shape()[0] : mesh.shape()[1];
+    model.num_chips = model.mesh_rows * model.mesh_columns;
+    model.tp_size = shape.tp_size;
+    TT_FATAL(
+        model.mesh_columns == shape.tp_size && model.mesh_rows == shape.sp_rows,
+        "moe_head: the plan's mesh {}x{} is not the device's {}x{}",
+        shape.sp_rows,
+        shape.tp_size,
+        model.mesh_rows,
+        model.mesh_columns);
+    model.grid = mesh.compute_with_storage_grid_size();
+    // (the plan's grid is the device's: moe_head.cpp plans on it - head_sizing.hpp kMaxGridColumns)
+    TT_FATAL(
+        shape.grid[0] == model.grid.x && shape.grid[1] == model.grid.y,
+        "moe_head: the plan's grid {}x{} is not the device's {}x{}",
+        shape.grid[0],
+        shape.grid[1],
+        model.grid.x,
+        model.grid.y);
+    // TODO: derive the head's grid limits (kMaxEngineColumns) from the device's grid
+    model.mover_column = std::min<uint32_t>(kMaxEngineColumns, model.grid.x - 1);
+    TT_FATAL(
+        model.grid.x - model.mover_column == 1,
+        "moe_head: the movers are one column (grid {}x{})",
+        model.grid.x,
+        model.grid.y);
+    model.ring = shape.ring && shape.tp_size > 2;
+    model.wrap_y = shape.sp_ring && shape.sp_rows > 2;
+    model.gather_links = shape.links;
+    model.payload = shape.payload;
+    model.tiles_per_packet = port_packet_tiles(layout.k_step_tiles, model.payload);
+    model.luts = luts;
+    const uint32_t tp_size = model.tp_size, engine_columns = layout.engine_columns, engine_rows = layout.engine_rows;
+    model.reduce_scatter = make_reduce_scatter_plan(shape, layout);
+    model.sizing =
+        size_shared_expert(shape, layout, *model.reduce_scatter, arena_cap_of(config.l1_free, config.cb_floor));
+    const SharedExpertSizing& sizing = *model.sizing;
+
+    // Each bank packs its own regions consecutively.
+    model.weight_banks = u32(mesh.dram_grid_size().x);
+    std::vector<int64_t> bank_tiles(model.weight_banks);
+    model.weight_region_offsets.resize(sizing.weight_region_tiles.size());
+    for (size_t region = 0; region < sizing.weight_region_tiles.size(); ++region) {
+        const auto bank = region % model.weight_banks;
+        model.weight_region_offsets[region] = u32(bank_tiles[bank]);
+        bank_tiles[bank] += sizing.weight_region_tiles[region];
+    }
+    model.weight_bank_pages = u32(*std::max_element(bank_tiles.begin(), bank_tiles.end()));
+
+    // the movers: ports, the watcher, the router cores - a router core a row tile of one router iteration
+    model.router_iterations = layout.router_iterations;
+    model.router_row_tiles = shape.tokens_per_chip() / 32;
+    TT_FATAL(
+        model.router_row_tiles % model.router_iterations == 0,
+        "moe_head: {} router iterations do not divide {} row tiles",
+        model.router_iterations,
+        model.router_row_tiles);
+    model.router_row_tiles_per_iteration = model.router_row_tiles / model.router_iterations;
+    const uint32_t router_cores_needed = model.router_row_tiles_per_iteration;
+    const bool in_mover_column = shape.routers_in_mover_column(router_cores_needed);
+    if (in_mover_column) {
+        for (uint32_t core_y = model.grid.y - router_cores_needed; core_y < model.grid.y; ++core_y) {
+            model.router_cores.emplace_back(model.mover_column, core_y);
+        }
+        model.watcher = CoreCoord(model.mover_column, model.grid.y - router_cores_needed - 1);
+    } else {
+        TT_FATAL(
+            engine_rows < model.grid.y && router_cores_needed <= (model.grid.y - engine_rows) * engine_columns,
+            "moe_head: no cells for {} router cores",
+            router_cores_needed);
+        for (uint32_t i = 0; i < router_cores_needed; ++i) {
+            model.router_cores.emplace_back(i % engine_columns, engine_rows + i / engine_columns);
+        }
+        model.watcher = CoreCoord(model.mover_column, model.grid.y - 1);
+    }
+
+    // the gather: the TP rings, simple placement in the mover column
+    model.k_steps_per_shard = sizing.k_steps_per_shard;
+    model.x_segment_steps = sizing.x_segment_steps();
+    model.x_segments_per_shard = model.k_steps_per_shard / model.x_segment_steps;
+    model.group = port_group(shape);
+    for (uint32_t row = 0; row < model.mesh_rows; ++row) {
+        for (uint32_t ring_position = 0; ring_position < tp_size; ++ring_position) {
+            auto& gather_ring = model.chips[{row, ring_position}].gather_ring;
+            if (model.ring || ring_position < tp_size - 1) {
+                gather_ring.next = Coord{row, (ring_position + 1) % tp_size};
+            }
+            if (model.ring || ring_position > 0) {
+                gather_ring.previous = Coord{row, (ring_position + tp_size - 1) % tp_size};
+            }
+            gather_ring.schedule = gather_schedule(ring_position, tp_size, model.ring);
+        }
+    }
+    for (auto& [coord, gather_chip] : model.chips) {
+        for (XDirection direction : {XDirection::Forward, XDirection::Backward}) {
+            const auto& peer = gather_chip.gather_ring.peer(direction);
+            if (!peer) {
+                continue;
+            }
+            auto links = tt::tt_fabric::get_forwarding_link_indices(mesh, model.node(coord), model.node(*peer));
+            TT_FATAL(
+                links.size() >= model.gather_links,
+                "moe_head: ({}, {}) -> ({}, {}) has {} usable link(s), {} requested",
+                coord.first,
+                coord.second,
+                peer->first,
+                peer->second,
+                links.size(),
+                model.gather_links);
+            links.resize(model.gather_links);
+            gather_chip.gather_ring.links[static_cast<int>(direction)] = links;
+        }
+    }
+    // Every chip uses the same port placement, ordered by virtual NoC y.
+    std::vector<CoreCoord> movers;
+    movers.reserve(model.grid.y);
+    for (uint32_t y = 0; y < model.grid.y; ++y) {
+        movers.emplace_back(model.mover_column, y);
+    }
+    std::sort(movers.begin(), movers.end(), [&](const CoreCoord& a, const CoreCoord& b) {
+        return model.virtual_core(a).y < model.virtual_core(b).y;
+    });
+    TT_FATAL(movers.size() >= 2 * model.gather_links, "moe_head: too few mover cores for the ports");
+    for (auto& [coord, chip] : model.chips) {
+        for (XDirection direction : {XDirection::Forward, XDirection::Backward}) {
+            for (uint32_t link = 0; link < model.gather_links; ++link) {
+                chip.ports.emplace_back(direction, link, movers[chip.ports.size()]);
+            }
+        }
+    }
+    // On an even ring the fabric selects the direction to the opposite rank.
+    if (model.ring && tp_size % 2 == 0) {
+        for (const auto& [coord, gather_chip] : model.chips) {
+            const auto next_direction = tt::tt_fabric::get_eth_forwarding_direction(
+                model.node(coord), model.node(*gather_chip.gather_ring.next));
+            const Coord opposite_chip{coord.first, (coord.second + tp_size / 2) % tp_size};
+            const auto hop = tt::tt_fabric::get_eth_forwarding_direction(model.node(coord), model.node(opposite_chip));
+            const auto direction = hop == next_direction ? XDirection::Forward : XDirection::Backward;
+            auto [tie, inserted] = model.ties.emplace(std::make_pair(coord.second, opposite_chip.second), direction);
+            TT_FATAL(inserted || tie->second == direction, "moe_head: ring ties differ between mesh rows");
+        }
+    }
+
+    // the mailbox words
+    model.handoff_bytes = config.handoff_bytes;
+    // (the logits words: past both hand-off arrays and the latent's gap, kFlagWords aligned - head_program_common.hpp)
+    const uint32_t handoff_words = 2 * engine_columns * engine_rows * model.handoff_bytes / 4 + kLatentHandoffsGap / 4;
+    // A grouped schedule can buffer a second bank of logits. Keep the variable-length flags
+    // last so the prefix and grouped programs use identical offsets for all shared counters.
+    model.zone_words_offset = (handoff_words + kFlagWords - 1) / kFlagWords * kFlagWords;
+    model.logits_words_offset = model.zone_words_offset + kZoneWordsBytes / 4;
+    // the router cores
+    model.router_k_tiles = sizing.hidden_tiles / tp_size;
+    model.expert_tiles = shape.router_candidates / 32;
+    model.top_k = shape.top_k;
+    int64_t router_bytes = 0;
+    std::tie(model.router_offsets, router_bytes) =
+        router_layout(tp_size, model.expert_tiles, model.top_k, shape.row_blocks > 1);
+    model.arena_bytes = std::max(sizing.arena_bytes, router_bytes);
+    TT_FATAL(
+        model.arena_bytes <= sizing.args.arena_max,
+        "moe_head: router cores need {} B of the arena's {}",
+        router_bytes,
+        sizing.args.arena_max);
+    // Link zero carries the largest stripe. Reserve space for the busiest direction.
+    const auto logits = model.logits_layout(max_direction_destinations(tp_size, model.ring));
+    model.port_words = std::max(1u, logits.slots(0, 1));
+    int64_t logits_partials_bytes = int64_t(logits.slots(0, 1)) * model.expert_tiles * kFp32TileBytes;
+
+    // the routing exchange
+    model.tokens_per_chip = shape.tokens_per_chip();
+    model.tokens_per_chip_all_blocks =
+        shape.tokens_per_chip_all_blocks();  // (the planner and the exchange: every row block's tokens)
+    model.row_blocks = shape.row_blocks;
+    model.splits = shape.splits;
+    model.experts_per_chip = shape.experts_per_chip();
+    model.accumulators = shape.accumulators;
+    const auto routing = shape.routing();
+    model.rows_capacity = u32(routing.worst_rows());
+    {
+        const uint32_t router_core_count = u32(model.router_cores.size());
+        // (row blocks: planner-only cores in the cells no head piece takes)
+        const auto free_cells = head_free_cells(
+            model.grid.x,
+            model.grid.y,
+            sizing.engine_columns,
+            sizing.engine_rows,
+            in_mover_column ? 0 : router_core_count);
+        const uint32_t num_planner_only = planner_only_cores(model.row_blocks, free_cells.size());
+        model.planner_cores = model.router_cores;
+        model.num_planner_only_cores = num_planner_only;
+        for (uint32_t i = 0; i < num_planner_only; ++i) {
+            model.planner_cores.emplace_back(free_cells[i].first, free_cells[i].second);
+        }
+        const int64_t bias = region_bytes(model.router_offsets, "bias");
+        const auto placement =
+            place_planner(routing, router_core_count, bias, router_bytes, model.arena_bytes, num_planner_only);
+        TT_FATAL(placement.ok, "moe_head: routing planner: no room ({})", placement.sizes.reason);
+        model.planner_instances = placement.planner_instances;
+        model.entries_capacity = u32(placement.sizes.entries_capacity);
+        for (uint32_t instance = 0; instance < model.planner_instances; ++instance) {
+            model.planner_bases.push_back(placement.planner_base(instance));
+        }
+    }
+    model.routing_header_padded_bytes = routing_header_bytes(model.experts_per_chip, model.planner_instances);
+    model.expert_count_block_bytes = align_to_16(2 * int64_t(model.experts_per_chip));
+    model.instance_block_bytes = align_to_16(2 * (int64_t(model.experts_per_chip) + 1));
+    model.routing_slot_capacity_bytes = routing.slot_bytes(model.planner_instances);
+    model.max_payload_bytes = int64_t(model.payload) / 64 * 64;
+    for (const auto& [coord, _] : model.chips) {
+        model.serves[coord.first * model.mesh_columns + coord.second] = model.serve(coord);
+    }
+    for (const auto& [coord, _] :
+         model.chips) {  // (routing_exchange_y_sender waits only when it sends: no hello may land elsewhere)
+        TT_FATAL(
+            model.y_hello_to(coord) || !model.y_hellos_in(coord),
+            "moe_head: chip ({}, {}): a Y hello lands on a chip that sends none",
+            coord.first,
+            coord.second);
+    }
+    uint32_t max_x_packets = 0;
+    for (const auto& [_, chip_serves] : model.serves) {
+        for (const auto& [key, targets] : chip_serves) {
+            auto& packets = key.y ? model.max_y_packets : max_x_packets;
+            packets = std::max(packets, u32(targets.size()));
+        }
+    }
+    // A second set of slots lets each engine publish both iterations before starting gate/up.
+    // Count destinations per direction, then stripe the two iterations as one sequence of rows.
+    // Each link must stay active in both iterations for the existing peer credits to apply.
+    model.x_gather_cb_bytes = port_cb_bytes(layout.k_step_tiles, model.payload, model.group);
+    const int64_t routing_bytes = int64_t(max_x_packets) * model.routing_slot_capacity_bytes;
+    // A single gate/up pass has little weight traffic left to overlap with the second send.
+    if (sizing.gate_up_passes > 1 && model.router_iterations == 2 && sizing.row_chunks == model.router_iterations &&
+        tp_size >= 3 && model.router_cores.size() >= model.gather_links && sizing.router_out_deferred) {
+        const uint32_t slots = logits.slots(0, model.router_iterations);
+        const int64_t bytes = int64_t(slots) * model.expert_tiles * kFp32TileBytes;
+        if (align_to_64(bytes + routing_bytes) + model.x_gather_cb_bytes <= model.arena_bytes) {
+            model.buffered_logits = true;
+            logits_partials_bytes = bytes;
+            model.port_words = slots;
+        }
+    }
+    model.mailbox_words = model.logits_words_offset + kFlagWords * model.port_words;
+    model.port_routing_offset = align_to_64(logits_partials_bytes);
+    // (the arena grows to the ports' logits partials + routing buffers, and to the watcher's Y buffers, up to its cap -
+    // head_plan's cores_check)
+    for (const int64_t grown :
+         {model.port_routing_offset + routing_bytes,
+          2 * int64_t(model.max_y_packets) * model.routing_slot_capacity_bytes}) {
+        if (model.arena_bytes < grown && grown <= sizing.args.arena_max) {
+            model.arena_bytes = align_to_64(grown);
+        }
+    }
+    TT_FATAL(
+        model.port_routing_offset + routing_bytes <= model.arena_bytes,
+        "moe_head: ports: no L1 for the routing buffers");
+    // the x-gather's packet staging (kXGatherCb): an arena region on the port cores, after their routing buffers (the
+    // ports hold nothing else in the arena: logits partials [0, logits_partials_bytes), routing [port_routing_offset, +
+    // max_x_packets routing_slot_capacity_bytes))
+    model.x_gather_cb_offset = align_to_64(model.port_routing_offset + routing_bytes);
+    if (model.arena_bytes < model.x_gather_cb_offset + model.x_gather_cb_bytes &&
+        model.x_gather_cb_offset + model.x_gather_cb_bytes <= sizing.args.arena_max) {
+        model.arena_bytes = align_to_64(model.x_gather_cb_offset + model.x_gather_cb_bytes);
+    }
+    TT_FATAL(
+        model.x_gather_cb_offset + model.x_gather_cb_bytes <= model.arena_bytes,
+        "moe_head: ports: no L1 for the x-gather staging ({} B at {} of the arena's {})",
+        model.x_gather_cb_bytes,
+        model.x_gather_cb_offset,
+        model.arena_bytes);
+    TT_FATAL(
+        2 * int64_t(model.max_y_packets) * model.routing_slot_capacity_bytes <= model.arena_bytes,
+        "moe_head: the watcher core: no L1 for the Y buffers");
+    // (the kernels' args blocks past every region: arena_cap_of kept kHeadArgsBytes free above the cap)
+    model.args_offset = align_to_64(model.arena_bytes);
+    if (!sizing.can_retain_x_segment() && sizing.gate_up_passes > 1) {
+        log_debug(
+            tt::LogOp,
+            "moe_head: X segment ({} steps) does not fit in L1, streaming two slots for {} gate/up passes",
+            model.x_segment_steps,
+            sizing.gate_up_passes);
+    }
+    return model_pointer;
+}
+
+std::vector<HeadWordsSpec> head_words(const HeadModel& model, uint32_t mailbox_words) {
+    const auto ports = model.all_ports();
+    auto union_of = [](const std::vector<CoreCoord>& first, const std::vector<CoreCoord>& second) {
+        std::vector<CoreCoord> cores = first;
+        for (const auto& core : second) {
+            if (std::find(cores.begin(), cores.end(), core) == cores.end()) {
+                cores.push_back(core);
+            }
+        }
+        return cores;
+    };
+    const auto ports_and_watcher = union_of(ports, {model.watcher});
+    // (sizes in uint32 words; kFlagWords x N: N flag words, 16 B apart - their offsets: head_chip_program.hpp)
+    std::vector<HeadWordsSpec> out = {
+        // (the mailbox: hand-off, zone and logits words - make_head_model's offsets)
+        {"mbox", cells(ports), std::max(mailbox_words, model.mailbox_words)},
+        // (the engine's arrival words: 3, a 4th with row chunks)
+        {"arr", model.engine_cores(), kFlagWords * 4},
+        // (the x gather's: arrival, ready, a watch word a direction and link, X loaded)
+        {"xg", cells(ports_and_watcher), kFlagWords * (3 + 2 * model.gather_links)},
+        // A separate local completion counter for each live logits buffer.
+        {"rt", cells(model.router_cores), kFlagWords * 2},
+        // (the logits arrivals: a word a peer slot, TP - 1)
+        {"slot_words", cells(model.router_cores), kFlagWords * std::max<uint32_t>(1, model.tp_size - 1)},
+        {"ra_c", cells({model.first_planner_core()}), kFlagWords * 2},
+        {"ra_p", cells(model.planner_cores), kFlagWords * u32(HeadModel::planner_word_keys.size())},
+        {"ra_s", cells(ports_and_watcher), kFlagWords * 4},
+        // (the Y hello word: one flag, 64 B taken)
+        {"yhello", cells({model.watcher}), 16},
+    };
+    // (the matmul cores' phase words: kRouterWReadyFlag .. kLiveChunksFlag, head_program_common.hpp)
+    out.push_back({"ewords", model.engine_cores(), kEngineWordsBytes / 4});
+    // a padded forward's metadata, read by the kernels that skip its row chunks past the last real one
+    // (the named arg skip_padding_chunks: padded_rows.hpp padded_live_chunks): a 128 B slot at a 64 B aligned address
+    // (padded_metadata_slot rounds the words' address up to 64 B: placed aligned, it is the words' own address)
+    out.push_back({"valid", head_arena_cores(model), 128 / 4, moe_head_alignment::kAlignBytes});
+    // router iterations: [0] router core 0's count of the chip's router cores / ports done with an iteration, [16] a
+    // port's count of the chip's router cores done
+    if (model.router_iterations > 1) {
+        out.push_back({"rit", cells(union_of(model.router_cores, ports)), kFlagWords * 2});
+    }
+    // row blocks in one program: the block words of every core the program runs on (row_block.hpp: 5 done
+    // words, the go word, the coordinator's count, 16 B apart)
+    if (model.row_blocks > 1) {
+        out.push_back({"row_blocks", head_arena_cores(model), kHeadRowBlockWordsBytes / 4});
+    }
+    return out;
+}
+
+}  // namespace ttnn::operations::experimental::moe_block::moe_head

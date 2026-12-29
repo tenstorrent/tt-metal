@@ -150,6 +150,29 @@ FORCE_INLINE uint32_t add_go_signal_done_target(
 
 constexpr bool use_fabric(uint64_t fabric_router_xy) { return fabric_router_xy != 0; }
 
+// Widest transfer length a handler can count down in one register.
+#if defined(ARCH_QUASAR) && defined(COMPILE_FOR_DM)
+using transfer_length_t = uint64_t;
+#else
+using transfer_length_t = uint32_t;
+#endif
+
+// Takes the next part of remaining_length that fits in transfer_length_t. Where that is 64 bits it is all of it,
+// and max_batch_size is unused.
+constexpr FORCE_INLINE transfer_length_t
+take_transfer_length(uint64_t& remaining_length, [[maybe_unused]] uint32_t max_batch_size) {
+#if defined(ARCH_QUASAR) && defined(COMPILE_FOR_DM)
+    const transfer_length_t length = remaining_length;
+    remaining_length = 0;
+    return length;
+#else
+    const transfer_length_t length =
+        (remaining_length > max_batch_size) ? max_batch_size : static_cast<transfer_length_t>(remaining_length);
+    remaining_length -= length;
+    return length;
+#endif
+}
+
 #ifdef ARCH_BLACKHOLE
 // NOC_RET_ADDR_MID holds the high 32 bits of the destination and the with_state issuers only reprogram the low
 // 32, so a destination that carries past 2^32 part way through a transfer would keep writing into the previous
@@ -901,9 +924,30 @@ FORCE_INLINE void careful_copy_from_l1_to_local_cache(
         invalidate_l2_cache_range(start, size);
     }
 #endif
-    uint32_t n = 0;
     ASSERT(l1_to_local_cache_copy_chunk == 6);
     ASSERT(count <= l1_cache_elements_rounded);
+#if defined(ARCH_QUASAR) && defined(COMPILE_FOR_DM)
+    static_assert(sizeof(uintptr_t) == 8);
+
+    // Same chunk as three 8-byte words. Unaligned 8-byte access is not available, so this needs both ends aligned.
+    ASSERT(((reinterpret_cast<uintptr_t>(l1_ptr)) & 7) == 0);
+    ASSERT(((reinterpret_cast<uintptr_t>(l1_cache)) & 7) == 0);
+
+    using aliasing_uint64_t = uint64_t __attribute__((may_alias));
+    auto* src = reinterpret_cast<volatile aliasing_uint64_t tt_l1_ptr*>(l1_ptr);
+    auto* dst = reinterpret_cast<aliasing_uint64_t*>(l1_cache);
+    for (uint32_t copied = 0; copied < count; copied += l1_to_local_cache_copy_chunk) {
+        uint64_t v0 = src[0];
+        uint64_t v1 = src[1];
+        uint64_t v2 = src[2];
+        dst[0] = v0;
+        dst[1] = v1;
+        dst[2] = v2;
+        src += 3;
+        dst += 3;
+    }
+#else
+    uint32_t n = 0;
     while (n < count) {
         uint32_t v0 = l1_ptr[n + 0];
         uint32_t v1 = l1_ptr[n + 1];
@@ -919,6 +963,7 @@ FORCE_INLINE void careful_copy_from_l1_to_local_cache(
         l1_cache[n + 5] = v5;
         n += 6;
     }
+#endif
 }
 
 template <bool telemetry_enabled, size_t max_num_worker_sems>

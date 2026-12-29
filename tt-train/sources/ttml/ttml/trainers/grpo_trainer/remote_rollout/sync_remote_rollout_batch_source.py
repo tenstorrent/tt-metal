@@ -4,14 +4,13 @@
 
 from __future__ import annotations
 
-import gc
 import time
 from typing import Any, Callable, Dict, Iterator, List, Optional
 
 from ttml.common.utils import repeat_interleave
 
 from ..grpo_trainer import RolloutBatch
-from ..grpo_ttml_model import weights_ref_hf_dict
+from ..grpo_ttml_model import push_weights
 from ..rollout_batch_source import (
     RolloutBatchSource,
     ScoredRolloutBatch,
@@ -60,7 +59,7 @@ class SyncRemoteRolloutBatchSource(RolloutBatchSource):
             prompts = [list(p) for p in self._prompts[start : start + n]]
             extra = {k: list(col[start : start + n]) for k, col in self._extra_columns.items()}
             generate_start = time.perf_counter()
-            completions, token_logprobs, version = self._client.remote_generate(prompts)
+            completions, token_logprobs, version, loss_mask = self._client.remote_generate(prompts)
             generation_time_s = time.perf_counter() - generate_start
             if version != self._pushed_version:
                 raise RuntimeError(
@@ -71,6 +70,9 @@ class SyncRemoteRolloutBatchSource(RolloutBatchSource):
                 prompts=repeat_interleave(prompts, g),
                 completions=completions,
                 logprobs=pad_logprobs(completions, token_logprobs, self._max_completion_length),
+                loss_mask=None
+                if loss_mask is None
+                else pad_logprobs(completions, loss_mask, self._max_completion_length),
             )
             validate_rollout_batch(
                 rollout, num_prompts=len(prompts), num_generations=g, max_completion_length=self._max_completion_length
@@ -88,15 +90,9 @@ class SyncRemoteRolloutBatchSource(RolloutBatchSource):
     def update_weights(self, model: Any, step: int) -> float:
         if self._pushed_version is not None and step - self._pushed_version < self._weight_sync_every:
             return 0.0
-        start = time.perf_counter()
-        hf_dict = weights_ref_hf_dict(model)
-        try:
-            self._client.send_weights(hf_dict, version=step)
-        finally:
-            del hf_dict
-            gc.collect()
+        duration = push_weights(self._client, model, step)
         self._pushed_version = step
-        return time.perf_counter() - start
+        return duration
 
     def close(self) -> None:
         self._client.shutdown()

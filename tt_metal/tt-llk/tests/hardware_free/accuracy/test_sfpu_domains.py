@@ -270,9 +270,10 @@ def test_tight_probes_are_not_loosened_where_they_survive():
 
 
 def test_pow_edge_pairs_include_negative_zero_exponent():
-    """The setsgn(pow, 0) guard is only as good as the pairs that would fail without it:
-    on the pipeline that delivers a signed zero, exponent -0.0 is crossed with a
-    positive, a negative and a zero base; on the datacopy path it is not claimed."""
+    """The |pow| guard of _sfpu_binary_power_f32_ is only as good as the pairs that would
+    fail without it: on the pipeline that delivers a signed zero, exponent -0.0 is crossed
+    with a positive, a negative and a zero base; on the datacopy path it is not claimed.
+    """
 
     def negative_zero(v):
         return v == 0.0 and math.copysign(1.0, v) < 0.0

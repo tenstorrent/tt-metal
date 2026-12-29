@@ -1,16 +1,16 @@
 # Datacopy through SrcA or unpack_to_dest, then UnarySfpu Exp over several sections to reuse both destination banks.
 
-dest_acc: true
+dest_acc: all
 
 operands:
   - name: "input_A"
     tile_dims: [[16, 32], [32, 16], [32, 32]]
     dims: [128, 128]
-    format: "Float32"
+    format: [Bfp8_b, Float16_b, Float32]
   - name: "datacopy_out"
     tile_dims: [[16, 32], [32, 16], [32, 32]]
     dims: [128, 128]
-    format: "Float32"
+    format: [Bfp8_b, Float16_b, Float32]
 
 operations:
   - math:

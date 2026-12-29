@@ -44,7 +44,7 @@ def test_element_size_throws_for_block_floats(dtype):
 
 
 def test_dram_alignment(device):
-    alignment = ttnn.get_dram_alignment()
+    alignment = ttnn.get_dram_alignment(device)
     assert (alignment & (alignment - 1)) == 0, "DRAM alignment must be a power of 2"
     if is_wormhole_b0():
         assert alignment == 32
@@ -53,7 +53,7 @@ def test_dram_alignment(device):
 
 
 def test_l1_alignment(device):
-    alignment = ttnn.get_l1_alignment()
+    alignment = ttnn.get_l1_alignment(device)
     assert (alignment & (alignment - 1)) == 0, "L1 alignment must be a power of 2"
     assert alignment == 16
 
@@ -118,7 +118,7 @@ def test_buffer_aligned_page_size(memory_config, alignment_fn, device):
     aligned_size = t.buffer_aligned_page_size()
     page_size = t.buffer_page_size()
     assert aligned_size >= page_size
-    assert aligned_size % alignment_fn() == 0
+    assert aligned_size % alignment_fn(device) == 0
 
 
 @pytest.mark.parametrize(

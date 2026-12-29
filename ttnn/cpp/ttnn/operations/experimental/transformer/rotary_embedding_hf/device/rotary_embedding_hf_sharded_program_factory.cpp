@@ -4,11 +4,12 @@
 
 #include "rotary_embedding_hf_sharded_program_factory.hpp"
 #include <bit>
-#include <tt-metalium/work_split.hpp>
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/bfloat16.hpp>
-#include <tt-metalium/program_descriptors.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
 namespace ttnn::experimental::prim {
 
@@ -18,9 +19,22 @@ using namespace tt::tt_metal;
 
 namespace {
 
-ProgramDescriptor create_single_tile_decode_descriptor(
+ttnn::device_operation::ProgramArtifacts create_single_tile_decode_artifacts(
     const RotaryEmbeddingHfParams& operation_attributes, const RotaryEmbeddingHfInputs& tensor_args, Tensor& output) {
-    ProgramDescriptor desc;
+    const KernelSpecName READER{"reader"};
+    const KernelSpecName COMPUTE{"compute"};
+    const DFBSpecName INPUT_DFB{"input"};
+    const DFBSpecName COS_DFB{"cos"};
+    const DFBSpecName SIN_DFB{"sin"};
+    const DFBSpecName TRANS_MAT_DFB{"trans_mat"};
+    const DFBSpecName ROTATED_INPUT_INTERM_DFB{"rotated_input_interm"};
+    const DFBSpecName COS_INTERM_DFB{"cos_interm"};
+    const DFBSpecName SIN_INTERM_DFB{"sin_interm"};
+    const DFBSpecName OUTPUT_DFB{"output"};
+    const TensorParamName INPUT{"input"};
+    const TensorParamName COS{"cos"};
+    const TensorParamName SIN{"sin"};
+    const TensorParamName OUTPUT{"output"};
 
     const auto& input = tensor_args.input_tensor;
     const auto& cos = tensor_args.cos_cache;
@@ -70,150 +84,181 @@ ProgramDescriptor create_single_tile_decode_descriptor(
     const uint32_t batch_per_core = (batch + batch_parallel_factor - 1) / batch_parallel_factor;
     const uint32_t num_cos_sin_tiles = head_dim_t * batch_per_core;
 
-    auto* src_buffer = input.buffer();
-    auto* cos_buffer = cos.buffer();
-    auto* sin_buffer = sin.buffer();
-    auto* dst_buffer = output.buffer();
+    DataflowBufferSpec input_dfb{
+        .unique_id = INPUT_DFB,
+        .entry_size = input_single_tile_size,
+        .num_entries = num_input_tiles,
+        .data_format_metadata = input_cb_data_format,
+        .borrowed_from = INPUT,
+    };
 
-    constexpr uint8_t input_cb_index = CBIndex::c_0;
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = num_input_tiles * input_single_tile_size,
-        .core_ranges = CoreRangeSet(all_cores),
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = input_cb_index,
-            .data_format = input_cb_data_format,
-            .page_size = input_single_tile_size,
-        }}},
-        .buffer = src_buffer,
-    });
+    DataflowBufferSpec cos_dfb{
+        .unique_id = COS_DFB,
+        .entry_size = cos_single_tile_size,
+        .num_entries = num_cos_sin_tiles,
+        .data_format_metadata = cos_cb_data_format,
+        .borrowed_from = COS,
+    };
 
-    constexpr uint8_t cos_cb_index = CBIndex::c_1;
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = num_cos_sin_tiles * cos_single_tile_size,
-        .core_ranges = CoreRangeSet(all_cores),
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = cos_cb_index,
-            .data_format = cos_cb_data_format,
-            .page_size = cos_single_tile_size,
-        }}},
-        .buffer = cos_buffer,
-    });
+    DataflowBufferSpec sin_dfb{
+        .unique_id = SIN_DFB,
+        .entry_size = sin_single_tile_size,
+        .num_entries = num_cos_sin_tiles,
+        .data_format_metadata = sin_cb_data_format,
+        .borrowed_from = SIN,
+    };
 
-    constexpr uint8_t sin_cb_index = CBIndex::c_2;
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = num_cos_sin_tiles * sin_single_tile_size,
-        .core_ranges = CoreRangeSet(all_cores),
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = sin_cb_index,
-            .data_format = sin_cb_data_format,
-            .page_size = sin_single_tile_size,
-        }}},
-        .buffer = sin_buffer,
-    });
-
-    constexpr uint8_t trans_mat_cb_index = CBIndex::c_3;
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = trans_mat_single_tile_size,
-        .core_ranges = CoreRangeSet(all_cores),
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = trans_mat_cb_index,
-            .data_format = trans_mat_cb_data_format,
-            .page_size = trans_mat_single_tile_size,
-        }}},
-    });
+    DataflowBufferSpec trans_mat_dfb{
+        .unique_id = TRANS_MAT_DFB,
+        .entry_size = trans_mat_single_tile_size,
+        .num_entries = 1,
+        .data_format_metadata = trans_mat_cb_data_format,
+    };
 
     uint32_t num_interm_tiles = head_dim_t;
-    constexpr uint8_t rotated_input_interm_cb_index = CBIndex::c_24;
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = num_interm_tiles * input_single_tile_size,
-        .core_ranges = CoreRangeSet(all_cores),
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = rotated_input_interm_cb_index,
-            .data_format = input_cb_data_format,
-            .page_size = input_single_tile_size,
-        }}},
-    });
-
-    constexpr uint8_t cos_interm_cb_index = CBIndex::c_25;
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = num_interm_tiles * input_single_tile_size,
-        .core_ranges = CoreRangeSet(all_cores),
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = cos_interm_cb_index,
-            .data_format = input_cb_data_format,
-            .page_size = input_single_tile_size,
-        }}},
-    });
-
-    constexpr uint8_t sin_interm_cb_index = CBIndex::c_26;
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = num_interm_tiles * input_single_tile_size,
-        .core_ranges = CoreRangeSet(all_cores),
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = sin_interm_cb_index,
-            .data_format = input_cb_data_format,
-            .page_size = input_single_tile_size,
-        }}},
-    });
-
-    constexpr uint8_t output_cb_index = CBIndex::c_16;
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = num_output_tiles * output_single_tile_size,
-        .core_ranges = CoreRangeSet(all_cores),
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = output_cb_index,
-            .data_format = output_cb_data_format,
-            .page_size = output_single_tile_size,
-        }}},
-        .buffer = dst_buffer,
-    });
-
-    std::vector<uint32_t> compute_kernel_args = {
-        (std::uint32_t)input_cb_index,
-        (std::uint32_t)cos_cb_index,
-        (std::uint32_t)sin_cb_index,
-        (std::uint32_t)trans_mat_cb_index,
-        (std::uint32_t)rotated_input_interm_cb_index,
-        (std::uint32_t)cos_interm_cb_index,
-        (std::uint32_t)sin_interm_cb_index,
-        (std::uint32_t)output_cb_index,
-        (std::uint32_t)n_heads_per_batch_t,
-        (std::uint32_t)batch_per_core,
+    DataflowBufferSpec rotated_input_interm_dfb{
+        .unique_id = ROTATED_INPUT_INTERM_DFB,
+        .entry_size = input_single_tile_size,
+        .num_entries = num_interm_tiles,
+        .data_format_metadata = input_cb_data_format,
     };
 
-    KernelDescriptor compute_desc;
-    compute_desc.kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/transformer/rotary_embedding_hf/device/kernels/compute/"
-        "rotary_embedding_hf_single_tile_sharded.cpp";
-    compute_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    compute_desc.core_ranges = CoreRangeSet(all_cores);
-    compute_desc.compile_time_args = std::move(compute_kernel_args);
-    compute_desc.config = ComputeConfigDescriptor{
-        .math_fidelity = math_fidelity,
-        .fp32_dest_acc_en = fp32_dest_acc_en,
+    DataflowBufferSpec cos_interm_dfb{
+        .unique_id = COS_INTERM_DFB,
+        .entry_size = input_single_tile_size,
+        .num_entries = num_interm_tiles,
+        .data_format_metadata = input_cb_data_format,
     };
 
-    std::vector<uint32_t> reader_compile_time_args = {
-        (std::uint32_t)trans_mat_cb_index,
+    DataflowBufferSpec sin_interm_dfb{
+        .unique_id = SIN_INTERM_DFB,
+        .entry_size = input_single_tile_size,
+        .num_entries = num_interm_tiles,
+        .data_format_metadata = input_cb_data_format,
     };
-    KernelDescriptor reader_desc;
-    reader_desc.kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/transformer/rotary_embedding_hf/device/kernels/dataflow/"
-        "reader_rotary_embedding_hf_single_tile_sharded.cpp";
-    reader_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    reader_desc.core_ranges = CoreRangeSet(all_cores);
-    reader_desc.compile_time_args = std::move(reader_compile_time_args);
-    reader_desc.config = ReaderConfigDescriptor{};
 
-    desc.kernels.push_back(std::move(reader_desc));
-    desc.kernels.push_back(std::move(compute_desc));
+    DataflowBufferSpec output_dfb{
+        .unique_id = OUTPUT_DFB,
+        .entry_size = output_single_tile_size,
+        .num_entries = num_output_tiles,
+        .data_format_metadata = output_cb_data_format,
+        .borrowed_from = OUTPUT,
+    };
 
-    return desc;
+    Group<DFBBinding> compute_dfb_bindings = {ConsumerOf(TRANS_MAT_DFB, "trans_mat")};
+    for (const auto& [name, accessor] : {
+             std::pair{INPUT_DFB, "input"},
+             std::pair{COS_DFB, "cos"},
+             std::pair{SIN_DFB, "sin"},
+             std::pair{ROTATED_INPUT_INTERM_DFB, "rotated_input_interm"},
+             std::pair{COS_INTERM_DFB, "cos_interm"},
+             std::pair{SIN_INTERM_DFB, "sin_interm"},
+             std::pair{OUTPUT_DFB, "output"},
+         }) {
+        compute_dfb_bindings.push_back(ProducerOf(name, accessor));
+        compute_dfb_bindings.push_back(ConsumerOf(name, accessor));
+    }
+
+    // Float32 DFBs consumed with a 32-bit dest need an explicit unpack mode (UnpackToSrc, the default).
+    ComputeHardwareConfig compute_hw_config{
+        .fpu_math_fidelity = math_fidelity,
+        .enable_32_bit_dest = fp32_dest_acc_en,
+    };
+    for (const auto& name :
+         {INPUT_DFB,
+          COS_DFB,
+          SIN_DFB,
+          TRANS_MAT_DFB,
+          ROTATED_INPUT_INTERM_DFB,
+          COS_INTERM_DFB,
+          SIN_INTERM_DFB,
+          OUTPUT_DFB}) {
+        compute_hw_config.unpack_modes.emplace(name, UnpackMode::UnpackToSrc);
+    }
+
+    KernelSpec compute_spec{
+        .unique_id = COMPUTE,
+        .source = std::filesystem::path(
+            "ttnn/cpp/ttnn/operations/experimental/transformer/rotary_embedding_hf/device/kernels/compute/"
+            "rotary_embedding_hf_single_tile_sharded.cpp"),
+        .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
+        .dfb_bindings = std::move(compute_dfb_bindings),
+        .compile_time_args =
+            {
+                {"heads_per_batch_t", n_heads_per_batch_t},
+                {"batch_per_core", batch_per_core},
+            },
+        .hw_config = compute_hw_config,
+    };
+
+    KernelSpec reader_spec{
+        .unique_id = READER,
+        .source = std::filesystem::path(
+            "ttnn/cpp/ttnn/operations/experimental/transformer/rotary_embedding_hf/device/kernels/dataflow/"
+            "reader_rotary_embedding_hf_single_tile_sharded.cpp"),
+        .dfb_bindings = {ProducerOf(TRANS_MAT_DFB, "trans_mat")},
+        .hw_config = ttnn::create_reader_datamovement_config(),
+    };
+
+    ProgramSpec spec{
+        .name = "rotary_embedding_hf_single_tile_sharded",
+        .kernels = {std::move(reader_spec), std::move(compute_spec)},
+        .dataflow_buffers =
+            {
+                std::move(input_dfb),
+                std::move(cos_dfb),
+                std::move(sin_dfb),
+                std::move(trans_mat_dfb),
+                std::move(rotated_input_interm_dfb),
+                std::move(cos_interm_dfb),
+                std::move(sin_interm_dfb),
+                std::move(output_dfb),
+            },
+        .tensor_parameters =
+            {
+                TensorParameter{.unique_id = INPUT, .spec = input.mesh_tensor().tensor_spec()},
+                TensorParameter{.unique_id = COS, .spec = cos.mesh_tensor().tensor_spec()},
+                TensorParameter{.unique_id = SIN, .spec = sin.mesh_tensor().tensor_spec()},
+                TensorParameter{.unique_id = OUTPUT, .spec = output.mesh_tensor().tensor_spec()},
+            },
+        .work_units =
+            {
+                WorkUnitSpec{
+                    .name = "main",
+                    .kernels = {READER, COMPUTE},
+                    .target_nodes = all_cores,
+                },
+            },
+    };
+
+    ProgramRunArgs run_args;
+    run_args.tensor_args.emplace(INPUT, input.mesh_tensor());
+    run_args.tensor_args.emplace(COS, cos.mesh_tensor());
+    run_args.tensor_args.emplace(SIN, sin.mesh_tensor());
+    run_args.tensor_args.emplace(OUTPUT, output.mesh_tensor());
+
+    return ttnn::device_operation::ProgramArtifacts{
+        .spec = std::move(spec),
+        .run_params = std::move(run_args),
+    };
 }
 
-ProgramDescriptor create_multi_tile_decode_descriptor(
+ttnn::device_operation::ProgramArtifacts create_multi_tile_decode_artifacts(
     const RotaryEmbeddingHfParams& operation_attributes, const RotaryEmbeddingHfInputs& tensor_args, Tensor& output) {
-    ProgramDescriptor desc;
+    const KernelSpecName READER{"reader"};
+    const KernelSpecName COMPUTE{"compute"};
+    const DFBSpecName INPUT_DFB{"input"};
+    const DFBSpecName COS_DFB{"cos"};
+    const DFBSpecName SIN_DFB{"sin"};
+    const DFBSpecName SCALAR_DFB{"scalar"};
+    const DFBSpecName ROTATED_INPUT_INTERM_DFB{"rotated_input_interm"};
+    const DFBSpecName COS_INTERM_DFB{"cos_interm"};
+    const DFBSpecName SIN_INTERM_DFB{"sin_interm"};
+    const DFBSpecName OUTPUT_DFB{"output"};
+    const TensorParamName INPUT{"input"};
+    const TensorParamName COS{"cos"};
+    const TensorParamName SIN{"sin"};
+    const TensorParamName OUTPUT{"output"};
 
     const auto& input = tensor_args.input_tensor;
     const auto& cos = tensor_args.cos_cache;
@@ -261,161 +306,179 @@ ProgramDescriptor create_multi_tile_decode_descriptor(
     const uint32_t num_sin_cos_rows_per_core = batch_per_core;
     uint32_t num_cos_sin_tiles = head_dim_t * num_sin_cos_rows_per_core;
 
-    auto* src_buffer = input.buffer();
-    auto* cos_buffer = cos.buffer();
-    auto* sin_buffer = sin.buffer();
-    auto* dst_buffer = output.buffer();
-
-    constexpr uint8_t input_cb_index = CBIndex::c_0;
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = num_input_tiles * input_single_tile_size,
-        .core_ranges = CoreRangeSet(all_cores),
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = input_cb_index,
-            .data_format = input_cb_data_format,
-            .page_size = input_single_tile_size,
-        }}},
-        .buffer = src_buffer,
-    });
-
-    constexpr uint8_t cos_cb_index = CBIndex::c_1;
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = num_cos_sin_tiles * cos_single_tile_size,
-        .core_ranges = CoreRangeSet(all_cores),
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = cos_cb_index,
-            .data_format = cos_cb_data_format,
-            .page_size = cos_single_tile_size,
-        }}},
-        .buffer = cos_buffer,
-    });
-
-    constexpr uint8_t sin_cb_index = CBIndex::c_2;
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = num_cos_sin_tiles * sin_single_tile_size,
-        .core_ranges = CoreRangeSet(all_cores),
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = sin_cb_index,
-            .data_format = sin_cb_data_format,
-            .page_size = sin_single_tile_size,
-        }}},
-        .buffer = sin_buffer,
-    });
-
-    constexpr uint8_t src_scalar_cb_index = CBIndex::c_3;
-    uint32_t num_scalar_tiles = 1;
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = num_scalar_tiles * scalar_single_tile_size,
-        .core_ranges = CoreRangeSet(all_cores),
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = src_scalar_cb_index,
-            .data_format = scalar_cb_data_format,
-            .page_size = scalar_single_tile_size,
-        }}},
-    });
-
-    uint32_t num_interm_tiles = head_dim_t;
-    constexpr uint8_t rotated_input_interm_cb_index = CBIndex::c_24;
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = num_interm_tiles * input_single_tile_size,
-        .core_ranges = CoreRangeSet(all_cores),
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = rotated_input_interm_cb_index,
-            .data_format = input_cb_data_format,
-            .page_size = input_single_tile_size,
-        }}},
-    });
-
-    constexpr uint8_t cos_interm_cb_index = CBIndex::c_25;
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = num_interm_tiles * cos_single_tile_size,
-        .core_ranges = CoreRangeSet(all_cores),
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = cos_interm_cb_index,
-            .data_format = cos_cb_data_format,
-            .page_size = cos_single_tile_size,
-        }}},
-    });
-
-    constexpr uint8_t sin_interm_cb_index = CBIndex::c_26;
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = num_interm_tiles * sin_single_tile_size,
-        .core_ranges = CoreRangeSet(all_cores),
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = sin_interm_cb_index,
-            .data_format = sin_cb_data_format,
-            .page_size = sin_single_tile_size,
-        }}},
-    });
-
-    constexpr uint8_t output_cb_index = CBIndex::c_16;
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = num_output_tiles * output_single_tile_size,
-        .core_ranges = CoreRangeSet(all_cores),
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = output_cb_index,
-            .data_format = output_cb_data_format,
-            .page_size = output_single_tile_size,
-        }}},
-        .buffer = dst_buffer,
-    });
-
-    std::vector<uint32_t> compute_kernel_args = {
-        (std::uint32_t)input_cb_index,
-        (std::uint32_t)cos_cb_index,
-        (std::uint32_t)sin_cb_index,
-        (std::uint32_t)src_scalar_cb_index,
-        (std::uint32_t)rotated_input_interm_cb_index,
-        (std::uint32_t)cos_interm_cb_index,
-        (std::uint32_t)sin_interm_cb_index,
-        (std::uint32_t)output_cb_index,
-        (std::uint32_t)head_dim_t,
-        (std::uint32_t)n_heads_t,
-        (std::uint32_t)n_heads_per_batch_t,
-        (std::uint32_t)batch_per_core,
+    DataflowBufferSpec input_dfb{
+        .unique_id = INPUT_DFB,
+        .entry_size = input_single_tile_size,
+        .num_entries = num_input_tiles,
+        .data_format_metadata = input_cb_data_format,
+        .borrowed_from = INPUT,
     };
 
-    KernelDescriptor compute_desc;
-    compute_desc.kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/transformer/rotary_embedding_hf/device/kernels/compute/"
-        "rotary_embedding_hf_sharded.cpp";
-    compute_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    compute_desc.core_ranges = CoreRangeSet(all_cores);
-    compute_desc.compile_time_args = std::move(compute_kernel_args);
-    compute_desc.config = ComputeConfigDescriptor{
-        .math_fidelity = math_fidelity,
-        .fp32_dest_acc_en = fp32_dest_acc_en,
+    DataflowBufferSpec cos_dfb{
+        .unique_id = COS_DFB,
+        .entry_size = cos_single_tile_size,
+        .num_entries = num_cos_sin_tiles,
+        .data_format_metadata = cos_cb_data_format,
+        .borrowed_from = COS,
+    };
+
+    DataflowBufferSpec sin_dfb{
+        .unique_id = SIN_DFB,
+        .entry_size = sin_single_tile_size,
+        .num_entries = num_cos_sin_tiles,
+        .data_format_metadata = sin_cb_data_format,
+        .borrowed_from = SIN,
+    };
+
+    uint32_t num_scalar_tiles = 1;
+    DataflowBufferSpec scalar_dfb{
+        .unique_id = SCALAR_DFB,
+        .entry_size = scalar_single_tile_size,
+        .num_entries = num_scalar_tiles,
+        .data_format_metadata = scalar_cb_data_format,
+    };
+
+    uint32_t num_interm_tiles = head_dim_t;
+    DataflowBufferSpec rotated_input_interm_dfb{
+        .unique_id = ROTATED_INPUT_INTERM_DFB,
+        .entry_size = input_single_tile_size,
+        .num_entries = num_interm_tiles,
+        .data_format_metadata = input_cb_data_format,
+    };
+
+    DataflowBufferSpec cos_interm_dfb{
+        .unique_id = COS_INTERM_DFB,
+        .entry_size = cos_single_tile_size,
+        .num_entries = num_interm_tiles,
+        .data_format_metadata = cos_cb_data_format,
+    };
+
+    DataflowBufferSpec sin_interm_dfb{
+        .unique_id = SIN_INTERM_DFB,
+        .entry_size = sin_single_tile_size,
+        .num_entries = num_interm_tiles,
+        .data_format_metadata = sin_cb_data_format,
+    };
+
+    DataflowBufferSpec output_dfb{
+        .unique_id = OUTPUT_DFB,
+        .entry_size = output_single_tile_size,
+        .num_entries = num_output_tiles,
+        .data_format_metadata = output_cb_data_format,
+        .borrowed_from = OUTPUT,
+    };
+
+    Group<DFBBinding> compute_dfb_bindings = {ConsumerOf(SCALAR_DFB, "scalar")};
+    for (const auto& [name, accessor] : {
+             std::pair{INPUT_DFB, "input"},
+             std::pair{COS_DFB, "cos"},
+             std::pair{SIN_DFB, "sin"},
+             std::pair{ROTATED_INPUT_INTERM_DFB, "rotated_input_interm"},
+             std::pair{COS_INTERM_DFB, "cos_interm"},
+             std::pair{SIN_INTERM_DFB, "sin_interm"},
+             std::pair{OUTPUT_DFB, "output"},
+         }) {
+        compute_dfb_bindings.push_back(ProducerOf(name, accessor));
+        compute_dfb_bindings.push_back(ConsumerOf(name, accessor));
+    }
+
+    // Float32 DFBs consumed with a 32-bit dest need an explicit unpack mode (UnpackToSrc, the default).
+    ComputeHardwareConfig compute_hw_config{
+        .fpu_math_fidelity = math_fidelity,
+        .enable_32_bit_dest = fp32_dest_acc_en,
+    };
+    for (const auto& name :
+         {INPUT_DFB,
+          COS_DFB,
+          SIN_DFB,
+          SCALAR_DFB,
+          ROTATED_INPUT_INTERM_DFB,
+          COS_INTERM_DFB,
+          SIN_INTERM_DFB,
+          OUTPUT_DFB}) {
+        compute_hw_config.unpack_modes.emplace(name, UnpackMode::UnpackToSrc);
+    }
+
+    KernelSpec compute_spec{
+        .unique_id = COMPUTE,
+        .source = std::filesystem::path(
+            "ttnn/cpp/ttnn/operations/experimental/transformer/rotary_embedding_hf/device/kernels/compute/"
+            "rotary_embedding_hf_sharded.cpp"),
+        .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
+        .dfb_bindings = std::move(compute_dfb_bindings),
+        .compile_time_args =
+            {
+                {"Wt", head_dim_t},
+                {"Ht", n_heads_t},
+                {"heads_per_batch_t", n_heads_per_batch_t},
+                {"batch_per_core", batch_per_core},
+            },
+        .hw_config = compute_hw_config,
     };
 
     const uint16_t bfloat16_neg_one = std::bit_cast<uint16_t>(bfloat16(-1.0f));
-    std::vector<uint32_t> reader_compile_time_args = {
-        (std::uint32_t)src_scalar_cb_index,
-        (std::uint32_t)bfloat16_neg_one,
+    KernelSpec reader_spec{
+        .unique_id = READER,
+        .source = std::filesystem::path(
+            "ttnn/cpp/ttnn/operations/experimental/transformer/rotary_embedding_hf/device/kernels/dataflow/"
+            "reader_rotary_embedding_hf_sharded.cpp"),
+        .dfb_bindings = {ProducerOf(SCALAR_DFB, "scalar")},
+        .compile_time_args = {{"scalar_value", (std::uint32_t)bfloat16_neg_one}},
+        .hw_config = ttnn::create_reader_datamovement_config(),
     };
-    KernelDescriptor reader_desc;
-    reader_desc.kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/transformer/rotary_embedding_hf/device/kernels/dataflow/"
-        "reader_rotary_embedding_hf_sharded.cpp";
-    reader_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    reader_desc.core_ranges = CoreRangeSet(all_cores);
-    reader_desc.compile_time_args = std::move(reader_compile_time_args);
-    reader_desc.config = ReaderConfigDescriptor{};
 
-    desc.kernels.push_back(std::move(reader_desc));
-    desc.kernels.push_back(std::move(compute_desc));
+    ProgramSpec spec{
+        .name = "rotary_embedding_hf_sharded",
+        .kernels = {std::move(reader_spec), std::move(compute_spec)},
+        .dataflow_buffers =
+            {
+                std::move(input_dfb),
+                std::move(cos_dfb),
+                std::move(sin_dfb),
+                std::move(scalar_dfb),
+                std::move(rotated_input_interm_dfb),
+                std::move(cos_interm_dfb),
+                std::move(sin_interm_dfb),
+                std::move(output_dfb),
+            },
+        .tensor_parameters =
+            {
+                TensorParameter{.unique_id = INPUT, .spec = input.mesh_tensor().tensor_spec()},
+                TensorParameter{.unique_id = COS, .spec = cos.mesh_tensor().tensor_spec()},
+                TensorParameter{.unique_id = SIN, .spec = sin.mesh_tensor().tensor_spec()},
+                TensorParameter{.unique_id = OUTPUT, .spec = output.mesh_tensor().tensor_spec()},
+            },
+        .work_units =
+            {
+                WorkUnitSpec{
+                    .name = "main",
+                    .kernels = {READER, COMPUTE},
+                    .target_nodes = all_cores,
+                },
+            },
+    };
 
-    return desc;
+    ProgramRunArgs run_args;
+    run_args.tensor_args.emplace(INPUT, input.mesh_tensor());
+    run_args.tensor_args.emplace(COS, cos.mesh_tensor());
+    run_args.tensor_args.emplace(SIN, sin.mesh_tensor());
+    run_args.tensor_args.emplace(OUTPUT, output.mesh_tensor());
+
+    return ttnn::device_operation::ProgramArtifacts{
+        .spec = std::move(spec),
+        .run_params = std::move(run_args),
+    };
 }
 
 }  // namespace
 
-ProgramDescriptor RotaryEmbeddingHfMultiCoreSharded::create_descriptor(
+ttnn::device_operation::ProgramArtifacts RotaryEmbeddingHfMultiCoreSharded::create_program_artifacts(
     const RotaryEmbeddingHfParams& operation_attributes, const RotaryEmbeddingHfInputs& tensor_args, Tensor& output) {
     const auto& input = tensor_args.input_tensor;
     if (input.padded_shape()[-1] / TILE_WIDTH == 1) {
-        return create_single_tile_decode_descriptor(operation_attributes, tensor_args, output);
+        return create_single_tile_decode_artifacts(operation_attributes, tensor_args, output);
     }
-    return create_multi_tile_decode_descriptor(operation_attributes, tensor_args, output);
+    return create_multi_tile_decode_artifacts(operation_attributes, tensor_args, output);
 }
 
 }  // namespace ttnn::experimental::prim
