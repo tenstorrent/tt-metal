@@ -1078,10 +1078,8 @@ def test_tensor_operand_keeps_a_dtype_when_neither_operand_is_shaped():
     "ttnn_dtype, torch_dtype, bit_width, scalar",
     (
         (ttnn.uint16, torch.uint16, 16, (1 << 16) + 4464),
-        # A negative scalar reaches the operand width through a float-to-unsigned conversion whose
-        # truncated value is out of range, which C++ leaves undefined rather than defining as
-        # modulo. These are measured to wrap, so the golden matches what the hardware does; it is
-        # not a guarantee the standard makes.
+        # A negative float scalar is truncated toward zero and then wraps modulo 2^16, like an
+        # integer one.
         (ttnn.uint16, torch.uint16, 16, -2.5),
         (ttnn.uint16, torch.uint16, 16, -2),
         (ttnn.uint32, torch.uint32, 32, -2),

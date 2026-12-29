@@ -829,13 +829,14 @@ std::uint32_t pack_scalar_runtime_arg(const unary::ScalarVariant scalar, const D
                 return static_cast<std::uint32_t>(v);
             }
             if (dtype == DataType::UINT16) {
-                // Integer scalars convert modulo 2^16. Going through float would round values above 2^24 and make
-                // the narrowing conversion undefined for anything outside [0, 65535].
+                // Integer scalars convert modulo 2^16; going through float would round values above 2^24. A float
+                // scalar is truncated toward zero through int64_t first, since converting it straight to uint16_t is
+                // undefined outside [0, 65535] (pack_scalar_runtime_arg_float does the same for UINT32).
                 std::uint16_t val;
                 if constexpr (std::is_integral_v<decltype(v)>) {
                     val = static_cast<std::uint16_t>(v);
                 } else {
-                    val = static_cast<std::uint16_t>(static_cast<float>(v));
+                    val = static_cast<std::uint16_t>(static_cast<std::int64_t>(static_cast<float>(v)));
                 }
                 // The low 16 bits are packed into both halves of the word
                 // e.g. 0x12345 -> 0x2345 -> 0x23452345; -1 -> 0xFFFF -> 0xFFFFFFFF; 0x1000001 -> 0x0001 -> 0x00010001
