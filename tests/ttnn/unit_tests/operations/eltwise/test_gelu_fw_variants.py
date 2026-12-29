@@ -18,7 +18,7 @@ import ttnn
 from loguru import logger
 
 from tests.ttnn.utils_for_testing import ulp_distance
-from tt_py_test_utils_common.utility_functions import is_blackhole
+from tt_py_test_utils_common.utility_functions import is_blackhole, is_wormhole_b0
 
 pytestmark = pytest.mark.use_module_device
 
@@ -45,8 +45,7 @@ _VARIANTS = {
 # Tanh negative tail:
 #   Held to the same ULP bound as every other input. Below x = -10.06 the exact
 #   result is subnormal, which the device flushes, so it must be zero there.
-#   Exception: Wormhole bfloat16 keeps the single tanh sum for speed, so its
-#   tail is checked against torch with an absolute-error bound.
+#   Architectures taking the original bfloat16 path use an absolute-error bound.
 _THRESHOLDS = {
     ("accurate", "bf16"): (128, []),
     ("accurate", "fp32"): (1_000_000_000, []),
@@ -135,7 +134,10 @@ def test_gelu_variant_accuracy(device, variant_name, dtype_name, torch_dtype, tt
     # Reference: compute in FP32 from the dtype-quantised input, then round to the
     # input dtype. For both BF16 and FP32 we use torch's FP32 path as the reference.
     expected = torch.nn.functional.gelu(input_tensor.float(), approximate=torch_approximate).to(torch_dtype)
-    short_tanh_tail = variant_name == "tanh" and dtype_name == "bf16" and not is_blackhole()
+    new_bf16_tail = (variant_name, dtype_name) == ("tanh", "bf16") and is_wormhole_b0()
+    if new_bf16_tail:
+        ulp_threshold, tolerated_inputs = 1, []
+    short_tanh_tail = variant_name == "tanh" and dtype_name == "bf16" and not (is_blackhole() or new_bf16_tail)
     if variant_name == "tanh" and not short_tanh_tail:
         # torch's float32 0.5 * x * (1 + tanh(u)) cancels for x < -3, so use the cancellation-free
         # x / (1 + exp(-2u)) in float64 as the reference.
@@ -453,18 +455,17 @@ def test_gelu_tanh_negative_tail(device, torch_dtype, tt_dtype):
     The float32 bound is the rounding of u, which the exponent amplifies by 2 * |u| (up to ~76 here).
     Below x = -10.06 the exact result is subnormal, so there is nothing left to compare.
 
-    float32 runs the float32 kernel on both architectures. bfloat16 is checked on Blackhole only, where it takes
-    calculate_gelu_tanh_bf16; Wormhole bfloat16 keeps the single tanh sum.
+    bfloat16 uses the generated kernel on Blackhole and the scaled sigmoid on Wormhole.
 
     | dtype | check                                    |
     |-------|------------------------------------------|
     | fp32  | relative error <= 2e-5                   |
     | bf16  | <= 1 ULP from the correctly rounded value |
     """
-    if torch_dtype == torch.bfloat16 and not is_blackhole():
-        pytest.skip("Wormhole bfloat16 keeps the single tanh sum")
+    if torch_dtype == torch.bfloat16 and not (is_blackhole() or is_wormhole_b0()):
+        pytest.skip("This architecture uses the original bfloat16 GELU tanh")
     x = torch.linspace(-9.5, -1.0, 1024, dtype=torch_dtype)
-    if torch_dtype == torch.float32:
+    if torch_dtype == torch.float32 or is_wormhole_b0():
         # The exponential is subnormal here but its product with x is still normal.
         x[:3] = torch.tensor([-10.0625, -10.03125, -10.0])
     x = x.reshape(1, 1, 32, 32)

@@ -402,36 +402,13 @@ sfpi_inline sfpi::vFloat _sfpu_gelu_tanh_u_() {
     return SQRT_2_OVER_PI * (x * p);
 }
 
+template <bool is_fp32_dest_acc_en, int ITERATIONS, bool scale_sigmoid>
+inline void calculate_gelu_tanh_fast();
+
 template <bool is_fp32_dest_acc_en, int ITERATIONS = 8>
 inline void calculate_gelu_tanh() {
-    // With a 16-bit DEST (bfloat16) the input is too coarse for the cancellation-free path to be worth its device
-    // time: keep the single tanh sum.
     if constexpr (!is_fp32_dest_acc_en) {
-        constexpr float SQRT_2_OVER_PI = 0.7978845608028654f;
-        constexpr float GELU_TANH_K = 0.044715f;
-
-#pragma GCC unroll 8
-        for (int d = 0; d < ITERATIONS; d++) {
-            sfpi::vFloat x = sfpi::dst_reg[0];
-
-            sfpi::vFloat x2 = x * x;
-            sfpi::vFloat p = GELU_TANH_K * x2 + 1.0f;
-            sfpi::vFloat q = x * p;
-            sfpi::vFloat u = SQRT_2_OVER_PI * q;
-            sfpi::vFloat t = _sfpu_tanh_fp32_accurate_(u);
-
-            // reload due to register pressure
-            x = sfpi::dst_reg[0];
-            sfpi::vFloat result = sfpi::copysgn(sfpi::vFloat(0.0f), x);
-
-            sfpi::vFloat half_x = 0.5f * x;
-            result = half_x * t + half_x;
-
-            result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
-
-            sfpi::dst_reg[0] = result;
-            sfpi::dst_reg++;
-        }
+        calculate_gelu_tanh_fast<false, ITERATIONS, true>();
         return;
     }
 #pragma GCC unroll 8
@@ -463,12 +440,14 @@ inline void calculate_gelu_tanh() {
     }
 }
 
-// Wormhole keeps the stock body in both DEST modes, so the state is written in both.
 template <bool is_fp32_dest_acc_en = true>
 inline void gelu_tanh_init() {
     math::reset_counters(p_setrwc::SET_ABD_F);
-    // initialise constants for _sfpu_tanh_fp32_accurate_
-    tanh_init<false, true>();
+    if constexpr (is_fp32_dest_acc_en) {
+        tanh_init<false, true>();
+    } else {
+        sfpu_reciprocal_init<false>();
+    }
 }
 
 // =============================================================================
@@ -491,7 +470,7 @@ constexpr float GELU_TANH_FAST_EXP2_C2 = 3.4310902370e-15f;
 constexpr float GELU_TANH_FAST_EXP2_C3 = 8.8111597259e-23f;
 constexpr float GELU_TANH_FAST_EXP2_C4 = 2.7332817452e-30f;
 
-template <bool is_fp32_dest_acc_en, int ITERATIONS = 8>
+template <bool is_fp32_dest_acc_en, int ITERATIONS, bool scale_sigmoid>
 inline void calculate_gelu_tanh_fast() {
     constexpr float GELU_TANH_K = 0.044715f;
     constexpr float NEG_2_SQRT_2_OVER_PI_LOG2E = -2.3022081981f;  // -2 * sqrt(2/pi) * log2(e)
@@ -506,7 +485,10 @@ inline void calculate_gelu_tanh_fast() {
 
         // Biased log2 of exp(-2u). Clamped so the exponent stays finite: 0 gives exp(-2u) ~ 0 (result x),
         // 254 gives exp(-2u) ~ 2^127, whose reciprocal flushes to 0 (result 0).
-        sfpi::vFloat xlog2 = q * NEG_2_SQRT_2_OVER_PI_LOG2E + 127.0f;
+        constexpr float exp_bias = scale_sigmoid ? 123.0f : 127.0f;
+        // Scale both sides of the ratio by 2^-4 so the reciprocal stays normal in the BF16 tail.
+        constexpr float ratio_scale = scale_sigmoid ? 0x1p-4f : 1.0f;
+        sfpi::vFloat xlog2 = q * NEG_2_SQRT_2_OVER_PI_LOG2E + exp_bias;
         xlog2 = sfpi::clamp(xlog2, 0.0f, 254.0f);
 
         sfpi::vFloat z = sfpi::as<sfpi::vFloat>(_float_to_int32_for_exp_21f_(xlog2));
@@ -523,7 +505,17 @@ inline void calculate_gelu_tanh_fast() {
         sfpi::vFloat e = sfpi::setexp(frac, exponential_part);
 
         // Two Newton steps: one alone lands at or below 1/d and biases |GELU| low.
-        sfpi::vFloat result = x * sfpu_reciprocal_iter<2>(e + 1.0f);
+        sfpi::vFloat numerator = x;
+        if constexpr (scale_sigmoid) {
+            numerator *= ratio_scale;
+        }
+        sfpi::vFloat result = numerator * sfpu_reciprocal_iter<2>(e + ratio_scale);
+        if constexpr (scale_sigmoid) {
+            // Scaling the numerator can underflow for tiny x, where sigmoid(2u) rounds to one half.
+            v_if(sfpi::abs(x) < 0x1p-120f) { result = x * 0.5f; }
+            v_elseif(x < -11.0f) { result = 0.0f; }
+            v_endif;
+        }
 
         if constexpr (!is_fp32_dest_acc_en) {
             result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
@@ -531,6 +523,11 @@ inline void calculate_gelu_tanh_fast() {
         sfpi::dst_reg[0] = result;
         sfpi::dst_reg++;
     }
+}
+
+template <bool is_fp32_dest_acc_en, int ITERATIONS = 8>
+inline void calculate_gelu_tanh_fast() {
+    calculate_gelu_tanh_fast<is_fp32_dest_acc_en, ITERATIONS, false>();
 }
 
 inline void gelu_tanh_fast_init() {
