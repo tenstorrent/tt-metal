@@ -71,6 +71,15 @@ public:
     void write(const WriteRequest& request);
     void write_batch(std::span<const WriteRequest> requests);
     void drain();
+    // A transfer over every link toward each destination, and whether one of its fences has been met on this chip: see
+    // HostRdmaClient.
+    std::vector<LinkFence> write_transfer(std::span<const WriteRequest> writes);
+    size_t try_write_transfer(std::span<const WriteRequest> writes, std::vector<LinkFence>& fences);
+    bool landed(const LinkFence& fence) const { return client_->landed(fence); }
+    // Zeroes this chip's link counters. A client counts its transfers from 0, so before a new one posts transfers
+    // through a service that another has, do this on every chip of the domain, with no transfer outstanding: old counts
+    // would report the new client's transfers landed too early.
+    void clear_transfers();
 
     // Opens a channel on every router that forwards toward each of `destinations`. A client attached afterwards
     // can then post to all of them, spreading flows over the routers.
@@ -110,10 +119,12 @@ private:
         ServiceCore core,
         DomainId domain);
     void barrier_service_core() const;
-    void channel_toward(FabricNodeId dst);
+    // Opens every channel toward `dst` on the first write there.
+    void channels_toward(FabricNodeId dst);
     uint32_t channel_on(chan_id_t eth_chan);
     uint32_t channel_addr(uint32_t entry) const;
     void clear_completions(uint32_t slot);
+    void zero_counters(uint32_t addr, size_t bytes);
     uint32_t read_word(uint32_t addr) const;
     void publish_word(uint32_t addr, uint32_t value);
 

@@ -89,6 +89,14 @@ def test_map_keeps_completion_row_order(publisher):
             assert dict(zip(chips, rows, strict=True)) == {"42": [1], "7": [2], "10": [3]}
 
 
+def test_clear_transfers_reaches_the_services(publisher):
+    with rdma.HostRdmaServices(None) as services:
+        services.clear_transfers()
+        publisher.return_value.clear_transfers.assert_called_once_with()
+    services.clear_transfers()  # stopped: nothing to clear
+    publisher.return_value.clear_transfers.assert_called_once_with()
+
+
 @pytest.mark.skipif(os.getenv(rdma.FABRIC_HOST_RDMA_ENV) != "1", reason="Enable host RDMA before opening the mesh")
 @pytest.mark.parametrize("device_params", [{"fabric_config": ttnn.FabricConfig.FABRIC_2D}], indirect=True)
 def test_publish_and_restart_on_open_mesh(bh_2d_mesh_device, tmp_path, monkeypatch):

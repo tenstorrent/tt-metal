@@ -138,6 +138,17 @@ tt_metal::CoreCoord dram_service_core(tt::tt_metal::MetalContext& context, ChipI
         credit_noc);
 }
 
+// The chip's place among the mesh graph's chips, which every process of the domain counts the same.
+std::optional<uint32_t> link_row(const MeshGraph& mesh_graph, FabricNodeId node) {
+    uint32_t row = node.chip_id;
+    for (const MeshId mesh : mesh_graph.get_mesh_ids()) {
+        if (*mesh < *node.mesh_id) {
+            row += static_cast<uint32_t>(mesh_graph.get_mesh_shape(mesh).mesh_size());
+        }
+    }
+    return row < sabi::MAX_LINK_ROWS ? std::optional(row) : std::nullopt;
+}
+
 std::vector<tt_metal::CoreCoord> dram_cores(const tt::Cluster& cluster, ChipId chip) {
     std::vector<tt_metal::CoreCoord> cores;
     for (const tt::umd::CoreCoord& core :
@@ -316,7 +327,8 @@ HostRdmaService::HostRdmaService(
         .dram_read_alignment = dram_read_alignment,
         .dram_cores = dram_cores(cluster_, chip_),
         .domains = {},
-        .sources = {{domain, OWN_DOMAIN_SLOT}}};
+        .sources = {{domain, OWN_DOMAIN_SLOT}},
+        .link_row = link_row(context_.get_control_plane().get_mesh_graph(), node_)};
 
     auto layout = std::make_unique<sabi::Layout>();
     layout->header.staging_addr = staging_addr;
@@ -412,9 +424,19 @@ void HostRdmaService::remove_source(DomainId source) {
 }
 
 void HostRdmaService::clear_completions(uint32_t slot) {
-    const sabi::CompletionRow zeros{};
+    constexpr auto row = static_cast<uint32_t>(sizeof(sabi::CompletionRow));
+    zero_counters(completion_region().addr + slot * row, row);
+}
+
+void HostRdmaService::clear_transfers() {
+    zero_counters(client_->info().link_completions().addr, sizeof(sabi::Layout::link_completions));
+    client_->restart_transfers();
+}
+
+void HostRdmaService::zero_counters(uint32_t addr, size_t bytes) {
+    const std::vector<uint32_t> zeros(bytes / sizeof(uint32_t));
     tt_driver_atomics::sfence();
-    writer_->write(zeros, sizeof(zeros), completion_region().addr + slot * static_cast<uint32_t>(sizeof(zeros)));
+    writer_->write(zeros.data(), static_cast<uint32_t>(bytes), addr);
     tt_driver_atomics::sfence();
     barrier_service_core();
 }
@@ -431,14 +453,14 @@ void HostRdmaService::publish_word(uint32_t addr, uint32_t value) {
     tt_driver_atomics::sfence();
 }
 
-void HostRdmaService::channel_toward(FabricNodeId dst) {
+void HostRdmaService::channels_toward(FabricNodeId dst) {
     if (client_->info().channels_toward.contains(dst)) {
         return;
     }
     TT_FATAL(dst != node_, "A host_rdma write goes to another chip (the destination is the source, {})", node_);
-    const auto eth_chans = context_.get_control_plane().get_forwarding_eth_chans_to_chip(node_, dst);
-    TT_FATAL(!eth_chans.empty(), "No router on {} forwards toward {}", node_, dst);
-    client_->add_channel(dst, channel_on(eth_chans.front()));
+    // All of them at once: a flow picks among them, so one opened later would move flows to another router.
+    open_channels_toward(std::span<const FabricNodeId>(&dst, 1));
+    TT_FATAL(client_->info().channels_toward.contains(dst), "No router on {} forwards toward {}", node_, dst);
 }
 
 void HostRdmaService::open_channels_toward(std::span<const FabricNodeId> destinations) {
@@ -503,10 +525,24 @@ void HostRdmaService::write_batch(std::span<const WriteRequest> requests) {
     for (const auto& request : requests) {
         // A peer domain's fabric nodes can reuse this domain's numbers: only the service's own domain checks them.
         if (request.dst_domain.value_or(client_->info().domain) == client_->info().domain) {
-            channel_toward(request.dst);
+            channels_toward(request.dst);
         }
     }
     client_->write_batch(requests);
+}
+
+std::vector<LinkFence> HostRdmaService::write_transfer(std::span<const WriteRequest> writes) {
+    for (const auto& write : writes) {
+        channels_toward(write.dst);
+    }
+    return client_->write_transfer(writes);
+}
+
+size_t HostRdmaService::try_write_transfer(std::span<const WriteRequest> writes, std::vector<LinkFence>& fences) {
+    for (const auto& write : writes) {
+        channels_toward(write.dst);
+    }
+    return client_->try_write_transfer(writes, fences);
 }
 
 void HostRdmaService::drain() { client_->drain(); }

@@ -13,6 +13,9 @@ inline constexpr uint32_t MAX_CHANNELS = 8;
 // Source domains a chip counts completions for, its own included.
 inline constexpr uint32_t MAX_DOMAINS = 36;
 inline constexpr uint32_t FLOWS_PER_DOMAIN = 32;
+// Chips of a domain whose transfers a chip counts, and the links toward one chip that a transfer uses.
+inline constexpr uint32_t MAX_LINK_ROWS = 256;
+inline constexpr uint32_t TRANSFER_LINKS = 2;
 inline constexpr uint32_t QUEUE_DEPTH = 64;
 // Most staging slots: each has a NoC transaction ID of its own, 1 to 15.
 inline constexpr uint32_t WINDOW = 15;
@@ -113,13 +116,18 @@ static_assert(sizeof(Header) % LAYOUT_ALIGNMENT == 0 && sizeof(ChannelEntry) % L
 
 // One row per source domain, one counter per flow: what Target::counter_addr points at.
 using CompletionRow = uint32_t[FLOWS_PER_DOMAIN];
+// One row per source chip of the service's domain, one 32-bit counter per link from it: the writes of its transfers
+// that have landed over that link.
+using LinkRow = uint32_t[TRANSFER_LINKS];
 
 struct Layout {
     Header header;
     ChannelEntry channels[MAX_CHANNELS];
     CompletionRow completions[MAX_DOMAINS];
+    LinkRow link_completions[MAX_LINK_ROWS];
 };
 static_assert(offsetof(Layout, channels) % LAYOUT_ALIGNMENT == 0);
 static_assert(offsetof(Layout, completions) % NOC_ALIGNMENT == 0);
+static_assert(offsetof(Layout, link_completions) % NOC_ALIGNMENT == 0);
 
 }  // namespace tt::tt_fabric::host_rdma::service_abi

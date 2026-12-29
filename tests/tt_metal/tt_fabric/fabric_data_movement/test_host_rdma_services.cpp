@@ -11,6 +11,7 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <set>
@@ -37,6 +38,8 @@ namespace tt::tt_fabric::fabric_router_tests::host_rdma_services_test {
 namespace {
 
 using tt::tt_fabric::host_rdma::FLOWS_PER_DOMAIN;
+using tt::tt_fabric::host_rdma::HostRdmaClient;
+using tt::tt_fabric::host_rdma::LinkFence;
 using tt::tt_fabric::host_rdma::OWN_DOMAIN_SLOT;
 using tt::tt_fabric::host_rdma::ServiceInfo;
 using tt::tt_fabric::host_rdma::WriteRequest;
@@ -71,6 +74,7 @@ ServiceInfo service_info(const HostRdmaChipService& chip) {
     for (const auto& [domain, slot] : chip.sources) {
         info.sources[domain] = slot;
     }
+    info.link_row = chip.link_row;
     return info;
 }
 
@@ -148,6 +152,18 @@ protected:
                << expected << "\n  " << services_->describe();
     }
 
+    // A client of `chip_id`'s service, over the caller's own cluster, from what the services publish.
+    HostRdmaClient attach(tt::umd::Cluster& umd, ChipId chip_id) const {
+        const HostRdmaChipService& published = services_->chips().at(index_of(chip_id));
+        const auto& ids = umd.get_cluster_description()->get_chip_unique_ids();
+        const auto umd_chip =
+            std::find_if(ids.begin(), ids.end(), [&](const auto& id) { return id.second == published.asic_id; });
+        TT_FATAL(umd_chip != ids.end(), "chip {} is not in the client's cluster", chip_id);
+        const ServiceInfo info = service_info(published);
+        return HostRdmaClient(
+            std::make_unique<tt::tt_fabric::host_rdma::UmdServiceL1>(umd, umd_chip->first, info), info);
+    }
+
     std::shared_ptr<tt::tt_metal::distributed::MeshDevice> mesh_;
     std::unique_ptr<HostRdmaServices> services_;
     uint32_t l1_base_ = 0;
@@ -209,16 +225,8 @@ TEST_F(HostRdmaServicesFixture, AttachedClientCountsPerFlow) {
     const auto& control_plane = context.get_control_plane();
     const ChipId src = devices_map_.begin()->first;
     const auto src_core = devices_map_.at(src)->worker_core_from_logical_core({0, 0});
-    const HostRdmaChipService& published = services_->chips().at(index_of(src));
-
     tt::umd::Cluster umd(tt::umd::ClusterOptions{.num_host_mem_ch_per_mmio_device = 0});
-    const auto& ids = umd.get_cluster_description()->get_chip_unique_ids();
-    const auto umd_chip =
-        std::find_if(ids.begin(), ids.end(), [&](const auto& id) { return id.second == published.asic_id; });
-    ASSERT_NE(umd_chip, ids.end()) << "chip " << src << " is not in the client's cluster";
-    const ServiceInfo info = service_info(published);
-    tt::tt_fabric::host_rdma::HostRdmaClient client(
-        std::make_unique<tt::tt_fabric::host_rdma::UmdServiceL1>(umd, umd_chip->first, info), info);
+    HostRdmaClient client = attach(umd, src);
 
     uint32_t flow = 0;
     std::vector<std::pair<ChipId, uint32_t>> written;
@@ -275,6 +283,59 @@ TEST_F(HostRdmaServicesFixture, AttachedClientCountsPerFlow) {
     ASSERT_EQ(restarted.size(), rows.size());
     for (const auto& row : restarted) {
         EXPECT_EQ(row, (std::array<uint32_t, FLOWS_PER_DOMAIN>{}));
+    }
+}
+
+// A client that takes over from another counts its transfers from 0 again. Once the counters are cleared, nothing it is
+// about to post counts as landed, and what it posts is counted.
+TEST_F(HostRdmaServicesFixture, NewClientTransfersAfterClear) {
+    if (devices_map_.size() < 2) {
+        GTEST_SKIP() << "Requires multiple devices";
+    }
+    auto& context = tt::tt_metal::MetalContext::instance();
+    auto& cluster = context.get_cluster();
+    const ChipId src = devices_map_.begin()->first;
+    const ChipId dst = std::next(devices_map_.begin())->first;
+    const tt_cxy_pair src_core(src, devices_map_.at(src)->worker_core_from_logical_core({0, 0}));
+    const tt_cxy_pair dst_core(dst, devices_map_.at(dst)->worker_core_from_logical_core({0, 0}));
+    const uint32_t bytes = kWords * sizeof(uint32_t);
+    const WriteRequest write{
+        .src = {src_core, l1_base_ + kSrcOffset},
+        .dst = context.get_control_plane().get_fabric_node_id_from_physical_chip_id(dst),
+        .dst_at = {dst_core, l1_base_ + kDataOffset},
+        .size = bytes};
+
+    tt::umd::Cluster umd(tt::umd::ClusterOptions{.num_host_mem_ch_per_mmio_device = 0});
+    const HostRdmaClient receiver = attach(umd, dst);
+    const auto all_landed = [&](const std::vector<LinkFence>& fences) {
+        return std::all_of(fences.begin(), fences.end(), [&](const LinkFence& f) { return receiver.landed(f); });
+    };
+    for (uint32_t round = 0; round < 3; ++round) {
+        const auto data = pattern(kWords, round + 1);
+        cluster.write_core(data.data(), bytes, src_core, l1_base_ + kSrcOffset);
+        cluster.l1_barrier(src, {src_core});
+
+        HostRdmaClient sender = attach(umd, src);
+        const auto fences = sender.write_transfer(std::vector<WriteRequest>(8, write));
+        uint32_t counted = 0;
+        for (const LinkFence& fence : fences) {
+            counted += fence.target;
+        }
+        EXPECT_EQ(counted, 8u);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!all_landed(fences) && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+        }
+        ASSERT_TRUE(all_landed(fences)) << "round " << round;
+        std::vector<uint32_t> got(kWords);
+        cluster.read_core(got.data(), bytes, dst_core, l1_base_ + kDataOffset);
+        EXPECT_EQ(got, data) << "round " << round;
+
+        services_->clear_transfers();
+        for (LinkFence fence : fences) {
+            fence.target = 1;  // the next client's first write
+            EXPECT_FALSE(receiver.landed(fence)) << "round " << round;
+        }
     }
 }
 

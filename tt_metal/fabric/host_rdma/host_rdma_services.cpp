@@ -113,6 +113,7 @@ std::unique_ptr<HostRdmaServices> HostRdmaServices::start(
         for (const auto& [id, slot] : info.sources) {
             chip.sources[id] = slot;
         }
+        chip.link_row = info.link_row;
         impl->services.push_back(service);
         impl->chips.push_back(std::move(chip));
     }
@@ -136,6 +137,12 @@ std::vector<std::array<uint32_t, HostRdmaChipService::FLOWS>> HostRdmaServices::
         rows.push_back(row);
     }
     return rows;
+}
+
+void HostRdmaServices::clear_transfers() {
+    for (const auto& service : impl_->services) {
+        service->clear_transfers();
+    }
 }
 
 void HostRdmaServices::stop() {
