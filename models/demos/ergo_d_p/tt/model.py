@@ -30,16 +30,19 @@ The label table holds ``LABEL_SLICES`` rows per MoE layer, [MoE layers, slices, 
 a chip uses slice t % LABEL_SLICES, so an expert whose slices cycle over several labels has its tokens dealt over
 them. ``expert_replicas`` spare slots per chip are added to every MoE layer for such replicas (``moe.py``).
 
-``moe_chunks`` > 1 adds a grouped forward (``prefill_forward_group``) over that many consecutive chunks: each layer's
-attention runs per chunk in order, as chunk k+1 attends to the K/V chunk k wrote at the same layer, and its FFN runs
-once over all the chunks' rows, each chip's rows chunk after chunk, so every MoE layer streams its expert weights once
-per group. Everything in the FFN is per token, so each row gets what the per-chunk forward gives it up to the
-accumulation order of ops that block K by row count: the routed expert op picks split-K per expert from its rows, and
-the shared expert's fused down plans its K blocks from M. Each MoE layer gets a second ``ErgoMoE`` for the group's rows
-on the same weights (``ErgoMoE.with_rows``), which a second trace controller replays, and one shared padding config
-the host writes per group (``write_group_padding``): the real rows of several chunks per chip are not one chunk's
-metadata. Dense layers run per chunk. The grouped trace is captured after the one-chunk trace, so its outputs and
-route ledger may sit where a one-chunk replay writes: read them before the next one-chunk replay.
+``moe_chunks`` > 1 adds a grouped forward (``prefill_forward_group``) over that many consecutive chunks of the absolute
+chunk grid (``group_chunks``): each layer's attention runs per chunk in order, as chunk k+1 attends to the K/V chunk k
+wrote at the same layer, and its FFN runs once over all the chunks' rows, each chip's rows chunk after chunk, so every
+MoE layer streams its expert weights once per group. Everything in the FFN is per token, so each row gets what the
+per-chunk forward gives it up to the accumulation order of ops that block K by row count: the routed expert op picks
+split-K per expert from its rows, and the shared expert's fused down plans its K blocks from M. Each MoE layer gets a
+second ``ErgoMoE`` for the group's rows on the same weights (``ErgoMoE.with_rows``), which a second trace controller
+replays, and one shared padding config the host writes per group (``write_group_padding``): the real rows of several
+chunks per chip are not one chunk's metadata. Dense layers run per chunk. The grouped trace is captured after the
+one-chunk trace, so its outputs and route ledger may sit where a one-chunk replay writes: read them before the next
+one-chunk replay. A group starts only on a multiple of ``moe_chunks`` chunks, so a prompt resumed on such a boundary
+runs the full prompt's groups and its MoE sums in the same order; a resume elsewhere runs one chunk per forward up to
+the next boundary.
 """
 
 from functools import partial
@@ -92,10 +95,19 @@ def allocate_chunk_metadata(mesh_device) -> ChunkMetadata:
     return ChunkMetadata(slot_id=scalar(), actual_start=scalar(), actual_end=scalar())
 
 
-def group_chunks(chunks: list, moe_chunks: int) -> list[list]:
-    """The chunks of each forward: ``moe_chunks`` at a time, then the rest one per forward."""
-    grouped = len(chunks) - len(chunks) % moe_chunks
-    return [chunks[i : i + moe_chunks] for i in range(0, grouped, moe_chunks)] + [[c] for c in chunks[grouped:]]
+def group_chunks(chunks: list[tuple[int, int]], moe_chunks: int, chunk_size: int) -> list[list[tuple[int, int]]]:
+    """The ``(start, end)`` chunks of each forward, in order: ``moe_chunks`` consecutive chunks share one when the
+    first starts at a multiple of ``moe_chunks * chunk_size`` and all but the last are full; any other chunk runs
+    alone. Groups sit on the absolute chunk grid, so a prompt resumed on a group boundary forms the full prompt's."""
+    groups = []
+    while chunks:
+        group = chunks[:moe_chunks]
+        aligned = len(group) == moe_chunks and group[0][0] % (moe_chunks * chunk_size) == 0
+        if not (aligned and all(end == start + chunk_size == nxt for (start, end), (nxt, _) in zip(group, group[1:]))):
+            group = group[:1]
+        groups.append(group)
+        chunks = chunks[len(group) :]
+    return groups
 
 
 def group_padding_rows(chunks: list[PrefillChunk], sp: int, chunk_local: int) -> list[list[int]]:

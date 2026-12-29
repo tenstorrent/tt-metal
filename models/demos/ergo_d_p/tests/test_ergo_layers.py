@@ -77,7 +77,7 @@ def run_layer(mesh_device, config, checkpoint, trace_dir, layer_idx, moe_chunks=
     )
     outputs = []
     inputs = ref[layer_input_name(layer_idx)]
-    for chunks in group_chunks(prefill.chunks(n), moe_chunks):
+    for chunks in group_chunks(prefill.chunks(n), moe_chunks, prefill.chunk_size):
         if len(chunks) > 1:
             model.write_group_padding(prefill.write_group(None, chunks))
             xs = [prefill.shard_rows(inputs, start, tp_sharded=True) for start, _ in chunks]

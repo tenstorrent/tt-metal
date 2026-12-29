@@ -26,25 +26,63 @@ SP = 4
 CHUNK_LOCAL = PREFILL_CHUNK_TOKENS // SP
 
 
-def chunk_ranges(n_tokens: int) -> list[tuple[int, int]]:
-    return [(a, min(a + PREFILL_CHUNK_TOKENS, n_tokens)) for a in range(0, n_tokens, PREFILL_CHUNK_TOKENS)]
+CHUNK = PREFILL_CHUNK_TOKENS
+
+
+def chunk_ranges(end: int, begin: int = 0) -> list[tuple[int, int]]:
+    return [(a, min(a + CHUNK, end)) for a in range(begin, end, CHUNK)]
 
 
 @pytest.mark.parametrize(
-    "n_tokens, moe_chunks, sizes",
+    "begin, end, moe_chunks, firsts",
     [
-        (100000, 2, [2] * 10),
-        (32768, 2, [2, 2, 2, 1]),
-        (8192, 2, [2]),
-        (3 * PREFILL_CHUNK_TOKENS, 2, [2, 1]),
-        (100000, 1, [1] * 20),
+        (0, 100000, 2, list(range(0, 20, 2))),
+        (0, 7 * CHUNK, 2, [0, 2, 4, 6]),
+        (0, 6 * CHUNK + 100, 2, [0, 2, 4, 6]),
+        (0, 7 * CHUNK + 100, 2, [0, 2, 4, 6]),
+        (0, 8192, 2, [0]),
+        (2 * CHUNK, 7 * CHUNK, 2, [2, 4, 6]),
+        (3 * CHUNK, 8 * CHUNK + 100, 2, [3, 4, 6, 8]),
+        (3 * CHUNK, 4 * CHUNK, 2, [3]),
+        (0, 11 * CHUNK, 4, [0, 4, 8, 9, 10]),
+        (5 * CHUNK, 13 * CHUNK, 4, [5, 6, 7, 8, 12]),
+        (0, 100000, 1, list(range(20))),
+    ],
+    ids=[
+        "full",
+        "full-odd-count",
+        "partial-tail-alone",
+        "partial-tail-paired",
+        "short-prompt",
+        "resumed-even",
+        "resumed-odd",
+        "resumed-odd-one-chunk",
+        "moe-4-full",
+        "moe-4-resumed",
+        "moe-1",
     ],
 )
-def test_group_chunks_keeps_order_and_leaves_the_rest_single(n_tokens, moe_chunks, sizes):
-    chunks = chunk_ranges(n_tokens)
-    groups = group_chunks(chunks, moe_chunks)
-    assert [len(g) for g in groups] == sizes
+def test_group_chunks_pairs_on_the_absolute_grid(begin, end, moe_chunks, firsts):
+    chunks = chunk_ranges(end, begin)
+    groups = group_chunks(chunks, moe_chunks, CHUNK)
+    assert [g[0][0] // CHUNK for g in groups] == firsts
     assert [c for g in groups for c in g] == chunks
+
+
+def test_resume_on_a_group_boundary_forms_the_full_prompts_groups():
+    end = 9 * CHUNK + 777
+    full = group_chunks(chunk_ranges(end), 2, CHUNK)
+    for resume in range(0, end, CHUNK):
+        resumed = group_chunks(chunk_ranges(resume), 2, CHUNK) + group_chunks(chunk_ranges(end, resume), 2, CHUNK)
+        assert (resumed == full) == (resume % (2 * CHUNK) == 0), f"resume at chunk {resume // CHUNK}"
+
+
+def test_a_mid_chunk_resume_runs_alone_until_the_next_boundary():
+    resume = CHUNK + CHUNK // 2
+    chunks = [(resume, 2 * CHUNK)] + chunk_ranges(5 * CHUNK + 1, 2 * CHUNK)
+    assert [len(g) for g in group_chunks(chunks, 2, CHUNK)] == [1, 2, 2]
+    off_grid = chunk_ranges(5 * CHUNK, resume)
+    assert [len(g) for g in group_chunks(off_grid, 2, CHUNK)] == [1] * len(off_grid)
 
 
 def brute_rows(chunks: list[PrefillChunk]) -> list[int]:
