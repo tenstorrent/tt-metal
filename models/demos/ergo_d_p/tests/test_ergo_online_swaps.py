@@ -173,7 +173,7 @@ def sham_moves(model, scratch, sync, moves, labels) -> None:
     """Runs the programs of ``moves`` on the same chips, but writes scratch tensors only."""
     shape = tuple(model.mesh_device.shape)
     epc = model.moes[0].experts_per_chip
-    source = model._slot(model.moes[0], 0)
+    source = model.expert_slot(model.moes[0], 0)
     copies = [(source, scratch, a // epc, b // epc) for _, kind, a, b in moves if kind == "copy"]
     if copies:
         model.copy_experts(copies)
@@ -216,7 +216,7 @@ def test_sham_moves_match_swaps_off(mesh_device, device_params, expert_replicas)
     )
     reference, reference_counts, _ = run_chunks(model, prefill, ids, OFF_SLOT)
     model.warm_expert_moves()
-    scratch = [ttnn.allocate_tensor_on_device(t.spec, mesh_device) for t in model._slot(model.moes[0], 0)]
+    scratch = [ttnn.allocate_tensor_on_device(t.spec, mesh_device) for t in model.expert_slot(model.moes[0], 0)]
 
     mismatched, planned = {}, {}
     for name, slot, sync in (("sham", EAGER_SLOT, False), ("sham+sync", TRACED_SLOT, True)):

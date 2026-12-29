@@ -208,7 +208,7 @@ class ErgoModel:
             grid = mesh_device.compute_with_storage_grid_size()
             cores = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))})
             ready, done = (ttnn.create_global_semaphore(mesh_device, cores, 0) for _ in range(2))
-            slot = self._slot(self.moes[0], 0)
+            slot = self.expert_slot(self.moes[0], 0)
             links = {"ready_semaphore": ready, "done_semaphore": done, "num_links": MOVE_LINKS}
             topology = ttnn.get_usable_topology(slot[0], ccl_manager.topology, self.mesh_config.sp_axis)
             self.ring = topology == ttnn.Topology.Ring
@@ -305,7 +305,7 @@ class ErgoModel:
             return
         rows, cols = tuple(self.mesh_device.shape)
         coords = [ttnn.MeshCoordinate(r, c) for r in range(rows) for c in range(cols)]
-        slot = self._slot(self.moes[0], 0)
+        slot = self.expert_slot(self.moes[0], 0)
         for src in coords:
             for dst in coords:
                 if src[0] != dst[0] and src[1] != dst[1]:
@@ -314,14 +314,14 @@ class ErgoModel:
                     self.move(tensor, temp, src, dst)
 
     @staticmethod
-    def _slot(moe: ErgoMoE, local: int) -> list[ttnn.Tensor]:
+    def expert_slot(moe: ErgoMoE, local: int) -> list[ttnn.Tensor]:
         """The tensors that hold one expert slot on every chip."""
         return [moe.up[local], moe.down[local], moe.expert_norm[local]]
 
     def _copy_list(self, copies) -> torch.Tensor:
         """``copy_expert_slots``'s list for ``copies`` [rows, cols, directions, words], each routed by ``copy_route``."""
         rows, cols = tuple(self.mesh_device.shape)
-        kinds = len(self._slot(self.moes[0], 0))
+        kinds = len(self.expert_slot(self.moes[0], 0))
         lists, load = torch.zeros(rows, cols, 2, 1 + 4 * kinds * COPIES_PER_LINK, dtype=torch.int64), {}
         for source, target, source_chip, target_chip in copies:
             direction, hops, links = copy_route(source_chip, target_chip, rows, load, self.ring)
@@ -354,7 +354,7 @@ class ErgoModel:
             assert (kind == "copy") == bool(self.spare_slots), f"a {kind} with {self.spare_slots} spare slots"
             coord_a, local_a = label_slot(label_a, shape, moe.experts_per_chip)
             coord_b, local_b = label_slot(label_b, shape, moe.experts_per_chip)
-            slots = self._slot(moe, local_a), self._slot(moe, local_b)
+            slots = self.expert_slot(moe, local_a), self.expert_slot(moe, local_b)
             if kind == "copy":
                 copies.append((*slots, label_a // moe.experts_per_chip, label_b // moe.experts_per_chip))
                 continue
