@@ -213,9 +213,14 @@ std::optional<WhereScalar> integer_scalar_for(const TensorScalarVariant& value, 
         if (dtype == DataType::UINT32 && *scalar >= 0) {
             return WhereScalar{static_cast<std::uint32_t>(*scalar)};
         }
-    } else if (const auto* scalar = std::get_if<std::uint32_t>(&value);
-               scalar != nullptr && dtype == DataType::UINT32) {
-        return WhereScalar{*scalar};
+    } else if (const auto* scalar = std::get_if<std::uint32_t>(&value)) {
+        if (dtype == DataType::UINT32) {
+            return WhereScalar{*scalar};
+        }
+        if (dtype == DataType::INT32 &&
+            *scalar <= static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())) {
+            return WhereScalar{static_cast<std::int32_t>(*scalar)};
+        }
     }
     return std::nullopt;
 }
@@ -479,28 +484,27 @@ Tensor where(
     const bool false_is_tensor = std::holds_alternative<Tensor>(value_false);
     if (!true_is_tensor && !false_is_tensor) {
         // where_tss selects both scalars as one type and returns the predicate's dtype, so the integers are kept
-        // only when both fit that dtype and the output, if given, has it. When both scalars are integers, one an
-        // integer predicate's dtype cannot hold is rejected rather than turning the result into float32. A float
-        // scalar, or an output of another dtype, makes both be selected in float, as a float scalar always did.
+        // only when both fit that dtype and the output, if given, has it. Otherwise both are selected in float, as
+        // a float scalar always was, except a uint32 scalar above INT32_MAX against an INT32 predicate: it used to
+        // be selected as an int32 bit pattern, wrapping silently, so it is rejected until a typecast rule covers it.
         const auto int_true = integer_scalar_for(value_true, predicate.dtype());
         const auto int_false = integer_scalar_for(value_false, predicate.dtype());
         const bool has_float_scalar =
             std::holds_alternative<float>(value_true) || std::holds_alternative<float>(value_false);
-        if (!has_float_scalar && (predicate.dtype() == DataType::INT32 || predicate.dtype() == DataType::UINT32)) {
+        const bool keeps_integers = !has_float_scalar && (!output.has_value() || output->dtype() == predicate.dtype());
+        if (keeps_integers && predicate.dtype() == DataType::INT32) {
             const auto check_fits = [&](const TensorScalarVariant& value, const std::optional<WhereScalar>& as_int) {
-                const auto* int_scalar = std::get_if<std::int32_t>(&value);
                 const auto* uint_scalar = std::get_if<std::uint32_t>(&value);
                 TT_FATAL(
-                    as_int.has_value() || (int_scalar == nullptr && uint_scalar == nullptr),
+                    as_int.has_value() || uint_scalar == nullptr,
                     "ttnn.where: cannot represent the scalar {} for given dtype {}",
-                    int_scalar != nullptr ? static_cast<std::int64_t>(*int_scalar)
-                                          : static_cast<std::int64_t>(uint_scalar != nullptr ? *uint_scalar : 0),
+                    uint_scalar != nullptr ? *uint_scalar : 0u,
                     enchantum::to_string(predicate.dtype()));
             };
             check_fits(value_true, int_true);
             check_fits(value_false, int_false);
         }
-        if (int_true && int_false && (!output.has_value() || output->dtype() == predicate.dtype())) {
+        if (keeps_integers && int_true && int_false) {
             return invoke_impl(predicate, *int_true, *int_false, memory_config, output, sub_core_grids);
         }
         return invoke_impl(

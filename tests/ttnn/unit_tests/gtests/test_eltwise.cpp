@@ -459,6 +459,16 @@ TEST_F(EltwiseSmoke, WhereInt32TensorUint32Scalar) {
     }
 
     EXPECT_ANY_THROW(ttnn::where(predicate, values, std::uint32_t{2147483648u}));
+
+    // Both scalars: two uint32_t arguments resolve to the where<uint32_t> overload.
+    const auto tss = ttnn::where(predicate, std::uint32_t{16777217u}, std::uint32_t{2147483647u});
+    ASSERT_EQ(tss.dtype(), DataType::INT32);
+    const auto tss_result = tss.cpu().to_vector<int32_t>();
+    ASSERT_EQ(tss_result.size(), count);
+    for (size_t i = 0; i < count; i++) {
+        ASSERT_EQ(tss_result[i], predicate_data[i] != 0 ? 16777217 : 2147483647) << "where TSS at flat index " << i;
+    }
+    EXPECT_ANY_THROW(ttnn::where(predicate, std::uint32_t{2147483648u}, std::uint32_t{0u}));
 }
 
 // Regression: cores past the first range got no runtime args. Output stays correct; the watcher catches it.
