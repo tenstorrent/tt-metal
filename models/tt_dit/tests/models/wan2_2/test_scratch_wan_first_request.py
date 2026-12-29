@@ -207,6 +207,12 @@ def test_wan_first_request(*, mesh_device: ttnn.MeshDevice, monkeypatch: pytest.
         flush=True,
     )
     image = demo_image()
+    if os.environ.get("WAN_SCRATCH_ACCOUNT"):
+        # The tensors the pipeline holds after the warm-up, to compare with those after each first run.
+        held: dict[str, float] = {}
+        _account(vars(pipe), "", held, set())
+        for name, mb in sorted(held.items(), key=lambda kv: -kv[1]):
+            print(f"WAN_HELD warmup {mb:9.3f} MB {name}", flush=True)
     transient = bool(os.environ.get("WAN_SCRATCH_TRANSIENT"))
     for w, h, frames in cases:
         if max_tokens is None:
@@ -270,6 +276,5 @@ def run_case(pipe, image, w, h, frames, steps, kernel_root, entries, traced=Fals
             held: dict[str, float] = {}
             _account(vars(pipe), "", held, set())
             for name, mb in sorted(held.items(), key=lambda kv: -kv[1]):
-                if mb >= 1:
-                    print(f"WAN_HELD {w}x{h}x{frames} {mb:9.1f} MB {name}", flush=True)
+                print(f"WAN_HELD {w}x{h}x{frames} {mb:9.3f} MB {name}", flush=True)
             print(f"WAN_HELD {w}x{h}x{frames} {sum(held.values()):9.1f} MB total", flush=True)
