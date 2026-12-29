@@ -109,8 +109,10 @@ class PromptResponseProvider:
     # The template a server applies at inference to an adapter trained on this data (dataset_metadata.json).
     dataset_loader: Optional[str] = None
 
-    def __init__(self, options: Mapping[str, Any], tokenizer: Any, max_sequence_length: int) -> None:
-        self.settings = read_block(self.Options, options, DATA_OPTIONS)
+    def __init__(self, options: Any, tokenizer: Any, max_sequence_length: int) -> None:
+        self.settings = (
+            options if isinstance(options, self.Options) else read_block(self.Options, options, DATA_OPTIONS)
+        )
         if tokenizer is None:
             raise ValueError(f"the {type(self).__name__} data needs the model's tokenizer, and the checkpoint has none")
         self.tokenizer = tokenizer

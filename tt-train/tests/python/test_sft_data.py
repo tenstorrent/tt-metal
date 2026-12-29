@@ -404,13 +404,23 @@ def test_dataset_metadata_written_validated_and_cleaned_on_overwrite(tmp_path, m
 
     # SFTStrategy.prepare() rejects invalid dataset.metadata() pre-device before opening a mesh.
     from jobs_test_helpers import job_config, refused_before_device, restore_registries, snapshot_registries
-    from ttml.jobs import register_model_provider
+    from ttml.jobs import EmptyOptions, register_model_provider
 
     saved_regs = snapshot_registries()
     try:
         register_model_provider(
             "meta_stub_model",
-            type("M", (), {"exports_hf": False, "base_model": None, "tokenizer": None, "__init__": lambda s, *a: None}),
+            type(
+                "M",
+                (),
+                {
+                    "Options": EmptyOptions,
+                    "exports_hf": False,
+                    "base_model": None,
+                    "tokenizer": None,
+                    "__init__": lambda s, *a: None,
+                },
+            ),
         )
         bad_ds = SimpleNamespace(
             train_examples=lambda: [{"input_ids": [1, 2], "labels": [1, 2]}] * 2,
